@@ -1,0 +1,222 @@
+#ifndef MOSL_GFX_PIPELINE
+#define MOSL_GFX_PIPELINE
+
+#include "/lib/gfx/draw_3d.mosl"
+#include "/lib/gfx/vec.mosl"
+#include "/lib/gfx/mat4.mosl"
+
+/* ================================================================ */
+/* gfx_vertex_t -- input vertex for the 3D pipeline                 */
+/* ================================================================ */
+
+struct gfx_vertex_t {
+    vec3_f_t position;
+    vec3_f_t normal;
+    f64 u;
+    f64 v;
+    u32 color;
+};
+
+/* ================================================================ */
+/* gfx_render_ctx_t -- render context (heap-allocated)              */
+/* ================================================================ */
+
+struct gfx_render_ctx_t {
+    canvas_t *cv;
+    f64 *zbuf;
+    mat4_f_t model;
+    mat4_f_t view;
+    mat4_f_t projection;
+    mat4_f_t mvp;
+    i64 sw;
+    i64 sh;
+};
+
+/* ================================================================ */
+/* internal: recompute mvp = projection * view * model              */
+/* ================================================================ */
+
+void _gfx_recompute_mvp(gfx_render_ctx_t *ctx)
+{
+    mat4_f_t vm = mat4f_mul(ctx->view, ctx->model);
+    ctx->mvp = mat4f_mul(ctx->projection, vm);
+}
+
+/* ================================================================ */
+/* lifecycle                                                        */
+/* ================================================================ */
+
+gfx_render_ctx_t *gfx_render_ctx_new(canvas_t *cv, f64 *zbuf)
+{
+    gfx_render_ctx_t *ctx = c::malloc(640);
+    ctx->cv = cv;
+    ctx->zbuf = zbuf;
+    ctx->sw = cv->w;
+    ctx->sh = cv->h;
+    ctx->model = mat4f_get_identity();
+    ctx->view = mat4f_get_identity();
+    ctx->projection = mat4f_get_identity();
+    ctx->mvp = mat4f_get_identity();
+    return ctx;
+}
+
+void gfx_render_ctx_del(gfx_render_ctx_t *ctx)
+{
+    c::free(ctx);
+}
+
+/* ================================================================ */
+/* matrix setters -- each recomputes mvp                            */
+/* ================================================================ */
+
+void gfx_render_ctx_set_model(gfx_render_ctx_t *ctx, mat4_f_t model)
+{
+    ctx->model = model;
+    _gfx_recompute_mvp(ctx);
+}
+
+void gfx_render_ctx_set_view(gfx_render_ctx_t *ctx, mat4_f_t view)
+{
+    ctx->view = view;
+    _gfx_recompute_mvp(ctx);
+}
+
+void gfx_render_ctx_set_projection(gfx_render_ctx_t *ctx, mat4_f_t proj)
+{
+    ctx->projection = proj;
+    _gfx_recompute_mvp(ctx);
+}
+
+/* ================================================================ */
+/* gfx_clear_zbuf -- fill z-buffer with large positive value        */
+/* ================================================================ */
+
+void gfx_clear_zbuf(f64 *zbuf, i64 w, i64 h)
+{
+    i64 total = w * h;
+
+    for (i64 i = 0; i < total; i++)
+    {
+        *(zbuf + i) = 99999.0;
+    }
+}
+
+/* ================================================================ */
+/* internal: transform position by ctx->mvp                         */
+/* ================================================================ */
+
+vec4_f_t _gfx_transform(gfx_render_ctx_t *ctx, vec3_f_t pos)
+{
+    vec4_f_t vv;
+    vv.x = pos.x;
+    vv.y = pos.y;
+    vv.z = pos.z;
+    vv.w = 1.0;
+    return mat4f_mul_vec4(ctx->mvp, vv);
+}
+
+/* ================================================================ */
+/* gfx_project_to_screen -- clip space to screen pixels             */
+/* ================================================================ */
+
+vec2_i_t gfx_project_to_screen(vec4_f_t clip, i64 sw, i64 sh)
+{
+    vec2_i_t screen;
+
+    if (clip.w <= 0.0)
+    {
+        screen.x = -10000;
+        screen.y = -10000;
+        return screen;
+    }
+
+    f64 inv_w = 1.0 / clip.w;
+    f64 ndc_x = clip.x * inv_w;
+    f64 ndc_y = clip.y * inv_w;
+
+    screen.x = (ndc_x + 1.0) * 0.5 * sw;
+    screen.y = (1.0 - ndc_y) * 0.5 * sh;
+    return screen;
+}
+
+/* ================================================================ */
+/* gfx_clip_triangle_w -- true if at least one vertex in front      */
+/* ================================================================ */
+
+bool gfx_clip_triangle_w(vec4_f_t c0, vec4_f_t c1, vec4_f_t c2)
+{
+    return (c0.w > 0.0) || (c1.w > 0.0) || (c2.w > 0.0);
+}
+
+/* ================================================================ */
+/* gfx_render_triangle -- flat color + z-buffer pipeline            */
+/* Uses v0->color as the flat shade color (provoking vertex).       */
+/* ================================================================ */
+
+void gfx_render_triangle(gfx_render_ctx_t *ctx,
+    gfx_vertex_t *v0, gfx_vertex_t *v1, gfx_vertex_t *v2)
+{
+    vec4_f_t clip0 = _gfx_transform(ctx, v0->position);
+    vec4_f_t clip1 = _gfx_transform(ctx, v1->position);
+    vec4_f_t clip2 = _gfx_transform(ctx, v2->position);
+
+    if (!gfx_clip_triangle_w(clip0, clip1, clip2)) { return; }
+
+    vec2_i_t s0 = gfx_project_to_screen(clip0, ctx->sw, ctx->sh);
+    vec2_i_t s1 = gfx_project_to_screen(clip1, ctx->sw, ctx->sh);
+    vec2_i_t s2 = gfx_project_to_screen(clip2, ctx->sw, ctx->sh);
+
+    f64 z0 = clip0.z / clip0.w;
+    f64 z1 = clip1.z / clip1.w;
+    f64 z2 = clip2.z / clip2.w;
+
+    gfx_draw_triangle_z(ctx->cv, ctx->zbuf,
+        s0.x, s0.y, z0,
+        s1.x, s1.y, z1,
+        s2.x, s2.y, z2, v0->color);
+}
+
+/* ================================================================ */
+/* gfx_render_triangle_colored -- Gouraud + z-buffer pipeline       */
+/* Each vertex uses its own color for interpolation.                */
+/* ================================================================ */
+
+void gfx_render_triangle_colored(gfx_render_ctx_t *ctx,
+    gfx_vertex_t *v0, gfx_vertex_t *v1, gfx_vertex_t *v2)
+{
+    vec4_f_t clip0 = _gfx_transform(ctx, v0->position);
+    vec4_f_t clip1 = _gfx_transform(ctx, v1->position);
+    vec4_f_t clip2 = _gfx_transform(ctx, v2->position);
+
+    if (!gfx_clip_triangle_w(clip0, clip1, clip2)) { return; }
+
+    vec2_i_t s0 = gfx_project_to_screen(clip0, ctx->sw, ctx->sh);
+    vec2_i_t s1 = gfx_project_to_screen(clip1, ctx->sw, ctx->sh);
+    vec2_i_t s2 = gfx_project_to_screen(clip2, ctx->sw, ctx->sh);
+
+    f64 z0 = clip0.z / clip0.w;
+    f64 z1 = clip1.z / clip1.w;
+    f64 z2 = clip2.z / clip2.w;
+
+    gfx_color_vert_t cv0;
+    cv0.x = s0.x;
+    cv0.y = s0.y;
+    cv0.z = z0;
+    cv0.color = v0->color;
+
+    gfx_color_vert_t cv1;
+    cv1.x = s1.x;
+    cv1.y = s1.y;
+    cv1.z = z1;
+    cv1.color = v1->color;
+
+    gfx_color_vert_t cv2;
+    cv2.x = s2.x;
+    cv2.y = s2.y;
+    cv2.z = z2;
+    cv2.color = v2->color;
+
+    gfx_draw_triangle_gouraud_z(ctx->cv, ctx->zbuf, &cv0, &cv1, &cv2);
+}
+
+#endif

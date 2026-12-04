@@ -1,0 +1,23 @@
+/*************************************************************************************//*
+/
+/ JON-STR 03-09-2026
+/  - Local APIC timer driver
+/  - Detection via CPUID + MSR, calibration against PIT
+/  - Per-core, high-precision timer -- ready for SMP scheduler
+/
+*//*************************************************************************************/
+
+#ifndef APIC_H
+#define APIC_H
+
+#include <stdint.h>
+
+int      apic_available(void);
+void     apic_init(void);
+void     apic_eoi(void);
+uint32_t apic_timer_ticks_per_ms(void);
+uint32_t apic_get_ticks(void);
+void     apic_timer_start(uint32_t ms, int periodic);
+void     apic_timer_stop(void);
+
+#endif /* APIC_H */

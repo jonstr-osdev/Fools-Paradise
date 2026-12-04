@@ -1,0 +1,1090 @@
+// gb_synth.mosl -- Tick-accurate Game Boy APU synthesis module
+// Pure computation, no I/O. Outputs stereo i16 PCM via ring buffer.
+// Include this module and call synth_new/synth_tick/synth_render.
+
+#ifndef MOSL_GB_SYNTH
+#define MOSL_GB_SYNTH
+
+#define SYNTH_RING_SIZE       8192
+#define SYNTH_RING_MASK       8191
+#define SYNTH_CPU_CLOCK       4194304
+#define SYNTH_FRAME_SEQ_RATE  8192
+
+// Fixed-point 8.8 sample period: (4194304 * 256) / 44100 = 24348
+#define SYNTH_SAMPLE_PERIOD_44100  24348
+
+// Output scale: per-side max is 60*8=480, scale to i16: 32767/480 ~ 68
+#define SYNTH_OUTPUT_SCALE    68
+
+// Duty cycle patterns: 4 duties x 8 phases, index = duty*8 + phase
+u8 _synth_duty[32] = {
+    0,0,0,0,0,0,0,1,
+    0,0,0,0,0,0,1,1,
+    0,0,0,0,1,1,1,1,
+    1,1,1,1,1,1,0,0
+};
+
+// Wave channel volume shift: NR32 code -> right shift amount
+u8 _synth_wshift[4] = { 4, 0, 1, 2 };
+
+// Noise divisor table: code -> base divisor
+u8 _synth_ndiv[8] = { 8, 16, 32, 48, 64, 80, 96, 112 };
+
+// Register read OR masks (write-only bits read as 1), indexed by addr - 0xFF10
+u8 _synth_rmask[23] = {
+    0x80, 0x3F, 0x00, 0xFF, 0xBF,
+    0xFF,
+    0x3F, 0x00, 0xFF, 0xBF,
+    0x7F, 0xFF, 0x9F, 0xFF, 0xBF,
+    0xFF,
+    0xFF, 0x00, 0x00, 0xBF,
+    0x00, 0x00, 0x70
+};
+
+struct gb_synth_channel_t {
+    bool enabled;
+    bool dac_enabled;
+    u16 frequency;
+    u8 volume;
+    u8 output;
+
+    u16 length_counter;
+    bool length_enabled;
+
+    u8 env_initial;
+    bool env_up;
+    u8 env_pace;
+    u8 env_timer;
+
+    u8 sweep_pace;
+    bool sweep_negate;
+    u8 sweep_shift;
+    u16 sweep_shadow;
+    bool sweep_enabled;
+    u8 sweep_timer;
+    bool sweep_neg_used;
+
+    u8 duty;
+    u8 duty_pos;
+
+    u8 wave_pos;
+
+    u16 lfsr;
+    bool lfsr_width;
+    u8 noise_div_code;
+    u8 noise_shift;
+
+    i32 freq_timer;
+} ;
+
+struct gb_synth_t {
+    gb_synth_channel_t ch[4];
+
+    u8 regs[23];
+    bool power;
+
+    u8 wave_ram[16];
+
+    u32 frame_seq_timer;
+    u8 frame_seq_step;
+
+    u32 sample_period_fp;
+    u32 sample_counter;
+
+    i16 ring[SYNTH_RING_SIZE * 2];
+    u32 ring_wr;
+    u32 ring_rd;
+
+    // High-pass filter capacitor state (removes DC offset, models
+    // the Game Boy's capacitor-coupled analog output stage)
+    i32 hp_cap_l;
+    i32 hp_cap_r;
+} ;
+
+/* ================================================================ */
+/*  LIFECYCLE                                                       */
+/* ================================================================ */
+
+void synth_reset(gb_synth_t *s)
+{
+    for (i32 i = 0; i < 4; i++)
+    {
+        s->ch[i].enabled = false;
+        s->ch[i].dac_enabled = false;
+        s->ch[i].frequency = 0;
+        s->ch[i].volume = 0;
+        s->ch[i].output = 0;
+        s->ch[i].length_counter = 0;
+        s->ch[i].length_enabled = false;
+        s->ch[i].env_initial = 0;
+        s->ch[i].env_up = false;
+        s->ch[i].env_pace = 0;
+        s->ch[i].env_timer = 0;
+        s->ch[i].sweep_pace = 0;
+        s->ch[i].sweep_negate = false;
+        s->ch[i].sweep_shift = 0;
+        s->ch[i].sweep_shadow = 0;
+        s->ch[i].sweep_enabled = false;
+        s->ch[i].sweep_timer = 0;
+        s->ch[i].sweep_neg_used = false;
+        s->ch[i].duty = 0;
+        s->ch[i].duty_pos = 0;
+        s->ch[i].wave_pos = 0;
+        s->ch[i].lfsr = 0x7FFF;
+        s->ch[i].lfsr_width = false;
+        s->ch[i].noise_div_code = 0;
+        s->ch[i].noise_shift = 0;
+        s->ch[i].freq_timer = 0;
+    }
+
+    for (i32 i = 0; i < 23; i++)
+    {
+        s->regs[i] = 0;
+    }
+
+    s->power = false;
+
+    for (i32 i = 0; i < 16; i++)
+    {
+        s->wave_ram[i] = 0;
+    }
+
+    s->frame_seq_timer = SYNTH_FRAME_SEQ_RATE;
+    s->frame_seq_step = 0;
+    s->sample_period_fp = SYNTH_SAMPLE_PERIOD_44100;
+    s->sample_counter = 0;
+
+    c::memset(s->ring, 0, (u32)(SYNTH_RING_SIZE * 2 * 2));
+    s->ring_wr = 0;
+    s->ring_rd = 0;
+
+    s->hp_cap_l = 0;
+    s->hp_cap_r = 0;
+}
+
+gb_synth_t *synth_new(u32 sample_rate)
+{
+    gb_synth_t *s = (gb_synth_t *)malloc(sizeof(gb_synth_t));
+    synth_reset(s);
+
+    if (sample_rate > 0 && sample_rate != 44100)
+    {
+        s->sample_period_fp = (u32)((SYNTH_CPU_CLOCK * 256) / sample_rate);
+    }
+
+    return s;
+}
+
+void synth_free(gb_synth_t *s)
+{
+    if (s)
+    {
+        free(s);
+    }
+}
+
+/* ================================================================ */
+/*  CHANNEL OUTPUT                                                  */
+/* ================================================================ */
+
+u8 synth_get_ch_output(gb_synth_t *s, i32 ch_idx)
+{
+    gb_synth_channel_t *c = &s->ch[ch_idx];
+    if (!c->dac_enabled)
+    {
+        return 0;
+    }
+    if (!c->enabled)
+    {
+        return 0;
+    }
+
+    if (ch_idx == 0 || ch_idx == 1)
+    {
+        u8 duty_bit = _synth_duty[(i32)c->duty * 8 + (i32)c->duty_pos];
+        return duty_bit ? c->volume : 0;
+    }
+
+    if (ch_idx == 2)
+    {
+        u8 byte_idx = c->wave_pos >> 1;
+        u8 sample;
+        if (c->wave_pos & 1)
+        {
+            sample = s->wave_ram[byte_idx] & 0x0F;
+        }
+        else
+        {
+            sample = s->wave_ram[byte_idx] >> 4;
+        }
+        u8 shift_code = (s->regs[12] >> 5) & 0x03;
+        return sample >> _synth_wshift[shift_code];
+    }
+
+    if (ch_idx == 3)
+    {
+        return (c->lfsr & 1) ? 0 : c->volume;
+    }
+
+    return 0;
+}
+
+/* ================================================================ */
+/*  SWEEP (CH1 only)                                                */
+/* ================================================================ */
+
+u16 synth_sweep_calc(gb_synth_t *s)
+{
+    gb_synth_channel_t *c = &s->ch[0];
+    u16 delta = c->sweep_shadow >> c->sweep_shift;
+    u16 new_freq;
+    if (c->sweep_negate)
+    {
+        new_freq = c->sweep_shadow - delta;
+        c->sweep_neg_used = true;
+    }
+    else
+    {
+        new_freq = c->sweep_shadow + delta;
+    }
+
+    if (new_freq > 2047)
+    {
+        c->enabled = false;
+    }
+
+    return new_freq;
+}
+
+/* ================================================================ */
+/*  FRAME SEQUENCER CLOCKS                                          */
+/* ================================================================ */
+
+void synth_clock_length(gb_synth_t *s, i32 ch_idx)
+{
+    gb_synth_channel_t *c = &s->ch[ch_idx];
+    if (c->length_enabled && c->length_counter > 0)
+    {
+        c->length_counter--;
+        if (c->length_counter == 0)
+        {
+            c->enabled = false;
+        }
+    }
+}
+
+void synth_clock_sweep(gb_synth_t *s)
+{
+    gb_synth_channel_t *c = &s->ch[0];
+    if (c->sweep_timer > 0)
+    {
+        c->sweep_timer--;
+    }
+
+    if (c->sweep_timer == 0)
+    {
+        c->sweep_timer = c->sweep_pace;
+        if (c->sweep_timer == 0)
+        {
+            c->sweep_timer = 8;
+        }
+
+        if (c->sweep_enabled && c->sweep_pace > 0)
+        {
+            u16 new_freq = synth_sweep_calc(s);
+            if (new_freq <= 2047 && c->sweep_shift > 0)
+            {
+                c->frequency = new_freq;
+                c->sweep_shadow = new_freq;
+                // regs update for frequency
+                s->regs[3] = (u8)(new_freq & 0xFF);
+                s->regs[4] = (s->regs[4] & 0xF8) | (u8)((new_freq >> 8) & 0x07);
+                // overflow check again
+                synth_sweep_calc(s);
+            }
+        }
+    }
+}
+
+void synth_clock_envelope(gb_synth_t *s, i32 ch_idx)
+{
+    gb_synth_channel_t *c = &s->ch[ch_idx];
+    if (c->env_pace == 0)
+    {
+        return;
+    }
+
+    if (c->env_timer > 0)
+    {
+        c->env_timer--;
+    }
+
+    if (c->env_timer == 0)
+    {
+        c->env_timer = c->env_pace;
+        if (c->env_up && c->volume < 15)
+        {
+            c->volume++;
+        }
+        else if (!c->env_up && c->volume > 0)
+        {
+            c->volume--;
+        }
+    }
+}
+
+void synth_clock_frame_seq(gb_synth_t *s)
+{
+    u8 step = s->frame_seq_step;
+
+    // Length counter: steps 0, 2, 4, 6
+    if ((step & 1) == 0)
+    {
+        synth_clock_length(s, 0);
+        synth_clock_length(s, 1);
+        synth_clock_length(s, 2);
+        synth_clock_length(s, 3);
+    }
+
+    // Sweep: steps 2, 6
+    if (step == 2 || step == 6)
+    {
+        synth_clock_sweep(s);
+    }
+
+    // Volume envelope: step 7
+    if (step == 7)
+    {
+        synth_clock_envelope(s, 0);
+        synth_clock_envelope(s, 1);
+        synth_clock_envelope(s, 3);
+    }
+}
+
+/* ================================================================ */
+/*  FREQUENCY TIMER TICKS                                           */
+/* ================================================================ */
+
+void synth_tick_ch_square(gb_synth_t *s, i32 ch_idx)
+{
+    gb_synth_channel_t *c = &s->ch[ch_idx];
+    c->freq_timer--;
+    if (c->freq_timer <= 0)
+    {
+        c->freq_timer = ((i32)2048 - (i32)c->frequency) * 4;
+        c->duty_pos = (c->duty_pos + 1) & 7;
+    }
+}
+
+void synth_tick_ch_wave(gb_synth_t *s)
+{
+    gb_synth_channel_t *c = &s->ch[2];
+    c->freq_timer--;
+    if (c->freq_timer <= 0)
+    {
+        c->freq_timer = ((i32)2048 - (i32)c->frequency) * 2;
+        c->wave_pos = (c->wave_pos + 1) & 31;
+    }
+}
+
+void synth_tick_ch_noise(gb_synth_t *s)
+{
+    gb_synth_channel_t *c = &s->ch[3];
+    c->freq_timer--;
+    if (c->freq_timer <= 0)
+    {
+        i32 divisor = (i32)_synth_ndiv[c->noise_div_code];
+        c->freq_timer = divisor << (i32)c->noise_shift;
+
+        u16 xor_bit = (c->lfsr & 1) ^ ((c->lfsr >> 1) & 1);
+        c->lfsr = (c->lfsr >> 1) | (xor_bit << 14);
+        if (c->lfsr_width)
+        {
+            c->lfsr = (c->lfsr & 0xFFBF) | (xor_bit << 6);
+        }
+    }
+}
+
+/* ================================================================ */
+/*  SAMPLE EMISSION                                                 */
+/* ================================================================ */
+
+void synth_emit_sample(gb_synth_t *s)
+{
+    u32 avail = s->ring_wr - s->ring_rd;
+    if (avail >= SYNTH_RING_SIZE)
+    {
+        return;
+    }
+
+    i32 left = 0;
+    i32 right = 0;
+    u8 nr51 = s->regs[21];
+    u8 nr50 = s->regs[20];
+
+    for (i32 i = 0; i < 4; i++)
+    {
+        // DAC-off channels are physically disconnected from the mixer.
+        // They contribute 0, not the -15 DC offset of a silent DAC.
+        if (!s->ch[i].dac_enabled)
+        {
+            continue;
+        }
+
+        i32 sample = (i32)synth_get_ch_output(s, i);
+        i32 signed_sample = sample * 2 - 15;
+
+        if (nr51 & ((u8)1 << (i + 4)))
+        {
+            left = left + signed_sample;
+        }
+        if (nr51 & ((u8)1 << i))
+        {
+            right = right + signed_sample;
+        }
+    }
+
+    i32 left_vol = (i32)((nr50 >> 4) & 0x07) + 1;
+    i32 right_vol = (i32)(nr50 & 0x07) + 1;
+
+    left = left * left_vol * SYNTH_OUTPUT_SCALE;
+    right = right * right_vol * SYNTH_OUTPUT_SCALE;
+
+    // High-pass filter: models the Game Boy's capacitor-coupled output.
+    // Removes DC offset from DAC-on-but-silent channels (output=0 maps
+    // to signed -15, creating a constant baseline that real hardware
+    // removes via its output capacitor).
+    // First-order IIR: cap += (input - cap) >> 8
+    //                  output = input - cap
+    // Shift 8 = /256, giving ~30 Hz cutoff at 48 kHz (matches DMG hardware).
+    s->hp_cap_l = s->hp_cap_l + ((left - s->hp_cap_l) >> 8);
+    s->hp_cap_r = s->hp_cap_r + ((right - s->hp_cap_r) >> 8);
+    left = left - s->hp_cap_l;
+    right = right - s->hp_cap_r;
+
+    // Clamp to i16 range
+    if (left > 32767) { left = 32767; }
+    if (left < -32768) { left = -32768; }
+    if (right > 32767) { right = 32767; }
+    if (right < -32768) { right = -32768; }
+
+    u32 idx = (s->ring_wr & SYNTH_RING_MASK) * 2;
+    s->ring[idx] = (i16)left;
+    s->ring[idx + 1] = (i16)right;
+    s->ring_wr++;
+}
+
+/* ================================================================ */
+/*  MAIN TICK (batched -- event-boundary chunks, inlined channels)  */
+/* ================================================================ */
+
+void synth_tick(gb_synth_t *s, u32 cycles)
+{
+    if (!s->power)
+    {
+        u32 total_fp = s->sample_counter + cycles * 256;
+        u32 samples = 0;
+        while (total_fp >= s->sample_period_fp)
+        {
+            total_fp = total_fp - s->sample_period_fp;
+            samples++;
+        }
+        s->sample_counter = total_fp;
+
+        u32 avail = s->ring_wr - s->ring_rd;
+        while (samples > 0 && avail < SYNTH_RING_SIZE)
+        {
+            u32 idx = (s->ring_wr & SYNTH_RING_MASK) * 2;
+            s->ring[idx] = 0;
+            s->ring[idx + 1] = 0;
+            s->ring_wr++;
+            avail++;
+            samples--;
+        }
+        return;
+    }
+
+    u32 remaining = cycles;
+
+    while (remaining > 0)
+    {
+        u32 to_sample = (s->sample_period_fp - s->sample_counter + 255) / 256;
+        if (to_sample == 0)
+        {
+            to_sample = 1;
+        }
+
+        u32 to_fseq = s->frame_seq_timer;
+
+        u32 chunk = remaining;
+        if (chunk > to_sample) { chunk = to_sample; }
+        if (chunk > to_fseq)   { chunk = to_fseq; }
+
+        // Square channel 0
+        s->ch[0].freq_timer = s->ch[0].freq_timer - (i32)chunk;
+        while (s->ch[0].freq_timer <= 0)
+        {
+            s->ch[0].freq_timer = s->ch[0].freq_timer + ((i32)2048 - (i32)s->ch[0].frequency) * 4;
+            s->ch[0].duty_pos = (s->ch[0].duty_pos + 1) & 7;
+        }
+
+        // Square channel 1
+        s->ch[1].freq_timer = s->ch[1].freq_timer - (i32)chunk;
+        while (s->ch[1].freq_timer <= 0)
+        {
+            s->ch[1].freq_timer = s->ch[1].freq_timer + ((i32)2048 - (i32)s->ch[1].frequency) * 4;
+            s->ch[1].duty_pos = (s->ch[1].duty_pos + 1) & 7;
+        }
+
+        // Wave channel
+        s->ch[2].freq_timer = s->ch[2].freq_timer - (i32)chunk;
+        while (s->ch[2].freq_timer <= 0)
+        {
+            s->ch[2].freq_timer = s->ch[2].freq_timer + ((i32)2048 - (i32)s->ch[2].frequency) * 2;
+            s->ch[2].wave_pos = (s->ch[2].wave_pos + 1) & 31;
+        }
+
+        // Noise channel
+        s->ch[3].freq_timer = s->ch[3].freq_timer - (i32)chunk;
+        while (s->ch[3].freq_timer <= 0)
+        {
+            i32 divisor = (i32)_synth_ndiv[s->ch[3].noise_div_code];
+            s->ch[3].freq_timer = s->ch[3].freq_timer + (divisor << (i32)s->ch[3].noise_shift);
+
+            u16 xor_bit = (s->ch[3].lfsr & 1) ^ ((s->ch[3].lfsr >> 1) & 1);
+            s->ch[3].lfsr = (s->ch[3].lfsr >> 1) | (xor_bit << 14);
+            if (s->ch[3].lfsr_width)
+            {
+                s->ch[3].lfsr = (s->ch[3].lfsr & 0xFFBF) | (xor_bit << 6);
+            }
+        }
+
+        // Frame sequencer
+        s->frame_seq_timer = s->frame_seq_timer - chunk;
+        if (s->frame_seq_timer == 0)
+        {
+            s->frame_seq_timer = SYNTH_FRAME_SEQ_RATE;
+            synth_clock_frame_seq(s);
+            s->frame_seq_step = (s->frame_seq_step + 1) & 7;
+        }
+
+        // Sample accumulation
+        s->sample_counter = s->sample_counter + chunk * 256;
+        if (s->sample_counter >= s->sample_period_fp)
+        {
+            s->sample_counter = s->sample_counter - s->sample_period_fp;
+            synth_emit_sample(s);
+        }
+
+        remaining = remaining - chunk;
+    }
+}
+
+/* Pad tick: advance channels and emit samples WITHOUT advancing the      */
+/* frame sequencer (length/envelope/sweep stay frozen).  Used to produce  */
+/* extra audio when emulation runs behind real-time, so DMA always has    */
+/* enough data.  Channel oscillators continue at correct frequency.       */
+void synth_tick_pad(gb_synth_t *s, u32 cycles)
+{
+    if (cycles == 0)
+    {
+        return;
+    }
+
+    u32 saved_timer = s->frame_seq_timer;
+    u8 saved_step = s->frame_seq_step;
+
+    s->frame_seq_timer = 0x7FFFFFFF;
+    synth_tick(s, cycles);
+
+    s->frame_seq_timer = saved_timer;
+    s->frame_seq_step = saved_step;
+}
+
+/* ================================================================ */
+/*  RENDER                                                          */
+/* ================================================================ */
+
+u32 synth_render(gb_synth_t *s, i16 *buffer, u32 num_frames)
+{
+    u32 avail = s->ring_wr - s->ring_rd;
+    if (avail > num_frames)
+    {
+        avail = num_frames;
+    }
+
+    for (u32 i = 0; i < avail; i++)
+    {
+        u32 idx = ((s->ring_rd + i) & SYNTH_RING_MASK) * 2;
+        buffer[i * 2] = s->ring[idx];
+        buffer[i * 2 + 1] = s->ring[idx + 1];
+    }
+
+    s->ring_rd = s->ring_rd + avail;
+    return avail;
+}
+
+/* ================================================================ */
+/*  CHANNEL TRIGGER                                                 */
+/* ================================================================ */
+
+void synth_trigger_ch(gb_synth_t *s, i32 ch_idx)
+{
+    gb_synth_channel_t *c = &s->ch[ch_idx];
+
+    if (c->dac_enabled)
+    {
+        c->enabled = true;
+    }
+
+    // Length counter: if zero, reload max
+    if (c->length_counter == 0)
+    {
+        if (ch_idx == 2)
+        {
+            c->length_counter = 256;
+        }
+        else
+        {
+            c->length_counter = 64;
+        }
+    }
+
+    // Reload frequency timer
+    if (ch_idx <= 1)
+    {
+        c->freq_timer = ((i32)2048 - (i32)c->frequency) * 4;
+    }
+    else if (ch_idx == 2)
+    {
+        c->freq_timer = ((i32)2048 - (i32)c->frequency) * 2;
+        c->wave_pos = 0;
+    }
+    else
+    {
+        i32 div = (i32)_synth_ndiv[c->noise_div_code];
+        c->freq_timer = div << (i32)c->noise_shift;
+        c->lfsr = 0x7FFF;
+    }
+
+    // Envelope reload (CH1, CH2, CH4)
+    if (ch_idx != 2)
+    {
+        c->volume = c->env_initial;
+        c->env_timer = c->env_pace;
+    }
+
+    // Sweep (CH1 only)
+    if (ch_idx == 0)
+    {
+        c->sweep_shadow = c->frequency;
+        c->sweep_timer = c->sweep_pace;
+        if (c->sweep_timer == 0)
+        {
+            c->sweep_timer = 8;
+        }
+        c->sweep_neg_used = false;
+        c->sweep_enabled = (c->sweep_pace > 0) || (c->sweep_shift > 0);
+        if (c->sweep_shift > 0)
+        {
+            synth_sweep_calc(s);
+        }
+    }
+}
+
+/* ================================================================ */
+/*  REGISTER WRITE                                                  */
+/* ================================================================ */
+
+void synth_write(gb_synth_t *s, u16 addr, u8 val)
+{
+    // Wave RAM: 0xFF30-0xFF3F
+    if (addr >= 0xFF30 && addr <= 0xFF3F)
+    {
+        s->wave_ram[addr - 0xFF30] = val;
+        return;
+    }
+
+    if (addr < 0xFF10 || addr > 0xFF26)
+    {
+        return;
+    }
+
+    // NR52 (0xFF26) -- power control
+    if (addr == 0xFF26)
+    {
+        bool new_power = (val & 0x80) != 0;
+        if (!new_power && s->power)
+        {
+            // Power off: zero all registers except wave RAM
+            for (i32 i = 0; i < 22; i++)
+            {
+                s->regs[i] = 0;
+            }
+            for (i32 i = 0; i < 4; i++)
+            {
+                s->ch[i].enabled = false;
+                s->ch[i].dac_enabled = false;
+                s->ch[i].volume = 0;
+                s->ch[i].env_initial = 0;
+                s->ch[i].env_pace = 0;
+                s->ch[i].duty = 0;
+                s->ch[i].sweep_pace = 0;
+                s->ch[i].sweep_shift = 0;
+                s->ch[i].sweep_negate = false;
+                s->ch[i].frequency = 0;
+            }
+        }
+        else if (new_power && !s->power)
+        {
+            // Power on: reset frame sequencer
+            s->frame_seq_step = 0;
+            s->frame_seq_timer = SYNTH_FRAME_SEQ_RATE;
+        }
+        s->power = new_power;
+        s->regs[22] = val;
+        return;
+    }
+
+    // When power is off, ignore writes to NR10-NR51
+    if (!s->power)
+    {
+        return;
+    }
+
+    u8 idx = (u8)(addr - 0xFF10);
+    s->regs[idx] = val;
+
+    // NR10 (0xFF10) -- CH1 sweep
+    if (addr == 0xFF10)
+    {
+        s->ch[0].sweep_pace = (val >> 4) & 0x07;
+        bool old_negate = s->ch[0].sweep_negate;
+        s->ch[0].sweep_negate = (val & 0x08) != 0;
+        s->ch[0].sweep_shift = val & 0x07;
+        // Quirk: if negate was used then cleared, disable channel
+        if (old_negate && !s->ch[0].sweep_negate && s->ch[0].sweep_neg_used)
+        {
+            s->ch[0].enabled = false;
+        }
+        return;
+    }
+
+    // NR11 (0xFF11) -- CH1 duty + length
+    if (addr == 0xFF11)
+    {
+        s->ch[0].duty = (val >> 6) & 0x03;
+        s->ch[0].length_counter = 64 - (u16)(val & 0x3F);
+        return;
+    }
+
+    // NR12 (0xFF12) -- CH1 envelope
+    if (addr == 0xFF12)
+    {
+        s->ch[0].env_initial = (val >> 4) & 0x0F;
+        s->ch[0].env_up = (val & 0x08) != 0;
+        s->ch[0].env_pace = val & 0x07;
+        s->ch[0].dac_enabled = (val & 0xF8) != 0;
+        if (!s->ch[0].dac_enabled)
+        {
+            s->ch[0].enabled = false;
+        }
+        return;
+    }
+
+    // NR13 (0xFF13) -- CH1 freq low
+    if (addr == 0xFF13)
+    {
+        s->ch[0].frequency = (s->ch[0].frequency & 0x0700) | (u16)val;
+        return;
+    }
+
+    // NR14 (0xFF14) -- CH1 trigger + length enable + freq high
+    if (addr == 0xFF14)
+    {
+        s->ch[0].frequency = (s->ch[0].frequency & 0x00FF) | (((u16)val & 0x07) << 8);
+        s->ch[0].length_enabled = (val & 0x40) != 0;
+        if (val & 0x80)
+        {
+            synth_trigger_ch(s, 0);
+        }
+        return;
+    }
+
+    // NR21 (0xFF16) -- CH2 duty + length
+    if (addr == 0xFF16)
+    {
+        s->ch[1].duty = (val >> 6) & 0x03;
+        s->ch[1].length_counter = 64 - (u16)(val & 0x3F);
+        return;
+    }
+
+    // NR22 (0xFF17) -- CH2 envelope
+    if (addr == 0xFF17)
+    {
+        s->ch[1].env_initial = (val >> 4) & 0x0F;
+        s->ch[1].env_up = (val & 0x08) != 0;
+        s->ch[1].env_pace = val & 0x07;
+        s->ch[1].dac_enabled = (val & 0xF8) != 0;
+        if (!s->ch[1].dac_enabled)
+        {
+            s->ch[1].enabled = false;
+        }
+        return;
+    }
+
+    // NR23 (0xFF18) -- CH2 freq low
+    if (addr == 0xFF18)
+    {
+        s->ch[1].frequency = (s->ch[1].frequency & 0x0700) | (u16)val;
+        return;
+    }
+
+    // NR24 (0xFF19) -- CH2 trigger + length enable + freq high
+    if (addr == 0xFF19)
+    {
+        s->ch[1].frequency = (s->ch[1].frequency & 0x00FF) | (((u16)val & 0x07) << 8);
+        s->ch[1].length_enabled = (val & 0x40) != 0;
+        if (val & 0x80)
+        {
+            synth_trigger_ch(s, 1);
+        }
+        return;
+    }
+
+    // NR30 (0xFF1A) -- CH3 DAC enable
+    if (addr == 0xFF1A)
+    {
+        s->ch[2].dac_enabled = (val & 0x80) != 0;
+        if (!s->ch[2].dac_enabled)
+        {
+            s->ch[2].enabled = false;
+        }
+        return;
+    }
+
+    // NR31 (0xFF1B) -- CH3 length
+    if (addr == 0xFF1B)
+    {
+        s->ch[2].length_counter = 256 - (u16)val;
+        return;
+    }
+
+    // NR32 (0xFF1C) -- CH3 volume (stored in regs for read-back, shift code used in get_ch_output)
+    if (addr == 0xFF1C)
+    {
+        return;
+    }
+
+    // NR33 (0xFF1D) -- CH3 freq low
+    if (addr == 0xFF1D)
+    {
+        s->ch[2].frequency = (s->ch[2].frequency & 0x0700) | (u16)val;
+        return;
+    }
+
+    // NR34 (0xFF1E) -- CH3 trigger + length enable + freq high
+    if (addr == 0xFF1E)
+    {
+        s->ch[2].frequency = (s->ch[2].frequency & 0x00FF) | (((u16)val & 0x07) << 8);
+        s->ch[2].length_enabled = (val & 0x40) != 0;
+        if (val & 0x80)
+        {
+            synth_trigger_ch(s, 2);
+        }
+        return;
+    }
+
+    // NR41 (0xFF20) -- CH4 length
+    if (addr == 0xFF20)
+    {
+        s->ch[3].length_counter = 64 - (u16)(val & 0x3F);
+        return;
+    }
+
+    // NR42 (0xFF21) -- CH4 envelope
+    if (addr == 0xFF21)
+    {
+        s->ch[3].env_initial = (val >> 4) & 0x0F;
+        s->ch[3].env_up = (val & 0x08) != 0;
+        s->ch[3].env_pace = val & 0x07;
+        s->ch[3].dac_enabled = (val & 0xF8) != 0;
+        if (!s->ch[3].dac_enabled)
+        {
+            s->ch[3].enabled = false;
+        }
+        return;
+    }
+
+    // NR43 (0xFF22) -- CH4 clock params
+    if (addr == 0xFF22)
+    {
+        s->ch[3].noise_shift = (val >> 4) & 0x0F;
+        s->ch[3].lfsr_width = (val & 0x08) != 0;
+        s->ch[3].noise_div_code = val & 0x07;
+        return;
+    }
+
+    // NR44 (0xFF23) -- CH4 trigger + length enable
+    if (addr == 0xFF23)
+    {
+        s->ch[3].length_enabled = (val & 0x40) != 0;
+        if (val & 0x80)
+        {
+            synth_trigger_ch(s, 3);
+        }
+        return;
+    }
+
+    // NR50 (0xFF24) -- master volume (stored in regs, used at mix time)
+    // NR51 (0xFF25) -- panning (stored in regs, used at mix time)
+    // Both just stored, used in synth_emit_sample via regs[]
+}
+
+/* ================================================================ */
+/*  REGISTER READ                                                   */
+/* ================================================================ */
+
+u8 synth_read(gb_synth_t *s, u16 addr)
+{
+    // Wave RAM
+    if (addr >= 0xFF30 && addr <= 0xFF3F)
+    {
+        return s->wave_ram[addr - 0xFF30];
+    }
+
+    if (addr < 0xFF10 || addr > 0xFF26)
+    {
+        return 0xFF;
+    }
+
+    // NR52 is special: returns power bit + channel status
+    if (addr == 0xFF26)
+    {
+        u8 val = 0x70;
+        if (s->power)
+        {
+            val = val | 0x80;
+        }
+        if (s->ch[0].enabled) { val = val | 0x01; }
+        if (s->ch[1].enabled) { val = val | 0x02; }
+        if (s->ch[2].enabled) { val = val | 0x04; }
+        if (s->ch[3].enabled) { val = val | 0x08; }
+        return val;
+    }
+
+    u8 idx = (u8)(addr - 0xFF10);
+    return s->regs[idx] | _synth_rmask[idx];
+}
+
+/* ================================================================ */
+/*  HIGH-LEVEL API                                                  */
+/* ================================================================ */
+
+// Convert Hz to GB frequency register value
+// GB freq Hz = 131072 / (2048 - freq_reg)
+// freq_reg = 2048 - 131072 / hz
+u16 synth_freq_from_hz(u32 hz)
+{
+    if (hz == 0)
+    {
+        return 0;
+    }
+    i32 reg = 2048 - (i32)(131072 / hz);
+    if (reg < 0) { reg = 0; }
+    if (reg > 2047) { reg = 2047; }
+    return (u16)reg;
+}
+
+// Start a note on CH1 or CH2 (square channels)
+// ch: 0 or 1, freq: GB freq register (0-2047), duty: 0-3, vol: 0-15
+void synth_note_on(gb_synth_t *s, i32 ch, u16 freq, u8 duty, u8 vol)
+{
+    if (ch < 0 || ch > 1)
+    {
+        return;
+    }
+
+    if (!s->power)
+    {
+        synth_write(s, 0xFF26, 0x80);
+    }
+
+    u16 base = (ch == 0) ? 0xFF11 : 0xFF16;
+    synth_write(s, base, (u8)((duty << 6) | 0x3F));               // NRx1: duty + max length
+    synth_write(s, (u16)(base + 1), (u8)((vol << 4) | 0x00));     // NRx2: volume, no envelope
+    synth_write(s, (u16)(base + 2), (u8)(freq & 0xFF));           // NRx3: freq low
+    synth_write(s, (u16)(base + 3), (u8)(0x80 | ((freq >> 8) & 0x07)));  // NRx4: trigger + freq high
+
+    // Enable channel in NR51 (both left and right)
+    u8 mask = (ch == 0) ? 0x11 : 0x22;
+    synth_write(s, 0xFF25, s->regs[21] | mask);
+}
+
+// Stop a channel
+void synth_note_off(gb_synth_t *s, i32 ch)
+{
+    if (ch < 0 || ch > 3)
+    {
+        return;
+    }
+
+    s->ch[ch].enabled = false;
+}
+
+// Set CH3 wave table from 32 4-bit samples packed into 16 bytes
+void synth_set_wave(gb_synth_t *s, u8 *wave_data)
+{
+    // Disable CH3 DAC before writing wave RAM
+    synth_write(s, 0xFF1A, 0x00);
+    for (i32 i = 0; i < 16; i++)
+    {
+        s->wave_ram[i] = wave_data[i];
+    }
+    synth_write(s, 0xFF1A, 0x80);
+}
+
+// Start a note on CH3 (wave channel)
+// freq: GB freq register (0-2047), vol_code: 0=mute, 1=100%, 2=50%, 3=25%
+void synth_wave_on(gb_synth_t *s, u16 freq, u8 vol_code)
+{
+    if (!s->power)
+    {
+        synth_write(s, 0xFF26, 0x80);
+    }
+
+    synth_write(s, 0xFF1A, 0x80);                                 // NR30: DAC on
+    synth_write(s, 0xFF1B, 0x00);                                 // NR31: max length
+    synth_write(s, 0xFF1C, (u8)((vol_code & 0x03) << 5));         // NR32: volume
+    synth_write(s, 0xFF1D, (u8)(freq & 0xFF));                    // NR33: freq low
+    synth_write(s, 0xFF1E, (u8)(0x80 | ((freq >> 8) & 0x07)));    // NR34: trigger
+
+    synth_write(s, 0xFF25, s->regs[21] | 0x44);
+}
+
+// Configure and start CH4 (noise)
+// shift: clock shift (0-15), width_7bit: true for 7-bit LFSR, divisor_code: 0-7
+// vol: 0-15
+void synth_noise_on(gb_synth_t *s, u8 shift, bool width_7bit, u8 divisor_code, u8 vol)
+{
+    if (!s->power)
+    {
+        synth_write(s, 0xFF26, 0x80);
+    }
+
+    synth_write(s, 0xFF20, 0x3F);                                 // NR41: max length
+    synth_write(s, 0xFF21, (u8)((vol << 4) | 0x00));              // NR42: volume
+    u8 poly = (u8)((shift << 4) | (width_7bit ? 0x08 : 0x00) | (divisor_code & 0x07));
+    synth_write(s, 0xFF22, poly);                                  // NR43: params
+    synth_write(s, 0xFF23, 0x80);                                  // NR44: trigger
+
+    synth_write(s, 0xFF25, s->regs[21] | 0x88);
+}
+
+// Set master volume (0-7 each side)
+void synth_set_master_vol(gb_synth_t *s, u8 left, u8 right)
+{
+    synth_write(s, 0xFF24, (u8)((left << 4) | right));
+}
+
+#endif

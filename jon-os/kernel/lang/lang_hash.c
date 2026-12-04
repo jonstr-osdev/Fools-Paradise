@@ -1,0 +1,598 @@
+/*************************************************************************************//*
+/
+/ JON-STR 03-13-2026
+/  - Compiler hash table -- FNV-1a, chained buckets, parent chain walk
+/  - ONE table holds everything: types, functions, variables, keywords, defines
+/
+*//*************************************************************************************/
+
+#include "lang/lang.h"
+#include "stdlib/stdlib.h"
+#include "stdlib/string.h"
+#include "sym/sym.h"
+
+/* ---- local strdup (freestanding -- no libc) ---- */
+
+static char *_str_dup(const char *s)
+{
+    if (!s)
+    {
+        return (0);
+    }
+    size_t len = strlen(s) + 1;
+    char *d = (char *)malloc(len);
+    if (d)
+    {
+        memcpy(d, s, len);
+    }
+    return d;
+}
+
+/* ==== FNV-1a 64-bit hash ==== */
+
+static u64 hash_str(const char *s)
+{
+    u64 h = 0xcbf29ce484222325ULL;
+    while (*s)
+    {
+        h ^= (u8)*s++;
+        h *= 0x100000001b3ULL;
+    }
+    return h;
+}
+
+/* ==== Table create / destroy ==== */
+
+hash_table_t *hash_table_new(u64 bucket_count, hash_table_t *parent)
+{
+    hash_table_t *ht = (hash_table_t *)malloc(sizeof(hash_table_t));
+    if (!ht)
+    {
+        return (0);
+    }
+    memset(ht, 0, sizeof(hash_table_t));
+    ht->next_seq = 1;
+    ht->mask = bucket_count - 1;
+    ht->parent = parent;
+    ht->buckets = (hash_entry_t **)malloc(bucket_count * sizeof(hash_entry_t *));
+    if (!ht->buckets)
+    {
+        free(ht);
+        return (0);
+    }
+    memset(ht->buckets, 0, bucket_count * sizeof(hash_entry_t *));
+    return ht;
+}
+
+void hash_table_del(hash_table_t *ht)
+{
+    if (!ht)
+    {
+        return;
+    }
+    if (ht->buckets)
+    {
+        u64 bucket_count = ht->mask + 1;
+        for (u64 i = 0; i < bucket_count; i++)
+        {
+            hash_entry_t *e = ht->buckets[i];
+            while (e)
+            {
+                hash_entry_t *next = e->next;
+                if (e->str)
+                {
+                    free(e->str);
+                }
+                free(e);
+                e = next;
+            }
+        }
+        free(ht->buckets);
+    }
+    free(ht);
+}
+
+/* ==== Insert ==== */
+
+void hash_add(void *entry, hash_table_t *ht)
+{
+    hash_entry_t *e = (hash_entry_t *)entry;
+    u64 idx = hash_str(e->str) & ht->mask;
+    e->next = ht->buckets[idx];
+    e->seq = ht->next_seq++;
+    ht->buckets[idx] = e;
+    ht->count++;
+}
+
+/* ==== Find (walks parent chain) ==== */
+
+static void *_find_in_table(const char *name, hash_table_t *ht, u64 type_mask)
+{
+    u64 idx = hash_str(name) & ht->mask;
+    hash_entry_t *e = ht->buckets[idx];
+    while (e)
+    {
+        if ((e->type & type_mask) && strcmp(e->str, name) == 0)
+        {
+            return e;
+        }
+        e = e->next;
+    }
+    return (0);
+}
+
+void *hash_find(const char *name, hash_table_t *ht, u64 type_mask)
+{
+    hash_table_t *cur = ht;
+    while (cur)
+    {
+        void *result = _find_in_table(name, cur, type_mask);
+        if (result)
+        {
+            return result;
+        }
+        cur = cur->parent;
+    }
+    return (0);
+}
+
+void *hash_find_local(const char *name, hash_table_t *ht, u64 type_mask)
+{
+    return _find_in_table(name, ht, type_mask);
+}
+
+/* ==== Remove (from THIS table only) ==== */
+
+void hash_remove(const char *name, hash_table_t *ht)
+{
+    u64 idx = hash_str(name) & ht->mask;
+    hash_entry_t **pp = &ht->buckets[idx];
+    while (*pp)
+    {
+        if (strcmp((*pp)->str, name) == 0)
+        {
+            hash_entry_t *doomed = *pp;
+            *pp = doomed->next;
+            ht->count--;
+            if (doomed->str)
+            {
+                free(doomed->str);
+            }
+            free(doomed);
+            return;
+        }
+        pp = &(*pp)->next;
+    }
+}
+
+/* ==== Reverse lookup (address -> name) ==== */
+
+const char *hash_reverse_lookup(void *addr, hash_table_t *ht)
+{
+    u64 a = (u64)addr;
+    hash_table_t *cur = ht;
+    while (cur)
+    {
+        u64 bucket_count = cur->mask + 1;
+        for (u64 i = 0; i < bucket_count; i++)
+        {
+            hash_entry_t *e = cur->buckets[i];
+            while (e)
+            {
+                if ((e->type & HTT_FUN) && !(((hash_fun_t *)e)->flags & Cf_EXTERN))
+                {
+                    hash_fun_t *hf = (hash_fun_t *)e;
+                    u64 start = (u64)hf->exe_addr;
+                    if (start && a >= start && a < start + hf->code_size)
+                    {
+                        return hf->str;
+                    }
+                }
+                e = e->next;
+            }
+        }
+        cur = cur->parent;
+    }
+    return (0);
+}
+
+/* ==== Forget (seq >= threshold) ==== */
+
+void hash_forget(hash_table_t *ht, u32 min_seq)
+{
+    u64 bucket_count = ht->mask + 1;
+    for (u64 i = 0; i < bucket_count; i++)
+    {
+        hash_entry_t **pp = &ht->buckets[i];
+        while (*pp)
+        {
+            if ((*pp)->seq >= min_seq)
+            {
+                hash_entry_t *doomed = *pp;
+                *pp = doomed->next;
+                ht->count--;
+                if (doomed->str)
+                {
+                    free(doomed->str);
+                }
+                free(doomed);
+            }
+            else
+            {
+                pp = &(*pp)->next;
+            }
+        }
+    }
+}
+
+static bool _sig_is_ident_start(char c)
+{
+    return (c >= 'a' && c <= 'z') ||
+           (c >= 'A' && c <= 'Z') ||
+           c == '_';
+}
+
+static bool _sig_is_ident_char(char c)
+{
+    return _sig_is_ident_start(c) || (c >= '0' && c <= '9');
+}
+
+static const char *_sig_skip_ws(const char *p)
+{
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+    {
+        p++;
+    }
+    return p;
+}
+
+static hash_class_t *_sig_named_type(const char *name, u32 len)
+{
+    char buf[32];
+
+    if (len == 0 || len >= sizeof(buf))
+    {
+        return (0);
+    }
+
+    memcpy(buf, name, len);
+    buf[len] = '\0';
+
+    if (strcmp(buf, "U0") == 0)
+    {
+        return type_from_name("void");
+    }
+
+    if (strcmp(buf, "ptr") == 0)
+    {
+        return type_ptr_to(type_from_name("void"));
+    }
+
+    if (strcmp(buf, "str") == 0)
+    {
+        return type_ptr_to(type_from_name("u8"));
+    }
+
+    return type_from_name(buf);
+}
+
+static hash_class_t *_sig_parse_type(const char **pp)
+{
+    const char *p = _sig_skip_ws(*pp);
+    const char *start = p;
+    hash_class_t *cls;
+
+    if (!_sig_is_ident_start(*p))
+    {
+        return (0);
+    }
+
+    while (_sig_is_ident_char(*p))
+    {
+        p++;
+    }
+
+    cls = _sig_named_type(start, (u32)(p - start));
+    if (!cls)
+    {
+        *pp = p;
+        return (0);
+    }
+
+    p = _sig_skip_ws(p);
+    while (*p == '*')
+    {
+        cls = type_ptr_to(cls);
+        p++;
+        p = _sig_skip_ws(p);
+    }
+
+    if (_sig_is_ident_start(*p))
+    {
+        while (_sig_is_ident_char(*p))
+        {
+            p++;
+        }
+    }
+
+    *pp = _sig_skip_ws(p);
+    return cls;
+}
+
+static void _sig_append_param(hash_fun_t *hf, hash_class_t *cls)
+{
+    member_lst_t *ml;
+    member_lst_t *tail;
+
+    if (!hf || !cls)
+    {
+        return;
+    }
+
+    ml = (member_lst_t *)calloc(1, sizeof(member_lst_t));
+    if (!ml)
+    {
+        return;
+    }
+
+    ml->member_class = cls;
+    ml->size = 8;
+    ml->flags = MLF_PARAM;
+
+    if (!hf->member_lst)
+    {
+        hf->member_lst = ml;
+    }
+    else
+    {
+        tail = hf->member_lst;
+        while (tail->next)
+        {
+            tail = tail->next;
+        }
+        tail->next = ml;
+    }
+
+    hf->arg_cnt++;
+}
+
+static void _import_sig_params(hash_fun_t *hf, const char *sig)
+{
+    const char *p = sig;
+    const char *arrow;
+
+    if (!hf || !sig)
+    {
+        return;
+    }
+
+    p = sig;
+    while (*p && *p != '(')
+    {
+        p++;
+    }
+    if (*p != '(')
+    {
+        p = (0);
+    }
+    if (p)
+    {
+        p++;
+        for (;;)
+        {
+            hash_class_t *param_class;
+
+            p = _sig_skip_ws(p);
+            if (*p == '\0' || *p == ')')
+            {
+                break;
+            }
+
+            if (p[0] == '.' && p[1] == '.' && p[2] == '.')
+            {
+                hf->flags |= Ff_DOT_DOT_DOT;
+                p += 3;
+                break;
+            }
+
+            param_class = _sig_parse_type(&p);
+            if (param_class)
+            {
+                _sig_append_param(hf, param_class);
+            }
+
+            p = _sig_skip_ws(p);
+            if (*p == ',')
+            {
+                p++;
+                continue;
+            }
+
+            if (*p == ')')
+            {
+                break;
+            }
+
+            while (*p && *p != ',' && *p != ')')
+            {
+                p++;
+            }
+        }
+    }
+
+    arrow = sig;
+    while (arrow[0] && !(arrow[0] == '-' && arrow[1] == '>'))
+    {
+        arrow++;
+    }
+    if (!(arrow[0] == '-' && arrow[1] == '>'))
+    {
+        arrow = (0);
+    }
+    if (arrow)
+    {
+        hash_class_t *ret_class;
+
+        arrow += 2;
+        ret_class = _sig_parse_type(&arrow);
+        if (!ret_class)
+        {
+            ret_class = type_from_name("void");
+        }
+        hf->return_class = ret_class;
+    }
+}
+
+/* ==== Import C-registered symbols from sym_table_t ==== */
+
+void hash_import_sym_table(hash_table_t *ht, void *sym_tbl)
+{
+    sym_table_t *st = (sym_table_t *)sym_tbl;
+    if (!st)
+    {
+        return;
+    }
+
+    for (u32 i = 0; i < SYM_HASH_BUCKETS; i++)
+    {
+        symbol_t *sym = st->buckets[i];
+        while (sym)
+        {
+            if (sym->type == SYM_FUNC)
+            {
+                hash_fun_t *hf = (hash_fun_t *)malloc(sizeof(hash_fun_t));
+                if (!hf)
+                {
+                    sym = sym->chain;
+                    continue;
+                }
+                memset(hf, 0, sizeof(hash_fun_t));
+                hf->str = _str_dup(sym->name);
+                hf->type = HTT_FUN;
+                hf->flags = Ff_C_IMPORT;
+                hf->exe_addr = (void *)sym->addr;
+                if (sym->sig[0])
+                {
+                    _import_sig_params(hf, sym->sig);
+                }
+                hash_add(hf, ht);
+            }
+            else if (sym->type == SYM_VAR)
+            {
+                hash_glbl_var_t *hv = (hash_glbl_var_t *)malloc(sizeof(hash_glbl_var_t));
+                if (!hv)
+                {
+                    sym = sym->chain;
+                    continue;
+                }
+                memset(hv, 0, sizeof(hash_glbl_var_t));
+                hv->str = _str_dup(sym->name);
+                hv->type = HTT_GLBL_VAR;
+                hv->data_addr = (void *)sym->addr;
+                hash_add(hv, ht);
+            }
+            sym = sym->chain;
+        }
+    }
+}
+
+/* ==================================================================== */
+/* sig_render -- build a MOSL signature string from hash_fun_t type info */
+/* Format: "(param_type, param_type, ...) -> ret_type"                  */
+/* ==================================================================== */
+
+static void _sig_append_type(hash_class_t *cls, char *buf, u32 *pos, u32 max)
+{
+    if (!cls || !cls->str)
+    {
+        u32 p = *pos;
+        const char *s = "void";
+        while (*s && p < max - 1)
+        {
+            buf[p++] = *s++;
+        }
+        *pos = p;
+        return;
+    }
+
+    u32 p = *pos;
+    const char *name = cls->str;
+    while (*name && p < max - 1)
+    {
+        buf[p++] = *name++;
+    }
+    for (u32 i = 0; i < cls->ptr_stars_cnt && p < max - 1; i++)
+    {
+        buf[p++] = '*';
+    }
+    *pos = p;
+}
+
+void sig_render(hash_fun_t *hf, char *buf, u32 buf_size)
+{
+    if (!hf || !buf || buf_size == 0)
+    {
+        return;
+    }
+
+    u32 pos = 0;
+    u32 max = buf_size;
+
+    if (pos < max - 1)
+    {
+        buf[pos++] = '(';
+    }
+
+    member_lst_t *p = hf->member_lst;
+    bool first = true;
+    while (p)
+    {
+        if (!first && pos < max - 3)
+        {
+            buf[pos++] = ',';
+            buf[pos++] = ' ';
+        }
+        first = false;
+        _sig_append_type(p->member_class, buf, &pos, max);
+        if (p->str && p->str[0] && pos < max - 2)
+        {
+            buf[pos++] = ' ';
+            const char *nm = p->str;
+            while (*nm && pos < max - 1)
+            {
+                buf[pos++] = *nm++;
+            }
+        }
+        p = p->next;
+    }
+
+    if (hf->flags & Ff_DOT_DOT_DOT)
+    {
+        if (!first && pos < max - 3)
+        {
+            buf[pos++] = ',';
+            buf[pos++] = ' ';
+        }
+        if (pos < max - 4)
+        {
+            buf[pos++] = '.';
+            buf[pos++] = '.';
+            buf[pos++] = '.';
+        }
+    }
+
+    if (pos < max - 1)
+    {
+        buf[pos++] = ')';
+    }
+
+    const char *arrow = " -> ";
+    while (*arrow && pos < max - 1)
+    {
+        buf[pos++] = *arrow++;
+    }
+
+    _sig_append_type(hf->return_class, buf, &pos, max);
+
+    buf[pos] = '\0';
+}

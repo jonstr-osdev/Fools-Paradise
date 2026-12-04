@@ -1,0 +1,192 @@
+#ifndef MOSL_GFX_CAMERA_PATH
+#define MOSL_GFX_CAMERA_PATH
+
+#include "/lib/gfx/camera.mosl"
+
+/* ================================================================ */
+/* _gfx_catmull_rom -- Catmull-Rom spline (tau = 0.5)               */
+/* ================================================================ */
+
+f64 _gfx_catmull_rom(f64 p0, f64 p1, f64 p2, f64 p3, f64 t)
+{
+    f64 t2 = t * t;
+    f64 t3 = t2 * t;
+
+    f64 a = -0.5 * p0 + 1.5 * p1 - 1.5 * p2 + 0.5 * p3;
+    f64 b = p0 - 2.5 * p1 + 2.0 * p2 - 0.5 * p3;
+    f64 cr = -0.5 * p0 + 0.5 * p2;
+
+    return a * t3 + b * t2 + cr * t + p1;
+}
+
+/* ================================================================ */
+/* _gfx_lerp_angle -- shortest-arc linear interpolation (radians)   */
+/* ================================================================ */
+
+f64 _gfx_lerp_angle(f64 a, f64 b, f64 t)
+{
+    f64 diff = b - a;
+    while (diff > PI_F) { diff = diff - 2.0 * PI_F; }
+    while (diff < -PI_F) { diff = diff + 2.0 * PI_F; }
+    return a + diff * t;
+}
+
+/* ================================================================ */
+/* gfx_camera_path_t -- SoA layout for max compatibility            */
+/* ================================================================ */
+
+struct gfx_camera_path_t {
+    f64 *px;
+    f64 *py;
+    f64 *pz;
+    f64 *yaws;
+    f64 *pitches;
+    i64 count;
+    f64 segment_duration;
+    f64 elapsed;
+    bool active;
+    bool loop;
+};
+
+/* ================================================================ */
+/* lifecycle                                                        */
+/* ================================================================ */
+
+gfx_camera_path_t *gfx_camera_path_new(f64 seg_dur)
+{
+    gfx_camera_path_t *p = c::malloc(128);
+    p->px = c::malloc(512);
+    p->py = c::malloc(512);
+    p->pz = c::malloc(512);
+    p->yaws = c::malloc(512);
+    p->pitches = c::malloc(512);
+    p->count = 0;
+    p->segment_duration = seg_dur;
+    p->elapsed = 0.0;
+    p->active = false;
+    p->loop = false;
+    return p;
+}
+
+void gfx_camera_path_del(gfx_camera_path_t *p)
+{
+    c::free(p->px);
+    c::free(p->py);
+    c::free(p->pz);
+    c::free(p->yaws);
+    c::free(p->pitches);
+    c::free(p);
+}
+
+/* ================================================================ */
+/* gfx_camera_path_add -- append waypoint (max 64)                  */
+/* ================================================================ */
+
+void gfx_camera_path_add(gfx_camera_path_t *p,
+    vec3_f_t pos, f64 yaw, f64 pitch)
+{
+    if (p->count >= 64) { return; }
+
+    i64 i = p->count;
+    *(p->px + i) = pos.x;
+    *(p->py + i) = pos.y;
+    *(p->pz + i) = pos.z;
+    *(p->yaws + i) = yaw;
+    *(p->pitches + i) = pitch;
+    p->count = p->count + 1;
+}
+
+/* ================================================================ */
+/* start / stop                                                     */
+/* ================================================================ */
+
+void gfx_camera_path_start(gfx_camera_path_t *p)
+{
+    p->elapsed = 0.0;
+    p->active = true;
+}
+
+void gfx_camera_path_stop(gfx_camera_path_t *p)
+{
+    p->active = false;
+}
+
+/* ================================================================ */
+/* gfx_camera_path_update -- advance by dt, apply to camera         */
+/* Returns false when path is inactive or has < 2 waypoints.        */
+/* Position: Catmull-Rom spline.  Orientation: shortest-arc lerp.   */
+/* ================================================================ */
+
+bool gfx_camera_path_update(gfx_camera_path_t *p, f64 dt,
+    gfx_camera_t *cam)
+{
+    if (!p->active || p->count < 2) { return false; }
+
+    p->elapsed = p->elapsed + dt;
+
+    f64 total_dur = (p->count - 1) * p->segment_duration;
+
+    if (p->elapsed >= total_dur)
+    {
+        if (p->loop)
+        {
+            while (p->elapsed >= total_dur)
+            {
+                p->elapsed = p->elapsed - total_dur;
+            }
+        }
+        else
+        {
+            p->elapsed = total_dur;
+            p->active = false;
+        }
+    }
+
+    f64 seg_f = p->elapsed / p->segment_duration;
+    i64 seg = seg_f;
+    f64 t = seg_f - seg;
+
+    if (seg >= p->count - 1)
+    {
+        seg = p->count - 2;
+        t = 1.0;
+    }
+
+    i64 i0 = seg - 1;
+    i64 i1 = seg;
+    i64 i2 = seg + 1;
+    i64 i3 = seg + 2;
+
+    if (i0 < 0) { i0 = 0; }
+    if (i3 >= p->count) { i3 = p->count - 1; }
+
+    cam->position.x = _gfx_catmull_rom(
+        *(p->px + i0), *(p->px + i1), *(p->px + i2), *(p->px + i3), t);
+    cam->position.y = _gfx_catmull_rom(
+        *(p->py + i0), *(p->py + i1), *(p->py + i2), *(p->py + i3), t);
+    cam->position.z = _gfx_catmull_rom(
+        *(p->pz + i0), *(p->pz + i1), *(p->pz + i2), *(p->pz + i3), t);
+
+    cam->yaw = _gfx_lerp_angle(*(p->yaws + i1), *(p->yaws + i2), t);
+    cam->pitch = _gfx_lerp_angle(*(p->pitches + i1), *(p->pitches + i2), t);
+
+    gfx_camera_update_vectors(cam);
+    return true;
+}
+
+/* ================================================================ */
+/* gfx_camera_path_progress -- normalized progress [0..1]           */
+/* ================================================================ */
+
+f64 gfx_camera_path_progress(gfx_camera_path_t *p)
+{
+    if (p->count < 2) { return 0.0; }
+
+    f64 total_dur = (p->count - 1) * p->segment_duration;
+
+    if (total_dur <= 0.0) { return 0.0; }
+
+    return clamp_f(p->elapsed / total_dur, 0.0, 1.0);
+}
+
+#endif

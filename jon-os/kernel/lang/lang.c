@@ -1,0 +1,707 @@
+/*************************************************************************************//*
+/
+/ JON-STR 03-13-2026
+/  - Compiler core -- compiler_entry, exec_cmd_line, lex_stmt_to_bin, lang_init
+/  - TempleOS model: ExePutS → CmpCtrlNew → ExeCmdLine → CmpCtrlDel
+/
+*//*************************************************************************************/
+
+#include "lang/lang.h"
+#include "drivers/keyboard.h"
+#include "task/task.h"
+#include "sym/sym.h"
+#include "fs/fpfs.h"
+#include "stdlib/stdlib.h"
+#include "stdlib/string.h"
+#include "stdlib/stdio.h"
+#include "dbg.h"
+
+/* Root hash table -- types + keywords, allocated from kernel boot heap.
+   Per-task tables chain to this via parent pointer. */
+static hash_table_t *_root_ht = (0);
+
+/* JIT abort -- setjmp/longjmp target for Ctrl+Shift+C in non-debug paths */
+jmp_buf_t    g_jit_abort_buf;
+volatile int g_jit_abort_active = 0;
+void        *g_jit_abort_task   = (0);
+
+/* ==================================================================== */
+/* lang_init -- called once at boot from kmain                          */
+/* ==================================================================== */
+
+void lang_init(void)
+{
+    if (_root_ht)
+    {
+        return;
+    }
+    _root_ht = hash_table_new(256, (0));
+    type_init(_root_ht);
+    keyword_init(_root_ht);
+}
+
+hash_table_t *lang_get_root_ht(void)
+{
+    return _root_ht;
+}
+
+/* ==================================================================== */
+/* compiler_ctx_new / compiler_ctx_del                                 */
+/* ==================================================================== */
+
+compiler_ctx_t *compiler_ctx_new(char *source, u32 flags, char *filename)
+{
+    compiler_ctx_t *cc = (compiler_ctx_t *)calloc(1, sizeof(compiler_ctx_t));
+    if (!cc)
+    {
+        return (0);
+    }
+
+    cc->flags = flags;
+
+    /* Use per-task hash table if available, else fall back to root */
+    task_t *cur = task_current();
+    cc->global_syms = (cur && cur->ht) ? cur->ht : _root_ht;
+
+    /* Init IC sentinel */
+    cc->ic_head.next = &cc->ic_head;
+    cc->ic_head.prev = &cc->ic_head;
+
+    /* Push source onto include stack */
+    cc->src = source;
+    cc->pos = source;
+    cc->filename = filename ? filename : "<input>";
+    cc->line_num = 1;
+
+    /* Wire code heap from current task */
+    task_t *t = task_current();
+    if (t)
+    {
+        cc->code_heap = &t->code_heap;
+    }
+
+    return cc;
+}
+
+void compiler_ctx_del(compiler_ctx_t *cc)
+{
+    if (!cc)
+    {
+        return;
+    }
+
+    /* Free include stack entries */
+    include_stk_t *stk = cc->include_stk;
+    while (stk)
+    {
+        include_stk_t *next = stk->next;
+        free(stk);
+        stk = next;
+    }
+
+    /* Free IC stack */
+    ic_ctx_stk_t *ics = cc->ic_stk;
+    while (ics)
+    {
+        ic_ctx_stk_t *next = ics->next;
+        free(ics);
+        ics = next;
+    }
+
+    /* Free IC nodes still on list */
+    ic_init(cc);
+
+    /* Free local var list */
+    member_lst_t *local = cc->local_vars;
+    while (local)
+    {
+        member_lst_t *next = local->next;
+        if (local->str)
+        {
+            free(local->str);
+        }
+        free(local);
+        local = next;
+    }
+
+    /* Free PMT buffer if allocated */
+    if (cc->pmt_buf)
+    {
+        free(cc->pmt_buf);
+    }
+
+    free(cc);
+}
+
+/* ==================================================================== */
+/* _is_func_def -- peek ahead to detect TYPE IDENT '('                  */
+/* ==================================================================== */
+
+static bool _is_func_def(compiler_ctx_t *cc)
+{
+    /* Current token must be a type keyword or a known type ident */
+    tok_kind_t t = cc->token;
+    if (t < TOK_KW_VOID || t > TOK_KW_BOOL)
+    {
+        if (t == TOK_IDENT)
+        {
+            hash_entry_t *he = (hash_entry_t *)_ns_find(cc, cc->cur_str_buf,
+                                                         HTT_CLASS | HTT_INTERNAL_TYPE);
+            if (!he)
+            {
+                /* Peek for qualified type ns::Type */
+                char *save_pos2 = cc->pos;
+                u32 save_line2 = cc->line_num;
+                tok_kind_t save_tok2 = cc->token;
+                token_val_t save_val2 = cc->token_val;
+                hash_entry_t *save_he2 = cc->hash_entry;
+                char save_buf2[CUR_STR_BUF_SIZE];
+                memcpy(save_buf2, cc->cur_str_buf, sizeof(cc->cur_str_buf));
+
+                char ns_name[CUR_STR_BUF_SIZE];
+                memcpy(ns_name, cc->cur_str_buf, sizeof(cc->cur_str_buf));
+                lex(cc);
+                bool found_qual = false;
+                if (cc->token == TOK_SCOPE)
+                {
+                    lex(cc);
+                    if (cc->token == TOK_IDENT)
+                    {
+                        char mangled[CUR_STR_BUF_SIZE];
+                        snprintf(mangled, sizeof(mangled), "%s::%s", ns_name, cc->cur_str_buf);
+                        he = (hash_entry_t *)hash_find(mangled, cc->global_syms,
+                                                       HTT_CLASS | HTT_INTERNAL_TYPE);
+                        if (he)
+                        {
+                            found_qual = true;
+                        }
+                    }
+                }
+
+                /* Restore regardless */
+                cc->pos = save_pos2;
+                cc->line_num = save_line2;
+                cc->token = save_tok2;
+                cc->token_val = save_val2;
+                cc->hash_entry = save_he2;
+                memcpy(cc->cur_str_buf, save_buf2, sizeof(cc->cur_str_buf));
+
+                if (!found_qual)
+                {
+                    return false;
+                }
+            }
+        }
+        else
+        {
+            return false;
+        }
+    }
+
+    /* Save lexer state -- peek ahead */
+    char *save_pos = cc->pos;
+    u32 save_line = cc->line_num;
+    tok_kind_t save_tok = cc->token;
+    token_val_t save_val = cc->token_val;
+    hash_entry_t *save_he = cc->hash_entry;
+    char save_buf[CUR_STR_BUF_SIZE];
+    memcpy(save_buf, cc->cur_str_buf, sizeof(cc->cur_str_buf));
+
+    /* Advance: skip type keyword (and :: IDENT if qualified) */
+    lex(cc);
+    if (cc->token == TOK_SCOPE)
+    {
+        lex(cc);  /* :: */
+        if (cc->token == TOK_IDENT)
+        {
+            lex(cc);  /* type name */
+        }
+    }
+
+    /* Skip pointer stars */
+    while (cc->token == TOK_STAR)
+    {
+        lex(cc);
+    }
+
+    /* Must be IDENT */
+    bool is_func = false;
+    if (cc->token == TOK_IDENT)
+    {
+        lex(cc);
+        /* Must be '(' for function def */
+        if (cc->token == TOK_LPAREN)
+        {
+            is_func = true;
+        }
+    }
+
+    /* Restore lexer state */
+    cc->pos = save_pos;
+    cc->line_num = save_line;
+    cc->token = save_tok;
+    cc->token_val = save_val;
+    cc->hash_entry = save_he;
+    memcpy(cc->cur_str_buf, save_buf, sizeof(cc->cur_str_buf));
+
+    return is_func;
+}
+
+/* ==================================================================== */
+/* lex_stmt_to_bin -- compile ONE top-level statement                   */
+/* ==================================================================== */
+
+void *lex_stmt_to_bin(compiler_ctx_t *cc, i64 *out_size)
+{
+    cc->last_was_expr = false;
+    cc->last_call_void = false;
+
+    /* extern declaration: extern TYPE NAME(params); */
+    if (cc->token == TOK_KW_EXTERN)
+    {
+        lex(cc);  /* consume 'extern' */
+        cc->extern_prefix = true;
+        if (_is_func_def(cc))
+        {
+            prs_fun(cc);
+            cc->extern_prefix = false;
+            if (out_size)
+            {
+                *out_size = 0;
+            }
+            return (0);
+        }
+        cc->extern_prefix = false;
+        lang_error(cc, "expected function declaration after 'extern'");
+        if (out_size)
+        {
+            *out_size = 0;
+        }
+        return (0);
+    }
+
+    /* Detect function definition: TYPE [*...] IDENT '(' */
+    if (_is_func_def(cc))
+    {
+        prs_fun(cc);
+        if (out_size)
+        {
+            *out_size = 0;
+        }
+        return (0);
+    }
+
+    /* Detect global var or struct/enum at top level */
+    if (cc->token == TOK_KW_NAMESPACE)
+    {
+        prs_namespace(cc);
+        if (out_size)
+        {
+            *out_size = 0;
+        }
+        return (0);
+    }
+
+    /* 'using' directive: using <namespace>; */
+    if (cc->token == TOK_KW_USING)
+    {
+        lex(cc);  /* consume 'using' */
+        if (cc->token != TOK_IDENT)
+        {
+            lang_error(cc, "expected namespace name after 'using'");
+        }
+        else
+        {
+            strncpy(cc->using_namespace, cc->cur_str_buf,
+                    sizeof(cc->using_namespace) - 1);
+            cc->using_namespace[sizeof(cc->using_namespace) - 1] = '\0';
+            lex(cc);  /* consume namespace name */
+            if (cc->token == TOK_SEMICOLON)
+            {
+                lex(cc);
+            }
+        }
+        if (out_size)
+        {
+            *out_size = 0;
+        }
+        return (0);
+    }
+
+    if (cc->token == TOK_KW_STRUCT || cc->token == TOK_KW_UNION)
+    {
+        prs_class(cc);
+        if (out_size)
+        {
+            *out_size = 0;
+        }
+        return (0);
+    }
+    if (cc->token == TOK_KW_ENUM)
+    {
+        prs_enum(cc);
+        if (out_size)
+        {
+            *out_size = 0;
+        }
+        return (0);
+    }
+
+    /* Top-level typedef: dispatches through prs_stmt */
+    if (cc->token == TOK_KW_TYPEDEF)
+    {
+        ic_init(cc);
+        prs_stmt(cc);
+        if (out_size)
+        {
+            *out_size = 0;
+        }
+        return (0);
+    }
+
+    /* Top-level 'const' qualifier -- consume, then proceed to var/func detection */
+    if (cc->token == TOK_KW_CONST)
+    {
+        lex(cc);
+    }
+
+    /* Global variable declaration: TYPE [*...] IDENT (not followed by '(') */
+    {
+        bool is_type = false;
+        if (cc->token >= TOK_KW_VOID && cc->token <= TOK_KW_BOOL)
+        {
+            is_type = true;
+        }
+        else if (cc->token == TOK_IDENT)
+        {
+            hash_entry_t *he = (hash_entry_t *)_ns_find(cc, cc->cur_str_buf,
+                                                         HTT_CLASS | HTT_INTERNAL_TYPE);
+            if (he)
+            {
+                is_type = true;
+            }
+            else
+            {
+                /* Check for qualified type: ns::Type */
+                char *s_pos = cc->pos;
+                u32 s_line = cc->line_num;
+                tok_kind_t s_tok = cc->token;
+                token_val_t s_val = cc->token_val;
+                hash_entry_t *s_he = cc->hash_entry;
+                char s_buf[CUR_STR_BUF_SIZE];
+                memcpy(s_buf, cc->cur_str_buf, sizeof(cc->cur_str_buf));
+
+                char ns_name[CUR_STR_BUF_SIZE];
+                memcpy(ns_name, cc->cur_str_buf, sizeof(cc->cur_str_buf));
+                lex(cc);
+                if (cc->token == TOK_SCOPE)
+                {
+                    lex(cc);
+                    if (cc->token == TOK_IDENT)
+                    {
+                        char mangled[CUR_STR_BUF_SIZE];
+                        snprintf(mangled, sizeof(mangled), "%s::%s", ns_name, cc->cur_str_buf);
+                        he = (hash_entry_t *)hash_find(mangled, cc->global_syms,
+                                                       HTT_CLASS | HTT_INTERNAL_TYPE);
+                        if (he)
+                        {
+                            is_type = true;
+                        }
+                    }
+                }
+
+                /* Restore lexer state -- prs_glbl_var_lst will re-parse */
+                cc->pos = s_pos;
+                cc->line_num = s_line;
+                cc->token = s_tok;
+                cc->token_val = s_val;
+                cc->hash_entry = s_he;
+                memcpy(cc->cur_str_buf, s_buf, sizeof(cc->cur_str_buf));
+            }
+        }
+        if (is_type)
+        {
+            prs_glbl_var_lst(cc);
+            if (out_size)
+            {
+                *out_size = 0;
+            }
+            return (0);
+        }
+    }
+
+    /* Top-level expression/statement -- discard any pending doc comment */
+    cc->doc_buf_len = 0;
+
+    switch (cc->token)
+    {
+    case TOK_KW_IF: case TOK_KW_WHILE: case TOK_KW_FOR: case TOK_KW_DO:
+    case TOK_KW_SWITCH: case TOK_KW_RETURN: case TOK_KW_BREAK:
+    case TOK_KW_CONTINUE: case TOK_KW_GOTO: case TOK_KW_UNSAFE:
+    case TOK_KW_ASM: case TOK_KW_STATIC: case TOK_LBRACE:
+    case TOK_SEMICOLON: case TOK_EOF:
+        break;
+    default:
+        cc->last_was_expr = true;
+        break;
+    }
+
+    ic_init(cc);
+    cc->frame_min_offset = 0;
+    ic_add(cc, IC_ENTER, 0, (0));
+    ic_node_t *enter_node = cc->ic_head.prev;
+    prs_stmt(cc);
+    ic_add(cc, IC_LEAVE, 0, (0));
+
+    /* Compute frame size from top-level locals (e.g. for-loop inits) */
+    i64 frame_size = 0;
+    member_lst_t *lv = cc->local_vars;
+    while (lv)
+    {
+        i64 end = -(lv->offset);
+        if (end > frame_size)
+        {
+            frame_size = end;
+        }
+        lv = lv->next;
+    }
+    /* Account for scoped locals freed by block restore (inner for-loop vars) */
+    if (-cc->frame_min_offset > frame_size)
+    {
+        frame_size = -cc->frame_min_offset;
+    }
+    frame_size = (frame_size + 15) & ~15;
+    enter_node->ic_data = frame_size;
+
+    /* Free locals -- scoped to this statement */
+    member_lst_t *tmp = cc->local_vars;
+    while (tmp)
+    {
+        member_lst_t *nx = tmp->next;
+        if (tmp->str)
+        {
+            free(tmp->str);
+        }
+        free(tmp);
+        tmp = nx;
+    }
+    cc->local_vars = (0);
+
+    if (cc->error_cnt > 0)
+    {
+        if (out_size)
+        {
+            *out_size = 0;
+        }
+        return (0);
+    }
+
+    void *code = coc_compile(cc, out_size, (0), (0));
+    return code;
+}
+
+/* ==================================================================== */
+/* exec_cmd_line -- the JIT loop: while (token != EOF) lex_stmt_to_bin  */
+/* ==================================================================== */
+
+void exec_cmd_line(compiler_ctx_t *cc)
+{
+    lex(cc);
+
+    while (cc->token != TOK_EOF)
+    {
+        /* Stale semicolon left by _expect_semi PMT no-advance:
+           just lex forward (this triggers the next PMT prompt
+           AFTER the previous statement has already executed). */
+        if (cc->token == TOK_SEMICOLON)
+        {
+            lex(cc);
+            continue;
+        }
+
+        cc->error_cnt = 0;
+        i64 code_size = 0;
+        char *pos_before = cc->pos;
+        void *code = lex_stmt_to_bin(cc, &code_size);
+        cc->total_error_cnt += cc->error_cnt;
+
+        if (code && code_size > 0 && cc->error_cnt == 0)
+        {
+            /* Fire pre-exec hook (e.g. plant breakpoints before first execution) */
+            if (cc->pre_exec)
+            {
+                cc->pre_exec(cc, cc->pre_exec_data);
+            }
+
+            /* Execute the compiled top-level statement */
+            typedef i64 (*jit_fn)(void);
+            jit_fn fn = (jit_fn)code;
+            dbg_printf("EXEC: fn=%p size=%lld\r\n", code, code_size);
+
+            bool own_abort = !g_jit_abort_active;
+            bool aborted = false;
+            i64 result = 0;
+
+            if (own_abort)
+            {
+                g_jit_break = 0;
+                g_jit_abort_task = task_current();
+                g_jit_abort_active = 1;
+            }
+            if (!own_abort || k_setjmp(&g_jit_abort_buf) == 0)
+            {
+                result = fn();
+                dbg_serial("EXEC: done\r\n");
+            }
+            else
+            {
+                aborted = true;
+                printf("\n*** JIT aborted (Ctrl+Shift+C) ***\n");
+            }
+            if (own_abort)
+            {
+                g_jit_abort_active = 0;
+                g_jit_abort_task = (0);
+            }
+
+            /* Auto-print expression results in REPL mode */
+            if (!aborted && cc->last_was_expr && cc->pmt_fn && !cc->last_call_void)
+            {
+                printf("%d\n", (int)result);
+            }
+        }
+        else if (cc->error_cnt > 0)
+        {
+            dbg_printf("EXEC: skip (errors=%d)\r\n", cc->error_cnt);
+            if (cc->abort_on_error)
+            {
+                break;
+            }
+            /* In PMT mode, drain the rest of the current line so leftover
+               tokens don't cascade into the next statement. */
+            if (cc->pmt_fn)
+            {
+                while (*cc->pos != '\0')
+                {
+                    cc->pos++;
+                }
+                lex(cc);
+            }
+            else if (cc->pos == pos_before)
+            {
+                lex(cc);
+            }
+        }
+    }
+}
+
+/* ==================================================================== */
+/* exec_file -- read FPFS file, push include, JIT-compile it            */
+/* ==================================================================== */
+
+void exec_file(compiler_ctx_t *cc, char *filename)
+{
+    task_t *t = task_current();
+    if (!t)
+    {
+        lang_error(cc, "no current task");
+        return;
+    }
+
+    fpfs_dirent_t ent;
+    if (fpfs_resolve_path(filename, t->cwd_lba, t->cwd_secs, &ent) < 0)
+    {
+        lang_error(cc, "file not found: %s", filename);
+        return;
+    }
+
+    u32 sz = ent.size;
+    char *buf = (char *)malloc(sz + 1);
+    if (!buf)
+    {
+        lang_error(cc, "out of memory loading %s", filename);
+        return;
+    }
+
+    fpfs_read(&ent, buf, sz);
+    buf[sz] = '\0';
+
+    /* Suppress PMT during file execution -- the file has finite content,
+       we must NOT fall through to the interactive prompt when it ends. */
+    char *(*saved_pmt)(void *) = cc->pmt_fn;
+    void  *saved_pmt_ud        = cc->pmt_userdata;
+    cc->pmt_fn       = (0);
+    cc->pmt_userdata = (0);
+
+    lex_include_str(cc, filename, buf);
+    lex(cc);
+
+    while (cc->token != TOK_EOF)
+    {
+        cc->error_cnt = 0;
+        i64 code_size = 0;
+        void *code = lex_stmt_to_bin(cc, &code_size);
+        cc->total_error_cnt += cc->error_cnt;
+        if (code && code_size > 0 && cc->error_cnt == 0)
+        {
+            typedef i64 (*jit_fn)(void);
+            jit_fn fn = (jit_fn)code;
+            fn();
+        }
+        else if (cc->error_cnt > 0 && cc->abort_on_error)
+        {
+            break;
+        }
+    }
+
+    cc->pmt_fn       = saved_pmt;
+    cc->pmt_userdata = saved_pmt_ud;
+}
+
+/* ==================================================================== */
+/* compiler_entry -- top-level entry point for callers (fool, commands)  */
+/* ==================================================================== */
+
+void compiler_entry(void *task, char *source, char *filename)
+{
+    (void)task;
+
+    compiler_ctx_t *cc = compiler_ctx_new(source, CCF_DEBUG, filename);
+    if (!cc)
+    {
+        return;
+    }
+
+    cc->abort_on_error = true;
+
+    g_jit_break = 0;
+    g_jit_abort_task = task_current();
+    g_jit_abort_active = 1;
+    if (k_setjmp(&g_jit_abort_buf) == 0)
+    {
+        exec_cmd_line(cc);
+    }
+    else
+    {
+        printf("\n*** JIT aborted (Ctrl+Shift+C) ***\n");
+    }
+    g_jit_abort_active = 0;
+    g_jit_abort_task = (0);
+
+    compiler_ctx_del(cc);
+}
+
+/* ==================================================================== */
+/* lang_forget -- remove symbols from min_seq onward                    */
+/* ==================================================================== */
+
+void lang_forget(const char *name)
+{
+    task_t *t = task_current();
+    hash_table_t *ht = (t && t->ht) ? t->ht : _root_ht;
+    if (!ht)
+    {
+        return;
+    }
+    hash_remove(name, ht);
+}

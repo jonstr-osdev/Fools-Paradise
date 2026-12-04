@@ -1,0 +1,546 @@
+// test_io.mosl -- IO LIBRARY (getchar, gets, scanf, window input)
+//
+// Uses keyboard_inject() to pre-fill the PS/2 ASCII ring buffer
+// and event_inject_key() to pre-fill the per-task event queue,
+// allowing non-blocking testing of all io:: functions.
+#include "/tests/unit/module/harness.mosl"
+_mod_start("IO");
+
+// flush stale input state before testing:
+// - kb_ascii ring: Fool reads via event queue, so typed commands
+//   (e.g. "run full_test.mosl") leave residual chars in the ring
+// - event queue: real PS/2 keypresses from interactive input leave
+//   stale EV_KEY_PRESS events that would be consumed before injected test data
+c::keyboard_drain();
+u8 *__evq = c::task_events();
+c::event_queue_init(__evq);
+
+// ================================================================
+// SCANCODE CONSTANTS
+// ================================================================
+void test_io_scancodes()
+{
+    _section("IO scancode constants");
+
+    _check(SC_ESCAPE     == 0x01, "sc: ESCAPE=0x01");
+    _check(SC_BACKSPACE  == 0x0E, "sc: BACKSPACE=0x0E");
+    _check(SC_TAB        == 0x0F, "sc: TAB=0x0F");
+    _check(SC_ENTER      == 0x1C, "sc: ENTER=0x1C");
+    _check(SC_LCTRL      == 0x1D, "sc: LCTRL=0x1D");
+    _check(SC_LSHIFT     == 0x2A, "sc: LSHIFT=0x2A");
+    _check(SC_RSHIFT     == 0x36, "sc: RSHIFT=0x36");
+    _check(SC_LALT       == 0x38, "sc: LALT=0x38");
+    _check(SC_CAPSLOCK   == 0x3A, "sc: CAPSLOCK=0x3A");
+    _check(SC_HOME       == 0x47, "sc: HOME=0x47");
+    _check(SC_UP_ARROW   == 0x48, "sc: UP=0x48");
+    _check(SC_PGUP       == 0x49, "sc: PGUP=0x49");
+    _check(SC_LEFT_ARROW == 0x4B, "sc: LEFT=0x4B");
+    _check(SC_RIGHT_ARROW == 0x4D, "sc: RIGHT=0x4D");
+    _check(SC_END        == 0x4F, "sc: END=0x4F");
+    _check(SC_DOWN_ARROW == 0x50, "sc: DOWN=0x50");
+    _check(SC_PGDN       == 0x51, "sc: PGDN=0x51");
+    _check(SC_INSERT     == 0x52, "sc: INSERT=0x52");
+    _check(SC_DELETE     == 0x53, "sc: DELETE=0x53");
+}
+test_io_scancodes();
+
+// ================================================================
+// CONSOLE: getchar
+// ================================================================
+void test_io_getchar()
+{
+    _section("IO getchar");
+
+    // inject single char
+    c::keyboard_inject("A", 1);
+    u8 ch = io::getchar();
+    _check(ch == 'A', "getchar: single A");
+
+    // inject multiple, read one at a time
+    c::keyboard_inject("XYZ", 3);
+    _check(io::getchar() == 'X', "getchar: multi X");
+    _check(io::getchar() == 'Y', "getchar: multi Y");
+    _check(io::getchar() == 'Z', "getchar: multi Z");
+
+    // inject non-printable (tab)
+    c::keyboard_inject("\t", 1);
+    _check(io::getchar() == '\t', "getchar: tab");
+
+    // inject newline
+    c::keyboard_inject("\n", 1);
+    _check(io::getchar() == '\n', "getchar: newline");
+}
+test_io_getchar();
+
+// ================================================================
+// CONSOLE: gets
+// ================================================================
+void test_io_gets()
+{
+    _section("IO gets");
+
+    u8 buf[64];
+
+    // basic line input
+    c::keyboard_inject("hello\n", 6);
+    io::gets(buf, 64);
+    _check(c::strcmp(buf, "hello") == 0, "gets: basic hello");
+
+    // empty line (just enter)
+    c::keyboard_inject("\n", 1);
+    io::gets(buf, 64);
+    _check(c::strcmp(buf, "") == 0, "gets: empty line");
+
+    // carriage return also terminates
+    c::keyboard_inject("foo\r", 4);
+    io::gets(buf, 64);
+    _check(c::strcmp(buf, "foo") == 0, "gets: CR terminator");
+
+    // max length enforcement -- inject 10 chars + newline, buf max 6
+    c::keyboard_inject("abcdefghij\n", 11);
+    io::gets(buf, 6);
+    _check(c::strlen(buf) == 5, "gets: max len=5 chars");
+    _check(buf[0] == 'a', "gets: max buf[0]=a");
+    _check(buf[4] == 'e', "gets: max buf[4]=e");
+    _check(buf[5] == '\0', "gets: max null term");
+    // drain leftover chars from ring
+    i64 drain = 0;
+    while (drain < 10)
+    {
+        u8 leftover = c::keyboard_getchar();
+        if (leftover == 0) { break; }
+        drain++;
+    }
+
+    // backspace support: inject "ab<BS>c\n" -> "ac"
+    u8 bs_input[5];
+    bs_input[0] = 'a';
+    bs_input[1] = 'b';
+    bs_input[2] = 8;      // ASCII backspace
+    bs_input[3] = 'c';
+    bs_input[4] = '\n';
+    c::keyboard_inject(bs_input, 5);
+    io::gets(buf, 64);
+    _check(c::strcmp(buf, "ac") == 0, "gets: backspace ab<BS>c=ac");
+
+    // backspace at start (should be no-op)
+    u8 bs_start[4];
+    bs_start[0] = 8;      // BS at pos 0 -- ignored
+    bs_start[1] = 'x';
+    bs_start[2] = 'y';
+    bs_start[3] = '\n';
+    c::keyboard_inject(bs_start, 4);
+    io::gets(buf, 64);
+    _check(c::strcmp(buf, "xy") == 0, "gets: backspace at start ignored");
+
+    // return value is buf pointer
+    c::keyboard_inject("r\n", 2);
+    u8 *ret = io::gets(buf, 64);
+    _check(ret == buf, "gets: returns buf ptr");
+
+    // control chars below 32 (except \n, \r, BS) are ignored
+    u8 ctrl_input[5];
+    ctrl_input[0] = 'a';
+    ctrl_input[1] = 1;    // SOH -- control char, should be ignored
+    ctrl_input[2] = 2;    // STX -- control char, should be ignored
+    ctrl_input[3] = 'b';
+    ctrl_input[4] = '\n';
+    c::keyboard_inject(ctrl_input, 5);
+    io::gets(buf, 64);
+    _check(c::strcmp(buf, "ab") == 0, "gets: ctrl chars ignored");
+}
+test_io_gets();
+
+// ================================================================
+// CONSOLE: scanf %d / %i
+// ================================================================
+void test_io_scanf_int()
+{
+    _section("IO scanf %d/%i");
+
+    i64 val = 0;
+
+    // basic positive integer
+    c::keyboard_inject("42\n", 3);
+    i64 matched = io::scanf("%d", &val);
+    _check(matched == 1, "scanf_d: matched=1");
+    _check(val == 42, "scanf_d: val=42");
+
+    // negative integer
+    c::keyboard_inject("-123\n", 5);
+    matched = io::scanf("%d", &val);
+    _check(matched == 1, "scanf_d: neg matched=1");
+    _check(val == -123, "scanf_d: val=-123");
+
+    // positive sign
+    c::keyboard_inject("+7\n", 3);
+    matched = io::scanf("%d", &val);
+    _check(matched == 1, "scanf_d: plus matched=1");
+    _check(val == 7, "scanf_d: val=+7");
+
+    // zero
+    c::keyboard_inject("0\n", 2);
+    matched = io::scanf("%d", &val);
+    _check(matched == 1, "scanf_d: zero matched=1");
+    _check(val == 0, "scanf_d: val=0");
+
+    // leading whitespace skipped
+    c::keyboard_inject("  99\n", 5);
+    matched = io::scanf("%d", &val);
+    _check(matched == 1, "scanf_d: ws matched=1");
+    _check(val == 99, "scanf_d: ws val=99");
+
+    // %i is same as %d
+    c::keyboard_inject("55\n", 3);
+    matched = io::scanf("%i", &val);
+    _check(matched == 1, "scanf_i: matched=1");
+    _check(val == 55, "scanf_i: val=55");
+}
+test_io_scanf_int();
+
+// ================================================================
+// CONSOLE: scanf %u
+// ================================================================
+void test_io_scanf_uint()
+{
+    _section("IO scanf %u");
+
+    i64 val = 0;
+
+    c::keyboard_inject("999\n", 4);
+    i64 matched = io::scanf("%u", &val);
+    _check(matched == 1, "scanf_u: matched=1");
+    _check(val == 999, "scanf_u: val=999");
+
+    c::keyboard_inject("0\n", 2);
+    matched = io::scanf("%u", &val);
+    _check(matched == 1, "scanf_u: zero matched=1");
+    _check(val == 0, "scanf_u: val=0");
+}
+test_io_scanf_uint();
+
+// ================================================================
+// CONSOLE: scanf %x / %X
+// ================================================================
+void test_io_scanf_hex()
+{
+    _section("IO scanf %x");
+
+    i64 val = 0;
+
+    // lowercase hex
+    c::keyboard_inject("ff\n", 3);
+    i64 matched = io::scanf("%x", &val);
+    _check(matched == 1, "scanf_x: ff matched=1");
+    _check(val == 255, "scanf_x: ff=255");
+
+    // uppercase hex
+    c::keyboard_inject("AB\n", 3);
+    matched = io::scanf("%X", &val);
+    _check(matched == 1, "scanf_X: AB matched=1");
+    _check(val == 171, "scanf_X: AB=171");
+
+    // with 0x prefix
+    c::keyboard_inject("0xff\n", 5);
+    matched = io::scanf("%x", &val);
+    _check(matched == 1, "scanf_x: 0xff matched=1");
+    _check(val == 255, "scanf_x: 0xff=255");
+
+    // with 0X prefix
+    c::keyboard_inject("0X1A\n", 5);
+    matched = io::scanf("%x", &val);
+    _check(matched == 1, "scanf_x: 0X1A matched=1");
+    _check(val == 26, "scanf_x: 0X1A=26");
+
+    // zero
+    c::keyboard_inject("0\n", 2);
+    matched = io::scanf("%x", &val);
+    _check(matched == 1, "scanf_x: 0 matched=1");
+    _check(val == 0, "scanf_x: 0=0");
+
+    // mixed case digits
+    c::keyboard_inject("aB3\n", 4);
+    matched = io::scanf("%x", &val);
+    _check(matched == 1, "scanf_x: aB3 matched=1");
+    _check(val == 0xAB3, "scanf_x: aB3=0xAB3");
+}
+test_io_scanf_hex();
+
+// ================================================================
+// CONSOLE: scanf %s
+// ================================================================
+void test_io_scanf_str()
+{
+    _section("IO scanf %s");
+
+    u8 sbuf[64];
+
+    // basic word
+    c::keyboard_inject("hello\n", 6);
+    i64 matched = io::scanf("%s", sbuf);
+    _check(matched == 1, "scanf_s: matched=1");
+    _check(c::strcmp(sbuf, "hello") == 0, "scanf_s: hello");
+
+    // word terminated by space
+    c::keyboard_inject("foo bar", 7);
+    matched = io::scanf("%s", sbuf);
+    _check(matched == 1, "scanf_s: foo matched=1");
+    _check(c::strcmp(sbuf, "foo") == 0, "scanf_s: foo");
+    // drain leftover "bar"
+    i64 drain = 0;
+    while (drain < 10)
+    {
+        u8 leftover = c::keyboard_getchar();
+        if (leftover == 0) { break; }
+        drain++;
+    }
+}
+test_io_scanf_str();
+
+// ================================================================
+// CONSOLE: scanf %c
+// ================================================================
+void test_io_scanf_char()
+{
+    _section("IO scanf %c");
+
+    u8 ch = 0;
+    c::keyboard_inject("Q", 1);
+    i64 matched = io::scanf("%c", &ch);
+    _check(matched == 1, "scanf_c: matched=1");
+    _check(ch == 'Q', "scanf_c: ch=Q");
+}
+test_io_scanf_char();
+
+// ================================================================
+// CONSOLE: scanf multiple specifiers
+// ================================================================
+void test_io_scanf_multi()
+{
+    _section("IO scanf multi");
+
+    i64 num = 0;
+    u8 word[64];
+
+    // "%d %s"
+    c::keyboard_inject("42 hello\n", 9);
+    i64 matched = io::scanf("%d %s", &num, word);
+    _check(matched == 2, "scanf_multi: matched=2");
+    _check(num == 42, "scanf_multi: num=42");
+    _check(c::strcmp(word, "hello") == 0, "scanf_multi: word=hello");
+
+    // "%d %d"
+    i64 a = 0;
+    i64 b = 0;
+    c::keyboard_inject("10 20\n", 6);
+    matched = io::scanf("%d %d", &a, &b);
+    _check(matched == 2, "scanf_multi: 2d matched=2");
+    _check(a == 10, "scanf_multi: a=10");
+    _check(b == 20, "scanf_multi: b=20");
+
+    // return value is count of matched items
+    c::keyboard_inject("7\n", 2);
+    matched = io::scanf("%d", &a);
+    _check(matched == 1, "scanf_multi: retval=1");
+}
+test_io_scanf_multi();
+
+// ================================================================
+// WINDOW: wgetchar
+// ================================================================
+void test_io_wgetchar()
+{
+    _section("IO wgetchar");
+
+    u8 *q = c::task_events();
+
+    // inject key event: scancode=0x20, ascii='A', mods=0
+    c::event_inject_key(q, 0x20, 'A', 0);
+    u8 ch = io::wgetchar();
+    _check(ch == 'A', "wgetchar: A");
+
+    // inject lowercase
+    c::event_inject_key(q, 0x20, 'z', 0);
+    ch = io::wgetchar();
+    _check(ch == 'z', "wgetchar: z");
+
+    // inject digit
+    c::event_inject_key(q, 0x02, '1', 0);
+    ch = io::wgetchar();
+    _check(ch == '1', "wgetchar: digit 1");
+}
+test_io_wgetchar();
+
+// ================================================================
+// WINDOW: wgetkey
+// ================================================================
+void test_io_wgetkey()
+{
+    _section("IO wgetkey");
+
+    u8 *q = c::task_events();
+
+    // inject: scancode=0x1C (ENTER), ascii='\n', mods=0
+    c::event_inject_key(q, 0x1C, '\n', 0);
+    u32 k = io::wgetkey();
+    u8 sc = (k >> 16) & 0xFF;
+    u8 mods = (k >> 8) & 0xFF;
+    u8 ascii = k & 0xFF;
+    _check(sc == 0x1C, "wgetkey: scancode=ENTER");
+    _check(ascii == '\n', "wgetkey: ascii=newline");
+    _check(mods == 0, "wgetkey: mods=0");
+
+    // inject with modifiers: Ctrl+A
+    c::event_inject_key(q, 0x1E, 'a', 1);  // MOD_CTRL=1
+    k = io::wgetkey();
+    sc = (k >> 16) & 0xFF;
+    mods = (k >> 8) & 0xFF;
+    ascii = k & 0xFF;
+    _check(sc == 0x1E, "wgetkey: scancode=0x1E");
+    _check(ascii == 'a', "wgetkey: ascii=a");
+    _check(mods == 1, "wgetkey: mods=CTRL");
+}
+test_io_wgetkey();
+
+// ================================================================
+// WINDOW: wgets
+// ================================================================
+void test_io_wgets()
+{
+    _section("IO wgets");
+
+    u8 *q = c::task_events();
+    u8 buf[64];
+
+    // create a test window for output
+    u8 *tw = c::win_create(200, 100);
+
+    // basic line input: inject "hi" + ENTER
+    c::event_inject_key(q, 0x23, 'h', 0);
+    c::event_inject_key(q, 0x17, 'i', 0);
+    c::event_inject_key(q, SC_ENTER, '\n', 0);
+    io::wgets(tw, buf, 64);
+    _check(c::strcmp(buf, "hi") == 0, "wgets: basic hi");
+
+    // empty (just enter)
+    c::event_inject_key(q, SC_ENTER, '\n', 0);
+    io::wgets(tw, buf, 64);
+    _check(c::strcmp(buf, "") == 0, "wgets: empty");
+
+    // backspace: inject a, b, BS, c, ENTER -> "ac"
+    c::event_inject_key(q, 0x1E, 'a', 0);
+    c::event_inject_key(q, 0x30, 'b', 0);
+    c::event_inject_key(q, SC_BACKSPACE, 8, 0);
+    c::event_inject_key(q, 0x2E, 'c', 0);
+    c::event_inject_key(q, SC_ENTER, '\n', 0);
+    io::wgets(tw, buf, 64);
+    _check(c::strcmp(buf, "ac") == 0, "wgets: backspace ab<BS>c=ac");
+
+    // max length enforcement
+    c::event_inject_key(q, 0x1E, 'a', 0);
+    c::event_inject_key(q, 0x30, 'b', 0);
+    c::event_inject_key(q, 0x2E, 'c', 0);
+    c::event_inject_key(q, 0x20, 'd', 0);
+    c::event_inject_key(q, 0x12, 'e', 0);
+    c::event_inject_key(q, SC_ENTER, '\n', 0);
+    io::wgets(tw, buf, 4);    // max=4 -> reads 3 chars + null
+    _check(c::strlen(buf) == 3, "wgets: max len=3");
+    _check(buf[0] == 'a', "wgets: max buf[0]=a");
+    _check(buf[2] == 'c', "wgets: max buf[2]=c");
+    // drain leftover events
+    while (c::event_poll_key(q) != 0) {}
+}
+test_io_wgets();
+
+// ================================================================
+// WINDOW: wscanf %d
+// ================================================================
+void test_io_wscanf_int()
+{
+    _section("IO wscanf %d");
+
+    u8 *q = c::task_events();
+    u8 *tw = c::win_create(200, 100);
+    i64 val = 0;
+
+    // inject "42" + non-digit terminator
+    c::event_inject_key(q, 0x05, '4', 0);
+    c::event_inject_key(q, 0x03, '2', 0);
+    c::event_inject_key(q, SC_ENTER, '\n', 0);
+    i64 matched = io::wscanf(tw, "%d", &val);
+    _check(matched == 1, "wscanf_d: matched=1");
+    _check(val == 42, "wscanf_d: val=42");
+
+    // negative
+    c::event_inject_key(q, 0x0C, '-', 0);
+    c::event_inject_key(q, 0x02, '1', 0);
+    c::event_inject_key(q, SC_ENTER, '\n', 0);
+    matched = io::wscanf(tw, "%d", &val);
+    _check(matched == 1, "wscanf_d: neg matched=1");
+    _check(val == -1, "wscanf_d: val=-1");
+}
+test_io_wscanf_int();
+
+// ================================================================
+// WINDOW: wscanf %x
+// ================================================================
+void test_io_wscanf_hex()
+{
+    _section("IO wscanf %x");
+
+    u8 *q = c::task_events();
+    u8 *tw = c::win_create(200, 100);
+    i64 val = 0;
+
+    // inject "ff" + terminator
+    c::event_inject_key(q, 0x21, 'f', 0);
+    c::event_inject_key(q, 0x21, 'f', 0);
+    c::event_inject_key(q, SC_ENTER, '\n', 0);
+    i64 matched = io::wscanf(tw, "%x", &val);
+    _check(matched == 1, "wscanf_x: ff matched=1");
+    _check(val == 255, "wscanf_x: ff=255");
+}
+test_io_wscanf_hex();
+
+// ================================================================
+// WINDOW: wscanf %s
+// ================================================================
+void test_io_wscanf_str()
+{
+    _section("IO wscanf %s");
+
+    u8 *q = c::task_events();
+    u8 *tw = c::win_create(200, 100);
+    u8 sbuf[64];
+
+    // inject "test" + newline
+    c::event_inject_key(q, 0x14, 't', 0);
+    c::event_inject_key(q, 0x12, 'e', 0);
+    c::event_inject_key(q, 0x1F, 's', 0);
+    c::event_inject_key(q, 0x14, 't', 0);
+    c::event_inject_key(q, SC_ENTER, '\n', 0);
+    i64 matched = io::wscanf(tw, "%s", sbuf);
+    _check(matched == 1, "wscanf_s: matched=1");
+    _check(c::strcmp(sbuf, "test") == 0, "wscanf_s: test");
+}
+test_io_wscanf_str();
+
+// ================================================================
+// WINDOW: wscanf %c
+// ================================================================
+void test_io_wscanf_char()
+{
+    _section("IO wscanf %c");
+
+    u8 *q = c::task_events();
+    u8 *tw = c::win_create(200, 100);
+    u8 ch = 0;
+
+    c::event_inject_key(q, 0x10, 'q', 0);
+    i64 matched = io::wscanf(tw, "%c", &ch);
+    _check(matched == 1, "wscanf_c: matched=1");
+    _check(ch == 'q', "wscanf_c: ch=q");
+}
+test_io_wscanf_char();
+
+_mod_end();

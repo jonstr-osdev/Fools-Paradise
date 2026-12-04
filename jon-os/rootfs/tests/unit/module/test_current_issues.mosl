@@ -1,0 +1,227 @@
+// test_current_issues.mosl -- REGRESSION TESTS FOR ACTIVE BUG FIXES
+// Tests for: string_t struct return, global fn ptr in namespace
+#include "/tests/unit/module/harness.mosl"
+_mod_start("CURRENT_ISSUES");
+
+// ================================================================
+// STRUCT RETURN -- FRAME OVERLAP FIX
+// ================================================================
+// The frame_min_offset bug caused body locals to overlap parameter
+// save slots. For sret functions, s.len at rbp-8 clobbered the
+// hidden sret pointer. This verifies the fix.
+// ================================================================
+
+_section("STRUCT RETURN FRAME OVERLAP");
+
+struct ci_pair_t {
+    u8 *data;
+    u64 len;
+};
+
+// Returns a struct with a function call result stored in a member.
+// This is the exact pattern that was broken in string_new.
+ci_pair_t ci_make_pair(u8 *value)
+{
+    ci_pair_t s;
+    s.data = value;
+    s.len = c::strlen(value);
+    return s;
+}
+
+void test_sret_frame_overlap()
+{
+    ci_pair_t p = ci_make_pair("hello");
+    _check(p.data != 0, "sret_frame: data not null");
+    _check(p.len == 5, "sret_frame: len == 5");
+
+    ci_pair_t q = ci_make_pair("ab");
+    _check(q.len == 2, "sret_frame: short str len == 2");
+
+    ci_pair_t r = ci_make_pair("");
+    _check(r.len == 0, "sret_frame: empty str len == 0");
+}
+
+test_sret_frame_overlap();
+
+// ================================================================
+// STRUCT MEMBER STORE AFTER FUNCTION CALL
+// ================================================================
+// Verifies that storing a function call result into a struct member
+// does not corrupt other members or the struct itself.
+// ================================================================
+
+_section("STRUCT MEMBER STORE");
+
+struct ci_info_t {
+    i64 a;
+    i64 b;
+    i64 c;
+};
+
+i64 ci_compute(i64 x)
+{
+    return x * 10;
+}
+
+void test_struct_member_store()
+{
+    ci_info_t info;
+    info.a = 1;
+    info.b = ci_compute(5);
+    info.c = 3;
+    _check(info.a == 1,  "member_store: a preserved");
+    _check(info.b == 50, "member_store: b = compute(5)");
+    _check(info.c == 3,  "member_store: c preserved");
+}
+
+test_struct_member_store();
+
+// ================================================================
+// STRING_T FROM STD.MOSL
+// ================================================================
+// Tests std::string_new which was broken by the frame overlap bug.
+// std.mosl is loaded by init/00_sys_init.mosl before tests run.
+// ================================================================
+
+_section("STD::STRING_T");
+
+void test_std_string_t()
+{
+    std::string_t s1 = std::string_new("world");
+    _check(s1.data != 0, "string_t: data not null");
+    _check(s1.len == 5,  "string_t: len == 5");
+
+    std::string_t s2 = std::string_new("x");
+    _check(s2.len == 1, "string_t: single char len == 1");
+
+    std::string_t s3 = std::string_new("");
+    _check(s3.len == 0, "string_t: empty len == 0");
+}
+
+test_std_string_t();
+
+// ================================================================
+// GLOBAL STRUCT INIT + MEMBER ACCESS
+// ================================================================
+// Tests global struct member access (IC_LEA_GLOBAL path).
+// NOTE: Direct sret function calls in global initializers are not
+// supported -- lex_expression_to_bin rejects IC_LEA_LOCAL created
+// by sret return mechanics. Use two-step init instead.
+// ================================================================
+
+_section("GLOBAL STRUCT INIT");
+
+struct ci_glbl_pair_t {
+    u8 *data;
+    u64 len;
+};
+
+ci_glbl_pair_t g_ci_struct;
+
+void test_global_struct_init()
+{
+    g_ci_struct.data = "hello";
+    g_ci_struct.len = 5;
+    _check(g_ci_struct.data != 0, "glbl struct: data not null");
+    _check(g_ci_struct.len == 5, "glbl struct: len == 5");
+
+    g_ci_struct.data = "x";
+    g_ci_struct.len = 1;
+    _check(g_ci_struct.len == 1, "glbl struct: single char len == 1");
+
+    g_ci_struct.data = "";
+    g_ci_struct.len = 0;
+    _check(g_ci_struct.len == 0, "glbl struct: empty len == 0");
+}
+
+test_global_struct_init();
+
+// ================================================================
+// GLOBAL FUNCTION POINTER IN NAMESPACE
+// ================================================================
+// g_assert_print_fn in std namespace was getting "undefined symbol"
+// errors. Tests global fn ptr declaration, assignment, and call
+// within a namespace context.
+// ================================================================
+
+_section("GLOBAL FN PTR IN NAMESPACE");
+
+i64 ci_gfp_called = 0;
+
+i64 ci_dummy_fn(i64 x)
+{
+    ci_gfp_called = x;
+    return x;
+}
+
+// Test basic global fn ptr (outside namespace)
+u8 *ci_fn_ptr = ci_dummy_fn;
+
+void test_global_fn_ptr()
+{
+    // Call through fn ptr
+    i64 result = ci_fn_ptr(42);
+    _check(ci_gfp_called == 42, "gfp: called through ptr");
+    _check(result == 42, "gfp: return value correct");
+
+    // Reassign fn ptr
+    ci_fn_ptr = ci_dummy_fn;
+    ci_fn_ptr(99);
+    _check(ci_gfp_called == 99, "gfp: reassign + call");
+}
+
+test_global_fn_ptr();
+
+// Test that std::g_assert_print_fn exists and is non-null
+void test_std_assert_fn_ptr()
+{
+    // If we got here, std.mosl loaded without "undefined symbol" errors
+    // for g_assert_print_fn. Verify the pointer is set.
+    u8 *fn = std::g_assert_print_fn;
+    _check(fn != 0, "std_gfp: g_assert_print_fn not null");
+}
+
+test_std_assert_fn_ptr();
+
+// ================================================================
+// STRUCT-BY-VALUE ARGUMENT SLOT ALIGNMENT
+// ================================================================
+// The callee prologue was incrementing arg_idx by 2 for struct
+// params > 8 bytes, but the caller only pushes 1 value (the
+// pointer) and increments arg_count by 1. This shifted all scalar
+// arguments after a by-value struct param by 1 register slot.
+// ================================================================
+
+_section("STRUCT BY-VALUE ARG SLOT");
+
+struct ci_wide_t {
+    i64 a;
+    i64 b;
+};
+
+i64 ci_scalar_after_struct(ci_wide_t s, i64 x, i64 y)
+{
+    return x;
+}
+
+i64 ci_scalar_after_struct_y(ci_wide_t s, i64 x, i64 y)
+{
+    return y;
+}
+
+void test_struct_byval_arg_slot()
+{
+    ci_wide_t w;
+    w.a = 1;
+    w.b = 2;
+
+    i64 rx = ci_scalar_after_struct(w, 10, 20);
+    _check(rx == 10, "byval_arg_slot: x == 10");
+
+    i64 ry = ci_scalar_after_struct_y(w, 10, 20);
+    _check(ry == 20, "byval_arg_slot: y == 20");
+}
+
+test_struct_byval_arg_slot();
+
+_mod_end();

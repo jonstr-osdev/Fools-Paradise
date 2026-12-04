@@ -1,0 +1,201 @@
+// test_known_gaps.mosl -- REGRESSION TESTS FOR FIXED COMPILER BUGS
+// These tests exercise compiler bugs that have been fixed. They serve
+// as regression coverage to ensure the fixes remain intact.
+//
+// Fixed bugs (originally from mosl-compiler-state.md Discovered Bugs):
+//   1. &local_ptr[i] codegen uses address-of instead of value-of -- FIXED
+//   2. Array-of-pointers frame overflow (sizeof(T) stride, not sizeof(T*)) -- FIXED
+//   3. Write-through array-of-pointers (ptrs[i]->field = val didn't land) -- FIXED
+//   4. Hash table global lookup disappearance after many globals -- FIXED
+//   5. Mixed-type binary ops (f64 * i64) -- FIXED (implicit type conversion on init/assign)
+#include "/tests/unit/module/harness.mosl"
+_mod_start("KNOWN_GAPS");
+
+// ================================================================
+// BUG 1: &local_ptr[index] uses address of pointer variable
+// ================================================================
+// &ptr_var[index] should compute: value_of(ptr_var) + index * sizeof(T)
+// Actually computes: address_of(ptr_var) + index * sizeof(T)
+// Workaround exists (ptr + i), but this test exercises the BUG.
+// ================================================================
+
+_section("ADDR_OF_PTR_INDEX");
+
+void test_addr_of_ptr_index()
+{
+    i64 arr[4];
+    arr[0] = 10; arr[1] = 20; arr[2] = 30; arr[3] = 40;
+    i64 *p = &arr[0];
+
+    // &p[2] should give pointer to arr[2] (value 30)
+    i64 *q = &p[2];
+    _check_eq(*q, 30, "gap_addr_ptr_idx: &p[2] deref == 30");
+
+    // Compare with correct path (ptr + offset)
+    i64 *r = p + 2;
+    _check_eq(*r, 30, "gap_addr_ptr_idx: p+2 deref == 30");
+
+    // They should be the same pointer
+    _check(q == r, "gap_addr_ptr_idx: &p[2] == p+2");
+}
+
+test_addr_of_ptr_index();
+
+// ================================================================
+// BUG 2: Array-of-pointers frame overflow
+// ================================================================
+// T *arr[N] allocates sizeof(T)*N frame bytes instead of sizeof(T*)*N.
+// When sizeof(T) > 8, the oversized allocation corrupts saved RBP
+// and return address on the stack.
+// ================================================================
+
+_section("ARR_PTR_FRAME");
+
+struct gap_big_t {
+    i64 a;
+    i64 b;
+    i64 c;
+    i64 d;
+};
+
+void test_arr_ptr_frame()
+{
+    i64 sentinel = 0xDEADBEEF;
+
+    gap_big_t s1;
+    s1.a = 11; s1.b = 22; s1.c = 33; s1.d = 44;
+    gap_big_t s2;
+    s2.a = 55; s2.b = 66; s2.c = 77; s2.d = 88;
+
+    // gap_big_t is 32 bytes. Should allocate 8*2=16 for pointer array.
+    // BUG: allocates 32*2=64, corrupting surrounding stack
+    gap_big_t *ptrs[2];
+    ptrs[0] = &s1;
+    ptrs[1] = &s2;
+
+    _check_hex(sentinel, 0xDEADBEEF, "gap_arr_ptr: sentinel intact");
+    _check(ptrs[0] == &s1, "gap_arr_ptr: ptrs[0] == &s1");
+    _check(ptrs[1] == &s2, "gap_arr_ptr: ptrs[1] == &s2");
+    _check_eq(ptrs[0]->a, 11, "gap_arr_ptr: ptrs[0]->a == 11");
+    _check_eq(ptrs[1]->a, 55, "gap_arr_ptr: ptrs[1]->a == 55");
+}
+
+test_arr_ptr_frame();
+
+// ================================================================
+// BUG 3: Write-through array-of-pointers
+// ================================================================
+// ptrs[i]->field = value doesn't land on the target struct.
+// Reads through ptrs[i]->field work. Writes don't.
+// Related to array-of-pointers codegen.
+// ================================================================
+
+_section("WRITE_THRU_ARR_PTR");
+
+struct gap_wt_t {
+    i64 x;
+    i64 y;
+};
+
+void test_write_thru_arr_ptr()
+{
+    gap_wt_t s1;
+    s1.x = 10; s1.y = 20;
+    gap_wt_t s2;
+    s2.x = 30; s2.y = 40;
+
+    gap_wt_t *ptrs[2];
+    ptrs[0] = &s1;
+    ptrs[1] = &s2;
+
+    // Read-through works (documented)
+    _check_eq(ptrs[0]->x, 10, "gap_write_thru: read ptrs[0]->x == 10");
+    _check_eq(ptrs[1]->y, 40, "gap_write_thru: read ptrs[1]->y == 40");
+
+    // Write-through is broken (documented)
+    ptrs[0]->x = 100;
+    ptrs[1]->y = 200;
+
+    _check_eq(s1.x, 100, "gap_write_thru: s1.x == 100 after write");
+    _check_eq(s2.y, 200, "gap_write_thru: s2.y == 200 after write");
+}
+
+test_write_thru_arr_ptr();
+
+// ================================================================
+// BUG 4: Hash table global lookup disappearance
+// ================================================================
+// Globals registered via hash_add become invisible to hash_find
+// after enough subsequent globals are registered. Threshold unknown.
+// By the time this module runs, the suite has registered thousands
+// of globals. This test checks that NEW globals declared here are
+// still visible after 50 additional declarations.
+// ================================================================
+
+_section("GLOBAL_HASH_STABILITY");
+
+i64 ght_01 = 1;   i64 ght_02 = 2;   i64 ght_03 = 3;   i64 ght_04 = 4;
+i64 ght_05 = 5;   i64 ght_06 = 6;   i64 ght_07 = 7;   i64 ght_08 = 8;
+i64 ght_09 = 9;   i64 ght_10 = 10;  i64 ght_11 = 11;  i64 ght_12 = 12;
+i64 ght_13 = 13;  i64 ght_14 = 14;  i64 ght_15 = 15;  i64 ght_16 = 16;
+i64 ght_17 = 17;  i64 ght_18 = 18;  i64 ght_19 = 19;  i64 ght_20 = 20;
+i64 ght_21 = 21;  i64 ght_22 = 22;  i64 ght_23 = 23;  i64 ght_24 = 24;
+i64 ght_25 = 25;  i64 ght_26 = 26;  i64 ght_27 = 27;  i64 ght_28 = 28;
+i64 ght_29 = 29;  i64 ght_30 = 30;  i64 ght_31 = 31;  i64 ght_32 = 32;
+i64 ght_33 = 33;  i64 ght_34 = 34;  i64 ght_35 = 35;  i64 ght_36 = 36;
+i64 ght_37 = 37;  i64 ght_38 = 38;  i64 ght_39 = 39;  i64 ght_40 = 40;
+i64 ght_41 = 41;  i64 ght_42 = 42;  i64 ght_43 = 43;  i64 ght_44 = 44;
+i64 ght_45 = 45;  i64 ght_46 = 46;  i64 ght_47 = 47;  i64 ght_48 = 48;
+i64 ght_49 = 49;  i64 ght_50 = 50;
+
+void test_global_hash_stability()
+{
+    _check_eq(ght_01, 1,  "gap_hash: ght_01 visible");
+    _check_eq(ght_10, 10, "gap_hash: ght_10 visible");
+    _check_eq(ght_25, 25, "gap_hash: ght_25 visible");
+    _check_eq(ght_40, 40, "gap_hash: ght_40 visible");
+    _check_eq(ght_50, 50, "gap_hash: ght_50 visible");
+}
+
+test_global_hash_stability();
+
+// ================================================================
+// BUG 5: Mixed-type binary ops (f64 * i64) -- FIXED
+// ================================================================
+// Root cause: no implicit type conversion on variable init and
+// assignment. Raw f64 bit pattern was stored into i64 variables
+// without cvttsd2si, and i64 values were stored into f64 variables
+// without cvtsi2sd.
+// Fix: IC_TYPECAST insertion in lang_prs.c (var decl init) and
+// lang_prs_exp.c (assignment expression) when types differ and
+// both are numeric.
+// ================================================================
+
+_section("MIXED_TYPE_BINOP");
+
+void test_mixed_type_mul()
+{
+    f64 fw = 0.5;
+    i64 iv = 100;
+
+    // f64 * i64 -- should be 50
+    f64 r1 = fw * iv;
+    i64 result1 = r1;
+    _check_eq(result1, 50, "gap_mixed: f64 * i64 == 50");
+
+    // i64 * f64 -- should be 50
+    i64 result2 = iv * fw;
+    _check_eq(result2, 50, "gap_mixed: i64 * f64 == 50");
+
+    // f64 / i64 -- should be 0 (integer part of 0.5/100)
+    // but more useful: 100.0 / i64(4) == 25
+    f64 num = 100.0;
+    i64 den = 4;
+    f64 r3 = num / den;
+    i64 result3 = r3;
+    _check_eq(result3, 25, "gap_mixed: f64 / i64 == 25");
+}
+
+test_mixed_type_mul();
+
+_mod_end();

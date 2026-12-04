@@ -1,0 +1,10 @@
+#ifndef FONT_CONFIG_H
+#define FONT_CONFIG_H
+
+#define JONOS_FONT_FAMILY 2
+#define JONOS_FONT_SIZE   2
+
+#define JONOS_FONT_SCALE_NUM 1
+#define JONOS_FONT_SCALE_DEN 1
+
+#endif /* FONT_CONFIG_H */

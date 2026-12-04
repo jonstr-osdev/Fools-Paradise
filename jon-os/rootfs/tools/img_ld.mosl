@@ -1,0 +1,367 @@
+
+#include "/lib/std.mosl"
+#include "/lib/game.mosl"
+#include "/tools/util.mosl"
+
+#define DEFAULT_BMP_PATH "/img/tiger.bmp"
+
+#define BMP_HEADER_OFFS_SIG_0               0 // M?
+#define BMP_HEADER_OFFS_SIG_1               1 // B?
+#define BMP_HEADER_OFFS_PIX_DATA            10
+#define BMP_HEADER_OFFS_WIDTH               18
+#define BMP_HEADER_OFFS_HEIGHT              22
+#define BMP_HEADER_OFFS_BITS_PER_PIXEL      28
+#define BMP_HEADER_OFFS_COMPRESSION         30
+
+u16 read_u16_le(u8 *buf, u64 offs)
+{
+    return((u16) buf[offs + 0] << 0) | ((u16) buf[offs + 1] << 8);
+}
+
+u32 read_u32_le(u8 *buf, u64 offs)
+{
+    return((u32) buf[offs + 0] <<  0) | 
+          ((u32) buf[offs + 1] <<  8) |
+          ((u32) buf[offs + 2] << 16) |
+          ((u32) buf[offs + 3] << 24);
+}
+
+void show_help()
+{
+    "how to use: img_ld.mosl IMG.BMP *NOTE* must be bitmap\n\n";
+}
+
+/* 8x8 threshold map */
+u8 map[64];
+
+/* Palette */
+u32 pal[16];
+
+void init_map_and_pal()
+{
+    map[ 0]= 0; map[ 1]=48; map[ 2]=12; map[ 3]=60; map[ 4]= 3; map[ 5]=51; map[ 6]=15; map[ 7]=63;
+    map[ 8]=32; map[ 9]=16; map[10]=44; map[11]=28; map[12]=35; map[13]=19; map[14]=47; map[15]=31;
+    map[16]= 8; map[17]=56; map[18]= 4; map[19]=52; map[20]=11; map[21]=59; map[22]= 7; map[23]=55;
+    map[24]=40; map[25]=24; map[26]=36; map[27]=20; map[28]=43; map[29]=27; map[30]=39; map[31]=23;
+    map[32]= 2; map[33]=50; map[34]=14; map[35]=62; map[36]= 1; map[37]=49; map[38]=13; map[39]=61;
+    map[40]=34; map[41]=18; map[42]=46; map[43]=30; map[44]=33; map[45]=17; map[46]=45; map[47]=29;
+    map[48]=10; map[49]=58; map[50]= 6; map[51]=54; map[52]= 9; map[53]=57; map[54]= 5; map[55]=53;
+    map[56]=42; map[57]=26; map[58]=38; map[59]=22; map[60]=41; map[61]=25; map[62]=37; map[63]=21;
+
+    pal[ 0]=0x080000; pal[ 1]=0x201A0B; pal[ 2]=0x432817; pal[ 3]=0x492910;
+    pal[ 4]=0x234309; pal[ 5]=0x5D4F1E; pal[ 6]=0x9C6B20; pal[ 7]=0xA9220F;
+    pal[ 8]=0x2B347C; pal[ 9]=0x2B7409; pal[10]=0xD0CA40; pal[11]=0xE8A077;
+    pal[12]=0x6A94AB; pal[13]=0xD5C4B3; pal[14]=0xFCE76E; pal[15]=0xFCFAE2;
+}
+
+/* Luminance for each palette entry (Y = 0.299R + 0.587G + 0.114B, scaled to 0..1000) */
+u32 luma[16];
+
+void init_luma()
+{
+    for(u32 i = 0; i < 16; ++i)
+    {
+        u32 c = pal[i];
+        u32 r = c >> 16;
+        u32 g = (c >> 8) & 0xFF;
+        u32 b = c & 0xFF;
+        luma[i] = r * 299 + g * 587 + b * 114;
+    }
+}
+
+bool palette_compare_luma(u32 index1, u32 index2)
+{
+    return luma[index1] < luma[index2];
+}
+
+f64 color_compare(i32 r1, i32 g1, i32 b1, i32 r2, i32 g2, i32 b2)
+{
+    f64 luma1 = (r1 * 299 + g1 * 587 + b1 * 114) / (255.0 * 1000);
+    f64 luma2 = (r2 * 299 + g2 * 587 + b2 * 114) / (255.0 * 1000);
+    f64 lumadiff = luma1-luma2;
+    f64 diffR = (r1 - r2) / 255.0;
+    f64 diffG = (g1 - g2) / 255.0;
+    f64 diffB = (b1 - b2) / 255.0;
+
+    return (diffR * diffR * 0.299 + diffG * diffG * 0.587 + diffB * diffB * 0.114) * 0.75 + lumadiff * lumadiff;
+}
+
+struct mixing_plan_t {
+    u32 n_colors;
+    u32 colors[16];
+};
+
+mixing_plan_t devise_best_mixing_plan(u32 color)
+{
+    mixing_plan_t result;
+    result.n_colors = 16;
+    u32 src[3] = { color >> 16, (color >> 8) & 0xFF, color & 0xFF };
+    u32 proportion_total = 0;
+    
+    u32 so_far[3] = {0,0,0};
+
+    while(proportion_total < result.n_colors)
+    {
+        u32 chosen_amount = 1;
+        u32 chosen        = 0;
+        
+        u32 max_test_count = proportion_total;
+        if(max_test_count < 1) { max_test_count = 1; }
+        
+        f64 least_penalty = -1;
+        for(u32 index=0; index<16; ++index)
+        {
+            u32 pc = pal[index];
+            u32 sum[3] = { so_far[0], so_far[1], so_far[2] };
+            u32 add[3] = { pc >> 16, (pc >> 8) & 0xFF, pc & 0xFF };
+            for(u32  p = 1; p <= max_test_count; p *= 2)
+            {
+                for(u32 ci = 0; ci < 3; ++ci) 
+                { 
+                    sum[ci] += add[ci]; 
+                }
+
+                for(u32 ci = 0; ci < 3; ++ci) 
+                { 
+                    add[ci] += add[ci]; 
+                }
+
+                u32 t = proportion_total + p;
+                u32 test[3] = { sum[0] / t, sum[1] / t, sum[2] / t };
+                f64 penalty = color_compare(src[0], src[1], src[2], test[0], test[1], test[2]);
+
+                if(penalty < least_penalty || least_penalty < 0)
+                {
+                    least_penalty = penalty;
+                    chosen        = index;
+                    chosen_amount = p;
+                }
+            }
+        }
+        for(u32 p = 0; p < chosen_amount; ++p)
+        {
+            if(proportion_total >= result.n_colors) 
+            {
+                break;
+            }
+
+            result.colors[proportion_total++] = chosen;
+        }
+
+        u32 ch_color = pal[chosen];
+        u32 palcolor[3] = { ch_color >> 16, (ch_color >> 8) & 0xFF, ch_color & 0xFF };
+
+        for(u32 ci = 0; ci < 3; ++ci)
+        {   
+            so_far[ci] += palcolor[ci] * chosen_amount;
+        }
+    }
+    // Sort the colors according to luminance (insertion sort)
+    for(u32 si = 1; si < result.n_colors; ++si)
+    {
+        u32 key = result.colors[si];
+        u32 j = si;
+        while(j > 0 && palette_compare_luma(key, result.colors[j - 1]))
+        {
+            result.colors[j] = result.colors[j - 1];
+            j = j - 1;
+        }
+        result.colors[j] = key;
+    }
+    return result;
+}
+
+namespace tools 
+{
+    void img_ld(u8 *filename, bool dithering_enabled = false)
+    {
+        u16 screen_w = SCREEN_W;
+        u16 screen_h = SCREEN_H;
+
+        u64 filename_len = std::m_strnlen(filename, 128);
+        if(!filename || filename_len <= 0)
+        {
+            show_help();
+            return;
+        }
+
+        "Beginning img_ld: %s\n", filename;
+
+        init_map_and_pal();
+        if(dithering_enabled)
+        {
+            init_luma();
+        }
+
+        u32 file_size = 0;
+
+        u8 *file_bytes = file_read_all(filename, &file_size);
+
+        if(file_bytes == null || file_size < 54)
+        {
+            "BMP file is too small\n";
+            file_free(file_bytes);
+            return;
+        }
+
+        if(file_bytes[BMP_HEADER_OFFS_SIG_0] != 'B' || file_bytes[BMP_HEADER_OFFS_SIG_1] != 'M')
+        {
+            "BMP signature was wrong\n";
+            file_free(file_bytes);
+            return;
+        }
+
+        u32 pixel_data_offs = read_u32_le(file_bytes, BMP_HEADER_OFFS_PIX_DATA);
+        if(pixel_data_offs >= file_size)
+        {
+            "BMP pixel data offset was invalid\n";
+            file_free(file_bytes);
+            return;
+        }
+
+        u16 curr_bpp = read_u16_le(file_bytes, BMP_HEADER_OFFS_BITS_PER_PIXEL);
+        if(curr_bpp != 24 && curr_bpp != 32)
+        {
+            "BMP bpp not supported!!\n";
+            file_free(file_bytes);
+            return;
+        }
+
+        u32 compression_enabled = read_u32_le(file_bytes, BMP_HEADER_OFFS_COMPRESSION);
+        if(compression_enabled != 0)
+        {
+            "Compressed BMP's are not supported\n";
+            file_free(file_bytes);
+            return;
+        }
+
+        u32 img_w_raw = read_u32_le(file_bytes, BMP_HEADER_OFFS_WIDTH);
+        if(img_w_raw == 0 || img_w_raw > screen_w)
+        {
+            "Image width is larger than screen\n";
+            file_free(file_bytes);
+            return;
+        }
+
+        u32 img_h_raw = read_u32_le(file_bytes, BMP_HEADER_OFFS_HEIGHT);
+        if(img_h_raw == 0 || img_h_raw > screen_h)
+        {
+            "Image height is larger than screen\n";
+            file_free(file_bytes);
+            return;
+        }
+
+        u16 img_w = (u16) img_w_raw;
+        u16 img_h = (u16) img_h_raw;
+        tprintf("IMG_LD: %dx%d bpp=%d file_sz=%d px_offs=%d\n", (i64)img_w, (i64)img_h, (i64)curr_bpp, (i64)file_size, (i64)pixel_data_offs);
+
+        u64 bytes_per_pixel = curr_bpp / 8; //NOT BITS!!! BYTES!!!
+        u64 row_stride = ((u64) img_w * bytes_per_pixel + 3) & ~3;
+        u64 pixel_bytes_needed = row_stride * (u64)img_h;
+
+        if((u64) pixel_data_offs + pixel_bytes_needed > (u64) file_size)
+        {
+            "BMP pixel data ran past file size\n";
+            file_free(file_bytes);
+            return;
+        }
+
+        void *win = c::win_create(img_w, img_h);
+
+        glib::frame_ctx_t frame;
+        glib::frame_init(&frame, win, 60);
+
+        c::win_set_maximizable(frame.win, false);
+        c::win_set_resizable(frame.win, false);
+        c::wm_move(frame.win, (screen_w - img_w) / 2, (screen_h - img_h) / 2);
+        c::wm_set_always_on_top(frame.win, true);
+        c::wm_focus(frame.win);
+
+        i64 client_h = frame.canvas->h;
+        if(client_h < img_h)
+        {
+            c::win_resize(frame.win, img_w, img_h + (img_h - client_h));
+            frame.canvas = c::win_canvas(frame.win);
+        }
+
+        i64 rect_w = 16;
+        i64 rect_h = 16;
+
+        i64 rect_half_w = rect_w / 2;
+        i64 rect_half_h = rect_h / 2;
+
+        u8 *pixel_bytes = file_bytes + pixel_data_offs;
+        i64 draw_w = frame.canvas->w;
+        i64 draw_h = frame.canvas->h;
+        tprintf("IMG_LD: canvas=%p cw=%d ch=%d draw=%dx%d\n", frame.canvas, draw_w, draw_h, draw_w, draw_h);
+
+        if(draw_w > img_w)
+        {
+            draw_w = img_w;
+        }
+        if(draw_h > img_h)
+        {
+            draw_h = img_h;
+        }
+
+        glib::frame_begin(&frame);
+
+        c::canvas_clear(frame.canvas, 0x00000000);
+        
+        for(i64 y = 0; y < draw_h; y++)
+        {
+            if(y % 100 == 0)
+            {
+                tprintf("IMG_LD: row %d/%d\n", y, draw_h);
+            }
+            i64 src_y = img_h - 1 - y;
+            u8 *row = pixel_bytes + (src_y * row_stride);
+
+            for(i64 x = 0; x < draw_w; x++)
+            {
+                u8 a = 0; 
+
+                u64 px_offs = x * bytes_per_pixel;
+                u8 b = row[px_offs + 0];
+                u8 g = row[px_offs + 1];
+                u8 r = row[px_offs + 2];   
+
+                if(bytes_per_pixel == 4)
+                {
+                    a = row[px_offs + 3]; //discarded
+                }
+
+                u32 color = ((u32) (r << 16)) | ((u32) (g << 8)) | (u32) (b);
+
+                if(x == 0 && y == 0)
+                {
+                    tprintf("IMG_LD: px[0,0] r=%d g=%d b=%d color=0x%x\n", (i64)r, (i64)g, (i64)b, (i64)color);
+                }
+
+                if(dithering_enabled)
+                {
+                    u32 map_value = map[(x & 7) + ((y & 7) << 3)];
+                    mixing_plan_t plan = devise_best_mixing_plan(color);
+                    map_value = map_value * plan.n_colors / 64;
+
+                    color = pal[plan.colors[map_value]];
+                }
+
+
+                c::canvas_pixel(frame.canvas, x, y, color);
+            }
+        }
+
+        tprintf("IMG_LD: render complete\n");
+        glib::frame_end(&frame);
+
+        // while(!c::win_should_close(win))
+        // {
+        //     yield_sleep_us(16000);
+        // }
+
+        file_free(file_bytes);
+    }
+}
+
+//main;

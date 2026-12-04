@@ -1,0 +1,140 @@
+/* synth_test.mosl -- standalone GB synth + HDA streaming test
+ *
+ * Exercises all 4 APU channels (2 square, wave, noise) through
+ * the HDA streaming API.  No emulator, no PPU -- pure audio.
+ *
+ * Run from Fool:  run tools/synth_test.mosl
+ */
+
+#include "/lib/c/all.mosl"
+#include "/lib/audio/gb_synth.mosl"
+
+/* triangle wave for CH3 -- 32 4-bit samples packed into 16 bytes */
+u8 TRIANGLE_WAVE[16] = {
+    0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF,
+    0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54, 0x32, 0x10
+};
+
+/* render N seconds of synth audio into HDA stream */
+void render_seconds(gb_synth_t *s, u32 seconds)
+{
+    u32 sample_rate = 48000;
+    u32 total_samples = sample_rate * seconds;
+    u32 rendered_total = 0;
+    u32 chunk_size = 1024;
+    i16 buf[1024 * 2];
+
+    /* GB cycles needed per chunk: ~87.4 cycles/sample * 1024 samples
+     * Use exact ratio: SYNTH_CPU_CLOCK / sample_rate * chunk_size
+     * 4194304 / 48000 * 1024 = ~89478 cycles per 1024-sample chunk */
+    u32 cycles_per_chunk = (u32)((u64)SYNTH_CPU_CLOCK * (u64)chunk_size / (u64)sample_rate);
+
+    /* pacing: ~21.3ms per 1024-sample chunk at 48kHz */
+    u64 chunk_us = (u64)chunk_size * 1000000 / (u64)sample_rate;
+    u64 next_deadline = c::pit_timestamp_us();
+
+    while (rendered_total < total_samples)
+    {
+        synth_tick(s, cycles_per_chunk);
+        u32 rendered = synth_render(s, buf, chunk_size);
+
+        if (rendered > 0)
+        {
+            u32 bytes = rendered * 4;
+            u32 written = 0;
+            while (written < bytes)
+            {
+                i32 w = c::hda_stream_write((u8 *)buf + written, bytes - written);
+                if (w < 0)
+                {
+                    return;
+                }
+                if (w == 0)
+                {
+                    c::task_yield();
+                    continue;
+                }
+                written = written + (u32)w;
+            }
+            rendered_total = rendered_total + rendered;
+        }
+
+        /* pace: wait until this chunk's real-time deadline */
+        next_deadline = next_deadline + chunk_us;
+        u64 now = c::pit_timestamp_us();
+        if (now < next_deadline)
+        {
+            c::task_sleep_us(next_deadline - now);
+        }
+    }
+}
+
+void synth_test()
+{
+    "=== GB Synth Audio Test ===\n";
+
+    gb_synth_t *s = synth_new(48000);
+    if (!s)
+    {
+        "FAIL: synth_new returned null\n";
+        return;
+    }
+
+    i32 ret = c::hda_stream_open(48000, 16, 2, 4096);
+    if (ret < 0)
+    {
+        "FAIL: hda_stream_open returned %d\n", ret;
+        synth_free(s);
+        return;
+    }
+
+    synth_set_master_vol(s, 7, 7);
+
+    /* -- Test 1: Square CH0 -- A4 (440 Hz), 2 seconds -- */
+    "Test 1: Square CH0 at 440 Hz (2s)...\n";
+    synth_note_on(s, 0, synth_freq_from_hz(440), 2, 15);
+    render_seconds(s, 2);
+    synth_note_off(s, 0);
+
+    /* -- Test 2: Square CH1 -- A5 (880 Hz), 2 seconds -- */
+    "Test 2: Square CH1 at 880 Hz (2s)...\n";
+    synth_note_on(s, 1, synth_freq_from_hz(880), 2, 15);
+    render_seconds(s, 2);
+    synth_note_off(s, 1);
+
+    /* -- Test 3: Wave CH2 -- C4 (262 Hz), triangle, 2 seconds -- */
+    "Test 3: Wave CH2 at 262 Hz triangle (2s)...\n";
+    synth_set_wave(s, TRIANGLE_WAVE);
+    synth_wave_on(s, synth_freq_from_hz(262), 1);
+    render_seconds(s, 2);
+    synth_note_off(s, 2);
+
+    /* -- Test 4: Noise CH3 -- 1 second -- */
+    "Test 4: Noise CH3 (1s)...\n";
+    synth_noise_on(s, 6, false, 1, 15);
+    render_seconds(s, 1);
+    synth_note_off(s, 3);
+
+    /* -- Test 5: All channels -- C major chord + noise, 2 seconds -- */
+    "Test 5: All channels - C major chord (2s)...\n";
+    synth_note_on(s, 0, synth_freq_from_hz(262), 2, 12);
+    synth_note_on(s, 1, synth_freq_from_hz(330), 2, 12);
+    synth_set_wave(s, TRIANGLE_WAVE);
+    synth_wave_on(s, synth_freq_from_hz(392), 1);
+    synth_noise_on(s, 8, false, 2, 6);
+    render_seconds(s, 2);
+    synth_note_off(s, 0);
+    synth_note_off(s, 1);
+    synth_note_off(s, 2);
+    synth_note_off(s, 3);
+
+    /* drain remaining audio in DMA buffer */
+    "Draining...\n";
+    c::task_sleep_us(500000);
+
+    c::hda_stream_stop();
+    synth_free(s);
+    "=== Synth test complete ===\n";
+}
+
+synth_test();

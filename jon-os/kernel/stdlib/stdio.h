@@ -1,0 +1,19 @@
+#ifndef STDIO_H
+#define STDIO_H
+
+#include <stdarg.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "video/color.h"
+
+void printf(const char *fmt, ...);
+void vprintf(const char *fmt, va_list args);
+int  snprintf(char *buf, size_t size, const char *fmt, ...);
+int  vsnprintf(char *buf, size_t size, const char *fmt, va_list args);
+void cprintf(color_t fg, const char *fmt, ...);
+
+/* MOSL variadic API -- takes i64* array from MOSL va_start, not C va_list */
+void mosl_vprintf(const char *fmt, int64_t *va_args);
+int  mosl_vsnprintf(char *buf, size_t size, const char *fmt, int64_t *va_args);
+
+#endif /* STDIO_H */

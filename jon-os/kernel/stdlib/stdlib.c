@@ -1,0 +1,558 @@
+/*************************************************************************************//*
+/
+/ JON-STR 03-08-2026
+/  - Heap allocator -- K&R-style free list backed by page allocator (Layer 2)
+/  - Two-layer design:
+/       Layer 1 (pmm.c)  -- bitmap page allocator, manages 4KB pages
+/       Layer 2 (this)    -- free-list sub-allocator, carves pages into blocks
+/  - Circular free list sorted by address, first-fit search
+/  - Coalesces adjacent free blocks in free()
+/  - Per-task heaps: each task owns a heap_t, malloc/free route to current task
+/
+*//*************************************************************************************/
+
+#include "stdlib.h"
+#include "string.h"
+#include "mm/pmm.h"
+#include "mm/heap.h"
+#include "dbg.h"
+#include "arch/asm.h"
+#include <stdbool.h>
+
+/* forward decl -- task.h can't be included here (circular) */
+typedef struct task task_t;
+extern task_t *task_current(void);
+extern heap_t *task_get_heap(task_t *t);
+
+#define HDR_SIZE    sizeof(heap_header_t)    /* 16 */
+#define MIN_PAGES   4                        /* minimum pages per morecore() call */
+
+/* ---- kernel boot heap (used before task system is up) ---- */
+static heap_t _kernel_heap;
+
+
+/* ---- get the active heap for the calling context ---- */
+
+static heap_t *current_heap(void)
+{
+    task_t *t = task_current();
+    if (t)
+    {
+        return task_get_heap(t);
+    }
+    return &_kernel_heap;
+}
+
+heap_t *kernel_heap_ptr(void)
+{
+    return &_kernel_heap;
+}
+
+
+/* ---- per-heap: request pages from the page allocator ---- */
+
+static heap_header_t *heap_morecore(heap_t *h, uint64_t nunits)
+{
+    uint64_t bytes = nunits * HDR_SIZE;
+    uint64_t pages = (bytes + PAGE_SIZE - 1) / PAGE_SIZE;
+
+    if (pages < MIN_PAGES)
+    {
+        pages = MIN_PAGES;
+    }
+
+    void *mem = pmm_alloc_pages(pages);
+    if (!mem)
+    {
+        return (0);
+    }
+
+    /* track this region for bulk free on task death */
+    if (h->region_count >= HEAP_MAX_REGIONS)
+    {
+        pmm_free_bulk(mem, pages);
+        return (0);
+    }
+
+    h->regions[h->region_count].addr  = mem;
+    h->regions[h->region_count].pages = pages;
+    h->region_count++;
+
+    /* build one big free block from the allocated pages */
+    heap_header_t *hp = (heap_header_t *)mem;
+    hp->size = (pages * PAGE_SIZE) / HDR_SIZE;
+
+    /* insert into the free list via heap_free -- coalesces with neighbors */
+    heap_free(h, (void *)(hp + 1));
+
+    return h->freep;
+}
+
+
+/* ---- per-heap init ---- */
+
+void heap_init(heap_t *h)
+{
+    h->base.next     = &h->base;
+    h->base.size     = 0;
+    h->freep         = &h->base;
+    h->region_count  = 0;
+    memset(h->heap_hash, 0, sizeof(h->heap_hash));
+}
+
+
+/* ---- per-heap malloc ---- */
+
+void *heap_alloc(heap_t *h, size_t nbytes)
+{
+    uint64_t _flags = cpu_save_cli();
+
+    if (nbytes == 0)
+    {
+        cpu_restore_flags(_flags);
+        return (0);
+    }
+
+    uint64_t nunits = (nbytes + HDR_SIZE - 1) / HDR_SIZE + 1;
+
+    /* lazy init */
+    if (!h->freep)
+    {
+        heap_init(h);
+    }
+
+    /* heap_hash fast path -- O(1) for previously-freed sizes */
+    if (nunits > 0 && nunits < HEAP_HASH_SLOTS && h->heap_hash[nunits])
+    {
+        heap_header_t *bp = h->heap_hash[nunits];
+        h->heap_hash[nunits] = bp->next;
+        cpu_restore_flags(_flags);
+        return (void *)(bp + 1);
+    }
+
+    heap_header_t *prevp = h->freep;
+    heap_header_t *p;
+
+    for (p = prevp->next; ; prevp = p, p = p->next)
+    {
+        if (p->size >= nunits)
+        {
+            if (p->size == nunits)
+            {
+                prevp->next = p->next;
+            }
+            else
+            {
+                p->size -= nunits;
+                p += p->size;
+                p->size = nunits;
+            }
+
+            h->freep = prevp;
+            cpu_restore_flags(_flags);
+            return (void *)(p + 1);
+        }
+
+        if (p == h->freep)
+        {
+            p = heap_morecore(h, nunits);
+            if (!p)
+            {
+                cpu_restore_flags(_flags);
+                return (0);
+            }
+        }
+    }
+}
+
+
+/* ---- per-heap free ---- */
+
+void heap_free(heap_t *h, void *ptr)
+{
+    uint64_t _flags = cpu_save_cli();
+
+    if (!ptr)
+    {
+        cpu_restore_flags(_flags);
+        return;
+    }
+
+    if (!h->freep)
+    {
+        cpu_restore_flags(_flags);
+        return;
+    }
+
+    heap_header_t *bp = (heap_header_t *)ptr - 1;
+
+    /* heap_hash fast path -- O(1) for small blocks */
+    if (bp->size > 0 && bp->size < HEAP_HASH_SLOTS)
+    {
+        if (h->heap_hash[bp->size] == bp)
+        {
+            cpu_restore_flags(_flags);
+            return;
+        }
+        bp->next = h->heap_hash[bp->size];
+        h->heap_hash[bp->size] = bp;
+        cpu_restore_flags(_flags);
+        return;
+    }
+
+    heap_header_t *p;
+
+    for (p = h->freep; !(bp > p && bp < p->next); p = p->next)
+    {
+        if (bp >= p && bp < p + p->size)
+        {
+            cpu_restore_flags(_flags);
+            return;
+        }
+        if (p >= p->next && (bp > p || bp < p->next))
+        {
+            break;
+        }
+    }
+
+    if (bp == p || bp == p->next || (bp >= p && bp < p + p->size))
+    {
+        cpu_restore_flags(_flags);
+        return;
+    }
+
+    /* coalesce with upper neighbor */
+    if (bp + bp->size == p->next)
+    {
+        bp->size += p->next->size;
+        bp->next  = p->next->next;
+    }
+    else
+    {
+        bp->next = p->next;
+    }
+
+    /* coalesce with lower neighbor */
+    if (p + p->size == bp)
+    {
+        p->size += bp->size;
+        p->next  = bp->next;
+    }
+    else
+    {
+        p->next = bp;
+    }
+
+    h->freep = p;
+    cpu_restore_flags(_flags);
+}
+
+
+/* ---- per-heap calloc ---- */
+
+void *heap_calloc(heap_t *h, size_t count, size_t size)
+{
+    if (count != 0 && size > (size_t)-1 / count)
+    {
+        return (0);
+    }
+
+    size_t total = count * size;
+    void  *ptr   = heap_alloc(h, total);
+
+    if (ptr)
+    {
+        memset(ptr, 0, total);
+    }
+
+    return ptr;
+}
+
+
+/* ---- per-heap realloc ---- */
+
+void *heap_realloc(heap_t *h, void *ptr, size_t size)
+{
+    if (!ptr)
+    {
+        return heap_alloc(h, size);
+    }
+
+    if (size == 0)
+    {
+        heap_free(h, ptr);
+        return (0);
+    }
+
+    heap_header_t *hp  = (heap_header_t *)ptr - 1;
+    size_t old_size    = (hp->size - 1) * HDR_SIZE;
+
+    if (size <= old_size)
+    {
+        return ptr;
+    }
+
+    void *new_ptr = heap_alloc(h, size);
+    if (!new_ptr)
+    {
+        return (0);
+    }
+
+    memcpy(new_ptr, ptr, old_size);
+    heap_free(h, ptr);
+
+    return new_ptr;
+}
+
+
+/* ---- per-heap destroy: return ALL regions to pmm ---- */
+
+void heap_destroy(heap_t *h)
+{
+    for (int i = 0; i < h->region_count; i++)
+    {
+        pmm_free_bulk(h->regions[i].addr, h->regions[i].pages);
+    }
+
+    h->freep        = (0);
+    h->region_count = 0;
+    memset(h->heap_hash, 0, sizeof(h->heap_hash));
+}
+
+
+/* ---- per-heap stats ---- */
+
+void heap_get_stats(heap_t *h, uint64_t *out_free_bytes, uint64_t *out_free_blocks)
+{
+    *out_free_bytes  = 0;
+    *out_free_blocks = 0;
+
+    if (!h->freep)
+    {
+        return;
+    }
+
+    heap_header_t *p = h->base.next;
+
+    do
+    {
+        if (p != &h->base && p->size > 0)
+        {
+            *out_free_bytes += p->size * HDR_SIZE;
+            (*out_free_blocks)++;
+        }
+        p = p->next;
+    } while (p != h->base.next);
+}
+
+
+/* ---- per-heap validate: check free list integrity ---- */
+
+static bool _ptr_in_regions(heap_t *h, const void *ptr)
+{
+    for (int i = 0; i < h->region_count; i++)
+    {
+        uintptr_t lo = (uintptr_t)h->regions[i].addr;
+        uintptr_t hi = lo + h->regions[i].pages * PAGE_SIZE;
+        if ((uintptr_t)ptr >= lo && (uintptr_t)ptr < hi)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+int heap_validate(heap_t *h, const char *tag)
+{
+    if (!h || !h->freep)
+    {
+        return 0;
+    }
+
+    int errors = 0;
+    int max_iter = 100000;
+    int count = 0;
+
+    /* Walk the circular free list starting from base.next */
+    heap_header_t *p = h->base.next;
+    do
+    {
+        if (++count > max_iter)
+        {
+            dbg_serial("HEAP_VALIDATE[");
+            dbg_serial(tag);
+            dbg_serial("]: RUNAWAY -- cycle or corruption after 100000 nodes\r\n");
+            return errors + 1;
+        }
+
+        /* The sentinel base is always valid (size=0) */
+        if (p == &h->base)
+        {
+            p = p->next;
+            continue;
+        }
+
+        /* Check that p itself is within a known region */
+        if (!_ptr_in_regions(h, p))
+        {
+            dbg_serial("HEAP_VALIDATE[");
+            dbg_serial(tag);
+            dbg_serial("]: BAD FREE NODE addr=");
+            dbg_hex64((uint64_t)(uintptr_t)p);
+            dbg_serial(" not in any heap region\r\n");
+            errors++;
+            break;
+        }
+
+        /* Check that size is non-zero and doesn't exceed region */
+        if (p->size == 0)
+        {
+            dbg_serial("HEAP_VALIDATE[");
+            dbg_serial(tag);
+            dbg_serial("]: ZERO SIZE node at ");
+            dbg_hex64((uint64_t)(uintptr_t)p);
+            dbg_serial("\r\n");
+            errors++;
+        }
+
+        uintptr_t block_end = (uintptr_t)p + p->size * HDR_SIZE;
+        if (!_ptr_in_regions(h, (void *)(block_end - 1)))
+        {
+            dbg_serial("HEAP_VALIDATE[");
+            dbg_serial(tag);
+            dbg_serial("]: OVERSIZE node at ");
+            dbg_hex64((uint64_t)(uintptr_t)p);
+            dbg_serial(" size=");
+            dbg_hex64(p->size);
+            dbg_serial(" end=");
+            dbg_hex64(block_end);
+            dbg_serial("\r\n");
+            errors++;
+        }
+
+        /* Check that next pointer is valid */
+        if (p->next != &h->base && !_ptr_in_regions(h, p->next))
+        {
+            dbg_serial("HEAP_VALIDATE[");
+            dbg_serial(tag);
+            dbg_serial("]: BAD NEXT at node ");
+            dbg_hex64((uint64_t)(uintptr_t)p);
+            dbg_serial(" next=");
+            dbg_hex64((uint64_t)(uintptr_t)p->next);
+            dbg_serial("\r\n");
+            errors++;
+            break;
+        }
+
+        p = p->next;
+    } while (p != h->base.next);
+
+    /* Validate heap_hash entries: each cached block must be in a region */
+    for (int i = 0; i < HEAP_HASH_SLOTS; i++)
+    {
+        heap_header_t *hp = h->heap_hash[i];
+        int chain = 0;
+        while (hp)
+        {
+            if (++chain > max_iter)
+            {
+                dbg_serial("HEAP_VALIDATE[");
+                dbg_serial(tag);
+                dbg_serial("]: HASH RUNAWAY slot=");
+                dbg_hex64((uint64_t)i);
+                dbg_serial("\r\n");
+                errors++;
+                break;
+            }
+            if (!_ptr_in_regions(h, hp))
+            {
+                dbg_serial("HEAP_VALIDATE[");
+                dbg_serial(tag);
+                dbg_serial("]: BAD HASH entry slot=");
+                dbg_hex64((uint64_t)i);
+                dbg_serial(" addr=");
+                dbg_hex64((uint64_t)(uintptr_t)hp);
+                dbg_serial("\r\n");
+                errors++;
+                break;
+            }
+            hp = hp->next;
+        }
+    }
+
+    if (errors > 0)
+    {
+        dbg_serial("HEAP_VALIDATE[");
+        dbg_serial(tag);
+        dbg_serial("]: ");
+        dbg_hex64((uint64_t)errors);
+        dbg_serial(" error(s)\r\n");
+    }
+    else
+    {
+        dbg_serial("HEAP_VALIDATE[");
+        dbg_serial(tag);
+        dbg_serial("]: OK (");
+        dbg_hex64((uint64_t)count);
+        dbg_serial(" nodes)\r\n");
+    }
+
+    return errors;
+}
+
+
+/* ---- global wrappers: route to current task's heap ---- */
+
+void *malloc(size_t nbytes)
+{
+    return heap_alloc(current_heap(), nbytes);
+}
+
+void free(void *ptr)
+{
+    heap_free(current_heap(), ptr);
+}
+
+void *calloc(size_t count, size_t size)
+{
+    return heap_calloc(current_heap(), count, size);
+}
+
+void *realloc(void *ptr, size_t size)
+{
+    return heap_realloc(current_heap(), ptr, size);
+}
+
+void heap_stats(uint64_t *out_free_bytes, uint64_t *out_free_blocks)
+{
+    heap_get_stats(current_heap(), out_free_bytes, out_free_blocks);
+}
+
+
+/* ---- PRNG -- xorshift32 ---- */
+
+static uint32_t prng_state = 1;
+
+void srand(uint32_t seed)
+{
+    prng_state = seed ? seed : 1;
+}
+
+uint32_t rand(void)
+{
+    prng_state ^= prng_state << 13;
+    prng_state ^= prng_state >> 17;
+    prng_state ^= prng_state << 5;
+    return prng_state;
+}
+
+
+/* ---- mem_init (called once from kmain) ---- */
+
+extern char _kernel_end[];              /* linker script symbol */
+
+void mem_init(boot_info_t *boot_info)
+{
+    pmm_init((uint64_t)_kernel_end, boot_info->e820, boot_info->e820_count);
+    /* heap free list is initialized lazily by first malloc() call */
+}

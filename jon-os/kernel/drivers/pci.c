@@ -1,0 +1,214 @@
+/*************************************************************************************//*
+/
+/ JON-STR 06-25-2026
+/  - PCI bus scanner -- brute-force enumeration, BAR decode, bus master
+/
+*//*************************************************************************************/
+
+#include "pci.h"
+#include "../arch/io.h"
+#include "../dbg.h"
+
+/* ---- state ---- */
+
+static pci_device_t pci_devices[MAX_PCI_DEVICES];
+static u32          pci_device_count = 0;
+
+/* ---- raw config space access ---- */
+
+u32 pci_read32(u8 bus, u8 dev, u8 func, u8 offset)
+{
+    u32 addr = (1u << 31) | ((u32)bus << 16) | ((u32)dev << 11)
+             | ((u32)func << 8) | (offset & 0xFC);
+    outd(PCI_CONFIG_ADDRESS, addr);
+    return ind(PCI_CONFIG_DATA);
+}
+
+void pci_write32(u8 bus, u8 dev, u8 func, u8 offset, u32 val)
+{
+    u32 addr = (1u << 31) | ((u32)bus << 16) | ((u32)dev << 11)
+             | ((u32)func << 8) | (offset & 0xFC);
+    outd(PCI_CONFIG_ADDRESS, addr);
+    outd(PCI_CONFIG_DATA, val);
+}
+
+u16 pci_read16(u8 bus, u8 dev, u8 func, u8 offset)
+{
+    u32 val = pci_read32(bus, dev, func, offset);
+    return (u16)(val >> ((offset & 2) * 8));
+}
+
+u8 pci_read8(u8 bus, u8 dev, u8 func, u8 offset)
+{
+    u32 val = pci_read32(bus, dev, func, offset);
+    return (u8)(val >> ((offset & 3) * 8));
+}
+
+void pci_write16(u8 bus, u8 dev, u8 func, u8 offset, u16 val)
+{
+    u32 old = pci_read32(bus, dev, func, offset);
+    int shift = (offset & 2) * 8;
+    old &= ~(0xFFFFu << shift);
+    old |= ((u32)val << shift);
+    pci_write32(bus, dev, func, offset, old);
+}
+
+/* ---- bus scanner ---- */
+
+static void pci_scan_func(u8 bus, u8 dev, u8 func)
+{
+    u16 vendor = pci_read16(bus, dev, func, PCI_VENDOR_ID);
+    if (vendor == 0xFFFF)
+    {
+        return;
+    }
+
+    if (pci_device_count >= MAX_PCI_DEVICES)
+    {
+        dbg_printf("PCI: device table full, stopping scan\r\n");
+        return;
+    }
+
+    pci_device_t *d = &pci_devices[pci_device_count];
+    d->bus         = bus;
+    d->dev         = dev;
+    d->func        = func;
+    d->vendor_id   = vendor;
+    d->device_id   = pci_read16(bus, dev, func, PCI_DEVICE_ID);
+
+    u32 class_rev  = pci_read32(bus, dev, func, PCI_CLASS_REVISION);
+    d->class_code  = (u8)(class_rev >> 24);
+    d->subclass    = (u8)(class_rev >> 16);
+    d->prog_if     = (u8)(class_rev >> 8);
+    d->header_type = pci_read8(bus, dev, func, PCI_HEADER_TYPE);
+    d->irq_line    = pci_read8(bus, dev, func, PCI_INTERRUPT_LINE);
+
+    for (int i = 0; i < 6; i++)
+    {
+        d->bar[i] = pci_read32(bus, dev, func, PCI_BAR0 + i * 4);
+    }
+
+    dbg_printf("PCI: %x:%x.%x VID=%x DID=%x class=%x/%x/%x IRQ=%d\r\n",
+               bus, dev, func, d->vendor_id, d->device_id,
+               d->class_code, d->subclass, d->prog_if, d->irq_line);
+
+    pci_device_count++;
+}
+
+void pci_init(void)
+{
+    dbg_printf("PCI: scanning buses...\r\n");
+    pci_device_count = 0;
+
+    for (u32 bus = 0; bus < 256; bus++)
+    {
+        for (u32 dev = 0; dev < 32; dev++)
+        {
+            u16 vendor = pci_read16((u8)bus, (u8)dev, 0, PCI_VENDOR_ID);
+            if (vendor == 0xFFFF)
+            {
+                continue;
+            }
+
+            pci_scan_func((u8)bus, (u8)dev, 0);
+
+            /* check multi-function bit */
+            u8 hdr = pci_read8((u8)bus, (u8)dev, 0, PCI_HEADER_TYPE);
+            if (hdr & 0x80)
+            {
+                for (u8 func = 1; func < 8; func++)
+                {
+                    pci_scan_func((u8)bus, (u8)dev, func);
+                }
+            }
+        }
+    }
+
+    dbg_printf("PCI: found %d devices\r\n", pci_device_count);
+}
+
+/* ---- high-level API ---- */
+
+pci_device_t *pci_find_device(u8 class_code, u8 subclass, u8 prog_if)
+{
+    for (u32 i = 0; i < pci_device_count; i++)
+    {
+        pci_device_t *d = &pci_devices[i];
+        if (d->class_code == class_code && d->subclass == subclass && d->prog_if == prog_if)
+        {
+            return d;
+        }
+    }
+    return (0);
+}
+
+u64 pci_read_bar(pci_device_t *dev, int bar_index)
+{
+    if (bar_index < 0 || bar_index > 5)
+    {
+        return 0;
+    }
+
+    u32 bar_lo = dev->bar[bar_index];
+
+    /* I/O BAR -- bit 0 set */
+    if (bar_lo & 1)
+    {
+        return bar_lo & ~0x3u;
+    }
+
+    /* MMIO BAR -- check type bits */
+    u32 type = (bar_lo >> 1) & 0x3;
+    u64 addr = bar_lo & ~0xFu;
+
+    if (type == 0x2 && bar_index < 5)
+    {
+        /* 64-bit BAR: combine with next BAR */
+        u32 bar_hi = dev->bar[bar_index + 1];
+        addr |= ((u64)bar_hi << 32);
+    }
+
+    return addr;
+}
+
+u64 pci_bar_size(pci_device_t *dev, int bar_index)
+{
+    if (bar_index < 0 || bar_index > 5)
+    {
+        return 0;
+    }
+
+    u8 reg = PCI_BAR0 + (u8)(bar_index * 4);
+    u32 orig = pci_read32(dev->bus, dev->dev, dev->func, reg);
+
+    /* write all 1s */
+    pci_write32(dev->bus, dev->dev, dev->func, reg, 0xFFFFFFFF);
+    u32 readback = pci_read32(dev->bus, dev->dev, dev->func, reg);
+
+    /* restore */
+    pci_write32(dev->bus, dev->dev, dev->func, reg, orig);
+
+    if (readback == 0)
+    {
+        return 0;
+    }
+
+    /* mask info bits */
+    if (orig & 1)
+    {
+        readback &= ~0x3u;     /* I/O BAR */
+    }
+    else
+    {
+        readback &= ~0xFu;     /* MMIO BAR */
+    }
+
+    return (~(u64)readback) + 1;
+}
+
+void pci_enable_bus_master(pci_device_t *dev)
+{
+    u16 cmd = pci_read16(dev->bus, dev->dev, dev->func, PCI_COMMAND);
+    cmd |= PCI_CMD_BUS_MASTER | PCI_CMD_MEM_SPACE;
+    pci_write16(dev->bus, dev->dev, dev->func, PCI_COMMAND, cmd);
+}

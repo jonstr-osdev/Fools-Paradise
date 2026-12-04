@@ -1,0 +1,779 @@
+/*************************************************************************************//*
+/
+/ JON-STR 03-09-2026
+/  - Cooperative multitasking -- scheduler + task management
+/  - TempleOS style: Ring 0, flat memory, no protection
+/  - Round-robin through doubly-linked circular ring
+/  - Ownership tree with cascade kill
+/  - Dynamic heap-allocated task_t structs
+/  - task_yield() = voluntary context switch
+/
+*//*************************************************************************************/
+
+#include "task/task.h"
+#include "sym/sym.h"
+#include "lang/lang.h"
+#include "mm/code_heap.h"
+#include "stdlib/stdlib.h"
+#include "stdlib/string.h"
+#include "video/canvas.h"
+#include "video/compositor.h"
+#include "video/wm.h"
+#include "arch/pit.h"
+#include "arch/asm.h"
+#include "dbg.h"
+
+/* asm routines (context_switch.asm) */
+extern void context_switch(task_t *old_task, task_t *new_task);
+extern void task_trampoline(void);
+
+static task_t    kernel_task;
+static task_t   *current;
+static uint32_t  next_id = 0;
+
+volatile int g_jit_poll = 0;
+volatile int g_jit_resched = 0;
+
+/* deferred free for task_exit (see spec section 16.4) */
+static task_t *_pending_free = (0);
+
+static task_t *_find_next_ready_task(task_t *start)
+{
+    task_t *t = start;
+    task_t *idle = (0);
+
+    do
+    {
+        if (t->state == TASK_READY)
+        {
+            if (t->id != 0)
+            {
+                return t;
+            }
+            idle = t;
+        }
+
+        t = t->next;
+    } while (t != start);
+
+    return idle;
+}
+
+int task_has_ready_other(void)
+{
+    if (!current || !current->next)
+    {
+        return 0;
+    }
+    for (task_t *t = current->next; t != current; t = t->next)
+    {
+        if (t->state == TASK_READY && t->id != 0)
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void _sleep_timer_cb(void *ctx)
+{
+    uint64_t packed = (uint64_t)(uintptr_t)ctx;
+    uint32_t task_id = (uint32_t)(packed >> 32);
+    uint32_t cookie = (uint32_t)(packed & 0xFFFFFFFFu);
+    task_t *t = task_find(task_id);
+
+    if (!t)
+    {
+        return;
+    }
+    if (t->sleep_deadline_us == 0 || t->sleep_cookie != cookie)
+    {
+        return;
+    }
+
+    task_wake(t);
+}
+
+static void _free_pending(void)
+{
+    if (_pending_free)
+    {
+        dbg_serial("TASK:FREE id=");
+        dbg_hex32(_pending_free->id);
+        dbg_serial("\r\n");
+        heap_free(&kernel_task.heap, _pending_free);
+        _pending_free = (0);
+    }
+}
+
+/* ---- ownership tree: link child into parent's child list ---- */
+
+static void _tree_link(task_t *child, task_t *parent)
+{
+    child->parent = parent;
+    child->next_sibling = parent->first_child;
+    child->prev_sibling = (0);
+    if (parent->first_child)
+    {
+        parent->first_child->prev_sibling = child;
+    }
+    parent->first_child = child;
+}
+
+/* ---- ownership tree: unlink child from parent's child list ---- */
+
+static void _tree_unlink(task_t *t)
+{
+    if (t->prev_sibling)
+    {
+        t->prev_sibling->next_sibling = t->next_sibling;
+    }
+    else
+    {
+        if (t->parent)
+        {
+            t->parent->first_child = t->next_sibling;
+        }
+    }
+    if (t->next_sibling)
+    {
+        t->next_sibling->prev_sibling = t->prev_sibling;
+    }
+    t->parent = (0);
+    t->next_sibling = (0);
+    t->prev_sibling = (0);
+}
+
+/* ---- scheduler ring: unlink ---- */
+
+static void _ring_unlink(task_t *t)
+{
+    t->prev->next = t->next;
+    t->next->prev = t->prev;
+    t->next = (0);
+    t->prev = (0);
+}
+
+/* ---- destroy a task's windows and canvases ---- */
+
+static void _destroy_visuals(task_t *t)
+{
+    wm_destroy_for_task(t->id);
+
+    while (t->canvas_list)
+    {
+        canvas_t *c = t->canvas_list;
+        t->canvas_list = c->next_owned;
+        c->next_owned = (0);
+        compositor_remove(c);
+        /* no canvas_destroy -- heap_destroy bulk-frees all task memory */
+    }
+}
+
+/* ---- cascade kill all children of a task ---- */
+
+static void _cascade_kill(task_t *t)
+{
+    while (t->first_child)
+    {
+        _cascade_kill(t->first_child);
+    }
+    /* at this point t has no children -- kill t itself */
+    /* (but only if t is not the original task_exit/task_kill caller) */
+
+    _destroy_visuals(t);
+    _tree_unlink(t);
+    _ring_unlink(t);
+    heap_destroy(&t->heap);
+    heap_free(&kernel_task.heap, t);
+    heap_validate(&kernel_task.heap, "cascade_kill");
+}
+
+void task_init(void)
+{
+    memset(&kernel_task, 0, sizeof(task_t));
+
+    task_t *t  = &kernel_task;
+    t->id      = next_id++;
+    t->state   = TASK_RUNNING;
+    strncpy(t->name, "kernel", TASK_NAME_MAX - 1);
+    t->stack_base = NULL;               /* boot stack -- not allocated by us */
+    t->stack_size = 0;
+
+    /* self-ring */
+    t->next = t;
+    t->prev = t;
+
+    /* ownership tree root */
+    t->parent       = (0);
+    t->first_child  = (0);
+    t->next_sibling = (0);
+    t->prev_sibling = (0);
+    t->proc_data    = (0);
+
+    /* transfer the boot heap (all pre-task mallocs) to the kernel task.
+       after this, malloc/free route through task_current()->heap. */
+    {
+        heap_t *boot = kernel_heap_ptr();
+        t->heap = *boot;
+        /* fix the sentinel's self-reference: base.next may point to &boot->base
+           (the static sentinel). Traverse the circular list and patch any
+           pointer to the old sentinel so it points to the new one. */
+        if (t->heap.freep == &boot->base)
+        {
+            t->heap.freep = &t->heap.base;
+        }
+        heap_header_t *p = &t->heap.base;
+        do
+        {
+            if (p->next == &boot->base)
+            {
+                p->next = &t->heap.base;
+            }
+            p = p->next;
+        } while (p != &t->heap.base);
+
+        /* invalidate the static boot heap so nothing accidentally uses it */
+        boot->freep = (0);
+        boot->region_count = 0;
+    }
+
+    t->sym = sym_table_new(NULL);        /* kernel task: root table, no parent */
+    if (!t->sym)
+    {
+        dbg_serial("TASK:FATAL sym_table_new failed\r\n");
+        return;
+    }
+    event_queue_init(&t->events);
+
+    current = t;
+
+    /* init kernel task's code heap (must be after current=t so malloc routes here) */
+    if (code_heap_init(&t->code_heap, CODE_HEAP_DEFAULT_SIZE) != 0)
+    {
+        dbg_serial("TASK:FATAL code_heap_init failed\r\n");
+        return;
+    }
+
+    dbg_serial("TASK:OK\r\n");
+}
+
+
+/* ---- create a new task ---- */
+
+int task_create(const char *name, void (*entry)(void))
+{
+    _free_pending();
+
+    /* allocate task_t from kernel heap */
+    task_t *t = (task_t *)heap_alloc(&kernel_task.heap, sizeof(task_t));
+    if (!t)
+    {
+        return -1;
+    }
+    memset(t, 0, sizeof(task_t));
+
+    t->id    = next_id++;
+    t->state = TASK_READY;
+
+    /* init the child's private heap -- all allocations for this task go here */
+    heap_init(&t->heap);
+
+    /* init the child's code heap from its own heap */
+    void *code_buf = heap_alloc(&t->heap, CODE_HEAP_DEFAULT_SIZE);
+    if (!code_buf)
+    {
+        heap_destroy(&t->heap);
+        heap_free(&kernel_task.heap, t);
+        return -1;
+    }
+    if (code_heap_init_buf(&t->code_heap, code_buf, CODE_HEAP_DEFAULT_SIZE) != 0)
+    {
+        heap_destroy(&t->heap);
+        heap_free(&kernel_task.heap, t);
+        return -1;
+    }
+
+    /* allocate stack from the child's own heap */
+    uint32_t stack_size = TASK_STACK_SIZE;
+    void *stack = heap_alloc(&t->heap, stack_size);
+    if (!stack)
+    {
+        heap_destroy(&t->heap);
+        heap_free(&kernel_task.heap, t);
+        return -1;
+    }
+    t->stack_base = (uint8_t *)stack;
+    t->stack_size = stack_size;
+    strncpy(t->name, name, TASK_NAME_MAX - 1);
+
+    /* child inherits parent's symbol table via chain (TempleOS style). */
+    t->sym = (sym_table_t *)heap_alloc(&t->heap, sizeof(sym_table_t));
+    if (!t->sym)
+    {
+        heap_destroy(&t->heap);
+        heap_free(&kernel_task.heap, t);
+        return -1;
+    }
+    memset(t->sym, 0, sizeof(sym_table_t));
+    t->sym->parent = current->sym;
+
+    /* per-task compiler hash table -- parent chain enables symbol inheritance. */
+    {
+        u64 nbuckets = 256;
+        hash_entry_t **bkts = (hash_entry_t **)heap_alloc(&t->heap,
+                                                          nbuckets * sizeof(hash_entry_t *));
+        hash_table_t *ht = (hash_table_t *)heap_alloc(&t->heap, sizeof(hash_table_t));
+        if (!bkts || !ht)
+        {
+            heap_destroy(&t->heap);
+            heap_free(&kernel_task.heap, t);
+            return -1;
+        }
+        memset(bkts, 0, nbuckets * sizeof(hash_entry_t *));
+        memset(ht, 0, sizeof(hash_table_t));
+        ht->buckets = bkts;
+        ht->mask = nbuckets - 1;
+        ht->next_seq = 1;
+        ht->parent = current->ht;
+        t->ht = ht;
+    }
+
+    /* inherit parent's output sinks (child sees same routing by default) */
+    for (int i = 0; i < TASK_CHAN_COUNT; i++)
+    {
+        t->sink[i] = current->sink[i];
+    }
+    t->active_chan = 0;
+    t->proc_data = (0);
+    t->argc = 0;
+    t->cmdline[0] = '\0';
+    event_queue_init(&t->events);
+
+    /* inherit parent's CWD */
+    t->cwd_lba  = current->cwd_lba;
+    t->cwd_secs = current->cwd_secs;
+    strncpy(t->cwd_path, current->cwd_path, TASK_CWD_PATH_MAX - 1);
+
+    /*
+     * Build initial stack frame for context_switch.
+     * context_switch pops: r15, r14, r13, r12, rbp, rbx, RFLAGS, then ret.
+     * We set r12 = entry function; ret goes to task_trampoline which
+     * calls r12, then calls task_exit() on return.
+     *
+     * Stack layout (high -> low):
+     *   task_trampoline   <- return address for 'ret'
+     *   0x202             <- RFLAGS (IF=1)
+     *   0                 <- rbx
+     *   0                 <- rbp
+     *   entry             <- r12 (entry function)
+     *   0                 <- r13
+     *   0                 <- r14
+     *   0                 <- r15  <- rsp starts here
+     */
+    uint64_t stack_top = (uint64_t)stack + stack_size;
+    uint64_t *sp = (uint64_t *)stack_top;
+
+    *(--sp) = (uint64_t)task_trampoline;    /* return address         */
+    *(--sp) = 0x202;                        /* RFLAGS (IF=1)          */
+    *(--sp) = 0;                            /* rbx                    */
+    *(--sp) = 0;                            /* rbp                    */
+    *(--sp) = (uint64_t)entry;              /* r12 = entry function   */
+    *(--sp) = 0;                            /* r13                    */
+    *(--sp) = 0;                            /* r14                    */
+    *(--sp) = 0;                            /* r15                    */
+
+    t->rsp = (uint64_t)sp;
+
+    /* init fxsave_area to valid default FPU/SSE state */
+    *(uint16_t *)&t->fxsave_area[0]  = 0x037F;  /* FCW: all x87 exceptions masked */
+    *(uint32_t *)&t->fxsave_area[24] = 0x1F80;  /* MXCSR: all SSE exceptions masked */
+
+    /* insert into scheduler ring after current task */
+    t->next = current->next;
+    t->prev = current;
+    current->next->prev = t;
+    current->next = t;
+
+    /* link into ownership tree */
+    _tree_link(t, current);
+
+    dbg_serial("TASK:CREATE id=");
+    dbg_hex32(t->id);
+    dbg_serial(" parent=");
+    dbg_hex32(current->id);
+    dbg_serial(" '");
+    dbg_serial(name);
+    dbg_serial("'\r\n");
+
+    return (int)t->id;
+}
+
+
+/* ---- cooperative yield: switch to next ready task ---- */
+/* returns 1 if we actually context-switched away and back, 0 if no switch */
+
+int task_yield(void)
+{
+    task_t *prev;
+    task_t *next;
+
+    if (!current)
+    {
+        return 0;
+    }
+
+    _free_pending();
+
+    prev = current;
+    next = _find_next_ready_task(prev->next);
+    if (!next || (next->id == 0 && prev->state == TASK_RUNNING && prev->id != 0))
+    {
+        return 0;
+    }
+
+    /* switch */
+    if (prev->state == TASK_RUNNING)
+    {
+        prev->state = TASK_READY;
+    }
+
+    next->state = TASK_RUNNING;
+    current     = next;
+
+    context_switch(prev, next);
+
+    return 1;                           /* we were switched away and now back */
+}
+
+
+/* ---- sleep: remove self from scheduling until woken ---- */
+
+void task_sleep(void)
+{
+    current->state = TASK_SLEEPING;
+    task_yield();                       /* yield checks state != RUNNING, won't override */
+}
+
+event_queue_t *task_events(void)
+{
+    return &current->events;
+}
+
+void task_sleep_us(uint64_t us)
+{
+    uint64_t deadline;
+    uint32_t ms;
+    uint32_t cookie;
+    uint64_t packed;
+
+    if (us == 0)
+    {
+        return;
+    }
+
+    deadline = pit_timestamp_us() + us;
+    ms = (uint32_t)((us + 999ULL) / 1000ULL);
+    if (ms == 0)
+    {
+        ms = 1;
+    }
+
+    current->sleep_deadline_us = deadline;
+    cookie = current->sleep_cookie + 1;
+    current->sleep_cookie = cookie;
+    packed = ((uint64_t)current->id << 32) | cookie;
+
+    if (timer_add(_sleep_timer_cb, (void *)(uintptr_t)packed, ms, 1) < 0)
+    {
+        dbg_serial("SLEEP_US: timer_add failed, yield-spin id=");
+        dbg_hex32(current->id);
+        dbg_serial("\r\n");
+        while (pit_timestamp_us() < deadline)
+        {
+            task_yield();
+        }
+        current->sleep_deadline_us = 0;
+        current->sleep_cookie++;
+        return;
+    }
+
+    task_sleep();
+
+    /* Restore RUNNING state -- if task_yield() inside task_sleep() found
+       no other READY task and returned without switching, our state is
+       still SLEEPING.  Fix that before entering the yield-spin so the
+       scheduler sees us as RUNNING (the actual truth). */
+    current->state = TASK_RUNNING;
+
+    current->spinning = 1;
+    while (pit_timestamp_us() < deadline)
+    {
+        task_yield();
+    }
+    current->spinning = 0;
+
+    current->sleep_deadline_us = 0;
+    current->sleep_cookie++;
+}
+
+void task_sleep_until(uint64_t deadline_us)
+{
+    uint64_t now = pit_timestamp_us();
+
+    if (deadline_us <= now)
+    {
+        return;
+    }
+
+    task_sleep_us(deadline_us - now);
+}
+
+void task_wake(task_t *t)
+{
+    if (t && t->state == TASK_SLEEPING)
+    {
+        t->state = TASK_READY;
+    }
+}
+
+void task_debug_wake(task_t *t)
+{
+    if (t && t->state == TASK_DEBUG_STOPPED)
+    {
+        t->state = TASK_READY;
+    }
+}
+
+
+/* ---- crash: mark current task as crashed, yield, reap via task_exit ---- */
+
+void task_crash(void)
+{
+    task_t *t = current;
+
+    dbg_serial("TASK:CRASH id=");
+    dbg_hex32(t->id);
+    dbg_serial(" name=");
+    dbg_serial(t->name);
+    dbg_serial("\r\n");
+
+    /* notify parent via event so debugger / Paradise can detect it */
+    if (t->parent)
+    {
+        msg_post(t->parent, MSG_TASK_CRASHED, (i64)t->id, 0);
+    }
+
+    /* reuse task_exit -- it handles cascade kill, visual teardown, heap destroy */
+    task_exit();
+}
+
+
+/* ---- exit current task ---- */
+
+void task_exit(void)
+{
+    _free_pending();
+
+    task_t *dying = current;
+
+    /* cascade kill all children first */
+    int cascade_n = 0;
+    while (dying->first_child)
+    {
+        _cascade_kill(dying->first_child);
+        cascade_n++;
+    }
+
+    dbg_serial("TASK:EXIT id=");
+    dbg_hex32(dying->id);
+    dbg_serial(" cascade=");
+    dbg_hex32(cascade_n);
+    dbg_serial("\r\n");
+
+    /* find next READY task BEFORE unlinking */
+    task_t *next = dying->next;
+    task_t *start = dying->next;
+    do
+    {
+        if (next->state == TASK_READY || next->state == TASK_RUNNING)
+        {
+            break;
+        }
+        next = next->next;
+    } while (next != start);
+
+    /* W-029: destroy WM windows FIRST (they reference canvases) */
+    _destroy_visuals(dying);
+
+    /* unlink from ownership tree */
+    _tree_unlink(dying);
+
+    /* unlink from scheduler ring */
+    _ring_unlink(dying);
+
+    /* destroy the task's heap (frees stack, sym, ht, code_heap, everything) */
+    heap_destroy(&dying->heap);
+
+    /* defer struct free -- context_switch writes to dying->rsp and fxsave_area */
+    _pending_free = dying;
+
+    next->state = TASK_RUNNING;
+    current     = next;
+
+    /* switch -- saves dying task's state (discarded), restores next task */
+    context_switch(dying, next);
+
+    /* never reached */
+    for (;;)
+    {
+        cpu_hlt();
+    }
+}
+
+
+/* ---- forcibly kill another task from the caller's context ---- */
+
+void task_kill(uint32_t target_id)
+{
+    _free_pending();
+
+    task_t *target = task_find(target_id);
+    if (!target || target == current)
+    {
+        return;
+    }
+
+    /* cascade kill all children first */
+    int cascade_n = 0;
+    while (target->first_child)
+    {
+        _cascade_kill(target->first_child);
+        cascade_n++;
+    }
+
+    dbg_serial("TASK:KILL id=");
+    dbg_hex32(target->id);
+    dbg_serial(" cascade=");
+    dbg_hex32(cascade_n);
+    dbg_serial("\r\n");
+
+    _destroy_visuals(target);
+    _tree_unlink(target);
+    _ring_unlink(target);
+
+    heap_destroy(&target->heap);
+    heap_free(&kernel_task.heap, target);
+    heap_validate(&current->heap, "task_kill-caller");
+}
+
+
+/* ---- queries ---- */
+
+task_t *task_current(void)
+{
+    return current;
+}
+
+heap_t *task_get_heap(task_t *t)
+{
+    return &t->heap;
+}
+
+int task_count(void)
+{
+    int n = 1;   /* count the kernel task itself */
+    task_t *t = kernel_task.next;
+    while (t != &kernel_task)
+    {
+        n++;
+        t = t->next;
+    }
+    return n;
+}
+
+task_t *task_find(uint32_t id)
+{
+    task_t *t = &kernel_task;
+    do
+    {
+        if (t->id == id)
+        {
+            return t;
+        }
+        t = t->next;
+    } while (t != &kernel_task);
+    return (0);
+}
+
+task_t *task_find_child(task_t *parent, const char *name)
+{
+    if (!parent)
+    {
+        return (0);
+    }
+    task_t *c = parent->first_child;
+    while (c)
+    {
+        if (strcmp(c->name, name) == 0)
+        {
+            return c;
+        }
+        c = c->next_sibling;
+    }
+    return (0);
+}
+
+task_t *task_get_root(void)
+{
+    return &kernel_task;
+}
+
+
+/* ---- launch arguments ---- */
+
+void task_set_cmdline(task_t *t, const char *cmdline)
+{
+    if (!t || !cmdline)
+    {
+        return;
+    }
+    strncpy(t->cmdline, cmdline, TASK_CMDLINE_MAX - 1);
+    t->cmdline[TASK_CMDLINE_MAX - 1] = '\0';
+
+    /* parse argv in-place -- tokenize on spaces */
+    t->argc = 0;
+    char *p = t->cmdline;
+    while (*p && t->argc < TASK_MAX_ARGS)
+    {
+        while (*p == ' ')
+        {
+            *p++ = '\0';
+        }
+        if (!*p)
+        {
+            break;
+        }
+        t->argv[t->argc++] = p;
+        while (*p && *p != ' ')
+        {
+            p++;
+        }
+    }
+}
+
+int32_t task_argc(void)
+{
+    task_t *t = task_current();
+    return t ? t->argc : 0;
+}
+
+const char *task_argv(int32_t i)
+{
+    task_t *t = task_current();
+    if (!t || i < 0 || i >= t->argc)
+    {
+        return "";
+    }
+    return t->argv[i];
+}

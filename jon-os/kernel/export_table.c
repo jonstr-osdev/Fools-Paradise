@@ -1,0 +1,430 @@
+/*************************************************************************************//*
+/
+/ JON-STR 06-05-2026
+/  - Centralized MOSL export table
+/  - Each MOSL_EXPORT_SIG places a record in .mosl_exports linker section.
+/  - At boot, Fool walks the section and calls sym_register + sym_set_sig
+/    for every entry -- no manual REG_F()/S() needed.
+/  - Fool-local static functions and shell wrappers export from fool.c.
+/
+*//*************************************************************************************/
+
+#include "include/export.h"
+
+/* ---- headers for all exported functions ---- */
+
+#include "video/console.h"
+#include "video/cursor.h"
+#include "video/canvas.h"
+#include "video/compositor.h"
+#include "video/wm.h"
+#include "video/win_api.h"
+#include "video/topbar.h"
+#include "stdlib/stdio.h"
+#include "stdlib/string.h"
+#include "stdlib/stdlib.h"
+#include "arch/idt.h"
+#include "arch/pit.h"
+#include "arch/rtc.h"
+#include "arch/apic.h"
+#include "arch/tss.h"
+#include "drivers/keyboard.h"
+#include "drivers/mouse.h"
+#include "drivers/speaker.h"
+#include "drivers/hda.h"
+#include "drivers/serial.h"
+#include "mm/pmm.h"
+#include "task/task.h"
+#include "sym/sym.h"
+#include "shell/shell.h"
+#include "shell/commands.h"
+#include "event/event.h"
+#include "fs/fpfs.h"
+#include "ui/ui.h"
+#include "panic.h"
+#include "proc/fool.h"
+#include "proc/paradise.h"
+
+/* functions without a dedicated header */
+extern uint32_t get_framebuffer(void);
+extern void     disasm(const char *name);
+
+/* ======================================================================
+   video/console
+   ====================================================================== */
+MOSL_EXPORT(con_init);
+MOSL_EXPORT(con_clear);
+MOSL_EXPORT(con_putchar);
+MOSL_EXPORT(con_puts);
+MOSL_EXPORT(con_set_fg);
+MOSL_EXPORT(con_set_bg);
+MOSL_EXPORT(con_get_fg);
+MOSL_EXPORT(con_get_bg);
+MOSL_EXPORT(con_putchar_color);
+MOSL_EXPORT(con_puts_color);
+MOSL_EXPORT(con_get_cx);
+MOSL_EXPORT(con_get_cy);
+MOSL_EXPORT(con_set_cursor);
+MOSL_EXPORT(con_get_cols);
+MOSL_EXPORT(con_get_rows);
+MOSL_EXPORT(con_redraw_row_from);
+MOSL_EXPORT(con_clear_row_from);
+MOSL_EXPORT(con_caret_tick);
+MOSL_EXPORT(con_set_reserved_top);
+MOSL_EXPORT(con_bar_text);
+MOSL_EXPORT(con_scroll_back);
+MOSL_EXPORT(con_scroll_fwd);
+MOSL_EXPORT(con_get_fb);
+MOSL_EXPORT(con_get_pitch);
+MOSL_EXPORT(con_get_screen_width);
+MOSL_EXPORT(con_get_screen_height);
+MOSL_EXPORT(fb_pixel);
+MOSL_EXPORT(fb_fill_rect);
+
+/* ======================================================================
+   video/cursor
+   ====================================================================== */
+MOSL_EXPORT(cursor_init);
+MOSL_EXPORT(cursor_update);
+
+/* ======================================================================
+   stdlib/stdio
+   ====================================================================== */
+MOSL_EXPORT(printf);
+MOSL_EXPORT(snprintf);
+MOSL_EXPORT(cprintf);
+
+/* MOSL-callable vprintf/vsnprintf -- takes i64* from va_start, not C va_list */
+MOSL_EXPORT_NAMED("vprintf", mosl_vprintf, (0));
+MOSL_EXPORT_NAMED("vsnprintf", mosl_vsnprintf, (0));
+
+
+/* ======================================================================
+   stdlib/string
+   ====================================================================== */
+MOSL_EXPORT(memcpy);
+MOSL_EXPORT(memmove);
+MOSL_EXPORT(memset);
+MOSL_EXPORT(memcmp);
+MOSL_EXPORT(strlen);
+MOSL_EXPORT(strcmp);
+MOSL_EXPORT(strncmp);
+MOSL_EXPORT(strcpy);
+MOSL_EXPORT(strncpy);
+MOSL_EXPORT(isspace);
+MOSL_EXPORT(uint64_to_dec);
+MOSL_EXPORT(reverse);
+MOSL_EXPORT(itoa);
+MOSL_EXPORT(utoa);
+
+/* ======================================================================
+   stdlib/stdlib
+   ====================================================================== */
+MOSL_EXPORT(mem_init);
+MOSL_EXPORT(malloc);
+MOSL_EXPORT(calloc);
+MOSL_EXPORT(realloc);
+MOSL_EXPORT(free);
+MOSL_EXPORT(heap_stats);
+MOSL_EXPORT(srand);
+MOSL_EXPORT(rand);
+
+/* ======================================================================
+   arch/idt
+   ====================================================================== */
+MOSL_EXPORT(idt_init);
+MOSL_EXPORT(idt_set_gate);
+MOSL_EXPORT(isr_init);
+MOSL_EXPORT(irq_init);
+MOSL_EXPORT(irq_install_handler);
+MOSL_EXPORT(irq_uninstall_handler);
+MOSL_EXPORT(irq_install_and_unmask);
+
+/* ======================================================================
+   arch/pit
+   ====================================================================== */
+MOSL_EXPORT(pit_init);
+MOSL_EXPORT(pit_get_ticks);
+MOSL_EXPORT(pit_get_hz);
+MOSL_EXPORT(pit_get_uptime_secs);
+MOSL_EXPORT(pit_get_uptime_ms);
+MOSL_EXPORT(pit_wait);
+MOSL_EXPORT(pit_sleep_ms);
+MOSL_EXPORT(pit_read_counter);
+MOSL_EXPORT(pit_timestamp_us);
+MOSL_EXPORT(timer_add);
+MOSL_EXPORT(timer_remove);
+MOSL_EXPORT(timer_active_count);
+MOSL_EXPORT(timer_nearest_ms);
+MOSL_EXPORT(pit_enter_idle);
+MOSL_EXPORT(pit_exit_idle);
+MOSL_EXPORT(pit_cpu_usage);
+
+/* ======================================================================
+   arch/rtc
+   ====================================================================== */
+MOSL_EXPORT(rtc_read);
+
+/* ======================================================================
+   arch/apic
+   ====================================================================== */
+MOSL_EXPORT(apic_available);
+MOSL_EXPORT(apic_init);
+MOSL_EXPORT(apic_eoi);
+MOSL_EXPORT(apic_timer_ticks_per_ms);
+MOSL_EXPORT(apic_timer_start);
+MOSL_EXPORT(apic_timer_stop);
+
+/* ======================================================================
+   arch/tss
+   ====================================================================== */
+MOSL_EXPORT(tss_init);
+MOSL_EXPORT(tss_set_rsp0);
+
+/* ======================================================================
+   drivers/keyboard
+   ====================================================================== */
+MOSL_EXPORT(keyboard_init);
+MOSL_EXPORT(keyboard_getchar);
+MOSL_EXPORT(keyboard_get_event);
+MOSL_EXPORT(keyboard_inject);
+MOSL_EXPORT(keyboard_drain);
+MOSL_EXPORT(keyboard_flush_state);
+
+/* ======================================================================
+   drivers/mouse
+   ====================================================================== */
+MOSL_EXPORT(mouse_init);
+MOSL_EXPORT(mouse_get_x);
+MOSL_EXPORT(mouse_get_y);
+
+/* ======================================================================
+   drivers/speaker
+   ====================================================================== */
+MOSL_EXPORT(speaker_on);
+MOSL_EXPORT(speaker_off);
+MOSL_EXPORT(speaker_beep);
+
+/* ======================================================================
+   drivers/hda
+   ====================================================================== */
+MOSL_EXPORT(hda_play_wav);
+MOSL_EXPORT(hda_stop);
+MOSL_EXPORT(hda_is_playing);
+MOSL_EXPORT(hda_stream_open);
+MOSL_EXPORT(hda_stream_write);
+MOSL_EXPORT(hda_stream_stop);
+
+/* ======================================================================
+   mm/pmm
+   ====================================================================== */
+MOSL_EXPORT(pmm_init);
+MOSL_EXPORT(pmm_alloc);
+MOSL_EXPORT(pmm_alloc_pages);
+MOSL_EXPORT(pmm_free);
+MOSL_EXPORT(pmm_free_pages);
+
+/* ======================================================================
+   task
+   ====================================================================== */
+MOSL_EXPORT(task_init);
+MOSL_EXPORT(task_create);
+MOSL_EXPORT(task_yield);
+MOSL_EXPORT(task_exit);
+MOSL_EXPORT(task_current);
+MOSL_EXPORT(task_count);
+MOSL_EXPORT(task_find);
+MOSL_EXPORT(task_find_child);
+MOSL_EXPORT(task_get_root);
+MOSL_EXPORT(task_sleep);
+MOSL_EXPORT(task_sleep_us);
+MOSL_EXPORT(task_sleep_until);
+MOSL_EXPORT(task_events);
+MOSL_EXPORT(task_argc);
+MOSL_EXPORT(task_argv);
+
+/* ======================================================================
+   sym
+   ====================================================================== */
+MOSL_EXPORT(sym_table_new);
+MOSL_EXPORT(sym_register);
+MOSL_EXPORT(sym_lookup);
+MOSL_EXPORT(sym_lookup_local);
+MOSL_EXPORT(sym_dump);
+MOSL_EXPORT(sym_dump_all);
+MOSL_EXPORT(sym_count_all);
+MOSL_EXPORT(sym_set_sig);
+MOSL_EXPORT(sym_type_str);
+MOSL_EXPORT(sym_prefix_match);
+
+/* ======================================================================
+   shell
+   ====================================================================== */
+MOSL_EXPORT(shell_init);
+MOSL_EXPORT(shell_handle_input);
+MOSL_EXPORT(shell_refresh_prompt);
+MOSL_EXPORT(shell_suppress_prompt);
+MOSL_EXPORT(cmd_execute);
+
+/* ======================================================================
+   proc
+   ====================================================================== */
+MOSL_EXPORT(fool_entry);
+MOSL_EXPORT(paradise_entry);
+MOSL_EXPORT(topbar_entry);
+MOSL_EXPORT(wm_entry);
+
+/* ======================================================================
+   event
+   ====================================================================== */
+MOSL_EXPORT(event_queue_init);
+MOSL_EXPORT(event_post);
+MOSL_EXPORT(event_poll);
+MOSL_EXPORT(event_poll_key);
+MOSL_EXPORT(event_inject_key);
+MOSL_EXPORT(event_post_focused);
+MOSL_EXPORT(event_get_focused);
+MOSL_EXPORT(event_set_focused);
+MOSL_EXPORT(event_post_wm);
+MOSL_EXPORT(event_set_wm_task);
+MOSL_EXPORT(event_get_wm_task);
+
+/* ======================================================================
+   panic
+   ====================================================================== */
+MOSL_EXPORT(panic);
+MOSL_EXPORT(isa_debug_exit);
+MOSL_EXPORT(dbg_log);
+
+/* ======================================================================
+   canvas
+   ====================================================================== */
+MOSL_EXPORT(canvas_create);
+MOSL_EXPORT(canvas_destroy);
+MOSL_EXPORT(canvas_pixel);
+MOSL_EXPORT(canvas_fill_rect);
+MOSL_EXPORT(canvas_clear);
+MOSL_EXPORT(canvas_blit_scaled);
+MOSL_EXPORT(canvas_read_pixel);
+MOSL_EXPORT(canvas_get_w);
+MOSL_EXPORT(canvas_get_h);
+MOSL_EXPORT(canvas_glyph);
+MOSL_EXPORT(canvas_resize);
+MOSL_EXPORT(canvas_present);
+MOSL_EXPORT(canvas_glyph_1x);
+MOSL_EXPORT(canvas_text_1x);
+MOSL_EXPORT(canvas_hline);
+MOSL_EXPORT(canvas_vline);
+MOSL_EXPORT(canvas_rect);
+MOSL_EXPORT(canvas_text_px);
+MOSL_EXPORT(canvas_glyph_px);
+MOSL_EXPORT(canvas_subview);
+MOSL_EXPORT(canvas_subview_destroy);
+
+/* ======================================================================
+   compositor
+   ====================================================================== */
+MOSL_EXPORT(compositor_add);
+MOSL_EXPORT(compositor_remove);
+MOSL_EXPORT(canvas_new);
+MOSL_EXPORT(canvas_free);
+
+/* ======================================================================
+   wm
+   ====================================================================== */
+MOSL_EXPORT(wm_init);
+MOSL_EXPORT(wm_create);
+MOSL_EXPORT(wm_destroy);
+MOSL_EXPORT(wm_destroy_for_task);
+MOSL_EXPORT(wm_move);
+MOSL_EXPORT(wm_resize);
+MOSL_EXPORT(wm_focus);
+MOSL_EXPORT(wm_find);
+MOSL_EXPORT(wm_hit_test);
+MOSL_EXPORT(wm_render_decorations);
+MOSL_EXPORT(wm_get_focused);
+MOSL_EXPORT(wm_maximize_toggle);
+MOSL_EXPORT(wm_minimize);
+MOSL_EXPORT(wm_restore);
+MOSL_EXPORT(wm_set_always_on_top);
+MOSL_EXPORT(wm_focus_next);
+MOSL_EXPORT(wm_get_width);
+MOSL_EXPORT(wm_get_height);
+MOSL_EXPORT(wm_create_modal);
+
+/* ======================================================================
+   video/win_api
+   ====================================================================== */
+MOSL_EXPORT(win_current);
+MOSL_EXPORT(win_create);
+MOSL_EXPORT(win_canvas);
+MOSL_EXPORT(win_resize);
+MOSL_EXPORT(win_set_title);
+MOSL_EXPORT(win_should_close);
+MOSL_EXPORT(win_maximize);
+MOSL_EXPORT(win_fullscreen);
+MOSL_EXPORT(win_set_maximizable);
+MOSL_EXPORT(win_set_resizable);
+MOSL_EXPORT(win_create_modal);
+MOSL_EXPORT(win_modal_result);
+
+/* ======================================================================
+   video/win_text -- window-targeted text output
+   ====================================================================== */
+MOSL_EXPORT_NAMED("wprintf", win_printf, (0));
+MOSL_EXPORT(win_putchar);
+MOSL_EXPORT(win_puts);
+MOSL_EXPORT(win_clear);
+MOSL_EXPORT(win_set_text_fg);
+MOSL_EXPORT(win_set_text_bg);
+
+/* ======================================================================
+   fs/fpfs
+   ====================================================================== */
+MOSL_EXPORT(fpfs_init);
+MOSL_EXPORT(fpfs_readdir);
+MOSL_EXPORT(fpfs_find);
+MOSL_EXPORT(fpfs_read);
+MOSL_EXPORT(fpfs_create);
+MOSL_EXPORT(fpfs_write);
+MOSL_EXPORT(fpfs_mkdir);
+MOSL_EXPORT(fpfs_delete);
+MOSL_EXPORT(fpfs_rename);
+MOSL_EXPORT(fpfs_resolve_path);
+MOSL_EXPORT(fpfs_get_super);
+
+/* ======================================================================
+   font metrics
+   ====================================================================== */
+MOSL_EXPORT(font_cell_w);
+MOSL_EXPORT(font_cell_h);
+MOSL_EXPORT(font_scale_num);
+MOSL_EXPORT(font_scale_den);
+
+/* ======================================================================
+   ui widgets
+   ====================================================================== */
+MOSL_EXPORT(ui_panel_init);
+MOSL_EXPORT(ui_panel_alloc);
+MOSL_EXPORT(ui_panel_free);
+MOSL_EXPORT(ui_panel_add);
+MOSL_EXPORT(ui_panel_handle_event);
+MOSL_EXPORT(ui_panel_draw);
+MOSL_EXPORT(ui_panel_focus_next);
+MOSL_EXPORT(ui_panel_focus_prev);
+MOSL_EXPORT(ui_label_init);
+MOSL_EXPORT(ui_button_init);
+MOSL_EXPORT(ui_textinput_init);
+MOSL_EXPORT(ui_listbox_init);
+MOSL_EXPORT(ui_textinput_set_text);
+MOSL_EXPORT(ui_textinput_get_text);
+MOSL_EXPORT(ui_listbox_set_items);
+MOSL_EXPORT(ui_listbox_get_selected);
+MOSL_EXPORT(ui_widget_alloc);
+MOSL_EXPORT(ui_widget_free);
+
+/* ======================================================================
+   misc
+   ====================================================================== */
+MOSL_EXPORT(get_framebuffer);
+MOSL_EXPORT(disasm);

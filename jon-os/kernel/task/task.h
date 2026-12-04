@@ -1,0 +1,138 @@
+/*************************************************************************************//*
+/
+/ JON-STR 03-09-2026
+/  - Cooperative multitasking -- TempleOS style
+/  - All tasks run Ring 0, flat identity-mapped memory, no protection
+/  - Round-robin scheduler, voluntary yield
+/
+*//*************************************************************************************/
+
+#ifndef TASK_H
+#define TASK_H
+
+#include <stdint.h>
+#include "event/event.h"
+#include "mm/heap.h"
+#include "mm/code_heap.h"
+
+typedef struct sym_table sym_table_t;   /* forward decl (sym/sym.h) */
+typedef struct type_node type_node_t;   /* forward decl (lang/lang_type.h) */
+typedef struct hash_table hash_table_t; /* forward decl (lang/lang.h) */
+typedef struct canvas canvas_t;         /* forward decl (video/canvas.h) */
+typedef struct window window_t;         /* forward decl (video/wm.h) */
+
+#define TASK_STACK_SIZE     (1 * 1024 * 1024)   /* 1 MB per task stack */
+#define TASK_NAME_MAX       32
+#define TASK_CWD_PATH_MAX   256
+
+/* ---- task IPC message codes ---- */
+#define MSG_TASK_CRASHED        200
+
+typedef enum {
+    TASK_READY = 1,
+    TASK_RUNNING,
+    TASK_SLEEPING,
+    TASK_DEBUG_STOPPED,
+    TASK_CRASHED
+} task_state_t;
+
+/* ---- output channel indices ---- */
+#define TASK_CHAN_OUT  0                  /* standard output */
+#define TASK_CHAN_ERR  1                  /* error / warning output */
+#define TASK_CHAN_DBG  2                  /* debug output */
+#define TASK_CHAN_COUNT 3
+
+typedef struct {
+    void         (*emit)(char c);       /* sink function ((0) = console default) */
+    uint8_t        fg;                  /* foreground color palette index */
+} task_sink_t;
+
+/* ---- launch arguments ---- */
+#define TASK_CMDLINE_MAX  256
+
+typedef struct task {
+    /* --- asm-visible (offset 0) --- */
+    uint64_t       rsp;                 /* saved stack pointer (offset 0 for asm) */
+    uint8_t        fxsave_area[512] __attribute__((aligned(16))); /* FPU/SSE state (offset 16 for asm) */
+
+    /* --- identity --- */
+    uint8_t       *stack_base;          /* bottom of allocated stack (NULL for boot task) */
+    uint32_t       stack_size;
+    char           name[TASK_NAME_MAX];
+    task_state_t   state;
+    uint32_t       id;
+
+    /* --- scheduler ring (doubly-linked circular) --- */
+    struct task   *next;                /* next in scheduler ring */
+    struct task   *prev;                /* prev in scheduler ring */
+
+    /* --- ownership tree --- */
+    struct task   *parent;              /* who spawned me ((0) for kernel task) */
+    struct task   *first_child;         /* head of my child list */
+    struct task   *next_sibling;        /* next child in parent's child list */
+    struct task   *prev_sibling;        /* prev child in parent's child list */
+
+    /* --- per-task subsystem state --- */
+    void          *proc_data;           /* opaque subsystem-specific data */
+
+    /* --- existing fields (unchanged) --- */
+    sym_table_t   *sym;                 /* per-task symbol table (chained to parent) */
+    hash_table_t  *ht;                  /* per-task compiler hash table (parent chain) */
+    heap_t         heap;                /* per-task K&R heap (isolates allocs between tasks) */
+    code_heap_t    code_heap;           /* per-task JIT code bump allocator */
+    type_node_t   *type_registry;       /* per-task type registry (incremental JIT) */
+
+    /* --- output channels (replaces put_char / output_fg) --- */
+    task_sink_t    sink[TASK_CHAN_COUNT]; /* [OUT, ERR, DBG] */
+    uint8_t        active_chan;          /* which channel printf routes through */
+
+    /* --- launch arguments --- */
+    char           cmdline[TASK_CMDLINE_MAX]; /* launch command line */
+    int32_t        argc;                /* parsed arg count */
+#define TASK_MAX_ARGS     16
+    char          *argv[TASK_MAX_ARGS];  /* pointers into cmdline */
+
+    canvas_t      *canvas_list;         /* head of per-task owned canvas chain (next_owned) */
+    window_t      *window;              /* primary window (set by win_create API) */
+    event_queue_t  events;              /* per-task event ring buffer */
+    uint32_t       cwd_lba;             /* current working directory LBA (partition-relative) */
+    uint32_t       cwd_secs;            /* sectors in CWD region */
+    char           cwd_path[TASK_CWD_PATH_MAX]; /* printable CWD path (e.g. "/Home") */
+    uint64_t       sleep_deadline_us;   /* timer-backed sleep target, 0 when inactive */
+    uint32_t       sleep_cookie;        /* invalidates stale sleep callbacks */
+
+    /* --- per-task runtime accounting (incremented by APIC timer handler) --- */
+    uint64_t       runtime_ticks;       /* timer ticks while this task was running */
+    uint64_t       spin_ticks;          /* timer ticks spent in yield-spin */
+    uint8_t        spinning;            /* 1 during yield-spin in task_sleep_us */
+} task_t;
+_Static_assert(__builtin_offsetof(task_t, rsp) == 0, "task_t.rsp must be at offset 0 for context_switch");
+_Static_assert(__builtin_offsetof(task_t, fxsave_area) == 16, "task_t.fxsave_area must be at offset 16 for context_switch");
+
+void     task_init(void);
+int      task_create(const char *name, void (*entry)(void));
+int      task_yield(void);
+int      task_has_ready_other(void);
+
+extern volatile int g_jit_poll;
+extern volatile int g_jit_resched;
+void     task_sleep(void);
+void     task_sleep_us(uint64_t us);
+void     task_sleep_until(uint64_t deadline_us);
+void     task_wake(task_t *t);
+void     task_debug_wake(task_t *t);
+void     task_exit(void);
+void     task_kill(uint32_t target_id);
+void     task_crash(void);
+task_t  *task_current(void);
+heap_t  *task_get_heap(task_t *t);
+int      task_count(void);
+task_t  *task_find(uint32_t id);
+task_t  *task_find_child(task_t *parent, const char *name);
+task_t  *task_get_root(void);
+void     task_set_cmdline(task_t *t, const char *cmdline);
+int32_t  task_argc(void);
+const char *task_argv(int32_t i);
+event_queue_t *task_events(void);
+
+#endif /* TASK_H */

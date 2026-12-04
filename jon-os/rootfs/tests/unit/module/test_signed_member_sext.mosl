@@ -1,0 +1,451 @@
+// test_signed_member_sext.mosl -- Signed struct field sign-extension on read
+// PERMANENT TEST MODULE. NEVER REMOVE. NEVER MODIFY TO WEAKEN.
+//
+// Tests that signed sub-8-byte struct fields (i8, i16, i32) are correctly
+// sign-extended when read via the ARROW (->), DOT (.), and array subscript
+// ([]) operators. The compiler must pass the field's type class to IC_DEREF
+// so codegen emits movsxd/movsx instead of zero-extending mov.
+//
+// Without this fix, reading a negative i32 struct field produces a huge
+// positive value in 64-bit arithmetic (e.g., -1 reads as 4294967295).
+// This was the root cause of the GB synth HP filter corruption bug.
+//
+// Coverage:
+//   (a) i32 field via -> with negative values
+//   (b) i16 field via -> with negative values
+//   (c) i8 field via -> with negative values
+//   (d) i32 field via . (dot) with negative values
+//   (e) Signed array element read via []
+//   (f) HP filter convergence pattern (the original failing scenario)
+//   (g) Edge cases: INT_MIN, -1, boundary values for each width
+//   (h) Signed field in arithmetic expression (the real-world codegen path)
+//   (i) Adjacent signed fields not corrupted (rules out store-size bugs)
+#include "/tests/unit/module/harness.mosl"
+_mod_start("SIGNED_MEMBER_SEXT");
+
+// ================================================================
+// Struct definitions
+// ================================================================
+
+struct sext_i32_t {
+    i32 a;
+    i32 b;
+    i32 c;
+};
+
+struct sext_i16_t {
+    i16 a;
+    i16 b;
+    i16 c;
+};
+
+struct sext_i8_t {
+    i8 a;
+    i8 b;
+    i8 c;
+};
+
+struct sext_mixed_t {
+    i32 x;
+    i16 y;
+    i8  z;
+    i32 w;
+};
+
+// ================================================================
+// (a) i32 field via ARROW -- negative values
+// ================================================================
+
+void test_i32_arrow_sext()
+{
+    _section("i32 ARROW sign-extension");
+
+    sext_i32_t s;
+    sext_i32_t *p = &s;
+
+    p->a = -1;
+    i64 va = (i64)p->a;
+    _check_eq(va, -1, "i32 arrow: -1 sext");
+
+    p->a = -128;
+    va = (i64)p->a;
+    _check_eq(va, -128, "i32 arrow: -128 sext");
+
+    p->a = -32768;
+    va = (i64)p->a;
+    _check_eq(va, -32768, "i32 arrow: -32768 sext");
+
+    // i32 min: -2147483648 (0x80000000)
+    p->a = -2147483648;
+    va = (i64)p->a;
+    _check_eq(va, -2147483648, "i32 arrow: INT32_MIN sext");
+
+    // i32 max (positive, should be same either way)
+    p->a = 2147483647;
+    va = (i64)p->a;
+    _check_eq(va, 2147483647, "i32 arrow: INT32_MAX sext");
+
+    // Negative one -- the classic: 0xFFFFFFFF must NOT become 0x00000000FFFFFFFF
+    p->a = -1;
+    i64 sum = (i64)p->a + 1;
+    _check_eq(sum, 0, "i32 arrow: -1 + 1 == 0");
+
+    // Comparison: negative i32 field must compare < 0 in i64 context
+    p->a = -42;
+    _check((i64)p->a < 0, "i32 arrow: -42 compares < 0");
+}
+
+test_i32_arrow_sext();
+
+// ================================================================
+// (b) i16 field via ARROW -- negative values
+// ================================================================
+
+void test_i16_arrow_sext()
+{
+    _section("i16 ARROW sign-extension");
+
+    sext_i16_t s;
+    sext_i16_t *p = &s;
+
+    p->a = -1;
+    i64 va = (i64)p->a;
+    _check_eq(va, -1, "i16 arrow: -1 sext");
+
+    p->a = -128;
+    va = (i64)p->a;
+    _check_eq(va, -128, "i16 arrow: -128 sext");
+
+    // i16 min: -32768 (0x8000)
+    p->a = -32768;
+    va = (i64)p->a;
+    _check_eq(va, -32768, "i16 arrow: INT16_MIN sext");
+
+    // i16 max
+    p->a = 32767;
+    va = (i64)p->a;
+    _check_eq(va, 32767, "i16 arrow: INT16_MAX sext");
+
+    p->a = -1;
+    i64 sum = (i64)p->a + 1;
+    _check_eq(sum, 0, "i16 arrow: -1 + 1 == 0");
+
+    p->a = -100;
+    _check((i64)p->a < 0, "i16 arrow: -100 compares < 0");
+}
+
+test_i16_arrow_sext();
+
+// ================================================================
+// (c) i8 field via ARROW -- negative values
+// ================================================================
+
+void test_i8_arrow_sext()
+{
+    _section("i8 ARROW sign-extension");
+
+    sext_i8_t s;
+    sext_i8_t *p = &s;
+
+    p->a = -1;
+    i64 va = (i64)p->a;
+    _check_eq(va, -1, "i8 arrow: -1 sext");
+
+    // i8 min: -128 (0x80)
+    p->a = -128;
+    va = (i64)p->a;
+    _check_eq(va, -128, "i8 arrow: INT8_MIN sext");
+
+    // i8 max
+    p->a = 127;
+    va = (i64)p->a;
+    _check_eq(va, 127, "i8 arrow: INT8_MAX sext");
+
+    p->a = -1;
+    i64 sum = (i64)p->a + 1;
+    _check_eq(sum, 0, "i8 arrow: -1 + 1 == 0");
+
+    p->a = -50;
+    _check((i64)p->a < 0, "i8 arrow: -50 compares < 0");
+}
+
+test_i8_arrow_sext();
+
+// ================================================================
+// (d) i32 field via DOT -- negative values
+// ================================================================
+
+void test_i32_dot_sext()
+{
+    _section("i32 DOT sign-extension");
+
+    sext_i32_t s;
+
+    s.a = -1;
+    i64 va = (i64)s.a;
+    _check_eq(va, -1, "i32 dot: -1 sext");
+
+    s.a = -2147483648;
+    va = (i64)s.a;
+    _check_eq(va, -2147483648, "i32 dot: INT32_MIN sext");
+
+    s.a = -999;
+    i64 sum = (i64)s.a + 1000;
+    _check_eq(sum, 1, "i32 dot: -999 + 1000 == 1");
+
+    s.a = -42;
+    _check((i64)s.a < 0, "i32 dot: -42 compares < 0");
+}
+
+test_i32_dot_sext();
+
+// ================================================================
+// (e) Signed array element via [] -- negative values
+// ================================================================
+
+void test_signed_array_sext()
+{
+    _section("signed array [] sign-extension");
+
+    i32 arr[4];
+    arr[0] = -1;
+    arr[1] = -2147483648;
+    arr[2] = 2147483647;
+    arr[3] = -42;
+
+    i64 v0 = (i64)arr[0];
+    _check_eq(v0, -1, "i32 arr[0]: -1 sext");
+
+    i64 v1 = (i64)arr[1];
+    _check_eq(v1, -2147483648, "i32 arr[1]: INT32_MIN sext");
+
+    i64 v2 = (i64)arr[2];
+    _check_eq(v2, 2147483647, "i32 arr[2]: INT32_MAX sext");
+
+    i64 v3 = (i64)arr[3];
+    _check_eq(v3, -42, "i32 arr[3]: -42 sext");
+
+    // i16 array
+    i16 arr16[2];
+    arr16[0] = -1;
+    arr16[1] = -32768;
+
+    i64 w0 = (i64)arr16[0];
+    _check_eq(w0, -1, "i16 arr[0]: -1 sext");
+
+    i64 w1 = (i64)arr16[1];
+    _check_eq(w1, -32768, "i16 arr[1]: INT16_MIN sext");
+
+    // i8 array
+    i8 arr8[2];
+    arr8[0] = -1;
+    arr8[1] = -128;
+
+    i64 x0 = (i64)arr8[0];
+    _check_eq(x0, -1, "i8 arr[0]: -1 sext");
+
+    i64 x1 = (i64)arr8[1];
+    _check_eq(x1, -128, "i8 arr[1]: INT8_MIN sext");
+}
+
+test_signed_array_sext();
+
+// ================================================================
+// (f) HP filter convergence -- the original failing scenario
+//     cap += (input - cap) >> 8
+//     Must converge, not diverge to billions.
+// ================================================================
+
+struct hp_test_t {
+    i32 cap_l;
+    i32 cap_r;
+};
+
+void test_hp_filter_convergence()
+{
+    _section("HP filter convergence (original bug scenario)");
+
+    hp_test_t state;
+    hp_test_t *s = &state;
+    s->cap_l = 0;
+    s->cap_r = 0;
+
+    i32 input_l = -24480;
+    i32 input_r = -32640;
+
+    // Run 1024 iterations -- cap should converge toward input, not diverge
+    for (i32 i = 0; i < 1024; i++)
+    {
+        s->cap_l = s->cap_l + ((input_l - s->cap_l) >> 8);
+        s->cap_r = s->cap_r + ((input_r - s->cap_r) >> 8);
+    }
+
+    // After 1024 iterations with shift=8, cap should be very close to input.
+    // Exact convergence: cap approaches input * (1 - (1 - 1/256)^1024)
+    // (1 - 1/256)^1024 ≈ 0.0181, so cap ≈ input * 0.9819
+    // cap_l should be around -24037 (within a few hundred of -24480)
+    // If the bug is present, cap_l would be a huge positive number (billions).
+
+    i64 cap_l_64 = (i64)s->cap_l;
+    i64 cap_r_64 = (i64)s->cap_r;
+
+    // Must be negative (same sign as input)
+    _check(cap_l_64 < 0, "hp_conv: cap_l is negative after convergence");
+    _check(cap_r_64 < 0, "hp_conv: cap_r is negative after convergence");
+
+    // Must be close to input (within 5% tolerance)
+    i64 diff_l = cap_l_64 - (i64)input_l;
+    if (diff_l < 0) { diff_l = -diff_l; }
+    _check(diff_l < 1300, "hp_conv: cap_l within 5% of input_l");
+
+    i64 diff_r = cap_r_64 - (i64)input_r;
+    if (diff_r < 0) { diff_r = -diff_r; }
+    _check(diff_r < 1700, "hp_conv: cap_r within 5% of input_r");
+
+    // Output (input - cap) should be near zero after convergence
+    i32 out_l = input_l - s->cap_l;
+    i32 out_r = input_r - s->cap_r;
+    i64 out_l_abs = (i64)out_l;
+    if (out_l_abs < 0) { out_l_abs = -out_l_abs; }
+    i64 out_r_abs = (i64)out_r;
+    if (out_r_abs < 0) { out_r_abs = -out_r_abs; }
+    _check(out_l_abs < 500, "hp_conv: output_l near zero");
+    _check(out_r_abs < 500, "hp_conv: output_r near zero");
+}
+
+test_hp_filter_convergence();
+
+// ================================================================
+// (g) Edge cases: boundary values for each width
+// ================================================================
+
+void test_boundary_values()
+{
+    _section("boundary value sign-extension");
+
+    sext_mixed_t s;
+    sext_mixed_t *p = &s;
+
+    // i32: 0x80000000 (-2147483648) -- high bit set
+    p->x = -2147483648;
+    i64 vx = (i64)p->x;
+    _check_eq(vx, -2147483648, "boundary: i32 0x80000000 sext");
+
+    // i32: 0xFFFFFFFF (-1) -- all bits set
+    p->x = -1;
+    vx = (i64)p->x;
+    _check_eq(vx, -1, "boundary: i32 0xFFFFFFFF sext");
+
+    // i16: 0x8000 (-32768) -- high bit set
+    p->y = -32768;
+    i64 vy = (i64)p->y;
+    _check_eq(vy, -32768, "boundary: i16 0x8000 sext");
+
+    // i16: 0xFFFF (-1) -- all bits set
+    p->y = -1;
+    vy = (i64)p->y;
+    _check_eq(vy, -1, "boundary: i16 0xFFFF sext");
+
+    // i8: 0x80 (-128) -- high bit set
+    p->z = -128;
+    i64 vz = (i64)p->z;
+    _check_eq(vz, -128, "boundary: i8 0x80 sext");
+
+    // i8: 0xFF (-1) -- all bits set
+    p->z = -1;
+    vz = (i64)p->z;
+    _check_eq(vz, -1, "boundary: i8 0xFF sext");
+}
+
+test_boundary_values();
+
+// ================================================================
+// (h) Signed field in arithmetic expressions
+//     This is the real-world codegen path: the field read feeds
+//     into an i64 add/sub/shift without explicit cast.
+// ================================================================
+
+void test_signed_field_in_expr()
+{
+    _section("signed field in arithmetic expression");
+
+    sext_i32_t s;
+    sext_i32_t *p = &s;
+
+    // Subtraction: must produce correct negative result
+    p->a = 100;
+    p->b = -200;
+    i64 diff = (i64)p->a + (i64)p->b;
+    _check_eq(diff, -100, "expr: 100 + (-200) == -100");
+
+    // Shift right on negative field value (arithmetic shift)
+    p->a = -256;
+    i64 shifted = (i64)p->a >> 8;
+    _check_eq(shifted, -1, "expr: -256 >> 8 == -1 (ASR)");
+
+    // Multiplication involving negative field
+    p->a = -10;
+    p->b = 68;
+    i64 prod = (i64)p->a * (i64)p->b;
+    _check_eq(prod, -680, "expr: -10 * 68 == -680");
+
+    // Compound expression mimicking the HP filter update
+    // -480 >> 8 = floor(-480/256) = floor(-1.875) = -2 (arithmetic shift)
+    p->a = -24000;
+    i32 input = -24480;
+    i64 delta = ((i64)input - (i64)p->a) >> 8;
+    _check_eq(delta, -2, "expr: (-24480 - (-24000)) >> 8 == -2");
+}
+
+test_signed_field_in_expr();
+
+// ================================================================
+// (i) Adjacent signed fields not corrupted
+//     Store to field A must not corrupt adjacent field B.
+//     Rules out 8-byte stores to 4-byte fields.
+// ================================================================
+
+void test_adjacent_field_integrity()
+{
+    _section("adjacent signed field integrity");
+
+    sext_i32_t s;
+    sext_i32_t *p = &s;
+
+    // Set all three fields to known values
+    p->a = 0x11111111;
+    p->b = 0x22222222;
+    p->c = 0x33333333;
+
+    // Verify none were clobbered
+    _check_hex((i64)(u32)p->a, 0x11111111, "adjacent: a intact after init");
+    _check_hex((i64)(u32)p->b, 0x22222222, "adjacent: b intact after init");
+    _check_hex((i64)(u32)p->c, 0x33333333, "adjacent: c intact after init");
+
+    // Write to b, verify a and c unchanged
+    p->b = -1;
+    _check_hex((i64)(u32)p->a, 0x11111111, "adjacent: a intact after b=-1");
+    _check_hex((i64)(u32)p->b, 0xFFFFFFFF, "adjacent: b == 0xFFFFFFFF");
+    _check_hex((i64)(u32)p->c, 0x33333333, "adjacent: c intact after b=-1");
+
+    // Write to a, verify b and c unchanged
+    p->a = -2;
+    _check_hex((i64)(u32)p->a, 0xFFFFFFFE, "adjacent: a == 0xFFFFFFFE");
+    _check_hex((i64)(u32)p->b, 0xFFFFFFFF, "adjacent: b intact after a=-2");
+    _check_hex((i64)(u32)p->c, 0x33333333, "adjacent: c intact after a=-2");
+
+    // i16 adjacency test
+    sext_i16_t s16;
+    sext_i16_t *p16 = &s16;
+    p16->a = 0x1111;
+    p16->b = 0x2222;
+    p16->c = 0x3333;
+    p16->b = -1;
+    _check_hex((i64)(u16)p16->a, 0x1111, "adjacent i16: a intact after b=-1");
+    _check_hex((i64)(u16)p16->b, 0xFFFF, "adjacent i16: b == 0xFFFF");
+    _check_hex((i64)(u16)p16->c, 0x3333, "adjacent i16: c intact after b=-1");
+}
+
+test_adjacent_field_integrity();
+
+_mod_end();

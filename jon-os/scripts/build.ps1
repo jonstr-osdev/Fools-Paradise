@@ -1,0 +1,1475 @@
+﻿<#
+.SYNOPSIS
+    jon-os build script - clean, build, run
+.DESCRIPTION
+    PowerShell replacement for the Linux-only Makefile.
+    Usage:
+        .\build.ps1 clean       - remove all build artifacts
+        .\build.ps1 build       - assemble boot stages, compile kernel, create NEW disk image
+        .\build.ps1 update      - compile + patch kernel into existing disk (preserves FS)
+        .\build.ps1 run         - launch QEMU with the current disk image
+        .\build.ps1 run-log     - launch QEMU, serial output to logs\serial.log
+        .\build.ps1 debug       - build + launch QEMU frozen, waiting for GDB on :1234
+        .\build.ps1 all         - clean + build + run  (default if no arg)
+        .\build.ps1 rebuild     - clean + build (fresh filesystem)
+        .\build.ps1 update-disk - repack FPFS from rootfs\ using existing build artifacts
+        .\build.ps1 test        - rebuild + run test suite headless, exit code = pass/fail
+        .\build.ps1 run-whpx     - launch QEMU with WHPX hardware acceleration
+        .\build.ps1 run-whpx-log - WHPX + serial output to logs\serial.log
+        .\build.ps1 vdi          - build + convert disk.img to VDI (VirtualBox)
+        .\build.ps1 vmdk         - build + convert disk.img to VMDK (VMware)
+        .\build.ps1 grub-iso     - build + create GRUB bootable ISO
+        .\build.ps1 run-grub     - build + GRUB ISO + boot via QEMU (serial > stdout)
+        .\build.ps1 run-grub-log - build + GRUB ISO + boot via QEMU (serial > log)
+        .\build.ps1 run-grub-whpx     - GRUB ISO + WHPX acceleration (serial > stdout)
+        .\build.ps1 run-grub-whpx-log - GRUB ISO + WHPX acceleration (serial > log)
+#>
+
+param(
+    [Parameter(Position = 0)]
+    [ValidateSet("clean", "build", "update", "run", "run-log", "debug", "all", "rebuild", "update-disk", "test", "run-whpx", "run-whpx-log", "vdi", "vmdk", "grub-iso", "run-grub", "run-grub-log", "run-grub-whpx", "run-grub-whpx-log")]
+    [string]$Action = "all"
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+$FontConfigPath = Join-Path $PSScriptRoot "..\kernel\video\font_config.h"
+
+function Get-Gcd {
+    param([int]$A, [int]$B)
+
+    $a = [Math]::Abs($A)
+    $b = [Math]::Abs($B)
+
+    while ($b -ne 0)
+    {
+        $t = $b
+        $b = $a % $b
+        $a = $t
+    }
+
+    if ($a -eq 0)
+    {
+        return 1
+    }
+
+    return $a
+}
+
+function ConvertTo-FontScaleRatio {
+    param([string]$ScaleText)
+
+    $text = $ScaleText.Trim()
+
+    if ($text -match '^(\d+)$')
+    {
+        return @{ Num = [int]$Matches[1]; Den = 1 }
+    }
+
+    if ($text -match '^(\d+)\s*/\s*(\d+)$')
+    {
+        $num = [int]$Matches[1]
+        $den = [int]$Matches[2]
+        if ($den -eq 0)
+        {
+            throw "Unsupported JONOS_FONT_SCALE '$ScaleText'. Denominator must be non-zero."
+        }
+
+        $gcd = Get-Gcd $num $den
+        return @{ Num = [int]($num / $gcd); Den = [int]($den / $gcd) }
+    }
+
+    if ($text -match '^(\d+)\.(\d+)$')
+    {
+        $whole = $Matches[1]
+        $frac = $Matches[2]
+        $den = [int][Math]::Pow(10, $frac.Length)
+        $num = ([int]$whole * $den) + [int]$frac
+        $gcd = Get-Gcd $num $den
+        return @{ Num = [int]($num / $gcd); Den = [int]($den / $gcd) }
+    }
+
+    throw "Unsupported JONOS_FONT_SCALE '$ScaleText'. Use an integer, decimal, or fraction like 1, 1.25, or 5/4."
+}
+
+$FontFamilyName = if ($env:JONOS_FONT_FAMILY) { $env:JONOS_FONT_FAMILY } else { "tamzen" }
+$FontSizeName = if ($env:JONOS_FONT_SIZE) { $env:JONOS_FONT_SIZE } else { if ($FontFamilyName -eq "vga") { "8x16" } else { "7x13" } }
+$FontScaleText = if ($env:JONOS_FONT_SCALE) { $env:JONOS_FONT_SCALE } else { "1" }
+$FontScale = ConvertTo-FontScaleRatio $FontScaleText
+$FontScaleNum = $FontScale.Num
+$FontScaleDen = $FontScale.Den
+
+$FontFamilyValue = switch ($FontFamilyName) {
+    "vga" { "1" }
+    "tamzen" { "2" }
+    default { throw "Unsupported JONOS_FONT_FAMILY '$FontFamilyName'. Use 'tamzen' or 'vga'." }
+}
+
+$FontSizeValue = switch ($FontSizeName) {
+    "8x16" { "1" }
+    "7x13" { "2" }
+    default { throw "Unsupported JONOS_FONT_SIZE '$FontSizeName'. Use '7x13' or '8x16'." }
+}
+
+if ($FontScaleNum -lt 1 -or $FontScaleDen -lt 1)
+{
+    throw "Unsupported JONOS_FONT_SCALE '$FontScaleText'. Use a value greater than zero."
+}
+
+if ($FontFamilyName -eq "tamzen" -and $FontSizeName -ne "7x13")
+{
+    throw "Unsupported Tamzen size '$FontSizeName'. The checked-in Tamzen asset is 7x13."
+}
+
+if ($FontFamilyName -eq "vga" -and $FontSizeName -ne "8x16")
+{
+    throw "Unsupported VGA size '$FontSizeName'. The checked-in VGA asset is 8x16."
+}
+
+$FontConfigText = @"
+#ifndef FONT_CONFIG_H
+#define FONT_CONFIG_H
+
+#define JONOS_FONT_FAMILY $FontFamilyValue
+#define JONOS_FONT_SIZE   $FontSizeValue
+
+#define JONOS_FONT_SCALE_NUM $FontScaleNum
+#define JONOS_FONT_SCALE_DEN $FontScaleDen
+
+#endif /* FONT_CONFIG_H */
+"@
+
+[System.IO.File]::WriteAllText($FontConfigPath, $FontConfigText)
+
+# --- toolchain paths ------------------------------------------------------------
+$NASM  = "C:\Users\JON-STR-DT\AppData\Local\Microsoft\WinGet\Packages\BrechtSanders.WinLibs.POSIX.UCRT_Microsoft.Winget.Source_8wekyb3d8bbwe\mingw64\bin\nasm.exe"
+$CC    = "C:\Program Files\LLVM\bin\clang.exe"
+$LD    = "C:\Program Files\LLVM\bin\ld.lld.exe"
+$COPY  = "C:\Program Files\LLVM\bin\llvm-objcopy.exe"
+$DUMP  = "C:\Program Files\LLVM\bin\llvm-objdump.exe"
+$QEMU  = "C:\Program Files\qemu\qemu-system-x86_64.exe"
+$GDB   = "C:\Users\JON-STR-DT\AppData\Local\Microsoft\WinGet\Packages\BrechtSanders.WinLibs.POSIX.UCRT_Microsoft.Winget.Source_8wekyb3d8bbwe\mingw64\bin\gdb.exe"
+
+# --- project layout -------------------------------------------------------------
+$ROOT     = Split-Path $PSScriptRoot -Parent
+$BOOTDIR  = "$ROOT\boot"
+$KERNDIR  = "$ROOT\kernel"
+$BUILDDIR = "$ROOT\build"
+$LOGDIR   = "$ROOT\logs"
+$LINKER   = "$ROOT\linker.ld"
+
+# --- compiler / linker flags ----------------------------------------------------
+$CFLAGS = @(
+    "--target=x86_64-elf",
+    "-ffreestanding",
+    "-masm=intel",
+    "-mcmodel=kernel",
+    "-mno-red-zone",
+    "-mno-mmx", "-mno-sse", "-mno-sse2",
+    "-fno-omit-frame-pointer",
+    "-O1", "-g",
+    "-I$KERNDIR"
+)
+$CFLAGS_STDIO = @(
+    "--target=x86_64-elf",
+    "-ffreestanding",
+    "-masm=intel",
+    "-mcmodel=kernel",
+    "-mno-red-zone",
+    "-mno-mmx", "-msse2",
+    "-fno-omit-frame-pointer",
+    "-O1", "-g",
+    "-I$KERNDIR"
+)
+$CFLAGS_SSE2 = @(
+    "--target=x86_64-elf",
+    "-ffreestanding",
+    "-masm=intel",
+    "-mcmodel=kernel",
+    "-mno-red-zone",
+    "-mno-mmx", "-msse2",
+    "-fno-omit-frame-pointer",
+    "-O1", "-g",
+    "-I$KERNDIR"
+)
+$LDFLAGS = @("-T", $LINKER, "-nostdlib")
+
+# --- disk layout (must match constants.asm for stage2 + partition start) ----------
+$STAGE2_START_SECTOR = 1
+$FPFS_PARTITION_LBA  = 33              # partition starts right after stage2
+$DISK_SPARE_BYTES    = 100MB           # dynamic free space target beyond current content
+$SECTOR_SIZE         = 512
+$FPFS_DIRENT_SIZE    = 128
+
+# --- FPFS layout (sector offsets relative to partition start) --------------------
+$FPFS_SUPER_LBA      = 0
+$FPFS_TAG_TABLE_LBA  = 1
+$FPFS_TAG_TABLE_SECS = 16              # 256 tags x 32 bytes = 8192 bytes
+$FPFS_BITMAP_LBA     = 17
+# bitmap_secs computed dynamically from partition size (1 sector covers 4096 sectors)
+$FPFS_ROOT_DIR_LBA   = -1              # computed after bitmap_secs is known
+$FPFS_ROOT_DIR_SECS  = 4               # 16 initial dir entries
+$FPFS_DATA_LBA       = -1              # computed after bitmap_secs is known
+
+# --- kernel source files --------------------------------------------------------
+# ASM sources (elf64)
+$KERN_ASM = @(
+    "arch\entry.asm",
+    "arch\isr_stubs.asm",
+    "arch\context_switch.asm"
+)
+
+# AP trampoline -- assembled as flat binary, converted to ELF64 object
+$AP_TRAMPOLINE_ASM = "arch\ap_trampoline.asm"
+
+# C sources
+$KERN_C = @(
+    "kmain.c",
+    "panic.c",
+    "export_table.c",
+    "arch\idt.c",
+    "arch\pit.c",
+    "arch\rtc.c",
+    "arch\apic.c",
+    "arch\acpi.c",
+    "arch\smp.c",
+    "arch\mtrr.c",
+    "drivers\keyboard.c",
+    "drivers\mouse.c",
+    "drivers\speaker.c",
+    "drivers\input.c",
+    "video\console.c",
+    "video\cursor.c",
+    "video\canvas.c",
+    "video\font_scale.c",
+    "video\compositor.c",
+    "video\wm.c",
+    "video\win_api.c",
+    "video\win_text.c",
+    "shell\shell.c",
+    "shell\commands.c",
+    "mm\pmm.c",
+    "mm\code_heap.c",
+    "stdlib\string.c",
+    "stdlib\stdlib.c",
+    "stdlib\stdio.c",
+    "stdlib\memcpy_sse2.c",
+    "stdlib\ksetjmp.c",
+    "arch\tss.c",
+    "task\task.c",
+    "task\job.c",
+    "proc\fool.c",
+    "proc\\paradise.c",
+    "sym\\sym.c",
+    "video\\topbar.c",
+    "event\\event.c",
+    "lang\\lang.c",
+    "lang\\lang_hash.c",
+    "lang\\lang_types.c",
+    "lang\\lang_lex.c",
+    "lang\\lang_ic.c",
+    "lang\\lang_diag.c",
+    "lang\\lang_codegen.c",
+    "lang\\lang_prs_exp.c",
+    "lang\\lang_prs.c",
+    "lang\\lang_asm.c",
+    "lang\\lang_disasm.c",
+    "lang\\lang_opt.c",
+    "lang\\lang_test_helpers.c",
+    "drivers\\ata.c",
+    "drivers\\pci.c",
+    "drivers\\xhci.c",
+    "drivers\\ahci.c",
+    "drivers\\serial.c",
+    "drivers\\usb_dev.c",
+    "drivers\\usb_hid.c",
+    "drivers\\hda.c",
+    "drivers\\bga.c",
+    "fs\\fpfs.c",
+    "ui\\ui.c",
+    "ui\\ui_popup.c",
+    "ui\\ui_file_browser.c",
+    "ui\\ui_menubar.c",
+    "dbg\\debugger.c"
+)
+
+# --- helpers ---------------------------------------------------------------------
+function Write-Step($msg) { Write-Host "  :: $msg" -ForegroundColor Cyan }
+function Write-Ok($msg)   { Write-Host "  OK $msg" -ForegroundColor Green }
+function Write-Err($msg)  { Write-Host "  !! $msg" -ForegroundColor Red; exit 1 }
+
+function Invoke-Tool {
+    param([string]$Name, [string]$Exe, [string[]]$ToolArgs)
+    & $Exe $ToolArgs 2>&1 | ForEach-Object { Write-Host "     $_" }
+    if ($LASTEXITCODE -ne 0) { Write-Err "$Name failed (exit $LASTEXITCODE)" }
+}
+
+function Get-RootfsRelPath {
+    param([string]$RootfsPath, [string]$FullPath)
+
+    $rel = $FullPath.Substring($RootfsPath.Length).TrimStart('\\')
+    return $rel.Replace('\\', '/')
+}
+
+function Get-RootfsLayout {
+    param([string]$RootfsPath, [int]$SectorSize, [int]$DirentSize)
+
+    $dirs = @{}
+    $files = @()
+
+    $dirs[""] = [pscustomobject]@{
+        RelPath   = ""
+        Name      = ""
+        ParentRel = $null
+        FullPath  = $RootfsPath
+        ChildDirs = @()
+        ChildFiles= @()
+        DirSecs   = 1
+        StartLba  = 0
+        NextSlot  = 1
+    }
+
+    if (Test-Path $RootfsPath) {
+        foreach ($dir in @(Get-ChildItem -Path $RootfsPath -Directory -Recurse | Sort-Object FullName)) {
+            $rel = Get-RootfsRelPath -RootfsPath $RootfsPath -FullPath $dir.FullName
+            $parentRel = [System.IO.Path]::GetDirectoryName($rel)
+            if ([string]::IsNullOrEmpty($parentRel)) {
+                $parentRel = ""
+            } else {
+                $parentRel = $parentRel.Replace('\\', '/')
+            }
+
+            $dirs[$rel] = [pscustomobject]@{
+                RelPath   = $rel
+                Name      = [System.IO.Path]::GetFileName($dir.FullName)
+                ParentRel = $parentRel
+                FullPath  = $dir.FullName
+                ChildDirs = @()
+                ChildFiles= @()
+                DirSecs   = 1
+                StartLba  = 0
+                NextSlot  = 1
+            }
+        }
+
+        foreach ($key in @($dirs.Keys | Sort-Object)) {
+            if ($key -eq "") {
+                continue
+            }
+
+            $node = $dirs[$key]
+            $dirs[$node.ParentRel].ChildDirs += $key
+        }
+
+        foreach ($file in @(Get-ChildItem -Path $RootfsPath -File -Recurse | Sort-Object FullName)) {
+            $rel = Get-RootfsRelPath -RootfsPath $RootfsPath -FullPath $file.FullName
+            $parentRel = [System.IO.Path]::GetDirectoryName($rel)
+            if ([string]::IsNullOrEmpty($parentRel)) {
+                $parentRel = ""
+            } else {
+                $parentRel = $parentRel.Replace('\\', '/')
+            }
+
+            $fileSecs = [Math]::Ceiling([double]$file.Length / $SectorSize)
+            if ($fileSecs -lt 1) {
+                $fileSecs = 1
+            }
+
+            $node = [pscustomobject]@{
+                RelPath   = $rel
+                Name      = $file.Name
+                ParentRel = $parentRel
+                FullPath  = $file.FullName
+                Size      = [uint32]$file.Length
+                Secs      = [uint32]$fileSecs
+                StartLba  = 0
+            }
+
+            $files += $node
+            $dirs[$parentRel].ChildFiles += $rel
+        }
+    }
+
+    $entriesPerSector = $SectorSize / $DirentSize
+    $dirDataSectors = 0
+    $fileDataSectors = 0
+
+    foreach ($key in @($dirs.Keys | Sort-Object)) {
+        $node = $dirs[$key]
+        $entryCount = $node.ChildDirs.Count + $node.ChildFiles.Count
+
+        if ($key -eq "") {
+            $entryCount++
+        } else {
+            $entryCount++
+        }
+
+        $node.DirSecs = [Math]::Ceiling([double][Math]::Max($entryCount, 1) / $entriesPerSector)
+        if ($node.DirSecs -lt 1) {
+            $node.DirSecs = 1
+        }
+
+        if ($key -ne "") {
+            $dirDataSectors += $node.DirSecs
+        }
+    }
+
+    foreach ($fileNode in $files) {
+        $fileDataSectors += $fileNode.Secs
+    }
+
+    return [pscustomobject]@{
+        Dirs           = $dirs
+        Files          = @($files | Sort-Object RelPath)
+        DirCount       = @($dirs.Keys | Where-Object { $_ -ne "" }).Count
+        FileCount      = $files.Count
+        DirDataSectors = [uint32]$dirDataSectors
+        FileDataSectors= [uint32]$fileDataSectors
+    }
+}
+
+function Mark-BitmapRange {
+    param([byte[]]$Disk, [int]$BitmapOffset, [uint32]$StartBit, [uint32]$Count)
+
+    for ($bit = $StartBit; $bit -lt ($StartBit + $Count); $bit++) {
+        $byteIdx = [Math]::Floor($bit / 8)
+        $bitMask = (1 -shl ($bit % 8))
+        $Disk[$BitmapOffset + $byteIdx] = $Disk[$BitmapOffset + $byteIdx] -bor $bitMask
+    }
+}
+
+function Write-FpfsDirEntry {
+    param(
+        [byte[]]$Disk,
+        [int]$SectorSize,
+        [uint32]$PartitionLba,
+        [uint32]$DirLba,
+        [int]$Slot,
+        [byte]$Flags,
+        [uint32]$StartLba,
+        [uint32]$Size,
+        [uint32]$ParentLba,
+        [string]$Name
+    )
+
+    $entOff = (($PartitionLba + $DirLba) * $SectorSize) + ($Slot * $FPFS_DIRENT_SIZE)
+    $Disk[$entOff + 0] = $Flags
+    $Disk[$entOff + 1] = 0
+
+    $v = [BitConverter]::GetBytes([uint32]$StartLba)
+    [Array]::Copy($v, 0, $Disk, $entOff + 20, 4)
+    $v = [BitConverter]::GetBytes([uint32]$Size)
+    [Array]::Copy($v, 0, $Disk, $entOff + 24, 4)
+    $v = [BitConverter]::GetBytes([uint32]$ParentLba)
+    [Array]::Copy($v, 0, $Disk, $entOff + 96, 4)
+
+    if ($Name) {
+        $nameBytes = [System.Text.Encoding]::ASCII.GetBytes($Name)
+        [Array]::Copy($nameBytes, 0, $Disk, $entOff + 36, $nameBytes.Length)
+    }
+}
+
+# --- CLEAN -----------------------------------------------------------------------
+function Do-Clean {
+    Write-Host "`n[CLEAN]" -ForegroundColor Yellow
+
+    # kill QEMU if it's holding a lock on disk.img
+    $ErrorActionPreference = "Continue"
+    taskkill /F /IM qemu-system-x86_64.exe 2>$null | Out-Null
+    $ErrorActionPreference = "Stop"
+    Start-Sleep -Milliseconds 300
+
+    if (Test-Path $BUILDDIR) {
+        Remove-Item "$BUILDDIR\*" -Recurse -Force -ErrorAction SilentlyContinue
+        Write-Ok "build\ cleared"
+    } else {
+        Write-Ok "build\ already clean"
+    }
+}
+
+# --- BUILD -----------------------------------------------------------------------
+function Do-Build {
+    Write-Host "`n[BUILD]" -ForegroundColor Yellow
+
+    if (-not (Test-Path $BUILDDIR)) { New-Item -ItemType Directory -Path $BUILDDIR | Out-Null }
+
+    # -- Stage 1: MBR (flat binary) --
+    Write-Step "MBR"
+    Invoke-Tool "nasm(mbr)" $NASM @("-f", "bin", "-i", "$BOOTDIR\", "$BOOTDIR\mbr.asm", "-o", "$BUILDDIR\mbr.bin")
+    $mbrSize = (Get-Item "$BUILDDIR\mbr.bin").Length
+    if ($mbrSize -ne $SECTOR_SIZE) { Write-Err "mbr.bin must be $SECTOR_SIZE bytes (got $mbrSize)" }
+    Write-Ok "mbr.bin ($mbrSize bytes)"
+
+    # -- Stage 2: boot16 > boot32 > boot64 (flat binary) --
+    Write-Step "Stage 2"
+    Invoke-Tool "nasm(stage2)" $NASM @("-f", "bin", "-i", "$BOOTDIR\", "$BOOTDIR\boot16.asm", "-o", "$BUILDDIR\stage2.bin")
+    $s2Size = (Get-Item "$BUILDDIR\stage2.bin").Length
+    if ($s2Size -gt (32 * $SECTOR_SIZE)) { Write-Err "stage2.bin exceeds 32 sectors ($s2Size bytes)" }
+    Write-Ok "stage2.bin ($s2Size bytes)"
+
+    # -- Kernel: assemble ASM sources --
+    $objFiles = @()
+
+    foreach ($asmFile in $KERN_ASM) {
+        $baseName = [System.IO.Path]::GetFileNameWithoutExtension($asmFile)
+        $objPath  = "$BUILDDIR\$baseName.o"
+        Write-Step "asm  $asmFile"
+        Invoke-Tool "nasm($baseName)" $NASM @("-f", "elf64", "-g", "-F", "dwarf", "$KERNDIR\$asmFile", "-o", $objPath)
+        $objFiles += $objPath
+    }
+
+    # -- Multiboot 2 shim (boot/ dir, assembled as elf64 for linking) --
+    Write-Step "asm  boot\\multiboot.asm"
+    Invoke-Tool "nasm(multiboot)" $NASM @("-f", "elf64", "-g", "-F", "dwarf", "-i", "$BOOTDIR\", "$BOOTDIR\multiboot.asm", "-o", "$BUILDDIR\multiboot.o")
+    $objFiles += "$BUILDDIR\multiboot.o"
+
+    # -- AP trampoline: flat binary -> ELF64 object --
+    Write-Step "asm  $AP_TRAMPOLINE_ASM (flat binary)"
+    Invoke-Tool "nasm(ap_trampoline)" $NASM @("-f", "bin", "$KERNDIR\$AP_TRAMPOLINE_ASM", "-o", "$BUILDDIR\ap_trampoline.bin")
+    Write-Step "objcopy ap_trampoline.bin -> ELF64"
+    Push-Location $BUILDDIR
+    Invoke-Tool "objcopy(ap_trampoline)" $COPY @("-I", "binary", "-O", "elf64-x86-64", "-B", "i386:x86-64", "ap_trampoline.bin", "ap_trampoline.o")
+    Pop-Location
+    $objFiles += "$BUILDDIR\ap_trampoline.o"
+
+    # -- Kernel: compile C sources --
+    foreach ($cFile in $KERN_C) {
+        $baseName = [System.IO.Path]::GetFileNameWithoutExtension($cFile)
+        $objPath  = "$BUILDDIR\$baseName.o"
+        Write-Step "cc   $cFile"
+        $compileFlags = $CFLAGS
+        if ($cFile -eq "stdlib\stdio.c")
+        {
+            $compileFlags = $CFLAGS_STDIO
+        }
+        if ($cFile -eq "stdlib\memcpy_sse2.c")
+        {
+            $compileFlags = $CFLAGS_SSE2
+        }
+        Invoke-Tool "clang($baseName)" $CC @($compileFlags + @("-c", "$KERNDIR\$cFile", "-o", $objPath))
+        $objFiles += $objPath
+    }
+
+    # -- Kernel: link ELF > flat binary --
+    Write-Step "link kernel.elf"
+    Invoke-Tool "ld.lld" $LD @($LDFLAGS + $objFiles + @("-o", "$BUILDDIR\kernel.elf"))
+
+    Write-Step "objcopy kernel.bin"
+    Invoke-Tool "llvm-objcopy" $COPY @("-O", "binary", "$BUILDDIR\kernel.elf", "$BUILDDIR\kernel.bin")
+
+    $kernSize = (Get-Item "$BUILDDIR\kernel.bin").Length
+    $kernSectors = [Math]::Ceiling([double]$kernSize / $SECTOR_SIZE)
+    $ROOTFS = "$ROOT\rootfs"
+    $rootfsLayout = Get-RootfsLayout -RootfsPath $ROOTFS -SectorSize $SECTOR_SIZE -DirentSize $FPFS_DIRENT_SIZE
+    $rootDirNode = $rootfsLayout.Dirs[""]
+    $rootDirSecs = $rootDirNode.DirSecs
+    $spareSectors = [Math]::Ceiling([double]$DISK_SPARE_BYTES / $SECTOR_SIZE)
+
+    foreach ($dirKey in @($rootfsLayout.Dirs.Keys | Sort-Object)) {
+        if ($dirKey -eq "") {
+            continue
+        }
+
+        $dirNode = $rootfsLayout.Dirs[$dirKey]
+        if ($dirNode.Name.Length -ge 60) {
+            Write-Err "rootfs: directory name '$($dirNode.Name)' too long (max 59 chars)"
+        }
+    }
+
+    foreach ($fileNode in $rootfsLayout.Files) {
+        if ($fileNode.Name.Length -ge 60) {
+            Write-Err "rootfs: filename '$($fileNode.Name)' too long (max 59 chars)"
+        }
+    }
+
+    $FPFS_BITMAP_SECS = 1
+    while ($true) {
+        $FPFS_ROOT_DIR_LBA = $FPFS_BITMAP_LBA + $FPFS_BITMAP_SECS
+        $FPFS_DATA_LBA = $FPFS_ROOT_DIR_LBA + $rootDirSecs
+        $usedDataSectors = $kernSectors + $rootfsLayout.DirDataSectors + $rootfsLayout.FileDataSectors
+        $partSectors = $FPFS_DATA_LBA + $usedDataSectors + $spareSectors
+
+        $newBitmapSecs = [Math]::Ceiling([double]$partSectors / (8 * $SECTOR_SIZE))
+        if ($newBitmapSecs -lt 1) {
+            $newBitmapSecs = 1
+        }
+
+        if ($newBitmapSecs -eq $FPFS_BITMAP_SECS) {
+            break
+        }
+
+        $FPFS_BITMAP_SECS = $newBitmapSecs
+    }
+
+    $FPFS_ROOT_DIR_LBA = $FPFS_BITMAP_LBA + $FPFS_BITMAP_SECS
+    $FPFS_DATA_LBA = $FPFS_ROOT_DIR_LBA + $rootDirSecs
+    $dataSecs = $partSectors - $FPFS_DATA_LBA
+    $diskSectors = $FPFS_PARTITION_LBA + $partSectors
+    $diskSize = $diskSectors * $SECTOR_SIZE
+    $kernDataLBA = $FPFS_DATA_LBA
+
+    $rootDirNode.StartLba = [uint32]$FPFS_ROOT_DIR_LBA
+    $rootDirNode.NextSlot = 1
+
+    $nextDataLBA = $FPFS_DATA_LBA + $kernSectors
+    foreach ($dirKey in @($rootfsLayout.Dirs.Keys | Sort-Object)) {
+        if ($dirKey -eq "") {
+            continue
+        }
+
+        $dirNode = $rootfsLayout.Dirs[$dirKey]
+        $dirNode.StartLba = [uint32]$nextDataLBA
+        $dirNode.NextSlot = 1
+        $nextDataLBA += $dirNode.DirSecs
+    }
+
+    foreach ($fileNode in $rootfsLayout.Files) {
+        $fileNode.StartLba = [uint32]$nextDataLBA
+        $nextDataLBA += $fileNode.Secs
+    }
+
+    Write-Ok "kernel.bin ($kernSize bytes, $kernSectors sectors)"
+
+    # -- Disk image: MBR + Stage2 + FPFS partition --
+    Write-Step "FPFS disk image"
+    $disk = [byte[]]::new($diskSize)
+
+    $mbr  = [System.IO.File]::ReadAllBytes("$BUILDDIR\mbr.bin")
+    $s2   = [System.IO.File]::ReadAllBytes("$BUILDDIR\stage2.bin")
+    $kern = [System.IO.File]::ReadAllBytes("$BUILDDIR\kernel.bin")
+
+    # MBR at LBA 0
+    [Array]::Copy($mbr, 0, $disk, 0, $mbr.Length)
+    [Array]::Copy([BitConverter]::GetBytes([uint32]$partSectors), 0, $disk, 0x1CA, 4)
+    # Stage2 at LBA 1
+    [Array]::Copy($s2,  0, $disk, ($STAGE2_START_SECTOR * $SECTOR_SIZE), $s2.Length)
+
+    # --- FPFS superblock at partition LBA 0 (disk LBA 33) ---
+    $superOff = ($FPFS_PARTITION_LBA + $FPFS_SUPER_LBA) * $SECTOR_SIZE
+    $magic = [BitConverter]::GetBytes([uint32]0x53465046)
+    [Array]::Copy($magic, 0, $disk, $superOff + 0,  4)
+    $v = [BitConverter]::GetBytes([uint32]1)
+    [Array]::Copy($v, 0, $disk, $superOff + 4,  4)
+    $v = [BitConverter]::GetBytes([uint32]$partSectors)
+    [Array]::Copy($v, 0, $disk, $superOff + 8,  4)
+    $v = [BitConverter]::GetBytes([uint16]$SECTOR_SIZE)
+    [Array]::Copy($v, 0, $disk, $superOff + 12, 2)
+    $v = [BitConverter]::GetBytes([uint16]256)
+    [Array]::Copy($v, 0, $disk, $superOff + 14, 2)
+    $v = [BitConverter]::GetBytes([uint32]$FPFS_TAG_TABLE_LBA)
+    [Array]::Copy($v, 0, $disk, $superOff + 16, 4)
+    $v = [BitConverter]::GetBytes([uint32]$FPFS_TAG_TABLE_SECS)
+    [Array]::Copy($v, 0, $disk, $superOff + 20, 4)
+    $v = [BitConverter]::GetBytes([uint32]$FPFS_BITMAP_LBA)
+    [Array]::Copy($v, 0, $disk, $superOff + 24, 4)
+    $v = [BitConverter]::GetBytes([uint32]$FPFS_BITMAP_SECS)
+    [Array]::Copy($v, 0, $disk, $superOff + 28, 4)
+    $v = [BitConverter]::GetBytes([uint32]$FPFS_ROOT_DIR_LBA)
+    [Array]::Copy($v, 0, $disk, $superOff + 32, 4)
+    $v = [BitConverter]::GetBytes([uint32]$rootDirSecs)
+    [Array]::Copy($v, 0, $disk, $superOff + 36, 4)
+    $v = [BitConverter]::GetBytes([uint32]$FPFS_DATA_LBA)
+    [Array]::Copy($v, 0, $disk, $superOff + 40, 4)
+    $v = [BitConverter]::GetBytes([uint32]$dataSecs)
+    [Array]::Copy($v, 0, $disk, $superOff + 44, 4)
+    $v = [BitConverter]::GetBytes([uint32]$kernDataLBA)
+    [Array]::Copy($v, 0, $disk, $superOff + 48, 4)
+    $v = [BitConverter]::GetBytes([uint32]$kernSize)
+    [Array]::Copy($v, 0, $disk, $superOff + 52, 4)
+    $label = [System.Text.Encoding]::ASCII.GetBytes("FOOLS_PARADISE")
+    [Array]::Copy($label, 0, $disk, $superOff + 56, $label.Length)
+
+    # --- Allocation bitmap ---
+    $bmOff = ($FPFS_PARTITION_LBA + $FPFS_BITMAP_LBA) * $SECTOR_SIZE
+    Mark-BitmapRange -Disk $disk -BitmapOffset $bmOff -StartBit 0 -Count $FPFS_DATA_LBA
+    Mark-BitmapRange -Disk $disk -BitmapOffset $bmOff -StartBit $kernDataLBA -Count $kernSectors
+
+    # --- Root directory ---
+    Write-FpfsDirEntry -Disk $disk -SectorSize $SECTOR_SIZE -PartitionLba $FPFS_PARTITION_LBA -DirLba $FPFS_ROOT_DIR_LBA -Slot 0 -Flags 0x01 -StartLba $kernDataLBA -Size $kernSize -ParentLba $FPFS_ROOT_DIR_LBA -Name "kernel.bin"
+
+    # --- Kernel data ---
+    $kernDiskOff = ($FPFS_PARTITION_LBA + $kernDataLBA) * $SECTOR_SIZE
+    [Array]::Copy($kern, 0, $disk, $kernDiskOff, $kern.Length)
+
+    # --- Allocate and initialize packed directories ---
+    foreach ($dirKey in @($rootfsLayout.Dirs.Keys | Sort-Object)) {
+        if ($dirKey -eq "") {
+            continue
+        }
+
+        $dirNode = $rootfsLayout.Dirs[$dirKey]
+        $parentNode = $rootfsLayout.Dirs[$dirNode.ParentRel]
+        Mark-BitmapRange -Disk $disk -BitmapOffset $bmOff -StartBit $dirNode.StartLba -Count $dirNode.DirSecs
+
+        Write-FpfsDirEntry -Disk $disk -SectorSize $SECTOR_SIZE -PartitionLba $FPFS_PARTITION_LBA -DirLba $dirNode.StartLba -Slot 0 -Flags 0x03 -StartLba $parentNode.StartLba -Size ($parentNode.DirSecs * $SECTOR_SIZE) -ParentLba $dirNode.StartLba -Name ".."
+    }
+
+    # --- Add directory entries to their parents ---
+    foreach ($dirKey in @($rootfsLayout.Dirs.Keys | Sort-Object)) {
+        if ($dirKey -eq "") {
+            continue
+        }
+
+        $dirNode = $rootfsLayout.Dirs[$dirKey]
+        $parentNode = $rootfsLayout.Dirs[$dirNode.ParentRel]
+        Write-FpfsDirEntry -Disk $disk -SectorSize $SECTOR_SIZE -PartitionLba $FPFS_PARTITION_LBA -DirLba $parentNode.StartLba -Slot $parentNode.NextSlot -Flags 0x03 -StartLba $dirNode.StartLba -Size ($dirNode.DirSecs * $SECTOR_SIZE) -ParentLba $parentNode.StartLba -Name $dirNode.Name
+        $parentNode.NextSlot++
+        Write-Ok "  rootfs: dir /$($dirNode.RelPath) ($($dirNode.DirSecs) secs @ LBA $($FPFS_PARTITION_LBA + $dirNode.StartLba))"
+    }
+
+    # --- Pack files into their real parent directories ---
+    foreach ($fileNode in $rootfsLayout.Files) {
+        $parentNode = $rootfsLayout.Dirs[$fileNode.ParentRel]
+        $fileDiskOff = ($FPFS_PARTITION_LBA + $fileNode.StartLba) * $SECTOR_SIZE
+        $fileBytes = [System.IO.File]::ReadAllBytes($fileNode.FullPath)
+
+        Write-FpfsDirEntry -Disk $disk -SectorSize $SECTOR_SIZE -PartitionLba $FPFS_PARTITION_LBA -DirLba $parentNode.StartLba -Slot $parentNode.NextSlot -Flags 0x01 -StartLba $fileNode.StartLba -Size $fileNode.Size -ParentLba $parentNode.StartLba -Name $fileNode.Name
+        $parentNode.NextSlot++
+
+        Mark-BitmapRange -Disk $disk -BitmapOffset $bmOff -StartBit $fileNode.StartLba -Count $fileNode.Secs
+        if ($fileNode.Size -gt 0) {
+            [Array]::Copy($fileBytes, 0, $disk, $fileDiskOff, $fileNode.Size)
+        }
+
+        Write-Ok "  rootfs: /$($fileNode.RelPath) ($($fileNode.Size) bytes, $($fileNode.Secs) secs @ LBA $($FPFS_PARTITION_LBA + $fileNode.StartLba))"
+    }
+
+    [System.IO.File]::WriteAllBytes("$BUILDDIR\disk.img", $disk)
+    Write-Ok "disk.img ($diskSize bytes)  [MBR=$($mbr.Length) stage2=$($s2.Length) kernel=$($kern.Length)]"
+    Write-Ok "FPFS: super@LBA$($FPFS_PARTITION_LBA) root=$($rootDirSecs) secs data@LBA$($FPFS_PARTITION_LBA+$FPFS_DATA_LBA) free-target=$DISK_SPARE_BYTES"
+    if ($rootfsLayout.DirCount -gt 0 -or $rootfsLayout.FileCount -gt 0) {
+        Write-Ok "FPFS: packed $($rootfsLayout.DirCount) dirs, $($rootfsLayout.FileCount) files"
+    }
+
+    Write-Host "`n  BUILD COMPLETE" -ForegroundColor Green
+}
+
+# --- UPDATE (preserve FS, patch kernel in-place) --------------------------------
+function Do-Update {
+    Write-Host "`n[UPDATE]" -ForegroundColor Yellow
+
+    $diskPath = "$BUILDDIR\disk.img"
+    if (-not (Test-Path $diskPath)) { Write-Err "No disk image -- run 'build' first to create one" }
+
+    if (-not (Test-Path $BUILDDIR)) { New-Item -ItemType Directory -Path $BUILDDIR | Out-Null }
+
+    # -- Stage 1: MBR --
+    Write-Step "MBR"
+    Invoke-Tool "nasm(mbr)" $NASM @("-f", "bin", "-i", "$BOOTDIR\", "$BOOTDIR\mbr.asm", "-o", "$BUILDDIR\mbr.bin")
+    $mbrSize = (Get-Item "$BUILDDIR\mbr.bin").Length
+    if ($mbrSize -ne $SECTOR_SIZE) { Write-Err "mbr.bin must be $SECTOR_SIZE bytes (got $mbrSize)" }
+    Write-Ok "mbr.bin"
+
+    # -- Stage 2 --
+    Write-Step "Stage 2"
+    Invoke-Tool "nasm(stage2)" $NASM @("-f", "bin", "-i", "$BOOTDIR\", "$BOOTDIR\boot16.asm", "-o", "$BUILDDIR\stage2.bin")
+    $s2Size = (Get-Item "$BUILDDIR\stage2.bin").Length
+    if ($s2Size -gt (32 * $SECTOR_SIZE)) { Write-Err "stage2.bin exceeds 32 sectors ($s2Size bytes)" }
+    Write-Ok "stage2.bin"
+
+    # -- Kernel: assemble + compile --
+    $objFiles = @()
+    foreach ($asmFile in $KERN_ASM) {
+        $baseName = [System.IO.Path]::GetFileNameWithoutExtension($asmFile)
+        $objPath  = "$BUILDDIR\$baseName.o"
+        Write-Step "asm  $asmFile"
+        Invoke-Tool "nasm($baseName)" $NASM @("-f", "elf64", "-g", "-F", "dwarf", "$KERNDIR\$asmFile", "-o", $objPath)
+        $objFiles += $objPath
+    }
+
+    # -- Multiboot 2 shim --
+    Write-Step "asm  boot\\multiboot.asm"
+    Invoke-Tool "nasm(multiboot)" $NASM @("-f", "elf64", "-g", "-F", "dwarf", "-i", "$BOOTDIR\", "$BOOTDIR\multiboot.asm", "-o", "$BUILDDIR\multiboot.o")
+    $objFiles += "$BUILDDIR\multiboot.o"
+
+    # -- AP trampoline: flat binary -> ELF64 object --
+    Write-Step "asm  $AP_TRAMPOLINE_ASM (flat binary)"
+    Invoke-Tool "nasm(ap_trampoline)" $NASM @("-f", "bin", "$KERNDIR\$AP_TRAMPOLINE_ASM", "-o", "$BUILDDIR\ap_trampoline.bin")
+    Write-Step "objcopy ap_trampoline.bin -> ELF64"
+    Push-Location $BUILDDIR
+    Invoke-Tool "objcopy(ap_trampoline)" $COPY @("-I", "binary", "-O", "elf64-x86-64", "-B", "i386:x86-64", "ap_trampoline.bin", "ap_trampoline.o")
+    Pop-Location
+    $objFiles += "$BUILDDIR\ap_trampoline.o"
+
+    foreach ($cFile in $KERN_C) {
+        $baseName = [System.IO.Path]::GetFileNameWithoutExtension($cFile)
+        $objPath  = "$BUILDDIR\$baseName.o"
+        Write-Step "cc   $cFile"
+        $compileFlags = $CFLAGS
+        if ($cFile -eq "stdlib\stdio.c")
+        {
+            $compileFlags = $CFLAGS_STDIO
+        }
+        if ($cFile -eq "stdlib\memcpy_sse2.c")
+        {
+            $compileFlags = $CFLAGS_SSE2
+        }
+        Invoke-Tool "clang($baseName)" $CC @($compileFlags + @("-c", "$KERNDIR\$cFile", "-o", $objPath))
+        $objFiles += $objPath
+    }
+    Write-Step "link kernel.elf"
+    Invoke-Tool "ld.lld" $LD @($LDFLAGS + $objFiles + @("-o", "$BUILDDIR\kernel.elf"))
+    Write-Step "objcopy kernel.bin"
+    Invoke-Tool "llvm-objcopy" $COPY @("-O", "binary", "$BUILDDIR\kernel.elf", "$BUILDDIR\kernel.bin")
+
+    $kernSize    = (Get-Item "$BUILDDIR\kernel.bin").Length
+    $kernSectors = [Math]::Ceiling($kernSize / $SECTOR_SIZE)
+    Write-Ok "kernel.bin ($kernSize bytes, $kernSectors sectors)"
+
+    # -- Patch existing disk.img in-place --
+    Write-Step "patching disk.img (preserving FS)"
+    $disk = [System.IO.File]::ReadAllBytes($diskPath)
+
+    $mbr  = [System.IO.File]::ReadAllBytes("$BUILDDIR\mbr.bin")
+    $s2   = [System.IO.File]::ReadAllBytes("$BUILDDIR\stage2.bin")
+    $kern = [System.IO.File]::ReadAllBytes("$BUILDDIR\kernel.bin")
+
+    # read old kernel size from superblock so we can free old bitmap bits
+    $superOff = ($FPFS_PARTITION_LBA + $FPFS_SUPER_LBA) * $SECTOR_SIZE
+    if ([BitConverter]::ToUInt32($disk, $superOff + 0) -ne 0x53465046) { Write-Err "disk.img has invalid FPFS superblock magic" }
+    $partSectors = [BitConverter]::ToUInt32($disk, $superOff + 8)
+    $fpfsRootDirLba = [BitConverter]::ToUInt32($disk, $superOff + 32)
+    $kernDataLBA = [BitConverter]::ToUInt32($disk, $superOff + 48)
+    $oldKernSize = [BitConverter]::ToUInt32($disk, $superOff + 52)
+    $oldKernSecs = [Math]::Ceiling($oldKernSize / $SECTOR_SIZE)
+    if ($oldKernSecs -eq 0) { $oldKernSecs = $kernSectors }  # first time fallback
+    if ($kernSectors -gt $oldKernSecs) {
+        $bmCheckOff = ($FPFS_PARTITION_LBA + $FPFS_BITMAP_LBA) * $SECTOR_SIZE
+        for ($bit = ($kernDataLBA + $oldKernSecs); $bit -lt ($kernDataLBA + $kernSectors); $bit++) {
+            $byteIdx = [Math]::Floor($bit / 8)
+            $bitMask = (1 -shl ($bit % 8))
+            if (($disk[$bmCheckOff + $byteIdx] -band $bitMask) -ne 0) {
+                Write-Err "kernel grew into allocated sector $bit -- run 'rebuild' or 'update-disk'"
+            }
+        }
+    }
+
+    # overwrite MBR
+    [Array]::Copy($mbr, 0, $disk, 0, $mbr.Length)
+    [Array]::Copy([BitConverter]::GetBytes([uint32]$partSectors), 0, $disk, 0x1CA, 4)
+    # overwrite Stage2
+    [Array]::Clear($disk, ($STAGE2_START_SECTOR * $SECTOR_SIZE), (32 * $SECTOR_SIZE))
+    [Array]::Copy($s2, 0, $disk, ($STAGE2_START_SECTOR * $SECTOR_SIZE), $s2.Length)
+
+    # update superblock: kernel_lba + kernel_size
+    $v = [BitConverter]::GetBytes([uint32]$kernDataLBA)
+    [Array]::Copy($v, 0, $disk, $superOff + 48, 4)
+    $v = [BitConverter]::GetBytes([uint32]$kernSize)
+    [Array]::Copy($v, 0, $disk, $superOff + 52, 4)
+
+    # update bitmap: clear old kernel bits, set new kernel bits
+    $bmOff = ($FPFS_PARTITION_LBA + $FPFS_BITMAP_LBA) * $SECTOR_SIZE
+    for ($bit = $kernDataLBA; $bit -lt ($kernDataLBA + $oldKernSecs); $bit++) {
+        $byteIdx = [Math]::Floor($bit / 8)
+        $bitMask = (1 -shl ($bit % 8))
+        $disk[$bmOff + $byteIdx] = $disk[$bmOff + $byteIdx] -band (-bnot $bitMask)
+    }
+    for ($bit = $kernDataLBA; $bit -lt ($kernDataLBA + $kernSectors); $bit++) {
+        $byteIdx = [Math]::Floor($bit / 8)
+        $bitMask = (1 -shl ($bit % 8))
+        $disk[$bmOff + $byteIdx] = $disk[$bmOff + $byteIdx] -bor $bitMask
+    }
+
+    # update root dir entry for kernel.bin (first entry): size field
+    $dirOff = ($FPFS_PARTITION_LBA + $fpfsRootDirLba) * $SECTOR_SIZE
+    $v = [BitConverter]::GetBytes([uint32]$kernSize)
+    [Array]::Copy($v, 0, $disk, $dirOff + 24, 4)
+
+    # overwrite kernel data at DATA_LBA
+    $kernDiskOff = ($FPFS_PARTITION_LBA + $kernDataLBA) * $SECTOR_SIZE
+    # zero old kernel area first (in case new is smaller)
+    $oldArea = $oldKernSecs * $SECTOR_SIZE
+    for ($i = 0; $i -lt $oldArea -and ($kernDiskOff + $i) -lt $disk.Length; $i++) {
+        $disk[$kernDiskOff + $i] = 0
+    }
+    [Array]::Copy($kern, 0, $disk, $kernDiskOff, $kern.Length)
+
+    [System.IO.File]::WriteAllBytes($diskPath, $disk)
+    Write-Ok "disk.img patched  [kernel=$kernSize FS preserved]"
+
+    Write-Host "`n  UPDATE COMPLETE" -ForegroundColor Green
+}
+
+# --- RUN -------------------------------------------------------------------------
+function Do-Run {
+    param([switch]$LogToFile)
+
+    $diskPath = "$BUILDDIR\disk.img"
+    if (-not (Test-Path $diskPath)) { Write-Err "No disk image - run 'build' first" }
+
+    # kill any leftover QEMU
+    $ErrorActionPreference = "Continue"
+    taskkill /F /IM qemu-system-x86_64.exe 2>$null | Out-Null
+    $ErrorActionPreference = "Stop"
+    Start-Sleep -Milliseconds 500
+
+    $qemuArgs = @(
+        "-drive", "format=raw,file=$diskPath,index=0,if=ide",
+        "-vga", "std",
+        "-m", "4G",
+        "-accel", "tcg,thread=multi",
+        "-cpu", "max",
+        "-smp", "2",
+        "-no-reboot",
+        "-no-shutdown",
+        "-device", "qemu-xhci,id=xhci",
+        "-device", "usb-mouse,bus=xhci.0",
+        "-device", "usb-kbd,bus=xhci.0",
+        "-audiodev", "dsound,id=snd0",
+        "-device", "intel-hda",
+        "-device", "hda-output,audiodev=snd0"
+    )
+
+    if ($LogToFile) {
+        $logPath = "$LOGDIR\serial.log"
+        Remove-Item $logPath -ErrorAction SilentlyContinue
+        $qemuArgs += @("-debugcon", "file:$logPath")
+        Write-Host "`n[RUN] QEMU (serial > logs\serial.log)" -ForegroundColor Yellow
+    } else {
+        $qemuArgs += @("-debugcon", "stdio")
+        Write-Host "`n[RUN] QEMU (serial > stdout)" -ForegroundColor Yellow
+    }
+
+    Write-Step "Starting QEMU..."
+    & $QEMU @qemuArgs
+}
+
+# --- DEBUG -----------------------------------------------------------------------
+function Do-Debug {
+    $diskPath = "$BUILDDIR\disk.img"
+    if (-not (Test-Path $diskPath)) { Write-Err "No disk image - run 'build' first" }
+
+    # kill any leftover QEMU
+    $ErrorActionPreference = "Continue"
+    taskkill /F /IM qemu-system-x86_64.exe 2>$null | Out-Null
+    $ErrorActionPreference = "Stop"
+    Start-Sleep -Milliseconds 500
+
+    $logPath = "$LOGDIR\serial.log"
+    Remove-Item $logPath -ErrorAction SilentlyContinue
+
+    Write-Host "`n[DEBUG] QEMU frozen -- waiting for GDB on localhost:1234" -ForegroundColor Yellow
+    Write-Host "        serial output -> logs\serial.log" -ForegroundColor DarkGray
+    Write-Host "        Attach VS Code debugger (F5) or run:" -ForegroundColor DarkGray
+    Write-Host "        $GDB -x .gdbinit" -ForegroundColor DarkGray
+
+    $qemuArgs = @(
+        "-drive", "format=raw,file=$diskPath,index=0,if=ide",
+        "-vga", "std",
+        "-m", "4G",
+        "-accel", "tcg,thread=multi",
+        "-cpu", "max",
+        "-smp", "2",
+        "-no-reboot",
+        "-no-shutdown",
+        "-device", "qemu-xhci,id=xhci",
+        "-device", "usb-mouse,bus=xhci.0",
+        "-device", "usb-kbd,bus=xhci.0",
+        "-audiodev", "dsound,id=snd0",
+        "-device", "intel-hda",
+        "-device", "hda-output,audiodev=snd0",
+        "-debugcon", "file:$logPath",
+        "-s", "-S"
+    )
+
+    & $QEMU @qemuArgs
+}
+
+# --- UPDATE-DISK (repack FPFS from rootfs, reuse compiled binaries) ---------------
+function Do-UpdateDisk {
+    Write-Host "`n[UPDATE-DISK]" -ForegroundColor Yellow
+
+    foreach ($needed in @("mbr.bin", "stage2.bin", "kernel.bin")) {
+        if (-not (Test-Path "$BUILDDIR\$needed")) {
+            Write-Err "Missing $needed -- run 'build' or 'rebuild' first"
+        }
+    }
+
+    $kernSize    = (Get-Item "$BUILDDIR\kernel.bin").Length
+    $kernSectors = [Math]::Ceiling([double]$kernSize / $SECTOR_SIZE)
+    $ROOTFS      = "$ROOT\rootfs"
+    $rootfsLayout = Get-RootfsLayout -RootfsPath $ROOTFS -SectorSize $SECTOR_SIZE -DirentSize $FPFS_DIRENT_SIZE
+    $rootDirNode  = $rootfsLayout.Dirs[""]
+    $rootDirSecs  = $rootDirNode.DirSecs
+    $spareSectors = [Math]::Ceiling([double]$DISK_SPARE_BYTES / $SECTOR_SIZE)
+
+    foreach ($dirKey in @($rootfsLayout.Dirs.Keys | Sort-Object)) {
+        if ($dirKey -eq "") { continue }
+        $dirNode = $rootfsLayout.Dirs[$dirKey]
+        if ($dirNode.Name.Length -ge 60) {
+            Write-Err "rootfs: directory name '$($dirNode.Name)' too long (max 59 chars)"
+        }
+    }
+    foreach ($fileNode in $rootfsLayout.Files) {
+        if ($fileNode.Name.Length -ge 60) {
+            Write-Err "rootfs: filename '$($fileNode.Name)' too long (max 59 chars)"
+        }
+    }
+
+    $FPFS_BITMAP_SECS = 1
+    while ($true) {
+        $FPFS_ROOT_DIR_LBA = $FPFS_BITMAP_LBA + $FPFS_BITMAP_SECS
+        $FPFS_DATA_LBA = $FPFS_ROOT_DIR_LBA + $rootDirSecs
+        $usedDataSectors = $kernSectors + $rootfsLayout.DirDataSectors + $rootfsLayout.FileDataSectors
+        $partSectors = $FPFS_DATA_LBA + $usedDataSectors + $spareSectors
+
+        $newBitmapSecs = [Math]::Ceiling([double]$partSectors / (8 * $SECTOR_SIZE))
+        if ($newBitmapSecs -lt 1) { $newBitmapSecs = 1 }
+        if ($newBitmapSecs -eq $FPFS_BITMAP_SECS) { break }
+        $FPFS_BITMAP_SECS = $newBitmapSecs
+    }
+
+    $FPFS_ROOT_DIR_LBA = $FPFS_BITMAP_LBA + $FPFS_BITMAP_SECS
+    $FPFS_DATA_LBA = $FPFS_ROOT_DIR_LBA + $rootDirSecs
+    $dataSecs = $partSectors - $FPFS_DATA_LBA
+    $diskSectors = $FPFS_PARTITION_LBA + $partSectors
+    $diskSize = $diskSectors * $SECTOR_SIZE
+    $kernDataLBA = $FPFS_DATA_LBA
+
+    $rootDirNode.StartLba = [uint32]$FPFS_ROOT_DIR_LBA
+    $rootDirNode.NextSlot = 1
+
+    $nextDataLBA = $FPFS_DATA_LBA + $kernSectors
+    foreach ($dirKey in @($rootfsLayout.Dirs.Keys | Sort-Object)) {
+        if ($dirKey -eq "") { continue }
+        $dirNode = $rootfsLayout.Dirs[$dirKey]
+        $dirNode.StartLba = [uint32]$nextDataLBA
+        $dirNode.NextSlot = 1
+        $nextDataLBA += $dirNode.DirSecs
+    }
+    foreach ($fileNode in $rootfsLayout.Files) {
+        $fileNode.StartLba = [uint32]$nextDataLBA
+        $nextDataLBA += $fileNode.Secs
+    }
+
+    Write-Step "FPFS disk image (repack)"
+    $disk = [byte[]]::new($diskSize)
+
+    $mbr  = [System.IO.File]::ReadAllBytes("$BUILDDIR\mbr.bin")
+    $s2   = [System.IO.File]::ReadAllBytes("$BUILDDIR\stage2.bin")
+    $kern = [System.IO.File]::ReadAllBytes("$BUILDDIR\kernel.bin")
+    if ($mbr.Length -ne $SECTOR_SIZE) { Write-Err "mbr.bin must be $SECTOR_SIZE bytes (got $($mbr.Length))" }
+    if ($s2.Length -gt (32 * $SECTOR_SIZE)) { Write-Err "stage2.bin exceeds 32 sectors ($($s2.Length) bytes)" }
+
+    [Array]::Copy($mbr, 0, $disk, 0, $mbr.Length)
+    [Array]::Copy([BitConverter]::GetBytes([uint32]$partSectors), 0, $disk, 0x1CA, 4)
+    [Array]::Copy($s2,  0, $disk, ($STAGE2_START_SECTOR * $SECTOR_SIZE), $s2.Length)
+
+    # --- FPFS superblock ---
+    $superOff = ($FPFS_PARTITION_LBA + $FPFS_SUPER_LBA) * $SECTOR_SIZE
+    $magic = [BitConverter]::GetBytes([uint32]0x53465046)
+    [Array]::Copy($magic, 0, $disk, $superOff + 0,  4)
+    $v = [BitConverter]::GetBytes([uint32]1)
+    [Array]::Copy($v, 0, $disk, $superOff + 4,  4)
+    $v = [BitConverter]::GetBytes([uint32]$partSectors)
+    [Array]::Copy($v, 0, $disk, $superOff + 8,  4)
+    $v = [BitConverter]::GetBytes([uint16]$SECTOR_SIZE)
+    [Array]::Copy($v, 0, $disk, $superOff + 12, 2)
+    $v = [BitConverter]::GetBytes([uint16]256)
+    [Array]::Copy($v, 0, $disk, $superOff + 14, 2)
+    $v = [BitConverter]::GetBytes([uint32]$FPFS_TAG_TABLE_LBA)
+    [Array]::Copy($v, 0, $disk, $superOff + 16, 4)
+    $v = [BitConverter]::GetBytes([uint32]$FPFS_TAG_TABLE_SECS)
+    [Array]::Copy($v, 0, $disk, $superOff + 20, 4)
+    $v = [BitConverter]::GetBytes([uint32]$FPFS_BITMAP_LBA)
+    [Array]::Copy($v, 0, $disk, $superOff + 24, 4)
+    $v = [BitConverter]::GetBytes([uint32]$FPFS_BITMAP_SECS)
+    [Array]::Copy($v, 0, $disk, $superOff + 28, 4)
+    $v = [BitConverter]::GetBytes([uint32]$FPFS_ROOT_DIR_LBA)
+    [Array]::Copy($v, 0, $disk, $superOff + 32, 4)
+    $v = [BitConverter]::GetBytes([uint32]$rootDirSecs)
+    [Array]::Copy($v, 0, $disk, $superOff + 36, 4)
+    $v = [BitConverter]::GetBytes([uint32]$FPFS_DATA_LBA)
+    [Array]::Copy($v, 0, $disk, $superOff + 40, 4)
+    $v = [BitConverter]::GetBytes([uint32]$dataSecs)
+    [Array]::Copy($v, 0, $disk, $superOff + 44, 4)
+    $v = [BitConverter]::GetBytes([uint32]$kernDataLBA)
+    [Array]::Copy($v, 0, $disk, $superOff + 48, 4)
+    $v = [BitConverter]::GetBytes([uint32]$kernSize)
+    [Array]::Copy($v, 0, $disk, $superOff + 52, 4)
+    $label = [System.Text.Encoding]::ASCII.GetBytes("FOOLS_PARADISE")
+    [Array]::Copy($label, 0, $disk, $superOff + 56, $label.Length)
+
+    # --- Allocation bitmap ---
+    $bmOff = ($FPFS_PARTITION_LBA + $FPFS_BITMAP_LBA) * $SECTOR_SIZE
+    Mark-BitmapRange -Disk $disk -BitmapOffset $bmOff -StartBit 0 -Count $FPFS_DATA_LBA
+    Mark-BitmapRange -Disk $disk -BitmapOffset $bmOff -StartBit $kernDataLBA -Count $kernSectors
+
+    # --- Root directory ---
+    Write-FpfsDirEntry -Disk $disk -SectorSize $SECTOR_SIZE -PartitionLba $FPFS_PARTITION_LBA -DirLba $FPFS_ROOT_DIR_LBA -Slot 0 -Flags 0x01 -StartLba $kernDataLBA -Size $kernSize -ParentLba $FPFS_ROOT_DIR_LBA -Name "kernel.bin"
+
+    # --- Kernel data ---
+    $kernDiskOff = ($FPFS_PARTITION_LBA + $kernDataLBA) * $SECTOR_SIZE
+    [Array]::Copy($kern, 0, $disk, $kernDiskOff, $kern.Length)
+
+    # --- Directories ---
+    foreach ($dirKey in @($rootfsLayout.Dirs.Keys | Sort-Object)) {
+        if ($dirKey -eq "") { continue }
+        $dirNode = $rootfsLayout.Dirs[$dirKey]
+        $parentNode = $rootfsLayout.Dirs[$dirNode.ParentRel]
+        Mark-BitmapRange -Disk $disk -BitmapOffset $bmOff -StartBit $dirNode.StartLba -Count $dirNode.DirSecs
+        Write-FpfsDirEntry -Disk $disk -SectorSize $SECTOR_SIZE -PartitionLba $FPFS_PARTITION_LBA -DirLba $dirNode.StartLba -Slot 0 -Flags 0x03 -StartLba $parentNode.StartLba -Size ($parentNode.DirSecs * $SECTOR_SIZE) -ParentLba $dirNode.StartLba -Name ".."
+    }
+
+    foreach ($dirKey in @($rootfsLayout.Dirs.Keys | Sort-Object)) {
+        if ($dirKey -eq "") { continue }
+        $dirNode = $rootfsLayout.Dirs[$dirKey]
+        $parentNode = $rootfsLayout.Dirs[$dirNode.ParentRel]
+        Write-FpfsDirEntry -Disk $disk -SectorSize $SECTOR_SIZE -PartitionLba $FPFS_PARTITION_LBA -DirLba $parentNode.StartLba -Slot $parentNode.NextSlot -Flags 0x03 -StartLba $dirNode.StartLba -Size ($dirNode.DirSecs * $SECTOR_SIZE) -ParentLba $parentNode.StartLba -Name $dirNode.Name
+        $parentNode.NextSlot++
+        Write-Ok "  rootfs: dir /$($dirNode.RelPath) ($($dirNode.DirSecs) secs @ LBA $($FPFS_PARTITION_LBA + $dirNode.StartLba))"
+    }
+
+    # --- Files ---
+    foreach ($fileNode in $rootfsLayout.Files) {
+        $parentNode = $rootfsLayout.Dirs[$fileNode.ParentRel]
+        $fileDiskOff = ($FPFS_PARTITION_LBA + $fileNode.StartLba) * $SECTOR_SIZE
+        $fileBytes = [System.IO.File]::ReadAllBytes($fileNode.FullPath)
+
+        Write-FpfsDirEntry -Disk $disk -SectorSize $SECTOR_SIZE -PartitionLba $FPFS_PARTITION_LBA -DirLba $parentNode.StartLba -Slot $parentNode.NextSlot -Flags 0x01 -StartLba $fileNode.StartLba -Size $fileNode.Size -ParentLba $parentNode.StartLba -Name $fileNode.Name
+        $parentNode.NextSlot++
+        Mark-BitmapRange -Disk $disk -BitmapOffset $bmOff -StartBit $fileNode.StartLba -Count $fileNode.Secs
+        if ($fileNode.Size -gt 0) {
+            [Array]::Copy($fileBytes, 0, $disk, $fileDiskOff, $fileNode.Size)
+        }
+        Write-Ok "  rootfs: /$($fileNode.RelPath) ($($fileNode.Size) bytes, $($fileNode.Secs) secs @ LBA $($FPFS_PARTITION_LBA + $fileNode.StartLba))"
+    }
+
+    [System.IO.File]::WriteAllBytes("$BUILDDIR\disk.img", $disk)
+    Write-Ok "disk.img ($diskSize bytes)  [MBR=$($mbr.Length) stage2=$($s2.Length) kernel=$($kern.Length)]"
+    Write-Ok "FPFS: super@LBA$($FPFS_PARTITION_LBA) root=$($rootDirSecs) secs data@LBA$($FPFS_PARTITION_LBA+$FPFS_DATA_LBA)"
+    if ($rootfsLayout.DirCount -gt 0 -or $rootfsLayout.FileCount -gt 0) {
+        Write-Ok "FPFS: packed $($rootfsLayout.DirCount) dirs, $($rootfsLayout.FileCount) files"
+    }
+
+    Write-Host "`n  UPDATE-DISK COMPLETE" -ForegroundColor Green
+}
+
+# --- TEST (headless: rebuild + auto-run tests + check exit code) ---------------
+function Do-Test {
+    $diskPath = "$BUILDDIR\disk.img"
+    $initPath = "$ROOT\rootfs\init\00_sys_init.mosl"
+    $logPath  = "$LOGDIR\serial.log"
+    $timeout  = 120
+    $testExitCode = 1
+
+    # save original init, inject test auto-run
+    $originalInit = [System.IO.File]::ReadAllText($initPath)
+    $testInit = $originalInit.TrimEnd() + "`n`nload(`"tests/full_test.mosl`");`n"
+
+    try {
+        [System.IO.File]::WriteAllText($initPath, $testInit)
+        Do-Clean
+        Do-Build
+
+        # kill any leftover QEMU
+        $ErrorActionPreference = "Continue"
+        taskkill /F /IM qemu-system-x86_64.exe 2>$null | Out-Null
+        $ErrorActionPreference = "Stop"
+        Start-Sleep -Milliseconds 500
+
+        Remove-Item $logPath -ErrorAction SilentlyContinue
+
+        Write-Host "`n[TEST] Running headless test suite (${timeout}s timeout)..." -ForegroundColor Yellow
+
+        $qemuArgs = @(
+            "-drive", "format=raw,file=$diskPath,index=0,if=ide",
+            "-display", "none",
+            "-vga", "std",
+            "-m", "4G",
+            "-accel", "tcg,thread=multi",
+            "-cpu", "max",
+            "-smp", "2",
+            "-no-reboot",
+            "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+            "-debugcon", "file:$logPath",
+            "-device", "qemu-xhci,id=xhci",
+            "-device", "usb-mouse,bus=xhci.0",
+            "-device", "usb-kbd,bus=xhci.0",
+            "-audiodev", "dsound,id=snd0",
+            "-device", "intel-hda",
+            "-device", "hda-output,audiodev=snd0"
+        )
+
+        $proc = Start-Process -FilePath $QEMU -ArgumentList $qemuArgs -WindowStyle Hidden -PassThru
+
+        if ($proc.WaitForExit($timeout * 1000)) {
+            $exitCode = $proc.ExitCode
+
+            if ($exitCode -eq 1) {
+                Write-Host "`n  TESTS PASSED" -ForegroundColor Green
+                if (Test-Path $logPath) {
+                    $summary = Select-String -Path $logPath -Pattern "===TEST:SUMMARY:" | Select-Object -Last 1
+                    if ($summary) { Write-Host "  $($summary.Line)" -ForegroundColor DarkGray }
+                }
+                $testExitCode = 0
+            } else {
+                Write-Host "`n  TESTS FAILED (QEMU exit code $exitCode)" -ForegroundColor Red
+                if (Test-Path $logPath) {
+                    Write-Host "`n  --- serial.log (last 50 lines) ---" -ForegroundColor DarkGray
+                    Get-Content $logPath -Tail 50 | ForEach-Object { Write-Host "  $_" }
+                }
+            }
+        } else {
+            Write-Host "`n  TIMEOUT after ${timeout}s -- killing QEMU" -ForegroundColor Red
+            $proc.Kill()
+            $proc.WaitForExit(5000)
+            if (Test-Path $logPath) {
+                Write-Host "`n  --- serial.log (last 50 lines) ---" -ForegroundColor DarkGray
+                Get-Content $logPath -Tail 50 | ForEach-Object { Write-Host "  $_" }
+            }
+        }
+    } finally {
+        [System.IO.File]::WriteAllText($initPath, $originalInit)
+        # rebuild disk with clean init so run/run-log never boots the test image
+        Do-Clean
+        Do-Build
+    }
+
+    exit $testExitCode
+}
+
+# --- RUN-WHPX (WHPX hardware acceleration -- requires Windows 10+ with Hyper-V enabled) ---
+function Do-RunWhpx {
+    param([switch]$LogToFile)
+
+    $diskPath = "$BUILDDIR\disk.img"
+    if (-not (Test-Path $diskPath)) { Write-Err "No disk image - run 'build' first" }
+
+    # kill any leftover QEMU
+    $ErrorActionPreference = "Continue"
+    taskkill /F /IM qemu-system-x86_64.exe 2>$null | Out-Null
+    $ErrorActionPreference = "Stop"
+    Start-Sleep -Milliseconds 500
+
+    $qemuArgs = @(
+        "-drive", "format=raw,file=$diskPath,index=0,if=ide",
+        "-vga", "std",
+        "-m", "4G",
+        "-accel", "whpx",
+        "-cpu", "max",
+        "-smp", "2",
+        "-no-reboot",
+        "-no-shutdown",
+        "-device", "qemu-xhci,id=xhci",
+        "-device", "usb-mouse,bus=xhci.0",
+        "-device", "usb-kbd,bus=xhci.0",
+        "-audiodev", "dsound,id=snd0",
+        "-device", "intel-hda",
+        "-device", "hda-output,audiodev=snd0"
+    )
+
+    if ($LogToFile) {
+        $logPath = "$LOGDIR\serial.log"
+        Remove-Item $logPath -ErrorAction SilentlyContinue
+        $qemuArgs += @("-debugcon", "file:$logPath")
+        Write-Host "`n[RUN-WHPX] QEMU with WHPX (serial > logs\serial.log)" -ForegroundColor Yellow
+    } else {
+        $qemuArgs += @("-debugcon", "stdio")
+        Write-Host "`n[RUN-WHPX] QEMU with WHPX (serial > stdout)" -ForegroundColor Yellow
+    }
+
+    Write-Step "Starting QEMU (WHPX)..."
+    & $QEMU @qemuArgs
+}
+
+# --- image conversion targets ------------------------------------------------
+function Build-VDI {
+    $disk = "$BUILDDIR\disk.img"
+    $vdi  = "$BUILDDIR\jon-os.vdi"
+    if (!(Test-Path $disk)) { Write-Err "disk.img not found -- run 'build' first" }
+
+    Write-Step "Converting disk.img -> VDI"
+
+    $qemuImg = "C:\Program Files\qemu\qemu-img.exe"
+    if (Test-Path $qemuImg) {
+        Invoke-Tool "qemu-img-vdi" $qemuImg @("convert", "-f", "raw", "-O", "vdi", $disk, $vdi)
+    }
+    else {
+        Write-Err "qemu-img.exe not found at '$qemuImg' -- needed for VDI conversion"
+    }
+    Write-Ok "VDI: $vdi"
+}
+
+function Build-VMDK {
+    $disk = "$BUILDDIR\disk.img"
+    $vmdk = "$BUILDDIR\jon-os.vmdk"
+    if (!(Test-Path $disk)) { Write-Err "disk.img not found -- run 'build' first" }
+
+    Write-Step "Converting disk.img -> VMDK"
+
+    $qemuImg = "C:\Program Files\qemu\qemu-img.exe"
+    if (Test-Path $qemuImg) {
+        Invoke-Tool "qemu-img-vmdk" $qemuImg @("convert", "-f", "raw", "-O", "vmdk", $disk, $vmdk)
+    }
+    else {
+        Write-Err "qemu-img.exe not found at '$qemuImg' -- needed for VMDK conversion"
+    }
+    Write-Ok "VMDK: $vmdk"
+}
+
+function Build-ISO {
+    $elf = "$BUILDDIR\kernel.elf"
+    $iso = "$BUILDDIR\jon-os.iso"
+    if (!(Test-Path $elf)) { Write-Err "kernel.elf not found -- run 'build' first" }
+
+    # verify WSL + grub-mkrescue
+    $wslCheck = wsl -d Ubuntu -- which grub-mkrescue 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        Write-Err "grub-mkrescue not found in WSL Ubuntu -- run: wsl -d Ubuntu -- sudo apt install grub-pc-bin grub2-common xorriso mtools"
+    }
+
+    Write-Step "Creating GRUB bootable ISO (via WSL)"
+
+    $isoDir  = "$BUILDDIR\isodir"
+    $grubDir = "$isoDir\boot\grub"
+    New-Item -ItemType Directory -Force $grubDir | Out-Null
+
+    Copy-Item $elf "$isoDir\boot\kernel.elf"
+
+    @"
+set timeout=0
+set default=0
+
+menuentry "jon-os" {
+    multiboot2 /boot/kernel.elf
+    boot
+}
+"@ | Set-Content "$grubDir\grub.cfg" -NoNewline
+
+    # convert Windows paths to WSL paths
+    $wslIsoDir = (wsl -d Ubuntu -- wslpath -a ($isoDir -replace '\\', '/')).Trim()
+    $wslIso    = (wsl -d Ubuntu -- wslpath -a ($iso -replace '\\', '/')).Trim()
+
+    # grub-mkrescue/xorriso write progress to stderr -- suppress PS NativeCommandError
+    $prevEAP = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    wsl -d Ubuntu -- grub-mkrescue -o $wslIso $wslIsoDir 2>&1 | ForEach-Object { Write-Host "    $_" }
+    $mkrescueExit = $LASTEXITCODE
+    $ErrorActionPreference = $prevEAP
+    if ($mkrescueExit -ne 0) {
+        Write-Err "grub-mkrescue failed (exit $mkrescueExit)"
+    }
+
+    Remove-Item -Recurse -Force $isoDir
+
+    Write-Ok "ISO: $iso"
+}
+
+# --- GRUB QEMU launch -----------------------------------------------------------
+function Do-RunGrub {
+    param([switch]$LogToFile)
+
+    $iso = "$BUILDDIR\jon-os.iso"
+    if (-not (Test-Path $iso)) { Write-Err "No ISO -- run 'grub-iso' first" }
+
+    # kill any leftover QEMU
+    $ErrorActionPreference = "Continue"
+    taskkill /F /IM qemu-system-x86_64.exe 2>$null | Out-Null
+    $ErrorActionPreference = "Stop"
+    Start-Sleep -Milliseconds 500
+
+    $diskImg = "$BUILDDIR\disk.img"
+    $qemuArgs = @(
+        "-boot", "d",
+        "-cdrom", $iso,
+        "-drive", "format=raw,file=$diskImg,index=0,if=ide",
+        "-vga", "std",
+        "-m", "4G",
+        "-accel", "tcg,thread=multi",
+        "-cpu", "max",
+        "-smp", "2",
+        "-no-reboot",
+        "-no-shutdown",
+        "-device", "qemu-xhci,id=xhci",
+        "-device", "usb-mouse,bus=xhci.0",
+        "-device", "usb-kbd,bus=xhci.0",
+        "-audiodev", "dsound,id=snd0",
+        "-device", "intel-hda",
+        "-device", "hda-output,audiodev=snd0"
+    )
+
+    if ($LogToFile) {
+        $logPath = "$LOGDIR\serial.log"
+        Remove-Item $logPath -ErrorAction SilentlyContinue
+        $qemuArgs += @("-debugcon", "file:$logPath")
+        Write-Host "`n[RUN-GRUB] QEMU from GRUB ISO (serial > logs\serial.log)" -ForegroundColor Yellow
+    } else {
+        $qemuArgs += @("-debugcon", "stdio")
+        Write-Host "`n[RUN-GRUB] QEMU from GRUB ISO (serial > stdout)" -ForegroundColor Yellow
+    }
+
+    Write-Step "Starting QEMU (GRUB ISO)..."
+    & $QEMU @qemuArgs
+}
+
+# --- GRUB + WHPX launch --------------------------------------------------------
+function Do-RunGrubWhpx {
+    param([switch]$LogToFile)
+
+    $iso = "$BUILDDIR\jon-os.iso"
+    if (-not (Test-Path $iso)) { Write-Err "No ISO -- run 'grub-iso' first" }
+
+    # kill any leftover QEMU
+    $ErrorActionPreference = "Continue"
+    taskkill /F /IM qemu-system-x86_64.exe 2>$null | Out-Null
+    $ErrorActionPreference = "Stop"
+    Start-Sleep -Milliseconds 500
+
+    $diskImg = "$BUILDDIR\disk.img"
+    $qemuArgs = @(
+        "-boot", "d",
+        "-cdrom", $iso,
+        "-drive", "format=raw,file=$diskImg,index=0,if=ide",
+        "-vga", "std",
+        "-m", "4G",
+        "-accel", "whpx",
+        "-cpu", "qemu64",
+        "-smp", "4",
+        "-no-reboot",
+        "-no-shutdown",
+        "-device", "qemu-xhci,id=xhci",
+        "-device", "usb-mouse,bus=xhci.0",
+        "-device", "usb-kbd,bus=xhci.0",
+        "-audiodev", "dsound,id=snd0",
+        "-device", "intel-hda",
+        "-device", "hda-output,audiodev=snd0"
+    )
+
+    if ($LogToFile) {
+        $logPath = "$LOGDIR\serial.log"
+        Remove-Item $logPath -ErrorAction SilentlyContinue
+        $qemuArgs += @("-debugcon", "file:$logPath")
+        Write-Host "`n[RUN-GRUB-WHPX] QEMU from GRUB ISO + WHPX (serial > logs\serial.log)" -ForegroundColor Yellow
+    } else {
+        $qemuArgs += @("-debugcon", "stdio")
+        Write-Host "`n[RUN-GRUB-WHPX] QEMU from GRUB ISO + WHPX (serial > stdout)" -ForegroundColor Yellow
+    }
+
+    Write-Step "Starting QEMU (GRUB ISO + WHPX)..."
+    & $QEMU @qemuArgs
+}
+
+# --- dispatch ----------------------------------------------------------------
+switch ($Action) {
+    "clean"   { Do-Clean }
+    "build"   { Do-Build }
+    "update"  { Do-Update }
+    "run"     { Do-Run }
+    "run-log" { Do-Run -LogToFile }
+    "debug"   { Do-Clean; Do-Build; Do-Debug }
+    "rebuild" { Do-Clean; Do-Build }
+    "update-disk" { Do-UpdateDisk }
+    "test"    { Do-Test }
+    "run-whpx"     { Do-RunWhpx }
+    "run-whpx-log" { Do-RunWhpx -LogToFile }
+    "vdi"      { Do-Clean; Do-Build; Build-VDI }
+    "vmdk"     { Do-Clean; Do-Build; Build-VMDK }
+    "grub-iso" { Do-Clean; Do-Build; Build-ISO }
+    "run-grub"     { Do-Clean; Do-Build; Build-ISO; Do-RunGrub }
+    "run-grub-log" { Do-Clean; Do-Build; Build-ISO; Do-RunGrub -LogToFile }
+    "run-grub-whpx"     { Do-Clean; Do-Build; Build-ISO; Do-RunGrubWhpx }
+    "run-grub-whpx-log" { Do-Clean; Do-Build; Build-ISO; Do-RunGrubWhpx -LogToFile }
+    "all"      { Do-Clean; Do-Build; Do-Run }
+}

@@ -1,0 +1,62 @@
+#ifndef PCI_H
+#define PCI_H
+
+#include "../lang/lang.h"
+#include <stdbool.h>
+
+/* PCI configuration space I/O ports */
+#define PCI_CONFIG_ADDRESS      0xCF8
+#define PCI_CONFIG_DATA         0xCFC
+
+/* PCI config register offsets */
+#define PCI_VENDOR_ID           0x00
+#define PCI_DEVICE_ID           0x02
+#define PCI_COMMAND             0x04
+#define PCI_STATUS              0x06
+#define PCI_CLASS_REVISION      0x08
+#define PCI_HEADER_TYPE         0x0E
+#define PCI_BAR0                0x10
+#define PCI_BAR1                0x14
+#define PCI_BAR2                0x18
+#define PCI_BAR3                0x1C
+#define PCI_BAR4                0x20
+#define PCI_BAR5                0x24
+#define PCI_INTERRUPT_LINE      0x3C
+
+/* PCI Command register bits */
+#define PCI_CMD_BUS_MASTER      (1 << 2)
+#define PCI_CMD_MEM_SPACE       (1 << 1)
+#define PCI_CMD_IO_SPACE        (1 << 0)
+
+/* max devices we track */
+#define MAX_PCI_DEVICES         128
+
+typedef struct {
+    u8  bus;
+    u8  dev;
+    u8  func;
+    u16 vendor_id;
+    u16 device_id;
+    u8  class_code;
+    u8  subclass;
+    u8  prog_if;
+    u8  header_type;
+    u8  irq_line;
+    u32 bar[6];
+} pci_device_t;
+
+/* raw config space access */
+u32  pci_read32(u8 bus, u8 dev, u8 func, u8 offset);
+void pci_write32(u8 bus, u8 dev, u8 func, u8 offset, u32 val);
+u16  pci_read16(u8 bus, u8 dev, u8 func, u8 offset);
+u8   pci_read8(u8 bus, u8 dev, u8 func, u8 offset);
+void pci_write16(u8 bus, u8 dev, u8 func, u8 offset, u16 val);
+
+/* high-level API */
+void          pci_init(void);
+pci_device_t *pci_find_device(u8 class_code, u8 subclass, u8 prog_if);
+u64           pci_read_bar(pci_device_t *dev, int bar_index);
+u64           pci_bar_size(pci_device_t *dev, int bar_index);
+void          pci_enable_bus_master(pci_device_t *dev);
+
+#endif /* PCI_H */

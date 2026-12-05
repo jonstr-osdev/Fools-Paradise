@@ -37,6 +37,7 @@ typedef struct
     heap_region_t  regions[HEAP_MAX_REGIONS];
     int            region_count;
     heap_header_t *heap_hash[HEAP_HASH_SLOTS]; /* size-indexed free-block cache */
+    volatile uint8_t lock;              /* cross-CPU spinlock */
 } heap_t;
 
 /* ---- per-heap operations ---- */

@@ -10,6 +10,7 @@
 #include "drivers/keyboard.h"
 #include "task/task.h"
 #include "sym/sym.h"
+#include "mm/code_heap.h"
 #include "fs/fpfs.h"
 #include "stdlib/stdlib.h"
 #include "stdlib/string.h"
@@ -568,6 +569,20 @@ void exec_cmd_line(compiler_ctx_t *cc)
             if (!aborted && cc->last_was_expr && cc->pmt_fn && !cc->last_call_void)
             {
                 printf("%d\n", (int)result);
+            }
+
+            /* Reclaim transient top-level statement code (persistent functions
+               are compiled separately into sym->fn_ptr; keep when stmt_map active) */
+            if (!cc->stmt_map)
+            {
+                if (cc->code_heap)
+                {
+                    code_free((code_heap_t *)cc->code_heap, code);
+                }
+                else
+                {
+                    free(code);
+                }
             }
         }
         else if (cc->error_cnt > 0)

@@ -66,6 +66,7 @@ extern uint8_t _binary_ap_trampoline_bin_end[];
 static cpu_t _cpus[ACPI_MAX_CPUS];
 static uint8_t _cpu_count = 0;
 static volatile uint8_t _aps_started = 0;
+volatile uint8_t g_smp_ready = 0;
 
 
 /* ---- APIC MMIO helpers (using base from ACPI) ---- */
@@ -126,7 +127,8 @@ static void _ap_idle_loop(void)
     for (;;)
     {
         cpu_cli();
-        if (cpu->jobs.tail == cpu->jobs.head)
+        if (__atomic_load_n(&cpu->jobs.tail, __ATOMIC_RELAXED) ==
+            __atomic_load_n(&cpu->jobs.head, __ATOMIC_ACQUIRE))
         {
             __asm__ volatile("sti\n\thlt" ::: "memory");
             continue;
@@ -249,6 +251,7 @@ void smp_init(void)
         _cpu_count = 1;
 
         _set_gs_base(&_cpus[0]);
+        __atomic_store_n(&g_smp_ready, 1, __ATOMIC_RELEASE);
         return;
     }
 
@@ -283,6 +286,7 @@ void smp_init(void)
 
     /* set BSP GS-base */
     _set_gs_base(&_cpus[0]);
+    __atomic_store_n(&g_smp_ready, 1, __ATOMIC_RELEASE);
 
     /* add APs */
     for (uint8_t i = 0; i < info->cpu_count && _cpu_count < ACPI_MAX_CPUS; i++)

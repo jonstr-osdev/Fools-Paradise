@@ -61,9 +61,10 @@ job_t *job_submit(uint8_t cpu_index, job_fn_t fn, void *arg)
 
     _spin_lock(&ring->lock);
 
+    uint32_t tail = __atomic_load_n(&ring->tail, __ATOMIC_ACQUIRE);
     uint32_t next_head = (ring->head + 1) % JOB_RING_SIZE;
 
-    if (next_head == ring->tail)
+    if (next_head == tail)
     {
         /* ring full */
         _spin_unlock(&ring->lock);
@@ -72,8 +73,7 @@ job_t *job_submit(uint8_t cpu_index, job_fn_t fn, void *arg)
     }
 
     ring->slots[ring->head] = job;
-    __asm__ volatile("" ::: "memory");  /* compiler barrier before head update */
-    ring->head = next_head;
+    __atomic_store_n(&ring->head, next_head, __ATOMIC_RELEASE);
 
     _spin_unlock(&ring->lock);
 
@@ -90,12 +90,12 @@ uint64_t job_wait(job_t *job)
         return 0;
     }
 
-    while (job->state != JOB_DONE)
+    while (__atomic_load_n(&job->state, __ATOMIC_ACQUIRE) != JOB_DONE)
     {
         task_yield();
     }
 
-    return job->result;
+    return __atomic_load_n(&job->result, __ATOMIC_RELAXED);
 }
 
 
@@ -110,22 +110,23 @@ int job_poll(uint8_t cpu_index)
 
     job_ring_t *ring = &cpu->jobs;
 
-    if (ring->tail == ring->head)
+    uint32_t tail = __atomic_load_n(&ring->tail, __ATOMIC_RELAXED);
+    uint32_t head = __atomic_load_n(&ring->head, __ATOMIC_ACQUIRE);
+
+    if (tail == head)
     {
         return 0;
     }
 
-    job_t *job = ring->slots[ring->tail];
-    __asm__ volatile("" ::: "memory");  /* compiler barrier: read slot before advancing tail */
-    ring->tail = (ring->tail + 1) % JOB_RING_SIZE;
+    job_t *job = ring->slots[tail];
+    __atomic_store_n(&ring->tail, (tail + 1) % JOB_RING_SIZE, __ATOMIC_RELEASE);
 
-    job->state = JOB_RUNNING;
-    __asm__ volatile("" ::: "memory");
+    __atomic_store_n(&job->state, JOB_RUNNING, __ATOMIC_RELEASE);
 
-    job->result = job->fn(job->arg);
+    uint64_t res = job->fn(job->arg);
 
-    __asm__ volatile("" ::: "memory");
-    job->state = JOB_DONE;
+    __atomic_store_n(&job->result, res, __ATOMIC_RELEASE);
+    __atomic_store_n(&job->state, JOB_DONE, __ATOMIC_RELEASE);
 
     return 1;
 }

@@ -143,13 +143,38 @@ $FontConfigText = @"
 [System.IO.File]::WriteAllText($FontConfigPath, $FontConfigText)
 
 # --- toolchain paths ------------------------------------------------------------
-$NASM  = "C:\Users\JON-STR-DT\AppData\Local\Microsoft\WinGet\Packages\BrechtSanders.WinLibs.POSIX.UCRT_Microsoft.Winget.Source_8wekyb3d8bbwe\mingw64\bin\nasm.exe"
-$CC    = "C:\Program Files\LLVM\bin\clang.exe"
-$LD    = "C:\Program Files\LLVM\bin\ld.lld.exe"
-$COPY  = "C:\Program Files\LLVM\bin\llvm-objcopy.exe"
-$DUMP  = "C:\Program Files\LLVM\bin\llvm-objdump.exe"
-$QEMU  = "C:\Program Files\qemu\qemu-system-x86_64.exe"
-$GDB   = "C:\Users\JON-STR-DT\AppData\Local\Microsoft\WinGet\Packages\BrechtSanders.WinLibs.POSIX.UCRT_Microsoft.Winget.Source_8wekyb3d8bbwe\mingw64\bin\gdb.exe"
+function Resolve-Tool {
+    param(
+        [string]$CommandName,
+        [string]$EnvVar,
+        [string[]]$FallbackPaths = @()
+    )
+
+    if ($EnvVar) {
+        $envVal = [Environment]::GetEnvironmentVariable($EnvVar)
+        if ($envVal -and (Test-Path $envVal)) { return $envVal }
+    }
+
+    $cmd = Get-Command $CommandName -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd) { return $cmd.Source }
+
+    foreach ($pattern in $FallbackPaths) {
+        $match = Get-ChildItem -Path $pattern -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($match) { return $match.FullName }
+    }
+
+    return $CommandName
+}
+
+$winLibsBin = Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Packages\BrechtSanders.WinLibs*\mingw64\bin"
+$NASM     = Resolve-Tool "nasm"         "NASM"     @("$winLibsBin\nasm.exe", "C:\Program Files\NASM\nasm.exe")
+$CC       = Resolve-Tool "clang"        "CC"       @("C:\Program Files\LLVM\bin\clang.exe")
+$LD       = Resolve-Tool "ld.lld"       "LD"       @("C:\Program Files\LLVM\bin\ld.lld.exe")
+$COPY     = Resolve-Tool "llvm-objcopy" "OBJCOPY"  @("C:\Program Files\LLVM\bin\llvm-objcopy.exe")
+$DUMP     = Resolve-Tool "llvm-objdump" "OBJDUMP"  @("C:\Program Files\LLVM\bin\llvm-objdump.exe")
+$QEMU     = Resolve-Tool "qemu-system-x86_64" "QEMU" @("C:\Program Files\qemu\qemu-system-x86_64.exe")
+$QEMU_IMG = Resolve-Tool "qemu-img"     "QEMU_IMG" @("C:\Program Files\qemu\qemu-img.exe")
+$GDB      = Resolve-Tool "gdb"          "GDB"      @("$winLibsBin\gdb.exe")
 
 # --- project layout -------------------------------------------------------------
 $ROOT     = Split-Path $PSScriptRoot -Parent
@@ -1282,12 +1307,11 @@ function Build-VDI {
 
     Write-Step "Converting disk.img -> VDI"
 
-    $qemuImg = "C:\Program Files\qemu\qemu-img.exe"
-    if (Test-Path $qemuImg) {
-        Invoke-Tool "qemu-img-vdi" $qemuImg @("convert", "-f", "raw", "-O", "vdi", $disk, $vdi)
+    if (Test-Path $QEMU_IMG -or (Get-Command $QEMU_IMG -ErrorAction SilentlyContinue)) {
+        Invoke-Tool "qemu-img-vdi" $QEMU_IMG @("convert", "-f", "raw", "-O", "vdi", $disk, $vdi)
     }
     else {
-        Write-Err "qemu-img.exe not found at '$qemuImg' -- needed for VDI conversion"
+        Write-Err "qemu-img not found ('$QEMU_IMG') -- needed for VDI conversion"
     }
     Write-Ok "VDI: $vdi"
 }
@@ -1299,12 +1323,11 @@ function Build-VMDK {
 
     Write-Step "Converting disk.img -> VMDK"
 
-    $qemuImg = "C:\Program Files\qemu\qemu-img.exe"
-    if (Test-Path $qemuImg) {
-        Invoke-Tool "qemu-img-vmdk" $qemuImg @("convert", "-f", "raw", "-O", "vmdk", $disk, $vmdk)
+    if (Test-Path $QEMU_IMG -or (Get-Command $QEMU_IMG -ErrorAction SilentlyContinue)) {
+        Invoke-Tool "qemu-img-vmdk" $QEMU_IMG @("convert", "-f", "raw", "-O", "vmdk", $disk, $vmdk)
     }
     else {
-        Write-Err "qemu-img.exe not found at '$qemuImg' -- needed for VMDK conversion"
+        Write-Err "qemu-img not found ('$QEMU_IMG') -- needed for VMDK conversion"
     }
     Write-Ok "VMDK: $vmdk"
 }

@@ -21,6 +21,7 @@
 #include "video/wm.h"
 #include "arch/pit.h"
 #include "arch/asm.h"
+#include "arch/smp.h"
 #include "dbg.h"
 
 /* asm routines (context_switch.asm) */
@@ -247,6 +248,10 @@ void task_init(void)
     event_queue_init(&t->events);
 
     current = t;
+    if (g_smp_ready)
+    {
+        smp_set_current(t);
+    }
 
     /* init kernel task's code heap (must be after current=t so malloc routes here) */
     if (code_heap_init(&t->code_heap, CODE_HEAP_DEFAULT_SIZE) != 0)
@@ -440,6 +445,10 @@ int task_yield(void)
 
     next->state = TASK_RUNNING;
     current     = next;
+    if (g_smp_ready)
+    {
+        smp_set_current(next);
+    }
 
     context_switch(prev, next);
 
@@ -620,6 +629,10 @@ void task_exit(void)
 
     next->state = TASK_RUNNING;
     current     = next;
+    if (g_smp_ready)
+    {
+        smp_set_current(next);
+    }
 
     /* switch -- saves dying task's state (discarded), restores next task */
     context_switch(dying, next);
@@ -672,6 +685,10 @@ void task_kill(uint32_t target_id)
 
 task_t *task_current(void)
 {
+    if (__atomic_load_n(&g_smp_ready, __ATOMIC_ACQUIRE))
+    {
+        return smp_current();
+    }
     return current;
 }
 

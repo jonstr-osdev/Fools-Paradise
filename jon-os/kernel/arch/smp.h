@@ -40,6 +40,9 @@ typedef struct cpu {
    must be called after acpi_init(), task_init(), apic_init(). */
 void smp_init(void);
 
+/* non-zero once BSP GS-base is configured and smp_current() is valid */
+extern volatile uint8_t g_smp_ready;
+
 /* get the per-CPU struct for the calling CPU (via GS-base) */
 static inline cpu_t *smp_this_cpu(void)
 {

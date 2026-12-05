@@ -1233,6 +1233,9 @@ void *coc_compile(compiler_ctx_t *cc, i64 *out_size, void *misc, i64 *out_type)
                 emit_movq_xmm1_rcx(&cb);
                 emit_ucomisd(&cb);
                 emit_setcc(&cb, CC_NE);
+                /* also check parity (NaN -> unordered -> PF=1, so != is true) */
+                emit8(&cb, 0x0F); emit8(&cb, 0x9A); emit8(&cb, 0xC1); /* setp cl */
+                emit8(&cb, 0x08); emit8(&cb, 0xC8);                   /* or al, cl */
                 emit_movzx_al(&cb);
             }
             else
@@ -1250,9 +1253,9 @@ void *coc_compile(compiler_ctx_t *cc, i64 *out_size, void *misc, i64 *out_type)
                 emit_pop(&cb, 1);         /* rcx = left */
                 emit_movq_xmm0_rax(&cb);  /* xmm0 = right */
                 emit_movq_xmm1_rcx(&cb);  /* xmm1 = left */
-                /* ucomisd xmm1, xmm0: sets CF if left < right */
-                emit8(&cb, 0x66); emit8(&cb, 0x0F); emit8(&cb, 0x2E); emit8(&cb, 0xC8);
-                emit_setcc(&cb, CC_B);
+                /* ucomisd xmm0, xmm1: right > left iff left < right; CC_A is false on NaN */
+                emit_ucomisd(&cb);
+                emit_setcc(&cb, CC_A);
                 emit_movzx_al(&cb);
             }
             else
@@ -1290,8 +1293,9 @@ void *coc_compile(compiler_ctx_t *cc, i64 *out_size, void *misc, i64 *out_type)
                 emit_pop(&cb, 1);
                 emit_movq_xmm0_rax(&cb);
                 emit_movq_xmm1_rcx(&cb);
-                emit8(&cb, 0x66); emit8(&cb, 0x0F); emit8(&cb, 0x2E); emit8(&cb, 0xC8);
-                emit_setcc(&cb, CC_BE);
+                /* ucomisd xmm0, xmm1: right >= left iff left <= right; CC_AE is false on NaN */
+                emit_ucomisd(&cb);
+                emit_setcc(&cb, CC_AE);
                 emit_movzx_al(&cb);
             }
             else

@@ -18,6 +18,24 @@
 
 /* ---- pool-hash state ---- */
 
+static volatile uint8_t _pmm_lock = 0;
+
+static inline uint64_t _pmm_lock_acquire(void)
+{
+    uint64_t flags = cpu_save_cli();
+    while (__atomic_test_and_set(&_pmm_lock, __ATOMIC_ACQUIRE))
+    {
+        __asm__ volatile("pause");
+    }
+    return flags;
+}
+
+static inline void _pmm_lock_release(uint64_t flags)
+{
+    __atomic_clear(&_pmm_lock, __ATOMIC_RELEASE);
+    cpu_restore_flags(flags);
+}
+
 static page_block_t *free_pag_hash[PMM_EXACT_BUCKETS];   /* exact: bucket[k] has blocks with count==k */
 static page_block_t *free_pag_hash2[PMM_ORDER_BUCKETS];  /* order: bucket[o] has blocks with bsr(count)==o */
 static uint64_t      _total_pages;
@@ -58,12 +76,14 @@ void pmm_free_bulk(void *base, uint64_t count)
         return;
     }
 
+    uint64_t _flags = _pmm_lock_acquire();
     page_block_t *blk = (page_block_t *)base;
     blk->base  = (uint64_t)base;
     blk->count = count;
 
     insert_block(blk);
     _free_count += count;
+    _pmm_lock_release(_flags);
 }
 
 
@@ -235,12 +255,15 @@ void *pmm_alloc_pages(uint64_t count)
         return (0);
     }
 
+    uint64_t _flags = _pmm_lock_acquire();
+
     /* try exact bucket */
     if (count < PMM_EXACT_BUCKETS && free_pag_hash[count])
     {
         page_block_t *blk = free_pag_hash[count];
         free_pag_hash[count] = blk->next;
         _free_count -= count;
+        _pmm_lock_release(_flags);
         return (void *)blk->base;
     }
 
@@ -274,6 +297,7 @@ void *pmm_alloc_pages(uint64_t count)
         }
 
         _free_count -= count;
+        _pmm_lock_release(_flags);
         return (void *)blk->base;
     }
 
@@ -301,9 +325,11 @@ void *pmm_alloc_pages(uint64_t count)
         }
 
         _free_count -= count;
+        _pmm_lock_release(_flags);
         return (void *)blk->base;
     }
 
+    _pmm_lock_release(_flags);
     return (0);
 }
 
@@ -312,7 +338,7 @@ void *pmm_alloc_pages(uint64_t count)
 
 uint64_t pmm_free_pages(void)
 {
-    return _free_count;
+    return __atomic_load_n(&_free_count, __ATOMIC_RELAXED);
 }
 
 

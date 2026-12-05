@@ -27,6 +27,22 @@ extern heap_t *task_get_heap(task_t *t);
 #define HDR_SIZE    sizeof(heap_header_t)    /* 16 */
 #define MIN_PAGES   4                        /* minimum pages per morecore() call */
 
+static inline uint64_t _heap_lock(heap_t *h)
+{
+    uint64_t flags = cpu_save_cli();
+    while (__atomic_test_and_set(&h->lock, __ATOMIC_ACQUIRE))
+    {
+        __asm__ volatile("pause");
+    }
+    return flags;
+}
+
+static inline void _heap_unlock(heap_t *h, uint64_t flags)
+{
+    __atomic_clear(&h->lock, __ATOMIC_RELEASE);
+    cpu_restore_flags(flags);
+}
+
 /* ---- kernel boot heap (used before task system is up) ---- */
 static heap_t _kernel_heap;
 
@@ -50,6 +66,8 @@ heap_t *kernel_heap_ptr(void)
 
 
 /* ---- per-heap: request pages from the page allocator ---- */
+
+static void _heap_free_unlocked(heap_t *h, void *ptr);
 
 static heap_header_t *heap_morecore(heap_t *h, uint64_t nunits)
 {
@@ -82,8 +100,8 @@ static heap_header_t *heap_morecore(heap_t *h, uint64_t nunits)
     heap_header_t *hp = (heap_header_t *)mem;
     hp->size = (pages * PAGE_SIZE) / HDR_SIZE;
 
-    /* insert into the free list via heap_free -- coalesces with neighbors */
-    heap_free(h, (void *)(hp + 1));
+    /* insert into the free list via _heap_free_unlocked -- caller holds h->lock */
+    _heap_free_unlocked(h, (void *)(hp + 1));
 
     return h->freep;
 }
@@ -105,11 +123,11 @@ void heap_init(heap_t *h)
 
 void *heap_alloc(heap_t *h, size_t nbytes)
 {
-    uint64_t _flags = cpu_save_cli();
+    uint64_t _flags = _heap_lock(h);
 
     if (nbytes == 0)
     {
-        cpu_restore_flags(_flags);
+        _heap_unlock(h, _flags);
         return (0);
     }
 
@@ -126,7 +144,7 @@ void *heap_alloc(heap_t *h, size_t nbytes)
     {
         heap_header_t *bp = h->heap_hash[nunits];
         h->heap_hash[nunits] = bp->next;
-        cpu_restore_flags(_flags);
+        _heap_unlock(h, _flags);
         return (void *)(bp + 1);
     }
 
@@ -149,7 +167,7 @@ void *heap_alloc(heap_t *h, size_t nbytes)
             }
 
             h->freep = prevp;
-            cpu_restore_flags(_flags);
+            _heap_unlock(h, _flags);
             return (void *)(p + 1);
         }
 
@@ -158,7 +176,7 @@ void *heap_alloc(heap_t *h, size_t nbytes)
             p = heap_morecore(h, nunits);
             if (!p)
             {
-                cpu_restore_flags(_flags);
+                _heap_unlock(h, _flags);
                 return (0);
             }
         }
@@ -168,19 +186,10 @@ void *heap_alloc(heap_t *h, size_t nbytes)
 
 /* ---- per-heap free ---- */
 
-void heap_free(heap_t *h, void *ptr)
+static void _heap_free_unlocked(heap_t *h, void *ptr)
 {
-    uint64_t _flags = cpu_save_cli();
-
-    if (!ptr)
+    if (!ptr || !h->freep)
     {
-        cpu_restore_flags(_flags);
-        return;
-    }
-
-    if (!h->freep)
-    {
-        cpu_restore_flags(_flags);
         return;
     }
 
@@ -189,14 +198,15 @@ void heap_free(heap_t *h, void *ptr)
     /* heap_hash fast path -- O(1) for small blocks */
     if (bp->size > 0 && bp->size < HEAP_HASH_SLOTS)
     {
-        if (h->heap_hash[bp->size] == bp)
+        for (heap_header_t *cur = h->heap_hash[bp->size]; cur; cur = cur->next)
         {
-            cpu_restore_flags(_flags);
-            return;
+            if (cur == bp)
+            {
+                return;
+            }
         }
         bp->next = h->heap_hash[bp->size];
         h->heap_hash[bp->size] = bp;
-        cpu_restore_flags(_flags);
         return;
     }
 
@@ -206,7 +216,6 @@ void heap_free(heap_t *h, void *ptr)
     {
         if (bp >= p && bp < p + p->size)
         {
-            cpu_restore_flags(_flags);
             return;
         }
         if (p >= p->next && (bp > p || bp < p->next))
@@ -217,7 +226,6 @@ void heap_free(heap_t *h, void *ptr)
 
     if (bp == p || bp == p->next || (bp >= p && bp < p + p->size))
     {
-        cpu_restore_flags(_flags);
         return;
     }
 
@@ -244,7 +252,13 @@ void heap_free(heap_t *h, void *ptr)
     }
 
     h->freep = p;
-    cpu_restore_flags(_flags);
+}
+
+void heap_free(heap_t *h, void *ptr)
+{
+    uint64_t _flags = _heap_lock(h);
+    _heap_free_unlocked(h, ptr);
+    _heap_unlock(h, _flags);
 }
 
 
@@ -309,6 +323,7 @@ void *heap_realloc(heap_t *h, void *ptr, size_t size)
 
 void heap_destroy(heap_t *h)
 {
+    uint64_t _flags = _heap_lock(h);
     for (int i = 0; i < h->region_count; i++)
     {
         pmm_free_bulk(h->regions[i].addr, h->regions[i].pages);
@@ -317,6 +332,7 @@ void heap_destroy(heap_t *h)
     h->freep        = (0);
     h->region_count = 0;
     memset(h->heap_hash, 0, sizeof(h->heap_hash));
+    _heap_unlock(h, _flags);
 }
 
 

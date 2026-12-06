@@ -1,3 +1,6 @@
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/d5ed5d20-f9f6-474b-9f9e-9bfa59f3e1ba" />
+
+
 # OpSysSandbox (`jon-os`)
 
 **jon-os** is a bare-metal `x86_64` operating system (BIOS boot, Ring 0, identity-mapped, cooperative multitasking) written in freestanding C (Clang) and NASM assembly, with a custom FPFS filesystem (`jon-os/rootfs/`).

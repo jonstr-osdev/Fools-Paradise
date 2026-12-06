@@ -296,6 +296,7 @@ typedef enum {
 #define HTT_INTERNAL_TYPE 0x0020
 #define HTT_FUN           0x0040
 #define HTT_KEYWORD       0x0200
+#define HTT_CONST_VAL     0x0400
 
 /* ==== IC flags ==== */
 

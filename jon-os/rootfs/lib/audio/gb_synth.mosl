@@ -165,6 +165,10 @@ void synth_reset(gb_synth_t *s)
 gb_synth_t *synth_new(u32 sample_rate)
 {
     gb_synth_t *s = (gb_synth_t *)malloc(sizeof(gb_synth_t));
+    if (!s)
+    {
+        return (gb_synth_t *)0;
+    }
     synth_reset(s);
 
     if (sample_rate > 0 && sample_rate != 44100)
@@ -422,26 +426,62 @@ void synth_emit_sample(gb_synth_t *s)
     u8 nr51 = s->regs[21];
     u8 nr50 = s->regs[20];
 
-    for (i32 i = 0; i < 4; i++)
+    // Channel 0: Square 0 (DAC-off channels are physically disconnected)
+    if (s->ch[0].dac_enabled)
     {
-        // DAC-off channels are physically disconnected from the mixer.
-        // They contribute 0, not the -15 DC offset of a silent DAC.
-        if (!s->ch[i].dac_enabled)
+        i32 sample0 = 0;
+        if (s->ch[0].enabled)
         {
-            continue;
+            u8 duty_bit0 = _synth_duty[(i32)s->ch[0].duty * 8 + (i32)s->ch[0].duty_pos];
+            sample0 = duty_bit0 ? (i32)s->ch[0].volume : 0;
         }
+        i32 signed0 = sample0 * 2 - 15;
+        if (nr51 & 0x10) { left = left + signed0; }
+        if (nr51 & 0x01) { right = right + signed0; }
+    }
 
-        i32 sample = (i32)synth_get_ch_output(s, i);
-        i32 signed_sample = sample * 2 - 15;
+    // Channel 1: Square 1
+    if (s->ch[1].dac_enabled)
+    {
+        i32 sample1 = 0;
+        if (s->ch[1].enabled)
+        {
+            u8 duty_bit1 = _synth_duty[(i32)s->ch[1].duty * 8 + (i32)s->ch[1].duty_pos];
+            sample1 = duty_bit1 ? (i32)s->ch[1].volume : 0;
+        }
+        i32 signed1 = sample1 * 2 - 15;
+        if (nr51 & 0x20) { left = left + signed1; }
+        if (nr51 & 0x02) { right = right + signed1; }
+    }
 
-        if (nr51 & ((u8)1 << (i + 4)))
+    // Channel 2: Wave
+    if (s->ch[2].dac_enabled)
+    {
+        i32 sample2 = 0;
+        if (s->ch[2].enabled)
         {
-            left = left + signed_sample;
+            u8 wpos = s->ch[2].wave_pos;
+            u8 byte_idx = wpos >> 1;
+            u8 wsample = (wpos & 1) ? (s->wave_ram[byte_idx] & 0x0F) : (s->wave_ram[byte_idx] >> 4);
+            u8 shift_code = (s->regs[12] >> 5) & 0x03;
+            sample2 = (i32)(wsample >> _synth_wshift[shift_code]);
         }
-        if (nr51 & ((u8)1 << i))
+        i32 signed2 = sample2 * 2 - 15;
+        if (nr51 & 0x40) { left = left + signed2; }
+        if (nr51 & 0x04) { right = right + signed2; }
+    }
+
+    // Channel 3: Noise
+    if (s->ch[3].dac_enabled)
+    {
+        i32 sample3 = 0;
+        if (s->ch[3].enabled)
         {
-            right = right + signed_sample;
+            sample3 = (s->ch[3].lfsr & 1) ? 0 : (i32)s->ch[3].volume;
         }
+        i32 signed3 = sample3 * 2 - 15;
+        if (nr51 & 0x80) { left = left + signed3; }
+        if (nr51 & 0x08) { right = right + signed3; }
     }
 
     i32 left_vol = (i32)((nr50 >> 4) & 0x07) + 1;
@@ -573,7 +613,89 @@ void synth_tick(gb_synth_t *s, u32 cycles)
         if (s->sample_counter >= s->sample_period_fp)
         {
             s->sample_counter = s->sample_counter - s->sample_period_fp;
-            synth_emit_sample(s);
+            u32 avail = s->ring_wr - s->ring_rd;
+            if (avail < SYNTH_RING_SIZE)
+            {
+                i32 left = 0;
+                i32 right = 0;
+                u8 nr51 = s->regs[21];
+                u8 nr50 = s->regs[20];
+
+                if (s->ch[0].dac_enabled)
+                {
+                    i32 sample0 = 0;
+                    if (s->ch[0].enabled)
+                    {
+                        u8 duty_bit0 = _synth_duty[(i32)s->ch[0].duty * 8 + (i32)s->ch[0].duty_pos];
+                        sample0 = duty_bit0 ? (i32)s->ch[0].volume : 0;
+                    }
+                    i32 signed0 = sample0 * 2 - 15;
+                    if (nr51 & 0x10) { left = left + signed0; }
+                    if (nr51 & 0x01) { right = right + signed0; }
+                }
+
+                if (s->ch[1].dac_enabled)
+                {
+                    i32 sample1 = 0;
+                    if (s->ch[1].enabled)
+                    {
+                        u8 duty_bit1 = _synth_duty[(i32)s->ch[1].duty * 8 + (i32)s->ch[1].duty_pos];
+                        sample1 = duty_bit1 ? (i32)s->ch[1].volume : 0;
+                    }
+                    i32 signed1 = sample1 * 2 - 15;
+                    if (nr51 & 0x20) { left = left + signed1; }
+                    if (nr51 & 0x02) { right = right + signed1; }
+                }
+
+                if (s->ch[2].dac_enabled)
+                {
+                    i32 sample2 = 0;
+                    if (s->ch[2].enabled)
+                    {
+                        u8 wpos = s->ch[2].wave_pos;
+                        u8 byte_idx = wpos >> 1;
+                        u8 wsample = (wpos & 1) ? (s->wave_ram[byte_idx] & 0x0F) : (s->wave_ram[byte_idx] >> 4);
+                        u8 shift_code = (s->regs[12] >> 5) & 0x03;
+                        sample2 = (i32)(wsample >> _synth_wshift[shift_code]);
+                    }
+                    i32 signed2 = sample2 * 2 - 15;
+                    if (nr51 & 0x40) { left = left + signed2; }
+                    if (nr51 & 0x04) { right = right + signed2; }
+                }
+
+                if (s->ch[3].dac_enabled)
+                {
+                    i32 sample3 = 0;
+                    if (s->ch[3].enabled)
+                    {
+                        sample3 = (s->ch[3].lfsr & 1) ? 0 : (i32)s->ch[3].volume;
+                    }
+                    i32 signed3 = sample3 * 2 - 15;
+                    if (nr51 & 0x80) { left = left + signed3; }
+                    if (nr51 & 0x08) { right = right + signed3; }
+                }
+
+                i32 left_vol = (i32)((nr50 >> 4) & 0x07) + 1;
+                i32 right_vol = (i32)(nr50 & 0x07) + 1;
+
+                left = left * left_vol * SYNTH_OUTPUT_SCALE;
+                right = right * right_vol * SYNTH_OUTPUT_SCALE;
+
+                s->hp_cap_l = s->hp_cap_l + ((left - s->hp_cap_l) >> 8);
+                s->hp_cap_r = s->hp_cap_r + ((right - s->hp_cap_r) >> 8);
+                left = left - s->hp_cap_l;
+                right = right - s->hp_cap_r;
+
+                if (left > 32767) { left = 32767; }
+                if (left < -32768) { left = -32768; }
+                if (right > 32767) { right = 32767; }
+                if (right < -32768) { right = -32768; }
+
+                u32 idx = (s->ring_wr & SYNTH_RING_MASK) * 2;
+                s->ring[idx] = (i16)left;
+                s->ring[idx + 1] = (i16)right;
+                s->ring_wr++;
+            }
         }
 
         remaining = remaining - chunk;

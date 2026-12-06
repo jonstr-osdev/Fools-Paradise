@@ -175,10 +175,10 @@ static u32 hda_codec_verb(u8 codec_addr, u16 nid, u32 verb)
     u32 cmd = ((u32)codec_addr << 28) | ((u32)nid << 20) | (verb & 0xFFFFF);
 
     /* wait for any previous IC to finish */
-    unsigned long deadline = pit_get_ticks() + pit_get_hz() / 10; /* 100ms */
+    u64 deadline = pit_timestamp_us() + 100000ULL; /* 100ms */
     while (hda_read16(HDA_REG_ICS) & HDA_ICS_ICB)
     {
-        if (pit_get_ticks() >= deadline)
+        if (pit_timestamp_us() >= deadline)
         {
             dbg_printf("HDA: IC busy timeout\r\n");
             return 0;
@@ -191,10 +191,10 @@ static u32 hda_codec_verb(u8 codec_addr, u16 nid, u32 verb)
     hda_write16(HDA_REG_ICS, HDA_ICS_ICB);
 
     /* poll for completion -- ICB clears when command finishes */
-    deadline = pit_get_ticks() + pit_get_hz() / 10;
+    deadline = pit_timestamp_us() + 100000ULL;
     while (hda_read16(HDA_REG_ICS) & HDA_ICS_ICB)
     {
-        if (pit_get_ticks() >= deadline)
+        if (pit_timestamp_us() >= deadline)
         {
             dbg_printf("HDA: verb timeout (cmd=0x%x)\r\n", cmd);
             return 0;
@@ -636,10 +636,10 @@ void hda_init(void)
 
     hda_write32(HDA_REG_GCTL, hda_read32(HDA_REG_GCTL) | HDA_GCTL_CRST);
 
-    unsigned long deadline = pit_get_ticks() + pit_get_hz(); /* 1 second */
+    u64 deadline = pit_timestamp_us() + 1000000ULL; /* 1 second */
     while (!(hda_read32(HDA_REG_GCTL) & HDA_GCTL_CRST))
     {
-        if (pit_get_ticks() >= deadline)
+        if (pit_timestamp_us() >= deadline)
         {
             dbg_printf("HDA: reset timeout\r\n");
             return;
@@ -777,11 +777,23 @@ i32 hda_stream_open(u32 sample_rate, u16 bits, u16 channels, u32 buf_frames)
     u32 total_size = half_size * 2;
     u32 pages = (total_size + 4095) / 4096;
 
-    u8 *buf = (u8 *)hda_dma_alloc(pages);
-    if (!buf)
+    u8 *buf = hda.stream_dma_buf;
+    if (!buf || hda.stream_dma_pages < pages)
     {
-        dbg_printf("HDA STREAM: buffer alloc failed (%d pages)\r\n", pages);
-        return -3;
+        if (buf && hda.stream_dma_pages > 0)
+        {
+            pmm_free_bulk(buf, hda.stream_dma_pages);
+            hda.stream_dma_buf = (0);
+            hda.stream_dma_pages = 0;
+        }
+        buf = (u8 *)hda_dma_alloc(pages);
+        if (!buf)
+        {
+            dbg_printf("HDA STREAM: buffer alloc failed (%d pages)\r\n", pages);
+            return -3;
+        }
+        hda.stream_dma_buf = buf;
+        hda.stream_dma_pages = pages;
     }
 
     memset(buf, 0, total_size);
@@ -792,6 +804,9 @@ i32 hda_stream_open(u32 sample_rate, u16 bits, u16 channels, u32 buf_frames)
     hda.stream_frame_size = frame_size;
     hda.stream_wr_pos = half_size;      /* start writing at buffer midpoint -- DMA starts at 0 */
     hda.stream_irq_count = 0;
+    hda.stream_rate = sample_rate;
+    hda.stream_last_queued = half_size;
+    hda.stream_last_us = pit_timestamp_us();
 
     u8 idx = hda.out_stream_idx;
     u8 stream_id = 1;
@@ -869,10 +884,36 @@ i32 hda_stream_open(u32 sample_rate, u16 bits, u16 channels, u32 buf_frames)
     ctl = HDA_SDCTL_RUN | HDA_SDCTL_IOCE |
           ((u32)stream_id << HDA_SDCTL_STRM_SHIFT);
     hda_sd_write32(idx, HDA_SD_CTL, ctl);
+    hda.stream_last_us = pit_timestamp_us();
 
     dbg_printf("HDA STREAM: opened %dHz %dbit %dch, half=%d bytes, fmt=0x%x\r\n",
                sample_rate, bits, channels, half_size, hda_fmt);
     return 0;
+}
+
+static void _hda_sync_underrun(u32 *out_lpib)
+{
+    u32 buf_size = hda.stream_buf_size;
+    u32 lpib = hda_sd_read32(hda.out_stream_idx, HDA_SD_LPIB) % buf_size;
+    u64 now_us = pit_timestamp_us();
+
+    if (now_us > hda.stream_last_us && hda.stream_rate > 0)
+    {
+        u64 dt_us = now_us - hda.stream_last_us;
+        u64 consumed = (dt_us * (u64)hda.stream_rate / 1000000ULL) * (u64)hda.stream_frame_size;
+        if (consumed > (u64)hda.stream_last_queued + (u64)(hda.stream_frame_size * 128))
+        {
+            /* DMA overtook wr_pos during a long host/WM stall -- silence & re-center */
+            memset(hda.stream_buf, 0, buf_size);
+            lpib = hda_sd_read32(hda.out_stream_idx, HDA_SD_LPIB) % buf_size;
+            hda.stream_wr_pos = (lpib + hda.stream_half_size) % buf_size;
+        }
+    }
+
+    u32 wr = hda.stream_wr_pos;
+    hda.stream_last_queued = (wr >= lpib) ? (wr - lpib) : (buf_size - lpib + wr);
+    hda.stream_last_us = now_us;
+    *out_lpib = lpib;
 }
 
 i32 hda_stream_write(u8 *data, u32 size)
@@ -894,7 +935,8 @@ i32 hda_stream_write(u8 *data, u32 size)
      */
 
     u32 buf_size = hda.stream_buf_size;
-    u32 lpib = hda_sd_read32(hda.out_stream_idx, HDA_SD_LPIB);
+    u32 lpib = 0;
+    _hda_sync_underrun(&lpib);
     u32 wr = hda.stream_wr_pos;
 
     /* available bytes we can safely write without overrunning DMA */
@@ -944,8 +986,21 @@ i32 hda_stream_write(u8 *data, u32 size)
     }
 
     hda.stream_wr_pos = (wr + to_write) % buf_size;
+    hda.stream_last_queued += to_write;
 
     return (i32)to_write;
+}
+
+i32 hda_stream_queued_frames(void)
+{
+    if (!hda.streaming || hda.stream_frame_size == 0 || hda.stream_buf_size == 0)
+    {
+        return -1;
+    }
+
+    u32 lpib = 0;
+    _hda_sync_underrun(&lpib);
+    return (i32)(hda.stream_last_queued / hda.stream_frame_size);
 }
 
 void hda_stream_stop(void)

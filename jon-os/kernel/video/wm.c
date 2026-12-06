@@ -1379,6 +1379,14 @@ void wm_entry(void)
         {
         case EV_MOUSE_MOVE:
         {
+            if (_wm.drag.active || _wm.resize.active)
+            {
+                while (event_peek(&task_current()->events).type == EV_MOUSE_MOVE)
+                {
+                    ev = event_poll(&task_current()->events);
+                }
+            }
+
             int32_t mx = ev.mouse_move.x;
             int32_t my = ev.mouse_move.y;
             _wm.mouse_x = mx;
@@ -1452,7 +1460,16 @@ void wm_entry(void)
                     ny = 0;
                 }
 
-                wm_move(rwin, (uint16_t)nx, (uint16_t)ny);
+                if ((uint16_t)nx != rwin->x || (uint16_t)ny != rwin->y)
+                {
+                    rwin->x = (uint16_t)nx;
+                    rwin->y = (uint16_t)ny;
+                    if (_window_is_normal(rwin) || _window_is_minimized(rwin))
+                    {
+                        rwin->normal_x = (uint16_t)nx;
+                        rwin->normal_y = (uint16_t)ny;
+                    }
+                }
                 /* nh is frame height from drag; wm_resize expects client height */
                 wm_resize(rwin, (uint16_t)nw,
                           (uint16_t)(nh > TITLE_BAR_H ? nh - TITLE_BAR_H : 1));
@@ -1745,15 +1762,66 @@ void wm_entry(void)
             }
             else if (code == MSG_WM_DESTROY_WINDOW)
             {
-                uint32_t win_id = (uint32_t)ev.msg.arg1;
+                uint32_t win_id    = (uint32_t)ev.msg.arg1;
+                uint32_t reply_tid = (uint32_t)ev.msg.arg2;
                 window_t *win = wm_find(win_id);
                 wm_destroy(win);
+                if (reply_tid)
+                {
+                    task_t *req = task_find(reply_tid);
+                    if (req)
+                    {
+                        msg_post(req, MSG_WM_WINDOW_ACK, (int64_t)win_id, 0);
+                    }
+                }
             }
             else if (code == MSG_WM_FOCUS_WINDOW)
             {
-                uint32_t win_id = (uint32_t)ev.msg.arg1;
+                uint32_t win_id    = (uint32_t)ev.msg.arg1;
+                uint32_t reply_tid = (uint32_t)ev.msg.arg2;
                 window_t *win = wm_find(win_id);
                 wm_focus(win);
+                if (reply_tid)
+                {
+                    task_t *req = task_find(reply_tid);
+                    if (req)
+                    {
+                        msg_post(req, MSG_WM_WINDOW_ACK, (int64_t)win_id, 0);
+                    }
+                }
+            }
+            else if (code == MSG_WM_MOVE_WINDOW)
+            {
+                uint32_t win_id    = (uint32_t)((uint64_t)ev.msg.arg1 & 0xFFFFFFFFULL);
+                uint32_t reply_tid = (uint32_t)((uint64_t)ev.msg.arg1 >> 32);
+                uint16_t nx        = (uint16_t)((uint64_t)ev.msg.arg2 >> 16);
+                uint16_t ny        = (uint16_t)((uint64_t)ev.msg.arg2 & 0xFFFF);
+                window_t *win = wm_find(win_id);
+                wm_move(win, nx, ny);
+                if (reply_tid)
+                {
+                    task_t *req = task_find(reply_tid);
+                    if (req)
+                    {
+                        msg_post(req, MSG_WM_WINDOW_ACK, (int64_t)win_id, 0);
+                    }
+                }
+            }
+            else if (code == MSG_WM_SET_TOPMOST)
+            {
+                uint32_t win_id    = (uint32_t)((uint64_t)ev.msg.arg1 & 0xFFFFFFFFULL);
+                uint32_t reply_tid = (uint32_t)((uint64_t)ev.msg.arg1 >> 32);
+                int      enabled   = (int)ev.msg.arg2;
+                window_t *win = wm_find(win_id);
+                wm_set_always_on_top(win, enabled);
+                if (reply_tid)
+                {
+                    task_t *req = task_find(reply_tid);
+                    if (req)
+                    {
+                        msg_post(req, MSG_WM_WINDOW_ACK, (int64_t)win_id, 0);
+                    }
+                }
             }
             else if (code == MSG_WM_RESIZE_WINDOW)
             {

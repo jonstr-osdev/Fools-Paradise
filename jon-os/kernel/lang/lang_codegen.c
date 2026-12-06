@@ -412,17 +412,14 @@ static i32 emit_jmp(codebuf_t *cb)
     return patch;
 }
 
-/* inline break-check -- poll g_jit_poll, INT3 if set */
+/* inline break-check -- poll g_jit_poll via scratch r11 (no stack push/pop) */
 static void emit_break_check(codebuf_t *cb)
 {
-    emit_push(cb, 0);                           /* push rax         */
-    emit_mov_imm64(cb, 0, (u64)(uintptr_t)&g_jit_poll);
-                                                /* movabs rax, &flag */
-    emit8(cb, 0x8B); emit8(cb, 0x00);           /* mov eax, [rax]   */
-    emit8(cb, 0x85); emit8(cb, 0xC0);           /* test eax, eax    */
-    emit8(cb, 0x74); emit8(cb, 0x01);           /* jz +1            */
-    emit8(cb, 0xCC);                            /* int3             */
-    emit_pop(cb, 0);                            /* pop rax          */
+    emit_mov_imm64(cb, 11, (u64)(uintptr_t)&g_jit_poll); /* movabs r11, &flag */
+    emit8(cb, 0x45); emit8(cb, 0x8B); emit8(cb, 0x1B);   /* mov r11d, [r11]   */
+    emit8(cb, 0x45); emit8(cb, 0x85); emit8(cb, 0xDB);   /* test r11d, r11d   */
+    emit8(cb, 0x74); emit8(cb, 0x01);                    /* jz +1             */
+    emit8(cb, 0xCC);                                     /* int3              */
 }
 
 static bool _is_back_jump(ic_node_t *node)
@@ -885,6 +882,182 @@ static void _record_stmt(stmt_map_t *sm, u64 code_offset, u32 source_line, u32 f
     sm->count++;
 }
 
+/* Emit: op rax, sign-extended imm8/imm32 (modrm_ext: 0=ADD,1=OR,4=AND,5=SUB,6=XOR,7=CMP) */
+static void emit_alu_rax_imm(codebuf_t *cb, u8 modrm_ext, i64 imm)
+{
+    emit8(cb, 0x48);
+    if (imm >= -128 && imm <= 127)
+    {
+        emit8(cb, 0x83);
+        emit8(cb, (u8)(0xC0 | (modrm_ext << 3)));
+        emit8(cb, (u8)(i8)imm);
+    }
+    else
+    {
+        emit8(cb, 0x81);
+        emit8(cb, (u8)(0xC0 | (modrm_ext << 3)));
+        emit32(cb, (u32)(i32)imm);
+    }
+}
+
+static int _dup_imm_modrm(u16 ic_code)
+{
+    switch (ic_code)
+    {
+        case IC_ADD: return 0;
+        case IC_OR:  return 1;
+        case IC_AND: return 4;
+        case IC_SUB: return 5;
+        case IC_XOR: return 6;
+        case IC_EQ:
+        case IC_NE:
+        case IC_LT:
+        case IC_GT:
+        case IC_LE:
+        case IC_GE:  return 7;
+        default:     return -1;
+    }
+}
+
+static u8 _dup_cmp_cc(ic_node_t *op)
+{
+    bool uns = op->ic_class && type_is_unsigned(op->ic_class);
+    switch (op->ic_code)
+    {
+        case IC_EQ: return CC_E;
+        case IC_NE: return CC_NE;
+        case IC_LT: return uns ? CC_B  : CC_L;
+        case IC_GT: return uns ? CC_A  : CC_G;
+        case IC_LE: return uns ? CC_BE : CC_LE;
+        case IC_GE: return uns ? CC_AE : CC_GE;
+        default:    return 0;
+    }
+}
+
+/* Try to fuse IC_DUP + (IC_IMM_I64 | IC_LOAD_LOCAL) + integer binop/cmp
+   directly into RAX without pushing/popping the stack.
+   Returns the consumed op node on success, or NULL to fall back. */
+static ic_node_t *try_emit_dup_fusion(codebuf_t *cb, ic_node_t *dup_node,
+                                      ic_node_t *ic_head, bool debug_mode)
+{
+    ic_node_t *rhs = dup_node->next;
+    if (!rhs || rhs == ic_head)
+    {
+        return (0);
+    }
+    ic_node_t *op = rhs->next;
+    if (!op || op == ic_head)
+    {
+        return (0);
+    }
+
+    if (debug_mode && (rhs->ic_line != dup_node->ic_line || op->ic_line != dup_node->ic_line))
+    {
+        return (0);
+    }
+    if (op->ic_class && op->ic_class->raw_type == RT_F64)
+    {
+        return (0);
+    }
+
+    if (rhs->ic_code == IC_IMM_I64)
+    {
+        i64 imm = rhs->ic_data;
+        if (op->ic_code == IC_SHL || op->ic_code == IC_SHR)
+        {
+            if (imm < 0 || imm >= 64)
+            {
+                return (0);
+            }
+            emit8(cb, 0x48);
+            emit8(cb, 0xC1);
+            if (op->ic_code == IC_SHL)
+            {
+                emit8(cb, 0xE0);
+            }
+            else if (op->ic_class && type_is_unsigned(op->ic_class))
+            {
+                emit8(cb, 0xE8);
+            }
+            else
+            {
+                emit8(cb, 0xF8);
+            }
+            emit8(cb, (u8)imm);
+            return op;
+        }
+
+        if (imm < -0x80000000LL || imm > 0x7FFFFFFFLL)
+        {
+            return (0);
+        }
+
+        int ext = _dup_imm_modrm(op->ic_code);
+        if (ext < 0)
+        {
+            return (0);
+        }
+
+        emit_alu_rax_imm(cb, (u8)ext, imm);
+        if (ext == 7)
+        {
+            emit_setcc(cb, _dup_cmp_cc(op));
+            emit_movzx_al(cb);
+        }
+        return op;
+    }
+
+    if (rhs->ic_code == IC_LOAD_LOCAL)
+    {
+        if (rhs->ic_class && (rhs->ic_class->raw_type == RT_F64 ||
+            (rhs->ic_class->member_lst && rhs->ic_class->ptr_stars_cnt == 0)))
+        {
+            return (0);
+        }
+
+        switch (op->ic_code)
+        {
+            case IC_ADD:
+            case IC_SUB:
+            case IC_MUL:
+            case IC_AND:
+            case IC_OR:
+            case IC_XOR:
+            case IC_EQ:
+            case IC_NE:
+            case IC_LT:
+            case IC_GT:
+            case IC_LE:
+            case IC_GE:
+                break;
+            default:
+                return (0);
+        }
+
+        emit_load_rbp_sz(cb, 1, (i32)rhs->ic_data,
+                         local_access_size(rhs->ic_class),
+                         local_access_is_signed(rhs->ic_class));
+
+        switch (op->ic_code)
+        {
+            case IC_ADD: emit_alu_rr(cb, 0x01, 0, 1); break;
+            case IC_SUB: emit_alu_rr(cb, 0x29, 0, 1); break;
+            case IC_MUL: emit_imul_rr(cb, 0, 1);      break;
+            case IC_AND: emit_alu_rr(cb, 0x21, 0, 1); break;
+            case IC_OR:  emit_alu_rr(cb, 0x09, 0, 1); break;
+            case IC_XOR: emit_alu_rr(cb, 0x31, 0, 1); break;
+            default:
+                emit_cmp_rr(cb, 0, 1);
+                emit_setcc(cb, _dup_cmp_cc(op));
+                emit_movzx_al(cb);
+                break;
+        }
+        return op;
+    }
+
+    return (0);
+}
+
 /* ==================================================================== */
 /* coc_compile -- walk IC list, emit x86_64, return executable pointer   */
 /* ==================================================================== */
@@ -1043,8 +1216,17 @@ void *coc_compile(compiler_ctx_t *cc, i64 *out_size, void *misc, i64 *out_type)
             }
             else
             {
-                emit_store_rbp_sz(&cb, 0, (i32)node->ic_data,
-                                  local_access_size(node->ic_class));
+                i64 sz = local_access_size(node->ic_class);
+                emit_store_rbp_sz(&cb, 0, (i32)node->ic_data, sz);
+                ic_node_t *nx = node->next;
+                if (sz == 8 && nx && nx != &cc->ic_head &&
+                    nx->ic_code == IC_LOAD_LOCAL &&
+                    nx->ic_data == node->ic_data &&
+                    local_access_size(nx->ic_class) == 8 &&
+                    (!debug_mode || nx->ic_line == node->ic_line))
+                {
+                    node = nx;
+                }
             }
             break;
 
@@ -1071,7 +1253,6 @@ void *coc_compile(compiler_ctx_t *cc, i64 *out_size, void *misc, i64 *out_type)
         case IC_SUB:
             if (node->ic_class && node->ic_class->raw_type == RT_F64)
             {
-                emit_movq_xmm1_rcx(&cb);                /* save right to xmm1 scratch */
                 emit_mov_rr(&cb, 1, 0);                  /* rcx = right (bitcast) */
                 emit_movq_xmm1_rcx(&cb);
                 emit_pop(&cb, 0);                         /* rax = left (bitcast) */
@@ -1333,8 +1514,18 @@ void *coc_compile(compiler_ctx_t *cc, i64 *out_size, void *misc, i64 *out_type)
             break;
 
         case IC_DUP:
-            emit_push(&cb, 0);
+        {
+            ic_node_t *fused_last = try_emit_dup_fusion(&cb, node, &cc->ic_head, debug_mode);
+            if (fused_last)
+            {
+                node = fused_last;
+            }
+            else
+            {
+                emit_push(&cb, 0);
+            }
             break;
+        }
 
         case IC_POP:
             emit_pop(&cb, 0);
@@ -1813,9 +2004,10 @@ void *coc_compile(compiler_ctx_t *cc, i64 *out_size, void *misc, i64 *out_type)
             {
                 csz = 8;
             }
+            bool is_uns = node->ic_class && type_is_unsigned(node->ic_class);
             emit_mov_rr(&cb, 2, 0);                /* rdx = rhs */
             emit_pop(&cb, 1);                       /* rcx = addr */
-            emit_load_mem_sz(&cb, 0, 1, csz, false); /* rax = *addr (old value) */
+            emit_load_mem_sz(&cb, 0, 1, csz, !is_uns); /* rax = *addr (old value) */
             if (node->ic_class && node->ic_class->raw_type == RT_F64 &&
                 (node->ic_code == IC_ADD_EQU || node->ic_code == IC_SUB_EQU ||
                  node->ic_code == IC_MUL_EQU || node->ic_code == IC_DIV_EQU))
@@ -1903,20 +2095,45 @@ void *coc_compile(compiler_ctx_t *cc, i64 *out_size, void *misc, i64 *out_type)
             }
             if (csz == 1)
             {
-                emit8(&cb, rex(true, false, false, false));
-                emit8(&cb, 0x81); emit8(&cb, 0xE0);
-                emit32(&cb, 0xFF);
+                if (is_uns)
+                {
+                    emit8(&cb, rex(true, false, false, false));
+                    emit8(&cb, 0x81); emit8(&cb, 0xE0);
+                    emit32(&cb, 0xFF);
+                }
+                else
+                {
+                    emit8(&cb, rex(true, false, false, false));
+                    emit8(&cb, 0x0F); emit8(&cb, 0xBE); emit8(&cb, 0xC0);
+                }
             }
             else if (csz == 2)
             {
-                emit8(&cb, rex(true, false, false, false));
-                emit8(&cb, 0x81); emit8(&cb, 0xE0);
-                emit32(&cb, 0xFFFF);
+                if (is_uns)
+                {
+                    emit8(&cb, rex(true, false, false, false));
+                    emit8(&cb, 0x81); emit8(&cb, 0xE0);
+                    emit32(&cb, 0xFFFF);
+                }
+                else
+                {
+                    emit8(&cb, rex(true, false, false, false));
+                    emit8(&cb, 0x0F); emit8(&cb, 0xBF); emit8(&cb, 0xC0);
+                }
             }
             else if (csz == 4)
             {
-                /* Zero-extend 32-bit result: mov eax, eax */
-                emit8(&cb, 0x89); emit8(&cb, 0xC0);
+                if (is_uns)
+                {
+                    /* Zero-extend 32-bit result: mov eax, eax */
+                    emit8(&cb, 0x89); emit8(&cb, 0xC0);
+                }
+                else
+                {
+                    /* Sign-extend 32-bit result: movsxd rax, eax */
+                    emit8(&cb, rex(true, false, false, false));
+                    emit8(&cb, 0x63); emit8(&cb, 0xC0);
+                }
             }
             emit_store_mem_sz(&cb, 1, 0, csz);   /* *addr = new rax */
             break;

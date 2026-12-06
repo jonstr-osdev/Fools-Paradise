@@ -196,6 +196,11 @@ static bool _is_arith_token(tok_kind_t tok)
            tok == TOK_SLASH || tok == TOK_PERCENT;
 }
 
+static bool _is_bit_token(tok_kind_t tok)
+{
+    return tok == TOK_AMP || tok == TOK_PIPE || tok == TOK_CARET;
+}
+
 static bool _is_numeric_class(hash_class_t *cls)
 {
     return type_is_integer(cls) || type_is_float(cls);
@@ -423,9 +428,9 @@ void prs_expression(compiler_ctx_t *cc, i64 min_prec)
         prs_expression(cc, (i64)(prec + 1));
         rhs_class = cc->last_expr_class;
         op_class = lhs_class;
-        result_class = rhs_class;
+        result_class = (op == TOK_SHL || op == TOK_SHR) ? lhs_class : rhs_class;
 
-        if ((_is_arith_token(op) || _is_cmp_token(op) || _is_eq_token(op)) &&
+        if ((_is_arith_token(op) || _is_bit_token(op) || _is_cmp_token(op) || _is_eq_token(op)) &&
             _is_numeric_class(lhs_class) && _is_numeric_class(rhs_class))
         {
             hash_class_t *common = type_common(lhs_class, rhs_class);
@@ -1566,6 +1571,10 @@ static void _prs_primary_and_prefix(compiler_ctx_t *cc)
                 {
                     cc->cur_deref_size = gv->var_class ? gv->var_class->size : 8;
                 }
+            }
+            else if ((he->type & HTT_CONST_VAL) && gv->data_addr)
+            {
+                ic_add(cc, IC_IMM_I64, *((i64 *)gv->data_addr), gv->var_class);
             }
             else
             {

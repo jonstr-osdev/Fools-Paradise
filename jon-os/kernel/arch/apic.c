@@ -47,7 +47,7 @@
 #define APIC_SIVR_ENABLE        (1 << 8)
 
 /* Calibration */
-#define APIC_CALIBRATION_MS     10
+#define APIC_CALIBRATION_MS     25
 
 /* Divide configuration: divide by 16 */
 #define DIV_16              0x03
@@ -116,11 +116,6 @@ static void apic_timer_handler(registers_t *r)
         g_jit_resched = 1;
         g_jit_poll = 1;
     }
-
-    if (apic_tick_count % APIC_PREEMPT_TICKS == 0)
-    {
-        task_yield();
-    }
 }
 
 
@@ -155,54 +150,56 @@ void apic_init(void)
        This avoids depending on PIT IRQ 0 delivery, which fails under WHPX
        because the hypervisor's LAPIC suppresses 8259A PIC interrupts. */
 
-    /* Set divide = 16, mask the LVT, start a free-running countdown */
+    /* Set divide = 16, mask LVT, calibrate with IF=0 and PIT reload 65536 (Mode 2)
+       against 1.19318 MHz oscillator ticks -- zero dependence on PIC IRQ0 (WHPX-safe). */
     apic_write(APIC_TIMER_DIV, DIV_16);
     apic_write(APIC_LVT_TIMER, LVT_MASKED | APIC_TIMER_VECTOR);
+
+    uint64_t cal_flags = cpu_save_cli();
+    pit_set_calibration_mode();
+
+    uint32_t target_pit_ticks = (uint32_t)((uint64_t)PIT_BASE_FREQ * APIC_CALIBRATION_MS / 1000ULL);
+    uint32_t accumulated = 0;
+    uint16_t prev = pit_read_counter();
     apic_write(APIC_TIMER_INIT, 0xFFFFFFFF);
+    uint64_t tsc_start = cpu_rdtsc();
 
-    /* Poll PIT counter for APIC_CALIBRATION_MS worth of PIT ticks.
-       PIT base = 1193180 Hz, so ms_ticks = PIT_BASE_FREQ * ms / 1000.
-       The PIT counter counts DOWN from its reload value.  We watch for
-       wrap-arounds and accumulate total elapsed ticks. */
+    while (accumulated < target_pit_ticks)
     {
-        uint32_t target_pit_ticks = (uint32_t)((uint64_t)PIT_BASE_FREQ * APIC_CALIBRATION_MS / 1000);
-        uint32_t accumulated = 0;
-        uint16_t prev = pit_read_counter();
-        uint64_t tsc_start = cpu_rdtsc();
-
-        while (accumulated < target_pit_ticks)
+        __asm__ volatile("pause");
+        uint16_t cur = pit_read_counter();
+        if (cur <= prev)
         {
-            uint16_t cur = pit_read_counter();
-
-            if (cur <= prev)
-            {
-                accumulated += (prev - cur);
-            }
-            else
-            {
-                /* counter wrapped around its reload value */
-                accumulated += prev + (pit_get_divisor() - cur);
-            }
-
-            prev = cur;
+            accumulated += (uint32_t)(prev - cur);
         }
-
-        uint64_t tsc_end = cpu_rdtsc();
-        uint64_t tsc_per_ms = (tsc_end - tsc_start) / APIC_CALIBRATION_MS;
-        if (tsc_per_ms > 0)
+        else
         {
-            pit_set_tsc_calibration(tsc_end, tsc_per_ms);
+            accumulated += (uint32_t)prev + (65536U - (uint32_t)cur);
         }
+        prev = cur;
     }
 
-    /* Read how many APIC ticks elapsed */
-    uint32_t current = apic_read(APIC_TIMER_CUR);
-    uint32_t elapsed = 0xFFFFFFFF - current;
+    uint64_t tsc_end = cpu_rdtsc();
+    uint32_t cur_apic = apic_read(APIC_TIMER_CUR);
+    uint32_t elapsed = 0xFFFFFFFFU - cur_apic;
 
     /* Stop the timer */
     apic_write(APIC_LVT_TIMER, LVT_MASKED | APIC_TIMER_VECTOR);
 
-    ticks_per_ms = elapsed / APIC_CALIBRATION_MS;
+    pit_restore_periodic_mode();
+    cpu_restore_flags(cal_flags);
+
+    uint64_t tsc_per_ms = accumulated
+        ? ((tsc_end - tsc_start) * (uint64_t)PIT_BASE_FREQ) / ((uint64_t)accumulated * 1000ULL)
+        : 0;
+    if (tsc_per_ms > 0)
+    {
+        pit_set_tsc_calibration(tsc_end, tsc_per_ms);
+    }
+
+    ticks_per_ms = accumulated
+        ? (uint32_t)(((uint64_t)elapsed * (uint64_t)PIT_BASE_FREQ) / ((uint64_t)accumulated * 1000ULL))
+        : (elapsed / APIC_CALIBRATION_MS);
     if (ticks_per_ms == 0)
     {
         ticks_per_ms = 1;

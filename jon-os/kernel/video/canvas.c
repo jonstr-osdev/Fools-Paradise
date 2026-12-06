@@ -312,6 +312,17 @@ void canvas_blit_scaled(canvas_t *c, uint32_t dx, uint32_t dy,
         {
             memcpy(dst_row, src_row, cols * sizeof(uint32_t));
         }
+        else if (scale == 4 && cols == src_w * 4)
+        {
+            uint64_t *dst64 = (uint64_t *)dst_row;
+            for (uint32_t sx = 0; sx < src_w; sx++)
+            {
+                uint64_t px64 = (uint64_t)src_row[sx];
+                uint64_t pair = (px64 << 32) | px64;
+                dst64[sx * 2]     = pair;
+                dst64[sx * 2 + 1] = pair;
+            }
+        }
         else
         {
             uint32_t col = 0;

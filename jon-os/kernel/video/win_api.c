@@ -114,6 +114,122 @@ void win_resize(window_t *win, uint16_t new_w, uint16_t new_h)
     }
 }
 
+static void _win_wait_ack(task_t *self, uint32_t win_id)
+{
+    for (int tries = 0; tries < 1000; tries++)
+    {
+        task_yield();
+
+        ev_msg_t deferred[8];
+        int ndef = 0;
+        int matched = 0;
+        ev_msg_t reply;
+        while (msg_get(self, &reply) == 0)
+        {
+            if (reply.code == MSG_WM_WINDOW_ACK && (uint32_t)reply.arg1 == win_id)
+            {
+                matched = 1;
+                break;
+            }
+            if (ndef < 8)
+            {
+                deferred[ndef++] = reply;
+            }
+        }
+        for (int i = 0; i < ndef; i++)
+        {
+            msg_post(self, deferred[i].code, deferred[i].arg1, deferred[i].arg2);
+        }
+        if (matched)
+        {
+            return;
+        }
+    }
+}
+
+void win_move(window_t *win, uint16_t x, uint16_t y)
+{
+    if (!win)
+    {
+        return;
+    }
+
+    task_t *self = task_current();
+    task_t *wm = event_get_wm_task();
+    if (!self || !wm || self == wm)
+    {
+        wm_move(win, x, y);
+        return;
+    }
+
+    uint32_t win_id = win->id;
+    int64_t arg1 = ((int64_t)self->id << 32) | (int64_t)win_id;
+    int64_t arg2 = ((int64_t)x << 16) | (int64_t)y;
+    msg_post(wm, MSG_WM_MOVE_WINDOW, arg1, arg2);
+    _win_wait_ack(self, win_id);
+}
+
+void win_focus(window_t *win)
+{
+    if (!win)
+    {
+        return;
+    }
+
+    task_t *self = task_current();
+    task_t *wm = event_get_wm_task();
+    if (!self || !wm || self == wm)
+    {
+        wm_focus(win);
+        return;
+    }
+
+    uint32_t win_id = win->id;
+    msg_post(wm, MSG_WM_FOCUS_WINDOW, (int64_t)win_id, (int64_t)self->id);
+    _win_wait_ack(self, win_id);
+}
+
+void win_set_always_on_top(window_t *win, int enabled)
+{
+    if (!win)
+    {
+        return;
+    }
+
+    task_t *self = task_current();
+    task_t *wm = event_get_wm_task();
+    if (!self || !wm || self == wm)
+    {
+        wm_set_always_on_top(win, enabled);
+        return;
+    }
+
+    uint32_t win_id = win->id;
+    int64_t arg1 = ((int64_t)self->id << 32) | (int64_t)win_id;
+    msg_post(wm, MSG_WM_SET_TOPMOST, arg1, (int64_t)enabled);
+    _win_wait_ack(self, win_id);
+}
+
+void win_destroy(window_t *win)
+{
+    if (!win)
+    {
+        return;
+    }
+
+    task_t *self = task_current();
+    task_t *wm = event_get_wm_task();
+    if (!self || !wm || self == wm)
+    {
+        wm_destroy(win);
+        return;
+    }
+
+    uint32_t win_id = win->id;
+    msg_post(wm, MSG_WM_DESTROY_WINDOW, (int64_t)win_id, (int64_t)self->id);
+    _win_wait_ack(self, win_id);
+}
+
 /* ---- win_set_title ---- */
 
 void win_set_title(window_t *win, const char *title)

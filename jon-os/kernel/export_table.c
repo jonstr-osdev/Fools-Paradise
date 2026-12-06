@@ -214,6 +214,7 @@ MOSL_EXPORT(hda_is_playing);
 MOSL_EXPORT(hda_stream_open);
 MOSL_EXPORT(hda_stream_write);
 MOSL_EXPORT(hda_stream_stop);
+MOSL_EXPORT(hda_stream_queued_frames);
 
 /* ======================================================================
    mm/pmm
@@ -359,6 +360,10 @@ MOSL_EXPORT(win_current);
 MOSL_EXPORT(win_create);
 MOSL_EXPORT(win_canvas);
 MOSL_EXPORT(win_resize);
+MOSL_EXPORT(win_move);
+MOSL_EXPORT(win_focus);
+MOSL_EXPORT(win_set_always_on_top);
+MOSL_EXPORT(win_destroy);
 MOSL_EXPORT(win_set_title);
 MOSL_EXPORT(win_should_close);
 MOSL_EXPORT(win_maximize);

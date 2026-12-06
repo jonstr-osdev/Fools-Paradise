@@ -395,6 +395,7 @@ int task_create(const char *name, void (*entry)(void))
     *(uint32_t *)&t->fxsave_area[24] = 0x1F80;  /* MXCSR: all SSE exceptions masked */
 
     /* insert into scheduler ring after current task */
+    uint64_t flags = cpu_save_cli();
     t->next = current->next;
     t->prev = current;
     current->next->prev = t;
@@ -402,6 +403,7 @@ int task_create(const char *name, void (*entry)(void))
 
     /* link into ownership tree */
     _tree_link(t, current);
+    cpu_restore_flags(flags);
 
     dbg_serial("TASK:CREATE id=");
     dbg_hex32(t->id);
@@ -430,10 +432,12 @@ int task_yield(void)
 
     _free_pending();
 
+    uint64_t flags = cpu_save_cli();
     prev = current;
     next = _find_next_ready_task(prev->next);
     if (!next || (next->id == 0 && prev->state == TASK_RUNNING && prev->id != 0))
     {
+        cpu_restore_flags(flags);
         return 0;
     }
 
@@ -451,6 +455,7 @@ int task_yield(void)
     }
 
     context_switch(prev, next);
+    cpu_restore_flags(flags);
 
     return 1;                           /* we were switched away and now back */
 }
@@ -482,43 +487,47 @@ void task_sleep_us(uint64_t us)
     }
 
     deadline = pit_timestamp_us() + us;
-    ms = (uint32_t)((us + 999ULL) / 1000ULL);
-    if (ms == 0)
-    {
-        ms = 1;
-    }
+    unsigned long hz = pit_get_hz();
+    uint64_t tick_us = hz ? (1000000ULL / hz) : 10000ULL;
+    uint32_t ticks = (us > tick_us + 1500ULL) ? (uint32_t)((us - 1500ULL) / tick_us) : 0;
 
     current->sleep_deadline_us = deadline;
     cookie = current->sleep_cookie + 1;
     current->sleep_cookie = cookie;
-    packed = ((uint64_t)current->id << 32) | cookie;
 
-    if (timer_add(_sleep_timer_cb, (void *)(uintptr_t)packed, ms, 1) < 0)
+    if (ticks > 0)
     {
-        dbg_serial("SLEEP_US: timer_add failed, yield-spin id=");
-        dbg_hex32(current->id);
-        dbg_serial("\r\n");
-        while (pit_timestamp_us() < deadline)
+        ms = (uint32_t)(((uint64_t)ticks * 1000ULL + hz - 1ULL) / hz);
+        if (ms == 0)
         {
-            task_yield();
+            ms = 1;
         }
-        current->sleep_deadline_us = 0;
-        current->sleep_cookie++;
-        return;
+        packed = ((uint64_t)current->id << 32) | cookie;
+
+        if (timer_add(_sleep_timer_cb, (void *)(uintptr_t)packed, ms, 1) >= 0)
+        {
+            task_sleep();
+            current->state = TASK_RUNNING;
+        }
+        else
+        {
+            dbg_serial("SLEEP_US: timer_add failed, yield-spin id=");
+            dbg_hex32(current->id);
+            dbg_serial("\r\n");
+        }
     }
-
-    task_sleep();
-
-    /* Restore RUNNING state -- if task_yield() inside task_sleep() found
-       no other READY task and returned without switching, our state is
-       still SLEEPING.  Fix that before entering the yield-spin so the
-       scheduler sees us as RUNNING (the actual truth). */
-    current->state = TASK_RUNNING;
 
     current->spinning = 1;
     while (pit_timestamp_us() < deadline)
     {
-        task_yield();
+        if (task_has_ready_other())
+        {
+            task_yield();
+        }
+        else
+        {
+            __asm__ volatile("pause");
+        }
     }
     current->spinning = 0;
 

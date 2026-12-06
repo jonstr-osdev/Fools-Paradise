@@ -3632,7 +3632,7 @@ void prs_enum(compiler_ctx_t *cc)
         {
             memcpy(gv->str, ev_name, nlen);
         }
-        gv->type = HTT_GLBL_VAR;
+        gv->type = HTT_GLBL_VAR | HTT_CONST_VAL;
         gv->src_line = cc->line_num;
         gv->src_file = cc->filename;
         gv->var_class = type_from_name("i64");

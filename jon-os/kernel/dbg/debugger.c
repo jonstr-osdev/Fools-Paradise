@@ -14,6 +14,7 @@
 #include "stdlib/stdlib.h"
 #include "stdlib/string.h"
 #include "drivers/keyboard.h"
+#include "arch/asm.h"
 #include "dbg.h"
 
 /* one active debug session at a time */
@@ -609,12 +610,15 @@ void *dbg_read_local_ptr(debug_session_t *s, i64 rbp_offset)
 
 static bool _jit_poll_service(void)
 {
-    bool serviced = g_jit_poll != 0;
-
+    uint64_t flags = cpu_save_cli();
+    bool serviced = (g_jit_poll != 0);
+    bool do_resched = (g_jit_resched != 0);
     g_jit_poll = 0;
-    if (g_jit_resched)
+    g_jit_resched = 0;
+    cpu_restore_flags(flags);
+
+    if (do_resched)
     {
-        g_jit_resched = 0;
         task_yield();
         serviced = true;
     }

@@ -28,6 +28,8 @@ void          pit_cpu_tick(void);        /* per-tick accounting, called from API
 
 uint16_t      pit_read_counter(void);
 uint16_t      pit_get_divisor(void);
+void          pit_set_calibration_mode(void);
+void          pit_restore_periodic_mode(void);
 uint64_t      pit_timestamp_us(void);
 void          pit_set_tsc_calibration(uint64_t tsc_base, uint64_t tsc_per_ms);
 

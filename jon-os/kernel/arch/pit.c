@@ -142,7 +142,7 @@ void pit_cpu_tick(void)
         }
     }
 
-    if (cur && cur->id == IDLE_TASK_ID)
+    if (cur && (cur->id == IDLE_TASK_ID || cur->spinning))
     {
         idle_tick_count++;
     }
@@ -158,16 +158,26 @@ void pit_cpu_tick(void)
 
 /* ---- PIT handler (IRQ 0) ---- */
 
+static unsigned long _pit_poll_acc = 0;
+static unsigned long _pit_watchdog_acc = 0;
+
 static void pit_handler(registers_t *r)
 {
     (void) r;
 
+    unsigned long elapsed = 1;
     if (tickless_active)
     {
-        /* one-shot fired -- account for the programmed interval */
-        pit_ticks += idle_ticks_programmed;
-        timer_tick(idle_ticks_programmed);
+        /* one-shot fired -- account for the programmed interval and restore periodic Mode 2 */
+        elapsed = idle_ticks_programmed;
+        pit_ticks += elapsed;
+        timer_tick(elapsed);
         tickless_active = 0;
+        idle_engaged = 0;
+        if (pit_divisor)
+        {
+            pit_program_channel0(PIT_MODE2, pit_divisor);
+        }
     }
     else
     {
@@ -175,12 +185,20 @@ static void pit_handler(registers_t *r)
         timer_tick(1);
     }
 
-    xhci_poll();
-    cursor_update();
+    unsigned long poll_div = (pit_hz >= 100) ? (pit_hz / 100) : 1;
+    _pit_poll_acc += elapsed;
+    if (_pit_poll_acc >= poll_div)
+    {
+        _pit_poll_acc %= poll_div;
+        xhci_poll();
+        cursor_update();
+    }
 
     /* xHCI timeout watchdog -- check every ~1 second */
-    if (pit_ticks % 100 == 0)
+    _pit_watchdog_acc += elapsed;
+    if (_pit_watchdog_acc >= pit_hz)
     {
+        _pit_watchdog_acc %= pit_hz;
         xhci_check_timeouts();
     }
 }
@@ -249,6 +267,10 @@ void pit_wait(unsigned long ticks)
     }
 }
 
+static uint64_t _tsc_base    = 0;
+static uint64_t _tsc_base_us = 0;
+static uint64_t _tsc_per_ms  = 0;
+
 void pit_sleep_ms(unsigned long ms)
 {
     if (ms == 0)
@@ -256,27 +278,38 @@ void pit_sleep_ms(unsigned long ms)
         return;
     }
 
-    /* Polling-based delay using PIT counter reads. Works regardless of
-     * whether PIT IRQ 0 fires (WHPX can suppress/lose IRQ delivery).
-     * PIT counts down from pit_divisor to 0 at PIT_BASE_FREQ (1193180 Hz).
-     * We accumulate elapsed counts across wraparounds until we've waited
-     * the requested number of milliseconds. */
-    uint32_t target_ticks = (uint32_t)((uint64_t)ms * PIT_BASE_FREQ / 1000);
-    uint32_t accumulated  = 0;
+    if (_tsc_per_ms)
+    {
+        uint64_t start = pit_timestamp_us();
+        uint64_t wait_us = (uint64_t)ms * 1000ULL;
+        while ((pit_timestamp_us() - start) < wait_us)
+        {
+            __asm__ volatile("pause");
+        }
+        return;
+    }
+
+    /* Pre-TSC fallback: polling PIT counter under cli per read. Works even if IRQ0 is masked. */
+    uint64_t target_ticks = (uint64_t)ms * PIT_BASE_FREQ / 1000ULL;
+    uint64_t accumulated  = 0;
+    uint64_t flags        = cpu_save_cli();
     uint16_t last         = pit_read_counter();
+    cpu_restore_flags(flags);
 
     while (accumulated < target_ticks)
     {
+        flags = cpu_save_cli();
         uint16_t now = pit_read_counter();
+        cpu_restore_flags(flags);
 
         if (now <= last)
         {
-            accumulated += (last - now);
+            accumulated += (uint64_t)(last - now);
         }
         else
         {
-            /* counter wrapped: last..0 + divisor..now */
-            accumulated += last + (pit_divisor - now);
+            uint32_t reload = pit_divisor ? (uint32_t)pit_divisor : 65536U;
+            accumulated += (uint64_t)last + (uint64_t)(reload - now);
         }
 
         last = now;
@@ -302,9 +335,19 @@ uint16_t pit_get_divisor(void)
     return pit_divisor;
 }
 
-static uint64_t _tsc_base    = 0;
-static uint64_t _tsc_base_us = 0;
-static uint64_t _tsc_per_ms  = 0;
+void pit_set_calibration_mode(void)
+{
+    /* Reload 0 = 65536 oscillator counts (~54.925 ms) so a 25 ms calibration wraps at most once */
+    pit_program_channel0(PIT_MODE2, 0);
+}
+
+void pit_restore_periodic_mode(void)
+{
+    if (pit_divisor)
+    {
+        pit_program_channel0(PIT_MODE2, pit_divisor);
+    }
+}
 
 static uint64_t _pit_timestamp_us_hw(void)
 {
@@ -346,9 +389,11 @@ void pit_set_tsc_calibration(uint64_t tsc_base, uint64_t tsc_per_ms)
     {
         return;
     }
-    _tsc_base_us = _pit_timestamp_us_hw();
+    uint64_t flags = cpu_save_cli();
+    _tsc_base_us = pit_ticks ? _pit_timestamp_us_hw() : 0;
     _tsc_base    = tsc_base;
     _tsc_per_ms  = tsc_per_ms;
+    cpu_restore_flags(flags);
 }
 
 uint64_t pit_timestamp_us(void)

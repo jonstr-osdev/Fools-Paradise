@@ -36,7 +36,7 @@
 #include "drivers/bga.h"
 #include "drivers/serial.h"
 
-#define PIT_INIT_HZ             100
+#define PIT_INIT_HZ             500
 #define TOPBAR_ROWS             1       /* rows reserved for status bar */
 #define SECS_PER_HOUR           3600
 #define SECS_PER_MINUTE         60
@@ -93,7 +93,7 @@ void kmain(boot_info_t *boot_info)
     /* interrupts + TSS */
     idt_init();
     tss_init();
-    pit_init(PIT_INIT_HZ);                              /* -- 100 Hz tick */
+    pit_init(PIT_INIT_HZ);                              /* -- 500 Hz tick (2 ms timer resolution) */
     cursor_init(compositor_get_cursor());
 
     /* enable interrupts */

@@ -12,6 +12,7 @@
 #include "video/compositor.h"
 #include "video/color.h"
 #include "drivers/mouse.h"
+#include "arch/asm.h"
 
 #define CURSOR_COLOR  COLOR_RGB(0xFF, 0x00, 0x00)  /* -- bright red */
 
@@ -44,7 +45,9 @@ void cursor_update(void)
     }
     uint16_t nx = (uint16_t)mouse_get_x();
     uint16_t ny = (uint16_t)mouse_get_y();
-    if (nx != _cursor_new_x || ny != _cursor_new_y)
+    uint64_t flags = cpu_save_cli();
+    bool changed = (nx != _cursor_new_x || ny != _cursor_new_y);
+    if (changed)
     {
         if (!_cursor_dirty)
         {
@@ -56,6 +59,10 @@ void cursor_update(void)
         _cursor_new_x = nx;
         _cursor_new_y = ny;
         _cursor_dirty = true;
+    }
+    cpu_restore_flags(flags);
+    if (changed)
+    {
         compositor_wake();
     }
 }
@@ -64,8 +71,10 @@ bool cursor_consume_dirty(uint16_t *old_x, uint16_t *old_y,
                           uint16_t *old_w, uint16_t *old_h,
                           uint16_t *new_x, uint16_t *new_y)
 {
+    uint64_t flags = cpu_save_cli();
     if (!_cursor_dirty)
     {
+        cpu_restore_flags(flags);
         return false;
     }
     *old_x = _cursor_old_x;
@@ -75,5 +84,6 @@ bool cursor_consume_dirty(uint16_t *old_x, uint16_t *old_y,
     *new_x = _cursor_new_x;
     *new_y = _cursor_new_y;
     _cursor_dirty = false;
+    cpu_restore_flags(flags);
     return true;
 }

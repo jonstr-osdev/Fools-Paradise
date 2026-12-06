@@ -249,14 +249,14 @@ namespace gameboy
 
     /* REGISTERS : BEGIN */
     struct registers_t {
-        u8 A;
         u8 B;
         u8 C;
         u8 D;
         u8 E;
-        u8 F;
         u8 H;
         u8 L;
+        u8 F;
+        u8 A;
     } ;
 
     void registers_init(registers_t *regs)
@@ -475,7 +475,28 @@ namespace gameboy
         u8 banking_mode;
         u8 *ext_ram;
         u32 ext_ram_size;
+        u16 rom_bank_count;
+        u8 ram_bank_count;
+        u32 rom_bank0_offset;
+        u32 rom_bank_offset;
     } ;
+
+    void mbc_update_offsets(mbc_t *mbc)
+    {
+        if (!mbc)
+        {
+            return;
+        }
+        u16 rbc = mbc->rom_bank_count ? mbc->rom_bank_count : 2;
+        u16 b0 = 0;
+        if (mbc->type == MBC_MBC1 && mbc->banking_mode == 1)
+        {
+            b0 = (u16)((mbc->rom_bank & 0x60) % rbc);
+        }
+        u16 b1 = (u16)(mbc->rom_bank % rbc);
+        mbc->rom_bank0_offset = (u32)b0 * 0x4000;
+        mbc->rom_bank_offset  = (u32)b1 * 0x4000;
+    }
 
     void mbc_init(mbc_t *mbc)
     {
@@ -488,6 +509,10 @@ namespace gameboy
             mbc->banking_mode = 0;
             mbc->ext_ram = 0;
             mbc->ext_ram_size = 0;
+            mbc->rom_bank_count = 2;
+            mbc->ram_bank_count = 0;
+            mbc->rom_bank0_offset = 0;
+            mbc->rom_bank_offset = 0x4000;
         }
     }
 
@@ -534,7 +559,12 @@ namespace gameboy
         mbc->ram_enabled = false;
         mbc->banking_mode = 0;
 
+        u32 banks = (u32)(cart_len / 0x4000);
+        if (banks < 2) { banks = 2; }
+        mbc->rom_bank_count = (u16)banks;
+
         u32 ram_sz = mbc_get_ram_size(ram_size_code);
+        mbc->ram_bank_count = (ram_sz >= 8192) ? (u8)(ram_sz / 8192) : 0;
         if (ram_sz > 0)
         {
             mbc->ext_ram = malloc(ram_sz);
@@ -544,6 +574,7 @@ namespace gameboy
                 c::memset(mbc->ext_ram, 0, ram_sz);
             }
         }
+        mbc_update_offsets(mbc);
     }
     /* CART : BEGIN */
     struct cart_t {
@@ -823,6 +854,8 @@ namespace gameboy
         bool should_run;
         bool is_running;
         bool turbo;
+        u8   turbo_frame_div;
+        u32  apu_cycles;
 
         gb_t *gameboy;
         gb_synth_t *synth;
@@ -836,19 +869,7 @@ namespace gameboy
 
     u32 g_dmg_palette[4] = { GB_COLOR_WHITE, GB_COLOR_LIGHT, GB_COLOR_DARK, GB_COLOR_BLACK };
 
-    state_t g_state = (state_t) {
-        .should_run = false,
-        .is_running = false,
-        .turbo = false,
-
-        .gameboy = null,
-        .synth   = null,
-        .window  = null,
-        .canvas  = null,
-
-        .joypad_buttons = 0xFF,
-        .joypad_directions = 0xFF,
-    } ;
+    state_t g_state;
 
     void mbc_write(gb_t *gb, u16 addr, u8 value)
     {
@@ -868,14 +889,9 @@ namespace gameboy
             }
             else if (addr <= 0x5FFF)
             {
-                if (gb->mbc.banking_mode == 0)
-                {
-                    gb->mbc.rom_bank = (gb->mbc.rom_bank & 0x1F) | (u16)((value & 0x03) << 5);
-                }
-                else
-                {
-                    gb->mbc.ram_bank = value & 0x03;
-                }
+                u8 upper = value & 0x03;
+                gb->mbc.ram_bank = upper;
+                gb->mbc.rom_bank = (gb->mbc.rom_bank & 0x1F) | (u16)(upper << 5);
             }
             else if (addr <= 0x7FFF)
             {
@@ -918,6 +934,7 @@ namespace gameboy
                 gb->mbc.ram_bank = value & 0x0F;
             }
         }
+        mbc_update_offsets(&gb->mbc);
     }
     /* MBC : END */
 
@@ -958,7 +975,15 @@ namespace gameboy
         if (addr == 0xFF0F) { return gb->control_state.io_registers.IF; }
         if (addr >= 0xFF10 && addr <= 0xFF3F)
         {
-            if (g_state.synth) { return synth_read(g_state.synth, addr); }
+            if (g_state.synth)
+            {
+                if (g_state.apu_cycles > 0)
+                {
+                    synth_tick(g_state.synth, g_state.apu_cycles);
+                    g_state.apu_cycles = 0;
+                }
+                return synth_read(g_state.synth, addr);
+            }
             return 0xFF;
         }
         if (addr == 0xFF40) { return gb->control_state.io_registers.LCDC; }
@@ -988,10 +1013,31 @@ namespace gameboy
         if (addr == 0xFF0F) { gb->control_state.io_registers.IF = value; return; }
         if (addr >= 0xFF10 && addr <= 0xFF3F)
         {
-            if (g_state.synth) { synth_write(g_state.synth, addr, value); }
+            if (g_state.synth)
+            {
+                if (g_state.apu_cycles > 0)
+                {
+                    synth_tick(g_state.synth, g_state.apu_cycles);
+                    g_state.apu_cycles = 0;
+                }
+                synth_write(g_state.synth, addr, value);
+            }
             return;
         }
-        if (addr == 0xFF40) { gb->control_state.io_registers.LCDC = value; return; }
+        if (addr == 0xFF40)
+        {
+            bool was_on = (gb->control_state.io_registers.LCDC & LCDC_LCD_ENABLE) != 0;
+            bool now_on = (value & LCDC_LCD_ENABLE) != 0;
+            gb->control_state.io_registers.LCDC = value;
+            if (was_on && !now_on)
+            {
+                gb->control_state.io_registers.LY = 0;
+                gb->ppu.dot_counter = 0;
+                gb->ppu.window_line_counter = 0;
+                gb->control_state.io_registers.STAT = gb->control_state.io_registers.STAT & 0xFC;
+            }
+            return;
+        }
         if (addr == 0xFF41) { gb->control_state.io_registers.STAT = (value & 0x78) | (gb->control_state.io_registers.STAT & 0x07); return; }
         if (addr == 0xFF42) { gb->control_state.io_registers.SCY = value; return; }
         if (addr == 0xFF43) { gb->control_state.io_registers.SCX = value; return; }
@@ -1007,34 +1053,47 @@ namespace gameboy
 
     u8 gb_read8(gb_t *gb, u16 addr)
     {
+        if (addr < 0x4000)
+        {
+            u32 off0 = gb->mbc.rom_bank0_offset + (u32)addr;
+            if ((i64)off0 < gb->cart.len)
+            {
+                return gb->cart.data[off0];
+            }
+            return 0xFF;
+        }
+        if (addr < 0x8000)
+        {
+            u32 rom_offset = gb->mbc.rom_bank_offset + (u32)(addr - 0x4000);
+            if ((i64)rom_offset < gb->cart.len)
+            {
+                return gb->cart.data[rom_offset];
+            }
+            return 0xFF;
+        }
+        if (addr >= 0xC000 && addr <= 0xDFFF)
+        {
+            return gb->wram[addr - 0xC000];
+        }
+        if (addr >= 0xFF80 && addr < 0xFFFF)
+        {
+            return gb->hram[addr - 0xFF80];
+        }
+
         switch(addr)
         {
-            case GB_ADDR_ROM_OFFS .. GB_ADDR_ROM_END:
-                if (addr < 0x4000)
-                {
-                    if (addr >= gb->cart.len) { return 0xFF; }
-                    return gb->cart.data[addr];
-                }
-                else
-                {
-                    u32 rom_offset = (u32)(gb->mbc.rom_bank) * 0x4000 + (u32)(addr - 0x4000);
-                    if (rom_offset >= (u32)gb->cart.len) { return 0xFF; }
-                    return gb->cart.data[rom_offset];
-                }
-
             case GB_ADDR_VRAM_OFFS .. GB_ADDR_VRAM_END: 
                 return gb->vram[addr - GB_ADDR_VRAM_OFFS];
 
             case GB_ADDR_EXT_RAM_OFFS .. GB_ADDR_EXT_RAM_END: 
                 if (!gb->mbc.ram_enabled || !gb->mbc.ext_ram) { return 0xFF; }
                 {
-                    u32 ram_offset = (u32)(gb->mbc.ram_bank) * 0x2000 + (u32)(addr - GB_ADDR_EXT_RAM_OFFS);
+                    u8 rb = (gb->mbc.type == MBC_MBC1 && gb->mbc.banking_mode == 0) ? 0 : gb->mbc.ram_bank;
+                    if (gb->mbc.ram_bank_count > 0) { rb = (u8)(rb % gb->mbc.ram_bank_count); }
+                    u32 ram_offset = (u32)rb * 0x2000 + (u32)(addr - GB_ADDR_EXT_RAM_OFFS);
                     if (ram_offset >= gb->mbc.ext_ram_size) { return 0xFF; }
                     return gb->mbc.ext_ram[ram_offset];
                 }
-
-            case GB_ADDR_WRAM_OFFS .. GB_ADDR_WRAM_END: 
-                return gb->wram[addr - GB_ADDR_WRAM_OFFS];
 
             case GB_ADDR_ECHO_OFFS .. GB_ADDR_ECHO_END: 
                 return gb->wram[addr - GB_ADDR_ECHO_OFFS];
@@ -1048,14 +1107,10 @@ namespace gameboy
             case GB_ADDR_IO_OFFS .. GB_ADDR_IO_END: 
                 return gb_io_read(gb, addr);
 
-            case GB_ADDR_HRAM_OFFS .. GB_ADDR_HRAM_END:
-                return gb->hram[addr - GB_ADDR_HRAM_OFFS];
-
             case GB_ADDR_IE_OFFS:          
                 return gb->control_state.io_registers.IE;
 
             default:
-                "ERROR: gb_read8() -> default case hit; should be unreachable ...\n";
                 return 0xFF;
         }
 
@@ -1064,6 +1119,17 @@ namespace gameboy
 
     bool gb_write8(gb_t *gb, u16 addr, u8 value)
     {
+        if (addr >= 0xC000 && addr <= 0xDFFF)
+        {
+            gb->wram[addr - 0xC000] = value;
+            return true;
+        }
+        if (addr >= 0xFF80 && addr < 0xFFFF)
+        {
+            gb->hram[addr - 0xFF80] = value;
+            return true;
+        }
+
         switch(addr)
         {
             case GB_ADDR_ROM_OFFS .. GB_ADDR_ROM_END:
@@ -1077,7 +1143,9 @@ namespace gameboy
             case GB_ADDR_EXT_RAM_OFFS .. GB_ADDR_EXT_RAM_END: 
                 if (!gb->mbc.ram_enabled || !gb->mbc.ext_ram) { return false; }
                 {
-                    u32 ram_offset = (u32)(gb->mbc.ram_bank) * 0x2000 + (u32)(addr - GB_ADDR_EXT_RAM_OFFS);
+                    u8 rb = (gb->mbc.type == MBC_MBC1 && gb->mbc.banking_mode == 0) ? 0 : gb->mbc.ram_bank;
+                    if (gb->mbc.ram_bank_count > 0) { rb = (u8)(rb % gb->mbc.ram_bank_count); }
+                    u32 ram_offset = (u32)rb * 0x2000 + (u32)(addr - GB_ADDR_EXT_RAM_OFFS);
                     if (ram_offset >= gb->mbc.ext_ram_size) { return false; }
                     gb->mbc.ext_ram[ram_offset] = value;
                     return true;
@@ -1118,92 +1186,77 @@ namespace gameboy
 
     u8 cpu_read_r8(gb_t *gb, u8 sel)
     {
-        switch (sel)
+        if (sel == R8_HL_PTR)
         {
-            case R8_B:
-                return gb->cpu.registers.B;
-
-            case R8_C:
-                return gb->cpu.registers.C;
-
-            case R8_D:
-                return gb->cpu.registers.D;
-
-            case R8_E:
-                return gb->cpu.registers.E;
-
-            case R8_H:
-                return gb->cpu.registers.H;
-
-            case R8_L:
-                return gb->cpu.registers.L;
-
-            case R8_HL_PTR:
-                return gb_read8(gb, registers_get_HL(&gb->cpu.registers));
-
-            case R8_A:
-                return gb->cpu.registers.A;
-
-            default:
-                return 0xFF;
+            u16 hl = (((u16)gb->cpu.registers.H) << 8) | (u16)gb->cpu.registers.L;
+            return gb_read8(gb, hl);
         }
+        if (sel < 8)
+        {
+            return ((u8 *)&gb->cpu.registers)[sel];
+        }
+        return 0xFF;
     }
 
     void cpu_write_r8(gb_t *gb, u8 sel, u8 value)
     {
-        switch (sel)
+        if (sel == R8_HL_PTR)
         {
-            case R8_B:
-                gb->cpu.registers.B = value;
-                return;
-
-            case R8_C:
-                gb->cpu.registers.C = value;
-                return;
-
-            case R8_D:
-                gb->cpu.registers.D = value;
-                return;
-
-            case R8_E:
-                gb->cpu.registers.E = value;
-                return;
-
-            case R8_H:
-                gb->cpu.registers.H = value;
-                return;
-
-            case R8_L:
-                gb->cpu.registers.L = value;
-                return;
-
-            case R8_HL_PTR:
-                gb_write8(gb, registers_get_HL(&gb->cpu.registers), value);
-                return;
-
-            case R8_A:
-                gb->cpu.registers.A = value;
-                return;
+            u16 hl = (((u16)gb->cpu.registers.H) << 8) | (u16)gb->cpu.registers.L;
+            gb_write8(gb, hl, value);
+            return;
+        }
+        if (sel < 8)
+        {
+            ((u8 *)&gb->cpu.registers)[sel] = value;
         }
     }
 
     u8 cpu_fetch8(gb_t *gb)
     {
-        u8 instr = gb_read8(gb, gb->cpu.PC);
-        gb->cpu.PC++;
-        return instr;
+        u16 pc = gb->cpu.PC;
+        gb->cpu.PC = (u16)(pc + 1);
+        if (pc < 0x4000)
+        {
+            u32 off0 = gb->mbc.rom_bank0_offset + (u32)pc;
+            if ((i64)off0 < gb->cart.len) { return gb->cart.data[off0]; }
+            return 0xFF;
+        }
+        if (pc < 0x8000)
+        {
+            u32 rom_offset = gb->mbc.rom_bank_offset + (u32)(pc - 0x4000);
+            if ((i64)rom_offset < gb->cart.len) { return gb->cart.data[rom_offset]; }
+            return 0xFF;
+        }
+        return gb_read8(gb, pc);
     }
-    
+
     u16 cpu_fetch16(gb_t *gb)
     {
-        u8 lo = gb_read8(gb, gb->cpu.PC);
-        gb->cpu.PC++;
-        u8 hi = gb_read8(gb, gb->cpu.PC);
-        gb->cpu.PC++;
-
-        u16 ret = (((u16) hi) << 8) | ((u16) lo);
-
-        return ret;
+        u16 pc = gb->cpu.PC;
+        if (pc < 0x3FFF)
+        {
+            u32 off0 = gb->mbc.rom_bank0_offset + (u32)pc;
+            if ((i64)(off0 + 1) < gb->cart.len)
+            {
+                gb->cpu.PC = (u16)(pc + 2);
+                u8 *d = gb->cart.data;
+                return (((u16)d[off0 + 1]) << 8) | ((u16)d[off0]);
+            }
+        }
+        if (pc >= 0x4000 && pc < 0x7FFF)
+        {
+            u32 rom_offset = gb->mbc.rom_bank_offset + (u32)(pc - 0x4000);
+            if ((i64)(rom_offset + 1) < gb->cart.len)
+            {
+                gb->cpu.PC = (u16)(pc + 2);
+                u8 *d = gb->cart.data;
+                return (((u16)d[rom_offset + 1]) << 8) | ((u16)d[rom_offset]);
+            }
+        }
+        u8 lo = cpu_fetch8(gb);
+        u8 hi = cpu_fetch8(gb);
+        return (((u16) hi) << 8) | ((u16) lo);
     }
 
     void cpu_push8(gb_t *gb, u8 value)
@@ -2294,16 +2347,17 @@ namespace gameboy
 
     bool cpu_check_cond(cpu_t *cpu, u8 cond)
     {
+        u8 f = cpu->registers.F;
         switch (cond)
         {
             case COND_NZ:
-                return !registers_get_F_zero(&cpu->registers);
+                return (f & 0x80) == 0;
             case COND_Z:
-                return registers_get_F_zero(&cpu->registers);
+                return (f & 0x80) != 0;
             case COND_NC:
-                return !registers_get_F_carry(&cpu->registers);
+                return (f & 0x10) == 0;
             case COND_C:
-                return registers_get_F_carry(&cpu->registers);
+                return (f & 0x10) != 0;
             default:
                 return false;
         }
@@ -2313,7 +2367,7 @@ namespace gameboy
     {
         registers_t *regs = &gb->cpu.registers;
         u8 a = regs->A;
-        u8 carry = registers_get_F_carry(regs) ? 1 : 0;
+        u8 carry = (regs->F & 0x10) ? 1 : 0;
         u16 result = 0;
 
         switch (alu_op)
@@ -2322,10 +2376,9 @@ namespace gameboy
             {
                 result = (u16) a + (u16) operand;
                 regs->A = (u8) result;
-                registers_set_F_zero(regs, (u8) result == 0);
-                registers_set_F_sub(regs, false);
-                registers_set_F_half_carry(regs, ((a & 0x0F) + (operand & 0x0F)) > 0x0F);
-                registers_set_F_carry(regs, result > 0xFF);
+                regs->F = (((u8) result == 0) ? 0x80 : 0)
+                        | ((((a & 0x0F) + (operand & 0x0F)) > 0x0F) ? 0x20 : 0)
+                        | ((result > 0xFF) ? 0x10 : 0);
                 return;
             }
 
@@ -2333,10 +2386,9 @@ namespace gameboy
             {
                 result = (u16) a + (u16) operand + (u16) carry;
                 regs->A = (u8) result;
-                registers_set_F_zero(regs, (u8) result == 0);
-                registers_set_F_sub(regs, false);
-                registers_set_F_half_carry(regs, ((a & 0x0F) + (operand & 0x0F) + carry) > 0x0F);
-                registers_set_F_carry(regs, result > 0xFF);
+                regs->F = (((u8) result == 0) ? 0x80 : 0)
+                        | ((((a & 0x0F) + (operand & 0x0F) + carry) > 0x0F) ? 0x20 : 0)
+                        | ((result > 0xFF) ? 0x10 : 0);
                 return;
             }
 
@@ -2344,10 +2396,10 @@ namespace gameboy
             {
                 result = (u16) a - (u16) operand;
                 regs->A = (u8) result;
-                registers_set_F_zero(regs, (u8) result == 0);
-                registers_set_F_sub(regs, true);
-                registers_set_F_half_carry(regs, (a & 0x0F) < (operand & 0x0F));
-                registers_set_F_carry(regs, a < operand);
+                regs->F = 0x40
+                        | (((u8) result == 0) ? 0x80 : 0)
+                        | (((a & 0x0F) < (operand & 0x0F)) ? 0x20 : 0)
+                        | ((a < operand) ? 0x10 : 0);
                 return;
             }
 
@@ -2355,50 +2407,41 @@ namespace gameboy
             {
                 i64 full = (i64) a - (i64) operand - (i64) carry;
                 regs->A = (u8) full;
-                registers_set_F_zero(regs, (u8) full == 0);
-                registers_set_F_sub(regs, true);
-                registers_set_F_half_carry(regs, (a & 0x0F) < ((operand & 0x0F) + carry));
-                registers_set_F_carry(regs, full < 0);
+                regs->F = 0x40
+                        | (((u8) full == 0) ? 0x80 : 0)
+                        | (((a & 0x0F) < ((operand & 0x0F) + carry)) ? 0x20 : 0)
+                        | ((full < 0) ? 0x10 : 0);
                 return;
             }
 
             case ALU_AND:
             {
                 regs->A = a & operand;
-                registers_set_F_zero(regs, regs->A == 0);
-                registers_set_F_sub(regs, false);
-                registers_set_F_half_carry(regs, true);
-                registers_set_F_carry(regs, false);
+                regs->F = (regs->A == 0) ? 0xA0 : 0x20;
                 return;
             }
 
             case ALU_XOR:
             {
                 regs->A = a ^ operand;
-                registers_set_F_zero(regs, regs->A == 0);
-                registers_set_F_sub(regs, false);
-                registers_set_F_half_carry(regs, false);
-                registers_set_F_carry(regs, false);
+                regs->F = (regs->A == 0) ? 0x80 : 0x00;
                 return;
             }
 
             case ALU_OR:
             {
                 regs->A = a | operand;
-                registers_set_F_zero(regs, regs->A == 0);
-                registers_set_F_sub(regs, false);
-                registers_set_F_half_carry(regs, false);
-                registers_set_F_carry(regs, false);
+                regs->F = (regs->A == 0) ? 0x80 : 0x00;
                 return;
             }
 
             case ALU_CP:
             {
                 u8 diff = (u8)(a - operand);
-                registers_set_F_zero(regs, diff == 0);
-                registers_set_F_sub(regs, true);
-                registers_set_F_half_carry(regs, (a & 0x0F) < (operand & 0x0F));
-                registers_set_F_carry(regs, a < operand);
+                regs->F = 0x40
+                        | ((diff == 0) ? 0x80 : 0)
+                        | (((a & 0x0F) < (operand & 0x0F)) ? 0x20 : 0)
+                        | ((a < operand) ? 0x10 : 0);
                 return;
             }
         }
@@ -2428,7 +2471,7 @@ namespace gameboy
             }
             case CB_RL:
             {
-                u8 old_carry = registers_get_F_carry(regs) ? 1 : 0;
+                u8 old_carry = (regs->F & 0x10) ? 1 : 0;
                 u8 bit7 = (val >> 7) & 1;
                 result = (u8)((val << 1) | old_carry);
                 carry = bit7 != 0;
@@ -2436,7 +2479,7 @@ namespace gameboy
             }
             case CB_RR:
             {
-                u8 old_carry = registers_get_F_carry(regs) ? 1 : 0;
+                u8 old_carry = (regs->F & 0x10) ? 1 : 0;
                 u8 bit0 = val & 1;
                 result = (u8)((val >> 1) | (old_carry << 7));
                 carry = bit0 != 0;
@@ -2468,10 +2511,7 @@ namespace gameboy
             }
         }
 
-        registers_set_F_zero(regs, result == 0);
-        registers_set_F_sub(regs, false);
-        registers_set_F_half_carry(regs, false);
-        registers_set_F_carry(regs, carry);
+        regs->F = ((result == 0) ? 0x80 : 0) | (carry ? 0x10 : 0);
         return result;
     }
 
@@ -2508,9 +2548,9 @@ namespace gameboy
                 u32 sum = (u32) hl + (u32) rhs;
                 registers_set_HL(&gb->cpu.registers, (u16) sum);
 
-                registers_set_F_sub(&gb->cpu.registers, false);
-                registers_set_F_half_carry(&gb->cpu.registers, ((hl & 0x0FFF) + (rhs & 0x0FFF)) > 0x0FFF);
-                registers_set_F_carry(&gb->cpu.registers, sum > 0xFFFF);
+                gb->cpu.registers.F = (gb->cpu.registers.F & 0x80)
+                                    | ((((hl & 0x0FFF) + (rhs & 0x0FFF)) > 0x0FFF) ? 0x20 : 0)
+                                    | ((sum > 0xFFFF) ? 0x10 : 0);
 
                 return info->cycles;
             }
@@ -2535,9 +2575,9 @@ namespace gameboy
                 u8 result = (u8)(old + 1);
                 cpu_write_r8(gb, info->arg0, result);
 
-                registers_set_F_zero(&gb->cpu.registers, result == 0);
-                registers_set_F_sub(&gb->cpu.registers, false);
-                registers_set_F_half_carry(&gb->cpu.registers, (old & 0x0F) == 0x0F);
+                gb->cpu.registers.F = (gb->cpu.registers.F & 0x10)
+                                    | ((result == 0) ? 0x80 : 0)
+                                    | (((old & 0x0F) == 0x0F) ? 0x20 : 0);
 
                 return info->cycles;
             }
@@ -2548,9 +2588,10 @@ namespace gameboy
                 u8 result = (u8)(old - 1);
                 cpu_write_r8(gb, info->arg0, result);
 
-                registers_set_F_zero(&gb->cpu.registers, result == 0);
-                registers_set_F_sub(&gb->cpu.registers, true);
-                registers_set_F_half_carry(&gb->cpu.registers, (old & 0x0F) == 0x00);
+                gb->cpu.registers.F = (gb->cpu.registers.F & 0x10)
+                                    | 0x40
+                                    | ((result == 0) ? 0x80 : 0)
+                                    | (((old & 0x0F) == 0x00) ? 0x20 : 0);
 
                 return info->cycles;
             }
@@ -2576,7 +2617,7 @@ namespace gameboy
             case OPK_HALT:
             {
                 u8 pending = gb->control_state.io_registers.IF & gb->control_state.io_registers.IE & 0x1F;
-                if (!gb->cpu.ime && pending != 0)
+                if (!gb->cpu.ime && !gb->cpu.ime_enable_pending && pending != 0)
                 {
                     gb->cpu.halt_bug = true;
                 }
@@ -2634,41 +2675,40 @@ namespace gameboy
             case OPK_MISC_ROT_A:
             {
                 u8 a = gb->cpu.registers.A;
-                u8 old_carry = registers_get_F_carry(&gb->cpu.registers) ? 1 : 0;
+                u8 old_carry = (gb->cpu.registers.F & 0x10) ? 1 : 0;
+                bool carry = false;
                 switch (info->arg0)
                 {
                     case ROT_A_RLCA:
                     {
                         u8 bit7 = (a >> 7) & 1;
                         gb->cpu.registers.A = (u8)((a << 1) | bit7);
-                        registers_set_F_carry(&gb->cpu.registers, bit7 != 0);
+                        carry = (bit7 != 0);
                         break;
                     }
                     case ROT_A_RRCA:
                     {
                         u8 bit0 = a & 1;
                         gb->cpu.registers.A = (u8)((a >> 1) | (bit0 << 7));
-                        registers_set_F_carry(&gb->cpu.registers, bit0 != 0);
+                        carry = (bit0 != 0);
                         break;
                     }
                     case ROT_A_RLA:
                     {
                         u8 bit7 = (a >> 7) & 1;
                         gb->cpu.registers.A = (u8)((a << 1) | old_carry);
-                        registers_set_F_carry(&gb->cpu.registers, bit7 != 0);
+                        carry = (bit7 != 0);
                         break;
                     }
                     case ROT_A_RRA:
                     {
                         u8 bit0 = a & 1;
                         gb->cpu.registers.A = (u8)((a >> 1) | (old_carry << 7));
-                        registers_set_F_carry(&gb->cpu.registers, bit0 != 0);
+                        carry = (bit0 != 0);
                         break;
                     }
                 }
-                registers_set_F_zero(&gb->cpu.registers, false);
-                registers_set_F_sub(&gb->cpu.registers, false);
-                registers_set_F_half_carry(&gb->cpu.registers, false);
+                gb->cpu.registers.F = carry ? 0x10 : 0x00;
                 return info->cycles;
             }
 
@@ -2684,9 +2724,10 @@ namespace gameboy
             {
                 registers_t *regs = &gb->cpu.registers;
                 u8 a = regs->A;
-                bool n = registers_get_F_sub(regs);
-                bool h = registers_get_F_half_carry(regs);
-                bool c = registers_get_F_carry(regs);
+                u8 f = regs->F;
+                bool n = (f & 0x40) != 0;
+                bool h = (f & 0x20) != 0;
+                bool c = (f & 0x10) != 0;
 
                 if (!n)
                 {
@@ -2713,33 +2754,27 @@ namespace gameboy
                 }
 
                 regs->A = a;
-                registers_set_F_zero(regs, a == 0);
-                registers_set_F_half_carry(regs, false);
-                registers_set_F_carry(regs, c);
+                regs->F = (f & 0x40) | ((a == 0) ? 0x80 : 0) | (c ? 0x10 : 0);
                 return info->cycles;
             }
 
             case OPK_CPL:
             {
                 gb->cpu.registers.A = (u8)(~gb->cpu.registers.A);
-                registers_set_F_sub(&gb->cpu.registers, true);
-                registers_set_F_half_carry(&gb->cpu.registers, true);
+                gb->cpu.registers.F = (gb->cpu.registers.F & 0x90) | 0x60;
                 return info->cycles;
             }
 
             case OPK_SCF:
             {
-                registers_set_F_sub(&gb->cpu.registers, false);
-                registers_set_F_half_carry(&gb->cpu.registers, false);
-                registers_set_F_carry(&gb->cpu.registers, true);
+                gb->cpu.registers.F = (gb->cpu.registers.F & 0x80) | 0x10;
                 return info->cycles;
             }
 
             case OPK_CCF:
             {
-                registers_set_F_sub(&gb->cpu.registers, false);
-                registers_set_F_half_carry(&gb->cpu.registers, false);
-                registers_set_F_carry(&gb->cpu.registers, !registers_get_F_carry(&gb->cpu.registers));
+                u8 f = gb->cpu.registers.F;
+                gb->cpu.registers.F = (f & 0x80) | ((f & 0x10) ? 0 : 0x10);
                 return info->cycles;
             }
 
@@ -2909,10 +2944,8 @@ namespace gameboy
                 u16 sp = gb->cpu.SP;
                 u8 offset_u8 = (u8) offset;
                 gb->cpu.SP = (u16)((i64) sp + (i64) offset);
-                registers_set_F_zero(&gb->cpu.registers, false);
-                registers_set_F_sub(&gb->cpu.registers, false);
-                registers_set_F_half_carry(&gb->cpu.registers, ((sp & 0x0F) + (offset_u8 & 0x0F)) > 0x0F);
-                registers_set_F_carry(&gb->cpu.registers, ((sp & 0xFF) + (u16) offset_u8) > 0xFF);
+                gb->cpu.registers.F = ((((sp & 0x0F) + (offset_u8 & 0x0F)) > 0x0F) ? 0x20 : 0)
+                                    | ((((sp & 0xFF) + (u16) offset_u8) > 0xFF) ? 0x10 : 0);
                 return info->cycles;
             }
 
@@ -2923,10 +2956,8 @@ namespace gameboy
                 u8 offset_u8 = (u8) offset;
                 u16 result = (u16)((i64) sp + (i64) offset);
                 registers_set_HL(&gb->cpu.registers, result);
-                registers_set_F_zero(&gb->cpu.registers, false);
-                registers_set_F_sub(&gb->cpu.registers, false);
-                registers_set_F_half_carry(&gb->cpu.registers, ((sp & 0x0F) + (offset_u8 & 0x0F)) > 0x0F);
-                registers_set_F_carry(&gb->cpu.registers, ((sp & 0xFF) + (u16) offset_u8) > 0xFF);
+                gb->cpu.registers.F = ((((sp & 0x0F) + (offset_u8 & 0x0F)) > 0x0F) ? 0x20 : 0)
+                                    | ((((sp & 0xFF) + (u16) offset_u8) > 0xFF) ? 0x10 : 0);
                 return info->cycles;
             }
 
@@ -2953,9 +2984,9 @@ namespace gameboy
             case OPK_CB_BIT:
             {
                 u8 val = cpu_read_r8(gb, info->arg1);
-                registers_set_F_zero(&gb->cpu.registers, (val & (1 << info->arg0)) == 0);
-                registers_set_F_sub(&gb->cpu.registers, false);
-                registers_set_F_half_carry(&gb->cpu.registers, true);
+                gb->cpu.registers.F = (gb->cpu.registers.F & 0x10)
+                                    | 0x20
+                                    | (((val & (1 << info->arg0)) == 0) ? 0x80 : 0);
                 return info->cycles;
             }
 
@@ -3043,89 +3074,112 @@ namespace gameboy
             sprite_height = 16;
         }
 
-        u8 sprites_drawn = 0;
-        i32 s = 39;
-        while (s >= 0 && sprites_drawn < 10)
+        u8 *oam = gb->oam;
+        u8 *vram = gb->vram;
+        u32 *fb_row = &gb->ppu.framebuffer[(u32)ly * 160];
+        u8 *bg_ids = gb->ppu.scanline_bg_color_ids;
+        u8 obp0 = gb->control_state.io_registers.OBP0;
+        u8 obp1 = gb->control_state.io_registers.OBP1;
+        i32 ily = (i32)ly;
+
+        u8 sel_oam[10];
+        u8 sel_sx[10];
+        u8 sel_count = 0;
+        i32 s = 0;
+        while (s < 40 && sel_count < 10)
         {
             u8 oam_idx = (u8)(s * 4);
-            u8 sy = gb->oam[oam_idx];
-            u8 sx = gb->oam[oam_idx + 1];
-            u8 tile = gb->oam[oam_idx + 2];
-            u8 attrs = gb->oam[oam_idx + 3];
+            u8 sy = oam[oam_idx];
+            i32 sprite_y = (i32)sy - 16;
 
+            if (ily >= sprite_y && ily < sprite_y + (i32)sprite_height)
+            {
+                sel_oam[sel_count] = oam_idx;
+                sel_sx[sel_count] = oam[oam_idx + 1];
+                sel_count = (u8)(sel_count + 1);
+            }
+            s = s + 1;
+        }
+
+        /* Sort selected sprites by DMG X-priority (smaller sx, then smaller OAM index).
+           Draw back-to-front (sel_count - 1 down to 0) so highest priority wins on top. */
+        for (u8 i = 1; i < sel_count; i++)
+        {
+            u8 ko = sel_oam[i];
+            u8 kx = sel_sx[i];
+            i32 j = (i32)i - 1;
+            while (j >= 0 && (sel_sx[j] > kx || (sel_sx[j] == kx && sel_oam[j] > ko)))
+            {
+                sel_sx[j + 1] = sel_sx[j];
+                sel_oam[j + 1] = sel_oam[j];
+                j = j - 1;
+            }
+            sel_sx[j + 1] = kx;
+            sel_oam[j + 1] = ko;
+        }
+
+        i32 si = (i32)sel_count - 1;
+        while (si >= 0)
+        {
+            u8 oam_idx = sel_oam[si];
+            u8 sy = oam[oam_idx];
+            u8 sx = oam[oam_idx + 1];
+            u8 tile = oam[oam_idx + 2];
+            u8 attrs = oam[oam_idx + 3];
             i32 sprite_y = (i32)sy - 16;
             i32 sprite_x = (i32)sx - 8;
 
-            if ((i32)ly >= sprite_y && (i32)ly < sprite_y + (i32)sprite_height)
+            bool flip_x = (attrs & 0x20) != 0;
+            bool flip_y = (attrs & 0x40) != 0;
+            bool bg_priority = (attrs & 0x80) != 0;
+            u8 palette = (attrs & 0x10) ? obp1 : obp0;
+
+            u8 line_in_sprite = (u8)(ily - sprite_y);
+            if (flip_y)
             {
-                sprites_drawn = (u8)(sprites_drawn + 1);
+                line_in_sprite = (u8)((i32)(sprite_height - 1) - (i32)line_in_sprite);
+            }
 
-                bool flip_x = (attrs & 0x20) != 0;
-                bool flip_y = (attrs & 0x40) != 0;
-                bool bg_priority = (attrs & 0x80) != 0;
-                bool use_obp1 = (attrs & 0x10) != 0;
-
-                u8 palette = gb->control_state.io_registers.OBP0;
-                if (use_obp1)
+            u8 tile_id = tile;
+            if (sprite_height == 16)
+            {
+                tile_id = tile & 0xFE;
+                if (line_in_sprite >= 8)
                 {
-                    palette = gb->control_state.io_registers.OBP1;
-                }
-
-                u8 line_in_sprite = (u8)((i32)ly - sprite_y);
-                if (flip_y)
-                {
-                    line_in_sprite = (u8)((i32)(sprite_height - 1) - (i32)line_in_sprite);
-                }
-
-                u8 tile_id = tile;
-                if (sprite_height == 16)
-                {
-                    tile_id = tile & 0xFE;
-                    if (line_in_sprite >= 8)
-                    {
-                        tile_id = (u8)(tile_id + 1);
-                        line_in_sprite = (u8)(line_in_sprite - 8);
-                    }
-                }
-
-                u16 tile_addr = (u16)(0x8000 + (u16)tile_id * 16 + (u16)(line_in_sprite * 2));
-                u8 lo_byte = gb->vram[tile_addr - 0x8000];
-                u8 hi_byte = gb->vram[(u16)(tile_addr + 1) - 0x8000];
-
-                u8 px = 0;
-                while (px < 8)
-                {
-                    i32 screen_x = sprite_x + (i32)px;
-                    if (screen_x >= 0 && screen_x < 160)
-                    {
-                        u8 bit = 0;
-                        if (flip_x)
-                        {
-                            bit = px;
-                        }
-                        else
-                        {
-                            bit = (u8)(7 - px);
-                        }
-
-                        u8 color_lo = (lo_byte >> bit) & 1;
-                        u8 color_hi = (hi_byte >> bit) & 1;
-                        u8 color_id = (u8)(color_hi << 1) | color_lo;
-
-                        if (color_id != 0)
-                        {
-                            if (!bg_priority || gb->ppu.scanline_bg_color_ids[screen_x] == 0)
-                            {
-                                u8 pal_idx = (palette >> (color_id * 2)) & 0x03;
-                                gb->ppu.framebuffer[(u32)ly * 160 + (u32)screen_x] = g_dmg_palette[pal_idx];
-                            }
-                        }
-                    }
-                    px = (u8)(px + 1);
+                    tile_id = (u8)(tile_id + 1);
+                    line_in_sprite = (u8)(line_in_sprite - 8);
                 }
             }
 
-            s = s - 1;
+            u16 tile_addr = (u16)(0x8000 + (u16)tile_id * 16 + (u16)(line_in_sprite * 2));
+            u8 lo_byte = vram[tile_addr - 0x8000];
+            u8 hi_byte = vram[(u16)(tile_addr + 1) - 0x8000];
+
+            u8 px = 0;
+            while (px < 8)
+            {
+                i32 screen_x = sprite_x + (i32)px;
+                if (screen_x >= 0 && screen_x < 160)
+                {
+                    u8 bit = flip_x ? px : (u8)(7 - px);
+
+                    u8 color_lo = (lo_byte >> bit) & 1;
+                    u8 color_hi = (hi_byte >> bit) & 1;
+                    u8 color_id = (u8)(color_hi << 1) | color_lo;
+
+                    if (color_id != 0)
+                    {
+                        if (!bg_priority || bg_ids[screen_x] == 0)
+                        {
+                            u8 pal_idx = (palette >> (color_id * 2)) & 0x03;
+                            fb_row[screen_x] = g_dmg_palette[pal_idx];
+                        }
+                    }
+                }
+                px = (u8)(px + 1);
+            }
+
+            si = si - 1;
         }
     }
 
@@ -3136,6 +3190,31 @@ namespace gameboy
         u8 scy = gb->control_state.io_registers.SCY;
         u8 bgp = gb->control_state.io_registers.BGP;
         u8 lcdc = gb->control_state.io_registers.LCDC;
+
+        u8 *vram = gb->vram;
+        u32 *fb_row = &gb->ppu.framebuffer[(u32)ly * 160];
+        u8 *bg_ids = gb->ppu.scanline_bg_color_ids;
+
+        if (!(lcdc & LCDC_BG_ENABLE))
+        {
+            u32 bg0 = g_dmg_palette[0];
+            for (u32 i = 0; i < 160; i++)
+            {
+                bg_ids[i] = 0;
+                fb_row[i] = bg0;
+            }
+            if (lcdc & LCDC_OBJ_ENABLE)
+            {
+                ppu_render_sprites(gb, ly);
+            }
+            return;
+        }
+
+        u32 pal[4];
+        pal[0] = g_dmg_palette[bgp & 0x03];
+        pal[1] = g_dmg_palette[(bgp >> 2) & 0x03];
+        pal[2] = g_dmg_palette[(bgp >> 4) & 0x03];
+        pal[3] = g_dmg_palette[(bgp >> 6) & 0x03];
 
         u16 bg_map_base = 0x9800;
         if (lcdc & LCDC_BG_MAP_SEL)
@@ -3155,6 +3234,8 @@ namespace gameboy
         u8 wy = gb->control_state.io_registers.WY;
         bool win_enable = (lcdc & LCDC_WIN_ENABLE) != 0;
         bool win_visible = win_enable && (wx <= 166) && (wy <= ly);
+        u32 win_start_x = (wx >= 7) ? (u32)(wx - 7) : 0;
+        u32 win_x_bias  = (wx < 7) ? (u32)(7 - wx) : 0;
 
         u16 win_map_base = 0x9800;
         if (lcdc & LCDC_WIN_MAP_SEL)
@@ -3163,30 +3244,43 @@ namespace gameboy
         }
 
         bool win_used_this_line = false;
+        u32 bg_y = (u32)scy + (u32)ly;
+        u8 bg_tile_y = (u8)(bg_y >> 3) & 0x1F;
+        u8 bg_line_in_tile = (u8)(bg_y & 0x07);
+        u8 win_tile_y = (u8)(gb->ppu.window_line_counter >> 3);
+        u8 win_line_in_tile = (u8)(gb->ppu.window_line_counter & 0x07);
 
         u32 px = 0;
         while (px < 160)
         {
-            bool use_window = false;
+            bool use_window = win_visible && (px >= win_start_x);
             u8 tile_y = 0;
             u8 tile_x = 0;
             u16 map_base = bg_map_base;
+            u8 line_in_tile = 0;
+            u8 sub_x = 0;
 
-            if (win_visible && wx >= 7 && px >= (u32)(wx - 7))
+            if (use_window)
             {
-                use_window = true;
                 map_base = win_map_base;
-                tile_y = (u8)(gb->ppu.window_line_counter >> 3);
-                tile_x = (u8)((px - (u32)(wx - 7)) >> 3);
+                tile_y = win_tile_y;
+                u32 wx_off = (px - win_start_x) + win_x_bias;
+                tile_x = (u8)(wx_off >> 3) & 0x1F;
+                line_in_tile = win_line_in_tile;
+                sub_x = (u8)(wx_off & 0x07);
+                win_used_this_line = true;
             }
             else
             {
-                tile_y = (u8)(((u32)scy + (u32)ly) >> 3) & 0x1F;
-                tile_x = (u8)(((u32)scx + px) >> 3) & 0x1F;
+                tile_y = bg_tile_y;
+                u32 bx = (u32)scx + px;
+                tile_x = (u8)(bx >> 3) & 0x1F;
+                line_in_tile = bg_line_in_tile;
+                sub_x = (u8)(bx & 0x07);
             }
 
             u16 map_addr = (u16)(map_base + (u16)((u16)tile_y * 32) + (u16)tile_x);
-            u8 tile_id = gb->vram[map_addr - 0x8000];
+            u8 tile_id = vram[map_addr - 0x8000];
 
             u16 tile_addr = 0;
             if (signed_tile)
@@ -3199,46 +3293,50 @@ namespace gameboy
                 tile_addr = (u16)(bg_data_base + (u16)tile_id * 16);
             }
 
-            u8 line_in_tile = 0;
-            if (use_window)
-            {
-                line_in_tile = (u8)(gb->ppu.window_line_counter & 0x07);
-            }
-            else
-            {
-                line_in_tile = (u8)(((u32)scy + (u32)ly) & 0x07);
-            }
-
             u16 row_addr = (u16)(tile_addr + (u16)(line_in_tile * 2));
-            u8 lo_byte = gb->vram[row_addr - 0x8000];
-            u8 hi_byte = gb->vram[(u16)(row_addr + 1) - 0x8000];
+            u8 lo_byte = vram[row_addr - 0x8000];
+            u8 hi_byte = vram[(u16)(row_addr + 1) - 0x8000];
 
-            u8 bit_in_tile = 0;
-            if (use_window)
+            if (sub_x == 0 && px <= 152 && (use_window || !win_visible || (px + 8) <= win_start_x))
             {
-                bit_in_tile = 7 - (u8)((px - (u32)(wx - 7)) & 0x07);
+                u8 id0 = (u8)(((hi_byte >> 6) & 2) | ((lo_byte >> 7) & 1));
+                u8 id1 = (u8)(((hi_byte >> 5) & 2) | ((lo_byte >> 6) & 1));
+                u8 id2 = (u8)(((hi_byte >> 4) & 2) | ((lo_byte >> 5) & 1));
+                u8 id3 = (u8)(((hi_byte >> 3) & 2) | ((lo_byte >> 4) & 1));
+                u8 id4 = (u8)(((hi_byte >> 2) & 2) | ((lo_byte >> 3) & 1));
+                u8 id5 = (u8)(((hi_byte >> 1) & 2) | ((lo_byte >> 2) & 1));
+                u8 id6 = (u8)((hi_byte & 2) | ((lo_byte >> 1) & 1));
+                u8 id7 = (u8)(((hi_byte << 1) & 2) | (lo_byte & 1));
+
+                bg_ids[px]     = id0; fb_row[px]     = pal[id0];
+                bg_ids[px + 1] = id1; fb_row[px + 1] = pal[id1];
+                bg_ids[px + 2] = id2; fb_row[px + 2] = pal[id2];
+                bg_ids[px + 3] = id3; fb_row[px + 3] = pal[id3];
+                bg_ids[px + 4] = id4; fb_row[px + 4] = pal[id4];
+                bg_ids[px + 5] = id5; fb_row[px + 5] = pal[id5];
+                bg_ids[px + 6] = id6; fb_row[px + 6] = pal[id6];
+                bg_ids[px + 7] = id7; fb_row[px + 7] = pal[id7];
+                px = px + 8;
             }
             else
             {
-                bit_in_tile = 7 - (u8)(((u32)scx + px) & 0x07);
+                i32 bit = 7 - (i32)sub_x;
+                while (bit >= 0 && px < 160)
+                {
+                    if (!use_window && win_visible && (px >= win_start_x))
+                    {
+                        break;
+                    }
+                    u8 color_bit_lo = (lo_byte >> (u8)bit) & 1;
+                    u8 color_bit_hi = (hi_byte >> (u8)bit) & 1;
+                    u8 color_id = (u8)(color_bit_hi << 1) | color_bit_lo;
+
+                    bg_ids[px] = color_id;
+                    fb_row[px] = pal[color_id];
+                    px = px + 1;
+                    bit = bit - 1;
+                }
             }
-
-            u8 color_bit_lo = (lo_byte >> bit_in_tile) & 1;
-            u8 color_bit_hi = (hi_byte >> bit_in_tile) & 1;
-            u8 color_id = (u8)(color_bit_hi << 1) | color_bit_lo;
-
-            u8 palette_idx = (bgp >> (color_id * 2)) & 0x03;
-            u32 argb = g_dmg_palette[palette_idx];
-
-            gb->ppu.scanline_bg_color_ids[px] = color_id;
-            gb->ppu.framebuffer[ly * 160 + px] = argb;
-
-            if (use_window)
-            {
-                win_used_this_line = true;
-            }
-
-            px = px + 1;
         }
 
         if (win_used_this_line)
@@ -3281,7 +3379,20 @@ namespace gameboy
                 /* Mode 3: Drawing */
                 gb->control_state.io_registers.STAT = (gb->control_state.io_registers.STAT & 0xFC) | PPU_MODE_TRANSFER;
 
-                ppu_render_scanline(gb);
+                if (!g_state.turbo || g_state.turbo_frame_div == 2)
+                {
+                    ppu_render_scanline(gb);
+                }
+                else
+                {
+                    u8 lcdc2 = gb->control_state.io_registers.LCDC;
+                    if ((lcdc2 & LCDC_BG_ENABLE) && (lcdc2 & LCDC_WIN_ENABLE) &&
+                        gb->control_state.io_registers.WX <= 166 &&
+                        gb->control_state.io_registers.WY <= ly)
+                    {
+                        gb->ppu.window_line_counter = (u8)(gb->ppu.window_line_counter + 1);
+                    }
+                }
 
                 /* Mode 0: HBlank */
                 gb->control_state.io_registers.STAT = gb->control_state.io_registers.STAT & 0xFC;
@@ -3330,41 +3441,1026 @@ namespace gameboy
         }
     }
 
-    u32 gb_step(gb_t *gb)
+    u32 gb_run_cycles(gb_t *gb, u32 max_cycles)
     {
-        bool ei_pending = gb->cpu.ime_enable_pending;
-        u32 cycles = 4;
+        registers_t *regs = &gb->cpu.registers;
+        u8 *reg_bytes = (u8 *)regs;
+        u32 total_cycles = 0;
 
-        if (gb->cpu.halted)
+        while (total_cycles < max_cycles)
         {
-            /* halted: tick 4 cycles, no fetch/exec */
-        }
-        else
-        {
-            u8 op = cpu_fetch8(gb);
+            bool ei_pending = gb->cpu.ime_enable_pending;
+            u32 cycles = 4;
 
-            if (gb->cpu.halt_bug)
+            if (gb->cpu.halted)
             {
-                gb->cpu.PC = (u16)(gb->cpu.PC - 1);
-                gb->cpu.halt_bug = false;
+                u8 pend0 = gb->control_state.io_registers.IF & gb->control_state.io_registers.IE & 0x1F;
+                if (!ei_pending && !gb->dma.active && !gb->timer.tima_overflow && pend0 == 0)
+                {
+                    u32 rem_budget = max_cycles - total_cycles;
+                    u32 skip = (rem_budget > 4) ? ((rem_budget + 3) & (u32)0xFFFFFFFC) : 4;
+
+                    if (gb->control_state.io_registers.LCDC & LCDC_LCD_ENABLE)
+                    {
+                        u32 dots = gb->ppu.dot_counter;
+                        u32 ppu_al = (dots < PPU_DOTS_PER_LINE)
+                                   ? (((PPU_DOTS_PER_LINE - dots) + 3) & (u32)0xFFFFFFFC)
+                                   : 4;
+                        if (skip > ppu_al) { skip = ppu_al; }
+                    }
+
+                    if (gb->timer.tac & 0x04)
+                    {
+                        u16 bit = timer_tac_bit(gb->timer.tac);
+                        u16 period = (u16)(bit << 1);
+                        u16 mask = (u16)(period - 1);
+                        u16 edge_phase = (u16)(bit - 1);
+                        u16 old_phase = gb->timer.internal_counter & mask;
+                        u16 dist;
+                        if (old_phase <= edge_phase)
+                        {
+                            dist = (u16)(edge_phase - old_phase);
+                        }
+                        else
+                        {
+                            dist = (u16)(period - old_phase + edge_phase);
+                        }
+                        u32 ticks_to_ovf = (u32)256 - (u32)gb->timer.tima;
+                        u32 ovf_pos = (u32)dist + (ticks_to_ovf - 1) * (u32)period;
+                        u32 tmr_al = (ovf_pos + 4) & (u32)0xFFFFFFFC;
+                        if (skip > tmr_al) { skip = tmr_al; }
+                    }
+
+                    if (skip < 4) { skip = 4; }
+                    cycles = skip;
+                }
+            }
+            else
+            {
+                u16 pc = gb->cpu.PC;
+                gb->cpu.PC = (u16)(pc + 1);
+                u8 op = 0xFF;
+                if (pc < 0x4000)
+                {
+                    u32 off0 = gb->mbc.rom_bank0_offset + (u32)pc;
+                    if ((i64)off0 < gb->cart.len) { op = gb->cart.data[off0]; }
+                }
+                else if (pc < 0x8000)
+                {
+                    u32 rom_offset = gb->mbc.rom_bank_offset + (u32)(pc - 0x4000);
+                    if ((i64)rom_offset < gb->cart.len) { op = gb->cart.data[rom_offset]; }
+                }
+                else
+                {
+                    op = gb_read8(gb, pc);
+                }
+
+                if (gb->cpu.halt_bug)
+                {
+                    gb->cpu.PC = (u16)(gb->cpu.PC - 1);
+                    gb->cpu.halt_bug = false;
+                }
+
+                op_info_t *info = &g_main_ops[op];
+                bool is_cb = false;
+                if (info->kind == OPK_CB)
+                {
+                    is_cb = true;
+                    u16 cb_pc = gb->cpu.PC;
+                    gb->cpu.PC = (u16)(cb_pc + 1);
+                    u8 cb_op = 0xFF;
+                    if (cb_pc < 0x4000)
+                    {
+                        u32 off0 = gb->mbc.rom_bank0_offset + (u32)cb_pc;
+                        if ((i64)off0 < gb->cart.len) { cb_op = gb->cart.data[off0]; }
+                    }
+                    else if (cb_pc < 0x8000)
+                    {
+                        u32 rom_offset = gb->mbc.rom_bank_offset + (u32)(cb_pc - 0x4000);
+                        if ((i64)rom_offset < gb->cart.len) { cb_op = gb->cart.data[rom_offset]; }
+                    }
+                    else
+                    {
+                        cb_op = gb_read8(gb, cb_pc);
+                    }
+                    info = &g_cb_ops[cb_op];
+                }
+
+                u8 imm8 = 0;
+                u16 imm16 = 0;
+                if (!is_cb && info->len == 2 && info->kind != OPK_STOP)
+                {
+                    u16 fpc = gb->cpu.PC;
+                    gb->cpu.PC = (u16)(fpc + 1);
+                    if (fpc < 0x4000)
+                    {
+                        u32 off0 = gb->mbc.rom_bank0_offset + (u32)fpc;
+                        imm8 = ((i64)off0 < gb->cart.len) ? gb->cart.data[off0] : 0xFF;
+                    }
+                    else if (fpc < 0x8000)
+                    {
+                        u32 rom_offset = gb->mbc.rom_bank_offset + (u32)(fpc - 0x4000);
+                        imm8 = ((i64)rom_offset < gb->cart.len) ? gb->cart.data[rom_offset] : 0xFF;
+                    }
+                    else
+                    {
+                        imm8 = gb_read8(gb, fpc);
+                    }
+                }
+                else if (!is_cb && info->len == 3)
+                {
+                    u16 fpc = gb->cpu.PC;
+                    if (fpc < 0x3FFF)
+                    {
+                        u32 off0 = gb->mbc.rom_bank0_offset + (u32)fpc;
+                        if ((i64)(off0 + 1) < gb->cart.len)
+                        {
+                            gb->cpu.PC = (u16)(fpc + 2);
+                            imm16 = (((u16)gb->cart.data[off0 + 1]) << 8) | ((u16)gb->cart.data[off0]);
+                        }
+                        else
+                        {
+                            imm16 = cpu_fetch16(gb);
+                        }
+                    }
+                    else if (fpc >= 0x4000 && fpc < 0x7FFF)
+                    {
+                        u32 off1 = gb->mbc.rom_bank_offset + (u32)(fpc - 0x4000);
+                        if ((i64)(off1 + 1) < gb->cart.len)
+                        {
+                            gb->cpu.PC = (u16)(fpc + 2);
+                            imm16 = (((u16)gb->cart.data[off1 + 1]) << 8) | ((u16)gb->cart.data[off1]);
+                        }
+                        else
+                        {
+                            imm16 = cpu_fetch16(gb);
+                        }
+                    }
+                    else
+                    {
+                        imm16 = cpu_fetch16(gb);
+                    }
+                }
+
+                i64 delta = 1;
+                switch (info->kind)
+                {
+                    case OPK_NOP:
+                        cycles = info->cycles;
+                        break;
+
+                    case OPK_LD_R16_IMM16:
+                    {
+                        switch (info->arg0)
+                        {
+                            case R16_BC: regs->B = (u8)(imm16 >> 8); regs->C = (u8)(imm16 & 0xFF); break;
+                            case R16_DE: regs->D = (u8)(imm16 >> 8); regs->E = (u8)(imm16 & 0xFF); break;
+                            case R16_HL: regs->H = (u8)(imm16 >> 8); regs->L = (u8)(imm16 & 0xFF); break;
+                            case R16_SP: gb->cpu.SP = imm16; break;
+                        }
+                        cycles = info->cycles;
+                        break;
+                    }
+
+                    case OPK_DEC_R16:
+                        delta = -1;
+                    case OPK_INC_R16:
+                    {
+                        switch (info->arg0)
+                        {
+                            case R16_BC:
+                            {
+                                u16 v = (u16)((i64)((((u16)regs->B) << 8) | (u16)regs->C) + delta);
+                                regs->B = (u8)(v >> 8); regs->C = (u8)(v & 0xFF);
+                                break;
+                            }
+                            case R16_DE:
+                            {
+                                u16 v = (u16)((i64)((((u16)regs->D) << 8) | (u16)regs->E) + delta);
+                                regs->D = (u8)(v >> 8); regs->E = (u8)(v & 0xFF);
+                                break;
+                            }
+                            case R16_HL:
+                            {
+                                u16 v = (u16)((i64)((((u16)regs->H) << 8) | (u16)regs->L) + delta);
+                                regs->H = (u8)(v >> 8); regs->L = (u8)(v & 0xFF);
+                                break;
+                            }
+                            case R16_SP:
+                                gb->cpu.SP = (u16)((i64)gb->cpu.SP + delta);
+                                break;
+                        }
+                        cycles = info->cycles;
+                        break;
+                    }
+
+                    case OPK_ADD_HL_R16:
+                    {
+                        u16 hl = (((u16)regs->H) << 8) | (u16)regs->L;
+                        u16 rhs = 0xFFFF;
+                        switch (info->arg0)
+                        {
+                            case R16_BC: rhs = (((u16)regs->B) << 8) | (u16)regs->C; break;
+                            case R16_DE: rhs = (((u16)regs->D) << 8) | (u16)regs->E; break;
+                            case R16_HL: rhs = hl; break;
+                            case R16_SP: rhs = gb->cpu.SP; break;
+                        }
+                        u32 sum = (u32)hl + (u32)rhs;
+                        regs->H = (u8)((sum >> 8) & 0xFF);
+                        regs->L = (u8)(sum & 0xFF);
+                        regs->F = (regs->F & 0x80)
+                                | ((((hl & 0x0FFF) + (rhs & 0x0FFF)) > 0x0FFF) ? 0x20 : 0)
+                                | ((sum > 0xFFFF) ? 0x10 : 0);
+                        cycles = info->cycles;
+                        break;
+                    }
+
+                    case OPK_LD_R8_IMM8:
+                    {
+                        u8 dst = info->arg0;
+                        if (dst == R8_HL_PTR)
+                        {
+                            gb_write8(gb, (((u16)regs->H) << 8) | (u16)regs->L, imm8);
+                        }
+                        else
+                        {
+                            reg_bytes[dst] = imm8;
+                        }
+                        cycles = info->cycles;
+                        break;
+                    }
+
+                    case OPK_LD_R8_R8:
+                    {
+                        u8 dst = info->arg0;
+                        u8 src = info->arg1;
+                        u8 val = (src == R8_HL_PTR)
+                               ? gb_read8(gb, (((u16)regs->H) << 8) | (u16)regs->L)
+                               : reg_bytes[src];
+                        if (dst == R8_HL_PTR)
+                        {
+                            gb_write8(gb, (((u16)regs->H) << 8) | (u16)regs->L, val);
+                        }
+                        else
+                        {
+                            reg_bytes[dst] = val;
+                        }
+                        cycles = info->cycles;
+                        break;
+                    }
+
+                    case OPK_INC_R8:
+                    {
+                        u8 sel = info->arg0;
+                        u8 old = 0;
+                        u8 result = 0;
+                        if (sel == R8_HL_PTR)
+                        {
+                            u16 hl = (((u16)regs->H) << 8) | (u16)regs->L;
+                            old = gb_read8(gb, hl);
+                            result = (u8)(old + 1);
+                            gb_write8(gb, hl, result);
+                        }
+                        else
+                        {
+                            old = reg_bytes[sel];
+                            result = (u8)(old + 1);
+                            reg_bytes[sel] = result;
+                        }
+                        regs->F = (regs->F & 0x10)
+                                | ((result == 0) ? 0x80 : 0)
+                                | (((old & 0x0F) == 0x0F) ? 0x20 : 0);
+                        cycles = info->cycles;
+                        break;
+                    }
+
+                    case OPK_DEC_R8:
+                    {
+                        u8 sel = info->arg0;
+                        u8 old = 0;
+                        u8 result = 0;
+                        if (sel == R8_HL_PTR)
+                        {
+                            u16 hl = (((u16)regs->H) << 8) | (u16)regs->L;
+                            old = gb_read8(gb, hl);
+                            result = (u8)(old - 1);
+                            gb_write8(gb, hl, result);
+                        }
+                        else
+                        {
+                            old = reg_bytes[sel];
+                            result = (u8)(old - 1);
+                            reg_bytes[sel] = result;
+                        }
+                        regs->F = (regs->F & 0x10)
+                                | 0x40
+                                | ((result == 0) ? 0x80 : 0)
+                                | (((old & 0x0F) == 0x00) ? 0x20 : 0);
+                        cycles = info->cycles;
+                        break;
+                    }
+
+                    case OPK_JR:
+                    {
+                        i8 offset = (i8)imm8;
+                        gb->cpu.PC = (u16)((i64)gb->cpu.PC + (i64)offset);
+                        cycles = info->cycles;
+                        break;
+                    }
+
+                    case OPK_JR_COND:
+                    {
+                        i8 offset = (i8)imm8;
+                        u8 f = regs->F;
+                        bool cond = false;
+                        switch (info->arg0)
+                        {
+                            case COND_NZ: cond = (f & 0x80) == 0; break;
+                            case COND_Z:  cond = (f & 0x80) != 0; break;
+                            case COND_NC: cond = (f & 0x10) == 0; break;
+                            case COND_C:  cond = (f & 0x10) != 0; break;
+                        }
+                        if (cond)
+                        {
+                            gb->cpu.PC = (u16)((i64)gb->cpu.PC + (i64)offset);
+                            cycles = info->cycles;
+                        }
+                        else
+                        {
+                            cycles = info->alt_cycles;
+                        }
+                        break;
+                    }
+
+                    case OPK_HALT:
+                    {
+                        u8 pending = gb->control_state.io_registers.IF & gb->control_state.io_registers.IE & 0x1F;
+                        if (!gb->cpu.ime && !gb->cpu.ime_enable_pending && pending != 0)
+                        {
+                            gb->cpu.halt_bug = true;
+                        }
+                        else
+                        {
+                            gb->cpu.halted = true;
+                        }
+                        cycles = info->cycles;
+                        break;
+                    }
+
+                    case OPK_ALU_A_R8:
+                    case OPK_ALU_A_IMM8:
+                    {
+                        u8 operand = imm8;
+                        if (info->kind == OPK_ALU_A_R8)
+                        {
+                            u8 sel = info->arg1;
+                            operand = (sel == R8_HL_PTR)
+                                    ? gb_read8(gb, (((u16)regs->H) << 8) | (u16)regs->L)
+                                    : reg_bytes[sel];
+                        }
+                        u8 a = regs->A;
+                        u8 carry = (regs->F & 0x10) ? 1 : 0;
+                        switch (info->arg0)
+                        {
+                            case ALU_ADD:
+                            {
+                                u16 res = (u16)a + (u16)operand;
+                                regs->A = (u8)res;
+                                regs->F = (((u8)res == 0) ? 0x80 : 0)
+                                        | ((((a & 0x0F) + (operand & 0x0F)) > 0x0F) ? 0x20 : 0)
+                                        | ((res > 0xFF) ? 0x10 : 0);
+                                break;
+                            }
+                            case ALU_ADC:
+                            {
+                                u16 res = (u16)a + (u16)operand + (u16)carry;
+                                regs->A = (u8)res;
+                                regs->F = (((u8)res == 0) ? 0x80 : 0)
+                                        | ((((a & 0x0F) + (operand & 0x0F) + carry) > 0x0F) ? 0x20 : 0)
+                                        | ((res > 0xFF) ? 0x10 : 0);
+                                break;
+                            }
+                            case ALU_SUB:
+                            {
+                                u16 res = (u16)a - (u16)operand;
+                                regs->A = (u8)res;
+                                regs->F = 0x40
+                                        | (((u8)res == 0) ? 0x80 : 0)
+                                        | (((a & 0x0F) < (operand & 0x0F)) ? 0x20 : 0)
+                                        | ((a < operand) ? 0x10 : 0);
+                                break;
+                            }
+                            case ALU_SBC:
+                            {
+                                i64 full = (i64)a - (i64)operand - (i64)carry;
+                                regs->A = (u8)full;
+                                regs->F = 0x40
+                                        | (((u8)full == 0) ? 0x80 : 0)
+                                        | (((a & 0x0F) < ((operand & 0x0F) + carry)) ? 0x20 : 0)
+                                        | ((full < 0) ? 0x10 : 0);
+                                break;
+                            }
+                            case ALU_AND:
+                                regs->A = a & operand;
+                                regs->F = (regs->A == 0) ? 0xA0 : 0x20;
+                                break;
+                            case ALU_XOR:
+                                regs->A = a ^ operand;
+                                regs->F = (regs->A == 0) ? 0x80 : 0x00;
+                                break;
+                            case ALU_OR:
+                                regs->A = a | operand;
+                                regs->F = (regs->A == 0) ? 0x80 : 0x00;
+                                break;
+                            case ALU_CP:
+                            {
+                                u8 diff = (u8)(a - operand);
+                                regs->F = 0x40
+                                        | ((diff == 0) ? 0x80 : 0)
+                                        | (((a & 0x0F) < (operand & 0x0F)) ? 0x20 : 0)
+                                        | ((a < operand) ? 0x10 : 0);
+                                break;
+                            }
+                        }
+                        cycles = info->cycles;
+                        break;
+                    }
+
+                    case OPK_LD_INDR_A:
+                    {
+                        u16 addr = 0xFFFF;
+                        switch (info->arg0)
+                        {
+                            case R16_BC: addr = (((u16)regs->B) << 8) | (u16)regs->C; break;
+                            case R16_DE: addr = (((u16)regs->D) << 8) | (u16)regs->E; break;
+                            case R16_HL: addr = (((u16)regs->H) << 8) | (u16)regs->L; break;
+                            case R16_SP: addr = gb->cpu.SP; break;
+                        }
+                        gb_write8(gb, addr, regs->A);
+                        if (info->arg1 == INDR_INC)
+                        {
+                            u16 nhl = (u16)(addr + 1);
+                            regs->H = (u8)(nhl >> 8); regs->L = (u8)(nhl & 0xFF);
+                        }
+                        else if (info->arg1 == INDR_DEC)
+                        {
+                            u16 nhl = (u16)(addr - 1);
+                            regs->H = (u8)(nhl >> 8); regs->L = (u8)(nhl & 0xFF);
+                        }
+                        cycles = info->cycles;
+                        break;
+                    }
+
+                    case OPK_LD_A_INDR:
+                    {
+                        u16 addr = 0xFFFF;
+                        switch (info->arg0)
+                        {
+                            case R16_BC: addr = (((u16)regs->B) << 8) | (u16)regs->C; break;
+                            case R16_DE: addr = (((u16)regs->D) << 8) | (u16)regs->E; break;
+                            case R16_HL: addr = (((u16)regs->H) << 8) | (u16)regs->L; break;
+                            case R16_SP: addr = gb->cpu.SP; break;
+                        }
+                        regs->A = gb_read8(gb, addr);
+                        if (info->arg1 == INDR_INC)
+                        {
+                            u16 nhl = (u16)(addr + 1);
+                            regs->H = (u8)(nhl >> 8); regs->L = (u8)(nhl & 0xFF);
+                        }
+                        else if (info->arg1 == INDR_DEC)
+                        {
+                            u16 nhl = (u16)(addr - 1);
+                            regs->H = (u8)(nhl >> 8); regs->L = (u8)(nhl & 0xFF);
+                        }
+                        cycles = info->cycles;
+                        break;
+                    }
+
+                    case OPK_MISC_ROT_A:
+                    {
+                        u8 a = regs->A;
+                        u8 old_carry = (regs->F & 0x10) ? 1 : 0;
+                        bool carry = false;
+                        switch (info->arg0)
+                        {
+                            case ROT_A_RLCA:
+                            {
+                                u8 bit7 = (a >> 7) & 1;
+                                regs->A = (u8)((a << 1) | bit7);
+                                carry = (bit7 != 0);
+                                break;
+                            }
+                            case ROT_A_RRCA:
+                            {
+                                u8 bit0 = a & 1;
+                                regs->A = (u8)((a >> 1) | (bit0 << 7));
+                                carry = (bit0 != 0);
+                                break;
+                            }
+                            case ROT_A_RLA:
+                            {
+                                u8 bit7 = (a >> 7) & 1;
+                                regs->A = (u8)((a << 1) | old_carry);
+                                carry = (bit7 != 0);
+                                break;
+                            }
+                            case ROT_A_RRA:
+                            {
+                                u8 bit0 = a & 1;
+                                regs->A = (u8)((a >> 1) | (old_carry << 7));
+                                carry = (bit0 != 0);
+                                break;
+                            }
+                        }
+                        regs->F = carry ? 0x10 : 0x00;
+                        cycles = info->cycles;
+                        break;
+                    }
+
+                    case OPK_LD_A16_SP:
+                    {
+                        gb_write8(gb, imm16, (u8)(gb->cpu.SP & 0xFF));
+                        gb_write8(gb, (u16)(imm16 + 1), (u8)((gb->cpu.SP >> 8) & 0xFF));
+                        cycles = info->cycles;
+                        break;
+                    }
+
+                    case OPK_DAA:
+                    {
+                        u8 a = regs->A;
+                        u8 f = regs->F;
+                        bool n = (f & 0x40) != 0;
+                        bool h = (f & 0x20) != 0;
+                        bool c = (f & 0x10) != 0;
+                        if (!n)
+                        {
+                            if (c || a > 0x99) { a += 0x60; c = true; }
+                            if (h || (a & 0x0F) > 0x09) { a += 0x06; }
+                        }
+                        else
+                        {
+                            if (c) { a -= 0x60; }
+                            if (h) { a -= 0x06; }
+                        }
+                        regs->A = a;
+                        regs->F = (f & 0x40) | ((a == 0) ? 0x80 : 0) | (c ? 0x10 : 0);
+                        cycles = info->cycles;
+                        break;
+                    }
+
+                    case OPK_CPL:
+                        regs->A = (u8)(~regs->A);
+                        regs->F = (regs->F & 0x90) | 0x60;
+                        cycles = info->cycles;
+                        break;
+
+                    case OPK_SCF:
+                        regs->F = (regs->F & 0x80) | 0x10;
+                        cycles = info->cycles;
+                        break;
+
+                    case OPK_CCF:
+                    {
+                        u8 f = regs->F;
+                        regs->F = (f & 0x80) | ((f & 0x10) ? 0 : 0x10);
+                        cycles = info->cycles;
+                        break;
+                    }
+
+                    case OPK_STOP:
+                        gb->cpu.halted = true;
+                        cycles = info->cycles;
+                        break;
+
+                    case OPK_RET:
+                    {
+                        u8 lo = gb_read8(gb, gb->cpu.SP); gb->cpu.SP++;
+                        u8 hi = gb_read8(gb, gb->cpu.SP); gb->cpu.SP++;
+                        gb->cpu.PC = (((u16)hi) << 8) | (u16)lo;
+                        cycles = info->cycles;
+                        break;
+                    }
+
+                    case OPK_RET_COND:
+                    {
+                        u8 f = regs->F;
+                        bool cond = false;
+                        switch (info->arg0)
+                        {
+                            case COND_NZ: cond = (f & 0x80) == 0; break;
+                            case COND_Z:  cond = (f & 0x80) != 0; break;
+                            case COND_NC: cond = (f & 0x10) == 0; break;
+                            case COND_C:  cond = (f & 0x10) != 0; break;
+                        }
+                        if (cond)
+                        {
+                            u8 lo = gb_read8(gb, gb->cpu.SP); gb->cpu.SP++;
+                            u8 hi = gb_read8(gb, gb->cpu.SP); gb->cpu.SP++;
+                            gb->cpu.PC = (((u16)hi) << 8) | (u16)lo;
+                            cycles = info->cycles;
+                        }
+                        else
+                        {
+                            cycles = info->alt_cycles;
+                        }
+                        break;
+                    }
+
+                    case OPK_RETI:
+                    {
+                        u8 lo = gb_read8(gb, gb->cpu.SP); gb->cpu.SP++;
+                        u8 hi = gb_read8(gb, gb->cpu.SP); gb->cpu.SP++;
+                        gb->cpu.PC = (((u16)hi) << 8) | (u16)lo;
+                        gb->cpu.ime = true;
+                        cycles = info->cycles;
+                        break;
+                    }
+
+                    case OPK_JP:
+                        gb->cpu.PC = imm16;
+                        cycles = info->cycles;
+                        break;
+
+                    case OPK_JP_COND:
+                    {
+                        u8 f = regs->F;
+                        bool cond = false;
+                        switch (info->arg0)
+                        {
+                            case COND_NZ: cond = (f & 0x80) == 0; break;
+                            case COND_Z:  cond = (f & 0x80) != 0; break;
+                            case COND_NC: cond = (f & 0x10) == 0; break;
+                            case COND_C:  cond = (f & 0x10) != 0; break;
+                        }
+                        if (cond)
+                        {
+                            gb->cpu.PC = imm16;
+                            cycles = info->cycles;
+                        }
+                        else
+                        {
+                            cycles = info->alt_cycles;
+                        }
+                        break;
+                    }
+
+                    case OPK_JP_HL:
+                        gb->cpu.PC = (((u16)regs->H) << 8) | (u16)regs->L;
+                        cycles = info->cycles;
+                        break;
+
+                    case OPK_CALL:
+                    {
+                        u16 ret = gb->cpu.PC;
+                        gb->cpu.SP--; gb_write8(gb, gb->cpu.SP, (u8)((ret >> 8) & 0xFF));
+                        gb->cpu.SP--; gb_write8(gb, gb->cpu.SP, (u8)(ret & 0xFF));
+                        gb->cpu.PC = imm16;
+                        cycles = info->cycles;
+                        break;
+                    }
+
+                    case OPK_CALL_COND:
+                    {
+                        u8 f = regs->F;
+                        bool cond = false;
+                        switch (info->arg0)
+                        {
+                            case COND_NZ: cond = (f & 0x80) == 0; break;
+                            case COND_Z:  cond = (f & 0x80) != 0; break;
+                            case COND_NC: cond = (f & 0x10) == 0; break;
+                            case COND_C:  cond = (f & 0x10) != 0; break;
+                        }
+                        if (cond)
+                        {
+                            u16 ret = gb->cpu.PC;
+                            gb->cpu.SP--; gb_write8(gb, gb->cpu.SP, (u8)((ret >> 8) & 0xFF));
+                            gb->cpu.SP--; gb_write8(gb, gb->cpu.SP, (u8)(ret & 0xFF));
+                            gb->cpu.PC = imm16;
+                            cycles = info->cycles;
+                        }
+                        else
+                        {
+                            cycles = info->alt_cycles;
+                        }
+                        break;
+                    }
+
+                    case OPK_RST:
+                    {
+                        u16 ret = gb->cpu.PC;
+                        gb->cpu.SP--; gb_write8(gb, gb->cpu.SP, (u8)((ret >> 8) & 0xFF));
+                        gb->cpu.SP--; gb_write8(gb, gb->cpu.SP, (u8)(ret & 0xFF));
+                        gb->cpu.PC = (u16)info->arg0;
+                        cycles = info->cycles;
+                        break;
+                    }
+
+                    case OPK_PUSH:
+                    {
+                        u16 value = 0;
+                        switch (info->arg0)
+                        {
+                            case PP_BC: value = (((u16)regs->B) << 8) | (u16)regs->C; break;
+                            case PP_DE: value = (((u16)regs->D) << 8) | (u16)regs->E; break;
+                            case PP_HL: value = (((u16)regs->H) << 8) | (u16)regs->L; break;
+                            case PP_AF: value = (((u16)regs->A) << 8) | (((u16)regs->F) & 0xF0); break;
+                        }
+                        gb->cpu.SP--; gb_write8(gb, gb->cpu.SP, (u8)((value >> 8) & 0xFF));
+                        gb->cpu.SP--; gb_write8(gb, gb->cpu.SP, (u8)(value & 0xFF));
+                        cycles = info->cycles;
+                        break;
+                    }
+
+                    case OPK_POP:
+                    {
+                        u8 lo = gb_read8(gb, gb->cpu.SP); gb->cpu.SP++;
+                        u8 hi = gb_read8(gb, gb->cpu.SP); gb->cpu.SP++;
+                        switch (info->arg0)
+                        {
+                            case PP_BC: regs->B = hi; regs->C = lo; break;
+                            case PP_DE: regs->D = hi; regs->E = lo; break;
+                            case PP_HL: regs->H = hi; regs->L = lo; break;
+                            case PP_AF: regs->A = hi; regs->F = lo & 0xF0; break;
+                        }
+                        cycles = info->cycles;
+                        break;
+                    }
+
+                    case OPK_DI:
+                        gb->cpu.ime = false;
+                        gb->cpu.ime_enable_pending = false;
+                        cycles = info->cycles;
+                        break;
+
+                    case OPK_EI:
+                        gb->cpu.ime_enable_pending = true;
+                        cycles = info->cycles;
+                        break;
+
+                    case OPK_LDH_A8_A:
+                        gb_write8(gb, (u16)(0xFF00 + (u16)imm8), regs->A);
+                        cycles = info->cycles;
+                        break;
+
+                    case OPK_LDH_A_A8:
+                        regs->A = gb_read8(gb, (u16)(0xFF00 + (u16)imm8));
+                        cycles = info->cycles;
+                        break;
+
+                    case OPK_LD_C_A:
+                        gb_write8(gb, (u16)(0xFF00 + (u16)regs->C), regs->A);
+                        cycles = info->cycles;
+                        break;
+
+                    case OPK_LD_A_C:
+                        regs->A = gb_read8(gb, (u16)(0xFF00 + (u16)regs->C));
+                        cycles = info->cycles;
+                        break;
+
+                    case OPK_LD_A16_A:
+                        gb_write8(gb, imm16, regs->A);
+                        cycles = info->cycles;
+                        break;
+
+                    case OPK_LD_A_A16:
+                        regs->A = gb_read8(gb, imm16);
+                        cycles = info->cycles;
+                        break;
+
+                    case OPK_ADD_SP_R8:
+                    {
+                        i8 offset = (i8)imm8;
+                        u16 sp = gb->cpu.SP;
+                        u8 offset_u8 = (u8)offset;
+                        gb->cpu.SP = (u16)((i64)sp + (i64)offset);
+                        regs->F = ((((sp & 0x0F) + (offset_u8 & 0x0F)) > 0x0F) ? 0x20 : 0)
+                                | ((((sp & 0xFF) + (u16)offset_u8) > 0xFF) ? 0x10 : 0);
+                        cycles = info->cycles;
+                        break;
+                    }
+
+                    case OPK_LD_HL_SP_R8:
+                    {
+                        i8 offset = (i8)imm8;
+                        u16 sp = gb->cpu.SP;
+                        u8 offset_u8 = (u8)offset;
+                        u16 result = (u16)((i64)sp + (i64)offset);
+                        regs->H = (u8)((result >> 8) & 0xFF);
+                        regs->L = (u8)(result & 0xFF);
+                        regs->F = ((((sp & 0x0F) + (offset_u8 & 0x0F)) > 0x0F) ? 0x20 : 0)
+                                | ((((sp & 0xFF) + (u16)offset_u8) > 0xFF) ? 0x10 : 0);
+                        cycles = info->cycles;
+                        break;
+                    }
+
+                    case OPK_LD_SP_HL:
+                        gb->cpu.SP = (((u16)regs->H) << 8) | (u16)regs->L;
+                        cycles = info->cycles;
+                        break;
+
+                    case OPK_CB_SHIFT:
+                    {
+                        u8 sel = info->arg1;
+                        u16 hl = 0;
+                        u8 val = 0;
+                        if (sel == R8_HL_PTR)
+                        {
+                            hl = (((u16)regs->H) << 8) | (u16)regs->L;
+                            val = gb_read8(gb, hl);
+                        }
+                        else
+                        {
+                            val = reg_bytes[sel];
+                        }
+                        u8 result = 0;
+                        bool carry = false;
+                        switch (info->arg0)
+                        {
+                            case CB_RLC:
+                            {
+                                u8 bit7 = (val >> 7) & 1;
+                                result = (u8)((val << 1) | bit7);
+                                carry = bit7 != 0;
+                                break;
+                            }
+                            case CB_RRC:
+                            {
+                                u8 bit0 = val & 1;
+                                result = (u8)((val >> 1) | (bit0 << 7));
+                                carry = bit0 != 0;
+                                break;
+                            }
+                            case CB_RL:
+                            {
+                                u8 old_c = (regs->F & 0x10) ? 1 : 0;
+                                carry = ((val >> 7) & 1) != 0;
+                                result = (u8)((val << 1) | old_c);
+                                break;
+                            }
+                            case CB_RR:
+                            {
+                                u8 old_c = (regs->F & 0x10) ? 1 : 0;
+                                carry = (val & 1) != 0;
+                                result = (u8)((val >> 1) | (old_c << 7));
+                                break;
+                            }
+                            case CB_SLA:
+                                carry = ((val >> 7) & 1) != 0;
+                                result = (u8)(val << 1);
+                                break;
+                            case CB_SRA:
+                                carry = (val & 1) != 0;
+                                result = (u8)((val >> 1) | (val & 0x80));
+                                break;
+                            case CB_SWAP:
+                                result = (u8)(((val & 0x0F) << 4) | ((val >> 4) & 0x0F));
+                                carry = false;
+                                break;
+                            case CB_SRL:
+                                carry = (val & 1) != 0;
+                                result = (u8)(val >> 1);
+                                break;
+                        }
+                        regs->F = ((result == 0) ? 0x80 : 0) | (carry ? 0x10 : 0);
+                        if (sel == R8_HL_PTR)
+                        {
+                            gb_write8(gb, hl, result);
+                        }
+                        else
+                        {
+                            reg_bytes[sel] = result;
+                        }
+                        cycles = info->cycles;
+                        break;
+                    }
+
+                    case OPK_CB_BIT:
+                    {
+                        u8 sel = info->arg1;
+                        u8 val = (sel == R8_HL_PTR)
+                               ? gb_read8(gb, (((u16)regs->H) << 8) | (u16)regs->L)
+                               : reg_bytes[sel];
+                        regs->F = (regs->F & 0x10)
+                                | 0x20
+                                | (((val & (1 << info->arg0)) == 0) ? 0x80 : 0);
+                        cycles = info->cycles;
+                        break;
+                    }
+
+                    case OPK_CB_RES:
+                    {
+                        u8 sel = info->arg1;
+                        if (sel == R8_HL_PTR)
+                        {
+                            u16 hl = (((u16)regs->H) << 8) | (u16)regs->L;
+                            u8 val = (u8)(gb_read8(gb, hl) & ~(1 << info->arg0));
+                            gb_write8(gb, hl, val);
+                        }
+                        else
+                        {
+                            reg_bytes[sel] = (u8)(reg_bytes[sel] & ~(1 << info->arg0));
+                        }
+                        cycles = info->cycles;
+                        break;
+                    }
+
+                    case OPK_CB_SET:
+                    {
+                        u8 sel = info->arg1;
+                        if (sel == R8_HL_PTR)
+                        {
+                            u16 hl = (((u16)regs->H) << 8) | (u16)regs->L;
+                            u8 val = (u8)(gb_read8(gb, hl) | (1 << info->arg0));
+                            gb_write8(gb, hl, val);
+                        }
+                        else
+                        {
+                            reg_bytes[sel] = (u8)(reg_bytes[sel] | (1 << info->arg0));
+                        }
+                        cycles = info->cycles;
+                        break;
+                    }
+
+                    default:
+                        cycles = 1;
+                        break;
+                }
             }
 
-            cycles = gb_exec_main(gb, op);
+            if (ei_pending)
+            {
+                gb->cpu.ime = true;
+                gb->cpu.ime_enable_pending = false;
+            }
+
+            if (!gb->timer.tima_overflow && !(gb->timer.tac & 0x04))
+            {
+                gb->timer.internal_counter = (u16)(gb->timer.internal_counter + (u16)cycles);
+            }
+            else
+            {
+                timer_step(gb, cycles);
+            }
+
+            if (gb->control_state.io_registers.LCDC & LCDC_LCD_ENABLE)
+            {
+                u32 dots = gb->ppu.dot_counter + cycles;
+                gb->ppu.dot_counter = dots;
+                if (dots >= PPU_DOTS_PER_LINE)
+                {
+                    ppu_step(gb, 0);
+                }
+            }
+
+            if (gb->dma.active)
+            {
+                dma_step(gb, cycles);
+            }
+
+            u32 step_c = cycles;
+            if ((gb->control_state.io_registers.IF & gb->control_state.io_registers.IE & 0x1F) != 0)
+            {
+                u32 int_cycles = gb_interrupt_sync(gb);
+                if (int_cycles > 0)
+                {
+                    if (!gb->timer.tima_overflow && !(gb->timer.tac & 0x04))
+                    {
+                        gb->timer.internal_counter = (u16)(gb->timer.internal_counter + (u16)int_cycles);
+                    }
+                    else
+                    {
+                        timer_step(gb, int_cycles);
+                    }
+                    if (gb->control_state.io_registers.LCDC & LCDC_LCD_ENABLE)
+                    {
+                        u32 dots2 = gb->ppu.dot_counter + int_cycles;
+                        gb->ppu.dot_counter = dots2;
+                        if (dots2 >= PPU_DOTS_PER_LINE)
+                        {
+                            ppu_step(gb, 0);
+                        }
+                    }
+                    if (gb->dma.active)
+                    {
+                        dma_step(gb, int_cycles);
+                    }
+                    step_c = step_c + int_cycles;
+                }
+            }
+
+            if (g_state.synth)
+            {
+                g_state.apu_cycles = g_state.apu_cycles + step_c;
+            }
+            total_cycles = total_cycles + step_c;
         }
 
-        if (ei_pending)
-        {
-            gb->cpu.ime = true;
-            gb->cpu.ime_enable_pending = false;
-        }
+        return total_cycles;
+    }
 
-        timer_step(gb, cycles);
-        ppu_step(gb, cycles);
-        dma_step(gb, cycles);
-
-        u32 int_cycles = gb_interrupt_sync(gb);
-        cycles = cycles + int_cycles;
-        return cycles;
+    u32 gb_step(gb_t *gb)
+    {
+        return gb_run_cycles(gb, 1);
     }
     /* GB : END */
 
@@ -3480,150 +4576,224 @@ namespace gameboy
             }
 
             u32 frame_cycles = 0;
-            u32 synth_acc = 0;
+            g_state.apu_cycles = 0;
+            g_state.turbo_frame_div = 0;
             u64 frame_start_us = c::pit_timestamp_us();
             u64 target_us = (u64)GB_FRAME_US;
             u32 dbg_frame_count = 0;
             u64 dbg_second_start = c::pit_timestamp_us();
-            u64 wall_frame_start = c::pit_timestamp_us();
-            u64 audio_epoch = wall_frame_start;
-            bool prev_turbo = false;
+            u64 frame_cpu_us = 0;
+            u64 frame_apu_us = 0;
+            u64 yield_us = 0;
+            u64 sum_cpu_us = 0;
+            u64 sum_apu_us = 0;
+            u64 max_cpu_us = 0;
+            u64 sum_yield_us = 0;
+            u64 sum_blit_us = 0;
+            u64 sum_audio_us = 0;
+            u32 sum_rend = 0;
+            u32 sum_hda = 0;
+            bool prev_turbo = g_state.turbo;
 
             while(g_state.is_running)
             {
-                u32 step_cycles = gb_step(g_state.gameboy);
+                u32 chunk_budget = GB_FRAME_CYCLES - frame_cycles;
+                if (chunk_budget > 2048) { chunk_budget = 2048; }
+
+                u64 cpu_t0 = c::pit_timestamp_us();
+                u32 step_cycles = gb_run_cycles(g_state.gameboy, chunk_budget);
+                frame_cpu_us = frame_cpu_us + (c::pit_timestamp_us() - cpu_t0);
                 frame_cycles = frame_cycles + step_cycles;
 
-                if (g_state.synth)
+                if (g_state.synth && g_state.apu_cycles > 0)
                 {
-                    synth_acc = synth_acc + step_cycles;
-                    if (synth_acc >= 2048)
-                    {
-                        synth_tick(g_state.synth, synth_acc);
-                        synth_acc = 0;
-                    }
+                    u64 apu_t0 = c::pit_timestamp_us();
+                    synth_tick(g_state.synth, g_state.apu_cycles);
+                    g_state.apu_cycles = 0;
+                    frame_apu_us = frame_apu_us + (c::pit_timestamp_us() - apu_t0);
                 }
 
                 if (frame_cycles >= GB_FRAME_CYCLES)
                 {
                     frame_cycles = frame_cycles - GB_FRAME_CYCLES;
 
-                    u64 cpu_end = c::pit_timestamp_us();
-                    u64 cpu_us = cpu_end - wall_frame_start;
-
-                    if (g_state.synth && synth_acc > 0)
-                    {
-                        synth_tick(g_state.synth, synth_acc);
-                        synth_acc = 0;
-                    }
-
-                    // Detect turbo state transitions -- reset audio tracking
-                    // so deficit padding starts fresh after speed change.
-                    if (g_state.turbo != prev_turbo)
-                    {
-                        prev_turbo = g_state.turbo;
-                        if (g_state.synth)
-                        {
-                            g_state.synth->ring_wr = 0;
-                            g_state.synth->ring_rd = 0;
-                            synth_acc = 0;
-                            audio_epoch = c::pit_timestamp_us();
-                        }
-                        frame_start_us = c::pit_timestamp_us();
-                    }
-
-                    // Blit + input BEFORE padding so wall_elapsed captures
-                    // all per-frame overhead (CPU + blit + input).
-                    u64 blit_start = c::pit_timestamp_us();
-                    blit_framebuffer();
-                    handle_input();
-                    u64 blit_end = c::pit_timestamp_us();
-                    u64 blit_us = blit_end - blit_start;
-
-                    // Cumulative deficit padding: match total audio production
-                    // to total DMA consumption since the stream started.
-                    // In turbo, synth produces 3x samples so deficit is always
-                    // zero -- padding is naturally skipped.
-                    if (g_state.synth)
-                    {
-                        u64 wall_now = c::pit_timestamp_us();
-                        wall_frame_start = wall_now;
-
-                        u64 total_us = wall_now - audio_epoch;
-                        u64 needed = total_us * 48 / 1000;
-                        u64 produced = (u64)g_state.synth->ring_wr;
-
-                        if (needed > produced)
-                        {
-                            u32 deficit = (u32)(needed - produced);
-                            if (deficit > 4800)
-                            {
-                                deficit = 4800;
-                            }
-                            u32 deficit_cycles = (u32)((u64)deficit * (u64)SYNTH_CPU_CLOCK / 48000);
-                            synth_tick_pad(g_state.synth, deficit_cycles);
-                        }
-                    }
+                    u64 cpu_us = frame_cpu_us;
+                    u64 apu_us = frame_apu_us;
+                    frame_cpu_us = 0;
+                    frame_apu_us = 0;
 
                     u64 audio_us = 0;
                     u32 dbg_rendered = 0;
                     u32 dbg_hda_written = 0;
-                    if (g_state.synth)
+                    u64 blit_us = 0;
+
+                    if (!g_state.turbo)
                     {
-                        u64 audio_start = c::pit_timestamp_us();
-                        i16 audio_buf[GB_AUDIO_FRAMES * 2];
-
-                        // Drain ring buffer in chunks -- may contain more than
-                        // GB_AUDIO_FRAMES samples after padding.
-                        u32 ring_avail = g_state.synth->ring_wr - g_state.synth->ring_rd;
-                        while (ring_avail > 0)
+                        // 1x mode: Render and submit audio BEFORE blit_framebuffer() so waking
+                        // Compositor does not cause g_jit_poll preemption inside synth_render.
+                        if (g_state.synth)
                         {
-                            u32 to_render = ring_avail;
-                            if (to_render > (u32)GB_AUDIO_FRAMES)
+                            u64 audio_start = c::pit_timestamp_us();
+                            i32 hda_q_raw = c::hda_stream_queued_frames();
+                            if (hda_q_raw >= 0)
                             {
-                                to_render = (u32)GB_AUDIO_FRAMES;
-                            }
-                            u32 rendered = synth_render(g_state.synth, audio_buf, to_render);
-                            dbg_rendered = dbg_rendered + rendered;
-                            if (rendered == 0) { break; }
+                                u32 hda_q = (u32)hda_q_raw;
+                                u32 ring_avail = g_state.synth->ring_wr - g_state.synth->ring_rd;
+                                u32 total_q = hda_q + ring_avail;
 
-                            // In turbo, decimate by 3: keep every 3rd stereo
-                            // frame so HDA plays audio at 3x speed.
-                            if (g_state.turbo && rendered > 1)
-                            {
-                                u32 dec = 0;
-                                for (u32 i = 0; i < rendered; i = i + 3)
+                                // Keep total queued audio in [1200, 3200] frames (~25..67 ms)
+                                if (total_q < 1200)
                                 {
-                                    audio_buf[dec * 2]     = audio_buf[i * 2];
-                                    audio_buf[dec * 2 + 1] = audio_buf[i * 2 + 1];
-                                    dec++;
+                                    u32 deficit = 1600 - total_q;
+                                    if (deficit > 804)
+                                    {
+                                        deficit = 804;
+                                    }
+                                    u32 deficit_cycles = (u32)((u64)deficit * (u64)SYNTH_CPU_CLOCK / 48000);
+                                    synth_tick_pad(g_state.synth, deficit_cycles);
                                 }
-                                rendered = dec;
-                            }
+                                else if (total_q > 2800 && ring_avail > 16)
+                                {
+                                    // Gently trim clock-skew overproduction so queue stays around 1600..2800
+                                    u32 drop = total_q - 2400;
+                                    if (drop > 32) { drop = 32; }
+                                    if (drop > ring_avail) { drop = ring_avail; }
+                                    g_state.synth->ring_rd = g_state.synth->ring_rd + drop;
+                                }
 
-                            u32 audio_bytes = rendered * 4;
-                            u32 audio_written = 0;
-                            while (audio_written < audio_bytes)
-                            {
-                                i32 w = c::hda_stream_write((u8 *)audio_buf + audio_written, audio_bytes - audio_written);
-                                if (w <= 0) { break; }
-                                audio_written = audio_written + (u32)w;
-                            }
-                            dbg_hda_written = dbg_hda_written + audio_written;
-                            if (audio_written < audio_bytes)
-                            {
-                                // HDA buffer full -- push unwritten frames back
-                                // into the ring so they're sent next frame instead
-                                // of being silently lost (which causes pops).
-                                u32 unwritten_frames = (audio_bytes - audio_written) / 4;
-                                g_state.synth->ring_rd = g_state.synth->ring_rd - unwritten_frames;
-                                break;
-                            }
+                                i16 audio_buf[GB_AUDIO_FRAMES * 2];
+                                ring_avail = g_state.synth->ring_wr - g_state.synth->ring_rd;
+                                while (ring_avail > 0)
+                                {
+                                    u32 to_render = ring_avail;
+                                    if (to_render > (u32)GB_AUDIO_FRAMES)
+                                    {
+                                        to_render = (u32)GB_AUDIO_FRAMES;
+                                    }
+                                    u32 rendered = synth_render(g_state.synth, audio_buf, to_render);
+                                    dbg_rendered = dbg_rendered + rendered;
+                                    if (rendered == 0) { break; }
 
-                            ring_avail = g_state.synth->ring_wr - g_state.synth->ring_rd;
+                                    u32 audio_bytes = rendered * 4;
+                                    u32 audio_written = 0;
+                                    while (audio_written < audio_bytes)
+                                    {
+                                        i32 w = c::hda_stream_write((u8 *)audio_buf + audio_written, audio_bytes - audio_written);
+                                        if (w <= 0) { break; }
+                                        audio_written = audio_written + (u32)w;
+                                    }
+                                    dbg_hda_written = dbg_hda_written + audio_written;
+                                    if (audio_written < audio_bytes)
+                                    {
+                                        u32 unwritten_frames = (audio_bytes - audio_written) / 4;
+                                        g_state.synth->ring_rd = g_state.synth->ring_rd - unwritten_frames;
+                                        break;
+                                    }
+
+                                    ring_avail = g_state.synth->ring_wr - g_state.synth->ring_rd;
+                                }
+                            }
+                            else
+                            {
+                                // Headless fallback: keep ring drained so it doesn't stall/overflow
+                                g_state.synth->ring_rd = g_state.synth->ring_wr;
+                            }
+                            audio_us = c::pit_timestamp_us() - audio_start;
                         }
-                        audio_us = c::pit_timestamp_us() - audio_start;
+
+                        u64 blit_start = c::pit_timestamp_us();
+                        blit_framebuffer();
+                        handle_input();
+                        blit_us = c::pit_timestamp_us() - blit_start;
                     }
+                    else if (g_state.turbo_frame_div == 2)
+                    {
+                        // Turbo 3rd frame: queue-driven box-filtered audio + blit + input
+                        if (g_state.synth)
+                        {
+                            u64 audio_start = c::pit_timestamp_us();
+                            i32 hda_q_raw = c::hda_stream_queued_frames();
+                            if (hda_q_raw >= 0)
+                            {
+                                u32 hda_q = (u32)hda_q_raw;
+                                u32 in_frames = g_state.synth->ring_wr - g_state.synth->ring_rd;
+                                if (in_frames > 0)
+                                {
+                                    if (hda_q < 2800)
+                                    {
+                                        u32 out_frames = (hda_q < 2400) ? (2400 - hda_q) : 256;
+                                        if (out_frames < 256) { out_frames = 256; }
+                                        u32 max_out = (in_frames < 2048) ? in_frames : 2048;
+                                        if (out_frames > max_out) { out_frames = max_out; }
+
+                                        i16 audio_buf[2048 * 2];
+                                        i16 *ring = g_state.synth->ring;
+                                        u32 rd_base = g_state.synth->ring_rd;
+                                        for (u32 o = 0; o < out_frames; o++)
+                                        {
+                                            u32 s_idx = (o * in_frames) / out_frames;
+                                            u32 e_idx = ((o + 1) * in_frames) / out_frames;
+                                            if (e_idx <= s_idx) { e_idx = s_idx + 1; }
+                                            if (e_idx > in_frames) { e_idx = in_frames; }
+                                            i32 sum_l = 0;
+                                            i32 sum_r = 0;
+                                            u32 cnt = e_idx - s_idx;
+                                            for (u32 j = s_idx; j < e_idx; j++)
+                                            {
+                                                u32 ridx = ((rd_base + j) & SYNTH_RING_MASK) * 2;
+                                                sum_l = sum_l + (i32)ring[ridx];
+                                                sum_r = sum_r + (i32)ring[ridx + 1];
+                                            }
+                                            audio_buf[o * 2]     = (i16)(sum_l / (i32)cnt);
+                                            audio_buf[o * 2 + 1] = (i16)(sum_r / (i32)cnt);
+                                        }
+                                        g_state.synth->ring_rd = rd_base + in_frames;
+                                        dbg_rendered = out_frames;
+
+                                        u32 audio_bytes = out_frames * 4;
+                                        u32 audio_written = 0;
+                                        while (audio_written < audio_bytes)
+                                        {
+                                            i32 w = c::hda_stream_write((u8 *)audio_buf + audio_written, audio_bytes - audio_written);
+                                            if (w <= 0) { break; }
+                                            audio_written = audio_written + (u32)w;
+                                        }
+                                        dbg_hda_written = audio_written;
+                                    }
+                                    else
+                                    {
+                                        g_state.synth->ring_rd = g_state.synth->ring_wr;
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                g_state.synth->ring_rd = g_state.synth->ring_wr;
+                            }
+                            audio_us = c::pit_timestamp_us() - audio_start;
+                        }
+
+                        u64 blit_start = c::pit_timestamp_us();
+                        blit_framebuffer();
+                        handle_input();
+                        blit_us = c::pit_timestamp_us() - blit_start;
+                    }
+                    else
+                    {
+                        // Turbo div == 0 or 1: skip PPU render, HDA drain, blit, yield, sleep
+                        u64 inp_start = c::pit_timestamp_us();
+                        handle_input();
+                        blit_us = c::pit_timestamp_us() - inp_start;
+                    }
+
+                    sum_cpu_us   = sum_cpu_us + cpu_us;
+                    sum_apu_us   = sum_apu_us + apu_us;
+                    if (cpu_us > max_cpu_us) { max_cpu_us = cpu_us; }
+                    sum_yield_us = sum_yield_us + yield_us;
+                    sum_blit_us  = sum_blit_us + blit_us;
+                    sum_audio_us = sum_audio_us + audio_us;
+                    sum_rend     = sum_rend + dbg_rendered;
+                    sum_hda      = sum_hda + dbg_hda_written;
 
                     u64 now_us = c::pit_timestamp_us();
 
@@ -3632,32 +4802,64 @@ namespace gameboy
                     {
                         u64 sec_elapsed = now_us - dbg_second_start;
                         u32 ring_fill = 0;
-                        u8 pwr = 0;
+                        i32 hda_q_now = c::hda_stream_queued_frames();
                         if (g_state.synth)
                         {
                             ring_fill = g_state.synth->ring_wr - g_state.synth->ring_rd;
-                            pwr = g_state.synth->power ? 1 : 0;
                         }
                         u8 dbg_buf[256];
-                        c::snprintf(dbg_buf, 256, "GBPERF:60f=%lu cpu=%lu blit=%lu audio=%lu rend=%u hda=%u pwr=%u ring=%u\r\n", sec_elapsed, cpu_us, blit_us, audio_us, dbg_rendered, dbg_hda_written, (u32)pwr, ring_fill);
+                        c::snprintf(dbg_buf, 256,
+                            "GBPERF:60f=%lu cpu=%lu apu=%lu max=%lu yield=%lu blit=%lu audio=%lu rend=%u hda=%u q=%d ring=%u\r\n",
+                            sec_elapsed,
+                            sum_cpu_us / 60, sum_apu_us / 60, max_cpu_us,
+                            sum_yield_us / 60, sum_blit_us / 60, sum_audio_us / 60,
+                            sum_rend / 60, sum_hda / 60,
+                            hda_q_now, ring_fill);
                         c::dbg_log(dbg_buf);
                         dbg_frame_count = 0;
                         dbg_second_start = now_us;
+                        sum_cpu_us = 0;
+                        sum_apu_us = 0;
+                        max_cpu_us = 0;
+                        sum_yield_us = 0;
+                        sum_blit_us = 0;
+                        sum_audio_us = 0;
+                        sum_rend = 0;
+                        sum_hda = 0;
                     }
 
-                    // Frame pacing: yield once for responsiveness, then busy-spin.
-                    // In turbo mode, run at 3x speed (target / 3).
-                    u64 pace_us = g_state.turbo ? target_us / 3 : target_us;
-                    c::task_yield();
-                    u64 deadline_us = frame_start_us + pace_us;
-                    while (c::pit_timestamp_us() < deadline_us)
+                    if (g_state.turbo != prev_turbo)
                     {
+                        prev_turbo = g_state.turbo;
+                        g_state.turbo_frame_div = 0;
+                        if (g_state.synth)
+                        {
+                            g_state.synth->ring_wr = 0;
+                            g_state.synth->ring_rd = 0;
+                        }
+                        g_state.apu_cycles = 0;
+                        frame_start_us = c::pit_timestamp_us();
+                        yield_us = 0;
                     }
-                    frame_start_us = frame_start_us + pace_us;
-                    u64 now_check = c::pit_timestamp_us();
-                    if (now_check > frame_start_us + pace_us * 2)
+                    else if (!g_state.turbo || g_state.turbo_frame_div == 2)
                     {
-                        frame_start_us = now_check;
+                        u64 yield_start = c::pit_timestamp_us();
+                        c::task_yield();
+                        yield_us = c::pit_timestamp_us() - yield_start;
+                        u64 deadline_us = frame_start_us + target_us;
+                        c::task_sleep_until(deadline_us);
+                        frame_start_us = frame_start_us + target_us;
+                        u64 now_check = c::pit_timestamp_us();
+                        if (now_check > frame_start_us + (target_us / 2))
+                        {
+                            frame_start_us = now_check;
+                        }
+                        g_state.turbo_frame_div = 0;
+                    }
+                    else
+                    {
+                        yield_us = 0;
+                        g_state.turbo_frame_div = (u8)(g_state.turbo_frame_div + 1);
                     }
                 }
             }
@@ -3807,16 +5009,16 @@ namespace gameboy
         }
         else
         {
-            c::win_set_resizable(g_state.window, true);
-            c::wm_resize(g_state.window, GB_WIN_WIDTH * GB_WIN_SCALE, GB_WIN_HEIGHT * GB_WIN_SCALE);
+            c::win_set_resizable((u8 *)g_state.window, true);
+            c::win_resize((u8 *)g_state.window, GB_WIN_WIDTH * GB_WIN_SCALE, GB_WIN_HEIGHT * GB_WIN_SCALE);
         }
 
-        g_state.canvas = c::win_canvas(g_state.window);
+        g_state.canvas = c::win_canvas((u8 *)g_state.window);
 
-        c::win_set_resizable(g_state.window, false);
-        c::wm_move(g_state.window, 192, 70);
-        c::wm_set_always_on_top(g_state.window, true);
-        c::wm_focus(g_state.window);
+        c::win_set_resizable((u8 *)g_state.window, false);
+        c::win_move((u8 *)g_state.window, 192, 70);
+        c::win_set_always_on_top((u8 *)g_state.window, 1);
+        c::win_focus((u8 *)g_state.window);
 
         c::memset(g_state.gameboy->vram, 0, 0x2000);
         c::memset(g_state.gameboy->wram, 0, 0x2000);
@@ -3835,7 +5037,7 @@ namespace gameboy
             synth_write(g_state.synth, 0xFF24, 0x77);  // NR50: max volume L+R
             synth_write(g_state.synth, 0xFF25, 0xF3);  // NR51: default panning
 
-            i32 sret = c::hda_stream_open(48000, 16, 2, 8192);
+            i32 sret = c::hda_stream_open(48000, 16, 2, 2048);
             if (sret < 0)
             {
                 " ~ AUDIO: hda_stream_open failed (%d), audio disabled\n", sret;
@@ -3844,6 +5046,8 @@ namespace gameboy
             }
         }
 
+        g_state.joypad_buttons = 0xFF;
+        g_state.joypad_directions = 0xFF;
         g_state.should_run = true;
 
         return true;
@@ -3896,8 +5100,8 @@ namespace gameboy
         if(g_state.window)
         {
             c::dbg_log("DBG:play:wm-destroy\r\n");
-            c::wm_set_always_on_top(g_state.window, false);
-            c::wm_destroy(g_state.window);
+            c::win_set_always_on_top((u8 *)g_state.window, 0);
+            c::win_destroy((u8 *)g_state.window);
             g_state.window = (window_t *)0;
             g_state.canvas = (canvas_t *)0;
         }
@@ -3910,6 +5114,8 @@ namespace gameboy
         g_state.is_running = false;
         g_state.should_run = false;
         g_state.turbo = false;
+        g_state.turbo_frame_div = 0;
+        g_state.apu_cycles = 0;
 
         c::dbg_log("DBG:play:done\r\n");
         "Closing MOSL GB EMU!!!\n\n";

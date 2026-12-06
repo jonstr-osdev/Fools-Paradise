@@ -778,8 +778,14 @@ static void _lex_preproc(compiler_ctx_t *cc)
             {
                 memcpy(gv->str, mname, nlen);
             }
-            gv->type = HTT_GLBL_VAR;
             gv->var_class = expr_class ? expr_class : type_from_name("i64");
+            gv->type = HTT_GLBL_VAR;
+            if (gv->var_class && gv->var_class->ptr_stars_cnt == 0
+                && gv->var_class->raw_type != RT_F64
+                && gv->var_class->raw_type != RT_STRUCT)
+            {
+                gv->type = HTT_GLBL_VAR | HTT_CONST_VAL;
+            }
             gv->data_addr = calloc(1, sizeof(i64));
             if (gv->data_addr)
             {

@@ -1,0 +1,413 @@
+// test_gb_core.mosl -- Game Boy SM83 CPU, HALT fast-forward & APU equivalence tests
+#include "/tests/unit/module/harness.mosl"
+#include "/projects/gb_emu/gb.mosl"
+
+_mod_start("GB_CORE");
+
+void _gb_test_setup_rom(gameboy::gb_t *gb, u8 *rom, u32 rom_sz)
+{
+    gb->cart.data = rom;
+    gb->cart.len  = (i64)rom_sz;
+    gb->mbc.type  = MBC_NONE;
+    gb->mbc.rom_bank0_offset = 0;
+    gb->mbc.rom_bank_offset  = 0x4000;
+    gameboy::cpu_set_post_boot_rom_state(&gb->cpu);
+}
+
+void test_gb_registers_and_stack()
+{
+    _section("GB REGISTERS & STACK");
+
+    gameboy::gb_t *gb = gameboy::gb_new();
+    _check((u64)gb != 0, "gb_new non-null");
+
+    // 1. Verify registers_t field offsets match r8_sel_t (B=0,C=1,D=2,E=3,H=4,L=5,F=6,A=7)
+    gameboy::registers_t *r = &gb->cpu.registers;
+    u64 base = (u64)r;
+    _check_eq((i64)((u64)&r->B - base), 0, "regs offset: B=0");
+    _check_eq((i64)((u64)&r->C - base), 1, "regs offset: C=1");
+    _check_eq((i64)((u64)&r->D - base), 2, "regs offset: D=2");
+    _check_eq((i64)((u64)&r->E - base), 3, "regs offset: E=3");
+    _check_eq((i64)((u64)&r->H - base), 4, "regs offset: H=4");
+    _check_eq((i64)((u64)&r->L - base), 5, "regs offset: L=5");
+    _check_eq((i64)((u64)&r->F - base), 6, "regs offset: F=6");
+    _check_eq((i64)((u64)&r->A - base), 7, "regs offset: A=7");
+
+    // 2. cpu_write_r8 / cpu_read_r8 across all registers + [HL]
+    gameboy::cpu_write_r8(gb, gameboy::R8_B, 0x11);
+    gameboy::cpu_write_r8(gb, gameboy::R8_C, 0x22);
+    gameboy::cpu_write_r8(gb, gameboy::R8_D, 0x33);
+    gameboy::cpu_write_r8(gb, gameboy::R8_E, 0x44);
+    gameboy::cpu_write_r8(gb, gameboy::R8_H, 0xC0);
+    gameboy::cpu_write_r8(gb, gameboy::R8_L, 0x05);
+    gameboy::cpu_write_r8(gb, gameboy::R8_A, 0x77);
+    gameboy::cpu_write_r8(gb, gameboy::R8_HL_PTR, 0x99);
+
+    _check_eq(r->B, 0x11, "cpu_write_r8 B");
+    _check_eq(r->C, 0x22, "cpu_write_r8 C");
+    _check_eq(r->D, 0x33, "cpu_write_r8 D");
+    _check_eq(r->E, 0x44, "cpu_write_r8 E");
+    _check_eq(r->H, 0xC0, "cpu_write_r8 H");
+    _check_eq(r->L, 0x05, "cpu_write_r8 L");
+    _check_eq(r->A, 0x77, "cpu_write_r8 A");
+    _check_eq(gb->wram[0x0005], 0x99, "cpu_write_r8 [HL] -> WRAM");
+
+    _check_eq(gameboy::cpu_read_r8(gb, gameboy::R8_B), 0x11, "cpu_read_r8 B");
+    _check_eq(gameboy::cpu_read_r8(gb, gameboy::R8_C), 0x22, "cpu_read_r8 C");
+    _check_eq(gameboy::cpu_read_r8(gb, gameboy::R8_D), 0x33, "cpu_read_r8 D");
+    _check_eq(gameboy::cpu_read_r8(gb, gameboy::R8_E), 0x44, "cpu_read_r8 E");
+    _check_eq(gameboy::cpu_read_r8(gb, gameboy::R8_H), 0xC0, "cpu_read_r8 H");
+    _check_eq(gameboy::cpu_read_r8(gb, gameboy::R8_L), 0x05, "cpu_read_r8 L");
+    _check_eq(gameboy::cpu_read_r8(gb, gameboy::R8_A), 0x77, "cpu_read_r8 A");
+    _check_eq(gameboy::cpu_read_r8(gb, gameboy::R8_HL_PTR), 0x99, "cpu_read_r8 [HL]");
+
+    // 3. 16-bit pairs & AF low-nibble mask
+    gameboy::registers_set_AF(r, 0xABFF);
+    _check_hex(gameboy::registers_get_AF(r), 0xABF0, "AF masks lower nibble");
+    gameboy::registers_set_BC(r, 0x1234);
+    _check_hex(gameboy::registers_get_BC(r), 0x1234, "BC get/set");
+    gameboy::registers_set_DE(r, 0x5678);
+    _check_hex(gameboy::registers_get_DE(r), 0x5678, "DE get/set");
+    gameboy::registers_set_HL(r, 0xC123);
+    _check_hex(gameboy::registers_get_HL(r), 0xC123, "HL get/set");
+
+    // 4. PUSH / POP via ROM opcodes in gb_run_cycles
+    u8 *rom = (u8 *)malloc(32768);
+    c::memset(rom, 0, 32768);
+    rom[0x0100] = 0xC5; // PUSH BC
+    rom[0x0101] = 0xD5; // PUSH DE
+    rom[0x0102] = 0xE1; // POP HL -> should get DE (0x5678)
+    rom[0x0103] = 0xF1; // POP AF -> should get BC & 0xFFF0 (0x1230)
+
+    _gb_test_setup_rom(gb, rom, 32768);
+    gameboy::registers_set_BC(r, 0x1234);
+    gameboy::registers_set_DE(r, 0x5678);
+    gb->cpu.SP = 0xDFF0;
+    gb->control_state.io_registers.LCDC = 0x00;
+
+    u32 cyc = gameboy::gb_run_cycles(gb, 56);
+    _check_eq(cyc, 56, "PUSH/POP cycles = 56");
+    _check_hex(gameboy::registers_get_HL(r), 0x5678, "POP HL == pushed DE");
+    _check_hex(gameboy::registers_get_AF(r), 0x1230, "POP AF == pushed BC masked");
+    _check_hex(gb->cpu.SP, 0xDFF0, "SP restored after balanced PUSH/POP");
+
+    gb->cart.data = (u8 *)0;
+    free(rom);
+    gameboy::gb_free(gb);
+}
+
+void test_gb_alu_cb_and_flags()
+{
+    _section("GB ALU, DAA, CB & STACK FLAGS");
+
+    gameboy::gb_t *gb = gameboy::gb_new();
+    u8 *rom = (u8 *)malloc(32768);
+    c::memset(rom, 0, 32768);
+
+    _gb_test_setup_rom(gb, rom, 32768);
+    gb->control_state.io_registers.LCDC = 0x00;
+
+    // ADD: 0x0F + 0x01 = 0x10 -> Z=0, N=0, H=1, C=0 (0x20)
+    gb->cpu.registers.A = 0x0F;
+    gb->cpu.registers.F = 0x00;
+    gameboy::alu_execute(gb, gameboy::ALU_ADD, 0x01);
+    _check_hex(gb->cpu.registers.A, 0x10, "ALU_ADD 0x0F+0x01 = 0x10");
+    _check_hex(gb->cpu.registers.F, 0x20, "ALU_ADD flags H=1");
+
+    // ADD overflow: 0xFF + 0x01 = 0x00 -> Z=1, N=0, H=1, C=1 (0xB0)
+    gb->cpu.registers.A = 0xFF;
+    gameboy::alu_execute(gb, gameboy::ALU_ADD, 0x01);
+    _check_hex(gb->cpu.registers.A, 0x00, "ALU_ADD 0xFF+0x01 = 0x00");
+    _check_hex(gb->cpu.registers.F, 0xB0, "ALU_ADD flags Z=1,H=1,C=1");
+
+    // ADC with carry: 0x0F + 0x00 + C(1) = 0x10 -> H=1 (0x20)
+    gb->cpu.registers.A = 0x0F;
+    gb->cpu.registers.F = 0x10;
+    gameboy::alu_execute(gb, gameboy::ALU_ADC, 0x00);
+    _check_hex(gb->cpu.registers.A, 0x10, "ALU_ADC 0x0F+0+1 = 0x10");
+    _check_hex(gb->cpu.registers.F, 0x20, "ALU_ADC flags H=1");
+
+    // SUB borrow: 0x00 - 0x01 = 0xFF -> Z=0, N=1, H=1, C=1 (0x70)
+    gb->cpu.registers.A = 0x00;
+    gameboy::alu_execute(gb, gameboy::ALU_SUB, 0x01);
+    _check_hex(gb->cpu.registers.A, 0xFF, "ALU_SUB 0x00-0x01 = 0xFF");
+    _check_hex(gb->cpu.registers.F, 0x70, "ALU_SUB flags N=1,H=1,C=1");
+
+    // SBC: 0x10 - 0x0F - C(1) = 0x00 -> Z=1, N=1, H=1, C=0 (0xE0)
+    gb->cpu.registers.A = 0x10;
+    gb->cpu.registers.F = 0x10;
+    gameboy::alu_execute(gb, gameboy::ALU_SBC, 0x0F);
+    _check_hex(gb->cpu.registers.A, 0x00, "ALU_SBC 0x10-0x0F-1 = 0x00");
+    _check_hex(gb->cpu.registers.F, 0xE0, "ALU_SBC flags Z=1,N=1,H=1");
+
+    // AND / XOR / OR / CP
+    gb->cpu.registers.A = 0xF0;
+    gameboy::alu_execute(gb, gameboy::ALU_AND, 0x0F);
+    _check_hex(gb->cpu.registers.A, 0x00, "ALU_AND = 0");
+    _check_hex(gb->cpu.registers.F, 0xA0, "ALU_AND flags Z=1,H=1");
+
+    gb->cpu.registers.A = 0xAA;
+    gameboy::alu_execute(gb, gameboy::ALU_XOR, 0x55);
+    _check_hex(gb->cpu.registers.A, 0xFF, "ALU_XOR = 0xFF");
+    _check_hex(gb->cpu.registers.F, 0x00, "ALU_XOR flags 0");
+
+    gb->cpu.registers.A = 0x00;
+    gameboy::alu_execute(gb, gameboy::ALU_OR, 0x00);
+    _check_hex(gb->cpu.registers.F, 0x80, "ALU_OR flags Z=1");
+
+    gb->cpu.registers.A = 0x42;
+    gameboy::alu_execute(gb, gameboy::ALU_CP, 0x42);
+    _check_hex(gb->cpu.registers.A, 0x42, "ALU_CP preserves A");
+    _check_hex(gb->cpu.registers.F, 0xC0, "ALU_CP equal flags Z=1,N=1");
+
+    // CB shifts
+    gb->cpu.registers.F = 0x10; // C=1
+    u8 rlc = gameboy::cb_shift_execute(gb, gameboy::CB_RLC, 0x80);
+    _check_hex(rlc, 0x01, "CB_RLC 0x80 = 0x01");
+    _check_hex(gb->cpu.registers.F, 0x10, "CB_RLC C=1");
+
+    gb->cpu.registers.F = 0x10; // old C=1
+    u8 rr = gameboy::cb_shift_execute(gb, gameboy::CB_RR, 0x00);
+    _check_hex(rr, 0x80, "CB_RR 0x00 with C=1 -> 0x80");
+    _check_hex(gb->cpu.registers.F, 0x00, "CB_RR C=0");
+
+    u8 swp = gameboy::cb_shift_execute(gb, gameboy::CB_SWAP, 0x3A);
+    _check_hex(swp, 0xA3, "CB_SWAP 0x3A = 0xA3");
+    _check_hex(gb->cpu.registers.F, 0x00, "CB_SWAP flags 0");
+
+    // Run instruction sequence for DAA, CB BIT, ADD SP r8, LD HL SP+r8
+    rom[0x0100] = 0x3E; rom[0x0101] = 0x15; // LD A, 0x15
+    rom[0x0102] = 0xC6; rom[0x0103] = 0x27; // ADD A, 0x27 -> 0x3C (H=0)
+    rom[0x0104] = 0x27;                   // DAA -> 0x42
+    rom[0x0105] = 0x37;                   // SCF -> C=1, N=0, H=0
+    rom[0x0106] = 0xCB; rom[0x0107] = 0x47; // BIT 0, A (0x42 bit0=0 -> Z=1,N=0,H=1,C preserved=1 -> 0xB0)
+    rom[0x0108] = 0xE8; rom[0x0109] = 0xFF; // ADD SP, -1 (SP=0xD00F + 0xFF -> H=1, C=1 -> 0x30, SP=0xD00E)
+    rom[0x010A] = 0xF8; rom[0x010B] = 0x02; // LD HL, SP+2 (0xD00E + 2 = 0xD010, H=1, C=0 -> 0x20)
+
+    _gb_test_setup_rom(gb, rom, 32768);
+    gb->cpu.SP = 0xD00F;
+    gameboy::gb_run_cycles(gb, 16); // LD A + ADD A
+    gameboy::gb_run_cycles(gb, 4);  // DAA
+    _check_hex(gb->cpu.registers.A, 0x42, "DAA: 0x15 + 0x27 -> 0x42");
+    gameboy::gb_run_cycles(gb, 12); // SCF + BIT 0, A
+    _check_hex(gb->cpu.registers.F, 0xB0, "CB BIT preserves C, sets Z=1,H=1");
+    gameboy::gb_run_cycles(gb, 16); // ADD SP, -1
+    _check_hex(gb->cpu.SP, 0xD00E, "ADD SP, -1 -> 0xD00E");
+    _check_hex(gb->cpu.registers.F, 0x30, "ADD SP, -1 flags H=1,C=1");
+    gameboy::gb_run_cycles(gb, 12); // LD HL, SP+2
+    _check_hex(gameboy::registers_get_HL(&gb->cpu.registers), 0xD010, "LD HL, SP+2 -> 0xD010");
+    _check_hex(gb->cpu.registers.F, 0x20, "LD HL, SP+2 flags H=1,C=0");
+
+    gb->cart.data = (u8 *)0;
+    free(rom);
+    gameboy::gb_free(gb);
+}
+
+void _gb_setup_twin_halt_program(gameboy::gb_t *gb, u8 *rom, u8 ie_mask, bool use_lyc, bool use_timer)
+{
+    _gb_test_setup_rom(gb, rom, 32768);
+    gb->cpu.SP = 0xDFF0;
+    gb->cpu.ime = false;
+    gb->cpu.ime_enable_pending = false;
+    gb->cpu.halted = false;
+    gb->cpu.halt_bug = false;
+    gb->cpu.registers.A = 0;
+    gb->cpu.registers.B = 0;
+    gb->cpu.registers.C = 0;
+    gb->control_state.io_registers.IF = 0x00;
+    gb->control_state.io_registers.IE = ie_mask;
+    gb->control_state.io_registers.LCDC = 0x81; // LCD on, BG on
+    gb->control_state.io_registers.LY = 0;
+    gb->control_state.io_registers.LYC = use_lyc ? 5 : 200;
+    gb->control_state.io_registers.STAT = use_lyc ? 0x40 : 0x00;
+    gb->ppu.dot_counter = 0;
+    gb->timer.internal_counter = 0x0013;
+    gb->timer.tma = 0x80;
+    gb->timer.tima = use_timer ? 0xEC : 0x00;
+    gb->timer.tac = use_timer ? 0x05 : 0x00;
+    gb->timer.tima_overflow = false;
+}
+
+void _gb_check_twin_eq(gameboy::gb_t *g1, gameboy::gb_t *g2, u32 c1, u32 c2, u8 *tag)
+{
+    _check_eq(c1, c2, tag);
+    _check_eq(g1->cpu.PC, g2->cpu.PC, tag);
+    _check_eq(g1->cpu.SP, g2->cpu.SP, tag);
+    _check_eq(g1->cpu.registers.A, g2->cpu.registers.A, tag);
+    _check_eq(g1->cpu.registers.B, g2->cpu.registers.B, tag);
+    _check_eq(g1->cpu.registers.C, g2->cpu.registers.C, tag);
+    _check_eq(g1->cpu.registers.F, g2->cpu.registers.F, tag);
+    _check_eq(g1->cpu.halted ? 1 : 0, g2->cpu.halted ? 1 : 0, tag);
+    _check_eq(g1->cpu.ime ? 1 : 0, g2->cpu.ime ? 1 : 0, tag);
+    _check_eq(g1->ppu.dot_counter, g2->ppu.dot_counter, tag);
+    _check_eq(g1->control_state.io_registers.LY, g2->control_state.io_registers.LY, tag);
+    _check_eq(g1->control_state.io_registers.STAT, g2->control_state.io_registers.STAT, tag);
+    _check_eq(g1->control_state.io_registers.IF, g2->control_state.io_registers.IF, tag);
+    _check_eq(g1->timer.internal_counter, g2->timer.internal_counter, tag);
+    _check_eq(g1->timer.tima, g2->timer.tima, tag);
+    _check_eq(g1->timer.tima_overflow ? 1 : 0, g2->timer.tima_overflow ? 1 : 0, tag);
+    _check_eq(g1->hram[0], g2->hram[0], tag);
+}
+
+void test_gb_halt_fast_forward_equivalence()
+{
+    _section("GB HALT FAST-FORWARD EQUIVALENCE");
+
+    gb_synth_t *saved_synth = gameboy::g_state.synth;
+    u32 saved_apu_cyc = gameboy::g_state.apu_cycles;
+    gameboy::g_state.synth = (gb_synth_t *)0;
+    gameboy::g_state.apu_cycles = 0;
+
+    u8 *rom = (u8 *)malloc(32768);
+    c::memset(rom, 0, 32768);
+    // Main: 0x0100: EI; HALT; NOP; JR -4 (back to HALT 0x0101)
+    rom[0x0100] = 0xFB;
+    rom[0x0101] = 0x76;
+    rom[0x0102] = 0x00;
+    rom[0x0103] = 0x18;
+    rom[0x0104] = 0xFC;
+    // VBlank ISR (0x0040): INC A; LDH (0xFF80), A; RETI
+    rom[0x0040] = 0x3C;
+    rom[0x0041] = 0xE0; rom[0x0042] = 0x80;
+    rom[0x0043] = 0xD9;
+    // STAT ISR (0x0048): INC B; RETI
+    rom[0x0048] = 0x04;
+    rom[0x0049] = 0xD9;
+    // Timer ISR (0x0050): INC C; RETI
+    rom[0x0050] = 0x0C;
+    rom[0x0051] = 0xD9;
+
+    gameboy::gb_t *g1 = gameboy::gb_new();
+    gameboy::gb_t *g2 = gameboy::gb_new();
+
+    // Case 1: VBlank wakeup equivalence (70224 cycles = 1 full frame)
+    _gb_setup_twin_halt_program(g1, rom, INT_VBLANK, false, false);
+    _gb_setup_twin_halt_program(g2, rom, INT_VBLANK, false, false);
+    u32 c1 = 0;
+    u32 c2 = 0;
+    while (c1 < 70224) { c1 = c1 + gameboy::gb_step(g1); }
+    while (c2 < 70224)
+    {
+        u32 rem = 70224 - c2;
+        c2 = c2 + gameboy::gb_run_cycles(g2, (rem > 2048) ? 2048 : rem);
+    }
+    _gb_check_twin_eq(g1, g2, c1, c2, "twin HALT VBlank wakeup");
+    _check_eq(g2->cpu.registers.A, 1, "twin VBlank ISR ran once");
+
+    // Case 2: STAT LYC == LY wakeup equivalence
+    _gb_setup_twin_halt_program(g1, rom, INT_STAT, true, false);
+    _gb_setup_twin_halt_program(g2, rom, INT_STAT, true, false);
+    c1 = 0;
+    c2 = 0;
+    while (c1 < 8192) { c1 = c1 + gameboy::gb_step(g1); }
+    while (c2 < 8192)
+    {
+        u32 rem = 8192 - c2;
+        c2 = c2 + gameboy::gb_run_cycles(g2, (rem > 2048) ? 2048 : rem);
+    }
+    _gb_check_twin_eq(g1, g2, c1, c2, "twin HALT STAT LYC==LY wakeup");
+    _check_eq(g2->cpu.registers.B, 1, "twin STAT ISR ran once");
+
+    // Case 3: TIMA overflow (TAC=0x05, TIMA=0xEC, TMA=0x80) wakeup equivalence
+    _gb_setup_twin_halt_program(g1, rom, INT_TIMER, false, true);
+    _gb_setup_twin_halt_program(g2, rom, INT_TIMER, false, true);
+    c1 = 0;
+    c2 = 0;
+    while (c1 < 12288) { c1 = c1 + gameboy::gb_step(g1); }
+    while (c2 < 12288)
+    {
+        u32 rem = 12288 - c2;
+        c2 = c2 + gameboy::gb_run_cycles(g2, (rem > 2048) ? 2048 : rem);
+    }
+    _gb_check_twin_eq(g1, g2, c1, c2, "twin HALT TIMA overflow wakeup");
+    _check(g2->cpu.registers.C >= 1, "twin Timer ISR ran");
+
+    g1->cart.data = (u8 *)0;
+    g2->cart.data = (u8 *)0;
+    free(rom);
+    gameboy::gb_free(g1);
+    gameboy::gb_free(g2);
+
+    gameboy::g_state.synth = saved_synth;
+    gameboy::g_state.apu_cycles = saved_apu_cyc;
+}
+
+void test_gb_apu_inline_equivalence()
+{
+    _section("GB APU INLINED MIXER EQUIVALENCE");
+
+    gb_synth_t *s1 = synth_new(48000);
+    gb_synth_t *s2 = synth_new(48000);
+    _check(s1 != (gb_synth_t *)0 && s2 != (gb_synth_t *)0, "synth_new non-null");
+
+    // Configure all 4 channels active with distinct waveforms
+    synth_write(s1, 0xFF26, 0x80); // power on
+    synth_write(s1, 0xFF24, 0x75); // NR50
+    synth_write(s1, 0xFF25, 0xF3); // NR51
+    // CH1 (Square 0)
+    synth_write(s1, 0xFF11, 0x80);
+    synth_write(s1, 0xFF12, 0xF3);
+    synth_write(s1, 0xFF13, 0x55);
+    synth_write(s1, 0xFF14, 0x86);
+    // CH2 (Square 1)
+    synth_write(s1, 0xFF16, 0x40);
+    synth_write(s1, 0xFF17, 0xC2);
+    synth_write(s1, 0xFF18, 0x20);
+    synth_write(s1, 0xFF19, 0x85);
+    // CH3 (Wave)
+    for (u16 a = 0xFF30; a <= 0xFF3F; a++)
+    {
+        synth_write(s1, a, (u8)((a - 0xFF30) * 0x11));
+    }
+    synth_write(s1, 0xFF1A, 0x80);
+    synth_write(s1, 0xFF1C, 0x20);
+    synth_write(s1, 0xFF1D, 0x80);
+    synth_write(s1, 0xFF1E, 0x84);
+    // CH4 (Noise, 7-bit LFSR)
+    synth_write(s1, 0xFF21, 0xA1);
+    synth_write(s1, 0xFF22, 0x39);
+    synth_write(s1, 0xFF23, 0x80);
+
+    c::memcpy(s2, s1, (u32)sizeof(gb_synth_t));
+
+    bool all_match = true;
+    for (u32 n = 0; n < 200; n++)
+    {
+        u32 prev_wr = s1->ring_wr;
+        while (s1->ring_wr == prev_wr)
+        {
+            synth_tick(s1, 1);
+        }
+
+        // Sync channel & register state to s2 without touching s2's HPF/ring
+        for (i32 ch_i = 0; ch_i < 4; ch_i++)
+        {
+            c::memcpy(&s2->ch[ch_i], &s1->ch[ch_i], (u32)sizeof(gb_synth_channel_t));
+        }
+        c::memcpy(s2->regs, s1->regs, 23);
+        c::memcpy(s2->wave_ram, s1->wave_ram, 16);
+
+        synth_emit_sample(s2);
+
+        u32 idx = (prev_wr & SYNTH_RING_MASK) * 2;
+        if (s1->ring[idx] != s2->ring[idx] || s1->ring[idx + 1] != s2->ring[idx + 1])
+        {
+            all_match = false;
+            break;
+        }
+    }
+
+    _check(all_match, "APU synth_tick inline == synth_emit_sample (200 samples)");
+    _check_eq(s1->hp_cap_l, s2->hp_cap_l, "APU hp_cap_l exact match");
+    _check_eq(s1->hp_cap_r, s2->hp_cap_r, "APU hp_cap_r exact match");
+
+    synth_free(s1);
+    synth_free(s2);
+}
+
+test_gb_registers_and_stack();
+test_gb_alu_cb_and_flags();
+test_gb_halt_fast_forward_equivalence();
+test_gb_apu_inline_equivalence();
+
+_mod_end();

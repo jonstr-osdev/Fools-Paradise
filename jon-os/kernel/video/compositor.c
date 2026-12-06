@@ -148,6 +148,7 @@ void compositor_add(canvas_t *c)
         return;
     }
 
+    uint64_t flags = cpu_save_cli();
     c->next_comp = (0);
 
     /* insert sorted by z (ascending) into linked list */
@@ -155,6 +156,7 @@ void compositor_add(canvas_t *c)
     {
         c->next_comp = _layer_head;
         _layer_head  = c;
+        cpu_restore_flags(flags);
         return;
     }
 
@@ -165,6 +167,7 @@ void compositor_add(canvas_t *c)
     }
     c->next_comp    = prev->next_comp;
     prev->next_comp = c;
+    cpu_restore_flags(flags);
 }
 
 void compositor_remove(canvas_t *c)
@@ -174,10 +177,12 @@ void compositor_remove(canvas_t *c)
         return;
     }
 
+    uint64_t flags = cpu_save_cli();
     if (_layer_head == c)
     {
         _layer_head = c->next_comp;
         c->next_comp = (0);
+        cpu_restore_flags(flags);
         return;
     }
 
@@ -191,6 +196,7 @@ void compositor_remove(canvas_t *c)
         prev->next_comp = c->next_comp;
         c->next_comp = (0);
     }
+    cpu_restore_flags(flags);
 }
 
 static void _composite_rect(uint16_t dx, uint16_t dy, uint16_t dw, uint16_t dh)
@@ -466,10 +472,11 @@ void compositor_run(void)
         return;
     }
 
-    /* poll xHCI event ring under WHPX where interrupt delivery is unreliable */
+    /* poll xHCI event ring + update cursor under WHPX where PIT/IRQ delivery is unreliable */
     if (_whpx_detected)
     {
         xhci_poll();
+        cursor_update();
     }
 
     _compositor_present();

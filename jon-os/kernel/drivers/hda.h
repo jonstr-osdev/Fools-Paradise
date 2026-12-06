@@ -210,6 +210,11 @@ typedef struct {
     u32             stream_frame_size;/* bytes per frame (ch * bits/8)       */
     u32             stream_wr_pos;  /* software write cursor [0, buf_size)   */
     volatile u32    stream_irq_count; /* incremented by IRQ on each IOC      */
+    u8             *stream_dma_buf; /* cached contiguous DMA buffer          */
+    u32             stream_dma_pages; /* size of cached DMA buffer in pages  */
+    u32             stream_rate;    /* sample rate in Hz                     */
+    u32             stream_last_queued; /* last observed queued bytes        */
+    u64             stream_last_us; /* timestamp of last queue observation   */
 } hda_controller_t;
 
 /* ---- public API ---- */
@@ -221,6 +226,7 @@ u8   hda_is_playing(void);
 /* streaming API */
 i32  hda_stream_open(u32 sample_rate, u16 bits, u16 channels, u32 buf_frames);
 i32  hda_stream_write(u8 *data, u32 size);
+i32  hda_stream_queued_frames(void);
 void hda_stream_stop(void);
 
 #endif /* HDA_H */

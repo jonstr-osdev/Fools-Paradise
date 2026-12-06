@@ -55,9 +55,12 @@ typedef struct task   task_t;       /* forward decl */
 #define MSG_WM_FOCUS_WINDOW        3
 #define MSG_WM_RESIZE_WINDOW       4
 #define MSG_WM_CREATE_MODAL_WINDOW 5
+#define MSG_WM_MOVE_WINDOW         6
+#define MSG_WM_SET_TOPMOST         7
 #define MSG_WM_WINDOW_CREATED      100
-#define MSG_WM_WINDOW_DESTROYED 101
-#define MSG_WM_WINDOW_RESIZED   102
+#define MSG_WM_WINDOW_DESTROYED    101
+#define MSG_WM_WINDOW_RESIZED      102
+#define MSG_WM_WINDOW_ACK          103
 
 /* ---- resize edge bitmask ---- */
 

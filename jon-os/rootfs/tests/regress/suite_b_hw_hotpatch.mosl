@@ -1,0 +1,222 @@
+// suite_b_hw_hotpatch.mosl -- QEMU Regression Suite B (e1000 + Shared IRQ11 + Hot-Patch)
+#include "/lib/c/all.mosl"
+#include "/lib/events.mosl"
+
+i64 compute_val(i64 x)
+{
+    return x + 10;
+}
+
+struct b_rx_desc_t {
+    u64 addr;
+    u16 length;
+    u16 csum;
+    u8  status;
+    u8  errors;
+    u16 special;
+};
+
+struct b_tx_desc_t {
+    u64 addr;
+    u16 length;
+    u8  cso;
+    u8  cmd;
+    u8  status;
+    u8  css;
+    u16 special;
+};
+
+u32 b_mmio_r32(u64 addr)
+{
+    u32 *p = (u32 *)addr;
+    return *p;
+}
+
+void b_mmio_w32(u64 addr, u32 val)
+{
+    u32 *p = (u32 *)addr;
+    *p = val;
+}
+
+u32 b_mdic_xfer(u64 bar0, u32 val)
+{
+    b_mmio_w32(bar0 + 0x0020, val);
+    u64 deadline = c::pit_timestamp_us() + 50000;
+    while (c::pit_timestamp_us() < deadline)
+    {
+        u32 cur = b_mmio_r32(bar0 + 0x0020);
+        if ((cur & 0x10000000) != 0)
+        {
+            return cur;
+        }
+        c::task_sleep_us(1000);
+    }
+    return b_mmio_r32(bar0 + 0x0020);
+}
+
+u32 g_suite_b_quiesce = 0;
+
+void run_nic_loop()
+{
+    pci_device_t *dev = (pci_device_t *)c::pci_find_vid_did(0x8086, 0x100E);
+    if (dev == nullptr)
+    {
+        c::dbg_log("SUITE_B:ERR_NO_E1000\r\n");
+        return;
+    }
+    u64 bar0 = c::pci_read_bar(dev, 0);
+    u32 *mmio_icr = (u32 *)(bar0 + 0x00C0);
+    u8 irq_line = dev->irq_line;
+
+    u32 ral0 = b_mmio_r32(bar0 + 0x5400);
+    u32 rah0 = b_mmio_r32(bar0 + 0x5404);
+    u8 mac[6];
+    mac[0] = (u8)(ral0 & 0xFF);
+    mac[1] = (u8)((ral0 >> 8) & 0xFF);
+    mac[2] = (u8)((ral0 >> 16) & 0xFF);
+    mac[3] = (u8)((ral0 >> 24) & 0xFF);
+    mac[4] = (u8)(rah0 & 0xFF);
+    mac[5] = (u8)((rah0 >> 8) & 0xFF);
+
+    u8 *rx_ring_mem = c::task_dma_alloc_pages(1);
+    u8 *tx_ring_mem = c::task_dma_alloc_pages(1);
+    u8 *rx_buf      = c::task_dma_alloc_pages(1);
+    u8 *tx_buf      = c::task_dma_alloc_pages(1);
+    c::memset(rx_ring_mem, 0, 4096);
+    c::memset(tx_ring_mem, 0, 4096);
+    c::memset(rx_buf, 0, 4096);
+    c::memset(tx_buf, 0, 4096);
+
+    c::pci_enable_bus_master(dev);
+    b_mmio_w32(bar0 + 0x00D8, 0xFFFFFFFF);
+    b_mmio_w32(bar0 + 0x0000, 0x04000000);
+    u64 rst_dl = c::pit_timestamp_us() + 200000;
+    while ((b_mmio_r32(bar0 + 0x0000) & 0x04000000) != 0 && c::pit_timestamp_us() < rst_dl)
+    {
+        c::task_sleep_us(2000);
+    }
+    b_mmio_w32(bar0 + 0x00D8, 0xFFFFFFFF);
+    u32 clr = *mmio_icr;
+
+    u32 ctrl = b_mmio_r32(bar0 + 0x0000);
+    ctrl = (ctrl | 0x00000041) & 0x7FFFFFF7;
+    b_mmio_w32(bar0 + 0x0000, ctrl);
+    b_mmio_w32(bar0 + 0x5400, ral0);
+    b_mmio_w32(bar0 + 0x5404, (rah0 & 0x0000FFFF) | 0x80000000);
+
+    u32 bmcr = b_mdic_xfer(bar0, 0x08200000) & 0x0000FFFF;
+    b_mdic_xfer(bar0, 0x04200000 | ((bmcr | 0x4140) & 0x7DFF));
+
+    for (u32 mi = 0; mi < 128; mi++)
+    {
+        b_mmio_w32(bar0 + 0x5200 + (u64)(mi * 4), 0);
+    }
+
+    b_rx_desc_t *rx_descs = (b_rx_desc_t *)rx_ring_mem;
+    for (u32 ri = 0; ri < 16; ri++)
+    {
+        rx_descs[ri].addr = (u64)rx_buf;
+        rx_descs[ri].status = 0;
+    }
+    b_mmio_w32(bar0 + 0x2800, (u32)((u64)rx_ring_mem & 0xFFFFFFFF));
+    b_mmio_w32(bar0 + 0x2804, 0);
+    b_mmio_w32(bar0 + 0x2808, 256);
+    b_mmio_w32(bar0 + 0x2810, 0);
+    b_mmio_w32(bar0 + 0x2818, 15);
+    b_mmio_w32(bar0 + 0x2820, 0);
+    b_mmio_w32(bar0 + 0x282C, 0);
+    b_mmio_w32(bar0 + 0x00C4, 0);
+    b_mmio_w32(bar0 + 0x0100, 0x0000804A);
+
+    u64 flush_ms = c::pit_get_uptime_ms() + 1100;
+    while (c::pit_get_uptime_ms() < flush_ms)
+    {
+        c::task_sleep_us(20000);
+    }
+
+    for (u32 bi = 0; bi < 6; bi++)
+    {
+        tx_buf[bi]     = mac[bi];
+        tx_buf[6 + bi] = mac[bi];
+    }
+    tx_buf[12] = 0x88;
+    tx_buf[13] = 0xB5;
+    for (u32 bi = 14; bi < 64; bi++)
+    {
+        tx_buf[bi] = (u8)(0xA5 ^ bi);
+    }
+
+    b_tx_desc_t *tx_descs = (b_tx_desc_t *)tx_ring_mem;
+    for (u32 ti = 0; ti < 16; ti++)
+    {
+        tx_descs[ti].addr   = (u64)tx_buf;
+        tx_descs[ti].length = 64;
+        tx_descs[ti].cmd    = 0x0B;
+        tx_descs[ti].status = 0;
+    }
+    b_mmio_w32(bar0 + 0x3800, (u32)((u64)tx_ring_mem & 0xFFFFFFFF));
+    b_mmio_w32(bar0 + 0x3804, 0);
+    b_mmio_w32(bar0 + 0x3808, 256);
+    b_mmio_w32(bar0 + 0x3810, 0);
+    b_mmio_w32(bar0 + 0x3818, 0);
+    b_mmio_w32(bar0 + 0x0410, 0x0060200A);
+    b_mmio_w32(bar0 + 0x0400, 0x0004010A);
+
+    u32 self_id = c::task_self_id();
+    c::irq_bind_task((i32)irq_line, self_id, IRQ_ACK_MMIO32_READ,
+                     bar0 + 0x00C0, bar0 + 0x00D8, 0xFFFFFFFF);
+    c::task_register_hw_quiesce(bar0 + 0x00D8, 0xFFFFFFFF, HW_QUIESCE_MMIO32);
+    c::task_register_hw_quiesce(bar0 + 0x0100, 0, HW_QUIESCE_MMIO32);
+    c::task_register_hw_quiesce(bar0 + 0x0400, 0, HW_QUIESCE_MMIO32);
+    c::task_register_hw_quiesce((u64)&g_suite_b_quiesce, 0xCAFEBABE, HW_QUIESCE_MMIO32);
+
+    clr = *mmio_icr;
+    event_t ev;
+    while (ev_poll(&ev) != EV_NONE) {}
+
+    u32 tail = 0;
+    u32 rxtail = 15;
+    for (u32 iter = 0; iter < 500; iter++)
+    {
+        rx_descs[tail % 16].status = 0;
+        tx_descs[tail % 16].status = 0;
+        b_mmio_w32(bar0 + 0x2818, rxtail % 16);
+        b_mmio_w32(bar0 + 0x00D0, 0x00000080);
+        u32 next_tail = (tail + 1) % 16;
+        b_mmio_w32(bar0 + 0x3818, next_tail);
+        tail = next_tail;
+        rxtail = (rxtail + 1) % 16;
+
+        bool got_irq = false;
+        u32 irq_cnt = 0;
+        u32 irq_batch = 0;
+        u64 dl = c::pit_timestamp_us() + 1000000;
+        while (!got_irq && c::pit_timestamp_us() < dl)
+        {
+            i32 et = ev_poll(&ev);
+            while (et != EV_NONE)
+            {
+                if (et == EV_IRQ && ev.payload.irq.irq == irq_line && ev.payload.irq.status != 0)
+                {
+                    irq_batch++;
+                    irq_cnt = ev.payload.irq.count;
+                    got_irq = true;
+                }
+                et = ev_poll(&ev);
+            }
+            if (got_irq)
+            {
+                i64 val = compute_val(5);
+                u8 logbuf[128];
+                c::snprintf(logbuf, 128, "SUITE_B:EV_IRQ batch=%u count=%u val=%d\r\n",
+                            irq_batch, irq_cnt, val);
+                c::dbg_log(logbuf);
+                break;
+            }
+            c::task_sleep_us(5000);
+        }
+        c::task_sleep_us(50000);
+    }
+}
+
+run_nic_loop();

@@ -151,6 +151,7 @@ typedef enum {
     TOK_ELLIPSIS,
     TOK_KW_VA_ARG,
     TOK_KW_VA_START,
+    TOK_KW_BLOB,
 
     TOK_COUNT
 } tok_kind_t;
@@ -310,6 +311,8 @@ typedef enum {
 #define CCF_HAS_RETURN    0x0001
 #define CCF_UNSAFE        0x0002
 #define CCF_DEBUG         0x0004
+#define CCF_LIVE          0x0008
+#define CCF_HOTPATCH      0x0010
 
 /* ==== Parser cmp_flags (TempleOS PrsStmt model) ==== */
 
@@ -335,6 +338,15 @@ typedef enum {
 #define CMT_GOTO_LABEL    1
 #define CMT_CASE_LABEL    2
 
+/* ==== Array dimension ==== */
+
+#define ARRAY_MAX_DIMS  8
+
+struct array_dim {
+    u32 sizes[ARRAY_MAX_DIMS];
+    u32 cnt;
+};
+
 /* ==== Debug metadata (WP-1: preserved after codegen for debugger) ==== */
 
 typedef struct debug_var {
@@ -342,7 +354,11 @@ typedef struct debug_var {
     hash_class_t *var_class;
     i64           rbp_offset;
     i64           size;
-    u32           flags;        /* MLF_PARAM, etc. */
+    u32           flags;          /* MLF_PARAM, MLF_STATIC, etc. */
+    void         *static_data;    /* non-NULL when MLF_STATIC */
+    array_dim_t   dim;            /* array dimensions (dim.cnt > 0 for arrays) */
+    u32           decl_line;      /* 1-based declaration line */
+    u32           scope_end_line; /* 1-based closing '}' line (0 = end of function) */
 } debug_var_t;
 
 typedef struct debug_info {
@@ -371,6 +387,7 @@ typedef struct stmt_entry {
     u64  code_addr;
     u32  source_line;
     u32  func_seq;
+    u8   retired;
 } stmt_entry_t;
 
 typedef struct stmt_map {
@@ -394,15 +411,6 @@ typedef union {
     f64   float_val;
     char *str_val;
 } token_val_t;
-
-/* ==== Array dimension ==== */
-
-#define ARRAY_MAX_DIMS  8
-
-struct array_dim {
-    u32 sizes[ARRAY_MAX_DIMS];
-    u32 cnt;
-};
 
 /* ==== Include stack (lexer) ==== */
 
@@ -544,6 +552,8 @@ struct member_lst {
     void         *static_data;
     hash_fun_t   *fun_ptr;
     array_dim_t   dim;
+    u32           decl_line;
+    u32           scope_end_line;
 };
 
 /* ==== Hash table ==== */
@@ -592,6 +602,7 @@ struct compiler_ctx {
     u32             flags;
     u32             lock_cnt;
     bool            want_lvalue;
+    bool            no_bare_call;      /* suppress bare call inside '&fn' */
     hash_class_t   *last_expr_class;   /* type of last primary expr (for [] elem size) */
     i64             cur_deref_size;    /* elem size from last [] (for assign codegen) */
     array_dim_t     cur_arr_dim;       /* multi-dim array being indexed */
@@ -651,6 +662,15 @@ struct compiler_ctx {
     u32            *_reloc_buf;
     u32             _reloc_cnt;
     u32             _reloc_cap;
+
+    /* Debug scoped locals, top-level metadata, target task & hot-patch */
+    member_lst_t   *dbg_locals;
+    debug_info_t   *top_level_dbg;
+    u32             last_end_line;
+    void           *target_task;
+    hash_fun_t     *hotpatched_fun;
+    u64             hotpatched_old_addr;
+    u32             hotpatched_old_size;
 };
 
 /* ==== JIT abort (Ctrl+Shift+C in Fool / non-debug paths) ==== */
@@ -666,6 +686,7 @@ void             lang_init(void);
 hash_table_t    *lang_get_root_ht(void);
 void             compiler_entry(void *task, char *source, char *filename);
 compiler_ctx_t  *compiler_ctx_new(char *source, u32 flags, char *filename);
+compiler_ctx_t  *compiler_ctx_new_for_task(void *target_task, char *source, u32 flags, char *filename);
 void             compiler_ctx_del(compiler_ctx_t *cc);
 void             exec_cmd_line(compiler_ctx_t *cc);
 void            *lex_stmt_to_bin(compiler_ctx_t *cc, i64 *out_size);
@@ -731,5 +752,7 @@ void             prs_glbl_var_lst(compiler_ctx_t *cc);
 void             prs_class(compiler_ctx_t *cc);
 void             prs_enum(compiler_ctx_t *cc);
 void             prs_namespace(compiler_ctx_t *cc);
+void             prs_retire_scoped_locals(compiler_ctx_t *cc, member_lst_t *saved_locals, u32 end_line);
+debug_info_t    *prs_build_debug_info(member_lst_t *locals, u32 first_line, u32 last_line);
 
 #endif /* LANG_H */

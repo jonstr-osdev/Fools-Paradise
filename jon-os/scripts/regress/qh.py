@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import time
@@ -8,21 +9,28 @@ import zlib
 import struct
 import hashlib
 
-QEMU = os.environ.get("QEMU_EXE", r"C:\Program Files\qemu\qemu-system-x86_64.exe")
+QEMU = (
+    os.environ.get("QEMU")
+    or os.environ.get("QEMU_EXE")
+    or shutil.which("qemu-system-x86_64")
+    or r"C:\Program Files\qemu\qemu-system-x86_64.exe"
+)
 
 KEYS = {
     ' ': 'spc', ';': 'semicolon', '=': 'equal', ',': 'comma', '.': 'dot', '\\': 'backslash',
     '-': 'minus', '/': 'slash', "'": 'apostrophe', '[': 'bracket_left', ']': 'bracket_right',
-    '\n': 'ret',
+    '\n': 'ret', '\t': 'tab', '\b': 'backspace', '`': 'grave_accent',
 }
 SHIFT = {
     '<': 'comma', '>': 'dot', '+': 'equal', '(': '9', ')': '0', '"': 'apostrophe', '%': '5',
     '{': 'bracket_left', '}': 'bracket_right', '!': '1', '*': '8', '_': 'minus', ':': 'semicolon',
+    '?': 'slash', '@': '2', '#': '3', '$': '4', '^': '6', '&': '7', '|': 'backslash',
+    '~': 'grave_accent',
 }
 
 
 class Machine:
-    def __init__(self, tag, disk, port, workdir, mem="4G", vga="std"):
+    def __init__(self, tag, disk, port, workdir, mem="4G", vga="std", audio=False):
         self.tag = tag
         self.workdir = workdir
         self.dbg = os.path.join(workdir, "dbg_%s.log" % tag)
@@ -34,6 +42,8 @@ class Machine:
                 "-qmp", "tcp:127.0.0.1:%d,server,nowait" % port,
                 "-device", "qemu-xhci,id=xhci", "-device", "usb-mouse,bus=xhci.0",
                 "-device", "usb-kbd,bus=xhci.0"]
+        if audio:
+            args += ["-audiodev", "none,id=snd0", "-device", "intel-hda", "-device", "hda-output,audiodev=snd0"]
         self.p = subprocess.Popen(args, creationflags=0x08000000 if os.name == "nt" else 0)
         self.sock = None
         for _ in range(150):
@@ -94,6 +104,67 @@ class Machine:
                 self.key("shift-" + ch.lower())
             else:
                 self.key(ch)
+
+    def send_line(self, s):
+        if s.endswith("\n"):
+            s = s[:-1]
+        self.type_text(s)
+        self.key("ret")
+
+    def _mouse_rel_step(self, dx, dy):
+        events = []
+        if dx != 0:
+            events.append({"type": "rel", "data": {"axis": "x", "value": int(dx)}})
+        if dy != 0:
+            events.append({"type": "rel", "data": {"axis": "y", "value": int(dy)}})
+        if events:
+            self.cmd("input-send-event", events=events)
+
+    def mouse_zero(self):
+        for _ in range(3):
+            self._mouse_rel_step(-800, -800)
+            time.sleep(0.08)
+
+    def _mouse_move_delta(self, dx, dy, delay=0.02):
+        rem_x = int(dx)
+        rem_y = int(dy)
+        while rem_x != 0 or rem_y != 0:
+            sx = max(-100, min(100, rem_x))
+            sy = max(-100, min(100, rem_y))
+            self._mouse_rel_step(sx, sy)
+            rem_x -= sx
+            rem_y -= sy
+            time.sleep(delay)
+
+    def mouse_move_to(self, x, y):
+        self.mouse_zero()
+        self._mouse_move_delta(x, y, delay=0.02)
+        time.sleep(0.04)
+
+    def mouse_click(self, x=None, y=None, btn="left"):
+        if x is not None and y is not None:
+            self.mouse_move_to(x, y)
+        self.cmd("input-send-event", events=[{"type": "btn", "data": {"down": True, "button": btn}}])
+        time.sleep(0.05)
+        self.cmd("input-send-event", events=[{"type": "btn", "data": {"down": False, "button": btn}}])
+        time.sleep(0.05)
+
+    def mouse_drag(self, x0, y0, x1, y1, steps=8, btn="left"):
+        self.mouse_move_to(x0, y0)
+        self.cmd("input-send-event", events=[{"type": "btn", "data": {"down": True, "button": btn}}])
+        time.sleep(0.05)
+        steps = max(1, int(steps))
+        cur_x = int(x0)
+        cur_y = int(y0)
+        for i in range(1, steps + 1):
+            nxt_x = int(round(x0 + (x1 - x0) * (i / float(steps))))
+            nxt_y = int(round(y0 + (y1 - y0) * (i / float(steps))))
+            self._mouse_move_delta(nxt_x - cur_x, nxt_y - cur_y, delay=0.02)
+            cur_x = nxt_x
+            cur_y = nxt_y
+            time.sleep(0.02)
+        self.cmd("input-send-event", events=[{"type": "btn", "data": {"down": False, "button": btn}}])
+        time.sleep(0.05)
 
     def wheel(self, up=True, n=1):
         b = "wheel-up" if up else "wheel-down"

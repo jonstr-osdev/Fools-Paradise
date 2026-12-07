@@ -10,6 +10,7 @@
 #ifndef TASK_H
 #define TASK_H
 
+#include <stdbool.h>
 #include <stdint.h>
 #include "event/event.h"
 #include "mm/heap.h"
@@ -20,6 +21,7 @@ typedef struct type_node type_node_t;   /* forward decl (lang/lang_type.h) */
 typedef struct hash_table hash_table_t; /* forward decl (lang/lang.h) */
 typedef struct canvas canvas_t;         /* forward decl (video/canvas.h) */
 typedef struct window window_t;         /* forward decl (video/wm.h) */
+struct debug_info;                      /* forward decl (lang/lang.h) */
 
 #define TASK_STACK_SIZE     (1 * 1024 * 1024)   /* 1 MB per task stack */
 #define TASK_NAME_MAX       32
@@ -49,6 +51,37 @@ typedef struct {
 
 /* ---- launch arguments ---- */
 #define TASK_CMDLINE_MAX  256
+
+/* ---- hardware quiesce, DMA tracking, and retired JIT metadata ---- */
+#define TASK_MAX_HW_QUIESCE     16
+#define TASK_MAX_DMA_REGIONS    32
+
+#define HW_QUIESCE_MMIO32       0
+#define HW_QUIESCE_MMIO16       1
+#define HW_QUIESCE_MMIO8        2
+#define HW_QUIESCE_PIO8         3
+#define HW_QUIESCE_PIO16        4
+#define HW_QUIESCE_PIO32        5
+
+typedef struct {
+    uint64_t addr;
+    uint32_t val;
+    uint8_t  mode;
+    uint8_t  _pad[3];
+} task_hw_quiesce_t;
+
+typedef struct {
+    void    *addr;
+    uint64_t pages;
+} task_dma_region_t;
+
+typedef struct retired_code_node {
+    struct retired_code_node *next;
+    void                     *code_ptr;
+    uint32_t                  code_size;
+    uint32_t                  func_seq;
+    struct debug_info        *dbg;
+} retired_code_node_t;
 
 typedef struct task {
     /* --- asm-visible (offset 0) --- */
@@ -105,6 +138,15 @@ typedef struct task {
     uint64_t       runtime_ticks;       /* timer ticks while this task was running */
     uint64_t       spin_ticks;          /* timer ticks spent in yield-spin */
     uint8_t        spinning;            /* 1 during yield-spin in task_sleep_us */
+
+    /* --- phase 2/3 live hot-patch & hardware driver substrate --- */
+    heap_t              *alloc_override;
+    uint8_t              hotpatch_hold;
+    task_hw_quiesce_t    hw_quiesce[TASK_MAX_HW_QUIESCE];
+    uint8_t              hw_quiesce_count;
+    task_dma_region_t    dma_regions[TASK_MAX_DMA_REGIONS];
+    uint8_t              dma_region_count;
+    retired_code_node_t *retired_code;
 } task_t;
 _Static_assert(__builtin_offsetof(task_t, rsp) == 0, "task_t.rsp must be at offset 0 for context_switch");
 _Static_assert(__builtin_offsetof(task_t, fxsave_area) == 16, "task_t.fxsave_area must be at offset 16 for context_switch");
@@ -134,5 +176,12 @@ void     task_set_cmdline(task_t *t, const char *cmdline);
 int32_t  task_argc(void);
 const char *task_argv(int32_t i);
 event_queue_t *task_events(void);
+uint32_t task_self_id(void);
+bool     task_is_alive(uint32_t id);
+void     task_detach_console(void);
+void    *task_dma_alloc_pages(uint64_t count);
+void     task_dma_free_pages(void *addr);
+int      task_register_hw_quiesce(uint64_t addr, uint32_t val, uint8_t mode);
+void     task_clear_hw_quiesce(uint64_t addr);
 
 #endif /* TASK_H */

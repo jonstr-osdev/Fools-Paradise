@@ -231,3 +231,22 @@ void code_free(code_heap_t *h, void *ptr)
     cpu_restore_flags(_flags);
 }
 
+/* ---- code_heap_contains: check if addr falls inside any backing page ---- */
+
+bool code_heap_contains(const code_heap_t *h, uint64_t addr)
+{
+    uint64_t _flags = cpu_save_cli();
+
+    for (const page_node_t *p = h ? h->pages : (0); p; p = p->next)
+    {
+        if (p->base && addr >= (uint64_t)p->base && addr < (uint64_t)p->base + (uint64_t)p->size)
+        {
+            cpu_restore_flags(_flags);
+            return true;
+        }
+    }
+
+    cpu_restore_flags(_flags);
+    return false;
+}
+

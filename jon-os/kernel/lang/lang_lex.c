@@ -652,6 +652,15 @@ static void _skip_to_endif(compiler_ctx_t *cc)
 
 /* ==== Preprocessor ==== */
 
+static bool _pp_is_defined(compiler_ctx_t *cc, const char *name)
+{
+    if (cc->include_stk != (0) || (cc->flags & CCF_HOTPATCH))
+    {
+        return hash_find(name, cc->global_syms, 0xFFFFFFFF) != (0);
+    }
+    return hash_find_local(name, cc->global_syms, 0xFFFFFFFF) != (0);
+}
+
 static void _lex_preproc(compiler_ctx_t *cc)
 {
     cc->pos++;  /* skip '#' */
@@ -711,13 +720,19 @@ static void _lex_preproc(compiler_ctx_t *cc)
         mname[ni] = '\0';
 
         /* Skip spaces/tabs ONLY -- NOT newlines (newline terminates the directive) */
-        while (*cc->pos == ' ' || *cc->pos == '\t') { cc->pos++; }
+        while (*cc->pos == ' ' || *cc->pos == '\t')
+        {
+            cc->pos++;
+        }
 
         /* Reject C-style '=' -- #define uses space, not assignment */
         if (*cc->pos == '=')
         {
             lang_error(cc, "#define %s: unexpected '=' -- use '#define NAME value', not '#define NAME = value'", mname);
-            while (*cc->pos && *cc->pos != '\n' && *cc->pos != '\r') { cc->pos++; }
+            while (*cc->pos && *cc->pos != '\n' && *cc->pos != '\r')
+            {
+                cc->pos++;
+            }
             lex(cc);
             return;
         }
@@ -812,7 +827,7 @@ static void _lex_preproc(compiler_ctx_t *cc)
             cc->pos++;
         }
         name[ni] = '\0';
-        bool defined = hash_find(name, cc->global_syms, 0xFFFFFFFF) != (0);
+        bool defined = _pp_is_defined(cc, name);
         if (!defined)
         {
             _skip_cond_block(cc);
@@ -835,7 +850,7 @@ static void _lex_preproc(compiler_ctx_t *cc)
             cc->pos++;
         }
         name[ni] = '\0';
-        bool defined = hash_find(name, cc->global_syms, 0xFFFFFFFF) != (0);
+        bool defined = _pp_is_defined(cc, name);
         if (defined)
         {
             _skip_cond_block(cc);
@@ -942,7 +957,7 @@ static void _lex_preproc(compiler_ctx_t *cc)
                         src++;
                     }
                 }
-                bool exists = hash_find(dname, cc->global_syms, 0xFFFFFFFF) != (0);
+                bool exists = _pp_is_defined(cc, dname);
                 *dst++ = exists ? '1' : '0';
             }
             else
@@ -1122,7 +1137,12 @@ void lex(compiler_ctx_t *cc)
         case ';': cc->token = TOK_SEMICOLON; return;
         case ',': cc->token = TOK_COMMA;     return;
         case ':':
-            if (_peek(cc) == ':') { _advance(cc); cc->token = TOK_SCOPE; return; }
+            if (_peek(cc) == ':')
+            {
+                _advance(cc);
+                cc->token = TOK_SCOPE;
+                return;
+            }
             cc->token = TOK_COLON;
             return;
         case '?': cc->token = TOK_QUESTION;  return;
@@ -1150,57 +1170,132 @@ void lex(compiler_ctx_t *cc)
             return;
 
         case '+':
-            if (_peek(cc) == '+') { _advance(cc); cc->token = TOK_PLUSPLUS;     return; }
-            if (_peek(cc) == '=') { _advance(cc); cc->token = TOK_PLUS_ASSIGN;  return; }
+            if (_peek(cc) == '+')
+            {
+                _advance(cc);
+                cc->token = TOK_PLUSPLUS;
+                return;
+            }
+            if (_peek(cc) == '=')
+            {
+                _advance(cc);
+                cc->token = TOK_PLUS_ASSIGN;
+                return;
+            }
             cc->token = TOK_PLUS;
             return;
 
         case '-':
-            if (_peek(cc) == '-') { _advance(cc); cc->token = TOK_MINUSMINUS;  return; }
-            if (_peek(cc) == '>') { _advance(cc); cc->token = TOK_ARROW;       return; }
-            if (_peek(cc) == '=') { _advance(cc); cc->token = TOK_MINUS_ASSIGN; return; }
+            if (_peek(cc) == '-')
+            {
+                _advance(cc);
+                cc->token = TOK_MINUSMINUS;
+                return;
+            }
+            if (_peek(cc) == '>')
+            {
+                _advance(cc);
+                cc->token = TOK_ARROW;
+                return;
+            }
+            if (_peek(cc) == '=')
+            {
+                _advance(cc);
+                cc->token = TOK_MINUS_ASSIGN;
+                return;
+            }
             cc->token = TOK_MINUS;
             return;
 
         case '*':
-            if (_peek(cc) == '=') { _advance(cc); cc->token = TOK_STAR_ASSIGN;  return; }
+            if (_peek(cc) == '=')
+            {
+                _advance(cc);
+                cc->token = TOK_STAR_ASSIGN;
+                return;
+            }
             cc->token = TOK_STAR;
             return;
 
         case '/':
-            if (_peek(cc) == '=') { _advance(cc); cc->token = TOK_SLASH_ASSIGN; return; }
+            if (_peek(cc) == '=')
+            {
+                _advance(cc);
+                cc->token = TOK_SLASH_ASSIGN;
+                return;
+            }
             cc->token = TOK_SLASH;
             return;
 
         case '%':
-            if (_peek(cc) == '=') { _advance(cc); cc->token = TOK_PERCENT_ASSIGN; return; }
+            if (_peek(cc) == '=')
+            {
+                _advance(cc);
+                cc->token = TOK_PERCENT_ASSIGN;
+                return;
+            }
             cc->token = TOK_PERCENT;
             return;
 
         case '&':
-            if (_peek(cc) == '&') { _advance(cc); cc->token = TOK_AND;          return; }
-            if (_peek(cc) == '=') { _advance(cc); cc->token = TOK_AMP_ASSIGN;   return; }
+            if (_peek(cc) == '&')
+            {
+                _advance(cc);
+                cc->token = TOK_AND;
+                return;
+            }
+            if (_peek(cc) == '=')
+            {
+                _advance(cc);
+                cc->token = TOK_AMP_ASSIGN;
+                return;
+            }
             cc->token = TOK_AMP;
             return;
 
         case '|':
-            if (_peek(cc) == '|') { _advance(cc); cc->token = TOK_OR;           return; }
-            if (_peek(cc) == '=') { _advance(cc); cc->token = TOK_PIPE_ASSIGN;  return; }
+            if (_peek(cc) == '|')
+            {
+                _advance(cc);
+                cc->token = TOK_OR;
+                return;
+            }
+            if (_peek(cc) == '=')
+            {
+                _advance(cc);
+                cc->token = TOK_PIPE_ASSIGN;
+                return;
+            }
             cc->token = TOK_PIPE;
             return;
 
         case '^':
-            if (_peek(cc) == '=') { _advance(cc); cc->token = TOK_CARET_ASSIGN; return; }
+            if (_peek(cc) == '=')
+            {
+                _advance(cc);
+                cc->token = TOK_CARET_ASSIGN;
+                return;
+            }
             cc->token = TOK_CARET;
             return;
 
         case '!':
-            if (_peek(cc) == '=') { _advance(cc); cc->token = TOK_NE; return; }
+            if (_peek(cc) == '=')
+            {
+                _advance(cc);
+                cc->token = TOK_NE;
+                return;
+            }
             cc->token = TOK_BANG;
             return;
 
         case '=':
-            if (_peek(cc) == '=') { _advance(cc); cc->token = TOK_EQ; return; }
+            if (_peek(cc) == '=')
+            {
+                _advance(cc);
+                cc->token = TOK_EQ;
+                return;
+            }
             cc->token = TOK_ASSIGN;
             return;
 
@@ -1208,11 +1303,21 @@ void lex(compiler_ctx_t *cc)
             if (_peek(cc) == '<')
             {
                 _advance(cc);
-                if (_peek(cc) == '=') { _advance(cc); cc->token = TOK_SHL_ASSIGN; return; }
+                if (_peek(cc) == '=')
+                {
+                    _advance(cc);
+                    cc->token = TOK_SHL_ASSIGN;
+                    return;
+                }
                 cc->token = TOK_SHL;
                 return;
             }
-            if (_peek(cc) == '=') { _advance(cc); cc->token = TOK_LE; return; }
+            if (_peek(cc) == '=')
+            {
+                _advance(cc);
+                cc->token = TOK_LE;
+                return;
+            }
             cc->token = TOK_LT;
             return;
 
@@ -1220,11 +1325,21 @@ void lex(compiler_ctx_t *cc)
             if (_peek(cc) == '>')
             {
                 _advance(cc);
-                if (_peek(cc) == '=') { _advance(cc); cc->token = TOK_SHR_ASSIGN; return; }
+                if (_peek(cc) == '=')
+                {
+                    _advance(cc);
+                    cc->token = TOK_SHR_ASSIGN;
+                    return;
+                }
                 cc->token = TOK_SHR;
                 return;
             }
-            if (_peek(cc) == '=') { _advance(cc); cc->token = TOK_GE; return; }
+            if (_peek(cc) == '=')
+            {
+                _advance(cc);
+                cc->token = TOK_GE;
+                return;
+            }
             cc->token = TOK_GT;
             return;
 

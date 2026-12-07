@@ -7,6 +7,7 @@
 #ifndef CODE_HEAP_H
 #define CODE_HEAP_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #define CODE_HEAP_DEFAULT_SIZE  (1 * 1024 * 1024)  /* 1 MiB initial page */
@@ -54,5 +55,8 @@ void *code_alloc(code_heap_t *h, uint32_t size);
 /* Return block to allocator.  Hash bin for exact-size reuse, else free list.
  * NULL is a safe no-op. */
 void  code_free(code_heap_t *h, void *ptr);
+
+/* Return true if addr falls within any backing page of h. */
+bool  code_heap_contains(const code_heap_t *h, uint64_t addr);
 
 #endif /* CODE_HEAP_H */

@@ -19,10 +19,7 @@
 #include "arch/asm.h"
 #include <stdbool.h>
 
-/* forward decl -- task.h can't be included here (circular) */
-typedef struct task task_t;
-extern task_t *task_current(void);
-extern heap_t *task_get_heap(task_t *t);
+#include "task/task.h"
 
 #define HDR_SIZE    sizeof(heap_header_t)    /* 16 */
 #define MIN_PAGES   4                        /* minimum pages per morecore() call */
@@ -54,7 +51,7 @@ static heap_t *current_heap(void)
     task_t *t = task_current();
     if (t)
     {
-        return task_get_heap(t);
+        return t->alloc_override ? t->alloc_override : task_get_heap(t);
     }
     return &_kernel_heap;
 }

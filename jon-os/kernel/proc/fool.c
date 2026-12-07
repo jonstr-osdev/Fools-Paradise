@@ -364,15 +364,50 @@ static void fool_register_exports(sym_table_t *tbl)
 
 /* ---- builtin command wrappers (MOSL-callable) ---- */
 
-static void wrap_help(void)      { cmd_execute("help"); }
-static void wrap_clear(void)     { cmd_execute("clear"); }
-static void wrap_time(void)      { cmd_execute("time"); }
-static void wrap_uptime(void)    { cmd_execute("uptime"); }
-static void wrap_mem(void)       { cmd_execute("mem"); }
-static void wrap_timers(void)    { cmd_execute("timers"); }
-static void wrap_tasks(void)     { cmd_execute("tasks"); }
-static void wrap_pwd(void)       { cmd_execute("pwd"); }
-static void wrap_usb(void)       { cmd_execute("usb"); }
+static void wrap_help(void)
+{
+    cmd_execute("help");
+}
+
+static void wrap_clear(void)
+{
+    cmd_execute("clear");
+}
+
+static void wrap_time(void)
+{
+    cmd_execute("time");
+}
+
+static void wrap_uptime(void)
+{
+    cmd_execute("uptime");
+}
+
+static void wrap_mem(void)
+{
+    cmd_execute("mem");
+}
+
+static void wrap_timers(void)
+{
+    cmd_execute("timers");
+}
+
+static void wrap_tasks(void)
+{
+    cmd_execute("tasks");
+}
+
+static void wrap_pwd(void)
+{
+    cmd_execute("pwd");
+}
+
+static void wrap_usb(void)
+{
+    cmd_execute("usb");
+}
 
 static void wrap_echo(const char *msg)
 {
@@ -988,6 +1023,73 @@ static void wrap_run(const char *file)
 }
 */
 
+static char _popup_src[512];
+static volatile int _popup_handoff = 0;
+
+static void _popup_task_entry(void)
+{
+    size_t len = strlen(_popup_src);
+    char *src = (char *)malloc(len + 1);
+    if (src)
+    {
+        memcpy(src, _popup_src, len + 1);
+    }
+    _popup_handoff = 0;
+
+    if (!src)
+    {
+        return;
+    }
+
+    task_detach_console();
+
+    compiler_ctx_t *cc = compiler_ctx_new(src, 0, "<popup>");
+    if (cc)
+    {
+        exec_cmd_line(cc);
+        compiler_ctx_del(cc);
+    }
+
+    free(src);
+}
+
+static i32 wrap_popup(const char *mosl_code)
+{
+    if (!mosl_code || !mosl_code[0])
+    {
+        return -1;
+    }
+
+    size_t len = strlen(mosl_code);
+    if (len >= sizeof(_popup_src) - 1)
+    {
+        len = sizeof(_popup_src) - 2;
+    }
+    memcpy(_popup_src, mosl_code, len);
+    if (len == 0 || _popup_src[len - 1] != '\n')
+    {
+        _popup_src[len] = '\n';
+        len++;
+    }
+    _popup_src[len] = '\0';
+
+    _popup_handoff = 1;
+    int tid = task_create("PopUp", _popup_task_entry);
+    if (tid < 0)
+    {
+        _popup_handoff = 0;
+        return -1;
+    }
+
+    while (_popup_handoff && task_is_alive((uint32_t)tid))
+    {
+        task_yield();
+    }
+    _popup_handoff = 0;
+
+    return (i32)tid;
+}
+
 /* ---- MOSL exports for fool-local static functions ---- */
 MOSL_EXPORT_NAMED("serial_puts", fool_serial_puts, "(str s) -> U0");
 MOSL_EXPORT_SIG(serial_hex64,       "(u64 v) -> U0");
@@ -1028,6 +1130,7 @@ MOSL_EXPORT_NAMED("rm",       wrap_rm,       "(str file) -> U0");
 MOSL_EXPORT_NAMED("mv",       wrap_mv,       "(str src, str dst) -> U0");
 MOSL_EXPORT_NAMED("browse",   wrap_browse,   "() -> U0");
 MOSL_EXPORT_NAMED("usb",      wrap_usb,      "() -> U0");
+MOSL_EXPORT_NAMED("popup",    wrap_popup,    "(str code) -> i32");
 
 /* ---- PMT callback: blocking keyboard input for the JIT REPL ---- */
 
@@ -1192,6 +1295,15 @@ static char *fool_pmt(void *userdata)
             else if (delta > 0)
             {
                 con_scroll_back(3);
+            }
+            continue;
+        }
+
+        if (ev.type == EV_MSG)
+        {
+            if (ev.msg.code == MSG_WM_WINDOW_DESTROYED && ev.msg.arg1 != 0)
+            {
+                win_destroy_id((uint32_t)ev.msg.arg1);
             }
             continue;
         }

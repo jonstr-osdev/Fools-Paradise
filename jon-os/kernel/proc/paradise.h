@@ -14,11 +14,23 @@
 
 /* ---- ed_line_t: single line in the document buffer ---- */
 
+typedef enum {
+    ED_DRAWER_NONE = 0,
+    ED_DRAWER_SPRITE,
+    ED_DRAWER_MESH3D,
+    ED_DRAWER_WAVEFORM,
+} ed_drawer_kind_t;
+
 typedef struct {
-    char *text;         /* character data */
-    u8   *fg;           /* per-character foreground color (palette index) */
-    u32   len;          /* current character count */
-    u32   cap;          /* allocated capacity */
+    char *text;             /* character data */
+    u8   *fg;               /* per-character foreground color (palette index) */
+    u32   len;              /* current character count */
+    u32   cap;              /* allocated capacity */
+    u8    drawer_kind;      /* ed_drawer_kind_t on drawer anchor line */
+    u8    drawer_rows;      /* visual height in text rows when expanded */
+    u8    drawer_collapsed; /* 1 = drawer collapsed to summary line */
+    u8    fold_hidden;      /* 1 = hidden inside folded asset region */
+    u32   asset_id;         /* asset block identifier (0 = none) */
 } ed_line_t;
 
 /* ---- undo types (T-012) ---- */
@@ -64,7 +76,7 @@ typedef struct {
     u32   cursor_col;
     u32   scroll_top;
     u8    modified;
-    char  filename[64];
+    char  filename[256];
     /* ---- selection (P0) ---- */
     u8    sel_active;       /* 0 = no selection, 1 = active */
     u32   sel_anchor_row;   /* anchor row (fixed endpoint) */

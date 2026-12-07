@@ -23,7 +23,8 @@ typedef enum {
     EV_MOUSE_BUTTON,        /* button press / release           */
     EV_MOUSE_SCROLL,        /* scroll wheel delta               */
     EV_MOUSE_MOVE,          /* absolute + delta mouse position  */
-    EV_MSG                  /* inter-task message (IPC)         */
+    EV_MSG,                 /* inter-task message (IPC)         */
+    EV_IRQ = 7              /* hardware IRQ event (coalesced)   */
 } event_type_t;
 
 /* ---- modifier flags (captured at ISR time, never racy) ---- */
@@ -61,6 +62,13 @@ typedef struct {
     int64_t arg2;           /* payload word 2                   */
 } ev_msg_t;
 
+typedef struct {
+    uint8_t  irq;
+    uint8_t  _pad[3];
+    uint32_t status;
+    uint32_t count;
+} ev_irq_t;
+
 /* ---- tagged union ---- */
 
 typedef struct {
@@ -71,8 +79,10 @@ typedef struct {
         ev_mouse_scroll_t   mouse_scroll;
         ev_mouse_move_t     mouse_move;
         ev_msg_t            msg;
+        ev_irq_t            irq;
     };
 } event_t;
+_Static_assert(sizeof(event_t) == 32, "event_t ABI");
 
 /* ---- per-task ring buffer ---- */
 
@@ -86,6 +96,7 @@ typedef event_ring_t event_queue_t;
 
 void    event_queue_init(event_queue_t *q);
 int     event_post(event_queue_t *q, const event_t *ev);  /* 0=ok, -1=full (called from IRQ) */
+void    event_post_irq_coalesced(event_queue_t *q, uint8_t irq, uint32_t status);
 event_t event_poll(event_queue_t *q);                      /* returns EV_NONE if empty (consumer side, CLI/STI) */
 event_t event_peek(event_queue_t *q);                      /* peek at next event without consuming */
 uint32_t event_poll_key(event_queue_t *q);                  /* poll for EV_KEY_PRESS, return packed scancode|mods|ascii or 0 */

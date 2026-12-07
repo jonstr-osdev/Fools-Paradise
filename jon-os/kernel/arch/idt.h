@@ -51,11 +51,24 @@ typedef void (*irq_handler_t)(registers_t *r);
 void idt_init(void);
 void idt_set_gate(uint8_t num, uint64_t handler, uint16_t selector, uint8_t flags);
 
+/* user-task IRQ acknowledgement modes (irq_bind_task) */
+#define IRQ_ACK_NONE        0
+#define IRQ_ACK_MMIO32_READ 1
+#define IRQ_ACK_MMIO32_W1C  2
+#define IRQ_ACK_MMIO16_W1C  3
+#define IRQ_ACK_PIO16_W1C   4
+
 /* ISR + IRQ subsystem */
 void isr_init(void);
 void irq_init(void);
 void irq_install_handler(int irq, irq_handler_t handler);
 void irq_uninstall_handler(int irq);
 void irq_install_and_unmask(int irq, irq_handler_t handler);
+int  irq_bind_task(int irq, uint32_t task_id, uint8_t ack_mode,
+                   uint64_t status_addr, uint64_t mask_reg_addr,
+                   uint32_t mask_disable_val);
+void irq_unbind_task(int irq, uint32_t task_id);
+void irq_detach_for_task(uint32_t task_id);
+void irq_unmask_line(int irq);
 
 #endif /* IDT_H */

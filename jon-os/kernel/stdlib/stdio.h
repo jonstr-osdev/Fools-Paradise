@@ -16,4 +16,7 @@ void cprintf(color_t fg, const char *fmt, ...);
 void mosl_vprintf(const char *fmt, int64_t *va_args);
 int  mosl_vsnprintf(char *buf, size_t size, const char *fmt, int64_t *va_args);
 
+/* Format IEEE-754 double raw_bits into buf, stripping trailing zeros after '.' */
+void fmt_f64_bits(char *buf, size_t size, uint64_t raw_bits, int frac_digits);
+
 #endif /* STDIO_H */

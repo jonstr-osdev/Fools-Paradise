@@ -33,6 +33,7 @@
 #include "drivers/speaker.h"
 #include "drivers/hda.h"
 #include "drivers/serial.h"
+#include "drivers/pci.h"
 #include "mm/pmm.h"
 #include "task/task.h"
 #include "sym/sym.h"
@@ -53,7 +54,7 @@ extern void     disasm(const char *name);
    video/console
    ====================================================================== */
 MOSL_EXPORT(con_init);
-MOSL_EXPORT(con_clear);
+MOSL_EXPORT_SIG(con_clear, "() -> U0");
 MOSL_EXPORT(con_putchar);
 MOSL_EXPORT(con_puts);
 MOSL_EXPORT(con_set_fg);
@@ -139,6 +140,9 @@ MOSL_EXPORT(irq_init);
 MOSL_EXPORT(irq_install_handler);
 MOSL_EXPORT(irq_uninstall_handler);
 MOSL_EXPORT(irq_install_and_unmask);
+MOSL_EXPORT(irq_bind_task);
+MOSL_EXPORT(irq_unbind_task);
+MOSL_EXPORT(irq_unmask_line);
 
 /* ======================================================================
    arch/pit
@@ -217,13 +221,38 @@ MOSL_EXPORT(hda_stream_stop);
 MOSL_EXPORT(hda_stream_queued_frames);
 
 /* ======================================================================
+   drivers/pci + port I/O
+   ====================================================================== */
+MOSL_EXPORT(pci_find_device);
+MOSL_EXPORT(pci_find_vid_did);
+MOSL_EXPORT(pci_get_device_count);
+MOSL_EXPORT(pci_get_device);
+MOSL_EXPORT(pci_read_bar);
+MOSL_EXPORT(pci_bar_size);
+MOSL_EXPORT(pci_enable_bus_master);
+MOSL_EXPORT(pci_read8);
+MOSL_EXPORT(pci_read16);
+MOSL_EXPORT(pci_read32);
+MOSL_EXPORT(pci_write16);
+MOSL_EXPORT(pci_write32);
+MOSL_EXPORT(io_in8);
+MOSL_EXPORT(io_in16);
+MOSL_EXPORT(io_in32);
+MOSL_EXPORT(io_out8);
+MOSL_EXPORT(io_out16);
+MOSL_EXPORT(io_out32);
+
+/* ======================================================================
    mm/pmm
    ====================================================================== */
 MOSL_EXPORT(pmm_init);
 MOSL_EXPORT(pmm_alloc);
 MOSL_EXPORT(pmm_alloc_pages);
+MOSL_EXPORT(pmm_alloc_pages_low32);
 MOSL_EXPORT(pmm_free);
+MOSL_EXPORT(pmm_free_bulk);
 MOSL_EXPORT(pmm_free_pages);
+MOSL_EXPORT(pmm_is_ram_range);
 
 /* ======================================================================
    task
@@ -232,7 +261,11 @@ MOSL_EXPORT(task_init);
 MOSL_EXPORT(task_create);
 MOSL_EXPORT(task_yield);
 MOSL_EXPORT(task_exit);
+MOSL_EXPORT(task_kill);
 MOSL_EXPORT(task_current);
+MOSL_EXPORT(task_self_id);
+MOSL_EXPORT(task_is_alive);
+MOSL_EXPORT(task_detach_console);
 MOSL_EXPORT(task_count);
 MOSL_EXPORT(task_find);
 MOSL_EXPORT(task_find_child);
@@ -243,6 +276,10 @@ MOSL_EXPORT(task_sleep_until);
 MOSL_EXPORT(task_events);
 MOSL_EXPORT(task_argc);
 MOSL_EXPORT(task_argv);
+MOSL_EXPORT(task_dma_alloc_pages);
+MOSL_EXPORT(task_dma_free_pages);
+MOSL_EXPORT(task_register_hw_quiesce);
+MOSL_EXPORT(task_clear_hw_quiesce);
 
 /* ======================================================================
    sym
@@ -289,6 +326,8 @@ MOSL_EXPORT(event_set_focused);
 MOSL_EXPORT(event_post_wm);
 MOSL_EXPORT(event_set_wm_task);
 MOSL_EXPORT(event_get_wm_task);
+MOSL_EXPORT(msg_post);
+MOSL_EXPORT(msg_get);
 
 /* ======================================================================
    panic
@@ -321,6 +360,8 @@ MOSL_EXPORT(canvas_text_px);
 MOSL_EXPORT(canvas_glyph_px);
 MOSL_EXPORT(canvas_subview);
 MOSL_EXPORT(canvas_subview_destroy);
+MOSL_EXPORT(canvas_subview_clipped);
+MOSL_EXPORT(canvas_blit_scaled_clipped);
 
 /* ======================================================================
    compositor
@@ -364,6 +405,7 @@ MOSL_EXPORT(win_move);
 MOSL_EXPORT(win_focus);
 MOSL_EXPORT(win_set_always_on_top);
 MOSL_EXPORT(win_destroy);
+MOSL_EXPORT(win_destroy_id);
 MOSL_EXPORT(win_set_title);
 MOSL_EXPORT(win_should_close);
 MOSL_EXPORT(win_maximize);

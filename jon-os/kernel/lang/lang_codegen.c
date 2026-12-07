@@ -879,6 +879,7 @@ static void _record_stmt(stmt_map_t *sm, u64 code_offset, u32 source_line, u32 f
     sm->entries[sm->count].code_addr = code_offset;
     sm->entries[sm->count].source_line = source_line;
     sm->entries[sm->count].func_seq = func_seq;
+    sm->entries[sm->count].retired = 0;
     sm->count++;
 }
 
@@ -1127,7 +1128,8 @@ void *coc_compile(compiler_ctx_t *cc, i64 *out_size, void *misc, i64 *out_type)
     while (node != &cc->ic_head)
     {
         /* emit deferred _dbg_enter after arg spills are done */
-        if (dbg_enter_pending && node->ic_code != IC_LOAD_ARG)
+        if (dbg_enter_pending && node->ic_code != IC_LOAD_ARG
+            && node->ic_code != IC_VA_START)
         {
             _emit_dbg_call(&cb, (void *)_dbg_enter);
             dbg_enter_pending = false;
@@ -1135,6 +1137,7 @@ void *coc_compile(compiler_ctx_t *cc, i64 *out_size, void *misc, i64 *out_type)
 
         /* debug: record statement boundary in stmt_map (R1: zero code emission) */
         if (debug_mode && cc->stmt_map
+            && cc->include_stk == (0)
             && !cc->no_stmt_record
             && node->ic_line != 0
             && node->ic_line != last_probe_line
@@ -2029,69 +2032,71 @@ void *coc_compile(compiler_ctx_t *cc, i64 *out_size, void *misc, i64 *out_type)
                 emit_movq_rax_xmm0(&cb);
             }
             else
-            switch (node->ic_code)
             {
-            case IC_ADD_EQU: emit_alu_rr(&cb, 0x01, 0, 2); break;
-            case IC_SUB_EQU: emit_alu_rr(&cb, 0x29, 0, 2); break;
-            case IC_MUL_EQU: emit_imul_rr(&cb, 0, 2); break;
-            case IC_AND_EQU: emit_alu_rr(&cb, 0x21, 0, 2); break;
-            case IC_OR_EQU:  emit_alu_rr(&cb, 0x09, 0, 2); break;
-            case IC_XOR_EQU: emit_alu_rr(&cb, 0x31, 0, 2); break;
-            case IC_DIV_EQU:
-                emit_push(&cb, 1);
-                emit_mov_rr(&cb, 1, 2);  /* rcx = rhs (divisor) */
-                if (node->ic_class && type_is_unsigned(node->ic_class))
+                switch (node->ic_code)
                 {
-                    emit_alu_rr(&cb, 0x31, 2, 2);  /* xor rdx, rdx */
-                    emit_div(&cb, 1);
+                case IC_ADD_EQU: emit_alu_rr(&cb, 0x01, 0, 2); break;
+                case IC_SUB_EQU: emit_alu_rr(&cb, 0x29, 0, 2); break;
+                case IC_MUL_EQU: emit_imul_rr(&cb, 0, 2); break;
+                case IC_AND_EQU: emit_alu_rr(&cb, 0x21, 0, 2); break;
+                case IC_OR_EQU:  emit_alu_rr(&cb, 0x09, 0, 2); break;
+                case IC_XOR_EQU: emit_alu_rr(&cb, 0x31, 0, 2); break;
+                case IC_DIV_EQU:
+                    emit_push(&cb, 1);
+                    emit_mov_rr(&cb, 1, 2);  /* rcx = rhs (divisor) */
+                    if (node->ic_class && type_is_unsigned(node->ic_class))
+                    {
+                        emit_alu_rr(&cb, 0x31, 2, 2);  /* xor rdx, rdx */
+                        emit_div(&cb, 1);
+                    }
+                    else
+                    {
+                        emit_cqo(&cb);
+                        emit_idiv(&cb, 1);
+                    }
+                    emit_pop(&cb, 1);
+                    break;
+                case IC_MOD_EQU:
+                    emit_push(&cb, 1);
+                    emit_mov_rr(&cb, 1, 2);  /* rcx = rhs (divisor) */
+                    if (node->ic_class && type_is_unsigned(node->ic_class))
+                    {
+                        emit_alu_rr(&cb, 0x31, 2, 2);  /* xor rdx, rdx */
+                        emit_div(&cb, 1);
+                    }
+                    else
+                    {
+                        emit_cqo(&cb);
+                        emit_idiv(&cb, 1);
+                    }
+                    emit_mov_rr(&cb, 0, 2);  /* rax = remainder */
+                    emit_pop(&cb, 1);
+                    break;
+                case IC_SHL_EQU:
+                    emit_push(&cb, 1);
+                    emit_mov_rr(&cb, 1, 2);
+                    emit8(&cb, rex(true, false, false, false));
+                    emit8(&cb, 0xD3); emit8(&cb, 0xE0);
+                    emit_pop(&cb, 1);
+                    break;
+                case IC_SHR_EQU:
+                    emit_push(&cb, 1);
+                    emit_mov_rr(&cb, 1, 2);
+                    emit8(&cb, rex(true, false, false, false));
+                    emit8(&cb, 0xD3);
+                    if (node->ic_class && type_is_unsigned(node->ic_class))
+                    {
+                        emit8(&cb, 0xE8);  /* shr rax, cl (logical) */
+                    }
+                    else
+                    {
+                        emit8(&cb, 0xF8);  /* sar rax, cl (arithmetic) */
+                    }
+                    emit_pop(&cb, 1);
+                    break;
+                default:
+                    break;
                 }
-                else
-                {
-                    emit_cqo(&cb);
-                    emit_idiv(&cb, 1);
-                }
-                emit_pop(&cb, 1);
-                break;
-            case IC_MOD_EQU:
-                emit_push(&cb, 1);
-                emit_mov_rr(&cb, 1, 2);  /* rcx = rhs (divisor) */
-                if (node->ic_class && type_is_unsigned(node->ic_class))
-                {
-                    emit_alu_rr(&cb, 0x31, 2, 2);  /* xor rdx, rdx */
-                    emit_div(&cb, 1);
-                }
-                else
-                {
-                    emit_cqo(&cb);
-                    emit_idiv(&cb, 1);
-                }
-                emit_mov_rr(&cb, 0, 2);  /* rax = remainder */
-                emit_pop(&cb, 1);
-                break;
-            case IC_SHL_EQU:
-                emit_push(&cb, 1);
-                emit_mov_rr(&cb, 1, 2);
-                emit8(&cb, rex(true, false, false, false));
-                emit8(&cb, 0xD3); emit8(&cb, 0xE0);
-                emit_pop(&cb, 1);
-                break;
-            case IC_SHR_EQU:
-                emit_push(&cb, 1);
-                emit_mov_rr(&cb, 1, 2);
-                emit8(&cb, rex(true, false, false, false));
-                emit8(&cb, 0xD3);
-                if (node->ic_class && type_is_unsigned(node->ic_class))
-                {
-                    emit8(&cb, 0xE8);  /* shr rax, cl (logical) */
-                }
-                else
-                {
-                    emit8(&cb, 0xF8);  /* sar rax, cl (arithmetic) */
-                }
-                emit_pop(&cb, 1);
-                break;
-            default:
-                break;
             }
             if (csz == 1)
             {

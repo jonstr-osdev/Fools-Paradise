@@ -7,6 +7,7 @@
 /
 *//*************************************************************************************/
 
+#include <stdbool.h>
 #include "video/win_api.h"
 #include "video/wm.h"
 #include "task/task.h"
@@ -20,11 +21,61 @@
 window_t *win_current(void)
 {
     task_t *self = task_current();
-    if (!self)
+    if (!self || self->id == 1 || !self->window ||
+        !(self->window->flags & WF_VISIBLE) ||
+        (self->window->flags & WF_CLOSE_REQUESTED))
     {
         return (0);
     }
     return self->window;
+}
+
+/* ---- IPC reply wait helper ---- */
+
+#define WIN_WAIT_DEFER_MAX 16
+
+static int _win_wait_reply(task_t *self, int64_t expected_code,
+                           uint32_t expected_arg1, bool check_arg1,
+                           ev_msg_t *out)
+{
+    if (!self)
+    {
+        return -1;
+    }
+
+    for (int tries = 0; tries < 1000; tries++)
+    {
+        task_yield();
+
+        ev_msg_t deferred[WIN_WAIT_DEFER_MAX];
+        int ndef = 0;
+        int matched = 0;
+        ev_msg_t reply;
+        while (ndef < WIN_WAIT_DEFER_MAX && msg_get(self, &reply) == 0)
+        {
+            if (reply.code == expected_code &&
+                (!check_arg1 || (uint32_t)reply.arg1 == expected_arg1))
+            {
+                if (out)
+                {
+                    *out = reply;
+                }
+                matched = 1;
+                break;
+            }
+            deferred[ndef++] = reply;
+        }
+        for (int i = 0; i < ndef; i++)
+        {
+            msg_post(self, deferred[i].code, deferred[i].arg1, deferred[i].arg2);
+        }
+        if (matched)
+        {
+            return 0;
+        }
+    }
+
+    return -1;
 }
 
 /* ---- win_create ---- */
@@ -47,20 +98,15 @@ window_t *win_create(uint16_t w, uint16_t h)
     msg_post(wm, MSG_WM_CREATE_WINDOW, (int64_t)self->id, packed);
 
     /* yield-loop: wait for WM to reply with MSG_WM_WINDOW_CREATED */
-    for (int tries = 0; tries < 1000; tries++)
+    ev_msg_t reply;
+    if (_win_wait_reply(self, MSG_WM_WINDOW_CREATED, 0, false, &reply) == 0)
     {
-        task_yield();
-
-        ev_msg_t reply;
-        if (msg_get(self, &reply) == 0 && reply.code == MSG_WM_WINDOW_CREATED)
+        window_t *win = (window_t *)(uint64_t)reply.arg1;
+        if (win && self->id != 1 && self->window == (0))
         {
-            window_t *win = (window_t *)(uint64_t)reply.arg1;
-            if (win && self->window == (0))
-            {
-                self->window = win;
-            }
-            return win;
+            self->window = win;
         }
+        return win;
     }
 
     return (0);
@@ -98,53 +144,17 @@ void win_resize(window_t *win, uint16_t new_w, uint16_t new_h)
         return;
     }
 
+    uint32_t win_id = win->id;
     int64_t packed = ((int64_t)new_w << 16) | (int64_t)new_h;
     msg_post(wm, MSG_WM_RESIZE_WINDOW, (int64_t)(uint64_t)win, packed);
 
     /* yield-loop: wait for WM to reply with MSG_WM_WINDOW_RESIZED */
-    for (int tries = 0; tries < 1000; tries++)
-    {
-        task_yield();
-
-        ev_msg_t reply;
-        if (msg_get(self, &reply) == 0 && reply.code == MSG_WM_WINDOW_RESIZED)
-        {
-            return;
-        }
-    }
+    _win_wait_reply(self, MSG_WM_WINDOW_RESIZED, win_id, true, (0));
 }
 
 static void _win_wait_ack(task_t *self, uint32_t win_id)
 {
-    for (int tries = 0; tries < 1000; tries++)
-    {
-        task_yield();
-
-        ev_msg_t deferred[8];
-        int ndef = 0;
-        int matched = 0;
-        ev_msg_t reply;
-        while (msg_get(self, &reply) == 0)
-        {
-            if (reply.code == MSG_WM_WINDOW_ACK && (uint32_t)reply.arg1 == win_id)
-            {
-                matched = 1;
-                break;
-            }
-            if (ndef < 8)
-            {
-                deferred[ndef++] = reply;
-            }
-        }
-        for (int i = 0; i < ndef; i++)
-        {
-            msg_post(self, deferred[i].code, deferred[i].arg1, deferred[i].arg2);
-        }
-        if (matched)
-        {
-            return;
-        }
-    }
+    _win_wait_reply(self, MSG_WM_WINDOW_ACK, win_id, true, (0));
 }
 
 void win_move(window_t *win, uint16_t x, uint16_t y)
@@ -210,9 +220,9 @@ void win_set_always_on_top(window_t *win, int enabled)
     _win_wait_ack(self, win_id);
 }
 
-void win_destroy(window_t *win)
+void win_destroy_id(uint32_t win_id)
 {
-    if (!win)
+    if (!win_id)
     {
         return;
     }
@@ -221,13 +231,20 @@ void win_destroy(window_t *win)
     task_t *wm = event_get_wm_task();
     if (!self || !wm || self == wm)
     {
-        wm_destroy(win);
+        wm_destroy(wm_find(win_id));
         return;
     }
 
-    uint32_t win_id = win->id;
     msg_post(wm, MSG_WM_DESTROY_WINDOW, (int64_t)win_id, (int64_t)self->id);
     _win_wait_ack(self, win_id);
+}
+
+void win_destroy(window_t *win)
+{
+    if (win)
+    {
+        win_destroy_id(win->id);
+    }
 }
 
 /* ---- win_set_title ---- */
@@ -334,20 +351,15 @@ window_t *win_create_modal(uint16_t w, uint16_t h, const char *title)
     msg_post(wm, MSG_WM_CREATE_MODAL_WINDOW, (int64_t)self->id, packed);
 
     /* yield-loop: wait for WM to reply with MSG_WM_WINDOW_CREATED */
-    for (int tries = 0; tries < 1000; tries++)
+    ev_msg_t reply;
+    if (_win_wait_reply(self, MSG_WM_WINDOW_CREATED, 0, false, &reply) == 0)
     {
-        task_yield();
-
-        ev_msg_t reply;
-        if (msg_get(self, &reply) == 0 && reply.code == MSG_WM_WINDOW_CREATED)
+        window_t *modal = (window_t *)(uint64_t)reply.arg1;
+        if (modal && title)
         {
-            window_t *modal = (window_t *)(uint64_t)reply.arg1;
-            if (modal && title)
-            {
-                wm_set_title(modal, title);
-            }
-            return modal;
+            wm_set_title(modal, title);
         }
+        return modal;
     }
 
     return (0);
@@ -366,7 +378,7 @@ void win_modal_result(window_t *modal, int64_t result)
     modal->modal_done   = 1;
     modal->flags |= WF_CLOSE_REQUESTED;
     modal->flags &= ~WF_VISIBLE;
-    wm_destroy(modal);
+    win_destroy_id(modal->id);
 }
 
 /* ---- win_confirm ---- */

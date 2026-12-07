@@ -870,6 +870,10 @@ namespace gameboy
     u32 g_dmg_palette[4] = { GB_COLOR_WHITE, GB_COLOR_LIGHT, GB_COLOR_DARK, GB_COLOR_BLACK };
 
     state_t g_state;
+    u32 g_owner_tid = 0;
+    bool g_launching = false;
+    bool g_is_bg = false;
+    u8 g_launch_cart[256];
 
     void mbc_write(gb_t *gb, u16 addr, u8 value)
     {
@@ -4478,6 +4482,12 @@ namespace gameboy
 
     void handle_input()
     {
+        if (g_state.window && c::win_should_close((u8 *)g_state.window))
+        {
+            g_state.is_running = false;
+            return;
+        }
+
         event_t ev;
         i32 evtype = ev_poll(&ev);
 
@@ -4487,8 +4497,12 @@ namespace gameboy
             {
                 if (ev.payload.ipc_message.code == MSG_WM_WINDOW_DESTROYED)
                 {
-                    g_state.is_running = false;
-                    return;
+                    if (ev.payload.ipc_message.arg1 == 0
+                        || (g_state.window && (u32)ev.payload.ipc_message.arg1 == g_state.window->id))
+                    {
+                        g_state.is_running = false;
+                        return;
+                    }
                 }
             }
 
@@ -5015,6 +5029,7 @@ namespace gameboy
 
         g_state.canvas = c::win_canvas((u8 *)g_state.window);
 
+        c::win_set_title((u8 *)g_state.window, "MOSL Game Boy");
         c::win_set_resizable((u8 *)g_state.window, false);
         c::win_move((u8 *)g_state.window, 192, 70);
         c::win_set_always_on_top((u8 *)g_state.window, 1);
@@ -5065,8 +5080,9 @@ namespace gameboy
     }
     /* APP : END */
 
-    void play(u8 *cart_filename)
+    void play_sync(u8 *cart_filename)
     {
+        g_owner_tid = c::task_self_id();
         "Starting MOSL GB EMU!!!\n\n";
 
         " ~ Trying to load '%s' ... \n", cart_filename;
@@ -5074,11 +5090,17 @@ namespace gameboy
         if(ok)
         {
             " ~~ Cart loaded!\n";
+            if (g_is_bg)
+            {
+                c::task_detach_console();
+                g_launching = false;
+            }
             run();
             c::dbg_log("DBG:play:run-returned\r\n");
         }
         else
         {
+            g_launching = false;
             "ERROR: play() -> returned false trying to start() ...\n\n";
         }
 
@@ -5116,9 +5138,85 @@ namespace gameboy
         g_state.turbo = false;
         g_state.turbo_frame_div = 0;
         g_state.apu_cycles = 0;
+        g_owner_tid = 0;
+        g_launching = false;
 
         c::dbg_log("DBG:play:done\r\n");
         "Closing MOSL GB EMU!!!\n\n";
+    }
+
+    void _gb_task_entry()
+    {
+        play_sync(g_launch_cart);
+    }
+
+    void play(u8 *cart_filename)
+    {
+        if (g_state.is_running || g_launching)
+        {
+            if (g_owner_tid != 0 && c::task_is_alive(g_owner_tid))
+            {
+                if (g_state.window)
+                {
+                    c::win_focus((u8 *)g_state.window);
+                }
+                "GameBoy is already running (tid=%u)\n", g_owner_tid;
+                return;
+            }
+
+            c::hda_stream_stop();
+            g_state.gameboy = (gb_t *)0;
+            g_state.synth = (gb_synth_t *)0;
+            g_state.window = (window_t *)0;
+            g_state.canvas = (canvas_t *)0;
+            g_state.is_running = false;
+            g_state.should_run = false;
+            g_state.turbo = false;
+            g_state.turbo_frame_div = 0;
+            g_state.apu_cycles = 0;
+            g_owner_tid = 0;
+            g_launching = false;
+            g_is_bg = false;
+        }
+
+        if (!cart_filename)
+        {
+            "ERROR: play() -> null cart_filename\n";
+            return;
+        }
+
+        if (c::task_self_id() == 1)
+        {
+            c::memset(g_launch_cart, 0, 256);
+            c::strncpy(g_launch_cart, cart_filename, 255);
+            g_launch_cart[255] = 0;
+            g_is_bg = true;
+            g_launching = true;
+
+            i32 tid = c::task_create("GameBoy", (u8 *)&_gb_task_entry);
+            if (tid < 0)
+            {
+                g_launching = false;
+                g_is_bg = false;
+                "ERROR: play() -> task_create failed\n";
+                return;
+            }
+
+            while (g_launching && c::task_is_alive((u32)tid))
+            {
+                c::task_yield();
+            }
+            if (g_launching)
+            {
+                g_launching = false;
+                g_is_bg = false;
+            }
+            return;
+        }
+
+        g_is_bg = false;
+        g_launching = false;
+        play_sync(cart_filename);
     }
 }
 

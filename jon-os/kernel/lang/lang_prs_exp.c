@@ -752,7 +752,12 @@ static void _prs_postfix(compiler_ctx_t *cc)
 
             lex(cc);
             ic_add(cc, IC_DUP, 0, (0));    /* push base address */
-            prs_expression(cc, PREC_ASSIGN);
+            {
+                bool old_nbc = cc->no_bare_call;
+                cc->no_bare_call = false;
+                prs_expression(cc, PREC_ASSIGN);
+                cc->no_bare_call = old_nbc;
+            }
             if (cc->token != TOK_RBRACKET)
             {
                 lang_error(cc, "expected ']'");
@@ -1003,7 +1008,10 @@ static void _prs_postfix(compiler_ctx_t *cc)
             u32 argc = 0;
             while (cc->token != TOK_RPAREN && cc->token != TOK_EOF)
             {
+                bool old_nbc = cc->no_bare_call;
+                cc->no_bare_call = false;
                 prs_expression(cc, 1);  /* PREC_ASSIGN */
+                cc->no_bare_call = old_nbc;
                 ic_add(cc, IC_PUSH_ARG, (i64)argc + 1, (0));
                 argc++;
                 if (cc->token == TOK_COMMA)
@@ -1194,6 +1202,294 @@ static void _prs_compound_literal(compiler_ctx_t *cc, hash_class_t *type)
 }
 
 /* ==================================================================== */
+/* _parse_blob_intrinsic -- __blob("DE AD BE EF" ...) hex decoder       */
+/* ==================================================================== */
+
+static void _blob_skip_ws(compiler_ctx_t *cc)
+{
+    for (;;)
+    {
+        char c = *cc->pos;
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n')
+        {
+            if (c == '\n')
+            {
+                cc->line_num++;
+            }
+            cc->pos++;
+            continue;
+        }
+        if (c == '/' && cc->pos[1] == '/')
+        {
+            cc->pos += 2;
+            while (*cc->pos && *cc->pos != '\n')
+            {
+                cc->pos++;
+            }
+            continue;
+        }
+        if (c == '/' && cc->pos[1] == '*')
+        {
+            cc->pos += 2;
+            while (*cc->pos)
+            {
+                if (cc->pos[0] == '*' && cc->pos[1] == '/')
+                {
+                    cc->pos += 2;
+                    break;
+                }
+                if (*cc->pos == '\n')
+                {
+                    cc->line_num++;
+                }
+                cc->pos++;
+            }
+            continue;
+        }
+        break;
+    }
+}
+
+static int _blob_hex_val(char c)
+{
+    if (c >= '0' && c <= '9')
+    {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f')
+    {
+        return c - 'a' + 10;
+    }
+    if (c >= 'A' && c <= 'F')
+    {
+        return c - 'A' + 10;
+    }
+    return -1;
+}
+
+static void _parse_blob_intrinsic(compiler_ctx_t *cc)
+{
+    hash_class_t *u8_ptr = type_ptr_to(type_from_name("u8"));
+
+    _blob_skip_ws(cc);
+    if (*cc->pos != '(')
+    {
+        lang_error(cc, "expected '(' after __blob");
+        lex(cc);
+        cc->last_expr_class = u8_ptr;
+        ic_add(cc, IC_IMM_I64, 0, (0));
+        return;
+    }
+    cc->pos++;
+
+    _blob_skip_ws(cc);
+    if (*cc->pos != '"')
+    {
+        lang_error(cc, "expected string literal in __blob");
+        if (*cc->pos == ')')
+        {
+            cc->pos++;
+        }
+        lex(cc);
+        cc->last_expr_class = u8_ptr;
+        ic_add(cc, IC_IMM_I64, 0, (0));
+        return;
+    }
+
+    u32 cap = 64;
+    u32 len = 0;
+    u8 *buf = (u8 *)malloc(cap);
+    if (!buf)
+    {
+        lang_error(cc, "out of memory in __blob");
+        lex(cc);
+        cc->last_expr_class = u8_ptr;
+        ic_add(cc, IC_IMM_I64, 0, (0));
+        return;
+    }
+
+    bool have_hi = false;
+    u8 hi_nib = 0;
+    bool err = false;
+
+    while (*cc->pos == '"')
+    {
+        cc->pos++;
+        while (*cc->pos && *cc->pos != '"')
+        {
+            char c = *cc->pos++;
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n')
+            {
+                if (c == '\n')
+                {
+                    cc->line_num++;
+                }
+                continue;
+            }
+            int v = _blob_hex_val(c);
+            if (v < 0)
+            {
+                lang_error(cc, "invalid hex character '%c' in __blob", c);
+                err = true;
+                while (*cc->pos && *cc->pos != '"')
+                {
+                    if (*cc->pos == '\n')
+                    {
+                        cc->line_num++;
+                    }
+                    cc->pos++;
+                }
+                break;
+            }
+            if (!have_hi)
+            {
+                hi_nib = (u8)v;
+                have_hi = true;
+            }
+            else
+            {
+                u8 byte = (u8)((hi_nib << 4) | (u8)v);
+                have_hi = false;
+                if (len >= cap)
+                {
+                    u32 new_cap = cap * 2;
+                    u8 *new_buf = (u8 *)realloc(buf, new_cap);
+                    if (!new_buf)
+                    {
+                        lang_error(cc, "out of memory in __blob");
+                        err = true;
+                        break;
+                    }
+                    buf = new_buf;
+                    cap = new_cap;
+                }
+                buf[len++] = byte;
+            }
+        }
+        if (err)
+        {
+            if (*cc->pos == '"')
+            {
+                cc->pos++;
+            }
+            break;
+        }
+        if (*cc->pos != '"')
+        {
+            lang_error(cc, "unclosed string literal in __blob");
+            err = true;
+            break;
+        }
+        cc->pos++;
+        _blob_skip_ws(cc);
+    }
+
+    if (!err && have_hi)
+    {
+        lang_error(cc, "odd number of hex digits in __blob");
+        err = true;
+    }
+
+    _blob_skip_ws(cc);
+    if (*cc->pos != ')')
+    {
+        if (!err)
+        {
+            lang_error(cc, "expected ')' after __blob");
+            err = true;
+        }
+    }
+    else
+    {
+        cc->pos++;
+    }
+
+    lex(cc);
+    cc->last_expr_class = u8_ptr;
+    if (err)
+    {
+        free(buf);
+        ic_add(cc, IC_IMM_I64, 0, (0));
+        return;
+    }
+    ic_add(cc, IC_IMM_I64, (i64)(u64)buf, (0));
+}
+
+/* Parse a scalar, struct, or ns::Type name plus trailing pointer stars. */
+static bool _try_parse_type_expr(compiler_ctx_t *cc, hash_class_t **out_type)
+{
+    hash_class_t *t = (0);
+    if (_is_type_keyword(cc->token))
+    {
+        t = type_from_name(cc->cur_str_buf);
+        lex(cc);
+    }
+    else if (cc->token == TOK_IDENT)
+    {
+        hash_entry_t *he = (hash_entry_t *)_ns_find(cc, cc->cur_str_buf,
+                                                     HTT_CLASS | HTT_INTERNAL_TYPE);
+        if (he)
+        {
+            t = (hash_class_t *)he;
+            lex(cc);
+        }
+        else
+        {
+            char *save_pos = cc->pos;
+            u32 save_line = cc->line_num;
+            tok_kind_t save_tok = cc->token;
+            token_val_t save_val = cc->token_val;
+            hash_entry_t *save_he = cc->hash_entry;
+            char save_buf[CUR_STR_BUF_SIZE];
+            memcpy(save_buf, cc->cur_str_buf, sizeof(cc->cur_str_buf));
+
+            char ns_name[CUR_STR_BUF_SIZE];
+            memcpy(ns_name, cc->cur_str_buf, sizeof(cc->cur_str_buf));
+            lex(cc);
+            if (cc->token == TOK_SCOPE)
+            {
+                lex(cc);
+                if (cc->token == TOK_IDENT)
+                {
+                    char mangled[CUR_STR_BUF_SIZE];
+                    snprintf(mangled, sizeof(mangled), "%s::%s",
+                             ns_name, cc->cur_str_buf);
+                    he = (hash_entry_t *)hash_find(mangled, cc->global_syms,
+                                                   HTT_CLASS | HTT_INTERNAL_TYPE);
+                    if (he)
+                    {
+                        t = (hash_class_t *)he;
+                        lex(cc);
+                    }
+                }
+            }
+            if (!t)
+            {
+                cc->pos = save_pos;
+                cc->line_num = save_line;
+                cc->token = save_tok;
+                cc->token_val = save_val;
+                cc->hash_entry = save_he;
+                memcpy(cc->cur_str_buf, save_buf, sizeof(cc->cur_str_buf));
+                return false;
+            }
+        }
+    }
+    else
+    {
+        return false;
+    }
+
+    while (cc->token == TOK_STAR)
+    {
+        t = t ? type_ptr_to(t) : (0);
+        lex(cc);
+    }
+    *out_type = t;
+    return true;
+}
+
+/* ==================================================================== */
 /* _prs_primary_and_prefix -- primary terms + prefix operators          */
 /* ==================================================================== */
 
@@ -1266,6 +1562,11 @@ static void _prs_primary_and_prefix(compiler_ctx_t *cc)
         lex(cc);
         return;
 
+    /* __blob("DE AD BE EF" ...) raw byte buffer intrinsic */
+    case TOK_KW_BLOB:
+        _parse_blob_intrinsic(cc);
+        return;
+
     /* va_start -- produce pointer to first variadic arg in save area */
     case TOK_KW_VA_START:
     {
@@ -1299,32 +1600,7 @@ static void _prs_primary_and_prefix(compiler_ctx_t *cc)
            without it, f64 v = va_arg(f64) would insert a spurious
            cvtsi2sd that destroys the raw f64 bit pattern. */
         hash_class_t *va_type = (0);
-        if (_is_type_keyword(cc->token))
-        {
-            va_type = type_from_name(cc->cur_str_buf);
-            lex(cc);
-            while (cc->token == TOK_STAR)
-            {
-                va_type = type_ptr_to(va_type);
-                lex(cc);
-            }
-        }
-        else if (cc->token == TOK_IDENT)
-        {
-            hash_entry_t *he = (hash_entry_t *)_ns_find(cc, cc->cur_str_buf,
-                                                         HTT_CLASS | HTT_INTERNAL_TYPE);
-            if (he)
-            {
-                va_type = (hash_class_t *)he;
-            }
-            lex(cc);
-            while (cc->token == TOK_STAR)
-            {
-                va_type = va_type ? type_ptr_to(va_type) : (0);
-                lex(cc);
-            }
-        }
-        if (!va_type)
+        if (!_try_parse_type_expr(cc, &va_type) || !va_type)
         {
             va_type = type_from_name("i64");
         }
@@ -1507,7 +1783,7 @@ static void _prs_primary_and_prefix(compiler_ctx_t *cc)
                     }
                     p = p->next;
                 }
-                if (all_dft)
+                if (all_dft && !cc->no_bare_call)
                 {
                     /* Emit default args + call */
                     u32 argc = 0;
@@ -1519,7 +1795,12 @@ static void _prs_primary_and_prefix(compiler_ctx_t *cc)
                         argc++;
                         p = p->next;
                     }
-                    if (fn->exe_addr)
+                    if ((cc->flags & CCF_LIVE) && !(fn->flags & Ff_C_IMPORT))
+                    {
+                        ic_add(cc, IC_CALL_INDIRECT2, (i64)(u64)&fn->exe_addr,
+                               fn->return_class);
+                    }
+                    else if (fn->exe_addr)
                     {
                         ic_add(cc,
                                (fn->flags & Ff_C_IMPORT) ? IC_CALL_C : IC_CALL,
@@ -1537,8 +1818,9 @@ static void _prs_primary_and_prefix(compiler_ctx_t *cc)
                 }
                 else
                 {
-                    /* Not all defaults available -- function pointer */
+                    /* Not all defaults available, or address-of '&fn' -- function pointer */
                     ic_add(cc, IC_IMM_I64, (i64)(uintptr_t)fn->exe_addr, (0));
+                    cc->last_expr_class = type_ptr_to(type_from_name("void"));
                 }
             }
             else
@@ -1609,17 +1891,10 @@ static void _prs_primary_and_prefix(compiler_ctx_t *cc)
     {
         lex(cc);
 
-        /* Check for cast: (type_keyword)expr or (ident_that_is_type)expr */
-        if (_is_type_keyword(cc->token))
+        /* Check for cast / compound literal: (type)expr, (ns::Type *)expr */
+        hash_class_t *cast_type = (0);
+        if (_try_parse_type_expr(cc, &cast_type))
         {
-            hash_class_t *cast_type = type_from_name(cc->cur_str_buf);
-            lex(cc);
-            /* Handle pointer stars */
-            while (cc->token == TOK_STAR)
-            {
-                cast_type = type_ptr_to(cast_type);
-                lex(cc);
-            }
             if (cc->token != TOK_RPAREN)
             {
                 lang_error(cc, "expected ')' after cast type");
@@ -1629,7 +1904,7 @@ static void _prs_primary_and_prefix(compiler_ctx_t *cc)
                 lex(cc);
             }
             /* Compound literal: (type){ ... } */
-            if (cc->token == TOK_LBRACE && cast_type->member_lst
+            if (cc->token == TOK_LBRACE && cast_type && cast_type->member_lst
                 && cast_type->ptr_stars_cnt == 0)
             {
                 _prs_compound_literal(cc, cast_type);
@@ -1642,45 +1917,6 @@ static void _prs_primary_and_prefix(compiler_ctx_t *cc)
             }
             cc->last_expr_class = cast_type;
             return;
-        }
-
-        /* Check if ident is a type (struct/class name cast) */
-        if (cc->token == TOK_IDENT)
-        {
-            hash_entry_t *he = (hash_entry_t *)_ns_find(cc, cc->cur_str_buf,
-                                                         HTT_CLASS | HTT_INTERNAL_TYPE);
-            if (he)
-            {
-                hash_class_t *cast_type = (hash_class_t *)he;
-                lex(cc);
-                while (cc->token == TOK_STAR)
-                {
-                    cast_type = type_ptr_to(cast_type);
-                    lex(cc);
-                }
-                if (cc->token != TOK_RPAREN)
-                {
-                    lang_error(cc, "expected ')' after cast type");
-                }
-                else
-                {
-                    lex(cc);
-                }
-                /* Compound literal: (StructType){ ... } */
-                if (cc->token == TOK_LBRACE && cast_type->member_lst
-                    && cast_type->ptr_stars_cnt == 0)
-                {
-                    _prs_compound_literal(cc, cast_type);
-                    return;
-                }
-                _prs_unary_term(cc);
-                {
-                    i64 src_rt = cc->last_expr_class ? (i64)cc->last_expr_class->raw_type : 0;
-                    ic_add(cc, IC_TYPECAST, src_rt, cast_type);
-                }
-                cc->last_expr_class = cast_type;
-                return;
-            }
         }
 
         /* Regular parenthesized expression */
@@ -1721,8 +1957,11 @@ static void _prs_primary_and_prefix(compiler_ctx_t *cc)
        to produce the address instead of the value. */
     case TOK_AMP:
     {
+        bool old_nbc = cc->no_bare_call;
         lex(cc);
+        cc->no_bare_call = true;
         _prs_unary_term(cc);
+        cc->no_bare_call = old_nbc;
 
         ic_node_t *last = cc->ic_head.prev;
         if (last != &cc->ic_head)
@@ -1761,6 +2000,7 @@ static void _prs_primary_and_prefix(compiler_ctx_t *cc)
     {
         i64 deref_sz = 8;
         bool old_lv = cc->want_lvalue;
+        bool old_nbc = cc->no_bare_call;
         u32 old_lock = cc->lock_cnt;
 
         lex(cc);
@@ -1769,9 +2009,11 @@ static void _prs_primary_and_prefix(compiler_ctx_t *cc)
            determines whether the overall expression is an lvalue. Nested ops
            like p++ can still request lvalue explicitly via want_lvalue. */
         cc->want_lvalue = false;
+        cc->no_bare_call = false;
         cc->lock_cnt++;
         _prs_unary_term(cc);
         cc->lock_cnt = old_lock;
+        cc->no_bare_call = old_nbc;
         cc->want_lvalue = old_lv;
 
         if (cc->last_expr_class && cc->last_expr_class->ptr_stars_cnt > 0
@@ -1849,76 +2091,54 @@ static void _prs_primary_and_prefix(compiler_ctx_t *cc)
             lex(cc);
         }
 
-        /* Check if it's a type */
-        if (_is_type_keyword(cc->token))
+        /* Check if it's a type (including ns::Type) */
+        hash_class_t *sz_type = (0);
+        if (_try_parse_type_expr(cc, &sz_type))
         {
-            hash_class_t *t = type_from_name(cc->cur_str_buf);
-            lex(cc);
-            while (cc->token == TOK_STAR)
-            {
-                t = type_ptr_to(t);
-                lex(cc);
-            }
-            ic_add(cc, IC_IMM_I64, t ? t->size : 8, (0));
+            ic_add(cc, IC_IMM_I64, sz_type ? sz_type->size : 8, (0));
         }
         else if (cc->token == TOK_IDENT)
         {
-            hash_entry_t *he = (hash_entry_t *)_ns_find(cc, cc->cur_str_buf,
-                                                         HTT_CLASS | HTT_INTERNAL_TYPE);
-            if (he)
+            /* sizeof(variable) -- look up local/global, return its size */
+            i64 sz = 8;
+            member_lst_t *local = (0);
+            if (cc->local_vars)
             {
-                hash_class_t *t = (hash_class_t *)he;
-                lex(cc);
-                while (cc->token == TOK_STAR)
+                local = cc->local_vars;
+                while (local)
                 {
-                    t = type_ptr_to(t);
-                    lex(cc);
+                    if (strcmp(local->str, cc->cur_str_buf) == 0)
+                    {
+                        break;
+                    }
+                    local = local->next;
                 }
-                ic_add(cc, IC_IMM_I64, t->size, (0));
+            }
+            if (local)
+            {
+                sz = local->size;
+                lex(cc);
             }
             else
             {
-                /* sizeof(variable) -- look up local/global, return its size */
-                i64 sz = 8;
-                member_lst_t *local = (0);
-                if (cc->local_vars)
+                hash_entry_t *var_he = (hash_entry_t *)_ns_find(cc, cc->cur_str_buf, 0xFFFFFFFF);
+                if (var_he && (var_he->type & HTT_GLBL_VAR))
                 {
-                    local = cc->local_vars;
-                    while (local)
+                    hash_glbl_var_t *gv = (hash_glbl_var_t *)var_he;
+                    sz = gv->var_class ? gv->var_class->size : 8;
+                    if (gv->dim_cnt > 0)
                     {
-                        if (strcmp(local->str, cc->cur_str_buf) == 0)
-                        {
-                            break;
-                        }
-                        local = local->next;
+                        sz *= gv->dim_cnt;
                     }
-                }
-                if (local)
-                {
-                    sz = local->size;
                     lex(cc);
                 }
                 else
                 {
-                    hash_entry_t *var_he = (hash_entry_t *)_ns_find(cc, cc->cur_str_buf, 0xFFFFFFFF);
-                    if (var_he && (var_he->type & HTT_GLBL_VAR))
-                    {
-                        hash_glbl_var_t *gv = (hash_glbl_var_t *)var_he;
-                        sz = gv->var_class ? gv->var_class->size : 8;
-                        if (gv->dim_cnt > 0)
-                        {
-                            sz *= gv->dim_cnt;
-                        }
-                        lex(cc);
-                    }
-                    else
-                    {
-                        _prs_unary_term(cc);
-                        sz = cc->last_expr_class ? cc->last_expr_class->size : 8;
-                    }
+                    _prs_unary_term(cc);
+                    sz = cc->last_expr_class ? cc->last_expr_class->size : 8;
                 }
-                ic_add(cc, IC_IMM_I64, sz, (0));
             }
+            ic_add(cc, IC_IMM_I64, sz, (0));
         }
         else
         {

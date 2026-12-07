@@ -22,6 +22,10 @@
 #include "arch/pit.h"
 #include "arch/asm.h"
 #include "arch/smp.h"
+#include "arch/idt.h"
+#include "arch/io.h"
+#include "mm/pmm.h"
+#include "dbg/debugger.h"
 #include "dbg.h"
 
 /* asm routines (context_switch.asm) */
@@ -45,7 +49,7 @@ static task_t *_find_next_ready_task(task_t *start)
 
     do
     {
-        if (t->state == TASK_READY)
+        if (t->state == TASK_READY && t->hotpatch_hold == 0)
         {
             if (t->id != 0)
             {
@@ -68,7 +72,7 @@ int task_has_ready_other(void)
     }
     for (task_t *t = current->next; t != current; t = t->next)
     {
-        if (t->state == TASK_READY && t->id != 0)
+        if (t->state == TASK_READY && t->hotpatch_hold == 0 && t->id != 0)
         {
             return 1;
         }
@@ -171,6 +175,78 @@ static void _destroy_visuals(task_t *t)
     }
 }
 
+/* ---- shared per-task teardown (called before heap_destroy) ---- */
+
+static void _teardown_task_resources(task_t *t)
+{
+    if (!t)
+    {
+        return;
+    }
+
+    /* (1) replant any stranded passthrough breakpoint owned by this task */
+    dbg_replant_passthrough_for_task(t->id);
+
+    /* (2) detach all IRQ bindings and C handlers owned by this task */
+    irq_detach_for_task(t->id);
+
+    /* (3) remove any software timers owned by this task */
+    timer_remove_for_task(t->id);
+
+    /* (4) execute registered hardware quiesce writes before freeing DMA */
+    for (uint8_t i = 0; i < t->hw_quiesce_count; i++)
+    {
+        uint64_t addr = t->hw_quiesce[i].addr;
+        uint32_t val  = t->hw_quiesce[i].val;
+        uint8_t  mode = t->hw_quiesce[i].mode;
+
+        if (addr == 0)
+        {
+            continue;
+        }
+
+        switch (mode)
+        {
+            case HW_QUIESCE_MMIO32:
+                *(volatile uint32_t *)(uintptr_t)addr = val;
+                break;
+            case HW_QUIESCE_MMIO16:
+                *(volatile uint16_t *)(uintptr_t)addr = (uint16_t)val;
+                break;
+            case HW_QUIESCE_MMIO8:
+                *(volatile uint8_t *)(uintptr_t)addr = (uint8_t)val;
+                break;
+            case HW_QUIESCE_PIO8:
+                outb((uint16_t)addr, (uint8_t)val);
+                break;
+            case HW_QUIESCE_PIO16:
+                outw((uint16_t)addr, (uint16_t)val);
+                break;
+            case HW_QUIESCE_PIO32:
+                outd((uint16_t)addr, val);
+                break;
+            default:
+                break;
+        }
+    }
+    t->hw_quiesce_count = 0;
+
+    /* (5) destroy WM windows and canvases before heap_destroy */
+    _destroy_visuals(t);
+
+    /* (6) free tracked low-32 DMA page regions back to PMM */
+    for (uint8_t i = 0; i < t->dma_region_count; i++)
+    {
+        if (t->dma_regions[i].addr && t->dma_regions[i].pages > 0)
+        {
+            pmm_free_bulk(t->dma_regions[i].addr, t->dma_regions[i].pages);
+            t->dma_regions[i].addr  = (0);
+            t->dma_regions[i].pages = 0;
+        }
+    }
+    t->dma_region_count = 0;
+}
+
 /* ---- cascade kill all children of a task ---- */
 
 static void _cascade_kill(task_t *t)
@@ -182,9 +258,13 @@ static void _cascade_kill(task_t *t)
     /* at this point t has no children -- kill t itself */
     /* (but only if t is not the original task_exit/task_kill caller) */
 
-    _destroy_visuals(t);
+    _teardown_task_resources(t);
+
+    uint64_t flags = cpu_save_cli();
     _tree_unlink(t);
     _ring_unlink(t);
+    cpu_restore_flags(flags);
+
     heap_destroy(&t->heap);
     heap_free(&kernel_task.heap, t);
     heap_validate(&kernel_task.heap, "cascade_kill");
@@ -435,8 +515,12 @@ int task_yield(void)
     uint64_t flags = cpu_save_cli();
     prev = current;
     next = _find_next_ready_task(prev->next);
-    if (!next || (next->id == 0 && prev->state == TASK_RUNNING && prev->id != 0))
+    if (!next || next == prev || (next->id == 0 && prev->state == TASK_RUNNING && prev->id != 0))
     {
+        if (next == prev)
+        {
+            prev->state = TASK_RUNNING;
+        }
         cpu_restore_flags(flags);
         return 0;
     }
@@ -504,13 +588,17 @@ void task_sleep_us(uint64_t us)
         }
         packed = ((uint64_t)current->id << 32) | cookie;
 
+        uint64_t flags = cpu_save_cli();
         if (timer_add(_sleep_timer_cb, (void *)(uintptr_t)packed, ms, 1) >= 0)
         {
-            task_sleep();
+            current->state = TASK_SLEEPING;
+            cpu_restore_flags(flags);
+            task_yield();
             current->state = TASK_RUNNING;
         }
         else
         {
+            cpu_restore_flags(flags);
             dbg_serial("SLEEP_US: timer_add failed, yield-spin id=");
             dbg_hex32(current->id);
             dbg_serial("\r\n");
@@ -609,25 +697,26 @@ void task_exit(void)
     dbg_hex32(cascade_n);
     dbg_serial("\r\n");
 
+    /* tear down task resources before unlinking and heap destruction */
+    _teardown_task_resources(dying);
+
+    uint64_t flags = cpu_save_cli();
+
     /* find next READY task BEFORE unlinking */
     task_t *next = dying->next;
     task_t *start = dying->next;
     do
     {
-        if (next->state == TASK_READY || next->state == TASK_RUNNING)
+        if ((next->state == TASK_READY || next->state == TASK_RUNNING)
+            && next->hotpatch_hold == 0)
         {
             break;
         }
         next = next->next;
     } while (next != start);
 
-    /* W-029: destroy WM windows FIRST (they reference canvases) */
-    _destroy_visuals(dying);
-
-    /* unlink from ownership tree */
+    /* unlink from ownership tree and scheduler ring */
     _tree_unlink(dying);
-
-    /* unlink from scheduler ring */
     _ring_unlink(dying);
 
     /* destroy the task's heap (frees stack, sym, ht, code_heap, everything) */
@@ -645,6 +734,7 @@ void task_exit(void)
 
     /* switch -- saves dying task's state (discarded), restores next task */
     context_switch(dying, next);
+    cpu_restore_flags(flags);
 
     /* never reached */
     for (;;)
@@ -661,7 +751,7 @@ void task_kill(uint32_t target_id)
     _free_pending();
 
     task_t *target = task_find(target_id);
-    if (!target || target == current)
+    if (!target || target == current || target->id == 0)
     {
         return;
     }
@@ -680,9 +770,12 @@ void task_kill(uint32_t target_id)
     dbg_hex32(cascade_n);
     dbg_serial("\r\n");
 
-    _destroy_visuals(target);
+    _teardown_task_resources(target);
+
+    uint64_t flags = cpu_save_cli();
     _tree_unlink(target);
     _ring_unlink(target);
+    cpu_restore_flags(flags);
 
     heap_destroy(&target->heap);
     heap_free(&kernel_task.heap, target);
@@ -802,4 +895,188 @@ const char *task_argv(int32_t i)
         return "";
     }
     return t->argv[i];
+}
+
+uint32_t task_self_id(void)
+{
+    task_t *t = task_current();
+    return t ? t->id : 0;
+}
+
+static void _serial_sink_emit(char c)
+{
+    if (c == '\n')
+    {
+        dbg_char('\r');
+    }
+    dbg_char(c);
+}
+
+bool task_is_alive(uint32_t id)
+{
+    if (id == 0)
+    {
+        return false;
+    }
+
+    uint64_t flags = cpu_save_cli();
+    task_t *t = task_find(id);
+    bool alive = (t != (0) && t->state != TASK_CRASHED);
+    cpu_restore_flags(flags);
+    return alive;
+}
+
+void task_detach_console(void)
+{
+    task_t *t = task_current();
+    if (!t)
+    {
+        return;
+    }
+
+    t->sink[TASK_CHAN_OUT].emit = _serial_sink_emit;
+    t->sink[TASK_CHAN_ERR].emit = _serial_sink_emit;
+}
+
+void *task_dma_alloc_pages(uint64_t count)
+{
+    if (count == 0 || count > (0x100000000ULL / PAGE_SIZE))
+    {
+        return (0);
+    }
+
+    task_t *t = task_current();
+    if (!t)
+    {
+        return (0);
+    }
+
+    uint64_t flags = cpu_save_cli();
+    uint8_t count_cur = t->dma_region_count;
+    cpu_restore_flags(flags);
+    if (count_cur >= TASK_MAX_DMA_REGIONS)
+    {
+        return (0);
+    }
+
+    void *mem = pmm_alloc_pages_low32(count);
+    if (!mem)
+    {
+        return (0);
+    }
+
+    memset(mem, 0, (size_t)(count * PAGE_SIZE));
+
+    flags = cpu_save_cli();
+    if (t->dma_region_count >= TASK_MAX_DMA_REGIONS)
+    {
+        cpu_restore_flags(flags);
+        pmm_free_bulk(mem, count);
+        return (0);
+    }
+    t->dma_regions[t->dma_region_count].addr  = mem;
+    t->dma_regions[t->dma_region_count].pages = count;
+    t->dma_region_count++;
+    cpu_restore_flags(flags);
+
+    return mem;
+}
+
+void task_dma_free_pages(void *addr)
+{
+    if (!addr)
+    {
+        return;
+    }
+
+    task_t *t = task_current();
+    if (!t)
+    {
+        return;
+    }
+
+    uint64_t flags = cpu_save_cli();
+    for (uint8_t i = 0; i < t->dma_region_count; i++)
+    {
+        if (t->dma_regions[i].addr == addr)
+        {
+            uint64_t pages = t->dma_regions[i].pages;
+            uint8_t last   = (uint8_t)(t->dma_region_count - 1);
+            t->dma_regions[i] = t->dma_regions[last];
+            t->dma_regions[last].addr  = (0);
+            t->dma_regions[last].pages = 0;
+            t->dma_region_count = last;
+            cpu_restore_flags(flags);
+            pmm_free_bulk(addr, pages);
+            return;
+        }
+    }
+    cpu_restore_flags(flags);
+}
+
+int task_register_hw_quiesce(uint64_t addr, uint32_t val, uint8_t mode)
+{
+    task_t *t = task_current();
+    if (!t || addr == 0 || mode > HW_QUIESCE_PIO32)
+    {
+        return -1;
+    }
+
+    uint64_t flags = cpu_save_cli();
+    for (uint8_t i = 0; i < t->hw_quiesce_count; i++)
+    {
+        if (t->hw_quiesce[i].addr == addr
+            && t->hw_quiesce[i].val == val
+            && t->hw_quiesce[i].mode == mode)
+        {
+            cpu_restore_flags(flags);
+            return 0;
+        }
+    }
+
+    if (t->hw_quiesce_count >= TASK_MAX_HW_QUIESCE)
+    {
+        cpu_restore_flags(flags);
+        return -1;
+    }
+
+    uint8_t idx = t->hw_quiesce_count++;
+    t->hw_quiesce[idx].addr    = addr;
+    t->hw_quiesce[idx].val     = val;
+    t->hw_quiesce[idx].mode    = mode;
+    t->hw_quiesce[idx]._pad[0] = 0;
+    t->hw_quiesce[idx]._pad[1] = 0;
+    t->hw_quiesce[idx]._pad[2] = 0;
+    cpu_restore_flags(flags);
+    return 0;
+}
+
+void task_clear_hw_quiesce(uint64_t addr)
+{
+    task_t *t = task_current();
+    if (!t || addr == 0)
+    {
+        return;
+    }
+
+    uint64_t flags = cpu_save_cli();
+    uint8_t w = 0;
+    for (uint8_t r = 0; r < t->hw_quiesce_count; r++)
+    {
+        if (t->hw_quiesce[r].addr != addr)
+        {
+            t->hw_quiesce[w++] = t->hw_quiesce[r];
+        }
+    }
+    for (uint8_t k = w; k < t->hw_quiesce_count; k++)
+    {
+        t->hw_quiesce[k].addr    = 0;
+        t->hw_quiesce[k].val     = 0;
+        t->hw_quiesce[k].mode    = 0;
+        t->hw_quiesce[k]._pad[0] = 0;
+        t->hw_quiesce[k]._pad[1] = 0;
+        t->hw_quiesce[k]._pad[2] = 0;
+    }
+    t->hw_quiesce_count = w;
+    cpu_restore_flags(flags);
 }

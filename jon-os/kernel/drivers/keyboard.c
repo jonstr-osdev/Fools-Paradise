@@ -179,6 +179,32 @@ static void _check_jit_break(uint8_t scancode)
 }
 
 
+/* Route key press to WM (Alt+Tab), debugger control task (F5-F10), or focused task. */
+static void _dispatch_key_press_event(const event_t *uev)
+{
+    if ((uev->key.modifiers & MOD_ALT) && uev->key.scancode == SC_TAB)
+    {
+        event_post_wm(uev);
+    }
+    else if (uev->key.scancode >= SC_F5 && uev->key.scancode <= SC_F10)
+    {
+        task_t *ctl = dbg_get_control_task();
+        if (ctl)
+        {
+            event_post(&ctl->events, uev);
+            task_wake(ctl);
+        }
+        else
+        {
+            event_post_focused(uev);
+        }
+    }
+    else
+    {
+        event_post_focused(uev);
+    }
+}
+
 /* ---- process a single scancode ---- */
 
 static void _process_scancode(uint8_t scancode)
@@ -270,30 +296,7 @@ static void _process_scancode(uint8_t scancode)
                        | ((lshift_held || rshift_held) ? MOD_SHIFT : 0)
                        | (lalt_held ? MOD_ALT : 0));
 
-    /* Alt+Tab → route to WM for focus cycling (W-027) */
-    if (lalt_held && scancode == SC_TAB)
-    {
-        event_post_wm(&uev);
-    }
-    else if (scancode >= SC_F5 && scancode <= SC_F10)
-    {
-        /* debug control keys: route to debugger's control task (Paradise)
-           when a debug session is active, regardless of window focus */
-        task_t *ctl = dbg_get_control_task();
-        if (ctl)
-        {
-            event_post(&ctl->events, &uev);
-            task_wake(ctl);
-        }
-        else
-        {
-            event_post_focused(&uev);
-        }
-    }
-    else
-    {
-        event_post_focused(&uev);
-    }
+    _dispatch_key_press_event(&uev);
 }
 
 /* ---- IRQ 1 handler ----
@@ -365,13 +368,13 @@ void keyboard_inject_event(key_event_t *ev)
 
     kb_event_push(&kb_event_ring, *ev);
 
-    /* post to focused task via event system */
+    /* post press event via shared routing (Alt+Tab, F5-F10 debug, or focused task) */
     event_t uev;
     uev.type          = EV_KEY_PRESS;
     uev.key.scancode  = ev->scancode;
     uev.key.ascii     = ev->ascii;
     uev.key.modifiers = keyboard_get_modifiers();
-    event_post_focused(&uev);
+    _dispatch_key_press_event(&uev);
 }
 
 void keyboard_inject_release(uint8_t scancode)
@@ -397,6 +400,7 @@ void keyboard_flush_state(void)
     lctrl_held  = 0;
     lshift_held = 0;
     rshift_held = 0;
+    lalt_held   = 0;
 
     /* Drain any stale bytes sitting in the PS/2 controller output
      * buffer.  If the controller has data pending but no IRQ was

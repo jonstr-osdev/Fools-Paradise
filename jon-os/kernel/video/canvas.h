@@ -26,6 +26,7 @@ typedef struct canvas {
     bool      transparent;  /* if true, skip CANVAS_TRANSPARENT pixels */
     struct canvas *next_comp;   /* compositor z-sorted linked list */
     struct canvas *next_owned;  /* per-task ownership chain */
+    struct canvas *parent;      /* parent canvas for subviews (NULL if root) */
 } canvas_t;
 
 /* lifecycle */
@@ -35,6 +36,10 @@ void      canvas_destroy(canvas_t *c);
 /* subview -- lightweight view into a parent canvas's pixel buffer */
 canvas_t *canvas_subview(canvas_t *parent, uint16_t x, uint16_t y, uint16_t w, uint16_t h);
 void      canvas_subview_destroy(canvas_t *c);
+bool      canvas_subview_clipped(canvas_t *out, canvas_t *parent,
+                                 int32_t x, int32_t y, int32_t w, int32_t h,
+                                 int32_t vp_x, int32_t vp_y, int32_t vp_w, int32_t vp_h,
+                                 int32_t *src_off_x, int32_t *src_off_y);
 
 /* drawing -- all write to canvas buf, never to hw framebuffer */
 void canvas_pixel(canvas_t *c, uint32_t x, uint32_t y, uint32_t argb);
@@ -45,6 +50,10 @@ void canvas_clear(canvas_t *c, uint32_t argb);
 void canvas_blit_scaled(canvas_t *c, uint32_t dx, uint32_t dy,
                         uint32_t *src, uint32_t src_w, uint32_t src_h,
                         uint32_t scale);
+void canvas_blit_scaled_clipped(canvas_t *c, int32_t dx, int32_t dy,
+                                const uint32_t *src, uint32_t src_w, uint32_t src_h,
+                                uint32_t scale,
+                                int32_t vp_x, int32_t vp_y, int32_t vp_w, int32_t vp_h);
 
 /* read a pixel back from the canvas */
 uint32_t canvas_read_pixel(canvas_t *c, uint32_t x, uint32_t y);

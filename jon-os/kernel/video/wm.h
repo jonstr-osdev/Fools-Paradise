@@ -11,6 +11,7 @@
 #define WM_H
 
 #include <stdint.h>
+#include <stdbool.h>
 #include "video/font_scale.h"
 
 typedef struct canvas canvas_t;     /* forward decl */
@@ -148,6 +149,7 @@ window_t  *wm_find(uint32_t id);
 window_t  *wm_hit_test(int32_t x, int32_t y);
 
 void       wm_render_decorations(window_t *win);
+bool       wm_get_client_border(const canvas_t *c, uint32_t *out_color);
 window_t  *wm_get_focused(void);
 void       wm_maximize_toggle(window_t *win);
 void       wm_minimize(window_t *win);

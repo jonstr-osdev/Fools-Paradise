@@ -40,6 +40,8 @@ static page_block_t *free_pag_hash[PMM_EXACT_BUCKETS];   /* exact: bucket[k] has
 static page_block_t *free_pag_hash2[PMM_ORDER_BUCKETS];  /* order: bucket[o] has blocks with bsr(count)==o */
 static uint64_t      _total_pages;
 static uint64_t      _free_count;
+static e820_entry_t  _usable_ram[170];
+static uint32_t      _usable_ram_count;
 
 
 /* ---- helpers ---- */
@@ -117,8 +119,9 @@ void pmm_init(uint64_t kernel_end, e820_entry_t *e820, uint32_t e820_count)
 {
     memset(free_pag_hash,  0, sizeof(free_pag_hash));
     memset(free_pag_hash2, 0, sizeof(free_pag_hash2));
-    _total_pages = 0;
-    _free_count  = 0;
+    _total_pages      = 0;
+    _free_count       = 0;
+    _usable_ram_count = 0;
 
     /* sanitize: filter non-usable and zero-length, clamp to 32GB ceiling */
     e820_entry_t clean[170];
@@ -184,6 +187,17 @@ void pmm_init(uint64_t kernel_end, e820_entry_t *e820, uint32_t e820_count)
         merged_count++;
     }
 
+    uint32_t copy_count = merged_count;
+    if (copy_count > 170)
+    {
+        copy_count = 170;
+    }
+    for (uint32_t i = 0; i < copy_count; i++)
+    {
+        _usable_ram[i] = merged[i];
+    }
+    _usable_ram_count = copy_count;
+
     /* find top of memory */
     uint64_t top = 0;
     for (uint32_t i = 0; i < merged_count; i++)
@@ -248,6 +262,38 @@ void *pmm_alloc(void)
 
 /* ---- allocate N contiguous pages ---- */
 
+static page_block_t *_pmm_take_low32_from_bucket(page_block_t **head, uint64_t need_bytes)
+{
+    page_block_t **pp = head;
+
+    while (*pp)
+    {
+        page_block_t *blk = *pp;
+        if (blk->base <= 0x100000000ULL && need_bytes <= 0x100000000ULL - blk->base)
+        {
+            *pp = blk->next;
+            return blk;
+        }
+        pp = &blk->next;
+    }
+
+    return (0);
+}
+
+static void _pmm_split_remainder(page_block_t *blk, uint64_t count)
+{
+    if (blk->count > count)
+    {
+        uint64_t rem_base  = blk->base + count * PAGE_SIZE;
+        uint64_t rem_count = blk->count - count;
+
+        page_block_t *rem = (page_block_t *)rem_base;
+        rem->base  = rem_base;
+        rem->count = rem_count;
+        insert_block(rem);
+    }
+}
+
 void *pmm_alloc_pages(uint64_t count)
 {
     if (count == 0)
@@ -285,16 +331,7 @@ void *pmm_alloc_pages(uint64_t count)
         free_pag_hash2[o] = blk->next;
 
         /* split remainder back into pool if block is larger than needed */
-        if (blk->count > count)
-        {
-            uint64_t rem_base  = blk->base + count * PAGE_SIZE;
-            uint64_t rem_count = blk->count - count;
-
-            page_block_t *rem = (page_block_t *)rem_base;
-            rem->base  = rem_base;
-            rem->count = rem_count;
-            insert_block(rem);
-        }
+        _pmm_split_remainder(blk, count);
 
         _free_count -= count;
         _pmm_lock_release(_flags);
@@ -313,17 +350,72 @@ void *pmm_alloc_pages(uint64_t count)
         free_pag_hash[b] = blk->next;
 
         /* split remainder */
-        if (blk->count > count)
-        {
-            uint64_t rem_base  = blk->base + count * PAGE_SIZE;
-            uint64_t rem_count = blk->count - count;
+        _pmm_split_remainder(blk, count);
 
-            page_block_t *rem = (page_block_t *)rem_base;
-            rem->base  = rem_base;
-            rem->count = rem_count;
-            insert_block(rem);
+        _free_count -= count;
+        _pmm_lock_release(_flags);
+        return (void *)blk->base;
+    }
+
+    _pmm_lock_release(_flags);
+    return (0);
+}
+
+
+/* ---- allocate N contiguous pages below 4 GiB (32-bit DMA) ---- */
+
+void *pmm_alloc_pages_low32(uint64_t count)
+{
+    if (count == 0 || count > (0x100000000ULL / PAGE_SIZE))
+    {
+        return (0);
+    }
+
+    uint64_t need_bytes = count * PAGE_SIZE;
+    uint64_t _flags = _pmm_lock_acquire();
+    page_block_t *blk = (0);
+
+    /* try exact bucket */
+    if (count < PMM_EXACT_BUCKETS)
+    {
+        blk = _pmm_take_low32_from_bucket(&free_pag_hash[count], need_bytes);
+    }
+
+    /* try order buckets >= count */
+    if (!blk)
+    {
+        uint64_t order = highest_set_bit(count);
+        if ((1ULL << order) < count)
+        {
+            order++;
         }
 
+        for (uint64_t o = order; o < PMM_ORDER_BUCKETS; o++)
+        {
+            blk = _pmm_take_low32_from_bucket(&free_pag_hash2[o], need_bytes);
+            if (blk)
+            {
+                break;
+            }
+        }
+    }
+
+    /* scan exact buckets > count */
+    if (!blk)
+    {
+        for (uint64_t b = count + 1; b < PMM_EXACT_BUCKETS; b++)
+        {
+            blk = _pmm_take_low32_from_bucket(&free_pag_hash[b], need_bytes);
+            if (blk)
+            {
+                break;
+            }
+        }
+    }
+
+    if (blk)
+    {
+        _pmm_split_remainder(blk, count);
         _free_count -= count;
         _pmm_lock_release(_flags);
         return (void *)blk->base;
@@ -347,4 +439,33 @@ uint64_t pmm_free_pages(void)
 uint64_t pmm_total_pages(void)
 {
     return _total_pages;
+}
+
+
+/* ---- check if physical range lies within usable E820 RAM ---- */
+
+bool pmm_is_ram_range(uint64_t phys_addr, uint64_t byte_len)
+{
+    if (byte_len == 0)
+    {
+        return false;
+    }
+
+    uint64_t end = phys_addr + byte_len;
+    if (end < phys_addr)
+    {
+        return false;
+    }
+
+    for (uint32_t i = 0; i < _usable_ram_count; i++)
+    {
+        uint64_t rbase = _usable_ram[i].base;
+        uint64_t rend  = rbase + _usable_ram[i].length;
+        if (phys_addr >= rbase && end <= rend)
+        {
+            return true;
+        }
+    }
+
+    return false;
 }

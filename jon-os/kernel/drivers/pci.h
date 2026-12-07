@@ -44,6 +44,7 @@ typedef struct {
     u8  irq_line;
     u32 bar[6];
 } pci_device_t;
+_Static_assert(sizeof(pci_device_t) == 40, "pci_device_t ABI");
 
 /* raw config space access */
 u32  pci_read32(u8 bus, u8 dev, u8 func, u8 offset);
@@ -55,8 +56,19 @@ void pci_write16(u8 bus, u8 dev, u8 func, u8 offset, u16 val);
 /* high-level API */
 void          pci_init(void);
 pci_device_t *pci_find_device(u8 class_code, u8 subclass, u8 prog_if);
+pci_device_t *pci_find_vid_did(u16 vendor_id, u16 device_id);
+u32           pci_get_device_count(void);
+pci_device_t *pci_get_device(u32 index);
 u64           pci_read_bar(pci_device_t *dev, int bar_index);
 u64           pci_bar_size(pci_device_t *dev, int bar_index);
 void          pci_enable_bus_master(pci_device_t *dev);
+
+/* port I/O wrappers for MOSL drivers */
+u8            io_in8(u16 port);
+u16           io_in16(u16 port);
+u32           io_in32(u16 port);
+void          io_out8(u16 port, u8 val);
+void          io_out16(u16 port, u16 val);
+void          io_out32(u16 port, u32 val);
 
 #endif /* PCI_H */

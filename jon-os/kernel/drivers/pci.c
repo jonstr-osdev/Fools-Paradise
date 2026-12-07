@@ -142,9 +142,36 @@ pci_device_t *pci_find_device(u8 class_code, u8 subclass, u8 prog_if)
     return (0);
 }
 
+pci_device_t *pci_find_vid_did(u16 vendor_id, u16 device_id)
+{
+    for (u32 i = 0; i < pci_device_count; i++)
+    {
+        pci_device_t *d = &pci_devices[i];
+        if (d->vendor_id == vendor_id && d->device_id == device_id)
+        {
+            return d;
+        }
+    }
+    return (0);
+}
+
+u32 pci_get_device_count(void)
+{
+    return pci_device_count;
+}
+
+pci_device_t *pci_get_device(u32 index)
+{
+    if (index >= pci_device_count)
+    {
+        return (0);
+    }
+    return &pci_devices[index];
+}
+
 u64 pci_read_bar(pci_device_t *dev, int bar_index)
 {
-    if (bar_index < 0 || bar_index > 5)
+    if (!dev || bar_index < 0 || bar_index > 5)
     {
         return 0;
     }
@@ -173,7 +200,7 @@ u64 pci_read_bar(pci_device_t *dev, int bar_index)
 
 u64 pci_bar_size(pci_device_t *dev, int bar_index)
 {
-    if (bar_index < 0 || bar_index > 5)
+    if (!dev || bar_index < 0 || bar_index > 5)
     {
         return 0;
     }
@@ -208,7 +235,43 @@ u64 pci_bar_size(pci_device_t *dev, int bar_index)
 
 void pci_enable_bus_master(pci_device_t *dev)
 {
+    if (!dev)
+    {
+        return;
+    }
     u16 cmd = pci_read16(dev->bus, dev->dev, dev->func, PCI_COMMAND);
     cmd |= PCI_CMD_BUS_MASTER | PCI_CMD_MEM_SPACE;
     pci_write16(dev->bus, dev->dev, dev->func, PCI_COMMAND, cmd);
+}
+
+/* ---- port I/O wrappers for MOSL drivers ---- */
+
+u8 io_in8(u16 port)
+{
+    return inb(port);
+}
+
+u16 io_in16(u16 port)
+{
+    return inw(port);
+}
+
+u32 io_in32(u16 port)
+{
+    return ind(port);
+}
+
+void io_out8(u16 port, u8 val)
+{
+    outb(port, val);
+}
+
+void io_out16(u16 port, u16 val)
+{
+    outw(port, val);
+}
+
+void io_out32(u16 port, u32 val)
+{
+    outd(port, val);
 }

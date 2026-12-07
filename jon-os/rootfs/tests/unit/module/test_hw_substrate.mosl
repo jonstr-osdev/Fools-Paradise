@@ -1,0 +1,389 @@
+// test_hw_substrate.mosl -- PHASE 2 HARDWARE & SHARED-IRQ SUBSTRATE TESTS
+#include "/tests/unit/module/harness.mosl"
+#include "/lib/c/all.mosl"
+#include "/lib/events.mosl"
+_mod_start("HW_SUBSTRATE");
+
+struct e1000_rx_desc_t {
+    u64 addr;
+    u16 length;
+    u16 csum;
+    u8  status;
+    u8  errors;
+    u16 special;
+};
+
+struct e1000_tx_desc_t {
+    u64 addr;
+    u16 length;
+    u8  cso;
+    u8  cmd;
+    u8  status;
+    u8  css;
+    u16 special;
+};
+
+u32 _hw_mmio_r32(u64 addr)
+{
+    u32 *p = (u32 *)addr;
+    return *p;
+}
+
+void _hw_mmio_w32(u64 addr, u32 val)
+{
+    u32 *p = (u32 *)addr;
+    *p = val;
+}
+
+u32 _hw_e1000_mdic_xfer(u64 bar0, u32 val)
+{
+    _hw_mmio_w32(bar0 + 0x0020, val);
+    u64 deadline = c::pit_timestamp_us() + 50000;
+    while (c::pit_timestamp_us() < deadline)
+    {
+        u32 cur = _hw_mmio_r32(bar0 + 0x0020);
+        if ((cur & 0x10000000) != 0)
+        {
+            return cur;
+        }
+        c::task_sleep_us(1000);
+    }
+    return _hw_mmio_r32(bar0 + 0x0020);
+}
+
+// ================================================================
+// 1. PMM RAM RANGE & LOW32 ALLOCATION
+// ================================================================
+
+void test_pmm_substrate()
+{
+    _section("PMM RAM RANGE & LOW32");
+
+    u8 *ram_pg = c::pmm_alloc();
+    _check(ram_pg != nullptr, "hw: pmm_alloc sample RAM page");
+
+    _check(c::pmm_is_ram_range((u64)ram_pg, 4096), "hw: pmm_is_ram_range valid RAM == true");
+    _check(!c::pmm_is_ram_range((u64)ram_pg, 0), "hw: pmm_is_ram_range 0 len == false");
+    _check(!c::pmm_is_ram_range(0xFEE00000, 4096), "hw: pmm_is_ram_range LAPIC MMIO == false");
+    _check(!c::pmm_is_ram_range(0xFFFFFFFFFFFFFFF5, 100), "hw: pmm_is_ram_range overflow == false");
+
+    c::pmm_free(ram_pg);
+
+    u64 free0 = c::pmm_free_pages();
+    u8 *low = c::pmm_alloc_pages_low32(2);
+    _check(low != nullptr, "hw: pmm_alloc_pages_low32(2) non-null");
+    u64 low_addr = (u64)low;
+    _check(low_addr < 0x100000000, "hw: pmm_alloc_pages_low32(2) < 4GiB");
+    _check((low_addr & 0xFFF) == 0, "hw: pmm_alloc_pages_low32(2) 4KB aligned");
+    _check(c::pmm_free_pages() == free0 - 2, "hw: pmm_alloc_pages_low32(2) allocated 2 pages");
+
+    c::pmm_free_bulk(low, 2);
+    _check(c::pmm_free_pages() == free0, "hw: pmm_alloc_pages_low32(2) freed 0 leaked pages");
+}
+
+test_pmm_substrate();
+
+// ================================================================
+// 2. PCI DISCOVERY & E1000 MAC LOOPBACK + SHARED EV_IRQ
+// ================================================================
+
+u64 _hw_e1000_bar0 = 0;
+u8  _hw_e1000_irq  = 0;
+
+void test_pci_and_e1000_loopback()
+{
+    _section("PCI & E1000 LOOPBACK");
+
+    _check(sizeof(pci_device_t) == 40, "hw: sizeof(pci_device_t) == 40");
+    _check(sizeof(e1000_rx_desc_t) == 16, "hw: sizeof(e1000_rx_desc_t) == 16");
+    _check(sizeof(e1000_tx_desc_t) == 16, "hw: sizeof(e1000_tx_desc_t) == 16");
+
+    pci_device_t *dev = (pci_device_t *)c::pci_find_vid_did(0x8086, 0x100E);
+    _check(dev != nullptr, "hw: pci_find_vid_did(0x8086, 0x100E) found e1000");
+    _check(dev->vendor_id == 0x8086 && dev->device_id == 0x100E, "hw: e1000 VID/DID match");
+
+    u64 bar0 = c::pci_read_bar(dev, 0);
+    _check(bar0 >= 0xC0000000 && bar0 < 0x100000000, "hw: e1000 BAR0 MMIO < 4GiB");
+    _check(!c::pmm_is_ram_range(bar0, 4096), "hw: e1000 BAR0 is non-RAM MMIO");
+    _hw_e1000_bar0 = bar0;
+    _hw_e1000_irq  = dev->irq_line;
+
+    u32 ral0 = _hw_mmio_r32(bar0 + 0x5400);
+    u32 rah0 = _hw_mmio_r32(bar0 + 0x5404);
+    u8 mac[6];
+    mac[0] = (u8)(ral0 & 0xFF);
+    mac[1] = (u8)((ral0 >> 8) & 0xFF);
+    mac[2] = (u8)((ral0 >> 16) & 0xFF);
+    mac[3] = (u8)((ral0 >> 24) & 0xFF);
+    mac[4] = (u8)(rah0 & 0xFF);
+    mac[5] = (u8)((rah0 >> 8) & 0xFF);
+    u32 mac_or = (u32)mac[0] | (u32)mac[1] | (u32)mac[2] | (u32)mac[3] | (u32)mac[4] | (u32)mac[5];
+    _check(mac_or != 0, "hw: e1000 non-zero 6-byte MAC from RAL0/RAH0");
+
+    u64 dma_free0 = c::pmm_free_pages();
+    u8 *rx_ring_mem = c::task_dma_alloc_pages(1);
+    u8 *tx_ring_mem = c::task_dma_alloc_pages(1);
+    u8 *rx_buf      = c::task_dma_alloc_pages(1);
+    u8 *tx_buf      = c::task_dma_alloc_pages(1);
+
+    _check(rx_ring_mem != nullptr && (u64)rx_ring_mem < 0x100000000, "hw: rx_ring DMA < 4GiB");
+    _check(tx_ring_mem != nullptr && (u64)tx_ring_mem < 0x100000000, "hw: tx_ring DMA < 4GiB");
+    _check(rx_buf != nullptr && (u64)rx_buf < 0x100000000, "hw: rx_buf DMA < 4GiB");
+    _check(tx_buf != nullptr && (u64)tx_buf < 0x100000000, "hw: tx_buf DMA < 4GiB");
+
+    c::memset(rx_ring_mem, 0, 4096);
+    c::memset(tx_ring_mem, 0, 4096);
+    c::memset(rx_buf, 0, 4096);
+    c::memset(tx_buf, 0, 4096);
+
+    c::pci_enable_bus_master(dev);
+
+    // Mask interrupts and reset device
+    _hw_mmio_w32(bar0 + 0x00D8, 0xFFFFFFFF);
+    _hw_mmio_w32(bar0 + 0x0000, 0x04000000);
+    u64 rst_deadline = c::pit_timestamp_us() + 200000;
+    while ((_hw_mmio_r32(bar0 + 0x0000) & 0x04000000) != 0
+           && c::pit_timestamp_us() < rst_deadline)
+    {
+        c::task_sleep_us(2000);
+    }
+    _hw_mmio_w32(bar0 + 0x00D8, 0xFFFFFFFF);
+    u32 clear_icr = _hw_mmio_r32(bar0 + 0x00C0);
+
+    // Set Link Up (SLU) + Full Duplex (FD), ensure RAH0 Address Valid, and enable PHY loopback
+    u32 ctrl = _hw_mmio_r32(bar0 + 0x0000);
+    u32 ctrl_mask = 0x7FFFFFF7;
+    ctrl = (ctrl | 0x00000041) & ctrl_mask;
+    _hw_mmio_w32(bar0 + 0x0000, ctrl);
+    _hw_mmio_w32(bar0 + 0x5400, ral0);
+    _hw_mmio_w32(bar0 + 0x5404, (rah0 & 0x0000FFFF) | 0x80000000);
+
+    // QEMU e1000 ignores RCTL.LBM and only loops TX -> RX when MII_BMCR_LOOPBACK (0x4000) is set
+    u32 bmcr_orig = _hw_e1000_mdic_xfer(bar0, 0x08200000) & 0x0000FFFF;
+    u32 bmcr_lb   = (bmcr_orig | 0x4140) & 0x7DFF;
+    _hw_e1000_mdic_xfer(bar0, 0x04200000 | bmcr_lb);
+
+    // Clear multicast table array
+    u32 mi = 0;
+    while (mi < 128)
+    {
+        _hw_mmio_w32(bar0 + 0x5200 + (u64)(mi * 4), 0);
+        mi++;
+    }
+
+    // Setup RX ring (16 descriptors)
+    e1000_rx_desc_t *rx_descs = (e1000_rx_desc_t *)rx_ring_mem;
+    u32 ri = 0;
+    while (ri < 16)
+    {
+        rx_descs[ri].addr = (u64)rx_buf;
+        rx_descs[ri].status = 0;
+        ri++;
+    }
+    _hw_mmio_w32(bar0 + 0x2800, (u32)((u64)rx_ring_mem & 0xFFFFFFFF));
+    _hw_mmio_w32(bar0 + 0x2804, 0);
+    _hw_mmio_w32(bar0 + 0x2808, 256);
+    _hw_mmio_w32(bar0 + 0x2810, 0);
+    _hw_mmio_w32(bar0 + 0x2818, 15);
+    _hw_mmio_w32(bar0 + 0x2820, 0); // RDTR = 0 (no RX delay)
+    _hw_mmio_w32(bar0 + 0x282C, 0); // RADV = 0
+    _hw_mmio_w32(bar0 + 0x00C4, 0); // ITR = 0
+    // RCTL: EN (0x02) | UPE (0x08) | LBM=01b (0x40) | BAM (0x8000)
+    _hw_mmio_w32(bar0 + 0x0100, 0x0000804A);
+
+    // QEMU e1000 set_rx_control() arms flush_queue_timer for +1000 ms (QEMU_CLOCK_VIRTUAL);
+    // while pending, e1000_can_receive() is false and qemu_receive_packet() drops loopback frames.
+    u64 flush_ready_ms = c::pit_get_uptime_ms() + 1100;
+    while (c::pit_get_uptime_ms() < flush_ready_ms)
+    {
+        c::task_sleep_us(20000);
+    }
+
+    // Build 64-byte Ethernet frame in tx_buf
+    u32 bi = 0;
+    while (bi < 6)
+    {
+        tx_buf[bi]     = mac[bi];
+        tx_buf[6 + bi] = mac[bi];
+        bi++;
+    }
+    tx_buf[12] = 0x88;
+    tx_buf[13] = 0xB5;
+    bi = 14;
+    while (bi < 64)
+    {
+        tx_buf[bi] = (u8)(0xA5 ^ bi);
+        bi++;
+    }
+
+    // Setup TX ring (16 descriptors)
+    e1000_tx_desc_t *tx_descs = (e1000_tx_desc_t *)tx_ring_mem;
+    tx_descs[0].addr   = (u64)tx_buf;
+    tx_descs[0].length = 64;
+    tx_descs[0].cmd    = 0x0B; // EOP | IFCS | RS
+    tx_descs[0].status = 0;
+
+    _hw_mmio_w32(bar0 + 0x3800, (u32)((u64)tx_ring_mem & 0xFFFFFFFF));
+    _hw_mmio_w32(bar0 + 0x3804, 0);
+    _hw_mmio_w32(bar0 + 0x3808, 256);
+    _hw_mmio_w32(bar0 + 0x3810, 0);
+    _hw_mmio_w32(bar0 + 0x3818, 0);
+    _hw_mmio_w32(bar0 + 0x0410, 0x0060200A);
+    // TCTL: EN (0x02) | PSP (0x08) | CT=0x10 (0x100) | COLD=0x40 (0x40000)
+    _hw_mmio_w32(bar0 + 0x0400, 0x0004010A);
+
+    // Bind IRQ with MMIO32 read-to-clear ACK on ICR and disable via IMC
+    u32 self_id = c::task_self_id();
+    c::irq_bind_task((i32)dev->irq_line, self_id, IRQ_ACK_MMIO32_READ,
+                     bar0 + 0x00C0, bar0 + 0x00D8, 0xFFFFFFFF);
+
+    // Clear any stale ICR causes and drain queued events before arming RXT0 + kicking TX
+    clear_icr = _hw_mmio_r32(bar0 + 0x00C0);
+    event_t ev;
+    while (ev_poll(&ev) != EV_NONE) {}
+
+    // Enable only RXT0 (0x80) in IMS so TXDW cannot fire early and mask IMC before RX DD
+    _hw_mmio_w32(bar0 + 0x00D0, 0x00000080);
+    _hw_mmio_w32(bar0 + 0x3818, 1);
+
+    bool got_irq = false;
+    u32 irq_status = 0;
+    u64 irq_deadline = c::pit_timestamp_us() + 500000;
+
+    while (c::pit_timestamp_us() < irq_deadline)
+    {
+        i32 et = ev_poll(&ev);
+        while (et != EV_NONE)
+        {
+            if (et == EV_IRQ)
+            {
+                irq_event_t *ie = (irq_event_t *)(&ev.payload);
+                if (ie->irq == dev->irq_line && ie->status != 0)
+                {
+                    got_irq = true;
+                    irq_status = ie->status;
+                }
+            }
+            et = ev_poll(&ev);
+        }
+        if (got_irq && (rx_descs[0].status & 0x01) != 0)
+        {
+            break;
+        }
+        c::task_sleep_us(2000);
+    }
+
+    _check(got_irq, "hw: e1000 loopback EV_IRQ received");
+    _check(irq_status != 0, "hw: e1000 loopback EV_IRQ non-zero status");
+    _check((rx_descs[0].status & 0x01) != 0, "hw: e1000 loopback RX DD set");
+    _check(rx_descs[0].length >= 60, "hw: e1000 loopback RX length >= 60");
+
+    bool payload_ok = true;
+    bi = 0;
+    while (bi < 60)
+    {
+        if (rx_buf[bi] != tx_buf[bi])
+        {
+            payload_ok = false;
+            break;
+        }
+        bi++;
+    }
+    _check(payload_ok, "hw: e1000 loopback RX payload matches TX frame");
+
+    // Cleanly quiesce, restore PHY BMCR, unbind IRQ, and free DMA
+    _hw_mmio_w32(bar0 + 0x00D8, 0xFFFFFFFF);
+    _hw_mmio_w32(bar0 + 0x0100, 0);
+    _hw_mmio_w32(bar0 + 0x0400, 0);
+    _hw_e1000_mdic_xfer(bar0, 0x04200000 | bmcr_orig);
+    clear_icr = _hw_mmio_r32(bar0 + 0x00C0);
+    c::irq_unbind_task((i32)dev->irq_line, self_id);
+    c::task_clear_hw_quiesce(0);
+    c::task_dma_free_pages(rx_ring_mem);
+    c::task_dma_free_pages(tx_ring_mem);
+    c::task_dma_free_pages(rx_buf);
+    c::task_dma_free_pages(tx_buf);
+    _check(c::pmm_free_pages() == dma_free0, "hw: e1000 DMA freed with 0 leaked pages");
+}
+
+test_pci_and_e1000_loopback();
+
+// ================================================================
+// 3. TASK_KILL TEARDOWN (DMA + IRQ + HW_QUIESCE SENTINEL)
+// ================================================================
+
+u32 _hw_warmup_ready  = 0;
+u32 _hw_kill_sentinel = 0;
+u32 _hw_child_ready   = 0;
+u64 _hw_child_dma     = 0;
+
+void _hw_warmup_child()
+{
+    _hw_warmup_ready = 1;
+    while (true)
+    {
+        c::task_sleep();
+    }
+}
+
+void _hw_kill_child()
+{
+    u8 *dma = c::task_dma_alloc_pages(2);
+    _hw_child_dma = (u64)dma;
+    u32 me = c::task_self_id();
+    c::irq_bind_task((i32)_hw_e1000_irq, me, IRQ_ACK_MMIO32_READ,
+                     _hw_e1000_bar0 + 0x00C0, _hw_e1000_bar0 + 0x00D8, 0xFFFFFFFF);
+    c::task_register_hw_quiesce((u64)&_hw_kill_sentinel, 0xCAFEBABE, HW_QUIESCE_MMIO32);
+    _hw_child_ready = 1;
+    while (true)
+    {
+        c::task_sleep();
+    }
+}
+
+void test_task_kill_teardown()
+{
+    _section("TASK_KILL HARDWARE TEARDOWN");
+
+    // Warm up kernel_task.heap task_t slot so measured run does not grow heap slabs
+    _hw_warmup_ready = 0;
+    i32 warm_id = c::task_create("hw_warmup", (u8 *)&_hw_warmup_child);
+    _check(warm_id > 0, "hw: warmup task_create succeeded");
+    u64 w_deadline = c::pit_timestamp_us() + 500000;
+    while (_hw_warmup_ready == 0 && c::pit_timestamp_us() < w_deadline)
+    {
+        c::task_sleep_us(2000);
+    }
+    c::task_sleep_us(2000);
+    c::task_kill((u32)warm_id);
+
+    u64 free_before = c::pmm_free_pages();
+    _hw_kill_sentinel = 0;
+    _hw_child_ready   = 0;
+    _hw_child_dma     = 0;
+
+    i32 child_id = c::task_create("hw_sub_child", (u8 *)&_hw_kill_child);
+    _check(child_id > 0, "hw: child task_create succeeded");
+
+    u64 c_deadline = c::pit_timestamp_us() + 1000000;
+    while (_hw_child_ready == 0 && c::pit_timestamp_us() < c_deadline)
+    {
+        c::task_sleep_us(2000);
+    }
+    c::task_sleep_us(2000);
+
+    _check(_hw_child_ready == 1, "hw: child reached ready state");
+    _check(_hw_child_dma != 0 && _hw_child_dma < 0x100000000, "hw: child DMA < 4GiB");
+    _check(c::pmm_free_pages() < free_before, "hw: child allocated PMM pages");
+    _check(_hw_kill_sentinel == 0, "hw: sentinel untouched before task_kill");
+
+    c::task_kill((u32)child_id);
+
+    _check(_hw_kill_sentinel == 0xCAFEBABE, "hw: task_kill wrote HW_QUIESCE_MMIO32 sentinel");
+    _check(c::task_find((u32)child_id) == nullptr, "hw: task_kill removed child task");
+    _check(c::pmm_free_pages() == free_before, "hw: task_kill restored PMM free pages (0 leaked)");
+}
+
+test_task_kill_teardown();
+
+_mod_end();

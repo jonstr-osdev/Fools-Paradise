@@ -68,6 +68,7 @@ typedef struct {
     void            *ctx;
     uint32_t         period;        /* reload value in ticks (0 = oneshot) */
     uint32_t         remaining;     /* ticks until next fire */
+    uint32_t         owner_task_id;
     uint8_t          active;
 } sw_timer_t;
 
@@ -84,8 +85,8 @@ static void timer_tick(uint32_t elapsed)
 
         if (sw_timers[i].remaining <= elapsed)
         {
-            /* fire callback */
-            sw_timers[i].cb(sw_timers[i].ctx);
+            timer_callback_t cb  = sw_timers[i].cb;
+            void            *ctx = sw_timers[i].ctx;
 
             if (sw_timers[i].period > 0)
             {
@@ -93,7 +94,14 @@ static void timer_tick(uint32_t elapsed)
             }
             else
             {
-                sw_timers[i].active = 0;        /* oneshot -- done */
+                sw_timers[i].active        = 0; /* oneshot -- done */
+                sw_timers[i].owner_task_id = 0;
+            }
+
+            /* fire callback after updating slot state so cb can safely re-arm/remove */
+            if (cb)
+            {
+                cb(ctx);
             }
         }
         else
@@ -431,11 +439,18 @@ int timer_add(timer_callback_t cb, void *ctx, uint32_t interval_ms, int oneshot)
                 t = 1;
             }
 
-            sw_timers[i].cb        = cb;
-            sw_timers[i].ctx       = ctx;
-            sw_timers[i].period    = oneshot ? 0 : t;
-            sw_timers[i].remaining = t;
-            sw_timers[i].active    = 1;
+            task_t *cur = task_current();
+            /* _sleep_timer_cb (called from task_sleep_us while sleep_deadline_us != 0) uses owner 0 */
+            uint32_t owner_id = (cur && !(oneshot && cur->sleep_deadline_us != 0))
+                              ? (uint32_t)cur->id
+                              : 0;
+
+            sw_timers[i].cb            = cb;
+            sw_timers[i].ctx           = ctx;
+            sw_timers[i].period        = oneshot ? 0 : t;
+            sw_timers[i].remaining     = t;
+            sw_timers[i].owner_task_id = owner_id;
+            sw_timers[i].active        = 1;
 
             cpu_restore_flags(flags);
             return i;
@@ -452,7 +467,29 @@ void timer_remove(int id)
 
     if (id >= 0 && id < MAX_TIMERS)
     {
-        sw_timers[id].active = 0;
+        sw_timers[id].active        = 0;
+        sw_timers[id].owner_task_id = 0;
+    }
+
+    cpu_restore_flags(flags);
+}
+
+void timer_remove_for_task(uint32_t task_id)
+{
+    if (task_id == 0)
+    {
+        return;
+    }
+
+    uint64_t flags = cpu_save_cli();
+
+    for (int i = 0; i < MAX_TIMERS; i++)
+    {
+        if (sw_timers[i].active && sw_timers[i].owner_task_id == task_id)
+        {
+            sw_timers[i].active        = 0;
+            sw_timers[i].owner_task_id = 0;
+        }
     }
 
     cpu_restore_flags(flags);

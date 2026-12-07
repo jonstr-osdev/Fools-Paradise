@@ -468,6 +468,51 @@ static bool wav_parse(u8 *data, u32 size, wav_info_t *info)
  * IRQ handler
  * ================================================================ */
 
+/* Advance monotonic hardware stream position from LPIB and silence consumed span.
+ * Must be called with interrupts disabled (IRQ context or cpu_save_cli()). */
+static void _hda_advance_hw(void)
+{
+    if (!hda.streaming || !hda.stream_buf ||
+        hda.stream_buf_size == 0 || hda.stream_frame_size == 0)
+    {
+        return;
+    }
+
+    u32 buf_size = hda.stream_buf_size;
+    u32 frame_size = hda.stream_frame_size;
+    u32 lpib = hda_sd_read32(hda.out_stream_idx, HDA_SD_LPIB);
+    if (lpib >= buf_size)
+    {
+        lpib %= buf_size;
+    }
+    lpib -= (lpib % frame_size);
+
+    u32 prev = hda.stream_last_lpib;
+    if (lpib == prev)
+    {
+        return;
+    }
+
+    u32 delta;
+    if (lpib > prev)
+    {
+        delta = lpib - prev;
+        memset(hda.stream_buf + prev, 0, delta);
+    }
+    else
+    {
+        delta = (buf_size - prev) + lpib;
+        memset(hda.stream_buf + prev, 0, buf_size - prev);
+        if (lpib > 0)
+        {
+            memset(hda.stream_buf, 0, lpib);
+        }
+    }
+
+    hda.stream_hw_pos += (u64)delta;
+    hda.stream_last_lpib = lpib;
+}
+
 static void hda_irq_handler(registers_t *r)
 {
     (void)r;
@@ -493,8 +538,9 @@ static void hda_irq_handler(registers_t *r)
         {
             if (hda.streaming)
             {
-                /* streaming mode: advance IRQ counter, DMA wraps automatically */
+                /* streaming mode: advance monotonic HW cursor & IRQ counter */
                 hda.stream_irq_count++;
+                _hda_advance_hw();
             }
             else
             {
@@ -802,11 +848,11 @@ i32 hda_stream_open(u32 sample_rate, u16 bits, u16 channels, u32 buf_frames)
     hda.stream_buf_size = total_size;
     hda.stream_half_size = half_size;
     hda.stream_frame_size = frame_size;
-    hda.stream_wr_pos = half_size;      /* start writing at buffer midpoint -- DMA starts at 0 */
+    hda.stream_last_lpib = 0;
+    hda.stream_hw_pos = 0;
+    hda.stream_sw_pos = (u64)half_size; /* start writing at buffer midpoint -- DMA starts at 0 */
     hda.stream_irq_count = 0;
     hda.stream_rate = sample_rate;
-    hda.stream_last_queued = half_size;
-    hda.stream_last_us = pit_timestamp_us();
 
     u8 idx = hda.out_stream_idx;
     u8 stream_id = 1;
@@ -872,7 +918,8 @@ i32 hda_stream_open(u32 sample_rate, u16 bits, u16 channels, u32 buf_frames)
     /* configure codec */
     hda_configure_codec(hda_fmt);
 
-    /* enable stream interrupt */
+    /* enable stream interrupt and start DMA atomically */
+    uint64_t flags = cpu_save_cli();
     u32 intctl = hda_read32(HDA_REG_INTCTL);
     intctl |= HDA_INTCTL_SIE(idx) | HDA_INTCTL_GIE;
     hda_write32(HDA_REG_INTCTL, intctl);
@@ -884,94 +931,57 @@ i32 hda_stream_open(u32 sample_rate, u16 bits, u16 channels, u32 buf_frames)
     ctl = HDA_SDCTL_RUN | HDA_SDCTL_IOCE |
           ((u32)stream_id << HDA_SDCTL_STRM_SHIFT);
     hda_sd_write32(idx, HDA_SD_CTL, ctl);
-    hda.stream_last_us = pit_timestamp_us();
+    cpu_restore_flags(flags);
 
     dbg_printf("HDA STREAM: opened %dHz %dbit %dch, half=%d bytes, fmt=0x%x\r\n",
                sample_rate, bits, channels, half_size, hda_fmt);
     return 0;
 }
 
-static void _hda_sync_underrun(u32 *out_lpib)
-{
-    u32 buf_size = hda.stream_buf_size;
-    u32 lpib = hda_sd_read32(hda.out_stream_idx, HDA_SD_LPIB) % buf_size;
-    u64 now_us = pit_timestamp_us();
-
-    if (now_us > hda.stream_last_us && hda.stream_rate > 0)
-    {
-        u64 dt_us = now_us - hda.stream_last_us;
-        u64 consumed = (dt_us * (u64)hda.stream_rate / 1000000ULL) * (u64)hda.stream_frame_size;
-        if (consumed > (u64)hda.stream_last_queued + (u64)(hda.stream_frame_size * 128))
-        {
-            /* DMA overtook wr_pos during a long host/WM stall -- silence & re-center */
-            memset(hda.stream_buf, 0, buf_size);
-            lpib = hda_sd_read32(hda.out_stream_idx, HDA_SD_LPIB) % buf_size;
-            hda.stream_wr_pos = (lpib + hda.stream_half_size) % buf_size;
-        }
-    }
-
-    u32 wr = hda.stream_wr_pos;
-    hda.stream_last_queued = (wr >= lpib) ? (wr - lpib) : (buf_size - lpib + wr);
-    hda.stream_last_us = now_us;
-    *out_lpib = lpib;
-}
-
 i32 hda_stream_write(u8 *data, u32 size)
 {
-    if (!hda.streaming)
+    if (!hda.streaming || !data ||
+        hda.stream_frame_size == 0 || hda.stream_buf_size == 0)
     {
         return -1;
     }
 
-    /*
-     * Circular buffer write.  The DMA engine reads linearly through
-     * BDL[0] then BDL[1], wrapping at buf_size.  LPIB gives the
-     * current DMA read position in [0, buf_size).  We maintain a
-     * write cursor wr_pos in the same space.
-     *
-     * Safety rule: never write into the region DMA is about to read.
-     * Available space = (lpib - wr_pos - 1) mod buf_size.
-     * (The -1 keeps wr_pos from catching lpib, which would look empty.)
-     */
+    uint64_t flags = cpu_save_cli();
+    _hda_advance_hw();
 
     u32 buf_size = hda.stream_buf_size;
-    u32 lpib = 0;
-    _hda_sync_underrun(&lpib);
-    u32 wr = hda.stream_wr_pos;
+    u32 frame_size = hda.stream_frame_size;
+    i64 queued = (i64)(hda.stream_sw_pos - hda.stream_hw_pos);
 
-    /* available bytes we can safely write without overrunning DMA */
-    u32 avail;
-    if (wr <= lpib)
+    if (queued <= 0)
     {
-        avail = lpib - wr;
-    }
-    else
-    {
-        avail = buf_size - wr + lpib;
+        /* exact underrun: re-anchor ahead of LPIB beyond DMA prefetch FIFO */
+        u32 lead = frame_size * 256;
+        if (lead > hda.stream_half_size)
+        {
+            lead = hda.stream_half_size;
+        }
+        hda.stream_sw_pos = hda.stream_hw_pos + (u64)lead;
+        queued = (i64)lead;
     }
 
-    /* keep a safety margin of one frame so we never land exactly on lpib */
-    if (avail < hda.stream_frame_size)
+    u32 max_queued = buf_size - frame_size;
+    if ((u64)queued >= (u64)max_queued)
     {
+        cpu_restore_flags(flags);
         return 0;
     }
-    avail -= hda.stream_frame_size;
 
-    u32 to_write = size;
-    if (to_write > avail)
-    {
-        to_write = avail;
-    }
-
-    /* align to whole frames so callers never see partial-frame writes */
-    to_write = (to_write / hda.stream_frame_size) * hda.stream_frame_size;
-
+    u32 avail = max_queued - (u32)queued;
+    u32 to_write = (size < avail) ? size : avail;
+    to_write -= (to_write % frame_size);
     if (to_write == 0)
     {
+        cpu_restore_flags(flags);
         return 0;
     }
 
-    /* copy data into circular buffer, handling wrap at buf_size */
+    u32 wr = (u32)(hda.stream_sw_pos % (u64)buf_size);
     u32 first_chunk = buf_size - wr;
     if (first_chunk > to_write)
     {
@@ -979,14 +989,13 @@ i32 hda_stream_write(u8 *data, u32 size)
     }
 
     memcpy(hda.stream_buf + wr, data, first_chunk);
-
     if (to_write > first_chunk)
     {
         memcpy(hda.stream_buf, data + first_chunk, to_write - first_chunk);
     }
 
-    hda.stream_wr_pos = (wr + to_write) % buf_size;
-    hda.stream_last_queued += to_write;
+    hda.stream_sw_pos += (u64)to_write;
+    cpu_restore_flags(flags);
 
     return (i32)to_write;
 }
@@ -998,9 +1007,16 @@ i32 hda_stream_queued_frames(void)
         return -1;
     }
 
-    u32 lpib = 0;
-    _hda_sync_underrun(&lpib);
-    return (i32)(hda.stream_last_queued / hda.stream_frame_size);
+    uint64_t flags = cpu_save_cli();
+    _hda_advance_hw();
+    i64 queued = (i64)(hda.stream_sw_pos - hda.stream_hw_pos);
+    cpu_restore_flags(flags);
+
+    if (queued <= 0)
+    {
+        return 0;
+    }
+    return (i32)((u64)queued / (u64)hda.stream_frame_size);
 }
 
 void hda_stream_stop(void)
@@ -1011,6 +1027,7 @@ void hda_stream_stop(void)
     }
 
     u8 idx = hda.out_stream_idx;
+    uint64_t flags = cpu_save_cli();
 
     u32 ctl = hda_sd_read32(idx, HDA_SD_CTL) & 0x00FFFFFF;
     ctl &= ~HDA_SDCTL_RUN;
@@ -1021,7 +1038,10 @@ void hda_stream_stop(void)
     hda.stream_buf = (0);
     hda.stream_buf_size = 0;
     hda.stream_half_size = 0;
-    hda.stream_wr_pos = 0;
+    hda.stream_last_lpib = 0;
+    hda.stream_hw_pos = 0;
+    hda.stream_sw_pos = 0;
+    cpu_restore_flags(flags);
 
     dbg_printf("HDA STREAM: stopped\r\n");
 }

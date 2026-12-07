@@ -10,6 +10,7 @@
 #ifndef PMM_H
 #define PMM_H
 
+#include <stdbool.h>
 #include <stdint.h>
 #include "boot_info.h"
 
@@ -31,9 +32,11 @@ typedef struct page_block
 void      pmm_init(uint64_t kernel_end, e820_entry_t *e820, uint32_t e820_count);
 void     *pmm_alloc(void);
 void     *pmm_alloc_pages(uint64_t count);
+void     *pmm_alloc_pages_low32(uint64_t count);
 void      pmm_free(void *page);
 void      pmm_free_bulk(void *base, uint64_t count);
 uint64_t  pmm_free_pages(void);
 uint64_t  pmm_total_pages(void);
+bool      pmm_is_ram_range(uint64_t phys_addr, uint64_t byte_len);
 
 #endif /* PMM_H */

@@ -284,7 +284,70 @@ static uint16_t _client_h_for_live(window_t *win, uint16_t frame_h)
     return (frame_h > TITLE_BAR_H) ? (frame_h - TITLE_BAR_H) : 1;
 }
 
-static void _sync_window_canvases(window_t *win)
+static bool _window_canvas_envelope(window_t *win, uint16_t *rx, uint16_t *ry,
+                                    uint16_t *rw, uint16_t *rh)
+{
+    bool has = false;
+    uint32_t x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+
+    if (win->deco && win->deco->visible)
+    {
+        x1 = win->deco->x;
+        y1 = win->deco->y;
+        x2 = x1 + win->deco->w;
+        y2 = y1 + win->deco->h;
+        has = true;
+    }
+
+    if (win->canvas && win->canvas->visible)
+    {
+        uint32_t cx1 = win->canvas->x;
+        uint32_t cy1 = win->canvas->y;
+        uint32_t cx2 = cx1 + win->canvas->w;
+        uint32_t cy2 = cy1 + win->canvas->h;
+
+        if (!has)
+        {
+            x1 = cx1;
+            y1 = cy1;
+            x2 = cx2;
+            y2 = cy2;
+            has = true;
+        }
+        else
+        {
+            if (cx1 < x1)
+            {
+                x1 = cx1;
+            }
+            if (cy1 < y1)
+            {
+                y1 = cy1;
+            }
+            if (cx2 > x2)
+            {
+                x2 = cx2;
+            }
+            if (cy2 > y2)
+            {
+                y2 = cy2;
+            }
+        }
+    }
+
+    if (!has)
+    {
+        return false;
+    }
+
+    *rx = (uint16_t)x1;
+    *ry = (uint16_t)y1;
+    *rw = (uint16_t)(x2 - x1);
+    *rh = (uint16_t)(y2 - y1);
+    return true;
+}
+
+static void _sync_window_canvases_ex(window_t *win, bool redraw_deco)
 {
     if (!win)
     {
@@ -293,16 +356,7 @@ static void _sync_window_canvases(window_t *win)
 
     /* capture old screen envelope before updating positions */
     uint16_t old_x = 0, old_y = 0, old_w = 0, old_h = 0;
-    if (win->deco)
-    {
-        old_x = win->deco->x;  old_y = win->deco->y;
-        old_w = win->deco->w;  old_h = win->deco->h;
-    }
-    else if (win->canvas)
-    {
-        old_x = win->canvas->x;  old_y = win->canvas->y;
-        old_w = win->canvas->w;  old_h = win->canvas->h;
-    }
+    bool had_old = _window_canvas_envelope(win, &old_x, &old_y, &old_w, &old_h);
 
     if (!(win->flags & WF_VISIBLE))
     {
@@ -314,7 +368,10 @@ static void _sync_window_canvases(window_t *win)
         {
             win->deco->visible = false;
         }
-        compositor_mark_dirty(old_x, old_y, old_w, old_h);
+        if (had_old)
+        {
+            compositor_mark_dirty(old_x, old_y, old_w, old_h);
+        }
         compositor_wake();
         return;
     }
@@ -348,28 +405,35 @@ static void _sync_window_canvases(window_t *win)
 
         if (!_window_is_fullscreen(win))
         {
-            if (win->deco->w != win->w || win->deco->h != win->h)
+            if (win->deco->w != win->w || win->deco->h != TITLE_BAR_H)
             {
-                canvas_resize(win->deco, win->w, win->h);
+                canvas_resize(win->deco, win->w, TITLE_BAR_H);
+                redraw_deco = true;
             }
 
-            wm_render_decorations(win);
+            if (redraw_deco)
+            {
+                wm_render_decorations(win);
+            }
         }
     }
 
-    /* mark old + new positions dirty */
-    compositor_mark_dirty(old_x, old_y, old_w, old_h);
-    if (win->deco && win->deco->visible)
+    /* mark old + new envelopes dirty */
+    if (had_old)
     {
-        compositor_mark_dirty(win->deco->x, win->deco->y,
-                              win->deco->w, win->deco->h);
+        compositor_mark_dirty(old_x, old_y, old_w, old_h);
     }
-    else if (win->canvas && win->canvas->visible)
+    uint16_t new_x = 0, new_y = 0, new_w = 0, new_h = 0;
+    if (_window_canvas_envelope(win, &new_x, &new_y, &new_w, &new_h))
     {
-        compositor_mark_dirty(win->canvas->x, win->canvas->y,
-                              win->canvas->w, win->canvas->h);
+        compositor_mark_dirty(new_x, new_y, new_w, new_h);
     }
     compositor_wake();
+}
+
+static void _sync_window_canvases(window_t *win)
+{
+    _sync_window_canvases_ex(win, true);
 }
 
 static void _set_live_geometry(window_t *win, uint16_t x, uint16_t y, uint16_t w, uint16_t h)
@@ -404,12 +468,6 @@ void wm_render_decorations(window_t *win)
     uint32_t bar_bg    = focused ? 0x000000AA : 0x00555555;
     uint32_t text_fg   = focused ? 0x00FFFFFF : 0x00CCCCCC;
     uint32_t border_fg = focused ? 0x00666699 : 0x00444444;
-
-    /* clear entire deco with transparency */
-    for (uint32_t i = 0; i < (uint32_t)d->w * d->h; i++)
-    {
-        d->buf[i] = CANVAS_TRANSPARENT;
-    }
 
     /* fill title bar background */
     canvas_fill_rect(d, 0, 0, d->w, TITLE_BAR_H, bar_bg);
@@ -477,15 +535,62 @@ void wm_render_decorations(window_t *win)
         canvas_glyph_px(d, (uint32_t)min_x + btn_glyph_x, btn_glyph_y, glyph, 0x00FFFFFF, min_bg);
     }
 
-    /* 1px border around the full window frame */
+    /* 1px border around the title bar frame; client edges are stamped by compositor */
     uint32_t fw = d->w;
     uint32_t fh = d->h;
     canvas_fill_rect(d, 0, 0, fw, 1, border_fg);             /* top    */
-    canvas_fill_rect(d, 0, fh - 1, fw, 1, border_fg);        /* bottom */
     canvas_fill_rect(d, 0, 0, 1, fh, border_fg);             /* left   */
     canvas_fill_rect(d, fw - 1, 0, 1, fh, border_fg);        /* right  */
+    if (_window_is_minimized(win))
+    {
+        canvas_fill_rect(d, 0, fh - 1, fw, 1, border_fg);    /* bottom */
+    }
 
     canvas_present(d);
+
+    if (win->canvas && win->canvas->visible &&
+        !_window_is_fullscreen(win) && !_window_is_minimized(win))
+    {
+        uint16_t cx = win->canvas->x;
+        uint16_t cy = win->canvas->y;
+        uint16_t cw = win->canvas->w;
+        uint16_t ch = win->canvas->h;
+        if (cw > 0 && ch > 0)
+        {
+            compositor_mark_dirty(cx, cy, 1, ch);
+            if (cw > 1)
+            {
+                compositor_mark_dirty((uint16_t)(cx + cw - 1), cy, 1, ch);
+            }
+            compositor_mark_dirty(cx, (uint16_t)(cy + ch - 1), cw, 1);
+        }
+    }
+}
+
+bool wm_get_client_border(const canvas_t *c, uint32_t *out_color)
+{
+    if (!c)
+    {
+        return false;
+    }
+    for (window_t *w = _wm.window_list; w; w = w->next)
+    {
+        if (w->canvas == c)
+        {
+            if (!(w->flags & WF_VISIBLE) ||
+                _window_is_fullscreen(w) ||
+                _window_is_minimized(w))
+            {
+                return false;
+            }
+            if (out_color)
+            {
+                *out_color = (w->flags & WF_FOCUSED) ? 0x00666699 : 0x00444444;
+            }
+            return true;
+        }
+    }
+    return false;
 }
 
 /* ==================================================================== */
@@ -557,8 +662,8 @@ window_t *wm_create(uint32_t owner_task_id, uint16_t w, uint16_t h)
     compositor_add(cvs);
     win->canvas = cvs;
 
-    /* decoration canvas covers the full window frame at z+1 (transparent) */
-    canvas_t *deco = canvas_create(win->x, win->y, w, h, z + 1);
+    /* opaque decoration canvas covers the title bar at z+1 */
+    canvas_t *deco = canvas_create(win->x, win->y, w, TITLE_BAR_H, z + 1);
     if (!deco)
     {
         compositor_remove(cvs);
@@ -566,7 +671,7 @@ window_t *wm_create(uint32_t owner_task_id, uint16_t w, uint16_t h)
         free(win);
         return (0);
     }
-    deco->transparent = true;
+    deco->transparent = false;
     compositor_add(deco);
     win->deco = deco;
 
@@ -679,7 +784,7 @@ window_t *wm_create_modal(uint32_t owner_task_id, uint16_t w, uint16_t h,
         free(win);
         return (0);
     }
-    deco->transparent = true;
+    deco->transparent = false;
     compositor_add(deco);
     win->deco = deco;
 
@@ -705,6 +810,71 @@ window_t *wm_create_modal(uint32_t owner_task_id, uint16_t w, uint16_t h,
 /* ==================================================================== */
 /*  wm_destroy                                                   */
 /* ==================================================================== */
+
+/* Find highest-z visible window matching optional owner and debug-state filter. */
+static window_t *_wm_find_top_visible(window_t *exclude, uint32_t owner_filter,
+                                      bool skip_dbg_stopped)
+{
+    window_t *best = (0);
+    int16_t best_z = -32768;
+
+    for (window_t *w = _wm.window_list; w; w = w->next)
+    {
+        if (w == exclude || !(w->flags & WF_VISIBLE) || w->z_order <= best_z)
+        {
+            continue;
+        }
+        if (owner_filter != 0 && w->owner_task_id != owner_filter)
+        {
+            continue;
+        }
+        if (skip_dbg_stopped)
+        {
+            task_t *owner = task_find(w->owner_task_id);
+            if (owner && owner->state == TASK_DEBUG_STOPPED)
+            {
+                continue;
+            }
+        }
+        best = w;
+        best_z = w->z_order;
+    }
+    return best;
+}
+
+/* Transfer focus when closing/destroying the focused window, returning modal
+ * focus to its owner's window rather than a debug-stopped topmost child window. */
+static void _wm_transfer_focus_on_close(window_t *closing)
+{
+    window_t *best = (0);
+
+    if (closing && (closing->flags & WF_MODAL) && closing->owner_task_id != 0)
+    {
+        best = _wm_find_top_visible(closing, closing->owner_task_id, true);
+    }
+    if (!best)
+    {
+        best = _wm_find_top_visible(closing, 0, true);
+    }
+    if (!best)
+    {
+        best = _wm_find_top_visible(closing, 0, false);
+    }
+
+    if (best)
+    {
+        wm_focus(best);
+        return;
+    }
+
+    /* No windows left -- return keyboard focus to Fool (task 1). */
+    task_t *fool = task_find(1);
+    if (fool)
+    {
+        event_set_focused(fool);
+        task_wake(fool);
+    }
+}
 
 void wm_destroy(window_t *win)
 {
@@ -771,31 +941,7 @@ void wm_destroy(window_t *win)
     if (_wm.focus == win)
     {
         _wm.focus = (0);
-        /* transfer focus to topmost remaining window */
-        window_t *best = (0);
-        int16_t best_z = -32768;
-        for (window_t *w = _wm.window_list; w; w = w->next)
-        {
-            if (w != win && (w->flags & WF_VISIBLE) && w->z_order > best_z)
-            {
-                best = w;
-                best_z = w->z_order;
-            }
-        }
-        if (best)
-        {
-            wm_focus(best);
-        }
-        else
-        {
-            /* no windows left -- return keyboard focus to Fool (task 1) */
-            task_t *fool = task_find(1);
-            if (fool)
-            {
-                event_set_focused(fool);
-                task_wake(fool);
-            }
-        }
+        _wm_transfer_focus_on_close(win);
     }
 
     _wm.window_count--;
@@ -846,7 +992,7 @@ void wm_destroy_for_task_except(uint32_t task_id, window_t *keep)
 
 void wm_move(window_t *win, uint16_t x, uint16_t y)
 {
-    if (!win)
+    if (!win || (win->x == x && win->y == y))
     {
         return;
     }
@@ -859,7 +1005,7 @@ void wm_move(window_t *win, uint16_t x, uint16_t y)
         win->normal_y = y;
     }
 
-    _sync_window_canvases(win);
+    _sync_window_canvases_ex(win, false);
 }
 
 /* ==================================================================== */
@@ -1116,6 +1262,29 @@ void wm_set_title(window_t *win, const char *title)
     _sync_window_canvases(win);
 }
 
+static bool _wm_is_debug_stopped(window_t *win)
+{
+    if (!win || win->owner_task_id == 0)
+    {
+        return false;
+    }
+    task_t *owner = task_find(win->owner_task_id);
+    return owner && owner->state == TASK_DEBUG_STOPPED;
+}
+
+static bool _wm_is_focus_candidate(window_t *win, bool skip_dbg_stopped)
+{
+    if (!win || !(win->flags & WF_VISIBLE) || (win->flags & WF_CLOSE_REQUESTED))
+    {
+        return false;
+    }
+    if (skip_dbg_stopped && _wm_is_debug_stopped(win))
+    {
+        return false;
+    }
+    return true;
+}
+
 void wm_focus_next(void)
 {
     if (!_wm.window_list)
@@ -1129,29 +1298,53 @@ void wm_focus_next(void)
         return;
     }
 
-    /* find current focus in the list, then pick the next visible window */
+    /* skip debug-stopped windows whenever at least one non-stopped visible window exists */
+    bool skip_dbg_stopped = false;
+    for (window_t *w = _wm.window_list; w; w = w->next)
+    {
+        if (_wm_is_focus_candidate(w, true))
+        {
+            skip_dbg_stopped = true;
+            break;
+        }
+    }
+
     window_t *cur = _wm.focus;
     window_t *next = (0);
 
     if (cur)
     {
-        /* try next in list first */
+        /* scan after current window; reaching end of list wraps to Fool */
         for (window_t *w = cur->next; w; w = w->next)
         {
-            if (w->flags & WF_VISIBLE)
+            if (_wm_is_focus_candidate(w, skip_dbg_stopped))
             {
                 next = w;
                 break;
             }
         }
-    }
 
-    /* wrap around: start from head */
-    if (!next)
+        if (!next)
+        {
+            cur->flags &= ~WF_FOCUSED;
+            wm_render_decorations(cur);
+            _wm.focus = (0);
+            task_t *fool = task_find(1);
+            if (fool)
+            {
+                event_set_focused(fool);
+                task_wake(fool);
+            }
+            compositor_wake();
+            return;
+        }
+    }
+    else
     {
+        /* Fool is currently focused; advance to the first eligible window */
         for (window_t *w = _wm.window_list; w; w = w->next)
         {
-            if ((w->flags & WF_VISIBLE) && w != cur)
+            if (_wm_is_focus_candidate(w, skip_dbg_stopped))
             {
                 next = w;
                 break;
@@ -1477,6 +1670,11 @@ void wm_entry(void)
 
             /* forward mouse move to focused task so MOSL games can track it */
             event_post_focused(&ev);
+            if ((_wm.drag.active || _wm.resize.active) &&
+                event_peek(&task_current()->events).type != EV_NONE)
+            {
+                task_yield();
+            }
             break;
         }
 
@@ -1555,6 +1753,13 @@ void wm_entry(void)
                     }
 
                     uint32_t owner_id = hit->owner_task_id;
+                    task_t *owner = owner_id ? task_find(owner_id) : (0);
+                    if (!owner)
+                    {
+                        wm_destroy(hit);
+                        break;
+                    }
+
                     hit->flags |= WF_CLOSE_REQUESTED;
                     hit->flags &= ~WF_VISIBLE;
 
@@ -1562,42 +1767,14 @@ void wm_entry(void)
                     {
                         hit->flags &= ~WF_FOCUSED;
                         _wm.focus = (0);
-
-                        window_t *best = (0);
-                        int16_t best_z = -32768;
-                        for (window_t *w = _wm.window_list; w; w = w->next)
-                        {
-                            if (w != hit && (w->flags & WF_VISIBLE) && w->z_order > best_z)
-                            {
-                                best = w;
-                                best_z = w->z_order;
-                            }
-                        }
-
-                        if (best)
-                        {
-                            wm_focus(best);
-                        }
-                        else
-                        {
-                            task_t *fool = task_find(1);
-                            if (fool)
-                            {
-                                event_set_focused(fool);
-                                task_wake(fool);
-                            }
-                        }
+                        _wm_transfer_focus_on_close(hit);
                     }
 
                     _sync_window_canvases(hit);
 
                     /* notify owning task and wake it so it can observe the close request */
-                    task_t *owner = task_find(owner_id);
-                    if (owner)
-                    {
-                        msg_post(owner, MSG_WM_WINDOW_DESTROYED, 0, 0);
-                        task_wake(owner);
-                    }
+                    msg_post(owner, MSG_WM_WINDOW_DESTROYED, (int64_t)hit->id, 0);
+                    task_wake(owner);
                     break;
                 }
 
@@ -1737,7 +1914,7 @@ void wm_entry(void)
                 {
                     int64_t win_ptr = win ? (int64_t)(uint64_t)win : 0;
                     int64_t canvas_ptr = win ? (int64_t)(uint64_t)win->canvas : 0;
-                    if (win && req->window == (0))
+                    if (win && owner_id != 1 && req->window == (0))
                     {
                         req->window = win;
                     }

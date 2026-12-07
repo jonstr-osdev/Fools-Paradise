@@ -12,17 +12,47 @@ param(
     [string[]]$Addresses
 )
 
-$LLVM_SYMBOLIZER = "C:\Program Files\LLVM\bin\llvm-symbolizer.exe"
+$IsWindowsHost = ($env:OS -eq "Windows_NT") -or ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT)
+
+function Resolve-Symbolizer {
+    if ($env:LLVM_SYMBOLIZER) {
+        if (Test-Path $env:LLVM_SYMBOLIZER) { return (Resolve-Path $env:LLVM_SYMBOLIZER).Path }
+        $cmdEnv = Get-Command $env:LLVM_SYMBOLIZER -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($cmdEnv) { return $cmdEnv.Source }
+        Write-Error "LLVM_SYMBOLIZER is set to '$($env:LLVM_SYMBOLIZER)', which was not found"
+        exit 1
+    }
+
+    $cmd = Get-Command "llvm-symbolizer" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd) { return $cmd.Source }
+
+    if ($IsWindowsHost) {
+        $candidates = @()
+        foreach ($baseDir in @($env:ProgramFiles, [Environment]::GetEnvironmentVariable("ProgramFiles(x86)"))) {
+            if ($baseDir) { $candidates += (Join-Path (Join-Path $baseDir "LLVM\bin") "llvm-symbolizer.exe") }
+        }
+        if ($env:LOCALAPPDATA) {
+            $candidates += (Join-Path (Join-Path $env:LOCALAPPDATA "Programs\LLVM\bin") "llvm-symbolizer.exe")
+        }
+        foreach ($c in $candidates) {
+            if (Test-Path $c) { return $c }
+        }
+    }
+
+    return $null
+}
+
+$LLVM_SYMBOLIZER = Resolve-Symbolizer
 $ROOT = Split-Path $PSScriptRoot -Parent
-$ELF  = "$ROOT\build\kernel.elf"
+$ELF  = Join-Path (Join-Path $ROOT "build") "kernel.elf"
 
 if (-not (Test-Path $ELF)) {
     Write-Error "kernel.elf not found at $ELF -- build first"
     exit 1
 }
 
-if (-not (Test-Path $LLVM_SYMBOLIZER)) {
-    Write-Error "llvm-symbolizer not found at $LLVM_SYMBOLIZER"
+if (-not $LLVM_SYMBOLIZER) {
+    Write-Error "llvm-symbolizer not found -- install LLVM, add it to PATH, or set `$env:LLVM_SYMBOLIZER"
     exit 1
 }
 

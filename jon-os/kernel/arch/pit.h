@@ -39,6 +39,7 @@ typedef void (*timer_callback_t)(void *ctx);
 
 int           timer_add(timer_callback_t cb, void *ctx, uint32_t interval_ms, int oneshot);
 void          timer_remove(int id);
+void          timer_remove_for_task(uint32_t task_id);
 int           timer_active_count(void);
 unsigned long timer_nearest_ms(void);
 

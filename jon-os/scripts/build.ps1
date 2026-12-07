@@ -14,8 +14,10 @@
         .\build.ps1 rebuild     - clean + build (fresh filesystem)
         .\build.ps1 update-disk - repack FPFS from rootfs\ using existing build artifacts
         .\build.ps1 test        - rebuild + run test suite headless, exit code = pass/fail
-        .\build.ps1 run-whpx     - launch QEMU with WHPX hardware acceleration
-        .\build.ps1 run-whpx-log - WHPX + serial output to logs\serial.log
+        .\build.ps1 run-whpx     - launch QEMU with WHPX hardware acceleration (Windows)
+        .\build.ps1 run-whpx-log - WHPX + serial output to logs/serial.log
+        .\build.ps1 run-kvm      - launch QEMU with KVM hardware acceleration (Linux)
+        .\build.ps1 run-kvm-log  - KVM + serial output to logs/serial.log
         .\build.ps1 vdi          - build + convert disk.img to VDI (VirtualBox)
         .\build.ps1 vmdk         - build + convert disk.img to VMDK (VMware)
         .\build.ps1 grub-iso     - build + create GRUB bootable ISO
@@ -27,14 +29,16 @@
 
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("clean", "build", "update", "run", "run-log", "debug", "all", "rebuild", "update-disk", "test", "run-whpx", "run-whpx-log", "vdi", "vmdk", "grub-iso", "run-grub", "run-grub-log", "run-grub-whpx", "run-grub-whpx-log")]
+    [ValidateSet("clean", "build", "update", "run", "run-log", "debug", "all", "rebuild", "update-disk", "test", "run-whpx", "run-whpx-log", "run-kvm", "run-kvm-log", "vdi", "vmdk", "grub-iso", "run-grub", "run-grub-log", "run-grub-whpx", "run-grub-whpx-log")]
     [string]$Action = "all"
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$FontConfigPath = Join-Path $PSScriptRoot "..\kernel\video\font_config.h"
+$IsWindowsHost = ($env:OS -eq "Windows_NT") -or ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT)
+
+$FontConfigPath = Join-Path (Join-Path (Join-Path $PSScriptRoot "..") "kernel") (Join-Path "video" "font_config.h")
 
 function Get-Gcd {
     param([int]$A, [int]$B)
@@ -152,37 +156,97 @@ function Resolve-Tool {
 
     if ($EnvVar) {
         $envVal = [Environment]::GetEnvironmentVariable($EnvVar)
-        if ($envVal -and (Test-Path $envVal)) { return $envVal }
+        if ($envVal) {
+            if (Test-Path $envVal) { return (Resolve-Path $envVal).Path }
+            $envCmd = Get-Command $envVal -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($envCmd) { return $envCmd.Source }
+            Write-Err "$EnvVar is set to '$envVal', which was not found"
+        }
     }
 
     $cmd = Get-Command $CommandName -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($cmd) { return $cmd.Source }
 
     foreach ($pattern in $FallbackPaths) {
+        if (-not $pattern) { continue }
         $match = Get-ChildItem -Path $pattern -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($match) { return $match.FullName }
     }
 
-    return $CommandName
+    return $null
 }
 
-$winLibsBin = Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Packages\BrechtSanders.WinLibs*\mingw64\bin"
-$NASM     = Resolve-Tool "nasm"         "NASM"     @("$winLibsBin\nasm.exe", "C:\Program Files\NASM\nasm.exe")
-$CC       = Resolve-Tool "clang"        "CC"       @("C:\Program Files\LLVM\bin\clang.exe")
-$LD       = Resolve-Tool "ld.lld"       "LD"       @("C:\Program Files\LLVM\bin\ld.lld.exe")
-$COPY     = Resolve-Tool "llvm-objcopy" "OBJCOPY"  @("C:\Program Files\LLVM\bin\llvm-objcopy.exe")
-$DUMP     = Resolve-Tool "llvm-objdump" "OBJDUMP"  @("C:\Program Files\LLVM\bin\llvm-objdump.exe")
-$QEMU     = Resolve-Tool "qemu-system-x86_64" "QEMU" @("C:\Program Files\qemu\qemu-system-x86_64.exe")
-$QEMU_IMG = Resolve-Tool "qemu-img"     "QEMU_IMG" @("C:\Program Files\qemu\qemu-img.exe")
-$GDB      = Resolve-Tool "gdb"          "GDB"      @("$winLibsBin\gdb.exe")
+function Require-Tool {
+    param(
+        [string]$Resolved,
+        [string]$Name,
+        [string]$EnvVar
+    )
+
+    if (-not $Resolved) {
+        Write-Err "Missing required tool '$Name' -- install it, add it to PATH, or set `$env:$EnvVar"
+    }
+}
+
+$nasmFallbacks    = @()
+$clangFallbacks   = @()
+$lldFallbacks     = @()
+$objcopyFallbacks = @()
+$objdumpFallbacks = @()
+$qemuFallbacks    = @()
+$qemuImgFallbacks = @()
+$gdbFallbacks     = @()
+
+if ($IsWindowsHost) {
+    $progFiles   = $env:ProgramFiles
+    $progFiles86 = [Environment]::GetEnvironmentVariable("ProgramFiles(x86)")
+    $localApp    = $env:LOCALAPPDATA
+
+    $llvmDirs = @()
+    foreach ($baseDir in @($progFiles, $progFiles86)) {
+        if ($baseDir) { $llvmDirs += (Join-Path $baseDir "LLVM\bin") }
+    }
+    if ($localApp) { $llvmDirs += (Join-Path $localApp "Programs\LLVM\bin") }
+
+    $clangFallbacks   = @($llvmDirs | ForEach-Object { Join-Path $_ "clang.exe" })
+    $lldFallbacks     = @($llvmDirs | ForEach-Object { Join-Path $_ "ld.lld.exe" })
+    $objcopyFallbacks = @($llvmDirs | ForEach-Object { Join-Path $_ "llvm-objcopy.exe" })
+    $objdumpFallbacks = @($llvmDirs | ForEach-Object { Join-Path $_ "llvm-objdump.exe" })
+
+    $gnuBins = @("C:\msys64\ucrt64\bin", "C:\msys64\mingw64\bin")
+    if ($localApp) {
+        $gnuBins = @(Join-Path $localApp "Microsoft\WinGet\Packages\BrechtSanders.WinLibs*\mingw64\bin") + $gnuBins
+        $nasmFallbacks += (Join-Path $localApp "bin\NASM\nasm.exe")
+        $nasmFallbacks += (Join-Path $localApp "NASM\nasm.exe")
+    }
+    if ($progFiles) { $nasmFallbacks += (Join-Path $progFiles "NASM\nasm.exe") }
+    $nasmFallbacks += @($gnuBins | ForEach-Object { Join-Path $_ "nasm.exe" })
+    $gdbFallbacks  += @($gnuBins | ForEach-Object { Join-Path $_ "gdb.exe" })
+
+    foreach ($baseDir in @($progFiles, $progFiles86)) {
+        if ($baseDir) {
+            $qemuFallbacks    += (Join-Path $baseDir "qemu\qemu-system-x86_64.exe")
+            $qemuImgFallbacks += (Join-Path $baseDir "qemu\qemu-img.exe")
+        }
+    }
+}
+
+$NASM     = Resolve-Tool "nasm"               "NASM"     $nasmFallbacks
+$CC       = Resolve-Tool "clang"              "CC"       $clangFallbacks
+$LD       = Resolve-Tool "ld.lld"             "LD"       $lldFallbacks
+$COPY     = Resolve-Tool "llvm-objcopy"       "OBJCOPY"  $objcopyFallbacks
+$DUMP     = Resolve-Tool "llvm-objdump"       "OBJDUMP"  $objdumpFallbacks
+$QEMU     = Resolve-Tool "qemu-system-x86_64" "QEMU"     $qemuFallbacks
+$QEMU_IMG = Resolve-Tool "qemu-img"           "QEMU_IMG" $qemuImgFallbacks
+$GDB      = Resolve-Tool "gdb"                "GDB"      $gdbFallbacks
 
 # --- project layout -------------------------------------------------------------
 $ROOT     = Split-Path $PSScriptRoot -Parent
-$BOOTDIR  = "$ROOT\boot"
-$KERNDIR  = "$ROOT\kernel"
-$BUILDDIR = "$ROOT\build"
-$LOGDIR   = "$ROOT\logs"
-$LINKER   = "$ROOT\linker.ld"
+$BOOTDIR  = Join-Path $ROOT "boot"
+$KERNDIR  = Join-Path $ROOT "kernel"
+$BUILDDIR = Join-Path $ROOT "build"
+$LOGDIR   = Join-Path $ROOT "logs"
+$LINKER   = Join-Path $ROOT "linker.ld"
 
 # --- compiler / linker flags ----------------------------------------------------
 $CFLAGS = @(
@@ -240,89 +304,109 @@ $FPFS_DATA_LBA       = -1              # computed after bitmap_secs is known
 # --- kernel source files --------------------------------------------------------
 # ASM sources (elf64)
 $KERN_ASM = @(
-    "arch\entry.asm",
-    "arch\isr_stubs.asm",
-    "arch\context_switch.asm"
+    "arch/entry.asm",
+    "arch/isr_stubs.asm",
+    "arch/context_switch.asm"
 )
 
 # AP trampoline -- assembled as flat binary, converted to ELF64 object
-$AP_TRAMPOLINE_ASM = "arch\ap_trampoline.asm"
+$AP_TRAMPOLINE_ASM = "arch/ap_trampoline.asm"
 
 # C sources
 $KERN_C = @(
     "kmain.c",
     "panic.c",
     "export_table.c",
-    "arch\idt.c",
-    "arch\pit.c",
-    "arch\rtc.c",
-    "arch\apic.c",
-    "arch\acpi.c",
-    "arch\smp.c",
-    "arch\mtrr.c",
-    "drivers\keyboard.c",
-    "drivers\mouse.c",
-    "drivers\speaker.c",
-    "drivers\input.c",
-    "video\console.c",
-    "video\cursor.c",
-    "video\canvas.c",
-    "video\font_scale.c",
-    "video\compositor.c",
-    "video\wm.c",
-    "video\win_api.c",
-    "video\win_text.c",
-    "shell\shell.c",
-    "shell\commands.c",
-    "mm\pmm.c",
-    "mm\code_heap.c",
-    "stdlib\string.c",
-    "stdlib\stdlib.c",
-    "stdlib\stdio.c",
-    "stdlib\memcpy_sse2.c",
-    "stdlib\ksetjmp.c",
-    "arch\tss.c",
-    "task\task.c",
-    "task\job.c",
-    "proc\fool.c",
-    "proc\\paradise.c",
-    "sym\\sym.c",
-    "video\\topbar.c",
-    "event\\event.c",
-    "lang\\lang.c",
-    "lang\\lang_hash.c",
-    "lang\\lang_types.c",
-    "lang\\lang_lex.c",
-    "lang\\lang_ic.c",
-    "lang\\lang_diag.c",
-    "lang\\lang_codegen.c",
-    "lang\\lang_prs_exp.c",
-    "lang\\lang_prs.c",
-    "lang\\lang_asm.c",
-    "lang\\lang_disasm.c",
-    "lang\\lang_opt.c",
-    "lang\\lang_test_helpers.c",
-    "drivers\\ata.c",
-    "drivers\\pci.c",
-    "drivers\\xhci.c",
-    "drivers\\ahci.c",
-    "drivers\\serial.c",
-    "drivers\\usb_dev.c",
-    "drivers\\usb_hid.c",
-    "drivers\\hda.c",
-    "drivers\\bga.c",
-    "fs\\fpfs.c",
-    "ui\\ui.c",
-    "ui\\ui_popup.c",
-    "ui\\ui_file_browser.c",
-    "ui\\ui_menubar.c",
-    "dbg\\debugger.c"
+    "arch/idt.c",
+    "arch/pit.c",
+    "arch/rtc.c",
+    "arch/apic.c",
+    "arch/acpi.c",
+    "arch/smp.c",
+    "arch/mtrr.c",
+    "drivers/keyboard.c",
+    "drivers/mouse.c",
+    "drivers/speaker.c",
+    "drivers/input.c",
+    "video/console.c",
+    "video/cursor.c",
+    "video/canvas.c",
+    "video/font_scale.c",
+    "video/compositor.c",
+    "video/wm.c",
+    "video/win_api.c",
+    "video/win_text.c",
+    "shell/shell.c",
+    "shell/commands.c",
+    "mm/pmm.c",
+    "mm/code_heap.c",
+    "stdlib/string.c",
+    "stdlib/stdlib.c",
+    "stdlib/stdio.c",
+    "stdlib/memcpy_sse2.c",
+    "stdlib/ksetjmp.c",
+    "arch/tss.c",
+    "task/task.c",
+    "task/job.c",
+    "proc/fool.c",
+    "proc/paradise.c",
+    "sym/sym.c",
+    "video/topbar.c",
+    "event/event.c",
+    "lang/lang.c",
+    "lang/lang_hash.c",
+    "lang/lang_types.c",
+    "lang/lang_lex.c",
+    "lang/lang_ic.c",
+    "lang/lang_diag.c",
+    "lang/lang_codegen.c",
+    "lang/lang_prs_exp.c",
+    "lang/lang_prs.c",
+    "lang/lang_asm.c",
+    "lang/lang_disasm.c",
+    "lang/lang_opt.c",
+    "lang/lang_test_helpers.c",
+    "drivers/ata.c",
+    "drivers/pci.c",
+    "drivers/xhci.c",
+    "drivers/ahci.c",
+    "drivers/serial.c",
+    "drivers/usb_dev.c",
+    "drivers/usb_hid.c",
+    "drivers/hda.c",
+    "drivers/bga.c",
+    "fs/fpfs.c",
+    "ui/ui.c",
+    "ui/ui_popup.c",
+    "ui/ui_file_browser.c",
+    "ui/ui_menubar.c",
+    "dbg/debugger.c"
 )
 
 # --- helpers ---------------------------------------------------------------------
 function Write-Step($msg) { Write-Host "  :: $msg" -ForegroundColor Cyan }
 function Write-Ok($msg)   { Write-Host "  OK $msg" -ForegroundColor Green }
 function Write-Err($msg)  { Write-Host "  !! $msg" -ForegroundColor Red; exit 1 }
+
+function Stop-Qemu {
+    Get-Process -Name "qemu-system-x86_64" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 300
+}
+
+function Ensure-LogDir {
+    if (-not (Test-Path $LOGDIR)) { New-Item -ItemType Directory -Path $LOGDIR | Out-Null }
+}
+
+function Get-QemuAudioArgs {
+    $audioBackend = $env:JONOS_AUDIODEV
+    if (-not $audioBackend) {
+        $audioBackend = if ($IsWindowsHost) { "dsound" } else { "pa" }
+    }
+    if ($audioBackend -eq "none") {
+        return @()
+    }
+    return @("-audiodev", "$audioBackend,id=snd0", "-device", "intel-hda", "-device", "hda-output,audiodev=snd0")
+}
 
 function Invoke-Tool {
     param([string]$Name, [string]$Exe, [string[]]$ToolArgs)
@@ -333,8 +417,8 @@ function Invoke-Tool {
 function Get-RootfsRelPath {
     param([string]$RootfsPath, [string]$FullPath)
 
-    $rel = $FullPath.Substring($RootfsPath.Length).TrimStart('\\')
-    return $rel.Replace('\\', '/')
+    $rel = $FullPath.Substring($RootfsPath.Length).TrimStart('\', '/')
+    return $rel.Replace('\', '/')
 }
 
 function Get-RootfsLayout {
@@ -362,7 +446,7 @@ function Get-RootfsLayout {
             if ([string]::IsNullOrEmpty($parentRel)) {
                 $parentRel = ""
             } else {
-                $parentRel = $parentRel.Replace('\\', '/')
+                $parentRel = $parentRel.Replace('\', '/')
             }
 
             $dirs[$rel] = [pscustomobject]@{
@@ -393,7 +477,7 @@ function Get-RootfsLayout {
             if ([string]::IsNullOrEmpty($parentRel)) {
                 $parentRel = ""
             } else {
-                $parentRel = $parentRel.Replace('\\', '/')
+                $parentRel = $parentRel.Replace('\', '/')
             }
 
             $fileSecs = [Math]::Ceiling([double]$file.Length / $SectorSize)
@@ -499,17 +583,13 @@ function Write-FpfsDirEntry {
 function Do-Clean {
     Write-Host "`n[CLEAN]" -ForegroundColor Yellow
 
-    # kill QEMU if it's holding a lock on disk.img
-    $ErrorActionPreference = "Continue"
-    taskkill /F /IM qemu-system-x86_64.exe 2>$null | Out-Null
-    $ErrorActionPreference = "Stop"
-    Start-Sleep -Milliseconds 300
+    Stop-Qemu
 
     if (Test-Path $BUILDDIR) {
-        Remove-Item "$BUILDDIR\*" -Recurse -Force -ErrorAction SilentlyContinue
-        Write-Ok "build\ cleared"
+        Get-ChildItem -Path $BUILDDIR -Force | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+        Write-Ok "build/ cleared"
     } else {
-        Write-Ok "build\ already clean"
+        Write-Ok "build/ already clean"
     }
 }
 
@@ -517,19 +597,30 @@ function Do-Clean {
 function Do-Build {
     Write-Host "`n[BUILD]" -ForegroundColor Yellow
 
+    Require-Tool $NASM "nasm"         "NASM"
+    Require-Tool $CC   "clang"        "CC"
+    Require-Tool $LD   "ld.lld"       "LD"
+    Require-Tool $COPY "llvm-objcopy" "OBJCOPY"
+
     if (-not (Test-Path $BUILDDIR)) { New-Item -ItemType Directory -Path $BUILDDIR | Out-Null }
+
+    $bootInc = "$BOOTDIR/"
+    $mbrBin  = Join-Path $BUILDDIR "mbr.bin"
+    $s2Bin   = Join-Path $BUILDDIR "stage2.bin"
+    $kernElf = Join-Path $BUILDDIR "kernel.elf"
+    $kernBin = Join-Path $BUILDDIR "kernel.bin"
 
     # -- Stage 1: MBR (flat binary) --
     Write-Step "MBR"
-    Invoke-Tool "nasm(mbr)" $NASM @("-f", "bin", "-i", "$BOOTDIR\", "$BOOTDIR\mbr.asm", "-o", "$BUILDDIR\mbr.bin")
-    $mbrSize = (Get-Item "$BUILDDIR\mbr.bin").Length
+    Invoke-Tool "nasm(mbr)" $NASM @("-f", "bin", "-i", $bootInc, (Join-Path $BOOTDIR "mbr.asm"), "-o", $mbrBin)
+    $mbrSize = (Get-Item $mbrBin).Length
     if ($mbrSize -ne $SECTOR_SIZE) { Write-Err "mbr.bin must be $SECTOR_SIZE bytes (got $mbrSize)" }
     Write-Ok "mbr.bin ($mbrSize bytes)"
 
     # -- Stage 2: boot16 > boot32 > boot64 (flat binary) --
     Write-Step "Stage 2"
-    Invoke-Tool "nasm(stage2)" $NASM @("-f", "bin", "-i", "$BOOTDIR\", "$BOOTDIR\boot16.asm", "-o", "$BUILDDIR\stage2.bin")
-    $s2Size = (Get-Item "$BUILDDIR\stage2.bin").Length
+    Invoke-Tool "nasm(stage2)" $NASM @("-f", "bin", "-i", $bootInc, (Join-Path $BOOTDIR "boot16.asm"), "-o", $s2Bin)
+    $s2Size = (Get-Item $s2Bin).Length
     if ($s2Size -gt (32 * $SECTOR_SIZE)) { Write-Err "stage2.bin exceeds 32 sectors ($s2Size bytes)" }
     Write-Ok "stage2.bin ($s2Size bytes)"
 
@@ -538,54 +629,55 @@ function Do-Build {
 
     foreach ($asmFile in $KERN_ASM) {
         $baseName = [System.IO.Path]::GetFileNameWithoutExtension($asmFile)
-        $objPath  = "$BUILDDIR\$baseName.o"
+        $objPath  = Join-Path $BUILDDIR "$baseName.o"
         Write-Step "asm  $asmFile"
-        Invoke-Tool "nasm($baseName)" $NASM @("-f", "elf64", "-g", "-F", "dwarf", "$KERNDIR\$asmFile", "-o", $objPath)
+        Invoke-Tool "nasm($baseName)" $NASM @("-f", "elf64", "-g", "-F", "dwarf", (Join-Path $KERNDIR $asmFile), "-o", $objPath)
         $objFiles += $objPath
     }
 
     # -- Multiboot 2 shim (boot/ dir, assembled as elf64 for linking) --
-    Write-Step "asm  boot\\multiboot.asm"
-    Invoke-Tool "nasm(multiboot)" $NASM @("-f", "elf64", "-g", "-F", "dwarf", "-i", "$BOOTDIR\", "$BOOTDIR\multiboot.asm", "-o", "$BUILDDIR\multiboot.o")
-    $objFiles += "$BUILDDIR\multiboot.o"
+    Write-Step "asm  boot/multiboot.asm"
+    $mbObj = Join-Path $BUILDDIR "multiboot.o"
+    Invoke-Tool "nasm(multiboot)" $NASM @("-f", "elf64", "-g", "-F", "dwarf", "-i", $bootInc, (Join-Path $BOOTDIR "multiboot.asm"), "-o", $mbObj)
+    $objFiles += $mbObj
 
     # -- AP trampoline: flat binary -> ELF64 object --
     Write-Step "asm  $AP_TRAMPOLINE_ASM (flat binary)"
-    Invoke-Tool "nasm(ap_trampoline)" $NASM @("-f", "bin", "$KERNDIR\$AP_TRAMPOLINE_ASM", "-o", "$BUILDDIR\ap_trampoline.bin")
+    Invoke-Tool "nasm(ap_trampoline)" $NASM @("-f", "bin", (Join-Path $KERNDIR $AP_TRAMPOLINE_ASM), "-o", (Join-Path $BUILDDIR "ap_trampoline.bin"))
     Write-Step "objcopy ap_trampoline.bin -> ELF64"
     Push-Location $BUILDDIR
     Invoke-Tool "objcopy(ap_trampoline)" $COPY @("-I", "binary", "-O", "elf64-x86-64", "-B", "i386:x86-64", "ap_trampoline.bin", "ap_trampoline.o")
     Pop-Location
-    $objFiles += "$BUILDDIR\ap_trampoline.o"
+    $objFiles += (Join-Path $BUILDDIR "ap_trampoline.o")
 
     # -- Kernel: compile C sources --
     foreach ($cFile in $KERN_C) {
         $baseName = [System.IO.Path]::GetFileNameWithoutExtension($cFile)
-        $objPath  = "$BUILDDIR\$baseName.o"
+        $objPath  = Join-Path $BUILDDIR "$baseName.o"
         Write-Step "cc   $cFile"
         $compileFlags = $CFLAGS
-        if ($cFile -eq "stdlib\stdio.c")
+        if ($cFile -eq "stdlib/stdio.c")
         {
             $compileFlags = $CFLAGS_STDIO
         }
-        if ($cFile -eq "stdlib\memcpy_sse2.c")
+        if ($cFile -eq "stdlib/memcpy_sse2.c")
         {
             $compileFlags = $CFLAGS_SSE2
         }
-        Invoke-Tool "clang($baseName)" $CC @($compileFlags + @("-c", "$KERNDIR\$cFile", "-o", $objPath))
+        Invoke-Tool "clang($baseName)" $CC @($compileFlags + @("-c", (Join-Path $KERNDIR $cFile), "-o", $objPath))
         $objFiles += $objPath
     }
 
     # -- Kernel: link ELF > flat binary --
     Write-Step "link kernel.elf"
-    Invoke-Tool "ld.lld" $LD @($LDFLAGS + $objFiles + @("-o", "$BUILDDIR\kernel.elf"))
+    Invoke-Tool "ld.lld" $LD @($LDFLAGS + $objFiles + @("-o", $kernElf))
 
     Write-Step "objcopy kernel.bin"
-    Invoke-Tool "llvm-objcopy" $COPY @("-O", "binary", "$BUILDDIR\kernel.elf", "$BUILDDIR\kernel.bin")
+    Invoke-Tool "llvm-objcopy" $COPY @("-O", "binary", $kernElf, $kernBin)
 
-    $kernSize = (Get-Item "$BUILDDIR\kernel.bin").Length
+    $kernSize = (Get-Item $kernBin).Length
     $kernSectors = [Math]::Ceiling([double]$kernSize / $SECTOR_SIZE)
-    $ROOTFS = "$ROOT\rootfs"
+    $ROOTFS = Join-Path $ROOT "rootfs"
     $rootfsLayout = Get-RootfsLayout -RootfsPath $ROOTFS -SectorSize $SECTOR_SIZE -DirentSize $FPFS_DIRENT_SIZE
     $rootDirNode = $rootfsLayout.Dirs[""]
     $rootDirSecs = $rootDirNode.DirSecs
@@ -660,9 +752,9 @@ function Do-Build {
     Write-Step "FPFS disk image"
     $disk = [byte[]]::new($diskSize)
 
-    $mbr  = [System.IO.File]::ReadAllBytes("$BUILDDIR\mbr.bin")
-    $s2   = [System.IO.File]::ReadAllBytes("$BUILDDIR\stage2.bin")
-    $kern = [System.IO.File]::ReadAllBytes("$BUILDDIR\kernel.bin")
+    $mbr  = [System.IO.File]::ReadAllBytes($mbrBin)
+    $s2   = [System.IO.File]::ReadAllBytes($s2Bin)
+    $kern = [System.IO.File]::ReadAllBytes($kernBin)
 
     # MBR at LBA 0
     [Array]::Copy($mbr, 0, $disk, 0, $mbr.Length)
@@ -760,7 +852,7 @@ function Do-Build {
         Write-Ok "  rootfs: /$($fileNode.RelPath) ($($fileNode.Size) bytes, $($fileNode.Secs) secs @ LBA $($FPFS_PARTITION_LBA + $fileNode.StartLba))"
     }
 
-    [System.IO.File]::WriteAllBytes("$BUILDDIR\disk.img", $disk)
+    [System.IO.File]::WriteAllBytes((Join-Path $BUILDDIR "disk.img"), $disk)
     Write-Ok "disk.img ($diskSize bytes)  [MBR=$($mbr.Length) stage2=$($s2.Length) kernel=$($kern.Length)]"
     Write-Ok "FPFS: super@LBA$($FPFS_PARTITION_LBA) root=$($rootDirSecs) secs data@LBA$($FPFS_PARTITION_LBA+$FPFS_DATA_LBA) free-target=$DISK_SPARE_BYTES"
     if ($rootfsLayout.DirCount -gt 0 -or $rootfsLayout.FileCount -gt 0) {
@@ -774,22 +866,33 @@ function Do-Build {
 function Do-Update {
     Write-Host "`n[UPDATE]" -ForegroundColor Yellow
 
-    $diskPath = "$BUILDDIR\disk.img"
+    Require-Tool $NASM "nasm"         "NASM"
+    Require-Tool $CC   "clang"        "CC"
+    Require-Tool $LD   "ld.lld"       "LD"
+    Require-Tool $COPY "llvm-objcopy" "OBJCOPY"
+
+    $diskPath = Join-Path $BUILDDIR "disk.img"
     if (-not (Test-Path $diskPath)) { Write-Err "No disk image -- run 'build' first to create one" }
 
     if (-not (Test-Path $BUILDDIR)) { New-Item -ItemType Directory -Path $BUILDDIR | Out-Null }
 
+    $bootInc = "$BOOTDIR/"
+    $mbrBin  = Join-Path $BUILDDIR "mbr.bin"
+    $s2Bin   = Join-Path $BUILDDIR "stage2.bin"
+    $kernElf = Join-Path $BUILDDIR "kernel.elf"
+    $kernBin = Join-Path $BUILDDIR "kernel.bin"
+
     # -- Stage 1: MBR --
     Write-Step "MBR"
-    Invoke-Tool "nasm(mbr)" $NASM @("-f", "bin", "-i", "$BOOTDIR\", "$BOOTDIR\mbr.asm", "-o", "$BUILDDIR\mbr.bin")
-    $mbrSize = (Get-Item "$BUILDDIR\mbr.bin").Length
+    Invoke-Tool "nasm(mbr)" $NASM @("-f", "bin", "-i", $bootInc, (Join-Path $BOOTDIR "mbr.asm"), "-o", $mbrBin)
+    $mbrSize = (Get-Item $mbrBin).Length
     if ($mbrSize -ne $SECTOR_SIZE) { Write-Err "mbr.bin must be $SECTOR_SIZE bytes (got $mbrSize)" }
     Write-Ok "mbr.bin"
 
     # -- Stage 2 --
     Write-Step "Stage 2"
-    Invoke-Tool "nasm(stage2)" $NASM @("-f", "bin", "-i", "$BOOTDIR\", "$BOOTDIR\boot16.asm", "-o", "$BUILDDIR\stage2.bin")
-    $s2Size = (Get-Item "$BUILDDIR\stage2.bin").Length
+    Invoke-Tool "nasm(stage2)" $NASM @("-f", "bin", "-i", $bootInc, (Join-Path $BOOTDIR "boot16.asm"), "-o", $s2Bin)
+    $s2Size = (Get-Item $s2Bin).Length
     if ($s2Size -gt (32 * $SECTOR_SIZE)) { Write-Err "stage2.bin exceeds 32 sectors ($s2Size bytes)" }
     Write-Ok "stage2.bin"
 
@@ -797,48 +900,49 @@ function Do-Update {
     $objFiles = @()
     foreach ($asmFile in $KERN_ASM) {
         $baseName = [System.IO.Path]::GetFileNameWithoutExtension($asmFile)
-        $objPath  = "$BUILDDIR\$baseName.o"
+        $objPath  = Join-Path $BUILDDIR "$baseName.o"
         Write-Step "asm  $asmFile"
-        Invoke-Tool "nasm($baseName)" $NASM @("-f", "elf64", "-g", "-F", "dwarf", "$KERNDIR\$asmFile", "-o", $objPath)
+        Invoke-Tool "nasm($baseName)" $NASM @("-f", "elf64", "-g", "-F", "dwarf", (Join-Path $KERNDIR $asmFile), "-o", $objPath)
         $objFiles += $objPath
     }
 
     # -- Multiboot 2 shim --
-    Write-Step "asm  boot\\multiboot.asm"
-    Invoke-Tool "nasm(multiboot)" $NASM @("-f", "elf64", "-g", "-F", "dwarf", "-i", "$BOOTDIR\", "$BOOTDIR\multiboot.asm", "-o", "$BUILDDIR\multiboot.o")
-    $objFiles += "$BUILDDIR\multiboot.o"
+    Write-Step "asm  boot/multiboot.asm"
+    $mbObj = Join-Path $BUILDDIR "multiboot.o"
+    Invoke-Tool "nasm(multiboot)" $NASM @("-f", "elf64", "-g", "-F", "dwarf", "-i", $bootInc, (Join-Path $BOOTDIR "multiboot.asm"), "-o", $mbObj)
+    $objFiles += $mbObj
 
     # -- AP trampoline: flat binary -> ELF64 object --
     Write-Step "asm  $AP_TRAMPOLINE_ASM (flat binary)"
-    Invoke-Tool "nasm(ap_trampoline)" $NASM @("-f", "bin", "$KERNDIR\$AP_TRAMPOLINE_ASM", "-o", "$BUILDDIR\ap_trampoline.bin")
+    Invoke-Tool "nasm(ap_trampoline)" $NASM @("-f", "bin", (Join-Path $KERNDIR $AP_TRAMPOLINE_ASM), "-o", (Join-Path $BUILDDIR "ap_trampoline.bin"))
     Write-Step "objcopy ap_trampoline.bin -> ELF64"
     Push-Location $BUILDDIR
     Invoke-Tool "objcopy(ap_trampoline)" $COPY @("-I", "binary", "-O", "elf64-x86-64", "-B", "i386:x86-64", "ap_trampoline.bin", "ap_trampoline.o")
     Pop-Location
-    $objFiles += "$BUILDDIR\ap_trampoline.o"
+    $objFiles += (Join-Path $BUILDDIR "ap_trampoline.o")
 
     foreach ($cFile in $KERN_C) {
         $baseName = [System.IO.Path]::GetFileNameWithoutExtension($cFile)
-        $objPath  = "$BUILDDIR\$baseName.o"
+        $objPath  = Join-Path $BUILDDIR "$baseName.o"
         Write-Step "cc   $cFile"
         $compileFlags = $CFLAGS
-        if ($cFile -eq "stdlib\stdio.c")
+        if ($cFile -eq "stdlib/stdio.c")
         {
             $compileFlags = $CFLAGS_STDIO
         }
-        if ($cFile -eq "stdlib\memcpy_sse2.c")
+        if ($cFile -eq "stdlib/memcpy_sse2.c")
         {
             $compileFlags = $CFLAGS_SSE2
         }
-        Invoke-Tool "clang($baseName)" $CC @($compileFlags + @("-c", "$KERNDIR\$cFile", "-o", $objPath))
+        Invoke-Tool "clang($baseName)" $CC @($compileFlags + @("-c", (Join-Path $KERNDIR $cFile), "-o", $objPath))
         $objFiles += $objPath
     }
     Write-Step "link kernel.elf"
-    Invoke-Tool "ld.lld" $LD @($LDFLAGS + $objFiles + @("-o", "$BUILDDIR\kernel.elf"))
+    Invoke-Tool "ld.lld" $LD @($LDFLAGS + $objFiles + @("-o", $kernElf))
     Write-Step "objcopy kernel.bin"
-    Invoke-Tool "llvm-objcopy" $COPY @("-O", "binary", "$BUILDDIR\kernel.elf", "$BUILDDIR\kernel.bin")
+    Invoke-Tool "llvm-objcopy" $COPY @("-O", "binary", $kernElf, $kernBin)
 
-    $kernSize    = (Get-Item "$BUILDDIR\kernel.bin").Length
+    $kernSize    = (Get-Item $kernBin).Length
     $kernSectors = [Math]::Ceiling($kernSize / $SECTOR_SIZE)
     Write-Ok "kernel.bin ($kernSize bytes, $kernSectors sectors)"
 
@@ -846,9 +950,9 @@ function Do-Update {
     Write-Step "patching disk.img (preserving FS)"
     $disk = [System.IO.File]::ReadAllBytes($diskPath)
 
-    $mbr  = [System.IO.File]::ReadAllBytes("$BUILDDIR\mbr.bin")
-    $s2   = [System.IO.File]::ReadAllBytes("$BUILDDIR\stage2.bin")
-    $kern = [System.IO.File]::ReadAllBytes("$BUILDDIR\kernel.bin")
+    $mbr  = [System.IO.File]::ReadAllBytes($mbrBin)
+    $s2   = [System.IO.File]::ReadAllBytes($s2Bin)
+    $kern = [System.IO.File]::ReadAllBytes($kernBin)
 
     # read old kernel size from superblock so we can free old bitmap bits
     $superOff = ($FPFS_PARTITION_LBA + $FPFS_SUPER_LBA) * $SECTOR_SIZE
@@ -920,14 +1024,12 @@ function Do-Update {
 function Do-Run {
     param([switch]$LogToFile)
 
-    $diskPath = "$BUILDDIR\disk.img"
+    Require-Tool $QEMU "qemu-system-x86_64" "QEMU"
+
+    $diskPath = Join-Path $BUILDDIR "disk.img"
     if (-not (Test-Path $diskPath)) { Write-Err "No disk image - run 'build' first" }
 
-    # kill any leftover QEMU
-    $ErrorActionPreference = "Continue"
-    taskkill /F /IM qemu-system-x86_64.exe 2>$null | Out-Null
-    $ErrorActionPreference = "Stop"
-    Start-Sleep -Milliseconds 500
+    Stop-Qemu
 
     $qemuArgs = @(
         "-drive", "format=raw,file=$diskPath,index=0,if=ide",
@@ -940,17 +1042,15 @@ function Do-Run {
         "-no-shutdown",
         "-device", "qemu-xhci,id=xhci",
         "-device", "usb-mouse,bus=xhci.0",
-        "-device", "usb-kbd,bus=xhci.0",
-        "-audiodev", "dsound,id=snd0",
-        "-device", "intel-hda",
-        "-device", "hda-output,audiodev=snd0"
-    )
+        "-device", "usb-kbd,bus=xhci.0"
+    ) + (Get-QemuAudioArgs)
 
     if ($LogToFile) {
-        $logPath = "$LOGDIR\serial.log"
+        Ensure-LogDir
+        $logPath = Join-Path $LOGDIR "serial.log"
         Remove-Item $logPath -ErrorAction SilentlyContinue
         $qemuArgs += @("-debugcon", "file:$logPath")
-        Write-Host "`n[RUN] QEMU (serial > logs\serial.log)" -ForegroundColor Yellow
+        Write-Host "`n[RUN] QEMU (serial > logs/serial.log)" -ForegroundColor Yellow
     } else {
         $qemuArgs += @("-debugcon", "stdio")
         Write-Host "`n[RUN] QEMU (serial > stdout)" -ForegroundColor Yellow
@@ -962,22 +1062,25 @@ function Do-Run {
 
 # --- DEBUG -----------------------------------------------------------------------
 function Do-Debug {
-    $diskPath = "$BUILDDIR\disk.img"
+    Require-Tool $QEMU "qemu-system-x86_64" "QEMU"
+
+    $diskPath = Join-Path $BUILDDIR "disk.img"
     if (-not (Test-Path $diskPath)) { Write-Err "No disk image - run 'build' first" }
 
-    # kill any leftover QEMU
-    $ErrorActionPreference = "Continue"
-    taskkill /F /IM qemu-system-x86_64.exe 2>$null | Out-Null
-    $ErrorActionPreference = "Stop"
-    Start-Sleep -Milliseconds 500
+    Stop-Qemu
+    Ensure-LogDir
 
-    $logPath = "$LOGDIR\serial.log"
+    $logPath = Join-Path $LOGDIR "serial.log"
     Remove-Item $logPath -ErrorAction SilentlyContinue
 
     Write-Host "`n[DEBUG] QEMU frozen -- waiting for GDB on localhost:1234" -ForegroundColor Yellow
-    Write-Host "        serial output -> logs\serial.log" -ForegroundColor DarkGray
+    Write-Host "        serial output -> logs/serial.log" -ForegroundColor DarkGray
     Write-Host "        Attach VS Code debugger (F5) or run:" -ForegroundColor DarkGray
-    Write-Host "        $GDB -x .gdbinit" -ForegroundColor DarkGray
+    if ($GDB) {
+        Write-Host "        $GDB -x .gdbinit" -ForegroundColor DarkGray
+    } else {
+        Write-Host "        gdb -x .gdbinit" -ForegroundColor DarkGray
+    }
 
     $qemuArgs = @(
         "-drive", "format=raw,file=$diskPath,index=0,if=ide",
@@ -990,10 +1093,8 @@ function Do-Debug {
         "-no-shutdown",
         "-device", "qemu-xhci,id=xhci",
         "-device", "usb-mouse,bus=xhci.0",
-        "-device", "usb-kbd,bus=xhci.0",
-        "-audiodev", "dsound,id=snd0",
-        "-device", "intel-hda",
-        "-device", "hda-output,audiodev=snd0",
+        "-device", "usb-kbd,bus=xhci.0"
+    ) + (Get-QemuAudioArgs) + @(
         "-debugcon", "file:$logPath",
         "-s", "-S"
     )
@@ -1006,14 +1107,18 @@ function Do-UpdateDisk {
     Write-Host "`n[UPDATE-DISK]" -ForegroundColor Yellow
 
     foreach ($needed in @("mbr.bin", "stage2.bin", "kernel.bin")) {
-        if (-not (Test-Path "$BUILDDIR\$needed")) {
+        if (-not (Test-Path (Join-Path $BUILDDIR $needed))) {
             Write-Err "Missing $needed -- run 'build' or 'rebuild' first"
         }
     }
 
-    $kernSize    = (Get-Item "$BUILDDIR\kernel.bin").Length
+    $mbrBin  = Join-Path $BUILDDIR "mbr.bin"
+    $s2Bin   = Join-Path $BUILDDIR "stage2.bin"
+    $kernBin = Join-Path $BUILDDIR "kernel.bin"
+
+    $kernSize    = (Get-Item $kernBin).Length
     $kernSectors = [Math]::Ceiling([double]$kernSize / $SECTOR_SIZE)
-    $ROOTFS      = "$ROOT\rootfs"
+    $ROOTFS      = Join-Path $ROOT "rootfs"
     $rootfsLayout = Get-RootfsLayout -RootfsPath $ROOTFS -SectorSize $SECTOR_SIZE -DirentSize $FPFS_DIRENT_SIZE
     $rootDirNode  = $rootfsLayout.Dirs[""]
     $rootDirSecs  = $rootDirNode.DirSecs
@@ -1071,9 +1176,9 @@ function Do-UpdateDisk {
     Write-Step "FPFS disk image (repack)"
     $disk = [byte[]]::new($diskSize)
 
-    $mbr  = [System.IO.File]::ReadAllBytes("$BUILDDIR\mbr.bin")
-    $s2   = [System.IO.File]::ReadAllBytes("$BUILDDIR\stage2.bin")
-    $kern = [System.IO.File]::ReadAllBytes("$BUILDDIR\kernel.bin")
+    $mbr  = [System.IO.File]::ReadAllBytes($mbrBin)
+    $s2   = [System.IO.File]::ReadAllBytes($s2Bin)
+    $kern = [System.IO.File]::ReadAllBytes($kernBin)
     if ($mbr.Length -ne $SECTOR_SIZE) { Write-Err "mbr.bin must be $SECTOR_SIZE bytes (got $($mbr.Length))" }
     if ($s2.Length -gt (32 * $SECTOR_SIZE)) { Write-Err "stage2.bin exceeds 32 sectors ($($s2.Length) bytes)" }
 
@@ -1161,7 +1266,7 @@ function Do-UpdateDisk {
         Write-Ok "  rootfs: /$($fileNode.RelPath) ($($fileNode.Size) bytes, $($fileNode.Secs) secs @ LBA $($FPFS_PARTITION_LBA + $fileNode.StartLba))"
     }
 
-    [System.IO.File]::WriteAllBytes("$BUILDDIR\disk.img", $disk)
+    [System.IO.File]::WriteAllBytes((Join-Path $BUILDDIR "disk.img"), $disk)
     Write-Ok "disk.img ($diskSize bytes)  [MBR=$($mbr.Length) stage2=$($s2.Length) kernel=$($kern.Length)]"
     Write-Ok "FPFS: super@LBA$($FPFS_PARTITION_LBA) root=$($rootDirSecs) secs data@LBA$($FPFS_PARTITION_LBA+$FPFS_DATA_LBA)"
     if ($rootfsLayout.DirCount -gt 0 -or $rootfsLayout.FileCount -gt 0) {
@@ -1173,9 +1278,11 @@ function Do-UpdateDisk {
 
 # --- TEST (headless: rebuild + auto-run tests + check exit code) ---------------
 function Do-Test {
-    $diskPath = "$BUILDDIR\disk.img"
-    $initPath = "$ROOT\rootfs\init\00_sys_init.mosl"
-    $logPath  = "$LOGDIR\serial.log"
+    Require-Tool $QEMU "qemu-system-x86_64" "QEMU"
+
+    $diskPath = Join-Path $BUILDDIR "disk.img"
+    $initPath = Join-Path (Join-Path (Join-Path $ROOT "rootfs") "init") "00_sys_init.mosl"
+    $logPath  = Join-Path $LOGDIR "serial.log"
     $timeout  = 120
     $testExitCode = 1
 
@@ -1188,12 +1295,8 @@ function Do-Test {
         Do-Clean
         Do-Build
 
-        # kill any leftover QEMU
-        $ErrorActionPreference = "Continue"
-        taskkill /F /IM qemu-system-x86_64.exe 2>$null | Out-Null
-        $ErrorActionPreference = "Stop"
-        Start-Sleep -Milliseconds 500
-
+        Stop-Qemu
+        Ensure-LogDir
         Remove-Item $logPath -ErrorAction SilentlyContinue
 
         Write-Host "`n[TEST] Running headless test suite (${timeout}s timeout)..." -ForegroundColor Yellow
@@ -1211,13 +1314,18 @@ function Do-Test {
             "-debugcon", "file:$logPath",
             "-device", "qemu-xhci,id=xhci",
             "-device", "usb-mouse,bus=xhci.0",
-            "-device", "usb-kbd,bus=xhci.0",
-            "-audiodev", "dsound,id=snd0",
-            "-device", "intel-hda",
-            "-device", "hda-output,audiodev=snd0"
-        )
+            "-device", "usb-kbd,bus=xhci.0"
+        ) + (Get-QemuAudioArgs)
 
-        $proc = Start-Process -FilePath $QEMU -ArgumentList $qemuArgs -WindowStyle Hidden -PassThru
+        $startProcArgs = @{
+            FilePath     = $QEMU
+            ArgumentList = $qemuArgs
+            PassThru     = $true
+        }
+        if ($IsWindowsHost) {
+            $startProcArgs.WindowStyle = "Hidden"
+        }
+        $proc = Start-Process @startProcArgs
 
         if ($proc.WaitForExit($timeout * 1000)) {
             $exitCode = $proc.ExitCode
@@ -1259,14 +1367,12 @@ function Do-Test {
 function Do-RunWhpx {
     param([switch]$LogToFile)
 
-    $diskPath = "$BUILDDIR\disk.img"
+    Require-Tool $QEMU "qemu-system-x86_64" "QEMU"
+
+    $diskPath = Join-Path $BUILDDIR "disk.img"
     if (-not (Test-Path $diskPath)) { Write-Err "No disk image - run 'build' first" }
 
-    # kill any leftover QEMU
-    $ErrorActionPreference = "Continue"
-    taskkill /F /IM qemu-system-x86_64.exe 2>$null | Out-Null
-    $ErrorActionPreference = "Stop"
-    Start-Sleep -Milliseconds 500
+    Stop-Qemu
 
     $qemuArgs = @(
         "-drive", "format=raw,file=$diskPath,index=0,if=ide",
@@ -1279,17 +1385,15 @@ function Do-RunWhpx {
         "-no-shutdown",
         "-device", "qemu-xhci,id=xhci",
         "-device", "usb-mouse,bus=xhci.0",
-        "-device", "usb-kbd,bus=xhci.0",
-        "-audiodev", "dsound,id=snd0",
-        "-device", "intel-hda",
-        "-device", "hda-output,audiodev=snd0"
-    )
+        "-device", "usb-kbd,bus=xhci.0"
+    ) + (Get-QemuAudioArgs)
 
     if ($LogToFile) {
-        $logPath = "$LOGDIR\serial.log"
+        Ensure-LogDir
+        $logPath = Join-Path $LOGDIR "serial.log"
         Remove-Item $logPath -ErrorAction SilentlyContinue
         $qemuArgs += @("-debugcon", "file:$logPath")
-        Write-Host "`n[RUN-WHPX] QEMU with WHPX (serial > logs\serial.log)" -ForegroundColor Yellow
+        Write-Host "`n[RUN-WHPX] QEMU with WHPX (serial > logs/serial.log)" -ForegroundColor Yellow
     } else {
         $qemuArgs += @("-debugcon", "stdio")
         Write-Host "`n[RUN-WHPX] QEMU with WHPX (serial > stdout)" -ForegroundColor Yellow
@@ -1299,57 +1403,79 @@ function Do-RunWhpx {
     & $QEMU @qemuArgs
 }
 
+# --- RUN-KVM (KVM hardware acceleration on Linux hosts) ---
+function Do-RunKvm {
+    param([switch]$LogToFile)
+
+    Require-Tool $QEMU "qemu-system-x86_64" "QEMU"
+
+    $diskPath = Join-Path $BUILDDIR "disk.img"
+    if (-not (Test-Path $diskPath)) { Write-Err "No disk image - run 'build' first" }
+
+    Stop-Qemu
+
+    $qemuArgs = @(
+        "-drive", "format=raw,file=$diskPath,index=0,if=ide",
+        "-vga", "std",
+        "-m", "4G",
+        "-accel", "kvm",
+        "-cpu", "host",
+        "-smp", "2",
+        "-no-reboot",
+        "-no-shutdown",
+        "-device", "qemu-xhci,id=xhci",
+        "-device", "usb-mouse,bus=xhci.0",
+        "-device", "usb-kbd,bus=xhci.0"
+    ) + (Get-QemuAudioArgs)
+
+    if ($LogToFile) {
+        Ensure-LogDir
+        $logPath = Join-Path $LOGDIR "serial.log"
+        Remove-Item $logPath -ErrorAction SilentlyContinue
+        $qemuArgs += @("-debugcon", "file:$logPath")
+        Write-Host "`n[RUN-KVM] QEMU with KVM (serial > logs/serial.log)" -ForegroundColor Yellow
+    } else {
+        $qemuArgs += @("-debugcon", "stdio")
+        Write-Host "`n[RUN-KVM] QEMU with KVM (serial > stdout)" -ForegroundColor Yellow
+    }
+
+    Write-Step "Starting QEMU (KVM)..."
+    & $QEMU @qemuArgs
+}
+
 # --- image conversion targets ------------------------------------------------
 function Build-VDI {
-    $disk = "$BUILDDIR\disk.img"
-    $vdi  = "$BUILDDIR\jon-os.vdi"
+    $disk = Join-Path $BUILDDIR "disk.img"
+    $vdi  = Join-Path $BUILDDIR "jon-os.vdi"
     if (!(Test-Path $disk)) { Write-Err "disk.img not found -- run 'build' first" }
 
     Write-Step "Converting disk.img -> VDI"
-
-    if (Test-Path $QEMU_IMG -or (Get-Command $QEMU_IMG -ErrorAction SilentlyContinue)) {
-        Invoke-Tool "qemu-img-vdi" $QEMU_IMG @("convert", "-f", "raw", "-O", "vdi", $disk, $vdi)
-    }
-    else {
-        Write-Err "qemu-img not found ('$QEMU_IMG') -- needed for VDI conversion"
-    }
+    Require-Tool $QEMU_IMG "qemu-img" "QEMU_IMG"
+    Invoke-Tool "qemu-img-vdi" $QEMU_IMG @("convert", "-f", "raw", "-O", "vdi", $disk, $vdi)
     Write-Ok "VDI: $vdi"
 }
 
 function Build-VMDK {
-    $disk = "$BUILDDIR\disk.img"
-    $vmdk = "$BUILDDIR\jon-os.vmdk"
+    $disk = Join-Path $BUILDDIR "disk.img"
+    $vmdk = Join-Path $BUILDDIR "jon-os.vmdk"
     if (!(Test-Path $disk)) { Write-Err "disk.img not found -- run 'build' first" }
 
     Write-Step "Converting disk.img -> VMDK"
-
-    if (Test-Path $QEMU_IMG -or (Get-Command $QEMU_IMG -ErrorAction SilentlyContinue)) {
-        Invoke-Tool "qemu-img-vmdk" $QEMU_IMG @("convert", "-f", "raw", "-O", "vmdk", $disk, $vmdk)
-    }
-    else {
-        Write-Err "qemu-img not found ('$QEMU_IMG') -- needed for VMDK conversion"
-    }
+    Require-Tool $QEMU_IMG "qemu-img" "QEMU_IMG"
+    Invoke-Tool "qemu-img-vmdk" $QEMU_IMG @("convert", "-f", "raw", "-O", "vmdk", $disk, $vmdk)
     Write-Ok "VMDK: $vmdk"
 }
 
 function Build-ISO {
-    $elf = "$BUILDDIR\kernel.elf"
-    $iso = "$BUILDDIR\jon-os.iso"
+    $elf = Join-Path $BUILDDIR "kernel.elf"
+    $iso = Join-Path $BUILDDIR "jon-os.iso"
     if (!(Test-Path $elf)) { Write-Err "kernel.elf not found -- run 'build' first" }
 
-    # verify WSL + grub-mkrescue
-    $wslCheck = wsl -d Ubuntu -- which grub-mkrescue 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        Write-Err "grub-mkrescue not found in WSL Ubuntu -- run: wsl -d Ubuntu -- sudo apt install grub-pc-bin grub2-common xorriso mtools"
-    }
-
-    Write-Step "Creating GRUB bootable ISO (via WSL)"
-
-    $isoDir  = "$BUILDDIR\isodir"
-    $grubDir = "$isoDir\boot\grub"
+    $isoDir  = Join-Path $BUILDDIR "isodir"
+    $grubDir = Join-Path (Join-Path $isoDir "boot") "grub"
     New-Item -ItemType Directory -Force $grubDir | Out-Null
 
-    Copy-Item $elf "$isoDir\boot\kernel.elf"
+    Copy-Item $elf (Join-Path (Join-Path $isoDir "boot") "kernel.elf")
 
     @"
 set timeout=0
@@ -1359,20 +1485,31 @@ menuentry "jon-os" {
     multiboot2 /boot/kernel.elf
     boot
 }
-"@ | Set-Content "$grubDir\grub.cfg" -NoNewline
+"@ | Set-Content (Join-Path $grubDir "grub.cfg") -NoNewline
 
-    # convert Windows paths to WSL paths
-    $wslIsoDir = (wsl -d Ubuntu -- wslpath -a ($isoDir -replace '\\', '/')).Trim()
-    $wslIso    = (wsl -d Ubuntu -- wslpath -a ($iso -replace '\\', '/')).Trim()
+    if ($IsWindowsHost) {
+        $wslCheck = wsl -d Ubuntu -- which grub-mkrescue 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            Write-Err "grub-mkrescue not found in WSL Ubuntu -- run: wsl -d Ubuntu -- sudo apt install grub-pc-bin grub2-common xorriso mtools"
+        }
 
-    # grub-mkrescue/xorriso write progress to stderr -- suppress PS NativeCommandError
-    $prevEAP = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    wsl -d Ubuntu -- grub-mkrescue -o $wslIso $wslIsoDir 2>&1 | ForEach-Object { Write-Host "    $_" }
-    $mkrescueExit = $LASTEXITCODE
-    $ErrorActionPreference = $prevEAP
-    if ($mkrescueExit -ne 0) {
-        Write-Err "grub-mkrescue failed (exit $mkrescueExit)"
+        Write-Step "Creating GRUB bootable ISO (via WSL)"
+        $wslIsoDir = (wsl -d Ubuntu -- wslpath -a ($isoDir -replace '\\', '/')).Trim()
+        $wslIso    = (wsl -d Ubuntu -- wslpath -a ($iso -replace '\\', '/')).Trim()
+
+        $prevEAP = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        wsl -d Ubuntu -- grub-mkrescue -o $wslIso $wslIsoDir 2>&1 | ForEach-Object { Write-Host "    $_" }
+        $mkrescueExit = $LASTEXITCODE
+        $ErrorActionPreference = $prevEAP
+        if ($mkrescueExit -ne 0) {
+            Write-Err "grub-mkrescue failed (exit $mkrescueExit)"
+        }
+    } else {
+        $grubMkrescue = Resolve-Tool "grub-mkrescue" "GRUB_MKRESCUE" @()
+        Require-Tool $grubMkrescue "grub-mkrescue" "GRUB_MKRESCUE"
+        Write-Step "Creating GRUB bootable ISO"
+        Invoke-Tool "grub-mkrescue" $grubMkrescue @("-o", $iso, $isoDir)
     }
 
     Remove-Item -Recurse -Force $isoDir
@@ -1384,16 +1521,14 @@ menuentry "jon-os" {
 function Do-RunGrub {
     param([switch]$LogToFile)
 
-    $iso = "$BUILDDIR\jon-os.iso"
+    Require-Tool $QEMU "qemu-system-x86_64" "QEMU"
+
+    $iso = Join-Path $BUILDDIR "jon-os.iso"
     if (-not (Test-Path $iso)) { Write-Err "No ISO -- run 'grub-iso' first" }
 
-    # kill any leftover QEMU
-    $ErrorActionPreference = "Continue"
-    taskkill /F /IM qemu-system-x86_64.exe 2>$null | Out-Null
-    $ErrorActionPreference = "Stop"
-    Start-Sleep -Milliseconds 500
+    Stop-Qemu
 
-    $diskImg = "$BUILDDIR\disk.img"
+    $diskImg = Join-Path $BUILDDIR "disk.img"
     $qemuArgs = @(
         "-boot", "d",
         "-cdrom", $iso,
@@ -1407,17 +1542,15 @@ function Do-RunGrub {
         "-no-shutdown",
         "-device", "qemu-xhci,id=xhci",
         "-device", "usb-mouse,bus=xhci.0",
-        "-device", "usb-kbd,bus=xhci.0",
-        "-audiodev", "dsound,id=snd0",
-        "-device", "intel-hda",
-        "-device", "hda-output,audiodev=snd0"
-    )
+        "-device", "usb-kbd,bus=xhci.0"
+    ) + (Get-QemuAudioArgs)
 
     if ($LogToFile) {
-        $logPath = "$LOGDIR\serial.log"
+        Ensure-LogDir
+        $logPath = Join-Path $LOGDIR "serial.log"
         Remove-Item $logPath -ErrorAction SilentlyContinue
         $qemuArgs += @("-debugcon", "file:$logPath")
-        Write-Host "`n[RUN-GRUB] QEMU from GRUB ISO (serial > logs\serial.log)" -ForegroundColor Yellow
+        Write-Host "`n[RUN-GRUB] QEMU from GRUB ISO (serial > logs/serial.log)" -ForegroundColor Yellow
     } else {
         $qemuArgs += @("-debugcon", "stdio")
         Write-Host "`n[RUN-GRUB] QEMU from GRUB ISO (serial > stdout)" -ForegroundColor Yellow
@@ -1431,16 +1564,14 @@ function Do-RunGrub {
 function Do-RunGrubWhpx {
     param([switch]$LogToFile)
 
-    $iso = "$BUILDDIR\jon-os.iso"
+    Require-Tool $QEMU "qemu-system-x86_64" "QEMU"
+
+    $iso = Join-Path $BUILDDIR "jon-os.iso"
     if (-not (Test-Path $iso)) { Write-Err "No ISO -- run 'grub-iso' first" }
 
-    # kill any leftover QEMU
-    $ErrorActionPreference = "Continue"
-    taskkill /F /IM qemu-system-x86_64.exe 2>$null | Out-Null
-    $ErrorActionPreference = "Stop"
-    Start-Sleep -Milliseconds 500
+    Stop-Qemu
 
-    $diskImg = "$BUILDDIR\disk.img"
+    $diskImg = Join-Path $BUILDDIR "disk.img"
     $qemuArgs = @(
         "-boot", "d",
         "-cdrom", $iso,
@@ -1454,17 +1585,15 @@ function Do-RunGrubWhpx {
         "-no-shutdown",
         "-device", "qemu-xhci,id=xhci",
         "-device", "usb-mouse,bus=xhci.0",
-        "-device", "usb-kbd,bus=xhci.0",
-        "-audiodev", "dsound,id=snd0",
-        "-device", "intel-hda",
-        "-device", "hda-output,audiodev=snd0"
-    )
+        "-device", "usb-kbd,bus=xhci.0"
+    ) + (Get-QemuAudioArgs)
 
     if ($LogToFile) {
-        $logPath = "$LOGDIR\serial.log"
+        Ensure-LogDir
+        $logPath = Join-Path $LOGDIR "serial.log"
         Remove-Item $logPath -ErrorAction SilentlyContinue
         $qemuArgs += @("-debugcon", "file:$logPath")
-        Write-Host "`n[RUN-GRUB-WHPX] QEMU from GRUB ISO + WHPX (serial > logs\serial.log)" -ForegroundColor Yellow
+        Write-Host "`n[RUN-GRUB-WHPX] QEMU from GRUB ISO + WHPX (serial > logs/serial.log)" -ForegroundColor Yellow
     } else {
         $qemuArgs += @("-debugcon", "stdio")
         Write-Host "`n[RUN-GRUB-WHPX] QEMU from GRUB ISO + WHPX (serial > stdout)" -ForegroundColor Yellow
@@ -1476,23 +1605,25 @@ function Do-RunGrubWhpx {
 
 # --- dispatch ----------------------------------------------------------------
 switch ($Action) {
-    "clean"   { Do-Clean }
-    "build"   { Do-Build }
-    "update"  { Do-Update }
-    "run"     { Do-Run }
-    "run-log" { Do-Run -LogToFile }
-    "debug"   { Do-Clean; Do-Build; Do-Debug }
-    "rebuild" { Do-Clean; Do-Build }
-    "update-disk" { Do-UpdateDisk }
-    "test"    { Do-Test }
+    "clean"        { Do-Clean }
+    "build"        { Do-Build }
+    "update"       { Do-Update }
+    "run"          { Do-Run }
+    "run-log"      { Do-Run -LogToFile }
+    "debug"        { Do-Clean; Do-Build; Do-Debug }
+    "rebuild"      { Do-Clean; Do-Build }
+    "update-disk"  { Do-UpdateDisk }
+    "test"         { Do-Test }
     "run-whpx"     { Do-RunWhpx }
     "run-whpx-log" { Do-RunWhpx -LogToFile }
-    "vdi"      { Do-Clean; Do-Build; Build-VDI }
-    "vmdk"     { Do-Clean; Do-Build; Build-VMDK }
-    "grub-iso" { Do-Clean; Do-Build; Build-ISO }
+    "run-kvm"      { Do-RunKvm }
+    "run-kvm-log"  { Do-RunKvm -LogToFile }
+    "vdi"          { Do-Clean; Do-Build; Build-VDI }
+    "vmdk"         { Do-Clean; Do-Build; Build-VMDK }
+    "grub-iso"     { Do-Clean; Do-Build; Build-ISO }
     "run-grub"     { Do-Clean; Do-Build; Build-ISO; Do-RunGrub }
     "run-grub-log" { Do-Clean; Do-Build; Build-ISO; Do-RunGrub -LogToFile }
     "run-grub-whpx"     { Do-Clean; Do-Build; Build-ISO; Do-RunGrubWhpx }
     "run-grub-whpx-log" { Do-Clean; Do-Build; Build-ISO; Do-RunGrubWhpx -LogToFile }
-    "all"      { Do-Clean; Do-Build; Do-Run }
+    "all"          { Do-Clean; Do-Build; Do-Run }
 }

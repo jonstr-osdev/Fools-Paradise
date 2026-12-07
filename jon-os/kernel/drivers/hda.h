@@ -208,13 +208,13 @@ typedef struct {
     u32             stream_buf_size;  /* total buffer size in bytes           */
     u32             stream_half_size; /* bytes per BDL entry (buf_size / 2)  */
     u32             stream_frame_size;/* bytes per frame (ch * bits/8)       */
-    u32             stream_wr_pos;  /* software write cursor [0, buf_size)   */
+    u32             stream_last_lpib; /* last frame-aligned LPIB [0, buf_size) */
+    u64             stream_hw_pos;    /* monotonic bytes consumed by DMA       */
+    u64             stream_sw_pos;    /* monotonic bytes written by software   */
     volatile u32    stream_irq_count; /* incremented by IRQ on each IOC      */
     u8             *stream_dma_buf; /* cached contiguous DMA buffer          */
     u32             stream_dma_pages; /* size of cached DMA buffer in pages  */
     u32             stream_rate;    /* sample rate in Hz                     */
-    u32             stream_last_queued; /* last observed queued bytes        */
-    u64             stream_last_us; /* timestamp of last queue observation   */
 } hda_controller_t;
 
 /* ---- public API ---- */

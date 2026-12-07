@@ -199,6 +199,47 @@ void compositor_remove(canvas_t *c)
     cpu_restore_flags(flags);
 }
 
+static void _stamp_client_border(const canvas_t *c, uint32_t border_fg,
+                                 uint16_t ix1, uint16_t iy1,
+                                 uint16_t ix2, uint16_t iy2)
+{
+    if (!c || c->w == 0 || c->h == 0)
+    {
+        return;
+    }
+
+    uint16_t lx = c->x;
+    uint16_t rx = (uint16_t)(c->x + c->w - 1);
+    uint16_t by = (uint16_t)(c->y + c->h - 1);
+
+    if (lx >= ix1 && lx < ix2)
+    {
+        for (uint16_t row = iy1; row < iy2; row++)
+        {
+            uint32_t *dst = (uint32_t *)(_backbuf + row * _hw_pitch);
+            dst[lx] = border_fg;
+        }
+    }
+
+    if (rx != lx && rx >= ix1 && rx < ix2)
+    {
+        for (uint16_t row = iy1; row < iy2; row++)
+        {
+            uint32_t *dst = (uint32_t *)(_backbuf + row * _hw_pitch);
+            dst[rx] = border_fg;
+        }
+    }
+
+    if (by >= iy1 && by < iy2)
+    {
+        uint32_t *dst = (uint32_t *)(_backbuf + by * _hw_pitch);
+        for (uint16_t col = ix1; col < ix2; col++)
+        {
+            dst[col] = border_fg;
+        }
+    }
+}
+
 static void _composite_rect(uint16_t dx, uint16_t dy, uint16_t dw, uint16_t dh)
 {
     /* clip to screen */
@@ -246,17 +287,45 @@ static void _composite_rect(uint16_t dx, uint16_t dy, uint16_t dw, uint16_t dh)
             uint16_t src_x = dx - base->x;
             uint16_t src_y = dy - base->y;
             uint32_t row_bytes = (uint32_t)dw * sizeof(uint32_t);
-            for (uint16_t row = 0; row < dh; row++)
+            uint32_t base_border = 0;
+            bool has_border = wm_get_client_border(base, &base_border);
+
+            if (!has_border)
             {
-                uint32_t *src = &base->buf[(src_y + row) * base->stride + src_x];
-                uint8_t  *dst_hw = _hw_fb   + (dy + row) * _hw_pitch + dx * sizeof(uint32_t);
-                uint8_t  *dst_bb = _backbuf + (dy + row) * _hw_pitch + dx * sizeof(uint32_t);
-                _vram_copy(dst_hw, src, row_bytes);
-                memcpy(dst_bb, src, row_bytes);
-                if (_hw_fb_p1)
+                for (uint16_t row = 0; row < dh; row++)
                 {
-                    uint8_t *dst_p1 = _hw_fb_p1 + (dy + row) * _hw_pitch + dx * sizeof(uint32_t);
-                    _vram_copy(dst_p1, src, row_bytes);
+                    uint32_t *src = &base->buf[(src_y + row) * base->stride + src_x];
+                    uint8_t  *dst_hw = _hw_fb   + (dy + row) * _hw_pitch + dx * sizeof(uint32_t);
+                    uint8_t  *dst_bb = _backbuf + (dy + row) * _hw_pitch + dx * sizeof(uint32_t);
+                    _vram_copy(dst_hw, src, row_bytes);
+                    memcpy(dst_bb, src, row_bytes);
+                    if (_hw_fb_p1)
+                    {
+                        uint8_t *dst_p1 = _hw_fb_p1 + (dy + row) * _hw_pitch + dx * sizeof(uint32_t);
+                        _vram_copy(dst_p1, src, row_bytes);
+                    }
+                }
+            }
+            else
+            {
+                for (uint16_t row = 0; row < dh; row++)
+                {
+                    uint32_t *src = &base->buf[(src_y + row) * base->stride + src_x];
+                    uint8_t  *dst_bb = _backbuf + (dy + row) * _hw_pitch + dx * sizeof(uint32_t);
+                    memcpy(dst_bb, src, row_bytes);
+                }
+                _stamp_client_border(base, base_border,
+                                     dx, dy, (uint16_t)(dx + dw), (uint16_t)(dy + dh));
+                for (uint16_t row = 0; row < dh; row++)
+                {
+                    uint8_t *src_bb = _backbuf + (dy + row) * _hw_pitch + dx * sizeof(uint32_t);
+                    uint8_t *dst_hw = _hw_fb   + (dy + row) * _hw_pitch + dx * sizeof(uint32_t);
+                    _vram_copy(dst_hw, src_bb, row_bytes);
+                    if (_hw_fb_p1)
+                    {
+                        uint8_t *dst_p1 = _hw_fb_p1 + (dy + row) * _hw_pitch + dx * sizeof(uint32_t);
+                        _vram_copy(dst_p1, src_bb, row_bytes);
+                    }
                 }
             }
             return;
@@ -325,6 +394,12 @@ static void _composite_rect(uint16_t dx, uint16_t dy, uint16_t dw, uint16_t dh)
                 uint32_t *dst = (uint32_t *)(_backbuf + (iy1 + row) * _hw_pitch) + ix1;
                 memcpy(dst, src, iw * sizeof(uint32_t));
             }
+        }
+
+        uint32_t border_fg = 0;
+        if (wm_get_client_border(c, &border_fg))
+        {
+            _stamp_client_border(c, border_fg, ix1, iy1, ix2, iy2);
         }
     }
 
@@ -517,28 +592,68 @@ void compositor_mark_dirty(uint16_t x, uint16_t y, uint16_t w, uint16_t h)
     }
 
     uint64_t flags = cpu_save_cli();
+    uint32_t x1 = x;
+    uint32_t y1 = y;
+    uint32_t x2 = (uint32_t)x + w;
+    uint32_t y2 = (uint32_t)y + h;
+
+    bool merged = true;
+    while (merged)
+    {
+        merged = false;
+        for (uint32_t i = 0; i < _dirty_count; i++)
+        {
+            uint32_t rx1 = _dirty_rects[i].x;
+            uint32_t ry1 = _dirty_rects[i].y;
+            uint32_t rx2 = rx1 + _dirty_rects[i].w;
+            uint32_t ry2 = ry1 + _dirty_rects[i].h;
+
+            if (x1 >= rx1 && y1 >= ry1 && x2 <= rx2 && y2 <= ry2)
+            {
+                cpu_restore_flags(flags);
+                return;
+            }
+
+            uint32_t ux1 = (x1 < rx1) ? x1 : rx1;
+            uint32_t uy1 = (y1 < ry1) ? y1 : ry1;
+            uint32_t ux2 = (x2 > rx2) ? x2 : rx2;
+            uint32_t uy2 = (y2 > ry2) ? y2 : ry2;
+
+            uint64_t u_area = (uint64_t)(ux2 - ux1) * (uint64_t)(uy2 - uy1);
+            uint64_t sum_area = (uint64_t)(x2 - x1) * (uint64_t)(y2 - y1) +
+                                (uint64_t)(rx2 - rx1) * (uint64_t)(ry2 - ry1);
+            if (u_area <= sum_area)
+            {
+                x1 = ux1;
+                y1 = uy1;
+                x2 = ux2;
+                y2 = uy2;
+                _dirty_count--;
+                _dirty_rects[i] = _dirty_rects[_dirty_count];
+                merged = true;
+                break;
+            }
+        }
+    }
 
     if (_dirty_count < COMP_MAX_DIRTY)
     {
-        _dirty_rects[_dirty_count].x = x;
-        _dirty_rects[_dirty_count].y = y;
-        _dirty_rects[_dirty_count].w = w;
-        _dirty_rects[_dirty_count].h = h;
+        _dirty_rects[_dirty_count].x = (uint16_t)x1;
+        _dirty_rects[_dirty_count].y = (uint16_t)y1;
+        _dirty_rects[_dirty_count].w = (uint16_t)(x2 - x1);
+        _dirty_rects[_dirty_count].h = (uint16_t)(y2 - y1);
         _dirty_count++;
         cpu_restore_flags(flags);
         return;
     }
 
-    /* overflow: union all slots + new rect into slot 0 */
-    uint16_t x1 = x, y1 = y;
-    uint16_t x2 = x + w, y2 = y + h;
-
+    /* overflow: union all slots + merged rect into slot 0 */
     for (uint32_t i = 0; i < COMP_MAX_DIRTY; i++)
     {
-        uint16_t rx1 = _dirty_rects[i].x;
-        uint16_t ry1 = _dirty_rects[i].y;
-        uint16_t rx2 = rx1 + _dirty_rects[i].w;
-        uint16_t ry2 = ry1 + _dirty_rects[i].h;
+        uint32_t rx1 = _dirty_rects[i].x;
+        uint32_t ry1 = _dirty_rects[i].y;
+        uint32_t rx2 = rx1 + _dirty_rects[i].w;
+        uint32_t ry2 = ry1 + _dirty_rects[i].h;
 
         if (rx1 < x1)
         {
@@ -558,10 +673,10 @@ void compositor_mark_dirty(uint16_t x, uint16_t y, uint16_t w, uint16_t h)
         }
     }
 
-    _dirty_rects[0].x = x1;
-    _dirty_rects[0].y = y1;
-    _dirty_rects[0].w = x2 - x1;
-    _dirty_rects[0].h = y2 - y1;
+    _dirty_rects[0].x = (uint16_t)x1;
+    _dirty_rects[0].y = (uint16_t)y1;
+    _dirty_rects[0].w = (uint16_t)(x2 - x1);
+    _dirty_rects[0].h = (uint16_t)(y2 - y1);
     _dirty_count = 1;
     cpu_restore_flags(flags);
 }
@@ -604,12 +719,10 @@ void compositor_entry(void)
         compositor_run();
 
         uint64_t wf = cpu_save_cli();
-        if (_wake_pending)
+        if (!_wake_pending)
         {
-            cpu_restore_flags(wf);
-            continue;
+            _comp_task->state = TASK_SLEEPING;
         }
-        _comp_task->state = TASK_SLEEPING;
         cpu_restore_flags(wf);
         task_yield();
     }

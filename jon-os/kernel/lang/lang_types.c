@@ -158,6 +158,7 @@ static const kw_entry_t _keywords[] = {
     { "va_arg",     TOK_KW_VA_ARG   },
     { "__va_start", TOK_KW_VA_START },
     { "va_start",   TOK_KW_VA_START },
+    { "__blob",     TOK_KW_BLOB     },
     { "namespace", TOK_KW_NAMESPACE },
     { "using",     TOK_KW_USING     },
 };

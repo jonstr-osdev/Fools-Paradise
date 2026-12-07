@@ -22,6 +22,7 @@ void      win_move(window_t *win, uint16_t x, uint16_t y);
 void      win_focus(window_t *win);
 void      win_set_always_on_top(window_t *win, int enabled);
 void      win_destroy(window_t *win);
+void      win_destroy_id(uint32_t win_id);
 void      win_set_title(window_t *win, const char *title);
 int       win_should_close(window_t *win);
 void      win_maximize(window_t *win);

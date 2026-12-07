@@ -79,15 +79,40 @@ typedef struct debug_session {
     bool             stop_at_first;
     u64              first_stop_addr;
     u8               first_stop_byte;
+
+    /* top-level JIT code range (for return-address / in-JIT validation) */
+    u64              top_code_base;
+    u64              top_code_limit;
+
+    /* fast step-over / step-out temporary return breakpoint */
+    u64              step_resume_addr;
+    u8               step_resume_byte;
+    bool             step_resume_planted;
+    bool             step_resume_replant;
+    u64              step_caller_rbp;
+
+    /* non-target passthrough INT3 step-off */
+    dbg_breakpoint_t *passthrough_bp;
+    u32               passthrough_task_id;
+    u64               passthrough_stepped_rip;
+    bool              passthrough_saved_if;
+
+    /* target INT3 replant step-off */
+    u32               replant_task_id;
+    u64               replant_stepped_rip;
+    bool              replant_saved_if;
 } debug_session_t;
 
 /* session lifecycle */
 debug_session_t *dbg_session_create(u32 task_id, probe_map_t *pm);
+void             dbg_session_reset_child(debug_session_t *s, bool child_alive);
 void             dbg_session_destroy(debug_session_t *s);
+void             dbg_replant_passthrough_for_task(uint32_t task_id);
 
 /* breakpoints -- line-based (stmt_map lookup) */
 void dbg_bp_add(debug_session_t *s, u32 line);
 void dbg_bp_remove(debug_session_t *s, u32 line);
+void dbg_plant_pending_bps(debug_session_t *s);
 dbg_breakpoint_t *dbg_bp_find_by_addr(debug_session_t *s, u64 addr);
 void dbg_unplant_range(debug_session_t *s, u64 base, u64 len);
 

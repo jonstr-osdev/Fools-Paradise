@@ -117,3 +117,41 @@ int mosl_vsnprintf(char *buf, size_t size, const char *fmt, int64_t *va_args)
 
     return (int)bctx.pos;
 }
+
+void fmt_f64_bits(char *buf, size_t size, uint64_t raw_bits, int frac_digits)
+{
+    if (!buf || size == 0)
+    {
+        return;
+    }
+
+    union
+    {
+        uint64_t u;
+        double   f;
+    } bits;
+    bits.u = raw_bits;
+
+    char tmp[64];
+    fmt_build_f64(tmp, bits.f, frac_digits);
+
+    size_t len = strlen(tmp);
+    size_t dot = 0;
+    while (dot < len && tmp[dot] != '.')
+    {
+        dot++;
+    }
+
+    if (dot < len)
+    {
+        while (len > dot + 2 && tmp[len - 1] == '0')
+        {
+            len--;
+        }
+        tmp[len] = '\0';
+    }
+
+    size_t copy_len = (len < size - 1) ? len : (size - 1);
+    memcpy(buf, tmp, copy_len);
+    buf[copy_len] = '\0';
+}

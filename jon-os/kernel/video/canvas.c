@@ -12,6 +12,9 @@
 #include "stdlib/string.h"
 #include "task/task.h"
 
+_Static_assert(__builtin_offsetof(canvas_t, next_comp) == 48, "canvas_t next_comp");
+_Static_assert(sizeof(canvas_t) == 72, "canvas_t ABI");
+
 static void canvas_mark_dirty(canvas_t *c, uint32_t x, uint32_t y, uint32_t w, uint32_t h)
 {
     if (!c || w == 0 || h == 0)
@@ -22,11 +25,11 @@ static void canvas_mark_dirty(canvas_t *c, uint32_t x, uint32_t y, uint32_t w, u
     {
         return;
     }
-    if (x + w > c->w)
+    if (w > c->w - x)
     {
         w = c->w - x;
     }
-    if (y + h > c->h)
+    if (h > c->h - y)
     {
         h = c->h - y;
     }
@@ -38,33 +41,39 @@ static void canvas_mark_dirty(canvas_t *c, uint32_t x, uint32_t y, uint32_t w, u
         c->dirty_w = (uint16_t)w;
         c->dirty_h = (uint16_t)h;
         c->has_dirty = true;
-        return;
+    }
+    else
+    {
+        uint32_t x2 = (uint32_t)c->dirty_x + c->dirty_w;
+        uint32_t y2 = (uint32_t)c->dirty_y + c->dirty_h;
+        uint32_t nx2 = x + w;
+        uint32_t ny2 = y + h;
+
+        if (x < c->dirty_x)
+        {
+            c->dirty_x = (uint16_t)x;
+        }
+        if (y < c->dirty_y)
+        {
+            c->dirty_y = (uint16_t)y;
+        }
+        if (nx2 > x2)
+        {
+            x2 = nx2;
+        }
+        if (ny2 > y2)
+        {
+            y2 = ny2;
+        }
+
+        c->dirty_w = (uint16_t)(x2 - c->dirty_x);
+        c->dirty_h = (uint16_t)(y2 - c->dirty_y);
     }
 
-    uint32_t x2 = (uint32_t)c->dirty_x + c->dirty_w;
-    uint32_t y2 = (uint32_t)c->dirty_y + c->dirty_h;
-    uint32_t nx2 = x + w;
-    uint32_t ny2 = y + h;
-
-    if (x < c->dirty_x)
+    if (c->parent)
     {
-        c->dirty_x = (uint16_t)x;
+        canvas_mark_dirty(c->parent, (uint32_t)c->x + x, (uint32_t)c->y + y, w, h);
     }
-    if (y < c->dirty_y)
-    {
-        c->dirty_y = (uint16_t)y;
-    }
-    if (nx2 > x2)
-    {
-        x2 = nx2;
-    }
-    if (ny2 > y2)
-    {
-        y2 = ny2;
-    }
-
-    c->dirty_w = (uint16_t)(x2 - c->dirty_x);
-    c->dirty_h = (uint16_t)(y2 - c->dirty_y);
 }
 
 static void canvas_publish_dirty(canvas_t *c)
@@ -135,6 +144,7 @@ canvas_t *canvas_create(uint16_t x, uint16_t y, uint16_t w, uint16_t h, int16_t 
     c->transparent = false;
     c->next_comp   = (0);
     c->next_owned  = (0);
+    c->parent      = (0);
 
     /* remember which heap owns this canvas's buffers */
     task_t *owner = task_current();
@@ -200,6 +210,10 @@ void canvas_pixel(canvas_t *c, uint32_t x, uint32_t y, uint32_t argb)
 
 void canvas_fill_rect(canvas_t *c, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t argb)
 {
+    if (!c)
+    {
+        return;
+    }
     if (x >= c->w || y >= c->h)
     {
         return;
@@ -350,6 +364,100 @@ void canvas_blit_scaled(canvas_t *c, uint32_t dx, uint32_t dy,
     }
 
     canvas_mark_dirty(c, (uint16_t)dx, (uint16_t)dy, (uint16_t)dst_w, (uint16_t)dst_h);
+}
+
+void canvas_blit_scaled_clipped(canvas_t *c, int32_t dx, int32_t dy,
+                                const uint32_t *src, uint32_t src_w, uint32_t src_h,
+                                uint32_t scale,
+                                int32_t vp_x, int32_t vp_y, int32_t vp_w, int32_t vp_h)
+{
+    if (!c || !c->buf || !src || src_w == 0 || src_h == 0 || scale == 0 || vp_w <= 0 || vp_h <= 0)
+    {
+        return;
+    }
+
+    int64_t out_x0 = (int64_t)dx;
+    int64_t out_y0 = (int64_t)dy;
+    int64_t out_x1 = out_x0 + (int64_t)src_w * (int64_t)scale;
+    int64_t out_y1 = out_y0 + (int64_t)src_h * (int64_t)scale;
+
+    int64_t clip_x0 = (vp_x > 0) ? (int64_t)vp_x : 0;
+    int64_t clip_y0 = (vp_y > 0) ? (int64_t)vp_y : 0;
+    int64_t clip_x1 = (int64_t)vp_x + (int64_t)vp_w;
+    int64_t clip_y1 = (int64_t)vp_y + (int64_t)vp_h;
+
+    if (clip_x1 > (int64_t)c->w)
+    {
+        clip_x1 = (int64_t)c->w;
+    }
+    if (clip_y1 > (int64_t)c->h)
+    {
+        clip_y1 = (int64_t)c->h;
+    }
+
+    if (out_x0 < clip_x0)
+    {
+        out_x0 = clip_x0;
+    }
+    if (out_y0 < clip_y0)
+    {
+        out_y0 = clip_y0;
+    }
+    if (out_x1 > clip_x1)
+    {
+        out_x1 = clip_x1;
+    }
+    if (out_y1 > clip_y1)
+    {
+        out_y1 = clip_y1;
+    }
+
+    if (out_x1 <= out_x0 || out_y1 <= out_y0)
+    {
+        return;
+    }
+
+    uint32_t stride = c->stride;
+    bool check_trans = c->transparent;
+    int64_t rel_x0 = out_x0 - (int64_t)dx;
+    int64_t rel_y0 = out_y0 - (int64_t)dy;
+    uint32_t sy = (uint32_t)(rel_y0 / (int64_t)scale);
+    uint32_t sub_y = (uint32_t)(rel_y0 % (int64_t)scale);
+    uint32_t start_sx = (uint32_t)(rel_x0 / (int64_t)scale);
+    uint32_t start_sub_x = (uint32_t)(rel_x0 % (int64_t)scale);
+
+    for (int64_t py = out_y0; py < out_y1; py++)
+    {
+        const uint32_t *src_row = &src[sy * src_w];
+        uint32_t *dst_row = &c->buf[(uint32_t)py * stride];
+        uint32_t sx = start_sx;
+        uint32_t sub_x = start_sub_x;
+
+        for (int64_t px = out_x0; px < out_x1; px++)
+        {
+            uint32_t pixel = src_row[sx];
+            if (!check_trans || pixel != CANVAS_TRANSPARENT)
+            {
+                dst_row[(uint32_t)px] = pixel;
+            }
+            sub_x++;
+            if (sub_x == scale)
+            {
+                sub_x = 0;
+                sx++;
+            }
+        }
+
+        sub_y++;
+        if (sub_y == scale)
+        {
+            sub_y = 0;
+            sy++;
+        }
+    }
+
+    canvas_mark_dirty(c, (uint32_t)out_x0, (uint32_t)out_y0,
+                      (uint32_t)(out_x1 - out_x0), (uint32_t)(out_y1 - out_y0));
 }
 
 void canvas_glyph(canvas_t *cvs, uint32_t cx, uint32_t cy_abs, uint8_t ch, uint32_t fg, uint32_t bg)
@@ -552,8 +660,98 @@ canvas_t *canvas_subview(canvas_t *parent, uint16_t x, uint16_t y,
     sv->transparent = false;
     sv->next_comp   = (0);
     sv->next_owned  = (0);
+    sv->parent      = parent;
 
     return sv;
+}
+
+bool canvas_subview_clipped(canvas_t *out, canvas_t *parent,
+                            int32_t x, int32_t y, int32_t w, int32_t h,
+                            int32_t vp_x, int32_t vp_y, int32_t vp_w, int32_t vp_h,
+                            int32_t *src_off_x, int32_t *src_off_y)
+{
+    if (out)
+    {
+        memset(out, 0, sizeof(canvas_t));
+    }
+    if (!out || !parent || !parent->buf || w <= 0 || h <= 0 || vp_w <= 0 || vp_h <= 0)
+    {
+        return false;
+    }
+
+    int64_t cx0 = (int64_t)x;
+    int64_t cy0 = (int64_t)y;
+    int64_t cx1 = cx0 + (int64_t)w;
+    int64_t cy1 = cy0 + (int64_t)h;
+
+    int64_t vx0 = (int64_t)vp_x;
+    int64_t vy0 = (int64_t)vp_y;
+    int64_t vx1 = vx0 + (int64_t)vp_w;
+    int64_t vy1 = vy0 + (int64_t)vp_h;
+
+    if (cx0 < 0)
+    {
+        cx0 = 0;
+    }
+    if (cy0 < 0)
+    {
+        cy0 = 0;
+    }
+    if (cx0 < vx0)
+    {
+        cx0 = vx0;
+    }
+    if (cy0 < vy0)
+    {
+        cy0 = vy0;
+    }
+
+    if (cx1 > (int64_t)parent->w)
+    {
+        cx1 = (int64_t)parent->w;
+    }
+    if (cy1 > (int64_t)parent->h)
+    {
+        cy1 = (int64_t)parent->h;
+    }
+    if (cx1 > vx1)
+    {
+        cx1 = vx1;
+    }
+    if (cy1 > vy1)
+    {
+        cy1 = vy1;
+    }
+
+    if (cx1 <= cx0 || cy1 <= cy0)
+    {
+        return false;
+    }
+
+    int32_t cx = (int32_t)cx0;
+    int32_t cy = (int32_t)cy0;
+    int32_t cw = (int32_t)(cx1 - cx0);
+    int32_t ch = (int32_t)(cy1 - cy0);
+
+    out->buf     = parent->buf + (uint32_t)cy * (uint32_t)parent->stride + (uint32_t)cx;
+    out->x       = (uint16_t)cx;
+    out->y       = (uint16_t)cy;
+    out->w       = (uint16_t)cw;
+    out->h       = (uint16_t)ch;
+    out->stride  = parent->stride;
+    out->parent  = parent;
+    out->visible = true;
+
+    if (src_off_x)
+    {
+        *src_off_x = (int32_t)(cx0 - (int64_t)x);
+    }
+    if (src_off_y)
+    {
+        *src_off_y = (int32_t)(cy0 - (int64_t)y);
+    }
+
+    return true;
 }
 
 void canvas_subview_destroy(canvas_t *sv)

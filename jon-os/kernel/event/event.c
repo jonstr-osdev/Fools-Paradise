@@ -59,7 +59,51 @@ void event_queue_init(event_queue_t *q)
 
 int event_post(event_queue_t *q, const event_t *ev)
 {
-    return event_ring_push(q, *ev);
+    if (!q || !ev)
+    {
+        return -1;
+    }
+
+    uint64_t flags = cpu_save_cli();
+    int rc = event_ring_push(q, *ev);
+    cpu_restore_flags(flags);
+    return rc;
+}
+
+void event_post_irq_coalesced(event_queue_t *q, uint8_t irq, uint32_t status)
+{
+    if (!q)
+    {
+        return;
+    }
+
+    uint64_t flags = cpu_save_cli();
+
+    uint16_t idx = q->tail;
+    for (uint16_t steps = 0; idx != q->head && steps < EVENT_QUEUE_SIZE; steps++)
+    {
+        event_t *e = &q->buf[idx];
+        if (e->type == EV_IRQ && e->irq.irq == irq)
+        {
+            e->irq.status |= status;
+            e->irq.count++;
+            cpu_restore_flags(flags);
+            return;
+        }
+        idx = (uint16_t)((idx + 1) % EVENT_QUEUE_SIZE);
+    }
+
+    event_t ev;
+    ev.type        = EV_IRQ;
+    ev.irq.irq     = irq;
+    ev.irq._pad[0] = 0;
+    ev.irq._pad[1] = 0;
+    ev.irq._pad[2] = 0;
+    ev.irq.status  = status;
+    ev.irq.count   = 1;
+    event_ring_push(q, ev);
+
+    cpu_restore_flags(flags);
 }
 
 event_t event_poll(event_queue_t *q)

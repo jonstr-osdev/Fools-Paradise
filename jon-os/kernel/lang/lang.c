@@ -47,10 +47,61 @@ hash_table_t *lang_get_root_ht(void)
 }
 
 /* ==================================================================== */
-/* compiler_ctx_new / compiler_ctx_del                                 */
+/* compiler_ctx_new_for_task / compiler_ctx_new / compiler_ctx_del      */
 /* ==================================================================== */
 
-compiler_ctx_t *compiler_ctx_new(char *source, u32 flags, char *filename)
+static void _free_member_list(member_lst_t *lst)
+{
+    while (lst)
+    {
+        member_lst_t *next = lst->next;
+        if (lst->str)
+        {
+            free(lst->str);
+        }
+        free(lst);
+        lst = next;
+    }
+}
+
+static void _free_debug_info(debug_info_t *di)
+{
+    if (!di)
+    {
+        return;
+    }
+    if (di->vars)
+    {
+        for (u32 i = 0; i < di->var_count; i++)
+        {
+            if (di->vars[i].name)
+            {
+                free(di->vars[i].name);
+            }
+        }
+        free(di->vars);
+    }
+    free(di);
+}
+
+static void _free_jit_code(compiler_ctx_t *cc, void *code)
+{
+    if (!code)
+    {
+        return;
+    }
+    if (cc->code_heap)
+    {
+        code_free((code_heap_t *)cc->code_heap, code);
+    }
+    else
+    {
+        free(code);
+    }
+}
+
+compiler_ctx_t *compiler_ctx_new_for_task(void *target_task, char *source,
+                                          u32 flags, char *filename)
 {
     compiler_ctx_t *cc = (compiler_ctx_t *)calloc(1, sizeof(compiler_ctx_t));
     if (!cc)
@@ -58,11 +109,18 @@ compiler_ctx_t *compiler_ctx_new(char *source, u32 flags, char *filename)
         return (0);
     }
 
+    if (source && (u8)source[0] == 0xEF && (u8)source[1] == 0xBB
+        && (u8)source[2] == 0xBF)
+    {
+        source += 3;
+    }
+
     cc->flags = flags;
 
-    /* Use per-task hash table if available, else fall back to root */
-    task_t *cur = task_current();
-    cc->global_syms = (cur && cur->ht) ? cur->ht : _root_ht;
+    /* Use target task's hash table if available, else fall back to root */
+    task_t *t = (task_t *)target_task;
+    cc->target_task = t;
+    cc->global_syms = (t && t->ht) ? t->ht : _root_ht;
 
     /* Init IC sentinel */
     cc->ic_head.next = &cc->ic_head;
@@ -74,14 +132,15 @@ compiler_ctx_t *compiler_ctx_new(char *source, u32 flags, char *filename)
     cc->filename = filename ? filename : "<input>";
     cc->line_num = 1;
 
-    /* Wire code heap from current task */
-    task_t *t = task_current();
-    if (t)
-    {
-        cc->code_heap = &t->code_heap;
-    }
+    /* Wire code heap from target task */
+    cc->code_heap = t ? &t->code_heap : (0);
 
     return cc;
+}
+
+compiler_ctx_t *compiler_ctx_new(char *source, u32 flags, char *filename)
+{
+    return compiler_ctx_new_for_task(task_current(), source, flags, filename);
 }
 
 void compiler_ctx_del(compiler_ctx_t *cc)
@@ -112,18 +171,13 @@ void compiler_ctx_del(compiler_ctx_t *cc)
     /* Free IC nodes still on list */
     ic_init(cc);
 
-    /* Free local var list */
-    member_lst_t *local = cc->local_vars;
-    while (local)
-    {
-        member_lst_t *next = local->next;
-        if (local->str)
-        {
-            free(local->str);
-        }
-        free(local);
-        local = next;
-    }
+    /* Free local var list and any unconsumed debug metadata */
+    _free_member_list(cc->local_vars);
+    cc->local_vars = (0);
+    _free_member_list(cc->dbg_locals);
+    cc->dbg_locals = (0);
+    _free_debug_info(cc->top_level_dbg);
+    cc->top_level_dbg = (0);
 
     /* Free PMT buffer if allocated */
     if (cc->pmt_buf)
@@ -256,6 +310,35 @@ void *lex_stmt_to_bin(compiler_ctx_t *cc, i64 *out_size)
 {
     cc->last_was_expr = false;
     cc->last_call_void = false;
+
+    if (cc->flags & CCF_HOTPATCH)
+    {
+        if (_is_func_def(cc))
+        {
+            prs_fun(cc);
+            if (out_size)
+            {
+                *out_size = 0;
+            }
+            return (0);
+        }
+        if (cc->token == TOK_KW_NAMESPACE)
+        {
+            prs_namespace(cc);
+            if (out_size)
+            {
+                *out_size = 0;
+            }
+            return (0);
+        }
+        lang_error(cc, "Ctrl+Enter hot-patch only accepts function definitions");
+        lex(cc);
+        if (out_size)
+        {
+            *out_size = 0;
+        }
+        return (0);
+    }
 
     /* extern declaration: extern TYPE NAME(params); */
     if (cc->token == TOK_KW_EXTERN)
@@ -474,18 +557,19 @@ void *lex_stmt_to_bin(compiler_ctx_t *cc, i64 *out_size)
     frame_size = (frame_size + 15) & ~15;
     enter_node->ic_data = frame_size;
 
-    /* Free locals -- scoped to this statement */
-    member_lst_t *tmp = cc->local_vars;
-    while (tmp)
+    /* Build top-level debug info before freeing locals */
+    if ((cc->flags & CCF_DEBUG) && !(cc->flags & CCF_HOTPATCH))
     {
-        member_lst_t *nx = tmp->next;
-        if (tmp->str)
-        {
-            free(tmp->str);
-        }
-        free(tmp);
-        tmp = nx;
+        u32 end_ln = cc->last_end_line ? cc->last_end_line : cc->line_num;
+        prs_retire_scoped_locals(cc, (0), end_ln);
+        _free_debug_info(cc->top_level_dbg);
+        cc->top_level_dbg = prs_build_debug_info(cc->dbg_locals, 1, end_ln);
+        _free_member_list(cc->dbg_locals);
+        cc->dbg_locals = (0);
     }
+
+    /* Free locals -- scoped to this statement */
+    _free_member_list(cc->local_vars);
     cc->local_vars = (0);
 
     if (cc->error_cnt > 0)
@@ -528,6 +612,12 @@ void exec_cmd_line(compiler_ctx_t *cc)
 
         if (code && code_size > 0 && cc->error_cnt == 0)
         {
+            if (cc->flags & CCF_HOTPATCH)
+            {
+                _free_jit_code(cc, code);
+                continue;
+            }
+
             /* Fire pre-exec hook (e.g. plant breakpoints before first execution) */
             if (cc->pre_exec)
             {
@@ -572,17 +662,10 @@ void exec_cmd_line(compiler_ctx_t *cc)
             }
 
             /* Reclaim transient top-level statement code (persistent functions
-               are compiled separately into sym->fn_ptr; keep when stmt_map active) */
-            if (!cc->stmt_map)
+               are compiled separately into sym->fn_ptr; keep when CCF_LIVE or stmt_map active) */
+            if (!(cc->flags & CCF_LIVE) && !cc->stmt_map)
             {
-                if (cc->code_heap)
-                {
-                    code_free((code_heap_t *)cc->code_heap, code);
-                }
-                else
-                {
-                    free(code);
-                }
+                _free_jit_code(cc, code);
             }
         }
         else if (cc->error_cnt > 0)

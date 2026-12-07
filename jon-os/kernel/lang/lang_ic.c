@@ -40,7 +40,7 @@ void ic_add(compiler_ctx_t *cc, u16 opcode, i64 data, hash_class_t *cls)
     node->ic_code  = opcode;
     node->ic_data  = data;
     node->ic_class = cls;
-    node->ic_line  = cc->line_num;
+    node->ic_line  = (cc->include_stk == (0)) ? cc->line_num : 0;
 
     /* insert before sentinel (= append to tail) */
     ic_node_t *tail = cc->ic_head.prev;

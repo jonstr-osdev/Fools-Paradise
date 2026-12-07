@@ -15,6 +15,7 @@
 #include "arch/apic.h"
 #include "arch/vectors.h"
 #include "task/task.h"
+#include "event/event.h"
 #include "dbg.h"
 
 /* W-0003: debugger dispatch routing (avoid pulling in dbg/debugger.h) */
@@ -252,29 +253,57 @@ static void pic_remap(void)
 
 /* ---- IRQ handler dispatch ---- */
 
-static irq_handler_t irq_handlers[NUM_IRQ_HANDLERS][MAX_IRQ_SHARES] = {0};
+typedef struct {
+    irq_handler_t handler;
+    uint32_t      owner_task_id;
+} irq_slot_t;
+
+typedef struct {
+    uint32_t task_id;
+    uint64_t status_addr;
+    uint64_t mask_reg_addr;
+    uint32_t mask_disable_val;
+    uint8_t  ack_mode;
+    uint8_t  active;
+} irq_task_bind_t;
+
+static irq_slot_t      irq_handlers[NUM_IRQ_HANDLERS][MAX_IRQ_SHARES] = {0};
+static irq_task_bind_t irq_task_binds[NUM_IRQ_HANDLERS][MAX_IRQ_SHARES] = {0};
+
+static void _clear_task_bind(irq_task_bind_t *b)
+{
+    b->task_id          = 0;
+    b->status_addr      = 0;
+    b->mask_reg_addr    = 0;
+    b->mask_disable_val = 0;
+    b->ack_mode         = 0;
+    b->active           = 0;
+}
 
 void irq_install_handler(int irq, irq_handler_t handler)
 {
     if (irq >= 0 && irq < NUM_IRQ_HANDLERS && handler)
     {
+        task_t *cur = task_current();
+        uint32_t owner_id = cur ? cur->id : 0;
         uint64_t flags = cpu_save_cli();
         int free_slot = -1;
         for (int s = 0; s < MAX_IRQ_SHARES; s++)
         {
-            if (irq_handlers[irq][s] == handler)
+            if (irq_handlers[irq][s].handler == handler)
             {
                 cpu_restore_flags(flags);
                 return;
             }
-            if (free_slot < 0 && !irq_handlers[irq][s])
+            if (free_slot < 0 && !irq_handlers[irq][s].handler)
             {
                 free_slot = s;
             }
         }
         if (free_slot >= 0)
         {
-            irq_handlers[irq][free_slot] = handler;
+            irq_handlers[irq][free_slot].handler       = handler;
+            irq_handlers[irq][free_slot].owner_task_id = owner_id;
         }
         cpu_restore_flags(flags);
     }
@@ -287,7 +316,8 @@ void irq_uninstall_handler(int irq)
         uint64_t flags = cpu_save_cli();
         for (int s = 0; s < MAX_IRQ_SHARES; s++)
         {
-            irq_handlers[irq][s] = 0;
+            irq_handlers[irq][s].handler       = 0;
+            irq_handlers[irq][s].owner_task_id = 0;
         }
         cpu_restore_flags(flags);
     }
@@ -365,9 +395,9 @@ void irq_dispatch(registers_t *r)
         {
             for (int s = 0; s < MAX_IRQ_SHARES; s++)
             {
-                if (irq_handlers[irq][s])
+                if (irq_handlers[irq][s].handler)
                 {
-                    irq_handlers[irq][s](r);
+                    irq_handlers[irq][s].handler(r);
                 }
             }
         }
@@ -399,9 +429,86 @@ void irq_dispatch(registers_t *r)
     {
         for (int s = 0; s < MAX_IRQ_SHARES; s++)
         {
-            if (irq_handlers[irq][s])
+            if (irq_handlers[irq][s].handler)
             {
-                irq_handlers[irq][s](r);
+                irq_handlers[irq][s].handler(r);
+            }
+        }
+
+        for (int s = 0; s < MAX_IRQ_SHARES; s++)
+        {
+            irq_task_bind_t *b = &irq_task_binds[irq][s];
+            if (!b->active)
+            {
+                continue;
+            }
+
+            task_t *target = task_find(b->task_id);
+            if (!target || target->state == TASK_CRASHED)
+            {
+                _clear_task_bind(b);
+                continue;
+            }
+
+            uint32_t status = 0;
+            if (b->status_addr != 0)
+            {
+                if (b->ack_mode == IRQ_ACK_MMIO32_READ || b->ack_mode == IRQ_ACK_MMIO32_W1C)
+                {
+                    status = *(volatile uint32_t *)(uintptr_t)b->status_addr;
+                }
+                else if (b->ack_mode == IRQ_ACK_MMIO16_W1C)
+                {
+                    status = (uint32_t)*(volatile uint16_t *)(uintptr_t)b->status_addr;
+                }
+                else if (b->ack_mode == IRQ_ACK_PIO16_W1C)
+                {
+                    status = (uint32_t)inw((uint16_t)b->status_addr);
+                }
+            }
+
+            if (b->ack_mode != IRQ_ACK_NONE && status == 0)
+            {
+                continue;
+            }
+
+            if (b->status_addr != 0)
+            {
+                if (b->ack_mode == IRQ_ACK_MMIO32_W1C)
+                {
+                    *(volatile uint32_t *)(uintptr_t)b->status_addr = status;
+                }
+                else if (b->ack_mode == IRQ_ACK_MMIO16_W1C)
+                {
+                    *(volatile uint16_t *)(uintptr_t)b->status_addr = (uint16_t)status;
+                }
+                else if (b->ack_mode == IRQ_ACK_PIO16_W1C)
+                {
+                    outw((uint16_t)b->status_addr, (uint16_t)status);
+                }
+            }
+
+            /* Mask at device level while keeping shared PIC IRQ line unmasked */
+            if (b->mask_reg_addr != 0)
+            {
+                if (b->ack_mode == IRQ_ACK_PIO16_W1C)
+                {
+                    outw((uint16_t)b->mask_reg_addr, (uint16_t)b->mask_disable_val);
+                }
+                else if (b->ack_mode == IRQ_ACK_MMIO16_W1C)
+                {
+                    *(volatile uint16_t *)(uintptr_t)b->mask_reg_addr = (uint16_t)b->mask_disable_val;
+                }
+                else
+                {
+                    *(volatile uint32_t *)(uintptr_t)b->mask_reg_addr = b->mask_disable_val;
+                }
+            }
+
+            event_post_irq_coalesced(&target->events, (uint8_t)irq, status);
+            if (target->state == TASK_SLEEPING)
+            {
+                task_wake(target);
             }
         }
     }
@@ -420,6 +527,115 @@ void irq_install_and_unmask(int irq, irq_handler_t handler)
 {
     irq_install_handler(irq, handler);
 
+    if (irq >= 0 && irq < NUM_PIC_IRQS)
+    {
+        pic_unmask(irq);
+    }
+}
+
+int irq_bind_task(int irq, uint32_t task_id, uint8_t ack_mode,
+                  uint64_t status_addr, uint64_t mask_reg_addr,
+                  uint32_t mask_disable_val)
+{
+    if (irq < 0 || irq >= NUM_PIC_IRQS || task_id == 0 || ack_mode > IRQ_ACK_PIO16_W1C)
+    {
+        return -1;
+    }
+
+    uint64_t flags = cpu_save_cli();
+
+    if (!task_find(task_id))
+    {
+        cpu_restore_flags(flags);
+        return -1;
+    }
+
+    int free_slot = -1;
+    for (int s = 0; s < MAX_IRQ_SHARES; s++)
+    {
+        irq_task_bind_t *b = &irq_task_binds[irq][s];
+        if (b->active && b->task_id == task_id)
+        {
+            b->ack_mode         = ack_mode;
+            b->status_addr      = status_addr;
+            b->mask_reg_addr    = mask_reg_addr;
+            b->mask_disable_val = mask_disable_val;
+            cpu_restore_flags(flags);
+            pic_unmask(irq);
+            return 0;
+        }
+        if (free_slot < 0 && !b->active)
+        {
+            free_slot = s;
+        }
+    }
+
+    if (free_slot < 0)
+    {
+        cpu_restore_flags(flags);
+        return -1;
+    }
+
+    irq_task_bind_t *slot = &irq_task_binds[irq][free_slot];
+    slot->task_id          = task_id;
+    slot->status_addr      = status_addr;
+    slot->mask_reg_addr    = mask_reg_addr;
+    slot->mask_disable_val = mask_disable_val;
+    slot->ack_mode         = ack_mode;
+    slot->active           = 1;
+
+    cpu_restore_flags(flags);
+    pic_unmask(irq);
+    return 0;
+}
+
+void irq_unbind_task(int irq, uint32_t task_id)
+{
+    if (irq < 0 || irq >= NUM_PIC_IRQS || task_id == 0)
+    {
+        return;
+    }
+
+    uint64_t flags = cpu_save_cli();
+    for (int s = 0; s < MAX_IRQ_SHARES; s++)
+    {
+        irq_task_bind_t *b = &irq_task_binds[irq][s];
+        if (b->active && b->task_id == task_id)
+        {
+            _clear_task_bind(b);
+        }
+    }
+    cpu_restore_flags(flags);
+}
+
+void irq_detach_for_task(uint32_t task_id)
+{
+    if (task_id == 0)
+    {
+        return;
+    }
+
+    uint64_t flags = cpu_save_cli();
+    for (int irq = 0; irq < NUM_IRQ_HANDLERS; irq++)
+    {
+        for (int s = 0; s < MAX_IRQ_SHARES; s++)
+        {
+            if (irq_handlers[irq][s].handler && irq_handlers[irq][s].owner_task_id == task_id)
+            {
+                irq_handlers[irq][s].handler       = 0;
+                irq_handlers[irq][s].owner_task_id = 0;
+            }
+            if (irq_task_binds[irq][s].active && irq_task_binds[irq][s].task_id == task_id)
+            {
+                _clear_task_bind(&irq_task_binds[irq][s]);
+            }
+        }
+    }
+    cpu_restore_flags(flags);
+}
+
+void irq_unmask_line(int irq)
+{
     if (irq >= 0 && irq < NUM_PIC_IRQS)
     {
         pic_unmask(irq);

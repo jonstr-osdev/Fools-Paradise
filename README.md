@@ -1,6 +1,9 @@
-<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/d5ed5d20-f9f6-474b-9f9e-9bfa59f3e1ba" />
+<img width="1920" height="1080" alt="image" src="https://github.com/user-attachments/assets/49373254-3f9f-478d-9966-b82c0ba0445a" />
 
-# OpSysSandbox (`jon-os`)
+<img width="1922" height="1082" alt="image" src="https://github.com/user-attachments/assets/a37bc041-e93d-46eb-98e6-d5be1fef79f1" />
+
+
+# Fool's Paradise (jon-os)
 
 `jon-os` is a 64-bit bare-metal x86 operating system written from scratch in freestanding C (Clang) and NASM assembly. It boots Ring 0 identity-mapped via a custom BIOS MBR/Stage2 bootloader (or Multiboot2/GRUB) onto an SMP kernel with its own FPFS filesystem, software compositor/window manager, USB xHCI HID input, Intel HDA audio, and **MOSL**, an interactive C-like shell and x86-64 JIT compiler.
 

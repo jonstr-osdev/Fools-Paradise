@@ -1234,10 +1234,49 @@ static bool _stop_condition_met(debug_session_t *s, stmt_entry_t *se)
     }
 }
 
+static bool _addr_in_uninstrumented_jit_fn(debug_session_t *s, task_t *target, u64 addr)
+{
+    if (!s || !target || !target->ht || !s->stmt_map)
+    {
+        return false;
+    }
+    for (hash_table_t *ht = target->ht; ht; ht = ht->parent)
+    {
+        if (!ht->buckets)
+        {
+            continue;
+        }
+        for (u64 i = 0; i <= ht->mask; i++)
+        {
+            hash_entry_t *e = ht->buckets[i];
+            while (e)
+            {
+                if (e->type & HTT_FUN)
+                {
+                    hash_fun_t *hf = (hash_fun_t *)e;
+                    u64 lo = (u64)(uintptr_t)hf->exe_addr;
+                    u64 hi = lo + (u64)hf->code_size;
+                    if (lo != 0 && hf->code_size > 0 && addr >= lo && addr < hi)
+                    {
+                        stmt_entry_t *se = _stmt_find_nearest_after(s->stmt_map, lo);
+                        return (!se || se->code_addr >= hi);
+                    }
+                }
+                e = e->next;
+            }
+        }
+    }
+    return false;
+}
+
 static bool _try_fast_return_from_frame(debug_session_t *s, registers_t *r)
 {
-    if ((s->step_mode == DBG_STEP_OVER && s->frame_depth > s->step_saved_depth)
-        || (s->step_mode == DBG_STEP_OUT && s->frame_depth >= s->step_saved_depth))
+    bool want_fast_ret =
+        (s->step_mode == DBG_STEP_OVER && s->frame_depth > s->step_saved_depth)
+        || (s->step_mode == DBG_STEP_OUT && s->frame_depth >= s->step_saved_depth)
+        || (s->step_mode == DBG_STEP_INTO && s->frame_depth > s->step_saved_depth
+            && _addr_in_uninstrumented_jit_fn(s, task_current(), r->rip));
+    if (want_fast_ret)
     {
         if (_addr_is_ram(r->rbp, 16))
         {
@@ -1280,6 +1319,7 @@ static void _enter_debug_stop(debug_session_t *s, registers_t *r,
     if (self->parent)
     {
         event_set_focused(self->parent);
+        task_wake(self->parent);
     }
     task_yield();
 }
@@ -1509,8 +1549,7 @@ void dbg_db_handler(registers_t *r)
     }
 
     /* (6) fast step-resume trap already armed: run at native speed with TF=0 */
-    if (s->step_resume_planted
-        || (s->step_mode == DBG_STEP_OUT && s->step_resume_addr != 0))
+    if (s->step_resume_planted || s->step_resume_addr != 0)
     {
         return;
     }

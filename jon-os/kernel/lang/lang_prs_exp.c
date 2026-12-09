@@ -1445,6 +1445,7 @@ static bool _try_parse_type_expr(compiler_ctx_t *cc, hash_class_t **out_type)
 
             char ns_name[CUR_STR_BUF_SIZE];
             memcpy(ns_name, cc->cur_str_buf, sizeof(cc->cur_str_buf));
+            cc->no_pmt++;
             lex(cc);
             if (cc->token == TOK_SCOPE)
             {
@@ -1463,6 +1464,7 @@ static bool _try_parse_type_expr(compiler_ctx_t *cc, hash_class_t **out_type)
                     }
                 }
             }
+            cc->no_pmt--;
             if (!t)
             {
                 cc->pos = save_pos;
@@ -1728,6 +1730,21 @@ static void _prs_primary_and_prefix(compiler_ctx_t *cc)
             /* Not found as bare name -- check for qualified name (ns::sym) */
             char ns_save[CUR_STR_BUF_SIZE];
             memcpy(ns_save, cc->cur_str_buf, sizeof(cc->cur_str_buf));
+            char *peek = cc->pos;
+            while (*peek == ' ' || *peek == '\t')
+            {
+                peek++;
+            }
+            if (!(peek[0] == ':' && peek[1] == ':'))
+            {
+                dbg_printf("UNDEF: '%s' ns='%s' using='%s' he_lex=%p line=%u\n",
+                           ns_save, cc->current_namespace, cc->using_namespace,
+                           cc->hash_entry, cc->line_num);
+                lang_error(cc, "undefined symbol '%s'", ns_save);
+                lex(cc);
+                ic_add(cc, IC_IMM_I64, 0, (0));
+                return;
+            }
             lex(cc);
             if (cc->token == TOK_SCOPE)
             {

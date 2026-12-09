@@ -597,7 +597,7 @@ static void _browse_use_in_command(const char *path, u8 is_dir, void *ctx)
 {
     fool_browser_action_state_t *state = (fool_browser_action_state_t *)ctx;
 
-    if (is_dir || !path || !path[0])
+    if (!path || !path[0])
     {
         return;
     }
@@ -859,7 +859,7 @@ static int _command_compose_modal(const char *path, char *out, uint32_t out_cap)
         ev = event_poll(&self->events);
         if (ev.type == EV_NONE)
         {
-            task_yield();
+            task_sleep();
             continue;
         }
 
@@ -921,6 +921,7 @@ static void wrap_browse(void)
     actions[2].action = _browse_use_in_command;
     actions[2].ctx = &action_state;
     actions[2].allow_files = 1;
+    actions[2].allow_dirs = 1;
 
     memset(&cfg, 0, sizeof(cfg));
     cfg.title = "Browse Files";
@@ -1106,7 +1107,7 @@ MOSL_EXPORT_SIG(frame_wait_until,   "(u64 deadline_us) -> U0");
 /* ---- MOSL exports for shell builtin wrappers ---- */
 MOSL_EXPORT_NAMED("help",     wrap_help,     "() -> U0");
 MOSL_EXPORT_NAMED("clear",    wrap_clear,    "() -> U0");
-MOSL_EXPORT_NAMED("echo",     wrap_echo,     "(str msg) -> U0");
+MOSL_EXPORT_NAMED("echo",     wrap_echo,     "(str msg = \"\") -> U0");
 MOSL_EXPORT_NAMED("time",     wrap_time,     "() -> U0");
 MOSL_EXPORT_NAMED("uptime",   wrap_uptime,   "() -> U0");
 MOSL_EXPORT_NAMED("beep",     wrap_beep,     "(i64 freq, i64 ms) -> U0");
@@ -1114,14 +1115,14 @@ MOSL_EXPORT_NAMED("mem",      wrap_mem,      "() -> U0");
 MOSL_EXPORT_NAMED("timers",   wrap_timers,   "() -> U0");
 MOSL_EXPORT_NAMED("tasks",    wrap_tasks,    "() -> U0");
 MOSL_EXPORT_NAMED("spawn",    wrap_spawn,    "(str name) -> U0");
-MOSL_EXPORT_NAMED("paradise", wrap_paradise, "(str name) -> U0");
-MOSL_EXPORT_NAMED("sym",      wrap_sym,      "(str name) -> U0");
-MOSL_EXPORT_NAMED("ls",       wrap_ls,       "(str path) -> U0");
+MOSL_EXPORT_NAMED("paradise", wrap_paradise, "(str name = \"\") -> U0");
+MOSL_EXPORT_NAMED("sym",      wrap_sym,      "(str name = \"\") -> U0");
+MOSL_EXPORT_NAMED("ls",       wrap_ls,       "(str path = \"\") -> U0");
 MOSL_EXPORT_NAMED("cat",      wrap_cat,      "(str file) -> U0");
 MOSL_EXPORT_NAMED("mkdir",    wrap_mkdir,    "(str name) -> U0");
 MOSL_EXPORT_NAMED("tag",      wrap_tag,      "(str file, str tag) -> U0");
 MOSL_EXPORT_NAMED("untag",    wrap_untag,    "(str file, str tag) -> U0");
-MOSL_EXPORT_NAMED("tags",     wrap_tags,     "(str file) -> U0");
+MOSL_EXPORT_NAMED("tags",     wrap_tags,     "(str file = \"\") -> U0");
 MOSL_EXPORT_NAMED("find",     wrap_find,     "(str tag) -> U0");
 MOSL_EXPORT_NAMED("write",    wrap_write,    "(str file, str text) -> U0");
 MOSL_EXPORT_NAMED("cd",       wrap_cd,       "(str path) -> U0");

@@ -603,6 +603,7 @@ struct compiler_ctx {
     u32             lock_cnt;
     bool            want_lvalue;
     bool            no_bare_call;      /* suppress bare call inside '&fn' */
+    u32             no_pmt;            /* suppress pmt_fn during lookahead peeks */
     hash_class_t   *last_expr_class;   /* type of last primary expr (for [] elem size) */
     i64             cur_deref_size;    /* elem size from last [] (for assign codegen) */
     array_dim_t     cur_arr_dim;       /* multi-dim array being indexed */

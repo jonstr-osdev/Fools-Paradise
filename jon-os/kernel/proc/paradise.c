@@ -627,6 +627,7 @@ static void _doc_refresh_assets_buf(doc_buffer_t *buf, bool raw_open)
 
     bool in_assets = false;
     bool has_para_anchor = false;
+    u8   anchor_kind = ED_DRAWER_NONE;
     bool in_raw_blob = false;
     u32 next_asset_id = 0;
     u32 cur_asset_id = 0;
@@ -651,6 +652,7 @@ static void _doc_refresh_assets_buf(doc_buffer_t *buf, bool raw_open)
         {
             in_assets = true;
             has_para_anchor = false;
+            anchor_kind = ED_DRAWER_NONE;
             in_raw_blob = false;
             cur_asset_id = 0;
             continue;
@@ -659,6 +661,7 @@ static void _doc_refresh_assets_buf(doc_buffer_t *buf, bool raw_open)
         {
             in_assets = false;
             has_para_anchor = false;
+            anchor_kind = ED_DRAWER_NONE;
             in_raw_blob = false;
             cur_asset_id = 0;
             continue;
@@ -670,6 +673,7 @@ static void _doc_refresh_assets_buf(doc_buffer_t *buf, bool raw_open)
         {
             cur_asset_id = ++next_asset_id;
             has_para_anchor = true;
+            anchor_kind = dkind;
             in_raw_blob = false;
             ln->drawer_kind = dkind;
             ln->drawer_rows = drows;
@@ -708,6 +712,61 @@ static void _doc_refresh_assets_buf(doc_buffer_t *buf, bool raw_open)
                         in_raw_blob = false;
                     }
                 }
+            }
+        }
+        else if (has_para_anchor)
+        {
+            bool is_body = _str_contains_lit(ln->text, ln->len, "__blob(")
+                        || _str_contains_lit(ln->text, ln->len, ");")
+                        || _str_contains_lit(ln->text, ln->len, "sprite_t")
+                        || _str_contains_lit(ln->text, ln->len, "mesh3d_t")
+                        || in_raw_blob;
+            if (!is_body)
+            {
+                u32 q = 0;
+                while (q < ln->len && (ln->text[q] == ' ' || ln->text[q] == '\t'))
+                {
+                    q++;
+                }
+                if (q < ln->len && ln->text[q] == '"')
+                {
+                    is_body = true;
+                }
+            }
+            if (is_body)
+            {
+                ln->asset_id = cur_asset_id;
+                if (!raw_open)
+                {
+                    ln->fold_hidden = 1;
+                }
+                if (_str_contains_lit(ln->text, ln->len, "__blob("))
+                {
+                    in_raw_blob = true;
+                }
+                if (_str_contains_lit(ln->text, ln->len, ");"))
+                {
+                    in_raw_blob = false;
+                    if (anchor_kind == ED_DRAWER_WAVEFORM)
+                    {
+                        has_para_anchor = false;
+                        anchor_kind = ED_DRAWER_NONE;
+                        cur_asset_id = 0;
+                    }
+                }
+                if (_str_contains_lit(ln->text, ln->len, "sprite_t")
+                    || _str_contains_lit(ln->text, ln->len, "mesh3d_t"))
+                {
+                    has_para_anchor = false;
+                    anchor_kind = ED_DRAWER_NONE;
+                    cur_asset_id = 0;
+                }
+            }
+            else
+            {
+                has_para_anchor = false;
+                anchor_kind = ED_DRAWER_NONE;
+                cur_asset_id = 0;
             }
         }
     }
@@ -1762,12 +1821,71 @@ static void doc_sel_delete(doc_buffer_t *buf)
 /*  Clipboard (T-006)                                                   */
 /* ==================================================================== */
 
+static void _doc_expand_sel_for_assets(doc_buffer_t *buf)
+{
+    if (!buf || !buf->sel_active || buf->line_count == 0)
+    {
+        return;
+    }
+    u32 sr, sc, er, ec;
+    doc_sel_get_range(buf, &sr, &sc, &er, &ec);
+
+    bool forward = (buf->sel_anchor_row < buf->cursor_row)
+                || (buf->sel_anchor_row == buf->cursor_row
+                    && buf->sel_anchor_col <= buf->cursor_col);
+
+    if (sr < buf->line_count && buf->lines[sr] && buf->lines[sr]->fold_hidden
+        && buf->lines[sr]->asset_id != 0)
+    {
+        u32 aid = buf->lines[sr]->asset_id;
+        while (sr > 0 && buf->lines[sr - 1] && buf->lines[sr - 1]->asset_id == aid)
+        {
+            sr--;
+        }
+        sc = 0;
+    }
+
+    if (er < buf->line_count && buf->lines[er] && buf->lines[er]->asset_id != 0)
+    {
+        u32 aid = buf->lines[er]->asset_id;
+        bool has_hidden_tail = (er + 1 < buf->line_count && buf->lines[er + 1]
+                                && buf->lines[er + 1]->fold_hidden
+                                && buf->lines[er + 1]->asset_id == aid);
+        if (has_hidden_tail)
+        {
+            while (er + 1 < buf->line_count && buf->lines[er + 1]
+                   && buf->lines[er + 1]->fold_hidden
+                   && buf->lines[er + 1]->asset_id == aid)
+            {
+                er++;
+            }
+            ec = buf->lines[er]->len;
+        }
+    }
+
+    if (forward)
+    {
+        buf->sel_anchor_row = sr;
+        buf->sel_anchor_col = sc;
+        buf->cursor_row = er;
+        buf->cursor_col = ec;
+    }
+    else
+    {
+        buf->cursor_row = sr;
+        buf->cursor_col = sc;
+        buf->sel_anchor_row = er;
+        buf->sel_anchor_col = ec;
+    }
+}
+
 static void _clipboard_copy(doc_buffer_t *buf)
 {
     if (!buf->sel_active)
     {
         return;
     }
+    _doc_expand_sel_for_assets(buf);
     u32 len = 0;
     char *text = doc_sel_to_text(buf, &len);
     if (!text || len == 0)
@@ -1785,10 +1903,22 @@ static void _clipboard_copy(doc_buffer_t *buf)
     }
     if (g_clipboard_buf)
     {
-        free(g_clipboard_buf);
+        heap_free(task_get_heap(task_get_root()), g_clipboard_buf);
+        g_clipboard_buf = (0);
     }
-    g_clipboard_buf = text;
-    g_clipboard_len = len;
+    char *shared = (char *)heap_alloc(task_get_heap(task_get_root()), len + 1);
+    if (shared)
+    {
+        memcpy(shared, text, len);
+        shared[len] = '\0';
+        g_clipboard_buf = shared;
+        g_clipboard_len = len;
+    }
+    else
+    {
+        g_clipboard_len = 0;
+    }
+    free(text);
 }
 
 static void _clipboard_cut(doc_buffer_t *buf)
@@ -2108,6 +2238,11 @@ static void _edit_paste(paradise_state_t *s, doc_buffer_t *buf)
     }
     if (g_clipboard_buf && g_clipboard_len > 0)
     {
+        if (buf->cursor_col > 0
+            && _str_contains_lit(g_clipboard_buf, g_clipboard_len, "// @para:"))
+        {
+            doc_split_line(buf);
+        }
         u32 paste_row = buf->cursor_row;
         if (!_undo_in_progress)
         {
@@ -3610,7 +3745,7 @@ static void _goto_line_dialog(paradise_state_t *s, doc_buffer_t *buf)
         event_t ev = event_poll(&self->events);
         if (ev.type == EV_NONE)
         {
-            task_yield();
+            task_sleep();
             continue;
         }
 
@@ -3838,7 +3973,7 @@ static void _symbol_info(paradise_state_t *s, doc_buffer_t *buf)
         event_t ev = event_poll(&self->events);
         if (ev.type == EV_NONE)
         {
-            task_yield();
+            task_sleep();
             continue;
         }
 
@@ -3986,7 +4121,7 @@ static void _help_keyboard_shortcuts(paradise_state_t *s)
         event_t ev = event_poll(&self->events);
         if (ev.type == EV_NONE)
         {
-            task_yield();
+            task_sleep();
             continue;
         }
         if (ev.type == EV_KEY_PRESS)
@@ -5697,6 +5832,27 @@ static void _drawer_box_bounds(paradise_state_t *state, canvas_t *cvs,
     *out_h = dr_h;
 }
 
+static u32 _para_mosl_env_u32(const char *name, u32 fallback, u32 min_v, u32 max_v)
+{
+    task_t *me = task_current();
+    hash_table_t *ht = (me && me->ht) ? me->ht : lang_get_root_ht();
+    hash_glbl_var_t *gv = ht ? (hash_glbl_var_t *)hash_find(name, ht, HTT_GLBL_VAR) : (0);
+    if (!gv || !gv->data_addr)
+    {
+        return fallback;
+    }
+    i64 raw = *(const i64 *)gv->data_addr;
+    if (raw < (i64)min_v)
+    {
+        return min_v;
+    }
+    if (raw > (i64)max_v)
+    {
+        return max_v;
+    }
+    return (u32)raw;
+}
+
 static void _drawer_render_sprite(paradise_state_t *state, doc_buffer_t *buf,
                                   u32 anchor_row, canvas_t *sub,
                                   i32 off_x, i32 off_y, i32 dr_w, i32 dr_h,
@@ -5704,24 +5860,26 @@ static void _drawer_render_sprite(paradise_state_t *state, doc_buffer_t *buf,
                                   i32 dr_x, i32 dr_y)
 {
     char name[64];
-    u32 sw = 16;
-    u32 sh = 16;
+    u32 max_w = _para_mosl_env_u32("PARA_MAX_SPRITE_W", 32, 4, 64);
+    u32 max_h = _para_mosl_env_u32("PARA_MAX_SPRITE_H", 32, 4, 64);
+    u32 sw = _para_mosl_env_u32("PARA_DEF_SPRITE_W", 16, 4, max_w);
+    u32 sh = _para_mosl_env_u32("PARA_DEF_SPRITE_H", 16, 4, max_h);
     name[0] = '\0';
     if (!_parse_para_anchor(buf->lines[anchor_row], "@para:sprite ",
                             name, sizeof(name), &sw, &sh))
     {
         return;
     }
-    if (sw == 0 || sw > 32)
+    if (sw == 0 || sw > max_w)
     {
-        sw = 16;
+        sw = _para_mosl_env_u32("PARA_DEF_SPRITE_W", 16, 4, max_w);
     }
-    if (sh == 0 || sh > 32)
+    if (sh == 0 || sh > max_h)
     {
-        sh = 16;
+        sh = _para_mosl_env_u32("PARA_DEF_SPRITE_H", 16, 4, max_h);
     }
 
-    static u32 px_buf[32 * 32];
+    static u32 px_buf[64 * 64];
     memset(px_buf, 0, sw * sh * sizeof(u32));
     _blob_read_bytes(buf, anchor_row, 0, (u8 *)px_buf, sw * sh * 4u);
 
@@ -5733,6 +5891,10 @@ static void _drawer_render_sprite(paradise_state_t *state, doc_buffer_t *buf,
     _dr_text(sub, off_x, off_y, 6, 2, hdr, 0xFF88CCFF, 0xFF202838);
 
     i32 btn_x = dr_w - (i32)(4 * FONT_CELL_W) - 4;
+    i32 edit_x = btn_x - (i32)(7 * FONT_CELL_W) - 4;
+    _dr_fill_rect(sub, off_x, off_y, edit_x, 2, (i32)(6 * FONT_CELL_W) + 2,
+                  (i32)FONT_CELL_H, 0xFF3A4458);
+    _dr_text(sub, off_x, off_y, edit_x + 2, 2, "[Edit]", 0xFF88DDFF, 0xFF3A4458);
     _dr_fill_rect(sub, off_x, off_y, btn_x, 2, (i32)(3 * FONT_CELL_W) + 2,
                   (i32)FONT_CELL_H, 0xFF3A4458);
     _dr_text(sub, off_x, off_y, btn_x + 2, 2, "[-]", 0xFFFFCC66, 0xFF3A4458);
@@ -5838,6 +6000,10 @@ static void _drawer_render_mesh3d(paradise_state_t *state, doc_buffer_t *buf,
     _dr_text(sub, off_x, off_y, 6, 2, hdr, 0xFF66DD99, 0xFF202838);
 
     i32 btn_x = dr_w - (i32)(4 * FONT_CELL_W) - 4;
+    i32 edit_x = btn_x - (i32)(7 * FONT_CELL_W) - 4;
+    _dr_fill_rect(sub, off_x, off_y, edit_x, 2, (i32)(6 * FONT_CELL_W) + 2,
+                  (i32)FONT_CELL_H, 0xFF3A4458);
+    _dr_text(sub, off_x, off_y, edit_x + 2, 2, "[Edit]", 0xFF88DDFF, 0xFF3A4458);
     _dr_fill_rect(sub, off_x, off_y, btn_x, 2, (i32)(3 * FONT_CELL_W) + 2,
                   (i32)FONT_CELL_H, 0xFF3A4458);
     _dr_text(sub, off_x, off_y, btn_x + 2, 2, "[-]", 0xFFFFCC66, 0xFF3A4458);
@@ -5941,6 +6107,10 @@ static void _drawer_render_waveform(doc_buffer_t *buf, u32 anchor_row, canvas_t 
     _dr_text(sub, off_x, off_y, 6, 2, hdr, 0xFFE5C07B, 0xFF202838);
 
     i32 btn_x = dr_w - (i32)(4 * FONT_CELL_W) - 4;
+    i32 edit_x = btn_x - (i32)(7 * FONT_CELL_W) - 4;
+    _dr_fill_rect(sub, off_x, off_y, edit_x, 2, (i32)(6 * FONT_CELL_W) + 2,
+                  (i32)FONT_CELL_H, 0xFF3A4458);
+    _dr_text(sub, off_x, off_y, edit_x + 2, 2, "[Edit]", 0xFF88DDFF, 0xFF3A4458);
     _dr_fill_rect(sub, off_x, off_y, btn_x, 2, (i32)(3 * FONT_CELL_W) + 2,
                   (i32)FONT_CELL_H, 0xFF3A4458);
     _dr_text(sub, off_x, off_y, btn_x + 2, 2, "[-]", 0xFFFFCC66, 0xFF3A4458);
@@ -6050,20 +6220,22 @@ static bool _drawer_handle_sprite_at(paradise_state_t *state, doc_buffer_t *buf,
                                      i32 dr_h, u8 btn, u8 mods, bool is_drag)
 {
     char name[64];
-    u32 sw = 16;
-    u32 sh = 16;
+    u32 max_w = _para_mosl_env_u32("PARA_MAX_SPRITE_W", 32, 4, 64);
+    u32 max_h = _para_mosl_env_u32("PARA_MAX_SPRITE_H", 32, 4, 64);
+    u32 sw = _para_mosl_env_u32("PARA_DEF_SPRITE_W", 16, 4, max_w);
+    u32 sh = _para_mosl_env_u32("PARA_DEF_SPRITE_H", 16, 4, max_h);
     if (!_parse_para_anchor(buf->lines[doc_row], "@para:sprite ",
                             name, sizeof(name), &sw, &sh))
     {
         return false;
     }
-    if (sw == 0 || sw > 32)
+    if (sw == 0 || sw > max_w)
     {
-        sw = 16;
+        sw = _para_mosl_env_u32("PARA_DEF_SPRITE_W", 16, 4, max_w);
     }
-    if (sh == 0 || sh > 32)
+    if (sh == 0 || sh > max_h)
     {
-        sh = 16;
+        sh = _para_mosl_env_u32("PARA_DEF_SPRITE_H", 16, 4, max_h);
     }
 
     i32 hdr_h = (i32)FONT_CELL_H + 4;
@@ -6089,7 +6261,7 @@ static bool _drawer_handle_sprite_at(paradise_state_t *state, doc_buffer_t *buf,
         u32 off = (py * sw + px) * 4u;
         if (btn == 1 || (mods & MOD_ALT))
         {
-            static u32 tmp_px[32 * 32];
+            static u32 tmp_px[64 * 64];
             memset(tmp_px, 0, sw * sh * sizeof(u32));
             _blob_read_bytes(buf, doc_row, 0, (u8 *)tmp_px, sw * sh * 4u);
             state->drawer_sel_color = tmp_px[py * sw + px];
@@ -6133,6 +6305,865 @@ static bool _drawer_handle_sprite_at(paradise_state_t *state, doc_buffer_t *buf,
     return false;
 }
 
+static i32 _parse_i32_str(const char *s, i32 fallback)
+{
+    if (!s)
+    {
+        return fallback;
+    }
+    while (*s == ' ' || *s == '\t')
+    {
+        s++;
+    }
+    if (!*s)
+    {
+        return fallback;
+    }
+    bool neg = false;
+    if (*s == '-')
+    {
+        neg = true;
+        s++;
+    }
+    else if (*s == '+')
+    {
+        s++;
+    }
+    if (*s < '0' || *s > '9')
+    {
+        return fallback;
+    }
+    i64 v = 0;
+    while (*s >= '0' && *s <= '9')
+    {
+        v = v * 10 + (*s - '0');
+        s++;
+    }
+    return neg ? (i32)(-v) : (i32)v;
+}
+
+static u32 _parse_hex_u32_str(const char *s, u32 fallback)
+{
+    if (!s)
+    {
+        return fallback;
+    }
+    while (*s == ' ' || *s == '\t')
+    {
+        s++;
+    }
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X'))
+    {
+        s += 2;
+    }
+    else if (s[0] == '#')
+    {
+        s++;
+    }
+    if (_hex_nibble(*s) < 0)
+    {
+        return fallback;
+    }
+    u32 v = 0;
+    while (*s)
+    {
+        i32 n = _hex_nibble(*s);
+        if (n < 0)
+        {
+            break;
+        }
+        v = (v << 4) | (u32)n;
+        s++;
+    }
+    return v;
+}
+
+static bool _doc_delete_line_at(paradise_state_t *state, doc_buffer_t *buf, u32 row)
+{
+    if (!buf || row >= buf->line_count || buf->line_count <= 1)
+    {
+        return false;
+    }
+    ed_line_destroy(buf->lines[row]);
+    for (u32 i = row; i + 1 < buf->line_count; i++)
+    {
+        buf->lines[i] = buf->lines[i + 1];
+    }
+    buf->line_count--;
+    if (buf->cursor_row > row)
+    {
+        buf->cursor_row--;
+    }
+    else if (buf->cursor_row >= buf->line_count)
+    {
+        buf->cursor_row = buf->line_count - 1;
+    }
+    if (state && state->debug_session)
+    {
+        _bp_adjust_lines_span(state, row, 1);
+    }
+    buf->modified = 1;
+    return true;
+}
+
+static u32 _asset_find_end_row(const doc_buffer_t *buf, u32 anchor_row)
+{
+    if (!buf || anchor_row >= buf->line_count)
+    {
+        return anchor_row;
+    }
+    u32 aid = buf->lines[anchor_row] ? buf->lines[anchor_row]->asset_id : 0;
+    u32 end_row = anchor_row;
+    for (u32 r = anchor_row + 1; r < buf->line_count; r++)
+    {
+        ed_line_t *ln = buf->lines[r];
+        if (!ln)
+        {
+            break;
+        }
+        if (_str_contains_lit(ln->text, ln->len, "PARADISE_ASSETS_END")
+            || _detect_para_tag(ln, (0)) != ED_DRAWER_NONE)
+        {
+            break;
+        }
+        if (aid != 0 && ln->asset_id != aid)
+        {
+            break;
+        }
+        end_row = r;
+    }
+    return end_row;
+}
+
+static bool _drawer_handle_wave_at(paradise_state_t *state, doc_buffer_t *buf,
+                                   u32 doc_row, i32 local_x, i32 local_y,
+                                   i32 dr_w, i32 dr_h)
+{
+    char name[64];
+    u32 nsamples = 64;
+    if (!_parse_para_anchor(buf->lines[doc_row], "@para:wave ",
+                            name, sizeof(name), &nsamples, (0)))
+    {
+        return false;
+    }
+    if (nsamples == 0 || nsamples > 256)
+    {
+        nsamples = 64;
+    }
+    i32 hdr_h = (i32)FONT_CELL_H + 4;
+    i32 plot_x = 10;
+    i32 plot_y = hdr_h + 6;
+    i32 plot_w = dr_w - 20;
+    i32 plot_h = dr_h - plot_y - 8;
+    if (plot_w <= 8 || plot_h <= 8)
+    {
+        return false;
+    }
+    if (local_x < plot_x || local_x >= plot_x + plot_w
+        || local_y < plot_y || local_y >= plot_y + plot_h)
+    {
+        return false;
+    }
+    i32 mid_y = plot_y + plot_h / 2;
+    i32 half_h = plot_h / 2 - 2;
+    if (half_h < 2)
+    {
+        half_h = 2;
+    }
+    u32 idx = (u32)(((local_x - plot_x) * (i32)nsamples) / plot_w);
+    if (idx >= nsamples)
+    {
+        idx = nsamples - 1;
+    }
+    i32 amp = ((mid_y - local_y) * 32767) / half_h;
+    if (amp > 32767)
+    {
+        amp = 32767;
+    }
+    if (amp < -32768)
+    {
+        amp = -32768;
+    }
+    i16 s_val = (i16)amp;
+    if (_blob_write_bytes(buf, doc_row, 0, idx * 2u, (const u8 *)&s_val, 2u))
+    {
+        u8 was_mod = buf->modified;
+        buf->modified = 1;
+        if (!was_mod)
+        {
+            _update_title(state, buf);
+        }
+        snprintf(state->status_msg, sizeof(state->status_msg),
+                 "Wave %s[%u] = %d", name, idx, (int)s_val);
+    }
+    return true;
+}
+
+static bool _doc_insert_line_at(paradise_state_t *state, doc_buffer_t *buf,
+                                u32 row, const char *text);
+static bool _insert_blob_lines(paradise_state_t *state, doc_buffer_t *buf,
+                               u32 *io_row, const u8 *data, u32 byte_len);
+
+static void _sprite_edit_modal(paradise_state_t *state, doc_buffer_t *buf, u32 anchor_row)
+{
+    if (!state || !buf || anchor_row >= buf->line_count)
+    {
+        return;
+    }
+    char name[64];
+    u32 max_w = _para_mosl_env_u32("PARA_MAX_SPRITE_W", 32, 4, 64);
+    u32 max_h = _para_mosl_env_u32("PARA_MAX_SPRITE_H", 32, 4, 64);
+    u32 sw = 16;
+    u32 sh = 16;
+    if (!_parse_para_anchor(buf->lines[anchor_row], "@para:sprite ",
+                            name, sizeof(name), &sw, &sh))
+    {
+        return;
+    }
+    if (sw == 0 || sw > max_w) { sw = 16; }
+    if (sh == 0 || sh > max_h) { sh = 16; }
+
+    uint16_t margin = UI_PAD * 2;
+    uint16_t gap = UI_PAD;
+    uint16_t inner_w = 34 * UI_GLYPH_W;
+    uint16_t btn_h = (uint16_t)(UI_GLYPH_H + 2 * UI_PAD + 2);
+    uint16_t modal_w = inner_w + 2 * margin;
+    uint16_t client_h = (uint16_t)(margin + UI_GLYPH_H + gap + btn_h + gap
+                                   + UI_GLYPH_H + gap + btn_h + gap + btn_h + margin);
+    uint16_t modal_h = (uint16_t)(client_h + TITLE_BAR_H);
+
+    window_t *modal = win_create_modal(modal_w, modal_h, "Edit Sprite Attributes");
+    if (!modal || !modal->canvas)
+    {
+        if (modal) { win_modal_result(modal, 0); }
+        return;
+    }
+
+    goto_line_ctx_t ctx = {false, false};
+    ui_panel_t panel;
+    ui_widget_t lbl_w, in_w, lbl_h, in_h, btn_ok, btn_cancel;
+    ui_panel_init(&panel, modal->canvas, 0xFF2D2D2D);
+
+    char tmp[16];
+    int16_t cy = (int16_t)margin;
+    char w_prompt[48];
+    snprintf(w_prompt, sizeof(w_prompt), "Width (4..%u):", max_w);
+    ui_label_init(&lbl_w, (int16_t)margin, cy, w_prompt, 0xFFCCCCCC);
+    ui_panel_add(&panel, &lbl_w);
+    cy += (int16_t)(UI_GLYPH_H + gap);
+    ui_textinput_init(&in_w, (int16_t)margin, cy, inner_w, 8);
+    snprintf(tmp, sizeof(tmp), "%u", sw);
+    ui_textinput_set_text(&in_w, tmp);
+    ui_panel_add(&panel, &in_w);
+    cy += (int16_t)(btn_h + gap);
+
+    char h_prompt[48];
+    snprintf(h_prompt, sizeof(h_prompt), "Height (4..%u):", max_h);
+    ui_label_init(&lbl_h, (int16_t)margin, cy, h_prompt, 0xFFCCCCCC);
+    ui_panel_add(&panel, &lbl_h);
+    cy += (int16_t)(UI_GLYPH_H + gap);
+    ui_textinput_init(&in_h, (int16_t)margin, cy, inner_w, 8);
+    snprintf(tmp, sizeof(tmp), "%u", sh);
+    ui_textinput_set_text(&in_h, tmp);
+    ui_panel_add(&panel, &in_h);
+
+    int16_t btn_y = (int16_t)(client_h - margin) - (int16_t)btn_h;
+    uint16_t bw = (uint16_t)(8 * UI_GLYPH_W);
+    ui_button_init(&btn_cancel, (int16_t)(modal_w - margin) - (int16_t)bw, btn_y,
+                   bw, btn_h, "Cancel", _gl_cancel_click, &ctx);
+    ui_button_init(&btn_ok, btn_cancel.x - (int16_t)gap - (int16_t)bw, btn_y,
+                   bw, btn_h, "Apply", _gl_ok_click, &ctx);
+    ui_panel_add(&panel, &btn_ok);
+    ui_panel_add(&panel, &btn_cancel);
+    ui_panel_draw(&panel);
+
+    task_t *self = task_current();
+    while (!ctx.ok && !ctx.cancel && !modal->modal_done)
+    {
+        event_t ev = event_poll(&self->events);
+        if (ev.type == EV_NONE) { task_sleep(); continue; }
+        if (ev.type == EV_KEY_PRESS && ev.key.scancode == SC_ESCAPE) { ctx.cancel = true; continue; }
+        if (ev.type == EV_KEY_PRESS && ev.key.scancode == SC_ENTER) { ctx.ok = true; continue; }
+        ui_panel_handle_event(&panel, &ev);
+        ui_panel_draw(&panel);
+    }
+
+    i32 nw_i = _parse_i32_str(ui_textinput_get_text(&in_w), (i32)sw);
+    i32 nh_i = _parse_i32_str(ui_textinput_get_text(&in_h), (i32)sh);
+    win_modal_result(modal, ctx.ok ? 1 : 0);
+    if (!ctx.ok)
+    {
+        return;
+    }
+    if (nw_i < 4) { nw_i = 4; }
+    if (nw_i > (i32)max_w) { nw_i = (i32)max_w; }
+    if (nh_i < 4) { nh_i = 4; }
+    if (nh_i > (i32)max_h) { nh_i = (i32)max_h; }
+    u32 nw = (u32)nw_i;
+    u32 nh = (u32)nh_i;
+    if (nw == sw && nh == sh)
+    {
+        return;
+    }
+
+    static u32 old_px[64 * 64];
+    static u32 new_px[64 * 64];
+    memset(old_px, 0, sizeof(old_px));
+    memset(new_px, 0, sizeof(new_px));
+    _blob_read_bytes(buf, anchor_row, 0, (u8 *)old_px, sw * sh * 4u);
+    u32 copy_w = (nw < sw) ? nw : sw;
+    u32 copy_h = (nh < sh) ? nh : sh;
+    for (u32 y = 0; y < copy_h; y++)
+    {
+        for (u32 x = 0; x < copy_w; x++)
+        {
+            new_px[y * nw + x] = old_px[y * sw + x];
+        }
+    }
+
+    u32 end_row = _asset_find_end_row(buf, anchor_row);
+    for (u32 r = end_row; r > anchor_row; r--)
+    {
+        _doc_delete_line_at(state, buf, r);
+    }
+    _doc_delete_line_at(state, buf, anchor_row);
+
+    u32 ins = anchor_row;
+    char line[160];
+    snprintf(line, sizeof(line), "// @para:sprite %s %u %u", name, nw, nh);
+    _doc_insert_line_at(state, buf, ins++, line);
+    snprintf(line, sizeof(line), "u32 *%s_px = (u32 *)__blob(", name);
+    _doc_insert_line_at(state, buf, ins++, line);
+    _insert_blob_lines(state, buf, &ins, (const u8 *)new_px, nw * nh * 4u);
+    _doc_insert_line_at(state, buf, ins++, ");");
+    snprintf(line, sizeof(line), "gfx::sprite_t %s = { %u, %u, 0, %s_px };",
+             name, nw, nh, name);
+    _doc_insert_line_at(state, buf, ins++, line);
+    _doc_refresh_assets_buf(buf, state->asset_region_raw_open);
+    _update_title(state, buf);
+}
+
+static void _wave_edit_modal(paradise_state_t *state, doc_buffer_t *buf, u32 anchor_row)
+{
+    if (!state || !buf || anchor_row >= buf->line_count)
+    {
+        return;
+    }
+    char name[64];
+    u32 nsamples = 64;
+    if (!_parse_para_anchor(buf->lines[anchor_row], "@para:wave ",
+                            name, sizeof(name), &nsamples, (0)))
+    {
+        return;
+    }
+    if (nsamples == 0 || nsamples > 256)
+    {
+        nsamples = 64;
+    }
+
+    static const char *shapes[5] = {
+        "Sine", "Square", "Triangle", "Sawtooth", "Noise"
+    };
+
+    uint16_t margin = UI_PAD * 2;
+    uint16_t gap = UI_PAD;
+    uint16_t inner_w = 36 * UI_GLYPH_W;
+    uint16_t list_h = 5 * UI_ROW_H + 2 * UI_BORDER_WIDTH;
+    uint16_t btn_h = (uint16_t)(UI_GLYPH_H + 2 * UI_PAD + 2);
+    uint16_t modal_w = inner_w + 2 * margin;
+    uint16_t client_h = (uint16_t)(margin + UI_GLYPH_H + gap + list_h + gap
+                                   + 4 * (UI_GLYPH_H + gap + btn_h + gap) + btn_h + margin);
+    uint16_t modal_h = (uint16_t)(client_h + TITLE_BAR_H);
+
+    window_t *modal = win_create_modal(modal_w, modal_h, "Edit Waveform Attributes");
+    if (!modal || !modal->canvas)
+    {
+        if (modal) { win_modal_result(modal, 0); }
+        return;
+    }
+
+    goto_line_ctx_t ctx = {false, false};
+    ui_panel_t panel;
+    ui_widget_t lbl_sh, lb_sh, lbl_n, in_n, lbl_cyc, in_cyc, lbl_amp, in_amp, lbl_duty, in_duty;
+    ui_widget_t btn_ok, btn_cancel;
+    ui_panel_init(&panel, modal->canvas, 0xFF2D2D2D);
+
+    int16_t cy = (int16_t)margin;
+    ui_label_init(&lbl_sh, (int16_t)margin, cy, "Shape:", 0xFFCCCCCC);
+    ui_panel_add(&panel, &lbl_sh);
+    cy += (int16_t)(UI_GLYPH_H + gap);
+
+    ui_listbox_init(&lb_sh, (int16_t)margin, cy, inner_w, list_h);
+    ui_listbox_set_items(&lb_sh, shapes, 5);
+    ui_panel_add(&panel, &lb_sh);
+    cy += (int16_t)(list_h + gap);
+
+    char tmp[24];
+    ui_label_init(&lbl_n, (int16_t)margin, cy, "Samples (16..256):", 0xFFCCCCCC);
+    ui_panel_add(&panel, &lbl_n);
+    cy += (int16_t)(UI_GLYPH_H + gap);
+    ui_textinput_init(&in_n, (int16_t)margin, cy, inner_w, 8);
+    snprintf(tmp, sizeof(tmp), "%u", nsamples);
+    ui_textinput_set_text(&in_n, tmp);
+    ui_panel_add(&panel, &in_n);
+    cy += (int16_t)(btn_h + gap);
+
+    ui_label_init(&lbl_cyc, (int16_t)margin, cy, "Cycles (1..16):", 0xFFCCCCCC);
+    ui_panel_add(&panel, &lbl_cyc);
+    cy += (int16_t)(UI_GLYPH_H + gap);
+    ui_textinput_init(&in_cyc, (int16_t)margin, cy, inner_w, 8);
+    ui_textinput_set_text(&in_cyc, "1");
+    ui_panel_add(&panel, &in_cyc);
+    cy += (int16_t)(btn_h + gap);
+
+    ui_label_init(&lbl_amp, (int16_t)margin, cy, "Amplitude (0..32767):", 0xFFCCCCCC);
+    ui_panel_add(&panel, &lbl_amp);
+    cy += (int16_t)(UI_GLYPH_H + gap);
+    ui_textinput_init(&in_amp, (int16_t)margin, cy, inner_w, 8);
+    ui_textinput_set_text(&in_amp, "28000");
+    ui_panel_add(&panel, &in_amp);
+    cy += (int16_t)(btn_h + gap);
+
+    ui_label_init(&lbl_duty, (int16_t)margin, cy, "Square Duty % (1..99):", 0xFFCCCCCC);
+    ui_panel_add(&panel, &lbl_duty);
+    cy += (int16_t)(UI_GLYPH_H + gap);
+    ui_textinput_init(&in_duty, (int16_t)margin, cy, inner_w, 8);
+    ui_textinput_set_text(&in_duty, "50");
+    ui_panel_add(&panel, &in_duty);
+
+    int16_t btn_y = (int16_t)(client_h - margin) - (int16_t)btn_h;
+    uint16_t bw = (uint16_t)(8 * UI_GLYPH_W);
+    ui_button_init(&btn_cancel, (int16_t)(modal_w - margin) - (int16_t)bw, btn_y,
+                   bw, btn_h, "Cancel", _gl_cancel_click, &ctx);
+    ui_button_init(&btn_ok, btn_cancel.x - (int16_t)gap - (int16_t)bw, btn_y,
+                   bw, btn_h, "Apply", _gl_ok_click, &ctx);
+    ui_panel_add(&panel, &btn_ok);
+    ui_panel_add(&panel, &btn_cancel);
+    ui_panel_draw(&panel);
+
+    task_t *self = task_current();
+    while (!ctx.ok && !ctx.cancel && !modal->modal_done)
+    {
+        event_t ev = event_poll(&self->events);
+        if (ev.type == EV_NONE) { task_sleep(); continue; }
+        if (ev.type == EV_KEY_PRESS && ev.key.scancode == SC_ESCAPE) { ctx.cancel = true; continue; }
+        if (ev.type == EV_KEY_PRESS && ev.key.scancode == SC_ENTER) { ctx.ok = true; continue; }
+        ui_panel_handle_event(&panel, &ev);
+        ui_panel_draw(&panel);
+    }
+
+    i16 shape = ui_listbox_get_selected(&lb_sh);
+    i32 n_i = _parse_i32_str(ui_textinput_get_text(&in_n), (i32)nsamples);
+    i32 cyc_i = _parse_i32_str(ui_textinput_get_text(&in_cyc), 1);
+    i32 amp_i = _parse_i32_str(ui_textinput_get_text(&in_amp), 28000);
+    i32 duty_i = _parse_i32_str(ui_textinput_get_text(&in_duty), 50);
+    win_modal_result(modal, ctx.ok ? 1 : 0);
+    if (!ctx.ok)
+    {
+        return;
+    }
+
+    if (n_i < 16) { n_i = 16; }
+    if (n_i > 256) { n_i = 256; }
+    if (cyc_i < 1) { cyc_i = 1; }
+    if (cyc_i > 16) { cyc_i = 16; }
+    if (amp_i < 0) { amp_i = 0; }
+    if (amp_i > 32767) { amp_i = 32767; }
+    if (duty_i < 1) { duty_i = 1; }
+    if (duty_i > 99) { duty_i = 99; }
+
+    u32 new_n = (u32)n_i;
+    static i16 samp[256];
+    u32 rng = 0x12345678u;
+    for (u32 i = 0; i < new_n; i++)
+    {
+        u32 phase_permil = ((i * (u32)cyc_i * 1000u) / new_n) % 1000u;
+        i32 val = 0;
+        if (shape == 0)
+        {
+            i32 deg = (i32)((phase_permil * 360u) / 1000u);
+            val = (_sin_q8(deg) * amp_i) / 256;
+        }
+        else if (shape == 1)
+        {
+            val = (phase_permil < (u32)(duty_i * 10)) ? amp_i : -amp_i;
+        }
+        else if (shape == 2)
+        {
+            if (phase_permil < 250u) { val = (i32)((phase_permil * (u32)amp_i) / 250u); }
+            else if (phase_permil < 750u) { val = amp_i - (i32)(((phase_permil - 250u) * 2u * (u32)amp_i) / 500u); }
+            else { val = -amp_i + (i32)(((phase_permil - 750u) * (u32)amp_i) / 250u); }
+        }
+        else if (shape == 3)
+        {
+            val = -amp_i + (i32)((phase_permil * 2u * (u32)amp_i) / 1000u);
+        }
+        else
+        {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            i32 s = (i32)(rng & 0xFFFFu) - 32768;
+            val = (s * amp_i) / 32768;
+        }
+        samp[i] = (i16)val;
+    }
+
+    u32 end_row = _asset_find_end_row(buf, anchor_row);
+    for (u32 r = end_row; r > anchor_row; r--)
+    {
+        _doc_delete_line_at(state, buf, r);
+    }
+    _doc_delete_line_at(state, buf, anchor_row);
+
+    u32 ins = anchor_row;
+    char line[160];
+    snprintf(line, sizeof(line), "// @para:wave %s %u", name, new_n);
+    _doc_insert_line_at(state, buf, ins++, line);
+    snprintf(line, sizeof(line), "i16 *%s_s = (i16 *)__blob(", name);
+    _doc_insert_line_at(state, buf, ins++, line);
+    _insert_blob_lines(state, buf, &ins, (const u8 *)samp, new_n * 2u);
+    _doc_insert_line_at(state, buf, ins++, ");");
+    _doc_refresh_assets_buf(buf, state->asset_region_raw_open);
+    _update_title(state, buf);
+}
+
+static void _mesh_edit_modal(paradise_state_t *state, doc_buffer_t *buf, u32 anchor_row)
+{
+    if (!state || !buf || anchor_row >= buf->line_count)
+    {
+        return;
+    }
+    char name[64];
+    u32 nv = 0;
+    u32 nt = 0;
+    if (!_parse_para_anchor(buf->lines[anchor_row], "@para:mesh3d ",
+                            name, sizeof(name), &nv, &nt))
+    {
+        return;
+    }
+    if (nv == 0 || nv > 64) { nv = 8; }
+    if (nt == 0 || nt > 64) { nt = 12; }
+
+    static para_mesh_vert_t verts[64];
+    static para_mesh_tri_t tris[64];
+    memset(verts, 0, sizeof(verts));
+    memset(tris, 0, sizeof(tris));
+    _blob_read_bytes(buf, anchor_row, 0, (u8 *)verts, nv * (u32)sizeof(para_mesh_vert_t));
+    _blob_read_bytes(buf, anchor_row, 1, (u8 *)tris, nt * (u32)sizeof(para_mesh_tri_t));
+
+    static char v_labels[64][36];
+    static const char *v_ptrs[64];
+    static char t_labels[64][40];
+    static const char *t_ptrs[64];
+
+    uint16_t margin = UI_PAD * 2;
+    uint16_t gap = UI_PAD;
+    uint16_t col_w = 24 * UI_GLYPH_W;
+    uint16_t modal_w = col_w * 2 + gap * 2 + margin * 2;
+    uint16_t list_h = 6 * UI_ROW_H + 2 * UI_BORDER_WIDTH;
+    uint16_t btn_h = (uint16_t)(UI_GLYPH_H + 2 * UI_PAD + 2);
+    uint16_t client_h = (uint16_t)(margin + UI_GLYPH_H + gap + list_h + gap
+                                   + 4 * (UI_GLYPH_H + gap + btn_h + gap)
+                                   + btn_h + gap + btn_h + margin);
+    uint16_t modal_h = (uint16_t)(client_h + TITLE_BAR_H);
+
+    window_t *modal = win_create_modal(modal_w, modal_h, "Edit 3D Mesh");
+    if (!modal || !modal->canvas)
+    {
+        if (modal) { win_modal_result(modal, 0); }
+        return;
+    }
+
+    goto_line_ctx_t ctx = {false, false};
+    ui_panel_t panel;
+    ui_widget_t lbl_v, lb_v, lbl_vx, in_vx, lbl_vy, in_vy, lbl_vz, in_vz;
+    ui_widget_t lbl_t, lb_t, lbl_ti0, in_ti0, lbl_ti1, in_ti1, lbl_ti2, in_ti2, lbl_tc, in_tc;
+    ui_widget_t btn_v_upd, btn_v_add, btn_v_del, btn_t_upd, btn_t_add, btn_t_del;
+    ui_widget_t btn_ok, btn_cancel;
+    ui_panel_init(&panel, modal->canvas, 0xFF2D2D2D);
+
+    int16_t lx = (int16_t)margin;
+    int16_t rx = (int16_t)(margin + col_w + gap * 2);
+    int16_t cy = (int16_t)margin;
+
+    ui_label_init(&lbl_v, lx, cy, "Vertices:", 0xFFCCCCCC);
+    ui_label_init(&lbl_t, rx, cy, "Triangles:", 0xFFCCCCCC);
+    ui_panel_add(&panel, &lbl_v);
+    ui_panel_add(&panel, &lbl_t);
+    cy += (int16_t)(UI_GLYPH_H + gap);
+
+    ui_listbox_init(&lb_v, lx, cy, col_w, list_h);
+    ui_listbox_init(&lb_t, rx, cy, col_w, list_h);
+    ui_panel_add(&panel, &lb_v);
+    ui_panel_add(&panel, &lb_t);
+    cy += (int16_t)(list_h + gap);
+
+    int16_t vy = cy;
+    ui_label_init(&lbl_vx, lx, vy, "X:", 0xFFCCCCCC);
+    ui_panel_add(&panel, &lbl_vx);
+    vy += (int16_t)(UI_GLYPH_H + gap);
+    ui_textinput_init(&in_vx, lx, vy, col_w, 12);
+    ui_panel_add(&panel, &in_vx);
+    vy += (int16_t)(btn_h + gap);
+
+    ui_label_init(&lbl_vy, lx, vy, "Y:", 0xFFCCCCCC);
+    ui_panel_add(&panel, &lbl_vy);
+    vy += (int16_t)(UI_GLYPH_H + gap);
+    ui_textinput_init(&in_vy, lx, vy, col_w, 12);
+    ui_panel_add(&panel, &in_vy);
+    vy += (int16_t)(btn_h + gap);
+
+    ui_label_init(&lbl_vz, lx, vy, "Z:", 0xFFCCCCCC);
+    ui_panel_add(&panel, &lbl_vz);
+    vy += (int16_t)(UI_GLYPH_H + gap);
+    ui_textinput_init(&in_vz, lx, vy, col_w, 12);
+    ui_panel_add(&panel, &in_vz);
+    vy += (int16_t)(btn_h + gap);
+
+    int16_t ty = cy;
+    ui_label_init(&lbl_ti0, rx, ty, "i0:", 0xFFCCCCCC);
+    ui_panel_add(&panel, &lbl_ti0);
+    ty += (int16_t)(UI_GLYPH_H + gap);
+    ui_textinput_init(&in_ti0, rx, ty, col_w, 8);
+    ui_panel_add(&panel, &in_ti0);
+    ty += (int16_t)(btn_h + gap);
+
+    ui_label_init(&lbl_ti1, rx, ty, "i1:", 0xFFCCCCCC);
+    ui_panel_add(&panel, &lbl_ti1);
+    ty += (int16_t)(UI_GLYPH_H + gap);
+    ui_textinput_init(&in_ti1, rx, ty, col_w, 8);
+    ui_panel_add(&panel, &in_ti1);
+    ty += (int16_t)(btn_h + gap);
+
+    ui_label_init(&lbl_ti2, rx, ty, "i2:", 0xFFCCCCCC);
+    ui_panel_add(&panel, &lbl_ti2);
+    ty += (int16_t)(UI_GLYPH_H + gap);
+    ui_textinput_init(&in_ti2, rx, ty, col_w, 8);
+    ui_panel_add(&panel, &in_ti2);
+    ty += (int16_t)(btn_h + gap);
+
+    ui_label_init(&lbl_tc, rx, ty, "Color (hex ARGB):", 0xFFCCCCCC);
+    ui_panel_add(&panel, &lbl_tc);
+    ty += (int16_t)(UI_GLYPH_H + gap);
+    ui_textinput_init(&in_tc, rx, ty, col_w, 12);
+    ui_panel_add(&panel, &in_tc);
+
+    int16_t act_y = (int16_t)(client_h - margin - 2 * btn_h - gap);
+    uint16_t sbw = (uint16_t)((col_w - 2 * gap) / 3);
+    goto_line_ctx_t act_vu = {false, false}, act_va = {false, false}, act_vd = {false, false};
+    goto_line_ctx_t act_tu = {false, false}, act_ta = {false, false}, act_td = {false, false};
+    ui_button_init(&btn_v_upd, lx, act_y, sbw, btn_h, "SetV", _gl_ok_click, &act_vu);
+    ui_button_init(&btn_v_add, lx + (int16_t)(sbw + gap), act_y, sbw, btn_h, "AddV", _gl_ok_click, &act_va);
+    ui_button_init(&btn_v_del, lx + (int16_t)(2 * (sbw + gap)), act_y, sbw, btn_h, "DelV", _gl_ok_click, &act_vd);
+    ui_button_init(&btn_t_upd, rx, act_y, sbw, btn_h, "SetT", _gl_ok_click, &act_tu);
+    ui_button_init(&btn_t_add, rx + (int16_t)(sbw + gap), act_y, sbw, btn_h, "AddT", _gl_ok_click, &act_ta);
+    ui_button_init(&btn_t_del, rx + (int16_t)(2 * (sbw + gap)), act_y, sbw, btn_h, "DelT", _gl_ok_click, &act_td);
+    ui_panel_add(&panel, &btn_v_upd);
+    ui_panel_add(&panel, &btn_v_add);
+    ui_panel_add(&panel, &btn_v_del);
+    ui_panel_add(&panel, &btn_t_upd);
+    ui_panel_add(&panel, &btn_t_add);
+    ui_panel_add(&panel, &btn_t_del);
+
+    int16_t btn_y = (int16_t)(client_h - margin) - (int16_t)btn_h;
+    uint16_t bw = (uint16_t)(8 * UI_GLYPH_W);
+    ui_button_init(&btn_cancel, (int16_t)(modal_w - margin) - (int16_t)bw, btn_y,
+                   bw, btn_h, "Cancel", _gl_cancel_click, &ctx);
+    ui_button_init(&btn_ok, btn_cancel.x - (int16_t)gap - (int16_t)bw, btn_y,
+                   bw, btn_h, "Apply", _gl_ok_click, &ctx);
+    ui_panel_add(&panel, &btn_ok);
+    ui_panel_add(&panel, &btn_cancel);
+
+    for (u32 i = 0; i < nv; i++)
+    {
+        snprintf(v_labels[i], sizeof(v_labels[i]), "V%u: %d,%d,%d",
+                 i, (int)verts[i].x, (int)verts[i].y, (int)verts[i].z);
+        v_ptrs[i] = v_labels[i];
+    }
+    for (u32 i = 0; i < nt; i++)
+    {
+        snprintf(t_labels[i], sizeof(t_labels[i]), "T%u: %u,%u,%u #%06X",
+                 i, tris[i].i0, tris[i].i1, tris[i].i2, tris[i].color & 0xFFFFFFu);
+        t_ptrs[i] = t_labels[i];
+    }
+    ui_listbox_set_items(&lb_v, v_ptrs, (uint16_t)nv);
+    ui_listbox_set_items(&lb_t, t_ptrs, (uint16_t)nt);
+
+    char tmp[24];
+    snprintf(tmp, sizeof(tmp), "%d", (int)verts[0].x); ui_textinput_set_text(&in_vx, tmp);
+    snprintf(tmp, sizeof(tmp), "%d", (int)verts[0].y); ui_textinput_set_text(&in_vy, tmp);
+    snprintf(tmp, sizeof(tmp), "%d", (int)verts[0].z); ui_textinput_set_text(&in_vz, tmp);
+    snprintf(tmp, sizeof(tmp), "%u", tris[0].i0); ui_textinput_set_text(&in_ti0, tmp);
+    snprintf(tmp, sizeof(tmp), "%u", tris[0].i1); ui_textinput_set_text(&in_ti1, tmp);
+    snprintf(tmp, sizeof(tmp), "%u", tris[0].i2); ui_textinput_set_text(&in_ti2, tmp);
+    snprintf(tmp, sizeof(tmp), "%08X", tris[0].color); ui_textinput_set_text(&in_tc, tmp);
+    ui_panel_draw(&panel);
+
+    i16 prev_vs = 0;
+    i16 prev_ts = 0;
+    task_t *self = task_current();
+    while (!ctx.ok && !ctx.cancel && !modal->modal_done)
+    {
+        event_t ev = event_poll(&self->events);
+        if (ev.type == EV_NONE) { task_sleep(); continue; }
+        if (ev.type == EV_KEY_PRESS && ev.key.scancode == SC_ESCAPE) { ctx.cancel = true; continue; }
+        ui_panel_handle_event(&panel, &ev);
+
+        i16 vs = ui_listbox_get_selected(&lb_v);
+        i16 ts = ui_listbox_get_selected(&lb_t);
+        if (vs != prev_vs && vs >= 0 && (u32)vs < nv)
+        {
+            prev_vs = vs;
+            snprintf(tmp, sizeof(tmp), "%d", (int)verts[vs].x); ui_textinput_set_text(&in_vx, tmp);
+            snprintf(tmp, sizeof(tmp), "%d", (int)verts[vs].y); ui_textinput_set_text(&in_vy, tmp);
+            snprintf(tmp, sizeof(tmp), "%d", (int)verts[vs].z); ui_textinput_set_text(&in_vz, tmp);
+        }
+        if (ts != prev_ts && ts >= 0 && (u32)ts < nt)
+        {
+            prev_ts = ts;
+            snprintf(tmp, sizeof(tmp), "%u", tris[ts].i0); ui_textinput_set_text(&in_ti0, tmp);
+            snprintf(tmp, sizeof(tmp), "%u", tris[ts].i1); ui_textinput_set_text(&in_ti1, tmp);
+            snprintf(tmp, sizeof(tmp), "%u", tris[ts].i2); ui_textinput_set_text(&in_ti2, tmp);
+            snprintf(tmp, sizeof(tmp), "%08X", tris[ts].color); ui_textinput_set_text(&in_tc, tmp);
+        }
+
+        bool rebuild_v = false;
+        bool rebuild_t = false;
+        if (act_vu.ok && vs >= 0 && (u32)vs < nv)
+        {
+            act_vu.ok = false;
+            verts[vs].x = (i16)_parse_i32_str(ui_textinput_get_text(&in_vx), verts[vs].x);
+            verts[vs].y = (i16)_parse_i32_str(ui_textinput_get_text(&in_vy), verts[vs].y);
+            verts[vs].z = (i16)_parse_i32_str(ui_textinput_get_text(&in_vz), verts[vs].z);
+            rebuild_v = true;
+        }
+        if (act_va.ok)
+        {
+            act_va.ok = false;
+            if (nv < 64)
+            {
+                verts[nv].x = (i16)_parse_i32_str(ui_textinput_get_text(&in_vx), 0);
+                verts[nv].y = (i16)_parse_i32_str(ui_textinput_get_text(&in_vy), 0);
+                verts[nv].z = (i16)_parse_i32_str(ui_textinput_get_text(&in_vz), 0);
+                verts[nv]._pad = 0;
+                nv++;
+                prev_vs = (i16)(nv - 1);
+                rebuild_v = true;
+            }
+        }
+        if (act_vd.ok && vs >= 0 && (u32)vs < nv && nv > 3)
+        {
+            act_vd.ok = false;
+            for (u32 i = (u32)vs; i + 1 < nv; i++) { verts[i] = verts[i + 1]; }
+            nv--;
+            if (prev_vs >= (i16)nv) { prev_vs = (i16)(nv - 1); }
+            rebuild_v = true;
+        }
+        if (act_tu.ok && ts >= 0 && (u32)ts < nt)
+        {
+            act_tu.ok = false;
+            i32 i0 = _parse_i32_str(ui_textinput_get_text(&in_ti0), tris[ts].i0);
+            i32 i1 = _parse_i32_str(ui_textinput_get_text(&in_ti1), tris[ts].i1);
+            i32 i2 = _parse_i32_str(ui_textinput_get_text(&in_ti2), tris[ts].i2);
+            if (i0 < 0) { i0 = 0; } if (i0 >= (i32)nv) { i0 = (i32)nv - 1; }
+            if (i1 < 0) { i1 = 0; } if (i1 >= (i32)nv) { i1 = (i32)nv - 1; }
+            if (i2 < 0) { i2 = 0; } if (i2 >= (i32)nv) { i2 = (i32)nv - 1; }
+            tris[ts].i0 = (u16)i0;
+            tris[ts].i1 = (u16)i1;
+            tris[ts].i2 = (u16)i2;
+            tris[ts].color = _parse_hex_u32_str(ui_textinput_get_text(&in_tc), tris[ts].color);
+            rebuild_t = true;
+        }
+        if (act_ta.ok)
+        {
+            act_ta.ok = false;
+            if (nt < 64)
+            {
+                i32 i0 = _parse_i32_str(ui_textinput_get_text(&in_ti0), 0);
+                i32 i1 = _parse_i32_str(ui_textinput_get_text(&in_ti1), 1);
+                i32 i2 = _parse_i32_str(ui_textinput_get_text(&in_ti2), 2);
+                if (i0 < 0) { i0 = 0; } if (i0 >= (i32)nv) { i0 = (i32)nv - 1; }
+                if (i1 < 0) { i1 = 0; } if (i1 >= (i32)nv) { i1 = (i32)nv - 1; }
+                if (i2 < 0) { i2 = 0; } if (i2 >= (i32)nv) { i2 = (i32)nv - 1; }
+                tris[nt].i0 = (u16)i0;
+                tris[nt].i1 = (u16)i1;
+                tris[nt].i2 = (u16)i2;
+                tris[nt]._pad = 0;
+                tris[nt].color = _parse_hex_u32_str(ui_textinput_get_text(&in_tc), 0xFF4488FF);
+                nt++;
+                prev_ts = (i16)(nt - 1);
+                rebuild_t = true;
+            }
+        }
+        if (act_td.ok && ts >= 0 && (u32)ts < nt && nt > 1)
+        {
+            act_td.ok = false;
+            for (u32 i = (u32)ts; i + 1 < nt; i++) { tris[i] = tris[i + 1]; }
+            nt--;
+            if (prev_ts >= (i16)nt) { prev_ts = (i16)(nt - 1); }
+            rebuild_t = true;
+        }
+
+        if (rebuild_v)
+        {
+            for (u32 i = 0; i < nv; i++)
+            {
+                snprintf(v_labels[i], sizeof(v_labels[i]), "V%u: %d,%d,%d",
+                         i, (int)verts[i].x, (int)verts[i].y, (int)verts[i].z);
+                v_ptrs[i] = v_labels[i];
+            }
+            ui_listbox_set_items(&lb_v, v_ptrs, (uint16_t)nv);
+            lb_v.listbox.selected = prev_vs;
+        }
+        if (rebuild_t)
+        {
+            for (u32 i = 0; i < nt; i++)
+            {
+                snprintf(t_labels[i], sizeof(t_labels[i]), "T%u: %u,%u,%u #%06X",
+                         i, tris[i].i0, tris[i].i1, tris[i].i2, tris[i].color & 0xFFFFFFu);
+                t_ptrs[i] = t_labels[i];
+            }
+            ui_listbox_set_items(&lb_t, t_ptrs, (uint16_t)nt);
+            lb_t.listbox.selected = prev_ts;
+        }
+        ui_panel_draw(&panel);
+    }
+
+    win_modal_result(modal, ctx.ok ? 1 : 0);
+    if (!ctx.ok)
+    {
+        return;
+    }
+
+    u32 end_row = _asset_find_end_row(buf, anchor_row);
+    for (u32 r = end_row; r > anchor_row; r--)
+    {
+        _doc_delete_line_at(state, buf, r);
+    }
+    _doc_delete_line_at(state, buf, anchor_row);
+
+    u32 ins = anchor_row;
+    char line[160];
+    snprintf(line, sizeof(line), "// @para:mesh3d %s %u %u", name, nv, nt);
+    _doc_insert_line_at(state, buf, ins++, line);
+    snprintf(line, sizeof(line), "gfx::mesh_vert_t *%s_v = (gfx::mesh_vert_t *)__blob(", name);
+    _doc_insert_line_at(state, buf, ins++, line);
+    _insert_blob_lines(state, buf, &ins, (const u8 *)verts,
+                       nv * (u32)sizeof(para_mesh_vert_t));
+    _doc_insert_line_at(state, buf, ins++, ");");
+    snprintf(line, sizeof(line), "gfx::mesh_tri_t *%s_t = (gfx::mesh_tri_t *)__blob(", name);
+    _doc_insert_line_at(state, buf, ins++, line);
+    _insert_blob_lines(state, buf, &ins, (const u8 *)tris,
+                       nt * (u32)sizeof(para_mesh_tri_t));
+    _doc_insert_line_at(state, buf, ins++, ");");
+    snprintf(line, sizeof(line), "gfx::mesh3d_t %s = { %u, %u, 0, %s_v, %s_t };",
+             name, nv, nt, name, name);
+    _doc_insert_line_at(state, buf, ins++, line);
+    _doc_refresh_assets_buf(buf, state->asset_region_raw_open);
+    _update_title(state, buf);
+}
+
 static bool _drawer_handle_mouse(paradise_state_t *state, doc_buffer_t *buf,
                                  canvas_t *cvs, u32 doc_row, u32 grid_row,
                                  i32 subrow, i32 client_x, i32 client_y,
@@ -6161,9 +7192,27 @@ static bool _drawer_handle_mouse(paradise_state_t *state, doc_buffer_t *buf,
     }
 
     i32 btn_x = dr_w - (i32)(4 * FONT_CELL_W) - 4;
+    i32 edit_x = btn_x - (i32)(7 * FONT_CELL_W) - 4;
     if (btn == 0 && ly >= 0 && ly <= (i32)FONT_CELL_H + 4 && lx >= btn_x)
     {
         ln->drawer_collapsed = 1;
+        return true;
+    }
+    if (btn == 0 && ly >= 0 && ly <= (i32)FONT_CELL_H + 4
+        && lx >= edit_x && lx < btn_x)
+    {
+        if (ln->drawer_kind == ED_DRAWER_SPRITE)
+        {
+            _sprite_edit_modal(state, buf, doc_row);
+        }
+        else if (ln->drawer_kind == ED_DRAWER_MESH3D)
+        {
+            _mesh_edit_modal(state, buf, doc_row);
+        }
+        else if (ln->drawer_kind == ED_DRAWER_WAVEFORM)
+        {
+            _wave_edit_modal(state, buf, doc_row);
+        }
         return true;
     }
 
@@ -6188,6 +7237,19 @@ static bool _drawer_handle_mouse(paradise_state_t *state, doc_buffer_t *buf,
         state->drawer_drag_row = doc_row;
         state->drawer_drag_last_x = client_x;
         state->drawer_drag_last_y = client_y;
+        return true;
+    }
+
+    if (ln->drawer_kind == ED_DRAWER_WAVEFORM && btn == 0)
+    {
+        if (_drawer_handle_wave_at(state, buf, doc_row, lx, ly, dr_w, dr_h))
+        {
+            state->drawer_drag_active = true;
+            state->drawer_drag_kind = ED_DRAWER_WAVEFORM;
+            state->drawer_drag_row = doc_row;
+            state->drawer_drag_last_x = client_x;
+            state->drawer_drag_last_y = client_y;
+        }
         return true;
     }
 
@@ -6231,6 +7293,22 @@ static void _drawer_handle_drag(paradise_state_t *state, doc_buffer_t *buf,
         _drawer_handle_sprite_at(state, buf, doc_row,
                                  client_x - dr_x, client_y - dr_y,
                                  dr_h, 0, 0, true);
+    }
+
+    if (state->drawer_drag_kind == ED_DRAWER_WAVEFORM)
+    {
+        u32 vrow_anchor = _doc_row_to_vrow(buf, doc_row);
+        u32 text_start_row = (state->menu_bar.menu_count > 0) ? 1 : 0;
+        i32 dr_x = (i32)(GUTTER_COLS * FONT_CELL_W);
+        i32 dr_y = ((i32)text_start_row + (i32)vrow_anchor - (i32)buf->scroll_top + 1)
+                 * (i32)FONT_CELL_H;
+        i32 dr_w = (i32)cvs->w - dr_x - (i32)FONT_CELL_W;
+        if (dr_w > 540) { dr_w = 540; }
+        if (dr_w < 120) { dr_w = (i32)cvs->w - dr_x; }
+        i32 dr_h = (i32)buf->lines[doc_row]->drawer_rows * (i32)FONT_CELL_H;
+        _drawer_handle_wave_at(state, buf, doc_row,
+                               client_x - dr_x, client_y - dr_y,
+                               dr_w, dr_h);
     }
 }
 
@@ -6468,37 +7546,41 @@ static void _insert_asset_block(paradise_state_t *s, doc_buffer_t *buf,
 
     if (preset_kind == 0)
     {
-        u32 px[16 * 16];
-        for (u32 y = 0; y < 16; y++)
+        u32 max_w = _para_mosl_env_u32("PARA_MAX_SPRITE_W", 32, 4, 64);
+        u32 max_h = _para_mosl_env_u32("PARA_MAX_SPRITE_H", 32, 4, 64);
+        u32 sw = _para_mosl_env_u32("PARA_DEF_SPRITE_W", 16, 4, max_w);
+        u32 sh = _para_mosl_env_u32("PARA_DEF_SPRITE_H", 16, 4, max_h);
+        static u32 px[64 * 64];
+        for (u32 y = 0; y < sh; y++)
         {
-            for (u32 x = 0; x < 16; x++)
+            for (u32 x = 0; x < sw; x++)
             {
-                if (x == 0 || x == 15 || y == 0 || y == 15)
+                if (x == 0 || x == sw - 1 || y == 0 || y == sh - 1)
                 {
-                    px[y * 16 + x] = 0xFF4EC9B0;
+                    px[y * sw + x] = 0xFF4EC9B0;
                 }
-                else if ((x == 5 || x == 10) && y == 5)
+                else if ((x == sw / 3 || x == (sw * 2) / 3) && y == sh / 3)
                 {
-                    px[y * 16 + x] = 0xFFFFFFFF;
+                    px[y * sw + x] = 0xFFFFFFFF;
                 }
-                else if (y == 10 && x >= 5 && x <= 10)
+                else if (y == (sh * 2) / 3 && x >= sw / 3 && x <= (sw * 2) / 3)
                 {
-                    px[y * 16 + x] = 0xFFFFDD33;
+                    px[y * sw + x] = 0xFFFFDD33;
                 }
                 else
                 {
-                    px[y * 16 + x] = 0xFF264F78;
+                    px[y * sw + x] = 0xFF264F78;
                 }
             }
         }
-        snprintf(line, sizeof(line), "// @para:sprite %s 16 16", asset_name);
+        snprintf(line, sizeof(line), "// @para:sprite %s %u %u", asset_name, sw, sh);
         _doc_insert_line_at(s, buf, ins_row++, line);
         snprintf(line, sizeof(line), "u32 *%s_px = (u32 *)__blob(", asset_name);
         _doc_insert_line_at(s, buf, ins_row++, line);
-        _insert_blob_lines(s, buf, &ins_row, (const u8 *)px, sizeof(px));
+        _insert_blob_lines(s, buf, &ins_row, (const u8 *)px, sw * sh * 4u);
         _doc_insert_line_at(s, buf, ins_row++, ");");
-        snprintf(line, sizeof(line), "gfx::sprite_t %s = { 16, 16, 0, %s_px };",
-                 asset_name, asset_name);
+        snprintf(line, sizeof(line), "gfx::sprite_t %s = { %u, %u, 0, %s_px };",
+                 asset_name, sw, sh, asset_name);
         _doc_insert_line_at(s, buf, ins_row++, line);
     }
     else if (preset_kind == 1 || preset_kind == 2)
@@ -6720,7 +7802,7 @@ static void _ctrl_r_modal(paradise_state_t *s, doc_buffer_t *buf)
         event_t ev = event_poll(&self->events);
         if (ev.type == EV_NONE)
         {
-            task_yield();
+            task_sleep();
             continue;
         }
         if (ev.type == EV_KEY_PRESS)
@@ -6914,6 +7996,10 @@ static void _run_chip_put_char(char c)
         ps->output_buf[ps->output_len] = '\0';
     }
     ps->output_dirty = true;
+    if (self && self->parent)
+    {
+        task_wake(self->parent);
+    }
 }
 
 static void _run_chip_entry(void)
@@ -6967,6 +8053,10 @@ static void _run_chip_entry(void)
 
     ps->run_chip_running = false;
     ps->output_dirty = true;
+    if (self && self->parent)
+    {
+        task_wake(self->parent);
+    }
 }
 
 static void _output_panel_render(paradise_state_t *state, canvas_t *cvs)
@@ -10070,6 +11160,10 @@ static void _child_entry(void)
         ds->stop_reason = DBG_STOP_EXIT;
         ds->stopped_line = 0;
         ds->stop_generation++;
+        if (self->parent)
+        {
+            task_wake(self->parent);
+        }
     }
 
     if (!self->window || wm_should_close(self->window))
@@ -10080,6 +11174,18 @@ static void _child_entry(void)
 
     dbg_serial("CHILD:DONE\r\n");
 
+    /* program finished (or failed to compile): hand keyboard focus back to
+       the editor.  Without this the F5-child window keeps focus, so typing,
+       F4 re-run and Ctrl+S silently go to a dead window until you click. */
+    if (self->parent)
+    {
+        if (self->parent->window)
+        {
+            win_focus(self->parent->window);
+        }
+        event_set_focused(self->parent);
+        task_wake(self->parent);
+    }
     /* stay alive (ADR-B01b) -- idle loop until WM destroys our window */
     for (;;)
     {
@@ -10088,7 +11194,10 @@ static void _child_entry(void)
         {
             break;
         }
-        task_yield();
+        if (ev.type == EV_NONE)
+        {
+            task_sleep();
+        }
     }
 
     /* cleanup */
@@ -10422,7 +11531,7 @@ void paradise_entry(void)
                 }
             }
 
-            task_yield();
+            task_sleep();
             continue;
         }
 

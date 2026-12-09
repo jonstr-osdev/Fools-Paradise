@@ -50,6 +50,7 @@ static bool _is_type_token(compiler_ctx_t *cc)
 
         char ns_name[CUR_STR_BUF_SIZE];
         memcpy(ns_name, cc->cur_str_buf, sizeof(cc->cur_str_buf));
+        cc->no_pmt++;
         lex(cc);
         if (cc->token == TOK_SCOPE)
         {
@@ -63,6 +64,7 @@ static bool _is_type_token(compiler_ctx_t *cc)
                 if (he)
                 {
                     /* Restore and return true */
+                    cc->no_pmt--;
                     cc->pos = save_pos;
                     cc->line_num = save_line;
                     cc->token = save_tok;
@@ -73,6 +75,7 @@ static bool _is_type_token(compiler_ctx_t *cc)
                 }
             }
         }
+        cc->no_pmt--;
 
         /* Restore lexer state */
         cc->pos = save_pos;
@@ -1403,6 +1406,7 @@ static hash_class_t *_parse_type_spec(compiler_ctx_t *cc)
             char save_buf[CUR_STR_BUF_SIZE];
             memcpy(save_buf, cc->cur_str_buf, sizeof(cc->cur_str_buf));
 
+            cc->no_pmt++;
             lex(cc);
             if (cc->token == TOK_SCOPE)
             {
@@ -1416,10 +1420,12 @@ static hash_class_t *_parse_type_spec(compiler_ctx_t *cc)
                     if (he)
                     {
                         cls = (hash_class_t *)he;
+                        cc->no_pmt--;
                         lex(cc);  /* consume second IDENT */
                     }
                     else
                     {
+                        cc->no_pmt--;
                         /* Not a qualified type -- restore */
                         cc->pos = save_pos;
                         cc->line_num = save_line;
@@ -1431,6 +1437,7 @@ static hash_class_t *_parse_type_spec(compiler_ctx_t *cc)
                 }
                 else
                 {
+                    cc->no_pmt--;
                     cc->pos = save_pos;
                     cc->line_num = save_line;
                     cc->token = save_tok;
@@ -1441,6 +1448,7 @@ static hash_class_t *_parse_type_spec(compiler_ctx_t *cc)
             }
             else
             {
+                cc->no_pmt--;
                 cc->pos = save_pos;
                 cc->line_num = save_line;
                 cc->token = save_tok;
@@ -2416,38 +2424,46 @@ static void _prs_stmt_impl(compiler_ctx_t *cc, u32 cmp_flags)
     /* Label detection: IDENT ':' → define a goto label */
     if (cc->token == TOK_IDENT)
     {
-        char *save_pos = cc->pos;
-        u32 save_line = cc->line_num;
-        tok_kind_t save_tok = cc->token;
-        token_val_t save_val = cc->token_val;
-        hash_entry_t *save_he = cc->hash_entry;
-        char save_buf[CUR_STR_BUF_SIZE];
-        memcpy(save_buf, cc->cur_str_buf, sizeof(cc->cur_str_buf));
-
-        lex(cc);
-        if (cc->token == TOK_COLON)
+        char *peek = cc->pos;
+        while (*peek == ' ' || *peek == '\t')
         {
-            lex(cc);  /* consume ':' */
-            code_misc_t *cm = _find_or_create_label(cc, save_buf);
-            if (cm)
-            {
-                if (cm->val)
-                {
-                    lang_error(cc, "duplicate label");
-                }
-                cm->val = 1;
-                _place_label(cc, (ic_node_t *)(uintptr_t)cm->addr);
-            }
-            return;
+            peek++;
         }
+        if (peek[0] == ':' && peek[1] != ':')
+        {
+            char *save_pos = cc->pos;
+            u32 save_line = cc->line_num;
+            tok_kind_t save_tok = cc->token;
+            token_val_t save_val = cc->token_val;
+            hash_entry_t *save_he = cc->hash_entry;
+            char save_buf[CUR_STR_BUF_SIZE];
+            memcpy(save_buf, cc->cur_str_buf, sizeof(cc->cur_str_buf));
 
-        /* Not a label -- restore lexer state */
-        cc->pos = save_pos;
-        cc->line_num = save_line;
-        cc->token = save_tok;
-        cc->token_val = save_val;
-        cc->hash_entry = save_he;
-        memcpy(cc->cur_str_buf, save_buf, sizeof(cc->cur_str_buf));
+            lex(cc);
+            if (cc->token == TOK_COLON)
+            {
+                lex(cc);  /* consume ':' */
+                code_misc_t *cm = _find_or_create_label(cc, save_buf);
+                if (cm)
+                {
+                    if (cm->val)
+                    {
+                        lang_error(cc, "duplicate label");
+                    }
+                    cm->val = 1;
+                    _place_label(cc, (ic_node_t *)(uintptr_t)cm->addr);
+                }
+                return;
+            }
+
+            /* Not a label -- restore lexer state */
+            cc->pos = save_pos;
+            cc->line_num = save_line;
+            cc->token = save_tok;
+            cc->token_val = save_val;
+            cc->hash_entry = save_he;
+            memcpy(cc->cur_str_buf, save_buf, sizeof(cc->cur_str_buf));
+        }
     }
 
     /* Expression-statement -- comma-separated list (TempleOS PrsStmt model).

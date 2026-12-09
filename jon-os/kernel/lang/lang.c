@@ -215,6 +215,7 @@ static bool _is_func_def(compiler_ctx_t *cc)
 
                 char ns_name[CUR_STR_BUF_SIZE];
                 memcpy(ns_name, cc->cur_str_buf, sizeof(cc->cur_str_buf));
+                cc->no_pmt++;
                 lex(cc);
                 bool found_qual = false;
                 if (cc->token == TOK_SCOPE)
@@ -232,6 +233,7 @@ static bool _is_func_def(compiler_ctx_t *cc)
                         }
                     }
                 }
+                cc->no_pmt--;
 
                 /* Restore regardless */
                 cc->pos = save_pos2;
@@ -263,6 +265,7 @@ static bool _is_func_def(compiler_ctx_t *cc)
     memcpy(save_buf, cc->cur_str_buf, sizeof(cc->cur_str_buf));
 
     /* Advance: skip type keyword (and :: IDENT if qualified) */
+    cc->no_pmt++;
     lex(cc);
     if (cc->token == TOK_SCOPE)
     {
@@ -290,6 +293,7 @@ static bool _is_func_def(compiler_ctx_t *cc)
             is_func = true;
         }
     }
+    cc->no_pmt--;
 
     /* Restore lexer state */
     cc->pos = save_pos;
@@ -477,6 +481,7 @@ void *lex_stmt_to_bin(compiler_ctx_t *cc, i64 *out_size)
 
                 char ns_name[CUR_STR_BUF_SIZE];
                 memcpy(ns_name, cc->cur_str_buf, sizeof(cc->cur_str_buf));
+                cc->no_pmt++;
                 lex(cc);
                 if (cc->token == TOK_SCOPE)
                 {
@@ -493,6 +498,7 @@ void *lex_stmt_to_bin(compiler_ctx_t *cc, i64 *out_size)
                         }
                     }
                 }
+                cc->no_pmt--;
 
                 /* Restore lexer state -- prs_glbl_var_lst will re-parse */
                 cc->pos = s_pos;
@@ -683,6 +689,7 @@ void exec_cmd_line(compiler_ctx_t *cc)
                 {
                     cc->pos++;
                 }
+                cc->error_cnt = 0;
                 lex(cc);
             }
             else if (cc->pos == pos_before)

@@ -319,20 +319,22 @@ static hash_class_t *_sig_parse_type(const char **pp)
     return cls;
 }
 
-static void _sig_append_param(hash_fun_t *hf, hash_class_t *cls)
+static const char _sig_empty_str[1] = { 0 };
+
+static member_lst_t *_sig_append_param(hash_fun_t *hf, hash_class_t *cls)
 {
     member_lst_t *ml;
     member_lst_t *tail;
 
     if (!hf || !cls)
     {
-        return;
+        return (0);
     }
 
     ml = (member_lst_t *)calloc(1, sizeof(member_lst_t));
     if (!ml)
     {
-        return;
+        return (0);
     }
 
     ml->member_class = cls;
@@ -354,6 +356,7 @@ static void _sig_append_param(hash_fun_t *hf, hash_class_t *cls)
     }
 
     hf->arg_cnt++;
+    return ml;
 }
 
 static void _import_sig_params(hash_fun_t *hf, const char *sig)
@@ -398,7 +401,38 @@ static void _import_sig_params(hash_fun_t *hf, const char *sig)
             param_class = _sig_parse_type(&p);
             if (param_class)
             {
-                _sig_append_param(hf, param_class);
+                member_lst_t *pm = _sig_append_param(hf, param_class);
+
+                /* optional default: '= ""' (empty string) or '= <int>' */
+                const char *q = _sig_skip_ws(p);
+                if (pm && *q == '=')
+                {
+                    q = _sig_skip_ws(q + 1);
+                    if (q[0] == '"' && q[1] == '"')
+                    {
+                        pm->dft_val = (i64)(uintptr_t)_sig_empty_str;
+                        pm->flags |= MLF_DFT_AVAILABLE;
+                        q += 2;
+                    }
+                    else
+                    {
+                        bool neg = false;
+                        i64 v = 0;
+                        if (*q == '-')
+                        {
+                            neg = true;
+                            q++;
+                        }
+                        while (*q >= '0' && *q <= '9')
+                        {
+                            v = v * 10 + (*q - '0');
+                            q++;
+                        }
+                        pm->dft_val = neg ? -v : v;
+                        pm->flags |= MLF_DFT_AVAILABLE;
+                    }
+                    p = q;
+                }
             }
 
             p = _sig_skip_ws(p);

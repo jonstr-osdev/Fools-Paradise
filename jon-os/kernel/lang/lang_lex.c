@@ -1066,6 +1066,11 @@ void lex(compiler_ctx_t *cc)
             }
             if (cc->pmt_fn)
             {
+                if (cc->error_cnt > 0 || cc->no_pmt > 0)
+                {
+                    cc->token = TOK_EOF;
+                    return;
+                }
                 char *buf = cc->pmt_fn(cc->pmt_userdata);
                 if (!buf)
                 {

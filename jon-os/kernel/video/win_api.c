@@ -478,7 +478,7 @@ int win_confirm(const char *title, const char *message)
         event_t ev = event_poll(&self->events);
         if (ev.type == EV_NONE)
         {
-            task_yield();
+            task_sleep();
             continue;
         }
 

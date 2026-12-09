@@ -341,7 +341,9 @@ static void _reload_entries(file_browser_state_t *browser)
     }
     _set_path_label(browser);
     _set_status(browser, "");
-    _sync_name_from_selection(browser);
+    /* NOTE: do not auto-fill the filename here -- on a fresh Save As this
+       pre-filled the first file in the directory (and let Enter overwrite
+       it). The name only follows the selection once the user picks a row. */
 }
 
 static uint16_t _btn_w(const char *text)
@@ -746,6 +748,13 @@ int ui_file_browser_modal(const file_browser_config_t *cfg,
     ui_panel_add(&browser.panel, &browser.ok_button);
 
     _layout_browser(&browser);
+    if (browser.cfg.mode == FILE_BROWSER_MODE_SAVE)
+    {
+        /* typing should land in the filename box, not the file list */
+        browser.listbox.focused = 0;
+        browser.panel.focus = &browser.name_input;
+        browser.name_input.focused = 1;
+    }
     _reload_entries(&browser);
     _browser_redraw(&browser);
 
@@ -761,7 +770,7 @@ int ui_file_browser_modal(const file_browser_config_t *cfg,
         ev = event_poll(&self->events);
         if (ev.type == EV_NONE)
         {
-            task_yield();
+            task_sleep();
             continue;
         }
 
@@ -784,7 +793,10 @@ int ui_file_browser_modal(const file_browser_config_t *cfg,
                 continue;
             }
 
-            if (ev.key.scancode == SC_ENTER && browser.panel.focus == &browser.listbox)
+            if (ev.key.scancode == SC_ENTER
+                && (browser.panel.focus == &browser.listbox
+                    || (browser.cfg.mode == FILE_BROWSER_MODE_SAVE
+                        && browser.panel.focus == &browser.name_input)))
             {
                 _accept_current(&browser);
                 _browser_redraw(&browser);

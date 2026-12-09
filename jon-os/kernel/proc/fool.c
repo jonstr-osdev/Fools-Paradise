@@ -690,14 +690,27 @@ static void _cc_rebuild_text(cmd_compose_state_t *s)
                               + (want_s ? 1 : 0));
     uint16_t new_ro_end = (uint16_t)(new_ro_start + wrap_core_len);
 
+    /* keep the caret where the user left it (set_text jumps it to the end) */
+    uint16_t old_cursor = s->input->textinput.cursor;
+    uint16_t new_cursor;
+    if (old_cursor <= ro_start)
+    {
+        new_cursor = old_cursor;
+    }
+    else if (old_cursor >= ro_end)
+    {
+        new_cursor = (uint16_t)(new_ro_end + (old_cursor - ro_end));
+    }
+    else
+    {
+        new_cursor = new_ro_start;
+    }
+
     ui_textinput_set_text(s->input, wrapped);
     ui_textinput_set_readonly_span(s->input, new_ro_start, new_ro_end);
 
     uint16_t new_len = (uint16_t)strlen(wrapped);
-    if (s->input->textinput.cursor > new_len)
-    {
-        s->input->textinput.cursor = new_len;
-    }
+    s->input->textinput.cursor = (new_cursor > new_len) ? new_len : new_cursor;
 }
 
 static void _cc_on_parens_toggle(ui_widget_t *w, void *ctx)
@@ -882,6 +895,15 @@ static int _command_compose_modal(const char *path, char *out, uint32_t out_cap)
 
         if (ui_panel_handle_event(&panel, &ev))
         {
+            if (ev.type == EV_MOUSE_BUTTON
+                && (panel.focus == &cb_parens
+                    || panel.focus == &cb_quotes
+                    || panel.focus == &cb_semi))
+            {
+                panel.focus->focused = 0;
+                panel.focus = &input;
+                input.focused = 1;
+            }
             ui_panel_draw(&panel);
             continue;
         }

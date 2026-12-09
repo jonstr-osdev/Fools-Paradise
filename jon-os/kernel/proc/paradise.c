@@ -683,17 +683,10 @@ static void _doc_refresh_assets_buf(doc_buffer_t *buf, bool raw_open)
             continue;
         }
 
-        if (in_assets)
+        if (in_assets && !has_para_anchor)
         {
+            /* raw (anchor-less) blob inside the assets region */
             ln->asset_id = cur_asset_id;
-            if (has_para_anchor)
-            {
-                if (!raw_open)
-                {
-                    ln->fold_hidden = 1;
-                }
-            }
-            else
             {
                 bool starts_blob = _str_contains_lit(ln->text, ln->len, "__blob(");
                 if (starts_blob)
@@ -5853,6 +5846,31 @@ static u32 _para_mosl_env_u32(const char *name, u32 fallback, u32 min_v, u32 max
     return (u32)raw;
 }
 
+static i32 _sprite_cell_px(i32 dr_w, i32 dr_h, u32 sw, u32 sh)
+{
+    i32 hdr_h = (i32)FONT_CELL_H + 4;
+    i32 grid_x = 8;
+    i32 grid_y = hdr_h + 4;
+    i32 avail_h = dr_h - grid_y - 6;
+    i32 avail_w = dr_w - grid_x - 160;
+    if (avail_w < 32)
+    {
+        avail_w = dr_w - grid_x - 8;
+    }
+    i32 cy = avail_h / (i32)sh;
+    i32 cx = avail_w / (i32)sw;
+    i32 cell_px = (cy < cx) ? cy : cx;
+    if (cell_px < 4)
+    {
+        cell_px = 4;
+    }
+    if (cell_px > 14)
+    {
+        cell_px = 14;
+    }
+    return cell_px;
+}
+
 static void _drawer_render_sprite(paradise_state_t *state, doc_buffer_t *buf,
                                   u32 anchor_row, canvas_t *sub,
                                   i32 off_x, i32 off_y, i32 dr_w, i32 dr_h,
@@ -5901,16 +5919,7 @@ static void _drawer_render_sprite(paradise_state_t *state, doc_buffer_t *buf,
 
     i32 grid_x = 8;
     i32 grid_y = hdr_h + 4;
-    i32 avail_h = dr_h - grid_y - 6;
-    i32 cell_px = avail_h / (i32)sh;
-    if (cell_px < 4)
-    {
-        cell_px = 4;
-    }
-    if (cell_px > 14)
-    {
-        cell_px = 14;
-    }
+    i32 cell_px = _sprite_cell_px(dr_w, dr_h, sw, sh);
 
     for (u32 y = 0; y < sh; y++)
     {
@@ -6217,7 +6226,7 @@ static void _drawer_render(paradise_state_t *state, doc_buffer_t *buf,
 
 static bool _drawer_handle_sprite_at(paradise_state_t *state, doc_buffer_t *buf,
                                      u32 doc_row, i32 local_x, i32 local_y,
-                                     i32 dr_h, u8 btn, u8 mods, bool is_drag)
+                                     i32 dr_w, i32 dr_h, u8 btn, u8 mods, bool is_drag)
 {
     char name[64];
     u32 max_w = _para_mosl_env_u32("PARA_MAX_SPRITE_W", 32, 4, 64);
@@ -6241,16 +6250,7 @@ static bool _drawer_handle_sprite_at(paradise_state_t *state, doc_buffer_t *buf,
     i32 hdr_h = (i32)FONT_CELL_H + 4;
     i32 grid_x = 8;
     i32 grid_y = hdr_h + 4;
-    i32 avail_h = dr_h - grid_y - 6;
-    i32 cell_px = avail_h / (i32)sh;
-    if (cell_px < 4)
-    {
-        cell_px = 4;
-    }
-    if (cell_px > 14)
-    {
-        cell_px = 14;
-    }
+    i32 cell_px = _sprite_cell_px(dr_w, dr_h, sw, sh);
 
     if (local_x >= grid_x && local_y >= grid_y
         && local_x < grid_x + (i32)sw * cell_px
@@ -6639,6 +6639,12 @@ static void _sprite_edit_modal(paradise_state_t *state, doc_buffer_t *buf, u32 a
     snprintf(line, sizeof(line), "gfx::sprite_t %s = { %u, %u, 0, %s_px };",
              name, nw, nh, name);
     _doc_insert_line_at(state, buf, ins++, line);
+    if (anchor_row < buf->line_count)
+    {
+        buf->cursor_row = anchor_row;
+        buf->cursor_col = 0;
+        doc_sel_clear(buf);
+    }
     _doc_refresh_assets_buf(buf, state->asset_region_raw_open);
     _update_title(state, buf);
 }
@@ -6824,6 +6830,12 @@ static void _wave_edit_modal(paradise_state_t *state, doc_buffer_t *buf, u32 anc
     _doc_insert_line_at(state, buf, ins++, line);
     _insert_blob_lines(state, buf, &ins, (const u8 *)samp, new_n * 2u);
     _doc_insert_line_at(state, buf, ins++, ");");
+    if (anchor_row < buf->line_count)
+    {
+        buf->cursor_row = anchor_row;
+        buf->cursor_col = 0;
+        doc_sel_clear(buf);
+    }
     _doc_refresh_assets_buf(buf, state->asset_region_raw_open);
     _update_title(state, buf);
 }
@@ -7160,6 +7172,12 @@ static void _mesh_edit_modal(paradise_state_t *state, doc_buffer_t *buf, u32 anc
     snprintf(line, sizeof(line), "gfx::mesh3d_t %s = { %u, %u, 0, %s_v, %s_t };",
              name, nv, nt, name, name);
     _doc_insert_line_at(state, buf, ins++, line);
+    if (anchor_row < buf->line_count)
+    {
+        buf->cursor_row = anchor_row;
+        buf->cursor_col = 0;
+        doc_sel_clear(buf);
+    }
     _doc_refresh_assets_buf(buf, state->asset_region_raw_open);
     _update_title(state, buf);
 }
@@ -7218,7 +7236,7 @@ static bool _drawer_handle_mouse(paradise_state_t *state, doc_buffer_t *buf,
 
     if (ln->drawer_kind == ED_DRAWER_SPRITE)
     {
-        _drawer_handle_sprite_at(state, buf, doc_row, lx, ly, dr_h, btn, mods, false);
+        _drawer_handle_sprite_at(state, buf, doc_row, lx, ly, dr_w, dr_h, btn, mods, false);
         if (btn == 0 && !(mods & MOD_ALT))
         {
             state->drawer_drag_active = true;
@@ -7289,10 +7307,13 @@ static void _drawer_handle_drag(paradise_state_t *state, doc_buffer_t *buf,
         i32 dr_x = (i32)(GUTTER_COLS * FONT_CELL_W);
         i32 dr_y = ((i32)text_start_row + (i32)vrow_anchor - (i32)buf->scroll_top + 1)
                  * (i32)FONT_CELL_H;
+        i32 dr_w = (i32)cvs->w - dr_x - (i32)FONT_CELL_W;
+        if (dr_w > 540) { dr_w = 540; }
+        if (dr_w < 120) { dr_w = (i32)cvs->w - dr_x; }
         i32 dr_h = (i32)buf->lines[doc_row]->drawer_rows * (i32)FONT_CELL_H;
         _drawer_handle_sprite_at(state, buf, doc_row,
                                  client_x - dr_x, client_y - dr_y,
-                                 dr_h, 0, 0, true);
+                                 dr_w, dr_h, 0, 0, true);
     }
 
     if (state->drawer_drag_kind == ED_DRAWER_WAVEFORM)
@@ -7701,6 +7722,111 @@ static void _insert_asset_block(paradise_state_t *s, doc_buffer_t *buf,
         }
     }
     _update_title(s, buf);
+}
+
+/* ---- living-asset line guards -------------------------------------- */
+
+/* anchor row of the asset that owns `row` (or row itself if not an asset) */
+static u32 _asset_anchor_row(const doc_buffer_t *buf, u32 row)
+{
+    while (row > 0 && buf->lines[row] && buf->lines[row]->drawer_kind == ED_DRAWER_NONE
+           && buf->lines[row]->asset_id != 0
+           && buf->lines[row - 1] && buf->lines[row - 1]->asset_id == buf->lines[row]->asset_id)
+    {
+        row--;
+    }
+    return row;
+}
+
+/* true when the line is an asset anchor tag or a (folded) asset body line:
+   editing those by hand destroys the asset, so the editor redirects. */
+static bool _line_is_asset(const doc_buffer_t *buf, u32 row)
+{
+    if (!buf || row >= buf->line_count || !buf->lines[row])
+    {
+        return false;
+    }
+    return buf->lines[row]->drawer_kind != ED_DRAWER_NONE
+        || (buf->lines[row]->asset_id != 0 && buf->lines[row]->fold_hidden);
+}
+
+static bool _line_is_assets_marker(const doc_buffer_t *buf, u32 row)
+{
+    if (!buf || row >= buf->line_count || !buf->lines[row])
+    {
+        return false;
+    }
+    ed_line_t *ln = buf->lines[row];
+    return _str_contains_lit(ln->text, ln->len, "PARADISE_ASSETS_BEGIN")
+        || _str_contains_lit(ln->text, ln->len, "PARADISE_ASSETS_END");
+}
+
+static bool _line_is_protected_asset(const doc_buffer_t *buf, u32 row)
+{
+    return _line_is_asset(buf, row) || _line_is_assets_marker(buf, row);
+}
+
+/* put the caret on a fresh blank line directly below the asset block
+   (stepping past PARADISE_ASSETS_END when at the end of the assets region) */
+static void _asset_cursor_below(paradise_state_t *s, doc_buffer_t *buf)
+{
+    u32 row = buf->cursor_row;
+    u32 next;
+    if (row < buf->line_count && buf->lines[row]
+        && _str_contains_lit(buf->lines[row]->text, buf->lines[row]->len,
+                             "PARADISE_ASSETS_BEGIN"))
+    {
+        next = row;
+    }
+    else if (row < buf->line_count && buf->lines[row]
+             && _str_contains_lit(buf->lines[row]->text, buf->lines[row]->len,
+                                  "PARADISE_ASSETS_END"))
+    {
+        next = row + 1;
+    }
+    else
+    {
+        u32 anchor = _asset_anchor_row(buf, row);
+        u32 end_row = _asset_find_end_row(buf, anchor);
+        next = end_row + 1;
+        if (next < buf->line_count && buf->lines[next]
+            && _str_contains_lit(buf->lines[next]->text, buf->lines[next]->len,
+                                 "PARADISE_ASSETS_END"))
+        {
+            next++;
+        }
+    }
+
+    bool reuse = next < buf->line_count && buf->lines[next]
+              && buf->lines[next]->len == 0 && buf->lines[next]->asset_id == 0
+              && buf->lines[next]->drawer_kind == ED_DRAWER_NONE
+              && !_line_is_assets_marker(buf, next);
+    if (!reuse)
+    {
+        _doc_insert_line_at(s, buf, next, "");
+    }
+    buf->cursor_row = next;
+    buf->cursor_col = 0;
+    doc_sel_clear(buf);
+}
+
+static void _asset_delete_block(paradise_state_t *s, doc_buffer_t *buf)
+{
+    u32 anchor = _asset_anchor_row(buf, buf->cursor_row);
+    u32 end_row = _asset_find_end_row(buf, anchor);
+    for (u32 r = end_row + 1; r > anchor; r--)
+    {
+        if (!_doc_delete_line_at(s, buf, r - 1))
+        {
+            break;
+        }
+    }
+    if (buf->cursor_row >= buf->line_count)
+    {
+        buf->cursor_row = buf->line_count - 1;
+    }
+    buf->cursor_col = 0;
+    doc_sel_clear(buf);
 }
 
 static void _ctrl_r_modal(paradise_state_t *s, doc_buffer_t *buf)
@@ -11677,6 +11803,12 @@ void paradise_entry(void)
                 else if (sc == 0x20)  /* Ctrl+D: delete current line */
                 {
                     doc_sel_clear(buf);
+                    if (_line_is_asset(buf, buf->cursor_row))
+                    {
+                        _asset_delete_block(state, buf);
+                        _update_title(state, buf);
+                        goto after_key;
+                    }
                     u8 was_modified = buf->modified;
                     u32 del_row = buf->cursor_row;
                     if (buf->line_count > 1)
@@ -12103,6 +12235,27 @@ void paradise_entry(void)
                             break;
                         }
                         bool was_line_join = (buf->cursor_col == 0 && buf->cursor_row > 0);
+                        if (_line_is_protected_asset(buf, buf->cursor_row))
+                        {
+                            break;   /* never hand-edit an asset tag/body/marker */
+                        }
+                        if (was_line_join && (_line_is_protected_asset(buf, buf->cursor_row - 1)
+                            || (buf->lines[buf->cursor_row - 1]
+                                && buf->lines[buf->cursor_row - 1]->asset_id != 0)))
+                        {
+                            /* don't join into an asset; an empty line just goes away */
+                            if (buf->lines[buf->cursor_row]->len == 0)
+                            {
+                                _doc_delete_line_at(state, buf, buf->cursor_row);
+                                if (buf->cursor_row >= buf->line_count)
+                                {
+                                    buf->cursor_row = buf->line_count - 1;
+                                }
+                                buf->cursor_col = 0;
+                                _update_title(state, buf);
+                            }
+                            break;
+                        }
                         u32 join_row = buf->cursor_row;
                         if (!_undo_in_progress)
                         {
@@ -12164,6 +12317,11 @@ void paradise_entry(void)
                         }
                         bool was_eol_join = (buf->cursor_col >= buf->lines[buf->cursor_row]->len
                                              && buf->cursor_row < buf->line_count - 1);
+                        if (_line_is_protected_asset(buf, buf->cursor_row)
+                            || (was_eol_join && _line_is_protected_asset(buf, buf->cursor_row + 1)))
+                        {
+                            break;   /* never hand-edit an asset tag/body/marker */
+                        }
                         u32 del_row = buf->cursor_row;
                         if (!_undo_in_progress)
                         {
@@ -12241,6 +12399,13 @@ void paradise_entry(void)
                     else
                     {
                         u8 was_modified = buf->modified;
+                        if (!buf->sel_active && _line_is_protected_asset(buf, buf->cursor_row))
+                        {
+                            /* Enter on an asset/marker line: open a fresh line safely outside */
+                            _asset_cursor_below(state, buf);
+                            _update_title(state, buf);
+                            break;
+                        }
                         if (buf->sel_active)
                         {
                             _delete_sel_with_undo(state, buf);
@@ -12270,6 +12435,10 @@ void paradise_entry(void)
                     {
                         u8 was_modified = buf->modified;
                         doc_sel_clear(buf);
+                        if (_line_is_protected_asset(buf, buf->cursor_row))
+                        {
+                            _asset_cursor_below(state, buf);
+                        }
                         if (!_undo_in_progress)
                         {
                             u32 tab_spaces = 4 - (buf->cursor_col % 4);
@@ -12307,6 +12476,10 @@ void paradise_entry(void)
                         && ch >= 0x20 && ch <= 0x7E)
                     {
                         u8 was_modified = buf->modified;
+                        if (!buf->sel_active && _line_is_protected_asset(buf, buf->cursor_row))
+                        {
+                            _asset_cursor_below(state, buf);
+                        }
                         if (buf->sel_active)
                         {
                             _delete_sel_with_undo(state, buf);

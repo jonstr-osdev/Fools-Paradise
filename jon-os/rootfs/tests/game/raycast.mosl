@@ -1,0 +1,299 @@
+
+#include "/lib/events.mosl"
+#include "/lib/math.mosl"
+
+// raycast.mosl -- Wolfenstein/Prelude-style ray caster, built from game_skel.mosl.
+// Renders at RW x RH into g_fb, then upscales into the window canvas.
+
+#define WIN_W 640
+#define WIN_H 480
+
+#define RW 160
+#define RH 120
+
+#define TICKS_PER_SEC_US 1000000
+
+#define SC_ESC   0x01
+#define SC_W     0x11
+#define SC_A     0x1E
+#define SC_S     0x1F
+#define SC_D     0x20
+#define SC_UP    0x48
+#define SC_DOWN  0x50
+#define SC_LEFT  0x4B
+#define SC_RIGHT 0x4D
+
+#define MAP_W 16
+#define MAP_H 16
+
+u32 g_fb[19200];     // RW * RH
+u8  g_map[256];      // MAP_W * MAP_H, 0 = empty, 1..3 = wall type
+u8  g_keys[256];     // held-key state (press sets, release clears)
+
+struct camera_t {
+    f64 dir_x;
+    f64 dir_y;
+    f64 plane_x;     // camera plane, perpendicular to dir; its length sets the FOV
+    f64 plane_y;
+};
+
+struct player_t {
+    u8 name[16];
+    f64 x;
+    f64 y;
+    camera_t camera;
+};
+
+void map_init()
+{
+    for(u64 i = 0; i < 256; i++)
+    {
+        g_map[i] = 0;
+    }
+    for(u64 i = 0; i < MAP_W; i++)
+    {
+        g_map[i] = 1;
+        g_map[(MAP_H - 1) * MAP_W + i] = 1;
+        g_map[i * MAP_W] = 1;
+        g_map[i * MAP_W + (MAP_W - 1)] = 1;
+    }
+    // a few pillars / walls to look at
+    g_map[5 * MAP_W + 5] = 2;
+    g_map[5 * MAP_W + 6] = 2;
+    g_map[9 * MAP_W + 9] = 3;
+    g_map[10 * MAP_W + 9] = 3;
+    g_map[11 * MAP_W + 4] = 2;
+    g_map[7 * MAP_W + 11] = 3;
+}
+
+bool map_solid(f64 fx, f64 fy)
+{
+    i64 mx = (i64)fx;
+    i64 my = (i64)fy;
+    if(fx < 0.0 || fy < 0.0 || mx >= MAP_W || my >= MAP_H)
+    {
+        return true;
+    }
+    return g_map[my * MAP_W + mx] != 0;
+}
+
+u32 wall_color(u64 kind)
+{
+    if(kind == 2) { return 0xFFC04040; }
+    if(kind == 3) { return 0xFF40A040; }
+    return 0xFF4060C0;
+}
+
+// scale an ARGB color by k/256
+u32 shade(u32 c, i64 k)
+{
+    u32 r = (((c >> 16) & 0xFF) * k) >> 8;
+    u32 g = (((c >> 8) & 0xFF) * k) >> 8;
+    u32 b = ((c & 0xFF) * k) >> 8;
+    return 0xFF000000 | (r << 16) | (g << 8) | b;
+}
+
+void render(void *canvas, player_t *player, u64 scale)
+{
+    for(i64 x = 0; x < RW; x++)
+    {
+        f64 cam_x = 2.0 * (f64)x / (f64)RW - 1.0;
+        f64 rdx = player->camera.dir_x + player->camera.plane_x * cam_x;
+        f64 rdy = player->camera.dir_y + player->camera.plane_y * cam_x;
+
+        i64 mx = (i64)player->x;
+        i64 my = (i64)player->y;
+
+        f64 ddx = 1000000000.0;
+        f64 ddy = 1000000000.0;
+        if(rdx != 0.0) { ddx = abs_f(1.0 / rdx); }
+        if(rdy != 0.0) { ddy = abs_f(1.0 / rdy); }
+
+        i64 step_x = 1;
+        i64 step_y = 1;
+        f64 side_x = ((f64)mx + 1.0 - player->x) * ddx;
+        f64 side_y = ((f64)my + 1.0 - player->y) * ddy;
+        if(rdx < 0.0) { step_x = -1; side_x = (player->x - (f64)mx) * ddx; }
+        if(rdy < 0.0) { step_y = -1; side_y = (player->y - (f64)my) * ddy; }
+
+        // DDA grid walk
+        i64 hit = 0;
+        i64 side = 0;
+        u64 kind = 1;
+        i64 guard = 0;
+        while(hit == 0 && guard < 64)
+        {
+            if(side_x < side_y)
+            {
+                side_x += ddx;
+                mx += step_x;
+                side = 0;
+            }
+            else
+            {
+                side_y += ddy;
+                my += step_y;
+                side = 1;
+            }
+            if(mx < 0 || my < 0 || mx >= MAP_W || my >= MAP_H)
+            {
+                hit = 1;
+            }
+            else if(g_map[my * MAP_W + mx] != 0)
+            {
+                hit = 1;
+                kind = g_map[my * MAP_W + mx];
+            }
+            guard++;
+        }
+
+        f64 dist = side_x - ddx;
+        if(side == 1) { dist = side_y - ddy; }
+        if(dist < 0.05) { dist = 0.05; }
+
+        i64 line_h = (i64)((f64)RH / dist);
+        i64 y0 = RH / 2 - line_h / 2;
+        i64 y1 = RH / 2 + line_h / 2;
+        if(y0 < 0) { y0 = 0; }
+        if(y1 >= RH) { y1 = RH - 1; }
+
+        i64 k = 256 - (i64)(dist * 18.0);
+        if(k < 24) { k = 24; }
+        if(side == 1) { k = (k * 3) / 4; }
+        u32 wcol = shade(wall_color(kind), k);
+
+        for(i64 y = 0; y < RH; y++)
+        {
+            u32 col = 0xFF303040;                       // ceiling
+            if(y > y1) { col = 0xFF505050; }            // floor
+            if(y >= y0 && y <= y1) { col = wcol; }      // wall
+            g_fb[y * RW + x] = col;
+        }
+    }
+
+    c::canvas_blit_scaled(canvas, 0, 0, g_fb, RW, RH, scale);
+}
+
+void update(player_t *player, f64 dt)
+{
+    f64 move = 0.0;
+    f64 turn = 0.0;
+    if(g_keys[SC_W] != 0 || g_keys[SC_UP] != 0)    { move += 3.0 * dt; }
+    if(g_keys[SC_S] != 0 || g_keys[SC_DOWN] != 0)  { move -= 3.0 * dt; }
+    if(g_keys[SC_D] != 0 || g_keys[SC_RIGHT] != 0) { turn += 2.0 * dt; }
+    if(g_keys[SC_A] != 0 || g_keys[SC_LEFT] != 0)  { turn -= 2.0 * dt; }
+
+    if(turn != 0.0)
+    {
+        f64 cs = cos_f(turn);
+        f64 sn = sin_f(turn);
+        f64 odx = player->camera.dir_x;
+        f64 opx = player->camera.plane_x;
+        player->camera.dir_x = odx * cs - player->camera.dir_y * sn;
+        player->camera.dir_y = odx * sn + player->camera.dir_y * cs;
+        player->camera.plane_x = opx * cs - player->camera.plane_y * sn;
+        player->camera.plane_y = opx * sn + player->camera.plane_y * cs;
+    }
+
+    if(move != 0.0)
+    {
+        f64 nx = player->x + player->camera.dir_x * move;
+        f64 ny = player->y + player->camera.dir_y * move;
+        if(!map_solid(nx, player->y)) { player->x = nx; }
+        if(!map_solid(player->x, ny)) { player->y = ny; }
+    }
+}
+
+void game()
+{
+    player_t player;
+    u8 *name = "Chester";
+    c::memcpy(&player.name, name, c::strlen(name));
+
+    map_init();
+    for(u64 i = 0; i < 256; i++)
+    {
+        g_keys[i] = 0;
+    }
+
+    player.x = 2.5;
+    player.y = 2.5;
+    player.camera.dir_x = 1.0;
+    player.camera.dir_y = 0.0;
+    player.camera.plane_x = 0.0;
+    player.camera.plane_y = 0.66;     // ~66 degree FOV
+
+    void *win = c::win_current();
+    c::win_resize(win, WIN_W, WIN_H);
+
+    void *canvas = c::win_canvas(win);
+    u64 canvas_w = c::canvas_get_w(canvas);
+    u64 canvas_h = c::canvas_get_h(canvas);
+
+    u64 scale = canvas_w / RW;
+    if(canvas_h / RH < scale) { scale = canvas_h / RH; }
+    if(scale == 0) { scale = 1; }
+
+    bool is_running = true;
+    u64 target_fps = 60; // 0 for uncapped
+    u64 target_frame_us = 0;
+
+    if(target_fps > 0)
+    {
+        target_frame_us = TICKS_PER_SEC_US / target_fps;
+    }
+
+    u64 last_time_us = c::pit_timestamp_us();
+
+    while(!c::win_should_close(win) && is_running)
+    {
+        u64 frame_start_us = c::pit_timestamp_us();
+        u64 delta_us = frame_start_us - last_time_us;
+        last_time_us = frame_start_us;
+
+        event_t event;
+
+        while(ev_poll(&event))
+        {
+            switch(event.type)
+            {
+                case EV_NONE:
+                    break;
+                case EV_KEY_PRESS:
+                    g_keys[event.payload.keys.scancode] = 1;
+                    if(event.payload.keys.scancode == SC_ESC)
+                    {
+                        is_running = false;
+                    }
+                    break;
+
+                case EV_KEY_RELEASE:
+                    g_keys[event.payload.keys.scancode] = 0;
+                    break;
+
+                case EV_MOUSE_BUTTON:
+                    break;
+
+                case EV_MOUSE_SCROLL:
+                    break;
+
+                case EV_MOUSE_MOVE:
+                    break;
+
+                case EV_MSG:
+                    break;
+            }
+        }
+
+        update(&player, (f64)delta_us / 1000000.0);
+        render(canvas, &player, scale);
+        frame_present(canvas);
+
+        if(target_fps > 0)
+        {
+            frame_wait_until(frame_start_us + target_frame_us);
+        }
+    }
+}
+
+game;

@@ -8,12 +8,19 @@
 
 #include "usb.h"
 #include "usb_hid.h"
+#include "usb_msc.h"
 #include "xhci.h"
 #include "../dbg.h"
 #include "../stdlib/string.h"
 #include "../mm/pmm.h"
 
 static usb_device_t usb_devices[MAX_USB_DEVICES];
+
+static void usb_class_transfer_callback(u8 slot_id, u8 ep_dci, u32 cc, u16 remainder)
+{
+    usb_hid_process_transfer_event(slot_id, ep_dci, cc, remainder);
+    usb_msc_process_transfer_event(slot_id, ep_dci, cc, remainder);
+}
 
 /* ---- DMA buffer for descriptor reads (reusable, one enumeration at a time) ---- */
 static u8 __attribute__((aligned(4096))) desc_buf[512];
@@ -148,10 +155,16 @@ static bool usb_configure_endpoints(u8 slot_id, usb_device_t *dev)
     u32 add_flags = (1u << 0);    /* always add Slot Context */
     u8 max_dci = 1;               /* at minimum, EP0 is DCI 1 */
 
-    /* iterate interfaces and endpoints, set up endpoint contexts */
+    /* iterate interfaces we support (HID boot + MSC BOT) and set up endpoints */
     for (u8 i = 0; i < dev->num_interfaces; i++)
     {
         usb_iface_info_t *ii = &dev->interfaces[i];
+        bool is_msc = (ii->iclass == 0x08 && ii->subclass == 0x06 && ii->protocol == 0x50);
+        bool is_hid = (ii->iclass == 0x03 && ii->subclass == 0x01);
+        if (!is_msc && !is_hid)
+        {
+            continue;
+        }
         for (u8 e = 0; e < ii->num_endpoints && e < MAX_USB_ENDPOINTS; e++)
         {
             usb_ep_info_t *ep = &ii->endpoints[e];
@@ -285,7 +298,8 @@ bool usb_enumerate_port(u8 port)
     dev->slot_id = (u8)slot_id;
     dev->port = port;
     dev->speed = speed;
-    dev->max_packet_size = (speed == USB_SPEED_LOW) ? 8 : 64;
+    dev->max_packet_size = (speed == USB_SPEED_LOW) ? 8 :
+                           (speed >= USB_SPEED_SUPER ? 512 : 64);
 
     /* ---- T-R1-04: Read device descriptor ---- */
     if (!usb_get_descriptor((u8)slot_id, USB_DESC_DEVICE, 0, desc_buf, 18))
@@ -302,12 +316,17 @@ bool usb_enumerate_port(u8 port)
     dbg_printf("USB: device desc: VID=0x%x PID=0x%x class=%x maxpkt0=%d\r\n",
                dev->vid, dev->pid, dev->device_class, dd->bMaxPacketSize0);
 
-    /* update EP0 max packet size if different */
-    if (dd->bMaxPacketSize0 != 0 && dd->bMaxPacketSize0 != dev->max_packet_size)
+    /* update EP0 max packet size if different (USB 3.x encodes exponent 2^N) */
+    u16 desc_ep0 = dd->bMaxPacketSize0;
+    if (speed >= USB_SPEED_SUPER && desc_ep0 <= 16)
+    {
+        desc_ep0 = (u16)(1u << desc_ep0);
+    }
+    if (desc_ep0 != 0 && desc_ep0 != dev->max_packet_size)
     {
         dbg_printf("USB: EP0 maxpkt mismatch: had=%d dev=%d (skipping evaluate context)\r\n",
-                   dev->max_packet_size, dd->bMaxPacketSize0);
-        dev->max_packet_size = dd->bMaxPacketSize0;
+                   dev->max_packet_size, desc_ep0);
+        dev->max_packet_size = desc_ep0;
         /* NOTE: Evaluate Context should be issued here. For QEMU mouse on High Speed,
            the controller already accepted 64 and device reports 8. The controller
            will handle smaller packets fine. Full correctness requires Evaluate Context. */
@@ -340,6 +359,23 @@ bool usb_enumerate_port(u8 port)
     /* parse interface and endpoint descriptors */
     usb_parse_config_descriptor(dev, desc_buf, total_len);
 
+    bool has_supported = false;
+    for (u8 i = 0; i < dev->num_interfaces; i++)
+    {
+        usb_iface_info_t *ii = &dev->interfaces[i];
+        if ((ii->iclass == 0x08 && ii->subclass == 0x06 && ii->protocol == 0x50) ||
+            (ii->iclass == 0x03 && ii->subclass == 0x01))
+        {
+            has_supported = true;
+            break;
+        }
+    }
+    if (!has_supported)
+    {
+        dbg_printf("USB: skipping unsupported device slot=%d\r\n", slot_id);
+        return false;
+    }
+
     /* ---- SET_CONFIGURATION ---- */
     if (!usb_set_configuration((u8)slot_id, dev->config_value))
     {
@@ -358,10 +394,18 @@ bool usb_enumerate_port(u8 port)
 
     dev->configured = 1;
 
+    /* One per-slot dispatcher lets HID and mass storage share xHCI events. */
+    xhci_set_transfer_callback((u8)slot_id, usb_class_transfer_callback);
+
     /* ---- HID boot device detection (mouse + keyboard) ---- */
     for (u8 i = 0; i < dev->num_interfaces; i++)
     {
         usb_iface_info_t *ii = &dev->interfaces[i];
+        if (ii->iclass == 0x08 && ii->subclass == 0x06 && ii->protocol == 0x50)
+        {
+            (void)usb_msc_init((u8)slot_id, ii);
+            continue;
+        }
         if (ii->iclass != 0x03 || ii->subclass != 0x01)
         {
             continue;

@@ -16,6 +16,7 @@
 #include "../dbg.h"
 #include "../event/event.h"
 #include "../video/console.h"
+#include "../video/cursor.h"
 
 static input_state_t input;
 
@@ -32,11 +33,28 @@ void input_init(u32 screen_width, u32 screen_height)
     dbg_printf("Input: init %dx%d\r\n", screen_width, screen_height);
 }
 
+static i32 accel_delta(i32 d)
+{
+    i32 a = (d < 0) ? -d : d;
+    if (a <= 2)
+    {
+        return d;
+    }
+    if (a <= 6)
+    {
+        return (d * 3) / 2;
+    }
+    return d * 2;
+}
+
 void input_mouse_delta(i32 dx, i32 dy)
 {
     event_t ev;
     i32 max_x = 0;
     i32 max_y = 0;
+
+    dx = accel_delta(dx);
+    dy = accel_delta(dy);
 
     input.x += dx;
     input.y += dy;
@@ -73,6 +91,7 @@ void input_mouse_delta(i32 dx, i32 dy)
     ev.mouse_move.dx = dx;
     ev.mouse_move.dy = dy;
     event_post_wm(&ev);
+    cursor_update();
 }
 
 void input_mouse_button(u8 button, bool pressed)

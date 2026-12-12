@@ -154,13 +154,6 @@ static const char hid_usage_to_ascii_shifted[256] = {
     [0x36] = '<', [0x37] = '>', [0x38] = '?',
 };
 
-/* ---- IRQ callback for non-EP0 transfer events on this slot ---- */
-
-static void hid_xfer_callback(u8 slot_id, u8 ep_dci, u32 cc, u16 remainder)
-{
-    usb_hid_process_transfer_event(slot_id, ep_dci, cc, remainder);
-}
-
 /* ---- HID class-specific control transfer helpers ---- */
 
 static bool hid_set_protocol(u8 slot_id, u8 interface_num, u8 protocol)
@@ -232,9 +225,6 @@ bool usb_hid_init_mouse(u8 slot_id, u8 interface_num, u8 ep_addr,
     }
     memset(hid_mouse.dma_buffer, 0, 4096);
 
-    /* install transfer callback on this slot */
-    xhci_set_transfer_callback(slot_id, hid_xfer_callback);
-
     hid_mouse.active = 1;
     dbg_printf("USB HID: mouse activated on slot %d (dci=%d)\r\n",
                slot_id, hid_mouse.ep_dci);
@@ -251,9 +241,17 @@ bool usb_hid_init_mouse(u8 slot_id, u8 interface_num, u8 ep_addr,
 
 void usb_hid_process_transfer_event(u8 slot_id, u8 ep_dci, u32 cc, u16 remainder)
 {
+    bool keyboard_event = hid_keyboard.active &&
+        slot_id == hid_keyboard.slot_id && ep_dci == hid_keyboard.ep_dci;
+    bool mouse_event = hid_mouse.active &&
+        slot_id == hid_mouse.slot_id && ep_dci == hid_mouse.ep_dci;
+    if (!keyboard_event && !mouse_event)
+    {
+        return;
+    }
+
     /* dispatch to keyboard handler */
-    if (hid_keyboard.active &&
-        slot_id == hid_keyboard.slot_id && ep_dci == hid_keyboard.ep_dci)
+    if (keyboard_event)
     {
         u16 actual_len = hid_keyboard.max_packet - remainder;
 
@@ -414,19 +412,6 @@ kbd_reenqueue:
     }
 
     /* dispatch to mouse handler */
-    if (!hid_mouse.active)
-    {
-        dbg_printf("USB HID: xfer event but no active device\r\n");
-        return;
-    }
-
-    if (slot_id != hid_mouse.slot_id || ep_dci != hid_mouse.ep_dci)
-    {
-        dbg_printf("USB HID: xfer event slot=%d dci=%d (expected %d/%d)\r\n",
-                   slot_id, ep_dci, hid_mouse.slot_id, hid_mouse.ep_dci);
-        return;
-    }
-
     u16 actual_len = hid_mouse.max_packet - remainder;
 
     if (cc != CC_SUCCESS && cc != CC_SHORT_PACKET)
@@ -534,8 +519,6 @@ bool usb_hid_init_keyboard(u8 slot_id, u8 interface_num, u8 ep_addr,
         return false;
     }
     memset(hid_keyboard.dma_buffer, 0, 4096);
-
-    xhci_set_transfer_callback(slot_id, hid_xfer_callback);
 
     hid_keyboard.active = 1;
     dbg_printf("USB HID KBD: keyboard activated on slot %d (dci=%d)\r\n",

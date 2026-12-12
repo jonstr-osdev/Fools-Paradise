@@ -409,6 +409,30 @@ static void wrap_usb(void)
     cmd_execute("usb");
 }
 
+static void wrap_drive(const char *args)
+{
+    char buf[CMD_MAX_LEN];
+    if (args && args[0])
+    {
+        snprintf(buf, sizeof(buf), "drive %s", args);
+    }
+    else
+    {
+        snprintf(buf, sizeof(buf), "drive");
+    }
+    cmd_execute(buf);
+}
+
+static void wrap_ro(void)
+{
+    cmd_execute("ro");
+}
+
+static void wrap_rw(void)
+{
+    cmd_execute("rw");
+}
+
 static void wrap_echo(const char *msg)
 {
     char buf[CMD_MAX_LEN];
@@ -1153,6 +1177,9 @@ MOSL_EXPORT_NAMED("rm",       wrap_rm,       "(str file) -> U0");
 MOSL_EXPORT_NAMED("mv",       wrap_mv,       "(str src, str dst) -> U0");
 MOSL_EXPORT_NAMED("browse",   wrap_browse,   "() -> U0");
 MOSL_EXPORT_NAMED("usb",      wrap_usb,      "() -> U0");
+MOSL_EXPORT_NAMED("drive",    wrap_drive,    "(str args = \"\") -> U0");
+MOSL_EXPORT_NAMED("ro",       wrap_ro,       "() -> U0");
+MOSL_EXPORT_NAMED("rw",       wrap_rw,       "() -> U0");
 MOSL_EXPORT_NAMED("popup",    wrap_popup,    "(str code) -> i32");
 
 /* ---- PMT callback: blocking keyboard input for the JIT REPL ---- */

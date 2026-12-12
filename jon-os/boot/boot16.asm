@@ -573,6 +573,9 @@ _get_drive_params_16r:
 
     mov ax, BOOT_INFO_SEG
     mov es, ax
+    mov al, [_boot_drive]
+    mov [es:BOOT_INFO_BOOT_DRIVE_OFF], al
+    mov byte [es:BOOT_INFO_BOOT_DRIVE_OFF + 1], 0
     mov di, BOOT_INFO_DRIVE_OFF
     mov cx, DRIVE_PARAMS_BUF_SIZE
     xor al, al
@@ -600,6 +603,9 @@ _get_drive_params_16r:
     mov di, BOOT_INFO_DRIVE_OFF         ; ES:DI = dest
     mov cx, DRIVE_PARAMS_BUF_SIZE
     rep movsb
+    mov ax, BOOT_INFO_SEG
+    mov es, ax
+    mov byte [es:BOOT_INFO_BOOT_DRIVE_OFF + 1], 1
 
 .drive_done:
     popa

@@ -29,6 +29,7 @@ typedef struct {
  *   0x1000   E820 count    (u32)
  *   0x1004   (padding)
  *   0x1010   VBE mode info (vbe_info_t, 13 bytes)
+ *   0x101D   BIOS boot drive number (u8) and valid flag (u8)
  *   0x2000   drive params  (30 bytes, raw INT 13h AH=48h result)
  */
 typedef struct {
@@ -37,11 +38,15 @@ typedef struct {
     uint32_t       e820_count;              /* 0x1000 */
     uint8_t        _pad1[12];               /* fill to 0x1010 */
     vbe_info_t     vbe;                     /* 0x1010 -- 13 bytes (see vbe_info.h) */
-    uint8_t        _pad2[0x2000 - 0x101D];  /* fill to 0x2000 */
+    uint8_t        boot_drive;              /* 0x101D -- BIOS DL when valid */
+    uint8_t        boot_drive_valid;        /* 0x101E -- zero for Multiboot */
+    uint8_t        _pad2[0x2000 - 0x101F];  /* fill to 0x2000 */
     uint8_t        drive_params[30];        /* 0x2000 */
 } __attribute__((packed)) boot_info_t;
 _Static_assert(__builtin_offsetof(boot_info_t, e820_count) == 0x1000, "e820_count must be at 0x1000");
 _Static_assert(__builtin_offsetof(boot_info_t, vbe) == 0x1010, "vbe must be at 0x1010");
+_Static_assert(__builtin_offsetof(boot_info_t, boot_drive) == 0x101D, "boot_drive must be at 0x101D");
+_Static_assert(__builtin_offsetof(boot_info_t, boot_drive_valid) == 0x101E, "boot_drive_valid must be at 0x101E");
 _Static_assert(__builtin_offsetof(boot_info_t, drive_params) == 0x2000, "drive_params must be at 0x2000");
 
 #endif /* BOOT_INFO_H */

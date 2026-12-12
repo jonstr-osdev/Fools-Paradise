@@ -14,13 +14,18 @@ static inline void test_exit(uint8_t code)
     outb(TEST_EXIT_PORT, code);
 }
 
+static inline void dbg_char(char c)
+{
+    outb(DBG_SERIAL_PORT, (uint8_t)c);
+    serial_putchar(c);
+    dbg_ring_putc(c);
+}
+
 static inline void dbg_serial(const char *s)
 {
     while (*s)
     {
-        outb(DBG_SERIAL_PORT, (uint8_t)*s);
-        serial_putchar(*s);
-        s++;
+        dbg_char(*s++);
     }
 }
 
@@ -53,12 +58,6 @@ static inline void dbg_hex64(unsigned long long v)
 }
 
 /* ---- dbg_printf: formatted debug output to serial port ---- */
-
-static inline void dbg_char(char c)
-{
-    outb(DBG_SERIAL_PORT, (uint8_t)c);
-    serial_putchar(c);
-}
 
 static inline void dbg_emit(char c, void *ctx)
 {

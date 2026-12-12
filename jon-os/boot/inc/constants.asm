@@ -77,6 +77,7 @@ BOOT_INFO_SEG           equ 0x7000
 BOOT_INFO_E820_OFF      equ 0x0000      ; E820 entries      -> phys 0x70000
 BOOT_INFO_E820_CNT_OFF  equ 0x1000      ; entry count (u32) -> phys 0x71000
 BOOT_INFO_VBE_OFF       equ 0x1010      ; VBE mode info     -> phys 0x71010
+BOOT_INFO_BOOT_DRIVE_OFF equ 0x101D      ; BIOS DL + valid flag -> phys 0x7101D
 BOOT_INFO_DRIVE_OFF     equ 0x2000      ; drive params      -> phys 0x72000
 
 ; vbe_info_t field offsets within BOOT_INFO_VBE_OFF
@@ -99,6 +100,7 @@ BOOT_INFO_BASE          equ 0x70000
 BOOT_INFO_E820_ADDR     equ 0x70000     ; E820 memory map entries
 BOOT_INFO_E820_COUNT    equ 0x71000     ; entry count (u32)
 BOOT_INFO_VBE_ADDR      equ 0x71010     ; VBE mode info
+BOOT_INFO_BOOT_DRIVE_ADDR equ 0x7101D    ; BIOS DL and valid flag
 BOOT_INFO_DRIVE_ADDR    equ 0x72000     ; drive parameters
 
 

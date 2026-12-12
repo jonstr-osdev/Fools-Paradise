@@ -440,7 +440,8 @@ int ahci_init(void)
         volatile uint8_t *port_base = ahci.abar + 0x100 + (p * 0x80);
         if (port_init(port_base, p))
         {
-            /* register as active storage backend */
+            /* Register this backend and preserve the current AHCI default. */
+            storage_register_device(&ahci_ops, "AHCI", STORAGE_KIND_AHCI, 0);
             storage_set_ops(&ahci_ops);
             ahci.initialized = true;
             dbg_printf("AHCI: storage backend active (port %d)\r\n", p);

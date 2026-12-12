@@ -13,12 +13,27 @@
 #define PS2_CMD_ENABLE_AUX      0xA8
 #define PS2_CMD_WRITE_MOUSE     0xD4
 
+/* ---- PS/2 controller status & config bits ---- */
+
+#define PS2_STATUS_OBF              0x01
+#define PS2_STATUS_IBF              0x02
+#define PS2_STATUS_AUX_DATA         0x20
+#define PS2_CFG_AUX_IRQ_ENABLE      0x02
+#define PS2_CFG_AUX_CLOCK_DIS       0x20
+
 /* ---- PS/2 mouse device commands ---- */
 
-#define MOUSE_CMD_SET_DEFAULTS      0xF6
-#define MOUSE_CMD_SET_SAMPLE_RATE   0xF3
+#define MOUSE_CMD_SET_SCALING_1_1   0xE6
+#define MOUSE_CMD_SET_RESOLUTION    0xE8
 #define MOUSE_CMD_GET_DEVICE_ID     0xF2
+#define MOUSE_CMD_SET_SAMPLE_RATE   0xF3
 #define MOUSE_CMD_ENABLE_REPORTING  0xF4
+#define MOUSE_CMD_DISABLE_REPORTING 0xF5
+#define MOUSE_CMD_SET_DEFAULTS      0xF6
+#define MOUSE_CMD_RESET             0xFF
+
+#define MOUSE_RESP_ACK              0xFA
+#define MOUSE_RESP_BAT_OK           0xAA
 
 /* ---- PS/2 mouse protocol bits ---- */
 
@@ -27,10 +42,6 @@
 #define MOUSE_BYTE0_OVERFLOW        0xC0
 #define MOUSE_BYTE0_X_SIGN          0x10
 #define MOUSE_BYTE0_Y_SIGN          0x20
-
-/* ---- PS/2 controller config bits ---- */
-
-#define PS2_CFG_AUX_IRQ_ENABLE      0x02
 
 /* ---- scancode constants ---- */
 

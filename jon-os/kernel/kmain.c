@@ -32,6 +32,7 @@
 #include "arch/acpi.h"
 #include "arch/smp.h"
 #include "drivers/ahci.h"
+#include "drivers/ata.h"
 #include "drivers/hda.h"
 #include "drivers/bga.h"
 #include "drivers/serial.h"
@@ -42,6 +43,55 @@
 #define SECS_PER_MINUTE         60
 
 static vbe_info_t *vbe_boot_info = NULL;
+
+static void select_bios_boot_storage(const boot_info_t *info)
+{
+    if (!info || !info->boot_drive_valid)
+    {
+        return; /* Multiboot and older boot paths keep the existing backend default. */
+    }
+
+    const uint8_t *params = info->drive_params;
+    uint16_t bytes_per_sector = (uint16_t)params[24] | ((uint16_t)params[25] << 8);
+    uint64_t sectors = 0;
+    for (int i = 7; i >= 0; i--)
+    {
+        sectors = (sectors << 8) | params[16 + i];
+    }
+
+    int index = (params[0] >= 26 && sectors != 0)
+        ? storage_find_device_by_geometry(sectors, bytes_per_sector)
+        : STORAGE_DEVICE_NONE;
+    if (index == STORAGE_DEVICE_NONE || storage_select_device(index) != 0)
+    {
+        dbg_serial("STORAGE: BIOS media geometry sectors=");
+        dbg_hex32((uint32_t)(sectors >> 32));
+        dbg_hex32((uint32_t)sectors);
+        dbg_serial(" bytes-per-sector=");
+        dbg_hex32(bytes_per_sector);
+        dbg_serial(" inventory:");
+        for (int i = 0; i < storage_get_device_count(); i++)
+        {
+            uint64_t found_sectors = 0;
+            (void)storage_get_device_info(i, (0), 0, (0), (0), (0), &found_sectors);
+            dbg_serial(" [");
+            dbg_hex32((uint32_t)i);
+            dbg_serial(" ");
+            dbg_hex32((uint32_t)(found_sectors >> 32));
+            dbg_hex32((uint32_t)found_sectors);
+            dbg_serial("]");
+        }
+        dbg_serial("\r\n");
+        dbg_serial("STORAGE: BIOS boot drive could not be matched uniquely; disabling default disk\r\n");
+        storage_set_ops((0));
+        return;
+    }
+
+    storage_mark_boot_device(index);
+    dbg_serial("STORAGE: selected BIOS boot drive backend index ");
+    dbg_hex32((uint32_t)index);
+    dbg_serial("\r\n");
+}
 
 uint32_t get_framebuffer(void)
 {
@@ -113,10 +163,15 @@ void kmain(boot_info_t *boot_info)
     }
 
     /* input detection: keyboard always, USB mouse primary, PS/2 fallback */
+    con_puts("Boot: init input/USB...\n");
     input_detect_and_init();
 
     /* AHCI -- if found, replaces ATA PIO as storage backend */
+    con_puts("Boot: init AHCI/storage...\n");
     ahci_init();
+
+    /* If BIOS booted from a uniquely identifiable disk, make it the FPFS default. */
+    select_bios_boot_storage(boot_info);
 
     /* Intel HD Audio */
     hda_init();

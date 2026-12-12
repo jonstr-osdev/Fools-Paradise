@@ -26,6 +26,7 @@
 #include "lang/lang.h"
 #include "fs/fpfs.h"
 #include "drivers/xhci.h"
+#include "drivers/ata.h"
 #include "drivers/input.h"
 #include "dbg.h"
 
@@ -64,6 +65,7 @@ static void cmd_run(const char *args);
 static void cmd_usb(const char *args);
 static void cmd_ro(const char *args);
 static void cmd_rw(const char *args);
+static void cmd_drive(const char *args);
 
 /* ---- command table ---- */
 
@@ -96,6 +98,7 @@ static cmd_t commands[] = {
     {"mv",       cmd_mv,       "mv <src> <dst> - Rename or move a file"},
     {"run",      cmd_run,      "run <file> - Compile and load a MOSL file"},
     {"usb",      cmd_usb,      "Show USB/xHCI controller and device status"},
+    {"drive",    cmd_drive,    "drive [select <index>] - list or select a storage drive"},
     {"ro",       cmd_ro,       "ro - refuse FPFS writes"},
     {"rw",       cmd_rw,       "rw - allow writes inside the mounted FPFS partition"},
     {0, 0, 0}
@@ -1144,6 +1147,68 @@ static void cmd_usb(const char *args)
             printf("  Port %u: connected  speed=%s  PORTSC=0x%X\n", p, sp, portsc);
         }
     }
+}
+
+static void cmd_drive(const char *args)
+{
+    while (*args == ' ')
+    {
+        args++;
+    }
+    if (strncmp(args, "select", 6) == 0 && (args[6] == ' ' || args[6] == '\0'))
+    {
+        args += 6;
+        while (*args == ' ')
+        {
+            args++;
+        }
+        if (!*args)
+        {
+            con_puts("Usage: drive select <index>\n");
+            return;
+        }
+        int index = 0;
+        while (*args >= '0' && *args <= '9')
+        {
+            index = index * 10 + (*args++ - '0');
+        }
+        while (*args == ' ')
+        {
+            args++;
+        }
+        if (*args || fpfs_select_storage(index) != 0)
+        {
+            con_puts_color("Drive selection failed; the previous drive remains selected.\n", THEME_ERROR);
+            return;
+        }
+        printf("Mounted storage drive %d read-only. Use rw only when you intend to write.\n", index);
+        return;
+    }
+    if (*args && strcmp(args, "list") != 0)
+    {
+        con_puts("Usage: drive [list | select <index>]\n");
+        return;
+    }
+
+    int active = storage_get_active_device();
+    int boot = storage_get_boot_device();
+    for (int i = 0; i < storage_get_device_count(); i++)
+    {
+        char name[STORAGE_DEVICE_NAME_MAX];
+        uint8_t kind = 0;
+        int removable = 0, ready = 0;
+        uint64_t sectors = 0;
+        if (storage_get_device_info(i, name, sizeof(name), &kind, &removable,
+                                    &ready, &sectors) != 0)
+        {
+            continue;
+        }
+        printf("%c%c %d: %-16s %s%s sectors=%llu kind=%u\n",
+               i == active ? '*' : ' ', i == boot ? 'B' : ' ', i, name,
+               ready ? "ready" : "not-ready", removable ? " removable" : "",
+               sectors, kind);
+    }
+    con_puts("Select with: drive select <index>\n");
 }
 
 /* ---- run <file> -- compile and load a MOSL source file ---- */

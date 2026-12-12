@@ -22,6 +22,19 @@ static const storage_ops_t ata_pio_ops = {
     .sector_count  = ata_pio_sector_count,
 };
 
+typedef struct {
+    const storage_ops_t *ops;
+    char name[STORAGE_DEVICE_NAME_MAX];
+    uint8_t kind;
+    uint8_t removable;
+} storage_device_t;
+
+static storage_device_t storage_devices[STORAGE_MAX_DEVICES] = {
+    { &ata_pio_ops, "ATA PIO", STORAGE_KIND_ATA_PIO, 0 }
+};
+static int storage_device_count = 1;
+static int active_device = 0;
+static int boot_device = STORAGE_DEVICE_NONE;
 static const storage_ops_t *active_ops = &ata_pio_ops;
 static int storage_read_only = 1;
 
@@ -33,6 +46,24 @@ const storage_ops_t *storage_get_ops(void)
 void storage_set_ops(const storage_ops_t *ops)
 {
     active_ops = ops;
+    active_device = STORAGE_DEVICE_NONE;
+    if (ops)
+    {
+        for (int i = 0; i < storage_device_count; i++)
+        {
+            if (storage_devices[i].ops == ops)
+            {
+                active_device = i;
+                break;
+            }
+        }
+        if (active_device == STORAGE_DEVICE_NONE)
+        {
+            active_device = storage_register_device(ops, "Storage", STORAGE_KIND_OTHER, 0);
+        }
+    }
+    storage_set_write_window(0, 0);
+    storage_set_read_only(1);
 }
 
 uint64_t storage_get_sector_count(void)
@@ -42,6 +73,139 @@ uint64_t storage_get_sector_count(void)
         return 0;
     }
     return active_ops->sector_count();
+}
+
+int storage_register_device(const storage_ops_t *ops, const char *name,
+                            uint8_t kind, int removable)
+{
+    if (!ops || !ops->read_sectors || !ops->sector_count)
+    {
+        return STORAGE_DEVICE_NONE;
+    }
+
+    for (int i = 0; i < storage_device_count; i++)
+    {
+        if (storage_devices[i].ops == ops)
+        {
+            if (name && *name)
+            {
+                strncpy(storage_devices[i].name, name, STORAGE_DEVICE_NAME_MAX - 1);
+                storage_devices[i].name[STORAGE_DEVICE_NAME_MAX - 1] = '\0';
+            }
+            storage_devices[i].kind = kind;
+            storage_devices[i].removable = removable != 0;
+            return i;
+        }
+    }
+
+    if (storage_device_count >= STORAGE_MAX_DEVICES)
+    {
+        return STORAGE_DEVICE_NONE;
+    }
+
+    int index = storage_device_count++;
+    storage_devices[index].ops = ops;
+    storage_devices[index].kind = kind;
+    storage_devices[index].removable = removable != 0;
+    strncpy(storage_devices[index].name, (name && *name) ? name : "Storage",
+            STORAGE_DEVICE_NAME_MAX - 1);
+    storage_devices[index].name[STORAGE_DEVICE_NAME_MAX - 1] = '\0';
+    return index;
+}
+
+int storage_get_device_count(void)
+{
+    return storage_device_count;
+}
+
+int storage_get_active_device(void)
+{
+    return active_device;
+}
+
+int storage_get_boot_device(void)
+{
+    return boot_device;
+}
+
+int storage_get_device_info(int index, char *name, uint32_t name_cap,
+                            uint8_t *kind, int *removable, int *ready,
+                            uint64_t *sector_count)
+{
+    if (index < 0 || index >= storage_device_count)
+    {
+        return -1;
+    }
+
+    storage_device_t *dev = &storage_devices[index];
+    uint64_t sectors = dev->ops->sector_count ? dev->ops->sector_count() : 0;
+    if (name && name_cap > 0)
+    {
+        strncpy(name, dev->name, name_cap - 1);
+        name[name_cap - 1] = '\0';
+    }
+    if (kind)
+    {
+        *kind = dev->kind;
+    }
+    if (removable)
+    {
+        *removable = dev->removable;
+    }
+    if (ready)
+    {
+        *ready = sectors > 0;
+    }
+    if (sector_count)
+    {
+        *sector_count = sectors;
+    }
+    return 0;
+}
+
+int storage_find_device_by_geometry(uint64_t sectors, uint32_t sector_size)
+{
+    if (sectors == 0 || sector_size != 512)
+    {
+        return STORAGE_DEVICE_NONE;
+    }
+
+    int match = STORAGE_DEVICE_NONE;
+    for (int i = 0; i < storage_device_count; i++)
+    {
+        const storage_ops_t *ops = storage_devices[i].ops;
+        if (ops && ops->sector_count && ops->sector_count() == sectors)
+        {
+            if (match != STORAGE_DEVICE_NONE)
+            {
+                return STORAGE_DEVICE_NONE; /* ambiguous; do not guess */
+            }
+            match = i;
+        }
+    }
+    return match;
+}
+
+int storage_select_device(int index)
+{
+    if (index < 0 || index >= storage_device_count)
+    {
+        return -1;
+    }
+    active_device = index;
+    active_ops = storage_devices[index].ops;
+    storage_set_write_window(0, 0);
+    storage_set_read_only(1);
+    return 0;
+}
+
+void storage_mark_boot_device(int index)
+{
+    if (index < 0 || index >= storage_device_count)
+    {
+        return;
+    }
+    boot_device = index;
 }
 
 void storage_set_read_only(int read_only)

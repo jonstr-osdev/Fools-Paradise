@@ -8,11 +8,17 @@
 #ifndef SERIAL_H
 #define SERIAL_H
 
-#define COM1_PORT   0x3F8
+#include <stdint.h>
 
-void serial_init(void);
-void serial_putchar(char c);
-void serial_puts(const char *s);
-void dbg_log(const char *s);
+#define COM1_PORT   0x3F8
+#define DBG_RING_SIZE 65536U
+
+void     serial_init(void);
+void     serial_putchar(char c);
+void     serial_puts(const char *s);
+void     dbg_log(const char *s);
+void     dbg_ring_putc(char c);
+uint32_t dbg_ring_read(uint8_t *dst, uint32_t max, uint64_t *cursor);
+uint32_t dbg_ring_tail(uint8_t *dst, uint32_t max);
 
 #endif /* SERIAL_H */

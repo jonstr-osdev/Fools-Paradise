@@ -8,8 +8,11 @@
 
 #include "serial.h"
 #include "../arch/io.h"
+#include "../arch/asm.h"
 
 static int g_serial_init = 0;
+static uint8_t g_dbg_ring[DBG_RING_SIZE];
+static volatile uint64_t g_dbg_write_pos = 0;
 
 void serial_init(void)
 {
@@ -47,12 +50,72 @@ void serial_puts(const char *s)
     }
 }
 
+void dbg_ring_putc(char c)
+{
+    uint64_t flags = cpu_save_cli();
+    g_dbg_ring[g_dbg_write_pos & (DBG_RING_SIZE - 1U)] = (uint8_t)c;
+    g_dbg_write_pos++;
+    cpu_restore_flags(flags);
+}
+
+uint32_t dbg_ring_read(uint8_t *dst, uint32_t max, uint64_t *cursor)
+{
+    if (!dst || max == 0 || !cursor)
+    {
+        return 0;
+    }
+
+    uint64_t flags = cpu_save_cli();
+    uint64_t w = g_dbg_write_pos;
+    uint64_t oldest = (w > DBG_RING_SIZE) ? (w - DBG_RING_SIZE) : 0;
+    if (*cursor < oldest)
+    {
+        *cursor = oldest;
+    }
+    if (*cursor >= w)
+    {
+        cpu_restore_flags(flags);
+        return 0;
+    }
+
+    uint64_t avail = w - *cursor;
+    uint32_t n = (avail > max) ? max : (uint32_t)avail;
+    for (uint32_t i = 0; i < n; i++)
+    {
+        dst[i] = g_dbg_ring[(*cursor + i) & (DBG_RING_SIZE - 1U)];
+    }
+    *cursor += n;
+    cpu_restore_flags(flags);
+    return n;
+}
+
+uint32_t dbg_ring_tail(uint8_t *dst, uint32_t max)
+{
+    if (!dst || max == 0)
+    {
+        return 0;
+    }
+
+    uint64_t flags = cpu_save_cli();
+    uint64_t w = g_dbg_write_pos;
+    uint64_t avail = (w > DBG_RING_SIZE) ? DBG_RING_SIZE : w;
+    uint32_t n = (avail > max) ? max : (uint32_t)avail;
+    uint64_t start = w - n;
+    for (uint32_t i = 0; i < n; i++)
+    {
+        dst[i] = g_dbg_ring[(start + i) & (DBG_RING_SIZE - 1U)];
+    }
+    cpu_restore_flags(flags);
+    return n;
+}
+
 void dbg_log(const char *s)
 {
     while (*s)
     {
         outb(0xE9, (uint8_t)*s);
         serial_putchar(*s);
+        dbg_ring_putc(*s);
         s++;
     }
 }

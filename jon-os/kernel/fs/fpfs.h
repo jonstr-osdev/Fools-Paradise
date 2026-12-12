@@ -135,6 +135,7 @@ typedef struct {
 
 /* init & mount */
 int  fpfs_init(void);                           /* mount partition at LBA 33 */
+int  fpfs_select_storage(int index);            /* select and mount, rolling back on failure */
 int  fpfs_set_read_only(int read_only);
 int  fpfs_is_read_only(void);
 
@@ -145,6 +146,7 @@ int  fpfs_find(uint32_t dir_lba, uint32_t dir_secs, const char *name, fpfs_diren
 int  fpfs_read(const fpfs_dirent_t *ent, void *buf, uint32_t max_bytes);
 int  fpfs_create(uint32_t dir_lba, uint32_t dir_secs, const char *name, const void *data, uint32_t size);
 int  fpfs_write(uint32_t dir_lba, uint32_t dir_secs, const char *name, const void *data, uint32_t size);
+int  fpfs_write_at(const fpfs_dirent_t *ent, uint32_t offset, const void *data, uint32_t size);
 int  fpfs_mkdir(uint32_t dir_lba, uint32_t dir_secs, const char *name);
 int  fpfs_delete(uint32_t dir_lba, uint32_t dir_secs, const char *name);
 int  fpfs_rename(uint32_t dir_lba, uint32_t dir_secs, const char *old_name, const char *new_name);

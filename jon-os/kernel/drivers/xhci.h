@@ -43,6 +43,7 @@
 #define XHCI_PORTSC_PED        (1u << 1)   /* Port Enabled/Disabled         */
 #define XHCI_PORTSC_OCA        (1u << 3)   /* Over-current Active           */
 #define XHCI_PORTSC_PR         (1u << 4)   /* Port Reset                    */
+#define XHCI_PORTSC_PLS_MASK   (0xFu << 5) /* Port Link State               */
 #define XHCI_PORTSC_PP         (1u << 9)   /* Port Power                    */
 #define XHCI_PORTSC_SPEED_MASK (0xFu << 10)/* Port Speed                    */
 #define XHCI_PORTSC_SPEED_SHIFT 10
@@ -54,6 +55,7 @@
 #define XHCI_PORTSC_PRC        (1u << 21)  /* Port Reset Change             */
 #define XHCI_PORTSC_PLC        (1u << 22)  /* Port Link State Change        */
 #define XHCI_PORTSC_CEC        (1u << 23)  /* Config Error Change           */
+#define XHCI_PORTSC_WPR        (1u << 31)  /* Warm Port Reset (USB3)        */
 /* write-1-to-clear change bits mask -- must preserve when writing PORTSC */
 #define XHCI_PORTSC_CHANGE_MASK (XHCI_PORTSC_CSC | XHCI_PORTSC_PEC | \
     XHCI_PORTSC_WRC | XHCI_PORTSC_OCC | XHCI_PORTSC_PRC | \
@@ -184,7 +186,7 @@ typedef struct {
 } xhci_slot_t;
 
 #define XHCI_MAX_SLOTS         32
-#define XHCI_MAX_PORTS         16
+#define XHCI_MAX_PORTS         32
 
 typedef struct {
     /* PCI */

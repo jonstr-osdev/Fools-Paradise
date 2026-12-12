@@ -99,6 +99,7 @@ ap_trampoline_start:
     jmp 0x18:.ap_lm64
 
 [BITS 64]
+DEFAULT ABS
 .ap_lm64:
     ; reload with BSP's GDT + IDT (the ones the kernel uses)
     lgdt [AP_DATA_GDTR]

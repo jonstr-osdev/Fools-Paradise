@@ -167,6 +167,7 @@ _multiboot_entry:
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
 [BITS 64]
+DEFAULT ABS
 
 mb_long_mode_start:
     cli
@@ -227,6 +228,8 @@ mb_long_mode_start:
     mov rdi, BOOT_INFO_DRIVE_ADDR
     mov ecx, DRIVE_PARAMS_BUF_SIZE
     rep stosb
+    mov byte [BOOT_INFO_BOOT_DRIVE_ADDR], 0xFF
+    mov byte [BOOT_INFO_BOOT_DRIVE_ADDR + 1], 0
     test rsi, rsi
     jz .mb2_tags_done
     mov ecx, [rsi]

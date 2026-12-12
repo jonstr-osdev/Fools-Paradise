@@ -7,6 +7,8 @@
 *//*************************************************************************************/
 
 #include "fpfs.h"
+#include "../task/task.h"
+#include "../mm/heap.h"
 #include "../drivers/ata.h"
 #include "../stdlib/string.h"
 #include "../stdlib/stdlib.h"
@@ -48,6 +50,56 @@ static inline int stor_write(uint32_t lba, uint8_t count, const void *buf)
 /* ────────── runtime state (singleton) ────────── */
 
 static fpfs_state_t g_fs;
+static heap_t *g_bitmap_heap;
+
+static uint8_t *fpfs_bitmap_alloc(uint32_t size)
+{
+    task_t *current = task_current();
+    if (current)
+    {
+        g_bitmap_heap = task_get_heap(task_get_root());
+        return (uint8_t *)heap_alloc(g_bitmap_heap, size);
+    }
+    g_bitmap_heap = (0);
+    return (uint8_t *)malloc(size);
+}
+
+static void fpfs_bitmap_free(uint8_t *bitmap)
+{
+    if (!bitmap)
+    {
+        return;
+    }
+    if (g_bitmap_heap)
+    {
+        heap_free(g_bitmap_heap, bitmap);
+    }
+    else if (task_current())
+    {
+        /* The pre-task heap is transferred to the root task by task_init(). */
+        heap_free(task_get_heap(task_get_root()), bitmap);
+    }
+    else
+    {
+        free(bitmap);
+    }
+}
+
+static void fpfs_reset_task_cwds(task_t *task)
+{
+    if (!task)
+    {
+        return;
+    }
+    task->cwd_lba = g_fs.super.root_dir_lba;
+    task->cwd_secs = g_fs.super.root_dir_secs;
+    strncpy(task->cwd_path, "/", sizeof(task->cwd_path) - 1);
+    task->cwd_path[sizeof(task->cwd_path) - 1] = '\0';
+    for (task_t *child = task->first_child; child; child = child->next_sibling)
+    {
+        fpfs_reset_task_cwds(child);
+    }
+}
 
 static int bm_test(uint32_t sec);
 static int allocated_data_region(uint32_t start, uint32_t sectors);
@@ -663,7 +715,7 @@ int fpfs_init(void)
 
     /* allocate and read bitmap (chunked for >255 sectors) */
     g_fs.bitmap_size = g_fs.super.bitmap_secs * FPFS_SECTOR_SIZE;
-    g_fs.bitmap = (uint8_t *)malloc(g_fs.bitmap_size);
+    g_fs.bitmap = fpfs_bitmap_alloc(g_fs.bitmap_size);
     if (!g_fs.bitmap)
     {
         dbg_serial("FPFS: ERR allocating bitmap\r\n");
@@ -679,7 +731,7 @@ int fpfs_init(void)
             if (stor_read(lba, chunk, p))
             {
                 dbg_serial("FPFS: ERR reading bitmap\r\n");
-                free(g_fs.bitmap);
+                fpfs_bitmap_free(g_fs.bitmap);
                 g_fs.bitmap = 0;
                 return -1;
             }
@@ -712,6 +764,55 @@ int fpfs_init(void)
     dbg_hex32(g_fs.super.kernel_size);
     dbg_serial("\r\n");
 
+    return 0;
+}
+
+int fpfs_select_storage(int index)
+{
+    task_t *root = task_get_root();
+    heap_t *heap = task_get_heap(root);
+    fpfs_state_t *saved = (fpfs_state_t *)heap_alloc(heap, sizeof(*saved));
+    if (!saved)
+    {
+        return -1;
+    }
+    *saved = g_fs;
+    int previous = storage_get_active_device();
+    uint8_t *old_bitmap = g_fs.bitmap;
+    heap_t *old_bitmap_heap = g_bitmap_heap;
+
+    if (storage_select_device(index) != 0 || fpfs_init() != 0)
+    {
+        if (previous != STORAGE_DEVICE_NONE)
+        {
+            (void)storage_select_device(previous);
+        }
+        else
+        {
+            storage_set_ops((0));
+        }
+        g_fs = *saved;
+        g_bitmap_heap = old_bitmap_heap;
+        if (g_fs.mounted)
+        {
+            storage_set_write_window(g_fs.part_lba, g_fs.super.total_sectors);
+            storage_set_read_only(g_fs.read_only);
+        }
+        else
+        {
+            storage_set_write_window(0, 0);
+            storage_set_read_only(1);
+        }
+        heap_free(heap, saved);
+        return -1;
+    }
+
+    if (old_bitmap && old_bitmap != g_fs.bitmap)
+    {
+        fpfs_bitmap_free(old_bitmap);
+    }
+    fpfs_reset_task_cwds(root);
+    heap_free(heap, saved);
     return 0;
 }
 
@@ -977,6 +1078,74 @@ int fpfs_create(uint32_t dir_lba, uint32_t dir_secs, const char *name, const voi
         }
         /* -2 means the parent sector write may have committed despite error. */
         return -1;
+    }
+
+    return 0;
+}
+
+/* ────────── in-place write (existing pre-allocated file only) ────────── */
+
+int fpfs_write_at(const fpfs_dirent_t *ent, uint32_t offset,
+                  const void *data, uint32_t size)
+{
+    if (!g_fs.mounted || g_fs.read_only || !ent || (!data && size > 0))
+    {
+        return -1;
+    }
+    if (!(ent->flags & FPFS_FLAG_VALID) || (ent->flags & FPFS_FLAG_DIR))
+    {
+        return -1;
+    }
+    if (offset > ent->size || size > ent->size - offset)
+    {
+        return -1;
+    }
+    if (size == 0)
+    {
+        return 0;
+    }
+
+    uint32_t file_secs = sectors_for(ent->size);
+    if (file_secs == 0)
+    {
+        file_secs = 1;
+    }
+    if (!allocated_data_region(ent->start_lba, file_secs))
+    {
+        return -1;
+    }
+
+    const uint8_t *src = (const uint8_t *)data;
+    uint32_t pos = offset;
+    uint32_t rem = size;
+
+    while (rem > 0)
+    {
+        uint32_t sec_idx = pos / FPFS_SECTOR_SIZE;
+        uint32_t sec_off = pos % FPFS_SECTOR_SIZE;
+        uint32_t chunk = FPFS_SECTOR_SIZE - sec_off;
+        if (chunk > rem)
+        {
+            chunk = rem;
+        }
+
+        uint8_t sec_buf[FPFS_SECTOR_SIZE];
+        if (sec_off != 0 || chunk < FPFS_SECTOR_SIZE)
+        {
+            if (stor_read(abs_lba(ent->start_lba + sec_idx), 1, sec_buf))
+            {
+                return -1;
+            }
+        }
+        memcpy(sec_buf + sec_off, src, chunk);
+        if (stor_write(abs_lba(ent->start_lba + sec_idx), 1, sec_buf))
+        {
+            return -1;
+        }
+
+        src += chunk;
+        pos += chunk;
+        rem -= chunk;
     }
 
     return 0;

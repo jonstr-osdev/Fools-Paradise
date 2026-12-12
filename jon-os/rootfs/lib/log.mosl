@@ -1,0 +1,438 @@
+#ifndef MOSL_LOG
+#define MOSL_LOG
+
+// log.mosl -- structured kernel/MOSL logging, filtered history, live tail, and
+// low-wear in-place persistence into pre-allocated /logs files.
+//
+// Quick use (works even while FPFS is read-only):
+//     logs("all");          // last 25 lines from RAM log ring
+//     logs("error", 10);    // last 10 error lines
+//     logs("usb", 20);      // last 20 lines matching "usb"
+//     log::error("bad");    // emit [ERR] line into kernel/MOSL ring + serial
+//
+// Disk persistence (requires rw; target file must already exist):
+//     log::flush();                      // flush unread ring bytes to /logs/klog.log
+//     log::create("/logs/app.log", 8192);// pre-allocate a new log file (fails if exists)
+//
+// Live streaming in Paradise:
+//     [Run: log::tail("all");]           // streams into Paradise Output panel
+
+#define LOG_RING_CAP   32768
+#define LOG_FLUSH_CAP  4096
+#define LOG_MAX_LINES  256
+
+#define FPFS_FLAG_VALID 0x01
+#define FPFS_FLAG_DIR   0x02
+
+struct fpfs_super_t {
+    u32 magic;
+    u32 version;
+    u32 total_sectors;
+    u16 sector_size;
+    u16 max_tags;
+    u32 tag_table_lba;
+    u32 tag_table_secs;
+    u32 bitmap_lba;
+    u32 bitmap_secs;
+    u32 root_dir_lba;
+    u32 root_dir_secs;
+    u32 data_lba;
+    u32 data_secs;
+    u32 kernel_lba;
+    u32 kernel_size;
+    u8  label[32];
+    u8  reserved[424];
+};
+
+struct fpfs_dirent_t {
+    u8  flags;
+    u8  tag_count;
+    u8  tags[16];
+    u16 reserved1;
+    u32 start_lba;
+    u32 size;
+    u32 created;
+    u32 modified;
+    u8  name[60];
+    u32 parent_lba;
+    u8  reserved2[28];
+};
+
+namespace log
+{
+    u8  _tail_buf[LOG_RING_CAP + 1];
+    u8  _flush_buf[LOG_FLUSH_CAP];
+    u64 _match_start[LOG_MAX_LINES];
+    u64 _match_end[LOG_MAX_LINES];
+    u64 _disk_cursor = 0;
+    u32 _disk_offset = 0;
+
+    u8 _lower(u8 ch)
+    {
+        if (ch >= 'A' && ch <= 'Z')
+        {
+            return ch + 32;
+        }
+        return ch;
+    }
+
+    bool _contains_ci(u8 *hay, u64 hay_len, u8 *needle)
+    {
+        u64 nlen = c::strlen(needle);
+        if (nlen == 0)
+        {
+            return true;
+        }
+        if (nlen > hay_len)
+        {
+            return false;
+        }
+        u64 limit = hay_len - nlen + 1;
+        for (u64 i = 0; i < limit; i++)
+        {
+            bool ok = true;
+            for (u64 j = 0; j < nlen; j++)
+            {
+                if (_lower(hay[i + j]) != _lower(needle[j]))
+                {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool _str_eq_ci(u8 *a, u8 *b)
+    {
+        u64 i = 0;
+        while (a[i] != 0 && b[i] != 0)
+        {
+            if (_lower(a[i]) != _lower(b[i]))
+            {
+                return false;
+            }
+            i++;
+        }
+        return a[i] == 0 && b[i] == 0;
+    }
+
+    bool _match_line(u8 *line, u64 len, u8 *filter)
+    {
+        if (!filter || filter[0] == 0 || _str_eq_ci(filter, "all"))
+        {
+            return true;
+        }
+        if (_str_eq_ci(filter, "error") || _str_eq_ci(filter, "err"))
+        {
+            return _contains_ci(line, len, "[ERR]") ||
+                   _contains_ci(line, len, "error:") ||
+                   _contains_ci(line, len, "PANIC") ||
+                   _contains_ci(line, len, "EXCEPTION") ||
+                   _contains_ci(line, len, "failed") ||
+                   _contains_ci(line, len, "blocked") ||
+                   _contains_ci(line, len, "timeout") ||
+                   _contains_ci(line, len, "FAIL");
+        }
+        if (_str_eq_ci(filter, "warn") || _str_eq_ci(filter, "wrn"))
+        {
+            return _contains_ci(line, len, "[WRN]") ||
+                   _contains_ci(line, len, "warning:");
+        }
+        if (_str_eq_ci(filter, "info") || _str_eq_ci(filter, "inf"))
+        {
+            return _contains_ci(line, len, "[INF]");
+        }
+        if (_str_eq_ci(filter, "debug") || _str_eq_ci(filter, "dbg"))
+        {
+            return _contains_ci(line, len, "[DBG]");
+        }
+        return _contains_ci(line, len, filter);
+    }
+
+    void _emit(u8 *prefix, u8 *msg)
+    {
+        c::dbg_log(prefix);
+        if (msg)
+        {
+            c::dbg_log(msg);
+        }
+        c::dbg_log("\n");
+    }
+
+    //# Emit leveled log messages to the unified kernel/MOSL ring and serial log.
+    void error(u8 *msg) { _emit("[ERR] ", msg); }
+    void warn(u8 *msg)  { _emit("[WRN] ", msg); }
+    void info(u8 *msg)  { _emit("[INF] ", msg); }
+    void debug(u8 *msg) { _emit("[DBG] ", msg); }
+
+    //# Check whether a file or directory exists at the given FPFS path.
+    bool exists(u8 *path)
+    {
+        if (!path || path[0] == 0)
+        {
+            return false;
+        }
+        fpfs_super_t *sb = (fpfs_super_t *)c::fpfs_get_super();
+        if (!sb || sb->magic != 0x53465046)
+        {
+            return false;
+        }
+        fpfs_dirent_t ent;
+        return c::fpfs_resolve_path(path, sb->root_dir_lba, sb->root_dir_secs, (u8 *)&ent) == 0;
+    }
+
+    //# Pre-allocate a new empty log file (refuses if it already exists or FS is read-only).
+    i32 create(u8 *path, u32 size = 65536)
+    {
+        if (!path || path[0] == 0 || size == 0)
+        {
+            return -1;
+        }
+        if (c::fpfs_is_read_only() != 0)
+        {
+            "log::create: FPFS is read-only (run rw; first)\n";
+            return -1;
+        }
+        if (exists(path))
+        {
+            "log::create: file already exists\n";
+            return -1;
+        }
+
+        fpfs_super_t *sb = (fpfs_super_t *)c::fpfs_get_super();
+        if (!sb || sb->magic != 0x53465046)
+        {
+            return -1;
+        }
+
+        u64 plen = c::strlen(path);
+        if (plen >= 256)
+        {
+            return -1;
+        }
+        u8 parent[256];
+        i64 last_slash = -1;
+        for (u64 i = 0; i < plen; i++)
+        {
+            parent[i] = path[i];
+            if (path[i] == '/')
+            {
+                last_slash = (i64)i;
+            }
+        }
+        parent[plen] = 0;
+
+        u8 *name = path;
+        fpfs_dirent_t dir;
+        if (last_slash >= 0)
+        {
+            name = &path[last_slash + 1];
+            if (last_slash == 0)
+            {
+                parent[0] = '/';
+                parent[1] = 0;
+            }
+            else
+            {
+                parent[last_slash] = 0;
+            }
+            if (c::fpfs_resolve_path(parent, sb->root_dir_lba, sb->root_dir_secs, (u8 *)&dir) != 0)
+            {
+                "log::create: parent directory does not exist\n";
+                return -1;
+            }
+        }
+        else
+        {
+            dir.flags = FPFS_FLAG_VALID | FPFS_FLAG_DIR;
+            dir.start_lba = sb->root_dir_lba;
+            dir.size = sb->root_dir_secs * 512;
+        }
+
+        if ((dir.flags & FPFS_FLAG_DIR) == 0 || dir.size == 0 || name[0] == 0)
+        {
+            return -1;
+        }
+
+        u8 *zero = c::malloc(size);
+        if (!zero)
+        {
+            return -1;
+        }
+        c::memset(zero, 0, size);
+        i32 rc = c::fpfs_create(dir.start_lba, dir.size / 512, name, zero, size);
+        c::free(zero);
+        return rc;
+    }
+
+    //# Print the last `count` lines from the RAM log ring matching `filter` ("all", "error", "warn", "usb", ...).
+    void show(u8 *filter = "all", i64 count = 25)
+    {
+        if (count < 1) { count = 1; }
+        if (count > LOG_MAX_LINES) { count = LOG_MAX_LINES; }
+
+        u32 n = c::dbg_ring_tail(_tail_buf, LOG_RING_CAP);
+        _tail_buf[n] = 0;
+        if (n == 0)
+        {
+            "(log ring empty)\n";
+            return;
+        }
+
+        u64 matched = 0;
+        u64 line_start = 0;
+        for (u64 i = 0; i <= n; i++)
+        {
+            if (i == n || _tail_buf[i] == '\n')
+            {
+                u64 end = i;
+                while (end > line_start && _tail_buf[end - 1] == '\r')
+                {
+                    end--;
+                }
+                if (end > line_start && _match_line(&_tail_buf[line_start], end - line_start, filter))
+                {
+                    u64 slot = matched % (u64)count;
+                    _match_start[slot] = line_start;
+                    _match_end[slot] = end;
+                    matched++;
+                }
+                line_start = i + 1;
+            }
+        }
+
+        if (matched == 0)
+        {
+            "(no matching log lines)\n";
+            return;
+        }
+
+        u64 total_keep = matched < (u64)count ? matched : (u64)count;
+        u64 first_idx = matched - total_keep;
+        for (u64 k = first_idx; k < matched; k++)
+        {
+            u64 slot = k % (u64)count;
+            u64 s = _match_start[slot];
+            u64 e = _match_end[slot];
+            u8 saved = _tail_buf[e];
+            _tail_buf[e] = 0;
+            tprintf("%s\n", &_tail_buf[s]);
+            _tail_buf[e] = saved;
+        }
+    }
+
+    //# Stream new matching log lines in real time (great inside a Paradise [Run: log::tail("all");] chip).
+    void tail(u8 *filter = "all", i64 poll_ms = 100)
+    {
+        if (poll_ms < 20) { poll_ms = 20; }
+        show(filter, 16);
+
+        u64 cursor = 0;
+        u8 skip[1024];
+        while (c::dbg_ring_read(skip, 1024, &cursor) > 0) {}
+
+        u8 line[512];
+        u32 line_len = 0;
+        u8 chunk[512];
+        for (;;)
+        {
+            u32 got = c::dbg_ring_read(chunk, 512, &cursor);
+            for (u32 i = 0; i < got; i++)
+            {
+                u8 ch = chunk[i];
+                if (ch == '\r') { continue; }
+                if (ch == '\n')
+                {
+                    if (line_len > 0)
+                    {
+                        line[line_len] = 0;
+                        if (_match_line(line, line_len, filter))
+                        {
+                            tprintf("%s\n", line);
+                        }
+                        line_len = 0;
+                    }
+                }
+                else if (line_len < 510)
+                {
+                    line[line_len++] = ch;
+                }
+            }
+            c::task_sleep_us((u64)poll_ms * 1000);
+        }
+    }
+
+    //# Flush unread log bytes into an existing pre-allocated log file (fails if ro or file missing).
+    i32 flush(u8 *path = "/logs/klog.log")
+    {
+        if (c::fpfs_is_read_only() != 0)
+        {
+            "log::flush: FPFS is read-only (run rw; first)\n";
+            return -1;
+        }
+
+        fpfs_super_t *sb = (fpfs_super_t *)c::fpfs_get_super();
+        if (!sb || sb->magic != 0x53465046)
+        {
+            return -1;
+        }
+
+        fpfs_dirent_t ent;
+        if (c::fpfs_resolve_path(path, sb->root_dir_lba, sb->root_dir_secs, (u8 *)&ent) != 0)
+        {
+            "log::flush: target file does not exist\n";
+            return -1;
+        }
+        if ((ent.flags & FPFS_FLAG_DIR) != 0 || ent.size == 0)
+        {
+            "log::flush: target is not a writable file\n";
+            return -1;
+        }
+
+        i32 written = 0;
+        for (;;)
+        {
+            u32 got = c::dbg_ring_read(_flush_buf, LOG_FLUSH_CAP, &_disk_cursor);
+            if (got == 0)
+            {
+                break;
+            }
+
+            u32 pos = 0;
+            while (pos < got)
+            {
+                if (_disk_offset >= ent.size)
+                {
+                    _disk_offset = 0;
+                }
+                u32 avail = ent.size - _disk_offset;
+                u32 part = got - pos;
+                if (part > avail)
+                {
+                    part = avail;
+                }
+                if (c::fpfs_write_at((u8 *)&ent, _disk_offset, &_flush_buf[pos], part) != 0)
+                {
+                    return -1;
+                }
+                _disk_offset += part;
+                pos += part;
+                written += (i32)part;
+            }
+        }
+        return written;
+    }
+}
+
+//# Global shortcut for Fool & Paradise chips: logs("error", 10); or logs("all");
+void logs(u8 *filter = "all", i64 count = 25)
+{
+    log::show(filter, count);
+}
+
+#endif

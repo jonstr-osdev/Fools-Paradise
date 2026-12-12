@@ -132,7 +132,7 @@ typedef struct {
     u16 vid;
     u16 pid;
     u8  device_class;
-    u8  max_packet_size;
+    u16 max_packet_size;
     u8  num_interfaces;
     u8  config_value;
     usb_iface_info_t interfaces[MAX_USB_INTERFACES];

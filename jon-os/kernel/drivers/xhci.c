@@ -112,11 +112,11 @@ static inline void xhci_portsc_write(u8 port, u32 val)
     xhci_op_write32(XHCI_OP_PORTSC_BASE + (u32)port * 0x10, val);
 }
 
-/* write PORTSC preserving RW bits, masking out W1C change bits */
+/* write PORTSC preserving RW bits, masking out W1C change bits and RW1CS PED */
 static inline void xhci_portsc_set(u8 port, u32 bits)
 {
     u32 val = xhci_portsc_read(port);
-    val &= ~XHCI_PORTSC_CHANGE_MASK;   /* don't accidentally clear change bits */
+    val &= ~(XHCI_PORTSC_CHANGE_MASK | XHCI_PORTSC_PED);
     val |= bits;
     xhci_portsc_write(port, val);
 }
@@ -365,9 +365,8 @@ static u32 xhci_drain_events(void)
             if (psc_port < xhci.max_ports)
             {
                 u32 portsc = xhci_portsc_read(psc_port);
-                /* clear change bits */
-                xhci_portsc_write(psc_port,
-                    (portsc & ~XHCI_PORTSC_CHANGE_MASK) | (portsc & XHCI_PORTSC_CHANGE_MASK));
+                /* clear change bits without clobbering RW1CS PED */
+                xhci_portsc_set(psc_port, portsc & XHCI_PORTSC_CHANGE_MASK);
 
                 if (!(portsc & XHCI_PORTSC_CCS))
                 {
@@ -534,10 +533,51 @@ bool xhci_init(void)
     xhci.max_scratchpad = (scratch_hi << 5) | scratch_lo;
     dbg_printf("xHCI: scratchpad_bufs=%d\r\n", xhci.max_scratchpad);
 
-    /* ---- Step 8: Read HCCPARAMS1 (context size) ---- */
+    /* ---- Step 8: Read HCCPARAMS1 (context size + xECP) ---- */
     u32 hcc1 = xhci_cap_read32(XHCI_CAP_HCCPARAMS1);
     xhci.context_size = (hcc1 & (1u << 2)) ? 64 : 32;
     dbg_printf("xHCI: context_size=%d\r\n", xhci.context_size);
+
+    /* ---- Step 8b: BIOS-to-OS xHCI ownership handoff (USBLEGSUP) ---- */
+    {
+        u32 xecp_off = ((hcc1 >> 16) & 0xFFFFu) << 2;
+        while (xecp_off != 0)
+        {
+            u32 cap = *(volatile u32 *)(xhci.mmio_base + xecp_off);
+            u8 cap_id = (u8)(cap & 0xFFu);
+            if (cap_id == 1u)
+            {
+                if (cap & (1u << 16))
+                {
+                    dbg_printf("xHCI: requesting BIOS-to-OS handoff...\r\n");
+                    *(volatile u32 *)(xhci.mmio_base + xecp_off) = cap | (1u << 24);
+                    unsigned long deadline = pit_get_ticks() + pit_get_hz();
+                    while ((*(volatile u32 *)(xhci.mmio_base + xecp_off) & (1u << 16)) &&
+                           pit_get_ticks() < deadline)
+                    {
+                        __asm__ volatile("pause");
+                    }
+                    if (*(volatile u32 *)(xhci.mmio_base + xecp_off) & (1u << 16))
+                    {
+                        dbg_printf("xHCI: BIOS handoff timeout (forcing)\r\n");
+                    }
+                    else
+                    {
+                        dbg_printf("xHCI: BIOS handoff complete\r\n");
+                    }
+                }
+                /* Disable legacy BIOS SMI enables in USBLEGCTLSTS */
+                *(volatile u32 *)(xhci.mmio_base + xecp_off + 4u) = 0;
+                break;
+            }
+            u8 next = (u8)((cap >> 8) & 0xFFu);
+            if (next == 0)
+            {
+                break;
+            }
+            xecp_off += ((u32)next) << 2;
+        }
+    }
 
     /* ---- Step 9: Wait for CNR == 0 (controller ready) ---- */
     {
@@ -817,28 +857,63 @@ bool xhci_port_reset(u8 port)
         return false;
     }
 
-    /* initiate reset */
+    u32 init_sc = xhci_portsc_read(port);
+    u8 init_spd = (u8)((init_sc & XHCI_PORTSC_SPEED_MASK) >> XHCI_PORTSC_SPEED_SHIFT);
+    if (init_spd >= XHCI_SPEED_SUPER && (init_sc & XHCI_PORTSC_CCS) && (init_sc & XHCI_PORTSC_PED))
+    {
+        /* SuperSpeed port already trained to U0; clear any change flags. */
+        xhci_portsc_set(port, XHCI_PORTSC_CHANGE_MASK);
+        return true;
+    }
+
+    /* clear stale change bits, then initiate Port Reset (500ms timeout) */
+    xhci_portsc_set(port, XHCI_PORTSC_CHANGE_MASK);
     xhci_portsc_set(port, XHCI_PORTSC_PR);
 
-    /* wait for PRC (Port Reset Change) -- 100ms timeout */
-    unsigned long deadline = pit_get_ticks() + pit_get_hz() / 10;
-    while (!(xhci_portsc_read(port) & XHCI_PORTSC_PRC))
+    unsigned long deadline = pit_get_ticks() + pit_get_hz() / 2;
+    for (;;)
     {
+        u32 sc = xhci_portsc_read(port);
+        if ((sc & (XHCI_PORTSC_PRC | XHCI_PORTSC_WRC)) ||
+            ((sc & XHCI_PORTSC_PED) && !(sc & XHCI_PORTSC_PR)))
+        {
+            break;
+        }
         if (pit_get_ticks() >= deadline)
         {
-            dbg_printf("xHCI: port %d reset timeout\r\n", port);
-            return false;
+            if (init_spd >= XHCI_SPEED_SUPER)
+            {
+                /* Retry with Warm Port Reset for SuperSpeed ports */
+                xhci_portsc_set(port, XHCI_PORTSC_WPR);
+                unsigned long wdeadline = pit_get_ticks() + pit_get_hz() / 2;
+                for (;;)
+                {
+                    u32 wsc = xhci_portsc_read(port);
+                    if ((wsc & (XHCI_PORTSC_PRC | XHCI_PORTSC_WRC)) ||
+                        ((wsc & XHCI_PORTSC_PED) && !(wsc & XHCI_PORTSC_PR)))
+                    {
+                        break;
+                    }
+                    if (pit_get_ticks() >= wdeadline)
+                    {
+                        break;
+                    }
+                    __asm__ volatile("pause");
+                }
+            }
+            break;
         }
         __asm__ volatile("pause");
     }
 
-    /* clear PRC by writing 1 */
-    xhci_portsc_set(port, XHCI_PORTSC_PRC);
+    /* clear PRC/WRC/CSC/etc. by writing 1 */
+    xhci_portsc_set(port, XHCI_PORTSC_CHANGE_MASK);
 
     /* verify port is enabled after reset */
     if (!(xhci_portsc_read(port) & XHCI_PORTSC_PED))
     {
-        dbg_printf("xHCI: port %d not enabled after reset\r\n", port);
+        dbg_printf("xHCI: port %d not enabled after reset (PORTSC=%x)\r\n",
+                   port, xhci_portsc_read(port));
         return false;
     }
 
@@ -1001,7 +1076,7 @@ bool xhci_address_device(u8 slot_id, u8 port, u8 speed)
     ctx[1] = 0x3;
 
     /* Slot Context (offset 1 * cdw) */
-    u32 max_pkt = (speed == XHCI_SPEED_LOW) ? 8 : 64;
+    u32 max_pkt = (speed == XHCI_SPEED_LOW) ? 8 : (speed >= XHCI_SPEED_SUPER ? 512 : 64);
     ctx[cdw + 0] = ((u32)1 << 27) | ((u32)speed << 20);
     ctx[cdw + 1] = ((u32)(port + 1) << 16);
 

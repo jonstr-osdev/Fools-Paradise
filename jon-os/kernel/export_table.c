@@ -337,6 +337,8 @@ MOSL_EXPORT(msg_get);
 MOSL_EXPORT(panic);
 MOSL_EXPORT(isa_debug_exit);
 MOSL_EXPORT(dbg_log);
+MOSL_EXPORT(dbg_ring_read);
+MOSL_EXPORT(dbg_ring_tail);
 
 /* ======================================================================
    canvas
@@ -438,6 +440,7 @@ MOSL_EXPORT(fpfs_find);
 MOSL_EXPORT(fpfs_read);
 MOSL_EXPORT(fpfs_create);
 MOSL_EXPORT(fpfs_write);
+MOSL_EXPORT(fpfs_write_at);
 MOSL_EXPORT(fpfs_mkdir);
 MOSL_EXPORT(fpfs_delete);
 MOSL_EXPORT(fpfs_rename);

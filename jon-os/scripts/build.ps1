@@ -381,6 +381,7 @@ $KERN_C = @(
     "drivers/serial.c",
     "drivers/usb_dev.c",
     "drivers/usb_hid.c",
+    "drivers/usb_msc.c",
     "drivers/hda.c",
     "drivers/bga.c",
     "fs/fpfs.c",

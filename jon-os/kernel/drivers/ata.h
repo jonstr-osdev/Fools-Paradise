@@ -11,6 +11,17 @@
 
 #include <stdint.h>
 
+#define STORAGE_MAX_DEVICES       8
+#define STORAGE_DEVICE_NAME_MAX  24
+#define STORAGE_DEVICE_NONE      (-1)
+
+enum {
+    STORAGE_KIND_ATA_PIO = 1,
+    STORAGE_KIND_AHCI,
+    STORAGE_KIND_USB_MSC,
+    STORAGE_KIND_OTHER
+};
+
 /* ---- storage abstraction layer ---- */
 typedef struct {
     int (*read_sectors)(uint32_t lba, uint8_t count, void *buf);
@@ -22,6 +33,18 @@ const storage_ops_t *storage_get_ops(void);
 void                 storage_set_ops(const storage_ops_t *ops);
 uint64_t             storage_get_sector_count(void);
 uint64_t             ata_identify_sector_count(const uint16_t identify_words[256]);
+int                  storage_register_device(const storage_ops_t *ops, const char *name,
+                                              uint8_t kind, int removable);
+int                  storage_get_device_count(void);
+int                  storage_get_active_device(void);
+int                  storage_get_boot_device(void);
+int                  storage_get_device_info(int index, char *name, uint32_t name_cap,
+                                              uint8_t *kind, int *removable,
+                                              int *ready, uint64_t *sector_count);
+int                  storage_find_device_by_geometry(uint64_t sector_count,
+                                                     uint32_t sector_size);
+int                  storage_select_device(int index);
+void                 storage_mark_boot_device(int index);
 
 /* ---- storage write fence ----
  * Every write to the active backend goes through storage_write_sectors(),

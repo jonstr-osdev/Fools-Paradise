@@ -14,6 +14,8 @@
         .\build.ps1 rebuild     - clean + build (fresh filesystem)
         .\build.ps1 update-disk - repack FPFS from rootfs\ using existing build artifacts
         .\build.ps1 test        - rebuild + run test suite headless, exit code = pass/fail
+        .\build.ps1 fs-export <folder> - copy files from disk.img to a host folder
+        .\build.ps1 fs-import <folder> - merge host files into disk.img
         .\build.ps1 run-whpx     - launch QEMU with WHPX hardware acceleration (Windows)
         .\build.ps1 run-whpx-log - WHPX + serial output to logs/serial.log
         .\build.ps1 run-kvm      - launch QEMU with KVM hardware acceleration (Linux)
@@ -29,8 +31,11 @@
 
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("clean", "build", "update", "run", "run-log", "debug", "all", "rebuild", "update-disk", "test", "run-whpx", "run-whpx-log", "run-kvm", "run-kvm-log", "vdi", "vmdk", "grub-iso", "run-grub", "run-grub-log", "run-grub-whpx", "run-grub-whpx-log")]
-    [string]$Action = "all"
+    [ValidateSet("clean", "build", "update", "run", "run-log", "debug", "all", "rebuild", "update-disk", "test", "fs-export", "fs-import", "run-whpx", "run-whpx-log", "run-kvm", "run-kvm-log", "vdi", "vmdk", "grub-iso", "run-grub", "run-grub-log", "run-grub-whpx", "run-grub-whpx-log")]
+    [string]$Action = "all",
+    [Parameter(Position = 1)]
+    [string]$Path,
+    [switch]$Force
 )
 
 Set-StrictMode -Version Latest
@@ -245,6 +250,7 @@ $ROOT     = Split-Path $PSScriptRoot -Parent
 $BOOTDIR  = Join-Path $ROOT "boot"
 $KERNDIR  = Join-Path $ROOT "kernel"
 $BUILDDIR = Join-Path $ROOT "build"
+$BACKUPDIR = Join-Path $ROOT "backups"
 $LOGDIR   = Join-Path $ROOT "logs"
 $LINKER   = Join-Path $ROOT "linker.ld"
 
@@ -288,12 +294,14 @@ $LDFLAGS = @("-T", $LINKER, "-nostdlib")
 $STAGE2_START_SECTOR = 1
 $FPFS_PARTITION_LBA  = 33              # partition starts right after stage2
 $DISK_SPARE_BYTES    = 100MB           # dynamic free space target beyond current content
+$BACKUP_KEEP         = 5               # newest disk-*.img backups kept (keep-*.img are never pruned)
 $SECTOR_SIZE         = 512
 $FPFS_DIRENT_SIZE    = 128
 
 # --- FPFS layout (sector offsets relative to partition start) --------------------
 $FPFS_SUPER_LBA      = 0
 $FPFS_TAG_TABLE_LBA  = 1
+$FPFS_MAX_TAGS       = 256
 $FPFS_TAG_TABLE_SECS = 16              # 256 tags x 32 bytes = 8192 bytes
 $FPFS_BITMAP_LBA     = 17
 # bitmap_secs computed dynamically from partition size (1 sector covers 4096 sectors)
@@ -395,6 +403,47 @@ function Stop-Qemu {
 
 function Ensure-LogDir {
     if (-not (Test-Path $LOGDIR)) { New-Item -ItemType Directory -Path $LOGDIR | Out-Null }
+}
+
+function Assert-QemuStopped {
+    if (Get-Process -Name "qemu-system-x86_64" -ErrorAction SilentlyContinue | Select-Object -First 1) {
+        throw "Stop QEMU before reading or replacing build/disk.img so its contents are stable."
+    }
+}
+
+# rebuild / update-disk replace the whole filesystem, which silently destroys files
+# saved from inside the OS. Copy the current disk.img to backups/ first (skipped when
+# identical to the newest backup). Only disk-*.img are pruned; rename a backup to
+# keep-*.img to protect it.
+function Backup-DiskImage {
+    $disk = Join-Path $BUILDDIR "disk.img"
+    if (-not (Test-Path $disk)) { return }
+
+    if (-not (Test-Path $BACKUPDIR)) { New-Item -ItemType Directory -Path $BACKUPDIR | Out-Null }
+
+    $existing = @(Get-ChildItem -Path $BACKUPDIR -Filter "*.img" | Sort-Object LastWriteTime -Descending)
+    $hash = (Get-FileHash -Path $disk -Algorithm SHA256).Hash
+    foreach ($b in $existing) {
+        if ($b.Length -eq (Get-Item $disk).Length -and (Get-FileHash -Path $b.FullName -Algorithm SHA256).Hash -eq $hash) {
+            Write-Ok "disk backup: identical to $($b.Name), none made"
+            return
+        }
+    }
+
+    $stamp = Get-Date -Format "yyyyMMdd-HHmmss-fff"
+    $dest = Join-Path $BACKUPDIR ("disk-{0}.img" -f $stamp)
+    $suffix = 1
+    while (Test-Path $dest) {
+        $dest = Join-Path $BACKUPDIR ("disk-{0}-{1}.img" -f $stamp, $suffix)
+        $suffix++
+    }
+    Copy-Item -Path $disk -Destination $dest
+    Write-Ok "disk backup: $dest"
+
+    $auto = @(Get-ChildItem -Path $BACKUPDIR -Filter "disk-*.img" | Sort-Object LastWriteTime -Descending)
+    if ($auto.Count -gt $BACKUP_KEEP) {
+        $auto | Select-Object -Skip $BACKUP_KEEP | Remove-Item -Force
+    }
 }
 
 function Get-QemuAudioArgs {
@@ -579,11 +628,413 @@ function Write-FpfsDirEntry {
     }
 }
 
+function Set-FpfsEntryMetadata {
+    param(
+        [byte[]]$Disk,
+        [uint32]$PartitionLba,
+        [uint32]$DirLba,
+        [int]$Slot,
+        $Metadata
+    )
+
+    if (-not $Metadata) { return }
+    $offset = (($PartitionLba + $DirLba) * $SECTOR_SIZE) + ($Slot * $FPFS_DIRENT_SIZE)
+    $Disk[$offset + 1] = $Metadata.TagCount
+    [Array]::Copy($Metadata.Tags, 0, $Disk, $offset + 2, 16)
+    [Array]::Copy([BitConverter]::GetBytes([uint32]$Metadata.Created), 0, $Disk, $offset + 28, 4)
+    [Array]::Copy([BitConverter]::GetBytes([uint32]$Metadata.Modified), 0, $Disk, $offset + 32, 4)
+}
+
+function Get-FpfsImageTree {
+    param([Parameter(Mandatory = $true)][string]$DiskPath)
+
+    $disk = [System.IO.File]::ReadAllBytes($DiskPath)
+    if (($disk.Length % $SECTOR_SIZE) -ne 0 -or $disk.Length -lt (34 * $SECTOR_SIZE)) {
+        throw "FPFS image is truncated or not sector aligned: $DiskPath"
+    }
+    if ($disk[510] -ne 0x55 -or $disk[511] -ne 0xAA) {
+        throw "FPFS image has no valid MBR signature: $DiskPath"
+    }
+
+    $partitionLba = [uint64][BitConverter]::ToUInt32($disk, 454)
+    $partitionSecs = [uint64][BitConverter]::ToUInt32($disk, 458)
+    if ($partitionLba -ne $FPFS_PARTITION_LBA -or $partitionSecs -eq 0 -or
+        ($partitionLba + $partitionSecs) -gt ($disk.Length / $SECTOR_SIZE)) {
+        throw "FPFS partition extent is invalid or outside the image"
+    }
+
+    $superOffset = [int]($partitionLba * $SECTOR_SIZE)
+    if ([BitConverter]::ToUInt32($disk, $superOffset) -ne 0x53465046 -or
+        [BitConverter]::ToUInt32($disk, $superOffset + 4) -ne 1 -or
+        [BitConverter]::ToUInt16($disk, $superOffset + 12) -ne $SECTOR_SIZE -or
+        [BitConverter]::ToUInt16($disk, $superOffset + 14) -ne $FPFS_MAX_TAGS) {
+        throw "FPFS superblock magic, version, or sector size is invalid"
+    }
+
+    $totalSecs = [uint64][BitConverter]::ToUInt32($disk, $superOffset + 8)
+    $tagLba = [uint64][BitConverter]::ToUInt32($disk, $superOffset + 16)
+    $tagSecs = [uint64][BitConverter]::ToUInt32($disk, $superOffset + 20)
+    $bitmapLba = [uint64][BitConverter]::ToUInt32($disk, $superOffset + 24)
+    $bitmapSecs = [uint64][BitConverter]::ToUInt32($disk, $superOffset + 28)
+    $rootLba = [uint64][BitConverter]::ToUInt32($disk, $superOffset + 32)
+    $rootSecs = [uint64][BitConverter]::ToUInt32($disk, $superOffset + 36)
+    $dataLba = [uint64][BitConverter]::ToUInt32($disk, $superOffset + 40)
+    $dataSecs = [uint64][BitConverter]::ToUInt32($disk, $superOffset + 44)
+    $expectedBitmapSecs = [Math]::Ceiling([double]$totalSecs / (8 * $SECTOR_SIZE))
+
+    if ($totalSecs -ne $partitionSecs -or $tagLba -ne $FPFS_TAG_TABLE_LBA -or
+        $tagSecs -ne $FPFS_TAG_TABLE_SECS -or $bitmapLba -ne $FPFS_BITMAP_LBA -or
+        $bitmapSecs -ne $expectedBitmapSecs -or $rootSecs -eq 0 -or
+        $rootLba -ne ($bitmapLba + $bitmapSecs) -or
+        $dataLba -ne ($rootLba + $rootSecs) -or $dataSecs -eq 0 -or
+        ($dataLba + $dataSecs) -ne $totalSecs) {
+        throw "FPFS superblock layout is inconsistent"
+    }
+
+    # The current format uses reserved superblock bytes for the move redo record.
+    # Refuse to export an image with pending or unknown reserved metadata.
+    for ($i = 88; $i -lt $SECTOR_SIZE; $i++) {
+        if ($disk[$superOffset + $i] -ne 0) {
+            throw "FPFS image has a pending or unsupported metadata journal"
+        }
+    }
+
+    $bitmapOffset = [uint64]($partitionLba + $bitmapLba) * $SECTOR_SIZE
+    if (($bitmapOffset + ($bitmapSecs * $SECTOR_SIZE)) -gt $disk.Length) {
+        throw "FPFS allocation bitmap is outside the image"
+    }
+
+    $testAllocated = {
+        param([uint64]$Start, [uint64]$Count)
+        $end = $Start + $Count
+        if ($Count -eq 0 -or $Start -lt $dataLba -or $end -gt ($dataLba + $dataSecs)) {
+            return $false
+        }
+        for ($sector = $Start; $sector -lt $end; $sector++) {
+            $byteOffset = [int]($bitmapOffset + [Math]::Floor($sector / 8))
+            $mask = 1 -shl [int]($sector % 8)
+            if (($disk[$byteOffset] -band $mask) -eq 0) { return $false }
+        }
+        return $true
+    }.GetNewClosure()
+
+    $tagTableOffset = [int](($partitionLba + $tagLba) * $SECTOR_SIZE)
+    $tagTableBytes = [int]($tagSecs * $SECTOR_SIZE)
+    $tagTable = [byte[]]::new($tagTableBytes)
+    [Array]::Copy($disk, $tagTableOffset, $tagTable, 0, $tagTableBytes)
+    $hasTags = $false
+    for ($i = 0; $i -lt $FPFS_MAX_TAGS; $i++) {
+        if ($disk[$tagTableOffset + ($i * 32)] -ne 0) { $hasTags = $true; break }
+    }
+
+    $files = [System.Collections.Generic.Dictionary[string, byte[]]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $directories = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $entryMetadata = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $visited = [System.Collections.Generic.HashSet[uint32]]::new()
+    $referencedData = [System.Collections.Generic.HashSet[uint32]]::new()
+    $stack = [System.Collections.Generic.Stack[object]]::new()
+    $stack.Push([pscustomobject]@{ Lba = [uint32]$rootLba; Secs = [uint32]$rootSecs; Path = ""; ParentLba = $null; Depth = 0 })
+
+    while ($stack.Count -gt 0) {
+        $dir = $stack.Pop()
+        if ($dir.Depth -gt 16 -or -not $visited.Add([uint32]$dir.Lba)) {
+            throw "FPFS directory tree is cyclic, aliased, or too deep"
+        }
+        if ($dir.Lba -ne $rootLba -and -not (& $testAllocated $dir.Lba $dir.Secs)) {
+            throw "FPFS directory extent is not allocated or is out of range"
+        }
+
+        for ($slot = 0; $slot -lt ([uint64]$dir.Secs * 4); $slot++) {
+            $sector = [uint64]$dir.Lba + [Math]::Floor($slot / 4)
+            $entryOffset = [int](($partitionLba + $sector) * $SECTOR_SIZE + (($slot % 4) * $FPFS_DIRENT_SIZE))
+            $flags = $disk[$entryOffset]
+            if (($flags -band 0x01) -eq 0 -or ($flags -band 0x80) -ne 0) { continue }
+
+            $nameOffset = $entryOffset + 36
+            $nameLength = 0
+            while ($nameLength -lt 60 -and $disk[$nameOffset + $nameLength] -ne 0) {
+                if ($disk[$nameOffset + $nameLength] -gt 0x7F) {
+                    throw "FPFS path contains a name that is not portable ASCII"
+                }
+                $nameLength++
+            }
+            if ($nameLength -eq 0 -or $nameLength -eq 60) {
+                throw "FPFS directory entry has an empty or unterminated name"
+            }
+            $name = [System.Text.Encoding]::ASCII.GetString($disk, $nameOffset, $nameLength)
+            if ($name -eq "..") {
+                if ($null -eq $dir.ParentLba -or
+                    [BitConverter]::ToUInt32($disk, $entryOffset + 20) -ne $dir.ParentLba) {
+                    throw "FPFS parent directory entry is inconsistent"
+                }
+                continue
+            }
+            if ($name -eq "." -or $name.IndexOfAny([char[]]@('/', [char]92, ':', '*', '?', '"', '<', '>', '|')) -ge 0) {
+                throw "FPFS entry name cannot be represented safely on the host"
+            }
+
+            $relativePath = if ($dir.Path) { "$($dir.Path)/$name" } else { $name }
+            $entryLba = [uint64][BitConverter]::ToUInt32($disk, $entryOffset + 20)
+            $entrySize = [uint64][BitConverter]::ToUInt32($disk, $entryOffset + 24)
+            $parentLba = [uint32][BitConverter]::ToUInt32($disk, $entryOffset + 96)
+            if ($parentLba -ne $dir.Lba) {
+                throw "FPFS parent LBA is inconsistent for '$relativePath'"
+            }
+            $tagCount = [int]$disk[$entryOffset + 1]
+            if ($tagCount -gt 16 -or $entryMetadata.ContainsKey($relativePath)) {
+                throw "FPFS tag metadata is invalid or duplicated: '$relativePath'"
+            }
+            if ($tagCount -gt 0) { $hasTags = $true }
+            $tags = [byte[]]::new(16)
+            [Array]::Copy($disk, $entryOffset + 2, $tags, 0, $tags.Length)
+            $entryMetadata.Add($relativePath, [pscustomobject]@{
+                TagCount = [byte]$tagCount
+                Tags = $tags
+                Created = [uint32][BitConverter]::ToUInt32($disk, $entryOffset + 28)
+                Modified = [uint32][BitConverter]::ToUInt32($disk, $entryOffset + 32)
+            })
+
+            if (($flags -band 0x02) -ne 0) {
+                if ($entrySize -eq 0 -or ($entrySize % $SECTOR_SIZE) -ne 0 -or
+                    -not (& $testAllocated $entryLba ($entrySize / $SECTOR_SIZE)) -or
+                    $files.ContainsKey($relativePath) -or -not $directories.Add($relativePath)) {
+                    throw "FPFS directory entry is invalid or duplicated: '$relativePath'"
+                }
+                for ($sector = $entryLba; $sector -lt ($entryLba + ($entrySize / $SECTOR_SIZE)); $sector++) {
+                    if (-not $referencedData.Add([uint32]$sector)) {
+                        throw "FPFS data extents overlap at sector $sector"
+                    }
+                }
+                $stack.Push([pscustomobject]@{
+                    Lba = [uint32]$entryLba
+                    Secs = [uint32]($entrySize / $SECTOR_SIZE)
+                    Path = $relativePath
+                    ParentLba = [uint32]$dir.Lba
+                    Depth = $dir.Depth + 1
+                })
+            } else {
+                if ($entrySize -gt [int]::MaxValue -or $directories.Contains($relativePath)) {
+                    throw "FPFS file size or path is unsupported: '$relativePath'"
+                }
+                $allocatedSecs = [Math]::Max(1, [Math]::Ceiling([double]$entrySize / $SECTOR_SIZE))
+                if (-not (& $testAllocated $entryLba $allocatedSecs) -or $files.ContainsKey($relativePath)) {
+                    throw "FPFS file extent is invalid or duplicated: '$relativePath'"
+                }
+                for ($sector = $entryLba; $sector -lt ($entryLba + $allocatedSecs); $sector++) {
+                    if (-not $referencedData.Add([uint32]$sector)) {
+                        throw "FPFS data extents overlap at sector $sector"
+                    }
+                }
+                $content = [byte[]]::new([int]$entrySize)
+                if ($entrySize -gt 0) {
+                    $contentOffset = [int](($partitionLba + $entryLba) * $SECTOR_SIZE)
+                    [Array]::Copy($disk, $contentOffset, $content, 0, $content.Length)
+                }
+                $files.Add($relativePath, $content)
+            }
+        }
+    }
+
+    $hasOrphanedData = $false
+    for ($sector = $dataLba; $sector -lt ($dataLba + $dataSecs); $sector++) {
+        $byteOffset = [int]($bitmapOffset + [Math]::Floor($sector / 8))
+        $mask = 1 -shl [int]($sector % 8)
+        if (($disk[$byteOffset] -band $mask) -ne 0 -and
+            -not $referencedData.Contains([uint32]$sector)) {
+            $hasOrphanedData = $true
+            break
+        }
+    }
+
+    return [pscustomobject]@{
+        Files = $files
+        Directories = $directories
+        EntryMetadata = $entryMetadata
+        TagTable = $tagTable
+        HasTags = $hasTags
+        HasOrphanedData = $hasOrphanedData
+    }
+}
+
+function Export-FpfsTree {
+    param($Tree, [Parameter(Mandatory = $true)][string]$DestinationPath)
+
+    if ($Tree.HasOrphanedData) {
+        throw "FPFS contains allocated sectors with no live file or directory entry; export is incomplete"
+    }
+
+    $destination = [System.IO.Path]::GetFullPath($DestinationPath)
+    if (Test-Path $destination) {
+        if (-not (Get-Item $destination).PSIsContainer -or
+            (Get-ChildItem -Path $destination -Force | Select-Object -First 1)) {
+            throw "Export destination must be a new or empty folder: $destination"
+        }
+    } else {
+        [System.IO.Directory]::CreateDirectory($destination) | Out-Null
+    }
+
+    foreach ($relativePath in $Tree.Directories) {
+        $hostPath = Join-Path $destination $relativePath.Replace('/', [System.IO.Path]::DirectorySeparatorChar)
+        [System.IO.Directory]::CreateDirectory($hostPath) | Out-Null
+    }
+    foreach ($relativePath in $Tree.Files.Keys) {
+        if ($relativePath -ieq "kernel.bin") { continue }
+        $hostPath = Join-Path $destination $relativePath.Replace('/', [System.IO.Path]::DirectorySeparatorChar)
+        $parent = [System.IO.Path]::GetDirectoryName($hostPath)
+        if ($parent) { [System.IO.Directory]::CreateDirectory($parent) | Out-Null }
+        [System.IO.File]::WriteAllBytes($hostPath, $Tree.Files[$relativePath])
+    }
+}
+
+function Get-Sha256Hex {
+    param([byte[]]$Bytes)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        return [BitConverter]::ToString($sha.ComputeHash($Bytes)).Replace('-', '')
+    } finally {
+        $sha.Dispose()
+    }
+}
+
+function Assert-FpfsMatchesRootfs {
+    param([switch]$Force, [switch]$AllowTags)
+
+    $diskPath = Join-Path $BUILDDIR "disk.img"
+    if (-not (Test-Path $diskPath)) { return }
+    Assert-QemuStopped
+
+    $tree = Get-FpfsImageTree -DiskPath $diskPath
+    $rootfsPath = Join-Path $ROOT "rootfs"
+    $layout = Get-RootfsLayout -RootfsPath $rootfsPath -SectorSize $SECTOR_SIZE -DirentSize $FPFS_DIRENT_SIZE
+    $rootFiles = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $rootDirs = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($node in $layout.Files) {
+        if ($node.RelPath -ieq "kernel.bin") { continue }
+        $rootFiles.Add($node.RelPath, $node.FullPath)
+    }
+    foreach ($node in $layout.Dirs.Values) {
+        if ($node.RelPath) { [void]$rootDirs.Add($node.RelPath) }
+    }
+
+    $diskFileCount = 0
+    foreach ($path in $tree.Files.Keys) {
+        if ($path -ine "kernel.bin") { $diskFileCount++ }
+    }
+    $different = $false
+    if ($diskFileCount -ne $rootFiles.Count -or $tree.Directories.Count -ne $rootDirs.Count -or
+        ($tree.HasTags -and -not $AllowTags) -or $tree.HasOrphanedData) {
+        $different = $true
+    }
+    foreach ($path in $tree.Files.Keys) {
+        if ($path -ieq "kernel.bin") { continue }
+        if (-not $rootFiles.ContainsKey($path) -or
+            (Get-Sha256Hex $tree.Files[$path]) -ne (Get-Sha256Hex ([System.IO.File]::ReadAllBytes($rootFiles[$path])))) {
+            $different = $true
+        }
+    }
+    foreach ($path in $rootFiles.Keys) {
+        if (-not $tree.Files.ContainsKey($path)) { $different = $true }
+    }
+    foreach ($path in $tree.Directories) {
+        if (-not $rootDirs.Contains($path)) { $different = $true }
+    }
+    foreach ($path in $rootDirs) {
+        if (-not $tree.Directories.Contains($path)) { $different = $true }
+    }
+
+    if ($different) {
+        if (-not $Force) {
+            throw "disk.img contains filesystem data or metadata that differs from rootfs, including tags or orphaned allocations. Export/import first, or pass -Force after confirming you want to replace the image."
+        }
+        Write-Host "  !! -Force accepted: the existing FPFS contents will be replaced; a disk backup is being made." -ForegroundColor Yellow
+        Backup-DiskImage
+    }
+}
+
+function Do-FsExport {
+    param([Parameter(Mandatory = $true)][string]$DestinationPath)
+    $diskPath = Join-Path $BUILDDIR "disk.img"
+    if (-not (Test-Path $diskPath)) { throw "disk.img not found -- build the image first" }
+    Assert-QemuStopped
+    $tree = Get-FpfsImageTree -DiskPath $diskPath
+    if ($tree.HasOrphanedData) {
+        throw "FPFS contains orphaned allocated sectors; refusing an incomplete export"
+    }
+    Export-FpfsTree -Tree $tree -DestinationPath $DestinationPath
+    Write-Ok "FPFS files exported to $([System.IO.Path]::GetFullPath($DestinationPath)) (kernel.bin is image-managed and omitted)"
+}
+
+function Do-FsImport {
+    param([Parameter(Mandatory = $true)][string]$SourcePath)
+
+    $source = [System.IO.Path]::GetFullPath($SourcePath)
+    if (-not (Test-Path $source) -or -not (Get-Item $source).PSIsContainer) {
+        throw "Import source must be an existing host folder: $source"
+    }
+    if (((Get-Item $source).Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Import source cannot be a symbolic link or reparse point: $source"
+    }
+    if (Test-Path (Join-Path $source "kernel.bin")) {
+        throw "kernel.bin is image-managed; remove it from the import folder"
+    }
+    foreach ($item in @(Get-ChildItem -Path $source -Recurse -Force)) {
+        if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Import folder cannot contain symbolic links or reparse points: $($item.FullName)"
+        }
+    }
+
+    $diskPath = Join-Path $BUILDDIR "disk.img"
+    if (-not (Test-Path $diskPath)) { throw "disk.img not found -- build the image first" }
+    Assert-QemuStopped
+    $tree = Get-FpfsImageTree -DiskPath $diskPath
+    if ($tree.HasOrphanedData) {
+        throw "FPFS contains orphaned allocated sectors; import would discard them"
+    }
+    $scratch = Join-Path $env:TEMP ("jonos-fs-import-{0}" -f [Guid]::NewGuid().ToString('N'))
+    try {
+        Export-FpfsTree -Tree $tree -DestinationPath $scratch
+        foreach ($dir in @(Get-ChildItem -Path $source -Directory -Recurse | Sort-Object FullName)) {
+            $relative = Get-RootfsRelPath -RootfsPath $source -FullPath $dir.FullName
+            foreach ($segment in $relative.Split('/')) {
+                if ($segment.Length -ge 60 -or
+                    [System.Text.Encoding]::ASCII.GetString([System.Text.Encoding]::ASCII.GetBytes($segment)) -ne $segment) {
+                    throw "FPFS names must be ASCII and shorter than 60 characters: $relative"
+                }
+            }
+            $target = Join-Path $scratch $relative
+            [System.IO.Directory]::CreateDirectory($target) | Out-Null
+        }
+        foreach ($file in @(Get-ChildItem -Path $source -File -Recurse)) {
+            $relative = Get-RootfsRelPath -RootfsPath $source -FullPath $file.FullName
+            $segments = $relative.Split('/')
+            foreach ($segment in $segments) {
+                if ($segment.Length -ge 60 -or
+                    [System.Text.Encoding]::ASCII.GetString([System.Text.Encoding]::ASCII.GetBytes($segment)) -ne $segment) {
+                    throw "FPFS names must be ASCII and shorter than 60 characters: $relative"
+                }
+            }
+            $target = Join-Path $scratch $relative
+            $parent = [System.IO.Path]::GetDirectoryName($target)
+            if ($parent) { [System.IO.Directory]::CreateDirectory($parent) | Out-Null }
+            [System.IO.File]::Copy($file.FullName, $target, $true)
+        }
+
+        Do-UpdateDisk -SourceRoot $scratch -AllowFilesystemChanges
+        Write-Ok "host files merged into disk.img; existing paths were replaced and other paths were kept"
+    } finally {
+        if (Test-Path $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force }
+    }
+}
+
 # --- CLEAN -----------------------------------------------------------------------
 function Do-Clean {
+    param([switch]$SkipBackup)
+
     Write-Host "`n[CLEAN]" -ForegroundColor Yellow
 
     Stop-Qemu
+
+    if (-not $SkipBackup) { Backup-DiskImage }
 
     if (Test-Path $BUILDDIR) {
         Get-ChildItem -Path $BUILDDIR -Force | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
@@ -595,7 +1046,13 @@ function Do-Clean {
 
 # --- BUILD -----------------------------------------------------------------------
 function Do-Build {
+    param([switch]$AllowFilesystemChanges, [switch]$Force)
+
     Write-Host "`n[BUILD]" -ForegroundColor Yellow
+
+    if (-not $AllowFilesystemChanges) {
+        Assert-FpfsMatchesRootfs -Force:$Force
+    }
 
     Require-Tool $NASM "nasm"         "NASM"
     Require-Tool $CC   "clang"        "CC"
@@ -603,6 +1060,7 @@ function Do-Build {
     Require-Tool $COPY "llvm-objcopy" "OBJCOPY"
 
     if (-not (Test-Path $BUILDDIR)) { New-Item -ItemType Directory -Path $BUILDDIR | Out-Null }
+    Backup-DiskImage
 
     $bootInc = "$BOOTDIR/"
     $mbrBin  = Join-Path $BUILDDIR "mbr.bin"
@@ -689,14 +1147,19 @@ function Do-Build {
         }
 
         $dirNode = $rootfsLayout.Dirs[$dirKey]
-        if ($dirNode.Name.Length -ge 60) {
-            Write-Err "rootfs: directory name '$($dirNode.Name)' too long (max 59 chars)"
+        if ($dirNode.Name.Length -ge 60 -or
+            [System.Text.Encoding]::ASCII.GetString([System.Text.Encoding]::ASCII.GetBytes($dirNode.Name)) -ne $dirNode.Name) {
+            Write-Err "rootfs: directory name '$($dirNode.Name)' must be ASCII and shorter than 60 chars"
         }
     }
 
     foreach ($fileNode in $rootfsLayout.Files) {
-        if ($fileNode.Name.Length -ge 60) {
-            Write-Err "rootfs: filename '$($fileNode.Name)' too long (max 59 chars)"
+        if ($fileNode.ParentRel -eq "" -and $fileNode.Name -ieq "kernel.bin") {
+            Write-Err "rootfs: kernel.bin is reserved for the image kernel"
+        }
+        if ($fileNode.Name.Length -ge 60 -or
+            [System.Text.Encoding]::ASCII.GetString([System.Text.Encoding]::ASCII.GetBytes($fileNode.Name)) -ne $fileNode.Name) {
+            Write-Err "rootfs: filename '$($fileNode.Name)' must be ASCII and shorter than 60 chars"
         }
     }
 
@@ -875,6 +1338,7 @@ function Do-Update {
     if (-not (Test-Path $diskPath)) { Write-Err "No disk image -- run 'build' first to create one" }
 
     if (-not (Test-Path $BUILDDIR)) { New-Item -ItemType Directory -Path $BUILDDIR | Out-Null }
+    Backup-DiskImage
 
     $bootInc = "$BOOTDIR/"
     $mbrBin  = Join-Path $BUILDDIR "mbr.bin"
@@ -1104,7 +1568,23 @@ function Do-Debug {
 
 # --- UPDATE-DISK (repack FPFS from rootfs, reuse compiled binaries) ---------------
 function Do-UpdateDisk {
+    param(
+        [string]$SourceRoot = (Join-Path $ROOT "rootfs"),
+        [switch]$AllowFilesystemChanges,
+        [switch]$Force
+    )
+
     Write-Host "`n[UPDATE-DISK]" -ForegroundColor Yellow
+
+    Stop-Qemu
+
+    if (-not $AllowFilesystemChanges) {
+        Assert-FpfsMatchesRootfs -Force:$Force -AllowTags
+    }
+
+    $diskPath = Join-Path $BUILDDIR "disk.img"
+    $existingTree = if (Test-Path $diskPath) { Get-FpfsImageTree -DiskPath $diskPath } else { $null }
+    Backup-DiskImage
 
     foreach ($needed in @("mbr.bin", "stage2.bin", "kernel.bin")) {
         if (-not (Test-Path (Join-Path $BUILDDIR $needed))) {
@@ -1118,7 +1598,10 @@ function Do-UpdateDisk {
 
     $kernSize    = (Get-Item $kernBin).Length
     $kernSectors = [Math]::Ceiling([double]$kernSize / $SECTOR_SIZE)
-    $ROOTFS      = Join-Path $ROOT "rootfs"
+    $ROOTFS      = [System.IO.Path]::GetFullPath($SourceRoot)
+    if (-not (Test-Path $ROOTFS) -or -not (Get-Item $ROOTFS).PSIsContainer) {
+        throw "FPFS source must be an existing folder: $ROOTFS"
+    }
     $rootfsLayout = Get-RootfsLayout -RootfsPath $ROOTFS -SectorSize $SECTOR_SIZE -DirentSize $FPFS_DIRENT_SIZE
     $rootDirNode  = $rootfsLayout.Dirs[""]
     $rootDirSecs  = $rootDirNode.DirSecs
@@ -1127,12 +1610,17 @@ function Do-UpdateDisk {
     foreach ($dirKey in @($rootfsLayout.Dirs.Keys | Sort-Object)) {
         if ($dirKey -eq "") { continue }
         $dirNode = $rootfsLayout.Dirs[$dirKey]
-        if ($dirNode.Name.Length -ge 60) {
+        if ($dirNode.Name.Length -ge 60 -or
+            [System.Text.Encoding]::ASCII.GetString([System.Text.Encoding]::ASCII.GetBytes($dirNode.Name)) -ne $dirNode.Name) {
             Write-Err "rootfs: directory name '$($dirNode.Name)' too long (max 59 chars)"
         }
     }
     foreach ($fileNode in $rootfsLayout.Files) {
-        if ($fileNode.Name.Length -ge 60) {
+        if ($fileNode.ParentRel -eq "" -and $fileNode.Name -ieq "kernel.bin") {
+            Write-Err "rootfs: kernel.bin is reserved for the image kernel"
+        }
+        if ($fileNode.Name.Length -ge 60 -or
+            [System.Text.Encoding]::ASCII.GetString([System.Text.Encoding]::ASCII.GetBytes($fileNode.Name)) -ne $fileNode.Name) {
             Write-Err "rootfs: filename '$($fileNode.Name)' too long (max 59 chars)"
         }
     }
@@ -1220,6 +1708,10 @@ function Do-UpdateDisk {
     [Array]::Copy($v, 0, $disk, $superOff + 52, 4)
     $label = [System.Text.Encoding]::ASCII.GetBytes("FOOLS_PARADISE")
     [Array]::Copy($label, 0, $disk, $superOff + 56, $label.Length)
+    if ($existingTree) {
+        $tagTableOffset = ($FPFS_PARTITION_LBA + $FPFS_TAG_TABLE_LBA) * $SECTOR_SIZE
+        [Array]::Copy($existingTree.TagTable, 0, $disk, $tagTableOffset, $existingTree.TagTable.Length)
+    }
 
     # --- Allocation bitmap ---
     $bmOff = ($FPFS_PARTITION_LBA + $FPFS_BITMAP_LBA) * $SECTOR_SIZE
@@ -1228,6 +1720,9 @@ function Do-UpdateDisk {
 
     # --- Root directory ---
     Write-FpfsDirEntry -Disk $disk -SectorSize $SECTOR_SIZE -PartitionLba $FPFS_PARTITION_LBA -DirLba $FPFS_ROOT_DIR_LBA -Slot 0 -Flags 0x01 -StartLba $kernDataLBA -Size $kernSize -ParentLba $FPFS_ROOT_DIR_LBA -Name "kernel.bin"
+    if ($existingTree -and $existingTree.EntryMetadata.ContainsKey("kernel.bin")) {
+        Set-FpfsEntryMetadata -Disk $disk -PartitionLba $FPFS_PARTITION_LBA -DirLba $FPFS_ROOT_DIR_LBA -Slot 0 -Metadata $existingTree.EntryMetadata["kernel.bin"]
+    }
 
     # --- Kernel data ---
     $kernDiskOff = ($FPFS_PARTITION_LBA + $kernDataLBA) * $SECTOR_SIZE
@@ -1246,7 +1741,11 @@ function Do-UpdateDisk {
         if ($dirKey -eq "") { continue }
         $dirNode = $rootfsLayout.Dirs[$dirKey]
         $parentNode = $rootfsLayout.Dirs[$dirNode.ParentRel]
-        Write-FpfsDirEntry -Disk $disk -SectorSize $SECTOR_SIZE -PartitionLba $FPFS_PARTITION_LBA -DirLba $parentNode.StartLba -Slot $parentNode.NextSlot -Flags 0x03 -StartLba $dirNode.StartLba -Size ($dirNode.DirSecs * $SECTOR_SIZE) -ParentLba $parentNode.StartLba -Name $dirNode.Name
+        $slot = $parentNode.NextSlot
+        Write-FpfsDirEntry -Disk $disk -SectorSize $SECTOR_SIZE -PartitionLba $FPFS_PARTITION_LBA -DirLba $parentNode.StartLba -Slot $slot -Flags 0x03 -StartLba $dirNode.StartLba -Size ($dirNode.DirSecs * $SECTOR_SIZE) -ParentLba $parentNode.StartLba -Name $dirNode.Name
+        if ($existingTree -and $existingTree.EntryMetadata.ContainsKey($dirNode.RelPath)) {
+            Set-FpfsEntryMetadata -Disk $disk -PartitionLba $FPFS_PARTITION_LBA -DirLba $parentNode.StartLba -Slot $slot -Metadata $existingTree.EntryMetadata[$dirNode.RelPath]
+        }
         $parentNode.NextSlot++
         Write-Ok "  rootfs: dir /$($dirNode.RelPath) ($($dirNode.DirSecs) secs @ LBA $($FPFS_PARTITION_LBA + $dirNode.StartLba))"
     }
@@ -1257,7 +1756,11 @@ function Do-UpdateDisk {
         $fileDiskOff = ($FPFS_PARTITION_LBA + $fileNode.StartLba) * $SECTOR_SIZE
         $fileBytes = [System.IO.File]::ReadAllBytes($fileNode.FullPath)
 
-        Write-FpfsDirEntry -Disk $disk -SectorSize $SECTOR_SIZE -PartitionLba $FPFS_PARTITION_LBA -DirLba $parentNode.StartLba -Slot $parentNode.NextSlot -Flags 0x01 -StartLba $fileNode.StartLba -Size $fileNode.Size -ParentLba $parentNode.StartLba -Name $fileNode.Name
+        $slot = $parentNode.NextSlot
+        Write-FpfsDirEntry -Disk $disk -SectorSize $SECTOR_SIZE -PartitionLba $FPFS_PARTITION_LBA -DirLba $parentNode.StartLba -Slot $slot -Flags 0x01 -StartLba $fileNode.StartLba -Size $fileNode.Size -ParentLba $parentNode.StartLba -Name $fileNode.Name
+        if ($existingTree -and $existingTree.EntryMetadata.ContainsKey($fileNode.RelPath)) {
+            Set-FpfsEntryMetadata -Disk $disk -PartitionLba $FPFS_PARTITION_LBA -DirLba $parentNode.StartLba -Slot $slot -Metadata $existingTree.EntryMetadata[$fileNode.RelPath]
+        }
         $parentNode.NextSlot++
         Mark-BitmapRange -Disk $disk -BitmapOffset $bmOff -StartBit $fileNode.StartLba -Count $fileNode.Secs
         if ($fileNode.Size -gt 0) {
@@ -1276,24 +1779,59 @@ function Do-UpdateDisk {
     Write-Host "`n  UPDATE-DISK COMPLETE" -ForegroundColor Green
 }
 
-# --- TEST (headless: rebuild + auto-run tests + check exit code) ---------------
+# --- TEST (host storage checks + headless MOSL suite) --------------------------
+function Test-FpfsStorageHost {
+    Require-Tool $CC "clang" "CC"
+
+    $source = Join-Path $ROOT "tests/host/fpfs_storage_test.c"
+    $binary = Join-Path $env:TEMP ("jonos-fpfs-storage-{0}.exe" -f [Guid]::NewGuid().ToString('N'))
+    try {
+        Invoke-Tool "clang(host fpfs storage)" $CC @(
+            "-std=c11", "-O0", "-Wall", "-Wextra", "-Werror", "-fno-builtin",
+            "-I$KERNDIR", $source, "-o", $binary
+        )
+        & $binary
+        if ($LASTEXITCODE -ne 0) {
+            throw "FPFS host storage test failed at check line $LASTEXITCODE"
+        }
+        Write-Ok "FPFS host storage test passed"
+
+        $powerShellExe = (Get-Process -Id $PID).Path
+        $imageTest = Join-Path $ROOT "tests/host/fs_image_script_test.ps1"
+        Invoke-Tool "PowerShell FPFS image tests" $powerShellExe @("-NoProfile", "-File", $imageTest)
+    } finally {
+        if (Test-Path $binary) { Remove-Item -LiteralPath $binary -Force }
+    }
+}
+
+# --- TEST (host storage checks + headless MOSL suite) --------------------------
 function Do-Test {
+    Test-FpfsStorageHost
     Require-Tool $QEMU "qemu-system-x86_64" "QEMU"
+    Assert-QemuStopped
 
     $diskPath = Join-Path $BUILDDIR "disk.img"
     $initPath = Join-Path (Join-Path (Join-Path $ROOT "rootfs") "init") "00_sys_init.mosl"
     $logPath  = Join-Path $LOGDIR "serial.log"
     $timeout  = 120
     $testExitCode = 1
-
-    # save original init, inject test auto-run
     $originalInit = [System.IO.File]::ReadAllText($initPath)
     $testInit = $originalInit.TrimEnd() + "`n`nload(`"tests/full_test.mosl`");`n"
+    $hadOriginalDisk = Test-Path $diskPath
+    $preserveDiskPath = Join-Path $env:TEMP ("jonos-test-disk-{0}.img" -f [Guid]::NewGuid().ToString('N'))
+    $hadOriginalLog = Test-Path $logPath
+    $preserveLogPath = Join-Path $env:TEMP ("jonos-test-log-{0}.log" -f [Guid]::NewGuid().ToString('N'))
+    if ($hadOriginalDisk) {
+        [System.IO.File]::Copy($diskPath, $preserveDiskPath)
+    }
+    if ($hadOriginalLog) {
+        [System.IO.File]::Copy($logPath, $preserveLogPath)
+    }
 
     try {
         [System.IO.File]::WriteAllText($initPath, $testInit)
-        Do-Clean
-        Do-Build
+        Do-Clean -SkipBackup
+        Do-Build -AllowFilesystemChanges
 
         Stop-Qemu
         Ensure-LogDir
@@ -1354,10 +1892,25 @@ function Do-Test {
             }
         }
     } finally {
-        [System.IO.File]::WriteAllText($initPath, $originalInit)
-        # rebuild disk with clean init so run/run-log never boots the test image
-        Do-Clean
-        Do-Build
+        try {
+            [System.IO.File]::WriteAllText($initPath, $originalInit)
+        } finally {
+            Stop-Qemu
+            if ($hadOriginalDisk) {
+                if (-not (Test-Path $BUILDDIR)) { New-Item -ItemType Directory -Path $BUILDDIR | Out-Null }
+                [System.IO.File]::Copy($preserveDiskPath, $diskPath, $true)
+                Write-Ok "original disk.img restored after tests"
+            } elseif (Test-Path $diskPath) {
+                Remove-Item -LiteralPath $diskPath -Force
+                Write-Ok "test disk.img removed (none existed before tests)"
+            }
+            if (Test-Path $preserveDiskPath) { Remove-Item -LiteralPath $preserveDiskPath -Force }
+            if ($hadOriginalLog) {
+                [System.IO.File]::Copy($preserveLogPath, $logPath, $true)
+                Remove-Item -LiteralPath $preserveLogPath -Force
+                Write-Ok "original serial.log restored after tests"
+            }
+        }
     }
 
     exit $testExitCode
@@ -1604,26 +2157,41 @@ function Do-RunGrubWhpx {
 }
 
 # --- dispatch ----------------------------------------------------------------
+function Do-FreshBuild {
+    param([switch]$Force)
+    Assert-FpfsMatchesRootfs -Force:$Force
+    Do-Clean
+    Do-Build -AllowFilesystemChanges
+}
+
 switch ($Action) {
     "clean"        { Do-Clean }
-    "build"        { Do-Build }
+    "build"        { Do-Build -Force:$Force }
     "update"       { Do-Update }
     "run"          { Do-Run }
     "run-log"      { Do-Run -LogToFile }
-    "debug"        { Do-Clean; Do-Build; Do-Debug }
-    "rebuild"      { Do-Clean; Do-Build }
-    "update-disk"  { Do-UpdateDisk }
+    "debug"        { Do-FreshBuild -Force:$Force; Do-Debug }
+    "rebuild"      { Do-FreshBuild -Force:$Force }
+    "update-disk"  { Do-UpdateDisk -Force:$Force }
     "test"         { Do-Test }
+    "fs-export"    {
+        if (-not $Path) { throw "Usage: .\build.ps1 fs-export <folder>" }
+        Do-FsExport -DestinationPath $Path
+    }
+    "fs-import"    {
+        if (-not $Path) { throw "Usage: .\build.ps1 fs-import <folder>" }
+        Do-FsImport -SourcePath $Path
+    }
     "run-whpx"     { Do-RunWhpx }
     "run-whpx-log" { Do-RunWhpx -LogToFile }
     "run-kvm"      { Do-RunKvm }
     "run-kvm-log"  { Do-RunKvm -LogToFile }
-    "vdi"          { Do-Clean; Do-Build; Build-VDI }
-    "vmdk"         { Do-Clean; Do-Build; Build-VMDK }
-    "grub-iso"     { Do-Clean; Do-Build; Build-ISO }
-    "run-grub"     { Do-Clean; Do-Build; Build-ISO; Do-RunGrub }
-    "run-grub-log" { Do-Clean; Do-Build; Build-ISO; Do-RunGrub -LogToFile }
-    "run-grub-whpx"     { Do-Clean; Do-Build; Build-ISO; Do-RunGrubWhpx }
-    "run-grub-whpx-log" { Do-Clean; Do-Build; Build-ISO; Do-RunGrubWhpx -LogToFile }
-    "all"          { Do-Clean; Do-Build; Do-Run }
+    "vdi"          { Do-FreshBuild -Force:$Force; Build-VDI }
+    "vmdk"         { Do-FreshBuild -Force:$Force; Build-VMDK }
+    "grub-iso"     { Do-FreshBuild -Force:$Force; Build-ISO }
+    "run-grub"     { Do-FreshBuild -Force:$Force; Build-ISO; Do-RunGrub }
+    "run-grub-log" { Do-FreshBuild -Force:$Force; Build-ISO; Do-RunGrub -LogToFile }
+    "run-grub-whpx"     { Do-FreshBuild -Force:$Force; Build-ISO; Do-RunGrubWhpx }
+    "run-grub-whpx-log" { Do-FreshBuild -Force:$Force; Build-ISO; Do-RunGrubWhpx -LogToFile }
+    "all"          { Do-FreshBuild -Force:$Force; Do-Run }
 }

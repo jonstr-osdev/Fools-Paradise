@@ -233,8 +233,9 @@ MOSL_EXPORT(pci_enable_bus_master);
 MOSL_EXPORT(pci_read8);
 MOSL_EXPORT(pci_read16);
 MOSL_EXPORT(pci_read32);
-MOSL_EXPORT(pci_write16);
-MOSL_EXPORT(pci_write32);
+MOSL_EXPORT_NAMED("pci_write16", pci_write16_user, (0));   /* gated by unsafe_raw_io */
+MOSL_EXPORT_NAMED("pci_write32", pci_write32_user, (0));   /* gated by unsafe_raw_io */
+MOSL_EXPORT_NAMED("unsafe_raw_io", raw_io_enable, "(i32 on) -> U0");
 MOSL_EXPORT(io_in8);
 MOSL_EXPORT(io_in16);
 MOSL_EXPORT(io_in32);
@@ -318,6 +319,7 @@ MOSL_EXPORT(wm_entry);
 MOSL_EXPORT(event_queue_init);
 MOSL_EXPORT(event_post);
 MOSL_EXPORT(event_poll);
+MOSL_EXPORT(event_poll_mask);
 MOSL_EXPORT(event_poll_key);
 MOSL_EXPORT(event_inject_key);
 MOSL_EXPORT(event_post_focused);
@@ -429,6 +431,8 @@ MOSL_EXPORT(win_set_text_bg);
    fs/fpfs
    ====================================================================== */
 MOSL_EXPORT(fpfs_init);
+MOSL_EXPORT(fpfs_set_read_only);
+MOSL_EXPORT(fpfs_is_read_only);
 MOSL_EXPORT(fpfs_readdir);
 MOSL_EXPORT(fpfs_find);
 MOSL_EXPORT(fpfs_read);

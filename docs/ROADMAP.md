@@ -1,8 +1,10 @@
 # jon-os Roadmap: games, sound, input, docs, USB boot
 
-Status: planning only. Nothing here is implemented yet. Written 2026-12-10 after a read-only audit of the code.
+Status: in progress. S1-S6 and the first input library slice are implemented in the current working tree; the MOSL test suite passed 2166 checks on 2026-12-11, with host storage and disk-image tooling checks passing. This is not a real-hardware sign-off.
 
 **Revision 4 (2026-12-10):** added accepted action items in 3.7 (X1-X5, L1-L5, E1, R1-R3, PF1, Q1-Q2, U1-U4, Z1-Z4). They are accepted; nothing was removed.
+
+**Revision 5 (2026-12-11):** clarified Paradise's New From Template flow, shared file-browser folder creation, and the read-only in-app Help screen (H1-H3, U1, U5).
 
 **Revision 3 (2026-12-10):** added chip enhancements C1-C8 (3.4a), notes on what takes longest and rots fastest in the help work (3.6), and reordered P1 so symbol-based links come before the guide. Nothing removed.
 
@@ -71,12 +73,12 @@ What the audit found:
 
 | ID | Action | Size |
 |---|---|---|
-| S1 | `storage_fence_t {lo, hi, writable}` inside the `storage_ops` wrapper; install it from `fpfs_init`. | S |
-| S2 | Validate `dir_lba` in `fpfs_write` and the other callers that take raw LBAs. | S |
-| S3 | `unsafe_raw_io(bool)` kernel flag, off by default. Gate `pci_write*` and `task_dma_alloc_pages` behind it. | S |
-| S4 | Read-only boot mode (kernel flag; shell/`Fool` command `ro` / `rw`). | S |
-| S5 | Log every fence rejection to serial and on screen. | S |
-| S6 | Tests: MOSL unit test that tries to write outside the window and expects a failure. | S |
+| S1 | `storage_fence_t {lo, hi, writable}` inside the `storage_ops` wrapper; install it from `fpfs_init`. **DONE 2026-12-11:** `storage_set_write_window` / `storage_write_sectors` in `ata.c` are armed from the MBR partition extent after the superblock layout validates; zero-count 256-sector requests are split before reaching a backend, and ATA LBA28 bounds are checked. | S |
+| S2 | Validate `dir_lba` in `fpfs_write` and the other callers that take raw LBAs. **DONE 2026-12-11:** `dir_region_ok()` requires the exact root extent or an allocated child directory reachable from root; rejects file-data regions and validates freed extents before bitmap updates. | S |
+| S3 | `unsafe_raw_io(bool)` kernel flag, off by default. Gate `pci_write*` and `task_dma_alloc_pages` behind it. **DONE 2026-12-11 (scope adjusted):** gates `pci_write16/32` and `io_out8/16/32`. `task_dma_alloc_pages` is deliberately NOT gated: it only allocates memory, and the existing MOSL hardware tests (suite_b, test_hw_substrate) use it. Raw MMIO through plain pointers cannot be fenced without memory protection. | S |
+| S4 | Read-only boot mode (kernel flag; shell/`Fool` command `ro` / `rw`). **DONE 2026-12-11:** storage and FPFS mount read-only; `ro`/`rw` toggle the mounted filesystem, and the full MOSL runner explicitly enables writes for its tests then returns to read-only. | S |
+| S5 | Log every fence rejection to serial and on screen. **DONE 2026-12-11:** the storage write choke point reports the rejected LBA/count and whether read-only mode or the write window blocked it. | S |
+| S6 | Tests: MOSL unit test that tries to write outside the window and expects a failure. **DONE 2026-12-11:** `test_fs_fence.mosl` exercises invalid ranges and directory/file-data cases; `tests/host/fpfs_storage_test.c` tests zero-count splitting, partition capacity, read errors, uncertain writes, and move recovery with a fake backend. `tests/host/fs_image_script_test.ps1` checks image parsing/export/import and the replacement guard. | S |
 
 ---
 
@@ -169,7 +171,7 @@ input::text()             // typed characters this frame
 
 | ID | Action |
 |---|---|
-| I1 | `input::` library in MOSL: per-frame snapshot (`input::poll()` called by `game::run`). |
+| I1 | `input::` library in MOSL: per-frame snapshot (`input::poll()` called by `game::run`). **PARTLY DONE 2026-12-11:** `/lib/input.mosl` (`poll`, `begin_frame`, `handle`, held/edge state, modifiers, mouse position/delta/buttons, wheel, `reset`) uses selective `event_poll_mask` so `EV_MSG` / `EV_IRQ` stay available to `msg_get()` / `ev_poll()`; focus loss now clears the library state; used by `raycast.mosl`. `game::run` integration still remains. | S |
 | I2 | Use `keycodes.mosl`. It may clash with locally defined `SC_*` macros (as in `game_skel`); decide on a single source of truth. |
 | I3 | Relative mouse (capture) for mouse-look: a small kernel hook so the cursor doesn't leave the window. |
 | I4 | Action bindings (`bind` / `action`). |
@@ -319,41 +321,28 @@ Actions:
 | M11 | Paste, undo and cursor fixes from D10 (tabs make cross-file paste of assets common). | M |
 | M12 | Later: split panes (option C). | M-L |
 | M13 | **File > Open in Tab** menu entry (opens the file picker, then `_tab_open`). Today the File menu has only Open, Save and Save As; **Open** replaces the current document in place. See question 8 for whether plain Open should also become "open in tab" once tabs exist. | S |
-| M14 | File > New Tab and File > Close Tab entries (same actions as Ctrl+N-style and Ctrl+W, so every tab action is discoverable from the menu). | S |
+| M14 | File > New Tab and File > Close Tab entries; keep New Tab's future shortcut distinct from Ctrl+N, which creates a blank document in the current editor. | S |
 
 ### 3.6 Help and documentation inside Paradise
 
-**Today there is no complete help.** [verified, `_menu_bar_populate`, `paradise.c:~5050-5090`]
-- The Help menu has **one** entry: Keyboard Shortcuts (F1), a modal list of keys and one-line descriptions.
-- Nothing documents chips, living assets (`@para:sprite|mesh3d|wave`), the `[Show Raw]` toggle, the sprite size variables, `//#` docs, Ctrl+H or F12 behavior, hot-patch, the debugger panel and watch lens, the output panel, or the Fool commands that launch Paradise.
-- The shortcut list is partly stale: it still labels Ctrl+R "Toggle inline view" (it opens Insert Living Asset, also found under Edit > Insert Asset).
-- Fool has a `help` command (`wrap_help`); I have not checked what it covers.
+Help is a simple, read-only screen opened by **Help > Paradise Help** or **F1**. It uses the existing `ui_panel` and scrollable `ui_textarea` widgets, so it follows the same modal style as the file browser. It is not a MOSL document, does not need a read-only buffer flag, and does not add a renderer or document model.
 
-What a complete guide would need to cover (all of it exists in the code today):
-- **Keys and menus:** every shortcut, grouped by File, Edit, Debug, Help.
-- **Chips:** `[Open: path:line]`, `[Run: cmd]`, `[Msg: code,arg]`; where they work (inside comments), how clicks behave, how the last colon is parsed, the one-RunChip-at-a-time rule.
-- **Living assets:** Ctrl+R, the three kinds, the `// @para:kind name args` anchor line, `__blob(` hex body, `PARADISE_ASSETS_BEGIN/END`, `[Show Raw]`, `[Edit]` / `[-]`, painting and picking, the size variables `PARA_MAX_SPRITE_W/H` and `PARA_DEF_SPRITE_W/H` in `00_sys_init.mosl`, and the rules for typing below an asset.
-- **Symbols and docs:** `//#` comments, Ctrl+H, F12, Ctrl+Space autocomplete.
-- **Run and debug:** F4 versus F5, breakpoints, stepping, the locals/globals/watch panel, expanding structs, panel search, the watch lens, hot-patch (Ctrl+Enter).
-- **Launching:** `paradise("file")`, `browse()` and "Use in command".
+The screen groups current File, Edit, Find, Code, Living Asset, Run/Debug, and file-browser behavior. Shortcut descriptions must match the editor's key dispatch, including New and New From Template, Ctrl+R inserting/editing an asset, and the distinction between F4 and F5. The text area scrolls with Up/Down, Home/End, and the mouse wheel.
 
-Best way to build it (minimal change, reuses what exists, and shows chips in action): ship the guide as a normal document, `rootfs/docs/paradise.mosl` (comments with real chips and `//#` text), and have Help entries open it through `_tab_open`. Chips in the guide can jump to the real source and run live examples. No new document model, no new renderer.
+The screen also explains the existing comment chips (`[Open: path:line]`, `[Run: cmd]`, `[Msg: code,arg]`), `//#` declaration docs, Ctrl+H, F12, autocomplete, asset drawers, debugger stepping and value expansion, and shared file-browser folder creation. Detailed library reference pages remain separate future work.
 
 | ID | Action | Size |
 |---|---|---|
-| H1 | Write `rootfs/docs/paradise.mosl`: sections for keys, chips, living assets, symbols and docs, run and debug, launching. Every chip type has a working example. | M |
-| H2 | Help menu: **Paradise Guide** (opens the guide in a tab, read-only), **Chips Reference**, **Living Assets**, **Debugger**, each jumping to its section. Keep Keyboard Shortcuts (F1). | S |
-| H3 | Fix the stale shortcut list: Ctrl+R wording, and add the new tab, chip and doc keys as they land (see D9). | S |
-| H4 | Read-only flag on a buffer (`buf->readonly`) so the guide cannot be edited by accident; chips and scrolling still work. | S |
+| H1 | Read-only Paradise Help screen using the shared UI panel and textarea; explain editor workflows, chips, assets, symbols, run/debug, and the file browser. **IMPLEMENTED 2026-12-11 in the working tree; build/test verification pending.** | S |
+| H2 | Help > Paradise Help and F1 open the same screen. **IMPLEMENTED 2026-12-11 in the working tree; build/test verification pending.** | S |
+| H3 | Keep shortcut text aligned with the key dispatcher, including Ctrl+R and New/New From Template. **UPDATED 2026-12-11; build/test verification pending.** | S |
+| H4 | A read-only document-buffer flag is not needed: Help is a modal UI textarea, not an editable document. **DROPPED by design.** | — |
 | H5 | Add a `Help > About` entry listing build date and kernel version. | S |
-| H6 | Document the Fool commands (`paradise`, `browse`, `sym`, `ls`, `tags`, `echo`) in the guide and in the `//#` comments of their declarations. | S |
-| H7 | Link the guide from the library docs: each new library (g2d, g3d, snd, input) gets its own page and chips back to source (ties to D2-D7). | M |
+| H6 | Document Fool commands (`paradise`, `browse`, `sym`, `ls`, `tags`, `echo`) in a separate reference and in the `//#` comments of their declarations. | S |
+| H7 | Add per-library reference pages (g2d, g3d, snd, input) with source chips; link them from Paradise Help. | M |
 | H8 | Optional: a first-run hint ("press F1") in a new empty document. | S |
 
-**What takes longest, and what rots fastest in this section:**
-- **Longest to write:** H1 (the guide itself) and H7 (library pages). H7 never finishes: every new library or function needs its own page and `//#` docs, so budget it as ongoing work, not one task.
-- **Rots fastest:** anything with hard-coded line numbers or copied signatures. That is why the symbol-based chips (D2, C2) and the auto-signature chip (D3) must land **before** the guide (H1) is written, so the guide is written once. The phase table below reflects that order.
-- **Lasts longest:** docs that are generated from the compiler tables (D3, D6) and the `//#` comments sitting next to the code (D7).
+**What rots fastest in this section:** shortcut descriptions can drift from key dispatch. Keep the Help text beside the Paradise implementation and review it when key bindings change. Library reference pages and declaration `//#` comments remain ongoing documentation work.
 
 ### 3.7 Additional action items (revision 4, accepted by Jon)
 
@@ -363,20 +352,20 @@ Found by reading the roadmap against the source and against what went wrong in t
 
 | ID | Action | Why | Size |
 |---|---|---|---|
-| X1 | Host export and import: `scripts/fs-export` and `fs-import` that copy files between `disk.img` and a host folder. | Your saved files live only inside `disk.img`. I had to scan the raw image to recover your `game_skel.mosl`. [verified] | S |
-| X2 | Make `update-disk` and `rebuild` safe: refuse (or ask) if the image holds files that differ from `rootfs\`; always write a timestamped backup of `disk.img` first. | A rebuild or repack replaces the whole filesystem and silently destroys saves. [verified: `rebuild` runs `[CLEAN]`, and `update-disk` repacks FPFS] | S |
+| X1 | Host export and import: `build.ps1 fs-export <folder>` and `fs-import <folder>` copy files between `disk.img` and a host folder. **DONE 2026-12-11:** export validates FPFS bounds and names, rejects orphaned allocated sectors, and omits image-managed `kernel.bin`; import merges new/replaced paths while retaining other files, then repacks through the existing builder. | Your saved files live only inside `disk.img`. I had to scan the raw image to recover your `game_skel.mosl`. [verified] | S |
+| X2 | Make `update-disk` and `rebuild` safe: refuse (or ask) if the image holds files that differ from `rootfs\`; always write a timestamped backup of `disk.img` first. | A rebuild or repack replaces the whole filesystem and silently destroys saves. [verified: `rebuild` runs `[CLEAN]`, and `update-disk` repacks FPFS] **DONE 2026-12-11:** fresh-image actions compare files/directories and detect orphaned allocations; `update-disk` preserves matching-path tag/timestamp metadata and blocks data differences by default. `-Force` requires explicit acknowledgement and makes a timestamped backup. The test action snapshots and restores the original image, init file, and any existing serial log. | S |
 | X3 | Save keeps the previous version as `file.mosl~` (one level), and Paradise offers recovery after an unclean exit. | Cheap insurance against a bad save or crash. | S |
-| X4 | FPFS crash consistency: ordered writes (data, then bitmap, then directory), a boot-time consistency check (`fpfs_check`), and read-only fallback when the check fails. | No journal, checksum or fsck exists [verified: none found in `fpfs.c`]. Real hardware means power loss. | M |
+| X4 | FPFS crash consistency: ordered writes (data, then bitmap, then directory), a boot-time consistency check (`fpfs_check`), and read-only fallback when the check fails. | No journal, checksum or fsck exists [verified: none found in `fpfs.c`]. Real hardware means power loss. **PARTLY DONE 2026-12-11:** cross-directory moves use a checksummed redo record and recover before writes are re-enabled; malformed/incomplete move records keep the volume read-only. Create/delete/tag operations still have no general transaction journal or mount-time consistency scan. | M |
 | X5 | `sync`, `shutdown` and `reboot` commands (ACPI or keyboard-controller reset), with a flush before power-off. | None found in the source [verified], and needed to end a hardware test cleanly. | M |
 
 **Language and compiler**
 
 | ID | Action | Why | Size |
 |---|---|---|---|
-| L1 | Reject `void` as a parameter or variable type. | Your `draw_text(void  canvas, ...)` compiled without an error. [verified] | S |
+| L1 | Reject `void` as a parameter or variable type. | Your `draw_text(void  canvas, ...)` compiled without an error. [verified] **DONE 2026-12-11 for parameters and struct members** (`lang_prs.c`); plain `void x;` variables not yet rejected (the declaration parser shares a path with function declarations, so it needs a separate careful change). | S |
 | L2 | Warnings: unused variable, use before assignment, narrowing assignment, unreachable code. Print them with the file and line. | The sprite bug was an uninitialized struct member that failed silently. | M |
 | L3 | Option to zero-initialize locals (default on in a debug mode). | Removes a whole class of garbage-pointer crashes. | S |
-| L4 | `rand::` (seeded RNG) and a `time::` helper in the standard library. | No random-number function was found in `std.mosl` or `math.mosl` [verified]; every game needs one. | S |
+| L4 | `rand::` (seeded RNG) and a `time::` helper in the standard library. | **CORRECTION:** a kernel generator already exists (`c::rand` / `c::srand`, xorshift32, `stdlib.c`); my earlier "no RNG" finding was wrong. **DONE 2026-12-11** as helpers layered on it, not a second generator: `std::srand_time`, `std::rand_range`, `std::rand_unit`, `std::rand_chance` in `std.mosl`. (A namespace named `rand` cannot be used: it collides with the kernel function `rand`.) The `time::` helper is not done. | S |
 | L5 | Entry-point convention for files (a `main` or `game` marker) instead of ending the file with a bare `game;` call. | Needed for F4, tabs and libraries to agree on what to run. | S |
 
 **Surfacing errors and runtime safety**
@@ -400,10 +389,11 @@ Found by reading the roadmap against the source and against what went wrong in t
 
 | ID | Action | Why | Size |
 |---|---|---|---|
-| U1 | File > New From Template with a `/templates/` folder (game_skel, raycast, empty). | You already use `game_skel` as a template by hand. | S |
+| U1 | File > New creates a blank document; New From Template lets you choose a source document, then a new filename and destination folder. **IMPLEMENTED 2026-12-11 in the working tree; build/test verification pending.** | You already use `game_skel` and `raycast` as starting points by hand. | S |
 | U2 | Find in files, Ctrl+P quick-open by name, and an outline of symbols in the current file. | Needed as soon as tabs and libraries grow. | M |
 | U3 | Right-click context menu in the editor (cut, copy, paste, go to definition, open chip target). | Earlier you reported right-click did not work. | S |
 | U4 | Persistent settings file (tab width, font scale, last files, palette) read at start. | Today settings are variables in `00_sys_init.mosl`. | S |
+| U5 | Add folder creation to the shared file browser used by Paradise and Fool `browse`. **IMPLEMENTED 2026-12-11 in the working tree; build/test verification pending.** | Make destination folders without leaving the editor or browser. | S |
 
 **Games and sharing**
 
@@ -423,7 +413,10 @@ Legend: `[x]` present and verified in code, `[ ]` missing or unverified.
 ### 4.1 Software prerequisites
 
 Storage and boot
-- [ ] **Write fence** (S1-S6). Do this before any real disk is attached.
+- [x] Storage fence and mounted-directory checks (S1-S3), verified by the MOSL suite and host fake-backend test.
+- [x] Read-only mode (S4) before real-hardware writes; default state is read-only, with shell `rw` as an explicit override.
+- [x] On-screen and serial write-rejection diagnostics (S5).
+- [x] Exercise the storage wrapper boundary with a backend test double (S6).
 - [ ] **USB mass-storage driver** on xHCI (bulk endpoints, BOT, SCSI INQUIRY / TEST UNIT READY / READ CAPACITY / READ(10) / WRITE(10)) **[verified missing]**. Without it a USB-boot system reads the *internal* disk (`ata.c` / `ahci.c`).
 - [ ] Storage multiplexer: more than one device (`storage_ops` per device, one chosen as FS).
 - [ ] Pass the BIOS boot drive number (DL) from `stage2` to the kernel, so the kernel knows which device it booted from. (`BOOT_CHAIN.md` says stage2 saves DL in `BOOT_DRIVE`; whether the kernel receives it is unverified.)
@@ -471,8 +464,8 @@ Before step 4: back up anything on the machine, and use a machine you can afford
 
 | Phase | Work | Why now |
 |---|---|---|
-| P0 | S1-S6 write fence | Small and protective. Makes every later step safer. |
-| P1 | M1-M5, M8, M13 (tabs core and Open in Tab), D1, D9, D10, then **D2, D3, C1, C2** (symbol-based links before the guide), then H1-H4 (guide, Help menu entries, stale text, read-only buffers), then D4-D7; M6, M7, M9-M12, M14, C3-C8 and H5-H8 follow | Small to medium, and it makes the rest of the work faster because docs and source links work and opening files no longer destroys your place. Do tabs before D2-D7 so the links open into tabs. |
+| P0 | S4-S6 write-safety completion **DONE 2026-12-11** | Keep real hardware deferred until the remaining device bring-up checks and broader FPFS consistency work are complete. |
+| P1 | M1-M5, M8, M13 (tabs core and Open in Tab), D1, D9, D10, then **D2, D3, C1, C2** (symbol-based links before the guide), then H1-H3 (read-only Help screen, menu entry, shortcut sync), then D4-D7; M6, M7, M9-M12, M14, C3-C8 and H5-H8 follow | Small to medium, and it makes the rest of the work faster because docs and source links work and opening files no longer destroys your place. Do tabs before D2-D7 so the links open into tabs. |
 | P2 | I1-I7 `input::` | Smallest user-facing win; every game needs it. |
 | P3 | A1-A6 `snd::` | Medium. Mixer first, then presets and the note-string player. |
 | P4 | 2D library and Paradise tools (G1-G5) | Largest. Start with color, image, sprite and game loop. |
@@ -489,4 +482,4 @@ Before step 4: back up anything on the machine, and use a machine you can afford
 6. Tabs: confirm the debugging rule (stop marker and hot-patch only on the debugged tab) is acceptable, and the keys (Ctrl+PgUp/PgDn, Ctrl+W)?
 7. Is the Sea Engine `AGENTS.md` the rules file you meant, or is there a jon-os one I should read?
 8. Once tabs exist, should plain **File > Open** (Ctrl+O) also open in a tab, with **Open in Tab** kept as an explicit alias, or should Open stay "replace this document" and only Open in Tab add a tab? (Proposed: Open always opens in a tab, and "replace" goes away.)
-9. Help guide (3.6): is a `.mosl` document with live chips what you want, or would you rather have plain text? Anything specific to include beyond the list in 3.6?
+9. Help format (3.6) **RESOLVED:** use a simple read-only Paradise modal styled with the existing UI widgets; include accurate workflows and shortcuts.

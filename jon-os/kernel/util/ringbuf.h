@@ -63,6 +63,12 @@ static inline __attribute__((unused)) int name##_peek(name##_t *r, type *out)   
     if (r->head == r->tail) return -1;  /* empty */                             \
     *out = r->buf[r->tail];                                                     \
     return 0;                                                                   \
+}                                                                               \
+                                                                                \
+static inline __attribute__((unused)) uint16_t name##_count(const name##_t *r)  \
+{                                                                               \
+    return (uint16_t)(((uint32_t)r->head + (uint32_t)(capacity) -               \
+                       (uint32_t)r->tail) % (uint32_t)(capacity));              \
 }
 
 #endif /* RINGBUF_H */

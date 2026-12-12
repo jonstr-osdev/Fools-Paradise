@@ -1,0 +1,79 @@
+// test_fs_fence.mosl -- FILESYSTEM / STORAGE WRITE FENCE
+// Directory arguments handed to the fpfs API must lie inside the mounted
+// partition and after the superblock, tag table and bitmap. Bad ones are
+// refused instead of overwriting filesystem metadata.
+#include "/tests/unit/module/harness.mosl"
+
+_mod_start("FS FENCE");
+
+void test_fs_fence()
+{
+    _section("FS FENCE");
+
+    u8 data[8] = "fence";
+    u32 *sb = (u32 *)c::fpfs_get_super();
+    u32 magic_before = sb[0];
+    u32 total = sb[2];
+    u32 root_lba = sb[8];
+    u32 root_secs = sb[9];
+    u32 data_lba = sb[10];
+
+    _check(magic_before == 0x53465046, "fence: superblock magic readable");
+    _check(root_lba > 0, "fence: root directory is after the superblock");
+
+    _check(c::fpfs_is_read_only() == 0, "fence: test runner explicitly enabled writes");
+    _check(c::fpfs_set_read_only(1) == 0 && c::fpfs_is_read_only(),
+           "fence: read-only mode can be enabled");
+    _check(c::fpfs_create(root_lba, root_secs, "fence_ro", 0, 0) < 0,
+           "fence: read-only mode refuses filesystem writes");
+    _check(c::fpfs_set_read_only(0) == 0 && !c::fpfs_is_read_only(),
+           "fence: write mode requires an explicit rw transition");
+
+    _check(c::fpfs_write(0, 4, "fence_a", data, 5) < 0, "fence: write into superblock region refused");
+    _check(c::fpfs_write(root_lba - 1, 1, "fence_b", data, 5) < 0, "fence: write just before root dir refused");
+    _check(c::fpfs_write(root_lba, 0, "fence_c", data, 5) < 0, "fence: zero-length directory refused");
+    _check(c::fpfs_write(total, 4, "fence_d", data, 5) < 0, "fence: directory past partition end refused");
+    _check(c::fpfs_write(0xFFFFFFF0, 32, "fence_e", data, 5) < 0, "fence: wrapping directory range refused");
+    _check(c::fpfs_write(data_lba, 1, "fence_file_data", data, 5) < 0,
+           "fence: file-data sector is not accepted as a directory");
+    _check(c::fpfs_create(0, 4, "fence_f", data, 5) < 0, "fence: create in bad directory refused");
+    _check(c::fpfs_mkdir(0, 4, "fence_g") < 0, "fence: mkdir in bad directory refused");
+    _check(c::fpfs_delete(0, 4, "fence_h") < 0, "fence: delete in bad directory refused");
+    _check(c::fpfs_rename(0, 4, "fence_i", "fence_j") < 0, "fence: rename in bad directory refused");
+
+    _check(sb[0] == magic_before, "fence: superblock untouched after refused writes");
+
+    // A real nested directory remains writable through the guarded API.
+    i32 mk_rc = c::fpfs_mkdir(root_lba, root_secs, "fence_dir");
+    _check(mk_rc == 0, "fence: valid directory can be created");
+    if (mk_rc == 0)
+    {
+        u8 child[128];
+        i32 find_rc = c::fpfs_find(root_lba, root_secs, "fence_dir", (u8 *)&child[0]);
+        _check(find_rc == 0, "fence: created directory is visible");
+        if (find_rc == 0)
+        {
+            u32 child_lba = *((u32 *)&child[20]);
+            u32 child_size = *((u32 *)&child[24]);
+            u32 child_secs = child_size / 512;
+            i32 create_rc = c::fpfs_create(child_lba, child_secs, "inside", data, 5);
+            _check(create_rc == 0, "fence: real nested directory remains writable");
+            if (create_rc == 0)
+            {
+                _check(c::fpfs_delete(child_lba, child_secs, "inside") == 0,
+                       "fence: nested file cleanup");
+            }
+        }
+        _check(c::fpfs_delete(root_lba, root_secs, "fence_dir") == 0,
+               "fence: nested directory cleanup");
+    }
+
+    // raw hardware writes are opt-in: the switch exists and can be turned off
+    c::unsafe_raw_io(0);
+    _check(true, "fence: unsafe_raw_io(0) callable");
+    _check(c::fpfs_set_read_only(1) == 0, "fence: leave filesystem read-only");
+}
+
+test_fs_fence();
+
+_mod_end();

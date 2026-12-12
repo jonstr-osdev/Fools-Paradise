@@ -29,8 +29,10 @@
 #define FILE_BROWSER_DBLCLICK_US 350000ULL
 #define FILE_BROWSER_MODAL_W_MIN  (60 * UI_GLYPH_W + 2 * FILE_BROWSER_MARGIN)
 #define FILE_BROWSER_MODAL_H_OPEN (FILE_BROWSER_MARGIN + UI_GLYPH_H + FILE_BROWSER_GAP + \
-                                   (FILE_BROWSER_LIST_ROWS * UI_ROW_H + 2 * UI_BORDER_WIDTH) + FILE_BROWSER_GAP + \
-                                   FILE_BROWSER_BUTTON_H + FILE_BROWSER_MARGIN + TITLE_BAR_H)
+                                   (FILE_BROWSER_LIST_ROWS * UI_ROW_H + 2 * UI_BORDER_WIDTH) + \
+                                   3 * FILE_BROWSER_GAP + UI_GLYPH_H + \
+                                   2 * FILE_BROWSER_BUTTON_H + \
+                                   FILE_BROWSER_MARGIN + TITLE_BAR_H)
 #define FILE_BROWSER_MODAL_H_SAVE (FILE_BROWSER_MODAL_H_OPEN + 2 * FILE_BROWSER_GAP + \
                                    UI_GLYPH_H + FILE_BROWSER_BUTTON_H)
 
@@ -46,6 +48,9 @@ typedef struct {
     ui_panel_t            panel;
     ui_widget_t           path_label;
     ui_widget_t           listbox;
+    ui_widget_t           folder_label;
+    ui_widget_t           folder_input;
+    ui_widget_t           folder_button;
     ui_widget_t           name_label;
     ui_widget_t           name_input;
     ui_widget_t           status_label;
@@ -358,6 +363,7 @@ static void _layout_browser(file_browser_state_t *browser)
     int16_t buttons_y;
     int16_t right_x;
     int16_t listbox_y;
+    int16_t form_bottom;
     uint16_t canvas_w = browser->modal->canvas->w;
     uint16_t canvas_h = browser->modal->canvas->h;
 
@@ -390,9 +396,10 @@ static void _layout_browser(file_browser_state_t *browser)
     browser->listbox.y = listbox_y;
     browser->listbox.w = canvas_w - margin * 2;
 
+    form_bottom = buttons_y - gap;
     if (browser->cfg.mode == FILE_BROWSER_MODE_SAVE)
     {
-        int16_t input_y = buttons_y - gap - (int16_t)browser->name_input.h;
+        int16_t input_y = form_bottom - (int16_t)browser->name_input.h;
         int16_t label_y = input_y - gap - UI_GLYPH_H;
 
         browser->name_label.x = margin;
@@ -400,12 +407,19 @@ static void _layout_browser(file_browser_state_t *browser)
         browser->name_input.x = margin;
         browser->name_input.y = input_y;
         browser->name_input.w = canvas_w - margin * 2;
-        browser->listbox.h = (uint16_t)(label_y - gap - listbox_y);
+        form_bottom = label_y - gap;
     }
-    else
-    {
-        browser->listbox.h = (uint16_t)(buttons_y - gap - listbox_y);
-    }
+
+    browser->folder_input.y = form_bottom - (int16_t)browser->folder_input.h;
+    browser->folder_label.x = margin;
+    browser->folder_label.y = browser->folder_input.y - gap - UI_GLYPH_H;
+    browser->folder_input.x = margin;
+    browser->folder_button.w = _btn_w(browser->folder_button.button.text);
+    browser->folder_button.h = FILE_BROWSER_BUTTON_H;
+    browser->folder_button.x = (int16_t)canvas_w - margin - (int16_t)browser->folder_button.w;
+    browser->folder_button.y = browser->folder_input.y;
+    browser->folder_input.w = browser->folder_button.x - gap - margin;
+    browser->listbox.h = (uint16_t)(browser->folder_label.y - gap - listbox_y);
 
     browser->listbox.listbox.visible_rows = (browser->listbox.h - 2 * UI_BORDER_WIDTH) / UI_ROW_H;
 }
@@ -521,6 +535,36 @@ static void _on_cancel(ui_widget_t *w, void *ctx)
     {
         win_modal_result(browser->modal, 0);
     }
+}
+
+static void _on_create_folder(ui_widget_t *w, void *ctx)
+{
+    file_browser_state_t *browser = (file_browser_state_t *)ctx;
+    const char *name = ui_textinput_get_text(&browser->folder_input);
+    uint32_t dir_lba;
+    uint32_t dir_secs;
+
+    (void)w;
+
+    if (!name || !name[0])
+    {
+        _set_status(browser, "Enter a folder name");
+        return;
+    }
+    if (_resolve_current_dir(browser, &dir_lba, &dir_secs) < 0)
+    {
+        _set_status(browser, "Directory not found");
+        return;
+    }
+    if (fpfs_mkdir(dir_lba, dir_secs, name) < 0)
+    {
+        _set_status(browser, "Exists or read-only");
+        return;
+    }
+
+    ui_textinput_set_text(&browser->folder_input, "");
+    _reload_entries(browser);
+    _set_status(browser, "Folder created");
 }
 
 static void _on_select(ui_widget_t *w, void *ctx)
@@ -695,6 +739,23 @@ int ui_file_browser_modal(const file_browser_config_t *cfg,
     ui_panel_add(&browser.panel, &browser.listbox);
     cur_y += (int16_t)list_h + (int16_t)gap;
 
+    ui_label_init(&browser.folder_label, (int16_t)margin, cur_y,
+                  "New folder:", 0xFFCCCCCC);
+    ui_panel_add(&browser.panel, &browser.folder_label);
+    cur_y += UI_GLYPH_H + (int16_t)gap;
+
+    uint16_t create_w = _btn_w("Create");
+    ui_textinput_init(&browser.folder_input, (int16_t)margin, cur_y,
+                      content_w - create_w - gap, FPFS_NAME_LEN);
+    ui_panel_add(&browser.panel, &browser.folder_input);
+
+    ui_button_init(&browser.folder_button,
+                   (int16_t)(margin + content_w - create_w), cur_y,
+                   create_w, FILE_BROWSER_BUTTON_H, "Create",
+                   _on_create_folder, &browser);
+    ui_panel_add(&browser.panel, &browser.folder_button);
+    cur_y += FILE_BROWSER_BUTTON_H + (int16_t)gap;
+
     if (browser.cfg.mode == FILE_BROWSER_MODE_SAVE)
     {
         ui_label_init(&browser.name_label, (int16_t)margin, cur_y, "Filename:", 0xFFCCCCCC);
@@ -790,6 +851,14 @@ int ui_file_browser_modal(const file_browser_config_t *cfg,
             {
                 browser.done = 1;
                 win_modal_result(browser.modal, 0);
+                continue;
+            }
+
+            if (ev.key.scancode == SC_ENTER
+                && browser.panel.focus == &browser.folder_input)
+            {
+                _on_create_folder(&browser.folder_button, &browser);
+                _browser_redraw(&browser);
                 continue;
             }
 

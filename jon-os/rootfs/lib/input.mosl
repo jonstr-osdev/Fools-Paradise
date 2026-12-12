@@ -1,0 +1,184 @@
+#ifndef MOSL_INPUT
+#define MOSL_INPUT
+
+// input.mosl -- held-key / mouse state for games, built on events.mosl + keycodes.mosl
+//
+// Call input::poll() once per frame. It drains this task's event queue and
+// updates the state below. Then ask questions:
+//
+//     input::poll();
+//     if (input::down(SC_W))         { move forward while held }
+//     if (input::pressed(SC_SPACE))  { fire once per press }
+//     if (input::released(SC_SPACE)) { ... }
+//
+// Key names are the SC_* scancode names from /lib/keycodes.mosl.
+// A tap that goes down and up inside one frame still counts as pressed.
+// Non-input events (EV_MSG from msg_post / Paradise [Msg:] / WM, EV_IRQ, ...)
+// stay untouched in the task's event queue so msg_get() and ev_poll() still
+// see every one of them in order.
+// For loops that already dispatch ev_poll(&ev), call input::begin_frame() once
+// per frame and pass each event to input::handle(&ev) instead of input::poll().
+// Mouse positions are the screen coordinates carried by the move events.
+
+#include "/lib/events.mosl"
+#include "/lib/keycodes.mosl"
+
+#define INPUT_MOUSE_BUTTONS 8
+#define INPUT_EVENT_MASK ((1 << EV_KEY_PRESS) | (1 << EV_KEY_RELEASE) | (1 << EV_MOUSE_BUTTON) | (1 << EV_MOUSE_SCROLL) | (1 << EV_MOUSE_MOVE) | (1 << EV_FOCUS_LOST))
+
+namespace input
+{
+    u8  _down[256];
+    u8  _pressed[256];
+    u8  _released[256];
+    u8  _mouse_down[INPUT_MOUSE_BUTTONS];
+    u8  _mods = 0;
+    i64 _mx = 0;
+    i64 _my = 0;
+    i64 _dx = 0;
+    i64 _dy = 0;
+    i64 _wheel = 0;
+
+    //# Forget every held key and button (use after focus changes or when switching screens).
+    void reset()
+    {
+        for (u64 i = 0; i < 256; i++)
+        {
+            _down[i] = 0;
+            _pressed[i] = 0;
+            _released[i] = 0;
+        }
+        for (u64 i = 0; i < INPUT_MOUSE_BUTTONS; i++)
+        {
+            _mouse_down[i] = 0;
+        }
+        _mods = 0;
+        _dx = 0;
+        _dy = 0;
+        _wheel = 0;
+    }
+
+    //# Clear per-frame edges and deltas. Needed before handle() when you run your own ev_poll loop.
+    void begin_frame()
+    {
+        for (u64 i = 0; i < 256; i++)
+        {
+            _pressed[i] = 0;
+            _released[i] = 0;
+        }
+        _dx = 0;
+        _dy = 0;
+        _wheel = 0;
+    }
+
+    //# Update state from one event. Returns true for key/mouse events, false for EV_MSG/EV_IRQ/etc.
+    bool handle(event_t *ev)
+    {
+        if (ev->type == EV_FOCUS_LOST)
+        {
+            reset();
+            return true;
+        }
+        if (ev->type == EV_KEY_PRESS)
+        {
+            u8 k = ev->payload.keys.scancode;
+            if (_down[k] == 0)
+            {
+                _pressed[k] = 1;
+            }
+            _down[k] = 1;
+            _mods = ev->payload.keys.modifiers;
+            return true;
+        }
+        if (ev->type == EV_KEY_RELEASE)
+        {
+            u8 k = ev->payload.keys.scancode;
+            _down[k] = 0;
+            _released[k] = 1;
+            _mods = ev->payload.keys.modifiers;
+            return true;
+        }
+        if (ev->type == EV_MOUSE_BUTTON)
+        {
+            u8 b = ev->payload.mouse_buttons.button;
+            if (b < INPUT_MOUSE_BUTTONS)
+            {
+                _mouse_down[b] = ev->payload.mouse_buttons.pressed;
+            }
+            return true;
+        }
+        if (ev->type == EV_MOUSE_MOVE)
+        {
+            _mx = ev->payload.mouse_move.x_abs;
+            _my = ev->payload.mouse_move.y_abs;
+            _dx += ev->payload.mouse_move.x_delta;
+            _dy += ev->payload.mouse_move.y_delta;
+            return true;
+        }
+        if (ev->type == EV_MOUSE_SCROLL)
+        {
+            _wheel += ev->payload.mouse_scroll.delta;
+            return true;
+        }
+        return false;
+    }
+
+    //# Consume key and mouse events for this frame; leave EV_MSG/EV_IRQ/other events in the queue.
+    void poll()
+    {
+        begin_frame();
+        event_t ev;
+        while (c::event_poll_mask(c::task_events(), INPUT_EVENT_MASK, (u8 *)&ev) != EV_NONE)
+        {
+            handle(&ev);
+        }
+    }
+
+    //# True while the key is held.
+    bool down(u8 key)
+    {
+        return _down[key] != 0;
+    }
+
+    //# True on the frame the key went down.
+    bool pressed(u8 key)
+    {
+        return _pressed[key] != 0;
+    }
+
+    //# True on the frame the key was let go.
+    bool released(u8 key)
+    {
+        return _released[key] != 0;
+    }
+
+    //# True while Ctrl was held at the last key event.
+    bool ctrl()  { return (_mods & MOD_CTRL) != 0; }
+    //# True while Shift was held at the last key event.
+    bool shift() { return (_mods & MOD_SHIFT) != 0; }
+    //# True while Alt was held at the last key event.
+    bool alt()   { return (_mods & MOD_ALT) != 0; }
+
+    //# True while the mouse button (0 left, 1 right, 2 middle) is held.
+    bool mouse_down(u8 button)
+    {
+        if (button >= INPUT_MOUSE_BUTTONS)
+        {
+            return false;
+        }
+        return _mouse_down[button] != 0;
+    }
+
+    //# Last mouse position (screen coordinates).
+    i64 mouse_x() { return _mx; }
+    i64 mouse_y() { return _my; }
+
+    //# Mouse movement since the last poll().
+    i64 mouse_dx() { return _dx; }
+    i64 mouse_dy() { return _dy; }
+
+    //# Wheel notches since the last poll() (positive = up).
+    i64 wheel() { return _wheel; }
+}
+
+#endif

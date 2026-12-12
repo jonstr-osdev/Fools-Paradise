@@ -1,0 +1,193 @@
+// test_input.mosl -- INPUT LIBRARY (held keys, edges, mouse)
+#include "/tests/unit/module/harness.mosl"
+#include "/lib/input.mosl"
+
+_mod_start("INPUT");
+
+void _in_post_key(i32 type, u8 sc, u8 mods)
+{
+    event_t ev;
+    ev.type = type;
+    ev._pad = 0;
+    ev.payload.keys.scancode = sc;
+    ev.payload.keys.ascii = 0;
+    ev.payload.keys.modifiers = mods;
+    c::event_post(c::task_events(), (u8 *)&ev);
+}
+
+void test_input()
+{
+    _section("INPUT");
+
+    c::event_queue_init(c::task_events());
+    input::reset();
+
+    // press: down + pressed on first poll, only down on the next
+    _in_post_key(EV_KEY_PRESS, SC_W, 0);
+    input::poll();
+    _check(input::down(SC_W), "input: key down after press");
+    _check(input::pressed(SC_W), "input: pressed on the press frame");
+    _check(!input::released(SC_W), "input: not released while held");
+    _check(!input::down(SC_A), "input: other key not down");
+
+    input::poll();
+    _check(input::down(SC_W), "input: key stays down");
+    _check(!input::pressed(SC_W), "input: pressed only once");
+
+    // typematic repeat while held does not re-trigger pressed
+    _in_post_key(EV_KEY_PRESS, SC_W, 0);
+    input::poll();
+    _check(input::down(SC_W) && !input::pressed(SC_W), "input: repeat press is not a new press");
+
+    // release
+    _in_post_key(EV_KEY_RELEASE, SC_W, 0);
+    input::poll();
+    _check(!input::down(SC_W), "input: key up after release");
+    _check(input::released(SC_W), "input: released on the release frame");
+    input::poll();
+    _check(!input::released(SC_W), "input: released only once");
+
+    // a tap inside one frame still counts
+    _in_post_key(EV_KEY_PRESS, SC_SPACE, 0);
+    _in_post_key(EV_KEY_RELEASE, SC_SPACE, 0);
+    input::poll();
+    _check(input::pressed(SC_SPACE) && input::released(SC_SPACE), "input: tap in one frame counts");
+    _check(!input::down(SC_SPACE), "input: tap leaves key up");
+
+    // modifiers come from the key events
+    _in_post_key(EV_KEY_PRESS, SC_A, MOD_SHIFT);
+    input::poll();
+    _check(input::shift() && !input::ctrl(), "input: shift modifier tracked");
+
+    // mouse
+    event_t mv;
+    mv.type = EV_MOUSE_MOVE;
+    mv._pad = 0;
+    mv.payload.mouse_move.x_abs = 100;
+    mv.payload.mouse_move.y_abs = 50;
+    mv.payload.mouse_move.x_delta = 3;
+    mv.payload.mouse_move.y_delta = -2;
+    c::event_post(c::task_events(), (u8 *)&mv);
+
+    event_t mb;
+    mb.type = EV_MOUSE_BUTTON;
+    mb._pad = 0;
+    mb.payload.mouse_buttons.button = 0;
+    mb.payload.mouse_buttons.pressed = 1;
+    mb.payload.mouse_buttons.x = 0;
+    mb.payload.mouse_buttons.y = 0;
+    mb.payload.mouse_buttons.modifiers = 0;
+    c::event_post(c::task_events(), (u8 *)&mb);
+
+    event_t sc;
+    sc.type = EV_MOUSE_SCROLL;
+    sc._pad = 0;
+    sc.payload.mouse_scroll.delta = 1;
+    c::event_post(c::task_events(), (u8 *)&sc);
+
+    input::poll();
+    _check(input::mouse_x() == 100 && input::mouse_y() == 50, "input: mouse position");
+    _check(input::mouse_dx() == 3 && input::mouse_dy() == -2, "input: mouse delta");
+    _check(input::mouse_down(0) && !input::mouse_down(1), "input: mouse button held");
+    _check(input::wheel() == 1, "input: wheel notches");
+
+    input::poll();
+    _check(input::mouse_dx() == 0 && input::wheel() == 0, "input: deltas reset each poll");
+    _check(input::mouse_down(0), "input: button stays held");
+
+    // non-input events (EV_MSG from Paradise chips/WM, EV_IRQ) stay untouched in queue order
+    event_t m1;
+    m1.type = EV_MSG;
+    m1._pad = 0;
+    m1.payload.ipc_message.code = 10;
+    m1.payload.ipc_message.arg1 = 1;
+    m1.payload.ipc_message.arg2 = -1;
+
+    event_t irq;
+    irq.type = EV_IRQ;
+    irq._pad = 0;
+    irq.payload.irq.irq = 5;
+    irq.payload.irq.status = 0x12;
+    irq.payload.irq.count = 3;
+
+    event_t m2;
+    m2.type = EV_MSG;
+    m2._pad = 0;
+    m2.payload.ipc_message.code = 20;
+    m2.payload.ipc_message.arg1 = 2;
+    m2.payload.ipc_message.arg2 = 0;
+
+    event_t m3;
+    m3.type = EV_MSG;
+    m3._pad = 0;
+    m3.payload.ipc_message.code = 30;
+    m3.payload.ipc_message.arg1 = 3;
+    m3.payload.ipc_message.arg2 = 9;
+
+    c::event_post(c::task_events(), (u8 *)&m1);
+    _in_post_key(EV_KEY_PRESS, SC_F, 0);
+    c::event_post(c::task_events(), (u8 *)&irq);
+    c::event_post(c::task_events(), (u8 *)&m2);
+    c::event_post(c::task_events(), (u8 *)&m3);
+
+    input::poll();
+    _check(input::pressed(SC_F), "input: key consumed despite interleaved msgs/irqs");
+
+    // calling poll() again with no input still leaves m1, irq, m2, m3 in exact FIFO order
+    input::poll();
+
+    // standard msg_get() still sees m1 first without splitting queues
+    i64 got_msg[3];
+    _check(c::msg_get(c::task_current(), (u8 *)&got_msg[0]) == 0, "input: msg_get sees preserved EV_MSG");
+    _check(got_msg[0] == 10 && got_msg[1] == 1 && got_msg[2] == -1, "input: first msg intact");
+
+    // remaining queue via ev_poll() is irq -> m2 -> m3 in exact order
+    event_t rem;
+    _check(ev_poll(&rem) == EV_IRQ && rem.payload.irq.irq == 5, "input: EV_IRQ preserved in order");
+    _check(ev_poll(&rem) == EV_MSG && rem.payload.ipc_message.code == 20, "input: second msg preserved in order");
+    _check(ev_poll(&rem) == EV_MSG && rem.payload.ipc_message.code == 30, "input: third msg preserved in order");
+    _check(ev_poll(&rem) == EV_NONE, "input: queue empty after draining remaining events");
+
+    // caller-owned ev_poll loop using begin_frame() + handle()
+    _in_post_key(EV_KEY_PRESS, SC_G, 0);
+    c::event_post(c::task_events(), (u8 *)&m1);
+    input::begin_frame();
+    event_t ev;
+    bool saw_msg = false;
+    while (ev_poll(&ev))
+    {
+        if (!input::handle(&ev))
+        {
+            if (ev.type == EV_MSG && ev.payload.ipc_message.code == 10)
+            {
+                saw_msg = true;
+            }
+        }
+    }
+    _check(input::pressed(SC_G) && saw_msg, "input: handle() cooperates inside caller ev_poll loop");
+
+    // reset forgets everything
+    _in_post_key(EV_KEY_PRESS, SC_D, 0);
+    input::poll();
+    input::reset();
+    _check(!input::down(SC_D) && !input::mouse_down(0) && !input::shift(), "input: reset clears state");
+
+    // Focus loss resets library-side held state even though no key-up arrives.
+    _in_post_key(EV_KEY_PRESS, SC_W, MOD_CTRL);
+    mb.payload.mouse_buttons.pressed = 1;
+    c::event_post(c::task_events(), (u8 *)&mb);
+    input::poll();
+    _check(input::down(SC_W) && input::mouse_down(0), "input: held state before focus loss");
+    // Use the real focus-change producer; no key-up event is synthesized.
+    u8 *old_focus = c::event_get_focused();
+    c::event_set_focused(c::task_current());
+    c::event_set_focused(0);
+    input::poll();
+    _check(!input::down(SC_W) && !input::mouse_down(0) && !input::ctrl(),
+           "input: focus loss clears held keys, buttons, and modifiers");
+    c::event_set_focused(old_focus);
+}
+
+test_input();
+
+_mod_end();

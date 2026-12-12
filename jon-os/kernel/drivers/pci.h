@@ -53,6 +53,13 @@ u16  pci_read16(u8 bus, u8 dev, u8 func, u8 offset);
 u8   pci_read8(u8 bus, u8 dev, u8 func, u8 offset);
 void pci_write16(u8 bus, u8 dev, u8 func, u8 offset, u16 val);
 
+/* Raw hardware writes exported to MOSL (PCI config and port output) are refused
+ * until the user opts in with unsafe_raw_io(1). Kernel drivers keep calling the
+ * plain pci_write16/32 above. */
+void raw_io_enable(int on);
+void pci_write16_user(u8 bus, u8 dev, u8 func, u8 offset, u16 val);
+void pci_write32_user(u8 bus, u8 dev, u8 func, u8 offset, u32 val);
+
 /* high-level API */
 void          pci_init(void);
 pci_device_t *pci_find_device(u8 class_code, u8 subclass, u8 prog_if);

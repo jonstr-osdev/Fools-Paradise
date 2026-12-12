@@ -14,11 +14,13 @@ void *memcpy(void *dest, const void *src, size_t count)
     size_t qwords = count >> 3;
     size_t bytes  = count & 7;
 
+    /* REP mutates RSI/RDI/RCX before the tail count is read.  Keep the
+       pointer/count outputs separate from the later [tail] input. */
     __asm__ volatile(
         "rep movsq\n"
         "mov rcx, %[tail]\n"
         "rep movsb"
-        : "+D"(dest), "+S"(src), "+c"(qwords)
+        : "+&D"(dest), "+&S"(src), "+&c"(qwords)
         : [tail] "r"(bytes)
         : "memory"
     );

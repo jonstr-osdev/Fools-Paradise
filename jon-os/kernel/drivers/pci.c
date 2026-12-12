@@ -53,6 +53,41 @@ void pci_write16(u8 bus, u8 dev, u8 func, u8 offset, u16 val)
     pci_write32(bus, dev, func, offset, old);
 }
 
+/* ---- user (MOSL) facing raw hardware writes, gated by unsafe_raw_io ---- */
+
+static int raw_io_on = 0;
+
+void raw_io_enable(int on)
+{
+    raw_io_on = on ? 1 : 0;
+    dbg_printf("RAWIO: raw hardware writes %s\r\n", raw_io_on ? "ENABLED" : "disabled");
+}
+
+static int raw_io_allowed(const char *what)
+{
+    if (!raw_io_on)
+    {
+        dbg_printf("RAWIO: %s blocked (call unsafe_raw_io(1) first)\r\n", what);
+    }
+    return raw_io_on;
+}
+
+void pci_write32_user(u8 bus, u8 dev, u8 func, u8 offset, u32 val)
+{
+    if (raw_io_allowed("pci_write32"))
+    {
+        pci_write32(bus, dev, func, offset, val);
+    }
+}
+
+void pci_write16_user(u8 bus, u8 dev, u8 func, u8 offset, u16 val)
+{
+    if (raw_io_allowed("pci_write16"))
+    {
+        pci_write16(bus, dev, func, offset, val);
+    }
+}
+
 /* ---- bus scanner ---- */
 
 static void pci_scan_func(u8 bus, u8 dev, u8 func)
@@ -263,15 +298,27 @@ u32 io_in32(u16 port)
 
 void io_out8(u16 port, u8 val)
 {
+    if (!raw_io_allowed("io_out8"))
+    {
+        return;
+    }
     outb(port, val);
 }
 
 void io_out16(u16 port, u16 val)
 {
+    if (!raw_io_allowed("io_out16"))
+    {
+        return;
+    }
     outw(port, val);
 }
 
 void io_out32(u16 port, u32 val)
 {
+    if (!raw_io_allowed("io_out32"))
+    {
+        return;
+    }
     outd(port, val);
 }

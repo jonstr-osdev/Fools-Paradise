@@ -510,3 +510,98 @@ int win_confirm(const char *title, const char *message)
     win_modal_result(modal, (int64_t)result);
     return result;
 }
+
+/* ---- win_alert ---- */
+
+static void _alert_ok_click(ui_widget_t *w, void *ctx)
+{
+    int *done = (int *)ctx;
+
+    (void)w;
+    *done = 1;
+}
+
+void win_alert(const char *title, const char *message)
+{
+    uint16_t margin = UI_PAD * 2;
+    uint16_t gap = UI_PAD;
+    uint16_t msg_len = 0;
+    uint16_t content_w;
+    uint16_t btn_w = (uint16_t)(2 * UI_GLYPH_W + 2 * UI_GLYPH_W + 2);
+    uint16_t btn_h = (uint16_t)(UI_GLYPH_H + 2 * UI_PAD + 2);
+    uint16_t inner_w;
+    uint16_t client_h;
+    uint16_t modal_h;
+    uint16_t modal_w;
+    int done = 0;
+    window_t *modal;
+    canvas_t *cvs;
+    ui_panel_t panel;
+    ui_widget_t label;
+    ui_widget_t button;
+    task_t *self;
+
+    if (message)
+    {
+        for (const char *p = message; *p; p++)
+        {
+            msg_len++;
+        }
+    }
+    content_w = msg_len * UI_GLYPH_W;
+    inner_w = content_w > btn_w ? content_w : btn_w;
+    modal_w = inner_w + 2 * margin;
+    client_h = margin + UI_GLYPH_H + gap + btn_h + margin;
+    modal_h = client_h + TITLE_BAR_H;
+
+    modal = win_create_modal(modal_w, modal_h, title);
+    if (!modal)
+    {
+        return;
+    }
+    if (!modal->canvas)
+    {
+        win_modal_result(modal, 0);
+        return;
+    }
+
+    cvs = modal->canvas;
+    ui_panel_init(&panel, cvs, 0xFF2D2D2D);
+    ui_label_init(&label, (int16_t)margin, (int16_t)margin,
+                  message ? message : "", 0xFFCCCCCC);
+    ui_panel_add(&panel, &label);
+
+    ui_button_init(&button,
+                   (int16_t)((modal_w - btn_w) / 2),
+                   (int16_t)(client_h - margin - btn_h),
+                   btn_w, btn_h, "OK", _alert_ok_click, &done);
+    ui_panel_add(&panel, &button);
+    ui_panel_draw(&panel);
+
+    self = task_current();
+    while (!done)
+    {
+        event_t ev;
+
+        if (modal->modal_done)
+        {
+            break;
+        }
+        ev = event_poll(&self->events);
+        if (ev.type == EV_NONE)
+        {
+            task_sleep();
+            continue;
+        }
+        if (ev.type == EV_KEY_PRESS
+            && (ev.key.scancode == SC_ESCAPE || ev.key.scancode == SC_ENTER))
+        {
+            done = 1;
+            continue;
+        }
+        ui_panel_handle_event(&panel, &ev);
+        ui_panel_draw(&panel);
+    }
+
+    win_modal_result(modal, 0);
+}

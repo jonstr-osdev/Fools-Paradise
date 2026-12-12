@@ -124,6 +124,8 @@ typedef struct {
     uint32_t      bitmap_size;                  /* bitmap size in bytes */
     uint32_t      part_lba;                     /* absolute disk LBA of partition */
     int           mounted;                      /* 1 if mounted */
+    int           read_only;                    /* writes require an explicit rw */
+    int           journal_pending;               /* unresolved metadata transaction */
 } fpfs_state_t;
 
 
@@ -133,10 +135,13 @@ typedef struct {
 
 /* init & mount */
 int  fpfs_init(void);                           /* mount partition at LBA 33 */
+int  fpfs_set_read_only(int read_only);
+int  fpfs_is_read_only(void);
 
 /* file operations */
 int  fpfs_readdir(uint32_t dir_lba, uint32_t dir_secs, fpfs_dirent_t *out, int max_entries);
 int  fpfs_find(uint32_t dir_lba, uint32_t dir_secs, const char *name, fpfs_dirent_t *out);
+/* fpfs_find: 0 found, 1 not found, -1 invalid input or I/O error */
 int  fpfs_read(const fpfs_dirent_t *ent, void *buf, uint32_t max_bytes);
 int  fpfs_create(uint32_t dir_lba, uint32_t dir_secs, const char *name, const void *data, uint32_t size);
 int  fpfs_write(uint32_t dir_lba, uint32_t dir_secs, const char *name, const void *data, uint32_t size);

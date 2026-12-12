@@ -32,6 +32,7 @@ void      win_set_resizable(window_t *win, int enabled);
 window_t *win_create_modal(uint16_t w, uint16_t h, const char *title);
 void      win_modal_result(window_t *modal, int64_t result);
 int       win_confirm(const char *title, const char *message);
+void      win_alert(const char *title, const char *message);
 
 /* ---- window text output (win_text.c) ---- */
 void      win_printf(window_t *win, const char *fmt, ...);

@@ -2741,6 +2741,11 @@ void prs_fun(compiler_ctx_t *cc)
             lang_error(cc, "expected parameter type");
             break;
         }
+        if (param_type->raw_type == RT_VOID && param_type->ptr_stars_cnt == 0)
+        {
+            lang_error(cc, "'void' is not a valid parameter type (did you mean 'void *'?)");
+            break;
+        }
 
         /* Parse parameter name */
         if (cc->token != TOK_IDENT)
@@ -4145,6 +4150,11 @@ void prs_class(compiler_ctx_t *cc)
             if (!m_type)
             {
                 lang_error(cc, "expected member type");
+                break;
+            }
+            if (m_type->raw_type == RT_VOID && m_type->ptr_stars_cnt == 0)
+            {
+                lang_error(cc, "'void' is not a valid member type (did you mean 'void *'?)");
                 break;
             }
 

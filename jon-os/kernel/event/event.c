@@ -27,7 +27,23 @@ struct task *event_get_focused(void)
 
 void event_set_focused(struct task *t)
 {
+    uint64_t flags = cpu_save_cli();
+    struct task *old = (struct task *)focused;
     focused = t;
+
+    /* event_post() leaves one ring slot reserved for this state reset. */
+    if (old && old != t)
+    {
+        event_t ev = {0};
+        ev.type = EV_FOCUS_LOST;
+        event_ring_push(&old->events, ev);
+    }
+    cpu_restore_flags(flags);
+
+    if (old && old != t)
+    {
+        task_wake(old);
+    }
 }
 
 struct task *event_get_wm_task(void)
@@ -65,7 +81,10 @@ int event_post(event_queue_t *q, const event_t *ev)
     }
 
     uint64_t flags = cpu_save_cli();
-    int rc = event_ring_push(q, *ev);
+    /* Keep one slot available for EV_FOCUS_LOST even when the queue is busy. */
+    int rc = event_ring_count(q) < EVENT_QUEUE_SIZE - 2
+                 ? event_ring_push(q, *ev)
+                 : -1;
     cpu_restore_flags(flags);
     return rc;
 }
@@ -101,7 +120,10 @@ void event_post_irq_coalesced(event_queue_t *q, uint8_t irq, uint32_t status)
     ev.irq._pad[2] = 0;
     ev.irq.status  = status;
     ev.irq.count   = 1;
-    event_ring_push(q, ev);
+    if (event_ring_count(q) < EVENT_QUEUE_SIZE - 2)
+    {
+        event_ring_push(q, ev);
+    }
 
     cpu_restore_flags(flags);
 }
@@ -119,6 +141,47 @@ event_t event_poll(event_queue_t *q)
 
     cpu_restore_flags(flags);
     return ev;
+}
+
+uint32_t event_poll_mask(event_queue_t *q, uint32_t type_mask, event_t *out)
+{
+    if (out)
+    {
+        out->type = EV_NONE;
+    }
+    if (!q || !out)
+    {
+        return EV_NONE;
+    }
+
+    uint64_t flags = cpu_save_cli();
+    uint16_t pending = event_ring_count(q);
+    int found = 0;
+
+    /* Scan the snapshot once so non-matching events stay in exact FIFO order. */
+    for (uint16_t i = 0; i < pending; i++)
+    {
+        event_t ev;
+        if (event_ring_pop(q, &ev) != 0)
+        {
+            break;
+        }
+        uint32_t bit = (ev.type != EV_NONE && (uint32_t)ev.type < 32U)
+                           ? (1U << (uint32_t)ev.type)
+                           : 0U;
+        if (!found && (type_mask & bit) != 0U)
+        {
+            *out = ev;
+            found = 1;
+        }
+        else
+        {
+            event_ring_push(q, ev);
+        }
+    }
+
+    cpu_restore_flags(flags);
+    return found ? (uint32_t)out->type : EV_NONE;
 }
 
 event_t event_peek(event_queue_t *q)
@@ -198,29 +261,12 @@ int msg_get(struct task *t, ev_msg_t *out)
         return -1;
     }
 
-    uint64_t flags = cpu_save_cli();
-
-    /* scan the ring for the first EV_MSG event.
-     * Non-MSG events are re-enqueued to preserve them.
-     * We iterate at most EVENT_QUEUE_SIZE times to avoid infinite loops. */
-    event_queue_t *q = &t->events;
-    for (int i = 0; i < EVENT_QUEUE_SIZE; i++)
+    event_t ev;
+    if (event_poll_mask(&t->events, (1U << EV_MSG), &ev) == EV_NONE)
     {
-        event_t ev;
-        if (event_ring_pop(q, &ev) != 0)
-        {
-            break;
-        }
-        if (ev.type == EV_MSG)
-        {
-            *out = ev.msg;
-            cpu_restore_flags(flags);
-            return 0;
-        }
-        /* re-enqueue non-MSG events to preserve them */
-        event_ring_push(q, ev);
+        return -1;
     }
 
-    cpu_restore_flags(flags);
-    return -1;
+    *out = ev.msg;
+    return 0;
 }

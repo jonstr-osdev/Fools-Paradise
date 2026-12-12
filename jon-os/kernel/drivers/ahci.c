@@ -134,9 +134,11 @@ static int port_find_slot(volatile uint8_t *port_base)
 }
 
 /* ---- issue a DMA read/write command ---- */
-static int ahci_rw_sectors(uint64_t lba, uint16_t count, void *buf, bool write)
+static int ahci_issue_command(uint8_t command, uint64_t lba, uint16_t count,
+                              void *buf, bool write)
 {
-    if (!ahci.port.active)
+    if (!ahci.port.active || count == 0 || !buf ||
+        lba >= (1ULL << 48) || lba + count > (1ULL << 48))
     {
         return -1;
     }
@@ -192,15 +194,18 @@ static int ahci_rw_sectors(uint64_t lba, uint16_t count, void *buf, bool write)
     ahci_fis_h2d_t *fis = (ahci_fis_h2d_t *)tbl->cfis;
     fis->fis_type = FIS_TYPE_REG_H2D;
     fis->pmport_c = 0x80;   /* C bit = 1 (command, not control) */
-    fis->command  = write ? ATA_CMD_WRITE_DMA_EXT : ATA_CMD_READ_DMA_EXT;
-    fis->device   = (1 << 6);  /* LBA mode */
-    fis->lba0     = (uint8_t)(lba & 0xFF);
-    fis->lba1     = (uint8_t)((lba >> 8) & 0xFF);
-    fis->lba2     = (uint8_t)((lba >> 16) & 0xFF);
-    fis->lba3     = (uint8_t)((lba >> 24) & 0xFF);
-    fis->lba4     = (uint8_t)((lba >> 32) & 0xFF);
-    fis->lba5     = (uint8_t)((lba >> 40) & 0xFF);
-    fis->count    = count;
+    fis->command  = command;
+    if (command != ATA_CMD_IDENTIFY)
+    {
+        fis->device   = (1 << 6);  /* LBA mode */
+        fis->lba0     = (uint8_t)(lba & 0xFF);
+        fis->lba1     = (uint8_t)((lba >> 8) & 0xFF);
+        fis->lba2     = (uint8_t)((lba >> 16) & 0xFF);
+        fis->lba3     = (uint8_t)((lba >> 24) & 0xFF);
+        fis->lba4     = (uint8_t)((lba >> 32) & 0xFF);
+        fis->lba5     = (uint8_t)((lba >> 40) & 0xFF);
+        fis->count    = count;
+    }
 
     /* ---- issue command ---- */
     port_write32(pb, AHCI_PxCI, 1u << slot);
@@ -238,20 +243,57 @@ static int ahci_rw_sectors(uint64_t lba, uint16_t count, void *buf, bool write)
     return -1;
 }
 
+static int ahci_rw_sectors(uint64_t lba, uint16_t count, void *buf, bool write)
+{
+    if (count == 0)
+    {
+        return -1;
+    }
+    return ahci_issue_command(write ? ATA_CMD_WRITE_DMA_EXT : ATA_CMD_READ_DMA_EXT,
+                              lba, count, buf, write);
+}
+
+static uint64_t ahci_sector_count(void)
+{
+    static uint64_t cached_count = 0;
+    uint16_t identify_words[256] __attribute__((aligned(2)));
+
+    if (cached_count)
+    {
+        return cached_count;
+    }
+    memset(identify_words, 0, sizeof(identify_words));
+    if (ahci_issue_command(ATA_CMD_IDENTIFY, 0, 1, identify_words, false) != 0)
+    {
+        return 0;
+    }
+    cached_count = ata_identify_sector_count(identify_words);
+    return cached_count;
+}
+
 /* ---- storage_ops_t conforming wrappers ---- */
 static int ahci_read_sectors(uint32_t lba, uint8_t count, void *buf)
 {
+    if (count == 0)
+    {
+        return -1;
+    }
     return ahci_rw_sectors((uint64_t)lba, (uint16_t)count, buf, false);
 }
 
 static int ahci_write_sectors(uint32_t lba, uint8_t count, const void *buf)
 {
+    if (count == 0)
+    {
+        return -1;
+    }
     return ahci_rw_sectors((uint64_t)lba, (uint16_t)count, (void *)buf, true);
 }
 
 static const storage_ops_t ahci_ops = {
     .read_sectors  = ahci_read_sectors,
     .write_sectors = ahci_write_sectors,
+    .sector_count  = ahci_sector_count,
 };
 
 /* ---- port initialization ---- */

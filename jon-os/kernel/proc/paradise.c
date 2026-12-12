@@ -1433,6 +1433,19 @@ static void _doc_reset_empty(doc_buffer_t *buf)
     _doc_clear_undo(buf);
 }
 
+static void _doc_take_contents(doc_buffer_t *dst, doc_buffer_t *src)
+{
+    if (!dst || !src || dst == src)
+    {
+        return;
+    }
+
+    _doc_reset_empty(dst);
+    free(dst->lines);
+    *dst = *src;
+    free(src);
+}
+
 static void doc_load_fpfs(doc_buffer_t *buf, const char *filename)
 {
     if (!buf || !filename)
@@ -3406,6 +3419,84 @@ static int _browser_path_exists(const char *path)
     return fpfs_resolve_path(path, me->cwd_lba, me->cwd_secs, &existing) == 0;
 }
 
+static int _copy_fpfs_file(const char *source_path, const char *destination_path)
+{
+    task_t *me = task_current();
+    fpfs_dirent_t source;
+    fpfs_dirent_t parent;
+    const char *basename;
+    uint8_t *contents;
+    uint32_t dir_secs;
+    int read_bytes;
+    int rc;
+
+    if (fpfs_resolve_path(source_path, me->cwd_lba, me->cwd_secs, &source) < 0
+        || !(source.flags & FPFS_FLAG_VALID)
+        || (source.flags & (FPFS_FLAG_DIR | FPFS_FLAG_DELETED)))
+    {
+        return -1;
+    }
+
+    contents = (uint8_t *)malloc(source.size ? source.size : 1);
+    if (!contents)
+    {
+        return -1;
+    }
+    if (source.size > 0)
+    {
+        read_bytes = fpfs_read(&source, contents, source.size);
+        if (read_bytes < 0 || (uint32_t)read_bytes != source.size)
+        {
+            free(contents);
+            return -1;
+        }
+    }
+
+    if (fpfs_resolve_parent(destination_path, me->cwd_lba, me->cwd_secs,
+                            &parent, &basename) < 0)
+    {
+        free(contents);
+        return -1;
+    }
+    dir_secs = parent.size / FPFS_SECTOR_SIZE;
+    if (dir_secs == 0)
+    {
+        dir_secs = FPFS_ROOT_DIR_SECS;
+    }
+
+    rc = fpfs_write(parent.start_lba, dir_secs, basename, contents, source.size);
+    free(contents);
+    return rc;
+}
+
+static int _confirm_document_replace(doc_buffer_t *buf)
+{
+    return !buf || !buf->modified
+        || win_confirm("Unsaved Changes", "Discard unsaved changes?");
+}
+
+static void _prepare_document_replace(paradise_state_t *s)
+{
+    if (s->debug_session)
+    {
+        debug_session_t *ds = s->debug_session;
+        dbg_session_reset_child(ds, ds->target_task_id != 0
+                                && task_find(ds->target_task_id) != (0));
+        ds->bp_count = 0;
+        ds->stop_at_first = false;
+        s->last_stop_gen = ds->stop_generation;
+    }
+    _kill_child();
+    s->debug_stopped_line = 0;
+    s->debug_panel_focus = false;
+    s->last_stopped_rbp = 0;
+    s->globals_cache_valid = false;
+    s->mmio_sample_count = 0;
+    s->asset_region_raw_open = false;
+    _dbg_clear_all_expanded(s);
+    _dbg_search_close(s);
+}
+
 static void _open_dialog(paradise_state_t *s)
 {
     doc_buffer_t *buf = s->active_buf;
@@ -3431,26 +3522,12 @@ static void _open_dialog(paradise_state_t *s)
     {
         return;
     }
-
-    if (s->debug_session)
+    if (!_confirm_document_replace(buf))
     {
-        debug_session_t *ds = s->debug_session;
-        dbg_session_reset_child(ds, ds->target_task_id != 0
-                                && task_find(ds->target_task_id) != (0));
-        ds->bp_count = 0;
-        ds->stop_at_first = false;
-        s->last_stop_gen = ds->stop_generation;
+        return;
     }
-    _kill_child();
-    s->debug_stopped_line = 0;
-    s->debug_panel_focus = false;
-    s->last_stopped_rbp = 0;
-    s->globals_cache_valid = false;
-    s->mmio_sample_count = 0;
-    s->asset_region_raw_open = false;
-    _dbg_clear_all_expanded(s);
-    _dbg_search_close(s);
 
+    _prepare_document_replace(s);
     doc_load_fpfs(buf, result.path);
     _update_title(s, buf);
 }
@@ -3497,6 +3574,107 @@ static void _save_as_dialog(paradise_state_t *s)
     strncpy(buf->filename, result.path, sizeof(buf->filename) - 1);
     buf->filename[sizeof(buf->filename) - 1] = '\0';
     doc_save_fpfs(buf, buf->filename);
+    _update_title(s, buf);
+}
+
+static void _menu_action_new(void *ctx)
+{
+    paradise_state_t *s = (paradise_state_t *)ctx;
+    doc_buffer_t *buf = s->active_buf;
+    ed_line_t *blank;
+
+    if (!buf || !_confirm_document_replace(buf))
+    {
+        return;
+    }
+
+    blank = ed_line_create(ED_LINE_INIT_CAP);
+    if (!blank)
+    {
+        return;
+    }
+
+    _prepare_document_replace(s);
+    _doc_reset_empty(buf);
+    buf->lines[0] = blank;
+    buf->line_count = 1;
+    buf->filename[0] = '\0';
+    buf->modified = 0;
+    _doc_refresh_assets_buf(buf, false);
+    _update_title(s, buf);
+}
+
+static void _menu_action_new_from_template(void *ctx)
+{
+    paradise_state_t *s = (paradise_state_t *)ctx;
+    doc_buffer_t *buf = s->active_buf;
+    doc_buffer_t *template_buf;
+    file_browser_config_t cfg;
+    file_browser_result_t source;
+    file_browser_result_t destination;
+
+    if (!buf || !_confirm_document_replace(buf))
+    {
+        return;
+    }
+
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.title = "Choose Template";
+    cfg.initial_path = "/";
+    cfg.mode = FILE_BROWSER_MODE_OPEN;
+    if (!ui_file_browser_modal(&cfg, &source) || !source.accepted)
+    {
+        return;
+    }
+
+    template_buf = doc_buffer_create();
+    if (!template_buf)
+    {
+        return;
+    }
+    doc_load_fpfs(template_buf, source.path);
+    if (strcmp(template_buf->filename, source.path) != 0)
+    {
+        doc_buffer_destroy(template_buf);
+        dbg_printf("PARADISE: template load failed: %s\r\n", source.path);
+        return;
+    }
+
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.title = "Create From Template";
+    cfg.initial_path = "/";
+    cfg.mode = FILE_BROWSER_MODE_SAVE;
+    if (!ui_file_browser_modal(&cfg, &destination) || !destination.accepted)
+    {
+        doc_buffer_destroy(template_buf);
+        return;
+    }
+    if (strcmp(source.path, destination.path) == 0)
+    {
+        doc_buffer_destroy(template_buf);
+        win_alert("Choose a New Path",
+                  "The destination must not replace the template.");
+        return;
+    }
+    if (_browser_path_exists(destination.path)
+        && !win_confirm("Overwrite?", "File already exists. Overwrite?"))
+    {
+        doc_buffer_destroy(template_buf);
+        return;
+    }
+    if (_copy_fpfs_file(source.path, destination.path) != 0)
+    {
+        doc_buffer_destroy(template_buf);
+        win_alert("Create Failed", "Could not save the new document.");
+        return;
+    }
+
+    strncpy(template_buf->filename, destination.path,
+            sizeof(template_buf->filename) - 1);
+    template_buf->filename[sizeof(template_buf->filename) - 1] = '\0';
+    _prepare_document_replace(s);
+    _doc_take_contents(buf, template_buf);
+    _doc_refresh_assets_buf(buf, false);
     _update_title(s, buf);
 }
 
@@ -4008,137 +4186,139 @@ static void _menu_action_goto_line(void *ctx)
     _goto_line_dialog(s, s->active_buf);
 }
 
-/* ---- help keyboard shortcuts modal (W-0021/W-0022/W-0023) ---- */
+/* ---- read-only Paradise help screen ---- */
 
-static void _help_keyboard_shortcuts(paradise_state_t *s)
+static void _help_paradise(paradise_state_t *s)
 {
-    (void)s;
-    static const char *shortcuts[][2] = {
-        {"F1",           "This help dialog"},
-        {"F4",           "Run (no debug)"},
-        {"F5",           "Run / Continue (debug)"},
-        {"F6",           "Stop debugging"},
-        {"F7",           "Step into"},
-        {"F8",           "Step over"},
-        {"F9",           "Toggle breakpoint"},
-        {"F10",          "Step out"},
-        {"F12",          "Go to definition"},
-        {"Ctrl+O",       "Open file"},
-        {"Ctrl+S",       "Save"},
-        {"Ctrl+Shift+S", "Save As"},
-        {"Ctrl+Space",   "Autocomplete"},
-        {"Ctrl+Z",       "Undo"},
-        {"Ctrl+Y",       "Redo"},
-        {"Ctrl+X",       "Cut"},
-        {"Ctrl+C",       "Copy"},
-        {"Ctrl+V",       "Paste"},
-        {"Ctrl+D",       "Delete line"},
-        {"Ctrl+A",       "Select all"},
-        {"Ctrl+F",       "Find"},
-        {"Ctrl+G",       "Go To Line"},
-        {"Ctrl+H",       "Symbol Info"},
-        {"Ctrl+Shift+H", "Replace"},
-        {"Ctrl+Tab",     "Toggle Watch panel focus"},
-        {"Ctrl+Enter",   "Hot-patch function"},
-        {"Ctrl+R",       "Toggle inline view"},
-        {"Esc",          "Close bar / Exit Paradise"},
-    };
-
-    u32 count = sizeof(shortcuts) / sizeof(shortcuts[0]);
-    uint16_t kb_cols = 54;
-    uint16_t kb_rows = (uint16_t)(count + 5);
-    uint16_t modal_w = kb_cols * UI_GLYPH_W + 2 * UI_PAD;
-    uint16_t modal_h = kb_rows * UI_ROW_H + 2 * UI_PAD;
-    window_t *modal = win_create_modal(modal_w, modal_h, "Keyboard Shortcuts");
-    if (!modal)
-    {
-        return;
-    }
-
-    canvas_t *cvs = modal->canvas;
-    if (!cvs)
-    {
-        win_modal_result(modal, 0);
-        return;
-    }
-
-    color_t bg      = 0xFF2D2D2D;
-    color_t text_fg = 0xFFCCCCCC;
-    color_t key_fg  = 0xFF4EC9B0;
-    color_t hdr_fg  = 0xFFDCDCAA;
-
-    canvas_clear(cvs, bg);
-
-    u32 row = 1;
-
-    /* header */
-    const char *hdr = "Keyboard Shortcuts";
-    u32 col = 1;
-    for (u32 i = 0; hdr[i]; i++)
-    {
-        canvas_glyph(cvs, col + i, row, hdr[i], hdr_fg, bg);
-    }
-    row += 2;
-
-    for (u32 i = 0; i < count; i++)
-    {
-        const char *key  = shortcuts[i][0];
-        const char *desc = shortcuts[i][1];
-
-        col = 1;
-        for (u32 j = 0; key[j]; j++)
-        {
-            canvas_glyph(cvs, col + j, row, key[j], key_fg, bg);
-        }
-
-        col = 16;
-        for (u32 j = 0; desc[j]; j++)
-        {
-            canvas_glyph(cvs, col + j, row, desc[j], text_fg, bg);
-        }
-
-        row++;
-    }
-
-    canvas_present(cvs);
-
-    task_t *self = task_current();
+    static const char help_text[] =
+        "PARADISE HELP\n"
+        "\n"
+        "FILE\n"
+        "Ctrl+N       New blank document; asks before discarding edits.\n"
+        "Ctrl+Shift+N Choose a source, then name and place the copy.\n"
+        "Ctrl+O       Open a document; unsaved edits need confirmation.\n"
+        "Ctrl+S       Save; an unnamed document opens Save As.\n"
+        "Ctrl+Shift+S Save As; choose a folder and filename.\n"
+        "\n"
+        "EDITING\n"
+        "Arrows move; Home/End move to line ends. PgUp/PgDn move a page.\n"
+        "Ctrl+Home/End move to the start or end of the document.\n"
+        "Shift+arrows select text. Ctrl+A selects the whole document.\n"
+        "Enter splits a line; Backspace/Delete remove text.\n"
+        "Tab inserts spaces to the next 4-column stop.\n"
+        "Ctrl+Z undo; Ctrl+Y redo; Ctrl+X/C/V cut, copy and paste.\n"
+        "Ctrl+D deletes the current line.\n"
+        "\n"
+        "FIND AND CODE\n"
+        "Ctrl+F find; Ctrl+Shift+H replace; Ctrl+G go to a line.\n"
+        "Ctrl+H shows symbol information; F12 goes to its definition.\n"
+        "Ctrl+Space opens autocomplete. //# documents declarations.\n"
+        "Clickable comment chips: [Open: path:line], [Run: command],\n"
+        "and [Msg: code,arg]. Open jumps to a file and line.\n"
+        "Run writes to output. Msg sends a message to the child task.\n"
+        "\n"
+        "LIVING ASSETS\n"
+        "Ctrl+R inserts or edits sprite, mesh and waveform assets.\n"
+        "Paradise stores their data blocks in the document.\n"
+        "Use the drawer controls to edit, collapse or show raw data.\n"
+        "\n"
+        "RUN AND DEBUG\n"
+        "F4 run without debugging. F5 start or continue debugging.\n"
+        "F6 stop; F7 step into; F8 step over; F10 step out.\n"
+        "F9 toggles a breakpoint.\n"
+        "Ctrl+Enter hot-patches the current function.\n"
+        "Ctrl+Tab switches focus to/from Watch while stopped.\n"
+        "While stopped, arrows move through locals and globals.\n"
+        "Enter expands or collapses values with child fields.\n"
+        "\n"
+        "MENUS AND FILE BROWSER\n"
+        "Click File, Edit, Debug or Help to open its menu.\n"
+        "F1 opens this help.\n"
+        "In a file browser, double-click a folder or '..' to enter it.\n"
+        "Use Up for the parent. In Open, Enter opens files or folders.\n"
+        "In Save, choose a folder and filename.\n"
+        "Enter a folder name and choose Create.\n"
+        "Folder creation needs a writable filesystem.\n"
+        "Fool browse uses this same UI.\n"
+        "\n"
+        "Esc closes menus, autocomplete, find and output panels first.\n"
+        "Otherwise it exits Paradise; unsaved changes need confirmation.\n";
+    window_t *modal;
+    canvas_t *cvs;
+    ui_panel_t panel;
+    ui_widget_t instructions;
+    ui_widget_t text;
+    task_t *self;
     bool done = false;
+    uint16_t margin = 3 * UI_PAD;
+    uint16_t gap = 2 * UI_PAD;
+    uint16_t modal_w = 72 * UI_GLYPH_W + 2 * margin;
+    uint16_t modal_h = 24 * UI_ROW_H + 2 * margin;
+
+    (void)s;
+    modal = win_create_modal(modal_w, modal_h, "Paradise Help");
+    if (!modal || !modal->canvas)
+    {
+        if (modal)
+        {
+            win_modal_result(modal, 0);
+        }
+        return;
+    }
+
+    cvs = modal->canvas;
+    ui_panel_init(&panel, cvs, 0xFF2D2D2D);
+    ui_label_init(&instructions, (int16_t)margin, (int16_t)margin,
+                  "Read only: Up/Down or wheel scroll; Home/End jump; Esc closes.",
+                  0xFFDCDCAA);
+    ui_panel_add(&panel, &instructions);
+
+    ui_textarea_init(&text, (int16_t)margin,
+                     (int16_t)(margin + UI_GLYPH_H + gap),
+                     cvs->w - 2 * margin,
+                     cvs->h - 2 * margin - UI_GLYPH_H - gap);
+    ui_textarea_set_text(&text, help_text);
+    ui_panel_add(&panel, &text);
+    ui_panel_draw(&panel);
+
+    self = task_current();
     while (!done)
     {
+        event_t ev;
+
         if (modal->modal_done)
         {
-            done = true;
-            continue;
+            break;
         }
-        event_t ev = event_poll(&self->events);
+        ev = event_poll(&self->events);
         if (ev.type == EV_NONE)
         {
             task_sleep();
             continue;
         }
-        if (ev.type == EV_KEY_PRESS)
-        {
-            if (ev.key.scancode == SC_ESCAPE || ev.key.scancode == SC_ENTER)
-            {
-                done = true;
-                continue;
-            }
-        }
-        else if (ev.type == EV_MSG && ev.msg.code == MSG_WM_WINDOW_DESTROYED)
+        if (ev.type == EV_KEY_PRESS
+            && (ev.key.scancode == SC_ESCAPE || ev.key.scancode == SC_ENTER))
         {
             done = true;
             continue;
+        }
+        if (ev.type == EV_MSG && ev.msg.code == MSG_WM_WINDOW_DESTROYED)
+        {
+            done = true;
+            continue;
+        }
+        if (ui_panel_handle_event(&panel, &ev))
+        {
+            ui_panel_draw(&panel);
         }
     }
 
     win_modal_result(modal, 0);
 }
 
-static void _menu_action_help_shortcuts(void *ctx)
+static void _menu_action_help(void *ctx)
 {
-    struct paradise_state *s = (struct paradise_state *)ctx;
-    _help_keyboard_shortcuts(s);
+    _help_paradise((paradise_state_t *)ctx);
 }
 
 /* ---- unified debug actions (keyboard + Debug menu) ---- */
@@ -5054,6 +5234,9 @@ static void _menu_action_insert_asset(void *ctx)
 static void _menu_bar_populate(paradise_state_t *s)
 {
     menu_t *file = menubar_add_menu(&s->menu_bar, "File");
+    menu_add_entry(file, "New", "Ctrl+N", _menu_action_new, s);
+    menu_add_entry(file, "New From Template...", "Ctrl+Shift+N",
+                   _menu_action_new_from_template, s);
     menu_add_entry(file, "Open",    "Ctrl+O",       _menu_action_open,    s);
     menu_add_entry(file, "Save",    "Ctrl+S",       _menu_action_save,    s);
     menu_add_entry(file, "Save As", "Ctrl+Shift+S", _menu_action_save_as, s);
@@ -5085,7 +5268,7 @@ static void _menu_bar_populate(paradise_state_t *s)
     menu_add_entry(dbg, "Hot-Patch Function", "Ctrl+Enter", _menu_action_hotpatch,     s);
 
     menu_t *help = menubar_add_menu(&s->menu_bar, "Help");
-    menu_add_entry(help, "Keyboard Shortcuts", "F1", _menu_action_help_shortcuts, s);
+    menu_add_entry(help, "Paradise Help", "F1", _menu_action_help, s);
 
     menubar_layout(&s->menu_bar);
 }
@@ -11753,6 +11936,18 @@ void paradise_entry(void)
                 {
                     _hotpatch_current_item(state, buf);
                 }
+                else if (sc == SC_N)  /* Ctrl+N / Ctrl+Shift+N */
+                {
+                    if (ev.key.modifiers & MOD_SHIFT)
+                    {
+                        _menu_action_new_from_template(state);
+                    }
+                    else
+                    {
+                        _menu_action_new(state);
+                    }
+                    goto after_key;
+                }
                 else if (sc == 0x1E)  /* Ctrl+A: select all */
                 {
                     if (buf->line_count > 0)
@@ -12460,7 +12655,7 @@ void paradise_entry(void)
                         }
                     }
                     break;
-                case SC_F1:  _help_keyboard_shortcuts(state);    break;
+                case SC_F1:  _help_paradise(state);              break;
                 case SC_F4:  _dbg_action_run_no_debug(state);    break;
                 case SC_F5:  _dbg_action_start_continue(state);  break;
                 case SC_F6:  _dbg_action_stop(state);            break;

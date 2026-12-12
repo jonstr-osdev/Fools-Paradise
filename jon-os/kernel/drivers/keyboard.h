@@ -12,6 +12,7 @@
 #define SC_LSHIFT       0x2A
 #define SC_RSHIFT       0x36
 #define SC_LALT         0x38
+#define SC_N            0x31
 #define SC_CAPSLOCK     0x3A
 #define SC_F1           0x3B
 #define SC_F2           0x3C

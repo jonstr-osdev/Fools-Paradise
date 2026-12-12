@@ -24,7 +24,8 @@ typedef enum {
     EV_MOUSE_SCROLL,        /* scroll wheel delta               */
     EV_MOUSE_MOVE,          /* absolute + delta mouse position  */
     EV_MSG,                 /* inter-task message (IPC)         */
-    EV_IRQ = 7              /* hardware IRQ event (coalesced)   */
+    EV_IRQ = 7,             /* hardware IRQ event (coalesced)   */
+    EV_FOCUS_LOST = 8       /* focused task must clear input state */
 } event_type_t;
 
 /* ---- modifier flags (captured at ISR time, never racy) ---- */
@@ -98,6 +99,7 @@ void    event_queue_init(event_queue_t *q);
 int     event_post(event_queue_t *q, const event_t *ev);  /* 0=ok, -1=full (called from IRQ) */
 void    event_post_irq_coalesced(event_queue_t *q, uint8_t irq, uint32_t status);
 event_t event_poll(event_queue_t *q);                      /* returns EV_NONE if empty (consumer side, CLI/STI) */
+uint32_t event_poll_mask(event_queue_t *q, uint32_t type_mask, event_t *out); /* pop first matching type; preserve others */
 event_t event_peek(event_queue_t *q);                      /* peek at next event without consuming */
 uint32_t event_poll_key(event_queue_t *q);                  /* poll for EV_KEY_PRESS, return packed scancode|mods|ascii or 0 */
 

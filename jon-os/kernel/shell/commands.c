@@ -62,6 +62,8 @@ static void cmd_rm(const char *args);
 static void cmd_mv(const char *args);
 static void cmd_run(const char *args);
 static void cmd_usb(const char *args);
+static void cmd_ro(const char *args);
+static void cmd_rw(const char *args);
 
 /* ---- command table ---- */
 
@@ -94,6 +96,8 @@ static cmd_t commands[] = {
     {"mv",       cmd_mv,       "mv <src> <dst> - Rename or move a file"},
     {"run",      cmd_run,      "run <file> - Compile and load a MOSL file"},
     {"usb",      cmd_usb,      "Show USB/xHCI controller and device status"},
+    {"ro",       cmd_ro,       "ro - refuse FPFS writes"},
+    {"rw",       cmd_rw,       "rw - allow writes inside the mounted FPFS partition"},
     {0, 0, 0}
 };
 
@@ -115,6 +119,28 @@ static void cmd_clear(const char *args)
 {
     (void) args;
     con_clear();
+}
+
+static void cmd_ro(const char *args)
+{
+    (void)args;
+    if (fpfs_set_read_only(1) != 0)
+    {
+        con_puts_color("FPFS is not mounted\n", THEME_ERROR);
+        return;
+    }
+    con_puts_color("FPFS writes disabled\n", COL_GREEN);
+}
+
+static void cmd_rw(const char *args)
+{
+    (void)args;
+    if (fpfs_set_read_only(0) != 0)
+    {
+        con_puts_color("FPFS cannot be made writable; check mount and recovery state\n", THEME_ERROR);
+        return;
+    }
+    con_puts_color("FPFS writes enabled inside the mounted partition\n", COL_YELLOW);
 }
 
 static void cmd_echo(const char *args)
@@ -715,7 +741,7 @@ static void cmd_tag_op(const char *args, int set)
     uint32_t p_secs = fpfs_dir_secs(&parent);
 
     fpfs_dirent_t ent;
-    if (fpfs_find(parent.start_lba, p_secs, basename, &ent) < 0)
+    if (fpfs_find(parent.start_lba, p_secs, basename, &ent) != 0)
     {
         cmd_err_not_found(name);
         return;

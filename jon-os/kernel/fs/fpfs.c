@@ -12,22 +12,112 @@
 #include "../stdlib/stdlib.h"
 #include "../dbg.h"
 
-#define FPFS_MAX_RECURSE_DEPTH  16  /* limit scan_by_tag recursion depth */
+#define FPFS_MAX_RECURSE_DEPTH  16  /* bound recursive directory/tag scans */
+#define FPFS_MOVE_JOURNAL_MAGIC 0x4D4F5645U
+
+typedef struct __attribute__((packed)) {
+    uint32_t magic;
+    uint32_t checksum;
+    uint32_t src_dir_lba;
+    uint32_t src_dir_secs;
+    uint32_t src_slot;
+    uint32_t dst_dir_lba;
+    uint32_t dst_dir_secs;
+    uint32_t dst_slot;
+    uint32_t is_dir;
+    uint32_t child_dir_lba;
+    uint32_t child_dir_secs;
+    uint32_t child_dotdot_slot;
+    fpfs_dirent_t moved_entry;
+} fpfs_move_journal_t;
+
+_Static_assert(sizeof(fpfs_move_journal_t) <= 512 - 88,
+               "move journal must fit in superblock reserved bytes");
 
 /* storage indirection -- routes through storage_get_ops() */
 static inline int stor_read(uint32_t lba, uint8_t count, void *buf)
 {
-    return storage_get_ops()->read_sectors(lba, count, buf);
+    return storage_read_sectors(lba, count, buf);
 }
 
 static inline int stor_write(uint32_t lba, uint8_t count, const void *buf)
 {
-    return storage_get_ops()->write_sectors(lba, count, buf);
+    return storage_write_sectors(lba, count, buf);   /* fenced to the mounted partition */
 }
 
 /* ────────── runtime state (singleton) ────────── */
 
 static fpfs_state_t g_fs;
+
+static int bm_test(uint32_t sec);
+static int allocated_data_region(uint32_t start, uint32_t sectors);
+static int directory_tree_contains(uint32_t dir_lba, uint32_t dir_secs,
+                                   uint32_t target_lba, uint32_t target_secs,
+                                   int depth, uint32_t *ancestors);
+static int fpfs_recover_move_journal(void);
+
+/* MBR entry 0 is the partition descriptor written by scripts/build.ps1. */
+static int fpfs_partition_size(uint32_t *sector_count)
+{
+    uint8_t mbr[FPFS_SECTOR_SIZE];
+    uint64_t device_sectors = storage_get_sector_count();
+    if (!sector_count || stor_read(0, 1, mbr))
+    {
+        return -1;
+    }
+
+    if (mbr[510] != 0x55 || mbr[511] != 0xAA)
+    {
+        return -1;
+    }
+
+    const uint8_t *entry = &mbr[446];
+    uint32_t first = (uint32_t)entry[8] |
+                     ((uint32_t)entry[9] << 8) |
+                     ((uint32_t)entry[10] << 16) |
+                     ((uint32_t)entry[11] << 24);
+    uint32_t count = (uint32_t)entry[12] |
+                     ((uint32_t)entry[13] << 8) |
+                     ((uint32_t)entry[14] << 16) |
+                     ((uint32_t)entry[15] << 24);
+    uint64_t end = (uint64_t)first + count;
+
+    /* ATA PIO remains the fallback backend, so the partition must fit LBA28. */
+    if (first != FPFS_PARTITION_LBA || count == 0 || end > 0x10000000ULL ||
+        device_sectors == 0 || end > device_sectors)
+    {
+        return -1;
+    }
+
+    *sector_count = count;
+    return 0;
+}
+
+static int fpfs_super_layout_valid(const fpfs_super_t *s, uint32_t partition_sectors)
+{
+    uint64_t bitmap_secs = ((uint64_t)s->total_sectors +
+                            FPFS_SECTOR_SIZE * 8 - 1) /
+                           (FPFS_SECTOR_SIZE * 8);
+    uint64_t root_end = (uint64_t)s->root_dir_lba + s->root_dir_secs;
+    uint64_t data_end = (uint64_t)s->data_lba + s->data_secs;
+    uint64_t kernel_secs = ((uint64_t)s->kernel_size + FPFS_SECTOR_SIZE - 1) /
+                           FPFS_SECTOR_SIZE;
+
+    return s->sector_size == FPFS_SECTOR_SIZE &&
+           s->max_tags == FPFS_MAX_TAGS &&
+           s->total_sectors == partition_sectors &&
+           s->tag_table_lba == FPFS_TAG_TABLE_LBA &&
+           s->tag_table_secs == FPFS_TAG_TABLE_SECS &&
+           s->bitmap_lba == FPFS_BITMAP_LBA &&
+           s->bitmap_secs == bitmap_secs &&
+           s->root_dir_lba == (uint64_t)s->bitmap_lba + s->bitmap_secs &&
+           s->root_dir_secs > 0 && root_end < s->total_sectors &&
+           s->data_lba == root_end && s->data_secs > 0 &&
+           data_end == s->total_sectors &&
+           s->kernel_lba >= s->data_lba &&
+           s->kernel_lba < s->total_sectors &&
+           kernel_secs <= (uint64_t)s->total_sectors - s->kernel_lba;
+}
 
 /* ────────── helpers ────────── */
 
@@ -37,10 +127,66 @@ static inline uint32_t abs_lba(uint32_t rel)
     return g_fs.part_lba + rel;
 }
 
+/* A writable directory must be an allocated directory reachable from root. */
+static inline int dir_region_ok(uint32_t dir_lba, uint32_t dir_secs)
+{
+    if (!g_fs.mounted || dir_secs == 0)
+    {
+        return 0;
+    }
+    if (dir_lba == g_fs.super.root_dir_lba)
+    {
+        return dir_secs == g_fs.super.root_dir_secs;
+    }
+
+    if (!allocated_data_region(dir_lba, dir_secs))
+    {
+        return 0;
+    }
+    uint32_t ancestors[FPFS_MAX_RECURSE_DEPTH];
+    return directory_tree_contains(g_fs.super.root_dir_lba,
+                                   g_fs.super.root_dir_secs,
+                                   dir_lba, dir_secs, 0, ancestors);
+}
+
 /* round up: how many sectors for 'bytes' bytes */
 static inline uint32_t sectors_for(uint32_t bytes)
 {
-    return (bytes + FPFS_SECTOR_SIZE - 1) / FPFS_SECTOR_SIZE;
+    return bytes / FPFS_SECTOR_SIZE + ((bytes % FPFS_SECTOR_SIZE) != 0);
+}
+
+static int fpfs_name_valid(const char *name)
+{
+    if (!name || !name[0] || strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+    {
+        return 0;
+    }
+    for (uint32_t i = 0; name[i]; i++)
+    {
+        if (i >= FPFS_NAME_LEN || name[i] == '/')
+        {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int allocated_data_region(uint32_t start, uint32_t sectors)
+{
+    uint64_t end = (uint64_t)start + sectors;
+    uint64_t data_end = (uint64_t)g_fs.super.data_lba + g_fs.super.data_secs;
+    if (sectors == 0 || start < g_fs.super.data_lba || end > data_end)
+    {
+        return 0;
+    }
+    for (uint32_t sec = start; sec < end; sec++)
+    {
+        if (!bm_test(sec))
+        {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 /* flush tag table to disk */
@@ -84,6 +230,339 @@ static void bm_set(uint32_t sec)
 static void bm_clear(uint32_t sec)
 {
     g_fs.bitmap[sec / 8] &= ~(1 << (sec % 8));
+}
+
+/* A writable directory must be reachable through a live directory entry from
+   the root. Checking only its LBA range would also accept file-data sectors. */
+static int directory_tree_contains(uint32_t dir_lba, uint32_t dir_secs,
+                                   uint32_t target_lba, uint32_t target_secs,
+                                   int depth, uint32_t *ancestors)
+{
+    if (depth >= FPFS_MAX_RECURSE_DEPTH)
+    {
+        return 0;
+    }
+    ancestors[depth] = dir_lba;
+
+    uint8_t sec_buf[FPFS_SECTOR_SIZE];
+
+    for (uint32_t s = 0; s < dir_secs; s++)
+    {
+        if (stor_read(abs_lba(dir_lba + s), 1, sec_buf))
+        {
+            return 0;
+        }
+
+        fpfs_dirent_t *ents = (fpfs_dirent_t *)sec_buf;
+        for (int i = 0; i < FPFS_DIRENTS_PER_SEC; i++)
+        {
+            fpfs_dirent_t *ent = &ents[i];
+            if (!(ent->flags & FPFS_FLAG_VALID) ||
+                (ent->flags & FPFS_FLAG_DELETED) ||
+                !(ent->flags & FPFS_FLAG_DIR) ||
+                (ent->name[0] == '.' && ent->name[1] == '.' && ent->name[2] == '\0') ||
+                ent->size == 0 || ent->size % FPFS_SECTOR_SIZE != 0)
+            {
+                continue;
+            }
+
+            uint32_t child_secs = ent->size / FPFS_SECTOR_SIZE;
+            if (!allocated_data_region(ent->start_lba, child_secs))
+            {
+                continue;
+            }
+
+            if (ent->start_lba == target_lba && child_secs == target_secs)
+            {
+                return 1;
+            }
+            int cycle = 0;
+            for (int i = 0; i <= depth; i++)
+            {
+                if (ancestors[i] == ent->start_lba)
+                {
+                    cycle = 1;
+                    break;
+                }
+            }
+            if (cycle)
+            {
+                continue;
+            }
+            if (directory_tree_contains(ent->start_lba, child_secs,
+                                        target_lba, target_secs, depth + 1,
+                                        ancestors))
+            {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static uint32_t fpfs_move_journal_checksum(const fpfs_move_journal_t *journal)
+{
+    fpfs_move_journal_t copy = *journal;
+    copy.checksum = 0;
+    const uint8_t *bytes = (const uint8_t *)&copy;
+    uint32_t hash = 2166136261U;
+    for (uint32_t i = 0; i < sizeof(copy); i++)
+    {
+        hash = (hash ^ bytes[i]) * 16777619U;
+    }
+    return hash;
+}
+
+/* 0 = no journal, 1 = valid pending journal, -1 = malformed journal. */
+static int fpfs_move_journal_load(fpfs_move_journal_t *journal)
+{
+    const uint8_t *raw = (const uint8_t *)g_fs.super.reserved;
+    int all_zero = 1;
+    for (uint32_t i = 0; i < sizeof(g_fs.super.reserved); i++)
+    {
+        if (raw[i] != 0)
+        {
+            all_zero = 0;
+            break;
+        }
+    }
+    if (all_zero)
+    {
+        return 0;
+    }
+
+    memcpy(journal, raw, sizeof(*journal));
+    if (journal->magic != FPFS_MOVE_JOURNAL_MAGIC ||
+        journal->checksum != fpfs_move_journal_checksum(journal))
+    {
+        return -1;
+    }
+    for (uint32_t i = sizeof(*journal); i < sizeof(g_fs.super.reserved); i++)
+    {
+        if (raw[i] != 0)
+        {
+            return -1;
+        }
+    }
+    return 1;
+}
+
+static int fpfs_move_journal_store(fpfs_move_journal_t *journal)
+{
+    journal->magic = FPFS_MOVE_JOURNAL_MAGIC;
+    journal->checksum = fpfs_move_journal_checksum(journal);
+    memset(g_fs.super.reserved, 0, sizeof(g_fs.super.reserved));
+    memcpy(g_fs.super.reserved, journal, sizeof(*journal));
+    g_fs.journal_pending = 1;
+    return stor_write(abs_lba(FPFS_SUPER_LBA), 1, &g_fs.super);
+}
+
+static int fpfs_move_journal_clear(void)
+{
+    fpfs_super_t saved = g_fs.super;
+    memset(g_fs.super.reserved, 0, sizeof(g_fs.super.reserved));
+    if (stor_write(abs_lba(FPFS_SUPER_LBA), 1, &g_fs.super))
+    {
+        g_fs.super = saved;
+        g_fs.journal_pending = 1;
+        return -1;
+    }
+    g_fs.journal_pending = 0;
+    return 0;
+}
+
+static int fpfs_read_dirent_slot(uint32_t dir_lba, uint32_t dir_secs,
+                                 uint32_t slot, fpfs_dirent_t *ent)
+{
+    if (!ent || slot >= (uint64_t)dir_secs * FPFS_DIRENTS_PER_SEC)
+    {
+        return -1;
+    }
+    uint8_t sector[FPFS_SECTOR_SIZE];
+    uint32_t sector_index = slot / FPFS_DIRENTS_PER_SEC;
+    if (stor_read(abs_lba(dir_lba + sector_index), 1, sector))
+    {
+        return -1;
+    }
+    *ent = ((fpfs_dirent_t *)sector)[slot % FPFS_DIRENTS_PER_SEC];
+    return 0;
+}
+
+static int fpfs_write_dirent_slot(uint32_t dir_lba, uint32_t dir_secs,
+                                  uint32_t slot, const fpfs_dirent_t *ent)
+{
+    if (!ent || slot >= (uint64_t)dir_secs * FPFS_DIRENTS_PER_SEC)
+    {
+        return -1;
+    }
+    uint8_t sector[FPFS_SECTOR_SIZE];
+    uint32_t sector_index = slot / FPFS_DIRENTS_PER_SEC;
+    if (stor_read(abs_lba(dir_lba + sector_index), 1, sector))
+    {
+        return -1;
+    }
+    ((fpfs_dirent_t *)sector)[slot % FPFS_DIRENTS_PER_SEC] = *ent;
+    return stor_write(abs_lba(dir_lba + sector_index), 1, sector) ? -2 : 0;
+}
+
+static int fpfs_find_dirent_slot(uint32_t dir_lba, uint32_t dir_secs,
+                                 const char *name, fpfs_dirent_t *ent,
+                                 uint32_t *slot_out)
+{
+    if (!name || !ent || !slot_out)
+    {
+        return -1;
+    }
+    uint8_t sector[FPFS_SECTOR_SIZE];
+    for (uint32_t s = 0; s < dir_secs; s++)
+    {
+        if (stor_read(abs_lba(dir_lba + s), 1, sector))
+        {
+            return -1;
+        }
+        fpfs_dirent_t *entries = (fpfs_dirent_t *)sector;
+        for (uint32_t i = 0; i < FPFS_DIRENTS_PER_SEC; i++)
+        {
+            if ((entries[i].flags & FPFS_FLAG_VALID) &&
+                !(entries[i].flags & FPFS_FLAG_DELETED) &&
+                strcmp(entries[i].name, name) == 0)
+            {
+                *ent = entries[i];
+                *slot_out = s * FPFS_DIRENTS_PER_SEC + i;
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+static int fpfs_find_free_slot(uint32_t dir_lba, uint32_t dir_secs,
+                               uint32_t *slot_out)
+{
+    if (!slot_out)
+    {
+        return -1;
+    }
+    uint8_t sector[FPFS_SECTOR_SIZE];
+    for (uint32_t s = 0; s < dir_secs; s++)
+    {
+        if (stor_read(abs_lba(dir_lba + s), 1, sector))
+        {
+            return -1;
+        }
+        fpfs_dirent_t *entries = (fpfs_dirent_t *)sector;
+        for (uint32_t i = 0; i < FPFS_DIRENTS_PER_SEC; i++)
+        {
+            if (!(entries[i].flags & FPFS_FLAG_VALID) ||
+                (entries[i].flags & FPFS_FLAG_DELETED))
+            {
+                *slot_out = s * FPFS_DIRENTS_PER_SEC + i;
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+static int fpfs_recover_move_journal(void)
+{
+    fpfs_move_journal_t journal;
+    int state = fpfs_move_journal_load(&journal);
+    if (state == 0)
+    {
+        g_fs.journal_pending = 0;
+        return 0;
+    }
+    if (state < 0)
+    {
+        g_fs.journal_pending = 1;
+        return -1;
+    }
+
+    if (journal.is_dir > 1 ||
+        !dir_region_ok(journal.src_dir_lba, journal.src_dir_secs) ||
+        !dir_region_ok(journal.dst_dir_lba, journal.dst_dir_secs) ||
+        journal.src_slot >= (uint64_t)journal.src_dir_secs * FPFS_DIRENTS_PER_SEC ||
+        journal.dst_slot >= (uint64_t)journal.dst_dir_secs * FPFS_DIRENTS_PER_SEC)
+    {
+        g_fs.journal_pending = 1;
+        return -1;
+    }
+
+    fpfs_dirent_t current;
+    if (fpfs_read_dirent_slot(journal.dst_dir_lba, journal.dst_dir_secs,
+                              journal.dst_slot, &current))
+    {
+        return -1;
+    }
+    if (memcmp(&current, &journal.moved_entry, sizeof(current)) != 0)
+    {
+        if ((current.flags & FPFS_FLAG_VALID) && !(current.flags & FPFS_FLAG_DELETED))
+        {
+            return -1;
+        }
+        if (fpfs_write_dirent_slot(journal.dst_dir_lba, journal.dst_dir_secs,
+                                   journal.dst_slot, &journal.moved_entry))
+        {
+            return -1;
+        }
+    }
+
+    if (journal.is_dir)
+    {
+        if (journal.child_dir_secs == 0 ||
+            journal.child_dir_secs > 0xFFFFFFFFU / FPFS_SECTOR_SIZE ||
+            !dir_region_ok(journal.child_dir_lba, journal.child_dir_secs) ||
+            journal.child_dotdot_slot >=
+                (uint64_t)journal.child_dir_secs * FPFS_DIRENTS_PER_SEC ||
+            fpfs_read_dirent_slot(journal.child_dir_lba, journal.child_dir_secs,
+                                  journal.child_dotdot_slot, &current) ||
+            !(current.flags & FPFS_FLAG_DIR) || current.name[0] != '.' ||
+            current.name[1] != '.' || current.name[2] != '\0')
+        {
+            return -1;
+        }
+        if (current.start_lba != journal.src_dir_lba &&
+            current.start_lba != journal.dst_dir_lba)
+        {
+            return -1;
+        }
+        if (current.start_lba != journal.dst_dir_lba ||
+            current.size != journal.dst_dir_secs * FPFS_SECTOR_SIZE)
+        {
+            current.start_lba = journal.dst_dir_lba;
+            current.size = journal.dst_dir_secs * FPFS_SECTOR_SIZE;
+            current.parent_lba = journal.child_dir_lba;
+            if (fpfs_write_dirent_slot(journal.child_dir_lba,
+                                       journal.child_dir_secs,
+                                       journal.child_dotdot_slot, &current))
+            {
+                return -1;
+            }
+        }
+    }
+
+    if (fpfs_read_dirent_slot(journal.src_dir_lba, journal.src_dir_secs,
+                              journal.src_slot, &current))
+    {
+        return -1;
+    }
+    if ((current.flags & FPFS_FLAG_VALID) && !(current.flags & FPFS_FLAG_DELETED))
+    {
+        if (current.start_lba != journal.moved_entry.start_lba ||
+            strcmp(current.name, journal.moved_entry.name) != 0)
+        {
+            return -1;
+        }
+        current.flags |= FPFS_FLAG_DELETED;
+        current.flags &= ~FPFS_FLAG_VALID;
+        if (fpfs_write_dirent_slot(journal.src_dir_lba, journal.src_dir_secs,
+                                   journal.src_slot, &current))
+        {
+            return -1;
+        }
+    }
+    return fpfs_move_journal_clear();
 }
 
 /* find 'count' contiguous free sectors in the data area. returns first LBA or 0 */
@@ -133,8 +612,19 @@ static void bm_free(uint32_t start, uint32_t count)
 
 int fpfs_init(void)
 {
+    uint32_t partition_sectors = 0;
     g_fs.part_lba = FPFS_PARTITION_LBA;
     g_fs.mounted  = 0;
+    g_fs.read_only = 1;
+    g_fs.journal_pending = 0;
+    storage_set_write_window(0, 0);     /* disarm until the superblock validates */
+    storage_set_read_only(1);
+
+    if (fpfs_partition_size(&partition_sectors) != 0)
+    {
+        dbg_serial("FPFS: invalid MBR partition entry\r\n");
+        return -1;
+    }
 
     dbg_serial("FPFS: reading superblock at LBA ");
     dbg_hex32(abs_lba(FPFS_SUPER_LBA));
@@ -158,10 +648,9 @@ int fpfs_init(void)
         return -1;
     }
 
-    /* validate tag table sector count fits in uint8_t (ATA PIO count register) */
-    if (g_fs.super.tag_table_secs > 255)
+    if (!fpfs_super_layout_valid(&g_fs.super, partition_sectors))
     {
-        dbg_serial("FPFS: tag table too large for ATA PIO\r\n");
+        dbg_serial("FPFS: invalid superblock layout\r\n");
         return -1;
     }
 
@@ -201,6 +690,17 @@ int fpfs_init(void)
     }
 
     g_fs.mounted = 1;
+    storage_set_write_window(g_fs.part_lba, partition_sectors);
+    storage_set_read_only(1);
+    {
+        fpfs_move_journal_t journal;
+        int journal_state = fpfs_move_journal_load(&journal);
+        g_fs.journal_pending = journal_state != 0;
+        if (journal_state < 0)
+        {
+            dbg_serial("FPFS: invalid move journal; mounted read-only\r\n");
+        }
+    }
 
     dbg_serial("FPFS: mounted \"");
     dbg_serial(g_fs.super.label);
@@ -215,11 +715,43 @@ int fpfs_init(void)
     return 0;
 }
 
+int fpfs_set_read_only(int read_only)
+{
+    if (!g_fs.mounted)
+    {
+        return -1;
+    }
+    if (!read_only)
+    {
+        storage_set_read_only(0);
+        if (g_fs.journal_pending && fpfs_recover_move_journal() != 0)
+        {
+            g_fs.read_only = 1;
+            storage_set_read_only(1);
+            dbg_serial("FPFS: move recovery failed; staying read-only\r\n");
+            return -1;
+        }
+    }
+    g_fs.read_only = read_only != 0;
+    storage_set_read_only(g_fs.read_only);
+    return 0;
+}
+
+int fpfs_is_read_only(void)
+{
+    return !g_fs.mounted || g_fs.read_only;
+}
+
 /* ────────── directory operations ────────── */
 
 /* read all valid entries from a directory region. returns count found */
 int fpfs_readdir(uint32_t dir_lba, uint32_t dir_secs, fpfs_dirent_t *out, int max_entries)
 {
+    if (!dir_region_ok(dir_lba, dir_secs) || !out || max_entries < 0)
+    {
+        return -1;
+    }
+
     uint8_t sec_buf[FPFS_SECTOR_SIZE];
     int found = 0;
 
@@ -242,10 +774,15 @@ int fpfs_readdir(uint32_t dir_lba, uint32_t dir_secs, fpfs_dirent_t *out, int ma
     return found;
 }
 
-/* find a named entry in a directory. returns 0 if found, -1 otherwise */
+/* find a named entry: 0 found, 1 absent, -1 invalid input or I/O error */
 int fpfs_find(uint32_t dir_lba, uint32_t dir_secs,
               const char *name, fpfs_dirent_t *out)
 {
+    if (!dir_region_ok(dir_lba, dir_secs) || !name || !out)
+    {
+        return -1;
+    }
+
     uint8_t sec_buf[FPFS_SECTOR_SIZE];
 
     for (uint32_t s = 0; s < dir_secs; s++) 
@@ -265,17 +802,37 @@ int fpfs_find(uint32_t dir_lba, uint32_t dir_secs,
             }
         }
     }
-    return -1;
+    return 1;
 }
 
 /* ────────── file read ────────── */
 
 int fpfs_read(const fpfs_dirent_t *ent, void *buf, uint32_t max_bytes)
 {
+    if (!g_fs.mounted || !ent || (max_bytes > 0 && !buf) ||
+        (ent->flags & FPFS_FLAG_DIR))
+    {
+        return -1;
+    }
+
     uint32_t to_read = ent->size;
     if (to_read > max_bytes) 
     {
         to_read = max_bytes;
+    }
+    if (to_read > 0x7FFFFFFFU)
+    {
+        return -1;
+    }
+
+    uint32_t allocation_secs = sectors_for(ent->size);
+    if (allocation_secs == 0)
+    {
+        allocation_secs = 1;
+    }
+    if (!allocated_data_region(ent->start_lba, allocation_secs))
+    {
+        return -1;
     }
 
     uint32_t full_secs  = to_read / FPFS_SECTOR_SIZE;
@@ -328,7 +885,7 @@ static int dir_add_entry(uint32_t dir_lba, uint32_t dir_secs, const fpfs_dirent_
             if (!(ents[i].flags & FPFS_FLAG_VALID) || (ents[i].flags & FPFS_FLAG_DELETED)) 
             {
                 ents[i] = *ent;
-                return stor_write(abs_lba(dir_lba + s), 1, sec_buf);
+                return stor_write(abs_lba(dir_lba + s), 1, sec_buf) ? -2 : 0;
             }
         }
     }
@@ -338,16 +895,17 @@ static int dir_add_entry(uint32_t dir_lba, uint32_t dir_secs, const fpfs_dirent_
 
 int fpfs_create(uint32_t dir_lba, uint32_t dir_secs, const char *name, const void *data, uint32_t size)
 {
-    if (!g_fs.mounted) 
+    if (!dir_region_ok(dir_lba, dir_secs) || !fpfs_name_valid(name) || (size > 0 && !data))
     {
         return -1;
     }
 
     /* check duplicate */
     fpfs_dirent_t tmp;
-    if (fpfs_find(dir_lba, dir_secs, name, &tmp) == 0)
+    int find_rc = fpfs_find(dir_lba, dir_secs, name, &tmp);
+    if (find_rc != 1)
     {
-        return -1;  /* already exists */
+        return -1;  /* duplicate or directory read failure */
     }
 
     /* allocate contiguous sectors */
@@ -400,13 +958,27 @@ int fpfs_create(uint32_t dir_lba, uint32_t dir_secs, const char *name, const voi
     ent.parent_lba = dir_lba;
     strncpy(ent.name, name, FPFS_NAME_LEN);
 
-    if (dir_add_entry(dir_lba, dir_secs, &ent)) 
+    /* Persist allocation before publishing the directory entry. A failed
+       directory write can leak sectors, but cannot expose unallocated data. */
+    if (flush_bitmap())
     {
         bm_free(start, need);
+        flush_bitmap();
         return -1;
     }
 
-    flush_bitmap();
+    int add_rc = dir_add_entry(dir_lba, dir_secs, &ent);
+    if (add_rc)
+    {
+        if (add_rc != -2)
+        {
+            bm_free(start, need);
+            flush_bitmap();
+        }
+        /* -2 means the parent sector write may have committed despite error. */
+        return -1;
+    }
+
     return 0;
 }
 
@@ -414,15 +986,16 @@ int fpfs_create(uint32_t dir_lba, uint32_t dir_secs, const char *name, const voi
 
 int fpfs_mkdir(uint32_t dir_lba, uint32_t dir_secs, const char *name)
 {
-    if (!g_fs.mounted)
+    if (!dir_region_ok(dir_lba, dir_secs) || !fpfs_name_valid(name))
     {
         return -1;
     }
 
     fpfs_dirent_t tmp;
-    if (fpfs_find(dir_lba, dir_secs, name, &tmp) == 0)
+    int find_rc = fpfs_find(dir_lba, dir_secs, name, &tmp);
+    if (find_rc != 1)
     {
-        return -1;  /* already exists */
+        return -1;  /* duplicate or directory read failure */
     }
 
     /* allocate sectors for the new directory (4 sectors = 16 entries) */
@@ -471,13 +1044,26 @@ int fpfs_mkdir(uint32_t dir_lba, uint32_t dir_secs, const char *name)
     ent.parent_lba = dir_lba;
     strncpy(ent.name, name, FPFS_NAME_LEN);
 
-    if (dir_add_entry(dir_lba, dir_secs, &ent)) 
+    /* Keep the parent entry as the commit point for a new directory. */
+    if (flush_bitmap())
     {
         bm_free(start, new_dir_secs);
+        flush_bitmap();
         return -1;
     }
 
-    flush_bitmap();
+    int add_rc = dir_add_entry(dir_lba, dir_secs, &ent);
+    if (add_rc)
+    {
+        if (add_rc != -2)
+        {
+            bm_free(start, new_dir_secs);
+            flush_bitmap();
+        }
+        /* -2 means the parent sector may have committed despite error. */
+        return -1;
+    }
+
     return 0;
 }
 
@@ -507,7 +1093,11 @@ int fpfs_tag_create(const char *tag_name)
             g_fs.tags[i].in_use = 1;
             strncpy(g_fs.tags[i].name, tag_name, FPFS_TAG_NAME_LEN);
             g_fs.tags[i].name[FPFS_TAG_NAME_LEN - 1] = '\0';
-            flush_tags();
+            if (flush_tags())
+            {
+                memset(&g_fs.tags[i], 0, sizeof(g_fs.tags[i]));
+                return -1;
+            }
 
             return i;
         }
@@ -554,6 +1144,11 @@ static int dir_update_entry(uint32_t dir_lba, uint32_t dir_secs, const fpfs_dire
 
 int fpfs_tag_set(fpfs_dirent_t *ent, uint32_t dir_lba, uint32_t dir_secs, const char *tag_name)
 {
+    if (!dir_region_ok(dir_lba, dir_secs))
+    {
+        return -1;
+    }
+
     int tid = fpfs_tag_create(tag_name);
     if (tid < 0) 
     {
@@ -581,6 +1176,11 @@ int fpfs_tag_set(fpfs_dirent_t *ent, uint32_t dir_lba, uint32_t dir_secs, const 
 int fpfs_tag_unset(fpfs_dirent_t *ent, uint32_t dir_lba, uint32_t dir_secs,
                    const char *tag_name)
 {
+    if (!dir_region_ok(dir_lba, dir_secs))
+    {
+        return -1;
+    }
+
     int tid = fpfs_tag_find(tag_name);
     if (tid < 0) 
     {
@@ -641,11 +1241,14 @@ static int scan_by_tag(uint32_t dir_lba, uint32_t dir_secs, uint8_t tid, fpfs_di
             }
 
             /* recurse into subdirectories */
-            if ((ents[i].flags & FPFS_FLAG_DIR) && found < max) 
+            if ((ents[i].flags & FPFS_FLAG_DIR) && found < max &&
+                ents[i].size > 0 && ents[i].size % FPFS_SECTOR_SIZE == 0)
             {
                 uint32_t sub_secs = ents[i].size / FPFS_SECTOR_SIZE;
-                if (sub_secs == 0) sub_secs = FPFS_ROOT_DIR_SECS;
-                found = scan_by_tag(ents[i].start_lba, sub_secs, tid, out, max, found, depth + 1);
+                if (allocated_data_region(ents[i].start_lba, sub_secs))
+                {
+                    found = scan_by_tag(ents[i].start_lba, sub_secs, tid, out, max, found, depth + 1);
+                }
             }
         }
     }
@@ -654,6 +1257,10 @@ static int scan_by_tag(uint32_t dir_lba, uint32_t dir_secs, uint8_t tid, fpfs_di
 
 int fpfs_find_by_tag(const char *tag_name, fpfs_dirent_t *out, int max_results)
 {
+    if (!g_fs.mounted || !tag_name || !out || max_results <= 0)
+    {
+        return -1;
+    }
     int tid = fpfs_tag_find(tag_name);
     if (tid < 0) 
     {
@@ -674,7 +1281,8 @@ int fpfs_find_by_tag(const char *tag_name, fpfs_dirent_t *out, int max_results)
  */
 int fpfs_resolve_path(const char *path, uint32_t cwd_lba, uint32_t cwd_secs, fpfs_dirent_t *out)
 {
-    if (!g_fs.mounted || !path)
+    if (!g_fs.mounted || !path || !out ||
+        (*path != '/' && !dir_region_ok(cwd_lba, cwd_secs)))
     {
         return -1;
     }
@@ -705,11 +1313,15 @@ int fpfs_resolve_path(const char *path, uint32_t cwd_lba, uint32_t cwd_secs, fpf
         }
 
         /* extract component */
-        char comp[60];
+        char comp[FPFS_NAME_LEN + 1];
         int ci = 0;
-        while (*path && *path != '/' && ci < 59)
+        while (*path && *path != '/' && ci < FPFS_NAME_LEN)
         {
             comp[ci++] = *path++;
+        }
+        if (*path && *path != '/')
+        {
+            return -1;  /* do not resolve a truncated name prefix */
         }
         comp[ci] = '\0';
 
@@ -727,23 +1339,25 @@ int fpfs_resolve_path(const char *path, uint32_t cwd_lba, uint32_t cwd_secs, fpf
             }
 
             fpfs_dirent_t dotdot;
-            if (fpfs_find(cur_lba, cur_secs, "..", &dotdot) < 0)
+            if (fpfs_find(cur_lba, cur_secs, "..", &dotdot) != 0)
             {
                 return -1;  /* no '..' entry -- can't navigate up */
+            }
+            if (!(dotdot.flags & FPFS_FLAG_DIR) || dotdot.size == 0 ||
+                dotdot.size % FPFS_SECTOR_SIZE != 0)
+            {
+                return -1;
             }
 
             cur_lba  = dotdot.start_lba;
             cur_secs = dotdot.size / FPFS_SECTOR_SIZE;
-            if (cur_secs == 0)
-            {
-                cur_secs = FPFS_ROOT_DIR_SECS;
-            }
+            if (!dir_region_ok(cur_lba, cur_secs)) return -1;
             continue;
         }
 
         /* normal component: look up in current dir */
         fpfs_dirent_t ent;
-        if (fpfs_find(cur_lba, cur_secs, comp, &ent) < 0)
+        if (fpfs_find(cur_lba, cur_secs, comp, &ent) != 0)
         {
             return -1;
         }
@@ -757,19 +1371,34 @@ int fpfs_resolve_path(const char *path, uint32_t cwd_lba, uint32_t cwd_secs, fpf
 
         if (*rest)
         {
-            if (!(ent.flags & FPFS_FLAG_DIR))
+            if (!(ent.flags & FPFS_FLAG_DIR) || ent.size == 0 ||
+                ent.size % FPFS_SECTOR_SIZE != 0)
             {
                 return -1;
             }
             cur_lba  = ent.start_lba;
             cur_secs = ent.size / FPFS_SECTOR_SIZE;
-            if (cur_secs == 0)
+            if (!dir_region_ok(cur_lba, cur_secs))
             {
-                cur_secs = FPFS_ROOT_DIR_SECS;
+                return -1;
             }
         }
         else
         {
+            if (ent.flags & FPFS_FLAG_DIR)
+            {
+                if (ent.size == 0 || ent.size % FPFS_SECTOR_SIZE != 0 ||
+                    !dir_region_ok(ent.start_lba, ent.size / FPFS_SECTOR_SIZE))
+                {
+                    return -1;
+                }
+            }
+            else
+            {
+                uint32_t file_secs = sectors_for(ent.size);
+                if (file_secs == 0) file_secs = 1;
+                if (!allocated_data_region(ent.start_lba, file_secs)) return -1;
+            }
             *out = ent;
             return 0;
         }
@@ -801,7 +1430,7 @@ int fpfs_resolve_path(const char *path, uint32_t cwd_lba, uint32_t cwd_secs, fpf
 int fpfs_resolve_parent(const char *path, uint32_t cwd_lba, uint32_t cwd_secs,
                         fpfs_dirent_t *parent_out, const char **basename_out)
 {
-    if (!path || !*path)
+    if (!path || !*path || !parent_out || !basename_out)
     {
         return -1;
     }
@@ -824,7 +1453,7 @@ int fpfs_resolve_parent(const char *path, uint32_t cwd_lba, uint32_t cwd_secs,
         parent_out->start_lba = cwd_lba;
         parent_out->size      = cwd_secs * FPFS_SECTOR_SIZE;
         *basename_out = path;
-        return 0;
+        return fpfs_name_valid(*basename_out) ? 0 : -1;
     }
 
     /* resolve the parent portion */
@@ -836,7 +1465,7 @@ int fpfs_resolve_parent(const char *path, uint32_t cwd_lba, uint32_t cwd_secs,
         parent_out->start_lba = g_fs.super.root_dir_lba;
         parent_out->size      = g_fs.super.root_dir_secs * FPFS_SECTOR_SIZE;
         *basename_out = last_slash + 1;
-        return 0;
+        return fpfs_name_valid(*basename_out) ? 0 : -1;
     }
 
     /* build parent path */
@@ -844,7 +1473,7 @@ int fpfs_resolve_parent(const char *path, uint32_t cwd_lba, uint32_t cwd_secs,
     int plen = (int)(last_slash - path);
     if (plen >= 256)
     {
-        plen = 255;
+        return -1;
     }
     memcpy(parent_path, path, plen);
     parent_path[plen] = '\0';
@@ -860,14 +1489,14 @@ int fpfs_resolve_parent(const char *path, uint32_t cwd_lba, uint32_t cwd_secs,
     }
 
     *basename_out = last_slash + 1;
-    return 0;
+    return fpfs_name_valid(*basename_out) ? 0 : -1;
 }
 
 /* ────────── delete ────────── */
 
 int fpfs_delete(uint32_t dir_lba, uint32_t dir_secs, const char *name)
 {
-    if (!g_fs.mounted)
+    if (!dir_region_ok(dir_lba, dir_secs) || !fpfs_name_valid(name))
     {
         return -1;
     }
@@ -888,13 +1517,16 @@ int fpfs_delete(uint32_t dir_lba, uint32_t dir_secs, const char *name)
                 !(ents[i].flags & FPFS_FLAG_DELETED) &&
                 strcmp(ents[i].name, name) == 0)
             {
-                /* free data sectors */
+                /* Validate the on-disk extent before using it as a bitmap index. */
                 uint32_t nsecs = sectors_for(ents[i].size);
                 if (nsecs == 0)
                 {
                     nsecs = 1;
                 }
-                bm_free(ents[i].start_lba, nsecs);
+                if (!allocated_data_region(ents[i].start_lba, nsecs))
+                {
+                    return -1;
+                }
 
                 /* mark deleted */
                 ents[i].flags |= FPFS_FLAG_DELETED;
@@ -905,8 +1537,8 @@ int fpfs_delete(uint32_t dir_lba, uint32_t dir_secs, const char *name)
                     return -1;
                 }
 
-                flush_bitmap();
-                return 0;
+                bm_free(ents[i].start_lba, nsecs);
+                return flush_bitmap();
             }
         }
     }
@@ -917,16 +1549,18 @@ int fpfs_delete(uint32_t dir_lba, uint32_t dir_secs, const char *name)
 
 int fpfs_rename(uint32_t dir_lba, uint32_t dir_secs, const char *old_name, const char *new_name)
 {
-    if (!g_fs.mounted)
+    if (!dir_region_ok(dir_lba, dir_secs) || !fpfs_name_valid(old_name) ||
+        !fpfs_name_valid(new_name))
     {
         return -1;
     }
 
     /* check new_name doesn't already exist */
     fpfs_dirent_t tmp;
-    if (fpfs_find(dir_lba, dir_secs, new_name, &tmp) == 0)
+    int find_rc = fpfs_find(dir_lba, dir_secs, new_name, &tmp);
+    if (find_rc != 1)
     {
-        return -1;  /* target name exists */
+        return -1;  /* target exists or directory read failure */
     }
 
     uint8_t sec_buf[FPFS_SECTOR_SIZE];
@@ -959,57 +1593,95 @@ int fpfs_rename(uint32_t dir_lba, uint32_t dir_secs, const char *old_name, const
 int fpfs_move(uint32_t src_dir_lba, uint32_t src_dir_secs,
               uint32_t dst_dir_lba, uint32_t dst_dir_secs, const char *name)
 {
-    if (!g_fs.mounted)
+    if (!fpfs_name_valid(name) || !dir_region_ok(src_dir_lba, src_dir_secs)
+        || !dir_region_ok(dst_dir_lba, dst_dir_secs))
     {
         return -1;
     }
+    if (src_dir_lba == dst_dir_lba && src_dir_secs == dst_dir_secs)
+    {
+        fpfs_dirent_t same_dir_entry;
+        return fpfs_find(src_dir_lba, src_dir_secs, name, &same_dir_entry) == 0 ? 0 : -1;
+    }
 
-    /* find entry in source dir */
-    fpfs_dirent_t ent;
-    if (fpfs_find(src_dir_lba, src_dir_secs, name, &ent) < 0)
+    fpfs_move_journal_t journal;
+    memset(&journal, 0, sizeof(journal));
+    uint32_t src_slot = 0;
+    uint32_t dst_slot = 0;
+    int src_rc = fpfs_find_dirent_slot(src_dir_lba, src_dir_secs, name,
+                                       &journal.moved_entry, &src_slot);
+    if (src_rc != 0)
     {
         return -1;
     }
 
     /* check target dir doesn't already have this name */
     fpfs_dirent_t tmp;
-    if (fpfs_find(dst_dir_lba, dst_dir_secs, name, &tmp) == 0)
+    int find_rc = fpfs_find(dst_dir_lba, dst_dir_secs, name, &tmp);
+    if (find_rc != 1 ||
+        fpfs_find_free_slot(dst_dir_lba, dst_dir_secs, &dst_slot) != 0)
     {
         return -1;
     }
 
-    /* update parent_lba to new dir */
-    ent.parent_lba = dst_dir_lba;
+    journal.src_dir_lba = src_dir_lba;
+    journal.src_dir_secs = src_dir_secs;
+    journal.src_slot = src_slot;
+    journal.dst_dir_lba = dst_dir_lba;
+    journal.dst_dir_secs = dst_dir_secs;
+    journal.dst_slot = dst_slot;
+    journal.moved_entry.parent_lba = dst_dir_lba;
 
-    /* add to destination */
-    if (dir_add_entry(dst_dir_lba, dst_dir_secs, &ent))
+    if (journal.moved_entry.flags & FPFS_FLAG_DIR)
     {
-        return -1;
-    }
-
-    /* remove from source (mark deleted) */
-    uint8_t sec_buf[FPFS_SECTOR_SIZE];
-    for (uint32_t s = 0; s < src_dir_secs; s++)
-    {
-        if (stor_read(abs_lba(src_dir_lba + s), 1, sec_buf))
+        if (journal.moved_entry.size == 0 ||
+            journal.moved_entry.size % FPFS_SECTOR_SIZE != 0)
         {
             return -1;
         }
+        journal.is_dir = 1;
+        journal.child_dir_lba = journal.moved_entry.start_lba;
+        journal.child_dir_secs = journal.moved_entry.size / FPFS_SECTOR_SIZE;
 
-        fpfs_dirent_t *ents = (fpfs_dirent_t *)sec_buf;
-        for (int i = 0; i < FPFS_DIRENTS_PER_SEC; i++)
+        if (!dir_region_ok(journal.child_dir_lba, journal.child_dir_secs))
         {
-            if ((ents[i].flags & FPFS_FLAG_VALID) &&
-                !(ents[i].flags & FPFS_FLAG_DELETED) &&
-                strcmp(ents[i].name, name) == 0)
-            {
-                ents[i].flags |= FPFS_FLAG_DELETED;
-                ents[i].flags &= ~FPFS_FLAG_VALID;
-                return stor_write(abs_lba(src_dir_lba + s), 1, sec_buf);
-            }
+            return -1;
         }
+        uint32_t ancestors[FPFS_MAX_RECURSE_DEPTH];
+        if (directory_tree_contains(journal.child_dir_lba,
+                                    journal.child_dir_secs,
+                                    dst_dir_lba, dst_dir_secs, 0, ancestors))
+        {
+            return -1;  /* refuse moving a directory into its own subtree */
+        }
+
+        fpfs_dirent_t dotdot;
+        uint32_t child_dotdot_slot = 0;
+        if (fpfs_find_dirent_slot(journal.child_dir_lba,
+                                  journal.child_dir_secs, "..", &dotdot,
+                                  &child_dotdot_slot) != 0 ||
+            !(dotdot.flags & FPFS_FLAG_DIR) ||
+            dotdot.start_lba != src_dir_lba)
+        {
+            return -1;
+        }
+        journal.child_dotdot_slot = child_dotdot_slot;
     }
-    return -1;
+
+    if (fpfs_move_journal_store(&journal) != 0)
+    {
+        g_fs.read_only = 1;
+        storage_set_read_only(1);
+        return -1;
+    }
+    if (fpfs_recover_move_journal() != 0)
+    {
+        g_fs.read_only = 1;
+        storage_set_read_only(1);
+        dbg_serial("FPFS: move incomplete; recovery required before writes\r\n");
+        return -1;
+    }
+    return 0;
 }
 
 /* ────────── write (create or overwrite) ────────── */
@@ -1017,20 +1689,28 @@ int fpfs_move(uint32_t src_dir_lba, uint32_t src_dir_secs,
 int fpfs_write(uint32_t dir_lba, uint32_t dir_secs, const char *name,
                const void *data, uint32_t size)
 {
-    if (!g_fs.mounted)
+    if (!dir_region_ok(dir_lba, dir_secs))
     {
         return -1;
     }
 
     /* if file exists, delete it first then recreate */
     fpfs_dirent_t existing;
-    if (fpfs_find(dir_lba, dir_secs, name, &existing) == 0)
+    int find_rc = fpfs_find(dir_lba, dir_secs, name, &existing);
+    if (find_rc < 0)
+    {
+        return -1;
+    }
+    if (find_rc == 0)
     {
         if (existing.flags & FPFS_FLAG_DIR)
         {
             return -1;  /* can't overwrite a directory */
         }
-        fpfs_delete(dir_lba, dir_secs, name);
+        if (fpfs_delete(dir_lba, dir_secs, name) != 0)
+        {
+            return -1;
+        }
     }
 
     return fpfs_create(dir_lba, dir_secs, name, data, size);

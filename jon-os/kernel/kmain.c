@@ -36,6 +36,8 @@
 #include "drivers/hda.h"
 #include "drivers/bga.h"
 #include "drivers/serial.h"
+#include "drivers/xhci.h"
+#include "drivers/usb.h"
 
 #define PIT_INIT_HZ             500
 #define TOPBAR_ROWS             1       /* rows reserved for status bar */
@@ -199,6 +201,11 @@ void kmain(boot_info_t *boot_info)
 
     /* spawn Fool -- the only process kmain owns */
     task_create("Fool", fool_entry);
+
+    if (xhci_is_alive())
+    {
+        task_create("USBHotplug", usb_hotplug_entry);
+    }
 
     dbg_serial("KMAIN:IDLE\r\n");
 

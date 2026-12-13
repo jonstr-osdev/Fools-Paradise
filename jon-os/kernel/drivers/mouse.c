@@ -34,6 +34,8 @@ static int has_scroll = 0;               /* 1 = Intellimouse mode (4-byte packet
 static unsigned long last_byte_ms = 0;   /* uptime of previous packet byte */
 
 static uint8_t prev_buttons = 0;         /* previous button state for edge detection */
+static volatile bool _mouse_irq_ready = false;
+static bool _mouse_initialized = false;
 
 
 /* ---- controller wait & command helpers ---- */
@@ -118,105 +120,125 @@ static void mouse_flush(void)
     }
 }
 
-/* ---- IRQ 12 handler ---- */
+/* ---- PS/2 aux byte decoder & IRQ 12 handler ---- */
+
+bool mouse_irq_ready(void)
+{
+    return _mouse_irq_ready;
+}
+
+void mouse_rx_byte(uint8_t byte)
+{
+    unsigned long now = pit_get_uptime_ms();
+    if (mouse_cycle != 0 && (now - last_byte_ms) > MOUSE_PACKET_TIMEOUT_MS)
+    {
+        mouse_cycle = 0;
+    }
+    last_byte_ms = now;
+
+    switch (mouse_cycle)
+    {
+    case 0:
+        mouse_packet[0] = byte;
+        /* bit 3 of byte 0 is always set in a valid PS/2 packet --
+           if it's clear we're reading mid-packet, so re-sync */
+        if (mouse_packet[0] & MOUSE_BYTE0_ALWAYS_SET)
+        {
+            mouse_cycle++;
+        }
+        break;
+    case 1:
+        mouse_packet[1] = byte;
+        mouse_cycle++;
+        break;
+    case 2:
+        mouse_packet[2] = byte;
+        if (has_scroll)
+        {
+            mouse_cycle++;
+            break;
+        }
+        mouse_cycle = 0;
+        goto process_packet;
+    case 3:
+        mouse_packet[3] = byte;
+        mouse_cycle = 0;
+
+        /* byte 3 is signed scroll delta -- post event if non-zero */
+        if (input_ps2_mouse_enabled())
+        {
+            int8_t zdelta = (int8_t)mouse_packet[3];
+            if (zdelta != 0)
+            {
+                input_mouse_scroll((zdelta > 0) ? 1 : -1);
+            }
+        }
+
+    process_packet:
+        /* discard if overflow bits set (bits 6/7) */
+        if (mouse_packet[0] & MOUSE_BYTE0_OVERFLOW)
+        {
+            break;
+        }
+        if (!input_ps2_mouse_enabled())
+        {
+            prev_buttons = 0;
+            break;
+        }
+
+        /* 9-bit two's complement: low 8 bits in bytes 1/2,
+           sign (9th bit) in byte 0 bits 4 (X) and 5 (Y) */
+        int x_off = mouse_packet[1];
+        int y_off = mouse_packet[2];
+        if (mouse_packet[0] & MOUSE_BYTE0_X_SIGN)
+        {
+            x_off |= ~0xFF;   /* sign-extend X */
+        }
+
+        if (mouse_packet[0] & MOUSE_BYTE0_Y_SIGN)
+        {
+            y_off |= ~0xFF;   /* sign-extend Y */
+        }
+
+        if (x_off != 0 || y_off != 0)
+        {
+            input_mouse_delta(x_off, -y_off);
+        }
+
+        uint8_t buttons = mouse_packet[0] & MOUSE_BUTTON_MASK;
+        for (uint8_t i = 0; i < MOUSE_BUTTON_COUNT; i++)
+        {
+            uint8_t mask = (1 << i);
+            if ((buttons & mask) != (prev_buttons & mask))
+            {
+                input_mouse_button(i, (buttons & mask) != 0);
+            }
+        }
+        prev_buttons = buttons;
+        break;
+    }
+}
+
+void mouse_set_reporting(bool enable)
+{
+    if (!_mouse_initialized)
+    {
+        return;
+    }
+
+    _mouse_irq_ready = false;
+    (void)mouse_cmd(enable ? MOUSE_CMD_ENABLE_REPORTING
+                           : MOUSE_CMD_DISABLE_REPORTING);
+    mouse_cycle = 0;
+    prev_buttons = 0;
+    last_byte_ms = 0;
+    _mouse_irq_ready = true;
+}
 
 static void mouse_handler(registers_t *r)
 {
     (void) r;
-
-    for (int iter = 0; iter < 16; iter++)
-    {
-        uint8_t st = inb(PS2_CMD_PORT);
-        if ((st & (PS2_STATUS_OBF | PS2_STATUS_AUX_DATA)) !=
-            (PS2_STATUS_OBF | PS2_STATUS_AUX_DATA))
-        {
-            break;
-        }
-
-        uint8_t byte = inb(PS2_DATA_PORT);
-        unsigned long now = pit_get_uptime_ms();
-        if (mouse_cycle != 0 && (now - last_byte_ms) > MOUSE_PACKET_TIMEOUT_MS)
-        {
-            mouse_cycle = 0;
-        }
-        last_byte_ms = now;
-
-        switch (mouse_cycle)
-        {
-        case 0:
-            mouse_packet[0] = byte;
-            /* bit 3 of byte 0 is always set in a valid PS/2 packet --
-               if it's clear we're reading mid-packet, so re-sync */
-            if (mouse_packet[0] & MOUSE_BYTE0_ALWAYS_SET)
-            {
-                mouse_cycle++;
-            }
-            break;
-        case 1:
-            mouse_packet[1] = byte;
-            mouse_cycle++;
-            break;
-        case 2:
-            mouse_packet[2] = byte;
-            if (has_scroll)
-            {
-                mouse_cycle++;
-                break;
-            }
-            mouse_cycle = 0;
-            goto process_packet;
-        case 3:
-            mouse_packet[3] = byte;
-            mouse_cycle = 0;
-
-            /* byte 3 is signed scroll delta -- post event if non-zero */
-            {
-                int8_t zdelta = (int8_t)mouse_packet[3];
-                if (zdelta != 0)
-                {
-                    input_mouse_scroll((zdelta > 0) ? 1 : -1);
-                }
-            }
-
-        process_packet:
-            /* discard if overflow bits set (bits 6/7) */
-            if (mouse_packet[0] & MOUSE_BYTE0_OVERFLOW)
-            {
-                break;
-            }
-
-            /* 9-bit two's complement: low 8 bits in bytes 1/2,
-               sign (9th bit) in byte 0 bits 4 (X) and 5 (Y) */
-            int x_off = mouse_packet[1];
-            int y_off = mouse_packet[2];
-            if (mouse_packet[0] & MOUSE_BYTE0_X_SIGN)
-            {
-                x_off |= ~0xFF;   /* sign-extend X */
-            }
-
-            if (mouse_packet[0] & MOUSE_BYTE0_Y_SIGN)
-            {
-                y_off |= ~0xFF;   /* sign-extend Y */
-            }
-
-            if (x_off != 0 || y_off != 0)
-            {
-                input_mouse_delta(x_off, -y_off);
-            }
-
-            uint8_t buttons = mouse_packet[0] & MOUSE_BUTTON_MASK;
-            for (uint8_t i = 0; i < MOUSE_BUTTON_COUNT; i++)
-            {
-                uint8_t mask = (1 << i);
-                if ((buttons & mask) != (prev_buttons & mask))
-                {
-                    input_mouse_button(i, (buttons & mask) != 0);
-                }
-            }
-            prev_buttons = buttons;
-            break;
-        }
-    }
+    ps2_drain(false);
 }
 
 
@@ -228,6 +250,8 @@ void mouse_init(unsigned int s_width, unsigned int s_height)
 
     (void)s_width;
     (void)s_height;
+
+    _mouse_irq_ready = false;
 
     /* flush stale controller output before touching aux config */
     mouse_flush();
@@ -294,6 +318,8 @@ void mouse_init(unsigned int s_width, unsigned int s_height)
     mouse_cycle = 0;
     prev_buttons = 0;
     last_byte_ms = 0;
+    _mouse_initialized = true;
+    _mouse_irq_ready = true;
 
     irq_install_and_unmask(MOUSE_IRQ, mouse_handler);
     dbg_serial(has_scroll ? "MOUSE:OK+SCROLL\r\n" : "MOUSE:OK\r\n");

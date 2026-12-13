@@ -1,6 +1,9 @@
 #ifndef PS2_H
 #define PS2_H
 
+#include <stdbool.h>
+#include <stdint.h>
+
 /* ---- PS/2 controller (i8042) shared ports ---- */
 
 #define PS2_DATA_PORT           0x60
@@ -47,5 +50,10 @@
 
 #define SCANCODE_RELEASE_BIT        0x80
 #define SCANCODE_MAKE_MASK          0x7F
+#define SCANCODE_EXTENDED_E0        0xE0
+#define SCANCODE_EXTENDED_E1        0xE1
+
+/* Drain pending i8042 output bytes and route aux vs keyboard by status bit 5. */
+void ps2_drain(bool discard_kbd);
 
 #endif /* PS2_H */

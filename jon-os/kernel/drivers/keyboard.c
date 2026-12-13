@@ -30,7 +30,11 @@ static uint8_t lshift_held = 0;    /* 1 when left shift is down  */
 static uint8_t rshift_held = 0;    /* 1 when right shift is down */
 static uint8_t caps_active = 0;    /* toggled by Caps Lock */
 static uint8_t lctrl_held  = 0;    /* 1 when left ctrl is down   */
+static uint8_t rctrl_held  = 0;    /* 1 when right ctrl is down  */
 static uint8_t lalt_held   = 0;    /* 1 when left alt is down    */
+static uint8_t ralt_held   = 0;    /* 1 when right alt is down   */
+static uint8_t e0_prefix   = 0;    /* 1 after 0xE0 extended prefix */
+static uint8_t e1_skip     = 0;    /* remaining bytes in 0xE1 Pause seq */
 
 
 /* ---- US scancode → ASCII lookup tables (set 1, make codes 0-127) ---- */
@@ -168,10 +172,19 @@ static char translate(uint8_t scancode)
 }
 
 
+static uint8_t _mod_mask(void)
+{
+    return (uint8_t)(((lctrl_held || rctrl_held) ? MOD_CTRL : 0)
+         | ((lshift_held || rshift_held) ? MOD_SHIFT : 0)
+         | ((lalt_held || ralt_held) ? MOD_ALT : 0));
+}
+
+
 static void _check_jit_break(uint8_t scancode)
 {
     if ((g_jit_abort_active || g_dbg_session)
-        && lctrl_held && (lshift_held || rshift_held) && scancode == 0x2E)
+        && (lctrl_held || rctrl_held) && (lshift_held || rshift_held)
+        && scancode == 0x2E)
     {
         g_jit_break = 1;
         g_jit_poll = 1;
@@ -205,15 +218,56 @@ static void _dispatch_key_press_event(const event_t *uev)
     }
 }
 
-/* ---- process a single scancode ---- */
+/* ---- process a single Set-1 scancode byte ---- */
 
-static void _process_scancode(uint8_t scancode)
+void keyboard_rx_byte(uint8_t scancode)
 {
+    if (e1_skip > 0)
+    {
+        e1_skip--;
+        return;
+    }
+    if (scancode == SCANCODE_EXTENDED_E1)
+    {
+        e1_skip = 2;
+        e0_prefix = 0;
+        return;
+    }
+    if (scancode == SCANCODE_EXTENDED_E0)
+    {
+        e0_prefix = 1;
+        return;
+    }
+
+    uint8_t ext = e0_prefix;
+    e0_prefix = 0;
+
+    /* Ignore AT fake-shift wrapper bytes around extended nav keys. */
+    if (ext)
+    {
+        uint8_t base = scancode & SCANCODE_MAKE_MASK;
+        if (base == SC_LSHIFT || base == SC_RSHIFT)
+        {
+            return;
+        }
+    }
+
     /* --- key release (bit 7 set) --- */
     if (scancode & SCANCODE_RELEASE_BIT)
     {
         uint8_t released = scancode & SCANCODE_MAKE_MASK;
-        if (released == SC_LSHIFT)
+        if (ext)
+        {
+            if (released == SC_LCTRL)
+            {
+                rctrl_held = 0;
+            }
+            else if (released == SC_LALT)
+            {
+                ralt_held = 0;
+            }
+        }
+        else if (released == SC_LSHIFT)
         {
             lshift_held = 0;
         }
@@ -235,9 +289,7 @@ static void _process_scancode(uint8_t scancode)
         ev.type          = EV_KEY_RELEASE;
         ev.key.scancode  = released;
         ev.key.ascii     = 0;
-        ev.key.modifiers = (uint8_t)((lctrl_held ? MOD_CTRL : 0)
-                         | ((lshift_held || rshift_held) ? MOD_SHIFT : 0)
-                         | (lalt_held ? MOD_ALT : 0));
+        ev.key.modifiers = _mod_mask();
         event_post_focused(&ev);
         return;
     }
@@ -245,34 +297,49 @@ static void _process_scancode(uint8_t scancode)
     /* --- key press --- */
 
     /* modifier keys */
-    if (scancode == SC_LCTRL)
+    if (ext)
     {
-        lctrl_held = 1;
-        return;
+        if (scancode == SC_LCTRL)
+        {
+            rctrl_held = 1;
+            return;
+        }
+        if (scancode == SC_LALT)
+        {
+            ralt_held = 1;
+            return;
+        }
     }
-    if (scancode == SC_LALT)
+    else
     {
-        lalt_held = 1;
-        return;
-    }
-    if (scancode == SC_LSHIFT)
-    {
-        lshift_held = 1;
-        return;
-    }
-    if (scancode == SC_RSHIFT)
-    {
-        rshift_held = 1;
-        return;
+        if (scancode == SC_LCTRL)
+        {
+            lctrl_held = 1;
+            return;
+        }
+        if (scancode == SC_LALT)
+        {
+            lalt_held = 1;
+            return;
+        }
+        if (scancode == SC_LSHIFT)
+        {
+            lshift_held = 1;
+            return;
+        }
+        if (scancode == SC_RSHIFT)
+        {
+            rshift_held = 1;
+            return;
+        }
+        if (scancode == SC_CAPSLOCK)
+        {
+            caps_active = !caps_active;
+            return;
+        }
     }
 
-    if (scancode == SC_CAPSLOCK)
-    {
-        caps_active = !caps_active;
-        return;
-    }
-
-    char ascii = translate(scancode);
+    char ascii = (ext && scancode == 0x35) ? '/' : translate(scancode);
 
     /* Ctrl+Shift+C → JIT break (still post the event so the app can see it) */
     _check_jit_break(scancode);
@@ -292,34 +359,17 @@ static void _process_scancode(uint8_t scancode)
     uev.type          = EV_KEY_PRESS;
     uev.key.scancode  = scancode;
     uev.key.ascii     = ascii;
-    uev.key.modifiers = (uint8_t)((lctrl_held ? MOD_CTRL : 0)
-                       | ((lshift_held || rshift_held) ? MOD_SHIFT : 0)
-                       | (lalt_held ? MOD_ALT : 0));
+    uev.key.modifiers = _mod_mask();
 
     _dispatch_key_press_event(&uev);
 }
 
-/* ---- IRQ 1 handler ----
- * Drain ALL pending bytes from the 8042 output buffer, not just one.
- * IRQ1 is edge-triggered: if a second scancode arrives while the first
- * is still unread, the rising edge is missed and no second IRQ fires.
- * Without draining, the break code (key release) sits unread in the
- * controller buffer, leaving modifier flags permanently stuck. */
+/* ---- IRQ 1 handler ---- */
 
 static void keyboard_handler(registers_t *r)
 {
     (void)r;
-
-    for (int i = 0; i < 16; i++)
-    {
-        uint8_t status = inb(PS2_CMD_PORT);
-        if (!(status & 1))
-        {
-            break;
-        }
-        uint8_t scancode = inb(PS2_DATA_PORT);
-        _process_scancode(scancode);
-    }
+    ps2_drain(false);
 }
 
 
@@ -333,17 +383,17 @@ void keyboard_init(void)
 
 uint8_t keyboard_get_modifiers(void)
 {
-    return (uint8_t)((lctrl_held ? MOD_CTRL : 0)
-         | ((lshift_held || rshift_held) ? MOD_SHIFT : 0)
-         | (lalt_held ? MOD_ALT : 0));
+    return _mod_mask();
 }
 
 void keyboard_update_modifiers(uint8_t hid_mods)
 {
-    lctrl_held  = (hid_mods & 0x11) != 0;  /* bit 0 = L-Ctrl, bit 4 = R-Ctrl */
+    lctrl_held  = (hid_mods & 0x01) != 0;  /* bit 0 = L-Ctrl */
+    rctrl_held  = (hid_mods & 0x10) != 0;  /* bit 4 = R-Ctrl */
     lshift_held = (hid_mods & 0x02) != 0;  /* bit 1 = L-Shift */
     rshift_held = (hid_mods & 0x20) != 0;  /* bit 5 = R-Shift */
-    lalt_held   = (hid_mods & 0x44) != 0;  /* bit 2 = L-Alt,  bit 6 = R-Alt  */
+    lalt_held   = (hid_mods & 0x04) != 0;  /* bit 2 = L-Alt */
+    ralt_held   = (hid_mods & 0x40) != 0;  /* bit 6 = R-Alt */
 }
 
 /* JIT break flag -- Ctrl+Shift+C sets this; JIT loops poll it */
@@ -394,25 +444,17 @@ void keyboard_drain(void)
 
 void keyboard_flush_state(void)
 {
-    /* Reset modifier tracking -- after JIT execution, a key release
-     * scancode may have been lost (PS/2 controller buffer overrun or
-     * QEMU timing), leaving modifiers stuck.  Force them clear. */
+    /* Reset modifier tracking -- after JIT execution or focus switch, a
+     * break code may have been lost. Drain only keyboard bytes so live
+     * PS/2 mouse packets are forwarded instead of corrupted mid-stream. */
     lctrl_held  = 0;
+    rctrl_held  = 0;
     lshift_held = 0;
     rshift_held = 0;
     lalt_held   = 0;
+    ralt_held   = 0;
+    e0_prefix   = 0;
+    e1_skip     = 0;
 
-    /* Drain any stale bytes sitting in the PS/2 controller output
-     * buffer.  If the controller has data pending but no IRQ was
-     * delivered (edge-trigger miss), the keyboard would appear dead. */
-    for (int i = 0; i < 16; i++) 
-    {
-        uint8_t status = inb(PS2_CMD_PORT);
-        if (!(status & 1)) 
-        {
-            break;        /* output buffer empty */
-        }
-        
-        (void) inb(PS2_DATA_PORT);          /* discard byte */
-    }
+    ps2_drain(true);
 }

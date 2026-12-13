@@ -10,6 +10,9 @@
 #include "usb_hid.h"
 #include "usb_msc.h"
 #include "xhci.h"
+#include "input.h"
+#include "../arch/pit.h"
+#include "../task/task.h"
 #include "../dbg.h"
 #include "../stdlib/string.h"
 #include "../mm/pmm.h"
@@ -294,7 +297,14 @@ bool usb_enumerate_port(u8 port)
         return false;
     }
 
+    if (slot_id < 1 || slot_id > MAX_USB_DEVICES)
+    {
+        xhci_release_slot((u8)slot_id);
+        return false;
+    }
+
     usb_device_t *dev = &usb_devices[slot_id - 1];
+    memset(dev, 0, sizeof(*dev));
     dev->slot_id = (u8)slot_id;
     dev->port = port;
     dev->speed = speed;
@@ -305,7 +315,7 @@ bool usb_enumerate_port(u8 port)
     if (!usb_get_descriptor((u8)slot_id, USB_DESC_DEVICE, 0, desc_buf, 18))
     {
         dbg_printf("USB: GET_DESCRIPTOR(device) failed slot=%d\r\n", slot_id);
-        return false;
+        goto fail_slot;
     }
 
     usb_device_descriptor_t *dd = (usb_device_descriptor_t *)desc_buf;
@@ -336,7 +346,7 @@ bool usb_enumerate_port(u8 port)
     if (!usb_get_descriptor((u8)slot_id, USB_DESC_CONFIG, 0, desc_buf, 9))
     {
         dbg_printf("USB: GET_DESCRIPTOR(config) failed slot=%d\r\n", slot_id);
-        return false;
+        goto fail_slot;
     }
 
     usb_config_descriptor_t *cfg = (usb_config_descriptor_t *)desc_buf;
@@ -352,7 +362,7 @@ bool usb_enumerate_port(u8 port)
         if (!usb_get_descriptor((u8)slot_id, USB_DESC_CONFIG, 0, desc_buf, total_len))
         {
             dbg_printf("USB: GET_DESCRIPTOR(config full) failed slot=%d\r\n", slot_id);
-            return false;
+            goto fail_slot;
         }
     }
 
@@ -373,7 +383,7 @@ bool usb_enumerate_port(u8 port)
     if (!has_supported)
     {
         dbg_printf("USB: skipping unsupported device slot=%d\r\n", slot_id);
-        return false;
+        goto fail_slot;
     }
 
     /* ---- SET_CONFIGURATION ---- */
@@ -381,7 +391,7 @@ bool usb_enumerate_port(u8 port)
     {
         dbg_printf("USB: SET_CONFIGURATION(%d) failed slot=%d\r\n",
                    dev->config_value, slot_id);
-        return false;
+        goto fail_slot;
     }
     dbg_printf("USB: SET_CONFIGURATION(%d) ok\r\n", dev->config_value);
 
@@ -389,7 +399,7 @@ bool usb_enumerate_port(u8 port)
     if (!usb_configure_endpoints((u8)slot_id, dev))
     {
         dbg_printf("USB: configure endpoints failed slot=%d\r\n", slot_id);
-        return false;
+        goto fail_slot;
     }
 
     dev->configured = 1;
@@ -398,12 +408,16 @@ bool usb_enumerate_port(u8 port)
     xhci_set_transfer_callback((u8)slot_id, usb_class_transfer_callback);
 
     /* ---- HID boot device detection (mouse + keyboard) ---- */
+    bool claimed = false;
     for (u8 i = 0; i < dev->num_interfaces; i++)
     {
         usb_iface_info_t *ii = &dev->interfaces[i];
         if (ii->iclass == 0x08 && ii->subclass == 0x06 && ii->protocol == 0x50)
         {
-            (void)usb_msc_init((u8)slot_id, ii);
+            if (usb_msc_init((u8)slot_id, ii))
+            {
+                claimed = true;
+            }
             continue;
         }
         if (ii->iclass != 0x03 || ii->subclass != 0x01)
@@ -432,19 +446,140 @@ bool usb_enumerate_port(u8 port)
         {
             dbg_printf("USB HID: found boot mouse at slot=%d intf=%d ep=0x%x\r\n",
                        slot_id, i, intr_ep->address);
-            usb_hid_init_mouse((u8)slot_id, i, intr_ep->address,
-                               intr_ep->max_packet, intr_ep->interval);
+            if (usb_hid_init_mouse((u8)slot_id, i, intr_ep->address,
+                                   intr_ep->max_packet, intr_ep->interval))
+            {
+                claimed = true;
+            }
         }
         else if (ii->protocol == 0x01)
         {
             dbg_printf("USB HID: found boot keyboard at slot=%d intf=%d ep=0x%x\r\n",
                        slot_id, i, intr_ep->address);
-            usb_hid_init_keyboard((u8)slot_id, i, intr_ep->address,
-                                  intr_ep->max_packet, intr_ep->interval);
+            if (usb_hid_init_keyboard((u8)slot_id, i, intr_ep->address,
+                                      intr_ep->max_packet, intr_ep->interval))
+            {
+                claimed = true;
+            }
         }
     }
 
+    if (!claimed)
+    {
+        goto fail_slot;
+    }
+
     return true;
+
+fail_slot:
+    memset(dev, 0, sizeof(*dev));
+    xhci_release_slot((u8)slot_id);
+    return false;
+}
+
+void usb_disconnect_port(u8 port)
+{
+    for (;;)
+    {
+        i32 slot = xhci_find_slot_by_port(port);
+        if (slot <= 0)
+        {
+            break;
+        }
+
+        u8 slot_id = (u8)slot;
+        dbg_printf("USB: disconnecting port %d (slot %d)\r\n", port, slot_id);
+        bool mouse_lost = usb_hid_disconnect_slot(slot_id);
+        usb_msc_disconnect_slot(slot_id);
+        if (slot_id <= MAX_USB_DEVICES)
+        {
+            memset(&usb_devices[slot_id - 1], 0, sizeof(usb_device_t));
+        }
+        xhci_release_slot(slot_id);
+        if (mouse_lost)
+        {
+            input_notify_usb_disconnect();
+        }
+    }
+}
+
+void usb_hotplug_entry(void)
+{
+    if (!xhci_is_alive())
+    {
+        task_exit();
+        return;
+    }
+
+    xhci_register_hotplug_task();
+
+    for (;;)
+    {
+        u32 mask = xhci_take_port_changes();
+        if (mask == 0)
+        {
+            xhci_wait_port_change();
+            continue;
+        }
+
+        u8 n = xhci_port_count();
+        if (n > 32)
+        {
+            n = 32;
+        }
+
+        for (u8 p = 0; p < n; p++)
+        {
+            if (!(mask & (1u << p)))
+            {
+                continue;
+            }
+
+            u32 portsc = xhci_port_status(p);
+            i32 slot = xhci_find_slot_by_port(p);
+
+            if (!(portsc & XHCI_PORTSC_CCS))
+            {
+                if (slot > 0)
+                {
+                    usb_disconnect_port(p);
+                }
+                continue;
+            }
+
+            if (slot > 0)
+            {
+                if (portsc & XHCI_PORTSC_PED)
+                {
+                    continue;
+                }
+                usb_disconnect_port(p);
+            }
+
+            unsigned long settle = pit_get_ticks() + (20 * pit_get_hz() + 999) / 1000;
+            while ((long)(pit_get_ticks() - settle) < 0)
+            {
+                if (!task_yield())
+                {
+                    __asm__ volatile("pause");
+                }
+            }
+
+            if (!(xhci_port_status(p) & XHCI_PORTSC_CCS))
+            {
+                continue;
+            }
+
+            dbg_printf("USB: hotplug attach detected on port %d\r\n", p);
+            if (xhci_port_reset(p) && usb_enumerate_port(p))
+            {
+                if (usb_hid_mouse_active())
+                {
+                    input_notify_usb_connect();
+                }
+            }
+        }
+    }
 }
 
 usb_device_t *usb_get_device(u8 slot_id)

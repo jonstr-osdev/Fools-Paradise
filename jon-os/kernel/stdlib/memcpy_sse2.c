@@ -10,7 +10,7 @@
 #include "stdlib/memcpy_sse2.h"
 #include <immintrin.h>
 
-void memcpy_sse2(void *dst, const void *src, size_t n)
+static inline void _memcpy_sse2_body(void *dst, const void *src, size_t n)
 {
     uint8_t *d = (uint8_t *)dst;
     const uint8_t *s = (const uint8_t *)src;
@@ -49,6 +49,16 @@ void memcpy_sse2(void *dst, const void *src, size_t n)
     {
         *d++ = *s++;
     }
+}
+
+void memcpy_sse2_nofence(void *dst, const void *src, size_t n)
+{
+    _memcpy_sse2_body(dst, src, n);
+}
+
+void memcpy_sse2(void *dst, const void *src, size_t n)
+{
+    _memcpy_sse2_body(dst, src, n);
 
     /* fence: ensure all streaming stores are globally visible */
     _mm_sfence();

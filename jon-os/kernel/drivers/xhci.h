@@ -227,6 +227,7 @@ typedef struct {
     xhci_trb_t   xfer_result;
 
     /* deferred port change handling */
+    volatile u32  port_change_mask;
     volatile bool port_change_pending;
 
     /* controller state */
@@ -259,6 +260,11 @@ bool xhci_is_alive(void);
 u8   xhci_get_state(void);
 void xhci_check_timeouts(void);
 void xhci_disconnect_device(u8 port);
+void xhci_release_slot(u8 slot_id);
+i32  xhci_find_slot_by_port(u8 port);
+u32  xhci_take_port_changes(void);
+void xhci_register_hotplug_task(void);
+void xhci_wait_port_change(void);
 u8   xhci_max_port_count(void);
 pci_device_t *xhci_get_pci_dev(void);
 u64  xhci_get_bar0(void);

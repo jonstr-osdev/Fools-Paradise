@@ -186,6 +186,12 @@ void input_notify_usb_connect(void)
     input.usb_mouse_active = true;
     input.ps2_mouse_active = false;
     input.current_source = INPUT_SRC_USB;
+    mouse_set_reporting(false);
+}
+
+bool input_ps2_mouse_enabled(void)
+{
+    return input.current_source == INPUT_SRC_PS2 && input.ps2_mouse_active;
 }
 
 void input_notify_controller_dead(void)

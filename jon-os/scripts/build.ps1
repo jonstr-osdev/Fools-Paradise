@@ -334,6 +334,7 @@ $KERN_C = @(
     "arch/mtrr.c",
     "drivers/keyboard.c",
     "drivers/mouse.c",
+    "drivers/ps2.c",
     "drivers/speaker.c",
     "drivers/input.c",
     "video/console.c",

@@ -183,6 +183,13 @@ static bool hid_set_idle(u8 slot_id, u8 interface_num)
 bool usb_hid_init_mouse(u8 slot_id, u8 interface_num, u8 ep_addr,
                         u16 max_packet, u8 interval)
 {
+    if (hid_mouse.active)
+    {
+        dbg_printf("USB HID: mouse already active on slot %d, skipping slot %d\r\n",
+                   hid_mouse.slot_id, slot_id);
+        return false;
+    }
+
     memset(&hid_mouse, 0, sizeof(hid_mouse));
 
     hid_mouse.slot_id       = slot_id;
@@ -477,11 +484,45 @@ bool usb_hid_mouse_active(void)
     return hid_mouse.active != 0;
 }
 
+bool usb_hid_disconnect_slot(u8 slot_id)
+{
+    bool mouse_lost = false;
+    if (hid_mouse.active && hid_mouse.slot_id == slot_id)
+    {
+        hid_mouse.active = 0;
+        if (hid_mouse.dma_buffer)
+        {
+            pmm_free(hid_mouse.dma_buffer);
+            hid_mouse.dma_buffer = (0);
+        }
+        memset(&hid_mouse, 0, sizeof(hid_mouse));
+        mouse_lost = true;
+    }
+    if (hid_keyboard.active && hid_keyboard.slot_id == slot_id)
+    {
+        hid_keyboard.active = 0;
+        if (hid_keyboard.dma_buffer)
+        {
+            pmm_free(hid_keyboard.dma_buffer);
+            hid_keyboard.dma_buffer = (0);
+        }
+        memset(&hid_keyboard, 0, sizeof(hid_keyboard));
+    }
+    return mouse_lost;
+}
+
 /* ---- USB HID boot keyboard init ---- */
 
 bool usb_hid_init_keyboard(u8 slot_id, u8 interface_num, u8 ep_addr,
                            u16 max_packet, u8 interval)
 {
+    if (hid_keyboard.active)
+    {
+        dbg_printf("USB HID KBD: keyboard already active on slot %d, skipping slot %d\r\n",
+                   hid_keyboard.slot_id, slot_id);
+        return false;
+    }
+
     memset(&hid_keyboard, 0, sizeof(hid_keyboard));
 
     hid_keyboard.slot_id       = slot_id;

@@ -208,6 +208,25 @@ void canvas_pixel(canvas_t *c, uint32_t x, uint32_t y, uint32_t argb)
     }
 }
 
+static inline void _fill_u32(uint32_t *dst, uint32_t count, uint32_t argb)
+{
+    uint32_t i = 0;
+    if (count > 0 && ((uintptr_t)dst & 7))
+    {
+        dst[0] = argb;
+        i = 1;
+    }
+    uint64_t pair = ((uint64_t)argb << 32) | (uint64_t)argb;
+    for (; i + 2 <= count; i += 2)
+    {
+        *(uint64_t *)(dst + i) = pair;
+    }
+    if (i < count)
+    {
+        dst[i] = argb;
+    }
+}
+
 void canvas_fill_rect(canvas_t *c, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t argb)
 {
     if (!c)
@@ -228,11 +247,7 @@ void canvas_fill_rect(canvas_t *c, uint32_t x, uint32_t y, uint32_t w, uint32_t 
     }
     for (uint32_t row = y; row < y + h; row++)
     {
-        uint32_t *dst = &c->buf[row * c->stride + x];
-        for (uint32_t col = 0; col < w; col++)
-        {
-            dst[col] = argb;
-        }
+        _fill_u32(&c->buf[row * c->stride + x], w, argb);
     }
     canvas_mark_dirty(c, x, y, w, h);
 }
@@ -253,10 +268,7 @@ void canvas_clear(canvas_t *c, uint32_t argb)
         }
         else
         {
-            for (uint32_t i = 0; i < count; i++)
-            {
-                c->buf[i] = argb;
-            }
+            _fill_u32(c->buf, count, argb);
         }
     }
     else
@@ -271,10 +283,7 @@ void canvas_clear(canvas_t *c, uint32_t argb)
             }
             else
             {
-                for (uint16_t col = 0; col < c->w; col++)
-                {
-                    dst[col] = argb;
-                }
+                _fill_u32(dst, c->w, argb);
             }
         }
     }
@@ -481,7 +490,14 @@ void canvas_glyph_px(canvas_t *cvs, uint32_t px, uint32_t py,
         return;
     }
 
-    font_blit_glyph_scaled(cvs->buf, cvs->w, cvs->h, cvs->stride, px, py, ch, fg, bg);
+    if (font_scale_num() == font_scale_den())
+    {
+        font_blit_glyph_native(cvs->buf, cvs->w, cvs->h, cvs->stride, px, py, ch, fg, bg);
+    }
+    else
+    {
+        font_blit_glyph_scaled(cvs->buf, cvs->w, cvs->h, cvs->stride, px, py, ch, fg, bg);
+    }
 
     canvas_mark_dirty(cvs, px, py, FONT_CELL_W, FONT_CELL_H);
 }

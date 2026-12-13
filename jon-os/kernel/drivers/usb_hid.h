@@ -56,5 +56,6 @@ bool usb_hid_init_keyboard(u8 slot_id, u8 interface_num, u8 ep_addr,
                            u16 max_packet, u8 interval);
 void usb_hid_process_transfer_event(u8 slot_id, u8 ep_dci, u32 cc, u16 remainder);
 bool usb_hid_mouse_active(void);
+bool usb_hid_disconnect_slot(u8 slot_id);
 
 #endif /* USB_HID_H */

@@ -1572,12 +1572,9 @@ void wm_entry(void)
         {
         case EV_MOUSE_MOVE:
         {
-            if (_wm.drag.active || _wm.resize.active)
+            while (event_peek(&task_current()->events).type == EV_MOUSE_MOVE)
             {
-                while (event_peek(&task_current()->events).type == EV_MOUSE_MOVE)
-                {
-                    ev = event_poll(&task_current()->events);
-                }
+                ev = event_poll(&task_current()->events);
             }
 
             int32_t mx = ev.mouse_move.x;

@@ -16,11 +16,43 @@
 #include "../mm/pmm.h"
 #include "../stdlib/string.h"
 #include "input.h"
+#include "../task/task.h"
 #include "../dbg.h"
 
 /* ---- singleton controller ---- */
 
 static xhci_controller_t xhci;
+static task_t *xhci_hotplug_task;
+static volatile bool xhci_op_busy;
+
+static void xhci_op_lock(void)
+{
+    for (;;)
+    {
+        uint64_t flags = cpu_save_cli();
+        bool acquired = !xhci_op_busy;
+        if (acquired)
+        {
+            xhci_op_busy = true;
+        }
+        cpu_restore_flags(flags);
+        if (acquired)
+        {
+            return;
+        }
+        if (!task_yield())
+        {
+            __asm__ volatile("pause");
+        }
+    }
+}
+
+static void xhci_op_unlock(void)
+{
+    uint64_t flags = cpu_save_cli();
+    xhci_op_busy = false;
+    cpu_restore_flags(flags);
+}
 
 /* ================================================================
  * T-R0-05: DMA buffer allocation helpers
@@ -229,6 +261,12 @@ static void xhci_post_command(u32 param_lo, u32 param_hi, u32 status, u32 contro
  * processed in this pass. */
 static u32 xhci_drain_events(void)
 {
+    volatile xhci_trb_t *head = &xhci.evt_ring.trbs[xhci.evt_ring.dequeue];
+    if ((head->control & TRB_CYCLE) != xhci.evt_ring.cycle)
+    {
+        return 0;
+    }
+
     /* clear EINT (W1C) and IP (W1C), keep IE set */
     xhci_op_write32(XHCI_OP_USBSTS, XHCI_STS_EINT);
     xhci_ir_write32(XHCI_IR_IMAN, XHCI_IMAN_IP | XHCI_IMAN_IE);
@@ -358,19 +396,22 @@ static u32 xhci_drain_events(void)
 
         case EVT_PORT_STATUS_CHANGE:
         {
-            u8 psc_port = (u8)((evt.param_lo >> 24) & 0xFF) - 1;
-            xhci.port_change_pending = true;
-
-            /* check for disconnect -- CCS cleared */
-            if (psc_port < xhci.max_ports)
+            u8 raw_port = (u8)((evt.param_lo >> 24) & 0xFF);
+            if (raw_port >= 1 && raw_port <= xhci.max_ports)
             {
+                u8 psc_port = raw_port - 1;
                 u32 portsc = xhci_portsc_read(psc_port);
                 /* clear change bits without clobbering RW1CS PED */
                 xhci_portsc_set(psc_port, portsc & XHCI_PORTSC_CHANGE_MASK);
 
-                if (!(portsc & XHCI_PORTSC_CCS))
+                if (psc_port < 32)
                 {
-                    xhci_disconnect_device(psc_port);
+                    xhci.port_change_mask |= (1u << psc_port);
+                }
+                xhci.port_change_pending = true;
+                if (xhci_hotplug_task)
+                {
+                    task_wake(xhci_hotplug_task);
                 }
             }
             break;
@@ -383,9 +424,12 @@ static u32 xhci_drain_events(void)
     }
 
     /* advance ERDP -- clear EHB (Event Handler Busy) */
-    u64 new_erdp = (u64)&xhci.evt_ring.trbs[xhci.evt_ring.dequeue];
-    new_erdp |= XHCI_ERDP_EHB;
-    xhci_ir_write64(XHCI_IR_ERDP, new_erdp);
+    if (drained > 0)
+    {
+        u64 new_erdp = (u64)&xhci.evt_ring.trbs[xhci.evt_ring.dequeue];
+        new_erdp |= XHCI_ERDP_EHB;
+        xhci_ir_write64(XHCI_IR_ERDP, new_erdp);
+    }
 
     return drained;
 }
@@ -411,6 +455,10 @@ static void xhci_irq_handler(registers_t *r)
         input_notify_controller_dead();
         return;
     }
+
+    /* Acknowledge interrupt source before drain in case event ring is empty */
+    xhci_op_write32(XHCI_OP_USBSTS, XHCI_STS_EINT);
+    xhci_ir_write32(XHCI_IR_IMAN, XHCI_IMAN_IP | XHCI_IMAN_IE);
 
     /* Drain loop: after each pass, re-check EINT in case the xHC posted
      * more events while we were processing (e.g. HID re-enqueue completed
@@ -440,6 +488,11 @@ void xhci_poll(void)
     {
         return;
     }
+    volatile xhci_trb_t *trb = &xhci.evt_ring.trbs[xhci.evt_ring.dequeue];
+    if ((trb->control & TRB_CYCLE) != xhci.evt_ring.cycle)
+    {
+        return;
+    }
     uint64_t flags = cpu_save_cli();
     xhci_drain_events();
     cpu_restore_flags(flags);
@@ -460,6 +513,14 @@ static bool xhci_wait_command(xhci_trb_t *out, u32 timeout_ms)
         uint64_t flags = cpu_save_cli();
         xhci_drain_events();
         cpu_restore_flags(flags);
+        if (xhci.cmd_complete)
+        {
+            break;
+        }
+        if (!task_yield())
+        {
+            __asm__ volatile("pause");
+        }
     }
 
     out->param_lo = xhci.cmd_result.param_lo;
@@ -646,6 +707,7 @@ bool xhci_init(void)
     {
         max_slots_en = XHCI_MAX_SLOTS;
     }
+    xhci.max_slots = max_slots_en;
     xhci_op_write32(XHCI_OP_CONFIG, max_slots_en);
     dbg_printf("xHCI: MaxSlotsEn=%d\r\n", max_slots_en);
 
@@ -898,12 +960,18 @@ bool xhci_port_reset(u8 port)
                     {
                         break;
                     }
-                    __asm__ volatile("pause");
+                    if (!task_yield())
+                    {
+                        __asm__ volatile("pause");
+                    }
                 }
             }
             break;
         }
-        __asm__ volatile("pause");
+        if (!task_yield())
+        {
+            __asm__ volatile("pause");
+        }
     }
 
     /* clear PRC/WRC/CSC/etc. by writing 1 */
@@ -994,6 +1062,75 @@ static void xhci_disable_slot(u8 slot_id)
     }
 }
 
+static void xhci_release_slot_unlocked(u8 slot_id)
+{
+    if (!xhci.alive || slot_id == 0 || slot_id > xhci.max_slots || slot_id > XHCI_MAX_SLOTS)
+    {
+        return;
+    }
+
+    xhci_slot_t *s = &xhci.slots[slot_id - 1];
+
+    /* stop all active endpoints (skip EP0=DCI1, start at DCI2) */
+    for (u8 dci = 2; dci < 32; dci++)
+    {
+        if (s->transfer_rings[dci - 2])
+        {
+            xhci_post_command(0, 0, 0,
+                TRB_TYPE(TRB_STOP_EP) | ((u32)slot_id << 24) | ((u32)dci << 16));
+            xhci_trb_t evt;
+            xhci_wait_command(&evt, 500);
+        }
+    }
+
+    /* disable slot on the controller */
+    xhci_disable_slot(slot_id);
+
+    /* free DMA transfer rings */
+    for (u8 dci = 2; dci < 32; dci++)
+    {
+        if (s->transfer_rings[dci - 2])
+        {
+            pmm_free((void *)s->transfer_rings[dci - 2]->trbs);
+            pmm_free((void *)s->transfer_rings[dci - 2]);
+            s->transfer_rings[dci - 2] = (0);
+        }
+    }
+
+    /* free device context and input context */
+    if (s->output_ctx)
+    {
+        pmm_free(s->output_ctx);
+        s->output_ctx = (0);
+    }
+    if (s->input_ctx)
+    {
+        pmm_free(s->input_ctx);
+        s->input_ctx = (0);
+    }
+
+    /* free EP0 ring */
+    if (s->ep0_ring.trbs)
+    {
+        pmm_free((void *)s->ep0_ring.trbs);
+        memset(&s->ep0_ring, 0, sizeof(xhci_ring_t));
+    }
+
+    s->xfer_callback = (0);
+    s->active = 0;
+    s->slot_id = 0;
+    s->port = 0;
+    s->speed = 0;
+    memset(s->stall_count, 0, sizeof(s->stall_count));
+}
+
+void xhci_release_slot(u8 slot_id)
+{
+    xhci_op_lock();
+    xhci_release_slot_unlocked(slot_id);
+    xhci_op_unlock();
+}
+
 i32 xhci_enable_slot(void)
 {
     if (!xhci.alive)
@@ -1001,11 +1138,13 @@ i32 xhci_enable_slot(void)
         return -1;
     }
 
+    xhci_op_lock();
     xhci_post_command(0, 0, 0, TRB_TYPE(TRB_ENABLE_SLOT));
 
     xhci_trb_t evt;
     if (!xhci_wait_command(&evt, 2000))
     {
+        xhci_op_unlock();
         dbg_printf("USB: enable slot timeout\r\n");
         return -1;
     }
@@ -1013,6 +1152,7 @@ i32 xhci_enable_slot(void)
     u32 code = EVT_GET_CC(evt.status);
     if (code != CC_SUCCESS)
     {
+        xhci_op_unlock();
         dbg_printf("USB: enable slot failed, code=%d\r\n", code);
         return -1;
     }
@@ -1020,23 +1160,27 @@ i32 xhci_enable_slot(void)
     i32 slot_id = (i32)EVT_GET_SLOT(evt.control);
     dbg_printf("USB: enable slot -> slot_id=%d\r\n", slot_id);
 
-    if (slot_id < 1 || slot_id > (i32)xhci.max_slots)
+    if (slot_id < 1 || slot_id > (i32)xhci.max_slots || slot_id > XHCI_MAX_SLOTS)
     {
+        xhci_op_unlock();
         dbg_printf("USB: invalid slot_id=%d\r\n", slot_id);
         return -1;
     }
 
+    xhci_op_unlock();
     return slot_id;
 }
 
 bool xhci_address_device(u8 slot_id, u8 port, u8 speed)
 {
-    if (!xhci.alive || slot_id == 0 || slot_id > xhci.max_slots)
+    if (!xhci.alive || slot_id == 0 || slot_id > xhci.max_slots || slot_id > XHCI_MAX_SLOTS)
     {
         return false;
     }
 
+    xhci_op_lock();
     xhci_slot_t *slot = &xhci.slots[slot_id - 1];
+    memset(slot, 0, sizeof(*slot));
     u32 cs = xhci.context_size;
     u32 cdw = cs / sizeof(u32);
 
@@ -1045,25 +1189,30 @@ bool xhci_address_device(u8 slot_id, u8 port, u8 speed)
     if (!output_ctx)
     {
         dbg_printf("USB: output ctx alloc failed for slot %d\r\n", slot_id);
-        xhci_disable_slot(slot_id);
+        xhci_release_slot_unlocked(slot_id);
+        xhci_op_unlock();
         return false;
     }
+    slot->output_ctx = output_ctx;
 
     /* allocate Input Context */
     void *input_ctx = xhci_dma_alloc(1);
     if (!input_ctx)
     {
         dbg_printf("USB: input ctx alloc failed for slot %d\r\n", slot_id);
-        xhci_disable_slot(slot_id);
+        xhci_release_slot_unlocked(slot_id);
+        xhci_op_unlock();
         return false;
     }
+    slot->input_ctx = input_ctx;
 
     /* allocate EP0 transfer ring */
     volatile xhci_trb_t *ep0_trbs = (volatile xhci_trb_t *)xhci_dma_alloc(1);
     if (!ep0_trbs)
     {
         dbg_printf("USB: EP0 ring alloc failed for slot %d\r\n", slot_id);
-        xhci_disable_slot(slot_id);
+        xhci_release_slot_unlocked(slot_id);
+        xhci_op_unlock();
         return false;
     }
 
@@ -1091,11 +1240,9 @@ bool xhci_address_device(u8 slot_id, u8 port, u8 speed)
     xhci.dcbaa[slot_id] = (u64)output_ctx;
 
     /* store state */
-    slot->slot_id   = slot_id;
-    slot->port      = port;
-    slot->speed     = speed;
-    slot->output_ctx = output_ctx;
-    slot->input_ctx  = input_ctx;
+    slot->slot_id = slot_id;
+    slot->port    = port;
+    slot->speed   = speed;
 
     /* post Address Device command (BSR=0) */
     dbg_printf("USB: address device slot=%d port=%d speed=%d\r\n", slot_id, port, speed);
@@ -1110,7 +1257,8 @@ bool xhci_address_device(u8 slot_id, u8 port, u8 speed)
     if (!xhci_wait_command(&evt, 2000))
     {
         dbg_printf("USB: address device timeout for slot %d\r\n", slot_id);
-        xhci_disable_slot(slot_id);
+        xhci_release_slot_unlocked(slot_id);
+        xhci_op_unlock();
         return false;
     }
 
@@ -1118,11 +1266,13 @@ bool xhci_address_device(u8 slot_id, u8 port, u8 speed)
     if (code != CC_SUCCESS)
     {
         dbg_printf("USB: address device failed, slot=%d code=%d\r\n", slot_id, code);
-        xhci_disable_slot(slot_id);
+        xhci_release_slot_unlocked(slot_id);
+        xhci_op_unlock();
         return false;
     }
 
     slot->active = 1;
+    xhci_op_unlock();
     dbg_printf("USB: device addressed successfully at slot %d\r\n", slot_id);
     return true;
 }
@@ -1142,6 +1292,14 @@ static bool xhci_wait_transfer_impl(xhci_trb_t *out, u32 timeout_ms)
         uint64_t flags = cpu_save_cli();
         xhci_drain_events();
         cpu_restore_flags(flags);
+        if (xhci.xfer_complete)
+        {
+            break;
+        }
+        if (!task_yield())
+        {
+            __asm__ volatile("pause");
+        }
     }
 
     out->param_lo = xhci.xfer_result.param_lo;
@@ -1158,11 +1316,12 @@ bool xhci_wait_transfer(xhci_trb_t *out, u32 timeout_ms)
 
 bool xhci_control_transfer(u8 slot_id, void *setup, void *data, u16 len)
 {
-    if (!xhci.alive || slot_id == 0 || slot_id > xhci.max_slots)
+    if (!xhci.alive || slot_id == 0 || slot_id > xhci.max_slots || slot_id > XHCI_MAX_SLOTS)
     {
         return false;
     }
 
+    xhci_op_lock();
     xhci_slot_t *slot = &xhci.slots[slot_id - 1];
     usb_setup_packet_t *pkt = (usb_setup_packet_t *)setup;
 
@@ -1213,10 +1372,12 @@ bool xhci_control_transfer(u8 slot_id, void *setup, void *data, u16 len)
     xhci_trb_t evt;
     if (!xhci_wait_transfer_impl(&evt, 5000))
     {
+        xhci_op_unlock();
         dbg_printf("USB: control transfer timeout slot=%d\r\n", slot_id);
         return false;
     }
 
+    xhci_op_unlock();
     u32 cc = EVT_GET_CC(evt.status);
     if (cc != CC_SUCCESS && cc != CC_SHORT_PACKET)
     {
@@ -1231,11 +1392,12 @@ bool xhci_control_transfer(u8 slot_id, void *setup, void *data, u16 len)
 
 bool xhci_configure_endpoint(u8 slot_id, void *input_ctx)
 {
-    if (!xhci.alive || slot_id == 0 || slot_id > xhci.max_slots)
+    if (!xhci.alive || slot_id == 0 || slot_id > xhci.max_slots || slot_id > XHCI_MAX_SLOTS)
     {
         return false;
     }
 
+    xhci_op_lock();
     xhci_post_command(
         (u32)(u64)input_ctx,
         (u32)((u64)input_ctx >> 32),
@@ -1246,10 +1408,12 @@ bool xhci_configure_endpoint(u8 slot_id, void *input_ctx)
     xhci_trb_t evt;
     if (!xhci_wait_command(&evt, 5000))
     {
+        xhci_op_unlock();
         dbg_printf("USB: configure endpoint timeout slot=%d\r\n", slot_id);
         return false;
     }
 
+    xhci_op_unlock();
     u32 cc = EVT_GET_CC(evt.status);
     if (cc != CC_SUCCESS)
     {
@@ -1387,71 +1551,70 @@ u8 xhci_get_max_slots(void)
 
 /* ---- T-R2-03: Port disconnect handling ---- */
 
+i32 xhci_find_slot_by_port(u8 port)
+{
+    u8 limit = xhci.max_slots;
+    if (limit > XHCI_MAX_SLOTS)
+    {
+        limit = XHCI_MAX_SLOTS;
+    }
+    for (u8 i = 0; i < limit; i++)
+    {
+        if (xhci.slots[i].active && xhci.slots[i].port == port)
+        {
+            return (i32)xhci.slots[i].slot_id;
+        }
+    }
+    return -1;
+}
+
+u32 xhci_take_port_changes(void)
+{
+    uint64_t flags = cpu_save_cli();
+    u32 mask = xhci.port_change_mask;
+    xhci.port_change_mask = 0;
+    xhci.port_change_pending = false;
+    cpu_restore_flags(flags);
+    return mask;
+}
+
+void xhci_register_hotplug_task(void)
+{
+    uint64_t flags = cpu_save_cli();
+    xhci_hotplug_task = task_current();
+    cpu_restore_flags(flags);
+}
+
+void xhci_wait_port_change(void)
+{
+    uint64_t flags = cpu_save_cli();
+    if (xhci.port_change_mask == 0)
+    {
+        task_t *self = task_current();
+        if (self)
+        {
+            self->state = TASK_SLEEPING;
+            cpu_restore_flags(flags);
+            task_yield();
+            self->state = TASK_RUNNING;
+            return;
+        }
+    }
+    cpu_restore_flags(flags);
+}
+
 void xhci_disconnect_device(u8 port)
 {
-    /* find the slot assigned to this port */
-    for (u8 i = 0; i < xhci.max_slots; i++)
+    i32 slot_id = xhci_find_slot_by_port(port);
+    if (slot_id < 0)
     {
-        xhci_slot_t *s = &xhci.slots[i];
-        if (!s->active || s->port != port)
-        {
-            continue;
-        }
-
-        u8 slot_id = s->slot_id;
-        dbg_printf("xHCI: device disconnected on port %d (slot %d)\r\n", port, slot_id);
-
-        /* stop all active endpoints (skip EP0=DCI1, start at DCI2) */
-        for (u8 dci = 2; dci < 32; dci++)
-        {
-            if (s->transfer_rings[dci - 2])
-            {
-                xhci_post_command(0, 0, 0,
-                    TRB_TYPE(TRB_STOP_EP) | ((u32)slot_id << 24) | ((u32)dci << 16));
-                xhci_trb_t evt;
-                xhci_wait_command(&evt, 500);
-            }
-        }
-
-        /* disable slot */
-        xhci_disable_slot(slot_id);
-
-        /* free DMA transfer rings */
-        for (u8 dci = 2; dci < 32; dci++)
-        {
-            if (s->transfer_rings[dci - 2])
-            {
-                pmm_free((void *)s->transfer_rings[dci - 2]->trbs);
-                pmm_free((void *)s->transfer_rings[dci - 2]);
-                s->transfer_rings[dci - 2] = (0);
-            }
-        }
-
-        /* free device context and input context */
-        if (s->output_ctx)
-        {
-            pmm_free(s->output_ctx);
-            s->output_ctx = (0);
-        }
-        if (s->input_ctx)
-        {
-            pmm_free(s->input_ctx);
-            s->input_ctx = (0);
-        }
-
-        /* free EP0 ring */
-        if (s->ep0_ring.trbs)
-        {
-            pmm_free((void *)s->ep0_ring.trbs);
-            memset(&s->ep0_ring, 0, sizeof(xhci_ring_t));
-        }
-
-        s->xfer_callback = (0);
-        s->active = 0;
-        dbg_printf("xHCI: slot %d disabled, resources freed\r\n", slot_id);
-        input_notify_usb_disconnect();
         return;
     }
+
+    dbg_printf("xHCI: device disconnected on port %d (slot %d)\r\n", port, slot_id);
+    xhci_release_slot((u8)slot_id);
+    dbg_printf("xHCI: slot %d disabled, resources freed\r\n", slot_id);
+    input_notify_usb_disconnect();
 }
 
 

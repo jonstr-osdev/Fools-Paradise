@@ -37,6 +37,7 @@ void input_detect_and_init(void);
 void input_notify_usb_disconnect(void);
 void input_notify_usb_connect(void);
 void input_notify_controller_dead(void);
+bool input_ps2_mouse_enabled(void);
 u8   input_get_source(void);
 
 #endif /* INPUT_H */

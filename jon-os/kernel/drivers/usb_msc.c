@@ -437,3 +437,18 @@ void usb_msc_process_transfer_event(u8 slot_id, u8 ep_dci, u32 cc, u16 remainder
     msc.transfer_done = 1;
 }
 
+void usb_msc_disconnect_slot(u8 slot_id)
+{
+    if (!msc.active || msc.slot_id != slot_id)
+    {
+        return;
+    }
+    msc.active = 0;
+    if (msc.control_dma)
+    {
+        pmm_free(msc.control_dma);
+        msc.control_dma = (0);
+    }
+    memset(&msc, 0, sizeof(msc));
+}
+

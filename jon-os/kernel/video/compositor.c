@@ -33,7 +33,7 @@ static uint8_t  *_backbuf;
 static uint32_t  _fb_size;
 
 /* screen-space dirty region array -- falls back to union when full */
-#define COMP_MAX_DIRTY  8
+#define COMP_MAX_DIRTY  32
 
 typedef struct {
     uint16_t x, y, w, h;
@@ -52,6 +52,7 @@ static canvas_t *_layer_head = (0);
 /* system canvases */
 static canvas_t *_con_canvas;
 static canvas_t *_cur_canvas;
+static bool      _cur_drawn_once;
 
 /* WHPX page-flip invalidation: both VRAM pages mirror the same content.
    Alternating Y_OFFSET forces QEMU update_basic_params() -> full_update=1. */
@@ -77,7 +78,7 @@ static inline void _vram_copy(void *dst, const void *src, size_t n)
 {
     if (n >= 64)
     {
-        memcpy_sse2(dst, src, n);
+        memcpy_sse2_nofence(dst, src, n);
     }
     else
     {
@@ -292,17 +293,32 @@ static void _composite_rect(uint16_t dx, uint16_t dy, uint16_t dw, uint16_t dh)
 
             if (!has_border)
             {
-                for (uint16_t row = 0; row < dh; row++)
+                if (dx == 0 && base->x == 0 && base->stride == _hw_width &&
+                    row_bytes == (uint32_t)_hw_pitch)
                 {
-                    uint32_t *src = &base->buf[(src_y + row) * base->stride + src_x];
-                    uint8_t  *dst_hw = _hw_fb   + (dy + row) * _hw_pitch + dx * sizeof(uint32_t);
-                    uint8_t  *dst_bb = _backbuf + (dy + row) * _hw_pitch + dx * sizeof(uint32_t);
-                    _vram_copy(dst_hw, src, row_bytes);
-                    memcpy(dst_bb, src, row_bytes);
+                    uint32_t *src = &base->buf[src_y * base->stride];
+                    size_t total_bytes = (size_t)dh * _hw_pitch;
+                    _vram_copy(_hw_fb + dy * _hw_pitch, src, total_bytes);
+                    memcpy(_backbuf + dy * _hw_pitch, src, total_bytes);
                     if (_hw_fb_p1)
                     {
-                        uint8_t *dst_p1 = _hw_fb_p1 + (dy + row) * _hw_pitch + dx * sizeof(uint32_t);
-                        _vram_copy(dst_p1, src, row_bytes);
+                        _vram_copy(_hw_fb_p1 + dy * _hw_pitch, src, total_bytes);
+                    }
+                }
+                else
+                {
+                    for (uint16_t row = 0; row < dh; row++)
+                    {
+                        uint32_t *src = &base->buf[(src_y + row) * base->stride + src_x];
+                        uint8_t  *dst_hw = _hw_fb   + (dy + row) * _hw_pitch + dx * sizeof(uint32_t);
+                        uint8_t  *dst_bb = _backbuf + (dy + row) * _hw_pitch + dx * sizeof(uint32_t);
+                        _vram_copy(dst_hw, src, row_bytes);
+                        memcpy(dst_bb, src, row_bytes);
+                        if (_hw_fb_p1)
+                        {
+                            uint8_t *dst_p1 = _hw_fb_p1 + (dy + row) * _hw_pitch + dx * sizeof(uint32_t);
+                            _vram_copy(dst_p1, src, row_bytes);
+                        }
                     }
                 }
             }
@@ -457,22 +473,25 @@ static void _compositor_present(void)
         }
     }
 
-    /* consume cursor movement from ISR -- apply new position atomically */
+    /* consume cursor movement from ISR -- restore old 4x4 rect only;
+       cursor itself is stamped post-composite as a hardware-like overlay */
     uint16_t cur_ox, cur_oy, cur_ow, cur_oh, cur_nx, cur_ny;
-    if (cursor_consume_dirty(&cur_ox, &cur_oy, &cur_ow, &cur_oh,
-                             &cur_nx, &cur_ny))
+    bool cur_moved = cursor_consume_dirty(&cur_ox, &cur_oy, &cur_ow, &cur_oh,
+                                          &cur_nx, &cur_ny);
+    if (cur_moved)
     {
-        compositor_mark_dirty(cur_ox, cur_oy, cur_ow, cur_oh);
+        if (_cur_drawn_once)
+        {
+            compositor_mark_dirty(cur_ox, cur_oy, cur_ow, cur_oh);
+        }
         if (_cur_canvas)
         {
             _cur_canvas->x = cur_nx;
             _cur_canvas->y = cur_ny;
-            compositor_mark_dirty(cur_nx, cur_ny,
-                                  _cur_canvas->w, _cur_canvas->h);
         }
     }
 
-    if (_dirty_count == 0)
+    if (_dirty_count == 0 && !(cur_moved && !_cur_drawn_once))
     {
         return;
     }
@@ -483,8 +502,11 @@ static void _compositor_present(void)
 
     uint64_t flags = cpu_save_cli();
     count = _dirty_count;
-    memcpy(snapshot, _dirty_rects, count * sizeof(comp_rect_t));
-    _dirty_count = 0;
+    if (count > 0)
+    {
+        memcpy(snapshot, _dirty_rects, count * sizeof(comp_rect_t));
+        _dirty_count = 0;
+    }
     cpu_restore_flags(flags);
 
     _comp_runs++;
@@ -518,6 +540,58 @@ static void _compositor_present(void)
                     dst_p1[cpx + col] = ccolor;
                 }
             }
+        }
+    }
+
+    /* cursor overlay: stamp 4x4 cursor directly into hw_fb (both pages)
+       so cursor motion never blocks direct_blit or forces window recompositing */
+    if (_cur_canvas && _cur_canvas->visible)
+    {
+        bool draw_cursor = cur_moved || !_cur_drawn_once;
+        if (!draw_cursor)
+        {
+            uint16_t cx1 = _cur_canvas->x;
+            uint16_t cy1 = _cur_canvas->y;
+            uint16_t cx2 = (uint16_t)(cx1 + _cur_canvas->w);
+            uint16_t cy2 = (uint16_t)(cy1 + _cur_canvas->h);
+            for (uint32_t i = 0; i < count; i++)
+            {
+                uint16_t sx1 = snapshot[i].x;
+                uint16_t sy1 = snapshot[i].y;
+                uint16_t sx2 = (uint16_t)(sx1 + snapshot[i].w);
+                uint16_t sy2 = (uint16_t)(sy1 + snapshot[i].h);
+                if (cx1 < sx2 && cx2 > sx1 && cy1 < sy2 && cy2 > sy1)
+                {
+                    draw_cursor = true;
+                    break;
+                }
+            }
+        }
+        if (draw_cursor)
+        {
+            uint16_t cx = _cur_canvas->x;
+            uint16_t cy = _cur_canvas->y;
+            for (uint16_t row = 0; row < _cur_canvas->h && (cy + row) < _hw_height; row++)
+            {
+                uint32_t *src_row = &_cur_canvas->buf[row * _cur_canvas->stride];
+                uint32_t *dst = (uint32_t *)(_hw_fb + (cy + row) * _hw_pitch);
+                uint32_t *dst_p1 = _hw_fb_p1
+                    ? (uint32_t *)(_hw_fb_p1 + (cy + row) * _hw_pitch)
+                    : (0);
+                for (uint16_t col = 0; col < _cur_canvas->w && (cx + col) < _hw_width; col++)
+                {
+                    uint32_t px = src_row[col];
+                    if (!_cur_canvas->transparent || px != CANVAS_TRANSPARENT)
+                    {
+                        dst[cx + col] = px;
+                        if (dst_p1)
+                        {
+                            dst_p1[cx + col] = px;
+                        }
+                    }
+                }
+            }
+            _cur_drawn_once = true;
         }
     }
 
@@ -813,16 +887,13 @@ void compositor_create_system_canvases(void)
     }
     dbg_serial("\r\n");
 
-    /* cursor: 4x4 overlay, z=100 */
+    /* cursor: 4x4 post-composite overlay (not added to layer list) */
     _cur_canvas = canvas_create(0, 0, 4, 4, 100);
+    _cur_drawn_once = false;
 
     if (_con_canvas)
     {
         compositor_add(_con_canvas);
-    }
-    if (_cur_canvas)
-    {
-        compositor_add(_cur_canvas);
     }
 }
 

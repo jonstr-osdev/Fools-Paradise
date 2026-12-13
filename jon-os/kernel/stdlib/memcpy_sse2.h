@@ -11,4 +11,7 @@
    head/tail bytes are handled with scalar stores. */
 void memcpy_sse2(void *dst, const void *src, size_t n);
 
+/* Same streaming-store copy without trailing _mm_sfence(); caller must fence. */
+void memcpy_sse2_nofence(void *dst, const void *src, size_t n);
+
 #endif /* MEMCPY_SSE2_H */

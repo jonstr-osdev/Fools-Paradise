@@ -141,6 +141,8 @@ typedef struct {
 /* ---- public API ---- */
 void         usb_init(void);
 bool         usb_enumerate_port(u8 port);
+void         usb_disconnect_port(u8 port);
+void         usb_hotplug_entry(void);
 usb_device_t *usb_get_device(u8 slot_id);
 bool         usb_control_transfer(u8 slot_id, usb_setup_packet_t *setup,
                                   void *data, u16 len);

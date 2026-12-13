@@ -33,6 +33,7 @@
 #include "dbg.h"
 #include "dbg/debugger.h"
 #include "mm/pmm.h"
+#include "arch/pit.h"
 
 /* palette-index colors for document lines (VGA compatible) */
 #define COLOR_PROMPT  0x03   /* cyan    */
@@ -199,6 +200,11 @@ typedef struct paradise_state {
     bool          output_panel_open;
     bool          output_dirty;
     bool          run_chip_running;
+    bool          render_dirty;
+    bool          scroll_ensure_dirty;
+    bool          assets_dirty;
+    bool          output_timer_pending;
+    unsigned long last_output_render_ms;
     char          run_chip_cmd[256];
     char          output_buf[PARA_OUTPUT_CAP];
     u32           output_len;
@@ -11696,6 +11702,48 @@ static void _f4_spawn(doc_buffer_t *buf)
 /*  Entry point -- v2 windowed editor (W-019)                           */
 /* ==================================================================== */
 
+static void _output_wake_cb(void *ctx)
+{
+    task_t *t = task_find((u32)(uintptr_t)ctx);
+    if (t)
+    {
+        task_wake(t);
+    }
+}
+
+static void _editor_flush_render(paradise_state_t *state,
+                                 doc_buffer_t *buf, canvas_t *cvs)
+{
+    if (!state || !state->render_dirty)
+    {
+        return;
+    }
+
+    state->render_dirty = false;
+    if (state->assets_dirty)
+    {
+        state->assets_dirty = false;
+        _doc_refresh_assets_buf(buf, state->asset_region_raw_open);
+    }
+
+    u32 vis_rows = _calc_vis_rows(state, cvs);
+    if (state->scroll_ensure_dirty)
+    {
+        state->scroll_ensure_dirty = false;
+        doc_scroll_ensure_visible(buf, vis_rows);
+    }
+
+    _editor_render(buf, cvs);
+    if (state->debug_stopped_line > 0)
+    {
+        _debug_panel_render(cvs, state->debug_session);
+    }
+    if (state->ac_active)
+    {
+        _ac_render_popup(state, buf, cvs);
+    }
+}
+
 void paradise_entry(void)
 {
     dbg_serial("PARADISE:ALIVE\r\n");
@@ -11795,8 +11843,8 @@ void paradise_entry(void)
                     _dbg_clear_ui_state(state);
 
                     vis_rows = _calc_vis_rows(state, cvs);
-                    doc_scroll_ensure_visible(buf, vis_rows);
-                    _editor_render(buf, cvs);
+                    state->scroll_ensure_dirty = true;
+                    state->render_dirty = true;
                 }
                 else
                 {
@@ -11821,23 +11869,42 @@ void paradise_entry(void)
                         _doc_unfold_at(state, buf, ds->stopped_line - 1);
                         buf->cursor_row = ds->stopped_line - 1;
                         buf->cursor_col = 0;
-                        doc_scroll_ensure_visible(buf, vis_rows);
+                        state->scroll_ensure_dirty = true;
                     }
 
-                    _editor_render(buf, cvs);
-                    _debug_panel_render(cvs, ds);
+                    state->render_dirty = true;
                 }
             }
 
             if (state->output_dirty)
             {
-                state->output_dirty = false;
-                vis_rows = _calc_vis_rows(state, cvs);
-                _editor_render(buf, cvs);
-                if (state->debug_stopped_line > 0)
+                unsigned long now_ms = pit_get_uptime_ms();
+                if (!state->run_chip_running
+                    || (now_ms - state->last_output_render_ms) >= 30)
                 {
-                    _debug_panel_render(cvs, state->debug_session);
+                    state->output_dirty = false;
+                    state->output_timer_pending = false;
+                    state->last_output_render_ms = now_ms;
+                    vis_rows = _calc_vis_rows(state, cvs);
+                    state->render_dirty = true;
                 }
+                else if (!state->output_timer_pending)
+                {
+                    unsigned long rem = 30 - (now_ms - state->last_output_render_ms);
+                    if (rem == 0)
+                    {
+                        rem = 1;
+                    }
+                    state->output_timer_pending = true;
+                    timer_add(_output_wake_cb, (void *)(uintptr_t)self->id,
+                              (uint32_t)rem, 1);
+                }
+            }
+
+            if (state->render_dirty)
+            {
+                _editor_flush_render(state, buf, cvs);
+                vis_rows = _calc_vis_rows(state, cvs);
             }
 
             task_sleep();
@@ -11884,10 +11951,13 @@ void paradise_entry(void)
                     state->output_panel_open = false;
                     goto after_key;
                 }
-                if (buf->modified
-                    && !win_confirm("Unsaved Changes", "Discard unsaved changes?"))
+                if (buf->modified)
                 {
-                    goto after_key;
+                    _editor_flush_render(state, buf, cvs);
+                    if (!win_confirm("Unsaved Changes", "Discard unsaved changes?"))
+                    {
+                        goto after_key;
+                    }
                 }
                 break;
             }
@@ -11914,6 +11984,7 @@ void paradise_entry(void)
                 if (sc == SC_ENTER || sc == SC_TAB)
                 {
                     _ac_insert(state);
+                    state->assets_dirty = true;
                     goto after_key;
                 }
                 /* any other key closes popup and falls through */
@@ -11934,10 +12005,12 @@ void paradise_entry(void)
                 }
                 else if (sc == SC_ENTER)  /* Ctrl+Enter: hot-patch current function */
                 {
+                    _editor_flush_render(state, buf, cvs);
                     _hotpatch_current_item(state, buf);
                 }
                 else if (sc == SC_N)  /* Ctrl+N / Ctrl+Shift+N */
                 {
+                    _editor_flush_render(state, buf, cvs);
                     if (ev.key.modifiers & MOD_SHIFT)
                     {
                         _menu_action_new_from_template(state);
@@ -11946,6 +12019,7 @@ void paradise_entry(void)
                     {
                         _menu_action_new(state);
                     }
+                    state->assets_dirty = true;
                     goto after_key;
                 }
                 else if (sc == 0x1E)  /* Ctrl+A: select all */
@@ -11963,6 +12037,7 @@ void paradise_entry(void)
                 {
                     if (ev.key.modifiers & MOD_SHIFT)
                     {
+                        _editor_flush_render(state, buf, cvs);
                         _save_as_dialog(state);
                     }
                     else if (buf->filename[0])
@@ -11972,16 +12047,21 @@ void paradise_entry(void)
                     }
                     else
                     {
+                        _editor_flush_render(state, buf, cvs);
                         _save_as_dialog(state);
                     }
                 }
                 else if (sc == 0x18)  /* Ctrl+O */
                 {
+                    _editor_flush_render(state, buf, cvs);
                     _open_dialog(state);
+                    state->assets_dirty = true;
                 }
                 else if (sc == 0x13)  /* Ctrl+R: insert/edit living asset */
                 {
+                    _editor_flush_render(state, buf, cvs);
                     _ctrl_r_modal(state, buf);
+                    state->assets_dirty = true;
                 }
                 else if (sc == 0x2E)  /* Ctrl+C */
                 {
@@ -11990,13 +12070,16 @@ void paradise_entry(void)
                 else if (sc == 0x2D)  /* Ctrl+X */
                 {
                     _edit_cut(state, buf);
+                    state->assets_dirty = true;
                 }
                 else if (sc == 0x2F)  /* Ctrl+V */
                 {
                     _edit_paste(state, buf);
+                    state->assets_dirty = true;
                 }
                 else if (sc == 0x20)  /* Ctrl+D: delete current line */
                 {
+                    state->assets_dirty = true;
                     doc_sel_clear(buf);
                     if (_line_is_asset(buf, buf->cursor_row))
                     {
@@ -12125,6 +12208,7 @@ void paradise_entry(void)
                 }
                 else if (sc == 0x22)  /* Ctrl+G */
                 {
+                    _editor_flush_render(state, buf, cvs);
                     _goto_line_dialog(state, buf);
                 }
                 else if (sc == 0x23)  /* H: Ctrl+H = Symbol Info, Ctrl+Shift+H = Replace */
@@ -12136,6 +12220,7 @@ void paradise_entry(void)
                     }
                     else
                     {
+                        _editor_flush_render(state, buf, cvs);
                         _symbol_info(state, buf);
                     }
                 }
@@ -12146,6 +12231,7 @@ void paradise_entry(void)
                     {
                         _undo_apply_inverse(buf, ue);
                         _update_title(state, buf);
+                        state->assets_dirty = true;
                     }
                 }
                 else if (sc == 0x15)  /* Ctrl+Y */
@@ -12155,6 +12241,7 @@ void paradise_entry(void)
                     {
                         _redo_apply(buf, ue);
                         _update_title(state, buf);
+                        state->assets_dirty = true;
                     }
                 }
                 else if (sc == SC_TAB)  /* Ctrl+Tab -- toggle debug panel focus */
@@ -12166,8 +12253,6 @@ void paradise_entry(void)
                         {
                             _dbg_search_close(state);
                         }
-                        _editor_render(buf, cvs);
-                        _debug_panel_render(cvs, state->debug_session);
                     }
                 }
                 else if (sc == 0x39)  /* Ctrl+Space -- autocomplete */
@@ -12201,6 +12286,7 @@ void paradise_entry(void)
                 else
                 {
                     _find_bar_key(state, buf, sc, mods, ch);
+                    state->assets_dirty = true;
                 }
                 goto after_key;
             }
@@ -12419,6 +12505,7 @@ void paradise_entry(void)
                 case SC_BACKSPACE:
                     if (!(state->debug_stopped_line > 0 && state->debug_panel_focus))
                     {
+                        state->assets_dirty = true;
                         u8 was_modified = buf->modified;
                         if (buf->sel_active)
                         {
@@ -12500,6 +12587,7 @@ void paradise_entry(void)
                 case SC_DELETE:
                     if (!(state->debug_stopped_line > 0 && state->debug_panel_focus))
                     {
+                        state->assets_dirty = true;
                         u8 was_modified = buf->modified;
                         if (buf->sel_active)
                         {
@@ -12593,6 +12681,7 @@ void paradise_entry(void)
                     }
                     else
                     {
+                        state->assets_dirty = true;
                         u8 was_modified = buf->modified;
                         if (!buf->sel_active && _line_is_protected_asset(buf, buf->cursor_row))
                         {
@@ -12628,6 +12717,7 @@ void paradise_entry(void)
                 case SC_TAB:
                     if (!(state->debug_stopped_line > 0 && state->debug_panel_focus))
                     {
+                        state->assets_dirty = true;
                         u8 was_modified = buf->modified;
                         doc_sel_clear(buf);
                         if (_line_is_protected_asset(buf, buf->cursor_row))
@@ -12655,9 +12745,18 @@ void paradise_entry(void)
                         }
                     }
                     break;
-                case SC_F1:  _help_paradise(state);              break;
-                case SC_F4:  _dbg_action_run_no_debug(state);    break;
-                case SC_F5:  _dbg_action_start_continue(state);  break;
+                case SC_F1:
+                    _editor_flush_render(state, buf, cvs);
+                    _help_paradise(state);
+                    break;
+                case SC_F4:
+                    _editor_flush_render(state, buf, cvs);
+                    _dbg_action_run_no_debug(state);
+                    break;
+                case SC_F5:
+                    _editor_flush_render(state, buf, cvs);
+                    _dbg_action_start_continue(state);
+                    break;
                 case SC_F6:  _dbg_action_stop(state);            break;
                 case SC_F7:  _dbg_action_step_into(state);       break;
                 case SC_F8:  _dbg_action_step_over(state);       break;
@@ -12670,6 +12769,7 @@ void paradise_entry(void)
                     if (!(state->debug_stopped_line > 0 && state->debug_panel_focus)
                         && ch >= 0x20 && ch <= 0x7E)
                     {
+                        state->assets_dirty = true;
                         u8 was_modified = buf->modified;
                         if (!buf->sel_active && _line_is_protected_asset(buf, buf->cursor_row))
                         {
@@ -12706,30 +12806,16 @@ void paradise_entry(void)
             }
 
 after_key:
-            _doc_refresh_assets_buf(buf, state->asset_region_raw_open);
-            vis_rows = _calc_vis_rows(state, cvs);
-            doc_scroll_ensure_visible(buf, vis_rows);
-            _editor_render(buf, cvs);
-            if (state->debug_stopped_line > 0)
-            {
-                _debug_panel_render(cvs, state->debug_session);
-            }
-            if (state->ac_active)
-            {
-                _ac_render_popup(state, buf, cvs);
-            }
+            state->scroll_ensure_dirty = true;
+            state->render_dirty = true;
         }
         else if (ev.type == EV_MSG)
         {
             if (ev.msg.code == MSG_WM_WINDOW_RESIZED)
             {
                 vis_rows = _calc_vis_rows(state, cvs);
-                doc_scroll_ensure_visible(buf, vis_rows);
-                _editor_render(buf, cvs);
-                if (state->debug_stopped_line > 0)
-                {
-                    _debug_panel_render(cvs, state->debug_session);
-                }
+                state->scroll_ensure_dirty = true;
+                state->render_dirty = true;
             }
             else if (ev.msg.code == MSG_WM_WINDOW_DESTROYED)
             {
@@ -12747,8 +12833,8 @@ after_key:
                 }
                 _dbg_clear_ui_state(state);
                 vis_rows = _calc_vis_rows(state, cvs);
-                doc_scroll_ensure_visible(buf, vis_rows);
-                _editor_render(buf, cvs);
+                state->scroll_ensure_dirty = true;
+                state->render_dirty = true;
             }
         }
         else if (ev.type == EV_MOUSE_SCROLL)
@@ -12756,11 +12842,7 @@ after_key:
             i32 delta = (i32)ev.mouse_scroll.delta * 3;
             if (_drawer_handle_scroll(state, buf, cvs, ev.mouse_scroll.delta))
             {
-                _editor_render(buf, cvs);
-                if (state->debug_stopped_line > 0)
-                {
-                    _debug_panel_render(cvs, state->debug_session);
-                }
+                state->render_dirty = true;
                 continue;
             }
             if (state->debug_stopped_line > 0 && state->debug_panel_focus)
@@ -12791,11 +12873,7 @@ after_key:
                     buf->scroll_top = max_scroll;
                 }
             }
-            _editor_render(buf, cvs);
-            if (state->debug_stopped_line > 0)
-            {
-                _debug_panel_render(cvs, state->debug_session);
-            }
+            state->render_dirty = true;
         }
         else if (ev.type == EV_MOUSE_BUTTON)
         {
@@ -12849,8 +12927,7 @@ after_key:
                                 }
                             }
                         }
-                        _editor_render(buf, cvs);
-                        _debug_panel_render(cvs, state->debug_session);
+                        state->render_dirty = true;
                         continue;
                     }
 
@@ -12863,13 +12940,10 @@ after_key:
                         u32 mgr = (u32)client_y / FONT_CELL_H;
                         u32 mgc = (u32)client_x / FONT_CELL_W;
 
+                        _editor_flush_render(state, buf, cvs);
                         if (menubar_click(&state->menu_bar, mgc, mgr))
                         {
-                            _editor_render(buf, cvs);
-                            if (state->debug_stopped_line > 0)
-                            {
-                                _debug_panel_render(cvs, state->debug_session);
-                            }
+                            state->render_dirty = true;
                             continue;
                         }
                     }
@@ -12890,11 +12964,8 @@ after_key:
                             _drawer_handle_mouse(state, buf, cvs, click_row, click_grid,
                                                  subrow, client_x, client_y,
                                                  btn, ev.mouse_button.modifiers);
-                            _editor_render(buf, cvs);
-                            if (state->debug_stopped_line > 0)
-                            {
-                                _debug_panel_render(cvs, state->debug_session);
-                            }
+                            state->assets_dirty = true;
+                            state->render_dirty = true;
                             continue;
                         }
 
@@ -12912,11 +12983,7 @@ after_key:
                                 dbg_disable_toggle(state->debug_session, bp_line);
                             }
                             /* gutter clicks don't move cursor -- just re-render */
-                            _editor_render(buf, cvs);
-                            if (state->debug_stopped_line > 0)
-                            {
-                                _debug_panel_render(cvs, state->debug_session);
-                            }
+                            state->render_dirty = true;
                         }
                         else if (btn == 0)
                         {
@@ -12928,11 +12995,7 @@ after_key:
                                 && text_col >= cln->len && text_col < cln->len + 5)
                             {
                                 cln->drawer_collapsed = cln->drawer_collapsed ? 0 : 1;
-                                _editor_render(buf, cvs);
-                                if (state->debug_stopped_line > 0)
-                                {
-                                    _debug_panel_render(cvs, state->debug_session);
-                                }
+                                state->render_dirty = true;
                                 continue;
                             }
 
@@ -12941,12 +13004,8 @@ after_key:
                                 && text_col >= cln->len)
                             {
                                 state->asset_region_raw_open = !state->asset_region_raw_open;
-                                _doc_refresh_assets_buf(buf, state->asset_region_raw_open);
-                                _editor_render(buf, cvs);
-                                if (state->debug_stopped_line > 0)
-                                {
-                                    _debug_panel_render(cvs, state->debug_session);
-                                }
+                                state->assets_dirty = true;
+                                state->render_dirty = true;
                                 continue;
                             }
 
@@ -12960,6 +13019,7 @@ after_key:
                                     if (text_col >= chips[ci].start_col
                                         && text_col < chips[ci].end_col)
                                     {
+                                        _editor_flush_render(state, buf, cvs);
                                         _chip_execute(state, buf, cln, &chips[ci], vis_rows);
                                         ran_chip = true;
                                         break;
@@ -12968,12 +13028,9 @@ after_key:
                                 if (ran_chip)
                                 {
                                     vis_rows = _calc_vis_rows(state, cvs);
-                                    doc_scroll_ensure_visible(buf, vis_rows);
-                                    _editor_render(buf, cvs);
-                                    if (state->debug_stopped_line > 0)
-                                    {
-                                        _debug_panel_render(cvs, state->debug_session);
-                                    }
+                                    state->assets_dirty = true;
+                                    state->scroll_ensure_dirty = true;
+                                    state->render_dirty = true;
                                     continue;
                                 }
                             }
@@ -12992,12 +13049,8 @@ after_key:
                             state->mouse_dragging = 1;
 
                             vis_rows = _calc_vis_rows(state, cvs);
-                            doc_scroll_ensure_visible(buf, vis_rows);
-                            _editor_render(buf, cvs);
-                            if (state->debug_stopped_line > 0)
-                            {
-                                _debug_panel_render(cvs, state->debug_session);
-                            }
+                            state->scroll_ensure_dirty = true;
+                            state->render_dirty = true;
                         }
                     }
                 }
@@ -13078,20 +13131,12 @@ after_key:
                     }
                     state->menu_bar.hover_entry = entry;
                 }
-                _editor_render(buf, cvs);
-                if (state->debug_stopped_line > 0)
-                {
-                    _debug_panel_render(cvs, state->debug_session);
-                }
+                state->render_dirty = true;
             }
             else if (state->drawer_drag_active)
             {
                 _drawer_handle_drag(state, buf, cvs, client_x, client_y);
-                _editor_render(buf, cvs);
-                if (state->debug_stopped_line > 0)
-                {
-                    _debug_panel_render(cvs, state->debug_session);
-                }
+                state->render_dirty = true;
             }
             else if (state->mouse_dragging)
             {
@@ -13119,11 +13164,7 @@ after_key:
                         buf->cursor_col = ln->len;
                     }
 
-                    _editor_render(buf, cvs);
-                    if (state->debug_stopped_line > 0)
-                    {
-                        _debug_panel_render(cvs, state->debug_session);
-                    }
+                    state->render_dirty = true;
                 }
             }
         }

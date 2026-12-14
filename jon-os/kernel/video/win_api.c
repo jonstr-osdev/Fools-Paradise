@@ -102,9 +102,17 @@ window_t *win_create(uint16_t w, uint16_t h)
     if (_win_wait_reply(self, MSG_WM_WINDOW_CREATED, 0, false, &reply) == 0)
     {
         window_t *win = (window_t *)(uint64_t)reply.arg1;
-        if (win && self->id != 1 && self->window == (0))
+        if (win && self->id != 1 && (self->window == (0) || self->window == win))
         {
             self->window = win;
+            if (!self->sink[TASK_CHAN_OUT].emit)
+            {
+                self->sink[TASK_CHAN_OUT].emit = win_sink_emit;
+            }
+            if (!self->sink[TASK_CHAN_ERR].emit)
+            {
+                self->sink[TASK_CHAN_ERR].emit = win_sink_emit;
+            }
         }
         return win;
     }

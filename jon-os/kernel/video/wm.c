@@ -9,6 +9,7 @@
 *//*************************************************************************************/
 
 #include "video/wm.h"
+#include "video/win_api.h"
 #include "video/canvas.h"
 #include "video/compositor.h"
 #include "video/console.h"
@@ -917,6 +918,14 @@ void wm_destroy(window_t *win)
         if (owner && owner->window == win)
         {
             owner->window = (0);
+            if (owner->sink[TASK_CHAN_OUT].emit == win_sink_emit)
+            {
+                owner->sink[TASK_CHAN_OUT].emit = (0);
+            }
+            if (owner->sink[TASK_CHAN_ERR].emit == win_sink_emit)
+            {
+                owner->sink[TASK_CHAN_ERR].emit = (0);
+            }
         }
     }
 

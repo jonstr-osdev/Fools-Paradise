@@ -212,11 +212,6 @@ typedef struct paradise_state {
 } paradise_state_t;
 
 typedef struct {
-    u32 out_col;
-    u32 out_row;
-} child_state_t;
-
-typedef struct {
     bool ok;
     bool cancel;
 } goto_line_ctx_t;
@@ -11163,87 +11158,6 @@ static void _debug_panel_render(canvas_t *cvs, debug_session_t *ds)
 /*  F5 child execution (W-021..W-026)                                   */
 /* ==================================================================== */
 
-static void _child_scroll_up(canvas_t *cvs)
-{
-    u32 row_px = FONT_CELL_H;
-    u32 stride = cvs->w;
-    u32 total  = stride * cvs->h;
-    u32 shift  = stride * row_px;
-
-    if (shift >= total)
-    {
-        canvas_clear(cvs, COL_BLACK);
-        return;
-    }
-
-    /* shift pixel rows up */
-    memmove(cvs->buf, cvs->buf + shift, (total - shift) * sizeof(uint32_t));
-    /* clear last row */
-    memset(cvs->buf + (total - shift), 0, shift * sizeof(uint32_t));
-}
-
-static void _child_put_char(char c)
-{
-    child_state_t *cs = (child_state_t *)task_current()->proc_data;
-    canvas_t *cvs = win_canvas(win_current());
-    if (!cvs || !cs)
-    {
-        return;
-    }
-
-    u32 cols = cvs->w / FONT_CELL_W;
-    u32 rows = cvs->h / FONT_CELL_H;
-
-    if (c == '\n')
-    {
-        cs->out_col = 0;
-        cs->out_row++;
-    }
-    else if (c == '\r')
-    {
-        cs->out_col = 0;
-    }
-    else if (c == '\t')
-    {
-        cs->out_col = (cs->out_col + 4) & ~3u;
-    }
-    else
-    {
-        if (cs->out_col >= cols)
-        {
-            cs->out_col = 0;
-            cs->out_row++;
-        }
-
-        while (cs->out_row >= rows)
-        {
-            _child_scroll_up(cvs);
-            cs->out_row--;
-        }
-
-        task_t *t = task_current();
-        u8 fg_idx = t ? t->sink[t->active_chan].fg : COLOR_INPUT;
-        color_t fg = COL_WHITE;
-        switch (fg_idx)
-        {
-            case 0x04: fg = COL_RED;         break;   /* errors */
-            case 0x0A: fg = COL_LIGHT_GREEN; break;   /* output green */
-            default:   fg = COL_WHITE;       break;
-        }
-        canvas_glyph(cvs, cs->out_col, cs->out_row, (u8)c, fg, COL_BLACK);
-        cs->out_col++;
-    }
-
-    /* scroll if needed */
-    while (cs->out_row >= rows)
-    {
-        _child_scroll_up(cvs);
-        cs->out_row--;
-    }
-
-    canvas_present(cvs);
-}
-
 static void _pre_exec_plant_bps(compiler_ctx_t *cc, void *userdata)
 {
     debug_session_t *ds = (debug_session_t *)userdata;
@@ -11353,16 +11267,6 @@ static void _child_entry(void)
     task_t *self = task_current();
     dbg_serial("CHILD:SELF-OK\r\n");
 
-    /* allocate per-child state and wire proc_data */
-    child_state_t *cs = (child_state_t *)malloc(sizeof(child_state_t));
-    if (cs)
-    {
-        cs->out_col = 0;
-        cs->out_row = 0;
-    }
-    self->proc_data = cs;
-    dbg_serial("CHILD:CS-OK\r\n");
-
     /* request a window from the WM via win_api */
     u16 scr_w = wm_get_width();
     u16 scr_h = wm_get_height();
@@ -11390,15 +11294,15 @@ static void _child_entry(void)
         wm_set_always_on_top(win, 1);
     }
 
-    /* wire output */
-    self->sink[TASK_CHAN_OUT].emit = _child_put_char;
-    self->sink[TASK_CHAN_ERR].emit = _child_put_char;
+    /* wire output through shared window text sink (window_t.text) */
+    self->sink[TASK_CHAN_OUT].emit = win_sink_emit;
+    self->sink[TASK_CHAN_ERR].emit = win_sink_emit;
 
-    if (child_cvs)
+    if (win)
     {
-        canvas_clear(child_cvs, COL_BLACK);
-        canvas_present(child_cvs);
+        win_clear(win);
     }
+    (void)child_cvs;
     dbg_serial("CHILD:CVS-OK\r\n");
 
     /* read snapshot from parent's proc_data */

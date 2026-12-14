@@ -41,5 +41,6 @@ void      win_puts(window_t *win, const char *s);
 void      win_clear(window_t *win);
 void      win_set_text_fg(window_t *win, uint32_t fg);
 void      win_set_text_bg(window_t *win, uint32_t bg);
+void      win_sink_emit(char c);
 
 #endif /* WIN_API_H */

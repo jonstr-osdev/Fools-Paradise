@@ -12,6 +12,7 @@
 #include "video/canvas.h"
 #include "video/font_scale.h"
 #include "video/color.h"
+#include "task/task.h"
 #include "lang/lang.h"
 #include "stdlib/string.h"
 #include "stdlib/printf_core.h"
@@ -46,6 +47,11 @@ static void _win_emit_char(window_t *win, canvas_t *cvs, char c)
     u32 bg   = ts->bg;
     u32 cols = cvs->w / FONT_CELL_W;
     u32 rows = cvs->h / FONT_CELL_H;
+
+    if (cols == 0 || rows == 0)
+    {
+        return;
+    }
 
     if (c == '\n')
     {
@@ -176,4 +182,31 @@ void win_set_text_bg(window_t *win, uint32_t bg)
         return;
     }
     win->text.bg = bg;
+}
+
+void win_sink_emit(char c)
+{
+    task_t *t = task_current();
+    window_t *win = win_current();
+    if (!win || !win->canvas)
+    {
+        return;
+    }
+
+    u32 saved_fg = win->text.fg;
+    if (t)
+    {
+        u8 fg_idx = t->sink[t->active_chan].fg;
+        if (fg_idx == 0x04)
+        {
+            win->text.fg = COL_RED;
+        }
+        else if (fg_idx == 0x0A)
+        {
+            win->text.fg = COL_LIGHT_GREEN;
+        }
+    }
+    _win_emit_char(win, win->canvas, c);
+    win->text.fg = saved_fg;
+    canvas_present(win->canvas);
 }

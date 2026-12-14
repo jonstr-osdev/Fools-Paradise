@@ -40,25 +40,29 @@ Clear-Disk -Number $DiskNumber -RemoveData -RemoveOEM -Confirm:$true
 
 $src = [System.IO.File]::OpenRead($ImagePath)
 $dst = [System.IO.File]::Open("\\.\PhysicalDrive$DiskNumber", [System.IO.FileMode]::Open, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
+$shaSrc = [System.Security.Cryptography.SHA256]::Create()
 try {
     $buf = New-Object byte[] (1024 * 1024)
     $total = 0
     while (($n = $src.Read($buf, 0, $buf.Length)) -gt 0) {
+        $shaSrc.TransformBlock($buf, 0, $n, $null, 0) | Out-Null
         $pad = ($n + 511) -band (-bnot 511)
         if ($pad -gt $n) { [Array]::Clear($buf, $n, $pad - $n) }
         $dst.Write($buf, 0, $pad)
         $total += $n
     }
+    $shaSrc.TransformFinalBlock([byte[]]@(), 0, 0) | Out-Null
+    $imgHash = ([BitConverter]::ToString($shaSrc.Hash)).Replace("-", "")
     $dst.Flush()
     Write-Host "Wrote $total bytes to \\.\PhysicalDrive$DiskNumber" -ForegroundColor Green
 } finally {
+    $shaSrc.Dispose()
     if ($dst) { $dst.Dispose() }
     $src.Dispose()
 }
 
 # Verify SHA-256 read-back against the written image length
 $imgLen  = (Get-Item $ImagePath).Length
-$imgHash = (Get-FileHash -Path $ImagePath -Algorithm SHA256).Hash
 $sha     = [System.Security.Cryptography.SHA256]::Create()
 $fs      = [System.IO.File]::Open("\\.\PhysicalDrive$DiskNumber", [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
 try {

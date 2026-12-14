@@ -153,6 +153,51 @@ void font_blit_glyph_scaled(uint32_t *dst, uint32_t dst_w, uint32_t dst_h,
     out_w = font_effective_glyph_w();
     out_h = font_effective_glyph_h();
 
+    if (font_scale_num() == 2 && font_scale_den() == 1)
+    {
+        for (uint32_t row = 0; row < FONT_GLYPH_HEIGHT; row++)
+        {
+            uint32_t y0 = py + row * 2;
+            uint8_t row_bits;
+
+            if (y0 >= dst_h)
+            {
+                break;
+            }
+
+            row_bits = bits[row];
+            uint32_t *dst0 = &dst[y0 * dst_stride_px];
+            uint32_t *dst1 = (y0 + 1 < dst_h) ? &dst[(y0 + 1) * dst_stride_px] : (0);
+
+            for (uint32_t col = 0; col < FONT_GLYPH_WIDTH; col++)
+            {
+                uint32_t x0 = px + col * 2;
+                uint32_t color;
+
+                if (x0 >= dst_w)
+                {
+                    break;
+                }
+
+                color = (row_bits & (0x80 >> col)) ? fg : bg;
+                dst0[x0] = color;
+                if (dst1)
+                {
+                    dst1[x0] = color;
+                }
+                if (x0 + 1 < dst_w)
+                {
+                    dst0[x0 + 1] = color;
+                    if (dst1)
+                    {
+                        dst1[x0 + 1] = color;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     for (uint32_t dy = 0; dy < out_h; dy++)
     {
         uint32_t y = py + dy;

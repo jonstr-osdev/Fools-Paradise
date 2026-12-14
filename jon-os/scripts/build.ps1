@@ -12,6 +12,7 @@
         .\build.ps1 debug       - build + launch QEMU frozen, waiting for GDB on :1234
         .\build.ps1 all         - clean + build + run  (default if no arg)
         .\build.ps1 rebuild     - clean + build (fresh filesystem)
+        .\build.ps1 t470        - build T470 image (build\disk-t470.img, Tamzen 7x13 @ 2x) + default 1x
         .\build.ps1 update-disk - repack FPFS from rootfs\ using existing build artifacts
         .\build.ps1 test        - rebuild + run test suite headless, exit code = pass/fail
         .\build.ps1 fs-export <folder> - copy files from disk.img to a host folder
@@ -31,7 +32,7 @@
 
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("clean", "build", "update", "run", "run-log", "debug", "all", "rebuild", "update-disk", "test", "fs-export", "fs-import", "run-whpx", "run-whpx-log", "run-kvm", "run-kvm-log", "vdi", "vmdk", "grub-iso", "run-grub", "run-grub-log", "run-grub-whpx", "run-grub-whpx-log")]
+    [ValidateSet("clean", "build", "update", "run", "run-log", "debug", "all", "rebuild", "t470", "update-disk", "test", "fs-export", "fs-import", "run-whpx", "run-whpx-log", "run-kvm", "run-kvm-log", "vdi", "vmdk", "grub-iso", "run-grub", "run-grub-log", "run-grub-whpx", "run-grub-whpx-log")]
     [string]$Action = "all",
     [Parameter(Position = 1)]
     [string]$Path,
@@ -104,7 +105,7 @@ function ConvertTo-FontScaleRatio {
 
 $FontFamilyName = if ($env:JONOS_FONT_FAMILY) { $env:JONOS_FONT_FAMILY } else { "tamzen" }
 $FontSizeName = if ($env:JONOS_FONT_SIZE) { $env:JONOS_FONT_SIZE } else { if ($FontFamilyName -eq "vga") { "8x16" } else { "7x13" } }
-$FontScaleText = if ($env:JONOS_FONT_SCALE) { $env:JONOS_FONT_SCALE } else { "1" }
+$FontScaleText = if ($env:JONOS_FONT_SCALE) { $env:JONOS_FONT_SCALE } else { if ($Action -eq "t470") { "2" } else { "1" } }
 $FontScale = ConvertTo-FontScaleRatio $FontScaleText
 $FontScaleNum = $FontScale.Num
 $FontScaleDen = $FontScale.Den
@@ -136,20 +137,30 @@ if ($FontFamilyName -eq "vga" -and $FontSizeName -ne "8x16")
     throw "Unsupported VGA size '$FontSizeName'. The checked-in VGA asset is 8x16."
 }
 
-$FontConfigText = @"
+function Write-FontConfig {
+    param(
+        [string]$FamilyValue,
+        [string]$SizeValue,
+        [int]$ScaleNum,
+        [int]$ScaleDen
+    )
+
+    $text = @"
 #ifndef FONT_CONFIG_H
 #define FONT_CONFIG_H
 
-#define JONOS_FONT_FAMILY $FontFamilyValue
-#define JONOS_FONT_SIZE   $FontSizeValue
+#define JONOS_FONT_FAMILY $FamilyValue
+#define JONOS_FONT_SIZE   $SizeValue
 
-#define JONOS_FONT_SCALE_NUM $FontScaleNum
-#define JONOS_FONT_SCALE_DEN $FontScaleDen
+#define JONOS_FONT_SCALE_NUM $ScaleNum
+#define JONOS_FONT_SCALE_DEN $ScaleDen
 
 #endif /* FONT_CONFIG_H */
 "@
+    [System.IO.File]::WriteAllText($FontConfigPath, $text)
+}
 
-[System.IO.File]::WriteAllText($FontConfigPath, $FontConfigText)
+Write-FontConfig -FamilyValue $FontFamilyValue -SizeValue $FontSizeValue -ScaleNum $FontScaleNum -ScaleDen $FontScaleDen
 
 # --- toolchain paths ------------------------------------------------------------
 function Resolve-Tool {
@@ -2166,6 +2177,36 @@ function Do-FreshBuild {
     Do-Build -AllowFilesystemChanges
 }
 
+function Build-T470 {
+    param([switch]$Force)
+
+    Write-Host "`n[T470] Building ThinkPad T470 image ($FontFamilyName $FontSizeName @ $($FontScaleNum)/$($FontScaleDen))..." -ForegroundColor Yellow
+    Assert-FpfsMatchesRootfs -Force:$Force
+    Do-Clean
+    Do-Build -AllowFilesystemChanges
+
+    $t470Stage = Join-Path $env:TEMP "jonos-t470-stage"
+    if (Test-Path $t470Stage) { Remove-Item -Recurse -Force $t470Stage }
+    New-Item -ItemType Directory -Path $t470Stage | Out-Null
+
+    Copy-Item -LiteralPath (Join-Path $BUILDDIR "disk.img")   -Destination (Join-Path $t470Stage "disk-t470.img")   -Force
+    Copy-Item -LiteralPath (Join-Path $BUILDDIR "kernel.bin") -Destination (Join-Path $t470Stage "kernel-t470.bin") -Force
+    Copy-Item -LiteralPath (Join-Path $BUILDDIR "kernel.elf") -Destination (Join-Path $t470Stage "kernel-t470.elf") -Force
+
+    if ($FontScaleNum -ne 1 -or $FontScaleDen -ne 1) {
+        Write-Step "Restoring default 1/1 build image for CI/regressions"
+        Write-FontConfig -FamilyValue "2" -SizeValue "2" -ScaleNum 1 -ScaleDen 1
+        Do-Clean -SkipBackup
+        Do-Build -AllowFilesystemChanges
+    }
+
+    Move-Item -LiteralPath (Join-Path $t470Stage "disk-t470.img")   -Destination (Join-Path $BUILDDIR "disk-t470.img")   -Force
+    Move-Item -LiteralPath (Join-Path $t470Stage "kernel-t470.bin") -Destination (Join-Path $BUILDDIR "kernel-t470.bin") -Force
+    Move-Item -LiteralPath (Join-Path $t470Stage "kernel-t470.elf") -Destination (Join-Path $BUILDDIR "kernel-t470.elf") -Force
+    Remove-Item -Recurse -Force $t470Stage -ErrorAction SilentlyContinue
+    Write-Ok "disk-t470.img ready ($FontFamilyName $FontSizeName scale $($FontScaleNum)/$($FontScaleDen))"
+}
+
 switch ($Action) {
     "clean"        { Do-Clean }
     "build"        { Do-Build -Force:$Force }
@@ -2174,6 +2215,7 @@ switch ($Action) {
     "run-log"      { Do-Run -LogToFile }
     "debug"        { Do-FreshBuild -Force:$Force; Do-Debug }
     "rebuild"      { Do-FreshBuild -Force:$Force }
+    "t470"         { Build-T470 -Force:$Force }
     "update-disk"  { Do-UpdateDisk -Force:$Force }
     "test"         { Do-Test }
     "fs-export"    {

@@ -918,13 +918,14 @@ void wm_destroy(window_t *win)
         if (owner && owner->window == win)
         {
             owner->window = (0);
+            task_emit_fn dft = task_default_sink(owner);
             if (owner->sink[TASK_CHAN_OUT].emit == win_sink_emit)
             {
-                owner->sink[TASK_CHAN_OUT].emit = (0);
+                owner->sink[TASK_CHAN_OUT].emit = dft;
             }
             if (owner->sink[TASK_CHAN_ERR].emit == win_sink_emit)
             {
-                owner->sink[TASK_CHAN_ERR].emit = (0);
+                owner->sink[TASK_CHAN_ERR].emit = dft;
             }
         }
     }
@@ -1920,7 +1921,10 @@ void wm_entry(void)
                 {
                     int64_t win_ptr = win ? (int64_t)(uint64_t)win : 0;
                     int64_t canvas_ptr = win ? (int64_t)(uint64_t)win->canvas : 0;
-                    if (win && owner_id != 1 && req->window == (0))
+                    bool prev_dead = (req->window != (0) &&
+                                      ((req->window->flags & WF_CLOSE_REQUESTED) ||
+                                       !(req->window->flags & WF_VISIBLE)));
+                    if (win && owner_id != 1 && (req->window == (0) || prev_dead))
                     {
                         req->window = win;
                     }

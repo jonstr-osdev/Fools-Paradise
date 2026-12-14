@@ -126,26 +126,26 @@ task_t *task_get_root(void)
     return (0);
 }
 
-int task_yield(void)
-{
-    return 0;
-}
-
 heap_t *task_get_heap(task_t *t)
 {
-    (void)t;
-    return (0);
+    return t ? &t->heap : (0);
 }
 
 void *heap_alloc(heap_t *h, size_t nbytes)
 {
-    (void)h;
+    if (!h || nbytes == 0)
+    {
+        return (0);
+    }
     return malloc(nbytes);
 }
 
 void heap_free(heap_t *h, void *ptr)
 {
-    (void)h;
+    if (!h || !ptr)
+    {
+        return;
+    }
     free(ptr);
 }
 
@@ -357,5 +357,6 @@ int main(void)
     fake_capacity = TEST_PARTITION_LBA + TEST_PARTITION_SECTORS - 1;
     CHECK(fpfs_init() != 0);
     CHECK(fpfs_is_read_only());
+    CHECK(out_of_bounds_reads == 0);
     return 0;
 }

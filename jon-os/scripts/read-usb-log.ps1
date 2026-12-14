@@ -24,24 +24,31 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+if ($TailLines -lt 0) {
+    throw "TailLines must be >= 0 (got $TailLines)."
+}
+
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RootDir = Split-Path -Parent $ScriptDir
 if (-not $OutPath) {
     $OutPath = Join-Path $RootDir "logs\hw_klog.log"
 }
+$OutPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutPath)
 
 $disk = Get-Disk -Number $DiskNumber -ErrorAction Stop
 if ($disk.BusType -ne "USB") {
     throw "Refusing Disk $DiskNumber because BusType is '$($disk.BusType)', expected 'USB'."
 }
-if ($SerialNumber -and ($disk.SerialNumber -ne $SerialNumber)) {
-    throw "Disk $DiskNumber SerialNumber mismatch: got '$($disk.SerialNumber)', expected '$SerialNumber'."
+$actualSerial = if ($disk.SerialNumber) { $disk.SerialNumber.Trim() } else { "" }
+if ($SerialNumber -and ($actualSerial -ne $SerialNumber.Trim())) {
+    throw "Disk $DiskNumber SerialNumber mismatch: got '$actualSerial', expected '$SerialNumber'."
 }
 
 $SECTOR_SIZE = 512
-$FPFS_PART_LBA = 33
+$FPFS_PART_LBA = [uint64]33
 $FPFS_MAGIC = [uint32]0x53465046
 $DIRENT_SIZE = 128
+$MAX_READ_SECTORS = 131072  # 64 MiB safety cap
 
 function Read-DiskSectors {
     param(
@@ -49,6 +56,12 @@ function Read-DiskSectors {
         [uint64]$StartLba,
         [int]$Count
     )
+    if ($Count -lt 0 -or $Count -gt $MAX_READ_SECTORS) {
+        throw "Refusing invalid sector count $Count at LBA $StartLba."
+    }
+    if ($Count -eq 0) {
+        return ,(New-Object byte[] 0)
+    }
     $offset = [int64]$StartLba * $SECTOR_SIZE
     $len = $Count * $SECTOR_SIZE
     $buf = New-Object byte[] $len
@@ -56,7 +69,9 @@ function Read-DiskSectors {
     $read = 0
     while ($read -lt $len) {
         $n = $Stream.Read($buf, $read, $len - $read)
-        if ($n -le 0) { break }
+        if ($n -le 0) {
+            throw "Unexpected EOF reading $Count sectors at LBA $StartLba (got $read / $len bytes)."
+        }
         $read += $n
     }
     return ,$buf
@@ -80,7 +95,7 @@ try {
     if ($sig -ne 0xAA55) {
         throw "Disk $DiskNumber MBR signature invalid (0x$($sig.ToString('X4')))."
     }
-    $partLba = [BitConverter]::ToUInt32($mbr, 446 + 8)
+    $partLba = [uint64][BitConverter]::ToUInt32($mbr, 446 + 8)
     if ($partLba -eq 0) { $partLba = $FPFS_PART_LBA }
 
     $sb = Read-DiskSectors -Stream $fs -StartLba $partLba -Count 1
@@ -88,14 +103,25 @@ try {
     if ($magic -ne $FPFS_MAGIC) {
         throw "FPFS superblock magic invalid at LBA $partLba (got 0x$($magic.ToString('X8')))."
     }
+    $sbVer = [BitConverter]::ToUInt32($sb, 4)
+    $sbSecSz = [BitConverter]::ToUInt16($sb, 12)
+    if ($sbVer -ne 1 -or $sbSecSz -ne $SECTOR_SIZE) {
+        throw "Unsupported FPFS superblock (version=$sbVer, sector_size=$sbSecSz)."
+    }
 
-    $curLba = [BitConverter]::ToUInt32($sb, 32)
-    $curSecs = [BitConverter]::ToUInt32($sb, 36)
+    $curLba = [uint64][BitConverter]::ToUInt32($sb, 32)
+    $curSecs = [uint32][BitConverter]::ToUInt32($sb, 36)
+    if ($curSecs -eq 0 -or $curSecs -gt $MAX_READ_SECTORS) {
+        throw "Corrupt FPFS root_dir_secs ($curSecs)."
+    }
+
     $labelBytes = New-Object byte[] 32
     [Array]::Copy($sb, 56, $labelBytes, 0, 32)
-    $volLabel = ([System.Text.Encoding]::ASCII.GetString($labelBytes)).TrimEnd([char]0)
+    $labelNul = [Array]::IndexOf($labelBytes, [byte]0)
+    $labelLen = if ($labelNul -ge 0) { $labelNul } else { 32 }
+    $volLabel = [System.Text.Encoding]::ASCII.GetString($labelBytes, 0, $labelLen)
 
-    $parts = $LogPath.Trim('/') -split '/' | Where-Object { $_ -ne "" }
+    $parts = @($LogPath.Replace('\', '/').Trim('/') -split '/' | Where-Object { $_ -ne "" })
     if ($parts.Count -eq 0) {
         throw "Invalid LogPath '$LogPath'."
     }
@@ -104,7 +130,7 @@ try {
     for ($pi = 0; $pi -lt $parts.Count; $pi++) {
         $seg = $parts[$pi]
         $isLast = ($pi -eq ($parts.Count - 1))
-        $dirBytes = Read-DiskSectors -Stream $fs -StartLba ($partLba + $curLba) -Count $curSecs
+        $dirBytes = Read-DiskSectors -Stream $fs -StartLba ($partLba + $curLba) -Count ([int]$curSecs)
         $totalSlots = [int]($dirBytes.Length / $DIRENT_SIZE)
         $found = $null
 
@@ -118,8 +144,8 @@ try {
             $nameLen = if ($nulIdx -ge 0) { $nulIdx } else { 60 }
             $name = [System.Text.Encoding]::ASCII.GetString($nameSlice, 0, $nameLen)
             if ($name -ceq $seg) {
-                $startLba = [BitConverter]::ToUInt32($dirBytes, $base + 20)
-                $size = [BitConverter]::ToUInt32($dirBytes, $base + 24)
+                $startLba = [uint64][BitConverter]::ToUInt32($dirBytes, $base + 20)
+                $size = [uint32][BitConverter]::ToUInt32($dirBytes, $base + 24)
                 $isDir = ($flags -band 0x02) -ne 0
                 $found = @{ Flags = $flags; IsDir = $isDir; StartLba = $startLba; Size = $size; Name = $name }
                 break
@@ -139,14 +165,17 @@ try {
             if (-not $found.IsDir) {
                 throw "FPFS path component '$seg' in '$LogPath' is not a directory."
             }
+            if ($found.Size -eq 0 -or ($found.Size % $SECTOR_SIZE) -ne 0) {
+                throw "Corrupt FPFS directory '$seg' (size=$($found.Size))."
+            }
             $curLba = $found.StartLba
-            $curSecs = [Math]::Max(1, [int][Math]::Ceiling($found.Size / $SECTOR_SIZE))
+            $curSecs = [uint32]($found.Size / $SECTOR_SIZE)
         }
     }
 
-    $fileSecs = [int][Math]::Ceiling($targetEntry.Size / $SECTOR_SIZE)
+    $fileSecs = if ($targetEntry.Size -eq 0) { 0 } else { [int][Math]::Ceiling($targetEntry.Size / $SECTOR_SIZE) }
     $rawData = Read-DiskSectors -Stream $fs -StartLba ($partLba + $targetEntry.StartLba) -Count $fileSecs
-    $fileLen = [Math]::Min([int]$targetEntry.Size, $rawData.Length)
+    $fileLen = [Math]::Min([int64]$targetEntry.Size, [int64]$rawData.Length)
 
     $sbOut = New-Object System.Text.StringBuilder
     for ($i = 0; $i -lt $fileLen; $i++) {
@@ -159,7 +188,7 @@ try {
 
     $logText = $sbOut.ToString()
     $outDir = Split-Path -Parent $OutPath
-    if (-not (Test-Path $outDir)) {
+    if ($outDir -and -not (Test-Path -LiteralPath $outDir)) {
         New-Item -ItemType Directory -Path $outDir -Force | Out-Null
     }
     [System.IO.File]::WriteAllText($OutPath, $logText, [System.Text.Encoding]::ASCII)
@@ -167,8 +196,8 @@ try {
     Write-Host "[OK] Disk $DiskNumber ($volLabel): $LogPath size=$($targetEntry.Size)B, extracted $($logText.Length) chars -> $OutPath" -ForegroundColor Green
     if ($logText.Length -eq 0) {
         Write-Host "[INFO] $LogPath is currently empty (all zero bytes)." -ForegroundColor Yellow
-    } else {
-        $lines = $logText -split "`r?`n"
+    } elseif ($TailLines -gt 0) {
+        $lines = @($logText -split "`r?`n")
         $startIdx = [Math]::Max(0, $lines.Count - $TailLines)
         Write-Host "`n--- $LogPath (last $($lines.Count - $startIdx) lines) ---" -ForegroundColor Cyan
         for ($li = $startIdx; $li -lt $lines.Count; $li++) {

@@ -42,8 +42,10 @@ typedef enum {
 #define TASK_CHAN_DBG  2                  /* debug output */
 #define TASK_CHAN_COUNT 3
 
+typedef void (*task_emit_fn)(char c);
+
 typedef struct {
-    void         (*emit)(char c);       /* sink function ((0) = console default) */
+    task_emit_fn   emit;                /* sink function ((0) = console default) */
     uint8_t        fg;                  /* foreground color palette index */
 } task_sink_t;
 
@@ -114,6 +116,7 @@ typedef struct task {
     /* --- output channels (replaces put_char / output_fg) --- */
     task_sink_t    sink[TASK_CHAN_COUNT]; /* [OUT, ERR, DBG] */
     uint8_t        active_chan;          /* which channel printf routes through */
+    bool           console_detached;     /* true after task_detach_console() */
 
     /* --- launch arguments --- */
     char           cmdline[TASK_CMDLINE_MAX]; /* launch command line */
@@ -175,6 +178,8 @@ event_queue_t *task_events(void);
 uint32_t task_self_id(void);
 bool     task_is_alive(uint32_t id);
 void     task_detach_console(void);
+bool     task_is_default_sink(task_emit_fn fn);
+task_emit_fn task_default_sink(task_t *t);
 void    *task_dma_alloc_pages(uint64_t count);
 void     task_dma_free_pages(void *addr);
 int      task_register_hw_quiesce(uint64_t addr, uint32_t val, uint8_t mode);

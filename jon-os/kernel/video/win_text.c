@@ -23,7 +23,7 @@
 /*  internal helpers                                                    */
 /* ==================================================================== */
 
-static void _win_scroll_up(canvas_t *cvs)
+static void _win_scroll_up(canvas_t *cvs, u32 bg)
 {
     u32 row_px = FONT_CELL_H;
     u32 stride = cvs->w;
@@ -32,12 +32,27 @@ static void _win_scroll_up(canvas_t *cvs)
 
     if (shift >= total)
     {
-        canvas_clear(cvs, COL_BLACK);
+        canvas_clear(cvs, bg);
         return;
     }
 
     memmove(cvs->buf, cvs->buf + shift, (total - shift) * sizeof(uint32_t));
-    memset(cvs->buf + (total - shift), 0, shift * sizeof(uint32_t));
+    if (bg == 0)
+    {
+        memset(cvs->buf + (total - shift), 0, shift * sizeof(uint32_t));
+    }
+    else
+    {
+        for (u32 i = total - shift; i < total; i++)
+        {
+            cvs->buf[i] = bg;
+        }
+    }
+    cvs->has_dirty = true;
+    cvs->dirty_x = 0;
+    cvs->dirty_y = 0;
+    cvs->dirty_w = cvs->w;
+    cvs->dirty_h = cvs->h;
 }
 
 static void _win_emit_char(window_t *win, canvas_t *cvs, char c)
@@ -84,7 +99,7 @@ static void _win_emit_char(window_t *win, canvas_t *cvs, char c)
 
         while (ts->row >= rows)
         {
-            _win_scroll_up(cvs);
+            _win_scroll_up(cvs, bg);
             ts->row--;
         }
 
@@ -94,7 +109,7 @@ static void _win_emit_char(window_t *win, canvas_t *cvs, char c)
 
     while (ts->row >= rows)
     {
-        _win_scroll_up(cvs);
+        _win_scroll_up(cvs, bg);
         ts->row--;
     }
 }

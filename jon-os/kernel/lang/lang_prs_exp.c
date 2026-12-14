@@ -764,9 +764,17 @@ static void _prs_postfix(compiler_ctx_t *cc)
             ic_add(cc, IC_DUP, 0, (0));    /* push base address */
             {
                 bool old_nbc = cc->no_bare_call;
+                array_dim_t saved_dim = cc->cur_arr_dim;
+                u32 saved_idx = cc->cur_arr_dim_idx;
+                i64 saved_esz = cc->cur_arr_elem_sz;
                 cc->no_bare_call = false;
+                cc->cur_arr_dim.cnt = 0;
+                cc->cur_arr_dim_idx = 0;
                 prs_expression(cc, PREC_ASSIGN);
                 cc->no_bare_call = old_nbc;
+                cc->cur_arr_dim = saved_dim;
+                cc->cur_arr_dim_idx = saved_idx;
+                cc->cur_arr_elem_sz = saved_esz;
             }
             if (cc->token != TOK_RBRACKET)
             {
@@ -1641,6 +1649,8 @@ static void _prs_primary_and_prefix(compiler_ctx_t *cc)
     /* Identifier -- variable, function, constant */
     case TOK_IDENT:
     {
+        cc->cur_arr_dim.cnt = 0;
+        cc->cur_arr_dim_idx = 0;
         /* Check local variables FIRST -- they shadow globals */
         if (cc->local_vars)
         {

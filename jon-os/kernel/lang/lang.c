@@ -642,6 +642,8 @@ static void _pmt_drain_error(compiler_ctx_t *cc)
     cc->error_cnt = 0;
     cc->brace_depth = 0;
     cc->in_do_body = 0;
+    cc->cur_arr_dim.cnt = 0;
+    cc->doc_buf_len = 0;
     cc->current_namespace[0] = '\0';
     lex(cc);
 }
@@ -652,17 +654,25 @@ void exec_cmd_line(compiler_ctx_t *cc)
 
     for (;;)
     {
+        if (cc->error_cnt > 0)
+        {
+            cc->total_error_cnt += cc->error_cnt;
+            if (cc->abort_on_error)
+            {
+                break;
+            }
+            if (cc->pmt_fn)
+            {
+                _pmt_drain_error(cc);
+                continue;
+            }
+            cc->error_cnt = 0;
+        }
         if (cc->token == TOK_EOF)
         {
             if (!cc->pmt_fn || cc->pmt_eof || cc->abort_on_error)
             {
                 break;
-            }
-            if (cc->error_cnt > 0)
-            {
-                cc->total_error_cnt += cc->error_cnt;
-                _pmt_drain_error(cc);
-                continue;
             }
             lex(cc);
             if (cc->token == TOK_EOF && cc->pmt_eof)
@@ -671,9 +681,7 @@ void exec_cmd_line(compiler_ctx_t *cc)
             }
             continue;
         }
-        /* Stale semicolon left by _expect_semi PMT no-advance:
-           just lex forward (this triggers the next PMT prompt
-           AFTER the previous statement has already executed). */
+        /* Skip bare/trailing semicolons */
         if (cc->token == TOK_SEMICOLON)
         {
             lex(cc);
@@ -705,14 +713,22 @@ void exec_cmd_line(compiler_ctx_t *cc)
             jit_fn fn = (jit_fn)code;
             dbg_printf("EXEC: fn=%p size=%lld\r\n", code, code_size);
 
-            bool own_abort = !g_jit_abort_active;
-            bool aborted = false;
+            void *self = (void *)task_current();
+            bool own_abort = (!g_jit_abort_active || g_jit_abort_task == self);
+            int saved_active = g_jit_abort_active;
+            void *saved_task = g_jit_abort_task;
+            jmp_buf_t saved_buf;
+            volatile bool aborted = false;
             i64 result = 0;
 
             if (own_abort)
             {
+                if (saved_active)
+                {
+                    saved_buf = g_jit_abort_buf;
+                }
                 g_jit_break = 0;
-                g_jit_abort_task = task_current();
+                g_jit_abort_task = self;
                 g_jit_abort_active = 1;
             }
             if (!own_abort || k_setjmp(&g_jit_abort_buf) == 0)
@@ -727,8 +743,12 @@ void exec_cmd_line(compiler_ctx_t *cc)
             }
             if (own_abort)
             {
-                g_jit_abort_active = 0;
-                g_jit_abort_task = (0);
+                if (saved_active)
+                {
+                    g_jit_abort_buf = saved_buf;
+                }
+                g_jit_abort_active = saved_active;
+                g_jit_abort_task = saved_task;
             }
 
             /* Auto-print expression results in REPL mode */
@@ -757,78 +777,16 @@ void exec_cmd_line(compiler_ctx_t *cc)
             {
                 _pmt_drain_error(cc);
             }
-            else if (cc->pos == pos_before)
+            else
             {
-                lex(cc);
+                cc->error_cnt = 0;
+                if (cc->pos == pos_before)
+                {
+                    lex(cc);
+                }
             }
         }
     }
-}
-
-/* ==================================================================== */
-/* exec_file -- read FPFS file, push include, JIT-compile it            */
-/* ==================================================================== */
-
-void exec_file(compiler_ctx_t *cc, char *filename)
-{
-    task_t *t = task_current();
-    if (!t)
-    {
-        lang_error(cc, "no current task");
-        return;
-    }
-
-    fpfs_dirent_t ent;
-    if (fpfs_resolve_path(filename, t->cwd_lba, t->cwd_secs, &ent) < 0)
-    {
-        lang_error(cc, "file not found: %s", filename);
-        return;
-    }
-
-    u32 sz = ent.size;
-    char *buf = (char *)malloc(sz + 1);
-    if (!buf)
-    {
-        lang_error(cc, "out of memory loading %s", filename);
-        return;
-    }
-
-    fpfs_read(&ent, buf, sz);
-    buf[sz] = '\0';
-
-    /* Suppress PMT during file execution -- the file has finite content,
-       we must NOT fall through to the interactive prompt when it ends. */
-    char *(*saved_pmt)(void *) = cc->pmt_fn;
-    void  *saved_pmt_ud        = cc->pmt_userdata;
-    bool   saved_pmt_eof       = cc->pmt_eof;
-    cc->pmt_fn       = (0);
-    cc->pmt_userdata = (0);
-    cc->pmt_eof      = false;
-
-    lex_include_str(cc, filename, buf);
-    lex(cc);
-
-    while (cc->token != TOK_EOF)
-    {
-        cc->error_cnt = 0;
-        i64 code_size = 0;
-        void *code = lex_stmt_to_bin(cc, &code_size);
-        cc->total_error_cnt += cc->error_cnt;
-        if (code && code_size > 0 && cc->error_cnt == 0)
-        {
-            typedef i64 (*jit_fn)(void);
-            jit_fn fn = (jit_fn)code;
-            fn();
-        }
-        else if (cc->error_cnt > 0 && cc->abort_on_error)
-        {
-            break;
-        }
-    }
-
-    cc->pmt_fn       = saved_pmt;
-    cc->pmt_userdata = saved_pmt_ud;
-    cc->pmt_eof      = saved_pmt_eof;
 }
 
 /* ==================================================================== */
@@ -847,11 +805,20 @@ void compiler_entry(void *task, char *source, char *filename)
 
     cc->abort_on_error = true;
 
-    bool own_abort = !g_jit_abort_active;
+    void *self = (void *)task_current();
+    bool own_abort = (!g_jit_abort_active || g_jit_abort_task == self);
+    int saved_active = g_jit_abort_active;
+    void *saved_task = g_jit_abort_task;
+    jmp_buf_t saved_buf;
+
     if (own_abort)
     {
+        if (saved_active)
+        {
+            saved_buf = g_jit_abort_buf;
+        }
         g_jit_break = 0;
-        g_jit_abort_task = task_current();
+        g_jit_abort_task = self;
         g_jit_abort_active = 1;
     }
     if (!own_abort || k_setjmp(&g_jit_abort_buf) == 0)
@@ -864,15 +831,19 @@ void compiler_entry(void *task, char *source, char *filename)
     }
     if (own_abort)
     {
-        g_jit_abort_active = 0;
-        g_jit_abort_task = (0);
+        if (saved_active)
+        {
+            g_jit_abort_buf = saved_buf;
+        }
+        g_jit_abort_active = saved_active;
+        g_jit_abort_task = saved_task;
     }
 
     compiler_ctx_del(cc);
 }
 
 /* ==================================================================== */
-/* lang_forget -- remove symbols from min_seq onward                    */
+/* lang_forget -- remove a named symbol from current task's table       */
 /* ==================================================================== */
 
 void lang_forget(const char *name)

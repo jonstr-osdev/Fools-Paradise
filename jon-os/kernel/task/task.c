@@ -413,6 +413,7 @@ int task_create(const char *name, void (*entry)(void))
         t->sink[i] = current->sink[i];
     }
     t->active_chan = 0;
+    t->console_detached = current->console_detached;
     t->proc_data = (0);
     t->argc = 0;
     t->cmdline[0] = '\0';
@@ -917,8 +918,19 @@ void task_detach_console(void)
         return;
     }
 
+    t->console_detached = true;
     t->sink[TASK_CHAN_OUT].emit = _serial_sink_emit;
     t->sink[TASK_CHAN_ERR].emit = _serial_sink_emit;
+}
+
+bool task_is_default_sink(task_emit_fn fn)
+{
+    return (fn == (0) || fn == _serial_sink_emit);
+}
+
+task_emit_fn task_default_sink(task_t *t)
+{
+    return (t && t->console_detached) ? _serial_sink_emit : (0);
 }
 
 void *task_dma_alloc_pages(uint64_t count)

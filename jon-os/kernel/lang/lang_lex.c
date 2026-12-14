@@ -67,12 +67,16 @@ static inline char _advance(compiler_ctx_t *cc)
 
 /* ==== Include stack ==== */
 
-void lex_include_str(compiler_ctx_t *cc, const char *filename, char *src)
+bool lex_include_str(compiler_ctx_t *cc, const char *filename, char *src)
 {
+    if (!src)
+    {
+        return false;
+    }
     include_stk_t *frame = (include_stk_t *)malloc(sizeof(include_stk_t));
     if (!frame)
     {
-        return;
+        return false;
     }
     frame->src      = cc->src;
     frame->pos      = cc->pos;
@@ -94,6 +98,7 @@ void lex_include_str(compiler_ctx_t *cc, const char *filename, char *src)
     cc->filename = (char *)filename;
     cc->line_num = 1;
     cc->own_src  = false;
+    return true;
 }
 
 static bool _lex_file_pop(compiler_ctx_t *cc)
@@ -234,7 +239,13 @@ static void _push_include_file(compiler_ctx_t *cc, const char *fname)
     }
     memcpy(saved_name, path, plen + 1);
 
-    lex_include_str(cc, saved_name, fbuf);
+    if (!lex_include_str(cc, saved_name, fbuf))
+    {
+        free(saved_name);
+        free(fbuf);
+        lang_error(cc, "#include: out of memory: %s", path);
+        return;
+    }
     cc->own_src = true;
 }
 

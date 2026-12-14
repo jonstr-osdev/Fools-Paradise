@@ -417,10 +417,20 @@ def suite_c_living_docs(args, workdir):
         time.sleep(0.4)
         img_spr0 = m.shot("suite_c_spr_before")
         m.mouse_click(70, 149)
+        m.mouse_move_to(800, 500)
         time.sleep(0.2)
         img_spr1 = m.shot("suite_c_spr_after")
+        def _rect_changed(a, b, x0, y0, x1, y1):
+            w, _, pa = a
+            _, _, pb = b
+            for yy in range(y0, y1):
+                s = (yy * w + x0) * 3
+                e = (yy * w + x1) * 3
+                if pa[s:e] != pb[s:e]:
+                    return True
+            return False
         check("suite_c: Ctrl+R 2D Sprite inserted and painted via mouse click",
-              band_hashes(img_spr0) != band_hashes(img_spr1))
+              _rect_changed(img_spr0, img_spr1, 40, 125, 190, 265))
 
         m.key("ctrl-r")
         time.sleep(0.2)
@@ -428,13 +438,16 @@ def suite_c_living_docs(args, workdir):
         time.sleep(0.1)
         m.key("ret")
         time.sleep(0.4)
+        m.mouse_move_to(800, 500)
+        time.sleep(0.1)
         img_mesh0 = m.shot("suite_c_mesh_before")
         m.mouse_drag(312, 355, 372, 385, steps=8)
         m.wheel(True, 2)
+        m.mouse_move_to(800, 500)
         time.sleep(0.2)
         img_mesh1 = m.shot("suite_c_mesh_after")
         check("suite_c: Ctrl+R 3D Mesh inserted, orbited, and zoomed",
-              band_hashes(img_mesh0) != band_hashes(img_mesh1))
+              _rect_changed(img_mesh0, img_mesh1, 160, 290, 440, 425))
 
         m.key("f4")
         check("suite_c: F4 runs doc with living assets",
@@ -453,8 +466,9 @@ def suite_c_living_docs(args, workdir):
         time.sleep(1.0)
         img_run1 = m.shot("suite_c_run_after")
         save_png(img_run1, os.path.join(workdir, "suite_c_run_after.png"))
+        # Exclude the last band (-1) so Paradise's status-bar Ln/Col change cannot false-pass
         check("suite_c: [Run] chip opened Output panel",
-              band_hashes(img_run0)[-12:] != band_hashes(img_run1)[-12:])
+              band_hashes(img_run0)[-12:-1] != band_hashes(img_run1)[-12:-1])
 
         m.key("ctrl-s")
         check("suite_c: Ctrl+S saved document to FPFS",
@@ -478,7 +492,7 @@ def suite_c_living_docs(args, workdir):
 
 def suite_d_multitask_wm(args, syms=None):
     workdir = syms if isinstance(syms, str) else args.workdir
-    shot_dir = r"C:/Users/JON-STR-DT/.gemini/antigravity/brain/5658877b-b883-4e1f-b0f8-c46b945223ce"
+    shot_dir = workdir
     os.makedirs(shot_dir, exist_ok=True)
     m = Machine("suite_d", args.disk, 4709, workdir, audio=True)
     try:

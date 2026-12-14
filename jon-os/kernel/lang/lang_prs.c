@@ -2908,13 +2908,14 @@ void prs_fun(compiler_ctx_t *cc)
         {
             lex_after_stmt(cc);
         }
-        hf->flags |= Cf_EXTERN | Ff_C_IMPORT;
+        hf->flags |= Cf_EXTERN;
         is_extern_decl = true;
 
         /* Resolve address from kernel exports (or parent task JIT table) */
         u64 addr = hash_lookup_export_addr(name);
         if (addr)
         {
+            hf->flags |= Ff_C_IMPORT;
             hf->exe_addr = (void *)addr;
         }
         else if (cc->global_syms && cc->global_syms->parent)
@@ -2923,6 +2924,10 @@ void prs_fun(compiler_ctx_t *cc)
                                 cc->global_syms->parent, HTT_FUN);
             if (prev && prev->exe_addr)
             {
+                if (prev->flags & Ff_C_IMPORT)
+                {
+                    hf->flags |= Ff_C_IMPORT;
+                }
                 hf->exe_addr = prev->exe_addr;
             }
         }
@@ -3653,6 +3658,8 @@ void prs_fun_call(compiler_ctx_t *cc)
         {
             bool old_nbc = cc->no_bare_call;
             cc->no_bare_call = false;
+            cc->cur_arr_dim.cnt = 0;
+            cc->cur_arr_dim_idx = 0;
             prs_expression(cc, 1);  /* PREC_ASSIGN */
             cc->no_bare_call = old_nbc;
         }
@@ -3687,6 +3694,11 @@ void prs_fun_call(compiler_ctx_t *cc)
         ic_add(cc, IC_PUSH_ARG, (i64)arg_count, param->member_class);
         arg_count++;
         param = param->next;
+    }
+
+    if (param && hf && !(hf->flags & Ff_NO_SIG))
+    {
+        lang_error(cc, "too few arguments to '%s'", hf->str ? hf->str : "<fn>");
     }
 
     if (cc->token == TOK_RPAREN)
@@ -4028,6 +4040,7 @@ void prs_namespace(compiler_ctx_t *cc)
         cc->current_namespace[0] = '\0';
         return;
     }
+    cc->brace_depth++;
     lex(cc);  /* consume '{' */
 
     /* Parse declarations inside namespace body */
@@ -4076,6 +4089,7 @@ void prs_namespace(compiler_ctx_t *cc)
         }
     }
 
+    cc->brace_depth--;
     cc->current_namespace[0] = '\0';
     if (cc->token == TOK_RBRACE)
     {

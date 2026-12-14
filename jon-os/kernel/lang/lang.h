@@ -698,13 +698,12 @@ void             compiler_ctx_del(compiler_ctx_t *cc);
 void             exec_cmd_line(compiler_ctx_t *cc);
 void            *lex_stmt_to_bin(compiler_ctx_t *cc, i64 *out_size);
 void            *lex_expression_to_bin(compiler_ctx_t *cc, i64 *out_size);
-void             exec_file(compiler_ctx_t *cc, char *filename);
 void             lang_forget(const char *name);
 
 /* Lexer */
 void             lex(compiler_ctx_t *cc);
 void             lex_after_stmt(compiler_ctx_t *cc);
-void             lex_include_str(compiler_ctx_t *cc, const char *filename, char *src);
+bool             lex_include_str(compiler_ctx_t *cc, const char *filename, char *src);
 
 /* IC */
 void             ic_add(compiler_ctx_t *cc, u16 opcode, i64 data, hash_class_t *cls);

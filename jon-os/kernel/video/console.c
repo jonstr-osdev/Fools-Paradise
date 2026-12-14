@@ -560,6 +560,10 @@ void con_set_cursor(uint32_t cx, uint32_t cy)
 
 void con_redraw_row_from(uint32_t col, const char *buf, uint32_t len)
 {
+    if (!buf || con_cy >= con_rows)
+    {
+        return;
+    }
     for (uint32_t i = 0; i < len && (col + i) < con_cols; i++)
     {
         fb_glyph(col + i, con_cy, (uint8_t)buf[i], con_fg, con_bg);
@@ -586,7 +590,7 @@ uint32_t con_read_row(uint32_t row, char *out, uint32_t max_len)
     }
 
     uint32_t cols = (con_cols < SB_MAX_COLS) ? con_cols : SB_MAX_COLS;
-    const sb_cell_t *r = live_row(row);
+    const sb_cell_t *r = view_row(row);
     uint32_t end = cols;
 
     while (end > 0 && r[end - 1].ch <= ' ')

@@ -101,6 +101,10 @@ void hash_table_del(hash_table_t *ht)
 void hash_add(void *entry, hash_table_t *ht)
 {
     hash_entry_t *e = (hash_entry_t *)entry;
+    if (!e || !e->str || !ht)
+    {
+        return;
+    }
     u64 idx = hash_str(e->str) & ht->mask;
     e->next = ht->buckets[idx];
     e->seq = ht->next_seq++;
@@ -112,6 +116,10 @@ void hash_add(void *entry, hash_table_t *ht)
 
 static void *_find_in_table(const char *name, hash_table_t *ht, u64 type_mask)
 {
+    if (!name || !ht || !ht->buckets)
+    {
+        return (0);
+    }
     u64 idx = hash_str(name) & ht->mask;
     hash_entry_t *e = ht->buckets[idx];
     while (e)
@@ -127,6 +135,10 @@ static void *_find_in_table(const char *name, hash_table_t *ht, u64 type_mask)
 
 void *hash_find(const char *name, hash_table_t *ht, u64 type_mask)
 {
+    if (!name)
+    {
+        return (0);
+    }
     hash_table_t *cur = ht;
     while (cur)
     {
@@ -145,10 +157,14 @@ void *hash_find_local(const char *name, hash_table_t *ht, u64 type_mask)
     return _find_in_table(name, ht, type_mask);
 }
 
-/* ==== Remove (from THIS table only) ==== */
+/* ==== Remove (all matching entries from THIS table only) ==== */
 
 void hash_remove(const char *name, hash_table_t *ht)
 {
+    if (!name || !ht || !ht->buckets)
+    {
+        return;
+    }
     u64 idx = hash_str(name) & ht->mask;
     hash_entry_t **pp = &ht->buckets[idx];
     while (*pp)
@@ -163,9 +179,11 @@ void hash_remove(const char *name, hash_table_t *ht)
                 free(doomed->str);
             }
             free(doomed);
-            return;
         }
-        pp = &(*pp)->next;
+        else
+        {
+            pp = &(*pp)->next;
+        }
     }
 }
 
@@ -568,38 +586,43 @@ static bool _hash_is_active_sym(hash_table_t *head, hash_entry_t *e)
 int hash_prefix_match(hash_table_t *ht, const char *prefix,
                       hash_entry_t **out, int max)
 {
-    if (!ht || !prefix || !out || max <= 0)
+    if (!ht || !out || max <= 0)
     {
         return 0;
+    }
+    if (!prefix)
+    {
+        prefix = "";
     }
 
     size_t plen = strlen(prefix);
     int n = 0;
-    for (hash_table_t *cur = ht; cur && n < max; cur = cur->parent)
+    for (hash_table_t *cur = ht; cur; cur = cur->parent)
     {
         u64 bucket_count = cur->mask + 1;
-        for (u64 i = 0; i < bucket_count && n < max; i++)
+        for (u64 i = 0; i < bucket_count; i++)
         {
-            for (hash_entry_t *e = cur->buckets[i]; e && n < max; e = e->next)
+            for (hash_entry_t *e = cur->buckets[i]; e; e = e->next)
             {
-                if (_hash_is_active_sym(ht, e) && strncmp(e->str, prefix, plen) == 0)
+                if (!_hash_is_active_sym(ht, e) ||
+                    (plen > 0 && strncmp(e->str, prefix, plen) != 0))
                 {
-                    out[n++] = e;
+                    continue;
                 }
+                /* Keep top-max lexicographically smallest matches sorted */
+                if (n == max && strcmp(e->str, out[n - 1]->str) >= 0)
+                {
+                    continue;
+                }
+                int pos = (n < max) ? n++ : (max - 1);
+                while (pos > 0 && strcmp(out[pos - 1]->str, e->str) > 0)
+                {
+                    out[pos] = out[pos - 1];
+                    pos--;
+                }
+                out[pos] = e;
             }
         }
-    }
-
-    for (int i = 1; i < n; i++)
-    {
-        hash_entry_t *key = out[i];
-        int j = i - 1;
-        while (j >= 0 && strcmp(out[j]->str, key->str) > 0)
-        {
-            out[j + 1] = out[j];
-            j--;
-        }
-        out[j + 1] = key;
     }
     return n;
 }
@@ -681,9 +704,7 @@ void hash_dump_matching(hash_table_t *ht, const char *query)
 
     if (has_q && total == 0)
     {
-        con_puts_color("No symbols matching: ", THEME_ERROR);
-        con_puts(query);
-        con_putchar('\n');
+        cprintf(THEME_ERROR, "No symbols matching: %s\n", query);
         return;
     }
     if (!has_q)
@@ -755,7 +776,7 @@ void sig_render(hash_fun_t *hf, char *buf, u32 buf_size)
     u32 pos = 0;
     u32 max = buf_size;
 
-    if (pos < max - 1)
+    if (pos + 1 < max)
     {
         buf[pos++] = '(';
     }
@@ -764,18 +785,18 @@ void sig_render(hash_fun_t *hf, char *buf, u32 buf_size)
     bool first = true;
     while (p)
     {
-        if (!first && pos < max - 3)
+        if (!first && pos + 3 < max)
         {
             buf[pos++] = ',';
             buf[pos++] = ' ';
         }
         first = false;
         _sig_append_type(p->member_class, buf, &pos, max);
-        if (p->str && p->str[0] && pos < max - 2)
+        if (p->str && p->str[0] && pos + 2 < max)
         {
             buf[pos++] = ' ';
             const char *nm = p->str;
-            while (*nm && pos < max - 1)
+            while (*nm && pos + 1 < max)
             {
                 buf[pos++] = *nm++;
             }
@@ -785,12 +806,12 @@ void sig_render(hash_fun_t *hf, char *buf, u32 buf_size)
 
     if (hf->flags & Ff_DOT_DOT_DOT)
     {
-        if (!first && pos < max - 3)
+        if (!first && pos + 3 < max)
         {
             buf[pos++] = ',';
             buf[pos++] = ' ';
         }
-        if (pos < max - 4)
+        if (pos + 4 < max)
         {
             buf[pos++] = '.';
             buf[pos++] = '.';
@@ -798,13 +819,13 @@ void sig_render(hash_fun_t *hf, char *buf, u32 buf_size)
         }
     }
 
-    if (pos < max - 1)
+    if (pos + 1 < max)
     {
         buf[pos++] = ')';
     }
 
     const char *arrow = " -> ";
-    while (*arrow && pos < max - 1)
+    while (*arrow && pos + 1 < max)
     {
         buf[pos++] = *arrow++;
     }

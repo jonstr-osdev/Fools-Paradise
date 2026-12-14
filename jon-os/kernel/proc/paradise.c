@@ -11282,7 +11282,6 @@ static void _child_entry(void)
     }
     dbg_serial("CHILD:PRE-WIN\r\n");
     window_t *win = win_create(child_w, child_h);
-    canvas_t *child_cvs = win_canvas(win);
     dbg_serial("CHILD:WIN-OK\r\n");
 
     /* position child window in the right half of the screen */
@@ -11292,17 +11291,12 @@ static void _child_entry(void)
         u16 top_y = FONT_CELL_H;
         wm_move(win, right_x, top_y);
         wm_set_always_on_top(win, 1);
-    }
 
-    /* wire output through shared window text sink (window_t.text) */
-    self->sink[TASK_CHAN_OUT].emit = win_sink_emit;
-    self->sink[TASK_CHAN_ERR].emit = win_sink_emit;
-
-    if (win)
-    {
+        /* wire output through shared window text sink (window_t.text) */
+        self->sink[TASK_CHAN_OUT].emit = win_sink_emit;
+        self->sink[TASK_CHAN_ERR].emit = win_sink_emit;
         win_clear(win);
     }
-    (void)child_cvs;
     dbg_serial("CHILD:CVS-OK\r\n");
 
     /* read snapshot from parent's proc_data */
@@ -11686,6 +11680,8 @@ void paradise_entry(void)
         free(state);
         return;
     }
+    /* win_create auto-attaches win_sink_emit; keep Paradise's editor canvas detached */
+    task_detach_console();
     canvas_t *cvs = win->canvas;
 
     /* maximize: fill screen below topbar */

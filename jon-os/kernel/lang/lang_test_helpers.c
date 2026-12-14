@@ -30,12 +30,16 @@ i64 test_compile_fails(char *source)
 
     /* Custom JIT loop: compile without executing, count total errors. */
     lex(cc);
+    cc->total_error_cnt += cc->error_cnt;
+    cc->error_cnt = 0;
 
     while (cc->token != TOK_EOF)
     {
         if (cc->token == TOK_SEMICOLON)
         {
             lex(cc);
+            cc->total_error_cnt += cc->error_cnt;
+            cc->error_cnt = 0;
             continue;
         }
 
@@ -43,6 +47,7 @@ i64 test_compile_fails(char *source)
         i64 code_size = 0;
         lex_stmt_to_bin(cc, &code_size);
         cc->total_error_cnt += cc->error_cnt;
+        cc->error_cnt = 0;
     }
 
     i64 total_errs = (i64)cc->total_error_cnt;

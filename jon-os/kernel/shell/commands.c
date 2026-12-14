@@ -15,18 +15,16 @@
 #include "arch/pit.h"
 #include "arch/rtc.h"
 #include "arch/apic.h"
-#include "arch/asm.h"
 #include "drivers/speaker.h"
-#include "drivers/keyboard.h"
 #include "mm/pmm.h"
 #include "task/task.h"
+#include "video/win_api.h"
 #include "proc/paradise.h"
 #include "lang/lang.h"
 #include "fs/fpfs.h"
 #include "drivers/xhci.h"
 #include "drivers/ata.h"
 #include "drivers/input.h"
-#include "dbg.h"
 
 #define CMD_MAX_DIRENTS  16     /* max entries for ls/find buffers */
 #define CMD_CAT_BUF_SIZE 4096   /* max bytes to read for cat */
@@ -87,7 +85,17 @@ static void cmd_help(void)
 
 static void cmd_clear(void)
 {
-    con_clear();
+    window_t *w = win_current();
+    if (w)
+    {
+        win_clear(w);
+        return;
+    }
+    task_t *me = task_current();
+    if (!me || !me->console_detached)
+    {
+        con_clear();
+    }
 }
 
 static void cmd_ro(void)
@@ -405,7 +413,7 @@ static void cmd_cat(const char *file)
 {
     if (!file || !*file)
     {
-        con_puts("Usage: cat <filename>\n");
+        con_puts("Usage: cat(\"filename\");\n");
         return;
     }
 
@@ -449,7 +457,7 @@ static void cmd_fsmkdir(const char *name)
 {
     if (!name || !*name)
     {
-        con_puts("Usage: mkdir <name>\n");
+        con_puts("Usage: mkdir(\"name\");\n");
         return;
     }
 
@@ -473,7 +481,7 @@ static void cmd_write(const char *file, const char *text)
 {
     if (!file || !*file || !text || !*text)
     {
-        con_puts("Usage: write <file> <text>\n");
+        con_puts("Usage: write(\"file\", \"text\");\n");
         return;
     }
 
@@ -496,8 +504,8 @@ static void cmd_write(const char *file, const char *text)
 
 static void cmd_tag_op(const char *file, const char *tagname, int set)
 {
-    const char *usage = set ? "Usage: tag <file> <tagname>\n"
-                            : "Usage: untag <file> <tagname>\n";
+    const char *usage = set ? "Usage: tag(\"file\", \"tagname\");\n"
+                            : "Usage: untag(\"file\", \"tagname\");\n";
     if (!file || !*file || !tagname || !*tagname)
     {
         con_puts(usage);
@@ -605,7 +613,7 @@ static void cmd_fsfind(const char *tagname)
 {
     if (!tagname || !*tagname)
     {
-        con_puts("Usage: find <tagname>\n");
+        con_puts("Usage: find(\"tagname\");\n");
         return;
     }
 
@@ -640,7 +648,7 @@ static void cmd_cd(const char *path)
 {
     if (!path || !*path)
     {
-        con_puts("Usage: cd <path>\n");
+        con_puts("Usage: cd(\"path\");\n");
         return;
     }
 
@@ -672,46 +680,72 @@ static void cmd_cd(const char *path)
     me->cwd_lba  = d.start_lba;
     me->cwd_secs = fpfs_dir_secs(&d);
 
-    if (path[0] == '/')
+    /* Normalize CWD path cleanly (handles /, ., .., ../subdir) */
+    char norm[TASK_CWD_PATH_MAX];
+    size_t nlen = 1;
+    norm[0] = '/';
+    if (path[0] != '/' && me->cwd_path[0] == '/' && me->cwd_path[1] != '\0')
     {
-        strncpy(me->cwd_path, path, sizeof(me->cwd_path) - 1);
-    }
-    else if (path[0] == '.' && path[1] == '.' && (path[2] == '\0' || path[2] == '/'))
-    {
-        int len = strlen(me->cwd_path);
-        if (len > 1)
+        size_t blen = strlen(me->cwd_path);
+        if (blen >= sizeof(norm))
         {
-            int i = len - 1;
-            if (me->cwd_path[i] == '/')
-            {
-                i--;
-            }
-            while (i > 0 && me->cwd_path[i] != '/')
-            {
-                i--;
-            }
-            if (i == 0)
-            {
-                i = 1;
-            }
-            me->cwd_path[i] = '\0';
+            blen = sizeof(norm) - 1;
+        }
+        memcpy(norm, me->cwd_path, blen);
+        nlen = blen;
+        while (nlen > 1 && norm[nlen - 1] == '/')
+        {
+            nlen--;
         }
     }
-    else
+
+    const char *p = path;
+    while (*p)
     {
-        int len = strlen(me->cwd_path);
-        if (len > 1 || me->cwd_path[0] != '/')
+        while (*p == '/')
         {
-            if (len > 0 && me->cwd_path[len - 1] != '/')
-            {
-                if (len < 254)
-                {
-                    me->cwd_path[len++] = '/';
-                }
-            }
+            p++;
         }
-        strncpy(me->cwd_path + len, path, sizeof(me->cwd_path) - 1 - len);
+        if (!*p)
+        {
+            break;
+        }
+        const char *seg = p;
+        while (*p && *p != '/')
+        {
+            p++;
+        }
+        size_t slen = (size_t)(p - seg);
+        if (slen == 1 && seg[0] == '.')
+        {
+            continue;
+        }
+        if (slen == 2 && seg[0] == '.' && seg[1] == '.')
+        {
+            while (nlen > 1 && norm[nlen - 1] != '/')
+            {
+                nlen--;
+            }
+            if (nlen > 1)
+            {
+                nlen--;
+            }
+            continue;
+        }
+        if (nlen > 1 && nlen + 1 < sizeof(norm))
+        {
+            norm[nlen++] = '/';
+        }
+        size_t avail = sizeof(norm) - 1 - nlen;
+        if (slen > avail)
+        {
+            slen = avail;
+        }
+        memcpy(norm + nlen, seg, slen);
+        nlen += slen;
     }
+    norm[nlen] = '\0';
+    memcpy(me->cwd_path, norm, nlen + 1);
 }
 
 static void cmd_pwd(void)
@@ -724,7 +758,7 @@ static void cmd_rm(const char *file)
 {
     if (!file || !*file)
     {
-        con_puts("Usage: rm <file>\n");
+        con_puts("Usage: rm(\"file\");\n");
         return;
     }
 
@@ -751,7 +785,7 @@ static void cmd_mv(const char *src, const char *dst)
 {
     if (!src || !*src || !dst || !*dst)
     {
-        con_puts("Usage: mv <src> <dst>\n");
+        con_puts("Usage: mv(\"src\", \"dst\");\n");
         return;
     }
 
@@ -941,17 +975,17 @@ MOSL_EXPORT_NAMED("spawn",    cmd_spawn,    "(str name = \"\") -> U0");
 MOSL_EXPORT_NAMED("paradise", cmd_paradise, "(str name = \"\") -> U0");
 MOSL_EXPORT_NAMED("sym",      cmd_sym,      "(str name = \"\") -> U0");
 MOSL_EXPORT_NAMED("ls",       cmd_ls,       "(str path = \"\") -> U0");
-MOSL_EXPORT_NAMED("cat",      cmd_cat,      "(str file) -> U0");
-MOSL_EXPORT_NAMED("mkdir",    cmd_fsmkdir,  "(str name) -> U0");
-MOSL_EXPORT_NAMED("tag",      cmd_tag,      "(str file, str tag) -> U0");
-MOSL_EXPORT_NAMED("untag",    cmd_untag,    "(str file, str tag) -> U0");
+MOSL_EXPORT_NAMED("cat",      cmd_cat,      "(str file = \"\") -> U0");
+MOSL_EXPORT_NAMED("mkdir",    cmd_fsmkdir,  "(str name = \"\") -> U0");
+MOSL_EXPORT_NAMED("tag",      cmd_tag,      "(str file = \"\", str tag = \"\") -> U0");
+MOSL_EXPORT_NAMED("untag",    cmd_untag,    "(str file = \"\", str tag = \"\") -> U0");
 MOSL_EXPORT_NAMED("tags",     cmd_tags,     "(str file = \"\") -> U0");
-MOSL_EXPORT_NAMED("find",     cmd_fsfind,   "(str tag) -> U0");
-MOSL_EXPORT_NAMED("write",    cmd_write,    "(str file, str text) -> U0");
-MOSL_EXPORT_NAMED("cd",       cmd_cd,       "(str path) -> U0");
+MOSL_EXPORT_NAMED("find",     cmd_fsfind,   "(str tag = \"\") -> U0");
+MOSL_EXPORT_NAMED("write",    cmd_write,    "(str file = \"\", str text = \"\") -> U0");
+MOSL_EXPORT_NAMED("cd",       cmd_cd,       "(str path = \"\") -> U0");
 MOSL_EXPORT_NAMED("pwd",      cmd_pwd,      "() -> U0");
-MOSL_EXPORT_NAMED("rm",       cmd_rm,       "(str file) -> U0");
-MOSL_EXPORT_NAMED("mv",       cmd_mv,       "(str src, str dst) -> U0");
+MOSL_EXPORT_NAMED("rm",       cmd_rm,       "(str file = \"\") -> U0");
+MOSL_EXPORT_NAMED("mv",       cmd_mv,       "(str src = \"\", str dst = \"\") -> U0");
 MOSL_EXPORT_NAMED("usb",      cmd_usb,      "() -> U0");
 MOSL_EXPORT_NAMED("drive",    cmd_drive,    "(str args = \"\") -> U0");
 MOSL_EXPORT_NAMED("ro",       cmd_ro,       "() -> U0");

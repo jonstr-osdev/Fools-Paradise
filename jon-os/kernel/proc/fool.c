@@ -153,6 +153,12 @@ static void fool_reset(void)
 {
     task_t *t = task_current();
 
+    if (!t || t->id != 1)
+    {
+        cprintf(COL_RED, "reset: only valid in Fool\n");
+        return;
+    }
+
     if (_init_seq_checkpoint == 0)
     {
         cprintf(COL_RED, "reset: no init checkpoint set\n");
@@ -244,8 +250,10 @@ static void fool_reset(void)
         cc->pmt_eof         = false;
         cc->last_expr_class = (0);
         cc->cur_deref_size  = 0;
+        cc->cur_arr_dim.cnt = 0;
         cc->cur_arr_dim_idx = 0;
         cc->cur_arr_elem_sz = 0;
+        cc->doc_buf_len     = 0;
         cc->last_was_expr   = false;
         cc->last_call_void  = false;
         cc->no_stmt_record  = false;
@@ -956,6 +964,13 @@ static void fool_run(const char *file, const char *args)
     /* Wait while child runs on console; yield prompt if it opens a GUI window. */
     while (task_is_alive((u32)tid))
     {
+        if (g_jit_break)
+        {
+            g_jit_break = 0;
+            task_kill((u32)tid);
+            printf("\n*** run('%s') aborted (Ctrl+Shift+C) ***\n", file);
+            break;
+        }
         window_t *fw = wm_get_focused();
         if (fw && fw->owner_task_id == (u32)tid)
         {
@@ -1000,6 +1015,11 @@ static i32 wrap_popup(const char *mosl_code)
     if (!mosl_code || !mosl_code[0])
     {
         return -1;
+    }
+
+    while (_popup_handoff)
+    {
+        task_yield();
     }
 
     size_t len = strlen(mosl_code);
@@ -1253,6 +1273,7 @@ static void _pmt_next_key(event_t *out)
         }
         if (ev.type == EV_KEY_PRESS)
         {
+            con_scroll_fwd(0xFFFFFFFFu);
             *out = ev;
             return;
         }
@@ -1841,7 +1862,7 @@ static char *fool_pmt(void *userdata)
                 con_set_cursor(0, pmt_row);
                 _pmt_prompt();
                 con_set_fg(THEME_INPUT);
-                con_puts(_pmt_buf);
+                con_redraw_row_from(plen, _pmt_buf, _pmt_idx);
             }
 
             if ((_fool_cc == (0) || _fool_cc->brace_depth == 0) &&
@@ -2218,7 +2239,7 @@ static char *fool_pmt(void *userdata)
                     _pmt_prompt();
                     pmt_row = con_get_cy();
                     con_set_fg(THEME_INPUT);
-                    con_puts(_pmt_buf);
+                    con_redraw_row_from(plen, _pmt_buf, strlen(_pmt_buf));
                     _pmt_set_cursor_clamped((uint32_t)(plen + _pmt_idx), pmt_row);
                 }
             }

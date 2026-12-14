@@ -1087,17 +1087,546 @@ int fool_queue_repl_line(const char *line)
     return 0;
 }
 
-/* history ring (shared with the old shell -- same shape) */
-#define FOOL_HIST_MAX 5
+/* history ring (Ctrl+Up / Ctrl+Down) */
+#define FOOL_HIST_MAX      16
+#define FOOL_BLK_MAX_LINES 64
 static char     _hist[FOOL_HIST_MAX][FOOL_PMT_MAX];
 static size_t   _hist_count = 0;
 static size_t   _hist_write = 0;
 static int32_t  _hist_browse = -1;
+static char     _blk_lines[FOOL_BLK_MAX_LINES][FOOL_PMT_MAX];
+
+typedef struct {
+    int  depth;       /* net '{' - '}' count outside strings/comments */
+    bool saw_open;    /* saw at least one '{' */
+    int  close_line;  /* line of '}' that returned depth to 0 (-1 if none) */
+    int  close_col;   /* column of that closing '}' */
+} blk_scan_t;
+
+static bool _blk_starts_with_lbrace(const char *s)
+{
+    if (!s)
+    {
+        return false;
+    }
+    while (*s == ' ' || *s == '\t')
+    {
+        s++;
+    }
+    return *s == '{';
+}
+
+static void _blk_scan(const char lines[][FOOL_PMT_MAX], int nlines, blk_scan_t *out)
+{
+    out->depth      = 0;
+    out->saw_open   = false;
+    out->close_line = -1;
+    out->close_col  = -1;
+
+    bool in_bcmt = false;
+    for (int li = 0; li < nlines; li++)
+    {
+        const char *s = lines[li];
+        bool in_str = false;
+        bool in_chr = false;
+        bool esc    = false;
+
+        for (int ci = 0; s[ci] != '\0'; ci++)
+        {
+            char c = s[ci];
+            if (in_bcmt)
+            {
+                if (c == '*' && s[ci + 1] == '/')
+                {
+                    in_bcmt = false;
+                    ci++;
+                }
+                continue;
+            }
+            if (in_str)
+            {
+                if (esc)
+                {
+                    esc = false;
+                }
+                else if (c == '\\')
+                {
+                    esc = true;
+                }
+                else if (c == '"')
+                {
+                    in_str = false;
+                }
+                continue;
+            }
+            if (in_chr)
+            {
+                if (esc)
+                {
+                    esc = false;
+                }
+                else if (c == '\\')
+                {
+                    esc = true;
+                }
+                else if (c == '\'')
+                {
+                    in_chr = false;
+                }
+                continue;
+            }
+
+            if (c == '/' && s[ci + 1] == '/')
+            {
+                break;
+            }
+            if (c == '/' && s[ci + 1] == '*')
+            {
+                in_bcmt = true;
+                ci++;
+                continue;
+            }
+            if (c == '"')
+            {
+                in_str = true;
+                continue;
+            }
+            if (c == '\'')
+            {
+                in_chr = true;
+                continue;
+            }
+            if (c == '{')
+            {
+                out->depth++;
+                out->saw_open   = true;
+                out->close_line = -1;
+                out->close_col  = -1;
+            }
+            else if (c == '}' && out->depth > 0)
+            {
+                out->depth--;
+                if (out->depth == 0)
+                {
+                    out->close_line = li;
+                    out->close_col  = ci;
+                }
+            }
+        }
+    }
+}
 
 static void _pmt_prompt(void)
 {
     con_puts_color(FOOL_PROMPT, THEME_PROMPT);
     con_set_fg(THEME_INPUT);
+}
+
+static void _blk_redraw(int top_row, int nlines, int prev_nlines,
+                        int cur_line, size_t cur_col)
+{
+    int rows = (int)con_get_rows();
+    uint32_t cols = con_get_cols();
+    size_t plen = strlen(FOOL_PROMPT);
+
+    for (int i = 0; i < nlines; i++)
+    {
+        int r = top_row + i;
+        if (r < 0 || r >= rows)
+        {
+            continue;
+        }
+        con_set_fg(THEME_INPUT);
+        con_set_bg(THEME_BG);
+        con_clear_row((uint32_t)r);
+        if (i == 0)
+        {
+            con_set_fg(THEME_PROMPT);
+            con_draw_row_at((uint32_t)r, 0, FOOL_PROMPT, (uint32_t)plen);
+            con_set_fg(THEME_INPUT);
+            con_draw_row_at((uint32_t)r, (uint32_t)plen,
+                            _blk_lines[0], (uint32_t)strlen(_blk_lines[0]));
+        }
+        else
+        {
+            con_draw_row_at((uint32_t)r, 0,
+                            _blk_lines[i], (uint32_t)strlen(_blk_lines[i]));
+        }
+    }
+
+    for (int i = nlines; i < prev_nlines; i++)
+    {
+        int r = top_row + i;
+        if (r >= 0 && r < rows)
+        {
+            con_set_fg(THEME_INPUT);
+            con_set_bg(THEME_BG);
+            con_clear_row((uint32_t)r);
+        }
+    }
+
+    int crow = top_row + cur_line;
+    if (crow < 0)
+    {
+        crow = 0;
+    }
+    if (crow >= rows)
+    {
+        crow = rows - 1;
+    }
+    uint32_t ccol = (uint32_t)((cur_line == 0) ? (plen + cur_col) : cur_col);
+    if (cols > 0 && ccol >= cols)
+    {
+        ccol = cols - 1;
+    }
+    con_set_cursor(ccol, (uint32_t)crow);
+    compositor_wake();
+}
+
+static char *_fool_block_edit(int top_row, const char *first_line, size_t split_idx)
+{
+    size_t flen = strlen(first_line);
+    if (split_idx > flen)
+    {
+        split_idx = flen;
+    }
+
+    memcpy(_blk_lines[0], first_line, split_idx);
+    _blk_lines[0][split_idx] = '\0';
+    memcpy(_blk_lines[1], first_line + split_idx, flen - split_idx + 1);
+
+    int nlines      = 2;
+    int prev_nlines = 1;
+    int cur_line    = 1;
+    size_t cur_col  = 0;
+
+    if (top_row + nlines > (int)con_get_rows())
+    {
+        con_set_cursor(0, con_get_rows() - 1);
+        con_putchar('\n');
+        top_row--;
+    }
+
+    _blk_redraw(top_row, nlines, prev_nlines, cur_line, cur_col);
+    prev_nlines = nlines;
+
+    for (;;)
+    {
+        event_t ev = event_poll(&task_current()->events);
+        if (ev.type == EV_NONE)
+        {
+            task_sleep();
+            continue;
+        }
+        if (ev.type == EV_MOUSE_SCROLL)
+        {
+            if (ev.mouse_scroll.delta < 0)
+            {
+                con_scroll_fwd(3);
+            }
+            else if (ev.mouse_scroll.delta > 0)
+            {
+                con_scroll_back(3);
+            }
+            continue;
+        }
+        if (ev.type == EV_MSG)
+        {
+            if (ev.msg.code == MSG_WM_WINDOW_DESTROYED && ev.msg.arg1 != 0)
+            {
+                win_destroy_id((uint32_t)ev.msg.arg1);
+            }
+            continue;
+        }
+        if (ev.type != EV_KEY_PRESS)
+        {
+            continue;
+        }
+
+        uint8_t sc   = ev.key.scancode;
+        char    ch   = ev.key.ascii;
+        uint8_t mods = ev.key.modifiers;
+
+        /* Escape or Ctrl+C (without Shift) cancels block cleanly */
+        if (sc == SC_ESCAPE ||
+            ((mods & MOD_CTRL) && !(mods & MOD_SHIFT) && (sc == 0x2E || ch == 'c' || ch == 'C')))
+        {
+            int last_row = top_row + nlines - 1;
+            if (last_row < 0)
+            {
+                last_row = 0;
+            }
+            if (last_row >= (int)con_get_rows())
+            {
+                last_row = (int)con_get_rows() - 1;
+            }
+            con_set_cursor(0, (uint32_t)last_row);
+            con_putchar('\n');
+            con_puts("^C\n");
+            char *empty = (char *)malloc(2);
+            if (!empty)
+            {
+                return (0);
+            }
+            empty[0] = '\n';
+            empty[1] = '\0';
+            return empty;
+        }
+
+        switch (sc)
+        {
+        case SC_ENTER:
+        {
+            blk_scan_t scan;
+            _blk_scan(_blk_lines, nlines, &scan);
+
+            if (scan.saw_open && scan.depth == 0 && scan.close_line >= 0 &&
+                (cur_line > scan.close_line ||
+                 (cur_line == scan.close_line && (int)cur_col > scan.close_col)))
+            {
+                int last_row = top_row + nlines - 1;
+                if (last_row < 0)
+                {
+                    last_row = 0;
+                }
+                if (last_row >= (int)con_get_rows())
+                {
+                    last_row = (int)con_get_rows() - 1;
+                }
+                con_set_cursor(0, (uint32_t)last_row);
+                con_putchar('\n');
+
+                size_t total = 0;
+                for (int i = 0; i < nlines; i++)
+                {
+                    total += strlen(_blk_lines[i]) + 1;
+                }
+                char *out = (char *)malloc(total + 1);
+                if (!out)
+                {
+                    return (0);
+                }
+                size_t pos = 0;
+                for (int i = 0; i < nlines; i++)
+                {
+                    size_t l = strlen(_blk_lines[i]);
+                    memcpy(out + pos, _blk_lines[i], l);
+                    pos += l;
+                    out[pos++] = '\n';
+                }
+                out[pos] = '\0';
+                return out;
+            }
+
+            if (nlines < FOOL_BLK_MAX_LINES)
+            {
+                for (int i = nlines; i > cur_line + 1; i--)
+                {
+                    memcpy(_blk_lines[i], _blk_lines[i - 1], FOOL_PMT_MAX);
+                }
+                size_t tail = strlen(_blk_lines[cur_line]) - cur_col;
+                memcpy(_blk_lines[cur_line + 1], &_blk_lines[cur_line][cur_col], tail + 1);
+                _blk_lines[cur_line][cur_col] = '\0';
+                nlines++;
+                cur_line++;
+                cur_col = 0;
+
+                if (top_row + nlines > (int)con_get_rows())
+                {
+                    con_set_cursor(0, con_get_rows() - 1);
+                    con_putchar('\n');
+                    top_row--;
+                }
+                _blk_redraw(top_row, nlines, prev_nlines, cur_line, cur_col);
+                prev_nlines = nlines;
+            }
+            break;
+        }
+
+        case SC_UP_ARROW:
+            if (cur_line > 0)
+            {
+                cur_line--;
+                size_t len = strlen(_blk_lines[cur_line]);
+                if (cur_col > len)
+                {
+                    cur_col = len;
+                }
+                _blk_redraw(top_row, nlines, prev_nlines, cur_line, cur_col);
+            }
+            break;
+
+        case SC_DOWN_ARROW:
+            if (cur_line + 1 < nlines)
+            {
+                cur_line++;
+                size_t len = strlen(_blk_lines[cur_line]);
+                if (cur_col > len)
+                {
+                    cur_col = len;
+                }
+                _blk_redraw(top_row, nlines, prev_nlines, cur_line, cur_col);
+            }
+            break;
+
+        case SC_LEFT_ARROW:
+            if (cur_col > 0)
+            {
+                cur_col--;
+                _blk_redraw(top_row, nlines, prev_nlines, cur_line, cur_col);
+            }
+            else if (cur_line > 0)
+            {
+                cur_line--;
+                cur_col = strlen(_blk_lines[cur_line]);
+                _blk_redraw(top_row, nlines, prev_nlines, cur_line, cur_col);
+            }
+            break;
+
+        case SC_RIGHT_ARROW:
+        {
+            size_t len = strlen(_blk_lines[cur_line]);
+            if (cur_col < len)
+            {
+                cur_col++;
+                _blk_redraw(top_row, nlines, prev_nlines, cur_line, cur_col);
+            }
+            else if (cur_line + 1 < nlines)
+            {
+                cur_line++;
+                cur_col = 0;
+                _blk_redraw(top_row, nlines, prev_nlines, cur_line, cur_col);
+            }
+            break;
+        }
+
+        case SC_HOME:
+            cur_col = 0;
+            _blk_redraw(top_row, nlines, prev_nlines, cur_line, cur_col);
+            break;
+
+        case SC_END:
+            cur_col = strlen(_blk_lines[cur_line]);
+            _blk_redraw(top_row, nlines, prev_nlines, cur_line, cur_col);
+            break;
+
+        case SC_BACKSPACE:
+            if (cur_col > 0)
+            {
+                size_t len = strlen(_blk_lines[cur_line]);
+                cur_col--;
+                memmove(&_blk_lines[cur_line][cur_col],
+                        &_blk_lines[cur_line][cur_col + 1],
+                        len - cur_col);
+                _blk_redraw(top_row, nlines, prev_nlines, cur_line, cur_col);
+            }
+            else if (cur_line > 0)
+            {
+                size_t prev_len = strlen(_blk_lines[cur_line - 1]);
+                size_t cur_len  = strlen(_blk_lines[cur_line]);
+                if (prev_len + cur_len < FOOL_PMT_MAX)
+                {
+                    memcpy(&_blk_lines[cur_line - 1][prev_len],
+                           _blk_lines[cur_line], cur_len + 1);
+                    for (int i = cur_line; i + 1 < nlines; i++)
+                    {
+                        memcpy(_blk_lines[i], _blk_lines[i + 1], FOOL_PMT_MAX);
+                    }
+                    nlines--;
+                    cur_line--;
+                    cur_col = prev_len;
+                    _blk_redraw(top_row, nlines, prev_nlines, cur_line, cur_col);
+                    prev_nlines = nlines;
+                }
+            }
+            break;
+
+        case SC_DELETE:
+        {
+            size_t len = strlen(_blk_lines[cur_line]);
+            if (cur_col < len)
+            {
+                memmove(&_blk_lines[cur_line][cur_col],
+                        &_blk_lines[cur_line][cur_col + 1],
+                        len - cur_col);
+                _blk_redraw(top_row, nlines, prev_nlines, cur_line, cur_col);
+            }
+            else if (cur_line + 1 < nlines)
+            {
+                size_t next_len = strlen(_blk_lines[cur_line + 1]);
+                if (len + next_len < FOOL_PMT_MAX)
+                {
+                    memcpy(&_blk_lines[cur_line][len],
+                           _blk_lines[cur_line + 1], next_len + 1);
+                    for (int i = cur_line + 1; i + 1 < nlines; i++)
+                    {
+                        memcpy(_blk_lines[i], _blk_lines[i + 1], FOOL_PMT_MAX);
+                    }
+                    nlines--;
+                    _blk_redraw(top_row, nlines, prev_nlines, cur_line, cur_col);
+                    prev_nlines = nlines;
+                }
+            }
+            break;
+        }
+
+        case SC_TAB:
+        {
+            size_t len = strlen(_blk_lines[cur_line]);
+            size_t add = 4;
+            if (len + add >= FOOL_PMT_MAX)
+            {
+                add = (FOOL_PMT_MAX - 1 > len) ? (FOOL_PMT_MAX - 1 - len) : 0;
+            }
+            if (add > 0)
+            {
+                memmove(&_blk_lines[cur_line][cur_col + add],
+                        &_blk_lines[cur_line][cur_col], len - cur_col + 1);
+                for (size_t k = 0; k < add; k++)
+                {
+                    _blk_lines[cur_line][cur_col + k] = ' ';
+                }
+                cur_col += add;
+                _blk_redraw(top_row, nlines, prev_nlines, cur_line, cur_col);
+            }
+            break;
+        }
+
+        default:
+            if (ch >= ' ' && !(mods & (MOD_CTRL | MOD_ALT)))
+            {
+                size_t len = strlen(_blk_lines[cur_line]);
+                if (len < FOOL_PMT_MAX - 1)
+                {
+                    memmove(&_blk_lines[cur_line][cur_col + 1],
+                            &_blk_lines[cur_line][cur_col], len - cur_col + 1);
+                    _blk_lines[cur_line][cur_col] = ch;
+                    cur_col++;
+                    _blk_redraw(top_row, nlines, prev_nlines, cur_line, cur_col);
+                }
+            }
+            break;
+        }
+    }
+}
+
+static const char *_strip_prompt_prefix(const char *line)
+{
+    size_t plen = strlen(FOOL_PROMPT);
+    if (strncmp(line, FOOL_PROMPT, plen) == 0)
+    {
+        return line + plen;
+    }
+    const char *p = line;
+    while (*p == ' ')
+    {
+        p++;
+    }
+    if (p[0] == '-' && p[1] == '>' && p[2] == ':')
+    {
+        return p + 3;
+    }
+    return line;
 }
 
 static void _pmt_redraw(void)
@@ -1201,6 +1730,8 @@ static char *fool_pmt(void *userdata)
 
     keyboard_flush_state();
     _pmt_prompt();
+    uint32_t pmt_row = con_get_cy();
+    size_t   plen    = strlen(FOOL_PROMPT);
 
     memset(_pmt_buf, 0, FOOL_PMT_MAX);
     _pmt_idx = 0;
@@ -1244,8 +1775,29 @@ static char *fool_pmt(void *userdata)
             continue;
         }
 
-        uint8_t sc = ev.key.scancode;
-        char    ch = ev.key.ascii;
+        uint8_t  sc      = ev.key.scancode;
+        char     ch      = ev.key.ascii;
+        uint8_t  mods    = ev.key.modifiers;
+        uint32_t cur_cy  = con_get_cy();
+        uint32_t cur_cx  = con_get_cx();
+        bool     roaming = (cur_cy < pmt_row);
+
+        /* Ctrl+C (without Shift) cancels prompt line cleanly */
+        if ((mods & MOD_CTRL) && !(mods & MOD_SHIFT) && (sc == 0x2E || ch == 'c' || ch == 'C'))
+        {
+            _pmt_sel_anchor = -1;
+            con_set_cursor(0, pmt_row);
+            con_putchar('\n');
+            con_puts("^C\n");
+            char *empty = (char *)malloc(2);
+            if (!empty)
+            {
+                return (0);
+            }
+            empty[0] = '\n';
+            empty[1] = '\0';
+            return empty;
+        }
 
         switch (sc)
         {
@@ -1253,6 +1805,37 @@ static char *fool_pmt(void *userdata)
         case SC_ENTER:
         {
             _pmt_sel_anchor = -1;
+
+            if (roaming)
+            {
+                char row_buf[FOOL_PMT_MAX];
+                con_read_row(cur_cy, row_buf, sizeof(row_buf));
+                const char *stripped = _strip_prompt_prefix(row_buf);
+                strncpy(_pmt_buf, stripped, FOOL_PMT_MAX - 1);
+                _pmt_buf[FOOL_PMT_MAX - 1] = '\0';
+                _pmt_idx = strlen(_pmt_buf);
+
+                con_set_cursor(0, pmt_row);
+                con_clear_row_from(0);
+                con_set_cursor(0, pmt_row);
+                _pmt_prompt();
+                con_set_fg(THEME_INPUT);
+                con_puts(_pmt_buf);
+            }
+
+            if ((_fool_cc == (0) || _fool_cc->brace_depth == 0) &&
+                _blk_starts_with_lbrace(_pmt_buf))
+            {
+                char one[1][FOOL_PMT_MAX];
+                blk_scan_t scan;
+                memcpy(one[0], _pmt_buf, FOOL_PMT_MAX);
+                _blk_scan(one, 1, &scan);
+                if (scan.depth > 0)
+                {
+                    return _fool_block_edit((int)pmt_row, _pmt_buf, _pmt_idx);
+                }
+            }
+
             con_putchar('\n');
             _pmt_store_history();
 
@@ -1269,7 +1852,16 @@ static char *fool_pmt(void *userdata)
         }
 
         case SC_BACKSPACE:
-            if (_pmt_delete_selection())
+            if (roaming)
+            {
+                if (cur_cx > 0)
+                {
+                    con_row_delete_char(cur_cy, cur_cx - 1);
+                    con_set_cursor(cur_cx - 1, cur_cy);
+                    compositor_wake();
+                }
+            }
+            else if (_pmt_delete_selection())
             {
                 _pmt_redraw();
             }
@@ -1284,7 +1876,12 @@ static char *fool_pmt(void *userdata)
             break;
 
         case SC_DELETE:
-            if (_pmt_delete_selection())
+            if (roaming)
+            {
+                con_row_delete_char(cur_cy, cur_cx);
+                compositor_wake();
+            }
+            else if (_pmt_delete_selection())
             {
                 _pmt_redraw();
             }
@@ -1299,45 +1896,90 @@ static char *fool_pmt(void *userdata)
 
         case SC_UP_ARROW:
             _pmt_sel_anchor = -1;
-            if (_hist_count > 0)
+            if (mods & MOD_CTRL)
             {
-                if (_hist_browse == -1)
+                if (_hist_count > 0)
                 {
-                    _hist_browse = (int)_hist_write - 1;
+                    if (_hist_browse == -1)
+                    {
+                        _hist_browse = (int)_hist_write - 1;
+                    }
+                    else
+                    {
+                        _hist_browse--;
+                    }
+                    if (_hist_browse < 0)
+                    {
+                        _hist_browse = (int)_hist_count - 1;
+                    }
+                    con_set_cursor(0, pmt_row);
+                    memset(_pmt_buf, 0, FOOL_PMT_MAX);
+                    strcpy(_pmt_buf, _hist[_hist_browse]);
+                    _pmt_idx = strlen(_pmt_buf);
+                    _pmt_redraw();
                 }
-                else
-                {
-                    _hist_browse--;
-                }
-                if (_hist_browse < 0)
-                {
-                    _hist_browse = (int)_hist_count - 1;
-                }
-                memset(_pmt_buf, 0, FOOL_PMT_MAX);
-                strcpy(_pmt_buf, _hist[_hist_browse]);
-                _pmt_idx = strlen(_pmt_buf);
-                _pmt_redraw();
+            }
+            else if (cur_cy > 0)
+            {
+                con_set_cursor(cur_cx, cur_cy - 1);
+                compositor_wake();
             }
             break;
 
         case SC_DOWN_ARROW:
             _pmt_sel_anchor = -1;
-            if (_hist_count > 0 && _hist_browse != -1)
+            if (mods & MOD_CTRL)
             {
-                _hist_browse++;
-                if (_hist_browse >= (int)_hist_count)
+                if (_hist_count > 0 && _hist_browse != -1)
                 {
-                    _hist_browse = 0;
+                    _hist_browse++;
+                    if (_hist_browse >= (int)_hist_count)
+                    {
+                        _hist_browse = 0;
+                    }
+                    con_set_cursor(0, pmt_row);
+                    memset(_pmt_buf, 0, FOOL_PMT_MAX);
+                    strcpy(_pmt_buf, _hist[_hist_browse]);
+                    _pmt_idx = strlen(_pmt_buf);
+                    _pmt_redraw();
                 }
-                memset(_pmt_buf, 0, FOOL_PMT_MAX);
-                strcpy(_pmt_buf, _hist[_hist_browse]);
-                _pmt_idx = strlen(_pmt_buf);
-                _pmt_redraw();
+            }
+            else if (cur_cy < pmt_row)
+            {
+                uint32_t ny = cur_cy + 1;
+                if (ny == pmt_row)
+                {
+                    size_t len = strlen(_pmt_buf);
+                    uint32_t nx = cur_cx;
+                    if (nx < plen)
+                    {
+                        nx = (uint32_t)plen;
+                    }
+                    if (nx > plen + len)
+                    {
+                        nx = (uint32_t)(plen + len);
+                    }
+                    _pmt_idx = nx - plen;
+                    con_set_cursor(nx, pmt_row);
+                }
+                else
+                {
+                    con_set_cursor(cur_cx, ny);
+                }
+                compositor_wake();
             }
             break;
 
         case SC_LEFT_ARROW:
-            if (ev.key.modifiers & MOD_SHIFT)
+            if (roaming)
+            {
+                if (cur_cx > 0)
+                {
+                    con_set_cursor(cur_cx - 1, cur_cy);
+                    compositor_wake();
+                }
+            }
+            else if (mods & MOD_SHIFT)
             {
                 if (_pmt_sel_anchor < 0)
                 {
@@ -1362,14 +2004,22 @@ static char *fool_pmt(void *userdata)
                 else if (_pmt_idx > 0)
                 {
                     _pmt_idx--;
-                    con_set_cursor(strlen(FOOL_PROMPT) + _pmt_idx, con_get_cy());
+                    con_set_cursor((uint32_t)(plen + _pmt_idx), pmt_row);
                     compositor_wake();
                 }
             }
             break;
 
         case SC_RIGHT_ARROW:
-            if (ev.key.modifiers & MOD_SHIFT)
+            if (roaming)
+            {
+                if (cur_cx + 1 < con_get_cols())
+                {
+                    con_set_cursor(cur_cx + 1, cur_cy);
+                    compositor_wake();
+                }
+            }
+            else if (mods & MOD_SHIFT)
             {
                 if (_pmt_sel_anchor < 0)
                 {
@@ -1394,7 +2044,7 @@ static char *fool_pmt(void *userdata)
                 else if (_pmt_idx < strlen(_pmt_buf))
                 {
                     _pmt_idx++;
-                    con_set_cursor(strlen(FOOL_PROMPT) + _pmt_idx, con_get_cy());
+                    con_set_cursor((uint32_t)(plen + _pmt_idx), pmt_row);
                     compositor_wake();
                 }
             }
@@ -1402,11 +2052,21 @@ static char *fool_pmt(void *userdata)
 
         case SC_ESCAPE:
             _pmt_sel_anchor = -1;
+            if (roaming)
+            {
+                con_set_cursor((uint32_t)(plen + _pmt_idx), pmt_row);
+                compositor_wake();
+            }
             break;
 
         case SC_HOME:
             _pmt_sel_anchor = -1;
-            if (_pmt_idx > 0)
+            if (roaming)
+            {
+                con_set_cursor(0, cur_cy);
+                compositor_wake();
+            }
+            else if (_pmt_idx > 0)
             {
                 _pmt_idx = 0;
                 _pmt_redraw();
@@ -1416,17 +2076,35 @@ static char *fool_pmt(void *userdata)
         case SC_END:
         {
             _pmt_sel_anchor = -1;
-            size_t len = strlen(_pmt_buf);
-            if (_pmt_idx < len)
+            if (roaming)
             {
-                _pmt_idx = len;
-                _pmt_redraw();
+                char row_buf[FOOL_PMT_MAX];
+                uint32_t rlen = con_read_row(cur_cy, row_buf, sizeof(row_buf));
+                if (rlen >= con_get_cols() && con_get_cols() > 0)
+                {
+                    rlen = con_get_cols() - 1;
+                }
+                con_set_cursor(rlen, cur_cy);
+                compositor_wake();
+            }
+            else
+            {
+                size_t len = strlen(_pmt_buf);
+                if (_pmt_idx < len)
+                {
+                    _pmt_idx = len;
+                    _pmt_redraw();
+                }
             }
             break;
         }
 
         case SC_TAB:
         {
+            if (roaming)
+            {
+                break;
+            }
             _pmt_sel_anchor = -1;
             /* extract identifier prefix ending at cursor (including ns::) */
             size_t end = _pmt_idx;
@@ -1450,13 +2128,13 @@ static char *fool_pmt(void *userdata)
             }
 
             char prefix[64];
-            size_t plen = end - start;
-            if (plen >= sizeof(prefix))
+            size_t pflen = end - start;
+            if (pflen >= sizeof(prefix))
             {
-                plen = sizeof(prefix) - 1;
+                pflen = sizeof(prefix) - 1;
             }
-            memcpy(prefix, &_pmt_buf[start], plen);
-            prefix[plen] = '\0';
+            memcpy(prefix, &_pmt_buf[start], pflen);
+            prefix[pflen] = '\0';
 
             hash_entry_t *matches[32];
             int nmatches = hash_prefix_match(task_current()->ht, prefix,
@@ -1495,7 +2173,7 @@ static char *fool_pmt(void *userdata)
                 }
 
                 /* extend to common prefix if longer than typed prefix */
-                if (common > plen)
+                if (common > pflen)
                 {
                     size_t tail = strlen(_pmt_buf) - end;
                     if (common + tail + start < FOOL_PMT_MAX)
@@ -1517,26 +2195,39 @@ static char *fool_pmt(void *userdata)
                     }
                     con_putchar('\n');
                     _pmt_prompt();
+                    pmt_row = con_get_cy();
                     con_set_fg(THEME_INPUT);
                     con_puts(_pmt_buf);
-                    con_set_cursor(strlen(FOOL_PROMPT) + _pmt_idx, con_get_cy());
+                    con_set_cursor((uint32_t)(plen + _pmt_idx), pmt_row);
                 }
             }
             break;
         }
 
         default:
-            if (ch != 0 && strlen(_pmt_buf) < FOOL_PMT_MAX - 1)
+            if (ch >= ' ' && !(mods & (MOD_CTRL | MOD_ALT)))
             {
-                _pmt_delete_selection();
-                size_t len = strlen(_pmt_buf);
-                for (size_t i = len + 1; i > _pmt_idx; i--)
+                if (roaming)
                 {
-                    _pmt_buf[i] = _pmt_buf[i - 1];
+                    con_row_insert_char(cur_cy, cur_cx, ch, THEME_INPUT, THEME_BG);
+                    if (cur_cx + 1 < con_get_cols())
+                    {
+                        con_set_cursor(cur_cx + 1, cur_cy);
+                    }
+                    compositor_wake();
                 }
-                _pmt_buf[_pmt_idx] = ch;
-                _pmt_idx++;
-                _pmt_redraw();
+                else if (strlen(_pmt_buf) < FOOL_PMT_MAX - 1)
+                {
+                    _pmt_delete_selection();
+                    size_t len = strlen(_pmt_buf);
+                    for (size_t i = len + 1; i > _pmt_idx; i--)
+                    {
+                        _pmt_buf[i] = _pmt_buf[i - 1];
+                    }
+                    _pmt_buf[_pmt_idx] = ch;
+                    _pmt_idx++;
+                    _pmt_redraw();
+                }
             }
             break;
         }

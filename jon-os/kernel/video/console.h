@@ -36,6 +36,13 @@ void con_redraw_row_from(uint32_t col, const char *buf, uint32_t len);
 /* clear from column to end of current row */
 void con_clear_row_from(uint32_t col);
 
+/* direct live-screen row helpers for C64-style editing & multi-line blocks */
+uint32_t con_read_row(uint32_t row, char *out, uint32_t max_len);
+void     con_draw_row_at(uint32_t row, uint32_t col, const char *buf, uint32_t len);
+void     con_clear_row(uint32_t row);
+void     con_row_insert_char(uint32_t row, uint32_t col, char ch, color_t fg, color_t bg);
+void     con_row_delete_char(uint32_t row, uint32_t col);
+
 /* blinking block caret -- call from compositor task */
 void con_caret_tick(void);
 void con_render(void);

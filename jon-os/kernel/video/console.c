@@ -574,6 +574,99 @@ void con_clear_row_from(uint32_t col)
     }
 }
 
+uint32_t con_read_row(uint32_t row, char *out, uint32_t max_len)
+{
+    if (!out || max_len == 0 || row >= con_rows)
+    {
+        if (out && max_len > 0)
+        {
+            out[0] = '\0';
+        }
+        return 0;
+    }
+
+    uint32_t cols = (con_cols < SB_MAX_COLS) ? con_cols : SB_MAX_COLS;
+    const sb_cell_t *r = live_row(row);
+    uint32_t end = cols;
+
+    while (end > 0 && r[end - 1].ch <= ' ')
+    {
+        end--;
+    }
+
+    uint32_t n = (end < max_len - 1) ? end : (max_len - 1);
+    for (uint32_t i = 0; i < n; i++)
+    {
+        out[i] = (r[i].ch >= ' ') ? (char)r[i].ch : ' ';
+    }
+    out[n] = '\0';
+    return n;
+}
+
+void con_draw_row_at(uint32_t row, uint32_t col, const char *buf, uint32_t len)
+{
+    if (row >= con_rows || !buf)
+    {
+        return;
+    }
+    for (uint32_t i = 0; i < len && (col + i) < con_cols; i++)
+    {
+        fb_glyph(col + i, row, (uint8_t)buf[i], con_fg, con_bg);
+    }
+}
+
+void con_clear_row(uint32_t row)
+{
+    if (row >= con_rows)
+    {
+        return;
+    }
+    for (uint32_t i = 0; i < con_cols; i++)
+    {
+        fb_glyph(i, row, ' ', con_fg, con_bg);
+    }
+}
+
+void con_row_insert_char(uint32_t row, uint32_t col, char ch, color_t fg, color_t bg)
+{
+    uint32_t cols = (con_cols < SB_MAX_COLS) ? con_cols : SB_MAX_COLS;
+    if (row >= con_rows || col >= cols)
+    {
+        return;
+    }
+
+    sb_cell_t *r = live_row(row);
+    for (uint32_t c = cols - 1; c > col; c--)
+    {
+        r[c] = r[c - 1];
+    }
+    r[col].ch = (uint8_t)ch;
+    r[col].fg = fg;
+    r[col].bg = bg;
+    sb_offset = 0;
+    _con_touch();
+}
+
+void con_row_delete_char(uint32_t row, uint32_t col)
+{
+    uint32_t cols = (con_cols < SB_MAX_COLS) ? con_cols : SB_MAX_COLS;
+    if (row >= con_rows || col >= cols)
+    {
+        return;
+    }
+
+    sb_cell_t *r = live_row(row);
+    for (uint32_t c = col; c + 1 < cols; c++)
+    {
+        r[c] = r[c + 1];
+    }
+    r[cols - 1].ch = ' ';
+    r[cols - 1].fg = con_fg;
+    r[cols - 1].bg = con_bg;
+    sb_offset = 0;
+    _con_touch();
+}
+
 
 /* ---- blinking block caret -- called from compositor task ---- */
 /* No pixel manipulation here.  We just track blink state and mark

@@ -7,9 +7,13 @@
 *//*************************************************************************************/
 
 #include "lang/lang.h"
+#include "include/export.h"
+#include "task/task.h"
 #include "stdlib/stdlib.h"
 #include "stdlib/string.h"
-#include "sym/sym.h"
+#include "stdlib/stdio.h"
+#include "video/console.h"
+#include "video/color.h"
 
 /* ---- local strdup (freestanding -- no libc) ---- */
 
@@ -477,56 +481,235 @@ static void _import_sig_params(hash_fun_t *hf, const char *sig)
     }
 }
 
-/* ==== Import C-registered symbols from sym_table_t ==== */
+/* ==== Import C-registered symbols from .mosl_exports section ==== */
 
-void hash_import_sym_table(hash_table_t *ht, void *sym_tbl)
+u32 hash_import_exports(hash_table_t *ht)
 {
-    sym_table_t *st = (sym_table_t *)sym_tbl;
-    if (!st)
+    if (!ht)
+    {
+        return 0;
+    }
+
+    u32 count = 0;
+    for (const mosl_export_t *e = __mosl_exports_start; e < __mosl_exports_end; e++)
+    {
+        if (!e->name)
+        {
+            continue;
+        }
+        if (e->type == 0)
+        {
+            hash_fun_t *hf = (hash_fun_t *)malloc(sizeof(hash_fun_t));
+            if (!hf)
+            {
+                continue;
+            }
+            memset(hf, 0, sizeof(hash_fun_t));
+            hf->str = _str_dup(e->name);
+            hf->type = HTT_FUN;
+            hf->flags = Ff_C_IMPORT;
+            hf->exe_addr = (void *)(uintptr_t)e->addr;
+            if (e->sig && e->sig[0])
+            {
+                _import_sig_params(hf, e->sig);
+            }
+            else
+            {
+                hf->flags |= Ff_NO_SIG;
+            }
+            hash_add(hf, ht);
+            count++;
+        }
+        else if (e->type == 1)
+        {
+            hash_glbl_var_t *hv = (hash_glbl_var_t *)malloc(sizeof(hash_glbl_var_t));
+            if (!hv)
+            {
+                continue;
+            }
+            memset(hv, 0, sizeof(hash_glbl_var_t));
+            hv->str = _str_dup(e->name);
+            hv->type = HTT_GLBL_VAR;
+            hv->data_addr = (void *)(uintptr_t)e->addr;
+            hash_add(hv, ht);
+            count++;
+        }
+    }
+    return count;
+}
+
+u64 hash_lookup_export_addr(const char *name)
+{
+    if (!name)
+    {
+        return 0;
+    }
+    for (const mosl_export_t *e = __mosl_exports_start; e < __mosl_exports_end; e++)
+    {
+        if (e->type == 0 && e->name && strcmp(e->name, name) == 0)
+        {
+            return e->addr;
+        }
+    }
+    return 0;
+}
+
+#define HASH_SYM_MASK (HTT_FUN | HTT_GLBL_VAR | HTT_CLASS | HTT_DEFINE_STR)
+
+static bool _hash_is_active_sym(hash_table_t *head, hash_entry_t *e)
+{
+    if (!e || !(e->type & HASH_SYM_MASK) || !e->str)
+    {
+        return false;
+    }
+    return hash_find(e->str, head, HASH_SYM_MASK) == e;
+}
+
+int hash_prefix_match(hash_table_t *ht, const char *prefix,
+                      hash_entry_t **out, int max)
+{
+    if (!ht || !prefix || !out || max <= 0)
+    {
+        return 0;
+    }
+
+    size_t plen = strlen(prefix);
+    int n = 0;
+    for (hash_table_t *cur = ht; cur && n < max; cur = cur->parent)
+    {
+        u64 bucket_count = cur->mask + 1;
+        for (u64 i = 0; i < bucket_count && n < max; i++)
+        {
+            for (hash_entry_t *e = cur->buckets[i]; e && n < max; e = e->next)
+            {
+                if (_hash_is_active_sym(ht, e) && strncmp(e->str, prefix, plen) == 0)
+                {
+                    out[n++] = e;
+                }
+            }
+        }
+    }
+
+    for (int i = 1; i < n; i++)
+    {
+        hash_entry_t *key = out[i];
+        int j = i - 1;
+        while (j >= 0 && strcmp(out[j]->str, key->str) > 0)
+        {
+            out[j + 1] = out[j];
+            j--;
+        }
+        out[j + 1] = key;
+    }
+    return n;
+}
+
+static void _hash_print_entry(hash_entry_t *e)
+{
+    u64 addr = 0;
+    const char *kind = "?";
+    char sig[160];
+    sig[0] = '\0';
+
+    if (e->type & HTT_FUN)
+    {
+        hash_fun_t *hf = (hash_fun_t *)e;
+        addr = (u64)(uintptr_t)hf->exe_addr;
+        kind = "func";
+        sig_render(hf, sig, sizeof(sig));
+    }
+    else if (e->type & HTT_GLBL_VAR)
+    {
+        hash_glbl_var_t *hv = (hash_glbl_var_t *)e;
+        addr = (u64)(uintptr_t)hv->data_addr;
+        kind = (e->type & HTT_CONST_VAL) ? "const" : "var";
+    }
+    else if (e->type & HTT_CLASS)
+    {
+        kind = "type";
+        addr = (u64)((hash_class_t *)e)->size;
+    }
+    else if (e->type & HTT_DEFINE_STR)
+    {
+        kind = "def";
+    }
+
+    cprintf(THEME_ACCENT, "  %016lx", (unsigned long)addr);
+    printf(" %-5s %s", kind, e->str);
+    if (sig[0])
+    {
+        printf("  %s", sig);
+    }
+    printf("\n");
+}
+
+void hash_dump_matching(hash_table_t *ht, const char *query)
+{
+    if (!ht)
     {
         return;
     }
 
-    for (u32 i = 0; i < SYM_HASH_BUCKETS; i++)
+    bool has_q = (query && query[0] != '\0');
+    if (has_q)
     {
-        symbol_t *sym = st->buckets[i];
-        while (sym)
+        hash_entry_t *exact = (hash_entry_t *)hash_find(query, ht, HASH_SYM_MASK);
+        if (exact)
         {
-            if (sym->type == SYM_FUNC)
-            {
-                hash_fun_t *hf = (hash_fun_t *)malloc(sizeof(hash_fun_t));
-                if (!hf)
-                {
-                    sym = sym->chain;
-                    continue;
-                }
-                memset(hf, 0, sizeof(hash_fun_t));
-                hf->str = _str_dup(sym->name);
-                hf->type = HTT_FUN;
-                hf->flags = Ff_C_IMPORT;
-                hf->exe_addr = (void *)sym->addr;
-                if (sym->sig[0])
-                {
-                    _import_sig_params(hf, sym->sig);
-                }
-                hash_add(hf, ht);
-            }
-            else if (sym->type == SYM_VAR)
-            {
-                hash_glbl_var_t *hv = (hash_glbl_var_t *)malloc(sizeof(hash_glbl_var_t));
-                if (!hv)
-                {
-                    sym = sym->chain;
-                    continue;
-                }
-                memset(hv, 0, sizeof(hash_glbl_var_t));
-                hv->str = _str_dup(sym->name);
-                hv->type = HTT_GLBL_VAR;
-                hv->data_addr = (void *)sym->addr;
-                hash_add(hv, ht);
-            }
-            sym = sym->chain;
+            _hash_print_entry(exact);
+            return;
         }
+    }
+
+    size_t qlen = has_q ? strlen(query) : 0;
+    int total = 0;
+    for (hash_table_t *cur = ht; cur; cur = cur->parent)
+    {
+        u64 bucket_count = cur->mask + 1;
+        for (u64 i = 0; i < bucket_count; i++)
+        {
+            for (hash_entry_t *e = cur->buckets[i]; e; e = e->next)
+            {
+                if (_hash_is_active_sym(ht, e) &&
+                    (!has_q || strncmp(e->str, query, qlen) == 0))
+                {
+                    total++;
+                }
+            }
+        }
+    }
+
+    if (has_q && total == 0)
+    {
+        con_puts_color("No symbols matching: ", THEME_ERROR);
+        con_puts(query);
+        con_putchar('\n');
+        return;
+    }
+    if (!has_q)
+    {
+        printf("  (%d symbols total)\n", total);
+    }
+
+    for (hash_table_t *cur = ht; cur; cur = cur->parent)
+    {
+        u64 bucket_count = cur->mask + 1;
+        for (u64 i = 0; i < bucket_count; i++)
+        {
+            for (hash_entry_t *e = cur->buckets[i]; e; e = e->next)
+            {
+                if (_hash_is_active_sym(ht, e) &&
+                    (!has_q || strncmp(e->str, query, qlen) == 0))
+                {
+                    _hash_print_entry(e);
+                }
+            }
+        }
+    }
+
+    if (has_q)
+    {
+        printf("  (%d matches)\n", total);
     }
 }
 
@@ -629,4 +812,86 @@ void sig_render(hash_fun_t *hf, char *buf, u32 buf_size)
     _sig_append_type(hf->return_class, buf, &pos, max);
 
     buf[pos] = '\0';
+}
+
+int lang_list_symbols(const char *prefix, hash_entry_t **out, int max)
+{
+    task_t *cur = task_current();
+    hash_table_t *ht = (cur && cur->ht)
+                     ? (hash_table_t *)cur->ht
+                     : lang_get_root_ht();
+
+    if (!ht || !out || max <= 0)
+    {
+        return 0;
+    }
+
+    return hash_prefix_match(ht, prefix ? prefix : "", out, max);
+}
+
+u64 lang_describe_symbol(const hash_entry_t *e, const char **name_out,
+                         char *sig_buf, u32 sig_cap,
+                         const char **doc_out, const char **file_out, u32 *line_out)
+{
+    const char *doc = "";
+
+    if (!e)
+    {
+        return 0;
+    }
+
+    if (name_out)
+    {
+        *name_out = e->str ? e->str : "";
+    }
+    if (file_out)
+    {
+        *file_out = e->src_file ? e->src_file : "";
+    }
+    if (line_out)
+    {
+        *line_out = e->src_line;
+    }
+
+    if (sig_buf && sig_cap > 0)
+    {
+        sig_buf[0] = '\0';
+    }
+
+    if (e->type & HTT_FUN)
+    {
+        const hash_fun_t *hf = (const hash_fun_t *)e;
+        doc = hf->doc ? hf->doc : "";
+        if (sig_buf && sig_cap > 0)
+        {
+            sig_render((hash_fun_t *)hf, sig_buf, sig_cap);
+        }
+    }
+    else if (e->type & HTT_GLBL_VAR)
+    {
+        const hash_glbl_var_t *gv = (const hash_glbl_var_t *)e;
+        doc = gv->doc ? gv->doc : "";
+        if (sig_buf && sig_cap > 0)
+        {
+            snprintf(sig_buf, sig_cap, "%s",
+                     (gv->var_class && gv->var_class->str) ? gv->var_class->str : "var");
+        }
+    }
+    else if (e->type & HTT_CLASS)
+    {
+        const hash_class_t *hc = (const hash_class_t *)e;
+        doc = hc->doc ? hc->doc : "";
+        if (sig_buf && sig_cap > 0)
+        {
+            snprintf(sig_buf, sig_cap, "class (%lld bytes, %u fields)",
+                     (long long)hc->size, hc->member_cnt);
+        }
+    }
+
+    if (doc_out)
+    {
+        *doc_out = doc;
+    }
+
+    return e->type;
 }

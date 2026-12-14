@@ -16,8 +16,6 @@
 #include "mm/heap.h"
 #include "mm/code_heap.h"
 
-typedef struct sym_table sym_table_t;   /* forward decl (sym/sym.h) */
-typedef struct type_node type_node_t;   /* forward decl (lang/lang_type.h) */
 typedef struct hash_table hash_table_t; /* forward decl (lang/lang.h) */
 typedef struct canvas canvas_t;         /* forward decl (video/canvas.h) */
 typedef struct window window_t;         /* forward decl (video/wm.h) */
@@ -109,11 +107,9 @@ typedef struct task {
     void          *proc_data;           /* opaque subsystem-specific data */
 
     /* --- existing fields (unchanged) --- */
-    sym_table_t   *sym;                 /* per-task symbol table (chained to parent) */
     hash_table_t  *ht;                  /* per-task compiler hash table (parent chain) */
     heap_t         heap;                /* per-task K&R heap (isolates allocs between tasks) */
     code_heap_t    code_heap;           /* per-task JIT code bump allocator */
-    type_node_t   *type_registry;       /* per-task type registry (incremental JIT) */
 
     /* --- output channels (replaces put_char / output_fg) --- */
     task_sink_t    sink[TASK_CHAN_COUNT]; /* [OUT, ERR, DBG] */

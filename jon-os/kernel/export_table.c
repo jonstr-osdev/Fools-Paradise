@@ -36,12 +36,10 @@
 #include "drivers/pci.h"
 #include "mm/pmm.h"
 #include "task/task.h"
-#include "sym/sym.h"
-#include "shell/shell.h"
-#include "shell/commands.h"
 #include "event/event.h"
 #include "fs/fpfs.h"
 #include "ui/ui.h"
+#include "lang/lang.h"
 #include "panic.h"
 #include "proc/fool.h"
 #include "proc/paradise.h"
@@ -55,14 +53,14 @@ extern void     disasm(const char *name);
    ====================================================================== */
 MOSL_EXPORT(con_init);
 MOSL_EXPORT_SIG(con_clear, "() -> U0");
-MOSL_EXPORT(con_putchar);
-MOSL_EXPORT(con_puts);
-MOSL_EXPORT(con_set_fg);
-MOSL_EXPORT(con_set_bg);
+MOSL_EXPORT_SIG(con_putchar, "(u8 c) -> U0");
+MOSL_EXPORT_SIG(con_puts, "(str s) -> U0");
+MOSL_EXPORT_SIG(con_set_fg, "(u32 fg) -> U0");
+MOSL_EXPORT_SIG(con_set_bg, "(u32 bg) -> U0");
 MOSL_EXPORT(con_get_fg);
 MOSL_EXPORT(con_get_bg);
-MOSL_EXPORT(con_putchar_color);
-MOSL_EXPORT(con_puts_color);
+MOSL_EXPORT_SIG(con_putchar_color, "(u8 c, u32 fg, u32 bg) -> U0");
+MOSL_EXPORT_SIG(con_puts_color, "(str s, u32 fg) -> U0");
 MOSL_EXPORT(con_get_cx);
 MOSL_EXPORT(con_get_cy);
 MOSL_EXPORT(con_set_cursor);
@@ -91,9 +89,9 @@ MOSL_EXPORT(cursor_update);
 /* ======================================================================
    stdlib/stdio
    ====================================================================== */
-MOSL_EXPORT(printf);
-MOSL_EXPORT(snprintf);
-MOSL_EXPORT(cprintf);
+MOSL_EXPORT_SIG(printf, "(str fmt, ...) -> U0");
+MOSL_EXPORT_SIG(snprintf, "(ptr buf, u64 size, str fmt, ...) -> i32");
+MOSL_EXPORT_SIG(cprintf, "(u32 fg, str fmt, ...) -> U0");
 
 /* MOSL-callable vprintf/vsnprintf -- takes i64* from va_start, not C va_list */
 MOSL_EXPORT_NAMED("vprintf", mosl_vprintf, (0));
@@ -122,13 +120,13 @@ MOSL_EXPORT(utoa);
    stdlib/stdlib
    ====================================================================== */
 MOSL_EXPORT(mem_init);
-MOSL_EXPORT(malloc);
-MOSL_EXPORT(calloc);
-MOSL_EXPORT(realloc);
-MOSL_EXPORT(free);
+MOSL_EXPORT_SIG(malloc, "(u64 size) -> ptr");
+MOSL_EXPORT_SIG(calloc, "(u64 count, u64 size) -> ptr");
+MOSL_EXPORT_SIG(realloc, "(ptr p, u64 size) -> ptr");
+MOSL_EXPORT_SIG(free, "(ptr p) -> U0");
 MOSL_EXPORT(heap_stats);
-MOSL_EXPORT(srand);
-MOSL_EXPORT(rand);
+MOSL_EXPORT_SIG(srand, "(u32 seed) -> U0");
+MOSL_EXPORT_SIG(rand, "() -> u32");
 
 /* ======================================================================
    arch/idt
@@ -283,29 +281,6 @@ MOSL_EXPORT(task_register_hw_quiesce);
 MOSL_EXPORT(task_clear_hw_quiesce);
 
 /* ======================================================================
-   sym
-   ====================================================================== */
-MOSL_EXPORT(sym_table_new);
-MOSL_EXPORT(sym_register);
-MOSL_EXPORT(sym_lookup);
-MOSL_EXPORT(sym_lookup_local);
-MOSL_EXPORT(sym_dump);
-MOSL_EXPORT(sym_dump_all);
-MOSL_EXPORT(sym_count_all);
-MOSL_EXPORT(sym_set_sig);
-MOSL_EXPORT(sym_type_str);
-MOSL_EXPORT(sym_prefix_match);
-
-/* ======================================================================
-   shell
-   ====================================================================== */
-MOSL_EXPORT(shell_init);
-MOSL_EXPORT(shell_handle_input);
-MOSL_EXPORT(shell_refresh_prompt);
-MOSL_EXPORT(shell_suppress_prompt);
-MOSL_EXPORT(cmd_execute);
-
-/* ======================================================================
    proc
    ====================================================================== */
 MOSL_EXPORT(fool_entry);
@@ -334,9 +309,9 @@ MOSL_EXPORT(msg_get);
 /* ======================================================================
    panic
    ====================================================================== */
-MOSL_EXPORT(panic);
-MOSL_EXPORT(isa_debug_exit);
-MOSL_EXPORT(dbg_log);
+MOSL_EXPORT_SIG(panic, "(str msg) -> U0");
+MOSL_EXPORT_SIG(isa_debug_exit, "(u64 code) -> U0");
+MOSL_EXPORT_SIG(dbg_log, "(str s) -> U0");
 MOSL_EXPORT(dbg_ring_read);
 MOSL_EXPORT(dbg_ring_tail);
 
@@ -476,6 +451,16 @@ MOSL_EXPORT(ui_listbox_set_items);
 MOSL_EXPORT(ui_listbox_get_selected);
 MOSL_EXPORT(ui_widget_alloc);
 MOSL_EXPORT(ui_widget_free);
+
+/* ======================================================================
+   lang symbol / doc reflection
+   ====================================================================== */
+MOSL_EXPORT(lang_get_root_ht);
+MOSL_EXPORT(hash_find);
+MOSL_EXPORT(hash_prefix_match);
+MOSL_EXPORT(sig_render);
+MOSL_EXPORT(lang_list_symbols);
+MOSL_EXPORT(lang_describe_symbol);
 
 /* ======================================================================
    misc

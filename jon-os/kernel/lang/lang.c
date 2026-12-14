@@ -9,7 +9,6 @@
 #include "lang/lang.h"
 #include "drivers/keyboard.h"
 #include "task/task.h"
-#include "sym/sym.h"
 #include "mm/code_heap.h"
 #include "fs/fpfs.h"
 #include "stdlib/stdlib.h"
@@ -150,11 +149,20 @@ void compiler_ctx_del(compiler_ctx_t *cc)
         return;
     }
 
-    /* Free include stack entries */
+    /* Free active owned include source and include stack entries */
+    if (cc->own_src && cc->src)
+    {
+        free(cc->src);
+        cc->src = (0);
+    }
     include_stk_t *stk = cc->include_stk;
     while (stk)
     {
         include_stk_t *next = stk->next;
+        if (stk->own_src && stk->src)
+        {
+            free(stk->src);
+        }
         free(stk);
         stk = next;
     }
@@ -403,10 +411,10 @@ void *lex_stmt_to_bin(compiler_ctx_t *cc, i64 *out_size)
             strncpy(cc->using_namespace, cc->cur_str_buf,
                     sizeof(cc->using_namespace) - 1);
             cc->using_namespace[sizeof(cc->using_namespace) - 1] = '\0';
-            lex(cc);  /* consume namespace name */
+            lex_after_stmt(cc);  /* consume namespace name / peek optional ';' */
             if (cc->token == TOK_SEMICOLON)
             {
-                lex(cc);
+                lex_after_stmt(cc);
             }
         }
         if (out_size)
@@ -595,12 +603,74 @@ void *lex_stmt_to_bin(compiler_ctx_t *cc, i64 *out_size)
 /* exec_cmd_line -- the JIT loop: while (token != EOF) lex_stmt_to_bin  */
 /* ==================================================================== */
 
+/* Advance past a completed statement/block without triggering an early REPL
+   prompt before exec_cmd_line compiles and executes the finished construct. */
+void lex_after_stmt(compiler_ctx_t *cc)
+{
+    if (cc->pmt_fn && cc->brace_depth == 0 && !cc->in_do_body
+        && cc->current_namespace[0] == '\0')
+    {
+        cc->no_pmt++;
+        lex(cc);
+        cc->no_pmt--;
+        return;
+    }
+    lex(cc);
+}
+
+static void _pmt_drain_error(compiler_ctx_t *cc)
+{
+    while (cc->include_stk)
+    {
+        include_stk_t *frame = cc->include_stk;
+        if (cc->own_src && cc->src)
+        {
+            free(cc->src);
+        }
+        cc->src         = frame->src;
+        cc->pos         = frame->pos;
+        cc->filename    = frame->filename;
+        cc->line_num    = frame->line_num;
+        cc->own_src     = frame->own_src;
+        cc->include_stk = frame->next;
+        free(frame);
+    }
+    while (*cc->pos != '\0')
+    {
+        cc->pos++;
+    }
+    cc->error_cnt = 0;
+    cc->brace_depth = 0;
+    cc->in_do_body = 0;
+    cc->current_namespace[0] = '\0';
+    lex(cc);
+}
+
 void exec_cmd_line(compiler_ctx_t *cc)
 {
     lex(cc);
 
-    while (cc->token != TOK_EOF)
+    for (;;)
     {
+        if (cc->token == TOK_EOF)
+        {
+            if (!cc->pmt_fn || cc->pmt_eof || cc->abort_on_error)
+            {
+                break;
+            }
+            if (cc->error_cnt > 0)
+            {
+                cc->total_error_cnt += cc->error_cnt;
+                _pmt_drain_error(cc);
+                continue;
+            }
+            lex(cc);
+            if (cc->token == TOK_EOF && cc->pmt_eof)
+            {
+                break;
+            }
+            continue;
+        }
         /* Stale semicolon left by _expect_semi PMT no-advance:
            just lex forward (this triggers the next PMT prompt
            AFTER the previous statement has already executed). */
@@ -681,16 +751,11 @@ void exec_cmd_line(compiler_ctx_t *cc)
             {
                 break;
             }
-            /* In PMT mode, drain the rest of the current line so leftover
-               tokens don't cascade into the next statement. */
+            /* In PMT mode, drain any open include stack + rest of line so
+               errors (e.g. missing #include) re-prompt instead of exiting. */
             if (cc->pmt_fn)
             {
-                while (*cc->pos != '\0')
-                {
-                    cc->pos++;
-                }
-                cc->error_cnt = 0;
-                lex(cc);
+                _pmt_drain_error(cc);
             }
             else if (cc->pos == pos_before)
             {
@@ -735,8 +800,10 @@ void exec_file(compiler_ctx_t *cc, char *filename)
        we must NOT fall through to the interactive prompt when it ends. */
     char *(*saved_pmt)(void *) = cc->pmt_fn;
     void  *saved_pmt_ud        = cc->pmt_userdata;
+    bool   saved_pmt_eof       = cc->pmt_eof;
     cc->pmt_fn       = (0);
     cc->pmt_userdata = (0);
+    cc->pmt_eof      = false;
 
     lex_include_str(cc, filename, buf);
     lex(cc);
@@ -761,6 +828,7 @@ void exec_file(compiler_ctx_t *cc, char *filename)
 
     cc->pmt_fn       = saved_pmt;
     cc->pmt_userdata = saved_pmt_ud;
+    cc->pmt_eof      = saved_pmt_eof;
 }
 
 /* ==================================================================== */
@@ -779,10 +847,14 @@ void compiler_entry(void *task, char *source, char *filename)
 
     cc->abort_on_error = true;
 
-    g_jit_break = 0;
-    g_jit_abort_task = task_current();
-    g_jit_abort_active = 1;
-    if (k_setjmp(&g_jit_abort_buf) == 0)
+    bool own_abort = !g_jit_abort_active;
+    if (own_abort)
+    {
+        g_jit_break = 0;
+        g_jit_abort_task = task_current();
+        g_jit_abort_active = 1;
+    }
+    if (!own_abort || k_setjmp(&g_jit_abort_buf) == 0)
     {
         exec_cmd_line(cc);
     }
@@ -790,8 +862,11 @@ void compiler_entry(void *task, char *source, char *filename)
     {
         printf("\n*** JIT aborted (Ctrl+Shift+C) ***\n");
     }
-    g_jit_abort_active = 0;
-    g_jit_abort_task = (0);
+    if (own_abort)
+    {
+        g_jit_abort_active = 0;
+        g_jit_abort_task = (0);
+    }
 
     compiler_ctx_del(cc);
 }

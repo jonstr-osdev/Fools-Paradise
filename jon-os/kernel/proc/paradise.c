@@ -22,7 +22,6 @@
 #include "stdlib/stdlib.h"
 #include "task/task.h"
 #include "lang/lang.h"
-#include "sym/sym.h"
 #include "event/event.h"
 #include "drivers/keyboard.h"
 #include "fs/fpfs.h"
@@ -174,7 +173,7 @@ typedef struct paradise_state {
     doc_buffer_t *active_buf;
     u8            mouse_dragging;
     /* ---- autocomplete ---- */
-    symbol_t     *ac_matches[32];
+    hash_entry_t *ac_matches[32];
     u8            ac_active;
     u8            ac_count;
     u8            ac_selected;
@@ -3007,17 +3006,17 @@ static void _ac_trigger(paradise_state_t *s)
         return;
     }
 
-    char prefix[SYM_NAME_MAX];
+    char prefix[64];
     u32 plen = end - start;
-    if (plen >= SYM_NAME_MAX)
+    if (plen >= sizeof(prefix))
     {
-        plen = SYM_NAME_MAX - 1;
+        plen = sizeof(prefix) - 1;
     }
     memcpy(prefix, &ln->text[start], plen);
     prefix[plen] = '\0';
 
-    symbol_t *matches[32];
-    int n = sym_prefix_match(task_current()->sym, prefix, matches, 32);
+    hash_entry_t *matches[32];
+    int n = hash_prefix_match(task_current()->ht, prefix, matches, 32);
     if (n == 0)
     {
         return;
@@ -3026,7 +3025,7 @@ static void _ac_trigger(paradise_state_t *s)
     if (n == 1)
     {
         /* single match -- complete inline */
-        _ac_apply_completion(s, buf, buf->cursor_row, start, end, matches[0]->name);
+        _ac_apply_completion(s, buf, buf->cursor_row, start, end, matches[0]->str);
         return;
     }
 
@@ -3056,7 +3055,7 @@ static void _ac_insert(paradise_state_t *s)
         return;
     }
 
-    const char *name = s->ac_matches[s->ac_selected]->name;
+    const char *name = s->ac_matches[s->ac_selected]->str;
     u32 old_end = s->ac_col + s->ac_plen;
     _ac_apply_completion(s, buf, s->ac_row, s->ac_col, old_end, name);
     s->ac_active = 0;
@@ -3091,7 +3090,7 @@ static void _ac_render_popup(paradise_state_t *s, doc_buffer_t *buf, canvas_t *c
     u32 max_name_len = 0;
     for (u32 i = 0; i < max_show; i++)
     {
-        u32 nlen = (u32)strlen(s->ac_matches[i]->name);
+        u32 nlen = (u32)strlen(s->ac_matches[i]->str);
         if (nlen > max_name_len)
         {
             max_name_len = nlen;
@@ -3134,7 +3133,7 @@ static void _ac_render_popup(paradise_state_t *s, doc_buffer_t *buf, canvas_t *c
 
         /* draw name */
         canvas_text_px(cvs, popup_x + UI_GLYPH_W, ry + UI_PAD / 2,
-                   s->ac_matches[i]->name, fg, bg);
+                   s->ac_matches[i]->str, fg, bg);
     }
 
     /* border */
@@ -3198,11 +3197,11 @@ static void _goto_definition(paradise_state_t *s, doc_buffer_t *buf, u32 vis_row
         return;
     }
 
-    char name[SYM_NAME_MAX];
+    char name[64];
     u32 nlen = end - start;
-    if (nlen >= SYM_NAME_MAX)
+    if (nlen >= sizeof(name))
     {
-        nlen = SYM_NAME_MAX - 1;
+        nlen = sizeof(name) - 1;
     }
     memcpy(name, &ln->text[start], nlen);
     name[nlen] = '\0';

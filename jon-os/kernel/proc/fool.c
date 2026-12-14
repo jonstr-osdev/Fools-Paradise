@@ -14,10 +14,7 @@
 #include "proc/fool.h"
 #include "proc/paradise.h"
 #include "arch/asm.h"
-#include "shell/shell.h"
-#include "shell/commands.h"
 #include "task/task.h"
-#include "sym/sym.h"
 #include "lang/lang.h"
 #include "video/console.h"
 #include "video/canvas.h"
@@ -49,6 +46,8 @@
 
 extern uint32_t get_framebuffer(void);
 extern void disasm(const char *name);
+
+#define FOOL_PMT_MAX 256
 
 static bool g_fool_00_init_completed = false;
 static compiler_ctx_t *_fool_cc = (0);
@@ -137,14 +136,14 @@ static void tprintf(const char *fmt, ...)
 /* List all symbols reachable from the current task (local + parent chain) */
 static void sym_list(void)
 {
-    sym_dump_all(task_current()->sym);
+    hash_dump_matching(task_current()->ht, "");
 }
 
 /* Remove a named symbol from the current task's table.
  * After forget("x"), the next compilation will treat x as a fresh var. */
 static void forget(const char *name)
 {
-    sym_forget(task_current()->sym, name);
+    lang_forget(name);
 }
 
 /* Reset Fool's compiler state back to the post-init checkpoint.
@@ -249,46 +248,62 @@ static void fool_reset(void)
     cprintf(COL_GREEN, "reset: OK (seq checkpoint %u)\n", _init_seq_checkpoint);
 }
 
-/* Load and compile a source file from FPFS into the current task's symbol table.
-   Returns 0 on success, -1 on error. Compiled symbols persist for future use. */
-static int load(const char *path)
+/* Read a source file from FPFS relative to the current task's CWD. */
+static char *fool_read_file(const char *tag, const char *path, u32 *out_size)
 {
     if (!path || !path[0])
     {
-        cprintf(COL_RED, "load: no path\n");
-        return -1;
+        cprintf(COL_RED, "%s: no path\n", tag);
+        return (0);
     }
 
     fpfs_dirent_t ent;
-    uint32_t cwd_lba  = task_current()->cwd_lba;
-    uint32_t cwd_secs = task_current()->cwd_secs;
-    if (fpfs_resolve_path(path, cwd_lba, cwd_secs, &ent) < 0)
+    task_t *me = task_current();
+    if (fpfs_resolve_path(path, me->cwd_lba, me->cwd_secs, &ent) < 0)
     {
-        cprintf(COL_RED, "load: '%s' not found\n", path);
-        return -1;
+        cprintf(COL_RED, "%s: '%s' not found\n", tag, path);
+        return (0);
     }
-    if (ent.size == 0 || ent.size > 64 * 1024)
+    if ((ent.flags & FPFS_FLAG_DIR) || ent.size == 0)
     {
-        cprintf(COL_RED, "load: bad size %u\n", ent.size);
-        return -1;
+        cprintf(COL_RED, "%s: bad file or size %u\n", tag, ent.size);
+        return (0);
     }
 
     char *buf = malloc(ent.size + 1);
     if (!buf)
     {
-        cprintf(COL_RED, "load: OOM\n");
-        return -1;
+        cprintf(COL_RED, "%s: OOM\n", tag);
+        return (0);
     }
 
     if (fpfs_read(&ent, buf, ent.size) < 0)
     {
         free(buf);
-        cprintf(COL_RED, "load: read error\n");
-        return -1;
+        cprintf(COL_RED, "%s: read error\n", tag);
+        return (0);
     }
 
     buf[ent.size] = '\0';
-    dbg_printf("LOAD: compiling '%s' (%u bytes)\r\n", path, ent.size);
+    if (out_size)
+    {
+        *out_size = ent.size;
+    }
+    return buf;
+}
+
+/* Load and compile a source file from FPFS into the current task's symbol table.
+   Returns 0 on success, -1 on error. Compiled symbols persist for future use. */
+static int load(const char *path)
+{
+    u32 sz = 0;
+    char *buf = fool_read_file("load", path, &sz);
+    if (!buf)
+    {
+        return -1;
+    }
+
+    dbg_printf("LOAD: compiling '%s' (%u bytes)\r\n", path, sz);
 
     compiler_entry(task_current(), buf, (char *)path);
     free(buf);
@@ -328,243 +343,8 @@ static void frame_wait_until(u64 deadline_us)
     task_sleep_until((uint64_t)deadline_us);
 }
 
-/* ---- forward declarations for builtin wrappers ---- */
-static void wrap_help(void);        static void wrap_clear(void);
-static void wrap_echo(const char *); static void wrap_time(void);
-static void wrap_uptime(void);      static void wrap_beep(i64, i64);
-static void wrap_mem(void);         static void wrap_timers(void);
-static void wrap_tasks(void);       static void wrap_spawn(const char *);
-static void wrap_paradise(const char *); static void wrap_sym(const char *);
-static void wrap_ls(const char *);  static void wrap_cat(const char *);
-static void wrap_mkdir(const char *); static void wrap_tag(const char *, const char *);
-static void wrap_untag(const char *, const char *);
-static void wrap_tags(const char *); static void wrap_find(const char *);
-static void wrap_write(const char *, const char *);
-static void wrap_cd(const char *);  static void wrap_pwd(void);
-static void wrap_rm(const char *);  static void wrap_mv(const char *, const char *);
+/* ---- forward declaration for browser builtin ---- */
 static void wrap_browse(void);
-/* static void wrap_run(const char *); */ static void wrap_usb(void);
-
-/* ---- register all kernel exports from linker section ---- */
-
-static void fool_register_exports(sym_table_t *tbl)
-{
-    const mosl_export_t *e = __mosl_exports_start;
-
-    while (e < __mosl_exports_end)
-    {
-        sym_register(tbl, e->name, e->addr, (sym_type_t)e->type, 0);
-        if (e->sig)
-        {
-            sym_set_sig(tbl, e->name, e->sig);
-        }
-        e++;
-    }
-}
-
-/* ---- builtin command wrappers (MOSL-callable) ---- */
-
-static void wrap_help(void)
-{
-    cmd_execute("help");
-}
-
-static void wrap_clear(void)
-{
-    cmd_execute("clear");
-}
-
-static void wrap_time(void)
-{
-    cmd_execute("time");
-}
-
-static void wrap_uptime(void)
-{
-    cmd_execute("uptime");
-}
-
-static void wrap_mem(void)
-{
-    cmd_execute("mem");
-}
-
-static void wrap_timers(void)
-{
-    cmd_execute("timers");
-}
-
-static void wrap_tasks(void)
-{
-    cmd_execute("tasks");
-}
-
-static void wrap_pwd(void)
-{
-    cmd_execute("pwd");
-}
-
-static void wrap_usb(void)
-{
-    cmd_execute("usb");
-}
-
-static void wrap_drive(const char *args)
-{
-    char buf[CMD_MAX_LEN];
-    if (args && args[0])
-    {
-        snprintf(buf, sizeof(buf), "drive %s", args);
-    }
-    else
-    {
-        snprintf(buf, sizeof(buf), "drive");
-    }
-    cmd_execute(buf);
-}
-
-static void wrap_ro(void)
-{
-    cmd_execute("ro");
-}
-
-static void wrap_rw(void)
-{
-    cmd_execute("rw");
-}
-
-static void wrap_echo(const char *msg)
-{
-    char buf[CMD_MAX_LEN];
-    snprintf(buf, sizeof(buf), "echo %s", msg ? msg : "");
-    cmd_execute(buf);
-}
-
-static void wrap_ls(const char *path)
-{
-    char buf[CMD_MAX_LEN];
-    if (path && *path)
-    {
-        snprintf(buf, sizeof(buf), "ls %s", path);
-    }
-    else
-    {
-        snprintf(buf, sizeof(buf), "ls");
-    }
-    cmd_execute(buf);
-}
-
-static void wrap_cat(const char *file)
-{
-    char buf[CMD_MAX_LEN];
-    snprintf(buf, sizeof(buf), "cat %s", file ? file : "");
-    cmd_execute(buf);
-}
-
-static void wrap_sym(const char *name)
-{
-    char buf[CMD_MAX_LEN];
-    if (name && *name)
-    {
-        snprintf(buf, sizeof(buf), "sym %s", name);
-    }
-    else
-    {
-        snprintf(buf, sizeof(buf), "sym");
-    }
-    cmd_execute(buf);
-}
-
-static void wrap_cd(const char *path)
-{
-    char buf[CMD_MAX_LEN];
-    snprintf(buf, sizeof(buf), "cd %s", path ? path : "");
-    cmd_execute(buf);
-}
-
-static void wrap_mkdir(const char *name)
-{
-    char buf[CMD_MAX_LEN];
-    snprintf(buf, sizeof(buf), "mkdir %s", name ? name : "");
-    cmd_execute(buf);
-}
-
-static void wrap_rm(const char *file)
-{
-    char buf[CMD_MAX_LEN];
-    snprintf(buf, sizeof(buf), "rm %s", file ? file : "");
-    cmd_execute(buf);
-}
-
-static void wrap_find(const char *tag)
-{
-    char buf[CMD_MAX_LEN];
-    snprintf(buf, sizeof(buf), "find %s", tag ? tag : "");
-    cmd_execute(buf);
-}
-
-static void wrap_tags(const char *file)
-{
-    char buf[CMD_MAX_LEN];
-    if (file && *file)
-    {
-        snprintf(buf, sizeof(buf), "tags %s", file);
-    }
-    else
-    {
-        snprintf(buf, sizeof(buf), "tags");
-    }
-    cmd_execute(buf);
-}
-
-static void wrap_spawn(const char *name)
-{
-    char buf[CMD_MAX_LEN];
-    snprintf(buf, sizeof(buf), "spawn %s", name ? name : "");
-    cmd_execute(buf);
-}
-
-static void wrap_paradise(const char *name)
-{
-    char buf[CMD_MAX_LEN];
-    snprintf(buf, sizeof(buf), "paradise %s", name ? name : "");
-    cmd_execute(buf);
-}
-
-static void wrap_beep(i64 freq, i64 ms)
-{
-    char buf[64];
-    snprintf(buf, sizeof(buf), "beep %lld %lld", freq, ms);
-    cmd_execute(buf);
-}
-
-static void wrap_tag(const char *file, const char *tag)
-{
-    char buf[CMD_MAX_LEN];
-    snprintf(buf, sizeof(buf), "tag %s %s", file ? file : "", tag ? tag : "");
-    cmd_execute(buf);
-}
-
-static void wrap_untag(const char *file, const char *tag)
-{
-    char buf[CMD_MAX_LEN];
-    snprintf(buf, sizeof(buf), "untag %s %s", file ? file : "", tag ? tag : "");
-    cmd_execute(buf);
-}
-
-static void wrap_write(const char *file, const char *text)
-{
-    char buf[CMD_MAX_LEN];
-    snprintf(buf, sizeof(buf), "write %s %s", file ? file : "", text ? text : "");
-    cmd_execute(buf);
-}
-
-static void wrap_mv(const char *src, const char *dst)
-{
-    char buf[CMD_MAX_LEN];
-    snprintf(buf, sizeof(buf), "mv %s %s", src ? src : "", dst ? dst : "");
-    cmd_execute(buf);
-}
 
 typedef enum {
     FOOL_BROWSER_PENDING_NONE = 0,
@@ -991,7 +771,7 @@ static void wrap_browse(void)
     case FOOL_BROWSER_PENDING_INCLUDE:
         if (_fool_cc)
         {
-            char include_line[CMD_MAX_LEN];
+            char include_line[FOOL_PMT_MAX];
             int n = snprintf(include_line, sizeof(include_line),
                              "#include \"%s\"\n", action_state.path);
 
@@ -1015,7 +795,7 @@ static void wrap_browse(void)
 
     case FOOL_BROWSER_PENDING_USE_IN_COMMAND:
     {
-        char cmd_buf[CMD_MAX_LEN];
+        char cmd_buf[FOOL_PMT_MAX];
 
         if (_command_compose_modal(action_state.path, cmd_buf, sizeof(cmd_buf)))
         {
@@ -1049,26 +829,157 @@ static void wrap_browse(void)
     }
 }
 
-/* run() disabled -- exec_file is reentrant-unsafe, kills Fool's REPL
-static void wrap_run(const char *file)
+typedef struct {
+    char         *src;
+    char         *path;
+    char         *args;
+    volatile int  copied;
+} fool_run_handoff_t;
+
+static fool_run_handoff_t *volatile _run_handoff = (0);
+
+static void _run_task_entry(void)
 {
-    if (!file || !*file)
+    fool_run_handoff_t *h = _run_handoff;
+    char *src  = h ? h->src : (0);
+    char *path = h ? h->path : (0);
+    char *args = h ? h->args : (0);
+    _run_handoff = (0);
+    if (h)
     {
-        cprintf(COL_RED, "run: no filename\n");
-        return;
+        h->copied = 1;
     }
-    if (_fool_cc)
+
+    if (src && path)
     {
-        exec_file(_fool_cc, (char *)file);
+        task_t *me = task_current();
+        if (args && args[0])
+        {
+            task_set_cmdline(me, args);
+        }
+        dbg_printf("RUN: compiling '%s'\r\n", path);
+        compiler_entry(me, src, path);
+        me->argc = 0;
+        me->cmdline[0] = '\0';
+        dbg_serial("RUN: done\r\n");
     }
-    else
+
+    if (src)
     {
-        char buf[CMD_MAX_LEN];
-        snprintf(buf, sizeof(buf), "run %s", file);
-        cmd_execute(buf);
+        free(src);
+    }
+    if (path)
+    {
+        free(path);
+    }
+    if (args)
+    {
+        free(args);
     }
 }
-*/
+
+static void fool_run(const char *file, const char *args)
+{
+    if (!file || !file[0])
+    {
+        con_puts("Usage: run(\"file\") or run(\"file\", \"args\");\n");
+        return;
+    }
+
+    u32 sz = 0;
+    char *src = fool_read_file("run", file, &sz);
+    if (!src)
+    {
+        return;
+    }
+    (void)sz;
+
+    while (_run_handoff)
+    {
+        task_yield();
+    }
+
+    size_t plen = strlen(file);
+    char *path_copy = (char *)malloc(plen + 1);
+    size_t alen = (args && args[0]) ? strlen(args) : 0;
+    char *args_copy = alen ? (char *)malloc(alen + 1) : (0);
+    if (!path_copy || (alen && !args_copy))
+    {
+        free(src);
+        if (path_copy)
+        {
+            free(path_copy);
+        }
+        if (args_copy)
+        {
+            free(args_copy);
+        }
+        cprintf(COL_RED, "run: OOM\n");
+        return;
+    }
+    memcpy(path_copy, file, plen + 1);
+    if (args_copy)
+    {
+        memcpy(args_copy, args, alen + 1);
+    }
+
+    const char *base = file;
+    for (const char *p = file; *p; p++)
+    {
+        if (*p == '/' && p[1])
+        {
+            base = p + 1;
+        }
+    }
+
+    fool_run_handoff_t h;
+    h.src = src;
+    h.path = path_copy;
+    h.args = args_copy;
+    h.copied = 0;
+    _run_handoff = &h;
+
+    int tid = task_create(base, _run_task_entry);
+    if (tid < 0)
+    {
+        _run_handoff = (0);
+        free(src);
+        free(path_copy);
+        if (args_copy)
+        {
+            free(args_copy);
+        }
+        cprintf(COL_RED, "run: failed to spawn '%s'\n", file);
+        return;
+    }
+
+    while (!h.copied && task_is_alive((u32)tid))
+    {
+        task_yield();
+    }
+    if (!h.copied && _run_handoff == &h)
+    {
+        _run_handoff = (0);
+        free(src);
+        free(path_copy);
+        if (args_copy)
+        {
+            free(args_copy);
+        }
+        return;
+    }
+
+    /* Wait while child runs on console; yield prompt if it opens a GUI window. */
+    while (task_is_alive((u32)tid))
+    {
+        window_t *fw = wm_get_focused();
+        if (fw && fw->owner_task_id == (u32)tid)
+        {
+            break;
+        }
+        task_yield();
+    }
+}
 
 static char _popup_src[512];
 static volatile int _popup_handoff = 0;
@@ -1144,47 +1055,17 @@ MOSL_EXPORT_SIG(tprintf,            "(str fmt, ...) -> U0");
 MOSL_EXPORT_SIG(sym_list,           "() -> U0");
 MOSL_EXPORT_SIG(forget,             "(str name) -> U0");
 MOSL_EXPORT_SIG(load,               "(str path) -> i32");
+MOSL_EXPORT_NAMED("run", fool_run,  "(str file, str args = \"\") -> U0");
 MOSL_EXPORT_SIG(fool_reset,         "() -> U0");
 MOSL_EXPORT_SIG(ev_poll,            "(ptr buf) -> i32");
 MOSL_EXPORT_SIG(yield_sleep_us,     "(u64 us) -> U0");
 MOSL_EXPORT_SIG(frame_present,      "(ptr canvas) -> U0");
 MOSL_EXPORT_SIG(frame_wait_until,   "(u64 deadline_us) -> U0");
-
-/* ---- MOSL exports for shell builtin wrappers ---- */
-MOSL_EXPORT_NAMED("help",     wrap_help,     "() -> U0");
-MOSL_EXPORT_NAMED("clear",    wrap_clear,    "() -> U0");
-MOSL_EXPORT_NAMED("echo",     wrap_echo,     "(str msg = \"\") -> U0");
-MOSL_EXPORT_NAMED("time",     wrap_time,     "() -> U0");
-MOSL_EXPORT_NAMED("uptime",   wrap_uptime,   "() -> U0");
-MOSL_EXPORT_NAMED("beep",     wrap_beep,     "(i64 freq, i64 ms) -> U0");
-MOSL_EXPORT_NAMED("mem",      wrap_mem,      "() -> U0");
-MOSL_EXPORT_NAMED("timers",   wrap_timers,   "() -> U0");
-MOSL_EXPORT_NAMED("tasks",    wrap_tasks,    "() -> U0");
-MOSL_EXPORT_NAMED("spawn",    wrap_spawn,    "(str name) -> U0");
-MOSL_EXPORT_NAMED("paradise", wrap_paradise, "(str name = \"\") -> U0");
-MOSL_EXPORT_NAMED("sym",      wrap_sym,      "(str name = \"\") -> U0");
-MOSL_EXPORT_NAMED("ls",       wrap_ls,       "(str path = \"\") -> U0");
-MOSL_EXPORT_NAMED("cat",      wrap_cat,      "(str file) -> U0");
-MOSL_EXPORT_NAMED("mkdir",    wrap_mkdir,    "(str name) -> U0");
-MOSL_EXPORT_NAMED("tag",      wrap_tag,      "(str file, str tag) -> U0");
-MOSL_EXPORT_NAMED("untag",    wrap_untag,    "(str file, str tag) -> U0");
-MOSL_EXPORT_NAMED("tags",     wrap_tags,     "(str file = \"\") -> U0");
-MOSL_EXPORT_NAMED("find",     wrap_find,     "(str tag) -> U0");
-MOSL_EXPORT_NAMED("write",    wrap_write,    "(str file, str text) -> U0");
-MOSL_EXPORT_NAMED("cd",       wrap_cd,       "(str path) -> U0");
-MOSL_EXPORT_NAMED("pwd",      wrap_pwd,      "() -> U0");
-MOSL_EXPORT_NAMED("rm",       wrap_rm,       "(str file) -> U0");
-MOSL_EXPORT_NAMED("mv",       wrap_mv,       "(str src, str dst) -> U0");
-MOSL_EXPORT_NAMED("browse",   wrap_browse,   "() -> U0");
-MOSL_EXPORT_NAMED("usb",      wrap_usb,      "() -> U0");
-MOSL_EXPORT_NAMED("drive",    wrap_drive,    "(str args = \"\") -> U0");
-MOSL_EXPORT_NAMED("ro",       wrap_ro,       "() -> U0");
-MOSL_EXPORT_NAMED("rw",       wrap_rw,       "() -> U0");
-MOSL_EXPORT_NAMED("popup",    wrap_popup,    "(str code) -> i32");
+MOSL_EXPORT_NAMED("browse", wrap_browse, "() -> U0");
+MOSL_EXPORT_NAMED("popup",  wrap_popup,  "(str code) -> i32");
 
 /* ---- PMT callback: blocking keyboard input for the JIT REPL ---- */
 
-#define FOOL_PMT_MAX  CMD_MAX_LEN
 #define FOOL_PROMPT   "  ->:"
 
 static char     _pmt_buf[FOOL_PMT_MAX];
@@ -1547,14 +1428,14 @@ static char *fool_pmt(void *userdata)
         case SC_TAB:
         {
             _pmt_sel_anchor = -1;
-            /* extract identifier prefix ending at cursor */
+            /* extract identifier prefix ending at cursor (including ns::) */
             size_t end = _pmt_idx;
             size_t start = end;
             while (start > 0)
             {
                 char c = _pmt_buf[start - 1];
                 if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                    (c >= '0' && c <= '9') || c == '_')
+                    (c >= '0' && c <= '9') || c == '_' || c == ':')
                 {
                     start--;
                 }
@@ -1568,18 +1449,18 @@ static char *fool_pmt(void *userdata)
                 break;
             }
 
-            char prefix[SYM_NAME_MAX];
+            char prefix[64];
             size_t plen = end - start;
-            if (plen >= SYM_NAME_MAX)
+            if (plen >= sizeof(prefix))
             {
-                plen = SYM_NAME_MAX - 1;
+                plen = sizeof(prefix) - 1;
             }
             memcpy(prefix, &_pmt_buf[start], plen);
             prefix[plen] = '\0';
 
-            symbol_t *matches[32];
-            int nmatches = sym_prefix_match(task_current()->sym, prefix,
-                                            matches, 32);
+            hash_entry_t *matches[32];
+            int nmatches = hash_prefix_match(task_current()->ht, prefix,
+                                             matches, 32);
             if (nmatches == 0)
             {
                 break;
@@ -1588,7 +1469,7 @@ static char *fool_pmt(void *userdata)
             if (nmatches == 1)
             {
                 /* single match -- complete in-place */
-                const char *name = matches[0]->name;
+                const char *name = matches[0]->str;
                 size_t nlen = strlen(name);
                 size_t tail = strlen(_pmt_buf) - end;
                 if (nlen + tail + start < FOOL_PMT_MAX)
@@ -1602,11 +1483,11 @@ static char *fool_pmt(void *userdata)
             else
             {
                 /* find longest common prefix among matches */
-                size_t common = strlen(matches[0]->name);
+                size_t common = strlen(matches[0]->str);
                 for (int m = 1; m < nmatches; m++)
                 {
                     size_t j = 0;
-                    while (j < common && matches[m]->name[j] == matches[0]->name[j])
+                    while (j < common && matches[m]->str[j] == matches[0]->str[j])
                     {
                         j++;
                     }
@@ -1620,7 +1501,7 @@ static char *fool_pmt(void *userdata)
                     if (common + tail + start < FOOL_PMT_MAX)
                     {
                         memmove(&_pmt_buf[start + common], &_pmt_buf[end], tail + 1);
-                        memcpy(&_pmt_buf[start], matches[0]->name, common);
+                        memcpy(&_pmt_buf[start], matches[0]->str, common);
                         _pmt_idx = start + common;
                         _pmt_redraw();
                     }
@@ -1631,7 +1512,7 @@ static char *fool_pmt(void *userdata)
                     con_putchar('\n');
                     for (int m = 0; m < nmatches; m++)
                     {
-                        con_puts_color(matches[m]->name, THEME_FG);
+                        con_puts_color(matches[m]->str, THEME_FG);
                         con_puts("  ");
                     }
                     con_putchar('\n');
@@ -1668,19 +1549,13 @@ void fool_entry(void)
 {
     dbg_serial("FOOL:ALIVE\r\n");
 
-    /* populate root symbol table -- all children inherit via parent chain */
-    sym_table_t *tbl = task_current()->sym;
-    fool_register_exports(tbl);
+    /* Import C exports once into Fool's compiler hash table.
+       task_init() wired kernel_task.ht -> _root_ht, so Fool -> _root_ht
+       and all children inherit everything via ht->parent. */
+    u32 exp_cnt = hash_import_exports(task_current()->ht);
     dbg_serial("SYM:OK count=");
-    dbg_hex32(tbl->count);
+    dbg_hex32(exp_cnt);
     dbg_serial("\r\n");
-
-    /* Wire Fool's compiler hash table into the parent chain.
-       lang_init() (called from kmain) created the root ht with types + keywords.
-       Fool's ht was created by task_create with parent = NULL (boot task has none).
-       Chain it: Fool's ht -> root ht.  Then import C symbols ONCE. */
-    task_current()->ht->parent = lang_get_root_ht();
-    hash_import_sym_table(task_current()->ht, tbl);
 
     con_puts_color(" Fool ", THEME_ACCENT);
     con_puts_color("ready\n\n", THEME_FG);

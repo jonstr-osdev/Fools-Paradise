@@ -11,7 +11,6 @@
 *//*************************************************************************************/
 
 #include "task/task.h"
-#include "sym/sym.h"
 #include "lang/lang.h"
 #include "mm/code_heap.h"
 #include "stdlib/stdlib.h"
@@ -319,12 +318,7 @@ void task_init(void)
         boot->region_count = 0;
     }
 
-    t->sym = sym_table_new(NULL);        /* kernel task: root table, no parent */
-    if (!t->sym)
-    {
-        dbg_serial("TASK:FATAL sym_table_new failed\r\n");
-        return;
-    }
+    t->ht = lang_get_root_ht();          /* kernel task: root compiler table, no parent */
     event_queue_init(&t->events);
 
     current = t;
@@ -391,17 +385,6 @@ int task_create(const char *name, void (*entry)(void))
     t->stack_base = (uint8_t *)stack;
     t->stack_size = stack_size;
     strncpy(t->name, name, TASK_NAME_MAX - 1);
-
-    /* child inherits parent's symbol table via chain (TempleOS style). */
-    t->sym = (sym_table_t *)heap_alloc(&t->heap, sizeof(sym_table_t));
-    if (!t->sym)
-    {
-        heap_destroy(&t->heap);
-        heap_free(&kernel_task.heap, t);
-        return -1;
-    }
-    memset(t->sym, 0, sizeof(sym_table_t));
-    t->sym->parent = current->sym;
 
     /* per-task compiler hash table -- parent chain enables symbol inheritance. */
     {

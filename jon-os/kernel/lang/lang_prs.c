@@ -11,7 +11,6 @@
 #include "stdlib/stdlib.h"
 #include "stdlib/string.h"
 #include "stdlib/stdio.h"
-#include "sym/sym.h"
 #include "task/task.h"
 #include "mm/code_heap.h"
 #include "arch/asm.h"
@@ -93,23 +92,7 @@ static void _expect_semi(compiler_ctx_t *cc)
     if (cc->token == TOK_SEMICOLON)
     {
         cc->last_end_line = cc->line_num;
-        /* In PMT mode, if rest of buffer is whitespace + NUL, don't
-           call lex() -- that would trigger the next PMT prompt before
-           the exec loop can run the compiled code.  Let exec_cmd_line
-           handle the advance after execution. */
-        if (cc->pmt_fn)
-        {
-            char *p = cc->pos;
-            while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
-            {
-                p++;
-            }
-            if (*p == '\0')
-            {
-                return;
-            }
-        }
-        lex(cc);
+        lex_after_stmt(cc);
     }
     else
     {
@@ -596,15 +579,10 @@ static const char *_ns_mangle(compiler_ctx_t *cc, const char *name,
 
 void *_ns_find(compiler_ctx_t *cc, const char *name, u64 type_mask)
 {
-    void *result = hash_find(name, cc->global_syms, type_mask);
-    if (result)
-    {
-        return result;
-    }
-
     char buf[256];
+    void *result;
 
-    /* Try current namespace (inside namespace block) */
+    /* Try current namespace FIRST so global names never shadow locals in ns */
     if (cc->current_namespace[0] != '\0')
     {
         snprintf(buf, sizeof(buf), "%s::%s", cc->current_namespace, name);
@@ -613,6 +591,12 @@ void *_ns_find(compiler_ctx_t *cc, const char *name, u64 type_mask)
         {
             return result;
         }
+    }
+
+    result = hash_find(name, cc->global_syms, type_mask);
+    if (result)
+    {
+        return result;
     }
 
     /* Try 'using' namespace */
@@ -855,8 +839,11 @@ static void _prs_do_while(compiler_ctx_t *cc)
     cc->lb_break = lb_end;
     cc->lb_continue = lb_cont;
 
-    /* Body */
+    /* Body -- suppress early PMT prompt release until trailing 'while' is read */
+    u8 old_in_do = cc->in_do_body;
+    cc->in_do_body = (cc->brace_depth == 0) ? 1 : 0;
     prs_stmt(cc);
+    cc->in_do_body = old_in_do;
 
     cc->lb_break = old_break;
     cc->lb_continue = old_cont;
@@ -948,6 +935,7 @@ static void _prs_switch(compiler_ctx_t *cc)
         cc->lb_break = old_break;
         return;
     }
+    cc->brace_depth++;
     lex(cc);
 
     /* ---- Collect case entries while parsing bodies ---- */
@@ -1062,9 +1050,10 @@ static void _prs_switch(compiler_ctx_t *cc)
         }
     }
 
+    cc->brace_depth--;
     if (cc->token == TOK_RBRACE)
     {
-        lex(cc);
+        lex_after_stmt(cc);
     }
 
     /* Catch-all: prevent fallthrough from last body into dispatch */
@@ -1346,6 +1335,7 @@ static void _prs_block(compiler_ctx_t *cc)
         lang_error(cc, "expected '{'");
         return;
     }
+    cc->brace_depth++;
     lex(cc);
 
     member_lst_t *saved_locals = cc->local_vars;
@@ -1359,10 +1349,11 @@ static void _prs_block(compiler_ctx_t *cc)
     prs_retire_scoped_locals(cc, saved_locals, end_ln);
     cc->local_vars = saved_locals;
 
+    cc->brace_depth--;
     if (cc->token == TOK_RBRACE)
     {
         cc->last_end_line = cc->line_num;
-        lex(cc);
+        lex_after_stmt(cc);
     }
     else
     {
@@ -2231,7 +2222,7 @@ static void _prs_stmt_impl(compiler_ctx_t *cc, u32 cmp_flags)
 
     case TOK_SEMICOLON:
         cc->last_end_line = cc->line_num;
-        lex(cc);
+        lex_after_stmt(cc);
         return;
 
     case TOK_KW_IF:
@@ -2378,7 +2369,7 @@ static void _prs_stmt_impl(compiler_ctx_t *cc, u32 cmp_flags)
         {
             cc->pos++;
         }
-        lex(cc);  /* load next token */
+        lex_after_stmt(cc);  /* load next token */
         return;
     }
 
@@ -2915,35 +2906,42 @@ void prs_fun(compiler_ctx_t *cc)
         }
         else
         {
-            lex(cc);
+            lex_after_stmt(cc);
         }
         hf->flags |= Cf_EXTERN | Ff_C_IMPORT;
         is_extern_decl = true;
 
-        /* Resolve address from task's symbol table */
-        task_t *tsk = task_current();
-        if (tsk && tsk->sym)
+        /* Resolve address from kernel exports (or parent task JIT table) */
+        u64 addr = hash_lookup_export_addr(name);
+        if (addr)
         {
-            symbol_t *sym = sym_lookup(tsk->sym, name);
-            if (sym)
+            hf->exe_addr = (void *)addr;
+        }
+        else if (cc->global_syms && cc->global_syms->parent)
+        {
+            hash_fun_t *prev = (hash_fun_t *)hash_find(name,
+                                cc->global_syms->parent, HTT_FUN);
+            if (prev && prev->exe_addr)
             {
-                hf->exe_addr = (void *)sym->addr;
+                hf->exe_addr = prev->exe_addr;
             }
         }
     }
     else if (cc->token == TOK_LBRACE)
     {
+        cc->brace_depth++;
         lex(cc);  /* consume '{' */
         while (cc->token != TOK_RBRACE && cc->token != TOK_EOF)
         {
             prs_stmt(cc);
         }
+        cc->brace_depth--;
         if (cc->token == TOK_RBRACE)
         {
             has_body = true;
             close_brace_line = in_include ? 0 : cc->line_num;  /* capture '}' line before consuming */
             cc->last_end_line = cc->line_num;
-            lex(cc);  /* consume '}' */
+            lex_after_stmt(cc);  /* consume '}' */
         }
         else
         {
@@ -2954,7 +2952,7 @@ void prs_fun(compiler_ctx_t *cc)
     {
         /* Forward declaration */
         hf->flags |= Cf_EXTERN;
-        lex(cc);
+        lex_after_stmt(cc);
     }
     else
     {
@@ -3366,6 +3364,27 @@ void prs_fun(compiler_ctx_t *cc)
     ic_pop(cc);
 }
 
+/* Copy by-value struct arguments into a caller temp, skipping array decays. */
+static void _prs_copy_struct_arg(compiler_ctx_t *cc)
+{
+    bool is_arr_decay = (cc->cur_arr_dim.cnt >= 1
+                         && cc->cur_arr_dim_idx < cc->cur_arr_dim.cnt);
+    cc->cur_arr_dim.cnt = 0;
+    if (is_arr_decay)
+    {
+        return;
+    }
+    if (cc->last_expr_class && cc->last_expr_class->member_lst
+        && cc->last_expr_class->ptr_stars_cnt == 0)
+    {
+        i64 struct_sz = (cc->last_expr_class->size + 7) & ~7;
+        cc->frame_min_offset -= struct_sz;
+        i32 tmp_off = (i32)cc->frame_min_offset;
+        ic_add(cc, IC_STORE_LOCAL, (i64)tmp_off, cc->last_expr_class);
+        ic_add(cc, IC_LEA_LOCAL, (i64)tmp_off, cc->last_expr_class);
+    }
+}
+
 /* ==================================================================== */
 /* prs_fun_call -- parse call arguments, emit IC_PUSH_ARG + IC_CALL     */
 /* ==================================================================== */
@@ -3443,15 +3462,7 @@ void prs_fun_call(compiler_ctx_t *cc)
             }
 
             /* Struct by-value: copy to caller-owned temp */
-            if (cc->last_expr_class && cc->last_expr_class->member_lst
-                && cc->last_expr_class->ptr_stars_cnt == 0)
-            {
-                i64 struct_sz = (cc->last_expr_class->size + 7) & ~7;
-                cc->frame_min_offset -= struct_sz;
-                i32 tmp_off = (i32)cc->frame_min_offset;
-                ic_add(cc, IC_STORE_LOCAL, (i64)tmp_off, cc->last_expr_class);
-                ic_add(cc, IC_LEA_LOCAL, (i64)tmp_off, cc->last_expr_class);
-            }
+            _prs_copy_struct_arg(cc);
 
             /* Store arg to remapped callee param slot instead of IC_PUSH_ARG.
              * Always 8-byte store (class=null): matches IC_LOAD_ARG semantics
@@ -3648,15 +3659,7 @@ void prs_fun_call(compiler_ctx_t *cc)
 
         /* Struct by-value: copy to caller-owned temp so callee can't
            mutate the original.  RAX = source address after expression. */
-        if (cc->last_expr_class && cc->last_expr_class->member_lst
-            && cc->last_expr_class->ptr_stars_cnt == 0)
-        {
-            i64 struct_sz = (cc->last_expr_class->size + 7) & ~7;
-            cc->frame_min_offset -= struct_sz;
-            i32 tmp_off = (i32)cc->frame_min_offset;
-            ic_add(cc, IC_STORE_LOCAL, (i64)tmp_off, cc->last_expr_class);
-            ic_add(cc, IC_LEA_LOCAL, (i64)tmp_off, cc->last_expr_class);
-        }
+        _prs_copy_struct_arg(cc);
 
         ic_add(cc, IC_PUSH_ARG, (i64)arg_count, cc->last_expr_class);
         arg_count++;
@@ -4073,16 +4076,15 @@ void prs_namespace(compiler_ctx_t *cc)
         }
     }
 
+    cc->current_namespace[0] = '\0';
     if (cc->token == TOK_RBRACE)
     {
-        lex(cc);  /* consume '}' */
+        lex_after_stmt(cc);  /* consume '}' */
     }
     else
     {
         lang_error(cc, "expected '}' to close namespace block");
     }
-
-    cc->current_namespace[0] = '\0';
 }
 
 void prs_class(compiler_ctx_t *cc)
@@ -4134,6 +4136,7 @@ void prs_class(compiler_ctx_t *cc)
             hash_add((void *)cls, cc->global_syms);
             new_type = false;
         }
+        cc->brace_depth++;
         lex(cc);
 
         /* Free existing members if re-defining */
@@ -4274,9 +4277,10 @@ void prs_class(compiler_ctx_t *cc)
             count++;
         }
 
+        cc->brace_depth--;
         if (cc->token == TOK_RBRACE)
         {
-            lex(cc);
+            lex_after_stmt(cc);
         }
 
         cls->member_cnt = count;
@@ -4310,7 +4314,7 @@ void prs_class(compiler_ctx_t *cc)
     /* TempleOS model: consume trailing ';' if present, but don't require it */
     if (cc->token == TOK_SEMICOLON)
     {
-        lex(cc);
+        lex_after_stmt(cc);
     }
 
     /* Attach accumulated doc comment */
@@ -4352,6 +4356,7 @@ void prs_enum(compiler_ctx_t *cc)
         lang_error(cc, "expected '{' in enum definition");
         return;
     }
+    cc->brace_depth++;
     lex(cc);
 
     i64 val = 0;
@@ -4419,15 +4424,16 @@ void prs_enum(compiler_ctx_t *cc)
         }
     }
 
+    cc->brace_depth--;
     if (cc->token == TOK_RBRACE)
     {
-        lex(cc);
+        lex_after_stmt(cc);
     }
 
     /* Semicolon after enum brace is optional */
     if (cc->token == TOK_SEMICOLON)
     {
-        lex(cc);
+        lex_after_stmt(cc);
     }
 
     /* Register named enum as a type alias for i64 */

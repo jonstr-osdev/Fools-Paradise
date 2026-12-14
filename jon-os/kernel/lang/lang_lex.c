@@ -11,6 +11,7 @@
 #include "stdlib/stdlib.h"
 #include "stdlib/string.h"
 #include "fs/fpfs.h"
+#include "task/task.h"
 
 /* ==== inline ctype (freestanding -- no libc) ==== */
 
@@ -77,19 +78,22 @@ void lex_include_str(compiler_ctx_t *cc, const char *filename, char *src)
     frame->pos      = cc->pos;
     frame->filename = cc->filename;
     frame->line_num = cc->line_num;
+    frame->own_src  = cc->own_src;
     frame->next     = cc->include_stk;
     cc->include_stk = frame;
 
-    /* Skip UTF-8 BOM if present */
-    if ((u8)src[0] == 0xEF && (u8)src[1] == 0xBB && (u8)src[2] == 0xBF)
+    char *start = src;
+    /* Skip UTF-8 BOM if present without shifting base pointer needed by free() */
+    if ((u8)start[0] == 0xEF && (u8)start[1] == 0xBB && (u8)start[2] == 0xBF)
     {
-        src += 3;
+        start += 3;
     }
 
     cc->src      = src;
-    cc->pos      = src;
+    cc->pos      = start;
     cc->filename = (char *)filename;
     cc->line_num = 1;
+    cc->own_src  = false;
 }
 
 static bool _lex_file_pop(compiler_ctx_t *cc)
@@ -99,10 +103,15 @@ static bool _lex_file_pop(compiler_ctx_t *cc)
     {
         return false;
     }
+    if (cc->own_src && cc->src)
+    {
+        free(cc->src);
+    }
     cc->src         = frame->src;
     cc->pos         = frame->pos;
     cc->filename    = frame->filename;
     cc->line_num    = frame->line_num;
+    cc->own_src     = frame->own_src;
     cc->include_stk = frame->next;
     free(frame);
     return true;
@@ -125,10 +134,9 @@ static void _build_include_path(compiler_ctx_t *cc, const char *fname,
         return;
     }
 
+    i32 last_slash = -1;
     if (cc->filename)
     {
-        i32 last_slash = -1;
-
         for (u32 i = 0; cc->filename[i]; i++)
         {
             if (cc->filename[i] == '/')
@@ -142,6 +150,25 @@ static void _build_include_path(compiler_ctx_t *cc, const char *fname,
             for (i32 i = 0; i <= last_slash && out_i < out_sz - 1; i++)
             {
                 out[out_i++] = cc->filename[i];
+            }
+        }
+    }
+
+    /* Interactive prompts ("<fool>") and CWD-launched files have no '/';
+       resolve relative includes against task_current()->cwd_path. */
+    if (last_slash < 0)
+    {
+        task_t *tsk = task_current();
+        if (tsk && tsk->cwd_path[0])
+        {
+            const char *cwd = tsk->cwd_path;
+            while (*cwd && out_i < out_sz - 1)
+            {
+                out[out_i++] = *cwd++;
+            }
+            if (out_i > 0 && out[out_i - 1] != '/' && out_i < out_sz - 1)
+            {
+                out[out_i++] = '/';
             }
         }
     }
@@ -208,6 +235,7 @@ static void _push_include_file(compiler_ctx_t *cc, const char *fname)
     memcpy(saved_name, path, plen + 1);
 
     lex_include_str(cc, saved_name, fbuf);
+    cc->own_src = true;
 }
 
 /* ==== Whitespace and comment skipping ==== */
@@ -654,11 +682,7 @@ static void _skip_to_endif(compiler_ctx_t *cc)
 
 static bool _pp_is_defined(compiler_ctx_t *cc, const char *name)
 {
-    if (cc->include_stk != (0) || (cc->flags & CCF_HOTPATCH))
-    {
-        return hash_find(name, cc->global_syms, 0xFFFFFFFF) != (0);
-    }
-    return hash_find_local(name, cc->global_syms, 0xFFFFFFFF) != (0);
+    return hash_find(name, cc->global_syms, 0xFFFFFFFF) != (0);
 }
 
 static void _lex_preproc(compiler_ctx_t *cc)
@@ -690,9 +714,12 @@ static void _lex_preproc(compiler_ctx_t *cc)
             if (*cc->pos == '"')
             {
                 cc->pos++;
+                _push_include_file(cc, fname);
             }
-
-            _push_include_file(cc, fname);
+            else
+            {
+                lang_error(cc, "unterminated #include filename");
+            }
         }
         else
         {
@@ -761,10 +788,12 @@ static void _lex_preproc(compiler_ctx_t *cc)
             include_stk_t *saved_stk = cc->include_stk;
             void *saved_heap = cc->code_heap;
             char *(*saved_pmt)(void *) = cc->pmt_fn;
+            bool saved_pmt_eof = cc->pmt_eof;
             cc->pos = vbuf;
             cc->include_stk = (0);
             cc->code_heap = (0);
             cc->pmt_fn = (0);
+            cc->pmt_eof = false;
 
             lex(cc);
             i64 code_sz = 0;
@@ -778,6 +807,7 @@ static void _lex_preproc(compiler_ctx_t *cc)
             }
 
             cc->pmt_fn = saved_pmt;
+            cc->pmt_eof = saved_pmt_eof;
             cc->code_heap = saved_heap;
             cc->include_stk = saved_stk;
             cc->pos = saved_pos;
@@ -971,10 +1001,12 @@ static void _lex_preproc(compiler_ctx_t *cc)
         include_stk_t *saved_stk = cc->include_stk;
         void *saved_heap = cc->code_heap;
         char *(*saved_pmt)(void *) = cc->pmt_fn;
+        bool saved_pmt_eof = cc->pmt_eof;
         cc->pos = buf;
         cc->include_stk = (0);
         cc->code_heap = (0);
         cc->pmt_fn = (0);
+        cc->pmt_eof = false;
 
         lex(cc);
         i64 code_sz = 0;
@@ -988,6 +1020,7 @@ static void _lex_preproc(compiler_ctx_t *cc)
         }
 
         cc->pmt_fn = saved_pmt;
+        cc->pmt_eof = saved_pmt_eof;
         cc->code_heap = saved_heap;
         cc->include_stk = saved_stk;
         cc->pos = line_end;
@@ -1074,6 +1107,7 @@ void lex(compiler_ctx_t *cc)
                 char *buf = cc->pmt_fn(cc->pmt_userdata);
                 if (!buf)
                 {
+                    cc->pmt_eof = true;
                     cc->token = TOK_EOF;
                     return;
                 }
@@ -1087,6 +1121,7 @@ void lex(compiler_ctx_t *cc)
                 cc->line_num = 1;
                 continue;
             }
+            cc->pmt_eof = true;
             cc->token = TOK_EOF;
             return;
         }

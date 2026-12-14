@@ -586,6 +586,16 @@ void prs_expression(compiler_ctx_t *cc, i64 min_prec)
     }
 }
 
+/* Decaying a 1D struct array yields a pointer to its element type. */
+static void _decay_struct_array(compiler_ctx_t *cc, hash_class_t *elem_cls)
+{
+    cc->cur_arr_dim.cnt = 0;
+    if (elem_cls && elem_cls->member_lst && elem_cls->ptr_stars_cnt == 0)
+    {
+        cc->last_expr_class = type_ptr_to(elem_cls);
+    }
+}
+
 /* ==================================================================== */
 /* _prs_postfix -- postfix operators: [] . -> () ++ --                  */
 /*   Called after every primary term in _prs_unary_term so that         */
@@ -892,7 +902,7 @@ static void _prs_postfix(compiler_ctx_t *cc)
                 }
                 else
                 {
-                    cc->cur_arr_dim.cnt = 0;
+                    _decay_struct_array(cc, fld_cls);
                 }
             }
             else if (fld_cls && fld_cls->member_lst && fld_cls->ptr_stars_cnt == 0)
@@ -964,7 +974,7 @@ static void _prs_postfix(compiler_ctx_t *cc)
                 }
                 else
                 {
-                    cc->cur_arr_dim.cnt = 0;
+                    _decay_struct_array(cc, fld_cls);
                 }
             }
             else if (fld_cls && fld_cls->member_lst && fld_cls->ptr_stars_cnt == 0)
@@ -1682,7 +1692,7 @@ static void _prs_primary_and_prefix(compiler_ctx_t *cc)
                         }
                         else
                         {
-                            cc->cur_arr_dim.cnt = 0;
+                            _decay_struct_array(cc, local->member_class);
                         }
                     }
                     else if (local->member_class && local->member_class->member_lst
@@ -1800,7 +1810,7 @@ static void _prs_primary_and_prefix(compiler_ctx_t *cc)
                     }
                     p = p->next;
                 }
-                if (all_dft && !cc->no_bare_call)
+                if (all_dft && !cc->no_bare_call && !(fn->flags & Ff_NO_SIG))
                 {
                     /* Emit default args + call */
                     u32 argc = 0;
@@ -1856,6 +1866,7 @@ static void _prs_primary_and_prefix(compiler_ctx_t *cc)
             {
                 /* Array -- always decay to pointer (LEA) */
                 ic_add(cc, IC_LEA_GLOBAL, (i64)(uintptr_t)&gv->data_addr, gv->var_class);
+                _decay_struct_array(cc, gv->var_class);
             }
             else if (gv->var_class && gv->var_class->member_lst
                      && gv->var_class->ptr_stars_cnt == 0)

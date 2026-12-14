@@ -324,6 +324,7 @@ typedef enum {
 #define Ff_DOT_DOT_DOT   0x0002    /* variadic function (...) */
 #define Ff_C_IMPORT      0x0004    /* imported kernel C symbol (SysV C ABI) */
 #define Ff_INLINEABLE    0x0008    /* small leaf function eligible for call-site inlining */
+#define Ff_NO_SIG        0x0010    /* C import without explicit signature */
 
 /* ==== Member list flags ==== */
 
@@ -420,6 +421,7 @@ struct include_stk {
     char          *pos;
     char          *filename;
     u32            line_num;
+    bool           own_src;
 };
 
 /* ==== IC node -- doubly-linked list, NOT an AST ==== */
@@ -603,6 +605,9 @@ struct compiler_ctx {
     u32             lock_cnt;
     bool            want_lvalue;
     bool            no_bare_call;      /* suppress bare call inside '&fn' */
+    bool            own_src;           /* cc->src heap-allocated by #include */
+    u8              in_do_body;        /* parsing direct body of do ... while */
+    u32             brace_depth;       /* nested function/block/switch brace depth */
     u32             no_pmt;            /* suppress pmt_fn during lookahead peeks */
     hash_class_t   *last_expr_class;   /* type of last primary expr (for [] elem size) */
     i64             cur_deref_size;    /* elem size from last [] (for assign codegen) */
@@ -617,6 +622,7 @@ struct compiler_ctx {
     char          *(*pmt_fn)(void *userdata);
     void           *pmt_userdata;
     char           *pmt_buf;
+    bool            pmt_eof;
 
     /* Auto-print -- set by parser when last compiled chunk was expression */
     bool            last_was_expr;
@@ -697,6 +703,7 @@ void             lang_forget(const char *name);
 
 /* Lexer */
 void             lex(compiler_ctx_t *cc);
+void             lex_after_stmt(compiler_ctx_t *cc);
 void             lex_include_str(compiler_ctx_t *cc, const char *filename, char *src);
 
 /* IC */
@@ -719,8 +726,17 @@ const char      *hash_reverse_lookup(void *addr, hash_table_t *ht);
 void            *_ns_find(compiler_ctx_t *cc, const char *name, u64 type_mask);
 void             hash_remove(const char *name, hash_table_t *ht);
 void             hash_forget(hash_table_t *ht, u32 min_seq);
-void             hash_import_sym_table(hash_table_t *ht, void *sym_tbl);
+u32              hash_import_exports(hash_table_t *ht);
+u64              hash_lookup_export_addr(const char *name);
+int              hash_prefix_match(hash_table_t *ht, const char *prefix,
+                                   hash_entry_t **out, int max);
+void             hash_dump_matching(hash_table_t *ht, const char *query);
 void             sig_render(hash_fun_t *hf, char *buf, u32 buf_size);
+int              lang_list_symbols(const char *prefix, hash_entry_t **out, int max);
+u64              lang_describe_symbol(const hash_entry_t *e, const char **name_out,
+                                      char *sig_buf, u32 sig_cap,
+                                      const char **doc_out, const char **file_out,
+                                      u32 *line_out);
 
 /* Diagnostics */
 void             lang_error(compiler_ctx_t *cc, const char *fmt, ...);

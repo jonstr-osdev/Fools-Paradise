@@ -116,6 +116,39 @@ void serial_putchar(char c)
     (void)c;
 }
 
+task_t *task_current(void)
+{
+    return (0);
+}
+
+task_t *task_get_root(void)
+{
+    return (0);
+}
+
+int task_yield(void)
+{
+    return 0;
+}
+
+heap_t *task_get_heap(task_t *t)
+{
+    (void)t;
+    return (0);
+}
+
+void *heap_alloc(heap_t *h, size_t nbytes)
+{
+    (void)h;
+    return malloc(nbytes);
+}
+
+void heap_free(heap_t *h, void *ptr)
+{
+    (void)h;
+    free(ptr);
+}
+
 static void set_u32(uint8_t *p, uint32_t value)
 {
     p[0] = (uint8_t)value;

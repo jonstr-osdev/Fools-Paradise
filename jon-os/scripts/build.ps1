@@ -484,6 +484,10 @@ function Get-RootfsRelPath {
 function Get-RootfsLayout {
     param([string]$RootfsPath, [int]$SectorSize, [int]$DirentSize)
 
+    if (Test-Path -LiteralPath $RootfsPath) {
+        $RootfsPath = (Get-Item -LiteralPath $RootfsPath).FullName
+    }
+
     $dirs = @{}
     $files = @()
 

@@ -126,14 +126,26 @@ class Machine:
             time.sleep(0.08)
 
     def _mouse_move_delta(self, dx, dy, delay=0.02):
+        # Compensate for kernel input.c accel_delta():
+        # |d| <= 2 -> d (1x), |d| <= 6 -> (d*3)/2, |d| > 6 -> d*2.
         rem_x = int(dx)
         rem_y = int(dy)
         while rem_x != 0 or rem_y != 0:
-            sx = max(-100, min(100, rem_x))
-            sy = max(-100, min(100, rem_y))
+            if abs(rem_x) >= 14:
+                sx = max(-50, min(50, int(rem_x / 2)))
+                eff_x = sx * 2
+            else:
+                sx = max(-2, min(2, rem_x))
+                eff_x = sx
+            if abs(rem_y) >= 14:
+                sy = max(-50, min(50, int(rem_y / 2)))
+                eff_y = sy * 2
+            else:
+                sy = max(-2, min(2, rem_y))
+                eff_y = sy
             self._mouse_rel_step(sx, sy)
-            rem_x -= sx
-            rem_y -= sy
+            rem_x -= eff_x
+            rem_y -= eff_y
             time.sleep(delay)
 
     def mouse_move_to(self, x, y):

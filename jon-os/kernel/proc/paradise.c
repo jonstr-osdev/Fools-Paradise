@@ -11674,6 +11674,9 @@ void paradise_entry(void)
         return;
     }
 
+    /* keep Paradise's editor canvas isolated from kernel printf/cprintf */
+    task_detach_console();
+
     /* create a small initial window, then maximize to fill below topbar */
     window_t *win = win_create(640, 400);
     if (!win || !win->canvas)

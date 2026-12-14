@@ -401,6 +401,11 @@ def suite_c_living_docs(args, workdir):
         check("suite_c: boot reaches FOOL:REPL", t is not None, "%.1fs" % (t or -1))
         time.sleep(1.0)
 
+        m.send_line("rw();")
+        m.send_line('if (!c::fpfs_is_read_only()) c::dbg_log("SUITE_C:RW_OK\\r\\n");')
+        check("suite_c: rw(); enables FPFS writes",
+              m.wait_for("SUITE_C:RW_OK", 15) is not None)
+
         m.send_line('paradise("/tests/regress/suite_c_doc.mosl");')
         check("suite_c: Paradise launched suite_c_doc.mosl",
               m.wait_for("PARADISE:ALIVE", 30) is not None)

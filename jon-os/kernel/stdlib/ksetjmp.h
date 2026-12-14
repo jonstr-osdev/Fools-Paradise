@@ -15,7 +15,7 @@ typedef struct {
 } jmp_buf_t;
 
 /* returns 0 on direct call, non-zero when returned via k_longjmp */
-int  k_setjmp(jmp_buf_t *buf);
+int  k_setjmp(jmp_buf_t *buf) __attribute__((returns_twice));
 
 /* jumps back to k_setjmp site; val must be non-zero */
 void k_longjmp(jmp_buf_t *buf, int val) __attribute__((noreturn));

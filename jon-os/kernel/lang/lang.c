@@ -763,6 +763,11 @@ void exec_cmd_line(compiler_ctx_t *cc)
             {
                 _free_jit_code(cc, code);
             }
+
+            if (aborted && !cc->pmt_fn)
+            {
+                break;
+            }
         }
         else if (cc->error_cnt > 0)
         {

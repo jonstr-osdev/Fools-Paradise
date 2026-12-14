@@ -2199,8 +2199,8 @@ function Do-RunGrubWhpx {
 # --- dispatch ----------------------------------------------------------------
 function Do-FreshBuild {
     param([switch]$Force)
-    Sync-FontConfig
     Assert-FpfsMatchesRootfs -Force:$Force
+    Sync-FontConfig
     Do-Clean
     Do-Build -AllowFilesystemChanges
 }
@@ -2242,7 +2242,7 @@ function Build-T470 {
 
 switch ($Action) {
     "clean"        { Do-Clean }
-    "build"        { Sync-FontConfig; Do-Build -Force:$Force }
+    "build"        { Assert-FpfsMatchesRootfs -Force:$Force; Sync-FontConfig; Do-Build -AllowFilesystemChanges }
     "update"       { Sync-FontConfig; Do-Update }
     "run"          { Do-Run }
     "run-log"      { Do-Run -LogToFile }

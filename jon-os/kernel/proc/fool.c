@@ -980,18 +980,23 @@ static void fool_run(const char *file, const char *args)
     }
 }
 
-static char _popup_src[512];
-static volatile int _popup_handoff = 0;
+typedef struct {
+    const char  *src;
+    size_t       len;
+    volatile int copied;
+} popup_handoff_t;
+
+static popup_handoff_t *volatile _popup_handoff = (0);
 
 static void _popup_task_entry(void)
 {
-    size_t len = strlen(_popup_src);
-    char *src = (char *)malloc(len + 1);
-    if (src)
+    popup_handoff_t *h = _popup_handoff;
+    char *src = (h && h->src) ? _dup_str(h->src, h->len) : (0);
+    _popup_handoff = (0);
+    if (h)
     {
-        memcpy(src, _popup_src, len + 1);
+        h->copied = 1;
     }
-    _popup_handoff = 0;
 
     if (!src)
     {
@@ -1017,37 +1022,57 @@ static i32 wrap_popup(const char *mosl_code)
         return -1;
     }
 
-    while (_popup_handoff)
+    char local_src[512];
+    size_t len = strlen(mosl_code);
+    if (len >= sizeof(local_src) - 1)
     {
+        len = sizeof(local_src) - 2;
+    }
+    memcpy(local_src, mosl_code, len);
+    if (len == 0 || local_src[len - 1] != '\n')
+    {
+        local_src[len++] = '\n';
+    }
+    local_src[len] = '\0';
+
+    popup_handoff_t h = { local_src, len, 0 };
+    for (;;)
+    {
+        uint64_t fl = cpu_save_cli();
+        if (!_popup_handoff)
+        {
+            _popup_handoff = &h;
+            cpu_restore_flags(fl);
+            break;
+        }
+        cpu_restore_flags(fl);
         task_yield();
     }
 
-    size_t len = strlen(mosl_code);
-    if (len >= sizeof(_popup_src) - 1)
-    {
-        len = sizeof(_popup_src) - 2;
-    }
-    memcpy(_popup_src, mosl_code, len);
-    if (len == 0 || _popup_src[len - 1] != '\n')
-    {
-        _popup_src[len] = '\n';
-        len++;
-    }
-    _popup_src[len] = '\0';
-
-    _popup_handoff = 1;
     int tid = task_create("PopUp", _popup_task_entry);
     if (tid < 0)
     {
-        _popup_handoff = 0;
+        uint64_t fl = cpu_save_cli();
+        if (_popup_handoff == &h)
+        {
+            _popup_handoff = (0);
+        }
+        cpu_restore_flags(fl);
         return -1;
     }
 
-    while (_popup_handoff && task_is_alive((uint32_t)tid))
+    while (!h.copied && task_is_alive((uint32_t)tid))
     {
         task_yield();
     }
-    _popup_handoff = 0;
+    {
+        uint64_t fl = cpu_save_cli();
+        if (_popup_handoff == &h)
+        {
+            _popup_handoff = (0);
+        }
+        cpu_restore_flags(fl);
+    }
 
     return (i32)tid;
 }
@@ -1273,7 +1298,6 @@ static void _pmt_next_key(event_t *out)
         }
         if (ev.type == EV_KEY_PRESS)
         {
-            con_scroll_fwd(0xFFFFFFFFu);
             *out = ev;
             return;
         }
@@ -1466,6 +1490,7 @@ static char *_fool_block_edit(int top_row, const char *first_line, size_t split_
     {
         event_t ev;
         _pmt_next_key(&ev);
+        con_scroll_fwd(0xFFFFFFFFu);
 
         uint8_t sc   = ev.key.scancode;
         char    ch   = ev.key.ascii;
@@ -1837,6 +1862,7 @@ static char *fool_pmt(void *userdata)
 
         if (_is_ctrl_c(sc, ch, mods))
         {
+            con_scroll_fwd(0xFFFFFFFFu);
             _pmt_sel_anchor = -1;
             return _pmt_cancel_line(pmt_row);
         }
@@ -1852,6 +1878,7 @@ static char *fool_pmt(void *userdata)
             {
                 char row_buf[FOOL_PMT_MAX];
                 con_read_row(cur_cy, row_buf, sizeof(row_buf));
+                con_scroll_fwd(0xFFFFFFFFu);
                 const char *stripped = _strip_prompt_prefix(row_buf);
                 strncpy(_pmt_buf, stripped, FOOL_PMT_MAX - 1);
                 _pmt_buf[FOOL_PMT_MAX - 1] = '\0';
@@ -1863,6 +1890,10 @@ static char *fool_pmt(void *userdata)
                 _pmt_prompt();
                 con_set_fg(THEME_INPUT);
                 con_redraw_row_from(plen, _pmt_buf, _pmt_idx);
+            }
+            else
+            {
+                con_scroll_fwd(0xFFFFFFFFu);
             }
 
             if ((_fool_cc == (0) || _fool_cc->brace_depth == 0) &&
@@ -2260,6 +2291,7 @@ static char *fool_pmt(void *userdata)
                 }
                 else if (strlen(_pmt_buf) < FOOL_PMT_MAX - 1)
                 {
+                    con_scroll_fwd(0xFFFFFFFFu);
                     _pmt_delete_selection();
                     size_t len = strlen(_pmt_buf);
                     for (size_t i = len + 1; i > _pmt_idx; i--)

@@ -638,6 +638,12 @@ void con_row_insert_char(uint32_t row, uint32_t col, char ch, color_t fg, color_
     {
         return;
     }
+    if (sb_offset != 0)
+    {
+        sb_offset = 0;
+        _con_touch();
+        return;
+    }
 
     sb_cell_t *r = live_row(row);
     for (uint32_t c = cols - 1; c > col; c--)
@@ -647,7 +653,6 @@ void con_row_insert_char(uint32_t row, uint32_t col, char ch, color_t fg, color_
     r[col].ch = (uint8_t)ch;
     r[col].fg = fg;
     r[col].bg = bg;
-    sb_offset = 0;
     _con_touch();
 }
 
@@ -656,6 +661,12 @@ void con_row_delete_char(uint32_t row, uint32_t col)
     uint32_t cols = (con_cols < SB_MAX_COLS) ? con_cols : SB_MAX_COLS;
     if (row >= con_rows || col >= cols)
     {
+        return;
+    }
+    if (sb_offset != 0)
+    {
+        sb_offset = 0;
+        _con_touch();
         return;
     }
 
@@ -667,7 +678,6 @@ void con_row_delete_char(uint32_t row, uint32_t col)
     r[cols - 1].ch = ' ';
     r[cols - 1].fg = con_fg;
     r[cols - 1].bg = con_bg;
-    sb_offset = 0;
     _con_touch();
 }
 

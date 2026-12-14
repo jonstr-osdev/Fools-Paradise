@@ -189,7 +189,7 @@ try {
     $logText = $sbOut.ToString()
     $outDir = Split-Path -Parent $OutPath
     if ($outDir -and -not (Test-Path -LiteralPath $outDir)) {
-        New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+        [void][System.IO.Directory]::CreateDirectory($outDir)
     }
     [System.IO.File]::WriteAllText($OutPath, $logText, [System.Text.Encoding]::ASCII)
 

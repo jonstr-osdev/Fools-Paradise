@@ -3462,6 +3462,8 @@ void prs_fun_call(compiler_ctx_t *cc)
             {
                 bool old_nbc = cc->no_bare_call;
                 cc->no_bare_call = false;
+                cc->cur_arr_dim.cnt = 0;
+                cc->cur_arr_dim_idx = 0;
                 prs_expression(cc, 1);
                 cc->no_bare_call = old_nbc;
             }
@@ -3499,6 +3501,11 @@ void prs_fun_call(compiler_ctx_t *cc)
             ic_add(cc, IC_IMM_I64, iparam->dft_val, (0));
             ic_add(cc, IC_STORE_LOCAL, (i64)iparam->offset + delta, (0));
             iparam = iparam->next;
+        }
+
+        if (iparam && !(hf->flags & Ff_NO_SIG))
+        {
+            lang_error(cc, "too few arguments to '%s'", hf->str ? hf->str : "<fn>");
         }
 
         if (cc->token == TOK_RPAREN)

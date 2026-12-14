@@ -85,13 +85,13 @@ static void cmd_help(void)
 
 static void cmd_clear(void)
 {
+    task_t *me = task_current();
     window_t *w = win_current();
-    if (w)
+    if (w && me && me->sink[TASK_CHAN_OUT].emit == win_sink_emit)
     {
         win_clear(w);
         return;
     }
-    task_t *me = task_current();
     if (!me || !me->console_detached)
     {
         con_clear();
@@ -732,7 +732,12 @@ static void cmd_cd(const char *path)
             }
             continue;
         }
-        if (nlen > 1 && nlen + 1 < sizeof(norm))
+        size_t need_slash = (nlen > 1) ? 1 : 0;
+        if (nlen + need_slash >= sizeof(norm) - 1)
+        {
+            break;
+        }
+        if (need_slash)
         {
             norm[nlen++] = '/';
         }

@@ -33,8 +33,9 @@ static heap_t    *_wm_heap;
 #define TITLE_TEXT_GAP  (WM_CHROME_HPAD + WM_CHROME_VPAD)
 
 #define WM_ORDINARY_Z_BASE 10
-#define WM_MODAL_Z_BASE    40
-#define WM_TOPMOST_Z_BASE  60
+#define WM_TOPMOST_Z_BASE  10010
+#define WM_MODAL_Z_BASE    20010
+#define WM_BAND_SPAN       10000
 #define WM_Z_STEP          2
 
 /* ---- cascade position tracking ---- */
@@ -100,7 +101,9 @@ static int _window_band(window_t *win)
     return BAND_ORDINARY;
 }
 
-static int16_t _next_z_in_band(int band)
+static void _apply_window_z(window_t *win, int16_t new_z);
+
+static int16_t _next_z_in_band(int band, window_t *raising)
 {
     int16_t base;
     if (band == BAND_TOPMOST)
@@ -119,12 +122,36 @@ static int16_t _next_z_in_band(int band)
     int16_t max_z = base - WM_Z_STEP;
     for (window_t *w = _wm.window_list; w; w = w->next)
     {
-        if (_window_band(w) == band && w->z_order > max_z)
+        if (w != raising && _window_band(w) == band && w->z_order > max_z)
         {
             max_z = w->z_order;
         }
     }
-    return max_z + WM_Z_STEP;
+    if (max_z + WM_Z_STEP < base + WM_BAND_SPAN)
+    {
+        return max_z + WM_Z_STEP;
+    }
+
+    /* Reclaim gaps from closed windows and repeated raises. Move bottom
+     * first so an old rank never collides with a not-yet-moved window. */
+    int old = base - WM_Z_STEP;
+    int16_t next = base;
+    for (;;)
+    {
+        window_t *low = (0);
+        for (window_t *w = _wm.window_list; w; w = w->next)
+        {
+            if (w != raising && _window_band(w) == band && w->z_order > old &&
+                (!low || w->z_order < low->z_order))
+            {
+                low = w;
+            }
+        }
+        if (!low) { return next; }
+        old = low->z_order;
+        if (old != next) { _apply_window_z(low, next); }
+        next += WM_Z_STEP;
+    }
 }
 
 static void _apply_window_z(window_t *win, int16_t new_z)
@@ -162,7 +189,7 @@ static void _raise_window_in_band(window_t *win)
         return;
     }
 
-    _apply_window_z(win, _next_z_in_band(_window_band(win)));
+    _apply_window_z(win, _next_z_in_band(_window_band(win), win));
 }
 
 static int _button_count(window_t *win)
@@ -614,6 +641,7 @@ void wm_init(uint16_t screen_w, uint16_t screen_h)
 
 window_t *wm_create(uint32_t owner_task_id, uint16_t w, uint16_t h)
 {
+    if (_wm.window_count >= WM_BAND_SPAN / WM_Z_STEP) { return (0); }
     /* h is client-area height; convert to full frame including title bar */
     h += TITLE_BAR_H;
 
@@ -652,7 +680,7 @@ window_t *wm_create(uint32_t owner_task_id, uint16_t w, uint16_t h)
 
     /* canvas covers the client area (below title bar) */
     uint16_t client_h = (h > TITLE_BAR_H) ? (h - TITLE_BAR_H) : 1;
-    int16_t z = _next_z_in_band(BAND_ORDINARY);
+    int16_t z = _next_z_in_band(BAND_ORDINARY, (0));
     win->z_order = z;
     canvas_t *cvs = canvas_create(win->x, win->y + TITLE_BAR_H, w, client_h, z);
     if (!cvs)
@@ -714,6 +742,7 @@ window_t *wm_create(uint32_t owner_task_id, uint16_t w, uint16_t h)
 window_t *wm_create_modal(uint32_t owner_task_id, uint16_t w, uint16_t h,
                            const char *title)
 {
+    if (_wm.window_count >= WM_BAND_SPAN / WM_Z_STEP) { return (0); }
     h += TITLE_BAR_H;
 
     if (w < WIN_MIN_W)
@@ -765,7 +794,7 @@ window_t *wm_create_modal(uint32_t owner_task_id, uint16_t w, uint16_t h,
 
     /* canvas covers the client area (below title bar) */
     uint16_t client_h = (h > TITLE_BAR_H) ? (h - TITLE_BAR_H) : 1;
-    int16_t z = _next_z_in_band(BAND_MODAL);
+    int16_t z = _next_z_in_band(BAND_MODAL, (0));
     win->z_order = z;
     canvas_t *cvs = canvas_create(win->x, win->y + TITLE_BAR_H, w, client_h, z);
     if (!cvs)
@@ -872,6 +901,7 @@ static void _wm_transfer_focus_on_close(window_t *closing)
     task_t *fool = task_find(1);
     if (fool)
     {
+        keyboard_flush_state();
         event_set_focused(fool);
         task_wake(fool);
     }
@@ -946,6 +976,18 @@ void wm_destroy(window_t *win)
         {
             prev->next = win->next;
         }
+    }
+
+    if (_wm.drag.target == win)
+    {
+        _wm.drag.active = 0;
+        _wm.drag.target = (0);
+    }
+    if (_wm.resize.target == win)
+    {
+        _wm.resize.active = 0;
+        _wm.resize.target = (0);
+        _wm.resize.edge   = 0;
     }
 
     if (_wm.focus == win)
@@ -1091,6 +1133,8 @@ void wm_focus(window_t *win)
     _wm.focus = win;
 
     _raise_window_in_band(win);
+    dbg_printf("WM:FOCUS id=%u previous=%u band=%d z=%d\r\n",
+               win->id, old ? old->id : 0, _window_band(win), (int)win->z_order);
 
     wm_render_decorations(win);
 
@@ -1339,6 +1383,7 @@ void wm_focus_next(void)
             cur->flags &= ~WF_FOCUSED;
             wm_render_decorations(cur);
             _wm.focus = (0);
+            keyboard_flush_state();
             task_t *fool = task_find(1);
             if (fool)
             {
@@ -1710,6 +1755,7 @@ void wm_entry(void)
                         _wm.focus->flags &= ~WF_FOCUSED;
                         wm_render_decorations(_wm.focus);
                         _wm.focus = (0);
+                        keyboard_flush_state();
                     }
                     task_t *fool = task_find(1);
                     if (fool)
@@ -1814,6 +1860,22 @@ void wm_entry(void)
                                      (int64_t)client_h);
                         }
                     }
+                    break;
+                }
+
+                /* top-edge resize strip (top 4px of resizable window) before titlebar drag */
+                uint8_t top_edge = _detect_edge(hit, mx, my);
+                if ((top_edge & EDGE_TOP) && my < (int32_t)hit->y + 4)
+                {
+                    _wm.resize.active  = 1;
+                    _wm.resize.target  = hit;
+                    _wm.resize.edge    = top_edge;
+                    _wm.resize.start_x = (int16_t)mx;
+                    _wm.resize.start_y = (int16_t)my;
+                    _wm.resize.orig_x  = hit->x;
+                    _wm.resize.orig_y  = hit->y;
+                    _wm.resize.orig_w  = hit->w;
+                    _wm.resize.orig_h  = hit->h;
                     break;
                 }
 
@@ -2012,23 +2074,33 @@ void wm_entry(void)
             }
             else if (code == MSG_WM_RESIZE_WINDOW)
             {
-                window_t *win = (window_t *)(uint64_t)ev.msg.arg1;
-                uint16_t new_w = (uint16_t)(ev.msg.arg2 >> 16);
-                uint16_t new_h = (uint16_t)(ev.msg.arg2 & 0xFFFF);
+                uint32_t win_id    = (uint32_t)((uint64_t)ev.msg.arg1 & 0xFFFFFFFFULL);
+                uint32_t reply_tid = (uint32_t)((uint64_t)ev.msg.arg1 >> 32);
+                uint16_t new_w     = (uint16_t)((uint64_t)ev.msg.arg2 >> 16);
+                uint16_t new_h     = (uint16_t)((uint64_t)ev.msg.arg2 & 0xFFFF);
+                window_t *win      = wm_find(win_id);
                 wm_resize(win, new_w, new_h);
 
-                /* notify owner task of new dimensions */
+                /* notify owner/requester task of new dimensions (or unblock if destroyed) */
+                uint16_t rw = 0, rh = 0;
+                uint32_t notify_tid = reply_tid;
                 if (win)
                 {
-                    uint16_t client_h = (win->h > TITLE_BAR_H) ?
-                                        (win->h - TITLE_BAR_H) : 1;
-                    task_t *owner = task_find(win->owner_task_id);
+                    rw = win->w;
+                    rh = (win->h > TITLE_BAR_H) ? (win->h - TITLE_BAR_H) : 1;
+                    if (!notify_tid)
+                    {
+                        notify_tid = win->owner_task_id;
+                    }
+                }
+                if (notify_tid)
+                {
+                    task_t *owner = task_find(notify_tid);
                     if (owner)
                     {
                         msg_post(owner, MSG_WM_WINDOW_RESIZED,
-                                 (int64_t)win->id,
-                                 ((int64_t)win->w << 16) |
-                                 (int64_t)client_h);
+                                 (int64_t)win_id,
+                                 ((int64_t)rw << 16) | (int64_t)rh);
                     }
                 }
             }

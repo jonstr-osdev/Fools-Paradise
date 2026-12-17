@@ -44,7 +44,11 @@ static i32 accel_delta(i32 d)
     {
         return (d * 3) / 2;
     }
-    return d * 2;
+    if (a <= 14)
+    {
+        return d * 2;
+    }
+    return (input.screen_width >= 1600) ? (d * 3) : (d * 2);
 }
 
 void input_mouse_delta(i32 dx, i32 dy)
@@ -142,18 +146,22 @@ void input_detect_and_init(void)
         usb_init();
     }
 
+    /* Always initialize PS/2 mouse/trackpad so both built-in trackpad and
+       external USB mouse work simultaneously and the i8042 AUX buffer can
+       never jam the shared PS/2 keyboard port. */
+    mouse_init(screen_width, screen_height);
+    input.ps2_mouse_active = true;
+
     if (usb_ok && usb_hid_mouse_active())
     {
         input.usb_mouse_active = true;
         input.current_source = INPUT_SRC_USB;
-        dbg_serial("Input: USB mouse detected\r\n");
+        dbg_serial("Input: USB mouse + PS/2 trackpad active\r\n");
     }
     else
     {
-        mouse_init(screen_width, screen_height);
-        input.ps2_mouse_active = true;
         input.current_source = INPUT_SRC_PS2;
-        dbg_serial("Input: no USB mouse, PS/2 fallback\r\n");
+        dbg_serial("Input: no USB mouse, PS/2 active\r\n");
     }
 
     dbg_printf("Input: detection complete -- usb=%d ps2_mouse=%d ps2_kbd=1\r\n",
@@ -163,35 +171,32 @@ void input_detect_and_init(void)
 
 void input_notify_usb_disconnect(void)
 {
-    if (input.current_source != INPUT_SRC_USB)
+    if (!input.usb_mouse_active)
     {
         return;
     }
 
-    dbg_printf("input: USB mouse lost, falling back to PS/2\r\n");
+    /* ISR-safe: PS/2 mouse is already initialized at boot; never block here. */
     input.usb_mouse_active = false;
-    mouse_init(input.screen_width, input.screen_height);
-    input.ps2_mouse_active = true;
-    input.current_source = INPUT_SRC_PS2;
+    input.current_source = input.ps2_mouse_active ? INPUT_SRC_PS2 : INPUT_SRC_NONE;
+    dbg_printf("input: USB mouse lost, PS/2 remains active\r\n");
 }
 
 void input_notify_usb_connect(void)
 {
-    if (input.current_source == INPUT_SRC_USB)
+    if (input.usb_mouse_active)
     {
         return;
     }
 
-    dbg_printf("input: USB mouse detected, switching from PS/2\r\n");
     input.usb_mouse_active = true;
-    input.ps2_mouse_active = false;
     input.current_source = INPUT_SRC_USB;
-    mouse_set_reporting(false);
+    dbg_printf("input: USB mouse connected (PS/2 remains active)\r\n");
 }
 
 bool input_ps2_mouse_enabled(void)
 {
-    return input.current_source == INPUT_SRC_PS2 && input.ps2_mouse_active;
+    return input.ps2_mouse_active;
 }
 
 void input_notify_controller_dead(void)

@@ -551,7 +551,12 @@ static int _mouse_listbox(ui_widget_t *w, int16_t my)
     {
         return 0;
     }
+    uint16_t vis_rows = (w->h > 2) ? (uint16_t)((w->h - 2) / UI_ROW_H) : 1;
     uint16_t row = (uint16_t)rel / UI_ROW_H;
+    if (row >= vis_rows)
+    {
+        return 1;
+    }
     uint16_t idx = w->listbox.scroll + row;
     if (idx < w->listbox.count)
     {

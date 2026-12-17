@@ -12,6 +12,9 @@
 #include "printf_core.h"
 #include "mosl_printf_core.h"
 #include "video/console.h"
+#include "video/win_api.h"
+#include "video/wm.h"
+#include "task/task.h"
 #include "arch/io.h"
 
 /* ---- output callback helpers ---- */
@@ -44,7 +47,9 @@ static void emit_buf(char c, void *ctx)
 
 void vprintf(const char *fmt, va_list args)
 {
+    win_sink_begin();
     format_core(emit_con, (void *)0, fmt, args);
+    win_sink_end();
 }
 
 void printf(const char *fmt, ...)
@@ -84,6 +89,26 @@ int snprintf(char *buf, size_t size, const char *fmt, ...)
 
 void cprintf(color_t fg, const char *fmt, ...)
 {
+    task_t *t = task_current();
+    if (t && t->sink[t->active_chan].emit == win_sink_emit)
+    {
+        window_t *w = win_current();
+        uint32_t old_wfg = w ? w->text.fg : 0;
+        if (w)
+        {
+            w->text.fg = fg;
+        }
+        va_list args;
+        va_start(args, fmt);
+        vprintf(fmt, args);
+        va_end(args);
+        if (w)
+        {
+            w->text.fg = old_wfg;
+        }
+        return;
+    }
+
     color_t old = con_get_fg();
     con_set_fg(fg);
     va_list args;
@@ -97,7 +122,9 @@ void cprintf(color_t fg, const char *fmt, ...)
 
 void mosl_vprintf(const char *fmt, int64_t *va_args)
 {
+    win_sink_begin();
     mosl_format_core(emit_con, (void *)0, fmt, &va_args);
+    win_sink_end();
 }
 
 int mosl_vsnprintf(char *buf, size_t size, const char *fmt, int64_t *va_args)

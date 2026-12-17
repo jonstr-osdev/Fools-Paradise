@@ -251,6 +251,7 @@ static bool _try_fast_literal(compiler_ctx_t *cc, hash_class_t *dst_type,
     i64 val = 0;
     bool ok = false;
 
+    cc->no_pmt++;
     if (t == TOK_MINUS)
     {
         lex(cc);
@@ -279,6 +280,7 @@ static bool _try_fast_literal(compiler_ctx_t *cc, hash_class_t *dst_type,
         ok = (cc->token == TOK_COMMA || cc->token == TOK_RBRACE
               || cc->token == TOK_SEMICOLON);
     }
+    cc->no_pmt--;
 
     if (ok)
     {
@@ -2430,7 +2432,9 @@ static void _prs_stmt_impl(compiler_ctx_t *cc, u32 cmp_flags)
             char save_buf[CUR_STR_BUF_SIZE];
             memcpy(save_buf, cc->cur_str_buf, sizeof(cc->cur_str_buf));
 
+            cc->no_pmt++;
             lex(cc);
+            cc->no_pmt--;
             if (cc->token == TOK_COLON)
             {
                 lex(cc);  /* consume ':' */
@@ -2625,7 +2629,7 @@ void prs_fun(compiler_ctx_t *cc)
     /* Allocate, reuse forward decl, or stage transactionally for live redef */
     hash_fun_t stage_hf;
     hash_fun_t *hf = (0);
-    if (is_live_redef)
+    if (is_live_redef || is_fwd_fill)
     {
         memset(&stage_hf, 0, sizeof(stage_hf));
         stage_hf.type = HTT_FUN;
@@ -2634,10 +2638,6 @@ void prs_fun(compiler_ctx_t *cc)
         stage_hf.src_line = cc->line_num;
         stage_hf.src_file = cc->filename;
         hf = &stage_hf;
-    }
-    else if (is_fwd_fill)
-    {
-        hf = existing_hf;
     }
     else
     {
@@ -2689,14 +2689,6 @@ void prs_fun(compiler_ctx_t *cc)
     else
     {
         lex(cc);
-    }
-
-    /* Free old param list if forward fill */
-    if (is_fwd_fill && hf->member_lst)
-    {
-        _free_member_list(hf->member_lst);
-        hf->member_lst = (0);
-        hf->arg_cnt = 0;
     }
 
     member_lst_t *param_tail = (0);
@@ -3008,7 +3000,7 @@ void prs_fun(compiler_ctx_t *cc)
      *   - not extern, variadic, sret, or goto
      *   - leaf (no IC_CALL variants, IC_ASM, IC_SWITCH_TABLE)
      *   - body IC count <= 16 */
-    if (!(cc->flags & CCF_LIVE) && !is_extern_decl && !has_variadic
+    if (has_body && !cc->error_cnt && !(cc->flags & CCF_LIVE) && !is_extern_decl && !has_variadic
         && cc->sret_buf_offset == 0 && !cc->goto_labels)
     {
         /* Find body start: skip ENTER and all LOAD_ARG nodes */
@@ -3117,6 +3109,12 @@ void prs_fun(compiler_ctx_t *cc)
         }
     }
 
+    /* Existing callers were compiled against the forward declaration. */
+    if (is_fwd_fill && !cc->error_cnt && !_hotpatch_sig_abi_eq(hf, existing_hf))
+    {
+        lang_error(cc, "definition does not match forward declaration of '%s'", reg_name);
+    }
+
     /* Under CCF_HOTPATCH, verify body presence & ABI compatibility before codegen */
     if (is_live_redef && (cc->flags & CCF_HOTPATCH) && cc->error_cnt == 0)
     {
@@ -3130,10 +3128,10 @@ void prs_fun(compiler_ctx_t *cc)
         }
     }
 
-    /* Compile IC -> machine code (skip for extern declarations or forward-only live redefs) */
+    /* Declarations own an address slot, never a temporary executable. */
     i64 code_size = 0;
     void *exe = (0);
-    if (!is_extern_decl && (!is_live_redef || has_body))
+    if (!is_extern_decl && has_body)
     {
         if (cc->error_cnt == 0)
         {
@@ -3147,7 +3145,7 @@ void prs_fun(compiler_ctx_t *cc)
         }
         hf->exe_addr = exe;
         hf->code_size = (u32)code_size;
-        if (has_body)
+        if (has_body && exe != (0) && cc->error_cnt == 0)
         {
             hf->flags &= ~Cf_EXTERN;  /* now resolved */
         }
@@ -3340,6 +3338,58 @@ void prs_fun(compiler_ctx_t *cc)
                     free(old_labels);
                 }
             }
+        }
+    }
+
+    /* Recursive calls keep the original address slot. Publish a staged
+     * definition only once its signature, code and diagnostics are complete. */
+    if (has_body && !exe && !cc->error_cnt && !is_live_redef)
+    {
+        lang_error(cc, "could not compile function '%s'", reg_name);
+    }
+    bool failed = cc->error_cnt || (has_body && !exe);
+    if (is_fwd_fill && !failed)
+    {
+        hash_fun_t old = *existing_hf;
+        hf->next = old.next;
+        hf->use_cnt = old.use_cnt;
+        if (!hf->doc)
+        {
+            hf->doc = old.doc;
+            old.doc = (0);
+        }
+        *existing_hf = *hf;
+        _free_member_list(old.member_lst);
+        _free_debug_info(old.dbg);
+        free(old.doc);
+        free(old.label_offsets);
+        free(old.inline_body);
+        free(old.reloc_offsets);
+    }
+    else if (!is_live_redef && failed)
+    {
+        if (!is_fwd_fill)
+        {
+            if (cc->hash_entry == (hash_entry_t *)hf)
+            {
+                cc->hash_entry = (0);
+            }
+            hash_unlink_entry((hash_entry_t *)hf, cc->global_syms);
+            free(hf->str);
+        }
+        _free_member_list(hf->member_lst);
+        _free_debug_info(hf->dbg);
+        free(hf->doc);
+        free(hf->label_offsets);
+        free(hf->inline_body);
+        free(hf->reloc_offsets);
+        if (exe)
+        {
+            _free_jit_code(cc, exe);
+        }
+        if (!is_fwd_fill)
+        {
+            free(hf);
         }
     }
 
@@ -3752,6 +3802,11 @@ void prs_glbl_var_lst(compiler_ctx_t *cc)
         return;
     }
 
+    /* Earlier names in a comma list are visible to later initializers,
+     * but not to inherited environments until the terminator is accepted. */
+    hash_entry_t *pending = (0);
+    hash_table_t stage = { .buckets = &pending, .parent = cc->global_syms };
+    cc->global_syms = &stage;
     for (;;)
     {
         if (cc->token != TOK_IDENT)
@@ -3763,6 +3818,7 @@ void prs_glbl_var_lst(compiler_ctx_t *cc)
         hash_glbl_var_t *gv = (hash_glbl_var_t *)calloc(1, sizeof(hash_glbl_var_t));
         if (!gv)
         {
+            lang_error(cc, "out of memory declaring global");
             break;
         }
 
@@ -3879,7 +3935,7 @@ void prs_glbl_var_lst(compiler_ctx_t *cc)
                     {
                         lang_error(cc, "string literal too long for array");
                     }
-                    if (gv->data_addr)
+                    if (gv->data_addr && slen <= arr_size)
                     {
                         memcpy(gv->data_addr, cc->cur_str_buf, slen);
                     }
@@ -3997,10 +4053,18 @@ void prs_glbl_var_lst(compiler_ctx_t *cc)
             }
         }
 
-        hash_add((void *)gv, cc->global_syms);
-        dbg_printf("GLBL_REG: '%s' type=0x%llx addr=%p\n",
-                   gv->str, (unsigned long long)gv->type, gv->data_addr);
-
+        if (cc->error_cnt || !gv->str || !gv->data_addr)
+        {
+            if (!cc->error_cnt)
+            {
+                lang_error(cc, "no storage for global '%s'", gv_name);
+            }
+            free(gv->data_addr);
+            free(gv->str);
+            free(gv);
+            break;
+        }
+        hash_add(gv, &stage);
         if (cc->token != TOK_COMMA)
         {
             break;
@@ -4008,6 +4072,40 @@ void prs_glbl_var_lst(compiler_ctx_t *cc)
         lex(cc);
     }
 
+    cc->global_syms = stage.parent;
+    if (cc->error_cnt || cc->token != TOK_SEMICOLON)
+    {
+        if (!cc->error_cnt)
+        {
+            lang_error(cc, "expected ';'");
+        }
+        while (pending)
+        {
+            hash_glbl_var_t *gv = (hash_glbl_var_t *)pending;
+            if (cc->hash_entry == pending) { cc->hash_entry = (0); }
+            pending = pending->next;
+            free(gv->data_addr);
+            free(gv->str);
+            free(gv);
+        }
+        return;
+    }
+
+    /* Restore declaration order before assigning permanent sequence numbers. */
+    hash_entry_t *ordered = (0);
+    while (pending)
+    {
+        hash_entry_t *next = pending->next;
+        pending->next = ordered;
+        ordered = pending;
+        pending = next;
+    }
+    while (ordered)
+    {
+        hash_entry_t *next = ordered->next;
+        hash_add(ordered, cc->global_syms);
+        ordered = next;
+    }
     _expect_semi(cc);
 }
 

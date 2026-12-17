@@ -538,6 +538,16 @@ void dbg_bp_remove(debug_session_t *s, u32 line)
             {
                 dbg_bp_unplant(&s->breakpoints[i]);
             }
+            if (s->passthrough_bp == &s->breakpoints[i])
+            {
+                s->passthrough_bp = (0);
+                s->passthrough_task_id = 0;
+            }
+            else if (s->passthrough_bp > &s->breakpoints[i] &&
+                     s->passthrough_bp < &s->breakpoints[s->bp_count])
+            {
+                s->passthrough_bp--;
+            }
             for (u32 j = i; j < s->bp_count - 1; j++)
             {
                 s->breakpoints[j] = s->breakpoints[j + 1];
@@ -1020,6 +1030,28 @@ task_t *dbg_get_control_task(void)
     return target->parent;
 }
 
+u32 dbg_find_line_for_addr(debug_session_t *s, u64 addr)
+{
+    if (!s || !s->stmt_map || addr == 0)
+    {
+        return 0;
+    }
+    stmt_entry_t *best = (0);
+    for (u32 i = 0; i < s->stmt_map->count; i++)
+    {
+        stmt_entry_t *e = &s->stmt_map->entries[i];
+        if (e->retired != 0 || e->code_addr == 0 || e->code_addr > addr)
+        {
+            continue;
+        }
+        if (!best || e->code_addr >= best->code_addr)
+        {
+            best = e;
+        }
+    }
+    return best ? best->source_line : 0;
+}
+
 /* ==================================================================== */
 /*  Depth tracking -- called from JIT code at IC_ENTER / IC_LEAVE       */
 /* ==================================================================== */
@@ -1136,10 +1168,16 @@ debug_info_t *dbg_get_func_debug_info(debug_session_t *s)
                 if ((e->type & HTT_FUN) && e->seq == seq)
                 {
                     hash_fun_t *hf = (hash_fun_t *)e;
-                    dbg_printf("DBG:FUNC_DBG seq=%u dbg=%p vars=%u\n",
-                               seq, hf->dbg,
-                               hf->dbg ? hf->dbg->var_count : 0);
-                    return hf->dbg;
+                    u64 fn_start = (u64)hf->exe_addr;
+                    if (fn_start && hf->code_size > 0 &&
+                        s->stopped_addr >= fn_start &&
+                        s->stopped_addr < fn_start + hf->code_size)
+                    {
+                        dbg_printf("DBG:FUNC_DBG seq=%u dbg=%p vars=%u\n",
+                                   seq, hf->dbg,
+                                   hf->dbg ? hf->dbg->var_count : 0);
+                        return hf->dbg;
+                    }
                 }
                 e = e->next;
             }

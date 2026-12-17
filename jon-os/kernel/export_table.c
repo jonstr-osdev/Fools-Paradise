@@ -63,7 +63,7 @@ MOSL_EXPORT_SIG(con_putchar_color, "(u8 c, u32 fg, u32 bg) -> U0");
 MOSL_EXPORT_SIG(con_puts_color, "(str s, u32 fg) -> U0");
 MOSL_EXPORT(con_get_cx);
 MOSL_EXPORT(con_get_cy);
-MOSL_EXPORT(con_set_cursor);
+MOSL_EXPORT_SIG(con_set_cursor, "(u32 cx, u32 cy) -> U0");
 MOSL_EXPORT(con_get_cols);
 MOSL_EXPORT(con_get_rows);
 MOSL_EXPORT(con_redraw_row_from);
@@ -71,14 +71,14 @@ MOSL_EXPORT(con_clear_row_from);
 MOSL_EXPORT(con_caret_tick);
 MOSL_EXPORT(con_set_reserved_top);
 MOSL_EXPORT(con_bar_text);
-MOSL_EXPORT(con_scroll_back);
-MOSL_EXPORT(con_scroll_fwd);
+MOSL_EXPORT_SIG(con_scroll_back, "(u32 lines) -> U0");
+MOSL_EXPORT_SIG(con_scroll_fwd, "(u32 lines) -> U0");
 MOSL_EXPORT(con_get_fb);
 MOSL_EXPORT(con_get_pitch);
 MOSL_EXPORT(con_get_screen_width);
 MOSL_EXPORT(con_get_screen_height);
-MOSL_EXPORT(fb_pixel);
-MOSL_EXPORT(fb_fill_rect);
+MOSL_EXPORT_SIG(fb_pixel, "(u32 x, u32 y, u32 argb) -> U0");
+MOSL_EXPORT_SIG(fb_fill_rect, "(u32 x, u32 y, u32 w, u32 h, u32 argb) -> U0");
 
 /* ======================================================================
    video/cursor
@@ -205,7 +205,7 @@ MOSL_EXPORT(mouse_get_y);
    ====================================================================== */
 MOSL_EXPORT(speaker_on);
 MOSL_EXPORT(speaker_off);
-MOSL_EXPORT(speaker_beep);
+MOSL_EXPORT_SIG(speaker_beep, "(u32 freq, u32 ms) -> U0");
 
 /* ======================================================================
    drivers/hda
@@ -258,7 +258,7 @@ MOSL_EXPORT(pmm_is_ram_range);
    ====================================================================== */
 MOSL_EXPORT(task_init);
 MOSL_EXPORT(task_create);
-MOSL_EXPORT(task_yield);
+MOSL_EXPORT_SIG(task_yield, "() -> i32");
 MOSL_EXPORT(task_exit);
 MOSL_EXPORT(task_kill);
 MOSL_EXPORT(task_current);
@@ -270,7 +270,7 @@ MOSL_EXPORT(task_find);
 MOSL_EXPORT(task_find_child);
 MOSL_EXPORT(task_get_root);
 MOSL_EXPORT(task_sleep);
-MOSL_EXPORT(task_sleep_us);
+MOSL_EXPORT_SIG(task_sleep_us, "(u64 us) -> U0");
 MOSL_EXPORT(task_sleep_until);
 MOSL_EXPORT(task_events);
 MOSL_EXPORT(task_argc);
@@ -314,28 +314,29 @@ MOSL_EXPORT_SIG(isa_debug_exit, "(u64 code) -> U0");
 MOSL_EXPORT_SIG(dbg_log, "(str s) -> U0");
 MOSL_EXPORT(dbg_ring_read);
 MOSL_EXPORT(dbg_ring_tail);
+MOSL_EXPORT(dbg_ring_snapshot);
 
 /* ======================================================================
    canvas
    ====================================================================== */
 MOSL_EXPORT(canvas_create);
 MOSL_EXPORT(canvas_destroy);
-MOSL_EXPORT(canvas_pixel);
-MOSL_EXPORT(canvas_fill_rect);
-MOSL_EXPORT(canvas_clear);
+MOSL_EXPORT_SIG(canvas_pixel, "(ptr c, u32 x, u32 y, u32 argb) -> U0");
+MOSL_EXPORT_SIG(canvas_fill_rect, "(ptr c, u32 x, u32 y, u32 w, u32 h, u32 argb) -> U0");
+MOSL_EXPORT_SIG(canvas_clear, "(ptr c, u32 argb) -> U0");
 MOSL_EXPORT(canvas_blit_scaled);
 MOSL_EXPORT(canvas_read_pixel);
 MOSL_EXPORT(canvas_get_w);
 MOSL_EXPORT(canvas_get_h);
 MOSL_EXPORT(canvas_glyph);
 MOSL_EXPORT(canvas_resize);
-MOSL_EXPORT(canvas_present);
+MOSL_EXPORT_SIG(canvas_present, "(ptr c) -> U0");
 MOSL_EXPORT(canvas_glyph_1x);
 MOSL_EXPORT(canvas_text_1x);
 MOSL_EXPORT(canvas_hline);
 MOSL_EXPORT(canvas_vline);
-MOSL_EXPORT(canvas_rect);
-MOSL_EXPORT(canvas_text_px);
+MOSL_EXPORT_SIG(canvas_rect, "(ptr c, u32 x, u32 y, u32 w, u32 h, u32 argb) -> U0");
+MOSL_EXPORT_SIG(canvas_text_px, "(ptr c, u32 px, u32 py, str s, u32 fg, u32 bg) -> U0");
 MOSL_EXPORT(canvas_glyph_px);
 MOSL_EXPORT(canvas_subview);
 MOSL_EXPORT(canvas_subview_destroy);
@@ -357,9 +358,9 @@ MOSL_EXPORT(wm_init);
 MOSL_EXPORT(wm_create);
 MOSL_EXPORT(wm_destroy);
 MOSL_EXPORT(wm_destroy_for_task);
-MOSL_EXPORT(wm_move);
-MOSL_EXPORT(wm_resize);
-MOSL_EXPORT(wm_focus);
+MOSL_EXPORT_SIG(wm_move, "(ptr win, u16 x, u16 y) -> U0");
+MOSL_EXPORT_SIG(wm_resize, "(ptr win, u16 w, u16 h) -> U0");
+MOSL_EXPORT_SIG(wm_focus, "(ptr win) -> U0");
 MOSL_EXPORT(wm_find);
 MOSL_EXPORT(wm_hit_test);
 MOSL_EXPORT(wm_render_decorations);
@@ -367,7 +368,7 @@ MOSL_EXPORT(wm_get_focused);
 MOSL_EXPORT(wm_maximize_toggle);
 MOSL_EXPORT(wm_minimize);
 MOSL_EXPORT(wm_restore);
-MOSL_EXPORT(wm_set_always_on_top);
+MOSL_EXPORT_SIG(wm_set_always_on_top, "(ptr win, i32 enabled) -> U0");
 MOSL_EXPORT(wm_focus_next);
 MOSL_EXPORT(wm_get_width);
 MOSL_EXPORT(wm_get_height);
@@ -379,30 +380,30 @@ MOSL_EXPORT(wm_create_modal);
 MOSL_EXPORT(win_current);
 MOSL_EXPORT(win_create);
 MOSL_EXPORT(win_canvas);
-MOSL_EXPORT(win_resize);
-MOSL_EXPORT(win_move);
-MOSL_EXPORT(win_focus);
-MOSL_EXPORT(win_set_always_on_top);
-MOSL_EXPORT(win_destroy);
-MOSL_EXPORT(win_destroy_id);
-MOSL_EXPORT(win_set_title);
+MOSL_EXPORT_SIG(win_resize, "(ptr win, u16 w, u16 h) -> U0");
+MOSL_EXPORT_SIG(win_move, "(ptr win, u16 x, u16 y) -> U0");
+MOSL_EXPORT_SIG(win_focus, "(ptr win) -> U0");
+MOSL_EXPORT_SIG(win_set_always_on_top, "(ptr win, i32 enabled) -> U0");
+MOSL_EXPORT_SIG(win_destroy, "(ptr win) -> U0");
+MOSL_EXPORT_SIG(win_destroy_id, "(u32 win_id) -> U0");
+MOSL_EXPORT_SIG(win_set_title, "(ptr win, str title) -> U0");
 MOSL_EXPORT(win_should_close);
 MOSL_EXPORT(win_maximize);
 MOSL_EXPORT(win_fullscreen);
-MOSL_EXPORT(win_set_maximizable);
-MOSL_EXPORT(win_set_resizable);
+MOSL_EXPORT_SIG(win_set_maximizable, "(ptr win, i32 enabled) -> U0");
+MOSL_EXPORT_SIG(win_set_resizable, "(ptr win, i32 enabled) -> U0");
 MOSL_EXPORT(win_create_modal);
 MOSL_EXPORT(win_modal_result);
 
 /* ======================================================================
    video/win_text -- window-targeted text output
    ====================================================================== */
-MOSL_EXPORT_NAMED("wprintf", win_printf, (0));
-MOSL_EXPORT(win_putchar);
-MOSL_EXPORT(win_puts);
-MOSL_EXPORT(win_clear);
-MOSL_EXPORT(win_set_text_fg);
-MOSL_EXPORT(win_set_text_bg);
+MOSL_EXPORT_NAMED("wprintf", win_printf, "(ptr win, str fmt, ...) -> U0");
+MOSL_EXPORT_SIG(win_putchar, "(ptr win, u8 c) -> U0");
+MOSL_EXPORT_SIG(win_puts, "(ptr win, str s) -> U0");
+MOSL_EXPORT_SIG(win_clear, "(ptr win) -> U0");
+MOSL_EXPORT_SIG(win_set_text_fg, "(ptr win, u32 fg) -> U0");
+MOSL_EXPORT_SIG(win_set_text_bg, "(ptr win, u32 bg) -> U0");
 
 /* ======================================================================
    fs/fpfs
@@ -410,11 +411,13 @@ MOSL_EXPORT(win_set_text_bg);
 MOSL_EXPORT(fpfs_init);
 MOSL_EXPORT(fpfs_set_read_only);
 MOSL_EXPORT(fpfs_is_read_only);
+MOSL_EXPORT(fpfs_mount_generation);
 MOSL_EXPORT(fpfs_readdir);
 MOSL_EXPORT(fpfs_find);
 MOSL_EXPORT(fpfs_read);
 MOSL_EXPORT(fpfs_create);
 MOSL_EXPORT(fpfs_write);
+MOSL_EXPORT(fpfs_save);
 MOSL_EXPORT(fpfs_write_at);
 MOSL_EXPORT(fpfs_mkdir);
 MOSL_EXPORT(fpfs_delete);
@@ -466,4 +469,4 @@ MOSL_EXPORT(lang_describe_symbol);
    misc
    ====================================================================== */
 MOSL_EXPORT(get_framebuffer);
-MOSL_EXPORT(disasm);
+MOSL_EXPORT_SIG(disasm, "(str name) -> U0");

@@ -168,12 +168,12 @@ static bool hid_set_protocol(u8 slot_id, u8 interface_num, u8 protocol)
     return usb_control_transfer(slot_id, &setup, (0), 0);
 }
 
-static bool hid_set_idle(u8 slot_id, u8 interface_num)
+static bool hid_set_idle(u8 slot_id, u8 interface_num, u8 duration_4ms)
 {
     usb_setup_packet_t setup;
     setup.bmRequestType = 0x21;    /* host-to-device, class, interface */
     setup.bRequest      = HID_SET_IDLE;
-    setup.wValue        = 0;       /* duration=0 (indefinite), report_id=0 */
+    setup.wValue        = (u16)duration_4ms << 8; /* duration in 4ms units, report_id=0 */
     setup.wIndex        = interface_num;
     setup.wLength       = 0;
 
@@ -214,7 +214,7 @@ bool usb_hid_init_mouse(u8 slot_id, u8 interface_num, u8 ep_addr,
     }
 
     /* SET_IDLE(0) -- may fail, non-fatal */
-    if (hid_set_idle(slot_id, interface_num))
+    if (hid_set_idle(slot_id, interface_num, 0))
     {
         dbg_printf("USB HID: SET_IDLE(0) ok\r\n");
     }
@@ -264,6 +264,11 @@ void usb_hid_process_transfer_event(u8 slot_id, u8 ep_dci, u32 cc, u16 remainder
 
         if (cc != CC_SUCCESS && cc != CC_SHORT_PACKET)
         {
+            if (cc == CC_STALL)
+            {
+                xhci_schedule_ep_reset(slot_id, ep_dci);
+                return;
+            }
             dbg_printf("USB HID KBD: transfer error cc=%d, re-enqueueing\r\n", cc);
             goto kbd_reenqueue;
         }
@@ -423,6 +428,11 @@ kbd_reenqueue:
 
     if (cc != CC_SUCCESS && cc != CC_SHORT_PACKET)
     {
+        if (cc == CC_STALL)
+        {
+            xhci_schedule_ep_reset(slot_id, ep_dci);
+            return;
+        }
         dbg_printf("USB HID: transfer error cc=%d rem=%d, re-enqueueing\r\n",
                    cc, remainder);
         goto reenqueue;
@@ -544,13 +554,14 @@ bool usb_hid_init_keyboard(u8 slot_id, u8 interface_num, u8 ep_addr,
         dbg_printf("USB HID KBD: SET_PROTOCOL(boot) failed (non-fatal)\r\n");
     }
 
-    if (hid_set_idle(slot_id, interface_num))
+    /* Use 32ms idle interval (8 * 4ms) so periodic reports drive software key-repeat. */
+    if (hid_set_idle(slot_id, interface_num, 8))
     {
-        dbg_printf("USB HID KBD: SET_IDLE(0) ok\r\n");
+        dbg_printf("USB HID KBD: SET_IDLE(32ms) ok\r\n");
     }
     else
     {
-        dbg_printf("USB HID KBD: SET_IDLE(0) failed (non-fatal)\r\n");
+        dbg_printf("USB HID KBD: SET_IDLE(32ms) failed (non-fatal)\r\n");
     }
 
     hid_keyboard.dma_buffer = pmm_alloc_pages(1);
@@ -572,6 +583,24 @@ bool usb_hid_init_keyboard(u8 slot_id, u8 interface_num, u8 ep_addr,
                slot_id, hid_keyboard.ep_dci);
 
     return true;
+}
+
+void usb_hid_reenqueue_ep(u8 slot_id, u8 ep_dci)
+{
+    if (hid_mouse.active && hid_mouse.slot_id == slot_id &&
+        hid_mouse.ep_dci == ep_dci && hid_mouse.dma_buffer)
+    {
+        memset(hid_mouse.dma_buffer, 0, hid_mouse.max_packet);
+        xhci_enqueue_transfer(slot_id, ep_dci,
+                              hid_mouse.dma_buffer, hid_mouse.max_packet);
+    }
+    else if (hid_keyboard.active && hid_keyboard.slot_id == slot_id &&
+             hid_keyboard.ep_dci == ep_dci && hid_keyboard.dma_buffer)
+    {
+        memset(hid_keyboard.dma_buffer, 0, hid_keyboard.max_packet);
+        xhci_enqueue_transfer(slot_id, ep_dci,
+                              hid_keyboard.dma_buffer, hid_keyboard.max_packet);
+    }
 }
 
 

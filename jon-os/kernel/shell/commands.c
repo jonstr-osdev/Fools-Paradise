@@ -26,8 +26,8 @@
 #include "drivers/ata.h"
 #include "drivers/input.h"
 
-#define CMD_MAX_DIRENTS  16     /* max entries for ls/find buffers */
-#define CMD_CAT_BUF_SIZE 4096   /* max bytes to read for cat */
+#define CMD_MAX_DIRENTS  128    /* max entries for ls/find buffers */
+#define CMD_CAT_MAX_SIZE (256 * 1024) /* max bytes to read for cat */
 
 /* ---- help table ---- */
 
@@ -367,10 +367,16 @@ static void cmd_ls(const char *args)
         dir_secs = fpfs_dir_secs(&d);
     }
 
-    fpfs_dirent_t entries[CMD_MAX_DIRENTS];
+    fpfs_dirent_t *entries = (fpfs_dirent_t *)malloc(sizeof(fpfs_dirent_t) * CMD_MAX_DIRENTS);
+    if (!entries)
+    {
+        con_puts_color("Out of memory\n", THEME_ERROR);
+        return;
+    }
     int n = fpfs_readdir(dir_lba, dir_secs, entries, CMD_MAX_DIRENTS);
     if (n < 0)
     {
+        free(entries);
         con_puts_color("readdir failed\n", THEME_ERROR);
         return;
     }
@@ -407,6 +413,7 @@ static void cmd_ls(const char *args)
     }
 
     printf("  (%d entries)\n", n);
+    free(entries);
 }
 
 static void cmd_cat(const char *file)
@@ -438,10 +445,16 @@ static void cmd_cat(const char *file)
         return;
     }
 
-    char buf[CMD_CAT_BUF_SIZE];
-    uint32_t toread = ent.size < sizeof(buf) - 1 ? ent.size : sizeof(buf) - 1;
-    if (fpfs_read(&ent, buf, toread) < 0)
+    uint32_t toread = ent.size < CMD_CAT_MAX_SIZE ? ent.size : CMD_CAT_MAX_SIZE;
+    char *buf = (char *)malloc(toread + 1);
+    if (!buf)
     {
+        con_puts_color("Out of memory\n", THEME_ERROR);
+        return;
+    }
+    if (toread > 0 && fpfs_read(&ent, buf, toread) < 0)
+    {
+        free(buf);
         con_puts_color("Read failed\n", THEME_ERROR);
         return;
     }
@@ -451,6 +464,11 @@ static void cmd_cat(const char *file)
     {
         con_putchar('\n');
     }
+    if (ent.size > CMD_CAT_MAX_SIZE)
+    {
+        cprintf(THEME_ACCENT, "... truncated (%u / %u bytes shown)\n", toread, ent.size);
+    }
+    free(buf);
 }
 
 static void cmd_fsmkdir(const char *name)
@@ -617,16 +635,23 @@ static void cmd_fsfind(const char *tagname)
         return;
     }
 
-    fpfs_dirent_t results[CMD_MAX_DIRENTS];
+    fpfs_dirent_t *results = (fpfs_dirent_t *)malloc(sizeof(fpfs_dirent_t) * CMD_MAX_DIRENTS);
+    if (!results)
+    {
+        con_puts_color("Out of memory\n", THEME_ERROR);
+        return;
+    }
     int n = fpfs_find_by_tag(tagname, results, CMD_MAX_DIRENTS);
     if (n < 0)
     {
+        free(results);
         con_puts_color("Search failed\n", THEME_ERROR);
         return;
     }
 
     if (n == 0)
     {
+        free(results);
         printf("No files tagged '%s'\n", tagname);
         return;
     }
@@ -640,6 +665,7 @@ static void cmd_fsfind(const char *tagname)
     }
 
     printf("  (%d results)\n", n);
+    free(results);
 }
 
 /* ---- cd / pwd / rm / mv ---- */

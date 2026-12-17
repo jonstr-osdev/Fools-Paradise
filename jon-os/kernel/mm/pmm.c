@@ -69,19 +69,83 @@ static inline void insert_block(page_block_t *blk)
 }
 
 
+/* Remove a free block from its hash bucket if it matches adjacent address.
+   If match_below is true, find block where (blk->base + blk->count * PAGE_SIZE == addr).
+   If match_below is false, find block where (blk->base == addr). */
+static page_block_t *_pmm_unlink_adjacent(uint64_t addr, bool match_below)
+{
+    for (uint64_t i = 1; i < PMM_EXACT_BUCKETS; i++)
+    {
+        page_block_t **pp = &free_pag_hash[i];
+        while (*pp)
+        {
+            page_block_t *b = *pp;
+            bool hit = match_below
+                     ? (b->base + b->count * PAGE_SIZE == addr)
+                     : (b->base == addr);
+            if (hit)
+            {
+                *pp = b->next;
+                b->next = (0);
+                return b;
+            }
+            pp = &b->next;
+        }
+    }
+
+    for (uint64_t o = 0; o < PMM_ORDER_BUCKETS; o++)
+    {
+        page_block_t **pp = &free_pag_hash2[o];
+        while (*pp)
+        {
+            page_block_t *b = *pp;
+            bool hit = match_below
+                     ? (b->base + b->count * PAGE_SIZE == addr)
+                     : (b->base == addr);
+            if (hit)
+            {
+                *pp = b->next;
+                b->next = (0);
+                return b;
+            }
+            pp = &b->next;
+        }
+    }
+
+    return (0);
+}
+
 /* ---- free pages (bulk) ---- */
 
 void pmm_free_bulk(void *base, uint64_t count)
 {
-    if (count == 0 || ((uint64_t)base % PAGE_SIZE) != 0)
+    if (!base || count == 0 || ((uint64_t)base % PAGE_SIZE) != 0)
     {
         return;
     }
 
     uint64_t _flags = _pmm_lock_acquire();
-    page_block_t *blk = (page_block_t *)base;
-    blk->base  = (uint64_t)base;
-    blk->count = count;
+    uint64_t addr = (uint64_t)base;
+    uint64_t total = count;
+
+    /* Coalesce with immediately preceding free run if present */
+    page_block_t *lo = _pmm_unlink_adjacent(addr, true);
+    if (lo)
+    {
+        addr = lo->base;
+        total += lo->count;
+    }
+
+    /* Coalesce with immediately following free run if present */
+    page_block_t *hi = _pmm_unlink_adjacent(addr + total * PAGE_SIZE, false);
+    if (hi)
+    {
+        total += hi->count;
+    }
+
+    page_block_t *blk = (page_block_t *)addr;
+    blk->base  = addr;
+    blk->count = total;
 
     insert_block(blk);
     _free_count += count;
@@ -262,14 +326,20 @@ void *pmm_alloc(void)
 
 /* ---- allocate N contiguous pages ---- */
 
-static page_block_t *_pmm_take_low32_from_bucket(page_block_t **head, uint64_t need_bytes)
+static page_block_t *_pmm_take_from_bucket(page_block_t **head, uint64_t min_count,
+                                           bool low32, uint64_t need_bytes)
 {
     page_block_t **pp = head;
 
     while (*pp)
     {
         page_block_t *blk = *pp;
-        if (blk->base <= 0x100000000ULL && need_bytes <= 0x100000000ULL - blk->base)
+        bool ok = (blk->count >= min_count);
+        if (ok && low32)
+        {
+            ok = (blk->base <= 0x100000000ULL && need_bytes <= 0x100000000ULL - blk->base);
+        }
+        if (ok)
         {
             *pp = blk->next;
             return blk;
@@ -294,79 +364,9 @@ static void _pmm_split_remainder(page_block_t *blk, uint64_t count)
     }
 }
 
-void *pmm_alloc_pages(uint64_t count)
+static void *_pmm_alloc_common(uint64_t count, bool low32)
 {
-    if (count == 0)
-    {
-        return (0);
-    }
-
-    uint64_t _flags = _pmm_lock_acquire();
-
-    /* try exact bucket */
-    if (count < PMM_EXACT_BUCKETS && free_pag_hash[count])
-    {
-        page_block_t *blk = free_pag_hash[count];
-        free_pag_hash[count] = blk->next;
-        _free_count -= count;
-        _pmm_lock_release(_flags);
-        return (void *)blk->base;
-    }
-
-    /* try order buckets -- find smallest order >= count */
-    uint64_t order = highest_set_bit(count);
-    if ((1ULL << order) < count)
-    {
-        order++;
-    }
-
-    for (uint64_t o = order; o < PMM_ORDER_BUCKETS; o++)
-    {
-        if (!free_pag_hash2[o])
-        {
-            continue;
-        }
-
-        page_block_t *blk = free_pag_hash2[o];
-        free_pag_hash2[o] = blk->next;
-
-        /* split remainder back into pool if block is larger than needed */
-        _pmm_split_remainder(blk, count);
-
-        _free_count -= count;
-        _pmm_lock_release(_flags);
-        return (void *)blk->base;
-    }
-
-    /* also scan exact buckets > count for a usable block */
-    for (uint64_t b = count + 1; b < PMM_EXACT_BUCKETS; b++)
-    {
-        if (!free_pag_hash[b])
-        {
-            continue;
-        }
-
-        page_block_t *blk = free_pag_hash[b];
-        free_pag_hash[b] = blk->next;
-
-        /* split remainder */
-        _pmm_split_remainder(blk, count);
-
-        _free_count -= count;
-        _pmm_lock_release(_flags);
-        return (void *)blk->base;
-    }
-
-    _pmm_lock_release(_flags);
-    return (0);
-}
-
-
-/* ---- allocate N contiguous pages below 4 GiB (32-bit DMA) ---- */
-
-void *pmm_alloc_pages_low32(uint64_t count)
-{
-    if (count == 0 || count > (0x100000000ULL / PAGE_SIZE))
+    if (count == 0 || (low32 && count > (0x100000000ULL / PAGE_SIZE)))
     {
         return (0);
     }
@@ -375,37 +375,49 @@ void *pmm_alloc_pages_low32(uint64_t count)
     uint64_t _flags = _pmm_lock_acquire();
     page_block_t *blk = (0);
 
-    /* try exact bucket */
+    /* 1. Exact-match bucket for small counts */
     if (count < PMM_EXACT_BUCKETS)
     {
-        blk = _pmm_take_low32_from_bucket(&free_pag_hash[count], need_bytes);
+        blk = _pmm_take_from_bucket(&free_pag_hash[count], count, low32, need_bytes);
     }
 
-    /* try order buckets >= count */
+    /* 2. Same-order bucket first (e.g. count=300 can fit a 500-page block in order 8) */
     if (!blk)
     {
-        uint64_t order = highest_set_bit(count);
-        if ((1ULL << order) < count)
+        uint64_t base_order = highest_set_bit(count);
+        if (base_order < PMM_ORDER_BUCKETS && free_pag_hash2[base_order])
         {
-            order++;
+            blk = _pmm_take_from_bucket(&free_pag_hash2[base_order], count, low32, need_bytes);
         }
 
-        for (uint64_t o = order; o < PMM_ORDER_BUCKETS; o++)
+        /* 3. Strictly larger order buckets */
+        if (!blk)
         {
-            blk = _pmm_take_low32_from_bucket(&free_pag_hash2[o], need_bytes);
-            if (blk)
+            for (uint64_t o = base_order + 1; o < PMM_ORDER_BUCKETS; o++)
             {
-                break;
+                if (!free_pag_hash2[o])
+                {
+                    continue;
+                }
+                blk = _pmm_take_from_bucket(&free_pag_hash2[o], count, low32, need_bytes);
+                if (blk)
+                {
+                    break;
+                }
             }
         }
     }
 
-    /* scan exact buckets > count */
+    /* 4. Larger exact buckets for small counts */
     if (!blk)
     {
         for (uint64_t b = count + 1; b < PMM_EXACT_BUCKETS; b++)
         {
-            blk = _pmm_take_low32_from_bucket(&free_pag_hash[b], need_bytes);
+            if (!free_pag_hash[b])
+            {
+                continue;
+            }
+            blk = _pmm_take_from_bucket(&free_pag_hash[b], count, low32, need_bytes);
             if (blk)
             {
                 break;
@@ -423,6 +435,19 @@ void *pmm_alloc_pages_low32(uint64_t count)
 
     _pmm_lock_release(_flags);
     return (0);
+}
+
+void *pmm_alloc_pages(uint64_t count)
+{
+    return _pmm_alloc_common(count, false);
+}
+
+
+/* ---- allocate N contiguous pages below 4 GiB (32-bit DMA) ---- */
+
+void *pmm_alloc_pages_low32(uint64_t count)
+{
+    return _pmm_alloc_common(count, true);
 }
 
 

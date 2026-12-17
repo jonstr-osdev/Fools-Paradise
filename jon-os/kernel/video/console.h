@@ -27,6 +27,7 @@ void con_puts_color(const char *s, color_t fg);
 uint32_t con_get_cx(void);
 uint32_t con_get_cy(void);
 void con_set_cursor(uint32_t cx, uint32_t cy);
+void con_hide_cursor(void);
 uint32_t con_get_cols(void);
 uint32_t con_get_rows(void);
 
@@ -60,16 +61,9 @@ void con_bar_text(uint32_t col, uint32_t abs_row, const char *s,
                   color_t fg, color_t bg);
 
 /* scrollback viewport -- scroll through output history */
-void con_scroll_back(uint32_t lines);
-void con_scroll_fwd(uint32_t lines);
-
-/* output capture hook -- if set, every char written via con_putchar is also
-   forwarded to this callback.  Paradise uses it to capture program output. */
-void con_set_output_hook(void (*hook)(char c));
-
-/* suppress console rendering (only hook fires) -- Paradise uses this
-   to capture command output without corrupting the editor screen. */
-void con_set_output_suppress(int suppress);
+void     con_scroll_back(uint32_t lines);
+void     con_scroll_fwd(uint32_t lines);
+uint32_t con_get_sb_offset(void);
 
 /* framebuffer access -- direct pixel operations for Paradise programs */
 uint8_t  *con_get_fb(void);           /* raw framebuffer pointer (32bpp ARGB) */

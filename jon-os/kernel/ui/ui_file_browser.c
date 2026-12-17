@@ -28,13 +28,13 @@
 #define FILE_BROWSER_BUTTON_HPAD  (UI_GLYPH_W)
 #define FILE_BROWSER_DBLCLICK_US 350000ULL
 #define FILE_BROWSER_MODAL_W_MIN  (60 * UI_GLYPH_W + 2 * FILE_BROWSER_MARGIN)
-#define FILE_BROWSER_MODAL_H_OPEN (FILE_BROWSER_MARGIN + UI_GLYPH_H + FILE_BROWSER_GAP + \
-                                   (FILE_BROWSER_LIST_ROWS * UI_ROW_H + 2 * UI_BORDER_WIDTH) + \
-                                   3 * FILE_BROWSER_GAP + UI_GLYPH_H + \
-                                   2 * FILE_BROWSER_BUTTON_H + \
-                                   FILE_BROWSER_MARGIN + TITLE_BAR_H)
-#define FILE_BROWSER_MODAL_H_SAVE (FILE_BROWSER_MODAL_H_OPEN + 2 * FILE_BROWSER_GAP + \
-                                   UI_GLYPH_H + FILE_BROWSER_BUTTON_H)
+#define FILE_BROWSER_CLIENT_H_OPEN(rows) (FILE_BROWSER_MARGIN + UI_GLYPH_H + FILE_BROWSER_GAP + \
+                                          ((rows) * UI_ROW_H + 2 * UI_BORDER_WIDTH) + \
+                                          3 * FILE_BROWSER_GAP + UI_GLYPH_H + \
+                                          2 * FILE_BROWSER_BUTTON_H + \
+                                          FILE_BROWSER_MARGIN)
+#define FILE_BROWSER_CLIENT_H_SAVE(rows) (FILE_BROWSER_CLIENT_H_OPEN(rows) + 2 * FILE_BROWSER_GAP + \
+                                          UI_GLYPH_H + FILE_BROWSER_BUTTON_H)
 
 typedef struct {
     char    name[FPFS_NAME_LEN + 1];
@@ -667,6 +667,11 @@ static int16_t _listbox_index_at(file_browser_state_t *browser, int16_t x, int16
     }
 
     row = (uint16_t)rel / UI_ROW_H;
+    if (browser->listbox.listbox.visible_rows > 0
+        && row >= browser->listbox.listbox.visible_rows)
+    {
+        return -1;
+    }
     idx = browser->listbox.listbox.scroll + row;
     if (idx >= browser->listbox.listbox.count)
     {
@@ -708,14 +713,35 @@ int ui_file_browser_modal(const file_browser_config_t *cfg,
                       + _btn_w(ok_text) + FILE_BROWSER_GAP + _btn_w("Cancel");
     uint16_t modal_w = btns_min > FILE_BROWSER_MODAL_W_MIN
                      ? btns_min : FILE_BROWSER_MODAL_W_MIN;
+    uint16_t max_w = (wm_get_width() > 40) ? (uint16_t)(wm_get_width() - 40) : modal_w;
+    if (modal_w > max_w)
+    {
+        modal_w = max_w;
+    }
 
-    browser.modal = win_create_modal(modal_w,
-                                     browser.cfg.mode == FILE_BROWSER_MODE_SAVE
-                                         ? FILE_BROWSER_MODAL_H_SAVE
-                                         : FILE_BROWSER_MODAL_H_OPEN,
+    uint16_t list_rows = FILE_BROWSER_LIST_ROWS;
+    uint16_t max_client_h = (wm_get_height() > TITLE_BAR_H + 40)
+                          ? (uint16_t)(wm_get_height() - TITLE_BAR_H - 40)
+                          : 320;
+    uint16_t client_h = (browser.cfg.mode == FILE_BROWSER_MODE_SAVE)
+                      ? (uint16_t)FILE_BROWSER_CLIENT_H_SAVE(list_rows)
+                      : (uint16_t)FILE_BROWSER_CLIENT_H_OPEN(list_rows);
+    while (client_h > max_client_h && list_rows > 5)
+    {
+        list_rows--;
+        client_h = (browser.cfg.mode == FILE_BROWSER_MODE_SAVE)
+                 ? (uint16_t)FILE_BROWSER_CLIENT_H_SAVE(list_rows)
+                 : (uint16_t)FILE_BROWSER_CLIENT_H_OPEN(list_rows);
+    }
+
+    browser.modal = win_create_modal(modal_w, client_h,
                                      browser.cfg.title ? browser.cfg.title : "File Browser");
     if (!browser.modal || !browser.modal->canvas)
     {
+        if (browser.modal)
+        {
+            win_modal_result(browser.modal, 0);
+        }
         return 0;
     }
 
@@ -725,14 +751,14 @@ int ui_file_browser_modal(const file_browser_config_t *cfg,
 
     uint16_t margin = FILE_BROWSER_MARGIN;
     uint16_t gap = FILE_BROWSER_GAP;
-    uint16_t content_w = modal_w - 2 * margin;
+    uint16_t content_w = browser.modal->canvas->w - 2 * margin;
     int16_t cur_y = (int16_t)margin;
 
     ui_label_init(&browser.path_label, (int16_t)margin, cur_y, "Path:", 0xFFCCCCCC);
     ui_panel_add(&browser.panel, &browser.path_label);
     cur_y += UI_GLYPH_H + (int16_t)gap;
 
-    uint16_t list_h = (uint16_t)(FILE_BROWSER_LIST_ROWS * UI_ROW_H + 2 * UI_BORDER_WIDTH);
+    uint16_t list_h = (uint16_t)(list_rows * UI_ROW_H + 2 * UI_BORDER_WIDTH);
     ui_listbox_init(&browser.listbox, (int16_t)margin, cur_y, content_w, list_h);
     browser.listbox.listbox.on_select = _on_select;
     browser.listbox.listbox.ctx = &browser;
@@ -786,7 +812,7 @@ int ui_file_browser_modal(const file_browser_config_t *cfg,
 
     uint16_t cancel_w = _btn_w("Cancel");
     uint16_t ok_w = _btn_w(browser.cfg.mode == FILE_BROWSER_MODE_SAVE ? "Save" : "Open");
-    int16_t right_x = (int16_t)(modal_w - margin);
+    int16_t right_x = (int16_t)(browser.modal->canvas->w - margin);
 
     ui_button_init(&browser.cancel_button,
                    right_x - (int16_t)cancel_w,

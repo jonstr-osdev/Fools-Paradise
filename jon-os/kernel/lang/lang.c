@@ -187,6 +187,26 @@ void compiler_ctx_del(compiler_ctx_t *cc)
     _free_debug_info(cc->top_level_dbg);
     cc->top_level_dbg = (0);
 
+    /* Free un-adopted compiler debug maps */
+    if (cc->stmt_map)
+    {
+        if (cc->stmt_map->entries)
+        {
+            free(cc->stmt_map->entries);
+        }
+        free(cc->stmt_map);
+        cc->stmt_map = (0);
+    }
+    if (cc->probe_map)
+    {
+        if (cc->probe_map->probes)
+        {
+            free(cc->probe_map->probes);
+        }
+        free(cc->probe_map);
+        cc->probe_map = (0);
+    }
+
     /* Free PMT buffer if allocated */
     if (cc->pmt_buf)
     {
@@ -640,11 +660,14 @@ static void _pmt_drain_error(compiler_ctx_t *cc)
         cc->pos++;
     }
     cc->error_cnt = 0;
+    cc->pmt_cancelled = false;
     cc->brace_depth = 0;
     cc->in_do_body = 0;
     cc->cur_arr_dim.cnt = 0;
     cc->doc_buf_len = 0;
     cc->current_namespace[0] = '\0';
+    /* A bad statement does not revoke a previous using directive. */
+    cc->last_expr_class = (0);
     lex(cc);
 }
 
@@ -689,6 +712,7 @@ void exec_cmd_line(compiler_ctx_t *cc)
         }
 
         cc->error_cnt = 0;
+        cc->last_expr_class = (0);
         i64 code_size = 0;
         char *pos_before = cc->pos;
         void *code = lex_stmt_to_bin(cc, &code_size);
@@ -738,6 +762,11 @@ void exec_cmd_line(compiler_ctx_t *cc)
             }
             else
             {
+                task_t *cur = task_current();
+                if (cur)
+                {
+                    cur->win_sink_batch_depth = 0;
+                }
                 aborted = true;
                 printf("\n*** JIT aborted (Ctrl+Shift+C) ***\n");
             }
@@ -754,7 +783,31 @@ void exec_cmd_line(compiler_ctx_t *cc)
             /* Auto-print expression results in REPL mode */
             if (!aborted && cc->last_was_expr && cc->pmt_fn && !cc->last_call_void)
             {
-                printf("%d\n", (int)result);
+                hash_class_t *rc = cc->last_expr_class;
+                if (rc && rc->ptr_stars_cnt == 0 && rc->raw_type == RT_F64)
+                {
+                    char fbuf[64];
+                    fmt_f64_bits(fbuf, sizeof(fbuf), (uint64_t)result, 6);
+                    printf("%s\n", fbuf);
+                }
+                else if (rc && rc->ptr_stars_cnt > 0)
+                {
+                    printf("0x%llx\n", (unsigned long long)(u64)result);
+                }
+                else if (rc && rc->ptr_stars_cnt == 0 && rc->raw_type == RT_BOOL)
+                {
+                    printf("%s\n", result ? "true" : "false");
+                }
+                else if (rc && rc->ptr_stars_cnt == 0 &&
+                         (rc->raw_type == RT_U8 || rc->raw_type == RT_U16 ||
+                          rc->raw_type == RT_U32 || rc->raw_type == RT_U64))
+                {
+                    printf("%llu\n", (unsigned long long)(u64)result);
+                }
+                else
+                {
+                    printf("%lld\n", (long long)result);
+                }
             }
 
             /* Reclaim transient top-level statement code (persistent functions
@@ -798,14 +851,14 @@ void exec_cmd_line(compiler_ctx_t *cc)
 /* compiler_entry -- top-level entry point for callers (fool, commands)  */
 /* ==================================================================== */
 
-void compiler_entry(void *task, char *source, char *filename)
+i32 compiler_entry(void *task, char *source, char *filename)
 {
     (void)task;
 
-    compiler_ctx_t *cc = compiler_ctx_new(source, CCF_DEBUG, filename);
+    compiler_ctx_t *cc = compiler_ctx_new(source, 0, filename);
     if (!cc)
     {
-        return;
+        return -1;
     }
 
     cc->abort_on_error = true;
@@ -815,6 +868,7 @@ void compiler_entry(void *task, char *source, char *filename)
     int saved_active = g_jit_abort_active;
     void *saved_task = g_jit_abort_task;
     jmp_buf_t saved_buf;
+    volatile bool aborted = false;
 
     if (own_abort)
     {
@@ -832,6 +886,12 @@ void compiler_entry(void *task, char *source, char *filename)
     }
     else
     {
+        task_t *cur = task_current();
+        if (cur)
+        {
+            cur->win_sink_batch_depth = 0;
+        }
+        aborted = true;
         printf("\n*** JIT aborted (Ctrl+Shift+C) ***\n");
     }
     if (own_abort)
@@ -844,7 +904,9 @@ void compiler_entry(void *task, char *source, char *filename)
         g_jit_abort_task = saved_task;
     }
 
+    i32 rc = (aborted || cc->total_error_cnt > 0 || cc->error_cnt > 0) ? -1 : 0;
     compiler_ctx_del(cc);
+    return rc;
 }
 
 /* ==================================================================== */
@@ -853,10 +915,30 @@ void compiler_entry(void *task, char *source, char *filename)
 
 void lang_forget(const char *name)
 {
+    if (!name || !*name)
+    {
+        return;
+    }
     task_t *t = task_current();
     hash_table_t *ht = (t && t->ht) ? t->ht : _root_ht;
     if (!ht)
     {
+        return;
+    }
+    hash_entry_t *e = (hash_entry_t *)hash_find_local(name, ht, 0xFFFFFFFF);
+    if (!e)
+    {
+        hash_entry_t *pe = (hash_entry_t *)hash_find(name, ht, 0xFFFFFFFF);
+        if (pe)
+        {
+            printf("forget: cannot remove builtin/inherited '%s'\n", name);
+        }
+        return;
+    }
+    if ((e->type & (HTT_KEYWORD | HTT_INTERNAL_TYPE)) ||
+        ((e->type & HTT_FUN) && (((hash_fun_t *)e)->flags & Ff_C_IMPORT)))
+    {
+        printf("forget: cannot remove builtin '%s'\n", name);
         return;
     }
     hash_remove(name, ht);

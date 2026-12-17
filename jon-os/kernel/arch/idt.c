@@ -16,6 +16,9 @@
 #include "arch/vectors.h"
 #include "task/task.h"
 #include "event/event.h"
+#include "mm/pmm.h"
+#include "stdlib/stdio.h"
+#include "panic.h"
 #include "dbg.h"
 
 /* W-0003: debugger dispatch routing (avoid pulling in dbg/debugger.h) */
@@ -121,6 +124,11 @@ static const char *exception_messages[] = {
     "Reserved"
 };
 
+const char *idt_exception_name(uint8_t vec)
+{
+    return (vec < 32) ? exception_messages[vec] : "Unknown";
+}
+
 void isr_init(void)
 {
     for (int i = 0; i < NUM_ISR_EXCEPTIONS; i++)
@@ -184,8 +192,8 @@ void isr_dispatch(registers_t *r)
     dbg_serial(" r11="); dbg_hex64(r->r11);
     dbg_serial("\r\n");
 
-    /* Dump 16 bytes at crash RIP for invalid opcode / GP fault diagnosis */
-    if (r->rip >= 0x1000 && r->rip <= (32ULL * 1024 * 1024 * 1024) - 16
+    /* Dump 16 bytes at crash RIP only when RIP is in valid mapped RAM */
+    if (pmm_is_ram_range(r->rip, 16)
         && !(r->int_no == 14 && (r->err_code & 0x10)))
     {
         uint8_t *ip = (uint8_t *)r->rip;
@@ -198,20 +206,31 @@ void isr_dispatch(registers_t *r)
     }
 
     /*
-     * Tier 1: core tasks (kernel idle id=0, Fool id=1) -- always panic.
+     * Tier 1: core tasks (kernel idle id=0, Fool id=1) -- always visible panic.
      * Tier 2: child tasks (id > 1) -- kill the task, keep the OS alive.
      */
     if (!t || t->id <= 1)
     {
-        /* core task or no task -- fatal, halt */
-        for (;;)
-        {
-            cpu_cli();
-            cpu_hlt();
-        }
+        uint64_t cr2_val = 0;
+        __asm__ volatile("mov %0, cr2" : "=r"(cr2_val));
+        char msg[192];
+        snprintf(msg, sizeof(msg),
+                 "%s (#%llu) task=%s RIP=0x%llx ERR=0x%llx CR2=0x%llx",
+                 (r->int_no < 32) ? exception_messages[r->int_no] : "Exception",
+                 (unsigned long long)r->int_no,
+                 t ? t->name : "none",
+                 (unsigned long long)r->rip,
+                 (unsigned long long)r->err_code,
+                 (unsigned long long)cr2_val);
+        panic(msg);
     }
 
     /* non-core task: crash it gracefully */
+    if (t)
+    {
+        t->crash_vec = (uint8_t)r->int_no;
+        t->crash_rip = r->rip;
+    }
     task_crash();
 }
 

@@ -134,6 +134,8 @@ typedef struct {
  * ──────────────────────────────────────────────────────────────────── */
 
 /* init & mount */
+void fpfs_media_removed(void);
+uint32_t fpfs_mount_generation(void);
 int  fpfs_init(void);                           /* mount partition at LBA 33 */
 int  fpfs_select_storage(int index);            /* select and mount, rolling back on failure */
 int  fpfs_set_read_only(int read_only);
@@ -145,6 +147,9 @@ int  fpfs_find(uint32_t dir_lba, uint32_t dir_secs, const char *name, fpfs_diren
 /* fpfs_find: 0 found, 1 not found, -1 invalid input or I/O error */
 int  fpfs_read(const fpfs_dirent_t *ent, void *buf, uint32_t max_bytes);
 int  fpfs_create(uint32_t dir_lba, uint32_t dir_secs, const char *name, const void *data, uint32_t size);
+int fpfs_save_active(void);
+int fpfs_save(uint32_t dir_lba, uint32_t dir_secs, const char *name,
+              const void *data, uint32_t size, uint32_t generation);
 int  fpfs_write(uint32_t dir_lba, uint32_t dir_secs, const char *name, const void *data, uint32_t size);
 int  fpfs_write_at(const fpfs_dirent_t *ent, uint32_t offset, const void *data, uint32_t size);
 int  fpfs_mkdir(uint32_t dir_lba, uint32_t dir_secs, const char *name);

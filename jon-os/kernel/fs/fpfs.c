@@ -50,6 +50,23 @@ static inline int stor_write(uint32_t lba, uint8_t count, const void *buf)
 /* ────────── runtime state (singleton) ────────── */
 
 static fpfs_state_t g_fs;
+static uint32_t mount_generation;
+
+uint32_t fpfs_mount_generation(void)
+{
+    return mount_generation;
+}
+
+/* The device slot can be reused for different media. Retain the bitmap
+ * until normal remount cleanup, but revoke access and the write window now. */
+void fpfs_media_removed(void)
+{
+    storage_set_ops((0));
+    g_fs.mounted = 0;
+    g_fs.read_only = 1;
+    g_fs.journal_pending = 0;
+    mount_generation++;
+}
 static heap_t *g_bitmap_heap;
 
 static uint8_t *fpfs_bitmap_alloc(uint32_t size)
@@ -741,6 +758,7 @@ int fpfs_init(void)
         }
     }
 
+    mount_generation++;
     g_fs.mounted = 1;
     storage_set_write_window(g_fs.part_lba, partition_sectors);
     storage_set_read_only(1);
@@ -776,6 +794,7 @@ int fpfs_select_storage(int index)
     {
         return -1;
     }
+    uint32_t saved_generation = mount_generation;
     *saved = g_fs;
     int previous = storage_get_active_device();
     uint8_t *old_bitmap = g_fs.bitmap;
@@ -793,6 +812,10 @@ int fpfs_select_storage(int index)
         }
         g_fs = *saved;
         g_bitmap_heap = old_bitmap_heap;
+        if (previous == index && mount_generation != saved_generation)
+        {
+            fpfs_media_removed();
+        }
         if (g_fs.mounted)
         {
             storage_set_write_window(g_fs.part_lba, g_fs.super.total_sectors);
@@ -1023,18 +1046,25 @@ int fpfs_create(uint32_t dir_lba, uint32_t dir_secs, const char *name, const voi
         return -1;     /* no space */
     }
 
-    /* write file data */
+    /* write file data (batched multi-sector writes for speed on USB/AHCI) */
     const uint8_t *src = (const uint8_t *)data;
     uint32_t full = size / FPFS_SECTOR_SIZE;
     uint32_t rem  = size % FPFS_SECTOR_SIZE;
 
-    for (uint32_t s = 0; s < full; s++) 
+    uint32_t s = 0;
+    while (s < full)
     {
-        if (stor_write(abs_lba(start + s), 1, src + s * FPFS_SECTOR_SIZE))
+        uint32_t chunk = full - s;
+        if (chunk > 64)
+        {
+            chunk = 64;
+        }
+        if (stor_write(abs_lba(start + s), (uint8_t)chunk, src + s * FPFS_SECTOR_SIZE))
         {
             bm_free(start, need);
             return -1;
         }
+        s += chunk;
     }
     if (rem) 
     {
@@ -1123,6 +1153,27 @@ int fpfs_write_at(const fpfs_dirent_t *ent, uint32_t offset,
     {
         uint32_t sec_idx = pos / FPFS_SECTOR_SIZE;
         uint32_t sec_off = pos % FPFS_SECTOR_SIZE;
+
+        if (sec_off == 0 && rem >= FPFS_SECTOR_SIZE)
+        {
+            uint32_t full_secs = rem / FPFS_SECTOR_SIZE;
+            /* A 64 KiB log snapshot is one fenced backend request.
+             * USB splits DMA transfers internally and syncs once at the end. */
+            if (full_secs > 128)
+            {
+                full_secs = 128;
+            }
+            if (stor_write(abs_lba(ent->start_lba + sec_idx), (uint8_t)full_secs, src))
+            {
+                return -1;
+            }
+            uint32_t chunk = full_secs * FPFS_SECTOR_SIZE;
+            src += chunk;
+            pos += chunk;
+            rem -= chunk;
+            continue;
+        }
+
         uint32_t chunk = FPFS_SECTOR_SIZE - sec_off;
         if (chunk > rem)
         {
@@ -1130,12 +1181,9 @@ int fpfs_write_at(const fpfs_dirent_t *ent, uint32_t offset,
         }
 
         uint8_t sec_buf[FPFS_SECTOR_SIZE];
-        if (sec_off != 0 || chunk < FPFS_SECTOR_SIZE)
+        if (stor_read(abs_lba(ent->start_lba + sec_idx), 1, sec_buf))
         {
-            if (stor_read(abs_lba(ent->start_lba + sec_idx), 1, sec_buf))
-            {
-                return -1;
-            }
+            return -1;
         }
         memcpy(sec_buf + sec_off, src, chunk);
         if (stor_write(abs_lba(ent->start_lba + sec_idx), 1, sec_buf))
@@ -1697,6 +1745,30 @@ int fpfs_delete(uint32_t dir_lba, uint32_t dir_secs, const char *name)
                     return -1;
                 }
 
+                /* Refuse deleting non-empty directories to prevent orphaned files. */
+                if (ents[i].flags & FPFS_FLAG_DIR)
+                {
+                    uint8_t child_sec[FPFS_SECTOR_SIZE];
+                    for (uint32_t cs = 0; cs < nsecs; cs++)
+                    {
+                        if (stor_read(abs_lba(ents[i].start_lba + cs), 1, child_sec))
+                        {
+                            return -1;
+                        }
+                        fpfs_dirent_t *cents = (fpfs_dirent_t *)child_sec;
+                        for (int ci = 0; ci < FPFS_DIRENTS_PER_SEC; ci++)
+                        {
+                            if ((cents[ci].flags & FPFS_FLAG_VALID) &&
+                                !(cents[ci].flags & FPFS_FLAG_DELETED) &&
+                                strcmp(cents[ci].name, ".") != 0 &&
+                                strcmp(cents[ci].name, "..") != 0)
+                            {
+                                return -1;
+                            }
+                        }
+                    }
+                }
+
                 /* mark deleted */
                 ents[i].flags |= FPFS_FLAG_DELETED;
                 ents[i].flags &= ~FPFS_FLAG_VALID;
@@ -1855,34 +1927,134 @@ int fpfs_move(uint32_t src_dir_lba, uint32_t src_dir_secs,
 
 /* ────────── write (create or overwrite) ────────── */
 
+/* A save must not unlock background logging or another task's raw writes.
+ * Keep both global read-only flags intact, including on failure or task death. */
+int fpfs_save_active(void)
+{
+    task_t *t = task_current();
+    return t && t->save_mount && t->save_mount == mount_generation &&
+           g_fs.mounted && !g_fs.journal_pending;
+}
+
+int fpfs_save(uint32_t dir_lba, uint32_t dir_secs, const char *name,
+              const void *data, uint32_t size, uint32_t generation)
+{
+    task_t *t = task_current();
+    if (!t || t->save_mount || !g_fs.mounted || g_fs.journal_pending ||
+        generation != mount_generation || !generation)
+    {
+        return -1;
+    }
+    t->save_mount = generation;
+    int rc = fpfs_write(dir_lba, dir_secs, name, data, size);
+    t->save_mount = 0;
+    return generation == mount_generation ? rc : -1;
+}
+
 int fpfs_write(uint32_t dir_lba, uint32_t dir_secs, const char *name,
                const void *data, uint32_t size)
 {
-    if (!dir_region_ok(dir_lba, dir_secs))
+    if (!dir_region_ok(dir_lba, dir_secs) || !fpfs_name_valid(name) ||
+        (size > 0 && !data))
     {
         return -1;
     }
 
-    /* if file exists, delete it first then recreate */
     fpfs_dirent_t existing;
-    int find_rc = fpfs_find(dir_lba, dir_secs, name, &existing);
+    uint32_t slot = 0;
+    int find_rc = fpfs_find_dirent_slot(dir_lba, dir_secs, name, &existing, &slot);
     if (find_rc < 0)
     {
         return -1;
     }
-    if (find_rc == 0)
+    if (find_rc == 1)
     {
-        if (existing.flags & FPFS_FLAG_DIR)
+        return fpfs_create(dir_lba, dir_secs, name, data, size);
+    }
+
+    if (existing.flags & FPFS_FLAG_DIR)
+    {
+        return -1;  /* can't overwrite a directory */
+    }
+
+    uint32_t old_secs = sectors_for(existing.size);
+    if (old_secs == 0)
+    {
+        old_secs = 1;
+    }
+    if (!allocated_data_region(existing.start_lba, old_secs))
+    {
+        return -1;
+    }
+
+    /* Safe copy-on-write overwrite: allocate & write the new extent FIRST so
+       disk-full or I/O error never destroys the old file or its tags. */
+    uint32_t need = sectors_for(size);
+    if (need == 0)
+    {
+        need = 1;
+    }
+
+    uint32_t new_start = bm_alloc_contig(need);
+    if (!new_start)
+    {
+        return -1;
+    }
+
+    const uint8_t *src = (const uint8_t *)data;
+    uint32_t full = size / FPFS_SECTOR_SIZE;
+    uint32_t rem  = size % FPFS_SECTOR_SIZE;
+
+    uint32_t s = 0;
+    while (s < full)
+    {
+        uint32_t chunk = full - s;
+        if (chunk > 64)
         {
-            return -1;  /* can't overwrite a directory */
+            chunk = 64;
         }
-        if (fpfs_delete(dir_lba, dir_secs, name) != 0)
+        if (stor_write(abs_lba(new_start + s), (uint8_t)chunk, src + s * FPFS_SECTOR_SIZE))
         {
+            bm_free(new_start, need);
+            return -1;
+        }
+        s += chunk;
+    }
+    if (rem)
+    {
+        uint8_t pad[FPFS_SECTOR_SIZE];
+        memset(pad, 0, FPFS_SECTOR_SIZE);
+        memcpy(pad, src + full * FPFS_SECTOR_SIZE, rem);
+        if (stor_write(abs_lba(new_start + full), 1, pad))
+        {
+            bm_free(new_start, need);
             return -1;
         }
     }
 
-    return fpfs_create(dir_lba, dir_secs, name, data, size);
+    if (flush_bitmap())
+    {
+        bm_free(new_start, need);
+        flush_bitmap();
+        return -1;
+    }
+
+    uint32_t old_start = existing.start_lba;
+    existing.start_lba = new_start;
+    existing.size      = size;
+    int wr_rc = fpfs_write_dirent_slot(dir_lba, dir_secs, slot, &existing);
+    if (wr_rc != 0)
+    {
+        if (wr_rc != -2)
+        {
+            bm_free(new_start, need);
+            flush_bitmap();
+        }
+        return -1;
+    }
+
+    bm_free(old_start, old_secs);
+    return flush_bitmap();
 }
 
 /* ────────── utility ────────── */

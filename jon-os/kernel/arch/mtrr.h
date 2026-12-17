@@ -5,5 +5,6 @@
 
 void mtrr_init(void);
 void mtrr_set_wc(uint64_t phys_base, uint64_t size);
+void mtrr_sync_ap(void);
 
 #endif /* MTRR_H */

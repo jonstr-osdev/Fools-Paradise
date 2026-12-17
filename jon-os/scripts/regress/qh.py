@@ -30,31 +30,53 @@ SHIFT = {
 
 
 class Machine:
-    def __init__(self, tag, disk, port, workdir, mem="4G", vga="std", audio=False):
+    def __init__(self, tag, disk, port, workdir, mem="4G", vga="std", audio=False, *, disposable_usb=False):
         self.tag = tag
         self.workdir = workdir
         self.dbg = os.path.join(workdir, "dbg_%s.log" % tag)
         if os.path.exists(self.dbg):
             os.remove(self.dbg)
-        args = [QEMU, "-drive", "format=raw,file=%s,index=0,if=ide,snapshot=on" % disk,
+        drive = "format=raw,file=%s,index=0,if=ide,snapshot=on" % disk
+        usb = []
+        if disposable_usb:
+            # Keep the source immutable even when testing persistent writes.
+            import shutil
+            clone = os.path.join(workdir, "usb-test.img")
+            with open(disk, "rb") as source, open(clone, "xb") as target:
+                shutil.copyfileobj(source, target)
+            drive = "format=raw,file=%s,if=none,id=teststick" % clone
+            usb = ["-device", "usb-storage,id=stick,drive=teststick,bus=xhci.0,bootindex=1"]
+        args = [QEMU, "-drive", drive,
                 "-display", "none", "-vga", vga, "-m", mem, "-accel", "tcg,thread=multi",
                 "-cpu", "max", "-smp", "2", "-no-reboot", "-debugcon", "file:%s" % self.dbg,
                 "-qmp", "tcp:127.0.0.1:%d,server,nowait" % port,
-                "-device", "qemu-xhci,id=xhci", "-device", "usb-mouse,bus=xhci.0",
+                "-device", "qemu-xhci,id=xhci", *usb, "-device", "usb-mouse,bus=xhci.0",
                 "-device", "usb-kbd,bus=xhci.0"]
         if audio:
             args += ["-audiodev", "none,id=snd0", "-device", "intel-hda", "-device", "hda-output,audiodev=snd0"]
         self.p = subprocess.Popen(args, creationflags=0x08000000 if os.name == "nt" else 0)
         self.sock = None
-        for _ in range(150):
-            try:
-                self.sock = socket.create_connection(("127.0.0.1", port), timeout=5)
-                break
-            except OSError:
-                time.sleep(0.1)
-        self.f = self.sock.makefile("rw")
-        self.f.readline()
-        self.cmd("qmp_capabilities")
+        self.f = None
+        deadline = time.monotonic() + 15
+        try:
+            while self.sock is None:
+                if self.p.poll() is not None:
+                    raise RuntimeError(f"QEMU exited before QMP startup ({self.p.returncode})")
+                try:
+                    self.sock = socket.create_connection(("127.0.0.1", port), timeout=0.5)
+                except OSError as error:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"QMP unavailable on port {port}") from error
+                    time.sleep(0.1)
+            self.sock.settimeout(5)
+            self.f = self.sock.makefile("rw")
+            if "QMP" not in json.loads(self.f.readline()) or "return" not in (self.cmd("qmp_capabilities") or {}):
+                raise RuntimeError("QMP handshake failed")
+            # Screen captures may take longer than startup under host load.
+            self.sock.settimeout(20)
+        except BaseException:
+            self._cleanup()
+            raise
 
     def cmd(self, name, **args):
         self.f.write(json.dumps({"execute": name, "arguments": args}) + "\n")
@@ -127,18 +149,20 @@ class Machine:
 
     def _mouse_move_delta(self, dx, dy, delay=0.02):
         # Compensate for kernel input.c accel_delta():
-        # |d| <= 2 -> d (1x), |d| <= 6 -> (d*3)/2, |d| > 6 -> d*2.
+        # |d| <= 2 -> d (1x), |d| <= 6 -> (d*3)/2, 7 <= |d| <= 14 -> d*2,
+        # |d| > 14 -> d*3 (on >=1600px) / d*2. Cap rel step to 14 so eff = 2x
+        # identically at every screen width.
         rem_x = int(dx)
         rem_y = int(dy)
         while rem_x != 0 or rem_y != 0:
             if abs(rem_x) >= 14:
-                sx = max(-50, min(50, int(rem_x / 2)))
+                sx = max(-14, min(14, int(rem_x / 2)))
                 eff_x = sx * 2
             else:
                 sx = max(-2, min(2, rem_x))
                 eff_x = sx
             if abs(rem_y) >= 14:
-                sy = max(-50, min(50, int(rem_y / 2)))
+                sy = max(-14, min(14, int(rem_y / 2)))
                 eff_y = sy * 2
             else:
                 sy = max(-2, min(2, rem_y))
@@ -221,15 +245,24 @@ class Machine:
         r = self.hmp("info cpus")
         return {int(m.group(1)): int(m.group(2)) for m in re.finditer(r"CPU #(\d+): thread_id=(\d+)", r)}
 
+    def _cleanup(self):
+        if self.p.poll() is None:
+            self.p.kill()
+        self.p.wait()
+        if self.f:
+            self.f.close()
+        if self.sock:
+            self.sock.close()
+
     def close(self):
         try:
-            self.cmd("quit")
-        except Exception:
+            if self.p.poll() is None:
+                self.cmd("quit")
+                self.p.wait(timeout=5)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
             pass
-        try:
-            self.p.kill()
-        except Exception:
-            pass
+        finally:
+            self._cleanup()
 
 
 def read_ppm(path):

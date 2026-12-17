@@ -60,6 +60,7 @@ void ui_popup_clear(ui_popup_menu_t *menu)
 {
     menu->entry_count = 0;
     menu->hover_entry = -1;
+    menu->w = 0;
 }
 
 void ui_popup_add_entry(ui_popup_menu_t *menu, const char *label,

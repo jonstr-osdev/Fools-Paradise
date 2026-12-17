@@ -183,6 +183,7 @@ typedef struct {
     xhci_ring_t *transfer_rings[31]; /* one per endpoint (EP1..EP15 IN+OUT) */
     xhci_xfer_cb_t xfer_callback;   /* IRQ callback for non-EP0 xfers  */
     u8   stall_count[32];            /* per-endpoint stall retry counter */
+    volatile u32 reset_ep_mask;      /* deferred task-context EP resets  */
 } xhci_slot_t;
 
 #define XHCI_MAX_SLOTS         32
@@ -226,9 +227,10 @@ typedef struct {
     volatile bool xfer_complete;
     xhci_trb_t   xfer_result;
 
-    /* deferred port change handling */
+    /* deferred port change & endpoint stall reset handling */
     volatile u32  port_change_mask;
     volatile bool port_change_pending;
+    volatile bool ep_reset_pending;
 
     /* controller state */
     u8 state;
@@ -243,7 +245,11 @@ bool xhci_init(void);
 void xhci_poll(void);
 i32  xhci_enable_slot(void);
 bool xhci_address_device(u8 slot_id, u8 port, u8 speed);
+bool xhci_evaluate_ep0(u8 slot_id, u16 max_packet);
 bool xhci_configure_endpoint(u8 slot_id, void *input_ctx);
+bool xhci_reset_endpoint(u8 slot_id, u8 dci);
+void xhci_schedule_ep_reset(u8 slot_id, u8 dci);
+bool xhci_take_ep_reset(u8 *slot_id, u8 *dci);
 bool xhci_control_transfer(u8 slot_id, void *setup, void *data, u16 len);
 bool xhci_wait_transfer(xhci_trb_t *out, u32 timeout_ms);
 void xhci_enqueue_transfer(u8 slot_id, u8 ep_index, void *buf, u16 len);

@@ -126,7 +126,7 @@ static void usb_parse_config_descriptor(usb_device_t *dev, u8 *buf, u16 total_le
                 usb_ep_info_t *ei = &dev->interfaces[cur_iface].endpoints[cur_ep];
                 ei->address    = ep->bEndpointAddress;
                 ei->type       = ep->bmAttributes & 0x03;
-                ei->max_packet = ep->wMaxPacketSize;
+                ei->max_packet = ep->wMaxPacketSize & 0x07FF;
                 ei->interval   = ep->bInterval;
                 cur_ep++;
 
@@ -226,6 +226,31 @@ static bool usb_configure_endpoints(u8 slot_id, usb_device_t *dev)
             case USB_EP_TYPE_INTERRUPT: xhci_ep_type = ep_in ? 7 : 3; break;
             }
 
+            /* EP Context DW0: Interval (bits 23:16) per xHCI 6.2.3.6 */
+            if (ep->type == USB_EP_TYPE_INTERRUPT)
+            {
+                u8 xhci_ival = 0;
+                if (dev->speed == USB_SPEED_LOW || dev->speed == USB_SPEED_FULL)
+                {
+                    u32 frames = (ep->interval ? (u32)ep->interval : 1u) * 8u;
+                    u8 exp = 3;
+                    while (exp < 10 && (1u << (exp + 1)) <= frames)
+                    {
+                        exp++;
+                    }
+                    xhci_ival = exp;
+                }
+                else
+                {
+                    xhci_ival = (ep->interval > 0) ? (u8)(ep->interval - 1) : 0;
+                    if (xhci_ival > 15)
+                    {
+                        xhci_ival = 15;
+                    }
+                }
+                ctx[ep_off + 0] = ((u32)xhci_ival << 16);
+            }
+
             /* EP Context DW1: CErr=3, EP Type, Max Packet Size */
             ctx[ep_off + 1] = ((u32)ep->max_packet << 16) |
                               ((u32)xhci_ep_type << 3) |
@@ -236,8 +261,16 @@ static bool usb_configure_endpoints(u8 slot_id, usb_device_t *dev)
             ctx[ep_off + 2] = ((u32)(tr_ptr & ~0xFULL)) | 1u;
             ctx[ep_off + 3] = (u32)(tr_ptr >> 32);
 
-            /* EP Context DW4: Average TRB Length (for interrupt: max_packet) */
-            ctx[ep_off + 4] = ep->max_packet;
+            /* EP Context DW4: Max ESIT Payload Lo (31:16) | Average TRB Length (15:0) */
+            if (ep->type == USB_EP_TYPE_INTERRUPT)
+            {
+                ctx[ep_off + 4] = (((u32)ep->max_packet & 0xFFFFu) << 16) |
+                                  ((u32)ep->max_packet & 0xFFFFu);
+            }
+            else
+            {
+                ctx[ep_off + 4] = ep->max_packet ? ep->max_packet : 512u;
+            }
 
             dbg_printf("USB: configured EP dci=%d type=%d maxpkt=%d ring=%p\r\n",
                        dci, xhci_ep_type, ep->max_packet, (void *)ring_trbs);
@@ -334,12 +367,11 @@ bool usb_enumerate_port(u8 port)
     }
     if (desc_ep0 != 0 && desc_ep0 != dev->max_packet_size)
     {
-        dbg_printf("USB: EP0 maxpkt mismatch: had=%d dev=%d (skipping evaluate context)\r\n",
-                   dev->max_packet_size, desc_ep0);
         dev->max_packet_size = desc_ep0;
-        /* NOTE: Evaluate Context should be issued here. For QEMU mouse on High Speed,
-           the controller already accepted 64 and device reports 8. The controller
-           will handle smaller packets fine. Full correctness requires Evaluate Context. */
+        if (speed == USB_SPEED_FULL)
+        {
+            (void)xhci_evaluate_ep0((u8)slot_id, desc_ep0);
+        }
     }
 
     /* ---- Read config descriptor (first 9 bytes for wTotalLength) ---- */
@@ -515,6 +547,16 @@ void usb_hotplug_entry(void)
 
     for (;;)
     {
+        /* Process any deferred HID endpoint stall resets from task context. */
+        u8 rslot = 0, rdci = 0;
+        while (xhci_take_ep_reset(&rslot, &rdci))
+        {
+            if (xhci_reset_endpoint(rslot, rdci))
+            {
+                usb_hid_reenqueue_ep(rslot, rdci);
+            }
+        }
+
         u32 mask = xhci_take_port_changes();
         if (mask == 0)
         {

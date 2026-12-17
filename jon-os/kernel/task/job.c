@@ -43,7 +43,10 @@ job_t *job_submit(uint8_t cpu_index, job_fn_t fn, void *arg)
         return (0);
     }
 
-    job_t *job = (job_t *)malloc(sizeof(job_t));
+    task_t *kt = task_find(0);
+    heap_t *kh = kt ? task_get_heap(kt) : (0);
+    job_t *job = kh ? (job_t *)heap_alloc(kh, sizeof(job_t))
+                    : (job_t *)malloc(sizeof(job_t));
 
     if (!job)
     {
@@ -68,7 +71,14 @@ job_t *job_submit(uint8_t cpu_index, job_fn_t fn, void *arg)
     {
         /* ring full */
         _spin_unlock(&ring->lock);
-        free(job);
+        if (kh)
+        {
+            heap_free(kh, job);
+        }
+        else
+        {
+            free(job);
+        }
         return (0);
     }
 
@@ -95,7 +105,17 @@ uint64_t job_wait(job_t *job)
         task_yield();
     }
 
-    return __atomic_load_n(&job->result, __ATOMIC_RELAXED);
+    uint64_t res = __atomic_load_n(&job->result, __ATOMIC_RELAXED);
+    task_t *kt = task_find(0);
+    if (kt)
+    {
+        heap_free(task_get_heap(kt), job);
+    }
+    else
+    {
+        free(job);
+    }
+    return res;
 }
 
 

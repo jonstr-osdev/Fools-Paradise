@@ -12,6 +12,8 @@
 #include "video/font_scale.h"
 #include "video/canvas.h"
 #include "video/compositor.h"
+#include "video/win_api.h"
+#include "video/wm.h"
 #include "stdlib/string.h"
 #include "stdlib/stdlib.h"
 #include "task/task.h"
@@ -34,9 +36,6 @@ static uint32_t con_cy   = 0;               /* cursor row    (glyphs) */
 static uint32_t con_cols = 0;               /* screen width  (glyphs) */
 static uint32_t con_rows = 0;               /* screen height (glyphs) */
 static uint32_t con_top  = 0;               /* reserved rows at top   */
-
-static void (*con_output_hook)(char c) = 0; /* optional capture hook  */
-static int   con_output_suppress = 0;        /* when set, putchar only calls hook */
 
 /* ---- scrollback history ---- */
 
@@ -90,6 +89,7 @@ static uint32_t caret_sx;                   /* tracked cursor column */
 static uint32_t caret_sy;                   /* tracked cursor row    */
 static int      caret_visible;              /* 1 if caret block should show */
 static uint64_t caret_base_us;              /* timestamp of last blink reset */
+static bool caret_hidden;
 static volatile int caret_suppress;         /* set during scroll to block caret updates */
 
 
@@ -432,15 +432,6 @@ void con_putchar(char c)
         }
     }
 
-    if (con_output_hook)
-    {
-        con_output_hook(c);
-    }
-    if (con_output_suppress)
-    {
-        return;
-    }
-
     if (c == '\n') 
     {
         con_cx = 0;
@@ -495,14 +486,46 @@ void con_putchar_color(char c, color_t fg, color_t bg)
 
 void con_puts(const char *s)
 {
+    if (!s)
+    {
+        return;
+    }
+    win_sink_begin();
     while (*s)
     {   
         con_putchar(*s++);
     }
+    win_sink_end();
 }
 
 void con_puts_color(const char *s, color_t fg)
 {
+    if (!s)
+    {
+        return;
+    }
+    task_t *t = task_current();
+    if (t && t->sink[t->active_chan].emit == win_sink_emit)
+    {
+        window_t *w = win_current();
+        uint32_t old_wfg = w ? w->text.fg : 0;
+        if (w)
+        {
+            w->text.fg = fg;
+        }
+        win_sink_begin();
+        while (*s)
+        {
+            con_putchar(*s++);
+        }
+        win_sink_end();
+        if (w)
+        {
+            w->text.fg = old_wfg;
+        }
+        return;
+    }
+
     color_t old_fg = con_fg;
     con_fg = fg;
     while (*s)
@@ -552,8 +575,14 @@ uint32_t con_get_rows(void)
     return con_rows;
 }
 
+void con_hide_cursor(void)
+{
+    caret_hidden = true;
+}
+
 void con_set_cursor(uint32_t cx, uint32_t cy)
 {
+    caret_hidden = false;
     con_cx = cx;
     con_cy = cy;
 }
@@ -717,6 +746,11 @@ void con_caret_tick(void)
         changed = 1;
     }
 
+    if (caret_hidden)
+    {
+        should_show = 0;
+    }
+
     /* blink toggle? */
     if (should_show != caret_visible)
     {
@@ -759,16 +793,6 @@ void con_set_reserved_top(uint32_t rows)
     live_top = 0;
     con_cx   = 0;
     con_cy   = 0;
-}
-
-void con_set_output_hook(void (*hook)(char c))
-{
-    con_output_hook = hook;
-}
-
-void con_set_output_suppress(int suppress)
-{
-    con_output_suppress = suppress;
 }
 
 void con_bar_text(uint32_t col, uint32_t abs_row, const char *s, color_t fg, color_t bg)
@@ -860,6 +884,11 @@ void fb_fill_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t argb)
     mark_dirty_rect(x, y, w, h);
 }
 
+
+uint32_t con_get_sb_offset(void)
+{
+    return sb_offset;
+}
 
 void con_scroll_fwd(uint32_t lines)
 {

@@ -93,6 +93,13 @@ void hash_table_del(hash_table_t *ht)
         }
         free(ht->buckets);
     }
+    while (ht->retired)
+    {
+        hash_entry_t *e = ht->retired;
+        ht->retired = e->next;
+        free(e->str);
+        free(e);
+    }
     free(ht);
 }
 
@@ -157,33 +164,67 @@ void *hash_find_local(const char *name, hash_table_t *ht, u64 type_mask)
     return _find_in_table(name, ht, type_mask);
 }
 
-/* ==== Remove (all matching entries from THIS table only) ==== */
-
-void hash_remove(const char *name, hash_table_t *ht)
+/* Generated instructions contain addresses of fields inside these entries.
+ * Remove the name from future lookup, but keep the old binding valid for
+ * existing code until the owning table/task is destroyed. */
+static void retire_entry(hash_table_t *ht, hash_entry_t **link)
 {
-    if (!name || !ht || !ht->buckets)
-    {
-        return;
-    }
-    u64 idx = hash_str(name) & ht->mask;
-    hash_entry_t **pp = &ht->buckets[idx];
+    hash_entry_t *e = *link;
+    *link = e->next;
+    ht->count--;
+    e->next = ht->retired;
+    ht->retired = e;
+}
+
+static void remove_local(const char *name, hash_table_t *ht, bool macro_only)
+{
+    if (!name || !ht || !ht->buckets) { return; }
+    hash_entry_t **pp = &ht->buckets[hash_str(name) & ht->mask];
     while (*pp)
     {
-        if (strcmp((*pp)->str, name) == 0)
+        hash_entry_t *e = *pp;
+        bool protected = (e->type & (HTT_KEYWORD | HTT_INTERNAL_TYPE)) ||
+                         ((e->type & HTT_FUN) && (((hash_fun_t *)e)->flags & Ff_C_IMPORT));
+        if (!protected && (!macro_only || (e->type & HTT_MACRO)) &&
+            strcmp(e->str, name) == 0)
         {
-            hash_entry_t *doomed = *pp;
-            *pp = doomed->next;
-            ht->count--;
-            if (doomed->str)
-            {
-                free(doomed->str);
-            }
-            free(doomed);
+            retire_entry(ht, pp);
         }
         else
         {
-            pp = &(*pp)->next;
+            pp = &e->next;
         }
+    }
+}
+
+void hash_remove(const char *name, hash_table_t *ht)
+{
+    remove_local(name, ht, false);
+}
+
+void hash_undef(const char *name, hash_table_t *ht)
+{
+    remove_local(name, ht, true);
+}
+
+void hash_unlink_entry(hash_entry_t *target, hash_table_t *ht)
+{
+    if (!target || !target->str || !ht || !ht->buckets)
+    {
+        return;
+    }
+    u64 idx = hash_str(target->str) & ht->mask;
+    hash_entry_t **pp = &ht->buckets[idx];
+    while (*pp)
+    {
+        if (*pp == target)
+        {
+            *pp = target->next;
+            target->next = (0);
+            ht->count--;
+            return;
+        }
+        pp = &(*pp)->next;
     }
 }
 
@@ -230,14 +271,7 @@ void hash_forget(hash_table_t *ht, u32 min_seq)
         {
             if ((*pp)->seq >= min_seq)
             {
-                hash_entry_t *doomed = *pp;
-                *pp = doomed->next;
-                ht->count--;
-                if (doomed->str)
-                {
-                    free(doomed->str);
-                }
-                free(doomed);
+                retire_entry(ht, pp);
             }
             else
             {
@@ -770,6 +804,12 @@ void sig_render(hash_fun_t *hf, char *buf, u32 buf_size)
 {
     if (!hf || !buf || buf_size == 0)
     {
+        return;
+    }
+
+    if (hf->flags & Ff_NO_SIG)
+    {
+        snprintf(buf, buf_size, "(untyped C)");
         return;
     }
 

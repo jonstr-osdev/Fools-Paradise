@@ -1596,7 +1596,7 @@ void *coc_compile(compiler_ctx_t *cc, i64 *out_size, void *misc, i64 *out_type)
             u32 stack_used = 0;
             u32 stack_bytes = 0;
 
-            if (!arg_nodes || !arg_locs)
+            if (argc && (!arg_nodes || !arg_locs))
             {
                 free(arg_nodes);
                 free(arg_locs);
@@ -1647,14 +1647,27 @@ void *coc_compile(compiler_ctx_t *cc, i64 *out_size, void *misc, i64 *out_type)
                 break;
             }
 
+            u32 skip = 0;
             for (ic_node_t *scan = node->prev;
                  scan != &cc->ic_head && found < (i32)argc;
                  scan = scan->prev)
             {
-                if (scan->ic_code == IC_PUSH_ARG)
+                if (scan->ic_code == IC_CALL || scan->ic_code == IC_CALL_C ||
+                    scan->ic_code == IC_CALL_INDIRECT || scan->ic_code == IC_CALL_INDIRECT2)
                 {
-                    arg_nodes[argc - 1 - found] = scan;
-                    found++;
+                    skip += scan->ic_flags + (scan->ic_code == IC_CALL_INDIRECT ? 1u : 0u);
+                }
+                else if (scan->ic_code == IC_PUSH_ARG)
+                {
+                    if (skip > 0)
+                    {
+                        skip--;
+                    }
+                    else
+                    {
+                        arg_nodes[argc - 1 - found] = scan;
+                        found++;
+                    }
                 }
             }
 
@@ -1931,21 +1944,35 @@ void *coc_compile(compiler_ctx_t *cc, i64 *out_size, void *misc, i64 *out_type)
 
         case IC_LOAD_GLOBAL:
         {
-            /* ic_data = &gv->data_addr -- double indirection */
+            /* ic_data = &gv->data_addr -- double indirection, typed width */
+            i64 gsz = 8;
+            bool is_uns = false;
+            if (node->ic_class && node->ic_class->ptr_stars_cnt == 0 &&
+                node->ic_class->size > 0 && node->ic_class->size <= 8)
+            {
+                gsz = node->ic_class->size;
+                is_uns = type_is_unsigned(node->ic_class);
+            }
             emit_mov_imm64(&cb, 0, (u64)node->ic_data);
-            emit_load_mem(&cb, 0, 0);    /* rax = *(void**)rax = data_addr */
-            emit_load_mem(&cb, 0, 0);    /* rax = *(i64*)data_addr */
+            emit_load_mem(&cb, 0, 0);                    /* rax = *(void**)rax = data_addr */
+            emit_load_mem_sz(&cb, 0, 0, gsz, !is_uns);   /* rax = *(T*)data_addr */
             break;
         }
 
         case IC_STORE_GLOBAL:
         {
             /* rax = value, ic_data = &gv->data_addr */
-            emit_mov_rr(&cb, 1, 0);      /* rcx = value */
+            i64 gsz = 8;
+            if (node->ic_class && node->ic_class->ptr_stars_cnt == 0 &&
+                node->ic_class->size > 0 && node->ic_class->size <= 8)
+            {
+                gsz = node->ic_class->size;
+            }
+            emit_mov_rr(&cb, 1, 0);                      /* rcx = value */
             emit_mov_imm64(&cb, 0, (u64)node->ic_data);
-            emit_load_mem(&cb, 0, 0);    /* rax = data_addr */
-            emit_store_mem(&cb, 0, 1);   /* *data_addr = rcx */
-            emit_mov_rr(&cb, 0, 1);      /* rax = value (for chained assign) */
+            emit_load_mem(&cb, 0, 0);                    /* rax = data_addr */
+            emit_store_mem_sz(&cb, 0, 1, gsz);           /* *(T*)data_addr = rcx */
+            emit_mov_rr(&cb, 0, 1);                      /* rax = value (for chained assign) */
             break;
         }
 

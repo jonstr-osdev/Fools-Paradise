@@ -155,4 +155,7 @@ void dbg_db_handler(registers_t *r);
    or (0) if no session is active / target not found */
 struct task *dbg_get_control_task(void);
 
+/* resolve a JIT instruction address to its nearest source line (0 if unknown) */
+u32 dbg_find_line_for_addr(debug_session_t *s, u64 addr);
+
 #endif /* DEBUGGER_H */

@@ -520,10 +520,16 @@ static void _compositor_present(void)
 
     /* caret overlay: draw caret block directly into hw_fb (both pages).
        The canvas and backbuf stay caret-free for clean compositing.
-       Only show console caret when no window has focus (Fool active). */
+       Show console caret whenever Fool owns focus (not behind a modal or occluding window). */
     uint32_t cpx, cpy, cw, ch, ccolor;
-    if (!wm_get_focused() &&
-        con_get_caret_rect(&cpx, &cpy, &cw, &ch, &ccolor))
+    window_t *fw = wm_get_focused();
+    task_t *focused_task = event_get_focused();
+    task_t *fool_task = task_find(1);
+    bool fool_owns_focus = (!focused_task || focused_task == fool_task);
+    if (fool_owns_focus && !(fw && (fw->flags & WF_MODAL)) &&
+        con_get_caret_rect(&cpx, &cpy, &cw, &ch, &ccolor) &&
+        !wm_hit_test((int32_t)cpx, (int32_t)cpy) &&
+        !wm_hit_test((int32_t)(cpx + cw - 1), (int32_t)(cpy + ch - 1)))
     {
         for (uint32_t row = 0; row < ch && (cpy + row) < _hw_height; row++)
         {
@@ -887,8 +893,15 @@ void compositor_create_system_canvases(void)
     }
     dbg_serial("\r\n");
 
-    /* cursor: 4x4 post-composite overlay (not added to layer list) */
-    _cur_canvas = canvas_create(0, 0, 4, 4, 100);
+    /* cursor: post-composite overlay (4x4 at 1x, scaled up with HiDPI font scale) */
+    uint16_t cur_sz = (font_scale_num() > font_scale_den())
+                    ? (uint16_t)(4u * font_scale_num() / font_scale_den())
+                    : 4u;
+    if (cur_sz > 12u)
+    {
+        cur_sz = 12u;
+    }
+    _cur_canvas = canvas_create(0, 0, cur_sz, cur_sz, 100);
     _cur_drawn_once = false;
 
     if (_con_canvas)

@@ -61,6 +61,7 @@
 /* ---- ATA DMA commands ---- */
 #define ATA_CMD_READ_DMA_EXT    0x25
 #define ATA_CMD_WRITE_DMA_EXT   0x35
+#define ATA_CMD_FLUSH_CACHE_EXT 0xEA
 #define ATA_CMD_IDENTIFY        0xEC
 
 /* ---- Command List Header (32 bytes each, 32 entries per port) ---- */

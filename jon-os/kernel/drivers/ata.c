@@ -8,6 +8,7 @@
 *//*************************************************************************************/
 
 #include "ata.h"
+#include "../fs/fpfs.h"
 #include "../arch/io.h"
 #include "../arch/pit.h"
 #include "../dbg.h"
@@ -263,7 +264,7 @@ int storage_write_sectors(uint32_t lba, uint8_t count, const void *buf)
     uint64_t hi    = (uint64_t)wr_first + wr_count;
     uint64_t end   = start + remaining;
 
-    if (storage_read_only || wr_count == 0 || start < lo || end > hi || end > 0x100000000ULL ||
+    if ((storage_read_only && !fpfs_save_active()) || wr_count == 0 || start < lo || end > hi || end > 0x100000000ULL ||
         !buf || !active_ops || !active_ops->write_sectors)
     {
         dbg_printf("STORAGE: write blocked lba=%u count=%u window=%u+%u\r\n",
@@ -322,6 +323,10 @@ static int ata_wait_bsy(void)
     while (!pit_deadline_reached(start, ATA_TIMEOUT_MS))
     {
         uint8_t s = inb(ATA_STATUS);
+        if (s == 0xFF)
+        {
+            return -1;  /* floating bus -- no IDE controller present */
+        }
         if (!(s & ATA_SR_BSY))
         {
             return 0;
@@ -336,7 +341,7 @@ static int ata_wait_drq(void)
     while (!pit_deadline_reached(start, ATA_TIMEOUT_MS))
     {
         uint8_t s = inb(ATA_STATUS);
-        if (s & ATA_SR_ERR)
+        if (s == 0xFF || (s & ATA_SR_ERR))
         {
             return -1;
         }
@@ -373,13 +378,16 @@ uint64_t ata_identify_sector_count(const uint16_t identify_words[256])
 uint64_t ata_pio_sector_count(void)
 {
     static uint64_t cached_count = 0;
+    static bool probed = false;
     uint16_t identify_words[256];
 
-    if (cached_count)
+    if (probed)
     {
         return cached_count;
     }
-    if (ata_wait_bsy())
+    probed = true;
+
+    if (inb(ATA_STATUS) == 0xFF || ata_wait_bsy())
     {
         return 0;
     }
@@ -392,7 +400,7 @@ uint64_t ata_pio_sector_count(void)
     outb(ATA_CMD, ATA_CMD_IDENTIFY);
 
     uint8_t status = inb(ATA_STATUS);
-    if (!status)
+    if (!status || status == 0xFF)
     {
         return 0;
     }

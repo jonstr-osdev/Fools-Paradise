@@ -50,6 +50,7 @@ typedef void (*irq_handler_t)(registers_t *r);
 
 void idt_init(void);
 void idt_set_gate(uint8_t num, uint64_t handler, uint16_t selector, uint8_t flags);
+const char *idt_exception_name(uint8_t vec);
 
 /* user-task IRQ acknowledgement modes (irq_bind_task) */
 #define IRQ_ACK_NONE        0

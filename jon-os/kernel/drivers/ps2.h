@@ -13,6 +13,7 @@
 
 #define PS2_CMD_READ_CONFIG     0x20
 #define PS2_CMD_WRITE_CONFIG    0x60
+#define PS2_CMD_DISABLE_AUX     0xA7
 #define PS2_CMD_ENABLE_AUX      0xA8
 #define PS2_CMD_WRITE_MOUSE     0xD4
 
@@ -42,6 +43,8 @@
 
 #define MOUSE_ID_INTELLIMOUSE       0x03
 #define MOUSE_BYTE0_ALWAYS_SET      0x08
+#define MOUSE_BYTE0_X_OVF           0x40
+#define MOUSE_BYTE0_Y_OVF           0x80
 #define MOUSE_BYTE0_OVERFLOW        0xC0
 #define MOUSE_BYTE0_X_SIGN          0x10
 #define MOUSE_BYTE0_Y_SIGN          0x20

@@ -7,10 +7,11 @@
         .\build.ps1 clean       - remove all build artifacts
         .\build.ps1 build       - assemble boot stages, compile kernel, create NEW disk image
         .\build.ps1 update      - compile + patch kernel into existing disk (preserves FS)
-        .\build.ps1 run         - launch QEMU with the current disk image
-        .\build.ps1 run-log     - launch QEMU, serial output to logs\serial.log
+        .\build.ps1 run         - rebuild from source and launch QEMU (also for WHPX/KVM)
+        .\build.ps1 run -UseExisting - reuse disk.img including guest saves
+        .\build.ps1 run-log     - rebuild and launch QEMU, serial output to logs\serial.log
         .\build.ps1 debug       - build + launch QEMU frozen, waiting for GDB on :1234
-        .\build.ps1 all         - clean + build + run  (default if no arg)
+        .\build.ps1 all         - build + run  (default if no arg)
         .\build.ps1 rebuild     - clean + build (fresh filesystem)
         .\build.ps1 t470        - build T470 image (build\disk-t470.img, Tamzen 7x13 @ 2x) + default 1x
         .\build.ps1 update-disk - repack FPFS from rootfs\ using existing build artifacts
@@ -36,6 +37,7 @@ param(
     [string]$Action = "all",
     [Parameter(Position = 1)]
     [string]$Path,
+    [switch]$UseExisting,
     [switch]$Force
 )
 
@@ -1333,6 +1335,7 @@ function Do-Build {
     }
 
     [System.IO.File]::WriteAllBytes((Join-Path $BUILDDIR "disk.img"), $disk)
+    [System.IO.File]::WriteAllText((Join-Path $BUILDDIR "disk.built.sha256"), (Get-Sha256Hex $disk))
     Write-Ok "disk.img ($diskSize bytes)  [MBR=$($mbr.Length) stage2=$($s2.Length) kernel=$($kern.Length)]"
     Write-Ok "FPFS: super@LBA$($FPFS_PARTITION_LBA) root=$($rootDirSecs) secs data@LBA$($FPFS_PARTITION_LBA+$FPFS_DATA_LBA) free-target=$DISK_SPARE_BYTES"
     if ($rootfsLayout.DirCount -gt 0 -or $rootfsLayout.FileCount -gt 0) {
@@ -1510,7 +1513,7 @@ function Do-Run {
     $diskPath = Join-Path $BUILDDIR "disk.img"
     if (-not (Test-Path $diskPath)) { Write-Err "No disk image - run 'build' first" }
 
-    Stop-Qemu
+    Assert-QemuStopped
 
     $qemuArgs = @(
         "-drive", "format=raw,file=$diskPath,index=0,if=ide",
@@ -1787,6 +1790,7 @@ function Do-UpdateDisk {
     }
 
     [System.IO.File]::WriteAllBytes((Join-Path $BUILDDIR "disk.img"), $disk)
+    [System.IO.File]::WriteAllText((Join-Path $BUILDDIR "disk.built.sha256"), (Get-Sha256Hex $disk))
     Write-Ok "disk.img ($diskSize bytes)  [MBR=$($mbr.Length) stage2=$($s2.Length) kernel=$($kern.Length)]"
     Write-Ok "FPFS: super@LBA$($FPFS_PARTITION_LBA) root=$($rootDirSecs) secs data@LBA$($FPFS_PARTITION_LBA+$FPFS_DATA_LBA)"
     if ($rootfsLayout.DirCount -gt 0 -or $rootfsLayout.FileCount -gt 0) {
@@ -1840,7 +1844,7 @@ function Do-Test {
     $hadOriginalLog = Test-Path -LiteralPath $logPath
     $preserveLogPath = Join-Path $tempBase ("jonos-test-log-{0}.log" -f [Guid]::NewGuid().ToString('N'))
     $preserveT470Dir = Join-Path $tempBase ("jonos-test-t470-{0}" -f [Guid]::NewGuid().ToString('N'))
-    $t470Artifacts = @("disk-t470.img", "kernel-t470.bin", "kernel-t470.elf")
+    $t470Artifacts = @("disk-t470.img", "kernel-t470.bin", "kernel-t470.elf", "disk.built.sha256")
     $savedT470 = @()
     foreach ($art in $t470Artifacts) {
         $p = Join-Path $BUILDDIR $art
@@ -1965,7 +1969,7 @@ function Do-RunWhpx {
     $diskPath = Join-Path $BUILDDIR "disk.img"
     if (-not (Test-Path $diskPath)) { Write-Err "No disk image - run 'build' first" }
 
-    Stop-Qemu
+    Assert-QemuStopped
 
     $qemuArgs = @(
         "-drive", "format=raw,file=$diskPath,index=0,if=ide",
@@ -2005,7 +2009,7 @@ function Do-RunKvm {
     $diskPath = Join-Path $BUILDDIR "disk.img"
     if (-not (Test-Path $diskPath)) { Write-Err "No disk image - run 'build' first" }
 
-    Stop-Qemu
+    Assert-QemuStopped
 
     $qemuArgs = @(
         "-drive", "format=raw,file=$diskPath,index=0,if=ide",
@@ -2240,6 +2244,27 @@ function Build-T470 {
     }
 }
 
+# Recompile every object and repack rootfs without clearing other image variants.
+# A matching build hash means only host sources could have changed. Otherwise
+# retain the filesystem comparison guard for files created inside the guest.
+$diskRun = $Action -in @("all","run","run-log","run-whpx","run-whpx-log","run-kvm","run-kvm-log")
+if ($UseExisting -and (!$diskRun -or $Force)) {
+    throw "Use -UseExisting only with a disk run action and without -Force."
+}
+if ($diskRun) {
+    Assert-QemuStopped
+    if (!$UseExisting) {
+        $image = Join-Path $BUILDDIR "disk.img"
+        $stamp = Join-Path $BUILDDIR "disk.built.sha256"
+        if ((Test-Path $image) -and (!(Test-Path $stamp) -or
+            (Get-FileHash -LiteralPath $image -Algorithm SHA256).Hash -ne [IO.File]::ReadAllText($stamp))) {
+            Assert-FpfsMatchesRootfs -Force:$Force
+        }
+        Sync-FontConfig
+        Do-Build -AllowFilesystemChanges
+    }
+}
+
 switch ($Action) {
     "clean"        { Do-Clean }
     "build"        { Assert-FpfsMatchesRootfs -Force:$Force; Sync-FontConfig; Do-Build -AllowFilesystemChanges }
@@ -2270,5 +2295,5 @@ switch ($Action) {
     "run-grub-log" { Do-FreshBuild -Force:$Force; Build-ISO; Do-RunGrub -LogToFile }
     "run-grub-whpx"     { Do-FreshBuild -Force:$Force; Build-ISO; Do-RunGrubWhpx }
     "run-grub-whpx-log" { Do-FreshBuild -Force:$Force; Build-ISO; Do-RunGrubWhpx -LogToFile }
-    "all"          { Do-FreshBuild -Force:$Force; Do-Run }
+    "all"          { Do-Run }
 }

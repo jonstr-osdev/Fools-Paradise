@@ -19,6 +19,7 @@ void     serial_puts(const char *s);
 void     dbg_log(const char *s);
 void     dbg_ring_putc(char c);
 uint32_t dbg_ring_read(uint8_t *dst, uint32_t max, uint64_t *cursor);
+uint32_t dbg_ring_snapshot(uint8_t *dst, uint32_t max, uint64_t *cursor);
 uint32_t dbg_ring_tail(uint8_t *dst, uint32_t max);
 
 #endif /* SERIAL_H */

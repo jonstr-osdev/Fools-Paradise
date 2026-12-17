@@ -28,13 +28,17 @@ void ps2_drain(bool discard_kbd)
 
         if (status & PS2_STATUS_AUX_DATA)
         {
-            /* Leave aux ACKs untouched while mouse_init() synchronously probes. */
-            if (!mouse_irq_ready())
+            /* Leave aux ACKs untouched ONLY during brief synchronous probe. */
+            if (mouse_probing())
             {
                 break;
             }
+            /* Always drain port 0x60 so stray AUX bytes can never jam the keyboard. */
             uint8_t byte = inb(PS2_DATA_PORT);
-            mouse_rx_byte(byte);
+            if (mouse_irq_ready())
+            {
+                mouse_rx_byte(byte);
+            }
         }
         else
         {

@@ -145,20 +145,17 @@ void win_resize(window_t *win, uint16_t new_w, uint16_t new_h)
     }
 
     task_t *self = task_current();
-    if (!self)
-    {
-        return;
-    }
-
     task_t *wm = event_get_wm_task();
-    if (!wm)
+    if (!self || !wm || self == wm)
     {
+        wm_resize(win, new_w, new_h);
         return;
     }
 
     uint32_t win_id = win->id;
+    int64_t arg1 = ((int64_t)self->id << 32) | (int64_t)win_id;
     int64_t packed = ((int64_t)new_w << 16) | (int64_t)new_h;
-    msg_post(wm, MSG_WM_RESIZE_WINDOW, (int64_t)(uint64_t)win, packed);
+    msg_post(wm, MSG_WM_RESIZE_WINDOW, arg1, packed);
 
     /* yield-loop: wait for WM to reply with MSG_WM_WINDOW_RESIZED */
     _win_wait_reply(self, MSG_WM_WINDOW_RESIZED, win_id, true, (0));
@@ -432,11 +429,10 @@ int win_confirm(const char *title, const char *message)
     uint16_t inner_w   = content_w > btns_w ? content_w : btns_w;
     uint16_t modal_w   = inner_w + 2 * margin;
 
-    /* derive modal height: label row + gap + button row + margins + title bar */
+    /* derive modal client height (wm_create_modal adds TITLE_BAR_H) */
     uint16_t client_h  = margin + UI_GLYPH_H + gap + btn_h + margin;
-    uint16_t modal_h   = client_h + TITLE_BAR_H;
 
-    window_t *modal = win_create_modal(modal_w, modal_h, title);
+    window_t *modal = win_create_modal(modal_w, client_h, title);
     if (!modal)
     {
         return 0;
@@ -445,6 +441,7 @@ int win_confirm(const char *title, const char *message)
     canvas_t *cvs = modal->canvas;
     if (!cvs)
     {
+        win_modal_result(modal, 0);
         return 0;
     }
 
@@ -462,8 +459,8 @@ int win_confirm(const char *title, const char *message)
     ui_label_init(&lbl, (int16_t)margin, (int16_t)margin, message, 0xFFCCCCCC);
     ui_panel_add(&panel, &lbl);
 
-    int16_t btn_y = (int16_t)(client_h - margin - btn_h);
-    int16_t btn_no_x = (int16_t)(modal_w - margin) - (int16_t)btn_no_w;
+    int16_t btn_y = (int16_t)(cvs->h - margin - btn_h);
+    int16_t btn_no_x = (int16_t)(cvs->w - margin) - (int16_t)btn_no_w;
     int16_t btn_yes_x = btn_no_x - (int16_t)gap - (int16_t)btn_yes_w;
 
     ui_button_init(&btn_yes, btn_yes_x, btn_y, btn_yes_w, btn_h, "Yes",
@@ -543,7 +540,6 @@ void win_alert(const char *title, const char *message)
     uint16_t btn_h = (uint16_t)(UI_GLYPH_H + 2 * UI_PAD + 2);
     uint16_t inner_w;
     uint16_t client_h;
-    uint16_t modal_h;
     uint16_t modal_w;
     int done = 0;
     window_t *modal;
@@ -564,9 +560,8 @@ void win_alert(const char *title, const char *message)
     inner_w = content_w > btn_w ? content_w : btn_w;
     modal_w = inner_w + 2 * margin;
     client_h = margin + UI_GLYPH_H + gap + btn_h + margin;
-    modal_h = client_h + TITLE_BAR_H;
 
-    modal = win_create_modal(modal_w, modal_h, title);
+    modal = win_create_modal(modal_w, client_h, title);
     if (!modal)
     {
         return;
@@ -584,8 +579,8 @@ void win_alert(const char *title, const char *message)
     ui_panel_add(&panel, &label);
 
     ui_button_init(&button,
-                   (int16_t)((modal_w - btn_w) / 2),
-                   (int16_t)(client_h - margin - btn_h),
+                   (int16_t)((cvs->w - btn_w) / 2),
+                   (int16_t)(cvs->h - margin - btn_h),
                    btn_w, btn_h, "OK", _alert_ok_click, &done);
     ui_panel_add(&panel, &button);
     ui_panel_draw(&panel);

@@ -199,6 +199,43 @@ void win_set_text_bg(window_t *win, uint32_t bg)
     win->text.bg = bg;
 }
 
+static uint32_t _vga_idx_to_col(uint8_t idx)
+{
+    static const uint32_t vga16[16] = {
+        COL_BLACK, COL_BLUE, COL_GREEN, COL_CYAN,
+        COL_RED, COL_PURPLE, COL_BROWN, COL_LIGHT_GREY,
+        COL_DARK_GREY, COL_LIGHT_BLUE, COL_LIGHT_GREEN, COL_CYAN,
+        COL_LIGHT_RED, COL_PURPLE, COL_YELLOW, COL_WHITE
+    };
+    return vga16[idx & 0x0F];
+}
+
+void win_sink_begin(void)
+{
+    task_t *t = task_current();
+    if (t)
+    {
+        t->win_sink_batch_depth++;
+    }
+}
+
+void win_sink_end(void)
+{
+    task_t *t = task_current();
+    if (t && t->win_sink_batch_depth > 0)
+    {
+        t->win_sink_batch_depth--;
+        if (t->win_sink_batch_depth == 0)
+        {
+            window_t *win = win_current();
+            if (win && win->canvas && win->canvas->has_dirty)
+            {
+                canvas_present(win->canvas);
+            }
+        }
+    }
+}
+
 void win_sink_emit(char c)
 {
     task_t *t = task_current();
@@ -209,19 +246,18 @@ void win_sink_emit(char c)
     }
 
     u32 saved_fg = win->text.fg;
-    if (t)
+    if (t && saved_fg == 0)
     {
         u8 fg_idx = t->sink[t->active_chan].fg;
-        if (fg_idx == 0x04)
+        if (fg_idx != 0)
         {
-            win->text.fg = COL_RED;
-        }
-        else if (fg_idx == 0x0A)
-        {
-            win->text.fg = COL_LIGHT_GREEN;
+            win->text.fg = _vga_idx_to_col(fg_idx);
         }
     }
     _win_emit_char(win, win->canvas, c);
     win->text.fg = saved_fg;
-    canvas_present(win->canvas);
+    if (!t || t->win_sink_batch_depth == 0 || c == '\n')
+    {
+        canvas_present(win->canvas);
+    }
 }

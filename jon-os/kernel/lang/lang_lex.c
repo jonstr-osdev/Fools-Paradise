@@ -847,6 +847,7 @@ static void _lex_preproc(compiler_ctx_t *cc)
             {
                 *((i64 *)gv->data_addr) = val;
             }
+            gv->type |= HTT_MACRO;
             hash_add((void *)gv, cc->global_syms);
         }
 
@@ -891,7 +892,19 @@ static void _lex_preproc(compiler_ctx_t *cc)
             cc->pos++;
         }
         name[ni] = '\0';
-        bool defined = _pp_is_defined(cc, name);
+        /* Top-level file include guards in child tasks (e.g. Paradise F4/F5 on a
+           preloaded library) should only check the child's own local table so
+           editing and running the file itself actually compiles it. */
+        bool defined;
+        if (!cc->include_stk && !cc->pmt_fn && cc->line_num <= 5 &&
+            cc->global_syms && cc->global_syms->parent)
+        {
+            defined = hash_find_local(name, cc->global_syms, 0xFFFFFFFF) != (0);
+        }
+        else
+        {
+            defined = _pp_is_defined(cc, name);
+        }
         if (defined)
         {
             _skip_cond_block(cc);
@@ -927,7 +940,7 @@ static void _lex_preproc(compiler_ctx_t *cc)
             cc->pos++;
         }
         name[ni] = '\0';
-        hash_remove(name, cc->global_syms);
+        hash_undef(name, cc->global_syms);
         lex(cc);
         return;
     }
@@ -1104,7 +1117,9 @@ void lex(compiler_ctx_t *cc)
 
         if (*cc->pos == '\0')
         {
-            if (_lex_file_pop(cc))
+            /* Never pop an #include frame during speculative lookahead (no_pmt > 0),
+               otherwise restoring save_pos would dangle into a freed source buffer. */
+            if (cc->no_pmt == 0 && _lex_file_pop(cc))
             {
                 continue;
             }
@@ -1116,6 +1131,17 @@ void lex(compiler_ctx_t *cc)
                     return;
                 }
                 char *buf = cc->pmt_fn(cc->pmt_userdata);
+                if (cc->pmt_cancelled)
+                {
+                    if (buf)
+                    {
+                        free(buf);
+                    }
+                    cc->pmt_cancelled = false;
+                    cc->error_cnt++;
+                    cc->token = TOK_EOF;
+                    return;
+                }
                 if (!buf)
                 {
                     cc->pmt_eof = true;

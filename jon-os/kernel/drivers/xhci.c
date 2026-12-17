@@ -348,17 +348,22 @@ static u32 xhci_drain_events(void)
                 case CC_STALL:
                     if (evt_dci < 32)
                     {
-                        s->stall_count[evt_dci]++;
-                        if (s->stall_count[evt_dci] > 3)
+                        if (s->stall_count[evt_dci] < 255)
+                        {
+                            s->stall_count[evt_dci]++;
+                        }
+                        if (s->stall_count[evt_dci] == 4)
                         {
                             dbg_printf("xHCI: ep %d permanently failed after %d stalls\r\n",
                                        evt_dci, s->stall_count[evt_dci]);
-                            break;
                         }
-                        dbg_printf("xHCI: stall on slot %d ep %d, resetting endpoint\r\n",
-                                   evt_slot, evt_dci);
+                        else if (s->stall_count[evt_dci] <= 3)
+                        {
+                            dbg_printf("xHCI: stall on slot %d ep %d, resetting endpoint\r\n",
+                                       evt_slot, evt_dci);
+                        }
                     }
-                    /* deliver error to class driver (it will re-enqueue) */
+                    /* always notify class driver so synchronous waiters (MSC) wake immediately */
                     if (s->xfer_callback)
                     {
                         s->xfer_callback(evt_slot, evt_dci, cc, rem);
@@ -404,14 +409,18 @@ static u32 xhci_drain_events(void)
                 /* clear change bits without clobbering RW1CS PED */
                 xhci_portsc_set(psc_port, portsc & XHCI_PORTSC_CHANGE_MASK);
 
-                if (psc_port < 32)
+                /* Reset completion is not a new attachment. Only queue
+                 * connection changes or a port that lost its enable bit. */
+                if (psc_port < 32 && ((portsc & XHCI_PORTSC_CSC) ||
+                    ((portsc & XHCI_PORTSC_PEC) && !(portsc & XHCI_PORTSC_PED)
+                     && xhci_find_slot_by_port(psc_port) > 0)))
                 {
                     xhci.port_change_mask |= (1u << psc_port);
-                }
-                xhci.port_change_pending = true;
-                if (xhci_hotplug_task)
-                {
-                    task_wake(xhci_hotplug_task);
+                    xhci.port_change_pending = true;
+                    if (xhci_hotplug_task)
+                    {
+                        task_wake(xhci_hotplug_task);
+                    }
                 }
             }
             break;
@@ -456,19 +465,35 @@ static void xhci_irq_handler(registers_t *r)
         return;
     }
 
-    /* Acknowledge interrupt source before drain in case event ring is empty */
-    xhci_op_write32(XHCI_OP_USBSTS, XHCI_STS_EINT);
-    xhci_ir_write32(XHCI_IR_IMAN, XHCI_IMAN_IP | XHCI_IMAN_IE);
-
-    /* Drain loop: after each pass, re-check EINT in case the xHC posted
-     * more events while we were processing (e.g. HID re-enqueue completed
-     * synchronously).  Cap at 128 passes to avoid infinite loop. */
+    /* Drain loop: acknowledge EINT + IMAN.IP on each pass and stop as soon
+     * as the event ring is empty so a coalesced EINT never spins 128 passes. */
     u32 passes = 0;
-    do
+    u32 total_drained = 0;
+    while (passes < 128)
     {
         passes++;
-        xhci_drain_events();
-    } while ((xhci_op_read32(XHCI_OP_USBSTS) & XHCI_STS_EINT) && passes < 128);
+        xhci_op_write32(XHCI_OP_USBSTS, XHCI_STS_EINT);
+        xhci_ir_write32(XHCI_IR_IMAN, XHCI_IMAN_IP | XHCI_IMAN_IE);
+
+        u32 drained = xhci_drain_events();
+        total_drained += drained;
+        if (drained == 0)
+        {
+            break;
+        }
+        if (!(xhci_op_read32(XHCI_OP_USBSTS) & XHCI_STS_EINT))
+        {
+            break;
+        }
+    }
+
+    /* If EINT fired with an already-drained ring (e.g. raced with xhci_poll),
+     * still clear EHB so the controller will continue asserting future IRQs. */
+    if (total_drained == 0)
+    {
+        u64 cur_erdp = (u64)&xhci.evt_ring.trbs[xhci.evt_ring.dequeue];
+        xhci_ir_write64(XHCI_IR_ERDP, cur_erdp | XHCI_ERDP_EHB);
+    }
 
     /* EOI handled by idt.c irq_dispatch */
 }
@@ -1121,6 +1146,7 @@ static void xhci_release_slot_unlocked(u8 slot_id)
     s->slot_id = 0;
     s->port = 0;
     s->speed = 0;
+    s->reset_ep_mask = 0;
     memset(s->stall_count, 0, sizeof(s->stall_count));
 }
 
@@ -1377,8 +1403,29 @@ bool xhci_control_transfer(u8 slot_id, void *setup, void *data, u16 len)
         return false;
     }
 
-    xhci_op_unlock();
     u32 cc = EVT_GET_CC(evt.status);
+    if (cc == CC_STALL && slot->output_ctx)
+    {
+        /* Optional class requests (GET_MAX_LUN, SET_IDLE, SET_PROTOCOL) may STALL.
+         * If the controller halted EP0, reset EP0 and advance TR Dequeue so EP0 stays usable. */
+        u32 cdw = xhci.context_size / sizeof(u32);
+        volatile u32 *out_ep0 = (volatile u32 *)slot->output_ctx + cdw; /* Slot=0, EP0=1 */
+        if ((out_ep0[0] & 0x7u) == 2u) /* EP State == Halted */
+        {
+            xhci_trb_t revt;
+            xhci_post_command(0, 0, 0,
+                TRB_TYPE(TRB_RESET_EP) | ((u32)slot_id << 24) | (1u << 16));
+            (void)xhci_wait_command(&revt, 1000);
+
+            u64 deq = (u64)&slot->ep0_ring.trbs[slot->ep0_ring.enqueue] |
+                      (u64)(slot->ep0_ring.cycle & 1u);
+            xhci_post_command((u32)deq, (u32)(deq >> 32), 0,
+                TRB_TYPE(TRB_SET_TR_DEQUEUE) | ((u32)slot_id << 24) | (1u << 16));
+            (void)xhci_wait_command(&revt, 1000);
+        }
+    }
+
+    xhci_op_unlock();
     if (cc != CC_SUCCESS && cc != CC_SHORT_PACKET)
     {
         dbg_printf("USB: control transfer failed slot=%d cc=%d\r\n", slot_id, cc);
@@ -1386,6 +1433,135 @@ bool xhci_control_transfer(u8 slot_id, void *setup, void *data, u16 len)
     }
 
     return true;
+}
+
+bool xhci_evaluate_ep0(u8 slot_id, u16 max_packet)
+{
+    if (!xhci.alive || slot_id == 0 || slot_id > xhci.max_slots ||
+        slot_id > XHCI_MAX_SLOTS || max_packet == 0)
+    {
+        return false;
+    }
+
+    void *input_ctx = xhci_dma_alloc(1);
+    if (!input_ctx)
+    {
+        return false;
+    }
+
+    u32 cdw = xhci.context_size / sizeof(u32);
+    volatile u32 *ctx = (volatile u32 *)input_ctx;
+    ctx[1] = (1u << 1); /* Add EP0 Context only */
+    ctx[2 * cdw + 1] = ((u32)max_packet << 16) | (4u << 3) | (3u << 1);
+
+    xhci_op_lock();
+    xhci_post_command(
+        (u32)(u64)input_ctx,
+        (u32)((u64)input_ctx >> 32),
+        0,
+        TRB_TYPE(TRB_EVALUATE_CTX) | ((u32)slot_id << 24)
+    );
+
+    xhci_trb_t evt;
+    bool ok = xhci_wait_command(&evt, 2000) && (EVT_GET_CC(evt.status) == CC_SUCCESS);
+    xhci_op_unlock();
+    pmm_free(input_ctx);
+    if (!ok)
+    {
+        dbg_printf("USB: evaluate EP0 ctx failed slot=%d maxpkt=%d\r\n",
+                   slot_id, max_packet);
+    }
+    return ok;
+}
+
+bool xhci_reset_endpoint(u8 slot_id, u8 dci)
+{
+    if (!xhci.alive || slot_id == 0 || slot_id > xhci.max_slots ||
+        slot_id > XHCI_MAX_SLOTS || dci < 1 || dci > 31)
+    {
+        return false;
+    }
+
+    xhci_op_lock();
+    xhci_slot_t *slot = &xhci.slots[slot_id - 1];
+    if (!slot->active)
+    {
+        xhci_op_unlock();
+        return false;
+    }
+    xhci_ring_t *ring = (dci == 1) ? &slot->ep0_ring : slot->transfer_rings[dci - 2];
+    if (!ring || !ring->trbs)
+    {
+        xhci_op_unlock();
+        return false;
+    }
+    xhci_trb_t evt;
+    xhci_post_command(0, 0, 0,
+        TRB_TYPE(TRB_RESET_EP) | ((u32)slot_id << 24) | ((u32)dci << 16));
+    if (!xhci_wait_command(&evt, 1000))
+    {
+        xhci_op_unlock();
+        return false;
+    }
+
+    u64 deq = (u64)&ring->trbs[ring->enqueue] | (u64)(ring->cycle & 1u);
+    xhci_post_command((u32)deq, (u32)(deq >> 32), 0,
+        TRB_TYPE(TRB_SET_TR_DEQUEUE) | ((u32)slot_id << 24) | ((u32)dci << 16));
+    bool ok = xhci_wait_command(&evt, 1000) && (EVT_GET_CC(evt.status) == CC_SUCCESS);
+    xhci_op_unlock();
+    return ok;
+}
+
+void xhci_schedule_ep_reset(u8 slot_id, u8 dci)
+{
+    if (slot_id < 1 || slot_id > XHCI_MAX_SLOTS || dci < 2 || dci > 31)
+    {
+        return;
+    }
+    uint64_t flags = cpu_save_cli();
+    if (xhci.slots[slot_id - 1].stall_count[dci] > 3)
+    {
+        cpu_restore_flags(flags);
+        return;
+    }
+    xhci.slots[slot_id - 1].reset_ep_mask |= (1u << dci);
+    xhci.ep_reset_pending = true;
+    if (xhci_hotplug_task)
+    {
+        task_wake(xhci_hotplug_task);
+    }
+    cpu_restore_flags(flags);
+}
+
+bool xhci_take_ep_reset(u8 *slot_id, u8 *dci)
+{
+    uint64_t flags = cpu_save_cli();
+    if (!xhci.ep_reset_pending)
+    {
+        cpu_restore_flags(flags);
+        return false;
+    }
+    for (u8 i = 0; i < XHCI_MAX_SLOTS; i++)
+    {
+        u32 m = xhci.slots[i].reset_ep_mask;
+        if (m != 0)
+        {
+            for (u8 ep = 2; ep < 32; ep++)
+            {
+                if (m & (1u << ep))
+                {
+                    xhci.slots[i].reset_ep_mask &= ~(1u << ep);
+                    *slot_id = i + 1;
+                    *dci = ep;
+                    cpu_restore_flags(flags);
+                    return true;
+                }
+            }
+        }
+    }
+    xhci.ep_reset_pending = false;
+    cpu_restore_flags(flags);
+    return false;
 }
 
 /* ---- T-R1-04: Configure Endpoint command ---- */
@@ -1508,10 +1684,8 @@ void xhci_check_timeouts(void)
         {
             dbg_printf("xHCI: command timeout after %d ms, aborting\r\n",
                        (u32)(elapsed * 1000 / hz));
-            /* write Command Abort to CRCR */
-            u64 crcr = xhci_op_read64(XHCI_OP_CRCR);
-            crcr |= (1ULL << 2);   /* CA bit */
-            xhci_op_write64(XHCI_OP_CRCR, crcr);
+            /* Write Command Abort (CA, bit 2) cleanly per xHCI 4.6.1.2. */
+            xhci_op_write64(XHCI_OP_CRCR, (1ULL << 2));
             xhci.cmd_submit_tick = 0;
         }
     }
@@ -1588,7 +1762,7 @@ void xhci_register_hotplug_task(void)
 void xhci_wait_port_change(void)
 {
     uint64_t flags = cpu_save_cli();
-    if (xhci.port_change_mask == 0)
+    if (xhci.port_change_mask == 0 && !xhci.ep_reset_pending)
     {
         task_t *self = task_current();
         if (self)

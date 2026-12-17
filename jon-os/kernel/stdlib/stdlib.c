@@ -21,8 +21,9 @@
 
 #include "task/task.h"
 
-#define HDR_SIZE    sizeof(heap_header_t)    /* 16 */
-#define MIN_PAGES   4                        /* minimum pages per morecore() call */
+#define HDR_SIZE        sizeof(heap_header_t)    /* 16 */
+#define MIN_PAGES       4                        /* minimum pages per morecore() call */
+#define HEAP_HASH_LIMIT 32                       /* max cached blocks per size slot */
 
 static inline uint64_t _heap_lock(heap_t *h)
 {
@@ -65,6 +66,8 @@ heap_t *kernel_heap_ptr(void)
 /* ---- per-heap: request pages from the page allocator ---- */
 
 static void _heap_free_unlocked(heap_t *h, void *ptr);
+static void _heap_free_to_ring_unlocked(heap_t *h, heap_header_t *bp);
+static bool _heap_flush_hash_unlocked(heap_t *h);
 
 static heap_header_t *heap_morecore(heap_t *h, uint64_t nunits)
 {
@@ -122,7 +125,7 @@ void *heap_alloc(heap_t *h, size_t nbytes)
 {
     uint64_t _flags = _heap_lock(h);
 
-    if (nbytes == 0)
+    if (nbytes == 0 || nbytes > ((size_t)-1) - PAGE_SIZE - (HDR_SIZE * 2))
     {
         _heap_unlock(h, _flags);
         return (0);
@@ -147,6 +150,7 @@ void *heap_alloc(heap_t *h, size_t nbytes)
 
     heap_header_t *prevp = h->freep;
     heap_header_t *p;
+    bool flushed_hash = false;
 
     for (p = prevp->next; ; prevp = p, p = p->next)
     {
@@ -170,6 +174,15 @@ void *heap_alloc(heap_t *h, size_t nbytes)
 
         if (p == h->freep)
         {
+            /* Before growing the heap, drain cached small blocks into the
+               coalescing free list so adjacent blocks can merge into nunits. */
+            if (!flushed_hash && _heap_flush_hash_unlocked(h))
+            {
+                flushed_hash = true;
+                prevp = h->freep;
+                p = prevp;
+                continue;
+            }
             p = heap_morecore(h, nunits);
             if (!p)
             {
@@ -183,30 +196,8 @@ void *heap_alloc(heap_t *h, size_t nbytes)
 
 /* ---- per-heap free ---- */
 
-static void _heap_free_unlocked(heap_t *h, void *ptr)
+static void _heap_free_to_ring_unlocked(heap_t *h, heap_header_t *bp)
 {
-    if (!ptr || !h->freep)
-    {
-        return;
-    }
-
-    heap_header_t *bp = (heap_header_t *)ptr - 1;
-
-    /* heap_hash fast path -- O(1) for small blocks */
-    if (bp->size > 0 && bp->size < HEAP_HASH_SLOTS)
-    {
-        for (heap_header_t *cur = h->heap_hash[bp->size]; cur; cur = cur->next)
-        {
-            if (cur == bp)
-            {
-                return;
-            }
-        }
-        bp->next = h->heap_hash[bp->size];
-        h->heap_hash[bp->size] = bp;
-        return;
-    }
-
     heap_header_t *p;
 
     for (p = h->freep; !(bp > p && bp < p->next); p = p->next)
@@ -249,6 +240,57 @@ static void _heap_free_unlocked(heap_t *h, void *ptr)
     }
 
     h->freep = p;
+}
+
+static bool _heap_flush_hash_unlocked(heap_t *h)
+{
+    bool moved = false;
+    for (int i = 0; i < HEAP_HASH_SLOTS; i++)
+    {
+        heap_header_t *cur = h->heap_hash[i];
+        h->heap_hash[i] = (0);
+        while (cur)
+        {
+            heap_header_t *nx = cur->next;
+            _heap_free_to_ring_unlocked(h, cur);
+            moved = true;
+            cur = nx;
+        }
+    }
+    return moved;
+}
+
+static void _heap_free_unlocked(heap_t *h, void *ptr)
+{
+    if (!ptr || !h->freep)
+    {
+        return;
+    }
+
+    heap_header_t *bp = (heap_header_t *)ptr - 1;
+
+    /* heap_hash fast path -- bounded O(1) cache for small blocks;
+       overflow routes to the coalescing free list so memory stays reclaimable. */
+    if (bp->size > 0 && bp->size < HEAP_HASH_SLOTS)
+    {
+        int depth = 0;
+        for (heap_header_t *cur = h->heap_hash[bp->size]; cur; cur = cur->next)
+        {
+            if (cur == bp)
+            {
+                return;
+            }
+            depth++;
+        }
+        if (depth < HEAP_HASH_LIMIT)
+        {
+            bp->next = h->heap_hash[bp->size];
+            h->heap_hash[bp->size] = bp;
+            return;
+        }
+    }
+
+    _heap_free_to_ring_unlocked(h, bp);
 }
 
 void heap_free(heap_t *h, void *ptr)
@@ -340,8 +382,10 @@ void heap_get_stats(heap_t *h, uint64_t *out_free_bytes, uint64_t *out_free_bloc
     *out_free_bytes  = 0;
     *out_free_blocks = 0;
 
+    uint64_t _flags = _heap_lock(h);
     if (!h->freep)
     {
+        _heap_unlock(h, _flags);
         return;
     }
 
@@ -356,6 +400,16 @@ void heap_get_stats(heap_t *h, uint64_t *out_free_bytes, uint64_t *out_free_bloc
         }
         p = p->next;
     } while (p != h->base.next);
+
+    for (int i = 0; i < HEAP_HASH_SLOTS; i++)
+    {
+        for (heap_header_t *hp = h->heap_hash[i]; hp; hp = hp->next)
+        {
+            *out_free_bytes += hp->size * HDR_SIZE;
+            (*out_free_blocks)++;
+        }
+    }
+    _heap_unlock(h, _flags);
 }
 
 

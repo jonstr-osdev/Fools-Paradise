@@ -2,6 +2,7 @@
 #include <stddef.h>
 #include "../../kernel/fs/fpfs.h"
 #include "../../kernel/drivers/ata.h"
+#include "../../kernel/drivers/usb_msc_bot.h"
 #include "../../kernel/video/color.h"
 
 #define TEST_DISK_SECTORS 8192U
@@ -116,9 +117,11 @@ void serial_putchar(char c)
     (void)c;
 }
 
+static task_t editor;
+static task_t *running;
 task_t *task_current(void)
 {
-    return (0);
+    return running;
 }
 
 task_t *task_get_root(void)
@@ -230,6 +233,16 @@ static int test_zero_count_wrapper(void)
 
 int main(void)
 {
+    msc_csw_t csw = { .signature = MSC_CSW_SIGNATURE, .tag = 7 };
+    CHECK(msc_valid_csw(&csw, 7, true, 0));
+    CHECK(!msc_valid_csw(&csw, 7, true, 1));
+    CHECK(!msc_valid_csw(&csw, 7, false, 0));
+    CHECK(!msc_valid_csw(&csw, 8, true, 0));
+    CHECK(!msc_data_complete(0x28, true, 512, 1, 0, 0));
+    CHECK(!msc_data_complete(0x2A, false, 512, 0, 1, 0));
+    uint8_t sense[18] = {0x72};
+    CHECK(msc_data_complete(3, true, 18, 10, 10, sense));
+    CHECK(!msc_data_complete(3, true, 18, 11, 11, sense));
     uint16_t identify[256] = {0};
     identify[49] = 1U << 9;
     identify[60] = 0x5678;
@@ -255,6 +268,30 @@ int main(void)
     uint32_t abs_root_lba = TEST_PARTITION_LBA + root_lba;
     CHECK(fpfs_create(root_lba, root_secs, "kernel.bin", 0, 0) != 0);
 
+    running = &editor;
+    uint32_t gen = fpfs_mount_generation();
+    CHECK(fpfs_set_read_only(1) == 0);
+    CHECK(fpfs_save(root_lba, root_secs, "edited", "abc", 3, gen) == 0);
+    CHECK(fpfs_is_read_only() && storage_is_read_only() && !fpfs_save_active());
+    CHECK(fpfs_save(root_lba, root_secs, "edited", "bad", 3, gen - 1) != 0);
+    fail_read_lba = abs_root_lba;
+    fail_read_count = 1;
+    CHECK(fpfs_save(root_lba, root_secs, "edited", "bad", 3, gen) != 0);
+    CHECK(fpfs_is_read_only() && storage_is_read_only() && !editor.save_mount);
+    CHECK(fpfs_set_read_only(0) == 0);
+    CHECK(fpfs_save(root_lba, root_secs, "edited", "new", 3, gen) == 0);
+    CHECK(!fpfs_is_read_only() && !storage_is_read_only());
+    CHECK(fpfs_delete(root_lba, root_secs, "edited") == 0);
+    running = (0);
+
+    static uint8_t snapshot[65536];
+    fpfs_dirent_t log_entry;
+    CHECK(fpfs_create(root_lba, root_secs, "snapshot", snapshot, sizeof(snapshot)) == 0);
+    CHECK(fpfs_find(root_lba, root_secs, "snapshot", &log_entry) == 0);
+    observed_count_len = 0;
+    CHECK(fpfs_write_at(&log_entry, 0, snapshot, sizeof(snapshot)) == 0);
+    CHECK(observed_count_len == 1 && observed_counts[0] == 128);
+    CHECK(fpfs_delete(root_lba, root_secs, "snapshot") == 0);
     uint32_t writes_before = write_calls;
     fail_read_lba = abs_root_lba;
     fail_read_count = 1;
@@ -347,6 +384,30 @@ int main(void)
     CHECK(fpfs_set_read_only(0) == 0);
     CHECK(fpfs_find(root_lba, root_secs, "move_crash", &ent) == 0);
     CHECK(fpfs_find(source.start_lba, source_secs, "move_crash", &ent) == 1);
+
+    /* Phase 2 checks: refuse deleting non-empty dir; safe tag-preserving overwrite */
+    CHECK(fpfs_delete(root_lba, root_secs, "source") != 0);
+    CHECK(fpfs_find(root_lba, root_secs, "source", &ent) == 0);
+    int tag_id = fpfs_tag_create("keep");
+    CHECK(tag_id >= 0);
+    CHECK(fpfs_find(root_lba, root_secs, "move_crash", &ent) == 0);
+    CHECK(fpfs_tag_set(&ent, root_lba, root_secs, "keep") == 0);
+    uint8_t updated[16] = "hello_updated!";
+    CHECK(fpfs_write(root_lba, root_secs, "move_crash", updated, 14) == 0);
+    CHECK(fpfs_find(root_lba, root_secs, "move_crash", &ent) == 0);
+    CHECK(ent.size == 14 && ent.tag_count == 1 && ent.tags[0] == (uint8_t)tag_id);
+    uint8_t readback[16] = {0};
+    CHECK(fpfs_read(&ent, readback, sizeof(readback)) == 14);
+    CHECK(__builtin_memcmp(readback, updated, 14) == 0);
+
+    uint32_t mounted_at = fpfs_mount_generation();
+    fpfs_media_removed();
+    CHECK(fpfs_mount_generation() != mounted_at);
+    CHECK(!fpfs_get_super() && fpfs_is_read_only() && storage_is_read_only());
+    CHECK(fpfs_set_read_only(0) != 0);
+    CHECK(storage_write_sectors(abs_root_lba, 1, disk) != 0);
+    storage_set_ops(&fake_ops);
+    CHECK(fpfs_init() == 0 && fpfs_is_read_only());
 
     fpfs_super_t *super = (fpfs_super_t *)&disk[TEST_PARTITION_LBA * FPFS_SECTOR_SIZE];
     super->reserved[0] = 0xAA;

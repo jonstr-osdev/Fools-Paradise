@@ -34,6 +34,10 @@ void cursor_init(canvas_t *canvas)
     if (canvas)
     {
         canvas_clear(canvas, CURSOR_COLOR);
+        if (canvas->w >= 6 && canvas->h >= 6)
+        {
+            canvas_rect(canvas, 0, 0, canvas->w, canvas->h, COLOR_RGB(0xFF, 0xFF, 0xFF));
+        }
     }
 }
 

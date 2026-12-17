@@ -1,58 +1,82 @@
 /*************************************************************************************//*
 /
 / JON-STR 03-21-2026
-/  - MTRR (Memory Type Range Registers) configuration
-/  - Sets write-combining for VBE framebuffer to improve blit throughput
+/  - MTRR / PAT write-combining setup for the linear framebuffer
+/  - Prefers PAT=WC (overrides BIOS UC MTRRs without consuming variable MTRR slots)
 /
 *//*************************************************************************************/
 
 #include "arch/mtrr.h"
 #include "arch/asm.h"
+#include "mm/pmm.h"
+#include "stdlib/string.h"
 #include "dbg.h"
 
 #define IA32_MTRRCAP        0xFE
 #define IA32_MTRR_DEF_TYPE  0x2FF
 #define IA32_MTRR_PHYS_BASE0 0x200
 #define IA32_MTRR_PHYS_MASK0 0x201
+#define IA32_PAT_MSR        0x277
 
-#define MTRR_TYPE_UC  0
-#define MTRR_TYPE_WC  1
-#define MTRR_TYPE_WB  6
-
+#define MTRR_TYPE_WC         1
 #define MTRR_DEF_TYPE_ENABLE (1ULL << 11)
 #define MTRR_MASK_VALID      (1ULL << 11)
+#define CR0_CD               (1ULL << 30)
+#define CR0_NW               (1ULL << 29)
 
-#define CR0_CD (1ULL << 30)
-#define CR0_NW (1ULL << 29)
-
-/* 36-bit physical address mask fallback (covers 64 GB) */
-#define PHYS_ADDR_MASK_DFT 0xFFFFFFFFFULL
+#define PT_PRESENT           (1ULL << 0)
+#define PT_RW                (1ULL << 1)
+#define PT_USER              (1ULL << 2)
+#define PT_PWT               (1ULL << 3)
+#define PT_PCD               (1ULL << 4)
+#define PT_PAT_4K            (1ULL << 7)
+#define PT_PS                (1ULL << 7)
+#define PT_PAT_LARGE         (1ULL << 12)
+#define PT_NX                (1ULL << 63)
+#define PT_ADDR_MASK         0x000FFFFFFFFFF000ULL
+#define PHYS_ADDR_MASK_DFT   0xFFFFFFFFFULL
 
 static uint8_t  _vcnt;
 static uint8_t  _wc_supported;
 static uint64_t _phys_addr_mask = PHYS_ADDR_MASK_DFT;
+static uint8_t  _pat_supported;
+static uint8_t  _pat_wc_active;
+static uint64_t _pat_msr_wc;
+static int      _mtrr_prog_count;
+static int      _mtrr_prog_slots[16];
+static uint64_t _mtrr_prog_base[16];
+static uint64_t _mtrr_prog_mask[16];
 
-static uint64_t next_power_of_2(uint64_t v)
+/* Largest power of 2 <= v (never overshoots the requested physical range). */
+static uint64_t prev_power_of_2(uint64_t v)
 {
     if (v <= 1)
     {
-        return 1;
+        return v;
     }
-    v--;
-    v |= v >> 1;
-    v |= v >> 2;
-    v |= v >> 4;
-    v |= v >> 8;
-    v |= v >> 16;
-    v |= v >> 32;
-    v++;
-    return v;
+    uint64_t p = 1ULL << 63;
+    while (p > v)
+    {
+        p >>= 1;
+    }
+    return p;
+}
+
+static uint64_t *_pt_alloc_zero(void)
+{
+    uint64_t *pt = (uint64_t *)pmm_alloc_pages(1);
+    if (pt)
+    {
+        memset(pt, 0, PAGE_SIZE);
+    }
+    return pt;
 }
 
 void mtrr_init(void)
 {
     uint32_t eax, ebx, ecx, edx;
     __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1));
+    _pat_supported = (uint8_t)((edx >> 16) & 1U);
     if (!(edx & (1U << 12)))
     {
         _vcnt = 0;
@@ -75,43 +99,182 @@ void mtrr_init(void)
     uint64_t cap = cpu_rdmsr(IA32_MTRRCAP);
     _vcnt = (uint8_t)(cap & 0xFF);
     _wc_supported = (uint8_t)((cap >> 10) & 1U);
+    dbg_printf("MTRR:INIT vcnt=%u wc=%u pat=%u\r\n",
+               _vcnt, _wc_supported, _pat_supported);
+}
 
-    dbg_serial("MTRR:INIT vcnt=");
-    dbg_hex32(_vcnt);
+static bool _pat_set_fb_wc(uint64_t fb_start, uint64_t fb_end)
+{
+    if (!_pat_supported || fb_start >= fb_end || fb_end > PMM_MAX_PHYS_BYTES)
+    {
+        return false;
+    }
+
+    uint64_t cr3;
+    __asm__ volatile("mov %0, cr3" : "=r"(cr3));
+    uint64_t *pml4 = (uint64_t *)(uintptr_t)(cr3 & ~0xFFFULL);
+    /* Program PAT entry 4 (PAT=1, PCD=0, PWT=0) to WC (0x01). */
+    uint64_t pat_wc = (cpu_rdmsr(IA32_PAT_MSR) & ~(0xFFULL << 32)) | (0x01ULL << 32);
+    uint64_t flags = cpu_save_cli();
+    uint32_t updated = 0;
+
+    for (uint64_t gb_base = (fb_start & ~0x3FFFFFFFULL); gb_base < fb_end; gb_base += 0x40000000ULL)
+    {
+        uint64_t pml4e = pml4[(gb_base >> 39) & 0x1FFULL];
+        if (!(pml4e & PT_PRESENT))
+        {
+            continue;
+        }
+        uint64_t *pdpt = (uint64_t *)(uintptr_t)(pml4e & PT_ADDR_MASK);
+        uint64_t pdpt_idx = (gb_base >> 30) & 0x1FFULL;
+        if (!(pdpt[pdpt_idx] & PT_PRESENT))
+        {
+            continue;
+        }
+        uint64_t pdpte = pdpt[pdpt_idx];
+        if (pdpte & PT_PS)
+        {
+            uint64_t *new_pd = _pt_alloc_zero();
+            if (!new_pd)
+            {
+                cpu_restore_flags(flags);
+                return false;
+            }
+            uint64_t perm = pdpte & (PT_PRESENT | PT_RW | PT_USER | PT_PWT | PT_PCD | PT_NX | PT_PAT_LARGE);
+            for (uint64_t i = 0; i < 512; i++)
+            {
+                new_pd[i] = (gb_base + (i << 21)) | perm | PT_PS;
+            }
+            pdpt[pdpt_idx] = (uint64_t)(uintptr_t)new_pd | (pdpte & (PT_PRESENT | PT_RW | PT_USER));
+        }
+
+        uint64_t *pd = (uint64_t *)(uintptr_t)(pdpt[pdpt_idx] & PT_ADDR_MASK);
+        uint64_t ov_start = (fb_start > gb_base) ? fb_start : gb_base;
+        uint64_t gb_end = gb_base + 0x40000000ULL;
+        uint64_t ov_end = (fb_end < gb_end) ? fb_end : gb_end;
+        uint64_t mb_lo = (ov_start - gb_base) >> 21;
+        uint64_t mb_hi = ((ov_end - 1ULL) - gb_base) >> 21;
+
+        for (uint64_t m = mb_lo; m <= mb_hi; m++)
+        {
+            uint64_t pde = pd[m];
+            if (!(pde & PT_PRESENT))
+            {
+                continue;
+            }
+            uint64_t mb_base = gb_base + (m << 21);
+            uint64_t mb_end = mb_base + 0x200000ULL;
+            if ((pde & PT_PS) && mb_base >= fb_start && mb_end <= fb_end)
+            {
+                pd[m] = (pde & ~(PT_PWT | PT_PCD)) | PT_PAT_LARGE;
+                updated++;
+                continue;
+            }
+            if (pde & PT_PS)
+            {
+                uint64_t *new_pt = _pt_alloc_zero();
+                if (!new_pt)
+                {
+                    cpu_restore_flags(flags);
+                    return false;
+                }
+                uint64_t perm = pde & (PT_PRESENT | PT_RW | PT_USER | PT_PWT | PT_PCD | PT_NX);
+                uint64_t old_pat = (pde & PT_PAT_LARGE) ? PT_PAT_4K : 0;
+                for (uint64_t k = 0; k < 512; k++)
+                {
+                    uint64_t pg = mb_base + (k << 12);
+                    if (pg >= fb_start && pg < fb_end)
+                    {
+                        new_pt[k] = pg | (perm & ~(PT_PWT | PT_PCD)) | PT_PAT_4K;
+                        updated++;
+                    }
+                    else
+                    {
+                        new_pt[k] = pg | perm | old_pat;
+                    }
+                }
+                pd[m] = (uint64_t)(uintptr_t)new_pt | (pde & (PT_PRESENT | PT_RW | PT_USER));
+                continue;
+            }
+
+            uint64_t *pt = (uint64_t *)(uintptr_t)(pde & PT_ADDR_MASK);
+            uint64_t pg_lo = (ov_start > mb_base) ? ((ov_start - mb_base) >> 12) : 0;
+            uint64_t pg_hi = (ov_end < mb_end) ? (((ov_end - 1ULL) - mb_base) >> 12) : 511;
+            for (uint64_t k = pg_lo; k <= pg_hi; k++)
+            {
+                if (pt[k] & PT_PRESENT)
+                {
+                    pt[k] = (pt[k] & ~(PT_PWT | PT_PCD)) | PT_PAT_4K;
+                    updated++;
+                }
+            }
+        }
+    }
+
+    if (updated == 0)
+    {
+        cpu_restore_flags(flags);
+        return false;
+    }
+
+    cpu_wbinvd();
+    cpu_wrmsr(IA32_PAT_MSR, pat_wc);
+    __asm__ volatile("mov cr3, %0" :: "r"(cr3) : "memory");
+    cpu_wbinvd();
+    _pat_msr_wc = pat_wc;
+    _pat_wc_active = 1;
+    cpu_restore_flags(flags);
+
+    dbg_serial("PAT:WC fb=");
+    dbg_hex64(fb_start);
+    dbg_serial("..");
+    dbg_hex64(fb_end);
     dbg_serial("\r\n");
+    return true;
+}
+
+static void _mtrr_program_slots(void)
+{
+    if (_mtrr_prog_count <= 0)
+    {
+        return;
+    }
+
+    uint64_t flags = cpu_save_cli();
+    uint64_t cr0 = cpu_read_cr0();
+    cpu_write_cr0((cr0 | CR0_CD) & ~CR0_NW);
+    cpu_wbinvd();
 
     uint64_t def_type = cpu_rdmsr(IA32_MTRR_DEF_TYPE);
-    dbg_serial("MTRR:DEF_TYPE=");
-    dbg_hex64(def_type);
-    dbg_serial("\r\n");
-
-    for (uint8_t i = 0; i < _vcnt; i++)
+    cpu_wrmsr(IA32_MTRR_DEF_TYPE, def_type & ~MTRR_DEF_TYPE_ENABLE);
+    for (int i = 0; i < _mtrr_prog_count; i++)
     {
-        uint64_t base = cpu_rdmsr(IA32_MTRR_PHYS_BASE0 + i * 2);
-        uint64_t mask = cpu_rdmsr(IA32_MTRR_PHYS_MASK0 + i * 2);
+        cpu_wrmsr(IA32_MTRR_PHYS_BASE0 + (uint32_t)_mtrr_prog_slots[i] * 2, _mtrr_prog_base[i]);
+        cpu_wrmsr(IA32_MTRR_PHYS_MASK0 + (uint32_t)_mtrr_prog_slots[i] * 2, _mtrr_prog_mask[i]);
+    }
+    cpu_wbinvd();
+    cpu_wrmsr(IA32_MTRR_DEF_TYPE, def_type | MTRR_DEF_TYPE_ENABLE);
+    cpu_write_cr0(cr0);
+    cpu_restore_flags(flags);
+}
 
-        if (mask & MTRR_MASK_VALID)
-        {
-            dbg_serial("MTRR[");
-            dbg_hex32(i);
-            dbg_serial("] base=");
-            dbg_hex64(base);
-            dbg_serial(" mask=");
-            dbg_hex64(mask);
-            dbg_serial("\r\n");
-        }
+void mtrr_sync_ap(void)
+{
+    _mtrr_program_slots();
+    if (_pat_wc_active)
+    {
+        uint64_t cr3;
+        __asm__ volatile("mov %0, cr3" : "=r"(cr3));
+        cpu_wbinvd();
+        cpu_wrmsr(IA32_PAT_MSR, _pat_msr_wc);
+        __asm__ volatile("mov cr3, %0" :: "r"(cr3) : "memory");
+        cpu_wbinvd();
     }
 }
 
 void mtrr_set_wc(uint64_t phys_base, uint64_t size)
 {
-    if (_vcnt == 0 || !_wc_supported || phys_base == 0 || size == 0)
-    {
-        dbg_serial("MTRR:WC skip (unsupported, base=0, or size=0)\r\n");
-        return;
-    }
-
-    if (phys_base + size < phys_base)
+    if (phys_base == 0 || size == 0 || phys_base + size < phys_base)
     {
         return;
     }
@@ -123,97 +286,40 @@ void mtrr_set_wc(uint64_t phys_base, uint64_t size)
         return;
     }
 
-    uint64_t base_vals[16];
-    uint64_t mask_vals[16];
-    int      slots[16];
-    int      prog_count = 0;
-    uint8_t  scan_slot  = 0;
+    if (_pat_set_fb_wc(cur, end) || _vcnt == 0 || !_wc_supported)
+    {
+        return;
+    }
 
+    /* Pre-PAT fallback: cover [cur, end) with non-overshooting power-of-two blocks. */
+    int prog_count = 0;
+    uint8_t scan = 0;
     while (cur < end && prog_count < 16)
     {
-        uint64_t rem      = end - cur;
-        uint64_t cur_aln  = cur & (0ULL - cur);
-        uint64_t rem_pow2 = next_power_of_2(rem);
-        uint64_t blk_size = (rem_pow2 <= cur_aln) ? rem_pow2 : cur_aln;
+        uint64_t rem = end - cur;
+        uint64_t cur_aln = cur & (0ULL - cur);
+        uint64_t rem_pow2 = prev_power_of_2(rem);
+        uint64_t blk = (rem_pow2 <= cur_aln) ? rem_pow2 : cur_aln;
 
-        int8_t slot = -1;
-        while (scan_slot < _vcnt)
+        int slot = -1;
+        while (scan < _vcnt)
         {
-            uint64_t mask = cpu_rdmsr(IA32_MTRR_PHYS_MASK0 + scan_slot * 2);
-            if (!(mask & MTRR_MASK_VALID))
+            if (!(cpu_rdmsr(IA32_MTRR_PHYS_MASK0 + scan * 2) & MTRR_MASK_VALID))
             {
-                slot = (int8_t)scan_slot;
-                scan_slot++;
+                slot = scan++;
                 break;
             }
-            scan_slot++;
+            scan++;
         }
-
         if (slot < 0)
         {
             break;
         }
-
-        base_vals[prog_count] = (cur & _phys_addr_mask & ~0xFFFULL) | MTRR_TYPE_WC;
-        mask_vals[prog_count] = (~(blk_size - 1) & _phys_addr_mask & ~0xFFFULL) | MTRR_MASK_VALID;
-        slots[prog_count]     = slot;
-        prog_count++;
-
-        dbg_serial("MTRR:WC base=");
-        dbg_hex64(cur);
-        dbg_serial(" size=");
-        dbg_hex64(blk_size);
-        dbg_serial("\r\n");
-
-        cur += blk_size;
+        _mtrr_prog_base[prog_count] = (cur & _phys_addr_mask & ~0xFFFULL) | MTRR_TYPE_WC;
+        _mtrr_prog_mask[prog_count] = (~(blk - 1) & _phys_addr_mask & ~0xFFFULL) | MTRR_MASK_VALID;
+        _mtrr_prog_slots[prog_count++] = slot;
+        cur += blk;
     }
-
-    if (prog_count == 0)
-    {
-        dbg_serial("MTRR:WC no free slot\r\n");
-        return;
-    }
-
-    /* Intel SDM Vol 3A, 12.11.7.1 -- MTRR programming procedure */
-    uint64_t flags = cpu_save_cli();
-
-    /* step 1: set CR0.CD, clear CR0.NW */
-    uint64_t cr0 = cpu_read_cr0();
-    cpu_write_cr0((cr0 | CR0_CD) & ~CR0_NW);
-
-    /* step 2: flush caches */
-    cpu_wbinvd();
-
-    /* step 3: disable MTRRs */
-    uint64_t def_type = cpu_rdmsr(IA32_MTRR_DEF_TYPE);
-    cpu_wrmsr(IA32_MTRR_DEF_TYPE, def_type & ~MTRR_DEF_TYPE_ENABLE);
-
-    /* step 4: program the MTRR pair */
-    for (int i = 0; i < prog_count; i++)
-    {
-        cpu_wrmsr(IA32_MTRR_PHYS_BASE0 + (uint32_t)slots[i] * 2, base_vals[i]);
-        cpu_wrmsr(IA32_MTRR_PHYS_MASK0 + (uint32_t)slots[i] * 2, mask_vals[i]);
-    }
-
-    /* step 5: flush caches again */
-    cpu_wbinvd();
-
-    /* step 6: re-enable MTRRs */
-    cpu_wrmsr(IA32_MTRR_DEF_TYPE, def_type | MTRR_DEF_TYPE_ENABLE);
-
-    /* step 7: restore CR0 */
-    cpu_write_cr0(cr0);
-
-    cpu_restore_flags(flags);
-
-    for (int i = 0; i < prog_count; i++)
-    {
-        dbg_serial("MTRR:WC slot=");
-        dbg_hex32((uint32_t)slots[i]);
-        dbg_serial(" base_msr=");
-        dbg_hex64(base_vals[i]);
-        dbg_serial(" mask_msr=");
-        dbg_hex64(mask_vals[i]);
-        dbg_serial("\r\n");
-    }
+    _mtrr_prog_count = prog_count;
+    _mtrr_program_slots();
 }

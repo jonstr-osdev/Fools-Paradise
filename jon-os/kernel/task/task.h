@@ -146,6 +146,11 @@ typedef struct task {
     task_dma_region_t    dma_regions[TASK_MAX_DMA_REGIONS];
     uint8_t              dma_region_count;
     retired_code_node_t *retired_code;
+    uint32_t             win_sink_batch_depth;
+    struct task         *pending_free_next;
+    uint64_t             crash_rip;
+    uint8_t              crash_vec;
+    uint32_t             save_mount; /* temporary FPFS write privilege for one save */
 } task_t;
 _Static_assert(__builtin_offsetof(task_t, rsp) == 0, "task_t.rsp must be at offset 0 for context_switch");
 _Static_assert(__builtin_offsetof(task_t, fxsave_area) == 16, "task_t.fxsave_area must be at offset 16 for context_switch");

@@ -15,6 +15,7 @@
 #include "arch/gdt.h"
 #include "arch/io.h"
 #include "arch/asm.h"
+#include "arch/mtrr.h"
 #include "arch/pit.h"
 #include "arch/vectors.h"
 #include "task/task.h"
@@ -109,6 +110,9 @@ static void _ap_idle_loop(void);
 
 void smp_ap_entry(cpu_t *cpu)
 {
+    /* Mirror BSP's PAT / MTRR configuration on this AP. */
+    mtrr_sync_ap();
+
     /* set up this AP's LAPIC */
     /* enable APIC via SIVR */
     _lapic_write(0x0F0, 0x100 | APIC_SPURIOUS_VECTOR);  /* SIVR: enable + spurious vec */

@@ -69,7 +69,7 @@ typedef struct task   task_t;       /* forward decl */
 #define EDGE_RIGHT  0x02
 #define EDGE_TOP    0x04
 #define EDGE_BOTTOM 0x08
-#define EDGE_GRAB   (FONT_CELL_W < 4 ? 4 : FONT_CELL_W)
+#define EDGE_GRAB   6
 
 /* ---- per-window text cursor state (used by wprintf / win_putchar) ---- */
 

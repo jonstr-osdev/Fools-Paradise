@@ -11,14 +11,14 @@
 //     log::error("bad");    // emit [ERR] line into kernel/MOSL ring + serial
 //
 // Disk persistence (requires rw; target file must already exist):
-//     log::flush();                      // flush unread ring bytes to /logs/klog.log
+//     log::flush();                      // snapshot recent ring bytes to /logs/klog.log
 //     log::create("/logs/app.log", 8192);// pre-allocate a new log file (fails if exists)
 //
 // Live streaming in Paradise:
 //     [Run: log::tail("all");]           // streams into Paradise Output panel
 
 #define LOG_RING_CAP   32768
-#define LOG_FLUSH_CAP  4096
+#define LOG_FLUSH_CAP  65536
 #define LOG_MAX_LINES  256
 
 #define FPFS_FLAG_VALID 0x01
@@ -65,7 +65,10 @@ namespace log
     u64 _match_start[LOG_MAX_LINES];
     u64 _match_end[LOG_MAX_LINES];
     u64 _disk_cursor = 0;
-    u32 _disk_offset = 0;
+    u32 _disk_valid = 0;
+    u32 _disk_inited_lba = 0;
+    u32 _disk_mount = 0;
+    u32 _disk_size = 0;
 
     u8 _lower(u8 ch)
     {
@@ -367,7 +370,7 @@ namespace log
         }
     }
 
-    //# Flush unread log bytes into an existing pre-allocated log file (fails if ro or file missing).
+    //# Persist a chronological snapshot. Return newly captured bytes, or -1 on failure.
     i32 flush(u8 *path = "/logs/klog.log")
     {
         if (c::fpfs_is_read_only() != 0)
@@ -382,6 +385,7 @@ namespace log
             return -1;
         }
 
+        u32 mount = c::fpfs_mount_generation();
         fpfs_dirent_t ent;
         if (c::fpfs_resolve_path(path, sb->root_dir_lba, sb->root_dir_secs, (u8 *)&ent) != 0)
         {
@@ -394,38 +398,58 @@ namespace log
             return -1;
         }
 
-        i32 written = 0;
-        for (;;)
-        {
-            u32 got = c::dbg_ring_read(_flush_buf, LOG_FLUSH_CAP, &_disk_cursor);
-            if (got == 0)
-            {
-                break;
-            }
+        // Keep plain-text files chronological even after the RAM ring wraps.
+        // A linear snapshot needs no on-disk cursor or reader-side rotation.
+        u32 cap = ent.size;
+        if (cap > LOG_FLUSH_CAP) { cap = LOG_FLUSH_CAP; }
+        u64 end_pos = 0;
+        u32 got = c::dbg_ring_snapshot(_flush_buf, cap, &end_pos);
+        if (mount != c::fpfs_mount_generation()) { return -1; }
+        bool first = (mount != _disk_mount || ent.start_lba != _disk_inited_lba ||
+                      ent.size != _disk_size);
+        if (!first && end_pos == _disk_cursor) { return 0; }
+        if (got < cap && end_pos > got) { return -1; }
 
-            u32 pos = 0;
-            while (pos < got)
+        // Append only changed sectors until the oldest retained byte moves.
+        u32 begin = 0;
+        u32 limit = ent.size;
+        if (!first)
+        {
+            if (end_pos == got && _disk_cursor == _disk_valid)
             {
-                if (_disk_offset >= ent.size)
-                {
-                    _disk_offset = 0;
-                }
-                u32 avail = ent.size - _disk_offset;
-                u32 part = got - pos;
-                if (part > avail)
-                {
-                    part = avail;
-                }
-                if (c::fpfs_write_at((u8 *)&ent, _disk_offset, &_flush_buf[pos], part) != 0)
-                {
-                    return -1;
-                }
-                _disk_offset += part;
-                pos += part;
-                written += (i32)part;
+                begin = _disk_valid & 0xFFFFFE00;
+            }
+            limit = (got + 511) & 0xFFFFFE00;
+            if (limit > ent.size) { limit = ent.size; }
+        }
+        u32 stop = limit;
+        if (stop > LOG_FLUSH_CAP) { stop = LOG_FLUSH_CAP; }
+        if (stop > got) { c::memset(&_flush_buf[got], 0, stop - got); }
+        if (stop > begin && c::fpfs_write_at((u8 *)&ent, begin, &_flush_buf[begin], stop - begin) != 0)
+        {
+            return -1;
+        }
+        if (limit > stop)
+        {
+            c::memset(_flush_buf, 0, LOG_FLUSH_CAP);
+            while (stop < limit)
+            {
+                u32 part = limit - stop;
+                if (part > LOG_FLUSH_CAP) { part = LOG_FLUSH_CAP; }
+                if (mount != c::fpfs_mount_generation()) { return -1; }
+                if (c::fpfs_write_at((u8 *)&ent, stop, _flush_buf, part) != 0) { return -1; }
+                stop += part;
             }
         }
-        return written;
+        if (mount != c::fpfs_mount_generation()) { return -1; }
+        u64 added = end_pos - _disk_cursor;
+        if (first || added > got) { added = got; }
+        _disk_mount = mount;
+        _disk_size = ent.size;
+        _disk_inited_lba = ent.start_lba;
+        _disk_valid = got;
+        _disk_cursor = end_pos;
+        return (i32)added;
     }
 }
 

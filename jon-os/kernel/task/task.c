@@ -24,6 +24,7 @@
 #include "arch/idt.h"
 #include "arch/io.h"
 #include "mm/pmm.h"
+#include "drivers/keyboard.h"
 #include "dbg/debugger.h"
 #include "dbg.h"
 
@@ -100,13 +101,23 @@ static void _sleep_timer_cb(void *ctx)
 
 static void _free_pending(void)
 {
-    if (_pending_free)
+    uint64_t flags = cpu_save_cli();
+    task_t *dead = _pending_free;
+    _pending_free = (0);
+    cpu_restore_flags(flags);
+
+    while (dead)
     {
+        task_t *next = dead->pending_free_next;
+        dead->pending_free_next = (0);
         dbg_serial("TASK:FREE id=");
-        dbg_hex32(_pending_free->id);
+        dbg_hex32(dead->id);
         dbg_serial("\r\n");
-        heap_free(&kernel_task.heap, _pending_free);
-        _pending_free = (0);
+        /* Destroy dying task's heap (including its stack) ONLY after we have
+         * switched off its stack onto another task. */
+        heap_destroy(&dead->heap);
+        heap_free(&kernel_task.heap, dead);
+        dead = next;
     }
 }
 
@@ -181,6 +192,18 @@ static void _teardown_task_resources(task_t *t)
     if (!t)
     {
         return;
+    }
+
+    /* (0) clear dangling JIT abort state if this task owned it */
+    {
+        uint64_t fl = cpu_save_cli();
+        if (g_jit_abort_task == (void *)t)
+        {
+            g_jit_abort_active = 0;
+            g_jit_abort_task = (0);
+            g_jit_break = 0;
+        }
+        cpu_restore_flags(fl);
     }
 
     /* (1) replant any stranded passthrough breakpoint owned by this task */
@@ -651,7 +674,9 @@ void task_crash(void)
     /* notify parent via event so debugger / Paradise can detect it */
     if (t->parent)
     {
-        msg_post(t->parent, MSG_TASK_CRASHED, (i64)t->id, 0);
+        uint64_t crash_info = ((uint64_t)t->crash_vec << 56)
+                            | (t->crash_rip & 0x00FFFFFFFFFFFFFFULL);
+        msg_post(t->parent, MSG_TASK_CRASHED, (i64)t->id, (i64)crash_info);
     }
 
     /* reuse task_exit -- it handles cascade kill, visual teardown, heap destroy */
@@ -703,10 +728,9 @@ void task_exit(void)
     _tree_unlink(dying);
     _ring_unlink(dying);
 
-    /* destroy the task's heap (frees stack, sym, ht, code_heap, everything) */
-    heap_destroy(&dying->heap);
-
-    /* defer struct free -- context_switch writes to dying->rsp and fxsave_area */
+    /* defer BOTH heap_destroy (which owns our live stack!) and struct free
+     * until after context_switch leaves this stack. */
+    dying->pending_free_next = _pending_free;
     _pending_free = dying;
 
     next->state = TASK_RUNNING;

@@ -298,6 +298,7 @@ typedef enum {
 #define HTT_FUN           0x0040
 #define HTT_KEYWORD       0x0200
 #define HTT_CONST_VAL     0x0400
+#define HTT_MACRO         0x0800    /* introduced by #define */
 
 /* ==== IC flags ==== */
 
@@ -562,6 +563,7 @@ struct member_lst {
 
 struct hash_table {
     hash_entry_t **buckets;
+    hash_entry_t  *retired;     /* still referenced by existing JIT code */
     u64            mask;        /* bucket_count - 1 (power of 2) */
     u32            count;
     u32            next_seq;
@@ -623,6 +625,7 @@ struct compiler_ctx {
     void           *pmt_userdata;
     char           *pmt_buf;
     bool            pmt_eof;
+    bool            pmt_cancelled;
 
     /* Auto-print -- set by parser when last compiled chunk was expression */
     bool            last_was_expr;
@@ -691,7 +694,7 @@ extern void *g_jit_abort_task;
 /* Core */
 void             lang_init(void);
 hash_table_t    *lang_get_root_ht(void);
-void             compiler_entry(void *task, char *source, char *filename);
+i32              compiler_entry(void *task, char *source, char *filename);
 compiler_ctx_t  *compiler_ctx_new(char *source, u32 flags, char *filename);
 compiler_ctx_t  *compiler_ctx_new_for_task(void *target_task, char *source, u32 flags, char *filename);
 void             compiler_ctx_del(compiler_ctx_t *cc);
@@ -724,6 +727,8 @@ void            *hash_find_local(const char *name, hash_table_t *ht, u64 type_ma
 const char      *hash_reverse_lookup(void *addr, hash_table_t *ht);
 void            *_ns_find(compiler_ctx_t *cc, const char *name, u64 type_mask);
 void             hash_remove(const char *name, hash_table_t *ht);
+void             hash_undef(const char *name, hash_table_t *ht);
+void             hash_unlink_entry(hash_entry_t *target, hash_table_t *ht);
 void             hash_forget(hash_table_t *ht, u32 min_seq);
 u32              hash_import_exports(hash_table_t *ht);
 u64              hash_lookup_export_addr(const char *name);

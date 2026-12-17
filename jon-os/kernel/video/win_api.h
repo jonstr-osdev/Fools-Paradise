@@ -42,5 +42,7 @@ void      win_clear(window_t *win);
 void      win_set_text_fg(window_t *win, uint32_t fg);
 void      win_set_text_bg(window_t *win, uint32_t bg);
 void      win_sink_emit(char c);
+void      win_sink_begin(void);
+void      win_sink_end(void);
 
 #endif /* WIN_API_H */

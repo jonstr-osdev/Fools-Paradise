@@ -60,9 +60,12 @@ Run all commands from `jon-os/`:
 # Clean build of boot stages, kernel.bin, and disk.img
 .\scripts\build.ps1 rebuild
 
-# Boot QEMU (serial output to terminal, or written to logs/serial.log)
+# Recompile and repack before booting QEMU. The log variant writes logs/serial.log.
 .\scripts\build.ps1 run
 .\scripts\build.ps1 run-log
+
+# Resume the existing disk with guest saves and skip rebuilding
+.\scripts\build.ps1 run-log -UseExisting
 
 # Hardware-accelerated QEMU (Windows WHPX / Linux KVM)
 .\scripts\build.ps1 run-whpx
@@ -86,6 +89,8 @@ Run all commands from `jon-os/`:
 ```
 
 Other targets in `build.ps1`: `clean`, `build`, `all`, `run-whpx-log`, `run-kvm-log`, `vdi`, `vmdk`, `grub-iso`, `run-grub`, `run-grub-log`, `run-grub-whpx`, `run-grub-whpx-log`.
+
+Disk run commands rebuild by default. If the disk contains guest changes, the script stops before replacing it. Use -UseExisting to boot that disk or export it with .\scripts\build.ps1 fs-export <folder> and copy the files you want to keep into rootfs/. Use -Force only when you intend to replace the guest filesystem with the host copy.
 
 ### Environment Options
 

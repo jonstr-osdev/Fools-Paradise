@@ -1832,7 +1832,7 @@ static void _prs_primary_and_prefix(compiler_ctx_t *cc)
                         argc++;
                         p = p->next;
                     }
-                    if ((cc->flags & CCF_LIVE) && !(fn->flags & Ff_C_IMPORT))
+                    if (((cc->flags & CCF_LIVE) || (fn->flags & Cf_EXTERN)) && !(fn->flags & Ff_C_IMPORT))
                     {
                         ic_add(cc, IC_CALL_INDIRECT2, (i64)(u64)&fn->exe_addr,
                                fn->return_class);
@@ -1856,7 +1856,15 @@ static void _prs_primary_and_prefix(compiler_ctx_t *cc)
                 else
                 {
                     /* Not all defaults available, or address-of '&fn' -- function pointer */
-                    ic_add(cc, IC_IMM_I64, (i64)(uintptr_t)fn->exe_addr, (0));
+                    if ((fn->flags & Cf_EXTERN) && !(fn->flags & Ff_C_IMPORT))
+                    {
+                        /* Read the current entry point when this expression executes. */
+                        ic_add(cc, IC_LEA_GLOBAL, (i64)(uintptr_t)&fn->exe_addr, (0));
+                    }
+                    else
+                    {
+                        ic_add(cc, IC_IMM_I64, (i64)(uintptr_t)fn->exe_addr, (0));
+                    }
                     cc->last_expr_class = type_ptr_to(type_from_name("void"));
                 }
             }
@@ -1907,6 +1915,7 @@ static void _prs_primary_and_prefix(compiler_ctx_t *cc)
         if (he->type & HTT_DEFINE_STR)
         {
             ic_add(cc, IC_STR_CONST, (i64)(uintptr_t)he->str, (0));
+            cc->last_expr_class = type_ptr_to(type_from_name("u8"));
             return;
         }
 
@@ -1916,6 +1925,7 @@ static void _prs_primary_and_prefix(compiler_ctx_t *cc)
             /* Type as value = sizeof */
             hash_class_t *cls = (hash_class_t *)he;
             ic_add(cc, IC_IMM_I64, cls->size, (0));
+            cc->last_expr_class = type_from_name("i64");
             return;
         }
 
@@ -1989,6 +1999,7 @@ static void _prs_primary_and_prefix(compiler_ctx_t *cc)
         lex(cc);
         _prs_unary_term(cc);
         ic_add(cc, IC_LNOT, 0, (0));
+        cc->last_expr_class = type_from_name("bool");
         return;
 
     /* Address-of -- parse inner expr as rvalue, then rewrite last IC
@@ -2197,6 +2208,7 @@ static void _prs_primary_and_prefix(compiler_ctx_t *cc)
                 lex(cc);
             }
         }
+        cc->last_expr_class = type_from_name("i64");
         return;
     }
 

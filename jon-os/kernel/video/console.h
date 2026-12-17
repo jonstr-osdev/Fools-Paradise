@@ -38,6 +38,9 @@ void con_redraw_row_from(uint32_t col, const char *buf, uint32_t len);
 void con_clear_row_from(uint32_t col);
 
 /* direct live-screen row helpers for C64-style editing & multi-line blocks */
+/* Opaque source identities travel with rows through the scrollback ring. */
+void con_bind_source(uint32_t row, uint64_t source);
+uint64_t con_source_at(uint32_t row);
 uint32_t con_read_row(uint32_t row, char *out, uint32_t max_len);
 void     con_draw_row_at(uint32_t row, uint32_t col, const char *buf, uint32_t len);
 void     con_clear_row(uint32_t row);

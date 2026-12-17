@@ -156,6 +156,7 @@ _Static_assert(__builtin_offsetof(task_t, rsp) == 0, "task_t.rsp must be at offs
 _Static_assert(__builtin_offsetof(task_t, fxsave_area) == 16, "task_t.fxsave_area must be at offset 16 for context_switch");
 
 void     task_init(void);
+int      task_create_with_path(const char *name, void (*entry)(void), const char *path);
 int      task_create(const char *name, void (*entry)(void));
 int      task_yield(void);
 int      task_has_ready_other(void);

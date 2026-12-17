@@ -77,6 +77,9 @@ typedef struct {
     u32   scroll_top;
     u8    modified;
     char  filename[256];
+    u32   mount_id, file_lba, saved_size;
+    char *saved_bytes;
+    bool  bom, crlf;
     /* ---- selection (P0) ---- */
     u8    sel_active;       /* 0 = no selection, 1 = active */
     u32   sel_anchor_row;   /* anchor row (fixed endpoint) */
@@ -123,7 +126,6 @@ void doc_scroll_ensure_visible(doc_buffer_t *buf, u32 visible_rows);
 
 void paradise_entry(void);
 
-/* queue a file path to load when Paradise starts */
-void paradise_set_path(const char *path);
+
 
 #endif /* PARADISE_H */

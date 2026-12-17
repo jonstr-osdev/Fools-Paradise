@@ -264,8 +264,7 @@ static void _extract_word_at_cursor(doc_buffer_t *buf, char *out, u32 cap);
 static void _prepare_document_replace(paradise_state_t *s);
 static void _para_reset_child_session(paradise_state_t *s, bool clear_bps);
 
-/* ---- pending file path (set before task spawn) ---- */
-static char _pending_path[256];
+
 
 /* ---- global clipboard (T-006) ---- */
 #define CLIPBOARD_MAX_SIZE  262144
@@ -305,19 +304,6 @@ static color_t _fg_to_rgb(u8 fg)
 /* ==================================================================== */
 /*  Public API                                                          */
 /* ==================================================================== */
-
-void paradise_set_path(const char *path)
-{
-    if (path && path[0])
-    {
-        strncpy(_pending_path, path, sizeof(_pending_path) - 1);
-        _pending_path[sizeof(_pending_path) - 1] = '\0';
-    }
-    else
-    {
-        _pending_path[0] = '\0';
-    }
-}
 
 /* ==================================================================== */
 /*  doc_buffer_t -- growable line-based document model (W-014)           */
@@ -440,6 +426,7 @@ void doc_buffer_destroy(doc_buffer_t *buf)
             free(buf->undo.entries[i].text_heap);
         }
     }
+    free(buf->saved_bytes);
     free(buf->lines);
     free(buf);
 }
@@ -1449,6 +1436,10 @@ static void _doc_clear_undo(doc_buffer_t *buf)
 
 static void _doc_reset_empty(doc_buffer_t *buf)
 {
+    free(buf->saved_bytes);
+    buf->saved_bytes = (0);
+    buf->mount_id = buf->file_lba = buf->saved_size = 0;
+    buf->bom = buf->crlf = false;
     for (u32 i = 0; i < buf->line_count; i++)
     {
         ed_line_destroy(buf->lines[i]);
@@ -1476,12 +1467,57 @@ static void _doc_take_contents(doc_buffer_t *dst, doc_buffer_t *src)
     free(src);
 }
 
+static bool _text_bytes(const char *data, u32 size)
+{
+    for (u32 i = 0; i < size; i++)
+    {
+        u8 c = (u8)data[i];
+        if (c < 32 && c != '\n' && c != '\t' &&
+            !(c == '\r' && i + 1 < size && data[i + 1] == '\n')) { return false; }
+    }
+    return true;
+}
+
+/* Store absolute paths so later directory changes cannot redirect Save. */
+static bool _doc_path(char out[256], const char *path)
+{
+    size_t n = 1;
+    out[0] = '/';
+    const char *parts[2] = { path[0] == '/' ? "" : task_current()->cwd_path, path };
+    for (int j = 0; j < 2; j++)
+    {
+        const char *p = parts[j];
+        while (*p)
+        {
+            while (*p == '/') { p++; }
+            const char *start = p;
+            while (*p && *p != '/') { p++; }
+            size_t len = p - start;
+            if (!len || (len == 1 && start[0] == '.')) { continue; }
+            if (len == 2 && start[0] == '.' && start[1] == '.')
+            {
+                while (n > 1 && out[n - 1] != '/') { n--; }
+                if (n > 1) { n--; }
+                continue;
+            }
+            if (n > 1) { out[n++] = '/'; }
+            if (n + len >= 256) { return false; }
+            memcpy(out + n, start, len);
+            n += len;
+        }
+    }
+    out[n] = 0;
+    return n > 1;
+}
+
 /* Fill a private document first. A failed read must never replace a tab. */
 static bool doc_load_fpfs(doc_buffer_t *dst, const char *filename)
 {
     task_t *me = task_current();
     fpfs_dirent_t ent;
-    if (!dst || !filename || fpfs_resolve_path(filename, me->cwd_lba, me->cwd_secs, &ent) < 0
+    u32 generation = fpfs_mount_generation();
+    char path[256];
+    if (!dst || !filename || !_doc_path(path, filename) || fpfs_resolve_path(path, me->cwd_lba, me->cwd_secs, &ent) < 0
         || (ent.flags & FPFS_FLAG_DIR) || ent.size > 0x7FFFFFFFu)
     {
         return false;
@@ -1493,8 +1529,9 @@ static bool doc_load_fpfs(doc_buffer_t *dst, const char *filename)
         return false;
     }
     int rb = size ? fpfs_read(&ent, tmp, size) : 0;
-    if (rb != (int)size)
+    if (rb != (int)size || generation != fpfs_mount_generation() || !_text_bytes(tmp, size))
     {
+        dbg_printf("PARADISE: refused binary or unreadable file %s\r\n", path);
         free(tmp);
         return false;
     }
@@ -1511,6 +1548,7 @@ static bool doc_load_fpfs(doc_buffer_t *dst, const char *filename)
     char *p = tmp;
     if (rb >= 3 && (u8)p[0] == 0xEF && (u8)p[1] == 0xBB && (u8)p[2] == 0xBF)
     {
+        buf->bom = true;
         p += 3;
     }
 
@@ -1561,18 +1599,17 @@ static bool doc_load_fpfs(doc_buffer_t *dst, const char *filename)
         {
             break;
         }
+        if (nl > p && nl[-1] == '\r') { buf->crlf = true; }
         p = nl + 1;
-        if (*p == '\0')
-        {
-            break;
-        }
     }
 
-    strncpy(buf->filename, filename, sizeof(buf->filename) - 1);
-    buf->filename[sizeof(buf->filename) - 1] = 0;
+    strcpy(buf->filename, path);
+    buf->saved_bytes = tmp;
+    buf->saved_size = size;
+    buf->file_lba = ent.start_lba;
+    buf->mount_id = generation;
     buf->modified = 0;
     _doc_refresh_assets_buf(buf, false);
-    free(tmp);
     _doc_take_contents(dst, buf);
     return true;
 }
@@ -1583,35 +1620,66 @@ static int doc_save_fpfs(doc_buffer_t *buf, const char *filename)
     dbg_printf("PARADISE:SAVE: filename='%s' lines=%u\r\n",
               filename ? filename : "(null)", buf->line_count);
 
-    /* calculate total size */
-    u32 total = 0;
-    for (u32 i = 0; i < buf->line_count; i++)
+    char path[256];
+    if (!_doc_path(path, filename)) { return -1; }
+    bool same = buf->filename[0] && !strcmp(path, buf->filename);
+    if (same && buf->mount_id != generation) { return -2; }
+
+    /* Compare bytes even when an in-place writer kept size and LBA unchanged.
+     * Reject binary overwrite targets in Save As as well as on open. */
+    fpfs_dirent_t ent;
+    int found = fpfs_resolve_path(path, 0, 0, &ent);
+    if (found == 0)
     {
-        total += buf->lines[i]->len;
-        if (i + 1 < buf->line_count)
+        if ((ent.flags & FPFS_FLAG_DIR) || ent.size > 0x7fffffffu) { return -1; }
+        if (same && (ent.start_lba != buf->file_lba || ent.size != buf->saved_size))
         {
-            total++;
+            return -2;
+        }
+        char *check = malloc((size_t)ent.size + 1);
+        if (!check) { return -1; }
+        bool valid = (!ent.size || fpfs_read(&ent, check, ent.size) == (int)ent.size)
+                  && _text_bytes(check, ent.size);
+        bool changed = same && valid && ent.size && memcmp(check, buf->saved_bytes, ent.size);
+        free(check);
+        if (!valid || changed || generation != fpfs_mount_generation()) { return -2; }
+        if (same && !buf->modified)
+        {
+            dbg_serial("PARADISE:SAVE: unchanged\r\n");
+            return 0;
         }
     }
+    else if (same) { return -2; }
 
-    char *flat = (char *)malloc(total + 1);
-    if (!flat)
-    {
-        return -1;
-    }
-
+    bool exact = !buf->modified && buf->saved_bytes;
+    size_t total = buf->bom ? 3 : 0;
+    for (u32 i = 0; i < buf->line_count; i++) { total += buf->lines[i]->len + 2; }
+    if (exact) { total = buf->saved_size; }
+    if (total > 0x7fffffffu) { return -1; }
+    char *flat = malloc(total + 1);
+    if (!flat) { return -1; }
     u32 pos = 0;
-    for (u32 i = 0; i < buf->line_count; i++)
+    if (exact)
     {
-        memcpy(flat + pos, buf->lines[i]->text, buf->lines[i]->len);
-        pos += buf->lines[i]->len;
-        if (i + 1 < buf->line_count)
+        pos = buf->saved_size;
+        memcpy(flat, buf->saved_bytes, pos);
+    }
+    else
+    {
+        if (buf->bom) { memcpy(flat, "\xEF\xBB\xBF", 3); pos = 3; }
+        for (u32 i = 0; i < buf->line_count; i++)
         {
-            flat[pos++] = '\n';
+            memcpy(flat + pos, buf->lines[i]->text, buf->lines[i]->len);
+            pos += buf->lines[i]->len;
+            if (i + 1 < buf->line_count)
+            {
+                if (buf->crlf) { flat[pos++] = '\r'; }
+                flat[pos++] = '\n';
+            }
         }
     }
-    flat[pos] = '\0';
-
+    flat[pos] = 0;
+    filename = path;
     task_t *me = task_current();
 
     /* resolve parent directory so paths like "lib/std.mosl" write into
@@ -1636,13 +1704,20 @@ static int doc_save_fpfs(doc_buffer_t *buf, const char *filename)
     dbg_printf("PARADISE:SAVE: dir_lba=%u dir_secs=%u basename='%s' size=%u\r\n",
               dir_lba, dir_secs, basename, pos);
     int rc = fpfs_save(dir_lba, dir_secs, basename, flat, pos, generation);
-    free(flat);
+    if (!rc && (generation != fpfs_mount_generation() || fpfs_find(dir_lba, dir_secs, basename, &ent))) { rc = -1; }
 
     dbg_printf("PARADISE:SAVE: fpfs_write rc=%d read_only=%d\r\n", rc, fpfs_is_read_only());
     if (rc == 0)
     {
+        free(buf->saved_bytes);
+        buf->saved_bytes = flat;
+        buf->saved_size = pos;
+        buf->file_lba = ent.start_lba;
+        buf->mount_id = generation;
+        strcpy(buf->filename, path);
         buf->modified = 0;
     }
+    else { free(flat); }
     return rc;
 }
 
@@ -3925,57 +4000,6 @@ static int _browser_path_exists(const char *path)
     return fpfs_resolve_path(path, me->cwd_lba, me->cwd_secs, &existing) == 0;
 }
 
-static int _copy_fpfs_file(const char *source_path, const char *destination_path)
-{
-    task_t *me = task_current();
-    fpfs_dirent_t source;
-    fpfs_dirent_t parent;
-    const char *basename;
-    uint8_t *contents;
-    uint32_t dir_secs;
-    int read_bytes;
-    int rc;
-
-    uint32_t generation = fpfs_mount_generation();
-    if (fpfs_resolve_path(source_path, me->cwd_lba, me->cwd_secs, &source) < 0
-        || !(source.flags & FPFS_FLAG_VALID)
-        || (source.flags & (FPFS_FLAG_DIR | FPFS_FLAG_DELETED)))
-    {
-        return -1;
-    }
-
-    contents = (uint8_t *)malloc(source.size ? source.size : 1);
-    if (!contents)
-    {
-        return -1;
-    }
-    if (source.size > 0)
-    {
-        read_bytes = fpfs_read(&source, contents, source.size);
-        if (read_bytes < 0 || (uint32_t)read_bytes != source.size)
-        {
-            free(contents);
-            return -1;
-        }
-    }
-
-    if (fpfs_resolve_parent(destination_path, me->cwd_lba, me->cwd_secs,
-                            &parent, &basename) < 0)
-    {
-        free(contents);
-        return -1;
-    }
-    dir_secs = parent.size / FPFS_SECTOR_SIZE;
-    if (dir_secs == 0)
-    {
-        dir_secs = FPFS_ROOT_DIR_SECS;
-    }
-
-    rc = fpfs_save(parent.start_lba, dir_secs, basename, contents, source.size, generation);
-    free(contents);
-    return rc;
-}
-
 static int _confirm_document_replace(doc_buffer_t *buf)
 {
     return !buf || !buf->modified
@@ -4057,10 +4081,11 @@ static void _open_dialog(paradise_state_t *s)
     _open_file_dialog(s, false);
 }
 
-static void _save_failed(paradise_state_t *s)
+static void _save_failed(paradise_state_t *s, int rc)
 {
     snprintf(s->status_msg, sizeof(s->status_msg), "Save failed. Document remains open.");
-    win_alert("Save Failed", "Check the path, free space and drive. Your edits are still open.");
+    win_alert("Save Failed", rc == -2 ? "File or disk changed. Use Save As with a new name."
+              : "Check the path, free space and drive. Your edits are still open.");
 }
 
 static void _save_as_dialog(paradise_state_t *s)
@@ -4106,14 +4131,13 @@ static void _save_as_dialog(paradise_state_t *s)
         return;
     }
 
-    if (doc_save_fpfs(buf, result.path) < 0)
+    int rc = doc_save_fpfs(buf, result.path);
+    if (rc < 0)
     {
-        _save_failed(s);
+        _save_failed(s, rc);
     }
     else
     {
-        strncpy(buf->filename, result.path, sizeof(buf->filename) - 1);
-        buf->filename[sizeof(buf->filename) - 1] = '\0';
         snprintf(s->status_msg, sizeof(s->status_msg), "Saved %s", buf->filename);
     }
     _update_title(s, buf);
@@ -4208,16 +4232,13 @@ static void _menu_action_new_from_template(void *ctx)
         doc_buffer_destroy(template_buf);
         return;
     }
-    if (_copy_fpfs_file(source.path, destination.path) != 0)
+    if (doc_save_fpfs(template_buf, destination.path) != 0)
     {
         doc_buffer_destroy(template_buf);
         win_alert("Create Failed", "Could not save the new document.");
         return;
     }
 
-    strncpy(template_buf->filename, destination.path,
-            sizeof(template_buf->filename) - 1);
-    template_buf->filename[sizeof(template_buf->filename) - 1] = '\0';
     _prepare_document_replace(s);
     _doc_take_contents(buf, template_buf);
     _doc_refresh_assets_buf(buf, false);
@@ -4261,9 +4282,10 @@ static void _menu_action_save(void *ctx)
               (void *)buf, (buf && buf->filename[0]) ? buf->filename : "(empty)");
     if (buf && buf->filename[0])
     {
-        if (doc_save_fpfs(buf, buf->filename) < 0)
+        int rc = doc_save_fpfs(buf, buf->filename);
+        if (rc < 0)
         {
-            _save_failed(s);
+            _save_failed(s, rc);
         }
         else
         {
@@ -4979,6 +5001,11 @@ static void _dbg_action_start_continue(paradise_state_t *s)
         return;
     }
     debug_session_t *ds = s->debug_session;
+    if (_tab_child_alive(s) && s->debug_buf && s->active_buf != s->debug_buf)
+    {
+        snprintf(s->status_msg, sizeof(s->status_msg), "Switch to the running tab or press F6 to stop it.");
+        return;
+    }
     if (ds && ds->stop_reason != DBG_STOP_NONE && ds->stop_reason != DBG_STOP_EXIT)
     {
         s->debug_stopped_line = 0;
@@ -12099,13 +12126,10 @@ static void _child_entry(void)
     /* program finished (or failed to compile): hand keyboard focus back to
        the editor.  Without this the F5-child window keeps focus, so typing,
        F4 re-run and Ctrl+S silently go to a dead window until you click. */
-    if (self->parent && wm_get_focused() == self->window)
+    if (self->parent && wm_get_focused() == self->window && self->parent->window
+        && !(self->parent->window->flags & WF_MINIMIZED))
     {
-        if (self->parent->window)
-        {
-            win_focus(self->parent->window);
-        }
-        event_set_focused(self->parent);
+        win_focus(self->parent->window);
         task_wake(self->parent);
     }
     /* stay alive (ADR-B01b) -- idle loop until WM destroys our window */
@@ -12368,6 +12392,19 @@ static void _editor_flush_render(paradise_state_t *state,
     }
 }
 
+static bool _confirm_exit(paradise_state_t *s, canvas_t *cvs)
+{
+    for (u8 i = 0; i < s->tab_count; ++i)
+    {
+        if (s->tabs[i].buf && s->tabs[i].buf->modified)
+        {
+            _editor_flush_render(s, s->active_buf, cvs);
+            return win_confirm("Unsaved Changes", "Discard unsaved changes in all tabs?");
+        }
+    }
+    return true;
+}
+
 void paradise_entry(void)
 {
     dbg_serial("PARADISE:ALIVE\r\n");
@@ -12413,6 +12450,7 @@ void paradise_entry(void)
 
     /* maximize: fill screen below topbar */
     state->editor_window = win;
+    win->flags |= WF_CONFIRM_CLOSE;
     win_maximize(win);
     cvs = win->canvas;
 
@@ -12428,13 +12466,13 @@ void paradise_entry(void)
     }
 
     /* load pending file if any */
-    if (_pending_path[0] != '\0')
+    if (self->cmdline[0] != '\0')
     {
-        if (!doc_load_fpfs(buf, _pending_path))
+        if (!doc_load_fpfs(buf, self->cmdline))
         {
-            snprintf(state->status_msg, sizeof(state->status_msg), "Open failed: %s", _pending_path);
+            snprintf(state->status_msg, sizeof(state->status_msg), "Cannot open as text: %s", self->cmdline);
         }
-        _pending_path[0] = 0;
+        self->cmdline[0] = 0;
     }
 
     /* create debug session eagerly so breakpoints can be set before F5 */
@@ -12604,23 +12642,7 @@ void paradise_entry(void)
                     state->output_panel_open = false;
                     goto after_key;
                 }
-                bool any_mod = false;
-                for (u8 ti = 0; ti < state->tab_count; ti++)
-                {
-                    if (state->tabs[ti].buf && state->tabs[ti].buf->modified)
-                    {
-                        any_mod = true;
-                        break;
-                    }
-                }
-                if (any_mod)
-                {
-                    _editor_flush_render(state, buf, cvs);
-                    if (!win_confirm("Unsaved Changes", "Discard unsaved changes?"))
-                    {
-                        goto after_key;
-                    }
-                }
+                if (!_confirm_exit(state, cvs)) { goto after_key; }
                 break;
             }
 
@@ -13497,7 +13519,12 @@ after_key:
                 state->scroll_ensure_dirty = true;
                 state->render_dirty = true;
             }
-            else if (ev.msg.code == MSG_WM_WINDOW_DESTROYED)
+            else if (ev.msg.code == MSG_WM_CLOSE_REQUEST && ev.msg.arg1 == win->id)
+            {
+                if (_confirm_exit(state, cvs)) { break; }
+                state->render_dirty = true;
+            }
+            else if (ev.msg.code == MSG_WM_WINDOW_DESTROYED && ev.msg.arg1 == win->id)
             {
                 win_already_destroyed = 1;
                 break;

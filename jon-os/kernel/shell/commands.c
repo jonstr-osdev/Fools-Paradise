@@ -268,13 +268,9 @@ static void cmd_paradise(const char *args)
         {
             args++;
         }
-        if (*args)
-        {
-            paradise_set_path(args);
-        }
     }
 
-    int id = task_create("Paradise", paradise_entry);
+    int id = task_create_with_path("Paradise", paradise_entry, args);
     if (id < 0)
     {
         con_puts_color("Failed to create Paradise\n", THEME_ERROR);

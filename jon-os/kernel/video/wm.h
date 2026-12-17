@@ -35,6 +35,7 @@ typedef struct task   task_t;       /* forward decl */
 #define WF_CLOSE_REQUESTED  0x1000
 #define WF_CONTENT_SCALABLE 0x2000
 #define WF_MODAL            0x4000
+#define WF_CONFIRM_CLOSE    0x8000
 
 #define WF_MODE_MASK        (WF_MINIMIZED | WF_MAXIMIZED | WF_FULLSCREEN)
 
@@ -62,6 +63,7 @@ typedef struct task   task_t;       /* forward decl */
 #define MSG_WM_WINDOW_DESTROYED    101
 #define MSG_WM_WINDOW_RESIZED      102
 #define MSG_WM_WINDOW_ACK          103
+#define MSG_WM_CLOSE_REQUEST       104
 
 /* ---- resize edge bitmask ---- */
 
@@ -98,6 +100,9 @@ typedef struct window {
     uint8_t        modal_done;     /* 1 when modal has been dismissed */
     win_text_state_t text;         /* wprintf text cursor state */
     struct window *next;           /* linked list in wm_state_t */
+    uint64_t       focus_rank;
+    uint64_t       cycle_rank;
+    uint16_t       pre_minimize_mode;
 } window_t;
 
 /* ---- drag / resize state ---- */

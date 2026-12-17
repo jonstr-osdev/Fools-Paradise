@@ -411,11 +411,6 @@ function Write-Step($msg) { Write-Host "  :: $msg" -ForegroundColor Cyan }
 function Write-Ok($msg)   { Write-Host "  OK $msg" -ForegroundColor Green }
 function Write-Err($msg)  { Write-Host "  !! $msg" -ForegroundColor Red; exit 1 }
 
-function Stop-Qemu {
-    Get-Process -Name "qemu-system-x86_64" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Milliseconds 300
-}
-
 function Ensure-LogDir {
     if (-not (Test-Path $LOGDIR)) { New-Item -ItemType Directory -Path $LOGDIR | Out-Null }
 }
@@ -1051,7 +1046,7 @@ function Do-Clean {
 
     Write-Host "`n[CLEAN]" -ForegroundColor Yellow
 
-    Stop-Qemu
+    Assert-QemuStopped
 
     if (-not $SkipBackup) { Backup-DiskImage }
 
@@ -1551,7 +1546,7 @@ function Do-Debug {
     $diskPath = Join-Path $BUILDDIR "disk.img"
     if (-not (Test-Path $diskPath)) { Write-Err "No disk image - run 'build' first" }
 
-    Stop-Qemu
+    Assert-QemuStopped
     Ensure-LogDir
 
     $logPath = Join-Path $LOGDIR "serial.log"
@@ -1596,7 +1591,7 @@ function Do-UpdateDisk {
 
     Write-Host "`n[UPDATE-DISK]" -ForegroundColor Yellow
 
-    Stop-Qemu
+    Assert-QemuStopped
 
     if (-not $AllowFilesystemChanges) {
         Assert-FpfsMatchesRootfs -Force:$Force -AllowTags
@@ -1836,6 +1831,7 @@ function Do-Test {
     $logPath  = Join-Path $LOGDIR "serial.log"
     $timeout  = 120
     $testExitCode = 1
+    $proc = $null
     $originalInit = [System.IO.File]::ReadAllText($initPath)
     $testInit = $originalInit.TrimEnd() + "`n`nload(`"tests/full_test.mosl`");`n"
     $tempBase = [System.IO.Path]::GetTempPath()
@@ -1869,7 +1865,7 @@ function Do-Test {
         Do-Clean -SkipBackup
         Do-Build -AllowFilesystemChanges
 
-        Stop-Qemu
+        Assert-QemuStopped
         Ensure-LogDir
         Remove-Item $logPath -ErrorAction SilentlyContinue
 
@@ -1904,12 +1900,12 @@ function Do-Test {
         if ($proc.WaitForExit($timeout * 1000)) {
             $exitCode = $proc.ExitCode
 
-            if ($exitCode -eq 1) {
+            $summary = if (Test-Path $logPath) {
+                Select-String -Path $logPath -Pattern '===TEST:SUMMARY:([1-9][0-9]*):\1:0===' | Select-Object -Last 1
+            }
+            if ($exitCode -eq 1 -and $summary) {
                 Write-Host "`n  TESTS PASSED" -ForegroundColor Green
-                if (Test-Path $logPath) {
-                    $summary = Select-String -Path $logPath -Pattern "===TEST:SUMMARY:" | Select-Object -Last 1
-                    if ($summary) { Write-Host "  $($summary.Line)" -ForegroundColor DarkGray }
-                }
+                Write-Host "  $($summary.Line)" -ForegroundColor DarkGray
                 $testExitCode = 0
             } else {
                 Write-Host "`n  TESTS FAILED (QEMU exit code $exitCode)" -ForegroundColor Red
@@ -1931,7 +1927,10 @@ function Do-Test {
         try {
             [System.IO.File]::WriteAllText($initPath, $originalInit)
         } finally {
-            Stop-Qemu
+            if ($proc -and !$proc.HasExited) {
+                $proc.Kill()
+                $proc.WaitForExit()
+            }
             if ($hadOriginalDisk) {
                 if (-not (Test-Path $BUILDDIR)) { New-Item -ItemType Directory -Path $BUILDDIR | Out-Null }
                 [System.IO.File]::Copy($preserveDiskPath, $diskPath, $true)
@@ -2123,7 +2122,7 @@ function Do-RunGrub {
     $iso = Join-Path $BUILDDIR "jon-os.iso"
     if (-not (Test-Path $iso)) { Write-Err "No ISO -- run 'grub-iso' first" }
 
-    Stop-Qemu
+    Assert-QemuStopped
 
     $diskImg = Join-Path $BUILDDIR "disk.img"
     $qemuArgs = @(
@@ -2166,7 +2165,7 @@ function Do-RunGrubWhpx {
     $iso = Join-Path $BUILDDIR "jon-os.iso"
     if (-not (Test-Path $iso)) { Write-Err "No ISO -- run 'grub-iso' first" }
 
-    Stop-Qemu
+    Assert-QemuStopped
 
     $diskImg = Join-Path $BUILDDIR "disk.img"
     $qemuArgs = @(

@@ -365,6 +365,12 @@ void task_init(void)
 
 int task_create(const char *name, void (*entry)(void))
 {
+    return task_create_with_path(name, entry, (0));
+}
+
+int task_create_with_path(const char *name, void (*entry)(void), const char *path)
+{
+    if (path && strlen(path) >= TASK_CMDLINE_MAX) { return -1; }
     _free_pending();
 
     /* allocate task_t from kernel heap */
@@ -439,7 +445,8 @@ int task_create(const char *name, void (*entry)(void))
     t->console_detached = current->console_detached;
     t->proc_data = (0);
     t->argc = 0;
-    t->cmdline[0] = '\0';
+    /* Install the entire path, including spaces, before the task can run. */
+    strcpy(t->cmdline, path ? path : "");
     event_queue_init(&t->events);
 
     /* inherit parent's CWD */

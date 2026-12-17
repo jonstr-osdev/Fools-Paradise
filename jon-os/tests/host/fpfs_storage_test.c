@@ -268,9 +268,17 @@ int main(void)
     uint32_t abs_root_lba = TEST_PARTITION_LBA + root_lba;
     CHECK(fpfs_create(root_lba, root_secs, "kernel.bin", 0, 0) != 0);
 
+    fpfs_dirent_t boot;
+    CHECK(fpfs_find(root_lba, root_secs, "kernel.bin", &boot) == 0);
+    CHECK(fpfs_write(root_lba, root_secs, "kernel.bin", "bad", 3) != 0);
+    CHECK(fpfs_write_at(&boot, 0, "bad", 3) != 0);
+    CHECK(fpfs_rename(root_lba, root_secs, "kernel.bin", "new") != 0);
+    CHECK(fpfs_delete(root_lba, root_secs, "kernel.bin") != 0);
+    CHECK(fpfs_move(root_lba, root_secs, root_lba, root_secs, "kernel.bin") != 0);
     running = &editor;
     uint32_t gen = fpfs_mount_generation();
     CHECK(fpfs_set_read_only(1) == 0);
+    CHECK(fpfs_save(root_lba, root_secs, "kernel.bin", "bad", 3, gen) != 0);
     CHECK(fpfs_save(root_lba, root_secs, "edited", "abc", 3, gen) == 0);
     CHECK(fpfs_is_read_only() && storage_is_read_only() && !fpfs_save_active());
     CHECK(fpfs_save(root_lba, root_secs, "edited", "bad", 3, gen - 1) != 0);
@@ -295,7 +303,7 @@ int main(void)
     uint32_t writes_before = write_calls;
     fail_read_lba = abs_root_lba;
     fail_read_count = 1;
-    CHECK(fpfs_create(root_lba, root_secs, "kernel.bin", 0, 0) != 0);
+    CHECK(fpfs_create(root_lba, root_secs, "probe", 0, 0) != 0);
     CHECK(write_calls == writes_before);
     CHECK(fpfs_find(root_lba, root_secs, "missing", &(fpfs_dirent_t){0}) == 1);
 

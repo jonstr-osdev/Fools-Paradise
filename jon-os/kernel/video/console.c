@@ -59,9 +59,23 @@ static sb_cell_t shown_cells[SB_MAX_COLS * CON_MAX_VISIBLE_ROWS];
 
 /* scrollback ring */
 static sb_cell_t sb_buf[SB_MAX_ROWS][SB_MAX_COLS];
+static uint64_t live_source[CON_MAX_VISIBLE_ROWS];
+static uint64_t sb_source[SB_MAX_ROWS];
 static uint32_t  sb_write  = 0;             /* next write slot in ring  */
 static uint32_t  sb_count  = 0;             /* total rows stored        */
 static uint32_t  sb_offset = 0;             /* 0 = live, >0 = scrolled back */
+
+void con_bind_source(uint32_t row, uint64_t source)
+{
+    if (row < con_rows) { live_source[(live_top + row) % con_rows] = source; }
+}
+
+uint64_t con_source_at(uint32_t row)
+{
+    if (row >= con_rows) { return 0; }
+    if (row < sb_offset) { return sb_source[(sb_write + SB_MAX_ROWS - sb_offset + row) % SB_MAX_ROWS]; }
+    return live_source[(live_top + row - sb_offset) % con_rows];
+}
 
 static inline sb_cell_t *live_row(uint32_t row)
 {
@@ -231,6 +245,7 @@ static void fb_glyph(uint32_t cx, uint32_t cy, uint8_t ch, uint32_t fg, uint32_t
 {
     if (cy < con_rows && cx < SB_MAX_COLS)
     {
+        con_bind_source(cy, 0);
         sb_cell_t *cell = &live_row(cy)[cx];
         cell->ch = ch;
         cell->fg = fg;
@@ -279,14 +294,19 @@ void con_render(void)
     uint32_t x2 = 0;
     uint32_t y2 = 0;
 
+    uint32_t selected = (uint32_t)(con_source_at(con_cy) >> 32);
     for (uint32_t r = 0; r < con_rows; r++)
     {
         const sb_cell_t *src = view_row(r);
+        bool marked = selected && (uint32_t)(con_source_at(r) >> 32) == selected;
         sb_cell_t *dst = &shown_cells[r * SB_MAX_COLS];
 
         for (uint32_t c = 0; c < cols; c++)
         {
-            if (_cell_same(&src[c], &dst[c]))
+            /* Highlight source extent without inserting characters into text. */
+            sb_cell_t cell = src[c];
+            if (!c && marked) { cell.bg = 0x006040; }
+            if (_cell_same(&cell, &dst[c]))
             {
                 continue;
             }
@@ -297,8 +317,8 @@ void con_render(void)
 
             font_blit_glyph_scaled((uint32_t *)g_fb, g_width, g_height,
                                    g_pitch / sizeof(uint32_t), px, py,
-                                   glyph, src[c].fg, src[c].bg);
-            dst[c] = src[c];
+                                   glyph, cell.fg, cell.bg);
+            dst[c] = cell;
 
             if (px < x1)
             {
@@ -333,6 +353,7 @@ static void sb_save_top_row(void)
     uint32_t cols = (con_cols < SB_MAX_COLS) ? con_cols : SB_MAX_COLS;
 
     /* copy live row 0 into the scrollback ring */
+    sb_source[sb_write] = live_source[live_top];
     memcpy(sb_buf[sb_write], live_row(0), cols * sizeof(sb_cell_t));
 
     sb_write = (sb_write + 1) % SB_MAX_ROWS;
@@ -351,6 +372,7 @@ static void con_scroll(void)
 
     /* the old top row becomes the new blank bottom row */
     uint32_t cols = (con_cols < SB_MAX_COLS) ? con_cols : SB_MAX_COLS;
+    live_source[live_top] = 0;
     live_top = (live_top + 1) % con_rows;
     for (uint32_t c = 0; c < cols; c++)
     {
@@ -409,6 +431,7 @@ void con_clear(void)
 {
     uint32_t total = (uint32_t)g_pitch * g_height;
     memset(g_fb, 0, total);
+    memset(live_source, 0, sizeof(live_source));
     memset(live_cells, 0, sizeof(live_cells));
     memset(shown_cells, 0, sizeof(shown_cells));
     live_top = 0;
@@ -582,6 +605,7 @@ void con_hide_cursor(void)
 
 void con_set_cursor(uint32_t cx, uint32_t cy)
 {
+    if (cy != con_cy && (con_source_at(cy) || con_source_at(con_cy))) { _con_touch(); }
     caret_hidden = false;
     con_cx = cx;
     con_cy = cy;

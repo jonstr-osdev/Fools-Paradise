@@ -24,6 +24,8 @@
 #include "dbg.h"
 
 static wm_state_t _wm;
+static uint64_t focus_clock;
+static bool cycling;
 static heap_t    *_wm_heap;
 
 #define BTN_SIZE        FONT_CELL_H
@@ -850,7 +852,7 @@ static window_t *_wm_find_top_visible(window_t *exclude, uint32_t owner_filter,
 
     for (window_t *w = _wm.window_list; w; w = w->next)
     {
-        if (w == exclude || !(w->flags & WF_VISIBLE) || w->z_order <= best_z)
+        if (w == exclude || !(w->flags & WF_VISIBLE) || _window_is_minimized(w) || w->z_order <= best_z)
         {
             continue;
         }
@@ -1117,10 +1119,11 @@ void wm_resize(window_t *win, uint16_t w, uint16_t h)
 
 void wm_focus(window_t *win)
 {
-    if (!win)
+    if (!win || !(win->flags & WF_VISIBLE) || (win->flags & WF_CLOSE_REQUESTED))
     {
         return;
     }
+    if (_window_is_minimized(win)) { wm_restore(win); }
     /* unfocus previous, re-render its decorations */
     window_t *old = _wm.focus;
     if (old && old != win)
@@ -1131,6 +1134,8 @@ void wm_focus(window_t *win)
 
     win->flags |= WF_FOCUSED;
     _wm.focus = win;
+    win->focus_rank = ++focus_clock;
+    cycling = false;
 
     _raise_window_in_band(win);
     dbg_printf("WM:FOCUS id=%u previous=%u band=%d z=%d\r\n",
@@ -1201,7 +1206,11 @@ void wm_restore(window_t *win)
         return;
     }
 
+    uint16_t prior = _window_is_minimized(win) ? win->pre_minimize_mode : 0;
+    win->pre_minimize_mode = 0;
     win->flags &= ~WF_MODE_MASK;
+    if (prior == WF_MAXIMIZED) { wm_maximize_toggle(win); return; }
+    if (prior == WF_FULLSCREEN) { wm_fullscreen(win); return; }
     _set_live_geometry(win, win->normal_x, win->normal_y, win->normal_w, win->normal_h);
 }
 
@@ -1239,9 +1248,17 @@ void wm_minimize(window_t *win)
         live_y = (_wm.screen_h > TITLE_BAR_H) ? (_wm.screen_h - TITLE_BAR_H) : 0;
     }
 
+    win->pre_minimize_mode = win->flags & WF_MODE_MASK;
     win->flags &= ~WF_MODE_MASK;
     win->flags |= WF_MINIMIZED;
     _set_live_geometry(win, live_x, live_y, bar_w, TITLE_BAR_H);
+    if (win == _wm.focus)
+    {
+        win->flags &= ~WF_FOCUSED;
+        wm_render_decorations(win);
+        _wm.focus = (0);
+        _wm_transfer_focus_on_close(win);
+    }
 }
 
 void wm_fullscreen(window_t *win)
@@ -1366,50 +1383,40 @@ void wm_focus_next(void)
     window_t *cur = _wm.focus;
     window_t *next = (0);
 
-    if (cur)
+    /* Freeze the MRU order during a cycle, otherwise bringing the next
+     * window forward would make Alt+Tab bounce between just two windows. */
+    if (!cycling)
     {
-        /* scan after current window; reaching end of list wraps to Fool */
-        for (window_t *w = cur->next; w; w = w->next)
-        {
-            if (_wm_is_focus_candidate(w, skip_dbg_stopped))
-            {
-                next = w;
-                break;
-            }
-        }
-
-        if (!next)
-        {
-            cur->flags &= ~WF_FOCUSED;
-            wm_render_decorations(cur);
-            _wm.focus = (0);
-            keyboard_flush_state();
-            task_t *fool = task_find(1);
-            if (fool)
-            {
-                event_set_focused(fool);
-                task_wake(fool);
-            }
-            compositor_wake();
-            return;
-        }
-    }
-    else
-    {
-        /* Fool is currently focused; advance to the first eligible window */
         for (window_t *w = _wm.window_list; w; w = w->next)
         {
-            if (_wm_is_focus_candidate(w, skip_dbg_stopped))
-            {
-                next = w;
-                break;
-            }
+            w->cycle_rank = w->focus_rank;
         }
     }
-
-    if (next && next != cur)
+    for (window_t *w = _wm.window_list; w; w = w->next)
+    {
+        if (!_wm_is_focus_candidate(w, skip_dbg_stopped) ||
+            (cur && w->cycle_rank >= cur->cycle_rank)) { continue; }
+        if (!next || w->cycle_rank > next->cycle_rank) { next = w; }
+    }
+    if (next)
     {
         wm_focus(next);
+        cycling = true;
+    }
+    else if (cur)
+    {
+        cur->flags &= ~WF_FOCUSED;
+        wm_render_decorations(cur);
+        _wm.focus = (0);
+        cycling = false;
+        keyboard_flush_state();
+        task_t *fool = task_find(1);
+        if (fool)
+        {
+            event_set_focused(fool);
+            task_wake(fool);
+        }
+        compositor_wake();
     }
 }
 
@@ -1741,6 +1748,7 @@ void wm_entry(void)
                 _wm.drag.active = 0;
                 _wm.resize.active = 0;
 
+                cycling = false;
                 window_t *hit = wm_hit_test(mx, my);
                 if (!hit)
                 {
@@ -1778,8 +1786,15 @@ void wm_entry(void)
                     }
                 }
 
+                /* Restore the collapsed bar before recomputing button geometry.
+                 * A close click must still target the collapsed bar itself. */
+                if (_window_is_minimized(hit) && !_on_close_btn(hit, mx, my))
+                {
+                    wm_focus(hit);
+                    break;
+                }
                 /* focus on click */
-                if (_wm.focus != hit)
+                if (_wm.focus != hit && !_window_is_minimized(hit))
                 {
                     wm_focus(hit);
                 }
@@ -1813,6 +1828,12 @@ void wm_entry(void)
                         break;
                     }
 
+                    if (hit->flags & WF_CONFIRM_CLOSE)
+                    {
+                        msg_post(owner, MSG_WM_CLOSE_REQUEST, (int64_t)hit->id, 0);
+                        task_wake(owner);
+                        break;
+                    }
                     hit->flags |= WF_CLOSE_REQUESTED;
                     hit->flags &= ~WF_VISIBLE;
 

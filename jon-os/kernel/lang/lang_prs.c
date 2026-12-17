@@ -2156,6 +2156,28 @@ static u16 _call_opcode_for(hash_fun_t *hf)
     return IC_CALL;
 }
 
+/* Walk literal formats using the same conversions as mosl_format_core. */
+static void check_format_arg(compiler_ctx_t *cc, const char **cursor)
+{
+    const char *p = *cursor;
+    if (!p) { return; }
+    while (*p)
+    {
+        if (*p++ != '%') { continue; }
+        if (*p == '%') { ++p; continue; }
+        while (*p == '-' || (*p >= '0' && *p <= '9')) { ++p; }
+        if (*p == 'l') { ++p; if (*p == 'l') { ++p; } }
+        if (!*p) { break; }
+        if (*p == 'c' && cc->last_expr_class && cc->last_expr_class->ptr_stars_cnt)
+        {
+            lang_warn(cc, "%%c expects a character, got a pointer. Use *p for one byte or %%s for a string");
+        }
+        *cursor = p + 1;
+        return;
+    }
+    *cursor = (0);
+}
+
 static void _prs_terry_string(compiler_ctx_t *cc)
 {
     /* Duplicate the string so it persists past lexer advance */
@@ -2168,6 +2190,7 @@ static void _prs_terry_string(compiler_ctx_t *cc)
     ic_add(cc, IC_STR_CONST, (i64)(uintptr_t)s, (0));
     lex(cc);  /* consume string literal */
 
+    const char *format_cursor = s;
     u32 arg_count = 1;  /* arg 0 = format string */
     ic_add(cc, IC_PUSH_ARG, 0, type_ptr_to(type_from_name("u8")));
 
@@ -2176,6 +2199,7 @@ static void _prs_terry_string(compiler_ctx_t *cc)
     {
         lex(cc);  /* consume ',' */
         prs_expression(cc, 1);  /* PREC_ASSIGN */
+        check_format_arg(cc, &format_cursor);
         ic_add(cc, IC_PUSH_ARG, (i64)arg_count, cc->last_expr_class);
         arg_count++;
     }
@@ -3667,6 +3691,7 @@ void prs_fun_call(compiler_ctx_t *cc)
         return;
     }
 
+    const char *format_cursor = (0);
     u32 arg_count = 0;
     member_lst_t *param = hf ? hf->member_lst : (0);
 
@@ -3720,6 +3745,13 @@ void prs_fun_call(compiler_ctx_t *cc)
             prs_expression(cc, 1);  /* PREC_ASSIGN */
             cc->no_bare_call = old_nbc;
         }
+
+        if (!arg_count && hf && hf->str && !strcmp(hf->str, "printf")
+            && cc->ic_head.prev->ic_code == IC_STR_CONST)
+        {
+            format_cursor = (const char *)(uintptr_t)cc->ic_head.prev->ic_data;
+        }
+        else { check_format_arg(cc, &format_cursor); }
 
         /* Struct by-value: copy to caller-owned temp so callee can't
            mutate the original.  RAX = source address after expression. */

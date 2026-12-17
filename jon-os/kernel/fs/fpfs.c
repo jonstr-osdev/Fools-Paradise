@@ -634,6 +634,20 @@ static int fpfs_recover_move_journal(void)
     return fpfs_move_journal_clear();
 }
 
+/* The bootloader uses the superblock extent directly, independent of
+ * directory names. Never recycle or overwrite those sectors. */
+static int kernel_extent(uint32_t start, uint32_t count)
+{
+    uint64_t base = g_fs.super.kernel_lba;
+    uint64_t end = base + ((uint64_t)g_fs.super.kernel_size + 511) / 512;
+    return start < end && (uint64_t)start + count > base;
+}
+
+static int reserved_file(uint32_t dir, const char *name)
+{
+    return dir == g_fs.super.root_dir_lba && name && !strcmp(name, "kernel.bin");
+}
+
 /* find 'count' contiguous free sectors in the data area. returns first LBA or 0 */
 static uint32_t bm_alloc_contig(uint32_t count)
 {
@@ -643,7 +657,7 @@ static uint32_t bm_alloc_contig(uint32_t count)
 
     for (uint32_t s = data_start; s < data_end; s++) 
     {
-        if (!bm_test(s)) 
+        if (!bm_test(s) && !kernel_extent(s, 1))
         {
             if (run == 0) 
             {
@@ -1019,7 +1033,7 @@ static int dir_add_entry(uint32_t dir_lba, uint32_t dir_secs, const fpfs_dirent_
 
 int fpfs_create(uint32_t dir_lba, uint32_t dir_secs, const char *name, const void *data, uint32_t size)
 {
-    if (!dir_region_ok(dir_lba, dir_secs) || !fpfs_name_valid(name) || (size > 0 && !data))
+    if (reserved_file(dir_lba, name) || !dir_region_ok(dir_lba, dir_secs) || !fpfs_name_valid(name) || (size > 0 && !data))
     {
         return -1;
     }
@@ -1140,7 +1154,7 @@ int fpfs_write_at(const fpfs_dirent_t *ent, uint32_t offset,
     {
         file_secs = 1;
     }
-    if (!allocated_data_region(ent->start_lba, file_secs))
+    if (kernel_extent(ent->start_lba, file_secs) || !allocated_data_region(ent->start_lba, file_secs))
     {
         return -1;
     }
@@ -1203,7 +1217,7 @@ int fpfs_write_at(const fpfs_dirent_t *ent, uint32_t offset,
 
 int fpfs_mkdir(uint32_t dir_lba, uint32_t dir_secs, const char *name)
 {
-    if (!dir_region_ok(dir_lba, dir_secs) || !fpfs_name_valid(name))
+    if (reserved_file(dir_lba, name) || !dir_region_ok(dir_lba, dir_secs) || !fpfs_name_valid(name))
     {
         return -1;
     }
@@ -1713,7 +1727,7 @@ int fpfs_resolve_parent(const char *path, uint32_t cwd_lba, uint32_t cwd_secs,
 
 int fpfs_delete(uint32_t dir_lba, uint32_t dir_secs, const char *name)
 {
-    if (!dir_region_ok(dir_lba, dir_secs) || !fpfs_name_valid(name))
+    if (reserved_file(dir_lba, name) || !dir_region_ok(dir_lba, dir_secs) || !fpfs_name_valid(name))
     {
         return -1;
     }
@@ -1740,7 +1754,7 @@ int fpfs_delete(uint32_t dir_lba, uint32_t dir_secs, const char *name)
                 {
                     nsecs = 1;
                 }
-                if (!allocated_data_region(ents[i].start_lba, nsecs))
+                if (kernel_extent(ents[i].start_lba, nsecs) || !allocated_data_region(ents[i].start_lba, nsecs))
                 {
                     return -1;
                 }
@@ -1790,7 +1804,8 @@ int fpfs_delete(uint32_t dir_lba, uint32_t dir_secs, const char *name)
 
 int fpfs_rename(uint32_t dir_lba, uint32_t dir_secs, const char *old_name, const char *new_name)
 {
-    if (!dir_region_ok(dir_lba, dir_secs) || !fpfs_name_valid(old_name) ||
+    if (reserved_file(dir_lba, old_name) || reserved_file(dir_lba, new_name) ||
+        !dir_region_ok(dir_lba, dir_secs) || !fpfs_name_valid(old_name) ||
         !fpfs_name_valid(new_name))
     {
         return -1;
@@ -1834,7 +1849,8 @@ int fpfs_rename(uint32_t dir_lba, uint32_t dir_secs, const char *old_name, const
 int fpfs_move(uint32_t src_dir_lba, uint32_t src_dir_secs,
               uint32_t dst_dir_lba, uint32_t dst_dir_secs, const char *name)
 {
-    if (!fpfs_name_valid(name) || !dir_region_ok(src_dir_lba, src_dir_secs)
+    if (reserved_file(src_dir_lba, name) || reserved_file(dst_dir_lba, name) ||
+        !fpfs_name_valid(name) || !dir_region_ok(src_dir_lba, src_dir_secs)
         || !dir_region_ok(dst_dir_lba, dst_dir_secs))
     {
         return -1;
@@ -1954,7 +1970,7 @@ int fpfs_save(uint32_t dir_lba, uint32_t dir_secs, const char *name,
 int fpfs_write(uint32_t dir_lba, uint32_t dir_secs, const char *name,
                const void *data, uint32_t size)
 {
-    if (!dir_region_ok(dir_lba, dir_secs) || !fpfs_name_valid(name) ||
+    if (reserved_file(dir_lba, name) || !dir_region_ok(dir_lba, dir_secs) || !fpfs_name_valid(name) ||
         (size > 0 && !data))
     {
         return -1;
@@ -1982,7 +1998,7 @@ int fpfs_write(uint32_t dir_lba, uint32_t dir_secs, const char *name,
     {
         old_secs = 1;
     }
-    if (!allocated_data_region(existing.start_lba, old_secs))
+    if (kernel_extent(existing.start_lba, old_secs) || !allocated_data_region(existing.start_lba, old_secs))
     {
         return -1;
     }

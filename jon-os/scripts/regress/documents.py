@@ -9,8 +9,30 @@ from qh import Machine
 
 def keyboard(c):
     m = c.m
+    # Compare the actual guest pixels. A label or a copied output line
+    # would overwrite the prompt, even if the guest log stayed clean.
+    m.type_text("draft")
+    c.key("up","home")
+    def screen(tag):
+        time.sleep(.35)
+        w,h,pixels=m.shot(tag)
+        return [pixels[y*w*3:(y*w+420)*3] for y in range(13,h)]
+    before=screen("before")
+    m.type_text("XYZ")
+    edited=screen("inserted")
+    c.key("backspace","home","delete","delete")
+    restored=screen("restored")
+    last=max(i for i,row in enumerate(before) if any(row))
+    prompt=slice(last-9,last+1)
+    c.check(before[prompt]==edited[prompt]==restored[prompt], "Up and type preserves the prompt and draft")
+    body=slice(last-26,last-10)
+    def content(rows):
+        return [row[7*3:] for row in rows[body]]
+    c.check(content(before)!=content(edited) and content(before)==content(restored),
+            "insert, Backspace and Delete edit startup output in place")
+    c.key("down","end",*(["backspace"]*5))
     c.line(r'"c::dbg_log(\"evil\");\n";')
-    c.key("up", "ret", "f2")
+    c.key("up", "ret", "up", "f2", "f2")
     c.wait("FOOL:NOTE")
     c.check("evil" not in m.dbgtext(), "command-shaped output stays inert")
     c.key("up", "ret", "ctrl-home", "shift-end", "ctrl-ret")
@@ -127,6 +149,28 @@ def paint(c):
 
 def produce(c):
     m = c.m
+    # Compare the actual guest pixels. A label or a copied output line
+    # would overwrite the prompt, even if the guest log stayed clean.
+    m.type_text("draft")
+    c.key("up","home")
+    def screen(tag):
+        time.sleep(.35)
+        w,h,pixels=m.shot(tag)
+        return [pixels[y*w*3:(y*w+420)*3] for y in range(13,h)]
+    before=screen("before")
+    m.type_text("XYZ")
+    edited=screen("inserted")
+    c.key("backspace","home","delete","delete")
+    restored=screen("restored")
+    last=max(i for i,row in enumerate(before) if any(row))
+    prompt=slice(last-9,last+1)
+    c.check(before[prompt]==edited[prompt]==restored[prompt], "Up and type preserves the prompt and draft")
+    body=slice(last-26,last-10)
+    def content(rows):
+        return [row[7*3:] for row in rows[body]]
+    c.check(content(before)!=content(edited) and content(before)==content(restored),
+            "insert, Backspace and Delete edit startup output in place")
+    c.key("down","end",*(["backspace"]*5))
     c.line('paradise("/tests/regress/prod.mosl");')
     c.wait("PARADISE:ALIVE")
     time.sleep(.8)

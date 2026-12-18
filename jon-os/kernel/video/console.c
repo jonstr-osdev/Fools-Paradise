@@ -256,7 +256,7 @@ static void fb_glyph(uint32_t cx, uint32_t cy, uint8_t ch, uint32_t fg, uint32_t
     }
 }
 
-static const sb_cell_t *view_row(uint32_t r)
+static sb_cell_t *view_row(uint32_t r)
 {
     if (r < sb_offset)
     {
@@ -701,14 +701,7 @@ void con_row_insert_char(uint32_t row, uint32_t col, char ch, color_t fg, color_
     {
         return;
     }
-    if (sb_offset != 0)
-    {
-        sb_offset = 0;
-        _con_touch();
-        return;
-    }
-
-    sb_cell_t *r = live_row(row);
+    sb_cell_t *r = view_row(row);
     for (uint32_t c = cols - 1; c > col; c--)
     {
         r[c] = r[c - 1];
@@ -726,14 +719,7 @@ void con_row_delete_char(uint32_t row, uint32_t col)
     {
         return;
     }
-    if (sb_offset != 0)
-    {
-        sb_offset = 0;
-        _con_touch();
-        return;
-    }
-
-    sb_cell_t *r = live_row(row);
+    sb_cell_t *r = view_row(row);
     for (uint32_t c = col; c + 1 < cols; c++)
     {
         r[c] = r[c + 1];

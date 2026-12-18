@@ -1348,6 +1348,11 @@ static char *_pmt_cancel_line(uint32_t row)
     return empty;
 }
 
+static size_t _block_prefix(int line)
+{
+    return line == 0 && !_editing_note ? strlen(FOOL_PROMPT) : 0;
+}
+
 static void _blk_draw_line(int top_row, int view_top, int line_idx)
 {
     int r = top_row + (line_idx - view_top);
@@ -1358,11 +1363,11 @@ static void _blk_draw_line(int top_row, int view_top, int line_idx)
     con_set_fg(THEME_INPUT);
     con_set_bg(THEME_BG);
     con_clear_row((uint32_t)r);
-    size_t plen = line_idx == 0 ? strlen(FOOL_PROMPT) : 0;
+    size_t plen = _block_prefix(line_idx);
     if (plen)
     {
         con_set_fg(THEME_PROMPT);
-        con_draw_row_at((uint32_t)r, 0, _editing_note ? "note:" : FOOL_PROMPT, (uint32_t)plen);
+        con_draw_row_at((uint32_t)r, 0, FOOL_PROMPT, (uint32_t)plen);
         con_set_fg(THEME_INPUT);
     }
     con_draw_row_at((uint32_t)r, (uint32_t)plen, _blk_lines[line_idx],
@@ -1379,7 +1384,7 @@ static void _blk_place_cursor(int top_row, int view_top, int cur_line, size_t cu
         compositor_wake();
         return;
     }
-    size_t plen = cur_line == 0 ? strlen(FOOL_PROMPT) : 0;
+    size_t plen = _block_prefix(cur_line);
     size_t cols = con_get_cols();
     size_t width = cols > plen ? cols - plen : 1;
     size_t left = cur_col >= width ? cur_col - width + 1 : 0;
@@ -1774,14 +1779,18 @@ redraw_entry:
                     out[pos++] = '\n';
                 }
                 out[pos] = '\0';
-                _editing_note = keep_note;
+                if (_editing_note != keep_note)
+                {
+                    _editing_note = keep_note;
+                    _blk_redraw(top_row, view_top, nlines, prev_nlines, cur_line, cur_col);
+                }
                 uint32_t id = _pmt_store_history(single ? _blk_lines[0] : out);
                 for (int j = view_top; j < nlines && top_row + j - view_top < (int)con_get_rows(); j++)
                 {
                     size_t left = 0;
                     if (j == cur_line)
                     {
-                        size_t cols = con_get_cols(), plen = j ? 0 : strlen(FOOL_PROMPT);
+                        size_t cols = con_get_cols(), plen = _block_prefix(j);
                         size_t width = cols > plen ? cols - plen : 1;
                         left = cur_col >= width ? cur_col - width + 1 : 0;
                     }
@@ -2087,7 +2096,7 @@ redraw_entry:
                 if (i<view_top || top_row+i-view_top >= (int)con_get_rows()) continue;
                 int left = i==a/FOOL_PMT_MAX ? a%FOOL_PMT_MAX : 0;
                 int right = i==b/FOOL_PMT_MAX ? b%FOOL_PMT_MAX : (int)strlen(_blk_lines[i]);
-                con_draw_row_at(top_row+i-view_top, left+(i ? 0 : strlen(FOOL_PROMPT)),
+                con_draw_row_at(top_row+i-view_top, left+_block_prefix(i),
                                 _blk_lines[i]+left, right-left);
             }
             con_set_fg(THEME_INPUT);
@@ -2280,7 +2289,24 @@ static char *fool_pmt(void *userdata)
             pmt_row = con_get_cy();
             continue;
         }
-        if (roaming && (sc == SC_ENTER || sc == SC_F2 || sc == SC_BACKSPACE || sc == SC_DELETE ||
+        /* Ordinary screen text is edited at its visible coordinates. Only
+         * explicit block editing or a bound entry needs a separate buffer. */
+        if (roaming && !con_source_at(cur_cy) && sc == SC_ENTER && !(mods & MOD_SHIFT))
+        {
+            if (!(mods & MOD_CTRL))
+            {
+                if (cur_cy + 1 == pmt_row && !con_get_sb_offset())
+                {
+                    con_set_cursor(0, pmt_row);
+                    _pmt_redraw();
+                }
+                else con_set_cursor(0, cur_cy + 1);
+                compositor_wake();
+            }
+            continue;
+        }
+        if (roaming && (con_source_at(cur_cy) || sc == SC_F2 || sc == SC_ENTER) &&
+                        (sc == SC_ENTER || sc == SC_F2 || sc == SC_BACKSPACE || sc == SC_DELETE ||
                         (ch >= ' ' && !(mods & (MOD_CTRL | MOD_ALT)))))
         {
             uint64_t tag = con_source_at(cur_cy);
@@ -2307,7 +2333,7 @@ static char *fool_pmt(void *userdata)
                 _hist_browse = slot;
                 _pmt_sel_anchor = -1;
                 int line = tag & 0xffff;
-                size_t prefix = line ? 0 : plen;
+                size_t prefix = line || _entries[slot].kind == DOC_TEXT ? 0 : plen;
                 size_t offset = ((tag >> 16) & 0xffff) + (cur_cx > prefix ? cur_cx - prefix : 0);
                 con_scroll_fwd(0xffffffffu);
                 bool diagnostic = tag & 0x80000000u;
@@ -2329,7 +2355,7 @@ static char *fool_pmt(void *userdata)
             _pmt_sel_anchor = -1;
             _editing_note = true;
             char *result = _fool_block_edit(pmt_row, row, cur_cx, 0,
-                sc == SC_ENTER || sc == SC_F2 ? (0) : &ev);
+                sc == SC_F2 ? (0) : &ev);
             if (result) { return result; }
             pmt_row = con_get_cy();
             continue;
@@ -2417,11 +2443,6 @@ static char *fool_pmt(void *userdata)
         case SC_BACKSPACE:
             if (roaming)
             {
-                if (con_get_sb_offset() > 0)
-                {
-                    con_scroll_fwd(0xFFFFFFFFu);
-                    break;
-                }
                 if (cur_cx > 0)
                 {
                     con_row_delete_char(cur_cy, cur_cx - 1);
@@ -2446,11 +2467,6 @@ static char *fool_pmt(void *userdata)
         case SC_DELETE:
             if (roaming)
             {
-                if (con_get_sb_offset() > 0)
-                {
-                    con_scroll_fwd(0xFFFFFFFFu);
-                    break;
-                }
                 con_row_delete_char(cur_cy, cur_cx);
                 compositor_wake();
             }
@@ -2776,11 +2792,6 @@ static char *fool_pmt(void *userdata)
             {
                 if (roaming)
                 {
-                    if (con_get_sb_offset() > 0)
-                    {
-                        con_scroll_fwd(0xFFFFFFFFu);
-                        break;
-                    }
                     con_row_insert_char(cur_cy, cur_cx, ch, THEME_INPUT, THEME_BG);
                     if (cur_cx + 1 < con_get_cols())
                     {

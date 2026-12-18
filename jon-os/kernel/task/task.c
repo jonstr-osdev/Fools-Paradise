@@ -342,7 +342,8 @@ void task_init(void)
 
         /* invalidate the static boot heap so nothing accidentally uses it */
         boot->freep = (0);
-        boot->region_count = 0;
+        boot->owned.count = 0;
+        boot->owned.next = (0);
     }
 
     t->ht = lang_get_root_ht();          /* kernel task: root compiler table, no parent */

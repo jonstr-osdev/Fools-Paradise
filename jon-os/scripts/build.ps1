@@ -1797,22 +1797,24 @@ function Do-UpdateDisk {
     Write-Host "`n  UPDATE-DISK COMPLETE" -ForegroundColor Green
 }
 
-# --- TEST (host storage checks + headless MOSL suite) --------------------------
-function Test-FpfsStorageHost {
+# --- TEST (host checks + headless MOSL suite) --------------------------
+function Test-HostSubsystems {
     Require-Tool $CC "clang" "CC"
 
-    $source = Join-Path $ROOT "tests/host/fpfs_storage_test.c"
-    $binary = Join-Path $env:TEMP ("jonos-fpfs-storage-{0}.exe" -f [Guid]::NewGuid().ToString('N'))
+    $binary = Join-Path $env:TEMP ("jonos-host-{0}.exe" -f [Guid]::NewGuid().ToString('N'))
     try {
-        Invoke-Tool "clang(host fpfs storage)" $CC @(
-            "-std=c11", "-O0", "-Wall", "-Wextra", "-Werror", "-fno-builtin",
-            "-I$KERNDIR", $source, "-o", $binary
-        )
-        & $binary
-        if ($LASTEXITCODE -ne 0) {
-            throw "FPFS host storage test failed at check line $LASTEXITCODE"
+        foreach ($name in 'fpfs_storage', 'heap_growth') {
+            $source = Join-Path $ROOT "tests/host/${name}_test.c"
+            Invoke-Tool "clang(host $name)" $CC @(
+                "-std=c11", "-O0", "-Wall", "-Wextra", "-Werror", "-fno-builtin",
+                "-I$KERNDIR", $source, "-o", $binary
+            )
+            & $binary
+            if ($LASTEXITCODE -ne 0) {
+                throw "$name host test failed at check line $LASTEXITCODE"
+            }
+            Write-Ok "$name host test passed"
         }
-        Write-Ok "FPFS host storage test passed"
 
         $powerShellExe = (Get-Process -Id $PID).Path
         $imageTest = Join-Path $ROOT "tests/host/fs_image_script_test.ps1"
@@ -1824,7 +1826,7 @@ function Test-FpfsStorageHost {
 
 # --- TEST (host storage checks + headless MOSL suite) --------------------------
 function Do-Test {
-    Test-FpfsStorageHost
+    Test-HostSubsystems
     Require-Tool $QEMU "qemu-system-x86_64" "QEMU"
     Assert-QemuStopped
 

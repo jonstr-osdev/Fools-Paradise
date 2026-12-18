@@ -1415,7 +1415,7 @@ static bool _doc_path(char out[256], const char *path)
 }
 
 /* Fill a private document first. A failed read must never replace a tab. */
-bool doc_load_fpfs(doc_buffer_t *dst, const char *filename)
+static const char *_doc_load_error(doc_buffer_t *dst, const char *filename)
 {
     task_t *me = task_current();
     fpfs_dirent_t ent;
@@ -1424,27 +1424,32 @@ bool doc_load_fpfs(doc_buffer_t *dst, const char *filename)
     if (!dst || !filename || !_doc_path(path, filename) || fpfs_resolve_path(path, me->cwd_lba, me->cwd_secs, &ent) < 0
         || (ent.flags & FPFS_FLAG_DIR) || ent.size > 0x7FFFFFFFu)
     {
-        return false;
+        return "Invalid or missing file";
     }
     u32 size = ent.size;
     char *tmp = (char *)malloc((size_t)size + 1);
     if (!tmp)
     {
-        return false;
+        return "Out of memory";
     }
     int rb = size ? fpfs_read(&ent, tmp, size) : 0;
-    if (rb != (int)size || generation != fpfs_mount_generation() || !_text_bytes(tmp, size))
+    if (rb != (int)size || generation != fpfs_mount_generation())
     {
-        dbg_printf("PARADISE: refused binary or unreadable file %s\r\n", path);
         free(tmp);
-        return false;
+        return "Read failed or disk changed";
+    }
+    if (!_text_bytes(tmp, size))
+    {
+        dbg_printf("PARADISE: refused binary file %s\r\n", path);
+        free(tmp);
+        return "Not a text file";
     }
     tmp[rb] = 0;
     doc_buffer_t *buf = doc_buffer_create();
     if (!buf)
     {
         free(tmp);
-        return false;
+        return "Out of memory";
     }
     _doc_reset_empty(buf);
 
@@ -1485,7 +1490,7 @@ bool doc_load_fpfs(doc_buffer_t *dst, const char *filename)
         {
             doc_buffer_destroy(buf);
             free(tmp);
-            return false;
+            return "Out of memory";
         }
         u32 out_i = 0;
         for (u32 k = 0; k < raw_len; k++)
@@ -1514,8 +1519,24 @@ bool doc_load_fpfs(doc_buffer_t *dst, const char *filename)
     buf->mount_id = generation;
     buf->modified = 0;
     _doc_refresh_assets_buf(buf, false);
+    dbg_printf("PARADISE:OPEN rows=%u bytes=%u %s\r\n", buf->line_count, size, path);
     _doc_take_contents(dst, buf);
-    return true;
+    return (0);
+}
+
+bool doc_load_fpfs(doc_buffer_t *dst, const char *filename)
+{
+    return !_doc_load_error(dst, filename);
+}
+
+static bool _editor_load(paradise_state_t *s, doc_buffer_t *buf, const char *path)
+{
+    const char *error = _doc_load_error(buf, path);
+    if (!error) return true;
+    snprintf(s->status_msg, sizeof(s->status_msg), "%s: %s", error, path);
+    dbg_printf("PARADISE:OPEN failed: %s\r\n", s->status_msg);
+    s->render_dirty = true;
+    return false;
 }
 
 int doc_save_fpfs(doc_buffer_t *buf, const char *filename, u32 expected_mount, u32 expected_lba)
@@ -3510,12 +3531,13 @@ static int _tab_open_new(paradise_state_t *s, const char *path)
     doc_buffer_t *nb = doc_buffer_create();
     if (!nb)
     {
+        snprintf(s->status_msg, sizeof(s->status_msg), "Out of memory creating tab");
+        s->render_dirty = true;
         return -1;
     }
-    if (path && path[0] && !doc_load_fpfs(nb, path))
+    if (path && path[0] && !_editor_load(s, nb, path))
     {
         doc_buffer_destroy(nb);
-        snprintf(s->status_msg, sizeof(s->status_msg), "Open failed: %s", path);
         s->render_dirty = true;
         return -1;
     }
@@ -3629,9 +3651,8 @@ static bool _para_open_file_at(paradise_state_t *s, const char *path,
         }
         else if (_tab_is_blank_untitled(cur))
         {
-            if (!doc_load_fpfs(cur, path))
+            if (!_editor_load(s, cur, path))
             {
-                snprintf(s->status_msg, sizeof(s->status_msg), "Open failed: %s", path);
                 return false;
             }
             _prepare_document_replace(s);
@@ -3972,9 +3993,8 @@ static void _open_file_dialog(paradise_state_t *s, bool in_new_tab)
     {
         return;
     }
-    if (!doc_load_fpfs(buf, result.path))
+    if (!_editor_load(s, buf, result.path))
     {
-        snprintf(s->status_msg, sizeof(s->status_msg), "Open failed: %s", result.path);
         s->render_dirty = true;
         return;
     }
@@ -4096,7 +4116,7 @@ static void _menu_action_new_from_template(void *ctx)
     {
         return;
     }
-    if (!doc_load_fpfs(template_buf, source.path))
+    if (!_editor_load(s, template_buf, source.path))
     {
         doc_buffer_destroy(template_buf);
         dbg_printf("PARADISE: template load failed: %s\r\n", source.path);
@@ -11560,10 +11580,7 @@ void paradise_entry(void)
     /* load pending file if any */
     if (self->cmdline[0] != '\0')
     {
-        if (!doc_load_fpfs(buf, self->cmdline))
-        {
-            snprintf(state->status_msg, sizeof(state->status_msg), "Cannot open as text: %s", self->cmdline);
-        }
+        _editor_load(state, buf, self->cmdline);
         self->cmdline[0] = 0;
     }
 

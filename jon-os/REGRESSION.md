@@ -83,16 +83,21 @@ python -B scripts/regress/documents.py build/disk.img
 python -B scripts/regress/fool_recovery.py build/disk.img
 python -B scripts/regress/window_save.py build/disk.img
 python -B scripts/regress/usb_removal.py build/disk-t470.img
+python -B scripts/regress/bible.py build/disk.img
+python -B scripts/regress/bible.py build/disk-t470.img
 ```
 
 | Check | Expected result at this revision |
 | --- | --- |
-| Host storage, image round trip and guest tests | Both host checks pass and the guest reports 2,237 of 2,237 |
+| Host storage, heap growth, image round trip and guest tests | All three host checks pass and the guest reports 2,237 of 2,237 |
 | Desktop | 67 checks, zero failures including scrollback, abort, debugger, hot patch, living documents and audio during drag |
 | Integrity | 24 PASS lines covering the workflows above |
 | Documents | 56 passes including two startup checks repeated on the writable USB copy. Covers keyboard editing, free-text functions and scope, asset editing, child lifetime, disk and reboot |
 | Fool recovery | 30 PASS lines including intentional compile errors, C64 in-place roaming edits, Duff's device diagnostic jump-in-place and multiline-to-1-line history |
 | Window saves | 9 PASS lines ending in the image viewer stacking check |
 | USB removal | 8 PASS lines ending in ordered disk readback |
+| Paradise large file | 5 passes per image. Verify the full ASV against rootfs, edit both ends on a USB copy, compare all bytes, cold boot, reverse both edits and compare the original bytes again. |
+
+The heap host test exercises growth to 2 MiB, fallback under fragmentation, more than 510 physical runs, metadata allocation failure and reclamation on destruction. The boot identity map still uses 1 GiB or 2 MiB pages. Each individual allocation occupies one contiguous run. Separate allocations can use different physical ranges to respect reserved memory and device gaps.
 
 The desktop suite deliberately triggers a panic to check its display. Do not update golden screenshots to clear failures. Keep the failing output and repeat timing failures with other VMs stopped. USB emulation does not validate physical T470 hardware.

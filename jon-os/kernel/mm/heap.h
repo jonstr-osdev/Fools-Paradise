@@ -12,7 +12,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define HEAP_MAX_REGIONS    256         /* max morecore() calls per heap */
+#define HEAP_RUNS_PER_BATCH 255
 #define HEAP_HASH_SLOTS     128         /* size-indexed hash: covers up to 128*16=2048 bytes */
 
 /* K&R free-list block header (16 bytes, 16-byte aligned) */
@@ -29,13 +29,21 @@ typedef struct
     uint64_t pages;
 } heap_region_t;
 
+/* First batch lives in the task. Overflow batches each occupy one PMM
+ * page, independent of the allocator they describe. */
+typedef struct heap_runs {
+    struct heap_runs *next;
+    uint64_t count;
+    heap_region_t runs[HEAP_RUNS_PER_BATCH];
+} heap_runs_t;
+
 /* per-task heap state */
 typedef struct
 {
     heap_header_t  base;                /* zero-size sentinel, always in free list */
     heap_header_t *freep;               /* roaming pointer (NULL = not yet initialized) */
-    heap_region_t  regions[HEAP_MAX_REGIONS];
-    int            region_count;
+    heap_runs_t    owned;
+    uint32_t       small_refills;
     heap_header_t *heap_hash[HEAP_HASH_SLOTS]; /* size-indexed free-block cache */
     volatile uint8_t lock;              /* cross-CPU spinlock */
 } heap_t;

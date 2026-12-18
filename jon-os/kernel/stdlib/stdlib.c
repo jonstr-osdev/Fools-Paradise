@@ -22,7 +22,9 @@
 #include "task/task.h"
 
 #define HDR_SIZE        sizeof(heap_header_t)    /* 16 */
-#define MIN_PAGES       4                        /* minimum pages per morecore() call */
+#define START_PAGES     4
+#define REFILL_STEPS    7  /* 16 KiB through 2 MiB, four small refills per step */
+_Static_assert(sizeof(heap_runs_t) == PAGE_SIZE, "heap tracking batch must fit one PMM page");
 #define HEAP_HASH_LIMIT 32                       /* max cached blocks per size slot */
 
 static inline uint64_t _heap_lock(heap_t *h)
@@ -72,29 +74,39 @@ static bool _heap_flush_hash_unlocked(heap_t *h);
 static heap_header_t *heap_morecore(heap_t *h, uint64_t nunits)
 {
     uint64_t bytes = nunits * HDR_SIZE;
-    uint64_t pages = (bytes + PAGE_SIZE - 1) / PAGE_SIZE;
-
-    if (pages < MIN_PAGES)
-    {
-        pages = MIN_PAGES;
-    }
-
+    uint64_t needed = (bytes + PAGE_SIZE - 1) / PAGE_SIZE;
+    /* Large one-off buffers do not inflate the next small allocation.
+     * Always return a single physical run, even under fragmentation. */
+    uint64_t target = START_PAGES << (h->small_refills / 4);
+    uint64_t pages = needed > target ? needed : target;
     void *mem = pmm_alloc_pages(pages);
+    while (!mem && pages > needed)
+    {
+        pages /= 2;
+        if (pages < needed) pages = needed;
+        mem = pmm_alloc_pages(pages);
+    }
     if (!mem)
     {
         return (0);
     }
 
-    /* track this region for bulk free on task death */
-    if (h->region_count >= HEAP_MAX_REGIONS)
+    heap_runs_t *batch = h->owned.next ? h->owned.next : &h->owned;
+    if (batch->count == HEAP_RUNS_PER_BATCH)
     {
-        pmm_free_bulk(mem, pages);
-        return (0);
+        batch = pmm_alloc();
+        if (!batch)
+        {
+            pmm_free_bulk(mem, pages);
+            return (0);
+        }
+        batch->count = 0;
+        batch->next = h->owned.next;
+        h->owned.next = batch;
     }
-
-    h->regions[h->region_count].addr  = mem;
-    h->regions[h->region_count].pages = pages;
-    h->region_count++;
+    batch->runs[batch->count++] = (heap_region_t){mem, pages};
+    if (needed <= START_PAGES && h->small_refills < REFILL_STEPS * 4)
+        h->small_refills++;
 
     /* build one big free block from the allocated pages */
     heap_header_t *hp = (heap_header_t *)mem;
@@ -114,7 +126,9 @@ void heap_init(heap_t *h)
     h->base.next     = &h->base;
     h->base.size     = 0;
     h->freep         = &h->base;
-    h->region_count  = 0;
+    h->owned.count = 0;
+    h->owned.next = (0);
+    h->small_refills = 0;
     memset(h->heap_hash, 0, sizeof(h->heap_hash));
 }
 
@@ -363,14 +377,17 @@ void *heap_realloc(heap_t *h, void *ptr, size_t size)
 void heap_destroy(heap_t *h)
 {
     uint64_t _flags = _heap_lock(h);
-    for (int i = 0; i < h->region_count; i++)
+    for (heap_runs_t *batch = &h->owned; batch; )
     {
-        pmm_free_bulk(h->regions[i].addr, h->regions[i].pages);
+        heap_runs_t *next = batch->next;
+        for (uint64_t i = 0; i < batch->count; ++i)
+            pmm_free_bulk(batch->runs[i].addr, batch->runs[i].pages);
+        if (batch != &h->owned) pmm_free(batch);
+        batch = next;
     }
 
-    h->freep        = (0);
-    h->region_count = 0;
-    memset(h->heap_hash, 0, sizeof(h->heap_hash));
+    heap_init(h);
+    h->freep = (0);
     _heap_unlock(h, _flags);
 }
 
@@ -417,13 +434,13 @@ void heap_get_stats(heap_t *h, uint64_t *out_free_bytes, uint64_t *out_free_bloc
 
 static bool _ptr_in_regions(heap_t *h, const void *ptr)
 {
-    for (int i = 0; i < h->region_count; i++)
+    for (heap_runs_t *batch = &h->owned; batch; batch = batch->next)
     {
-        uintptr_t lo = (uintptr_t)h->regions[i].addr;
-        uintptr_t hi = lo + h->regions[i].pages * PAGE_SIZE;
-        if ((uintptr_t)ptr >= lo && (uintptr_t)ptr < hi)
+        for (uint64_t i = 0; i < batch->count; ++i)
         {
-            return true;
+            uintptr_t lo = (uintptr_t)batch->runs[i].addr;
+            uintptr_t hi = lo + batch->runs[i].pages * PAGE_SIZE;
+            if ((uintptr_t)ptr >= lo && (uintptr_t)ptr < hi) return true;
         }
     }
     return false;

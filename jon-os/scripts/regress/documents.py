@@ -7,7 +7,7 @@ from integrity import Check
 from qh import Machine
 
 
-def keyboard(c):
+def startup_edit(c):
     m = c.m
     # Compare the actual guest pixels. A label or a copied output line
     # would overwrite the prompt, even if the guest log stayed clean.
@@ -31,6 +31,11 @@ def keyboard(c):
     c.check(content(before)!=content(edited) and content(before)==content(restored),
             "insert, Backspace and Delete edit startup output in place")
     c.key("down","end",*(["backspace"]*5))
+
+
+def keyboard(c):
+    m = c.m
+    startup_edit(c)
     c.line(r'"c::dbg_log(\"evil\");\n";')
     c.key("up", "ret", "up", "f2", "f2")
     c.wait("FOOL:NOTE")
@@ -108,6 +113,72 @@ def keyboard(c):
     c.check(m.dbgtext().count("error:")==1, "unselected notes remain inert even on Ctrl+Enter")
 
 
+def editing(c):
+    m = c.m
+    # Start with printed text. Replace the four placeholder characters by hand.
+    c.line(r'"x\nc::dbg_log(\"outer\");\nx\nc::dbg_log(\"inner\");\nx\nx\n";')
+    c.key(*(["up"]*6))
+    for i, brace in enumerate("{{}}"):
+        if i:
+            c.key("down")
+            if i < 3:
+                c.key("down")
+        c.key("home","delete")
+        m.type_text(brace)
+    c.key("up","up","ctrl-ret")
+    c.wait("inner")
+    c.check(m.dbgtext().count("outer")==1 and "FOOL:SCREEN_BLOCK lines=6" in m.dbgtext(),
+            "Ctrl+Enter inside nested screen code runs the complete wrapper")
+    for key, marker in [("delete","delspan"),("backspace","backspan"),("x","typespan")]:
+        c.key("f2")
+        c.line('c::dbg_log("'+marker+'BAD')
+        m.type_text('BAD");')
+        c.key("home","right","right","right","shift-up","shift-end",
+              "shift-left","shift-left","shift-left")
+        if key=="x":
+            m.type_text("x")
+        else:
+            c.key(key)
+        c.key("ctrl-home","ctrl-shift-end","ctrl-ret")
+        c.wait(marker)
+        c.check(marker+("x" if key=="x" else "")+"EXEC: done" in m.dbgtext(),
+                key+" replaces exactly the selected multiline range")
+    c.line(r'"{c::dbg_log(\"never\");}\n";')
+    c.key("up","end","ctrl-ret","ret")
+    c.check("never" not in m.dbgtext(), "braces printed by a program carry no execution authority")
+    c.key("f2")
+    c.line("this is prose")
+    m.type_text('c::dbg_log("selected");')
+    c.key("shift-home","ctrl-ret")
+    c.wait("selected")
+    c.key("ctrl-up","ctrl-up","ctrl-end","shift-home","ctrl-ret")
+    c.wait("selected",2)
+    c.check("error:" not in m.dbgtext(),"selection execution keeps the full note in history")
+
+
+def boundaries(c):
+    m = c.m
+    c.line('c::dbg_log("seed");')
+    c.key("f2")
+    m.type_text('{c::dbg_log("wrapdraft");}')
+    c.key("ctrl-up","ctrl-down","ret")
+    c.wait("wrapdraft")
+    c.check(m.dbgtext().count("wrapdraft")==1,"wrapped note survives history browsing")
+    for key in ["tab","ret","shift-ret"]:
+        c.key("f2")
+        c.line('c::dbg_log(BAD')
+        m.type_text('BAD"'+key+'ok");')
+        c.key("home","right","right","right","shift-up","shift-end","shift-left","shift-left","shift-left",key)
+        c.key("ctrl-home","ctrl-shift-end","ctrl-ret")
+        c.wait(key+"ok")
+        c.check("error:" not in m.dbgtext(),key+" replaces a selection with whitespace")
+    cmd='c::dbg_log("fullprompt");'
+    m.type_text(cmd.ljust(254)+"x")
+    c.key("shift-left","spc","ret")
+    c.wait("fullprompt")
+    c.check("error:" not in m.dbgtext(),"replacement at prompt capacity")
+
+
 def edit_assets(c):
     c.line('load("/tests/regress/prod.mosl");')
     c.wait("PRODUCED")
@@ -165,28 +236,7 @@ def paint(c):
 
 def produce(c):
     m = c.m
-    # Compare the actual guest pixels. A label or a copied output line
-    # would overwrite the prompt, even if the guest log stayed clean.
-    m.type_text("draft")
-    c.key("up","home")
-    def screen(tag):
-        time.sleep(.35)
-        w,h,pixels=m.shot(tag)
-        return [pixels[y*w*3:(y*w+420)*3] for y in range(13,h)]
-    before=screen("before")
-    m.type_text("XYZ")
-    edited=screen("inserted")
-    c.key("backspace","home","delete","delete")
-    restored=screen("restored")
-    last=max(i for i,row in enumerate(before) if any(row))
-    prompt=slice(last-9,last+1)
-    c.check(before[prompt]==edited[prompt]==restored[prompt], "Up and type preserves the prompt and draft")
-    body=slice(last-26,last-10)
-    def content(rows):
-        return [row[7*3:] for row in rows[body]]
-    c.check(content(before)!=content(edited) and content(before)==content(restored),
-            "insert, Backspace and Delete edit startup output in place")
-    c.key("down","end",*(["backspace"]*5))
+    startup_edit(c)
     c.line('paradise("/tests/regress/prod.mosl");')
     c.wait("PARADISE:ALIVE")
     time.sleep(.8)
@@ -235,6 +285,13 @@ def reboot(c):
     c.wait("ISOLATED")
     c.check(True, "same-named sprites, meshes and waves remain independent")
     c.check(True, "cold boot reopens book, standalone files and rejects malformed inputs")
+    for index, payload in enumerate(['"0000FFFFAA");', '"0000FFFF"', '"0000FFFFZ");']):
+        data = '// @para:sprite bad 1 1\nu32 *bad_px = (u32 *)__blob(' + payload
+        literal = data.replace('\n',r'\n').replace('"',r'\"')
+        path = f'/bad{index}.m'
+        c.line(f'if(c::fpfs_save_path_if("{path}","{literal}",{len(data)},c::fpfs_mount_generation(),0)==0 && !doc::open("{path}") && !doc::id("bad")) c::dbg_log("reject{index}");')
+        c.wait(f"reject{index}")
+    c.check(True, "oversized, unfinished and nonhex blobs rejected without publication")
     c.wait("PLAYING")
     c.check(True, "QEMU HDA accepts restored samples")
     c.line('doc::use("journal");')
@@ -266,11 +323,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("disk", type=Path)
     parser.add_argument("--port", type=int, default=46900)
-    parser.add_argument("--case", choices=["keyboard", "assets", "edit", "paint"])
+    parser.add_argument("--case", choices=["keyboard", "assets", "edit", "paint", "editing", "boundaries"])
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         if args.case in (None, "keyboard"):
             run(args.disk.resolve(), args.port, keyboard, tmp)
+        if args.case in (None, "editing"):
+            run(args.disk.resolve(), args.port+5, editing, tmp)
+        if args.case in (None, "boundaries"):
+            run(args.disk.resolve(), args.port+6, boundaries, tmp)
         if args.case in (None, "edit"):
             run(args.disk.resolve(), args.port+3, edit_assets, tmp)
         if args.case in (None, "paint"):

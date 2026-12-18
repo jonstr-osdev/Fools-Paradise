@@ -1557,7 +1557,7 @@ static char *_fool_block_edit(int top_row, const char *first_line, size_t split_
     size_t draft_col = 0;
     int anchor = -1;
     bool draft_note = _editing_note;
-    bool wrapper_typed = false;
+    bool wrapper_typed = false, draft_wrapper = false;
     bool recalled = source_line >= 0 || _blk_newline(first_line) != (0);
 
 load_entry:
@@ -1669,6 +1669,7 @@ redraw_entry:
                 draft_lines = nlines;
                 draft_line = cur_line;
                 draft_col = cur_col;
+                draft_wrapper = wrapper_typed;
             }
             recalled = true;
             _history_step(sc == SC_UP_ARROW);
@@ -1693,6 +1694,8 @@ redraw_entry:
                 cur_col = goal_col = draft_col;
                 draft_lines = view_top = 0;
                 _editing_note = draft_note;
+                wrapper_typed = draft_wrapper;
+                anchor = -1;
                 recalled = draft_note;
                 goto redraw_entry;
             }
@@ -1720,11 +1723,30 @@ redraw_entry:
         if (extend && anchor < 0) anchor = cursor;
         if (!extend && anchor >= 0)
         {
+            int lo = cursor < anchor ? cursor : anchor;
+            int hi = cursor > anchor ? cursor : anchor;
+            int first = lo / FOOL_PMT_MAX, last = hi / FOOL_PMT_MAX;
             if (sc == SC_ENTER && (mods & MOD_CTRL) && !(mods & MOD_SHIFT) && cursor != anchor)
             {
-                int lo = cursor < anchor ? cursor : anchor;
-                int hi = cursor > anchor ? cursor : anchor;
-                int first = lo / FOOL_PMT_MAX, last = hi / FOOL_PMT_MAX;
+                /* Preserve the complete draft before narrowing to the range.
+                 * Keep it inert even if the selected snippet fails to compile. */
+                char *original = malloc((size_t)nlines * FOOL_PMT_MAX + 1);
+                if (!original) continue;
+                char *pos = original;
+                for (int i=0; i<nlines; ++i)
+                {
+                    size_t n = strlen(_blk_lines[i]);
+                    memcpy(pos, _blk_lines[i], n);
+                    pos += n;
+                    *pos++ = '\n';
+                }
+                *pos = 0;
+                bool was_note = _editing_note;
+                _editing_note = true;
+                u32 saved = _pmt_store_history(original);
+                free(original);
+                _editing_note = was_note;
+                if (!saved) continue;
                 _blk_lines[last][hi % FOOL_PMT_MAX] = 0;
                 int start = lo % FOOL_PMT_MAX;
                 memmove(_blk_lines[first], _blk_lines[first]+start, strlen(_blk_lines[first]+start)+1);
@@ -1733,6 +1755,28 @@ redraw_entry:
                 view_top = cur_line = 0;
                 cur_col = 0;
                 _editing_note = false;
+            }
+            else if (cursor != anchor && (sc == SC_DELETE || sc == SC_BACKSPACE ||
+                     sc == SC_ENTER || sc == SC_TAB || (ch >= ' ' && !(mods & (MOD_CTRL | MOD_ALT)))))
+            {
+                int start = lo % FOOL_PMT_MAX;
+                char *suffix = _blk_lines[last] + hi % FOOL_PMT_MAX;
+                size_t tail = strlen(suffix);
+                size_t add = sc == SC_TAB ? 4 : (ch >= ' ' ? 1 : 0);
+                if (start + tail + add >= FOOL_PMT_MAX) { limit_shown = true; continue; }
+                memmove(_blk_lines[first]+start, suffix, tail+1);
+                if (last>first)
+                    memmove(_blk_lines+first+1, _blk_lines+last+1,
+                            (nlines-last-1)*sizeof(_blk_lines[0]));
+                nlines -= last-first;
+                cur_line = first;
+                goal_col = cur_col = start;
+                anchor = -1;
+                _blk_ensure_visible(&top_row, &view_top, nlines, cur_line);
+                _blk_redraw(top_row,view_top,nlines,prev_nlines,cur_line,cur_col);
+                prev_nlines = nlines;
+                if (sc == SC_DELETE || sc == SC_BACKSPACE) continue;
+                if (sc == SC_ENTER) mods |= MOD_SHIFT;
             }
             anchor = -1;
             _blk_redraw(top_row,view_top,nlines,prev_nlines,cur_line,cur_col);
@@ -2215,31 +2259,39 @@ static size_t _screen_cursor;
 static char *_screen_block(int row, int bottom, int column, bool ctrl, int prompt)
 {
     char line[FOOL_PMT_MAX+1];
-    for (int start=row; start>=0; --start)
+    /* Resolve the outer wrapper first. A nested close must never run
+     * the inner statements while the enclosing block is unfinished. */
+    int top=row;
+    while (top>0 && !con_source_at(top-1)) --top;
+    for (int start=top; start<=row; ++start)
     {
-        if (con_source_at(start)) break;
-        if (con_read_row(start,line,sizeof(line)) >= FOOL_PMT_MAX) break;
+        if (con_read_row(start,line,sizeof(line)) >= FOOL_PMT_MAX) continue;
         int first=0;
         while (line[first]==' ') ++first;
         if (line[first]!='{' || !con_typed_at(start,first)) continue;
         size_t total=0;
         for (int r=start; r<bottom && r-start<FOOL_BLK_MAX_LINES; ++r)
         {
-            if (con_source_at(r)) break;
+            if (con_source_at(r)) return 0;
             size_t len=con_read_row(r,line,sizeof(line));
-            if (len>=FOOL_PMT_MAX) break;
+            if (len>=FOOL_PMT_MAX) return 0;
             strcpy(_blk_lines[r-start],line);
             total+=len+1;
             blk_scan_t scan;
             _blk_scan(_blk_lines,r-start+1,&scan);
-            if (scan.depth || scan.close_line<0) continue;
-            if (r<row || (!ctrl && (row!=r || column<=scan.close_col))) break;
-            if (!con_typed_at(r,scan.close_col)) break;
+            if (scan.depth || scan.close_line<0)
+            {
+                if (r+1==bottom) return 0;
+                continue;
+            }
+            if (r<row) { start=r; break; }
+            if (!ctrl && (row!=r || column<=scan.close_col)) return 0;
+            if (!con_typed_at(r,scan.close_col)) return 0;
             const char *tail=line+scan.close_col+1;
             while (*tail==' ') ++tail;
             if (*tail==';') ++tail;
             while (*tail==' ') ++tail;
-            if (*tail && strncmp(tail,"//",2)) break;
+            if (*tail && strncmp(tail,"//",2)) return 0;
             char *out=malloc(total+1);
             if (!out) return 0;
             char *dst=out;
@@ -2473,6 +2525,10 @@ static char *fool_pmt(void *userdata)
             {
                 size_t a = _pmt_sel_anchor, b = _pmt_idx;
                 if (a > b) { size_t t = a; a = b; b = t; }
+                _editing_note = true;
+                u32 saved = _pmt_store_history(_pmt_buf);
+                _editing_note = false;
+                if (!saved) continue;
                 memmove(_pmt_buf, _pmt_buf + a, b-a);
                 _pmt_buf[_pmt_idx = b-a] = 0;
             }
@@ -2871,7 +2927,8 @@ static char *fool_pmt(void *userdata)
                     }
                     compositor_wake();
                 }
-                else if (strlen(_pmt_buf) < FOOL_PMT_MAX - 1)
+                else if (strlen(_pmt_buf) < FOOL_PMT_MAX - 1 ||
+                         (_pmt_sel_anchor >= 0 && (size_t)_pmt_sel_anchor != _pmt_idx))
                 {
                     con_scroll_fwd(0xFFFFFFFFu);
                     _pmt_delete_selection();

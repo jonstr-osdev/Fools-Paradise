@@ -421,8 +421,11 @@ u32 doc_blob_read_bytes(const doc_buffer_t *buf, u32 anchor_row, u32 blob_idx,
                             continue;
                         }
                     }
+                    /* Reject odd, nonhex and excess payload bytes. */
+                    if (found) return 0;
                     c++;
                 }
+                if (found && c == ln->len) return 0;
                 if (c < ln->len && ln->text[c] == '"')
                 {
                     c++;
@@ -432,7 +435,7 @@ u32 doc_blob_read_bytes(const doc_buffer_t *buf, u32 anchor_row, u32 blob_idx,
             c++;
         }
     }
-    return out_cnt;
+    return 0; /* missing closing parenthesis */
 }
 
 bool doc_blob_write_bytes(doc_buffer_t *buf, u32 anchor_row, u32 blob_idx,

@@ -10,7 +10,7 @@ Use a fresh test image for this walkthrough. Resource saves create new files and
 
 - Enter submits a command at the active prompt. F2 starts a note, including any text already at the prompt. Enter adds a line in a note. F2 keeps it without compiling it. Esc cancels an edit. Notes participate in Ctrl+Up and Ctrl+Down history.
 - Navigate with the arrows. Type, Backspace or Delete directly on ordinary output. Enter moves down. Type an opening brace before the first line and a closing brace after the last. Enter just after the closing brace or Ctrl+Enter anywhere inside runs the visible block and restores the draft. Printed braces stay inert. F2 explicitly copies the row into a multiline note. Enter on a live Fool compiler diagnostic reopens the associated submission for correction. Esc returns to the draft. A restored diagnostic from a saved file has no live history target.
-- Wrap a note in braces and press Enter after typing the closing brace. For part of a note, hold Shift and use arrows or Home/End to highlight the intended code, then Ctrl+Enter to run the selection. This submits only the selection. Keep the full note with F2 before making a selection if you want to retain the original.
+- Wrap a note in braces and press Enter after typing the closing brace. For part of a note, hold Shift and use arrows or Home/End to highlight the intended code, then Ctrl+Enter to run the selection. This submits only the selection. Ctrl+Up twice recalls the full draft as an inert note. Delete, Backspace and typing replace selected text across lines.
 - Shift+Enter inserts a line even after a closing brace. Ctrl+Enter submits a complete code block from within it. Return on a previously executed closing line reruns that submission. Incomplete braces defer execution.
 
 ### Passing a resource between programs
@@ -89,7 +89,7 @@ python -B scripts/regress/usb_removal.py build/disk-t470.img
 | Host storage, image round trip and guest tests | Both host checks pass and the guest reports 2,214 of 2,214 |
 | Desktop | 67 checks, zero failures including scrollback, abort, debugger, hot patch, living documents and audio during drag |
 | Integrity | 24 PASS lines covering the workflows above |
-| Documents | 39 checks across keyboard editing, asset editing, child lifetime, disk and reboot |
+| Documents | 53 passes including two startup checks repeated on the writable USB copy. Covers keyboard editing, asset editing, child lifetime, disk and reboot |
 | Fool recovery | 21 PASS lines including intentional compile errors followed by successful recovery |
 | Window saves | 9 PASS lines ending in the image viewer stacking check |
 | USB removal | 8 PASS lines ending in ordered disk readback |

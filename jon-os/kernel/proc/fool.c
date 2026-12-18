@@ -2207,6 +2207,63 @@ static uint32_t _pmt_store_history(const char *text)
     return _hist_serial;
 }
 
+/* Only a pair of explicitly typed delimiters promotes screen text.
+ * Keep the screen rows editable and store the compiled copy in history. */
+static char _screen_draft[FOOL_PMT_MAX];
+static size_t _screen_cursor;
+
+static char *_screen_block(int row, int bottom, int column, bool ctrl, int prompt)
+{
+    char line[FOOL_PMT_MAX+1];
+    for (int start=row; start>=0; --start)
+    {
+        if (con_source_at(start)) break;
+        if (con_read_row(start,line,sizeof(line)) >= FOOL_PMT_MAX) break;
+        int first=0;
+        while (line[first]==' ') ++first;
+        if (line[first]!='{' || !con_typed_at(start,first)) continue;
+        size_t total=0;
+        for (int r=start; r<bottom && r-start<FOOL_BLK_MAX_LINES; ++r)
+        {
+            if (con_source_at(r)) break;
+            size_t len=con_read_row(r,line,sizeof(line));
+            if (len>=FOOL_PMT_MAX) break;
+            strcpy(_blk_lines[r-start],line);
+            total+=len+1;
+            blk_scan_t scan;
+            _blk_scan(_blk_lines,r-start+1,&scan);
+            if (scan.depth || scan.close_line<0) continue;
+            if (r<row || (!ctrl && (row!=r || column<=scan.close_col))) break;
+            if (!con_typed_at(r,scan.close_col)) break;
+            const char *tail=line+scan.close_col+1;
+            while (*tail==' ') ++tail;
+            if (*tail==';') ++tail;
+            while (*tail==' ') ++tail;
+            if (*tail && strncmp(tail,"//",2)) break;
+            char *out=malloc(total+1);
+            if (!out) return 0;
+            char *dst=out;
+            for (int i=0; i<=r-start; ++i)
+            {
+                size_t n=strlen(_blk_lines[i]);
+                memcpy(dst,_blk_lines[i],n);
+                dst+=n;
+                *dst++='\n';
+            }
+            *dst=0;
+            strcpy(_screen_draft,_pmt_buf);
+            _screen_cursor=_pmt_idx;
+            _pmt_store_history(out);
+            con_scroll_fwd(0xffffffffu);
+            con_set_cursor(0,prompt);
+            con_clear_row_from(0);
+            dbg_printf("FOOL:SCREEN_BLOCK lines=%d\r\n",r-start+1);
+            return out;
+        }
+    }
+    return 0;
+}
+
 static char *fool_pmt(void *userdata)
 {
     (void)userdata;
@@ -2245,6 +2302,13 @@ static char *fool_pmt(void *userdata)
     _pmt_idx = 0;
     _pmt_sel_anchor = -1;
     _hist_browse = -1;
+    if (_screen_draft[0])
+    {
+        strcpy(_pmt_buf,_screen_draft);
+        _screen_draft[0]=0;
+        _pmt_idx=_screen_cursor;
+        _pmt_redraw();
+    }
 
     for (;;)
     {
@@ -2258,6 +2322,14 @@ static char *fool_pmt(void *userdata)
         uint32_t cur_cx  = con_get_cx();
         /* Wheel scrolling alone does not move the editing cursor. */
         bool roaming = cur_cy < pmt_row;
+        if ((roaming || con_get_sb_offset()) && sc==SC_ENTER &&
+            !(mods & MOD_SHIFT) && !con_source_at(cur_cy))
+        {
+            int bottom=pmt_row+con_get_sb_offset();
+            if (bottom>(int)con_get_rows()) bottom=con_get_rows();
+            char *block=_screen_block(cur_cy,bottom,cur_cx,mods & MOD_CTRL,pmt_row);
+            if (block) return block;
+        }
         /* The bottom screen row is also history while scrolled. Never
          * execute a hidden draft. Enter follows the visible source marker,
          * or returns to the prompt if this row is only output. */

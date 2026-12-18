@@ -47,6 +47,7 @@ static uint32_t con_top  = 0;               /* reserved rows at top   */
 
 typedef struct {
     uint8_t  ch;
+    bool typed; /* Set only by direct screen edits, never by program output. */
     color_t  fg;
     color_t  bg;
 } sb_cell_t;
@@ -248,6 +249,7 @@ static void fb_glyph(uint32_t cx, uint32_t cy, uint8_t ch, uint32_t fg, uint32_t
     {
         con_bind_source(cy, 0);
         sb_cell_t *cell = &live_row(cy)[cx];
+        cell->typed = false;
         cell->ch = ch;
         cell->fg = fg;
         cell->bg = bg;
@@ -386,6 +388,7 @@ static void con_scroll(void)
     for (uint32_t c = 0; c < cols; c++)
     {
         sb_cell_t *cell = &live_row(con_rows - 1)[c];
+        cell->typed = false;
         cell->ch = ' ';
         cell->fg = COL_BLACK;
         cell->bg = COL_BLACK;
@@ -641,6 +644,11 @@ void con_clear_row_from(uint32_t col)
     }
 }
 
+bool con_typed_at(uint32_t row, uint32_t col)
+{
+    return row < con_rows && col < con_cols && col < SB_MAX_COLS && view_row(row)[col].typed;
+}
+
 uint32_t con_read_row(uint32_t row, char *out, uint32_t max_len)
 {
     if (!out || max_len == 0 || row >= con_rows)
@@ -706,6 +714,7 @@ void con_row_insert_char(uint32_t row, uint32_t col, char ch, color_t fg, color_
     {
         r[c] = r[c - 1];
     }
+    r[col].typed = true;
     r[col].ch = (uint8_t)ch;
     r[col].fg = fg;
     r[col].bg = bg;
@@ -724,6 +733,7 @@ void con_row_delete_char(uint32_t row, uint32_t col)
     {
         r[c] = r[c + 1];
     }
+    r[cols - 1].typed = false;
     r[cols - 1].ch = ' ';
     r[cols - 1].fg = con_fg;
     r[cols - 1].bg = con_bg;

@@ -9,6 +9,7 @@
 *//*************************************************************************************/
 
 #include "video/console.h"
+#include "proc/document.h"
 #include "video/font_scale.h"
 #include "video/canvas.h"
 #include "video/compositor.h"
@@ -298,6 +299,7 @@ void con_render(void)
     for (uint32_t r = 0; r < con_rows; r++)
     {
         const sb_cell_t *src = view_row(r);
+        const u32 *strip = doc_strip(con_source_at(r), cell_h);
         bool marked = selected && (uint32_t)(con_source_at(r) >> 32) == selected;
         sb_cell_t *dst = &shown_cells[r * SB_MAX_COLS];
 
@@ -306,7 +308,8 @@ void con_render(void)
             /* Highlight source extent without inserting characters into text. */
             sb_cell_t cell = src[c];
             if (!c && marked) { cell.bg = 0x006040; }
-            if (_cell_same(&cell, &dst[c]))
+            bool preview = strip && (c+1)*cell_w <= DOC_W;
+            if (!preview && _cell_same(&cell, &dst[c]))
             {
                 continue;
             }
@@ -319,6 +322,12 @@ void con_render(void)
                                    g_pitch / sizeof(uint32_t), px, py,
                                    glyph, cell.fg, cell.bg);
             dst[c] = cell;
+            if (preview && px + cell_w <= g_width && py + cell_h <= g_height)
+            {
+                for (u32 y=0;y<cell_h;++y)
+                    memcpy((u32 *)g_fb+(py+y)*(g_pitch/4)+px,strip+y*DOC_W+px,cell_w*4);
+                dst[c].ch = 0xff; /* repaint the exposed cells after scroll */
+            }
 
             if (px < x1)
             {
@@ -455,6 +464,7 @@ void con_putchar(char c)
         }
     }
 
+    doc_capture(c);
     if (c == '\n') 
     {
         con_cx = 0;

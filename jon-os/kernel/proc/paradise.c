@@ -81,41 +81,7 @@ extern void canvas_blit_scaled_clipped(canvas_t *c, int32_t dx, int32_t dy,
                                        uint32_t scale,
                                        int32_t vp_x, int32_t vp_y, int32_t vp_w, int32_t vp_h);
 
-/* Phase 4.4 C mirror structs (must match /lib/gfx/assets.mosl; NO FP/SSE types) */
-typedef struct {
-    u16  w;
-    u16  h;
-    u32  flags;
-    u32 *pixels;
-} para_sprite_t;
-_Static_assert(sizeof(para_sprite_t) == 16, "para_sprite_t ABI");
-
-typedef struct {
-    i16 x;
-    i16 y;
-    i16 z;
-    u16 _pad;
-} para_mesh_vert_t;
-_Static_assert(sizeof(para_mesh_vert_t) == 8, "para_mesh_vert_t ABI");
-
-typedef struct {
-    u16 i0;
-    u16 i1;
-    u16 i2;
-    u16 _pad;
-    u32 color;
-} para_mesh_tri_t;
-_Static_assert(sizeof(para_mesh_tri_t) == 12, "para_mesh_tri_t ABI");
-
-typedef struct {
-    u16               vert_count;
-    u16               tri_count;
-    u32               flags;
-    para_mesh_vert_t *verts;
-    para_mesh_tri_t  *tris;
-} para_mesh3d_t;
-_Static_assert(sizeof(para_mesh3d_t) == 24, "para_mesh3d_t ABI");
-
+#include "proc/document.h"
 #define PARA_MAX_MESH_STATES 16
 #define PARA_OUTPUT_CAP      4096
 #define PARA_MAX_TABS        8
@@ -324,6 +290,8 @@ ed_line_t *ed_line_create(u32 initial_cap)
         return (0);
     }
     memset(ln, 0, sizeof(ed_line_t));
+    static u32 serial;
+    ln->uid = __atomic_add_fetch(&serial, 1, __ATOMIC_RELAXED);
     ln->text = (char *)calloc(initial_cap, 1);
     ln->fg   = (u8 *)calloc(initial_cap, 1);
     if (!ln->text || !ln->fg)
@@ -470,23 +438,6 @@ static void _doc_append_blank_line(doc_buffer_t *buf)
 /*  Visual row mapping & asset fold/drawer metadata                     */
 /* ==================================================================== */
 
-static bool _str_contains_lit(const char *hay, u32 hay_len, const char *needle)
-{
-    u32 nlen = (u32)strlen(needle);
-    if (!hay || nlen == 0 || hay_len < nlen)
-    {
-        return false;
-    }
-    for (u32 i = 0; i + nlen <= hay_len; i++)
-    {
-        if (memcmp(hay + i, needle, nlen) == 0)
-        {
-            return true;
-        }
-    }
-    return false;
-}
-
 static u32 _line_vis_height(const ed_line_t *ln)
 {
     if (!ln || ln->fold_hidden)
@@ -588,53 +539,6 @@ static bool _vrow_to_doc_hit(const doc_buffer_t *buf, u32 vrow,
     return false;
 }
 
-static u8 _detect_para_tag(const ed_line_t *ln, u8 *out_rows)
-{
-    if (!ln || !ln->text || ln->len == 0)
-    {
-        return ED_DRAWER_NONE;
-    }
-    u32 i = 0;
-    while (i < ln->len && (ln->text[i] == ' ' || ln->text[i] == '\t'))
-    {
-        i++;
-    }
-    if (i + 2 >= ln->len || ln->text[i] != '/' || ln->text[i + 1] != '/')
-    {
-        return ED_DRAWER_NONE;
-    }
-    i += 2;
-    while (i < ln->len && (ln->text[i] == ' ' || ln->text[i] == '\t'))
-    {
-        i++;
-    }
-    if (i + 13 <= ln->len && memcmp(ln->text + i, "@para:sprite ", 13) == 0)
-    {
-        if (out_rows)
-        {
-            *out_rows = 12;
-        }
-        return ED_DRAWER_SPRITE;
-    }
-    if (i + 13 <= ln->len && memcmp(ln->text + i, "@para:mesh3d ", 13) == 0)
-    {
-        if (out_rows)
-        {
-            *out_rows = 12;
-        }
-        return ED_DRAWER_MESH3D;
-    }
-    if (i + 11 <= ln->len && memcmp(ln->text + i, "@para:wave ", 11) == 0)
-    {
-        if (out_rows)
-        {
-            *out_rows = 8;
-        }
-        return ED_DRAWER_WAVEFORM;
-    }
-    return ED_DRAWER_NONE;
-}
-
 static void _doc_refresh_assets_buf(doc_buffer_t *buf, bool raw_open)
 {
     if (!buf || buf->line_count == 0)
@@ -646,7 +550,7 @@ static void _doc_refresh_assets_buf(doc_buffer_t *buf, bool raw_open)
     bool has_para_anchor = false;
     u8   anchor_kind = ED_DRAWER_NONE;
     bool in_raw_blob = false;
-    u32 next_asset_id = 0;
+
     u32 cur_asset_id = 0;
 
     for (u32 r = 0; r < buf->line_count; r++)
@@ -665,7 +569,7 @@ static void _doc_refresh_assets_buf(doc_buffer_t *buf, bool raw_open)
         ln->fold_hidden = 0;
         ln->asset_id = 0;
 
-        if (_str_contains_lit(ln->text, ln->len, "PARADISE_ASSETS_BEGIN"))
+        if (doc_str_contains_lit(ln->text, ln->len, "PARADISE_ASSETS_BEGIN"))
         {
             in_assets = true;
             has_para_anchor = false;
@@ -674,7 +578,7 @@ static void _doc_refresh_assets_buf(doc_buffer_t *buf, bool raw_open)
             cur_asset_id = 0;
             continue;
         }
-        if (_str_contains_lit(ln->text, ln->len, "PARADISE_ASSETS_END"))
+        if (doc_str_contains_lit(ln->text, ln->len, "PARADISE_ASSETS_END"))
         {
             in_assets = false;
             has_para_anchor = false;
@@ -685,10 +589,10 @@ static void _doc_refresh_assets_buf(doc_buffer_t *buf, bool raw_open)
         }
 
         u8 drows = 0;
-        u8 dkind = _detect_para_tag(ln, &drows);
+        u8 dkind = doc_detect_para_tag(ln, &drows);
         if (dkind != ED_DRAWER_NONE)
         {
-            cur_asset_id = ++next_asset_id;
+            cur_asset_id = ln->uid;
             has_para_anchor = true;
             anchor_kind = dkind;
             in_raw_blob = false;
@@ -705,7 +609,7 @@ static void _doc_refresh_assets_buf(doc_buffer_t *buf, bool raw_open)
             /* raw (anchor-less) blob inside the assets region */
             ln->asset_id = cur_asset_id;
             {
-                bool starts_blob = _str_contains_lit(ln->text, ln->len, "__blob(");
+                bool starts_blob = doc_str_contains_lit(ln->text, ln->len, "__blob(");
                 if (starts_blob)
                 {
                     in_raw_blob = true;
@@ -717,7 +621,7 @@ static void _doc_refresh_assets_buf(doc_buffer_t *buf, bool raw_open)
                     {
                         ln->fold_hidden = 1;
                     }
-                    if (_str_contains_lit(ln->text, ln->len, ");"))
+                    if (doc_str_contains_lit(ln->text, ln->len, ");"))
                     {
                         in_raw_blob = false;
                     }
@@ -726,10 +630,10 @@ static void _doc_refresh_assets_buf(doc_buffer_t *buf, bool raw_open)
         }
         else if (has_para_anchor)
         {
-            bool is_body = _str_contains_lit(ln->text, ln->len, "__blob(")
-                        || _str_contains_lit(ln->text, ln->len, ");")
-                        || _str_contains_lit(ln->text, ln->len, "sprite_t")
-                        || _str_contains_lit(ln->text, ln->len, "mesh3d_t")
+            bool is_body = doc_str_contains_lit(ln->text, ln->len, "__blob(")
+                        || doc_str_contains_lit(ln->text, ln->len, ");")
+                        || doc_str_contains_lit(ln->text, ln->len, "sprite_t")
+                        || doc_str_contains_lit(ln->text, ln->len, "mesh3d_t")
                         || in_raw_blob;
             if (!is_body)
             {
@@ -750,11 +654,11 @@ static void _doc_refresh_assets_buf(doc_buffer_t *buf, bool raw_open)
                 {
                     ln->fold_hidden = 1;
                 }
-                if (_str_contains_lit(ln->text, ln->len, "__blob("))
+                if (doc_str_contains_lit(ln->text, ln->len, "__blob("))
                 {
                     in_raw_blob = true;
                 }
-                if (_str_contains_lit(ln->text, ln->len, ");"))
+                if (doc_str_contains_lit(ln->text, ln->len, ");"))
                 {
                     in_raw_blob = false;
                     if (anchor_kind == ED_DRAWER_WAVEFORM)
@@ -764,8 +668,8 @@ static void _doc_refresh_assets_buf(doc_buffer_t *buf, bool raw_open)
                         cur_asset_id = 0;
                     }
                 }
-                if (_str_contains_lit(ln->text, ln->len, "sprite_t")
-                    || _str_contains_lit(ln->text, ln->len, "mesh3d_t"))
+                if (doc_str_contains_lit(ln->text, ln->len, "sprite_t")
+                    || doc_str_contains_lit(ln->text, ln->len, "mesh3d_t"))
                 {
                     has_para_anchor = false;
                     anchor_kind = ED_DRAWER_NONE;
@@ -1511,7 +1415,7 @@ static bool _doc_path(char out[256], const char *path)
 }
 
 /* Fill a private document first. A failed read must never replace a tab. */
-static bool doc_load_fpfs(doc_buffer_t *dst, const char *filename)
+bool doc_load_fpfs(doc_buffer_t *dst, const char *filename)
 {
     task_t *me = task_current();
     fpfs_dirent_t ent;
@@ -1614,8 +1518,10 @@ static bool doc_load_fpfs(doc_buffer_t *dst, const char *filename)
     return true;
 }
 
-static int doc_save_fpfs(doc_buffer_t *buf, const char *filename)
+int doc_save_fpfs(doc_buffer_t *buf, const char *filename, u32 expected_mount, u32 expected_lba)
 {
+    /* Hold through comparison, replacement and the new identity lookup. */
+    FPFS_WRITE_SCOPE();
     uint32_t generation = fpfs_mount_generation();
     dbg_printf("PARADISE:SAVE: filename='%s' lines=%u\r\n",
               filename ? filename : "(null)", buf->line_count);
@@ -1623,12 +1529,13 @@ static int doc_save_fpfs(doc_buffer_t *buf, const char *filename)
     char path[256];
     if (!_doc_path(path, filename)) { return -1; }
     bool same = buf->filename[0] && !strcmp(path, buf->filename);
-    if (same && buf->mount_id != generation) { return -2; }
+    if (expected_mount != generation || (same && buf->mount_id != generation)) { return -2; }
 
     /* Compare bytes even when an in-place writer kept size and LBA unchanged.
      * Reject binary overwrite targets in Save As as well as on open. */
     fpfs_dirent_t ent;
     int found = fpfs_resolve_path(path, 0, 0, &ent);
+    if (expected_lba ? (found != 0 || ent.start_lba != expected_lba) : found == 0) { return -2; }
     if (found == 0)
     {
         if ((ent.flags & FPFS_FLAG_DIR) || ent.size > 0x7fffffffu) { return -1; }
@@ -1703,7 +1610,7 @@ static int doc_save_fpfs(doc_buffer_t *buf, const char *filename)
 
     dbg_printf("PARADISE:SAVE: dir_lba=%u dir_secs=%u basename='%s' size=%u\r\n",
               dir_lba, dir_secs, basename, pos);
-    int rc = fpfs_save(dir_lba, dir_secs, basename, flat, pos, generation);
+    int rc = fpfs_save_path_if(path, flat, pos, generation, expected_lba);
     if (!rc && (generation != fpfs_mount_generation() || fpfs_find(dir_lba, dir_secs, basename, &ent))) { rc = -1; }
 
     dbg_printf("PARADISE:SAVE: fpfs_write rc=%d read_only=%d\r\n", rc, fpfs_is_read_only());
@@ -2323,7 +2230,7 @@ static void _edit_paste(paradise_state_t *s, doc_buffer_t *buf)
     if (g_clipboard_buf && g_clipboard_len > 0)
     {
         if (buf->cursor_col > 0
-            && _str_contains_lit(g_clipboard_buf, g_clipboard_len, "// @para:"))
+            && doc_str_contains_lit(g_clipboard_buf, g_clipboard_len, "// @para:"))
         {
             doc_split_line(buf);
         }
@@ -3987,17 +3894,17 @@ static void _split_browser_seed(const char *path, char *dir_out, uint32_t dir_ca
     }
 }
 
-static int _browser_path_exists(const char *path)
+/* Do not hold the writer guard while waiting for a human decision. Bind
+ * that decision to the mounted disk and file seen before the prompt. */
+static bool _confirm_destination(const char *path, u32 *mount, u32 *lba)
 {
     task_t *me = task_current();
     fpfs_dirent_t existing;
-
-    if (!path || !path[0])
-    {
-        return 0;
-    }
-
-    return fpfs_resolve_path(path, me->cwd_lba, me->cwd_secs, &existing) == 0;
+    *mount = fpfs_mount_generation();
+    *lba = 0;
+    if (fpfs_resolve_path(path, me->cwd_lba, me->cwd_secs, &existing) != 0) { return true; }
+    *lba = existing.start_lba;
+    return win_confirm("Overwrite?", "File already exists. Overwrite?");
 }
 
 static int _confirm_document_replace(doc_buffer_t *buf)
@@ -4095,7 +4002,7 @@ static void _save_as_dialog(paradise_state_t *s)
     file_browser_result_t result;
     char dir_seed[FILE_BROWSER_PATH_MAX];
     char name_seed[FILE_BROWSER_NAME_MAX];
-    int do_save;
+    u32 expected_mount, expected_lba;
 
     if (!buf)
     {
@@ -4120,18 +4027,9 @@ static void _save_as_dialog(paradise_state_t *s)
     {
         return;
     }
-    do_save = 1;
-    if (_browser_path_exists(result.path))
-    {
-        do_save = win_confirm("Overwrite?",
-                              "File already exists. Overwrite?");
-    }
-    if (!do_save)
-    {
-        return;
-    }
+    if (!_confirm_destination(result.path, &expected_mount, &expected_lba)) { return; }
 
-    int rc = doc_save_fpfs(buf, result.path);
+    int rc = doc_save_fpfs(buf, result.path, expected_mount, expected_lba);
     if (rc < 0)
     {
         _save_failed(s, rc);
@@ -4226,13 +4124,13 @@ static void _menu_action_new_from_template(void *ctx)
                   "The destination must not replace the template.");
         return;
     }
-    if (_browser_path_exists(destination.path)
-        && !win_confirm("Overwrite?", "File already exists. Overwrite?"))
+    u32 expected_mount, expected_lba;
+    if (!_confirm_destination(destination.path, &expected_mount, &expected_lba))
     {
         doc_buffer_destroy(template_buf);
         return;
     }
-    if (doc_save_fpfs(template_buf, destination.path) != 0)
+    if (doc_save_fpfs(template_buf, destination.path, expected_mount, expected_lba) != 0)
     {
         doc_buffer_destroy(template_buf);
         win_alert("Create Failed", "Could not save the new document.");
@@ -4282,7 +4180,7 @@ static void _menu_action_save(void *ctx)
               (void *)buf, (buf && buf->filename[0]) ? buf->filename : "(empty)");
     if (buf && buf->filename[0])
     {
-        int rc = doc_save_fpfs(buf, buf->filename);
+        int rc = doc_save_fpfs(buf, buf->filename, buf->mount_id, buf->file_lba);
         if (rc < 0)
         {
             _save_failed(s, rc);
@@ -4988,10 +4886,13 @@ static void _dbg_clear_ui_state(paradise_state_t *s)
 
 static void _dbg_action_run_no_debug(paradise_state_t *s)
 {
-    if (s && s->active_buf)
+    if (!s || !s->active_buf) { return; }
+    if (_tab_child_alive(s) && s->debug_buf && s->active_buf != s->debug_buf)
     {
-        _f4_spawn(s->active_buf);
+        snprintf(s->status_msg, sizeof(s->status_msg), "Switch to the running tab or press F6 to stop it.");
+        return;
     }
+    _f4_spawn(s->active_buf);
 }
 
 static void _dbg_action_start_continue(paradise_state_t *s)
@@ -5950,211 +5851,25 @@ static void _menu_bar_populate(paradise_state_t *s)
 /*  Phase 4.4: Living Documents, Inline Drawers & Comment Chips         */
 /* ==================================================================== */
 
+/* MOSL sprites store ARGB. Canvas color keys are unrelated to alpha. */
 static const u32 _para_palette[16] = {
-    CANVAS_TRANSPARENT,
-    COLOR_RGB(0x00, 0x00, 0x00),
-    COLOR_RGB(0xFF, 0xFF, 0xFF),
-    COLOR_RGB(0xDD, 0x44, 0x44),
-    COLOR_RGB(0x44, 0xDD, 0x66),
-    COLOR_RGB(0x33, 0x88, 0xFF),
-    COLOR_RGB(0xFF, 0xDD, 0x33),
-    COLOR_RGB(0xFF, 0x88, 0x22),
-    COLOR_RGB(0xCC, 0x44, 0xCC),
-    COLOR_RGB(0x44, 0xDD, 0xDD),
-    COLOR_RGB(0x88, 0x55, 0x22),
-    COLOR_RGB(0x77, 0x77, 0x77),
-    COLOR_RGB(0xBB, 0xBB, 0xBB),
-    COLOR_RGB(0xFF, 0x99, 0xAA),
-    COLOR_RGB(0xAA, 0xFF, 0x66),
-    COLOR_RGB(0x4E, 0xC9, 0xB0),
+    0,
+    0xFF000000u | COLOR_RGB(0x00, 0x00, 0x00),
+    0xFF000000u | COLOR_RGB(0xFF, 0xFF, 0xFF),
+    0xFF000000u | COLOR_RGB(0xDD, 0x44, 0x44),
+    0xFF000000u | COLOR_RGB(0x44, 0xDD, 0x66),
+    0xFF000000u | COLOR_RGB(0x33, 0x88, 0xFF),
+    0xFF000000u | COLOR_RGB(0xFF, 0xDD, 0x33),
+    0xFF000000u | COLOR_RGB(0xFF, 0x88, 0x22),
+    0xFF000000u | COLOR_RGB(0xCC, 0x44, 0xCC),
+    0xFF000000u | COLOR_RGB(0x44, 0xDD, 0xDD),
+    0xFF000000u | COLOR_RGB(0x88, 0x55, 0x22),
+    0xFF000000u | COLOR_RGB(0x77, 0x77, 0x77),
+    0xFF000000u | COLOR_RGB(0xBB, 0xBB, 0xBB),
+    0xFF000000u | COLOR_RGB(0xFF, 0x99, 0xAA),
+    0xFF000000u | COLOR_RGB(0xAA, 0xFF, 0x66),
+    0xFF000000u | COLOR_RGB(0x4E, 0xC9, 0xB0),
 };
-
-/* 65-entry Q8.8 sine LUT over [0 .. 90 deg] (angle 0..64 -> 0..256) */
-static const i16 _sin65[65] = {
-      0,   6,  13,  19,  25,  31,  38,  44,
-     50,  56,  62,  68,  74,  80,  86,  92,
-     98, 104, 110, 115, 121, 126, 132, 137,
-    142, 148, 153, 158, 162, 167, 172, 177,
-    181, 185, 189, 194, 198, 201, 205, 209,
-    212, 216, 219, 222, 225, 228, 231, 233,
-    237, 239, 241, 243, 245, 247, 249, 250,
-    252, 253, 254, 255, 255, 255, 256, 256,
-    256
-};
-
-static i32 _sin_q8(i32 ang)
-{
-    u32 a = (u32)(ang & 255);
-    u32 q = (a >> 6) & 3u;
-    u32 idx = a & 63u;
-    if (q == 0)
-    {
-        return (i32)_sin65[idx];
-    }
-    if (q == 1)
-    {
-        return (i32)_sin65[64u - idx];
-    }
-    if (q == 2)
-    {
-        return -(i32)_sin65[idx];
-    }
-    return -(i32)_sin65[64u - idx];
-}
-
-static i32 _cos_q8(i32 ang)
-{
-    return _sin_q8(ang + 64);
-}
-
-static void _dr_pixel(canvas_t *sub, i32 off_x, i32 off_y, i32 lx, i32 ly, u32 col)
-{
-    if (!sub)
-    {
-        return;
-    }
-    i32 x = lx - off_x;
-    i32 y = ly - off_y;
-    if (x < 0 || y < 0 || x >= (i32)sub->w || y >= (i32)sub->h)
-    {
-        return;
-    }
-    canvas_pixel(sub, (u32)x, (u32)y, col);
-}
-
-static void _dr_fill_rect(canvas_t *sub, i32 off_x, i32 off_y,
-                          i32 lx, i32 ly, i32 rw, i32 rh, u32 col)
-{
-    if (!sub || rw <= 0 || rh <= 0)
-    {
-        return;
-    }
-    i32 x0 = lx - off_x;
-    i32 y0 = ly - off_y;
-    i32 x1 = x0 + rw;
-    i32 y1 = y0 + rh;
-    if (x0 < 0)
-    {
-        x0 = 0;
-    }
-    if (y0 < 0)
-    {
-        y0 = 0;
-    }
-    if (x1 > (i32)sub->w)
-    {
-        x1 = (i32)sub->w;
-    }
-    if (y1 > (i32)sub->h)
-    {
-        y1 = (i32)sub->h;
-    }
-    if (x1 > x0 && y1 > y0)
-    {
-        canvas_fill_rect(sub, (u32)x0, (u32)y0, (u32)(x1 - x0), (u32)(y1 - y0), col);
-    }
-}
-
-static void _dr_rect(canvas_t *sub, i32 off_x, i32 off_y,
-                     i32 lx, i32 ly, i32 rw, i32 rh, u32 col)
-{
-    if (rw <= 0 || rh <= 0)
-    {
-        return;
-    }
-    _dr_fill_rect(sub, off_x, off_y, lx, ly, rw, 1, col);
-    _dr_fill_rect(sub, off_x, off_y, lx, ly + rh - 1, rw, 1, col);
-    _dr_fill_rect(sub, off_x, off_y, lx, ly, 1, rh, col);
-    _dr_fill_rect(sub, off_x, off_y, lx + rw - 1, ly, 1, rh, col);
-}
-
-static void _dr_line(canvas_t *sub, i32 off_x, i32 off_y,
-                     i32 x0, i32 y0, i32 x1, i32 y1, u32 col)
-{
-    i32 dx = x1 - x0;
-    i32 dy = y1 - y0;
-    i32 sx = (dx >= 0) ? 1 : -1;
-    i32 sy = (dy >= 0) ? 1 : -1;
-    if (dx < 0)
-    {
-        dx = -dx;
-    }
-    if (dy < 0)
-    {
-        dy = -dy;
-    }
-    i32 err = dx - dy;
-    i32 steps = dx + dy + 2;
-    while (steps-- > 0)
-    {
-        _dr_pixel(sub, off_x, off_y, x0, y0, col);
-        if (x0 == x1 && y0 == y1)
-        {
-            break;
-        }
-        i32 e2 = err * 2;
-        if (e2 > -dy)
-        {
-            err -= dy;
-            x0 += sx;
-        }
-        if (e2 < dx)
-        {
-            err += dx;
-            y0 += sy;
-        }
-    }
-}
-
-static void _dr_fill_tri(canvas_t *sub, i32 off_x, i32 off_y,
-                         i32 x0, i32 y0, i32 x1, i32 y1, i32 x2, i32 y2,
-                         u32 fill_col)
-{
-    if (y0 > y1)
-    {
-        i32 tx = x0, ty = y0;
-        x0 = x1; y0 = y1;
-        x1 = tx; y1 = ty;
-    }
-    if (y0 > y2)
-    {
-        i32 tx = x0, ty = y0;
-        x0 = x2; y0 = y2;
-        x2 = tx; y2 = ty;
-    }
-    if (y1 > y2)
-    {
-        i32 tx = x1, ty = y1;
-        x1 = x2; y1 = y2;
-        x2 = tx; y2 = ty;
-    }
-    i32 total_h = y2 - y0;
-    if (total_h <= 0)
-    {
-        return;
-    }
-
-    for (i32 y = y0; y <= y2; y++)
-    {
-        bool second_half = (y > y1 || y1 == y0);
-        i32 seg_h = second_half ? (y2 - y1) : (y1 - y0);
-        if (seg_h <= 0)
-        {
-            seg_h = 1;
-        }
-        i32 ax = x0 + ((x2 - x0) * (y - y0)) / total_h;
-        i32 bx = second_half
-               ? (x1 + ((x2 - x1) * (y - y1)) / seg_h)
-               : (x0 + ((x1 - x0) * (y - y0)) / seg_h);
-        if (ax > bx)
-        {
-            i32 tmp = ax;
-            ax = bx;
-            bx = tmp;
-        }
-        _dr_fill_rect(sub, off_x, off_y, ax, y, (bx - ax) + 1, 1, fill_col);
-    }
-}
 
 static void _dr_text(canvas_t *sub, i32 off_x, i32 off_y,
                      i32 lx, i32 ly, const char *str, u32 fg, u32 bg)
@@ -6179,23 +5894,6 @@ static void _dr_text(canvas_t *sub, i32 off_x, i32 off_y,
             canvas_glyph_px(sub, (u32)gx, (u32)sy, (u8)str[i], fg, bg);
         }
     }
-}
-
-static i32 _hex_nibble(char c)
-{
-    if (c >= '0' && c <= '9')
-    {
-        return c - '0';
-    }
-    if (c >= 'a' && c <= 'f')
-    {
-        return 10 + (c - 'a');
-    }
-    if (c >= 'A' && c <= 'F')
-    {
-        return 10 + (c - 'A');
-    }
-    return -1;
 }
 
 static bool _parse_i64_tok(const char *s, u32 len, i64 *out_val)
@@ -6241,7 +5939,7 @@ static bool _parse_i64_tok(const char *s, u32 len, i64 *out_val)
         }
         while (i < len)
         {
-            i32 nib = _hex_nibble(s[i]);
+            i32 nib = doc_hex_nibble(s[i]);
             if (nib < 0)
             {
                 return false;
@@ -6264,260 +5962,6 @@ static bool _parse_i64_tok(const char *s, u32 len, i64 *out_val)
     }
     *out_val = neg ? -(i64)acc : (i64)acc;
     return true;
-}
-
-static bool _parse_para_anchor(const ed_line_t *ln, const char *prefix,
-                               char *name_out, u32 name_cap,
-                               u32 *out_a, u32 *out_b)
-{
-    if (!ln || !ln->text || !prefix)
-    {
-        return false;
-    }
-    u32 plen = (u32)strlen(prefix);
-    u32 pos = 0;
-    while (pos + plen <= ln->len)
-    {
-        if (memcmp(ln->text + pos, prefix, plen) == 0)
-        {
-            break;
-        }
-        pos++;
-    }
-    if (pos + plen > ln->len)
-    {
-        return false;
-    }
-    pos += plen;
-    while (pos < ln->len && (ln->text[pos] == ' ' || ln->text[pos] == '\t'))
-    {
-        pos++;
-    }
-    u32 nstart = pos;
-    while (pos < ln->len && ln->text[pos] != ' ' && ln->text[pos] != '\t')
-    {
-        pos++;
-    }
-    u32 nlen = pos - nstart;
-    if (nlen == 0)
-    {
-        return false;
-    }
-    if (name_out && name_cap > 0)
-    {
-        u32 cp = (nlen < name_cap - 1) ? nlen : (name_cap - 1);
-        memcpy(name_out, ln->text + nstart, cp);
-        name_out[cp] = '\0';
-    }
-
-    u32 a = 0;
-    u32 b = 0;
-    while (pos < ln->len && (ln->text[pos] == ' ' || ln->text[pos] == '\t'))
-    {
-        pos++;
-    }
-    u32 astart = pos;
-    while (pos < ln->len && ln->text[pos] >= '0' && ln->text[pos] <= '9')
-    {
-        a = a * 10u + (u32)(ln->text[pos] - '0');
-        pos++;
-    }
-    if (pos == astart)
-    {
-        return false;
-    }
-    if (out_a)
-    {
-        *out_a = a;
-    }
-    if (out_b)
-    {
-        while (pos < ln->len && (ln->text[pos] == ' ' || ln->text[pos] == '\t'))
-        {
-            pos++;
-        }
-        u32 bstart = pos;
-        while (pos < ln->len && ln->text[pos] >= '0' && ln->text[pos] <= '9')
-        {
-            b = b * 10u + (u32)(ln->text[pos] - '0');
-            pos++;
-        }
-        *out_b = (pos > bstart) ? b : 0;
-    }
-    return true;
-}
-
-static u32 _blob_read_bytes(const doc_buffer_t *buf, u32 anchor_row, u32 blob_idx,
-                            u8 *out_bytes, u32 max_bytes)
-{
-    if (!buf || !out_bytes || max_bytes == 0 || anchor_row + 1 >= buf->line_count)
-    {
-        return 0;
-    }
-    u32 cur_blob = 0;
-    bool in_blob = false;
-    bool found = false;
-    u32 out_cnt = 0;
-
-    for (u32 r = anchor_row + 1; r < buf->line_count; r++)
-    {
-        ed_line_t *ln = buf->lines[r];
-        if (!ln)
-        {
-            continue;
-        }
-        if (_str_contains_lit(ln->text, ln->len, "PARADISE_ASSETS_END")
-            || _detect_para_tag(ln, (0)) != ED_DRAWER_NONE)
-        {
-            break;
-        }
-
-        u32 c = 0;
-        while (c < ln->len)
-        {
-            if (!in_blob)
-            {
-                if (c + 7 <= ln->len && memcmp(ln->text + c, "__blob(", 7) == 0)
-                {
-                    in_blob = true;
-                    found = (cur_blob == blob_idx);
-                    c += 7;
-                    continue;
-                }
-                c++;
-                continue;
-            }
-
-            if (ln->text[c] == ')')
-            {
-                if (found)
-                {
-                    return out_cnt;
-                }
-                in_blob = false;
-                cur_blob++;
-                c++;
-                continue;
-            }
-            if (ln->text[c] == '"')
-            {
-                c++;
-                while (c < ln->len && ln->text[c] != '"')
-                {
-                    if (found && c + 1 < ln->len && ln->text[c + 1] != '"')
-                    {
-                        i32 hi = _hex_nibble(ln->text[c]);
-                        i32 lo = _hex_nibble(ln->text[c + 1]);
-                        if (hi >= 0 && lo >= 0 && out_cnt < max_bytes)
-                        {
-                            out_bytes[out_cnt++] = (u8)((hi << 4) | lo);
-                            c += 2;
-                            continue;
-                        }
-                    }
-                    c++;
-                }
-                if (c < ln->len && ln->text[c] == '"')
-                {
-                    c++;
-                }
-                continue;
-            }
-            c++;
-        }
-    }
-    return out_cnt;
-}
-
-static bool _blob_write_bytes(doc_buffer_t *buf, u32 anchor_row, u32 blob_idx,
-                              u32 byte_off, const u8 *in_bytes, u32 count)
-{
-    if (!buf || !in_bytes || count == 0 || anchor_row + 1 >= buf->line_count)
-    {
-        return false;
-    }
-    static const char hex[] = "0123456789ABCDEF";
-    u32 cur_blob = 0;
-    bool in_blob = false;
-    bool found = false;
-    u32 cur_byte = 0;
-    bool any_written = false;
-
-    for (u32 r = anchor_row + 1; r < buf->line_count; r++)
-    {
-        ed_line_t *ln = buf->lines[r];
-        if (!ln)
-        {
-            continue;
-        }
-        if (_str_contains_lit(ln->text, ln->len, "PARADISE_ASSETS_END")
-            || _detect_para_tag(ln, (0)) != ED_DRAWER_NONE)
-        {
-            break;
-        }
-
-        u32 c = 0;
-        while (c < ln->len)
-        {
-            if (!in_blob)
-            {
-                if (c + 7 <= ln->len && memcmp(ln->text + c, "__blob(", 7) == 0)
-                {
-                    in_blob = true;
-                    found = (cur_blob == blob_idx);
-                    c += 7;
-                    continue;
-                }
-                c++;
-                continue;
-            }
-
-            if (ln->text[c] == ')')
-            {
-                if (found)
-                {
-                    return any_written;
-                }
-                in_blob = false;
-                cur_blob++;
-                c++;
-                continue;
-            }
-            if (ln->text[c] == '"')
-            {
-                c++;
-                while (c < ln->len && ln->text[c] != '"')
-                {
-                    if (found && c + 1 < ln->len && ln->text[c + 1] != '"')
-                    {
-                        i32 hi = _hex_nibble(ln->text[c]);
-                        i32 lo = _hex_nibble(ln->text[c + 1]);
-                        if (hi >= 0 && lo >= 0)
-                        {
-                            if (cur_byte >= byte_off && cur_byte < byte_off + count)
-                            {
-                                u8 b = in_bytes[cur_byte - byte_off];
-                                ln->text[c] = hex[(b >> 4) & 0xF];
-                                ln->text[c + 1] = hex[b & 0xF];
-                                any_written = true;
-                            }
-                            cur_byte++;
-                            c += 2;
-                            continue;
-                        }
-                    }
-                    c++;
-                }
-                if (c < ln->len && ln->text[c] == '"')
-                {
-                    c++;
-                }
-                continue;
-            }
-            c++;
-        }
-    }
-    return any_written;
 }
 
 static bool _read_sprite_obj(void *obj_ptr, hash_class_t *sc,
@@ -6608,7 +6052,7 @@ static void _sprite_sync_live_child(const char *name, u32 px_x, u32 px_y,
         u64 pixels_addr = 0;
         if (_read_sprite_obj(gv->data_addr, gv->var_class, &sw, &sh, &pixels_addr))
         {
-            if (px_x < sw && px_y < sh)
+            if (sw == expected_w && sh == expected_h && px_x < sw && px_y < sh)
             {
                 u32 *dst = (u32 *)(uintptr_t)pixels_addr;
                 dst[px_y * sw + px_x] = argb;
@@ -6616,21 +6060,6 @@ static void _sprite_sync_live_child(const char *name, u32 px_x, u32 px_y,
         }
     }
 
-    char px_name[96];
-    snprintf(px_name, sizeof(px_name), "%s_px", name);
-    hash_glbl_var_t *gpx = (hash_glbl_var_t *)hash_find(px_name, child->ht, HTT_GLBL_VAR);
-    if (gpx && gpx->data_addr && _dbg_addr_is_safe_ram((u64)(uintptr_t)gpx->data_addr, 8))
-    {
-        u64 buf_addr = *(const u64 *)gpx->data_addr;
-        if (buf_addr && _dbg_addr_is_safe_ram(buf_addr, (u64)expected_w * (u64)expected_h * 4ULL))
-        {
-            if (px_x < expected_w && px_y < expected_h)
-            {
-                u32 *dst = (u32 *)(uintptr_t)buf_addr;
-                dst[px_y * expected_w + px_x] = argb;
-            }
-        }
-    }
 }
 
 static u32 _mesh_state_slot(paradise_state_t *s, u32 asset_id)
@@ -6717,9 +6146,9 @@ static i32 _sprite_cell_px(i32 dr_w, i32 dr_h, u32 sw, u32 sh)
     i32 cy = avail_h / (i32)sh;
     i32 cx = avail_w / (i32)sw;
     i32 cell_px = (cy < cx) ? cy : cx;
-    if (cell_px < 4)
+    if (cell_px < 1)
     {
-        cell_px = 4;
+        cell_px = 1;
     }
     if (cell_px > 14)
     {
@@ -6732,15 +6161,15 @@ static void _dr_draw_header(canvas_t *sub, i32 off_x, i32 off_y, i32 dr_w,
                             const char *hdr, u32 title_fg)
 {
     i32 hdr_h = (i32)FONT_CELL_H + 4;
-    _dr_fill_rect(sub, off_x, off_y, 1, 1, dr_w - 2, hdr_h - 1, 0xFF202838);
+    doc_dr_fill_rect(sub, off_x, off_y, 1, 1, dr_w - 2, hdr_h - 1, 0xFF202838);
     _dr_text(sub, off_x, off_y, 6, 2, hdr, title_fg, 0xFF202838);
 
     i32 btn_x = dr_w - (i32)(4 * FONT_CELL_W) - 4;
     i32 edit_x = btn_x - (i32)(7 * FONT_CELL_W) - 4;
-    _dr_fill_rect(sub, off_x, off_y, edit_x, 2, (i32)(6 * FONT_CELL_W) + 2,
+    doc_dr_fill_rect(sub, off_x, off_y, edit_x, 2, (i32)(6 * FONT_CELL_W) + 2,
                   (i32)FONT_CELL_H, 0xFF3A4458);
     _dr_text(sub, off_x, off_y, edit_x + 2, 2, "[Edit]", 0xFF88DDFF, 0xFF3A4458);
-    _dr_fill_rect(sub, off_x, off_y, btn_x, 2, (i32)(3 * FONT_CELL_W) + 2,
+    doc_dr_fill_rect(sub, off_x, off_y, btn_x, 2, (i32)(3 * FONT_CELL_W) + 2,
                   (i32)FONT_CELL_H, 0xFF3A4458);
     _dr_text(sub, off_x, off_y, btn_x + 2, 2, "[-]", 0xFFFFCC66, 0xFF3A4458);
 }
@@ -6757,23 +6186,16 @@ static void _drawer_render_sprite(paradise_state_t *state, doc_buffer_t *buf,
     u32 sw = _para_mosl_env_u32("PARA_DEF_SPRITE_W", 16, 4, max_w);
     u32 sh = _para_mosl_env_u32("PARA_DEF_SPRITE_H", 16, 4, max_h);
     name[0] = '\0';
-    if (!_parse_para_anchor(buf->lines[anchor_row], "@para:sprite ",
+    if (!doc_parse_para_anchor(buf->lines[anchor_row], "@para:sprite ",
                             name, sizeof(name), &sw, &sh))
     {
         return;
     }
-    if (sw == 0 || sw > max_w)
-    {
-        sw = _para_mosl_env_u32("PARA_DEF_SPRITE_W", 16, 4, max_w);
-    }
-    if (sh == 0 || sh > max_h)
-    {
-        sh = _para_mosl_env_u32("PARA_DEF_SPRITE_H", 16, 4, max_h);
-    }
+    if (!sw || !sh || sw > 64 || sh > 64) { return; }
 
     static u32 px_buf[64 * 64];
     memset(px_buf, 0, sw * sh * sizeof(u32));
-    _blob_read_bytes(buf, anchor_row, 0, (u8 *)px_buf, sw * sh * 4u);
+    doc_blob_read_bytes(buf, anchor_row, 0, (u8 *)px_buf, sw * sh * 4u);
 
     i32 hdr_h = (i32)FONT_CELL_H + 4;
     char hdr[96];
@@ -6784,21 +6206,7 @@ static void _drawer_render_sprite(paradise_state_t *state, doc_buffer_t *buf,
     i32 grid_y = hdr_h + 4;
     i32 cell_px = _sprite_cell_px(dr_w, dr_h, sw, sh);
 
-    for (u32 y = 0; y < sh; y++)
-    {
-        for (u32 x = 0; x < sw; x++)
-        {
-            u32 c = px_buf[y * sw + x];
-            u32 draw_c = (c == CANVAS_TRANSPARENT || (c >> 24) == 0)
-                       ? (((x ^ y) & 1u) ? 0xFF2B2B2B : 0xFF3A3A3A)
-                       : c;
-            _dr_fill_rect(sub, off_x, off_y,
-                          grid_x + (i32)x * cell_px,
-                          grid_y + (i32)y * cell_px,
-                          cell_px - 1, cell_px - 1, draw_c);
-        }
-    }
-
+    doc_draw_sprite(sub, off_x, off_y, grid_x, grid_y, cell_px, sw, sh, px_buf);
     i32 pal_x = grid_x + (i32)sw * cell_px + 12;
     i32 pal_y = grid_y;
     i32 sw_sz = 16;
@@ -6806,15 +6214,15 @@ static void _drawer_render_sprite(paradise_state_t *state, doc_buffer_t *buf,
     {
         i32 px = pal_x + (i32)(i % 4u) * (sw_sz + 3);
         i32 py = pal_y + (i32)(i / 4u) * (sw_sz + 3);
-        u32 sc = (_para_palette[i] == CANVAS_TRANSPARENT) ? 0xFF262626 : _para_palette[i];
-        _dr_fill_rect(sub, off_x, off_y, px, py, sw_sz, sw_sz, sc);
-        if (_para_palette[i] == CANVAS_TRANSPARENT)
+        u32 sc = (_para_palette[i] == 0) ? 0xFF262626 : _para_palette[i];
+        doc_dr_fill_rect(sub, off_x, off_y, px, py, sw_sz, sw_sz, sc);
+        if (_para_palette[i] == 0)
         {
-            _dr_line(sub, off_x, off_y, px + 2, py + 2, px + sw_sz - 3, py + sw_sz - 3, 0xFFFF5555);
+            doc_dr_line(sub, off_x, off_y, px + 2, py + 2, px + sw_sz - 3, py + sw_sz - 3, 0xFFFF5555);
         }
         if (state && state->drawer_sel_color == _para_palette[i])
         {
-            _dr_rect(sub, off_x, off_y, px - 1, py - 1, sw_sz + 2, sw_sz + 2, 0xFFFFFFFF);
+            doc_dr_rect(sub, off_x, off_y, px - 1, py - 1, sw_sz + 2, sw_sz + 2, 0xFFFFFFFF);
         }
     }
 
@@ -6838,7 +6246,7 @@ static void _drawer_render_mesh3d(paradise_state_t *state, doc_buffer_t *buf,
     u32 nv = 0;
     u32 nt = 0;
     name[0] = '\0';
-    if (!_parse_para_anchor(buf->lines[anchor_row], "@para:mesh3d ",
+    if (!doc_parse_para_anchor(buf->lines[anchor_row], "@para:mesh3d ",
                             name, sizeof(name), &nv, &nt))
     {
         return;
@@ -6856,8 +6264,8 @@ static void _drawer_render_mesh3d(paradise_state_t *state, doc_buffer_t *buf,
     static para_mesh_tri_t tris[64];
     memset(verts, 0, nv * sizeof(para_mesh_vert_t));
     memset(tris, 0, nt * sizeof(para_mesh_tri_t));
-    _blob_read_bytes(buf, anchor_row, 0, (u8 *)verts, nv * (u32)sizeof(para_mesh_vert_t));
-    _blob_read_bytes(buf, anchor_row, 1, (u8 *)tris, nt * (u32)sizeof(para_mesh_tri_t));
+    doc_blob_read_bytes(buf, anchor_row, 0, (u8 *)verts, nv * (u32)sizeof(para_mesh_vert_t));
+    doc_blob_read_bytes(buf, anchor_row, 1, (u8 *)tris, nt * (u32)sizeof(para_mesh_tri_t));
 
     u32 slot = state ? _mesh_state_slot(state, buf->lines[anchor_row]->asset_id) : 0;
     i32 yaw = state ? (i32)state->mesh_yaws[slot] : 28;
@@ -6869,76 +6277,8 @@ static void _drawer_render_mesh3d(paradise_state_t *state, doc_buffer_t *buf,
     snprintf(hdr, sizeof(hdr), "Mesh3D %s (%uV/%uT) Drag:Orbit Wheel:Zoom", name, nv, nt);
     _dr_draw_header(sub, off_x, off_y, dr_w, hdr, 0xFF66DD99);
 
-    i32 cy = hdr_h + (dr_h - hdr_h) / 2;
-    i32 cx = dr_w / 2;
-    i32 sy_v = _sin_q8(yaw);
-    i32 cy_v = _cos_q8(yaw);
-    i32 sp_v = _sin_q8(pitch);
-    i32 cp_v = _cos_q8(pitch);
+    doc_draw_mesh(sub, off_x, off_y, dr_w, dr_h, hdr_h, nv, nt, verts, tris, yaw, pitch, zoom);
 
-    i32 sx[64];
-    i32 sy[64];
-    i32 rz[64];
-    for (u32 i = 0; i < nv; i++)
-    {
-        i32 x = (i32)verts[i].x;
-        i32 y = (i32)verts[i].y;
-        i32 z = (i32)verts[i].z;
-        i32 x1 = (x * cy_v + z * sy_v) >> 8;
-        i32 z1 = (-x * sy_v + z * cy_v) >> 8;
-        i32 y2 = (y * cp_v - z1 * sp_v) >> 8;
-        i32 z2 = (y * sp_v + z1 * cp_v) >> 8;
-        i32 dist = 640 - z2;
-        if (dist < 128)
-        {
-            dist = 128;
-        }
-        sx[i] = cx + (x1 * zoom) / dist;
-        sy[i] = cy - (y2 * zoom) / dist;
-        rz[i] = z2;
-    }
-
-    u16 order[64];
-    i32 depth[64];
-    for (u32 t = 0; t < nt; t++)
-    {
-        order[t] = (u16)t;
-        u16 i0 = tris[t].i0 < nv ? tris[t].i0 : 0;
-        u16 i1 = tris[t].i1 < nv ? tris[t].i1 : 0;
-        u16 i2 = tris[t].i2 < nv ? tris[t].i2 : 0;
-        depth[t] = rz[i0] + rz[i1] + rz[i2];
-    }
-    for (u32 i = 1; i < nt; i++)
-    {
-        u16 key = order[i];
-        i32 kd = depth[i];
-        u32 j = i;
-        while (j > 0 && depth[j - 1] > kd)
-        {
-            order[j] = order[j - 1];
-            depth[j] = depth[j - 1];
-            j--;
-        }
-        order[j] = key;
-        depth[j] = kd;
-    }
-
-    for (u32 oi = 0; oi < nt; oi++)
-    {
-        para_mesh_tri_t *tr = &tris[order[oi]];
-        if (tr->i0 >= nv || tr->i1 >= nv || tr->i2 >= nv)
-        {
-            continue;
-        }
-        i32 x0 = sx[tr->i0], y0 = sy[tr->i0];
-        i32 x1 = sx[tr->i1], y1 = sy[tr->i1];
-        i32 x2 = sx[tr->i2], y2 = sy[tr->i2];
-        u32 col = tr->color ? tr->color : 0xFF4488FF;
-        _dr_fill_tri(sub, off_x, off_y, x0, y0, x1, y1, x2, y2, col);
-        _dr_line(sub, off_x, off_y, x0, y0, x1, y1, 0xFFEEEEEE);
-        _dr_line(sub, off_x, off_y, x1, y1, x2, y2, 0xFFEEEEEE);
-        _dr_line(sub, off_x, off_y, x2, y2, x0, y0, 0xFFEEEEEE);
-    }
 }
 
 static void _drawer_render_waveform(doc_buffer_t *buf, u32 anchor_row, canvas_t *sub,
@@ -6947,71 +6287,27 @@ static void _drawer_render_waveform(doc_buffer_t *buf, u32 anchor_row, canvas_t 
     char name[64];
     u32 nsamples = 64;
     name[0] = '\0';
-    if (!_parse_para_anchor(buf->lines[anchor_row], "@para:wave ",
+    if (!doc_parse_para_anchor(buf->lines[anchor_row], "@para:wave ",
                             name, sizeof(name), &nsamples, (0)))
     {
         return;
     }
-    if (nsamples == 0 || nsamples > 256)
+    if (nsamples == 0 || nsamples > DOC_BYTES / 2)
     {
         nsamples = 64;
     }
 
-    static i16 samples[256];
+    static i16 samples[DOC_BYTES / 2];
     memset(samples, 0, nsamples * sizeof(i16));
-    _blob_read_bytes(buf, anchor_row, 0, (u8 *)samples, nsamples * 2u);
+    doc_blob_read_bytes(buf, anchor_row, 0, (u8 *)samples, nsamples * 2u);
 
     i32 hdr_h = (i32)FONT_CELL_H + 4;
     char hdr[96];
     snprintf(hdr, sizeof(hdr), "Waveform %s (%u x i16)", name, nsamples);
     _dr_draw_header(sub, off_x, off_y, dr_w, hdr, 0xFFE5C07B);
 
-    i32 plot_x = 10;
-    i32 plot_y = hdr_h + 6;
-    i32 plot_w = dr_w - 20;
-    i32 plot_h = dr_h - plot_y - 8;
-    if (plot_w <= 8 || plot_h <= 8)
-    {
-        return;
-    }
-    i32 mid_y = plot_y + plot_h / 2;
-    _dr_fill_rect(sub, off_x, off_y, plot_x, mid_y, plot_w, 1, 0xFF445566);
+    doc_draw_wave(sub, off_x, off_y, dr_w, dr_h, hdr_h, nsamples, samples);
 
-    i32 bar_w = plot_w / (i32)nsamples;
-    if (bar_w < 2)
-    {
-        bar_w = 2;
-    }
-    i32 half_h = plot_h / 2 - 2;
-    if (half_h < 2)
-    {
-        half_h = 2;
-    }
-
-    i32 prev_x = plot_x;
-    i32 prev_y = mid_y;
-    for (u32 i = 0; i < nsamples; i++)
-    {
-        i32 x = plot_x + ((i32)i * plot_w) / (i32)nsamples;
-        i32 amp = ((i32)samples[i] * half_h) / 32767;
-        i32 y = mid_y - amp;
-        if (amp >= 0)
-        {
-            _dr_fill_rect(sub, off_x, off_y, x, y, bar_w > 2 ? bar_w - 1 : 1,
-                          amp > 0 ? amp : 1, 0xFF337766);
-        }
-        else
-        {
-            _dr_fill_rect(sub, off_x, off_y, x, mid_y, bar_w > 2 ? bar_w - 1 : 1,
-                          -amp, 0xFF337766);
-        }
-        if (i > 0)
-        {
-            _dr_line(sub, off_x, off_y, prev_x, prev_y, x, y, 0xFF66FFAA);
-        }
-        prev_x = x;
-        prev_y = y;
-    }
 }
 
 static void _drawer_render(paradise_state_t *state, doc_buffer_t *buf,
@@ -7048,8 +6344,8 @@ static void _drawer_render(paradise_state_t *state, doc_buffer_t *buf,
         return;
     }
 
-    _dr_fill_rect(&sub, off_x, off_y, 0, 0, dr_w, dr_h, 0xFF161B26);
-    _dr_rect(&sub, off_x, off_y, 0, 0, dr_w, dr_h, 0xFF3B4B6B);
+    doc_dr_fill_rect(&sub, off_x, off_y, 0, 0, dr_w, dr_h, 0xFF161B26);
+    doc_dr_rect(&sub, off_x, off_y, 0, 0, dr_w, dr_h, 0xFF3B4B6B);
 
     if (ln->drawer_kind == ED_DRAWER_SPRITE)
     {
@@ -7075,19 +6371,12 @@ static bool _drawer_handle_sprite_at(paradise_state_t *state, doc_buffer_t *buf,
     u32 max_h = _para_mosl_env_u32("PARA_MAX_SPRITE_H", 32, 4, 64);
     u32 sw = _para_mosl_env_u32("PARA_DEF_SPRITE_W", 16, 4, max_w);
     u32 sh = _para_mosl_env_u32("PARA_DEF_SPRITE_H", 16, 4, max_h);
-    if (!_parse_para_anchor(buf->lines[doc_row], "@para:sprite ",
+    if (!doc_parse_para_anchor(buf->lines[doc_row], "@para:sprite ",
                             name, sizeof(name), &sw, &sh))
     {
         return false;
     }
-    if (sw == 0 || sw > max_w)
-    {
-        sw = _para_mosl_env_u32("PARA_DEF_SPRITE_W", 16, 4, max_w);
-    }
-    if (sh == 0 || sh > max_h)
-    {
-        sh = _para_mosl_env_u32("PARA_DEF_SPRITE_H", 16, 4, max_h);
-    }
+    if (!sw || !sh || sw > 64 || sh > 64) { return false; }
 
     i32 hdr_h = (i32)FONT_CELL_H + 4;
     i32 grid_x = 8;
@@ -7105,7 +6394,7 @@ static bool _drawer_handle_sprite_at(paradise_state_t *state, doc_buffer_t *buf,
         {
             static u32 tmp_px[64 * 64];
             memset(tmp_px, 0, sw * sh * sizeof(u32));
-            _blob_read_bytes(buf, doc_row, 0, (u8 *)tmp_px, sw * sh * 4u);
+            doc_blob_read_bytes(buf, doc_row, 0, (u8 *)tmp_px, sw * sh * 4u);
             state->drawer_sel_color = tmp_px[py * sw + px];
             snprintf(state->status_msg, sizeof(state->status_msg),
                      "Eyedropper: 0x%08X", state->drawer_sel_color);
@@ -7113,7 +6402,7 @@ static bool _drawer_handle_sprite_at(paradise_state_t *state, doc_buffer_t *buf,
         else if (btn == 0)
         {
             u32 col = state->drawer_sel_color;
-            if (_blob_write_bytes(buf, doc_row, 0, off, (const u8 *)&col, 4u))
+            if (doc_blob_write_bytes(buf, doc_row, 0, off, (const u8 *)&col, 4u))
             {
                 u8 was_mod = buf->modified;
                 buf->modified = 1;
@@ -7121,7 +6410,7 @@ static bool _drawer_handle_sprite_at(paradise_state_t *state, doc_buffer_t *buf,
                 {
                     _update_title(state, buf);
                 }
-                _sprite_sync_live_child(name, px, py, sw, sh, col);
+                if (state->debug_buf == buf) _sprite_sync_live_child(name, px, py, sw, sh, col);
             }
         }
         return true;
@@ -7202,14 +6491,14 @@ static u32 _parse_hex_u32_str(const char *s, u32 fallback)
     {
         s++;
     }
-    if (_hex_nibble(*s) < 0)
+    if (doc_hex_nibble(*s) < 0)
     {
         return fallback;
     }
     u32 v = 0;
     while (*s)
     {
-        i32 n = _hex_nibble(*s);
+        i32 n = doc_hex_nibble(*s);
         if (n < 0)
         {
             break;
@@ -7263,8 +6552,8 @@ static u32 _asset_find_end_row(const doc_buffer_t *buf, u32 anchor_row)
         {
             break;
         }
-        if (_str_contains_lit(ln->text, ln->len, "PARADISE_ASSETS_END")
-            || _detect_para_tag(ln, (0)) != ED_DRAWER_NONE)
+        if (doc_str_contains_lit(ln->text, ln->len, "PARADISE_ASSETS_END")
+            || doc_detect_para_tag(ln, (0)) != ED_DRAWER_NONE)
         {
             break;
         }
@@ -7283,12 +6572,12 @@ static bool _drawer_handle_wave_at(paradise_state_t *state, doc_buffer_t *buf,
 {
     char name[64];
     u32 nsamples = 64;
-    if (!_parse_para_anchor(buf->lines[doc_row], "@para:wave ",
+    if (!doc_parse_para_anchor(buf->lines[doc_row], "@para:wave ",
                             name, sizeof(name), &nsamples, (0)))
     {
         return false;
     }
-    if (nsamples == 0 || nsamples > 256)
+    if (nsamples == 0 || nsamples > DOC_BYTES / 2)
     {
         nsamples = 64;
     }
@@ -7327,7 +6616,7 @@ static bool _drawer_handle_wave_at(paradise_state_t *state, doc_buffer_t *buf,
         amp = -32768;
     }
     i16 s_val = (i16)amp;
-    if (_blob_write_bytes(buf, doc_row, 0, idx * 2u, (const u8 *)&s_val, 2u))
+    if (doc_blob_write_bytes(buf, doc_row, 0, idx * 2u, (const u8 *)&s_val, 2u))
     {
         u8 was_mod = buf->modified;
         buf->modified = 1;
@@ -7340,11 +6629,6 @@ static bool _drawer_handle_wave_at(paradise_state_t *state, doc_buffer_t *buf,
     }
     return true;
 }
-
-static bool _doc_insert_line_at(paradise_state_t *state, doc_buffer_t *buf,
-                                u32 row, const char *text);
-static bool _insert_blob_lines(paradise_state_t *state, doc_buffer_t *buf,
-                               u32 *io_row, const u8 *data, u32 byte_len);
 
 static void _modal_add_field(ui_panel_t *panel, ui_widget_t *lbl, ui_widget_t *inp,
                              int16_t x, int16_t *cy, uint16_t w, uint16_t max_len,
@@ -7415,53 +6699,6 @@ static void _asset_finish_edit(paradise_state_t *state, doc_buffer_t *buf, u32 a
     _update_title(state, buf);
 }
 
-static void _emit_sprite_block(paradise_state_t *s, doc_buffer_t *buf, u32 *ins,
-                               const char *name, u32 w, u32 h, const u32 *px)
-{
-    char line[160];
-    snprintf(line, sizeof(line), "// @para:sprite %s %u %u", name, w, h);
-    _doc_insert_line_at(s, buf, (*ins)++, line);
-    snprintf(line, sizeof(line), "u32 *%s_px = (u32 *)__blob(", name);
-    _doc_insert_line_at(s, buf, (*ins)++, line);
-    _insert_blob_lines(s, buf, ins, (const u8 *)px, w * h * 4u);
-    _doc_insert_line_at(s, buf, (*ins)++, ");");
-    snprintf(line, sizeof(line), "gfx::sprite_t %s = { %u, %u, 0, %s_px };",
-             name, w, h, name);
-    _doc_insert_line_at(s, buf, (*ins)++, line);
-}
-
-static void _emit_wave_block(paradise_state_t *s, doc_buffer_t *buf, u32 *ins,
-                             const char *name, u32 nsamples, const i16 *samp)
-{
-    char line[160];
-    snprintf(line, sizeof(line), "// @para:wave %s %u", name, nsamples);
-    _doc_insert_line_at(s, buf, (*ins)++, line);
-    snprintf(line, sizeof(line), "i16 *%s_s = (i16 *)__blob(", name);
-    _doc_insert_line_at(s, buf, (*ins)++, line);
-    _insert_blob_lines(s, buf, ins, (const u8 *)samp, nsamples * 2u);
-    _doc_insert_line_at(s, buf, (*ins)++, ");");
-}
-
-static void _emit_mesh_block(paradise_state_t *s, doc_buffer_t *buf, u32 *ins,
-                             const char *name, u32 nv, u32 nt,
-                             const para_mesh_vert_t *verts, const para_mesh_tri_t *tris)
-{
-    char line[160];
-    snprintf(line, sizeof(line), "// @para:mesh3d %s %u %u", name, nv, nt);
-    _doc_insert_line_at(s, buf, (*ins)++, line);
-    snprintf(line, sizeof(line), "gfx::mesh_vert_t *%s_v = (gfx::mesh_vert_t *)__blob(", name);
-    _doc_insert_line_at(s, buf, (*ins)++, line);
-    _insert_blob_lines(s, buf, ins, (const u8 *)verts, nv * (u32)sizeof(para_mesh_vert_t));
-    _doc_insert_line_at(s, buf, (*ins)++, ");");
-    snprintf(line, sizeof(line), "gfx::mesh_tri_t *%s_t = (gfx::mesh_tri_t *)__blob(", name);
-    _doc_insert_line_at(s, buf, (*ins)++, line);
-    _insert_blob_lines(s, buf, ins, (const u8 *)tris, nt * (u32)sizeof(para_mesh_tri_t));
-    _doc_insert_line_at(s, buf, (*ins)++, ");");
-    snprintf(line, sizeof(line), "gfx::mesh3d_t %s = { %u, %u, 0, %s_v, %s_t };",
-             name, nv, nt, name, name);
-    _doc_insert_line_at(s, buf, (*ins)++, line);
-}
-
 static void _sprite_edit_modal(paradise_state_t *state, doc_buffer_t *buf, u32 anchor_row)
 {
     if (!state || !buf || anchor_row >= buf->line_count)
@@ -7473,13 +6710,14 @@ static void _sprite_edit_modal(paradise_state_t *state, doc_buffer_t *buf, u32 a
     u32 max_h = _para_mosl_env_u32("PARA_MAX_SPRITE_H", 32, 4, 64);
     u32 sw = 16;
     u32 sh = 16;
-    if (!_parse_para_anchor(buf->lines[anchor_row], "@para:sprite ",
+    if (!doc_parse_para_anchor(buf->lines[anchor_row], "@para:sprite ",
                             name, sizeof(name), &sw, &sh))
     {
         return;
     }
-    if (sw == 0 || sw > max_w) { sw = 16; }
-    if (sh == 0 || sh > max_h) { sh = 16; }
+    if (!sw || !sh || sw > 64 || sh > 64) return;
+    if (max_w < sw) max_w = sw;
+    if (max_h < sh) max_h = sh;
 
     uint16_t margin = UI_PAD * 2;
     uint16_t gap = UI_PAD;
@@ -7534,7 +6772,7 @@ static void _sprite_edit_modal(paradise_state_t *state, doc_buffer_t *buf, u32 a
     static u32 new_px[64 * 64];
     memset(old_px, 0, sizeof(old_px));
     memset(new_px, 0, sizeof(new_px));
-    _blob_read_bytes(buf, anchor_row, 0, (u8 *)old_px, sw * sh * 4u);
+    doc_blob_read_bytes(buf, anchor_row, 0, (u8 *)old_px, sw * sh * 4u);
     u32 copy_w = (nw < sw) ? nw : sw;
     u32 copy_h = (nh < sh) ? nh : sh;
     for (u32 y = 0; y < copy_h; y++)
@@ -7547,7 +6785,7 @@ static void _sprite_edit_modal(paradise_state_t *state, doc_buffer_t *buf, u32 a
 
     _asset_delete_span(state, buf, anchor_row);
     u32 ins = anchor_row;
-    _emit_sprite_block(state, buf, &ins, name, nw, nh, new_px);
+    doc_emit_sprite_block(state, buf, &ins, name, nw, nh, new_px);
     _asset_finish_edit(state, buf, anchor_row);
 }
 
@@ -7559,12 +6797,12 @@ static void _wave_edit_modal(paradise_state_t *state, doc_buffer_t *buf, u32 anc
     }
     char name[64];
     u32 nsamples = 64;
-    if (!_parse_para_anchor(buf->lines[anchor_row], "@para:wave ",
+    if (!doc_parse_para_anchor(buf->lines[anchor_row], "@para:wave ",
                             name, sizeof(name), &nsamples, (0)))
     {
         return;
     }
-    if (nsamples == 0 || nsamples > 256)
+    if (nsamples == 0 || nsamples > DOC_BYTES / 2)
     {
         nsamples = 64;
     }
@@ -7607,7 +6845,7 @@ static void _wave_edit_modal(paradise_state_t *state, doc_buffer_t *buf, u32 anc
 
     char tmp[24];
     snprintf(tmp, sizeof(tmp), "%u", nsamples);
-    _modal_add_field(&panel, &lbl_n, &in_n, (int16_t)margin, &cy, inner_w, 8, gap, btn_h, "Samples (16..256):", tmp);
+    _modal_add_field(&panel, &lbl_n, &in_n, (int16_t)margin, &cy, inner_w, 8, gap, btn_h, "Samples (1..8192):", tmp);
     _modal_add_field(&panel, &lbl_cyc, &in_cyc, (int16_t)margin, &cy, inner_w, 8, gap, btn_h, "Cycles (1..16):", "1");
     _modal_add_field(&panel, &lbl_amp, &in_amp, (int16_t)margin, &cy, inner_w, 8, gap, btn_h, "Amplitude (0..32767):", "28000");
     _modal_add_field(&panel, &lbl_duty, &in_duty, (int16_t)margin, &cy, inner_w, 8, gap, btn_h, "Square Duty % (1..99):", "50");
@@ -7626,8 +6864,8 @@ static void _wave_edit_modal(paradise_state_t *state, doc_buffer_t *buf, u32 anc
         return;
     }
 
-    if (n_i < 16) { n_i = 16; }
-    if (n_i > 256) { n_i = 256; }
+    if (n_i < 1) { n_i = 1; }
+    if (n_i > DOC_BYTES / 2) { n_i = DOC_BYTES / 2; }
     if (cyc_i < 1) { cyc_i = 1; }
     if (cyc_i > 16) { cyc_i = 16; }
     if (amp_i < 0) { amp_i = 0; }
@@ -7636,7 +6874,7 @@ static void _wave_edit_modal(paradise_state_t *state, doc_buffer_t *buf, u32 anc
     if (duty_i > 99) { duty_i = 99; }
 
     u32 new_n = (u32)n_i;
-    static i16 samp[256];
+    static i16 samp[DOC_BYTES / 2];
     u32 rng = 0x12345678u;
     for (u32 i = 0; i < new_n; i++)
     {
@@ -7644,8 +6882,8 @@ static void _wave_edit_modal(paradise_state_t *state, doc_buffer_t *buf, u32 anc
         i32 val = 0;
         if (shape == 0)
         {
-            i32 deg = (i32)((phase_permil * 360u) / 1000u);
-            val = (_sin_q8(deg) * amp_i) / 256;
+            i32 phase = (i32)(i * (u32)cyc_i * 256u / new_n);
+            val = (doc_sin_q8(phase) * amp_i) / 256;
         }
         else if (shape == 1)
         {
@@ -7674,7 +6912,7 @@ static void _wave_edit_modal(paradise_state_t *state, doc_buffer_t *buf, u32 anc
 
     _asset_delete_span(state, buf, anchor_row);
     u32 ins = anchor_row;
-    _emit_wave_block(state, buf, &ins, name, new_n, samp);
+    doc_emit_wave_block(state, buf, &ins, name, new_n, samp);
     _asset_finish_edit(state, buf, anchor_row);
 }
 
@@ -7687,7 +6925,7 @@ static void _mesh_edit_modal(paradise_state_t *state, doc_buffer_t *buf, u32 anc
     char name[64];
     u32 nv = 0;
     u32 nt = 0;
-    if (!_parse_para_anchor(buf->lines[anchor_row], "@para:mesh3d ",
+    if (!doc_parse_para_anchor(buf->lines[anchor_row], "@para:mesh3d ",
                             name, sizeof(name), &nv, &nt))
     {
         return;
@@ -7699,8 +6937,8 @@ static void _mesh_edit_modal(paradise_state_t *state, doc_buffer_t *buf, u32 anc
     static para_mesh_tri_t tris[64];
     memset(verts, 0, sizeof(verts));
     memset(tris, 0, sizeof(tris));
-    _blob_read_bytes(buf, anchor_row, 0, (u8 *)verts, nv * (u32)sizeof(para_mesh_vert_t));
-    _blob_read_bytes(buf, anchor_row, 1, (u8 *)tris, nt * (u32)sizeof(para_mesh_tri_t));
+    doc_blob_read_bytes(buf, anchor_row, 0, (u8 *)verts, nv * (u32)sizeof(para_mesh_vert_t));
+    doc_blob_read_bytes(buf, anchor_row, 1, (u8 *)tris, nt * (u32)sizeof(para_mesh_tri_t));
 
     static char v_labels[64][36];
     static const char *v_ptrs[64];
@@ -7942,7 +7180,7 @@ static void _mesh_edit_modal(paradise_state_t *state, doc_buffer_t *buf, u32 anc
 
     _asset_delete_span(state, buf, anchor_row);
     u32 ins = anchor_row;
-    _emit_mesh_block(state, buf, &ins, name, nv, nt, verts, tris);
+    doc_emit_mesh_block(state, buf, &ins, name, nv, nt, verts, tris);
     _asset_finish_edit(state, buf, anchor_row);
 }
 
@@ -8125,9 +7363,10 @@ static bool _drawer_handle_scroll(paradise_state_t *state, doc_buffer_t *buf,
 
 /* ---- Ctrl+R asset creator modal & doc insertion helpers ---- */
 
-static bool _doc_insert_line_at(paradise_state_t *state, doc_buffer_t *buf,
+bool doc_insert_line_at(void *context, doc_buffer_t *buf,
                                 u32 row, const char *text)
 {
+    paradise_state_t *state = context;
     if (!buf || !text)
     {
         return false;
@@ -8149,6 +7388,7 @@ static bool _doc_insert_line_at(paradise_state_t *state, doc_buffer_t *buf,
         ln->len = len;
     }
     _doc_ensure_lines_cap(buf, buf->line_count + 1);
+    if (buf->line_count == buf->line_cap) { ed_line_destroy(ln); return false; }
     for (u32 i = buf->line_count; i > row; i--)
     {
         buf->lines[i] = buf->lines[i - 1];
@@ -8183,59 +7423,13 @@ static bool _doc_has_assets_include(const doc_buffer_t *buf)
     for (u32 r = 0; r < buf->line_count; r++)
     {
         if (buf->lines[r]
-            && _str_contains_lit(buf->lines[r]->text, buf->lines[r]->len,
+            && doc_str_contains_lit(buf->lines[r]->text, buf->lines[r]->len,
                                  "/lib/gfx/assets.mosl"))
         {
             return true;
         }
     }
     return false;
-}
-
-static void _bytes_to_hex_line(const u8 *src, u32 count, char *out, u32 out_cap)
-{
-    static const char hex[] = "0123456789ABCDEF";
-    u32 pos = 0;
-    const char *indent = "    \"";
-    u32 ilen = 5;
-    if (pos + ilen < out_cap)
-    {
-        memcpy(out + pos, indent, ilen);
-        pos += ilen;
-    }
-    for (u32 i = 0; i < count && pos + 2 < out_cap; i++)
-    {
-        out[pos++] = hex[(src[i] >> 4) & 0xF];
-        out[pos++] = hex[src[i] & 0xF];
-    }
-    if (pos + 2 < out_cap)
-    {
-        out[pos++] = '"';
-    }
-    out[pos] = '\0';
-}
-
-static bool _insert_blob_lines(paradise_state_t *state, doc_buffer_t *buf,
-                               u32 *io_row, const u8 *data, u32 byte_len)
-{
-    char line_buf[96];
-    u32 off = 0;
-    while (off < byte_len)
-    {
-        u32 chunk = byte_len - off;
-        if (chunk > 32)
-        {
-            chunk = 32;
-        }
-        _bytes_to_hex_line(data + off, chunk, line_buf, sizeof(line_buf));
-        if (!_doc_insert_line_at(state, buf, *io_row, line_buf))
-        {
-            return false;
-        }
-        (*io_row)++;
-        off += chunk;
-    }
-    return true;
 }
 
 static bool _doc_name_in_use(const doc_buffer_t *buf, const char *name)
@@ -8247,7 +7441,7 @@ static bool _doc_name_in_use(const doc_buffer_t *buf, const char *name)
     for (u32 r = 0; r < buf->line_count; r++)
     {
         if (buf->lines[r]
-            && _str_contains_lit(buf->lines[r]->text, buf->lines[r]->len, name))
+            && doc_str_contains_lit(buf->lines[r]->text, buf->lines[r]->len, name))
         {
             return true;
         }
@@ -8279,14 +7473,14 @@ static void _insert_asset_block(paradise_state_t *s, doc_buffer_t *buf,
 
     if (!_doc_has_assets_include(buf))
     {
-        _doc_insert_line_at(s, buf, 0, "#include \"/lib/gfx/assets.mosl\"");
+        doc_insert_line_at(s, buf, 0, "#include \"/lib/gfx/assets.mosl\"");
     }
 
     i32 end_row = -1;
     for (u32 r = 0; r < buf->line_count; r++)
     {
         if (buf->lines[r]
-            && _str_contains_lit(buf->lines[r]->text, buf->lines[r]->len,
+            && doc_str_contains_lit(buf->lines[r]->text, buf->lines[r]->len,
                                  "PARADISE_ASSETS_END"))
         {
             end_row = (i32)r;
@@ -8305,15 +7499,15 @@ static void _insert_asset_block(paradise_state_t *s, doc_buffer_t *buf,
         {
             const char *t = buf->lines[ins_row]->text;
             u32 len = buf->lines[ins_row]->len;
-            if (_str_contains_lit(t, len, "#include") || len == 0)
+            if (doc_str_contains_lit(t, len, "#include") || len == 0)
             {
                 ins_row++;
                 continue;
             }
             break;
         }
-        _doc_insert_line_at(s, buf, ins_row++, "/* === PARADISE_ASSETS_BEGIN === */");
-        _doc_insert_line_at(s, buf, ins_row,   "/* === PARADISE_ASSETS_END === */");
+        doc_insert_line_at(s, buf, ins_row++, "/* === PARADISE_ASSETS_BEGIN === */");
+        doc_insert_line_at(s, buf, ins_row,   "/* === PARADISE_ASSETS_END === */");
     }
 
     u32 anchor_row = ins_row;
@@ -8347,7 +7541,7 @@ static void _insert_asset_block(paradise_state_t *s, doc_buffer_t *buf,
                 }
             }
         }
-        _emit_sprite_block(s, buf, &ins_row, asset_name, sw, sh, px);
+        doc_emit_sprite_block(s, buf, &ins_row, asset_name, sw, sh, px);
     }
     else if (preset_kind == 1 || preset_kind == 2)
     {
@@ -8423,16 +7617,16 @@ static void _insert_asset_block(paradise_state_t *s, doc_buffer_t *buf,
             }
         }
 
-        _emit_mesh_block(s, buf, &ins_row, asset_name, nv, nt, verts, tris);
+        doc_emit_mesh_block(s, buf, &ins_row, asset_name, nv, nt, verts, tris);
     }
     else
     {
         i16 samp[64];
         for (u32 i = 0; i < 64; i++)
         {
-            samp[i] = (i16)((_sin_q8((i32)(i * 4u)) * 28000) / 256);
+            samp[i] = (i16)((doc_sin_q8((i32)(i * 4u)) * 28000) / 256);
         }
-        _emit_wave_block(s, buf, &ins_row, asset_name, 64, samp);
+        doc_emit_wave_block(s, buf, &ins_row, asset_name, 64, samp);
     }
 
     _doc_refresh_assets_buf(buf, s->asset_region_raw_open);
@@ -8481,8 +7675,8 @@ static bool _line_is_assets_marker(const doc_buffer_t *buf, u32 row)
         return false;
     }
     ed_line_t *ln = buf->lines[row];
-    return _str_contains_lit(ln->text, ln->len, "PARADISE_ASSETS_BEGIN")
-        || _str_contains_lit(ln->text, ln->len, "PARADISE_ASSETS_END");
+    return doc_str_contains_lit(ln->text, ln->len, "PARADISE_ASSETS_BEGIN")
+        || doc_str_contains_lit(ln->text, ln->len, "PARADISE_ASSETS_END");
 }
 
 static bool _line_is_protected_asset(const doc_buffer_t *buf, u32 row)
@@ -8497,13 +7691,13 @@ static void _asset_cursor_below(paradise_state_t *s, doc_buffer_t *buf)
     u32 row = buf->cursor_row;
     u32 next;
     if (row < buf->line_count && buf->lines[row]
-        && _str_contains_lit(buf->lines[row]->text, buf->lines[row]->len,
+        && doc_str_contains_lit(buf->lines[row]->text, buf->lines[row]->len,
                              "PARADISE_ASSETS_BEGIN"))
     {
         next = row;
     }
     else if (row < buf->line_count && buf->lines[row]
-             && _str_contains_lit(buf->lines[row]->text, buf->lines[row]->len,
+             && doc_str_contains_lit(buf->lines[row]->text, buf->lines[row]->len,
                                   "PARADISE_ASSETS_END"))
     {
         next = row + 1;
@@ -8514,7 +7708,7 @@ static void _asset_cursor_below(paradise_state_t *s, doc_buffer_t *buf)
         u32 end_row = _asset_find_end_row(buf, anchor);
         next = end_row + 1;
         if (next < buf->line_count && buf->lines[next]
-            && _str_contains_lit(buf->lines[next]->text, buf->lines[next]->len,
+            && doc_str_contains_lit(buf->lines[next]->text, buf->lines[next]->len,
                                  "PARADISE_ASSETS_END"))
         {
             next++;
@@ -8527,7 +7721,7 @@ static void _asset_cursor_below(paradise_state_t *s, doc_buffer_t *buf)
               && !_line_is_assets_marker(buf, next);
     if (!reuse)
     {
-        _doc_insert_line_at(s, buf, next, "");
+        doc_insert_line_at(s, buf, next, "");
     }
     buf->cursor_row = next;
     buf->cursor_col = 0;
@@ -8701,129 +7895,6 @@ static void _ctrl_r_modal(paradise_state_t *s, doc_buffer_t *buf)
 }
 
 /* ---- Comment Action Chips ([Open: ...], [Run: ...], [Msg: ...]) ---- */
-
-typedef enum {
-    CHIP_NONE = 0,
-    CHIP_OPEN,
-    CHIP_RUN,
-    CHIP_MSG,
-    CHIP_SRC,
-    CHIP_DOC,
-    CHIP_SIG,
-} para_chip_kind_t;
-
-typedef struct {
-    u8   kind;
-    u32  start_col;
-    u32  end_col;
-    u32  pay_start;
-    u32  pay_len;
-} para_chip_t;
-
-static u32 _scan_line_chips(const ed_line_t *ln, para_chip_t *out, u32 max_chips)
-{
-    if (!ln || !ln->text || ln->len == 0 || !out || max_chips == 0)
-    {
-        return 0;
-    }
-
-    i32 comment_col = -1;
-    bool in_str = false;
-    for (u32 i = 0; i + 1 < ln->len; i++)
-    {
-        if (ln->text[i] == '"' && (i == 0 || ln->text[i - 1] != '\\'))
-        {
-            in_str = !in_str;
-            continue;
-        }
-        if (!in_str && ln->text[i] == '/'
-            && (ln->text[i + 1] == '/' || ln->text[i + 1] == '*'))
-        {
-            comment_col = (i32)i;
-            break;
-        }
-    }
-    if (comment_col < 0)
-    {
-        return 0;
-    }
-
-    static const struct { const char *pfx; u8 len; u8 kind; } _chip_defs[] = {
-        { "[Open:", 6, CHIP_OPEN },
-        { "[Run:",  5, CHIP_RUN  },
-        { "[Msg:",  5, CHIP_MSG  },
-        { "[Src:",  5, CHIP_SRC  },
-        { "[Doc:",  5, CHIP_DOC  },
-        { "[Sig:",  5, CHIP_SIG  },
-    };
-    u32 count = 0;
-    u32 c = (u32)comment_col;
-    while (c < ln->len && count < max_chips)
-    {
-        if (ln->text[c] != '[')
-        {
-            c++;
-            continue;
-        }
-        u8 kind = CHIP_NONE;
-        u32 pfx_len = 0;
-        for (u32 di = 0; di < sizeof(_chip_defs) / sizeof(_chip_defs[0]); di++)
-        {
-            if (c + _chip_defs[di].len <= ln->len
-                && memcmp(ln->text + c, _chip_defs[di].pfx, _chip_defs[di].len) == 0)
-            {
-                kind = _chip_defs[di].kind;
-                pfx_len = _chip_defs[di].len;
-                break;
-            }
-        }
-        if (kind == CHIP_NONE)
-        {
-            c++;
-            continue;
-        }
-
-        u32 j = c + pfx_len;
-        bool q = false;
-        u32 end = ln->len;
-        while (j < ln->len)
-        {
-            if (ln->text[j] == '"' && (j == 0 || ln->text[j - 1] != '\\'))
-            {
-                q = !q;
-            }
-            else if (!q && ln->text[j] == ']')
-            {
-                end = j + 1;
-                break;
-            }
-            j++;
-        }
-        if (end > c + pfx_len && end <= ln->len && ln->text[end - 1] == ']')
-        {
-            u32 ps = c + pfx_len;
-            u32 pe = end - 1;
-            while (ps < pe && (ln->text[ps] == ' ' || ln->text[ps] == '\t'))
-            {
-                ps++;
-            }
-            while (pe > ps && (ln->text[pe - 1] == ' ' || ln->text[pe - 1] == '\t'))
-            {
-                pe--;
-            }
-            out[count].kind = kind;
-            out[count].start_col = c;
-            out[count].end_col = end;
-            out[count].pay_start = ps;
-            out[count].pay_len = pe - ps;
-            count++;
-            c = end;
-            continue;
-        }
-        c++;
-    }
-    return count;
-}
 
 static void _output_append_char(paradise_state_t *ps, char c)
 {
@@ -9004,8 +8075,8 @@ static void _output_panel_render(paradise_state_t *state, canvas_t *cvs)
         {
             end++;
         }
-        bool is_err = _str_contains_lit(state->output_buf + p, end - p, "error:")
-                   || _str_contains_lit(state->output_buf + p, end - p, "runtime exception");
+        bool is_err = doc_str_contains_lit(state->output_buf + p, end - p, "error:")
+                   || doc_str_contains_lit(state->output_buf + p, end - p, "runtime exception");
         color_t fg = is_err ? 0xFFFF7777 : 0xFFCCCCCC;
         u32 col = 1;
         while (p < end && col + 1 < vis_cols)
@@ -9139,6 +8210,27 @@ static void _chip_execute(paradise_state_t *s, doc_buffer_t *buf,
     memcpy(payload, ln->text + chip->pay_start, plen);
     payload[plen] = '\0';
 
+    if (chip->kind == CHIP_ASSET)
+    {
+        for (u32 i=0;i<buf->line_count;++i)
+        {
+            ed_line_t *target=buf->lines[i];
+            if (!target->drawer_kind) continue;
+            char name[64];
+            const char *tag=target->drawer_kind==DOC_WAVE ? "@para:wave " :
+                            target->drawer_kind==DOC_MESH ? "@para:mesh3d " : "@para:sprite ";
+            if (!doc_parse_para_anchor(target,tag,name,sizeof(name),0,0) || strcmp(name,payload)) continue;
+            buf->cursor_row=i;
+            buf->cursor_col=0;
+            target->drawer_collapsed=0;
+            doc_scroll_ensure_visible(buf,vis_rows);
+            s->render_dirty=true;
+            dbg_printf("PARADISE:ASSET %s\r\n",name);
+            return;
+        }
+        snprintf(s->status_msg,sizeof(s->status_msg),"Unknown asset %s",payload);
+        return;
+    }
     if (chip->kind == CHIP_OPEN)
     {
         i32 colon = -1;
@@ -9537,7 +8629,7 @@ static void _editor_render(doc_buffer_t *buf, canvas_t *canvas)
             }
         }
         para_chip_t chips[8];
-        u32 chip_count = _scan_line_chips(ln, chips, 8);
+        u32 chip_count = doc_scan_line_chips(ln, chips, 8);
 
         /* draw text shifted right by gutter */
         color_t line_bg = is_stop ? 0xFF333300 : COL_BLACK;
@@ -9643,7 +8735,7 @@ static void _editor_render(doc_buffer_t *buf, canvas_t *canvas)
                              0xFFFFCC66, 0xFF202838);
             }
         }
-        else if (_str_contains_lit(ln->text, ln->len, "PARADISE_ASSETS_BEGIN"))
+        else if (doc_str_contains_lit(ln->text, ln->len, "PARADISE_ASSETS_BEGIN"))
         {
             const char *badge = (state && state->asset_region_raw_open)
                               ? " [Hide Raw]" : " [Show Raw]";
@@ -11352,7 +10444,7 @@ static void _dbg_lens_render(canvas_t *cvs, paradise_state_t *state,
     u32 cname_len = cname ? (u32)strlen(cname) : 0;
 
     /* 1. canvas_t * thumbnail lens */
-    if (cname && _str_contains_lit(cname, cname_len, "canvas_t")
+    if (cname && doc_str_contains_lit(cname, cname_len, "canvas_t")
         && _dbg_addr_is_safe_ram(obj_addr, sizeof(canvas_t)))
     {
         const canvas_t *tc = (const canvas_t *)(uintptr_t)obj_addr;
@@ -11400,7 +10492,7 @@ static void _dbg_lens_render(canvas_t *cvs, paradise_state_t *state,
 
     /* 2. gfx::sprite_t * thumbnail lens */
     hash_class_t *sc = _dbg_struct_class(wi.cls);
-    if (cname && _str_contains_lit(cname, cname_len, "sprite_t"))
+    if (cname && doc_str_contains_lit(cname, cname_len, "sprite_t"))
     {
         u32 sw = 0;
         u32 sh = 0;
@@ -12418,7 +11510,7 @@ void paradise_entry(void)
         return;
     }
     memset(state, 0, sizeof(paradise_state_t));
-    state->drawer_sel_color = COL_LIGHT_BLUE;
+    state->drawer_sel_color = 0xFF000000u | COL_LIGHT_BLUE;
     state->last_mouse_x = -1;
     state->last_mouse_y = -1;
     self->proc_data = state;
@@ -13772,7 +12864,7 @@ after_key:
                                 continue;
                             }
 
-                            if (cln && _str_contains_lit(cln->text, cln->len,
+                            if (cln && doc_str_contains_lit(cln->text, cln->len,
                                                          "PARADISE_ASSETS_BEGIN")
                                 && text_col >= cln->len)
                             {
@@ -13785,7 +12877,7 @@ after_key:
                             if (cln)
                             {
                                 para_chip_t chips[8];
-                                u32 cc_cnt = _scan_line_chips(cln, chips, 8);
+                                u32 cc_cnt = doc_scan_line_chips(cln, chips, 8);
                                 bool ran_chip = false;
                                 for (u32 ci = 0; ci < cc_cnt; ci++)
                                 {
@@ -13997,4 +13089,10 @@ after_key:
     free(state);
 
     dbg_serial("PARADISE:EXIT\r\n");
+}
+
+/* Document adapter. Opening a collection only decodes data, never JITs the file. */
+bool doc_append(doc_buffer_t *buf, const char *line)
+{
+    return doc_insert_line_at(0, buf, buf->line_count - 1, line);
 }

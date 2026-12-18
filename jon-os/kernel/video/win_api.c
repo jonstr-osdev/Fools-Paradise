@@ -498,12 +498,7 @@ int win_confirm(const char *title, const char *message)
                 done = 1;
                 continue;
             }
-            if (ev.key.scancode == SC_ENTER)
-            {
-                ctx.yes = 1;
-                done    = 1;
-                continue;
-            }
+            /* Let the focused button handle Enter just like Space. */
         }
 
         ui_panel_handle_event(&panel, &ev);

@@ -372,6 +372,8 @@ $KERN_C = @(
     "task/task.c",
     "task/job.c",
     "proc/fool.c",
+    "proc/document.c",
+    "proc/document_assets.c",
     "proc/paradise.c",
     "video/topbar.c",
     "event/event.c",
@@ -571,11 +573,11 @@ function Get-RootfsLayout {
         $node = $dirs[$key]
         $entryCount = $node.ChildDirs.Count + $node.ChildFiles.Count
 
-        if ($key -eq "") {
-            $entryCount++
-        } else {
-            $entryCount++
-        }
+        # One slot for kernel.bin or "..". FPFS directories cannot grow
+        # on disk, so reserve creation slots separately from free sectors.
+        $entryCount++
+        if ($key -eq "") { $entryCount += 32 }
+        elseif ($key -in @("audio","img","projects")) { $entryCount += 16 }
 
         $node.DirSecs = [Math]::Ceiling([double][Math]::Max($entryCount, 1) / $entriesPerSector)
         if ($node.DirSecs -lt 1) {
@@ -1060,7 +1062,7 @@ function Do-Clean {
 
 # --- BUILD -----------------------------------------------------------------------
 function Do-Build {
-    param([switch]$AllowFilesystemChanges, [switch]$Force)
+    param([switch]$AllowFilesystemChanges, [switch]$Force, [string]$RootfsPath = (Join-Path $ROOT "rootfs"))
 
     Write-Host "`n[BUILD]" -ForegroundColor Yellow
 
@@ -1149,7 +1151,7 @@ function Do-Build {
 
     $kernSize = (Get-Item $kernBin).Length
     $kernSectors = [Math]::Ceiling([double]$kernSize / $SECTOR_SIZE)
-    $ROOTFS = Join-Path $ROOT "rootfs"
+    $ROOTFS = $RootfsPath
     $rootfsLayout = Get-RootfsLayout -RootfsPath $ROOTFS -SectorSize $SECTOR_SIZE -DirentSize $FPFS_DIRENT_SIZE
     $rootDirNode = $rootfsLayout.Dirs[""]
     $rootDirSecs = $rootDirNode.DirSecs
@@ -1826,48 +1828,25 @@ function Do-Test {
     Require-Tool $QEMU "qemu-system-x86_64" "QEMU"
     Assert-QemuStopped
 
+    # Scope all outputs to this invocation, including the modified startup file.
+    $scratch = Join-Path ([IO.Path]::GetTempPath()) ("jonos-test-" + [Guid]::NewGuid().ToString("N"))
+    $BUILDDIR = Join-Path $scratch "build"
+    $LOGDIR = Join-Path $scratch "logs"
     $diskPath = Join-Path $BUILDDIR "disk.img"
-    $initPath = Join-Path (Join-Path (Join-Path $ROOT "rootfs") "init") "00_sys_init.mosl"
-    $logPath  = Join-Path $LOGDIR "serial.log"
-    $timeout  = 120
+    $testRoot = Join-Path $scratch "rootfs"
+    $logPath = Join-Path $LOGDIR "serial.log"
+    $timeout = 120
     $testExitCode = 1
     $proc = $null
-    $originalInit = [System.IO.File]::ReadAllText($initPath)
-    $testInit = $originalInit.TrimEnd() + "`n`nload(`"tests/full_test.mosl`");`n"
-    $tempBase = [System.IO.Path]::GetTempPath()
-    $hadOriginalDisk = Test-Path -LiteralPath $diskPath
-    $preserveDiskPath = Join-Path $tempBase ("jonos-test-disk-{0}.img" -f [Guid]::NewGuid().ToString('N'))
-    $hadOriginalLog = Test-Path -LiteralPath $logPath
-    $preserveLogPath = Join-Path $tempBase ("jonos-test-log-{0}.log" -f [Guid]::NewGuid().ToString('N'))
-    $preserveT470Dir = Join-Path $tempBase ("jonos-test-t470-{0}" -f [Guid]::NewGuid().ToString('N'))
-    $t470Artifacts = @("disk-t470.img", "kernel-t470.bin", "kernel-t470.elf", "disk.built.sha256")
-    $savedT470 = @()
-    foreach ($art in $t470Artifacts) {
-        $p = Join-Path $BUILDDIR $art
-        if (Test-Path -LiteralPath $p) {
-            if (-not (Test-Path -LiteralPath $preserveT470Dir)) {
-                New-Item -ItemType Directory -Path $preserveT470Dir | Out-Null
-            }
-            [System.IO.File]::Copy($p, (Join-Path $preserveT470Dir $art))
-            $savedT470 += $art
-        }
-    }
-    if ($hadOriginalDisk) {
-        [System.IO.File]::Copy($diskPath, $preserveDiskPath)
-    }
-    if ($hadOriginalLog) {
-        [System.IO.File]::Copy($logPath, $preserveLogPath)
-    }
-
+    New-Item -ItemType Directory -Path $scratch -ErrorAction Stop | Out-Null
     try {
+        Copy-Item -LiteralPath (Join-Path $ROOT "rootfs") -Destination $testRoot -Recurse -ErrorAction Stop
+        $initPath = Join-Path $testRoot "init/00_sys_init.mosl"
+        [IO.File]::AppendAllText($initPath, "`nload(`"tests/full_test.mosl`");`n")
         Sync-FontConfig
-        [System.IO.File]::WriteAllText($initPath, $testInit)
-        Do-Clean -SkipBackup
-        Do-Build -AllowFilesystemChanges
-
+        Do-Build -AllowFilesystemChanges -RootfsPath $testRoot
         Assert-QemuStopped
         Ensure-LogDir
-        Remove-Item $logPath -ErrorAction SilentlyContinue
 
         Write-Host "`n[TEST] Running headless test suite (${timeout}s timeout)..." -ForegroundColor Yellow
 
@@ -1924,36 +1903,11 @@ function Do-Test {
             }
         }
     } finally {
-        try {
-            [System.IO.File]::WriteAllText($initPath, $originalInit)
-        } finally {
-            if ($proc -and !$proc.HasExited) {
-                $proc.Kill()
-                $proc.WaitForExit()
-            }
-            if ($hadOriginalDisk) {
-                if (-not (Test-Path $BUILDDIR)) { New-Item -ItemType Directory -Path $BUILDDIR | Out-Null }
-                [System.IO.File]::Copy($preserveDiskPath, $diskPath, $true)
-                Write-Ok "original disk.img restored after tests"
-            } elseif (Test-Path $diskPath) {
-                Remove-Item -LiteralPath $diskPath -Force
-                Write-Ok "test disk.img removed (none existed before tests)"
-            }
-            if (Test-Path $preserveDiskPath) { Remove-Item -LiteralPath $preserveDiskPath -Force }
-            if ($savedT470.Count -gt 0) {
-                if (-not (Test-Path -LiteralPath $BUILDDIR)) { New-Item -ItemType Directory -Path $BUILDDIR | Out-Null }
-                foreach ($art in $savedT470) {
-                    [System.IO.File]::Copy((Join-Path $preserveT470Dir $art), (Join-Path $BUILDDIR $art), $true)
-                }
-                Remove-Item -LiteralPath $preserveT470Dir -Recurse -Force -ErrorAction SilentlyContinue
-                Write-Ok "preserved T470 artifacts restored after tests"
-            }
-            if ($hadOriginalLog) {
-                [System.IO.File]::Copy($preserveLogPath, $logPath, $true)
-                Remove-Item -LiteralPath $preserveLogPath -Force
-                Write-Ok "original serial.log restored after tests"
-            }
+        if ($proc -and !$proc.HasExited) {
+            $proc.Kill()
+            $proc.WaitForExit()
         }
+        Remove-Item -LiteralPath $scratch -Recurse -Force
     }
 
     exit $testExitCode
@@ -2216,24 +2170,22 @@ function Build-T470 {
         Write-Host "`n[T470] Building ThinkPad T470 image ($FontFamilyName $FontSizeName @ $($FontScaleNum)/$($FontScaleDen))..." -ForegroundColor Yellow
         Sync-FontConfig
         Assert-FpfsMatchesRootfs -Force:$Force
-        Do-Clean
+        Assert-QemuStopped
+        $outputDir = $BUILDDIR
+        New-Item -ItemType Directory -Path $t470Stage -ErrorAction Stop | Out-Null
+        $BUILDDIR = $t470Stage
         Do-Build -AllowFilesystemChanges
-
-        New-Item -ItemType Directory -Path $t470Stage | Out-Null
-        Copy-Item -LiteralPath (Join-Path $BUILDDIR "disk.img")   -Destination (Join-Path $t470Stage "disk-t470.img")   -Force
-        Copy-Item -LiteralPath (Join-Path $BUILDDIR "kernel.bin") -Destination (Join-Path $t470Stage "kernel-t470.bin") -Force
-        Copy-Item -LiteralPath (Join-Path $BUILDDIR "kernel.elf") -Destination (Join-Path $t470Stage "kernel-t470.elf") -Force
+        $BUILDDIR = $outputDir
 
         if ($FontFamilyValue -ne "2" -or $FontSizeValue -ne "2" -or $FontScaleNum -ne 1 -or $FontScaleDen -ne 1) {
             Write-Step "Restoring default 1/1 build image for CI/regressions"
             Write-FontConfig -FamilyValue "2" -SizeValue "2" -ScaleNum 1 -ScaleDen 1
-            Do-Clean -SkipBackup
-            Do-Build -AllowFilesystemChanges
         }
+        Do-Build -AllowFilesystemChanges
 
-        Move-Item -LiteralPath (Join-Path $t470Stage "disk-t470.img")   -Destination (Join-Path $BUILDDIR "disk-t470.img")   -Force
-        Move-Item -LiteralPath (Join-Path $t470Stage "kernel-t470.bin") -Destination (Join-Path $BUILDDIR "kernel-t470.bin") -Force
-        Move-Item -LiteralPath (Join-Path $t470Stage "kernel-t470.elf") -Destination (Join-Path $BUILDDIR "kernel-t470.elf") -Force
+        Move-Item -LiteralPath (Join-Path $t470Stage "disk.img")   -Destination (Join-Path $BUILDDIR "disk-t470.img")   -Force
+        Move-Item -LiteralPath (Join-Path $t470Stage "kernel.bin") -Destination (Join-Path $BUILDDIR "kernel-t470.bin") -Force
+        Move-Item -LiteralPath (Join-Path $t470Stage "kernel.elf") -Destination (Join-Path $BUILDDIR "kernel-t470.elf") -Force
         Write-Ok "disk-t470.img ready ($FontFamilyName $FontSizeName scale $($FontScaleNum)/$($FontScaleDen))"
     } finally {
         Write-FontConfig -FamilyValue "2" -SizeValue "2" -ScaleNum 1 -ScaleDen 1

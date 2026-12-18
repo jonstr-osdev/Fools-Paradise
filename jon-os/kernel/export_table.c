@@ -10,6 +10,7 @@
 *//*************************************************************************************/
 
 #include "include/export.h"
+#include "proc/document.h"
 
 /* ---- headers for all exported functions ---- */
 
@@ -394,6 +395,8 @@ MOSL_EXPORT_SIG(win_set_maximizable, "(ptr win, i32 enabled) -> U0");
 MOSL_EXPORT_SIG(win_set_resizable, "(ptr win, i32 enabled) -> U0");
 MOSL_EXPORT(win_create_modal);
 MOSL_EXPORT(win_modal_result);
+MOSL_EXPORT_SIG(win_confirm, "(str title, str message) -> i32");
+MOSL_EXPORT_SIG(win_alert, "(str title, str message) -> U0");
 
 /* ======================================================================
    video/win_text -- window-targeted text output
@@ -408,6 +411,18 @@ MOSL_EXPORT_SIG(win_set_text_bg, "(ptr win, u32 bg) -> U0");
 /* ======================================================================
    fs/fpfs
    ====================================================================== */
+MOSL_EXPORT(doc_use);
+MOSL_EXPORT(doc_put);
+MOSL_EXPORT(doc_get);
+MOSL_EXPORT(doc_id);
+MOSL_EXPORT(doc_kind);
+MOSL_EXPORT(doc_show);
+MOSL_EXPORT(doc_save);
+MOSL_EXPORT(doc_open);
+MOSL_EXPORT(doc_list);
+MOSL_EXPORT(doc_play);
+MOSL_EXPORT(doc_export);
+MOSL_EXPORT(doc_import);
 MOSL_EXPORT(fpfs_init);
 MOSL_EXPORT(fpfs_set_read_only);
 MOSL_EXPORT(fpfs_is_read_only);
@@ -418,6 +433,7 @@ MOSL_EXPORT(fpfs_read);
 MOSL_EXPORT(fpfs_create);
 MOSL_EXPORT(fpfs_write);
 MOSL_EXPORT(fpfs_save);
+MOSL_EXPORT(fpfs_save_path_if);
 MOSL_EXPORT(fpfs_write_at);
 MOSL_EXPORT(fpfs_mkdir);
 MOSL_EXPORT(fpfs_delete);

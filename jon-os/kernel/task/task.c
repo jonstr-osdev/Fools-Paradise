@@ -11,6 +11,7 @@
 *//*************************************************************************************/
 
 #include "task/task.h"
+#include "fs/fpfs.h"
 #include "lang/lang.h"
 #include "mm/code_heap.h"
 #include "stdlib/stdlib.h"
@@ -126,6 +127,7 @@ static void _free_pending(void)
 static void _tree_link(task_t *child, task_t *parent)
 {
     child->parent = parent;
+    child->doc_book = parent ? parent->doc_book : 0;
     child->next_sibling = parent->first_child;
     child->prev_sibling = (0);
     if (parent->first_child)
@@ -252,6 +254,8 @@ static void _teardown_task_resources(task_t *t)
         }
     }
     t->hw_quiesce_count = 0;
+
+    fpfs_writer_abandon(t);
 
     /* (5) destroy WM windows and canvases before heap_destroy */
     _destroy_visuals(t);

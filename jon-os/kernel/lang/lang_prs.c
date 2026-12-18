@@ -338,8 +338,10 @@ static bool _prs_const_expr_run(compiler_ctx_t *cc, hash_class_t *dst_type,
             _emit_implicit_numeric_cast(cc, dst_type);
         }
         hash_class_t *ret_cls = cc->last_expr_class;
-        if (dst_type && (type_is_integer(dst_type) || type_is_float(dst_type)
-                         || type_is_bool(dst_type)))
+        /* An array expression may carry its element class here. Preserve
+         * the full address for pointer initializers, even for i16 samples. */
+        if (dst_type && (dst_type->ptr_stars_cnt || type_is_integer(dst_type) ||
+                         type_is_float(dst_type) || type_is_bool(dst_type)))
         {
             ret_cls = dst_type;
         }
@@ -2165,9 +2167,17 @@ static void check_format_arg(compiler_ctx_t *cc, const char **cursor)
     {
         if (*p++ != '%') { continue; }
         if (*p == '%') { ++p; continue; }
-        while (*p == '-' || (*p >= '0' && *p <= '9')) { ++p; }
+        while (*p == '-' || *p == '0') { ++p; }
+        while (*p >= '0' && *p <= '9') { ++p; }
         if (*p == 'l') { ++p; if (*p == 'l') { ++p; } }
         if (!*p) { break; }
+        /* Unknown conversions are printed verbatim without taking an argument. */
+        switch (*p)
+        {
+        case 'd': case 'i': case 'u': case 'x': case 'X': case 'p':
+        case 's': case 'c': case 'f': case 'F': break;
+        default: ++p; continue;
+        }
         if (*p == 'c' && cc->last_expr_class && cc->last_expr_class->ptr_stars_cnt)
         {
             lang_warn(cc, "%%c expects a character, got a pointer. Use *p for one byte or %%s for a string");

@@ -72,6 +72,60 @@ class Check:
         self.wait("byte_ok")
         self.check(self.m.dbgtext().count('expects a character') == 2, "pointer warnings and valid dereference")
 
+        self.line('"%q %c", ptrtest;')
+        self.line('printf("%q %c", ptrtest);')
+        self.wait('expects a character', 4)
+        self.check(True, "unknown conversions preserve argument alignment")
+
+    def bottom(self):
+        self.line('for (i64 i=0; i<100; i++) { "\\n"; }')
+        self.line('c::dbg_log("marked_old");')
+        self.line('c::dbg_log("next");')
+        self.line('c::dbg_log("last");')
+        self.m.type_text('c::dbg_log("hidden_draft");')
+        self.key('up', 'up', 'up')
+        self.m.wheel(True, 1)
+        time.sleep(.6)
+        self.key('down', 'down', 'down', 'ret')
+        self.wait('marked_old', 2)
+        self.check('hidden_draft' not in self.m.dbgtext(), "bottom source wins over hidden draft")
+
+    def dialogs(self):
+        self.line('paradise();')
+        self.wait("PARADISE:ALIVE")
+        time.sleep(.6)
+        self.m.type_text('c::dbg_log("new_text");')
+        self.m.mouse_click(1911, 21)
+        self.wait("WM:CREATE_MODAL")
+        self.key("tab", "ret", "ctrl-s")
+        self.wait("WM:CREATE_MODAL", 2)
+        self.line("t.m")
+        self.wait("WM:CREATE_MODAL", 3)
+        self.key("tab", "ret", "esc")
+        self.wait("WM:CREATE_MODAL", 4)
+        self.check("fpfs_write rc=" not in self.m.dbgtext() and "PARADISE:EXIT" not in self.m.dbgtext(),
+                   "No + Enter cancels discard and overwrite")
+        self.key("ret")
+        self.wait("PARADISE:EXIT")
+
+    def child(self):
+        self.line('paradise("/tests/game/raycast.mosl");')
+        self.wait("PARADISE:ALIVE")
+        time.sleep(.6)
+        self.key("f4")
+        self.wait("CHILD:PRE-EXEC")
+        time.sleep(.8)
+        self.key("alt-tab", "ctrl-t")
+        self.m.type_text('c::dbg_log("second_tab");')
+        self.key("f5", "f4")
+        time.sleep(.8)
+        log = self.m.dbgtext()
+        self.check(log.count("CHILD:PRE-EXEC") == 1 and "TASK:KILL" not in log,
+                   "F4 and F5 preserve other tab's live child")
+        self.key("f6", "f4")
+        self.wait("second_tab")
+        self.check(True, "F6 allows switching the running program")
+
     def scroll(self):
         self.line('{\nc::dbg_log("history_scroll");\nfor (i64 i=0; i<90; i++) { "\\n"; }\n}')
         self.wait("history_scroll")
@@ -105,6 +159,67 @@ class Check:
         self.line('{u8 ent[256]; if (c::fpfs_resolve_path("/abc.spr",0,0,ent)==0 && c::fpfs_is_read_only()) c::dbg_log("saved_ro");}')
         self.wait("saved_ro")
         self.check(True, "sprite filename click, Save, Esc and read-only restore")
+
+    def click(self, x, y):
+        self.m.mouse_click(x, y)
+        time.sleep(.55)
+
+    def sprite_windows(self):
+        self.line('tools::img_ld("/img/terry-a-davis.bmp");')
+        self.wait("IMG_LD: render complete")
+        self.line('load("/tools/sprite_editor.mosl");')
+        self.wait("WM:CREATE id=0x00000002")
+        time.sleep(1)
+        self.key("alt-tab")
+        self.click(1201, 380)
+        self.wait("WM:DESTROY id=0x00000001")
+        self.click(743, 310)
+        self.m.type_text("/t.m")
+        self.click(208, 94)
+        self.click(214, 146)
+        self.wait("WM:CREATE_MODAL")
+        self.key("esc")
+        self.click(793, 78)
+        self.wait("WM:DESTROY id=0x00000002")
+        self.check(True, "closing viewer leaves sprite editor usable and X destroys its own window")
+        self.line('paradise("/t.m");')
+        self.wait('PARADISE:ALIVE')
+        time.sleep(.6)
+        self.key('ctrl-s')
+        self.wait('PARADISE:SAVE: unchanged')
+        self.check(True, "sprite editor refuses to overwrite text")
+
+    def rectangle(self):
+        self.line('load("/tools/sprite_editor.mosl");')
+        self.wait("WM:CREATE id=")
+        time.sleep(1)
+        for y, value in ((136, '32'), (154, '8')):
+            self.click(745, y)
+            self.key("end", "backspace", "backspace")
+            self.m.type_text(value)
+        self.click(208, 94)
+        self.click(214, 113)
+        self.click(700, 225)
+        self.click(743, 310)
+        self.m.type_text('/rect.spr')
+        self.click(208, 94)
+        self.click(214, 146)
+        self.click(208, 94)
+        self.click(214, 146)
+        self.wait("WM:CREATE_MODAL")
+        self.key("tab", "ret", "esc")
+        self.wait("WM:DESTROY id=0x00000001")
+        self.line('tools::sprite_ed("/rect.spr");')
+        self.wait("WM:CREATE id=0x00000003")
+        time.sleep(.8)
+        w, _, pixels = self.m.shot("rectangle")
+        def pixel(x, y):
+            start = (y*w+x)*3
+            return pixels[start:start+3]
+        self.check(pixel(700, 225) == b'\xff'*3 and pixel(683, 225) == b'\0'*3,
+                   "32x8 sprite reopens with final pixel intact")
+        self.key("esc")
+        self.wait("WM:DESTROY id=0x00000003")
 
     def game(self):
         self.line('gameboy::play("/roms/pokemon-yellow-v.gb");')
@@ -207,7 +322,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("disk", type=Path)
     parser.add_argument("--port", type=int, default=46870)
-    parser.add_argument("cases", nargs="*", default=["fool", "files", "identity", "conflict", "remount", "scroll", "focus", "sprite", "game"])
+    parser.add_argument("cases", nargs="*", default=["fool", "files", "identity", "conflict", "remount", "scroll", "focus", "sprite", "game", "bottom", "dialogs", "child", "sprite_windows", "rectangle"])
     args = parser.parse_args()
     for i, case in enumerate(args.cases):
         with tempfile.TemporaryDirectory() as work:

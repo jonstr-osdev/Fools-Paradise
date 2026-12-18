@@ -332,17 +332,17 @@ namespace tools
     //
     void draw_grid()
     {
-        u64 x_max = g_state.grid_w * SPRITE_ED_DEF_GRID_SIZE;
-        u64 y_max = g_state.grid_h * SPRITE_ED_DEF_GRID_SIZE;
+        u64 x_max = g_state.grid_w * g_state.layout.cell_px;
+        u64 y_max = g_state.grid_h * g_state.layout.cell_px;
 
         // Horizontal grid lines
-        for(u64 y = 0; y <= y_max; y += SPRITE_ED_DEF_GRID_SIZE)
+        for(u64 y = 0; y <= y_max; y += g_state.layout.cell_px)
         {
             c::canvas_hline(g_state.grid.canvas, 0, y, x_max, SPRITE_ED_DEF_GRID_COLOR);
         }
 
         // Vertical grid lines
-        for(u64 x = 0; x <= x_max; x += SPRITE_ED_DEF_GRID_SIZE)
+        for(u64 x = 0; x <= x_max; x += g_state.layout.cell_px)
         {
             c::canvas_vline(g_state.grid.canvas, x, 0, y_max, SPRITE_ED_DEF_GRID_COLOR);
         }
@@ -354,7 +354,7 @@ namespace tools
     //
     void draw_sprite()
     {
-        u64 cell = SPRITE_ED_DEF_GRID_SIZE;
+        u64 cell = g_state.layout.cell_px;
 
         for(u64 sy = 0; sy < g_state.grid_h; sy++)
         {
@@ -613,6 +613,12 @@ namespace tools
 
                 if(ev.type == EV_MSG && ev.payload.ipc_message.code == MSG_WM_WINDOW_DESTROYED)
                 {
+                    if(ev.payload.ipc_message.arg1 != g_state.window->id)
+                    {
+                        c::win_destroy_id(ev.payload.ipc_message.arg1);
+                        continue;
+                    }
+                    g_state.is_running = false;
                     modal_open = false;
                     break;
                 }
@@ -663,22 +669,77 @@ namespace tools
     //
     // file_save -- write sprite data to the current filename
     //
-    void file_save()
+    // Keep square RGBA files byte-compatible. Rectangles use a six-byte
+    // SPR1 header (magic, width, height), distinct from any raw RGBA length.
+    bool sprite_dimensions(u8 *data, u32 size, u32 *w, u32 *h)
     {
-        u8 *path = c::ui_textinput_get_text(g_state.txt_filename);
-        if(!path || path[0] == 0)
+        if(!data || size < 64 || size > 16390) { return false; }
+        if(size % 4 == 0)
         {
-            return;
+            u32 side = int_sqrt(size / 4);
+            if(side * side * 4 != size) { return false; }
+            *w = side;
+            *h = side;
+            return true;
         }
-
-        if (file_write_all(path, g_state.sprite_file.data, g_state.sprite_file.size, true) < 0)
-        {
-            "Sprite save failed: %s\n", path;
-            return;
-        }
-        g_state.sprite_file.name = path;
+        if(data[0] != 'S' || data[1] != 'P' || data[2] != 'R' || data[3] != '1') { return false; }
+        *w = data[4];
+        *h = data[5];
+        return *w >= 4 && *w <= 64 && *h >= 4 && *h <= 64 && size == 6 + (*w) * (*h) * 4;
     }
 
+    void sprite_layout(u32 w, u32 h)
+    {
+        g_state.grid_w = w;
+        g_state.grid_h = h;
+        u32 span = w;
+        if(h > span) { span = h; }
+        g_state.layout.cell_px = (SPRITE_ED_DEF_SPRITE_RES_W * SPRITE_ED_DEF_GRID_SIZE) / span;
+    }
+
+    void file_save()
+    {
+        u8 *name = c::ui_textinput_get_text(g_state.txt_filename);
+        if(!name || !name[0]) { return; }
+        u8 path[64];
+        path[0] = '/';
+        if(name[0] == '/') { c::strcpy(path, name); }
+        else { c::strcpy(path + 1, name); }
+        u32 generation = c::fpfs_mount_generation();
+        u32 expected = 0;
+        fpfs_dirent_t old;
+        if(c::fpfs_resolve_path(path, 0, 0, &old) == 0)
+        {
+            u32 n = c::strlen(path);
+            if(n < 5 || c::strcmp(path + n - 4, ".spr") != 0 || (old.flags & FPFS_FLAG_DIR))
+            {
+                c::win_alert("Save refused", "Choose a new filename. Only .spr files may be replaced.");
+                return;
+            }
+            if(!c::win_confirm("Overwrite sprite?", "Replace the existing sprite file?")) { return; }
+            expected = old.start_lba;
+        }
+        u32 size = g_state.sprite_file.size;
+        u8 *data = g_state.sprite_file.data;
+        if(g_state.grid_w != g_state.grid_h)
+        {
+            data = c::malloc(size + 6);
+            if(!data) { return; }
+            c::memcpy(data, "SPR1", 4);
+            data[4] = g_state.grid_w;
+            data[5] = g_state.grid_h;
+            c::memcpy(data + 6, g_state.sprite_file.data, size);
+            size += 6;
+        }
+        i32 rc = c::fpfs_save_path_if(path, data, size, generation, expected);
+        if(data != g_state.sprite_file.data) { c::free(data); }
+        if(rc != 0)
+        {
+            c::win_alert("Save failed", "Check the path, disk and free space.");
+            return;
+        }
+        g_state.sprite_file.name = name;
+    }
 
     //
     // file_save_as -- save to whatever path is in the filename input
@@ -729,8 +790,7 @@ namespace tools
         g_state.sprite_file.data = new_data;
         g_state.sprite_file.size = new_size;
         g_state.sprite_file.name = "";
-        g_state.grid_w = new_w;
-        g_state.grid_h = new_h;
+        sprite_layout(new_w, new_h);
         g_state.is_new_sprite = true;
 
         c::ui_textinput_set_text(g_state.txt_filename, "");
@@ -750,18 +810,18 @@ namespace tools
 
         u32 fsize = 0;
         u8 *fdata = file_read_all(path, &fsize);
-        if(!fdata || fsize < SPRITE_ED_MIN_FILE_BYTES)
+        u32 width = 0;
+        u32 height = 0;
+        if(!sprite_dimensions(fdata, fsize, &width, &height))
         {
+            if(fdata) { c::free(fdata); }
+            c::win_alert("Open failed", "Invalid sprite dimensions or file size.");
             return;
         }
-
-        // Infer dimensions: assume square RGBA
-        u32 pixels = fsize / SPRITE_ED_BPP;
-        u32 side = int_sqrt(pixels);
-        if(side < 4 || side > 64)
+        if(fsize % 4 != 0)
         {
-            c::free(fdata);
-            return;
+            fsize -= 6;
+            c::memmove(fdata, fdata + 6, fsize);
         }
 
         if(g_state.sprite_file.data != &test_sprite)
@@ -772,15 +832,14 @@ namespace tools
         g_state.sprite_file.data = fdata;
         g_state.sprite_file.size = fsize;
         g_state.sprite_file.name = path;
-        g_state.grid_w = side;
-        g_state.grid_h = side;
+        sprite_layout(width, height);
         g_state.is_new_sprite = false;
 
         // Update dimension display
         u8 wbuf[8];
         u8 hbuf[8];
-        c::itoa(side, wbuf, 10);
-        c::itoa(side, hbuf, 10);
+        c::itoa(width, wbuf, 10);
+        c::itoa(height, hbuf, 10);
         c::ui_textinput_set_text(g_state.txt_w, wbuf);
         c::ui_textinput_set_text(g_state.txt_h, hbuf);
     }
@@ -798,7 +857,7 @@ namespace tools
         i16 lx = mx - gx;
         i16 ly = my - gy;
 
-        if(lx < 0 || ly < 0 || lx >= (i16)grid_px || ly >= (i16)grid_px)
+        if(lx < 0 || ly < 0 || lx >= (i16)grid_px || ly >= (i16)(g_state.grid_h * g_state.layout.cell_px))
         {
             return false;
         }
@@ -976,7 +1035,12 @@ namespace tools
             {
                 if(event.payload.ipc_message.code == MSG_WM_WINDOW_DESTROYED)
                 {
-                    g_state.window = 0;
+                    // Fool can own other windows, including the image viewer.
+                    if(event.payload.ipc_message.arg1 != g_state.window->id)
+                    {
+                        c::win_destroy_id(event.payload.ipc_message.arg1);
+                        continue;
+                    }
                     g_state.is_running = false;
                     return;
                 }
@@ -1110,15 +1174,24 @@ namespace tools
             return false;
         }
 
+        u32 width = SPRITE_ED_DEF_SPRITE_RES_W;
+        u32 height = SPRITE_ED_DEF_SPRITE_RES_H;
         if(g_state.should_load)
         {
-            g_state.sprite_file.data = file_read_all(g_state.sprite_file.name, &g_state.sprite_file.size);
-
-            if(!g_state.sprite_file.data || g_state.sprite_file.size < SPRITE_ED_MIN_FILE_BYTES)
+            u32 size = 0;
+            u8 *data = file_read_all(g_state.sprite_file.name, &size);
+            if(!sprite_dimensions(data, size, &width, &height))
             {
-                "ERROR: could not load '%s'\n", g_state.sprite_file.name;
+                if(data) { c::free(data); }
                 return false;
             }
+            if(size % 4 != 0)
+            {
+                size -= 6;
+                c::memmove(data, data + 6, size);
+            }
+            g_state.sprite_file.data = data;
+            g_state.sprite_file.size = size;
             g_state.is_new_sprite = false;
         }
         else
@@ -1246,8 +1319,13 @@ namespace tools
 
         // -- Initialize state --
         g_state.is_running = true;
-        g_state.grid_w = SPRITE_ED_DEF_SPRITE_RES_W;
-        g_state.grid_h = SPRITE_ED_DEF_SPRITE_RES_H;
+        sprite_layout(width, height);
+        u8 width_text[8];
+        u8 height_text[8];
+        c::itoa(width, width_text, 10);
+        c::itoa(height, height_text, 10);
+        c::ui_textinput_set_text(g_state.txt_w, width_text);
+        c::ui_textinput_set_text(g_state.txt_h, height_text);
         g_state.current_fg_color = SPRITE_ED_DEF_FG_COLOR;
         g_state.current_bg_color = SPRITE_ED_DEF_BG_COLOR;
         g_state.active_tool = SPRITE_ED_TOOL_DRAW;

@@ -12,6 +12,8 @@
 #include "task/task.h"
 #include "dbg.h"
 
+extern void fool_diag_bind(compiler_ctx_t *cc);
+
 void lang_error(compiler_ctx_t *cc, const char *fmt, ...)
 {
     task_t *_t = task_current();
@@ -36,6 +38,7 @@ void lang_error(compiler_ctx_t *cc, const char *fmt, ...)
     va_start(ap, fmt);
     dbg_vprintf(fmt, ap);
     va_end(ap);
+    fool_diag_bind(cc);
     printf("\n");
     dbg_printf("\r\n");
     if (_t)
@@ -73,6 +76,7 @@ void lang_warn(compiler_ctx_t *cc, const char *fmt, ...)
     va_start(ap, fmt);
     dbg_vprintf(fmt, ap);
     va_end(ap);
+    fool_diag_bind(cc);
     printf("\n");
     dbg_printf("\r\n");
     if (_t)

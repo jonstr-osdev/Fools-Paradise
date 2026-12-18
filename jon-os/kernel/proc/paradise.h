@@ -30,6 +30,7 @@ typedef struct {
     u8    drawer_rows;      /* visual height in text rows when expanded */
     u8    drawer_collapsed; /* 1 = drawer collapsed to summary line */
     u8    fold_hidden;      /* 1 = hidden inside folded asset region */
+    u32   uid;              /* stable across insertion above this anchor */
     u32   asset_id;         /* asset block identifier (0 = none) */
 } ed_line_t;
 

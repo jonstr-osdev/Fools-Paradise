@@ -115,6 +115,7 @@ typedef struct task {
 
     /* --- output channels (replaces put_char / output_fg) --- */
     task_sink_t    sink[TASK_CHAN_COUNT]; /* [OUT, ERR, DBG] */
+    uint32_t       doc_book;
     uint8_t        active_chan;          /* which channel printf routes through */
     bool           console_detached;     /* true after task_detach_console() */
 

@@ -134,6 +134,16 @@ typedef struct {
  * ──────────────────────────────────────────────────────────────────── */
 
 /* init & mount */
+/* FPFS mutators may yield inside a storage driver. Nested operations by
+ * the same task share ownership. Other writers fail before touching disk. */
+struct task;
+int fpfs_writer_enter(void);
+void fpfs_writer_leave(int *outer);
+void fpfs_writer_abandon(struct task *owner);
+#define FPFS_WRITE_SCOPE() \
+    int fpfs_guard __attribute__((cleanup(fpfs_writer_leave))) = fpfs_writer_enter(); \
+    if (!fpfs_guard) { return -1; }
+
 void fpfs_media_removed(void);
 uint32_t fpfs_mount_generation(void);
 int  fpfs_init(void);                           /* mount partition at LBA 33 */
@@ -148,6 +158,8 @@ int  fpfs_find(uint32_t dir_lba, uint32_t dir_secs, const char *name, fpfs_diren
 int  fpfs_read(const fpfs_dirent_t *ent, void *buf, uint32_t max_bytes);
 int  fpfs_create(uint32_t dir_lba, uint32_t dir_secs, const char *name, const void *data, uint32_t size);
 int fpfs_save_active(void);
+int fpfs_save_path_if(const char *path, const void *data, uint32_t size,
+                      uint32_t generation, uint32_t expected_lba);
 int fpfs_save(uint32_t dir_lba, uint32_t dir_secs, const char *name,
               const void *data, uint32_t size, uint32_t generation);
 int  fpfs_write(uint32_t dir_lba, uint32_t dir_secs, const char *name, const void *data, uint32_t size);

@@ -51,6 +51,32 @@ static inline int stor_write(uint32_t lba, uint8_t count, const void *buf)
 
 static fpfs_state_t g_fs;
 static uint32_t mount_generation;
+static task_t *writer;
+
+int fpfs_writer_enter(void)
+{
+    task_t *self = task_current();
+    if (!self) { return writer ? 0 : 2; } /* single-threaded boot */
+    task_t *expected = (0);
+    if (__atomic_compare_exchange_n(&writer, &expected, self, 0,
+                                    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) { return 1; }
+    return expected == self ? 2 : 0;
+}
+
+void fpfs_writer_leave(int *outer)
+{
+    if (*outer == 1) { __atomic_store_n(&writer, (0), __ATOMIC_RELEASE); }
+}
+
+void fpfs_writer_abandon(task_t *owner)
+{
+    if (owner && __atomic_compare_exchange_n(&writer, &owner, (0), 0,
+                                             __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+    {
+        /* A killed task may have left an incomplete metadata update. */
+        fpfs_media_removed();
+    }
+}
 
 uint32_t fpfs_mount_generation(void)
 {
@@ -695,6 +721,7 @@ static void bm_free(uint32_t start, uint32_t count)
 
 int fpfs_init(void)
 {
+    FPFS_WRITE_SCOPE();
     uint32_t partition_sectors = 0;
     g_fs.part_lba = FPFS_PARTITION_LBA;
     g_fs.mounted  = 0;
@@ -801,6 +828,7 @@ int fpfs_init(void)
 
 int fpfs_select_storage(int index)
 {
+    FPFS_WRITE_SCOPE();
     task_t *root = task_get_root();
     heap_t *heap = task_get_heap(root);
     fpfs_state_t *saved = (fpfs_state_t *)heap_alloc(heap, sizeof(*saved));
@@ -855,6 +883,7 @@ int fpfs_select_storage(int index)
 
 int fpfs_set_read_only(int read_only)
 {
+    FPFS_WRITE_SCOPE();
     if (!g_fs.mounted)
     {
         return -1;
@@ -1033,6 +1062,7 @@ static int dir_add_entry(uint32_t dir_lba, uint32_t dir_secs, const fpfs_dirent_
 
 int fpfs_create(uint32_t dir_lba, uint32_t dir_secs, const char *name, const void *data, uint32_t size)
 {
+    FPFS_WRITE_SCOPE();
     if (reserved_file(dir_lba, name) || !dir_region_ok(dir_lba, dir_secs) || !fpfs_name_valid(name) || (size > 0 && !data))
     {
         return -1;
@@ -1132,6 +1162,7 @@ int fpfs_create(uint32_t dir_lba, uint32_t dir_secs, const char *name, const voi
 int fpfs_write_at(const fpfs_dirent_t *ent, uint32_t offset,
                   const void *data, uint32_t size)
 {
+    FPFS_WRITE_SCOPE();
     if (!g_fs.mounted || g_fs.read_only || !ent || (!data && size > 0))
     {
         return -1;
@@ -1217,6 +1248,7 @@ int fpfs_write_at(const fpfs_dirent_t *ent, uint32_t offset,
 
 int fpfs_mkdir(uint32_t dir_lba, uint32_t dir_secs, const char *name)
 {
+    FPFS_WRITE_SCOPE();
     if (reserved_file(dir_lba, name) || !dir_region_ok(dir_lba, dir_secs) || !fpfs_name_valid(name))
     {
         return -1;
@@ -1302,6 +1334,7 @@ int fpfs_mkdir(uint32_t dir_lba, uint32_t dir_secs, const char *name)
 
 int fpfs_tag_create(const char *tag_name)
 {
+    FPFS_WRITE_SCOPE();
     if (!g_fs.mounted) 
     {
         return -1;
@@ -1375,6 +1408,7 @@ static int dir_update_entry(uint32_t dir_lba, uint32_t dir_secs, const fpfs_dire
 
 int fpfs_tag_set(fpfs_dirent_t *ent, uint32_t dir_lba, uint32_t dir_secs, const char *tag_name)
 {
+    FPFS_WRITE_SCOPE();
     if (!dir_region_ok(dir_lba, dir_secs))
     {
         return -1;
@@ -1407,6 +1441,7 @@ int fpfs_tag_set(fpfs_dirent_t *ent, uint32_t dir_lba, uint32_t dir_secs, const 
 int fpfs_tag_unset(fpfs_dirent_t *ent, uint32_t dir_lba, uint32_t dir_secs,
                    const char *tag_name)
 {
+    FPFS_WRITE_SCOPE();
     if (!dir_region_ok(dir_lba, dir_secs))
     {
         return -1;
@@ -1727,6 +1762,7 @@ int fpfs_resolve_parent(const char *path, uint32_t cwd_lba, uint32_t cwd_secs,
 
 int fpfs_delete(uint32_t dir_lba, uint32_t dir_secs, const char *name)
 {
+    FPFS_WRITE_SCOPE();
     if (reserved_file(dir_lba, name) || !dir_region_ok(dir_lba, dir_secs) || !fpfs_name_valid(name))
     {
         return -1;
@@ -1804,6 +1840,7 @@ int fpfs_delete(uint32_t dir_lba, uint32_t dir_secs, const char *name)
 
 int fpfs_rename(uint32_t dir_lba, uint32_t dir_secs, const char *old_name, const char *new_name)
 {
+    FPFS_WRITE_SCOPE();
     if (reserved_file(dir_lba, old_name) || reserved_file(dir_lba, new_name) ||
         !dir_region_ok(dir_lba, dir_secs) || !fpfs_name_valid(old_name) ||
         !fpfs_name_valid(new_name))
@@ -1849,6 +1886,7 @@ int fpfs_rename(uint32_t dir_lba, uint32_t dir_secs, const char *old_name, const
 int fpfs_move(uint32_t src_dir_lba, uint32_t src_dir_secs,
               uint32_t dst_dir_lba, uint32_t dst_dir_secs, const char *name)
 {
+    FPFS_WRITE_SCOPE();
     if (reserved_file(src_dir_lba, name) || reserved_file(dst_dir_lba, name) ||
         !fpfs_name_valid(name) || !dir_region_ok(src_dir_lba, src_dir_secs)
         || !dir_region_ok(dst_dir_lba, dst_dir_secs))
@@ -1955,6 +1993,7 @@ int fpfs_save_active(void)
 int fpfs_save(uint32_t dir_lba, uint32_t dir_secs, const char *name,
               const void *data, uint32_t size, uint32_t generation)
 {
+    FPFS_WRITE_SCOPE();
     task_t *t = task_current();
     if (!t || t->save_mount || !g_fs.mounted || g_fs.journal_pending ||
         generation != mount_generation || !generation)
@@ -1967,9 +2006,29 @@ int fpfs_save(uint32_t dir_lba, uint32_t dir_secs, const char *name,
     return generation == mount_generation ? rc : -1;
 }
 
+/* Bind an overwrite confirmation to the observed file. A zero LBA means
+ * create only. Never infer absence from an I/O error. */
+int fpfs_save_path_if(const char *path, const void *data, uint32_t size,
+                      uint32_t generation, uint32_t expected_lba)
+{
+    FPFS_WRITE_SCOPE();
+    fpfs_dirent_t parent, current;
+    const char *name;
+    if (!path || *path != '/' || !g_fs.mounted || generation != mount_generation ||
+        fpfs_resolve_parent(path, 0, 0, &parent, &name) != 0) { return -1; }
+    uint32_t secs = parent.size / FPFS_SECTOR_SIZE;
+    int found = fpfs_find(parent.start_lba, secs, name, &current);
+    if (expected_lba ? (found != 0 || current.start_lba != expected_lba) : found != 1)
+    {
+        return -1;
+    }
+    return fpfs_save(parent.start_lba, secs, name, data, size, generation);
+}
+
 int fpfs_write(uint32_t dir_lba, uint32_t dir_secs, const char *name,
                const void *data, uint32_t size)
 {
+    FPFS_WRITE_SCOPE();
     if (reserved_file(dir_lba, name) || !dir_region_ok(dir_lba, dir_secs) || !fpfs_name_valid(name) ||
         (size > 0 && !data))
     {

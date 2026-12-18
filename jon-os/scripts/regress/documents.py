@@ -113,6 +113,40 @@ def keyboard(c):
     c.check(m.dbgtext().count("error:")==1, "unselected notes remain inert even on Ctrl+Enter")
 
 
+def functions(c):
+    m = c.m
+
+    def submit(rows):
+        # Replace output in place so this goes through the roaming Ctrl+Enter path.
+        c.line('"' + r'x\n' * len(rows) + '";')
+        c.key(*(["up"] * len(rows)))
+        for i, row in enumerate(rows):
+            if i:
+                c.key("down")
+            c.key("home", "delete")
+            m.type_text(row)
+        c.key("ctrl-ret")
+
+    submit(["{", "    u8 function(u8 param)", "    {", "        return (u8) 10;", "    }", "}"])
+    c.wait("FOOL:SCREEN_BLOCK lines=6")
+    c.line('if(function(3)==10)c::dbg_log("TEN_OK");')
+    c.wait("TEN_OK")
+    c.check("error:" not in m.dbgtext(), "wrapped free-text function remains callable and returns 10")
+
+    submit(["{", "u8 *passptr(u8 *p) {", "while(*p<3){(*p)++;} // }", "return p;", "}", "}"])
+    c.line('{u8 x=1; if(*passptr(&x)==3)c::dbg_log("PTR_OK");}')
+    c.wait("PTR_OK")
+    c.check("error:" not in m.dbgtext(), "pointer return, nested loop and commented brace")
+
+    submit(["{", "u8 scoped_probe=7;", 'if(scoped_probe==7){c::dbg_log("LOCAL_OK");}', "}"])
+    c.wait("LOCAL_OK")
+    c.line("scoped_probe;")
+    c.wait("undefined symbol 'scoped_probe'")
+    c.line('if(function(0)==10)c::dbg_log("RECOVERED_FN");')
+    c.wait("RECOVERED_FN")
+    c.check(m.dbgtext().count("error:")==1, "ordinary wrapper keeps locals private and recovers after error")
+
+
 def editing(c):
     m = c.m
     # Start with printed text. Replace the four placeholder characters by hand.
@@ -323,9 +357,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("disk", type=Path)
     parser.add_argument("--port", type=int, default=46900)
-    parser.add_argument("--case", choices=["keyboard", "assets", "edit", "paint", "editing", "boundaries"])
+    parser.add_argument("--case", choices=["keyboard", "assets", "edit", "paint", "editing", "boundaries", "functions"])
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
+        if args.case in (None, "functions"):
+            run(args.disk.resolve(), args.port+7, functions, tmp)
         if args.case in (None, "keyboard"):
             run(args.disk.resolve(), args.port, keyboard, tmp)
         if args.case in (None, "editing"):

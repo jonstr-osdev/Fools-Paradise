@@ -1152,6 +1152,7 @@ typedef struct {
     bool saw_open;    /* saw at least one '{' */
     int  close_line;  /* line of '}' that returned depth to 0 (-1 if none) */
     int  close_col;   /* column of that closing '}' */
+    int  inner_line, inner_col; /* first depth-2 close */
 } blk_scan_t;
 
 static void _blk_scan(const char lines[][FOOL_PMT_MAX], int nlines, blk_scan_t *out)
@@ -1160,6 +1161,8 @@ static void _blk_scan(const char lines[][FOOL_PMT_MAX], int nlines, blk_scan_t *
     out->saw_open   = false;
     out->close_line = -1;
     out->close_col  = -1;
+    out->inner_line = -1;
+    out->inner_col  = -1;
 
     bool in_bcmt = false;
     for (int li = 0; li < nlines; li++)
@@ -1243,6 +1246,11 @@ static void _blk_scan(const char lines[][FOOL_PMT_MAX], int nlines, blk_scan_t *
             }
             else if (c == '}' && out->depth > 0)
             {
+                if (out->depth == 2 && out->inner_line < 0)
+                {
+                    out->inner_line = li;
+                    out->inner_col = ci;
+                }
                 out->depth--;
                 if (out->depth == 0)
                 {
@@ -2495,6 +2503,52 @@ static char *_screen_exec_edited_line(uint32_t vis_row, uint32_t pmt_row)
     return out;
 }
 
+static bool _screen_name_char(char c)
+{
+    return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9');
+}
+
+/* Only a lone TYPE [*] name(params) { body } needs top-level parsing.
+ * Keep ordinary scopes intact. Blank the delimiters in the submission
+ * copy so screen text and diagnostic line numbers stay unchanged. */
+static void _screen_function(char *open, char *body_end, char *close)
+{
+    if (!body_end || !_fool_cc) return;
+    char *p = body_end + 1;
+    while (isspace(*p)) ++p;
+    if (p != close) return;
+
+    p = open + 1;
+    while (isspace(*p)) ++p;
+    char *type = p;
+    while (_screen_name_char(*p)) ++p;
+    if (p == type) return;
+    char saved = *p;
+    *p = 0;
+    hash_entry_t *kw = hash_find(type, _fool_cc->global_syms, HTT_KEYWORD);
+    bool known = kw ? (kw->type >> 16) >= TOK_KW_VOID && (kw->type >> 16) <= TOK_KW_BOOL
+                    : _ns_find(_fool_cc, type, HTT_CLASS | HTT_INTERNAL_TYPE) != 0;
+    *p = saved;
+    if (!known) return;
+    while (isspace(*p) || *p == '*') ++p;
+    if (!_screen_name_char(*p) || (*p >= '0' && *p <= '9')) return;
+    while (_screen_name_char(*p)) ++p;
+    while (isspace(*p)) ++p;
+    if (*p != '(') return;
+    int depth = 1;
+    while (depth)
+    {
+        ++p;
+        if (p >= body_end || *p == ';' || *p == '{' || *p == '}' ||
+            *p == '/' || *p == '"' || *p == '\'') return;
+        if (*p == '(') ++depth;
+        if (*p == ')') --depth;
+    }
+    do { ++p; } while (isspace(*p));
+    if (*p == '{') *open = *close = ' ';
+}
+
 /* Only a pair of explicitly typed delimiters promotes screen text.
  * Keep the screen rows editable and store the compiled copy in history. */
 
@@ -2537,14 +2591,17 @@ static char *_screen_block(int row, int bottom, int column, bool ctrl, int promp
             char *out=malloc(total+1);
             if (!out) return 0;
             char *dst=out;
+            char *body_end=0;
             for (int i=0; i<=r-start; ++i)
             {
+                if (i==scan.inner_line) body_end=dst+scan.inner_col;
                 size_t n=strlen(_blk_lines[i]);
                 memcpy(dst,_blk_lines[i],n);
                 dst+=n;
                 *dst++='\n';
             }
             *dst=0;
+            _screen_function(out+first,body_end,dst-len-1+scan.close_col);
             strcpy(_screen_draft,_pmt_buf);
             _screen_cursor=_pmt_idx;
             _pmt_store_history(out);

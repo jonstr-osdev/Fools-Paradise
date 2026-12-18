@@ -1,0 +1,911 @@
+/*************************************************************************************//*
+/
+/  Crice 3-Stage Headless Image Pipeline
+/   - Stage 1: Source scaling + brightness + contrast
+/   - Stage 2: OS-font ASCII field (c::font_cell_w/h + c::canvas_glyph_px)
+/   - Stage 3: ASCII-mutated overlay, refraction warp, blend, & palette dithering
+/   - Persistent scratch buffers (zero per-drag malloc churn)
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_CRICE_PIPELINE
+#define MOSL_CRICE_PIPELINE
+
+#include "/lib/std.mosl"
+#include "/lib/math.mosl"
+#include "/lib/gfx/canvas.mosl"
+#include "/lib/gfx/bmp.mosl"
+#include "/lib/gfx/palette.mosl"
+#include "/lib/c/canvas.mosl"
+#include "/lib/c/font.mosl"
+#include "/lib/c/stdlib.mosl"
+#include "/lib/c/string.mosl"
+
+#define CRICE_RAMP_CLASSIC      0
+#define CRICE_RAMP_GLASS        1
+#define CRICE_RAMP_EDGES        2
+#define CRICE_RAMP_COUNT        3
+
+#define CRICE_PAL_OFF           GFX_PAL_PRESET_COUNT
+#define CRICE_PAL_COUNT         (GFX_PAL_PRESET_COUNT + 1)
+
+#define CRICE_MUT_HYBRID        0
+#define CRICE_MUT_CARVE         1
+#define CRICE_MUT_REFRACT       2
+#define CRICE_MUT_XOR           3
+#define CRICE_MUT_COUNT         4
+
+#define CRICE_BLEND_OVERLAY     0
+#define CRICE_BLEND_SCREEN      1
+#define CRICE_BLEND_DIFF        2
+#define CRICE_BLEND_COUNT       3
+
+namespace crice
+{
+
+struct stage1_params_t
+{
+    i32 scale_pct;      // 25..100
+    i32 brightness;     // -80..80
+    i32 contrast_pct;   // 50..220
+};
+
+struct stage2_params_t
+{
+    u32  ramp_id;       // CRICE_RAMP_*
+    i32  luma_bias;     // -64..64
+    bool invert;
+};
+
+struct stage3_params_t
+{
+    u32 palette_id;     // 0..GFX_PAL_PRESET_COUNT-1 or CRICE_PAL_OFF
+    u32 mutation_mode;  // CRICE_MUT_*
+    u32 blend_mode;     // CRICE_BLEND_*
+    i32 mix_pct;        // 0..100
+    i32 dither_pct;     // 0..100
+    i32 warp_px;        // 0..12
+};
+
+struct pipeline_t
+{
+    gfx::bmp_image_t src;
+    u32 max_out_w;
+    u32 max_out_h;
+
+    // Stage 1
+    stage1_params_t  s1_params;
+    gfx::bmp_image_t s1;
+    bool             s1_valid;
+
+    // Stage 2 (captured Stage 1 snapshot + persistent scratch buffers)
+    stage2_params_t  s2_params;
+    gfx::bmp_image_t s2_src;
+    gfx::bmp_image_t s2_preview;
+    canvas_t        *s2_mask_cvs;
+    u32             *s2_cell_colors;
+    u64              s2_cell_cap;
+    u8              *s2_mask;
+    u8              *s2_cell_luma;
+    u64              s2_buf_cap;
+    u32              s2_cols;
+    u32              s2_rows;
+    u32              s2_cell_w;
+    u32              s2_cell_h;
+    bool             s2_valid;
+    bool             s2_dirty;
+
+    // Stage 3 (captured Stage 2 snapshot + persistent buffers)
+    stage3_params_t  s3_params;
+    gfx::palette_t   s3_palette;
+    gfx::bmp_image_t s3_src;
+    u8              *s3_mask;
+    u8              *s3_cell_luma;
+    u64              s3_buf_cap;
+    gfx::bmp_image_t s3;
+    bool             s3_valid;
+    bool             s3_dirty;
+};
+
+u8 *ramp_chars(u32 ramp_id)
+{
+    if (ramp_id == CRICE_RAMP_CLASSIC)
+    {
+        return " .:-=+*#%@";
+    }
+    if (ramp_id == CRICE_RAMP_GLASS)
+    {
+        return " .:+xX#@";
+    }
+    return " .-/|\\+#@";
+}
+
+u8 *ramp_name(u32 ramp_id)
+{
+    if (ramp_id == CRICE_RAMP_CLASSIC)
+    {
+        return "Classic";
+    }
+    if (ramp_id == CRICE_RAMP_GLASS)
+    {
+        return "Glass";
+    }
+    return "Edges";
+}
+
+u8 *palette_choice_name(u32 pal_id)
+{
+    if (pal_id == CRICE_PAL_OFF)
+    {
+        return "Off";
+    }
+    return gfx::palette_preset_name(pal_id);
+}
+
+u8 *mutation_name(u32 mut_id)
+{
+    if (mut_id == CRICE_MUT_HYBRID)
+    {
+        return "Hybrid";
+    }
+    if (mut_id == CRICE_MUT_CARVE)
+    {
+        return "Carve";
+    }
+    if (mut_id == CRICE_MUT_REFRACT)
+    {
+        return "Refract";
+    }
+    return "XOR";
+}
+
+u8 *blend_name(u32 blend_id)
+{
+    if (blend_id == CRICE_BLEND_OVERLAY)
+    {
+        return "Overlay";
+    }
+    if (blend_id == CRICE_BLEND_SCREEN)
+    {
+        return "Screen";
+    }
+    return "Diff";
+}
+
+bool _copy_bmp(gfx::bmp_image_t *src, gfx::bmp_image_t *dst)
+{
+    if (!src || !src->pixels || src->w == 0 || src->h == 0 || !dst)
+    {
+        return false;
+    }
+
+    if (dst->w != src->w || dst->h != src->h || !dst->pixels)
+    {
+        if (!gfx::bmp_alloc(dst, src->w, src->h))
+        {
+            return false;
+        }
+    }
+
+    c::memcpy((u8 *)dst->pixels, (u8 *)src->pixels, (u64)src->w * (u64)src->h * 4);
+    dst->src_bpp = src->src_bpp;
+    return true;
+}
+
+void stage1_defaults(stage1_params_t *p)
+{
+    if (!p)
+    {
+        return;
+    }
+    p->scale_pct = 100;
+    p->brightness = 0;
+    p->contrast_pct = 110;
+}
+
+void stage2_defaults(stage2_params_t *p)
+{
+    if (!p)
+    {
+        return;
+    }
+    p->ramp_id = CRICE_RAMP_GLASS;
+    p->luma_bias = 0;
+    p->invert = false;
+}
+
+void stage3_defaults(stage3_params_t *p)
+{
+    if (!p)
+    {
+        return;
+    }
+    p->palette_id = GFX_PAL_BRYCE;
+    p->mutation_mode = CRICE_MUT_HYBRID;
+    p->blend_mode = CRICE_BLEND_OVERLAY;
+    p->mix_pct = 65;
+    p->dither_pct = 75;
+    p->warp_px = 4;
+}
+
+void pipeline_init(pipeline_t *p, u32 max_out_w, u32 max_out_h)
+{
+    if (!p)
+    {
+        return;
+    }
+
+    c::memset((u8 *)p, 0, sizeof(pipeline_t));
+
+    gfx::bmp_init_empty(&p->src);
+    gfx::bmp_init_empty(&p->s1);
+    gfx::bmp_init_empty(&p->s2_src);
+    gfx::bmp_init_empty(&p->s2_preview);
+    gfx::bmp_init_empty(&p->s3_src);
+    gfx::bmp_init_empty(&p->s3);
+
+    p->max_out_w = max_out_w;
+    p->max_out_h = max_out_h;
+
+    stage1_defaults(&p->s1_params);
+    stage2_defaults(&p->s2_params);
+    stage3_defaults(&p->s3_params);
+    gfx::palette_init_preset(&p->s3_palette, p->s3_params.palette_id);
+}
+
+void pipeline_clear_stages_2_3(pipeline_t *p)
+{
+    if (!p)
+    {
+        return;
+    }
+
+    gfx::bmp_free(&p->s2_src);
+    gfx::bmp_free(&p->s2_preview);
+    if (p->s2_mask_cvs)
+    {
+        c::canvas_destroy((u8 *)p->s2_mask_cvs);
+        p->s2_mask_cvs = null;
+    }
+    if (p->s2_cell_colors)
+    {
+        c::free((u8 *)p->s2_cell_colors);
+        p->s2_cell_colors = null;
+    }
+    p->s2_cell_cap = 0;
+    if (p->s2_mask)
+    {
+        c::free(p->s2_mask);
+        p->s2_mask = null;
+    }
+    if (p->s2_cell_luma)
+    {
+        c::free(p->s2_cell_luma);
+        p->s2_cell_luma = null;
+    }
+    p->s2_buf_cap = 0;
+    p->s2_cols = 0;
+    p->s2_rows = 0;
+    p->s2_cell_w = 0;
+    p->s2_cell_h = 0;
+    p->s2_valid = false;
+    p->s2_dirty = false;
+
+    gfx::bmp_free(&p->s3_src);
+    if (p->s3_mask)
+    {
+        c::free(p->s3_mask);
+        p->s3_mask = null;
+    }
+    if (p->s3_cell_luma)
+    {
+        c::free(p->s3_cell_luma);
+        p->s3_cell_luma = null;
+    }
+    p->s3_buf_cap = 0;
+    gfx::bmp_free(&p->s3);
+    p->s3_valid = false;
+    p->s3_dirty = false;
+}
+
+void pipeline_free(pipeline_t *p)
+{
+    if (!p)
+    {
+        return;
+    }
+    pipeline_clear_stages_2_3(p);
+    gfx::bmp_free(&p->s1);
+    p->s1_valid = false;
+    gfx::bmp_free(&p->src);
+}
+
+i32 pipeline_load_bmp(pipeline_t *p, u8 *path)
+{
+    if (!p || !path || path[0] == 0)
+    {
+        return BMP_ERR_IO;
+    }
+
+    gfx::bmp_image_t loaded;
+    gfx::bmp_init_empty(&loaded);
+    i32 err = gfx::bmp_load_fpfs(path, 0, 0, &loaded);
+    if (err != BMP_OK)
+    {
+        return err;
+    }
+
+    pipeline_clear_stages_2_3(p);
+    gfx::bmp_free(&p->src);
+    p->src = loaded;
+    p->s1_valid = false;
+    return BMP_OK;
+}
+
+// ============================================================================
+//  STAGE 1: Scale, Brightness, Contrast (zero scratch allocation)
+// ============================================================================
+
+bool stage1_run(pipeline_t *p)
+{
+    if (!p || !p->src.pixels || p->src.w == 0 || p->src.h == 0)
+    {
+        return false;
+    }
+
+    i32 scale_pct = (i32)clamp_i((i64)p->s1_params.scale_pct, 25, 100);
+    i32 bright = (i32)clamp_i((i64)p->s1_params.brightness, -80, 80);
+    i32 contrast = (i32)clamp_i((i64)p->s1_params.contrast_pct, 50, 220);
+
+    u32 dst_w = (p->src.w * (u32)scale_pct) / 100;
+    u32 dst_h = (p->src.h * (u32)scale_pct) / 100;
+
+    if (p->max_out_w > 0 && dst_w > p->max_out_w)
+    {
+        dst_h = (u32)(((u64)dst_h * (u64)p->max_out_w) / (u64)dst_w);
+        dst_w = p->max_out_w;
+    }
+    if (p->max_out_h > 0 && dst_h > p->max_out_h)
+    {
+        dst_w = (u32)(((u64)dst_w * (u64)p->max_out_h) / (u64)dst_h);
+        dst_h = p->max_out_h;
+    }
+
+    if (dst_w < 16)
+    {
+        dst_w = 16;
+    }
+    if (dst_h < 16)
+    {
+        dst_h = 16;
+    }
+
+    if (p->s1.w != dst_w || p->s1.h != dst_h || !p->s1.pixels)
+    {
+        if (!gfx::bmp_alloc(&p->s1, dst_w, dst_h))
+        {
+            return false;
+        }
+    }
+
+    for (u32 y = 0; y < dst_h; y++)
+    {
+        u32 sy = (u32)(((u64)y * (u64)p->src.h) / (u64)dst_h);
+        if (sy >= p->src.h)
+        {
+            sy = p->src.h - 1;
+        }
+        u32 *srow = p->src.pixels + ((u64)sy * (u64)p->src.w);
+        u32 *drow = p->s1.pixels + ((u64)y * (u64)dst_w);
+
+        for (u32 x = 0; x < dst_w; x++)
+        {
+            u32 sx = (u32)(((u64)x * (u64)p->src.w) / (u64)dst_w);
+            if (sx >= p->src.w)
+            {
+                sx = p->src.w - 1;
+            }
+            u32 c0 = srow[sx];
+            i32 r = (((i32)((c0 >> 16) & 0xFF) - 128) * contrast) / 100 + 128 + bright;
+            i32 g = (((i32)((c0 >> 8) & 0xFF) - 128) * contrast) / 100 + 128 + bright;
+            i32 b = (((i32)(c0 & 0xFF) - 128) * contrast) / 100 + 128 + bright;
+            drow[x] = gfx::rgb_pack(r, g, b);
+        }
+    }
+
+    p->s1_valid = true;
+    if (p->s2_valid)
+    {
+        p->s2_dirty = true;
+    }
+    return true;
+}
+
+// ============================================================================
+//  STAGE 2: OS-Font ASCII Field (persistent scratch canvas & buffers)
+// ============================================================================
+
+bool stage2_capture(pipeline_t *p)
+{
+    if (!p || !p->s1_valid)
+    {
+        return false;
+    }
+    if (!_copy_bmp(&p->s1, &p->s2_src))
+    {
+        return false;
+    }
+    p->s2_dirty = false;
+    return true;
+}
+
+bool stage2_run(pipeline_t *p)
+{
+    if (!p || !p->s2_src.pixels || p->s2_src.w == 0 || p->s2_src.h == 0)
+    {
+        return false;
+    }
+
+    u32 w = p->s2_src.w;
+    u32 h = p->s2_src.h;
+    u64 count = (u64)w * (u64)h;
+
+    if (p->s2_preview.w != w || p->s2_preview.h != h || !p->s2_preview.pixels)
+    {
+        if (!gfx::bmp_alloc(&p->s2_preview, w, h))
+        {
+            return false;
+        }
+    }
+
+    if (count > p->s2_buf_cap || !p->s2_mask || !p->s2_cell_luma)
+    {
+        if (p->s2_mask)
+        {
+            c::free(p->s2_mask);
+            p->s2_mask = null;
+        }
+        if (p->s2_cell_luma)
+        {
+            c::free(p->s2_cell_luma);
+            p->s2_cell_luma = null;
+        }
+        p->s2_buf_cap = 0;
+
+        p->s2_mask = c::malloc(count);
+        p->s2_cell_luma = c::malloc(count);
+        if (!p->s2_mask || !p->s2_cell_luma)
+        {
+            return false;
+        }
+        p->s2_buf_cap = count;
+    }
+
+    if (!p->s2_mask_cvs || (u32)p->s2_mask_cvs->w != w || (u32)p->s2_mask_cvs->h != h)
+    {
+        if (p->s2_mask_cvs)
+        {
+            c::canvas_destroy((u8 *)p->s2_mask_cvs);
+            p->s2_mask_cvs = null;
+        }
+        p->s2_mask_cvs = (canvas_t *)c::canvas_create(0, 0, (u16)w, (u16)h, 0);
+        if (!p->s2_mask_cvs)
+        {
+            return false;
+        }
+    }
+    c::canvas_clear((u8 *)p->s2_mask_cvs, 0x00000000);
+
+    u32 cell_w = c::font_cell_w();
+    u32 cell_h = c::font_cell_h();
+    if (cell_w == 0)
+    {
+        cell_w = 7;
+    }
+    if (cell_h == 0)
+    {
+        cell_h = 13;
+    }
+
+    u32 cols = (w + cell_w - 1) / cell_w;
+    u32 rows = (h + cell_h - 1) / cell_h;
+    u64 cells = (u64)cols * (u64)rows;
+    p->s2_cols = cols;
+    p->s2_rows = rows;
+    p->s2_cell_w = cell_w;
+    p->s2_cell_h = cell_h;
+
+    if (cells > p->s2_cell_cap || !p->s2_cell_colors)
+    {
+        if (p->s2_cell_colors)
+        {
+            c::free((u8 *)p->s2_cell_colors);
+            p->s2_cell_colors = null;
+        }
+        p->s2_cell_cap = 0;
+        p->s2_cell_colors = (u32 *)c::malloc(cells * 4);
+        if (!p->s2_cell_colors)
+        {
+            return false;
+        }
+        p->s2_cell_cap = cells;
+    }
+
+    u8 *ramp = ramp_chars(p->s2_params.ramp_id);
+    u32 ramp_len = (u32)c::strlen(ramp);
+    i32 bias = (i32)clamp_i((i64)p->s2_params.luma_bias, -64, 64);
+    bool use_edges = (p->s2_params.ramp_id == CRICE_RAMP_EDGES);
+
+    for (u32 cy = 0; cy < rows; cy++)
+    {
+        u32 y0 = cy * cell_h;
+        u32 y1 = y0 + cell_h;
+        if (y1 > h)
+        {
+            y1 = h;
+        }
+
+        for (u32 cx = 0; cx < cols; cx++)
+        {
+            u32 x0 = cx * cell_w;
+            u32 x1 = x0 + cell_w;
+            if (x1 > w)
+            {
+                x1 = w;
+            }
+
+            u64 sum_r = 0;
+            u64 sum_g = 0;
+            u64 sum_b = 0;
+            u64 sum_l = 0;
+            i64 gx_sum = 0;
+            i64 gy_sum = 0;
+            u64 samples = 0;
+
+            for (u32 y = y0; y < y1; y++)
+            {
+                u32 *srow = p->s2_src.pixels + ((u64)y * (u64)w);
+                u32 *nrow = (y + 1 < h) ? (p->s2_src.pixels + ((u64)(y + 1) * (u64)w)) : srow;
+
+                for (u32 x = x0; x < x1; x++)
+                {
+                    u32 c0 = srow[x];
+                    u32 l = gfx::rgb_luma_1000(c0) / 1000;
+
+                    sum_r += (c0 >> 16) & 0xFF;
+                    sum_g += (c0 >> 8) & 0xFF;
+                    sum_b += c0 & 0xFF;
+                    sum_l += l;
+                    samples++;
+
+                    if (use_edges && x + 1 < w && y + 1 < h)
+                    {
+                        u32 lr = gfx::rgb_luma_1000(srow[x + 1]) / 1000;
+                        u32 ld = gfx::rgb_luma_1000(nrow[x]) / 1000;
+                        gx_sum += (i64)lr - (i64)l;
+                        gy_sum += (i64)ld - (i64)l;
+                    }
+                }
+            }
+
+            if (samples == 0)
+            {
+                samples = 1;
+            }
+
+            i32 avg_r = (i32)(sum_r / samples);
+            i32 avg_g = (i32)(sum_g / samples);
+            i32 avg_b = (i32)(sum_b / samples);
+            i32 luma = (i32)clamp_i((i64)(sum_l / samples) + (i64)bias, 0, 255);
+            if (p->s2_params.invert)
+            {
+                luma = 255 - luma;
+            }
+
+            u32 ridx = ((u32)luma * ramp_len) / 256;
+            if (ridx >= ramp_len)
+            {
+                ridx = ramp_len - 1;
+            }
+            u8 ch = ramp[ridx];
+
+            if (use_edges)
+            {
+                i32 agx = (i32)abs_i(gx_sum / (i64)samples);
+                i32 agy = (i32)abs_i(gy_sum / (i64)samples);
+                if ((agx + agy) * 3 > 45)
+                {
+                    if (agx > agy * 2)
+                    {
+                        ch = '|';
+                    }
+                    else if (agy > agx * 2)
+                    {
+                        ch = '-';
+                    }
+                    else if ((gx_sum > 0 && gy_sum > 0) || (gx_sum < 0 && gy_sum < 0))
+                    {
+                        ch = '/';
+                    }
+                    else
+                    {
+                        ch = '\\';
+                    }
+                }
+            }
+
+            c::canvas_glyph_px((u8 *)p->s2_mask_cvs, x0, y0, ch, 0x00FFFFFF, 0x00000000);
+
+            i32 br = (avg_r * 45 + luma * 35) / 100 + 18;
+            i32 bg = (avg_g * 85 + luma * 45) / 100 + 36;
+            i32 bb = (avg_b * 115) / 100 + 68;
+            p->s2_cell_colors[(u64)cy * (u64)cols + (u64)cx] = gfx::rgb_pack(br, bg, bb);
+
+            for (u32 y = y0; y < y1; y++)
+            {
+                u64 row_off = (u64)y * (u64)w;
+                for (u32 x = x0; x < x1; x++)
+                {
+                    p->s2_cell_luma[row_off + (u64)x] = (u8)luma;
+                }
+            }
+        }
+    }
+
+    u32 mask_stride = (u32)p->s2_mask_cvs->stride;
+    for (u32 y = 0; y < h; y++)
+    {
+        u32 cy = y / cell_h;
+        if (cy >= rows)
+        {
+            cy = rows - 1;
+        }
+        u64 row_off = (u64)y * (u64)w;
+        u32 *mrow = p->s2_mask_cvs->buf + ((u64)y * (u64)mask_stride);
+        u32 *prow = p->s2_preview.pixels + row_off;
+
+        for (u32 x = 0; x < w; x++)
+        {
+            u8 lit = (mrow[x] & 0x00FFFFFF) != 0 ? 1 : 0;
+            p->s2_mask[row_off + (u64)x] = lit;
+            if (lit)
+            {
+                u32 cx = x / cell_w;
+                if (cx >= cols)
+                {
+                    cx = cols - 1;
+                }
+                prow[x] = p->s2_cell_colors[(u64)cy * (u64)cols + (u64)cx];
+            }
+            else
+            {
+                prow[x] = 0x00060B18;
+            }
+        }
+    }
+
+    p->s2_valid = true;
+    if (p->s3_valid)
+    {
+        p->s3_dirty = true;
+    }
+    return true;
+}
+
+bool stage2_generate(pipeline_t *p)
+{
+    if (!stage2_capture(p))
+    {
+        return false;
+    }
+    return stage2_run(p);
+}
+
+// ============================================================================
+//  STAGE 3: ASCII-Mutated Overlay, Blend & Palette Ordered Dithering
+// ============================================================================
+
+i32 _blend_ch(i32 base, i32 top, u32 mode)
+{
+    if (mode == CRICE_BLEND_OVERLAY)
+    {
+        if (base < 128)
+        {
+            return (2 * base * top) / 255;
+        }
+        return 255 - (2 * (255 - base) * (255 - top)) / 255;
+    }
+    if (mode == CRICE_BLEND_SCREEN)
+    {
+        return 255 - ((255 - base) * (255 - top)) / 255;
+    }
+    return (i32)abs_i((i64)base - (i64)top);
+}
+
+bool stage3_capture(pipeline_t *p)
+{
+    if (!p || !p->s2_valid || !p->s2_mask || !p->s2_cell_luma)
+    {
+        return false;
+    }
+
+    u32 w = p->s2_src.w;
+    u32 h = p->s2_src.h;
+    u64 count = (u64)w * (u64)h;
+
+    if (!_copy_bmp(&p->s2_src, &p->s3_src))
+    {
+        return false;
+    }
+
+    if (count > p->s3_buf_cap || !p->s3_mask || !p->s3_cell_luma)
+    {
+        if (p->s3_mask)
+        {
+            c::free(p->s3_mask);
+            p->s3_mask = null;
+        }
+        if (p->s3_cell_luma)
+        {
+            c::free(p->s3_cell_luma);
+            p->s3_cell_luma = null;
+        }
+        p->s3_buf_cap = 0;
+
+        p->s3_mask = c::malloc(count);
+        p->s3_cell_luma = c::malloc(count);
+        if (!p->s3_mask || !p->s3_cell_luma)
+        {
+            return false;
+        }
+        p->s3_buf_cap = count;
+    }
+
+    c::memcpy(p->s3_mask, p->s2_mask, count);
+    c::memcpy(p->s3_cell_luma, p->s2_cell_luma, count);
+    p->s3_dirty = false;
+    return true;
+}
+
+bool stage3_run(pipeline_t *p)
+{
+    if (!p || !p->s3_src.pixels || !p->s3_mask || !p->s3_cell_luma)
+    {
+        return false;
+    }
+
+    u32 w = p->s3_src.w;
+    u32 h = p->s3_src.h;
+
+    if (p->s3.w != w || p->s3.h != h || !p->s3.pixels)
+    {
+        if (!gfx::bmp_alloc(&p->s3, w, h))
+        {
+            return false;
+        }
+    }
+
+    bool quantize = (p->s3_params.palette_id < GFX_PAL_PRESET_COUNT);
+    if (quantize)
+    {
+        gfx::palette_init_preset(&p->s3_palette, p->s3_params.palette_id);
+    }
+
+    u32 mut = p->s3_params.mutation_mode;
+    u32 blend = p->s3_params.blend_mode;
+    i32 mix = (i32)clamp_i((i64)p->s3_params.mix_pct, 0, 100);
+    i32 dither = (i32)clamp_i((i64)p->s3_params.dither_pct, 0, 100);
+    i32 warp = (i32)clamp_i((i64)p->s3_params.warp_px, 0, 12);
+
+    for (u32 y = 0; y < h; y++)
+    {
+        u64 row_off = (u64)y * (u64)w;
+        u32 *out_row = p->s3.pixels + row_off;
+
+        for (u32 x = 0; x < w; x++)
+        {
+            u64 idx = row_off + (u64)x;
+            u8 m = p->s3_mask[idx];
+            i32 cl = (i32)p->s3_cell_luma[idx];
+
+            i32 sx = (i32)x;
+            i32 sy = (i32)y;
+            if (warp > 0 && (mut == CRICE_MUT_REFRACT || mut == CRICE_MUT_HYBRID))
+            {
+                i32 centered = cl - 128;
+                i32 dx = (m != 0) ? ((centered * warp * 2) / 255) : -((centered * warp * 7) / 2550);
+                i32 dy = (m != 0) ? ((centered * warp) / 384) : 0;
+                sx = (i32)clamp_i((i64)(sx + dx), 0, (i64)(w - 1));
+                sy = (i32)clamp_i((i64)(sy + dy), 0, (i64)(h - 1));
+            }
+
+            u32 src_col = p->s3_src.pixels[(u64)sy * (u64)w + (u64)sx];
+            i32 r = (i32)((src_col >> 16) & 0xFF);
+            i32 g = (i32)((src_col >> 8) & 0xFF);
+            i32 b = (i32)(src_col & 0xFF);
+
+            if (m != 0)
+            {
+                i32 ar = (i32)clamp_i((i64)((r * 45 + cl * 65) / 100 + 35), 0, 255);
+                i32 ag = (i32)clamp_i((i64)((g * 75 + cl * 59) / 100 + 55), 0, 255);
+                i32 ab = (i32)clamp_i((i64)((b * 95 + cl * 51) / 100 + 85), 0, 255);
+
+                if (mut == CRICE_MUT_XOR)
+                {
+                    ar = (r ^ 0x9C) & 0xFF;
+                    ag = (g ^ 0x55) & 0xFF;
+                    ab = (i32)clamp_i((i64)((b ^ 0x2F) & 0xFF), 40, 255);
+                }
+                else if (mut == CRICE_MUT_REFRACT)
+                {
+                    i32 rx = (i32)clamp_i((i64)(sx + 2), 0, (i64)(w - 1));
+                    i32 bx = (i32)clamp_i((i64)(sx - 2), 0, (i64)(w - 1));
+                    u32 cr_col = p->s3_src.pixels[(u64)sy * (u64)w + (u64)rx];
+                    u32 cb_col = p->s3_src.pixels[(u64)sy * (u64)w + (u64)bx];
+                    ar = (i32)clamp_i((i64)(((cr_col >> 16) & 0xFF) + 45), 0, 255);
+                    ag = (i32)clamp_i((i64)(g + 70), 0, 255);
+                    ab = (i32)clamp_i((i64)((cb_col & 0xFF) + 95), 0, 255);
+                }
+
+                i32 br = _blend_ch(r, ar, blend);
+                i32 bg = _blend_ch(g, ag, blend);
+                i32 bb = _blend_ch(b, ab, blend);
+
+                r = (r * (100 - mix) + br * mix) / 100;
+                g = (g * (100 - mix) + bg * mix) / 100;
+                b = (b * (100 - mix) + bb * mix) / 100;
+            }
+            else if (mut == CRICE_MUT_HYBRID)
+            {
+                i32 keep = 100 - (mix * 14) / 100;
+                r = (r * keep) / 100;
+                g = (g * keep) / 100;
+                b = (b * keep) / 100;
+            }
+
+            i32 carve_bias = 0;
+            if (mut == CRICE_MUT_CARVE || mut == CRICE_MUT_HYBRID)
+            {
+                carve_bias = (m != 0) ? ((27 * mix) / 100) : -((12 * mix) / 100);
+            }
+
+            if (quantize)
+            {
+                out_row[x] = gfx::palette_dither_fast(&p->s3_palette, x, y, r, g, b, dither, carve_bias);
+            }
+            else
+            {
+                i32 b_off = gfx::bayer_offset(x, y) + carve_bias;
+                i32 delta = (b_off * dither * 40) / 6400;
+                out_row[x] = gfx::rgb_pack(r + delta, g + delta, b + delta);
+            }
+        }
+    }
+
+    p->s3_valid = true;
+    return true;
+}
+
+bool stage3_generate(pipeline_t *p)
+{
+    if (!p)
+    {
+        return false;
+    }
+    if (!p->s2_valid)
+    {
+        if (!stage2_generate(p))
+        {
+            return false;
+        }
+    }
+    if (!stage3_capture(p))
+    {
+        return false;
+    }
+    return stage3_run(p);
+}
+
+} // namespace crice
+
+#endif

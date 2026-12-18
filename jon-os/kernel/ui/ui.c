@@ -13,6 +13,10 @@
 #include "drivers/keyboard.h"
 #include "stdlib/string.h"
 #include "stdlib/stdlib.h"
+#include "stdlib/stdio.h"
+
+_Static_assert(sizeof(((ui_widget_t *)0)->slider) <= sizeof(((ui_widget_t *)0)->textinput),
+               "slider fits inside existing ui_widget_t union");
 
 /* ---- default colors ---- */
 #define UI_COL_BORDER       COLOR_RGB(0x66, 0x66, 0x66)
@@ -224,6 +228,186 @@ static void _draw_checkbox(canvas_t *c, ui_widget_t *w, uint32_t panel_bg)
     uint16_t text_x = bx + box_sz + UI_PAD;
     canvas_text_px(c, text_x, by, w->checkbox.text,
                    w->checkbox.fg, panel_bg);
+}
+
+static void _draw_text_clipped(canvas_t *c, uint16_t x, uint16_t y, uint16_t max_w,
+                               const char *str, uint32_t fg, uint32_t bg)
+{
+    if (!str || max_w < UI_GLYPH_W)
+    {
+        return;
+    }
+
+    uint16_t max_chars = max_w / UI_GLYPH_W;
+    for (uint16_t i = 0; i < max_chars && str[i]; i++)
+    {
+        canvas_glyph_px(c, x + i * UI_GLYPH_W, y, (uint8_t)str[i], fg, bg);
+    }
+}
+
+static void _slider_track_rect(const ui_widget_t *w, int16_t *tx, int16_t *ty,
+                               uint16_t *tw, uint16_t *th)
+{
+    if (w->slider.orientation == UI_SLIDER_VERTICAL)
+    {
+        if (w->slider.label[0] != '\0' && w->h >= (uint16_t)(UI_GLYPH_H * 2 + 12))
+        {
+            uint16_t bar_w = w->w < 14 ? w->w : 14;
+            *tx = (int16_t)(w->x + (int16_t)((w->w - bar_w) / 2));
+            *ty = (int16_t)(w->y + UI_GLYPH_H + 2);
+            *tw = bar_w;
+            *th = (uint16_t)(w->h - UI_GLYPH_H * 2 - 4);
+            return;
+        }
+        *tx = w->x;
+        *ty = w->y;
+        *tw = w->w;
+        *th = w->h;
+        return;
+    }
+
+    if (w->slider.label[0] != '\0' && w->h >= (uint16_t)(UI_GLYPH_H + 8))
+    {
+        *tx = w->x;
+        *ty = (int16_t)(w->y + UI_GLYPH_H + 2);
+        *tw = w->w;
+        *th = (uint16_t)(w->h - UI_GLYPH_H - 2);
+        return;
+    }
+
+    *tx = w->x;
+    *ty = w->y;
+    *tw = w->w;
+    *th = w->h;
+}
+
+static void _draw_slider(canvas_t *c, ui_widget_t *w, uint32_t panel_bg)
+{
+    uint32_t border = w->focused ? UI_COL_FOCUS_BORDER : UI_COL_BORDER;
+    int16_t tx = 0;
+    int16_t ty = 0;
+    uint16_t tw = 0;
+    uint16_t th = 0;
+    char vbuf[32];
+
+    _slider_track_rect(w, &tx, &ty, &tw, &th);
+    snprintf(vbuf, sizeof(vbuf), "%d%s", (int)w->slider.value, w->slider.suffix);
+
+    if (w->slider.orientation == UI_SLIDER_VERTICAL)
+    {
+        if (w->slider.label[0] != '\0' && w->h >= (uint16_t)(UI_GLYPH_H * 2 + 12))
+        {
+            uint16_t lw = (uint16_t)(strlen(w->slider.label) * UI_GLYPH_W);
+            uint16_t lx = (lw < w->w) ? (uint16_t)(w->x + (w->w - lw) / 2) : (uint16_t)w->x;
+            _draw_text_clipped(c, lx, (uint16_t)w->y, w->w, w->slider.label,
+                               w->slider.fg, panel_bg);
+
+            uint16_t vw = (uint16_t)(strlen(vbuf) * UI_GLYPH_W);
+            uint16_t vx = (vw < w->w) ? (uint16_t)(w->x + (w->w - vw) / 2) : (uint16_t)w->x;
+            _draw_text_clipped(c, vx, (uint16_t)(w->y + w->h - UI_GLYPH_H), w->w,
+                               vbuf, w->slider.fg, panel_bg);
+        }
+
+        if (tw >= 2 && th >= 2)
+        {
+            canvas_fill_rect(c, (uint32_t)tx, (uint32_t)ty, tw, th, w->slider.bg);
+            canvas_rect(c, (uint32_t)tx, (uint32_t)ty, tw, th, border);
+
+            uint16_t inner_h = (uint16_t)(th - 2);
+            uint16_t fill_h = 0;
+            int64_t span = (int64_t)w->slider.max - (int64_t)w->slider.min;
+            if (span > 0 && inner_h > 0)
+            {
+                int64_t off = (int64_t)w->slider.value - (int64_t)w->slider.min;
+                if (off < 0)
+                {
+                    off = 0;
+                }
+                if (off > span)
+                {
+                    off = span;
+                }
+                fill_h = (uint16_t)((off * (int64_t)inner_h) / span);
+            }
+
+            if (fill_h > 0 && tw > 2)
+            {
+                uint32_t fy = (uint32_t)(ty + th - 1 - fill_h);
+                canvas_fill_rect(c, (uint32_t)(tx + 1), fy, (uint32_t)(tw - 2), fill_h,
+                                 w->slider.fill_col);
+            }
+
+            if (tw > 2 && inner_h >= 2)
+            {
+                int32_t thumb_y = (int32_t)(ty + th - 1 - fill_h);
+                if (thumb_y < ty + 1)
+                {
+                    thumb_y = ty + 1;
+                }
+                if (thumb_y > ty + th - 3)
+                {
+                    thumb_y = ty + th - 3;
+                }
+                canvas_fill_rect(c, (uint32_t)(tx + 1), (uint32_t)thumb_y,
+                                 (uint32_t)(tw - 2), 2, COL_WHITE);
+            }
+        }
+        return;
+    }
+
+    if (w->slider.label[0] != '\0' && w->h >= (uint16_t)(UI_GLYPH_H + 8))
+    {
+        uint16_t vw = (uint16_t)(strlen(vbuf) * UI_GLYPH_W);
+        uint16_t vx = (vw < w->w) ? (uint16_t)(w->x + w->w - vw) : (uint16_t)w->x;
+        if (vx > (uint16_t)w->x + UI_GLYPH_W)
+        {
+            uint16_t lbl_max = (uint16_t)(vx - (uint16_t)w->x - UI_PAD);
+            _draw_text_clipped(c, (uint16_t)w->x, (uint16_t)w->y, lbl_max,
+                               w->slider.label, UI_COL_READONLY_FG, panel_bg);
+        }
+        _draw_text_clipped(c, vx, (uint16_t)w->y,
+                           (uint16_t)(w->x + w->w - vx), vbuf, w->slider.fg, panel_bg);
+    }
+
+    if (tw >= 2 && th >= 2)
+    {
+        canvas_fill_rect(c, (uint32_t)tx, (uint32_t)ty, tw, th, w->slider.bg);
+        canvas_rect(c, (uint32_t)tx, (uint32_t)ty, tw, th, border);
+
+        uint16_t inner_w = (uint16_t)(tw - 2);
+        uint16_t fill_w = 0;
+        int64_t span = (int64_t)w->slider.max - (int64_t)w->slider.min;
+        if (span > 0 && inner_w > 0)
+        {
+            int64_t off = (int64_t)w->slider.value - (int64_t)w->slider.min;
+            if (off < 0)
+            {
+                off = 0;
+            }
+            if (off > span)
+            {
+                off = span;
+            }
+            fill_w = (uint16_t)((off * (int64_t)inner_w) / span);
+        }
+
+        if (fill_w > 0 && th > 2)
+        {
+            canvas_fill_rect(c, (uint32_t)(tx + 1), (uint32_t)(ty + 1),
+                             fill_w, (uint32_t)(th - 2), w->slider.fill_col);
+        }
+
+        if (th > 2 && inner_w >= 2)
+        {
+            int32_t thumb_x = (int32_t)(tx + 1 + fill_w);
+            if (thumb_x > tx + tw - 3)
+            {
+                thumb_x = tx + tw - 3;
+            }
+            canvas_fill_rect(c, (uint32_t)thumb_x, (uint32_t)(ty + 1),
+                             2, (uint32_t)(th - 2), COL_WHITE);
+        }
+    }
 }
 
 /* ==================================================================== */
@@ -522,6 +706,150 @@ static int _key_checkbox(ui_widget_t *w, const ev_key_t *k)
     return 0;
 }
 
+static void _slider_apply_value(ui_widget_t *w, int32_t raw, int notify)
+{
+    int32_t lo = w->slider.min;
+    int32_t hi = w->slider.max;
+    int32_t step = w->slider.step > 0 ? w->slider.step : 1;
+
+    if (raw < lo)
+    {
+        raw = lo;
+    }
+    if (raw > hi)
+    {
+        raw = hi;
+    }
+
+    int64_t off = (int64_t)raw - (int64_t)lo;
+    if (step > 1)
+    {
+        off = ((off + (int64_t)step / 2) / (int64_t)step) * (int64_t)step;
+    }
+
+    int64_t snapped = (int64_t)lo + off;
+    if (snapped < (int64_t)lo)
+    {
+        snapped = (int64_t)lo;
+    }
+    if (snapped > (int64_t)hi)
+    {
+        snapped = (int64_t)hi;
+    }
+
+    int32_t next_val = (int32_t)snapped;
+    if (next_val != w->slider.value)
+    {
+        w->slider.value = next_val;
+        if (notify && w->slider.on_change)
+        {
+            w->slider.on_change(w, w->slider.ctx);
+        }
+    }
+}
+
+static int32_t _slider_pos_to_value(const ui_widget_t *w, int16_t mx, int16_t my)
+{
+    int16_t tx = 0;
+    int16_t ty = 0;
+    uint16_t tw = 0;
+    uint16_t th = 0;
+    int64_t span = (int64_t)w->slider.max - (int64_t)w->slider.min;
+
+    if (span <= 0)
+    {
+        return w->slider.min;
+    }
+
+    _slider_track_rect(w, &tx, &ty, &tw, &th);
+
+    if (w->slider.orientation == UI_SLIDER_VERTICAL)
+    {
+        if (th <= 2)
+        {
+            return w->slider.min;
+        }
+        int32_t inner_h = (int32_t)(th - 2);
+        int32_t rel = (int32_t)(ty + th - 2) - (int32_t)my;
+        if (rel <= 0)
+        {
+            return w->slider.min;
+        }
+        if (rel >= inner_h)
+        {
+            return w->slider.max;
+        }
+        return (int32_t)((int64_t)w->slider.min + ((int64_t)rel * span + (int64_t)(inner_h / 2)) / (int64_t)inner_h);
+    }
+
+    if (tw <= 2)
+    {
+        return w->slider.min;
+    }
+    int32_t inner_w = (int32_t)(tw - 2);
+    int32_t rel = (int32_t)mx - (int32_t)(tx + 1);
+    if (rel <= 0)
+    {
+        return w->slider.min;
+    }
+    if (rel >= inner_w)
+    {
+        return w->slider.max;
+    }
+    return (int32_t)((int64_t)w->slider.min + ((int64_t)rel * span + (int64_t)(inner_w / 2)) / (int64_t)inner_w);
+}
+
+static int _key_slider(ui_widget_t *w, const ev_key_t *k)
+{
+    uint8_t sc = k->scancode;
+    int32_t delta = w->slider.step > 0 ? w->slider.step : 1;
+
+    if (k->modifiers & MOD_SHIFT)
+    {
+        delta *= 5;
+    }
+
+    if (sc == SC_HOME)
+    {
+        _slider_apply_value(w, w->slider.min, 1);
+        return 1;
+    }
+    if (sc == SC_END)
+    {
+        _slider_apply_value(w, w->slider.max, 1);
+        return 1;
+    }
+
+    if (w->slider.orientation == UI_SLIDER_VERTICAL)
+    {
+        if (sc == SC_UP_ARROW)
+        {
+            _slider_apply_value(w, w->slider.value + delta, 1);
+            return 1;
+        }
+        if (sc == SC_DOWN_ARROW)
+        {
+            _slider_apply_value(w, w->slider.value - delta, 1);
+            return 1;
+        }
+    }
+    else
+    {
+        if (sc == SC_RIGHT_ARROW)
+        {
+            _slider_apply_value(w, w->slider.value + delta, 1);
+            return 1;
+        }
+        if (sc == SC_LEFT_ARROW)
+        {
+            _slider_apply_value(w, w->slider.value - delta, 1);
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
 /* ==================================================================== */
 /*  mouse handlers                                                       */
 /* ==================================================================== */
@@ -670,6 +998,15 @@ void ui_panel_focus_prev(ui_panel_t *p)
 
 int ui_panel_handle_event(ui_panel_t *p, const event_t *ev)
 {
+    if (ev->type == EV_FOCUS_LOST)
+    {
+        if (p->focus && p->focus->type == UI_SLIDER)
+        {
+            p->focus->slider.dragging = 0;
+        }
+        return 0;
+    }
+
     if (ev->type == EV_KEY_PRESS)
     {
         const ev_key_t *k = &ev->key;
@@ -696,6 +1033,7 @@ int ui_panel_handle_event(ui_panel_t *p, const event_t *ev)
                 case UI_BUTTON:    return _key_button(p->focus, k);
                 case UI_TEXTAREA:  return _key_textarea(p->focus, k);
                 case UI_CHECKBOX:  return _key_checkbox(p->focus, k);
+                case UI_SLIDER:    return _key_slider(p->focus, k);
                 case UI_LABEL:     break;
             }
         }
@@ -739,10 +1077,45 @@ int ui_panel_handle_event(ui_panel_t *p, const event_t *ev)
             }
             return 0;
         }
+        if (p->focus->type == UI_SLIDER)
+        {
+            int32_t step = p->focus->slider.step > 0 ? p->focus->slider.step : 1;
+            _slider_apply_value(p->focus, p->focus->slider.value + (int32_t)delta * step, 1);
+            return 1;
+        }
+    }
+
+    if (ev->type == EV_MOUSE_MOVE)
+    {
+        if (p->focus && p->focus->enabled && p->focus->type == UI_SLIDER &&
+            p->focus->slider.dragging)
+        {
+            int16_t mx = (int16_t)(ev->mouse_move.x - (int32_t)p->canvas->x);
+            int16_t my = (int16_t)(ev->mouse_move.y - (int32_t)p->canvas->y);
+            _slider_apply_value(p->focus, _slider_pos_to_value(p->focus, mx, my), 1);
+            return 1;
+        }
+        return 0;
+    }
+
+    if (ev->type == EV_MOUSE_BUTTON && !ev->mouse_button.pressed)
+    {
+        if (ev->mouse_button.button == 0 && p->focus && p->focus->type == UI_SLIDER &&
+            p->focus->slider.dragging)
+        {
+            p->focus->slider.dragging = 0;
+            return 1;
+        }
+        return 0;
     }
 
     if (ev->type == EV_MOUSE_BUTTON && ev->mouse_button.pressed)
     {
+        if (p->focus && p->focus->type == UI_SLIDER)
+        {
+            p->focus->slider.dragging = 0;
+        }
+
         int16_t mx = ev->mouse_button.x - (int16_t)p->canvas->x;
         int16_t my = ev->mouse_button.y - (int16_t)p->canvas->y;
 
@@ -780,6 +1153,13 @@ int ui_panel_handle_event(ui_panel_t *p, const event_t *ev)
                 case UI_CHECKBOX:
                     _checkbox_toggle(w);
                     return 1;
+                case UI_SLIDER:
+                    if (ev->mouse_button.button == 0)
+                    {
+                        w->slider.dragging = 1;
+                        _slider_apply_value(w, _slider_pos_to_value(w, mx, my), 1);
+                    }
+                    return 1;
                 case UI_LABEL:
                 case UI_TEXTAREA:
                     break;
@@ -809,6 +1189,7 @@ void ui_panel_draw(ui_panel_t *p)
             case UI_LISTBOX:   _draw_listbox(p->canvas, w);        break;
             case UI_TEXTAREA:  _draw_textarea(p->canvas, w);       break;
             case UI_CHECKBOX:  _draw_checkbox(p->canvas, w, p->bg); break;
+            case UI_SLIDER:    _draw_slider(p->canvas, w, p->bg);   break;
         }
     }
 
@@ -1036,6 +1417,129 @@ uint8_t ui_checkbox_is_checked(ui_widget_t *w)
         return 0;
     }
     return w->checkbox.checked;
+}
+
+void ui_checkbox_set_checked(ui_widget_t *w, uint8_t checked)
+{
+    if (!w || w->type != UI_CHECKBOX)
+    {
+        return;
+    }
+    w->checkbox.checked = checked ? 1 : 0;
+}
+
+void ui_label_set_text(ui_widget_t *w, const char *text)
+{
+    if (!w || w->type != UI_LABEL)
+    {
+        return;
+    }
+    strncpy(w->label.text, text ? text : "", sizeof(w->label.text) - 1);
+    w->label.text[sizeof(w->label.text) - 1] = '\0';
+    w->w = (uint16_t)(strlen(w->label.text) * UI_GLYPH_W);
+}
+
+void ui_button_set_text(ui_widget_t *w, const char *text)
+{
+    if (!w || w->type != UI_BUTTON)
+    {
+        return;
+    }
+    strncpy(w->button.text, text ? text : "", sizeof(w->button.text) - 1);
+    w->button.text[sizeof(w->button.text) - 1] = '\0';
+}
+
+/* ==================================================================== */
+/*  slider init / helpers                                                */
+/* ==================================================================== */
+
+void ui_slider_init(ui_widget_t *w, int16_t x, int16_t y,
+                    uint16_t sw, uint16_t sh, uint8_t orientation)
+{
+    if (!w)
+    {
+        return;
+    }
+    memset(w, 0, sizeof(*w));
+    w->type               = UI_SLIDER;
+    w->x                  = x;
+    w->y                  = y;
+    w->w                  = sw;
+    w->h                  = sh;
+    w->visible            = 1;
+    w->enabled            = 1;
+    w->focusable          = 1;
+    w->slider.min         = 0;
+    w->slider.max         = 100;
+    w->slider.value       = 0;
+    w->slider.step        = 1;
+    w->slider.orientation = (orientation == UI_SLIDER_VERTICAL)
+                            ? UI_SLIDER_VERTICAL : UI_SLIDER_HORIZONTAL;
+    w->slider.fg          = UI_COL_INPUT_FG;
+    w->slider.bg          = UI_COL_INPUT_BG;
+    w->slider.fill_col    = UI_COL_SEL_BG;
+}
+
+void ui_slider_set_range(ui_widget_t *w, int32_t min, int32_t max, int32_t step)
+{
+    if (!w || w->type != UI_SLIDER)
+    {
+        return;
+    }
+    if (max < min)
+    {
+        int32_t tmp = min;
+        min = max;
+        max = tmp;
+    }
+    if (step <= 0)
+    {
+        step = 1;
+    }
+    w->slider.min  = min;
+    w->slider.max  = max;
+    w->slider.step = step;
+    _slider_apply_value(w, w->slider.value, 0);
+}
+
+void ui_slider_set_value(ui_widget_t *w, int32_t value)
+{
+    if (!w || w->type != UI_SLIDER)
+    {
+        return;
+    }
+    _slider_apply_value(w, value, 0);
+}
+
+int32_t ui_slider_get_value(ui_widget_t *w)
+{
+    if (!w || w->type != UI_SLIDER)
+    {
+        return 0;
+    }
+    return w->slider.value;
+}
+
+void ui_slider_set_label(ui_widget_t *w, const char *label, const char *suffix)
+{
+    if (!w || w->type != UI_SLIDER)
+    {
+        return;
+    }
+    strncpy(w->slider.label, label ? label : "", sizeof(w->slider.label) - 1);
+    w->slider.label[sizeof(w->slider.label) - 1] = '\0';
+    strncpy(w->slider.suffix, suffix ? suffix : "", sizeof(w->slider.suffix) - 1);
+    w->slider.suffix[sizeof(w->slider.suffix) - 1] = '\0';
+}
+
+void ui_slider_set_callback(ui_widget_t *w, ui_callback_fn on_change, void *ctx)
+{
+    if (!w || w->type != UI_SLIDER)
+    {
+        return;
+    }
+    w->slider.on_change = on_change;
+    w->slider.ctx       = ctx;
 }
 
 /* ==================================================================== */

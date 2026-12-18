@@ -1,0 +1,394 @@
+/*************************************************************************************//*
+/
+/  GFX Palette & Ordered Dithering Library
+/   - Reusable indexed palettes (1..32 colors) in 0x00RRGGBB
+/   - Extracted 8x8 Bayer map, img_ld warm palette, and Yliluoma planner
+/   - Bryce ice palette preset + fast integer Bayer ordered dithering
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_GFX_PALETTE
+#define MOSL_GFX_PALETTE
+
+#include "/lib/std.mosl"
+#include "/lib/math.mosl"
+#include "/lib/gfx/canvas.mosl"
+#include "/lib/c/canvas.mosl"
+
+#define GFX_PALETTE_MAX         32
+
+#define GFX_PAL_BRYCE           0
+#define GFX_PAL_IMG_LD_WARM     1
+#define GFX_PAL_PRESET_COUNT    2
+
+namespace gfx
+{
+
+struct palette_t
+{
+    u32 count;
+    u32 colors[GFX_PALETTE_MAX];
+    u32 luma[GFX_PALETTE_MAX];
+};
+
+struct mixing_plan_t
+{
+    u32 n_colors;
+    u32 colors[16];
+};
+
+// 8x8 Bayer ordered threshold map (0..63), extracted verbatim from img_ld.mosl
+u8 bayer_8x8[64] = {
+     0, 48, 12, 60,  3, 51, 15, 63,
+    32, 16, 44, 28, 35, 19, 47, 31,
+     8, 56,  4, 52, 11, 59,  7, 55,
+    40, 24, 36, 20, 43, 27, 39, 23,
+     2, 50, 14, 62,  1, 49, 13, 61,
+    34, 18, 46, 30, 33, 17, 45, 29,
+    10, 58,  6, 54,  9, 57,  5, 53,
+    42, 26, 38, 22, 41, 25, 37, 21
+};
+
+u32 rgb_pack(i32 r, i32 g, i32 b)
+{
+    u32 cr = (u32)clamp_i((i64)r, 0, 255);
+    u32 cg = (u32)clamp_i((i64)g, 0, 255);
+    u32 cb = (u32)clamp_i((i64)b, 0, 255);
+    return (cr << 16) | (cg << 8) | cb;
+}
+
+// Perceptual luma scaled to 0..255000 (Y = 299*R + 587*G + 114*B)
+u32 rgb_luma_parts(i32 r, i32 g, i32 b)
+{
+    return (u32)(r * 299 + g * 587 + b * 114);
+}
+
+u32 rgb_luma_1000(u32 color)
+{
+    i32 r = (i32)((color >> 16) & 0xFF);
+    i32 g = (i32)((color >> 8) & 0xFF);
+    i32 b = (i32)(color & 0xFF);
+    return rgb_luma_parts(r, g, b);
+}
+
+void palette_rebuild_luma(palette_t *p)
+{
+    if (!p)
+    {
+        return;
+    }
+
+    if (p->count > GFX_PALETTE_MAX)
+    {
+        p->count = GFX_PALETTE_MAX;
+    }
+
+    for (u32 i = 0; i < p->count; i++)
+    {
+        p->colors[i] = p->colors[i] & 0x00FFFFFF;
+        p->luma[i] = rgb_luma_1000(p->colors[i]);
+    }
+}
+
+void palette_init_bryce(palette_t *p)
+{
+    if (!p)
+    {
+        return;
+    }
+
+    p->count = 16;
+    p->colors[ 0] = 0x050A1E;
+    p->colors[ 1] = 0x0D193D;
+    p->colors[ 2] = 0x172B62;
+    p->colors[ 3] = 0x1F3F8A;
+    p->colors[ 4] = 0x2656AF;
+    p->colors[ 5] = 0x2F6FCB;
+    p->colors[ 6] = 0x3D8BDB;
+    p->colors[ 7] = 0x4BA8D8;
+    p->colors[ 8] = 0x6AC4D8;
+    p->colors[ 9] = 0x8FD9DE;
+    p->colors[10] = 0xB7E7E5;
+    p->colors[11] = 0xDCF3F3;
+    p->colors[12] = 0x243347;
+    p->colors[13] = 0x496382;
+    p->colors[14] = 0x829CBA;
+    p->colors[15] = 0xF6FBFF;
+    palette_rebuild_luma(p);
+}
+
+// Original 16-color warm palette extracted verbatim from img_ld.mosl
+void palette_init_img_ld_warm(palette_t *p)
+{
+    if (!p)
+    {
+        return;
+    }
+
+    p->count = 16;
+    p->colors[ 0] = 0x080000;
+    p->colors[ 1] = 0x201A0B;
+    p->colors[ 2] = 0x432817;
+    p->colors[ 3] = 0x492910;
+    p->colors[ 4] = 0x234309;
+    p->colors[ 5] = 0x5D4F1E;
+    p->colors[ 6] = 0x9C6B20;
+    p->colors[ 7] = 0xA9220F;
+    p->colors[ 8] = 0x2B347C;
+    p->colors[ 9] = 0x2B7409;
+    p->colors[10] = 0xD0CA40;
+    p->colors[11] = 0xE8A077;
+    p->colors[12] = 0x6A94AB;
+    p->colors[13] = 0xD5C4B3;
+    p->colors[14] = 0xFCE76E;
+    p->colors[15] = 0xFCFAE2;
+    palette_rebuild_luma(p);
+}
+
+void palette_init_preset(palette_t *p, u32 preset_id)
+{
+    if (preset_id == GFX_PAL_IMG_LD_WARM)
+    {
+        palette_init_img_ld_warm(p);
+    }
+    else
+    {
+        palette_init_bryce(p);
+    }
+}
+
+u8 *palette_preset_name(u32 preset_id)
+{
+    if (preset_id == GFX_PAL_IMG_LD_WARM)
+    {
+        return "Warm";
+    }
+    return "Bryce";
+}
+
+// Pure-integer perceptual nearest palette entry (for real-time preview)
+u32 palette_nearest_index(palette_t *p, i32 r, i32 g, i32 b)
+{
+    if (!p || p->count == 0)
+    {
+        return 0;
+    }
+
+    i32 cr0 = (i32)clamp_i((i64)r, 0, 255);
+    i32 cg0 = (i32)clamp_i((i64)g, 0, 255);
+    i32 cb0 = (i32)clamp_i((i64)b, 0, 255);
+
+    i64 l1 = (i64)rgb_luma_parts(cr0, cg0, cb0);
+    u32 best_idx = 0;
+    i64 best_dist = I64_MAX;
+
+    for (u32 i = 0; i < p->count; i++)
+    {
+        u32 c = p->colors[i];
+        i64 dr = (i64)cr0 - (i64)((c >> 16) & 0xFF);
+        i64 dg = (i64)cg0 - (i64)((c >> 8) & 0xFF);
+        i64 db = (i64)cb0 - (i64)(c & 0xFF);
+        i64 dl = (l1 - (i64)p->luma[i]) / 1000;
+
+        i64 chroma = dr * dr * 299 + dg * dg * 587 + db * db * 114;
+        i64 dist = chroma * 3 + dl * dl * 4000;
+
+        if (dist < best_dist)
+        {
+            best_dist = dist;
+            best_idx = i;
+        }
+    }
+
+    return best_idx;
+}
+
+u32 palette_nearest_rgb(palette_t *p, i32 r, i32 g, i32 b)
+{
+    if (!p || p->count == 0)
+    {
+        return rgb_pack(r, g, b);
+    }
+
+    u32 idx = palette_nearest_index(p, r, g, b);
+    return p->colors[idx];
+}
+
+// Centered Bayer 8x8 offset in [-32..+31]
+i32 bayer_offset(u32 x, u32 y)
+{
+    return (i32)bayer_8x8[(x & 7) + ((y & 7) << 3)] - 32;
+}
+
+// Pure-integer 8x8 Bayer ordered dithering with optional signed threshold bias
+u32 palette_dither_fast(palette_t *p, u32 x, u32 y, i32 r, i32 g, i32 b, i32 spread, i32 threshold_bias)
+{
+    if (!p || p->count == 0)
+    {
+        return rgb_pack(r, g, b);
+    }
+
+    i32 b_off = bayer_offset(x, y) + threshold_bias;
+    i32 delta = (b_off * spread * 74) / 6400;
+
+    return palette_nearest_rgb(p, r + delta, g + delta, b + delta);
+}
+
+// Perceptual f64 distance extracted verbatim from img_ld.mosl (used by Yliluoma planner)
+f64 color_compare_f64(i32 r1, i32 g1, i32 b1, i32 r2, i32 g2, i32 b2)
+{
+    f64 luma1 = (f64)rgb_luma_parts(r1, g1, b1) / (255.0 * 1000.0);
+    f64 luma2 = (f64)rgb_luma_parts(r2, g2, b2) / (255.0 * 1000.0);
+    f64 lumadiff = luma1 - luma2;
+    f64 diff_r = (f64)(r1 - r2) / 255.0;
+    f64 diff_g = (f64)(g1 - g2) / 255.0;
+    f64 diff_b = (f64)(b1 - b2) / 255.0;
+
+    return (diff_r * diff_r * 0.299 + diff_g * diff_g * 0.587 + diff_b * diff_b * 0.114) * 0.75 + lumadiff * lumadiff;
+}
+
+// Yliluoma ordered dithering mixing plan extracted from img_ld.mosl
+void palette_devise_mixing_plan(palette_t *p, u32 color, mixing_plan_t *out)
+{
+    if (!p || !out || p->count == 0)
+    {
+        return;
+    }
+
+    out->n_colors = 16;
+    u32 src_r = (color >> 16) & 0xFF;
+    u32 src_g = (color >> 8) & 0xFF;
+    u32 src_b = color & 0xFF;
+
+    u32 proportion_total = 0;
+    u32 so_far_r = 0;
+    u32 so_far_g = 0;
+    u32 so_far_b = 0;
+
+    while (proportion_total < out->n_colors)
+    {
+        u32 chosen_amount = 1;
+        u32 chosen = 0;
+
+        u32 max_test_count = proportion_total;
+        if (max_test_count < 1)
+        {
+            max_test_count = 1;
+        }
+
+        f64 least_penalty = -1.0;
+
+        for (u32 index = 0; index < p->count; index++)
+        {
+            u32 pc = p->colors[index];
+            u32 sum_r = so_far_r;
+            u32 sum_g = so_far_g;
+            u32 sum_b = so_far_b;
+            u32 add_r = (pc >> 16) & 0xFF;
+            u32 add_g = (pc >> 8) & 0xFF;
+            u32 add_b = pc & 0xFF;
+
+            for (u32 mult = 1; mult <= max_test_count; mult *= 2)
+            {
+                sum_r += add_r;
+                sum_g += add_g;
+                sum_b += add_b;
+
+                add_r += add_r;
+                add_g += add_g;
+                add_b += add_b;
+
+                u32 t = proportion_total + mult;
+                f64 penalty = color_compare_f64((i32)src_r, (i32)src_g, (i32)src_b,
+                                                (i32)(sum_r / t), (i32)(sum_g / t), (i32)(sum_b / t));
+
+                if (penalty < least_penalty || least_penalty < 0.0)
+                {
+                    least_penalty = penalty;
+                    chosen = index;
+                    chosen_amount = mult;
+                }
+            }
+        }
+
+        for (u32 step = 0; step < chosen_amount; step++)
+        {
+            if (proportion_total >= out->n_colors)
+            {
+                break;
+            }
+            out->colors[proportion_total] = chosen;
+            proportion_total++;
+        }
+
+        u32 ch_color = p->colors[chosen];
+        so_far_r += ((ch_color >> 16) & 0xFF) * chosen_amount;
+        so_far_g += ((ch_color >> 8) & 0xFF) * chosen_amount;
+        so_far_b += (ch_color & 0xFF) * chosen_amount;
+    }
+
+    for (u32 si = 1; si < out->n_colors; si++)
+    {
+        u32 key = out->colors[si];
+        u32 j = si;
+        while (j > 0 && p->luma[key] < p->luma[out->colors[j - 1]])
+        {
+            out->colors[j] = out->colors[j - 1];
+            j = j - 1;
+        }
+        out->colors[j] = key;
+    }
+}
+
+u32 palette_dither_yliluoma(palette_t *p, u32 x, u32 y, u32 color)
+{
+    if (!p || p->count == 0)
+    {
+        return color & 0x00FFFFFF;
+    }
+
+    mixing_plan_t plan;
+    palette_devise_mixing_plan(p, color, &plan);
+
+    u32 map_value = (u32)bayer_8x8[(x & 7) + ((y & 7) << 3)];
+    map_value = (map_value * plan.n_colors) / 64;
+    return p->colors[plan.colors[map_value]];
+}
+
+// Render palette swatches onto a canvas in 0x00RRGGBB (never sets CANVAS_TRANSPARENT)
+void palette_draw_strip(canvas_t *cv, i32 x, i32 y, i32 w, i32 h, palette_t *pal)
+{
+    if (!cv || x < 0 || y < 0 || w <= 4 || h <= 4)
+    {
+        return;
+    }
+
+    c::canvas_fill_rect((u8 *)cv, (u32)x, (u32)y, (u32)w, (u32)h, 0x00111111);
+    c::canvas_rect((u8 *)cv, (u32)x, (u32)y, (u32)w, (u32)h, 0x00666666);
+
+    if (!pal || pal->count == 0)
+    {
+        return;
+    }
+
+    i32 inner_x = x + 1;
+    i32 inner_y = y + 1;
+    i32 inner_w = w - 2;
+    i32 inner_h = h - 2;
+
+    for (u32 i = 0; i < pal->count; i++)
+    {
+        i32 x0 = inner_x + ((i32)i * inner_w) / (i32)pal->count;
+        i32 x1 = inner_x + ((i32)(i + 1) * inner_w) / (i32)pal->count;
+        i32 sw = x1 - x0;
+        if (sw > 0)
+        {
+            c::canvas_fill_rect((u8 *)cv, (u32)x0, (u32)inner_y, (u32)sw, (u32)inner_h,
+                                pal->colors[i] & 0x00FFFFFF);
+        }
+    }
+}
+
+} // namespace gfx
+
+#endif

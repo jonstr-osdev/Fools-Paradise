@@ -887,6 +887,134 @@ static void _prs_do_while(compiler_ctx_t *cc)
     _expect_semi(cc);
 }
 
+typedef struct {
+    i64        val;
+    i64        val_end;
+    ic_node_t *label;
+    bool       is_range;
+} sw_case_t;
+
+typedef struct {
+    sw_case_t *cases;
+    u32        case_count;
+    u32        case_cap;
+    ic_node_t *default_label;
+} sw_ctx_t;
+
+static void _prs_case_label(compiler_ctx_t *cc)
+{
+    lex(cc);
+
+    /* Evaluate case value at compile-time */
+    i64 csz = 0;
+    void *ccode = lex_expression_to_bin(cc, &csz);
+    i64 k_start = 0;
+    if (ccode)
+    {
+        if (csz > 0)
+        {
+            typedef i64 (*cfn_t)(void);
+            k_start = ((cfn_t)ccode)();
+        }
+        _free_jit_code(cc, ccode);
+    }
+
+    i64 k_end = k_start;
+    bool is_range = false;
+
+    /* Check for range: case lo .. hi: */
+    if (cc->token == TOK_DOTDOT)
+    {
+        lex(cc);
+        i64 csz2 = 0;
+        void *ccode2 = lex_expression_to_bin(cc, &csz2);
+        if (ccode2)
+        {
+            if (csz2 > 0)
+            {
+                typedef i64 (*cfn_t)(void);
+                k_end = ((cfn_t)ccode2)();
+            }
+            _free_jit_code(cc, ccode2);
+        }
+        is_range = true;
+        if (k_start > k_end)
+        {
+            i64 tmp = k_start;
+            k_start = k_end;
+            k_end = tmp;
+        }
+    }
+
+    if (cc->token == TOK_COLON)
+    {
+        lex(cc);
+    }
+    else
+    {
+        lang_error(cc, "expected ':' after case");
+    }
+
+    sw_ctx_t *sw = (sw_ctx_t *)cc->active_switch;
+    if (!sw)
+    {
+        lang_error(cc, "'case' outside switch");
+        return;
+    }
+
+    /* Place body label at this position */
+    ic_node_t *body_label = _new_label();
+    _place_label(cc, body_label);
+
+    /* Grow array if needed */
+    if (sw->cases && sw->case_count >= sw->case_cap)
+    {
+        u32 new_cap = sw->case_cap * 2;
+        sw_case_t *bigger = (sw_case_t *)malloc(sizeof(sw_case_t) * new_cap);
+        if (bigger)
+        {
+            memcpy(bigger, sw->cases, sizeof(sw_case_t) * sw->case_count);
+            free(sw->cases);
+            sw->cases = bigger;
+            sw->case_cap = new_cap;
+        }
+    }
+
+    if (sw->cases && sw->case_count < sw->case_cap)
+    {
+        sw->cases[sw->case_count].val      = k_start;
+        sw->cases[sw->case_count].val_end  = k_end;
+        sw->cases[sw->case_count].label    = body_label;
+        sw->cases[sw->case_count].is_range = is_range;
+        sw->case_count++;
+    }
+}
+
+static void _prs_default_label(compiler_ctx_t *cc)
+{
+    lex(cc);
+
+    if (cc->token == TOK_COLON)
+    {
+        lex(cc);
+    }
+    else
+    {
+        lang_error(cc, "expected ':' after default");
+    }
+
+    sw_ctx_t *sw = (sw_ctx_t *)cc->active_switch;
+    if (!sw)
+    {
+        lang_error(cc, "'default' outside switch");
+        return;
+    }
+
+    ic_node_t *def_label = _new_label();
+    _place_label(cc, def_label);
+    sw->default_label = def_label;
+}
+
 /* Entry: 'switch' keyword already consumed.
  *
  * "Bodies first, dispatch after" layout:
@@ -943,116 +1071,29 @@ static void _prs_switch(compiler_ctx_t *cc)
     lex(cc);
 
     /* ---- Collect case entries while parsing bodies ---- */
+    sw_ctx_t sw;
+    sw.case_cap      = 64;
+    sw.case_count    = 0;
+    sw.cases         = (sw_case_t *)malloc(sizeof(sw_case_t) * sw.case_cap);
+    if (!sw.cases)
+    {
+        sw.case_cap = 0;
+    }
+    sw.default_label = (0);
 
-    typedef struct {
-        i64        val;
-        i64        val_end;
-        ic_node_t *label;
-        bool       is_range;
-    } sw_case_t;
-
-    u32 case_cap = 64;
-    u32 case_count = 0;
-    sw_case_t *cases = (sw_case_t *)malloc(sizeof(sw_case_t) * case_cap);
-    ic_node_t *default_label = (0);
+    void *old_switch = cc->active_switch;
+    cc->active_switch = &sw;
 
     while (cc->token != TOK_RBRACE && cc->token != TOK_EOF)
     {
-        if (cc->token == TOK_KW_CASE)
-        {
-            lex(cc);
-
-            /* Evaluate case value at compile-time */
-            i64 csz = 0;
-            void *ccode = lex_expression_to_bin(cc, &csz);
-            i64 k_start = 0;
-            if (ccode && csz > 0)
-            {
-                typedef i64 (*cfn_t)(void);
-                k_start = ((cfn_t)ccode)();
-            }
-
-            i64 k_end = k_start;
-            bool is_range = false;
-
-            /* Check for range: case lo .. hi: */
-            if (cc->token == TOK_DOTDOT)
-            {
-                lex(cc);
-                i64 csz2 = 0;
-                void *ccode2 = lex_expression_to_bin(cc, &csz2);
-                if (ccode2 && csz2 > 0)
-                {
-                    typedef i64 (*cfn_t)(void);
-                    k_end = ((cfn_t)ccode2)();
-                }
-                is_range = true;
-                if (k_start > k_end)
-                {
-                    i64 tmp = k_start;
-                    k_start = k_end;
-                    k_end = tmp;
-                }
-            }
-
-            if (cc->token == TOK_COLON)
-            {
-                lex(cc);
-            }
-            else
-            {
-                lang_error(cc, "expected ':' after case");
-            }
-
-            /* Place body label at this position */
-            ic_node_t *body_label = _new_label();
-            _place_label(cc, body_label);
-
-            /* Grow array if needed */
-            if (case_count >= case_cap)
-            {
-                u32 new_cap = case_cap * 2;
-                sw_case_t *bigger = (sw_case_t *)malloc(sizeof(sw_case_t) * new_cap);
-                if (bigger)
-                {
-                    memcpy(bigger, cases, sizeof(sw_case_t) * case_count);
-                    free(cases);
-                    cases = bigger;
-                    case_cap = new_cap;
-                }
-            }
-
-            if (case_count < case_cap)
-            {
-                cases[case_count].val      = k_start;
-                cases[case_count].val_end  = k_end;
-                cases[case_count].label    = body_label;
-                cases[case_count].is_range = is_range;
-                case_count++;
-            }
-        }
-        else if (cc->token == TOK_KW_DEFAULT)
-        {
-            lex(cc);
-
-            if (cc->token == TOK_COLON)
-            {
-                lex(cc);
-            }
-            else
-            {
-                lang_error(cc, "expected ':' after default");
-            }
-
-            ic_node_t *def_label = _new_label();
-            _place_label(cc, def_label);
-            default_label = def_label;
-        }
-        else
-        {
-            prs_stmt(cc);
-        }
+        prs_stmt(cc);
     }
+
+    cc->active_switch = old_switch;
+
+    sw_case_t *cases         = sw.cases;
+    u32        case_count    = sw.case_count;
+    ic_node_t *default_label = sw.default_label;
 
     cc->brace_depth--;
     if (cc->token == TOK_RBRACE)
@@ -2286,6 +2327,25 @@ static void _prs_stmt_impl(compiler_ctx_t *cc, u32 cmp_flags)
         _prs_switch(cc);
         return;
 
+    case TOK_KW_CASE:
+    case TOK_KW_DEFAULT:
+        while (cc->token == TOK_KW_CASE || cc->token == TOK_KW_DEFAULT)
+        {
+            if (cc->token == TOK_KW_CASE)
+            {
+                _prs_case_label(cc);
+            }
+            else
+            {
+                _prs_default_label(cc);
+            }
+        }
+        if (cc->token != TOK_RBRACE && cc->token != TOK_EOF)
+        {
+            _prs_stmt_impl(cc, cmp_flags);
+        }
+        return;
+
     case TOK_KW_RETURN:
         lex(cc);
         _prs_return(cc);
@@ -2659,6 +2719,8 @@ void prs_fun(compiler_ctx_t *cc)
     hash_fun_t *outer_fun = cc->cur_fun;
     code_misc_t *outer_goto_labels = cc->goto_labels;
     cc->goto_labels = (0);
+    void *outer_switch = cc->active_switch;
+    cc->active_switch = (0);
 
     /* Allocate, reuse forward decl, or stage transactionally for live redef */
     hash_fun_t stage_hf;
@@ -2684,6 +2746,7 @@ void prs_fun(compiler_ctx_t *cc)
             cc->frame_min_offset = outer_frame_min;
             cc->cur_fun = outer_fun;
             cc->goto_labels = outer_goto_labels;
+            cc->active_switch = outer_switch;
             return;
         }
         size_t nlen = strlen(reg_name) + 1;
@@ -3445,6 +3508,7 @@ void prs_fun(compiler_ctx_t *cc)
 
     /* Restore outer context */
     cc->goto_labels = outer_goto_labels;
+    cc->active_switch = outer_switch;
     cc->local_vars = outer_locals;
     cc->dbg_locals = outer_dbg_locals;
     cc->frame_min_offset = outer_frame_min;

@@ -1,0 +1,1096 @@
+/*************************************************************************************//*
+/
+/  Crice — 3-Stage ASCII-Dither Image Studio
+/   - Stage 1: Load & tune source image -> Generate Stage 2
+/   - Stage 2: OS-font ASCII generation & tuning -> Generate Stage 3
+/   - Stage 3: ASCII-mutated overlay, Bryce palette dither, & safe BMP render -> img_ld
+/   - Built 100% on unified kernel/ui widgets + /lib/gfx/bmp.mosl + /lib/gfx/palette.mosl
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_CRICE_APP
+#define MOSL_CRICE_APP
+
+#include "/lib/std.mosl"
+#include "/lib/math.mosl"
+#include "/lib/events.mosl"
+#include "/lib/keycodes.mosl"
+#include "/lib/wm.mosl"
+#include "/lib/gfx/window.mosl"
+#include "/lib/gfx/canvas.mosl"
+#include "/lib/gfx/ui.mosl"
+#include "/lib/gfx/bmp.mosl"
+#include "/lib/gfx/palette.mosl"
+#include "/projects/crice/crice_pipeline.mosl"
+
+#define CRICE_PANEL_BG          0x001E1E1E
+#define CRICE_PREVIEW_BG        0x00141414
+#define CRICE_COL_HEADING       0x00FFFFFF
+#define CRICE_COL_DIM           0x00AAAAAA
+#define CRICE_DEFAULT_INPUT     "/img/tiger.bmp"
+#define CRICE_DEFAULT_OUTPUT    "/img/crice_out.bmp"
+
+namespace crice
+{
+
+struct layout_t
+{
+    u32 gw;
+    u32 gh;
+    u32 pad;
+    u32 gap;
+    u32 win_w;
+    u32 win_h;
+    u32 preview_h;
+    u32 controls_y;
+    u32 controls_h;
+    u32 col_w;
+    u32 col_x[3];
+    u32 btn_h;
+    u32 input_h;
+    u32 slider_h;
+    u32 pal_h;
+
+    // Row Y coordinates inside controls_cv
+    i16 y_in_row;
+    i16 y_hdr_row;
+    i16 y_tune_top;
+    i16 y_out_row;
+    i16 y_status;
+};
+
+void compute_layout(layout_t *L, u32 screen_w, u32 screen_h, u32 gw, u32 gh)
+{
+    if (!L)
+    {
+        return;
+    }
+
+    if (gw < 4)
+    {
+        gw = 7;
+    }
+    if (gh < 8)
+    {
+        gh = 13;
+    }
+
+    u32 pad = 8;
+    u32 gap = 6;
+    u32 btn_h = gh + 10;
+    u32 input_h = gh + 10;
+    u32 slider_h = gh + 12;
+    u32 pal_h = 14;
+
+    u32 want_w = gw * 128;
+    if (want_w < 1040)
+    {
+        want_w = 1040;
+    }
+    u32 max_w = (screen_w > 40) ? (screen_w - 32) : want_w;
+    u32 win_w = (want_w > max_w) ? max_w : want_w;
+
+    u32 col_w = (win_w - pad * 4) / 3;
+
+    // Vertical rows inside controls subview
+    i16 cy = (i16)pad;
+    L->y_in_row = cy;
+    cy += (i16)(input_h + gap);
+
+    L->y_hdr_row = cy;
+    cy += (i16)(btn_h + gap);
+
+    L->y_tune_top = cy;
+    // Tallest tuning column is Stage 3: 2 button rows + 3 sliders
+    u32 tune_h = btn_h * 2 + slider_h * 3 + gap * 4;
+    cy += (i16)(tune_h + gap + 2);
+
+    L->y_out_row = cy;
+    cy += (i16)(input_h + gap);
+
+    L->y_status = cy;
+    u32 controls_h = (u32)cy + gh + pad;
+
+    // Clamp total client height comfortably under screen minus topbar + title bar
+    u32 title_h = gh + 4;
+    u32 topbar_h = gh + 8;
+    u32 max_client_h = (screen_h > title_h + topbar_h + 24)
+                       ? (screen_h - title_h - topbar_h - 24) : 480;
+
+    u32 want_prev_h = (col_w * 3) / 4;
+    if (want_prev_h > 360)
+    {
+        want_prev_h = 360;
+    }
+    if (want_prev_h < 180)
+    {
+        want_prev_h = 180;
+    }
+    if (want_prev_h + controls_h > max_client_h && max_client_h > controls_h + 120)
+    {
+        want_prev_h = max_client_h - controls_h;
+    }
+
+    L->gw = gw;
+    L->gh = gh;
+    L->pad = pad;
+    L->gap = gap;
+    L->win_w = win_w;
+    L->preview_h = want_prev_h;
+    L->controls_y = want_prev_h;
+    L->controls_h = controls_h;
+    L->win_h = want_prev_h + controls_h;
+    L->col_w = col_w;
+    L->col_x[0] = pad;
+    L->col_x[1] = pad * 2 + col_w;
+    L->col_x[2] = pad * 3 + col_w * 2;
+    L->btn_h = btn_h;
+    L->input_h = input_h;
+    L->slider_h = slider_h;
+    L->pal_h = pal_h;
+}
+
+struct app_t
+{
+    bool        running;
+    bool        owns_window;
+    window_t   *win;
+    canvas_t   *win_cv;
+    canvas_t   *preview_cv;
+    canvas_t   *controls_cv;
+    ui_panel_t *panel;
+
+    layout_t    L;
+    pipeline_t  pipe;
+
+    // Dirty & deferred action flags (coalesced once per frame)
+    bool s1_need_run;
+    bool s2_need_run;
+    bool s3_need_run;
+    bool preview_dirty;
+    bool panel_dirty;
+
+    bool act_load;
+    bool act_gen_s2;
+    bool act_gen_s3;
+    bool act_reset;
+    bool act_render;
+
+    // Native kernel UI widgets
+    ui_widget_t *lbl_in;
+    ui_widget_t *txt_in;
+    ui_widget_t *btn_load;
+
+    ui_widget_t *lbl_s1;
+    ui_widget_t *btn_gen_s2;
+    ui_widget_t *lbl_s2;
+    ui_widget_t *btn_gen_s3;
+    ui_widget_t *lbl_s3;
+    ui_widget_t *btn_reset;
+
+    // Stage 1 sliders
+    ui_widget_t *sld_scale;
+    ui_widget_t *sld_bright;
+    ui_widget_t *sld_contrast;
+
+    // Stage 2 controls
+    ui_widget_t *btn_ramp;
+    ui_widget_t *sld_bias;
+    ui_widget_t *chk_invert;
+    ui_widget_t *lbl_grid;
+
+    // Stage 3 controls
+    ui_widget_t *btn_pal;
+    ui_widget_t *btn_mut;
+    ui_widget_t *btn_blend;
+    ui_widget_t *sld_mix;
+    ui_widget_t *sld_dither;
+    ui_widget_t *sld_warp;
+
+    // Output bar
+    ui_widget_t *lbl_out;
+    ui_widget_t *txt_out;
+    ui_widget_t *chk_imgld;
+    ui_widget_t *btn_render;
+    ui_widget_t *lbl_status;
+};
+
+app_t g_app;
+
+void _set_status(u8 *msg)
+{
+    if (g_app.lbl_status && msg)
+    {
+        c::ui_label_set_text(g_app.lbl_status, msg);
+        g_app.panel_dirty = true;
+    }
+}
+
+void _refresh_stage_labels()
+{
+    u8 buf[64];
+
+    if (g_app.pipe.s1_valid)
+    {
+        c::snprintf(buf, 64, "1.Src %ux%u", g_app.pipe.s1.w, g_app.pipe.s1.h);
+    }
+    else
+    {
+        c::snprintf(buf, 64, "1.Source");
+    }
+    c::ui_label_set_text(g_app.lbl_s1, buf);
+
+    if (!g_app.pipe.s2_valid)
+    {
+        c::snprintf(buf, 64, "2.ASCII [EMPTY]");
+    }
+    else if (g_app.pipe.s2_dirty)
+    {
+        c::snprintf(buf, 64, "2.ASCII [STALE]");
+    }
+    else
+    {
+        c::snprintf(buf, 64, "2.ASCII [OK]");
+    }
+    c::ui_label_set_text(g_app.lbl_s2, buf);
+
+    if (!g_app.pipe.s3_valid)
+    {
+        c::snprintf(buf, 64, "3.Post [EMPTY]");
+    }
+    else if (g_app.pipe.s3_dirty)
+    {
+        c::snprintf(buf, 64, "3.Post [STALE]");
+    }
+    else
+    {
+        c::snprintf(buf, 64, "3.Post [OK]");
+    }
+    c::ui_label_set_text(g_app.lbl_s3, buf);
+
+    if (g_app.pipe.s2_valid)
+    {
+        c::snprintf(buf, 64, "Grid: %ux%u (%ux%upx)",
+                    g_app.pipe.s2_cols, g_app.pipe.s2_rows,
+                    g_app.pipe.s2_cell_w, g_app.pipe.s2_cell_h);
+    }
+    else
+    {
+        c::snprintf(buf, 64, "Grid: --");
+    }
+    c::ui_label_set_text(g_app.lbl_grid, buf);
+
+    g_app.panel_dirty = true;
+}
+
+void _refresh_mode_buttons()
+{
+    u8 buf[32];
+    c::snprintf(buf, 32, "Ramp: %s", ramp_name(g_app.pipe.s2_params.ramp_id));
+    c::ui_button_set_text(g_app.btn_ramp, buf);
+
+    c::snprintf(buf, 32, "Pal: %s", palette_choice_name(g_app.pipe.s3_params.palette_id));
+    c::ui_button_set_text(g_app.btn_pal, buf);
+
+    c::snprintf(buf, 32, "Mut: %s", mutation_name(g_app.pipe.s3_params.mutation_mode));
+    c::ui_button_set_text(g_app.btn_mut, buf);
+
+    c::snprintf(buf, 32, "Bld: %s", blend_name(g_app.pipe.s3_params.blend_mode));
+    c::ui_button_set_text(g_app.btn_blend, buf);
+
+    g_app.panel_dirty = true;
+}
+
+// ============================================================================
+//  Widget Callbacks (dirty-flag coalesced -- never block inside ev_poll)
+// ============================================================================
+
+void _on_load_click(ui_widget_t *w, u8 *ctx)
+{
+    g_app.act_load = true;
+}
+
+void _on_gen_s2_click(ui_widget_t *w, u8 *ctx)
+{
+    g_app.act_gen_s2 = true;
+}
+
+void _on_gen_s3_click(ui_widget_t *w, u8 *ctx)
+{
+    g_app.act_gen_s3 = true;
+}
+
+void _on_reset_click(ui_widget_t *w, u8 *ctx)
+{
+    g_app.act_reset = true;
+}
+
+void _on_render_click(ui_widget_t *w, u8 *ctx)
+{
+    g_app.act_render = true;
+}
+
+void _on_s1_change(ui_widget_t *w, u8 *ctx)
+{
+    g_app.pipe.s1_params.scale_pct = c::ui_slider_get_value(g_app.sld_scale);
+    g_app.pipe.s1_params.brightness = c::ui_slider_get_value(g_app.sld_bright);
+    g_app.pipe.s1_params.contrast_pct = c::ui_slider_get_value(g_app.sld_contrast);
+    g_app.s1_need_run = true;
+    g_app.panel_dirty = true;
+}
+
+void _on_ramp_click(ui_widget_t *w, u8 *ctx)
+{
+    g_app.pipe.s2_params.ramp_id = (g_app.pipe.s2_params.ramp_id + 1) % CRICE_RAMP_COUNT;
+    _refresh_mode_buttons();
+    if (g_app.pipe.s2_valid)
+    {
+        g_app.s2_need_run = true;
+    }
+}
+
+void _on_s2_change(ui_widget_t *w, u8 *ctx)
+{
+    g_app.pipe.s2_params.luma_bias = c::ui_slider_get_value(g_app.sld_bias);
+    g_app.pipe.s2_params.invert = (c::ui_checkbox_is_checked(g_app.chk_invert) != 0);
+    if (g_app.pipe.s2_valid)
+    {
+        g_app.s2_need_run = true;
+    }
+    g_app.panel_dirty = true;
+}
+
+void _on_pal_click(ui_widget_t *w, u8 *ctx)
+{
+    g_app.pipe.s3_params.palette_id = (g_app.pipe.s3_params.palette_id + 1) % CRICE_PAL_COUNT;
+    _refresh_mode_buttons();
+    if (g_app.pipe.s3_valid)
+    {
+        g_app.s3_need_run = true;
+    }
+    g_app.preview_dirty = true;
+}
+
+void _on_mut_click(ui_widget_t *w, u8 *ctx)
+{
+    g_app.pipe.s3_params.mutation_mode = (g_app.pipe.s3_params.mutation_mode + 1) % CRICE_MUT_COUNT;
+    _refresh_mode_buttons();
+    if (g_app.pipe.s3_valid)
+    {
+        g_app.s3_need_run = true;
+    }
+}
+
+void _on_blend_click(ui_widget_t *w, u8 *ctx)
+{
+    g_app.pipe.s3_params.blend_mode = (g_app.pipe.s3_params.blend_mode + 1) % CRICE_BLEND_COUNT;
+    _refresh_mode_buttons();
+    if (g_app.pipe.s3_valid)
+    {
+        g_app.s3_need_run = true;
+    }
+}
+
+void _on_s3_change(ui_widget_t *w, u8 *ctx)
+{
+    g_app.pipe.s3_params.mix_pct = c::ui_slider_get_value(g_app.sld_mix);
+    g_app.pipe.s3_params.dither_pct = c::ui_slider_get_value(g_app.sld_dither);
+    g_app.pipe.s3_params.warp_px = c::ui_slider_get_value(g_app.sld_warp);
+    if (g_app.pipe.s3_valid)
+    {
+        g_app.s3_need_run = true;
+    }
+    g_app.panel_dirty = true;
+}
+
+void _on_imgld_toggle(ui_widget_t *w, u8 *ctx)
+{
+    g_app.panel_dirty = true;
+}
+
+// ============================================================================
+//  Actions (executed once per frame outside ev_poll)
+// ============================================================================
+
+void _do_load()
+{
+    u8 *path = c::ui_textinput_get_text(g_app.txt_in);
+    if (!path || path[0] == 0)
+    {
+        _set_status("Enter a BMP path first.");
+        return;
+    }
+
+    i32 err = pipeline_load_bmp(&g_app.pipe, path);
+    if (err != BMP_OK)
+    {
+        u8 msg[96];
+        c::snprintf(msg, 96, "Load failed: %s", gfx::bmp_error_str(err));
+        _set_status(msg);
+        return;
+    }
+
+    stage1_run(&g_app.pipe);
+    stage2_generate(&g_app.pipe);
+    stage3_generate(&g_app.pipe);
+
+    u8 msg[96];
+    c::snprintf(msg, 96, "Loaded %s (%ux%u %ubpp)", path, g_app.pipe.src.w, g_app.pipe.src.h, g_app.pipe.src.src_bpp);
+    _set_status(msg);
+    _refresh_stage_labels();
+    g_app.preview_dirty = true;
+}
+
+void _do_reset()
+{
+    stage1_defaults(&g_app.pipe.s1_params);
+    stage2_defaults(&g_app.pipe.s2_params);
+    stage3_defaults(&g_app.pipe.s3_params);
+
+    c::ui_slider_set_value(g_app.sld_scale, g_app.pipe.s1_params.scale_pct);
+    c::ui_slider_set_value(g_app.sld_bright, g_app.pipe.s1_params.brightness);
+    c::ui_slider_set_value(g_app.sld_contrast, g_app.pipe.s1_params.contrast_pct);
+    c::ui_slider_set_value(g_app.sld_bias, g_app.pipe.s2_params.luma_bias);
+    c::ui_checkbox_set_checked(g_app.chk_invert, 0);
+    c::ui_slider_set_value(g_app.sld_mix, g_app.pipe.s3_params.mix_pct);
+    c::ui_slider_set_value(g_app.sld_dither, g_app.pipe.s3_params.dither_pct);
+    c::ui_slider_set_value(g_app.sld_warp, g_app.pipe.s3_params.warp_px);
+
+    _refresh_mode_buttons();
+    if (g_app.pipe.src.pixels)
+    {
+        stage1_run(&g_app.pipe);
+        stage2_generate(&g_app.pipe);
+        stage3_generate(&g_app.pipe);
+        _refresh_stage_labels();
+        g_app.preview_dirty = true;
+    }
+    _set_status("Reset all stage parameters.");
+}
+
+void _do_render()
+{
+    u8 *raw_path = c::ui_textinput_get_text(g_app.txt_out);
+    if (!raw_path || raw_path[0] == 0)
+    {
+        c::win_alert("Render failed", "Enter an output .bmp filename.");
+        return;
+    }
+
+    u8 path[256];
+    u64 rlen = c::strlen(raw_path);
+    if (rlen >= 254)
+    {
+        c::win_alert("Render failed", "Output path is too long.");
+        return;
+    }
+    if (raw_path[0] == '/')
+    {
+        c::strcpy(path, raw_path);
+    }
+    else
+    {
+        path[0] = '/';
+        c::strcpy(path + 1, raw_path);
+    }
+
+    if (!gfx::bmp_has_extension(path))
+    {
+        c::win_alert("Save refused", "Output filename must end with .bmp");
+        return;
+    }
+
+    if (!g_app.pipe.s3_valid)
+    {
+        if (!stage3_generate(&g_app.pipe))
+        {
+            c::win_alert("Render failed", "Load an image before rendering.");
+            return;
+        }
+        _refresh_stage_labels();
+        g_app.preview_dirty = true;
+    }
+
+    // Exact race-safe overwrite consent pattern from sprite_editor.mosl
+    u32 generation = c::fpfs_mount_generation();
+    u32 expected_lba = 0;
+    fpfs_dirent_t old_ent;
+
+    if (c::fpfs_resolve_path(path, 0, 0, (u8 *)&old_ent) == 0)
+    {
+        if (old_ent.flags & FPFS_FLAG_DIR)
+        {
+            c::win_alert("Save refused", "Cannot overwrite a directory.");
+            return;
+        }
+
+        if (!c::win_confirm("Overwrite BMP?", "File already exists. Replace it?"))
+        {
+            _set_status("Render cancelled.");
+            g_app.panel_dirty = true;
+            return;
+        }
+        expected_lba = old_ent.start_lba;
+    }
+
+    u32 bmp_size = 0;
+    u8 *bmp_bytes = gfx::bmp_encode_24(&g_app.pipe.s3, &bmp_size);
+    if (!bmp_bytes)
+    {
+        c::win_alert("Render failed", "Out of memory encoding BMP.");
+        return;
+    }
+
+    i32 rc = c::fpfs_save_path_if(path, bmp_bytes, bmp_size, generation, expected_lba);
+    c::free(bmp_bytes);
+
+    if (rc != 0)
+    {
+        c::win_alert("Save failed", "Check target directory, disk space, and path.");
+        return;
+    }
+
+    u8 msg[96];
+    bool show = (c::ui_checkbox_is_checked(g_app.chk_imgld) != 0);
+    if (show)
+    {
+        c::snprintf(msg, 96, "Saved %s (%ux%u) -> img_ld", path, g_app.pipe.s3.w, g_app.pipe.s3.h);
+        _set_status(msg);
+        tools::img_ld(path, false);
+    }
+    else
+    {
+        c::snprintf(msg, 96, "Saved %s (%ux%u, %u bytes)", path, g_app.pipe.s3.w, g_app.pipe.s3.h, bmp_size);
+        _set_status(msg);
+    }
+    g_app.panel_dirty = true;
+}
+
+// ============================================================================
+//  Rendering (non-overlapping preview & control subviews, root present)
+// ============================================================================
+
+void _draw_previews()
+{
+    canvas_t *pv = g_app.preview_cv;
+    u32 pad = g_app.L.pad;
+    u32 cw = g_app.L.col_w;
+    u32 box_h = g_app.L.preview_h - pad * 2 - g_app.L.pal_h - 4;
+
+    c::canvas_clear((u8 *)pv, CRICE_PREVIEW_BG);
+
+    gfx::bmp_blit_fit(pv, (i32)g_app.L.col_x[0], (i32)pad, (i32)cw, (i32)box_h,
+                      g_app.pipe.s1_valid ? &g_app.pipe.s1 : null);
+    gfx::bmp_blit_fit(pv, (i32)g_app.L.col_x[1], (i32)pad, (i32)cw, (i32)box_h,
+                      g_app.pipe.s2_valid ? &g_app.pipe.s2_preview : null);
+    gfx::bmp_blit_fit(pv, (i32)g_app.L.col_x[2], (i32)pad, (i32)cw, (i32)box_h,
+                      g_app.pipe.s3_valid ? &g_app.pipe.s3 : null);
+
+    // Palette swatch strip under Pane 3
+    i32 pal_y = (i32)(pad + box_h + 4);
+    if (g_app.pipe.s3_params.palette_id < GFX_PAL_PRESET_COUNT)
+    {
+        gfx::palette_t pal;
+        gfx::palette_init_preset(&pal, g_app.pipe.s3_params.palette_id);
+        gfx::palette_draw_strip(pv, (i32)g_app.L.col_x[2], pal_y, (i32)cw, (i32)g_app.L.pal_h, &pal);
+    }
+    else
+    {
+        c::canvas_fill_rect((u8 *)pv, g_app.L.col_x[2], (u32)pal_y, cw, g_app.L.pal_h, 0x00111111);
+        c::canvas_rect((u8 *)pv, g_app.L.col_x[2], (u32)pal_y, cw, g_app.L.pal_h, 0x00666666);
+    }
+
+    c::canvas_hline((u8 *)pv, 0, g_app.L.preview_h - 1, pv->w, 0x00666666);
+}
+
+// ============================================================================
+//  Setup & Teardown
+// ============================================================================
+
+ui_widget_t *_add_slider(i16 x, i16 y, u16 w, u16 h, i32 min_v, i32 max_v, i32 val,
+                         i32 step, u8 *label, u8 *suffix, u8 *cb)
+{
+    ui_widget_t *s = c::ui_widget_alloc();
+    c::ui_slider_init(s, x, y, w, h, UI_SLIDER_HORIZONTAL);
+    c::ui_slider_set_range(s, min_v, max_v, step);
+    c::ui_slider_set_value(s, val);
+    c::ui_slider_set_label(s, label, suffix);
+    c::ui_slider_set_callback(s, cb, null);
+    c::ui_panel_add(g_app.panel, s);
+    return s;
+}
+
+bool _start(u8 *initial_path)
+{
+    c::memset((u8 *)&g_app, 0, sizeof(app_t));
+
+    u32 screen_w = (u32)c::wm_get_width();
+    u32 screen_h = (u32)c::wm_get_height();
+    if (screen_w == 0)
+    {
+        screen_w = SCREEN_W;
+    }
+    if (screen_h == 0)
+    {
+        screen_h = SCREEN_H;
+    }
+
+    compute_layout(&g_app.L, screen_w, screen_h, c::font_cell_w(), c::font_cell_h());
+    pipeline_init(&g_app.pipe, screen_w, screen_h);
+
+    g_app.win = (window_t *)c::win_current();
+    g_app.owns_window = (g_app.win == null);
+
+    if (!g_app.win)
+    {
+        g_app.win = (window_t *)c::win_create((u16)g_app.L.win_w, (u16)g_app.L.win_h);
+        if (!g_app.win)
+        {
+            pipeline_free(&g_app.pipe);
+            return false;
+        }
+    }
+    else
+    {
+        c::win_set_resizable((u8 *)g_app.win, 1);
+        c::win_resize((u8 *)g_app.win, (u16)g_app.L.win_w, (u16)g_app.L.win_h);
+    }
+
+    c::win_set_title((u8 *)g_app.win, "Crice - ASCII Dither Studio");
+    c::win_set_maximizable((u8 *)g_app.win, 0);
+    c::win_set_resizable((u8 *)g_app.win, 0);
+
+    u32 win_x = (screen_w > g_app.L.win_w) ? (screen_w - g_app.L.win_w) / 2 : 0;
+    u32 total_h = g_app.L.win_h + g_app.L.gh + 4;
+    u32 min_y = g_app.L.gh + 4;
+    u32 win_y = (screen_h > total_h) ? (screen_h - total_h) / 2 : min_y;
+    if (win_y < min_y)
+    {
+        win_y = min_y;
+    }
+    c::wm_move((u8 *)g_app.win, (u16)win_x, (u16)win_y);
+    c::wm_focus((u8 *)g_app.win);
+
+    g_app.win_cv = (canvas_t *)c::win_canvas((u8 *)g_app.win);
+    if (!g_app.win_cv || (u32)g_app.win_cv->w < g_app.L.win_w || (u32)g_app.win_cv->h < g_app.L.win_h)
+    {
+        pipeline_free(&g_app.pipe);
+        if (g_app.owns_window)
+        {
+            c::win_destroy((u8 *)g_app.win);
+        }
+        return false;
+    }
+
+    g_app.preview_cv = (canvas_t *)c::canvas_subview((u8 *)g_app.win_cv, 0, 0,
+                                                     (u16)g_app.L.win_w, (u16)g_app.L.preview_h);
+    g_app.controls_cv = (canvas_t *)c::canvas_subview((u8 *)g_app.win_cv, 0, (u16)g_app.L.controls_y,
+                                                      (u16)g_app.L.win_w, (u16)g_app.L.controls_h);
+    if (!g_app.preview_cv || !g_app.controls_cv)
+    {
+        pipeline_free(&g_app.pipe);
+        if (g_app.preview_cv)
+        {
+            c::canvas_subview_destroy((u8 *)g_app.preview_cv);
+        }
+        if (g_app.controls_cv)
+        {
+            c::canvas_subview_destroy((u8 *)g_app.controls_cv);
+        }
+        if (g_app.owns_window)
+        {
+            c::win_destroy((u8 *)g_app.win);
+        }
+        return false;
+    }
+
+    g_app.panel = c::ui_panel_alloc();
+    c::ui_panel_init(g_app.panel, g_app.controls_cv, CRICE_PANEL_BG);
+
+    u32 gw = g_app.L.gw;
+    u32 gh = g_app.L.gh;
+    u32 pad = g_app.L.pad;
+    u32 gap = g_app.L.gap;
+    u32 cw = g_app.L.col_w;
+    u32 bh = g_app.L.btn_h;
+    u32 sh = g_app.L.slider_h;
+
+    // --- Row 0: Input BMP path + Load ---
+    i16 y0 = g_app.L.y_in_row;
+    g_app.lbl_in = c::ui_widget_alloc();
+    c::ui_label_init(g_app.lbl_in, (i16)pad, (i16)(y0 + 5), "Input:", CRICE_COL_DIM);
+    c::ui_panel_add(g_app.panel, g_app.lbl_in);
+
+    u16 load_w = (u16)(gw * 8);
+    i16 in_x = (i16)(pad + gw * 7);
+    u16 in_w = (u16)(g_app.L.win_w - (u32)in_x - pad - gap - load_w);
+
+    g_app.txt_in = c::ui_widget_alloc();
+    c::ui_textinput_init(g_app.txt_in, in_x, y0, in_w, 200);
+    c::ui_textinput_set_text(g_app.txt_in, (initial_path && initial_path[0] != 0) ? initial_path : CRICE_DEFAULT_INPUT);
+    c::ui_panel_add(g_app.panel, g_app.txt_in);
+
+    g_app.btn_load = c::ui_widget_alloc();
+    c::ui_button_init(g_app.btn_load, (i16)(in_x + in_w + gap), y0, load_w, (u16)bh,
+                      "Load", (u8 *)&_on_load_click, null);
+    c::ui_panel_add(g_app.panel, g_app.btn_load);
+
+    // --- Row 1: Stage labels & stage-advance buttons ---
+    i16 y1 = g_app.L.y_hdr_row;
+    u16 adv_w = (u16)(gw * 15);
+    u16 rst_w = (u16)(gw * 9);
+
+    g_app.lbl_s1 = c::ui_widget_alloc();
+    c::ui_label_init(g_app.lbl_s1, (i16)g_app.L.col_x[0], (i16)(y1 + 5), "1.Source", CRICE_COL_HEADING);
+    c::ui_panel_add(g_app.panel, g_app.lbl_s1);
+
+    g_app.btn_gen_s2 = c::ui_widget_alloc();
+    c::ui_button_init(g_app.btn_gen_s2, (i16)(g_app.L.col_x[0] + cw - adv_w), y1, adv_w, (u16)bh,
+                      "Gen Stage 2 >", (u8 *)&_on_gen_s2_click, null);
+    c::ui_panel_add(g_app.panel, g_app.btn_gen_s2);
+
+    g_app.lbl_s2 = c::ui_widget_alloc();
+    c::ui_label_init(g_app.lbl_s2, (i16)g_app.L.col_x[1], (i16)(y1 + 5), "2.ASCII", CRICE_COL_HEADING);
+    c::ui_panel_add(g_app.panel, g_app.lbl_s2);
+
+    g_app.btn_gen_s3 = c::ui_widget_alloc();
+    c::ui_button_init(g_app.btn_gen_s3, (i16)(g_app.L.col_x[1] + cw - adv_w), y1, adv_w, (u16)bh,
+                      "Gen Stage 3 >", (u8 *)&_on_gen_s3_click, null);
+    c::ui_panel_add(g_app.panel, g_app.btn_gen_s3);
+
+    g_app.lbl_s3 = c::ui_widget_alloc();
+    c::ui_label_init(g_app.lbl_s3, (i16)g_app.L.col_x[2], (i16)(y1 + 5), "3.Post", CRICE_COL_HEADING);
+    c::ui_panel_add(g_app.panel, g_app.lbl_s3);
+
+    g_app.btn_reset = c::ui_widget_alloc();
+    c::ui_button_init(g_app.btn_reset, (i16)(g_app.L.col_x[2] + cw - rst_w), y1, rst_w, (u16)bh,
+                      "Reset", (u8 *)&_on_reset_click, null);
+    c::ui_panel_add(g_app.panel, g_app.btn_reset);
+
+    // --- Column 0: Stage 1 Tuning ---
+    i16 c0y = g_app.L.y_tune_top;
+    i16 c0x = (i16)g_app.L.col_x[0];
+    g_app.sld_scale = _add_slider(c0x, c0y, (u16)cw, (u16)sh, 25, 100, g_app.pipe.s1_params.scale_pct,
+                                  5, "Scale", "%", (u8 *)&_on_s1_change);
+    c0y += (i16)(sh + gap);
+    g_app.sld_bright = _add_slider(c0x, c0y, (u16)cw, (u16)sh, -80, 80, g_app.pipe.s1_params.brightness,
+                                   4, "Bright", "", (u8 *)&_on_s1_change);
+    c0y += (i16)(sh + gap);
+    g_app.sld_contrast = _add_slider(c0x, c0y, (u16)cw, (u16)sh, 50, 220, g_app.pipe.s1_params.contrast_pct,
+                                     5, "Contrast", "%", (u8 *)&_on_s1_change);
+
+    // --- Column 1: Stage 2 Tuning ---
+    i16 c1y = g_app.L.y_tune_top;
+    i16 c1x = (i16)g_app.L.col_x[1];
+    g_app.btn_ramp = c::ui_widget_alloc();
+    c::ui_button_init(g_app.btn_ramp, c1x, c1y, (u16)cw, (u16)bh,
+                      "Ramp: Glass", (u8 *)&_on_ramp_click, null);
+    c::ui_panel_add(g_app.panel, g_app.btn_ramp);
+    c1y += (i16)(bh + gap);
+
+    g_app.sld_bias = _add_slider(c1x, c1y, (u16)cw, (u16)sh, -64, 64, g_app.pipe.s2_params.luma_bias,
+                                 4, "Luma Bias", "", (u8 *)&_on_s2_change);
+    c1y += (i16)(sh + gap + 2);
+
+    g_app.chk_invert = c::ui_widget_alloc();
+    c::ui_checkbox_init(g_app.chk_invert, c1x, c1y, "Invert ASCII", (u8 *)&_on_s2_change, null);
+    c::ui_panel_add(g_app.panel, g_app.chk_invert);
+    c1y += (i16)(gh + gap + 4);
+
+    g_app.lbl_grid = c::ui_widget_alloc();
+    c::ui_label_init(g_app.lbl_grid, c1x, c1y, "Grid: --", CRICE_COL_DIM);
+    c::ui_panel_add(g_app.panel, g_app.lbl_grid);
+
+    // --- Column 2: Stage 3 Tuning (2 mode button rows + 3 sliders) ---
+    i16 c2y = g_app.L.y_tune_top;
+    i16 c2x = (i16)g_app.L.col_x[2];
+    u16 half_w = (u16)((cw - gap) / 2);
+
+    g_app.btn_pal = c::ui_widget_alloc();
+    c::ui_button_init(g_app.btn_pal, c2x, c2y, half_w, (u16)bh,
+                      "Pal: Bryce", (u8 *)&_on_pal_click, null);
+    c::ui_panel_add(g_app.panel, g_app.btn_pal);
+
+    g_app.btn_mut = c::ui_widget_alloc();
+    c::ui_button_init(g_app.btn_mut, (i16)(c2x + half_w + gap), c2y, (u16)(cw - half_w - gap), (u16)bh,
+                      "Mut: Hybrid", (u8 *)&_on_mut_click, null);
+    c::ui_panel_add(g_app.panel, g_app.btn_mut);
+    c2y += (i16)(bh + gap);
+
+    g_app.btn_blend = c::ui_widget_alloc();
+    c::ui_button_init(g_app.btn_blend, c2x, c2y, (u16)cw, (u16)bh,
+                      "Bld: Overlay", (u8 *)&_on_blend_click, null);
+    c::ui_panel_add(g_app.panel, g_app.btn_blend);
+    c2y += (i16)(bh + gap);
+
+    g_app.sld_mix = _add_slider(c2x, c2y, (u16)cw, (u16)sh, 0, 100, g_app.pipe.s3_params.mix_pct,
+                                5, "ASCII Mix", "%", (u8 *)&_on_s3_change);
+    c2y += (i16)(sh + gap);
+
+    g_app.sld_dither = _add_slider(c2x, c2y, (u16)cw, (u16)sh, 0, 100, g_app.pipe.s3_params.dither_pct,
+                                   5, "Dither", "%", (u8 *)&_on_s3_change);
+    c2y += (i16)(sh + gap);
+
+    g_app.sld_warp = _add_slider(c2x, c2y, (u16)cw, (u16)sh, 0, 12, g_app.pipe.s3_params.warp_px,
+                                 1, "Warp", "px", (u8 *)&_on_s3_change);
+
+    // --- Bottom Output / Render Bar ---
+    i16 yo = g_app.L.y_out_row;
+    g_app.lbl_out = c::ui_widget_alloc();
+    c::ui_label_init(g_app.lbl_out, (i16)pad, (i16)(yo + 5), "Out:", CRICE_COL_DIM);
+    c::ui_panel_add(g_app.panel, g_app.lbl_out);
+
+    u16 rnd_w = (u16)(gw * 12);
+    u16 chk_w = (u16)(gh + 12 + 14 * gw);
+    i16 out_x = (i16)(pad + gw * 5);
+    u16 out_w = (u16)(g_app.L.win_w - (u32)out_x - pad - gap * 2 - chk_w - rnd_w);
+
+    g_app.txt_out = c::ui_widget_alloc();
+    c::ui_textinput_init(g_app.txt_out, out_x, yo, out_w, 200);
+    c::ui_textinput_set_text(g_app.txt_out, CRICE_DEFAULT_OUTPUT);
+    c::ui_panel_add(g_app.panel, g_app.txt_out);
+
+    i16 chk_x = (i16)(out_x + out_w + gap);
+    g_app.chk_imgld = c::ui_widget_alloc();
+    c::ui_checkbox_init(g_app.chk_imgld, chk_x, (i16)(yo + 4), "Show in img_ld",
+                        (u8 *)&_on_imgld_toggle, null);
+    c::ui_checkbox_set_checked(g_app.chk_imgld, 1);
+    c::ui_panel_add(g_app.panel, g_app.chk_imgld);
+
+    g_app.btn_render = c::ui_widget_alloc();
+    c::ui_button_init(g_app.btn_render, (i16)(g_app.L.win_w - pad - rnd_w), yo, rnd_w, (u16)bh,
+                      "Render BMP", (u8 *)&_on_render_click, null);
+    c::ui_panel_add(g_app.panel, g_app.btn_render);
+
+    // --- Status line ---
+    g_app.lbl_status = c::ui_widget_alloc();
+    c::ui_label_init(g_app.lbl_status, (i16)pad, g_app.L.y_status, "Ready", CRICE_COL_DIM);
+    c::ui_panel_add(g_app.panel, g_app.lbl_status);
+
+    _refresh_mode_buttons();
+    g_app.running = true;
+    g_app.act_load = true;
+    g_app.preview_dirty = true;
+    g_app.panel_dirty = true;
+    return true;
+}
+
+void _shutdown()
+{
+    // Free every allocated kernel UI widget in panel list
+    if (g_app.panel)
+    {
+        ui_widget_t *cur = g_app.panel->widgets;
+        while (cur)
+        {
+            ui_widget_t *next = cur->next;
+            c::ui_widget_free(cur);
+            cur = next;
+        }
+        c::ui_panel_free(g_app.panel);
+        g_app.panel = null;
+    }
+
+    if (g_app.preview_cv)
+    {
+        c::canvas_subview_destroy((u8 *)g_app.preview_cv);
+        g_app.preview_cv = null;
+    }
+    if (g_app.controls_cv)
+    {
+        c::canvas_subview_destroy((u8 *)g_app.controls_cv);
+        g_app.controls_cv = null;
+    }
+
+    pipeline_free(&g_app.pipe);
+
+    if (g_app.owns_window && g_app.win)
+    {
+        c::win_destroy((u8 *)g_app.win);
+        g_app.win = null;
+    }
+}
+
+void _poll_events()
+{
+    event_t ev;
+    while (ev_poll(&ev))
+    {
+        if (ev.type == EV_MSG)
+        {
+            if (ev.payload.ipc_message.code == MSG_WM_WINDOW_DESTROYED)
+            {
+                if ((u32)ev.payload.ipc_message.arg1 != g_app.win->id)
+                {
+                    // Child viewer (img_ld) closed; destroy it and keep crice open
+                    c::win_destroy_id((u32)ev.payload.ipc_message.arg1);
+                    continue;
+                }
+                g_app.running = false;
+                return;
+            }
+            continue;
+        }
+
+        if (ev.type == EV_KEY_PRESS && ev.payload.keys.scancode == SC_ESCAPE)
+        {
+            g_app.running = false;
+            return;
+        }
+
+        // Translate screen coords -> client coords for subview ui_panel_t
+        if (ev.type == EV_MOUSE_BUTTON)
+        {
+            ev.payload.mouse_buttons.x = ev.payload.mouse_buttons.x - (i16)g_app.win_cv->x;
+            ev.payload.mouse_buttons.y = ev.payload.mouse_buttons.y - (i16)g_app.win_cv->y;
+        }
+        else if (ev.type == EV_MOUSE_MOVE)
+        {
+            ev.payload.mouse_move.x_abs = ev.payload.mouse_move.x_abs - (i32)g_app.win_cv->x;
+            ev.payload.mouse_move.y_abs = ev.payload.mouse_move.y_abs - (i32)g_app.win_cv->y;
+        }
+
+        i32 handled = c::ui_panel_handle_event(g_app.panel, (u8 *)&ev);
+        if (handled != 0)
+        {
+            g_app.panel_dirty = true;
+            continue;
+        }
+
+        if (ev.type == EV_KEY_PRESS && ev.payload.keys.scancode == SC_ENTER)
+        {
+            if (g_app.panel->focus == g_app.txt_in)
+            {
+                g_app.act_load = true;
+            }
+            else if (g_app.panel->focus == g_app.txt_out)
+            {
+                g_app.act_render = true;
+            }
+        }
+    }
+}
+
+void _step_frame()
+{
+    if (g_app.act_load)
+    {
+        g_app.act_load = false;
+        _do_load();
+    }
+    if (g_app.act_reset)
+    {
+        g_app.act_reset = false;
+        _do_reset();
+    }
+    if (g_app.s1_need_run)
+    {
+        g_app.s1_need_run = false;
+        if (stage1_run(&g_app.pipe))
+        {
+            _refresh_stage_labels();
+            g_app.preview_dirty = true;
+        }
+    }
+    if (g_app.act_gen_s2)
+    {
+        g_app.act_gen_s2 = false;
+        if (stage2_generate(&g_app.pipe))
+        {
+            _refresh_stage_labels();
+            _set_status("Generated Stage 2 ASCII field.");
+            g_app.preview_dirty = true;
+        }
+    }
+    else if (g_app.s2_need_run)
+    {
+        g_app.s2_need_run = false;
+        if (stage2_run(&g_app.pipe))
+        {
+            _refresh_stage_labels();
+            g_app.preview_dirty = true;
+        }
+    }
+    if (g_app.act_gen_s3)
+    {
+        g_app.act_gen_s3 = false;
+        if (stage3_generate(&g_app.pipe))
+        {
+            _refresh_stage_labels();
+            _set_status("Generated Stage 3 overlay & dither.");
+            g_app.preview_dirty = true;
+        }
+    }
+    else if (g_app.s3_need_run)
+    {
+        g_app.s3_need_run = false;
+        if (stage3_run(&g_app.pipe))
+        {
+            _refresh_stage_labels();
+            g_app.preview_dirty = true;
+        }
+    }
+    if (g_app.act_render)
+    {
+        g_app.act_render = false;
+        _do_render();
+    }
+
+    bool any_drawn = false;
+    if (g_app.preview_dirty)
+    {
+        g_app.preview_dirty = false;
+        _draw_previews();
+        any_drawn = true;
+    }
+    if (g_app.panel_dirty)
+    {
+        g_app.panel_dirty = false;
+        c::ui_panel_draw(g_app.panel);
+        any_drawn = true;
+    }
+    if (any_drawn)
+    {
+        // Always present root window canvas so compositor sees true screen coords
+        c::canvas_present((u8 *)g_app.win_cv);
+    }
+}
+
+void run_app(u8 *initial_path)
+{
+    if (!_start(initial_path))
+    {
+        "ERROR: crice could not start\n";
+        return;
+    }
+
+    while (g_app.running)
+    {
+        _poll_events();
+        if (!g_app.running)
+        {
+            break;
+        }
+        _step_frame();
+        c::task_sleep_us(16000);
+    }
+
+    _shutdown();
+}
+
+} // namespace crice
+
+void _crice_entry(u8 *path)
+{
+    crice::run_app(path);
+}
+
+namespace tools
+{
+    void crice(u8 *path = CRICE_DEFAULT_INPUT)
+    {
+        _crice_entry(path);
+    }
+}
+
+#endif

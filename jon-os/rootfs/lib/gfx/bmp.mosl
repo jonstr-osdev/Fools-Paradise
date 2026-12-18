@@ -1,0 +1,561 @@
+/*************************************************************************************//*
+/
+/  GFX BMP Image Codec Library
+/   - Pure uncompressed 24/32-bit BMP header parser & streaming row decoder
+/   - Full-image decode / FPFS load, canonical 24-bit BMP encoder, aspect-fit blit
+/   - Zero /tools/ dependencies, zero UI modal calls, strictly 0x00RRGGBB pixels
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_GFX_BMP
+#define MOSL_GFX_BMP
+
+#include "/lib/std.mosl"
+#include "/lib/log.mosl"
+#include "/lib/gfx/canvas.mosl"
+#include "/lib/c/canvas.mosl"
+#include "/lib/c/fpfs.mosl"
+#include "/lib/c/stdlib.mosl"
+#include "/lib/c/string.mosl"
+
+#define BMP_HDR_SIZE                54
+#define BMP_OFFS_SIG_0              0
+#define BMP_OFFS_SIG_1              1
+#define BMP_OFFS_FILE_SIZE          2
+#define BMP_OFFS_PIX_DATA           10
+#define BMP_OFFS_DIB_SIZE           14
+#define BMP_OFFS_WIDTH              18
+#define BMP_OFFS_HEIGHT             22
+#define BMP_OFFS_PLANES             26
+#define BMP_OFFS_BPP                28
+#define BMP_OFFS_COMPRESSION        30
+#define BMP_OFFS_IMG_SIZE           34
+
+#define BMP_ABS_MAX_DIM             4096
+
+#define BMP_OK                      0
+#define BMP_ERR_TOO_SMALL           1
+#define BMP_ERR_BAD_SIG             2
+#define BMP_ERR_BAD_OFFSET          3
+#define BMP_ERR_BAD_BPP             4
+#define BMP_ERR_COMPRESSED          5
+#define BMP_ERR_BAD_WIDTH           6
+#define BMP_ERR_BAD_HEIGHT          7
+#define BMP_ERR_TRUNCATED           8
+#define BMP_ERR_OOM                 9
+#define BMP_ERR_IO                  10
+
+namespace gfx
+{
+
+struct bmp_header_t
+{
+    u32  w;
+    u32  h;
+    u32  pixel_data_offs;
+    u64  row_stride;
+    u64  bytes_per_pixel;
+    u16  bpp;
+    bool top_down;
+};
+
+struct bmp_image_t
+{
+    u32 *pixels;        // 0x00RRGGBB, top-down row-major
+    u32  w;
+    u32  h;
+    u16  src_bpp;
+    u16  _pad;
+};
+
+u16 bmp_read_u16_le(u8 *buf, u64 offs)
+{
+    return ((u16)buf[offs + 0] << 0) |
+           ((u16)buf[offs + 1] << 8);
+}
+
+u32 bmp_read_u32_le(u8 *buf, u64 offs)
+{
+    return ((u32)buf[offs + 0] <<  0) |
+           ((u32)buf[offs + 1] <<  8) |
+           ((u32)buf[offs + 2] << 16) |
+           ((u32)buf[offs + 3] << 24);
+}
+
+void bmp_write_u16_le(u8 *buf, u64 offs, u16 val)
+{
+    buf[offs + 0] = (u8)(val & 0xFF);
+    buf[offs + 1] = (u8)((val >> 8) & 0xFF);
+}
+
+void bmp_write_u32_le(u8 *buf, u64 offs, u32 val)
+{
+    buf[offs + 0] = (u8)((val >>  0) & 0xFF);
+    buf[offs + 1] = (u8)((val >>  8) & 0xFF);
+    buf[offs + 2] = (u8)((val >> 16) & 0xFF);
+    buf[offs + 3] = (u8)((val >> 24) & 0xFF);
+}
+
+u8 *bmp_error_str(i32 err)
+{
+    if (err == BMP_OK)
+    {
+        return "OK";
+    }
+    if (err == BMP_ERR_TOO_SMALL)
+    {
+        return "BMP file is too small";
+    }
+    if (err == BMP_ERR_BAD_SIG)
+    {
+        return "BMP signature was wrong";
+    }
+    if (err == BMP_ERR_BAD_OFFSET)
+    {
+        return "BMP pixel data offset was invalid";
+    }
+    if (err == BMP_ERR_BAD_BPP)
+    {
+        return "BMP bpp not supported!!";
+    }
+    if (err == BMP_ERR_COMPRESSED)
+    {
+        return "Compressed BMP's are not supported";
+    }
+    if (err == BMP_ERR_BAD_WIDTH)
+    {
+        return "Image width is larger than screen";
+    }
+    if (err == BMP_ERR_BAD_HEIGHT)
+    {
+        return "Image height is larger than screen";
+    }
+    if (err == BMP_ERR_TRUNCATED)
+    {
+        return "BMP pixel data ran past file size";
+    }
+    if (err == BMP_ERR_OOM)
+    {
+        return "Out of memory decoding BMP";
+    }
+    return "Could not read BMP file";
+}
+
+// Validate BMP header and fill bmp_header_t. Pass max_w/max_h == 0 to use BMP_ABS_MAX_DIM.
+i32 bmp_parse_header(u8 *file_bytes, u32 file_size, u32 max_w, u32 max_h, bmp_header_t *out)
+{
+    if (!file_bytes || !out || file_size < BMP_HDR_SIZE)
+    {
+        return BMP_ERR_TOO_SMALL;
+    }
+
+    if (file_bytes[BMP_OFFS_SIG_0] != 'B' || file_bytes[BMP_OFFS_SIG_1] != 'M')
+    {
+        return BMP_ERR_BAD_SIG;
+    }
+
+    u32 pixel_data_offs = bmp_read_u32_le(file_bytes, BMP_OFFS_PIX_DATA);
+    if (pixel_data_offs >= file_size)
+    {
+        return BMP_ERR_BAD_OFFSET;
+    }
+
+    u16 bpp = bmp_read_u16_le(file_bytes, BMP_OFFS_BPP);
+    if (bpp != 24 && bpp != 32)
+    {
+        return BMP_ERR_BAD_BPP;
+    }
+
+    u32 compression = bmp_read_u32_le(file_bytes, BMP_OFFS_COMPRESSION);
+    if (compression != 0)
+    {
+        return BMP_ERR_COMPRESSED;
+    }
+
+    u32 cap_w = (max_w > 0) ? max_w : BMP_ABS_MAX_DIM;
+    u32 cap_h = (max_h > 0) ? max_h : BMP_ABS_MAX_DIM;
+
+    i32 raw_w = (i32)bmp_read_u32_le(file_bytes, BMP_OFFS_WIDTH);
+    if (raw_w <= 0 || (u32)raw_w > cap_w)
+    {
+        return BMP_ERR_BAD_WIDTH;
+    }
+
+    i32 raw_h = (i32)bmp_read_u32_le(file_bytes, BMP_OFFS_HEIGHT);
+    if (raw_h == 0 || raw_h == (i32)I32_MIN)
+    {
+        return BMP_ERR_BAD_HEIGHT;
+    }
+
+    bool top_down = false;
+    u32 img_h = 0;
+    if (raw_h < 0)
+    {
+        top_down = true;
+        img_h = (u32)(-raw_h);
+    }
+    else
+    {
+        img_h = (u32)raw_h;
+    }
+
+    if (img_h == 0 || img_h > cap_h)
+    {
+        return BMP_ERR_BAD_HEIGHT;
+    }
+
+    u32 img_w = (u32)raw_w;
+    u64 bpp_bytes = (u64)(bpp / 8);
+    u64 row_stride = ((u64)img_w * bpp_bytes + 3) & ~3;
+    u64 bytes_needed = row_stride * (u64)img_h;
+
+    if ((u64)pixel_data_offs + bytes_needed > (u64)file_size)
+    {
+        return BMP_ERR_TRUNCATED;
+    }
+
+    out->w = img_w;
+    out->h = img_h;
+    out->pixel_data_offs = pixel_data_offs;
+    out->row_stride = row_stride;
+    out->bytes_per_pixel = bpp_bytes;
+    out->bpp = bpp;
+    out->top_down = top_down;
+    return BMP_OK;
+}
+
+// Streaming single-row decoder into top-down 0x00RRGGBB pixels (zero full-image scratch needed)
+void bmp_decode_row(u8 *file_bytes, bmp_header_t *hdr, u32 y, u32 *dst_row)
+{
+    if (!file_bytes || !hdr || !dst_row || y >= hdr->h)
+    {
+        return;
+    }
+
+    u32 src_y = hdr->top_down ? y : (hdr->h - 1 - y);
+    u8 *row = file_bytes + hdr->pixel_data_offs + ((u64)src_y * hdr->row_stride);
+    u64 bpp_bytes = hdr->bytes_per_pixel;
+
+    for (u32 x = 0; x < hdr->w; x++)
+    {
+        u64 off = (u64)x * bpp_bytes;
+        u32 b = (u32)row[off + 0];
+        u32 g = (u32)row[off + 1];
+        u32 r = (u32)row[off + 2];
+        dst_row[x] = (r << 16) | (g << 8) | b;
+    }
+}
+
+void bmp_init_empty(bmp_image_t *img)
+{
+    if (!img)
+    {
+        return;
+    }
+    img->pixels = null;
+    img->w = 0;
+    img->h = 0;
+    img->src_bpp = 0;
+    img->_pad = 0;
+}
+
+void bmp_free(bmp_image_t *img)
+{
+    if (!img)
+    {
+        return;
+    }
+    if (img->pixels)
+    {
+        c::free((u8 *)img->pixels);
+        img->pixels = null;
+    }
+    img->w = 0;
+    img->h = 0;
+    img->src_bpp = 0;
+}
+
+bool bmp_alloc(bmp_image_t *img, u32 w, u32 h)
+{
+    if (!img || w == 0 || h == 0 || w > BMP_ABS_MAX_DIM || h > BMP_ABS_MAX_DIM)
+    {
+        return false;
+    }
+
+    bmp_free(img);
+
+    u64 bytes = (u64)w * (u64)h * 4;
+    u32 *buf = (u32 *)c::malloc(bytes);
+    if (!buf)
+    {
+        return false;
+    }
+
+    c::memset((u8 *)buf, 0, bytes);
+    img->pixels = buf;
+    img->w = w;
+    img->h = h;
+    img->src_bpp = 24;
+    return true;
+}
+
+i32 bmp_decode(u8 *file_bytes, u32 file_size, u32 max_w, u32 max_h, bmp_image_t *out)
+{
+    if (!out)
+    {
+        return BMP_ERR_IO;
+    }
+
+    bmp_init_empty(out);
+
+    bmp_header_t hdr;
+    i32 err = bmp_parse_header(file_bytes, file_size, max_w, max_h, &hdr);
+    if (err != BMP_OK)
+    {
+        return err;
+    }
+
+    if (!bmp_alloc(out, hdr.w, hdr.h))
+    {
+        return BMP_ERR_OOM;
+    }
+
+    out->src_bpp = hdr.bpp;
+    for (u32 y = 0; y < hdr.h; y++)
+    {
+        bmp_decode_row(file_bytes, &hdr, y, out->pixels + ((u64)y * (u64)hdr.w));
+    }
+
+    return BMP_OK;
+}
+
+// Load BMP directly from FPFS (uses /lib/log.mosl fpfs_dirent_t; zero /tools/ dependency)
+i32 bmp_load_fpfs(u8 *path, u32 max_w, u32 max_h, bmp_image_t *out)
+{
+    if (!path || path[0] == 0 || !out)
+    {
+        return BMP_ERR_IO;
+    }
+
+    fpfs_dirent_t ent;
+    if (c::fpfs_resolve_path(path, 0, 0, (u8 *)&ent) < 0)
+    {
+        return BMP_ERR_IO;
+    }
+
+    if (ent.flags & FPFS_FLAG_DIR)
+    {
+        return BMP_ERR_IO;
+    }
+
+    if (ent.size < BMP_HDR_SIZE)
+    {
+        return BMP_ERR_TOO_SMALL;
+    }
+
+    u8 *raw = c::malloc((u64)ent.size);
+    if (!raw)
+    {
+        return BMP_ERR_OOM;
+    }
+
+    if (c::fpfs_read((u8 *)&ent, raw, ent.size) < 0)
+    {
+        c::free(raw);
+        return BMP_ERR_IO;
+    }
+
+    i32 err = bmp_decode(raw, ent.size, max_w, max_h, out);
+    c::free(raw);
+    return err;
+}
+
+// Encode top-down 0x00RRGGBB pixels into canonical uncompressed 24-bit bottom-up BMP bytes
+u8 *bmp_encode_24(bmp_image_t *img, u32 *size_out)
+{
+    if (!img || !img->pixels || img->w == 0 || img->h == 0)
+    {
+        return null;
+    }
+
+    u64 row_stride = ((u64)img->w * 3 + 3) & ~3;
+    u64 img_bytes = row_stride * (u64)img->h;
+    u64 total_size = BMP_HDR_SIZE + img_bytes;
+
+    u8 *buf = c::malloc(total_size);
+    if (!buf)
+    {
+        return null;
+    }
+
+    c::memset(buf, 0, BMP_HDR_SIZE);
+
+    buf[BMP_OFFS_SIG_0] = 'B';
+    buf[BMP_OFFS_SIG_1] = 'M';
+    bmp_write_u32_le(buf, BMP_OFFS_FILE_SIZE, (u32)total_size);
+    bmp_write_u32_le(buf, BMP_OFFS_PIX_DATA, BMP_HDR_SIZE);
+
+    bmp_write_u32_le(buf, BMP_OFFS_DIB_SIZE, 40);
+    bmp_write_u32_le(buf, BMP_OFFS_WIDTH, img->w);
+    bmp_write_u32_le(buf, BMP_OFFS_HEIGHT, img->h);
+    bmp_write_u16_le(buf, BMP_OFFS_PLANES, 1);
+    bmp_write_u16_le(buf, BMP_OFFS_BPP, 24);
+    bmp_write_u32_le(buf, BMP_OFFS_COMPRESSION, 0);
+    bmp_write_u32_le(buf, BMP_OFFS_IMG_SIZE, (u32)img_bytes);
+
+    u8 *dst_base = buf + BMP_HDR_SIZE;
+
+    for (u32 y = 0; y < img->h; y++)
+    {
+        u32 dst_y = img->h - 1 - y;
+        u8 *dst_row = dst_base + ((u64)dst_y * row_stride);
+        u32 *src_row = img->pixels + ((u64)y * (u64)img->w);
+
+        for (u64 pad = (u64)img->w * 3; pad < row_stride; pad++)
+        {
+            dst_row[pad] = 0;
+        }
+
+        for (u32 x = 0; x < img->w; x++)
+        {
+            u32 c = src_row[x];
+            u64 off = (u64)x * 3;
+            dst_row[off + 0] = (u8)(c & 0xFF);
+            dst_row[off + 1] = (u8)((c >> 8) & 0xFF);
+            dst_row[off + 2] = (u8)((c >> 16) & 0xFF);
+        }
+    }
+
+    if (size_out)
+    {
+        *size_out = (u32)total_size;
+    }
+
+    return buf;
+}
+
+bool bmp_has_extension(u8 *path)
+{
+    if (!path)
+    {
+        return false;
+    }
+
+    u64 n = c::strlen(path);
+    if (n < 5)
+    {
+        return false;
+    }
+
+    u8 c0 = path[n - 4];
+    u8 c1 = path[n - 3];
+    u8 c2 = path[n - 2];
+    u8 c3 = path[n - 1];
+
+    if (c0 != '.')
+    {
+        return false;
+    }
+    if (c1 != 'b' && c1 != 'B')
+    {
+        return false;
+    }
+    if (c2 != 'm' && c2 != 'M')
+    {
+        return false;
+    }
+    if (c3 != 'p' && c3 != 'P')
+    {
+        return false;
+    }
+    return true;
+}
+
+// Aspect-preserving nearest-neighbor blit of bmp_image_t into a canvas box (0x00RRGGBB)
+void bmp_blit_fit(canvas_t *cv, i32 x, i32 y, i32 w, i32 h, bmp_image_t *img)
+{
+    if (!cv || !cv->buf || x < 0 || y < 0 || w <= 2 || h <= 2)
+    {
+        return;
+    }
+
+    c::canvas_fill_rect((u8 *)cv, (u32)x, (u32)y, (u32)w, (u32)h, 0x00111111);
+    c::canvas_rect((u8 *)cv, (u32)x, (u32)y, (u32)w, (u32)h, 0x00666666);
+
+    if (!img || !img->pixels || img->w == 0 || img->h == 0)
+    {
+        return;
+    }
+
+    i32 avail_w = w - 2;
+    i32 avail_h = h - 2;
+    i32 dst_w = avail_w;
+    i32 dst_h = avail_h;
+
+    if ((i64)avail_w * (i64)img->h > (i64)avail_h * (i64)img->w)
+    {
+        dst_h = avail_h;
+        dst_w = (i32)(((i64)avail_h * (i64)img->w) / (i64)img->h);
+    }
+    else
+    {
+        dst_w = avail_w;
+        dst_h = (i32)(((i64)avail_w * (i64)img->h) / (i64)img->w);
+    }
+
+    if (dst_w < 1)
+    {
+        dst_w = 1;
+    }
+    if (dst_h < 1)
+    {
+        dst_h = 1;
+    }
+
+    i32 ox = x + 1 + (avail_w - dst_w) / 2;
+    i32 oy = y + 1 + (avail_h - dst_h) / 2;
+    i32 cw = (i32)cv->w;
+    i32 ch = (i32)cv->h;
+    u32 stride = (u32)cv->stride;
+
+    for (i32 dy = 0; dy < dst_h; dy++)
+    {
+        i32 py = oy + dy;
+        if (py < 0 || py >= ch)
+        {
+            continue;
+        }
+
+        u32 sy = (u32)(((u64)dy * (u64)img->h) / (u64)dst_h);
+        if (sy >= img->h)
+        {
+            sy = img->h - 1;
+        }
+
+        u32 *src_row = img->pixels + ((u64)sy * (u64)img->w);
+        u32 *dst_row = cv->buf + ((u64)py * (u64)stride);
+
+        for (i32 dx = 0; dx < dst_w; dx++)
+        {
+            i32 px = ox + dx;
+            if (px < 0 || px >= cw)
+            {
+                continue;
+            }
+
+            u32 sx = (u32)(((u64)dx * (u64)img->w) / (u64)dst_w);
+            if (sx >= img->w)
+            {
+                sx = img->w - 1;
+            }
+            dst_row[px] = src_row[sx] & 0x00FFFFFF;
+        }
+    }
+
+    // Re-stroke border so dirty region propagates to parent canvas cleanly
+    c::canvas_rect((u8 *)cv, (u32)x, (u32)y, (u32)w, (u32)h, 0x00666666);
+}
+
+} // namespace gfx
+
+#endif

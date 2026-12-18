@@ -8,10 +8,10 @@ Use a fresh test image for this walkthrough. Resource saves create new files and
 
 ### Writing on the screen
 
-- Enter submits a command at the active prompt. F2 starts a note, including any text already at the prompt. Enter adds a line in a note. F2 keeps it without compiling it. Esc cancels an edit. Notes participate in Ctrl+Up and Ctrl+Down history.
-- Navigate with the arrows. Type, Backspace or Delete directly on ordinary output. Enter moves down. Type an opening brace before the first line and a closing brace after the last. Enter just after the closing brace or Ctrl+Enter anywhere inside runs the visible block and restores the draft. Printed braces stay inert. F2 explicitly copies the row into a multiline note. Enter on a live Fool compiler diagnostic reopens the associated submission for correction. Esc returns to the draft. A restored diagnostic from a saved file has no live history target.
-- Wrap a note in braces and press Enter after typing the closing brace. For part of a note, hold Shift and use arrows or Home/End to highlight the intended code, then Ctrl+Enter to run the selection. This submits only the selection. Ctrl+Up twice recalls the full draft as an inert note. Delete, Backspace and typing replace selected text across lines.
-- Shift+Enter inserts a line even after a closing brace. Ctrl+Enter submits a complete code block from within it. Return on a previously executed closing line reruns that submission. Incomplete braces defer execution.
+- Enter submits a command at the active prompt. On a fresh `{ ... }` block at the prompt, Enter after the final closing brace or Ctrl+Enter anywhere inside executes it. Shift+Enter inserts a line even after a closing brace. Incomplete braces defer execution.
+- Navigate anywhere on screen with the arrows. Typing, Backspace and Delete always edit screen text in place — both past commands/blocks and output — without cloning onto the prompt. Plain Enter while roaming moves down; **Ctrl+Enter** executes the edited command, enclosing `{ ... }` block, or edited line right off the screen while preserving the prompt draft. Printed output that has not been edited stays inert.
+- Enter on a live Fool compiler diagnostic jumps the cursor up in place to the failing line for correction (falling back to bottom recall only if evicted from scrollback). Esc returns to the prompt draft. A restored diagnostic from a saved file has no live history target.
+- Ctrl+Up and Ctrl+Down strictly recall history at the bottom prompt (crossing multiline blocks back onto single-line commands returns to the normal prompt with Tab completion). F2 explicitly opens/reopens note mode when needed without interfering with normal roaming.
 
 ### Passing a resource between programs
 
@@ -59,7 +59,7 @@ To boot the delivered image with serial logging, run `pwsh -NoProfile -File .\sc
    };
    ```
 
-   Move Up to the marked closing line and press Enter. Expect ONE again, without a syntax error. Move to the string in the marked source, change ONE to TWO and press Ctrl+Enter. The whole block should run. Repeat after scrolling the source offscreen using Up to reach it. Wheel back through output and type a new command at the prompt. Its first character should survive. Leave a draft at the prompt, scroll up one notch and navigate down to a marked bottom row. Enter should run the marked source. On an unmarked bottom row Enter should reveal the draft without running it.
+   Move Up to the marked closing line and press Ctrl+Enter. Expect ONE again, without a syntax error. Move to the string in the marked source, change ONE to TWO in place and press Ctrl+Enter. The whole block should run without duplicating on the prompt. Repeat after scrolling the source offscreen using Up to reach it. Wheel back through output and type a new command at the prompt. Its first character should survive. Leave a draft at the prompt, scroll up one notch and navigate down to a marked bottom row. Ctrl+Enter should run the marked source; plain Enter reveals the draft without running it.
 2. **History and drafts.** Type part of a command. Ctrl+Up browses older submissions and Ctrl+Down past the newest restores the draft. Repeat inside an unfinished block. Esc from recalled history returns to the draft. Shift+Enter inserts a newline even on a complete statement. Ctrl+Enter submits from inside the block.
 3. **Compiler warning.** Enter `u8 *p = "T";`, then `"%c", p;` and `printf("%c", p);`. Both should warn about a character argument. Try an unknown conversion before it with `"%q %c", p;` and expect the same warning. `"%c", *p;` should print T without that warning.
 4. **Save and close.** Start `paradise();`. Save two distinct scripts in different tabs using Ctrl+T and Ctrl+S. Switch back with Ctrl+PageUp, edit and save again. Reopen both or run each with `load("/one.mosl");` and `load("/two.mosl");`. Verify separate contents. Dirty both tabs and cancel each of X, Ctrl+W and Esc. Use Tab to focus No and press Enter in both a discard dialog and an overwrite dialog. Verify both edits and the existing file remain. An unchanged save should skip writing. Check `logs/serial.log` for `PARADISE:SAVE: unchanged` or `fpfs_write rc=0 read_only=1` after a real save from read-only mode.
@@ -86,11 +86,11 @@ python -B scripts/regress/usb_removal.py build/disk-t470.img
 
 | Check | Expected result at this revision |
 | --- | --- |
-| Host storage, image round trip and guest tests | Both host checks pass and the guest reports 2,214 of 2,214 |
+| Host storage, image round trip and guest tests | Both host checks pass and the guest reports 2,237 of 2,237 |
 | Desktop | 67 checks, zero failures including scrollback, abort, debugger, hot patch, living documents and audio during drag |
 | Integrity | 24 PASS lines covering the workflows above |
 | Documents | 53 passes including two startup checks repeated on the writable USB copy. Covers keyboard editing, asset editing, child lifetime, disk and reboot |
-| Fool recovery | 21 PASS lines including intentional compile errors followed by successful recovery |
+| Fool recovery | 30 PASS lines including intentional compile errors, C64 in-place roaming edits, Duff's device diagnostic jump-in-place and multiline-to-1-line history |
 | Window saves | 9 PASS lines ending in the image viewer stacking check |
 | USB removal | 8 PASS lines ending in ordered disk readback |
 

@@ -42,6 +42,13 @@ void con_clear_row_from(uint32_t col);
 void con_bind_source(uint32_t row, uint64_t source);
 uint64_t con_source_at(uint32_t row);
 bool con_typed_at(uint32_t row, uint32_t col);
+bool con_row_edited_at(uint32_t row);
+int  con_abs_row_count(void);
+int  con_vis_to_abs(uint32_t vis_row);
+uint32_t con_read_abs_row(int abs_row, char *out, uint32_t max_len,
+                          uint64_t *out_src, bool *out_edited);
+void con_rebind_abs_source(int start_abs, int end_abs, uint32_t new_id);
+bool con_jump_to_source(uint32_t id, uint32_t line, uint32_t col);
 uint32_t con_read_row(uint32_t row, char *out, uint32_t max_len);
 void     con_draw_row_at(uint32_t row, uint32_t col, const char *buf, uint32_t len);
 void     con_clear_row(uint32_t row);

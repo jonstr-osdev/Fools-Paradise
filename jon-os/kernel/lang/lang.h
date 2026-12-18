@@ -603,6 +603,7 @@ struct compiler_ctx {
     code_misc_t    *goto_labels;
     ic_node_t      *lb_break;
     ic_node_t      *lb_continue;
+    void           *active_switch;
     u32             flags;
     u32             lock_cnt;
     bool            want_lvalue;

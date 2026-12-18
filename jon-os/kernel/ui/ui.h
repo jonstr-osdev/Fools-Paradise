@@ -32,7 +32,11 @@ typedef enum {
     UI_LISTBOX,
     UI_TEXTAREA,
     UI_CHECKBOX,
+    UI_SLIDER,
 } ui_widget_type_t;
+
+#define UI_SLIDER_HORIZONTAL 0
+#define UI_SLIDER_VERTICAL   1
 
 typedef struct ui_widget ui_widget_t;
 
@@ -105,6 +109,22 @@ struct ui_widget {
             ui_callback_fn on_toggle;
             void          *ctx;
         } checkbox;
+
+        struct {
+            int32_t        min;
+            int32_t        max;
+            int32_t        value;
+            int32_t        step;
+            uint8_t        orientation;
+            uint8_t        dragging;
+            char           label[48];
+            char           suffix[16];
+            uint32_t       fg;
+            uint32_t       bg;
+            uint32_t       fill_col;
+            ui_callback_fn on_change;
+            void          *ctx;
+        } slider;
     };
 };
 
@@ -149,10 +169,24 @@ void ui_textarea_init(ui_widget_t *w, int16_t x, int16_t y,
                       uint16_t tw, uint16_t th);
 void ui_textarea_set_text(ui_widget_t *w, const char *text);
 
+/* ---- label / button mutators ---- */
+void ui_label_set_text(ui_widget_t *w, const char *text);
+void ui_button_set_text(ui_widget_t *w, const char *text);
+
 /* ---- checkbox ---- */
 void    ui_checkbox_init(ui_widget_t *w, int16_t x, int16_t y,
                         const char *text, ui_callback_fn on_toggle, void *ctx);
 uint8_t ui_checkbox_is_checked(ui_widget_t *w);
+void    ui_checkbox_set_checked(ui_widget_t *w, uint8_t checked);
+
+/* ---- slider (horizontal or vertical) ---- */
+void    ui_slider_init(ui_widget_t *w, int16_t x, int16_t y,
+                       uint16_t sw, uint16_t sh, uint8_t orientation);
+void    ui_slider_set_range(ui_widget_t *w, int32_t min, int32_t max, int32_t step);
+void    ui_slider_set_value(ui_widget_t *w, int32_t value);
+int32_t ui_slider_get_value(ui_widget_t *w);
+void    ui_slider_set_label(ui_widget_t *w, const char *label, const char *suffix);
+void    ui_slider_set_callback(ui_widget_t *w, ui_callback_fn on_change, void *ctx);
 
 /* ---- alloc helpers (MOSL cannot sizeof C types) ---- */
 ui_widget_t *ui_widget_alloc(void);

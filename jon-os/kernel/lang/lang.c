@@ -663,6 +663,7 @@ static void _pmt_drain_error(compiler_ctx_t *cc)
     cc->pmt_cancelled = false;
     cc->brace_depth = 0;
     cc->in_do_body = 0;
+    cc->active_switch = (0);
     cc->cur_arr_dim.cnt = 0;
     cc->doc_buf_len = 0;
     cc->current_namespace[0] = '\0';

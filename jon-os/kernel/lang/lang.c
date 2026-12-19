@@ -220,7 +220,7 @@ void compiler_ctx_del(compiler_ctx_t *cc)
 /* _is_func_def -- peek ahead to detect TYPE IDENT '('                  */
 /* ==================================================================== */
 
-static bool _is_func_def(compiler_ctx_t *cc)
+bool prs_is_func_def(compiler_ctx_t *cc)
 {
     /* Current token must be a type keyword or a known type ident */
     tok_kind_t t = cc->token;
@@ -345,7 +345,7 @@ void *lex_stmt_to_bin(compiler_ctx_t *cc, i64 *out_size)
 
     if (cc->flags & CCF_HOTPATCH)
     {
-        if (_is_func_def(cc))
+        if (prs_is_func_def(cc))
         {
             prs_fun(cc);
             if (out_size)
@@ -377,7 +377,7 @@ void *lex_stmt_to_bin(compiler_ctx_t *cc, i64 *out_size)
     {
         lex(cc);  /* consume 'extern' */
         cc->extern_prefix = true;
-        if (_is_func_def(cc))
+        if (prs_is_func_def(cc))
         {
             prs_fun(cc);
             cc->extern_prefix = false;
@@ -397,7 +397,7 @@ void *lex_stmt_to_bin(compiler_ctx_t *cc, i64 *out_size)
     }
 
     /* Detect function definition: TYPE [*...] IDENT '(' */
-    if (_is_func_def(cc))
+    if (prs_is_func_def(cc))
     {
         prs_fun(cc);
         if (out_size)

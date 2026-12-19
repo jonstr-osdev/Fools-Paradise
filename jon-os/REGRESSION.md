@@ -10,7 +10,7 @@ Use a fresh test image for this walkthrough. Resource saves create new files and
 
 - Enter submits a command at the active prompt. On a fresh `{ ... }` block at the prompt, Enter after the final closing brace or Ctrl+Enter anywhere inside executes it. Shift+Enter inserts a line even after a closing brace. Incomplete braces defer execution.
 - Navigate anywhere on screen with the arrows. Typing, Backspace and Delete always edit screen text in place — both past commands/blocks and output — without cloning onto the prompt. Plain Enter while roaming moves down; **Ctrl+Enter** executes the edited command, enclosing `{ ... }` block, or edited line right off the screen while preserving the prompt draft. Printed output that has not been edited stays inert.
-- To define a function while roaming, type an outer pair of braces around a single definition, such as `{ u8 function(u8 param) { return (u8) 10; } }`. The definition can span several lines. Press Ctrl+Enter inside the wrapper, then run `"%d\n", function(3);` at the prompt and expect 10. Use a simple typed signature and put comments inside the function body. Ordinary blocks retain local scope.
+- Top-level `{ ... }` blocks support function definitions (including comments, `const`/qualified return types, multiple functions, namespaces, and calls in the same block) whether entered at the `->:` prompt, via `Shift+Enter`, or via roaming `Ctrl+Enter`. Ordinary variable declarations inside `{ ... }` stay locally scoped to the block.
 - Enter on a live Fool compiler diagnostic jumps the cursor up in place to the failing line for correction (falling back to bottom recall only if evicted from scrollback). Esc returns to the prompt draft. A restored diagnostic from a saved file has no live history target.
 - Ctrl+Up and Ctrl+Down strictly recall history at the bottom prompt (crossing multiline blocks back onto single-line commands returns to the normal prompt with Tab completion). F2 explicitly opens/reopens note mode when needed without interfering with normal roaming.
 
@@ -89,10 +89,10 @@ python -B scripts/regress/bible.py build/disk-t470.img
 
 | Check | Expected result at this revision |
 | --- | --- |
-| Host storage, heap growth, image round trip and guest tests | All three host checks pass and the guest reports 2,237 of 2,237 |
+| Host storage, heap growth, image round trip and guest tests | All three host checks pass and the guest reports 2,246 of 2,246 |
 | Desktop | 67 checks, zero failures including scrollback, abort, debugger, hot patch, living documents and audio during drag |
 | Integrity | 24 PASS lines covering the workflows above |
-| Documents | 56 passes including two startup checks repeated on the writable USB copy. Covers keyboard editing, free-text functions and scope, asset editing, child lifetime, disk and reboot |
+| Documents | 58 passes including two startup checks repeated on the writable USB copy. Covers keyboard editing, free-text functions and scope, asset editing, child lifetime, disk and reboot |
 | Fool recovery | 30 PASS lines including intentional compile errors, C64 in-place roaming edits, Duff's device diagnostic jump-in-place and multiline-to-1-line history |
 | Window saves | 9 PASS lines ending in the image viewer stacking check |
 | USB removal | 8 PASS lines ending in ordered disk readback |

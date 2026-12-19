@@ -2480,6 +2480,71 @@ static void _prs_stmt_impl(compiler_ctx_t *cc, u32 cmp_flags)
         }
         return;
 
+    case TOK_KW_EXTERN:
+        if (!cc->cur_fun)
+        {
+            lex(cc);
+            cc->extern_prefix = true;
+            if (prs_is_func_def(cc))
+            {
+                prs_fun(cc);
+                cc->extern_prefix = false;
+                return;
+            }
+            cc->extern_prefix = false;
+            lang_error(cc, "expected function declaration after 'extern'");
+            return;
+        }
+        break;
+
+    case TOK_KW_NAMESPACE:
+        if (!cc->cur_fun)
+        {
+            member_lst_t *outer_locals = cc->local_vars;
+            member_lst_t *outer_dbg = cc->dbg_locals;
+            i64 outer_fmin = cc->frame_min_offset;
+            u32 outer_errs = cc->error_cnt;
+            u32 total_before = cc->total_error_cnt;
+            ic_push(cc);
+            ic_init(cc);
+            cc->local_vars = (0);
+            cc->dbg_locals = (0);
+            cc->frame_min_offset = 0;
+            cc->error_cnt = 0;
+            prs_namespace(cc);
+            ic_pop(cc);
+            cc->local_vars = outer_locals;
+            cc->dbg_locals = outer_dbg;
+            cc->frame_min_offset = outer_fmin;
+            u32 loop_errs = cc->total_error_cnt - total_before;
+            cc->error_cnt = outer_errs + (loop_errs > cc->error_cnt ? loop_errs : cc->error_cnt);
+            return;
+        }
+        break;
+
+    case TOK_KW_USING:
+        if (!cc->cur_fun)
+        {
+            lex(cc);
+            if (cc->token != TOK_IDENT)
+            {
+                lang_error(cc, "expected namespace name after 'using'");
+            }
+            else
+            {
+                strncpy(cc->using_namespace, cc->cur_str_buf,
+                        sizeof(cc->using_namespace) - 1);
+                cc->using_namespace[sizeof(cc->using_namespace) - 1] = '\0';
+                lex_after_stmt(cc);
+                if (cc->token == TOK_SEMICOLON)
+                {
+                    lex_after_stmt(cc);
+                }
+            }
+            return;
+        }
+        break;
+
     case TOK_KW_CONST:
         lex(cc);  /* consume 'const', fall through to type handling */
         break;
@@ -2498,6 +2563,14 @@ static void _prs_stmt_impl(compiler_ctx_t *cc, u32 cmp_flags)
             return;
         }
         lang_error(cc, "expected type after 'static'");
+        return;
+    }
+
+    /* Top-level { ... } block: allow function definitions directly while
+     * keeping ordinary variable declarations locally scoped to the block. */
+    if (!cc->cur_fun && prs_is_func_def(cc))
+    {
+        prs_fun(cc);
         return;
     }
 

@@ -146,6 +146,24 @@ def functions(c):
     c.wait("RECOVERED_FN")
     c.check(m.dbgtext().count("error:")==1, "ordinary wrapper keeps locals private and recovers after error")
 
+    # Prompt Shift+Enter -> { ... } function definition (exact Fool free-text path).
+    c.key("shift-ret")
+    m.type_text("{\n\nu8 new_isspace(u8 c)\n{\n    return (u8) std::isspace(c);\n}\n\n}\n")
+    c.line('if(new_isspace(\' \')==1 && new_isspace(\'a\')==0)c::dbg_log("ISSPACE_OK");')
+    c.wait("ISSPACE_OK")
+    c.check(m.dbgtext().count("error:")==1, "Shift+Enter prompt wrapper defines callable function")
+
+    # Prompt { ... } with comment + multiple functions + in-place roaming edit & Ctrl+Enter redef.
+    m.type_text("{\n// multi-fn block\ni64 _pfn_a(){return 4;}\ni64 _pfn_b(){return _pfn_a()+1;}\n}\n")
+    c.line('if(_pfn_b()==5)c::dbg_log("MULTI_OK");')
+    c.wait("MULTI_OK")
+    c.key("up", "up", "up", "up", "end", "left", "left", "backspace")
+    m.type_text("9")
+    c.key("ctrl-ret")
+    c.line('if(_pfn_b()==10)c::dbg_log("REDEF_OK");')
+    c.wait("REDEF_OK")
+    c.check(m.dbgtext().count("error:")==1, "prompt multi-function block and in-place roaming redef work")
+
 
 def editing(c):
     m = c.m

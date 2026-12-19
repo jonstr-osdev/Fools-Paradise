@@ -700,6 +700,7 @@ compiler_ctx_t  *compiler_ctx_new(char *source, u32 flags, char *filename);
 compiler_ctx_t  *compiler_ctx_new_for_task(void *target_task, char *source, u32 flags, char *filename);
 void             compiler_ctx_del(compiler_ctx_t *cc);
 void             exec_cmd_line(compiler_ctx_t *cc);
+bool             prs_is_func_def(compiler_ctx_t *cc);
 void            *lex_stmt_to_bin(compiler_ctx_t *cc, i64 *out_size);
 void            *lex_expression_to_bin(compiler_ctx_t *cc, i64 *out_size);
 void             lang_forget(const char *name);

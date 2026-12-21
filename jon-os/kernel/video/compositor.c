@@ -317,9 +317,9 @@ static void _composite_rect(uint16_t dx, uint16_t dy, uint16_t dw, uint16_t dh)
                        (uint32_t)base->x + base->w >= (uint32_t)dx + dw &&
                        (uint32_t)base->y + base->h >= (uint32_t)dy + dh);
 
-    /* direct-blit fast path: if an unbordered base fully covers dirty rect and no
-       visible canvas above base intersects it, blit straight to VRAM + mirror backbuf */
-    if (skip_clear && !wm_get_client_border(base, (0), (0)))
+    /* direct-blit fast path: if base fully covers dirty rect and no visible
+       canvas above base intersects it, skip the multi-layer painter loop */
+    if (skip_clear)
     {
         bool direct_blit = true;
         for (canvas_t *c = base->next_comp; c; c = c->next_comp)
@@ -340,7 +340,27 @@ static void _composite_rect(uint16_t dx, uint16_t dy, uint16_t dw, uint16_t dh)
             uint16_t src_x = dx - base->x;
             uint16_t src_y = dy - base->y;
             const uint8_t *src = (const uint8_t *)&base->buf[(size_t)src_y * base->stride + src_x];
-            _vram_blit_rect(dx, dy, dw, dh, src, (uint32_t)base->stride * sizeof(uint32_t), true);
+            uint32_t base_border = 0;
+            bool base_border_top = false;
+
+            if (!wm_get_client_border(base, &base_border, &base_border_top))
+            {
+                _vram_blit_rect(dx, dy, dw, dh, src, (uint32_t)base->stride * sizeof(uint32_t), true);
+            }
+            else
+            {
+                uint32_t row_bytes = (uint32_t)dw * sizeof(uint32_t);
+                for (uint16_t row = 0; row < dh; row++)
+                {
+                    uint32_t *srow = &base->buf[(size_t)(src_y + row) * base->stride + src_x];
+                    uint8_t  *dst_bb = _backbuf + (size_t)(dy + row) * _hw_pitch + (size_t)dx * sizeof(uint32_t);
+                    memcpy(dst_bb, srow, row_bytes);
+                }
+                _stamp_client_border(base, base_border, base_border_top,
+                                     dx, dy, (uint16_t)(dx + dw), (uint16_t)(dy + dh));
+                const uint8_t *bb = _backbuf + (size_t)dy * _hw_pitch + (size_t)dx * sizeof(uint32_t);
+                _vram_blit_rect(dx, dy, dw, dh, bb, _hw_pitch, false);
+            }
             return;
         }
     }

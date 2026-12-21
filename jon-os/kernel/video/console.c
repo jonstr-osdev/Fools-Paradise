@@ -205,7 +205,7 @@ static inline void mark_dirty_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t 
 
 static inline void flush_dirty(void)
 {
-    if (!_con_canvas)
+    if (!_con_canvas || !_con_canvas->has_dirty)
     {
         return;
     }

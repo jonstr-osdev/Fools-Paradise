@@ -296,11 +296,14 @@ static void hid_process_keyboard_report(const u8 *data)
                 keyboard_handle_scancode(sc, (u8)(usage == 0x54), true);
                 last_new_usage = usage;
 
-                /* start repeat tracking for this key */
-                hid_keyboard.repeat_usage     = usage;
-                hid_keyboard.repeat_sc        = sc;
-                hid_keyboard.repeat_phase     = 0;
-                hid_keyboard.repeat_next_tick = now + repeat_delay_ticks;
+                /* start repeat tracking for non-toggle keys (exclude CapsLock 0x39) */
+                if (usage != 0x39)
+                {
+                    hid_keyboard.repeat_usage     = usage;
+                    hid_keyboard.repeat_sc        = sc;
+                    hid_keyboard.repeat_phase     = 0;
+                    hid_keyboard.repeat_next_tick = now + repeat_delay_ticks;
+                }
             }
         }
     }

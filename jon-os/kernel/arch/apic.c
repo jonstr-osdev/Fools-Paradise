@@ -110,7 +110,7 @@ void apic_enable_ap(void)
     }
 }
 
-void apic_send_icr(uint32_t apic_id, uint32_t icr_lo)
+void apic_send_icr(uint32_t apic_id, uint32_t icr_lo, bool wait_delivery)
 {
     if (!apic_base)
     {
@@ -120,7 +120,10 @@ void apic_send_icr(uint32_t apic_id, uint32_t icr_lo)
     apic_wait_icr_idle();
     apic_write(APIC_ICR_HI, apic_id << 24);
     apic_write(APIC_ICR_LO, icr_lo);
-    apic_wait_icr_idle();
+    if (wait_delivery)
+    {
+        apic_wait_icr_idle();
+    }
 }
 
 void apic_eoi(void)

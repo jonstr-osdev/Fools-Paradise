@@ -444,11 +444,11 @@ static void _start_ap(uint8_t apic_id, cpu_t *cpu)
     memcpy((void *)&data->idtr, &idtr, sizeof(idtr));
 
     /* INIT IPI */
-    apic_send_icr(apic_id, ICR_INIT | ICR_LEVEL_ASSERT | ICR_TRIGGER_LEVEL);
+    apic_send_icr(apic_id, ICR_INIT | ICR_LEVEL_ASSERT | ICR_TRIGGER_LEVEL, true);
     pit_sleep_ms(10);
 
     /* deassert INIT */
-    apic_send_icr(apic_id, ICR_INIT | ICR_LEVEL_DEASSERT | ICR_TRIGGER_LEVEL);
+    apic_send_icr(apic_id, ICR_INIT | ICR_LEVEL_DEASSERT | ICR_TRIGGER_LEVEL, true);
     pit_sleep_ms(10);
 
     /* send SIPI x2 (startup IPI) -- vector = trampoline page (0x8000 / 4096 = 8) */
@@ -456,7 +456,7 @@ static void _start_ap(uint8_t apic_id, cpu_t *cpu)
 
     for (int attempt = 0; attempt < 2; attempt++)
     {
-        apic_send_icr(apic_id, ICR_STARTUP | sipi_vector);
+        apic_send_icr(apic_id, ICR_STARTUP | sipi_vector, true);
         pit_sleep_ms(1);
     }
 }
@@ -595,7 +595,7 @@ void smp_set_bsp_jit_poll(uint32_t val)
 
 void smp_send_ipi(uint8_t target_apic_id, uint8_t vector)
 {
-    apic_send_icr((uint32_t)target_apic_id, (uint32_t)vector);
+    apic_send_icr((uint32_t)target_apic_id, (uint32_t)vector, false);
 }
 
 void smp_reschedule(uint8_t cpu_index)

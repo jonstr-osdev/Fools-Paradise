@@ -1460,7 +1460,9 @@ static int scan_by_tag(uint32_t dir_lba, uint32_t dir_secs, uint8_t tid, fpfs_di
         fpfs_dirent_t *ents = (fpfs_dirent_t *)sec_buf;
         for (int i = 0; i < FPFS_DIRENTS_PER_SEC && found < max; i++)
         {
-            if (!dirent_is_live(&ents[i]))
+            if (!dirent_is_live(&ents[i]) ||
+                strcmp(ents[i].name, ".") == 0 ||
+                strcmp(ents[i].name, "..") == 0)
             {
                 continue;
             }

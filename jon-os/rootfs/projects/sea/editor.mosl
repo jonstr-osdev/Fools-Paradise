@@ -1,0 +1,1967 @@
+/*************************************************************************************//*
+/
+/  /projects/sea/editor.mosl -- Real-Time Sea 3D Scene Editor in 100% Pure MOSL
+/   - Launch from Fool:  load("/projects/sea/editor.mosl");
+/   - 3 live modes:
+/       [EDIT]  Dockable Outliner + 3D Viewport + Live Inspector, LMB pick/gizmo,
+/               RMB orbit/look, MMB pan, WASD/QE move, Wheel dolly, F frame selected
+/       [FLY]   Captured mouse-look 3D fly-cam (F6 or Tab to toggle)
+/       [PLAY]  Lossless scene snapshot -> live playable mode -> restore on F5/Esc
+/   - Full CRUD + Undo/Redo (Ctrl+Z / Ctrl+Y), Duplicate (Ctrl+D), Delete (Del)
+/   - Camera-aware 3D Gizmos: [W] Move  [E] Rotate  [R] Scale  [Ctrl] Snap
+/   - Atomic FPFS Scene Save (Ctrl+S) and Reload (Ctrl+R) with accurate '*' dirty flag
+/
+*//*************************************************************************************/
+
+#include "/lib/sea/sea.mosl"
+
+#define SEA_ED_MODE_EDIT  0
+#define SEA_ED_MODE_FLY   1
+#define SEA_ED_MODE_PLAY  2
+
+/* Active inline text field IDs (zero pointer-cast UB!) */
+#define ED_FIELD_NONE       0
+#define ED_FIELD_NAME       1
+#define ED_FIELD_POS_X      2
+#define ED_FIELD_POS_Y      3
+#define ED_FIELD_POS_Z      4
+#define ED_FIELD_ROT_X      5
+#define ED_FIELD_ROT_Y      6
+#define ED_FIELD_ROT_Z      7
+#define ED_FIELD_SCL_X      8
+#define ED_FIELD_SCL_Y      9
+#define ED_FIELD_SCL_Z      10
+#define ED_FIELD_MAT_SPEC   11
+#define ED_FIELD_MAT_SHINE  12
+#define ED_FIELD_MAT_EMIT   13
+#define ED_FIELD_LIGHT_INT  14
+#define ED_FIELD_LIGHT_RAD  15
+#define ED_FIELD_ENV_SUN    16
+#define ED_FIELD_ENV_AMB    17
+#define ED_FIELD_ENV_FOGS   18
+#define ED_FIELD_ENV_FOGE   19
+
+/* Editor color palette (dark studio theme) */
+#define ED_COL_BG           0xFF141822
+#define ED_COL_PANEL        0xFF1A202C
+#define ED_COL_HEADER       0xFF232B3A
+#define ED_COL_BORDER       0xFF333F54
+#define ED_COL_BTN          0xFF2A3446
+#define ED_COL_BTN_HOVER    0xFF3A4962
+#define ED_COL_BTN_ACT      0xFF2D6CC0
+#define ED_COL_BTN_PLAY     0xFF28884A
+#define ED_COL_BTN_DANGER   0xFF993338
+#define ED_COL_INPUT        0xFF10141C
+#define ED_COL_INPUT_ACT    0xFF1E2D45
+#define ED_COL_SEL_ROW      0xFF294B7A
+#define ED_COL_TEXT         0xFFE6ECF5
+#define ED_COL_TEXT_DIM     0xFF8C9BB0
+#define ED_COL_ACCENT       0xFF66CCFF
+#define ED_COL_WARN         0xFFFFCC44
+#define ED_COL_OK           0xFF55EE88
+#define ED_COL_ERR          0xFFFF6666
+
+namespace sea_ed
+{
+
+struct layout_t {
+    i32 gw;
+    i32 gh;
+    i32 pad;
+    i32 row_h;
+    i32 tb_h;
+    i32 sb_h;
+    i32 left_w;
+    i32 right_w;
+    i32 vp_x;
+    i32 vp_y;
+    i32 vp_w;
+    i32 vp_h;
+};
+
+struct editor_t {
+    window_t         *win;
+    canvas_t         *cv;
+    glib::frame_ctx_t frame;
+    sea::renderer_t   r;
+    sea::world_t      world;
+    asset_mgr_t       assets;
+    aot_mixer_t       mixer;
+    gfx_camera_f32_t  cam;
+    sea::gizmo_t      gizmo;
+    sea::undo_stack_t undo;
+
+    layout_t          lay;
+    u8                mode;
+    u32               render_div;
+    bool              running;
+    bool              show_outliner;
+    bool              show_inspector;
+    bool              show_grid;
+    bool              env_dirty;
+    bool              mouse_locked;
+    bool              skip_mouse_frame;
+
+    u64               selected_h;
+    i32               outliner_scroll;
+    i32               inspector_scroll;
+
+    /* Per-frame canvas-local mouse & typed ASCII queue */
+    i32               mx;
+    i32               my;
+    i32               click_x;
+    i32               click_y;
+    bool              lmb_down;
+    bool              lmb_pressed;
+    bool              lmb_released;
+    bool              rmb_down;
+    bool              mmb_down;
+    bool              ui_consumed_click;
+    u8                typed_chars[32];
+    u32               typed_count;
+
+    /* Inline text editing state */
+    u32               edit_field;
+    u64               edit_ent_h;
+    u8                edit_buf[48];
+    u32               edit_len;
+    bool              edit_numeric;
+
+    /* Play-mode lossless snapshot */
+    u8               *play_snap;
+    u32               play_snap_len;
+    u64               play_prev_sel;
+
+    /* Telemetry & status toast */
+    u64               frame_us;
+    f32               dt;
+    f32               fps;
+    u64               frame_count;
+    u8                toast[96];
+    u32               toast_col;
+    f32               toast_timer;
+};
+
+/* ---- Utility & Toast Helpers ---- */
+
+void set_toast(editor_t *ed, u8 *msg, u32 col = ED_COL_OK, f32 secs = 2.5f)
+{
+    if (!ed) { return; }
+    sea::_copy_str_n(&ed->toast[0], 96, msg ? msg : "");
+    ed->toast_col   = col;
+    ed->toast_timer = secs;
+}
+
+bool ctrl_down()
+{
+    return input::ctrl() || input::down(SC_LCTRL);
+}
+
+bool shift_down()
+{
+    return input::shift() || input::down(SC_LSHIFT) || input::down(SC_RSHIFT);
+}
+
+bool pt_in(i32 px, i32 py, i32 x, i32 y, i32 w, i32 h)
+{
+    return (px >= x && px < x + w && py >= y && py < y + h);
+}
+
+void draw_text_clip(canvas_t *cv, i32 x, i32 y, i32 max_w, u8 *str, u32 fg, u32 bg, i32 gw)
+{
+    if (!cv || !str || max_w <= 0 || gw <= 0) { return; }
+    i32 max_chars = max_w / gw;
+    if (max_chars <= 0) { return; }
+    if (max_chars > 95) { max_chars = 95; }
+
+    u8 tmp[96];
+    i32 i = 0;
+    while (i < max_chars && str[i] != 0)
+    {
+        tmp[i] = str[i];
+        i++;
+    }
+    tmp[i] = 0;
+    if (i > 0 && x >= 0 && y >= 0 && x < (i32)cv->w && y < (i32)cv->h)
+    {
+        c::canvas_text_px((u8 *)cv, (u32)x, (u32)y, &tmp[0], fg, bg);
+    }
+}
+
+void compute_layout(editor_t *ed)
+{
+    if (!ed || !ed->cv) { return; }
+
+    i32 cw = (i32)ed->cv->w;
+    i32 ch = (i32)ed->cv->h;
+    i32 gw = (i32)c::font_cell_w();
+    i32 gh = (i32)c::font_cell_h();
+    if (gw < 8)  { gw = 8; }
+    if (gh < 12) { gh = 16; }
+
+    ed->lay.gw    = gw;
+    ed->lay.gh    = gh;
+    ed->lay.pad   = (gw >= 12) ? 6 : 4;
+    ed->lay.row_h = gh + 6;
+    ed->lay.tb_h  = gh + 10;
+    ed->lay.sb_h  = gh + 6;
+
+    i32 lw = 0;
+    i32 rw = 0;
+    if (ed->mode == SEA_ED_MODE_EDIT)
+    {
+        if (ed->show_outliner)
+        {
+            lw = gw * 24;
+            if (lw < 200)    { lw = 200; }
+            if (lw > cw / 4) { lw = cw / 4; }
+        }
+        if (ed->show_inspector)
+        {
+            rw = gw * 32;
+            if (rw < 260)    { rw = 260; }
+            if (rw > cw / 3) { rw = cw / 3; }
+        }
+    }
+
+    ed->lay.left_w  = lw;
+    ed->lay.right_w = rw;
+    ed->lay.vp_x    = lw;
+    ed->lay.vp_y    = ed->lay.tb_h;
+    ed->lay.vp_w    = cw - lw - rw;
+    ed->lay.vp_h    = ch - ed->lay.tb_h - ed->lay.sb_h;
+    if (ed->lay.vp_w < 64) { ed->lay.vp_w = 64; }
+    if (ed->lay.vp_h < 64) { ed->lay.vp_h = 64; }
+}
+
+void sync_viewport_renderer(editor_t *ed)
+{
+    if (!ed) { return; }
+    u32 div = (ed->render_div >= 1 && ed->render_div <= 2) ? ed->render_div : 2;
+    u32 rw = (u32)ed->lay.vp_w / div;
+    u32 rh = (u32)ed->lay.vp_h / div;
+    if (rw < 64) { rw = 64; }
+    if (rh < 64) { rh = 64; }
+
+    if (ed->r.w != rw || ed->r.h != rh)
+    {
+        sea::renderer_resize(&ed->r, rw, rh);
+    }
+    ed->cam.aspect = (f32)ed->lay.vp_w / (f32)ed->lay.vp_h;
+}
+
+/* ---- Starter Asset Registration ---- */
+
+void register_default_assets(asset_mgr_t *am)
+{
+    if (!am) { return; }
+
+    assets_push_tex(am, "tex_floor", gfx::tex_checker(64, 64, 16, gfx_rgb(70, 78, 96), gfx_rgb(46, 52, 66)));
+    assets_push_tex(am, "tex_brick", gfx::tex_brick(64, 64));
+    assets_push_tex(am, "tex_stone", gfx::tex_stone(64, 64));
+    assets_push_tex(am, "tex_cyber", gfx::tex_grid(64, 64, gfx_rgb(18, 34, 56), gfx_rgb(70, 220, 255)));
+
+    assets_push_mesh(am, "mesh_floor",   sea::mesh_plane(32.0f, 32.0f, 8, 8, 2.0f));
+    assets_push_mesh(am, "mesh_cube",    sea::mesh_cube());
+    assets_push_mesh(am, "mesh_pyramid", sea::mesh_pyramid());
+    assets_push_mesh(am, "mesh_sphere",  sea::mesh_sphere(14, 10));
+
+    /* Load bundled .OBJ models from FPFS if present */
+    assets_load_obj(am, "mesh_cottage", "/projects/sea/assets/cottage.obj");
+    assets_load_obj(am, "mesh_lamp",    "/projects/sea/assets/lamp.obj");
+
+    aot_sound_t sfx;
+    if (aot_sound_make_tone(&sfx, 660, 80, 48000, 5000, AOT_WAVE_TRI))
+    {
+        assets_push_sound(am, "sfx_spawn", &sfx);
+    }
+    if (aot_sound_make_tone(&sfx, 260, 90, 48000, 4800, AOT_WAVE_SQUARE))
+    {
+        assets_push_sound(am, "sfx_del", &sfx);
+    }
+}
+
+void build_fallback_scene(editor_t *ed)
+{
+    sea::world_clear(&ed->world);
+    ed->world.sync_env = 1;
+
+    u64 h_fl = sea::spawn_named(&ed->world, "mesh_floor", "tex_floor",
+                                vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(0.0f, 0.0f, 0.0f),
+                                vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+    if (h_fl != 0)
+    {
+        sea::entity_t *e = sea::entity_get(&ed->world, h_fl);
+        sea::entity_set_name(e, "Ground");
+        e->flags = e->flags | SEA_ENT_STATIC | SEA_ENT_COLLIDABLE;
+    }
+
+    u64 h_c = sea::spawn_named(&ed->world, "mesh_cube", "tex_cyber",
+                               vec3_f32(0.0f, 1.5f, -1.0f), vec3_f32(0.0f, 0.4f, 0.0f),
+                               vec3_f32(1.6f, 1.6f, 1.6f), 0xFFFFFFFF);
+    if (h_c != 0) { sea::entity_set_name(sea::entity_get(&ed->world, h_c), "HeroCube"); }
+
+    sea::spawn_light(&ed->world, "WarmLight", vec3_f32(3.5f, 3.5f, 1.5f), 0xFFFFCC77, 1.6f, 16.0f);
+
+    ed->cam.pos   = vec3_f32(0.0f, 4.5f, 12.5f);
+    ed->cam.yaw   = 0.0f;
+    ed->cam.pitch = -0.22f;
+    gfx_camera_f32_update_vectors(&ed->cam);
+}
+
+/* ---- Inline Field Commit / Cancel ---- */
+
+void cancel_edit_field(editor_t *ed)
+{
+    if (!ed) { return; }
+    ed->edit_field = ED_FIELD_NONE;
+    ed->edit_ent_h = 0;
+    ed->edit_len   = 0;
+    ed->edit_buf[0] = 0;
+}
+
+void begin_edit_field(editor_t *ed, u32 field_id, u64 ent_h, u8 *initial, bool numeric)
+{
+    if (!ed) { return; }
+    ed->edit_field   = field_id;
+    ed->edit_ent_h   = ent_h;
+    ed->edit_numeric = numeric;
+    sea::_copy_str_n(&ed->edit_buf[0], 48, initial ? initial : "");
+    ed->edit_len = (u32)c::strlen(&ed->edit_buf[0]);
+}
+
+void commit_edit_field(editor_t *ed)
+{
+    if (!ed || ed->edit_field == ED_FIELD_NONE) { return; }
+
+    u32 fid = ed->edit_field;
+    u64 eh  = ed->edit_ent_h;
+
+    if (fid >= ED_FIELD_ENV_SUN && fid <= ED_FIELD_ENV_FOGE)
+    {
+        u8 *p = &ed->edit_buf[0];
+        f32 v = std::parse_f32(&p);
+        if (fid == ED_FIELD_ENV_SUN)  { ed->world.sun_strength = clamp_f32(v, 0.0f, 2.5f); }
+        if (fid == ED_FIELD_ENV_AMB)  { ed->world.ambient      = clamp_f32(v, 0.0f, 1.0f); }
+        if (fid == ED_FIELD_ENV_FOGS) { ed->world.fog_start    = clamp_f32(v, 1.0f, 200.0f); }
+        if (fid == ED_FIELD_ENV_FOGE) { ed->world.fog_end      = clamp_f32(v, ed->world.fog_start + 1.0f, 400.0f); }
+        ed->env_dirty = true;
+        cancel_edit_field(ed);
+        return;
+    }
+
+    if (sea::entity_valid(&ed->world, eh))
+    {
+        sea::entity_t *e = sea::entity_get(&ed->world, eh);
+        sea::entity_t before = *e;
+
+        if (fid == ED_FIELD_NAME)
+        {
+            if (ed->edit_buf[0] != 0)
+            {
+                sea::entity_set_name(e, &ed->edit_buf[0]);
+                sea::undo_push_edit(&ed->undo, eh, &before, e, "Rename");
+            }
+        }
+        else
+        {
+            u8 *p = &ed->edit_buf[0];
+            f32 v = std::parse_f32(&p);
+
+            if (fid == ED_FIELD_POS_X)      { e->pos.x = v; }
+            else if (fid == ED_FIELD_POS_Y) { e->pos.y = v; }
+            else if (fid == ED_FIELD_POS_Z) { e->pos.z = v; }
+            else if (fid == ED_FIELD_ROT_X) { e->rot.x = v * DEG2RAD_F32; }
+            else if (fid == ED_FIELD_ROT_Y) { e->rot.y = v * DEG2RAD_F32; }
+            else if (fid == ED_FIELD_ROT_Z) { e->rot.z = v * DEG2RAD_F32; }
+            else if (fid == ED_FIELD_SCL_X) { e->scale.x = clamp_f32(v, 0.01f, 200.0f); }
+            else if (fid == ED_FIELD_SCL_Y) { e->scale.y = clamp_f32(v, 0.01f, 200.0f); }
+            else if (fid == ED_FIELD_SCL_Z) { e->scale.z = clamp_f32(v, 0.01f, 200.0f); }
+            else if (fid == ED_FIELD_MAT_SPEC)  { e->specular        = clamp_f32(v, 0.0f, 2.0f); }
+            else if (fid == ED_FIELD_MAT_SHINE) { e->shininess       = clamp_f32(v, 2.0f, 128.0f); }
+            else if (fid == ED_FIELD_MAT_EMIT)  { e->emission        = clamp_f32(v, 0.0f, 2.0f); }
+            else if (fid == ED_FIELD_LIGHT_INT) { e->light_intensity = clamp_f32(v, 0.0f, 8.0f); }
+            else if (fid == ED_FIELD_LIGHT_RAD) { e->light_radius    = clamp_f32(v, 0.5f, 128.0f); }
+
+            sea::undo_push_edit(&ed->undo, eh, &before, e, "Inspector");
+        }
+    }
+
+    cancel_edit_field(ed);
+}
+
+/* ---- Mode Transitions (EDIT / FLY / PLAY with Snapshot Restore) ---- */
+
+void set_mode(editor_t *ed, u8 new_mode)
+{
+    if (!ed || ed->mode == new_mode) { return; }
+
+    commit_edit_field(ed);
+    if (ed->gizmo.dragging)
+    {
+        sea::entity_t bef;
+        u64 eh = 0;
+        if (sea::gizmo_end_drag(&ed->gizmo, &bef, &eh) && sea::entity_valid(&ed->world, eh))
+        {
+            sea::undo_push_edit(&ed->undo, eh, &bef, sea::entity_get(&ed->world, eh), "Transform");
+        }
+    }
+
+    /* Leaving PLAY: restore lossless pre-play snapshot! */
+    if (ed->mode == SEA_ED_MODE_PLAY)
+    {
+        if (ed->play_snap && ed->play_snap_len > 0)
+        {
+            sea::scene_deserialize(&ed->world, &ed->cam, ed->play_snap, ed->play_snap_len);
+            c::free(ed->play_snap);
+            ed->play_snap     = (u8 *)(0);
+            ed->play_snap_len = 0;
+        }
+        ed->selected_h = 0;
+        set_toast(ed, "Play stopped -- scene restored", ED_COL_ACCENT, 2.2f);
+    }
+
+    /* Entering PLAY: capture lossless in-memory snapshot */
+    if (new_mode == SEA_ED_MODE_PLAY)
+    {
+        if (ed->play_snap) { c::free(ed->play_snap); }
+        ed->play_snap_len = 0;
+        ed->play_snap     = sea::scene_serialize(&ed->world, &ed->cam, &ed->play_snap_len);
+        ed->play_prev_sel = ed->selected_h;
+        set_toast(ed, "PLAY MODE (F5 / Esc to stop & restore)", ED_COL_OK, 2.5f);
+    }
+
+    ed->mode = new_mode;
+
+    if (new_mode == SEA_ED_MODE_FLY || new_mode == SEA_ED_MODE_PLAY)
+    {
+        if (ed->win)
+        {
+            c::win_set_mouse_capture((u8 *)ed->win, 1);
+            ed->mouse_locked     = (c::win_get_mouse_capture((u8 *)ed->win) != 0);
+            ed->skip_mouse_frame = true;
+        }
+    }
+    else
+    {
+        if (ed->win)
+        {
+            c::win_set_mouse_capture((u8 *)ed->win, 0);
+        }
+        ed->mouse_locked     = false;
+        ed->skip_mouse_frame = false;
+    }
+
+    compute_layout(ed);
+    sync_viewport_renderer(ed);
+}
+
+/* ---- Scene Actions (Spawn, Duplicate, Delete, Save, Reload, Focus) ---- */
+
+void action_spawn_mesh(editor_t *ed, u8 *mesh_name, u8 *tex_name, u8 *label, f32 scl)
+{
+    if (!ed) { return; }
+    vec3_f32_t sp = vec3_f32_add(ed->cam.pos, vec3_f32_mul_scalar(ed->cam.forward, 6.0f));
+    if (sp.y < 0.5f) { sp.y = 1.0f; }
+
+    u64 mh = assets_id(&ed->assets, mesh_name);
+    u64 th = (tex_name && tex_name[0] != 0) ? assets_id(&ed->assets, tex_name) : 0;
+
+    sea::entity_t tmpl;
+    c::memset((u8 *)&tmpl, 0, sizeof(sea::entity_t));
+    sea::_entity_init_defaults(&ed->world, &tmpl, label);
+    tmpl.use_handles = 1;
+    tmpl.mesh_h      = mh;
+    tmpl.tex_h       = th;
+    tmpl.pos         = sp;
+    tmpl.rot         = vec3_f32(0.0f, 0.0f, 0.0f);
+    tmpl.scale       = vec3_f32(scl, scl, scl);
+    tmpl.color       = 0xFFFFFFFF;
+    tmpl.flags       = SEA_ENT_VISIBLE | SEA_ENT_HAS_MESH;
+
+    u64 nh = sea::cmd_create_entity(&ed->undo, &ed->world, &tmpl, label);
+    if (nh != 0)
+    {
+        ed->selected_h = nh;
+        assets_play_named(&ed->assets, "sfx_spawn", 180, 0, false);
+        u8 msg[64];
+        c::snprintf(&msg[0], 64, "Spawned %s", &tmpl.name[0]);
+        set_toast(ed, &msg[0], ED_COL_OK, 2.0f);
+    }
+}
+
+void action_spawn_light(editor_t *ed)
+{
+    if (!ed) { return; }
+    vec3_f32_t sp = vec3_f32_add(ed->cam.pos, vec3_f32_mul_scalar(ed->cam.forward, 5.0f));
+
+    sea::entity_t tmpl;
+    c::memset((u8 *)&tmpl, 0, sizeof(sea::entity_t));
+    sea::_entity_init_defaults(&ed->world, &tmpl, "Light");
+    sea::entity_set_archetype(&tmpl, "light");
+    tmpl.use_handles = 1;
+    tmpl.mesh_h      = 0;
+    tmpl.tex_h       = 0;
+    tmpl.pos         = sp;
+    tmpl.scale       = vec3_f32(1.0f, 1.0f, 1.0f);
+    tmpl.color       = 0xFFFFDD88;
+    tmpl.flags       = SEA_ENT_VISIBLE | SEA_ENT_HAS_LIGHT;
+    sea::entity_set_light(&tmpl, SEA_LIGHT_POINT, 0xFFFFDD88, 1.6f, 14.0f);
+
+    u64 nh = sea::cmd_create_entity(&ed->undo, &ed->world, &tmpl, "Spawn Light");
+    if (nh != 0)
+    {
+        ed->selected_h = nh;
+        assets_play_named(&ed->assets, "sfx_spawn", 180, 0, false);
+        set_toast(ed, "Spawned Point Light", ED_COL_WARN, 2.0f);
+    }
+}
+
+void action_duplicate(editor_t *ed)
+{
+    if (!ed || !sea::entity_valid(&ed->world, ed->selected_h)) { return; }
+    u64 nh = sea::cmd_duplicate_entity(&ed->undo, &ed->world, ed->selected_h, vec3_f32(1.5f, 0.0f, 0.0f));
+    if (nh != 0)
+    {
+        ed->selected_h = nh;
+        assets_play_named(&ed->assets, "sfx_spawn", 160, 0, false);
+        set_toast(ed, "Duplicated entity", ED_COL_OK, 1.8f);
+    }
+}
+
+void action_delete(editor_t *ed)
+{
+    if (!ed || !sea::entity_valid(&ed->world, ed->selected_h)) { return; }
+    sea::entity_t *e = sea::entity_get(&ed->world, ed->selected_h);
+    if ((e->flags & SEA_ENT_LOCKED) != 0)
+    {
+        set_toast(ed, "Entity is locked (unlock in Inspector)", ED_COL_WARN, 2.0f);
+        return;
+    }
+    cancel_edit_field(ed);
+    if (sea::cmd_delete_entity(&ed->undo, &ed->world, ed->selected_h))
+    {
+        ed->selected_h = 0;
+        assets_play_named(&ed->assets, "sfx_del", 160, 0, false);
+        set_toast(ed, "Deleted entity (Ctrl+Z to undo)", ED_COL_WARN, 2.0f);
+    }
+}
+
+void action_focus_selected(editor_t *ed)
+{
+    if (!ed || !sea::entity_valid(&ed->world, ed->selected_h)) { return; }
+    sea::entity_t *e = sea::entity_get(&ed->world, ed->selected_h);
+    f32 dist = 6.0f;
+    if (e->use_handles != 0 && e->mesh_h != 0)
+    {
+        sea::mesh_t *m = assets_mesh(&ed->assets, e->mesh_h);
+        if (m)
+        {
+            mat4_f32_t model;
+            mat4_f32_trs(&model, e->pos, e->rot, e->scale);
+            aabb_f32_t wb;
+            aabb_f32_transform(&wb, &m->bounds, &model);
+            f32 diag = vec3_f32_length(vec3_f32_sub(wb.max, wb.min));
+            dist = clamp_f32(diag * 1.4f, 3.0f, 24.0f);
+        }
+    }
+    ed->cam.pos = vec3_f32_sub(e->pos, vec3_f32_mul_scalar(ed->cam.forward, dist));
+}
+
+void action_save(editor_t *ed)
+{
+    if (!ed) { return; }
+    commit_edit_field(ed);
+    u8 *path = (ed->world.scene_path[0] != 0) ? &ed->world.scene_path[0] : "/projects/sea/assets/starter.scene";
+    if (sea::scene_save_fpfs(&ed->world, &ed->cam, path))
+    {
+        sea::undo_mark_saved(&ed->undo);
+        ed->env_dirty = false;
+        u8 msg[96];
+        c::snprintf(&msg[0], 96, "Saved %s", path);
+        set_toast(ed, &msg[0], ED_COL_OK, 2.5f);
+    }
+    else
+    {
+        /* NEVER clear dirty flag on save failure! */
+        set_toast(ed, "SAVE FAILED (check FPFS write / path)", ED_COL_ERR, 3.5f);
+    }
+}
+
+void action_reload(editor_t *ed)
+{
+    if (!ed) { return; }
+    cancel_edit_field(ed);
+    u8 *path = (ed->world.scene_path[0] != 0) ? &ed->world.scene_path[0] : "/projects/sea/assets/starter.scene";
+    if (sea::scene_load_fpfs(&ed->world, &ed->cam, path))
+    {
+        ed->selected_h = 0;
+        ed->env_dirty  = false;
+        /* Pre-select HeroCube (or first non-static entity) so Gizmo & Inspector are live immediately */
+    for (u32 i = 1; i < ed->world.ents.top; i++)
+    {
+        if ((ed->world.ents.gen[i] & 1) == 0) { continue; }
+        sea::entity_t *e = (sea::entity_t *)pool_at(&ed->world.ents, i);
+        if (c::strcmp(&e->name[0], "HeroCube") == 0)
+        {
+            ed->selected_h = ((u64)ed->world.ents.gen[i] << 32) | (u64)i;
+            break;
+        }
+        if (ed->selected_h == 0 && (e->flags & SEA_ENT_STATIC) == 0)
+        {
+            ed->selected_h = ((u64)ed->world.ents.gen[i] << 32) | (u64)i;
+        }
+    }
+
+    sea::undo_clear(&ed->undo);
+        set_toast(ed, "Reloaded scene from FPFS", ED_COL_ACCENT, 2.2f);
+    }
+    else
+    {
+        set_toast(ed, "Reload failed -- file not found", ED_COL_ERR, 2.5f);
+    }
+}
+
+/* ---- Immediate-Mode Docked UI Primitives (Zero Stale Hit Rects!) ---- */
+
+bool ui_btn(editor_t *ed, i32 x, i32 y, i32 w, i32 h, u8 *label, bool active, u32 act_col = ED_COL_BTN_ACT)
+{
+    bool hover   = pt_in(ed->mx, ed->my, x, y, w, h);
+    bool clicked = (ed->lmb_pressed && !ed->ui_consumed_click && pt_in(ed->click_x, ed->click_y, x, y, w, h));
+    u32 bg = active ? act_col : (hover ? ED_COL_BTN_HOVER : ED_COL_BTN);
+    u32 fg = active ? 0xFFFFFFFF : ED_COL_TEXT;
+
+    c::canvas_fill_rect((u8 *)ed->cv, (u32)x, (u32)y, (u32)w, (u32)h, bg);
+    c::canvas_rect((u8 *)ed->cv, (u32)x, (u32)y, (u32)w, (u32)h, active ? 0xFF88CCFF : ED_COL_BORDER);
+
+    i32 llen = (i32)c::strlen(label);
+    i32 tw   = llen * ed->lay.gw;
+    i32 tx   = (w > tw) ? (x + (w - tw) / 2) : (x + 2);
+    i32 ty   = (h > ed->lay.gh) ? (y + (h - ed->lay.gh) / 2) : y;
+    draw_text_clip(ed->cv, tx, ty, w - 4, label, fg, bg, ed->lay.gw);
+
+    if (clicked)
+    {
+        ed->ui_consumed_click = true;
+        return true;
+    }
+    return false;
+}
+
+bool ui_check(editor_t *ed, i32 x, i32 y, i32 w, i32 h, u8 *label, bool checked)
+{
+    bool hover   = pt_in(ed->mx, ed->my, x, y, w, h);
+    bool clicked = (ed->lmb_pressed && !ed->ui_consumed_click && pt_in(ed->click_x, ed->click_y, x, y, w, h));
+
+    i32 bs = (ed->lay.gh > 12) ? (ed->lay.gh - 4) : 10;
+    i32 by = y + (h - bs) / 2;
+    u32 bbg = checked ? ED_COL_BTN_ACT : ED_COL_INPUT;
+    c::canvas_fill_rect((u8 *)ed->cv, (u32)x, (u32)by, (u32)bs, (u32)bs, bbg);
+    c::canvas_rect((u8 *)ed->cv, (u32)x, (u32)by, (u32)bs, (u32)bs, hover ? ED_COL_ACCENT : ED_COL_BORDER);
+    if (checked && bs >= 6)
+    {
+        c::canvas_fill_rect((u8 *)ed->cv, (u32)(x + 3), (u32)(by + 3), (u32)(bs - 6), (u32)(bs - 6), 0xFFFFFFFF);
+    }
+
+    draw_text_clip(ed->cv, x + bs + 6, y + (h - ed->lay.gh) / 2, w - bs - 8, label,
+                   checked ? ED_COL_TEXT : ED_COL_TEXT_DIM, ED_COL_PANEL, ed->lay.gw);
+
+    if (clicked)
+    {
+        ed->ui_consumed_click = true;
+        return true;
+    }
+    return false;
+}
+
+/* Float row with clickable text-edit box AND [-] / [+] step buttons */
+bool ui_float_row(editor_t *ed, i32 x, i32 y, i32 w, i32 h, u8 *label,
+                  f32 *val, f32 step, f32 vmin, f32 vmax, u32 field_id, u64 ent_h, u32 dec = 2)
+{
+    i32 gw = ed->lay.gw;
+    i32 lbl_w = gw * 7;
+    if (lbl_w > w / 3) { lbl_w = w / 3; }
+    i32 btn_w = gw + 8;
+    i32 box_x = x + lbl_w;
+    i32 box_w = w - lbl_w - btn_w * 2 - 6;
+    if (box_w < 36) { box_w = 36; }
+
+    draw_text_clip(ed->cv, x, y + (h - ed->lay.gh) / 2, lbl_w - 2, label, ED_COL_TEXT_DIM, ED_COL_PANEL, gw);
+
+    bool is_editing = (ed->edit_field == field_id && ed->edit_ent_h == ent_h);
+    u8 disp[48];
+    if (is_editing)
+    {
+        c::snprintf(&disp[0], 48, "%s_", &ed->edit_buf[0]);
+    }
+    else
+    {
+        sea::fmt_f32(&disp[0], 48, *val, dec);
+    }
+
+    u32 ibg = is_editing ? ED_COL_INPUT_ACT : ED_COL_INPUT;
+    c::canvas_fill_rect((u8 *)ed->cv, (u32)box_x, (u32)y, (u32)box_w, (u32)h, ibg);
+    c::canvas_rect((u8 *)ed->cv, (u32)box_x, (u32)y, (u32)box_w, (u32)h, is_editing ? ED_COL_ACCENT : ED_COL_BORDER);
+    draw_text_clip(ed->cv, box_x + 4, y + (h - ed->lay.gh) / 2, box_w - 6, &disp[0],
+                   is_editing ? 0xFFFFFFFF : ED_COL_TEXT, ibg, gw);
+
+    if (ed->lmb_pressed && !ed->ui_consumed_click && pt_in(ed->click_x, ed->click_y, box_x, y, box_w, h))
+    {
+        ed->ui_consumed_click = true;
+        if (!is_editing)
+        {
+            commit_edit_field(ed);
+            u8 cur_s[32];
+            sea::fmt_f32(&cur_s[0], 32, *val, dec);
+            begin_edit_field(ed, field_id, ent_h, &cur_s[0], true);
+        }
+    }
+
+    f32 mult = shift_down() ? 5.0f : 1.0f;
+    bool changed = false;
+    if (ui_btn(ed, box_x + box_w + 3, y, btn_w, h, "-", false))
+    {
+        commit_edit_field(ed);
+        *val = clamp_f32(*val - step * mult, vmin, vmax);
+        changed = true;
+    }
+    if (ui_btn(ed, box_x + box_w + btn_w + 5, y, btn_w, h, "+", false))
+    {
+        commit_edit_field(ed);
+        *val = clamp_f32(*val + step * mult, vmin, vmax);
+        changed = true;
+    }
+    return changed;
+}
+
+/* ---- Docked Panels: Top Toolbar, Left Outliner, Right Inspector, Bottom Status ---- */
+
+void draw_and_handle_toolbar(editor_t *ed)
+{
+    i32 cw   = (i32)ed->cv->w;
+    i32 th   = ed->lay.tb_h;
+    i32 gw   = ed->lay.gw;
+    i32 pad  = ed->lay.pad;
+    i32 bh   = th - 6;
+    i32 by   = 3;
+    i32 x    = pad;
+
+    c::canvas_fill_rect((u8 *)ed->cv, 0, 0, (u32)cw, (u32)th, ED_COL_HEADER);
+    c::canvas_hline((u8 *)ed->cv, 0, (u32)(th - 1), (u32)cw, ED_COL_BORDER);
+
+    /* Mode buttons */
+    i32 w_mode = gw * 6;
+    if (ui_btn(ed, x, by, w_mode, bh, "EDIT", ed->mode == SEA_ED_MODE_EDIT))  { set_mode(ed, SEA_ED_MODE_EDIT); }
+    x += w_mode + 3;
+    if (ui_btn(ed, x, by, w_mode, bh, "FLY",  ed->mode == SEA_ED_MODE_FLY))   { set_mode(ed, SEA_ED_MODE_FLY); }
+    x += w_mode + 3;
+    if (ui_btn(ed, x, by, w_mode, bh, (ed->mode == SEA_ED_MODE_PLAY) ? "STOP" : "PLAY",
+               ed->mode == SEA_ED_MODE_PLAY, ED_COL_BTN_PLAY))
+    {
+        set_mode(ed, (ed->mode == SEA_ED_MODE_PLAY) ? SEA_ED_MODE_EDIT : SEA_ED_MODE_PLAY);
+    }
+    x += w_mode + pad * 2;
+
+    if (ed->mode == SEA_ED_MODE_EDIT)
+    {
+        i32 w_g = gw * 5 + 6;
+        if (ui_btn(ed, x, by, w_g, bh, "Mov", ed->gizmo.mode == SEA_GIZMO_TRANSLATE)) { ed->gizmo.mode = SEA_GIZMO_TRANSLATE; }
+        x += w_g + 2;
+        if (ui_btn(ed, x, by, w_g, bh, "Rot", ed->gizmo.mode == SEA_GIZMO_ROTATE))    { ed->gizmo.mode = SEA_GIZMO_ROTATE; }
+        x += w_g + 2;
+        if (ui_btn(ed, x, by, w_g, bh, "Scl", ed->gizmo.mode == SEA_GIZMO_SCALE))     { ed->gizmo.mode = SEA_GIZMO_SCALE; }
+        x += w_g + pad * 2;
+
+        i32 w_t = gw * 5 + 4;
+        if (ui_btn(ed, x, by, w_t, bh, "Snap", ed->gizmo.snap_enabled)) { ed->gizmo.snap_enabled = !ed->gizmo.snap_enabled; }
+        x += w_t + 2;
+        if (ui_btn(ed, x, by, w_t, bh, "Grid", ed->show_grid))          { ed->show_grid = !ed->show_grid; }
+        x += w_t + 2;
+        if (ui_btn(ed, x, by, w_t, bh, "Wire", ed->r.wireframe))        { ed->r.wireframe = !ed->r.wireframe; }
+        x += w_t + 2;
+        if (ui_btn(ed, x, by, w_t, bh, (ed->render_div == 1) ? "1x" : "2x", ed->render_div == 1))
+        {
+            ed->render_div = (ed->render_div == 1) ? 2 : 1;
+            sync_viewport_renderer(ed);
+        }
+        x += w_t + pad * 2;
+
+        bool dirty = sea::undo_is_dirty(&ed->undo) || ed->env_dirty;
+        i32 w_sv = gw * 6 + 6;
+        if (ui_btn(ed, x, by, w_sv, bh, dirty ? "Save*" : "Save", dirty, 0xFFAA7722)) { action_save(ed); }
+        x += w_sv + 2;
+        if (ui_btn(ed, x, by, w_sv, bh, "Load", false)) { action_reload(ed); }
+        x += w_sv + 2;
+        if (ui_btn(ed, x, by, gw * 4 + 4, bh, "Out",  ed->show_outliner))  { ed->show_outliner  = !ed->show_outliner;  compute_layout(ed); sync_viewport_renderer(ed); }
+        x += gw * 4 + 6;
+        if (ui_btn(ed, x, by, gw * 5 + 4, bh, "Insp", ed->show_inspector)) { ed->show_inspector = !ed->show_inspector; compute_layout(ed); sync_viewport_renderer(ed); }
+        x += gw * 5 + 8;
+    }
+
+    /* Right-aligned live FPS / Tris / Ents telemetry */
+    u8 stats[64];
+    u32 fps_i = (u32)(ed->fps + 0.5f);
+    c::snprintf(&stats[0], 64, "%u FPS | %u tris | %u ents",
+                (u64)fps_i, (u64)ed->r.tris_drawn, (u64)ed->world.ents.count);
+    i32 sw = (i32)c::strlen(&stats[0]) * gw;
+    if (cw - sw - pad > x)
+    {
+        draw_text_clip(ed->cv, cw - sw - pad, (th - ed->lay.gh) / 2, sw + 4, &stats[0], ED_COL_OK, ED_COL_HEADER, gw);
+    }
+}
+
+void draw_and_handle_outliner(editor_t *ed)
+{
+    if (ed->mode != SEA_ED_MODE_EDIT || !ed->show_outliner || ed->lay.left_w <= 0) { return; }
+
+    i32 px  = 0;
+    i32 py  = ed->lay.tb_h;
+    i32 pw  = ed->lay.left_w;
+    i32 ph  = ed->lay.vp_h;
+    i32 pad = ed->lay.pad;
+    i32 rh  = ed->lay.row_h;
+    i32 gw  = ed->lay.gw;
+
+    c::canvas_fill_rect((u8 *)ed->cv, (u32)px, (u32)py, (u32)pw, (u32)ph, ED_COL_PANEL);
+    c::canvas_vline((u8 *)ed->cv, (u32)(pw - 1), (u32)py, (u32)ph, ED_COL_BORDER);
+
+    i32 y = py + pad;
+    u8 hdr[40];
+    c::snprintf(&hdr[0], 40, "OUTLINER (%u)", (u64)ed->world.ents.count);
+    draw_text_clip(ed->cv, pad, y + 2, pw - pad * 2, &hdr[0], ED_COL_ACCENT, ED_COL_PANEL, gw);
+    y += rh;
+
+    /* Quick Spawn row 1: Cube, Pyr, Sph */
+    i32 bw3 = (pw - pad * 2 - 4) / 3;
+    if (ui_btn(ed, pad,               y, bw3, rh - 2, "+Cube", false)) { action_spawn_mesh(ed, "mesh_cube",    "tex_cyber", "Cube",    1.5f); }
+    if (ui_btn(ed, pad + bw3 + 2,     y, bw3, rh - 2, "+Pyr",  false)) { action_spawn_mesh(ed, "mesh_pyramid", "tex_brick", "Pyramid", 2.0f); }
+    if (ui_btn(ed, pad + bw3 * 2 + 4, y, bw3, rh - 2, "+Sph",  false)) { action_spawn_mesh(ed, "mesh_sphere",  "tex_stone", "Sphere",  1.4f); }
+    y += rh;
+
+    /* Quick Spawn row 2: Light, Cottage, Lamp */
+    if (ui_btn(ed, pad,               y, bw3, rh - 2, "+Lgt",  false, 0xFF997722)) { action_spawn_light(ed); }
+    if (ui_btn(ed, pad + bw3 + 2,     y, bw3, rh - 2, "+Cott", false))             { action_spawn_mesh(ed, "mesh_cottage", "tex_brick", "Cottage", 0.18f); }
+    if (ui_btn(ed, pad + bw3 * 2 + 4, y, bw3, rh - 2, "+Lamp", false))             { action_spawn_mesh(ed, "mesh_lamp",    "tex_stone", "Lamp",    0.30f); }
+    y += rh;
+
+    /* Actions row: Dup, Del, Focus */
+    bool has_sel = sea::entity_valid(&ed->world, ed->selected_h);
+    if (ui_btn(ed, pad,               y, bw3, rh - 2, "Dup",   false)) { if (has_sel) { action_duplicate(ed); } }
+    if (ui_btn(ed, pad + bw3 + 2,     y, bw3, rh - 2, "Del",   has_sel, ED_COL_BTN_DANGER)) { if (has_sel) { action_delete(ed); } }
+    if (ui_btn(ed, pad + bw3 * 2 + 4, y, bw3, rh - 2, "Focus", false)) { if (has_sel) { action_focus_selected(ed); } }
+    y += rh + 2;
+
+    c::canvas_hline((u8 *)ed->cv, (u32)pad, (u32)y, (u32)(pw - pad * 2), ED_COL_BORDER);
+    y += 4;
+
+    /* Scrollable Entity List */
+    i32 list_h = (py + ph) - y - pad;
+    i32 max_vis = (list_h > 0) ? (list_h / rh) : 1;
+
+    if (pt_in(ed->mx, ed->my, px, y, pw, list_h) && input::wheel() != 0)
+    {
+        ed->outliner_scroll = ed->outliner_scroll - (i32)input::wheel();
+    }
+
+    /* Gather live entity handles */
+    u64 handles[SEA_MAX_ENTITIES];
+    u32 n_ents = 0;
+    for (u32 i = 1; i < ed->world.ents.top && n_ents < SEA_MAX_ENTITIES; i++)
+    {
+        if ((ed->world.ents.gen[i] & 1) != 0)
+        {
+            handles[n_ents++] = ((u64)ed->world.ents.gen[i] << 32) | (u64)i;
+        }
+    }
+
+    i32 max_scr = (i32)n_ents - max_vis;
+    if (max_scr < 0) { max_scr = 0; }
+    if (ed->outliner_scroll < 0)       { ed->outliner_scroll = 0; }
+    if (ed->outliner_scroll > max_scr) { ed->outliner_scroll = max_scr; }
+
+    for (i32 r = 0; r < max_vis; r++)
+    {
+        i32 idx = ed->outliner_scroll + r;
+        if (idx >= (i32)n_ents) { break; }
+
+        u64 eh = handles[idx];
+        sea::entity_t *e = sea::entity_get(&ed->world, eh);
+        i32 ry = y + r * rh;
+        bool is_sel = (eh == ed->selected_h);
+        bool hover  = pt_in(ed->mx, ed->my, pad, ry, pw - pad * 2, rh - 1);
+
+        u32 rbg = is_sel ? ED_COL_SEL_ROW : (hover ? ED_COL_BTN : ED_COL_PANEL);
+        c::canvas_fill_rect((u8 *)ed->cv, (u32)pad, (u32)ry, (u32)(pw - pad * 2), (u32)(rh - 1), rbg);
+
+        u8 tag = ((e->flags & SEA_ENT_HAS_LIGHT) != 0 && e->light_type != SEA_LIGHT_NONE)
+            ? 'L' : (((e->flags & SEA_ENT_STATIC) != 0) ? 'S' : 'M');
+        u8 row_txt[48];
+        c::snprintf(&row_txt[0], 48, "[%c] %s", (i64)tag, (e->name[0] != 0) ? &e->name[0] : "Entity");
+
+        u32 fg = (e->visible == 0 || (e->flags & SEA_ENT_VISIBLE) == 0)
+            ? ED_COL_TEXT_DIM : (is_sel ? 0xFFFFFFFF : ED_COL_TEXT);
+        draw_text_clip(ed->cv, pad + 4, ry + (rh - ed->lay.gh) / 2, pw - pad * 2 - 8, &row_txt[0], fg, rbg, gw);
+
+        if (ed->lmb_pressed && !ed->ui_consumed_click && pt_in(ed->click_x, ed->click_y, pad, ry, pw - pad * 2, rh - 1))
+        {
+            ed->ui_consumed_click = true;
+            commit_edit_field(ed);
+            ed->selected_h = eh;
+        }
+    }
+}
+
+/* Cycle mesh/texture handle safely across registered assets (zero NULL-typo bug!) */
+u64 cycle_asset_kind(asset_mgr_t *am, u32 kind, u64 cur_h, i32 dir, bool allow_none)
+{
+    u64 ids[64];
+    u32 n = assets_list_kind(am, kind, &ids[0], 64);
+    if (n == 0) { return 0; }
+
+    i32 cur_idx = -1;
+    for (u32 i = 0; i < n; i++)
+    {
+        if (ids[i] == cur_h)
+        {
+            cur_idx = (i32)i;
+            break;
+        }
+    }
+
+    if (allow_none)
+    {
+        /* Index -1 represents "none" */
+        i32 total = (i32)n + 1;
+        i32 slot  = cur_idx + 1; /* 0 = none, 1..n = ids[0..n-1] */
+        slot = (slot + dir + total) % total;
+        return (slot == 0) ? 0 : ids[slot - 1];
+    }
+
+    i32 next = (cur_idx < 0) ? 0 : ((cur_idx + dir + (i32)n) % (i32)n);
+    return ids[next];
+}
+
+void draw_and_handle_inspector(editor_t *ed)
+{
+    if (ed->mode != SEA_ED_MODE_EDIT || !ed->show_inspector || ed->lay.right_w <= 0) { return; }
+
+    i32 px  = (i32)ed->cv->w - ed->lay.right_w;
+    i32 py  = ed->lay.tb_h;
+    i32 pw  = ed->lay.right_w;
+    i32 ph  = ed->lay.vp_h;
+    i32 pad = ed->lay.pad;
+    i32 rh  = ed->lay.row_h;
+    i32 gw  = ed->lay.gw;
+    i32 ix  = px + pad;
+    i32 iw  = pw - pad * 2;
+    i32 y_top = py + pad;
+    i32 y_bot = py + ph - pad;
+
+    c::canvas_fill_rect((u8 *)ed->cv, (u32)px, (u32)py, (u32)pw, (u32)ph, ED_COL_PANEL);
+    c::canvas_vline((u8 *)ed->cv, (u32)px, (u32)py, (u32)ph, ED_COL_BORDER);
+
+    if (pt_in(ed->mx, ed->my, px, py, pw, ph) && input::wheel() != 0)
+    {
+        ed->inspector_scroll = ed->inspector_scroll - (i32)input::wheel() * rh;
+        if (ed->inspector_scroll < 0)   { ed->inspector_scroll = 0; }
+        if (ed->inspector_scroll > 500) { ed->inspector_scroll = 500; }
+    }
+
+    i32 y = y_top - ed->inspector_scroll;
+
+    /* ---- Case A: No selection -> World / Environment Inspector ---- */
+    if (!sea::entity_valid(&ed->world, ed->selected_h))
+    {
+        if (y >= y_top && y + rh <= y_bot)
+        {
+            draw_text_clip(ed->cv, ix, y + 2, iw, "WORLD / ENVIRONMENT", ED_COL_ACCENT, ED_COL_PANEL, gw);
+        }
+        y += rh + 2;
+
+        if (y >= y_top && y + rh <= y_bot)
+        {
+            draw_text_clip(ed->cv, ix, y + 2, iw, &ed->world.scene_path[0], ED_COL_TEXT_DIM, ED_COL_PANEL, gw);
+        }
+        y += rh + 4;
+
+        if (y >= y_top && y + rh <= y_bot)
+        {
+            if (ui_float_row(ed, ix, y, iw, rh - 2, "Sun", &ed->world.sun_strength, 0.10f, 0.0f, 2.5f, ED_FIELD_ENV_SUN, 0)) { ed->env_dirty = true; }
+        }
+        y += rh;
+        if (y >= y_top && y + rh <= y_bot)
+        {
+            if (ui_float_row(ed, ix, y, iw, rh - 2, "Amb", &ed->world.ambient, 0.05f, 0.0f, 1.0f, ED_FIELD_ENV_AMB, 0)) { ed->env_dirty = true; }
+        }
+        y += rh;
+        if (y >= y_top && y + rh <= y_bot)
+        {
+            if (ui_check(ed, ix, y, iw, rh - 2, "Fog Enabled", ed->world.fog_enabled != 0))
+            {
+                ed->world.fog_enabled = (ed->world.fog_enabled != 0) ? 0 : 1;
+                ed->env_dirty = true;
+            }
+        }
+        y += rh;
+        if (y >= y_top && y + rh <= y_bot)
+        {
+            if (ui_float_row(ed, ix, y, iw, rh - 2, "FogS", &ed->world.fog_start, 2.0f, 1.0f, 200.0f, ED_FIELD_ENV_FOGS, 0, 1)) { ed->env_dirty = true; }
+        }
+        y += rh;
+        if (y >= y_top && y + rh <= y_bot)
+        {
+            if (ui_float_row(ed, ix, y, iw, rh - 2, "FogE", &ed->world.fog_end, 4.0f, 5.0f, 400.0f, ED_FIELD_ENV_FOGE, 0, 1)) { ed->env_dirty = true; }
+        }
+        y += rh + 6;
+
+        /* Sky Presets */
+        if (y >= y_top && y + rh <= y_bot)
+        {
+            draw_text_clip(ed->cv, ix, y + 2, iw, "Sky Preset", ED_COL_ACCENT, ED_COL_PANEL, gw);
+        }
+        y += rh;
+        if (y >= y_top && y + rh <= y_bot)
+        {
+            i32 bw = (iw - 4) / 3;
+            if (ui_btn(ed, ix,            y, bw, rh - 2, "Dusk",  false)) { ed->world.sky_top = gfx_rgb(14, 24, 52);  ed->world.sky_bot = gfx_rgb(46, 68, 106); ed->env_dirty = true; }
+            if (ui_btn(ed, ix + bw + 2,   y, bw, rh - 2, "Day",   false)) { ed->world.sky_top = gfx_rgb(48, 110, 205); ed->world.sky_bot = gfx_rgb(155, 195, 235); ed->env_dirty = true; }
+            if (ui_btn(ed, ix + bw*2 + 4, y, bw, rh - 2, "Night", false)) { ed->world.sky_top = gfx_rgb(6, 10, 22);   ed->world.sky_bot = gfx_rgb(18, 26, 46); ed->env_dirty = true; }
+        }
+        return;
+    }
+
+    /* ---- Case B: Selected Entity Inspector ---- */
+    u64 eh = ed->selected_h;
+    sea::entity_t *e = sea::entity_get(&ed->world, eh);
+    sea::entity_t before = *e;
+    bool mutated = false;
+    u8 *mut_lbl = "Inspector";
+
+    if (y >= y_top && y + rh <= y_bot)
+    {
+        draw_text_clip(ed->cv, ix, y + 2, iw, "ENTITY INSPECTOR", ED_COL_ACCENT, ED_COL_PANEL, gw);
+    }
+    y += rh;
+
+    /* Editable Name box */
+    if (y >= y_top && y + rh <= y_bot)
+    {
+        i32 lw = gw * 6;
+        i32 bx = ix + lw;
+        i32 bw = iw - lw;
+        draw_text_clip(ed->cv, ix, y + (rh - ed->lay.gh) / 2, lw - 2, "Name", ED_COL_TEXT_DIM, ED_COL_PANEL, gw);
+        bool ed_nm = (ed->edit_field == ED_FIELD_NAME && ed->edit_ent_h == eh);
+        u8 nbuf[48];
+        if (ed_nm) { c::snprintf(&nbuf[0], 48, "%s_", &ed->edit_buf[0]); }
+        else       { sea::_copy_str_n(&nbuf[0], 48, &e->name[0]); }
+        u32 ibg = ed_nm ? ED_COL_INPUT_ACT : ED_COL_INPUT;
+        c::canvas_fill_rect((u8 *)ed->cv, (u32)bx, (u32)y, (u32)bw, (u32)(rh - 2), ibg);
+        c::canvas_rect((u8 *)ed->cv, (u32)bx, (u32)y, (u32)bw, (u32)(rh - 2), ed_nm ? ED_COL_ACCENT : ED_COL_BORDER);
+        draw_text_clip(ed->cv, bx + 4, y + (rh - 2 - ed->lay.gh) / 2, bw - 6, &nbuf[0],
+                       ed_nm ? 0xFFFFFFFF : ED_COL_TEXT, ibg, gw);
+        if (ed->lmb_pressed && !ed->ui_consumed_click && pt_in(ed->click_x, ed->click_y, bx, y, bw, rh - 2))
+        {
+            ed->ui_consumed_click = true;
+            if (!ed_nm)
+            {
+                commit_edit_field(ed);
+                begin_edit_field(ed, ED_FIELD_NAME, eh, &e->name[0], false);
+            }
+        }
+    }
+    y += rh + 3;
+
+    /* Transform section */
+    if (y >= y_top && y + rh <= y_bot)
+    {
+        draw_text_clip(ed->cv, ix, y + 2, iw, "-- Transform --", ED_COL_ACCENT, ED_COL_PANEL, gw);
+    }
+    y += rh;
+
+    if (y >= y_top && y + rh <= y_bot && ui_float_row(ed, ix, y, iw, rh - 2, "Pos X", &e->pos.x, 0.5f, -500.0f, 500.0f, ED_FIELD_POS_X, eh)) { mutated = true; mut_lbl = "Move"; }
+    y += rh;
+    if (y >= y_top && y + rh <= y_bot && ui_float_row(ed, ix, y, iw, rh - 2, "Pos Y", &e->pos.y, 0.5f, -500.0f, 500.0f, ED_FIELD_POS_Y, eh)) { mutated = true; mut_lbl = "Move"; }
+    y += rh;
+    if (y >= y_top && y + rh <= y_bot && ui_float_row(ed, ix, y, iw, rh - 2, "Pos Z", &e->pos.z, 0.5f, -500.0f, 500.0f, ED_FIELD_POS_Z, eh)) { mutated = true; mut_lbl = "Move"; }
+    y += rh;
+
+    f32 rx_deg = e->rot.x * RAD2DEG_F32;
+    f32 ry_deg = e->rot.y * RAD2DEG_F32;
+    f32 rz_deg = e->rot.z * RAD2DEG_F32;
+    if (y >= y_top && y + rh <= y_bot && ui_float_row(ed, ix, y, iw, rh - 2, "Rot X", &rx_deg, 15.0f, -360.0f, 360.0f, ED_FIELD_ROT_X, eh, 1)) { e->rot.x = rx_deg * DEG2RAD_F32; mutated = true; mut_lbl = "Rotate"; }
+    y += rh;
+    if (y >= y_top && y + rh <= y_bot && ui_float_row(ed, ix, y, iw, rh - 2, "Rot Y", &ry_deg, 15.0f, -360.0f, 360.0f, ED_FIELD_ROT_Y, eh, 1)) { e->rot.y = ry_deg * DEG2RAD_F32; mutated = true; mut_lbl = "Rotate"; }
+    y += rh;
+    if (y >= y_top && y + rh <= y_bot && ui_float_row(ed, ix, y, iw, rh - 2, "Rot Z", &rz_deg, 15.0f, -360.0f, 360.0f, ED_FIELD_ROT_Z, eh, 1)) { e->rot.z = rz_deg * DEG2RAD_F32; mutated = true; mut_lbl = "Rotate"; }
+    y += rh;
+
+    if (y >= y_top && y + rh <= y_bot && ui_float_row(ed, ix, y, iw, rh - 2, "Scl X", &e->scale.x, 0.1f, 0.01f, 200.0f, ED_FIELD_SCL_X, eh)) { mutated = true; mut_lbl = "Scale"; }
+    y += rh;
+    if (y >= y_top && y + rh <= y_bot && ui_float_row(ed, ix, y, iw, rh - 2, "Scl Y", &e->scale.y, 0.1f, 0.01f, 200.0f, ED_FIELD_SCL_Y, eh)) { mutated = true; mut_lbl = "Scale"; }
+    y += rh;
+    if (y >= y_top && y + rh <= y_bot && ui_float_row(ed, ix, y, iw, rh - 2, "Scl Z", &e->scale.z, 0.1f, 0.01f, 200.0f, ED_FIELD_SCL_Z, eh)) { mutated = true; mut_lbl = "Scale"; }
+    y += rh + 3;
+
+    /* Validated Asset Pickers (Mesh & Texture) */
+    if (y >= y_top && y + rh <= y_bot)
+    {
+        draw_text_clip(ed->cv, ix, y + 2, iw, "-- Mesh & Material --", ED_COL_ACCENT, ED_COL_PANEL, gw);
+    }
+    y += rh;
+
+    i32 arrow_w = gw + 10;
+    i32 lbl_w   = gw * 5;
+    i32 val_w   = iw - lbl_w - arrow_w * 2 - 4;
+    if (y >= y_top && y + rh <= y_bot)
+    {
+        u8 *mname = (e->mesh_h != 0) ? assets_name(&ed->assets, e->mesh_h) : "none";
+        draw_text_clip(ed->cv, ix, y + (rh - ed->lay.gh) / 2, lbl_w, "Mesh", ED_COL_TEXT_DIM, ED_COL_PANEL, gw);
+        if (ui_btn(ed, ix + lbl_w, y, arrow_w, rh - 2, "<", false))
+        {
+            e->use_handles = 1;
+            e->mesh_h = cycle_asset_kind(&ed->assets, ASSET_MESH, e->mesh_h, -1, true);
+            e->flags  = (e->mesh_h != 0) ? (e->flags | SEA_ENT_HAS_MESH) : (e->flags & (~SEA_ENT_HAS_MESH));
+            mutated = true; mut_lbl = "Set Mesh";
+        }
+        draw_text_clip(ed->cv, ix + lbl_w + arrow_w + 4, y + (rh - ed->lay.gh) / 2, val_w - 6, mname, ED_COL_TEXT, ED_COL_PANEL, gw);
+        if (ui_btn(ed, ix + iw - arrow_w, y, arrow_w, rh - 2, ">", false))
+        {
+            e->use_handles = 1;
+            e->mesh_h = cycle_asset_kind(&ed->assets, ASSET_MESH, e->mesh_h, 1, true);
+            e->flags  = (e->mesh_h != 0) ? (e->flags | SEA_ENT_HAS_MESH) : (e->flags & (~SEA_ENT_HAS_MESH));
+            mutated = true; mut_lbl = "Set Mesh";
+        }
+    }
+    y += rh;
+
+    if (y >= y_top && y + rh <= y_bot)
+    {
+        u8 *tname = (e->tex_h != 0) ? assets_name(&ed->assets, e->tex_h) : "flat";
+        draw_text_clip(ed->cv, ix, y + (rh - ed->lay.gh) / 2, lbl_w, "Tex", ED_COL_TEXT_DIM, ED_COL_PANEL, gw);
+        if (ui_btn(ed, ix + lbl_w, y, arrow_w, rh - 2, "<", false))
+        {
+            e->use_handles = 1;
+            e->tex_h = cycle_asset_kind(&ed->assets, ASSET_TEX, e->tex_h, -1, true);
+            mutated = true; mut_lbl = "Set Tex";
+        }
+        draw_text_clip(ed->cv, ix + lbl_w + arrow_w + 4, y + (rh - ed->lay.gh) / 2, val_w - 6, tname, ED_COL_TEXT, ED_COL_PANEL, gw);
+        if (ui_btn(ed, ix + iw - arrow_w, y, arrow_w, rh - 2, ">", false))
+        {
+            e->use_handles = 1;
+            e->tex_h = cycle_asset_kind(&ed->assets, ASSET_TEX, e->tex_h, 1, true);
+            mutated = true; mut_lbl = "Set Tex";
+        }
+    }
+    y += rh;
+
+    /* Quick Tint Swatches */
+    if (y >= y_top && y + rh <= y_bot)
+    {
+        u32 sw_cols[8];
+        sw_cols[0] = 0xFFFFFFFF; sw_cols[1] = 0xFFFF6666; sw_cols[2] = 0xFFFFCC66; sw_cols[3] = 0xFF66EE88;
+        sw_cols[4] = 0xFF55CCFF; sw_cols[5] = 0xFFAA88FF; sw_cols[6] = 0xFFD8C4A8; sw_cols[7] = 0xFF667080;
+        draw_text_clip(ed->cv, ix, y + (rh - ed->lay.gh) / 2, lbl_w, "Tint", ED_COL_TEXT_DIM, ED_COL_PANEL, gw);
+        i32 sw_sz = (iw - lbl_w - 14) / 8;
+        if (sw_sz > rh - 4) { sw_sz = rh - 4; }
+        if (sw_sz < 10)     { sw_sz = 10; }
+        for (i32 si = 0; si < 8; si++)
+        {
+            i32 sx = ix + lbl_w + si * (sw_sz + 2);
+            i32 sy = y + (rh - sw_sz) / 2;
+            c::canvas_fill_rect((u8 *)ed->cv, (u32)sx, (u32)sy, (u32)sw_sz, (u32)sw_sz, sw_cols[si]);
+            c::canvas_rect((u8 *)ed->cv, (u32)sx, (u32)sy, (u32)sw_sz, (u32)sw_sz,
+                           (e->color == sw_cols[si]) ? 0xFFFFFF00 : ED_COL_BORDER);
+            if (ed->lmb_pressed && !ed->ui_consumed_click && pt_in(ed->click_x, ed->click_y, sx, sy, sw_sz, sw_sz))
+            {
+                ed->ui_consumed_click = true;
+                e->color = sw_cols[si];
+                mutated = true; mut_lbl = "Tint";
+            }
+        }
+    }
+    y += rh;
+
+    if (y >= y_top && y + rh <= y_bot && ui_float_row(ed, ix, y, iw, rh - 2, "Spec",  &e->specular,  0.1f, 0.0f, 2.0f,   ED_FIELD_MAT_SPEC,  eh)) { mutated = true; mut_lbl = "Material"; }
+    y += rh;
+    if (y >= y_top && y + rh <= y_bot && ui_float_row(ed, ix, y, iw, rh - 2, "Shine", &e->shininess, 8.0f, 2.0f, 128.0f, ED_FIELD_MAT_SHINE, eh, 0)) { mutated = true; mut_lbl = "Material"; }
+    y += rh;
+    if (y >= y_top && y + rh <= y_bot && ui_float_row(ed, ix, y, iw, rh - 2, "Emit",  &e->emission,  0.1f, 0.0f, 2.0f,   ED_FIELD_MAT_EMIT,  eh)) { mutated = true; mut_lbl = "Material"; }
+    y += rh + 3;
+
+    /* Light Component section */
+    if (y >= y_top && y + rh <= y_bot)
+    {
+        draw_text_clip(ed->cv, ix, y + 2, iw, "-- Light --", ED_COL_ACCENT, ED_COL_PANEL, gw);
+    }
+    y += rh;
+
+    bool has_lgt = ((e->flags & SEA_ENT_HAS_LIGHT) != 0 && e->light_type != SEA_LIGHT_NONE);
+    if (y >= y_top && y + rh <= y_bot)
+    {
+        if (ui_check(ed, ix, y, iw, rh - 2, "Light Enabled", has_lgt && e->light_enabled != 0))
+        {
+            if (!has_lgt)
+            {
+                sea::entity_set_light(e, SEA_LIGHT_POINT, e->light_color != 0 ? e->light_color : 0xFFFFDD88, 1.5f, 14.0f);
+            }
+            else
+            {
+                e->light_enabled = (e->light_enabled != 0) ? 0 : 1;
+            }
+            mutated = true; mut_lbl = "Light";
+        }
+    }
+    y += rh;
+
+    if (has_lgt)
+    {
+        if (y >= y_top && y + rh <= y_bot)
+        {
+            i32 bw = (iw - 4) / 3;
+            if (ui_btn(ed, ix,            y, bw, rh - 2, "Pt",   e->light_type == SEA_LIGHT_POINT)) { e->light_type = SEA_LIGHT_POINT; mutated = true; mut_lbl = "Light Type"; }
+            if (ui_btn(ed, ix + bw + 2,   y, bw, rh - 2, "Dir",  e->light_type == SEA_LIGHT_DIR))   { e->light_type = SEA_LIGHT_DIR;   mutated = true; mut_lbl = "Light Type"; }
+            if (ui_btn(ed, ix + bw*2 + 4, y, bw, rh - 2, "Spot", e->light_type == SEA_LIGHT_SPOT))  { e->light_type = SEA_LIGHT_SPOT;  mutated = true; mut_lbl = "Light Type"; }
+        }
+        y += rh;
+        if (y >= y_top && y + rh <= y_bot && ui_float_row(ed, ix, y, iw, rh - 2, "Inten", &e->light_intensity, 0.2f, 0.0f, 8.0f,   ED_FIELD_LIGHT_INT, eh)) { mutated = true; mut_lbl = "Light"; }
+        y += rh;
+        if (y >= y_top && y + rh <= y_bot && ui_float_row(ed, ix, y, iw, rh - 2, "Rad",   &e->light_radius,    2.0f, 0.5f, 128.0f, ED_FIELD_LIGHT_RAD, eh, 1)) { mutated = true; mut_lbl = "Light"; }
+        y += rh;
+        if (y >= y_top && y + rh <= y_bot)
+        {
+            u32 lcols[6];
+            lcols[0] = 0xFFFFEECC; lcols[1] = 0xFFFFAA55; lcols[2] = 0xFF55DDFF;
+            lcols[3] = 0xFF66FF88; lcols[4] = 0xFFFF66AA; lcols[5] = 0xFFFFFFFF;
+            draw_text_clip(ed->cv, ix, y + (rh - ed->lay.gh) / 2, lbl_w, "LCol", ED_COL_TEXT_DIM, ED_COL_PANEL, gw);
+            i32 sw_sz = (iw - lbl_w - 10) / 6;
+            if (sw_sz > rh - 4) { sw_sz = rh - 4; }
+            for (i32 si = 0; si < 6; si++)
+            {
+                i32 sx = ix + lbl_w + si * (sw_sz + 2);
+                i32 sy = y + (rh - sw_sz) / 2;
+                c::canvas_fill_rect((u8 *)ed->cv, (u32)sx, (u32)sy, (u32)sw_sz, (u32)sw_sz, lcols[si]);
+                c::canvas_rect((u8 *)ed->cv, (u32)sx, (u32)sy, (u32)sw_sz, (u32)sw_sz,
+                               (e->light_color == lcols[si]) ? 0xFFFFFF00 : ED_COL_BORDER);
+                if (ed->lmb_pressed && !ed->ui_consumed_click && pt_in(ed->click_x, ed->click_y, sx, sy, sw_sz, sw_sz))
+                {
+                    ed->ui_consumed_click = true;
+                    e->light_color = lcols[si];
+                    mutated = true; mut_lbl = "Light Col";
+                }
+            }
+        }
+        y += rh;
+    }
+
+    y += 3;
+    /* Flags section */
+    if (y >= y_top && y + rh <= y_bot)
+    {
+        draw_text_clip(ed->cv, ix, y + 2, iw, "-- Flags --", ED_COL_ACCENT, ED_COL_PANEL, gw);
+    }
+    y += rh;
+
+    if (y >= y_top && y + rh <= y_bot)
+    {
+        i32 hw = iw / 2;
+        if (ui_check(ed, ix,      y, hw, rh - 2, "Visible", e->visible != 0 && (e->flags & SEA_ENT_VISIBLE) != 0))
+        {
+            bool nv = !(e->visible != 0 && (e->flags & SEA_ENT_VISIBLE) != 0);
+            e->visible = nv ? 1 : 0;
+            e->flags   = nv ? (e->flags | SEA_ENT_VISIBLE) : (e->flags & (~SEA_ENT_VISIBLE));
+            mutated = true; mut_lbl = "Flags";
+        }
+        if (ui_check(ed, ix + hw, y, hw, rh - 2, "Static", (e->flags & SEA_ENT_STATIC) != 0))
+        {
+            e->flags = e->flags ^ SEA_ENT_STATIC;
+            mutated = true; mut_lbl = "Flags";
+        }
+    }
+    y += rh;
+    if (y >= y_top && y + rh <= y_bot)
+    {
+        i32 hw = iw / 2;
+        if (ui_check(ed, ix,      y, hw, rh - 2, "Collide", (e->flags & SEA_ENT_COLLIDABLE) != 0))
+        {
+            e->flags = e->flags ^ SEA_ENT_COLLIDABLE;
+            mutated = true; mut_lbl = "Flags";
+        }
+        if (ui_check(ed, ix + hw, y, hw, rh - 2, "Locked", (e->flags & SEA_ENT_LOCKED) != 0))
+        {
+            e->flags = e->flags ^ SEA_ENT_LOCKED;
+            mutated = true; mut_lbl = "Flags";
+        }
+    }
+
+    if (mutated)
+    {
+        sea::undo_push_edit(&ed->undo, eh, &before, e, mut_lbl);
+    }
+}
+
+void draw_statusbar(editor_t *ed)
+{
+    i32 cw = (i32)ed->cv->w;
+    i32 ch = (i32)ed->cv->h;
+    i32 sh = ed->lay.sb_h;
+    i32 sy = ch - sh;
+    i32 gw = ed->lay.gw;
+
+    c::canvas_fill_rect((u8 *)ed->cv, 0, (u32)sy, (u32)cw, (u32)sh, ED_COL_HEADER);
+    c::canvas_hline((u8 *)ed->cv, 0, (u32)sy, (u32)cw, ED_COL_BORDER);
+
+    if (ed->toast_timer > 0.0f && ed->toast[0] != 0)
+    {
+        draw_text_clip(ed->cv, ed->lay.pad, sy + (sh - ed->lay.gh) / 2, cw - ed->lay.pad * 2,
+                       &ed->toast[0], ed->toast_col, ED_COL_HEADER, gw);
+        return;
+    }
+
+    u8 *hint = "LMB:Pick/Gizmo | RMB:Look | WASD/QE:Move | Wheel:Dolly | 1/2/3:Mov/Rot/Scl | F:Focus | Ctrl+D/Del | Ctrl+Z/Y | Ctrl+S:Save | F5:Play | Ctrl+Q:Quit";
+    if (ed->mode == SEA_ED_MODE_FLY)
+    {
+        hint = "FLY MODE | Mouse:Look | WASD/QE/Shift:Fly | Tab/F6/Esc:Return to EDIT";
+    }
+    else if (ed->mode == SEA_ED_MODE_PLAY)
+    {
+        hint = "PLAY MODE | Mouse:Look | WASD/Space/Shift:Walk | R:Test-Spawn | F5/Esc:Stop & Restore Scene";
+    }
+    draw_text_clip(ed->cv, ed->lay.pad, sy + (sh - ed->lay.gh) / 2, cw - ed->lay.pad * 2,
+                   hint, ED_COL_TEXT_DIM, ED_COL_HEADER, gw);
+}
+
+/* ---- Event Pump (Exact Canvas-Local Coords + Full ASCII Text Queue) ---- */
+
+void poll_editor_events(editor_t *ed)
+{
+    bool prev_lmb = ed->lmb_down;
+    ed->lmb_pressed       = false;
+    ed->lmb_released      = false;
+    ed->ui_consumed_click = false;
+    ed->typed_count       = 0;
+
+    input::begin_frame();
+
+    event_t ev;
+    while (c::event_poll_mask(c::task_events(), INPUT_EVENT_MASK, (u8 *)&ev) != EV_NONE)
+    {
+        input::handle(&ev);
+
+        if (ev.type == EV_MOUSE_MOVE && ed->cv)
+        {
+            ed->mx = (i32)ev.payload.mouse_move.x_abs - (i32)ed->cv->x;
+            ed->my = (i32)ev.payload.mouse_move.y_abs - (i32)ed->cv->y;
+        }
+        else if (ev.type == EV_MOUSE_BUTTON && ed->cv)
+        {
+            i32 cx = (i32)ev.payload.mouse_buttons.x - (i32)ed->cv->x;
+            i32 cy = (i32)ev.payload.mouse_buttons.y - (i32)ed->cv->y;
+            ed->mx = cx;
+            ed->my = cy;
+            if (ev.payload.mouse_buttons.button == 0 && ev.payload.mouse_buttons.pressed != 0)
+            {
+                ed->lmb_pressed = true;
+                ed->click_x     = cx;
+                ed->click_y     = cy;
+            }
+        }
+        else if (ev.type == EV_KEY_PRESS)
+        {
+            u8 asc = ev.payload.keys.ascii;
+            if (asc >= 32 && asc <= 126 && ed->typed_count < 32)
+            {
+                ed->typed_chars[ed->typed_count++] = asc;
+            }
+        }
+    }
+
+    ed->lmb_down = input::mouse_down(0);
+    ed->rmb_down = input::mouse_down(1);
+    ed->mmb_down = input::mouse_down(2);
+    if (prev_lmb && !ed->lmb_down)
+    {
+        ed->lmb_released = true;
+    }
+}
+
+void process_text_field_typing(editor_t *ed)
+{
+    if (ed->edit_field == ED_FIELD_NONE) { return; }
+
+    if (input::pressed(SC_ESCAPE))
+    {
+        cancel_edit_field(ed);
+        return;
+    }
+    if (input::pressed(SC_ENTER))
+    {
+        commit_edit_field(ed);
+        return;
+    }
+    if (input::pressed(SC_BACKSPACE))
+    {
+        if (ed->edit_len > 0)
+        {
+            ed->edit_len--;
+            ed->edit_buf[ed->edit_len] = 0;
+        }
+    }
+
+    for (u32 i = 0; i < ed->typed_count; i++)
+    {
+        u8 ch = ed->typed_chars[i];
+        bool ok = false;
+        if (ed->edit_numeric)
+        {
+            ok = ((ch >= '0' && ch <= '9') || ch == '.' || ch == '-');
+        }
+        else
+        {
+            ok = ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+                  (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' || ch == '.');
+        }
+        if (ok && ed->edit_len < 30)
+        {
+            ed->edit_buf[ed->edit_len++] = ch;
+            ed->edit_buf[ed->edit_len]   = 0;
+        }
+    }
+}
+
+/* ---- Viewport Blit + 3D Overlays ---- */
+
+void blit_viewport(editor_t *ed)
+{
+    if (!ed || !ed->cv || !ed->r.color_buf) { return; }
+
+    i32 vx = ed->lay.vp_x;
+    i32 vy = ed->lay.vp_y;
+    i32 vw = ed->lay.vp_w;
+    i32 vh = ed->lay.vp_h;
+
+    if (vx < 0 || vy < 0 || vx + vw > (i32)ed->cv->w || vy + vh > (i32)ed->cv->h)
+    {
+        return;
+    }
+
+    u32 *dst = ed->cv->buf + (u64)vy * (u64)ed->cv->stride + (u64)vx;
+    u32 dst_stride = (u32)ed->cv->stride;
+
+    if ((u32)vw == ed->r.w && (u32)vh == ed->r.h)
+    {
+        simd::blit_rect_u32(ed->cv->buf, dst_stride, (u32)vx, (u32)vy,
+                            ed->r.color_buf, ed->r.w, 0, 0, ed->r.w, ed->r.h);
+    }
+    else if (ed->r.w > 0 && ed->r.h > 0 &&
+             ((u32)vw == ed->r.w * 2) && ((u32)vh == ed->r.h * 2))
+    {
+        c::blit_scaled_sse2((u8 *)dst, dst_stride * 4, ed->r.color_buf, ed->r.w, ed->r.w, ed->r.h, 2);
+    }
+    else
+    {
+        c::blit_stretch_u32(dst, dst_stride, (u32)vw, (u32)vh,
+                            ed->r.color_buf, ed->r.w, ed->r.w, ed->r.h);
+    }
+}
+
+/* ---- Main Viewport Interaction (Camera, Picking, Gizmo Drag) ---- */
+
+void update_viewport_interaction(editor_t *ed)
+{
+    i32 vx = ed->lay.vp_x;
+    i32 vy = ed->lay.vp_y;
+    i32 vw = ed->lay.vp_w;
+    i32 vh = ed->lay.vp_h;
+    bool in_vp = pt_in(ed->mx, ed->my, vx, vy, vw, vh);
+
+    /* FLY & PLAY modes: captured FPS camera */
+    if (ed->mode == SEA_ED_MODE_FLY || ed->mode == SEA_ED_MODE_PLAY)
+    {
+        if (ed->mouse_locked)
+        {
+            if (input::focus_lost() || c::win_get_mouse_capture((u8 *)ed->win) == 0)
+            {
+                ed->mouse_locked = false;
+            }
+            else if (ed->skip_mouse_frame)
+            {
+                ed->skip_mouse_frame = false;
+            }
+            else
+            {
+                f32 dyaw   =  (f32)input::mouse_dx() * 0.0035f;
+                f32 dpitch = -(f32)input::mouse_dy() * 0.0035f;
+                if (dyaw != 0.0f || dpitch != 0.0f)
+                {
+                    gfx_camera_f32_rotate(&ed->cam, dyaw, dpitch);
+                }
+            }
+        }
+        else if (ed->lmb_pressed && !ed->ui_consumed_click && in_vp)
+        {
+            c::win_set_mouse_capture((u8 *)ed->win, 1);
+            ed->mouse_locked     = (c::win_get_mouse_capture((u8 *)ed->win) != 0);
+            ed->skip_mouse_frame = true;
+        }
+
+        sea::_cam_apply_key_movement(&ed->cam, ed->dt, 8.0f);
+
+        /* Play-mode quick test spawn so user can see Play mutations cleanly wiped on stop! */
+        if (ed->mode == SEA_ED_MODE_PLAY && input::pressed(SC_R))
+        {
+            vec3_f32_t sp = vec3_f32_add(ed->cam.pos, vec3_f32_mul_scalar(ed->cam.forward, 4.5f));
+            sea::spawn_named(&ed->world, "mesh_sphere", "tex_cyber",
+                             sp, vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFF66FFEE);
+            assets_play_named(&ed->assets, "sfx_spawn", 180, 0, false);
+        }
+        return;
+    }
+
+    /* EDIT mode camera navigation (disabled while typing into a field) */
+    if (ed->edit_field == ED_FIELD_NONE)
+    {
+        if (ed->rmb_down)
+        {
+            f32 dyaw   =  (f32)input::mouse_dx() * 0.0045f;
+            f32 dpitch = -(f32)input::mouse_dy() * 0.0045f;
+            if (dyaw != 0.0f || dpitch != 0.0f)
+            {
+                gfx_camera_f32_rotate(&ed->cam, dyaw, dpitch);
+            }
+        }
+        else if (ed->mmb_down)
+        {
+            f32 pan = 0.025f;
+            ed->cam.pos = vec3_f32_sub(ed->cam.pos, vec3_f32_mul_scalar(ed->cam.right, (f32)input::mouse_dx() * pan));
+            ed->cam.pos = vec3_f32_add(ed->cam.pos, vec3_f32_mul_scalar(ed->cam.up,    (f32)input::mouse_dy() * pan));
+        }
+
+        if (in_vp && input::wheel() != 0)
+        {
+            gfx_camera_f32_move_forward(&ed->cam, (f32)input::wheel() * 1.35f);
+        }
+
+        if (!ctrl_down())
+        {
+            sea::_cam_apply_key_movement(&ed->cam, ed->dt, 9.0f);
+        }
+    }
+
+    /* Update Gizmo Hover & Drag */
+    bool has_sel = sea::entity_valid(&ed->world, ed->selected_h);
+    if (ed->gizmo.dragging)
+    {
+        if (ed->lmb_down)
+        {
+            sea::gizmo_update_drag(&ed->gizmo, &ed->world, &ed->cam,
+                                   ed->mx, ed->my, vx, vy, vw, vh, ctrl_down());
+        }
+        if (ed->lmb_released || !ed->lmb_down)
+        {
+            sea::entity_t bef;
+            u64 eh = 0;
+            if (sea::gizmo_end_drag(&ed->gizmo, &bef, &eh) && sea::entity_valid(&ed->world, eh))
+            {
+                u8 *lbl = (ed->gizmo.mode == SEA_GIZMO_ROTATE) ? "Rotate" :
+                          ((ed->gizmo.mode == SEA_GIZMO_SCALE) ? "Scale" : "Move");
+                sea::undo_push_edit(&ed->undo, eh, &bef, sea::entity_get(&ed->world, eh), lbl);
+            }
+        }
+        return;
+    }
+
+    ed->gizmo.hover_axis = SEA_AXIS_NONE;
+    if (has_sel && in_vp && !ed->rmb_down && !ed->mmb_down)
+    {
+        sea::entity_t *se = sea::entity_get(&ed->world, ed->selected_h);
+        if ((se->flags & SEA_ENT_LOCKED) == 0)
+        {
+            ed->gizmo.hover_axis = sea::gizmo_hit_test(&ed->gizmo, se->pos, &ed->cam,
+                                                       ed->mx, ed->my, vx, vy, vw, vh);
+        }
+    }
+
+    /* LMB Click inside Viewport -> Gizmo Drag OR Exact 3D Pick */
+    if (ed->lmb_pressed && !ed->ui_consumed_click && pt_in(ed->click_x, ed->click_y, vx, vy, vw, vh))
+    {
+        commit_edit_field(ed);
+
+        if (has_sel)
+        {
+            sea::entity_t *se = sea::entity_get(&ed->world, ed->selected_h);
+            u8 hit_ax = sea::gizmo_hit_test(&ed->gizmo, se->pos, &ed->cam,
+                                            ed->click_x, ed->click_y, vx, vy, vw, vh);
+            if (hit_ax != SEA_AXIS_NONE &&
+                sea::gizmo_begin_drag(&ed->gizmo, &ed->world, ed->selected_h, hit_ax, &ed->cam,
+                                      ed->click_x, ed->click_y, vx, vy, vw, vh))
+            {
+                return;
+            }
+        }
+
+        sea::pick_hit_t hit;
+        if (sea::pick_entity(&ed->world, &ed->cam, ed->click_x - vx, ed->click_y - vy, vw, vh, &hit))
+        {
+            ed->selected_h = hit.ent_h;
+            ed->inspector_scroll = 0;
+        }
+        else
+        {
+            ed->selected_h = 0;
+        }
+    }
+}
+
+/* ---- Global Keyboard Shortcuts ---- */
+
+void handle_shortcuts(editor_t *ed)
+{
+    /* Ctrl+Q exits cleanly from any mode */
+    if (ctrl_down() && input::pressed(SC_Q))
+    {
+        ed->running = false;
+        return;
+    }
+
+    if (ed->edit_field != ED_FIELD_NONE)
+    {
+        process_text_field_typing(ed);
+        return;
+    }
+
+    if (input::pressed(SC_F5))
+    {
+        set_mode(ed, (ed->mode == SEA_ED_MODE_PLAY) ? SEA_ED_MODE_EDIT : SEA_ED_MODE_PLAY);
+        return;
+    }
+    if (input::pressed(SC_F6) || (input::pressed(SC_TAB) && ed->mode != SEA_ED_MODE_PLAY))
+    {
+        set_mode(ed, (ed->mode == SEA_ED_MODE_FLY) ? SEA_ED_MODE_EDIT : SEA_ED_MODE_FLY);
+        return;
+    }
+    if (input::pressed(SC_ESCAPE))
+    {
+        if (ed->mode != SEA_ED_MODE_EDIT)
+        {
+            set_mode(ed, SEA_ED_MODE_EDIT);
+        }
+        else if (ed->selected_h != 0)
+        {
+            ed->selected_h = 0;
+        }
+        return;
+    }
+
+    if (ed->mode != SEA_ED_MODE_EDIT) { return; }
+
+    /* Ctrl shortcuts */
+    if (ctrl_down())
+    {
+        if (input::pressed(SC_S)) { action_save(ed); return; }
+        if (input::pressed(SC_R)) { action_reload(ed); return; }
+        if (input::pressed(SC_D)) { action_duplicate(ed); return; }
+        if (input::pressed(SC_Z))
+        {
+            u8 lbl[32];
+            if (sea::undo_undo(&ed->undo, &ed->world, &ed->selected_h, &lbl[0], 32))
+            {
+                u8 msg[64];
+                c::snprintf(&msg[0], 64, "Undid: %s", &lbl[0]);
+                set_toast(ed, &msg[0], ED_COL_ACCENT, 1.8f);
+            }
+            return;
+        }
+        if (input::pressed(SC_Y))
+        {
+            u8 lbl[32];
+            if (sea::undo_redo(&ed->undo, &ed->world, &ed->selected_h, &lbl[0], 32))
+            {
+                u8 msg[64];
+                c::snprintf(&msg[0], 64, "Redid: %s", &lbl[0]);
+                set_toast(ed, &msg[0], ED_COL_ACCENT, 1.8f);
+            }
+            return;
+        }
+        return;
+    }
+
+    /* Non-Ctrl EDIT shortcuts (only when NOT flying with RMB held) */
+    if (!ed->rmb_down)
+    {
+        if (input::pressed(SC_1)) { ed->gizmo.mode = SEA_GIZMO_TRANSLATE; }
+        if (input::pressed(SC_2)) { ed->gizmo.mode = SEA_GIZMO_ROTATE; }
+        if (input::pressed(SC_3)) { ed->gizmo.mode = SEA_GIZMO_SCALE; }
+        if (input::pressed(SC_F)) { action_focus_selected(ed); }
+        if (input::pressed(SC_DELETE)) { action_delete(ed); }
+        if (input::pressed(SC_G)) { ed->show_grid = !ed->show_grid; }
+        if (input::pressed(SC_F2)) { ed->show_outliner  = !ed->show_outliner;  compute_layout(ed); sync_viewport_renderer(ed); }
+        if (input::pressed(SC_F3)) { ed->show_inspector = !ed->show_inspector; compute_layout(ed); sync_viewport_renderer(ed); }
+    }
+}
+
+/* ---- Editor Lifecycle ---- */
+
+bool init(editor_t *ed, u8 *scene_path = "/projects/sea/assets/starter.scene")
+{
+    if (!ed) { return false; }
+    c::memset((u8 *)ed, 0, sizeof(editor_t));
+
+    u32 scr_w = (u32)c::wm_get_width();
+    u32 scr_h = (u32)c::wm_get_height();
+    u32 bar_h = c::font_cell_h();
+    if (bar_h == 0) { bar_h = 16; }
+
+    u32 win_w = (scr_w > 160) ? (scr_w - 80) : 1280;
+    u32 win_h = (scr_h > bar_h * 4) ? (scr_h - bar_h * 3) : 800;
+    if (win_w > 1800) { win_w = 1800; }
+    if (win_h > 1000) { win_h = 1000; }
+
+    ed->win = (window_t *)c::win_create((u16)win_w, (u16)win_h);
+    if (!ed->win) { return false; }
+
+    c::win_set_title((u8 *)ed->win, "Sea 3D Scene Editor (MOSL)");
+    if (scr_w > 0 && scr_h > 0)
+    {
+        u16 wx = (scr_w > (u32)ed->win->w) ? (u16)((scr_w - (u32)ed->win->w) / 2) : 0;
+        u32 avail_h = (scr_h > bar_h) ? (scr_h - bar_h) : scr_h;
+        u16 wy = (avail_h > (u32)ed->win->h) ? (u16)(bar_h + (avail_h - (u32)ed->win->h) / 2) : (u16)bar_h;
+        c::win_move((u8 *)ed->win, wx, wy);
+    }
+
+    ed->cv = (canvas_t *)c::win_canvas((u8 *)ed->win);
+    if (!ed->cv)
+    {
+        c::win_destroy((u8 *)ed->win);
+        ed->win = (window_t *)(0);
+        return false;
+    }
+
+    ed->mode           = SEA_ED_MODE_EDIT;
+    ed->render_div     = 2;
+    ed->show_outliner  = true;
+    ed->show_inspector = true;
+    ed->show_grid      = true;
+    compute_layout(ed);
+
+    u32 rw = (u32)ed->lay.vp_w / ed->render_div;
+    u32 rh = (u32)ed->lay.vp_h / ed->render_div;
+    if (rw < 64) { rw = 64; }
+    if (rh < 64) { rh = 64; }
+
+    if (!sea::renderer_init(&ed->r, rw, rh) ||
+        !sea::world_init(&ed->world, SEA_MAX_ENTITIES) ||
+        !sea::undo_init(&ed->undo, SEA_UNDO_MAX))
+    {
+        sea::undo_destroy(&ed->undo);
+        sea::world_shutdown(&ed->world);
+        sea::renderer_shutdown(&ed->r);
+        c::win_destroy((u8 *)ed->win);
+        ed->win = (window_t *)(0);
+        return false;
+    }
+
+    mixer_init(&ed->mixer, AOT_MIXER_DEFAULT_RATE, AOT_MIXER_MAX_VOICES, true);
+    if (!assets_init(&ed->assets, 128, &ed->mixer))
+    {
+        mixer_shutdown(&ed->mixer);
+        sea::undo_destroy(&ed->undo);
+        sea::world_shutdown(&ed->world);
+        sea::renderer_shutdown(&ed->r);
+        c::win_destroy((u8 *)ed->win);
+        ed->win = (window_t *)(0);
+        return false;
+    }
+
+    sea::world_bind_assets(&ed->world, &ed->assets);
+    ed->world.sync_env = 1;
+    register_default_assets(&ed->assets);
+
+    f32 aspect = (f32)ed->lay.vp_w / (f32)ed->lay.vp_h;
+    gfx_camera_f32_init(&ed->cam, vec3_f32(0.0f, 4.5f, 13.5f), 65.0f, aspect, 0.15f, 160.0f);
+    sea::gizmo_init(&ed->gizmo);
+
+    if (scene_path && scene_path[0] != 0 && sea::scene_load_fpfs(&ed->world, &ed->cam, scene_path))
+    {
+        set_toast(ed, "Loaded starter.scene -- click objects or drag gizmos!", ED_COL_OK, 3.0f);
+    }
+    else
+    {
+        build_fallback_scene(ed);
+        set_toast(ed, "Created default scene (Ctrl+S to save)", ED_COL_ACCENT, 3.0f);
+    }
+
+    /* Pre-select HeroCube (or first non-static entity) so Gizmo & Inspector are live immediately */
+    for (u32 i = 1; i < ed->world.ents.top; i++)
+    {
+        if ((ed->world.ents.gen[i] & 1) == 0) { continue; }
+        sea::entity_t *e = (sea::entity_t *)pool_at(&ed->world.ents, i);
+        if (c::strcmp(&e->name[0], "HeroCube") == 0)
+        {
+            ed->selected_h = ((u64)ed->world.ents.gen[i] << 32) | (u64)i;
+            break;
+        }
+        if (ed->selected_h == 0 && (e->flags & SEA_ENT_STATIC) == 0)
+        {
+            ed->selected_h = ((u64)ed->world.ents.gen[i] << 32) | (u64)i;
+        }
+    }
+
+    sea::undo_clear(&ed->undo);
+    glib::frame_init(&ed->frame, ed->win, 0);
+    ed->dt      = 0.016f;
+    ed->running = true;
+    input::reset();
+    return true;
+}
+
+void shutdown(editor_t *ed)
+{
+    if (!ed) { return; }
+    if (ed->win)
+    {
+        c::win_set_mouse_capture((u8 *)ed->win, 0);
+    }
+    if (ed->play_snap)
+    {
+        c::free(ed->play_snap);
+        ed->play_snap     = (u8 *)(0);
+        ed->play_snap_len = 0;
+    }
+    mixer_shutdown(&ed->mixer);
+    sea::undo_destroy(&ed->undo);
+    sea::world_shutdown(&ed->world);
+    assets_destroy(&ed->assets);
+    sea::renderer_shutdown(&ed->r);
+    if (ed->win)
+    {
+        c::win_destroy((u8 *)ed->win);
+        ed->win = (window_t *)(0);
+    }
+    ed->cv      = (canvas_t *)(0);
+    ed->running = false;
+}
+
+void run(u8 *scene_path = "/projects/sea/assets/starter.scene")
+{
+    editor_t *ed = (editor_t *)c::calloc(1, sizeof(editor_t));
+    if (!ed)
+    {
+        "SEA EDITOR: out of memory.\n";
+        return;
+    }
+    if (!init(ed, scene_path))
+    {
+        "SEA EDITOR: failed to initialize.\n";
+        c::free((u8 *)ed);
+        return;
+    }
+
+    while (ed->running)
+    {
+        if (c::win_should_close((u8 *)ed->win) != 0)
+        {
+            ed->running = false;
+            break;
+        }
+
+        ed->cv = (canvas_t *)c::win_canvas((u8 *)ed->win);
+        ed->frame.canvas = ed->cv;
+        if (!ed->cv || (ed->win->flags & WF_MINIMIZED) != 0 || ed->cv->w < 128 || ed->cv->h < 128)
+        {
+            c::task_yield();
+            continue;
+        }
+
+        compute_layout(ed);
+        sync_viewport_renderer(ed);
+
+        glib::frame_begin(&ed->frame);
+        u64 dt_us = ed->frame.delta_us;
+        if (ed->frame_count == 0 && dt_us < 1000) { dt_us = 16667; }
+        if (dt_us < 100)    { dt_us = 100; }
+        if (dt_us > 100000) { dt_us = 100000; }
+        ed->frame_us = dt_us;
+        ed->dt       = (f32)dt_us * 0.000001f;
+        f32 inst_fps = 1000000.0f / (f32)dt_us;
+        ed->fps      = (ed->frame_count == 0) ? inst_fps : (ed->fps * 0.85f + inst_fps * 0.15f);
+        ed->frame_count++;
+        if (ed->toast_timer > 0.0f)
+        {
+            ed->toast_timer = ed->toast_timer - ed->dt;
+            if (ed->toast_timer < 0.0f) { ed->toast_timer = 0.0f; }
+        }
+
+        poll_editor_events(ed);
+        handle_shortcuts(ed);
+        if (!ed->running) { break; }
+
+        /* Draw & handle docked UI first so UI clicks consume click before viewport picking */
+        draw_and_handle_toolbar(ed);
+        draw_and_handle_outliner(ed);
+        draw_and_handle_inspector(ed);
+        draw_statusbar(ed);
+
+        /* Viewport interaction (gizmo, picking, camera) */
+        update_viewport_interaction(ed);
+
+        /* Render 3D scene into offscreen renderer & blit into center viewport */
+        sea::render_world(&ed->r, &ed->world, &ed->cam);
+        blit_viewport(ed);
+
+        /* Draw 3D editor overlays strictly clipped to viewport */
+        i32 vx = ed->lay.vp_x;
+        i32 vy = ed->lay.vp_y;
+        i32 vw = ed->lay.vp_w;
+        i32 vh = ed->lay.vp_h;
+
+        if (ed->mode == SEA_ED_MODE_EDIT)
+        {
+            mat4_f32_t vp;
+            gfx_camera_f32_get_vp(&ed->cam, &vp);
+
+            if (ed->show_grid)
+            {
+                sea::draw_world_grid(ed->cv, &vp, vx, vy, vw, vh, 10, 2.0f);
+            }
+            sea::draw_light_icons(ed->cv, &ed->world, &vp, vx, vy, vw, vh, ed->selected_h);
+
+            if (sea::entity_valid(&ed->world, ed->selected_h))
+            {
+                sea::draw_selection_obb(ed->cv, &ed->world, ed->selected_h, &vp, vx, vy, vw, vh);
+                sea::entity_t *se = sea::entity_get(&ed->world, ed->selected_h);
+                if ((se->flags & SEA_ENT_LOCKED) == 0)
+                {
+                    sea::gizmo_render(&ed->gizmo, ed->cv, se->pos, &ed->cam, vx, vy, vw, vh);
+                }
+            }
+        }
+        else
+        {
+            /* Center crosshair in FLY / PLAY modes */
+            u32 cx = (u32)(vx + vw / 2);
+            u32 cy = (u32)(vy + vh / 2);
+            c::canvas_hline((u8 *)ed->cv, cx - 10, cy, 7, 0xFFE8FFF0);
+            c::canvas_hline((u8 *)ed->cv, cx + 4,  cy, 7, 0xFFE8FFF0);
+            c::canvas_vline((u8 *)ed->cv, cx, cy - 10, 7, 0xFFE8FFF0);
+            c::canvas_vline((u8 *)ed->cv, cx, cy + 4,  7, 0xFFE8FFF0);
+        }
+
+        ed->cv->has_dirty = true;
+        ed->cv->dirty_x   = 0;
+        ed->cv->dirty_y   = 0;
+        ed->cv->dirty_w   = ed->cv->w;
+        ed->cv->dirty_h   = ed->cv->h;
+
+        mixer_pump(&ed->mixer);
+        glib::frame_end(&ed->frame);
+    }
+
+    shutdown(ed);
+    c::free((u8 *)ed);
+}
+
+} // namespace sea_ed
+
+#ifndef SEA_EDITOR_NO_AUTORUN
+sea_ed::run();
+#endif

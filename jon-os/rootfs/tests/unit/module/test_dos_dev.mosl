@@ -322,6 +322,69 @@ void test_dos_dev_suite()
     _check_hex((i64)vga->planes[0x30000 + 0x201], 0x41, "dos_vga_wm1: plane 3 copied byte 0x101 -> 0x201");
     _check_hex((i64)vga->latches[2], 0x30, "dos_vga_wm1: final byte latches[2] loaded with 0x30");
 
+    // 12. EGA Mode 0x0D (320x200x16): geometry, latch safety, Keen palette, 4-bitplane render, pel panning
+    vm->regs.rax = 0x000D;
+    dos::bios_int10(vm, vga);
+    _check_hex((i64)vga->video_mode, 0x0D, "dos_ega: INT 10h AX=000Dh sets Mode 0x0D");
+    _check_eq((i64)vga->planar_mode, 1, "dos_ega: Mode 0x0D enables planar_mode");
+    _check_eq((i64)vga->slat_mode, 1, "dos_ega: Mode 0x0D arms SLAT planar trap");
+    _check_hex((i64)vga->crtc[0x12], 0x8F, "dos_ega: Mode 0x0D crtc[0x12] == 0x8F (200-line)");
+    _check_eq((i64)vga->crtc[0x13], 20, "dos_ega: Mode 0x0D crtc[0x13] == 20 (40 B/row)");
+    _check_eq((i64)dos::gpa_read16(&vm->mem, 0x044A), 40, "dos_ega: BDA cols == 40");
+    _check_eq((i64)dos::gpa_read16(&vm->mem, 0x044C), 8192, "dos_ega: BDA page_size == 8192");
+    _check_eq((i64)dos::gpa_read16(&vm->mem, 0x0485), 8, "dos_ega: BDA char_h == 8");
+    _check_hex((i64)dos::gpa_read8(&vm->mem, 0x0487), 0x60, "dos_ega: BDA 0x0487 EGA/VGA active");
+
+    // Latch safety: single-plane Map Mask in Mode 0x0D must stay trapped (slat_mode == 1)
+    dos::vga_port_out(vm, vga, 0x3C4, 0x02);
+    dos::vga_port_out(vm, vga, 0x3C5, 0x01);
+    _check_eq((i64)vga->slat_mode, 1, "dos_ega: single-plane Map Mask keeps SLAT trapped for latches");
+
+    // Keen 4-6 normal palette via INT 10h AX=1002h ({0..7, 24..31, border=0})
+    u8 keen_pal[17] = { 0, 1, 2, 3, 4, 5, 6, 7, 24, 25, 26, 27, 28, 29, 30, 31, 0 };
+    dos::gpa_copy_in(&vm->mem, 0x30000, keen_pal, 17);
+    vga->page_dirty = 0;
+    vm->regs.cr0 = 0;
+    dos::hv_set_real_seg(&vm->regs.es, 0x3000, 0);
+    vm->regs.rdx = 0;
+    vm->regs.rax = 0x1002;
+    dos::bios_int10(vm, vga);
+    _check(vga->page_dirty != 0, "dos_ega: INT 10h AX=1002h marks page_dirty");
+
+    // Encode 9 pixels across planes 0..3:
+    //   px0=15(white), px1=6(brown), px2=12(bright red), px7=1(blue), px8=10(bright green)
+    vga->planes[0x00000 + 0] = 0x81; // bit7(15), bit0(1)
+    vga->planes[0x10000 + 0] = 0xC0; // bit7(15), bit6(6)
+    vga->planes[0x20000 + 0] = 0xE0; // bit7(15), bit6(6), bit5(12)
+    vga->planes[0x30000 + 0] = 0xA0; // bit7(15), bit5(12)
+    vga->planes[0x00000 + 1] = 0x00;
+    vga->planes[0x10000 + 1] = 0x80; // px8=10 (bit1 + bit3)
+    vga->planes[0x20000 + 1] = 0x00;
+    vga->planes[0x30000 + 1] = 0x80;
+
+    u32 *efb = (u32 *)c::pmm_alloc_pages(300);
+    _check(efb != nullptr, "dos_ega: allocated EGA render buffer");
+    dos::vga_render_to_argb(vm, vga, efb, 320, 200);
+    _check_hex((i64)efb[0], 0xFFFFFFFF, "dos_ega: px0 color 15 (Keen attr=31) -> pure white");
+    _check_hex((i64)efb[1], 0xFFAA5500, "dos_ega: px1 color 6 (Keen attr=6) -> EGA brown");
+    _check_hex((i64)efb[2], 0xFFFF5555, "dos_ega: px2 color 12 (Keen attr=28) -> bright red");
+    _check_hex((i64)efb[7], 0xFF0000AA, "dos_ega: px7 color 1 -> dark blue");
+    _check_hex((i64)efb[8], 0xFF55FF55, "dos_ega: px8 color 10 (Keen attr=26) -> bright green");
+
+    // 2x scaled 640x400 Mode 0x0D render check
+    dos::vga_render_to_argb(vm, vga, efb, 640, 400);
+    _check_hex((i64)efb[0], 0xFFFFFFFF, "dos_ega: 2x scale (0,0) white");
+    _check_hex((i64)efb[640 + 2], 0xFFAA5500, "dos_ega: 2x scale (2,1) brown");
+
+    // Horizontal Pel Panning (attr[0x13] = 2): shifts scanline left by 2 pixels
+    dos::vga_port_in(vm, vga, 0x3DA);
+    dos::vga_port_out(vm, vga, 0x3C0, 0x33);
+    dos::vga_port_out(vm, vga, 0x3C0, 0x02);
+    dos::vga_render_to_argb(vm, vga, efb, 320, 200);
+    _check_hex((i64)efb[0], 0xFFFF5555, "dos_ega: pel_pan=2 shifts px2 (bright red) to x=0");
+    _check_hex((i64)efb[6], 0xFF55FF55, "dos_ega: pel_pan=2 shifts byte1 px8 (bright green) to x=6");
+    c::pmm_free_bulk((u8 *)efb, 300);
+
     dos::dos_vm_destroy(vm);
     u64 pages_after = c::pmm_free_pages();
     _check_eq((i64)pages_after, (i64)pages_before, "dos_dev: zero PMM page leaks after destroy");

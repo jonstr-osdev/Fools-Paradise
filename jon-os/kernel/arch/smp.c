@@ -162,6 +162,140 @@ void cpu_simd_init_ap(void)
     cpu_xsetbv(0, xcr0);
 }
 
+/* ---- Intel HWP / Enhanced SpeedStep CPU P-state boost (bare metal only) ---- */
+
+#define MSR_PLATFORM_INFO        0x000000CEu
+#define MSR_IA32_PERF_STATUS     0x00000198u
+#define MSR_IA32_PERF_CTL        0x00000199u
+#define MSR_IA32_MISC_ENABLE     0x000001A0u
+#define MSR_IA32_ENERGY_PERF_BIAS 0x000001B0u
+#define MSR_IA32_PM_ENABLE       0x00000770u
+#define MSR_IA32_HWP_CAPABILITIES 0x00000771u
+#define MSR_IA32_HWP_REQUEST     0x00000774u
+
+static uint8_t  _pstate_mode = 0;    /* 0 = none/VM, 1 = HWP, 2 = EST */
+static uint64_t _pstate_req  = 0;
+static uint8_t  _pstate_epb  = 0;
+
+static void _pstate_apply_current_cpu(void)
+{
+    if (_pstate_mode == 1)
+    {
+        if ((cpu_rdmsr(MSR_IA32_PM_ENABLE) & 1ULL) == 0)
+        {
+            cpu_wrmsr(MSR_IA32_PM_ENABLE, 1ULL);
+        }
+        cpu_wrmsr(MSR_IA32_HWP_REQUEST, _pstate_req);
+    }
+    else if (_pstate_mode == 2)
+    {
+        uint64_t misc = cpu_rdmsr(MSR_IA32_MISC_ENABLE);
+        if ((misc & (1ULL << 16)) == 0)
+        {
+            cpu_wrmsr(MSR_IA32_MISC_ENABLE, misc | (1ULL << 16));
+        }
+        cpu_wrmsr(MSR_IA32_PERF_CTL, _pstate_req);
+    }
+    if (_pstate_epb)
+    {
+        cpu_wrmsr(MSR_IA32_ENERGY_PERF_BIAS, 0ULL);
+    }
+}
+
+void cpu_pstate_init_bsp(void)
+{
+    _pstate_mode = 0;
+    _pstate_req  = 0;
+    _pstate_epb  = 0;
+
+    uint32_t max_leaf = 0, ebx0 = 0, ecx0 = 0, edx0 = 0;
+    cpu_cpuid(0, 0, &max_leaf, &ebx0, &ecx0, &edx0);
+    if (ebx0 != 0x756E6547u || edx0 != 0x49656E69u || ecx0 != 0x6C65746Eu)
+    {
+        return; /* non-Intel CPU */
+    }
+    if (max_leaf < 1)
+    {
+        return;
+    }
+
+    uint32_t eax1 = 0, ebx1 = 0, ecx1 = 0, edx1 = 0;
+    cpu_cpuid(1, 0, &eax1, &ebx1, &ecx1, &edx1);
+    if ((ecx1 & (1u << 31)) != 0)
+    {
+        return; /* running under a hypervisor (QEMU/KVM/WHPX) -- skip P-state MSRs */
+    }
+
+    uint32_t eax6 = 0, ebx6 = 0, ecx6 = 0, edx6 = 0;
+    if (max_leaf >= 6)
+    {
+        cpu_cpuid(6, 0, &eax6, &ebx6, &ecx6, &edx6);
+    }
+
+    if (max_leaf >= 6 && (ecx6 & (1u << 3)) != 0)
+    {
+        _pstate_epb = 1;
+    }
+
+    /* Prefer Intel Hardware P-States (HWP, Skylake+) */
+    if (max_leaf >= 6 && (eax6 & (1u << 7)) != 0)
+    {
+        if ((cpu_rdmsr(MSR_IA32_PM_ENABLE) & 1ULL) == 0)
+        {
+            cpu_wrmsr(MSR_IA32_PM_ENABLE, 1ULL);
+        }
+        uint64_t caps    = cpu_rdmsr(MSR_IA32_HWP_CAPABILITIES);
+        uint8_t  highest = (uint8_t)(caps & 0xFFu);
+        uint8_t  guar    = (uint8_t)((caps >> 8) & 0xFFu);
+        uint8_t  lowest  = (uint8_t)((caps >> 24) & 0xFFu);
+        if (highest > 0 && highest >= lowest)
+        {
+            uint8_t min_p = (guar >= lowest && guar <= highest) ? guar : lowest;
+            /* min=guaranteed, max=highest turbo, desired=0 (autonomous), EPP=0 (performance) */
+            _pstate_mode = 1;
+            _pstate_req  = (uint64_t)min_p | ((uint64_t)highest << 8);
+            _pstate_apply_current_cpu();
+
+            uint32_t cur_mhz = (uint32_t)((cpu_rdmsr(MSR_IA32_PERF_STATUS) >> 8) & 0xFFu) * 100u;
+            dbg_serial("CPU:PSTATE HWP min=");
+            dbg_hex32(min_p);
+            dbg_serial(" max=");
+            dbg_hex32(highest);
+            dbg_serial(" mhz=");
+            dbg_hex32(cur_mhz);
+            dbg_serial("\r\n");
+            return;
+        }
+    }
+
+    /* Fallback: Enhanced Intel SpeedStep (EST) */
+    if ((ecx1 & (1u << 7)) != 0)
+    {
+        uint8_t max_ratio = (uint8_t)((cpu_rdmsr(MSR_PLATFORM_INFO) >> 8) & 0xFFu);
+        if (max_ratio >= 8 && max_ratio <= 60)
+        {
+            _pstate_mode = 2;
+            _pstate_req  = (uint64_t)max_ratio << 8;
+            _pstate_apply_current_cpu();
+
+            uint32_t cur_mhz = (uint32_t)((cpu_rdmsr(MSR_IA32_PERF_STATUS) >> 8) & 0xFFu) * 100u;
+            dbg_serial("CPU:PSTATE EST ratio=");
+            dbg_hex32(max_ratio);
+            dbg_serial(" mhz=");
+            dbg_hex32(cur_mhz);
+            dbg_serial("\r\n");
+        }
+    }
+}
+
+void cpu_pstate_init_ap(void)
+{
+    if (_pstate_mode != 0 || _pstate_epb != 0)
+    {
+        _pstate_apply_current_cpu();
+    }
+}
+
 int cpu_has_sse2(void)
 {
     return (int)_feat_sse2;
@@ -228,8 +362,9 @@ static void _ap_idle_loop(void);
 
 void smp_ap_entry(cpu_t *cpu)
 {
-    /* Mirror BSP's XSAVE/AVX and PAT/MTRR configuration on this AP. */
+    /* Mirror BSP's XSAVE/AVX, P-state turbo, and PAT/MTRR configuration on this AP. */
     cpu_simd_init_ap();
+    cpu_pstate_init_ap();
     mtrr_sync_ap();
 
     /* set up this AP's LAPIC */

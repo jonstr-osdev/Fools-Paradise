@@ -86,6 +86,8 @@ void smp_set_bsp_jit_poll(uint32_t val);
 extern volatile uint8_t g_use_xsave;
 void cpu_simd_init_bsp(void);
 void cpu_simd_init_ap(void);
+void cpu_pstate_init_bsp(void);
+void cpu_pstate_init_ap(void);
 int  cpu_has_sse2(void);
 int  cpu_has_sse41(void);
 int  cpu_has_avx(void);

@@ -1,0 +1,377 @@
+/*************************************************************************************//*
+/
+/  Sea 3D Synchronous Command Bus & Leak-Free Undo/Redo Stack -- Phase 3
+/   - Zero async client/server races, zero calloc leaks, zero UB pointer casts
+/   - Unified Create / Duplicate / Delete / Edit commands using full entity_t snapshots
+/   - Automatic handle remapping when Undo/Redo recreates a deleted entity slot
+/   - Exact dirty tracking via saved_cursor (undoing back to save clears '*')
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_SEA_UNDO
+#define MOSL_SEA_UNDO
+
+#include "/lib/sea/scene.mosl"
+
+#define SEA_UNDO_MAX    128
+#define SEA_UNDO_EDIT   1
+#define SEA_UNDO_CREATE 2
+#define SEA_UNDO_DELETE 3
+
+namespace sea
+{
+
+struct undo_entry_t {
+    u32      kind;
+    u32      _pad;
+    u64      ent_h;
+    entity_t before;
+    entity_t after;
+    u8       label[32];
+};
+
+struct undo_stack_t {
+    undo_entry_t *entries;
+    u32           cap;
+    u32           count;
+    u32           cursor;
+    i32           saved_cursor;
+};
+
+bool undo_init(undo_stack_t *u, u32 cap = SEA_UNDO_MAX)
+{
+    if (!u || cap == 0)
+    {
+        return false;
+    }
+    c::memset((u8 *)u, 0, sizeof(undo_stack_t));
+    u->entries = (undo_entry_t *)c::calloc((u64)cap, sizeof(undo_entry_t));
+    if (!u->entries)
+    {
+        return false;
+    }
+    u->cap          = cap;
+    u->count        = 0;
+    u->cursor       = 0;
+    u->saved_cursor = 0;
+    return true;
+}
+
+void undo_destroy(undo_stack_t *u)
+{
+    if (!u)
+    {
+        return;
+    }
+    if (u->entries)
+    {
+        c::free((u8 *)u->entries);
+    }
+    c::memset((u8 *)u, 0, sizeof(undo_stack_t));
+}
+
+void undo_clear(undo_stack_t *u)
+{
+    if (!u)
+    {
+        return;
+    }
+    u->count        = 0;
+    u->cursor       = 0;
+    u->saved_cursor = 0;
+}
+
+void undo_mark_saved(undo_stack_t *u)
+{
+    if (u)
+    {
+        u->saved_cursor = (i32)u->cursor;
+    }
+}
+
+bool undo_is_dirty(undo_stack_t *u)
+{
+    if (!u)
+    {
+        return false;
+    }
+    return ((i32)u->cursor != u->saved_cursor);
+}
+
+bool undo_can_undo(undo_stack_t *u)
+{
+    return (u && u->entries && u->cursor > 0);
+}
+
+bool undo_can_redo(undo_stack_t *u)
+{
+    return (u && u->entries && u->cursor < u->count);
+}
+
+void _undo_remap_handle(undo_stack_t *u, u64 old_h, u64 new_h)
+{
+    if (!u || !u->entries || old_h == 0 || old_h == new_h)
+    {
+        return;
+    }
+    for (u32 i = 0; i < u->count; i++)
+    {
+        if (u->entries[i].ent_h == old_h)
+        {
+            u->entries[i].ent_h = new_h;
+        }
+    }
+}
+
+undo_entry_t *_undo_alloc_slot(undo_stack_t *u)
+{
+    if (!u || !u->entries || u->cap == 0)
+    {
+        return (undo_entry_t *)(0);
+    }
+
+    /* Discard redo tail above cursor */
+    if ((i32)u->cursor < u->saved_cursor)
+    {
+        u->saved_cursor = -1;
+    }
+    u->count = u->cursor;
+
+    /* If full, drop oldest entry cleanly without leaking memory */
+    if (u->count >= u->cap)
+    {
+        c::memmove((u8 *)&u->entries[0], (u8 *)&u->entries[1], (u64)(u->cap - 1) * sizeof(undo_entry_t));
+        u->count  = u->cap - 1;
+        u->cursor = u->count;
+        if (u->saved_cursor >= 0)
+        {
+            u->saved_cursor--;
+        }
+    }
+
+    undo_entry_t *slot = &u->entries[u->cursor];
+    c::memset((u8 *)slot, 0, sizeof(undo_entry_t));
+    u->cursor++;
+    u->count = u->cursor;
+    return slot;
+}
+
+//# Record a property/transform edit if before != after.
+bool undo_push_edit(undo_stack_t *u, u64 ent_h, entity_t *before, entity_t *after, u8 *label)
+{
+    if (!u || ent_h == 0 || !before || !after)
+    {
+        return false;
+    }
+    if (c::memcmp((u8 *)before, (u8 *)after, sizeof(entity_t)) == 0)
+    {
+        return false;
+    }
+
+    undo_entry_t *e = _undo_alloc_slot(u);
+    if (!e)
+    {
+        return false;
+    }
+    e->kind   = SEA_UNDO_EDIT;
+    e->ent_h  = ent_h;
+    e->before = *before;
+    e->after  = *after;
+    _copy_str_n(&e->label[0], 32, label ? label : "Edit");
+    return true;
+}
+
+bool undo_push_create(undo_stack_t *u, u64 ent_h, entity_t *created, u8 *label)
+{
+    if (!u || ent_h == 0 || !created)
+    {
+        return false;
+    }
+    undo_entry_t *e = _undo_alloc_slot(u);
+    if (!e)
+    {
+        return false;
+    }
+    e->kind  = SEA_UNDO_CREATE;
+    e->ent_h = ent_h;
+    e->after = *created;
+    _copy_str_n(&e->label[0], 32, label ? label : "Create");
+    return true;
+}
+
+bool undo_push_delete(undo_stack_t *u, u64 ent_h, entity_t *deleted, u8 *label)
+{
+    if (!u || ent_h == 0 || !deleted)
+    {
+        return false;
+    }
+    undo_entry_t *e = _undo_alloc_slot(u);
+    if (!e)
+    {
+        return false;
+    }
+    e->kind   = SEA_UNDO_DELETE;
+    e->ent_h  = ent_h;
+    e->before = *deleted;
+    _copy_str_n(&e->label[0], 32, label ? label : "Delete");
+    return true;
+}
+
+/* ---- High-Level Synchronous CRUD Commands ---- */
+
+//# Spawn an entity from template and push undoable CREATE entry.
+u64 cmd_create_entity(undo_stack_t *u, world_t *w, entity_t *tmpl, u8 *label)
+{
+    if (!w || !tmpl)
+    {
+        return 0;
+    }
+    u64 nh = pool_alloc(&w->ents);
+    if (nh == 0)
+    {
+        return 0;
+    }
+    entity_t *dst = (entity_t *)pool_get(&w->ents, nh);
+    *dst = *tmpl;
+    if (u)
+    {
+        undo_push_create(u, nh, dst, label ? label : "Create");
+    }
+    return nh;
+}
+
+//# Duplicate an existing entity with offset and push undoable CREATE entry.
+u64 cmd_duplicate_entity(undo_stack_t *u, world_t *w, u64 src_h, vec3_f32_t offset)
+{
+    u64 nh = duplicate_entity(w, src_h, offset);
+    if (nh == 0)
+    {
+        return 0;
+    }
+    if (u)
+    {
+        undo_push_create(u, nh, entity_get(w, nh), "Duplicate");
+    }
+    return nh;
+}
+
+//# Delete an existing entity and push undoable DELETE entry.
+bool cmd_delete_entity(undo_stack_t *u, world_t *w, u64 ent_h)
+{
+    if (!w || !entity_valid(w, ent_h))
+    {
+        return false;
+    }
+    entity_t snap = *entity_get(w, ent_h);
+    if (!despawn(w, ent_h))
+    {
+        return false;
+    }
+    if (u)
+    {
+        undo_push_delete(u, ent_h, &snap, "Delete");
+    }
+    return true;
+}
+
+/* ---- Undo / Redo Execution ---- */
+
+//# Undo the last command; updates *sel_h and writes action label into out_label (optional).
+bool undo_undo(undo_stack_t *u, world_t *w, u64 *sel_h, u8 *out_label = (u8 *)(0), u32 lbl_cap = 0)
+{
+    if (!undo_can_undo(u) || !w)
+    {
+        return false;
+    }
+
+    u->cursor--;
+    undo_entry_t *e = &u->entries[u->cursor];
+    if (out_label && lbl_cap > 0)
+    {
+        _copy_str_n(out_label, lbl_cap, &e->label[0]);
+    }
+
+    if (e->kind == SEA_UNDO_EDIT)
+    {
+        if (entity_valid(w, e->ent_h))
+        {
+            *entity_get(w, e->ent_h) = e->before;
+            if (sel_h) { *sel_h = e->ent_h; }
+        }
+    }
+    else if (e->kind == SEA_UNDO_CREATE)
+    {
+        if (entity_valid(w, e->ent_h))
+        {
+            despawn(w, e->ent_h);
+        }
+        if (sel_h && *sel_h == e->ent_h)
+        {
+            *sel_h = 0;
+        }
+    }
+    else if (e->kind == SEA_UNDO_DELETE)
+    {
+        u64 old_h = e->ent_h;
+        u64 nh    = pool_alloc(&w->ents);
+        if (nh != 0)
+        {
+            *entity_get(w, nh) = e->before;
+            _undo_remap_handle(u, old_h, nh);
+            if (sel_h) { *sel_h = nh; }
+        }
+    }
+    return true;
+}
+
+//# Redo the next command; updates *sel_h and writes action label into out_label (optional).
+bool undo_redo(undo_stack_t *u, world_t *w, u64 *sel_h, u8 *out_label = (u8 *)(0), u32 lbl_cap = 0)
+{
+    if (!undo_can_redo(u) || !w)
+    {
+        return false;
+    }
+
+    undo_entry_t *e = &u->entries[u->cursor];
+    u->cursor++;
+    if (out_label && lbl_cap > 0)
+    {
+        _copy_str_n(out_label, lbl_cap, &e->label[0]);
+    }
+
+    if (e->kind == SEA_UNDO_EDIT)
+    {
+        if (entity_valid(w, e->ent_h))
+        {
+            *entity_get(w, e->ent_h) = e->after;
+            if (sel_h) { *sel_h = e->ent_h; }
+        }
+    }
+    else if (e->kind == SEA_UNDO_CREATE)
+    {
+        u64 old_h = e->ent_h;
+        u64 nh    = pool_alloc(&w->ents);
+        if (nh != 0)
+        {
+            *entity_get(w, nh) = e->after;
+            _undo_remap_handle(u, old_h, nh);
+            if (sel_h) { *sel_h = nh; }
+        }
+    }
+    else if (e->kind == SEA_UNDO_DELETE)
+    {
+        if (entity_valid(w, e->ent_h))
+        {
+            despawn(w, e->ent_h);
+        }
+        if (sel_h && *sel_h == e->ent_h)
+        {
+            *sel_h = 0;
+        }
+    }
+    return true;
+}
+
+} // namespace sea
+
+#endif

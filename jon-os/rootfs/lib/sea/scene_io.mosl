@@ -1,0 +1,616 @@
+/*************************************************************************************//*
+/
+/  Sea 3D Scene Serialization & Atomic FPFS Persistence (Phase 1)
+/   - Human-readable SEA_SCENE v1 text format (zero JSON parser bloat)
+/   - Full round-trip for Sky, Env/Sun/Fog, Camera, Asset declarations, and Entities
+/   - Also powers Play-mode in-memory snapshot/restore (F5) with zero leftover mutations
+/   - Atomic FPFS write via c::fpfs_save_path_if (never clears dirty on failure!)
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_SEA_SCENE_IO
+#define MOSL_SEA_SCENE_IO
+
+#include "/lib/sea/scene.mosl"
+
+namespace sea
+{
+
+struct _sbuf_t {
+    u8  *data;
+    u32  len;
+    u32  cap;
+    bool oom;
+};
+
+void _sbuf_init(_sbuf_t *sb, u32 cap)
+{
+    sb->data = (u8 *)c::malloc((u64)cap);
+    sb->len  = 0;
+    sb->cap  = sb->data ? cap : 0;
+    sb->oom  = (sb->data == (u8 *)(0));
+    if (sb->data)
+    {
+        sb->data[0] = 0;
+    }
+}
+
+void _sbuf_append(_sbuf_t *sb, u8 *s)
+{
+    if (!sb || sb->oom || !s)
+    {
+        return;
+    }
+
+    u32 slen = (u32)c::strlen(s);
+    if (sb->len + slen + 1 > sb->cap)
+    {
+        u32 ncap = (sb->cap > 0) ? (sb->cap * 2) : 4096;
+        while (ncap < sb->len + slen + 1)
+        {
+            ncap = ncap * 2;
+        }
+        u8 *nb = (u8 *)c::realloc(sb->data, (u64)ncap);
+        if (!nb)
+        {
+            sb->oom = true;
+            return;
+        }
+        sb->data = nb;
+        sb->cap  = ncap;
+    }
+
+    c::memcpy(sb->data + sb->len, s, (u64)slen);
+    sb->len = sb->len + slen;
+    sb->data[sb->len] = 0;
+}
+
+void _sbuf_f32(_sbuf_t *sb, f32 v)
+{
+    u8 tmp[32];
+    fmt_f32(&tmp[0], 32, v, 3);
+    _sbuf_append(sb, &tmp[0]);
+}
+
+void _sbuf_hex32(_sbuf_t *sb, u32 v)
+{
+    u8 tmp[16];
+    u8 *hex = "0123456789ABCDEF";
+    tmp[0] = '0';
+    tmp[1] = 'x';
+    for (i32 i = 0; i < 8; i++)
+    {
+        u32 nib = (v >> (u32)((7 - i) * 4)) & 0xF;
+        tmp[2 + i] = hex[nib];
+    }
+    tmp[10] = 0;
+    _sbuf_append(sb, &tmp[0]);
+}
+
+void _sbuf_sanitized(_sbuf_t *sb, u8 *s, u8 *fallback)
+{
+    if (!s || s[0] == 0)
+    {
+        _sbuf_append(sb, fallback);
+        return;
+    }
+    u8 clean[64];
+    u32 i = 0;
+    while (i < 63 && s[i] != 0)
+    {
+        u8 ch = s[i];
+        if (ch <= 32 || ch > 126)
+        {
+            ch = '_';
+        }
+        clean[i] = ch;
+        i++;
+    }
+    clean[i] = 0;
+    _sbuf_append(sb, &clean[0]);
+}
+
+u32 _parse_hex32(u8 **pp)
+{
+    if (!pp || !*pp)
+    {
+        return 0;
+    }
+    u8 *p = std::skip_hspace(*pp);
+    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X'))
+    {
+        p += 2;
+    }
+    u32 val = 0;
+    while (*p != 0)
+    {
+        u8 ch = *p;
+        u32 d = 0;
+        if (ch >= '0' && ch <= '9')      { d = (u32)(ch - '0'); }
+        else if (ch >= 'a' && ch <= 'f') { d = (u32)(ch - 'a' + 10); }
+        else if (ch >= 'A' && ch <= 'F') { d = (u32)(ch - 'A' + 10); }
+        else { break; }
+        val = (val << 4) | d;
+        p++;
+    }
+    *pp = p;
+    return val;
+}
+
+bool _parse_token(u8 **pp, u8 *out, u32 cap)
+{
+    if (!pp || !*pp || !out || cap == 0)
+    {
+        return false;
+    }
+    u8 *p = std::skip_hspace(*pp);
+    u32 n = 0;
+    while (*p != 0 && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n')
+    {
+        if (n + 1 < cap)
+        {
+            out[n++] = *p;
+        }
+        p++;
+    }
+    out[n] = 0;
+    *pp = p;
+    return n > 0;
+}
+
+//# Serialize world + camera into a heap-allocated SEA_SCENE v1 text buffer (caller frees).
+u8 *scene_serialize(world_t *w, gfx_camera_f32_t *cam, u32 *out_len)
+{
+    if (!w)
+    {
+        if (out_len) { *out_len = 0; }
+        return (u8 *)(0);
+    }
+
+    _sbuf_t sb;
+    _sbuf_init(&sb, 4096);
+    if (sb.oom)
+    {
+        if (out_len) { *out_len = 0; }
+        return (u8 *)(0);
+    }
+
+    _sbuf_append(&sb, "SEA_SCENE 1\n");
+
+    _sbuf_append(&sb, "SKY ");
+    _sbuf_hex32(&sb, w->sky_top);
+    _sbuf_append(&sb, " ");
+    _sbuf_hex32(&sb, w->sky_bot);
+    _sbuf_append(&sb, "\n");
+
+    _sbuf_append(&sb, "ENV ");
+    _sbuf_f32(&sb, w->sun_dir.x); _sbuf_append(&sb, " ");
+    _sbuf_f32(&sb, w->sun_dir.y); _sbuf_append(&sb, " ");
+    _sbuf_f32(&sb, w->sun_dir.z); _sbuf_append(&sb, " ");
+    _sbuf_f32(&sb, w->sun_strength); _sbuf_append(&sb, " ");
+    _sbuf_f32(&sb, w->ambient); _sbuf_append(&sb, " ");
+    _sbuf_append(&sb, (w->fog_enabled != 0) ? "1 " : "0 ");
+    _sbuf_hex32(&sb, w->fog_color); _sbuf_append(&sb, " ");
+    _sbuf_f32(&sb, w->fog_start); _sbuf_append(&sb, " ");
+    _sbuf_f32(&sb, w->fog_end); _sbuf_append(&sb, "\n");
+
+    if (cam)
+    {
+        _sbuf_append(&sb, "CAM ");
+        _sbuf_f32(&sb, cam->pos.x); _sbuf_append(&sb, " ");
+        _sbuf_f32(&sb, cam->pos.y); _sbuf_append(&sb, " ");
+        _sbuf_f32(&sb, cam->pos.z); _sbuf_append(&sb, " ");
+        _sbuf_f32(&sb, cam->yaw);   _sbuf_append(&sb, " ");
+        _sbuf_f32(&sb, cam->pitch); _sbuf_append(&sb, " ");
+        _sbuf_f32(&sb, cam->fov_deg); _sbuf_append(&sb, "\n");
+    }
+
+    u8 numbuf[32];
+    for (u32 i = 1; i < w->ents.top; i++)
+    {
+        if ((w->ents.gen[i] & 1) == 0)
+        {
+            continue;
+        }
+        entity_t *e = (entity_t *)pool_at(&w->ents, i);
+
+        _sbuf_append(&sb, "ENT\n");
+
+        _sbuf_append(&sb, "  NAME ");
+        _sbuf_sanitized(&sb, &e->name[0], "Entity");
+        _sbuf_append(&sb, "\n");
+
+        if (e->archetype[0] != 0)
+        {
+            _sbuf_append(&sb, "  ARCH ");
+            _sbuf_sanitized(&sb, &e->archetype[0], "none");
+            _sbuf_append(&sb, "\n");
+        }
+
+        u8 *mname = (e->use_handles != 0 && w->assets && e->mesh_h != 0) ? assets_name(w->assets, e->mesh_h) : "";
+        u8 *tname = (e->use_handles != 0 && w->assets && e->tex_h != 0)  ? assets_name(w->assets, e->tex_h)  : "";
+        _sbuf_append(&sb, "  MESH ");
+        _sbuf_sanitized(&sb, mname, "none");
+        _sbuf_append(&sb, "\n");
+        _sbuf_append(&sb, "  TEX ");
+        _sbuf_sanitized(&sb, tname, "none");
+        _sbuf_append(&sb, "\n");
+
+        _sbuf_append(&sb, "  POS ");
+        _sbuf_f32(&sb, e->pos.x); _sbuf_append(&sb, " ");
+        _sbuf_f32(&sb, e->pos.y); _sbuf_append(&sb, " ");
+        _sbuf_f32(&sb, e->pos.z); _sbuf_append(&sb, "\n");
+
+        _sbuf_append(&sb, "  ROT ");
+        _sbuf_f32(&sb, e->rot.x * RAD2DEG_F32); _sbuf_append(&sb, " ");
+        _sbuf_f32(&sb, e->rot.y * RAD2DEG_F32); _sbuf_append(&sb, " ");
+        _sbuf_f32(&sb, e->rot.z * RAD2DEG_F32); _sbuf_append(&sb, "\n");
+
+        _sbuf_append(&sb, "  SCL ");
+        _sbuf_f32(&sb, e->scale.x); _sbuf_append(&sb, " ");
+        _sbuf_f32(&sb, e->scale.y); _sbuf_append(&sb, " ");
+        _sbuf_f32(&sb, e->scale.z); _sbuf_append(&sb, "\n");
+
+        _sbuf_append(&sb, "  COL ");
+        _sbuf_hex32(&sb, e->color);
+        _sbuf_append(&sb, "\n");
+
+        _sbuf_append(&sb, "  MAT ");
+        _sbuf_f32(&sb, e->specular);  _sbuf_append(&sb, " ");
+        _sbuf_f32(&sb, e->shininess); _sbuf_append(&sb, " ");
+        _sbuf_f32(&sb, e->emission);  _sbuf_append(&sb, " ");
+        _sbuf_f32(&sb, e->roughness); _sbuf_append(&sb, "\n");
+
+        u32 fl = e->flags;
+        if (e->visible != 0) { fl = fl | SEA_ENT_VISIBLE; }
+        else                 { fl = fl & (~SEA_ENT_VISIBLE); }
+        _sbuf_append(&sb, "  FLAGS ");
+        _sbuf_hex32(&sb, fl);
+        _sbuf_append(&sb, "\n");
+
+        c::snprintf(&numbuf[0], 32, "%u %u ", (u64)e->light_type, (u64)e->light_enabled);
+        _sbuf_append(&sb, "  LIGHT ");
+        _sbuf_append(&sb, &numbuf[0]);
+        _sbuf_hex32(&sb, e->light_color); _sbuf_append(&sb, " ");
+        _sbuf_f32(&sb, e->light_intensity); _sbuf_append(&sb, " ");
+        _sbuf_f32(&sb, e->light_radius); _sbuf_append(&sb, " ");
+        _sbuf_f32(&sb, e->light_dir.x); _sbuf_append(&sb, " ");
+        _sbuf_f32(&sb, e->light_dir.y); _sbuf_append(&sb, " ");
+        _sbuf_f32(&sb, e->light_dir.z); _sbuf_append(&sb, " ");
+        _sbuf_f32(&sb, e->light_spot_deg); _sbuf_append(&sb, "\n");
+
+        _sbuf_append(&sb, "END\n");
+    }
+
+    if (sb.oom)
+    {
+        if (sb.data) { c::free(sb.data); }
+        if (out_len) { *out_len = 0; }
+        return (u8 *)(0);
+    }
+
+    if (out_len)
+    {
+        *out_len = sb.len;
+    }
+    return sb.data;
+}
+
+//# Deserialize a SEA_SCENE v1 text buffer into world (+ optional camera).
+bool scene_deserialize(world_t *w, gfx_camera_f32_t *cam, u8 *buf, u32 len)
+{
+    if (!w || !buf || len == 0)
+    {
+        return false;
+    }
+
+    u8 *copy = (u8 *)c::malloc((u64)len + 1);
+    if (!copy)
+    {
+        return false;
+    }
+    c::memcpy(copy, buf, (u64)len);
+    copy[len] = 0;
+
+    world_clear(w);
+    w->sync_env = 1;
+
+    bool in_ent = false;
+    entity_t cur;
+    c::memset((u8 *)&cur, 0, sizeof(entity_t));
+
+    u8 *p = copy;
+    while (*p != 0)
+    {
+        u8 *line = p;
+        while (*p != 0 && *p != '\n' && *p != '\r')
+        {
+            p++;
+        }
+        while (*p == '\r' || *p == '\n')
+        {
+            *p = 0;
+            p++;
+        }
+
+        u8 *lp = std::skip_hspace(line);
+        if (*lp == 0 || *lp == '#')
+        {
+            continue;
+        }
+
+        u8 key[32];
+        if (!_parse_token(&lp, &key[0], 32))
+        {
+            continue;
+        }
+
+        if (c::strcmp(&key[0], "SKY") == 0)
+        {
+            w->sky_top = _parse_hex32(&lp);
+            w->sky_bot = _parse_hex32(&lp);
+        }
+        else if (c::strcmp(&key[0], "ENV") == 0)
+        {
+            f32 sx = std::parse_f32(&lp);
+            f32 sy = std::parse_f32(&lp);
+            f32 sz = std::parse_f32(&lp);
+            w->sun_dir      = vec3_f32_normalize(vec3_f32(sx, sy, sz));
+            w->sun_strength = std::parse_f32(&lp);
+            w->ambient      = std::parse_f32(&lp);
+            w->fog_enabled  = (std::parse_i64(&lp) != 0) ? 1 : 0;
+            w->fog_color    = _parse_hex32(&lp);
+            w->fog_start    = std::parse_f32(&lp);
+            w->fog_end      = std::parse_f32(&lp);
+        }
+        else if (c::strcmp(&key[0], "CAM") == 0 && cam)
+        {
+            cam->pos.x   = std::parse_f32(&lp);
+            cam->pos.y   = std::parse_f32(&lp);
+            cam->pos.z   = std::parse_f32(&lp);
+            cam->yaw     = std::parse_f32(&lp);
+            cam->pitch   = std::parse_f32(&lp);
+            f32 fov      = std::parse_f32(&lp);
+            if (fov >= 20.0f && fov <= 120.0f) { cam->fov_deg = fov; }
+            gfx_camera_f32_update_vectors(cam);
+        }
+        else if (c::strcmp(&key[0], "ASSET_OBJ") == 0 && w->assets)
+        {
+            u8 aname[48];
+            u8 apath[128];
+            if (_parse_token(&lp, &aname[0], 48) && _parse_token(&lp, &apath[0], 128))
+            {
+                if (assets_id(w->assets, &aname[0]) == 0)
+                {
+                    assets_load_obj(w->assets, &aname[0], &apath[0]);
+                }
+            }
+        }
+        else if (c::strcmp(&key[0], "ASSET_BMP") == 0 && w->assets)
+        {
+            u8 aname[48];
+            u8 apath[128];
+            if (_parse_token(&lp, &aname[0], 48) && _parse_token(&lp, &apath[0], 128))
+            {
+                if (assets_id(w->assets, &aname[0]) == 0)
+                {
+                    assets_load_bmp(w->assets, &aname[0], &apath[0]);
+                }
+            }
+        }
+        else if (c::strcmp(&key[0], "ENT") == 0)
+        {
+            c::memset((u8 *)&cur, 0, sizeof(entity_t));
+            _entity_init_defaults(w, &cur, "Entity");
+            cur.use_handles = 1;
+            cur.scale       = vec3_f32(1.0f, 1.0f, 1.0f);
+            cur.color       = 0xFFFFFFFF;
+            in_ent          = true;
+        }
+        else if (c::strcmp(&key[0], "END") == 0 && in_ent)
+        {
+            u64 eh = pool_alloc(&w->ents);
+            if (eh != 0)
+            {
+                entity_t *dst = (entity_t *)pool_get(&w->ents, eh);
+                *dst = cur;
+            }
+            in_ent = false;
+        }
+        else if (in_ent)
+        {
+            if (c::strcmp(&key[0], "NAME") == 0)
+            {
+                u8 tok[SEA_ENT_NAME_MAX];
+                if (_parse_token(&lp, &tok[0], SEA_ENT_NAME_MAX))
+                {
+                    entity_set_name(&cur, &tok[0]);
+                }
+            }
+            else if (c::strcmp(&key[0], "ARCH") == 0)
+            {
+                u8 tok[SEA_ENT_NAME_MAX];
+                if (_parse_token(&lp, &tok[0], SEA_ENT_NAME_MAX))
+                {
+                    entity_set_archetype(&cur, &tok[0]);
+                }
+            }
+            else if (c::strcmp(&key[0], "MESH") == 0)
+            {
+                u8 tok[48];
+                if (_parse_token(&lp, &tok[0], 48))
+                {
+                    if (c::strcmp(&tok[0], "none") == 0 || !w->assets)
+                    {
+                        cur.mesh_h = 0;
+                        cur.flags  = cur.flags & (~SEA_ENT_HAS_MESH);
+                    }
+                    else
+                    {
+                        cur.mesh_h = assets_id(w->assets, &tok[0]);
+                        if (cur.mesh_h != 0) { cur.flags = cur.flags | SEA_ENT_HAS_MESH; }
+                    }
+                }
+            }
+            else if (c::strcmp(&key[0], "TEX") == 0)
+            {
+                u8 tok[48];
+                if (_parse_token(&lp, &tok[0], 48))
+                {
+                    if (c::strcmp(&tok[0], "none") == 0 || !w->assets)
+                    {
+                        cur.tex_h = 0;
+                    }
+                    else
+                    {
+                        cur.tex_h = assets_id(w->assets, &tok[0]);
+                    }
+                }
+            }
+            else if (c::strcmp(&key[0], "POS") == 0)
+            {
+                cur.pos.x = std::parse_f32(&lp);
+                cur.pos.y = std::parse_f32(&lp);
+                cur.pos.z = std::parse_f32(&lp);
+            }
+            else if (c::strcmp(&key[0], "ROT") == 0)
+            {
+                cur.rot.x = std::parse_f32(&lp) * DEG2RAD_F32;
+                cur.rot.y = std::parse_f32(&lp) * DEG2RAD_F32;
+                cur.rot.z = std::parse_f32(&lp) * DEG2RAD_F32;
+            }
+            else if (c::strcmp(&key[0], "SCL") == 0)
+            {
+                cur.scale.x = std::parse_f32(&lp);
+                cur.scale.y = std::parse_f32(&lp);
+                cur.scale.z = std::parse_f32(&lp);
+                if (cur.scale.x < 0.01f) { cur.scale.x = 0.01f; }
+                if (cur.scale.y < 0.01f) { cur.scale.y = 0.01f; }
+                if (cur.scale.z < 0.01f) { cur.scale.z = 0.01f; }
+            }
+            else if (c::strcmp(&key[0], "COL") == 0)
+            {
+                cur.color = _parse_hex32(&lp) | 0xFF000000;
+            }
+            else if (c::strcmp(&key[0], "MAT") == 0)
+            {
+                f32 sp = std::parse_f32(&lp);
+                f32 sh = std::parse_f32(&lp);
+                f32 em = std::parse_f32(&lp);
+                f32 rg = std::parse_f32(&lp);
+                entity_set_material(&cur, sp, sh, em, rg);
+            }
+            else if (c::strcmp(&key[0], "FLAGS") == 0)
+            {
+                cur.flags   = _parse_hex32(&lp);
+                cur.visible = ((cur.flags & SEA_ENT_VISIBLE) != 0) ? 1 : 0;
+            }
+            else if (c::strcmp(&key[0], "LIGHT") == 0)
+            {
+                u8  lt = (u8)std::parse_i64(&lp);
+                u8  le = (u8)std::parse_i64(&lp);
+                u32 lc = _parse_hex32(&lp) | 0xFF000000;
+                f32 li = std::parse_f32(&lp);
+                f32 lr = std::parse_f32(&lp);
+                f32 dx = std::parse_f32(&lp);
+                f32 dy = std::parse_f32(&lp);
+                f32 dz = std::parse_f32(&lp);
+                f32 sd = std::parse_f32(&lp);
+                cur.light_type      = lt;
+                cur.light_enabled   = le;
+                cur.light_color     = lc;
+                cur.light_intensity = li;
+                cur.light_radius    = lr;
+                cur.light_dir       = vec3_f32(dx, dy, dz);
+                cur.light_spot_deg  = (sd > 1.0f) ? sd : 45.0f;
+            }
+        }
+    }
+
+    c::free(copy);
+    return true;
+}
+
+//# Atomically save world + camera to an FPFS path (returns true ONLY if write succeeded!).
+bool scene_save_fpfs(world_t *w, gfx_camera_f32_t *cam, u8 *fpfs_path)
+{
+    if (!w || !fpfs_path || fpfs_path[0] != '/')
+    {
+        return false;
+    }
+
+    u32 slen = 0;
+    u8 *data = scene_serialize(w, cam, &slen);
+    if (!data || slen == 0)
+    {
+        if (data) { c::free(data); }
+        return false;
+    }
+
+    u32 gen = c::fpfs_mount_generation();
+    u32 expected_lba = 0;
+    fpfs_dirent_t old;
+    if (c::fpfs_resolve_path(fpfs_path, 0, 0, (u8 *)&old) == 0)
+    {
+        if ((old.flags & FPFS_FLAG_DIR) != 0)
+        {
+            c::free(data);
+            return false;
+        }
+        expected_lba = old.start_lba;
+    }
+
+    i32 rc = c::fpfs_save_path_if(fpfs_path, data, slen, gen, expected_lba);
+    c::free(data);
+    if (rc == 0)
+    {
+        _copy_str_n(&w->scene_path[0], SEA_SCENE_PATH_MAX, fpfs_path);
+        return true;
+    }
+    return false;
+}
+
+//# Load a SEA_SCENE v1 file from FPFS into world (+ optional camera).
+bool scene_load_fpfs(world_t *w, gfx_camera_f32_t *cam, u8 *fpfs_path)
+{
+    if (!w || !fpfs_path || fpfs_path[0] == 0)
+    {
+        return false;
+    }
+
+    fpfs_dirent_t ent;
+    if (c::fpfs_resolve_path(fpfs_path, 0, 0, (u8 *)&ent) < 0)
+    {
+        return false;
+    }
+    if ((ent.flags & FPFS_FLAG_DIR) != 0 || ent.size == 0 || ent.size > 1048576)
+    {
+        return false;
+    }
+
+    u8 *buf = (u8 *)c::malloc((u64)ent.size + 1);
+    if (!buf)
+    {
+        return false;
+    }
+
+    i32 nread = c::fpfs_read((u8 *)&ent, buf, ent.size);
+    if (nread <= 0)
+    {
+        c::free(buf);
+        return false;
+    }
+    buf[nread] = 0;
+
+    bool ok = scene_deserialize(w, cam, buf, (u32)nread);
+    c::free(buf);
+    if (ok)
+    {
+        _copy_str_n(&w->scene_path[0], SEA_SCENE_PATH_MAX, fpfs_path);
+    }
+    return ok;
+}
+
+} // namespace sea
+
+#endif

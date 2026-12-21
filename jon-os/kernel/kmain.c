@@ -108,6 +108,7 @@ void kmain(boot_info_t *boot_info)
     dbg_serial("KMAIN:ALIVE\r\n");
 
     cpu_simd_init_bsp();
+    cpu_pstate_init_bsp();
 
     vbe_boot_info = &boot_info->vbe;
 

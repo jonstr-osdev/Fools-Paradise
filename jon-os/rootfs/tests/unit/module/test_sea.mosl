@@ -3,6 +3,8 @@
 #include "/tests/unit/module/harness.mosl"
 #define SEA_DEMO_NO_AUTORUN
 #include "/projects/sea/demo.mosl"
+#define SEA_EDITOR_NO_AUTORUN
+#include "/projects/sea/editor.mosl"
 _mod_start("SEA_ENGINE");
 
 bool _sea_near(f32 a, f32 b, f32 eps)
@@ -637,11 +639,216 @@ void _test_aot_assets_mixer_and_sea_integration()
     mixer_shutdown(&mix);
 }
 
+void _test_sea_editor_phases_1_to_4()
+{
+    _section("SEA EDITOR PHASES 1-4: SCENE IO, PICKING, GIZMOS, UNDO & UI");
+
+    /* 1. fmt_f32 & asset enumeration */
+    u8 fbuf[32];
+    sea::fmt_f32(&fbuf[0], 32, -0.0001f, 2);
+    _check(c::strcmp(&fbuf[0], "0.00") == 0, "sea: fmt_f32 avoids -0.00");
+    sea::fmt_f32(&fbuf[0], 32, -12.346f, 2);
+    _check(c::strcmp(&fbuf[0], "-12.35") == 0, "sea: fmt_f32 rounds negative");
+
+    asset_mgr_t am;
+    _check(assets_init(&am, 64, (aot_mixer_t *)(0)), "ed: assets_init");
+    sea_ed::register_default_assets(&am);
+
+    u64 h_cube = assets_id(&am, "mesh_cube");
+    _check(h_cube != 0 && c::strcmp(assets_name(&am, h_cube), "mesh_cube") == 0,
+           "assets: assets_name round-trip");
+    u64 m_ids[32];
+    u32 m_cnt = assets_list_kind(&am, ASSET_MESH, &m_ids[0], 32);
+    _check(m_cnt >= 6, "assets: assets_list_kind includes primitives + starter OBJs");
+    _check(assets_id(&am, "mesh_cottage") != 0 && assets_id(&am, "mesh_lamp") != 0,
+           "assets: starter cottage.obj and lamp.obj loaded from FPFS");
+
+    /* 2. Starter scene FPFS load + RAM serialize/deserialize + FPFS save round-trip */
+    sea::world_t w;
+    _check(sea::world_init(&w, 64), "ed: world_init");
+    sea::world_bind_assets(&w, &am);
+    gfx_camera_f32_t cam;
+    gfx_camera_f32_init(&cam, vec3_f32(0.0f, 3.0f, 10.0f), 65.0f, 1.5f, 0.15f, 150.0f);
+
+    _check(sea::scene_load_fpfs(&w, &cam, "/projects/sea/assets/starter.scene"),
+           "scene_io: loaded /projects/sea/assets/starter.scene");
+    u32 starter_ents = w.ents.count;
+    _check(starter_ents >= 8, "scene_io: starter.scene populated entities + lights");
+
+    u32 slen = 0;
+    u8 *sbuf = sea::scene_serialize(&w, &cam, &slen);
+    _check(sbuf != (u8 *)(0) && slen > 200, "scene_io: scene_serialize produced text");
+    sea::world_clear(&w);
+    _check_eq((i64)w.ents.count, 0, "scene_io: world_clear emptied world");
+    _check(sea::scene_deserialize(&w, &cam, sbuf, slen), "scene_io: scene_deserialize succeeded");
+    c::free(sbuf);
+    _check_eq((i64)w.ents.count, (i64)starter_ents, "scene_io: RAM round-trip preserved entity count");
+
+    /* Atomic FPFS save + invalid path failure test (create in / + overwrite starter.scene) */
+    _check(!sea::scene_save_fpfs(&w, &cam, "/no_such_dir_xyz/bad.scene"),
+           "scene_io: invalid path returns false (never falsely clears dirty)");
+    _check(sea::scene_save_fpfs(&w, &cam, "/_sea_rt_test.scene"),
+           "scene_io: atomic FPFS create-new save succeeded");
+    sea::world_clear(&w);
+    _check(sea::scene_load_fpfs(&w, &cam, "/_sea_rt_test.scene"),
+           "scene_io: reloaded created /_sea_rt_test.scene from FPFS");
+    _check_eq((i64)w.ents.count, (i64)starter_ents, "scene_io: FPFS create round-trip preserved entity count");
+    _check(sea::scene_save_fpfs(&w, &cam, "/projects/sea/assets/starter.scene"),
+           "scene_io: atomic FPFS overwrite of starter.scene succeeded");
+    i32 prev_ro = c::fpfs_is_read_only();
+    c::fpfs_set_read_only(0);
+    fpfs_dirent_t rdir;
+    if (c::fpfs_resolve_path("/", 0, 0, (u8 *)&rdir) == 0)
+    {
+        c::fpfs_delete(rdir.start_lba, rdir.size / 512, "_sea_rt_test.scene");
+    }
+    c::fpfs_set_read_only(prev_ro);
+
+    /* 3. Renderer resize + unified entity light sync */
+    sea::renderer_t r;
+    _check(sea::renderer_init(&r, 128, 96), "ed: renderer_init");
+    _check(sea::renderer_resize(&r, 160, 120) && r.w == 160 && r.h == 120, "ed: renderer_resize");
+    sea::world_sync_env_and_lights(&w, &r);
+    _check(r.lights[0].enabled == 1 && r.lights[1].enabled == 1, "ed: world_sync_env_and_lights synced lights");
+    sea::render_world(&r, &w, &cam);
+    _check(r.tris_drawn > 0, "ed: starter.scene rendered with synced lights & materials");
+
+    /* 4. Phase 2: Exact 3D Picking (mesh + meshless light + sky miss) & strict viewport clip */
+    sea::world_clear(&w);
+    w.sync_env = 1;
+    gfx_camera_f32_init(&cam, vec3_f32(0.0f, 0.0f, 10.0f), 60.0f, 1.0f, 0.15f, 100.0f);
+    u64 h_box = sea::spawn_named(&w, "mesh_cube", "tex_cyber",
+                                 vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(0.0f, 0.0f, 0.0f),
+                                 vec3_f32(2.0f, 2.0f, 2.0f), 0xFFFFFFFF);
+    u64 h_lgt = sea::spawn_light(&w, "PickLight", vec3_f32(3.0f, 0.0f, 0.0f), 0xFFFFDD66, 1.5f, 12.0f);
+
+    sea::pick_hit_t hit;
+    _check(sea::pick_entity(&w, &cam, 100, 100, 200, 200, &hit) && hit.ent_h == h_box && hit.kind == SEA_PICK_MESH,
+           "pick: center ray picked mesh cube");
+    _check(!sea::pick_entity(&w, &cam, 4, 4, 200, 200, &hit),
+           "pick: corner ray missed into sky");
+
+    mat4_f32_t vp;
+    gfx_camera_f32_get_vp(&cam, &vp);
+    i32 lx = 0; i32 ly = 0;
+    _check(sea::project_point(vec3_f32(3.0f, 0.0f, 0.0f), &vp, 0, 0, 200, 200, &lx, &ly, (f32 *)(0)),
+           "pick: projected light position");
+    _check(sea::pick_entity(&w, &cam, lx, ly, 200, 200, &hit) && hit.ent_h == h_lgt && hit.kind == SEA_PICK_LIGHT,
+           "pick: clicked meshless light billboard");
+
+    /* Strict viewport clipping check: draw line way outside sub-rect -> zero bleed! */
+    u32 *cbuf = (u32 *)c::calloc(100 * 100, 4);
+    canvas_t cv;
+    gfx_canvas_init_view(&cv, cbuf, 100, 100, 100);
+    sea::draw_line_clipped(&cv, 0, 0, 99, 99, 20, 20, 40, 40, 0xFFFF0000);
+    _check(cbuf[5 * 100 + 5] == 0 && cbuf[30 * 100 + 30] == 0xFFFF0000 && cbuf[80 * 100 + 80] == 0,
+           "pick: draw_line_clipped zero bleed outside viewport");
+    sea::draw_world_grid(&cv, &vp, 20, 20, 40, 40, 4, 2.0f);
+    sea::draw_light_icons(&cv, &w, &vp, 20, 20, 40, 40, h_lgt);
+    sea::draw_selection_obb(&cv, &w, h_box, &vp, 20, 20, 40, 40);
+    _check(cbuf[0] == 0 && cbuf[99 * 100 + 99] == 0, "pick: overlays stayed strictly inside clip rect");
+
+    /* 5. Phase 3: Camera-Aware Gizmos (opposite view angles!) & Colors */
+    sea::gizmo_t gz;
+    sea::gizmo_init(&gz);
+    _check_hex((i64)sea::_gizmo_axis_color(&gz, SEA_AXIS_X), 0xFFFF3838, "gizmo: X is ARGB Red");
+    _check_hex((i64)sea::_gizmo_axis_color(&gz, SEA_AXIS_Y), 0xFF38EE58, "gizmo: Y is ARGB Green");
+    _check_hex((i64)sea::_gizmo_axis_color(&gz, SEA_AXIS_Z), 0xFF4488FF, "gizmo: Z is ARGB Blue");
+
+    /* View A: camera at +Z looking -Z -> dragging RIGHT moves +X */
+    sea::entity_t *eb = sea::entity_get(&w, h_box);
+    eb->pos = vec3_f32(0.0f, 0.0f, 0.0f);
+    gfx_camera_f32_init(&cam, vec3_f32(0.0f, 0.0f, 10.0f), 60.0f, 1.0f, 0.15f, 100.0f);
+    _check(sea::gizmo_begin_drag(&gz, &w, h_box, SEA_AXIS_X, &cam, 120, 100, 0, 0, 200, 200),
+           "gizmo: begin X drag from +Z");
+    sea::gizmo_update_drag(&gz, &w, &cam, 155, 100, 0, 0, 200, 200, false);
+    sea::entity_t bef_g;
+    u64 gh_out = 0;
+    _check(sea::gizmo_end_drag(&gz, &bef_g, &gh_out) && eb->pos.x > 0.5f,
+           "gizmo: dragging right from +Z moves +X");
+
+    /* View B: camera at -Z looking +Z (180 deg flipped!) -> dragging RIGHT moves -X! */
+    eb->pos = vec3_f32(0.0f, 0.0f, 0.0f);
+    gfx_camera_f32_init(&cam, vec3_f32(0.0f, 0.0f, -10.0f), 60.0f, 1.0f, 0.15f, 100.0f);
+    gfx_camera_f32_rotate(&cam, PI_F32, 0.0f);
+    _check(sea::gizmo_begin_drag(&gz, &w, h_box, SEA_AXIS_X, &cam, 120, 100, 0, 0, 200, 200),
+           "gizmo: begin X drag from -Z (flipped camera)");
+    sea::gizmo_update_drag(&gz, &w, &cam, 155, 100, 0, 0, 200, 200, false);
+    _check(sea::gizmo_end_drag(&gz, &bef_g, &gh_out) && eb->pos.x < -0.5f,
+           "gizmo: dragging right from -Z moves -X (camera-aware!)");
+
+    /* Scale clamp check */
+    gz.mode = SEA_GIZMO_SCALE;
+    eb->scale = vec3_f32(1.0f, 1.0f, 1.0f);
+    gfx_camera_f32_init(&cam, vec3_f32(0.0f, 0.0f, 10.0f), 60.0f, 1.0f, 0.15f, 100.0f);
+    _check(sea::gizmo_begin_drag(&gz, &w, h_box, SEA_AXIS_X, &cam, 120, 100, 0, 0, 200, 200),
+           "gizmo: begin Scale drag");
+    sea::gizmo_update_drag(&gz, &w, &cam, 5, 100, 0, 0, 200, 200, false);
+    sea::gizmo_end_drag(&gz, &bef_g, &gh_out);
+    _check(eb->scale.x >= 0.01f, "gizmo: Scale drag clamped >= 0.01");
+
+    /* Rotate gizmo check */
+    gz.mode = SEA_GIZMO_ROTATE;
+    eb->rot = vec3_f32(0.0f, 0.0f, 0.0f);
+    _check(sea::gizmo_begin_drag(&gz, &w, h_box, SEA_AXIS_Z, &cam, 120, 100, 0, 0, 200, 200),
+           "gizmo: begin Rotate Z drag");
+    sea::gizmo_update_drag(&gz, &w, &cam, 100, 80, 0, 0, 200, 200, true);
+    _check(sea::gizmo_end_drag(&gz, &bef_g, &gh_out) && abs_f32(eb->rot.z) > 0.1f,
+           "gizmo: Rotate Z drag updated rotation with snap");
+    sea::gizmo_render(&gz, &cv, eb->pos, &cam, 20, 20, 40, 40);
+    c::free((u8 *)cbuf);
+
+    /* 6. Phase 3: Synchronous Command Bus + Undo/Redo + Handle Remap + Dirty Tracking */
+    sea::undo_stack_t undo;
+    _check(sea::undo_init(&undo, 32), "undo: init");
+    _check(!sea::undo_is_dirty(&undo), "undo: clean initially");
+
+    u64 dup_h = sea::cmd_duplicate_entity(&undo, &w, h_box, vec3_f32(2.0f, 0.0f, 0.0f));
+    _check(dup_h != 0 && sea::entity_valid(&w, dup_h) && sea::undo_is_dirty(&undo),
+           "undo: cmd_duplicate_entity created & marked dirty");
+
+    sea::entity_t *de = sea::entity_get(&w, dup_h);
+    sea::entity_t snap_before = *de;
+    de->pos.y = 7.5f;
+    _check(sea::undo_push_edit(&undo, dup_h, &snap_before, de, "Move Y"), "undo: push edit");
+
+    _check(sea::cmd_delete_entity(&undo, &w, dup_h) && !sea::entity_valid(&w, dup_h),
+           "undo: cmd_delete_entity despawned entity");
+
+    u64 sel = 0;
+    _check(sea::undo_undo(&undo, &w, &sel) && sel != 0 && sea::entity_valid(&w, sel),
+           "undo: undo Delete recreated entity with live handle");
+    _check(_sea_near(sea::entity_get(&w, sel)->pos.y, 7.5f, 0.001f),
+           "undo: recreated entity preserved pos.y == 7.5");
+
+    _check(sea::undo_undo(&undo, &w, &sel) && _sea_near(sea::entity_get(&w, sel)->pos.y, snap_before.pos.y, 0.001f),
+           "undo: handle remap allowed undoing prior Edit on recreated entity!");
+    _check(sea::undo_redo(&undo, &w, &sel) && _sea_near(sea::entity_get(&w, sel)->pos.y, 7.5f, 0.001f),
+           "undo: redo re-applied Edit on remapped entity");
+
+    sea::undo_mark_saved(&undo);
+    _check(!sea::undo_is_dirty(&undo), "undo: mark_saved cleared dirty");
+    sea::undo_undo(&undo, &w, &sel);
+    _check(sea::undo_is_dirty(&undo), "undo: stepping away from saved_cursor marks dirty");
+    sea::undo_redo(&undo, &w, &sel);
+    _check(!sea::undo_is_dirty(&undo), "undo: stepping back to saved_cursor clears dirty");
+
+    /* 7. Phase 4: Validated Asset Picker Cycling */
+    u64 cyc_m = sea_ed::cycle_asset_kind(&am, ASSET_MESH, 0, 1, true);
+    _check(cyc_m != 0 && assets_kind(&am, cyc_m) == ASSET_MESH, "ed: cycle_asset_kind selects valid mesh");
+
+    sea::undo_destroy(&undo);
+    sea::renderer_shutdown(&r);
+    sea::world_shutdown(&w);
+    assets_destroy(&am);
+}
+
 _test_unified_std_math_gfx();
 _test_gfx_tex_canvas_and_sea_meshes();
 _test_sea_raster_frustum_simd_smp();
 _test_aot_pool_and_sea_handles();
 _test_aot_assets_mixer_and_sea_integration();
+_test_sea_editor_phases_1_to_4();
 
 simd::set_mode(SIMD_MODE_AUTO);
 _mod_end();

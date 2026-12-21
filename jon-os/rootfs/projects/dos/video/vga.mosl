@@ -76,6 +76,11 @@ struct dos_vga_t {
 
 namespace dos
 {
+    bool vga_is_ega16(u8 m)
+    {
+        return (m == 0x0D || m == 0x0E || m == 0x10 || m == 0x12);
+    }
+
     u32 vga_dac_color_argb(dos_vga_t *v, u8 idx)
     {
         u32 off = (u32)idx * 3;
@@ -244,6 +249,56 @@ namespace dos
         v->attr[0x14] = 0x00;
     }
 
+    // Standard IBM VGA BIOS DAC & Attribute Controller setup for EGA 16-color modes:
+    //   200-line modes (0x0D, 0x0E): 16-color CGA/RGBI palette replicated across DAC 0..63
+    //     (bit 4 = Intensity, bits 2..0 = RGB; bits 5 & 3 ignored, matching real VGA BIOS
+    //      and Commander Keen 4-6 palettes 0..7 + 24..31).
+    //   350/480-line modes (0x10, 0x12): full 64-color EGA rgbRGB palette in DAC 0..63.
+    void vga_init_ega_palette(dos_vga_t *v, u8 mode)
+    {
+        if (v == nullptr)
+        {
+            return;
+        }
+
+        if (mode == 0x0D || mode == 0x0E)
+        {
+            u8 cga_r[16] = { 0,  0,  0,  0, 42, 42, 42, 42, 21, 21, 21, 21, 63, 63, 63, 63 };
+            u8 cga_g[16] = { 0,  0, 42, 42,  0,  0, 21, 42, 21, 21, 63, 63, 21, 21, 63, 63 };
+            u8 cga_b[16] = { 0, 42,  0, 42,  0, 42,  0, 42, 21, 63, 21, 63, 21, 63, 21, 63 };
+            for (u32 c = 0; c < 64; c++)
+            {
+                u32 idx4 = ((c & 0x10) >> 1) | (c & 0x07);
+                _vga_set_dac_rgb(v, c, cga_r[idx4], cga_g[idx4], cga_b[idx4]);
+            }
+            for (u32 i = 0; i < 8; i++)
+            {
+                v->attr[i]     = (u8)i;
+                v->attr[8 + i] = (u8)(0x10 + i);
+            }
+        }
+        else
+        {
+            for (u32 c = 0; c < 64; c++)
+            {
+                u8 r6 = (u8)((((c >> 2) & 1) * 42) + (((c >> 5) & 1) * 21));
+                u8 g6 = (u8)((((c >> 1) & 1) * 42) + (((c >> 4) & 1) * 21));
+                u8 b6 = (u8)(((c & 1) * 42) + (((c >> 3) & 1) * 21));
+                _vga_set_dac_rgb(v, c, r6, g6, b6);
+            }
+            for (u32 i = 0; i < 8; i++)
+            {
+                v->attr[i]     = (u8)i;
+                v->attr[8 + i] = (u8)(0x38 + i);
+            }
+            v->attr[6] = 0x14;
+        }
+        v->attr[0x11] = 0x00;
+        v->attr[0x12] = 0x0F;
+        v->attr[0x13] = 0x00;
+        v->attr[0x14] = 0x00;
+    }
+
     void vga_destroy(dos_vga_t *v)
     {
         if (v == nullptr)
@@ -292,7 +347,8 @@ namespace dos
                            (v->gc[8] == 0xFF);
         bool clean_read  = ((v->gc[5] & 0x08) == 0);
 
-        if (clean_write && clean_read && v->planes != nullptr)
+        // Keep EGA 16-color modes trapped so VRAM reads always populate latches[0..3]
+        if (!vga_is_ega16(v->video_mode) && clean_write && clean_read && v->planes != nullptr)
         {
             u8 mm = v->seq[2] & 0x0F;
             i32 sp = -1;
@@ -356,6 +412,8 @@ namespace dos
         v->latches[1] = 0;
         v->latches[2] = 0;
         v->latches[3] = 0;
+        v->page_flips = 0;
+        v->page_dirty = 1;
 
         vga_init_default_palette(v);
 
@@ -407,8 +465,44 @@ namespace dos
                 gpa_write16(&vm->mem, 0x0485, 8);
             }
         }
-        else if (m == 0x12 || m == 0x0D || m == 0x0E || m == 0x10)
+        else if (vga_is_ega16(m))
         {
+            vga_init_ega_palette(v, m);
+            u8  crtc_vde   = 0xDF;
+            u8  crtc_off   = 40;
+            u16 bda_cols   = 80;
+            u16 bda_pagesz = 38400;
+            u8  bda_rows_m = 29;
+            u16 bda_char_h = 16;
+
+            if (m == 0x0D)
+            {
+                crtc_vde   = 0x8F;
+                crtc_off   = 20;
+                bda_cols   = 40;
+                bda_pagesz = 8192;
+                bda_rows_m = 24;
+                bda_char_h = 8;
+            }
+            else if (m == 0x0E)
+            {
+                crtc_vde   = 0x8F;
+                crtc_off   = 40;
+                bda_cols   = 80;
+                bda_pagesz = 16384;
+                bda_rows_m = 24;
+                bda_char_h = 8;
+            }
+            else if (m == 0x10)
+            {
+                crtc_vde   = 0x5D;
+                crtc_off   = 40;
+                bda_cols   = 80;
+                bda_pagesz = 28672;
+                bda_rows_m = 24;
+                bda_char_h = 14;
+            }
+
             v->seq[0] = 0x03;
             v->seq[1] = 0x01;
             v->seq[2] = 0x0F;
@@ -426,8 +520,8 @@ namespace dos
             v->attr[0x10] = 0x01;
             v->crtc[0x0C] = 0x00;
             v->crtc[0x0D] = 0x00;
-            v->crtc[0x12] = 0xDF;
-            v->crtc[0x13] = 40;
+            v->crtc[0x12] = crtc_vde;
+            v->crtc[0x13] = crtc_off;
             v->crtc[0x14] = 0x00;
             v->crtc[0x17] = 0xE3;
             v->planar_mode = 1;
@@ -446,13 +540,13 @@ namespace dos
                 hv_set_vga_planar_trap(&vm->hv, &vm->mem, 1);
                 v->slat_mode = 1;
                 gpa_write8(&vm->mem, 0x0449, m);
-                gpa_write16(&vm->mem, 0x044A, 80);
-                gpa_write16(&vm->mem, 0x044C, 38400);
+                gpa_write16(&vm->mem, 0x044A, bda_cols);
+                gpa_write16(&vm->mem, 0x044C, bda_pagesz);
                 gpa_write16(&vm->mem, 0x044E, 0);
                 gpa_write8(&vm->mem, 0x0462, 0);
                 gpa_write16(&vm->mem, 0x0463, 0x03D4);
-                gpa_write8(&vm->mem, 0x0484, 29);
-                gpa_write16(&vm->mem, 0x0485, 16);
+                gpa_write8(&vm->mem, 0x0484, bda_rows_m);
+                gpa_write16(&vm->mem, 0x0485, bda_char_h);
             }
         }
         else
@@ -512,7 +606,9 @@ namespace dos
             }
         }
 
-        c::dbg_log("DOS:VGA:MODE\r\n");
+        u8 mbuf[32];
+        c::snprintf(&mbuf[0], 32, "DOS:VGA:MODE 0x%02x\r\n", (u32)v->video_mode);
+        c::dbg_log(&mbuf[0]);
     }
 
     dos_vga_t *vga_create(dos_vm_t *vm)
@@ -727,7 +823,7 @@ namespace dos
             // unchained planar Mode X / Mode Y (used by Doom!)
             if (idx == 4)
             {
-                u32 is_gfx = (v->video_mode == 0x13 || v->video_mode == 0x12 ||
+                u32 is_gfx = (v->video_mode == 0x13 || vga_is_ega16(v->video_mode) ||
                               (v->gc[6] & 0x01) != 0) ? 1 : 0;
                 if (is_gfx != 0)
                 {
@@ -795,8 +891,13 @@ namespace dos
             }
             else
             {
-                v->attr[v->attr_idx & 0x1F] = val;
+                u8 aidx = v->attr_idx & 0x1F;
+                v->attr[aidx] = val;
                 v->attr_flipflop = 0;
+                if (aidx <= 0x13 && v->page_dirty == 0)
+                {
+                    v->page_dirty = 1;
+                }
             }
             return;
         }
@@ -1919,6 +2020,17 @@ namespace dos
             r->rip = r->rip + pos;
             return;
         }
+        if (op == 0x87)
+        {
+            // XCHG r16/32, r/m16/32
+            _vga_decode_modrm(m, pc, &pos, addr32, &reg);
+            u32 cur = _vga_planar_read_n(v, vga_off, sz);
+            u32 lhs = _vga_get_r16_32(r, reg, op32);
+            _vga_planar_write_n(v, vga_off, lhs, sz);
+            _vga_set_r16_32(r, reg, cur, op32);
+            r->rip = r->rip + pos;
+            return;
+        }
         if (op == 0x38)
         {
             // CMP r/m8, r8 (used by Watcom Pentium cache-line prefetch memset)
@@ -2369,38 +2481,114 @@ namespace dos
             return;
         }
 
-        // 3. Planar 16-color Mode 12h (640x480x16 4-bitplane)
-        if (v->planar_mode != 0 && v->video_mode == 0x12)
+        // 3. Planar 16-color EGA/VGA Modes 0x0D (320x200), 0x0E (640x200),
+        //    0x10 (640x350), and 0x12 (640x480) -- 4-bitplane + pel panning
+        if (v->planar_mode != 0 && vga_is_ega16(v->video_mode))
         {
             if (v->planes == nullptr)
             {
                 return;
             }
+            u32 nat_w  = 640;
+            u32 nat_h  = 480;
+            u32 def_rb = 80;
+            if (v->video_mode == 0x0D)      { nat_w = 320; nat_h = 200; def_rb = 40; }
+            else if (v->video_mode == 0x0E) { nat_w = 640; nat_h = 200; def_rb = 80; }
+            else if (v->video_mode == 0x10) { nat_w = 640; nat_h = 350; def_rb = 80; }
+
             u32 start_addr = (((u32)v->crtc[0x0C]) << 8) | (u32)v->crtc[0x0D];
-            u32 row_bytes = (v->crtc[0x13] != 0) ? ((u32)v->crtc[0x13] * 2) : 80;
-            u32 max_y = (out_h < 480) ? out_h : 480;
-            u32 max_bx = ((out_w < 640) ? out_w : 640) >> 3;
+            u32 row_bytes  = (v->crtc[0x13] != 0) ? ((u32)v->crtc[0x13] * 2) : def_rb;
+            u32 pel_pan    = (u32)(v->attr[0x13] & 0x07);
+            u8  plane_en   = v->attr[0x12] & 0x0F;
+            u8  pmask      = v->pel_mask;
+            u8 *p0 = v->planes;
+            u8 *p1 = v->planes + 0x10000;
+            u8 *p2 = v->planes + 0x20000;
+            u8 *p3 = v->planes + 0x30000;
+
+            u32 c16[16];
+            for (u32 ci = 0; ci < 16; ci++)
+            {
+                u8 eff = (u8)(ci & (u32)plane_en);
+                c16[ci] = v->pal_argb[v->attr[eff] & pmask];
+            }
+
+            // 2x scaled path when Mode 0x0D (320x200) renders into a >=640x400 target
+            bool scale2x = (nat_w == 320 && nat_h == 200 && out_w >= 640 && out_h >= 400);
+            u32 max_y  = scale2x ? 200 : ((out_h < nat_h) ? out_h : nat_h);
+            u32 max_bx = (scale2x ? 320 : ((out_w < nat_w) ? out_w : nat_w)) >> 3;
 
             for (u32 y = 0; y < max_y; y++)
             {
-                u32 *dst_row = out_buf + y * out_w;
+                u32  rbase   = start_addr + y * row_bytes;
+                u32 *dst_row = out_buf + (scale2x ? (y * 2) : y) * out_w;
+
+                u32 off0 = rbase & 0xFFFF;
+                u8  cur0 = p0[off0];
+                u8  cur1 = p1[off0];
+                u8  cur2 = p2[off0];
+                u8  cur3 = p3[off0];
+
                 for (u32 bx = 0; bx < max_bx; bx++)
                 {
-                    u32 off = (start_addr + y * row_bytes + bx) & 0xFFFF;
-                    u8 b0 = v->planes[0x00000 + off];
-                    u8 b1 = v->planes[0x10000 + off];
-                    u8 b2 = v->planes[0x20000 + off];
-                    u8 b3 = v->planes[0x30000 + off];
+                    u8 b0 = cur0;
+                    u8 b1 = cur1;
+                    u8 b2 = cur2;
+                    u8 b3 = cur3;
 
-                    for (u32 bit = 0; bit < 8; bit++)
+                    if (pel_pan != 0)
                     {
-                        u32 sh = 7 - bit;
-                        u8 c4 = (u8)(((b0 >> sh) & 1) |
-                                     (((b1 >> sh) & 1) << 1) |
-                                     (((b2 >> sh) & 1) << 2) |
-                                     (((b3 >> sh) & 1) << 3));
-                        dst_row[bx * 8 + bit] = v->pal_argb[v->attr[c4 & 0x0F] & 0xFF];
+                        u32 noff = (rbase + bx + 1) & 0xFFFF;
+                        u8  nxt0 = p0[noff];
+                        u8  nxt1 = p1[noff];
+                        u8  nxt2 = p2[noff];
+                        u8  nxt3 = p3[noff];
+                        u32 rsh  = 8 - pel_pan;
+                        b0 = (u8)((cur0 << pel_pan) | (nxt0 >> rsh));
+                        b1 = (u8)((cur1 << pel_pan) | (nxt1 >> rsh));
+                        b2 = (u8)((cur2 << pel_pan) | (nxt2 >> rsh));
+                        b3 = (u8)((cur3 << pel_pan) | (nxt3 >> rsh));
+                        cur0 = nxt0; cur1 = nxt1; cur2 = nxt2; cur3 = nxt3;
                     }
+                    else if (bx + 1 < max_bx)
+                    {
+                        u32 noff = (rbase + bx + 1) & 0xFFFF;
+                        cur0 = p0[noff]; cur1 = p1[noff]; cur2 = p2[noff]; cur3 = p3[noff];
+                    }
+
+                    if (scale2x)
+                    {
+                        u32 x0 = bx * 16;
+                        for (u32 bit = 0; bit < 8; bit++)
+                        {
+                            u32 sh = 7 - bit;
+                            u32 c4 = (((u32)b0 >> sh) & 1) |
+                                     ((((u32)b1 >> sh) & 1) << 1) |
+                                     ((((u32)b2 >> sh) & 1) << 2) |
+                                     ((((u32)b3 >> sh) & 1) << 3);
+                            u32 px = c16[c4];
+                            dst_row[x0 + bit * 2 + 0] = px;
+                            dst_row[x0 + bit * 2 + 1] = px;
+                        }
+                    }
+                    else
+                    {
+                        u32 x0 = bx * 8;
+                        for (u32 bit = 0; bit < 8; bit++)
+                        {
+                            u32 sh = 7 - bit;
+                            u32 c4 = (((u32)b0 >> sh) & 1) |
+                                     ((((u32)b1 >> sh) & 1) << 1) |
+                                     ((((u32)b2 >> sh) & 1) << 2) |
+                                     ((((u32)b3 >> sh) & 1) << 3);
+                            dst_row[x0 + bit] = c16[c4];
+                        }
+                    }
+                }
+
+                if (scale2x)
+                {
+                    c::memcpy((u8 *)(dst_row + out_w), (u8 *)dst_row, 640 * 4);
                 }
             }
             return;
@@ -2568,10 +2756,12 @@ namespace dos
             src_w = 640;
             src_h = 400;
         }
-        else if (v->planar_mode != 0 && v->video_mode == 0x12)
+        else if (v->planar_mode != 0 && vga_is_ega16(v->video_mode))
         {
-            src_w = 640;
-            src_h = 480;
+            if (v->video_mode == 0x0D)      { src_w = 320; src_h = 200; }
+            else if (v->video_mode == 0x0E) { src_w = 640; src_h = 200; }
+            else if (v->video_mode == 0x10) { src_w = 640; src_h = 350; }
+            else                            { src_w = 640; src_h = 480; }
         }
         else if (v->planar_mode != 0 && v->crtc[0x12] >= 0xDF && dst->h >= 240)
         {
@@ -2611,7 +2801,7 @@ namespace dos
                 }
 
                 // Direct 64-bit scaled Mode Y render (2x..5x) straight to canvas buf (0 extra copies!)
-                if (v->planar_mode != 0 && v->video_mode != 0x12 && v->vbe_enabled == 0 &&
+                if (v->planar_mode != 0 && !vga_is_ega16(v->video_mode) && v->vbe_enabled == 0 &&
                     src_w == 320 && src_h == 200 && dx == 0 && dy == 0 &&
                     dst->stride == dst->w && sc >= 2 && sc <= 5 && v->planes != nullptr)
                 {

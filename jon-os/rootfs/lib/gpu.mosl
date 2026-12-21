@@ -90,6 +90,7 @@ struct state_t {
     u32 *ring_cpu;      // 16 KiB DMA ring
     u32 *hwsp_cpu;      // 4 KiB DMA HW Status Page
     u32 ring_tail;      // byte offset in ring [0..GPU_RING_BYTES-1]
+    u32 ring_head;      // cached RING_HEAD byte offset (avoids MMIO read per op)
     u32 next_seqno;
     u32 last_completed_seqno;
     u32 next_ggtt_page; // bump cursor for dynamic surface GGTT mappings
@@ -278,16 +279,38 @@ bool _ring_wait_space(u32 need_bytes)
     {
         return false;
     }
-    u64 deadline = c::pit_timestamp_us() + 50000;
-    while (c::pit_timestamp_us() < deadline)
+    // Fast path: check cached RING_HEAD first (zero MMIO reads!)
+    u32 free_c = (_g.ring_head - _g.ring_tail - 8) & GPU_RING_MASK;
+    if (free_c >= need_bytes)
+    {
+        return true;
+    }
+
+    u64 t0       = c::pit_timestamp_us();
+    u64 spin_end = t0 + 2000;
+    u64 deadline = t0 + 50000;
+    while (true)
     {
         u32 head = _mmio_r32(GPU_BCS_RING_HEAD) & 0x001FFFFC;
+        _g.ring_head = head;
         u32 free_bytes = (head - _g.ring_tail - 8) & GPU_RING_MASK;
         if (free_bytes >= need_bytes)
         {
             return true;
         }
-        c::task_yield();
+        u64 now = c::pit_timestamp_us();
+        if (now >= deadline)
+        {
+            break;
+        }
+        if (now < spin_end)
+        {
+            asm { pause }
+        }
+        else
+        {
+            c::task_yield();
+        }
     }
     _g.stat_timeouts++;
     return false;
@@ -397,21 +420,31 @@ bool sync()
     _g.stat_syncs++;
 
     u32 *hwsp_slot = (u32 *)((u64)_g.hwsp_cpu + (u64)GPU_HWSP_SEQNO_OFF);
-    u64 deadline = c::pit_timestamp_us() + 100000;
-    while (c::pit_timestamp_us() < deadline)
+    u64 t0       = c::pit_timestamp_us();
+    u64 spin_end = t0 + 2000;
+    u64 deadline = t0 + 100000;
+    while (true)
     {
+        // Poll cached HWSP seqno in RAM first (zero MMIO, zero yield stall on fast blits!)
         if (*hwsp_slot == want)
         {
             _g.last_completed_seqno = want;
+            _g.ring_head = _g.ring_tail;
             return true;
         }
-        u32 head = _mmio_r32(GPU_BCS_RING_HEAD) & 0x001FFFFC;
-        if (head == _g.ring_tail && *hwsp_slot == want)
+        u64 now = c::pit_timestamp_us();
+        if (now >= deadline)
         {
-            _g.last_completed_seqno = want;
-            return true;
+            break;
         }
-        c::task_yield();
+        if (now < spin_end)
+        {
+            asm { pause }
+        }
+        else
+        {
+            c::task_yield();
+        }
     }
 
     // Timeout safety: disable HW mode gracefully so CPU fallback keeps the OS alive
@@ -465,6 +498,7 @@ bool _bcs_start()
     // Posting read
     u32 chk = _mmio_r32(GPU_BCS_RING_CTL);
     _g.ring_tail = 0;
+    _g.ring_head = 0;
     _g.tlb_dirty = 1;
     return (chk & 1) != 0;
 }
@@ -598,6 +632,10 @@ i32 init()
         return 0;
     }
 
+    // Release FORCEWAKE after init probe so idle iGPU doesn't steal shared laptop TDP;
+    // actual HW ops lazily re-acquire FORCEWAKE when submitted.
+    _forcewake_put();
+
     c::dbg_log("GPU: Intel Gen9 BCS hardware acceleration ENABLED (VBE VRAM preserved)\r\n");
     return 1;
 }
@@ -667,11 +705,8 @@ bool enable(bool on)
     {
         if (_g.hw_enabled == 0)
         {
-            if (_forcewake_get())
-            {
-                _g.hw_enabled = 1;
-                _g.tlb_dirty = 1;
-            }
+            _g.hw_enabled = 1;
+            _g.tlb_dirty = 1;
         }
     }
     else

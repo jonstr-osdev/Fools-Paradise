@@ -658,57 +658,79 @@ static void emit_movq_rax_xmm(codebuf_t *cb, int xmm)
     emit8(cb, (u8)(0xC0 | ((xmm & 7) << 3)));
 }
 
+static void emit_canonicalize_reg(codebuf_t *cb, int reg, i64 sz, bool sext)
+{
+    if (sz == 1)
+    {
+        emit8(cb, rex(true, reg >= 8, false, reg >= 8));
+        emit8(cb, 0x0F);
+        emit8(cb, sext ? 0xBE : 0xB6);
+        emit8(cb, (u8)(0xC0 | ((reg & 7) << 3) | (reg & 7)));
+    }
+    else if (sz == 2)
+    {
+        emit8(cb, rex(true, reg >= 8, false, reg >= 8));
+        emit8(cb, 0x0F);
+        emit8(cb, sext ? 0xBF : 0xB7);
+        emit8(cb, (u8)(0xC0 | ((reg & 7) << 3) | (reg & 7)));
+    }
+    else if (sz == 4)
+    {
+        if (sext)
+        {
+            emit8(cb, rex(true, reg >= 8, false, reg >= 8));
+            emit8(cb, 0x63);
+            emit8(cb, (u8)(0xC0 | ((reg & 7) << 3) | (reg & 7)));
+        }
+        else
+        {
+            if (reg >= 8)
+            {
+                emit8(cb, rex(false, true, false, true));
+            }
+            emit8(cb, 0x89);
+            emit8(cb, (u8)(0xC0 | ((reg & 7) << 3) | (reg & 7)));
+        }
+    }
+}
+
 static void emit_canonicalize_rax(codebuf_t *cb, hash_class_t *cls)
 {
-    u8 rt;
-
-    if (!cls)
+    if (!cls || cls->ptr_stars_cnt > 0)
     {
         return;
     }
 
-    if (cls->ptr_stars_cnt > 0)
+    switch (cls->raw_type)
     {
-        return;
-    }
-
-    rt = cls->raw_type;
-
-    if (rt == RT_BOOL || rt == RT_U8)
-    {
-        emit8(cb, rex(true, false, false, false));
-        emit8(cb, 0x0F); emit8(cb, 0xB6); emit8(cb, 0xC0);
-    }
-    else if (rt == RT_I8)
-    {
-        emit8(cb, rex(true, false, false, false));
-        emit8(cb, 0x0F); emit8(cb, 0xBE); emit8(cb, 0xC0);
-    }
-    else if (rt == RT_U16)
-    {
-        emit8(cb, rex(true, false, false, false));
-        emit8(cb, 0x0F); emit8(cb, 0xB7); emit8(cb, 0xC0);
-    }
-    else if (rt == RT_I16)
-    {
-        emit8(cb, rex(true, false, false, false));
-        emit8(cb, 0x0F); emit8(cb, 0xBF); emit8(cb, 0xC0);
-    }
-    else if (rt == RT_U32 || rt == RT_F32)
-    {
-        emit8(cb, 0x89); emit8(cb, 0xC0);
-    }
-    else if (rt == RT_I32)
-    {
-        emit8(cb, rex(true, false, false, false));
-        emit8(cb, 0x63); emit8(cb, 0xC0);
-    }
-    else if (rt == RT_STRUCT)
-    {
-        /* Dead path: all struct returns currently use IC_SRET_COPY (hidden
-           pointer), even <=16 byte structs that SysV ABI would return in
-           RAX (+RDX for 9-16 bytes). IC_RETURN_VAL2 falls through here
-           but never fires for structs in practice. */
+        case RT_BOOL:
+        case RT_U8:
+            emit_canonicalize_reg(cb, 0, 1, false);
+            break;
+        case RT_I8:
+            emit_canonicalize_reg(cb, 0, 1, true);
+            break;
+        case RT_U16:
+            emit_canonicalize_reg(cb, 0, 2, false);
+            break;
+        case RT_I16:
+            emit_canonicalize_reg(cb, 0, 2, true);
+            break;
+        case RT_U32:
+        case RT_F32:
+            emit_canonicalize_reg(cb, 0, 4, false);
+            break;
+        case RT_I32:
+            emit_canonicalize_reg(cb, 0, 4, true);
+            break;
+        case RT_STRUCT:
+            /* Dead path: all struct returns currently use IC_SRET_COPY (hidden
+               pointer), even <=16 byte structs that SysV ABI would return in
+               RAX (+RDX for 9-16 bytes). IC_RETURN_VAL2 falls through here
+               but never fires for structs in practice. */
+            break;
+        default:
+            break;
     }
 }
 
@@ -754,120 +776,132 @@ static void emit_store_mem(codebuf_t *cb, int addr_reg, int src_reg)
     emit8(cb, (u8)(((src_reg & 7) << 3) | (addr_reg & 7)));
 }
 
-/* Compact ModRM (+ SIB for RSP/R12) + disp0/disp8/disp32 for [base + disp] */
-static void emit_modrm_disp(codebuf_t *cb, int reg, int base, i32 disp)
+/* Unified ModRM (+ optional SIB for idx>=0 or RSP/R12) + disp0/disp8/disp32 */
+static void emit_modrm_ea(codebuf_t *cb, u8 reg, u8 base, int idx, u8 scale, i32 disp)
 {
     u8 r = (u8)(reg & 7);
-    u8 rm = (u8)(base & 7);
-    if (disp == 0 && rm != 5)
+    u8 b = (u8)(base & 7);
+    bool use_sib = (idx >= 0) || (b == 4);
+    u8 mod;
+
+    if (disp == 0 && b != 5)
     {
-        emit8(cb, (u8)((r << 3) | rm));
-        if (rm == 4)
-        {
-            emit8(cb, 0x24);
-        }
+        mod = 0x00;
     }
     else if (disp >= -128 && disp <= 127)
     {
-        emit8(cb, (u8)(0x40 | (r << 3) | rm));
-        if (rm == 4)
-        {
-            emit8(cb, 0x24);
-        }
-        emit8(cb, (u8)(i8)disp);
+        mod = 0x40;
     }
     else
     {
-        emit8(cb, (u8)(0x80 | (r << 3) | rm));
-        if (rm == 4)
-        {
-            emit8(cb, 0x24);
-        }
+        mod = 0x80;
+    }
+
+    if (use_sib)
+    {
+        u8 ss = (idx >= 0)
+              ? (u8)((scale == 8) ? 3 : (scale == 4) ? 2 : (scale == 2) ? 1 : 0)
+              : 0;
+        u8 x = (idx >= 0) ? (u8)(idx & 7) : 4;
+        emit8(cb, (u8)(mod | (r << 3) | 4));
+        emit8(cb, (u8)((ss << 6) | (x << 3) | b));
+    }
+    else
+    {
+        emit8(cb, (u8)(mod | (r << 3) | b));
+    }
+
+    if (mod == 0x40)
+    {
+        emit8(cb, (u8)(i8)disp);
+    }
+    else if (mod == 0x80)
+    {
         emit32(cb, (u32)disp);
     }
 }
 
-/* Size-aware load from [base + disp]: movzx/movsx for 1/2, mov/movsxd for 4, mov for 8 */
-static void emit_load_mem_disp_sz(codebuf_t *cb, int dst, int base, i32 disp,
-                                  i64 sz, bool sign_extend)
+/* Size-aware load from [base (+ idx*scale) + disp] (idx < 0 for non-SIB) */
+static void emit_load_ea_sz(codebuf_t *cb, int dst, int base, int idx, u8 scale,
+                            i32 disp, i64 sz, bool sign_extend)
 {
     if (sz == 1)
     {
-        emit8(cb, rex(true, dst >= 8, false, base >= 8));
+        emit8(cb, rex(true, dst >= 8, idx >= 8, base >= 8));
         emit8(cb, 0x0F);
         emit8(cb, sign_extend ? 0xBE : 0xB6);
-        emit_modrm_disp(cb, dst, base, disp);
+        emit_modrm_ea(cb, (u8)dst, (u8)base, idx, scale, disp);
     }
     else if (sz == 2)
     {
-        emit8(cb, rex(true, dst >= 8, false, base >= 8));
+        emit8(cb, rex(true, dst >= 8, idx >= 8, base >= 8));
         emit8(cb, 0x0F);
         emit8(cb, sign_extend ? 0xBF : 0xB7);
-        emit_modrm_disp(cb, dst, base, disp);
+        emit_modrm_ea(cb, (u8)dst, (u8)base, idx, scale, disp);
     }
     else if (sz == 4)
     {
         if (sign_extend)
         {
-            emit8(cb, rex(true, dst >= 8, false, base >= 8));
+            emit8(cb, rex(true, dst >= 8, idx >= 8, base >= 8));
             emit8(cb, 0x63);
-            emit_modrm_disp(cb, dst, base, disp);
+            emit_modrm_ea(cb, (u8)dst, (u8)base, idx, scale, disp);
         }
         else
         {
-            if (dst >= 8 || base >= 8)
+            if (dst >= 8 || idx >= 8 || base >= 8)
             {
-                emit8(cb, rex(false, dst >= 8, false, base >= 8));
+                emit8(cb, rex(false, dst >= 8, idx >= 8, base >= 8));
             }
             emit8(cb, 0x8B);
-            emit_modrm_disp(cb, dst, base, disp);
+            emit_modrm_ea(cb, (u8)dst, (u8)base, idx, scale, disp);
         }
     }
     else
     {
-        emit8(cb, rex(true, dst >= 8, false, base >= 8));
+        emit8(cb, rex(true, dst >= 8, idx >= 8, base >= 8));
         emit8(cb, 0x8B);
-        emit_modrm_disp(cb, dst, base, disp);
+        emit_modrm_ea(cb, (u8)dst, (u8)base, idx, scale, disp);
     }
 }
 
-/* Size-aware store to [base + disp] */
-static void emit_store_mem_disp_sz(codebuf_t *cb, int base, i32 disp,
-                                   int src, i64 sz)
+/* Size-aware store to [base (+ idx*scale) + disp] (idx < 0 for non-SIB) */
+static void emit_store_ea_sz(codebuf_t *cb, int base, int idx, u8 scale,
+                             i32 disp, int src, i64 sz)
 {
     if (sz == 1)
     {
-        if (base >= 8 || src >= 8 || src >= 4)
+        if (base >= 8 || idx >= 8 || src >= 8 || src >= 4)
         {
-            emit8(cb, rex(false, src >= 8, false, base >= 8));
+            emit8(cb, rex(false, src >= 8, idx >= 8, base >= 8));
         }
         emit8(cb, 0x88);
-        emit_modrm_disp(cb, src, base, disp);
+        emit_modrm_ea(cb, (u8)src, (u8)base, idx, scale, disp);
     }
     else if (sz == 2)
     {
         emit8(cb, 0x66);
-        if (base >= 8 || src >= 8)
+        if (base >= 8 || idx >= 8 || src >= 8)
         {
-            emit8(cb, rex(false, src >= 8, false, base >= 8));
+            emit8(cb, rex(false, src >= 8, idx >= 8, base >= 8));
         }
         emit8(cb, 0x89);
-        emit_modrm_disp(cb, src, base, disp);
+        emit_modrm_ea(cb, (u8)src, (u8)base, idx, scale, disp);
     }
     else if (sz == 4)
     {
-        if (base >= 8 || src >= 8)
+        if (base >= 8 || idx >= 8 || src >= 8)
         {
-            emit8(cb, rex(false, src >= 8, false, base >= 8));
+            emit8(cb, rex(false, src >= 8, idx >= 8, base >= 8));
         }
         emit8(cb, 0x89);
-        emit_modrm_disp(cb, src, base, disp);
+        emit_modrm_ea(cb, (u8)src, (u8)base, idx, scale, disp);
     }
     else
     {
-        emit8(cb, rex(true, src >= 8, false, base >= 8));
+        emit8(cb, rex(true, src >= 8, idx >= 8, base >= 8));
         emit8(cb, 0x89);
-        emit_modrm_disp(cb, src, base, disp);
+        emit_modrm_ea(cb, (u8)src, (u8)base, idx, scale, disp);
     }
 }
 
@@ -875,13 +909,13 @@ static void emit_store_mem_disp_sz(codebuf_t *cb, int base, i32 disp,
 static void emit_load_mem_sz(codebuf_t *cb, int dst, int src, i64 sz,
                              bool sign_extend)
 {
-    emit_load_mem_disp_sz(cb, dst, src, 0, sz, sign_extend);
+    emit_load_ea_sz(cb, dst, src, -1, 1, 0, sz, sign_extend);
 }
 
 /* Size-aware store: byte/word/dword/qword */
 static void emit_store_mem_sz(codebuf_t *cb, int addr_reg, int src_reg, i64 sz)
 {
-    emit_store_mem_disp_sz(cb, addr_reg, 0, src_reg, sz);
+    emit_store_ea_sz(cb, addr_reg, -1, 1, 0, src_reg, sz);
 }
 
 /* Direct memory inc/dec/add/sub on [rbp + disp] */
@@ -895,13 +929,13 @@ static void emit_local_step_rbp(codebuf_t *cb, i32 disp, i64 sz, i64 stride, boo
         if (stride >= -128 && stride <= 127)
         {
             emit8(cb, 0x83);
-            emit_modrm_disp(cb, ext, 5, disp);
+            emit_modrm_ea(cb, ext, 5, -1, 1, disp);
             emit8(cb, (u8)(i8)stride);
         }
         else
         {
             emit8(cb, 0x81);
-            emit_modrm_disp(cb, ext, 5, disp);
+            emit_modrm_ea(cb, ext, 5, -1, 1, disp);
             emit32(cb, (u32)(i32)stride);
         }
         return;
@@ -911,24 +945,24 @@ static void emit_local_step_rbp(codebuf_t *cb, i32 disp, i64 sz, i64 stride, boo
     if (sz == 1)
     {
         emit8(cb, 0xFE);
-        emit_modrm_disp(cb, ext, 5, disp);
+        emit_modrm_ea(cb, ext, 5, -1, 1, disp);
     }
     else if (sz == 2)
     {
         emit8(cb, 0x66);
         emit8(cb, 0xFF);
-        emit_modrm_disp(cb, ext, 5, disp);
+        emit_modrm_ea(cb, ext, 5, -1, 1, disp);
     }
     else if (sz == 4)
     {
         emit8(cb, 0xFF);
-        emit_modrm_disp(cb, ext, 5, disp);
+        emit_modrm_ea(cb, ext, 5, -1, 1, disp);
     }
     else
     {
         emit8(cb, rex(true, false, false, false));
         emit8(cb, 0xFF);
-        emit_modrm_disp(cb, ext, 5, disp);
+        emit_modrm_ea(cb, ext, 5, -1, 1, disp);
     }
 }
 
@@ -936,129 +970,11 @@ static void emit_local_step_rbp(codebuf_t *cb, i32 disp, i64 sz, i64 stride, boo
 /* Phase 2: Extended x86-64 / SIB / SSE2 encoding helpers               */
 /* ==================================================================== */
 
-static void emit_modrm_sib_disp(codebuf_t *cb, int reg, int base, int idx,
-                                u8 scale, i32 disp)
-{
-    u8 r = (u8)(reg & 7);
-    u8 b = (u8)(base & 7);
-    u8 x = (u8)(idx & 7);
-    u8 ss = (scale == 8) ? 3 : (scale == 4) ? 2 : (scale == 2) ? 1 : 0;
-    u8 sib = (u8)((ss << 6) | (x << 3) | b);
-
-    if (disp == 0 && b != 5)
-    {
-        emit8(cb, (u8)((r << 3) | 4));
-        emit8(cb, sib);
-    }
-    else if (disp >= -128 && disp <= 127)
-    {
-        emit8(cb, (u8)(0x40 | (r << 3) | 4));
-        emit8(cb, sib);
-        emit8(cb, (u8)(i8)disp);
-    }
-    else
-    {
-        emit8(cb, (u8)(0x80 | (r << 3) | 4));
-        emit8(cb, sib);
-        emit32(cb, (u32)disp);
-    }
-}
-
-static void emit_load_sib_sz(codebuf_t *cb, int dst, int base, int idx,
-                             u8 scale, i32 disp, i64 sz, bool sign_extend)
-{
-    if (sz == 1)
-    {
-        emit8(cb, rex(true, dst >= 8, idx >= 8, base >= 8));
-        emit8(cb, 0x0F);
-        emit8(cb, sign_extend ? 0xBE : 0xB6);
-        emit_modrm_sib_disp(cb, dst, base, idx, scale, disp);
-    }
-    else if (sz == 2)
-    {
-        emit8(cb, rex(true, dst >= 8, idx >= 8, base >= 8));
-        emit8(cb, 0x0F);
-        emit8(cb, sign_extend ? 0xBF : 0xB7);
-        emit_modrm_sib_disp(cb, dst, base, idx, scale, disp);
-    }
-    else if (sz == 4)
-    {
-        if (sign_extend)
-        {
-            emit8(cb, rex(true, dst >= 8, idx >= 8, base >= 8));
-            emit8(cb, 0x63);
-            emit_modrm_sib_disp(cb, dst, base, idx, scale, disp);
-        }
-        else
-        {
-            if (dst >= 8 || idx >= 8 || base >= 8)
-            {
-                emit8(cb, rex(false, dst >= 8, idx >= 8, base >= 8));
-            }
-            emit8(cb, 0x8B);
-            emit_modrm_sib_disp(cb, dst, base, idx, scale, disp);
-        }
-    }
-    else
-    {
-        emit8(cb, rex(true, dst >= 8, idx >= 8, base >= 8));
-        emit8(cb, 0x8B);
-        emit_modrm_sib_disp(cb, dst, base, idx, scale, disp);
-    }
-}
-
-static void emit_store_sib_sz(codebuf_t *cb, int base, int idx, u8 scale,
-                              i32 disp, int src, i64 sz)
-{
-    if (sz == 1)
-    {
-        if (base >= 8 || idx >= 8 || src >= 8 || src >= 4)
-        {
-            emit8(cb, rex(false, src >= 8, idx >= 8, base >= 8));
-        }
-        emit8(cb, 0x88);
-        emit_modrm_sib_disp(cb, src, base, idx, scale, disp);
-    }
-    else if (sz == 2)
-    {
-        emit8(cb, 0x66);
-        if (base >= 8 || idx >= 8 || src >= 8)
-        {
-            emit8(cb, rex(false, src >= 8, idx >= 8, base >= 8));
-        }
-        emit8(cb, 0x89);
-        emit_modrm_sib_disp(cb, src, base, idx, scale, disp);
-    }
-    else if (sz == 4)
-    {
-        if (base >= 8 || idx >= 8 || src >= 8)
-        {
-            emit8(cb, rex(false, src >= 8, idx >= 8, base >= 8));
-        }
-        emit8(cb, 0x89);
-        emit_modrm_sib_disp(cb, src, base, idx, scale, disp);
-    }
-    else
-    {
-        emit8(cb, rex(true, src >= 8, idx >= 8, base >= 8));
-        emit8(cb, 0x89);
-        emit_modrm_sib_disp(cb, src, base, idx, scale, disp);
-    }
-}
-
-static void emit_lea_disp(codebuf_t *cb, int dst, int base, i32 disp)
-{
-    emit8(cb, rex(true, dst >= 8, false, base >= 8));
-    emit8(cb, 0x8D);
-    emit_modrm_disp(cb, dst, base, disp);
-}
-
-static void emit_lea_sib_disp(codebuf_t *cb, int dst, int base, int idx,
-                              u8 scale, i32 disp)
+static void emit_lea_ea(codebuf_t *cb, int dst, int base, int idx, u8 scale, i32 disp)
 {
     emit8(cb, rex(true, dst >= 8, idx >= 8, base >= 8));
     emit8(cb, 0x8D);
-    emit_modrm_sib_disp(cb, dst, base, idx, scale, disp);
+    emit_modrm_ea(cb, (u8)dst, (u8)base, idx, scale, disp);
 }
 
 static void emit_alu_reg_imm(codebuf_t *cb, int reg, u8 modrm_ext, i64 imm)
@@ -1128,42 +1044,6 @@ static void emit_movzx_reg8(codebuf_t *cb, int reg)
     emit8(cb, 0x0F);
     emit8(cb, 0xB6);
     emit8(cb, (u8)(0xC0 | ((reg & 7) << 3) | (reg & 7)));
-}
-
-static void emit_canonicalize_reg(codebuf_t *cb, int reg, i64 sz, bool sext)
-{
-    if (sz == 1)
-    {
-        emit8(cb, rex(true, reg >= 8, false, reg >= 8));
-        emit8(cb, 0x0F);
-        emit8(cb, sext ? 0xBE : 0xB6);
-        emit8(cb, (u8)(0xC0 | ((reg & 7) << 3) | (reg & 7)));
-    }
-    else if (sz == 2)
-    {
-        emit8(cb, rex(true, reg >= 8, false, reg >= 8));
-        emit8(cb, 0x0F);
-        emit8(cb, sext ? 0xBF : 0xB7);
-        emit8(cb, (u8)(0xC0 | ((reg & 7) << 3) | (reg & 7)));
-    }
-    else if (sz == 4)
-    {
-        if (sext)
-        {
-            emit8(cb, rex(true, reg >= 8, false, reg >= 8));
-            emit8(cb, 0x63);
-            emit8(cb, (u8)(0xC0 | ((reg & 7) << 3) | (reg & 7)));
-        }
-        else
-        {
-            if (reg >= 8)
-            {
-                emit8(cb, rex(false, true, false, true));
-            }
-            emit8(cb, 0x89);
-            emit8(cb, (u8)(0xC0 | ((reg & 7) << 3) | (reg & 7)));
-        }
-    }
 }
 
 /* Extended SSE2 reg/mem helpers (support xmm0..xmm15, all GPRs, f32 & f64) */
@@ -1275,71 +1155,8 @@ static void emit_cvtf2f_rr(codebuf_t *cb, int dst_x, int src_x, bool src_is_f32)
     emit8(cb, (u8)(0xC0 | ((dst_x & 7) << 3) | (src_x & 7)));
 }
 
-static void emit_movf_load_disp(codebuf_t *cb, int xmm, int base, i32 disp, bool is_f32)
-{
-    emit8(cb, is_f32 ? 0xF3 : 0xF2);
-    if (xmm >= 8 || base >= 8)
-    {
-        emit8(cb, rex(false, xmm >= 8, false, base >= 8));
-    }
-    emit8(cb, 0x0F);
-    emit8(cb, 0x10);
-    emit_modrm_disp(cb, xmm, base, disp);
-}
-
-static void emit_movf_store_disp(codebuf_t *cb, int base, i32 disp, int xmm, bool is_f32)
-{
-    emit8(cb, is_f32 ? 0xF3 : 0xF2);
-    if (xmm >= 8 || base >= 8)
-    {
-        emit8(cb, rex(false, xmm >= 8, false, base >= 8));
-    }
-    emit8(cb, 0x0F);
-    emit8(cb, 0x11);
-    emit_modrm_disp(cb, xmm, base, disp);
-}
-
-static void emit_movf_load_sib(codebuf_t *cb, int xmm, int base, int idx,
-                               u8 scale, i32 disp, bool is_f32)
-{
-    emit8(cb, is_f32 ? 0xF3 : 0xF2);
-    if (xmm >= 8 || idx >= 8 || base >= 8)
-    {
-        emit8(cb, rex(false, xmm >= 8, idx >= 8, base >= 8));
-    }
-    emit8(cb, 0x0F);
-    emit8(cb, 0x10);
-    emit_modrm_sib_disp(cb, xmm, base, idx, scale, disp);
-}
-
-static void emit_movf_store_sib(codebuf_t *cb, int base, int idx, u8 scale,
-                                i32 disp, int xmm, bool is_f32)
-{
-    emit8(cb, is_f32 ? 0xF3 : 0xF2);
-    if (xmm >= 8 || idx >= 8 || base >= 8)
-    {
-        emit8(cb, rex(false, xmm >= 8, idx >= 8, base >= 8));
-    }
-    emit8(cb, 0x0F);
-    emit8(cb, 0x11);
-    emit_modrm_sib_disp(cb, xmm, base, idx, scale, disp);
-}
-
-static void emit_sse_binop_mem_disp(codebuf_t *cb, u8 op, int xmm, int base,
-                                    i32 disp, bool is_f32)
-{
-    emit8(cb, is_f32 ? 0xF3 : 0xF2);
-    if (xmm >= 8 || base >= 8)
-    {
-        emit8(cb, rex(false, xmm >= 8, false, base >= 8));
-    }
-    emit8(cb, 0x0F);
-    emit8(cb, op);
-    emit_modrm_disp(cb, xmm, base, disp);
-}
-
-static void emit_sse_binop_mem_sib(codebuf_t *cb, u8 op, int xmm, int base,
-                                   int idx, u8 scale, i32 disp, bool is_f32)
+static void emit_sse_mem_ea(codebuf_t *cb, u8 op, int xmm, int base,
+                            int idx, u8 scale, i32 disp, bool is_f32)
 {
     emit8(cb, is_f32 ? 0xF3 : 0xF2);
     if (xmm >= 8 || idx >= 8 || base >= 8)
@@ -1348,7 +1165,19 @@ static void emit_sse_binop_mem_sib(codebuf_t *cb, u8 op, int xmm, int base,
     }
     emit8(cb, 0x0F);
     emit8(cb, op);
-    emit_modrm_sib_disp(cb, xmm, base, idx, scale, disp);
+    emit_modrm_ea(cb, (u8)xmm, (u8)base, idx, scale, disp);
+}
+
+static inline void emit_movf_load_ea(codebuf_t *cb, int xmm, int base, int idx,
+                                     u8 scale, i32 disp, bool is_f32)
+{
+    emit_sse_mem_ea(cb, 0x10, xmm, base, idx, scale, disp, is_f32);
+}
+
+static inline void emit_movf_store_ea(codebuf_t *cb, int base, int idx, u8 scale,
+                                      i32 disp, int xmm, bool is_f32)
+{
+    emit_sse_mem_ea(cb, 0x11, xmm, base, idx, scale, disp, is_f32);
 }
 
 static void emit_push_imm32(codebuf_t *cb, i32 imm)
@@ -1410,18 +1239,6 @@ static bool _cls_is_struct_val(hash_class_t *cls)
 /* ==== SysV ABI argument registers ==== */
 
 static const int arg_regs[6] = { 7, 6, 2, 1, 8, 9 };  /* rdi,rsi,rdx,rcx,r8,r9 */
-
-static bool call_arg_is_f64(hash_class_t *cls)
-{
-    return cls && cls->ptr_stars_cnt == 0 && !cls->member_lst &&
-           (cls->raw_type == RT_F64 || cls->raw_type == RT_F32);
-}
-
-static bool call_arg_is_f32(hash_class_t *cls)
-{
-    return cls && cls->ptr_stars_cnt == 0 && !cls->member_lst &&
-           cls->raw_type == RT_F32;
-}
 
 /* ==================================================================== */
 /* Debug probe emission helpers                                          */
@@ -1631,6 +1448,48 @@ static const pin_entry_t *pin_find(const pin_table_t *pt, i32 off)
     return (0);
 }
 
+static void _pin_select_top(pin_table_t *pt, const pin_cand_t *cands, u32 cand_cnt,
+                            bool *picked, const i8 *pool, u32 max_slots,
+                            bool is_xmm, i32 min_score)
+{
+    for (u32 slot = 0; slot < max_slots; slot++)
+    {
+        i32 best = -1;
+        for (u32 i = 0; i < cand_cnt; i++)
+        {
+            if (picked[i] || cands[i].banned || !cands[i].has_type
+                || cands[i].loads == 0 || cands[i].score < min_score)
+            {
+                continue;
+            }
+            if (is_xmm && !cands[i].is_float)
+            {
+                continue;
+            }
+            if (best < 0 || cands[i].score > cands[best].score)
+            {
+                best = (i32)i;
+            }
+        }
+        if (best < 0)
+        {
+            break;
+        }
+        picked[best] = true;
+        pin_entry_t *e = &pt->entries[pt->count++];
+        e->off = cands[best].off;
+        e->reg = pool[slot];
+        e->sz = cands[best].sz;
+        e->sext = is_xmm ? false : (cands[best].sext != 0);
+        e->is_xmm = is_xmm;
+        e->is_f32 = is_xmm ? cands[best].is_f32 : false;
+        if (!is_xmm)
+        {
+            pt->saved_gprs[pt->saved_gpr_cnt++] = pool[slot];
+        }
+    }
+}
+
 static void analyze_pinned_locals(compiler_ctx_t *cc, bool debug_mode, pin_table_t *pt)
 {
     memset(pt, 0, sizeof(*pt));
@@ -1823,65 +1682,11 @@ static void analyze_pinned_locals(compiler_ctx_t *cc, bool debug_mode, pin_table
     memset(picked, 0, sizeof(picked));
     if (is_leaf)
     {
-        for (u32 slot = 0; slot < PIN_MAX_XMMS; slot++)
-        {
-            i32 best = -1;
-            for (u32 i = 0; i < cand_cnt; i++)
-            {
-                if (picked[i] || cands[i].banned || !cands[i].has_type
-                    || !cands[i].is_float || cands[i].loads == 0)
-                {
-                    continue;
-                }
-                if (best < 0 || cands[i].score > cands[best].score)
-                {
-                    best = (i32)i;
-                }
-            }
-            if (best < 0)
-            {
-                break;
-            }
-            picked[best] = true;
-            pin_entry_t *e = &pt->entries[pt->count++];
-            e->off = cands[best].off;
-            e->reg = pin_xmm_pool[slot];
-            e->sz = cands[best].sz;
-            e->sext = false;
-            e->is_xmm = true;
-            e->is_f32 = cands[best].is_f32;
-        }
+        _pin_select_top(pt, cands, cand_cnt, picked, pin_xmm_pool, PIN_MAX_XMMS, true, 0);
     }
 
     /* Assign top scalar integer/ptr (or non-leaf f64) locals to R12..R15, RBX */
-    for (u32 slot = 0; slot < PIN_MAX_GPRS; slot++)
-    {
-        i32 best = -1;
-        for (u32 i = 0; i < cand_cnt; i++)
-        {
-            if (picked[i] || cands[i].banned || !cands[i].has_type
-                || cands[i].loads == 0 || cands[i].score < 3)
-            {
-                continue;
-            }
-            if (best < 0 || cands[i].score > cands[best].score)
-            {
-                best = (i32)i;
-            }
-        }
-        if (best < 0)
-        {
-            break;
-        }
-        picked[best] = true;
-        pin_entry_t *e = &pt->entries[pt->count++];
-        e->off = cands[best].off;
-        e->reg = pin_gpr_pool[slot];
-        e->sz = cands[best].sz;
-        e->sext = cands[best].sext != 0;
-        e->is_xmm = false;
-        pt->saved_gprs[pt->saved_gpr_cnt++] = pin_gpr_pool[slot];
-    }
+    _pin_select_top(pt, cands, cand_cnt, picked, pin_gpr_pool, PIN_MAX_GPRS, false, 3);
 }
 
 /* ==================================================================== */
@@ -2024,84 +1829,49 @@ static void vs_init(vstack_t *vs)
     memset(vs, 0, sizeof(*vs));
 }
 
-static void vs_addref(vstack_t *vs, vval_t v)
+static void vs_ref_delta(vstack_t *vs, vval_t v, int delta)
 {
+    u8 *r1 = (0);
+    u8 *r2 = (0);
     switch (v.kind)
     {
         case VK_GPR:
-            vs->gpr_ref[v.reg]++;
+            r1 = &vs->gpr_ref[v.reg];
             break;
         case VK_XMM:
-            vs->xmm_ref[v.reg]++;
+            r1 = &vs->xmm_ref[v.reg];
             break;
         case VK_SCALED:
-            if (!v.idx_pin)
-            {
-                vs->gpr_ref[v.idx]++;
-            }
+            if (!v.idx_pin) { r1 = &vs->gpr_ref[v.idx]; }
             break;
         case VK_ADDR_DISP:
-            if (!v.base_pin)
-            {
-                vs->gpr_ref[v.reg]++;
-            }
+            if (!v.base_pin) { r1 = &vs->gpr_ref[v.reg]; }
             break;
         case VK_ADDR_SIB:
-            if (!v.base_pin)
-            {
-                vs->gpr_ref[v.reg]++;
-            }
-            if (!v.idx_pin)
-            {
-                vs->gpr_ref[v.idx]++;
-            }
+            if (!v.base_pin) { r1 = &vs->gpr_ref[v.reg]; }
+            if (!v.idx_pin)  { r2 = &vs->gpr_ref[v.idx]; }
             break;
         default:
             break;
+    }
+    if (r1 && (delta > 0 || *r1 > 0))
+    {
+        *r1 = (u8)((int)*r1 + delta);
+    }
+    if (r2 && (delta > 0 || *r2 > 0))
+    {
+        *r2 = (u8)((int)*r2 + delta);
     }
 }
 
-static void vs_release(vstack_t *vs, vval_t v)
+static inline void vs_addref(vstack_t *vs, vval_t v)
 {
-    switch (v.kind)
-    {
-        case VK_GPR:
-            if (vs->gpr_ref[v.reg] > 0)
-            {
-                vs->gpr_ref[v.reg]--;
-            }
-            break;
-        case VK_XMM:
-            if (vs->xmm_ref[v.reg] > 0)
-            {
-                vs->xmm_ref[v.reg]--;
-            }
-            break;
-        case VK_SCALED:
-            if (!v.idx_pin && vs->gpr_ref[v.idx] > 0)
-            {
-                vs->gpr_ref[v.idx]--;
-            }
-            break;
-        case VK_ADDR_DISP:
-            if (!v.base_pin && vs->gpr_ref[v.reg] > 0)
-            {
-                vs->gpr_ref[v.reg]--;
-            }
-            break;
-        case VK_ADDR_SIB:
-            if (!v.base_pin && vs->gpr_ref[v.reg] > 0)
-            {
-                vs->gpr_ref[v.reg]--;
-            }
-            if (!v.idx_pin && vs->gpr_ref[v.idx] > 0)
-            {
-                vs->gpr_ref[v.idx]--;
-            }
-            break;
-        default:
-            break;
-    }
+    vs_ref_delta(vs, v, 1);
+}
+
+static inline void vs_release(vstack_t *vs, vval_t v)
+{
+    vs_ref_delta(vs, v, -1);
 }
 
 static void vs_set_cur(vstack_t *vs, vval_t v)
@@ -2147,12 +1917,12 @@ static void vs_push_hw(codebuf_t *cb, vval_t v)
             }
             else
             {
-                emit_lea_disp(cb, 11, v.reg, (i32)v.imm);
+                emit_lea_ea(cb, 11, v.reg, -1, 1, (i32)v.imm);
                 emit_push(cb, 11);
             }
             break;
         case VK_ADDR_SIB:
-            emit_lea_sib_disp(cb, 11, v.reg, v.idx, v.scale, (i32)v.imm);
+            emit_lea_ea(cb, 11, v.reg, v.idx, v.scale, (i32)v.imm);
             emit_push(cb, 11);
             break;
         default:
@@ -2327,11 +2097,11 @@ static vval_t vs_materialize_gpr(vstack_t *vs, codebuf_t *cb, vval_t v, bool wri
             if (!v.base_pin && vs->gpr_ref[v.reg] == 1)
             {
                 dst = v.reg;
-                emit_lea_disp(cb, dst, v.reg, (i32)v.imm);
+                emit_lea_ea(cb, dst, v.reg, -1, 1, (i32)v.imm);
                 return vval_gpr(dst);
             }
             dst = vs_alloc_gpr(vs, cb);
-            emit_lea_disp(cb, dst, v.reg, (i32)v.imm);
+            emit_lea_ea(cb, dst, v.reg, -1, 1, (i32)v.imm);
             vs_release(vs, v);
             return vval_gpr(dst);
         }
@@ -2342,7 +2112,7 @@ static vval_t vs_materialize_gpr(vstack_t *vs, codebuf_t *cb, vval_t v, bool wri
                 && (v.idx_pin || v.idx != v.reg))
             {
                 dst = v.reg;
-                emit_lea_sib_disp(cb, dst, v.reg, v.idx, v.scale, (i32)v.imm);
+                emit_lea_ea(cb, dst, v.reg, v.idx, v.scale, (i32)v.imm);
                 if (!v.idx_pin && vs->gpr_ref[v.idx] > 0)
                 {
                     vs->gpr_ref[v.idx]--;
@@ -2350,7 +2120,7 @@ static vval_t vs_materialize_gpr(vstack_t *vs, codebuf_t *cb, vval_t v, bool wri
                 return vval_gpr(dst);
             }
             dst = vs_alloc_gpr(vs, cb);
-            emit_lea_sib_disp(cb, dst, v.reg, v.idx, v.scale, (i32)v.imm);
+            emit_lea_ea(cb, dst, v.reg, v.idx, v.scale, (i32)v.imm);
             vs_release(vs, v);
             return vval_gpr(dst);
         }
@@ -2415,26 +2185,24 @@ static vval_t vs_materialize_xmm(vstack_t *vs, codebuf_t *cb, vval_t v,
     return vval_xmm_f(dst, want_f32);
 }
 
-/* Ensure no entry in vs->stk references pinned register `preg` (before writing `preg`). */
-static void vs_detach_pin(vstack_t *vs, codebuf_t *cb, i8 preg, bool is_xmm)
+static bool vval_uses_reg(vval_t e, i8 reg, bool is_pin, bool is_xmm)
+{
+    if (is_xmm)
+    {
+        return (is_pin ? (e.kind == VK_PIN_XMM) : (e.kind == VK_XMM)) && e.reg == reg;
+    }
+    return (e.kind == (is_pin ? VK_PIN_GPR : VK_GPR) && e.reg == reg)
+        || (e.kind == VK_SCALED && e.idx_pin == is_pin && e.idx == reg)
+        || (e.kind == VK_ADDR_DISP && e.base_pin == is_pin && e.reg == reg)
+        || (e.kind == VK_ADDR_SIB && ((e.base_pin == is_pin && e.reg == reg)
+                                      || (e.idx_pin == is_pin && e.idx == reg)));
+}
+
+static void vs_evict_stk_reg(vstack_t *vs, codebuf_t *cb, i8 reg, bool is_pin, bool is_xmm)
 {
     for (u32 i = 0; i < vs->sp; i++)
     {
-        vval_t e = vs->stk[i];
-        bool uses = false;
-        if (is_xmm)
-        {
-            uses = (e.kind == VK_PIN_XMM && e.reg == preg);
-        }
-        else
-        {
-            uses = (e.kind == VK_PIN_GPR && e.reg == preg)
-                || (e.kind == VK_SCALED && e.idx_pin && e.idx == preg)
-                || (e.kind == VK_ADDR_DISP && e.base_pin && e.reg == preg)
-                || (e.kind == VK_ADDR_SIB && ((e.base_pin && e.reg == preg)
-                                              || (e.idx_pin && e.idx == preg)));
-        }
-        if (uses)
+        if (vval_uses_reg(vs->stk[i], reg, is_pin, is_xmm))
         {
             /* Spill stk up to HW stack (fast, zero reg-alloc recursion) */
             vs_spill_stk(vs, cb);
@@ -2443,23 +2211,16 @@ static void vs_detach_pin(vstack_t *vs, codebuf_t *cb, i8 preg, bool is_xmm)
     }
 }
 
-/* Ensure no entry in vs->stk references scratch GPR `reg` (for fixed-reg ops like idiv/shift). */
-static void vs_evict_stk_gpr(vstack_t *vs, codebuf_t *cb, i8 reg)
+/* Ensure no entry in vs->stk references pinned register `preg` (before writing `preg`). */
+static inline void vs_detach_pin(vstack_t *vs, codebuf_t *cb, i8 preg, bool is_xmm)
 {
-    for (u32 i = 0; i < vs->sp; i++)
-    {
-        vval_t e = vs->stk[i];
-        bool uses = (e.kind == VK_GPR && e.reg == reg)
-                 || (e.kind == VK_SCALED && !e.idx_pin && e.idx == reg)
-                 || (e.kind == VK_ADDR_DISP && !e.base_pin && e.reg == reg)
-                 || (e.kind == VK_ADDR_SIB && ((!e.base_pin && e.reg == reg)
-                                               || (!e.idx_pin && e.idx == reg)));
-        if (uses)
-        {
-            vs_spill_stk(vs, cb);
-            return;
-        }
-    }
+    vs_evict_stk_reg(vs, cb, preg, true, is_xmm);
+}
+
+/* Ensure no entry in vs->stk references scratch GPR `reg` (for fixed-reg ops like idiv/shift). */
+static inline void vs_evict_stk_gpr(vstack_t *vs, codebuf_t *cb, i8 reg)
+{
+    vs_evict_stk_reg(vs, cb, reg, false, false);
 }
 
 /* Materialize vs->cur specifically into RAX (reg 0), releasing all other cur refs. */
@@ -2478,11 +2239,7 @@ static void vs_to_rax(vstack_t *vs, codebuf_t *cb)
     /* Ensure RAX is free of other stk refs before writing it */
     if (vs->gpr_ref[0] > 0)
     {
-        bool only_self = ((v.kind == VK_GPR && v.reg == 0)
-                          || (v.kind == VK_SCALED && !v.idx_pin && v.idx == 0)
-                          || (v.kind == VK_ADDR_DISP && !v.base_pin && v.reg == 0)
-                          || (v.kind == VK_ADDR_SIB && ((!v.base_pin && v.reg == 0)
-                                                        || (!v.idx_pin && v.idx == 0))));
+        bool only_self = vval_uses_reg(v, 0, false, false);
         if (!only_self || vs->gpr_ref[0] > 1)
         {
             vs_evict_stk_gpr(vs, cb, 0);
@@ -2521,11 +2278,11 @@ static void vs_to_rax(vstack_t *vs, codebuf_t *cb)
             }
             else
             {
-                emit_lea_disp(cb, 0, v.reg, (i32)v.imm);
+                emit_lea_ea(cb, 0, v.reg, -1, 1, (i32)v.imm);
             }
             break;
         case VK_ADDR_SIB:
-            emit_lea_sib_disp(cb, 0, v.reg, v.idx, v.scale, (i32)v.imm);
+            emit_lea_ea(cb, 0, v.reg, v.idx, v.scale, (i32)v.imm);
             break;
         default:
             break;
@@ -2539,6 +2296,120 @@ static void vs_clear_cur(vstack_t *vs)
 {
     vs_release(vs, vs->cur);
     vs->cur = vval_none();
+}
+
+/* Decode virtual address value into [base (+ idx*scale) + disp], materializing if needed. */
+typedef struct {
+    i8  base;
+    i8  idx;
+    u8  scale;
+    i32 disp;
+} vs_ea_t;
+
+static vs_ea_t vs_decode_ea(vstack_t *vs, codebuf_t *cb, vval_t *addr)
+{
+    vs_ea_t ea = { 0, -1, 1, 0 };
+    if (addr->kind == VK_ADDR_SIB)
+    {
+        ea.base = addr->reg;
+        ea.idx = addr->idx;
+        ea.scale = addr->scale;
+        ea.disp = (i32)addr->imm;
+    }
+    else if (addr->kind == VK_ADDR_DISP)
+    {
+        ea.base = addr->reg;
+        ea.disp = (i32)addr->imm;
+    }
+    else if (addr->kind == VK_GPR || addr->kind == VK_PIN_GPR)
+    {
+        ea.base = addr->reg;
+    }
+    else
+    {
+        *addr = vs_materialize_gpr(vs, cb, *addr, false);
+        ea.base = addr->reg;
+    }
+    return ea;
+}
+
+#define MAX_REL_CALL_FIXUPS 64
+
+typedef struct {
+    i32 patch_off;
+    u64 target;
+} call_fixup_t;
+
+static void emit_call_addr(codebuf_t *cb, u64 target, int scratch_reg,
+                           u64 heap_base, call_fixup_t *call_fixups,
+                           u32 *call_fixup_cnt)
+{
+    i64 rel_diff = (i64)target - (i64)heap_base;
+    if (heap_base && rel_diff > -0x3FFFFFFFLL && rel_diff < 0x3FFFFFFFLL
+        && *call_fixup_cnt < MAX_REL_CALL_FIXUPS)
+    {
+        emit8(cb, 0xE8);
+        call_fixups[*call_fixup_cnt].patch_off = cb->len;
+        call_fixups[*call_fixup_cnt].target = target;
+        (*call_fixup_cnt)++;
+        emit32(cb, 0);
+    }
+    else
+    {
+        emit_load_imm(cb, scratch_reg, (i64)target);
+        emit_call_reg(cb, scratch_reg);
+    }
+}
+
+/* Copy argc pushed args at [r11] into SysV GPRs and stack slots at [r10]. */
+static void emit_copy_pushed_gpr_args(codebuf_t *cb, u32 argc)
+{
+    for (u32 i = 0; i < argc; i++)
+    {
+        i32 disp = (i32)((argc - 1 - i) * 8);
+        emit_load_reg_disp(cb, 0, 11, disp);
+        if (i < 6)
+        {
+            emit_mov_rr(cb, arg_regs[i], 0);
+        }
+        else
+        {
+            emit_store_reg_disp(cb, 10, 0, (i32)((i - 6) * 8));
+        }
+    }
+}
+
+/* Pop/copy argc pushed arguments for MOSL / indirect calls (leaves r11 = old rsp if argc > 6). */
+static void emit_stack_call_args(codebuf_t *cb, u32 argc)
+{
+    if (argc <= 6)
+    {
+        for (i32 i = (i32)argc - 1; i >= 0; i--)
+        {
+            emit_pop(cb, arg_regs[i]);
+        }
+        return;
+    }
+    u32 stack_argc = argc - 6;
+    emit_mov_rr(cb, 11, 4);
+    emit_sub_rsp_imm(cb, (i32)(stack_argc * 8));
+    emit_mov_rr(cb, 10, 4);
+    emit_copy_pushed_gpr_args(cb, argc);
+}
+
+/* Load global variable data address into R11 (direct if allocated, else indirect). */
+static void emit_load_global_addr_r11(codebuf_t *cb, i64 ic_data)
+{
+    void *direct = ic_data ? *(void **)(uintptr_t)ic_data : (0);
+    if (direct)
+    {
+        emit_mov_imm64(cb, 11, (u64)(uintptr_t)direct);
+    }
+    else
+    {
+        emit_mov_imm64(cb, 11, (u64)ic_data);
+        emit_load_mem(cb, 11, 11);
+    }
 }
 
 /* ==================================================================== */
@@ -2589,11 +2460,7 @@ void *coc_compile(compiler_ctx_t *cc, i64 *out_size, void *misc, i64 *out_type)
 
     code_heap_t *heap = (code_heap_t *)cc->code_heap;
     u64 heap_base = (heap && heap->pages) ? (u64)(uintptr_t)heap->pages->base : 0;
-#define MAX_REL_CALL_FIXUPS 64
-    struct {
-        i32 patch_off;
-        u64 target;
-    } call_fixups[MAX_REL_CALL_FIXUPS];
+    call_fixup_t call_fixups[MAX_REL_CALL_FIXUPS];
     u32 call_fixup_cnt = 0;
 
     /* Walk IC linked list */
@@ -2679,8 +2546,8 @@ void *coc_compile(compiler_ctx_t *cc, i64 *out_size, void *misc, i64 *out_type)
             }
             for (u32 k = 0; k < pins.saved_gpr_cnt; k++)
             {
-                emit_store_mem_disp_sz(&cb, 5, pins.save_base_off - (i32)((k + 1) * 8),
-                                       pins.saved_gprs[k], 8);
+                emit_store_ea_sz(&cb, 5, -1, 1, pins.save_base_off - (i32)((k + 1) * 8),
+                                 pins.saved_gprs[k], 8);
             }
             if (debug_mode)
             {
@@ -2703,8 +2570,8 @@ void *coc_compile(compiler_ctx_t *cc, i64 *out_size, void *misc, i64 *out_type)
             }
             for (u32 k = 0; k < pins.saved_gpr_cnt; k++)
             {
-                emit_load_mem_disp_sz(&cb, pins.saved_gprs[k], 5,
-                                      pins.save_base_off - (i32)((k + 1) * 8), 8, false);
+                emit_load_ea_sz(&cb, pins.saved_gprs[k], 5, -1, 1,
+                                pins.save_base_off - (i32)((k + 1) * 8), 8, false);
             }
             emit_mov_rr(&cb, 4, 5);                 /* mov rsp, rbp */
             emit_pop(&cb, 5);                        /* pop rbp */
@@ -2773,16 +2640,16 @@ void *coc_compile(compiler_ctx_t *cc, i64 *out_size, void *misc, i64 *out_type)
                 bool is_f32 = _cls_is_f32(node->ic_class);
                 vs_clear_cur(&vs);
                 i8 x = vs_alloc_xmm(&vs, &cb);
-                emit_movf_load_disp(&cb, x, 5, off, is_f32);
+                emit_movf_load_ea(&cb, x, 5, -1, 1, off, is_f32);
                 vs.cur = vval_xmm_f(x, is_f32);
             }
             else
             {
                 vs_clear_cur(&vs);
                 i8 r = vs_alloc_gpr(&vs, &cb);
-                emit_load_mem_disp_sz(&cb, r, 5, off,
-                                      local_access_size(node->ic_class),
-                                      local_access_is_signed(node->ic_class));
+                emit_load_ea_sz(&cb, r, 5, -1, 1, off,
+                                local_access_size(node->ic_class),
+                                local_access_is_signed(node->ic_class));
                 vs.cur = vval_gpr(r);
             }
             break;
@@ -2797,7 +2664,7 @@ void *coc_compile(compiler_ctx_t *cc, i64 *out_size, void *misc, i64 *out_type)
                 vs_spill_stk(&vs, &cb);
                 vs_to_rax(&vs, &cb);
                 emit_mov_rr(&cb, 6, 0);
-                emit_lea_disp(&cb, 7, 5, off);
+                emit_lea_ea(&cb, 7, 5, -1, 1, off);
                 emit_load_imm(&cb, 1, node->ic_class->size);
                 emit_cld(&cb);
                 emit_rep_movsb(&cb);
@@ -2839,13 +2706,13 @@ void *coc_compile(compiler_ctx_t *cc, i64 *out_size, void *misc, i64 *out_type)
                         }
                         else
                         {
-                            emit_lea_disp(&cb, pe->reg, v.reg, (i32)v.imm);
+                            emit_lea_ea(&cb, pe->reg, v.reg, -1, 1, (i32)v.imm);
                         }
                         vs_release(&vs, v);
                     }
                     else if (v.kind == VK_ADDR_SIB)
                     {
-                        emit_lea_sib_disp(&cb, pe->reg, v.reg, v.idx, v.scale, (i32)v.imm);
+                        emit_lea_ea(&cb, pe->reg, v.reg, v.idx, v.scale, (i32)v.imm);
                         vs_release(&vs, v);
                     }
                     else
@@ -2867,13 +2734,13 @@ void *coc_compile(compiler_ctx_t *cc, i64 *out_size, void *misc, i64 *out_type)
                 if ((vs.cur.kind == VK_XMM || vs.cur.kind == VK_PIN_XMM)
                     && (sz == 8 || (sz == 4 && vs.cur.is_f32)))
                 {
-                    emit_movf_store_disp(&cb, 5, off, vs.cur.reg, sz == 4);
+                    emit_movf_store_ea(&cb, 5, -1, 1, off, vs.cur.reg, sz == 4);
                 }
                 else
                 {
                     vval_t gv = vs_materialize_gpr(&vs, &cb, vs.cur, false);
                     vs.cur = gv;
-                    emit_store_mem_disp_sz(&cb, 5, off, gv.reg, sz);
+                    emit_store_ea_sz(&cb, 5, -1, 1, off, gv.reg, sz);
                 }
                 ic_node_t *nx = node->next;
                 if (sz == 8 && nx && nx != &cc->ic_head &&
@@ -3541,49 +3408,9 @@ void *coc_compile(compiler_ctx_t *cc, i64 *out_size, void *misc, i64 *out_type)
             vs_spill_stk(&vs, &cb);
             vs_clear_cur(&vs);
             u32 argc = node->ic_flags;
-            if (argc <= 6)
-            {
-                for (i32 i = (i32)argc - 1; i >= 0; i--)
-                {
-                    emit_pop(&cb, arg_regs[i]);
-                }
-            }
-            else
-            {
-                u32 stack_argc = argc - 6;
-                emit_mov_rr(&cb, 11, 4);
-                emit_sub_rsp_imm(&cb, (i32)(stack_argc * 8));
-                emit_mov_rr(&cb, 10, 4);
-                for (u32 i = 0; i < argc; i++)
-                {
-                    i32 disp = (i32)((argc - 1 - i) * 8);
-                    emit_load_reg_disp(&cb, 0, 11, disp);
-                    if (i < 6)
-                    {
-                        emit_mov_rr(&cb, arg_regs[i], 0);
-                    }
-                    else
-                    {
-                        emit_store_reg_disp(&cb, 10, 0, (i32)((i - 6) * 8));
-                    }
-                }
-            }
-            u64 addr = (u64)node->ic_data;
-            i64 rel_diff = (i64)addr - (i64)heap_base;
-            if (heap_base && rel_diff > -0x3FFFFFFFLL && rel_diff < 0x3FFFFFFFLL
-                && call_fixup_cnt < MAX_REL_CALL_FIXUPS)
-            {
-                emit8(&cb, 0xE8);
-                call_fixups[call_fixup_cnt].patch_off = cb.len;
-                call_fixups[call_fixup_cnt].target = addr;
-                call_fixup_cnt++;
-                emit32(&cb, 0);
-            }
-            else
-            {
-                emit_load_imm(&cb, 0, (i64)addr);
-                emit_call_reg(&cb, 0);
-            }
+            emit_stack_call_args(&cb, argc);
+            emit_call_addr(&cb, (u64)node->ic_data, 0, heap_base,
+                           call_fixups, &call_fixup_cnt);
             if (argc > 6)
             {
                 emit_add_rsp_imm(&cb, (i32)((argc + argc - 6) * 8));
@@ -3599,61 +3426,38 @@ void *coc_compile(compiler_ctx_t *cc, i64 *out_size, void *misc, i64 *out_type)
             vs_spill_stk(&vs, &cb);
             vs_clear_cur(&vs);
             u32 argc = node->ic_flags;
-            ic_node_t **arg_nodes = (ic_node_t **)malloc(sizeof(ic_node_t *) * argc);
-            i32 *arg_locs = (i32 *)malloc(sizeof(i32) * argc);
+            ic_node_t *arg_nodes_stk[32];
+            i32 arg_locs_stk[32];
+            ic_node_t **arg_nodes = arg_nodes_stk;
+            i32 *arg_locs = arg_locs_stk;
+            if (argc > 32)
+            {
+                arg_nodes = (ic_node_t **)malloc(sizeof(ic_node_t *) * argc);
+                arg_locs = (i32 *)malloc(sizeof(i32) * argc);
+            }
             i32 found = 0;
             u32 gp_used = 0;
             u32 xmm_used = 0;
             u32 stack_used = 0;
             u32 stack_bytes = 0;
 
-            if (argc && (!arg_nodes || !arg_locs))
+            if (!arg_nodes || !arg_locs)
             {
-                free(arg_nodes);
-                free(arg_locs);
-                if (argc <= 6)
-                {
-                    for (i32 i = (i32)argc - 1; i >= 0; i--)
-                    {
-                        emit_pop(&cb, arg_regs[i]);
-                    }
-                    emit_load_imm(&cb, 10, (i64)(u64)node->ic_data);
-                    emit_push(&cb, 3);
-                    emit_mov_rr(&cb, 3, 4);
-                    emit_and_rsp_neg16(&cb);
-                    emit_call_reg(&cb, 10);
-                    emit_mov_rr(&cb, 4, 3);
-                    emit_pop(&cb, 3);
-                }
-                else
-                {
-                    u32 s_argc = argc - 6;
-                    emit_mov_rr(&cb, 11, 4);
-                    emit_push(&cb, 3);
-                    emit_mov_rr(&cb, 3, 4);
-                    emit_and_rsp_neg16(&cb);
-                    u32 aligned_s = (s_argc * 8 + 15) & ~15u;
-                    emit_sub_rsp_imm(&cb, (i32)aligned_s);
-                    emit_mov_rr(&cb, 10, 4);
-                    for (u32 i = 0; i < argc; i++)
-                    {
-                        i32 disp = (i32)((argc - 1 - i) * 8);
-                        emit_load_reg_disp(&cb, 0, 11, disp);
-                        if (i < 6)
-                        {
-                            emit_mov_rr(&cb, arg_regs[i], 0);
-                        }
-                        else
-                        {
-                            emit_store_reg_disp(&cb, 10, 0, (i32)((i - 6) * 8));
-                        }
-                    }
-                    emit_load_imm(&cb, 10, (i64)(u64)node->ic_data);
-                    emit_call_reg(&cb, 10);
-                    emit_mov_rr(&cb, 4, 3);
-                    emit_pop(&cb, 3);
-                    emit_add_rsp_imm(&cb, (i32)(argc * 8));
-                }
+                if (arg_nodes != arg_nodes_stk) { free(arg_nodes); }
+                if (arg_locs != arg_locs_stk)   { free(arg_locs); }
+                u32 aligned_s = ((argc - 6) * 8 + 15) & ~15u;
+                emit_mov_rr(&cb, 11, 4);
+                emit_push(&cb, 3);
+                emit_mov_rr(&cb, 3, 4);
+                emit_and_rsp_neg16(&cb);
+                emit_sub_rsp_imm(&cb, (i32)aligned_s);
+                emit_mov_rr(&cb, 10, 4);
+                emit_copy_pushed_gpr_args(&cb, argc);
+                emit_call_addr(&cb, (u64)node->ic_data, 10, heap_base,
+                               call_fixups, &call_fixup_cnt);
+                emit_mov_rr(&cb, 4, 3);
+                emit_pop(&cb, 3);
+                emit_add_rsp_imm(&cb, (i32)(argc * 8));
                 vs_init(&vs);
                 vs.gpr_ref[0] = 1;
                 vs.cur = vval_gpr(0);
@@ -3686,8 +3490,8 @@ void *coc_compile(compiler_ctx_t *cc, i64 *out_size, void *misc, i64 *out_type)
 
             if (found != (i32)argc)
             {
-                free(arg_nodes);
-                free(arg_locs);
+                if (arg_nodes != arg_nodes_stk) { free(arg_nodes); }
+                if (arg_locs != arg_locs_stk)   { free(arg_locs); }
                 emit_load_imm(&cb, 0, (i64)(u64)node->ic_data);
                 emit_call_reg(&cb, 0);
                 vs_init(&vs);
@@ -3698,12 +3502,12 @@ void *coc_compile(compiler_ctx_t *cc, i64 *out_size, void *misc, i64 *out_type)
 
             for (u32 arg_index = 0; arg_index < argc; arg_index++)
             {
-                if (call_arg_is_f64(arg_nodes[arg_index]->ic_class) && xmm_used < 8)
+                if (_cls_is_float(arg_nodes[arg_index]->ic_class) && xmm_used < 8)
                 {
                     arg_locs[arg_index] = -((i32)xmm_used + 1);
                     xmm_used++;
                 }
-                else if (!call_arg_is_f64(arg_nodes[arg_index]->ic_class) && gp_used < 6)
+                else if (!_cls_is_float(arg_nodes[arg_index]->ic_class) && gp_used < 6)
                 {
                     arg_locs[arg_index] = (i32)gp_used;
                     gp_used++;
@@ -3742,7 +3546,7 @@ void *coc_compile(compiler_ctx_t *cc, i64 *out_size, void *misc, i64 *out_type)
                 else if (arg_locs[arg_index] < 0)
                 {
                     emit_mov_xmm_gpr(&cb, -arg_locs[arg_index] - 1, 0,
-                                     call_arg_is_f32(arg_nodes[arg_index]->ic_class));
+                                     _cls_is_f32(arg_nodes[arg_index]->ic_class));
                 }
                 else
                 {
@@ -3751,24 +3555,8 @@ void *coc_compile(compiler_ctx_t *cc, i64 *out_size, void *misc, i64 *out_type)
             }
 
             emit_mov_al_imm8(&cb, (u8)xmm_used);
-            {
-                u64 caddr = (u64)node->ic_data;
-                i64 rel_diff = (i64)caddr - (i64)heap_base;
-                if (heap_base && rel_diff > -0x3FFFFFFFLL && rel_diff < 0x3FFFFFFFLL
-                    && call_fixup_cnt < MAX_REL_CALL_FIXUPS)
-                {
-                    emit8(&cb, 0xE8);
-                    call_fixups[call_fixup_cnt].patch_off = cb.len;
-                    call_fixups[call_fixup_cnt].target = caddr;
-                    call_fixup_cnt++;
-                    emit32(&cb, 0);
-                }
-                else
-                {
-                    emit_load_imm(&cb, 10, (i64)caddr);
-                    emit_call_reg(&cb, 10);
-                }
-            }
+            emit_call_addr(&cb, (u64)node->ic_data, 10, heap_base,
+                           call_fixups, &call_fixup_cnt);
             emit_mov_rr(&cb, 4, 3);
             emit_pop(&cb, 3);
 
@@ -3793,8 +3581,8 @@ void *coc_compile(compiler_ctx_t *cc, i64 *out_size, void *misc, i64 *out_type)
                 vs.cur = vval_gpr(0);
             }
 
-            free(arg_nodes);
-            free(arg_locs);
+            if (arg_nodes != arg_nodes_stk) { free(arg_nodes); }
+            if (arg_locs != arg_locs_stk)   { free(arg_locs); }
             break;
         }
 
@@ -3803,33 +3591,13 @@ void *coc_compile(compiler_ctx_t *cc, i64 *out_size, void *misc, i64 *out_type)
             vs_spill_stk(&vs, &cb);
             vs_clear_cur(&vs);
             u32 argc = node->ic_flags;
+            emit_stack_call_args(&cb, argc);
             if (argc <= 6)
             {
-                for (i32 i = (i32)argc - 1; i >= 0; i--)
-                {
-                    emit_pop(&cb, arg_regs[i]);
-                }
                 emit_pop(&cb, 0);
             }
             else
             {
-                u32 stack_argc = argc - 6;
-                emit_mov_rr(&cb, 11, 4);
-                emit_sub_rsp_imm(&cb, (i32)(stack_argc * 8));
-                emit_mov_rr(&cb, 10, 4);
-                for (u32 i = 0; i < argc; i++)
-                {
-                    i32 disp = (i32)((argc - 1 - i) * 8);
-                    emit_load_reg_disp(&cb, 0, 11, disp);
-                    if (i < 6)
-                    {
-                        emit_mov_rr(&cb, arg_regs[i], 0);
-                    }
-                    else
-                    {
-                        emit_store_reg_disp(&cb, 10, 0, (i32)((i - 6) * 8));
-                    }
-                }
                 emit_load_reg_disp(&cb, 0, 11, (i32)(argc * 8));
             }
             emit_call_reg(&cb, 0);
@@ -3847,22 +3615,8 @@ void *coc_compile(compiler_ctx_t *cc, i64 *out_size, void *misc, i64 *out_type)
         {
             vs_spill_stk(&vs, &cb);
             vs_clear_cur(&vs);
-            u64 addr = (u64)node->ic_data;
-            i64 rel_diff = (i64)addr - (i64)heap_base;
-            if (heap_base && rel_diff > -0x3FFFFFFFLL && rel_diff < 0x3FFFFFFFLL
-                && call_fixup_cnt < MAX_REL_CALL_FIXUPS)
-            {
-                emit8(&cb, 0xE8);
-                call_fixups[call_fixup_cnt].patch_off = cb.len;
-                call_fixups[call_fixup_cnt].target = addr;
-                call_fixup_cnt++;
-                emit32(&cb, 0);
-            }
-            else
-            {
-                emit_load_imm(&cb, 0, (i64)addr);
-                emit_call_reg(&cb, 0);
-            }
+            emit_call_addr(&cb, (u64)node->ic_data, 0, heap_base,
+                           call_fixups, &call_fixup_cnt);
             vs_init(&vs);
             vs.gpr_ref[0] = 1;
             vs.cur = vval_gpr(0);
@@ -3996,27 +3750,18 @@ void *coc_compile(compiler_ctx_t *cc, i64 *out_size, void *misc, i64 *out_type)
                 gsz = node->ic_class->size;
                 is_uns = type_is_unsigned(node->ic_class);
             }
-            void *direct = node->ic_data ? *(void **)(uintptr_t)node->ic_data : (0);
-            if (direct)
-            {
-                emit_mov_imm64(&cb, 11, (u64)(uintptr_t)direct);
-            }
-            else
-            {
-                emit_mov_imm64(&cb, 11, (u64)node->ic_data);
-                emit_load_mem(&cb, 11, 11);
-            }
+            emit_load_global_addr_r11(&cb, node->ic_data);
             if (_cls_is_float(node->ic_class))
             {
                 bool is_f32 = _cls_is_f32(node->ic_class);
                 i8 x = vs_alloc_xmm(&vs, &cb);
-                emit_movf_load_disp(&cb, x, 11, 0, is_f32);
+                emit_movf_load_ea(&cb, x, 11, -1, 1, 0, is_f32);
                 vs.cur = vval_xmm_f(x, is_f32);
             }
             else
             {
                 i8 r = vs_alloc_gpr(&vs, &cb);
-                emit_load_mem_disp_sz(&cb, r, 11, 0, gsz, !is_uns);
+                emit_load_ea_sz(&cb, r, 11, -1, 1, 0, gsz, !is_uns);
                 vs.cur = vval_gpr(r);
             }
             break;
@@ -4030,35 +3775,18 @@ void *coc_compile(compiler_ctx_t *cc, i64 *out_size, void *misc, i64 *out_type)
             {
                 gsz = node->ic_class->size;
             }
-            void *direct = node->ic_data ? *(void **)(uintptr_t)node->ic_data : (0);
             if ((vs.cur.kind == VK_XMM || vs.cur.kind == VK_PIN_XMM)
                 && (gsz == 8 || (gsz == 4 && vs.cur.is_f32)))
             {
-                if (direct)
-                {
-                    emit_mov_imm64(&cb, 11, (u64)(uintptr_t)direct);
-                }
-                else
-                {
-                    emit_mov_imm64(&cb, 11, (u64)node->ic_data);
-                    emit_load_mem(&cb, 11, 11);
-                }
-                emit_movf_store_disp(&cb, 11, 0, vs.cur.reg, gsz == 4);
+                emit_load_global_addr_r11(&cb, node->ic_data);
+                emit_movf_store_ea(&cb, 11, -1, 1, 0, vs.cur.reg, gsz == 4);
             }
             else
             {
                 vval_t gv = vs_materialize_gpr(&vs, &cb, vs.cur, false);
                 vs.cur = gv;
-                if (direct)
-                {
-                    emit_mov_imm64(&cb, 11, (u64)(uintptr_t)direct);
-                }
-                else
-                {
-                    emit_mov_imm64(&cb, 11, (u64)node->ic_data);
-                    emit_load_mem(&cb, 11, 11);
-                }
-                emit_store_mem_disp_sz(&cb, 11, 0, gv.reg, gsz);
+                emit_load_global_addr_r11(&cb, node->ic_data);
+                emit_store_ea_sz(&cb, 11, -1, 1, 0, gv.reg, gsz);
             }
             break;
         }
@@ -4111,25 +3839,9 @@ void *coc_compile(compiler_ctx_t *cc, i64 *out_size, void *misc, i64 *out_type)
                 && (ssz == 8 || (ssz == 4 && vs.cur.is_f32)))
             {
                 bool is_f32 = (ssz == 4);
-                if (addr.kind == VK_ADDR_SIB)
-                {
-                    emit_movf_store_sib(&cb, addr.reg, addr.idx, addr.scale,
-                                        (i32)addr.imm, vs.cur.reg, is_f32);
-                }
-                else if (addr.kind == VK_ADDR_DISP)
-                {
-                    emit_movf_store_disp(&cb, addr.reg, (i32)addr.imm, vs.cur.reg, is_f32);
-                }
-                else if (addr.kind == VK_GPR || addr.kind == VK_PIN_GPR)
-                {
-                    emit_movf_store_disp(&cb, addr.reg, 0, vs.cur.reg, is_f32);
-                }
-                else
-                {
-                    vval_t ag = vs_materialize_gpr(&vs, &cb, addr, false);
-                    addr = ag;
-                    emit_movf_store_disp(&cb, ag.reg, 0, vs.cur.reg, is_f32);
-                }
+                vs_ea_t ea = vs_decode_ea(&vs, &cb, &addr);
+                emit_movf_store_ea(&cb, ea.base, ea.idx, ea.scale, ea.disp,
+                                   vs.cur.reg, is_f32);
                 vs_release(&vs, addr);
                 break;
             }
@@ -4137,25 +3849,8 @@ void *coc_compile(compiler_ctx_t *cc, i64 *out_size, void *misc, i64 *out_type)
             vval_t gv = vs_materialize_gpr(&vs, &cb, vs.cur, false);
             vs.cur = gv;
 
-            if (addr.kind == VK_ADDR_SIB)
-            {
-                emit_store_sib_sz(&cb, addr.reg, addr.idx, addr.scale,
-                                  (i32)addr.imm, gv.reg, ssz);
-            }
-            else if (addr.kind == VK_ADDR_DISP)
-            {
-                emit_store_mem_disp_sz(&cb, addr.reg, (i32)addr.imm, gv.reg, ssz);
-            }
-            else if (addr.kind == VK_GPR || addr.kind == VK_PIN_GPR)
-            {
-                emit_store_mem_disp_sz(&cb, addr.reg, 0, gv.reg, ssz);
-            }
-            else
-            {
-                vval_t ag = vs_materialize_gpr(&vs, &cb, addr, false);
-                addr = ag;
-                emit_store_mem_disp_sz(&cb, ag.reg, 0, gv.reg, ssz);
-            }
+            vs_ea_t ea = vs_decode_ea(&vs, &cb, &addr);
+            emit_store_ea_sz(&cb, ea.base, ea.idx, ea.scale, ea.disp, gv.reg, ssz);
             vs_release(&vs, addr);
             break;
         }
@@ -4212,24 +3907,10 @@ void *coc_compile(compiler_ctx_t *cc, i64 *out_size, void *misc, i64 *out_type)
                 case IC_OR_EQU:  emit_alu_rr(&cb, 0x09, 0, 2); break;
                 case IC_XOR_EQU: emit_alu_rr(&cb, 0x31, 0, 2); break;
                 case IC_DIV_EQU:
-                    emit_push(&cb, 1);
-                    emit_mov_rr(&cb, 1, 2);
-                    if (node->ic_class && type_is_unsigned(node->ic_class))
-                    {
-                        emit_alu_rr(&cb, 0x31, 2, 2);
-                        emit_div(&cb, 1);
-                    }
-                    else
-                    {
-                        emit_cqo(&cb);
-                        emit_idiv(&cb, 1);
-                    }
-                    emit_pop(&cb, 1);
-                    break;
                 case IC_MOD_EQU:
                     emit_push(&cb, 1);
                     emit_mov_rr(&cb, 1, 2);
-                    if (node->ic_class && type_is_unsigned(node->ic_class))
+                    if (is_uns)
                     {
                         emit_alu_rr(&cb, 0x31, 2, 2);
                         emit_div(&cb, 1);
@@ -4239,31 +3920,22 @@ void *coc_compile(compiler_ctx_t *cc, i64 *out_size, void *misc, i64 *out_type)
                         emit_cqo(&cb);
                         emit_idiv(&cb, 1);
                     }
-                    emit_mov_rr(&cb, 0, 2);
+                    if (node->ic_code == IC_MOD_EQU)
+                    {
+                        emit_mov_rr(&cb, 0, 2);
+                    }
                     emit_pop(&cb, 1);
                     break;
                 case IC_SHL_EQU:
-                    emit_push(&cb, 1);
-                    emit_mov_rr(&cb, 1, 2);
-                    emit8(&cb, rex(true, false, false, false));
-                    emit8(&cb, 0xD3); emit8(&cb, 0xE0);
-                    emit_pop(&cb, 1);
-                    break;
                 case IC_SHR_EQU:
+                {
+                    u8 ext = (node->ic_code == IC_SHL_EQU) ? 4 : (is_uns ? 5 : 7);
                     emit_push(&cb, 1);
                     emit_mov_rr(&cb, 1, 2);
-                    emit8(&cb, rex(true, false, false, false));
-                    emit8(&cb, 0xD3);
-                    if (node->ic_class && type_is_unsigned(node->ic_class))
-                    {
-                        emit8(&cb, 0xE8);
-                    }
-                    else
-                    {
-                        emit8(&cb, 0xF8);
-                    }
+                    emit_shift_reg_cl(&cb, 0, ext);
                     emit_pop(&cb, 1);
                     break;
+                }
                 default:
                     break;
                 }
@@ -4318,94 +3990,44 @@ void *coc_compile(compiler_ctx_t *cc, i64 *out_size, void *misc, i64 *out_type)
                               : (nx->ic_code == IC_MUL) ? 0x59 : 0x5E;
                     vval_t lhs = vs_pop_val(&vs, &cb);
                     vval_t lx = vs_materialize_xmm(&vs, &cb, lhs, true, is_f32);
-                    if (addr.kind == VK_ADDR_SIB)
-                    {
-                        emit_sse_binop_mem_sib(&cb, sse_op, lx.reg, addr.reg,
-                                               addr.idx, addr.scale, (i32)addr.imm, is_f32);
-                    }
-                    else if (addr.kind == VK_ADDR_DISP)
-                    {
-                        emit_sse_binop_mem_disp(&cb, sse_op, lx.reg, addr.reg,
-                                                (i32)addr.imm, is_f32);
-                    }
-                    else if (addr.kind == VK_GPR || addr.kind == VK_PIN_GPR)
-                    {
-                        emit_sse_binop_mem_disp(&cb, sse_op, lx.reg, addr.reg, 0, is_f32);
-                    }
-                    else
-                    {
-                        vval_t ag = vs_materialize_gpr(&vs, &cb, addr, false);
-                        addr = ag;
-                        emit_sse_binop_mem_disp(&cb, sse_op, lx.reg, ag.reg, 0, is_f32);
-                    }
+                    vs_ea_t ea = vs_decode_ea(&vs, &cb, &addr);
+                    emit_sse_mem_ea(&cb, sse_op, lx.reg, ea.base, ea.idx, ea.scale,
+                                    ea.disp, is_f32);
                     vs_release(&vs, addr);
                     vs.cur = lx;
                     node = nx;
                     break;
                 }
                 i8 x = vs_alloc_xmm(&vs, &cb);
-                if (addr.kind == VK_ADDR_SIB)
-                {
-                    emit_movf_load_sib(&cb, x, addr.reg, addr.idx, addr.scale,
-                                       (i32)addr.imm, is_f32);
-                }
-                else if (addr.kind == VK_ADDR_DISP)
-                {
-                    emit_movf_load_disp(&cb, x, addr.reg, (i32)addr.imm, is_f32);
-                }
-                else if (addr.kind == VK_GPR || addr.kind == VK_PIN_GPR)
-                {
-                    emit_movf_load_disp(&cb, x, addr.reg, 0, is_f32);
-                }
-                else
-                {
-                    vval_t ag = vs_materialize_gpr(&vs, &cb, addr, false);
-                    addr = ag;
-                    emit_movf_load_disp(&cb, x, ag.reg, 0, is_f32);
-                }
+                vs_ea_t ea = vs_decode_ea(&vs, &cb, &addr);
+                emit_movf_load_ea(&cb, x, ea.base, ea.idx, ea.scale, ea.disp, is_f32);
                 vs_release(&vs, addr);
                 vs.cur = vval_xmm_f(x, is_f32);
             }
             else
             {
                 i8 dst;
-                if (addr.kind == VK_GPR && vs.gpr_ref[addr.reg] == 1)
+                if ((addr.kind == VK_GPR && vs.gpr_ref[addr.reg] == 1)
+                    || (addr.kind == VK_ADDR_DISP && !addr.base_pin && vs.gpr_ref[addr.reg] == 1))
                 {
                     dst = addr.reg;
-                    emit_load_mem_disp_sz(&cb, dst, addr.reg, 0, dsz, sext);
+                    i32 disp = (addr.kind == VK_ADDR_DISP) ? (i32)addr.imm : 0;
+                    emit_load_ea_sz(&cb, dst, addr.reg, -1, 1, disp, dsz, sext);
                     vs.cur = vval_gpr(dst);
                 }
-                else if (addr.kind == VK_ADDR_DISP && !addr.base_pin && vs.gpr_ref[addr.reg] == 1)
+                else if (addr.kind == VK_ADDR_SIB || addr.kind == VK_ADDR_DISP
+                         || addr.kind == VK_PIN_GPR)
                 {
-                    dst = addr.reg;
-                    emit_load_mem_disp_sz(&cb, dst, addr.reg, (i32)addr.imm, dsz, sext);
-                    vs.cur = vval_gpr(dst);
-                }
-                else if (addr.kind == VK_ADDR_SIB)
-                {
+                    vs_ea_t ea = vs_decode_ea(&vs, &cb, &addr);
                     dst = vs_alloc_gpr(&vs, &cb);
-                    emit_load_sib_sz(&cb, dst, addr.reg, addr.idx, addr.scale,
-                                     (i32)addr.imm, dsz, sext);
+                    emit_load_ea_sz(&cb, dst, ea.base, ea.idx, ea.scale, ea.disp, dsz, sext);
                     vs_release(&vs, addr);
-                    vs.cur = vval_gpr(dst);
-                }
-                else if (addr.kind == VK_ADDR_DISP)
-                {
-                    dst = vs_alloc_gpr(&vs, &cb);
-                    emit_load_mem_disp_sz(&cb, dst, addr.reg, (i32)addr.imm, dsz, sext);
-                    vs_release(&vs, addr);
-                    vs.cur = vval_gpr(dst);
-                }
-                else if (addr.kind == VK_PIN_GPR)
-                {
-                    dst = vs_alloc_gpr(&vs, &cb);
-                    emit_load_mem_disp_sz(&cb, dst, addr.reg, 0, dsz, sext);
                     vs.cur = vval_gpr(dst);
                 }
                 else
                 {
                     vval_t ag = vs_materialize_gpr(&vs, &cb, addr, true);
-                    emit_load_mem_disp_sz(&cb, ag.reg, ag.reg, 0, dsz, sext);
+                    emit_load_ea_sz(&cb, ag.reg, ag.reg, -1, 1, 0, dsz, sext);
                     vs.cur = ag;
                 }
             }
@@ -4459,7 +4081,7 @@ void *coc_compile(compiler_ctx_t *cc, i64 *out_size, void *misc, i64 *out_type)
                 if (!dead_res && is_post)
                 {
                     i8 r = vs_alloc_gpr(&vs, &cb);
-                    emit_load_mem_disp_sz(&cb, r, 5, off, sz, sext);
+                    emit_load_ea_sz(&cb, r, 5, -1, 1, off, sz, sext);
                     emit_local_step_rbp(&cb, off, sz, stride, is_dec);
                     vs.cur = vval_gpr(r);
                 }
@@ -4467,7 +4089,7 @@ void *coc_compile(compiler_ctx_t *cc, i64 *out_size, void *misc, i64 *out_type)
                 {
                     emit_local_step_rbp(&cb, off, sz, stride, is_dec);
                     i8 r = vs_alloc_gpr(&vs, &cb);
-                    emit_load_mem_disp_sz(&cb, r, 5, off, sz, sext);
+                    emit_load_ea_sz(&cb, r, 5, -1, 1, off, sz, sext);
                     vs.cur = vval_gpr(r);
                 }
                 else
@@ -4679,33 +4301,7 @@ void *coc_compile(compiler_ctx_t *cc, i64 *out_size, void *misc, i64 *out_type)
             vs_spill_stk(&vs, &cb);
             vs_clear_cur(&vs);
             u32 argc = node->ic_flags;
-            if (argc <= 6)
-            {
-                for (i32 i = (i32)argc - 1; i >= 0; i--)
-                {
-                    emit_pop(&cb, arg_regs[i]);
-                }
-            }
-            else
-            {
-                u32 stack_argc = argc - 6;
-                emit_mov_rr(&cb, 11, 4);
-                emit_sub_rsp_imm(&cb, (i32)(stack_argc * 8));
-                emit_mov_rr(&cb, 10, 4);
-                for (u32 i = 0; i < argc; i++)
-                {
-                    i32 disp = (i32)((argc - 1 - i) * 8);
-                    emit_load_reg_disp(&cb, 0, 11, disp);
-                    if (i < 6)
-                    {
-                        emit_mov_rr(&cb, arg_regs[i], 0);
-                    }
-                    else
-                    {
-                        emit_store_reg_disp(&cb, 10, 0, (i32)((i - 6) * 8));
-                    }
-                }
-            }
+            emit_stack_call_args(&cb, argc);
             emit_mov_imm64(&cb, 0, (u64)node->ic_data);
             emit_load_mem(&cb, 0, 0);
             emit_test_rr(&cb, 0);
@@ -4737,7 +4333,7 @@ void *coc_compile(compiler_ctx_t *cc, i64 *out_size, void *misc, i64 *out_type)
                     }
                     else
                     {
-                        emit_movf_load_disp(&cb, pe->reg, 5, 16 + (idx - 6) * 8, pe->is_f32);
+                        emit_movf_load_ea(&cb, pe->reg, 5, -1, 1, 16 + (idx - 6) * 8, pe->is_f32);
                     }
                 }
                 else

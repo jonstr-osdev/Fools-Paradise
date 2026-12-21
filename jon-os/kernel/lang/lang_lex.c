@@ -65,6 +65,52 @@ static inline char _advance(compiler_ctx_t *cc)
     return c;
 }
 
+static inline bool _match(compiler_ctx_t *cc, char expected)
+{
+    if (_peek(cc) == expected)
+    {
+        _advance(cc);
+        return true;
+    }
+    return false;
+}
+
+/* ==== Lexer lookahead save/restore ==== */
+
+void lex_save(const compiler_ctx_t *cc, lex_mark_t *m)
+{
+    if (!cc || !m)
+    {
+        return;
+    }
+    m->pos         = cc->pos;
+    m->line_num    = cc->line_num;
+    m->token       = cc->token;
+    m->token_val   = cc->token_val;
+    m->hash_entry  = cc->hash_entry;
+    m->cur_str     = cc->cur_str;
+    m->doc_buf_len = cc->doc_buf_len;
+    m->pmt_eof     = cc->pmt_eof;
+    memcpy(m->cur_str_buf, cc->cur_str_buf, sizeof(cc->cur_str_buf));
+}
+
+void lex_restore(compiler_ctx_t *cc, const lex_mark_t *m)
+{
+    if (!cc || !m)
+    {
+        return;
+    }
+    cc->pos         = m->pos;
+    cc->line_num    = m->line_num;
+    cc->token       = m->token;
+    cc->token_val   = m->token_val;
+    cc->hash_entry  = m->hash_entry;
+    cc->cur_str     = m->cur_str;
+    cc->doc_buf_len = m->doc_buf_len;
+    cc->pmt_eof     = m->pmt_eof;
+    memcpy(cc->cur_str_buf, m->cur_str_buf, sizeof(cc->cur_str_buf));
+}
+
 /* ==== Include stack ==== */
 
 bool lex_include_str(compiler_ctx_t *cc, const char *filename, char *src)
@@ -355,6 +401,23 @@ static char _escape_char(char c)
     }
 }
 
+/* Parse escape sequence starting at '\' (caller checked cc->pos[1] != '\0'). */
+static int _lex_escape(compiler_ctx_t *cc)
+{
+    cc->pos++;  /* skip '\' */
+    if (*cc->pos == 'x' && _is_xdigit(cc->pos[1]))
+    {
+        cc->pos++;
+        int v = _hex_val(*cc->pos++);
+        if (_is_xdigit(*cc->pos))
+        {
+            v = v * 16 + _hex_val(*cc->pos++);
+        }
+        return v;
+    }
+    return (int)_escape_char(*cc->pos++);
+}
+
 /* ==== Float fractional part (after dot consumed) ==== */
 
 static void _lex_float_frac(compiler_ctx_t *cc, f64 fval)
@@ -515,27 +578,10 @@ static void _lex_string(compiler_ctx_t *cc)
         }
         if (*cc->pos == '\\' && cc->pos[1])
         {
-            cc->pos++;
-            if (*cc->pos == 'x' && _is_xdigit(cc->pos[1]))
+            char ch = (char)_lex_escape(cc);
+            if (len < max)
             {
-                cc->pos++;
-                int v = _hex_val(*cc->pos++);
-                if (_is_xdigit(*cc->pos))
-                {
-                    v = v * 16 + _hex_val(*cc->pos++);
-                }
-                if (len < max)
-                {
-                    buf[len++] = (char)v;
-                }
-            }
-            else
-            {
-                if (len < max)
-                {
-                    buf[len++] = _escape_char(*cc->pos);
-                }
-                cc->pos++;
+                buf[len++] = ch;
             }
         }
         else
@@ -567,20 +613,7 @@ static void _lex_char(compiler_ctx_t *cc)
 
     if (*cc->pos == '\\' && cc->pos[1])
     {
-        cc->pos++;
-        if (*cc->pos == 'x' && _is_xdigit(cc->pos[1]))
-        {
-            cc->pos++;
-            val = _hex_val(*cc->pos++);
-            if (_is_xdigit(*cc->pos))
-            {
-                val = val * 16 + _hex_val(*cc->pos++);
-            }
-        }
-        else
-        {
-            val = _escape_char(*cc->pos++);
-        }
+        val = _lex_escape(cc);
     }
     else if (*cc->pos)
     {
@@ -602,9 +635,9 @@ static void _lex_char(compiler_ctx_t *cc)
 
 /* ==== Preprocessor conditional helpers ==== */
 
-/* Skip forward to matching #else or #endif, respecting nesting.
+/* Skip forward to matching #endif (or #else at depth 1 if stop_at_else).
  * Returns true if stopped at #else, false if hit #endif or EOF. */
-static bool _skip_cond_block(compiler_ctx_t *cc)
+static bool _skip_cond_block(compiler_ctx_t *cc, bool stop_at_else)
 {
     u32 depth = 1;
     while (*cc->pos)
@@ -647,7 +680,7 @@ static bool _skip_cond_block(compiler_ctx_t *cc)
                 return false;
             }
         }
-        else if (dl == 4 && memcmp(ds, "else", 4) == 0 && depth == 1)
+        else if (stop_at_else && depth == 1 && dl == 4 && memcmp(ds, "else", 4) == 0)
         {
             while (*cc->pos && *cc->pos != '\n')
             {
@@ -659,58 +692,66 @@ static bool _skip_cond_block(compiler_ctx_t *cc)
     return false;
 }
 
-/* Skip forward to matching #endif only */
-static void _skip_to_endif(compiler_ctx_t *cc)
-{
-    u32 depth = 1;
-    while (*cc->pos)
-    {
-        if (*cc->pos == '\n')
-        {
-            cc->line_num++;
-        }
-        if (*cc->pos != '#')
-        {
-            cc->pos++;
-            continue;
-        }
-        cc->pos++;
-        while (*cc->pos == ' ' || *cc->pos == '\t')
-        {
-            cc->pos++;
-        }
-        char *ds = cc->pos;
-        while (_is_alpha(*cc->pos))
-        {
-            cc->pos++;
-        }
-        u32 dl = (u32)(cc->pos - ds);
-        if ((dl == 5 && memcmp(ds, "ifdef", 5) == 0) ||
-            (dl == 6 && memcmp(ds, "ifndef", 6) == 0) ||
-            (dl == 2 && memcmp(ds, "if", 2) == 0))
-        {
-            depth++;
-        }
-        else if (dl == 5 && memcmp(ds, "endif", 5) == 0)
-        {
-            depth--;
-            if (depth == 0)
-            {
-                while (*cc->pos && *cc->pos != '\n')
-                {
-                    cc->pos++;
-                }
-                return;
-            }
-        }
-    }
-}
-
 /* ==== Preprocessor ==== */
 
 static bool _pp_is_defined(compiler_ctx_t *cc, const char *name)
 {
     return hash_find(name, cc->global_syms, 0xFFFFFFFF) != (0);
+}
+
+static u32 _pp_read_ident(compiler_ctx_t *cc, char *buf, u32 cap)
+{
+    u32 len = 0;
+    while (_is_alnum(_peek(cc)) || _peek(cc) == '_')
+    {
+        if (len + 1 < cap)
+        {
+            buf[len++] = *cc->pos;
+        }
+        cc->pos++;
+    }
+    if (cap > 0)
+    {
+        buf[len] = '\0';
+    }
+    return len;
+}
+
+static i64 _pp_eval_expr(compiler_ctx_t *cc, char *expr_buf, hash_class_t **out_class)
+{
+    char *saved_pos = cc->pos;
+    include_stk_t *saved_stk = cc->include_stk;
+    void *saved_heap = cc->code_heap;
+    char *(*saved_pmt)(void *) = cc->pmt_fn;
+    bool saved_pmt_eof = cc->pmt_eof;
+
+    cc->pos = expr_buf;
+    cc->include_stk = (0);
+    cc->code_heap = (0);
+    cc->pmt_fn = (0);
+    cc->pmt_eof = false;
+
+    lex(cc);
+    i64 code_sz = 0;
+    void *code = lex_expression_to_bin(cc, &code_sz);
+    i64 val = 0;
+    if (code && code_sz > 0)
+    {
+        if (out_class)
+        {
+            *out_class = cc->last_expr_class;
+        }
+        typedef i64 (*eval_fn)(void);
+        val = ((eval_fn)code)();
+        free(code);
+    }
+
+    cc->pmt_fn = saved_pmt;
+    cc->pmt_eof = saved_pmt_eof;
+    cc->code_heap = saved_heap;
+    cc->include_stk = saved_stk;
+    cc->pos = saved_pos;
+    return val;
 }
 
 static void _lex_preproc(compiler_ctx_t *cc)
@@ -763,16 +804,7 @@ static void _lex_preproc(compiler_ctx_t *cc)
 
         /* Read macro name */
         char mname[256];
-        u32 ni = 0;
-        while (_is_alnum(_peek(cc)) || _peek(cc) == '_')
-        {
-            if (ni < 255)
-            {
-                mname[ni++] = *cc->pos;
-            }
-            cc->pos++;
-        }
-        mname[ni] = '\0';
+        u32 ni = _pp_read_ident(cc, mname, sizeof(mname));
 
         /* Skip spaces/tabs ONLY -- NOT newlines (newline terminates the directive) */
         while (*cc->pos == ' ' || *cc->pos == '\t')
@@ -812,33 +844,7 @@ static void _lex_preproc(compiler_ctx_t *cc)
         hash_class_t *expr_class = (0);
         if (vi > 0)
         {
-            char *saved_pos = cc->pos;
-            include_stk_t *saved_stk = cc->include_stk;
-            void *saved_heap = cc->code_heap;
-            char *(*saved_pmt)(void *) = cc->pmt_fn;
-            bool saved_pmt_eof = cc->pmt_eof;
-            cc->pos = vbuf;
-            cc->include_stk = (0);
-            cc->code_heap = (0);
-            cc->pmt_fn = (0);
-            cc->pmt_eof = false;
-
-            lex(cc);
-            i64 code_sz = 0;
-            void *code = lex_expression_to_bin(cc, &code_sz);
-            if (code && code_sz > 0)
-            {
-                expr_class = cc->last_expr_class;
-                typedef i64 (*eval_fn)(void);
-                val = ((eval_fn)code)();
-                free(code);
-            }
-
-            cc->pmt_fn = saved_pmt;
-            cc->pmt_eof = saved_pmt_eof;
-            cc->code_heap = saved_heap;
-            cc->include_stk = saved_stk;
-            cc->pos = saved_pos;
+            val = _pp_eval_expr(cc, vbuf, &expr_class);
         }
 
         /* Register as global variable with constant value */
@@ -877,20 +883,11 @@ static void _lex_preproc(compiler_ctx_t *cc)
     {
         _skip_ws(cc);
         char name[256];
-        u32 ni = 0;
-        while (_is_alnum(_peek(cc)) || _peek(cc) == '_')
-        {
-            if (ni < 255)
-            {
-                name[ni++] = *cc->pos;
-            }
-            cc->pos++;
-        }
-        name[ni] = '\0';
+        _pp_read_ident(cc, name, sizeof(name));
         bool defined = _pp_is_defined(cc, name);
         if (!defined)
         {
-            _skip_cond_block(cc);
+            _skip_cond_block(cc, true);
         }
         lex(cc);
         return;
@@ -900,16 +897,7 @@ static void _lex_preproc(compiler_ctx_t *cc)
     {
         _skip_ws(cc);
         char name[256];
-        u32 ni = 0;
-        while (_is_alnum(_peek(cc)) || _peek(cc) == '_')
-        {
-            if (ni < 255)
-            {
-                name[ni++] = *cc->pos;
-            }
-            cc->pos++;
-        }
-        name[ni] = '\0';
+        _pp_read_ident(cc, name, sizeof(name));
         /* Top-level file include guards in child tasks (e.g. Paradise F4/F5 on a
            preloaded library) should only check the child's own local table so
            editing and running the file itself actually compiles it. */
@@ -925,7 +913,7 @@ static void _lex_preproc(compiler_ctx_t *cc)
         }
         if (defined)
         {
-            _skip_cond_block(cc);
+            _skip_cond_block(cc, true);
         }
         lex(cc);
         return;
@@ -933,7 +921,7 @@ static void _lex_preproc(compiler_ctx_t *cc)
 
     if (dlen == 4 && memcmp(dstart, "else", 4) == 0)
     {
-        _skip_to_endif(cc);
+        _skip_cond_block(cc, false);
         lex(cc);
         return;
     }
@@ -948,16 +936,7 @@ static void _lex_preproc(compiler_ctx_t *cc)
     {
         _skip_ws(cc);
         char name[256];
-        u32 ni = 0;
-        while (_is_alnum(_peek(cc)) || _peek(cc) == '_')
-        {
-            if (ni < 255)
-            {
-                name[ni++] = *cc->pos;
-            }
-            cc->pos++;
-        }
-        name[ni] = '\0';
+        _pp_read_ident(cc, name, sizeof(name));
         hash_undef(name, cc->global_syms);
         lex(cc);
         return;
@@ -1039,38 +1018,14 @@ static void _lex_preproc(compiler_ctx_t *cc)
         }
         *dst = '\0';
 
-        /* Temporarily redirect lexer to temp buffer */
-        include_stk_t *saved_stk = cc->include_stk;
-        void *saved_heap = cc->code_heap;
-        char *(*saved_pmt)(void *) = cc->pmt_fn;
-        bool saved_pmt_eof = cc->pmt_eof;
-        cc->pos = buf;
-        cc->include_stk = (0);
-        cc->code_heap = (0);
-        cc->pmt_fn = (0);
-        cc->pmt_eof = false;
-
-        lex(cc);
-        i64 code_sz = 0;
-        void *code = lex_expression_to_bin(cc, &code_sz);
-        i64 result = 0;
-        if (code && code_sz > 0)
-        {
-            typedef i64 (*eval_fn)(void);
-            result = ((eval_fn)code)();
-            free(code);
-        }
-
-        cc->pmt_fn = saved_pmt;
-        cc->pmt_eof = saved_pmt_eof;
-        cc->code_heap = saved_heap;
-        cc->include_stk = saved_stk;
+        /* Evaluate condition expression in temp buffer */
+        i64 result = _pp_eval_expr(cc, buf, (0));
         cc->pos = line_end;
         free(buf);
 
         if (!result)
         {
-            _skip_cond_block(cc);
+            _skip_cond_block(cc, true);
         }
         lex(cc);
         return;
@@ -1121,6 +1076,33 @@ static void _lex_ident(compiler_ctx_t *cc)
                                   HTT_GLBL_VAR | HTT_DEFINE_STR);
     cc->hash_entry = he;
     cc->token = TOK_IDENT;
+}
+
+/* ==== Operator helpers ==== */
+
+static inline tok_kind_t _op_eq(compiler_ctx_t *cc, tok_kind_t tok_eq, tok_kind_t tok_single)
+{
+    return _match(cc, '=') ? tok_eq : tok_single;
+}
+
+static inline tok_kind_t _op_dbl_eq(compiler_ctx_t *cc, char dbl, tok_kind_t tok_dbl,
+                                    tok_kind_t tok_eq, tok_kind_t tok_single)
+{
+    if (_match(cc, dbl))
+    {
+        return tok_dbl;
+    }
+    return _match(cc, '=') ? tok_eq : tok_single;
+}
+
+static inline tok_kind_t _op_shift(compiler_ctx_t *cc, char ch, tok_kind_t tok_sh_eq,
+                                   tok_kind_t tok_sh, tok_kind_t tok_eq, tok_kind_t tok_single)
+{
+    if (_match(cc, ch))
+    {
+        return _match(cc, '=') ? tok_sh_eq : tok_sh;
+    }
+    return _match(cc, '=') ? tok_eq : tok_single;
 }
 
 /* ==== Main lex() ==== */
@@ -1231,29 +1213,17 @@ void lex(compiler_ctx_t *cc)
         case ']': cc->token = TOK_RBRACKET;  return;
         case ';': cc->token = TOK_SEMICOLON; return;
         case ',': cc->token = TOK_COMMA;     return;
-        case ':':
-            if (_peek(cc) == ':')
-            {
-                _advance(cc);
-                cc->token = TOK_SCOPE;
-                return;
-            }
-            cc->token = TOK_COLON;
-            return;
         case '?': cc->token = TOK_QUESTION;  return;
         case '~': cc->token = TOK_TILDE;     return;
 
+        case ':':
+            cc->token = _match(cc, ':') ? TOK_SCOPE : TOK_COLON;
+            return;
+
         case '.':
-            if (_peek(cc) == '.')
+            if (_match(cc, '.'))
             {
-                _advance(cc);
-                if (_peek(cc) == '.')
-                {
-                    _advance(cc);
-                    cc->token = TOK_ELLIPSIS;
-                    return;
-                }
-                cc->token = TOK_DOTDOT;
+                cc->token = _match(cc, '.') ? TOK_ELLIPSIS : TOK_DOTDOT;
                 return;
             }
             if (_is_digit(_peek(cc)))
@@ -1264,179 +1234,25 @@ void lex(compiler_ctx_t *cc)
             cc->token = TOK_DOT;
             return;
 
-        case '+':
-            if (_peek(cc) == '+')
-            {
-                _advance(cc);
-                cc->token = TOK_PLUSPLUS;
-                return;
-            }
-            if (_peek(cc) == '=')
-            {
-                _advance(cc);
-                cc->token = TOK_PLUS_ASSIGN;
-                return;
-            }
-            cc->token = TOK_PLUS;
-            return;
-
+        case '+': cc->token = _op_dbl_eq(cc, '+', TOK_PLUSPLUS, TOK_PLUS_ASSIGN, TOK_PLUS); return;
         case '-':
-            if (_peek(cc) == '-')
+            if (_match(cc, '>'))
             {
-                _advance(cc);
-                cc->token = TOK_MINUSMINUS;
-                return;
-            }
-            if (_peek(cc) == '>')
-            {
-                _advance(cc);
                 cc->token = TOK_ARROW;
                 return;
             }
-            if (_peek(cc) == '=')
-            {
-                _advance(cc);
-                cc->token = TOK_MINUS_ASSIGN;
-                return;
-            }
-            cc->token = TOK_MINUS;
+            cc->token = _op_dbl_eq(cc, '-', TOK_MINUSMINUS, TOK_MINUS_ASSIGN, TOK_MINUS);
             return;
-
-        case '*':
-            if (_peek(cc) == '=')
-            {
-                _advance(cc);
-                cc->token = TOK_STAR_ASSIGN;
-                return;
-            }
-            cc->token = TOK_STAR;
-            return;
-
-        case '/':
-            if (_peek(cc) == '=')
-            {
-                _advance(cc);
-                cc->token = TOK_SLASH_ASSIGN;
-                return;
-            }
-            cc->token = TOK_SLASH;
-            return;
-
-        case '%':
-            if (_peek(cc) == '=')
-            {
-                _advance(cc);
-                cc->token = TOK_PERCENT_ASSIGN;
-                return;
-            }
-            cc->token = TOK_PERCENT;
-            return;
-
-        case '&':
-            if (_peek(cc) == '&')
-            {
-                _advance(cc);
-                cc->token = TOK_AND;
-                return;
-            }
-            if (_peek(cc) == '=')
-            {
-                _advance(cc);
-                cc->token = TOK_AMP_ASSIGN;
-                return;
-            }
-            cc->token = TOK_AMP;
-            return;
-
-        case '|':
-            if (_peek(cc) == '|')
-            {
-                _advance(cc);
-                cc->token = TOK_OR;
-                return;
-            }
-            if (_peek(cc) == '=')
-            {
-                _advance(cc);
-                cc->token = TOK_PIPE_ASSIGN;
-                return;
-            }
-            cc->token = TOK_PIPE;
-            return;
-
-        case '^':
-            if (_peek(cc) == '=')
-            {
-                _advance(cc);
-                cc->token = TOK_CARET_ASSIGN;
-                return;
-            }
-            cc->token = TOK_CARET;
-            return;
-
-        case '!':
-            if (_peek(cc) == '=')
-            {
-                _advance(cc);
-                cc->token = TOK_NE;
-                return;
-            }
-            cc->token = TOK_BANG;
-            return;
-
-        case '=':
-            if (_peek(cc) == '=')
-            {
-                _advance(cc);
-                cc->token = TOK_EQ;
-                return;
-            }
-            cc->token = TOK_ASSIGN;
-            return;
-
-        case '<':
-            if (_peek(cc) == '<')
-            {
-                _advance(cc);
-                if (_peek(cc) == '=')
-                {
-                    _advance(cc);
-                    cc->token = TOK_SHL_ASSIGN;
-                    return;
-                }
-                cc->token = TOK_SHL;
-                return;
-            }
-            if (_peek(cc) == '=')
-            {
-                _advance(cc);
-                cc->token = TOK_LE;
-                return;
-            }
-            cc->token = TOK_LT;
-            return;
-
-        case '>':
-            if (_peek(cc) == '>')
-            {
-                _advance(cc);
-                if (_peek(cc) == '=')
-                {
-                    _advance(cc);
-                    cc->token = TOK_SHR_ASSIGN;
-                    return;
-                }
-                cc->token = TOK_SHR;
-                return;
-            }
-            if (_peek(cc) == '=')
-            {
-                _advance(cc);
-                cc->token = TOK_GE;
-                return;
-            }
-            cc->token = TOK_GT;
-            return;
+        case '*': cc->token = _op_eq(cc, TOK_STAR_ASSIGN,    TOK_STAR);    return;
+        case '/': cc->token = _op_eq(cc, TOK_SLASH_ASSIGN,   TOK_SLASH);   return;
+        case '%': cc->token = _op_eq(cc, TOK_PERCENT_ASSIGN, TOK_PERCENT); return;
+        case '&': cc->token = _op_dbl_eq(cc, '&', TOK_AND, TOK_AMP_ASSIGN,  TOK_AMP);  return;
+        case '|': cc->token = _op_dbl_eq(cc, '|', TOK_OR,  TOK_PIPE_ASSIGN, TOK_PIPE); return;
+        case '^': cc->token = _op_eq(cc, TOK_CARET_ASSIGN,   TOK_CARET);   return;
+        case '!': cc->token = _op_eq(cc, TOK_NE,             TOK_BANG);    return;
+        case '=': cc->token = _op_eq(cc, TOK_EQ,             TOK_ASSIGN);  return;
+        case '<': cc->token = _op_shift(cc, '<', TOK_SHL_ASSIGN, TOK_SHL, TOK_LE, TOK_LT); return;
+        case '>': cc->token = _op_shift(cc, '>', TOK_SHR_ASSIGN, TOK_SHR, TOK_GE, TOK_GT); return;
 
         default:
             lang_error(cc, "unexpected character '%c' (0x%x)", c, (u32)(u8)c);

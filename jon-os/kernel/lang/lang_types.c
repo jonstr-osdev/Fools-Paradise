@@ -17,76 +17,50 @@ static hash_table_t *_ht;
 /* Primitive type singletons -- static, never freed                      */
 /* ==================================================================== */
 
-static hash_class_t _prim_void = {
-    .next = (0), .str = "void", .type = HTT_INTERNAL_TYPE, .seq = 0,
-    .flags = 0, .size = 0, .member_lst = (0), .member_cnt = 0,
-    .base_class = (0), .ptr_stars_cnt = 0, .raw_type = RT_VOID
+#define PRIM_CLASS(name, sz, rt) \
+    { .str = (name), .type = HTT_INTERNAL_TYPE, .size = (sz), .raw_type = (rt) }
+
+static hash_class_t _prims[] = {
+    PRIM_CLASS("void", 0, RT_VOID),
+    PRIM_CLASS("bool", 1, RT_BOOL),
+    PRIM_CLASS("u8",   1, RT_U8),
+    PRIM_CLASS("u16",  2, RT_U16),
+    PRIM_CLASS("u32",  4, RT_U32),
+    PRIM_CLASS("u64",  8, RT_U64),
+    PRIM_CLASS("i8",   1, RT_I8),
+    PRIM_CLASS("i16",  2, RT_I16),
+    PRIM_CLASS("i32",  4, RT_I32),
+    PRIM_CLASS("i64",  8, RT_I64),
+    PRIM_CLASS("f32",  4, RT_F32),
+    PRIM_CLASS("f64",  8, RT_F64),
 };
 
-static hash_class_t _prim_bool = {
-    .next = (0), .str = "bool", .type = HTT_INTERNAL_TYPE, .seq = 0,
-    .flags = 0, .size = 1, .member_lst = (0), .member_cnt = 0,
-    .base_class = (0), .ptr_stars_cnt = 0, .raw_type = RT_BOOL
+#define PRIM_COUNT (sizeof(_prims) / sizeof(_prims[0]))
+
+/* Pre-cached depth-1 pointer types for static primitives (zero heap / zero UAF) */
+static hash_class_t _prim_ptrs[PRIM_COUNT];
+
+/* ==================================================================== */
+/* Shared canonical x86-64 name tables (used by assembler & disasm)      */
+/* ==================================================================== */
+
+const char *const g_x86_reg64_names[16] = {
+    "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+    "r8",  "r9",  "r10", "r11", "r12", "r13", "r14", "r15"
 };
 
-static hash_class_t _prim_u8 = {
-    .next = (0), .str = "u8", .type = HTT_INTERNAL_TYPE, .seq = 0,
-    .flags = 0, .size = 1, .member_lst = (0), .member_cnt = 0,
-    .base_class = (0), .ptr_stars_cnt = 0, .raw_type = RT_U8
+const char *const g_x86_reg32_names[16] = {
+    "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi",
+    "r8d", "r9d", "r10d","r11d","r12d","r13d","r14d","r15d"
 };
 
-static hash_class_t _prim_u16 = {
-    .next = (0), .str = "u16", .type = HTT_INTERNAL_TYPE, .seq = 0,
-    .flags = 0, .size = 2, .member_lst = (0), .member_cnt = 0,
-    .base_class = (0), .ptr_stars_cnt = 0, .raw_type = RT_U16
+const char *const g_x86_cc_names[16] = {
+    "o",  "no", "b",  "ae", "e",  "ne", "be", "a",
+    "s",  "ns", "p",  "np", "l",  "ge", "le", "g"
 };
 
-static hash_class_t _prim_u32 = {
-    .next = (0), .str = "u32", .type = HTT_INTERNAL_TYPE, .seq = 0,
-    .flags = 0, .size = 4, .member_lst = (0), .member_cnt = 0,
-    .base_class = (0), .ptr_stars_cnt = 0, .raw_type = RT_U32
-};
-
-static hash_class_t _prim_u64 = {
-    .next = (0), .str = "u64", .type = HTT_INTERNAL_TYPE, .seq = 0,
-    .flags = 0, .size = 8, .member_lst = (0), .member_cnt = 0,
-    .base_class = (0), .ptr_stars_cnt = 0, .raw_type = RT_U64
-};
-
-static hash_class_t _prim_i8 = {
-    .next = (0), .str = "i8", .type = HTT_INTERNAL_TYPE, .seq = 0,
-    .flags = 0, .size = 1, .member_lst = (0), .member_cnt = 0,
-    .base_class = (0), .ptr_stars_cnt = 0, .raw_type = RT_I8
-};
-
-static hash_class_t _prim_i16 = {
-    .next = (0), .str = "i16", .type = HTT_INTERNAL_TYPE, .seq = 0,
-    .flags = 0, .size = 2, .member_lst = (0), .member_cnt = 0,
-    .base_class = (0), .ptr_stars_cnt = 0, .raw_type = RT_I16
-};
-
-static hash_class_t _prim_i32 = {
-    .next = (0), .str = "i32", .type = HTT_INTERNAL_TYPE, .seq = 0,
-    .flags = 0, .size = 4, .member_lst = (0), .member_cnt = 0,
-    .base_class = (0), .ptr_stars_cnt = 0, .raw_type = RT_I32
-};
-
-static hash_class_t _prim_i64 = {
-    .next = (0), .str = "i64", .type = HTT_INTERNAL_TYPE, .seq = 0,
-    .flags = 0, .size = 8, .member_lst = (0), .member_cnt = 0,
-    .base_class = (0), .ptr_stars_cnt = 0, .raw_type = RT_I64
-};
-
-static hash_class_t _prim_f32 = {
-    .next = (0), .str = "f32", .type = HTT_INTERNAL_TYPE, .seq = 0,
-    .flags = 0, .size = 4, .member_lst = (0), .member_cnt = 0,
-    .base_class = (0), .ptr_stars_cnt = 0, .raw_type = RT_F32
-};
-
-static hash_class_t _prim_f64 = {
-    .next = (0), .str = "f64", .type = HTT_INTERNAL_TYPE, .seq = 0,
-    .flags = 0, .size = 8, .member_lst = (0), .member_cnt = 0,
-    .base_class = (0), .ptr_stars_cnt = 0, .raw_type = RT_F64
+const char *const g_x86_alu_names[8] = {
+    "add", "or", "adc", "sbb", "and", "sub", "xor", "cmp"
 };
 
 /* ==================================================================== */
@@ -97,16 +71,17 @@ void type_init(hash_table_t *ht)
 {
     _ht = ht;
 
-    static hash_class_t *prims[] = {
-        &_prim_void, &_prim_bool,
-        &_prim_u8, &_prim_u16, &_prim_u32, &_prim_u64,
-        &_prim_i8, &_prim_i16, &_prim_i32, &_prim_i64,
-        &_prim_f32, &_prim_f64
-    };
-
-    for (u32 i = 0; i < sizeof(prims) / sizeof(prims[0]); i++)
+    for (u32 i = 0; i < PRIM_COUNT; i++)
     {
-        hash_add(prims[i], ht);
+        hash_add(&_prims[i], ht);
+
+        memset(&_prim_ptrs[i], 0, sizeof(hash_class_t));
+        _prim_ptrs[i].str           = _prims[i].str;
+        _prim_ptrs[i].type          = HTT_CLASS;
+        _prim_ptrs[i].size          = 8;
+        _prim_ptrs[i].raw_type      = _prims[i].raw_type;
+        _prim_ptrs[i].base_class    = &_prims[i];
+        _prim_ptrs[i].ptr_stars_cnt = 1;
     }
 }
 
@@ -368,6 +343,16 @@ hash_class_t *type_ptr_to(hash_class_t *base)
     {
         return (0);
     }
+    if (base->type == HTT_INTERNAL_TYPE && base->ptr_stars_cnt == 0)
+    {
+        for (u32 i = 0; i < PRIM_COUNT; i++)
+        {
+            if (base == &_prims[i])
+            {
+                return &_prim_ptrs[i];
+            }
+        }
+    }
     hash_class_t *ptr = (hash_class_t *)malloc(sizeof(hash_class_t));
     if (!ptr)
     {
@@ -381,4 +366,20 @@ hash_class_t *type_ptr_to(hash_class_t *base)
     ptr->base_class = base;
     ptr->ptr_stars_cnt = base->ptr_stars_cnt + 1;
     return ptr;
+}
+
+member_lst_t *type_find_member(hash_class_t *cls, const char *name)
+{
+    if (!cls || !name)
+    {
+        return (0);
+    }
+    for (member_lst_t *m = cls->member_lst; m; m = m->next)
+    {
+        if (m->str && strcmp(m->str, name) == 0)
+        {
+            return m;
+        }
+    }
+    return (0);
 }

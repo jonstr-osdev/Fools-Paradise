@@ -68,18 +68,18 @@ static void _step_resume_clear(debug_session_t *s)
     {
         return;
     }
-    if (s->step_resume_planted && s->step_resume_addr && _target_alive(s))
+    if (s->run.step_resume_planted && s->run.step_resume_addr && _target_alive(s))
     {
-        if (_addr_is_ram(s->step_resume_addr, 1))
+        if (_addr_is_ram(s->run.step_resume_addr, 1))
         {
-            *(volatile u8 *)s->step_resume_addr = s->step_resume_byte;
+            *(volatile u8 *)s->run.step_resume_addr = s->run.step_resume_byte;
         }
     }
-    s->step_resume_addr = 0;
-    s->step_resume_byte = 0;
-    s->step_resume_planted = false;
-    s->step_resume_replant = false;
-    s->step_caller_rbp = 0;
+    s->run.step_resume_addr = 0;
+    s->run.step_resume_byte = 0;
+    s->run.step_resume_planted = false;
+    s->run.step_resume_replant = false;
+    s->run.step_caller_rbp = 0;
 }
 
 static bool _step_resume_plant(debug_session_t *s, u64 ret_addr, u64 caller_rbp)
@@ -110,8 +110,8 @@ static bool _step_resume_plant(debug_session_t *s, u64 ret_addr, u64 caller_rbp)
             && (bp->is_planted || bp->needs_replant))
         {
             _step_resume_clear(s);
-            s->step_resume_addr = ret_addr;
-            s->step_caller_rbp = caller_rbp;
+            s->run.step_resume_addr = ret_addr;
+            s->run.step_caller_rbp = caller_rbp;
             return true;
         }
     }
@@ -122,12 +122,12 @@ static bool _step_resume_plant(debug_session_t *s, u64 ret_addr, u64 caller_rbp)
     }
 
     _step_resume_clear(s);
-    s->step_resume_addr = ret_addr;
-    s->step_resume_byte = *(volatile u8 *)ret_addr;
+    s->run.step_resume_addr = ret_addr;
+    s->run.step_resume_byte = *(volatile u8 *)ret_addr;
     *(volatile u8 *)ret_addr = 0xCC;
-    s->step_resume_planted = true;
-    s->step_resume_replant = false;
-    s->step_caller_rbp = caller_rbp;
+    s->run.step_resume_planted = true;
+    s->run.step_resume_replant = false;
+    s->run.step_caller_rbp = caller_rbp;
     return true;
 }
 
@@ -172,7 +172,7 @@ void dbg_session_reset_child(debug_session_t *s, bool child_alive)
         }
     }
 
-    /* Preserve BP (line, enabled) and bp_count; clear live patch addresses */
+    /* Preserve BP (line, enabled), bp_count, and stop_generation; clear live patch addresses */
     for (u32 i = 0; i < s->bp_count; i++)
     {
         s->breakpoints[i].planted_addr = 0;
@@ -181,45 +181,8 @@ void dbg_session_reset_child(debug_session_t *s, bool child_alive)
         s->breakpoints[i].needs_replant = false;
     }
 
-    /* Zero child-heap pointers without calling free() from parent heap */
-    s->stmt_map = (0);
-    s->probe_map = (0);
-    s->top_level_dbg = (0);
-
-    s->target_task_id = 0;
-    s->stop_reason = DBG_STOP_NONE;
-    s->stopped_probe = 0;
-    s->stopped_addr = 0;
-    s->stopped_rbp = 0;
-    s->stopped_line = 0;
-    s->trap_frame = (0);
-
-    s->step_mode = DBG_STEP_NONE;
-    s->step_saved_depth = 0;
-    s->step_saved_line = 0;
-    s->frame_depth = 0;
-
-    s->stop_at_first = false;
-    s->first_stop_addr = 0;
-    s->first_stop_byte = 0;
-
-    s->top_code_base = 0;
-    s->top_code_limit = 0;
-
-    s->step_resume_addr = 0;
-    s->step_resume_byte = 0;
-    s->step_resume_planted = false;
-    s->step_resume_replant = false;
-    s->step_caller_rbp = 0;
-
-    s->passthrough_bp = (0);
-    s->passthrough_task_id = 0;
-    s->passthrough_stepped_rip = 0;
-    s->passthrough_saved_if = false;
-
-    s->replant_task_id = 0;
-    s->replant_stepped_rip = 0;
-    s->replant_saved_if = false;
+    /* Zero all child-run state (including child-heap pointers without calling free() from parent heap) */
+    memset(&s->target_task_id, 0, sizeof(*s) - offsetof(debug_session_t, target_task_id));
 
     if (g_dbg_session == s)
     {
@@ -246,16 +209,13 @@ void dbg_replant_passthrough_for_task(uint32_t task_id)
     }
 
     uint64_t flags = cpu_save_cli();
-    if (s->passthrough_bp && s->passthrough_task_id == task_id)
+    if (s->run.passthrough.bp && s->run.passthrough.task_id == task_id)
     {
-        if (_target_alive(s) && s->passthrough_bp->enabled)
+        if (_target_alive(s) && s->run.passthrough.bp->enabled)
         {
-            dbg_bp_plant(s->passthrough_bp);
+            dbg_bp_plant(s->run.passthrough.bp);
         }
-        s->passthrough_bp = (0);
-        s->passthrough_task_id = 0;
-        s->passthrough_stepped_rip = 0;
-        s->passthrough_saved_if = false;
+        memset(&s->run.passthrough, 0, sizeof(s->run.passthrough));
     }
     cpu_restore_flags(flags);
 }
@@ -264,92 +224,53 @@ void dbg_replant_passthrough_for_task(uint32_t task_id)
 /*  stmt_map lookups                                                    */
 /* ==================================================================== */
 
-/* stmt_map lookup: find entry by code address (binary search) */
+/* Binary search: first index with entries[i].code_addr >= addr (or count) */
+static u32 _stmt_lower_bound(stmt_map_t *sm, u64 addr)
+{
+    if (!sm || sm->count == 0)
+    {
+        return 0;
+    }
+    u32 lo = 0;
+    u32 hi = sm->count;
+    while (lo < hi)
+    {
+        u32 mid = lo + (hi - lo) / 2;
+        if (sm->entries[mid].code_addr < addr)
+        {
+            lo = mid + 1;
+        }
+        else
+        {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
 static stmt_entry_t *_stmt_find_by_addr(stmt_map_t *sm, u64 addr)
 {
     if (!sm || sm->count == 0)
     {
         return (0);
     }
-    u32 lo = 0;
-    u32 hi = sm->count;
-    while (lo < hi)
-    {
-        u32 mid = lo + (hi - lo) / 2;
-        if (sm->entries[mid].code_addr < addr)
-        {
-            lo = mid + 1;
-        }
-        else if (sm->entries[mid].code_addr > addr)
-        {
-            hi = mid;
-        }
-        else
-        {
-            return &sm->entries[mid];
-        }
-    }
-    return (0);
+    u32 idx = _stmt_lower_bound(sm, addr);
+    return (idx < sm->count && sm->entries[idx].code_addr == addr) ? &sm->entries[idx] : (0);
 }
 
-/* stmt_map lookup: find first entry at or after addr (binary search) */
 static stmt_entry_t *_stmt_find_nearest_after(stmt_map_t *sm, u64 addr)
 {
     if (!sm || sm->count == 0)
     {
         return (0);
     }
-    u32 lo = 0;
-    u32 hi = sm->count;
-    while (lo < hi)
-    {
-        u32 mid = lo + (hi - lo) / 2;
-        if (sm->entries[mid].code_addr < addr)
-        {
-            lo = mid + 1;
-        }
-        else
-        {
-            hi = mid;
-        }
-    }
-    if (lo < sm->count)
-    {
-        return &sm->entries[lo];
-    }
-    return (0);
+    u32 idx = _stmt_lower_bound(sm, addr);
+    return (idx < sm->count) ? &sm->entries[idx] : (0);
 }
 
-/* stmt_map lookup: find first live entry for an exact source line */
-static stmt_entry_t *_stmt_find_by_line(stmt_map_t *sm, u32 line)
-{
-    if (!sm)
-    {
-        return (0);
-    }
-    for (u32 i = 0; i < sm->count; i++)
-    {
-        stmt_entry_t *e = &sm->entries[i];
-        if (e->retired != 0)
-        {
-            continue;
-        }
-        if (e->source_line == line)
-        {
-            return e;
-        }
-    }
-    return (0);
-}
-
-/* stmt_map lookup: find live entry with smallest source_line >= line */
+/* stmt_map lookup: first live entry for exact line, else smallest source_line > line */
 static stmt_entry_t *_stmt_find_snap(stmt_map_t *sm, u32 line)
 {
-    stmt_entry_t *exact = _stmt_find_by_line(sm, line);
-    if (exact)
-    {
-        return exact;
-    }
     if (!sm)
     {
         return (0);
@@ -358,16 +279,17 @@ static stmt_entry_t *_stmt_find_snap(stmt_map_t *sm, u32 line)
     for (u32 i = 0; i < sm->count; i++)
     {
         stmt_entry_t *e = &sm->entries[i];
-        if (e->retired != 0)
+        if (e->retired != 0 || e->source_line < line)
         {
             continue;
         }
-        if (e->source_line > line)
+        if (e->source_line == line)
         {
-            if (!snap || e->source_line < snap->source_line)
-            {
-                snap = e;
-            }
+            return e;
+        }
+        if (!snap || e->source_line < snap->source_line)
+        {
+            snap = e;
         }
     }
     return snap;
@@ -446,7 +368,7 @@ static void _bp_bind_and_plant(debug_session_t *s, dbg_breakpoint_t *bp)
         s->first_stop_addr = 0;
         s->first_stop_byte = 0;
     }
-    if (s->step_resume_planted && addr == s->step_resume_addr)
+    if (s->run.step_resume_planted && addr == s->run.step_resume_addr)
     {
         _step_resume_clear(s);
     }
@@ -490,6 +412,22 @@ void dbg_plant_pending_bps(debug_session_t *s)
     }
 }
 
+static dbg_breakpoint_t *_bp_find_by_line(debug_session_t *s, u32 line)
+{
+    if (!s)
+    {
+        return (0);
+    }
+    for (u32 i = 0; i < s->bp_count; i++)
+    {
+        if (s->breakpoints[i].line == line)
+        {
+            return &s->breakpoints[i];
+        }
+    }
+    return (0);
+}
+
 void dbg_bp_add(debug_session_t *s, u32 line)
 {
     if (!s)
@@ -498,15 +436,13 @@ void dbg_bp_add(debug_session_t *s, u32 line)
     }
 
     /* already have a BP on this line? */
-    for (u32 i = 0; i < s->bp_count; i++)
+    dbg_breakpoint_t *existing = _bp_find_by_line(s, line);
+    if (existing)
     {
-        if (s->breakpoints[i].line == line)
-        {
-            s->breakpoints[i].enabled = true;
-            _bp_bind_and_plant(s, &s->breakpoints[i]);
-            dbg_printf("DBG:BP_ADD re-enable line=%u\n", line);
-            return;
-        }
+        existing->enabled = true;
+        _bp_bind_and_plant(s, existing);
+        dbg_printf("DBG:BP_ADD re-enable line=%u\n", line);
+        return;
     }
 
     if (s->bp_count >= DBG_MAX_BREAKPOINTS)
@@ -527,39 +463,34 @@ void dbg_bp_add(debug_session_t *s, u32 line)
 
 void dbg_bp_remove(debug_session_t *s, u32 line)
 {
-    if (!s)
+    dbg_breakpoint_t *bp = _bp_find_by_line(s, line);
+    if (!bp)
     {
         return;
     }
-    for (u32 i = 0; i < s->bp_count; i++)
+    u32 idx = (u32)(bp - s->breakpoints);
+    if (bp->is_planted && _target_alive(s))
     {
-        if (s->breakpoints[i].line == line)
-        {
-            if (s->breakpoints[i].is_planted && _target_alive(s))
-            {
-                dbg_bp_unplant(&s->breakpoints[i]);
-            }
-            if (s->passthrough_bp == &s->breakpoints[i])
-            {
-                s->passthrough_bp = (0);
-                s->passthrough_task_id = 0;
-            }
-            else if (s->passthrough_bp > &s->breakpoints[i] &&
-                     s->passthrough_bp < &s->breakpoints[s->bp_count])
-            {
-                s->passthrough_bp--;
-            }
-            for (u32 j = i; j < s->bp_count - 1; j++)
-            {
-                s->breakpoints[j] = s->breakpoints[j + 1];
-            }
-            s->bp_count--;
-            memset(&s->breakpoints[s->bp_count], 0, sizeof(dbg_breakpoint_t));
-            dbg_plant_pending_bps(s);
-            dbg_printf("DBG:BP_REM line=%u count=%u\n", line, s->bp_count);
-            return;
-        }
+        dbg_bp_unplant(bp);
     }
+    if (s->run.passthrough.bp == bp)
+    {
+        s->run.passthrough.bp = (0);
+        s->run.passthrough.task_id = 0;
+    }
+    else if (s->run.passthrough.bp > bp &&
+             s->run.passthrough.bp < &s->breakpoints[s->bp_count])
+    {
+        s->run.passthrough.bp--;
+    }
+    for (u32 j = idx; j < s->bp_count - 1; j++)
+    {
+        s->breakpoints[j] = s->breakpoints[j + 1];
+    }
+    s->bp_count--;
+    memset(&s->breakpoints[s->bp_count], 0, sizeof(dbg_breakpoint_t));
+    dbg_plant_pending_bps(s);
+    dbg_printf("DBG:BP_REM line=%u count=%u\n", line, s->bp_count);
 }
 
 dbg_breakpoint_t *dbg_bp_find_by_addr(debug_session_t *s, u64 addr)
@@ -614,78 +545,50 @@ void dbg_toggle_breakpoint(debug_session_t *s, u32 line)
     {
         return;
     }
-    for (u32 i = 0; i < s->bp_count; i++)
+    if (_bp_find_by_line(s, line))
     {
-        if (s->breakpoints[i].line == line)
-        {
-            dbg_bp_remove(s, line);
-            return;
-        }
+        dbg_bp_remove(s, line);
     }
-    dbg_bp_add(s, line);
+    else
+    {
+        dbg_bp_add(s, line);
+    }
 }
 
 void dbg_disable_toggle(debug_session_t *s, u32 line)
 {
-    if (!s)
+    dbg_breakpoint_t *bp = _bp_find_by_line(s, line);
+    if (!bp)
     {
         return;
     }
-    for (u32 i = 0; i < s->bp_count; i++)
+    bp->enabled = !bp->enabled;
+    if (bp->enabled)
     {
-        if (s->breakpoints[i].line == line)
+        _bp_bind_and_plant(s, bp);
+    }
+    else
+    {
+        if (bp->is_planted && _target_alive(s))
         {
-            dbg_breakpoint_t *bp = &s->breakpoints[i];
-            bp->enabled = !bp->enabled;
-            if (bp->enabled)
-            {
-                _bp_bind_and_plant(s, bp);
-            }
-            else
-            {
-                if (bp->is_planted && _target_alive(s))
-                {
-                    dbg_bp_unplant(bp);
-                }
-                bp->is_planted = false;
-                bp->needs_replant = false;
-                dbg_plant_pending_bps(s);
-            }
-            return;
+            dbg_bp_unplant(bp);
         }
+        bp->is_planted = false;
+        bp->needs_replant = false;
+        dbg_plant_pending_bps(s);
     }
 }
 
 bool dbg_has_breakpoint(debug_session_t *s, u32 line)
 {
-    if (!s)
-    {
-        return false;
-    }
-    for (u32 i = 0; i < s->bp_count; i++)
-    {
-        if (s->breakpoints[i].line == line && s->breakpoints[i].enabled)
-        {
-            return true;
-        }
-    }
-    return false;
+    dbg_breakpoint_t *bp = _bp_find_by_line(s, line);
+    return bp != (0) && bp->enabled;
 }
 
 bool dbg_has_breakpoint_disabled(debug_session_t *s, u32 line)
 {
-    if (!s)
-    {
-        return false;
-    }
-    for (u32 i = 0; i < s->bp_count; i++)
-    {
-        if (s->breakpoints[i].line == line && !s->breakpoints[i].enabled)
-        {
-            return true;
-        }
-    }
-    return false;
+    dbg_breakpoint_t *bp = _bp_find_by_line(s, line);
+    return bp != (0) && !bp->enabled;
 }
 
 /* ==================================================================== */
@@ -708,7 +611,7 @@ static bool _has_pending_replant(debug_session_t *s)
     {
         return false;
     }
-    if (s->step_resume_replant)
+    if (s->run.step_resume_replant)
     {
         return true;
     }
@@ -720,18 +623,6 @@ static bool _has_pending_replant(debug_session_t *s)
         }
     }
     return false;
-}
-
-static void _arm_replant_tf(debug_session_t *s, registers_t *r)
-{
-    if (!s || !r)
-    {
-        return;
-    }
-    s->replant_task_id = s->target_task_id;
-    s->replant_stepped_rip = r->rip;
-    s->replant_saved_if = (r->rflags & 0x200ULL) != 0;
-    r->rflags = (r->rflags & ~0x200ULL) | 0x100ULL;
 }
 
 static int _scan_opcode(u64 rip, bool *out_has_66)
@@ -781,46 +672,24 @@ static void _fixup_stepped_pushf(u64 stepped_rip, registers_t *r, bool saved_if)
         return;
     }
     bool has_66 = false;
-    int op = _scan_opcode(stepped_rip, &has_66);
-    if (op != 0x9C)
+    if (_scan_opcode(stepped_rip, &has_66) != 0x9C)
     {
         return;
     }
 
+    u64 width = has_66 ? sizeof(u16) : sizeof(u64);
+    if (!_addr_is_ram(r->rsp, width))
+    {
+        return;
+    }
+    u64 f = has_66 ? (u64)(*(volatile u16 *)r->rsp) : *(volatile u64 *)r->rsp;
+    f = (f & ~0x0300ULL) | (saved_if ? 0x0200ULL : 0ULL);
     if (has_66)
     {
-        if (!_addr_is_ram(r->rsp, sizeof(u16)))
-        {
-            return;
-        }
-        u16 f = *(volatile u16 *)r->rsp;
-        f &= (u16)~0x0100U;
-        if (saved_if)
-        {
-            f |= (u16)0x0200U;
-        }
-        else
-        {
-            f &= (u16)~0x0200U;
-        }
-        *(volatile u16 *)r->rsp = f;
+        *(volatile u16 *)r->rsp = (u16)f;
     }
     else
     {
-        if (!_addr_is_ram(r->rsp, sizeof(u64)))
-        {
-            return;
-        }
-        u64 f = *(volatile u64 *)r->rsp;
-        f &= ~0x0100ULL;
-        if (saved_if)
-        {
-            f |= 0x0200ULL;
-        }
-        else
-        {
-            f &= ~0x0200ULL;
-        }
         *(volatile u64 *)r->rsp = f;
     }
 }
@@ -847,6 +716,35 @@ static void _restore_stepped_if(u64 stepped_rip, registers_t *r, bool saved_if)
     }
 }
 
+static void _stepoff_arm(dbg_stepoff_t *so, u32 task_id, dbg_breakpoint_t *bp, registers_t *r)
+{
+    if (!so || !r)
+    {
+        return;
+    }
+    so->bp = bp;
+    so->task_id = task_id;
+    so->stepped_rip = r->rip;
+    so->saved_if = (r->rflags & 0x200ULL) != 0;
+    r->rflags = (r->rflags & ~0x200ULL) | 0x100ULL;
+}
+
+static bool _stepoff_finish(debug_session_t *s, dbg_stepoff_t *so, u32 task_id, registers_t *r)
+{
+    if (!so || so->task_id == 0 || so->task_id != task_id)
+    {
+        return false;
+    }
+    _fixup_stepped_pushf(so->stepped_rip, r, so->saved_if);
+    _restore_stepped_if(so->stepped_rip, r, so->saved_if);
+    if (so->bp && _target_alive(s) && so->bp->enabled)
+    {
+        dbg_bp_plant(so->bp);
+    }
+    memset(so, 0, sizeof(*so));
+    return true;
+}
+
 /* ==================================================================== */
 /*  Stepping commands (R1: INT3 + TF)                                   */
 /* ==================================================================== */
@@ -864,22 +762,52 @@ static void _wake_target(debug_session_t *s, bool focus)
     }
 }
 
-void dbg_continue(debug_session_t *s)
+static void _dbg_resume(debug_session_t *s, dbg_step_mode_t mode, const char *tag, bool focus)
 {
     if (!s)
     {
         return;
     }
-    dbg_printf("DBG:CONTINUE from line=%u depth=%u\n", s->stopped_line, s->frame_depth);
+    dbg_printf("DBG:%s from line=%u depth=%u\n", tag, s->stopped_line, s->run.frame_depth);
     _step_resume_clear(s);
+    s->step_mode = mode;
     s->stop_reason = DBG_STOP_NONE;
-    s->step_mode = DBG_STEP_NONE;
+    if (mode != DBG_STEP_NONE)
+    {
+        s->run.step_saved_depth = s->run.frame_depth;
+        s->run.step_saved_line = s->stopped_line;
+    }
 
     if (s->trap_frame)
     {
+        bool want_tf = (mode != DBG_STEP_NONE);
+        if (mode == DBG_STEP_OUT)
+        {
+            bool planted = false;
+            if (s->run.frame_depth > 0 && _addr_is_ram(s->stopped_rbp, 16))
+            {
+                u64 caller_rbp = *(volatile u64 *)s->stopped_rbp;
+                u64 ret_addr = *(volatile u64 *)(s->stopped_rbp + 8);
+                planted = _step_resume_plant(s, ret_addr, caller_rbp);
+            }
+            if (planted)
+            {
+                want_tf = false;
+            }
+            else if (s->run.frame_depth == 0)
+            {
+                s->step_mode = DBG_STEP_NONE;
+                want_tf = false;
+            }
+        }
+
         if (_has_pending_replant(s))
         {
-            _arm_replant_tf(s, s->trap_frame);
+            _stepoff_arm(&s->run.replant, s->target_task_id, (0), s->trap_frame);
+        }
+        else if (want_tf)
+        {
+            dbg_set_tf(s->trap_frame);
         }
         else
         {
@@ -888,128 +816,27 @@ void dbg_continue(debug_session_t *s)
     }
 
     s->trap_frame = (0);
-    _wake_target(s, true);
+    _wake_target(s, focus);
+}
+
+void dbg_continue(debug_session_t *s)
+{
+    _dbg_resume(s, DBG_STEP_NONE, "CONTINUE", true);
 }
 
 void dbg_step_into(debug_session_t *s)
 {
-    if (!s)
-    {
-        return;
-    }
-    dbg_printf("DBG:STEP_INTO from line=%u depth=%u\n", s->stopped_line, s->frame_depth);
-    _step_resume_clear(s);
-    s->step_mode = DBG_STEP_INTO;
-    s->step_saved_depth = s->frame_depth;
-    s->step_saved_line = s->stopped_line;
-    s->stop_reason = DBG_STOP_NONE;
-
-    if (s->trap_frame)
-    {
-        if (_has_pending_replant(s))
-        {
-            _arm_replant_tf(s, s->trap_frame);
-        }
-        else
-        {
-            dbg_set_tf(s->trap_frame);
-        }
-    }
-
-    s->trap_frame = (0);
-    _wake_target(s, false);
+    _dbg_resume(s, DBG_STEP_INTO, "STEP_INTO", false);
 }
 
 void dbg_step_over(debug_session_t *s)
 {
-    if (!s)
-    {
-        return;
-    }
-    dbg_printf("DBG:STEP_OVER from line=%u depth=%u\n", s->stopped_line, s->frame_depth);
-    _step_resume_clear(s);
-    s->step_mode = DBG_STEP_OVER;
-    s->step_saved_depth = s->frame_depth;
-    s->step_saved_line = s->stopped_line;
-    s->stop_reason = DBG_STOP_NONE;
-
-    if (s->trap_frame)
-    {
-        if (_has_pending_replant(s))
-        {
-            _arm_replant_tf(s, s->trap_frame);
-        }
-        else
-        {
-            dbg_set_tf(s->trap_frame);
-        }
-    }
-
-    s->trap_frame = (0);
-    _wake_target(s, false);
+    _dbg_resume(s, DBG_STEP_OVER, "STEP_OVER", false);
 }
 
 void dbg_step_out(debug_session_t *s)
 {
-    if (!s)
-    {
-        return;
-    }
-    dbg_printf("DBG:STEP_OUT from line=%u depth=%u\n", s->stopped_line, s->frame_depth);
-    _step_resume_clear(s);
-    s->step_mode = DBG_STEP_OUT;
-    s->step_saved_depth = s->frame_depth;
-    s->step_saved_line = s->stopped_line;
-    s->stop_reason = DBG_STOP_NONE;
-
-    if (s->trap_frame)
-    {
-        bool planted = false;
-        if (s->frame_depth > 0 && _addr_is_ram(s->stopped_rbp, 16))
-        {
-            u64 caller_rbp = *(volatile u64 *)s->stopped_rbp;
-            u64 ret_addr = *(volatile u64 *)(s->stopped_rbp + 8);
-            planted = _step_resume_plant(s, ret_addr, caller_rbp);
-        }
-
-        if (planted)
-        {
-            if (_has_pending_replant(s))
-            {
-                _arm_replant_tf(s, s->trap_frame);
-            }
-            else
-            {
-                dbg_clear_tf(s->trap_frame);
-            }
-        }
-        else if (s->frame_depth == 0)
-        {
-            s->step_mode = DBG_STEP_NONE;
-            if (_has_pending_replant(s))
-            {
-                _arm_replant_tf(s, s->trap_frame);
-            }
-            else
-            {
-                dbg_clear_tf(s->trap_frame);
-            }
-        }
-        else
-        {
-            if (_has_pending_replant(s))
-            {
-                _arm_replant_tf(s, s->trap_frame);
-            }
-            else
-            {
-                dbg_set_tf(s->trap_frame);
-            }
-        }
-    }
-
-    s->trap_frame = (0);
-    _wake_target(s, false);
+    _dbg_resume(s, DBG_STEP_OUT, "STEP_OUT", false);
 }
 
 /* ==================================================================== */
@@ -1033,24 +860,22 @@ task_t *dbg_get_control_task(void)
 
 u32 dbg_find_line_for_addr(debug_session_t *s, u64 addr)
 {
-    if (!s || !s->stmt_map || addr == 0)
+    if (!s || !s->stmt_map || s->stmt_map->count == 0 || addr == 0)
     {
         return 0;
     }
-    stmt_entry_t *best = (0);
-    for (u32 i = 0; i < s->stmt_map->count; i++)
+    stmt_map_t *sm = s->stmt_map;
+    u32 idx = (addr == ~0ULL) ? sm->count : _stmt_lower_bound(sm, addr + 1);
+    while (idx > 0)
     {
-        stmt_entry_t *e = &s->stmt_map->entries[i];
-        if (e->retired != 0 || e->code_addr == 0 || e->code_addr > addr)
+        idx--;
+        stmt_entry_t *e = &sm->entries[idx];
+        if (e->retired == 0 && e->code_addr != 0)
         {
-            continue;
-        }
-        if (!best || e->code_addr >= best->code_addr)
-        {
-            best = e;
+            return e->source_line;
         }
     }
-    return best ? best->source_line : 0;
+    return 0;
 }
 
 /* ==================================================================== */
@@ -1064,7 +889,7 @@ void _dbg_enter(void)
     {
         return;
     }
-    s->frame_depth++;
+    s->run.frame_depth++;
 }
 
 void _dbg_leave(void)
@@ -1074,9 +899,9 @@ void _dbg_leave(void)
     {
         return;
     }
-    if (s->frame_depth > 0)
+    if (s->run.frame_depth > 0)
     {
-        s->frame_depth--;
+        s->run.frame_depth--;
     }
 }
 
@@ -1124,9 +949,9 @@ debug_info_t *dbg_get_func_debug_info(debug_session_t *s)
         }
     }
 
-    if (!found_seq && s->probe_map && s->stopped_probe < s->probe_map->count)
+    if (!found_seq && s->probe_map && s->run.stopped_probe < s->probe_map->count)
     {
-        seq = s->probe_map->probes[s->stopped_probe].func_seq;
+        seq = s->probe_map->probes[s->run.stopped_probe].func_seq;
         found_seq = true;
     }
 
@@ -1134,7 +959,7 @@ debug_info_t *dbg_get_func_debug_info(debug_session_t *s)
     {
         dbg_printf("DBG:FUNC_DBG NO_SEQ addr=0x%llx probe=%llu\n",
                    (unsigned long long)s->stopped_addr,
-                   (unsigned long long)s->stopped_probe);
+                   (unsigned long long)s->run.stopped_probe);
         return (0);
     }
 
@@ -1155,34 +980,13 @@ debug_info_t *dbg_get_func_debug_info(debug_session_t *s)
         return (0);
     }
 
-    for (hash_table_t *ht = target->ht; ht; ht = ht->parent)
+    hash_fun_t *hf = hash_find_fun_by_addr(target->ht, s->stopped_addr);
+    if (hf && hf->seq == seq)
     {
-        if (!ht->buckets)
-        {
-            continue;
-        }
-        for (u64 i = 0; i <= ht->mask; i++)
-        {
-            hash_entry_t *e = ht->buckets[i];
-            while (e)
-            {
-                if ((e->type & HTT_FUN) && e->seq == seq)
-                {
-                    hash_fun_t *hf = (hash_fun_t *)e;
-                    u64 fn_start = (u64)hf->exe_addr;
-                    if (fn_start && hf->code_size > 0 &&
-                        s->stopped_addr >= fn_start &&
-                        s->stopped_addr < fn_start + hf->code_size)
-                    {
-                        dbg_printf("DBG:FUNC_DBG seq=%u dbg=%p vars=%u\n",
-                                   seq, hf->dbg,
-                                   hf->dbg ? hf->dbg->var_count : 0);
-                        return hf->dbg;
-                    }
-                }
-                e = e->next;
-            }
-        }
+        dbg_printf("DBG:FUNC_DBG seq=%u dbg=%p vars=%u\n",
+                   seq, hf->dbg,
+                   hf->dbg ? hf->dbg->var_count : 0);
+        return hf->dbg;
     }
 
     dbg_printf("DBG:FUNC_DBG seq=%u NOT_FOUND\n", seq);
@@ -1261,13 +1065,13 @@ static bool _stop_condition_met(debug_session_t *s, stmt_entry_t *se)
     switch (s->step_mode)
     {
         case DBG_STEP_INTO:
-            return (se->source_line != s->step_saved_line
-                    || s->frame_depth != s->step_saved_depth);
+            return (se->source_line != s->run.step_saved_line
+                    || s->run.frame_depth != s->run.step_saved_depth);
         case DBG_STEP_OVER:
-            return (s->frame_depth <= s->step_saved_depth
-                    && se->source_line != s->step_saved_line);
+            return (s->run.frame_depth <= s->run.step_saved_depth
+                    && se->source_line != s->run.step_saved_line);
         case DBG_STEP_OUT:
-            return (s->frame_depth < s->step_saved_depth);
+            return (s->run.frame_depth < s->run.step_saved_depth);
         default:
             return false;
     }
@@ -1279,41 +1083,23 @@ static bool _addr_in_uninstrumented_jit_fn(debug_session_t *s, task_t *target, u
     {
         return false;
     }
-    for (hash_table_t *ht = target->ht; ht; ht = ht->parent)
+    hash_fun_t *hf = hash_find_fun_by_addr(target->ht, addr);
+    if (!hf)
     {
-        if (!ht->buckets)
-        {
-            continue;
-        }
-        for (u64 i = 0; i <= ht->mask; i++)
-        {
-            hash_entry_t *e = ht->buckets[i];
-            while (e)
-            {
-                if (e->type & HTT_FUN)
-                {
-                    hash_fun_t *hf = (hash_fun_t *)e;
-                    u64 lo = (u64)(uintptr_t)hf->exe_addr;
-                    u64 hi = lo + (u64)hf->code_size;
-                    if (lo != 0 && hf->code_size > 0 && addr >= lo && addr < hi)
-                    {
-                        stmt_entry_t *se = _stmt_find_nearest_after(s->stmt_map, lo);
-                        return (!se || se->code_addr >= hi);
-                    }
-                }
-                e = e->next;
-            }
-        }
+        return false;
     }
-    return false;
+    u64 lo = (u64)(uintptr_t)hf->exe_addr;
+    u64 hi = lo + (u64)hf->code_size;
+    stmt_entry_t *se = _stmt_find_nearest_after(s->stmt_map, lo);
+    return (!se || se->code_addr >= hi);
 }
 
 static bool _try_fast_return_from_frame(debug_session_t *s, registers_t *r)
 {
     bool want_fast_ret =
-        (s->step_mode == DBG_STEP_OVER && s->frame_depth > s->step_saved_depth)
-        || (s->step_mode == DBG_STEP_OUT && s->frame_depth >= s->step_saved_depth)
-        || (s->step_mode == DBG_STEP_INTO && s->frame_depth > s->step_saved_depth
+        (s->step_mode == DBG_STEP_OVER && s->run.frame_depth > s->run.step_saved_depth)
+        || (s->step_mode == DBG_STEP_OUT && s->run.frame_depth >= s->run.step_saved_depth)
+        || (s->step_mode == DBG_STEP_INTO && s->run.frame_depth > s->run.step_saved_depth
             && _addr_in_uninstrumented_jit_fn(s, task_current(), r->rip));
     if (want_fast_ret)
     {
@@ -1389,11 +1175,7 @@ void dbg_bp_handler(registers_t *r)
             {
                 dbg_bp_unplant(bp);
                 r->rip = addr;
-                s->passthrough_bp = bp;
-                s->passthrough_task_id = (u32)cur->id;
-                s->passthrough_stepped_rip = addr;
-                s->passthrough_saved_if = (r->rflags & 0x200ULL) != 0;
-                r->rflags = (r->rflags & ~0x200ULL) | 0x100ULL;
+                _stepoff_arm(&s->run.passthrough, (u32)cur->id, bp, r);
                 return;
             }
         }
@@ -1440,19 +1222,19 @@ void dbg_bp_handler(registers_t *r)
     }
 
     /* 2. Fast step-resume temporary breakpoint */
-    if (s->step_resume_planted && addr == s->step_resume_addr)
+    if (s->run.step_resume_planted && addr == s->run.step_resume_addr)
     {
-        if (s->step_caller_rbp != 0 && r->rbp != s->step_caller_rbp)
+        if (s->run.step_caller_rbp != 0 && r->rbp != s->run.step_caller_rbp)
         {
             /* Recursive invocation returned to caller site: step 1 insn IF=0, TF=1 and replant */
             if (_addr_is_ram(addr, 1))
             {
-                *(volatile u8 *)addr = s->step_resume_byte;
+                *(volatile u8 *)addr = s->run.step_resume_byte;
             }
             r->rip = addr;
-            s->step_resume_planted = false;
-            s->step_resume_replant = true;
-            _arm_replant_tf(s, r);
+            s->run.step_resume_planted = false;
+            s->run.step_resume_replant = true;
+            _stepoff_arm(&s->run.replant, s->target_task_id, (0), r);
             return;
         }
 
@@ -1463,7 +1245,7 @@ void dbg_bp_handler(registers_t *r)
         {
             dbg_printf("DBG:#BP STEP_RESUME addr=0x%llx line=%u depth=%u gen=%u\n",
                        (unsigned long long)addr, se->source_line,
-                       s->frame_depth, s->stop_generation + 1);
+                       s->run.frame_depth, s->stop_generation + 1);
             _enter_debug_stop(s, r, DBG_STOP_STEP, addr, se->source_line);
             return;
         }
@@ -1532,19 +1314,10 @@ void dbg_db_handler(registers_t *r)
     dbg_clear_tf(r);
 
     /* (2) non-target passthrough step-off completion */
-    if (s && s->passthrough_bp && task_current()
-        && (u32)task_current()->id == s->passthrough_task_id)
+    task_t *cur = task_current();
+    if (s && s->run.passthrough.bp && cur
+        && _stepoff_finish(s, &s->run.passthrough, (u32)cur->id, r))
     {
-        _fixup_stepped_pushf(s->passthrough_stepped_rip, r, s->passthrough_saved_if);
-        _restore_stepped_if(s->passthrough_stepped_rip, r, s->passthrough_saved_if);
-        if (_target_alive(s) && s->passthrough_bp->enabled)
-        {
-            dbg_bp_plant(s->passthrough_bp);
-        }
-        s->passthrough_bp = (0);
-        s->passthrough_task_id = 0;
-        s->passthrough_stepped_rip = 0;
-        s->passthrough_saved_if = false;
         return;
     }
 
@@ -1554,14 +1327,7 @@ void dbg_db_handler(registers_t *r)
     }
 
     /* (3) target replant step-off IF/pushf restoration */
-    if (s->replant_task_id != 0 && s->replant_task_id == s->target_task_id)
-    {
-        _fixup_stepped_pushf(s->replant_stepped_rip, r, s->replant_saved_if);
-        _restore_stepped_if(s->replant_stepped_rip, r, s->replant_saved_if);
-        s->replant_task_id = 0;
-        s->replant_stepped_rip = 0;
-        s->replant_saved_if = false;
-    }
+    _stepoff_finish(s, &s->run.replant, s->target_task_id, r);
 
     /* (4) replant user BPs and recursive step_resume_replant */
     for (u32 i = 0; i < s->bp_count; i++)
@@ -1576,19 +1342,19 @@ void dbg_db_handler(registers_t *r)
         }
     }
 
-    if (s->step_resume_replant)
+    if (s->run.step_resume_replant)
     {
-        if (s->step_resume_addr && _addr_is_ram(s->step_resume_addr, 1))
+        if (s->run.step_resume_addr && _addr_is_ram(s->run.step_resume_addr, 1))
         {
-            dbg_breakpoint_t *existing = dbg_bp_find_by_addr(s, s->step_resume_addr);
-            if (!existing && *(volatile u8 *)s->step_resume_addr != 0xCC)
+            dbg_breakpoint_t *existing = dbg_bp_find_by_addr(s, s->run.step_resume_addr);
+            if (!existing && *(volatile u8 *)s->run.step_resume_addr != 0xCC)
             {
-                s->step_resume_byte = *(volatile u8 *)s->step_resume_addr;
-                *(volatile u8 *)s->step_resume_addr = 0xCC;
-                s->step_resume_planted = true;
+                s->run.step_resume_byte = *(volatile u8 *)s->run.step_resume_addr;
+                *(volatile u8 *)s->run.step_resume_addr = 0xCC;
+                s->run.step_resume_planted = true;
             }
         }
-        s->step_resume_replant = false;
+        s->run.step_resume_replant = false;
     }
 
     /* (5) if not stepping, we're done (was a replant #DB) */
@@ -1599,7 +1365,7 @@ void dbg_db_handler(registers_t *r)
     }
 
     /* (6) fast step-resume trap already armed: run at native speed with TF=0 */
-    if (s->step_resume_planted || s->step_resume_addr != 0)
+    if (s->run.step_resume_planted || s->run.step_resume_addr != 0)
     {
         return;
     }
@@ -1611,7 +1377,7 @@ void dbg_db_handler(registers_t *r)
         task_t *target = task_current();
         bool in_jit = _addr_in_target_jit(s, target, r->rip);
 
-        if (s->frame_depth == 0)
+        if (s->run.frame_depth == 0)
         {
             if (!in_jit)
             {
@@ -1663,6 +1429,6 @@ void dbg_db_handler(registers_t *r)
     /* (9) stop: record state and sleep */
     dbg_printf("DBG:#DB STEP addr=0x%llx line=%u depth=%u gen=%u\n",
                (unsigned long long)r->rip, se->source_line,
-               s->frame_depth, s->stop_generation + 1);
+               s->run.frame_depth, s->stop_generation + 1);
     _enter_debug_stop(s, r, DBG_STOP_STEP, r->rip, se->source_line);
 }

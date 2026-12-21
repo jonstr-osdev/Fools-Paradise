@@ -15,23 +15,6 @@
 #include "video/console.h"
 #include "video/color.h"
 
-/* ---- local strdup (freestanding -- no libc) ---- */
-
-static char *_str_dup(const char *s)
-{
-    if (!s)
-    {
-        return (0);
-    }
-    size_t len = strlen(s) + 1;
-    char *d = (char *)malloc(len);
-    if (d)
-    {
-        memcpy(d, s, len);
-    }
-    return d;
-}
-
 /* ==== FNV-1a 64-bit hash ==== */
 
 static u64 hash_str(const char *s)
@@ -228,35 +211,44 @@ void hash_unlink_entry(hash_entry_t *target, hash_table_t *ht)
     }
 }
 
-/* ==== Reverse lookup (address -> name) ==== */
+/* ==== Reverse lookup (address -> function / name) ==== */
 
-const char *hash_reverse_lookup(void *addr, hash_table_t *ht)
+hash_fun_t *hash_find_fun_by_addr(hash_table_t *ht, u64 addr)
 {
-    u64 a = (u64)addr;
-    hash_table_t *cur = ht;
-    while (cur)
+    if (addr == 0)
     {
+        return (0);
+    }
+    for (hash_table_t *cur = ht; cur; cur = cur->parent)
+    {
+        if (!cur->buckets)
+        {
+            continue;
+        }
         u64 bucket_count = cur->mask + 1;
         for (u64 i = 0; i < bucket_count; i++)
         {
-            hash_entry_t *e = cur->buckets[i];
-            while (e)
+            for (hash_entry_t *e = cur->buckets[i]; e; e = e->next)
             {
                 if ((e->type & HTT_FUN) && !(((hash_fun_t *)e)->flags & Cf_EXTERN))
                 {
                     hash_fun_t *hf = (hash_fun_t *)e;
-                    u64 start = (u64)hf->exe_addr;
-                    if (start && a >= start && a < start + hf->code_size)
+                    u64 start = (u64)(uintptr_t)hf->exe_addr;
+                    if (start && hf->code_size > 0 && addr >= start && addr < start + hf->code_size)
                     {
-                        return hf->str;
+                        return hf;
                     }
                 }
-                e = e->next;
             }
         }
-        cur = cur->parent;
     }
     return (0);
+}
+
+const char *hash_reverse_lookup(void *addr, hash_table_t *ht)
+{
+    hash_fun_t *hf = hash_find_fun_by_addr(ht, (u64)(uintptr_t)addr);
+    return hf ? hf->str : (0);
 }
 
 /* ==== Forget (seq >= threshold) ==== */
@@ -557,7 +549,7 @@ u32 hash_import_exports(hash_table_t *ht)
                 continue;
             }
             memset(hf, 0, sizeof(hash_fun_t));
-            hf->str = _str_dup(e->name);
+            hf->str = kstrdup(e->name);
             hf->type = HTT_FUN;
             hf->flags = Ff_C_IMPORT;
             hf->exe_addr = (void *)(uintptr_t)e->addr;
@@ -580,7 +572,7 @@ u32 hash_import_exports(hash_table_t *ht)
                 continue;
             }
             memset(hv, 0, sizeof(hash_glbl_var_t));
-            hv->str = _str_dup(e->name);
+            hv->str = kstrdup(e->name);
             hv->type = HTT_GLBL_VAR;
             hv->data_addr = (void *)(uintptr_t)e->addr;
             hash_add(hv, ht);
@@ -730,6 +722,7 @@ void hash_dump_matching(hash_table_t *ht, const char *query)
                 if (_hash_is_active_sym(ht, e) &&
                     (!has_q || strncmp(e->str, query, qlen) == 0))
                 {
+                    _hash_print_entry(e);
                     total++;
                 }
             }
@@ -741,30 +734,13 @@ void hash_dump_matching(hash_table_t *ht, const char *query)
         cprintf(THEME_ERROR, "No symbols matching: %s\n", query);
         return;
     }
-    if (!has_q)
-    {
-        printf("  (%d symbols total)\n", total);
-    }
-
-    for (hash_table_t *cur = ht; cur; cur = cur->parent)
-    {
-        u64 bucket_count = cur->mask + 1;
-        for (u64 i = 0; i < bucket_count; i++)
-        {
-            for (hash_entry_t *e = cur->buckets[i]; e; e = e->next)
-            {
-                if (_hash_is_active_sym(ht, e) &&
-                    (!has_q || strncmp(e->str, query, qlen) == 0))
-                {
-                    _hash_print_entry(e);
-                }
-            }
-        }
-    }
-
     if (has_q)
     {
         printf("  (%d matches)\n", total);
+    }
+    else
+    {
+        printf("  (%d symbols total)\n", total);
     }
 }
 

@@ -12,36 +12,21 @@
 #include "stdlib/stdio.h"
 #include "stdlib/string.h"
 
-/* ---- register name tables ---- */
+/* ---- register name tables (reg64/reg32/cc/alu shared via lang.h) ---- */
 
-static const char *reg64_names[16] = {
-    "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
-    "r8",  "r9",  "r10", "r11", "r12", "r13", "r14", "r15"
-};
-
-static const char *reg32_names[16] = {
-    "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi",
-    "r8d", "r9d", "r10d","r11d","r12d","r13d","r14d","r15d"
-};
-
-static const char *reg16_names[16] = {
+static const char *const reg16_names[16] = {
     "ax",  "cx",  "dx",  "bx",  "sp",  "bp",  "si",  "di",
     "r8w", "r9w", "r10w","r11w","r12w","r13w","r14w","r15w"
 };
 
-static const char *reg8_names[16] = {
+static const char *const reg8_names[16] = {
     "al",  "cl",  "dl",  "bl",  "spl", "bpl", "sil", "dil",
     "r8b", "r9b", "r10b","r11b","r12b","r13b","r14b","r15b"
 };
 
-static const char *xmm_names[16] = {
+static const char *const xmm_names[16] = {
     "xmm0", "xmm1", "xmm2",  "xmm3",  "xmm4",  "xmm5",  "xmm6",  "xmm7",
     "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15"
-};
-
-static const char *cc_names[16] = {
-    "o",  "no", "b",  "ae", "e",  "ne", "be", "a",
-    "s",  "ns", "p",  "np", "l",  "ge", "le", "g"
 };
 
 /* ---- helpers ---- */
@@ -67,23 +52,6 @@ static inline u64 read_u64(const u8 *p)
     return lo | (hi << 32);
 }
 
-/* Check if an address falls within the task's code_heap pages (MOSL code, not C) */
-static bool addr_in_code_heap(code_heap_t *ch, void *addr)
-{
-    u64 a = (u64)addr;
-    page_node_t *pg = ch->pages;
-    while (pg)
-    {
-        u64 base = (u64)pg->base;
-        if (a >= base && a < base + pg->size)
-        {
-            return true;
-        }
-        pg = pg->next;
-    }
-    return false;
-}
-
 /* Print hex bytes for the current instruction */
 static void print_hex_bytes(const u8 *start, u32 len, u64 base_addr, u32 offset)
 {
@@ -98,12 +66,6 @@ static void print_hex_bytes(const u8 *start, u32 len, u64 base_addr, u32 offset)
         printf("   ");
     }
 }
-
-/* ---- ALU opcode name tables ---- */
-
-static const char *alu_names_01[8] = {
-    "add", "or", "adc", "sbb", "and", "sub", "xor", "cmp"
-};
 
 /* Map primary opcode to ALU operation index for REX.W xx ModRM(11,...) forms */
 static int alu_op_from_primary(u8 op)
@@ -138,6 +100,127 @@ static const char *var_ann(debug_info_t *dbg, i32 disp)
         }
     }
     return "";
+}
+
+/* ---- ModRM/SIB/disp effective address formatting ---- */
+
+static bool format_modrm_ea(const u8 *code, u32 size, u32 *pos,
+                            u8 modrm, bool rex_x, bool rex_b,
+                            debug_info_t *dbg, char *buf, size_t buf_sz,
+                            const char **ann_out)
+{
+    u8 mod = modrm_mod(modrm);
+    u8 rm_low = modrm_rm(modrm);
+    u8 rm = rm_low | (rex_b ? 8 : 0);
+    *ann_out = "";
+
+    if (mod == 3)
+    {
+        return false;
+    }
+
+    bool has_sib = (rm_low == 4);
+    u8 sib_base = rm;
+    u8 sib_idx = 4;
+    u8 sib_scale = 1;
+
+    if (has_sib)
+    {
+        if (*pos >= size)
+        {
+            return false;
+        }
+        u8 sib = code[(*pos)++];
+        sib_scale = (u8)(1u << ((sib >> 6) & 3));
+        sib_idx = ((sib >> 3) & 7) | (rex_x ? 8 : 0);
+        sib_base = (sib & 7) | (rex_b ? 8 : 0);
+    }
+
+    bool has_disp = false;
+    i32 disp = 0;
+
+    if (mod == 1)
+    {
+        if (*pos >= size)
+        {
+            return false;
+        }
+        disp = (i8)code[(*pos)++];
+        has_disp = true;
+    }
+    else if (mod == 2)
+    {
+        if (*pos + 4 > size)
+        {
+            return false;
+        }
+        disp = read_i32(code + *pos);
+        *pos += 4;
+        has_disp = true;
+    }
+    else if (mod == 0 && (sib_base & 7) == 5)
+    {
+        if (*pos + 4 > size)
+        {
+            return false;
+        }
+        disp = read_i32(code + *pos);
+        *pos += 4;
+        if (!has_sib)
+        {
+            snprintf(buf, buf_sz, "[rip%+d]", disp);
+        }
+        else if (sib_idx == 4)
+        {
+            snprintf(buf, buf_sz, "[0x%x]", (u32)disp);
+        }
+        else
+        {
+            snprintf(buf, buf_sz, "[%s*%u%+d]", g_x86_reg64_names[sib_idx], sib_scale, disp);
+        }
+        return true;
+    }
+
+    if (has_sib)
+    {
+        if (sib_idx == 4)
+        {
+            if (has_disp)
+            {
+                snprintf(buf, buf_sz, "[%s%+d]", g_x86_reg64_names[sib_base], disp);
+            }
+            else
+            {
+                snprintf(buf, buf_sz, "[%s]", g_x86_reg64_names[sib_base]);
+            }
+        }
+        else
+        {
+            if (has_disp)
+            {
+                snprintf(buf, buf_sz, "[%s+%s*%u%+d]", g_x86_reg64_names[sib_base],
+                         g_x86_reg64_names[sib_idx], sib_scale, disp);
+            }
+            else
+            {
+                snprintf(buf, buf_sz, "[%s+%s*%u]", g_x86_reg64_names[sib_base],
+                         g_x86_reg64_names[sib_idx], sib_scale);
+            }
+        }
+    }
+    else if (has_disp)
+    {
+        snprintf(buf, buf_sz, "[%s%+d]", g_x86_reg64_names[rm], disp);
+        if (rm == 5)
+        {
+            *ann_out = var_ann(dbg, disp);
+        }
+    }
+    else
+    {
+        snprintf(buf, buf_sz, "[%s]", g_x86_reg64_names[rm]);
+    }
+    return true;
 }
 
 /* ---- label offset lookup ---- */
@@ -184,7 +267,7 @@ void disasm(const char *name)
         return;
     }
 
-    if (!addr_in_code_heap(&t->code_heap, hf->exe_addr))
+    if (!code_heap_contains(&t->code_heap, (uint64_t)(uintptr_t)hf->exe_addr))
     {
         printf("disasm: '%s' at %p is not MOSL code (not in code_heap)\n",
                name, hf->exe_addr);
@@ -273,85 +356,54 @@ void disasm(const char *name)
         bool rex_r = (rex & 0x04) != 0;
         bool rex_x = (rex & 0x02) != 0;
         bool rex_b = (rex & 0x01) != 0;
-        (void)rex_x;
 
         u8 op = code[pos++];
 
-        /* ---- PUSHFQ / POPFQ / RET ---- */
-        if (op == 0x9C && !has_66 && !has_f2 && !has_f3)
+        /* ---- Single-byte / zero-operand table (PUSHFQ/POPFQ/RET/INT3/NOP/CLD/REP MOVSB/CQO) ---- */
         {
-            print_hex_bytes(code + start, pos - start, base, start);
-            printf("pushfq\n");
-            last_movabs_reg = 0xFF;
-            continue;
-        }
-        if (op == 0x9D && !has_66 && !has_f2 && !has_f3)
-        {
-            print_hex_bytes(code + start, pos - start, base, start);
-            printf("popfq\n");
-            last_movabs_reg = 0xFF;
-            continue;
-        }
-        if (op == 0xC3)
-        {
-            print_hex_bytes(code + start, pos - start, base, start);
-            printf("ret\n");
-            last_movabs_reg = 0xFF;
-            continue;
-        }
-
-        /* ---- INT3 (CC) ---- */
-        if (op == 0xCC)
-        {
-            print_hex_bytes(code + start, pos - start, base, start);
-            printf("int3\n");
-            last_movabs_reg = 0xFF;
-            continue;
-        }
-
-        /* ---- NOP (90) ---- */
-        if (op == 0x90 && !rex_b)
-        {
-            print_hex_bytes(code + start, pos - start, base, start);
-            printf("nop\n");
-            last_movabs_reg = 0xFF;
-            continue;
+            static const struct { u8 op; u8 req; const char *mnem; } zero_ops[] = {
+                { 0x9C, 1, "pushfq"    },
+                { 0x9D, 1, "popfq"     },
+                { 0xC3, 0, "ret"       },
+                { 0xCC, 0, "int3"      },
+                { 0x90, 2, "nop"       },
+                { 0xFC, 0, "cld"       },
+                { 0xA4, 4, "rep movsb" },
+                { 0x99, 8, "cqo"       },
+            };
+            bool matched_zero = false;
+            for (u32 zi = 0; zi < sizeof(zero_ops) / sizeof(zero_ops[0]); zi++)
+            {
+                if (op != zero_ops[zi].op)
+                {
+                    continue;
+                }
+                u8 req = zero_ops[zi].req;
+                if ((req == 1 && (has_66 || has_f2 || has_f3))
+                    || (req == 2 && rex_b)
+                    || (req == 4 && !has_f3)
+                    || (req == 8 && !rex_w))
+                {
+                    continue;
+                }
+                print_hex_bytes(code + start, pos - start, base, start);
+                printf("%s\n", zero_ops[zi].mnem);
+                last_movabs_reg = 0xFF;
+                matched_zero = true;
+                break;
+            }
+            if (matched_zero)
+            {
+                continue;
+            }
         }
 
-        /* ---- CLD (FC) ---- */
-        if (op == 0xFC)
+        /* ---- PUSH / POP reg64 (50-5F) ---- */
+        if (op >= 0x50 && op <= 0x5F)
         {
+            u8 reg = (op & 7) | (rex_b ? 8 : 0);
             print_hex_bytes(code + start, pos - start, base, start);
-            printf("cld\n");
-            last_movabs_reg = 0xFF;
-            continue;
-        }
-
-        /* ---- REP MOVSB: F3 A4 ---- */
-        if (op == 0xA4 && has_f3)
-        {
-            print_hex_bytes(code + start, pos - start, base, start);
-            printf("rep movsb\n");
-            last_movabs_reg = 0xFF;
-            continue;
-        }
-
-        /* ---- PUSH reg64 (50+rd) ---- */
-        if (op >= 0x50 && op <= 0x57)
-        {
-            u8 reg = (op - 0x50) | (rex_b ? 8 : 0);
-            print_hex_bytes(code + start, pos - start, base, start);
-            printf("push %s\n", reg64_names[reg]);
-            last_movabs_reg = 0xFF;
-            continue;
-        }
-
-        /* ---- POP reg64 (58+rd) ---- */
-        if (op >= 0x58 && op <= 0x5F)
-        {
-            u8 reg = (op - 0x58) | (rex_b ? 8 : 0);
-            print_hex_bytes(code + start, pos - start, base, start);
-            printf("pop %s\n", reg64_names[reg]);
+            printf("%s %s\n", (op < 0x58) ? "push" : "pop", g_x86_reg64_names[reg]);
             last_movabs_reg = 0xFF;
             continue;
         }
@@ -367,21 +419,12 @@ void disasm(const char *name)
             i32 tli = find_label_idx(lbl_offs, lbl_cnt, target);
             if (tli >= 0)
             {
-                printf("j%s .L%d\n", cc_names[cc_idx], tli);
+                printf("j%s .L%d\n", g_x86_cc_names[cc_idx], tli);
             }
             else
             {
-                printf("j%s 0x%08x\n", cc_names[cc_idx], target);
+                printf("j%s 0x%08x\n", g_x86_cc_names[cc_idx], target);
             }
-            last_movabs_reg = 0xFF;
-            continue;
-        }
-
-        /* ---- CQO: REX.W 99 ---- */
-        if (op == 0x99 && rex_w)
-        {
-            print_hex_bytes(code + start, pos - start, base, start);
-            printf("cqo\n");
             last_movabs_reg = 0xFF;
             continue;
         }
@@ -409,11 +452,11 @@ void disasm(const char *name)
             const char *sym = hash_reverse_lookup((void *)imm, t->ht);
             if (sym)
             {
-                printf("movabs %s, 0x%llx  ; %s\n", reg64_names[reg], (unsigned long long)imm, sym);
+                printf("movabs %s, 0x%llx  ; %s\n", g_x86_reg64_names[reg], (unsigned long long)imm, sym);
             }
             else
             {
-                printf("movabs %s, 0x%llx\n", reg64_names[reg], (unsigned long long)imm);
+                printf("movabs %s, 0x%llx\n", g_x86_reg64_names[reg], (unsigned long long)imm);
             }
             last_movabs_val = imm;
             last_movabs_reg = reg;
@@ -428,7 +471,7 @@ void disasm(const char *name)
             u32 imm = read_u32(code + pos);
             pos += 4;
             print_hex_bytes(code + start, pos - start, base, start);
-            printf("mov %s, 0x%x\n", reg32_names[reg], imm);
+            printf("mov %s, 0x%x\n", g_x86_reg32_names[reg], imm);
             last_movabs_reg = 0xFF;
             continue;
         }
@@ -449,7 +492,7 @@ void disasm(const char *name)
                     u8 dst = modrm_reg(modrm) | (rex_r ? 8 : 0);
                     u8 src = modrm_rm(modrm) | (rex_b ? 8 : 0);
                     print_hex_bytes(code + start, pos - start, base, start);
-                    printf("imul %s, %s\n", reg64_names[dst], reg64_names[src]);
+                    printf("imul %s, %s\n", g_x86_reg64_names[dst], g_x86_reg64_names[src]);
                     continue;
                 }
                 goto unknown;
@@ -463,7 +506,7 @@ void disasm(const char *name)
                 u8 cc_idx = op2 & 0x0F;
                 u8 reg = modrm_rm(modrm) | (rex_b ? 8 : 0);
                 print_hex_bytes(code + start, pos - start, base, start);
-                printf("set%s %s\n", cc_names[cc_idx], reg8_names[reg]);
+                printf("set%s %s\n", g_x86_cc_names[cc_idx], reg8_names[reg]);
                 continue;
             }
 
@@ -479,17 +522,17 @@ void disasm(const char *name)
                 i32 tli = find_label_idx(lbl_offs, lbl_cnt, target);
                 if (tli >= 0)
                 {
-                    printf("j%s .L%d\n", cc_names[cc_idx], tli);
+                    printf("j%s .L%d\n", g_x86_cc_names[cc_idx], tli);
                 }
                 else
                 {
-                    printf("j%s 0x%08x\n", cc_names[cc_idx], target);
+                    printf("j%s 0x%08x\n", g_x86_cc_names[cc_idx], target);
                 }
                 last_movabs_reg = 0xFF;
                 continue;
             }
 
-            /* ---- MOVZX / MOVSX / MOVSXD (0F B6/B7/BE/BF) ---- */
+            /* ---- MOVZX / MOVSX (0F B6/B7/BE/BF) ---- */
             if (op2 == 0xB6 || op2 == 0xB7 || op2 == 0xBE || op2 == 0xBF)
             {
                 if (pos >= size) { goto unknown; }
@@ -498,182 +541,107 @@ void disasm(const char *name)
                 u8 dst = modrm_reg(modrm) | (rex_r ? 8 : 0);
                 u8 rm = modrm_rm(modrm) | (rex_b ? 8 : 0);
 
-                const char *mnemonic;
-                const char *src_size;
-                if (op2 == 0xB6) { mnemonic = "movzx"; src_size = "byte"; }
-                else if (op2 == 0xB7) { mnemonic = "movzx"; src_size = "word"; }
-                else if (op2 == 0xBE) { mnemonic = "movsx"; src_size = "byte"; }
-                else { mnemonic = "movsx"; src_size = "word"; }
-
-                const char *dst_name = rex_w ? reg64_names[dst] : reg32_names[dst];
+                bool is_byte_src = (op2 == 0xB6 || op2 == 0xBE);
+                const char *mnemonic = (op2 == 0xB6 || op2 == 0xB7) ? "movzx" : "movsx";
+                const char *src_size = is_byte_src ? "byte" : "word";
+                const char *dst_name = rex_w ? g_x86_reg64_names[dst] : g_x86_reg32_names[dst];
 
                 if (mod == 3)
                 {
-                    /* reg, reg form (canonicalize) */
-                    const char *src_name;
-                    if (op2 == 0xB6 || op2 == 0xBE)
-                    {
-                        src_name = reg8_names[rm];
-                    }
-                    else
-                    {
-                        src_name = reg16_names[rm];
-                    }
+                    const char *src_name = is_byte_src ? reg8_names[rm] : reg16_names[rm];
                     print_hex_bytes(code + start, pos - start, base, start);
                     printf("%s %s, %s\n", mnemonic, dst_name, src_name);
                     continue;
                 }
-                else if (mod == 2 && rm == 5)
+                char ea_buf[64];
+                const char *ann = "";
+                if (!format_modrm_ea(code, size, &pos, modrm, rex_x, rex_b,
+                                     hf->dbg, ea_buf, sizeof(ea_buf), &ann))
                 {
-                    /* [rbp+disp32] */
-                    if (pos + 4 > size) { goto unknown; }
-                    i32 disp = read_i32(code + pos);
-                    pos += 4;
-                    print_hex_bytes(code + start, pos - start, base, start);
-                    printf("%s %s, %s [rbp%+d]%s\n", mnemonic, dst_name, src_size, disp, var_ann(hf->dbg, disp));
-                    continue;
+                    goto unknown;
                 }
-                else if (mod == 0)
-                {
-                    /* [reg] */
-                    print_hex_bytes(code + start, pos - start, base, start);
-                    printf("%s %s, %s [%s]\n", mnemonic, dst_name, src_size, reg64_names[rm]);
-                    continue;
-                }
-                goto unknown;
-            }
-
-            /* ---- SSE2: 66 0F 2E (UCOMISD) ---- */
-            if (op2 == 0x2E && has_66 && !has_f2)
-            {
-                if (pos >= size) { goto unknown; }
-                u8 modrm = code[pos++];
-                u8 dst = modrm_reg(modrm) | (rex_r ? 8 : 0);
-                u8 src = modrm_rm(modrm) | (rex_b ? 8 : 0);
                 print_hex_bytes(code + start, pos - start, base, start);
-                printf("ucomisd %s, %s\n", xmm_names[dst], xmm_names[src]);
+                printf("%s %s, %s %s%s\n", mnemonic, dst_name, src_size, ea_buf, ann);
                 continue;
             }
 
-            /* ---- SSE2: 66 0F 6E (MOVQ xmm, reg64) ---- */
-            if (op2 == 0x6E && has_66 && rex_w)
+            /* ---- SSE2 66/F2 0F xx register-register table ---- */
+            {
+                static const struct {
+                    u8          op2;
+                    u8          pfx;
+                    bool        need_rex_w;
+                    u8          fmt; /* 0:xmm,xmm  1:xmm,gpr  2:gpr(rm),xmm(reg)  3:gpr,xmm */
+                    const char *mnem;
+                } sse_rr_ops[] = {
+                    { 0x2E, 0x66, false, 0, "ucomisd"   },
+                    { 0x6E, 0x66, true,  1, "movq"      },
+                    { 0x7E, 0x66, true,  2, "movq"      },
+                    { 0x58, 0xF2, false, 0, "addsd"     },
+                    { 0x5C, 0xF2, false, 0, "subsd"     },
+                    { 0x59, 0xF2, false, 0, "mulsd"     },
+                    { 0x5E, 0xF2, false, 0, "divsd"     },
+                    { 0x2A, 0xF2, true,  1, "cvtsi2sd"  },
+                    { 0x2C, 0xF2, true,  3, "cvttsd2si" },
+                };
+                bool matched_sse = false;
+                for (u32 si = 0; si < sizeof(sse_rr_ops) / sizeof(sse_rr_ops[0]); si++)
+                {
+                    if (op2 != sse_rr_ops[si].op2)
+                    {
+                        continue;
+                    }
+                    bool pfx_ok = (sse_rr_ops[si].pfx == 0x66) ? (has_66 && !has_f2) : has_f2;
+                    if (!pfx_ok || (sse_rr_ops[si].need_rex_w && !rex_w))
+                    {
+                        continue;
+                    }
+                    if (pos >= size) { goto unknown; }
+                    u8 modrm = code[pos++];
+                    u8 r_reg = modrm_reg(modrm) | (rex_r ? 8 : 0);
+                    u8 r_rm  = modrm_rm(modrm)  | (rex_b ? 8 : 0);
+                    const char *op1, *op2_s;
+                    switch (sse_rr_ops[si].fmt)
+                    {
+                        case 0:  op1 = xmm_names[r_reg];         op2_s = xmm_names[r_rm];         break;
+                        case 1:  op1 = xmm_names[r_reg];         op2_s = g_x86_reg64_names[r_rm]; break;
+                        case 2:  op1 = g_x86_reg64_names[r_rm];  op2_s = xmm_names[r_reg];        break;
+                        default: op1 = g_x86_reg64_names[r_reg]; op2_s = xmm_names[r_rm];         break;
+                    }
+                    print_hex_bytes(code + start, pos - start, base, start);
+                    printf("%s %s, %s\n", sse_rr_ops[si].mnem, op1, op2_s);
+                    matched_sse = true;
+                    break;
+                }
+                if (matched_sse)
+                {
+                    continue;
+                }
+            }
+
+            /* ---- F2 0F 10/11 (MOVSD load/store) ---- */
+            if (has_f2 && (op2 == 0x10 || op2 == 0x11))
             {
                 if (pos >= size) { goto unknown; }
                 u8 modrm = code[pos++];
-                u8 dst = modrm_reg(modrm) | (rex_r ? 8 : 0);
-                u8 src = modrm_rm(modrm) | (rex_b ? 8 : 0);
+                u8 xreg = modrm_reg(modrm) | (rex_r ? 8 : 0);
+                char ea_buf[64];
+                const char *ann = "";
+                if (!format_modrm_ea(code, size, &pos, modrm, rex_x, rex_b,
+                                     hf->dbg, ea_buf, sizeof(ea_buf), &ann))
+                {
+                    goto unknown;
+                }
                 print_hex_bytes(code + start, pos - start, base, start);
-                printf("movq %s, %s\n", xmm_names[dst], reg64_names[src]);
-                continue;
-            }
-
-            /* ---- SSE2: 66 0F 7E (MOVQ reg64, xmm) ---- */
-            if (op2 == 0x7E && has_66 && rex_w)
-            {
-                if (pos >= size) { goto unknown; }
-                u8 modrm = code[pos++];
-                u8 src = modrm_reg(modrm) | (rex_r ? 8 : 0);
-                u8 dst = modrm_rm(modrm) | (rex_b ? 8 : 0);
-                print_hex_bytes(code + start, pos - start, base, start);
-                printf("movq %s, %s\n", reg64_names[dst], xmm_names[src]);
-                continue;
-            }
-
-            /* ---- F2 0F xx (SSE2 scalar double) ---- */
-            if (has_f2)
-            {
-                /* ADDSD/SUBSD/MULSD/DIVSD xmm, xmm */
-                if (op2 == 0x58 || op2 == 0x5C || op2 == 0x59 || op2 == 0x5E)
-                {
-                    if (pos >= size) { goto unknown; }
-                    u8 modrm = code[pos++];
-                    u8 dst = modrm_reg(modrm) | (rex_r ? 8 : 0);
-                    u8 src = modrm_rm(modrm) | (rex_b ? 8 : 0);
-                    const char *mn;
-                    if (op2 == 0x58) { mn = "addsd"; }
-                    else if (op2 == 0x5C) { mn = "subsd"; }
-                    else if (op2 == 0x59) { mn = "mulsd"; }
-                    else { mn = "divsd"; }
-                    print_hex_bytes(code + start, pos - start, base, start);
-                    printf("%s %s, %s\n", mn, xmm_names[dst], xmm_names[src]);
-                    continue;
-                }
-
-                /* CVTSI2SD xmm, reg64: F2 REX.W 0F 2A */
-                if (op2 == 0x2A && rex_w)
-                {
-                    if (pos >= size) { goto unknown; }
-                    u8 modrm = code[pos++];
-                    u8 dst = modrm_reg(modrm) | (rex_r ? 8 : 0);
-                    u8 src = modrm_rm(modrm) | (rex_b ? 8 : 0);
-                    print_hex_bytes(code + start, pos - start, base, start);
-                    printf("cvtsi2sd %s, %s\n", xmm_names[dst], reg64_names[src]);
-                    continue;
-                }
-
-                /* CVTTSD2SI reg64, xmm: F2 REX.W 0F 2C */
-                if (op2 == 0x2C && rex_w)
-                {
-                    if (pos >= size) { goto unknown; }
-                    u8 modrm = code[pos++];
-                    u8 dst = modrm_reg(modrm) | (rex_r ? 8 : 0);
-                    u8 src = modrm_rm(modrm) | (rex_b ? 8 : 0);
-                    print_hex_bytes(code + start, pos - start, base, start);
-                    printf("cvttsd2si %s, %s\n", reg64_names[dst], xmm_names[src]);
-                    continue;
-                }
-
-                /* MOVSD [rbp+disp32], xmm: F2 0F 11 ModRM(10,xmm,5) disp32 */
                 if (op2 == 0x11)
                 {
-                    if (pos >= size) { goto unknown; }
-                    u8 modrm = code[pos++];
-                    u8 mod = modrm_mod(modrm);
-                    u8 src = modrm_reg(modrm) | (rex_r ? 8 : 0);
-                    u8 rm = modrm_rm(modrm) | (rex_b ? 8 : 0);
-                    if (mod == 2 && (rm & 7) == 5)
-                    {
-                        if (pos + 4 > size) { goto unknown; }
-                        i32 disp = read_i32(code + pos);
-                        pos += 4;
-                        print_hex_bytes(code + start, pos - start, base, start);
-                        printf("movsd qword [rbp%+d], %s%s\n", disp, xmm_names[src], var_ann(hf->dbg, disp));
-                        continue;
-                    }
-                    else if (mod == 0)
-                    {
-                        print_hex_bytes(code + start, pos - start, base, start);
-                        printf("movsd qword [%s], %s\n", reg64_names[rm], xmm_names[src]);
-                        continue;
-                    }
-                    goto unknown;
+                    printf("movsd qword %s, %s%s\n", ea_buf, xmm_names[xreg], ann);
                 }
-
-                /* MOVSD xmm, [rbp+disp32]: F2 0F 10 ModRM(10,xmm,5) disp32 */
-                if (op2 == 0x10)
+                else
                 {
-                    if (pos >= size) { goto unknown; }
-                    u8 modrm = code[pos++];
-                    u8 mod = modrm_mod(modrm);
-                    u8 dst = modrm_reg(modrm) | (rex_r ? 8 : 0);
-                    u8 rm = modrm_rm(modrm) | (rex_b ? 8 : 0);
-                    if (mod == 2 && (rm & 7) == 5)
-                    {
-                        if (pos + 4 > size) { goto unknown; }
-                        i32 disp = read_i32(code + pos);
-                        pos += 4;
-                        print_hex_bytes(code + start, pos - start, base, start);
-                        printf("movsd %s, qword [rbp%+d]%s\n", xmm_names[dst], disp, var_ann(hf->dbg, disp));
-                        continue;
-                    }
-                    else if (mod == 0)
-                    {
-                        print_hex_bytes(code + start, pos - start, base, start);
-                        printf("movsd %s, qword [%s]\n", xmm_names[dst], reg64_names[rm]);
-                        continue;
-                    }
-                    goto unknown;
+                    printf("movsd %s, qword %s%s\n", xmm_names[xreg], ea_buf, ann);
                 }
+                continue;
             }
 
             goto unknown;
@@ -742,7 +710,7 @@ void disasm(const char *name)
             {
                 u8 src = modrm_reg(modrm) | (rex_r ? 8 : 0);
                 u8 dst = modrm_rm(modrm) | (rex_b ? 8 : 0);
-                const char **tbl = rex_w ? reg64_names : reg32_names;
+                const char *const *tbl = rex_w ? g_x86_reg64_names : g_x86_reg32_names;
                 print_hex_bytes(code + start, pos - start, base, start);
                 printf("test %s, %s\n", tbl[dst], tbl[src]);
                 last_movabs_reg = 0xFF;
@@ -763,7 +731,7 @@ void disasm(const char *name)
                     u8 src = modrm_reg(modrm) | (rex_r ? 8 : 0);
                     u8 dst = modrm_rm(modrm) | (rex_b ? 8 : 0);
                     print_hex_bytes(code + start, pos - start, base, start);
-                    printf("%s %s, %s\n", alu_names_01[alu], reg64_names[dst], reg64_names[src]);
+                    printf("%s %s, %s\n", g_x86_alu_names[alu], g_x86_reg64_names[dst], g_x86_reg64_names[src]);
                     last_movabs_reg = 0xFF;
                     continue;
                 }
@@ -783,7 +751,7 @@ void disasm(const char *name)
                 i32 imm = read_i32(code + pos);
                 pos += 4;
                 print_hex_bytes(code + start, pos - start, base, start);
-                printf("%s %s, 0x%x\n", alu_names_01[ext], reg64_names[rm], (u32)imm);
+                printf("%s %s, 0x%x\n", g_x86_alu_names[ext], g_x86_reg64_names[rm], (u32)imm);
                 last_movabs_reg = 0xFF;
                 continue;
             }
@@ -821,7 +789,7 @@ void disasm(const char *name)
             {
                 i8 imm = (i8)code[pos++];
                 print_hex_bytes(code + start, pos - start, base, start);
-                printf("%s %s, 0x%x\n", alu_names_01[ext], reg64_names[rm], (u32)(u8)imm);
+                printf("%s %s, 0x%x\n", g_x86_alu_names[ext], g_x86_reg64_names[rm], (u32)(u8)imm);
                 last_movabs_reg = 0xFF;
                 continue;
             }
@@ -840,7 +808,7 @@ void disasm(const char *name)
                 i32 imm = read_i32(code + pos);
                 pos += 4;
                 print_hex_bytes(code + start, pos - start, base, start);
-                printf("mov %s, 0x%x\n", reg64_names[dst], (u32)imm);
+                printf("mov %s, 0x%x\n", g_x86_reg64_names[dst], (u32)imm);
                 last_movabs_reg = 0xFF;
                 continue;
             }
@@ -858,25 +826,19 @@ void disasm(const char *name)
             if (mod == 3)
             {
                 print_hex_bytes(code + start, pos - start, base, start);
-                printf("movsxd %s, %s\n", reg64_names[dst], reg32_names[rm]);
+                printf("movsxd %s, %s\n", g_x86_reg64_names[dst], g_x86_reg32_names[rm]);
                 continue;
             }
-            else if (mod == 2 && (rm & 7) == 5)
+            char ea_buf[64];
+            const char *ann = "";
+            if (!format_modrm_ea(code, size, &pos, modrm, rex_x, rex_b,
+                                 hf->dbg, ea_buf, sizeof(ea_buf), &ann))
             {
-                if (pos + 4 > size) { goto unknown; }
-                i32 disp = read_i32(code + pos);
-                pos += 4;
-                print_hex_bytes(code + start, pos - start, base, start);
-                printf("movsxd %s, dword [rbp%+d]%s\n", reg64_names[dst], disp, var_ann(hf->dbg, disp));
-                continue;
+                goto unknown;
             }
-            else if (mod == 0)
-            {
-                print_hex_bytes(code + start, pos - start, base, start);
-                printf("movsxd %s, dword [%s]\n", reg64_names[dst], reg64_names[rm]);
-                continue;
-            }
-            goto unknown;
+            print_hex_bytes(code + start, pos - start, base, start);
+            printf("movsxd %s, dword %s%s\n", g_x86_reg64_names[dst], ea_buf, ann);
+            continue;
         }
 
         /* ---- F7 group (NEG/NOT/IDIV/DIV/TEST/MUL/IMUL): REX.W F7 /ext ---- */
@@ -899,7 +861,7 @@ void disasm(const char *name)
                     default: goto unknown;
                 }
                 print_hex_bytes(code + start, pos - start, base, start);
-                printf("%s %s\n", mn, reg64_names[rm]);
+                printf("%s %s\n", mn, g_x86_reg64_names[rm]);
                 continue;
             }
             goto unknown;
@@ -914,23 +876,26 @@ void disasm(const char *name)
             u8 mod = modrm_mod(modrm);
             u8 rm = modrm_rm(modrm) | (rex_b ? 8 : 0);
 
-            /* INC/DEC [reg64] or reg64 */
+            /* INC/DEC [mem] or reg */
             if (ext == 0 || ext == 1)
             {
                 const char *mn = (ext == 0) ? "inc" : "dec";
                 if (mod == 3)
                 {
                     print_hex_bytes(code + start, pos - start, base, start);
-                    printf("%s %s\n", mn, rex_w ? reg64_names[rm] : reg32_names[rm]);
+                    printf("%s %s\n", mn, rex_w ? g_x86_reg64_names[rm] : g_x86_reg32_names[rm]);
                     continue;
                 }
-                else if (mod == 0)
+                char ea_buf[64];
+                const char *ann = "";
+                if (!format_modrm_ea(code, size, &pos, modrm, rex_x, rex_b,
+                                     hf->dbg, ea_buf, sizeof(ea_buf), &ann))
                 {
-                    print_hex_bytes(code + start, pos - start, base, start);
-                    printf("%s qword [%s]\n", mn, reg64_names[rm]);
-                    continue;
+                    goto unknown;
                 }
-                goto unknown;
+                print_hex_bytes(code + start, pos - start, base, start);
+                printf("%s qword %s%s\n", mn, ea_buf, ann);
+                continue;
             }
 
             /* CALL reg64: FF /2 */
@@ -942,16 +907,16 @@ void disasm(const char *name)
                     const char *sym = hash_reverse_lookup((void *)last_movabs_val, t->ht);
                     if (sym)
                     {
-                        printf("call %s  ; %s\n", reg64_names[rm], sym);
+                        printf("call %s  ; %s\n", g_x86_reg64_names[rm], sym);
                     }
                     else
                     {
-                        printf("call %s\n", reg64_names[rm]);
+                        printf("call %s\n", g_x86_reg64_names[rm]);
                     }
                 }
                 else
                 {
-                    printf("call %s\n", reg64_names[rm]);
+                    printf("call %s\n", g_x86_reg64_names[rm]);
                 }
                 last_movabs_reg = 0xFF;
                 continue;
@@ -977,7 +942,7 @@ void disasm(const char *name)
                     default: goto unknown;
                 }
                 print_hex_bytes(code + start, pos - start, base, start);
-                printf("%s %s, cl\n", mn, reg64_names[rm]);
+                printf("%s %s, cl\n", mn, g_x86_reg64_names[rm]);
                 continue;
             }
             goto unknown;
@@ -997,7 +962,7 @@ void disasm(const char *name)
             bool is_byte = (op == 0x88 || op == 0x8A);
             bool is_lea = (op == 0x8D);
 
-            const char **reg_tbl;
+            const char *const *reg_tbl;
             const char *size_hint;
             if (is_byte)
             {
@@ -1011,131 +976,58 @@ void disasm(const char *name)
             }
             else if (rex_w)
             {
-                reg_tbl = reg64_names;
+                reg_tbl = g_x86_reg64_names;
                 size_hint = "qword";
             }
             else
             {
-                reg_tbl = reg32_names;
+                reg_tbl = g_x86_reg32_names;
                 size_hint = "dword";
             }
 
             if (is_lea)
             {
-                reg_tbl = reg64_names;
+                reg_tbl = g_x86_reg64_names;
                 size_hint = "";
             }
 
             /* ModRM(11, reg, rm) -- register to register */
             if (mod == 3 && !is_lea)
             {
+                print_hex_bytes(code + start, pos - start, base, start);
                 if (is_store)
                 {
-                    print_hex_bytes(code + start, pos - start, base, start);
                     printf("mov %s, %s\n", reg_tbl[rm], reg_tbl[reg]);
                 }
                 else
                 {
-                    print_hex_bytes(code + start, pos - start, base, start);
                     printf("mov %s, %s\n", reg_tbl[reg], reg_tbl[rm]);
                 }
                 continue;
             }
 
-            /* ModRM(10, reg, 5) -- [rbp+disp32] */
-            if (mod == 2 && (rm & 7) == 5)
+            char ea_buf[64];
+            const char *ann = "";
+            if (!format_modrm_ea(code, size, &pos, modrm, rex_x, rex_b,
+                                 hf->dbg, ea_buf, sizeof(ea_buf), &ann))
             {
-                if (pos + 4 > size) { goto unknown; }
-                i32 disp = read_i32(code + pos);
-                pos += 4;
-                const char *va = var_ann(hf->dbg, disp);
-                print_hex_bytes(code + start, pos - start, base, start);
-                if (is_lea)
-                {
-                    printf("lea %s, [rbp%+d]%s\n", reg64_names[reg], disp, va);
-                }
-                else if (is_store)
-                {
-                    printf("mov %s [rbp%+d], %s%s\n", size_hint, disp, reg_tbl[reg], va);
-                }
-                else
-                {
-                    printf("mov %s, %s [rbp%+d]%s\n", reg_tbl[reg], size_hint, disp, va);
-                }
-                last_movabs_reg = 0xFF;
-                continue;
+                goto unknown;
             }
-
-            /* ModRM(00, reg, rm) -- [reg] */
-            if (mod == 0)
+            print_hex_bytes(code + start, pos - start, base, start);
+            if (is_lea)
             {
-                /* SIB byte check: rm==4 means SIB follows */
-                if ((rm & 7) == 4)
-                {
-                    if (pos >= size) { goto unknown; }
-                    u8 sib = code[pos++];
-                    u8 scale = 1 << ((sib >> 6) & 3);
-                    u8 idx = ((sib >> 3) & 7) | (rex_x ? 8 : 0);
-                    u8 sib_base = (sib & 7) | (rex_b ? 8 : 0);
-                    print_hex_bytes(code + start, pos - start, base, start);
-                    if (is_lea)
-                    {
-                        printf("lea %s, [%s+%s*%u]\n", reg64_names[reg],
-                               reg64_names[sib_base], reg64_names[idx], scale);
-                    }
-                    else if (is_store)
-                    {
-                        printf("mov %s [%s+%s*%u], %s\n", size_hint,
-                               reg64_names[sib_base], reg64_names[idx], scale,
-                               reg_tbl[reg]);
-                    }
-                    else
-                    {
-                        printf("mov %s, %s [%s+%s*%u]\n", reg_tbl[reg], size_hint,
-                               reg64_names[sib_base], reg64_names[idx], scale);
-                    }
-                    continue;
-                }
-
-                print_hex_bytes(code + start, pos - start, base, start);
-                if (is_lea)
-                {
-                    printf("lea %s, [%s]\n", reg64_names[reg], reg64_names[rm]);
-                }
-                else if (is_store)
-                {
-                    printf("mov %s [%s], %s\n", size_hint, reg64_names[rm], reg_tbl[reg]);
-                }
-                else
-                {
-                    printf("mov %s, %s [%s]\n", reg_tbl[reg], size_hint, reg64_names[rm]);
-                }
-                continue;
+                printf("lea %s, %s%s\n", g_x86_reg64_names[reg], ea_buf, ann);
             }
-
-            /* ModRM(10, reg, rm) with rm != 5 -- [reg+disp32] */
-            if (mod == 2)
+            else if (is_store)
             {
-                if (pos + 4 > size) { goto unknown; }
-                i32 disp = read_i32(code + pos);
-                pos += 4;
-                print_hex_bytes(code + start, pos - start, base, start);
-                if (is_lea)
-                {
-                    printf("lea %s, [%s%+d]\n", reg64_names[reg], reg64_names[rm], disp);
-                }
-                else if (is_store)
-                {
-                    printf("mov %s [%s%+d], %s\n", size_hint, reg64_names[rm], disp, reg_tbl[reg]);
-                }
-                else
-                {
-                    printf("mov %s, %s [%s%+d]\n", reg_tbl[reg], size_hint, reg64_names[rm], disp);
-                }
-                continue;
+                printf("mov %s %s, %s%s\n", size_hint, ea_buf, reg_tbl[reg], ann);
             }
-
-            goto unknown;
+            else
+            {
+                printf("mov %s, %s %s%s\n", reg_tbl[reg], size_hint, ea_buf, ann);
+            }
+            last_movabs_reg = 0xFF;
+            continue;
         }
 
         /* ---- unknown byte fallback ---- */

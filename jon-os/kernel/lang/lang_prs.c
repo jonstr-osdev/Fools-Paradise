@@ -12,10 +12,13 @@
 #include "stdlib/string.h"
 #include "stdlib/stdio.h"
 #include "task/task.h"
-#include "mm/code_heap.h"
 #include "arch/asm.h"
 #include "dbg/debugger.h"
 #include "dbg.h"
+
+/* Shared const-expression IC validator/compiler defined in lang_prs_exp.c */
+extern void *prs_compile_const_ic(compiler_ctx_t *cc, i64 *out_size,
+                                  bool strip_debug);
 
 /* ==================================================================== */
 /* Helpers                                                              */
@@ -39,16 +42,12 @@ static bool _is_type_token(compiler_ctx_t *cc)
         }
 
         /* Check for qualified type: ns::Type */
-        char *save_pos = cc->pos;
-        u32 save_line = cc->line_num;
-        tok_kind_t save_tok = cc->token;
-        token_val_t save_val = cc->token_val;
-        hash_entry_t *save_he = cc->hash_entry;
-        char save_buf[CUR_STR_BUF_SIZE];
-        memcpy(save_buf, cc->cur_str_buf, sizeof(cc->cur_str_buf));
+        lex_mark_t m;
+        lex_save(cc, &m);
 
         char ns_name[CUR_STR_BUF_SIZE];
         memcpy(ns_name, cc->cur_str_buf, sizeof(cc->cur_str_buf));
+        bool found = false;
         cc->no_pmt++;
         lex(cc);
         if (cc->token == TOK_SCOPE)
@@ -62,27 +61,13 @@ static bool _is_type_token(compiler_ctx_t *cc)
                                                HTT_CLASS | HTT_INTERNAL_TYPE);
                 if (he)
                 {
-                    /* Restore and return true */
-                    cc->no_pmt--;
-                    cc->pos = save_pos;
-                    cc->line_num = save_line;
-                    cc->token = save_tok;
-                    cc->token_val = save_val;
-                    cc->hash_entry = save_he;
-                    memcpy(cc->cur_str_buf, save_buf, sizeof(cc->cur_str_buf));
-                    return true;
+                    found = true;
                 }
             }
         }
         cc->no_pmt--;
-
-        /* Restore lexer state */
-        cc->pos = save_pos;
-        cc->line_num = save_line;
-        cc->token = save_tok;
-        cc->token_val = save_val;
-        cc->hash_entry = save_he;
-        memcpy(cc->cur_str_buf, save_buf, sizeof(cc->cur_str_buf));
+        lex_restore(cc, &m);
+        return found;
     }
     return false;
 }
@@ -108,59 +93,13 @@ static void _prs_block(compiler_ctx_t *cc);
 static void _prs_local_var_decl(compiler_ctx_t *cc);
 static void _prs_local_var_decl_static(compiler_ctx_t *cc);
 static void _prs_stmt_impl(compiler_ctx_t *cc, u32 cmp_flags);
+i64 prs_alloc_local_slot(compiler_ctx_t *cc, i64 size, member_lst_t *exclude);
+void prs_emit_zero_local(compiler_ctx_t *cc, i64 offset, i64 size);
+void prs_struct_brace_init(compiler_ctx_t *cc, i64 base_offset,
+                           hash_class_t *type, u8 *glbl_base);
 
-static void _free_jit_code(compiler_ctx_t *cc, void *code)
-{
-    if (!code)
-    {
-        return;
-    }
-    if (cc->code_heap)
-    {
-        code_free((code_heap_t *)cc->code_heap, code);
-    }
-    else
-    {
-        free(code);
-    }
-}
-
-static void _free_member_list(member_lst_t *lst)
-{
-    while (lst)
-    {
-        member_lst_t *nx = lst->next;
-        if (lst->str)
-        {
-            free(lst->str);
-        }
-        free(lst);
-        lst = nx;
-    }
-}
-
-static void _free_debug_info(debug_info_t *di)
-{
-    if (!di)
-    {
-        return;
-    }
-    if (di->vars)
-    {
-        for (u32 i = 0; i < di->var_count; i++)
-        {
-            if (di->vars[i].name)
-            {
-                free(di->vars[i].name);
-            }
-        }
-        free(di->vars);
-    }
-    free(di);
-}
-
-static void _emit_implicit_numeric_cast(compiler_ctx_t *cc,
-                                        hash_class_t *dst_type)
+void prs_emit_implicit_numeric_cast(compiler_ctx_t *cc,
+                                    hash_class_t *dst_type)
 {
     hash_class_t *rhs = cc->last_expr_class;
     if (rhs && dst_type && !type_eq(rhs, dst_type)
@@ -169,6 +108,13 @@ static void _emit_implicit_numeric_cast(compiler_ctx_t *cc,
     {
         ic_add(cc, IC_TYPECAST, (i64)rhs->raw_type, dst_type);
     }
+}
+
+static bool _is_fast_lit_end_tok(tok_kind_t tok)
+{
+    return tok == TOK_COMMA || tok == TOK_RBRACE || tok == TOK_SEMICOLON
+        || tok == TOK_COLON || tok == TOK_DOTDOT || tok == TOK_RBRACKET
+        || tok == TOK_RPAREN;
 }
 
 static bool _fast_lit_peek_safe(compiler_ctx_t *cc)
@@ -244,14 +190,8 @@ static bool _try_fast_literal(compiler_ctx_t *cc, hash_class_t *dst_type,
         return false;
     }
 
-    char         *save_pos  = cc->pos;
-    u32           save_line = cc->line_num;
-    tok_kind_t    save_tok  = cc->token;
-    token_val_t   save_val  = cc->token_val;
-    hash_entry_t *save_he   = cc->hash_entry;
-    u32           save_doc  = cc->doc_buf_len;
-    char save_buf[CUR_STR_BUF_SIZE];
-    memcpy(save_buf, cc->cur_str_buf, sizeof(cc->cur_str_buf));
+    lex_mark_t m;
+    lex_save(cc, &m);
 
     i64 val = 0;
     bool ok = false;
@@ -266,15 +206,13 @@ static bool _try_fast_literal(compiler_ctx_t *cc, hash_class_t *dst_type,
             {
                 val = (i64)(0ULL - (u64)cc->token_val.int_val);
                 lex(cc);
-                ok = (cc->token == TOK_COMMA || cc->token == TOK_RBRACE
-                      || cc->token == TOK_SEMICOLON);
+                ok = _is_fast_lit_end_tok(cc->token);
             }
             else if (dst_f64 && cc->token == TOK_FLOAT_LIT)
             {
                 val = (i64)((u64)cc->token_val.int_val ^ (1ULL << 63));
                 lex(cc);
-                ok = (cc->token == TOK_COMMA || cc->token == TOK_RBRACE
-                      || cc->token == TOK_SEMICOLON);
+                ok = _is_fast_lit_end_tok(cc->token);
             }
         }
     }
@@ -282,26 +220,129 @@ static bool _try_fast_literal(compiler_ctx_t *cc, hash_class_t *dst_type,
     {
         val = cc->token_val.int_val;
         lex(cc);
-        ok = (cc->token == TOK_COMMA || cc->token == TOK_RBRACE
-              || cc->token == TOK_SEMICOLON);
+        ok = _is_fast_lit_end_tok(cc->token);
     }
     cc->no_pmt--;
 
     if (ok)
     {
-        *out_val = dst_f64 ? val : _canon_scalar_for_type(dst_type, val);
+        if (out_val)
+        {
+            *out_val = dst_f64 ? val : _canon_scalar_for_type(dst_type, val);
+        }
         return true;
     }
 
-    cc->pos = save_pos;
-    cc->line_num = save_line;
-    cc->token = save_tok;
-    cc->token_val = save_val;
-    cc->hash_entry = save_he;
-    cc->doc_buf_len = save_doc;
-    memcpy(cc->cur_str_buf, save_buf, sizeof(cc->cur_str_buf));
-    cc->cur_str = cc->cur_str_buf;
+    lex_restore(cc, &m);
     return false;
+}
+
+static bool _prs_eval_const_i64(compiler_ctx_t *cc, i64 *out_val, bool allow_fast)
+{
+    if (allow_fast && _try_fast_literal(cc, (0), out_val))
+    {
+        return true;
+    }
+
+    i64 code_sz = 0;
+    void *code = lex_expression_to_bin(cc, &code_sz);
+    if (!code)
+    {
+        return false;
+    }
+
+    bool ok = false;
+    if (code_sz > 0)
+    {
+        typedef i64 (*eval_fn)(void);
+        i64 val = ((eval_fn)code)();
+        if (out_val)
+        {
+            *out_val = val;
+        }
+        ok = true;
+    }
+    lang_free_jit_code(cc, code);
+    return ok;
+}
+
+static void prs_array_dims(compiler_ctx_t *cc, array_dim_t *dim,
+                           u32 max_dims, bool allow_empty)
+{
+    if (cc->token != TOK_LBRACKET || max_dims == 0)
+    {
+        return;
+    }
+    if (max_dims > ARRAY_MAX_DIMS)
+    {
+        max_dims = ARRAY_MAX_DIMS;
+    }
+
+    lex(cc);
+    if (allow_empty && cc->token == TOK_RBRACKET)
+    {
+        lex(cc);
+        dim->cnt = 1;
+        dim->sizes[0] = 0;  /* inferred from initializer */
+        return;
+    }
+
+    for (;;)
+    {
+        i64 count = 0;
+        _prs_eval_const_i64(cc, &count, true);
+        if (count < 1)
+        {
+            lang_error(cc, dim->cnt == 0
+                       ? "array size must be >= 1"
+                       : "array dimension must be >= 1");
+            count = 1;
+        }
+        if (cc->token != TOK_RBRACKET)
+        {
+            lang_error(cc, "expected ']'");
+        }
+        else
+        {
+            lex(cc);
+        }
+        dim->sizes[dim->cnt++] = (u32)count;
+
+        if (cc->token != TOK_LBRACKET || dim->cnt >= max_dims)
+        {
+            break;
+        }
+        lex(cc);
+    }
+}
+
+i64 prs_alloc_local_slot(compiler_ctx_t *cc, i64 size, member_lst_t *exclude)
+{
+    i64 min_off = (cc->frame_min_offset < 0) ? cc->frame_min_offset : 0;
+    member_lst_t *p = cc->local_vars;
+    while (p)
+    {
+        if (p != exclude && p->offset < min_off)
+        {
+            min_off = p->offset;
+        }
+        p = p->next;
+    }
+    i64 offset = min_off - size;
+    if (offset < cc->frame_min_offset)
+    {
+        cc->frame_min_offset = offset;
+    }
+    return offset;
+}
+
+void prs_emit_zero_local(compiler_ctx_t *cc, i64 offset, i64 size)
+{
+    for (i64 off = 0; off < size; off += 8)
+    {
+        ic_add(cc, IC_IMM_I64, 0, (0));
+        ic_add(cc, IC_STORE_LOCAL, (i64)(offset + off), (0));
+    }
 }
 
 static bool _prs_const_expr_run(compiler_ctx_t *cc, hash_class_t *dst_type,
@@ -340,7 +381,7 @@ static bool _prs_const_expr_run(compiler_ctx_t *cc, hash_class_t *dst_type,
     {
         if (dst_type && !(dst_type->member_lst && dst_type->ptr_stars_cnt == 0))
         {
-            _emit_implicit_numeric_cast(cc, dst_type);
+            prs_emit_implicit_numeric_cast(cc, dst_type);
         }
         hash_class_t *ret_cls = cc->last_expr_class;
         /* An array expression may carry its element class here. Preserve
@@ -358,31 +399,8 @@ static bool _prs_const_expr_run(compiler_ctx_t *cc, hash_class_t *dst_type,
     i64 frame_size = (-cc->frame_min_offset + 15) & ~15;
     enter_node->ic_data = frame_size;
 
-    bool has_err = (cc->error_cnt > 0);
-    for (ic_node_t *n = cc->ic_head.next; !has_err && n != &cc->ic_head;
-         n = n->next)
-    {
-        if (n->ic_code == IC_LOAD_LOCAL)
-        {
-            dbg_serial("EXPR_TO_BIN: rejected IC_LOAD_LOCAL (local var in const expr)\r\n");
-            lang_error(cc, "expression must be a compile-time constant"
-                       " (cannot use local variable)");
-            has_err = true;
-        }
-    }
-
-    void *code = (0);
     i64 code_sz = 0;
-    if (!has_err)
-    {
-        bool saved_nsr = cc->no_stmt_record;
-        u32 saved_flags = cc->flags;
-        cc->no_stmt_record = true;
-        cc->flags &= ~CCF_DEBUG;
-        code = coc_compile(cc, &code_sz, (0), (0));
-        cc->flags = saved_flags;
-        cc->no_stmt_record = saved_nsr;
-    }
+    void *code = prs_compile_const_ic(cc, &code_sz, true);
 
     while (cc->local_vars && cc->local_vars != saved_locals)
     {
@@ -405,10 +423,10 @@ static bool _prs_const_expr_run(compiler_ctx_t *cc, hash_class_t *dst_type,
         {
             *out_val = res;
         }
-        _free_jit_code(cc, code);
+        lang_free_jit_code(cc, code);
         return true;
     }
-    _free_jit_code(cc, code);
+    lang_free_jit_code(cc, code);
     return false;
 }
 
@@ -528,15 +546,7 @@ debug_info_t *prs_build_debug_info(member_lst_t *locals, u32 first_line,
     {
         idx--;
         debug_var_t *dv = &di->vars[idx];
-        if (lv->str)
-        {
-            size_t nlen = strlen(lv->str) + 1;
-            dv->name = (char *)malloc(nlen);
-            if (dv->name)
-            {
-                memcpy(dv->name, lv->str, nlen);
-            }
-        }
+        dv->name           = kstrdup(lv->str);
         dv->var_class      = lv->member_class;
         dv->rbp_offset     = lv->offset;
         dv->size           = lv->size;
@@ -958,18 +968,8 @@ static void _prs_case_label(compiler_ctx_t *cc)
     lex(cc);
 
     /* Evaluate case value at compile-time */
-    i64 csz = 0;
-    void *ccode = lex_expression_to_bin(cc, &csz);
     i64 k_start = 0;
-    if (ccode)
-    {
-        if (csz > 0)
-        {
-            typedef i64 (*cfn_t)(void);
-            k_start = ((cfn_t)ccode)();
-        }
-        _free_jit_code(cc, ccode);
-    }
+    _prs_eval_const_i64(cc, &k_start, true);
 
     i64 k_end = k_start;
     bool is_range = false;
@@ -978,17 +978,7 @@ static void _prs_case_label(compiler_ctx_t *cc)
     if (cc->token == TOK_DOTDOT)
     {
         lex(cc);
-        i64 csz2 = 0;
-        void *ccode2 = lex_expression_to_bin(cc, &csz2);
-        if (ccode2)
-        {
-            if (csz2 > 0)
-            {
-                typedef i64 (*cfn_t)(void);
-                k_end = ((cfn_t)ccode2)();
-            }
-            _free_jit_code(cc, ccode2);
-        }
+        _prs_eval_const_i64(cc, &k_end, true);
         is_range = true;
         if (k_start > k_end)
         {
@@ -1336,7 +1326,7 @@ static void _prs_return(compiler_ctx_t *cc)
             if (ret_class && (type_is_float(ret_class)
                               || type_is_float(cc->last_expr_class)))
             {
-                _emit_implicit_numeric_cast(cc, ret_class);
+                prs_emit_implicit_numeric_cast(cc, ret_class);
             }
             ic_add(cc, IC_RETURN_VAL, 0, ret_class ? ret_class : cc->last_expr_class);
         }
@@ -1392,12 +1382,7 @@ static code_misc_t *_find_or_create_label(compiler_ctx_t *cc, const char *name)
     {
         return (0);
     }
-    size_t nlen = strlen(name) + 1;
-    cm->str = (char *)malloc(nlen);
-    if (cm->str)
-    {
-        memcpy(cm->str, name, nlen);
-    }
+    cm->str = kstrdup(name);
     cm->type = CMT_GOTO_LABEL;
     /* Pre-allocate the IC_LABEL node (placed when label is defined) */
     ic_node_t *lbl_node = _new_label();
@@ -1467,7 +1452,7 @@ static void _prs_block(compiler_ctx_t *cc)
 /* Local variable declaration                                          */
 /* ==================================================================== */
 
-static hash_class_t *_parse_type_spec(compiler_ctx_t *cc)
+hash_class_t *prs_type_spec(compiler_ctx_t *cc)
 {
     hash_class_t *cls = (0);
 
@@ -1491,13 +1476,8 @@ static hash_class_t *_parse_type_spec(compiler_ctx_t *cc)
             char ns_name[CUR_STR_BUF_SIZE];
             memcpy(ns_name, cc->cur_str_buf, sizeof(cc->cur_str_buf));
 
-            char *save_pos = cc->pos;
-            u32 save_line = cc->line_num;
-            tok_kind_t save_tok = cc->token;
-            token_val_t save_val = cc->token_val;
-            hash_entry_t *save_he = cc->hash_entry;
-            char save_buf[CUR_STR_BUF_SIZE];
-            memcpy(save_buf, cc->cur_str_buf, sizeof(cc->cur_str_buf));
+            lex_mark_t m;
+            lex_save(cc, &m);
 
             cc->no_pmt++;
             lex(cc);
@@ -1513,43 +1493,25 @@ static hash_class_t *_parse_type_spec(compiler_ctx_t *cc)
                     if (he)
                     {
                         cls = (hash_class_t *)he;
-                        cc->no_pmt--;
-                        lex(cc);  /* consume second IDENT */
-                    }
-                    else
-                    {
-                        cc->no_pmt--;
-                        /* Not a qualified type -- restore */
-                        cc->pos = save_pos;
-                        cc->line_num = save_line;
-                        cc->token = save_tok;
-                        cc->token_val = save_val;
-                        cc->hash_entry = save_he;
-                        memcpy(cc->cur_str_buf, save_buf, sizeof(cc->cur_str_buf));
                     }
                 }
-                else
-                {
-                    cc->no_pmt--;
-                    cc->pos = save_pos;
-                    cc->line_num = save_line;
-                    cc->token = save_tok;
-                    cc->token_val = save_val;
-                    cc->hash_entry = save_he;
-                    memcpy(cc->cur_str_buf, save_buf, sizeof(cc->cur_str_buf));
-                }
+            }
+            cc->no_pmt--;
+
+            if (cls)
+            {
+                lex(cc);  /* consume second IDENT */
             }
             else
             {
-                cc->no_pmt--;
-                cc->pos = save_pos;
-                cc->line_num = save_line;
-                cc->token = save_tok;
-                cc->token_val = save_val;
-                cc->hash_entry = save_he;
-                memcpy(cc->cur_str_buf, save_buf, sizeof(cc->cur_str_buf));
+                lex_restore(cc, &m);
             }
         }
+    }
+
+    if (!cls)
+    {
+        return (0);
     }
 
     /* Pointer stars */
@@ -1563,13 +1525,10 @@ static hash_class_t *_parse_type_spec(compiler_ctx_t *cc)
 }
 
 /* ==================================================================== */
-/* _prs_struct_brace_init -- parse { .field = expr, ... } or { e, e }   */
+/* prs_struct_brace_init -- parse { .field = expr, ... } or { e, e }    */
 /*   Handles nested struct fields recursively. Expects '{' already      */
 /*   consumed. Consumes the closing '}'.                                 */
 /* ==================================================================== */
-
-static void _prs_struct_brace_init(compiler_ctx_t *cc, i64 base_offset,
-                                    hash_class_t *type, u8 *glbl_base);
 
 static void _prs_struct_field_init(compiler_ctx_t *cc, i64 base_offset,
                                    member_lst_t *m, u8 *glbl_base)
@@ -1580,8 +1539,8 @@ static void _prs_struct_field_init(compiler_ctx_t *cc, i64 base_offset,
         && m->dim.cnt == 0)
     {
         lex(cc);
-        _prs_struct_brace_init(cc, base_offset + m->offset,
-                               m->member_class, glbl_base);
+        prs_struct_brace_init(cc, base_offset + m->offset,
+                              m->member_class, glbl_base);
     }
     else if (glbl_base)
     {
@@ -1607,15 +1566,15 @@ static void _prs_struct_field_init(compiler_ctx_t *cc, i64 base_offset,
         prs_expression(cc, 1);
         if (m->dim.cnt == 0)
         {
-            _emit_implicit_numeric_cast(cc, m->member_class);
+            prs_emit_implicit_numeric_cast(cc, m->member_class);
         }
         ic_add(cc, IC_STORE_LOCAL,
                (i64)(base_offset + m->offset), m->member_class);
     }
 }
 
-static void _prs_struct_brace_init(compiler_ctx_t *cc, i64 base_offset,
-                                    hash_class_t *type, u8 *glbl_base)
+void prs_struct_brace_init(compiler_ctx_t *cc, i64 base_offset,
+                           hash_class_t *type, u8 *glbl_base)
 {
     if (cc->token == TOK_DOT)
     {
@@ -1628,18 +1587,8 @@ static void _prs_struct_brace_init(compiler_ctx_t *cc, i64 base_offset,
                 lang_error(cc, "expected field name after '.'");
                 break;
             }
-            member_lst_t *m = type->member_lst;
-            bool found = false;
-            while (m)
-            {
-                if (strcmp(m->str, cc->cur_str_buf) == 0)
-                {
-                    found = true;
-                    break;
-                }
-                m = m->next;
-            }
-            if (!found)
+            member_lst_t *m = type_find_member(type, cc->cur_str_buf);
+            if (!m)
             {
                 lang_error(cc, "no member '%s' in struct '%s'",
                            cc->cur_str_buf, type->str);
@@ -1690,7 +1639,7 @@ static void _prs_struct_brace_init(compiler_ctx_t *cc, i64 base_offset,
 
 static void _prs_local_var_decl(compiler_ctx_t *cc)
 {
-    hash_class_t *var_type = _parse_type_spec(cc);
+    hash_class_t *var_type = prs_type_spec(cc);
     if (!var_type)
     {
         lang_error(cc, "unknown type");
@@ -1718,12 +1667,7 @@ static void _prs_local_var_decl(compiler_ctx_t *cc)
         {
             return;
         }
-        size_t nlen = strlen(cc->cur_str_buf) + 1;
-        local->str = (char *)malloc(nlen);
-        if (local->str)
-        {
-            memcpy(local->str, cc->cur_str_buf, nlen);
-        }
+        local->str = kstrdup(cc->cur_str_buf);
         local->member_class = type_ptr_to(var_type);
         local->size = 8;
         local->decl_line = cc->line_num;
@@ -1749,31 +1693,7 @@ static void _prs_local_var_decl(compiler_ctx_t *cc)
                 lex(cc);
             }
         }
-        /* Compute stack offset */
-        i64 offset = -8;
-        if (cc->frame_min_offset < 0)
-        {
-            offset = cc->frame_min_offset - 8;
-        }
-        else if (cc->local_vars)
-        {
-            member_lst_t *p = cc->local_vars;
-            i64 min_off = 0;
-            while (p)
-            {
-                if (p->offset < min_off)
-                {
-                    min_off = p->offset;
-                }
-                p = p->next;
-            }
-            offset = min_off - 8;
-        }
-        local->offset = offset;
-        if (offset < cc->frame_min_offset)
-        {
-            cc->frame_min_offset = offset;
-        }
+        local->offset = prs_alloc_local_slot(cc, 8, (0));
         local->next = cc->local_vars;
         cc->local_vars = local;
         /* Optional initializer */
@@ -1806,88 +1726,14 @@ static void _prs_local_var_decl(compiler_ctx_t *cc)
             break;
         }
 
-        /* Copy name */
-        size_t nlen = strlen(cc->cur_str_buf) + 1;
-        local->str = (char *)malloc(nlen);
-        if (local->str)
-        {
-            memcpy(local->str, cc->cur_str_buf, nlen);
-        }
+        local->str = kstrdup(cc->cur_str_buf);
         local->member_class = var_type;
         local->decl_line = cc->line_num;
 
         lex(cc);
 
-        /* Check for array declaration: ident[size] */
-        if (cc->token == TOK_LBRACKET)
-        {
-            lex(cc);
-            /* Check for empty brackets: T arr[] = {...} */
-            if (cc->token == TOK_RBRACKET)
-            {
-                /* Empty bracket -- size inferred from initializer */
-                lex(cc);
-                local->dim.cnt = 1;
-                local->dim.sizes[0] = 0;  /* will be set by initializer */
-            }
-            else
-            {
-                i64 code_sz = 0;
-                void *code = lex_expression_to_bin(cc, &code_sz);
-                i64 count = 0;
-                if (code)
-                {
-                    typedef i64 (*eval_fn)(void);
-                    count = ((eval_fn)code)();
-                    _free_jit_code(cc, code);
-                }
-                if (count < 1)
-                {
-                    lang_error(cc, "array size must be >= 1");
-                    count = 1;
-                }
-                if (cc->token != TOK_RBRACKET)
-                {
-                    lang_error(cc, "expected ']'");
-                }
-                else
-                {
-                    lex(cc);
-                }
-                local->dim.cnt = 1;
-                local->dim.sizes[0] = (u32)count;
-
-                /* Multi-dimensional: parse additional [N] dimensions */
-                while (cc->token == TOK_LBRACKET && local->dim.cnt < 8)
-                {
-                    lex(cc);
-                    i64 csz = 0;
-                    void *cd = lex_expression_to_bin(cc, &csz);
-                    i64 dcnt = 0;
-                    if (cd)
-                    {
-                        typedef i64 (*eval_fn)(void);
-                        dcnt = ((eval_fn)cd)();
-                        _free_jit_code(cc, cd);
-                    }
-                    if (dcnt < 1)
-                    {
-                        lang_error(cc, "array dimension must be >= 1");
-                        dcnt = 1;
-                    }
-                    if (cc->token != TOK_RBRACKET)
-                    {
-                        lang_error(cc, "expected ']'");
-                    }
-                    else
-                    {
-                        lex(cc);
-                    }
-                    local->dim.sizes[local->dim.cnt] = (u32)dcnt;
-                    local->dim.cnt++;
-                }
-            }
-        }
+        /* Check for array declaration: ident[size]... or ident[] */
+        prs_array_dims(cc, &local->dim, ARRAY_MAX_DIMS, true);
 
         /* Compute allocation size */
         i64 var_size;
@@ -1916,32 +1762,7 @@ static void _prs_local_var_decl(compiler_ctx_t *cc)
         local->size = var_size;
 
         /* Compute negative offset from RBP */
-        /* Use frame_min_offset to avoid reuse after scope restore */
-        i64 offset = -var_size;
-        if (cc->frame_min_offset < 0)
-        {
-            offset = cc->frame_min_offset - var_size;
-        }
-        else if (cc->local_vars)
-        {
-            /* Find lowest offset, go below it */
-            member_lst_t *p = cc->local_vars;
-            i64 min_off = 0;
-            while (p)
-            {
-                if (p->offset < min_off)
-                {
-                    min_off = p->offset;
-                }
-                p = p->next;
-            }
-            offset = min_off - var_size;
-        }
-        local->offset = offset;
-        if (offset < cc->frame_min_offset)
-        {
-            cc->frame_min_offset = offset;
-        }
+        local->offset = prs_alloc_local_slot(cc, var_size, (0));
 
         /* Link into locals list */
         local->next = cc->local_vars;
@@ -1968,25 +1789,14 @@ static void _prs_local_var_decl(compiler_ctx_t *cc)
                 && var_type->ptr_stars_cnt == 0 && local->dim.cnt == 0)
             {
                 lex(cc);  /* consume '{' */
-
-                /* Auto-zero the struct first */
-                for (i64 off = 0; off < var_size; off += 8)
-                {
-                    ic_add(cc, IC_IMM_I64, 0, (0));
-                    ic_add(cc, IC_STORE_LOCAL, (i64)(local->offset + off), (0));
-                }
-
-                _prs_struct_brace_init(cc, local->offset, var_type, (0));
+                prs_emit_zero_local(cc, local->offset, var_size);
+                prs_struct_brace_init(cc, local->offset, var_type, (0));
             }
             else if (local->dim.cnt > 0 && cc->token == TOK_LBRACE)
             {
                 /* Array initializer: = {expr, expr, ...} */
                 lex(cc);  /* consume '{' */
                 i64 elem_count = 0;
-
-                /* First pass: parse expressions into temp storage to count them.
-                 * Since we may need to recompute size for empty brackets,
-                 * collect values by emitting stores at known offsets. */
 
                 /* For empty bracket arrays, we don't know the final offset yet.
                  * Parse elements first to count, then fixup. */
@@ -2025,32 +1835,8 @@ static void _prs_local_var_decl(compiler_ctx_t *cc)
                     new_size = (new_size + 7) & ~7;
                     local->size = new_size;
 
-                    /* Recompute offset -- we initially had var_size=0 */
-                    i64 new_off = -new_size;
-                    if (cc->frame_min_offset < offset)
-                    {
-                        new_off = offset - new_size + var_size;
-                    }
-                    else
-                    {
-                        /* Recompute from locals */
-                        member_lst_t *p = cc->local_vars;
-                        i64 min_off = (cc->frame_min_offset < 0) ? cc->frame_min_offset : 0;
-                        while (p)
-                        {
-                            if (p != local && p->offset < min_off)
-                            {
-                                min_off = p->offset;
-                            }
-                            p = p->next;
-                        }
-                        new_off = min_off - new_size;
-                    }
+                    i64 new_off = prs_alloc_local_slot(cc, new_size, local);
                     local->offset = new_off;
-                    if (new_off < cc->frame_min_offset)
-                    {
-                        cc->frame_min_offset = new_off;
-                    }
 
                     /* Fixup the IC_STORE_LOCAL offsets we already emitted.
                      * Walk backwards and adjust the elem_count store nodes. */
@@ -2085,24 +1871,7 @@ static void _prs_local_var_decl(compiler_ctx_t *cc)
                         local->dim.sizes[0] = (u32)slen;
                         i64 new_size = ((i64)slen + 7) & ~7;
                         local->size = new_size;
-
-                        /* Recompute offset since size changed from 0 */
-                        member_lst_t *p = cc->local_vars;
-                        i64 min_off = (cc->frame_min_offset < 0) ? cc->frame_min_offset : 0;
-                        while (p)
-                        {
-                            if (p != local && p->offset < min_off)
-                            {
-                                min_off = p->offset;
-                            }
-                            p = p->next;
-                        }
-                        i64 new_off = min_off - new_size;
-                        local->offset = new_off;
-                        if (new_off < cc->frame_min_offset)
-                        {
-                            cc->frame_min_offset = new_off;
-                        }
+                        local->offset = prs_alloc_local_slot(cc, new_size, local);
                     }
                     else if ((i64)slen > (i64)local->dim.sizes[0])
                     {
@@ -2114,11 +1883,7 @@ static void _prs_local_var_decl(compiler_ctx_t *cc)
                     if (!unsized && arr_bytes > (i64)slen)
                     {
                         i64 aligned_sz = (arr_bytes + 7) & ~7;
-                        for (i64 off = 0; off < aligned_sz; off += 8)
-                        {
-                            ic_add(cc, IC_IMM_I64, 0, (0));
-                            ic_add(cc, IC_STORE_LOCAL, local->offset + off, (0));
-                        }
+                        prs_emit_zero_local(cc, local->offset, aligned_sz);
                     }
 
                     /* Copy string bytes including NUL terminator */
@@ -2140,7 +1905,7 @@ static void _prs_local_var_decl(compiler_ctx_t *cc)
                 prs_expression(cc, 1);  /* PREC_ASSIGN */
 
                 /* Implicit numeric conversion: e.g. f64 val assigned to i64 var */
-                _emit_implicit_numeric_cast(cc, var_type);
+                prs_emit_implicit_numeric_cast(cc, var_type);
 
                 ic_add(cc, IC_STORE_LOCAL, (i64)local->offset, var_type);
             }
@@ -2149,11 +1914,7 @@ static void _prs_local_var_decl(compiler_ctx_t *cc)
                  && local->dim.cnt == 0)
         {
             /* Auto-zero struct locals (no initializer) */
-            for (i64 off = 0; off < var_size; off += 8)
-            {
-                ic_add(cc, IC_IMM_I64, 0, (0));
-                ic_add(cc, IC_STORE_LOCAL, (i64)(local->offset + off), (0));
-            }
+            prs_emit_zero_local(cc, local->offset, var_size);
         }
         else
         {
@@ -2176,7 +1937,7 @@ static void _prs_local_var_decl(compiler_ctx_t *cc)
 
 static void _prs_local_var_decl_static(compiler_ctx_t *cc)
 {
-    hash_class_t *var_type = _parse_type_spec(cc);
+    hash_class_t *var_type = prs_type_spec(cc);
     if (!var_type)
     {
         lang_error(cc, "unknown type");
@@ -2195,12 +1956,7 @@ static void _prs_local_var_decl_static(compiler_ctx_t *cc)
         return;
     }
 
-    size_t nlen = strlen(cc->cur_str_buf) + 1;
-    local->str = (char *)malloc(nlen);
-    if (local->str)
-    {
-        memcpy(local->str, cc->cur_str_buf, nlen);
-    }
+    local->str = kstrdup(cc->cur_str_buf);
     local->member_class = var_type;
     local->flags |= MLF_STATIC;
 
@@ -2221,12 +1977,9 @@ static void _prs_local_var_decl_static(compiler_ctx_t *cc)
     if (cc->token == TOK_ASSIGN)
     {
         lex(cc);
-        i64 code_sz = 0;
-        void *init_code = lex_expression_to_bin(cc, &code_sz);
-        if (init_code && code_sz > 0 && local->static_data)
+        i64 val = 0;
+        if (_prs_eval_const_i64(cc, &val, true) && local->static_data)
         {
-            typedef i64 (*init_fn)(void);
-            i64 val = ((init_fn)init_code)();
             *((i64 *)local->static_data) = val;
         }
     }
@@ -2289,12 +2042,7 @@ static void check_format_arg(compiler_ctx_t *cc, const char **cursor)
 static void _prs_terry_string(compiler_ctx_t *cc)
 {
     /* Duplicate the string so it persists past lexer advance */
-    size_t len = strlen(cc->cur_str_buf) + 1;
-    char *s = (char *)malloc(len);
-    if (s)
-    {
-        memcpy(s, cc->cur_str_buf, len);
-    }
+    char *s = kstrdup(cc->cur_str_buf);
     ic_add(cc, IC_STR_CONST, (i64)(uintptr_t)s, (0));
     lex(cc);  /* consume string literal */
 
@@ -2440,7 +2188,7 @@ static void _prs_stmt_impl(compiler_ctx_t *cc, u32 cmp_flags)
     case TOK_KW_TYPEDEF:
     {
         lex(cc);  /* consume 'typedef' */
-        hash_class_t *base = _parse_type_spec(cc);
+        hash_class_t *base = prs_type_spec(cc);
         if (!base)
         {
             lang_error(cc, "unknown type in typedef");
@@ -2458,12 +2206,7 @@ static void _prs_stmt_impl(compiler_ctx_t *cc, u32 cmp_flags)
             char td_mangled[256];
             const char *td_name = _ns_mangle(cc, cc->cur_str_buf, td_mangled,
                                              sizeof(td_mangled));
-            size_t nlen = strlen(td_name) + 1;
-            alias->str = (char *)malloc(nlen);
-            if (alias->str)
-            {
-                memcpy(alias->str, td_name, nlen);
-            }
+            alias->str = kstrdup(td_name);
             alias->type = HTT_CLASS;
             alias->size = base->size;
             alias->raw_type = base->raw_type;
@@ -2672,13 +2415,10 @@ static void _prs_stmt_impl(compiler_ctx_t *cc, u32 cmp_flags)
         }
         if (peek[0] == ':' && peek[1] != ':')
         {
-            char *save_pos = cc->pos;
-            u32 save_line = cc->line_num;
-            tok_kind_t save_tok = cc->token;
-            token_val_t save_val = cc->token_val;
-            hash_entry_t *save_he = cc->hash_entry;
-            char save_buf[CUR_STR_BUF_SIZE];
-            memcpy(save_buf, cc->cur_str_buf, sizeof(cc->cur_str_buf));
+            char label_name[CUR_STR_BUF_SIZE];
+            memcpy(label_name, cc->cur_str_buf, sizeof(cc->cur_str_buf));
+            lex_mark_t m;
+            lex_save(cc, &m);
 
             cc->no_pmt++;
             lex(cc);
@@ -2686,7 +2426,7 @@ static void _prs_stmt_impl(compiler_ctx_t *cc, u32 cmp_flags)
             if (cc->token == TOK_COLON)
             {
                 lex(cc);  /* consume ':' */
-                code_misc_t *cm = _find_or_create_label(cc, save_buf);
+                code_misc_t *cm = _find_or_create_label(cc, label_name);
                 if (cm)
                 {
                     if (cm->val)
@@ -2700,12 +2440,7 @@ static void _prs_stmt_impl(compiler_ctx_t *cc, u32 cmp_flags)
             }
 
             /* Not a label -- restore lexer state */
-            cc->pos = save_pos;
-            cc->line_num = save_line;
-            cc->token = save_tok;
-            cc->token_val = save_val;
-            cc->hash_entry = save_he;
-            memcpy(cc->cur_str_buf, save_buf, sizeof(cc->cur_str_buf));
+            lex_restore(cc, &m);
         }
     }
 
@@ -2803,6 +2538,22 @@ static bool _hotpatch_sig_abi_eq(const hash_fun_t *a, const hash_fun_t *b)
     return pa == pb;
 }
 
+static void _free_fun_payload(hash_fun_t *f)
+{
+    lang_free_member_list(f->member_lst);
+    f->member_lst = (0);
+    lang_free_debug_info(f->dbg);
+    f->dbg = (0);
+    free(f->doc);
+    f->doc = (0);
+    free(f->label_offsets);
+    f->label_offsets = (0);
+    free(f->inline_body);
+    f->inline_body = (0);
+    free(f->reloc_offsets);
+    f->reloc_offsets = (0);
+}
+
 /* ==================================================================== */
 /* prs_fun -- parse function definition (TempleOS PrsFun model)         */
 /* ==================================================================== */
@@ -2829,7 +2580,7 @@ void prs_fun(compiler_ctx_t *cc)
     }
 
     /* Parse return type */
-    hash_class_t *ret_type = _parse_type_spec(cc);
+    hash_class_t *ret_type = prs_type_spec(cc);
     if (!ret_type)
     {
         lang_error(cc, "expected return type");
@@ -2905,12 +2656,7 @@ void prs_fun(compiler_ctx_t *cc)
             cc->active_switch = outer_switch;
             return;
         }
-        size_t nlen = strlen(reg_name) + 1;
-        hf->str = (char *)malloc(nlen);
-        if (hf->str)
-        {
-            memcpy(hf->str, reg_name, nlen);
-        }
+        hf->str = kstrdup(reg_name);
         hf->type = HTT_FUN;
         hf->src_line = cc->line_num;
         hf->src_file = cc->filename;
@@ -2975,7 +2721,7 @@ void prs_fun(compiler_ctx_t *cc)
         }
 
         /* Parse parameter type */
-        hash_class_t *param_type = _parse_type_spec(cc);
+        hash_class_t *param_type = prs_type_spec(cc);
         if (!param_type)
         {
             lang_error(cc, "expected parameter type");
@@ -3000,12 +2746,7 @@ void prs_fun(compiler_ctx_t *cc)
             break;
         }
 
-        size_t plen = strlen(cc->cur_str_buf) + 1;
-        param->str = (char *)malloc(plen);
-        if (param->str)
-        {
-            memcpy(param->str, cc->cur_str_buf, plen);
-        }
+        param->str = kstrdup(cc->cur_str_buf);
         param->member_class = param_type;
         if (param_type->member_lst && param_type->ptr_stars_cnt == 0
             && param_type->size > 8)
@@ -3028,15 +2769,7 @@ void prs_fun(compiler_ctx_t *cc)
         member_lst_t *loc = (member_lst_t *)calloc(1, sizeof(member_lst_t));
         if (loc)
         {
-            if (param->str)
-            {
-                size_t llen = strlen(param->str) + 1;
-                loc->str = (char *)malloc(llen);
-                if (loc->str)
-                {
-                    memcpy(loc->str, param->str, llen);
-                }
-            }
+            loc->str = kstrdup(param->str);
             loc->member_class = param_type;
             loc->size = param->size;
             loc->offset = param->offset;
@@ -3050,17 +2783,11 @@ void prs_fun(compiler_ctx_t *cc)
         if (cc->token == TOK_ASSIGN)
         {
             lex(cc);
-            i64 code_sz = 0;
-            void *dft_code = lex_expression_to_bin(cc, &code_sz);
-            if (dft_code)
+            i64 dft_val = 0;
+            if (_prs_eval_const_i64(cc, &dft_val, true))
             {
-                if (code_sz > 0)
-                {
-                    typedef i64 (*dft_fn)(void);
-                    param->dft_val = ((dft_fn)dft_code)();
-                    param->flags |= MLF_DFT_AVAILABLE;
-                }
-                _free_jit_code(cc, dft_code);
+                param->dft_val = dft_val;
+                param->flags |= MLF_DFT_AVAILABLE;
             }
         }
 
@@ -3106,7 +2833,7 @@ void prs_fun(compiler_ctx_t *cc)
     if (cc->token == TOK_COLON)
     {
         lex(cc);
-        hash_class_t *anno_ret = _parse_type_spec(cc);
+        hash_class_t *anno_ret = prs_type_spec(cc);
         if (anno_ret)
         {
             hf->return_class = anno_ret;
@@ -3445,9 +3172,9 @@ void prs_fun(compiler_ctx_t *cc)
     {
         u32 end_ln = close_brace_line ? close_brace_line : cc->last_end_line;
         prs_retire_scoped_locals(cc, (0), 0);
-        _free_debug_info(hf->dbg);
+        lang_free_debug_info(hf->dbg);
         hf->dbg = prs_build_debug_info(cc->dbg_locals, enter_node->ic_line, end_ln);
-        _free_member_list(cc->dbg_locals);
+        lang_free_member_list(cc->dbg_locals);
         cc->dbg_locals = (0);
     }
 
@@ -3489,158 +3216,103 @@ void prs_fun(compiler_ctx_t *cc)
     {
         if (cc->error_cnt > 0 || !exe)
         {
-            _free_member_list(stage_hf.member_lst);
-            stage_hf.member_lst = (0);
-            _free_debug_info(stage_hf.dbg);
-            stage_hf.dbg = (0);
-            if (stage_hf.doc)
-            {
-                free(stage_hf.doc);
-                stage_hf.doc = (0);
-            }
-            if (stage_hf.label_offsets)
-            {
-                free(stage_hf.label_offsets);
-                stage_hf.label_offsets = (0);
-            }
-            if (stage_hf.inline_body)
-            {
-                free(stage_hf.inline_body);
-                stage_hf.inline_body = (0);
-            }
-            if (exe)
-            {
-                _free_jit_code(cc, exe);
-                exe = (0);
-            }
+            goto fail_stage;
         }
-        else
+
+        task_t *target = cc->target_task
+                       ? (task_t *)cc->target_task
+                       : task_current();
+        retired_code_node_t *rc = (retired_code_node_t *)malloc(
+            sizeof(retired_code_node_t));
+        if (!rc || !target)
         {
-            task_t *target = cc->target_task
-                           ? (task_t *)cc->target_task
-                           : task_current();
-            retired_code_node_t *rc = (retired_code_node_t *)malloc(
-                sizeof(retired_code_node_t));
-            if (!rc || !target)
-            {
-                if (rc)
-                {
-                    free(rc);
-                }
-                lang_error(cc, "out of memory retiring old function code");
-                _free_member_list(stage_hf.member_lst);
-                stage_hf.member_lst = (0);
-                _free_debug_info(stage_hf.dbg);
-                stage_hf.dbg = (0);
-                if (stage_hf.doc)
-                {
-                    free(stage_hf.doc);
-                    stage_hf.doc = (0);
-                }
-                if (stage_hf.label_offsets)
-                {
-                    free(stage_hf.label_offsets);
-                    stage_hf.label_offsets = (0);
-                }
-                if (stage_hf.inline_body)
-                {
-                    free(stage_hf.inline_body);
-                    stage_hf.inline_body = (0);
-                }
-                _free_jit_code(cc, exe);
-                exe = (0);
-            }
-            else
-            {
-                void         *old_addr    = existing_hf->exe_addr;
-                u32           old_size    = existing_hf->code_size;
-                member_lst_t *old_members = existing_hf->member_lst;
-                char         *old_doc     = (0);
-                u32          *old_labels  = existing_hf->label_offsets;
-                ic_node_t    *old_inline  = existing_hf->inline_body;
-
-                rc->code_ptr  = old_addr;
-                rc->code_size = old_size;
-                rc->func_seq  = existing_hf->seq;
-                rc->dbg       = existing_hf->dbg;
-
-                u64 irq_flags = cpu_save_cli();
-
-                rc->next = target->retired_code;
-                target->retired_code = rc;
-
-                existing_hf->exe_addr        = stage_hf.exe_addr;
-                existing_hf->code_size       = stage_hf.code_size;
-                existing_hf->src_line        = stage_hf.src_line;
-                existing_hf->src_file        = stage_hf.src_file;
-                existing_hf->member_lst      = stage_hf.member_lst;
-                existing_hf->arg_cnt         = stage_hf.arg_cnt;
-                existing_hf->dbg             = stage_hf.dbg;
-                existing_hf->flags           = stage_hf.flags;
-                existing_hf->return_class    = stage_hf.return_class;
-                existing_hf->size            = stage_hf.size;
-                existing_hf->va_save_off     = stage_hf.va_save_off;
-                existing_hf->va_pos_off      = stage_hf.va_pos_off;
-                existing_hf->label_offsets   = stage_hf.label_offsets;
-                existing_hf->label_count     = stage_hf.label_count;
-                existing_hf->inline_body     = stage_hf.inline_body;
-                existing_hf->inline_body_cnt = stage_hf.inline_body_cnt;
-                existing_hf->inline_frame    = stage_hf.inline_frame;
-                if (stage_hf.doc)
-                {
-                    old_doc = existing_hf->doc;
-                    existing_hf->doc = stage_hf.doc;
-                }
-
-                if (old_size >= 12
-                    && (!g_dbg_session
-                        || g_dbg_session->stop_reason == DBG_STOP_NONE
-                        || g_dbg_session->stopped_addr < (u64)old_addr
-                        || g_dbg_session->stopped_addr >= (u64)old_addr + 12))
-                {
-                    volatile u8 *p = (volatile u8 *)old_addr;
-                    u64 target_addr = (u64)(uintptr_t)exe;
-                    p[0] = 0x48;
-                    p[1] = 0xB8;
-                    for (u32 bi = 0; bi < 8; bi++)
-                    {
-                        p[2 + bi] = (u8)((target_addr >> (bi * 8)) & 0xFF);
-                    }
-                    p[10] = 0xFF;
-                    p[11] = 0xE0;
-                }
-
-                cc->hotpatched_fun      = existing_hf;
-                cc->hotpatched_old_addr = (u64)(uintptr_t)old_addr;
-                cc->hotpatched_old_size = old_size;
-
-                cpu_restore_flags(irq_flags);
-
-                _free_member_list(old_members);
-                if (old_doc)
-                {
-                    free(old_doc);
-                }
-                if (old_labels)
-                {
-                    free(old_labels);
-                }
-                if (old_inline)
-                {
-                    free(old_inline);
-                }
-            }
+            free(rc);
+            lang_error(cc, "out of memory retiring old function code");
+            goto fail_stage;
         }
+
+        void         *old_addr    = existing_hf->exe_addr;
+        u32           old_size    = existing_hf->code_size;
+        member_lst_t *old_members = existing_hf->member_lst;
+        char         *old_doc     = (0);
+        u32          *old_labels  = existing_hf->label_offsets;
+        ic_node_t    *old_inline  = existing_hf->inline_body;
+
+        rc->code_ptr  = old_addr;
+        rc->code_size = old_size;
+        rc->func_seq  = existing_hf->seq;
+        rc->dbg       = existing_hf->dbg;
+
+        u64 irq_flags = cpu_save_cli();
+
+        rc->next = target->retired_code;
+        target->retired_code = rc;
+
+        existing_hf->exe_addr        = stage_hf.exe_addr;
+        existing_hf->code_size       = stage_hf.code_size;
+        existing_hf->src_line        = stage_hf.src_line;
+        existing_hf->src_file        = stage_hf.src_file;
+        existing_hf->member_lst      = stage_hf.member_lst;
+        existing_hf->arg_cnt         = stage_hf.arg_cnt;
+        existing_hf->dbg             = stage_hf.dbg;
+        existing_hf->flags           = stage_hf.flags;
+        existing_hf->return_class    = stage_hf.return_class;
+        existing_hf->size            = stage_hf.size;
+        existing_hf->va_save_off     = stage_hf.va_save_off;
+        existing_hf->va_pos_off      = stage_hf.va_pos_off;
+        existing_hf->label_offsets   = stage_hf.label_offsets;
+        existing_hf->label_count     = stage_hf.label_count;
+        existing_hf->inline_body     = stage_hf.inline_body;
+        existing_hf->inline_body_cnt = stage_hf.inline_body_cnt;
+        existing_hf->inline_frame    = stage_hf.inline_frame;
+        if (stage_hf.doc)
+        {
+            old_doc = existing_hf->doc;
+            existing_hf->doc = stage_hf.doc;
+        }
+
+        if (old_size >= 12
+            && (!g_dbg_session
+                || g_dbg_session->stop_reason == DBG_STOP_NONE
+                || g_dbg_session->stopped_addr < (u64)old_addr
+                || g_dbg_session->stopped_addr >= (u64)old_addr + 12))
+        {
+            volatile u8 *p = (volatile u8 *)old_addr;
+            u64 target_addr = (u64)(uintptr_t)exe;
+            p[0] = 0x48;
+            p[1] = 0xB8;
+            for (u32 bi = 0; bi < 8; bi++)
+            {
+                p[2 + bi] = (u8)((target_addr >> (bi * 8)) & 0xFF);
+            }
+            p[10] = 0xFF;
+            p[11] = 0xE0;
+        }
+
+        cc->hotpatched_fun      = existing_hf;
+        cc->hotpatched_old_addr = (u64)(uintptr_t)old_addr;
+        cc->hotpatched_old_size = old_size;
+
+        cpu_restore_flags(irq_flags);
+
+        lang_free_member_list(old_members);
+        free(old_doc);
+        free(old_labels);
+        free(old_inline);
+        goto done_fun;
     }
 
     /* Recursive calls keep the original address slot. Publish a staged
      * definition only once its signature, code and diagnostics are complete. */
-    if (has_body && !exe && !cc->error_cnt && !is_live_redef)
+    if (has_body && !exe && !cc->error_cnt)
     {
         lang_error(cc, "could not compile function '%s'", reg_name);
     }
-    bool failed = cc->error_cnt || (has_body && !exe);
-    if (is_fwd_fill && !failed)
+    if (cc->error_cnt || (has_body && !exe))
+    {
+        goto fail_stage;
+    }
+    if (is_fwd_fill)
     {
         hash_fun_t old = *existing_hf;
         hf->next = old.next;
@@ -3651,42 +3323,34 @@ void prs_fun(compiler_ctx_t *cc)
             old.doc = (0);
         }
         *existing_hf = *hf;
-        _free_member_list(old.member_lst);
-        _free_debug_info(old.dbg);
-        free(old.doc);
-        free(old.label_offsets);
-        free(old.inline_body);
-        free(old.reloc_offsets);
+        _free_fun_payload(&old);
     }
-    else if (!is_live_redef && failed)
+    goto done_fun;
+
+fail_stage:
+    if (!is_live_redef && !is_fwd_fill)
     {
-        if (!is_fwd_fill)
+        if (cc->hash_entry == (hash_entry_t *)hf)
         {
-            if (cc->hash_entry == (hash_entry_t *)hf)
-            {
-                cc->hash_entry = (0);
-            }
-            hash_unlink_entry((hash_entry_t *)hf, cc->global_syms);
-            free(hf->str);
+            cc->hash_entry = (0);
         }
-        _free_member_list(hf->member_lst);
-        _free_debug_info(hf->dbg);
-        free(hf->doc);
-        free(hf->label_offsets);
-        free(hf->inline_body);
-        free(hf->reloc_offsets);
-        if (exe)
-        {
-            _free_jit_code(cc, exe);
-        }
-        if (!is_fwd_fill)
-        {
-            free(hf);
-        }
+        hash_unlink_entry((hash_entry_t *)hf, cc->global_syms);
+        free(hf->str);
+    }
+    _free_fun_payload(hf);
+    if (exe)
+    {
+        lang_free_jit_code(cc, exe);
+        exe = (0);
+    }
+    if (!is_live_redef && !is_fwd_fill)
+    {
+        free(hf);
     }
 
+done_fun:
     /* Free local vars for this function */
-    _free_member_list(cc->local_vars);
+    lang_free_member_list(cc->local_vars);
 
     /* Free goto labels for this function */
     code_misc_t *gl = cc->goto_labels;
@@ -3752,11 +3416,18 @@ void prs_fun_call(compiler_ctx_t *cc)
     }
     lex(cc);
 
-    /* ==== Inline path: splice callee body IC instead of IC_CALL ==== */
+    /* Decide inline vs normal call path */
     bool can_inline_here = !(cc->flags & CCF_LIVE)
                            || (!(cc->flags & CCF_DEBUG) && hf && (hf->flags & Ff_FORCE_INLINE));
-    if (can_inline_here && hf && (hf->flags & Ff_INLINEABLE)
-        && hf->inline_body && hf->inline_body_cnt > 0 && !cc->no_inline)
+    bool is_inline = (can_inline_here && hf && (hf->flags & Ff_INLINEABLE)
+                      && hf->inline_body && hf->inline_body_cnt > 0 && !cc->no_inline);
+
+    const char *format_cursor = (0);
+    u32 arg_count = 0;
+    i64 inline_delta = 0;
+    member_lst_t *param = hf ? hf->member_lst : (0);
+
+    if (is_inline)
     {
         /* Remove the IC_IMM_I64 that loaded the function address */
         ic_node_t *addr_node = cc->ic_head.prev;
@@ -3768,113 +3439,151 @@ void prs_fun_call(compiler_ctx_t *cc)
         }
 
         /* Carve out space in caller's frame for the inlined function's locals */
-        i64 delta = cc->frame_min_offset;
+        inline_delta = cc->frame_min_offset;
         cc->frame_min_offset -= hf->inline_frame;
+    }
+    else if (hf && hf->return_class && hf->return_class->member_lst
+             && hf->return_class->ptr_stars_cnt == 0)
+    {
+        /* Sret caller-side: if callee returns a struct by value, inject hidden
+           pointer as first argument (before user args) */
+        i64 temp_sz = (hf->return_class->size + 7) & ~7;
+        cc->frame_min_offset -= temp_sz;
+        ic_add(cc, IC_LEA_LOCAL, (i64)(i32)cc->frame_min_offset, (0));
+        ic_add(cc, IC_PUSH_ARG, 0, (0));
+        arg_count = 1;
+    }
 
-        /* Parse arguments and store them to remapped callee param slots */
-        member_lst_t *iparam = hf->member_lst;
-
-        while (cc->token != TOK_RPAREN && cc->token != TOK_EOF)
+    while (cc->token != TOK_RPAREN && cc->token != TOK_EOF)
+    {
+        /* Empty arg position (leading/mid comma) or '_' placeholder -> use default */
+        bool is_placeholder = (cc->token == TOK_IDENT
+                               && cc->cur_str_buf[0] == '_'
+                               && cc->cur_str_buf[1] == '\0');
+        if (cc->token == TOK_COMMA || is_placeholder)
         {
-            /* Empty arg position: leading/mid comma -> use default */
-            if (cc->token == TOK_COMMA)
+            i64 dft = (param && (param->flags & MLF_DFT_AVAILABLE)) ? param->dft_val : 0;
+            ic_add(cc, IC_IMM_I64, dft, (0));
+            cc->last_expr_class = param ? param->member_class : (0);
+            if (is_placeholder)
             {
-                if (iparam && (iparam->flags & MLF_DFT_AVAILABLE))
-                {
-                    ic_add(cc, IC_IMM_I64, iparam->dft_val, (0));
-                }
-                else
-                {
-                    ic_add(cc, IC_IMM_I64, 0, (0));
-                }
-                cc->last_expr_class = iparam ? iparam->member_class : (0);
-            }
-            else if (cc->token == TOK_IDENT && cc->cur_str_buf[0] == '_'
-                     && cc->cur_str_buf[1] == '\0')
-            {
-                if (iparam && (iparam->flags & MLF_DFT_AVAILABLE))
-                {
-                    ic_add(cc, IC_IMM_I64, iparam->dft_val, (0));
-                }
-                else
-                {
-                    ic_add(cc, IC_IMM_I64, 0, (0));
-                }
-                cc->last_expr_class = iparam ? iparam->member_class : (0);
                 lex(cc);
+            }
+        }
+        else
+        {
+            bool old_nbc = cc->no_bare_call;
+            cc->no_bare_call = false;
+            cc->cur_arr_dim.cnt = 0;
+            cc->cur_arr_dim_idx = 0;
+            prs_expression(cc, 1);  /* PREC_ASSIGN */
+            cc->no_bare_call = old_nbc;
+        }
+
+        if (!is_inline)
+        {
+            if (!arg_count && hf && hf->str && !strcmp(hf->str, "printf")
+                && cc->ic_head.prev->ic_code == IC_STR_CONST)
+            {
+                format_cursor = (const char *)(uintptr_t)cc->ic_head.prev->ic_data;
             }
             else
             {
-                bool old_nbc = cc->no_bare_call;
-                cc->no_bare_call = false;
-                cc->cur_arr_dim.cnt = 0;
-                cc->cur_arr_dim_idx = 0;
-                prs_expression(cc, 1);
-                cc->no_bare_call = old_nbc;
+                check_format_arg(cc, &format_cursor);
             }
+        }
 
-            /* Struct by-value: copy to caller-owned temp */
-            _prs_copy_struct_arg(cc);
+        /* Struct by-value: copy to caller-owned temp so callee can't
+           mutate the original. RAX = source address after expression. */
+        _prs_copy_struct_arg(cc);
 
-            /* Implicit float conversion for typed scalar float/int params */
-            if (iparam && iparam->member_class
-                && (type_is_float(iparam->member_class)
-                    || (cc->last_expr_class && type_is_float(cc->last_expr_class))))
-            {
-                _emit_implicit_numeric_cast(cc, iparam->member_class);
-                cc->last_expr_class = iparam->member_class;
-            }
+        /* Implicit float conversion for typed params, and C varargs f32 -> f64 promotion */
+        if (param && param->member_class
+            && (type_is_float(param->member_class)
+                || (cc->last_expr_class && type_is_float(cc->last_expr_class))))
+        {
+            prs_emit_implicit_numeric_cast(cc, param->member_class);
+            cc->last_expr_class = param->member_class;
+        }
+        else if (!param && hf && (hf->flags & Ff_DOT_DOT_DOT)
+                 && cc->last_expr_class && cc->last_expr_class->ptr_stars_cnt == 0
+                 && cc->last_expr_class->raw_type == RT_F32)
+        {
+            hash_class_t *f64_cls = type_from_name("f64");
+            ic_add(cc, IC_TYPECAST, (i64)RT_F32, f64_cls);
+            cc->last_expr_class = f64_cls;
+        }
 
+        if (is_inline)
+        {
             /* Store arg to remapped callee param slot instead of IC_PUSH_ARG.
              * Preserve scalar/f64 member_class so regalloc can pin inlined params;
              * keep class=null for struct by-value params (raw pointer). */
-            if (iparam)
+            if (param)
             {
-                hash_class_t *pcls = (iparam->member_class
-                                      && iparam->member_class->member_lst
-                                      && iparam->member_class->ptr_stars_cnt == 0)
-                                     ? (0) : iparam->member_class;
-                ic_add(cc, IC_STORE_LOCAL, (i64)iparam->offset + delta, pcls);
-            }
-
-            if (iparam)
-            {
-                iparam = iparam->next;
-            }
-
-            if (cc->token == TOK_COMMA)
-            {
-                lex(cc);
-            }
-            else if (cc->token != TOK_RPAREN)
-            {
-                lang_error(cc, "expected ',' or ')' in argument list");
-                break;
+                hash_class_t *pcls = (param->member_class
+                                      && param->member_class->member_lst
+                                      && param->member_class->ptr_stars_cnt == 0)
+                                     ? (0) : param->member_class;
+                ic_add(cc, IC_STORE_LOCAL, (i64)param->offset + inline_delta, pcls);
             }
         }
-
-        /* Fill remaining defaulted params */
-        while (iparam && (iparam->flags & MLF_DFT_AVAILABLE))
+        else
         {
-            hash_class_t *pcls = (iparam->member_class
-                                  && iparam->member_class->member_lst
-                                  && iparam->member_class->ptr_stars_cnt == 0)
-                                 ? (0) : iparam->member_class;
-            ic_add(cc, IC_IMM_I64, iparam->dft_val, pcls);
-            ic_add(cc, IC_STORE_LOCAL, (i64)iparam->offset + delta, pcls);
-            iparam = iparam->next;
+            ic_add(cc, IC_PUSH_ARG, (i64)arg_count, cc->last_expr_class);
+            arg_count++;
         }
 
-        if (iparam && !(hf->flags & Ff_NO_SIG))
+        if (param)
         {
-            lang_error(cc, "too few arguments to '%s'", hf->str ? hf->str : "<fn>");
+            param = param->next;
         }
 
-        if (cc->token == TOK_RPAREN)
+        if (cc->token == TOK_COMMA)
         {
             lex(cc);
         }
+        else if (cc->token != TOK_RPAREN)
+        {
+            lang_error(cc, "expected ',' or ')' in argument list");
+            break;
+        }
+    }
 
+    /* Fill remaining defaulted params */
+    while (param && (param->flags & MLF_DFT_AVAILABLE))
+    {
+        if (is_inline)
+        {
+            hash_class_t *pcls = (param->member_class
+                                  && param->member_class->member_lst
+                                  && param->member_class->ptr_stars_cnt == 0)
+                                 ? (0) : param->member_class;
+            ic_add(cc, IC_IMM_I64, param->dft_val, pcls);
+            ic_add(cc, IC_STORE_LOCAL, (i64)param->offset + inline_delta, pcls);
+        }
+        else
+        {
+            ic_add(cc, IC_IMM_I64, param->dft_val, (0));
+            ic_add(cc, IC_PUSH_ARG, (i64)arg_count, param->member_class);
+            arg_count++;
+        }
+        param = param->next;
+    }
+
+    if (param && hf && !(hf->flags & Ff_NO_SIG))
+    {
+        lang_error(cc, "too few arguments to '%s'", hf->str ? hf->str : "<fn>");
+    }
+
+    if (cc->token == TOK_RPAREN)
+    {
+        lex(cc);
+    }
+
+    /* ==== Inline splice path ==== */
+    if (is_inline)
+    {
         /* Create fresh labels for any IC_LABEL nodes in the saved body */
         u16 bcnt = hf->inline_body_cnt;
         ic_node_t **new_labels = (ic_node_t **)calloc(bcnt, sizeof(ic_node_t *));
@@ -3918,7 +3627,7 @@ void prs_fun_call(compiler_ctx_t *cc)
             case IC_LOCAL_MM_:
             case IC_LOCAL__PP:
             case IC_LOCAL__MM:
-                ic_add(cc, src->ic_code, src->ic_data + delta, src->ic_class);
+                ic_add(cc, src->ic_code, src->ic_data + inline_delta, src->ic_class);
                 cc->ic_head.prev->ic_flags = src->ic_flags;
                 break;
 
@@ -4009,127 +3718,6 @@ void prs_fun_call(compiler_ctx_t *cc)
         return;
     }
 
-    const char *format_cursor = (0);
-    u32 arg_count = 0;
-    member_lst_t *param = hf ? hf->member_lst : (0);
-
-    /* Sret caller-side: if callee returns a struct by value, inject hidden
-       pointer as first argument (before user args) */
-    if (hf && hf->return_class && hf->return_class->member_lst
-        && hf->return_class->ptr_stars_cnt == 0)
-    {
-        i64 temp_sz = (hf->return_class->size + 7) & ~7;
-        cc->frame_min_offset -= temp_sz;
-        ic_add(cc, IC_LEA_LOCAL, (i64)(i32)cc->frame_min_offset, (0));
-        ic_add(cc, IC_PUSH_ARG, 0, (0));
-        arg_count = 1;
-    }
-
-    while (cc->token != TOK_RPAREN && cc->token != TOK_EOF)
-    {
-        /* Empty arg position: leading/mid comma → use default (TempleOS model) */
-        if (cc->token == TOK_COMMA)
-        {
-            if (param && (param->flags & MLF_DFT_AVAILABLE))
-            {
-                ic_add(cc, IC_IMM_I64, param->dft_val, (0));
-            }
-            else
-            {
-                ic_add(cc, IC_IMM_I64, 0, (0));
-            }
-            cc->last_expr_class = param ? param->member_class : (0);
-        }
-        /* Default placeholder: '_' */
-        else if (cc->token == TOK_IDENT && cc->cur_str_buf[0] == '_' && cc->cur_str_buf[1] == '\0')
-        {
-            if (param && (param->flags & MLF_DFT_AVAILABLE))
-            {
-                ic_add(cc, IC_IMM_I64, param->dft_val, (0));
-            }
-            else
-            {
-                ic_add(cc, IC_IMM_I64, 0, (0));
-            }
-            cc->last_expr_class = param ? param->member_class : (0);
-            lex(cc);
-        }
-        else
-        {
-            bool old_nbc = cc->no_bare_call;
-            cc->no_bare_call = false;
-            cc->cur_arr_dim.cnt = 0;
-            cc->cur_arr_dim_idx = 0;
-            prs_expression(cc, 1);  /* PREC_ASSIGN */
-            cc->no_bare_call = old_nbc;
-        }
-
-        if (!arg_count && hf && hf->str && !strcmp(hf->str, "printf")
-            && cc->ic_head.prev->ic_code == IC_STR_CONST)
-        {
-            format_cursor = (const char *)(uintptr_t)cc->ic_head.prev->ic_data;
-        }
-        else { check_format_arg(cc, &format_cursor); }
-
-        /* Struct by-value: copy to caller-owned temp so callee can't
-           mutate the original.  RAX = source address after expression. */
-        _prs_copy_struct_arg(cc);
-
-        /* Implicit float conversion for typed params, and C varargs f32 -> f64 promotion */
-        if (param && param->member_class
-            && (type_is_float(param->member_class)
-                || (cc->last_expr_class && type_is_float(cc->last_expr_class))))
-        {
-            _emit_implicit_numeric_cast(cc, param->member_class);
-            cc->last_expr_class = param->member_class;
-        }
-        else if (!param && hf && (hf->flags & Ff_DOT_DOT_DOT)
-                 && cc->last_expr_class && cc->last_expr_class->ptr_stars_cnt == 0
-                 && cc->last_expr_class->raw_type == RT_F32)
-        {
-            hash_class_t *f64_cls = type_from_name("f64");
-            ic_add(cc, IC_TYPECAST, (i64)RT_F32, f64_cls);
-            cc->last_expr_class = f64_cls;
-        }
-
-        ic_add(cc, IC_PUSH_ARG, (i64)arg_count, cc->last_expr_class);
-        arg_count++;
-
-        if (param)
-        {
-            param = param->next;
-        }
-
-        if (cc->token == TOK_COMMA)
-        {
-            lex(cc);
-        }
-        else if (cc->token != TOK_RPAREN)
-        {
-            lang_error(cc, "expected ',' or ')' in argument list");
-            break;
-        }
-    }
-
-    /* Fill remaining defaulted params */
-    while (param && (param->flags & MLF_DFT_AVAILABLE))
-    {
-        ic_add(cc, IC_IMM_I64, param->dft_val, (0));
-        ic_add(cc, IC_PUSH_ARG, (i64)arg_count, param->member_class);
-        arg_count++;
-        param = param->next;
-    }
-
-    if (param && hf && !(hf->flags & Ff_NO_SIG))
-    {
-        lang_error(cc, "too few arguments to '%s'", hf->str ? hf->str : "<fn>");
-    }
-
-    if (cc->token == TOK_RPAREN)
-    {
-        lex(cc);
-    }
-
     /* Emit call IC -- use INDIRECT2 for forward refs and live non-C calls */
     if (hf && (cc->flags & CCF_LIVE) && !(hf->flags & Ff_C_IMPORT))
     {
@@ -4162,7 +3750,7 @@ void prs_fun_call(compiler_ctx_t *cc)
 
 void prs_glbl_var_lst(compiler_ctx_t *cc)
 {
-    hash_class_t *var_type = _parse_type_spec(cc);
+    hash_class_t *var_type = prs_type_spec(cc);
     if (!var_type)
     {
         lang_error(cc, "unknown type in global declaration");
@@ -4193,12 +3781,7 @@ void prs_glbl_var_lst(compiler_ctx_t *cc)
         const char *gv_name = _ns_mangle(cc, cc->cur_str_buf, gv_mangled,
                                          sizeof(gv_mangled));
 
-        size_t nlen = strlen(gv_name) + 1;
-        gv->str = (char *)malloc(nlen);
-        if (gv->str)
-        {
-            memcpy(gv->str, gv_name, nlen);
-        }
+        gv->str = kstrdup(gv_name);
         gv->type = HTT_GLBL_VAR;
         gv->src_line = cc->line_num;
         gv->src_file = cc->filename;
@@ -4207,40 +3790,10 @@ void prs_glbl_var_lst(compiler_ctx_t *cc)
         lex(cc);
 
         /* Optional array dimensions: ident[N] or ident[] */
-        u32 arr_size = 0;
-        bool is_array = false;
-        if (cc->token == TOK_LBRACKET)
-        {
-            lex(cc);
-            is_array = true;
-            if (cc->token == TOK_RBRACKET)
-            {
-                lex(cc);
-                arr_size = 0;  /* inferred from initializer */
-            }
-            else
-            {
-                i64 code_sz = 0;
-                void *code = lex_expression_to_bin(cc, &code_sz);
-                i64 count = 0;
-                if (code)
-                {
-                    typedef i64 (*eval_fn)(void);
-                    count = ((eval_fn)code)();
-                    _free_jit_code(cc, code);
-                }
-                if (count < 1)
-                {
-                    lang_error(cc, "array size must be >= 1");
-                    count = 1;
-                }
-                if (cc->token == TOK_RBRACKET)
-                {
-                    lex(cc);
-                }
-                arr_size = (u32)count;
-            }
-        }
+        array_dim_t gdim = { 0 };
+        prs_array_dims(cc, &gdim, 1, true);
+        bool is_array = (gdim.cnt > 0);
+        u32 arr_size = is_array ? gdim.sizes[0] : 0;
 
         /* Allocate persistent data storage */
         i64 data_size;
@@ -4398,7 +3951,7 @@ void prs_glbl_var_lst(compiler_ctx_t *cc)
                      && var_type->ptr_stars_cnt == 0 && cc->token == TOK_LBRACE)
             {
                 lex(cc);  /* consume '{' */
-                _prs_struct_brace_init(cc, 0, var_type, (u8 *)gv->data_addr);
+                prs_struct_brace_init(cc, 0, var_type, (u8 *)gv->data_addr);
             }
             else
             {
@@ -4532,7 +4085,7 @@ void prs_namespace(compiler_ctx_t *cc)
         {
             if (cc->flags & CCF_HOTPATCH)
             {
-                _free_jit_code(cc, code);
+                lang_free_jit_code(cc, code);
             }
             else
             {
@@ -4544,7 +4097,7 @@ void prs_namespace(compiler_ctx_t *cc)
                 ((jit_fn)code)();
                 if (!(cc->flags & CCF_LIVE) && !cc->stmt_map)
                 {
-                    _free_jit_code(cc, code);
+                    lang_free_jit_code(cc, code);
                 }
             }
         }
@@ -4669,7 +4222,7 @@ static void _prs_class_members(compiler_ctx_t *cc,
                 hash_class_t *sub_cls = (hash_class_t *)calloc(1, sizeof(hash_class_t));
                 if (!sub_cls)
                 {
-                    _free_member_list(sub_head);
+                    lang_free_member_list(sub_head);
                     break;
                 }
 
@@ -4685,12 +4238,7 @@ static void _prs_class_members(compiler_ctx_t *cc,
                     snprintf(anon_name, sizeof(anon_name), "__anon_%u", ++_anon_cls_seq);
                 }
 
-                size_t anlen = strlen(anon_name) + 1;
-                sub_cls->str = (char *)malloc(anlen);
-                if (sub_cls->str)
-                {
-                    memcpy(sub_cls->str, anon_name, anlen);
-                }
+                sub_cls->str = kstrdup(anon_name);
                 sub_cls->type = HTT_CLASS;
                 sub_cls->raw_type = RT_STRUCT;
                 sub_cls->member_lst = sub_head;
@@ -4730,7 +4278,7 @@ static void _prs_class_members(compiler_ctx_t *cc,
         }
         else
         {
-            m_type = _parse_type_spec(cc);
+            m_type = prs_type_spec(cc);
         }
 
         if (!m_type)
@@ -4756,76 +4304,16 @@ static void _prs_class_members(compiler_ctx_t *cc,
             break;
         }
 
-        size_t mlen = strlen(cc->cur_str_buf) + 1;
-        m->str = (char *)malloc(mlen);
-        if (m->str)
-        {
-            memcpy(m->str, cc->cur_str_buf, mlen);
-        }
+        m->str = kstrdup(cc->cur_str_buf);
         m->member_class = m_type;
         m->size = m_type->size;
 
         lex(cc);
 
-        /* Check for array member: name[size] */
-        if (cc->token == TOK_LBRACKET)
+        /* Check for array member: name[size]... */
+        prs_array_dims(cc, &m->dim, ARRAY_MAX_DIMS, false);
+        if (m->dim.cnt > 0)
         {
-            lex(cc);
-            i64 code_sz = 0;
-            void *code = lex_expression_to_bin(cc, &code_sz);
-            i64 arr_count = 0;
-            if (code)
-            {
-                typedef i64 (*eval_fn)(void);
-                arr_count = ((eval_fn)code)();
-                _free_jit_code(cc, code);
-            }
-            if (arr_count < 1)
-            {
-                lang_error(cc, "array size must be >= 1");
-                arr_count = 1;
-            }
-            if (cc->token != TOK_RBRACKET)
-            {
-                lang_error(cc, "expected ']'");
-            }
-            else
-            {
-                lex(cc);
-            }
-            m->dim.cnt = 1;
-            m->dim.sizes[0] = (u32)arr_count;
-
-            /* Multi-dimensional: parse additional [N] */
-            while (cc->token == TOK_LBRACKET && m->dim.cnt < 8)
-            {
-                lex(cc);
-                i64 csz = 0;
-                void *cd = lex_expression_to_bin(cc, &csz);
-                i64 dcnt = 0;
-                if (cd)
-                {
-                    typedef i64 (*eval_fn)(void);
-                    dcnt = ((eval_fn)cd)();
-                    _free_jit_code(cc, cd);
-                }
-                if (dcnt < 1)
-                {
-                    lang_error(cc, "array dimension must be >= 1");
-                    dcnt = 1;
-                }
-                if (cc->token != TOK_RBRACKET)
-                {
-                    lang_error(cc, "expected ']'");
-                }
-                else
-                {
-                    lex(cc);
-                }
-                m->dim.sizes[m->dim.cnt] = (u32)dcnt;
-                m->dim.cnt++;
-            }
-
             /* Compute total size */
             i64 total_elems = 1;
             for (u32 d = 0; d < m->dim.cnt; d++)
@@ -4900,12 +4388,7 @@ void prs_class(compiler_ctx_t *cc)
         {
             return;
         }
-        size_t nlen = strlen(cls_name) + 1;
-        cls->str = (char *)malloc(nlen);
-        if (cls->str)
-        {
-            memcpy(cls->str, cls_name, nlen);
-        }
+        cls->str = kstrdup(cls_name);
         cls->type = HTT_CLASS;
         cls->raw_type = RT_STRUCT;
         cls->src_line = cc->line_num;
@@ -4923,7 +4406,7 @@ void prs_class(compiler_ctx_t *cc)
         lex(cc);
 
         /* Free existing members if re-defining */
-        _free_member_list(cls->member_lst);
+        lang_free_member_list(cls->member_lst);
         cls->member_lst = (0);
 
         member_lst_t *tail = (0);
@@ -5014,12 +4497,7 @@ void prs_enum(compiler_ctx_t *cc)
         const char *ev_name = _ns_mangle(cc, cc->cur_str_buf, ev_mangled,
                                          sizeof(ev_mangled));
 
-        size_t nlen = strlen(ev_name) + 1;
-        gv->str = (char *)malloc(nlen);
-        if (gv->str)
-        {
-            memcpy(gv->str, ev_name, nlen);
-        }
+        gv->str = kstrdup(ev_name);
         gv->type = HTT_GLBL_VAR | HTT_CONST_VAL;
         gv->src_line = cc->line_num;
         gv->src_file = cc->filename;
@@ -5031,13 +4509,7 @@ void prs_enum(compiler_ctx_t *cc)
         if (cc->token == TOK_ASSIGN)
         {
             lex(cc);
-            i64 code_size = 0;
-            void *init_code = lex_expression_to_bin(cc, &code_size);
-            if (init_code && code_size > 0)
-            {
-                typedef i64 (*init_fn)(void);
-                val = ((init_fn)init_code)();
-            }
+            _prs_eval_const_i64(cc, &val, true);
         }
 
         gv->data_addr = calloc(1, sizeof(i64));
@@ -5080,12 +4552,7 @@ void prs_enum(compiler_ctx_t *cc)
         hash_class_t *cls = (hash_class_t *)calloc(1, sizeof(hash_class_t));
         if (cls)
         {
-            size_t nlen2 = strlen(en_name) + 1;
-            cls->str = (char *)malloc(nlen2);
-            if (cls->str)
-            {
-                memcpy(cls->str, en_name, nlen2);
-            }
+            cls->str = kstrdup(en_name);
             cls->type = HTT_CLASS;
             cls->raw_type = RT_I64;
             cls->size = 8;

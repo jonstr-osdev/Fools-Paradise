@@ -14,7 +14,7 @@
 
 extern void fool_diag_bind(compiler_ctx_t *cc);
 
-void lang_error(compiler_ctx_t *cc, const char *fmt, ...)
+static void _lang_diag(compiler_ctx_t *cc, bool is_warn, const char *fmt, va_list ap)
 {
     task_t *_t = task_current();
     u8 _saved_chan = _t ? _t->active_chan : 0;
@@ -29,15 +29,21 @@ void lang_error(compiler_ctx_t *cc, const char *fmt, ...)
         printf("%s:%d: ", cc->filename, cc->line_num);
         dbg_printf("%s:%d: ", cc->filename, cc->line_num);
     }
-    cprintf(COL_RED, "error: ");
-    dbg_printf("error: ");
-    va_list ap;
-    va_start(ap, fmt);
+    if (is_warn)
+    {
+        cprintf(COL_YELLOW, "warning: ");
+        dbg_printf("warning: ");
+    }
+    else
+    {
+        cprintf(COL_RED, "error: ");
+        dbg_printf("error: ");
+    }
+    va_list ap2;
+    va_copy(ap2, ap);
     vprintf(fmt, ap);
-    va_end(ap);
-    va_start(ap, fmt);
-    dbg_vprintf(fmt, ap);
-    va_end(ap);
+    dbg_vprintf(fmt, ap2);
+    va_end(ap2);
     fool_diag_bind(cc);
     printf("\n");
     dbg_printf("\r\n");
@@ -48,44 +54,29 @@ void lang_error(compiler_ctx_t *cc, const char *fmt, ...)
     }
     if (cc)
     {
-        cc->error_cnt++;
+        if (is_warn)
+        {
+            cc->warning_cnt++;
+        }
+        else
+        {
+            cc->error_cnt++;
+        }
     }
+}
+
+void lang_error(compiler_ctx_t *cc, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    _lang_diag(cc, false, fmt, ap);
+    va_end(ap);
 }
 
 void lang_warn(compiler_ctx_t *cc, const char *fmt, ...)
 {
-    task_t *_t = task_current();
-    u8 _saved_chan = _t ? _t->active_chan : 0;
-    u8 _saved_fg   = _t ? _t->sink[TASK_CHAN_ERR].fg : 0;
-    if (_t)
-    {
-        _t->active_chan = TASK_CHAN_ERR;
-        _t->sink[TASK_CHAN_ERR].fg = 0x04; /* COLOR_ERROR (red) -- warnings also red for now */
-    }
-    if (cc && cc->filename)
-    {
-        printf("%s:%d: ", cc->filename, cc->line_num);
-        dbg_printf("%s:%d: ", cc->filename, cc->line_num);
-    }
-    cprintf(COL_YELLOW, "warning: ");
-    dbg_printf("warning: ");
     va_list ap;
     va_start(ap, fmt);
-    vprintf(fmt, ap);
+    _lang_diag(cc, true, fmt, ap);
     va_end(ap);
-    va_start(ap, fmt);
-    dbg_vprintf(fmt, ap);
-    va_end(ap);
-    fool_diag_bind(cc);
-    printf("\n");
-    dbg_printf("\r\n");
-    if (_t)
-    {
-        _t->active_chan = _saved_chan;
-        _t->sink[TASK_CHAN_ERR].fg = _saved_fg;
-    }
-    if (cc)
-    {
-        cc->warning_cnt++;
-    }
 }

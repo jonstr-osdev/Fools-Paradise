@@ -139,30 +139,6 @@ static bool ab_resolve(asmb_t *a, compiler_ctx_t *cc)
     return true;
 }
 
-/* Conditional-jump opcode table: returns 2nd byte of 0F 8x encoding, or -1 */
-static int parse_jcc(const char *mnem)
-{
-    if (strcmp(mnem, "jo")   == 0) { return 0x80; }
-    if (strcmp(mnem, "jno")  == 0) { return 0x81; }
-    if (strcmp(mnem, "jb")   == 0 || strcmp(mnem, "jc")   == 0 ||
-        strcmp(mnem, "jnae") == 0) { return 0x82; }
-    if (strcmp(mnem, "jnb")  == 0 || strcmp(mnem, "jnc")  == 0 ||
-        strcmp(mnem, "jae")  == 0) { return 0x83; }
-    if (strcmp(mnem, "je")   == 0 || strcmp(mnem, "jz")   == 0) { return 0x84; }
-    if (strcmp(mnem, "jne")  == 0 || strcmp(mnem, "jnz")  == 0) { return 0x85; }
-    if (strcmp(mnem, "jbe")  == 0 || strcmp(mnem, "jna")  == 0) { return 0x86; }
-    if (strcmp(mnem, "ja")   == 0 || strcmp(mnem, "jnbe") == 0) { return 0x87; }
-    if (strcmp(mnem, "js")   == 0) { return 0x88; }
-    if (strcmp(mnem, "jns")  == 0) { return 0x89; }
-    if (strcmp(mnem, "jp")   == 0) { return 0x8A; }
-    if (strcmp(mnem, "jnp")  == 0) { return 0x8B; }
-    if (strcmp(mnem, "jl")   == 0 || strcmp(mnem, "jnge") == 0) { return 0x8C; }
-    if (strcmp(mnem, "jge")  == 0 || strcmp(mnem, "jnl")  == 0) { return 0x8D; }
-    if (strcmp(mnem, "jle")  == 0 || strcmp(mnem, "jng")  == 0) { return 0x8E; }
-    if (strcmp(mnem, "jg")   == 0 || strcmp(mnem, "jnle") == 0) { return 0x8F; }
-    return -1;
-}
-
 /* ------------------------------------------------------------------ */
 /* Tokenizer (whitespace-separated tokens per line)                   */
 /* ------------------------------------------------------------------ */
@@ -170,6 +146,20 @@ static inline bool _is_ws(char c)     { return c == ' ' || c == '\t' || c == '\r
 static inline bool _is_digit(char c)  { return c >= '0' && c <= '9'; }
 static inline bool _is_xdigit(char c) { return _is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
 static inline char _to_lower(char c)  { return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c; }
+
+static bool _strieq(const char *a, const char *b)
+{
+    while (*a && *b)
+    {
+        if (_to_lower(*a) != _to_lower(*b))
+        {
+            return false;
+        }
+        a++;
+        b++;
+    }
+    return *a == *b;
+}
 
 typedef struct {
     const char *src;
@@ -194,18 +184,6 @@ static void skip_ws(asm_lex_t *l)
 }
 
 static void skip_to_eol(asm_lex_t *l)
-{
-    while (l->pos < l->end && l->src[l->pos] != '\n')
-    {
-        l->pos++;
-    }
-    if (l->pos < l->end)
-    {
-        l->pos++;
-    }
-}
-
-static void advance_line(asm_lex_t *l)
 {
     while (l->pos < l->end && l->src[l->pos] != '\n')
     {
@@ -279,66 +257,82 @@ static bool next_tok(asm_lex_t *l)
 }
 
 /* ------------------------------------------------------------------ */
-/* Register lookup                                                    */
+/* Register & condition-code lookup (shared tables from lang.h)       */
 /* ------------------------------------------------------------------ */
-static int parse_reg64(const char *s)
+static int parse_name_tbl(const char *s, const char *const *tbl, int count)
 {
-    static const struct { const char *name; int num; } regs[] = {
-        {"rax",0}, {"rcx",1}, {"rdx",2}, {"rbx",3},
-        {"rsp",4}, {"rbp",5}, {"rsi",6}, {"rdi",7},
-        {"r8",8},  {"r9",9},  {"r10",10},{"r11",11},
-        {"r12",12},{"r13",13},{"r14",14},{"r15",15},
-    };
-    for (int i = 0; i < 16; i++)
+    for (int i = 0; i < count; i++)
     {
-        if (strcmp(s, regs[i].name) == 0)
+        if (_strieq(s, tbl[i]))
         {
-            return regs[i].num;
+            return i;
         }
     }
     return -1;
+}
+
+static int parse_reg64(const char *s)
+{
+    return parse_name_tbl(s, g_x86_reg64_names, 16);
 }
 
 static int parse_reg32(const char *s)
 {
-    static const struct { const char *name; int num; } regs[] = {
-        {"eax",0},  {"ecx",1},  {"edx",2},  {"ebx",3},
-        {"esp",4},  {"ebp",5},  {"esi",6},  {"edi",7},
-        {"r8d",8},  {"r9d",9},  {"r10d",10},{"r11d",11},
-        {"r12d",12},{"r13d",13},{"r14d",14},{"r15d",15},
-    };
-    for (int i = 0; i < 16; i++)
+    return parse_name_tbl(s, g_x86_reg32_names, 16);
+}
+
+static int parse_gpr(const char *s, bool *is64)
+{
+    int r = parse_reg64(s);
+    if (r >= 0)
     {
-        if (strcmp(s, regs[i].name) == 0)
+        *is64 = true;
+        return r;
+    }
+    r = parse_reg32(s);
+    if (r >= 0)
+    {
+        *is64 = false;
+        return r;
+    }
+    return -1;
+}
+
+/* Conditional-jump opcode table: returns 2nd byte of 0F 8x encoding, or -1 */
+static int parse_jcc(const char *mnem)
+{
+    if (_to_lower(mnem[0]) != 'j')
+    {
+        return -1;
+    }
+    const char *cc = mnem + 1;
+    int idx = parse_name_tbl(cc, g_x86_cc_names, 16);
+    if (idx >= 0)
+    {
+        return 0x80 + idx;
+    }
+    static const struct { const char *alias; u8 op; } cc_aliases[] = {
+        { "c",   0x82 }, { "nae", 0x82 },
+        { "nb",  0x83 }, { "nc",  0x83 },
+        { "z",   0x84 }, { "nz",  0x85 },
+        { "na",  0x86 }, { "nbe", 0x87 },
+        { "nge", 0x8C }, { "nl",  0x8D },
+        { "ng",  0x8E }, { "nle", 0x8F },
+    };
+    for (u32 i = 0; i < sizeof(cc_aliases) / sizeof(cc_aliases[0]); i++)
+    {
+        if (_strieq(cc, cc_aliases[i].alias))
         {
-            return regs[i].num;
+            return cc_aliases[i].op;
         }
     }
     return -1;
 }
 
-static int parse_xmm(const char *s)
+static int parse_vec_reg(const char *s, char pfx)
 {
-    if (s[0] != 'x' || s[1] != 'm' || s[2] != 'm' || !_is_digit(s[3]))
-    {
-        return -1;
-    }
-    int n = s[3] - '0';
-    if (s[4] == '\0')
-    {
-        return n;
-    }
-    if (_is_digit(s[4]) && s[5] == '\0')
-    {
-        n = n * 10 + (s[4] - '0');
-        return (n >= 0 && n <= 15) ? n : -1;
-    }
-    return -1;
-}
-
-static int parse_ymm(const char *s)
-{
-    if (s[0] != 'y' || s[1] != 'm' || s[2] != 'm' || !_is_digit(s[3]))
+    if (_to_lower(s[0]) != pfx || _to_lower(s[1]) != 'm'
+        || _to_lower(s[2]) != 'm' || !_is_digit(s[3]))
     {
         return -1;
     }
@@ -357,13 +351,13 @@ static int parse_ymm(const char *s)
 
 static int parse_vreg(const char *s, bool *is_ymm)
 {
-    int r = parse_ymm(s);
+    int r = parse_vec_reg(s, 'y');
     if (r >= 0)
     {
         *is_ymm = true;
         return r;
     }
-    r = parse_xmm(s);
+    r = parse_vec_reg(s, 'x');
     if (r >= 0)
     {
         *is_ymm = false;
@@ -431,9 +425,17 @@ static inline u8 rex_w(bool r, bool b)
     return (u8)(0x48 | (r ? 4 : 0) | (b ? 1 : 0));
 }
 
-static void emit_rr(asmb_t *a, u8 op, int dst, int src)
+static void emit_rex_opt(asmb_t *a, bool w, bool r, bool x, bool b)
 {
-    ab_emit(a, rex_w(src >= 8, dst >= 8));
+    if (w || r || x || b)
+    {
+        ab_emit(a, (u8)(0x40 | (w ? 8 : 0) | (r ? 4 : 0) | (x ? 2 : 0) | (b ? 1 : 0)));
+    }
+}
+
+static void emit_rr_w(asmb_t *a, bool is64, u8 op, int dst, int src)
+{
+    emit_rex_opt(a, is64, src >= 8, false, dst >= 8);
     ab_emit(a, op);
     ab_emit(a, (u8)(0xC0 | ((src & 7) << 3) | (dst & 7)));
 }
@@ -535,14 +537,14 @@ static int consume_size_kw(asm_lex_t *l)
 
 static bool _parse_index_reg(const char *name, mem_op_t *out)
 {
-    int r = parse_ymm(name);
+    int r = parse_vec_reg(name, 'y');
     if (r >= 0)
     {
         out->idx = r;
         out->vsib_ymm = true;
         return true;
     }
-    r = parse_xmm(name);
+    r = parse_vec_reg(name, 'x');
     if (r >= 0)
     {
         out->idx = r;
@@ -713,14 +715,11 @@ static void emit_modrm_mem(asmb_t *a, int reg_field, const mem_op_t *m)
     }
 }
 
-/* Emit REX.W + opcode + ModRM + optional SIB + displacement */
-static void emit_mem_op(asmb_t *a, u8 opcode, int reg_field, mem_op_t *m,
-                        const u8 *prefix, int prefix_len)
+/* Emit optional REX + prefix + opcode + ModRM + optional SIB + displacement */
+static void emit_mem_op_w(asmb_t *a, bool is64, u8 opcode, int reg_field,
+                          const mem_op_t *m, const u8 *prefix, int prefix_len)
 {
-    u8 rx = (u8)(0x48 | ((reg_field >= 8) ? 4 : 0)
-                      | ((m->idx >= 8) ? 2 : 0)
-                      | ((m->base >= 8) ? 1 : 0));
-    ab_emit(a, rx);
+    emit_rex_opt(a, is64, reg_field >= 8, m->idx >= 8, m->base >= 8);
 
     for (int i = 0; i < prefix_len; i++)
     {
@@ -812,6 +811,32 @@ static void emit_vex_rm(asmb_t *a, u8 map, u8 pp, int W, int L, u8 op,
     emit_modrm_mem(a, reg, m);
 }
 
+static void emit_simd_rr(asmb_t *a, bool is_vex, u8 map, u8 pp, int W, int L,
+                         u8 op, int reg, int vvvv, int rm)
+{
+    if (is_vex)
+    {
+        emit_vex_rr(a, map, pp, W, L, op, reg, vvvv, rm);
+    }
+    else
+    {
+        emit_sse_rr(a, pp, map, W, op, reg, rm);
+    }
+}
+
+static void emit_simd_rm(asmb_t *a, bool is_vex, u8 map, u8 pp, int W, int L,
+                         u8 op, int reg, int vvvv, const mem_op_t *m)
+{
+    if (is_vex)
+    {
+        emit_vex_rm(a, map, pp, W, L, op, reg, vvvv, m);
+    }
+    else
+    {
+        emit_sse_rm(a, pp, map, W, op, reg, m);
+    }
+}
+
 static bool _expect_comma_next(asm_lex_t *l)
 {
     if (!next_tok(l) || l->tok[0] != ',')
@@ -821,59 +846,33 @@ static bool _expect_comma_next(asm_lex_t *l)
     return next_tok(l);
 }
 
+#define SIMD_VEX_ONLY   0x01
+#define SIMD_SSE_ONLY   0x02
+#define SIMD_UNARY      0x04
+#define SIMD_IMM8       0x08
+#define SIMD_YMM_ONLY   0x10
+#define SIMD_XMM_SRC    0x20
+
+typedef struct {
+    const char *base_mnem;
+    u8          pp;
+    u8          mm;
+    u8          opc;
+    u8          flags;
+} simd_desc_t;
+
 static bool _asm_simd(const char *mnem, asm_lex_t *l, asmb_t *a, compiler_ctx_t *cc, bool *matched)
 {
     *matched = false;
-
-    /* Zero-operand SIMD / fence instructions */
-    if (strcmp(mnem, "sfence") == 0)
-    {
-        *matched = true;
-        ab_emit(a, 0x0F);
-        ab_emit(a, 0xAE);
-        ab_emit(a, 0xF8);
-        return true;
-    }
-    if (strcmp(mnem, "lfence") == 0)
-    {
-        *matched = true;
-        ab_emit(a, 0x0F);
-        ab_emit(a, 0xAE);
-        ab_emit(a, 0xE8);
-        return true;
-    }
-    if (strcmp(mnem, "mfence") == 0)
-    {
-        *matched = true;
-        ab_emit(a, 0x0F);
-        ab_emit(a, 0xAE);
-        ab_emit(a, 0xF0);
-        return true;
-    }
-    if (strcmp(mnem, "vzeroupper") == 0)
-    {
-        *matched = true;
-        ab_emit(a, 0xC5);
-        ab_emit(a, 0xF8);
-        ab_emit(a, 0x77);
-        return true;
-    }
-    if (strcmp(mnem, "vzeroall") == 0)
-    {
-        *matched = true;
-        ab_emit(a, 0xC5);
-        ab_emit(a, 0xFC);
-        ab_emit(a, 0x77);
-        return true;
-    }
+    bool is_vex = (mnem[0] == 'v');
+    const char *base = is_vex ? (mnem + 1) : mnem;
 
     /* ---- movd / movq / vmovd / vmovq ---- */
-    if (strcmp(mnem, "movd") == 0 || strcmp(mnem, "movq") == 0
-        || strcmp(mnem, "vmovd") == 0 || strcmp(mnem, "vmovq") == 0)
+    if (strcmp(base, "movd") == 0 || strcmp(base, "movq") == 0)
     {
         *matched = true;
-        bool is_vex = (mnem[0] == 'v');
-        bool is_q   = (mnem[strlen(mnem) - 1] == 'q');
+        bool is_q = (base[3] == 'q');
+        int W = is_q ? 1 : 0;
         if (!next_tok(l))
         {
             return false;
@@ -887,23 +886,16 @@ static bool _asm_simd(const char *mnem, asm_lex_t *l, asmb_t *a, compiler_ctx_t 
             {
                 return false;
             }
-            int sx = parse_xmm(l->tok);
+            int sx = parse_vec_reg(l->tok, 'x');
             if (sx < 0)
             {
                 return false;
             }
             u8 op = is_q ? 0xD6 : 0x7E;
-            if (is_vex)
-            {
-                emit_vex_rm(a, 1, 1, 0, 0, op, sx, 0, &m);
-            }
-            else
-            {
-                emit_sse_rm(a, 1, 1, 0, op, sx, &m);
-            }
+            emit_simd_rm(a, is_vex, 1, 1, 0, 0, op, sx, 0, &m);
             return true;
         }
-        int dx = parse_xmm(l->tok);
+        int dx = parse_vec_reg(l->tok, 'x');
         if (dx >= 0)
         {
             if (!_expect_comma_next(l))
@@ -913,107 +905,50 @@ static bool _asm_simd(const char *mnem, asm_lex_t *l, asmb_t *a, compiler_ctx_t 
             consume_size_kw(l);
             if (parse_mem(cc, l->tok, &m))
             {
-                if (is_q)
-                {
-                    if (is_vex)
-                    {
-                        emit_vex_rm(a, 1, 2, 0, 0, 0x7E, dx, 0, &m);
-                    }
-                    else
-                    {
-                        emit_sse_rm(a, 2, 1, 0, 0x7E, dx, &m);
-                    }
-                }
-                else
-                {
-                    if (is_vex)
-                    {
-                        emit_vex_rm(a, 1, 1, 0, 0, 0x6E, dx, 0, &m);
-                    }
-                    else
-                    {
-                        emit_sse_rm(a, 1, 1, 0, 0x6E, dx, &m);
-                    }
-                }
+                emit_simd_rm(a, is_vex, 1, is_q ? 2 : 1, 0, 0,
+                             is_q ? 0x7E : 0x6E, dx, 0, &m);
                 return true;
             }
-            int sx = parse_xmm(l->tok);
+            int sx = parse_vec_reg(l->tok, 'x');
             if (sx >= 0 && is_q)
             {
-                if (is_vex)
-                {
-                    emit_vex_rr(a, 1, 2, 0, 0, 0x7E, dx, 0, sx);
-                }
-                else
-                {
-                    emit_sse_rr(a, 2, 1, 0, 0x7E, dx, sx);
-                }
+                emit_simd_rr(a, is_vex, 1, 2, 0, 0, 0x7E, dx, 0, sx);
                 return true;
             }
-            int g = parse_reg32(l->tok);
-            if (g < 0)
-            {
-                g = parse_reg64(l->tok);
-            }
+            bool g64 = false;
+            int g = parse_gpr(l->tok, &g64);
             if (g < 0)
             {
                 return false;
             }
-            int W = is_q ? 1 : 0;
-            if (is_vex)
-            {
-                emit_vex_rr(a, 1, 1, W, 0, 0x6E, dx, 0, g);
-            }
-            else
-            {
-                emit_sse_rr(a, 1, 1, W, 0x6E, dx, g);
-            }
+            emit_simd_rr(a, is_vex, 1, 1, W, 0, 0x6E, dx, 0, g);
             return true;
         }
-        int dg = parse_reg32(l->tok);
-        if (dg < 0)
-        {
-            dg = parse_reg64(l->tok);
-        }
-        if (dg < 0)
+        bool dg64 = false;
+        int dg = parse_gpr(l->tok, &dg64);
+        if (dg < 0 || !_expect_comma_next(l))
         {
             return false;
         }
-        if (!_expect_comma_next(l))
-        {
-            return false;
-        }
-        int sx = parse_xmm(l->tok);
+        int sx = parse_vec_reg(l->tok, 'x');
         if (sx < 0)
         {
             return false;
         }
-        int W = is_q ? 1 : 0;
-        if (is_vex)
-        {
-            emit_vex_rr(a, 1, 1, W, 0, 0x7E, sx, 0, dg);
-        }
-        else
-        {
-            emit_sse_rr(a, 1, 1, W, 0x7E, sx, dg);
-        }
+        emit_simd_rr(a, is_vex, 1, 1, W, 0, 0x7E, sx, 0, dg);
         return true;
     }
 
     /* ---- movmskps / vmovmskps r32|r64, xmm|ymm ---- */
-    if (strcmp(mnem, "movmskps") == 0 || strcmp(mnem, "vmovmskps") == 0)
+    if (strcmp(base, "movmskps") == 0)
     {
         *matched = true;
-        bool is_vex = (mnem[0] == 'v');
         if (!next_tok(l))
         {
             return false;
         }
-        int dg = parse_reg32(l->tok);
-        if (dg < 0)
-        {
-            dg = parse_reg64(l->tok);
-        }
+        bool dg64 = false;
+        int dg = parse_gpr(l->tok, &dg64);
         if (dg < 0 || !_expect_comma_next(l))
         {
             return false;
@@ -1024,41 +959,26 @@ static bool _asm_simd(const char *mnem, asm_lex_t *l, asmb_t *a, compiler_ctx_t 
         {
             return false;
         }
-        if (is_vex)
-        {
-            emit_vex_rr(a, 1, 0, 0, is_ymm ? 1 : 0, 0x50, dg, 0, sv);
-        }
-        else
-        {
-            emit_sse_rr(a, 0, 1, 0, 0x50, dg, sv);
-        }
+        emit_simd_rr(a, is_vex, 1, 0, 0, is_ymm ? 1 : 0, 0x50, dg, 0, sv);
         return true;
     }
 
-    /* ---- SSE2 / AVX load-store moves (2-op) ---- */
+    /* ---- SSE2 / AVX load-store moves ---- */
     {
-        typedef struct { const char *name; bool vex; u8 pp; u8 ld; u8 st; } mv_t;
+        typedef struct { const char *name; u8 pp; u8 ld; u8 st; } mv_t;
         static const mv_t mvs[] = {
-            { "movups",   false, 0, 0x10, 0x11 },
-            { "movaps",   false, 0, 0x28, 0x29 },
-            { "movdqu",   false, 2, 0x6F, 0x7F },
-            { "movdqa",   false, 1, 0x6F, 0x7F },
-            { "movntdq",  false, 1, 0x00, 0xE7 },
-            { "movntps",  false, 0, 0x00, 0x2B },
-            { "movss",    false, 2, 0x10, 0x11 },
-            { "movsd",    false, 3, 0x10, 0x11 },
-            { "vmovups",  true,  0, 0x10, 0x11 },
-            { "vmovaps",  true,  0, 0x28, 0x29 },
-            { "vmovdqu",  true,  2, 0x6F, 0x7F },
-            { "vmovdqa",  true,  1, 0x6F, 0x7F },
-            { "vmovntdq", true,  1, 0x00, 0xE7 },
-            { "vmovntps", true,  0, 0x00, 0x2B },
-            { "vmovss",   true,  2, 0x10, 0x11 },
-            { "vmovsd",   true,  3, 0x10, 0x11 },
+            { "movups",  0, 0x10, 0x11 },
+            { "movaps",  0, 0x28, 0x29 },
+            { "movdqu",  2, 0x6F, 0x7F },
+            { "movdqa",  1, 0x6F, 0x7F },
+            { "movntdq", 1, 0x00, 0xE7 },
+            { "movntps", 0, 0x00, 0x2B },
+            { "movss",   2, 0x10, 0x11 },
+            { "movsd",   3, 0x10, 0x11 },
         };
         for (u32 i = 0; i < sizeof(mvs) / sizeof(mvs[0]); i++)
         {
-            if (strcmp(mnem, mvs[i].name) != 0)
+            if (strcmp(base, mvs[i].name) != 0)
             {
                 continue;
             }
@@ -1077,18 +997,11 @@ static bool _asm_simd(const char *mnem, asm_lex_t *l, asmb_t *a, compiler_ctx_t 
                 }
                 bool is_ymm = false;
                 int sv = parse_vreg(l->tok, &is_ymm);
-                if (sv < 0 || (!mvs[i].vex && is_ymm))
+                if (sv < 0 || (!is_vex && is_ymm))
                 {
                     return false;
                 }
-                if (mvs[i].vex)
-                {
-                    emit_vex_rm(a, 1, mvs[i].pp, 0, is_ymm ? 1 : 0, mvs[i].st, sv, 0, &m);
-                }
-                else
-                {
-                    emit_sse_rm(a, mvs[i].pp, 1, 0, mvs[i].st, sv, &m);
-                }
+                emit_simd_rm(a, is_vex, 1, mvs[i].pp, 0, is_ymm ? 1 : 0, mvs[i].st, sv, 0, &m);
                 return true;
             }
             if (mvs[i].ld == 0)
@@ -1097,21 +1010,14 @@ static bool _asm_simd(const char *mnem, asm_lex_t *l, asmb_t *a, compiler_ctx_t 
             }
             bool d_ymm = false;
             int dv = parse_vreg(l->tok, &d_ymm);
-            if (dv < 0 || (!mvs[i].vex && d_ymm) || !_expect_comma_next(l))
+            if (dv < 0 || (!is_vex && d_ymm) || !_expect_comma_next(l))
             {
                 return false;
             }
             consume_size_kw(l);
             if (parse_mem(cc, l->tok, &m))
             {
-                if (mvs[i].vex)
-                {
-                    emit_vex_rm(a, 1, mvs[i].pp, 0, d_ymm ? 1 : 0, mvs[i].ld, dv, 0, &m);
-                }
-                else
-                {
-                    emit_sse_rm(a, mvs[i].pp, 1, 0, mvs[i].ld, dv, &m);
-                }
+                emit_simd_rm(a, is_vex, 1, mvs[i].pp, 0, d_ymm ? 1 : 0, mvs[i].ld, dv, 0, &m);
                 return true;
             }
             bool s_ymm = false;
@@ -1121,7 +1027,7 @@ static bool _asm_simd(const char *mnem, asm_lex_t *l, asmb_t *a, compiler_ctx_t 
                 return false;
             }
             /* 3-op vmovss/vmovsd xmm, xmm, xmm */
-            if (mvs[i].vex && (strcmp(mnem, "vmovss") == 0 || strcmp(mnem, "vmovsd") == 0))
+            if (is_vex && (strcmp(base, "movss") == 0 || strcmp(base, "movsd") == 0))
             {
                 if (!d_ymm && next_tok(l) && l->tok[0] == ',')
                 {
@@ -1129,7 +1035,7 @@ static bool _asm_simd(const char *mnem, asm_lex_t *l, asmb_t *a, compiler_ctx_t 
                     {
                         return false;
                     }
-                    int s2 = parse_xmm(l->tok);
+                    int s2 = parse_vec_reg(l->tok, 'x');
                     if (s2 < 0)
                     {
                         return false;
@@ -1140,307 +1046,48 @@ static bool _asm_simd(const char *mnem, asm_lex_t *l, asmb_t *a, compiler_ctx_t 
                 emit_vex_rr(a, 1, mvs[i].pp, 0, 0, mvs[i].ld, dv, dv, sv);
                 return true;
             }
-            if (mvs[i].vex)
-            {
-                emit_vex_rr(a, 1, mvs[i].pp, 0, d_ymm ? 1 : 0, mvs[i].ld, dv, 0, sv);
-            }
-            else
-            {
-                emit_sse_rr(a, mvs[i].pp, 1, 0, mvs[i].ld, dv, sv);
-            }
+            emit_simd_rr(a, is_vex, 1, mvs[i].pp, 0, d_ymm ? 1 : 0, mvs[i].ld, dv, 0, sv);
             return true;
         }
     }
 
-    /* ---- VEX 2-op broadcast / unary / convert (vreg, vreg/m) ---- */
+    /* ---- SSE2 / VEX packed dword shifts: (v)pslld / (v)psrld / (v)psrad ---- */
+    if (strcmp(base, "pslld") == 0 || strcmp(base, "psrld") == 0 || strcmp(base, "psrad") == 0)
     {
-        typedef struct { const char *name; u8 map; u8 pp; u8 op; bool allow_xmm_for_ymm; } vu_t;
-        static const vu_t vus[] = {
-            { "vbroadcastss", 2, 1, 0x18, true  },
-            { "vpbroadcastd", 2, 1, 0x58, true  },
-            { "vsqrtps",      1, 0, 0x51, false },
-            { "vrsqrtps",     1, 0, 0x52, false },
-            { "vrcpps",       1, 0, 0x53, false },
-            { "vcvtdq2ps",    1, 0, 0x5B, false },
-            { "vcvttps2dq",   1, 2, 0x5B, false },
-            { "vcvtps2dq",    1, 1, 0x5B, false },
-        };
-        for (u32 i = 0; i < sizeof(vus) / sizeof(vus[0]); i++)
+        *matched = true;
+        u8 ext = (base[2] == 'l') ? 6 : (base[3] == 'l') ? 2 : 4;
+        u8 rop = (base[2] == 'l') ? 0xF2 : (base[3] == 'l') ? 0xD2 : 0xE2;
+        if (!next_tok(l))
         {
-            if (strcmp(mnem, vus[i].name) != 0)
-            {
-                continue;
-            }
-            *matched = true;
-            if (!next_tok(l))
-            {
-                return false;
-            }
-            bool d_ymm = false;
-            int dv = parse_vreg(l->tok, &d_ymm);
-            if (dv < 0 || !_expect_comma_next(l))
-            {
-                return false;
-            }
-            consume_size_kw(l);
-            mem_op_t m;
-            if (parse_mem(cc, l->tok, &m))
-            {
-                emit_vex_rm(a, vus[i].map, vus[i].pp, 0, d_ymm ? 1 : 0, vus[i].op, dv, 0, &m);
-                return true;
-            }
+            return false;
+        }
+        bool d_ymm = false;
+        int dv = parse_vreg(l->tok, &d_ymm);
+        if (dv < 0 || (!is_vex && d_ymm) || !_expect_comma_next(l))
+        {
+            return false;
+        }
+        int sv = dv;
+        if (is_vex)
+        {
             bool s_ymm = false;
-            int sv = parse_vreg(l->tok, &s_ymm);
-            if (sv < 0)
+            sv = parse_vreg(l->tok, &s_ymm);
+            if (sv < 0 || s_ymm != d_ymm || !_expect_comma_next(l))
             {
                 return false;
             }
-            if (!vus[i].allow_xmm_for_ymm && s_ymm != d_ymm)
-            {
-                return false;
-            }
-            if (vus[i].allow_xmm_for_ymm && s_ymm)
-            {
-                return false;
-            }
-            emit_vex_rr(a, vus[i].map, vus[i].pp, 0, d_ymm ? 1 : 0, vus[i].op, dv, 0, sv);
-            return true;
-        }
-    }
-
-    /* ---- VEX 2-op + imm8: vroundps, vpshufd, vpermilps ---- */
-    {
-        typedef struct { const char *name; u8 map; u8 pp; u8 op; } vui_t;
-        static const vui_t vuis[] = {
-            { "vroundps",  3, 1, 0x08 },
-            { "vpshufd",   1, 1, 0x70 },
-            { "vpermilps", 3, 1, 0x04 },
-        };
-        for (u32 i = 0; i < sizeof(vuis) / sizeof(vuis[0]); i++)
-        {
-            if (strcmp(mnem, vuis[i].name) != 0)
-            {
-                continue;
-            }
-            *matched = true;
-            if (!next_tok(l))
-            {
-                return false;
-            }
-            bool d_ymm = false;
-            int dv = parse_vreg(l->tok, &d_ymm);
-            if (dv < 0 || !_expect_comma_next(l))
-            {
-                return false;
-            }
-            consume_size_kw(l);
-            mem_op_t m;
-            bool is_mem = parse_mem(cc, l->tok, &m);
-            int sv = -1;
-            if (!is_mem)
-            {
-                bool s_ymm = false;
-                sv = parse_vreg(l->tok, &s_ymm);
-                if (sv < 0 || s_ymm != d_ymm)
-                {
-                    return false;
-                }
-            }
-            if (!_expect_comma_next(l))
-            {
-                return false;
-            }
-            i64 imm = 0;
-            if (!parse_imm(l->tok, &imm))
-            {
-                return false;
-            }
-            if (is_mem)
-            {
-                emit_vex_rm(a, vuis[i].map, vuis[i].pp, 0, d_ymm ? 1 : 0, vuis[i].op, dv, 0, &m);
-            }
-            else
-            {
-                emit_vex_rr(a, vuis[i].map, vuis[i].pp, 0, d_ymm ? 1 : 0, vuis[i].op, dv, 0, sv);
-            }
-            ab_emit(a, (u8)imm);
-            return true;
-        }
-    }
-
-    /* ---- vextractf128 xmm|m128, ymm, imm8 ---- */
-    if (strcmp(mnem, "vextractf128") == 0)
-    {
-        *matched = true;
-        if (!next_tok(l))
-        {
-            return false;
-        }
-        consume_size_kw(l);
-        mem_op_t m;
-        bool is_mem = parse_mem(cc, l->tok, &m);
-        int dx = -1;
-        if (!is_mem)
-        {
-            dx = parse_xmm(l->tok);
-            if (dx < 0)
-            {
-                return false;
-            }
-        }
-        if (!_expect_comma_next(l))
-        {
-            return false;
-        }
-        int sy = parse_ymm(l->tok);
-        if (sy < 0 || !_expect_comma_next(l))
-        {
-            return false;
-        }
-        i64 imm = 0;
-        if (!parse_imm(l->tok, &imm))
-        {
-            return false;
-        }
-        if (is_mem)
-        {
-            emit_vex_rm(a, 3, 1, 0, 1, 0x19, sy, 0, &m);
-        }
-        else
-        {
-            emit_vex_rr(a, 3, 1, 0, 1, 0x19, sy, 0, dx);
-        }
-        ab_emit(a, (u8)imm);
-        return true;
-    }
-
-    /* ---- vinsertf128 ymm, ymm, xmm|m128, imm8 ---- */
-    if (strcmp(mnem, "vinsertf128") == 0)
-    {
-        *matched = true;
-        if (!next_tok(l))
-        {
-            return false;
-        }
-        int dy = parse_ymm(l->tok);
-        if (dy < 0 || !_expect_comma_next(l))
-        {
-            return false;
-        }
-        int s1 = parse_ymm(l->tok);
-        if (s1 < 0 || !_expect_comma_next(l))
-        {
-            return false;
-        }
-        consume_size_kw(l);
-        mem_op_t m;
-        bool is_mem = parse_mem(cc, l->tok, &m);
-        int s2 = -1;
-        if (!is_mem)
-        {
-            s2 = parse_xmm(l->tok);
-            if (s2 < 0)
-            {
-                return false;
-            }
-        }
-        if (!_expect_comma_next(l))
-        {
-            return false;
-        }
-        i64 imm = 0;
-        if (!parse_imm(l->tok, &imm))
-        {
-            return false;
-        }
-        if (is_mem)
-        {
-            emit_vex_rm(a, 3, 1, 0, 1, 0x18, dy, s1, &m);
-        }
-        else
-        {
-            emit_vex_rr(a, 3, 1, 0, 1, 0x18, dy, s1, s2);
-        }
-        ab_emit(a, (u8)imm);
-        return true;
-    }
-
-    /* ---- vpgatherdd vreg, [base+vreg*scale+disp], vreg ---- */
-    if (strcmp(mnem, "vpgatherdd") == 0)
-    {
-        *matched = true;
-        if (!next_tok(l))
-        {
-            return false;
-        }
-        bool d_ymm = false;
-        int dv = parse_vreg(l->tok, &d_ymm);
-        if (dv < 0 || !_expect_comma_next(l))
-        {
-            return false;
-        }
-        consume_size_kw(l);
-        mem_op_t m;
-        if (!parse_mem(cc, l->tok, &m))
-        {
-            return false;
-        }
-        if (d_ymm ? !m.vsib_ymm : !m.vsib_xmm)
-        {
-            return false;
-        }
-        if (!_expect_comma_next(l))
-        {
-            return false;
-        }
-        bool m_ymm = false;
-        int mv = parse_vreg(l->tok, &m_ymm);
-        if (mv < 0 || m_ymm != d_ymm)
-        {
-            return false;
-        }
-        if (dv == m.idx || dv == mv || m.idx == mv)
-        {
-            lang_error(cc, "asm: vpgatherdd requires 3 distinct vector registers");
-            return false;
-        }
-        emit_vex_rm(a, 2, 1, 0, d_ymm ? 1 : 0, 0x90, dv, mv, &m);
-        return true;
-    }
-
-    /* ---- VEX shifts: vpslld / vpsrld / vpsrad (imm8 OR xmm/m128 count) ---- */
-    if (strcmp(mnem, "vpslld") == 0 || strcmp(mnem, "vpsrld") == 0 || strcmp(mnem, "vpsrad") == 0)
-    {
-        *matched = true;
-        u8 ext = (mnem[3] == 'l') ? 6 : (mnem[4] == 'l') ? 2 : 4;
-        u8 rop = (mnem[3] == 'l') ? 0xF2 : (mnem[4] == 'l') ? 0xD2 : 0xE2;
-        if (!next_tok(l))
-        {
-            return false;
-        }
-        bool d_ymm = false;
-        int dv = parse_vreg(l->tok, &d_ymm);
-        if (dv < 0 || !_expect_comma_next(l))
-        {
-            return false;
-        }
-        bool s_ymm = false;
-        int sv = parse_vreg(l->tok, &s_ymm);
-        if (sv < 0 || s_ymm != d_ymm || !_expect_comma_next(l))
-        {
-            return false;
         }
         consume_size_kw(l);
         mem_op_t m;
         if (parse_mem(cc, l->tok, &m))
         {
-            emit_vex_rm(a, 1, 1, 0, d_ymm ? 1 : 0, rop, dv, sv, &m);
+            emit_simd_rm(a, is_vex, 1, 1, 0, d_ymm ? 1 : 0, rop, dv, sv, &m);
             return true;
         }
-        int cx = parse_xmm(l->tok);
+        int cx = parse_vec_reg(l->tok, 'x');
         if (cx >= 0)
         {
-            emit_vex_rr(a, 1, 1, 0, d_ymm ? 1 : 0, rop, dv, sv, cx);
+            emit_simd_rr(a, is_vex, 1, 1, 0, d_ymm ? 1 : 0, rop, dv, sv, cx);
             return true;
         }
         i64 imm = 0;
@@ -1448,32 +1095,236 @@ static bool _asm_simd(const char *mnem, asm_lex_t *l, asmb_t *a, compiler_ctx_t 
         {
             return false;
         }
-        /* NDD form: vvvv = dst, reg = ext, rm = src */
-        emit_vex_rr(a, 1, 1, 0, d_ymm ? 1 : 0, 0x72, (int)ext, dv, sv);
+        emit_simd_rr(a, is_vex, 1, 1, 0, d_ymm ? 1 : 0, 0x72, (int)ext, dv, sv);
         ab_emit(a, (u8)imm);
         return true;
     }
 
-    /* ---- VEX 4-op blend: vblendvps / vpblendvb (vreg, vreg, vreg/m, vreg) ---- */
-    if (strcmp(mnem, "vblendvps") == 0 || strcmp(mnem, "vpblendvb") == 0)
+    /* ---- Special VEX-only forms with bespoke operand layouts ---- */
+    if (is_vex)
     {
+        /* vextractf128 xmm|m128, ymm, imm8 */
+        if (strcmp(base, "extractf128") == 0)
+        {
+            *matched = true;
+            if (!next_tok(l)) { return false; }
+            consume_size_kw(l);
+            mem_op_t m;
+            bool is_mem = parse_mem(cc, l->tok, &m);
+            int dx = -1;
+            if (!is_mem)
+            {
+                dx = parse_vec_reg(l->tok, 'x');
+                if (dx < 0) { return false; }
+            }
+            if (!_expect_comma_next(l)) { return false; }
+            int sy = parse_vec_reg(l->tok, 'y');
+            if (sy < 0 || !_expect_comma_next(l)) { return false; }
+            i64 imm = 0;
+            if (!parse_imm(l->tok, &imm)) { return false; }
+            if (is_mem)
+            {
+                emit_vex_rm(a, 3, 1, 0, 1, 0x19, sy, 0, &m);
+            }
+            else
+            {
+                emit_vex_rr(a, 3, 1, 0, 1, 0x19, sy, 0, dx);
+            }
+            ab_emit(a, (u8)imm);
+            return true;
+        }
+
+        /* vinsertf128 ymm, ymm, xmm|m128, imm8 */
+        if (strcmp(base, "insertf128") == 0)
+        {
+            *matched = true;
+            if (!next_tok(l)) { return false; }
+            int dy = parse_vec_reg(l->tok, 'y');
+            if (dy < 0 || !_expect_comma_next(l)) { return false; }
+            int s1 = parse_vec_reg(l->tok, 'y');
+            if (s1 < 0 || !_expect_comma_next(l)) { return false; }
+            consume_size_kw(l);
+            mem_op_t m;
+            bool is_mem = parse_mem(cc, l->tok, &m);
+            int s2 = -1;
+            if (!is_mem)
+            {
+                s2 = parse_vec_reg(l->tok, 'x');
+                if (s2 < 0) { return false; }
+            }
+            if (!_expect_comma_next(l)) { return false; }
+            i64 imm = 0;
+            if (!parse_imm(l->tok, &imm)) { return false; }
+            if (is_mem)
+            {
+                emit_vex_rm(a, 3, 1, 0, 1, 0x18, dy, s1, &m);
+            }
+            else
+            {
+                emit_vex_rr(a, 3, 1, 0, 1, 0x18, dy, s1, s2);
+            }
+            ab_emit(a, (u8)imm);
+            return true;
+        }
+
+        /* vpgatherdd vreg, [base+vreg*scale+disp], vreg */
+        if (strcmp(base, "pgatherdd") == 0)
+        {
+            *matched = true;
+            if (!next_tok(l)) { return false; }
+            bool d_ymm = false;
+            int dv = parse_vreg(l->tok, &d_ymm);
+            if (dv < 0 || !_expect_comma_next(l)) { return false; }
+            consume_size_kw(l);
+            mem_op_t m;
+            if (!parse_mem(cc, l->tok, &m)) { return false; }
+            if (d_ymm ? !m.vsib_ymm : !m.vsib_xmm) { return false; }
+            if (!_expect_comma_next(l)) { return false; }
+            bool m_ymm = false;
+            int mv = parse_vreg(l->tok, &m_ymm);
+            if (mv < 0 || m_ymm != d_ymm) { return false; }
+            if (dv == m.idx || dv == mv || m.idx == mv)
+            {
+                lang_error(cc, "asm: vpgatherdd requires 3 distinct vector registers");
+                return false;
+            }
+            emit_vex_rm(a, 2, 1, 0, d_ymm ? 1 : 0, 0x90, dv, mv, &m);
+            return true;
+        }
+
+        /* vblendvps / vpblendvb vreg, vreg, vreg/m, vreg */
+        if (strcmp(base, "blendvps") == 0 || strcmp(base, "pblendvb") == 0)
+        {
+            *matched = true;
+            u8 op = (base[0] == 'b') ? 0x4A : 0x4C;
+            if (!next_tok(l)) { return false; }
+            bool d_ymm = false;
+            int dv = parse_vreg(l->tok, &d_ymm);
+            if (dv < 0 || !_expect_comma_next(l)) { return false; }
+            bool s1_ymm = false;
+            int s1 = parse_vreg(l->tok, &s1_ymm);
+            if (s1 < 0 || s1_ymm != d_ymm || !_expect_comma_next(l)) { return false; }
+            consume_size_kw(l);
+            mem_op_t m;
+            bool is_mem = parse_mem(cc, l->tok, &m);
+            int s2 = -1;
+            if (!is_mem)
+            {
+                bool s2_ymm = false;
+                s2 = parse_vreg(l->tok, &s2_ymm);
+                if (s2 < 0 || s2_ymm != d_ymm) { return false; }
+            }
+            if (!_expect_comma_next(l)) { return false; }
+            bool m_ymm = false;
+            int mv = parse_vreg(l->tok, &m_ymm);
+            if (mv < 0 || m_ymm != d_ymm) { return false; }
+            if (is_mem)
+            {
+                emit_vex_rm(a, 3, 1, 0, d_ymm ? 1 : 0, op, dv, s1, &m);
+            }
+            else
+            {
+                emit_vex_rr(a, 3, 1, 0, d_ymm ? 1 : 0, op, dv, s1, s2);
+            }
+            ab_emit(a, (u8)(mv << 4));
+            return true;
+        }
+    }
+
+    /* ---- Unified SSE2 / SSE4.1 / AVX / AVX2 / FMA3 descriptor table ---- */
+    static const simd_desc_t simd_descs[] = {
+        /* Broadcast / unary / convert (2-op in both SSE and VEX) */
+        { "broadcastss", 1, 2, 0x18, SIMD_VEX_ONLY | SIMD_UNARY | SIMD_XMM_SRC },
+        { "pbroadcastd", 1, 2, 0x58, SIMD_VEX_ONLY | SIMD_UNARY | SIMD_XMM_SRC },
+        { "sqrtps",      0, 1, 0x51, SIMD_UNARY },
+        { "rsqrtps",     0, 1, 0x52, SIMD_UNARY },
+        { "rcpps",       0, 1, 0x53, SIMD_UNARY },
+        { "cvtdq2ps",    0, 1, 0x5B, SIMD_UNARY },
+        { "cvttps2dq",   2, 1, 0x5B, SIMD_UNARY },
+        { "cvtps2dq",    1, 1, 0x5B, SIMD_UNARY },
+
+        /* Unary + imm8 */
+        { "roundps",     1, 3, 0x08, SIMD_UNARY | SIMD_IMM8 },
+        { "pshufd",      1, 1, 0x70, SIMD_UNARY | SIMD_IMM8 },
+        { "permilps",    1, 3, 0x04, SIMD_VEX_ONLY | SIMD_UNARY | SIMD_IMM8 },
+
+        /* Binary (2-op SSE, 3-op VEX) + imm8 */
+        { "cmpps",       0, 1, 0xC2, SIMD_IMM8 },
+        { "shufps",      0, 1, 0xC6, SIMD_IMM8 },
+        { "perm2f128",   1, 3, 0x06, SIMD_VEX_ONLY | SIMD_IMM8 | SIMD_YMM_ONLY },
+
+        /* Binary ALU (2-op SSE, 3-op VEX) */
+        { "addps",       0, 1, 0x58, 0 }, { "subps",       0, 1, 0x5C, 0 },
+        { "mulps",       0, 1, 0x59, 0 }, { "divps",       0, 1, 0x5E, 0 },
+        { "minps",       0, 1, 0x5D, 0 }, { "maxps",       0, 1, 0x5F, 0 },
+        { "andps",       0, 1, 0x54, 0 }, { "andnps",      0, 1, 0x55, 0 },
+        { "orps",        0, 1, 0x56, 0 }, { "xorps",       0, 1, 0x57, 0 },
+        { "unpcklps",    0, 1, 0x14, 0 }, { "unpckhps",    0, 1, 0x15, 0 },
+        { "movhlps",     0, 1, 0x12, 0 }, { "movlhps",     0, 1, 0x16, 0 },
+        { "paddd",       1, 1, 0xFE, 0 }, { "psubd",       1, 1, 0xFA, 0 },
+        { "pmulld",      1, 2, 0x40, 0 }, { "pminsd",      1, 2, 0x39, 0 },
+        { "pmaxsd",      1, 2, 0x3D, 0 }, { "pcmpgtd",     1, 1, 0x66, 0 },
+        { "pcmpeqd",     1, 1, 0x76, 0 }, { "pand",        1, 1, 0xDB, 0 },
+        { "pandn",       1, 1, 0xDF, 0 }, { "por",         1, 1, 0xEB, 0 },
+        { "pxor",        1, 1, 0xEF, 0 }, { "punpckldq",   1, 1, 0x62, 0 },
+        { "punpckhdq",   1, 1, 0x6A, 0 }, { "packusdw",    1, 2, 0x2B, 0 },
+        { "packuswb",    1, 1, 0x67, 0 },
+
+        /* AVX2 variable shifts & FMA3 (VEX-only 3-op) */
+        { "psllvd",      1, 2, 0x47, SIMD_VEX_ONLY },
+        { "psrlvd",      1, 2, 0x45, SIMD_VEX_ONLY },
+        { "psravd",      1, 2, 0x46, SIMD_VEX_ONLY },
+        { "fmadd132ps",  1, 2, 0x98, SIMD_VEX_ONLY },
+        { "fmadd213ps",  1, 2, 0xA8, SIMD_VEX_ONLY },
+        { "fmadd231ps",  1, 2, 0xB8, SIMD_VEX_ONLY },
+        { "fmsub132ps",  1, 2, 0x9A, SIMD_VEX_ONLY },
+        { "fmsub213ps",  1, 2, 0xAA, SIMD_VEX_ONLY },
+        { "fmsub231ps",  1, 2, 0xBA, SIMD_VEX_ONLY },
+        { "fnmadd132ps", 1, 2, 0x9C, SIMD_VEX_ONLY },
+        { "fnmadd213ps", 1, 2, 0xAC, SIMD_VEX_ONLY },
+        { "fnmadd231ps", 1, 2, 0xBC, SIMD_VEX_ONLY },
+
+        /* Legacy scalar single-precision SSE (SSE-only 2-op) */
+        { "addss",       2, 1, 0x58, SIMD_SSE_ONLY },
+        { "subss",       2, 1, 0x5C, SIMD_SSE_ONLY },
+        { "mulss",       2, 1, 0x59, SIMD_SSE_ONLY },
+        { "divss",       2, 1, 0x5E, SIMD_SSE_ONLY },
+    };
+
+    for (u32 i = 0; i < sizeof(simd_descs) / sizeof(simd_descs[0]); i++)
+    {
+        const simd_desc_t *d = &simd_descs[i];
+        if (strcmp(base, d->base_mnem) != 0)
+        {
+            continue;
+        }
+        if (((d->flags & SIMD_VEX_ONLY) && !is_vex)
+            || ((d->flags & SIMD_SSE_ONLY) && is_vex))
+        {
+            continue;
+        }
         *matched = true;
-        u8 op = (mnem[1] == 'b') ? 0x4A : 0x4C;
         if (!next_tok(l))
         {
             return false;
         }
         bool d_ymm = false;
         int dv = parse_vreg(l->tok, &d_ymm);
-        if (dv < 0 || !_expect_comma_next(l))
+        if (dv < 0 || (!is_vex && d_ymm)
+            || ((d->flags & SIMD_YMM_ONLY) && !d_ymm)
+            || !_expect_comma_next(l))
         {
             return false;
         }
-        bool s1_ymm = false;
-        int s1 = parse_vreg(l->tok, &s1_ymm);
-        if (s1 < 0 || s1_ymm != d_ymm || !_expect_comma_next(l))
+        int s1 = 0;
+        if (is_vex && !(d->flags & SIMD_UNARY))
         {
-            return false;
+            bool s1_ymm = false;
+            s1 = parse_vreg(l->tok, &s1_ymm);
+            if (s1 < 0 || s1_ymm != d_ymm || !_expect_comma_next(l))
+            {
+                return false;
+            }
         }
         consume_size_kw(l);
         mem_op_t m;
@@ -1483,319 +1334,36 @@ static bool _asm_simd(const char *mnem, asm_lex_t *l, asmb_t *a, compiler_ctx_t 
         {
             bool s2_ymm = false;
             s2 = parse_vreg(l->tok, &s2_ymm);
-            if (s2 < 0 || s2_ymm != d_ymm)
+            if (s2 < 0)
+            {
+                return false;
+            }
+            if ((d->flags & SIMD_XMM_SRC) ? s2_ymm : (s2_ymm != d_ymm))
             {
                 return false;
             }
         }
-        if (!_expect_comma_next(l))
+        i64 imm = 0;
+        if (d->flags & SIMD_IMM8)
         {
-            return false;
-        }
-        bool m_ymm = false;
-        int mv = parse_vreg(l->tok, &m_ymm);
-        if (mv < 0 || m_ymm != d_ymm)
-        {
-            return false;
+            if (!_expect_comma_next(l) || !parse_imm(l->tok, &imm))
+            {
+                return false;
+            }
         }
         if (is_mem)
         {
-            emit_vex_rm(a, 3, 1, 0, d_ymm ? 1 : 0, op, dv, s1, &m);
+            emit_simd_rm(a, is_vex, d->mm, d->pp, 0, d_ymm ? 1 : 0, d->opc, dv, s1, &m);
         }
         else
         {
-            emit_vex_rr(a, 3, 1, 0, d_ymm ? 1 : 0, op, dv, s1, s2);
+            emit_simd_rr(a, is_vex, d->mm, d->pp, 0, d_ymm ? 1 : 0, d->opc, dv, s1, s2);
         }
-        ab_emit(a, (u8)(mv << 4));
-        return true;
-    }
-
-    /* ---- VEX 3-op + imm8: vcmpps, vshufps, vperm2f128 ---- */
-    {
-        typedef struct { const char *name; u8 map; u8 pp; u8 op; bool ymm_only; } v3i_t;
-        static const v3i_t v3is[] = {
-            { "vcmpps",     1, 0, 0xC2, false },
-            { "vshufps",    1, 0, 0xC6, false },
-            { "vperm2f128", 3, 1, 0x06, true  },
-        };
-        for (u32 i = 0; i < sizeof(v3is) / sizeof(v3is[0]); i++)
+        if (d->flags & SIMD_IMM8)
         {
-            if (strcmp(mnem, v3is[i].name) != 0)
-            {
-                continue;
-            }
-            *matched = true;
-            if (!next_tok(l))
-            {
-                return false;
-            }
-            bool d_ymm = false;
-            int dv = parse_vreg(l->tok, &d_ymm);
-            if (dv < 0 || (v3is[i].ymm_only && !d_ymm) || !_expect_comma_next(l))
-            {
-                return false;
-            }
-            bool s1_ymm = false;
-            int s1 = parse_vreg(l->tok, &s1_ymm);
-            if (s1 < 0 || s1_ymm != d_ymm || !_expect_comma_next(l))
-            {
-                return false;
-            }
-            consume_size_kw(l);
-            mem_op_t m;
-            bool is_mem = parse_mem(cc, l->tok, &m);
-            int s2 = -1;
-            if (!is_mem)
-            {
-                bool s2_ymm = false;
-                s2 = parse_vreg(l->tok, &s2_ymm);
-                if (s2 < 0 || s2_ymm != d_ymm)
-                {
-                    return false;
-                }
-            }
-            if (!_expect_comma_next(l))
-            {
-                return false;
-            }
-            i64 imm = 0;
-            if (!parse_imm(l->tok, &imm))
-            {
-                return false;
-            }
-            if (is_mem)
-            {
-                emit_vex_rm(a, v3is[i].map, v3is[i].pp, 0, d_ymm ? 1 : 0, v3is[i].op, dv, s1, &m);
-            }
-            else
-            {
-                emit_vex_rr(a, v3is[i].map, v3is[i].pp, 0, d_ymm ? 1 : 0, v3is[i].op, dv, s1, s2);
-            }
             ab_emit(a, (u8)imm);
-            return true;
         }
-    }
-
-    /* ---- VEX 3-op ALU / FMA3 (vreg, vreg, vreg/m) ---- */
-    {
-        typedef struct { const char *name; u8 map; u8 pp; u8 op; } v3_t;
-        static const v3_t v3s[] = {
-            { "vaddps",      1, 0, 0x58 }, { "vsubps",      1, 0, 0x5C },
-            { "vmulps",      1, 0, 0x59 }, { "vdivps",      1, 0, 0x5E },
-            { "vminps",      1, 0, 0x5D }, { "vmaxps",      1, 0, 0x5F },
-            { "vandps",      1, 0, 0x54 }, { "vandnps",     1, 0, 0x55 },
-            { "vorps",       1, 0, 0x56 }, { "vxorps",      1, 0, 0x57 },
-            { "vunpcklps",   1, 0, 0x14 }, { "vunpckhps",   1, 0, 0x15 },
-            { "vmovhlps",    1, 0, 0x12 }, { "vmovlhps",    1, 0, 0x16 },
-            { "vpaddd",      1, 1, 0xFE }, { "vpsubd",      1, 1, 0xFA },
-            { "vpmulld",     2, 1, 0x40 }, { "vpminsd",     2, 1, 0x39 },
-            { "vpmaxsd",     2, 1, 0x3D }, { "vpcmpgtd",    1, 1, 0x66 },
-            { "vpcmpeqd",    1, 1, 0x76 }, { "vpand",       1, 1, 0xDB },
-            { "vpandn",      1, 1, 0xDF }, { "vpor",        1, 1, 0xEB },
-            { "vpxor",       1, 1, 0xEF }, { "vpunpckldq",  1, 1, 0x62 },
-            { "vpunpckhdq",  1, 1, 0x6A }, { "vpackusdw",   2, 1, 0x2B },
-            { "vpackuswb",   1, 1, 0x67 }, { "vpsllvd",     2, 1, 0x47 },
-            { "vpsrlvd",     2, 1, 0x45 }, { "vpsravd",     2, 1, 0x46 },
-            { "vfmadd132ps", 2, 1, 0x98 }, { "vfmadd213ps", 2, 1, 0xA8 },
-            { "vfmadd231ps", 2, 1, 0xB8 }, { "vfmsub132ps", 2, 1, 0x9A },
-            { "vfmsub213ps", 2, 1, 0xAA }, { "vfmsub231ps", 2, 1, 0xBA },
-            { "vfnmadd132ps",2, 1, 0x9C }, { "vfnmadd213ps",2, 1, 0xAC },
-            { "vfnmadd231ps",2, 1, 0xBC },
-        };
-        for (u32 i = 0; i < sizeof(v3s) / sizeof(v3s[0]); i++)
-        {
-            if (strcmp(mnem, v3s[i].name) != 0)
-            {
-                continue;
-            }
-            *matched = true;
-            if (!next_tok(l))
-            {
-                return false;
-            }
-            bool d_ymm = false;
-            int dv = parse_vreg(l->tok, &d_ymm);
-            if (dv < 0 || !_expect_comma_next(l))
-            {
-                return false;
-            }
-            bool s1_ymm = false;
-            int s1 = parse_vreg(l->tok, &s1_ymm);
-            if (s1 < 0 || s1_ymm != d_ymm || !_expect_comma_next(l))
-            {
-                return false;
-            }
-            consume_size_kw(l);
-            mem_op_t m;
-            if (parse_mem(cc, l->tok, &m))
-            {
-                emit_vex_rm(a, v3s[i].map, v3s[i].pp, 0, d_ymm ? 1 : 0, v3s[i].op, dv, s1, &m);
-                return true;
-            }
-            bool s2_ymm = false;
-            int s2 = parse_vreg(l->tok, &s2_ymm);
-            if (s2 < 0 || s2_ymm != d_ymm)
-            {
-                return false;
-            }
-            emit_vex_rr(a, v3s[i].map, v3s[i].pp, 0, d_ymm ? 1 : 0, v3s[i].op, dv, s1, s2);
-            return true;
-        }
-    }
-
-    /* ---- Legacy SSE2 shifts: pslld / psrld / psrad (imm8 OR xmm/m) ---- */
-    if (strcmp(mnem, "pslld") == 0 || strcmp(mnem, "psrld") == 0 || strcmp(mnem, "psrad") == 0)
-    {
-        *matched = true;
-        u8 ext = (mnem[2] == 'l') ? 6 : (mnem[3] == 'l') ? 2 : 4;
-        u8 rop = (mnem[2] == 'l') ? 0xF2 : (mnem[3] == 'l') ? 0xD2 : 0xE2;
-        if (!next_tok(l))
-        {
-            return false;
-        }
-        int dx = parse_xmm(l->tok);
-        if (dx < 0 || !_expect_comma_next(l))
-        {
-            return false;
-        }
-        consume_size_kw(l);
-        mem_op_t m;
-        if (parse_mem(cc, l->tok, &m))
-        {
-            emit_sse_rm(a, 1, 1, 0, rop, dx, &m);
-            return true;
-        }
-        int sx = parse_xmm(l->tok);
-        if (sx >= 0)
-        {
-            emit_sse_rr(a, 1, 1, 0, rop, dx, sx);
-            return true;
-        }
-        i64 imm = 0;
-        if (!parse_imm(l->tok, &imm))
-        {
-            return false;
-        }
-        emit_sse_rr(a, 1, 1, 0, 0x72, (int)ext, dx);
-        ab_emit(a, (u8)imm);
         return true;
-    }
-
-    /* ---- Legacy SSE2/4.1 2-op + imm8: cmpps, shufps, pshufd, roundps ---- */
-    {
-        typedef struct { const char *name; u8 pp; u8 map; u8 op; } s2i_t;
-        static const s2i_t s2is[] = {
-            { "cmpps",   0, 1, 0xC2 },
-            { "shufps",  0, 1, 0xC6 },
-            { "pshufd",  1, 1, 0x70 },
-            { "roundps", 1, 3, 0x08 },
-        };
-        for (u32 i = 0; i < sizeof(s2is) / sizeof(s2is[0]); i++)
-        {
-            if (strcmp(mnem, s2is[i].name) != 0)
-            {
-                continue;
-            }
-            *matched = true;
-            if (!next_tok(l))
-            {
-                return false;
-            }
-            int dx = parse_xmm(l->tok);
-            if (dx < 0 || !_expect_comma_next(l))
-            {
-                return false;
-            }
-            consume_size_kw(l);
-            mem_op_t m;
-            bool is_mem = parse_mem(cc, l->tok, &m);
-            int sx = -1;
-            if (!is_mem)
-            {
-                sx = parse_xmm(l->tok);
-                if (sx < 0)
-                {
-                    return false;
-                }
-            }
-            if (!_expect_comma_next(l))
-            {
-                return false;
-            }
-            i64 imm = 0;
-            if (!parse_imm(l->tok, &imm))
-            {
-                return false;
-            }
-            if (is_mem)
-            {
-                emit_sse_rm(a, s2is[i].pp, s2is[i].map, 0, s2is[i].op, dx, &m);
-            }
-            else
-            {
-                emit_sse_rr(a, s2is[i].pp, s2is[i].map, 0, s2is[i].op, dx, sx);
-            }
-            ab_emit(a, (u8)imm);
-            return true;
-        }
-    }
-
-    /* ---- Legacy SSE2 / SSE4.1 2-op ALU / convert (xmm, xmm/m) ---- */
-    {
-        typedef struct { const char *name; u8 pp; u8 map; u8 op; } s2_t;
-        static const s2_t s2s[] = {
-            { "addps",     0, 1, 0x58 }, { "subps",     0, 1, 0x5C },
-            { "mulps",     0, 1, 0x59 }, { "divps",     0, 1, 0x5E },
-            { "addss",     2, 1, 0x58 }, { "subss",     2, 1, 0x5C },
-            { "mulss",     2, 1, 0x59 }, { "divss",     2, 1, 0x5E },
-            { "sqrtps",    0, 1, 0x51 }, { "rsqrtps",   0, 1, 0x52 },
-            { "rcpps",     0, 1, 0x53 }, { "minps",     0, 1, 0x5D },
-            { "maxps",     0, 1, 0x5F }, { "andps",     0, 1, 0x54 },
-            { "andnps",    0, 1, 0x55 }, { "orps",      0, 1, 0x56 },
-            { "xorps",     0, 1, 0x57 }, { "movhlps",   0, 1, 0x12 },
-            { "movlhps",   0, 1, 0x16 }, { "unpcklps",  0, 1, 0x14 },
-            { "unpckhps",  0, 1, 0x15 }, { "paddd",     1, 1, 0xFE },
-            { "psubd",     1, 1, 0xFA }, { "pmulld",    1, 2, 0x40 },
-            { "pminsd",    1, 2, 0x39 }, { "pmaxsd",    1, 2, 0x3D },
-            { "pcmpgtd",   1, 1, 0x66 }, { "pcmpeqd",   1, 1, 0x76 },
-            { "pand",      1, 1, 0xDB }, { "pandn",     1, 1, 0xDF },
-            { "por",       1, 1, 0xEB }, { "pxor",      1, 1, 0xEF },
-            { "punpckldq", 1, 1, 0x62 }, { "punpckhdq", 1, 1, 0x6A },
-            { "packusdw",  1, 2, 0x2B }, { "packuswb",  1, 1, 0x67 },
-            { "cvtdq2ps",  0, 1, 0x5B }, { "cvttps2dq", 2, 1, 0x5B },
-            { "cvtps2dq",  1, 1, 0x5B },
-        };
-        for (u32 i = 0; i < sizeof(s2s) / sizeof(s2s[0]); i++)
-        {
-            if (strcmp(mnem, s2s[i].name) != 0)
-            {
-                continue;
-            }
-            *matched = true;
-            if (!next_tok(l))
-            {
-                return false;
-            }
-            int dx = parse_xmm(l->tok);
-            if (dx < 0 || !_expect_comma_next(l))
-            {
-                return false;
-            }
-            consume_size_kw(l);
-            mem_op_t m;
-            if (parse_mem(cc, l->tok, &m))
-            {
-                emit_sse_rm(a, s2s[i].pp, s2s[i].map, 0, s2s[i].op, dx, &m);
-                return true;
-            }
-            int sx = parse_xmm(l->tok);
-            if (sx < 0)
-            {
-                return false;
-            }
-            emit_sse_rr(a, s2s[i].pp, s2s[i].map, 0, s2s[i].op, dx, sx);
-            return true;
-        }
     }
 
     return false;
@@ -1821,6 +1389,46 @@ static bool asm_one(asm_lex_t *l, asmb_t *a, compiler_ctx_t *cc)
     char mnem[64];
     memcpy(mnem, l->tok, (size_t)(l->tok_len + 1));
 
+    /* --- Zero-operand instructions (scalar + SIMD / fence) --- */
+    {
+        static const struct { const char *mnem; u8 len; u8 bytes[3]; } zero_ops[] = {
+            { "sfence",     3, { 0x0F, 0xAE, 0xF8 } },
+            { "lfence",     3, { 0x0F, 0xAE, 0xE8 } },
+            { "mfence",     3, { 0x0F, 0xAE, 0xF0 } },
+            { "vzeroupper", 3, { 0xC5, 0xF8, 0x77 } },
+            { "vzeroall",   3, { 0xC5, 0xFC, 0x77 } },
+            { "nop",        1, { 0x90 } },
+            { "ret",        1, { 0xC3 } },
+            { "hlt",        1, { 0xF4 } },
+            { "cli",        1, { 0xFA } },
+            { "sti",        1, { 0xFB } },
+            { "pushf",      1, { 0x9C } },
+            { "popf",       1, { 0x9D } },
+            { "cld",        1, { 0xFC } },
+            { "std",        1, { 0xFD } },
+            { "cqo",        2, { 0x48, 0x99 } },
+            { "syscall",    2, { 0x0F, 0x05 } },
+            { "pause",      2, { 0xF3, 0x90 } },
+            { "iretq",      2, { 0x48, 0xCF } },
+            { "iret",       2, { 0x48, 0xCF } },
+            { "rdmsr",      2, { 0x0F, 0x32 } },
+            { "wrmsr",      2, { 0x0F, 0x30 } },
+            { "rdtsc",      2, { 0x0F, 0x31 } },
+            { "swapgs",     3, { 0x0F, 0x01, 0xF8 } },
+        };
+        for (u32 i = 0; i < sizeof(zero_ops) / sizeof(zero_ops[0]); i++)
+        {
+            if (strcmp(mnem, zero_ops[i].mnem) == 0)
+            {
+                for (u8 b = 0; b < zero_ops[i].len; b++)
+                {
+                    ab_emit(a, zero_ops[i].bytes[b]);
+                }
+                return true;
+            }
+        }
+    }
+
     /* --- SIMD (SSE2 / SSE4.1 / AVX / AVX2 / FMA3) --- */
     {
         bool simd_matched = false;
@@ -1829,31 +1437,6 @@ static bool asm_one(asm_lex_t *l, asmb_t *a, compiler_ctx_t *cc)
         {
             return simd_ok;
         }
-    }
-
-    /* --- Zero-operand instructions --- */
-    if (strcmp(mnem, "nop") == 0)     { ab_emit(a, 0x90); return true; }
-    if (strcmp(mnem, "ret") == 0)     { ab_emit(a, 0xC3); return true; }
-    if (strcmp(mnem, "hlt") == 0)     { ab_emit(a, 0xF4); return true; }
-    if (strcmp(mnem, "cli") == 0)     { ab_emit(a, 0xFA); return true; }
-    if (strcmp(mnem, "sti") == 0)     { ab_emit(a, 0xFB); return true; }
-    if (strcmp(mnem, "pushf") == 0)   { ab_emit(a, 0x9C); return true; }
-    if (strcmp(mnem, "popf") == 0)    { ab_emit(a, 0x9D); return true; }
-    if (strcmp(mnem, "cld") == 0)     { ab_emit(a, 0xFC); return true; }
-    if (strcmp(mnem, "std") == 0)     { ab_emit(a, 0xFD); return true; }
-    if (strcmp(mnem, "cqo") == 0)     { ab_emit(a, 0x48); ab_emit(a, 0x99); return true; }
-    if (strcmp(mnem, "syscall") == 0) { ab_emit(a, 0x0F); ab_emit(a, 0x05); return true; }
-    if (strcmp(mnem, "pause") == 0)   { ab_emit(a, 0xF3); ab_emit(a, 0x90); return true; }
-    if (strcmp(mnem, "iretq") == 0 || strcmp(mnem, "iret") == 0)
-    {
-        ab_emit(a, 0x48); ab_emit(a, 0xCF); return true;
-    }
-    if (strcmp(mnem, "rdmsr") == 0) { ab_emit(a, 0x0F); ab_emit(a, 0x32); return true; }
-    if (strcmp(mnem, "wrmsr") == 0) { ab_emit(a, 0x0F); ab_emit(a, 0x30); return true; }
-    if (strcmp(mnem, "rdtsc") == 0) { ab_emit(a, 0x0F); ab_emit(a, 0x31); return true; }
-    if (strcmp(mnem, "swapgs") == 0)
-    {
-        ab_emit(a, 0x0F); ab_emit(a, 0x01); ab_emit(a, 0xF8); return true;
     }
 
     /* --- db (raw bytes) --- */
@@ -1885,23 +1468,14 @@ static bool asm_one(asm_lex_t *l, asmb_t *a, compiler_ctx_t *cc)
     }
 
     /* --- push/pop reg --- */
-    if (strcmp(mnem, "push") == 0)
+    if (strcmp(mnem, "push") == 0 || strcmp(mnem, "pop") == 0)
     {
+        u8 base_op = (mnem[1] == 'u') ? 0x50 : 0x58;
         if (!next_tok(l)) { return false; }
         int r = parse_reg64(l->tok);
         if (r < 0) { return false; }
         if (r >= 8) { ab_emit(a, 0x41); }
-        ab_emit(a, (u8)(0x50 + (r & 7)));
-        return true;
-    }
-
-    if (strcmp(mnem, "pop") == 0)
-    {
-        if (!next_tok(l)) { return false; }
-        int r = parse_reg64(l->tok);
-        if (r < 0) { return false; }
-        if (r >= 8) { ab_emit(a, 0x41); }
-        ab_emit(a, (u8)(0x58 + (r & 7)));
+        ab_emit(a, (u8)(base_op + (r & 7)));
         return true;
     }
 
@@ -1926,13 +1500,6 @@ static bool asm_one(asm_lex_t *l, asmb_t *a, compiler_ctx_t *cc)
         return false;
     }
 
-    /* --- Two-operand ALU: add/sub/and/or/xor/cmp --- */
-    typedef struct { const char *name; u8 rr_op; u8 imm_ext; } alu_t;
-    static const alu_t alu_ops[] = {
-        { "add", 0x01, 0 }, { "or",  0x09, 1 }, { "and", 0x21, 4 },
-        { "sub", 0x29, 5 }, { "xor", 0x31, 6 }, { "cmp", 0x39, 7 },
-    };
-
     /* mov */
     if (strcmp(mnem, "mov") == 0)
     {
@@ -1944,72 +1511,15 @@ static bool asm_one(asm_lex_t *l, asmb_t *a, compiler_ctx_t *cc)
         {
             next_tok(l); /* comma */
             if (!next_tok(l)) { return false; }
-            int src32 = parse_reg32(l->tok);
-            if (src32 >= 0)
-            {
-                if (src32 >= 8 || m.idx >= 8 || m.base >= 8)
-                {
-                    ab_emit(a, (u8)(0x40 | ((src32 >= 8) ? 4 : 0)
-                                         | ((m.idx >= 8) ? 2 : 0)
-                                         | ((m.base >= 8) ? 1 : 0)));
-                }
-                ab_emit(a, 0x89);
-                emit_modrm_mem(a, src32, &m);
-                return true;
-            }
-            int src = parse_reg64(l->tok);
+            bool is64 = false;
+            int src = parse_gpr(l->tok, &is64);
             if (src < 0) { return false; }
-            emit_mem_op(a, 0x89, src, &m, 0, 0);
+            emit_mem_op_w(a, is64, 0x89, src, &m, 0, 0);
             return true;
         }
 
-        int dst32 = parse_reg32(l->tok);
-        if (dst32 >= 0)
-        {
-            next_tok(l); /* comma */
-            if (!next_tok(l))
-            {
-                return false;
-            }
-            consume_size_kw(l);
-            if (parse_mem(cc, l->tok, &m))
-            {
-                if (dst32 >= 8 || m.idx >= 8 || m.base >= 8)
-                {
-                    ab_emit(a, (u8)(0x40 | ((dst32 >= 8) ? 4 : 0)
-                                         | ((m.idx >= 8) ? 2 : 0)
-                                         | ((m.base >= 8) ? 1 : 0)));
-                }
-                ab_emit(a, 0x8B);
-                emit_modrm_mem(a, dst32, &m);
-                return true;
-            }
-            int src32 = parse_reg32(l->tok);
-            if (src32 >= 0)
-            {
-                if (src32 >= 8 || dst32 >= 8)
-                {
-                    ab_emit(a, (u8)(0x40 | ((src32 >= 8) ? 4 : 0) | ((dst32 >= 8) ? 1 : 0)));
-                }
-                ab_emit(a, 0x89);
-                ab_emit(a, (u8)(0xC0 | ((src32 & 7) << 3) | (dst32 & 7)));
-                return true;
-            }
-            i64 val = 0;
-            if (!parse_imm(l->tok, &val))
-            {
-                return false;
-            }
-            if (dst32 >= 8)
-            {
-                ab_emit(a, 0x41);
-            }
-            ab_emit(a, (u8)(0xB8 + (dst32 & 7)));
-            ab_emit32(a, (u32)val);
-            return true;
-        }
-
-        int dst = parse_reg64(l->tok);
+        bool is64 = false;
+        int dst = parse_gpr(l->tok, &is64);
         if (dst < 0) { return false; }
         next_tok(l); /* comma */
         if (!next_tok(l)) { return false; }
@@ -2017,32 +1527,39 @@ static bool asm_one(asm_lex_t *l, asmb_t *a, compiler_ctx_t *cc)
 
         if (parse_mem(cc, l->tok, &m))
         {
-            emit_mem_op(a, 0x8B, dst, &m, 0, 0);
+            emit_mem_op_w(a, is64, 0x8B, dst, &m, 0, 0);
             return true;
         }
 
-        int src = parse_reg64(l->tok);
+        bool src64 = false;
+        int src = parse_gpr(l->tok, &src64);
         if (src >= 0)
         {
-            emit_rr(a, 0x89, dst, src);
+            if (src64 != is64) { return false; }
+            emit_rr_w(a, is64, 0x89, dst, src);
+            return true;
+        }
+
+        i64 val;
+        if (!parse_imm(l->tok, &val)) { return false; }
+        if (!is64)
+        {
+            emit_rex_opt(a, false, false, false, dst >= 8);
+            ab_emit(a, (u8)(0xB8 + (dst & 7)));
+            ab_emit32(a, (u32)val);
+        }
+        else if (val >= -2147483648LL && val <= 2147483647LL)
+        {
+            ab_emit(a, rex_w(false, dst >= 8));
+            ab_emit(a, 0xC7);
+            ab_emit(a, (u8)(0xC0 | (dst & 7)));
+            ab_emit32(a, (u32)(i32)val);
         }
         else
         {
-            i64 val;
-            if (!parse_imm(l->tok, &val)) { return false; }
-            if (val >= -2147483648LL && val <= 2147483647LL)
-            {
-                ab_emit(a, rex_w(false, dst >= 8));
-                ab_emit(a, 0xC7);
-                ab_emit(a, (u8)(0xC0 | (dst & 7)));
-                ab_emit32(a, (u32)(i32)val);
-            }
-            else
-            {
-                ab_emit(a, rex_w(false, dst >= 8));
-                ab_emit(a, (u8)(0xB8 + (dst & 7)));
-                ab_emit64(a, (u64)val);
-            }
+            ab_emit(a, rex_w(false, dst >= 8));
+            ab_emit(a, (u8)(0xB8 + (dst & 7)));
+            ab_emit64(a, (u64)val);
         }
         return true;
     }
@@ -2057,142 +1574,87 @@ static bool asm_one(asm_lex_t *l, asmb_t *a, compiler_ctx_t *cc)
         if (!next_tok(l)) { return false; }
         int src = parse_reg64(l->tok);
         if (src < 0) { return false; }
-        emit_rr(a, 0x87, dst, src);
+        emit_rr_w(a, true, 0x87, dst, src);
         return true;
     }
 
-    /* ALU ops */
-    for (int i = 0; i < 6; i++)
+    /* --- Two-operand ALU: add/or/adc/sbb/and/sub/xor/cmp (shared g_x86_alu_names) --- */
     {
-        if (strcmp(mnem, alu_ops[i].name) != 0)
+        int alu = parse_name_tbl(mnem, g_x86_alu_names, 8);
+        if (alu >= 0)
         {
-            continue;
-        }
-
-        if (!next_tok(l)) { return false; }
-        consume_size_kw(l);
-
-        mem_op_t m;
-        if (parse_mem(cc, l->tok, &m))
-        {
-            next_tok(l);
+            u8 rr_op = (u8)((alu << 3) | 1);
+            u8 imm_ext = (u8)alu;
             if (!next_tok(l)) { return false; }
-            int src = parse_reg64(l->tok);
-            if (src >= 0)
+            consume_size_kw(l);
+
+            mem_op_t m;
+            if (parse_mem(cc, l->tok, &m))
             {
-                emit_mem_op(a, alu_ops[i].rr_op, src, &m, 0, 0);
-            }
-            else
-            {
-                i64 val;
-                if (!parse_imm(l->tok, &val)) { return false; }
-                if (val >= -128 && val <= 127)
+                next_tok(l);
+                if (!next_tok(l)) { return false; }
+                int src = parse_reg64(l->tok);
+                if (src >= 0)
                 {
-                    emit_mem_op(a, 0x83, alu_ops[i].imm_ext, &m, 0, 0);
-                    ab_emit(a, (u8)(i8)val);
+                    emit_mem_op_w(a, true, rr_op, src, &m, 0, 0);
                 }
                 else
                 {
-                    emit_mem_op(a, 0x81, alu_ops[i].imm_ext, &m, 0, 0);
-                    ab_emit32(a, (u32)(i32)val);
+                    i64 val;
+                    if (!parse_imm(l->tok, &val)) { return false; }
+                    if (val >= -128 && val <= 127)
+                    {
+                        emit_mem_op_w(a, true, 0x83, imm_ext, &m, 0, 0);
+                        ab_emit(a, (u8)(i8)val);
+                    }
+                    else
+                    {
+                        emit_mem_op_w(a, true, 0x81, imm_ext, &m, 0, 0);
+                        ab_emit32(a, (u32)(i32)val);
+                    }
                 }
+                return true;
             }
-            return true;
-        }
 
-        int dst32 = parse_reg32(l->tok);
-        if (dst32 >= 0)
-        {
+            bool is64 = false;
+            int dst = parse_gpr(l->tok, &is64);
+            if (dst < 0) { return false; }
             next_tok(l);
-            if (!next_tok(l))
-            {
-                return false;
-            }
+            if (!next_tok(l)) { return false; }
             consume_size_kw(l);
+
             if (parse_mem(cc, l->tok, &m))
             {
-                if (dst32 >= 8 || m.idx >= 8 || m.base >= 8)
-                {
-                    ab_emit(a, (u8)(0x40 | ((dst32 >= 8) ? 4 : 0)
-                                         | ((m.idx >= 8) ? 2 : 0)
-                                         | ((m.base >= 8) ? 1 : 0)));
-                }
-                ab_emit(a, alu_ops[i].rr_op + 2);
-                emit_modrm_mem(a, dst32, &m);
+                emit_mem_op_w(a, is64, (u8)(rr_op + 2), dst, &m, 0, 0);
                 return true;
             }
-            int src32 = parse_reg32(l->tok);
-            if (src32 >= 0)
+
+            bool src64 = false;
+            int src = parse_gpr(l->tok, &src64);
+            if (src >= 0)
             {
-                if (src32 >= 8 || dst32 >= 8)
-                {
-                    ab_emit(a, (u8)(0x40 | ((src32 >= 8) ? 4 : 0) | ((dst32 >= 8) ? 1 : 0)));
-                }
-                ab_emit(a, alu_ops[i].rr_op);
-                ab_emit(a, (u8)(0xC0 | ((src32 & 7) << 3) | (dst32 & 7)));
+                if (src64 != is64) { return false; }
+                emit_rr_w(a, is64, rr_op, dst, src);
                 return true;
             }
-            i64 val;
-            if (!parse_imm(l->tok, &val))
-            {
-                return false;
-            }
-            if (dst32 >= 8)
-            {
-                ab_emit(a, 0x41);
-            }
-            if (val >= -128 && val <= 127)
-            {
-                ab_emit(a, 0x83);
-                ab_emit(a, (u8)(0xC0 | (alu_ops[i].imm_ext << 3) | (dst32 & 7)));
-                ab_emit(a, (u8)(i8)val);
-            }
-            else
-            {
-                ab_emit(a, 0x81);
-                ab_emit(a, (u8)(0xC0 | (alu_ops[i].imm_ext << 3) | (dst32 & 7)));
-                ab_emit32(a, (u32)(i32)val);
-            }
-            return true;
-        }
 
-        int dst = parse_reg64(l->tok);
-        if (dst < 0) { return false; }
-        next_tok(l);
-        if (!next_tok(l)) { return false; }
-        consume_size_kw(l);
-
-        if (parse_mem(cc, l->tok, &m))
-        {
-            emit_mem_op(a, alu_ops[i].rr_op + 2, dst, &m, 0, 0);
-            return true;
-        }
-
-        int src = parse_reg64(l->tok);
-        if (src >= 0)
-        {
-            emit_rr(a, alu_ops[i].rr_op, dst, src);
-        }
-        else
-        {
             i64 val;
             if (!parse_imm(l->tok, &val)) { return false; }
+            emit_rex_opt(a, is64, false, false, dst >= 8);
             if (val >= -128 && val <= 127)
             {
-                ab_emit(a, rex_w(false, dst >= 8));
                 ab_emit(a, 0x83);
-                ab_emit(a, (u8)(0xC0 | (alu_ops[i].imm_ext << 3) | (dst & 7)));
+                ab_emit(a, (u8)(0xC0 | (imm_ext << 3) | (dst & 7)));
                 ab_emit(a, (u8)(i8)val);
             }
             else
             {
-                ab_emit(a, rex_w(false, dst >= 8));
                 ab_emit(a, 0x81);
-                ab_emit(a, (u8)(0xC0 | (alu_ops[i].imm_ext << 3) | (dst & 7)));
+                ab_emit(a, (u8)(0xC0 | (imm_ext << 3) | (dst & 7)));
                 ab_emit32(a, (u32)(i32)val);
             }
+            return true;
         }
-        return true;
     }
 
     /* --- One-operand: inc/dec/neg/not/idiv/div --- */
@@ -2214,7 +1676,7 @@ static bool asm_one(asm_lex_t *l, asmb_t *a, compiler_ctx_t *cc)
         mem_op_t um;
         if (parse_mem(cc, l->tok, &um))
         {
-            emit_mem_op(a, unary_ops[i].op, unary_ops[i].ext, &um, 0, 0);
+            emit_mem_op_w(a, true, unary_ops[i].op, unary_ops[i].ext, &um, 0, 0);
             return true;
         }
         int r = parse_reg64(l->tok);
@@ -2238,7 +1700,7 @@ static bool asm_one(asm_lex_t *l, asmb_t *a, compiler_ctx_t *cc)
         if (parse_mem(cc, l->tok, &m))
         {
             u8 pfx = 0x0F;
-            emit_mem_op(a, 0xAF, dst, &m, &pfx, 1);
+            emit_mem_op_w(a, true, 0xAF, dst, &m, &pfx, 1);
             return true;
         }
         int src = parse_reg64(l->tok);
@@ -2262,13 +1724,13 @@ static bool asm_one(asm_lex_t *l, asmb_t *a, compiler_ctx_t *cc)
             if (!next_tok(l)) { return false; }
             if (strcmp(l->tok, "cl") == 0)
             {
-                emit_mem_op(a, 0xD3, ext, &m, 0, 0);
+                emit_mem_op_w(a, true, 0xD3, ext, &m, 0, 0);
             }
             else
             {
                 i64 val;
                 if (!parse_imm(l->tok, &val)) { return false; }
-                emit_mem_op(a, 0xC1, ext, &m, 0, 0);
+                emit_mem_op_w(a, true, 0xC1, ext, &m, 0, 0);
                 ab_emit(a, (u8)val);
             }
             return true;
@@ -2307,7 +1769,7 @@ static bool asm_one(asm_lex_t *l, asmb_t *a, compiler_ctx_t *cc)
         consume_size_kw(l);
         mem_op_t m;
         if (!parse_mem(cc, l->tok, &m)) { return false; }
-        emit_mem_op(a, 0x8D, dst, &m, 0, 0);
+        emit_mem_op_w(a, true, 0x8D, dst, &m, 0, 0);
         return true;
     }
 
@@ -2323,61 +1785,29 @@ static bool asm_one(asm_lex_t *l, asmb_t *a, compiler_ctx_t *cc)
             if (!next_tok(l)) { return false; }
             i64 val;
             if (!parse_imm(l->tok, &val)) { return false; }
-            emit_mem_op(a, 0xF7, 0, &m, 0, 0);
+            emit_mem_op_w(a, true, 0xF7, 0, &m, 0, 0);
             ab_emit32(a, (u32)(i32)val);
             return true;
         }
-        int dst32 = parse_reg32(l->tok);
-        if (dst32 >= 0)
-        {
-            next_tok(l);
-            if (!next_tok(l))
-            {
-                return false;
-            }
-            int src32 = parse_reg32(l->tok);
-            if (src32 >= 0)
-            {
-                if (src32 >= 8 || dst32 >= 8)
-                {
-                    ab_emit(a, (u8)(0x40 | ((src32 >= 8) ? 4 : 0) | ((dst32 >= 8) ? 1 : 0)));
-                }
-                ab_emit(a, 0x85);
-                ab_emit(a, (u8)(0xC0 | ((src32 & 7) << 3) | (dst32 & 7)));
-            }
-            else
-            {
-                i64 val;
-                if (!parse_imm(l->tok, &val))
-                {
-                    return false;
-                }
-                if (dst32 >= 8)
-                {
-                    ab_emit(a, 0x41);
-                }
-                ab_emit(a, 0xF7);
-                ab_emit(a, (u8)(0xC0 | (dst32 & 7)));
-                ab_emit32(a, (u32)(i32)val);
-            }
-            return true;
-        }
-        int dst = parse_reg64(l->tok);
+        bool is64 = false;
+        int dst = parse_gpr(l->tok, &is64);
         if (dst < 0) { return false; }
         next_tok(l);
         if (!next_tok(l)) { return false; }
-        int src = parse_reg64(l->tok);
+        bool src64 = false;
+        int src = parse_gpr(l->tok, &src64);
         if (src >= 0)
         {
-            emit_rr(a, 0x85, dst, src);
+            if (src64 != is64) { return false; }
+            emit_rr_w(a, is64, 0x85, dst, src);
         }
         else
         {
             i64 val;
             if (!parse_imm(l->tok, &val)) { return false; }
-            ab_emit(a, rex_w(false, dst >= 8));
+            emit_rex_opt(a, is64, false, false, dst >= 8);
             ab_emit(a, 0xF7);
-            ab_emit(a, (u8)(0xC0 | (0 << 3) | (dst & 7)));
+            ab_emit(a, (u8)(0xC0 | (dst & 7)));
             ab_emit32(a, (u32)(i32)val);
         }
         return true;
@@ -2393,89 +1823,47 @@ static bool asm_one(asm_lex_t *l, asmb_t *a, compiler_ctx_t *cc)
         next_tok(l);
         if (!next_tok(l)) { return false; }
 
-        int size = 0;
+        int size = 1;
         if (strcmp(l->tok, "byte") == 0)       { size = 1; if (!next_tok(l)) { return false; } }
         else if (strcmp(l->tok, "word") == 0)   { size = 2; if (!next_tok(l)) { return false; } }
         else if (strcmp(l->tok, "dword") == 0)  { size = 4; if (!next_tok(l)) { return false; } }
-        else                                    { size = 1; }
+
+        bool has_0f = is_zx || (size != 4);
+        u8 op = is_zx ? ((size == 2) ? 0xB7 : 0xB6)
+                      : ((size == 4) ? 0x63 : ((size == 2) ? 0xBF : 0xBE));
+        u8 pfx = 0x0F;
 
         mem_op_t m;
         if (parse_mem(cc, l->tok, &m))
         {
-            u8 pfx = 0x0F;
-            if (is_zx)
-            {
-                u8 op = (size == 2) ? 0xB7 : 0xB6;
-                emit_mem_op(a, op, dst, &m, &pfx, 1);
-            }
-            else if (size == 4)
-            {
-                emit_mem_op(a, 0x63, dst, &m, 0, 0);
-            }
-            else
-            {
-                u8 op = (size == 2) ? 0xBF : 0xBE;
-                emit_mem_op(a, op, dst, &m, &pfx, 1);
-            }
+            emit_mem_op_w(a, true, op, dst, &m, &pfx, has_0f ? 1 : 0);
         }
         else
         {
             int src = parse_reg64(l->tok);
             if (src < 0) { return false; }
-            if (is_zx)
-            {
-                u8 op = (size == 2) ? 0xB7 : 0xB6;
-                ab_emit(a, rex_w(dst >= 8, src >= 8));
-                ab_emit(a, 0x0F); ab_emit(a, op);
-                ab_emit(a, (u8)(0xC0 | ((dst & 7) << 3) | (src & 7)));
-            }
-            else if (size == 4)
-            {
-                ab_emit(a, rex_w(dst >= 8, src >= 8));
-                ab_emit(a, 0x63);
-                ab_emit(a, (u8)(0xC0 | ((dst & 7) << 3) | (src & 7)));
-            }
-            else
-            {
-                u8 op = (size == 2) ? 0xBF : 0xBE;
-                ab_emit(a, rex_w(dst >= 8, src >= 8));
-                ab_emit(a, 0x0F); ab_emit(a, op);
-                ab_emit(a, (u8)(0xC0 | ((dst & 7) << 3) | (src & 7)));
-            }
+            ab_emit(a, rex_w(dst >= 8, src >= 8));
+            if (has_0f) { ab_emit(a, 0x0F); }
+            ab_emit(a, op);
+            ab_emit(a, (u8)(0xC0 | ((dst & 7) << 3) | (src & 7)));
         }
         return true;
     }
 
-    /* --- call reg / call label --- */
-    if (strcmp(mnem, "call") == 0)
+    /* --- call / jmp reg or label --- */
+    if (strcmp(mnem, "call") == 0 || strcmp(mnem, "jmp") == 0)
     {
+        bool is_call = (mnem[0] == 'c');
         if (!next_tok(l)) { return false; }
         int r = parse_reg64(l->tok);
         if (r >= 0)
         {
             if (r >= 8) { ab_emit(a, 0x41); }
             ab_emit(a, 0xFF);
-            ab_emit(a, (u8)(0xD0 | (r & 7)));
+            ab_emit(a, (u8)((is_call ? 0xD0 : 0xE0) | (r & 7)));
             return true;
         }
-        ab_emit(a, 0xE8);
-        ab_emit_fixup(a, l->tok);
-        return true;
-    }
-
-    /* --- jmp reg / jmp label --- */
-    if (strcmp(mnem, "jmp") == 0)
-    {
-        if (!next_tok(l)) { return false; }
-        int r = parse_reg64(l->tok);
-        if (r >= 0)
-        {
-            if (r >= 8) { ab_emit(a, 0x41); }
-            ab_emit(a, 0xFF);
-            ab_emit(a, (u8)(0xE0 | (r & 7)));
-            return true;
-        }
-        ab_emit(a, 0xE9);
+        ab_emit(a, is_call ? 0xE8 : 0xE9);
         ab_emit_fixup(a, l->tok);
         return true;
     }
@@ -2500,9 +1888,10 @@ static bool asm_one(asm_lex_t *l, asmb_t *a, compiler_ctx_t *cc)
         return asm_one(l, a, cc);
     }
 
-    /* --- cmpxchg [mem], reg  or  cmpxchg reg, reg --- */
-    if (strcmp(mnem, "cmpxchg") == 0)
+    /* --- cmpxchg / xadd [mem]|reg, reg --- */
+    if (strcmp(mnem, "cmpxchg") == 0 || strcmp(mnem, "xadd") == 0)
     {
+        u8 op = (mnem[0] == 'c') ? 0xB1 : 0xC1;
         if (!next_tok(l)) { return false; }
         mem_op_t m;
         if (parse_mem(cc, l->tok, &m))
@@ -2512,7 +1901,7 @@ static bool asm_one(asm_lex_t *l, asmb_t *a, compiler_ctx_t *cc)
             int src = parse_reg64(l->tok);
             if (src < 0) { return false; }
             u8 pfx = 0x0F;
-            emit_mem_op(a, 0xB1, src, &m, &pfx, 1);
+            emit_mem_op_w(a, true, op, src, &m, &pfx, 1);
             return true;
         }
         int dst = parse_reg64(l->tok);
@@ -2522,34 +1911,7 @@ static bool asm_one(asm_lex_t *l, asmb_t *a, compiler_ctx_t *cc)
         int src = parse_reg64(l->tok);
         if (src < 0) { return false; }
         ab_emit(a, rex_w(src >= 8, dst >= 8));
-        ab_emit(a, 0x0F); ab_emit(a, 0xB1);
-        ab_emit(a, (u8)(0xC0 | ((src & 7) << 3) | (dst & 7)));
-        return true;
-    }
-
-    /* --- xadd [mem], reg  or  xadd reg, reg --- */
-    if (strcmp(mnem, "xadd") == 0)
-    {
-        if (!next_tok(l)) { return false; }
-        mem_op_t m;
-        if (parse_mem(cc, l->tok, &m))
-        {
-            next_tok(l);
-            if (!next_tok(l)) { return false; }
-            int src = parse_reg64(l->tok);
-            if (src < 0) { return false; }
-            u8 pfx = 0x0F;
-            emit_mem_op(a, 0xC1, src, &m, &pfx, 1);
-            return true;
-        }
-        int dst = parse_reg64(l->tok);
-        if (dst < 0) { return false; }
-        next_tok(l);
-        if (!next_tok(l)) { return false; }
-        int src = parse_reg64(l->tok);
-        if (src < 0) { return false; }
-        ab_emit(a, rex_w(src >= 8, dst >= 8));
-        ab_emit(a, 0x0F); ab_emit(a, 0xC1);
+        ab_emit(a, 0x0F); ab_emit(a, op);
         ab_emit(a, (u8)(0xC0 | ((src & 7) << 3) | (dst & 7)));
         return true;
     }
@@ -2600,7 +1962,7 @@ int lang_asm_assemble(compiler_ctx_t *cc, const char *src, int src_len, u8 **out
             return -1;
         }
 
-        advance_line(&l);
+        skip_to_eol(&l);
     }
 
     if (a.oom)

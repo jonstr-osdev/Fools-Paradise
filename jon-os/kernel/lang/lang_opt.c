@@ -22,11 +22,6 @@ static void _remove(ic_node_t *n)
 
 /* ---- helpers ---- */
 
-static int _is_unsigned(u8 rt)
-{
-    return rt == RT_U8 || rt == RT_U16 || rt == RT_U32 || rt == RT_U64;
-}
-
 static int _is_arith_binop(u16 op)
 {
     switch (op)
@@ -39,10 +34,9 @@ static int _is_arith_binop(u16 op)
     }
 }
 
-static int _is_f64(ic_node_t *n)
+static int _is_float_node(ic_node_t *n)
 {
-    return n->ic_class
-        && (n->ic_class->raw_type == RT_F64 || n->ic_class->raw_type == RT_F32);
+    return type_is_float(n->ic_class) ? 1 : 0;
 }
 
 static int _log2_exact(i64 val)
@@ -89,7 +83,7 @@ static int _pass_const_fold(ic_node_t *head)
 
         if (!d || d == head || d->ic_code != IC_DUP ||
             !i2 || i2 == head || i2->ic_code != IC_IMM_I64 ||
-            !op || op == head || !_is_arith_binop(op->ic_code) || _is_f64(op))
+            !op || op == head || !_is_arith_binop(op->ic_code) || _is_float_node(op))
         {
             n = n->next;
             continue;
@@ -107,7 +101,7 @@ static int _pass_const_fold(ic_node_t *head)
             case IC_MUL: result = a * b; break;
             case IC_DIV:
                 if (b == 0) { ok = 0; }
-                else if (op->ic_class && _is_unsigned(op->ic_class->raw_type))
+                else if (type_is_unsigned(op->ic_class))
                 {
                     result = (i64)((u64)a / (u64)b);
                 }
@@ -116,7 +110,7 @@ static int _pass_const_fold(ic_node_t *head)
                 break;
             case IC_MOD:
                 if (b == 0) { ok = 0; }
-                else if (op->ic_class && _is_unsigned(op->ic_class->raw_type))
+                else if (type_is_unsigned(op->ic_class))
                 {
                     result = (i64)((u64)a % (u64)b);
                 }
@@ -132,7 +126,7 @@ static int _pass_const_fold(ic_node_t *head)
                 break;
             case IC_SHR:
                 if (b < 0 || b > 63) { ok = 0; }
-                else if (op->ic_class && _is_unsigned(op->ic_class->raw_type))
+                else if (type_is_unsigned(op->ic_class))
                 {
                     result = (i64)((u64)a >> b);
                 }
@@ -182,7 +176,7 @@ static int _pass_identity(ic_node_t *head)
         ic_node_t *op  = (imm && imm != head) ? imm->next : (0);
 
         if (!imm || imm == head || imm->ic_code != IC_IMM_I64 ||
-            !op || op == head || _is_f64(op))
+            !op || op == head || _is_float_node(op))
         {
             n = n->next;
             continue;
@@ -283,7 +277,7 @@ static int _pass_strength_reduce(ic_node_t *head)
         ic_node_t *op  = (imm && imm != head) ? imm->next : (0);
 
         if (!imm || imm == head || imm->ic_code != IC_IMM_I64 ||
-            !op || op == head || op->ic_code != IC_MUL || _is_f64(op))
+            !op || op == head || op->ic_code != IC_MUL || _is_float_node(op))
         {
             n = n->next;
             continue;

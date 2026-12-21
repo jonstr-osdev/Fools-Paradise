@@ -695,6 +695,20 @@ struct compiler_ctx {
     u32             hotpatched_old_size;
 };
 
+/* ==== Lexer lookahead mark (save/restore snapshot) ==== */
+
+typedef struct {
+    char           *pos;
+    u32             line_num;
+    tok_kind_t      token;
+    token_val_t     token_val;
+    hash_entry_t   *hash_entry;
+    char           *cur_str;
+    u32             doc_buf_len;
+    bool            pmt_eof;
+    char            cur_str_buf[CUR_STR_BUF_SIZE];
+} lex_mark_t;
+
 /* ==== JIT abort (Ctrl+Shift+C in Fool / non-debug paths) ==== */
 #include "stdlib/ksetjmp.h"
 extern jmp_buf_t g_jit_abort_buf;
@@ -709,7 +723,11 @@ hash_table_t    *lang_get_root_ht(void);
 i32              compiler_entry(void *task, char *source, char *filename);
 compiler_ctx_t  *compiler_ctx_new(char *source, u32 flags, char *filename);
 compiler_ctx_t  *compiler_ctx_new_for_task(void *target_task, char *source, u32 flags, char *filename);
+void             compiler_ctx_reset(compiler_ctx_t *cc);
 void             compiler_ctx_del(compiler_ctx_t *cc);
+void             lang_free_jit_code(compiler_ctx_t *cc, void *code);
+void             lang_free_member_list(member_lst_t *lst);
+void             lang_free_debug_info(debug_info_t *di);
 void             exec_cmd_line(compiler_ctx_t *cc);
 bool             prs_is_func_def(compiler_ctx_t *cc);
 void            *lex_stmt_to_bin(compiler_ctx_t *cc, i64 *out_size);
@@ -720,6 +738,8 @@ void             lang_forget(const char *name);
 void             lex(compiler_ctx_t *cc);
 void             lex_after_stmt(compiler_ctx_t *cc);
 bool             lex_include_str(compiler_ctx_t *cc, const char *filename, char *src);
+void             lex_save(const compiler_ctx_t *cc, lex_mark_t *m);
+void             lex_restore(compiler_ctx_t *cc, const lex_mark_t *m);
 
 /* IC */
 void             ic_add(compiler_ctx_t *cc, u16 opcode, i64 data, hash_class_t *cls);
@@ -738,6 +758,7 @@ void             hash_add(void *entry, hash_table_t *ht);
 void            *hash_find(const char *name, hash_table_t *ht, u64 type_mask);
 void            *hash_find_local(const char *name, hash_table_t *ht, u64 type_mask);
 const char      *hash_reverse_lookup(void *addr, hash_table_t *ht);
+hash_fun_t      *hash_find_fun_by_addr(hash_table_t *ht, u64 addr);
 void            *_ns_find(compiler_ctx_t *cc, const char *name, u64 type_mask);
 void             hash_remove(const char *name, hash_table_t *ht);
 void             hash_undef(const char *name, hash_table_t *ht);
@@ -773,6 +794,13 @@ bool             type_eq(hash_class_t *a, hash_class_t *b);
 hash_class_t    *type_common(hash_class_t *a, hash_class_t *b);
 bool             type_assignable(hash_class_t *dst, hash_class_t *src);
 hash_class_t    *type_ptr_to(hash_class_t *base);
+member_lst_t    *type_find_member(hash_class_t *cls, const char *name);
+
+/* Shared canonical x86-64 name tables (defined in lang_types.c) */
+extern const char *const g_x86_reg64_names[16];
+extern const char *const g_x86_reg32_names[16];
+extern const char *const g_x86_cc_names[16];
+extern const char *const g_x86_alu_names[8];
 
 /* Inline assembler */
 int              lang_asm_assemble(compiler_ctx_t *cc, const char *src, int src_len, u8 **out);
@@ -788,5 +816,7 @@ void             prs_enum(compiler_ctx_t *cc);
 void             prs_namespace(compiler_ctx_t *cc);
 void             prs_retire_scoped_locals(compiler_ctx_t *cc, member_lst_t *saved_locals, u32 end_line);
 debug_info_t    *prs_build_debug_info(member_lst_t *locals, u32 first_line, u32 last_line);
+hash_class_t    *prs_type_spec(compiler_ctx_t *cc);
+void             prs_emit_implicit_numeric_cast(compiler_ctx_t *cc, hash_class_t *dst_type);
 
 #endif /* LANG_H */

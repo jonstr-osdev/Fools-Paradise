@@ -43,19 +43,47 @@ typedef struct {
     bool needs_replant;
 } dbg_breakpoint_t;
 
+typedef struct {
+    dbg_breakpoint_t *bp;          /* non-NULL for non-target passthrough step-off */
+    u32               task_id;
+    u64               stepped_rip;
+    bool              saved_if;
+} dbg_stepoff_t;
+
+typedef struct dbg_run_state {
+    /* stepping & call stack tracking */
+    u64           stopped_probe;
+    u32           step_saved_depth;
+    u32           step_saved_line;
+    u32           frame_depth;
+
+    /* fast step-over / step-out temporary return breakpoint */
+    u64           step_resume_addr;
+    u8            step_resume_byte;
+    bool          step_resume_planted;
+    bool          step_resume_replant;
+    u64           step_caller_rbp;
+
+    /* INT3 step-off state (non-target passthrough vs target replant) */
+    dbg_stepoff_t passthrough;
+    dbg_stepoff_t replant;
+} dbg_run_state_t;
+
 typedef struct debug_session {
+    /* persistent across child resets */
+    dbg_breakpoint_t breakpoints[DBG_MAX_BREAKPOINTS];
+    u32              bp_count;
+    /* monotonic counter incremented on each stop -- used by UI for change detection */
+    u32              stop_generation;
+
+    /* ---- child-run state (zeroed from target_task_id onward on reset) ---- */
     /* target */
     u32              target_task_id;
     probe_map_t     *probe_map;
     stmt_map_t      *stmt_map;
 
-    /* breakpoints */
-    dbg_breakpoint_t breakpoints[DBG_MAX_BREAKPOINTS];
-    u32              bp_count;
-
     /* stop state */
     dbg_stop_reason_t stop_reason;
-    u64              stopped_probe;
     u64              stopped_addr;
     u64              stopped_rbp;
     u32              stopped_line;
@@ -63,14 +91,6 @@ typedef struct debug_session {
 
     /* stepping */
     dbg_step_mode_t  step_mode;
-    u32              step_saved_depth;
-    u32              step_saved_line;
-
-    /* call stack depth (incremented at IC_ENTER, decremented at IC_LEAVE) */
-    u32              frame_depth;
-
-    /* monotonic counter incremented on each stop -- used by UI for change detection */
-    u32              stop_generation;
 
     /* top-level locals (no hash_fun_t -- captured by pre_exec hook) */
     debug_info_t    *top_level_dbg;
@@ -84,23 +104,8 @@ typedef struct debug_session {
     u64              top_code_base;
     u64              top_code_limit;
 
-    /* fast step-over / step-out temporary return breakpoint */
-    u64              step_resume_addr;
-    u8               step_resume_byte;
-    bool             step_resume_planted;
-    bool             step_resume_replant;
-    u64              step_caller_rbp;
-
-    /* non-target passthrough INT3 step-off */
-    dbg_breakpoint_t *passthrough_bp;
-    u32               passthrough_task_id;
-    u64               passthrough_stepped_rip;
-    bool              passthrough_saved_if;
-
-    /* target INT3 replant step-off */
-    u32               replant_task_id;
-    u64               replant_stepped_rip;
-    bool              replant_saved_if;
+    /* debugger-private per-run state */
+    dbg_run_state_t  run;
 } debug_session_t;
 
 /* session lifecycle */

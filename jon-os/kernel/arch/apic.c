@@ -27,10 +27,15 @@
 #define APIC_TPR            0x080
 #define APIC_EOI            0x0B0
 #define APIC_SIVR           0x0F0
+#define APIC_ICR_LO         0x300
+#define APIC_ICR_HI         0x310
 #define APIC_LVT_TIMER      0x320
 #define APIC_TIMER_INIT     0x380
 #define APIC_TIMER_CUR      0x390
 #define APIC_TIMER_DIV      0x3E0
+
+/* ICR bits */
+#define APIC_ICR_PENDING    (1 << 12)
 
 /* LVT timer bits */
 #define LVT_MASKED          (1 << 16)
@@ -73,12 +78,49 @@ static void apic_write(uint32_t reg, uint32_t val)
     apic_base[reg / 4] = val;
 }
 
+static void apic_wait_icr_idle(void)
+{
+    while (apic_read(APIC_ICR_LO) & APIC_ICR_PENDING)
+    {
+        __asm__ volatile("pause");
+    }
+}
+
 
 /* ---- public API ---- */
 
 int apic_available(void)
 {
     return apic_present;
+}
+
+void apic_set_base(uint64_t phys_addr)
+{
+    if (phys_addr != 0)
+    {
+        apic_base = (volatile uint32_t *)(uintptr_t)phys_addr;
+    }
+}
+
+void apic_enable_ap(void)
+{
+    if (apic_base)
+    {
+        apic_write(APIC_SIVR, APIC_SIVR_ENABLE | APIC_SPURIOUS_VECTOR);
+    }
+}
+
+void apic_send_icr(uint32_t apic_id, uint32_t icr_lo)
+{
+    if (!apic_base)
+    {
+        return;
+    }
+
+    apic_wait_icr_idle();
+    apic_write(APIC_ICR_HI, apic_id << 24);
+    apic_write(APIC_ICR_LO, icr_lo);
+    apic_wait_icr_idle();
 }
 
 void apic_eoi(void)
@@ -124,8 +166,8 @@ static void apic_timer_handler(registers_t *r)
 void apic_init(void)
 {
     /* CPUID leaf 1 -- check EDX bit 9 (APIC on-chip) */
-    uint32_t eax, ebx, ecx, edx;
-    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1));
+    uint32_t edx = 0;
+    cpu_cpuid(1, 0, (0), (0), (0), &edx);
 
     if (!(edx & CPUID_FEATURE_APIC))
     {

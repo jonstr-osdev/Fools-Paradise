@@ -117,376 +117,279 @@ static const u8 hid_usage_to_scancode[256] = {
     [0x63] = 0x53,          /* KP . */
 };
 
-/* HID Usage ID to ASCII (unshifted, for quick translation) */
-static const char hid_usage_to_ascii[256] = {
-    [0x04] = 'a', [0x05] = 'b', [0x06] = 'c', [0x07] = 'd',
-    [0x08] = 'e', [0x09] = 'f', [0x0A] = 'g', [0x0B] = 'h',
-    [0x0C] = 'i', [0x0D] = 'j', [0x0E] = 'k', [0x0F] = 'l',
-    [0x10] = 'm', [0x11] = 'n', [0x12] = 'o', [0x13] = 'p',
-    [0x14] = 'q', [0x15] = 'r', [0x16] = 's', [0x17] = 't',
-    [0x18] = 'u', [0x19] = 'v', [0x1A] = 'w', [0x1B] = 'x',
-    [0x1C] = 'y', [0x1D] = 'z',
-    [0x1E] = '1', [0x1F] = '2', [0x20] = '3', [0x21] = '4',
-    [0x22] = '5', [0x23] = '6', [0x24] = '7', [0x25] = '8',
-    [0x26] = '9', [0x27] = '0',
-    [0x28] = '\n', [0x29] = 0x1B, [0x2A] = '\b', [0x2B] = '\t',
-    [0x2C] = ' ',
-    [0x2D] = '-', [0x2E] = '=', [0x2F] = '[', [0x30] = ']',
-    [0x31] = '\\', [0x33] = ';', [0x34] = '\'', [0x35] = '`',
-    [0x36] = ',', [0x37] = '.', [0x38] = '/',
-};
-
-static const char hid_usage_to_ascii_shifted[256] = {
-    [0x04] = 'A', [0x05] = 'B', [0x06] = 'C', [0x07] = 'D',
-    [0x08] = 'E', [0x09] = 'F', [0x0A] = 'G', [0x0B] = 'H',
-    [0x0C] = 'I', [0x0D] = 'J', [0x0E] = 'K', [0x0F] = 'L',
-    [0x10] = 'M', [0x11] = 'N', [0x12] = 'O', [0x13] = 'P',
-    [0x14] = 'Q', [0x15] = 'R', [0x16] = 'S', [0x17] = 'T',
-    [0x18] = 'U', [0x19] = 'V', [0x1A] = 'W', [0x1B] = 'X',
-    [0x1C] = 'Y', [0x1D] = 'Z',
-    [0x1E] = '!', [0x1F] = '@', [0x20] = '#', [0x21] = '$',
-    [0x22] = '%', [0x23] = '^', [0x24] = '&', [0x25] = '*',
-    [0x26] = '(', [0x27] = ')',
-    [0x28] = '\n', [0x29] = 0x1B, [0x2A] = '\b', [0x2B] = '\t',
-    [0x2C] = ' ',
-    [0x2D] = '_', [0x2E] = '+', [0x2F] = '{', [0x30] = '}',
-    [0x31] = '|', [0x33] = ':', [0x34] = '"', [0x35] = '~',
-    [0x36] = '<', [0x37] = '>', [0x38] = '?',
-};
-
 /* ---- HID class-specific control transfer helpers ---- */
 
 static bool hid_set_protocol(u8 slot_id, u8 interface_num, u8 protocol)
 {
-    usb_setup_packet_t setup;
-    setup.bmRequestType = 0x21;    /* host-to-device, class, interface */
-    setup.bRequest      = HID_SET_PROTOCOL;
-    setup.wValue        = protocol;
-    setup.wIndex        = interface_num;
-    setup.wLength       = 0;
-
-    return usb_control_transfer(slot_id, &setup, (0), 0);
+    return usb_ctrl_req(slot_id, 0x21, HID_SET_PROTOCOL,
+                        protocol, interface_num, (0), 0);
 }
 
 static bool hid_set_idle(u8 slot_id, u8 interface_num, u8 duration_4ms)
 {
-    usb_setup_packet_t setup;
-    setup.bmRequestType = 0x21;    /* host-to-device, class, interface */
-    setup.bRequest      = HID_SET_IDLE;
-    setup.wValue        = (u16)duration_4ms << 8; /* duration in 4ms units, report_id=0 */
-    setup.wIndex        = interface_num;
-    setup.wLength       = 0;
-
-    return usb_control_transfer(slot_id, &setup, (0), 0);
+    return usb_ctrl_req(slot_id, 0x21, HID_SET_IDLE,
+                        (u16)duration_4ms << 8, interface_num, (0), 0);
 }
 
-bool usb_hid_init_mouse(u8 slot_id, u8 interface_num, u8 ep_addr,
-                        u16 max_packet, u8 interval)
+/* ---- common HID interrupt endpoint lifecycle helpers ---- */
+
+static inline bool hid_ep_matches(const usb_hid_ep_t *ep, u8 slot_id, u8 ep_dci)
 {
-    if (hid_mouse.active)
+    return ep->active && ep->slot_id == slot_id && ep->ep_dci == ep_dci;
+}
+
+static void hid_ep_reenqueue(usb_hid_ep_t *ep)
+{
+    if (ep->dma_buffer)
     {
-        dbg_printf("USB HID: mouse already active on slot %d, skipping slot %d\r\n",
-                   hid_mouse.slot_id, slot_id);
+        memset(ep->dma_buffer, 0, ep->max_packet);
+        xhci_enqueue_transfer(ep->slot_id, ep->ep_dci,
+                              ep->dma_buffer, ep->max_packet);
+    }
+}
+
+static bool hid_ep_init(usb_hid_ep_t *ep, void *owner, size_t owner_size,
+                        const char *kind, u8 slot_id, u8 interface_num,
+                        u8 ep_addr, u16 max_packet, u8 interval, u8 idle_4ms)
+{
+    if (ep->active)
+    {
+        dbg_printf("USB HID: %s already active on slot %d, skipping slot %d\r\n",
+                   kind, ep->slot_id, slot_id);
         return false;
     }
 
-    memset(&hid_mouse, 0, sizeof(hid_mouse));
+    memset(owner, 0, owner_size);
 
-    hid_mouse.slot_id       = slot_id;
-    hid_mouse.interface_num = interface_num;
-    hid_mouse.ep_addr       = ep_addr;
-    hid_mouse.max_packet    = max_packet;
-    hid_mouse.interval      = interval;
+    ep->slot_id       = slot_id;
+    ep->interface_num = interface_num;
+    ep->ep_addr       = ep_addr;
+    ep->max_packet    = max_packet;
+    ep->interval      = interval;
 
     /* compute DCI: ep_num * 2 + (IN ? 1 : 0) */
-    u8 ep_num = ep_addr & 0x0F;
+    u8 ep_num  = ep_addr & 0x0F;
     bool ep_in = (ep_addr & 0x80) != 0;
-    hid_mouse.ep_dci = ep_num * 2 + (ep_in ? 1 : 0);
+    ep->ep_dci = (u8)(ep_num * 2 + (ep_in ? 1 : 0));
 
     /* SET_PROTOCOL(boot) -- may STALL, non-fatal */
     if (hid_set_protocol(slot_id, interface_num, HID_PROTOCOL_BOOT))
     {
-        dbg_printf("USB HID: SET_PROTOCOL(boot) ok\r\n");
+        dbg_printf("USB HID %s: SET_PROTOCOL(boot) ok\r\n", kind);
     }
     else
     {
-        dbg_printf("USB HID: SET_PROTOCOL(boot) failed (non-fatal)\r\n");
+        dbg_printf("USB HID %s: SET_PROTOCOL(boot) failed (non-fatal)\r\n", kind);
     }
 
-    /* SET_IDLE(0) -- may fail, non-fatal */
-    if (hid_set_idle(slot_id, interface_num, 0))
+    /* SET_IDLE -- may fail, non-fatal */
+    if (hid_set_idle(slot_id, interface_num, idle_4ms))
     {
-        dbg_printf("USB HID: SET_IDLE(0) ok\r\n");
+        dbg_printf("USB HID %s: SET_IDLE(%dms) ok\r\n", kind, (u32)idle_4ms * 4u);
     }
     else
     {
-        dbg_printf("USB HID: SET_IDLE(0) failed (non-fatal)\r\n");
+        dbg_printf("USB HID %s: SET_IDLE(%dms) failed (non-fatal)\r\n", kind, (u32)idle_4ms * 4u);
     }
 
     /* pre-allocate DMA buffer for interrupt reports (CON:C4) */
-    hid_mouse.dma_buffer = pmm_alloc_pages(1);
-    if (!hid_mouse.dma_buffer)
+    ep->dma_buffer = pmm_alloc_pages_zero(1);
+    if (!ep->dma_buffer)
     {
-        dbg_printf("USB HID: DMA buffer alloc failed\r\n");
+        dbg_printf("USB HID %s: DMA buffer alloc failed\r\n", kind);
         return false;
     }
-    memset(hid_mouse.dma_buffer, 0, 4096);
 
-    hid_mouse.active = 1;
-    dbg_printf("USB HID: mouse activated on slot %d (dci=%d)\r\n",
-               slot_id, hid_mouse.ep_dci);
+    ep->active = 1;
+    dbg_printf("USB HID: %s activated on slot %d (dci=%d)\r\n",
+               kind, slot_id, ep->ep_dci);
 
     /* enqueue initial interrupt transfer to start polling */
-    xhci_enqueue_transfer(slot_id, hid_mouse.ep_dci,
-                          hid_mouse.dma_buffer, max_packet);
+    xhci_enqueue_transfer(slot_id, ep->ep_dci, ep->dma_buffer, max_packet);
 
-    dbg_printf("USB HID: polling started on slot=%d ep=%d\r\n",
-               slot_id, hid_mouse.ep_dci);
+    dbg_printf("USB HID: %s polling started on slot=%d ep=%d\r\n",
+               kind, slot_id, ep->ep_dci);
 
     return true;
 }
 
-void usb_hid_process_transfer_event(u8 slot_id, u8 ep_dci, u32 cc, u16 remainder)
+static bool hid_ep_disconnect(usb_hid_ep_t *ep, void *owner, size_t owner_size, u8 slot_id)
 {
-    bool keyboard_event = hid_keyboard.active &&
-        slot_id == hid_keyboard.slot_id && ep_dci == hid_keyboard.ep_dci;
-    bool mouse_event = hid_mouse.active &&
-        slot_id == hid_mouse.slot_id && ep_dci == hid_mouse.ep_dci;
-    if (!keyboard_event && !mouse_event)
+    if (!ep->active || ep->slot_id != slot_id)
     {
-        return;
+        return false;
+    }
+    ep->active = 0;
+    if (ep->dma_buffer)
+    {
+        pmm_free(ep->dma_buffer);
+        ep->dma_buffer = (0);
+    }
+    memset(owner, 0, owner_size);
+    return true;
+}
+
+static void hid_process_keyboard_report(const u8 *data)
+{
+    /* boot protocol keyboard report: byte 0 = modifier bitmap, byte 1 = reserved,
+       bytes 2-7 = up to 6 simultaneous key usage IDs */
+    u8 modifiers = data[0];
+    u8 prev_mods = hid_keyboard.prev_modifiers;
+    keyboard_update_modifiers(modifiers);
+
+    /* emit EV_KEY_PRESS / EV_KEY_RELEASE for modifier transitions so games
+       and DOS apps (Ctrl/Alt/Shift) work identically on USB and PS/2 */
+    u8 mod_diff = (u8)(modifiers ^ prev_mods);
+    if (mod_diff != 0)
+    {
+        u8 mod_pressed  = (u8)(mod_diff & modifiers);
+        u8 mod_released = (u8)(mod_diff & prev_mods);
+
+        if (mod_pressed & 0x01) { keyboard_inject_modifier_press(SC_LCTRL);  }
+        if (mod_pressed & 0x10) { keyboard_inject_modifier_press(SC_LCTRL);  }
+        if (mod_pressed & 0x02) { keyboard_inject_modifier_press(SC_LSHIFT); }
+        if (mod_pressed & 0x20) { keyboard_inject_modifier_press(SC_RSHIFT); }
+        if (mod_pressed & 0x04) { keyboard_inject_modifier_press(SC_LALT);   }
+        if (mod_pressed & 0x40) { keyboard_inject_modifier_press(SC_LALT);   }
+
+        if ((mod_released & 0x11) && !(modifiers & 0x11)) { keyboard_inject_release(SC_LCTRL);  }
+        if (mod_released & 0x02)                          { keyboard_inject_release(SC_LSHIFT); }
+        if (mod_released & 0x20)                          { keyboard_inject_release(SC_RSHIFT); }
+        if ((mod_released & 0x44) && !(modifiers & 0x44)) { keyboard_inject_release(SC_LALT);   }
     }
 
-    /* dispatch to keyboard handler */
-    if (keyboard_event)
+    /* Software key repeat constants.
+     * USB HID has no hardware typematic -- the host must implement repeat.
+     * Delay: time from first press to first repeat (~500ms).
+     * Rate:  interval between subsequent repeats (~33ms = ~30 cps). */
+    unsigned long hz = pit_get_hz();
+    unsigned long repeat_delay_ticks = hz / 2;        /* 500ms */
+    unsigned long repeat_rate_ticks  = hz / 30;       /* ~33ms */
+    unsigned long now = pit_get_ticks();
+
+    /* detect newly pressed keys (in current report but not in previous) */
+    u8 last_new_usage = 0;
+    for (int k = 2; k < 8; k++)
     {
-        u16 actual_len = hid_keyboard.max_packet - remainder;
-
-        if (cc != CC_SUCCESS && cc != CC_SHORT_PACKET)
+        u8 usage = data[k];
+        if (usage == 0 || usage == 0x01)   /* no event or error rollover */
         {
-            if (cc == CC_STALL)
-            {
-                xhci_schedule_ep_reset(slot_id, ep_dci);
-                return;
-            }
-            dbg_printf("USB HID KBD: transfer error cc=%d, re-enqueueing\r\n", cc);
-            goto kbd_reenqueue;
+            continue;
         }
 
-        if (actual_len < 8)
+        /* check if this key was already in previous report */
+        int was_pressed = 0;
+        for (int p = 0; p < 6; p++)
         {
-            goto kbd_reenqueue;
+            if (hid_keyboard.prev_keys[p] == usage)
+            {
+                was_pressed = 1;
+                break;
+            }
         }
 
-        /* boot protocol keyboard report: byte 0 = modifier bitmap, byte 1 = reserved,
-           bytes 2-7 = up to 6 simultaneous key usage IDs */
-        u8 *data = (u8 *)hid_keyboard.dma_buffer;
-        u8 modifiers = data[0];
-        u8 prev_mods = hid_keyboard.prev_modifiers;
-        keyboard_update_modifiers(modifiers);
-
-        /* emit EV_KEY_PRESS / EV_KEY_RELEASE for modifier transitions so games
-           and DOS apps (Ctrl/Alt/Shift) work identically on USB and PS/2 */
-        u8 mod_diff = (u8)(modifiers ^ prev_mods);
-        if (mod_diff != 0)
+        if (!was_pressed)
         {
-            u8 mod_pressed  = (u8)(mod_diff & modifiers);
-            u8 mod_released = (u8)(mod_diff & prev_mods);
-
-            if (mod_pressed & 0x01) { keyboard_inject_modifier_press(SC_LCTRL);  }
-            if (mod_pressed & 0x10) { keyboard_inject_modifier_press(SC_LCTRL);  }
-            if (mod_pressed & 0x02) { keyboard_inject_modifier_press(SC_LSHIFT); }
-            if (mod_pressed & 0x20) { keyboard_inject_modifier_press(SC_RSHIFT); }
-            if (mod_pressed & 0x04) { keyboard_inject_modifier_press(SC_LALT);   }
-            if (mod_pressed & 0x40) { keyboard_inject_modifier_press(SC_LALT);   }
-
-            if ((mod_released & 0x11) && !(modifiers & 0x11)) { keyboard_inject_release(SC_LCTRL);  }
-            if (mod_released & 0x02)                          { keyboard_inject_release(SC_LSHIFT); }
-            if (mod_released & 0x20)                          { keyboard_inject_release(SC_RSHIFT); }
-            if ((mod_released & 0x44) && !(modifiers & 0x44)) { keyboard_inject_release(SC_LALT);   }
-        }
-
-        int shift = (modifiers & 0x22) != 0;  /* left or right shift */
-
-        /* Software key repeat constants.
-         * USB HID has no hardware typematic -- the host must implement repeat.
-         * Delay: time from first press to first repeat (~500ms).
-         * Rate:  interval between subsequent repeats (~33ms = ~30 cps). */
-        unsigned long hz = pit_get_hz();
-        unsigned long repeat_delay_ticks = hz / 2;        /* 500ms */
-        unsigned long repeat_rate_ticks  = hz / 30;       /* ~33ms */
-        unsigned long now = pit_get_ticks();
-
-        /* detect newly pressed keys (in current report but not in previous) */
-        u8 last_new_usage = 0;
-        for (int k = 2; k < 8; k++)
-        {
-            u8 usage = data[k];
-            if (usage == 0 || usage == 0x01)   /* no event or error rollover */
+            u8 sc = hid_usage_to_scancode[usage];
+            if (sc != 0)
             {
-                continue;
-            }
-
-            /* check if this key was already in previous report */
-            int was_pressed = 0;
-            for (int p = 0; p < 6; p++)
-            {
-                if (hid_keyboard.prev_keys[p] == usage)
-                {
-                    was_pressed = 1;
-                    break;
-                }
-            }
-
-            if (!was_pressed)
-            {
-                u8 sc = hid_usage_to_scancode[usage];
-                char ascii = shift ? hid_usage_to_ascii_shifted[usage]
-                                   : hid_usage_to_ascii[usage];
-
-                key_event_t ev;
-                ev.scancode = sc;
-                ev.ascii    = ascii;
-                keyboard_inject_event(&ev);
+                keyboard_handle_scancode(sc, (u8)(usage == 0x54), true);
                 last_new_usage = usage;
 
                 /* start repeat tracking for this key */
-                hid_keyboard.repeat_usage = usage;
-                hid_keyboard.repeat_sc    = sc;
-                hid_keyboard.repeat_ascii = ascii;
-                hid_keyboard.repeat_shift = (u8)shift;
-                hid_keyboard.repeat_phase = 0;
+                hid_keyboard.repeat_usage     = usage;
+                hid_keyboard.repeat_sc        = sc;
+                hid_keyboard.repeat_phase     = 0;
                 hid_keyboard.repeat_next_tick = now + repeat_delay_ticks;
             }
         }
-
-        /* detect released keys (in previous report but not in current) */
-        for (int p = 0; p < 6; p++)
-        {
-            u8 prev_usage = hid_keyboard.prev_keys[p];
-            if (prev_usage == 0)
-            {
-                continue;
-            }
-
-            int still_pressed = 0;
-            for (int k = 2; k < 8; k++)
-            {
-                if (data[k] == prev_usage)
-                {
-                    still_pressed = 1;
-                    break;
-                }
-            }
-
-            if (!still_pressed)
-            {
-                /* post release event for this key */
-                u8 sc = hid_usage_to_scancode[prev_usage];
-                keyboard_inject_release(sc);
-
-                /* cancel repeat if the released key was the repeating one */
-                if (prev_usage == hid_keyboard.repeat_usage)
-                {
-                    hid_keyboard.repeat_usage = 0;
-                }
-            }
-        }
-
-        /* software key repeat: if no new key was pressed this report,
-         * check whether the currently-held repeat key is due for a tick */
-        if (last_new_usage == 0 && hid_keyboard.repeat_usage != 0)
-        {
-            /* verify the repeat key is still in the current report */
-            int still_held = 0;
-            for (int k = 2; k < 8; k++)
-            {
-                if (data[k] == hid_keyboard.repeat_usage)
-                {
-                    still_held = 1;
-                    break;
-                }
-            }
-            if (still_held && now >= hid_keyboard.repeat_next_tick)
-            {
-                /* re-derive ASCII in case shift changed */
-                u8 ru = hid_keyboard.repeat_usage;
-                char rascii = shift ? hid_usage_to_ascii_shifted[ru]
-                                    : hid_usage_to_ascii[ru];
-                key_event_t ev;
-                ev.scancode = hid_keyboard.repeat_sc;
-                ev.ascii    = rascii;
-                keyboard_inject_event(&ev);
-
-                if (hid_keyboard.repeat_phase == 0)
-                {
-                    /* transition from delay to repeat phase */
-                    hid_keyboard.repeat_phase = 1;
-                }
-                hid_keyboard.repeat_next_tick = now + repeat_rate_ticks;
-            }
-        }
-
-        /* save current key state for next report */
-        for (int i = 0; i < 6; i++)
-        {
-            hid_keyboard.prev_keys[i] = data[i + 2];
-        }
-        hid_keyboard.prev_modifiers = modifiers;
-
-        if (hid_keyboard.report_count < 255)
-        {
-            hid_keyboard.report_count++;
-        }
-
-kbd_reenqueue:
-        memset(hid_keyboard.dma_buffer, 0, hid_keyboard.max_packet);
-        xhci_enqueue_transfer(slot_id, ep_dci,
-                              hid_keyboard.dma_buffer, hid_keyboard.max_packet);
-        return;
     }
 
-    /* dispatch to mouse handler */
-    u16 actual_len = hid_mouse.max_packet - remainder;
-
-    if (cc != CC_SUCCESS && cc != CC_SHORT_PACKET)
+    /* detect released keys (in previous report but not in current) */
+    for (int p = 0; p < 6; p++)
     {
-        if (cc == CC_STALL)
+        u8 prev_usage = hid_keyboard.prev_keys[p];
+        if (prev_usage == 0)
         {
-            xhci_schedule_ep_reset(slot_id, ep_dci);
-            return;
+            continue;
         }
-        dbg_printf("USB HID: transfer error cc=%d rem=%d, re-enqueueing\r\n",
-                   cc, remainder);
-        goto reenqueue;
+
+        int still_pressed = 0;
+        for (int k = 2; k < 8; k++)
+        {
+            if (data[k] == prev_usage)
+            {
+                still_pressed = 1;
+                break;
+            }
+        }
+
+        if (!still_pressed)
+        {
+            u8 sc = hid_usage_to_scancode[prev_usage];
+            if (sc != 0)
+            {
+                keyboard_handle_scancode(sc, (u8)(prev_usage == 0x54), false);
+            }
+
+            /* cancel repeat if the released key was the repeating one */
+            if (prev_usage == hid_keyboard.repeat_usage)
+            {
+                hid_keyboard.repeat_usage = 0;
+            }
+        }
     }
 
-    if (actual_len < 3)
+    /* software key repeat: if no new key was pressed this report,
+     * check whether the currently-held repeat key is due for a tick */
+    if (last_new_usage == 0 && hid_keyboard.repeat_usage != 0)
     {
-        dbg_printf("USB HID: short report (%d bytes), skipping\r\n", actual_len);
-        goto reenqueue;
+        int still_held = 0;
+        for (int k = 2; k < 8; k++)
+        {
+            if (data[k] == hid_keyboard.repeat_usage)
+            {
+                still_held = 1;
+                break;
+            }
+        }
+        if (still_held && now >= hid_keyboard.repeat_next_tick)
+        {
+            keyboard_handle_scancode(hid_keyboard.repeat_sc,
+                                     (u8)(hid_keyboard.repeat_usage == 0x54),
+                                     true);
+
+            if (hid_keyboard.repeat_phase == 0)
+            {
+                /* transition from delay to repeat phase */
+                hid_keyboard.repeat_phase = 1;
+            }
+            hid_keyboard.repeat_next_tick = now + repeat_rate_ticks;
+        }
     }
 
+    /* save current key state for next report */
+    for (int i = 0; i < 6; i++)
+    {
+        hid_keyboard.prev_keys[i] = data[i + 2];
+    }
+    hid_keyboard.prev_modifiers = modifiers;
+
+    if (hid_keyboard.ep.report_count < 255)
+    {
+        hid_keyboard.ep.report_count++;
+    }
+}
+
+static void hid_process_mouse_report(const u8 *data, u16 actual_len)
+{
     /* parse boot protocol mouse report */
-    u8 *data = (u8 *)hid_mouse.dma_buffer;
     u8 buttons = data[0];
     i8 dx      = (i8)data[1];
     i8 dy      = (i8)data[2];
     i8 wheel   = (actual_len >= 4) ? (i8)data[3] : 0;
 
-    /* button change detection */
-    u8 changed = buttons ^ hid_mouse.prev_buttons;
-    if (changed)
-    {
-        for (u8 b = 0; b < 3; b++)
-        {
-            if (changed & (1u << b))
-            {
-                input_mouse_button(b, (buttons & (1u << b)) != 0);
-            }
-        }
-        hid_mouse.prev_buttons = buttons;
-    }
+    input_mouse_buttons(&hid_mouse.prev_buttons, buttons);
 
     /* mouse movement -- do NOT negate dy (HID#007) */
     if (dx != 0 || dy != 0)
@@ -500,129 +403,98 @@ kbd_reenqueue:
         input_mouse_scroll(wheel);
     }
 
-    if (hid_mouse.report_count < 255)
+    if (hid_mouse.ep.report_count < 255)
     {
-        hid_mouse.report_count++;
+        hid_mouse.ep.report_count++;
     }
-
-reenqueue:
-    /* perpetual polling -- re-enqueue for next report */
-    memset(hid_mouse.dma_buffer, 0, hid_mouse.max_packet);
-    xhci_enqueue_transfer(slot_id, ep_dci,
-                          hid_mouse.dma_buffer, hid_mouse.max_packet);
 }
 
-bool usb_hid_mouse_active(void)
+bool usb_hid_init_mouse(u8 slot_id, u8 interface_num, u8 ep_addr,
+                        u16 max_packet, u8 interval)
 {
-    return hid_mouse.active != 0;
+    return hid_ep_init(&hid_mouse.ep, &hid_mouse, sizeof(hid_mouse),
+                       "mouse", slot_id, interface_num, ep_addr,
+                       max_packet, interval, 0);
 }
-
-bool usb_hid_disconnect_slot(u8 slot_id)
-{
-    bool mouse_lost = false;
-    if (hid_mouse.active && hid_mouse.slot_id == slot_id)
-    {
-        hid_mouse.active = 0;
-        if (hid_mouse.dma_buffer)
-        {
-            pmm_free(hid_mouse.dma_buffer);
-            hid_mouse.dma_buffer = (0);
-        }
-        memset(&hid_mouse, 0, sizeof(hid_mouse));
-        mouse_lost = true;
-    }
-    if (hid_keyboard.active && hid_keyboard.slot_id == slot_id)
-    {
-        hid_keyboard.active = 0;
-        if (hid_keyboard.dma_buffer)
-        {
-            pmm_free(hid_keyboard.dma_buffer);
-            hid_keyboard.dma_buffer = (0);
-        }
-        memset(&hid_keyboard, 0, sizeof(hid_keyboard));
-    }
-    return mouse_lost;
-}
-
-/* ---- USB HID boot keyboard init ---- */
 
 bool usb_hid_init_keyboard(u8 slot_id, u8 interface_num, u8 ep_addr,
                            u16 max_packet, u8 interval)
 {
-    if (hid_keyboard.active)
-    {
-        dbg_printf("USB HID KBD: keyboard already active on slot %d, skipping slot %d\r\n",
-                   hid_keyboard.slot_id, slot_id);
-        return false;
-    }
-
-    memset(&hid_keyboard, 0, sizeof(hid_keyboard));
-
-    hid_keyboard.slot_id       = slot_id;
-    hid_keyboard.interface_num = interface_num;
-    hid_keyboard.ep_addr       = ep_addr;
-    hid_keyboard.max_packet    = max_packet;
-    hid_keyboard.interval      = interval;
-
-    u8 ep_num = ep_addr & 0x0F;
-    bool ep_in = (ep_addr & 0x80) != 0;
-    hid_keyboard.ep_dci = ep_num * 2 + (ep_in ? 1 : 0);
-
-    if (hid_set_protocol(slot_id, interface_num, HID_PROTOCOL_BOOT))
-    {
-        dbg_printf("USB HID KBD: SET_PROTOCOL(boot) ok\r\n");
-    }
-    else
-    {
-        dbg_printf("USB HID KBD: SET_PROTOCOL(boot) failed (non-fatal)\r\n");
-    }
-
     /* Use 32ms idle interval (8 * 4ms) so periodic reports drive software key-repeat. */
-    if (hid_set_idle(slot_id, interface_num, 8))
+    return hid_ep_init(&hid_keyboard.ep, &hid_keyboard, sizeof(hid_keyboard),
+                       "keyboard", slot_id, interface_num, ep_addr,
+                       max_packet, interval, 8);
+}
+
+void usb_hid_process_transfer_event(u8 slot_id, u8 ep_dci, u32 cc, u16 remainder)
+{
+    bool keyboard_event = hid_ep_matches(&hid_keyboard.ep, slot_id, ep_dci);
+    bool mouse_event    = hid_ep_matches(&hid_mouse.ep, slot_id, ep_dci);
+    if (!keyboard_event && !mouse_event)
     {
-        dbg_printf("USB HID KBD: SET_IDLE(32ms) ok\r\n");
+        return;
+    }
+
+    usb_hid_ep_t *ep = keyboard_event ? &hid_keyboard.ep : &hid_mouse.ep;
+    u16 actual_len = ep->max_packet - remainder;
+
+    if (cc != CC_SUCCESS && cc != CC_SHORT_PACKET)
+    {
+        if (cc == CC_STALL)
+        {
+            xhci_schedule_ep_reset(slot_id, ep_dci);
+            return;
+        }
+        dbg_printf("USB HID: transfer error cc=%d rem=%d, re-enqueueing\r\n",
+                   cc, remainder);
+        hid_ep_reenqueue(ep);
+        return;
+    }
+
+    if (keyboard_event)
+    {
+        if (actual_len >= 8)
+        {
+            hid_process_keyboard_report((const u8 *)ep->dma_buffer);
+        }
     }
     else
     {
-        dbg_printf("USB HID KBD: SET_IDLE(32ms) failed (non-fatal)\r\n");
+        if (actual_len >= 3)
+        {
+            hid_process_mouse_report((const u8 *)ep->dma_buffer, actual_len);
+        }
+        else
+        {
+            dbg_printf("USB HID: short report (%d bytes), skipping\r\n", actual_len);
+        }
     }
 
-    hid_keyboard.dma_buffer = pmm_alloc_pages(1);
-    if (!hid_keyboard.dma_buffer)
-    {
-        dbg_printf("USB HID KBD: DMA buffer alloc failed\r\n");
-        return false;
-    }
-    memset(hid_keyboard.dma_buffer, 0, 4096);
+    /* perpetual polling -- re-enqueue for next report */
+    hid_ep_reenqueue(ep);
+}
 
-    hid_keyboard.active = 1;
-    dbg_printf("USB HID KBD: keyboard activated on slot %d (dci=%d)\r\n",
-               slot_id, hid_keyboard.ep_dci);
+bool usb_hid_mouse_active(void)
+{
+    return hid_mouse.ep.active != 0;
+}
 
-    xhci_enqueue_transfer(slot_id, hid_keyboard.ep_dci,
-                          hid_keyboard.dma_buffer, max_packet);
-
-    dbg_printf("USB HID KBD: polling started on slot=%d ep=%d\r\n",
-               slot_id, hid_keyboard.ep_dci);
-
-    return true;
+bool usb_hid_disconnect_slot(u8 slot_id)
+{
+    bool mouse_lost = hid_ep_disconnect(&hid_mouse.ep, &hid_mouse, sizeof(hid_mouse), slot_id);
+    (void)hid_ep_disconnect(&hid_keyboard.ep, &hid_keyboard, sizeof(hid_keyboard), slot_id);
+    return mouse_lost;
 }
 
 void usb_hid_reenqueue_ep(u8 slot_id, u8 ep_dci)
 {
-    if (hid_mouse.active && hid_mouse.slot_id == slot_id &&
-        hid_mouse.ep_dci == ep_dci && hid_mouse.dma_buffer)
+    if (hid_ep_matches(&hid_mouse.ep, slot_id, ep_dci))
     {
-        memset(hid_mouse.dma_buffer, 0, hid_mouse.max_packet);
-        xhci_enqueue_transfer(slot_id, ep_dci,
-                              hid_mouse.dma_buffer, hid_mouse.max_packet);
+        hid_ep_reenqueue(&hid_mouse.ep);
     }
-    else if (hid_keyboard.active && hid_keyboard.slot_id == slot_id &&
-             hid_keyboard.ep_dci == ep_dci && hid_keyboard.dma_buffer)
+    else if (hid_ep_matches(&hid_keyboard.ep, slot_id, ep_dci))
     {
-        memset(hid_keyboard.dma_buffer, 0, hid_keyboard.max_packet);
-        xhci_enqueue_transfer(slot_id, ep_dci,
-                              hid_keyboard.dma_buffer, hid_keyboard.max_packet);
+        hid_ep_reenqueue(&hid_keyboard.ep);
     }
 }
 

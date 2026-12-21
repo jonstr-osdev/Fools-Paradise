@@ -32,6 +32,7 @@ typedef struct page_block
 void      pmm_init(uint64_t kernel_end, e820_entry_t *e820, uint32_t e820_count);
 void     *pmm_alloc(void);
 void     *pmm_alloc_pages(uint64_t count);
+void     *pmm_alloc_pages_zero(uint64_t count);
 void     *pmm_alloc_pages_low32(uint64_t count);
 void      pmm_free(void *page);
 void      pmm_free_bulk(void *base, uint64_t count);

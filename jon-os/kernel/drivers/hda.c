@@ -90,63 +90,61 @@ static inline void hda_sd_write8(u8 stream_idx, u32 reg, u8 val)
 
 static void *hda_dma_alloc(u32 pages)
 {
-    void *mem = pmm_alloc_pages(pages);
+    void *mem = pmm_alloc_pages_zero(pages);
     if (!mem)
     {
         dbg_printf("HDA DMA: alloc failed (%d pages)\r\n", pages);
         return (0);
     }
-    memset(mem, 0, pages * 4096);
     return mem;
+}
+
+/* Poll an HDA MMIO register (width = 2 or 4 bytes) until (reg & mask) == expected. */
+static bool hda_wait_bits(u32 reg_offset, u8 width, u32 mask, u32 expected, u64 timeout_us)
+{
+    u64 deadline = pit_timestamp_us() + timeout_us;
+
+    for (;;)
+    {
+        u32 val = (width == 2) ? (u32)hda_read16(reg_offset)
+                               : hda_read32(reg_offset);
+        if ((val & mask) == expected)
+        {
+            return true;
+        }
+        if (pit_timestamp_us() >= deadline)
+        {
+            return false;
+        }
+        __asm__ volatile("pause");
+    }
 }
 
 /* compute HDA stream format register value from sample rate, bits, channels */
 static u16 hda_compute_format(u32 sample_rate, u16 bits, u16 channels)
 {
-    u16 fmt = 0;
+    static const struct {
+        u32 rate;
+        u16 fmt;
+    } rate_table[] = {
+        {  44100, HDA_FMT_BASE_44K | HDA_FMT_MULT(1) | HDA_FMT_DIV(1) },
+        {  96000, HDA_FMT_MULT(2) | HDA_FMT_DIV(1) },
+        { 192000, HDA_FMT_MULT(4) | HDA_FMT_DIV(1) },
+        {  24000, HDA_FMT_MULT(1) | HDA_FMT_DIV(2) },
+        {  16000, HDA_FMT_MULT(1) | HDA_FMT_DIV(3) },
+        {   8000, HDA_FMT_MULT(1) | HDA_FMT_DIV(6) },
+        {  22050, HDA_FMT_BASE_44K | HDA_FMT_MULT(1) | HDA_FMT_DIV(2) },
+        {  11025, HDA_FMT_BASE_44K | HDA_FMT_MULT(1) | HDA_FMT_DIV(4) },
+    };
 
-    /* base rate */
-    if (sample_rate == 44100 || sample_rate == 22050 || sample_rate == 11025)
+    u16 fmt = HDA_FMT_MULT(1) | HDA_FMT_DIV(1); /* 48 kHz default */
+    for (u32 i = 0; i < sizeof(rate_table) / sizeof(rate_table[0]); i++)
     {
-        fmt |= HDA_FMT_BASE_44K;
-    }
-
-    /* multiplier and divisor */
-    if (sample_rate == 48000 || sample_rate == 44100)
-    {
-        fmt |= HDA_FMT_MULT(1) | HDA_FMT_DIV(1);
-    }
-    else if (sample_rate == 96000)
-    {
-        fmt |= HDA_FMT_MULT(2) | HDA_FMT_DIV(1);
-    }
-    else if (sample_rate == 192000)
-    {
-        fmt |= HDA_FMT_MULT(4) | HDA_FMT_DIV(1);
-    }
-    else if (sample_rate == 24000)
-    {
-        fmt |= HDA_FMT_MULT(1) | HDA_FMT_DIV(2);
-    }
-    else if (sample_rate == 16000)
-    {
-        fmt |= HDA_FMT_MULT(1) | HDA_FMT_DIV(3);
-    }
-    else if (sample_rate == 8000)
-    {
-        fmt |= HDA_FMT_MULT(1) | HDA_FMT_DIV(6);
-    }
-    else if (sample_rate == 22050)
-    {
-        fmt |= HDA_FMT_MULT(1) | HDA_FMT_DIV(2);
-    }
-    else if (sample_rate == 11025)
-    {
-        fmt |= HDA_FMT_MULT(1) | HDA_FMT_DIV(4);
-    }
-    else
-    {
-        fmt |= HDA_FMT_MULT(1) | HDA_FMT_DIV(1);
+        if (rate_table[i].rate == sample_rate)
+        {
+            fmt = rate_table[i].fmt;
+            break;
+        }
     }
 
     /* bits per sample */
@@ -175,15 +173,10 @@ static u32 hda_codec_verb(u8 codec_addr, u16 nid, u32 verb)
     u32 cmd = ((u32)codec_addr << 28) | ((u32)nid << 20) | (verb & 0xFFFFF);
 
     /* wait for any previous IC to finish */
-    u64 deadline = pit_timestamp_us() + 100000ULL; /* 100ms */
-    while (hda_read16(HDA_REG_ICS) & HDA_ICS_ICB)
+    if (!hda_wait_bits(HDA_REG_ICS, 2, HDA_ICS_ICB, 0, 100000ULL))
     {
-        if (pit_timestamp_us() >= deadline)
-        {
-            dbg_printf("HDA: IC busy timeout\r\n");
-            return 0;
-        }
-        __asm__ volatile("pause");
+        dbg_printf("HDA: IC busy timeout\r\n");
+        return 0;
     }
 
     /* write command, then trigger execution */
@@ -191,15 +184,10 @@ static u32 hda_codec_verb(u8 codec_addr, u16 nid, u32 verb)
     hda_write16(HDA_REG_ICS, HDA_ICS_ICB);
 
     /* poll for completion -- ICB clears when command finishes */
-    deadline = pit_timestamp_us() + 100000ULL;
-    while (hda_read16(HDA_REG_ICS) & HDA_ICS_ICB)
+    if (!hda_wait_bits(HDA_REG_ICS, 2, HDA_ICS_ICB, 0, 100000ULL))
     {
-        if (pit_timestamp_us() >= deadline)
-        {
-            dbg_printf("HDA: verb timeout (cmd=0x%x)\r\n", cmd);
-            return 0;
-        }
-        __asm__ volatile("pause");
+        dbg_printf("HDA: verb timeout (cmd=0x%x)\r\n", cmd);
+        return 0;
     }
 
     /* check for valid response */
@@ -575,84 +563,69 @@ static void hda_irq_handler(registers_t *r)
  * Playback control
  * ================================================================ */
 
-static void hda_start_stream(u8 *pcm_data, u32 pcm_size, u16 hda_format)
+static void hda_sd_reset_and_start(u8 *buf, u32 total_size, u16 hda_format,
+                                   u16 bdl_entries, bool streaming)
 {
     u8 idx = hda.out_stream_idx;
     u8 stream_id = 1;
+    u32 sd_ctl = hda_sd_offset(idx) + HDA_SD_CTL;
 
     /* stop the stream if running */
     u32 ctl = hda_sd_read32(idx, HDA_SD_CTL) & 0x00FFFFFF;
     ctl &= ~HDA_SDCTL_RUN;
     hda_sd_write32(idx, HDA_SD_CTL, ctl);
-
-    /* wait for stream to stop */
-    for (int i = 0; i < 1000; i++)
-    {
-        if (!(hda_sd_read32(idx, HDA_SD_CTL) & HDA_SDCTL_RUN))
-        {
-            break;
-        }
-        __asm__ volatile("pause");
-    }
+    (void)hda_wait_bits(sd_ctl, 4, HDA_SDCTL_RUN, 0, 10000ULL);
 
     /* reset the stream */
     hda_sd_write32(idx, HDA_SD_CTL, HDA_SDCTL_SRST);
-    for (int i = 0; i < 1000; i++)
-    {
-        if (hda_sd_read32(idx, HDA_SD_CTL) & HDA_SDCTL_SRST)
-        {
-            break;
-        }
-        __asm__ volatile("pause");
-    }
+    (void)hda_wait_bits(sd_ctl, 4, HDA_SDCTL_SRST, HDA_SDCTL_SRST, 10000ULL);
 
     /* clear reset */
     hda_sd_write32(idx, HDA_SD_CTL, 0);
-    for (int i = 0; i < 1000; i++)
-    {
-        if (!(hda_sd_read32(idx, HDA_SD_CTL) & HDA_SDCTL_SRST))
-        {
-            break;
-        }
-        __asm__ volatile("pause");
-    }
+    (void)hda_wait_bits(sd_ctl, 4, HDA_SDCTL_SRST, 0, 10000ULL);
 
     /* clear status bits */
     hda_sd_write8(idx, HDA_SD_STS,
                   HDA_SDSTS_BCIS | HDA_SDSTS_FIFOE | HDA_SDSTS_DESE);
 
-    /* set up BDL -- single entry covering entire PCM buffer */
-    hda.bdl[0].address = (u64)pcm_data;
-    hda.bdl[0].length = pcm_size;
-    hda.bdl[0].ioc = 1;    /* interrupt on completion */
+    /* populate BDL entries (1 entry for one-shot WAV, 2 halves for streaming) */
+    u32 entry_size = total_size / (u32)bdl_entries;
+    for (u16 i = 0; i < bdl_entries; i++)
+    {
+        hda.bdl[i].address = (u64)(buf + (u32)i * entry_size);
+        hda.bdl[i].length  = entry_size;
+        hda.bdl[i].ioc     = 1;
+    }
 
-    /* set BDL address */
+    /* set BDL address, cyclic buffer length, last valid index, and format */
     hda_sd_write32(idx, HDA_SD_BDLPL, (u32)(u64)hda.bdl);
     hda_sd_write32(idx, HDA_SD_BDLPU, (u32)((u64)hda.bdl >> 32));
-
-    /* set cyclic buffer length */
-    hda_sd_write32(idx, HDA_SD_CBL, pcm_size);
-
-    /* set last valid index (0 = one BDL entry) */
-    hda_sd_write16(idx, HDA_SD_LVI, 0);
-
-    /* set stream format */
+    hda_sd_write32(idx, HDA_SD_CBL, total_size);
+    hda_sd_write16(idx, HDA_SD_LVI, (u16)(bdl_entries - 1));
     hda_sd_write16(idx, HDA_SD_FMT, hda_format);
 
     /* configure codec widgets */
     hda_configure_codec(hda_format);
 
-    /* enable stream interrupt in INTCTL (no CIE -- we poll RIRB) */
+    /* enable stream interrupt and start DMA atomically */
+    uint64_t flags = cpu_save_cli();
     u32 intctl = hda_read32(HDA_REG_INTCTL);
     intctl |= HDA_INTCTL_SIE(idx) | HDA_INTCTL_GIE;
     hda_write32(HDA_REG_INTCTL, intctl);
+
+    hda.streaming = streaming;
+    hda.playing = true;
 
     /* start the stream: set RUN, IOCE, stream number */
     ctl = HDA_SDCTL_RUN | HDA_SDCTL_IOCE |
           ((u32)stream_id << HDA_SDCTL_STRM_SHIFT);
     hda_sd_write32(idx, HDA_SD_CTL, ctl);
+    cpu_restore_flags(flags);
+}
 
-    hda.playing = true;
+static void hda_start_stream(u8 *pcm_data, u32 pcm_size, u16 hda_format)
+{
+    hda_sd_reset_and_start(pcm_data, pcm_size, hda_format, 1, false);
     dbg_printf("HDA: stream started (%d bytes, fmt=0x%x)\r\n", pcm_size, hda_format);
 }
 
@@ -677,24 +650,15 @@ void hda_init(void)
     dbg_printf("HDA: found at PCI %x:%x.%x (vendor=0x%x device=0x%x)\r\n",
                dev->bus, dev->dev, dev->func, dev->vendor_id, dev->device_id);
 
-    u64 bar0 = pci_read_bar(dev, 0);
-    if (bar0 == 0)
+    void *mmio = pci_map_mmio_device(dev, 0, (0));
+    if (!mmio)
     {
-        dbg_printf("HDA: BAR0 is zero\r\n");
+        dbg_printf("HDA: BAR0 invalid or outside identity map\r\n");
         return;
     }
 
-    if (bar0 >= 0x800000000ULL)
-    {
-        dbg_printf("HDA: BAR0 outside 32 GB identity map\r\n");
-        return;
-    }
-
-    hda.mmio_base = bar0;
-    dbg_printf("HDA: BAR0=0x%lx\r\n", bar0);
-
-    /* enable bus mastering + memory space */
-    pci_enable_bus_master(dev);
+    hda.mmio_base = (u64)mmio;
+    dbg_printf("HDA: BAR0=0x%lx\r\n", hda.mmio_base);
 
     /* controller reset: clear CRST, wait, set CRST, wait for CRST=1 */
     hda_write32(HDA_REG_GCTL, hda_read32(HDA_REG_GCTL) & ~HDA_GCTL_CRST);
@@ -702,15 +666,10 @@ void hda_init(void)
 
     hda_write32(HDA_REG_GCTL, hda_read32(HDA_REG_GCTL) | HDA_GCTL_CRST);
 
-    u64 deadline = pit_timestamp_us() + 1000000ULL; /* 1 second */
-    while (!(hda_read32(HDA_REG_GCTL) & HDA_GCTL_CRST))
+    if (!hda_wait_bits(HDA_REG_GCTL, 4, HDA_GCTL_CRST, HDA_GCTL_CRST, 1000000ULL))
     {
-        if (pit_timestamp_us() >= deadline)
-        {
-            dbg_printf("HDA: reset timeout\r\n");
-            return;
-        }
-        __asm__ volatile("pause");
+        dbg_printf("HDA: reset timeout\r\n");
+        return;
     }
     pit_sleep_ms(10);
 
@@ -921,84 +880,8 @@ i32 hda_stream_open(u32 sample_rate, u16 bits, u16 channels, u32 buf_frames)
     hda.stream_irq_count = 0;
     hda.stream_rate = sample_rate;
 
-    u8 idx = hda.out_stream_idx;
-    u8 stream_id = 1;
-
-    /* stop + reset stream */
-    u32 ctl = hda_sd_read32(idx, HDA_SD_CTL) & 0x00FFFFFF;
-    ctl &= ~HDA_SDCTL_RUN;
-    hda_sd_write32(idx, HDA_SD_CTL, ctl);
-    for (int i = 0; i < 1000; i++)
-    {
-        if (!(hda_sd_read32(idx, HDA_SD_CTL) & HDA_SDCTL_RUN))
-        {
-            break;
-        }
-        __asm__ volatile("pause");
-    }
-
-    hda_sd_write32(idx, HDA_SD_CTL, HDA_SDCTL_SRST);
-    for (int i = 0; i < 1000; i++)
-    {
-        if (hda_sd_read32(idx, HDA_SD_CTL) & HDA_SDCTL_SRST)
-        {
-            break;
-        }
-        __asm__ volatile("pause");
-    }
-
-    hda_sd_write32(idx, HDA_SD_CTL, 0);
-    for (int i = 0; i < 1000; i++)
-    {
-        if (!(hda_sd_read32(idx, HDA_SD_CTL) & HDA_SDCTL_SRST))
-        {
-            break;
-        }
-        __asm__ volatile("pause");
-    }
-
-    hda_sd_write8(idx, HDA_SD_STS,
-                  HDA_SDSTS_BCIS | HDA_SDSTS_FIFOE | HDA_SDSTS_DESE);
-
-    /* set up BDL -- two entries, both with IOC */
-    hda.bdl[0].address = (u64)buf;
-    hda.bdl[0].length = half_size;
-    hda.bdl[0].ioc = 1;
-
-    hda.bdl[1].address = (u64)(buf + half_size);
-    hda.bdl[1].length = half_size;
-    hda.bdl[1].ioc = 1;
-
-    hda_sd_write32(idx, HDA_SD_BDLPL, (u32)(u64)hda.bdl);
-    hda_sd_write32(idx, HDA_SD_BDLPU, (u32)((u64)hda.bdl >> 32));
-
-    /* CBL = total size of both halves */
-    hda_sd_write32(idx, HDA_SD_CBL, total_size);
-
-    /* LVI = 1 (last valid index, 0-based: entries 0 and 1) */
-    hda_sd_write16(idx, HDA_SD_LVI, 1);
-
-    /* stream format */
     u16 hda_fmt = hda_compute_format(sample_rate, bits, channels);
-    hda_sd_write16(idx, HDA_SD_FMT, hda_fmt);
-
-    /* configure codec */
-    hda_configure_codec(hda_fmt);
-
-    /* enable stream interrupt and start DMA atomically */
-    uint64_t flags = cpu_save_cli();
-    u32 intctl = hda_read32(HDA_REG_INTCTL);
-    intctl |= HDA_INTCTL_SIE(idx) | HDA_INTCTL_GIE;
-    hda_write32(HDA_REG_INTCTL, intctl);
-
-    hda.streaming = true;
-    hda.playing = true;
-
-    /* start: RUN + IOCE + stream number */
-    ctl = HDA_SDCTL_RUN | HDA_SDCTL_IOCE |
-          ((u32)stream_id << HDA_SDCTL_STRM_SHIFT);
-    hda_sd_write32(idx, HDA_SD_CTL, ctl);
-    cpu_restore_flags(flags);
+    hda_sd_reset_and_start(buf, total_size, hda_fmt, 2, true);
 
     dbg_printf("HDA STREAM: opened %dHz %dbit %dch, half=%d bytes, fmt=0x%x\r\n",
                sample_rate, bits, channels, half_size, hda_fmt);

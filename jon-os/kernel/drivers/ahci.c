@@ -41,33 +41,7 @@ static struct {
     bool                initialized;
 } ahci;
 
-static volatile uint8_t ahci_io_busy = 0;
-
-static void ahci_io_lock(void)
-{
-    for (;;)
-    {
-        uint64_t flags = cpu_save_cli();
-        if (!ahci_io_busy)
-        {
-            ahci_io_busy = 1;
-            cpu_restore_flags(flags);
-            return;
-        }
-        cpu_restore_flags(flags);
-        if (!task_yield())
-        {
-            __asm__ volatile("pause");
-        }
-    }
-}
-
-static void ahci_io_unlock(void)
-{
-    uint64_t flags = cpu_save_cli();
-    ahci_io_busy = 0;
-    cpu_restore_flags(flags);
-}
+static yield_lock_t ahci_io_lock;
 
 /* ---- MMIO helpers ---- */
 static inline uint32_t hba_read32(uint32_t offset)
@@ -90,59 +64,40 @@ static inline void port_write32(volatile uint8_t *port_base, uint32_t offset, ui
     *(volatile uint32_t *)(port_base + offset) = val;
 }
 
+static bool port_wait_clear(volatile uint8_t *port_base, uint32_t reg, uint32_t mask)
+{
+    unsigned long start = pit_get_uptime_ms();
+    do
+    {
+        if (!(port_read32(port_base, reg) & mask))
+        {
+            return true;
+        }
+    }
+    while (!pit_deadline_reached(start, AHCI_TIMEOUT_MS));
+    return false;
+}
+
 /* ---- stop command engine for a port ---- */
 static void port_stop_cmd(volatile uint8_t *port_base)
 {
     uint32_t cmd = port_read32(port_base, AHCI_PxCMD);
 
-    /* clear ST */
-    cmd &= ~AHCI_PxCMD_ST;
-    port_write32(port_base, AHCI_PxCMD, cmd);
+    /* clear ST and wait for CR to clear */
+    port_write32(port_base, AHCI_PxCMD, cmd & ~AHCI_PxCMD_ST);
+    (void)port_wait_clear(port_base, AHCI_PxCMD, AHCI_PxCMD_CR);
 
-    /* wait for CR to clear */
-    {
-        unsigned long start = pit_get_uptime_ms();
-        while (!pit_deadline_reached(start, AHCI_TIMEOUT_MS))
-        {
-            if (!(port_read32(port_base, AHCI_PxCMD) & AHCI_PxCMD_CR))
-            {
-                break;
-            }
-        }
-    }
-
-    /* clear FRE */
+    /* clear FRE and wait for FR to clear */
     cmd = port_read32(port_base, AHCI_PxCMD);
-    cmd &= ~AHCI_PxCMD_FRE;
-    port_write32(port_base, AHCI_PxCMD, cmd);
-
-    /* wait for FR to clear */
-    {
-        unsigned long start = pit_get_uptime_ms();
-        while (!pit_deadline_reached(start, AHCI_TIMEOUT_MS))
-        {
-            if (!(port_read32(port_base, AHCI_PxCMD) & AHCI_PxCMD_FR))
-            {
-                break;
-            }
-        }
-    }
+    port_write32(port_base, AHCI_PxCMD, cmd & ~AHCI_PxCMD_FRE);
+    (void)port_wait_clear(port_base, AHCI_PxCMD, AHCI_PxCMD_FR);
 }
 
 /* ---- start command engine for a port ---- */
 static void port_start_cmd(volatile uint8_t *port_base)
 {
     /* wait until CR is clear before setting ST */
-    {
-        unsigned long start = pit_get_uptime_ms();
-        while (!pit_deadline_reached(start, AHCI_TIMEOUT_MS))
-        {
-            if (!(port_read32(port_base, AHCI_PxCMD) & AHCI_PxCMD_CR))
-            {
-                break;
-            }
-        }
-    }
+    (void)port_wait_clear(port_base, AHCI_PxCMD, AHCI_PxCMD_CR);
 
     uint32_t cmd = port_read32(port_base, AHCI_PxCMD);
     cmd |= AHCI_PxCMD_FRE;
@@ -200,26 +155,15 @@ static int ahci_issue_command(uint8_t command, uint64_t lba, uint16_t count,
         dma_buf = bounce;
     }
 
-    ahci_io_lock();
+    yield_lock_acquire(&ahci_io_lock);
     volatile uint8_t *pb = ahci.port.port_base;
     int rc = -1;
 
     /* wait for port not busy */
+    if (!port_wait_clear(pb, AHCI_PxTFD, AHCI_TFD_BSY | AHCI_TFD_DRQ))
     {
-        unsigned long start = pit_get_uptime_ms();
-        for (;;)
-        {
-            uint32_t tfd = port_read32(pb, AHCI_PxTFD);
-            if (!(tfd & (AHCI_TFD_BSY | AHCI_TFD_DRQ)))
-            {
-                break;
-            }
-            if (pit_deadline_reached(start, AHCI_TIMEOUT_MS))
-            {
-                dbg_printf("AHCI: port busy timeout\r\n");
-                goto out;
-            }
-        }
+        dbg_printf("AHCI: port busy timeout\r\n");
+        goto out;
     }
 
     int slot = port_find_slot(pb);
@@ -304,7 +248,7 @@ static int ahci_issue_command(uint8_t command, uint64_t lba, uint16_t count,
     dbg_printf("AHCI: command timeout\r\n");
 
 out:
-    ahci_io_unlock();
+    yield_lock_release(&ahci_io_lock);
     if (bounce)
     {
         if (rc == 0 && !write)
@@ -352,19 +296,11 @@ static uint64_t ahci_sector_count(void)
 /* ---- storage_ops_t conforming wrappers ---- */
 static int ahci_read_sectors(uint32_t lba, uint8_t count, void *buf)
 {
-    if (count == 0)
-    {
-        return -1;
-    }
     return ahci_rw_sectors((uint64_t)lba, (uint16_t)count, buf, false);
 }
 
 static int ahci_write_sectors(uint32_t lba, uint8_t count, const void *buf)
 {
-    if (count == 0)
-    {
-        return -1;
-    }
     return ahci_rw_sectors((uint64_t)lba, (uint16_t)count, (void *)buf, true);
 }
 
@@ -456,25 +392,15 @@ int ahci_init(void)
     dbg_printf("AHCI: found at PCI %x:%x.%x (vendor=%x device=%x)\r\n",
                dev->bus, dev->dev, dev->func, dev->vendor_id, dev->device_id);
 
-    /* read ABAR (BAR5) */
-    uint64_t abar = pci_read_bar(dev, 5);
-    if (abar == 0)
+    /* map ABAR (BAR5) within PMM_MAX_PHYS_BYTES and enable bus mastering */
+    ahci.abar = (volatile uint8_t *)pci_map_mmio_device(dev, 5, NULL);
+    if (!ahci.abar)
     {
-        dbg_printf("AHCI: BAR5 (ABAR) is zero\r\n");
+        dbg_printf("AHCI: invalid BAR5 (ABAR) or outside %llu GB identity map\r\n",
+                   (unsigned long long)(PMM_MAX_PHYS_BYTES >> 30));
         return -1;
     }
-
-    /* validate within identity-mapped range (32 GB) */
-    if (abar >= 0x800000000ULL)
-    {
-        dbg_printf("AHCI: ABAR 0x%llx outside 32 GB identity map\r\n", abar);
-        return -1;
-    }
-    ahci.abar = (volatile uint8_t *)(uintptr_t)abar;
-    dbg_printf("AHCI: ABAR=0x%llx\r\n", abar);
-
-    /* enable bus mastering + memory space */
-    pci_enable_bus_master(dev);
+    dbg_printf("AHCI: ABAR=0x%llx\r\n", (unsigned long long)(uintptr_t)ahci.abar);
 
     /* enable AHCI mode (set GHC.AE) */
     uint32_t ghc = hba_read32(AHCI_GHC);

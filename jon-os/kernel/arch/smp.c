@@ -12,8 +12,6 @@
 #include "arch/acpi.h"
 #include "arch/apic.h"
 #include "arch/idt.h"
-#include "arch/gdt.h"
-#include "arch/io.h"
 #include "arch/asm.h"
 #include "arch/mtrr.h"
 #include "arch/pit.h"
@@ -23,20 +21,15 @@
 #include "stdlib/stdlib.h"
 #include "dbg.h"
 
-/* ---- APIC register offsets for IPI ---- */
-
-#define APIC_ICR_LO     0x300       /* Interrupt Command Register [31:0] */
-#define APIC_ICR_HI     0x310       /* Interrupt Command Register [63:32] */
-
 /* ICR delivery mode */
 #define ICR_INIT            0x00000500
-#define ICR_STARTUP          0x00000600
+#define ICR_STARTUP         0x00000600
 #define ICR_LEVEL_ASSERT    0x00004000
 #define ICR_LEVEL_DEASSERT  0x00000000
 #define ICR_TRIGGER_LEVEL   0x00008000
 
 /* IA32_GS_BASE MSR */
-#define IA32_GS_BASE    0xC0000101
+#define IA32_GS_BASE        0xC0000101
 
 /* ---- AP trampoline symbols (from objcopy --binary) ---- */
 
@@ -47,13 +40,30 @@ extern uint8_t _binary_ap_trampoline_bin_end[];
 #define AP_TRAMPOLINE_ADDR  0x8000
 #define AP_DATA_BASE        0x8F00
 
-/* Offsets into AP data block (must match ap_trampoline.asm) */
-#define AP_DATA_PML4T   (AP_DATA_BASE + 0x00)
-#define AP_DATA_STACK   (AP_DATA_BASE + 0x08)
-#define AP_DATA_GDTR    (AP_DATA_BASE + 0x10)
-#define AP_DATA_ENTRY   (AP_DATA_BASE + 0x1A)
-#define AP_DATA_CPU     (AP_DATA_BASE + 0x22)
-#define AP_DATA_IDTR    (AP_DATA_BASE + 0x2A)
+/* AP trampoline data block layout (must match ap_trampoline.asm) */
+typedef struct
+{
+    uint16_t limit;
+    uint64_t base;
+} __attribute__((packed)) ap_desc_ptr_t;
+
+typedef struct
+{
+    uint64_t      pml4t;    /* +0x00 */
+    uint64_t      stack;    /* +0x08 */
+    ap_desc_ptr_t gdtr;     /* +0x10 */
+    uint64_t      entry;    /* +0x1A */
+    uint64_t      cpu;      /* +0x22 */
+    ap_desc_ptr_t idtr;     /* +0x2A */
+} __attribute__((packed)) ap_trampoline_data_t;
+
+_Static_assert(__builtin_offsetof(ap_trampoline_data_t, pml4t) == 0x00, "ap_trampoline_data_t.pml4t offset");
+_Static_assert(__builtin_offsetof(ap_trampoline_data_t, stack) == 0x08, "ap_trampoline_data_t.stack offset");
+_Static_assert(__builtin_offsetof(ap_trampoline_data_t, gdtr)  == 0x10, "ap_trampoline_data_t.gdtr offset");
+_Static_assert(__builtin_offsetof(ap_trampoline_data_t, entry) == 0x1A, "ap_trampoline_data_t.entry offset");
+_Static_assert(__builtin_offsetof(ap_trampoline_data_t, cpu)   == 0x22, "ap_trampoline_data_t.cpu offset");
+_Static_assert(__builtin_offsetof(ap_trampoline_data_t, idtr)  == 0x2A, "ap_trampoline_data_t.idtr offset");
+_Static_assert(sizeof(ap_trampoline_data_t) == 0x34, "ap_trampoline_data_t size");
 
 /* per-AP stack size */
 #define AP_STACK_SIZE   (64 * 1024)     /* 64KB per AP (idle loop only) */
@@ -76,6 +86,17 @@ static uint8_t _feat_sse41 = 0;
 static uint8_t _feat_avx   = 0;
 static uint8_t _feat_avx2  = 0;
 static uint8_t _feat_fma   = 0;
+
+static void _enable_xsave_avx(void)
+{
+    uint64_t cr4 = cpu_read_cr4();
+    cr4 |= (1ULL << 18);    /* CR4.OSXSAVE */
+    cpu_write_cr4(cr4);
+
+    uint64_t xcr0 = cpu_xgetbv(0);
+    xcr0 |= 7ULL;           /* x87 (bit 0) + SSE (bit 1) + AVX (bit 2) */
+    cpu_xsetbv(0, xcr0);
+}
 
 void cpu_simd_init_bsp(void)
 {
@@ -106,13 +127,7 @@ void cpu_simd_init_bsp(void)
         cpu_cpuid(0x0Du, 0, &x_eax, &x_ebx, &x_ecx, &x_edx);
         if ((x_eax & 7u) == 7u)
         {
-            uint64_t cr4 = cpu_read_cr4();
-            cr4 |= (1ULL << 18);    /* CR4.OSXSAVE */
-            cpu_write_cr4(cr4);
-
-            uint64_t xcr0 = cpu_xgetbv(0);
-            xcr0 |= 7ULL;           /* x87 (bit 0) + SSE (bit 1) + AVX (bit 2) */
-            cpu_xsetbv(0, xcr0);
+            _enable_xsave_avx();
 
             /* Re-read active XSAVE area size for enabled XCR0 mask */
             cpu_cpuid(0x0Du, 0, &x_eax, &x_ebx, &x_ecx, &x_edx);
@@ -153,13 +168,7 @@ void cpu_simd_init_ap(void)
         return;
     }
 
-    uint64_t cr4 = cpu_read_cr4();
-    cr4 |= (1ULL << 18);    /* CR4.OSXSAVE */
-    cpu_write_cr4(cr4);
-
-    uint64_t xcr0 = cpu_xgetbv(0);
-    xcr0 |= 7ULL;           /* x87 + SSE + AVX */
-    cpu_xsetbv(0, xcr0);
+    _enable_xsave_avx();
 }
 
 /* ---- Intel HWP / Enhanced SpeedStep CPU P-state boost (bare metal only) ---- */
@@ -177,14 +186,19 @@ static uint8_t  _pstate_mode = 0;    /* 0 = none/VM, 1 = HWP, 2 = EST */
 static uint64_t _pstate_req  = 0;
 static uint8_t  _pstate_epb  = 0;
 
+static void _hwp_enable_pm(void)
+{
+    if ((cpu_rdmsr(MSR_IA32_PM_ENABLE) & 1ULL) == 0)
+    {
+        cpu_wrmsr(MSR_IA32_PM_ENABLE, 1ULL);
+    }
+}
+
 static void _pstate_apply_current_cpu(void)
 {
     if (_pstate_mode == 1)
     {
-        if ((cpu_rdmsr(MSR_IA32_PM_ENABLE) & 1ULL) == 0)
-        {
-            cpu_wrmsr(MSR_IA32_PM_ENABLE, 1ULL);
-        }
+        _hwp_enable_pm();
         cpu_wrmsr(MSR_IA32_HWP_REQUEST, _pstate_req);
     }
     else if (_pstate_mode == 2)
@@ -240,10 +254,7 @@ void cpu_pstate_init_bsp(void)
     /* Prefer Intel Hardware P-States (HWP, Skylake+) */
     if (max_leaf >= 6 && (eax6 & (1u << 7)) != 0)
     {
-        if ((cpu_rdmsr(MSR_IA32_PM_ENABLE) & 1ULL) == 0)
-        {
-            cpu_wrmsr(MSR_IA32_PM_ENABLE, 1ULL);
-        }
+        _hwp_enable_pm();
         uint64_t caps    = cpu_rdmsr(MSR_IA32_HWP_CAPABILITIES);
         uint8_t  highest = (uint8_t)(caps & 0xFFu);
         uint8_t  guar    = (uint8_t)((caps >> 8) & 0xFFu);
@@ -322,29 +333,6 @@ int cpu_has_fma(void)
 }
 
 
-/* ---- APIC MMIO helpers (using base from ACPI) ---- */
-
-static volatile uint32_t *_lapic_base = (0);
-
-static uint32_t _lapic_read(uint32_t reg)
-{
-    return _lapic_base[reg / 4];
-}
-
-static void _lapic_write(uint32_t reg, uint32_t val)
-{
-    _lapic_base[reg / 4] = val;
-}
-
-static void _lapic_wait_icr_idle(void)
-{
-    while (_lapic_read(APIC_ICR_LO) & (1 << 12))
-    {
-        __asm__ volatile("pause");
-    }
-}
-
-
 /* ---- IPI reschedule handler ---- */
 
 void _ipi_reschedule_handler(registers_t *r)
@@ -367,9 +355,8 @@ void smp_ap_entry(cpu_t *cpu)
     cpu_pstate_init_ap();
     mtrr_sync_ap();
 
-    /* set up this AP's LAPIC */
-    /* enable APIC via SIVR */
-    _lapic_write(0x0F0, 0x100 | APIC_SPURIOUS_VECTOR);  /* SIVR: enable + spurious vec */
+    /* enable this AP's LAPIC via SIVR */
+    apic_enable_ap();
 
     /* mark started */
     __atomic_store_n(&cpu->started, 1, __ATOMIC_RELEASE);
@@ -402,7 +389,21 @@ static void _ap_idle_loop(void)
 static void _set_gs_base(cpu_t *cpu)
 {
     uint64_t addr = (uint64_t)(uintptr_t)cpu;
-    wrmsr(IA32_GS_BASE, addr);
+    cpu_wrmsr(IA32_GS_BASE, addr);
+}
+
+static void _init_bsp(uint8_t apic_id)
+{
+    memset(&_cpus[0], 0, sizeof(cpu_t));
+    _cpus[0].self      = &_cpus[0];
+    _cpus[0].apic_id   = apic_id;
+    _cpus[0].cpu_index = 0;
+    _cpus[0].started   = 1;
+    _cpus[0].current   = task_current();
+    _cpu_count         = 1;
+
+    _set_gs_base(&_cpus[0]);
+    __atomic_store_n(&g_smp_ready, 1, __ATOMIC_RELEASE);
 }
 
 
@@ -424,42 +425,30 @@ static void _start_ap(uint8_t apic_id, cpu_t *cpu)
     uint64_t stack_top = (uint64_t)(uintptr_t)stack + AP_STACK_SIZE;
 
     /* fill AP data block */
+    volatile ap_trampoline_data_t *data =
+        (volatile ap_trampoline_data_t *)(uintptr_t)AP_DATA_BASE;
     uint64_t cr3;
     __asm__ volatile("mov %0, cr3" : "=r"(cr3));
 
-    *(volatile uint64_t *)AP_DATA_PML4T = cr3;
-    *(volatile uint64_t *)AP_DATA_STACK = stack_top;
-    *(volatile uint64_t *)AP_DATA_ENTRY = (uint64_t)(uintptr_t)smp_ap_entry;
-    *(volatile uint64_t *)AP_DATA_CPU   = (uint64_t)(uintptr_t)cpu;
+    data->pml4t = cr3;
+    data->stack = stack_top;
+    data->entry = (uint64_t)(uintptr_t)smp_ap_entry;
+    data->cpu   = (uint64_t)(uintptr_t)cpu;
 
-    /* copy BSP's GDTR to AP data block */
-    struct {
-        uint16_t limit;
-        uint64_t base;
-    } __attribute__((packed)) gdtr;
+    /* copy BSP's GDTR and IDTR to AP data block */
+    ap_desc_ptr_t gdtr;
+    ap_desc_ptr_t idtr;
     __asm__ volatile("sgdt %0" : "=m"(gdtr));
-    memcpy((void *)AP_DATA_GDTR, &gdtr, sizeof(gdtr));
-
-    /* copy BSP's IDTR to AP data block */
-    struct {
-        uint16_t limit;
-        uint64_t base;
-    } __attribute__((packed)) idtr;
     __asm__ volatile("sidt %0" : "=m"(idtr));
-    memcpy((void *)AP_DATA_IDTR, &idtr, sizeof(idtr));
+    memcpy((void *)&data->gdtr, &gdtr, sizeof(gdtr));
+    memcpy((void *)&data->idtr, &idtr, sizeof(idtr));
 
     /* INIT IPI */
-    _lapic_wait_icr_idle();
-    _lapic_write(APIC_ICR_HI, (uint32_t)apic_id << 24);
-    _lapic_write(APIC_ICR_LO, ICR_INIT | ICR_LEVEL_ASSERT | ICR_TRIGGER_LEVEL);
-    _lapic_wait_icr_idle();
+    apic_send_icr(apic_id, ICR_INIT | ICR_LEVEL_ASSERT | ICR_TRIGGER_LEVEL);
     pit_sleep_ms(10);
 
     /* deassert INIT */
-    _lapic_wait_icr_idle();
-    _lapic_write(APIC_ICR_HI, (uint32_t)apic_id << 24);
-    _lapic_write(APIC_ICR_LO, ICR_INIT | ICR_LEVEL_DEASSERT | ICR_TRIGGER_LEVEL);
-    _lapic_wait_icr_idle();
+    apic_send_icr(apic_id, ICR_INIT | ICR_LEVEL_DEASSERT | ICR_TRIGGER_LEVEL);
     pit_sleep_ms(10);
 
     /* send SIPI x2 (startup IPI) -- vector = trampoline page (0x8000 / 4096 = 8) */
@@ -467,26 +456,9 @@ static void _start_ap(uint8_t apic_id, cpu_t *cpu)
 
     for (int attempt = 0; attempt < 2; attempt++)
     {
-        _lapic_wait_icr_idle();
-        _lapic_write(APIC_ICR_HI, (uint32_t)apic_id << 24);
-        _lapic_write(APIC_ICR_LO, ICR_STARTUP | sipi_vector);
-        _lapic_wait_icr_idle();
+        apic_send_icr(apic_id, ICR_STARTUP | sipi_vector);
         pit_sleep_ms(1);
     }
-}
-
-
-/* ---- install IPI reschedule stub ---- */
-
-typedef void (*_ipi_stub_t)(void);
-extern _ipi_stub_t irq_stub_table[NUM_IRQ_STUBS];
-
-static void _install_ipi_vector(void)
-{
-    idt_set_gate(SMP_RESCHEDULE_VECTOR,
-                 (uint64_t)irq_stub_table[NUM_PIC_IRQS + 2],
-                 GDT64_CODE_SEG,
-                 IDT_GATE_INT64);
 }
 
 
@@ -500,59 +472,32 @@ void smp_init(void)
     {
         /* no ACPI or no CPUs found -- single-CPU fallback */
         dbg_serial("SMP:SINGLE CPU MODE\r\n");
-
-        memset(&_cpus[0], 0, sizeof(cpu_t));
-        _cpus[0].self = &_cpus[0];
-        _cpus[0].cpu_index = 0;
-        _cpus[0].started = 1;
-        _cpus[0].current = task_current();
-        _cpu_count = 1;
-
-        _set_gs_base(&_cpus[0]);
-        __atomic_store_n(&g_smp_ready, 1, __ATOMIC_RELEASE);
+        _init_bsp(0);
         return;
     }
 
-    /* get LAPIC base from ACPI info */
-    _lapic_base = (volatile uint32_t *)(uintptr_t)info->lapic_addr;
+    /* apply LAPIC base from ACPI MADT (handles address override if present) */
+    apic_set_base(info->lapic_addr);
 
     /* sort CPUs: BSP first, then APs in APIC ID order */
-    _cpu_count = 0;
-
-    /* BSP first */
+    int bsp_found = 0;
     for (uint8_t i = 0; i < info->cpu_count; i++)
     {
         if (info->cpus[i].is_bsp)
         {
-            memset(&_cpus[0], 0, sizeof(cpu_t));
-            _cpus[0].self = &_cpus[0];
-            _cpus[0].apic_id = info->cpus[i].apic_id;
-            _cpus[0].cpu_index = 0;
-            _cpus[0].started = 1;
-            _cpus[0].current = task_current();
-            _cpu_count = 1;
+            _init_bsp(info->cpus[i].apic_id);
+            bsp_found = 1;
             break;
         }
     }
 
-    if (_cpu_count == 0)
+    if (!bsp_found)
     {
         /* no BSP found in MADT -- shouldn't happen; fall back to single-CPU BSP */
         dbg_serial("SMP:NO BSP IN MADT\r\n");
-        memset(&_cpus[0], 0, sizeof(cpu_t));
-        _cpus[0].self = &_cpus[0];
-        _cpus[0].cpu_index = 0;
-        _cpus[0].started = 1;
-        _cpus[0].current = task_current();
-        _cpu_count = 1;
-        _set_gs_base(&_cpus[0]);
-        __atomic_store_n(&g_smp_ready, 1, __ATOMIC_RELEASE);
+        _init_bsp(0);
         return;
     }
-
-    /* set BSP GS-base */
-    _set_gs_base(&_cpus[0]);
-    __atomic_store_n(&g_smp_ready, 1, __ATOMIC_RELEASE);
 
     /* add APs */
     for (uint8_t i = 0; i < info->cpu_count && _cpu_count < ACPI_MAX_CPUS; i++)
@@ -570,9 +515,6 @@ void smp_init(void)
         _cpus[idx].started = 0;
         _cpu_count++;
     }
-
-    /* install IPI reschedule vector */
-    _install_ipi_vector();
 
     /* copy AP trampoline to low memory */
     uint32_t tramp_size = (uint32_t)((uintptr_t)_binary_ap_trampoline_bin_end - (uintptr_t)_binary_ap_trampoline_bin_start);
@@ -653,16 +595,7 @@ void smp_set_bsp_jit_poll(uint32_t val)
 
 void smp_send_ipi(uint8_t target_apic_id, uint8_t vector)
 {
-    if (!_lapic_base)
-    {
-        return;
-    }
-
-    /* wait for ICR to be idle */
-    _lapic_wait_icr_idle();
-
-    _lapic_write(APIC_ICR_HI, (uint32_t)target_apic_id << 24);
-    _lapic_write(APIC_ICR_LO, (uint32_t)vector);        /* fixed delivery mode */
+    apic_send_icr((uint32_t)target_apic_id, (uint32_t)vector);
 }
 
 void smp_reschedule(uint8_t cpu_index)

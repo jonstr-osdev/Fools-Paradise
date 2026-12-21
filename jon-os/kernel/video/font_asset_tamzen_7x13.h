@@ -15,6 +15,7 @@
 #define FONT_GLYPH_BYTES    13
 #define FONT_DATA_SIZE      1235
 
+#ifdef FONT_DEFINE_DATA
 static const uint8_t font_data[FONT_DATA_SIZE] = {
     /* U+0020 ' ' */
     0x00,
@@ -1347,5 +1348,6 @@ static const uint8_t font_data[FONT_DATA_SIZE] = {
     0x00,
     0x00,
 };
+#endif /* FONT_DEFINE_DATA */
 
 #endif /* FONT_ASSET_TAMZEN_7X13_H */

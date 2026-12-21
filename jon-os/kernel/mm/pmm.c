@@ -20,22 +20,6 @@
 
 static volatile uint8_t _pmm_lock = 0;
 
-static inline uint64_t _pmm_lock_acquire(void)
-{
-    uint64_t flags = cpu_save_cli();
-    while (__atomic_test_and_set(&_pmm_lock, __ATOMIC_ACQUIRE))
-    {
-        __asm__ volatile("pause");
-    }
-    return flags;
-}
-
-static inline void _pmm_lock_release(uint64_t flags)
-{
-    __atomic_clear(&_pmm_lock, __ATOMIC_RELEASE);
-    cpu_restore_flags(flags);
-}
-
 static page_block_t *free_pag_hash[PMM_EXACT_BUCKETS];   /* exact: bucket[k] has blocks with count==k */
 static page_block_t *free_pag_hash2[PMM_ORDER_BUCKETS];  /* order: bucket[o] has blocks with bsr(count)==o */
 static uint64_t      _total_pages;
@@ -72,30 +56,12 @@ static inline void insert_block(page_block_t *blk)
 /* Remove a free block from its hash bucket if it matches adjacent address.
    If match_below is true, find block where (blk->base + blk->count * PAGE_SIZE == addr).
    If match_below is false, find block where (blk->base == addr). */
-static page_block_t *_pmm_unlink_adjacent(uint64_t addr, bool match_below)
+static page_block_t *_pmm_unlink_from_table(page_block_t **table, uint64_t start,
+                                            uint64_t end, uint64_t addr, bool match_below)
 {
-    for (uint64_t i = 1; i < PMM_EXACT_BUCKETS; i++)
+    for (uint64_t i = start; i < end; i++)
     {
-        page_block_t **pp = &free_pag_hash[i];
-        while (*pp)
-        {
-            page_block_t *b = *pp;
-            bool hit = match_below
-                     ? (b->base + b->count * PAGE_SIZE == addr)
-                     : (b->base == addr);
-            if (hit)
-            {
-                *pp = b->next;
-                b->next = (0);
-                return b;
-            }
-            pp = &b->next;
-        }
-    }
-
-    for (uint64_t o = 0; o < PMM_ORDER_BUCKETS; o++)
-    {
-        page_block_t **pp = &free_pag_hash2[o];
+        page_block_t **pp = &table[i];
         while (*pp)
         {
             page_block_t *b = *pp;
@@ -115,6 +81,19 @@ static page_block_t *_pmm_unlink_adjacent(uint64_t addr, bool match_below)
     return (0);
 }
 
+static page_block_t *_pmm_unlink_adjacent(uint64_t addr, bool match_below)
+{
+    page_block_t *blk = _pmm_unlink_from_table(free_pag_hash, 1, PMM_EXACT_BUCKETS,
+                                               addr, match_below);
+    if (blk)
+    {
+        return blk;
+    }
+
+    return _pmm_unlink_from_table(free_pag_hash2, 0, PMM_ORDER_BUCKETS,
+                                  addr, match_below);
+}
+
 /* ---- free pages (bulk) ---- */
 
 void pmm_free_bulk(void *base, uint64_t count)
@@ -124,7 +103,8 @@ void pmm_free_bulk(void *base, uint64_t count)
         return;
     }
 
-    uint64_t _flags = _pmm_lock_acquire();
+    uint64_t _flags;
+    SPINLOCK_LOCK(&_pmm_lock, _flags);
     uint64_t addr = (uint64_t)base;
     uint64_t total = count;
 
@@ -149,7 +129,7 @@ void pmm_free_bulk(void *base, uint64_t count)
 
     insert_block(blk);
     _free_count += count;
-    _pmm_lock_release(_flags);
+    SPINLOCK_UNLOCK(&_pmm_lock, _flags);
 }
 
 
@@ -187,17 +167,12 @@ void pmm_init(uint64_t kernel_end, e820_entry_t *e820, uint32_t e820_count)
     _free_count       = 0;
     _usable_ram_count = 0;
 
-    /* sanitize: filter non-usable and zero-length, clamp to 32GB ceiling */
-    e820_entry_t clean[170];
+    /* sanitize directly into static _usable_ram[170]: filter non-usable and zero-length, clamp to 32GB ceiling */
     uint32_t clean_count = 0;
 
     for (uint32_t i = 0; i < e820_count && i < 170; i++)
     {
-        if (e820[i].type != E820_TYPE_USABLE)
-        {
-            continue;
-        }
-        if (e820[i].length == 0)
+        if (e820[i].type != E820_TYPE_USABLE || e820[i].length == 0)
         {
             continue;
         }
@@ -210,63 +185,57 @@ void pmm_init(uint64_t kernel_end, e820_entry_t *e820, uint32_t e820_count)
         {
             continue;
         }
-        if (end > PMM_MAX_PHYS_BYTES)
+        if (end < base || end > PMM_MAX_PHYS_BYTES)
         {
             end = PMM_MAX_PHYS_BYTES;
         }
 
-        clean[clean_count].base   = base;
-        clean[clean_count].length = end - base;
-        clean[clean_count].type   = E820_TYPE_USABLE;
+        _usable_ram[clean_count].base   = base;
+        _usable_ram[clean_count].length = end - base;
+        _usable_ram[clean_count].type   = E820_TYPE_USABLE;
         clean_count++;
     }
 
     /* sort by base address for overlap detection */
-    sort_e820(clean, clean_count);
+    sort_e820(_usable_ram, clean_count);
 
-    /* merge overlapping regions */
-    e820_entry_t merged[170];
+    /* merge overlapping/adjacent regions in place */
     uint32_t merged_count = 0;
 
     for (uint32_t i = 0; i < clean_count; i++)
     {
-        uint64_t base = clean[i].base;
-        uint64_t end  = base + clean[i].length;
+        uint64_t base = _usable_ram[i].base;
+        uint64_t end  = base + _usable_ram[i].length;
 
         if (merged_count > 0)
         {
-            uint64_t prev_end = merged[merged_count - 1].base + merged[merged_count - 1].length;
+            uint64_t prev_end = _usable_ram[merged_count - 1].base
+                              + _usable_ram[merged_count - 1].length;
             if (base <= prev_end)
             {
                 /* overlapping or adjacent -- extend previous */
                 if (end > prev_end)
                 {
-                    merged[merged_count - 1].length = end - merged[merged_count - 1].base;
+                    _usable_ram[merged_count - 1].length = end - _usable_ram[merged_count - 1].base;
                 }
                 continue;
             }
         }
 
-        merged[merged_count] = clean[i];
+        if (merged_count != i)
+        {
+            _usable_ram[merged_count] = _usable_ram[i];
+        }
         merged_count++;
     }
 
-    uint32_t copy_count = merged_count;
-    if (copy_count > 170)
-    {
-        copy_count = 170;
-    }
-    for (uint32_t i = 0; i < copy_count; i++)
-    {
-        _usable_ram[i] = merged[i];
-    }
-    _usable_ram_count = copy_count;
+    _usable_ram_count = merged_count;
 
     /* find top of memory */
     uint64_t top = 0;
-    for (uint32_t i = 0; i < merged_count; i++)
+    for (uint32_t i = 0; i < _usable_ram_count; i++)
     {
-        uint64_t end = merged[i].base + merged[i].length;
+        uint64_t end = _usable_ram[i].base + _usable_ram[i].length;
         if (end > top)
         {
             top = end;
@@ -283,10 +252,10 @@ void pmm_init(uint64_t kernel_end, e820_entry_t *e820, uint32_t e820_count)
     }
 
     /* insert free regions from sanitized E820 */
-    for (uint32_t i = 0; i < merged_count; i++)
+    for (uint32_t i = 0; i < _usable_ram_count; i++)
     {
-        uint64_t base = PAGE_ALIGN_UP(merged[i].base);
-        uint64_t end  = (merged[i].base + merged[i].length) & ~((uint64_t)PAGE_SIZE - 1);
+        uint64_t base = PAGE_ALIGN_UP(_usable_ram[i].base);
+        uint64_t end  = (_usable_ram[i].base + _usable_ram[i].length) & ~((uint64_t)PAGE_SIZE - 1);
 
         if (base < protected_end)
         {
@@ -372,7 +341,8 @@ static void *_pmm_alloc_common(uint64_t count, bool low32)
     }
 
     uint64_t need_bytes = count * PAGE_SIZE;
-    uint64_t _flags = _pmm_lock_acquire();
+    uint64_t _flags;
+    SPINLOCK_LOCK(&_pmm_lock, _flags);
     page_block_t *blk = (0);
 
     /* 1. Exact-match bucket for small counts */
@@ -425,21 +395,31 @@ static void *_pmm_alloc_common(uint64_t count, bool low32)
         }
     }
 
+    void *ret = (0);
     if (blk)
     {
         _pmm_split_remainder(blk, count);
         _free_count -= count;
-        _pmm_lock_release(_flags);
-        return (void *)blk->base;
+        ret = (void *)blk->base;
     }
 
-    _pmm_lock_release(_flags);
-    return (0);
+    SPINLOCK_UNLOCK(&_pmm_lock, _flags);
+    return ret;
 }
 
 void *pmm_alloc_pages(uint64_t count)
 {
     return _pmm_alloc_common(count, false);
+}
+
+void *pmm_alloc_pages_zero(uint64_t count)
+{
+    void *p = pmm_alloc_pages(count);
+    if (p)
+    {
+        memset(p, 0, (size_t)(count * PAGE_SIZE));
+    }
+    return p;
 }
 
 

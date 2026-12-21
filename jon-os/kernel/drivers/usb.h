@@ -146,5 +146,7 @@ void         usb_hotplug_entry(void);
 usb_device_t *usb_get_device(u8 slot_id);
 bool         usb_control_transfer(u8 slot_id, usb_setup_packet_t *setup,
                                   void *data, u16 len);
+bool         usb_ctrl_req(u8 slot_id, u8 req_type, u8 req,
+                          u16 val, u16 idx, void *data, u16 len);
 
 #endif /* USB_H */

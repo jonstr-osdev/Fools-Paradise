@@ -52,11 +52,35 @@ static i32 accel_delta(i32 d)
     return (input.screen_width >= 1600) ? (d * 3) : (d * 2);
 }
 
+static void input_clamp_pos(i32 x, i32 y)
+{
+    i32 max_x = (input.screen_width > 0) ? ((i32)input.screen_width - 1) : 0;
+    i32 max_y = (input.screen_height > 0) ? ((i32)input.screen_height - 1) : 0;
+
+    if (x < 0)
+    {
+        x = 0;
+    }
+    if (x > max_x)
+    {
+        x = max_x;
+    }
+    if (y < 0)
+    {
+        y = 0;
+    }
+    if (y > max_y)
+    {
+        y = max_y;
+    }
+
+    input.x = x;
+    input.y = y;
+}
+
 void input_mouse_delta(i32 dx, i32 dy)
 {
     event_t ev;
-    i32 max_x = 0;
-    i32 max_y = 0;
 
     if (input.mouse_captured)
     {
@@ -74,34 +98,7 @@ void input_mouse_delta(i32 dx, i32 dy)
     dx = accel_delta(dx);
     dy = accel_delta(dy);
 
-    input.x += dx;
-    input.y += dy;
-
-    if (input.screen_width > 0)
-    {
-        max_x = (i32)input.screen_width - 1;
-    }
-    if (input.screen_height > 0)
-    {
-        max_y = (i32)input.screen_height - 1;
-    }
-
-    if (input.x < 0)
-    {
-        input.x = 0;
-    }
-    if (input.x > max_x)
-    {
-        input.x = max_x;
-    }
-    if (input.y < 0)
-    {
-        input.y = 0;
-    }
-    if (input.y > max_y)
-    {
-        input.y = max_y;
-    }
+    input_clamp_pos(input.x + dx, input.y + dy);
 
     ev.type = EV_MOUSE_MOVE;
     ev.mouse_move.x = input.x;
@@ -120,6 +117,23 @@ void input_mouse_button(u8 button, bool pressed)
     ev.mouse_button.button = button;
     ev.mouse_button.pressed = pressed ? 1 : 0;
     event_post_wm(&ev);
+}
+
+void input_mouse_buttons(uint8_t *prev, uint8_t cur)
+{
+    uint8_t cur_mask = (uint8_t)(cur & 0x07u);
+    uint8_t changed  = (uint8_t)(cur_mask ^ (*prev & 0x07u));
+    if (changed)
+    {
+        for (u8 b = 0; b < 3; b++)
+        {
+            if (changed & (1u << b))
+            {
+                input_mouse_button(b, (cur_mask & (1u << b)) != 0);
+            }
+        }
+    }
+    *prev = cur_mask;
 }
 
 void input_mouse_scroll(i32 delta)
@@ -143,14 +157,7 @@ i32 input_mouse_y(void)
 
 void input_mouse_set_pos(i32 x, i32 y)
 {
-    i32 max_x = (input.screen_width > 0) ? ((i32)input.screen_width - 1) : 0;
-    i32 max_y = (input.screen_height > 0) ? ((i32)input.screen_height - 1) : 0;
-    if (x < 0)     { x = 0; }
-    if (x > max_x) { x = max_x; }
-    if (y < 0)     { y = 0; }
-    if (y > max_y) { y = max_y; }
-    input.x = x;
-    input.y = y;
+    input_clamp_pos(x, y);
     if (!input.mouse_captured)
     {
         cursor_update();

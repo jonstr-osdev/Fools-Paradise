@@ -22,8 +22,6 @@
 #include "dbg.h"
 
 /* W-0003: debugger dispatch routing (avoid pulling in dbg/debugger.h) */
-struct debug_session;
-extern struct debug_session *g_dbg_session;
 extern void dbg_bp_handler(registers_t *r);
 extern void dbg_db_handler(registers_t *r);
 extern void _ipi_reschedule_handler(registers_t *r);
@@ -165,32 +163,21 @@ void isr_dispatch(registers_t *r)
 
     task_t *t = task_current();
 
-    dbg_serial("EXCEPTION: ");
-    dbg_serial(exception_messages[r->int_no]);
-    dbg_serial(" (#");
-    dbg_hex64(r->int_no);
-    dbg_serial(") err=");
-    dbg_hex64(r->err_code);
-    dbg_serial(" rip=");
-    dbg_hex64(r->rip);
-    dbg_serial(" task=");
-    dbg_serial(t ? t->name : "??");
-    dbg_serial("\r\n");
-    dbg_serial("  rdi="); dbg_hex64(r->rdi);
-    dbg_serial(" rsi="); dbg_hex64(r->rsi);
-    dbg_serial(" rdx="); dbg_hex64(r->rdx);
-    dbg_serial(" rcx="); dbg_hex64(r->rcx);
-    dbg_serial("\r\n");
-    dbg_serial("  rax="); dbg_hex64(r->rax);
-    dbg_serial(" rbx="); dbg_hex64(r->rbx);
-    dbg_serial(" rbp="); dbg_hex64(r->rbp);
-    dbg_serial(" rsp="); dbg_hex64(r->rsp);
-    dbg_serial("\r\n");
-    dbg_serial("  r8=");  dbg_hex64(r->r8);
-    dbg_serial("  r9=");  dbg_hex64(r->r9);
-    dbg_serial("  r10="); dbg_hex64(r->r10);
-    dbg_serial(" r11="); dbg_hex64(r->r11);
-    dbg_serial("\r\n");
+    dbg_printf("EXCEPTION: %s (#0x%016llX) err=0x%016llX rip=0x%016llX task=%s\r\n"
+               "  rdi=0x%016llX rsi=0x%016llX rdx=0x%016llX rcx=0x%016llX\r\n"
+               "  rax=0x%016llX rbx=0x%016llX rbp=0x%016llX rsp=0x%016llX\r\n"
+               "  r8=0x%016llX  r9=0x%016llX  r10=0x%016llX r11=0x%016llX\r\n",
+               exception_messages[r->int_no],
+               (unsigned long long)r->int_no,
+               (unsigned long long)r->err_code,
+               (unsigned long long)r->rip,
+               t ? t->name : "??",
+               (unsigned long long)r->rdi, (unsigned long long)r->rsi,
+               (unsigned long long)r->rdx, (unsigned long long)r->rcx,
+               (unsigned long long)r->rax, (unsigned long long)r->rbx,
+               (unsigned long long)r->rbp, (unsigned long long)r->rsp,
+               (unsigned long long)r->r8,  (unsigned long long)r->r9,
+               (unsigned long long)r->r10, (unsigned long long)r->r11);
 
     /* Dump 16 bytes at crash RIP only when RIP is in valid mapped RAM */
     if (pmm_is_ram_range(r->rip, 16)
@@ -410,6 +397,64 @@ void irq_init(void)
     dbg_serial("IRQ:OK\r\n");
 }
 
+static void _irq_call_handlers(int irq, registers_t *r)
+{
+    if (irq < 0 || irq >= NUM_IRQ_HANDLERS)
+    {
+        return;
+    }
+
+    for (int s = 0; s < MAX_IRQ_SHARES; s++)
+    {
+        if (irq_handlers[irq][s].handler)
+        {
+            irq_handlers[irq][s].handler(r);
+        }
+    }
+}
+
+static uint32_t _irq_reg_read(uint8_t ack_mode, uint64_t addr)
+{
+    if (addr == 0)
+    {
+        return 0;
+    }
+
+    switch (ack_mode)
+    {
+        case IRQ_ACK_MMIO32_READ:
+        case IRQ_ACK_MMIO32_W1C:
+            return *(volatile uint32_t *)(uintptr_t)addr;
+        case IRQ_ACK_MMIO16_W1C:
+            return (uint32_t)*(volatile uint16_t *)(uintptr_t)addr;
+        case IRQ_ACK_PIO16_W1C:
+            return (uint32_t)inw((uint16_t)addr);
+        default:
+            return 0;
+    }
+}
+
+static void _irq_reg_write(uint8_t ack_mode, uint64_t addr, uint32_t val)
+{
+    if (addr == 0)
+    {
+        return;
+    }
+
+    switch (ack_mode)
+    {
+        case IRQ_ACK_PIO16_W1C:
+            outw((uint16_t)addr, (uint16_t)val);
+            break;
+        case IRQ_ACK_MMIO16_W1C:
+            *(volatile uint16_t *)(uintptr_t)addr = (uint16_t)val;
+            break;
+        default:
+            *(volatile uint32_t *)(uintptr_t)addr = val;
+            break;
+    }
+}
+
 /* called from irq_common in isr_stubs.asm */
 void irq_dispatch(registers_t *r)
 {
@@ -433,17 +478,7 @@ void irq_dispatch(registers_t *r)
             return;
         }
 
-        int irq = (int)(r->int_no - IRQ_BASE_VECTOR);
-        if (irq >= 0 && irq < NUM_IRQ_HANDLERS)
-        {
-            for (int s = 0; s < MAX_IRQ_SHARES; s++)
-            {
-                if (irq_handlers[irq][s].handler)
-                {
-                    irq_handlers[irq][s].handler(r);
-                }
-            }
-        }
+        _irq_call_handlers((int)(r->int_no - IRQ_BASE_VECTOR), r);
         return;
     }
 
@@ -470,13 +505,7 @@ void irq_dispatch(registers_t *r)
     /* call registered handler if any */
     if (irq >= 0 && irq < NUM_IRQ_HANDLERS)
     {
-        for (int s = 0; s < MAX_IRQ_SHARES; s++)
-        {
-            if (irq_handlers[irq][s].handler)
-            {
-                irq_handlers[irq][s].handler(r);
-            }
-        }
+        _irq_call_handlers(irq, r);
 
         for (int s = 0; s < MAX_IRQ_SHARES; s++)
         {
@@ -493,60 +522,19 @@ void irq_dispatch(registers_t *r)
                 continue;
             }
 
-            uint32_t status = 0;
-            if (b->status_addr != 0)
-            {
-                if (b->ack_mode == IRQ_ACK_MMIO32_READ || b->ack_mode == IRQ_ACK_MMIO32_W1C)
-                {
-                    status = *(volatile uint32_t *)(uintptr_t)b->status_addr;
-                }
-                else if (b->ack_mode == IRQ_ACK_MMIO16_W1C)
-                {
-                    status = (uint32_t)*(volatile uint16_t *)(uintptr_t)b->status_addr;
-                }
-                else if (b->ack_mode == IRQ_ACK_PIO16_W1C)
-                {
-                    status = (uint32_t)inw((uint16_t)b->status_addr);
-                }
-            }
-
+            uint32_t status = _irq_reg_read(b->ack_mode, b->status_addr);
             if (b->ack_mode != IRQ_ACK_NONE && status == 0)
             {
                 continue;
             }
 
-            if (b->status_addr != 0)
+            if (b->ack_mode >= IRQ_ACK_MMIO32_W1C)
             {
-                if (b->ack_mode == IRQ_ACK_MMIO32_W1C)
-                {
-                    *(volatile uint32_t *)(uintptr_t)b->status_addr = status;
-                }
-                else if (b->ack_mode == IRQ_ACK_MMIO16_W1C)
-                {
-                    *(volatile uint16_t *)(uintptr_t)b->status_addr = (uint16_t)status;
-                }
-                else if (b->ack_mode == IRQ_ACK_PIO16_W1C)
-                {
-                    outw((uint16_t)b->status_addr, (uint16_t)status);
-                }
+                _irq_reg_write(b->ack_mode, b->status_addr, status);
             }
 
             /* Mask at device level while keeping shared PIC IRQ line unmasked */
-            if (b->mask_reg_addr != 0)
-            {
-                if (b->ack_mode == IRQ_ACK_PIO16_W1C)
-                {
-                    outw((uint16_t)b->mask_reg_addr, (uint16_t)b->mask_disable_val);
-                }
-                else if (b->ack_mode == IRQ_ACK_MMIO16_W1C)
-                {
-                    *(volatile uint16_t *)(uintptr_t)b->mask_reg_addr = (uint16_t)b->mask_disable_val;
-                }
-                else
-                {
-                    *(volatile uint32_t *)(uintptr_t)b->mask_reg_addr = b->mask_disable_val;
-                }
-            }
+            _irq_reg_write(b->ack_mode, b->mask_reg_addr, b->mask_disable_val);
 
             event_post_irq_coalesced(&target->events, (uint8_t)irq, status);
             if (target->state == TASK_SLEEPING)
@@ -593,33 +581,27 @@ int irq_bind_task(int irq, uint32_t task_id, uint8_t ack_mode,
         return -1;
     }
 
-    int free_slot = -1;
+    irq_task_bind_t *slot = (0);
     for (int s = 0; s < MAX_IRQ_SHARES; s++)
     {
         irq_task_bind_t *b = &irq_task_binds[irq][s];
         if (b->active && b->task_id == task_id)
         {
-            b->ack_mode         = ack_mode;
-            b->status_addr      = status_addr;
-            b->mask_reg_addr    = mask_reg_addr;
-            b->mask_disable_val = mask_disable_val;
-            cpu_restore_flags(flags);
-            pic_unmask(irq);
-            return 0;
+            slot = b;
+            break;
         }
-        if (free_slot < 0 && !b->active)
+        if (!slot && !b->active)
         {
-            free_slot = s;
+            slot = b;
         }
     }
 
-    if (free_slot < 0)
+    if (!slot)
     {
         cpu_restore_flags(flags);
         return -1;
     }
 
-    irq_task_bind_t *slot = &irq_task_binds[irq][free_slot];
     slot->task_id          = task_id;
     slot->status_addr      = status_addr;
     slot->mask_reg_addr    = mask_reg_addr;

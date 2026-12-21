@@ -143,8 +143,7 @@ static void msc_put_be16(u8 *p, u16 value)
 
 static bool msc_wait_endpoint(u8 dci)
 {
-    unsigned long deadline = pit_get_ticks() +
-        (MSC_TIMEOUT_MS * pit_get_hz()) / 1000;
+    unsigned long start = pit_get_uptime_ms();
 
     while (!msc.transfer_done)
     {
@@ -152,7 +151,7 @@ static bool msc_wait_endpoint(u8 dci)
         {
             return false;
         }
-        if (pit_get_ticks() >= deadline)
+        if (pit_deadline_reached(start, MSC_TIMEOUT_MS))
         {
             dbg_printf("USB MSC: transfer timeout slot=%d dci=%d\r\n",
                        msc.slot_id, dci);
@@ -330,8 +329,8 @@ static bool msc_test_unit_ready(void)
             return false;
         }
         (void)msc_request_sense();
-        unsigned long until = pit_get_ticks() + (50U * pit_get_hz()) / 1000U;
-        while (pit_get_ticks() < until)
+        unsigned long start = pit_get_uptime_ms();
+        while (!pit_deadline_reached(start, 50U))
         {
             if (!task_yield())
             {
@@ -395,7 +394,7 @@ static bool msc_sync_cache(void)
     return false;
 }
 
-static int msc_read_sectors(u32 lba, u8 count, void *buffer)
+static int msc_rw_sectors(u32 lba, u8 count, void *buffer, bool write)
 {
     u32 remaining = count ? count : 256U;
     if (!buffer || !msc_io_lock())
@@ -410,71 +409,49 @@ static int msc_read_sectors(u32 lba, u8 count, void *buffer)
 
     int rc = 0;
     u32 current_lba = lba;
-    u8 *dst = (u8 *)buffer;
+    u8 *ptr = (u8 *)buffer;
     while (remaining > 0)
     {
         u16 chunk = (u16)(remaining > MSC_MAX_XFER_SECTORS ?
                           MSC_MAX_XFER_SECTORS : remaining);
         u32 bytes = (u32)chunk * 512;
+        if (write)
+        {
+            memcpy(msc.data_dma, ptr, bytes);
+        }
 
-        u8 cdb[10] = { 0x28 };
+        u8 cdb[10] = { (u8)(write ? 0x2A : 0x28) };
         msc_put_be32(&cdb[2], current_lba);
         msc_put_be16(&cdb[7], chunk);
-        if (!msc_command(cdb, sizeof(cdb), bytes, true, msc.data_dma))
+        if (!msc_command(cdb, sizeof(cdb), bytes, !write, msc.data_dma))
         {
             rc = -1;
             break;
         }
-        memcpy(dst, msc.data_dma, bytes);
-        current_lba += chunk;
-        dst += bytes;
-        remaining -= chunk;
-    }
-    msc_io_unlock();
-    return rc;
-}
-
-static int msc_write_sectors(u32 lba, u8 count, const void *buffer)
-{
-    u32 remaining = count ? count : 256U;
-    if (!buffer || !msc_io_lock())
-    {
-        return -1;
-    }
-    if (!msc.data_dma || (u64)lba + remaining > msc.sectors)
-    {
-        msc_io_unlock();
-        return -1;
-    }
-
-    int rc = 0;
-    u32 current_lba = lba;
-    const u8 *src = (const u8 *)buffer;
-    while (remaining > 0)
-    {
-        u16 chunk = (u16)(remaining > MSC_MAX_XFER_SECTORS ?
-                          MSC_MAX_XFER_SECTORS : remaining);
-        u32 bytes = (u32)chunk * 512;
-        memcpy(msc.data_dma, src, bytes);
-
-        u8 cdb[10] = { 0x2A };
-        msc_put_be32(&cdb[2], current_lba);
-        msc_put_be16(&cdb[7], chunk);
-        if (!msc_command(cdb, sizeof(cdb), bytes, false, msc.data_dma))
+        if (!write)
         {
-            rc = -1;
-            break;
+            memcpy(ptr, msc.data_dma, bytes);
         }
         current_lba += chunk;
-        src += bytes;
+        ptr += bytes;
         remaining -= chunk;
     }
-    if (rc == 0 && !msc_sync_cache())
+    if (rc == 0 && write && !msc_sync_cache())
     {
         rc = -1;
     }
     msc_io_unlock();
     return rc;
+}
+
+static int msc_read_sectors(u32 lba, u8 count, void *buffer)
+{
+    return msc_rw_sectors(lba, count, buffer, false);
+}
+
+static int msc_write_sectors(u32 lba, u8 count, const void *buffer)
+{
+    return msc_rw_sectors(lba, count, (void *)buffer, true);
 }
 
 static u64 msc_sector_count(void)
@@ -531,24 +508,21 @@ bool usb_msc_init(u8 slot_id, usb_iface_info_t *iface)
     if (!msc.bulk_in_dci || !msc.bulk_out_dci)
     {
         dbg_printf("USB MSC: missing bulk endpoint slot=%d\r\n", slot_id);
-        return false;
+        goto fail;
     }
 
-    msc.control_dma = pmm_alloc_pages(MSC_DMA_PAGE);
+    msc.control_dma = pmm_alloc_pages_zero(MSC_DMA_PAGE);
     if (!msc.control_dma)
     {
         dbg_printf("USB MSC: DMA allocation failed\r\n");
-        return false;
+        goto fail;
     }
-    memset(msc.control_dma, 0, PAGE_SIZE);
 
     msc.data_dma_raw = pmm_alloc_pages(MSC_DATA_DMA_PAGES);
     if (!msc.data_dma_raw)
     {
-        pmm_free(msc.control_dma);
-        msc.control_dma = (0);
         dbg_printf("USB MSC: data DMA allocation failed\r\n");
-        return false;
+        goto fail;
     }
     /* Pick a 32KB-aligned 32KB slice inside the 64KB block so a single TRB
      * can never cross an xHCI 64KB physical boundary. */
@@ -587,31 +561,24 @@ bool usb_msc_init(u8 slot_id, usb_iface_info_t *iface)
     if (!probed)
     {
         dbg_printf("USB MSC: probe failed slot=%d\r\n", slot_id);
-        msc.active = 0;
-        pmm_free_bulk(msc.data_dma_raw, MSC_DATA_DMA_PAGES);
-        pmm_free(msc.control_dma);
-        msc.data_dma_raw = (0);
-        msc.data_dma = (0);
-        msc.control_dma = (0);
-        return false;
+        goto fail;
     }
 
     if (storage_register_device(&msc_ops, "USB MSC", STORAGE_KIND_USB_MSC, 1) < 0)
     {
         dbg_printf("USB MSC: storage device list is full\r\n");
-        msc.active = 0;
-        pmm_free_bulk(msc.data_dma_raw, MSC_DATA_DMA_PAGES);
-        pmm_free(msc.control_dma);
-        msc.data_dma_raw = (0);
-        msc.data_dma = (0);
-        msc.control_dma = (0);
-        return false;
+        goto fail;
     }
 
     msc.ready = 1;
     dbg_printf("USB MSC: ready slot=%d sectors=%d block=512\r\n",
                slot_id, msc.sectors);
     return true;
+
+fail:
+    msc.active = 0;
+    msc_free_dma_unlocked();
+    return false;
 }
 
 void usb_msc_process_transfer_event(u8 slot_id, u8 ep_dci, u32 cc, u16 remainder)

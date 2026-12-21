@@ -180,7 +180,7 @@ typedef struct {
     void *output_ctx;       /* Output Device Context pointer           */
     void *input_ctx;        /* Input Context pointer                   */
     xhci_ring_t ep0_ring;   /* default control pipe ring state         */
-    xhci_ring_t *transfer_rings[31]; /* one per endpoint (EP1..EP15 IN+OUT) */
+    xhci_ring_t transfer_rings[31]; /* embedded per-EP rings (EP1..EP15 IN+OUT) */
     xhci_xfer_cb_t xfer_callback;   /* IRQ callback for non-EP0 xfers  */
     u8   stall_count[32];            /* per-endpoint stall retry counter */
     volatile u32 reset_ep_mask;      /* deferred task-context EP resets  */
@@ -243,6 +243,7 @@ typedef struct {
 /* ---- public API ---- */
 bool xhci_init(void);
 void xhci_poll(void);
+void xhci_ring_init(xhci_ring_t *ring, volatile xhci_trb_t *trbs, u32 size);
 i32  xhci_enable_slot(void);
 bool xhci_address_device(u8 slot_id, u8 port, u8 speed);
 bool xhci_evaluate_ep0(u8 slot_id, u16 max_packet);

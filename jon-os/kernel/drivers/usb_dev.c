@@ -34,29 +34,40 @@ bool usb_control_transfer(u8 slot_id, usb_setup_packet_t *setup,
     return xhci_control_transfer(slot_id, setup, data, len);
 }
 
+bool usb_ctrl_req(u8 slot_id, u8 req_type, u8 req,
+                  u16 val, u16 idx, void *data, u16 len)
+{
+    usb_setup_packet_t setup;
+    setup.bmRequestType = req_type;
+    setup.bRequest      = req;
+    setup.wValue        = val;
+    setup.wIndex        = idx;
+    setup.wLength       = len;
+
+    return usb_control_transfer(slot_id, &setup, data, len);
+}
+
 static bool usb_get_descriptor(u8 slot_id, u8 desc_type, u8 desc_index,
                                void *buf, u16 len)
 {
-    usb_setup_packet_t setup;
-    setup.bmRequestType = 0x80;     /* device-to-host, standard, device */
-    setup.bRequest      = USB_REQ_GET_DESCRIPTOR;
-    setup.wValue        = ((u16)desc_type << 8) | desc_index;
-    setup.wIndex        = 0;
-    setup.wLength       = len;
-
-    return usb_control_transfer(slot_id, &setup, buf, len);
+    return usb_ctrl_req(slot_id, 0x80, USB_REQ_GET_DESCRIPTOR,
+                        ((u16)desc_type << 8) | desc_index, 0, buf, len);
 }
 
 static bool usb_set_configuration(u8 slot_id, u8 config_value)
 {
-    usb_setup_packet_t setup;
-    setup.bmRequestType = 0x00;     /* host-to-device, standard, device */
-    setup.bRequest      = USB_REQ_SET_CONFIGURATION;
-    setup.wValue        = config_value;
-    setup.wIndex        = 0;
-    setup.wLength       = 0;
+    return usb_ctrl_req(slot_id, 0x00, USB_REQ_SET_CONFIGURATION,
+                        config_value, 0, (0), 0);
+}
 
-    return usb_control_transfer(slot_id, &setup, (0), 0);
+static inline bool usb_is_msc_iface(const usb_iface_info_t *ii)
+{
+    return ii->iclass == 0x08 && ii->subclass == 0x06 && ii->protocol == 0x50;
+}
+
+static inline bool usb_is_hid_iface(const usb_iface_info_t *ii)
+{
+    return ii->iclass == 0x03 && ii->subclass == 0x01;
 }
 
 /* ---- Descriptor parsing ---- */
@@ -146,13 +157,12 @@ static bool usb_configure_endpoints(u8 slot_id, usb_device_t *dev)
     u32 cs  = xhci_context_size();
     u32 cdw = cs / sizeof(u32);
 
-    void *input_ctx = pmm_alloc_pages(1);
+    void *input_ctx = pmm_alloc_pages_zero(1);
     if (!input_ctx)
     {
         dbg_printf("USB: configure EP input ctx alloc failed\r\n");
         return false;
     }
-    memset(input_ctx, 0, 4096);
 
     volatile u32 *ctx = (volatile u32 *)input_ctx;
     u32 add_flags = (1u << 0);    /* always add Slot Context */
@@ -162,9 +172,7 @@ static bool usb_configure_endpoints(u8 slot_id, usb_device_t *dev)
     for (u8 i = 0; i < dev->num_interfaces; i++)
     {
         usb_iface_info_t *ii = &dev->interfaces[i];
-        bool is_msc = (ii->iclass == 0x08 && ii->subclass == 0x06 && ii->protocol == 0x50);
-        bool is_hid = (ii->iclass == 0x03 && ii->subclass == 0x01);
-        if (!is_msc && !is_hid)
+        if (!usb_is_msc_iface(ii) && !usb_is_hid_iface(ii))
         {
             continue;
         }
@@ -187,27 +195,16 @@ static bool usb_configure_endpoints(u8 slot_id, usb_device_t *dev)
                 max_dci = dci;
             }
 
-            /* allocate transfer ring for this endpoint */
-            volatile xhci_trb_t *ring_trbs = (volatile xhci_trb_t *)pmm_alloc_pages(1);
+            /* allocate transfer ring TRB page for this endpoint */
+            volatile xhci_trb_t *ring_trbs = (volatile xhci_trb_t *)pmm_alloc_pages_zero(1);
             if (!ring_trbs)
             {
                 dbg_printf("USB: EP ring alloc failed dci=%d\r\n", dci);
                 continue;
             }
-            memset((void *)ring_trbs, 0, 4096);
 
-            xhci_ring_t *ring = (xhci_ring_t *)pmm_alloc_pages(1);
-            if (!ring)
-            {
-                dbg_printf("USB: EP ring struct alloc failed dci=%d\r\n", dci);
-                continue;
-            }
-            memset(ring, 0, 4096);
-            ring->trbs    = ring_trbs;
-            ring->size    = CMD_RING_SIZE;
-            ring->enqueue = 0;
-            ring->dequeue = 0;
-            ring->cycle   = 1;
+            xhci_ring_t ring;
+            xhci_ring_init(&ring, ring_trbs, CMD_RING_SIZE);
 
             /* EP Context offset: (dci + 1) * cdw in Input Context */
             u32 ep_off = (dci + 1) * cdw;
@@ -275,7 +272,7 @@ static bool usb_configure_endpoints(u8 slot_id, usb_device_t *dev)
             dbg_printf("USB: configured EP dci=%d type=%d maxpkt=%d ring=%p\r\n",
                        dci, xhci_ep_type, ep->max_packet, (void *)ring_trbs);
 
-            xhci_install_transfer_ring(slot_id, dci, ring);
+            xhci_install_transfer_ring(slot_id, dci, &ring);
         }
     }
 
@@ -405,8 +402,7 @@ bool usb_enumerate_port(u8 port)
     for (u8 i = 0; i < dev->num_interfaces; i++)
     {
         usb_iface_info_t *ii = &dev->interfaces[i];
-        if ((ii->iclass == 0x08 && ii->subclass == 0x06 && ii->protocol == 0x50) ||
-            (ii->iclass == 0x03 && ii->subclass == 0x01))
+        if (usb_is_msc_iface(ii) || usb_is_hid_iface(ii))
         {
             has_supported = true;
             break;
@@ -444,7 +440,7 @@ bool usb_enumerate_port(u8 port)
     for (u8 i = 0; i < dev->num_interfaces; i++)
     {
         usb_iface_info_t *ii = &dev->interfaces[i];
-        if (ii->iclass == 0x08 && ii->subclass == 0x06 && ii->protocol == 0x50)
+        if (usb_is_msc_iface(ii))
         {
             if (usb_msc_init((u8)slot_id, ii))
             {
@@ -452,7 +448,7 @@ bool usb_enumerate_port(u8 port)
             }
             continue;
         }
-        if (ii->iclass != 0x03 || ii->subclass != 0x01)
+        if (!usb_is_hid_iface(ii))
         {
             continue;
         }

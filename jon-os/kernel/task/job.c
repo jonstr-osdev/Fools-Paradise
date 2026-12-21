@@ -16,19 +16,12 @@
 #include "dbg.h"
 
 
-/* ---- spinlock helpers ---- */
+/* ---- root heap helper ---- */
 
-static inline void _spin_lock(volatile uint8_t *lock)
+static heap_t *_job_heap(void)
 {
-    while (__atomic_test_and_set(lock, __ATOMIC_ACQUIRE))
-    {
-        __asm__ volatile("pause");
-    }
-}
-
-static inline void _spin_unlock(volatile uint8_t *lock)
-{
-    __atomic_clear(lock, __ATOMIC_RELEASE);
+    task_t *kt = task_get_root();
+    return kt ? task_get_heap(kt) : kernel_heap_ptr();
 }
 
 
@@ -43,10 +36,8 @@ job_t *job_submit(uint8_t cpu_index, job_fn_t fn, void *arg)
         return (0);
     }
 
-    task_t *kt = task_find(0);
-    heap_t *kh = kt ? task_get_heap(kt) : (0);
-    job_t *job = kh ? (job_t *)heap_alloc(kh, sizeof(job_t))
-                    : (job_t *)malloc(sizeof(job_t));
+    heap_t *kh = _job_heap();
+    job_t *job = (job_t *)heap_alloc(kh, sizeof(job_t));
 
     if (!job)
     {
@@ -61,8 +52,9 @@ job_t *job_submit(uint8_t cpu_index, job_fn_t fn, void *arg)
 
     /* enqueue into target CPU's ring */
     job_ring_t *ring = &target->jobs;
+    uint64_t flags;
 
-    _spin_lock(&ring->lock);
+    SPINLOCK_LOCK(&ring->lock, flags);
 
     uint32_t tail = __atomic_load_n(&ring->tail, __ATOMIC_ACQUIRE);
     uint32_t next_head = (ring->head + 1) % JOB_RING_SIZE;
@@ -70,22 +62,15 @@ job_t *job_submit(uint8_t cpu_index, job_fn_t fn, void *arg)
     if (next_head == tail)
     {
         /* ring full */
-        _spin_unlock(&ring->lock);
-        if (kh)
-        {
-            heap_free(kh, job);
-        }
-        else
-        {
-            free(job);
-        }
+        SPINLOCK_UNLOCK(&ring->lock, flags);
+        heap_free(kh, job);
         return (0);
     }
 
     ring->slots[ring->head] = job;
     __atomic_store_n(&ring->head, next_head, __ATOMIC_RELEASE);
 
-    _spin_unlock(&ring->lock);
+    SPINLOCK_UNLOCK(&ring->lock, flags);
 
     smp_reschedule(cpu_index);
 
@@ -123,15 +108,7 @@ uint64_t job_wait(job_t *job)
     }
 
     uint64_t res = __atomic_load_n(&job->result, __ATOMIC_RELAXED);
-    task_t *kt = task_find(0);
-    if (kt)
-    {
-        heap_free(task_get_heap(kt), job);
-    }
-    else
-    {
-        free(job);
-    }
+    heap_free(_job_heap(), job);
     return res;
 }
 

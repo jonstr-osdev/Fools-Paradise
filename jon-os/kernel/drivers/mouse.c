@@ -46,25 +46,14 @@ static bool _mouse_initialized = false;
 static bool mouse_wait_timeout(int type, unsigned long timeout_ms)
 {
     unsigned long start = pit_get_uptime_ms();
+    uint8_t mask     = (type == 0) ? PS2_STATUS_OBF : PS2_STATUS_IBF;
+    uint8_t expected = (type == 0) ? PS2_STATUS_OBF : 0;
 
-    if (type == 0)
+    while (!pit_deadline_reached(start, timeout_ms))
     {
-        while (!pit_deadline_reached(start, timeout_ms))
+        if ((inb(PS2_CMD_PORT) & mask) == expected)
         {
-            if (inb(PS2_CMD_PORT) & PS2_STATUS_OBF)
-            {
-                return true;
-            }
-        }
-    }
-    else
-    {
-        while (!pit_deadline_reached(start, timeout_ms))
-        {
-            if ((inb(PS2_CMD_PORT) & PS2_STATUS_IBF) == 0)
-            {
-                return true;
-            }
+            return true;
         }
     }
     return false;
@@ -124,6 +113,25 @@ static bool _mouse_read_ctrl_cli(uint8_t *out)
     return false;
 }
 
+/* Drain pending i8042 OBF bytes with IRQs already masked, buffering non-AUX
+ * keyboard bytes so the caller can replay them after restoring interrupts. */
+static void _mouse_drain_obf_cli(uint8_t *kbd_q, int max_bytes, int *kbd_n)
+{
+    for (int i = 0; i < max_bytes; i++)
+    {
+        uint8_t st = inb(PS2_CMD_PORT);
+        if (!(st & PS2_STATUS_OBF))
+        {
+            break;
+        }
+        uint8_t d = inb(PS2_DATA_PORT);
+        if (!(st & PS2_STATUS_AUX_DATA) && *kbd_n < max_bytes)
+        {
+            kbd_q[(*kbd_n)++] = d;
+        }
+    }
+}
+
 /* Atomically read-modify-write the i8042 command byte with IRQs masked so
  * IRQ1 cannot steal the READ_CONFIG response or inject a scancode. */
 static bool mouse_update_ctrl_config(uint8_t set_mask, uint8_t clear_mask)
@@ -133,20 +141,7 @@ static bool mouse_update_ctrl_config(uint8_t set_mask, uint8_t clear_mask)
     bool ok = false;
 
     uint64_t flags = cpu_save_cli();
-
-    for (int i = 0; i < 16; i++)
-    {
-        uint8_t st = inb(PS2_CMD_PORT);
-        if (!(st & PS2_STATUS_OBF))
-        {
-            break;
-        }
-        uint8_t d = inb(PS2_DATA_PORT);
-        if (!(st & PS2_STATUS_AUX_DATA) && kbd_n < 16)
-        {
-            kbd_q[kbd_n++] = d;
-        }
-    }
+    _mouse_drain_obf_cli(kbd_q, 16, &kbd_n);
 
     if (_mouse_wait_ibf_cli())
     {
@@ -221,22 +216,25 @@ static bool mouse_cmd_arg(uint8_t cmd, uint8_t arg)
 
 static void mouse_flush(void)
 {
-    for (int i = 0; i < 64; i++)
+    uint8_t kbd_q[64];
+    int kbd_n = 0;
+
+    uint64_t flags = cpu_save_cli();
+    _mouse_drain_obf_cli(kbd_q, 64, &kbd_n);
+    cpu_restore_flags(flags);
+
+    for (int i = 0; i < kbd_n; i++)
     {
-        uint64_t flags = cpu_save_cli();
-        uint8_t status = inb(PS2_CMD_PORT);
-        if (!(status & PS2_STATUS_OBF))
-        {
-            cpu_restore_flags(flags);
-            break;
-        }
-        uint8_t data = inb(PS2_DATA_PORT);
-        cpu_restore_flags(flags);
-        if (!(status & PS2_STATUS_AUX_DATA))
-        {
-            keyboard_rx_byte(data);
-        }
+        keyboard_rx_byte(kbd_q[i]);
     }
+}
+
+static void mouse_reset_parser(void)
+{
+    mouse_flush();
+    mouse_cycle = 0;
+    prev_buttons = 0;
+    last_byte_ms = 0;
 }
 
 /* ---- PS/2 aux byte decoder & IRQ 12 handler ---- */
@@ -333,16 +331,7 @@ void mouse_rx_byte(uint8_t byte)
             input_mouse_delta(x_off, -y_off);
         }
 
-        uint8_t buttons = mouse_packet[0] & MOUSE_BUTTON_MASK;
-        for (uint8_t i = 0; i < MOUSE_BUTTON_COUNT; i++)
-        {
-            uint8_t mask = (1 << i);
-            if ((buttons & mask) != (prev_buttons & mask))
-            {
-                input_mouse_button(i, (buttons & mask) != 0);
-            }
-        }
-        prev_buttons = buttons;
+        input_mouse_buttons(&prev_buttons, mouse_packet[0] & MOUSE_BUTTON_MASK);
         break;
     }
 }
@@ -358,10 +347,7 @@ void mouse_set_reporting(bool enable)
     _mouse_irq_ready = false;
     (void)mouse_cmd(enable ? MOUSE_CMD_ENABLE_REPORTING
                            : MOUSE_CMD_DISABLE_REPORTING);
-    mouse_flush();
-    mouse_cycle = 0;
-    prev_buttons = 0;
-    last_byte_ms = 0;
+    mouse_reset_parser();
     _mouse_irq_ready = enable;
     _mouse_probing = false;
 }
@@ -379,10 +365,7 @@ void mouse_disable(void)
         outb(PS2_CMD_PORT, PS2_CMD_DISABLE_AUX);
     }
 
-    mouse_flush();
-    mouse_cycle = 0;
-    prev_buttons = 0;
-    last_byte_ms = 0;
+    mouse_reset_parser();
     _mouse_probing = false;
 }
 
@@ -457,10 +440,7 @@ void mouse_init(unsigned int s_width, unsigned int s_height)
 
     /* enable data reporting */
     bool rep_ok = mouse_cmd(MOUSE_CMD_ENABLE_REPORTING);
-    mouse_flush();
-    mouse_cycle = 0;
-    prev_buttons = 0;
-    last_byte_ms = 0;
+    mouse_reset_parser();
     _mouse_initialized = true;
     _mouse_irq_ready = true;
     _mouse_probing = false;

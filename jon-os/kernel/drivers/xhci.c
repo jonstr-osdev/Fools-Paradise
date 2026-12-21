@@ -23,35 +23,16 @@
 
 static xhci_controller_t xhci;
 static task_t *xhci_hotplug_task;
-static volatile bool xhci_op_busy;
+static yield_lock_t xhci_op_mtx;
 
-static void xhci_op_lock(void)
+static inline void xhci_op_lock(void)
 {
-    for (;;)
-    {
-        uint64_t flags = cpu_save_cli();
-        bool acquired = !xhci_op_busy;
-        if (acquired)
-        {
-            xhci_op_busy = true;
-        }
-        cpu_restore_flags(flags);
-        if (acquired)
-        {
-            return;
-        }
-        if (!task_yield())
-        {
-            __asm__ volatile("pause");
-        }
-    }
+    yield_lock_acquire(&xhci_op_mtx);
 }
 
-static void xhci_op_unlock(void)
+static inline void xhci_op_unlock(void)
 {
-    uint64_t flags = cpu_save_cli();
-    xhci_op_busy = false;
-    cpu_restore_flags(flags);
+    yield_lock_release(&xhci_op_mtx);
 }
 
 /* ================================================================
@@ -68,13 +49,12 @@ static void xhci_op_unlock(void)
 
 static void *xhci_dma_alloc(u32 pages)
 {
-    void *mem = pmm_alloc_pages(pages);
+    void *mem = pmm_alloc_pages_zero(pages);
     if (!mem)
     {
         dbg_printf("xHCI DMA: alloc failed (%d pages)\r\n", pages);
         return (0);
     }
-    memset(mem, 0, pages * 4096);
     dbg_printf("xHCI DMA: allocated %d pages at %p\r\n", pages, mem);
     return mem;
 }
@@ -86,14 +66,19 @@ static inline u32 xhci_cap_read32(u32 offset)
     return *(volatile u32 *)(xhci.mmio_base + offset);
 }
 
+static inline volatile u32 *xhci_op_reg32(u32 offset)
+{
+    return (volatile u32 *)(xhci.mmio_base + xhci.op_off + offset);
+}
+
 static inline u32 xhci_op_read32(u32 offset)
 {
-    return *(volatile u32 *)(xhci.mmio_base + xhci.op_off + offset);
+    return *xhci_op_reg32(offset);
 }
 
 static inline void xhci_op_write32(u32 offset, u32 val)
 {
-    *(volatile u32 *)(xhci.mmio_base + xhci.op_off + offset) = val;
+    *xhci_op_reg32(offset) = val;
 }
 
 static inline u64 xhci_op_read64(u32 offset)
@@ -154,10 +139,62 @@ static inline void xhci_portsc_set(u8 port, u32 bits)
 }
 
 /* ================================================================
- * T-R0-04: Ring buffer operations
+ * T-R0-04: Ring buffer operations & slot/register wait helpers
  * ================================================================ */
 
-static void ring_init(xhci_ring_t *ring, volatile xhci_trb_t *trbs, u32 size)
+static xhci_slot_t *xhci_get_slot(u8 slot_id)
+{
+    if (!xhci.alive || slot_id == 0 ||
+        slot_id > xhci.max_slots || slot_id > XHCI_MAX_SLOTS)
+    {
+        return (0);
+    }
+    return &xhci.slots[slot_id - 1];
+}
+
+static bool xhci_wait_reg32(volatile u32 *reg, u32 mask, u32 expected, u32 timeout_ms)
+{
+    unsigned long ticks = (timeout_ms * pit_get_hz() + 999) / 1000;
+    if (ticks == 0)
+    {
+        ticks = 1;
+    }
+    unsigned long deadline = pit_get_ticks() + ticks;
+
+    while ((*reg & mask) != expected)
+    {
+        if (pit_get_ticks() >= deadline)
+        {
+            return false;
+        }
+        __asm__ volatile("pause");
+    }
+    return true;
+}
+
+static bool xhci_wait_port_reset(u8 port, u32 timeout_ms)
+{
+    unsigned long deadline = pit_get_ticks() + (timeout_ms * pit_get_hz()) / 1000;
+    for (;;)
+    {
+        u32 sc = xhci_portsc_read(port);
+        if ((sc & (XHCI_PORTSC_PRC | XHCI_PORTSC_WRC)) ||
+            ((sc & XHCI_PORTSC_PED) && !(sc & XHCI_PORTSC_PR)))
+        {
+            return true;
+        }
+        if (pit_get_ticks() >= deadline)
+        {
+            return false;
+        }
+        if (!task_yield())
+        {
+            __asm__ volatile("pause");
+        }
+    }
+}
+
+void xhci_ring_init(xhci_ring_t *ring, volatile xhci_trb_t *trbs, u32 size)
 {
     ring->trbs    = trbs;
     ring->size    = size;
@@ -287,10 +324,7 @@ static u32 xhci_drain_events(void)
             {
                 dbg_printf("xHCI: command ring stopped (abort complete)\r\n");
             }
-            xhci.cmd_result.param_lo = evt.param_lo;
-            xhci.cmd_result.param_hi = evt.param_hi;
-            xhci.cmd_result.status   = evt.status;
-            xhci.cmd_result.control  = evt.control;
+            xhci.cmd_result = evt;
             __asm__ volatile("" ::: "memory");
             xhci.cmd_complete = true;
             break;
@@ -304,10 +338,7 @@ static u32 xhci_drain_events(void)
             if (evt_dci == 1)
             {
                 /* EP0 control transfer completion -- synchronous wait */
-                xhci.xfer_result.param_lo = evt.param_lo;
-                xhci.xfer_result.param_hi = evt.param_hi;
-                xhci.xfer_result.status   = evt.status;
-                xhci.xfer_result.control  = evt.control;
+                xhci.xfer_result = evt;
                 __asm__ volatile("" ::: "memory");
                 xhci.xfer_complete = true;
             }
@@ -317,12 +348,7 @@ static u32 xhci_drain_events(void)
                 u32 cc  = EVT_GET_CC(evt.status);
                 u16 rem = (u16)EVT_GET_XFER_LEN(evt.status);
 
-                xhci_slot_t *s = (0);
-                if (evt_slot >= 1 && evt_slot <= XHCI_MAX_SLOTS)
-                {
-                    s = &xhci.slots[evt_slot - 1];
-                }
-
+                xhci_slot_t *s = xhci_get_slot(evt_slot);
                 if (!s)
                 {
                     break;
@@ -523,13 +549,14 @@ void xhci_poll(void)
     cpu_restore_flags(flags);
 }
 
-/* wait for command completion, with timeout.
+/* Wait for a command or EP0 transfer event completion, with timeout.
  * Drains the event ring inline so init works even without IRQ delivery. */
-static bool xhci_wait_command(xhci_trb_t *out, u32 timeout_ms)
+static bool xhci_wait_event(volatile bool *flag, const xhci_trb_t *result,
+                            xhci_trb_t *out, u32 timeout_ms)
 {
     unsigned long deadline = pit_get_ticks() + (timeout_ms * pit_get_hz()) / 1000;
 
-    while (!xhci.cmd_complete)
+    while (!*flag)
     {
         if (pit_get_ticks() >= deadline)
         {
@@ -538,7 +565,7 @@ static bool xhci_wait_command(xhci_trb_t *out, u32 timeout_ms)
         uint64_t flags = cpu_save_cli();
         xhci_drain_events();
         cpu_restore_flags(flags);
-        if (xhci.cmd_complete)
+        if (*flag)
         {
             break;
         }
@@ -548,12 +575,34 @@ static bool xhci_wait_command(xhci_trb_t *out, u32 timeout_ms)
         }
     }
 
-    out->param_lo = xhci.cmd_result.param_lo;
-    out->param_hi = xhci.cmd_result.param_hi;
-    out->status   = xhci.cmd_result.status;
-    out->control  = xhci.cmd_result.control;
-    xhci.cmd_submit_tick = 0;
+    if (out)
+    {
+        *out = *result;
+    }
     return true;
+}
+
+/* Post a command TRB, ring doorbell 0, and wait for completion.
+ * Returns true iff the command completed before timeout_ms with CC_SUCCESS.
+ * If out_evt is non-null, writes the raw event TRB (zeroed on timeout). */
+static bool xhci_cmd_sync(u64 param, u32 control, u32 timeout_ms, xhci_trb_t *out_evt)
+{
+    xhci_trb_t evt;
+    xhci_post_command((u32)param, (u32)(param >> 32), 0, control);
+    if (!xhci_wait_event(&xhci.cmd_complete, &xhci.cmd_result, &evt, timeout_ms))
+    {
+        if (out_evt)
+        {
+            memset(out_evt, 0, sizeof(*out_evt));
+        }
+        return false;
+    }
+    xhci.cmd_submit_tick = 0;
+    if (out_evt)
+    {
+        *out_evt = evt;
+    }
+    return EVT_GET_CC(evt.status) == CC_SUCCESS;
 }
 
 /* ================================================================
@@ -575,26 +624,15 @@ bool xhci_init(void)
     xhci.pci_dev = dev;
     dbg_printf("xHCI: found at PCI %x:%x.%x\r\n", dev->bus, dev->dev, dev->func);
 
-    /* ---- Step 2: Read BAR0 ---- */
-    u64 bar0 = pci_read_bar(dev, 0);
-    if (bar0 == 0)
+    /* ---- Step 2-4: Map BAR0 MMIO + enable bus mastering ---- */
+    void *mmio = pci_map_mmio_device(dev, 0, (0));
+    if (!mmio)
     {
-        dbg_printf("xHCI: BAR0 is zero\r\n");
+        dbg_printf("xHCI: BAR0 invalid or outside identity map\r\n");
         return false;
     }
-    dbg_printf("xHCI: BAR0=%p\r\n", (void *)bar0);
-
-    /* ---- Step 3: Validate BAR0 < 32 GB (CON:C5) ---- */
-    if (bar0 >= 0x800000000ULL)
-    {
-        dbg_printf("xHCI: BAR0 outside 32 GB identity map\r\n");
-        return false;
-    }
-    xhci.mmio_base = (volatile u8 *)(u64)bar0;
-
-    /* ---- Step 4: Enable bus mastering + memory space ---- */
-    pci_enable_bus_master(dev);
-    dbg_printf("xHCI: bus master enabled\r\n");
+    xhci.mmio_base = (volatile u8 *)mmio;
+    dbg_printf("xHCI: BAR0=%p (bus master enabled)\r\n", mmio);
 
     /* ---- Step 5: Read CAPLENGTH, compute base offsets ---- */
     u8 caplength = *(volatile u8 *)xhci.mmio_base;
@@ -636,14 +674,9 @@ bool xhci_init(void)
                 if (cap & (1u << 16))
                 {
                     dbg_printf("xHCI: requesting BIOS-to-OS handoff...\r\n");
-                    *(volatile u32 *)(xhci.mmio_base + xecp_off) = cap | (1u << 24);
-                    unsigned long deadline = pit_get_ticks() + pit_get_hz();
-                    while ((*(volatile u32 *)(xhci.mmio_base + xecp_off) & (1u << 16)) &&
-                           pit_get_ticks() < deadline)
-                    {
-                        __asm__ volatile("pause");
-                    }
-                    if (*(volatile u32 *)(xhci.mmio_base + xecp_off) & (1u << 16))
+                    volatile u32 *legsup = (volatile u32 *)(xhci.mmio_base + xecp_off);
+                    *legsup = cap | (1u << 24);
+                    if (!xhci_wait_reg32(legsup, 1u << 16, 0, 1000))
                     {
                         dbg_printf("xHCI: BIOS handoff timeout (forcing)\r\n");
                     }
@@ -666,17 +699,10 @@ bool xhci_init(void)
     }
 
     /* ---- Step 9: Wait for CNR == 0 (controller ready) ---- */
+    if (!xhci_wait_reg32(xhci_op_reg32(XHCI_OP_USBSTS), XHCI_STS_CNR, 0, 1000))
     {
-        unsigned long deadline = pit_get_ticks() + pit_get_hz(); /* 1 second */
-        while (xhci_op_read32(XHCI_OP_USBSTS) & XHCI_STS_CNR)
-        {
-            if (pit_get_ticks() >= deadline)
-            {
-                dbg_printf("xHCI: timeout waiting for CNR clear\r\n");
-                return false;
-            }
-            __asm__ volatile("pause");
-        }
+        dbg_printf("xHCI: timeout waiting for CNR clear\r\n");
+        return false;
     }
     dbg_printf("xHCI: controller ready\r\n");
 
@@ -687,42 +713,26 @@ bool xhci_init(void)
         cmd &= ~XHCI_CMD_RS;
         xhci_op_write32(XHCI_OP_USBCMD, cmd);
 
-        unsigned long deadline = pit_get_ticks() + pit_get_hz() / 10; /* 100ms */
-        while (!(xhci_op_read32(XHCI_OP_USBSTS) & XHCI_STS_HCH))
+        if (!xhci_wait_reg32(xhci_op_reg32(XHCI_OP_USBSTS),
+                             XHCI_STS_HCH, XHCI_STS_HCH, 100))
         {
-            if (pit_get_ticks() >= deadline)
-            {
-                dbg_printf("xHCI: halt timeout\r\n");
-                return false;
-            }
-            __asm__ volatile("pause");
+            dbg_printf("xHCI: halt timeout\r\n");
+            return false;
         }
     }
     dbg_printf("xHCI: halted\r\n");
 
     /* reset: set HCRST, wait for HCRST=0 and CNR=0 */
+    xhci_op_write32(XHCI_OP_USBCMD, XHCI_CMD_HCRST);
+    if (!xhci_wait_reg32(xhci_op_reg32(XHCI_OP_USBCMD), XHCI_CMD_HCRST, 0, 1000))
     {
-        xhci_op_write32(XHCI_OP_USBCMD, XHCI_CMD_HCRST);
-
-        unsigned long deadline = pit_get_ticks() + pit_get_hz(); /* 1 second */
-        while (xhci_op_read32(XHCI_OP_USBCMD) & XHCI_CMD_HCRST)
-        {
-            if (pit_get_ticks() >= deadline)
-            {
-                dbg_printf("xHCI: reset timeout (HCRST stuck)\r\n");
-                return false;
-            }
-            __asm__ volatile("pause");
-        }
-        while (xhci_op_read32(XHCI_OP_USBSTS) & XHCI_STS_CNR)
-        {
-            if (pit_get_ticks() >= deadline)
-            {
-                dbg_printf("xHCI: reset timeout (CNR stuck)\r\n");
-                return false;
-            }
-            __asm__ volatile("pause");
-        }
+        dbg_printf("xHCI: reset timeout (HCRST stuck)\r\n");
+        return false;
+    }
+    if (!xhci_wait_reg32(xhci_op_reg32(XHCI_OP_USBSTS), XHCI_STS_CNR, 0, 1000))
+    {
+        dbg_printf("xHCI: reset timeout (CNR stuck)\r\n");
+        return false;
     }
     dbg_printf("xHCI: reset complete\r\n");
 
@@ -783,7 +793,7 @@ bool xhci_init(void)
             dbg_printf("xHCI: cmd ring alloc failed\r\n");
             return false;
         }
-        ring_init(&xhci.cmd_ring, cmd_trbs, CMD_RING_SIZE);
+        xhci_ring_init(&xhci.cmd_ring, cmd_trbs, CMD_RING_SIZE);
 
         /* write CRCR: ring base | RCS=1 */
         u64 crcr_val = (u64)cmd_trbs | 1;  /* RCS = 1 */
@@ -799,7 +809,7 @@ bool xhci_init(void)
             dbg_printf("xHCI: evt ring alloc failed\r\n");
             return false;
         }
-        ring_init(&xhci.evt_ring, evt_trbs, EVT_RING_SIZE);
+        xhci_ring_init(&xhci.evt_ring, evt_trbs, EVT_RING_SIZE);
         dbg_printf("xHCI: evt_ring at %p\r\n", (void *)evt_trbs);
     }
 
@@ -848,15 +858,10 @@ bool xhci_init(void)
         cmd |= XHCI_CMD_RS;
         xhci_op_write32(XHCI_OP_USBCMD, cmd);
 
-        unsigned long deadline = pit_get_ticks() + pit_get_hz() / 10; /* 100ms */
-        while (xhci_op_read32(XHCI_OP_USBSTS) & XHCI_STS_HCH)
+        if (!xhci_wait_reg32(xhci_op_reg32(XHCI_OP_USBSTS), XHCI_STS_HCH, 0, 100))
         {
-            if (pit_get_ticks() >= deadline)
-            {
-                dbg_printf("xHCI: start timeout (HCH stuck)\r\n");
-                return false;
-            }
-            __asm__ volatile("pause");
+            dbg_printf("xHCI: start timeout (HCH stuck)\r\n");
+            return false;
         }
     }
     dbg_printf("xHCI: controller started\r\n");
@@ -886,18 +891,16 @@ bool xhci_init(void)
 
     /* ---- T-R0-04: NOOP TRB proof (via interrupt-driven path) ---- */
     dbg_printf("xHCI: posting NOOP command\r\n");
-    xhci_post_command(0, 0, 0, TRB_TYPE(TRB_NOOP_CMD));
-    dbg_printf("xHCI: doorbell 0 rung\r\n");
-
     xhci_trb_t evt;
-    if (xhci_wait_command(&evt, 5000))
+    bool noop_ok = xhci_cmd_sync(0, TRB_TYPE(TRB_NOOP_CMD), 5000, &evt);
+    if (evt.control != 0)
     {
         u32 type = TRB_GET_TYPE(evt.control);
         u32 code = EVT_GET_CC(evt.status);
         u32 slot = EVT_GET_SLOT(evt.control);
         dbg_printf("xHCI: event ring: type=%d code=%d slot=%d\r\n", type, code, slot);
 
-        if (type == EVT_CMD_COMPLETION && code == CC_SUCCESS)
+        if (noop_ok && type == EVT_CMD_COMPLETION)
         {
             dbg_printf("xHCI: NOOP completed successfully (code=%d)\r\n", code);
         }
@@ -957,46 +960,11 @@ bool xhci_port_reset(u8 port)
     xhci_portsc_set(port, XHCI_PORTSC_CHANGE_MASK);
     xhci_portsc_set(port, XHCI_PORTSC_PR);
 
-    unsigned long deadline = pit_get_ticks() + pit_get_hz() / 2;
-    for (;;)
+    if (!xhci_wait_port_reset(port, 500) && init_spd >= XHCI_SPEED_SUPER)
     {
-        u32 sc = xhci_portsc_read(port);
-        if ((sc & (XHCI_PORTSC_PRC | XHCI_PORTSC_WRC)) ||
-            ((sc & XHCI_PORTSC_PED) && !(sc & XHCI_PORTSC_PR)))
-        {
-            break;
-        }
-        if (pit_get_ticks() >= deadline)
-        {
-            if (init_spd >= XHCI_SPEED_SUPER)
-            {
-                /* Retry with Warm Port Reset for SuperSpeed ports */
-                xhci_portsc_set(port, XHCI_PORTSC_WPR);
-                unsigned long wdeadline = pit_get_ticks() + pit_get_hz() / 2;
-                for (;;)
-                {
-                    u32 wsc = xhci_portsc_read(port);
-                    if ((wsc & (XHCI_PORTSC_PRC | XHCI_PORTSC_WRC)) ||
-                        ((wsc & XHCI_PORTSC_PED) && !(wsc & XHCI_PORTSC_PR)))
-                    {
-                        break;
-                    }
-                    if (pit_get_ticks() >= wdeadline)
-                    {
-                        break;
-                    }
-                    if (!task_yield())
-                    {
-                        __asm__ volatile("pause");
-                    }
-                }
-            }
-            break;
-        }
-        if (!task_yield())
-        {
-            __asm__ volatile("pause");
-        }
+        /* Retry with Warm Port Reset for SuperSpeed ports */
+        xhci_portsc_set(port, XHCI_PORTSC_WPR);
+        (void)xhci_wait_port_reset(port, 500);
     }
 
     /* clear PRC/WRC/CSC/etc. by writing 1 */
@@ -1067,16 +1035,12 @@ void xhci_port_scan(void)
 
 static void xhci_disable_slot(u8 slot_id)
 {
-    xhci_post_command(0, 0, 0, TRB_TYPE(TRB_DISABLE_SLOT) | ((u32)slot_id << 24));
-
     xhci_trb_t evt;
-    if (xhci_wait_command(&evt, 2000))
+    if (!xhci_cmd_sync(0, TRB_TYPE(TRB_DISABLE_SLOT) | ((u32)slot_id << 24), 2000, &evt) &&
+        evt.control != 0)
     {
-        u32 code = EVT_GET_CC(evt.status);
-        if (code != CC_SUCCESS)
-        {
-            dbg_printf("USB: disable slot %d failed, code=%d\r\n", slot_id, code);
-        }
+        dbg_printf("USB: disable slot %d failed, code=%d\r\n",
+                   slot_id, EVT_GET_CC(evt.status));
     }
 
     xhci.dcbaa[slot_id] = 0;
@@ -1089,22 +1053,20 @@ static void xhci_disable_slot(u8 slot_id)
 
 static void xhci_release_slot_unlocked(u8 slot_id)
 {
-    if (!xhci.alive || slot_id == 0 || slot_id > xhci.max_slots || slot_id > XHCI_MAX_SLOTS)
+    xhci_slot_t *s = xhci_get_slot(slot_id);
+    if (!s)
     {
         return;
     }
 
-    xhci_slot_t *s = &xhci.slots[slot_id - 1];
-
     /* stop all active endpoints (skip EP0=DCI1, start at DCI2) */
     for (u8 dci = 2; dci < 32; dci++)
     {
-        if (s->transfer_rings[dci - 2])
+        if (s->transfer_rings[dci - 2].trbs)
         {
-            xhci_post_command(0, 0, 0,
-                TRB_TYPE(TRB_STOP_EP) | ((u32)slot_id << 24) | ((u32)dci << 16));
-            xhci_trb_t evt;
-            xhci_wait_command(&evt, 500);
+            (void)xhci_cmd_sync(0,
+                TRB_TYPE(TRB_STOP_EP) | ((u32)slot_id << 24) | ((u32)dci << 16),
+                500, (0));
         }
     }
 
@@ -1114,11 +1076,10 @@ static void xhci_release_slot_unlocked(u8 slot_id)
     /* free DMA transfer rings */
     for (u8 dci = 2; dci < 32; dci++)
     {
-        if (s->transfer_rings[dci - 2])
+        if (s->transfer_rings[dci - 2].trbs)
         {
-            pmm_free((void *)s->transfer_rings[dci - 2]->trbs);
-            pmm_free((void *)s->transfer_rings[dci - 2]);
-            s->transfer_rings[dci - 2] = (0);
+            pmm_free((void *)s->transfer_rings[dci - 2].trbs);
+            memset(&s->transfer_rings[dci - 2], 0, sizeof(xhci_ring_t));
         }
     }
 
@@ -1164,22 +1125,21 @@ i32 xhci_enable_slot(void)
         return -1;
     }
 
-    xhci_op_lock();
-    xhci_post_command(0, 0, 0, TRB_TYPE(TRB_ENABLE_SLOT));
-
     xhci_trb_t evt;
-    if (!xhci_wait_command(&evt, 2000))
-    {
-        xhci_op_unlock();
-        dbg_printf("USB: enable slot timeout\r\n");
-        return -1;
-    }
+    xhci_op_lock();
+    bool ok = xhci_cmd_sync(0, TRB_TYPE(TRB_ENABLE_SLOT), 2000, &evt);
+    xhci_op_unlock();
 
-    u32 code = EVT_GET_CC(evt.status);
-    if (code != CC_SUCCESS)
+    if (!ok)
     {
-        xhci_op_unlock();
-        dbg_printf("USB: enable slot failed, code=%d\r\n", code);
+        if (evt.control == 0)
+        {
+            dbg_printf("USB: enable slot timeout\r\n");
+        }
+        else
+        {
+            dbg_printf("USB: enable slot failed, code=%d\r\n", EVT_GET_CC(evt.status));
+        }
         return -1;
     }
 
@@ -1188,24 +1148,22 @@ i32 xhci_enable_slot(void)
 
     if (slot_id < 1 || slot_id > (i32)xhci.max_slots || slot_id > XHCI_MAX_SLOTS)
     {
-        xhci_op_unlock();
         dbg_printf("USB: invalid slot_id=%d\r\n", slot_id);
         return -1;
     }
 
-    xhci_op_unlock();
     return slot_id;
 }
 
 bool xhci_address_device(u8 slot_id, u8 port, u8 speed)
 {
-    if (!xhci.alive || slot_id == 0 || slot_id > xhci.max_slots || slot_id > XHCI_MAX_SLOTS)
+    xhci_slot_t *slot = xhci_get_slot(slot_id);
+    if (!slot)
     {
         return false;
     }
 
     xhci_op_lock();
-    xhci_slot_t *slot = &xhci.slots[slot_id - 1];
     memset(slot, 0, sizeof(*slot));
     u32 cs = xhci.context_size;
     u32 cdw = cs / sizeof(u32);
@@ -1215,9 +1173,7 @@ bool xhci_address_device(u8 slot_id, u8 port, u8 speed)
     if (!output_ctx)
     {
         dbg_printf("USB: output ctx alloc failed for slot %d\r\n", slot_id);
-        xhci_release_slot_unlocked(slot_id);
-        xhci_op_unlock();
-        return false;
+        goto fail;
     }
     slot->output_ctx = output_ctx;
 
@@ -1226,9 +1182,7 @@ bool xhci_address_device(u8 slot_id, u8 port, u8 speed)
     if (!input_ctx)
     {
         dbg_printf("USB: input ctx alloc failed for slot %d\r\n", slot_id);
-        xhci_release_slot_unlocked(slot_id);
-        xhci_op_unlock();
-        return false;
+        goto fail;
     }
     slot->input_ctx = input_ctx;
 
@@ -1237,12 +1191,10 @@ bool xhci_address_device(u8 slot_id, u8 port, u8 speed)
     if (!ep0_trbs)
     {
         dbg_printf("USB: EP0 ring alloc failed for slot %d\r\n", slot_id);
-        xhci_release_slot_unlocked(slot_id);
-        xhci_op_unlock();
-        return false;
+        goto fail;
     }
 
-    ring_init(&slot->ep0_ring, ep0_trbs, CMD_RING_SIZE);
+    xhci_ring_init(&slot->ep0_ring, ep0_trbs, CMD_RING_SIZE);
 
     /* initialize Input Context */
     volatile u32 *ctx = (volatile u32 *)input_ctx;
@@ -1272,83 +1224,71 @@ bool xhci_address_device(u8 slot_id, u8 port, u8 speed)
 
     /* post Address Device command (BSR=0) */
     dbg_printf("USB: address device slot=%d port=%d speed=%d\r\n", slot_id, port, speed);
-    xhci_post_command(
-        (u32)(u64)input_ctx,
-        (u32)((u64)input_ctx >> 32),
-        0,
-        TRB_TYPE(TRB_ADDRESS_DEVICE) | ((u32)slot_id << 24)
-    );
-
     xhci_trb_t evt;
-    if (!xhci_wait_command(&evt, 2000))
+    if (!xhci_cmd_sync((u64)input_ctx,
+                       TRB_TYPE(TRB_ADDRESS_DEVICE) | ((u32)slot_id << 24),
+                       2000, &evt))
     {
-        dbg_printf("USB: address device timeout for slot %d\r\n", slot_id);
-        xhci_release_slot_unlocked(slot_id);
-        xhci_op_unlock();
-        return false;
-    }
-
-    u32 code = EVT_GET_CC(evt.status);
-    if (code != CC_SUCCESS)
-    {
-        dbg_printf("USB: address device failed, slot=%d code=%d\r\n", slot_id, code);
-        xhci_release_slot_unlocked(slot_id);
-        xhci_op_unlock();
-        return false;
+        if (evt.control == 0)
+        {
+            dbg_printf("USB: address device timeout for slot %d\r\n", slot_id);
+        }
+        else
+        {
+            dbg_printf("USB: address device failed, slot=%d code=%d\r\n",
+                       slot_id, EVT_GET_CC(evt.status));
+        }
+        goto fail;
     }
 
     slot->active = 1;
     xhci_op_unlock();
     dbg_printf("USB: device addressed successfully at slot %d\r\n", slot_id);
     return true;
+
+fail:
+    xhci_release_slot_unlocked(slot_id);
+    xhci_op_unlock();
+    return false;
 }
 
-/* ---- T-R1-04: Control transfer ---- */
+/* ---- T-R1-04: Control transfer & endpoint reset ---- */
 
-static bool xhci_wait_transfer_impl(xhci_trb_t *out, u32 timeout_ms)
+static bool xhci_reset_ep_unlocked(u8 slot_id, u8 dci)
 {
-    unsigned long deadline = pit_get_ticks() + (timeout_ms * pit_get_hz()) / 1000;
-
-    while (!xhci.xfer_complete)
+    xhci_slot_t *slot = &xhci.slots[slot_id - 1];
+    xhci_ring_t *ring = (dci == 1) ? &slot->ep0_ring : &slot->transfer_rings[dci - 2];
+    if (!ring->trbs)
     {
-        if (pit_get_ticks() >= deadline)
-        {
-            return false;
-        }
-        uint64_t flags = cpu_save_cli();
-        xhci_drain_events();
-        cpu_restore_flags(flags);
-        if (xhci.xfer_complete)
-        {
-            break;
-        }
-        if (!task_yield())
-        {
-            __asm__ volatile("pause");
-        }
+        return false;
     }
 
-    out->param_lo = xhci.xfer_result.param_lo;
-    out->param_hi = xhci.xfer_result.param_hi;
-    out->status   = xhci.xfer_result.status;
-    out->control  = xhci.xfer_result.control;
-    return true;
+    xhci_trb_t evt;
+    u32 ep_ctrl = ((u32)slot_id << 24) | ((u32)dci << 16);
+    (void)xhci_cmd_sync(0, TRB_TYPE(TRB_RESET_EP) | ep_ctrl, 1000, &evt);
+    if (evt.control == 0)
+    {
+        return false;
+    }
+
+    u64 deq = (u64)&ring->trbs[ring->enqueue] | (u64)(ring->cycle & 1u);
+    return xhci_cmd_sync(deq, TRB_TYPE(TRB_SET_TR_DEQUEUE) | ep_ctrl, 1000, (0));
 }
 
 bool xhci_wait_transfer(xhci_trb_t *out, u32 timeout_ms)
 {
-    return xhci_wait_transfer_impl(out, timeout_ms);
+    return xhci_wait_event(&xhci.xfer_complete, &xhci.xfer_result, out, timeout_ms);
 }
 
 bool xhci_control_transfer(u8 slot_id, void *setup, void *data, u16 len)
 {
-    if (!xhci.alive || slot_id == 0 || slot_id > xhci.max_slots || slot_id > XHCI_MAX_SLOTS)
+    xhci_slot_t *slot = xhci_get_slot(slot_id);
+    if (!slot)
     {
         return false;
     }
 
     xhci_op_lock();
-    xhci_slot_t *slot = &xhci.slots[slot_id - 1];
     usb_setup_packet_t *pkt = (usb_setup_packet_t *)setup;
 
     /* determine transfer direction from bmRequestType bit 7 */
@@ -1396,7 +1336,7 @@ bool xhci_control_transfer(u8 slot_id, void *setup, void *data, u16 len)
 
     /* wait for transfer event */
     xhci_trb_t evt;
-    if (!xhci_wait_transfer_impl(&evt, 5000))
+    if (!xhci_wait_event(&xhci.xfer_complete, &xhci.xfer_result, &evt, 5000))
     {
         xhci_op_unlock();
         dbg_printf("USB: control transfer timeout slot=%d\r\n", slot_id);
@@ -1412,16 +1352,7 @@ bool xhci_control_transfer(u8 slot_id, void *setup, void *data, u16 len)
         volatile u32 *out_ep0 = (volatile u32 *)slot->output_ctx + cdw; /* Slot=0, EP0=1 */
         if ((out_ep0[0] & 0x7u) == 2u) /* EP State == Halted */
         {
-            xhci_trb_t revt;
-            xhci_post_command(0, 0, 0,
-                TRB_TYPE(TRB_RESET_EP) | ((u32)slot_id << 24) | (1u << 16));
-            (void)xhci_wait_command(&revt, 1000);
-
-            u64 deq = (u64)&slot->ep0_ring.trbs[slot->ep0_ring.enqueue] |
-                      (u64)(slot->ep0_ring.cycle & 1u);
-            xhci_post_command((u32)deq, (u32)(deq >> 32), 0,
-                TRB_TYPE(TRB_SET_TR_DEQUEUE) | ((u32)slot_id << 24) | (1u << 16));
-            (void)xhci_wait_command(&revt, 1000);
+            (void)xhci_reset_ep_unlocked(slot_id, 1);
         }
     }
 
@@ -1437,8 +1368,7 @@ bool xhci_control_transfer(u8 slot_id, void *setup, void *data, u16 len)
 
 bool xhci_evaluate_ep0(u8 slot_id, u16 max_packet)
 {
-    if (!xhci.alive || slot_id == 0 || slot_id > xhci.max_slots ||
-        slot_id > XHCI_MAX_SLOTS || max_packet == 0)
+    if (!xhci_get_slot(slot_id) || max_packet == 0)
     {
         return false;
     }
@@ -1455,15 +1385,9 @@ bool xhci_evaluate_ep0(u8 slot_id, u16 max_packet)
     ctx[2 * cdw + 1] = ((u32)max_packet << 16) | (4u << 3) | (3u << 1);
 
     xhci_op_lock();
-    xhci_post_command(
-        (u32)(u64)input_ctx,
-        (u32)((u64)input_ctx >> 32),
-        0,
-        TRB_TYPE(TRB_EVALUATE_CTX) | ((u32)slot_id << 24)
-    );
-
-    xhci_trb_t evt;
-    bool ok = xhci_wait_command(&evt, 2000) && (EVT_GET_CC(evt.status) == CC_SUCCESS);
+    bool ok = xhci_cmd_sync((u64)input_ctx,
+                            TRB_TYPE(TRB_EVALUATE_CTX) | ((u32)slot_id << 24),
+                            2000, (0));
     xhci_op_unlock();
     pmm_free(input_ctx);
     if (!ok)
@@ -1476,38 +1400,18 @@ bool xhci_evaluate_ep0(u8 slot_id, u16 max_packet)
 
 bool xhci_reset_endpoint(u8 slot_id, u8 dci)
 {
-    if (!xhci.alive || slot_id == 0 || slot_id > xhci.max_slots ||
-        slot_id > XHCI_MAX_SLOTS || dci < 1 || dci > 31)
+    if (dci < 1 || dci > 31)
+    {
+        return false;
+    }
+    xhci_slot_t *slot = xhci_get_slot(slot_id);
+    if (!slot)
     {
         return false;
     }
 
     xhci_op_lock();
-    xhci_slot_t *slot = &xhci.slots[slot_id - 1];
-    if (!slot->active)
-    {
-        xhci_op_unlock();
-        return false;
-    }
-    xhci_ring_t *ring = (dci == 1) ? &slot->ep0_ring : slot->transfer_rings[dci - 2];
-    if (!ring || !ring->trbs)
-    {
-        xhci_op_unlock();
-        return false;
-    }
-    xhci_trb_t evt;
-    xhci_post_command(0, 0, 0,
-        TRB_TYPE(TRB_RESET_EP) | ((u32)slot_id << 24) | ((u32)dci << 16));
-    if (!xhci_wait_command(&evt, 1000))
-    {
-        xhci_op_unlock();
-        return false;
-    }
-
-    u64 deq = (u64)&ring->trbs[ring->enqueue] | (u64)(ring->cycle & 1u);
-    xhci_post_command((u32)deq, (u32)(deq >> 32), 0,
-        TRB_TYPE(TRB_SET_TR_DEQUEUE) | ((u32)slot_id << 24) | ((u32)dci << 16));
-    bool ok = xhci_wait_command(&evt, 1000) && (EVT_GET_CC(evt.status) == CC_SUCCESS);
+    bool ok = slot->active && xhci_reset_ep_unlocked(slot_id, dci);
     xhci_op_unlock();
     return ok;
 }
@@ -1568,32 +1472,29 @@ bool xhci_take_ep_reset(u8 *slot_id, u8 *dci)
 
 bool xhci_configure_endpoint(u8 slot_id, void *input_ctx)
 {
-    if (!xhci.alive || slot_id == 0 || slot_id > xhci.max_slots || slot_id > XHCI_MAX_SLOTS)
+    if (!xhci_get_slot(slot_id))
     {
         return false;
     }
-
-    xhci_op_lock();
-    xhci_post_command(
-        (u32)(u64)input_ctx,
-        (u32)((u64)input_ctx >> 32),
-        0,
-        TRB_TYPE(TRB_CONFIGURE_EP) | ((u32)slot_id << 24)
-    );
 
     xhci_trb_t evt;
-    if (!xhci_wait_command(&evt, 5000))
-    {
-        xhci_op_unlock();
-        dbg_printf("USB: configure endpoint timeout slot=%d\r\n", slot_id);
-        return false;
-    }
-
+    xhci_op_lock();
+    bool ok = xhci_cmd_sync((u64)input_ctx,
+                            TRB_TYPE(TRB_CONFIGURE_EP) | ((u32)slot_id << 24),
+                            5000, &evt);
     xhci_op_unlock();
-    u32 cc = EVT_GET_CC(evt.status);
-    if (cc != CC_SUCCESS)
+
+    if (!ok)
     {
-        dbg_printf("USB: configure endpoint failed slot=%d cc=%d\r\n", slot_id, cc);
+        if (evt.control == 0)
+        {
+            dbg_printf("USB: configure endpoint timeout slot=%d\r\n", slot_id);
+        }
+        else
+        {
+            dbg_printf("USB: configure endpoint failed slot=%d cc=%d\r\n",
+                       slot_id, EVT_GET_CC(evt.status));
+        }
         return false;
     }
 
@@ -1604,29 +1505,23 @@ bool xhci_configure_endpoint(u8 slot_id, void *input_ctx)
 
 void xhci_enqueue_transfer(u8 slot_id, u8 ep_index, void *buf, u16 len)
 {
-    if (!xhci.alive)
+    xhci_slot_t *slot = xhci_get_slot(slot_id);
+    if (!slot)
     {
-        dbg_printf("USB: enqueue_transfer REJECTED -- controller dead\r\n");
+        dbg_printf("USB: enqueue_transfer REJECTED -- %s slot=%d\r\n",
+                   xhci.alive ? "bad" : "controller dead", slot_id);
         return;
     }
-    if (slot_id == 0 || slot_id > xhci.max_slots)
-    {
-        dbg_printf("USB: enqueue_transfer REJECTED -- bad slot=%d\r\n", slot_id);
-        return;
-    }
-
-    xhci_slot_t *slot = &xhci.slots[slot_id - 1];
 
     /* ep_index is the DCI; transfer_rings[0] is DCI 2, [1] is DCI 3, etc. */
-    u8 ring_idx = ep_index - 2;
-    if (ring_idx >= 31 || !slot->transfer_rings[ring_idx])
+    u8 ring_idx = (u8)(ep_index - 2);
+    if (ep_index < 2 || ring_idx >= 31 || !slot->transfer_rings[ring_idx].trbs)
     {
         dbg_printf("USB: no transfer ring for slot=%d dci=%d\r\n", slot_id, ep_index);
         return;
     }
 
-    xhci_ring_t *ring = slot->transfer_rings[ring_idx];
-    ring_enqueue(ring,
+    ring_enqueue(&slot->transfer_rings[ring_idx],
                  (u32)(u64)buf,
                  (u32)((u64)buf >> 32),
                  len,
@@ -1655,7 +1550,14 @@ void xhci_install_transfer_ring(u8 slot_id, u8 dci, xhci_ring_t *ring)
     {
         return;
     }
-    xhci.slots[slot_id - 1].transfer_rings[dci - 2] = ring;
+    if (ring)
+    {
+        xhci.slots[slot_id - 1].transfer_rings[dci - 2] = *ring;
+    }
+    else
+    {
+        memset(&xhci.slots[slot_id - 1].transfer_rings[dci - 2], 0, sizeof(xhci_ring_t));
+    }
 }
 
 u32 xhci_context_size(void)
@@ -1705,7 +1607,7 @@ u8 xhci_get_state(void)
 
 u8 xhci_max_port_count(void)
 {
-    return xhci.max_ports;
+    return xhci_port_count();
 }
 
 pci_device_t *xhci_get_pci_dev(void)

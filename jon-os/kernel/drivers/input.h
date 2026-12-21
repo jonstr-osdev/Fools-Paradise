@@ -11,6 +11,7 @@
 
 #include "../lang/lang.h"
 #include <stdbool.h>
+#include <stdint.h>
 
 /* input source tracking */
 #define INPUT_SRC_NONE  0
@@ -31,6 +32,7 @@ typedef struct {
 void input_init(u32 screen_width, u32 screen_height);
 void input_mouse_delta(i32 dx, i32 dy);
 void input_mouse_button(u8 button, bool pressed);
+void input_mouse_buttons(uint8_t *prev, uint8_t cur);
 void input_mouse_scroll(i32 delta);
 i32  input_mouse_x(void);
 i32  input_mouse_y(void);

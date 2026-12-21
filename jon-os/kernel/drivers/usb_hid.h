@@ -12,7 +12,7 @@
 #define HID_PROTOCOL_BOOT      0
 #define HID_PROTOCOL_REPORT    1
 
-/* ---- HID boot mouse state ---- */
+/* ---- common HID interrupt endpoint state ---- */
 typedef struct {
     u8   slot_id;
     u8   interface_num;
@@ -21,32 +21,26 @@ typedef struct {
     u16  max_packet;
     u8   interval;
     u8   active;
-    u8   prev_buttons;
     u8   report_count;      /* for throttled serial logging */
-    u8   rsvd[2];
-    void *dma_buffer;       /* pre-allocated 64-byte DMA buffer */
+    void *dma_buffer;       /* pre-allocated DMA buffer */
+} usb_hid_ep_t;
+
+/* ---- HID boot mouse state ---- */
+typedef struct {
+    usb_hid_ep_t ep;
+    u8           prev_buttons;
 } usb_hid_mouse_t;
 
 /* ---- HID boot keyboard state ---- */
 typedef struct {
-    u8   slot_id;
-    u8   interface_num;
-    u8   ep_addr;
-    u8   ep_dci;
-    u16  max_packet;
-    u8   interval;
-    u8   active;
-    u8   prev_keys[6];     /* previous report key slots for release detection */
-    u8   prev_modifiers;
-    u8   report_count;
-    void *dma_buffer;
+    usb_hid_ep_t  ep;
+    u8            prev_keys[6];     /* previous report key slots for release detection */
+    u8            prev_modifiers;
     /* software key repeat (USB HID has no hardware typematic) */
-    u8   repeat_usage;     /* HID usage currently held for repeat (0 = none) */
-    u8   repeat_sc;        /* cached scancode for the repeating key */
-    char repeat_ascii;     /* cached ASCII for the repeating key */
-    u8   repeat_shift;     /* shift state when repeat started */
-    unsigned long repeat_next_tick;  /* next tick at which to fire a repeat */
-    u8   repeat_phase;     /* 0 = delay, 1 = repeating */
+    u8            repeat_usage;     /* HID usage currently held for repeat (0 = none) */
+    u8            repeat_sc;        /* cached scancode for the repeating key */
+    unsigned long repeat_next_tick; /* next tick at which to fire a repeat */
+    u8            repeat_phase;     /* 0 = delay, 1 = repeating */
 } usb_hid_keyboard_t;
 
 /* ---- public API ---- */

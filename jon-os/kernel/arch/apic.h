@@ -14,6 +14,9 @@
 
 int      apic_available(void);
 void     apic_init(void);
+void     apic_set_base(uint64_t phys_addr);
+void     apic_enable_ap(void);
+void     apic_send_icr(uint32_t apic_id, uint32_t icr_lo);
 void     apic_eoi(void);
 uint32_t apic_timer_ticks_per_ms(void);
 uint32_t apic_get_ticks(void);

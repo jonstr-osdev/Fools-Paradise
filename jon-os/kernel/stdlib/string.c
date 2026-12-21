@@ -7,6 +7,7 @@
 *//*************************************************************************************/
 
 #include "string.h"
+#include "stdlib.h"
 
 void *memcpy(void *dest, const void *src, size_t count)
 {
@@ -54,17 +55,8 @@ void *memmove(void *dest, const void *src, size_t n)
     }
     else
     {
-        /* forward copy -- same as memcpy */
-        size_t qwords = n >> 3;
-        size_t bytes  = n & 7;
-        __asm__ volatile(
-            "rep movsq\n"
-            "mov rcx, %[tail]\n"
-            "rep movsb"
-            : "+D"(d), "+S"(s), "+c"(qwords)
-            : [tail] "r"(bytes)
-            : "memory"
-        );
+        /* forward copy -- reuse memcpy (with proper earlyclobber constraints) */
+        memcpy(dest, src, n);
     }
 
     return dest;
@@ -85,7 +77,7 @@ void *memset(void *dest, int val, size_t count)
         "rep stosq\n"
         "mov rcx, %[tail]\n"
         "rep stosb"
-        : "+D"(dest), "+c"(qwords)
+        : "+&D"(dest), "+&c"(qwords)
         : "a"(fill), [tail] "r"(bytes)
         : "memory"
     );
@@ -177,43 +169,59 @@ char *strncpy(char *dest, const char *src, size_t n)
     return dest;
 }
 
+char *kstrdup(const char *s)
+{
+    if (!s)
+    {
+        return (char *)0;
+    }
+
+    size_t len = strlen(s) + 1;
+    char *copy = (char *)malloc(len);
+    if (copy)
+    {
+        memcpy(copy, s, len);
+    }
+    return copy;
+}
+
 int isspace(int c)
 {
     return c == ' ' || c == '\t' || c == '\n' || c == '\r';
 }
 
-char *uint64_to_dec(uint64_t val, char *buf, size_t buf_len)
+static size_t _u64_to_base(uint64_t val, char *buf, size_t buf_len, int base)
 {
-    if (buf_len == 0) return buf;
+    char tmp[65];       /* max 64 digits in base 2 + safety */
+    size_t n = 0;
 
-    /* build digits in reverse */
-    char tmp[21];       /* max uint64 is 20 digits */
-    int  n = 0;
-
-    if (val == 0)
+    if (buf_len == 0)
     {
-        tmp[n++] = '0';
-    }
-    else
-    {
-        while (val > 0)
-        {
-            tmp[n++] = '0' + (char)(val % 10);
-            val /= 10;
-        }
+        return 0;
     }
 
-    /* copy reversed into buf */
+    do
+    {
+        int digit = (int)(val % (uint64_t)base);
+        tmp[n++] = (char)((digit > 9) ? (digit - 10 + 'a') : (digit + '0'));
+        val /= (uint64_t)base;
+    } while (val > 0);
+
     size_t i;
-    for (i = 0; i < (size_t)n && i < buf_len - 1; i++)
+    for (i = 0; i < n && i < buf_len - 1; i++)
     {
         buf[i] = tmp[n - 1 - i];
     }
     buf[i] = '\0';
 
-    return buf;
+    return i;
 }
 
+char *uint64_to_dec(uint64_t val, char *buf, size_t buf_len)
+{
+    _u64_to_base(val, buf, buf_len, 10);
+    return buf;
+}
 
 void reverse(char *s)
 {
@@ -243,33 +251,12 @@ char *itoa(int64_t n, char *buf, int base)
         un = (uint64_t)n;
     }
 
-    char *digits = buf + i;
-    size_t d = 0;
-
-    do {
-        int digit = (int)(un % (uint64_t)base);
-        digits[d++] = (digit > 9) ? (digit - 10 + 'a') : (digit + '0');
-        un /= (uint64_t)base;
-    } while (un > 0);
-
-    digits[d] = '\0';
-    reverse(digits);
-
+    _u64_to_base(un, buf + i, (size_t)-1, base);
     return buf;
 }
 
 char *utoa(uint64_t n, char *buf, int base)
 {
-    size_t i = 0;
-
-    do {
-        int digit = (int)(n % (uint64_t)base);
-        buf[i++] = (digit > 9) ? (digit - 10 + 'a') : (digit + '0');
-        n /= (uint64_t)base;
-    } while (n > 0);
-
-    buf[i] = '\0';
-    reverse(buf);
-
+    _u64_to_base(n, buf, (size_t)-1, base);
     return buf;
 }

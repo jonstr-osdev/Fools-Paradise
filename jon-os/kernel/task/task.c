@@ -297,19 +297,31 @@ static void _teardown_task_resources(task_t *t)
     t->dma_region_count = 0;
 }
 
-/* ---- cascade kill all children of a task ---- */
+static void _cascade_kill(task_t *t);
 
-static void _cascade_kill(task_t *t)
+static void _task_reap_children_and_teardown(task_t *t, const char *log_tag)
 {
+    int cascade_n = 0;
     while (t->first_child)
     {
         _cascade_kill(t->first_child);
+        cascade_n++;
     }
-    /* at this point t has no children -- kill t itself */
-    /* (but only if t is not the original task_exit/task_kill caller) */
+
+    if (log_tag)
+    {
+        dbg_serial(log_tag);
+        dbg_hex32(t->id);
+        dbg_serial(" cascade=");
+        dbg_hex32(cascade_n);
+        dbg_serial("\r\n");
+    }
 
     _teardown_task_resources(t);
+}
 
+static void _task_unlink_and_destroy(task_t *t)
+{
     uint64_t flags = cpu_save_cli();
     _tree_unlink(t);
     _ring_unlink(t);
@@ -317,7 +329,49 @@ static void _cascade_kill(task_t *t)
 
     heap_destroy(&t->heap);
     heap_free(&kernel_task.heap, t);
+}
+
+/* ---- cascade kill all children of a task ---- */
+
+static void _cascade_kill(task_t *t)
+{
+    _task_reap_children_and_teardown(t, (0));
+    _task_unlink_and_destroy(t);
     heap_validate(&kernel_task.heap, "cascade_kill");
+}
+
+static void _init_fpu_state(task_t *t)
+{
+    /* init 64-byte aligned fpu_state to valid default FPU/SSE/XSAVE state */
+    t->fpu_state = (uint8_t *)(((uintptr_t)t->fpu_raw + 63ULL) & ~63ULL);
+    *(uint16_t *)&t->fpu_state[0]   = 0x037F;   /* FCW: all x87 exceptions masked */
+    *(uint32_t *)&t->fpu_state[24]  = 0x1F80;   /* MXCSR: all SSE exceptions masked */
+    *(uint64_t *)&t->fpu_state[512] = 0x3ULL;   /* XSTATE_BV: x87+SSE active, AVX clean */
+}
+
+void yield_lock_acquire(yield_lock_t *l)
+{
+    for (;;)
+    {
+        uint64_t flags = cpu_save_cli();
+        if (!__atomic_test_and_set(&l->busy, __ATOMIC_ACQUIRE))
+        {
+            cpu_restore_flags(flags);
+            return;
+        }
+        cpu_restore_flags(flags);
+        if (!task_yield())
+        {
+            __asm__ volatile("pause");
+        }
+    }
+}
+
+void yield_lock_release(yield_lock_t *l)
+{
+    uint64_t flags = cpu_save_cli();
+    __atomic_clear(&l->busy, __ATOMIC_RELEASE);
+    cpu_restore_flags(flags);
 }
 
 void task_init(void)
@@ -325,10 +379,7 @@ void task_init(void)
     memset(&kernel_task, 0, sizeof(task_t));
 
     task_t *t  = &kernel_task;
-    t->fpu_state = (uint8_t *)(((uintptr_t)t->fpu_raw + 63ULL) & ~63ULL);
-    *(uint16_t *)&t->fpu_state[0]   = 0x037F;
-    *(uint32_t *)&t->fpu_state[24]  = 0x1F80;
-    *(uint64_t *)&t->fpu_state[512] = 0x3ULL;
+    _init_fpu_state(t);
     t->id      = next_id++;
     t->state   = TASK_RUNNING;
     strncpy(t->name, "kernel", TASK_NAME_MAX - 1);
@@ -422,17 +473,9 @@ int task_create_with_path(const char *name, void (*entry)(void), const char *pat
 
     /* init the child's code heap from its own heap */
     void *code_buf = heap_alloc(&t->heap, CODE_HEAP_DEFAULT_SIZE);
-    if (!code_buf)
+    if (!code_buf || code_heap_init_buf(&t->code_heap, code_buf, CODE_HEAP_DEFAULT_SIZE) != 0)
     {
-        heap_destroy(&t->heap);
-        heap_free(&kernel_task.heap, t);
-        return -1;
-    }
-    if (code_heap_init_buf(&t->code_heap, code_buf, CODE_HEAP_DEFAULT_SIZE) != 0)
-    {
-        heap_destroy(&t->heap);
-        heap_free(&kernel_task.heap, t);
-        return -1;
+        goto fail;
     }
 
     /* allocate stack from the child's own heap */
@@ -440,9 +483,7 @@ int task_create_with_path(const char *name, void (*entry)(void), const char *pat
     void *stack = heap_alloc(&t->heap, stack_size);
     if (!stack)
     {
-        heap_destroy(&t->heap);
-        heap_free(&kernel_task.heap, t);
-        return -1;
+        goto fail;
     }
     t->stack_base = (uint8_t *)stack;
     t->stack_size = stack_size;
@@ -456,9 +497,7 @@ int task_create_with_path(const char *name, void (*entry)(void), const char *pat
         hash_table_t *ht = (hash_table_t *)heap_alloc(&t->heap, sizeof(hash_table_t));
         if (!bkts || !ht)
         {
-            heap_destroy(&t->heap);
-            heap_free(&kernel_task.heap, t);
-            return -1;
+            goto fail;
         }
         memset(bkts, 0, nbuckets * sizeof(hash_entry_t *));
         memset(ht, 0, sizeof(hash_table_t));
@@ -517,11 +556,7 @@ int task_create_with_path(const char *name, void (*entry)(void), const char *pat
 
     t->rsp = (uint64_t)sp;
 
-    /* init 64-byte aligned fpu_state to valid default FPU/SSE/XSAVE state */
-    t->fpu_state = (uint8_t *)(((uintptr_t)t->fpu_raw + 63ULL) & ~63ULL);
-    *(uint16_t *)&t->fpu_state[0]   = 0x037F;   /* FCW: all x87 exceptions masked */
-    *(uint32_t *)&t->fpu_state[24]  = 0x1F80;   /* MXCSR: all SSE exceptions masked */
-    *(uint64_t *)&t->fpu_state[512] = 0x3ULL;   /* XSTATE_BV: x87+SSE active, AVX clean */
+    _init_fpu_state(t);
 
     /* insert into scheduler ring after current task */
     uint64_t flags = cpu_save_cli();
@@ -543,6 +578,11 @@ int task_create_with_path(const char *name, void (*entry)(void), const char *pat
     dbg_serial("'\r\n");
 
     return (int)t->id;
+
+fail:
+    heap_destroy(&t->heap);
+    heap_free(&kernel_task.heap, t);
+    return -1;
 }
 
 
@@ -755,22 +795,7 @@ void task_exit(void)
 
     task_t *dying = current;
 
-    /* cascade kill all children first */
-    int cascade_n = 0;
-    while (dying->first_child)
-    {
-        _cascade_kill(dying->first_child);
-        cascade_n++;
-    }
-
-    dbg_serial("TASK:EXIT id=");
-    dbg_hex32(dying->id);
-    dbg_serial(" cascade=");
-    dbg_hex32(cascade_n);
-    dbg_serial("\r\n");
-
-    /* tear down task resources before unlinking and heap destruction */
-    _teardown_task_resources(dying);
+    _task_reap_children_and_teardown(dying, "TASK:EXIT id=");
 
     uint64_t flags = cpu_save_cli();
 
@@ -827,29 +852,8 @@ void task_kill(uint32_t target_id)
         return;
     }
 
-    /* cascade kill all children first */
-    int cascade_n = 0;
-    while (target->first_child)
-    {
-        _cascade_kill(target->first_child);
-        cascade_n++;
-    }
-
-    dbg_serial("TASK:KILL id=");
-    dbg_hex32(target->id);
-    dbg_serial(" cascade=");
-    dbg_hex32(cascade_n);
-    dbg_serial("\r\n");
-
-    _teardown_task_resources(target);
-
-    uint64_t flags = cpu_save_cli();
-    _tree_unlink(target);
-    _ring_unlink(target);
-    cpu_restore_flags(flags);
-
-    heap_destroy(&target->heap);
-    heap_free(&kernel_task.heap, target);
+    _task_reap_children_and_teardown(target, "TASK:KILL id=");
+    _task_unlink_and_destroy(target);
     heap_validate(&current->heap, "task_kill-caller");
 }
 
@@ -1122,13 +1126,8 @@ int task_register_hw_quiesce(uint64_t addr, uint32_t val, uint8_t mode)
         return -1;
     }
 
-    uint8_t idx = t->hw_quiesce_count++;
-    t->hw_quiesce[idx].addr    = addr;
-    t->hw_quiesce[idx].val     = val;
-    t->hw_quiesce[idx].mode    = mode;
-    t->hw_quiesce[idx]._pad[0] = 0;
-    t->hw_quiesce[idx]._pad[1] = 0;
-    t->hw_quiesce[idx]._pad[2] = 0;
+    t->hw_quiesce[t->hw_quiesce_count++] =
+        (task_hw_quiesce_t){ .addr = addr, .val = val, .mode = mode };
     cpu_restore_flags(flags);
     return 0;
 }
@@ -1150,14 +1149,10 @@ void task_clear_hw_quiesce(uint64_t addr)
             t->hw_quiesce[w++] = t->hw_quiesce[r];
         }
     }
-    for (uint8_t k = w; k < t->hw_quiesce_count; k++)
+    if (w < t->hw_quiesce_count)
     {
-        t->hw_quiesce[k].addr    = 0;
-        t->hw_quiesce[k].val     = 0;
-        t->hw_quiesce[k].mode    = 0;
-        t->hw_quiesce[k]._pad[0] = 0;
-        t->hw_quiesce[k]._pad[1] = 0;
-        t->hw_quiesce[k]._pad[2] = 0;
+        memset(&t->hw_quiesce[w], 0,
+               (size_t)(t->hw_quiesce_count - w) * sizeof(task_hw_quiesce_t));
     }
     t->hw_quiesce_count = w;
     cpu_restore_flags(flags);

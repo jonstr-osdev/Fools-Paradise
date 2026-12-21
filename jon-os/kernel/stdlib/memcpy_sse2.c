@@ -64,6 +64,94 @@ void memcpy_sse2(void *dst, const void *src, size_t n)
     _mm_sfence();
 }
 
+static inline void _store_si128(void *dst, __m128i v, int stream)
+{
+    if (stream)
+    {
+        _mm_stream_si128((__m128i *)dst, v);
+    }
+    else
+    {
+        _mm_storeu_si128((__m128i *)dst, v);
+    }
+}
+
+static inline void _blit_row_2x(uint32_t *d0, uint32_t *d1,
+                                const uint32_t *srow, uint32_t src_w,
+                                int stream)
+{
+    uint32_t x = 0;
+    for (; x + 4 <= src_w; x += 4)
+    {
+        __m128i s  = _mm_loadu_si128((const __m128i *)(srow + x));
+        __m128i lo = _mm_unpacklo_epi32(s, s);
+        __m128i hi = _mm_unpackhi_epi32(s, s);
+        _store_si128(d0 + x * 2 + 0, lo, stream);
+        _store_si128(d0 + x * 2 + 4, hi, stream);
+        _store_si128(d1 + x * 2 + 0, lo, stream);
+        _store_si128(d1 + x * 2 + 4, hi, stream);
+    }
+    for (; x < src_w; x++)
+    {
+        uint32_t p = srow[x];
+        d0[x * 2 + 0] = p;
+        d0[x * 2 + 1] = p;
+        d1[x * 2 + 0] = p;
+        d1[x * 2 + 1] = p;
+    }
+}
+
+static inline void _blit_row_3x(uint32_t *d0, uint32_t *d1, uint32_t *d2,
+                                const uint32_t *srow, uint32_t src_w,
+                                int stream)
+{
+    uint32_t x = 0;
+    for (; x + 4 <= src_w; x += 4)
+    {
+        __m128i a0 = _mm_set1_epi32((int)srow[x + 0]);
+        __m128i a1 = _mm_set1_epi32((int)srow[x + 1]);
+        __m128i a2 = _mm_set1_epi32((int)srow[x + 2]);
+        __m128i a3 = _mm_set1_epi32((int)srow[x + 3]);
+        __m128i v0 = _mm_unpacklo_epi64(a0, _mm_unpacklo_epi32(a0, a1));
+        __m128i v1 = _mm_unpacklo_epi64(a1, a2);
+        __m128i v2 = _mm_unpacklo_epi64(_mm_unpacklo_epi32(a2, a3), a3);
+        uint32_t dx = x * 3;
+        _store_si128(d0 + dx + 0, v0, stream);
+        _store_si128(d0 + dx + 4, v1, stream);
+        _store_si128(d0 + dx + 8, v2, stream);
+        _store_si128(d1 + dx + 0, v0, stream);
+        _store_si128(d1 + dx + 4, v1, stream);
+        _store_si128(d1 + dx + 8, v2, stream);
+        _store_si128(d2 + dx + 0, v0, stream);
+        _store_si128(d2 + dx + 4, v1, stream);
+        _store_si128(d2 + dx + 8, v2, stream);
+    }
+    for (; x < src_w; x++)
+    {
+        uint32_t p = srow[x];
+        uint32_t dx = x * 3;
+        d0[dx + 0] = p; d0[dx + 1] = p; d0[dx + 2] = p;
+        d1[dx + 0] = p; d1[dx + 1] = p; d1[dx + 2] = p;
+        d2[dx + 0] = p; d2[dx + 1] = p; d2[dx + 2] = p;
+    }
+}
+
+static inline void _blit_row_4x(uint32_t *d0, uint32_t *d1,
+                                uint32_t *d2, uint32_t *d3,
+                                const uint32_t *srow, uint32_t src_w,
+                                int stream)
+{
+    for (uint32_t x = 0; x < src_w; x++)
+    {
+        __m128i v = _mm_set1_epi32((int)srow[x]);
+        uint32_t dx = x * 4;
+        _store_si128(d0 + dx, v, stream);
+        _store_si128(d1 + dx, v, stream);
+        _store_si128(d2 + dx, v, stream);
+        _store_si128(d3 + dx, v, stream);
+    }
+}
+
 void blit_scaled_sse2_nofence(uint8_t *dst, uint32_t dst_pitch,
                               const uint32_t *src, uint32_t src_stride,
                               uint32_t src_w, uint32_t src_h, uint32_t scale)
@@ -93,38 +181,13 @@ void blit_scaled_sse2_nofence(uint8_t *dst, uint32_t dst_pitch,
             const uint32_t *srow = src + (size_t)y * src_stride;
             uint32_t *d0 = (uint32_t *)(dst + (size_t)(y * 2) * dst_pitch);
             uint32_t *d1 = (uint32_t *)(dst + (size_t)(y * 2 + 1) * dst_pitch);
-            uint32_t x = 0;
             if (aligned)
             {
-                for (; x + 4 <= src_w; x += 4)
-                {
-                    __m128i s  = _mm_loadu_si128((const __m128i *)(srow + x));
-                    __m128i lo = _mm_unpacklo_epi32(s, s);
-                    __m128i hi = _mm_unpackhi_epi32(s, s);
-                    _mm_stream_si128((__m128i *)(d0 + x * 2 + 0), lo);
-                    _mm_stream_si128((__m128i *)(d0 + x * 2 + 4), hi);
-                    _mm_stream_si128((__m128i *)(d1 + x * 2 + 0), lo);
-                    _mm_stream_si128((__m128i *)(d1 + x * 2 + 4), hi);
-                }
+                _blit_row_2x(d0, d1, srow, src_w, 1);
             }
             else
             {
-                for (; x + 4 <= src_w; x += 4)
-                {
-                    __m128i s  = _mm_loadu_si128((const __m128i *)(srow + x));
-                    __m128i lo = _mm_unpacklo_epi32(s, s);
-                    __m128i hi = _mm_unpackhi_epi32(s, s);
-                    _mm_storeu_si128((__m128i *)(d0 + x * 2 + 0), lo);
-                    _mm_storeu_si128((__m128i *)(d0 + x * 2 + 4), hi);
-                    _mm_storeu_si128((__m128i *)(d1 + x * 2 + 0), lo);
-                    _mm_storeu_si128((__m128i *)(d1 + x * 2 + 4), hi);
-                }
-            }
-            for (; x < src_w; x++)
-            {
-                uint32_t p = srow[x];
-                d0[x * 2 + 0] = p; d0[x * 2 + 1] = p;
-                d1[x * 2 + 0] = p; d1[x * 2 + 1] = p;
+                _blit_row_2x(d0, d1, srow, src_w, 0);
             }
         }
         return;
@@ -138,49 +201,13 @@ void blit_scaled_sse2_nofence(uint8_t *dst, uint32_t dst_pitch,
             uint32_t *d0 = (uint32_t *)(dst + (size_t)(y * 3 + 0) * dst_pitch);
             uint32_t *d1 = (uint32_t *)(dst + (size_t)(y * 3 + 1) * dst_pitch);
             uint32_t *d2 = (uint32_t *)(dst + (size_t)(y * 3 + 2) * dst_pitch);
-            uint32_t x = 0;
-            for (; x + 4 <= src_w; x += 4)
+            if (aligned)
             {
-                __m128i a0 = _mm_set1_epi32((int)srow[x + 0]);
-                __m128i a1 = _mm_set1_epi32((int)srow[x + 1]);
-                __m128i a2 = _mm_set1_epi32((int)srow[x + 2]);
-                __m128i a3 = _mm_set1_epi32((int)srow[x + 3]);
-                __m128i v0 = _mm_unpacklo_epi64(a0, _mm_unpacklo_epi32(a0, a1));
-                __m128i v1 = _mm_unpacklo_epi64(a1, a2);
-                __m128i v2 = _mm_unpacklo_epi64(_mm_unpacklo_epi32(a2, a3), a3);
-                uint32_t dx = x * 3;
-                if (aligned)
-                {
-                    _mm_stream_si128((__m128i *)(d0 + dx + 0), v0);
-                    _mm_stream_si128((__m128i *)(d0 + dx + 4), v1);
-                    _mm_stream_si128((__m128i *)(d0 + dx + 8), v2);
-                    _mm_stream_si128((__m128i *)(d1 + dx + 0), v0);
-                    _mm_stream_si128((__m128i *)(d1 + dx + 4), v1);
-                    _mm_stream_si128((__m128i *)(d1 + dx + 8), v2);
-                    _mm_stream_si128((__m128i *)(d2 + dx + 0), v0);
-                    _mm_stream_si128((__m128i *)(d2 + dx + 4), v1);
-                    _mm_stream_si128((__m128i *)(d2 + dx + 8), v2);
-                }
-                else
-                {
-                    _mm_storeu_si128((__m128i *)(d0 + dx + 0), v0);
-                    _mm_storeu_si128((__m128i *)(d0 + dx + 4), v1);
-                    _mm_storeu_si128((__m128i *)(d0 + dx + 8), v2);
-                    _mm_storeu_si128((__m128i *)(d1 + dx + 0), v0);
-                    _mm_storeu_si128((__m128i *)(d1 + dx + 4), v1);
-                    _mm_storeu_si128((__m128i *)(d1 + dx + 8), v2);
-                    _mm_storeu_si128((__m128i *)(d2 + dx + 0), v0);
-                    _mm_storeu_si128((__m128i *)(d2 + dx + 4), v1);
-                    _mm_storeu_si128((__m128i *)(d2 + dx + 8), v2);
-                }
+                _blit_row_3x(d0, d1, d2, srow, src_w, 1);
             }
-            for (; x < src_w; x++)
+            else
             {
-                uint32_t p = srow[x];
-                uint32_t dx = x * 3;
-                d0[dx + 0] = p; d0[dx + 1] = p; d0[dx + 2] = p;
-                d1[dx + 0] = p; d1[dx + 1] = p; d1[dx + 2] = p;
-                d2[dx + 0] = p; d2[dx + 1] = p; d2[dx + 2] = p;
+                _blit_row_3x(d0, d1, d2, srow, src_w, 0);
             }
         }
         return;
@@ -197,27 +224,11 @@ void blit_scaled_sse2_nofence(uint8_t *dst, uint32_t dst_pitch,
             uint32_t *d3 = (uint32_t *)(dst + (size_t)(y * 4 + 3) * dst_pitch);
             if (aligned)
             {
-                for (uint32_t x = 0; x < src_w; x++)
-                {
-                    __m128i v = _mm_set1_epi32((int)srow[x]);
-                    uint32_t dx = x * 4;
-                    _mm_stream_si128((__m128i *)(d0 + dx), v);
-                    _mm_stream_si128((__m128i *)(d1 + dx), v);
-                    _mm_stream_si128((__m128i *)(d2 + dx), v);
-                    _mm_stream_si128((__m128i *)(d3 + dx), v);
-                }
+                _blit_row_4x(d0, d1, d2, d3, srow, src_w, 1);
             }
             else
             {
-                for (uint32_t x = 0; x < src_w; x++)
-                {
-                    __m128i v = _mm_set1_epi32((int)srow[x]);
-                    uint32_t dx = x * 4;
-                    _mm_storeu_si128((__m128i *)(d0 + dx), v);
-                    _mm_storeu_si128((__m128i *)(d1 + dx), v);
-                    _mm_storeu_si128((__m128i *)(d2 + dx), v);
-                    _mm_storeu_si128((__m128i *)(d3 + dx), v);
-                }
+                _blit_row_4x(d0, d1, d2, d3, srow, src_w, 0);
             }
         }
         return;
@@ -300,23 +311,7 @@ void blit_stretch_u32(uint32_t *dst, uint32_t dst_stride, uint32_t dst_w, uint32
             const uint32_t *srow = src + (size_t)y * src_stride;
             uint32_t *d0 = dst + (size_t)(y * 2) * dst_stride;
             uint32_t *d1 = dst + (size_t)(y * 2 + 1) * dst_stride;
-            uint32_t x = 0;
-            for (; x + 4 <= src_w; x += 4)
-            {
-                __m128i s  = _mm_loadu_si128((const __m128i *)(srow + x));
-                __m128i lo = _mm_unpacklo_epi32(s, s);
-                __m128i hi = _mm_unpackhi_epi32(s, s);
-                _mm_storeu_si128((__m128i *)(d0 + x * 2 + 0), lo);
-                _mm_storeu_si128((__m128i *)(d0 + x * 2 + 4), hi);
-                _mm_storeu_si128((__m128i *)(d1 + x * 2 + 0), lo);
-                _mm_storeu_si128((__m128i *)(d1 + x * 2 + 4), hi);
-            }
-            for (; x < src_w; x++)
-            {
-                uint32_t p = srow[x];
-                d0[x * 2 + 0] = p; d0[x * 2 + 1] = p;
-                d1[x * 2 + 0] = p; d1[x * 2 + 1] = p;
-            }
+            _blit_row_2x(d0, d1, srow, src_w, 0);
         }
         return;
     }

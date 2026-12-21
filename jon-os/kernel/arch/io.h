@@ -9,6 +9,7 @@
 #define IO_H
 
 #include <stdint.h>
+#include "arch/asm.h"
 
 static inline void outb(uint16_t port, uint8_t val)
 {
@@ -55,15 +56,12 @@ static inline void io_wait(void)
 
 static inline uint64_t rdmsr(uint32_t msr)
 {
-    uint32_t lo, hi;
-    __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
-    
-    return ((uint64_t)hi << 32) | lo;
+    return cpu_rdmsr(msr);
 }
 
 static inline void wrmsr(uint32_t msr, uint64_t val)
 {
-    __asm__ volatile("wrmsr" : : "c"(msr), "a"((uint32_t)val), "d"((uint32_t)(val >> 32)));
+    cpu_wrmsr(msr, val);
 }
 
 #endif /* IO_H */

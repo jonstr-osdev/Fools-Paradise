@@ -11,7 +11,9 @@
 
 #include "arch/acpi.h"
 #include "arch/apic.h"
+#include "arch/asm.h"
 #include "arch/io.h"
+#include "mm/pmm.h"
 #include "stdlib/string.h"
 #include "dbg.h"
 
@@ -115,6 +117,26 @@ static int _validate_checksum(const void *ptr, uint32_t len)
 
 /* ---- RSDP scan ---- */
 
+static const rsdp_t *_scan_rsdp(uint64_t addr, uint32_t len)
+{
+    const uint8_t *scan = (const uint8_t *)(uintptr_t)addr;
+
+    for (uint32_t off = 0; off < len; off += 16)
+    {
+        if (memcmp(scan + off, SIG_RSDP, 8) == 0)
+        {
+            const rsdp_t *rsdp = (const rsdp_t *)(scan + off);
+
+            if (_validate_checksum(rsdp, 20))
+            {
+                return rsdp;
+            }
+        }
+    }
+
+    return (0);
+}
+
 static const rsdp_t *_find_rsdp(void)
 {
     /* Strategy 1: scan EBDA (Extended BIOS Data Area).
@@ -124,53 +146,26 @@ static const rsdp_t *_find_rsdp(void)
 
     if (ebda_addr >= 0x80000 && ebda_addr <= (0xA0000 - 1024))
     {
-        const uint8_t *scan = (const uint8_t *)ebda_addr;
-
-        for (uint32_t off = 0; off < 1024; off += 16)
+        const rsdp_t *rsdp = _scan_rsdp(ebda_addr, 1024);
+        if (rsdp)
         {
-            if (memcmp(scan + off, SIG_RSDP, 8) == 0)
-            {
-                const rsdp_t *rsdp = (const rsdp_t *)(scan + off);
-
-                if (_validate_checksum(rsdp, 20))
-                {
-                    return rsdp;
-                }
-            }
+            return rsdp;
         }
     }
 
     /* Strategy 2: scan BIOS ROM area 0xE0000 - 0xFFFFF */
-    {
-        const uint8_t *scan = (const uint8_t *)0xE0000;
-
-        for (uint32_t off = 0; off < 0x20000; off += 16)
-        {
-            if (memcmp(scan + off, SIG_RSDP, 8) == 0)
-            {
-                const rsdp_t *rsdp = (const rsdp_t *)(scan + off);
-
-                if (_validate_checksum(rsdp, 20))
-                {
-                    return rsdp;
-                }
-            }
-        }
-    }
-
-    return (0);
+    return _scan_rsdp(0xE0000, 0x20000);
 }
 
 
 /* ---- find a table by signature in RSDT/XSDT ---- */
 
-#define ACPI_MAX_IDENTITY_ADDR  (32ULL * 1024 * 1024 * 1024)
 #define ACPI_MAX_TABLE_LEN      0x100000U
 
 static int _table_header_valid(uint64_t phys, uint32_t min_len)
 {
     if (phys == 0 || min_len < sizeof(sdt_header_t)
-        || phys > ACPI_MAX_IDENTITY_ADDR - sizeof(sdt_header_t))
+        || phys > PMM_MAX_PHYS_BYTES - sizeof(sdt_header_t))
     {
         return 0;
     }
@@ -181,7 +176,7 @@ static int _table_header_valid(uint64_t phys, uint32_t min_len)
         return 0;
     }
 
-    if (phys > ACPI_MAX_IDENTITY_ADDR - hdr->length)
+    if (phys > PMM_MAX_PHYS_BYTES - hdr->length)
     {
         return 0;
     }
@@ -189,76 +184,47 @@ static int _table_header_valid(uint64_t phys, uint32_t min_len)
     return 1;
 }
 
-static const sdt_header_t *_find_table_rsdt(uint32_t rsdt_phys, const char *sig)
+static const sdt_header_t *_find_table_sdt(uint64_t phys, uint32_t entry_bytes, const char *sig)
 {
-    if (!_table_header_valid((uint64_t)rsdt_phys, sizeof(sdt_header_t)))
+    if (!_table_header_valid(phys, sizeof(sdt_header_t)))
     {
         return (0);
     }
 
-    const sdt_header_t *rsdt = (const sdt_header_t *)(uintptr_t)rsdt_phys;
+    const sdt_header_t *sdt = (const sdt_header_t *)(uintptr_t)phys;
 
-    if (!_validate_checksum(rsdt, rsdt->length))
+    if (!_validate_checksum(sdt, sdt->length))
     {
         return (0);
     }
 
-    uint32_t entries = (rsdt->length - (uint32_t)sizeof(sdt_header_t)) / 4;
-    const uint32_t *ptrs = (const uint32_t *)((uintptr_t)rsdt + sizeof(sdt_header_t));
+    uint32_t entries = (sdt->length - (uint32_t)sizeof(sdt_header_t)) / entry_bytes;
+    const uint8_t *ptrs = (const uint8_t *)sdt + sizeof(sdt_header_t);
 
     for (uint32_t i = 0; i < entries; i++)
     {
-        if (!_table_header_valid((uint64_t)ptrs[i], sizeof(sdt_header_t)))
+        uint64_t entry_phys = 0;
+        if (entry_bytes == 8)
+        {
+            memcpy(&entry_phys, ptrs + (size_t)i * 8, 8);
+        }
+        else
+        {
+            uint32_t p32 = 0;
+            memcpy(&p32, ptrs + (size_t)i * 4, 4);
+            entry_phys = (uint64_t)p32;
+        }
+
+        if (!_table_header_valid(entry_phys, sizeof(sdt_header_t)))
         {
             continue;
         }
 
-        const sdt_header_t *hdr = (const sdt_header_t *)(uintptr_t)ptrs[i];
+        const sdt_header_t *hdr = (const sdt_header_t *)(uintptr_t)entry_phys;
 
-        if (memcmp(hdr->signature, sig, 4) == 0)
+        if (memcmp(hdr->signature, sig, 4) == 0 && _validate_checksum(hdr, hdr->length))
         {
-            if (_validate_checksum(hdr, hdr->length))
-            {
-                return hdr;
-            }
-        }
-    }
-
-    return (0);
-}
-
-static const sdt_header_t *_find_table_xsdt(uint64_t xsdt_phys, const char *sig)
-{
-    if (!_table_header_valid(xsdt_phys, sizeof(sdt_header_t)))
-    {
-        return (0);
-    }
-
-    const sdt_header_t *xsdt = (const sdt_header_t *)(uintptr_t)xsdt_phys;
-
-    if (!_validate_checksum(xsdt, xsdt->length))
-    {
-        return (0);
-    }
-
-    uint32_t entries = (xsdt->length - (uint32_t)sizeof(sdt_header_t)) / 8;
-    const uint64_t *ptrs = (const uint64_t *)((uintptr_t)xsdt + sizeof(sdt_header_t));
-
-    for (uint32_t i = 0; i < entries; i++)
-    {
-        if (!_table_header_valid(ptrs[i], sizeof(sdt_header_t)))
-        {
-            continue;
-        }
-
-        const sdt_header_t *hdr = (const sdt_header_t *)(uintptr_t)ptrs[i];
-
-        if (memcmp(hdr->signature, sig, 4) == 0)
-        {
-            if (_validate_checksum(hdr, hdr->length))
-            {
-                return hdr;
-            }
+            return hdr;
         }
     }
 
@@ -334,8 +300,8 @@ static int _parse_madt(const sdt_header_t *madt_hdr)
 static uint8_t _get_bsp_apic_id(void)
 {
     /* APIC ID is in bits 31:24 of CPUID leaf 1, EBX */
-    uint32_t eax, ebx, ecx, edx;
-    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1));
+    uint32_t ebx = 0;
+    cpu_cpuid(1, 0, (0), &ebx, (0), (0));
     return (uint8_t)(ebx >> 24);
 }
 
@@ -364,22 +330,7 @@ int acpi_init(void)
     dbg_serial("\r\n");
 
     /* find MADT via XSDT (preferred) or RSDT */
-    const sdt_header_t *madt = (0);
-
-    if (rsdp->revision >= 2 && rsdp->xsdt_address != 0
-        && rsdp->length >= sizeof(rsdp_t) && rsdp->length <= 4096
-        && _validate_checksum(rsdp, rsdp->length))
-    {
-        dbg_serial("ACPI:XSDT=");
-        dbg_hex64(rsdp->xsdt_address);
-        dbg_serial("\r\n");
-        madt = _find_table_xsdt(rsdp->xsdt_address, SIG_MADT);
-    }
-
-    if (!madt && rsdp->rsdt_address != 0)
-    {
-        madt = _find_table_rsdt(rsdp->rsdt_address, SIG_MADT);
-    }
+    const sdt_header_t *madt = (const sdt_header_t *)acpi_find_table(SIG_MADT);
 
     if (!madt)
     {
@@ -463,12 +414,12 @@ const void *acpi_find_table(const char *sig)
         && rsdp->length >= sizeof(rsdp_t) && rsdp->length <= 4096
         && _validate_checksum(rsdp, rsdp->length))
     {
-        tbl = _find_table_xsdt(rsdp->xsdt_address, sig);
+        tbl = _find_table_sdt(rsdp->xsdt_address, 8, sig);
     }
 
     if (!tbl && rsdp->rsdt_address != 0)
     {
-        tbl = _find_table_rsdt(rsdp->rsdt_address, sig);
+        tbl = _find_table_sdt((uint64_t)rsdp->rsdt_address, 4, sig);
     }
 
     return tbl;

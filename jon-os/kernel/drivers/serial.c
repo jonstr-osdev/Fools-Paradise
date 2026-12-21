@@ -7,6 +7,8 @@
 *//*************************************************************************************/
 
 #include "serial.h"
+#include "../dbg.h"
+#include "../stdlib/printf_core.h"
 #include "../stdlib/string.h"
 #include "../arch/io.h"
 #include "../arch/asm.h"
@@ -165,4 +167,320 @@ void dbg_log(const char *s)
         dbg_ring_putc(*s);
         s++;
     }
+}
+
+/* ---- shared non-SSE formatter & serial debug output ---- */
+
+static void _fmt_emit_str(void (*emit)(char, void *), void *ctx, const char *s)
+{
+    while (*s)
+    {
+        emit(*s++, ctx);
+    }
+}
+
+static void _fmt_make_upper_hex(char *s)
+{
+    for (int i = 0; s[i] != '\0'; i++)
+    {
+        if (s[i] >= 'a' && s[i] <= 'f')
+        {
+            s[i] -= 32;
+        }
+    }
+}
+
+static void _fmt_emit_padding(void (*emit)(char, void *), void *ctx,
+                              char fill, int count)
+{
+    while (count-- > 0)
+    {
+        emit(fill, ctx);
+    }
+}
+
+static void fmt_emit_padded(void (*emit)(char, void *), void *ctx,
+                            const char *s, int width, int left_align,
+                            int zero_pad, int allow_sign)
+{
+    int pad = width - (int)strlen(s);
+
+    if (left_align)
+    {
+        _fmt_emit_str(emit, ctx, s);
+        _fmt_emit_padding(emit, ctx, ' ', pad);
+    }
+    else if (allow_sign && zero_pad && s[0] == '-')
+    {
+        emit('-', ctx);
+        _fmt_emit_padding(emit, ctx, '0', pad);
+        _fmt_emit_str(emit, ctx, s + 1);
+    }
+    else
+    {
+        _fmt_emit_padding(emit, ctx, zero_pad ? '0' : ' ', pad);
+        _fmt_emit_str(emit, ctx, s);
+    }
+}
+
+void format_core_ex(void (*emit)(char, void *), void *ctx,
+                    const char *fmt, fmt_arg_src_t *src, fmt_f64_fn fmt_f64)
+{
+    char c;
+    char nbuf[65];
+
+    while ((c = *fmt++) != '\0')
+    {
+        if (c != '%')
+        {
+            emit(c, ctx);
+            continue;
+        }
+
+        c = *fmt++;
+        if (c == '\0')
+        {
+            break;
+        }
+
+        if (c == '%')
+        {
+            emit('%', ctx);
+            continue;
+        }
+
+        int zero_pad = 0;
+        int left_align = 0;
+        for (;;)
+        {
+            if (c == '0')
+            {
+                zero_pad = 1;
+                c = *fmt++;
+            }
+            else if (c == '-')
+            {
+                left_align = 1;
+                c = *fmt++;
+            }
+            else
+            {
+                break;
+            }
+        }
+
+        int width = 0;
+        while (c >= '0' && c <= '9')
+        {
+            width = width * 10 + (c - '0');
+            c = *fmt++;
+        }
+
+        int lflag = 0;
+        if (c == 'l')
+        {
+            lflag = 1;
+            c = *fmt++;
+            if (c == 'l')
+            {
+                lflag = 2;
+                c = *fmt++;
+            }
+        }
+
+        switch (c)
+        {
+        case 'd':
+        case 'i':
+        {
+            int64_t num;
+            if (src->is_mosl)
+            {
+                num = *(*src->mp)++;
+            }
+            else if (lflag >= 1)
+            {
+                num = va_arg(*src->ap, int64_t);
+            }
+            else
+            {
+                num = va_arg(*src->ap, int);
+            }
+
+            itoa(num, nbuf, 10);
+            fmt_emit_padded(emit, ctx, nbuf, width, left_align, zero_pad, 1);
+            break;
+        }
+
+        case 'u':
+        {
+            uint64_t num;
+            if (src->is_mosl)
+            {
+                num = (uint64_t)*(*src->mp)++;
+            }
+            else if (lflag >= 1)
+            {
+                num = va_arg(*src->ap, uint64_t);
+            }
+            else
+            {
+                num = va_arg(*src->ap, unsigned int);
+            }
+
+            utoa(num, nbuf, 10);
+            fmt_emit_padded(emit, ctx, nbuf, width, left_align, zero_pad, 0);
+            break;
+        }
+
+        case 'x':
+        case 'X':
+        {
+            uint64_t num;
+            int hex_width = width;
+            int hex_zero_pad = zero_pad;
+
+            if (src->is_mosl)
+            {
+                num = (uint64_t)*(*src->mp)++;
+            }
+            else
+            {
+                num = va_arg(*src->ap, uint64_t);
+            }
+
+            if (hex_width == 0)
+            {
+                hex_width = PTR_HEX_DIGITS;
+                hex_zero_pad = 1;
+            }
+
+            utoa(num, nbuf, 16);
+            if (c == 'X')
+            {
+                _fmt_make_upper_hex(nbuf);
+            }
+
+            fmt_emit_padded(emit, ctx, nbuf, hex_width, left_align, hex_zero_pad, 0);
+            break;
+        }
+
+        case 'p':
+        {
+            uint64_t ptr = src->is_mosl
+                ? (uint64_t)*(*src->mp)++
+                : (uint64_t)(uintptr_t)va_arg(*src->ap, void *);
+            emit('0', ctx);
+            emit('x', ctx);
+            utoa(ptr, nbuf, 16);
+            fmt_emit_padded(emit, ctx, nbuf, PTR_HEX_DIGITS, 0, 1, 0);
+            break;
+        }
+
+        case 's':
+        {
+            const char *s = src->is_mosl
+                ? (const char *)(uintptr_t)*(*src->mp)++
+                : va_arg(*src->ap, const char *);
+            if (!s)
+            {
+                s = "(null)";
+            }
+            fmt_emit_padded(emit, ctx, s, width, left_align, 0, 0);
+            break;
+        }
+
+        case 'c':
+        {
+            char ch = src->is_mosl
+                ? (char)*(*src->mp)++
+                : (char)va_arg(*src->ap, int);
+            emit(ch, ctx);
+            break;
+        }
+
+        case 'f':
+        case 'F':
+        {
+            if (fmt_f64)
+            {
+                int frac_digits = 4;
+                if (*fmt >= '0' && *fmt <= '9')
+                {
+                    frac_digits = 0;
+                    while (*fmt >= '0' && *fmt <= '9')
+                    {
+                        frac_digits = frac_digits * 10 + (*fmt - '0');
+                        fmt++;
+                    }
+                }
+                fmt_f64(nbuf, src, frac_digits);
+                fmt_emit_padded(emit, ctx, nbuf, width, left_align, zero_pad, 1);
+                break;
+            }
+            emit('%', ctx);
+            emit(c, ctx);
+            break;
+        }
+
+        default:
+            emit('%', ctx);
+            emit(c, ctx);
+            break;
+        }
+    }
+}
+
+void dbg_serial(const char *s)
+{
+    dbg_log(s);
+}
+
+static void _dbg_hex_u64(uint64_t v, int digits)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    char buf[19];
+
+    buf[0] = '0';
+    buf[1] = 'x';
+    for (int i = digits + 1; i >= 2; i--)
+    {
+        buf[i] = hex[v & 0xFU];
+        v >>= 4;
+    }
+    buf[digits + 2] = '\0';
+    dbg_log(buf);
+}
+
+void dbg_hex32(unsigned int v)
+{
+    _dbg_hex_u64((uint64_t)v, 8);
+}
+
+void dbg_hex64(unsigned long long v)
+{
+    _dbg_hex_u64((uint64_t)v, 16);
+}
+
+static void _dbg_emit(char c, void *ctx)
+{
+    (void)ctx;
+    dbg_char(c);
+}
+
+void dbg_vprintf(const char *fmt, va_list args)
+{
+    va_list ap;
+    va_copy(ap, args);
+    fmt_arg_src_t src = { 0, &ap, (int64_t **)0 };
+    format_core_ex(_dbg_emit, (void *)0, fmt, &src, (fmt_f64_fn)0);
+    va_end(ap);
+}
+
+void dbg_printf(const char *fmt, ...)
+{
+    va_list args;
+    va_start(args, fmt);
+    dbg_vprintf(fmt, args);
+    va_end(args);
 }

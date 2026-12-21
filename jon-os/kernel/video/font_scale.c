@@ -6,6 +6,7 @@
 /
 *//*************************************************************************************/
 
+#define FONT_DEFINE_DATA
 #include "video/font_scale.h"
 
 static uint32_t _scale_num = JONOS_FONT_SCALE_NUM;

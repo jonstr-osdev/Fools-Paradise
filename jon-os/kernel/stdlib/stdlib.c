@@ -27,22 +27,6 @@
 _Static_assert(sizeof(heap_runs_t) == PAGE_SIZE, "heap tracking batch must fit one PMM page");
 #define HEAP_HASH_LIMIT 32                       /* max cached blocks per size slot */
 
-static inline uint64_t _heap_lock(heap_t *h)
-{
-    uint64_t flags = cpu_save_cli();
-    while (__atomic_test_and_set(&h->lock, __ATOMIC_ACQUIRE))
-    {
-        __asm__ volatile("pause");
-    }
-    return flags;
-}
-
-static inline void _heap_unlock(heap_t *h, uint64_t flags)
-{
-    __atomic_clear(&h->lock, __ATOMIC_RELEASE);
-    cpu_restore_flags(flags);
-}
-
 /* ---- kernel boot heap (used before task system is up) ---- */
 static heap_t _kernel_heap;
 
@@ -137,11 +121,12 @@ void heap_init(heap_t *h)
 
 void *heap_alloc(heap_t *h, size_t nbytes)
 {
-    uint64_t _flags = _heap_lock(h);
+    uint64_t _flags;
+    SPINLOCK_LOCK(&h->lock, _flags);
 
     if (nbytes == 0 || nbytes > ((size_t)-1) - PAGE_SIZE - (HDR_SIZE * 2))
     {
-        _heap_unlock(h, _flags);
+        SPINLOCK_UNLOCK(&h->lock, _flags);
         return (0);
     }
 
@@ -158,7 +143,7 @@ void *heap_alloc(heap_t *h, size_t nbytes)
     {
         heap_header_t *bp = h->heap_hash[nunits];
         h->heap_hash[nunits] = bp->next;
-        _heap_unlock(h, _flags);
+        SPINLOCK_UNLOCK(&h->lock, _flags);
         return (void *)(bp + 1);
     }
 
@@ -182,7 +167,7 @@ void *heap_alloc(heap_t *h, size_t nbytes)
             }
 
             h->freep = prevp;
-            _heap_unlock(h, _flags);
+            SPINLOCK_UNLOCK(&h->lock, _flags);
             return (void *)(p + 1);
         }
 
@@ -200,7 +185,7 @@ void *heap_alloc(heap_t *h, size_t nbytes)
             p = heap_morecore(h, nunits);
             if (!p)
             {
-                _heap_unlock(h, _flags);
+                SPINLOCK_UNLOCK(&h->lock, _flags);
                 return (0);
             }
         }
@@ -309,9 +294,10 @@ static void _heap_free_unlocked(heap_t *h, void *ptr)
 
 void heap_free(heap_t *h, void *ptr)
 {
-    uint64_t _flags = _heap_lock(h);
+    uint64_t _flags;
+    SPINLOCK_LOCK(&h->lock, _flags);
     _heap_free_unlocked(h, ptr);
-    _heap_unlock(h, _flags);
+    SPINLOCK_UNLOCK(&h->lock, _flags);
 }
 
 
@@ -376,7 +362,8 @@ void *heap_realloc(heap_t *h, void *ptr, size_t size)
 
 void heap_destroy(heap_t *h)
 {
-    uint64_t _flags = _heap_lock(h);
+    uint64_t _flags;
+    SPINLOCK_LOCK(&h->lock, _flags);
     for (heap_runs_t *batch = &h->owned; batch; )
     {
         heap_runs_t *next = batch->next;
@@ -388,7 +375,7 @@ void heap_destroy(heap_t *h)
 
     heap_init(h);
     h->freep = (0);
-    _heap_unlock(h, _flags);
+    SPINLOCK_UNLOCK(&h->lock, _flags);
 }
 
 
@@ -399,10 +386,11 @@ void heap_get_stats(heap_t *h, uint64_t *out_free_bytes, uint64_t *out_free_bloc
     *out_free_bytes  = 0;
     *out_free_blocks = 0;
 
-    uint64_t _flags = _heap_lock(h);
+    uint64_t _flags;
+    SPINLOCK_LOCK(&h->lock, _flags);
     if (!h->freep)
     {
-        _heap_unlock(h, _flags);
+        SPINLOCK_UNLOCK(&h->lock, _flags);
         return;
     }
 
@@ -426,7 +414,7 @@ void heap_get_stats(heap_t *h, uint64_t *out_free_bytes, uint64_t *out_free_bloc
             (*out_free_blocks)++;
         }
     }
-    _heap_unlock(h, _flags);
+    SPINLOCK_UNLOCK(&h->lock, _flags);
 }
 
 
@@ -446,6 +434,14 @@ static bool _ptr_in_regions(heap_t *h, const void *ptr)
     return false;
 }
 
+static void _heap_val_prefix(const char *tag, const char *msg)
+{
+    dbg_serial("HEAP_VALIDATE[");
+    dbg_serial(tag);
+    dbg_serial("]: ");
+    dbg_serial(msg);
+}
+
 int heap_validate(heap_t *h, const char *tag)
 {
     if (!h || !h->freep)
@@ -463,9 +459,7 @@ int heap_validate(heap_t *h, const char *tag)
     {
         if (++count > max_iter)
         {
-            dbg_serial("HEAP_VALIDATE[");
-            dbg_serial(tag);
-            dbg_serial("]: RUNAWAY -- cycle or corruption after 100000 nodes\r\n");
+            _heap_val_prefix(tag, "RUNAWAY -- cycle or corruption after 100000 nodes\r\n");
             return errors + 1;
         }
 
@@ -479,9 +473,7 @@ int heap_validate(heap_t *h, const char *tag)
         /* Check that p itself is within a known region */
         if (!_ptr_in_regions(h, p))
         {
-            dbg_serial("HEAP_VALIDATE[");
-            dbg_serial(tag);
-            dbg_serial("]: BAD FREE NODE addr=");
+            _heap_val_prefix(tag, "BAD FREE NODE addr=");
             dbg_hex64((uint64_t)(uintptr_t)p);
             dbg_serial(" not in any heap region\r\n");
             errors++;
@@ -491,9 +483,7 @@ int heap_validate(heap_t *h, const char *tag)
         /* Check that size is non-zero and doesn't exceed region */
         if (p->size == 0)
         {
-            dbg_serial("HEAP_VALIDATE[");
-            dbg_serial(tag);
-            dbg_serial("]: ZERO SIZE node at ");
+            _heap_val_prefix(tag, "ZERO SIZE node at ");
             dbg_hex64((uint64_t)(uintptr_t)p);
             dbg_serial("\r\n");
             errors++;
@@ -502,9 +492,7 @@ int heap_validate(heap_t *h, const char *tag)
         uintptr_t block_end = (uintptr_t)p + p->size * HDR_SIZE;
         if (!_ptr_in_regions(h, (void *)(block_end - 1)))
         {
-            dbg_serial("HEAP_VALIDATE[");
-            dbg_serial(tag);
-            dbg_serial("]: OVERSIZE node at ");
+            _heap_val_prefix(tag, "OVERSIZE node at ");
             dbg_hex64((uint64_t)(uintptr_t)p);
             dbg_serial(" size=");
             dbg_hex64(p->size);
@@ -517,9 +505,7 @@ int heap_validate(heap_t *h, const char *tag)
         /* Check that next pointer is valid */
         if (p->next != &h->base && !_ptr_in_regions(h, p->next))
         {
-            dbg_serial("HEAP_VALIDATE[");
-            dbg_serial(tag);
-            dbg_serial("]: BAD NEXT at node ");
+            _heap_val_prefix(tag, "BAD NEXT at node ");
             dbg_hex64((uint64_t)(uintptr_t)p);
             dbg_serial(" next=");
             dbg_hex64((uint64_t)(uintptr_t)p->next);
@@ -540,9 +526,7 @@ int heap_validate(heap_t *h, const char *tag)
         {
             if (++chain > max_iter)
             {
-                dbg_serial("HEAP_VALIDATE[");
-                dbg_serial(tag);
-                dbg_serial("]: HASH RUNAWAY slot=");
+                _heap_val_prefix(tag, "HASH RUNAWAY slot=");
                 dbg_hex64((uint64_t)i);
                 dbg_serial("\r\n");
                 errors++;
@@ -550,9 +534,7 @@ int heap_validate(heap_t *h, const char *tag)
             }
             if (!_ptr_in_regions(h, hp))
             {
-                dbg_serial("HEAP_VALIDATE[");
-                dbg_serial(tag);
-                dbg_serial("]: BAD HASH entry slot=");
+                _heap_val_prefix(tag, "BAD HASH entry slot=");
                 dbg_hex64((uint64_t)i);
                 dbg_serial(" addr=");
                 dbg_hex64((uint64_t)(uintptr_t)hp);
@@ -566,17 +548,13 @@ int heap_validate(heap_t *h, const char *tag)
 
     if (errors > 0)
     {
-        dbg_serial("HEAP_VALIDATE[");
-        dbg_serial(tag);
-        dbg_serial("]: ");
+        _heap_val_prefix(tag, "");
         dbg_hex64((uint64_t)errors);
         dbg_serial(" error(s)\r\n");
     }
     else
     {
-        dbg_serial("HEAP_VALIDATE[");
-        dbg_serial(tag);
-        dbg_serial("]: OK (");
+        _heap_val_prefix(tag, "OK (");
         dbg_hex64((uint64_t)count);
         dbg_serial(" nodes)\r\n");
     }

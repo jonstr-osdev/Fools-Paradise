@@ -36,6 +36,7 @@
 #define FONT_GLYPH_BYTES    16
 #define FONT_DATA_SIZE      1520
 
+#ifdef FONT_DEFINE_DATA
 static const uint8_t font_data[FONT_DATA_SIZE] = {    /* U+0020 ' ' */
     0x00,
     0x00,
@@ -1653,6 +1654,7 @@ static const uint8_t font_data[FONT_DATA_SIZE] = {    /* U+0020 ' ' */
     0x00
 
 };
+#endif /* FONT_DEFINE_DATA */
 
 #else
 #error Unsupported system font selection

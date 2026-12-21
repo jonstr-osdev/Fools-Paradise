@@ -159,6 +159,14 @@ typedef struct task {
 _Static_assert(__builtin_offsetof(task_t, rsp) == 0, "task_t.rsp must be at offset 0 for context_switch");
 _Static_assert(__builtin_offsetof(task_t, fpu_state) == 8, "task_t.fpu_state must be at offset 8 for context_switch");
 
+typedef struct
+{
+    volatile uint8_t busy;
+} yield_lock_t;
+
+void     yield_lock_acquire(yield_lock_t *l);
+void     yield_lock_release(yield_lock_t *l);
+
 void     task_init(void);
 int      task_create_with_path(const char *name, void (*entry)(void), const char *path);
 int      task_create(const char *name, void (*entry)(void));

@@ -131,6 +131,40 @@ static inline void cpu_xsetbv(uint32_t xcr, uint64_t val)
     __asm__ volatile(".byte 0x0F, 0x01, 0xD1" :: "c"(xcr), "a"(lo), "d"(hi) : "memory");
 }
 
+/* ---- spinlock helpers ---- */
+
+typedef struct
+{
+    volatile uint8_t locked;
+} spinlock_t;
+
+static inline void spinlock_acquire_raw(volatile uint8_t *lock)
+{
+    while (__atomic_test_and_set(lock, __ATOMIC_ACQUIRE))
+    {
+        __asm__ volatile("pause");
+    }
+}
+
+static inline void spinlock_release_raw(volatile uint8_t *lock)
+{
+    __atomic_clear(lock, __ATOMIC_RELEASE);
+}
+
+#define SPINLOCK_LOCK(lock_ptr, flags_var)          \
+    do                                              \
+    {                                               \
+        (flags_var) = cpu_save_cli();               \
+        spinlock_acquire_raw(lock_ptr);             \
+    } while (0)
+
+#define SPINLOCK_UNLOCK(lock_ptr, flags_val)        \
+    do                                              \
+    {                                               \
+        spinlock_release_raw(lock_ptr);             \
+        cpu_restore_flags(flags_val);               \
+    } while (0)
+
 /* ---- alignment helpers ---- */
 
 #define PAGE_ALIGN_UP(addr) (((addr) + 0xFFFULL) & ~0xFFFULL)

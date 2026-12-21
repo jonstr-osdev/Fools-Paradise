@@ -219,6 +219,77 @@ static void _dispatch_key_press_event(const event_t *uev)
     }
 }
 
+/* ---- unified modifier update + scancode handling (PS/2 & USB HID) ---- */
+
+static bool _update_mod(uint8_t sc, uint8_t ext, bool pressed)
+{
+    uint8_t v = pressed ? 1 : 0;
+
+    if (ext)
+    {
+        if (sc == SC_LCTRL)
+        {
+            rctrl_held = v;
+            return true;
+        }
+        if (sc == SC_LALT)
+        {
+            ralt_held = v;
+            return true;
+        }
+        return false;
+    }
+
+    switch (sc)
+    {
+    case SC_LCTRL:
+        lctrl_held = v;
+        return true;
+    case SC_LALT:
+        lalt_held = v;
+        return true;
+    case SC_LSHIFT:
+        lshift_held = v;
+        return true;
+    case SC_RSHIFT:
+        rshift_held = v;
+        return true;
+    case SC_CAPSLOCK:
+        if (pressed && !capslock_held)
+        {
+            caps_active = !caps_active;
+        }
+        capslock_held = v;
+        return true;
+    default:
+        return false;
+    }
+}
+
+void keyboard_handle_scancode(uint8_t scancode, uint8_t ext, bool pressed)
+{
+    if (!pressed)
+    {
+        _update_mod(scancode, ext, false);
+        keyboard_inject_release(scancode);
+        return;
+    }
+
+    /* modifier keys: update internal state and still deliver EV_KEY_PRESS
+     * (ascii=0) to focused tasks so DOS games (DOOM Fire/Strafe/Run, Keen
+     * Jump/Pogo) and MOSL input::down() see modifier presses as well as releases. */
+    if (_update_mod(scancode, ext, true))
+    {
+        keyboard_inject_modifier_press(scancode);
+        return;
+    }
+
+    key_event_t e;
+    e.scancode = scancode;
+    e.ascii    = (ext && scancode == 0x35) ? '/' : translate(scancode);
+    keyboard_inject_event(&e);
+}
+
 /* ---- process a single Set-1 scancode byte ---- */
 
 void keyboard_rx_byte(uint8_t scancode)
@@ -243,143 +314,15 @@ void keyboard_rx_byte(uint8_t scancode)
     uint8_t ext = e0_prefix;
     e0_prefix = 0;
 
+    uint8_t base = scancode & SCANCODE_MAKE_MASK;
+
     /* Ignore AT fake-shift wrapper bytes around extended nav keys. */
-    if (ext)
+    if (ext && (base == SC_LSHIFT || base == SC_RSHIFT))
     {
-        uint8_t base = scancode & SCANCODE_MAKE_MASK;
-        if (base == SC_LSHIFT || base == SC_RSHIFT)
-        {
-            return;
-        }
-    }
-
-    /* --- key release (bit 7 set) --- */
-    if (scancode & SCANCODE_RELEASE_BIT)
-    {
-        uint8_t released = scancode & SCANCODE_MAKE_MASK;
-        if (ext)
-        {
-            if (released == SC_LCTRL)
-            {
-                rctrl_held = 0;
-            }
-            else if (released == SC_LALT)
-            {
-                ralt_held = 0;
-            }
-        }
-        else if (released == SC_LSHIFT)
-        {
-            lshift_held = 0;
-        }
-        else if (released == SC_RSHIFT)
-        {
-            rshift_held = 0;
-        }
-        else if (released == SC_LCTRL)
-        {
-            lctrl_held = 0;
-        }
-        else if (released == SC_LALT)
-        {
-            lalt_held = 0;
-        }
-        else if (released == SC_CAPSLOCK)
-        {
-            capslock_held = 0;
-        }
-
-        /* post release event to focused task */
-        event_t ev;
-        ev.type          = EV_KEY_RELEASE;
-        ev.key.scancode  = released;
-        ev.key.ascii     = 0;
-        ev.key.modifiers = _mod_mask();
-        event_post_focused(&ev);
         return;
     }
 
-    /* --- key press --- */
-
-    /* modifier keys: update internal state and still deliver EV_KEY_PRESS
-     * (ascii=0) to focused tasks so DOS games (DOOM Fire/Strafe/Run, Keen
-     * Jump/Pogo) and MOSL input::down() see modifier presses as well as releases. */
-    if (ext)
-    {
-        if (scancode == SC_LCTRL)
-        {
-            rctrl_held = 1;
-            keyboard_inject_modifier_press(scancode);
-            return;
-        }
-        if (scancode == SC_LALT)
-        {
-            ralt_held = 1;
-            keyboard_inject_modifier_press(scancode);
-            return;
-        }
-    }
-    else
-    {
-        if (scancode == SC_LCTRL)
-        {
-            lctrl_held = 1;
-            keyboard_inject_modifier_press(scancode);
-            return;
-        }
-        if (scancode == SC_LALT)
-        {
-            lalt_held = 1;
-            keyboard_inject_modifier_press(scancode);
-            return;
-        }
-        if (scancode == SC_LSHIFT)
-        {
-            lshift_held = 1;
-            keyboard_inject_modifier_press(scancode);
-            return;
-        }
-        if (scancode == SC_RSHIFT)
-        {
-            rshift_held = 1;
-            keyboard_inject_modifier_press(scancode);
-            return;
-        }
-        if (scancode == SC_CAPSLOCK)
-        {
-            if (!capslock_held)
-            {
-                caps_active = !caps_active;
-                capslock_held = 1;
-            }
-            keyboard_inject_modifier_press(scancode);
-            return;
-        }
-    }
-
-    char ascii = (ext && scancode == 0x35) ? '/' : translate(scancode);
-
-    /* Ctrl+Shift+C → JIT break (still post the event so the app can see it) */
-    _check_jit_break(scancode);
-    /* push to both buffers */
-    if (ascii)
-    {
-        kb_ascii_push(&kb_ascii_ring, ascii);
-    }
-
-    key_event_t e;
-    e.scancode = scancode;
-    e.ascii    = ascii;
-    kb_event_push(&kb_event_ring, e);
-
-    /* post press event to focused task -- capture modifier state NOW */
-    event_t uev;
-    uev.type          = EV_KEY_PRESS;
-    uev.key.scancode  = scancode;
-    uev.key.ascii     = ascii;
-    uev.key.modifiers = _mod_mask();
-
-    _dispatch_key_press_event(&uev);
+    keyboard_handle_scancode(base, ext, (scancode & SCANCODE_RELEASE_BIT) == 0);
 }
 
 /* ---- IRQ 1 handler ---- */

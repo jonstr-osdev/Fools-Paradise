@@ -8,6 +8,7 @@
 *//*************************************************************************************/
 
 #include "ata.h"
+#include <stdbool.h>
 #include "../fs/fpfs.h"
 #include "../arch/io.h"
 #include "../arch/pit.h"
@@ -38,6 +39,14 @@ static int active_device = 0;
 static int boot_device = STORAGE_DEVICE_NONE;
 static const storage_ops_t *active_ops = &ata_pio_ops;
 static int storage_read_only = 1;
+static uint32_t wr_first = 0;
+static uint32_t wr_count = 0;
+
+static void storage_disarm_writes(void)
+{
+    storage_set_write_window(0, 0);
+    storage_set_read_only(1);
+}
 
 const storage_ops_t *storage_get_ops(void)
 {
@@ -63,8 +72,7 @@ void storage_set_ops(const storage_ops_t *ops)
             active_device = storage_register_device(ops, "Storage", STORAGE_KIND_OTHER, 0);
         }
     }
-    storage_set_write_window(0, 0);
-    storage_set_read_only(1);
+    storage_disarm_writes();
 }
 
 uint64_t storage_get_sector_count(void)
@@ -195,8 +203,7 @@ int storage_select_device(int index)
     }
     active_device = index;
     active_ops = storage_devices[index].ops;
-    storage_set_write_window(0, 0);
-    storage_set_read_only(1);
+    storage_disarm_writes();
     return 0;
 }
 
@@ -219,36 +226,7 @@ int storage_is_read_only(void)
     return storage_read_only;
 }
 
-int storage_read_sectors(uint32_t lba, uint8_t count, void *buf)
-{
-    uint16_t remaining = count ? count : 256;
-    uint64_t end = (uint64_t)lba + remaining;
-
-    if (!buf || !active_ops || !active_ops->read_sectors || end > 0x100000000ULL)
-    {
-        return -1;
-    }
-
-    uint8_t *dst = (uint8_t *)buf;
-    while (remaining > 0)
-    {
-        uint8_t chunk = (remaining > 255) ? 255 : (uint8_t)remaining;
-        int rc = active_ops->read_sectors(lba, chunk, dst);
-        if (rc)
-        {
-            return rc;
-        }
-        lba += chunk;
-        dst += (uint32_t)chunk * 512;
-        remaining -= chunk;
-    }
-    return 0;
-}
-
 /* ---- write fence (see ata.h) ---- */
-
-static uint32_t wr_first = 0;
-static uint32_t wr_count = 0;
 
 void storage_set_write_window(uint32_t first_lba, uint32_t sector_count)
 {
@@ -256,39 +234,57 @@ void storage_set_write_window(uint32_t first_lba, uint32_t sector_count)
     wr_count = sector_count;
 }
 
-int storage_write_sectors(uint32_t lba, uint8_t count, const void *buf)
+static int storage_rw_sectors(uint32_t lba, uint8_t count, void *buf, bool write)
 {
     uint16_t remaining = count ? count : 256;
-    uint64_t start = lba;
-    uint64_t lo    = wr_first;
-    uint64_t hi    = (uint64_t)wr_first + wr_count;
-    uint64_t end   = start + remaining;
+    uint64_t end = (uint64_t)lba + remaining;
 
-    if ((storage_read_only && !fpfs_save_active()) || wr_count == 0 || start < lo || end > hi || end > 0x100000000ULL ||
-        !buf || !active_ops || !active_ops->write_sectors)
+    if (write)
     {
-        dbg_printf("STORAGE: write blocked lba=%u count=%u window=%u+%u\r\n",
-                   lba, (uint32_t)remaining, wr_first, wr_count);
-        cprintf(COL_RED, "STORAGE: write blocked lba=%u count=%u (%s)\n",
-                lba, (uint32_t)remaining,
-                storage_read_only ? "read-only" : "outside write window");
+        uint64_t lo = wr_first;
+        uint64_t hi = (uint64_t)wr_first + wr_count;
+        if ((storage_read_only && !fpfs_save_active()) || wr_count == 0 ||
+            (uint64_t)lba < lo || end > hi || end > 0x100000000ULL ||
+            !buf || !active_ops || !active_ops->write_sectors)
+        {
+            dbg_printf("STORAGE: write blocked lba=%u count=%u window=%u+%u\r\n",
+                       lba, (uint32_t)remaining, wr_first, wr_count);
+            cprintf(COL_RED, "STORAGE: write blocked lba=%u count=%u (%s)\n",
+                    lba, (uint32_t)remaining,
+                    storage_read_only ? "read-only" : "outside write window");
+            return -1;
+        }
+    }
+    else if (!buf || !active_ops || !active_ops->read_sectors || end > 0x100000000ULL)
+    {
         return -1;
     }
 
-    const uint8_t *src = (const uint8_t *)buf;
+    uint8_t *ptr = (uint8_t *)buf;
     while (remaining > 0)
     {
         uint8_t chunk = (remaining > 255) ? 255 : (uint8_t)remaining;
-        int rc = active_ops->write_sectors(lba, chunk, src);
+        int rc = write ? active_ops->write_sectors(lba, chunk, ptr)
+                       : active_ops->read_sectors(lba, chunk, ptr);
         if (rc)
         {
             return rc;
         }
         lba += chunk;
-        src += (uint32_t)chunk * 512;
+        ptr += (uint32_t)chunk * 512;
         remaining -= chunk;
     }
     return 0;
+}
+
+int storage_read_sectors(uint32_t lba, uint8_t count, void *buf)
+{
+    return storage_rw_sectors(lba, count, buf, false);
+}
+
+int storage_write_sectors(uint32_t lba, uint8_t count, const void *buf)
+{
+    return storage_rw_sectors(lba, count, (void *)buf, true);
 }
 
 /* ATA primary bus ports */
@@ -317,17 +313,17 @@ int storage_write_sectors(uint32_t lba, uint8_t count, const void *buf)
 /* timeout (wall-clock milliseconds) */
 #define ATA_TIMEOUT_MS  500
 
-static int ata_wait_bsy(void)
+static int ata_wait_status(uint8_t mask, uint8_t value, uint8_t fail_mask)
 {
     unsigned long start = pit_get_uptime_ms();
     while (!pit_deadline_reached(start, ATA_TIMEOUT_MS))
     {
         uint8_t s = inb(ATA_STATUS);
-        if (s == 0xFF)
+        if (s == 0xFF || (s & fail_mask))
         {
-            return -1;  /* floating bus -- no IDE controller present */
+            return -1;  /* floating bus or drive error */
         }
-        if (!(s & ATA_SR_BSY))
+        if ((s & mask) == value)
         {
             return 0;
         }
@@ -335,23 +331,14 @@ static int ata_wait_bsy(void)
     return -1;
 }
 
-static int ata_wait_drq(void)
+static inline int ata_wait_bsy(void)
 {
-    unsigned long start = pit_get_uptime_ms();
-    while (!pit_deadline_reached(start, ATA_TIMEOUT_MS))
-    {
-        uint8_t s = inb(ATA_STATUS);
-        if (s == 0xFF || (s & ATA_SR_ERR))
-        {
-            return -1;
-        }
+    return ata_wait_status(ATA_SR_BSY, 0, 0);
+}
 
-        if (s & ATA_SR_DRQ)
-        {
-            return 0;
-        }
-    }
-    return -1;
+static inline int ata_wait_drq(void)
+{
+    return ata_wait_status(ATA_SR_DRQ, ATA_SR_DRQ, ATA_SR_ERR);
 }
 
 uint64_t ata_identify_sector_count(const uint16_t identify_words[256])
@@ -430,8 +417,7 @@ static void ata_select(uint32_t lba, uint8_t count)
     outb(ATA_LBA_HI,  (uint8_t)(lba >> 16));
 }
 
-/* read 'count' sectors starting at LBA into buf. returns 0=ok, -1=err */
-int ata_read_sectors(uint32_t lba, uint8_t count, void *buf)
+static int ata_rw_sectors(uint32_t lba, uint8_t count, void *buf, bool write)
 {
     if (count == 0 || lba >= 0x10000000U ||
         (uint64_t)lba + count > 0x10000000ULL)
@@ -439,75 +425,54 @@ int ata_read_sectors(uint32_t lba, uint8_t count, void *buf)
         return -1;
     }
 
-    if (ata_wait_bsy()) 
+    if (ata_wait_bsy())
     {
         return -1;
     }
 
     ata_select(lba, count);
-    outb(ATA_CMD, ATA_CMD_READ);
+    outb(ATA_CMD, write ? ATA_CMD_WRITE : ATA_CMD_READ);
 
     uint16_t *p = (uint16_t *)buf;
-    for (int s = 0; s < count; s++) 
+    for (int s = 0; s < count; s++)
     {
-        if (ata_wait_bsy()) 
-        {
-            return -1;
-        }
-
-        if (ata_wait_drq()) 
+        if (ata_wait_bsy() || ata_wait_drq())
         {
             return -1;
         }
 
         uint64_t cnt = 256;
-        __asm__ volatile("rep insw" : "+D"(p), "+c"(cnt) : "d"((uint16_t)ATA_DATA) : "memory");
+        if (write)
+        {
+            __asm__ volatile("rep outsw" : "+S"(p), "+c"(cnt) : "d"((uint16_t)ATA_DATA) : "memory");
+        }
+        else
+        {
+            __asm__ volatile("rep insw" : "+D"(p), "+c"(cnt) : "d"((uint16_t)ATA_DATA) : "memory");
+        }
+    }
+
+    if (write)
+    {
+        /* flush write cache */
+        outb(ATA_CMD, ATA_CMD_FLUSH);
+        if (ata_wait_bsy())
+        {
+            return -1;
+        }
     }
 
     return 0;
 }
 
+/* read 'count' sectors starting at LBA into buf. returns 0=ok, -1=err */
+int ata_read_sectors(uint32_t lba, uint8_t count, void *buf)
+{
+    return ata_rw_sectors(lba, count, buf, false);
+}
+
 /* write 'count' sectors starting at LBA from buf. returns 0=ok, -1=err */
 int ata_write_sectors(uint32_t lba, uint8_t count, const void *buf)
 {
-    if (count == 0 || lba >= 0x10000000U ||
-        (uint64_t)lba + count > 0x10000000ULL)
-    {
-        return -1;
-    }
-
-    if (ata_wait_bsy()) 
-    {
-        return -1;
-    }
-
-    ata_select(lba, count);
-    outb(ATA_CMD, ATA_CMD_WRITE);
-
-    const uint16_t *p = (const uint16_t *) buf;
-    for (int s = 0; s < count; s++) 
-    {
-        if (ata_wait_bsy()) 
-        {
-            return -1;
-        }
-
-        if (ata_wait_drq()) 
-        {
-            return -1;
-        }
-
-        uint64_t cnt = 256;
-        __asm__ volatile("rep outsw" : "+S"(p), "+c"(cnt) : "d"((uint16_t)ATA_DATA) : "memory");
-    }
-
-    /* flush write cache */
-    outb(ATA_CMD, ATA_CMD_FLUSH);
-    
-    if (ata_wait_bsy()) 
-    {
-        return -1;
-    }
-
-    return 0;
+    return ata_rw_sectors(lba, count, (void *)buf, true);
 }

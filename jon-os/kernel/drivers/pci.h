@@ -3,6 +3,7 @@
 
 #include "../lang/lang.h"
 #include <stdbool.h>
+#include <stdint.h>
 
 /* PCI configuration space I/O ports */
 #define PCI_CONFIG_ADDRESS      0xCF8
@@ -66,9 +67,10 @@ pci_device_t *pci_find_device(u8 class_code, u8 subclass, u8 prog_if);
 pci_device_t *pci_find_vid_did(u16 vendor_id, u16 device_id);
 u32           pci_get_device_count(void);
 pci_device_t *pci_get_device(u32 index);
-u64           pci_read_bar(pci_device_t *dev, int bar_index);
-u64           pci_bar_size(pci_device_t *dev, int bar_index);
-void          pci_enable_bus_master(pci_device_t *dev);
+u64           pci_read_bar(const pci_device_t *dev, int bar_index);
+u64           pci_bar_size(const pci_device_t *dev, int bar_index);
+void          pci_enable_bus_master(const pci_device_t *dev);
+void         *pci_map_mmio_device(const pci_device_t *dev, uint8_t bar, uint64_t *out_size);
 
 /* port I/O wrappers for MOSL drivers */
 u8            io_in8(u16 port);

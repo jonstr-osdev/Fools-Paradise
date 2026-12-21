@@ -8,6 +8,7 @@
 #include "pci.h"
 #include "../arch/asm.h"
 #include "../arch/io.h"
+#include "../mm/pmm.h"
 #include "../dbg.h"
 
 /* ---- state ---- */
@@ -205,7 +206,7 @@ pci_device_t *pci_get_device(u32 index)
     return &pci_devices[index];
 }
 
-u64 pci_read_bar(pci_device_t *dev, int bar_index)
+u64 pci_read_bar(const pci_device_t *dev, int bar_index)
 {
     if (!dev || bar_index < 0 || bar_index > 5)
     {
@@ -234,7 +235,7 @@ u64 pci_read_bar(pci_device_t *dev, int bar_index)
     return addr;
 }
 
-u64 pci_bar_size(pci_device_t *dev, int bar_index)
+u64 pci_bar_size(const pci_device_t *dev, int bar_index)
 {
     if (!dev || bar_index < 0 || bar_index > 5)
     {
@@ -301,7 +302,7 @@ u64 pci_bar_size(pci_device_t *dev, int bar_index)
     return size;
 }
 
-void pci_enable_bus_master(pci_device_t *dev)
+void pci_enable_bus_master(const pci_device_t *dev)
 {
     if (!dev)
     {
@@ -310,6 +311,37 @@ void pci_enable_bus_master(pci_device_t *dev)
     u16 cmd = pci_read16(dev->bus, dev->dev, dev->func, PCI_COMMAND);
     cmd |= PCI_CMD_BUS_MASTER | PCI_CMD_MEM_SPACE;
     pci_write16(dev->bus, dev->dev, dev->func, PCI_COMMAND, cmd);
+}
+
+void *pci_map_mmio_device(const pci_device_t *dev, uint8_t bar, uint64_t *out_size)
+{
+    if (out_size)
+    {
+        *out_size = 0;
+    }
+    if (!dev || bar > 5 || (dev->bar[bar] & 1u))
+    {
+        return (0);
+    }
+
+    uint64_t bar_addr = pci_read_bar(dev, (int)bar);
+    if (bar_addr == 0 || bar_addr >= PMM_MAX_PHYS_BYTES)
+    {
+        return (0);
+    }
+
+    if (out_size)
+    {
+        uint64_t size = pci_bar_size(dev, (int)bar);
+        if (size > 0 && size > PMM_MAX_PHYS_BYTES - bar_addr)
+        {
+            return (0);
+        }
+        *out_size = size;
+    }
+
+    pci_enable_bus_master(dev);
+    return (void *)(uintptr_t)bar_addr;
 }
 
 /* ---- port I/O wrappers for MOSL drivers ---- */

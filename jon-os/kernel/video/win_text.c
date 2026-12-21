@@ -15,7 +15,7 @@
 #include "task/task.h"
 #include "lang/lang.h"
 #include "stdlib/string.h"
-#include "stdlib/printf_core.h"
+#include "stdlib/stdio.h"
 
 #include <stdarg.h>
 
@@ -164,7 +164,7 @@ void win_printf(window_t *win, const char *fmt, ...)
     wprintf_ctx_t wc = { win, win->canvas };
     va_list args;
     va_start(args, fmt);
-    format_core(_wprintf_emit, &wc, fmt, args);
+    stdio_format_va(_wprintf_emit, &wc, fmt, args);
     va_end(args);
     canvas_present(win->canvas);
 }

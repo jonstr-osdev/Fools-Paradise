@@ -1,0 +1,2040 @@
+// ================================================================
+// dos/dos.mosl -- Unified pure-MOSL native-CPU MS-DOS runtime,
+// VM-exit router, compositor/input/audio loop, and public
+// namespace dos API (dos::run("/dos/doom.exe"))
+// ================================================================
+
+#ifndef MOSL_DOS_RUNTIME
+#define MOSL_DOS_RUNTIME
+
+#include "/lib/log.mosl"
+#include "/projects/dos/types.mosl"
+#include "/projects/dos/hv/cpu_asm.mosl"
+#include "/projects/dos/hv/guest_mem.mosl"
+#include "/projects/dos/hv/vmx.mosl"
+#include "/projects/dos/hv/svm.mosl"
+#include "/projects/dos/hv/hv.mosl"
+#include "/projects/dos/video/cp437_font.mosl"
+#include "/projects/dos/video/vga.mosl"
+#include "/projects/dos/video/bios_video.mosl"
+#include "/projects/dos/input/kbd_mouse.mosl"
+#include "/projects/dos/timer/pic_pit.mosl"
+#include "/projects/dos/audio/sb16_opl.mosl"
+#include "/projects/dos/os/fs_fpfs.mosl"
+#include "/projects/dos/os/mem_psp.mosl"
+#include "/projects/dos/os/loader.mosl"
+#include "/projects/dos/os/int21.mosl"
+
+#define DOS_WIN_BASE_W          320
+#define DOS_WIN_BASE_H          200
+#define DOS_WIN_DEFAULT_SCALE   2
+#define DOS_WIN_W               640
+#define DOS_WIN_H               400
+#define DOS_SC_KP_MINUS         0x4A
+#define DOS_SC_KP_PLUS          0x4E
+#define DOS_FRAME_INTERVAL_US   33333
+#define DOS_FRAME_MIN_FLIP_US   12000
+#define DOS_FRAME_FALLBACK_US   100000
+#define DOS_YIELD_INTERVAL_US   2000
+#define DOS_PERF_INTERVAL_US    2000000
+#define DOS_MSG_WIN_DESTROYED   101
+
+namespace dos
+{
+    // ---- Global launcher state (mirrors gameboy::play() task lifecycle) ----
+    dos_vm_t *g_active_vm    = nullptr;
+    u32       g_dos_owner_tid = 0;
+    bool      g_dos_launching = false;
+    bool      g_dos_is_bg     = false;
+    u8        g_launch_root[DOS_MAX_PATH];
+    u8        g_launch_exe[DOS_MAX_PATH];
+    u8        g_launch_args[256];
+    u8        g_cmos_idx      = 0;
+
+    // ---- Path splitting: "/dos/doom.exe" -> root="/dos", exe="doom.exe" ----
+    void dos_split_exe_path(u8 *full_path, u8 *out_root, u32 root_max, u8 *out_exe, u32 exe_max)
+    {
+        if (out_root != nullptr && root_max > 0) { out_root[0] = 0; }
+        if (out_exe != nullptr && exe_max > 0)   { out_exe[0] = 0; }
+        if (full_path == nullptr) { return; }
+
+        i64 len = (i64)c::strlen(full_path);
+        i64 last_sep = -1;
+        for (i64 i = 0; i < len; i++)
+        {
+            if (full_path[i] == '/' || full_path[i] == '\\')
+            {
+                last_sep = i;
+            }
+        }
+
+        if (last_sep < 0)
+        {
+            if (out_root != nullptr && root_max >= 2)
+            {
+                out_root[0] = '/';
+                out_root[1] = 0;
+            }
+            if (out_exe != nullptr && exe_max > 1)
+            {
+                c::strncpy(out_exe, full_path, exe_max - 1);
+                out_exe[exe_max - 1] = 0;
+            }
+            return;
+        }
+
+        if (out_root != nullptr && root_max >= 2)
+        {
+            if (last_sep == 0)
+            {
+                out_root[0] = '/';
+                out_root[1] = 0;
+            }
+            else
+            {
+                u32 rlen = (u32)last_sep;
+                if (rlen >= root_max) { rlen = root_max - 1; }
+                for (u32 j = 0; j < rlen; j++)
+                {
+                    u8 ch = full_path[j];
+                    out_root[j] = (ch == '\\') ? '/' : ch;
+                }
+                out_root[rlen] = 0;
+            }
+        }
+
+        if (out_exe != nullptr && exe_max > 1)
+        {
+            u8 *leaf = full_path + last_sep + 1;
+            c::strncpy(out_exe, leaf, exe_max - 1);
+            out_exe[exe_max - 1] = 0;
+        }
+    }
+
+    // ---- Decoupled console I/O bridge (C4 dos_os_t <-> C2 video/input) ----
+    void dos_flush_con_out(dos_vm_t *vm)
+    {
+        dos_os_t  *os  = (dos_os_t *)vm->os;
+        dos_vga_t *vga = (dos_vga_t *)vm->vga;
+        if (os == nullptr || vga == nullptr) { return; }
+
+        for (u32 i = 0; i < os->con_out_len; i++)
+        {
+            bios_tty_putchar(vm, vga, os->con_out_buf[i]);
+        }
+        os->con_out_len = 0;
+    }
+
+    void dos_pump_con_in(dos_vm_t *vm)
+    {
+        dos_os_t    *os  = (dos_os_t *)vm->os;
+        dos_input_t *inp = (dos_input_t *)vm->input;
+        if (os == nullptr || inp == nullptr) { return; }
+
+        while (inp->b_head != inp->b_tail)
+        {
+            u16 word = inp->bios_buf[inp->b_head];
+            u8 ascii = (u8)(word & 0xFF);
+            inp->b_head = (inp->b_head + 1) & DOS_KBD_BIOS_Q_MASK;
+            if (ascii != 0)
+            {
+                os_con_push_input(os, ascii);
+            }
+        }
+    }
+
+    // ---- Real-mode interrupt vector dispatcher (used by ROM hypercalls and DPMI 0300h) ----
+    void dos_dispatch_vector(dos_vm_t *vm, u32 vec)
+    {
+        dos_vga_t     *vga = (dos_vga_t *)vm->vga;
+        dos_input_t   *inp = (dos_input_t *)vm->input;
+        dos_pic_pit_t *pp  = (dos_pic_pit_t *)vm->pic_pit;
+        dos_fs_t      *fs  = (dos_fs_t *)vm->fs;
+        dos_mem_psp_t *mp  = (dos_mem_psp_t *)vm->mem_psp;
+        dos_os_t      *os  = (dos_os_t *)vm->os;
+
+        if (vec == 0x08)
+        {
+            bios_int08_default(vm, pp);
+        }
+        else if (vec == 0x09)
+        {
+            input_handle_irq1_default(vm, inp);
+            // Send master PIC EOI for default IRQ 1 handler
+            pic_pit_port_out(pp, 0x20, 0x20);
+        }
+        else if (vec == 0x10)
+        {
+            bios_int10(vm, vga);
+        }
+        else if (vec == 0x11)
+        {
+            bios_int11(vm);
+        }
+        else if (vec == 0x12)
+        {
+            bios_int12(vm);
+        }
+        else if (vec == 0x15)
+        {
+            bios_int15(vm, mp);
+        }
+        else if (vec == 0x16)
+        {
+            bios_int16(vm, inp);
+        }
+        else if (vec == 0x1A)
+        {
+            bios_int1a(vm, pp);
+        }
+        else if (vec == 0x20)
+        {
+            dos_int20(vm, mp, os);
+        }
+        else if (vec == 0x21)
+        {
+            dos_pump_con_in(vm);
+            dos_int21(vm, fs, mp, os);
+            dos_flush_con_out(vm);
+        }
+        else if (vec == 0x28)
+        {
+            // DOS idle interrupt: sleep briefly instead of pegging CPU
+            if (vm->headless == 0) { vm->want_idle_sleep_us = 6800; }
+        }
+        else if (vec == 0x2F)
+        {
+            if ((vm->regs.rax & 0xFFFF) == 0x1680)
+            {
+                // DPMI/Windows Release Current VM Time-Slice (AL=0 supported)
+                vm->regs.rax = vm->regs.rax & 0xFFFFFFFFFFFFFF00;
+                if (vm->headless == 0) { vm->want_idle_sleep_us = 6800; }
+            }
+            else
+            {
+                dos_int2f(vm, mp);
+            }
+        }
+        else if (vec == 0x31)
+        {
+            dpmi_int31(vm, mp);
+        }
+        else if (vec == 0x33)
+        {
+            mouse_int33(vm, inp);
+        }
+    }
+
+    // ---- ROM VMCALL / VMMCALL hypercall handler ----
+    void dos_handle_hypercall(dos_vm_t *vm, dos_exit_info_t *ex)
+    {
+        dos_mem_psp_t *mp = (dos_mem_psp_t *)vm->mem_psp;
+        u16 old_cs  = vm->regs.cs.selector;
+        u64 old_rip = vm->regs.rip;
+        u64 ilen    = (ex->instr_len != 0) ? (u64)ex->instr_len : 3;
+
+        if (vm->exit_count == 1)
+        {
+            c::dbg_log("DOS:HV:HYPERCALL first\r\n");
+        }
+
+        if (old_cs == DOS_ROM_SEG)
+        {
+            u64 off = old_rip & 0xFFFF;
+            if (off == DOS_XMS_STUB_OFF)
+            {
+                xms_entry(vm, mp);
+            }
+            else if (off == DOS_DPMI_STUB_OFF)
+            {
+                dpmi_entry_switch(vm, mp);
+            }
+            else if (off == DOS_DPMI_INT31_OFF)
+            {
+                dpmi_int31(vm, mp);
+            }
+            else if (off == DOS_DPMI_RAW_RM2PM_OFF)
+            {
+                dpmi_raw_switch_rm2pm(vm, mp);
+            }
+            else if (off < (256 * 8) && (off & 7) == 0)
+            {
+                u32 vec = (u32)(off >> 3);
+                dos_dispatch_vector(vm, vec);
+            }
+        }
+        else if (mp != nullptr && mp->dpmi_active != 0)
+        {
+            u64 off = 0xFFFF;
+            if ((old_cs == 0x000B || old_cs == 0x0008) &&
+                old_rip >= DOS_ROM_BASE && old_rip < (DOS_ROM_BASE + 0x1000))
+            {
+                off = old_rip - DOS_ROM_BASE;
+            }
+            else if ((old_cs == 0x001B || old_cs == 0x0018) && old_rip < 0x1000)
+            {
+                off = old_rip & 0xFFFF;
+            }
+
+            if (off != 0xFFFF)
+            {
+                if (off == DOS_DPMI_INT31_OFF)
+                {
+                    dpmi_int31(vm, mp);
+                }
+                else if (off == DOS_XMS_STUB_OFF)
+                {
+                    xms_entry(vm, mp);
+                }
+                else if (off == DOS_DPMI_RAW_PM2RM_OFF)
+                {
+                    dpmi_raw_switch_pm2rm(vm, mp);
+                }
+                else if (off < (256 * 8) && (off & 7) == 0)
+                {
+                    u32 vec = (u32)(off >> 3);
+                    dos_dispatch_vector(vm, vec);
+                }
+            }
+            else
+            {
+                dpmi_int31(vm, mp);
+            }
+        }
+
+        // Only advance RIP to IRET/RETF if handler did not transfer control (EXEC 4Bh / EXIT 4Ch / DPMI switch)
+        if (vm->regs.cs.selector == old_cs && vm->regs.rip == old_rip)
+        {
+            vm->regs.rip = old_rip + ilen;
+        }
+    }
+
+    // ---- Single-byte virtual PC I/O port router ----
+    u8 dos_port_read8(dos_vm_t *vm, u16 port)
+    {
+        dos_vga_t     *vga = (dos_vga_t *)vm->vga;
+        dos_input_t   *inp = (dos_input_t *)vm->input;
+        dos_pic_pit_t *pp  = (dos_pic_pit_t *)vm->pic_pit;
+        dos_audio_t   *aud = (dos_audio_t *)vm->audio;
+
+        // Hot path first: VGA status & graphics controller ports (0x3CF, 0x3DA, 0x3CE)
+        if (port >= 0x03B4 && port <= 0x03DF)
+        {
+            return vga_port_in(vm, vga, port);
+        }
+
+        if ((port >= 0x0000 && port <= 0x000F) ||
+            (port >= 0x0081 && port <= 0x008F) ||
+            (port >= 0x00C0 && port <= 0x00DF) ||
+            (port >= 0x0220 && port <= 0x022F) ||
+            (port >= 0x0388 && port <= 0x038B))
+        {
+            return audio_port_in(vm, aud, port);
+        }
+
+        if (port == 0x0020 || port == 0x0021 ||
+            port == 0x00A0 || port == 0x00A1 ||
+            (port >= 0x0040 && port <= 0x0043) ||
+            port == 0x0061)
+        {
+            return pic_pit_port_in(pp, port);
+        }
+
+        if (port == 0x0060 || port == 0x0064)
+        {
+            u8 kv = input_port_in(vm, inp, port);
+            if (port == 0x0060 && inp != nullptr && inp->head != inp->tail && pp != nullptr)
+            {
+                pic_raise_irq(pp, 1);
+            }
+            return kv;
+        }
+
+        if (port == 0x0071)
+        {
+            dos_rtc_time_t rt;
+            c::memset((u8 *)&rt, 0, sizeof(dos_rtc_time_t));
+            c::rtc_read((u8 *)&rt);
+            u8 reg = g_cmos_idx & 0x7F;
+            if (reg == 0x00) { return dos_bin_to_bcd(rt.second); }
+            if (reg == 0x02) { return dos_bin_to_bcd(rt.minute); }
+            if (reg == 0x04) { return dos_bin_to_bcd(rt.hour); }
+            if (reg == 0x07) { return dos_bin_to_bcd(rt.day); }
+            if (reg == 0x08) { return dos_bin_to_bcd(rt.month); }
+            if (reg == 0x09) { return dos_bin_to_bcd((u8)(rt.year % 100)); }
+            if (reg == 0x0A) { return 0x26; }
+            if (reg == 0x0B) { return 0x02; }
+            return 0;
+        }
+
+        if (port == 0x0092)
+        {
+            return (vm->mem.a20_enabled != 0) ? 0x02 : 0x00;
+        }
+
+        if (port == 0x0201)
+        {
+            return 0xFF; // no analog joystick attached
+        }
+
+        return 0xFF;
+    }
+
+    void dos_port_write8(dos_vm_t *vm, u16 port, u8 val)
+    {
+        // Hot path first: VGA register ports (0x3B4..0x3DF, dominant during Mode X/Y rendering)
+        if (port >= 0x03B4 && port <= 0x03DF)
+        {
+            vga_port_out(vm, (dos_vga_t *)vm->vga, port, val);
+            return;
+        }
+
+        if ((port >= 0x0000 && port <= 0x000F) ||
+            (port >= 0x0081 && port <= 0x008F) ||
+            (port >= 0x00C0 && port <= 0x00DF) ||
+            (port >= 0x0220 && port <= 0x022F) ||
+            (port >= 0x0388 && port <= 0x038B))
+        {
+            audio_port_out(vm, (dos_audio_t *)vm->audio, port, val);
+            return;
+        }
+
+        if (port == 0x0020 || port == 0x0021 ||
+            port == 0x00A0 || port == 0x00A1 ||
+            (port >= 0x0040 && port <= 0x0043) ||
+            port == 0x0061)
+        {
+            pic_pit_port_out((dos_pic_pit_t *)vm->pic_pit, port, val);
+            return;
+        }
+
+        if (port == 0x0060 || port == 0x0064)
+        {
+            input_port_out(vm, (dos_input_t *)vm->input, port, val);
+            return;
+        }
+
+        if (port == 0x0070)
+        {
+            g_cmos_idx = val;
+            return;
+        }
+
+        if (port == 0x0092)
+        {
+            vm->mem.a20_enabled = ((val & 0x02) != 0) ? 1 : 0;
+            return;
+        }
+    }
+
+    // ---- I/O exit handler (supports 8/16/32-bit IN/OUT and INS/OUTS + REP) ----
+    void dos_handle_io_exit(dos_vm_t *vm, dos_exit_info_t *ex)
+    {
+        u16 port = ex->io_port;
+        u8  sz   = (ex->io_size == 1 || ex->io_size == 2 || ex->io_size == 4) ? ex->io_size : 1;
+        bool is_in = (ex->reason == DOS_EXIT_IO_IN);
+
+        if (ex->io_is_string == 0)
+        {
+            // Hot path: 1-byte IN/OUT (99.9% of DOS port I/O) -- skip multi-byte loop
+            if (sz == 1)
+            {
+                if (is_in)
+                {
+                    u8 v8 = dos_port_read8(vm, port);
+                    vm->regs.rax = (vm->regs.rax & 0xFFFFFFFFFFFFFF00) | (u64)v8;
+                }
+                else
+                {
+                    dos_port_write8(vm, port, (u8)(ex->io_val & 0xFF));
+                }
+            }
+            else if (is_in)
+            {
+                u32 res = 0;
+                for (u32 b = 0; b < (u32)sz; b++)
+                {
+                    res = res | (((u32)dos_port_read8(vm, (u16)(port + b))) << (b * 8));
+                }
+                if (sz == 2) { vm->regs.rax = (vm->regs.rax & 0xFFFFFFFFFFFF0000) | (u64)(res & 0xFFFF); }
+                else         { vm->regs.rax = (u64)res; }
+            }
+            else
+            {
+                u32 v = ex->io_val;
+                for (u32 b = 0; b < (u32)sz; b++)
+                {
+                    dos_port_write8(vm, (u16)(port + b), (u8)((v >> (b * 8)) & 0xFF));
+                }
+            }
+        }
+        else
+        {
+            // String I/O (INSB/W/D, OUTSB/W/D) with optional REP prefix
+            bool pm32 = ((vm->regs.cr0 & 1) != 0) && ((vm->regs.cs.access & (1 << 14)) != 0);
+            u64 count = 1;
+            if (ex->io_is_rep != 0)
+            {
+                count = pm32 ? (vm->regs.rcx & 0xFFFFFFFF) : (vm->regs.rcx & 0xFFFF);
+            }
+            bool df = ((vm->regs.rflags & (1 << 10)) != 0);
+
+            for (u64 k = 0; k < count; k++)
+            {
+                if (is_in)
+                {
+                    u64 off = pm32 ? (vm->regs.rdi & 0xFFFFFFFF) : (vm->regs.rdi & 0xFFFF);
+                    u64 gpa = vm->regs.es.base + off;
+                    for (u32 b = 0; b < (u32)sz; b++)
+                    {
+                        gpa_write8(&vm->mem, gpa + b, dos_port_read8(vm, (u16)(port + b)));
+                    }
+                    u64 next_off = df ? (off - (u64)sz) : (off + (u64)sz);
+                    if (pm32)
+                    {
+                        vm->regs.rdi = next_off & 0xFFFFFFFF;
+                    }
+                    else
+                    {
+                        vm->regs.rdi = (vm->regs.rdi & 0xFFFFFFFFFFFF0000) | (next_off & 0xFFFF);
+                    }
+                }
+                else
+                {
+                    u64 off = pm32 ? (vm->regs.rsi & 0xFFFFFFFF) : (vm->regs.rsi & 0xFFFF);
+                    u64 gpa = vm->regs.ds.base + off;
+                    for (u32 b = 0; b < (u32)sz; b++)
+                    {
+                        dos_port_write8(vm, (u16)(port + b), gpa_read8(&vm->mem, gpa + b));
+                    }
+                    u64 next_off = df ? (off - (u64)sz) : (off + (u64)sz);
+                    if (pm32)
+                    {
+                        vm->regs.rsi = next_off & 0xFFFFFFFF;
+                    }
+                    else
+                    {
+                        vm->regs.rsi = (vm->regs.rsi & 0xFFFFFFFFFFFF0000) | (next_off & 0xFFFF);
+                    }
+                }
+            }
+
+            if (ex->io_is_rep != 0)
+            {
+                if (pm32)
+                {
+                    vm->regs.rcx = 0;
+                }
+                else
+                {
+                    vm->regs.rcx = vm->regs.rcx & 0xFFFFFFFFFFFF0000;
+                }
+            }
+        }
+
+        u64 ilen = (ex->instr_len != 0) ? (u64)ex->instr_len : 1;
+
+        // Fast-path: collapse side-effect-free AdLib/OPL2 0x388/0x389 ISA bus delay loops
+        // (consecutive `in al, dx` reads or DMX's `dec ebx; sub eax,eax; in al,dx; test ebx,ebx; jg -14/-13`)
+        if (is_in && (port == 0x0388 || port == 0x0389) && sz == 1 && ex->io_is_string == 0 && ilen == 1 && vm->mem.ram_base != nullptr)
+        {
+            u64 pc = (((vm->regs.cr0 & 1) != 0) ? vm->regs.cs.base : ((u64)vm->regs.cs.selector << 4)) + (vm->regs.rip & 0xFFFFFFFF);
+            if (pc >= 3 && pc + 5 < vm->mem.ram_size)
+            {
+                u8 *ram = vm->mem.ram_base;
+                if (ram[pc] == 0xEC)
+                {
+                    if (ram[pc - 3] == 0x4B && ram[pc - 2] == 0x29 && ram[pc - 1] == 0xC0 &&
+                        ram[pc + 1] == 0x85 && ram[pc + 2] == 0xDB &&
+                        ram[pc + 3] == 0x7F && (ram[pc + 4] == 0xF2 || ram[pc + 4] == 0xF3))
+                    {
+                        u32 ebx = (u32)(vm->regs.rbx & 0xFFFFFFFF);
+                        if (ebx > 0 && ebx <= 128)
+                        {
+                            vm->regs.rbx = 0;
+                        }
+                    }
+                    else
+                    {
+                        u64 page_end = (pc & (~((u64)0xFFF))) + 0x1000;
+                        u64 max_scan = page_end - pc;
+                        if (max_scan > 64) { max_scan = 64; }
+                        if (pc + max_scan > vm->mem.ram_size) { max_scan = vm->mem.ram_size - pc; }
+                        while (ilen < max_scan && ram[pc + ilen] == 0xEC)
+                        {
+                            ilen++;
+                        }
+                    }
+                }
+            }
+        }
+
+        vm->regs.rip = vm->regs.rip + ilen;
+    }
+
+    // ---- Virtual CPUID emulation (clean 486/Pentium feature set for DOS extenders) ----
+    void dos_handle_cpuid(dos_vm_t *vm, dos_exit_info_t *ex)
+    {
+        u32 leaf = (u32)(vm->regs.rax & 0xFFFFFFFF);
+        if (leaf == 0)
+        {
+            vm->regs.rax = 1;
+            vm->regs.rbx = 0x756E6547; // "Genu"
+            vm->regs.rdx = 0x49656E69; // "ineI"
+            vm->regs.rcx = 0x6C65746E; // "ntel"
+        }
+        else if (leaf == 1)
+        {
+            vm->regs.rax = 0x00000525; // Pentium family 5
+            vm->regs.rbx = 0;
+            vm->regs.rcx = 0;
+            vm->regs.rdx = 0x00000011; // FPU + TSC
+        }
+        else
+        {
+            vm->regs.rax = 0;
+            vm->regs.rbx = 0;
+            vm->regs.rcx = 0;
+            vm->regs.rdx = 0;
+        }
+        u64 ilen = (ex->instr_len != 0) ? (u64)ex->instr_len : 2;
+        vm->regs.rip = vm->regs.rip + ilen;
+    }
+
+    // ---- Lightweight virtual IRQ injection check (called on fast exits without host polling) ----
+    void dos_inject_pending_irq(dos_vm_t *vm)
+    {
+        dos_pic_pit_t *pp = (dos_pic_pit_t *)vm->pic_pit;
+        if (pp == nullptr || hv_has_pending_irq(&vm->hv) != 0)
+        {
+            return;
+        }
+        // Re-assert IRQ 1 whenever unread bytes remain in the i8042 FIFO (e.g. second byte of 0xE0 arrow keys
+        // or simultaneous keypresses) once the previous IRQ 1 has completed EOI
+        dos_input_t *inp = (dos_input_t *)vm->input;
+        if (inp != nullptr && inp->head != inp->tail &&
+            (inp->kbc_cfg & 0x01) != 0 && (pp->master.isr & 0x02) == 0 && (pp->master.imr & 0x02) == 0)
+        {
+            pic_raise_irq(pp, 1);
+        }
+        if (pic_has_pending(pp))
+        {
+            if ((vm->regs.rflags & (1 << 9)) != 0 && hv_in_irq_shadow(&vm->hv) == 0)
+            {
+                i32 vec = pic_poll_vector(pp);
+                if (vec >= 0)
+                {
+                    hv_set_irq_window(&vm->hv, 0);
+                    hv_inject_irq(&vm->hv, (u8)(vec & 0xFF));
+                }
+            }
+            else
+            {
+                hv_set_irq_window(&vm->hv, 1);
+            }
+        }
+        else if (vm->hv.svm.irq_window_req != 0 || vm->hv.vmx.irq_window_req != 0)
+        {
+            hv_set_irq_window(&vm->hv, 0);
+        }
+    }
+
+    // ---- 2-second cycle-accurate hardware telemetry (zero DIVs in hot loop!) ----
+    void dos_perf_reset_window(dos_vm_t *vm, u64 now_us)
+    {
+        if (vm == nullptr) { return; }
+        dos_perf_t    *pf  = &vm->perf;
+        dos_vga_t     *vga = (dos_vga_t *)vm->vga;
+        dos_pic_pit_t *pp  = (dos_pic_pit_t *)vm->pic_pit;
+        u64 prev_tpm = (pf->tsc_per_ms > 0) ? pf->tsc_per_ms : 2500000;
+
+        c::memset((u8 *)pf, 0, sizeof(dos_perf_t));
+        pf->win_start_us  = now_us;
+        pf->win_start_tsc = cpu_rdtsc();
+        pf->tsc_per_ms    = prev_tpm;
+        if (vm->hv.caps.has_aperf != 0)
+        {
+            pf->win_start_aperf = cpu_rdmsr(MSR_IA32_APERF);
+            pf->win_start_mperf = cpu_rdmsr(MSR_IA32_MPERF);
+        }
+        pf->last_flips = (vga != nullptr) ? vga->page_flips : 0;
+        pf->last_fast  = vm->hv.fast.fast_total;
+        pf->last_slow  = vm->hv.fast.slow_total;
+        pf->last_irq0  = (pp != nullptr) ? pp->total_irq0 : 0;
+        pf->last_comp  = c::compositor_stat_runs();
+    }
+
+    void dos_perf_note_port(dos_perf_t *pf, u16 port)
+    {
+        u16 key = (u16)(port + 1);
+        if (pf->port_key[0] == key) { pf->port_cnt[0]++; return; }
+        if (pf->port_key[1] == key) { pf->port_cnt[1]++; return; }
+        if (pf->port_key[2] == key) { pf->port_cnt[2]++; return; }
+        for (u32 i = 0; i < 16; i++)
+        {
+            if (pf->port_key[i] == key) { pf->port_cnt[i]++; return; }
+            if (pf->port_key[i] == 0)
+            {
+                pf->port_key[i] = key;
+                pf->port_cnt[i] = 1;
+                return;
+            }
+        }
+    }
+
+    void dos_perf_emit(dos_vm_t *vm, u64 now_us, bool to_console, bool reset_after)
+    {
+        if (vm == nullptr) { return; }
+        dos_perf_t    *pf  = &vm->perf;
+        dos_vga_t     *vga = (dos_vga_t *)vm->vga;
+        dos_pic_pit_t *pp  = (dos_pic_pit_t *)vm->pic_pit;
+        dos_audio_t   *aud = (dos_audio_t *)vm->audio;
+
+        u64 now_tsc  = cpu_rdtsc();
+        u64 dt_us    = (now_us >= pf->win_start_us) ? (now_us - pf->win_start_us) : 0;
+        u64 dt_ms    = dt_us / 1000;
+        u64 dt_tsc   = (now_tsc >= pf->win_start_tsc) ? (now_tsc - pf->win_start_tsc) : 0;
+        u64 tpm      = (dt_us >= 1000 && dt_tsc > 0)
+            ? ((dt_tsc * 1000) / dt_us)
+            : ((pf->tsc_per_ms > 0) ? pf->tsc_per_ms : 2500000);
+        if (tpm == 0) { tpm = 1; }
+        pf->tsc_per_ms = tpm;
+
+        u64 cur_fl   = (vga != nullptr) ? vga->page_flips : 0;
+        u64 cur_irq0 = (pp != nullptr) ? pp->total_irq0 : 0;
+        u64 cur_comp = c::compositor_stat_runs();
+
+        u64 d_flips = (cur_fl >= pf->last_flips) ? (cur_fl - pf->last_flips) : 0;
+        u64 d_fast  = (vm->hv.fast.fast_total >= pf->last_fast) ? (vm->hv.fast.fast_total - pf->last_fast) : 0;
+        u64 d_slow  = (vm->hv.fast.slow_total >= pf->last_slow) ? (vm->hv.fast.slow_total - pf->last_slow) : 0;
+        u64 d_irq0  = (cur_irq0 >= pf->last_irq0) ? (cur_irq0 - pf->last_irq0) : 0;
+        u64 d_comp  = (cur_comp >= pf->last_comp) ? (cur_comp - pf->last_comp) : 0;
+
+        // Hardware-integrated average core clock & C0 active % via APERF/MPERF
+        u64 avg_mhz = 0;
+        u64 c0_pct  = 0;
+        u64 tsc_mhz = tpm / 1000;
+        if (vm->hv.caps.has_aperf != 0)
+        {
+            u64 cur_ap = cpu_rdmsr(MSR_IA32_APERF);
+            u64 cur_mp = cpu_rdmsr(MSR_IA32_MPERF);
+            u64 d_ap   = (cur_ap >= pf->win_start_aperf) ? (cur_ap - pf->win_start_aperf) : 0;
+            u64 d_mp   = (cur_mp >= pf->win_start_mperf) ? (cur_mp - pf->win_start_mperf) : 0;
+            u64 d_mp_k = d_mp >> 10;
+            if (d_mp_k > 0)
+            {
+                avg_mhz = ((d_ap >> 10) * tsc_mhz) / d_mp_k;
+            }
+            u64 dt_tsc_k = dt_tsc >> 10;
+            if (dt_tsc_k > 0)
+            {
+                c0_pct = (d_mp_k * 100) / dt_tsc_k;
+                if (c0_pct > 100) { c0_pct = 100; }
+            }
+        }
+
+        // Pick top 3 slow I/O ports in this window
+        u32 p0 = 0; u64 c0 = 0;
+        u32 p1 = 0; u64 c1 = 0;
+        u32 p2 = 0; u64 c2 = 0;
+        for (u32 i = 0; i < 16; i++)
+        {
+            if (pf->port_key[i] == 0) { break; }
+            u32 pt = (u32)(pf->port_key[i] - 1);
+            u64 cn = pf->port_cnt[i];
+            if (cn > c0)      { p2 = p1; c2 = c1; p1 = p0; c1 = c0; p0 = pt; c0 = cn; }
+            else if (cn > c1) { p2 = p1; c2 = c1; p1 = pt; c1 = cn; }
+            else if (cn > c2) { p2 = pt; c2 = cn; }
+        }
+
+        i32 hda_q = (aud != nullptr && aud->hda_open != 0) ? c::hda_stream_queued_frames() : -1;
+        u32 pit_hz = (pp != nullptr && pp->pit[0].reload > 0) ? (u32)(DOS_PIT_CLOCK_HZ / pp->pit[0].reload) : 0;
+        u32 isr_m  = (pp != nullptr) ? (u32)pp->master.isr : 0;
+        u32 sm     = (vga != nullptr) ? (u32)vga->slat_mode : 0;
+        u32 gc5    = (vga != nullptr) ? (u32)vga->gc[5] : 0;
+        u32 vpid_on = (vm->hv.backend == DOS_HV_BACKEND_VMX) ? vm->hv.vmx.vpid_enabled : 0;
+        u32 cur_mhz = 0;
+        if (vm->hv.backend == DOS_HV_BACKEND_VMX && vm->hv.caps.has_est != 0)
+        {
+            cur_mhz = (u32)((cpu_rdmsr(MSR_IA32_PERF_STATUS) >> 8) & 0xFF) * 100;
+        }
+
+        u64 hdl_tot = pf->hdl_io_cyc + pf->hdl_ept_cyc + pf->hdl_hc_cyc + pf->hdl_ext_cyc + pf->hdl_other_cyc;
+        u64 hv_ea   = (d_slow > 0) ? (pf->hv_cyc / d_slow) : 0;
+        u64 io_ea   = (pf->ex_io > 0) ? (pf->hdl_io_cyc / pf->ex_io) : 0;
+        u64 ept_ea  = (pf->ex_ept > 0) ? (pf->hdl_ept_cyc / pf->ex_ept) : 0;
+        u64 hc_ea   = (pf->ex_hc > 0) ? (pf->hdl_hc_cyc / pf->ex_hc) : 0;
+
+        u8 l1[256];
+        u8 l2[256];
+        u8 l3[256];
+        u8 l4[256];
+        u32 cpu_pct = c::pit_cpu_usage();
+        c::snprintf(&l1[0], 256,
+                    "DOS:PERF dt=%llums flips=%llu fmax=%llums cpu=%u%% fast=%llu slow=%llu io=%llu ext=%llu ept=%llu hc=%llu win=%llu hlt=%llu\r\n",
+                    dt_ms, d_flips, pf->max_flip_gap_us / 1000, cpu_pct, d_fast, d_slow,
+                    pf->ex_io, pf->ex_ext, pf->ex_ept, pf->ex_hc, pf->ex_win, pf->ex_hlt);
+        c::snprintf(&l2[0], 256,
+                    "DOS:TIME guest=%llums hv=%llums hdl=%llums slp=%llums(%llu) svc=%llums(%llu) ren=%llums(%llu) yld=%llums(%llu) aud=%llums(%llu) comp=%llu\r\n",
+                    pf->guest_cyc / tpm, pf->hv_cyc / tpm, hdl_tot / tpm,
+                    pf->slp_cyc / tpm, pf->slp_cnt,
+                    pf->svc_cyc / tpm, pf->svc_cnt,
+                    pf->ren_cyc / tpm, pf->ren_cnt, pf->yld_cyc / tpm, pf->yld_cnt,
+                    pf->aud_cyc / tpm, pf->aud_cnt, d_comp);
+        c::snprintf(&l3[0], 256,
+                    "DOS:CYC hv/ex=%llu io=%llums(%llu) ept=%llums(%llu) hc=%llums(%llu) ext=%llums tsc=%lluMHz aperf=%lluMHz c0=%llu%%\r\n",
+                    hv_ea, pf->hdl_io_cyc / tpm, io_ea, pf->hdl_ept_cyc / tpm, ept_ea,
+                    pf->hdl_hc_cyc / tpm, hc_ea, pf->hdl_ext_cyc / tpm, tsc_mhz, avg_mhz, c0_pct);
+        c::snprintf(&l4[0], 256,
+                    "DOS:STAT arm=%llu/%llu top=%04x:%llu,%04x:%llu,%04x:%llu hda_q=%d irq0=%llu(%uHz) isr=%02x sm=%u sc=%u mhz=%u gc5=%02x vpid=%u wb=%u ept=0x%llx ip=%04x:%08x\r\n",
+                    pf->arm_yes, pf->arm_yes + pf->arm_no,
+                    p0, c0, p1, c1, p2, c2, hda_q, d_irq0, pit_hz, isr_m, sm, vm->win_scale, cur_mhz, gc5,
+                    vpid_on, vm->hv.caps.ept_wb_ok,
+                    pf->last_ept_gpa,
+                    (u32)vm->regs.cs.selector, (u32)(vm->regs.rip & 0xFFFFFFFF));
+
+        c::dbg_log(&l1[0]);
+        c::dbg_log(&l2[0]);
+        c::dbg_log(&l3[0]);
+        c::dbg_log(&l4[0]);
+        if (isr_m != 0 && pp != nullptr)
+        {
+            u64 vctl = (vm->hv.backend == DOS_HV_BACKEND_SVM && vm->hv.svm.vmcb_region != nullptr)
+                       ? _vmcb_r64(vm->hv.svm.vmcb_region, VMCB_V_INTR_CTL) : 0;
+            u8 l5[160];
+            c::snprintf(&l5[0], 160, "DOS:ISR_DIAG isr=%02x irr=%02x imr=%02x fl=%06x vctl=0x%llx win_req=%u\r\n",
+                        (u32)pp->master.isr, (u32)pp->master.irr, (u32)pp->master.imr,
+                        (u32)(vm->regs.rflags & 0xFFFFFF), vctl, vm->hv.svm.irq_window_req);
+            c::dbg_log(&l5[0]);
+        }
+        if (to_console)
+        {
+            "%s%s%s%s", &l1[0], &l2[0], &l3[0], &l4[0];
+        }
+
+        if (reset_after)
+        {
+            dos_perf_reset_window(vm, now_us);
+        }
+    }
+
+    // ---- Integer DOS window scaling via existing WM/canvas APIs (Alt + = / Alt + -) ----
+    u32 dos_clamp_win_scale(u32 req_scale, u16 scr_w, u16 scr_h)
+    {
+        if (scr_w == 0 || scr_h == 0)
+        {
+            scr_w = 1920;
+            scr_h = 1080;
+        }
+        // Reserve vertical space for TopBar + window titlebar chrome
+        u16 usable_h = (scr_h > 64) ? (scr_h - 64) : scr_h;
+        u32 max_sx = (u32)scr_w / DOS_WIN_BASE_W;
+        u32 max_sy = (u32)usable_h / DOS_WIN_BASE_H;
+        u32 max_s = (max_sx < max_sy) ? max_sx : max_sy;
+        if (max_s < 1) { max_s = 1; }
+        if (req_scale < 1) { return 1; }
+        if (req_scale > max_s) { return max_s; }
+        return req_scale;
+    }
+
+    void dos_set_win_scale(dos_vm_t *vm, u32 req_scale)
+    {
+        if (vm == nullptr) { return; }
+
+        u16 scr_w = c::wm_get_width();
+        u16 scr_h = c::wm_get_height();
+        u32 target = dos_clamp_win_scale(req_scale, scr_w, scr_h);
+        if (target == vm->win_scale) { return; }
+
+        vm->win_scale = target;
+        if (vm->window == nullptr) { return; }
+
+        u16 new_w = (u16)(DOS_WIN_BASE_W * target);
+        u16 new_h = (u16)(DOS_WIN_BASE_H * target);
+
+        // Keep window inside screen bounds when upscaling
+        if (scr_w > 0 && scr_h > 0)
+        {
+            u16 nx = vm->window->x;
+            u16 ny = vm->window->y;
+            bool moved = false;
+            if ((u32)nx + (u32)new_w > (u32)scr_w)
+            {
+                nx = (scr_w > new_w) ? (u16)((scr_w - new_w) >> 1) : 0;
+                moved = true;
+            }
+            if ((u32)ny + (u32)new_h + 48 > (u32)scr_h)
+            {
+                u16 max_y = (scr_h > new_h + 48) ? (u16)(scr_h - new_h - 48) : 28;
+                ny = (max_y >= 28) ? max_y : 28;
+                moved = true;
+            }
+            if (moved)
+            {
+                c::win_move((u8 *)vm->window, nx, ny);
+            }
+        }
+
+        c::win_resize((u8 *)vm->window, new_w, new_h);
+        vm->canvas = (canvas_t *)c::win_canvas((u8 *)vm->window);
+        if (vm->hv.backend == DOS_HV_BACKEND_SVM && vm->hv.svm.host_extra_region != nullptr)
+        {
+            cpu_vmsave((u64)vm->hv.svm.host_extra_region);
+        }
+
+        u8 title[64];
+        c::snprintf(title, 64, "DOS -- %s [%ux]", vm->exe_name, target);
+        c::win_set_title((u8 *)vm->window, title);
+
+        if (vm->canvas != nullptr)
+        {
+            c::canvas_clear((u8 *)vm->canvas, 0xFF000000);
+            dos_vga_t *vga = (dos_vga_t *)vm->vga;
+            if (vga != nullptr)
+            {
+                vga->last_blit_w = 0;
+                vga->last_blit_h = 0;
+                vga->page_dirty = 1;
+                vga_render_to_canvas(vm, vga, vm->canvas);
+            }
+        }
+    }
+
+    // Returns false if the DOS window was closed and the VM should stop
+    bool dos_handle_host_event(dos_vm_t *vm, dos_input_t *inp, dos_pic_pit_t *pp, event_t *ev)
+    {
+        if (ev->type == EV_MSG && ev->payload.ipc_message.code == DOS_MSG_WIN_DESTROYED)
+        {
+            vm->running = 0;
+            return false;
+        }
+
+        // Intercept Alt + =/+ (or Alt + Numpad +) to upscale, Alt + - (or Alt + Numpad -) to downscale
+        if (ev->type == EV_KEY_PRESS && (ev->payload.keys.modifiers & MOD_ALT) != 0)
+        {
+            u8 sc = ev->payload.keys.scancode & 0x7F;
+            if (sc == SC_EQUALS || sc == DOS_SC_KP_PLUS)
+            {
+                vm->zoom_swallow_mask = vm->zoom_swallow_mask | 1;
+                dos_set_win_scale(vm, vm->win_scale + 1);
+                return true;
+            }
+            if (sc == SC_MINUS || sc == DOS_SC_KP_MINUS)
+            {
+                vm->zoom_swallow_mask = vm->zoom_swallow_mask | 2;
+                if (vm->win_scale > 1)
+                {
+                    dos_set_win_scale(vm, vm->win_scale - 1);
+                }
+                return true;
+            }
+        }
+        else if (ev->type == EV_KEY_RELEASE && vm->zoom_swallow_mask != 0)
+        {
+            u8 sc = ev->payload.keys.scancode & 0x7F;
+            if ((sc == SC_EQUALS || sc == DOS_SC_KP_PLUS) && (vm->zoom_swallow_mask & 1) != 0)
+            {
+                vm->zoom_swallow_mask = vm->zoom_swallow_mask & (~((u32)1));
+                return true;
+            }
+            if ((sc == SC_MINUS || sc == DOS_SC_KP_MINUS) && (vm->zoom_swallow_mask & 2) != 0)
+            {
+                vm->zoom_swallow_mask = vm->zoom_swallow_mask & (~((u32)2));
+                return true;
+            }
+        }
+
+        if (ev->type == EV_KEY_PRESS || ev->type == EV_KEY_RELEASE ||
+            ev->type == EV_MOUSE_MOVE || ev->type == EV_MOUSE_BUTTON)
+        {
+            vm->idle_work_epoch++;
+            vm->spin_streak = 0;
+        }
+
+        if (inp != nullptr && input_push_event(vm, inp, ev))
+        {
+            if (pp != nullptr)
+            {
+                pic_raise_irq(pp, 1);
+            }
+        }
+        return true;
+    }
+
+    // Cooperative idle yield-wait: sleeps in <= 2000 us slices via task_sleep_us(),
+    // staying strictly below task_sleep_us()'s 1-tick (3500 us @ 500 Hz) TASK_SLEEPING threshold.
+    // This keeps current->spinning = 1 (so TopBar CPU% drops cleanly), yields immediately on any
+    // mouse/WM/Compositor wake via task_has_ready_other(), drains host events every <= 2 ms,
+    // and never triggers idle task 0 cpu_hlt() (avoiding Intel Skylake-U C1E/LFM/RC6 frequency
+    // collapse that slows Compositor WC blits by 10x+ and degrades mouse responsiveness).
+    bool dos_idle_sleep(dos_vm_t *vm, u64 max_sleep_us)
+    {
+        if (vm == nullptr || vm->headless != 0 || max_sleep_us < 400) { return false; }
+        dos_pic_pit_t *pp  = (dos_pic_pit_t *)vm->pic_pit;
+        dos_input_t   *inp = (dos_input_t *)vm->input;
+        dos_perf_t    *pf  = &vm->perf;
+
+        if (hv_has_pending_irq(&vm->hv) != 0) { return false; }
+        if (pp != nullptr && (pp->master.isr != 0 || pp->slave.isr != 0)) { return false; }
+        if (pp != nullptr && pic_has_pending(pp)) { return false; }
+        if (inp != nullptr && inp->head != inp->tail) { return false; }
+
+        u64 budget = max_sleep_us;
+        if (budget > 6800) { budget = 6800; }
+        if (pp != nullptr)
+        {
+            u64 to_irq0 = pit_us_until_irq0(pp);
+            if (to_irq0 < budget) { budget = to_irq0; }
+        }
+        if (budget < 400) { return false; }
+
+        u64 ts0 = c::pit_timestamp_us();
+        u64 tsc0 = cpu_rdtsc();
+        u64 deadline = ts0 + budget;
+        u8 *eq = c::task_events();
+
+        while (vm->running != 0)
+        {
+            u64 now = c::pit_timestamp_us();
+            if (now >= deadline) { break; }
+            u64 rem = deadline - now;
+            if (rem < 250) { break; }
+            u64 slice = (rem > 2000) ? 2000 : rem;
+            c::task_sleep_us(slice);
+            if (vm->hv.backend == DOS_HV_BACKEND_SVM && vm->hv.svm.host_extra_region != nullptr)
+            {
+                cpu_vmsave((u64)vm->hv.svm.host_extra_region);
+            }
+
+            // Immediately drain any keyboard/mouse/close events that arrived during the slice
+            bool got_input = false;
+            if (eq != nullptr)
+            {
+                event_t ev;
+                while (c::event_poll_mask(eq, 0xFFFFFFFF, (u8 *)&ev) != EV_NONE)
+                {
+                    if (!dos_handle_host_event(vm, inp, pp, &ev))
+                    {
+                        break;
+                    }
+                    got_input = true;
+                }
+            }
+            if (vm->running == 0 || got_input)
+            {
+                break;
+            }
+            if (pp != nullptr && pit_us_until_irq0(pp) < 400)
+            {
+                break;
+            }
+        }
+
+        u64 tsc1 = cpu_rdtsc();
+        if (tsc1 > tsc0) { pf->slp_cyc = pf->slp_cyc + (tsc1 - tsc0); }
+        pf->slp_cnt++;
+        vm->last_yield_us = c::pit_timestamp_us();
+        return true;
+    }
+
+    // ---- Pump host events, timers, audio, compositor window, and virtual IRQ injection ----
+    // Uses ONE pit_timestamp_us() call for wall-clock deadlines and pure RDTSC for telemetry deltas!
+    void dos_service_host_and_irqs(dos_vm_t *vm)
+    {
+        dos_vga_t     *vga = (dos_vga_t *)vm->vga;
+        dos_input_t   *inp = (dos_input_t *)vm->input;
+        dos_pic_pit_t *pp  = (dos_pic_pit_t *)vm->pic_pit;
+        dos_audio_t   *aud = (dos_audio_t *)vm->audio;
+        dos_perf_t    *pf  = &vm->perf;
+
+        u64 t_svc0 = cpu_rdtsc();
+        u64 now_us = c::pit_timestamp_us();
+
+        // 1. Step virtual PIT (may raise IRQ 0)
+        if (pp != nullptr)
+        {
+            pit_step(pp, now_us);
+        }
+
+        // 2. Step audio / SB16 DMA (may raise IRQ 5) and pump HDA
+        if (aud != nullptr && pp != nullptr)
+        {
+            if (now_us < aud->last_pump_us || (now_us - aud->last_pump_us) >= 5000)
+            {
+                u64 ta0 = cpu_rdtsc();
+                if (audio_step_and_pump(vm, aud, pp, now_us))
+                {
+                    u64 ta1 = cpu_rdtsc();
+                    if (ta1 > ta0) { pf->aud_cyc = pf->aud_cyc + (ta1 - ta0); }
+                    pf->aud_cnt++;
+                }
+            }
+        }
+
+        // 3. Poll jon-os window events when running interactively
+        if (vm->headless == 0 && vm->window != nullptr)
+        {
+            if (c::win_should_close((u8 *)vm->window) != 0)
+            {
+                vm->running = 0;
+                return;
+            }
+
+            u8 *eq = c::task_events();
+            if (eq != nullptr)
+            {
+                event_t ev;
+                while (c::event_poll_mask(eq, 0xFFFFFFFF, (u8 *)&ev) != EV_NONE)
+                {
+                    if (!dos_handle_host_event(vm, inp, pp, &ev))
+                    {
+                        return;
+                    }
+                }
+            }
+
+            // Dirty-driven compositor present + cooperative yield for low-latency input
+            u64 since_frame = (now_us >= vm->last_frame_us) ? (now_us - vm->last_frame_us) : DOS_FRAME_FALLBACK_US;
+            u64 since_yield = (now_us >= vm->last_yield_us) ? (now_us - vm->last_yield_us) : DOS_YIELD_INTERVAL_US;
+            bool is_page_flipped = (vga != nullptr && vga->planar_mode != 0 && vga->page_flips > 2);
+            bool hard_flip   = (vga != nullptr && vga->page_dirty >= 2);
+            bool want_render = (vga != nullptr && vm->canvas != nullptr) &&
+                               (hard_flip ||
+                                (vga->page_dirty != 0 && since_frame >= DOS_FRAME_MIN_FLIP_US) ||
+                                (is_page_flipped && since_frame >= DOS_FRAME_FALLBACK_US) ||
+                                (!is_page_flipped && since_frame >= DOS_FRAME_INTERVAL_US));
+            bool want_yield  = (since_yield >= DOS_YIELD_INTERVAL_US) || want_render;
+
+            if (want_render || want_yield)
+            {
+                u64 y_tsc0 = cpu_rdtsc();
+                if (want_render)
+                {
+                    if (hard_flip)
+                    {
+                        if (pf->last_flip_ts != 0 && now_us > pf->last_flip_ts)
+                        {
+                            u64 gap = now_us - pf->last_flip_ts;
+                            if (gap > pf->max_flip_gap_us) { pf->max_flip_gap_us = gap; }
+                        }
+                        pf->last_flip_ts = now_us;
+                    }
+                    vga->page_dirty = 0;
+                    vga_render_to_canvas(vm, vga, vm->canvas);
+                    u64 tr1 = cpu_rdtsc();
+                    vm->last_frame_us = now_us;
+                    if (tr1 > y_tsc0) { pf->ren_cyc = pf->ren_cyc + (tr1 - y_tsc0); }
+                    pf->ren_cnt++;
+                }
+                if (want_yield)
+                {
+                    u64 ty0 = cpu_rdtsc();
+                    i32 switched = c::task_yield();
+                    u64 ty1 = cpu_rdtsc();
+                    vm->last_yield_us = now_us;
+                    if (switched != 0)
+                    {
+                        if (vm->hv.backend == DOS_HV_BACKEND_SVM && vm->hv.svm.host_extra_region != nullptr)
+                        {
+                            cpu_vmsave((u64)vm->hv.svm.host_extra_region);
+                        }
+                        if (ty1 > ty0) { pf->yld_cyc = pf->yld_cyc + (ty1 - ty0); }
+                        pf->yld_cnt++;
+
+                        // Drain any keyboard/mouse events delivered by WM during task_yield immediately!
+                        if (eq != nullptr)
+                        {
+                            event_t ev2;
+                            while (c::event_poll_mask(eq, 0xFFFFFFFF, (u8 *)&ev2) != EV_NONE)
+                            {
+                                if (!dos_handle_host_event(vm, inp, pp, &ev2))
+                                {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+                u64 y_tsc1 = cpu_rdtsc();
+                u64 tpm = (pf->tsc_per_ms > 0) ? pf->tsc_per_ms : 2500000;
+                // Only pause virtual PIT on genuine long host stalls (>25 ms)
+                if (y_tsc1 > y_tsc0 && (y_tsc1 - y_tsc0) > (25 * tpm) && pp != nullptr && pp->last_us > 0)
+                {
+                    u64 y_delta_us = ((y_tsc1 - y_tsc0) * 1000) / tpm;
+                    pp->last_us = pp->last_us + y_delta_us;
+                    vm->last_frame_us = vm->last_frame_us + y_delta_us;
+                    vm->last_yield_us = vm->last_yield_us + y_delta_us;
+                }
+            }
+        }
+
+        // 4. Inject highest-priority pending virtual PIC IRQ if guest IF=1 and not in STI/MOV-SS shadow
+        dos_inject_pending_irq(vm);
+
+        u64 t_svc1 = cpu_rdtsc();
+        if (t_svc1 > t_svc0) { pf->svc_cyc = pf->svc_cyc + (t_svc1 - t_svc0); }
+        pf->svc_cnt++;
+    }
+
+    // ---- Master VM-exit router ----
+    void dos_handle_exit(dos_vm_t *vm, dos_exit_info_t *ex)
+    {
+        dos_vga_t *vga = (dos_vga_t *)vm->vga;
+        vm->exit_count++;
+
+        // Hot path first: port I/O exits (VGA 0x3C5, OPL2, PIC, SB16)
+        if (ex->reason == DOS_EXIT_IO_OUT || ex->reason == DOS_EXIT_IO_IN)
+        {
+            dos_handle_io_exit(vm, ex);
+        }
+        else if (ex->reason == DOS_EXIT_HYPERCALL)
+        {
+            dos_handle_hypercall(vm, ex);
+        }
+        else if (ex->reason == DOS_EXIT_EPT_NPT_FAULT)
+        {
+            u64 pc_gpa = (((vm->regs.cr0 & 1) != 0) ? vm->regs.cs.base : ((u64)vm->regs.cs.selector << 4)) + (vm->regs.rip & 0xFFFFFFFF);
+            if (ex->fault_gpa >= DOS_VGA_MEM_BASE && ex->fault_gpa < 0xB0000 && ex->fault_gpa != pc_gpa && vga != nullptr)
+            {
+                vga_handle_planar_fault(vm, vga, ex);
+                if (vga->slat_mode == 3 && ex->fault_is_write != 0)
+                {
+                    vga->read_map_active = 0;
+                    vga_sync_slat(vm, vga);
+                }
+            }
+            else
+            {
+                u8 sbuf[256];
+                dos_pic_pit_t *pp_d = (dos_pic_pit_t *)vm->pic_pit;
+                u64 sp_gpa = (((vm->regs.cr0 & 1) != 0) ? vm->regs.ss.base : ((u64)vm->regs.ss.selector << 4)) + (vm->regs.rsp & 0xFFFFFFFF);
+                c::snprintf(&sbuf[0], 256,
+                            "DOS:HV:SLAT_FAULT gpa=0x%llx pc=0x%llx qual=0x%llx CS:IP=%04x:%08x SS:SP=%04x:%08x DS=%04x ES=%04x FL=%06x\r\n",
+                            ex->fault_gpa, pc_gpa, ex->qual,
+                            (u32)vm->regs.cs.selector, (u32)(vm->regs.rip & 0xFFFFFFFF),
+                            (u32)vm->regs.ss.selector, (u32)(vm->regs.rsp & 0xFFFFFFFF),
+                            (u32)vm->regs.ds.selector, (u32)vm->regs.es.selector,
+                            (u32)(vm->regs.rflags & 0xFFFFFF));
+                c::dbg_log(&sbuf[0]);
+                c::snprintf(&sbuf[0], 256,
+                            "  EAX=%08x EBX=%08x ECX=%08x EDX=%08x ESI=%08x EDI=%08x EBP=%08x ISR=%02x IRR=%02x IMR=%02x\r\n",
+                            (u32)(vm->regs.rax & 0xFFFFFFFF), (u32)(vm->regs.rbx & 0xFFFFFFFF),
+                            (u32)(vm->regs.rcx & 0xFFFFFFFF), (u32)(vm->regs.rdx & 0xFFFFFFFF),
+                            (u32)(vm->regs.rsi & 0xFFFFFFFF), (u32)(vm->regs.rdi & 0xFFFFFFFF),
+                            (u32)(vm->regs.rbp & 0xFFFFFFFF),
+                            (pp_d != nullptr) ? (u32)pp_d->master.isr : 0,
+                            (pp_d != nullptr) ? (u32)pp_d->master.irr : 0,
+                            (pp_d != nullptr) ? (u32)pp_d->master.imr : 0);
+                c::dbg_log(&sbuf[0]);
+                c::snprintf(&sbuf[0], 256,
+                            "  STK: %08x %08x %08x %08x %08x %08x %08x %08x\r\n",
+                            gpa_read32(&vm->mem, sp_gpa + 0), gpa_read32(&vm->mem, sp_gpa + 4),
+                            gpa_read32(&vm->mem, sp_gpa + 8), gpa_read32(&vm->mem, sp_gpa + 12),
+                            gpa_read32(&vm->mem, sp_gpa + 16), gpa_read32(&vm->mem, sp_gpa + 20),
+                            gpa_read32(&vm->mem, sp_gpa + 24), gpa_read32(&vm->mem, sp_gpa + 28));
+                c::dbg_log(&sbuf[0]);
+                vm->running   = 0;
+                vm->exit_code = -1;
+            }
+        }
+        else if (ex->reason == DOS_EXIT_HLT)
+        {
+            u64 ilen = (ex->instr_len != 0) ? (u64)ex->instr_len : 1;
+            vm->regs.rip = vm->regs.rip + ilen;
+            if (vm->headless == 0)
+            {
+                vm->want_idle_sleep_us = 6800;
+            }
+        }
+        else if (ex->reason == DOS_EXIT_EXTERNAL_IRQ)
+        {
+            // Host IRQ already serviced upon VM-exit popf/stgi; dos_service_host_and_irqs handles timed yields
+        }
+        else if (ex->reason == DOS_EXIT_IRQ_WINDOW)
+        {
+            // Next dos_service_host_and_irqs() injects pending virtual IRQ
+        }
+        else if (ex->reason == DOS_EXIT_CPUID)
+        {
+            dos_handle_cpuid(vm, ex);
+        }
+        else if (ex->reason == DOS_EXIT_EXCEPTION)
+        {
+            u64 pc_gpa = (((vm->regs.cr0 & 1) != 0) ? vm->regs.cs.base : ((u64)vm->regs.cs.selector << 4)) + (vm->regs.rip & 0xFFFFFFFF);
+            u64 sp_gpa = (((vm->regs.cr0 & 1) != 0) ? vm->regs.ss.base : ((u64)vm->regs.ss.selector << 4)) + (vm->regs.rsp & 0xFFFFFFFF);
+            u8 ebuf[256];
+            c::snprintf(&ebuf[0], 256,
+                        "DOS:HV:GUEST_EXC vec=0x%02x err=0x%llx CR0=0x%llx CS:IP=%04x:%08x(base=0x%llx lim=0x%x) SS:SP=%04x:%08x FL=%06x\r\n",
+                        ex->raw_reason, ex->qual, vm->regs.cr0,
+                        (u32)vm->regs.cs.selector, (u32)(vm->regs.rip & 0xFFFFFFFF), vm->regs.cs.base, vm->regs.cs.limit,
+                        (u32)vm->regs.ss.selector, (u32)(vm->regs.rsp & 0xFFFFFFFF),
+                        (u32)(vm->regs.rflags & 0xFFFFFF));
+            c::dbg_log(&ebuf[0]);
+            c::snprintf(&ebuf[0], 256,
+                        "  EAX=%08x EBX=%08x ECX=%08x EDX=%08x ESI=%08x EDI=%08x EBP=%08x DS=%04x ES=%04x FS=%04x GS=%04x\r\n",
+                        (u32)(vm->regs.rax & 0xFFFFFFFF), (u32)(vm->regs.rbx & 0xFFFFFFFF),
+                        (u32)(vm->regs.rcx & 0xFFFFFFFF), (u32)(vm->regs.rdx & 0xFFFFFFFF),
+                        (u32)(vm->regs.rsi & 0xFFFFFFFF), (u32)(vm->regs.rdi & 0xFFFFFFFF),
+                        (u32)(vm->regs.rbp & 0xFFFFFFFF),
+                        (u32)vm->regs.ds.selector, (u32)vm->regs.es.selector,
+                        (u32)vm->regs.fs.selector, (u32)vm->regs.gs.selector);
+            c::dbg_log(&ebuf[0]);
+            c::snprintf(&ebuf[0], 256,
+                        "  CODE@0x%llx: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\r\n",
+                        pc_gpa,
+                        (u32)gpa_read8(&vm->mem, pc_gpa + 0), (u32)gpa_read8(&vm->mem, pc_gpa + 1),
+                        (u32)gpa_read8(&vm->mem, pc_gpa + 2), (u32)gpa_read8(&vm->mem, pc_gpa + 3),
+                        (u32)gpa_read8(&vm->mem, pc_gpa + 4), (u32)gpa_read8(&vm->mem, pc_gpa + 5),
+                        (u32)gpa_read8(&vm->mem, pc_gpa + 6), (u32)gpa_read8(&vm->mem, pc_gpa + 7),
+                        (u32)gpa_read8(&vm->mem, pc_gpa + 8), (u32)gpa_read8(&vm->mem, pc_gpa + 9),
+                        (u32)gpa_read8(&vm->mem, pc_gpa + 10), (u32)gpa_read8(&vm->mem, pc_gpa + 11),
+                        (u32)gpa_read8(&vm->mem, pc_gpa + 12), (u32)gpa_read8(&vm->mem, pc_gpa + 13),
+                        (u32)gpa_read8(&vm->mem, pc_gpa + 14), (u32)gpa_read8(&vm->mem, pc_gpa + 15));
+            c::dbg_log(&ebuf[0]);
+            c::snprintf(&ebuf[0], 256,
+                        "  STK@0x%llx: %08x %08x %08x %08x %08x %08x %08x %08x\r\n",
+                        sp_gpa,
+                        gpa_read32(&vm->mem, sp_gpa + 0), gpa_read32(&vm->mem, sp_gpa + 4),
+                        gpa_read32(&vm->mem, sp_gpa + 8), gpa_read32(&vm->mem, sp_gpa + 12),
+                        gpa_read32(&vm->mem, sp_gpa + 16), gpa_read32(&vm->mem, sp_gpa + 20),
+                        gpa_read32(&vm->mem, sp_gpa + 24), gpa_read32(&vm->mem, sp_gpa + 28));
+            c::dbg_log(&ebuf[0]);
+            vm->running   = 0;
+            vm->exit_code = -2;
+        }
+        else if (ex->reason == DOS_EXIT_SHUTDOWN || ex->reason == DOS_EXIT_ERROR)
+        {
+            u8 fbuf[128];
+            c::snprintf(&fbuf[0], 128, "DOS:HV:EXIT_FATAL reason=%u raw=0x%x CS:IP=%04x:%08x SS:SP=%04x:%08x\r\n",
+                        ex->reason, ex->raw_reason,
+                        (u32)vm->regs.cs.selector, (u32)(vm->regs.rip & 0xFFFFFFFF),
+                        (u32)vm->regs.ss.selector, (u32)(vm->regs.rsp & 0xFFFFFFFF));
+            c::dbg_log(&fbuf[0]);
+            vm->running   = 0;
+            vm->exit_code = -1;
+        }
+    }
+
+    // ---- Native nested real-mode call execution for DPMI 0300h / 0301h / 0302h ----
+    void dos_run_rm_nested(dos_vm_t *vm, u32 rm_cs, u32 rm_ip, u32 is_iret)
+    {
+        if (vm == nullptr) { return; }
+        vm->hv.fast.enabled = 0;
+
+        u16 sp = (u16)(vm->regs.rsp & 0xFFFF);
+        if (is_iret != 0)
+        {
+            sp = (u16)(sp - 2);
+            gpa_write16(&vm->mem, vm->regs.ss.base + (u64)sp, (u16)(vm->regs.rflags & 0xFFFF));
+        }
+        sp = (u16)(sp - 2);
+        gpa_write16(&vm->mem, vm->regs.ss.base + (u64)sp, DOS_ROM_SEG);
+        sp = (u16)(sp - 2);
+        gpa_write16(&vm->mem, vm->regs.ss.base + (u64)sp, DOS_DPMI_RM_RET_OFF);
+        vm->regs.rsp = (u64)sp;
+
+        hv_set_real_seg(&vm->regs.cs, (u16)(rm_cs & 0xFFFF), 1);
+        vm->regs.rip = (u64)(rm_ip & 0xFFFF);
+        vm->regs.cr0 = 0x0010;
+        vm->regs.gdtr_base  = 0;
+        vm->regs.gdtr_limit = 0xFFFF;
+        vm->regs.idtr_base  = 0;
+        vm->regs.idtr_limit = 0x03FF;
+        vm->regs.ldtr.selector = 0;
+        vm->regs.ldtr.base     = 0;
+        vm->regs.ldtr.limit    = 0xFFFF;
+        vm->regs.ldtr.access   = 0x10000;
+        vm->regs.tr.selector   = 0;
+        vm->regs.tr.base       = 0;
+        vm->regs.tr.limit      = 0xFFFF;
+        vm->regs.tr.access     = 0x008B;
+
+        dos_exit_info_t nex;
+        u64 nsteps = 0;
+        while (vm->running != 0 && nsteps < 65536)
+        {
+            if (vm->headless == 0 && (nsteps & 63) == 63)
+            {
+                if (vm->window != nullptr && c::win_should_close((u8 *)vm->window) != 0)
+                {
+                    vm->running = 0;
+                    break;
+                }
+                u64 y_start = c::pit_timestamp_us();
+                c::task_yield();
+                u64 y_end = c::pit_timestamp_us();
+                u64 y_delta = (y_end > y_start) ? (y_end - y_start) : 0;
+                dos_pic_pit_t *pp_n  = (dos_pic_pit_t *)vm->pic_pit;
+                dos_audio_t   *aud_n = (dos_audio_t *)vm->audio;
+                if (pp_n != nullptr && pp_n->last_us > 0)
+                {
+                    pp_n->last_us = pp_n->last_us + y_delta;
+                }
+                if (aud_n != nullptr && aud_n->last_pump_us > 0)
+                {
+                    aud_n->last_pump_us = aud_n->last_pump_us + y_delta;
+                }
+            }
+            i32 nrc = hv_run_once(&vm->hv, &vm->regs, &nex);
+            if (nrc != DOS_HV_OK)
+            {
+                vm->running   = 0;
+                vm->exit_code = nrc;
+                break;
+            }
+            if (nex.reason == DOS_EXIT_HYPERCALL &&
+                vm->regs.cs.selector == DOS_ROM_SEG &&
+                (vm->regs.rip & 0xFFFF) == DOS_DPMI_RM_RET_OFF)
+            {
+                break;
+            }
+            dos_handle_exit(vm, &nex);
+            nsteps++;
+        }
+    }
+
+    // ---- Full VM teardown (deterministic order, zero leaks) ----
+    void dos_vm_destroy(dos_vm_t *vm)
+    {
+        if (vm == nullptr) { return; }
+
+        if (vm->audio != nullptr)
+        {
+            audio_destroy((dos_audio_t *)vm->audio);
+            vm->audio = nullptr;
+        }
+        if (vm->window != nullptr)
+        {
+            c::win_destroy((u8 *)vm->window);
+            vm->window = nullptr;
+            vm->canvas = nullptr;
+        }
+        if (vm->os != nullptr)
+        {
+            os_destroy((dos_os_t *)vm->os);
+            vm->os = nullptr;
+        }
+        if (vm->fs != nullptr)
+        {
+            fs_destroy((dos_fs_t *)vm->fs);
+            vm->fs = nullptr;
+        }
+        if (vm->mem_psp != nullptr)
+        {
+            mem_psp_destroy((dos_mem_psp_t *)vm->mem_psp);
+            vm->mem_psp = nullptr;
+        }
+        if (vm->pic_pit != nullptr)
+        {
+            pic_pit_destroy((dos_pic_pit_t *)vm->pic_pit);
+            vm->pic_pit = nullptr;
+        }
+        if (vm->input != nullptr)
+        {
+            input_destroy((dos_input_t *)vm->input);
+            vm->input = nullptr;
+        }
+        if (vm->vga != nullptr)
+        {
+            vga_destroy((dos_vga_t *)vm->vga);
+            vm->vga = nullptr;
+        }
+
+        hv_destroy(&vm->hv, &vm->mem);
+        c::free((u8 *)vm);
+    }
+
+    // ---- Initialize a complete DOS VM (hardware or synthetic for unit testing) ----
+    dos_vm_t *dos_vm_create(u8 *root_dir, u64 ram_size, u32 synthetic_vendor, u32 headless, i32 *out_status)
+    {
+        dos_vm_t *vm = (dos_vm_t *)c::malloc(sizeof(dos_vm_t));
+        if (vm == nullptr)
+        {
+            if (out_status != nullptr) { *out_status = DOS_HV_ERR_OOM; }
+            return nullptr;
+        }
+        c::memset((u8 *)vm, 0, sizeof(dos_vm_t));
+        vm->headless = headless;
+        vm->win_scale = DOS_WIN_DEFAULT_SCALE;
+
+        if (root_dir != nullptr && root_dir[0] != 0)
+        {
+            c::strncpy(vm->root_dir, root_dir, DOS_MAX_PATH - 1);
+            vm->root_dir[DOS_MAX_PATH - 1] = 0;
+        }
+        else
+        {
+            vm->root_dir[0] = '/';
+            vm->root_dir[1] = 0;
+        }
+
+        i32 hrc = DOS_HV_OK;
+        if (synthetic_vendor != DOS_HV_VENDOR_NONE)
+        {
+            hrc = hv_create_synthetic(&vm->hv, &vm->mem, &vm->regs, ram_size, synthetic_vendor);
+        }
+        else
+        {
+            hrc = hv_create(&vm->hv, &vm->mem, &vm->regs, ram_size);
+        }
+        if (hrc != DOS_HV_OK)
+        {
+            if (out_status != nullptr) { *out_status = hrc; }
+            dos_vm_destroy(vm);
+            return nullptr;
+        }
+
+        vm->vga     = (u8 *)vga_create(vm);
+        vm->input   = (u8 *)input_create();
+        vm->pic_pit = (u8 *)pic_pit_create();
+        vm->audio   = (u8 *)audio_create((headless == 0) ? 1 : 0);
+        vm->fs      = (u8 *)fs_create(vm->root_dir);
+        vm->mem_psp = (u8 *)mem_psp_create(&vm->mem);
+        vm->os      = (u8 *)os_create();
+
+        if (vm->vga == nullptr || vm->input == nullptr || vm->pic_pit == nullptr ||
+            vm->audio == nullptr || vm->fs == nullptr || vm->mem_psp == nullptr || vm->os == nullptr)
+        {
+            if (out_status != nullptr) { *out_status = DOS_HV_ERR_OOM; }
+            dos_vm_destroy(vm);
+            return nullptr;
+        }
+
+        // Wire DPMI 0300h/0301h/0302h real-mode interrupt and nested RM execution callbacks
+        dos_mem_psp_t *mp = (dos_mem_psp_t *)vm->mem_psp;
+        mp->rm_int_cb = (u8 *)&dos_dispatch_vector;
+        mp->rm_run_cb = (u8 *)&dos_run_rm_nested;
+
+        if (out_status != nullptr) { *out_status = DOS_HV_OK; }
+        return vm;
+    }
+
+    // ---- Execute main VM run loop ----
+    i32 dos_vm_run_loop(dos_vm_t *vm, u64 max_exits)
+    {
+        vm->running = 1;
+
+        // Present initial frame immediately in interactive mode so the window shows live VGA output
+        if (vm->headless == 0 && vm->vga != nullptr && vm->canvas != nullptr)
+        {
+            vga_render_to_canvas(vm, (dos_vga_t *)vm->vga, vm->canvas);
+            c::task_yield();
+        }
+
+        vm->last_frame_us = c::pit_timestamp_us();
+        vm->last_yield_us = vm->last_frame_us;
+        vm->last_tick_us  = vm->last_frame_us;
+        dos_perf_reset_window(vm, vm->last_frame_us);
+
+        dos_exit_info_t ex;
+        c::memset((u8 *)&ex, 0, sizeof(dos_exit_info_t));
+        u64 steps = 0;
+        u32 last_reason = DOS_EXIT_EXTERNAL_IRQ;
+        dos_vga_t *loop_vga = (dos_vga_t *)vm->vga;
+        dos_pic_pit_t *loop_pp = (dos_pic_pit_t *)vm->pic_pit;
+        dos_perf_t *pf = &vm->perf;
+
+        // Populate prebuilt 4-plane SLAT roots for zero-overhead in-loop OUT 0x3C5 fast-path
+        bool fast_hw_ok = (vm->mem.vga_slat_pml4[0] != 0) &&
+                          (vm->hv.backend == DOS_HV_BACKEND_VMX ||
+                           (vm->hv.backend == DOS_HV_BACKEND_SVM && vm->hv.caps.svm_nasid >= 6));
+        if (fast_hw_ok)
+        {
+            for (u32 p = 0; p < 4; p++)
+            {
+                vm->hv.fast.slat_roots[p] = (vm->hv.backend == DOS_HV_BACKEND_VMX)
+                    ? vmx_build_eptp(vm->mem.vga_slat_pml4[p], vm->hv.caps.ept_wb_ok)
+                    : vm->mem.vga_slat_pml4[p];
+            }
+        }
+
+        while (vm->running != 0)
+        {
+            if (max_exits > 0 && steps >= max_exits)
+            {
+                break;
+            }
+
+            bool need_full_svc = (steps == 0) ||
+                                 ((steps & 31) == 0) ||
+                                 (last_reason == DOS_EXIT_EXTERNAL_IRQ) ||
+                                 (last_reason == DOS_EXIT_HLT) ||
+                                 (last_reason == DOS_EXIT_HYPERCALL) ||
+                                 (last_reason == DOS_EXIT_IRQ_WINDOW) ||
+                                 (loop_vga != nullptr && loop_vga->page_dirty >= 2);
+            if (need_full_svc)
+            {
+                dos_service_host_and_irqs(vm);
+            }
+            else
+            {
+                dos_inject_pending_irq(vm);
+            }
+            if (vm->running == 0) { break; }
+
+            if (vm->want_idle_sleep_us > 0)
+            {
+                u64 req_slp = vm->want_idle_sleep_us;
+                vm->want_idle_sleep_us = 0;
+                if (dos_idle_sleep(vm, req_slp))
+                {
+                    if (vm->running == 0) { break; }
+                    dos_service_host_and_irqs(vm);
+                    if (vm->running == 0) { break; }
+                }
+            }
+
+            // Arm in-loop OUT 0x3C5/0x3C4 fast-path (inline IRR check -- avoids duplicate pic_has_pending!)
+            bool arm_fast = fast_hw_ok && (max_exits == 0) &&
+                            (loop_vga != nullptr) && (loop_vga->planar_mode != 0) &&
+                            ((loop_vga->seq_idx & 7) == 2) &&
+                            ((loop_vga->gc[5] & 0x0B) == 0) &&
+                            ((loop_vga->gc[3] & 0x1F) == 0) &&
+                            ((loop_vga->gc[1] & 0x0F) == 0) &&
+                            (loop_vga->gc[8] == 0xFF) &&
+                            (hv_has_pending_irq(&vm->hv) == 0) &&
+                            (loop_pp == nullptr || (loop_pp->master.irr & (u8)(~loop_pp->master.imr)) == 0);
+            if (arm_fast) { pf->arm_yes++; } else { pf->arm_no++; }
+            vm->hv.fast.enabled    = arm_fast ? 1 : 0;
+            vm->hv.fast.max_batch  = 512;
+            vm->hv.fast.fast_exits = 0;
+            vm->hv.fast.last_mask  = (loop_vga != nullptr && loop_vga->slat_mode == 2) ? (u64)(loop_vga->seq[2] & 0x0F) : 0;
+
+            u64 t_vm0 = cpu_rdtsc();
+            i32 rc = hv_run_once(&vm->hv, &vm->regs, &ex);
+            u64 t_vm1 = cpu_rdtsc();
+            u64 tot_vm = (t_vm1 > t_vm0) ? (t_vm1 - t_vm0) : 0;
+            u64 g_cyc  = vm->hv.fast.guest_cyc;
+            if (g_cyc > tot_vm) { g_cyc = tot_vm; }
+            pf->guest_cyc = pf->guest_cyc + g_cyc;
+            pf->hv_cyc    = pf->hv_cyc + (tot_vm - g_cyc);
+            vm->hv.fast.enabled = 0;
+            vm->hv.fast.slow_total++;
+            if (vm->hv.fast.fast_exits > 0 && loop_vga != nullptr)
+            {
+                u64 fcnt = vm->hv.fast.fast_exits;
+                vm->hv.fast.fast_total = vm->hv.fast.fast_total + fcnt;
+                vm->exit_count = vm->exit_count + fcnt;
+                steps = steps + fcnt;
+                vm->idle_work_epoch++;
+                vm->spin_streak = 0;
+                u8 lm = (u8)(vm->hv.fast.last_mask & 0x0F);
+                if (lm == 1 || lm == 2 || lm == 4 || lm == 8)
+                {
+                    loop_vga->seq[2] = lm;
+                    loop_vga->read_map_active = 0;
+                    loop_vga->slat_mode = 2;
+                    if (lm == 1)      { loop_vga->slat_plane = 0; }
+                    else if (lm == 2) { loop_vga->slat_plane = 1; }
+                    else if (lm == 4) { loop_vga->slat_plane = 2; }
+                    else              { loop_vga->slat_plane = 3; }
+                }
+                vm->hv.fast.fast_exits = 0;
+            }
+            if (rc != DOS_HV_OK)
+            {
+                vm->running   = 0;
+                vm->exit_code = rc;
+                break;
+            }
+
+            if (ex.reason == DOS_EXIT_IO_OUT || ex.reason == DOS_EXIT_IO_IN)
+            {
+                pf->ex_io++;
+                dos_perf_note_port(pf, ex.io_port);
+                u16 iop = ex.io_port;
+                bool is_bg_isr_port = (iop == 0x0020 || iop == 0x0021 || iop == 0x00A0 || iop == 0x00A1 ||
+                                       (iop >= 0x0040 && iop <= 0x0043) ||
+                                       (iop >= 0x0388 && iop <= 0x038B) ||
+                                       (iop >= 0x0220 && iop <= 0x022F) ||
+                                       (iop <= 0x000F) ||
+                                       (iop >= 0x0081 && iop <= 0x008F) ||
+                                       (iop >= 0x00C0 && iop <= 0x00DF) ||
+                                       iop == 0x03DA || iop == 0x03BA);
+                if (!is_bg_isr_port)
+                {
+                    vm->idle_work_epoch++;
+                    vm->spin_streak = 0;
+                }
+            }
+            else if (ex.reason == DOS_EXIT_EXTERNAL_IRQ)
+            {
+                pf->ex_ext++;
+                if (vm->headless == 0 && max_exits == 0 &&
+                    loop_vga != nullptr && loop_vga->page_flips > 2 &&
+                    (loop_pp == nullptr || (loop_pp->master.isr == 0 && loop_pp->slave.isr == 0)))
+                {
+                    u64 rip_zone = vm->regs.rip >> 15;
+                    if (vm->idle_work_epoch == vm->spin_last_work && rip_zone == vm->spin_last_rip)
+                    {
+                        vm->spin_streak++;
+                        if (vm->spin_streak >= 2)
+                        {
+                            vm->want_idle_sleep_us = 6800;
+                        }
+                    }
+                    else
+                    {
+                        vm->spin_streak    = 0;
+                        vm->spin_last_work = vm->idle_work_epoch;
+                        vm->spin_last_rip  = rip_zone;
+                    }
+                }
+            }
+            else if (ex.reason == DOS_EXIT_EPT_NPT_FAULT)
+            {
+                pf->ex_ept++;
+                pf->last_ept_gpa = ex.fault_gpa;
+                vm->idle_work_epoch++;
+                vm->spin_streak = 0;
+            }
+            else if (ex.reason == DOS_EXIT_HYPERCALL)
+            {
+                pf->ex_hc++;
+                vm->idle_work_epoch++;
+                vm->spin_streak = 0;
+            }
+            else if (ex.reason == DOS_EXIT_IRQ_WINDOW)   { pf->ex_win++; }
+            else if (ex.reason == DOS_EXIT_HLT)          { pf->ex_hlt++; }
+            else                                         { pf->ex_other++; vm->idle_work_epoch++; vm->spin_streak = 0; }
+
+            dos_handle_exit(vm, &ex);
+            u64 t_h1 = cpu_rdtsc();
+            u64 d_hdl = (t_h1 > t_vm1) ? (t_h1 - t_vm1) : 0;
+            if (ex.reason == DOS_EXIT_IO_OUT || ex.reason == DOS_EXIT_IO_IN) { pf->hdl_io_cyc = pf->hdl_io_cyc + d_hdl; }
+            else if (ex.reason == DOS_EXIT_EPT_NPT_FAULT)                    { pf->hdl_ept_cyc = pf->hdl_ept_cyc + d_hdl; }
+            else if (ex.reason == DOS_EXIT_HYPERCALL)                        { pf->hdl_hc_cyc = pf->hdl_hc_cyc + d_hdl; }
+            else if (ex.reason == DOS_EXIT_EXTERNAL_IRQ)                     { pf->hdl_ext_cyc = pf->hdl_ext_cyc + d_hdl; }
+            else                                                             { pf->hdl_other_cyc = pf->hdl_other_cyc + d_hdl; }
+
+            // Check 2-second telemetry window using zero-DIV TSC comparison!
+            if (vm->headless == 0 && max_exits == 0 &&
+                t_h1 >= pf->win_start_tsc && (t_h1 - pf->win_start_tsc) >= (pf->tsc_per_ms * 2000))
+            {
+                u64 emit_now = c::pit_timestamp_us();
+                if (emit_now >= pf->win_start_us && (emit_now - pf->win_start_us) >= DOS_PERF_INTERVAL_US)
+                {
+                    dos_perf_emit(vm, emit_now, false, true);
+                }
+                else
+                {
+                    // Re-calibrate tsc_per_ms early if nominal 2.5 GHz guess was lower than actual TSC
+                    u64 el_us = (emit_now > pf->win_start_us) ? (emit_now - pf->win_start_us) : 1000;
+                    if (el_us >= 10000) { pf->tsc_per_ms = ((t_h1 - pf->win_start_tsc) * 1000) / el_us; }
+                }
+            }
+
+            last_reason = ex.reason;
+            steps++;
+        }
+
+        // Emit final telemetry window and present final frame on clean interactive exit
+        if (vm->headless == 0 && max_exits == 0)
+        {
+            dos_perf_emit(vm, c::pit_timestamp_us(), false, false);
+        }
+        if (vm->headless == 0 && vm->vga != nullptr && vm->canvas != nullptr)
+        {
+            vga_render_to_canvas(vm, (dos_vga_t *)vm->vga, vm->canvas);
+        }
+
+        return vm->exit_code;
+    }
+
+    // ================================================================
+    // Public namespace dos API
+    // ================================================================
+
+    // Probe CPU virtualization capabilities and print human-readable diagnostics
+    i32 probe()
+    {
+        dos_hv_caps_t caps;
+        i32 st = hv_probe(&caps);
+        "DOS HV Probe: vendor=%s status=%s (%d)\n", caps.vendor_str, hv_status_str(st), st;
+        if (caps.vendor == DOS_HV_VENDOR_INTEL)
+        {
+            "  Intel VT-x=%u EPT=%u UnrestrictedGuest=%u VPID=%u EPT_WB=%u rev=0x%x\n",
+                caps.has_vmx, caps.has_ept, caps.has_ug, caps.has_vpid, caps.ept_wb_ok, caps.vmx_rev_id;
+        }
+        else if (caps.vendor == DOS_HV_VENDOR_AMD)
+        {
+            "  AMD-V SVM=%u NPT=%u NASID=%u\n", caps.has_svm, caps.has_npt, caps.svm_nasid;
+        }
+        return st;
+    }
+
+    void _bench_nop() {}
+
+    // 7-number hardware cycle micro-benchmark (prints exact TSC cycles per hot primitive)
+    void bench()
+    {
+        u64 t0 = cpu_rdtsc();
+        for (u32 i = 0; i < 10000; i++) { _bench_nop(); }
+        u64 c_call = (cpu_rdtsc() - t0) / 10000;
+
+        t0 = cpu_rdtsc();
+        u64 sink = 0;
+        for (u32 i = 0; i < 10000; i++) { sink = sink + cpu_rdtsc(); }
+        u64 c_rdtsc = (cpu_rdtsc() - t0) / 10000;
+
+        t0 = cpu_rdtsc();
+        for (u32 i = 0; i < 4000; i++) { sink = sink + c::pit_timestamp_us(); }
+        u64 c_pit = (cpu_rdtsc() - t0) / 4000;
+
+        t0 = cpu_rdtsc();
+        for (u32 i = 0; i < 100; i++) { c::task_yield(); }
+        u64 c_yld = (cpu_rdtsc() - t0) / 100;
+
+        i32 st = 0;
+        dos_vm_t *bvm = dos_vm_create("/dos", 4 * 1024 * 1024, DOS_HV_VENDOR_NONE, 1, &st);
+        u64 c_gpa = 0;
+        u64 c_ren = 0;
+        u64 c_vmx = 0;
+        if (bvm == nullptr)
+        {
+            bvm = dos_vm_create("/dos", 4 * 1024 * 1024, DOS_HV_VENDOR_INTEL, 1, &st);
+        }
+        if (bvm != nullptr)
+        {
+            t0 = cpu_rdtsc();
+            for (u32 i = 0; i < 10000; i++) { sink = sink + (u64)gpa_read32(&bvm->mem, 0x1000 + (i & 255)); }
+            c_gpa = (cpu_rdtsc() - t0) / 10000;
+
+            dos_vga_t *bv = (dos_vga_t *)bvm->vga;
+            if (bv != nullptr && bv->planes != nullptr)
+            {
+                u32 *fb = (u32 *)c::pmm_alloc_pages(250);
+                if (fb != nullptr)
+                {
+                    bv->planar_mode = 1;
+                    t0 = cpu_rdtsc();
+                    for (u32 i = 0; i < 20; i++) { _vga_render_planar_scaled_direct(bv, fb, 2); }
+                    c_ren = (cpu_rdtsc() - t0) / 20;
+                    c::pmm_free_bulk((u8 *)fb, 250);
+                }
+            }
+
+            if (bvm->hv.backend == DOS_HV_BACKEND_VMX || bvm->hv.backend == DOS_HV_BACKEND_SVM)
+            {
+                // Tiny 16-bit guest: 500x IN AL, 0x92 + INT 21h 4Ch
+                u8 prog[16];
+                prog[0]  = 0xB9; prog[1]  = 0xF4; prog[2]  = 0x01;
+                prog[3]  = 0xE4; prog[4]  = 0x92;
+                prog[5]  = 0xE2; prog[6]  = 0xFC;
+                prog[7]  = 0xB8; prog[8]  = 0x00; prog[9]  = 0x4C;
+                prog[10] = 0xCD; prog[11] = 0x21;
+                loader_load_buffer(bvm, (dos_mem_psp_t *)bvm->mem_psp, (dos_os_t *)bvm->os,
+                                   &prog[0], 12, "BENCH.COM", "", 0);
+                t0 = cpu_rdtsc();
+                dos_vm_run_loop(bvm, 600);
+                u64 dt = cpu_rdtsc() - t0;
+                c_vmx = (bvm->exit_count > 0) ? (dt / bvm->exit_count) : 0;
+            }
+            dos_vm_destroy(bvm);
+        }
+
+        u8 bbuf[256];
+        c::snprintf(&bbuf[0], 256,
+                    "DOS:BENCH call=%llu rdtsc=%llu pit_us=%llu gpa32=%llu ren2x=%llu yield=%llu vmexit=%llu (sink=%llu)\r\n",
+                    c_call, c_rdtsc, c_pit, c_gpa, c_ren, c_yld, c_vmx, sink & 1);
+        c::dbg_log(&bbuf[0]);
+        "%s", &bbuf[0];
+    }
+
+    void stats()
+    {
+        if (g_active_vm == nullptr)
+        {
+            "dos::stats: no active DOS VM\n";
+            return;
+        }
+        dos_perf_emit(g_active_vm, c::pit_timestamp_us(), true, false);
+    }
+
+    void set_scale(u32 scale)
+    {
+        if (g_active_vm != nullptr)
+        {
+            dos_set_win_scale(g_active_vm, scale);
+        }
+    }
+
+    void stop()
+    {
+        if (g_active_vm != nullptr)
+        {
+            g_active_vm->running = 0;
+        }
+    }
+
+    i32 run_sync(u8 *root_dir, u8 *exe_path, u8 *cmdline)
+    {
+        c::dbg_log("DOS:RUN:START\r\n");
+        g_dos_owner_tid = c::task_self_id();
+
+        if (exe_path == nullptr || exe_path[0] == 0)
+        {
+            "dos::run error: null or empty executable path\n";
+            g_dos_launching = false;
+            g_dos_owner_tid = 0;
+            return DOS_HV_ERR_INVALID_ARG;
+        }
+
+        u8 derived_root[DOS_MAX_PATH];
+        u8 leaf_exe[64];
+        dos_split_exe_path(exe_path, derived_root, DOS_MAX_PATH, leaf_exe, 64);
+
+        u8 *use_root = (root_dir != nullptr && root_dir[0] != 0) ? root_dir : derived_root;
+
+        i32 st = DOS_HV_OK;
+        dos_vm_t *vm = dos_vm_create(use_root, DOS_GUEST_RAM_DEFAULT, DOS_HV_VENDOR_NONE, 0, &st);
+        if (vm == nullptr)
+        {
+            "dos::run failed: %s (%d)\n", hv_status_str(st), st;
+            g_dos_launching = false;
+            g_dos_owner_tid = 0;
+            return st;
+        }
+
+        c::strncpy(vm->exe_name, leaf_exe, 63);
+        vm->exe_name[63] = 0;
+
+        // Open compositor window (640x400 -- 2x scale of 320x200 / native 80x25x16 text)
+        window_t *win = (window_t *)c::win_create(DOS_WIN_W, DOS_WIN_H);
+        if (win == nullptr)
+        {
+            "dos::run error: win_create failed\n";
+            dos_vm_destroy(vm);
+            g_dos_launching = false;
+            g_dos_owner_tid = 0;
+            return DOS_HV_ERR_OOM;
+        }
+        vm->window = win;
+        vm->canvas = (canvas_t *)c::win_canvas((u8 *)win);
+
+        u8 title[64];
+        c::snprintf(title, 64, "DOS -- %s [%ux]", leaf_exe, vm->win_scale);
+        c::win_set_title((u8 *)win, title);
+        c::win_set_resizable((u8 *)win, 0);
+        c::win_focus((u8 *)win);
+
+        // Load executable from mounted C:\ FPFS directory
+        u8 *args = (cmdline != nullptr) ? cmdline : "";
+        i32 lrc = loader_load_file(vm, (dos_fs_t *)vm->fs, (dos_mem_psp_t *)vm->mem_psp,
+                                   (dos_os_t *)vm->os, leaf_exe, args, 0);
+        if (lrc != 0)
+        {
+            "dos::run error: failed to load '%s' from '%s' (err=%d)\n", leaf_exe, use_root, lrc;
+            dos_vm_destroy(vm);
+            g_dos_launching = false;
+            g_dos_owner_tid = 0;
+            return lrc;
+        }
+
+        c::dbg_log("DOS:RUN:LOADED\r\n");
+        g_active_vm = vm;
+
+        if (g_dos_is_bg)
+        {
+            c::task_detach_console();
+            g_dos_launching = false;
+        }
+
+        i32 rc = dos_vm_run_loop(vm, 0);
+
+        g_active_vm = nullptr;
+        dos_vm_destroy(vm);
+        g_dos_owner_tid = 0;
+        g_dos_launching = false;
+        c::dbg_log("DOS:RUN:EXIT\r\n");
+        if (c::fpfs_is_read_only() == 0)
+        {
+            log::flush();
+        }
+        return rc;
+    }
+
+    void _dos_bg_task_entry()
+    {
+        run_sync(g_launch_root, g_launch_exe, g_launch_args);
+    }
+
+    i32 run_in(u8 *root_dir, u8 *exe_path, u8 *cmdline)
+    {
+        if (g_active_vm != nullptr || g_dos_launching)
+        {
+            if (g_dos_owner_tid != 0 && c::task_is_alive(g_dos_owner_tid))
+            {
+                if (g_active_vm != nullptr && g_active_vm->window != nullptr)
+                {
+                    c::win_focus((u8 *)g_active_vm->window);
+                }
+                "DOS VM already running (tid=%u)\n", g_dos_owner_tid;
+                return 0;
+            }
+            g_active_vm     = nullptr;
+            g_dos_owner_tid = 0;
+            g_dos_launching = false;
+            g_dos_is_bg     = false;
+        }
+
+        if (exe_path == nullptr || exe_path[0] == 0)
+        {
+            "dos::run error: null executable path\n";
+            return DOS_HV_ERR_INVALID_ARG;
+        }
+
+        // Mirror gameboy::play(): spawn background task when launched from Fool shell
+        if (c::task_self_id() == 1)
+        {
+            c::memset(g_launch_root, 0, DOS_MAX_PATH);
+            c::memset(g_launch_exe, 0, DOS_MAX_PATH);
+            c::memset(g_launch_args, 0, 256);
+
+            if (root_dir != nullptr)
+            {
+                c::strncpy(g_launch_root, root_dir, DOS_MAX_PATH - 1);
+            }
+            c::strncpy(g_launch_exe, exe_path, DOS_MAX_PATH - 1);
+            if (cmdline != nullptr)
+            {
+                c::strncpy(g_launch_args, cmdline, 255);
+            }
+
+            g_dos_is_bg     = true;
+            g_dos_launching = true;
+
+            i32 tid = c::task_create("DOS", (u8 *)&_dos_bg_task_entry);
+            if (tid < 0)
+            {
+                g_dos_is_bg     = false;
+                g_dos_launching = false;
+                "dos::run error: task_create failed\n";
+                return DOS_HV_ERR_OOM;
+            }
+
+            while (g_dos_launching && c::task_is_alive((u32)tid))
+            {
+                c::task_yield();
+            }
+            g_dos_launching = false;
+            return 0;
+        }
+
+        g_dos_is_bg     = false;
+        g_dos_launching = false;
+        return run_sync(root_dir, exe_path, cmdline);
+    }
+
+    i32 run_args(u8 *exe_path, u8 *cmdline)
+    {
+        return run_in(nullptr, exe_path, cmdline);
+    }
+
+    i32 run(u8 *exe_path)
+    {
+        return run_in(nullptr, exe_path, "");
+    }
+}
+
+#endif

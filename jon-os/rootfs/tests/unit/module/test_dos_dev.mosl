@@ -1,0 +1,293 @@
+// ================================================================
+// test_dos_dev.mosl -- Unit tests for virtual PC hardware devices
+// Covers: CP437 font, VGA Text/Mode 13h/Mode X/Y + CRTC flip +
+// VBE + INT 10h, dual 8259 PIC + 8254 PIT + BDA/INT 1Ah, virtual
+// i8042 + INT 16h + INT 33h mouse, SB16 DSP/DMA + OPL2 FM audio.
+// ================================================================
+
+#include "/tests/unit/module/harness.mosl"
+#include "/projects/dos/dos.mosl"
+
+_mod_start("DOS_DEV");
+
+void test_dos_dev_suite()
+{
+    u8 *heap_warm = c::malloc(256 * 1024);
+    if (heap_warm != nullptr) { c::free(heap_warm); }
+    u64 pages_before = c::pmm_free_pages();
+    i32 st = 0;
+    dos_vm_t *vm = dos::dos_vm_create("/tests", 4 * 1024 * 1024, DOS_HV_VENDOR_INTEL, 1, &st);
+    _check(vm != nullptr && st == DOS_HV_OK, "dos_dev: synthetic VM created");
+
+    dos_vga_t     *vga = (dos_vga_t *)vm->vga;
+    dos_input_t   *inp = (dos_input_t *)vm->input;
+    dos_pic_pit_t *pp  = (dos_pic_pit_t *)vm->pic_pit;
+    dos_audio_t   *aud = (dos_audio_t *)vm->audio;
+
+    _section("DOS DEV: CP437, VGA TEXT / MODE 13h / MODE X / VBE");
+
+    // 1. CP437 font check ('A' has non-zero glyph rows, space is blank)
+    u32 a_bits = 0;
+    u32 sp_bits = 0;
+    for (u8 r = 0; r < 16; r++)
+    {
+        a_bits  = a_bits | (u32)dos::cp437_glyph_row('A', r);
+        sp_bits = sp_bits | (u32)dos::cp437_glyph_row(' ', r);
+    }
+    _check(a_bits != 0, "dos_vga: CP437 'A' has non-zero pixels");
+    _check_eq((i64)sp_bits, 0, "dos_vga: CP437 ' ' is blank");
+
+    // 2. INT 10h teletype output updates 0xB8000 and renders ARGB pixels
+    dos::bios_tty_putchar(vm, vga, 'H');
+    dos::bios_tty_putchar(vm, vga, 'i');
+    _check_eq((i64)dos::gpa_read8(&vm->mem, DOS_VGA_TEXT_BASE + 0), 'H', "dos_vga: TTY wrote 'H' to 0xB8000");
+    _check_eq((i64)dos::gpa_read8(&vm->mem, DOS_VGA_TEXT_BASE + 2), 'i', "dos_vga: TTY wrote 'i' to 0xB8002");
+
+    // 3. Mode 13h (320x200x256) + DAC palette write + ARGB render
+    vm->regs.rax = 0x0013;
+    dos::bios_int10(vm, vga);
+    _check_hex((i64)vga->video_mode, 0x13, "dos_vga: INT 10h AX=0013h sets Mode 13h");
+    _check_hex((i64)dos::gpa_read8(&vm->mem, 0x0449), 0x13, "dos_vga: BDA video mode == 0x13");
+
+    // Set palette index 1 = pure red (63, 0, 0) via ports 0x3C8/0x3C9
+    dos::vga_port_out(vm, vga, 0x3C8, 1);
+    dos::vga_port_out(vm, vga, 0x3C9, 63);
+    dos::vga_port_out(vm, vga, 0x3C9, 0);
+    dos::vga_port_out(vm, vga, 0x3C9, 0);
+    dos::gpa_write8(&vm->mem, DOS_VGA_MEM_BASE + 0, 1);
+
+    u32 *fb = (u32 *)c::pmm_alloc_pages(300);
+    _check(fb != nullptr, "dos_vga: allocated test ARGB buffer");
+    dos::vga_render_to_argb(vm, vga, fb, 640, 400);
+    u32 p0 = fb[0];
+    _check(((p0 >> 16) & 0xFF) >= 0xFC && ((p0 >> 8) & 0xFF) == 0 && (p0 & 0xFF) == 0,
+           "dos_vga: Mode 13h DAC red rendered accurately");
+
+    // 4. Doom Mode Y / Mode X transition: clear Sequencer reg 4 bit 3 -> enables planar trap!
+    dos::vga_port_out(vm, vga, 0x3C4, 0x04);
+    dos::vga_port_out(vm, vga, 0x3C5, 0x06); // Chain-4 off!
+    _check_eq((i64)vga->planar_mode, 1, "dos_vga: clearing Chain-4 enables planar Mode X/Y");
+    _check_eq((i64)vm->mem.planar_trap_on, 1, "dos_vga: EPT/NPT planar trap armed");
+
+    // Write palette color 2 (green) to plane 1 at CRTC page offset 0x4000
+    dos::vga_port_out(vm, vga, 0x3C8, 2);
+    dos::vga_port_out(vm, vga, 0x3C9, 0);
+    dos::vga_port_out(vm, vga, 0x3C9, 63);
+    dos::vga_port_out(vm, vga, 0x3C9, 0);
+    dos::vga_port_out(vm, vga, 0x3C4, 0x02);
+    dos::vga_port_out(vm, vga, 0x3C5, 0x02); // Map Mask = plane 1 only
+    dos::vga_planar_write(vga, 0x4000, 2);
+    // Flip CRTC start address to 0x4000 (0x0C=0x40, 0x0D=0x00)
+    dos::vga_port_out(vm, vga, 0x3D4, 0x0C);
+    dos::vga_port_out(vm, vga, 0x3D5, 0x40);
+    dos::vga_port_out(vm, vga, 0x3D4, 0x0D);
+    dos::vga_port_out(vm, vga, 0x3D5, 0x00);
+    dos::vga_render_to_argb(vm, vga, fb, 640, 400);
+    // Pixel x=1 (plane 1) scaled 2x -> columns 2 and 3 in 640px row 0
+    u32 pg = fb[2];
+    _check(((pg >> 8) & 0xFF) >= 0xFC && ((pg >> 16) & 0xFF) == 0,
+           "dos_vga: Mode Y planar write + CRTC start-address page flip rendered");
+
+    // 4b. 32-bit flat PM planar fault decoding (CS.base == 0, Watcom CMP [eax], dl prefetch)
+    dos_regs_t saved_r = vm->regs;
+    vm->regs.cr0 = 0x0011;
+    vm->regs.cs.selector = 0x0167;
+    vm->regs.cs.base     = 0;
+    vm->regs.cs.access   = 0x40FB;
+    vm->regs.rip         = 0x00040000;
+    vm->regs.rax         = 0x000A0000;
+    vm->regs.rdx         = 0x00000002;
+    dos::gpa_write8(&vm->mem, 0x00040000, 0x38); // CMP byte ptr [eax], dl
+    dos::gpa_write8(&vm->mem, 0x00040001, 0x10);
+    dos_exit_info_t cmp_ex;
+    c::memset((u8 *)&cmp_ex, 0, sizeof(dos_exit_info_t));
+    cmp_ex.reason    = DOS_EXIT_EPT_NPT_FAULT;
+    cmp_ex.fault_gpa = DOS_VGA_MEM_BASE + 0x4000;
+    dos::vga_port_out(vm, vga, 0x3CE, 0x04);
+    dos::vga_port_out(vm, vga, 0x3CF, 0x01); // Read Map = plane 1 (contains value 2)
+    dos::vga_handle_planar_fault(vm, vga, &cmp_ex);
+    _check_hex((i64)vm->regs.rip, 0x00040002, "dos_vga: 32-bit PM base==0 CMP [eax],dl decoded 2 bytes");
+    _check((vm->regs.rflags & 0x0040) != 0, "dos_vga: CMP [eax],dl set ZF when plane byte == dl");
+    vm->regs = saved_r;
+
+    // 5. VBE 4F00h query returns AX=004Fh
+    vm->regs.rax = 0x4F00;
+    vm->regs.es.selector = 0x1000;
+    vm->regs.es.base     = 0x10000;
+    vm->regs.rdi         = 0x0000;
+    dos::bios_int10(vm, vga);
+    _check_hex((i64)(vm->regs.rax & 0xFFFF), 0x004F, "dos_vbe: AX=4F00h returns 0x004F");
+    _check_eq((i64)dos::gpa_read8(&vm->mem, 0x10000), 'V', "dos_vbe: VESA signature byte 0 == 'V'");
+
+    c::pmm_free_bulk((u8 *)fb, 300);
+
+    _section("DOS DEV: DUAL 8259 PIC, 8254 PIT & INT 1Ah");
+
+    // 6. PIC priority, vector base remap (for DOS/4GW), and EOI
+    dos::pic_raise_irq(pp, 1);
+    dos::pic_raise_irq(pp, 0);
+    _check(dos::pic_has_pending(pp), "dos_pic: pending IRQ reported");
+    i32 v0 = dos::pic_poll_vector(pp);
+    _check_hex((i64)v0, 0x08, "dos_pic: IRQ 0 has higher priority than IRQ 1 (vec 0x08)");
+    dos::pic_pit_port_out(pp, 0x20, 0x20); // EOI
+    i32 v1 = dos::pic_poll_vector(pp);
+    _check_hex((i64)v1, 0x09, "dos_pic: IRQ 1 delivered after IRQ 0 EOI (vec 0x09)");
+    dos::pic_pit_port_out(pp, 0x20, 0x20); // EOI
+
+    // Remap master PIC to base 0x20 via ICW1-ICW4
+    dos::pic_pit_port_out(pp, 0x20, 0x11);
+    dos::pic_pit_port_out(pp, 0x21, 0x20);
+    dos::pic_pit_port_out(pp, 0x21, 0x04);
+    dos::pic_pit_port_out(pp, 0x21, 0x01);
+    dos::pic_pit_port_out(pp, 0x21, 0x00);
+    dos::pic_raise_irq(pp, 5);
+    _check_hex((i64)dos::pic_poll_vector(pp), 0x25, "dos_pic: remapped IRQ 5 -> vector 0x25");
+    dos::pic_pit_port_out(pp, 0x20, 0x20);
+
+    // 7. PIT channel 0 reprogramming (Doom 35 Hz -> divisor 34091)
+    dos::pic_pit_port_out(pp, 0x43, 0x36);
+    dos::pic_pit_port_out(pp, 0x40, (u8)(34091 & 0xFF));
+    dos::pic_pit_port_out(pp, 0x40, (u8)((34091 >> 8) & 0xFF));
+    _check_eq((i64)dos::pit_get_reload(pp, 0), 34091, "dos_pit: ch0 divisor reprogrammed to 34091");
+    _check_eq((i64)dos::pit_get_freq_hz(pp, 0), 35, "dos_pit: ch0 frequency == 35 Hz");
+
+    // BDA tick + INT 1Ah AH=00h
+    dos::bios_int08_default(vm, pp);
+    vm->regs.rax = 0x0000;
+    dos::bios_int1a(vm, pp);
+    _check_eq((i64)(vm->regs.rdx & 0xFFFF), 1, "dos_int1a: BDA tick count incremented to 1");
+
+    _section("DOS DEV: VIRTUAL i8042, INT 16h & INT 33h MOUSE");
+
+    // 8. Keyboard event -> AT Set 1 scancode FIFO + IRQ 1 + INT 16h
+    event_t kev;
+    c::memset((u8 *)&kev, 0, sizeof(event_t));
+    kev.type = EV_KEY_PRESS;
+    kev.payload.keys.scancode = SC_A;
+    kev.payload.keys.ascii    = 'a';
+    bool want_irq1 = dos::input_push_event(vm, inp, &kev);
+    _check(want_irq1, "dos_kbd: key press requests IRQ 1");
+    _check((dos::input_port_in(vm, inp, 0x64) & 1) != 0, "dos_kbd: port 0x64 OBF set");
+    _check_hex((i64)dos::input_port_in(vm, inp, 0x60), SC_A, "dos_kbd: port 0x60 returns Set 1 make code");
+
+    // INT 16h AH=00h reads 'a'
+    vm->regs.rax = 0x0000;
+    dos::bios_int16(vm, inp);
+    _check_eq((i64)(vm->regs.rax & 0xFF), 'a', "dos_int16: read key returns ASCII 'a'");
+
+    // 9. INT 33h mouse reset, position, buttons, mickeys
+    vm->regs.rax = 0x0000;
+    dos::mouse_int33(vm, inp);
+    _check_hex((i64)(vm->regs.rax & 0xFFFF), 0xFFFF, "dos_mouse: INT 33h AX=0000h installed");
+    event_t mev;
+    c::memset((u8 *)&mev, 0, sizeof(event_t));
+    mev.type = EV_MOUSE_MOVE;
+    mev.payload.mouse_move.x_abs   = 120;
+    mev.payload.mouse_move.y_abs   = 80;
+    mev.payload.mouse_move.x_delta = 12;
+    mev.payload.mouse_move.y_delta = -4;
+    dos::input_push_event(vm, inp, &mev);
+    vm->regs.rax = 0x000B;
+    dos::mouse_int33(vm, inp);
+    _check_eq((i64)(i16)(vm->regs.rcx & 0xFFFF), 12, "dos_mouse: INT 33h 000Bh mickey X == 12");
+    _check_eq((i64)(i16)(vm->regs.rdx & 0xFFFF), -4, "dos_mouse: INT 33h 000Bh mickey Y == -4");
+
+    _section("DOS DEV: SB16 DSP/DMA & OPL2 FM AUDIO");
+
+    // 10. SB16 DSP reset -> 0xAA, version -> 4.05, DMA + IRQ 5
+    dos::audio_port_out(vm, aud, 0x226, 1);
+    dos::audio_port_out(vm, aud, 0x226, 0);
+    _check_hex((i64)dos::audio_port_in(vm, aud, 0x22A), 0xAA, "dos_sb16: DSP reset produces 0xAA");
+    dos::audio_port_out(vm, aud, 0x22C, 0xE1);
+    _check_hex((i64)dos::audio_port_in(vm, aud, 0x22A), 0x04, "dos_sb16: DSP version major == 4");
+    _check_hex((i64)dos::audio_port_in(vm, aud, 0x22A), 0x05, "dos_sb16: DSP version minor == 5");
+
+    // Program DMA ch 1 at GPA 0x20000 (page 2, addr 0, count 63 -> 64 bytes) with non-zero PCM
+    for (u64 k = 0; k < 64; k++)
+    {
+        dos::gpa_write8(&vm->mem, 0x20000 + k, ((k & 4) != 0) ? 0xE0 : 0x20);
+    }
+    dos::audio_port_out(vm, aud, 0x0A, 0x05); // mask ch 1
+    dos::audio_port_out(vm, aud, 0x0C, 0x00); // clear flip-flop
+    dos::audio_port_out(vm, aud, 0x0B, 0x49); // single-cycle read ch 1
+    dos::audio_port_out(vm, aud, 0x02, 0x00);
+    dos::audio_port_out(vm, aud, 0x02, 0x00);
+    dos::audio_port_out(vm, aud, 0x83, 0x02); // page 2 -> 0x20000
+    dos::audio_port_out(vm, aud, 0x03, 63);
+    dos::audio_port_out(vm, aud, 0x03, 0);
+    dos::audio_port_out(vm, aud, 0x0A, 0x01); // unmask ch 1
+
+    // SB16 8-bit single-cycle DMA playback at 22050 Hz, 64 bytes
+    dos::audio_port_out(vm, aud, 0x22C, 0x41);
+    dos::audio_port_out(vm, aud, 0x22C, (u8)((22050 >> 8) & 0xFF));
+    dos::audio_port_out(vm, aud, 0x22C, (u8)(22050 & 0xFF));
+    dos::audio_port_out(vm, aud, 0x22C, 0x14);
+    dos::audio_port_out(vm, aud, 0x22C, 63);
+    dos::audio_port_out(vm, aud, 0x22C, 0);
+
+    // Also trigger OPL2 channel 0 key-on (440 Hz tone)
+    dos::audio_port_out(vm, aud, 0x388, 0x20); dos::audio_port_out(vm, aud, 0x389, 0x01); // mod mult=1
+    dos::audio_port_out(vm, aud, 0x388, 0x23); dos::audio_port_out(vm, aud, 0x389, 0x01); // car mult=1
+    dos::audio_port_out(vm, aud, 0x388, 0x43); dos::audio_port_out(vm, aud, 0x389, 0x00); // car max vol
+    dos::audio_port_out(vm, aud, 0x388, 0x63); dos::audio_port_out(vm, aud, 0x389, 0xF0); // fast attack
+    dos::audio_port_out(vm, aud, 0x388, 0x83); dos::audio_port_out(vm, aud, 0x389, 0x0F); // sustain
+    dos::audio_port_out(vm, aud, 0x388, 0xA0); dos::audio_port_out(vm, aud, 0x389, 0x41); // fnum lo
+    dos::audio_port_out(vm, aud, 0x388, 0xB0); dos::audio_port_out(vm, aud, 0x389, 0x31); // key-on + block 4
+
+    i16 pcm_out[512];
+    c::memset((u8 *)pcm_out, 0, sizeof(pcm_out));
+    u32 rendered = dos::audio_render_samples(vm, aud, pp, pcm_out, 256);
+    _check_eq((i64)rendered, 256, "dos_audio: rendered 256 stereo frames");
+    u64 energy = 0;
+    for (u32 si = 0; si < 512; si++)
+    {
+        i64 sv = (i64)pcm_out[si];
+        if (sv < 0) { sv = -sv; }
+        energy = energy + (u64)sv;
+    }
+    _check(energy > 0, "dos_audio: SB16 DMA + OPL2 FM produced non-zero PCM energy");
+    _check((dos::pic_get_irr(pp, 0) & (1 << 5)) != 0, "dos_sb16: DMA completion raised virtual IRQ 5");
+
+    // 11. Regression: Write Mode 1 backwards 4-plane latch-copy bulk fast-path (DOOM I_UpdateBox)
+    dos::vga_set_mode(vm, vga, 0x13);
+    dos::vga_port_out(vm, vga, 0x3C4, 0x04); dos::vga_port_out(vm, vga, 0x3C5, 0x06); // planar Mode Y
+    dos::vga_port_out(vm, vga, 0x3C4, 0x02); dos::vga_port_out(vm, vga, 0x3C5, 0x0F); // all 4 planes
+    dos::vga_port_out(vm, vga, 0x3CE, 0x05); dos::vga_port_out(vm, vga, 0x3CF, 0x41); // Write Mode 1
+    for (u32 k = 0; k < 5; k++)
+    {
+        vga->planes[0x00000 + 0x100 + k] = (u8)(0x10 + k);
+        vga->planes[0x10000 + 0x100 + k] = (u8)(0x20 + k);
+        vga->planes[0x20000 + 0x100 + k] = (u8)(0x30 + k);
+        vga->planes[0x30000 + 0x100 + k] = (u8)(0x40 + k);
+    }
+    // Install exact DOOM Write Mode 1 loop bytes at GPA 0x20000 (CS.base=0, 32-bit PM)
+    u8 wm1_code[12] = { 0x4A, 0x8A, 0x0B, 0x4B, 0x48, 0x88, 0x4A, 0x01, 0x85, 0xC0, 0x7D, 0xF4 };
+    dos::gpa_copy_in(&vm->mem, 0x20000, wm1_code, 12);
+    vm->regs.cr0 = 0x0011;
+    vm->regs.cs.base = 0; vm->regs.cs.access = 0x409B;
+    vm->regs.ds.base = 0;
+    vm->regs.rip = 0x20001; // faulting at 8A 0B (mov cl, [ebx])
+    vm->regs.rax = 4;       // bulk-copy first 4 bytes (0x104..0x101), leave final byte (0x100) for normal read
+    vm->regs.rbx = 0xA0104;
+    vm->regs.rdx = 0xA0203; // [edx+1] = 0xA0204
+    dos_exit_info_t wm1_ex;
+    c::memset((u8 *)&wm1_ex, 0, sizeof(dos_exit_info_t));
+    wm1_ex.reason = DOS_EXIT_EPT_NPT_FAULT;
+    wm1_ex.fault_gpa = 0xA0104;
+    wm1_ex.fault_is_write = 0;
+    dos::vga_handle_planar_fault(vm, vga, &wm1_ex);
+    _check_hex((i64)(vm->regs.rax & 0xFFFFFFFF), 0xFFFFFFFF, "dos_vga_wm1: single-fault bulk copy finishes loop (EAX == -1)");
+    _check_hex((i64)(vm->regs.rbx & 0xFFFFFFFF), 0xA00FF, "dos_vga_wm1: EBX advanced past final source byte");
+    _check_hex((i64)(vm->regs.rip & 0xFFFFFFFF), 0x2000C, "dos_vga_wm1: RIP exited loop past jge");
+    _check_hex((i64)vga->planes[0x00000 + 0x204], 0x14, "dos_vga_wm1: plane 0 copied byte 0x104 -> 0x204");
+    _check_hex((i64)vga->planes[0x00000 + 0x200], 0x10, "dos_vga_wm1: plane 0 copied final byte 0x100 -> 0x200");
+    _check_hex((i64)vga->planes[0x30000 + 0x201], 0x41, "dos_vga_wm1: plane 3 copied byte 0x101 -> 0x201");
+    _check_hex((i64)vga->latches[2], 0x30, "dos_vga_wm1: final byte latches[2] loaded with 0x30");
+
+    dos::dos_vm_destroy(vm);
+    u64 pages_after = c::pmm_free_pages();
+    _check_eq((i64)pages_after, (i64)pages_before, "dos_dev: zero PMM page leaks after destroy");
+}
+
+test_dos_dev_suite();
+_mod_end();

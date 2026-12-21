@@ -1,0 +1,922 @@
+// ================================================================
+// dos/timer/pic_pit.mosl -- Pure-MOSL virtual dual 8259A PIC,
+// 3-channel 8254 PIT, Port 0x61 PC speaker gate, default BIOS
+// INT 08h BDA tick handler, and BIOS INT 1Ah clock/RTC services
+// ================================================================
+
+#ifndef MOSL_DOS_PIC_PIT
+#define MOSL_DOS_PIC_PIT
+
+#include "/projects/dos/types.mosl"
+#include "/projects/dos/hv/guest_mem.mosl"
+
+// ---- Legacy PC PIC / PIT / Port 0x61 I/O ports ----
+#define DOS_PIC_MASTER_CMD    0x20
+#define DOS_PIC_MASTER_DATA   0x21
+#define DOS_PIC_SLAVE_CMD     0xA0
+#define DOS_PIC_SLAVE_DATA    0xA1
+
+#define DOS_PIT_CH0_PORT      0x40
+#define DOS_PIT_CH1_PORT      0x41
+#define DOS_PIT_CH2_PORT      0x42
+#define DOS_PIT_CMD_PORT      0x43
+#define DOS_PORT61_SPEAKER    0x61
+
+// ---- PIT timing and BDA constants ----
+#define DOS_PIT_CLOCK_HZ      1193182
+#define DOS_PIT_MAX_STEP_US   100000
+#define DOS_BDA_TICK_GPA      0x046C
+#define DOS_BDA_MIDNIGHT_GPA  0x0470
+#define DOS_TICKS_PER_DAY     0x1800B0
+
+// ---- Single 8259A PIC chip state ----
+struct dos_pic_chip_t {
+    u8 vec_base;
+    u8 imr;
+    u8 irr;
+    u8 isr;
+    u8 icw_step;
+    u8 icw4_needed;
+    u8 read_isr_mode;
+    u8 auto_eoi;
+    u8 single_mode;
+    u8 icw3_val;
+    u8 _pad0[6];
+};
+
+// ---- Single 8254 PIT counter channel ----
+struct dos_pit_ch_t {
+    u32 reload;
+    u32 counter;
+    u16 latch;
+    u8  mode;
+    u8  access_mode;
+    u8  write_hi;
+    u8  read_hi;
+    u8  latched;
+    u8  gate;
+    u8  out_state;
+    u8  write_lo_buf;
+    u8  bcd_mode;
+    u8  _pad0[5];
+    u64 accum_ticks;
+};
+
+// ---- Combined Dual-PIC + 3-Channel PIT + Port 0x61 device ----
+struct dos_pic_pit_t {
+    dos_pic_chip_t master;
+    dos_pic_chip_t slave;
+    dos_pit_ch_t   pit[3];
+    u64            last_us;
+    u8             port61_val;
+    u8             _pad0[7];
+    u64            total_irq0;
+    u64            pit_tick_rem;
+};
+
+namespace dos
+{
+    // Return index (0..7) of lowest set bit (highest priority), or 8 if zero
+    u32 _pic_highest_bit(u8 mask)
+    {
+        for (u32 i = 0; i < 8; i++)
+        {
+            if ((mask & (u8)(1 << i)) != 0)
+            {
+                return i;
+            }
+        }
+        return 8;
+    }
+
+    // Clear highest-priority (lowest bit index) bit in chip ISR
+    void _pic_clear_highest_isr(dos_pic_chip_t *chip)
+    {
+        u32 bit = _pic_highest_bit(chip->isr);
+        if (bit < 8)
+        {
+            u8 clr = (u8)((~(1 << bit)) & 0xFF);
+            chip->isr = (u8)(chip->isr & clr);
+        }
+    }
+
+    // Synchronize master IRQ 2 cascade line from slave pending unmasked IRQs
+    void _pic_update_cascade(dos_pic_pit_t *pp)
+    {
+        u8 slave_pend = (u8)(pp->slave.irr & (u8)((~pp->slave.imr) & 0xFF));
+        if (slave_pend != 0)
+        {
+            pp->master.irr = (u8)(pp->master.irr | 0x04);
+        }
+        else
+        {
+            pp->master.irr = (u8)(pp->master.irr & 0xFB);
+        }
+    }
+
+    // Determine highest-priority deliverable IRQ (0..15) without modifying state, or -1
+    i32 _pic_peek_irq(dos_pic_pit_t *pp)
+    {
+        if (pp == nullptr)
+        {
+            return -1;
+        }
+
+        u8 m_pend = (u8)(pp->master.irr & (u8)((~pp->master.imr) & 0xFF));
+        if (m_pend == 0)
+        {
+            return -1;
+        }
+
+        u32 m_in_svc = (pp->master.isr != 0) ? _pic_highest_bit(pp->master.isr) : 8;
+
+        for (u32 i = 0; i < 8; i++)
+        {
+            if (i > m_in_svc)
+            {
+                break;
+            }
+
+            if ((m_pend & (u8)(1 << i)) == 0)
+            {
+                continue;
+            }
+
+            if (i == 2)
+            {
+                u8  s_pend   = (u8)(pp->slave.irr & (u8)((~pp->slave.imr) & 0xFF));
+                u32 s_in_svc = _pic_highest_bit(pp->slave.isr);
+                u32 s_irq    = _pic_highest_bit(s_pend);
+                if (s_irq < 8 && s_irq < s_in_svc)
+                {
+                    return (i32)(8 + s_irq);
+                }
+                if (i == m_in_svc)
+                {
+                    break;
+                }
+            }
+            else
+            {
+                if (i < m_in_svc)
+                {
+                    return (i32)i;
+                }
+                break;
+            }
+        }
+
+        return -1;
+    }
+
+    void _pic_write_cmd(dos_pic_pit_t *pp, dos_pic_chip_t *chip, u8 val)
+    {
+        // ICW1 (bit 4 == 1): begin initialization sequence
+        if ((val & 0x10) != 0)
+        {
+            chip->icw_step      = 1;
+            chip->icw4_needed   = (u8)(val & 0x01);
+            chip->single_mode   = (u8)((val >> 1) & 0x01);
+            chip->imr           = 0;
+            chip->isr           = 0;
+            chip->read_isr_mode = 0;
+            chip->auto_eoi      = 0;
+            _pic_update_cascade(pp);
+            return;
+        }
+
+        // OCW3 (bits 4:3 == 01)
+        if ((val & 0x08) != 0)
+        {
+            if ((val & 0x02) != 0)
+            {
+                chip->read_isr_mode = (u8)(val & 0x01);
+            }
+            return;
+        }
+
+        // OCW2 (bits 4:3 == 00): EOI commands
+        u8 cmd = (u8)(val & 0xE0);
+        if (cmd == 0x20 || cmd == 0xA0)
+        {
+            // Non-specific EOI (or rotate on non-specific EOI)
+            _pic_clear_highest_isr(chip);
+            _pic_update_cascade(pp);
+        }
+        else if (cmd == 0x60 || cmd == 0xE0)
+        {
+            // Specific EOI (or rotate on specific EOI) for level (val & 7)
+            u8 lvl = (u8)(val & 0x07);
+            u8 clr = (u8)((~(1 << lvl)) & 0xFF);
+            chip->isr = (u8)(chip->isr & clr);
+            _pic_update_cascade(pp);
+        }
+    }
+
+    void _pic_write_data(dos_pic_pit_t *pp, dos_pic_chip_t *chip, u8 val)
+    {
+        if (chip->icw_step == 1)
+        {
+            // ICW2: interrupt vector base (bits 7:3)
+            chip->vec_base = (u8)(val & 0xF8);
+            if (chip->single_mode == 0)
+            {
+                chip->icw_step = 2;
+            }
+            else if (chip->icw4_needed != 0)
+            {
+                chip->icw_step = 3;
+            }
+            else
+            {
+                chip->icw_step = 0;
+            }
+            return;
+        }
+
+        if (chip->icw_step == 2)
+        {
+            // ICW3: cascade wiring
+            chip->icw3_val = val;
+            if (chip->icw4_needed != 0)
+            {
+                chip->icw_step = 3;
+            }
+            else
+            {
+                chip->icw_step = 0;
+            }
+            return;
+        }
+
+        if (chip->icw_step == 3)
+        {
+            // ICW4: bit 1 = Auto-EOI
+            chip->auto_eoi = (u8)((val >> 1) & 0x01);
+            chip->icw_step = 0;
+            return;
+        }
+
+        // OCW1: interrupt mask register
+        chip->imr = val;
+        _pic_update_cascade(pp);
+    }
+
+    u8 _pic_read_cmd(dos_pic_chip_t *chip)
+    {
+        if (chip->read_isr_mode != 0)
+        {
+            return chip->isr;
+        }
+        return chip->irr;
+    }
+
+    void _pit_write_cmd(dos_pic_pit_t *pp, u8 val)
+    {
+        u8 ch_idx = (u8)((val >> 6) & 0x03);
+
+        // 8254 Read-Back Command (bits 7:6 == 11)
+        if (ch_idx == 3)
+        {
+            if ((val & 0x20) == 0)
+            {
+                for (u32 ci = 0; ci < 3; ci++)
+                {
+                    if ((val & (u8)(1 << (ci + 1))) != 0)
+                    {
+                        if (pp->pit[ci].latched == 0)
+                        {
+                            pp->pit[ci].latch   = (u16)(pp->pit[ci].counter & 0xFFFF);
+                            pp->pit[ci].latched = 1;
+                            pp->pit[ci].read_hi = 0;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        dos_pit_ch_t *ch = &pp->pit[ch_idx];
+        u8 access = (u8)((val >> 4) & 0x03);
+
+        // Counter Latch Command (access == 0)
+        if (access == 0)
+        {
+            if (ch->latched == 0)
+            {
+                ch->latch   = (u16)(ch->counter & 0xFFFF);
+                ch->latched = 1;
+                ch->read_hi = 0;
+            }
+            return;
+        }
+
+        // Program mode and access byte order
+        u8 mode = (u8)((val >> 1) & 0x07);
+        if (mode == 6)
+        {
+            mode = 2;
+        }
+        else if (mode == 7)
+        {
+            mode = 3;
+        }
+
+        ch->access_mode = access;
+        ch->mode        = mode;
+        ch->bcd_mode    = (u8)(val & 0x01);
+        ch->write_hi    = 0;
+        ch->read_hi     = 0;
+        ch->latched     = 0;
+
+        if (mode == 0)
+        {
+            ch->out_state = 0;
+        }
+        else
+        {
+            ch->out_state = 1;
+        }
+    }
+
+    void _pit_write_data(dos_pic_pit_t *pp, u32 ch_idx, u8 val)
+    {
+        dos_pit_ch_t *ch = &pp->pit[ch_idx];
+        bool load_done = false;
+        u32  new_reload = ch->reload;
+
+        if (ch->access_mode == 1)
+        {
+            new_reload = (u32)val;
+            load_done  = true;
+        }
+        else if (ch->access_mode == 2)
+        {
+            new_reload = ((u32)val) << 8;
+            load_done  = true;
+        }
+        else
+        {
+            if (ch->write_hi == 0)
+            {
+                ch->write_lo_buf = val;
+                ch->write_hi     = 1;
+            }
+            else
+            {
+                new_reload   = (u32)ch->write_lo_buf | (((u32)val) << 8);
+                ch->write_hi = 0;
+                load_done    = true;
+            }
+        }
+
+        if (load_done)
+        {
+            if (new_reload == 0)
+            {
+                new_reload = 65536;
+            }
+            ch->reload      = new_reload;
+            ch->counter     = new_reload;
+            ch->accum_ticks = 0;
+            if (ch->mode == 0)
+            {
+                ch->out_state = 0;
+            }
+            else
+            {
+                ch->out_state = 1;
+            }
+        }
+    }
+
+    u8 _pit_read_data(dos_pic_pit_t *pp, u32 ch_idx)
+    {
+        dos_pit_ch_t *ch = &pp->pit[ch_idx];
+        u16 cur = (ch->latched != 0) ? ch->latch : (u16)(ch->counter & 0xFFFF);
+
+        if (ch->access_mode == 1)
+        {
+            ch->latched = 0;
+            return (u8)(cur & 0xFF);
+        }
+
+        if (ch->access_mode == 2)
+        {
+            ch->latched = 0;
+            return (u8)((cur >> 8) & 0xFF);
+        }
+
+        if (ch->read_hi == 0)
+        {
+            ch->read_hi = 1;
+            return (u8)(cur & 0xFF);
+        }
+
+        ch->read_hi = 0;
+        ch->latched = 0;
+        return (u8)((cur >> 8) & 0xFF);
+    }
+
+    // ---- Public Dual-PIC / 8254 PIT Lifecycle ----
+
+    dos_pic_pit_t *pic_pit_create()
+    {
+        dos_pic_pit_t *pp = (dos_pic_pit_t *)c::malloc(sizeof(dos_pic_pit_t));
+        if (pp == nullptr)
+        {
+            return nullptr;
+        }
+
+        c::memset((u8 *)pp, 0, sizeof(dos_pic_pit_t));
+
+        // IBM PC/AT default PIC vector bases
+        pp->master.vec_base = 0x08;
+        pp->master.imr      = 0x00;
+        pp->slave.vec_base  = 0x70;
+        pp->slave.imr       = 0x00;
+
+        // PIT Channel 0: system timer, 65536 (~18.2065 Hz)
+        pp->pit[0].reload      = 65536;
+        pp->pit[0].counter     = 65536;
+        pp->pit[0].mode        = 3;
+        pp->pit[0].access_mode = 3;
+        pp->pit[0].gate        = 1;
+        pp->pit[0].out_state   = 1;
+
+        // PIT Channel 1: DRAM refresh (~66.3 kHz)
+        pp->pit[1].reload      = 18;
+        pp->pit[1].counter     = 18;
+        pp->pit[1].mode        = 2;
+        pp->pit[1].access_mode = 1;
+        pp->pit[1].gate        = 1;
+        pp->pit[1].out_state   = 1;
+
+        // PIT Channel 2: PC speaker (~1000 Hz default divider)
+        pp->pit[2].reload      = 1193;
+        pp->pit[2].counter     = 1193;
+        pp->pit[2].mode        = 3;
+        pp->pit[2].access_mode = 3;
+        pp->pit[2].gate        = 0;
+        pp->pit[2].out_state   = 0;
+
+        pp->port61_val   = 0x00;
+        pp->last_us      = 0;
+        pp->total_irq0   = 0;
+        pp->pit_tick_rem = 0;
+
+        return pp;
+    }
+
+    void pic_pit_destroy(dos_pic_pit_t *pp)
+    {
+        if (pp == nullptr)
+        {
+            return;
+        }
+        c::free((u8 *)pp);
+    }
+
+    // ---- Public PIC IRQ Injection & Polling ----
+
+    void pic_raise_irq(dos_pic_pit_t *pp, u8 irq)
+    {
+        if (pp == nullptr || irq >= 16)
+        {
+            return;
+        }
+
+        if (irq < 8)
+        {
+            pp->master.irr = (u8)(pp->master.irr | (u8)(1 << irq));
+        }
+        else
+        {
+            u8 sbit = (u8)(1 << (irq - 8));
+            pp->slave.irr = (u8)(pp->slave.irr | sbit);
+            _pic_update_cascade(pp);
+        }
+    }
+
+    bool pic_has_pending(dos_pic_pit_t *pp)
+    {
+        if (pp == nullptr || (pp->master.irr & (u8)((~pp->master.imr) & 0xFF)) == 0)
+        {
+            return false;
+        }
+        return _pic_peek_irq(pp) >= 0;
+    }
+
+    i32 pic_poll_vector(dos_pic_pit_t *pp)
+    {
+        i32 irq = _pic_peek_irq(pp);
+        if (irq < 0)
+        {
+            return -1;
+        }
+
+        if (irq < 8)
+        {
+            u8 mask = (u8)(1 << irq);
+            u8 clr  = (u8)((~mask) & 0xFF);
+            pp->master.irr = (u8)(pp->master.irr & clr);
+            if (pp->master.auto_eoi == 0)
+            {
+                pp->master.isr = (u8)(pp->master.isr | mask);
+            }
+            return (i32)((u32)pp->master.vec_base + (u32)irq);
+        }
+
+        u32 s    = (u32)(irq - 8);
+        u8  sm   = (u8)(1 << s);
+        u8  sclr = (u8)((~sm) & 0xFF);
+        pp->slave.irr = (u8)(pp->slave.irr & sclr);
+        if (pp->slave.auto_eoi == 0)
+        {
+            pp->slave.isr = (u8)(pp->slave.isr | sm);
+        }
+        if (pp->master.auto_eoi == 0)
+        {
+            pp->master.isr = (u8)(pp->master.isr | 0x04);
+        }
+        _pic_update_cascade(pp);
+        return (i32)((u32)pp->slave.vec_base + s);
+    }
+
+    // ---- Public I/O Port Handlers (0x20/21, 0xA0/A1, 0x40-0x43, 0x61) ----
+
+    u8 pic_pit_port_in(dos_pic_pit_t *pp, u16 port)
+    {
+        if (pp == nullptr)
+        {
+            return 0xFF;
+        }
+
+        if (port == DOS_PIC_MASTER_CMD)
+        {
+            return _pic_read_cmd(&pp->master);
+        }
+        if (port == DOS_PIC_MASTER_DATA)
+        {
+            return pp->master.imr;
+        }
+        if (port == DOS_PIC_SLAVE_CMD)
+        {
+            return _pic_read_cmd(&pp->slave);
+        }
+        if (port == DOS_PIC_SLAVE_DATA)
+        {
+            return pp->slave.imr;
+        }
+
+        if (port >= DOS_PIT_CH0_PORT && port <= DOS_PIT_CH2_PORT)
+        {
+            return _pit_read_data(pp, (u32)(port - DOS_PIT_CH0_PORT));
+        }
+        if (port == DOS_PIT_CMD_PORT)
+        {
+            return 0xFF;
+        }
+
+        if (port == DOS_PORT61_SPEAKER)
+        {
+            // Toggle refresh bit 4 on read so legacy BIOS/DOS delay loops advance
+            pp->port61_val = (u8)(pp->port61_val ^ 0x10);
+            u8 out_bit = (pp->pit[2].out_state != 0) ? 0x20 : 0x00;
+            return (u8)((pp->port61_val & 0x1F) | out_bit);
+        }
+
+        return 0xFF;
+    }
+
+    void pic_pit_port_out(dos_pic_pit_t *pp, u16 port, u8 val)
+    {
+        if (pp == nullptr)
+        {
+            return;
+        }
+
+        if (port == DOS_PIC_MASTER_CMD)
+        {
+            _pic_write_cmd(pp, &pp->master, val);
+            return;
+        }
+        if (port == DOS_PIC_MASTER_DATA)
+        {
+            _pic_write_data(pp, &pp->master, val);
+            return;
+        }
+        if (port == DOS_PIC_SLAVE_CMD)
+        {
+            _pic_write_cmd(pp, &pp->slave, val);
+            return;
+        }
+        if (port == DOS_PIC_SLAVE_DATA)
+        {
+            _pic_write_data(pp, &pp->slave, val);
+            return;
+        }
+
+        if (port >= DOS_PIT_CH0_PORT && port <= DOS_PIT_CH2_PORT)
+        {
+            _pit_write_data(pp, (u32)(port - DOS_PIT_CH0_PORT), val);
+            return;
+        }
+        if (port == DOS_PIT_CMD_PORT)
+        {
+            _pit_write_cmd(pp, val);
+            return;
+        }
+
+        if (port == DOS_PORT61_SPEAKER)
+        {
+            u8 old_gate = pp->pit[2].gate;
+            u8 new_gate = (u8)(val & 0x01);
+            pp->port61_val = (u8)((pp->port61_val & 0xF0) | (val & 0x0F));
+            pp->pit[2].gate = new_gate;
+            if (old_gate == 0 && new_gate != 0)
+            {
+                pp->pit[2].counter = pp->pit[2].reload;
+            }
+        }
+    }
+
+    // ---- Public PIT Clock Advancement ----
+
+    void pit_step(dos_pic_pit_t *pp, u64 now_us)
+    {
+        if (pp == nullptr)
+        {
+            return;
+        }
+
+        if (now_us < pp->last_us)
+        {
+            pp->last_us = now_us;
+            return;
+        }
+
+        u64 dt_us = now_us - pp->last_us;
+        pp->last_us = now_us;
+
+        if (dt_us == 0)
+        {
+            return;
+        }
+
+        // Clamp elapsed time to <= 100 ms to prevent IRQ storms after host pauses
+        if (dt_us > DOS_PIT_MAX_STEP_US)
+        {
+            dt_us = DOS_PIT_MAX_STEP_US;
+        }
+
+        u64 num   = dt_us * DOS_PIT_CLOCK_HZ + pp->pit_tick_rem;
+        u64 ticks = num / 1000000;
+        pp->pit_tick_rem = num % 1000000;
+
+        if (ticks == 0)
+        {
+            return;
+        }
+
+        // Step Ch0 (IRQ 0 system timer) and Ch2 only when speaker gate is enabled.
+        // Ch1 DRAM refresh bit 4 toggles directly on port 0x61 read (avoids 64-bit DIV/MOD every svc).
+        for (u32 ci = 0; ci < 3; ci++)
+        {
+            if (ci == 1)
+            {
+                continue;
+            }
+            dos_pit_ch_t *ch = &pp->pit[ci];
+            if (ch->gate == 0)
+            {
+                continue;
+            }
+
+            u32 reload = ch->reload;
+            if (reload == 0)
+            {
+                reload = 65536;
+            }
+
+            ch->accum_ticks = ch->accum_ticks + ticks;
+
+            if (ch->mode == 2 || ch->mode == 3)
+            {
+                u64 wraps = 0;
+                if (ticks >= (u64)ch->counter)
+                {
+                    u64 left = ticks - (u64)ch->counter;
+                    wraps = 1 + (left / (u64)reload);
+                    u64 rem = left % (u64)reload;
+                    ch->counter = reload - (u32)rem;
+                }
+                else
+                {
+                    ch->counter = (u32)((u64)ch->counter - ticks);
+                }
+
+                ch->out_state = (ch->mode == 3)
+                    ? ((ch->counter > (reload >> 1)) ? 1 : 0)
+                    : ((ch->counter == 1) ? 0 : 1);
+
+                if (wraps > 0 && ci == 0)
+                {
+                    pp->total_irq0 = pp->total_irq0 + wraps;
+                    pic_raise_irq(pp, 0);
+                }
+            }
+            else if (ch->mode == 0)
+            {
+                if (ch->out_state == 0 && ticks >= (u64)ch->counter)
+                {
+                    ch->out_state = 1;
+                    if (ci == 0)
+                    {
+                        pp->total_irq0 = pp->total_irq0 + 1;
+                        pic_raise_irq(pp, 0);
+                    }
+                }
+
+                u64 rem0 = ticks & 0xFFFF;
+                ch->counter = ((u64)ch->counter > rem0)
+                    ? (u32)((u64)ch->counter - rem0)
+                    : (u32)(65536 - (rem0 - (u64)ch->counter));
+            }
+            else
+            {
+                // Modes 1, 4, 5: one-shot / strobe terminal count
+                if (ch->out_state != 0 && ticks >= (u64)ch->counter)
+                {
+                    ch->out_state = 0;
+                    if (ci == 0 && (ch->mode == 4 || ch->mode == 5))
+                    {
+                        pp->total_irq0 = pp->total_irq0 + 1;
+                        pic_raise_irq(pp, 0);
+                    }
+                }
+
+                u64 rem1 = ticks & 0xFFFF;
+                ch->counter = ((u64)ch->counter > rem1)
+                    ? (u32)((u64)ch->counter - rem1)
+                    : (u32)(65536 - (rem1 - (u64)ch->counter));
+            }
+        }
+    }
+
+    // Microseconds remaining until PIT channel 0 raises its next IRQ 0
+    u64 pit_us_until_irq0(dos_pic_pit_t *pp)
+    {
+        if (pp == nullptr || pp->pit[0].gate == 0)
+        {
+            return 4500;
+        }
+        u32 cnt = pp->pit[0].counter;
+        if (cnt == 0)
+        {
+            return 0;
+        }
+        return ((u64)cnt * 1000000) / DOS_PIT_CLOCK_HZ;
+    }
+
+    // ---- Default BIOS INT 08h (IRQ 0 System Timer Tick) ----
+
+    void bios_int08_default(dos_vm_t *vm, dos_pic_pit_t *pp)
+    {
+        if (vm != nullptr && vm->mem.ram_base != nullptr)
+        {
+            u32 ticks = gpa_read32(&vm->mem, DOS_BDA_TICK_GPA);
+            ticks = ticks + 1;
+            if (ticks >= DOS_TICKS_PER_DAY)
+            {
+                ticks = 0;
+                gpa_write8(&vm->mem, DOS_BDA_MIDNIGHT_GPA, 1);
+            }
+            gpa_write32(&vm->mem, DOS_BDA_TICK_GPA, ticks);
+        }
+
+        if (pp != nullptr)
+        {
+            pic_pit_port_out(pp, DOS_PIC_MASTER_CMD, 0x20);
+        }
+    }
+
+    // ---- BIOS INT 1Ah (System Timer & Real-Time Clock Services) ----
+
+    void bios_int1a(dos_vm_t *vm, dos_pic_pit_t *pp)
+    {
+        if (vm == nullptr)
+        {
+            return;
+        }
+
+        u8 ah = (u8)((vm->regs.rax >> 8) & 0xFF);
+
+        // AH=00h: Read System Clock Counter (BDA 0040:006C -> CX:DX, AL=midnight)
+        if (ah == 0x00)
+        {
+            u32 ticks    = 0;
+            u8  midnight = 0;
+            if (vm->mem.ram_base != nullptr)
+            {
+                ticks    = gpa_read32(&vm->mem, DOS_BDA_TICK_GPA);
+                midnight = gpa_read8(&vm->mem, DOS_BDA_MIDNIGHT_GPA);
+                gpa_write8(&vm->mem, DOS_BDA_MIDNIGHT_GPA, 0);
+            }
+            dos_set_r16(&vm->regs.rcx, (u16)((ticks >> 16) & 0xFFFF));
+            dos_set_r16(&vm->regs.rdx, (u16)(ticks & 0xFFFF));
+            dos_set_r8_lo(&vm->regs.rax, midnight);
+            dos_set_guest_flag(vm, 1, 0);
+            return;
+        }
+
+        // AH=01h: Set System Clock Counter (CX:DX -> BDA 0040:006C)
+        if (ah == 0x01)
+        {
+            u32 cx    = (u32)(vm->regs.rcx & 0xFFFF);
+            u32 dx    = (u32)(vm->regs.rdx & 0xFFFF);
+            u32 ticks = (cx << 16) | dx;
+            if (vm->mem.ram_base != nullptr)
+            {
+                gpa_write32(&vm->mem, DOS_BDA_TICK_GPA, ticks);
+                gpa_write8(&vm->mem, DOS_BDA_MIDNIGHT_GPA, 0);
+            }
+            dos_set_guest_flag(vm, 1, 0);
+            return;
+        }
+
+        // AH=02h: Read Real-Time Clock Time (BCD: CH=hour, CL=min, DH=sec, DL=DST)
+        if (ah == 0x02)
+        {
+            dos_rtc_time_t rt;
+            c::memset((u8 *)&rt, 0, sizeof(dos_rtc_time_t));
+            c::rtc_read((u8 *)&rt);
+
+            u16 cx_val = ((u16)dos_bin_to_bcd(rt.hour) << 8) | (u16)dos_bin_to_bcd(rt.minute);
+            u16 dx_val = ((u16)dos_bin_to_bcd(rt.second) << 8);
+
+            dos_set_r16(&vm->regs.rcx, cx_val);
+            dos_set_r16(&vm->regs.rdx, dx_val);
+            dos_set_guest_flag(vm, 1, 0);
+            return;
+        }
+
+        // AH=03h: Set RTC Time (virtualized no-op success)
+        if (ah == 0x03)
+        {
+            dos_set_guest_flag(vm, 1, 0);
+            return;
+        }
+
+        // AH=04h: Read Real-Time Clock Date (BCD: CH=century, CL=year, DH=month, DL=day)
+        if (ah == 0x04)
+        {
+            dos_rtc_time_t rt;
+            c::memset((u8 *)&rt, 0, sizeof(dos_rtc_time_t));
+            c::rtc_read((u8 *)&rt);
+
+            u8 century = (u8)(rt.year / 100);
+            u8 year_lo = (u8)(rt.year % 100);
+            u16 cx_val = ((u16)dos_bin_to_bcd(century) << 8) | (u16)dos_bin_to_bcd(year_lo);
+            u16 dx_val = ((u16)dos_bin_to_bcd(rt.month) << 8) | (u16)dos_bin_to_bcd(rt.day);
+
+            dos_set_r16(&vm->regs.rcx, cx_val);
+            dos_set_r16(&vm->regs.rdx, dx_val);
+            dos_set_guest_flag(vm, 1, 0);
+            return;
+        }
+
+        // AH=05h: Set RTC Date (virtualized no-op success)
+        if (ah == 0x05)
+        {
+            dos_set_guest_flag(vm, 1, 0);
+            return;
+        }
+
+        // Unsupported INT 1Ah subfunction (e.g., PCI BIOS probe B1h)
+        dos_set_r8_hi(&vm->regs.rax, 0x86);
+        dos_set_guest_flag(vm, 1, 1);
+    }
+
+    // ---- Observability Getters for Diagnostics and Unit Tests ----
+
+    u32 pit_get_reload(dos_pic_pit_t *pp, u8 ch)
+    {
+        return (pp != nullptr && ch < 3) ? pp->pit[ch].reload : 0;
+    }
+
+    u32 pit_get_freq_hz(dos_pic_pit_t *pp, u8 ch)
+    {
+        if (pp == nullptr || ch >= 3) { return 0; }
+        u32 rel = (pp->pit[ch].reload != 0) ? pp->pit[ch].reload : 65536;
+        return (DOS_PIT_CLOCK_HZ + (rel / 2)) / rel;
+    }
+
+    u8 pic_get_irr(dos_pic_pit_t *pp, u32 is_slave)
+    {
+        if (pp == nullptr) { return 0; }
+        return (is_slave != 0) ? pp->slave.irr : pp->master.irr;
+    }
+}
+
+#endif

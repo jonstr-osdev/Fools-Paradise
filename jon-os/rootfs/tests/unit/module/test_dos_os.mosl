@@ -1,0 +1,324 @@
+// ================================================================
+// test_dos_os.mosl -- Unit tests for pure-MOSL DOS kernel layer
+// Covers: .COM & relocated MZ .EXE loader, PSP/env + BLASTER,
+// MCB alloc/resize/free/coalesce, INT 15h + XMS 3.0 + DPMI 0.90,
+// FPFS 8.3/wildcard/buffered handles/read-only enforcement, and
+// core INT 21h services including nested EXEC 4Bh / EXIT 4Ch.
+// ================================================================
+
+#include "/tests/unit/module/harness.mosl"
+#include "/projects/dos/dos.mosl"
+
+_mod_start("DOS_OS");
+
+void test_dos_os_suite()
+{
+    _section("DOS OS: MCB, PSP, XMS 3.0, DPMI 0.90");
+
+    // Warm up per-task heap slab once so heap_morecore growth is not mistaken for a PMM leak
+    u8 *heap_warm = c::malloc(256 * 1024);
+    if (heap_warm != nullptr) { c::free(heap_warm); }
+    u64 pages_before = c::pmm_free_pages();
+    i32 st = 0;
+    dos_vm_t *vm = dos::dos_vm_create("/projects", 4 * 1024 * 1024, DOS_HV_VENDOR_INTEL, 1, &st);
+    _check(vm != nullptr && st == DOS_HV_OK, "dos_os: synthetic VM created");
+
+    dos_mem_psp_t *mp = (dos_mem_psp_t *)vm->mem_psp;
+    dos_fs_t      *fs = (dos_fs_t *)vm->fs;
+    dos_os_t      *os = (dos_os_t *)vm->os;
+
+    // 1. MCB alloc / resize / free / coalesce
+    u16 max_p = 0;
+    u16 b1 = dos::mcb_alloc(&vm->mem, mp, 0x100, 0x0080, &max_p);
+    u16 b2 = dos::mcb_alloc(&vm->mem, mp, 0x200, 0x0080, &max_p);
+    _check(b1 >= DOS_CONV_START_SEG, "dos_mcb: alloc b1 valid");
+    _check(b2 > b1, "dos_mcb: alloc b2 follows b1");
+    _check_eq(dos::mcb_resize(&vm->mem, b1, 0x080, &max_p), 0, "dos_mcb: shrink b1 succeeds");
+    _check_eq(dos::mcb_free(&vm->mem, b1), 0, "dos_mcb: free b1 succeeds");
+    _check_eq(dos::mcb_free(&vm->mem, b2), 0, "dos_mcb: free b2 coalesces cleanly");
+
+    // 2. XMS 3.0 EMB alloc / move / lock / free
+    vm->regs.rax = 0x4300;
+    dos::dos_int2f(vm, mp);
+    _check_hex((i64)(vm->regs.rax & 0xFF), 0x80, "dos_xms: INT 2Fh 4300h reports installed");
+
+    vm->regs.rax = 0x4310;
+    dos::dos_int2f(vm, mp);
+    _check_hex((i64)vm->regs.es.selector, DOS_ROM_SEG, "dos_xms: 4310h ES == F000");
+    _check_hex((i64)(vm->regs.rbx & 0xFFFF), DOS_XMS_STUB_OFF, "dos_xms: 4310h BX == 0x0800");
+
+    // Allocate 64 KB EMB
+    vm->regs.rax = 0x0900;
+    vm->regs.rdx = 64;
+    dos::xms_entry(vm, mp);
+    _check_eq((i64)(vm->regs.rax & 0xFFFF), 1, "dos_xms: alloc 64KB EMB succeeds");
+    u16 emb_h = (u16)(vm->regs.rdx & 0xFFFF);
+    _check(emb_h >= 1, "dos_xms: non-zero EMB handle");
+
+    // Lock EMB to obtain linear address above 1 MiB
+    vm->regs.rax = 0x0C00;
+    vm->regs.rdx = (u64)emb_h;
+    dos::xms_entry(vm, mp);
+    _check_eq((i64)(vm->regs.rax & 0xFFFF), 1, "dos_xms: lock EMB succeeds");
+    u32 emb_lin = ((u32)(vm->regs.rdx & 0xFFFF) << 16) | (u32)(vm->regs.rbx & 0xFFFF);
+    _check(emb_lin >= 0x110000, "dos_xms: EMB linear base >= 0x110000");
+
+    // Unlock and free EMB
+    vm->regs.rax = 0x0D00; vm->regs.rdx = (u64)emb_h; dos::xms_entry(vm, mp);
+    vm->regs.rax = 0x0A00; vm->regs.rdx = (u64)emb_h; dos::xms_entry(vm, mp);
+    _check_eq((i64)(vm->regs.rax & 0xFFFF), 1, "dos_xms: free EMB succeeds");
+
+    // 3. INT 15h AH=88h & AX=E801h extended memory
+    vm->regs.rax = 0x8800;
+    dos::bios_int15(vm, mp);
+    _check((vm->regs.rax & 0xFFFF) >= 3072, "dos_int15: AH=88h reports >= 3072 KB ext mem");
+
+    // 4. DPMI 0.90 presence & INT 31h LDT + linear memory
+    vm->regs.rax = 0x1687;
+    dos::dos_int2f(vm, mp);
+    _check_eq((i64)(vm->regs.rax & 0xFFFF), 0, "dos_dpmi: INT 2Fh 1687h reports present");
+    _check((vm->regs.rbx & 1) != 0, "dos_dpmi: 32-bit client supported");
+    _check_hex((i64)(vm->regs.rdx & 0xFFFF), 0x005A, "dos_dpmi: version 0.90");
+
+    // Allocate LDT descriptor via INT 31h AX=0000h (must be Ring-3 TI=1 RPL=3)
+    vm->regs.rax = 0x0000;
+    vm->regs.rcx = 1;
+    dos::dpmi_int31(vm, mp);
+    _check((vm->regs.rflags & 1) == 0, "dos_dpmi: 0000h alloc LDT desc CF=0");
+    u16 ldt_sel = (u16)(vm->regs.rax & 0xFFFF);
+    _check((ldt_sel & 7) == 7, "dos_dpmi: LDT selector has TI=1 and RPL=3 (Ring-3)");
+
+    // DPMI 0305h (state save/restore) and 0306h (raw switch)
+    vm->regs.rax = 0x0305;
+    dos::dpmi_int31(vm, mp);
+    _check((vm->regs.rflags & 1) == 0, "dos_dpmi: 0305h state save/restore CF=0");
+    _check_hex((i64)(vm->regs.rcx & 0xFFFF), DOS_DPMI_RETF_OFF, "dos_dpmi: 0305h RM off == 0x0880");
+    vm->regs.rax = 0x0306;
+    dos::dpmi_int31(vm, mp);
+    _check((vm->regs.rflags & 1) == 0, "dos_dpmi: 0306h raw mode switch CF=0");
+
+    // DPMI 0203h (exception 0x08 #DF) must not clobber 0204h/0205h (IRQ 0 vector 0x08)
+    vm->regs.rax = 0x0205; vm->regs.rbx = 0x0008; vm->regs.rcx = ldt_sel; vm->regs.rdx = 0x1234;
+    dos::dpmi_int31(vm, mp);
+    vm->regs.rax = 0x0203; vm->regs.rbx = 0x0008; vm->regs.rcx = ldt_sel; vm->regs.rdx = 0x5678;
+    dos::dpmi_int31(vm, mp);
+    vm->regs.rax = 0x0204; vm->regs.rbx = 0x0008;
+    dos::dpmi_int31(vm, mp);
+    _check_hex((i64)(vm->regs.rdx & 0xFFFF), 0x1234, "dos_dpmi: 0203h exc 0x08 isolated from 0205h IRQ 0x08");
+
+    // Allocate 64KB linear block via INT 31h AX=0501h
+    vm->regs.rax = 0x0501;
+    vm->regs.rbx = 0x0001;
+    vm->regs.rcx = 0x0000;
+    dos::dpmi_int31(vm, mp);
+    _check((vm->regs.rflags & 1) == 0, "dos_dpmi: 0501h linear alloc CF=0");
+    u16 dpmi_hi = (u16)(vm->regs.rsi & 0xFFFF);
+    u16 dpmi_lo = (u16)(vm->regs.rdi & 0xFFFF);
+    vm->regs.rax = 0x0502;
+    vm->regs.rsi = (u64)dpmi_hi;
+    vm->regs.rdi = (u64)dpmi_lo;
+    dos::dpmi_int31(vm, mp);
+    _check((vm->regs.rflags & 1) == 0, "dos_dpmi: 0502h linear free CF=0");
+
+    // 4b. DPMI 0205h preserves 32-bit offset for 32-bit GDT selector even from 16-bit caller CS
+    dos_regs_t saved_pm_regs;
+    c::memcpy((u8 *)&saved_pm_regs, (u8 *)&vm->regs, sizeof(dos_regs_t));
+    vm->regs.cr0 = 0x0011;
+    vm->regs.ss.selector = 0x0013;
+    vm->regs.ss.base = 0;
+    vm->regs.ss.limit = 0xFFFFFFFF;
+    vm->regs.ss.access = 0xC0F3;
+    vm->regs.rsp = 0x00020000;
+    dos::gpa_write32(&vm->mem, 0x00020000 + 4, 0x001B); // 16-bit caller CS
+    dos::gpa_write32(&vm->mem, 0x00020000 + 8, 0x00003202); // stacked EFLAGS (IF=1)
+    vm->regs.rax = 0x0205;
+    vm->regs.rbx = 0x0031;
+    vm->regs.rcx = 0x000B;
+    vm->regs.rdx = 0x000F0820;
+    dos::dpmi_int31(vm, mp);
+    _check_hex((i64)mp->pm_int_off[0x31], 0x000F0820, "dos_dpmi: 0205h preserves 32-bit offset from 16-bit CS");
+    u64 idt31 = DOS_DPMI_IDT_GPA + 0x31 * 8;
+    u32 idt31_off = (u32)dos::gpa_read16(&vm->mem, idt31) | (((u32)dos::gpa_read16(&vm->mem, idt31 + 6)) << 16);
+    _check_hex((i64)idt31_off, 0x000F0820, "dos_dpmi: 0205h hardware IDT preserves high 16 offset bits");
+
+    // 4c. DPMI 0900h/0901h/0902h sync virtual interrupt flag with guest stacked EFLAGS.IF
+    vm->regs.rax = 0x0900;
+    dos::dpmi_int31(vm, mp);
+    _check_eq((i64)(vm->regs.rax & 0xFF), 1, "dos_dpmi: 0900h returns previous IF=1");
+    _check((dos::gpa_read32(&vm->mem, 0x00020000 + 8) & 0x0200) == 0, "dos_dpmi: 0900h clears stacked IF");
+    vm->regs.rax = 0x0902;
+    dos::dpmi_int31(vm, mp);
+    _check_eq((i64)(vm->regs.rax & 0xFF), 0, "dos_dpmi: 0902h reports IF=0");
+    vm->regs.rax = 0x0901;
+    dos::dpmi_int31(vm, mp);
+    _check_eq((i64)(vm->regs.rax & 0xFF), 0, "dos_dpmi: 0901h returns previous IF=0");
+    _check((dos::gpa_read32(&vm->mem, 0x00020000 + 8) & 0x0200) != 0, "dos_dpmi: 0901h sets stacked IF");
+
+    // 4d. DPMI 0306h raw mode switch PM <-> RM and VT-x 4KB granularity limit enforcement
+    u32 test_idx = (u32)(ldt_sel >> 3);
+    mp->ldt[test_idx].in_use = 1;
+    mp->ldt[test_idx].base   = 0x00100000;
+    mp->ldt[test_idx].limit  = 0x00200000;
+    mp->ldt[test_idx].access = 0x00FB;
+    mp->ldt[test_idx].flags  = 0x00C0;
+    dos::dpmi_raw_switch_pm2rm(vm, mp);
+    _check((vm->regs.cr0 & 1) == 0, "dos_dpmi: 0306h PM->RM clears CR0.PE");
+    vm->regs.rax = 0x0013;
+    vm->regs.rcx = 0x0013;
+    vm->regs.rdx = 0x0013;
+    vm->regs.rbx = 0x00010000;
+    vm->regs.rsi = ldt_sel;
+    vm->regs.rdi = 0x00001234;
+    dos::dpmi_raw_switch_rm2pm(vm, mp);
+    _check((vm->regs.cr0 & 1) != 0, "dos_dpmi: 0306h RM->PM sets CR0.PE");
+    _check_hex((i64)(vm->regs.cs.limit & 0xFFF), 0xFFF, "dos_dpmi: 0306h G=1 limit sets low 12 bits for VT-x");
+    c::memcpy((u8 *)&vm->regs, (u8 *)&saved_pm_regs, sizeof(dos_regs_t));
+
+    _section("DOS OS: .COM AND RELOCATED MZ .EXE LOADER");
+
+    // 5. Load synthetic .COM image
+    u8 com_img[16];
+    c::memset(com_img, 0x90, 16);
+    com_img[0] = 0xB8; com_img[1] = 0x00; com_img[2] = 0x4C; // mov ax, 4C00h
+    com_img[3] = 0xCD; com_img[4] = 0x21;                    // int 21h
+    i32 lrc = dos::loader_load_buffer(vm, mp, os, com_img, 16, "TEST.COM", "-warp 1 1", 0);
+    _check_eq(lrc, 0, "dos_loader: .COM load succeeds");
+    u16 com_psp = mp->cur_psp_seg;
+    _check_hex((i64)vm->regs.cs.selector, (i64)com_psp, "dos_loader: .COM CS == PSP");
+    _check_hex((i64)vm->regs.rip, 0x0100, "dos_loader: .COM IP == 0x0100");
+    _check_hex((i64)(vm->regs.rsp & 0xFFFF), 0xFFFE, "dos_loader: .COM SP == 0xFFFE");
+    _check_hex((i64)dos::gpa_read16(&vm->mem, dos::seg_off_to_gpa(com_psp, 0xFFFE)), 0, "dos_loader: .COM stack top 0x0000");
+    _check_eq((i64)dos::gpa_read8(&vm->mem, dos::seg_off_to_gpa(com_psp, 0x80)), 10, "dos_loader: PSP cmdline len == 10 (' -warp 1 1')");
+
+    // Clean exit of .COM resets process stack
+    dos::loader_exit_process(vm, mp, os, 7);
+    _check_eq((i64)os->terminated, 1, "dos_loader: .COM exit sets terminated");
+    _check_eq((i64)os->final_exit_code, 7, "dos_loader: .COM exit code == 7");
+    os->terminated = 0;
+
+    // 6. Load synthetic MZ .EXE with 1 relocation fixup
+    u8 mz_img[64];
+    c::memset(mz_img, 0, 64);
+    mz_img[0] = 0x4D; mz_img[1] = 0x5A; // "MZ"
+    mz_img[2] = 64;   mz_img[3] = 0;    // e_cblp = 64
+    mz_img[4] = 1;    mz_img[5] = 0;    // e_cp = 1 page
+    mz_img[6] = 1;    mz_img[7] = 0;    // e_crlc = 1 relocation
+    mz_img[8] = 2;    mz_img[9] = 0;    // e_cparhdr = 2 paragraphs (32 bytes)
+    mz_img[10] = 4;   mz_img[11] = 0;   // e_minalloc = 4 paragraphs
+    mz_img[12] = 0xFF; mz_img[13] = 0xFF;
+    mz_img[14] = 0x02; mz_img[15] = 0;  // e_ss = 0x0002
+    mz_img[16] = 0x80; mz_img[17] = 0;  // e_sp = 0x0080
+    mz_img[20] = 0x04; mz_img[21] = 0;  // e_ip = 0x0004
+    mz_img[22] = 0x01; mz_img[23] = 0;  // e_cs = 0x0001
+    mz_img[24] = 28;   mz_img[25] = 0;  // e_lfarlc = 28
+    // Relocation entry at offset 28: off=0x0002, seg=0x0000
+    mz_img[28] = 0x02; mz_img[29] = 0x00;
+    mz_img[30] = 0x00; mz_img[31] = 0x00;
+    // Code image at offset 32: word at +2 initially 0x0005 (should become load_seg + 5)
+    mz_img[34] = 0x05; mz_img[35] = 0x00;
+
+    i32 mrc = dos::loader_load_buffer(vm, mp, os, mz_img, 64, "GAME.EXE", "", 0);
+    _check_eq(mrc, 0, "dos_loader: MZ .EXE load succeeds");
+    u16 load_seg = mp->cur_psp_seg + 0x10;
+    _check_hex((i64)vm->regs.cs.selector, (i64)(load_seg + 1), "dos_loader: MZ CS == load_seg + e_cs");
+    _check_hex((i64)vm->regs.rip, 0x0004, "dos_loader: MZ IP == e_ip");
+    _check_hex((i64)vm->regs.ss.selector, (i64)(load_seg + 2), "dos_loader: MZ SS == load_seg + e_ss");
+    _check_hex((i64)(vm->regs.rsp & 0xFFFF), 0x0080, "dos_loader: MZ SP == e_sp");
+    u16 patched = dos::gpa_read16(&vm->mem, dos::seg_off_to_gpa(load_seg, 0x0002));
+    _check_hex((i64)patched, (i64)(load_seg + 5), "dos_loader: MZ relocation fixup patched accurately");
+
+    _section("DOS OS: FPFS BRIDGE, 8.3/WILDCARDS & READ-ONLY FENCE");
+
+    // 7. 8.3 formatting and DOS wildcard matching
+    u8 name83[16];
+    dos::fs_to_83("doom1.wad", name83);
+    _check(c::strcmp(name83, "DOOM1.WAD") == 0, "dos_fs: 8.3 uppercase conversion");
+    _check(dos::fs_match_wildcard("*.WAD", "DOOM1.WAD"), "dos_fs: wildcard *.WAD matches DOOM1.WAD");
+    _check(dos::fs_match_wildcard("DOOM?.WAD", "DOOM1.WAD"), "dos_fs: wildcard DOOM?.WAD matches");
+    _check(!dos::fs_match_wildcard("*.EXE", "DOOM1.WAD"), "dos_fs: wildcard *.EXE rejects DOOM1.WAD");
+
+    u8 resolved[DOS_MAX_PATH];
+    _check_eq(dos::fs_resolve_dos_path(fs, "C:\\UNIT\\HELLO.TXT", resolved, DOS_MAX_PATH), 0, "dos_fs: resolve C: path");
+    _check(c::strcmp(resolved, "/projects/UNIT/HELLO.TXT") == 0, "dos_fs: resolved FPFS path matches");
+
+    // 8. Enforce c::fpfs_is_read_only() == 1 -> DOS_ERR_WRITE_PROTECT (0x13)
+    i32 saved_ro = c::fpfs_is_read_only();
+    c::fpfs_set_read_only(1);
+    i32 ferr = 0;
+    i32 ro_h = dos::fs_create_file(fs, "C:\\RO_TEST.BIN", &ferr);
+    _check_eq(ro_h, -1, "dos_fs_ro: create fails when FPFS read-only");
+    _check_eq(ferr, DOS_ERR_WRITE_PROTECT, "dos_fs_ro: error == DOS_ERR_WRITE_PROTECT (0x13)");
+    _check_eq(dos::fs_mkdir(fs, "C:\\RO_DIR"), DOS_ERR_WRITE_PROTECT, "dos_fs_ro: mkdir rejected");
+    _check_eq(dos::fs_delete(fs, "C:\\RO_TEST.BIN"), DOS_ERR_WRITE_PROTECT, "dos_fs_ro: delete rejected");
+
+    // 9. Writable FPFS round-trip: create -> write -> lseek -> read -> close -> reopen -> delete
+    c::fpfs_set_read_only(0);
+    i32 wh = dos::fs_create_file(fs, "C:\\DOSTMP.BIN", &ferr);
+    _check(wh >= 3, "dos_fs_rw: create file handle >= 3");
+    u8 wdata[12];
+    c::memcpy(wdata, "HELLO_DOS!!", 11);
+    i32 wn = dos::fs_write(fs, wh, wdata, 11, &ferr);
+    _check_eq(wn, 11, "dos_fs_rw: wrote 11 bytes");
+    i64 pos = dos::fs_lseek(fs, wh, 6, 0, &ferr);
+    _check_eq(pos, 6, "dos_fs_rw: lseek SET to 6");
+    u8 rbuf[8];
+    c::memset(rbuf, 0, 8);
+    i32 rn = dos::fs_read(fs, wh, rbuf, 5, &ferr);
+    _check_eq(rn, 5, "dos_fs_rw: read 5 bytes from offset 6");
+    _check(c::strncmp(rbuf, "DOS!!", 5) == 0, "dos_fs_rw: buffered lseek+read matches 'DOS!!'");
+    _check_eq(dos::fs_close(fs, wh), 0, "dos_fs_rw: close flushes dirty buffer to FPFS");
+
+    // Reopen read-only and verify persistence on FPFS
+    i32 rh = dos::fs_open(fs, "C:\\dostmp.bin", 0, &ferr);
+    _check(rh >= 3, "dos_fs_rw: case-insensitive reopen succeeds");
+    u8 rbuf2[16];
+    c::memset(rbuf2, 0, 16);
+    _check_eq(dos::fs_read(fs, rh, rbuf2, 11, &ferr), 11, "dos_fs_rw: reread 11 bytes");
+    _check(c::strncmp(rbuf2, "HELLO_DOS!!", 11) == 0, "dos_fs_rw: persisted bytes match");
+    _check_eq(dos::fs_close(fs, rh), 0, "dos_fs_rw: close read handle");
+    _check_eq(dos::fs_delete(fs, "C:\\DOSTMP.BIN"), 0, "dos_fs_rw: cleanup temp file");
+    c::fpfs_set_read_only(saved_ro);
+
+    _section("DOS OS: INT 21h CORE SERVICES");
+
+    // 10. INT 21h AH=30h (version), AH=09h ($ string), AH=25h/35h (vectors), AH=2Ah/2Ch (RTC)
+    u64 stk_gpa = dos::seg_off_to_gpa(vm->regs.ss.selector, (u16)(vm->regs.rsp & 0xFFFF));
+    dos::gpa_write16(&vm->mem, stk_gpa + 4, 0x0202); // guest stacked FLAGS
+
+    vm->regs.rax = 0x3000;
+    dos::dos_int21(vm, fs, mp, os);
+    _check_eq((i64)(vm->regs.rax & 0xFF), 5, "dos_int21: AH=30h major version == 5");
+
+    // AH=09h print string to os->con_out_buf
+    u64 msg_gpa = dos::seg_off_to_gpa(vm->regs.ds.selector, 0x0200);
+    dos::gpa_copy_in(&vm->mem, msg_gpa, "OK_21H$", 7);
+    os->con_out_len = 0;
+    vm->regs.rax = 0x0900;
+    vm->regs.rdx = 0x0200;
+    dos::dos_int21(vm, fs, mp, os);
+    _check_eq((i64)os->con_out_len, 6, "dos_int21: AH=09h emitted 6 chars");
+    _check(c::strncmp(os->con_out_buf, "OK_21H", 6) == 0, "dos_int21: AH=09h text matches");
+
+    // AH=25h / AH=35h set & get interrupt vector 0x60
+    vm->regs.rax = 0x2560;
+    vm->regs.ds.selector = 0x1234;
+    vm->regs.ds.base = 0x12340;
+    vm->regs.rdx = 0x5678;
+    dos::dos_int21(vm, fs, mp, os);
+    vm->regs.rax = 0x3560;
+    dos::dos_int21(vm, fs, mp, os);
+    _check_hex((i64)vm->regs.es.selector, 0x1234, "dos_int21: AH=35h ES == 0x1234");
+    _check_hex((i64)(vm->regs.rbx & 0xFFFF), 0x5678, "dos_int21: AH=35h BX == 0x5678");
+
+    // AH=2Ah RTC date
+    vm->regs.rax = 0x2A00;
+    dos::dos_int21(vm, fs, mp, os);
+    _check((vm->regs.rcx & 0xFFFF) >= 2020, "dos_int21: AH=2Ah year >= 2020");
+
+    dos::dos_vm_destroy(vm);
+    u64 pages_after = c::pmm_free_pages();
+    _check_eq((i64)pages_after, (i64)pages_before, "dos_os: zero PMM page leaks after destroy");
+}
+
+test_dos_os_suite();
+_mod_end();

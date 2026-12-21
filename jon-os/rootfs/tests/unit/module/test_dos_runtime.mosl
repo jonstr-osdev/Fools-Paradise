@@ -1,0 +1,565 @@
+// ================================================================
+// test_dos_runtime.mosl -- End-to-end synthetic VM-exit loop and
+// dos::run("/dos/doom.exe") public API verification
+// ================================================================
+
+#include "/tests/unit/module/harness.mosl"
+#include "/projects/dos/dos.mosl"
+
+_mod_start("DOS_RUNTIME");
+
+struct dos_reg_s8_t
+{
+    u32 a;
+    u32 b;
+};
+
+struct dos_reg_s16_t
+{
+    u64 x;
+    u64 y;
+};
+
+struct dos_reg_s32_t
+{
+    u64 q0;
+    u64 q1;
+    u64 q2;
+    u64 q3;
+};
+
+void test_struct_ptr_deref_regression()
+{
+    _section("DOS RUNTIME: *STRUCT_PTR DEREF COMPILER REGRESSION");
+
+    dos_reg_s8_t s8_src;
+    s8_src.a = 0x11223344;
+    s8_src.b = 0x55667788;
+    dos_reg_s8_t *p8 = &s8_src;
+    dos_reg_s8_t s8_dst;
+    s8_dst = *p8;
+    _check_hex((i64)s8_dst.a, 0x11223344, "struct_deref: 8B *p.a");
+    _check_hex((i64)s8_dst.b, 0x55667788, "struct_deref: 8B *p.b");
+    _check_hex((i64)(*p8).b, 0x55667788, "struct_deref: 8B (*p).b");
+
+    dos_reg_s16_t s16_src;
+    s16_src.x = 0x0102030405060708;
+    s16_src.y = 0x1112131415161718;
+    dos_reg_s16_t *p16 = &s16_src;
+    dos_reg_s16_t s16_dst;
+    s16_dst = *p16;
+    _check_hex((i64)s16_dst.x, 0x0102030405060708, "struct_deref: 16B *p.x");
+    _check_hex((i64)s16_dst.y, 0x1112131415161718, "struct_deref: 16B *p.y");
+
+    dos_reg_s32_t s32_src;
+    s32_src.q0 = 0xAA01;
+    s32_src.q1 = 0xBB02;
+    s32_src.q2 = 0xCC03;
+    s32_src.q3 = 0xDD04;
+    dos_reg_s32_t *p32 = &s32_src;
+    dos_reg_s32_t arr32[2];
+    arr32[1] = *p32;
+    _check_hex((i64)arr32[1].q0, 0xAA01, "struct_deref: 32B arr[1]=*p q0");
+    _check_hex((i64)arr32[1].q3, 0xDD04, "struct_deref: 32B arr[1]=*p q3");
+    _check_hex((i64)(*p32).q2, 0xCC03, "struct_deref: 32B (*p).q2");
+}
+
+void test_dos_runtime_suite()
+{
+    test_struct_ptr_deref_regression();
+    _section("DOS RUNTIME: PATH DERIVATION & PROBE");
+
+    // 1. Path splitting for dos::run("/dos/doom.exe") ergonomics
+    u8 r_dir[DOS_MAX_PATH];
+    u8 e_name[64];
+    dos::dos_split_exe_path("/dos/doom.exe", r_dir, DOS_MAX_PATH, e_name, 64);
+    _check(c::strcmp(r_dir, "/dos") == 0, "dos_path: '/dos/doom.exe' -> root '/dos'");
+    _check(c::strcmp(e_name, "doom.exe") == 0, "dos_path: '/dos/doom.exe' -> exe 'doom.exe'");
+
+    dos::dos_split_exe_path("/games/id/doom2.exe", r_dir, DOS_MAX_PATH, e_name, 64);
+    _check(c::strcmp(r_dir, "/games/id") == 0, "dos_path: nested path root '/games/id'");
+    _check(c::strcmp(e_name, "doom2.exe") == 0, "dos_path: nested path exe 'doom2.exe'");
+
+    dos::dos_split_exe_path("hello.com", r_dir, DOS_MAX_PATH, e_name, 64);
+    _check(c::strcmp(r_dir, "/") == 0, "dos_path: bare filename root '/'");
+    _check(c::strcmp(e_name, "hello.com") == 0, "dos_path: bare filename exe 'hello.com'");
+
+    // 2. dos::probe() executes cleanly without panic
+    i32 pr = dos::probe();
+    _check(pr <= 0, "dos_probe: returns valid status code");
+
+    _section("DOS RUNTIME: SYNTHETIC END-TO-END VM-EXIT DISPATCH");
+
+    // Warm up per-task heap slab once so heap_morecore growth is not mistaken for a PMM leak
+    u8 *heap_warm = c::malloc(256 * 1024);
+    if (heap_warm != nullptr) { c::free(heap_warm); }
+
+    u64 pages_before = c::pmm_free_pages();
+    i32 st = 0;
+    dos_vm_t *vm = dos::dos_vm_create("/tests", 4 * 1024 * 1024, DOS_HV_VENDOR_INTEL, 1, &st);
+    _check(vm != nullptr && st == DOS_HV_OK, "dos_rt: synthetic VM created");
+
+    dos_mem_psp_t *mp  = (dos_mem_psp_t *)vm->mem_psp;
+    dos_os_t      *os  = (dos_os_t *)vm->os;
+    dos_vga_t     *vga = (dos_vga_t *)vm->vga;
+
+    // Load a synthetic .COM image and run scripted hypercall + port I/O exits through dos_vm_run_loop
+    u8 com_img[32];
+    c::memset(com_img, 0x90, 32);
+    c::memcpy(com_img + 8, "SYNTH_OK$", 9);
+    _check_eq(dos::loader_load_buffer(vm, mp, os, com_img, 32, "SYNTH.COM", "", 0), 0,
+              "dos_rt: loaded synthetic .COM");
+
+    u16 psp = mp->cur_psp_seg;
+    // Set up guest stacked FLAGS at SS:SP+4 for ROM hypercall returns
+    u64 stk_gpa = dos::seg_off_to_gpa(vm->regs.ss.selector, (u16)(vm->regs.rsp & 0xFFFF));
+    dos::gpa_write16(&vm->mem, stk_gpa + 4, 0x0202);
+
+    // Exit 1: Guest calls INT 21h AH=09h printing "SYNTH_OK$" -> flushed to VGA text buffer 0xB8000
+    vm->regs.cs.selector = DOS_ROM_SEG;
+    vm->regs.cs.base     = DOS_ROM_BASE;
+    vm->regs.rip         = 0x21 * 8;
+    vm->regs.ds.selector = psp;
+    vm->regs.ds.base     = ((u64)psp) << 4;
+    vm->regs.rax         = 0x0900;
+    vm->regs.rdx         = 0x0108; // PSP:0108 = com_img + 8
+
+    dos_exit_info_t ex1;
+    c::memset((u8 *)&ex1, 0, sizeof(dos_exit_info_t));
+    ex1.reason    = DOS_EXIT_HYPERCALL;
+    ex1.instr_len = 3;
+    dos::hv_synth_push_exit(&vm->hv, &ex1);
+
+    // Exit 2: Guest writes VGA DAC index 5 via OUT 0x3C8, 5
+    dos_exit_info_t ex2;
+    c::memset((u8 *)&ex2, 0, sizeof(dos_exit_info_t));
+    ex2.reason    = DOS_EXIT_IO_OUT;
+    ex2.io_port   = 0x3C8;
+    ex2.io_size   = 1;
+    ex2.io_val    = 5;
+    ex2.instr_len = 2;
+    dos::hv_synth_push_exit(&vm->hv, &ex2);
+
+    // Exit 3: Guest reads Fast A20 port 0x92 via IN AL, 0x92
+    dos_exit_info_t ex3;
+    c::memset((u8 *)&ex3, 0, sizeof(dos_exit_info_t));
+    ex3.reason    = DOS_EXIT_IO_IN;
+    ex3.io_port   = 0x92;
+    ex3.io_size   = 1;
+    ex3.instr_len = 2;
+    dos::hv_synth_push_exit(&vm->hv, &ex3);
+
+    // Run 3 exits cleanly
+    dos::dos_vm_run_loop(vm, 3);
+    _check_eq((i64)dos::gpa_read8(&vm->mem, DOS_VGA_TEXT_BASE + 0), 'S', "dos_rt: INT 21h 09h flushed 'S' to 0xB8000");
+    _check_eq((i64)dos::gpa_read8(&vm->mem, DOS_VGA_TEXT_BASE + 14), 'K', "dos_rt: INT 21h 09h flushed 'K' to 0xB800E");
+    _check_eq((i64)vga->dac_write_idx, 5, "dos_rt: OUT 0x3C8 set VGA DAC write index == 5");
+    _check_hex((i64)(vm->regs.rax & 0xFF), 0x02, "dos_rt: IN 0x92 returned A20 enabled (0x02)");
+
+    // Exit 4: Guest calls INT 21h AX=4C2A (exit code 42) -> terminates VM run loop!
+    vm->regs.cs.selector = DOS_ROM_SEG;
+    vm->regs.cs.base     = DOS_ROM_BASE;
+    vm->regs.rip         = 0x21 * 8;
+    vm->regs.rax         = 0x4C2A;
+    dos_exit_info_t ex4;
+    c::memset((u8 *)&ex4, 0, sizeof(dos_exit_info_t));
+    ex4.reason    = DOS_EXIT_HYPERCALL;
+    ex4.instr_len = 3;
+    dos::hv_synth_push_exit(&vm->hv, &ex4);
+
+    i32 rc = dos::dos_vm_run_loop(vm, 10);
+    _check_eq((i64)rc, 42, "dos_rt: INT 21h 4C2Ah terminated loop with exit code 42");
+    _check_eq((i64)vm->running, 0, "dos_rt: vm->running == 0 after terminate");
+
+    // Verify DPMI 0300h RM interrupt reflection callback works via wired dos_dispatch_vector
+    u64 rm_struct_gpa = 0x50000;
+    dos::gpa_zero(&vm->mem, rm_struct_gpa, 52);
+    dos::gpa_write32(&vm->mem, rm_struct_gpa + 0x1C, 0x3000); // RM EAX = 3000h (DOS version)
+    vm->regs.rax = 0x0300;
+    vm->regs.rbx = 0x0021; // INT 21h
+    vm->regs.rcx = 0;
+    vm->regs.es.selector = 0x5000;
+    vm->regs.es.base     = rm_struct_gpa;
+    vm->regs.rdi         = 0;
+    dos::dpmi_int31(vm, mp);
+    u32 rm_eax = dos::gpa_read32(&vm->mem, rm_struct_gpa + 0x1C);
+    _check_eq((i64)(rm_eax & 0xFF), 5, "dos_rt: DPMI 0300h reflected INT 21h AH=30h -> v5");
+
+    dos::dos_vm_destroy(vm);
+    u64 pages_after = c::pmm_free_pages();
+    _check_eq((i64)pages_after, (i64)pages_before, "dos_rt: zero PMM page leaks after full runtime teardown");
+
+    // 3. Live native-CPU 16-bit real-mode .COM execution (runs whenever host CPU exposes VT-x UG or AMD-V SVM)
+    dos_hv_caps_t live_caps;
+    if (dos::hv_probe(&live_caps) == DOS_HV_OK)
+    {
+        _section("DOS RUNTIME: LIVE 16-BIT .COM EXECUTION VIA HARDWARE VIRT");
+
+        u64 live_pages_before = c::pmm_free_pages();
+        i32 lst = 0;
+        dos_vm_t *lvm = dos::dos_vm_create("/tests", 4 * 1024 * 1024, DOS_HV_VENDOR_NONE, 1, &lst);
+        _check(lvm != nullptr && lst == DOS_HV_OK, "dos_live: hardware-virt VM initialized");
+
+        // Real 16-bit x86 .COM machine code loaded at PSP:0100h:
+        //   0100: BA 0E 01    mov dx, 0x010E   (offset of "LIVE_DOS_OK$")
+        //   0103: B4 09       mov ah, 0x09     (DOS print $-terminated string)
+        //   0105: CD 21       int 0x21
+        //   0107: B8 2A 4C    mov ax, 0x4C2A   (DOS terminate, exit code = 42)
+        //   010A: CD 21       int 0x21
+        //   010C: F4 EB FD    hlt; jmp $-2
+        //   010E: "LIVE_DOS_OK$"
+        u8 live_com[32];
+        c::memset(live_com, 0x90, 32);
+        live_com[0]  = 0xBA; live_com[1]  = 0x0E; live_com[2]  = 0x01;
+        live_com[3]  = 0xB4; live_com[4]  = 0x09;
+        live_com[5]  = 0xCD; live_com[6]  = 0x21;
+        live_com[7]  = 0xB8; live_com[8]  = 0x2A; live_com[9]  = 0x4C;
+        live_com[10] = 0xCD; live_com[11] = 0x21;
+        live_com[12] = 0xF4; live_com[13] = 0xEB;
+        c::memcpy(live_com + 14, "LIVE_DOS_OK$", 12);
+
+        i32 llrc = dos::loader_load_buffer(lvm, (dos_mem_psp_t *)lvm->mem_psp, (dos_os_t *)lvm->os,
+                                           live_com, 32, "LIVE.COM", "", 0);
+        _check_eq(llrc, 0, "dos_live: loaded real 16-bit .COM binary");
+
+        i32 exit_rc = dos::dos_vm_run_loop(lvm, 64);
+        _check_eq((i64)exit_rc, 42, "dos_live: real 16-bit guest executed INT 21h 4C2Ah -> exit 42");
+        _check_eq((i64)dos::gpa_read8(&lvm->mem, DOS_VGA_TEXT_BASE + 0), 'L', "dos_live: guest printed 'L' to 0xB8000");
+        _check_eq((i64)dos::gpa_read8(&lvm->mem, DOS_VGA_TEXT_BASE + 20), 'K', "dos_live: guest printed 'K' to 0xB8014");
+
+        dos::dos_vm_destroy(lvm);
+        u64 live_pages_after = c::pmm_free_pages();
+        _check_eq((i64)live_pages_after, (i64)live_pages_before, "dos_live: zero PMM page leaks after live teardown");
+
+        // 4. Live native-CPU I/O port trap + Mode Y planar VGA NPT/EPT fault test
+        u64 live2_pages_before = c::pmm_free_pages();
+        i32 lst2 = 0;
+        dos_vm_t *lvm2 = dos::dos_vm_create("/tests", 4 * 1024 * 1024, DOS_HV_VENDOR_NONE, 1, &lst2);
+        _check(lvm2 != nullptr && lst2 == DOS_HV_OK, "dos_live_vga: hardware-virt VM initialized");
+
+        // Real 16-bit x86 .COM machine code:
+        //   B8 13 00        mov ax, 0x0013       ; INT 10h Mode 13h
+        //   CD 10           int 0x10
+        //   BA C4 03        mov dx, 0x03C4       ; VGA Sequencer Index
+        //   B0 04           mov al, 0x04         ; Memory Mode reg
+        //   EE              out dx, al
+        //   BA C5 03        mov dx, 0x03C5       ; VGA Sequencer Data
+        //   B0 06           mov al, 0x06         ; Clear Chain-4 -> Mode Y planar trap!
+        //   EE              out dx, al
+        //   BA C4 03        mov dx, 0x03C4
+        //   B0 02           mov al, 0x02         ; Map Mask reg
+        //   EE              out dx, al
+        //   BA C5 03        mov dx, 0x03C5
+        //   B0 04           mov al, 0x04         ; Select plane 2 only
+        //   EE              out dx, al
+        //   B8 00 A0        mov ax, 0xA000
+        //   8E C0           mov es, ax
+        //   BF 10 00        mov di, 0x0010       ; offset 0x0010 in VGA window
+        //   B0 5A           mov al, 0x5A         ; pixel color 0x5A
+        //   AA              stosb                ; triggers live NPT/EPT planar VGA fault!
+        //   E4 92           in al, 0x92          ; read Fast A20 (returns 0x02 in AL)
+        //   B4 4C           mov ah, 0x4C         ; exit code = AL (0x02)
+        //   CD 21           int 0x21
+        u8 vga_com[48];
+        c::memset(vga_com, 0x90, 48);
+        vga_com[0]  = 0xB8; vga_com[1]  = 0x13; vga_com[2]  = 0x00;
+        vga_com[3]  = 0xCD; vga_com[4]  = 0x10;
+        vga_com[5]  = 0xBA; vga_com[6]  = 0xC4; vga_com[7]  = 0x03;
+        vga_com[8]  = 0xB0; vga_com[9]  = 0x04;
+        vga_com[10] = 0xEE;
+        vga_com[11] = 0xBA; vga_com[12] = 0xC5; vga_com[13] = 0x03;
+        vga_com[14] = 0xB0; vga_com[15] = 0x06;
+        vga_com[16] = 0xEE;
+        vga_com[17] = 0xBA; vga_com[18] = 0xC4; vga_com[19] = 0x03;
+        vga_com[20] = 0xB0; vga_com[21] = 0x02;
+        vga_com[22] = 0xEE;
+        vga_com[23] = 0xBA; vga_com[24] = 0xC5; vga_com[25] = 0x03;
+        vga_com[26] = 0xB0; vga_com[27] = 0x04;
+        vga_com[28] = 0xEE;
+        vga_com[29] = 0xB8; vga_com[30] = 0x00; vga_com[31] = 0xA0;
+        vga_com[32] = 0x8E; vga_com[33] = 0xC0;
+        vga_com[34] = 0xBF; vga_com[35] = 0x10; vga_com[36] = 0x00;
+        vga_com[37] = 0xB0; vga_com[38] = 0x5A;
+        vga_com[39] = 0xAA;
+        vga_com[40] = 0xE4; vga_com[41] = 0x92;
+        vga_com[42] = 0xB4; vga_com[43] = 0x4C;
+        vga_com[44] = 0xCD; vga_com[45] = 0x21;
+
+        _check_eq(dos::loader_load_buffer(lvm2, (dos_mem_psp_t *)lvm2->mem_psp, (dos_os_t *)lvm2->os,
+                                          vga_com, 48, "VGA.COM", "", 0), 0,
+                  "dos_live_vga: loaded Mode Y planar test .COM");
+
+        i32 vga_rc = dos::dos_vm_run_loop(lvm2, 128);
+        dos_vga_t *lvga = (dos_vga_t *)lvm2->vga;
+        _check_eq((i64)vga_rc, 2, "dos_live_vga: IN 0x92 + INT 21h 4Ch returned A20==2");
+        _check_eq((i64)lvga->planar_mode, 1, "dos_live_vga: guest OUT 0x3C4/0x3C5 armed Mode Y planar");
+        _check_hex((i64)lvga->planes[(2 * 65536) + 0x10], 0x5A, "dos_live_vga: live STOSB fault wrote 0x5A to plane 2");
+        _check_hex((i64)lvga->planes[(0 * 65536) + 0x10], 0x00, "dos_live_vga: plane 0 untouched by Map Mask 0x04");
+
+        dos::dos_vm_destroy(lvm2);
+        u64 live2_pages_after = c::pmm_free_pages();
+        _check_eq((i64)live2_pages_after, (i64)live2_pages_before, "dos_live_vga: zero PMM page leaks");
+    }
+
+    // Regression: 1D local array decay in pointer arithmetic (TopBar snprintf(line + len, ...))
+    _section("DOS RUNTIME: 1D ARRAY DECAY & SB16 IRQ LATCH");
+    u8 arr_buf[64];
+    c::memset(arr_buf, 0, 64);
+    i32 alen = c::snprintf(arr_buf + 0, 64, "HELLO");
+    i32 alen2 = c::snprintf(arr_buf + alen, (u64)(64 - alen), "_DOS");
+    _check_eq((i64)alen, 5, "array_decay: first snprintf(arr + 0) returned 5");
+    _check_eq((i64)alen2, 4, "array_decay: second snprintf(arr + len) returned 4");
+    _check_eq((i64)c::strcmp(arr_buf, "HELLO_DOS"), 0, "array_decay: arr + len preserved 64-bit pointer");
+
+    u32 u32_arr[4];
+    u32_arr[0] = 0x11111111;
+    u32_arr[1] = 0x22222222;
+    u32_arr[2] = 0x33333333;
+    u32_arr[3] = 0x44444444;
+    _check_hex((i64)(*(u32_arr + 2)), 0x33333333, "array_decay: u32_arr + 2 scales by sizeof(u32)");
+
+    // Regression: multi-byte extended scancodes (0xE0 + 0x48 arrow key) must re-assert IRQ 1 after EOI
+    _section("DOS RUNTIME: i8042 EXTENDED SCANCODE IRQ1 RE-ASSERT");
+    u64 kbd_pages_before = c::pmm_free_pages();
+    i32 kbd_st = 0;
+    dos_vm_t *kvm = dos::dos_vm_create("/dos", 0, 1, 1, &kbd_st);
+    _check(kvm != nullptr, "dos_kbd_irq1: synthetic VM created");
+    if (kvm != nullptr)
+    {
+        dos_input_t   *kinp = (dos_input_t *)kvm->input;
+        dos_pic_pit_t *kpp  = (dos_pic_pit_t *)kvm->pic_pit;
+        kvm->regs.rflags = kvm->regs.rflags | (1 << 9); // IF=1
+        dos::input_push_scancode(kinp, 0xE0);
+        dos::input_push_scancode(kinp, 0x48);
+
+        // First injection: raises IRQ 1 (INT 09h) for 0xE0
+        dos::dos_inject_pending_irq(kvm);
+        _check_eq((i64)kvm->hv.synth.injected_count, 1, "dos_kbd_irq1: first byte 0xE0 raised IRQ 1");
+        _check_hex((i64)kvm->hv.synth.injected_irqs[0], 0x09, "dos_kbd_irq1: injected vector is INT 09h");
+        _check_hex((i64)dos::input_port_in(kvm, kinp, 0x60), 0xE0, "dos_kbd_irq1: port 0x60 returned 0xE0");
+        // While still inside IRQ 1 ISR (before EOI), verify IRQ 1 does NOT double-fire
+        dos::dos_inject_pending_irq(kvm);
+        _check_eq((i64)kvm->hv.synth.injected_count, 1, "dos_kbd_irq1: no nested IRQ 1 while ISR bit 1 active");
+        // Guest sends EOI -> second byte 0x48 must immediately re-raise IRQ 1
+        dos::pic_pit_port_out(kpp, 0x20, 0x20);
+        dos::dos_inject_pending_irq(kvm);
+        _check_eq((i64)kvm->hv.synth.injected_count, 2, "dos_kbd_irq1: second byte 0x48 re-raised IRQ 1 after EOI");
+        _check_hex((i64)kvm->hv.synth.injected_irqs[1], 0x09, "dos_kbd_irq1: second vector is INT 09h");
+        _check_hex((i64)dos::input_port_in(kvm, kinp, 0x60), 0x48, "dos_kbd_irq1: port 0x60 returned 0x48");
+        dos::pic_pit_port_out(kpp, 0x20, 0x20);
+        dos::dos_inject_pending_irq(kvm);
+        _check_eq((i64)kvm->hv.synth.injected_count, 2, "dos_kbd_irq1: FIFO drained -> no spurious IRQ 1");
+
+        dos::dos_vm_destroy(kvm);
+    }
+    _check_eq((i64)c::pmm_free_pages(), (i64)kbd_pages_before, "dos_kbd_irq1: zero PMM page leaks");
+
+    // Regression: Alt + =/- integer DOS window scaling + canvas_blit_scaled multi-scale output
+    _section("DOS RUNTIME: ALT+=/ALT- WINDOW SCALING");
+    _check_eq((i64)dos::dos_clamp_win_scale(0, 1920, 1080), 1, "dos_scale: clamp 0 -> 1");
+    _check_eq((i64)dos::dos_clamp_win_scale(3, 1920, 1080), 3, "dos_scale: 3x fits 1920x1080");
+    _check_eq((i64)dos::dos_clamp_win_scale(5, 1920, 1080), 5, "dos_scale: 5x (1600x1000) fits 1920x1080");
+    _check_eq((i64)dos::dos_clamp_win_scale(9, 1920, 1080), 5, "dos_scale: 9x clamps to 5x on 1920x1080");
+    _check_eq((i64)dos::dos_clamp_win_scale(4, 1024, 768), 3, "dos_scale: 4x clamps to 3x on 1024x768");
+
+    canvas_t *c3 = (canvas_t *)c::canvas_create(0, 0, 960, 600, 1);
+    _check(c3 != nullptr, "dos_scale: created 960x600 (3x) test canvas");
+
+    u64 sc_pages_before = c::pmm_free_pages();
+    i32 sc_st = 0;
+    dos_vm_t *svm = dos::dos_vm_create("/dos", 0, 1, 1, &sc_st);
+    _check(svm != nullptr, "dos_scale: synthetic VM created");
+    if (svm != nullptr)
+    {
+        dos_input_t   *sinp = (dos_input_t *)svm->input;
+        dos_pic_pit_t *spp  = (dos_pic_pit_t *)svm->pic_pit;
+        dos_vga_t     *svga = (dos_vga_t *)svm->vga;
+        _check_eq((i64)svm->win_scale, 2, "dos_scale: default scale is 2x");
+
+        // Alt + '=' upscales 2 -> 3 without pushing scancode to guest FIFO
+        event_t zev;
+        c::memset((u8 *)&zev, 0, sizeof(event_t));
+        zev.type = EV_KEY_PRESS;
+        zev.payload.keys.scancode  = SC_EQUALS;
+        zev.payload.keys.ascii     = '=';
+        zev.payload.keys.modifiers = MOD_ALT;
+        _check(dos::dos_handle_host_event(svm, sinp, spp, &zev), "dos_scale: Alt+= handled cleanly");
+        _check_eq((i64)svm->win_scale, 3, "dos_scale: Alt+= upscaled 2 -> 3");
+        _check_eq((i64)dos::input_scancode_count(sinp), 0, "dos_scale: Alt+= swallowed from guest FIFO");
+
+        // Matching release (even after Alt released!) must also be swallowed
+        zev.type = EV_KEY_RELEASE;
+        zev.payload.keys.modifiers = 0;
+        dos::dos_handle_host_event(svm, sinp, spp, &zev);
+        _check_eq((i64)dos::input_scancode_count(sinp), 0, "dos_scale: matching = release swallowed");
+
+        // Alt + Numpad '-' downscales 3 -> 2
+        zev.type = EV_KEY_PRESS;
+        zev.payload.keys.scancode  = DOS_SC_KP_MINUS;
+        zev.payload.keys.ascii     = '-';
+        zev.payload.keys.modifiers = MOD_ALT;
+        dos::dos_handle_host_event(svm, sinp, spp, &zev);
+        _check_eq((i64)svm->win_scale, 2, "dos_scale: Alt+KP- downscaled 3 -> 2");
+        zev.type = EV_KEY_RELEASE;
+        zev.payload.keys.modifiers = 0;
+        dos::dos_handle_host_event(svm, sinp, spp, &zev);
+        _check_eq((i64)dos::input_scancode_count(sinp), 0, "dos_scale: Alt+KP- press+release swallowed");
+
+        // Bare '-' (no Alt) MUST pass through to DOS guest (e.g. DOOM HUD shrink)
+        zev.type = EV_KEY_PRESS;
+        zev.payload.keys.scancode  = SC_MINUS;
+        zev.payload.keys.ascii     = '-';
+        zev.payload.keys.modifiers = 0;
+        dos::dos_handle_host_event(svm, sinp, spp, &zev);
+        _check_eq((i64)svm->win_scale, 2, "dos_scale: bare - does not change window scale");
+        _check_eq((i64)dos::input_scancode_count(sinp), 1, "dos_scale: bare - reaches guest FIFO");
+
+        // Verify vga_render_to_canvas scales Mode 13h cleanly to 3x (960x600) via canvas_blit_scaled
+        if (c3 != nullptr)
+        {
+            dos::vga_set_mode(svm, svga, 0x13);
+            dos::vga_port_out(svm, svga, 0x3C8, 15);
+            dos::vga_port_out(svm, svga, 0x3C9, 0x3F);
+            dos::vga_port_out(svm, svga, 0x3C9, 0x00);
+            dos::vga_port_out(svm, svga, 0x3C9, 0x3F);
+            dos::gpa_write8(&svm->mem, DOS_VGA_MEM_BASE + 0, 15);
+            dos::gpa_write8(&svm->mem, DOS_VGA_MEM_BASE + (199 * 320 + 319), 15);
+            dos::vga_render_to_canvas(svm, svga, c3);
+            _check_hex((i64)(c::canvas_read_pixel((u8 *)c3, 2, 2) & 0x00FFFFFF), 0x00FF00FF,
+                       "dos_scale: 3x blit expanded (0,0) to (2,2)");
+            _check_hex((i64)(c::canvas_read_pixel((u8 *)c3, 3, 0) & 0x00FFFFFF), 0x00000000,
+                       "dos_scale: 3x blit stops cleanly at x=3");
+            _check_hex((i64)(c::canvas_read_pixel((u8 *)c3, 959, 599) & 0x00FFFFFF), 0x00FF00FF,
+                       "dos_scale: 3x blit expanded (319,199) to (959,599)");
+
+            // Verify direct 64-bit Mode Y planar 3x render fast-path (zero fb_tmp copy)
+            dos::vga_port_out(svm, svga, 0x3C4, 4);
+            dos::vga_port_out(svm, svga, 0x3C5, 0x06); // unchain -> planar Mode Y
+            c::memset(svga->planes, 0, DOS_VGA_PLANES_SIZE);
+            svga->planes[0x00000 + 0] = 15;             // (x=0, y=0) plane 0
+            svga->planes[0x30000 + 15999] = 15;         // (x=319, y=199) plane 3
+            dos::vga_render_to_canvas(svm, svga, c3);
+            _check_hex((i64)(c::canvas_read_pixel((u8 *)c3, 2, 2) & 0x00FFFFFF), 0x00FF00FF,
+                       "dos_perf: direct 64-bit Mode Y 3x rendered (0,0) to (2,2)");
+            _check_hex((i64)(c::canvas_read_pixel((u8 *)c3, 3, 0) & 0x00FFFFFF), 0x00000000,
+                       "dos_perf: direct 64-bit Mode Y 3x clean boundary at x=3");
+            _check_hex((i64)(c::canvas_read_pixel((u8 *)c3, 959, 599) & 0x00FFFFFF), 0x00FF00FF,
+                       "dos_perf: direct 64-bit Mode Y 3x rendered (319,199) to (959,599)");
+        }
+
+        // Verify SLAT low-VGA state tracking (zero redundant INVEPT/TLB flush when already trapped)
+        dos::hv_set_vga_planar_trap(&svm->hv, &svm->mem, 1);
+        _check_eq((i64)svm->mem.slat_low_vga_state, 1, "dos_perf: slat_low_vga_state == 1 when trapped");
+        dos::hv_set_vga_planar_trap(&svm->hv, &svm->mem, 0);
+        _check_eq((i64)svm->mem.slat_low_vga_state, 0, "dos_perf: slat_low_vga_state == 0 when linear");
+
+        // Verify Watcom 32-bit planar memset bulk collapse clears all 4 planes
+        dos::vga_set_mode(svm, svga, 0x13);
+        dos::vga_port_out(svm, svga, 0x3C4, 4);
+        dos::vga_port_out(svm, svga, 0x3C5, 0x06);
+        dos::vga_port_out(svm, svga, 0x3C4, 2);
+        dos::vga_port_out(svm, svga, 0x3C5, 0x0F); // all 4 planes
+        c::memset(svga->planes, 0x77, DOS_VGA_PLANES_SIZE);
+        u8 wm_code[35] = {
+            0x89, 0x10, 0x89, 0x50, 0x04, 0x49, 0x89, 0x50, 0x08, 0x89, 0x50, 0x0C,
+            0x74, 0x18, 0x38, 0x50, 0x20, 0x89, 0x50, 0x10, 0x89, 0x50, 0x14, 0x49,
+            0x89, 0x50, 0x18, 0x89, 0x50, 0x1C, 0x8D, 0x40, 0x20, 0x75, 0xDD
+        };
+        dos::gpa_copy_in(&svm->mem, 0x20000, &wm_code[0], 35);
+        svm->regs.cr0 = 0x11;
+        svm->regs.cs.base = 0; svm->regs.cs.access = 0xC09B; svm->regs.rip = 0x20000;
+        svm->regs.ds.base = 0;
+        svm->regs.rax = DOS_VGA_MEM_BASE + 0x100;
+        svm->regs.rcx = 10; // 4 chunks (128 bytes) collapsed + 2 left for hardware
+        svm->regs.rdx = 0x2A2A2A2A;
+        dos_exit_info_t wm_ex;
+        c::memset((u8 *)&wm_ex, 0, sizeof(dos_exit_info_t));
+        wm_ex.reason = DOS_EXIT_EPT_NPT_FAULT;
+        wm_ex.fault_gpa = DOS_VGA_MEM_BASE + 0x100;
+        wm_ex.fault_is_write = 1;
+        dos::vga_handle_planar_fault(svm, svga, &wm_ex);
+        _check_eq((i64)svm->regs.rcx, 2, "dos_perf: Watcom memset collapsed 8 of 10 iterations");
+        _check_hex((i64)svga->planes[0x00000 + 0x100], 0x2A, "dos_perf: Watcom memset filled plane 0");
+        _check_hex((i64)svga->planes[0x30000 + 0x17F], 0x2A, "dos_perf: Watcom memset filled plane 3 tail");
+
+        // Verify Intel VT-x hv_has_pending_irq() & dos_idle_sleep() ISR guard
+        dos_hv_t fake_vmx_hv;
+        c::memset((u8 *)&fake_vmx_hv, 0, sizeof(dos_hv_t));
+        fake_vmx_hv.backend = DOS_HV_BACKEND_VMX;
+        fake_vmx_hv.vmx.irq_injected = 1;
+        _check_eq((i64)dos::hv_has_pending_irq(&fake_vmx_hv), 1, "dos_perf: VMX hv_has_pending_irq reports staged IRQ");
+        fake_vmx_hv.vmx.irq_injected = 0;
+        _check_eq((i64)dos::hv_has_pending_irq(&fake_vmx_hv), 0, "dos_perf: VMX hv_has_pending_irq clears after exit");
+
+        svm->headless = 0;
+        spp->master.isr = 0x01;
+        _check(!dos::dos_idle_sleep(svm, 4000), "dos_perf: dos_idle_sleep refuses sleep while PIC ISR active");
+        spp->master.isr = 0x00;
+
+        // Verify R_VideoErase single-fault full (cnt + 1) completion across all 4 planes + exact CPU state
+        dos::vga_set_mode(svm, svga, 0x13);
+        dos::vga_port_out(svm, svga, 0x3C4, 4);
+        dos::vga_port_out(svm, svga, 0x3C5, 0x06);
+        dos::vga_port_out(svm, svga, 0x3C4, 2);
+        dos::vga_port_out(svm, svga, 0x3C5, 0x0F);
+        dos::vga_port_out(svm, svga, 0x3CE, 5);
+        dos::vga_port_out(svm, svga, 0x3CF, 0x41); // Write Mode 1, Read Mode 0
+        dos::vga_port_out(svm, svga, 0x3CE, 4);
+        dos::vga_port_out(svm, svga, 0x3CF, 0x02); // Read Map plane 2
+        c::memset(svga->planes, 0, DOS_VGA_PLANES_SIZE);
+        for (u32 pi = 0; pi < 4; pi++)
+        {
+            for (u32 bi = 0; bi < 4; bi++)
+            {
+                svga->planes[(pi << 16) + 0x0200 + bi] = (u8)(0x10 + (pi << 4) + bi);
+            }
+        }
+        u8 ve_code[12] = { 0x4A, 0x8A, 0x0B, 0x4B, 0x48, 0x88, 0x4A, 0x01, 0x85, 0xC0, 0x7D, 0xF4 };
+        dos::gpa_copy_in(&svm->mem, 0x20100, &ve_code[0], 12);
+        svm->regs.cr0 = 0x11;
+        svm->regs.cs.base = 0; svm->regs.cs.access = 0xC09B; svm->regs.rip = 0x20101;
+        svm->regs.ds.base = 0;
+        svm->regs.rax = 3; // 4 iterations (cnt + 1)
+        svm->regs.rbx = DOS_VGA_MEM_BASE + 0x0203;
+        svm->regs.rdx = DOS_VGA_MEM_BASE + 0x0402; // dst = edx+1 = 0x0403 down to 0x0400
+        svm->regs.rcx = 0x12345600;
+        svm->regs.rflags = 0x0202;
+        dos_exit_info_t ve_ex;
+        c::memset((u8 *)&ve_ex, 0, sizeof(dos_exit_info_t));
+        ve_ex.reason = DOS_EXIT_EPT_NPT_FAULT;
+        ve_ex.fault_gpa = DOS_VGA_MEM_BASE + 0x0203;
+        dos::vga_handle_planar_fault(svm, svga, &ve_ex);
+        _check_hex((i64)svm->regs.rip, 0x2010C, "dos_perf: R_VideoErase exited loop in 1 fault (RIP+11)");
+        _check_hex((i64)(svm->regs.rax & 0xFFFFFFFF), 0xFFFFFFFF, "dos_perf: R_VideoErase EAX == -1");
+        _check_hex((i64)(svm->regs.rbx & 0xFFFFFFFF), DOS_VGA_MEM_BASE + 0x01FF, "dos_perf: R_VideoErase EBX decremented cnt+1");
+        _check_hex((i64)(svm->regs.rdx & 0xFFFFFFFF), DOS_VGA_MEM_BASE + 0x03FF, "dos_perf: R_VideoErase EDX decremented cnt");
+        _check_hex((i64)(svm->regs.rcx & 0xFF), 0x30, "dos_perf: R_VideoErase CL matches plane 2 tail latch");
+        _check_hex((i64)svga->planes[0x00000 + 0x0400], 0x10, "dos_perf: R_VideoErase plane 0 head copied");
+        _check_hex((i64)svga->planes[0x30000 + 0x0403], 0x43, "dos_perf: R_VideoErase plane 3 tail copied");
+        _check_hex((i64)svga->latches[3], 0x40, "dos_perf: R_VideoErase latch 3 updated to tail byte");
+        _check_hex((i64)(svm->regs.rflags & 0x08C5), 0x0084, "dos_perf: R_VideoErase EFLAGS SF=1 PF=1 ZF=0 CF=0 OF=0");
+
+        // Verify 0x3DA Input Status 1 schedules cooperative sleep on repeated polling
+        svm->want_idle_sleep_us = 0;
+        svga->retrace_polls = 0;
+        svga->retrace_hi_polls = 0;
+        for (u32 rp = 0; rp < 10; rp++)
+        {
+            dos::vga_port_in(svm, svga, 0x3DA);
+        }
+        _check(svm->want_idle_sleep_us > 0 || (c::pit_timestamp_us() % 14286) >= 13886,
+               "dos_perf: 0x3DA VSync spin schedules idle wait in both phases");
+        svm->want_idle_sleep_us = 0;
+        svm->headless = 1;
+
+        dos::dos_vm_destroy(svm);
+    }
+    _check_eq((i64)c::pmm_free_pages(), (i64)sc_pages_before, "dos_scale: zero PMM page leaks");
+    if (c3 != nullptr)
+    {
+        c::canvas_destroy((u8 *)c3);
+    }
+}
+
+test_dos_runtime_suite();
+_mod_end();

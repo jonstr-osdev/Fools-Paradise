@@ -214,6 +214,10 @@ MOSL_EXPORT_SIG(speaker_beep, "(u32 freq, u32 ms) -> U0");
 MOSL_EXPORT(hda_play_wav);
 MOSL_EXPORT(hda_stop);
 MOSL_EXPORT(hda_is_playing);
+MOSL_EXPORT(hda_set_volume);
+MOSL_EXPORT(hda_get_volume);
+MOSL_EXPORT(hda_set_mute);
+MOSL_EXPORT(hda_get_mute);
 MOSL_EXPORT(hda_stream_open);
 MOSL_EXPORT(hda_stream_write);
 MOSL_EXPORT(hda_stream_stop);
@@ -273,6 +277,7 @@ MOSL_EXPORT(task_get_root);
 MOSL_EXPORT(task_sleep);
 MOSL_EXPORT_SIG(task_sleep_us, "(u64 us) -> U0");
 MOSL_EXPORT(task_sleep_until);
+MOSL_EXPORT(task_wake_timer_add);
 MOSL_EXPORT(task_events);
 MOSL_EXPORT(task_argc);
 MOSL_EXPORT(task_argv);
@@ -304,6 +309,9 @@ MOSL_EXPORT(event_set_focused);
 MOSL_EXPORT(event_post_wm);
 MOSL_EXPORT(event_set_wm_task);
 MOSL_EXPORT(event_get_wm_task);
+MOSL_EXPORT(event_post_topbar);
+MOSL_EXPORT(event_set_topbar_task);
+MOSL_EXPORT(event_get_topbar_task);
 MOSL_EXPORT(msg_post);
 MOSL_EXPORT(msg_get);
 
@@ -349,6 +357,7 @@ MOSL_EXPORT(canvas_blit_scaled_clipped);
    ====================================================================== */
 MOSL_EXPORT(compositor_add);
 MOSL_EXPORT(compositor_remove);
+MOSL_EXPORT(compositor_stat_runs);
 MOSL_EXPORT(canvas_new);
 MOSL_EXPORT(canvas_free);
 
@@ -374,17 +383,21 @@ MOSL_EXPORT(wm_focus_next);
 MOSL_EXPORT(wm_get_width);
 MOSL_EXPORT(wm_get_height);
 MOSL_EXPORT(wm_create_modal);
+MOSL_EXPORT(wm_set_border);
+MOSL_EXPORT(wm_last_dismissed_tid);
 
 /* ======================================================================
    video/win_api
    ====================================================================== */
 MOSL_EXPORT(win_current);
 MOSL_EXPORT(win_create);
+MOSL_EXPORT(win_open);
 MOSL_EXPORT(win_canvas);
 MOSL_EXPORT_SIG(win_resize, "(ptr win, u16 w, u16 h) -> U0");
 MOSL_EXPORT_SIG(win_move, "(ptr win, u16 x, u16 y) -> U0");
 MOSL_EXPORT_SIG(win_focus, "(ptr win) -> U0");
 MOSL_EXPORT_SIG(win_set_always_on_top, "(ptr win, i32 enabled) -> U0");
+MOSL_EXPORT_SIG(win_set_border, "(ptr win, i32 enabled) -> U0");
 MOSL_EXPORT_SIG(win_destroy, "(ptr win) -> U0");
 MOSL_EXPORT_SIG(win_destroy_id, "(u32 win_id) -> U0");
 MOSL_EXPORT_SIG(win_set_title, "(ptr win, str title) -> U0");

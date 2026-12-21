@@ -1,0 +1,1651 @@
+// ================================================================
+// dos/audio/sb16_opl.mosl -- Pure-MOSL virtual 8237 ISA DMA,
+// Sound Blaster 16 DSP + Mixer, OPL2/OPL3 2-operator FM synth,
+// PC Speaker square-wave generator, and 44100 Hz stereo HDA pump
+// ================================================================
+
+#ifndef MOSL_DOS_SB16_OPL
+#define MOSL_DOS_SB16_OPL
+
+#include "/projects/dos/types.mosl"
+#include "/projects/dos/hv/guest_mem.mosl"
+#include "/projects/dos/timer/pic_pit.mosl"
+
+// ---- Audio mixer / HDA streaming constants ----
+#define DOS_AUDIO_RATE           44100
+#define DOS_AUDIO_MIX_FRAMES     1024
+#define DOS_AUDIO_MIX_BYTES      4096
+#define DOS_AUDIO_HDA_TARGET     3072
+#define DOS_AUDIO_HDA_LOW_WATER  1536
+#define DOS_AUDIO_MAX_STEP_US    45000
+
+// ---- OPL2/OPL3 envelope generator states ----
+#define DOS_OPL_EG_OFF           0
+#define DOS_OPL_EG_ATTACK        1
+#define DOS_OPL_EG_DECAY         2
+#define DOS_OPL_EG_SUSTAIN       3
+#define DOS_OPL_EG_RELEASE       4
+
+// ---- Virtual 8237A ISA DMA channel state ----
+struct dos_dma_ch_t {
+    u16 base_addr;
+    u16 cur_addr;
+    u16 base_cnt;
+    u16 cur_cnt;
+    u8  page;
+    u8  mode;
+    u8  masked;
+    u8  active;
+    u8  auto_init;
+    u8  is_16bit;
+    u8  tc_reached;
+    u8  _pad0;
+};
+
+// ---- Single OPL2/OPL3 FM operator state ----
+struct dos_opl_op_t {
+    u8  mult;
+    u8  ksl;
+    u8  tl;
+    u8  ar;
+    u8  dr;
+    u8  sl;
+    u8  rr;
+    u8  ws;
+    u8  eg_state;
+    u8  eg_typ;
+    u8  vib;
+    u8  am;
+    u32 eg_level;
+    u32 phase;
+    i32 prev_out;
+    i32 prev_out2;
+    u32 _pad0;
+};
+
+// ---- Single OPL2 2-operator FM channel ----
+struct dos_opl_ch_t {
+    u16          fnum;
+    u8           block;
+    u8           key_on;
+    u8           alg;
+    u8           fb;
+    u8           _pad0[2];
+    dos_opl_op_t op[2];
+};
+
+// ---- Unified DOS Audio Subsystem (DMA + SB16 + OPL2/OPL3 + PC Speaker) ----
+struct dos_audio_t {
+    dos_dma_ch_t dma[8];
+    u8           dma_flipflop8;
+    u8           dma_flipflop16;
+    u8           sb_reset_state;
+    u8           sb_read_buf[16];
+    u8           sb_read_head;
+    u8           sb_read_tail;
+    u8           sb_cmd;
+    u8           sb_cmd_need;
+    u8           sb_cmd_got;
+    u8           sb_cmd_args[8];
+    u8           sb_speaker_on;
+    u8           sb_irq_pending8;
+    u8           sb_irq_pending16;
+    u8           sb_dma_active;
+    u8           sb_auto_init;
+    u8           sb_is_16bit;
+    u8           sb_is_signed;
+    u8           sb_is_stereo;
+    u8           sb_paused;
+    u8           sb_exit_auto;
+    u8           sb_test_reg;
+    u8           sb_direct_dac;
+    u8           sb_mixer_idx;
+    u8           opl_idx_lo;
+    u8           opl_idx_hi;
+    u8           opl_status;
+    u32          sb_sample_rate;
+    u32          sb_block_len;
+    u32          sb_block_rem;
+    u32          sb_phase_acc;
+    i16          sb_cur_l;
+    i16          sb_cur_r;
+    u8           sb_mixer[256];
+    u8           opl_regs[512];
+    dos_opl_ch_t opl_ch[9];
+    u32          spk_phase;
+    u32          spk_step;
+    u32          hda_open;
+    u32          _pad0;
+    u64          last_pump_us;
+    u64          pump_frame_rem;
+    i16         *mix_buf;
+    i16          sine_lut[256];
+};
+
+namespace dos
+{
+    // Exact quarter-wave sine table: round(32767 * sin(pi * k / 128)), k = 0..64
+    u16 _aud_sin_q[65] = {
+        0, 804, 1608, 2410, 3212, 4011, 4808, 5602,
+        6393, 7179, 7962, 8739, 9512, 10278, 11039, 11793,
+        12539, 13279, 14010, 14732, 15446, 16151, 16846, 17530,
+        18204, 18868, 19519, 20159, 20787, 21403, 22005, 22594,
+        23170, 23731, 24279, 24811, 25329, 25832, 26319, 26790,
+        27245, 27683, 28105, 28510, 28898, 29268, 29621, 29956,
+        30273, 30571, 30852, 31113, 31356, 31580, 31785, 31971,
+        32137, 32285, 32412, 32521, 32609, 32678, 32728, 32757,
+        32767
+    };
+
+    // OPL2 frequency multiplier table (scaled x2: 0.5, 1, 2, ..., 15)
+    u8 _opl_mult2[16] = {
+        1, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 20, 24, 24, 30, 30
+    };
+
+    // OPL2 fractional TL attenuation: round(256 * 2^(-k / 8)), k = 0..7
+    u16 _opl_atten_frac[8] = {
+        256, 235, 215, 197, 181, 166, 152, 140
+    };
+
+    // OPL2 sustain target amplitude (0..65535), -3 dB per SL step (SL=15 -> 0)
+    u32 _opl_sustain_lvl[16] = {
+        65535, 46341, 32768, 23170, 16384, 11585, 8192, 5793,
+        4096, 2896, 2048, 1448, 1024, 724, 512, 0
+    };
+
+    // OPL2 attack increment per 44100 Hz sample (0..65535 scale)
+    u32 _opl_attack_step[16] = {
+        0, 2, 4, 8, 16, 32, 64, 128,
+        256, 512, 1024, 2048, 4096, 8192, 16384, 65535
+    };
+
+    // OPL2 decay / release decrement per 44100 Hz sample (0..65535 scale)
+    u32 _opl_decay_step[16] = {
+        0, 1, 2, 3, 5, 8, 14, 24,
+        44, 80, 150, 280, 540, 1024, 2048, 4096
+    };
+
+    // ---- Sine LUT and Mixer Initialization Helpers ----
+
+    void _aud_build_sine_lut(i16 *lut)
+    {
+        for (u32 i = 0; i < 64; i++)
+        {
+            i32 v0 = (i32)_aud_sin_q[i];
+            i32 v1 = (i32)_aud_sin_q[64 - i];
+            lut[i]       = (i16)v0;
+            lut[64 + i]  = (i16)v1;
+            lut[128 + i] = (i16)(0 - v0);
+            lut[192 + i] = (i16)(0 - v1);
+        }
+    }
+
+    void _sb_mixer_reset(dos_audio_t *a)
+    {
+        c::memset(&a->sb_mixer[0], 0, 256);
+        a->sb_mixer[0x04] = 0xFF;
+        a->sb_mixer[0x22] = 0xFF;
+        a->sb_mixer[0x26] = 0xFF;
+        a->sb_mixer[0x30] = 0xF8;
+        a->sb_mixer[0x31] = 0xF8;
+        a->sb_mixer[0x32] = 0xF8;
+        a->sb_mixer[0x33] = 0xF8;
+        a->sb_mixer[0x34] = 0xF8;
+        a->sb_mixer[0x35] = 0xF8;
+        a->sb_mixer[0x80] = 0x02;
+        a->sb_mixer[0x81] = 0x22;
+    }
+
+    void _sb_push_read(dos_audio_t *a, u8 val)
+    {
+        u8 next = (u8)((a->sb_read_tail + 1) & 15);
+        if (next != a->sb_read_head)
+        {
+            a->sb_read_buf[a->sb_read_tail] = val;
+            a->sb_read_tail = next;
+        }
+    }
+
+    u8 _sb_pop_read(dos_audio_t *a)
+    {
+        if (a->sb_read_head == a->sb_read_tail)
+        {
+            return 0xAA;
+        }
+        u8 val = a->sb_read_buf[a->sb_read_head];
+        a->sb_read_head = (u8)((a->sb_read_head + 1) & 15);
+        return val;
+    }
+
+    // ---- Virtual 8237A ISA DMA Helpers ----
+
+    i32 _dma_page_to_ch(u16 port)
+    {
+        if (port == 0x87)
+        {
+            return 0;
+        }
+        if (port == 0x83)
+        {
+            return 1;
+        }
+        if (port == 0x81)
+        {
+            return 2;
+        }
+        if (port == 0x82)
+        {
+            return 3;
+        }
+        if (port == 0x8F)
+        {
+            return 4;
+        }
+        if (port == 0x8B)
+        {
+            return 5;
+        }
+        if (port == 0x89)
+        {
+            return 6;
+        }
+        if (port == 0x8A)
+        {
+            return 7;
+        }
+        return -1;
+    }
+
+    u8 _dma_read_bank(dos_audio_t *a, u32 ch_base, u32 reg, u8 *ff)
+    {
+        dos_dma_ch_t *ch = &a->dma[ch_base + (reg >> 1)];
+        u16 val = ((reg & 1) == 0) ? ch->cur_addr : ch->cur_cnt;
+        if (*ff == 0)
+        {
+            *ff = 1;
+            return (u8)(val & 0xFF);
+        }
+        *ff = 0;
+        return (u8)((val >> 8) & 0xFF);
+    }
+
+    u8 _dma_read_status(dos_audio_t *a, u32 ch_base)
+    {
+        u8 st = 0;
+        for (u32 i = 0; i < 4; i++)
+        {
+            if (a->dma[ch_base + i].tc_reached != 0)
+            {
+                st = (u8)(st | (u8)(1 << i));
+                a->dma[ch_base + i].tc_reached = 0;
+            }
+        }
+        return st;
+    }
+
+    u8 _dma_read_port(dos_audio_t *a, u16 port)
+    {
+        if (port <= 0x07) { return _dma_read_bank(a, 0, (u32)port, &a->dma_flipflop8); }
+        if (port == 0x08) { return _dma_read_status(a, 0); }
+        i32 pch = _dma_page_to_ch(port);
+        if (pch >= 0) { return a->dma[pch].page; }
+        if (port >= 0xC0 && port <= 0xCF) { return _dma_read_bank(a, 4, (u32)((port - 0xC0) >> 1), &a->dma_flipflop16); }
+        if (port == 0xD0) { return _dma_read_status(a, 4); }
+        return 0xFF;
+    }
+
+    void _dma_write_bank(dos_audio_t *a, u32 ch_base, u32 reg, u8 val, u8 *ff)
+    {
+        dos_dma_ch_t *ch = &a->dma[ch_base + (reg >> 1)];
+        if ((reg & 1) == 0)
+        {
+            ch->base_addr = (*ff == 0)
+                ? (u16)((ch->base_addr & 0xFF00) | (u16)val)
+                : (u16)((ch->base_addr & 0x00FF) | (((u16)val) << 8));
+            ch->cur_addr = ch->base_addr;
+        }
+        else
+        {
+            ch->base_cnt = (*ff == 0)
+                ? (u16)((ch->base_cnt & 0xFF00) | (u16)val)
+                : (u16)((ch->base_cnt & 0x00FF) | (((u16)val) << 8));
+            ch->cur_cnt = ch->base_cnt;
+        }
+        *ff = (*ff == 0) ? 1 : 0;
+    }
+
+    void _dma_write_ctl(dos_audio_t *a, u32 ch_base, u32 sub, u8 val, u8 *ff)
+    {
+        if (sub == 0x0A)
+        {
+            a->dma[ch_base + (u32)(val & 3)].masked = (u8)((val >> 2) & 1);
+            return;
+        }
+        if (sub == 0x0B)
+        {
+            u32 ci = ch_base + (u32)(val & 3);
+            a->dma[ci].mode      = val;
+            a->dma[ci].auto_init = (u8)((val >> 4) & 1);
+            return;
+        }
+        if (sub == 0x0C) { *ff = 0; return; }
+        if (sub == 0x0D)
+        {
+            *ff = 0;
+            for (u32 i = 0; i < 4; i++)
+            {
+                a->dma[ch_base + i].masked     = 1;
+                a->dma[ch_base + i].active     = 0;
+                a->dma[ch_base + i].tc_reached = 0;
+            }
+            return;
+        }
+        if (sub == 0x0E)
+        {
+            for (u32 i = 0; i < 4; i++) { a->dma[ch_base + i].masked = 0; }
+            return;
+        }
+        if (sub == 0x0F)
+        {
+            for (u32 i = 0; i < 4; i++) { a->dma[ch_base + i].masked = (u8)((val >> i) & 1); }
+        }
+    }
+
+    void _dma_write_port(dos_audio_t *a, u16 port, u8 val)
+    {
+        if (port <= 0x07) { _dma_write_bank(a, 0, (u32)port, val, &a->dma_flipflop8); return; }
+        if (port >= 0x0A && port <= 0x0F) { _dma_write_ctl(a, 0, (u32)port, val, &a->dma_flipflop8); return; }
+        i32 pch = _dma_page_to_ch(port);
+        if (pch >= 0) { a->dma[pch].page = val; return; }
+        if (port >= 0xC0 && port <= 0xCF) { _dma_write_bank(a, 4, (u32)((port - 0xC0) >> 1), val, &a->dma_flipflop16); return; }
+        if (port >= 0xD4 && port <= 0xDE && (port & 1) == 0)
+        {
+            _dma_write_ctl(a, 4, (u32)(0x0A + ((port - 0xD4) >> 1)), val, &a->dma_flipflop16);
+        }
+    }
+
+    void _dma_advance_ch(dos_dma_ch_t *ch)
+    {
+        ch->cur_addr = ((ch->mode & 0x20) != 0)
+            ? (u16)((ch->cur_addr - 1) & 0xFFFF)
+            : (u16)((ch->cur_addr + 1) & 0xFFFF);
+        if (ch->cur_cnt == 0)
+        {
+            ch->tc_reached = 1;
+            if (ch->auto_init != 0)
+            {
+                ch->cur_addr = ch->base_addr;
+                ch->cur_cnt  = ch->base_cnt;
+            }
+            else
+            {
+                ch->cur_cnt = 0xFFFF;
+                ch->active  = 0;
+            }
+        }
+        else
+        {
+            ch->cur_cnt = (u16)(ch->cur_cnt - 1);
+        }
+    }
+
+    // Fetch one 8-bit sample from guest RAM via ISA DMA channel (ch 1)
+    u8 _dma_fetch8(dos_vm_t *vm, dos_dma_ch_t *ch)
+    {
+        u64 gpa = (((u64)ch->page) << 16) | (u64)ch->cur_addr;
+        u8  b   = (vm != nullptr && vm->mem.ram_base != nullptr) ? gpa_read8(&vm->mem, gpa) : 0x80;
+        _dma_advance_ch(ch);
+        return b;
+    }
+
+    // Fetch one 16-bit word from guest RAM via AT 16-bit ISA DMA channel (ch 5)
+    u16 _dma_fetch16(dos_vm_t *vm, dos_dma_ch_t *ch)
+    {
+        u64 gpa = (((u64)(ch->page & 0xFE)) << 16) | (((u64)ch->cur_addr) << 1);
+        u16 w   = (vm != nullptr && vm->mem.ram_base != nullptr) ? gpa_read16(&vm->mem, gpa) : 0;
+        _dma_advance_ch(ch);
+        return w;
+    }
+
+    // ---- Sound Blaster 16 DSP Command Execution ----
+
+    void _sb_start_dma(dos_audio_t *a, u8 is_16bit, u8 is_signed, u8 is_stereo, u8 auto_init, u32 block_len)
+    {
+        u32 dma_ch = (is_16bit != 0) ? 5 : 1;
+        if (block_len == 0)
+        {
+            block_len = (u32)a->dma[dma_ch].base_cnt + 1;
+        }
+        if (block_len == 0)
+        {
+            block_len = 1;
+        }
+
+        a->sb_is_16bit   = is_16bit;
+        a->sb_is_signed  = is_signed;
+        a->sb_is_stereo  = is_stereo;
+        a->sb_auto_init  = auto_init;
+        a->sb_block_len  = block_len;
+        a->sb_block_rem  = block_len;
+        a->sb_dma_active = 1;
+        a->sb_paused     = 0;
+        a->sb_exit_auto  = 0;
+        a->sb_phase_acc  = DOS_AUDIO_RATE;
+        a->dma[dma_ch].active = 1;
+    }
+
+    void _sb_exec_cmd(dos_vm_t *vm, dos_audio_t *a, u8 cmd)
+    {
+        // Direct 8-bit DAC output
+        if (cmd == 0x10)
+        {
+            a->sb_direct_dac = a->sb_cmd_args[0];
+            return;
+        }
+
+        // 8-bit single-cycle DMA output
+        if (cmd == 0x14)
+        {
+            u32 len = ((u32)a->sb_cmd_args[0] | (((u32)a->sb_cmd_args[1]) << 8)) + 1;
+            _sb_start_dma(a, 0, 0, 0, 0, len);
+            return;
+        }
+
+        // 8-bit auto-init DMA output (uses length from 0x48)
+        if (cmd == 0x1C || cmd == 0x90)
+        {
+            _sb_start_dma(a, 0, 0, 0, 1, a->sb_block_len);
+            return;
+        }
+
+        // High-speed 8-bit single-cycle DMA output (uses length from 0x48)
+        if (cmd == 0x91)
+        {
+            _sb_start_dma(a, 0, 0, 0, 0, a->sb_block_len);
+            return;
+        }
+
+        // Set Time Constant
+        if (cmd == 0x40)
+        {
+            u32 denom = 256 - (u32)a->sb_cmd_args[0];
+            if (denom == 0)
+            {
+                denom = 1;
+            }
+            u32 rate = 1000000 / denom;
+            if (rate < 4000)
+            {
+                rate = 4000;
+            }
+            if (rate > 44100)
+            {
+                rate = 44100;
+            }
+            a->sb_sample_rate = rate;
+            return;
+        }
+
+        // Set Output / Input Sample Rate (SB16 big-endian: hi, lo)
+        if (cmd == 0x41 || cmd == 0x42)
+        {
+            u32 rate = (((u32)a->sb_cmd_args[0]) << 8) | (u32)a->sb_cmd_args[1];
+            if (rate < 4000)
+            {
+                rate = 4000;
+            }
+            if (rate > 48000)
+            {
+                rate = 48000;
+            }
+            a->sb_sample_rate = rate;
+            return;
+        }
+
+        // Set DMA Block Transfer Size (little-endian: lo, hi)
+        if (cmd == 0x48)
+        {
+            a->sb_block_len = ((u32)a->sb_cmd_args[0] | (((u32)a->sb_cmd_args[1]) << 8)) + 1;
+            return;
+        }
+
+        // SB16 16-bit (0xB0..0xBF) and 8-bit (0xC0..0xCF) generic DMA commands
+        if ((cmd >= 0xB0 && cmd <= 0xBF) || (cmd >= 0xC0 && cmd <= 0xCF))
+        {
+            // Bit 3 == 0 means D/A output playback
+            if ((cmd & 0x08) == 0)
+            {
+                u8  is_16  = (cmd >= 0xB0 && cmd <= 0xBF) ? 1 : 0;
+                u8  auto_i = ((cmd & 0x04) != 0) ? 1 : 0;
+                u8  mode   = a->sb_cmd_args[0];
+                u8  stereo = ((mode & 0x20) != 0) ? 1 : 0;
+                u8  sign   = ((mode & 0x10) != 0) ? 1 : 0;
+                u32 len    = ((u32)a->sb_cmd_args[1] | (((u32)a->sb_cmd_args[2]) << 8)) + 1;
+                _sb_start_dma(a, is_16, sign, stereo, auto_i, len);
+            }
+            return;
+        }
+
+        // Pause / continue DMA
+        if (cmd == 0xD0 || cmd == 0xD5)
+        {
+            a->sb_paused = 1;
+            return;
+        }
+        if (cmd == 0xD4 || cmd == 0xD6)
+        {
+            a->sb_paused = 0;
+            return;
+        }
+
+        // Speaker on / off / status
+        if (cmd == 0xD1)
+        {
+            a->sb_speaker_on = 1;
+            return;
+        }
+        if (cmd == 0xD3)
+        {
+            a->sb_speaker_on = 0;
+            return;
+        }
+        if (cmd == 0xD8)
+        {
+            _sb_push_read(a, (a->sb_speaker_on != 0) ? 0xFF : 0x00);
+            return;
+        }
+
+        // Exit auto-init DMA after current block
+        if (cmd == 0xD9 || cmd == 0xDA)
+        {
+            a->sb_exit_auto = 1;
+            a->sb_auto_init = 0;
+            return;
+        }
+
+        // DSP Identification (returns bitwise NOT of argument)
+        if (cmd == 0xE0)
+        {
+            _sb_push_read(a, (u8)((~a->sb_cmd_args[0]) & 0xFF));
+            return;
+        }
+
+        // Get DSP Version (Sound Blaster 16 v4.05)
+        if (cmd == 0xE1)
+        {
+            _sb_push_read(a, 0x04);
+            _sb_push_read(a, 0x05);
+            return;
+        }
+
+        // Write / Read DSP Test Register
+        if (cmd == 0xE4)
+        {
+            a->sb_test_reg = a->sb_cmd_args[0];
+            return;
+        }
+        if (cmd == 0xE8)
+        {
+            _sb_push_read(a, a->sb_test_reg);
+            return;
+        }
+
+        // Force 8-bit IRQ (0xF2) / 16-bit IRQ (0xF3)
+        if (cmd == 0xF2)
+        {
+            a->sb_irq_pending8 = 1;
+            if (vm != nullptr && vm->pic_pit != nullptr)
+            {
+                pic_raise_irq((dos_pic_pit_t *)vm->pic_pit, 5);
+            }
+            return;
+        }
+        if (cmd == 0xF3)
+        {
+            a->sb_irq_pending16 = 1;
+            if (vm != nullptr && vm->pic_pit != nullptr)
+            {
+                pic_raise_irq((dos_pic_pit_t *)vm->pic_pit, 5);
+            }
+        }
+    }
+
+    u8 _sb_cmd_arg_count(u8 cmd)
+    {
+        if (cmd == 0x10 || cmd == 0x40 || cmd == 0xE0 || cmd == 0xE4)
+        {
+            return 1;
+        }
+        if (cmd == 0x14 || cmd == 0x41 || cmd == 0x42 || cmd == 0x48)
+        {
+            return 2;
+        }
+        if ((cmd >= 0xB0 && cmd <= 0xBF) || (cmd >= 0xC0 && cmd <= 0xCF))
+        {
+            return 3;
+        }
+        return 0;
+    }
+
+    void _sb_write_dsp(dos_vm_t *vm, dos_audio_t *a, u8 val)
+    {
+        if (a->sb_cmd_need > 0)
+        {
+            if (a->sb_cmd_got < 8)
+            {
+                a->sb_cmd_args[a->sb_cmd_got] = val;
+            }
+            a->sb_cmd_got = (u8)(a->sb_cmd_got + 1);
+            if (a->sb_cmd_got >= a->sb_cmd_need)
+            {
+                u8 cmd = a->sb_cmd;
+                a->sb_cmd_need = 0;
+                a->sb_cmd_got  = 0;
+                _sb_exec_cmd(vm, a, cmd);
+            }
+            return;
+        }
+
+        u8 need = _sb_cmd_arg_count(val);
+        a->sb_cmd      = val;
+        a->sb_cmd_need = need;
+        a->sb_cmd_got  = 0;
+
+        if (need == 0)
+        {
+            _sb_exec_cmd(vm, a, val);
+        }
+    }
+
+    // ---- OPL2 / OPL3 Register Decoding and FM Synthesis ----
+
+    // Map YM3812 operator offset (0x00..0x15) to channel (0..8) and slot (0=mod, 1=car)
+    bool _opl_decode_slot(u32 off, u32 *out_ch, u32 *out_slot)
+    {
+        if (off > 0x15)
+        {
+            return false;
+        }
+        u32 group = off >> 3;
+        u32 rem   = off & 7;
+        if (rem >= 6)
+        {
+            return false;
+        }
+        if (rem < 3)
+        {
+            *out_ch   = group * 3 + rem;
+            *out_slot = 0;
+        }
+        else
+        {
+            *out_ch   = group * 3 + (rem - 3);
+            *out_slot = 1;
+        }
+        return true;
+    }
+
+    void _opl_write_reg(dos_audio_t *a, u32 bank, u8 reg, u8 val)
+    {
+        u32 full_idx = (bank * 256) + (u32)reg;
+        if (full_idx < 512)
+        {
+            a->opl_regs[full_idx] = val;
+        }
+
+        if (bank != 0)
+        {
+            return;
+        }
+
+        // Reg 0x04: Timer control and IRQ reset (used by AdLib/OPL2 detection)
+        if (reg == 0x04)
+        {
+            if ((val & 0x80) != 0)
+            {
+                a->opl_status = 0x00;
+                return;
+            }
+            u8 t1_mask = (u8)((val >> 6) & 0x01);
+            u8 t2_mask = (u8)((val >> 5) & 0x01);
+            u8 t1_on   = (u8)(val & 0x01);
+            u8 t2_on   = (u8)((val >> 1) & 0x01);
+            if (t1_on != 0 && t1_mask == 0)
+            {
+                a->opl_status = (u8)(a->opl_status | 0xC0);
+            }
+            if (t2_on != 0 && t2_mask == 0)
+            {
+                a->opl_status = (u8)(a->opl_status | 0xA0);
+            }
+            return;
+        }
+
+        // Operator registers: 0x20-0x35, 0x40-0x55, 0x60-0x75, 0x80-0x95, 0xE0-0xF5
+        u32 ch_idx   = 0;
+        u32 slot_idx = 0;
+
+        if (reg >= 0x20 && reg <= 0x35)
+        {
+            if (_opl_decode_slot((u32)(reg - 0x20), &ch_idx, &slot_idx))
+            {
+                dos_opl_ch_t *ch = &a->opl_ch[ch_idx];
+                dos_opl_op_t *op = &ch->op[slot_idx];
+                op->am     = (u8)((val >> 7) & 0x01);
+                op->vib    = (u8)((val >> 6) & 0x01);
+                op->eg_typ = (u8)((val >> 5) & 0x01);
+                op->mult   = (u8)(val & 0x0F);
+            }
+            return;
+        }
+
+        if (reg >= 0x40 && reg <= 0x55)
+        {
+            if (_opl_decode_slot((u32)(reg - 0x40), &ch_idx, &slot_idx))
+            {
+                dos_opl_ch_t *ch = &a->opl_ch[ch_idx];
+                dos_opl_op_t *op = &ch->op[slot_idx];
+                op->ksl = (u8)((val >> 6) & 0x03);
+                op->tl  = (u8)(val & 0x3F);
+            }
+            return;
+        }
+
+        if (reg >= 0x60 && reg <= 0x75)
+        {
+            if (_opl_decode_slot((u32)(reg - 0x60), &ch_idx, &slot_idx))
+            {
+                dos_opl_ch_t *ch = &a->opl_ch[ch_idx];
+                dos_opl_op_t *op = &ch->op[slot_idx];
+                op->ar = (u8)((val >> 4) & 0x0F);
+                op->dr = (u8)(val & 0x0F);
+            }
+            return;
+        }
+
+        if (reg >= 0x80 && reg <= 0x95)
+        {
+            if (_opl_decode_slot((u32)(reg - 0x80), &ch_idx, &slot_idx))
+            {
+                dos_opl_ch_t *ch = &a->opl_ch[ch_idx];
+                dos_opl_op_t *op = &ch->op[slot_idx];
+                op->sl = (u8)((val >> 4) & 0x0F);
+                op->rr = (u8)(val & 0x0F);
+            }
+            return;
+        }
+
+        if (reg >= 0xE0 && reg <= 0xF5)
+        {
+            if (_opl_decode_slot((u32)(reg - 0xE0), &ch_idx, &slot_idx))
+            {
+                dos_opl_ch_t *ch = &a->opl_ch[ch_idx];
+                dos_opl_op_t *op = &ch->op[slot_idx];
+                op->ws = (u8)(val & 0x07);
+            }
+            return;
+        }
+
+        // Channel F-Num low byte (0xA0..0xA8)
+        if (reg >= 0xA0 && reg <= 0xA8)
+        {
+            u32 ch_i = (u32)(reg - 0xA0);
+            dos_opl_ch_t *ch = &a->opl_ch[ch_i];
+            ch->fnum = (u16)((ch->fnum & 0x0300) | (u16)val);
+            return;
+        }
+
+        // Channel Key-On / Block / F-Num high 2 bits (0xB0..0xB8)
+        if (reg >= 0xB0 && reg <= 0xB8)
+        {
+            u32 ch_i = (u32)(reg - 0xB0);
+            dos_opl_ch_t *ch = &a->opl_ch[ch_i];
+            ch->fnum  = (u16)((ch->fnum & 0x00FF) | (((u16)(val & 0x03)) << 8));
+            ch->block = (u8)((val >> 2) & 0x07);
+
+            u8 new_kon = (u8)((val >> 5) & 0x01);
+            if (new_kon != 0 && ch->key_on == 0)
+            {
+                for (u32 s = 0; s < 2; s++)
+                {
+                    dos_opl_op_t *op = &ch->op[s];
+                    op->phase     = 0;
+                    op->prev_out  = 0;
+                    op->prev_out2 = 0;
+                    if (op->ar >= 15)
+                    {
+                        op->eg_level = 65535;
+                        op->eg_state = DOS_OPL_EG_DECAY;
+                    }
+                    else
+                    {
+                        op->eg_state = DOS_OPL_EG_ATTACK;
+                    }
+                }
+            }
+            else if (new_kon == 0 && ch->key_on != 0)
+            {
+                for (u32 s = 0; s < 2; s++)
+                {
+                    dos_opl_op_t *op = &ch->op[s];
+                    if (op->eg_state != DOS_OPL_EG_OFF)
+                    {
+                        op->eg_state = DOS_OPL_EG_RELEASE;
+                    }
+                }
+            }
+            ch->key_on = new_kon;
+            return;
+        }
+
+        // Channel Feedback / Algorithm (0xC0..0xC8)
+        if (reg >= 0xC0 && reg <= 0xC8)
+        {
+            u32 ch_i = (u32)(reg - 0xC0);
+            dos_opl_ch_t *ch = &a->opl_ch[ch_i];
+            ch->fb  = (u8)((val >> 1) & 0x07);
+            ch->alg = (u8)(val & 0x01);
+        }
+    }
+
+    void _opl_step_env_n(dos_opl_op_t *op, u32 mult)
+    {
+        if (op->eg_state == DOS_OPL_EG_OFF)
+        {
+            op->eg_level = 0;
+            return;
+        }
+
+        if (op->eg_state == DOS_OPL_EG_ATTACK)
+        {
+            u32 step = _opl_attack_step[op->ar & 15] * mult;
+            if (step == 0) { return; }
+            u32 next = op->eg_level + step;
+            if (next >= 65535)
+            {
+                op->eg_level = 65535;
+                op->eg_state = DOS_OPL_EG_DECAY;
+            }
+            else
+            {
+                op->eg_level = next;
+            }
+            return;
+        }
+
+        if (op->eg_state == DOS_OPL_EG_DECAY)
+        {
+            u32 target = _opl_sustain_lvl[op->sl & 15];
+            u32 step   = _opl_decay_step[op->dr & 15] * mult;
+            if (op->eg_level <= target)
+            {
+                op->eg_level = target;
+                op->eg_state = DOS_OPL_EG_SUSTAIN;
+                return;
+            }
+            if (step > 0)
+            {
+                if (op->eg_level > target + step)
+                {
+                    op->eg_level = op->eg_level - step;
+                }
+                else
+                {
+                    op->eg_level = target;
+                    op->eg_state = DOS_OPL_EG_SUSTAIN;
+                }
+            }
+            return;
+        }
+
+        if (op->eg_state == DOS_OPL_EG_SUSTAIN)
+        {
+            if (op->eg_typ != 0) { return; }
+            u32 step = _opl_decay_step[op->rr & 15] * mult;
+            if (step == 0) { return; }
+            if (op->eg_level > step)
+            {
+                op->eg_level = op->eg_level - step;
+            }
+            else
+            {
+                op->eg_level = 0;
+                op->eg_state = DOS_OPL_EG_OFF;
+            }
+            return;
+        }
+
+        u32 rstep = _opl_decay_step[op->rr & 15];
+        if (rstep == 0) { rstep = 1; }
+        rstep = rstep * mult;
+        if (op->eg_level > rstep)
+        {
+            op->eg_level = op->eg_level - rstep;
+        }
+        else
+        {
+            op->eg_level = 0;
+            op->eg_state = DOS_OPL_EG_OFF;
+        }
+    }
+
+    i32 _opl_eval_wave(i16 *sine_lut, u32 idx, u8 ws)
+    {
+        u32 p = idx & 0xFF;
+        if (ws == 0) { return (i32)sine_lut[p]; }
+        if (ws == 1) { return (p < 128) ? (i32)sine_lut[p] : 0; }
+        if (ws == 2) { return (i32)sine_lut[p & 127]; }
+        if (ws == 3) { return ((p & 64) == 0) ? (i32)sine_lut[p & 63] : 0; }
+        if (ws == 4) { return (p < 128) ? (i32)sine_lut[(p << 1) & 0xFF] : 0; }
+        if (ws == 5) { return (p < 128) ? (i32)sine_lut[(p << 1) & 127] : 0; }
+        if (ws == 6) { return (p < 128) ? 32767 : -32767; }
+        if (p < 128) { return (i32)sine_lut[p >> 1]; }
+        return 0 - (i32)sine_lut[(p - 128) >> 1];
+    }
+
+    // ---- SB16 Sample Consumption + Terminal-Count IRQ 5 ----
+
+    void _sb_consume_sample(dos_audio_t *a, dos_pic_pit_t *pp)
+    {
+        // Hold terminal count while previous IRQ 5 is unacknowledged by guest
+        if ((a->sb_is_16bit != 0 && a->sb_irq_pending16 != 0) ||
+            (a->sb_is_16bit == 0 && a->sb_irq_pending8 != 0))
+        {
+            return;
+        }
+        if (a->sb_block_rem > 0)
+        {
+            a->sb_block_rem = a->sb_block_rem - 1;
+        }
+        if (a->sb_block_rem == 0)
+        {
+            if (a->sb_is_16bit != 0)
+            {
+                a->sb_irq_pending16 = 1;
+            }
+            else
+            {
+                a->sb_irq_pending8 = 1;
+            }
+            if (pp != nullptr)
+            {
+                pic_raise_irq(pp, 5);
+            }
+            if (a->sb_auto_init != 0 && a->sb_exit_auto == 0)
+            {
+                a->sb_block_rem = a->sb_block_len;
+            }
+            else
+            {
+                a->sb_dma_active = 0;
+            }
+        }
+    }
+
+    i16 _sb_decode_8bit(u8 b, u8 is_signed)
+    {
+        if (is_signed != 0)
+        {
+            i32 sb = (i32)b;
+            if (sb >= 128)
+            {
+                sb = sb - 256;
+            }
+            return (i16)(sb << 8);
+        }
+        return (i16)(((i32)b - 128) << 8);
+    }
+
+    i16 _sb_decode_16bit(u16 w, u8 is_signed)
+    {
+        if (is_signed != 0)
+        {
+            i32 sw = (i32)w;
+            if (sw >= 32768)
+            {
+                sw = sw - 65536;
+            }
+            return (i16)sw;
+        }
+        return (i16)((i32)w - 32768);
+    }
+
+    void _sb_step_dma_frame(dos_vm_t *vm, dos_audio_t *a, dos_pic_pit_t *pp)
+    {
+        if (a->sb_is_16bit == 0)
+        {
+            u8  b0 = _dma_fetch8(vm, &a->dma[1]);
+            i16 s0 = _sb_decode_8bit(b0, a->sb_is_signed);
+            _sb_consume_sample(a, pp);
+            if (a->sb_is_stereo != 0)
+            {
+                u8  b1 = _dma_fetch8(vm, &a->dma[1]);
+                i16 s1 = _sb_decode_8bit(b1, a->sb_is_signed);
+                _sb_consume_sample(a, pp);
+                a->sb_cur_l = s0;
+                a->sb_cur_r = s1;
+            }
+            else
+            {
+                a->sb_cur_l = s0;
+                a->sb_cur_r = s0;
+            }
+        }
+        else
+        {
+            u16 w0 = _dma_fetch16(vm, &a->dma[5]);
+            i16 s0 = _sb_decode_16bit(w0, a->sb_is_signed);
+            _sb_consume_sample(a, pp);
+            if (a->sb_is_stereo != 0)
+            {
+                u16 w1 = _dma_fetch16(vm, &a->dma[5]);
+                i16 s1 = _sb_decode_16bit(w1, a->sb_is_signed);
+                _sb_consume_sample(a, pp);
+                a->sb_cur_l = s0;
+                a->sb_cur_r = s1;
+            }
+            else
+            {
+                a->sb_cur_l = s0;
+                a->sb_cur_r = s0;
+            }
+        }
+    }
+
+    // ---- Public Audio Lifecycle ----
+
+    dos_audio_t *audio_create(u32 enable_hda)
+    {
+        dos_audio_t *a = (dos_audio_t *)c::malloc(sizeof(dos_audio_t));
+        if (a == nullptr)
+        {
+            return nullptr;
+        }
+
+        c::memset((u8 *)a, 0, sizeof(dos_audio_t));
+
+        a->mix_buf = (i16 *)c::malloc(DOS_AUDIO_MIX_BYTES);
+        if (a->mix_buf == nullptr)
+        {
+            c::free((u8 *)a);
+            return nullptr;
+        }
+        c::memset((u8 *)a->mix_buf, 0, DOS_AUDIO_MIX_BYTES);
+
+        _aud_build_sine_lut(&a->sine_lut[0]);
+
+        for (u32 ch_i = 4; ch_i < 8; ch_i++)
+        {
+            a->dma[ch_i].is_16bit = 1;
+        }
+
+        a->sb_sample_rate = 22050;
+        a->sb_direct_dac  = 0x80;
+        a->sb_phase_acc   = DOS_AUDIO_RATE;
+        _sb_mixer_reset(a);
+
+        if (enable_hda != 0)
+        {
+            i32 hrc = c::hda_stream_open(DOS_AUDIO_RATE, 16, 2, 2048);
+            if (hrc >= 0)
+            {
+                a->hda_open = 1;
+                c::dbg_log("DOS:AUDIO:HDA_OPEN\r\n");
+            }
+            else
+            {
+                a->hda_open = 0;
+                c::dbg_log("DOS:AUDIO:DISABLED\r\n");
+            }
+        }
+        else
+        {
+            a->hda_open = 0;
+            c::dbg_log("DOS:AUDIO:DISABLED\r\n");
+        }
+
+        return a;
+    }
+
+    void audio_destroy(dos_audio_t *a)
+    {
+        if (a == nullptr)
+        {
+            return;
+        }
+
+        if (a->hda_open != 0)
+        {
+            c::hda_stream_stop();
+            a->hda_open = 0;
+        }
+
+        if (a->mix_buf != nullptr)
+        {
+            c::free((u8 *)a->mix_buf);
+            a->mix_buf = nullptr;
+        }
+
+        c::free((u8 *)a);
+    }
+
+    // ---- Public I/O Port Handlers (DMA, SB16, OPL2/OPL3) ----
+
+    u8 audio_port_in(dos_vm_t *vm, dos_audio_t *a, u16 port)
+    {
+        if (a == nullptr)
+        {
+            return 0xFF;
+        }
+
+        // Virtual 8237A ISA DMA ports
+        if (port <= 0x0F || (port >= 0x81 && port <= 0x8F) || (port >= 0xC0 && port <= 0xDF))
+        {
+            return _dma_read_port(a, port);
+        }
+
+        // OPL2 / OPL3 status ports (0x388, 0x38A, 0x220, 0x222, 0x228)
+        if (port == 0x388 || port == 0x220 || port == 0x228)
+        {
+            return a->opl_status;
+        }
+        if (port == 0x38A || port == 0x222)
+        {
+            return 0x00;
+        }
+        if (port == 0x389 || port == 0x38B || port == 0x221 || port == 0x223 || port == 0x229)
+        {
+            return 0x00;
+        }
+
+        // SB16 Mixer ports (0x224 / 0x225)
+        if (port == 0x224)
+        {
+            return a->sb_mixer_idx;
+        }
+        if (port == 0x225)
+        {
+            if (a->sb_mixer_idx == 0x82)
+            {
+                u8 st = 0;
+                if (a->sb_irq_pending8 != 0)
+                {
+                    st = (u8)(st | 0x01);
+                }
+                if (a->sb_irq_pending16 != 0)
+                {
+                    st = (u8)(st | 0x02);
+                }
+                return st;
+            }
+            return a->sb_mixer[a->sb_mixer_idx];
+        }
+
+        // SB16 DSP Read Data (0x22A)
+        if (port == 0x22A)
+        {
+            return _sb_pop_read(a);
+        }
+
+        // SB16 DSP Write-Buffer Status (0x22C): bit 7 == 0 means ready
+        if (port == 0x22C)
+        {
+            return 0x00;
+        }
+
+        // SB16 DSP Read-Buffer Status + 8-bit IRQ Acknowledge (0x22E)
+        if (port == 0x22E)
+        {
+            if (a->sb_irq_pending8 != 0)
+            {
+                a->sb_irq_pending8 = 0;
+                if (a->sb_dma_active != 0 && a->sb_auto_init != 0 && a->sb_block_len > 0)
+                {
+                    a->sb_block_rem = a->sb_block_len;
+                }
+            }
+            if (a->sb_read_head != a->sb_read_tail)
+            {
+                return 0x80;
+            }
+            return 0x00;
+        }
+
+        // SB16 16-bit IRQ Acknowledge (0x22F)
+        if (port == 0x22F)
+        {
+            if (a->sb_irq_pending16 != 0)
+            {
+                a->sb_irq_pending16 = 0;
+                if (a->sb_dma_active != 0 && a->sb_auto_init != 0 && a->sb_block_len > 0)
+                {
+                    a->sb_block_rem = a->sb_block_len;
+                }
+            }
+            return 0xFF;
+        }
+
+        return 0xFF;
+    }
+
+    void audio_port_out(dos_vm_t *vm, dos_audio_t *a, u16 port, u8 val)
+    {
+        if (a == nullptr)
+        {
+            return;
+        }
+
+        // Virtual 8237A ISA DMA ports
+        if (port <= 0x0F || (port >= 0x81 && port <= 0x8F) || (port >= 0xC0 && port <= 0xDF))
+        {
+            _dma_write_port(a, port, val);
+            return;
+        }
+
+        // OPL2 / OPL3 Bank 0 Address / Data (0x388/389, 0x220/221, 0x228/229)
+        if (port == 0x388 || port == 0x220 || port == 0x228)
+        {
+            a->opl_idx_lo = val;
+            return;
+        }
+        if (port == 0x389 || port == 0x221 || port == 0x229)
+        {
+            _opl_write_reg(a, 0, a->opl_idx_lo, val);
+            return;
+        }
+
+        // OPL3 Bank 1 Address / Data (0x38A/38B, 0x222/223)
+        if (port == 0x38A || port == 0x222)
+        {
+            a->opl_idx_hi = val;
+            return;
+        }
+        if (port == 0x38B || port == 0x223)
+        {
+            _opl_write_reg(a, 1, a->opl_idx_hi, val);
+            return;
+        }
+
+        // SB16 Mixer Address / Data (0x224 / 0x225)
+        if (port == 0x224)
+        {
+            a->sb_mixer_idx = val;
+            return;
+        }
+        if (port == 0x225)
+        {
+            if (a->sb_mixer_idx == 0x00)
+            {
+                _sb_mixer_reset(a);
+                return;
+            }
+            a->sb_mixer[a->sb_mixer_idx] = val;
+
+            // Mirror legacy SB Pro mixer nibbles into SB16 5-bit volume registers
+            if (a->sb_mixer_idx == 0x22)
+            {
+                u8 l4 = (u8)(val & 0xF0);
+                u8 r4 = (u8)((val & 0x0F) << 4);
+                a->sb_mixer[0x30] = (l4 != 0) ? (u8)(l4 | 0x08) : 0x00;
+                a->sb_mixer[0x31] = (r4 != 0) ? (u8)(r4 | 0x08) : 0x00;
+            }
+            else if (a->sb_mixer_idx == 0x04)
+            {
+                u8 l4 = (u8)(val & 0xF0);
+                u8 r4 = (u8)((val & 0x0F) << 4);
+                a->sb_mixer[0x32] = (l4 != 0) ? (u8)(l4 | 0x08) : 0x00;
+                a->sb_mixer[0x33] = (r4 != 0) ? (u8)(r4 | 0x08) : 0x00;
+            }
+            else if (a->sb_mixer_idx == 0x26)
+            {
+                u8 l4 = (u8)(val & 0xF0);
+                u8 r4 = (u8)((val & 0x0F) << 4);
+                a->sb_mixer[0x34] = (l4 != 0) ? (u8)(l4 | 0x08) : 0x00;
+                a->sb_mixer[0x35] = (r4 != 0) ? (u8)(r4 | 0x08) : 0x00;
+            }
+            return;
+        }
+
+        // SB16 DSP Reset (0x226): 1 -> 0 resets DSP and pushes 0xAA
+        if (port == 0x226)
+        {
+            if ((val & 0x01) != 0)
+            {
+                a->sb_reset_state   = 1;
+                a->sb_read_head     = 0;
+                a->sb_read_tail     = 0;
+                a->sb_cmd           = 0;
+                a->sb_cmd_need      = 0;
+                a->sb_cmd_got       = 0;
+                a->sb_speaker_on    = 0;
+                a->sb_irq_pending8  = 0;
+                a->sb_irq_pending16 = 0;
+                a->sb_dma_active    = 0;
+                a->sb_auto_init     = 0;
+                a->sb_paused        = 0;
+                a->sb_exit_auto     = 0;
+                a->sb_direct_dac    = 0x80;
+                a->sb_sample_rate   = 22050;
+                a->sb_block_len     = 0;
+                a->sb_block_rem     = 0;
+                a->sb_cur_l         = 0;
+                a->sb_cur_r         = 0;
+            }
+            else if (a->sb_reset_state != 0)
+            {
+                a->sb_reset_state = 0;
+                _sb_push_read(a, 0xAA);
+            }
+            return;
+        }
+
+        // SB16 DSP Write Command / Data (0x22C)
+        if (port == 0x22C)
+        {
+            _sb_write_dsp(vm, a, val);
+        }
+    }
+
+    // ---- Public 44100 Hz Stereo PCM Renderer & HDA Pump ----
+
+    u32 audio_render_samples(dos_vm_t *vm, dos_audio_t *a, dos_pic_pit_t *pp, i16 *out_stereo, u32 frames)
+    {
+        if (a == nullptr || out_stereo == nullptr || frames == 0)
+        {
+            return 0;
+        }
+
+        // PC speaker active when port 0x61 bit 0 (gate) and bit 1 (data) are both 1
+        bool spk_on = false;
+        if (pp != nullptr && (pp->port61_val & 0x03) == 0x03)
+        {
+            u32 rel = pp->pit[2].reload;
+            if (rel == 0)
+            {
+                rel = 65536;
+            }
+            // (1193182 * 2^32) / 44100 = 116207808764
+            a->spk_step = (u32)(116207808764 / (u64)rel);
+            spk_on = true;
+        }
+
+        i64 vol_vl = (i64)((a->sb_mixer[0x32] >> 3) & 0x1F);
+        i64 vol_vr = (i64)((a->sb_mixer[0x33] >> 3) & 0x1F);
+        i64 vol_fl = (i64)((a->sb_mixer[0x34] >> 3) & 0x1F);
+        i64 vol_fr = (i64)((a->sb_mixer[0x35] >> 3) & 0x1F);
+        i64 vol_ml = (i64)((a->sb_mixer[0x30] >> 3) & 0x1F);
+        i64 vol_mr = (i64)((a->sb_mixer[0x31] >> 3) & 0x1F);
+        if (vol_vl > 0)
+        {
+            vol_vl = vol_vl + 1;
+        }
+        if (vol_vr > 0)
+        {
+            vol_vr = vol_vr + 1;
+        }
+        if (vol_fl > 0)
+        {
+            vol_fl = vol_fl + 1;
+        }
+        if (vol_fr > 0)
+        {
+            vol_fr = vol_fr + 1;
+        }
+        if (vol_ml > 0)
+        {
+            vol_ml = vol_ml + 1;
+        }
+        if (vol_mr > 0)
+        {
+            vol_mr = vol_mr + 1;
+        }
+
+        // Precompute per-channel OPL2 phase increments and TL gains once per chunk
+        // (eliminates ~1.4M non-inlined MOSL helper calls/sec inside the sample loop!)
+        u32 active_ch[9];
+        u32 ch_inc0[9];
+        u32 ch_inc1[9];
+        i64 ch_tl0[9];
+        i64 ch_tl1[9];
+        u32 active_cnt = 0;
+        for (u32 ch_i = 0; ch_i < 9; ch_i++)
+        {
+            dos_opl_ch_t *ch = &a->opl_ch[ch_i];
+            if (ch->op[0].eg_state != DOS_OPL_EG_OFF ||
+                ch->op[1].eg_state != DOS_OPL_EG_OFF)
+            {
+                active_ch[active_cnt] = ch_i;
+                u64 base_f = ((u64)ch->fnum << (u64)ch->block) * 9235;
+                ch_inc0[active_cnt] = (u32)((base_f * (u64)_opl_mult2[ch->op[0].mult & 15]) >> 10);
+                ch_inc1[active_cnt] = (u32)((base_f * (u64)_opl_mult2[ch->op[1].mult & 15]) >> 10);
+                ch_tl0[active_cnt]  = (ch->op[0].tl < 63) ? ((i64)_opl_atten_frac[ch->op[0].tl & 7] >> (i64)(ch->op[0].tl >> 3)) : 0;
+                ch_tl1[active_cnt]  = (ch->op[1].tl < 63) ? ((i64)_opl_atten_frac[ch->op[1].tl & 7] >> (i64)(ch->op[1].tl >> 3)) : 0;
+                active_cnt++;
+            }
+        }
+
+        i16 *sine = &a->sine_lut[0];
+        i64 last_opl_s = 0;
+        for (u32 f = 0; f < frames; f++)
+        {
+            // 1. PC Speaker square wave
+            i64 spk_s = 0;
+            if (spk_on)
+            {
+                a->spk_phase = a->spk_phase + a->spk_step;
+                spk_s = ((a->spk_phase & 0x80000000) != 0) ? 4096 : -4096;
+            }
+
+            // 2. Sound Blaster 16 DMA or Direct DAC
+            i64 sb_l = 0;
+            i64 sb_r = 0;
+            if (a->sb_dma_active != 0 && a->sb_paused == 0)
+            {
+                u32 rate = a->sb_sample_rate;
+                if (rate == 0) { rate = 22050; }
+                a->sb_phase_acc = a->sb_phase_acc + rate;
+                while (a->sb_phase_acc >= DOS_AUDIO_RATE && a->sb_dma_active != 0)
+                {
+                    a->sb_phase_acc = a->sb_phase_acc - DOS_AUDIO_RATE;
+                    _sb_step_dma_frame(vm, a, pp);
+                }
+                sb_l = (i64)a->sb_cur_l;
+                sb_r = (i64)a->sb_cur_r;
+            }
+            else if (a->sb_speaker_on != 0 && a->sb_direct_dac != 0x80)
+            {
+                i64 dac = ((i64)a->sb_direct_dac - 128) << 8;
+                sb_l = dac;
+                sb_r = dac;
+            }
+
+            // 3. Inlined 9-channel OPL2 FM synthesis (updated at 22.05 kHz, envelopes at 5.5 kHz)
+            i64 opl_s = 0;
+            if (active_cnt != 0)
+            {
+                if ((f & 1) == 0)
+                {
+                    bool step_eg = ((f & 7) == 0);
+                    i64 opl_sum = 0;
+                    for (u32 k = 0; k < active_cnt; k++)
+                    {
+                        dos_opl_ch_t *ch  = &a->opl_ch[active_ch[k]];
+                        dos_opl_op_t *op0 = &ch->op[0];
+                        dos_opl_op_t *op1 = &ch->op[1];
+
+                        if (step_eg)
+                        {
+                            _opl_step_env_n(op0, 4);
+                            _opl_step_env_n(op1, 4);
+                        }
+
+                        op0->phase = (op0->phase + ch_inc0[k]) & 0x00FFFFFF;
+                        op1->phase = (op1->phase + ch_inc1[k]) & 0x00FFFFFF;
+
+                        i32 out0 = 0;
+                        if (op0->eg_level != 0 && ch_tl0[k] != 0)
+                        {
+                            i32 fb_mod = 0;
+                            if (ch->fb != 0)
+                            {
+                                fb_mod = (i32)(((i64)op0->prev_out + (i64)op0->prev_out2) >> (11 - (i64)ch->fb));
+                            }
+                            u32 idx0 = (u32)(((i64)(op0->phase >> 16) + (i64)fb_mod) & 0xFF);
+                            i64 w0   = (op0->ws == 0) ? (i64)sine[idx0] : (i64)_opl_eval_wave(sine, idx0, op0->ws);
+                            i64 env0 = ((i64)op0->eg_level * ch_tl0[k]) >> 12;
+                            out0 = (i32)((w0 * env0) >> 15);
+                        }
+                        op0->prev_out2 = op0->prev_out;
+                        op0->prev_out  = out0;
+
+                        i32 out1 = 0;
+                        if (op1->eg_level != 0 && ch_tl1[k] != 0)
+                        {
+                            i32 c_mod = (ch->alg == 0) ? (i32)((i64)out0 >> 3) : 0;
+                            u32 idx1  = (u32)(((i64)(op1->phase >> 16) + (i64)c_mod) & 0xFF);
+                            i64 w1    = (op1->ws == 0) ? (i64)sine[idx1] : (i64)_opl_eval_wave(sine, idx1, op1->ws);
+                            i64 env1  = ((i64)op1->eg_level * ch_tl1[k]) >> 12;
+                            out1 = (i32)((w1 * env1) >> 15);
+                        }
+
+                        if (ch->alg == 0)
+                        {
+                            opl_sum = opl_sum + (i64)out1;
+                        }
+                        else
+                        {
+                            opl_sum = opl_sum + (((i64)out0 + (i64)out1) >> 1);
+                        }
+                    }
+                    last_opl_s = opl_sum + (opl_sum >> 1);
+                }
+                opl_s = last_opl_s;
+            }
+
+            // 4. Mix and apply SB16 channel/master volumes with saturation
+            i64 mix_l = spk_s + ((sb_l * vol_vl) >> 5) + ((opl_s * vol_fl) >> 5);
+            i64 mix_r = spk_s + ((sb_r * vol_vr) >> 5) + ((opl_s * vol_fr) >> 5);
+
+            mix_l = (mix_l * vol_ml) >> 5;
+            mix_r = (mix_r * vol_mr) >> 5;
+
+            if (mix_l > 32767)       { mix_l = 32767; }
+            else if (mix_l < -32768) { mix_l = -32768; }
+            if (mix_r > 32767)       { mix_r = 32767; }
+            else if (mix_r < -32768) { mix_r = -32768; }
+
+            out_stereo[f * 2]     = (i16)mix_l;
+            out_stereo[f * 2 + 1] = (i16)mix_r;
+        }
+
+        return frames;
+    }
+
+    bool audio_step_and_pump(dos_vm_t *vm, dos_audio_t *a, dos_pic_pit_t *pp, u64 now_us)
+    {
+        if (a == nullptr || a->mix_buf == nullptr)
+        {
+            return false;
+        }
+
+        if (now_us < a->last_pump_us)
+        {
+            a->last_pump_us = now_us;
+            return false;
+        }
+
+        u64 dt_us = now_us - a->last_pump_us;
+        // Batch audio synthesis in >= 5 ms chunks (~220 frames) to keep HDA cushion steady
+        if (dt_us < 5000)
+        {
+            return false;
+        }
+
+        if (dt_us > DOS_AUDIO_MAX_STEP_US)
+        {
+            dt_us = DOS_AUDIO_MAX_STEP_US;
+        }
+
+        u64 num          = dt_us * DOS_AUDIO_RATE + a->pump_frame_rem;
+        u32 total_frames = (u32)(num / 1000000);
+        a->pump_frame_rem = num % 1000000;
+
+        // Gentle PLL clock-drift regulation against the hardware HDA ring (target band 1536..2560 frames = 35..58 ms)
+        if (a->hda_open != 0)
+        {
+            i32 q_now = c::hda_stream_queued_frames();
+            if (q_now >= 0)
+            {
+                if (q_now < 512)
+                {
+                    u32 need = (u32)(DOS_AUDIO_HDA_LOW_WATER - q_now);
+                    if (need > 1024) { need = 1024; }
+                    if (total_frames < need) { total_frames = need; }
+                }
+                else if (q_now < DOS_AUDIO_HDA_LOW_WATER)
+                {
+                    total_frames = total_frames + 32;
+                }
+                else if (q_now > 2560 && total_frames > 48)
+                {
+                    total_frames = total_frames - 32;
+                }
+            }
+        }
+
+        if (total_frames == 0)
+        {
+            a->last_pump_us = now_us;
+            return false;
+        }
+
+        // Fast-path: check if all sound generators are idle so silence skips OPL2 FM loops
+        bool any_active = (a->sb_dma_active != 0 && a->sb_paused == 0) ||
+                          (a->sb_speaker_on != 0 && a->sb_direct_dac != 0x80) ||
+                          (pp != nullptr && (pp->port61_val & 0x03) == 0x03);
+        if (!any_active)
+        {
+            for (u32 ci = 0; ci < 9; ci++)
+            {
+                if (a->opl_ch[ci].key_on != 0 ||
+                    a->opl_ch[ci].op[0].eg_state != DOS_OPL_EG_OFF ||
+                    a->opl_ch[ci].op[1].eg_state != DOS_OPL_EG_OFF)
+                {
+                    any_active = true;
+                    break;
+                }
+            }
+        }
+
+        u32 rem = total_frames;
+        while (rem > 0)
+        {
+            u32 chunk = (rem > DOS_AUDIO_MIX_FRAMES) ? DOS_AUDIO_MIX_FRAMES : rem;
+            if (any_active)
+            {
+                audio_render_samples(vm, a, pp, a->mix_buf, chunk);
+            }
+            else
+            {
+                c::memset((u8 *)a->mix_buf, 0, (u64)chunk * 4);
+            }
+
+            if (a->hda_open != 0)
+            {
+                i32 queued = c::hda_stream_queued_frames();
+                if (queued >= 0 && queued < DOS_AUDIO_HDA_TARGET)
+                {
+                    c::hda_stream_write((u8 *)a->mix_buf, chunk * 4);
+                }
+            }
+
+            rem = rem - chunk;
+        }
+
+        // Advance pump timestamp cleanly without an extra pit_timestamp_us() DIV call
+        a->last_pump_us = now_us;
+        return true;
+    }
+}
+
+#endif

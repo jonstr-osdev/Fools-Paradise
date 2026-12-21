@@ -16,11 +16,13 @@ typedef struct canvas canvas_t;     /* forward decl */
 
 window_t *win_current(void);
 window_t *win_create(uint16_t w, uint16_t h);
+window_t *win_open(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint16_t style);
 canvas_t *win_canvas(window_t *win);
 void      win_resize(window_t *win, uint16_t new_w, uint16_t new_h);
 void      win_move(window_t *win, uint16_t x, uint16_t y);
 void      win_focus(window_t *win);
 void      win_set_always_on_top(window_t *win, int enabled);
+void      win_set_border(window_t *win, int enabled);
 void      win_destroy(window_t *win);
 void      win_destroy_id(uint32_t win_id);
 void      win_set_title(window_t *win, const char *title);

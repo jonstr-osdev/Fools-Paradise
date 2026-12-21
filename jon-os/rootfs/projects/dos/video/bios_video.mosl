@@ -1,0 +1,877 @@
+// ================================================================
+// dos/video/bios_video.mosl -- BIOS INT 10h video services,
+// teletype output + scrolling, DAC/palette ops, and VBE 2.0
+// (AX=4F00h..4F07h) Linear Framebuffer support
+// ================================================================
+
+#ifndef MOSL_DOS_BIOS_VIDEO
+#define MOSL_DOS_BIOS_VIDEO
+
+#include "/projects/dos/types.mosl"
+#include "/projects/dos/hv/guest_mem.mosl"
+#include "/projects/dos/hv/hv.mosl"
+#include "/projects/dos/video/vga.mosl"
+
+#define DOS_VBE_OEM_STR_OFF       0x0100
+#define DOS_VBE_MODE_LIST_OFF     0x0140
+
+namespace dos
+{
+    u16 _bv_text_cols(dos_vm_t *vm)
+    {
+        u16 cols = gpa_read16(&vm->mem, 0x044A);
+        if (cols == 0)
+        {
+            return 80;
+        }
+        return cols;
+    }
+
+    u16 _bv_text_rows(dos_vm_t *vm)
+    {
+        u16 rows = (u16)gpa_read8(&vm->mem, 0x0484) + 1;
+        if (rows < 1)
+        {
+            return 25;
+        }
+        return rows;
+    }
+
+    u64 _bv_page_base(dos_vm_t *vm, u8 page)
+    {
+        u16 page_sz = gpa_read16(&vm->mem, 0x044C);
+        if (page_sz == 0)
+        {
+            page_sz = 4096;
+        }
+        return DOS_VGA_TEXT_BASE + (u64)(page & 7) * (u64)page_sz;
+    }
+
+    void bios_set_cursor_pos(dos_vm_t *vm, dos_vga_t *v, u8 page, u8 row, u8 col)
+    {
+        if (vm == nullptr)
+        {
+            return;
+        }
+
+        u8 p = page & 7;
+        gpa_write8(&vm->mem, 0x0450 + (u64)p * 2, col);
+        gpa_write8(&vm->mem, 0x0450 + (u64)p * 2 + 1, row);
+
+        if (v != nullptr && p == (gpa_read8(&vm->mem, 0x0462) & 7))
+        {
+            u16 cols = _bv_text_cols(vm);
+            u16 page_off = gpa_read16(&vm->mem, 0x044E);
+            u16 pos = (u16)((page_off >> 1) + (u32)row * (u32)cols + (u32)col);
+            v->crtc[0x0E] = (u8)((pos >> 8) & 0xFF);
+            v->crtc[0x0F] = (u8)(pos & 0xFF);
+        }
+    }
+
+    void bios_scroll_window(dos_vm_t *vm, u8 dir_down, u8 lines, u8 attr,
+                            u8 top, u8 left, u8 bot, u8 right)
+    {
+        if (vm == nullptr)
+        {
+            return;
+        }
+
+        u16 cols = _bv_text_cols(vm);
+        u16 rows = _bv_text_rows(vm);
+
+        if ((u16)top >= rows)
+        {
+            top = (u8)(rows - 1);
+        }
+        if ((u16)bot >= rows)
+        {
+            bot = (u8)(rows - 1);
+        }
+        if ((u16)left >= cols)
+        {
+            left = (u8)(cols - 1);
+        }
+        if ((u16)right >= cols)
+        {
+            right = (u8)(cols - 1);
+        }
+        if (top > bot || left > right)
+        {
+            return;
+        }
+
+        u8 page = gpa_read8(&vm->mem, 0x0462) & 7;
+        u64 base = _bv_page_base(vm, page);
+        u16 blank = (((u16)attr) << 8) | 0x20;
+        u32 height = (u32)(bot - top) + 1;
+
+        if (lines == 0 || (u32)lines >= height)
+        {
+            for (u32 r = (u32)top; r <= (u32)bot; r++)
+            {
+                for (u32 col_i = (u32)left; col_i <= (u32)right; col_i++)
+                {
+                    gpa_write16(&vm->mem, base + (r * (u32)cols + col_i) * 2, blank);
+                }
+            }
+            return;
+        }
+
+        if (dir_down == 0)
+        {
+            // Scroll UP
+            for (u32 r = (u32)top; r <= (u32)bot - (u32)lines; r++)
+            {
+                for (u32 col_i = (u32)left; col_i <= (u32)right; col_i++)
+                {
+                    u16 cell = gpa_read16(&vm->mem, base + ((r + (u32)lines) * (u32)cols + col_i) * 2);
+                    gpa_write16(&vm->mem, base + (r * (u32)cols + col_i) * 2, cell);
+                }
+            }
+            for (u32 r = (u32)bot - (u32)lines + 1; r <= (u32)bot; r++)
+            {
+                for (u32 col_i = (u32)left; col_i <= (u32)right; col_i++)
+                {
+                    gpa_write16(&vm->mem, base + (r * (u32)cols + col_i) * 2, blank);
+                }
+            }
+        }
+        else
+        {
+            // Scroll DOWN
+            for (i32 r = (i32)bot; r >= (i32)top + (i32)lines; r--)
+            {
+                for (u32 col_i = (u32)left; col_i <= (u32)right; col_i++)
+                {
+                    u16 cell = gpa_read16(&vm->mem, base + ((u64)(r - (i32)lines) * (u64)cols + col_i) * 2);
+                    gpa_write16(&vm->mem, base + ((u64)r * (u64)cols + col_i) * 2, cell);
+                }
+            }
+            for (u32 r = (u32)top; r < (u32)top + (u32)lines; r++)
+            {
+                for (u32 col_i = (u32)left; col_i <= (u32)right; col_i++)
+                {
+                    gpa_write16(&vm->mem, base + (r * (u32)cols + col_i) * 2, blank);
+                }
+            }
+        }
+    }
+
+    void bios_tty_putchar(dos_vm_t *vm, dos_vga_t *v, u8 ch)
+    {
+        if (vm == nullptr)
+        {
+            return;
+        }
+
+        u8 page = gpa_read8(&vm->mem, 0x0462) & 7;
+        u16 cols = _bv_text_cols(vm);
+        u16 rows = _bv_text_rows(vm);
+        u8 col = gpa_read8(&vm->mem, 0x0450 + (u64)page * 2);
+        u8 row = gpa_read8(&vm->mem, 0x0450 + (u64)page * 2 + 1);
+
+        if (ch == 0x07)
+        {
+            // BEL: no cursor movement
+            return;
+        }
+        else if (ch == 0x08)
+        {
+            // BS
+            if (col > 0)
+            {
+                col--;
+            }
+        }
+        else if (ch == 0x09)
+        {
+            // TAB to 8-column stop
+            u16 next_col = ((u16)col + 8) & 0xFFF8;
+            if (next_col >= cols)
+            {
+                col = 0;
+                row++;
+            }
+            else
+            {
+                col = (u8)next_col;
+            }
+        }
+        else if (ch == 0x0A)
+        {
+            // LF
+            row++;
+        }
+        else if (ch == 0x0D)
+        {
+            // CR
+            col = 0;
+        }
+        else
+        {
+            u64 base = _bv_page_base(vm, page);
+            u64 cell_gpa = base + ((u64)row * (u64)cols + (u64)col) * 2;
+            gpa_write8(&vm->mem, cell_gpa, ch);
+            u8 cur_attr = gpa_read8(&vm->mem, cell_gpa + 1);
+            if (cur_attr == 0)
+            {
+                gpa_write8(&vm->mem, cell_gpa + 1, 0x07);
+            }
+            col++;
+            if ((u16)col >= cols)
+            {
+                col = 0;
+                row++;
+            }
+        }
+
+        if ((u16)row >= rows)
+        {
+            bios_scroll_window(vm, 0, 1, 0x07, 0, 0, (u8)(rows - 1), (u8)(cols - 1));
+            row = (u8)(rows - 1);
+        }
+
+        bios_set_cursor_pos(vm, v, page, row, col);
+    }
+
+    // ---- VBE 2.0 (AX=4F00h..4F07h) helpers ----
+
+    void _bv_populate_vbe_rom(dos_vm_t *vm)
+    {
+        u64 oem_gpa = DOS_VBIOS_BASE + DOS_VBE_OEM_STR_OFF;
+        u8 oem[16] = { 'J', 'O', 'N', '-', 'O', 'S', ' ', 'V', 'B', 'E', ' ', '2', '.', '0', 0, 0 };
+        gpa_copy_in(&vm->mem, oem_gpa, &oem[0], 15);
+
+        u64 ml_gpa = DOS_VBIOS_BASE + DOS_VBE_MODE_LIST_OFF;
+        gpa_write16(&vm->mem, ml_gpa + 0, 0x0013);
+        gpa_write16(&vm->mem, ml_gpa + 2, 0x0100);
+        gpa_write16(&vm->mem, ml_gpa + 4, 0x0101);
+        gpa_write16(&vm->mem, ml_gpa + 6, 0xFFFF);
+    }
+
+    bool _bv_vbe_mode_dims(u16 mode, u16 *out_w, u16 *out_h, u8 *out_bpp)
+    {
+        u16 m = mode & 0x0FFF;
+        if (m == 0x0013)
+        {
+            *out_w = 320;
+            *out_h = 200;
+            *out_bpp = 8;
+            return true;
+        }
+        if (m == 0x0100)
+        {
+            *out_w = 640;
+            *out_h = 400;
+            *out_bpp = 8;
+            return true;
+        }
+        if (m == 0x0101)
+        {
+            *out_w = 640;
+            *out_h = 480;
+            *out_bpp = 8;
+            return true;
+        }
+        return false;
+    }
+
+    void _bv_handle_vbe(dos_vm_t *vm, dos_vga_t *v)
+    {
+        dos_regs_t *r = &vm->regs;
+        u8 sub = ((u8)(r->rax & 0xFF));
+
+        if (sub == 0x00)
+        {
+            // AX=4F00h: Return VBE Controller Information
+            _bv_populate_vbe_rom(vm);
+            u64 dst = dos_seg_off(r, &r->es, (u16)(r->rdi & 0xFFFF));
+            gpa_zero(&vm->mem, dst, 256);
+            gpa_write8(&vm->mem, dst + 0, 'V');
+            gpa_write8(&vm->mem, dst + 1, 'E');
+            gpa_write8(&vm->mem, dst + 2, 'S');
+            gpa_write8(&vm->mem, dst + 3, 'A');
+            gpa_write16(&vm->mem, dst + 4, 0x0200);
+            gpa_write16(&vm->mem, dst + 6, DOS_VBE_OEM_STR_OFF);
+            gpa_write16(&vm->mem, dst + 8, DOS_VGA_VBIOS_FONT_SEG);
+            gpa_write32(&vm->mem, dst + 10, 0x00000001);
+            gpa_write16(&vm->mem, dst + 14, DOS_VBE_MODE_LIST_OFF);
+            gpa_write16(&vm->mem, dst + 16, DOS_VGA_VBIOS_FONT_SEG);
+            // TotalMemory in 64KB blocks (2MB = 32 blocks)
+            gpa_write16(&vm->mem, dst + 18, (u16)(DOS_VBE_LFB_SIZE / 65536));
+            dos_set_r16(&r->rax, 0x004F);
+            return;
+        }
+
+        if (sub == 0x01)
+        {
+            // AX=4F01h: Return VBE Mode Information
+            u16 w = 0;
+            u16 h = 0;
+            u8 bpp = 0;
+            if (!_bv_vbe_mode_dims(((u16)(r->rcx & 0xFFFF)), &w, &h, &bpp))
+            {
+                dos_set_r16(&r->rax, 0x014F);
+                return;
+            }
+            u64 dst = dos_seg_off(r, &r->es, (u16)(r->rdi & 0xFFFF));
+            gpa_zero(&vm->mem, dst, 256);
+            // ModeAttributes: supported + color + graphics + LFB available (0x009B)
+            gpa_write16(&vm->mem, dst + 0x00, 0x009B);
+            gpa_write8(&vm->mem, dst + 0x02, 0x07);
+            gpa_write8(&vm->mem, dst + 0x03, 0x00);
+            gpa_write16(&vm->mem, dst + 0x04, 64);
+            gpa_write16(&vm->mem, dst + 0x06, 64);
+            gpa_write16(&vm->mem, dst + 0x08, 0xA000);
+            gpa_write16(&vm->mem, dst + 0x0A, 0x0000);
+            gpa_write32(&vm->mem, dst + 0x0C, 0x00000000);
+            gpa_write16(&vm->mem, dst + 0x10, w);
+            gpa_write16(&vm->mem, dst + 0x12, w);
+            gpa_write16(&vm->mem, dst + 0x14, h);
+            gpa_write8(&vm->mem, dst + 0x16, 8);
+            gpa_write8(&vm->mem, dst + 0x17, 16);
+            gpa_write8(&vm->mem, dst + 0x18, 1);
+            gpa_write8(&vm->mem, dst + 0x19, bpp);
+            gpa_write8(&vm->mem, dst + 0x1A, 1);
+            gpa_write8(&vm->mem, dst + 0x1B, 0x04);
+            gpa_write8(&vm->mem, dst + 0x1C, 0);
+            gpa_write8(&vm->mem, dst + 0x1D, 3);
+            gpa_write8(&vm->mem, dst + 0x1E, 1);
+            gpa_write32(&vm->mem, dst + 0x28, DOS_VBE_LFB_GPA);
+            dos_set_r16(&r->rax, 0x004F);
+            return;
+        }
+
+        if (sub == 0x02)
+        {
+            // AX=4F02h: Set VBE Mode
+            u16 bx = ((u16)(r->rbx & 0xFFFF));
+            u16 m = bx & 0x0FFF;
+            if (m == 0x0003)
+            {
+                u8 tmode = ((bx & 0x8000) != 0) ? 0x83 : 0x03;
+                vga_set_mode(vm, v, tmode);
+                dos_set_r16(&r->rax, 0x004F);
+                return;
+            }
+            u16 w = 0;
+            u16 h = 0;
+            u8 bpp = 0;
+            if (!_bv_vbe_mode_dims(bx, &w, &h, &bpp))
+            {
+                dos_set_r16(&r->rax, 0x014F);
+                return;
+            }
+            if (v != nullptr)
+            {
+                v->planar_mode = 0;
+                hv_set_vga_planar_trap(&vm->hv, &vm->mem, 0);
+                v->vbe_enabled = 1;
+                v->vbe_mode = bx;
+                v->vbe_w = w;
+                v->vbe_h = h;
+                v->vbe_bpp = bpp;
+                v->vbe_bank = 0;
+                v->vbe_scanline_len = w;
+                v->vbe_disp_x = 0;
+                v->vbe_disp_y = 0;
+                vga_init_default_palette(v);
+                hv_ensure_vbe_lfb(&vm->hv, &vm->mem);
+                if ((bx & 0x8000) == 0 && vm->mem.vbe_lfb_base != nullptr)
+                {
+                    c::memset(vm->mem.vbe_lfb_base, 0, DOS_VBE_LFB_SIZE);
+                }
+            }
+            dos_set_r16(&r->rax, 0x004F);
+            return;
+        }
+
+        if (sub == 0x03)
+        {
+            // AX=4F03h: Return Current VBE Mode
+            if (v != nullptr && v->vbe_enabled != 0)
+            {
+                dos_set_r16(&r->rbx, v->vbe_mode);
+            }
+            else if (v != nullptr)
+            {
+                dos_set_r16(&r->rbx, (u16)v->video_mode);
+            }
+            else
+            {
+                dos_set_r16(&r->rbx, 0x0003);
+            }
+            dos_set_r16(&r->rax, 0x004F);
+            return;
+        }
+
+        if (sub == 0x05)
+        {
+            // AX=4F05h: Display Window Control
+            u8 bh = ((u8)((r->rbx >> 8) & 0xFF));
+            if (bh == 0x00)
+            {
+                if (v != nullptr)
+                {
+                    v->vbe_bank = ((u16)(r->rdx & 0xFFFF));
+                }
+                dos_set_r16(&r->rax, 0x004F);
+                return;
+            }
+            if (bh == 0x01)
+            {
+                u16 bank = (v != nullptr) ? v->vbe_bank : 0;
+                dos_set_r16(&r->rdx, bank);
+                dos_set_r16(&r->rax, 0x004F);
+                return;
+            }
+            dos_set_r16(&r->rax, 0x014F);
+            return;
+        }
+
+        if (sub == 0x06)
+        {
+            // AX=4F06h: Set/Get Logical Scan Line Length
+            u8 bl = ((u8)(r->rbx & 0xFF));
+            u16 slen = (v != nullptr && v->vbe_scanline_len > 0) ? v->vbe_scanline_len : 640;
+            if ((bl == 0x00 || bl == 0x02) && ((u16)(r->rcx & 0xFFFF)) > 0)
+            {
+                slen = ((u16)(r->rcx & 0xFFFF));
+                if (v != nullptr)
+                {
+                    v->vbe_scanline_len = slen;
+                }
+            }
+            dos_set_r16(&r->rbx, slen);
+            dos_set_r16(&r->rcx, slen);
+            dos_set_r16(&r->rdx, (u16)(DOS_VBE_LFB_SIZE / (u32)slen));
+            dos_set_r16(&r->rax, 0x004F);
+            return;
+        }
+
+        if (sub == 0x07)
+        {
+            // AX=4F07h: Set/Get Display Start
+            u8 bl = ((u8)(r->rbx & 0xFF));
+            if (bl == 0x00 || bl == 0x80)
+            {
+                if (v != nullptr)
+                {
+                    v->vbe_disp_x = ((u16)(r->rcx & 0xFFFF));
+                    v->vbe_disp_y = ((u16)(r->rdx & 0xFFFF));
+                }
+                dos_set_r16(&r->rax, 0x004F);
+                return;
+            }
+            if (bl == 0x01)
+            {
+                dos_set_r8_hi(&r->rbx, 0x00);
+                dos_set_r16(&r->rcx, (v != nullptr) ? v->vbe_disp_x : 0);
+                dos_set_r16(&r->rdx, (v != nullptr) ? v->vbe_disp_y : 0);
+                dos_set_r16(&r->rax, 0x004F);
+                return;
+            }
+            dos_set_r16(&r->rax, 0x014F);
+            return;
+        }
+
+        dos_set_r16(&r->rax, 0x014F);
+    }
+
+    // ---- Main BIOS INT 10h Dispatcher ----
+
+    void bios_int10(dos_vm_t *vm, dos_vga_t *v)
+    {
+        if (vm == nullptr)
+        {
+            return;
+        }
+
+        dos_regs_t *r = &vm->regs;
+        u8 ah = ((u8)((r->rax >> 8) & 0xFF));
+        u8 al = ((u8)(r->rax & 0xFF));
+
+        if (ah == 0x00)
+        {
+            // Set Video Mode
+            vga_set_mode(vm, v, al);
+            return;
+        }
+
+        if (ah == 0x01)
+        {
+            // Set Cursor Shape (CH = start, CL = end)
+            u8 ch = ((u8)((r->rcx >> 8) & 0xFF));
+            u8 cl = ((u8)(r->rcx & 0xFF));
+            gpa_write8(&vm->mem, 0x0460, cl);
+            gpa_write8(&vm->mem, 0x0461, ch);
+            if (v != nullptr)
+            {
+                v->crtc[0x0A] = ch;
+                v->crtc[0x0B] = cl;
+            }
+            return;
+        }
+
+        if (ah == 0x02)
+        {
+            // Set Cursor Position (BH = page, DH = row, DL = col)
+            bios_set_cursor_pos(vm, v, ((u8)((r->rbx >> 8) & 0xFF)), ((u8)((r->rdx >> 8) & 0xFF)), ((u8)(r->rdx & 0xFF)));
+            return;
+        }
+
+        if (ah == 0x03)
+        {
+            // Get Cursor Position and Shape (BH = page)
+            u8 p = ((u8)((r->rbx >> 8) & 0xFF)) & 7;
+            u8 col = gpa_read8(&vm->mem, 0x0450 + (u64)p * 2);
+            u8 row = gpa_read8(&vm->mem, 0x0450 + (u64)p * 2 + 1);
+            u8 end = gpa_read8(&vm->mem, 0x0460);
+            u8 start = gpa_read8(&vm->mem, 0x0461);
+            dos_set_r8_lo(&r->rdx, col);
+            dos_set_r8_hi(&r->rdx, row);
+            dos_set_r8_lo(&r->rcx, end);
+            dos_set_r8_hi(&r->rcx, start);
+            return;
+        }
+
+        if (ah == 0x05)
+        {
+            // Select Active Display Page (AL = page)
+            u8 page = al & 7;
+            u16 page_sz = gpa_read16(&vm->mem, 0x044C);
+            if (page_sz == 0)
+            {
+                page_sz = 4096;
+            }
+            u16 page_off = (u16)((u32)page * (u32)page_sz);
+            gpa_write8(&vm->mem, 0x0462, page);
+            gpa_write16(&vm->mem, 0x044E, page_off);
+            if (v != nullptr)
+            {
+                v->active_page = page;
+                u16 start_cell = page_off >> 1;
+                v->crtc[0x0C] = (u8)((start_cell >> 8) & 0xFF);
+                v->crtc[0x0D] = (u8)(start_cell & 0xFF);
+            }
+            u8 col = gpa_read8(&vm->mem, 0x0450 + (u64)page * 2);
+            u8 row = gpa_read8(&vm->mem, 0x0450 + (u64)page * 2 + 1);
+            bios_set_cursor_pos(vm, v, page, row, col);
+            return;
+        }
+
+        if (ah == 0x06)
+        {
+            // Scroll Window Up
+            bios_scroll_window(vm, 0, al, ((u8)((r->rbx >> 8) & 0xFF)), ((u8)((r->rcx >> 8) & 0xFF)), ((u8)(r->rcx & 0xFF)), ((u8)((r->rdx >> 8) & 0xFF)), ((u8)(r->rdx & 0xFF)));
+            return;
+        }
+
+        if (ah == 0x07)
+        {
+            // Scroll Window Down
+            bios_scroll_window(vm, 1, al, ((u8)((r->rbx >> 8) & 0xFF)), ((u8)((r->rcx >> 8) & 0xFF)), ((u8)(r->rcx & 0xFF)), ((u8)((r->rdx >> 8) & 0xFF)), ((u8)(r->rdx & 0xFF)));
+            return;
+        }
+
+        if (ah == 0x08)
+        {
+            // Read Character and Attribute at Cursor (BH = page)
+            u8 p = ((u8)((r->rbx >> 8) & 0xFF)) & 7;
+            u16 cols = _bv_text_cols(vm);
+            u8 col = gpa_read8(&vm->mem, 0x0450 + (u64)p * 2);
+            u8 row = gpa_read8(&vm->mem, 0x0450 + (u64)p * 2 + 1);
+            u64 gpa = _bv_page_base(vm, p) + ((u64)row * (u64)cols + (u64)col) * 2;
+            u8 ch = gpa_read8(&vm->mem, gpa);
+            u8 at = gpa_read8(&vm->mem, gpa + 1);
+            dos_set_r8_lo(&r->rax, ch);
+            dos_set_r8_hi(&r->rax, at);
+            return;
+        }
+
+        if (ah == 0x09 || ah == 0x0A)
+        {
+            // Write Character (+ Attribute for 09h) at Cursor (no cursor move)
+            u8 p = ((u8)((r->rbx >> 8) & 0xFF)) & 7;
+            u8 attr = ((u8)(r->rbx & 0xFF));
+            u16 count = ((u16)(r->rcx & 0xFFFF));
+            u16 cols = _bv_text_cols(vm);
+            u16 rows = _bv_text_rows(vm);
+            u32 max_cells = (u32)cols * (u32)rows;
+            u8 col = gpa_read8(&vm->mem, 0x0450 + (u64)p * 2);
+            u8 row = gpa_read8(&vm->mem, 0x0450 + (u64)p * 2 + 1);
+            u32 pos = (u32)row * (u32)cols + (u32)col;
+            u64 base = _bv_page_base(vm, p);
+
+            for (u32 i = 0; i < (u32)count; i++)
+            {
+                if (pos + i >= max_cells)
+                {
+                    break;
+                }
+                u64 gpa = base + (u64)(pos + i) * 2;
+                gpa_write8(&vm->mem, gpa, al);
+                if (ah == 0x09)
+                {
+                    gpa_write8(&vm->mem, gpa + 1, attr);
+                }
+            }
+            return;
+        }
+
+        if (ah == 0x0E)
+        {
+            // Teletype Output
+            bios_tty_putchar(vm, v, al);
+            return;
+        }
+
+        if (ah == 0x0F)
+        {
+            // Get Current Video Mode
+            u8 mode = gpa_read8(&vm->mem, 0x0449);
+            u8 cols = (u8)(_bv_text_cols(vm) & 0xFF);
+            u8 page = gpa_read8(&vm->mem, 0x0462) & 7;
+            dos_set_r8_lo(&r->rax, mode);
+            dos_set_r8_hi(&r->rax, cols);
+            dos_set_r8_hi(&r->rbx, page);
+            return;
+        }
+
+        if (ah == 0x10)
+        {
+            // Palette / DAC Services
+            if (v == nullptr)
+            {
+                return;
+            }
+            if (al == 0x00)
+            {
+                v->attr[((u8)(r->rbx & 0xFF)) & 0x0F] = ((u8)((r->rbx >> 8) & 0xFF));
+                return;
+            }
+            if (al == 0x01)
+            {
+                v->attr[0x11] = ((u8)((r->rbx >> 8) & 0xFF));
+                return;
+            }
+            if (al == 0x02)
+            {
+                u64 src = dos_seg_off(r, &r->es, ((u16)(r->rdx & 0xFFFF)));
+                for (u32 i = 0; i < 16; i++)
+                {
+                    v->attr[i] = gpa_read8(&vm->mem, src + (u64)i);
+                }
+                v->attr[0x11] = gpa_read8(&vm->mem, src + 16);
+                return;
+            }
+            if (al == 0x03)
+            {
+                if ((((u8)(r->rbx & 0xFF)) & 1) != 0)
+                {
+                    v->attr[0x10] = v->attr[0x10] | 0x08;
+                }
+                else
+                {
+                    v->attr[0x10] = v->attr[0x10] & 0xF7;
+                }
+                return;
+            }
+            if (al == 0x07)
+            {
+                dos_set_r8_hi(&r->rbx, v->attr[((u8)(r->rbx & 0xFF)) & 0x0F]);
+                return;
+            }
+            if (al == 0x10)
+            {
+                // Set individual DAC register: BX=index, DH=R, CH=G, CL=B
+                u32 idx = (u32)(((u16)(r->rbx & 0xFFFF)) & 0xFF);
+                _vga_set_dac_rgb(v, idx, ((u8)((r->rdx >> 8) & 0xFF)), ((u8)((r->rcx >> 8) & 0xFF)), ((u8)(r->rcx & 0xFF)));
+                return;
+            }
+            if (al == 0x12)
+            {
+                // Set block of DAC registers: BX=start, CX=count, ES:DX=table
+                u32 start = (u32)(((u16)(r->rbx & 0xFFFF)) & 0xFF);
+                u32 cnt = (u32)((u16)(r->rcx & 0xFFFF));
+                u64 src = dos_seg_off(r, &r->es, ((u16)(r->rdx & 0xFFFF)));
+                for (u32 i = 0; i < cnt; i++)
+                {
+                    u8 rv = gpa_read8(&vm->mem, src + (u64)i * 3 + 0);
+                    u8 gv = gpa_read8(&vm->mem, src + (u64)i * 3 + 1);
+                    u8 bv = gpa_read8(&vm->mem, src + (u64)i * 3 + 2);
+                    _vga_set_dac_rgb(v, (start + i) & 0xFF, rv, gv, bv);
+                }
+                return;
+            }
+            if (al == 0x15)
+            {
+                // Read individual DAC register: BX=index -> DH=R, CH=G, CL=B
+                u32 off = (u32)(((u16)(r->rbx & 0xFFFF)) & 0xFF) * 3;
+                dos_set_r8_hi(&r->rdx, v->dac[off + 0] & 0x3F);
+                dos_set_r8_hi(&r->rcx, v->dac[off + 1] & 0x3F);
+                dos_set_r8_lo(&r->rcx, v->dac[off + 2] & 0x3F);
+                return;
+            }
+            if (al == 0x17)
+            {
+                // Read block of DAC registers: BX=start, CX=count, ES:DX=dest
+                u32 start = (u32)(((u16)(r->rbx & 0xFFFF)) & 0xFF);
+                u32 cnt = (u32)((u16)(r->rcx & 0xFFFF));
+                u64 dst = dos_seg_off(r, &r->es, ((u16)(r->rdx & 0xFFFF)));
+                for (u32 i = 0; i < cnt; i++)
+                {
+                    u32 off = ((start + i) & 0xFF) * 3;
+                    gpa_write8(&vm->mem, dst + (u64)i * 3 + 0, v->dac[off + 0] & 0x3F);
+                    gpa_write8(&vm->mem, dst + (u64)i * 3 + 1, v->dac[off + 1] & 0x3F);
+                    gpa_write8(&vm->mem, dst + (u64)i * 3 + 2, v->dac[off + 2] & 0x3F);
+                }
+                return;
+            }
+            return;
+        }
+
+        if (ah == 0x11)
+        {
+            // Character Generator / Font Info
+            if (al == 0x30)
+            {
+                if ((r->cr0 & 1) == 0)
+                {
+                    hv_set_real_seg(&r->es, DOS_VGA_VBIOS_FONT_SEG, 0);
+                }
+                else
+                {
+                    r->es.selector = DOS_VGA_VBIOS_FONT_SEG;
+                    r->es.base = DOS_VBIOS_BASE;
+                }
+                dos_set_r16(&r->rbp, DOS_VGA_VBIOS_FONT_OFF);
+                dos_set_r16(&r->rcx, 16);
+                dos_set_r8_lo(&r->rdx, gpa_read8(&vm->mem, 0x0484));
+            }
+            return;
+        }
+
+        if (ah == 0x12)
+        {
+            // Alternate Function Select
+            u8 bl = ((u8)(r->rbx & 0xFF));
+            if (bl == 0x10)
+            {
+                // Return EGA/VGA Info: color mode, 256KB VRAM
+                dos_set_r8_hi(&r->rbx, 0x00);
+                dos_set_r8_lo(&r->rbx, 0x03);
+                dos_set_r8_hi(&r->rcx, 0x00);
+                dos_set_r8_lo(&r->rcx, 0x09);
+            }
+            else if (bl >= 0x30 && bl <= 0x36)
+            {
+                dos_set_r8_lo(&r->rax, 0x12);
+            }
+            return;
+        }
+
+        if (ah == 0x13)
+        {
+            // Write String (AL=mode, BH=page, BL=attr, CX=len, DH=row, DL=col, ES:BP=str)
+            u8 page = ((u8)((r->rbx >> 8) & 0xFF)) & 7;
+            u8 def_attr = ((u8)(r->rbx & 0xFF));
+            u16 count = ((u16)(r->rcx & 0xFFFF));
+            u8 start_row = ((u8)((r->rdx >> 8) & 0xFF));
+            u8 start_col = ((u8)(r->rdx & 0xFF));
+            u64 src = dos_seg_off(r, &r->es, (u16)(r->rbp & 0xFFFF));
+
+            u8 old_col = gpa_read8(&vm->mem, 0x0450 + (u64)page * 2);
+            u8 old_row = gpa_read8(&vm->mem, 0x0450 + (u64)page * 2 + 1);
+
+            u16 cols = _bv_text_cols(vm);
+            u16 rows = _bv_text_rows(vm);
+            u64 base = _bv_page_base(vm, page);
+            u8 row = start_row;
+            u8 col = start_col;
+
+            for (u32 i = 0; i < (u32)count; i++)
+            {
+                u8 ch = 0;
+                u8 at = def_attr;
+                if ((al & 0x02) != 0)
+                {
+                    ch = gpa_read8(&vm->mem, src + (u64)i * 2 + 0);
+                    at = gpa_read8(&vm->mem, src + (u64)i * 2 + 1);
+                }
+                else
+                {
+                    ch = gpa_read8(&vm->mem, src + (u64)i);
+                }
+
+                if (ch == 0x0D)
+                {
+                    col = 0;
+                }
+                else if (ch == 0x0A)
+                {
+                    row++;
+                }
+                else if (ch == 0x08)
+                {
+                    if (col > 0)
+                    {
+                        col--;
+                    }
+                }
+                else if (ch != 0x07)
+                {
+                    u64 cell_gpa = base + ((u64)row * (u64)cols + (u64)col) * 2;
+                    gpa_write8(&vm->mem, cell_gpa, ch);
+                    gpa_write8(&vm->mem, cell_gpa + 1, at);
+                    col++;
+                    if ((u16)col >= cols)
+                    {
+                        col = 0;
+                        row++;
+                    }
+                }
+
+                if ((u16)row >= rows)
+                {
+                    bios_scroll_window(vm, 0, 1, 0x07, 0, 0, (u8)(rows - 1), (u8)(cols - 1));
+                    row = (u8)(rows - 1);
+                }
+            }
+
+            if ((al & 0x01) != 0)
+            {
+                bios_set_cursor_pos(vm, v, page, row, col);
+            }
+            else
+            {
+                bios_set_cursor_pos(vm, v, page, old_row, old_col);
+            }
+            return;
+        }
+
+        if (ah == 0x1A)
+        {
+            // Get/Set Display Combination Code (VGA analog color)
+            if (al == 0x00)
+            {
+                dos_set_r8_lo(&r->rax, 0x1A);
+                dos_set_r8_lo(&r->rbx, 0x08);
+                dos_set_r8_hi(&r->rbx, 0x00);
+            }
+            else if (al == 0x01)
+            {
+                dos_set_r8_lo(&r->rax, 0x1A);
+            }
+            return;
+        }
+
+        if (ah == 0x4F)
+        {
+            _bv_handle_vbe(vm, v);
+            return;
+        }
+    }
+}
+
+#endif

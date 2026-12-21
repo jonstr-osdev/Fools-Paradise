@@ -201,6 +201,7 @@ void compositor_remove(canvas_t *c)
 }
 
 static void _stamp_client_border(const canvas_t *c, uint32_t border_fg,
+                                 bool stamp_top,
                                  uint16_t ix1, uint16_t iy1,
                                  uint16_t ix2, uint16_t iy2)
 {
@@ -211,7 +212,17 @@ static void _stamp_client_border(const canvas_t *c, uint32_t border_fg,
 
     uint16_t lx = c->x;
     uint16_t rx = (uint16_t)(c->x + c->w - 1);
+    uint16_t ty = c->y;
     uint16_t by = (uint16_t)(c->y + c->h - 1);
+
+    if (stamp_top && ty >= iy1 && ty < iy2)
+    {
+        uint32_t *dst = (uint32_t *)(_backbuf + ty * _hw_pitch);
+        for (uint16_t col = ix1; col < ix2; col++)
+        {
+            dst[col] = border_fg;
+        }
+    }
 
     if (lx >= ix1 && lx < ix2)
     {
@@ -289,7 +300,8 @@ static void _composite_rect(uint16_t dx, uint16_t dy, uint16_t dw, uint16_t dh)
             uint16_t src_y = dy - base->y;
             uint32_t row_bytes = (uint32_t)dw * sizeof(uint32_t);
             uint32_t base_border = 0;
-            bool has_border = wm_get_client_border(base, &base_border);
+            bool base_border_top = false;
+            bool has_border = wm_get_client_border(base, &base_border, &base_border_top);
 
             if (!has_border)
             {
@@ -330,7 +342,7 @@ static void _composite_rect(uint16_t dx, uint16_t dy, uint16_t dw, uint16_t dh)
                     uint8_t  *dst_bb = _backbuf + (dy + row) * _hw_pitch + dx * sizeof(uint32_t);
                     memcpy(dst_bb, src, row_bytes);
                 }
-                _stamp_client_border(base, base_border,
+                _stamp_client_border(base, base_border, base_border_top,
                                      dx, dy, (uint16_t)(dx + dw), (uint16_t)(dy + dh));
                 for (uint16_t row = 0; row < dh; row++)
                 {
@@ -413,9 +425,10 @@ static void _composite_rect(uint16_t dx, uint16_t dy, uint16_t dw, uint16_t dh)
         }
 
         uint32_t border_fg = 0;
-        if (wm_get_client_border(c, &border_fg))
+        bool border_top = false;
+        if (wm_get_client_border(c, &border_fg, &border_top))
         {
-            _stamp_client_border(c, border_fg, ix1, iy1, ix2, iy2);
+            _stamp_client_border(c, border_fg, border_top, ix1, iy1, ix2, iy2);
         }
     }
 

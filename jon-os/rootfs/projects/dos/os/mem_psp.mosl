@@ -1,0 +1,2726 @@
+// ================================================================
+// dos/os/mem_psp.mosl -- Conventional MCB arena, PSP & environment
+// builder, A20/INT 15h extended memory, XMS 3.0 EMB driver, and
+// DPMI 0.90 host (INT 2Fh 1687h + switch + INT 31h)
+// ================================================================
+
+#ifndef MOSL_DOS_MEM_PSP
+#define MOSL_DOS_MEM_PSP
+
+#include "/projects/dos/types.mosl"
+#include "/projects/dos/hv/guest_mem.mosl"
+#include "/projects/dos/hv/hv.mosl"
+
+// ---- Extended memory and DPMI guest ROM table addresses ----
+#define DOS_EXT_POOL_START      0x110000
+#define DOS_ROM_SYSCONF_OFF     0x0840
+#define DOS_DPMI_GDT_GPA        0xF1000
+#define DOS_DPMI_TSS_GPA        0xF1200
+#define DOS_DPMI_LDT_GPA        0xF2000
+#define DOS_DPMI_IDT_GPA        0xF3000
+
+// ---- XMS 3.0 error codes ----
+#define XMS_ERR_UNIMPL          0x80
+#define XMS_ERR_HMA_IN_USE      0x91
+#define XMS_ERR_HMA_NOT_ALLOC   0x93
+#define XMS_ERR_OOM             0xA0
+#define XMS_ERR_NO_HANDLES      0xA1
+#define XMS_ERR_BAD_HANDLE      0xA2
+#define XMS_ERR_BAD_SRC_HANDLE  0xA3
+#define XMS_ERR_BAD_SRC_OFF     0xA4
+#define XMS_ERR_BAD_DST_HANDLE  0xA5
+#define XMS_ERR_BAD_DST_OFF     0xA6
+#define XMS_ERR_BAD_LEN         0xA7
+#define XMS_ERR_NOT_LOCKED      0xAA
+#define XMS_ERR_LOCKED          0xAB
+#define XMS_ERR_LOCK_OVERFLOW   0xAC
+#define XMS_ERR_NO_UMB          0xB1
+
+// ---- DPMI 0.90 error codes ----
+#define DPMI_ERR_UNSUPPORTED    0x8001
+#define DPMI_ERR_NO_DESCS       0x8011
+#define DPMI_ERR_NO_PHYS_MEM    0x8013
+#define DPMI_ERR_INVALID_VAL    0x8021
+#define DPMI_ERR_INVALID_SEL    0x8022
+#define DPMI_ERR_INVALID_HANDLE 0x8023
+
+// ---- XMS Extended Memory Block (EMB) slot ----
+struct dos_xms_emb_t {
+    u32 in_use;
+    u32 lock_count;
+    u64 base_gpa;
+    u64 size_bytes;
+};
+
+// ---- DPMI LDT segment descriptor slot ----
+struct dos_dpmi_desc_t {
+    u32 in_use;
+    u32 base;
+    u32 limit;
+    u16 access;
+    u16 flags;
+};
+
+// ---- DPMI linear memory block slot ----
+struct dos_dpmi_blk_t {
+    u32 in_use;
+    u32 handle;
+    u64 base_gpa;
+    u64 size_bytes;
+};
+
+// ---- Unified DOS memory, PSP, XMS, and DPMI state ----
+struct dos_mem_psp_t {
+    u16 first_mcb_seg;
+    u16 cur_psp_seg;
+    u16 dta_seg;
+    u16 dta_off;
+    u64 ext_next_gpa;
+    u64 ext_end_gpa;
+    u32 hma_allocated;
+    u32 dpmi_active;
+    u32 dpmi_32bit;
+    u32 dpmi_vif;
+    u32 next_dpmi_handle;
+    u32 _pad0;
+    dos_xms_emb_t   xms[DOS_MAX_XMS_HANDLES];
+    dos_dpmi_desc_t ldt[DOS_MAX_DPMI_LDT];
+    dos_dpmi_blk_t  dpmi_blks[DOS_MAX_DPMI_BLOCKS];
+    u16 pm_int_sel[256];
+    u32 pm_int_off[256];
+    u16 pm_exc_sel[32];
+    u32 pm_exc_off[32];
+    u8 *rm_int_cb;
+    u8 *rm_run_cb;
+};
+
+namespace dos
+{
+    void _mp_set_cf(dos_vm_t *vm, u32 cf, u32 pm32)
+    {
+        dos_set_guest_flag(vm, 0x01, cf);
+    }
+
+    u8 _mp_get_if(dos_vm_t *vm, dos_mem_psp_t *mp)
+    {
+        if (vm == nullptr) { return 1; }
+        if (vm->mem.ram_base == nullptr)
+        {
+            return (mp != nullptr) ? (u8)(mp->dpmi_vif & 1) : 1;
+        }
+        if ((vm->regs.cr0 & 1) != 0)
+        {
+            u64 sp_off = ((vm->regs.ss.access & 0x4000) != 0)
+                ? (vm->regs.rsp & 0xFFFFFFFF)
+                : (vm->regs.rsp & 0xFFFF);
+            u32 ef = gpa_read32(&vm->mem, vm->regs.ss.base + sp_off + 8);
+            return (u8)((ef >> 9) & 1);
+        }
+        u16 f = gpa_read16(&vm->mem, vm->regs.ss.base + (vm->regs.rsp & 0xFFFF) + 4);
+        return (u8)((f >> 9) & 1);
+    }
+
+    void _mp_set_if(dos_vm_t *vm, dos_mem_psp_t *mp, u32 enable)
+    {
+        if (mp != nullptr) { mp->dpmi_vif = (enable != 0) ? 1 : 0; }
+        dos_set_guest_flag(vm, 0x0200, enable);
+    }
+
+    u32 _dpmi_sel_is_32(dos_mem_psp_t *mp, u16 sel, u32 def32)
+    {
+        if (sel == 0x0008 || sel == 0x000B) { return 1; }
+        if (sel == 0x0018 || sel == 0x001B) { return 0; }
+        if ((sel & 4) != 0 && mp != nullptr)
+        {
+            u32 idx = (u32)(sel >> 3);
+            if (idx > 0 && idx < DOS_MAX_DPMI_LDT && mp->ldt[idx].in_use != 0)
+            {
+                return ((mp->ldt[idx].flags & 0x40) != 0) ? 1 : 0;
+            }
+        }
+        return def32;
+    }
+
+    void _dpmi_load_pm_seg(dos_mem_psp_t *mp, dos_seg_t *out, u16 sel, u32 is_code)
+    {
+        if (sel == 0)
+        {
+            out->selector = 0;
+            out->base     = 0;
+            out->limit    = 0;
+            out->access   = 0x10000;
+            return;
+        }
+        if (sel == 0x0008 || sel == 0x000B)
+        {
+            out->selector = 0x000B;
+            out->base     = 0;
+            out->limit    = 0xFFFFFFFF;
+            out->access   = 0xC0FB;
+            return;
+        }
+        if (sel == 0x0010 || sel == 0x0013)
+        {
+            out->selector = 0x0013;
+            out->base     = 0;
+            out->limit    = 0xFFFFFFFF;
+            out->access   = 0xC0F3;
+            return;
+        }
+        if (sel == 0x0018 || sel == 0x001B)
+        {
+            out->selector = 0x001B;
+            out->base     = DOS_ROM_BASE;
+            out->limit    = 0xFFFF;
+            out->access   = 0x00FB;
+            return;
+        }
+        if ((sel & 4) != 0 && mp != nullptr)
+        {
+            u32 idx = (u32)(sel >> 3);
+            if (idx > 0 && idx < DOS_MAX_DPMI_LDT && mp->ldt[idx].in_use != 0)
+            {
+                u32 acc = ((u32)(mp->ldt[idx].access & 0x8F) | 0x71) |
+                          (((u32)((mp->ldt[idx].flags >> 4) & 0x0F)) << 12);
+                u32 lim = mp->ldt[idx].limit;
+                if (lim > 0xFFFFF || (acc & 0x8000) != 0)
+                {
+                    acc = acc | 0x8000;
+                    lim = lim | 0xFFF;
+                }
+                out->selector = (u16)(sel | 3);
+                out->base     = (u64)mp->ldt[idx].base;
+                out->limit    = lim;
+                out->access   = acc;
+                return;
+            }
+        }
+        out->selector = sel;
+        out->base     = 0;
+        out->limit    = 0xFFFF;
+        out->access   = (is_code != 0) ? 0x00FB : 0x00F3;
+    }
+
+    // DPMI 0306h: Raw switch from Protected Mode to Real Mode
+    void dpmi_raw_switch_pm2rm(dos_vm_t *vm, dos_mem_psp_t *mp)
+    {
+        if (vm == nullptr) { return; }
+        u16 new_ds = (u16)(vm->regs.rax & 0xFFFF);
+        u16 new_es = (u16)(vm->regs.rcx & 0xFFFF);
+        u16 new_ss = (u16)(vm->regs.rdx & 0xFFFF);
+        u16 new_sp = (u16)(vm->regs.rbx & 0xFFFF);
+        u16 new_cs = (u16)(vm->regs.rsi & 0xFFFF);
+        u16 new_ip = (u16)(vm->regs.rdi & 0xFFFF);
+
+        vm->regs.cr0 = 0x0010;
+        vm->regs.gdtr_base  = 0;
+        vm->regs.gdtr_limit = 0xFFFF;
+        vm->regs.idtr_base  = 0;
+        vm->regs.idtr_limit = 0x03FF;
+        vm->regs.ldtr.selector = 0;
+        vm->regs.ldtr.base     = 0;
+        vm->regs.ldtr.limit    = 0xFFFF;
+        vm->regs.ldtr.access   = 0x10000;
+        vm->regs.tr.selector   = 0;
+        vm->regs.tr.base       = 0;
+        vm->regs.tr.limit      = 0xFFFF;
+        vm->regs.tr.access     = 0x008B;
+
+        hv_set_real_seg(&vm->regs.cs, new_cs, 1);
+        hv_set_real_seg(&vm->regs.ds, new_ds, 0);
+        hv_set_real_seg(&vm->regs.es, new_es, 0);
+        hv_set_real_seg(&vm->regs.ss, new_ss, 0);
+        hv_set_real_seg(&vm->regs.fs, 0, 0);
+        hv_set_real_seg(&vm->regs.gs, 0, 0);
+        vm->regs.rip = (u64)new_ip;
+        vm->regs.rsp = (u64)new_sp;
+        if (mp != nullptr) { mp->dpmi_vif = (u32)((vm->regs.rflags >> 9) & 1); }
+    }
+
+    // DPMI 0306h: Raw switch from Real Mode to Protected Mode
+    void dpmi_raw_switch_rm2pm(dos_vm_t *vm, dos_mem_psp_t *mp)
+    {
+        if (vm == nullptr || mp == nullptr) { return; }
+        u16 new_ds = (u16)(vm->regs.rax & 0xFFFF);
+        u16 new_es = (u16)(vm->regs.rcx & 0xFFFF);
+        u16 new_ss = (u16)(vm->regs.rdx & 0xFFFF);
+        u16 new_cs = (u16)(vm->regs.rsi & 0xFFFF);
+        u64 new_sp = (mp->dpmi_32bit != 0) ? (vm->regs.rbx & 0xFFFFFFFF) : (vm->regs.rbx & 0xFFFF);
+        u64 new_ip = (mp->dpmi_32bit != 0) ? (vm->regs.rdi & 0xFFFFFFFF) : (vm->regs.rdi & 0xFFFF);
+
+        vm->regs.gdtr_base  = DOS_DPMI_GDT_GPA;
+        vm->regs.gdtr_limit = 0x002F;
+        vm->regs.idtr_base  = DOS_DPMI_IDT_GPA;
+        vm->regs.idtr_limit = 0x07FF;
+        vm->regs.ldtr.selector = 0x0020;
+        vm->regs.ldtr.base     = DOS_DPMI_LDT_GPA;
+        vm->regs.ldtr.limit    = (DOS_MAX_DPMI_LDT * 8) - 1;
+        vm->regs.ldtr.access   = 0x0082;
+        vm->regs.tr.selector   = 0x0028;
+        vm->regs.tr.base       = DOS_DPMI_TSS_GPA;
+        vm->regs.tr.limit      = 0x0067;
+        vm->regs.tr.access     = 0x008B;
+
+        _dpmi_load_pm_seg(mp, &vm->regs.cs, new_cs, 1);
+        _dpmi_load_pm_seg(mp, &vm->regs.ds, new_ds, 0);
+        _dpmi_load_pm_seg(mp, &vm->regs.es, new_es, 0);
+        _dpmi_load_pm_seg(mp, &vm->regs.ss, new_ss, 0);
+        _dpmi_load_pm_seg(mp, &vm->regs.fs, 0, 0);
+        _dpmi_load_pm_seg(mp, &vm->regs.gs, 0, 0);
+
+        if ((vm->regs.cs.access & 0x4000) == 0) { new_ip = new_ip & 0xFFFF; }
+        if ((vm->regs.ss.access & 0x4000) == 0) { new_sp = new_sp & 0xFFFF; }
+
+        vm->regs.cr0    = vm->regs.cr0 | 1;
+        vm->regs.rflags = vm->regs.rflags | 0x3002;
+        vm->regs.rip    = new_ip;
+        vm->regs.rsp    = new_sp;
+    }
+
+    u64 _mp_seg_base(dos_mem_psp_t *mp, dos_seg_t *seg)
+    {
+        if (seg->base != 0)
+        {
+            return seg->base;
+        }
+        if (seg->selector == 0)
+        {
+            return 0;
+        }
+        if (mp != nullptr && mp->dpmi_active != 0 && (seg->selector & 4) != 0)
+        {
+            u32 idx = (u32)(seg->selector >> 3);
+            if (idx < DOS_MAX_DPMI_LDT && mp->ldt[idx].in_use != 0)
+            {
+                return (u64)mp->ldt[idx].base;
+            }
+        }
+        return ((u64)seg->selector) << 4;
+    }
+
+    // ---- Conventional Memory MCB Arena (0x0060..0x9FC0) ----
+
+    void _mcb_write(dos_mem_t *mem, u16 mcb_seg, u8 mtype, u16 owner, u16 paras)
+    {
+        u64 gpa = ((u64)mcb_seg) << 4;
+        gpa_zero(mem, gpa, 16);
+        gpa_write8(mem, gpa + 0, mtype);
+        gpa_write16(mem, gpa + 1, owner);
+        gpa_write16(mem, gpa + 3, paras);
+    }
+
+    void _mcb_coalesce_from(dos_mem_t *mem, u16 start_seg)
+    {
+        if (mem == nullptr)
+        {
+            return;
+        }
+
+        u16 cur = start_seg;
+        for (u32 iter = 0; iter < 4096; iter++)
+        {
+            if (cur < DOS_CONV_START_SEG || cur >= DOS_CONV_END_SEG)
+            {
+                break;
+            }
+            u64 gpa = ((u64)cur) << 4;
+            u8  mtype = gpa_read8(mem, gpa + 0);
+            u16 owner = gpa_read16(mem, gpa + 1);
+            u16 size  = gpa_read16(mem, gpa + 3);
+            if (mtype != 'M' && mtype != 'Z')
+            {
+                break;
+            }
+
+            while (owner == 0 && mtype == 'M')
+            {
+                u32 next32 = (u32)cur + 1 + (u32)size;
+                if (next32 >= DOS_CONV_END_SEG)
+                {
+                    break;
+                }
+                u16 next = (u16)next32;
+                u64 ngpa = ((u64)next) << 4;
+                u8  ntype  = gpa_read8(mem, ngpa + 0);
+                u16 nowner = gpa_read16(mem, ngpa + 1);
+                u16 nsize  = gpa_read16(mem, ngpa + 3);
+                if ((ntype != 'M' && ntype != 'Z') || nowner != 0)
+                {
+                    break;
+                }
+                size = (u16)(size + 1 + nsize);
+                mtype = ntype;
+                gpa_write8(mem, gpa + 0, mtype);
+                gpa_write16(mem, gpa + 3, size);
+            }
+
+            if (mtype == 'Z')
+            {
+                break;
+            }
+            u32 adv = (u32)cur + 1 + (u32)size;
+            if (adv >= DOS_CONV_END_SEG)
+            {
+                break;
+            }
+            cur = (u16)adv;
+        }
+    }
+
+    dos_mem_psp_t *mem_psp_create(dos_mem_t *mem)
+    {
+        dos_mem_psp_t *mp = (dos_mem_psp_t *)c::malloc(sizeof(dos_mem_psp_t));
+        if (mp == nullptr)
+        {
+            return nullptr;
+        }
+        c::memset((u8 *)mp, 0, sizeof(dos_mem_psp_t));
+
+        mp->first_mcb_seg = DOS_CONV_START_SEG;
+        mp->cur_psp_seg = 0;
+        mp->dta_seg = 0;
+        mp->dta_off = 0x0080;
+        mp->ext_next_gpa = DOS_EXT_POOL_START;
+        if (mem != nullptr && mem->ram_size > DOS_EXT_POOL_START)
+        {
+            mp->ext_end_gpa = mem->ram_size;
+        }
+        else
+        {
+            mp->ext_end_gpa = DOS_EXT_POOL_START;
+        }
+        mp->hma_allocated = 0;
+        mp->dpmi_active = 0;
+        mp->dpmi_32bit = 0;
+        mp->dpmi_vif = 1;
+        mp->next_dpmi_handle = 1;
+        mp->rm_int_cb = nullptr;
+
+        // Initialize single free 'Z' MCB covering DOS_CONV_START_SEG..DOS_CONV_END_SEG
+        if (mem != nullptr)
+        {
+            u16 free_paras = (u16)(DOS_CONV_END_SEG - DOS_CONV_START_SEG - 1);
+            _mcb_write(mem, DOS_CONV_START_SEG, 'Z', 0, free_paras);
+        }
+
+        return mp;
+    }
+
+    void mem_psp_destroy(dos_mem_psp_t *mp)
+    {
+        if (mp != nullptr)
+        {
+            c::free((u8 *)mp);
+        }
+    }
+
+    u16 mcb_alloc(dos_mem_t *mem, dos_mem_psp_t *mp, u16 paras, u16 owner, u16 *out_max)
+    {
+        if (mem == nullptr || mp == nullptr)
+        {
+            if (out_max != nullptr)
+            {
+                *out_max = 0;
+            }
+            return 0;
+        }
+
+        _mcb_coalesce_from(mem, mp->first_mcb_seg);
+
+        u16 cur = mp->first_mcb_seg;
+        u16 max_free = 0;
+
+        for (u32 iter = 0; iter < 4096; iter++)
+        {
+            if (cur < DOS_CONV_START_SEG || cur >= DOS_CONV_END_SEG)
+            {
+                break;
+            }
+            u64 gpa = ((u64)cur) << 4;
+            u8  mtype  = gpa_read8(mem, gpa + 0);
+            u16 bowner = gpa_read16(mem, gpa + 1);
+            u16 bsize  = gpa_read16(mem, gpa + 3);
+            if (mtype != 'M' && mtype != 'Z')
+            {
+                if (out_max != nullptr)
+                {
+                    *out_max = 0;
+                }
+                return 0;
+            }
+
+            if (bowner == 0)
+            {
+                if (bsize > max_free)
+                {
+                    max_free = bsize;
+                }
+                if (bsize >= paras)
+                {
+                    u16 data_seg = (u16)(cur + 1);
+                    u16 eff_owner = (owner != 0) ? owner : data_seg;
+                    if (bsize > paras)
+                    {
+                        u16 rem_seg = (u16)(cur + 1 + paras);
+                        u16 rem_paras = (u16)(bsize - paras - 1);
+                        _mcb_write(mem, rem_seg, mtype, 0, rem_paras);
+                        gpa_write8(mem, gpa + 0, 'M');
+                        gpa_write16(mem, gpa + 1, eff_owner);
+                        gpa_write16(mem, gpa + 3, paras);
+                    }
+                    else
+                    {
+                        gpa_write16(mem, gpa + 1, eff_owner);
+                    }
+                    if (out_max != nullptr)
+                    {
+                        *out_max = paras;
+                    }
+                    return data_seg;
+                }
+            }
+
+            if (mtype == 'Z')
+            {
+                break;
+            }
+            u32 adv = (u32)cur + 1 + (u32)bsize;
+            if (adv >= DOS_CONV_END_SEG)
+            {
+                break;
+            }
+            cur = (u16)adv;
+        }
+
+        if (out_max != nullptr)
+        {
+            *out_max = max_free;
+        }
+        return 0;
+    }
+
+    i32 mcb_free(dos_mem_t *mem, u16 seg)
+    {
+        if (mem == nullptr || seg <= DOS_CONV_START_SEG || seg >= DOS_CONV_END_SEG)
+        {
+            return DOS_ERR_INVALID_BLOCK;
+        }
+        u16 mcb_seg = (u16)(seg - 1);
+        u64 gpa = ((u64)mcb_seg) << 4;
+        u8 mtype = gpa_read8(mem, gpa + 0);
+        if (mtype != 'M' && mtype != 'Z')
+        {
+            return DOS_ERR_INVALID_BLOCK;
+        }
+
+        gpa_write16(mem, gpa + 1, 0);
+        _mcb_coalesce_from(mem, DOS_CONV_START_SEG);
+        return DOS_ERR_OK;
+    }
+
+    i32 mcb_resize(dos_mem_t *mem, u16 seg, u16 new_paras, u16 *out_max)
+    {
+        if (mem == nullptr || seg <= DOS_CONV_START_SEG || seg >= DOS_CONV_END_SEG)
+        {
+            if (out_max != nullptr)
+            {
+                *out_max = 0;
+            }
+            return DOS_ERR_INVALID_BLOCK;
+        }
+
+        u16 mcb_seg = (u16)(seg - 1);
+        u64 gpa = ((u64)mcb_seg) << 4;
+        u8  mtype = gpa_read8(mem, gpa + 0);
+        u16 bsize = gpa_read16(mem, gpa + 3);
+        if (mtype != 'M' && mtype != 'Z')
+        {
+            if (out_max != nullptr)
+            {
+                *out_max = 0;
+            }
+            return DOS_ERR_INVALID_BLOCK;
+        }
+
+        if (new_paras == bsize)
+        {
+            if (out_max != nullptr)
+            {
+                *out_max = bsize;
+            }
+            return DOS_ERR_OK;
+        }
+
+        if (new_paras < bsize)
+        {
+            u16 rem_seg = (u16)(mcb_seg + 1 + new_paras);
+            u16 rem_paras = (u16)(bsize - new_paras - 1);
+            _mcb_write(mem, rem_seg, mtype, 0, rem_paras);
+            gpa_write8(mem, gpa + 0, 'M');
+            gpa_write16(mem, gpa + 3, new_paras);
+            _mcb_coalesce_from(mem, DOS_CONV_START_SEG);
+            if (out_max != nullptr)
+            {
+                *out_max = new_paras;
+            }
+            return DOS_ERR_OK;
+        }
+
+        // Grow into immediately following free MCB(s)
+        if (mtype == 'M')
+        {
+            u32 next32 = (u32)mcb_seg + 1 + (u32)bsize;
+            if (next32 < DOS_CONV_END_SEG)
+            {
+                u16 next = (u16)next32;
+                _mcb_coalesce_from(mem, next);
+                u64 ngpa = ((u64)next) << 4;
+                u8  ntype  = gpa_read8(mem, ngpa + 0);
+                u16 nowner = gpa_read16(mem, ngpa + 1);
+                u16 nsize  = gpa_read16(mem, ngpa + 3);
+                if ((ntype == 'M' || ntype == 'Z') && nowner == 0)
+                {
+                    u32 total = (u32)bsize + 1 + (u32)nsize;
+                    if ((u32)new_paras <= total)
+                    {
+                        if ((u32)new_paras == total)
+                        {
+                            gpa_write8(mem, gpa + 0, ntype);
+                            gpa_write16(mem, gpa + 3, (u16)total);
+                        }
+                        else
+                        {
+                            u16 rem_seg = (u16)(mcb_seg + 1 + new_paras);
+                            u16 rem_paras = (u16)(total - (u32)new_paras - 1);
+                            _mcb_write(mem, rem_seg, ntype, 0, rem_paras);
+                            gpa_write8(mem, gpa + 0, 'M');
+                            gpa_write16(mem, gpa + 3, new_paras);
+                        }
+                        if (out_max != nullptr)
+                        {
+                            *out_max = new_paras;
+                        }
+                        return DOS_ERR_OK;
+                    }
+                    if (out_max != nullptr)
+                    {
+                        *out_max = (total > 0xFFFF) ? 0xFFFF : (u16)total;
+                    }
+                    return DOS_ERR_NO_MEMORY;
+                }
+            }
+        }
+
+        if (out_max != nullptr)
+        {
+            *out_max = bsize;
+        }
+        return DOS_ERR_NO_MEMORY;
+    }
+
+    void mcb_free_by_owner(dos_mem_t *mem, dos_mem_psp_t *mp, u16 owner)
+    {
+        if (mem == nullptr || mp == nullptr || owner == 0)
+        {
+            return;
+        }
+
+        u16 cur = mp->first_mcb_seg;
+        for (u32 iter = 0; iter < 4096; iter++)
+        {
+            if (cur < DOS_CONV_START_SEG || cur >= DOS_CONV_END_SEG)
+            {
+                break;
+            }
+            u64 gpa = ((u64)cur) << 4;
+            u8  mtype  = gpa_read8(mem, gpa + 0);
+            u16 bowner = gpa_read16(mem, gpa + 1);
+            u16 bsize  = gpa_read16(mem, gpa + 3);
+            if (mtype != 'M' && mtype != 'Z')
+            {
+                break;
+            }
+            if (bowner == owner)
+            {
+                gpa_write16(mem, gpa + 1, 0);
+            }
+            if (mtype == 'Z')
+            {
+                break;
+            }
+            u32 adv = (u32)cur + 1 + (u32)bsize;
+            if (adv >= DOS_CONV_END_SEG)
+            {
+                break;
+            }
+            cur = (u16)adv;
+        }
+
+        _mcb_coalesce_from(mem, mp->first_mcb_seg);
+    }
+
+    // ---- Environment Block & 256-Byte PSP Builders ----
+
+    u32 _env_append_str(u8 *buf, u32 pos, u32 max_len, u8 *str)
+    {
+        u32 i = 0;
+        while (str[i] != 0 && pos + 1 < max_len)
+        {
+            buf[pos] = str[i];
+            pos++;
+            i++;
+        }
+        if (pos < max_len)
+        {
+            buf[pos] = 0;
+            pos++;
+        }
+        return pos;
+    }
+
+    u16 env_build(dos_mem_t *mem, dos_mem_psp_t *mp, u16 owner, u8 *prog_name)
+    {
+        if (mem == nullptr || mp == nullptr)
+        {
+            return 0;
+        }
+
+        u8 env_buf[512];
+        c::memset(&env_buf[0], 0, 512);
+        u32 pos = 0;
+
+        pos = _env_append_str(&env_buf[0], pos, 500, "PATH=C:\\");
+        pos = _env_append_str(&env_buf[0], pos, 500, "BLASTER=A220 I5 D1 H5 T6");
+        pos = _env_append_str(&env_buf[0], pos, 500, "COMSPEC=C:\\COMMAND.COM");
+
+        // Final NUL terminating environment variable list
+        env_buf[pos] = 0;
+        pos++;
+
+        // Additional string count = 1 (program path follows)
+        env_buf[pos] = 1;
+        pos++;
+        env_buf[pos] = 0;
+        pos++;
+
+        u8 *pname = (prog_name != nullptr && prog_name[0] != 0) ? prog_name : "PROGRAM.EXE";
+        bool has_drive = (pname[0] != 0 && pname[1] == ':');
+        if (!has_drive)
+        {
+            env_buf[pos] = 'C'; pos++;
+            env_buf[pos] = ':'; pos++;
+            if (pname[0] != '\\' && pname[0] != '/')
+            {
+                env_buf[pos] = '\\';
+                pos++;
+            }
+        }
+        u32 pi = 0;
+        while (pname[pi] != 0 && pos + 1 < 512)
+        {
+            u8 ch = pname[pi];
+            if (ch == '/')
+            {
+                ch = '\\';
+            }
+            if (ch >= 'a' && ch <= 'z')
+            {
+                ch = (u8)(ch - ('a' - 'A'));
+            }
+            env_buf[pos] = ch;
+            pos++;
+            pi++;
+        }
+        env_buf[pos] = 0;
+        pos++;
+
+        u16 paras = (u16)((pos + 15) / 16);
+        if (paras < 16)
+        {
+            paras = 16;
+        }
+        u16 env_seg = mcb_alloc(mem, mp, paras, owner, nullptr);
+        if (env_seg == 0)
+        {
+            return 0;
+        }
+
+        u64 env_gpa = ((u64)env_seg) << 4;
+        gpa_zero(mem, env_gpa, ((u64)paras) * 16);
+        gpa_copy_in(mem, env_gpa, &env_buf[0], (u64)pos);
+        return env_seg;
+    }
+
+    u16 psp_build(dos_mem_t *mem, dos_mem_psp_t *mp, u16 psp_seg, u16 mem_top_seg,
+                  u16 parent_psp, u16 env_seg, u8 *cmdline)
+    {
+        if (mem == nullptr || mp == nullptr)
+        {
+            return 0;
+        }
+
+        u64 base = ((u64)psp_seg) << 4;
+        gpa_zero(mem, base, 256);
+
+        // +0x00: INT 20h
+        gpa_write8(mem, base + 0x00, 0xCD);
+        gpa_write8(mem, base + 0x01, 0x20);
+
+        // +0x02: Top of memory segment
+        gpa_write16(mem, base + 0x02, mem_top_seg);
+
+        // +0x05: Legacy CP/M far call stub
+        gpa_write8(mem, base + 0x05, 0x9A);
+        gpa_write16(mem, base + 0x06, 0xFEF0);
+        gpa_write16(mem, base + 0x08, 0xF01D);
+
+        // +0x0A, +0x0E, +0x12: saved INT 22h, 23h, 24h vectors
+        gpa_write16(mem, base + 0x0A, 0x0110);
+        gpa_write16(mem, base + 0x0C, DOS_ROM_SEG);
+        gpa_write16(mem, base + 0x0E, 0x0118);
+        gpa_write16(mem, base + 0x10, DOS_ROM_SEG);
+        gpa_write16(mem, base + 0x12, 0x0120);
+        gpa_write16(mem, base + 0x14, DOS_ROM_SEG);
+
+        // +0x16: Parent PSP segment
+        gpa_write16(mem, base + 0x16, (parent_psp != 0) ? parent_psp : psp_seg);
+
+        // +0x18..+0x2B: 20-byte Job File Table
+        gpa_write8(mem, base + 0x18, 0);
+        gpa_write8(mem, base + 0x19, 1);
+        gpa_write8(mem, base + 0x1A, 2);
+        for (u64 i = 3; i < 20; i++)
+        {
+            gpa_write8(mem, base + 0x18 + i, 0xFF);
+        }
+
+        // +0x2C: Environment block segment
+        gpa_write16(mem, base + 0x2C, env_seg);
+
+        // +0x32: JFT size and far pointer
+        gpa_write16(mem, base + 0x32, 20);
+        gpa_write16(mem, base + 0x34, 0x0018);
+        gpa_write16(mem, base + 0x36, psp_seg);
+
+        // +0x50: INT 21h / RETF
+        gpa_write8(mem, base + 0x50, 0xCD);
+        gpa_write8(mem, base + 0x51, 0x21);
+        gpa_write8(mem, base + 0x52, 0xCB);
+
+        // +0x5C, +0x6C: Default blank FCB1 / FCB2
+        for (u64 i = 1; i <= 11; i++)
+        {
+            gpa_write8(mem, base + 0x5C + i, ' ');
+            gpa_write8(mem, base + 0x6C + i, ' ');
+        }
+
+        // +0x80: Command tail (length byte + leading space when non-empty + text + CR)
+        u32 clen = 0;
+        if (cmdline != nullptr && cmdline[0] != 0 && cmdline[0] != '\r' && cmdline[0] != '\n')
+        {
+            if (cmdline[0] != ' ')
+            {
+                gpa_write8(mem, base + 0x81, ' ');
+                clen = 1;
+            }
+            u32 src_i = 0;
+            while (cmdline[src_i] != 0 && cmdline[src_i] != '\r' && cmdline[src_i] != '\n' && clen < 126)
+            {
+                gpa_write8(mem, base + 0x81 + (u64)clen, cmdline[src_i]);
+                clen++;
+                src_i++;
+            }
+        }
+        gpa_write8(mem, base + 0x80, (u8)clen);
+        gpa_write8(mem, base + 0x81 + (u64)clen, 0x0D);
+
+        mp->cur_psp_seg = psp_seg;
+        mp->dta_seg = psp_seg;
+        mp->dta_off = 0x0080;
+        return psp_seg;
+    }
+
+    // ---- Shared Extended Memory Extent Allocator (0x110000..ram_size) ----
+
+    u64 _ext_alloc(dos_mem_psp_t *mp, u64 size_bytes)
+    {
+        if (mp == nullptr || size_bytes == 0 || mp->ext_end_gpa <= DOS_EXT_POOL_START)
+        {
+            return 0;
+        }
+
+        u64 align_sz = (size_bytes + 4095) & (~((u64)4095));
+        u64 cand = DOS_EXT_POOL_START;
+
+        for (u32 pass = 0; pass < 256; pass++)
+        {
+            if (cand + align_sz > mp->ext_end_gpa)
+            {
+                return 0;
+            }
+            bool overlap = false;
+            u64 jump_to = cand;
+
+            for (u32 i = 0; i < DOS_MAX_XMS_HANDLES; i++)
+            {
+                if (mp->xms[i].in_use != 0 && mp->xms[i].size_bytes > 0)
+                {
+                    u64 b_start = mp->xms[i].base_gpa;
+                    u64 b_end = (b_start + mp->xms[i].size_bytes + 4095) & (~((u64)4095));
+                    if (cand < b_end && cand + align_sz > b_start)
+                    {
+                        overlap = true;
+                        if (b_end > jump_to)
+                        {
+                            jump_to = b_end;
+                        }
+                    }
+                }
+            }
+
+            for (u32 i = 0; i < DOS_MAX_DPMI_BLOCKS; i++)
+            {
+                if (mp->dpmi_blks[i].in_use != 0 && mp->dpmi_blks[i].size_bytes > 0)
+                {
+                    u64 b_start = mp->dpmi_blks[i].base_gpa;
+                    u64 b_end = (b_start + mp->dpmi_blks[i].size_bytes + 4095) & (~((u64)4095));
+                    if (cand < b_end && cand + align_sz > b_start)
+                    {
+                        overlap = true;
+                        if (b_end > jump_to)
+                        {
+                            jump_to = b_end;
+                        }
+                    }
+                }
+            }
+
+            if (!overlap)
+            {
+                if (cand + align_sz > mp->ext_next_gpa)
+                {
+                    mp->ext_next_gpa = cand + align_sz;
+                }
+                return cand;
+            }
+
+            cand = jump_to;
+        }
+
+        return 0;
+    }
+
+    u64 _ext_free_stats(dos_mem_psp_t *mp, u64 *out_largest)
+    {
+        if (mp == nullptr || mp->ext_end_gpa <= DOS_EXT_POOL_START)
+        {
+            if (out_largest != nullptr)
+            {
+                *out_largest = 0;
+            }
+            return 0;
+        }
+
+        u64 starts[DOS_MAX_XMS_HANDLES + DOS_MAX_DPMI_BLOCKS];
+        u64 ends[DOS_MAX_XMS_HANDLES + DOS_MAX_DPMI_BLOCKS];
+        u32 n = 0;
+
+        for (u32 i = 0; i < DOS_MAX_XMS_HANDLES; i++)
+        {
+            if (mp->xms[i].in_use != 0 && mp->xms[i].size_bytes > 0)
+            {
+                starts[n] = mp->xms[i].base_gpa;
+                ends[n] = (mp->xms[i].base_gpa + mp->xms[i].size_bytes + 4095) & (~((u64)4095));
+                n++;
+            }
+        }
+        for (u32 i = 0; i < DOS_MAX_DPMI_BLOCKS; i++)
+        {
+            if (mp->dpmi_blks[i].in_use != 0 && mp->dpmi_blks[i].size_bytes > 0)
+            {
+                starts[n] = mp->dpmi_blks[i].base_gpa;
+                ends[n] = (mp->dpmi_blks[i].base_gpa + mp->dpmi_blks[i].size_bytes + 4095) & (~((u64)4095));
+                n++;
+            }
+        }
+
+        // Insertion sort occupied extents by start address
+        for (u32 i = 1; i < n; i++)
+        {
+            u64 ks = starts[i];
+            u64 ke = ends[i];
+            u32 j = i;
+            while (j > 0 && starts[j - 1] > ks)
+            {
+                starts[j] = starts[j - 1];
+                ends[j] = ends[j - 1];
+                j--;
+            }
+            starts[j] = ks;
+            ends[j] = ke;
+        }
+
+        u64 cursor = DOS_EXT_POOL_START;
+        u64 total_free = 0;
+        u64 largest = 0;
+
+        for (u32 i = 0; i < n; i++)
+        {
+            if (starts[i] > cursor)
+            {
+                u64 gap = starts[i] - cursor;
+                total_free = total_free + gap;
+                if (gap > largest)
+                {
+                    largest = gap;
+                }
+            }
+            if (ends[i] > cursor)
+            {
+                cursor = ends[i];
+            }
+        }
+
+        if (mp->ext_end_gpa > cursor)
+        {
+            u64 tail_gap = mp->ext_end_gpa - cursor;
+            total_free = total_free + tail_gap;
+            if (tail_gap > largest)
+            {
+                largest = tail_gap;
+            }
+        }
+
+        if (out_largest != nullptr)
+        {
+            *out_largest = largest;
+        }
+        return total_free;
+    }
+
+    // ---- BIOS INT 15h (A20, Extended Memory, Block Move, System Config) ----
+
+    void bios_int15(dos_vm_t *vm, dos_mem_psp_t *mp)
+    {
+        if (vm == nullptr)
+        {
+            return;
+        }
+
+        u16 ax = (u16)(vm->regs.rax & 0xFFFF);
+        u8  ah = (u8)((ax >> 8) & 0xFF);
+        u8  al = (u8)(ax & 0xFF);
+
+        // AH=24h: A20 Gate Services
+        if (ah == 0x24)
+        {
+            if (al == 0x00)
+            {
+                vm->mem.a20_enabled = 0;
+                dos_set_r8_hi(&vm->regs.rax, 0x00);
+                _mp_set_cf(vm, 0, 0);
+            }
+            else if (al == 0x01)
+            {
+                vm->mem.a20_enabled = 1;
+                dos_set_r8_hi(&vm->regs.rax, 0x00);
+                _mp_set_cf(vm, 0, 0);
+            }
+            else if (al == 0x02)
+            {
+                dos_set_r8_lo(&vm->regs.rax, vm->mem.a20_enabled);
+                dos_set_r8_hi(&vm->regs.rax, 0x00);
+                _mp_set_cf(vm, 0, 0);
+            }
+            else if (al == 0x03)
+            {
+                dos_set_r16(&vm->regs.rbx, 0x0003);
+                dos_set_r8_hi(&vm->regs.rax, 0x00);
+                _mp_set_cf(vm, 0, 0);
+            }
+            else
+            {
+                dos_set_r8_hi(&vm->regs.rax, 0x86);
+                _mp_set_cf(vm, 1, 0);
+            }
+            return;
+        }
+
+        // AH=87h: Move Extended Memory Block (ES:SI -> 6-entry GDT, CX = word count)
+        if (ah == 0x87)
+        {
+            u64 gdt_gpa = _mp_seg_base(mp, &vm->regs.es) + (vm->regs.rsi & 0xFFFF);
+            u64 count_bytes = (vm->regs.rcx & 0xFFFF) * 2;
+
+            // Source descriptor at GDT + 0x10; destination descriptor at GDT + 0x18
+            u64 src_gpa = (u64)gpa_read16(&vm->mem, gdt_gpa + 0x12)
+                        | (((u64)gpa_read8(&vm->mem, gdt_gpa + 0x14)) << 16)
+                        | (((u64)gpa_read8(&vm->mem, gdt_gpa + 0x17)) << 24);
+            u64 dst_gpa = (u64)gpa_read16(&vm->mem, gdt_gpa + 0x1A)
+                        | (((u64)gpa_read8(&vm->mem, gdt_gpa + 0x1C)) << 16)
+                        | (((u64)gpa_read8(&vm->mem, gdt_gpa + 0x1F)) << 24);
+
+            gpa_memmove(&vm->mem, dst_gpa, src_gpa, count_bytes);
+
+            dos_set_r8_hi(&vm->regs.rax, 0x00);
+            _mp_set_cf(vm, 0, 0);
+            return;
+        }
+
+        // AH=88h: Get Extended Memory Size (KB above 1 MB)
+        if (ah == 0x88)
+        {
+            u64 ext_kb = 0;
+            if (vm->mem.ram_size > 0x100000)
+            {
+                ext_kb = (vm->mem.ram_size - 0x100000) / 1024;
+            }
+            if (ext_kb > 0xFC00)
+            {
+                ext_kb = 0xFC00;
+            }
+            dos_set_r16(&vm->regs.rax, (u16)ext_kb);
+            _mp_set_cf(vm, 0, 0);
+            return;
+        }
+
+        // AX=E801h: Get Memory Size for >64M Configurations
+        if (ax == 0xE801)
+        {
+            u64 ext_kb = 0;
+            if (vm->mem.ram_size > 0x100000)
+            {
+                ext_kb = (vm->mem.ram_size - 0x100000) / 1024;
+            }
+            u16 low_kb = (ext_kb > 15360) ? 15360 : (u16)ext_kb;
+            u16 hi_64k = (ext_kb > 15360) ? (u16)((ext_kb - 15360) / 64) : 0;
+
+            dos_set_r16(&vm->regs.rax, low_kb);
+            dos_set_r16(&vm->regs.rbx, hi_64k);
+            dos_set_r16(&vm->regs.rcx, low_kb);
+            dos_set_r16(&vm->regs.rdx, hi_64k);
+            _mp_set_cf(vm, 0, 0);
+            return;
+        }
+
+        // AH=C0h: Get System Configuration Table
+        if (ah == 0xC0)
+        {
+            u64 tbl = DOS_ROM_BASE + DOS_ROM_SYSCONF_OFF;
+            gpa_write16(&vm->mem, tbl + 0, 8);
+            gpa_write8(&vm->mem, tbl + 2, 0xFC); // IBM PC/AT
+            gpa_write8(&vm->mem, tbl + 3, 0x01);
+            gpa_write8(&vm->mem, tbl + 4, 0x00);
+            gpa_write8(&vm->mem, tbl + 5, 0x70); // Slave 8259 + RTC
+            gpa_write8(&vm->mem, tbl + 6, 0x00);
+            gpa_write8(&vm->mem, tbl + 7, 0x00);
+            gpa_write8(&vm->mem, tbl + 8, 0x00);
+            gpa_write8(&vm->mem, tbl + 9, 0x00);
+
+            hv_set_real_seg(&vm->regs.es, DOS_ROM_SEG, 0);
+            dos_set_r16(&vm->regs.rbx, DOS_ROM_SYSCONF_OFF);
+            dos_set_r8_hi(&vm->regs.rax, 0x00);
+            _mp_set_cf(vm, 0, 0);
+            return;
+        }
+
+        // AH=86h: Wait (non-blocking completion)
+        if (ah == 0x86)
+        {
+            dos_set_r8_hi(&vm->regs.rax, 0x00);
+            _mp_set_cf(vm, 0, 0);
+            return;
+        }
+
+        dos_set_r8_hi(&vm->regs.rax, 0x86);
+        _mp_set_cf(vm, 1, 0);
+    }
+
+    // ---- Multiplex INT 2Fh (XMS 3.0 & DPMI 0.90 Discovery) ----
+
+    void dos_int2f(dos_vm_t *vm, dos_mem_psp_t *mp)
+    {
+        if (vm == nullptr || mp == nullptr)
+        {
+            return;
+        }
+
+        u16 ax = (u16)(vm->regs.rax & 0xFFFF);
+
+        if (ax == 0x4300)
+        {
+            // XMS installed
+            dos_set_r8_lo(&vm->regs.rax, 0x80);
+            return;
+        }
+
+        if (ax == 0x4310)
+        {
+            // XMS far-call entry point = F000:0800
+            hv_set_real_seg(&vm->regs.es, DOS_ROM_SEG, 0);
+            dos_set_r16(&vm->regs.rbx, DOS_XMS_STUB_OFF);
+            return;
+        }
+
+        if (ax == 0x1687)
+        {
+            // DPMI 0.90 32-bit host present at F000:0810
+            dos_set_r16(&vm->regs.rax, 0x0000);
+            dos_set_r16(&vm->regs.rbx, 0x0001); // 32-bit apps supported
+            dos_set_r8_lo(&vm->regs.rcx, 0x04);   // 80486
+            dos_set_r16(&vm->regs.rdx, 0x005A); // DPMI 0.90 (0.90 -> 0x00, 90=0x5A)
+            dos_set_r16(&vm->regs.rsi, 0x0000); // 0 host private paragraphs needed
+            hv_set_real_seg(&vm->regs.es, DOS_ROM_SEG, 0);
+            dos_set_r16(&vm->regs.rdi, DOS_DPMI_STUB_OFF);
+            _mp_set_cf(vm, 0, 0);
+            return;
+        }
+
+        if (ax == 0x1686)
+        {
+            // Detect DPMI CPU mode (0 = protected mode, 0x1686 = real mode)
+            dos_set_r16(&vm->regs.rax, (mp->dpmi_active != 0) ? 0x0000 : 0x1686);
+            return;
+        }
+
+        if (ax == 0x1680)
+        {
+            // Release current VM time slice
+            dos_set_r8_lo(&vm->regs.rax, 0x00);
+            return;
+        }
+
+        if (ax == 0x1600)
+        {
+            // Not Windows Enhanced Mode
+            dos_set_r8_lo(&vm->regs.rax, 0x00);
+            return;
+        }
+    }
+
+    // ---- XMS 3.0 Far-Call Entry (F000:0800) ----
+
+    void xms_entry(dos_vm_t *vm, dos_mem_psp_t *mp)
+    {
+        if (vm == nullptr || mp == nullptr)
+        {
+            return;
+        }
+
+        u8 ah = (u8)((vm->regs.rax >> 8) & 0xFF);
+
+        // 00h: Get XMS Version (3.00)
+        if (ah == 0x00)
+        {
+            dos_set_r16(&vm->regs.rax, 0x0300);
+            dos_set_r16(&vm->regs.rbx, 0x0300);
+            dos_set_r16(&vm->regs.rdx, 0x0001); // HMA present
+            return;
+        }
+
+        // 01h: Request HMA
+        if (ah == 0x01)
+        {
+            if (mp->hma_allocated != 0)
+            {
+                dos_set_r16(&vm->regs.rax, 0x0000);
+                dos_set_r8_lo(&vm->regs.rbx, XMS_ERR_HMA_IN_USE);
+            }
+            else
+            {
+                mp->hma_allocated = 1;
+                dos_set_r16(&vm->regs.rax, 0x0001);
+                dos_set_r8_lo(&vm->regs.rbx, 0x00);
+            }
+            return;
+        }
+
+        // 02h: Release HMA
+        if (ah == 0x02)
+        {
+            if (mp->hma_allocated == 0)
+            {
+                dos_set_r16(&vm->regs.rax, 0x0000);
+                dos_set_r8_lo(&vm->regs.rbx, XMS_ERR_HMA_NOT_ALLOC);
+            }
+            else
+            {
+                mp->hma_allocated = 0;
+                dos_set_r16(&vm->regs.rax, 0x0001);
+                dos_set_r8_lo(&vm->regs.rbx, 0x00);
+            }
+            return;
+        }
+
+        // 03h/05h: Enable A20
+        if (ah == 0x03 || ah == 0x05)
+        {
+            vm->mem.a20_enabled = 1;
+            dos_set_r16(&vm->regs.rax, 0x0001);
+            dos_set_r8_lo(&vm->regs.rbx, 0x00);
+            return;
+        }
+
+        // 04h/06h: Disable A20
+        if (ah == 0x04 || ah == 0x06)
+        {
+            vm->mem.a20_enabled = 0;
+            dos_set_r16(&vm->regs.rax, 0x0001);
+            dos_set_r8_lo(&vm->regs.rbx, 0x00);
+            return;
+        }
+
+        // 07h: Query A20
+        if (ah == 0x07)
+        {
+            dos_set_r16(&vm->regs.rax, (u16)vm->mem.a20_enabled);
+            dos_set_r8_lo(&vm->regs.rbx, 0x00);
+            return;
+        }
+
+        // 08h: Query Free Extended Memory (16-bit KB)
+        if (ah == 0x08)
+        {
+            u64 largest = 0;
+            u64 total = _ext_free_stats(mp, &largest);
+            u64 lkb = largest / 1024;
+            u64 tkb = total / 1024;
+            if (lkb > 0xFFFF)
+            {
+                lkb = 0xFFFF;
+            }
+            if (tkb > 0xFFFF)
+            {
+                tkb = 0xFFFF;
+            }
+            dos_set_r16(&vm->regs.rax, (u16)lkb);
+            dos_set_r16(&vm->regs.rdx, (u16)tkb);
+            dos_set_r8_lo(&vm->regs.rbx, (tkb == 0) ? XMS_ERR_OOM : 0x00);
+            return;
+        }
+
+        // 88h: Query Any Free Extended Memory (32-bit KB)
+        if (ah == 0x88)
+        {
+            u64 largest = 0;
+            u64 total = _ext_free_stats(mp, &largest);
+            dos_set_r32(&vm->regs.rax, (u32)(largest / 1024));
+            dos_set_r32(&vm->regs.rdx, (u32)(total / 1024));
+            dos_set_r32(&vm->regs.rcx, (u32)(mp->ext_end_gpa - 1));
+            dos_set_r8_lo(&vm->regs.rbx, (total == 0) ? XMS_ERR_OOM : 0x00);
+            return;
+        }
+
+        // 09h / 89h: Allocate Extended Memory Block (DX or EDX = KB)
+        if (ah == 0x09 || ah == 0x89)
+        {
+            u64 req_kb = (ah == 0x89) ? (vm->regs.rdx & 0xFFFFFFFF) : (vm->regs.rdx & 0xFFFF);
+            u64 req_bytes = req_kb * 1024;
+
+            u32 slot = 0;
+            for (u32 i = 1; i < DOS_MAX_XMS_HANDLES; i++)
+            {
+                if (mp->xms[i].in_use == 0)
+                {
+                    slot = i;
+                    break;
+                }
+            }
+            if (slot == 0)
+            {
+                dos_set_r16(&vm->regs.rax, 0x0000);
+                dos_set_r8_lo(&vm->regs.rbx, XMS_ERR_NO_HANDLES);
+                return;
+            }
+
+            u64 base = 0;
+            if (req_bytes > 0)
+            {
+                base = _ext_alloc(mp, req_bytes);
+                if (base == 0)
+                {
+                    dos_set_r16(&vm->regs.rax, 0x0000);
+                    dos_set_r8_lo(&vm->regs.rbx, XMS_ERR_OOM);
+                    return;
+                }
+                gpa_zero(&vm->mem, base, req_bytes);
+            }
+
+            mp->xms[slot].in_use = 1;
+            mp->xms[slot].lock_count = 0;
+            mp->xms[slot].base_gpa = base;
+            mp->xms[slot].size_bytes = req_bytes;
+
+            dos_set_r16(&vm->regs.rax, 0x0001);
+            dos_set_r16(&vm->regs.rdx, (u16)slot);
+            dos_set_r8_lo(&vm->regs.rbx, 0x00);
+            return;
+        }
+
+        // 0Ah: Free Extended Memory Block (DX = handle)
+        if (ah == 0x0A)
+        {
+            u16 h = (u16)(vm->regs.rdx & 0xFFFF);
+            if (h == 0 || h >= DOS_MAX_XMS_HANDLES || mp->xms[h].in_use == 0)
+            {
+                dos_set_r16(&vm->regs.rax, 0x0000);
+                dos_set_r8_lo(&vm->regs.rbx, XMS_ERR_BAD_HANDLE);
+                return;
+            }
+            if (mp->xms[h].lock_count != 0)
+            {
+                dos_set_r16(&vm->regs.rax, 0x0000);
+                dos_set_r8_lo(&vm->regs.rbx, XMS_ERR_LOCKED);
+                return;
+            }
+            c::memset((u8 *)&mp->xms[h], 0, sizeof(dos_xms_emb_t));
+            dos_set_r16(&vm->regs.rax, 0x0001);
+            dos_set_r8_lo(&vm->regs.rbx, 0x00);
+            return;
+        }
+
+        // 0Bh: Move Extended Memory Block (DS:SI -> 16-byte move struct)
+        if (ah == 0x0B)
+        {
+            u64 s_gpa = _mp_seg_base(mp, &vm->regs.ds) + (vm->regs.rsi & 0xFFFF);
+            u32 len      = gpa_read32(&vm->mem, s_gpa + 0);
+            u16 src_h    = gpa_read16(&vm->mem, s_gpa + 4);
+            u32 src_off  = gpa_read32(&vm->mem, s_gpa + 6);
+            u16 dst_h    = gpa_read16(&vm->mem, s_gpa + 10);
+            u32 dst_off  = gpa_read32(&vm->mem, s_gpa + 12);
+
+            if ((len & 1) != 0)
+            {
+                dos_set_r16(&vm->regs.rax, 0x0000);
+                dos_set_r8_lo(&vm->regs.rbx, XMS_ERR_BAD_LEN);
+                return;
+            }
+
+            u64 src_gpa = 0;
+            if (src_h == 0)
+            {
+                u16 seg = (u16)((src_off >> 16) & 0xFFFF);
+                u16 off = (u16)(src_off & 0xFFFF);
+                src_gpa = seg_off_to_gpa(seg, off);
+            }
+            else
+            {
+                if (src_h >= DOS_MAX_XMS_HANDLES || mp->xms[src_h].in_use == 0)
+                {
+                    dos_set_r16(&vm->regs.rax, 0x0000);
+                    dos_set_r8_lo(&vm->regs.rbx, XMS_ERR_BAD_SRC_HANDLE);
+                    return;
+                }
+                if ((u64)src_off + (u64)len > mp->xms[src_h].size_bytes)
+                {
+                    dos_set_r16(&vm->regs.rax, 0x0000);
+                    dos_set_r8_lo(&vm->regs.rbx, XMS_ERR_BAD_SRC_OFF);
+                    return;
+                }
+                src_gpa = mp->xms[src_h].base_gpa + (u64)src_off;
+            }
+
+            u64 dst_gpa = 0;
+            if (dst_h == 0)
+            {
+                u16 seg = (u16)((dst_off >> 16) & 0xFFFF);
+                u16 off = (u16)(dst_off & 0xFFFF);
+                dst_gpa = seg_off_to_gpa(seg, off);
+            }
+            else
+            {
+                if (dst_h >= DOS_MAX_XMS_HANDLES || mp->xms[dst_h].in_use == 0)
+                {
+                    dos_set_r16(&vm->regs.rax, 0x0000);
+                    dos_set_r8_lo(&vm->regs.rbx, XMS_ERR_BAD_DST_HANDLE);
+                    return;
+                }
+                if ((u64)dst_off + (u64)len > mp->xms[dst_h].size_bytes)
+                {
+                    dos_set_r16(&vm->regs.rax, 0x0000);
+                    dos_set_r8_lo(&vm->regs.rbx, XMS_ERR_BAD_DST_OFF);
+                    return;
+                }
+                dst_gpa = mp->xms[dst_h].base_gpa + (u64)dst_off;
+            }
+
+            gpa_memmove(&vm->mem, dst_gpa, src_gpa, (u64)len);
+
+            dos_set_r16(&vm->regs.rax, 0x0001);
+            dos_set_r8_lo(&vm->regs.rbx, 0x00);
+            return;
+        }
+
+        // 0Ch: Lock EMB (DX = handle -> DX:BX = 32-bit linear base)
+        if (ah == 0x0C)
+        {
+            u16 h = (u16)(vm->regs.rdx & 0xFFFF);
+            if (h == 0 || h >= DOS_MAX_XMS_HANDLES || mp->xms[h].in_use == 0)
+            {
+                dos_set_r16(&vm->regs.rax, 0x0000);
+                dos_set_r8_lo(&vm->regs.rbx, XMS_ERR_BAD_HANDLE);
+                return;
+            }
+            if (mp->xms[h].lock_count >= 255)
+            {
+                dos_set_r16(&vm->regs.rax, 0x0000);
+                dos_set_r8_lo(&vm->regs.rbx, XMS_ERR_LOCK_OVERFLOW);
+                return;
+            }
+            mp->xms[h].lock_count++;
+            u32 addr = (u32)(mp->xms[h].base_gpa & 0xFFFFFFFF);
+            dos_set_r16(&vm->regs.rax, 0x0001);
+            dos_set_r16(&vm->regs.rdx, (u16)((addr >> 16) & 0xFFFF));
+            dos_set_r16(&vm->regs.rbx, (u16)(addr & 0xFFFF));
+            return;
+        }
+
+        // 0Dh: Unlock EMB (DX = handle)
+        if (ah == 0x0D)
+        {
+            u16 h = (u16)(vm->regs.rdx & 0xFFFF);
+            if (h == 0 || h >= DOS_MAX_XMS_HANDLES || mp->xms[h].in_use == 0)
+            {
+                dos_set_r16(&vm->regs.rax, 0x0000);
+                dos_set_r8_lo(&vm->regs.rbx, XMS_ERR_BAD_HANDLE);
+                return;
+            }
+            if (mp->xms[h].lock_count == 0)
+            {
+                dos_set_r16(&vm->regs.rax, 0x0000);
+                dos_set_r8_lo(&vm->regs.rbx, XMS_ERR_NOT_LOCKED);
+                return;
+            }
+            mp->xms[h].lock_count--;
+            dos_set_r16(&vm->regs.rax, 0x0001);
+            dos_set_r8_lo(&vm->regs.rbx, 0x00);
+            return;
+        }
+
+        // 0Eh: Get EMB Handle Information (DX = handle)
+        if (ah == 0x0E)
+        {
+            u16 h = (u16)(vm->regs.rdx & 0xFFFF);
+            if (h == 0 || h >= DOS_MAX_XMS_HANDLES || mp->xms[h].in_use == 0)
+            {
+                dos_set_r16(&vm->regs.rax, 0x0000);
+                dos_set_r8_lo(&vm->regs.rbx, XMS_ERR_BAD_HANDLE);
+                return;
+            }
+            u32 free_h = 0;
+            for (u32 i = 1; i < DOS_MAX_XMS_HANDLES; i++)
+            {
+                if (mp->xms[i].in_use == 0)
+                {
+                    free_h++;
+                }
+            }
+            dos_set_r16(&vm->regs.rax, 0x0001);
+            dos_set_r8_hi(&vm->regs.rbx, (u8)(mp->xms[h].lock_count & 0xFF));
+            dos_set_r8_lo(&vm->regs.rbx, (u8)(free_h & 0xFF));
+            dos_set_r16(&vm->regs.rdx, (u16)((mp->xms[h].size_bytes / 1024) & 0xFFFF));
+            return;
+        }
+
+        // 0Fh: Reallocate EMB (DX = handle, BX = new size KB)
+        if (ah == 0x0F)
+        {
+            u16 h = (u16)(vm->regs.rdx & 0xFFFF);
+            u64 new_bytes = (vm->regs.rbx & 0xFFFF) * 1024;
+            if (h == 0 || h >= DOS_MAX_XMS_HANDLES || mp->xms[h].in_use == 0)
+            {
+                dos_set_r16(&vm->regs.rax, 0x0000);
+                dos_set_r8_lo(&vm->regs.rbx, XMS_ERR_BAD_HANDLE);
+                return;
+            }
+            if (mp->xms[h].lock_count != 0)
+            {
+                dos_set_r16(&vm->regs.rax, 0x0000);
+                dos_set_r8_lo(&vm->regs.rbx, XMS_ERR_LOCKED);
+                return;
+            }
+            u64 old_base = mp->xms[h].base_gpa;
+            u64 old_size = mp->xms[h].size_bytes;
+            if (new_bytes <= old_size)
+            {
+                mp->xms[h].size_bytes = new_bytes;
+                dos_set_r16(&vm->regs.rax, 0x0001);
+                dos_set_r8_lo(&vm->regs.rbx, 0x00);
+                return;
+            }
+
+            u64 new_base = _ext_alloc(mp, new_bytes);
+            if (new_base == 0)
+            {
+                dos_set_r16(&vm->regs.rax, 0x0000);
+                dos_set_r8_lo(&vm->regs.rbx, XMS_ERR_OOM);
+                return;
+            }
+            gpa_zero(&vm->mem, new_base, new_bytes);
+            gpa_memmove(&vm->mem, new_base, old_base, old_size);
+            mp->xms[h].base_gpa = new_base;
+            mp->xms[h].size_bytes = new_bytes;
+            dos_set_r16(&vm->regs.rax, 0x0001);
+            dos_set_r8_lo(&vm->regs.rbx, 0x00);
+            return;
+        }
+
+        // 10h..12h: UMB services (none available)
+        if (ah == 0x10 || ah == 0x11 || ah == 0x12)
+        {
+            dos_set_r16(&vm->regs.rax, 0x0000);
+            dos_set_r8_lo(&vm->regs.rbx, XMS_ERR_NO_UMB);
+            dos_set_r16(&vm->regs.rdx, 0x0000);
+            return;
+        }
+
+        dos_set_r16(&vm->regs.rax, 0x0000);
+        dos_set_r8_lo(&vm->regs.rbx, XMS_ERR_UNIMPL);
+    }
+
+    // ---- DPMI 0.90 Hardware Descriptor Table Helpers & Entry Switch ----
+
+    void _dpmi_write_hw_desc(dos_mem_t *mem, u64 gpa, u32 base, u32 limit, u8 access, u8 flags)
+    {
+        u32 enc_lim = limit;
+        u8  enc_flg = flags & 0x0F;
+        if (enc_lim > 0xFFFFF)
+        {
+            enc_lim = enc_lim >> 12;
+            enc_flg = enc_flg | 0x08; // G=1 (4KB granularity)
+        }
+        gpa_write16(mem, gpa + 0, (u16)(enc_lim & 0xFFFF));
+        gpa_write16(mem, gpa + 2, (u16)(base & 0xFFFF));
+        gpa_write8(mem, gpa + 4, (u8)((base >> 16) & 0xFF));
+        gpa_write8(mem, gpa + 5, access);
+        gpa_write8(mem, gpa + 6, (u8)(((enc_lim >> 16) & 0x0F) | (enc_flg << 4)));
+        gpa_write8(mem, gpa + 7, (u8)((base >> 24) & 0xFF));
+    }
+
+    void _dpmi_sync_ldt_slot(dos_mem_t *mem, dos_mem_psp_t *mp, u32 idx)
+    {
+        if (mem == nullptr || mp == nullptr || idx >= DOS_MAX_DPMI_LDT)
+        {
+            return;
+        }
+        u64 gpa = DOS_DPMI_LDT_GPA + ((u64)idx) * 8;
+        if (mp->ldt[idx].in_use == 0)
+        {
+            gpa_zero(mem, gpa, 8);
+            return;
+        }
+        // Keep DPL=3, S=1, A=1 in guest hardware LDT for true Ring-3 DPMI execution
+        u8 hw_access = (u8)((mp->ldt[idx].access & 0x8F) | 0x71);
+        u8 hw_flags  = (u8)((mp->ldt[idx].flags >> 4) & 0x0F);
+        _dpmi_write_hw_desc(mem, gpa, mp->ldt[idx].base, mp->ldt[idx].limit, hw_access, hw_flags);
+    }
+
+    u16 _dpmi_alloc_ldt_run(dos_mem_t *mem, dos_mem_psp_t *mp, u32 count)
+    {
+        if (count == 0 || count >= DOS_MAX_DPMI_LDT)
+        {
+            return 0;
+        }
+        for (u32 start = 1; start + count <= DOS_MAX_DPMI_LDT; start++)
+        {
+            bool ok = true;
+            for (u32 k = 0; k < count; k++)
+            {
+                if (mp->ldt[start + k].in_use != 0)
+                {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok)
+            {
+                for (u32 k = 0; k < count; k++)
+                {
+                    mp->ldt[start + k].in_use = 1;
+                    mp->ldt[start + k].base = 0;
+                    mp->ldt[start + k].limit = 0xFFFF;
+                    mp->ldt[start + k].access = 0x00F3;
+                    mp->ldt[start + k].flags = 0x0000;
+                    _dpmi_sync_ldt_slot(mem, mp, start + k);
+                }
+                return (u16)((start << 3) | 7);
+            }
+        }
+        return 0;
+    }
+
+    i32 _dpmi_sel_to_idx(dos_mem_psp_t *mp, u16 sel)
+    {
+        if (mp == nullptr || (sel & 4) == 0)
+        {
+            return -1;
+        }
+        u32 idx = (u32)(sel >> 3);
+        if (idx == 0 || idx >= DOS_MAX_DPMI_LDT || mp->ldt[idx].in_use == 0)
+        {
+            return -1;
+        }
+        return (i32)idx;
+    }
+
+    void _dpmi_init_pm_tables(dos_vm_t *vm, dos_mem_psp_t *mp)
+    {
+        // Build guest GDT at DOS_DPMI_GDT_GPA (6 entries, Ring 3 DPL=3 ROM/flat descriptors)
+        gpa_zero(&vm->mem, DOS_DPMI_GDT_GPA, 64);
+        // 0x08 (sel 0x0B): flat 32-bit Ring 3 code
+        _dpmi_write_hw_desc(&vm->mem, DOS_DPMI_GDT_GPA + 0x08, 0, 0xFFFFFFFF, 0xFB, 0x0C);
+        // 0x10 (sel 0x13): flat 32-bit Ring 3 data
+        _dpmi_write_hw_desc(&vm->mem, DOS_DPMI_GDT_GPA + 0x10, 0, 0xFFFFFFFF, 0xF3, 0x0C);
+        // 0x18 (sel 0x1B): 16-bit Ring 3 ROM stub code (base 0xF0000, limit 0xFFFF)
+        _dpmi_write_hw_desc(&vm->mem, DOS_DPMI_GDT_GPA + 0x18, DOS_ROM_BASE, 0xFFFF, 0xFB, 0x00);
+        // 0x20: LDT descriptor (base DOS_DPMI_LDT_GPA, limit 2047)
+        _dpmi_write_hw_desc(&vm->mem, DOS_DPMI_GDT_GPA + 0x20, DOS_DPMI_LDT_GPA,
+                            (DOS_MAX_DPMI_LDT * 8) - 1, 0x82, 0x00);
+        // 0x28: 32-bit busy TSS
+        gpa_zero(&vm->mem, DOS_DPMI_TSS_GPA, 128);
+        _dpmi_write_hw_desc(&vm->mem, DOS_DPMI_GDT_GPA + 0x28, DOS_DPMI_TSS_GPA, 0x67, 0x8B, 0x00);
+
+        // Zero hardware LDT
+        gpa_zero(&vm->mem, DOS_DPMI_LDT_GPA, DOS_MAX_DPMI_LDT * 8);
+
+        // Build 32-bit PM IDT at DOS_DPMI_IDT_GPA (256 Ring-3 interrupt gates -> selector 0x0B)
+        gpa_zero(&vm->mem, DOS_DPMI_IDT_GPA, 256 * 8);
+        for (u32 vec = 0; vec < 256; vec++)
+        {
+            u32 target = (vec == 0x31)
+                ? (DOS_ROM_BASE + DOS_DPMI_INT31_OFF)
+                : (DOS_ROM_BASE + vec * 8);
+            u64 iga = DOS_DPMI_IDT_GPA + ((u64)vec) * 8;
+            gpa_write16(&vm->mem, iga + 0, (u16)(target & 0xFFFF));
+            gpa_write16(&vm->mem, iga + 2, 0x000B);
+            gpa_write8(&vm->mem, iga + 4, 0x00);
+            gpa_write8(&vm->mem, iga + 5, 0xEE); // 32-bit interrupt gate, P=1, DPL=3
+            gpa_write16(&vm->mem, iga + 6, (u16)((target >> 16) & 0xFFFF));
+
+            mp->pm_int_sel[vec] = 0x000B;
+            mp->pm_int_off[vec] = target;
+            if (vec < 32)
+            {
+                mp->pm_exc_sel[vec] = 0x000B;
+                mp->pm_exc_off[vec] = target;
+            }
+        }
+    }
+
+    void dpmi_entry_switch(dos_vm_t *vm, dos_mem_psp_t *mp)
+    {
+        if (vm == nullptr || mp == nullptr)
+        {
+            return;
+        }
+
+        c::dbg_log("DOS:DPMI:ENTER\r\n");
+
+        mp->dpmi_active = 1;
+        mp->dpmi_32bit = (u32)(vm->regs.rax & 1);
+        mp->dpmi_vif = 1;
+
+        c::memset((u8 *)&mp->ldt[0], 0, sizeof(dos_dpmi_desc_t) * DOS_MAX_DPMI_LDT);
+        _dpmi_init_pm_tables(vm, mp);
+
+        // Read caller's return CS from real-mode far call frame at SS:SP + 2
+        u64 old_ss_base = _mp_seg_base(mp, &vm->regs.ss);
+        u16 ret_cs_rm   = gpa_read16(&vm->mem, old_ss_base + (vm->regs.rsp & 0xFFFF) + 2);
+        u16 old_ds_rm   = vm->regs.ds.selector;
+        u16 old_ss_rm   = vm->regs.ss.selector;
+        u16 psp_rm      = (mp->cur_psp_seg != 0) ? mp->cur_psp_seg : vm->regs.es.selector;
+
+        u16 cs_sel  = _dpmi_alloc_ldt_run(&vm->mem, mp, 1);
+        u16 ds_sel  = _dpmi_alloc_ldt_run(&vm->mem, mp, 1);
+        u16 ss_sel  = _dpmi_alloc_ldt_run(&vm->mem, mp, 1);
+        u16 psp_sel = _dpmi_alloc_ldt_run(&vm->mem, mp, 1);
+
+        u32 cs_i  = (u32)(cs_sel >> 3);
+        u32 ds_i  = (u32)(ds_sel >> 3);
+        u32 ss_i  = (u32)(ss_sel >> 3);
+        u32 psp_i = (u32)(psp_sel >> 3);
+
+        mp->ldt[cs_i].base   = ((u32)ret_cs_rm) << 4;
+        mp->ldt[cs_i].limit  = 0xFFFF;
+        mp->ldt[cs_i].access = 0x00FB;
+        mp->ldt[cs_i].flags  = 0x0000;
+        _dpmi_sync_ldt_slot(&vm->mem, mp, cs_i);
+
+        mp->ldt[ds_i].base   = ((u32)old_ds_rm) << 4;
+        mp->ldt[ds_i].limit  = 0xFFFF;
+        mp->ldt[ds_i].access = 0x00F3;
+        mp->ldt[ds_i].flags  = 0x0000;
+        _dpmi_sync_ldt_slot(&vm->mem, mp, ds_i);
+
+        mp->ldt[ss_i].base   = ((u32)old_ss_rm) << 4;
+        mp->ldt[ss_i].limit  = 0xFFFF;
+        mp->ldt[ss_i].access = 0x00F3;
+        mp->ldt[ss_i].flags  = 0x0000;
+        _dpmi_sync_ldt_slot(&vm->mem, mp, ss_i);
+
+        mp->ldt[psp_i].base   = ((u32)psp_rm) << 4;
+        mp->ldt[psp_i].limit  = 0x00FF;
+        mp->ldt[psp_i].access = 0x00F3;
+        mp->ldt[psp_i].flags  = 0x0000;
+        _dpmi_sync_ldt_slot(&vm->mem, mp, psp_i);
+
+        // Convert PSP:002Ch environment segment into an LDT selector per DPMI 0.90 spec
+        if (psp_rm != 0)
+        {
+            u64 psp_gpa = ((u64)psp_rm) << 4;
+            u16 env_rm = gpa_read16(&vm->mem, psp_gpa + 0x2C);
+            if (env_rm != 0)
+            {
+                u16 env_sel = _dpmi_alloc_ldt_run(&vm->mem, mp, 1);
+                if (env_sel != 0)
+                {
+                    u32 env_i = (u32)(env_sel >> 3);
+                    mp->ldt[env_i].base   = ((u32)env_rm) << 4;
+                    mp->ldt[env_i].limit  = 0xFFFF;
+                    mp->ldt[env_i].access = 0x00F3;
+                    mp->ldt[env_i].flags  = 0x0000;
+                    _dpmi_sync_ldt_slot(&vm->mem, mp, env_i);
+                    gpa_write16(&vm->mem, psp_gpa + 0x2C, env_sel);
+                }
+            }
+        }
+
+        // Patch stacked return CS on far-call stack so RETF loads cs_sel from LDT
+        gpa_write16(&vm->mem, old_ss_base + (vm->regs.rsp & 0xFFFF) + 2, cs_sel);
+
+        // Configure guest Protected Mode system tables and Ring-3 segment caches
+        vm->regs.gdtr_base  = DOS_DPMI_GDT_GPA;
+        vm->regs.gdtr_limit = 0x002F;
+        vm->regs.idtr_base  = DOS_DPMI_IDT_GPA;
+        vm->regs.idtr_limit = 0x07FF;
+
+        vm->regs.ldtr.selector = 0x0020;
+        vm->regs.ldtr.base     = DOS_DPMI_LDT_GPA;
+        vm->regs.ldtr.limit    = (DOS_MAX_DPMI_LDT * 8) - 1;
+        vm->regs.ldtr.access   = 0x0082;
+
+        vm->regs.tr.selector = 0x0028;
+        vm->regs.tr.base     = DOS_DPMI_TSS_GPA;
+        vm->regs.tr.limit    = 0x0067;
+        vm->regs.tr.access   = 0x008B;
+
+        // Current CS executes RETF from 16-bit Ring-3 ROM descriptor 0x1B
+        vm->regs.cs.selector = 0x001B;
+        vm->regs.cs.base     = DOS_ROM_BASE;
+        vm->regs.cs.limit    = 0xFFFF;
+        vm->regs.cs.access   = 0x00FB;
+
+        vm->regs.ds.selector = ds_sel;
+        vm->regs.ds.base     = (u64)mp->ldt[ds_i].base;
+        vm->regs.ds.limit    = mp->ldt[ds_i].limit;
+        vm->regs.ds.access   = 0x00F3;
+
+        vm->regs.es.selector = psp_sel;
+        vm->regs.es.base     = (u64)mp->ldt[psp_i].base;
+        vm->regs.es.limit    = mp->ldt[psp_i].limit;
+        vm->regs.es.access   = 0x00F3;
+
+        vm->regs.ss.selector = ss_sel;
+        vm->regs.ss.base     = (u64)mp->ldt[ss_i].base;
+        vm->regs.ss.limit    = mp->ldt[ss_i].limit;
+        vm->regs.ss.access   = 0x00F3;
+
+        vm->regs.fs.selector = 0;
+        vm->regs.fs.base     = 0;
+        vm->regs.fs.limit    = 0;
+        vm->regs.fs.access   = 0x10000;
+
+        vm->regs.gs.selector = 0;
+        vm->regs.gs.base     = 0;
+        vm->regs.gs.limit    = 0;
+        vm->regs.gs.access   = 0x10000;
+
+        vm->regs.cr0 = vm->regs.cr0 | 1; // Enable Protected Mode (PE=1)
+        vm->regs.rflags = (vm->regs.rflags & (~((u64)1))) | 0x3000; // CF=0, IOPL=3
+        vm->regs.rip = DOS_DPMI_STUB_OFF + 3; // Advance past 3-byte VMCALL/VMMCALL to RETF
+        dos_set_r16(&vm->regs.rax, 0x0000);
+    }
+
+    // ---- DPMI 0.90 INT 31h Services ----
+
+    void dpmi_int31(dos_vm_t *vm, dos_mem_psp_t *mp)
+    {
+        if (vm == nullptr || mp == nullptr)
+        {
+            return;
+        }
+
+        u16 ax = (u16)(vm->regs.rax & 0xFFFF);
+        u32 pm32 = mp->dpmi_32bit;
+
+        // Detect whether the caller's CS is a 32-bit (D/B=1) or 16-bit (D/B=0) code segment.
+        // 32-bit DPMI clients like DOS/4GW execute their early init in 16-bit PM code segments
+        // where only DI/DX (low 16 bits) are initialized while high 16 bits of EDI/EDX may hold
+        // stale values (e.g. 0x000Fxxxx from 0306h).
+        u32 caller32 = pm32;
+        if ((vm->regs.cr0 & 1) != 0)
+        {
+            u64 sp_off = ((vm->regs.ss.access & 0x4000) != 0)
+                ? (vm->regs.rsp & 0xFFFFFFFF)
+                : (vm->regs.rsp & 0xFFFF);
+            u16 caller_cs = (u16)(gpa_read32(&vm->mem, vm->regs.ss.base + sp_off + 4) & 0xFFFF);
+            caller32 = _dpmi_sel_is_32(mp, caller_cs, pm32);
+        }
+        u64 edi_off = (caller32 != 0 && vm->regs.es.limit > 0xFFFF)
+            ? (vm->regs.rdi & 0xFFFFFFFF)
+            : (vm->regs.rdi & 0xFFFF);
+
+        // 0000h: Allocate LDT Descriptors (CX = count -> AX = base selector)
+        if (ax == 0x0000)
+        {
+            u32 cnt = (u32)(vm->regs.rcx & 0xFFFF);
+            u16 sel = _dpmi_alloc_ldt_run(&vm->mem, mp, cnt);
+            if (sel == 0)
+            {
+                dos_set_r16(&vm->regs.rax, DPMI_ERR_NO_DESCS);
+                _mp_set_cf(vm, 1, pm32);
+                return;
+            }
+            dos_set_r16(&vm->regs.rax, sel);
+            _mp_set_cf(vm, 0, pm32);
+            return;
+        }
+
+        // 0001h: Free LDT Descriptor (BX = selector)
+        if (ax == 0x0001)
+        {
+            i32 idx = _dpmi_sel_to_idx(mp, (u16)(vm->regs.rbx & 0xFFFF));
+            if (idx < 0)
+            {
+                dos_set_r16(&vm->regs.rax, DPMI_ERR_INVALID_SEL);
+                _mp_set_cf(vm, 1, pm32);
+                return;
+            }
+            c::memset((u8 *)&mp->ldt[idx], 0, sizeof(dos_dpmi_desc_t));
+            _dpmi_sync_ldt_slot(&vm->mem, mp, (u32)idx);
+            _mp_set_cf(vm, 0, pm32);
+            return;
+        }
+
+        // 0002h: Segment to Descriptor (BX = real-mode seg -> AX = selector)
+        if (ax == 0x0002)
+        {
+            u32 seg_base = ((u32)(vm->regs.rbx & 0xFFFF)) << 4;
+            for (u32 i = 1; i < DOS_MAX_DPMI_LDT; i++)
+            {
+                if (mp->ldt[i].in_use != 0 && mp->ldt[i].base == seg_base &&
+                    mp->ldt[i].limit == 0xFFFF && (mp->ldt[i].access & 0x08) == 0)
+                {
+                    dos_set_r16(&vm->regs.rax, (u16)((i << 3) | 7));
+                    _mp_set_cf(vm, 0, pm32);
+                    return;
+                }
+            }
+            u16 sel = _dpmi_alloc_ldt_run(&vm->mem, mp, 1);
+            if (sel == 0)
+            {
+                dos_set_r16(&vm->regs.rax, DPMI_ERR_NO_DESCS);
+                _mp_set_cf(vm, 1, pm32);
+                return;
+            }
+            u32 idx = (u32)(sel >> 3);
+            mp->ldt[idx].base = seg_base;
+            mp->ldt[idx].limit = 0xFFFF;
+            mp->ldt[idx].access = 0x00F3;
+            mp->ldt[idx].flags = 0x0000;
+            _dpmi_sync_ldt_slot(&vm->mem, mp, idx);
+            dos_set_r16(&vm->regs.rax, sel);
+            _mp_set_cf(vm, 0, pm32);
+            return;
+        }
+
+        // 0003h: Get Selector Increment Value
+        if (ax == 0x0003)
+        {
+            dos_set_r16(&vm->regs.rax, 0x0008);
+            _mp_set_cf(vm, 0, pm32);
+            return;
+        }
+
+        // 0006h: Get Segment Base Address (BX = sel -> CX:DX)
+        if (ax == 0x0006)
+        {
+            i32 idx = _dpmi_sel_to_idx(mp, (u16)(vm->regs.rbx & 0xFFFF));
+            if (idx < 0)
+            {
+                dos_set_r16(&vm->regs.rax, DPMI_ERR_INVALID_SEL);
+                _mp_set_cf(vm, 1, pm32);
+                return;
+            }
+            u32 base = mp->ldt[idx].base;
+            dos_set_r16(&vm->regs.rcx, (u16)((base >> 16) & 0xFFFF));
+            dos_set_r16(&vm->regs.rdx, (u16)(base & 0xFFFF));
+            _mp_set_cf(vm, 0, pm32);
+            return;
+        }
+
+        // 0007h: Set Segment Base Address (BX = sel, CX:DX = base)
+        if (ax == 0x0007)
+        {
+            i32 idx = _dpmi_sel_to_idx(mp, (u16)(vm->regs.rbx & 0xFFFF));
+            if (idx < 0)
+            {
+                dos_set_r16(&vm->regs.rax, DPMI_ERR_INVALID_SEL);
+                _mp_set_cf(vm, 1, pm32);
+                return;
+            }
+            u32 base = (((u32)(vm->regs.rcx & 0xFFFF)) << 16) | (u32)(vm->regs.rdx & 0xFFFF);
+            mp->ldt[idx].base = base;
+            _dpmi_sync_ldt_slot(&vm->mem, mp, (u32)idx);
+            _mp_set_cf(vm, 0, pm32);
+            return;
+        }
+
+        // 0008h: Set Segment Limit (BX = sel, CX:DX = limit)
+        if (ax == 0x0008)
+        {
+            i32 idx = _dpmi_sel_to_idx(mp, (u16)(vm->regs.rbx & 0xFFFF));
+            if (idx < 0)
+            {
+                dos_set_r16(&vm->regs.rax, DPMI_ERR_INVALID_SEL);
+                _mp_set_cf(vm, 1, pm32);
+                return;
+            }
+            u32 lim = (((u32)(vm->regs.rcx & 0xFFFF)) << 16) | (u32)(vm->regs.rdx & 0xFFFF);
+            mp->ldt[idx].limit = lim;
+            _dpmi_sync_ldt_slot(&vm->mem, mp, (u32)idx);
+            _mp_set_cf(vm, 0, pm32);
+            return;
+        }
+
+        // 0009h: Set Descriptor Access Rights (BX = sel, CX = access/flags)
+        if (ax == 0x0009)
+        {
+            i32 idx = _dpmi_sel_to_idx(mp, (u16)(vm->regs.rbx & 0xFFFF));
+            if (idx < 0)
+            {
+                dos_set_r16(&vm->regs.rax, DPMI_ERR_INVALID_SEL);
+                _mp_set_cf(vm, 1, pm32);
+                return;
+            }
+            u16 cx = (u16)(vm->regs.rcx & 0xFFFF);
+            mp->ldt[idx].access = (u16)((cx & 0x8F) | 0x71);
+            mp->ldt[idx].flags  = (u16)((cx >> 8) & 0xFF);
+            _dpmi_sync_ldt_slot(&vm->mem, mp, (u32)idx);
+            _mp_set_cf(vm, 0, pm32);
+            return;
+        }
+
+        // 000Ah: Create Alias Descriptor (BX = sel -> AX = new data selector)
+        if (ax == 0x000A)
+        {
+            i32 src_i = _dpmi_sel_to_idx(mp, (u16)(vm->regs.rbx & 0xFFFF));
+            if (src_i < 0)
+            {
+                dos_set_r16(&vm->regs.rax, DPMI_ERR_INVALID_SEL);
+                _mp_set_cf(vm, 1, pm32);
+                return;
+            }
+            u16 sel = _dpmi_alloc_ldt_run(&vm->mem, mp, 1);
+            if (sel == 0)
+            {
+                dos_set_r16(&vm->regs.rax, DPMI_ERR_NO_DESCS);
+                _mp_set_cf(vm, 1, pm32);
+                return;
+            }
+            u32 dst_i = (u32)(sel >> 3);
+            mp->ldt[dst_i].base   = mp->ldt[src_i].base;
+            mp->ldt[dst_i].limit  = mp->ldt[src_i].limit;
+            mp->ldt[dst_i].access = 0x00F3;
+            mp->ldt[dst_i].flags  = mp->ldt[src_i].flags;
+            _dpmi_sync_ldt_slot(&vm->mem, mp, dst_i);
+            dos_set_r16(&vm->regs.rax, sel);
+            _mp_set_cf(vm, 0, pm32);
+            return;
+        }
+
+        // 000Bh: Get Descriptor (BX = sel, ES:(E)DI -> 8-byte descriptor)
+        if (ax == 0x000B)
+        {
+            i32 idx = _dpmi_sel_to_idx(mp, (u16)(vm->regs.rbx & 0xFFFF));
+            if (idx < 0)
+            {
+                dos_set_r16(&vm->regs.rax, DPMI_ERR_INVALID_SEL);
+                _mp_set_cf(vm, 1, pm32);
+                return;
+            }
+            u64 dst_gpa = _mp_seg_base(mp, &vm->regs.es) + edi_off;
+            u8 acc = (u8)((mp->ldt[idx].access & 0x8F) | 0x71);
+            u8 flg = (u8)((mp->ldt[idx].flags >> 4) & 0x0F);
+            _dpmi_write_hw_desc(&vm->mem, dst_gpa, mp->ldt[idx].base, mp->ldt[idx].limit, acc, flg);
+            _mp_set_cf(vm, 0, pm32);
+            return;
+        }
+
+        // 000Ch: Set Descriptor (BX = sel, ES:(E)DI -> 8-byte descriptor)
+        if (ax == 0x000C)
+        {
+            i32 idx = _dpmi_sel_to_idx(mp, (u16)(vm->regs.rbx & 0xFFFF));
+            if (idx < 0)
+            {
+                dos_set_r16(&vm->regs.rax, DPMI_ERR_INVALID_SEL);
+                _mp_set_cf(vm, 1, pm32);
+                return;
+            }
+            u64 src_gpa = _mp_seg_base(mp, &vm->regs.es) + edi_off;
+            u16 lim_lo = gpa_read16(&vm->mem, src_gpa + 0);
+            u16 bas_lo = gpa_read16(&vm->mem, src_gpa + 2);
+            u8  bas_mi = gpa_read8(&vm->mem, src_gpa + 4);
+            u8  acc    = gpa_read8(&vm->mem, src_gpa + 5);
+            u8  lim_fl = gpa_read8(&vm->mem, src_gpa + 6);
+            u8  bas_hi = gpa_read8(&vm->mem, src_gpa + 7);
+
+            u32 base = (u32)bas_lo | (((u32)bas_mi) << 16) | (((u32)bas_hi) << 24);
+            u32 lim  = (u32)lim_lo | (((u32)(lim_fl & 0x0F)) << 16);
+            if ((lim_fl & 0x80) != 0)
+            {
+                lim = (lim << 12) | 0xFFF;
+            }
+            mp->ldt[idx].base   = base;
+            mp->ldt[idx].limit  = lim;
+            mp->ldt[idx].access = (u16)((acc & 0x8F) | 0x71);
+            mp->ldt[idx].flags  = (u16)(lim_fl & 0xF0);
+            _dpmi_sync_ldt_slot(&vm->mem, mp, (u32)idx);
+            _mp_set_cf(vm, 0, pm32);
+            return;
+        }
+
+        // 000Dh: Allocate Specific LDT Descriptor (BX = sel)
+        if (ax == 0x000D)
+        {
+            u16 sel = (u16)(vm->regs.rbx & 0xFFFF);
+            u32 idx = (u32)(sel >> 3);
+            if ((sel & 4) == 0 || idx == 0 || idx >= DOS_MAX_DPMI_LDT)
+            {
+                dos_set_r16(&vm->regs.rax, DPMI_ERR_INVALID_SEL);
+                _mp_set_cf(vm, 1, pm32);
+                return;
+            }
+            if (mp->ldt[idx].in_use != 0)
+            {
+                dos_set_r16(&vm->regs.rax, DPMI_ERR_NO_DESCS);
+                _mp_set_cf(vm, 1, pm32);
+                return;
+            }
+            mp->ldt[idx].in_use = 1;
+            mp->ldt[idx].base   = 0;
+            mp->ldt[idx].limit  = 0xFFFF;
+            mp->ldt[idx].access = 0x00F3;
+            mp->ldt[idx].flags  = 0x0000;
+            _dpmi_sync_ldt_slot(&vm->mem, mp, idx);
+            _mp_set_cf(vm, 0, pm32);
+            return;
+        }
+
+        // 0100h: Allocate DOS Conventional Memory Block (BX = paras -> AX=seg, DX=sel)
+        if (ax == 0x0100)
+        {
+            u16 paras = (u16)(vm->regs.rbx & 0xFFFF);
+            u16 max_avail = 0;
+            u16 seg = mcb_alloc(&vm->mem, mp, paras, mp->cur_psp_seg, &max_avail);
+            if (seg == 0)
+            {
+                dos_set_r16(&vm->regs.rax, DOS_ERR_NO_MEMORY);
+                dos_set_r16(&vm->regs.rbx, max_avail);
+                _mp_set_cf(vm, 1, pm32);
+                return;
+            }
+            u16 sel = _dpmi_alloc_ldt_run(&vm->mem, mp, 1);
+            if (sel == 0)
+            {
+                mcb_free(&vm->mem, seg);
+                dos_set_r16(&vm->regs.rax, DPMI_ERR_NO_DESCS);
+                _mp_set_cf(vm, 1, pm32);
+                return;
+            }
+            u32 idx = (u32)(sel >> 3);
+            mp->ldt[idx].base   = ((u32)seg) << 4;
+            mp->ldt[idx].limit  = (((u32)paras) * 16 > 0) ? (((u32)paras) * 16 - 1) : 0;
+            mp->ldt[idx].access = 0x00F3;
+            mp->ldt[idx].flags  = 0x0000;
+            _dpmi_sync_ldt_slot(&vm->mem, mp, idx);
+
+            dos_set_r16(&vm->regs.rax, seg);
+            dos_set_r16(&vm->regs.rdx, sel);
+            _mp_set_cf(vm, 0, pm32);
+            return;
+        }
+
+        // 0101h: Free DOS Conventional Memory Block (DX = selector)
+        if (ax == 0x0101)
+        {
+            i32 idx = _dpmi_sel_to_idx(mp, (u16)(vm->regs.rdx & 0xFFFF));
+            if (idx < 0)
+            {
+                dos_set_r16(&vm->regs.rax, DPMI_ERR_INVALID_SEL);
+                _mp_set_cf(vm, 1, pm32);
+                return;
+            }
+            u16 seg = (u16)(mp->ldt[idx].base >> 4);
+            i32 frc = mcb_free(&vm->mem, seg);
+            c::memset((u8 *)&mp->ldt[idx], 0, sizeof(dos_dpmi_desc_t));
+            _dpmi_sync_ldt_slot(&vm->mem, mp, (u32)idx);
+            if (frc != DOS_ERR_OK)
+            {
+                dos_set_r16(&vm->regs.rax, (u16)frc);
+                _mp_set_cf(vm, 1, pm32);
+                return;
+            }
+            _mp_set_cf(vm, 0, pm32);
+            return;
+        }
+
+        // 0102h: Resize DOS Conventional Memory Block (BX = new paras, DX = sel)
+        if (ax == 0x0102)
+        {
+            i32 idx = _dpmi_sel_to_idx(mp, (u16)(vm->regs.rdx & 0xFFFF));
+            if (idx < 0)
+            {
+                dos_set_r16(&vm->regs.rax, DPMI_ERR_INVALID_SEL);
+                _mp_set_cf(vm, 1, pm32);
+                return;
+            }
+            u16 seg = (u16)(mp->ldt[idx].base >> 4);
+            u16 new_paras = (u16)(vm->regs.rbx & 0xFFFF);
+            u16 max_avail = 0;
+            i32 rrc = mcb_resize(&vm->mem, seg, new_paras, &max_avail);
+            if (rrc != DOS_ERR_OK)
+            {
+                dos_set_r16(&vm->regs.rax, (u16)rrc);
+                dos_set_r16(&vm->regs.rbx, max_avail);
+                _mp_set_cf(vm, 1, pm32);
+                return;
+            }
+            mp->ldt[idx].limit = (((u32)new_paras) * 16 > 0) ? (((u32)new_paras) * 16 - 1) : 0;
+            _dpmi_sync_ldt_slot(&vm->mem, mp, (u32)idx);
+            _mp_set_cf(vm, 0, pm32);
+            return;
+        }
+
+        // 0200h: Get Real Mode Interrupt Vector (BL = int -> CX:DX)
+        if (ax == 0x0200)
+        {
+            u8 vec = (u8)(vm->regs.rbx & 0xFF);
+            u64 ivt = ((u64)vec) * 4;
+            dos_set_r16(&vm->regs.rdx, gpa_read16(&vm->mem, ivt + 0));
+            dos_set_r16(&vm->regs.rcx, gpa_read16(&vm->mem, ivt + 2));
+            _mp_set_cf(vm, 0, pm32);
+            return;
+        }
+
+        // 0201h: Set Real Mode Interrupt Vector (BL = int, CX:DX)
+        if (ax == 0x0201)
+        {
+            u8 vec = (u8)(vm->regs.rbx & 0xFF);
+            u64 ivt = ((u64)vec) * 4;
+            gpa_write16(&vm->mem, ivt + 0, (u16)(vm->regs.rdx & 0xFFFF));
+            gpa_write16(&vm->mem, ivt + 2, (u16)(vm->regs.rcx & 0xFFFF));
+            _mp_set_cf(vm, 0, pm32);
+            return;
+        }
+
+        // 0202h: Get Processor Exception Handler Vector (BL = 0..31 -> CX:(E)DX)
+        if (ax == 0x0202)
+        {
+            u8 exc = (u8)(vm->regs.rbx & 0xFF);
+            if (exc >= 32)
+            {
+                dos_set_r16(&vm->regs.rax, DPMI_ERR_INVALID_VAL);
+                _mp_set_cf(vm, 1, pm32);
+                return;
+            }
+            dos_set_r16(&vm->regs.rcx, mp->pm_exc_sel[exc]);
+            if (pm32 != 0)
+            {
+                dos_set_r32(&vm->regs.rdx, mp->pm_exc_off[exc]);
+            }
+            else
+            {
+                dos_set_r16(&vm->regs.rdx, (u16)(mp->pm_exc_off[exc] & 0xFFFF));
+            }
+            _mp_set_cf(vm, 0, pm32);
+            return;
+        }
+
+        // 0203h: Set Processor Exception Handler Vector (BL = 0..31, CX:(E)DX)
+        // Stored separately from PM hardware/software interrupt IDT gates (0205h) so
+        // exception 0x08 (#DF) never clobbers IRQ 0 (vector 0x08).
+        if (ax == 0x0203)
+        {
+            u8 exc = (u8)(vm->regs.rbx & 0xFF);
+            if (exc >= 32)
+            {
+                dos_set_r16(&vm->regs.rax, DPMI_ERR_INVALID_VAL);
+                _mp_set_cf(vm, 1, pm32);
+                return;
+            }
+            u16 sel = (u16)(vm->regs.rcx & 0xFFFF);
+            u32 tgt32 = _dpmi_sel_is_32(mp, sel, pm32);
+            u32 off = (tgt32 != 0) ? (u32)(vm->regs.rdx & 0xFFFFFFFF) : (u32)(vm->regs.rdx & 0xFFFF);
+            mp->pm_exc_sel[exc] = sel;
+            mp->pm_exc_off[exc] = off;
+            _mp_set_cf(vm, 0, pm32);
+            return;
+        }
+
+        // 0204h: Get Protected Mode Interrupt Vector (BL -> CX:(E)DX)
+        if (ax == 0x0204)
+        {
+            u8 vec = (u8)(vm->regs.rbx & 0xFF);
+            dos_set_r16(&vm->regs.rcx, mp->pm_int_sel[vec]);
+            if (pm32 != 0)
+            {
+                dos_set_r32(&vm->regs.rdx, mp->pm_int_off[vec]);
+            }
+            else
+            {
+                dos_set_r16(&vm->regs.rdx, (u16)(mp->pm_int_off[vec] & 0xFFFF));
+            }
+            _mp_set_cf(vm, 0, pm32);
+            return;
+        }
+
+        // 0205h: Set Protected Mode Interrupt Vector (BL, CX:(E)DX)
+        if (ax == 0x0205)
+        {
+            u8 vec = (u8)(vm->regs.rbx & 0xFF);
+            u16 sel = (u16)(vm->regs.rcx & 0xFFFF);
+            u32 tgt32 = _dpmi_sel_is_32(mp, sel, pm32);
+            u32 off = (tgt32 != 0) ? (u32)(vm->regs.rdx & 0xFFFFFFFF) : (u32)(vm->regs.rdx & 0xFFFF);
+            mp->pm_int_sel[vec] = sel;
+            mp->pm_int_off[vec] = off;
+
+            // Update hardware PM IDT gate (DPL=3 for Ring-3 invocation)
+            u16 gate_sel = ((sel & 4) != 0) ? (u16)(sel | 3) : sel;
+            u64 iga = DOS_DPMI_IDT_GPA + ((u64)vec) * 8;
+            gpa_write16(&vm->mem, iga + 0, (u16)(off & 0xFFFF));
+            gpa_write16(&vm->mem, iga + 2, gate_sel);
+            gpa_write8(&vm->mem, iga + 4, 0x00);
+            gpa_write8(&vm->mem, iga + 5, 0xEE);
+            gpa_write16(&vm->mem, iga + 6, (u16)((off >> 16) & 0xFFFF));
+            _mp_set_cf(vm, 0, pm32);
+            return;
+        }
+
+        // 0300h / 0301h / 0302h: Simulate RM Interrupt / Call RM Procedure (RETF / IRET)
+        if (ax == 0x0300 || ax == 0x0301 || ax == 0x0302)
+        {
+            u8  vec = (u8)(vm->regs.rbx & 0xFF);
+            u16 copy_words = (u16)(vm->regs.rcx & 0xFFFF);
+            u64 rmc_gpa = _mp_seg_base(mp, &vm->regs.es) + edi_off;
+
+            dos_regs_t saved;
+            c::memcpy((u8 *)&saved, (u8 *)&vm->regs, sizeof(dos_regs_t));
+
+            // Load real-mode register image from 50-byte DPMI call struct
+            vm->regs.rdi    = (u64)gpa_read32(&vm->mem, rmc_gpa + 0x00);
+            vm->regs.rsi    = (u64)gpa_read32(&vm->mem, rmc_gpa + 0x04);
+            vm->regs.rbp    = (u64)gpa_read32(&vm->mem, rmc_gpa + 0x08);
+            vm->regs.rbx    = (u64)gpa_read32(&vm->mem, rmc_gpa + 0x10);
+            vm->regs.rdx    = (u64)gpa_read32(&vm->mem, rmc_gpa + 0x14);
+            vm->regs.rcx    = (u64)gpa_read32(&vm->mem, rmc_gpa + 0x18);
+            vm->regs.rax    = (u64)gpa_read32(&vm->mem, rmc_gpa + 0x1C);
+            u16 rm_flags    = gpa_read16(&vm->mem, rmc_gpa + 0x20);
+            u16 rm_es       = gpa_read16(&vm->mem, rmc_gpa + 0x22);
+            u16 rm_ds       = gpa_read16(&vm->mem, rmc_gpa + 0x24);
+            u16 rm_fs       = gpa_read16(&vm->mem, rmc_gpa + 0x26);
+            u16 rm_gs       = gpa_read16(&vm->mem, rmc_gpa + 0x28);
+            u16 rm_ip       = gpa_read16(&vm->mem, rmc_gpa + 0x2A);
+            u16 rm_cs       = gpa_read16(&vm->mem, rmc_gpa + 0x2C);
+            u16 rm_sp       = gpa_read16(&vm->mem, rmc_gpa + 0x2E);
+            u16 rm_ss       = gpa_read16(&vm->mem, rmc_gpa + 0x30);
+
+            if (ax == 0x0300)
+            {
+                u64 ivt = ((u64)vec) * 4;
+                rm_ip = gpa_read16(&vm->mem, ivt + 0);
+                rm_cs = gpa_read16(&vm->mem, ivt + 2);
+            }
+
+            vm->regs.cr0    = 0x0010;
+            vm->regs.rflags = (u64)rm_flags | 0x02;
+            hv_set_real_seg(&vm->regs.es, rm_es, 0);
+            hv_set_real_seg(&vm->regs.ds, rm_ds, 0);
+            hv_set_real_seg(&vm->regs.fs, rm_fs, 0);
+            hv_set_real_seg(&vm->regs.gs, rm_gs, 0);
+
+            if (rm_ss == 0 && rm_sp == 0)
+            {
+                // Provide 1 KB scratch real-mode stack in EBDA (0x9FC0:0000..03FF)
+                hv_set_real_seg(&vm->regs.ss, 0x9FC0, 0);
+                vm->regs.rsp = 0x03E0;
+            }
+            else
+            {
+                hv_set_real_seg(&vm->regs.ss, rm_ss, 0);
+                vm->regs.rsp = (u64)rm_sp;
+            }
+
+            // Copy requested 16-bit parameter words from PM stack to RM stack
+            if (copy_words > 0 && copy_words <= 64)
+            {
+                u64 pm_sp_off = ((saved.ss.access & 0x4000) != 0)
+                    ? (saved.rsp & 0xFFFFFFFF) : (saved.rsp & 0xFFFF);
+                u64 pm_param_gpa = saved.ss.base + pm_sp_off + 12;
+                u16 new_sp = (u16)((vm->regs.rsp & 0xFFFF) - (copy_words * 2));
+                vm->regs.rsp = (u64)new_sp;
+                u64 dst_stk = vm->regs.ss.base + (u64)new_sp;
+                for (u32 w = 0; w < (u32)copy_words; w++)
+                {
+                    u16 val = gpa_read16(&vm->mem, pm_param_gpa + ((u64)w) * 2);
+                    gpa_write16(&vm->mem, dst_stk + ((u64)w) * 2, val);
+                }
+            }
+
+            u16 out_flags = rm_flags;
+            bool use_fast_rom = (rm_cs == DOS_ROM_SEG) || (ax == 0x0300 && mp->rm_run_cb == nullptr);
+
+            if (use_fast_rom)
+            {
+                // Prepare stacked FLAGS word at SS:SP + 4 so ROM handlers update CF/ZF properly
+                u64 stk_flags_gpa = vm->regs.ss.base + (vm->regs.rsp & 0xFFFF) + 4;
+                gpa_write16(&vm->mem, stk_flags_gpa, rm_flags);
+
+                if (rm_cs == DOS_ROM_SEG && rm_ip == 0xFF53)
+                {
+                    // Classic BIOS dummy IRET -- no-op
+                }
+                else if (rm_cs == DOS_ROM_SEG && rm_ip == DOS_XMS_STUB_OFF)
+                {
+                    xms_entry(vm, mp);
+                }
+                else
+                {
+                    u32 dvec = (ax == 0x0300) ? (u32)vec : ((rm_ip < 256 * 8 && (rm_ip & 7) == 0) ? (u32)(rm_ip >> 3) : 0xFFFF);
+                    if (dvec == 0x15)
+                    {
+                        bios_int15(vm, mp);
+                    }
+                    else if (dvec == 0x2F)
+                    {
+                        dos_int2f(vm, mp);
+                    }
+                    else if (dvec == 0x11)
+                    {
+                        dos_set_r16(&vm->regs.rax, gpa_read16(&vm->mem, 0x0410));
+                    }
+                    else if (dvec == 0x12)
+                    {
+                        dos_set_r16(&vm->regs.rax, gpa_read16(&vm->mem, 0x0413));
+                    }
+                    else if (dvec < 256 && mp->rm_int_cb != nullptr)
+                    {
+                        u8 *cb = mp->rm_int_cb;
+                        cb(vm, dvec);
+                    }
+                }
+                out_flags = gpa_read16(&vm->mem, stk_flags_gpa);
+            }
+            else if (mp->rm_run_cb != nullptr)
+            {
+                // Execute custom real-mode procedure natively on the guest CPU
+                u8 *rcb = mp->rm_run_cb;
+                u32 is_iret = (ax == 0x0301) ? 0 : 1;
+                rcb(vm, (u32)rm_cs, (u32)rm_ip, is_iret);
+                out_flags = (u16)(vm->regs.rflags & 0xFFFF);
+            }
+
+            // Write updated real-mode registers back to 50-byte DPMI call struct
+            gpa_write32(&vm->mem, rmc_gpa + 0x00, (u32)(vm->regs.rdi & 0xFFFFFFFF));
+            gpa_write32(&vm->mem, rmc_gpa + 0x04, (u32)(vm->regs.rsi & 0xFFFFFFFF));
+            gpa_write32(&vm->mem, rmc_gpa + 0x08, (u32)(vm->regs.rbp & 0xFFFFFFFF));
+            gpa_write32(&vm->mem, rmc_gpa + 0x10, (u32)(vm->regs.rbx & 0xFFFFFFFF));
+            gpa_write32(&vm->mem, rmc_gpa + 0x14, (u32)(vm->regs.rdx & 0xFFFFFFFF));
+            gpa_write32(&vm->mem, rmc_gpa + 0x18, (u32)(vm->regs.rcx & 0xFFFFFFFF));
+            gpa_write32(&vm->mem, rmc_gpa + 0x1C, (u32)(vm->regs.rax & 0xFFFFFFFF));
+            gpa_write16(&vm->mem, rmc_gpa + 0x20, out_flags);
+            gpa_write16(&vm->mem, rmc_gpa + 0x22, vm->regs.es.selector);
+            gpa_write16(&vm->mem, rmc_gpa + 0x24, vm->regs.ds.selector);
+            gpa_write16(&vm->mem, rmc_gpa + 0x26, vm->regs.fs.selector);
+            gpa_write16(&vm->mem, rmc_gpa + 0x28, vm->regs.gs.selector);
+
+            c::memcpy((u8 *)&vm->regs, (u8 *)&saved, sizeof(dos_regs_t));
+            _mp_set_cf(vm, 0, pm32);
+            return;
+        }
+
+        // 0303h / 0304h: RM Callback stubs
+        if (ax == 0x0304)
+        {
+            _mp_set_cf(vm, 0, pm32);
+            return;
+        }
+        if (ax == 0x0303)
+        {
+            dos_set_r16(&vm->regs.rcx, DOS_ROM_SEG);
+            dos_set_r16(&vm->regs.rdx, DOS_MOUSE_CB_RET_OFF);
+            _mp_set_cf(vm, 0, pm32);
+            return;
+        }
+
+        // 0305h: Get State Save/Restore Addresses (DPMI 0.90 mandatory)
+        if (ax == 0x0305)
+        {
+            dos_set_r16(&vm->regs.rax, 0x0000); // 0 bytes state buffer required
+            dos_set_r16(&vm->regs.rbx, DOS_ROM_SEG);
+            dos_set_r16(&vm->regs.rcx, DOS_DPMI_RETF_OFF);
+            if (pm32 != 0)
+            {
+                dos_set_r16(&vm->regs.rsi, 0x000B);
+                dos_set_r32(&vm->regs.rdi, DOS_ROM_BASE + DOS_DPMI_RETF_OFF);
+            }
+            else
+            {
+                dos_set_r16(&vm->regs.rsi, 0x001B);
+                dos_set_r16(&vm->regs.rdi, DOS_DPMI_RETF_OFF);
+            }
+            _mp_set_cf(vm, 0, pm32);
+            return;
+        }
+
+        // 0306h: Get Raw Mode Switch Addresses (DPMI 0.90 mandatory)
+        if (ax == 0x0306)
+        {
+            dos_set_r16(&vm->regs.rbx, DOS_ROM_SEG);
+            dos_set_r16(&vm->regs.rcx, DOS_DPMI_RAW_RM2PM_OFF);
+            if (pm32 != 0)
+            {
+                dos_set_r16(&vm->regs.rsi, 0x000B);
+                dos_set_r32(&vm->regs.rdi, DOS_ROM_BASE + DOS_DPMI_RAW_PM2RM_OFF);
+            }
+            else
+            {
+                dos_set_r16(&vm->regs.rsi, 0x001B);
+                dos_set_r16(&vm->regs.rdi, DOS_DPMI_RAW_PM2RM_OFF);
+            }
+            _mp_set_cf(vm, 0, pm32);
+            return;
+        }
+
+        // 0400h: Get DPMI Version (0.90)
+        if (ax == 0x0400)
+        {
+            dos_set_r16(&vm->regs.rax, 0x005A); // 0.90
+            dos_set_r16(&vm->regs.rbx, 0x0005); // 32-bit + RM reflection
+            dos_set_r8_lo(&vm->regs.rcx, 0x04);   // 80486
+            dos_set_r16(&vm->regs.rdx, 0x0870); // PIC bases: master 0x08, slave 0x70
+            _mp_set_cf(vm, 0, pm32);
+            return;
+        }
+
+        // 0500h: Get Free Memory Information (ES:(E)DI -> 48 bytes)
+        if (ax == 0x0500)
+        {
+            u64 largest = 0;
+            u64 total = _ext_free_stats(mp, &largest);
+            u64 dst_gpa = _mp_seg_base(mp, &vm->regs.es) + edi_off;
+            u32 ram_pages = (u32)(vm->mem.ram_size / DOS_PAGE_SIZE);
+            u32 free_pages = (u32)(total / DOS_PAGE_SIZE);
+            u32 max_pages = (u32)(largest / DOS_PAGE_SIZE);
+
+            gpa_write32(&vm->mem, dst_gpa + 0x00, (u32)(largest & 0xFFFFFFFF));
+            gpa_write32(&vm->mem, dst_gpa + 0x04, max_pages);
+            gpa_write32(&vm->mem, dst_gpa + 0x08, max_pages);
+            gpa_write32(&vm->mem, dst_gpa + 0x0C, ram_pages);
+            gpa_write32(&vm->mem, dst_gpa + 0x10, free_pages);
+            gpa_write32(&vm->mem, dst_gpa + 0x14, free_pages);
+            gpa_write32(&vm->mem, dst_gpa + 0x18, ram_pages);
+            gpa_write32(&vm->mem, dst_gpa + 0x1C, free_pages);
+            gpa_write32(&vm->mem, dst_gpa + 0x20, 0xFFFFFFFF);
+            gpa_write32(&vm->mem, dst_gpa + 0x24, 0xFFFFFFFF);
+            gpa_write32(&vm->mem, dst_gpa + 0x28, 0xFFFFFFFF);
+            gpa_write32(&vm->mem, dst_gpa + 0x2C, 0xFFFFFFFF);
+            _mp_set_cf(vm, 0, pm32);
+            return;
+        }
+
+        // 0501h: Allocate Linear Memory Block (BX:CX = size -> BX:CX = base, SI:DI = handle)
+        if (ax == 0x0501)
+        {
+            u64 sz = (((u64)(vm->regs.rbx & 0xFFFF)) << 16) | (vm->regs.rcx & 0xFFFF);
+            if (sz == 0)
+            {
+                dos_set_r16(&vm->regs.rax, DPMI_ERR_INVALID_VAL);
+                _mp_set_cf(vm, 1, pm32);
+                return;
+            }
+
+            i32 slot = -1;
+            for (u32 i = 0; i < DOS_MAX_DPMI_BLOCKS; i++)
+            {
+                if (mp->dpmi_blks[i].in_use == 0)
+                {
+                    slot = (i32)i;
+                    break;
+                }
+            }
+            if (slot < 0)
+            {
+                dos_set_r16(&vm->regs.rax, DPMI_ERR_NO_PHYS_MEM);
+                _mp_set_cf(vm, 1, pm32);
+                return;
+            }
+
+            u64 base = _ext_alloc(mp, sz);
+            if (base == 0)
+            {
+                dos_set_r16(&vm->regs.rax, DPMI_ERR_NO_PHYS_MEM);
+                _mp_set_cf(vm, 1, pm32);
+                return;
+            }
+            gpa_zero(&vm->mem, base, sz);
+
+            u32 handle = mp->next_dpmi_handle;
+            mp->next_dpmi_handle++;
+            mp->dpmi_blks[slot].in_use = 1;
+            mp->dpmi_blks[slot].handle = handle;
+            mp->dpmi_blks[slot].base_gpa = base;
+            mp->dpmi_blks[slot].size_bytes = sz;
+
+            dos_set_r16(&vm->regs.rbx, (u16)((base >> 16) & 0xFFFF));
+            dos_set_r16(&vm->regs.rcx, (u16)(base & 0xFFFF));
+            dos_set_r16(&vm->regs.rsi, (u16)((handle >> 16) & 0xFFFF));
+            dos_set_r16(&vm->regs.rdi, (u16)(handle & 0xFFFF));
+            _mp_set_cf(vm, 0, pm32);
+            return;
+        }
+
+        // 0502h: Free Linear Memory Block (SI:DI = handle)
+        if (ax == 0x0502)
+        {
+            u32 handle = (((u32)(vm->regs.rsi & 0xFFFF)) << 16) | (u32)(vm->regs.rdi & 0xFFFF);
+            for (u32 i = 0; i < DOS_MAX_DPMI_BLOCKS; i++)
+            {
+                if (mp->dpmi_blks[i].in_use != 0 && mp->dpmi_blks[i].handle == handle)
+                {
+                    c::memset((u8 *)&mp->dpmi_blks[i], 0, sizeof(dos_dpmi_blk_t));
+                    _mp_set_cf(vm, 0, pm32);
+                    return;
+                }
+            }
+            dos_set_r16(&vm->regs.rax, DPMI_ERR_INVALID_HANDLE);
+            _mp_set_cf(vm, 1, pm32);
+            return;
+        }
+
+        // 0503h: Resize Linear Memory Block (BX:CX = new size, SI:DI = handle)
+        if (ax == 0x0503)
+        {
+            u64 new_sz = (((u64)(vm->regs.rbx & 0xFFFF)) << 16) | (vm->regs.rcx & 0xFFFF);
+            u32 handle = (((u32)(vm->regs.rsi & 0xFFFF)) << 16) | (u32)(vm->regs.rdi & 0xFFFF);
+            if (new_sz == 0)
+            {
+                dos_set_r16(&vm->regs.rax, DPMI_ERR_INVALID_VAL);
+                _mp_set_cf(vm, 1, pm32);
+                return;
+            }
+
+            i32 slot = -1;
+            for (u32 i = 0; i < DOS_MAX_DPMI_BLOCKS; i++)
+            {
+                if (mp->dpmi_blks[i].in_use != 0 && mp->dpmi_blks[i].handle == handle)
+                {
+                    slot = (i32)i;
+                    break;
+                }
+            }
+            if (slot < 0)
+            {
+                dos_set_r16(&vm->regs.rax, DPMI_ERR_INVALID_HANDLE);
+                _mp_set_cf(vm, 1, pm32);
+                return;
+            }
+
+            u64 old_base = mp->dpmi_blks[slot].base_gpa;
+            u64 old_sz   = mp->dpmi_blks[slot].size_bytes;
+            if (new_sz <= old_sz)
+            {
+                mp->dpmi_blks[slot].size_bytes = new_sz;
+                dos_set_r16(&vm->regs.rbx, (u16)((old_base >> 16) & 0xFFFF));
+                dos_set_r16(&vm->regs.rcx, (u16)(old_base & 0xFFFF));
+                dos_set_r16(&vm->regs.rsi, (u16)((handle >> 16) & 0xFFFF));
+                dos_set_r16(&vm->regs.rdi, (u16)(handle & 0xFFFF));
+                _mp_set_cf(vm, 0, pm32);
+                return;
+            }
+
+            u64 new_base = _ext_alloc(mp, new_sz);
+            if (new_base == 0)
+            {
+                dos_set_r16(&vm->regs.rax, DPMI_ERR_NO_PHYS_MEM);
+                _mp_set_cf(vm, 1, pm32);
+                return;
+            }
+            gpa_zero(&vm->mem, new_base, new_sz);
+            gpa_memmove(&vm->mem, new_base, old_base, old_sz);
+            mp->dpmi_blks[slot].base_gpa = new_base;
+            mp->dpmi_blks[slot].size_bytes = new_sz;
+
+            dos_set_r16(&vm->regs.rbx, (u16)((new_base >> 16) & 0xFFFF));
+            dos_set_r16(&vm->regs.rcx, (u16)(new_base & 0xFFFF));
+            dos_set_r16(&vm->regs.rsi, (u16)((handle >> 16) & 0xFFFF));
+            dos_set_r16(&vm->regs.rdi, (u16)(handle & 0xFFFF));
+            _mp_set_cf(vm, 0, pm32);
+            return;
+        }
+
+        // 0600h/0601h/0604h: Lock/Unlock Linear Region / Get Page Size
+        if (ax == 0x0600 || ax == 0x0601)
+        {
+            _mp_set_cf(vm, 0, pm32);
+            return;
+        }
+        if (ax == 0x0604)
+        {
+            dos_set_r16(&vm->regs.rbx, 0x0000);
+            dos_set_r16(&vm->regs.rcx, DOS_PAGE_SIZE);
+            _mp_set_cf(vm, 0, pm32);
+            return;
+        }
+
+        // 0800h/0801h: Physical Address Mapping (identity mapped in guest SLAT)
+        if (ax == 0x0800 || ax == 0x0801)
+        {
+            _mp_set_cf(vm, 0, pm32);
+            return;
+        }
+
+        // 0900h: Get and Disable Virtual Interrupt State
+        if (ax == 0x0900)
+        {
+            u8 prev = _mp_get_if(vm, mp);
+            dos_set_r8_lo(&vm->regs.rax, prev);
+            _mp_set_if(vm, mp, 0);
+            _mp_set_cf(vm, 0, pm32);
+            return;
+        }
+
+        // 0901h: Get and Enable Virtual Interrupt State
+        if (ax == 0x0901)
+        {
+            u8 prev = _mp_get_if(vm, mp);
+            dos_set_r8_lo(&vm->regs.rax, prev);
+            _mp_set_if(vm, mp, 1);
+            _mp_set_cf(vm, 0, pm32);
+            return;
+        }
+
+        // 0902h: Get Virtual Interrupt State
+        if (ax == 0x0902)
+        {
+            dos_set_r8_lo(&vm->regs.rax, _mp_get_if(vm, mp));
+            _mp_set_cf(vm, 0, pm32);
+            return;
+        }
+
+        dos_set_r16(&vm->regs.rax, DPMI_ERR_UNSUPPORTED);
+        _mp_set_cf(vm, 1, pm32);
+    }
+}
+
+#endif

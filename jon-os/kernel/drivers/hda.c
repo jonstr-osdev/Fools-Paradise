@@ -333,6 +333,30 @@ static bool hda_setup_output_stream(void)
     return true;
 }
 
+/* apply cached master volume/mute to DAC and output pin amplifiers */
+static void _hda_apply_amp(void)
+{
+    u32 max_step = hda.amp_steps ? (u32)hda.amp_steps : 0x7Fu;
+    u32 gain = ((u32)hda.volume_pct * max_step + 50u) / 100u;
+
+    if (gain > 0x7Fu)
+    {
+        gain = 0x7Fu;
+    }
+
+    if (hda.muted || hda.volume_pct == 0)
+    {
+        gain |= HDA_AMP_MUTE;
+    }
+
+    hda_set_verb(hda.dac_nid,
+                 HDA_VERB_SET_AMP_GAIN | HDA_AMP_SET_OUTPUT |
+                 HDA_AMP_SET_LR | gain);
+    hda_set_verb(hda.pin_nid,
+                 HDA_VERB_SET_AMP_GAIN | HDA_AMP_SET_OUTPUT |
+                 HDA_AMP_SET_LR | gain);
+}
+
 /* configure the DAC and pin widgets for playback */
 static void hda_configure_codec(u16 hda_format)
 {
@@ -354,15 +378,8 @@ static void hda_configure_codec(u16 hda_format)
     /* power on pin */
     hda_set_verb(hda.pin_nid, HDA_VERB_SET_POWER | 0x00);
 
-    /* unmute output amplifier on DAC -- set both L+R, 0dB gain (0x7F max) */
-    hda_set_verb(hda.dac_nid,
-                 HDA_VERB_SET_AMP_GAIN | HDA_AMP_SET_OUTPUT |
-                 HDA_AMP_SET_LR | 0x7F);
-
-    /* unmute output amplifier on pin */
-    hda_set_verb(hda.pin_nid,
-                 HDA_VERB_SET_AMP_GAIN | HDA_AMP_SET_OUTPUT |
-                 HDA_AMP_SET_LR | 0x7F);
+    /* apply cached volume and mute state to DAC and output pin */
+    _hda_apply_amp();
 }
 
 /* ================================================================
@@ -646,6 +663,9 @@ static void hda_start_stream(u8 *pcm_data, u32 pcm_size, u16 hda_format)
 void hda_init(void)
 {
     memset(&hda, 0, sizeof(hda));
+    hda.volume_pct = 100;
+    hda.muted = false;
+    hda.amp_steps = 0x7F;
 
     dbg_printf("HDA: searching for controller...\r\n");
     pci_device_t *dev = pci_find_device(0x04, 0x03, 0x00);
@@ -732,6 +752,21 @@ void hda_init(void)
         return;
     }
 
+    /* probe codec output amp step count (NumSteps = bits 14:8) */
+    {
+        u32 amp_caps = hda_get_param(hda.dac_nid, HDA_PARAM_OUT_AMP_CAPS);
+        u8 steps = (u8)((amp_caps >> 8) & 0x7Fu);
+        if (steps == 0)
+        {
+            amp_caps = hda_get_param(hda.pin_nid, HDA_PARAM_OUT_AMP_CAPS);
+            steps = (u8)((amp_caps >> 8) & 0x7Fu);
+        }
+        if (steps > 0)
+        {
+            hda.amp_steps = steps;
+        }
+    }
+
     /* set up output stream descriptor + BDL */
     if (!hda_setup_output_stream())
     {
@@ -798,6 +833,38 @@ void hda_stop(void)
 u8 hda_is_playing(void)
 {
     return hda.playing ? 1 : 0;
+}
+
+void hda_set_volume(u8 pct)
+{
+    if (pct > 100)
+    {
+        pct = 100;
+    }
+    hda.volume_pct = pct;
+    if (hda.initialized)
+    {
+        _hda_apply_amp();
+    }
+}
+
+u8 hda_get_volume(void)
+{
+    return hda.volume_pct;
+}
+
+void hda_set_mute(u8 muted)
+{
+    hda.muted = (muted != 0);
+    if (hda.initialized)
+    {
+        _hda_apply_amp();
+    }
+}
+
+u8 hda_get_mute(void)
+{
+    return hda.muted ? 1 : 0;
 }
 
 /* ================================================================

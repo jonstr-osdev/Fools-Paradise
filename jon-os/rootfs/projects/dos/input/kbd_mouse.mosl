@@ -1,0 +1,1113 @@
+// ================================================================
+// dos/input/kbd_mouse.mosl -- Virtual i8042 keyboard controller
+// (ports 0x60/0x64 + A20 gate), AT Set 1 make/break translation,
+// default IRQ 1 BDA handler, BIOS INT 16h, and INT 33h mouse driver
+// ================================================================
+
+#ifndef MOSL_DOS_KBD_MOUSE
+#define MOSL_DOS_KBD_MOUSE
+
+#include "/projects/dos/types.mosl"
+#include "/projects/dos/hv/guest_mem.mosl"
+
+#define DOS_KBD_SC_FIFO_SIZE      64
+#define DOS_KBD_SC_FIFO_MASK      63
+#define DOS_KBD_BIOS_Q_SIZE       32
+#define DOS_KBD_BIOS_Q_MASK       31
+
+struct dos_input_t {
+    u8   sc_buf[64];
+    u32  head;
+    u32  tail;
+    u8   last_byte;
+    u8   kbc_cmd;
+    u8   kbc_out_port;
+    u8   kbc_cfg;
+    u16  bios_buf[32];
+    u32  b_head;
+    u32  b_tail;
+    u8   shift_flags;
+    u8   shift_flags_ext;
+    u8   e0_pending;
+    u8   _pad0;
+    u32  prequeued_bios;
+    u32  mouse_installed;
+    i32  visible;
+    i32  x;
+    i32  y;
+    i32  min_x;
+    i32  max_x;
+    i32  min_y;
+    i32  max_y;
+    u16  buttons;
+    u16  _pad1;
+    i32  mickey_x;
+    i32  mickey_y;
+    u16  press_cnt[3];
+    u16  rel_cnt[3];
+    i32  press_x[3];
+    i32  press_y[3];
+    i32  rel_x[3];
+    i32  rel_y[3];
+    u16  mickey_ratio_x;
+    u16  mickey_ratio_y;
+    u16  sens_x;
+    u16  sens_y;
+    u16  sens_double;
+    u16  cb_mask;
+    u16  cb_seg;
+    u16  cb_off;
+};
+
+namespace dos
+{
+    // US AT Set 1 scancode -> DOS ASCII tables (0x00..0x7F)
+    u8 _kbd_us_normal[128] =
+    {
+        0x00, 0x1B, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36,
+        0x37, 0x38, 0x39, 0x30, 0x2D, 0x3D, 0x08, 0x09,
+        0x71, 0x77, 0x65, 0x72, 0x74, 0x79, 0x75, 0x69,
+        0x6F, 0x70, 0x5B, 0x5D, 0x0D, 0x00, 0x61, 0x73,
+        0x64, 0x66, 0x67, 0x68, 0x6A, 0x6B, 0x6C, 0x3B,
+        0x27, 0x60, 0x00, 0x5C, 0x7A, 0x78, 0x63, 0x76,
+        0x62, 0x6E, 0x6D, 0x2C, 0x2E, 0x2F, 0x00, 0x2A,
+        0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x2D, 0x00, 0x00, 0x00, 0x2B, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+    };
+
+    u8 _kbd_us_shifted[128] =
+    {
+        0x00, 0x1B, 0x21, 0x40, 0x23, 0x24, 0x25, 0x5E,
+        0x26, 0x2A, 0x28, 0x29, 0x5F, 0x2B, 0x08, 0x09,
+        0x51, 0x57, 0x45, 0x52, 0x54, 0x59, 0x55, 0x49,
+        0x4F, 0x50, 0x7B, 0x7D, 0x0D, 0x00, 0x41, 0x53,
+        0x44, 0x46, 0x47, 0x48, 0x4A, 0x4B, 0x4C, 0x3A,
+        0x22, 0x7E, 0x00, 0x7C, 0x5A, 0x58, 0x43, 0x56,
+        0x42, 0x4E, 0x4D, 0x3C, 0x3E, 0x3F, 0x00, 0x2A,
+        0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x2D, 0x00, 0x00, 0x00, 0x2B, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+    };
+
+    // ---- Internal BDA & keyboard FIFO helpers ----
+
+    bool _kbd_is_extended_nav(u8 sc)
+    {
+        if (sc == SC_HOME || sc == SC_UP || sc == SC_PGUP ||
+            sc == SC_LEFT || sc == SC_RIGHT || sc == SC_END ||
+            sc == SC_DOWN || sc == SC_PGDN || sc == SC_INSERT ||
+            sc == SC_DELETE)
+        {
+            return true;
+        }
+        return false;
+    }
+
+    bool _kbd_is_modifier(u8 sc)
+    {
+        if (sc == SC_LSHIFT || sc == SC_RSHIFT || sc == SC_LCTRL ||
+            sc == SC_LALT || sc == SC_CAPSLOCK || sc == SC_NUMLOCK ||
+            sc == SC_SCROLLLOCK)
+        {
+            return true;
+        }
+        return false;
+    }
+
+    u8 _kbd_translate_ascii(dos_input_t *in, u8 sc)
+    {
+        if (sc >= 128)
+        {
+            return 0;
+        }
+        u8 norm = _kbd_us_normal[sc];
+        u8 shft = _kbd_us_shifted[sc];
+        bool shift = ((in->shift_flags & 0x03) != 0);
+        bool caps = ((in->shift_flags & 0x40) != 0);
+        bool is_letter = (norm >= 0x61 && norm <= 0x7A);
+        u8 ch = norm;
+
+        if (is_letter)
+        {
+            if (shift != caps)
+            {
+                ch = shft;
+            }
+        }
+        else if (shift)
+        {
+            ch = shft;
+        }
+
+        if ((in->shift_flags & 0x04) != 0)
+        {
+            if ((ch >= 0x61 && ch <= 0x7A) || (ch >= 0x41 && ch <= 0x5A))
+            {
+                ch = ch & 0x1F;
+            }
+        }
+
+        return ch;
+    }
+
+    void _kbd_sync_bda_shifts(dos_vm_t *vm, dos_input_t *in)
+    {
+        if (vm != nullptr && vm->mem.ram_base != nullptr)
+        {
+            gpa_write8(&vm->mem, 0x0417, in->shift_flags);
+            gpa_write8(&vm->mem, 0x0418, in->shift_flags_ext);
+        }
+    }
+
+    void _kbd_update_shift_key(dos_vm_t *vm, dos_input_t *in, u8 sc, bool pressed)
+    {
+        if (sc == SC_RSHIFT)
+        {
+            if (pressed)
+            {
+                in->shift_flags = in->shift_flags | 0x01;
+            }
+            else
+            {
+                in->shift_flags = in->shift_flags & 0xFE;
+            }
+        }
+        else if (sc == SC_LSHIFT)
+        {
+            if (pressed)
+            {
+                in->shift_flags = in->shift_flags | 0x02;
+            }
+            else
+            {
+                in->shift_flags = in->shift_flags & 0xFD;
+            }
+        }
+        else if (sc == SC_LCTRL)
+        {
+            if (pressed)
+            {
+                in->shift_flags = in->shift_flags | 0x04;
+                in->shift_flags_ext = in->shift_flags_ext | 0x01;
+            }
+            else
+            {
+                in->shift_flags = in->shift_flags & 0xFB;
+                in->shift_flags_ext = in->shift_flags_ext & 0xFE;
+            }
+        }
+        else if (sc == SC_LALT)
+        {
+            if (pressed)
+            {
+                in->shift_flags = in->shift_flags | 0x08;
+                in->shift_flags_ext = in->shift_flags_ext | 0x02;
+            }
+            else
+            {
+                in->shift_flags = in->shift_flags & 0xF7;
+                in->shift_flags_ext = in->shift_flags_ext & 0xFD;
+            }
+        }
+        else if (sc == SC_SCROLLLOCK && pressed)
+        {
+            in->shift_flags = in->shift_flags ^ 0x10;
+        }
+        else if (sc == SC_NUMLOCK && pressed)
+        {
+            in->shift_flags = in->shift_flags ^ 0x20;
+        }
+        else if (sc == SC_CAPSLOCK && pressed)
+        {
+            in->shift_flags = in->shift_flags ^ 0x40;
+        }
+        else if (sc == SC_INSERT && pressed)
+        {
+            in->shift_flags = in->shift_flags ^ 0x80;
+        }
+
+        _kbd_sync_bda_shifts(vm, in);
+    }
+
+    void _mouse_clamp(dos_input_t *in)
+    {
+        if (in->x < in->min_x)
+        {
+            in->x = in->min_x;
+        }
+        if (in->x > in->max_x)
+        {
+            in->x = in->max_x;
+        }
+        if (in->y < in->min_y)
+        {
+            in->y = in->min_y;
+        }
+        if (in->y > in->max_y)
+        {
+            in->y = in->max_y;
+        }
+    }
+
+    void _mouse_reset_state(dos_input_t *in)
+    {
+        in->mouse_installed = 1;
+        in->visible = -1;
+        in->min_x = 0;
+        in->max_x = 639;
+        in->min_y = 0;
+        in->max_y = 199;
+        in->x = 320;
+        in->y = 100;
+        in->buttons = 0;
+        in->mickey_x = 0;
+        in->mickey_y = 0;
+        in->mickey_ratio_x = 8;
+        in->mickey_ratio_y = 16;
+        in->sens_x = 50;
+        in->sens_y = 50;
+        in->sens_double = 50;
+        in->cb_mask = 0;
+        in->cb_seg = 0;
+        in->cb_off = 0;
+        for (u32 i = 0; i < 3; i++)
+        {
+            in->press_cnt[i] = 0;
+            in->rel_cnt[i] = 0;
+            in->press_x[i] = 0;
+            in->press_y[i] = 0;
+            in->rel_x[i] = 0;
+            in->rel_y[i] = 0;
+        }
+    }
+
+    // ---- Lifecycle ----
+
+    dos_input_t *input_create()
+    {
+        dos_input_t *in = (dos_input_t *)c::malloc(sizeof(dos_input_t));
+        if (in == nullptr)
+        {
+            return nullptr;
+        }
+        c::memset((u8 *)in, 0, sizeof(dos_input_t));
+
+        in->kbc_out_port = 0x03;
+        in->kbc_cfg = 0x45;
+        _mouse_reset_state(in);
+        return in;
+    }
+
+    void input_destroy(dos_input_t *in)
+    {
+        if (in != nullptr)
+        {
+            c::free((u8 *)in);
+        }
+    }
+
+    // ---- Scancode FIFO & BIOS Key Queue ----
+
+    u32 input_scancode_count(dos_input_t *in)
+    {
+        if (in == nullptr)
+        {
+            return 0;
+        }
+        return (in->tail - in->head) & DOS_KBD_SC_FIFO_MASK;
+    }
+
+    void input_push_scancode(dos_input_t *in, u8 sc)
+    {
+        if (in == nullptr)
+        {
+            return;
+        }
+        u32 next = (in->tail + 1) & DOS_KBD_SC_FIFO_MASK;
+        if (next == in->head)
+        {
+            return;
+        }
+        in->sc_buf[in->tail] = sc;
+        in->tail = next;
+    }
+
+    u8 _kbd_pop_scancode(dos_input_t *in)
+    {
+        if (in->head != in->tail)
+        {
+            u8 b = in->sc_buf[in->head];
+            in->head = (in->head + 1) & DOS_KBD_SC_FIFO_MASK;
+            in->last_byte = b;
+            return b;
+        }
+        return in->last_byte;
+    }
+
+    bool _bda_key_push(dos_vm_t *vm, u16 word)
+    {
+        if (vm == nullptr || vm->mem.ram_base == nullptr)
+        {
+            return true;
+        }
+        u16 bda_head = gpa_read16(&vm->mem, 0x041A);
+        u16 bda_tail = gpa_read16(&vm->mem, 0x041C);
+        u16 bda_start = gpa_read16(&vm->mem, 0x0480);
+        u16 bda_end = gpa_read16(&vm->mem, 0x0482);
+
+        if (bda_start < 0x001E || bda_end <= bda_start || bda_end > 0x0100)
+        {
+            bda_start = 0x001E;
+            bda_end = 0x003E;
+            gpa_write16(&vm->mem, 0x0480, bda_start);
+            gpa_write16(&vm->mem, 0x0482, bda_end);
+        }
+        if (bda_head < bda_start || bda_head >= bda_end)
+        {
+            bda_head = bda_start;
+            gpa_write16(&vm->mem, 0x041A, bda_head);
+        }
+        if (bda_tail < bda_start || bda_tail >= bda_end)
+        {
+            bda_tail = bda_start;
+            gpa_write16(&vm->mem, 0x041C, bda_tail);
+        }
+
+        u16 next_tail = bda_tail + 2;
+        if (next_tail >= bda_end)
+        {
+            next_tail = bda_start;
+        }
+        if (next_tail == bda_head)
+        {
+            return false;
+        }
+        gpa_write16(&vm->mem, DOS_BDA_BASE + (u64)bda_tail, word);
+        gpa_write16(&vm->mem, 0x041C, next_tail);
+        return true;
+    }
+
+    bool _bda_key_peek(dos_vm_t *vm, u16 *out_word)
+    {
+        if (vm == nullptr || vm->mem.ram_base == nullptr)
+        {
+            return false;
+        }
+        u16 bda_head = gpa_read16(&vm->mem, 0x041A);
+        u16 bda_tail = gpa_read16(&vm->mem, 0x041C);
+        u16 bda_start = gpa_read16(&vm->mem, 0x0480);
+        u16 bda_end = gpa_read16(&vm->mem, 0x0482);
+
+        if (bda_start < 0x001E || bda_end <= bda_start || bda_end > 0x0100)
+        {
+            bda_start = 0x001E;
+            bda_end = 0x003E;
+        }
+        if (bda_head == bda_tail || bda_head < bda_start || bda_head >= bda_end)
+        {
+            return false;
+        }
+        *out_word = gpa_read16(&vm->mem, DOS_BDA_BASE + (u64)bda_head);
+        return true;
+    }
+
+    bool _bda_key_pop(dos_vm_t *vm, u16 *out_word)
+    {
+        if (!_bda_key_peek(vm, out_word))
+        {
+            return false;
+        }
+        u16 bda_head = gpa_read16(&vm->mem, 0x041A);
+        u16 bda_start = gpa_read16(&vm->mem, 0x0480);
+        u16 bda_end = gpa_read16(&vm->mem, 0x0482);
+        if (bda_start < 0x001E || bda_end <= bda_start || bda_end > 0x0100)
+        {
+            bda_start = 0x001E;
+            bda_end = 0x003E;
+        }
+        u16 next_head = bda_head + 2;
+        if (next_head >= bda_end)
+        {
+            next_head = bda_start;
+        }
+        gpa_write16(&vm->mem, 0x041A, next_head);
+        return true;
+    }
+
+    void input_push_bios_key(dos_vm_t *vm, dos_input_t *in, u8 sc, u8 ascii)
+    {
+        if (in == nullptr)
+        {
+            return;
+        }
+        u16 word = (((u16)sc) << 8) | (u16)ascii;
+        u32 next = (in->b_tail + 1) & DOS_KBD_BIOS_Q_MASK;
+        if (next != in->b_head)
+        {
+            in->bios_buf[in->b_tail] = word;
+            in->b_tail = next;
+        }
+        _bda_key_push(vm, word);
+    }
+
+    // ---- jon-os Event Translator ----
+
+    bool input_push_event(dos_vm_t *vm, dos_input_t *in, event_t *ev)
+    {
+        if (in == nullptr || ev == nullptr)
+        {
+            return false;
+        }
+
+        if (ev->type == EV_KEY_PRESS)
+        {
+            u8 sc = ev->payload.keys.scancode & 0x7F;
+            u8 ascii = ev->payload.keys.ascii;
+            u8 mods = ev->payload.keys.modifiers;
+            if (sc == 0)
+            {
+                return false;
+            }
+
+            if ((mods & MOD_SHIFT) != 0 && (in->shift_flags & 0x03) == 0)
+            {
+                in->shift_flags = in->shift_flags | 0x02;
+            }
+            if ((mods & MOD_CTRL) != 0)
+            {
+                in->shift_flags = in->shift_flags | 0x04;
+            }
+            if ((mods & MOD_ALT) != 0)
+            {
+                in->shift_flags = in->shift_flags | 0x08;
+            }
+            _kbd_update_shift_key(vm, in, sc, true);
+
+            bool is_ext = _kbd_is_extended_nav(sc);
+            if (is_ext)
+            {
+                input_push_scancode(in, 0xE0);
+            }
+            input_push_scancode(in, sc);
+
+            if (!_kbd_is_modifier(sc))
+            {
+                if (sc == SC_ENTER && (ascii == 0x0A || ascii == 0x00))
+                {
+                    ascii = 0x0D;
+                }
+                else if (is_ext)
+                {
+                    ascii = 0x00;
+                }
+                else if (ascii == 0x00)
+                {
+                    ascii = _kbd_translate_ascii(in, sc);
+                }
+                else if ((in->shift_flags & 0x04) != 0)
+                {
+                    if ((ascii >= 0x61 && ascii <= 0x7A) || (ascii >= 0x41 && ascii <= 0x5A))
+                    {
+                        ascii = ascii & 0x1F;
+                    }
+                }
+                input_push_bios_key(vm, in, sc, ascii);
+                in->prequeued_bios++;
+            }
+            return true;
+        }
+
+        if (ev->type == EV_KEY_RELEASE)
+        {
+            u8 sc = ev->payload.keys.scancode & 0x7F;
+            if (sc == 0)
+            {
+                return false;
+            }
+
+            _kbd_update_shift_key(vm, in, sc, false);
+
+            if (_kbd_is_extended_nav(sc))
+            {
+                input_push_scancode(in, 0xE0);
+            }
+            input_push_scancode(in, sc | 0x80);
+            return true;
+        }
+
+        if (ev->type == EV_MOUSE_MOVE)
+        {
+            i32 dx = ev->payload.mouse_move.x_delta;
+            i32 dy = ev->payload.mouse_move.y_delta;
+            in->mickey_x = in->mickey_x + dx;
+            in->mickey_y = in->mickey_y + dy;
+            if (dx != 0 || dy != 0)
+            {
+                in->x = in->x + dx;
+                in->y = in->y + dy;
+            }
+            else
+            {
+                in->x = ev->payload.mouse_move.x_abs;
+                in->y = ev->payload.mouse_move.y_abs;
+            }
+            _mouse_clamp(in);
+            return false;
+        }
+
+        if (ev->type == EV_MOUSE_BUTTON)
+        {
+            u8 btn = ev->payload.mouse_buttons.button;
+            if (btn < 3)
+            {
+                u16 mask = (u16)(1 << btn);
+                if (ev->payload.mouse_buttons.pressed != 0)
+                {
+                    if ((in->buttons & mask) == 0)
+                    {
+                        in->press_cnt[btn]++;
+                        in->press_x[btn] = in->x;
+                        in->press_y[btn] = in->y;
+                    }
+                    in->buttons = in->buttons | mask;
+                }
+                else
+                {
+                    if ((in->buttons & mask) != 0)
+                    {
+                        in->rel_cnt[btn]++;
+                        in->rel_x[btn] = in->x;
+                        in->rel_y[btn] = in->y;
+                    }
+                    in->buttons = in->buttons & (u16)(mask ^ 0xFFFF);
+                }
+            }
+            return false;
+        }
+
+        return false;
+    }
+
+    // ---- Virtual i8042 Controller Port I/O (0x60 / 0x64) ----
+
+    u8 input_port_in(dos_vm_t *vm, dos_input_t *in, u16 port)
+    {
+        if (in == nullptr)
+        {
+            return 0xFF;
+        }
+
+        if (port == 0x64)
+        {
+            // Status: System Flag (bit 2) + Not Inhibited (bit 4) + OBF (bit 0)
+            u8 st = 0x14;
+            if (in->head != in->tail)
+            {
+                st = st | 0x01;
+            }
+            return st;
+        }
+
+        if (port == 0x60)
+        {
+            bool had_data = (in->head != in->tail);
+            u8 b = _kbd_pop_scancode(in);
+            if (had_data && b != 0xE0 && (b & 0x80) == 0 && !_kbd_is_modifier(b))
+            {
+                if (in->prequeued_bios > 0)
+                {
+                    in->prequeued_bios--;
+                }
+            }
+            return b;
+        }
+
+        return 0xFF;
+    }
+
+    void input_port_out(dos_vm_t *vm, dos_input_t *in, u16 port, u8 val)
+    {
+        if (in == nullptr)
+        {
+            return;
+        }
+
+        if (port == 0x64)
+        {
+            in->kbc_cmd = val;
+            if (val == 0x20)
+            {
+                input_push_scancode(in, in->kbc_cfg);
+                in->kbc_cmd = 0;
+            }
+            else if (val == 0xAA)
+            {
+                input_push_scancode(in, 0x55);
+                in->kbc_cmd = 0;
+            }
+            else if (val == 0xAB)
+            {
+                input_push_scancode(in, 0x00);
+                in->kbc_cmd = 0;
+            }
+            else if (val == 0xAD)
+            {
+                in->kbc_cfg = in->kbc_cfg | 0x10;
+                in->kbc_cmd = 0;
+            }
+            else if (val == 0xAE)
+            {
+                in->kbc_cfg = in->kbc_cfg & 0xEF;
+                in->kbc_cmd = 0;
+            }
+            else if (val == 0xD0)
+            {
+                input_push_scancode(in, in->kbc_out_port);
+                in->kbc_cmd = 0;
+            }
+            return;
+        }
+
+        if (port == 0x60)
+        {
+            if (in->kbc_cmd == 0xD1)
+            {
+                in->kbc_out_port = val;
+                if (vm != nullptr)
+                {
+                    vm->mem.a20_enabled = ((val & 0x02) != 0) ? 1 : 0;
+                }
+                in->kbc_cmd = 0;
+                return;
+            }
+            if (in->kbc_cmd == 0x60)
+            {
+                in->kbc_cfg = val;
+                in->kbc_cmd = 0;
+                return;
+            }
+            if (in->kbc_cmd == 0xD2)
+            {
+                input_push_scancode(in, val);
+                in->kbc_cmd = 0;
+                return;
+            }
+
+            // Keyboard device command on port 0x60
+            if (val == 0xFF)
+            {
+                input_push_scancode(in, 0xFA);
+                input_push_scancode(in, 0xAA);
+            }
+            else if (val == 0xF2)
+            {
+                input_push_scancode(in, 0xFA);
+                input_push_scancode(in, 0xAB);
+                input_push_scancode(in, 0x83);
+            }
+            else
+            {
+                input_push_scancode(in, 0xFA);
+            }
+        }
+    }
+
+    // ---- Default BIOS IRQ 1 (INT 09h) Handler ----
+
+    void input_handle_irq1_default(dos_vm_t *vm, dos_input_t *in)
+    {
+        if (in == nullptr || in->head == in->tail)
+        {
+            return;
+        }
+
+        u8 b = _kbd_pop_scancode(in);
+        if (b == 0xE0)
+        {
+            in->e0_pending = 1;
+            if (in->head == in->tail)
+            {
+                return;
+            }
+            b = _kbd_pop_scancode(in);
+        }
+
+        bool is_break = ((b & 0x80) != 0);
+        u8 sc = b & 0x7F;
+        u8 was_e0 = in->e0_pending;
+        in->e0_pending = 0;
+
+        _kbd_update_shift_key(vm, in, sc, !is_break);
+
+        if (!is_break && !_kbd_is_modifier(sc))
+        {
+            if (in->prequeued_bios > 0)
+            {
+                in->prequeued_bios--;
+            }
+            else
+            {
+                u8 ascii = (was_e0 != 0) ? 0x00 : _kbd_translate_ascii(in, sc);
+                input_push_bios_key(vm, in, sc, ascii);
+            }
+        }
+    }
+
+    // ---- BIOS INT 16h Keyboard Services ----
+
+    bool _kbd_bios_peek(dos_vm_t *vm, dos_input_t *in, u16 *out_word)
+    {
+        if (_bda_key_peek(vm, out_word))
+        {
+            return true;
+        }
+        if (vm == nullptr || vm->mem.ram_base == nullptr)
+        {
+            if (in->b_head != in->b_tail)
+            {
+                *out_word = in->bios_buf[in->b_head];
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool _kbd_bios_pop(dos_vm_t *vm, dos_input_t *in, u16 *out_word)
+    {
+        if (_bda_key_pop(vm, out_word))
+        {
+            if (in->b_head != in->b_tail)
+            {
+                in->b_head = (in->b_head + 1) & DOS_KBD_BIOS_Q_MASK;
+            }
+            return true;
+        }
+        if (vm == nullptr || vm->mem.ram_base == nullptr)
+        {
+            if (in->b_head != in->b_tail)
+            {
+                *out_word = in->bios_buf[in->b_head];
+                in->b_head = (in->b_head + 1) & DOS_KBD_BIOS_Q_MASK;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void bios_int16(dos_vm_t *vm, dos_input_t *in)
+    {
+        if (vm == nullptr || in == nullptr)
+        {
+            return;
+        }
+
+        dos_regs_t *r = &vm->regs;
+        u8 ah = ((u8)((r->rax >> 8) & 0xFF));
+
+        if (ah == 0x00 || ah == 0x10)
+        {
+            // Read keystroke
+            u16 key = 0;
+            if (_kbd_bios_pop(vm, in, &key))
+            {
+                dos_set_r16(&r->rax, key);
+            }
+            else
+            {
+                dos_set_r16(&r->rax, 0x0000);
+            }
+            return;
+        }
+
+        if (ah == 0x01 || ah == 0x11)
+        {
+            // Check / peek keystroke (ZF=0 if available, ZF=1 if empty)
+            u16 key = 0;
+            if (_kbd_bios_peek(vm, in, &key))
+            {
+                dos_set_r16(&r->rax, key);
+                dos_set_guest_flag(vm, 0x40, 0);
+            }
+            else
+            {
+                dos_set_r16(&r->rax, 0x0000);
+                dos_set_guest_flag(vm, 0x40, 1);
+            }
+            return;
+        }
+
+        if (ah == 0x02)
+        {
+            // Get Shift Flags
+            u8 fl = in->shift_flags;
+            if (vm->mem.ram_base != nullptr)
+            {
+                fl = gpa_read8(&vm->mem, 0x0417);
+            }
+            dos_set_r8_lo(&r->rax, fl);
+            return;
+        }
+
+        if (ah == 0x12)
+        {
+            // Get Extended Shift Flags
+            u8 fl = in->shift_flags;
+            u8 ext = in->shift_flags_ext;
+            if (vm->mem.ram_base != nullptr)
+            {
+                fl = gpa_read8(&vm->mem, 0x0417);
+                ext = gpa_read8(&vm->mem, 0x0418);
+            }
+            dos_set_r8_lo(&r->rax, fl);
+            dos_set_r8_hi(&r->rax, ext);
+            return;
+        }
+
+        if (ah == 0x05)
+        {
+            // Store Keystroke in Keyboard Buffer (CH=scancode, CL=ASCII -> AL=0 ok, 1 full)
+            u8 sc = (u8)((r->rcx >> 8) & 0xFF);
+            u8 ascii = (u8)(r->rcx & 0xFF);
+            u16 word = (((u16)sc) << 8) | (u16)ascii;
+
+            bool ok = _bda_key_push(vm, word);
+            if (!ok)
+            {
+                dos_set_r8_lo(&r->rax, 0x01);
+                return;
+            }
+            u32 next = (in->b_tail + 1) & DOS_KBD_BIOS_Q_MASK;
+            if (next != in->b_head)
+            {
+                in->bios_buf[in->b_tail] = word;
+                in->b_tail = next;
+            }
+            dos_set_r8_lo(&r->rax, 0x00);
+            return;
+        }
+    }
+
+    // ---- DOS INT 33h Mouse Driver ----
+
+    void mouse_int33(dos_vm_t *vm, dos_input_t *in)
+    {
+        if (vm == nullptr || in == nullptr)
+        {
+            return;
+        }
+
+        dos_regs_t *r = &vm->regs;
+        u16 ax = ((u16)(r->rax & 0xFFFF));
+
+        if (ax == 0x0000)
+        {
+            // Reset Driver and Read Status
+            _mouse_reset_state(in);
+            dos_set_r16(&r->rax, 0xFFFF);
+            dos_set_r16(&r->rbx, 0x0003);
+            return;
+        }
+
+        if (ax == 0x0001)
+        {
+            // Show Mouse Cursor (capped at 0 per Microsoft Mouse spec)
+            if (in->visible < 0)
+            {
+                in->visible++;
+            }
+            return;
+        }
+
+        if (ax == 0x0002)
+        {
+            // Hide Mouse Cursor
+            in->visible--;
+            return;
+        }
+
+        if (ax == 0x0003)
+        {
+            // Return Position and Button Status
+            _mouse_clamp(in);
+            dos_set_r16(&r->rbx, in->buttons);
+            dos_set_r16(&r->rcx, (u16)(in->x & 0xFFFF));
+            dos_set_r16(&r->rdx, (u16)(in->y & 0xFFFF));
+            return;
+        }
+
+        if (ax == 0x0004)
+        {
+            // Position Mouse Cursor
+            in->x = (i32)(i16)((u16)(r->rcx & 0xFFFF));
+            in->y = (i32)(i16)((u16)(r->rdx & 0xFFFF));
+            _mouse_clamp(in);
+            return;
+        }
+
+        if (ax == 0x0005)
+        {
+            // Return Button Press Data
+            u32 b = (u32)(((u16)(r->rbx & 0xFFFF)) & 3);
+            if (b > 2)
+            {
+                b = 0;
+            }
+            dos_set_r16(&r->rax, in->buttons);
+            dos_set_r16(&r->rbx, in->press_cnt[b]);
+            dos_set_r16(&r->rcx, (u16)(in->press_x[b] & 0xFFFF));
+            dos_set_r16(&r->rdx, (u16)(in->press_y[b] & 0xFFFF));
+            in->press_cnt[b] = 0;
+            return;
+        }
+
+        if (ax == 0x0006)
+        {
+            // Return Button Release Data
+            u32 b = (u32)(((u16)(r->rbx & 0xFFFF)) & 3);
+            if (b > 2)
+            {
+                b = 0;
+            }
+            dos_set_r16(&r->rax, in->buttons);
+            dos_set_r16(&r->rbx, in->rel_cnt[b]);
+            dos_set_r16(&r->rcx, (u16)(in->rel_x[b] & 0xFFFF));
+            dos_set_r16(&r->rdx, (u16)(in->rel_y[b] & 0xFFFF));
+            in->rel_cnt[b] = 0;
+            return;
+        }
+
+        if (ax == 0x0007)
+        {
+            // Define Horizontal Cursor Range
+            i32 lo = (i32)(i16)((u16)(r->rcx & 0xFFFF));
+            i32 hi = (i32)(i16)((u16)(r->rdx & 0xFFFF));
+            if (lo <= hi)
+            {
+                in->min_x = lo;
+                in->max_x = hi;
+            }
+            else
+            {
+                in->min_x = hi;
+                in->max_x = lo;
+            }
+            _mouse_clamp(in);
+            return;
+        }
+
+        if (ax == 0x0008)
+        {
+            // Define Vertical Cursor Range
+            i32 lo = (i32)(i16)((u16)(r->rcx & 0xFFFF));
+            i32 hi = (i32)(i16)((u16)(r->rdx & 0xFFFF));
+            if (lo <= hi)
+            {
+                in->min_y = lo;
+                in->max_y = hi;
+            }
+            else
+            {
+                in->min_y = hi;
+                in->max_y = lo;
+            }
+            _mouse_clamp(in);
+            return;
+        }
+
+        if (ax == 0x000B)
+        {
+            // Read Motion Counters (Mickeys) and Reset
+            dos_set_r16(&r->rcx, (u16)(in->mickey_x & 0xFFFF));
+            dos_set_r16(&r->rdx, (u16)(in->mickey_y & 0xFFFF));
+            in->mickey_x = 0;
+            in->mickey_y = 0;
+            return;
+        }
+
+        if (ax == 0x000C)
+        {
+            // Define Interrupt Subroutine Parameters (CX=mask, ES:DX=handler)
+            in->cb_mask = ((u16)(r->rcx & 0xFFFF));
+            in->cb_seg = r->es.selector;
+            in->cb_off = ((u16)(r->rdx & 0xFFFF));
+            return;
+        }
+
+        if (ax == 0x000F)
+        {
+            // Define Mickey/Pixel Ratio
+            u16 rx = ((u16)(r->rcx & 0xFFFF));
+            u16 ry = ((u16)(r->rdx & 0xFFFF));
+            if (rx > 0)
+            {
+                in->mickey_ratio_x = rx;
+            }
+            if (ry > 0)
+            {
+                in->mickey_ratio_y = ry;
+            }
+            return;
+        }
+
+        if (ax == 0x0014)
+        {
+            // Swap Interrupt Subroutines
+            u16 old_mask = in->cb_mask;
+            u16 old_seg = in->cb_seg;
+            u16 old_off = in->cb_off;
+            in->cb_mask = ((u16)(r->rcx & 0xFFFF));
+            in->cb_seg = r->es.selector;
+            in->cb_off = ((u16)(r->rdx & 0xFFFF));
+            dos_set_r16(&r->rcx, old_mask);
+            r->es.selector = old_seg;
+            if ((r->cr0 & 1) == 0)
+            {
+                r->es.base = ((u64)old_seg) << 4;
+            }
+            dos_set_r16(&r->rdx, old_off);
+            return;
+        }
+
+        if (ax == 0x001A)
+        {
+            // Set Mouse Sensitivity
+            in->sens_x = ((u16)(r->rbx & 0xFFFF));
+            in->sens_y = ((u16)(r->rcx & 0xFFFF));
+            in->sens_double = ((u16)(r->rdx & 0xFFFF));
+            return;
+        }
+
+        if (ax == 0x001B)
+        {
+            // Return Mouse Sensitivity
+            dos_set_r16(&r->rbx, in->sens_x);
+            dos_set_r16(&r->rcx, in->sens_y);
+            dos_set_r16(&r->rdx, in->sens_double);
+            return;
+        }
+
+        if (ax == 0x0021)
+        {
+            // Software Reset
+            _mouse_reset_state(in);
+            dos_set_r16(&r->rax, 0xFFFF);
+            dos_set_r16(&r->rbx, 0x0003);
+            return;
+        }
+    }
+}
+
+#endif

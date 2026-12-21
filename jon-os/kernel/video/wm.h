@@ -39,6 +39,30 @@ typedef struct task   task_t;       /* forward decl */
 
 #define WF_MODE_MASK        (WF_MINIMIZED | WF_MAXIMIZED | WF_FULLSCREEN)
 
+/* ---- window style flags (window_t.style, ORable) ---- */
+
+#define WS_DEFAULT          0x0000  /* normal titled window + 1px border */
+#define WS_BORDERLESS       0x0001  /* no title bar, no min-size/cascade */
+#define WS_BORDER           0x0002  /* explicit 1px border (default on) */
+#define WS_NO_BORDER        0x0004  /* suppress 1px client border */
+#define WS_POPUP            0x0008  /* popup z-band, skip Alt+Tab, click-outside dismiss */
+#define WS_TOPMOST          0x0010  /* start always-on-top */
+
+#define WM_POS_CASCADE      0xFFFF  /* pass as x or y to win_open for cascade */
+
+/* ---- z-band layout (within int16_t max 32767) ---- */
+
+#define WM_ORDINARY_Z_BASE    10
+#define WM_TOPMOST_Z_BASE     10010
+#define WM_MODAL_Z_BASE       20010
+#define WM_BAND_SPAN          9900
+#define WM_Z_STEP             2
+#define WM_TOPBAR_Z           30000
+#define WM_POPUP_Z_BASE       30100
+#define WM_POPUP_BAND_SPAN    800
+#define WM_FULLSCREEN_Z_BASE  31000
+#define WM_FULLSCREEN_SPAN    1000
+
 /* ---- dimension constants ---- */
 
 #define WM_CHROME_HPAD 4
@@ -59,6 +83,7 @@ typedef struct task   task_t;       /* forward decl */
 #define MSG_WM_CREATE_MODAL_WINDOW 5
 #define MSG_WM_MOVE_WINDOW         6
 #define MSG_WM_SET_TOPMOST         7
+#define MSG_WM_OPEN_WINDOW         8
 #define MSG_WM_WINDOW_CREATED      100
 #define MSG_WM_WINDOW_DESTROYED    101
 #define MSG_WM_WINDOW_RESIZED      102
@@ -103,6 +128,7 @@ typedef struct window {
     uint64_t       focus_rank;
     uint64_t       cycle_rank;
     uint16_t       pre_minimize_mode;
+    uint16_t       style;          /* WS_* presentation flags (0 = standard) */
 } window_t;
 
 /* ---- drag / resize state ---- */
@@ -141,6 +167,8 @@ void       wm_init(uint16_t screen_w, uint16_t screen_h);
 void       wm_entry(void);
 
 window_t  *wm_create(uint32_t owner_task_id, uint16_t w, uint16_t h);
+window_t  *wm_create_open(uint32_t owner_task_id, uint16_t x, uint16_t y,
+                          uint16_t w, uint16_t h, uint16_t style);
 window_t  *wm_create_modal(uint32_t owner_task_id, uint16_t w, uint16_t h,
                            const char *title);
 void       wm_destroy(window_t *win);
@@ -154,7 +182,9 @@ window_t  *wm_find(uint32_t id);
 window_t  *wm_hit_test(int32_t x, int32_t y);
 
 void       wm_render_decorations(window_t *win);
-bool       wm_get_client_border(const canvas_t *c, uint32_t *out_color);
+bool       wm_get_client_border(const canvas_t *c, uint32_t *out_color, bool *out_top);
+void       wm_set_border(window_t *win, int enabled);
+uint32_t   wm_last_dismissed_tid(void);
 window_t  *wm_get_focused(void);
 void       wm_maximize_toggle(window_t *win);
 void       wm_minimize(window_t *win);

@@ -1,0 +1,666 @@
+// ================================================================
+// dos/hv/guest_mem.mosl -- Contiguous PMM guest RAM, 4-level EPT
+// and NPT page table builder, planar VGA trap control, I/O
+// permission bitmaps, IVT, BDA, and guest ROM hypercall stubs
+// ================================================================
+
+#ifndef MOSL_DOS_GUEST_MEM
+#define MOSL_DOS_GUEST_MEM
+
+#include "/projects/dos/types.mosl"
+
+// ---- EPT entry flags (Intel SDM Vol 3C 28.2.2) ----
+#define EPT_READ       0x01
+#define EPT_WRITE      0x02
+#define EPT_EXEC       0x04
+#define EPT_RWX        0x07
+#define EPT_MT_UC      (0 << 3)
+#define EPT_MT_WB      (6 << 3)
+#define EPT_IPAT       (1 << 6)
+#define EPT_PS_2MB     (1 << 7)
+
+// ---- NPT entry flags (AMD APM Vol 2, standard x86-64 PTE) ----
+#define NPT_PRESENT    0x01
+#define NPT_WRITE      0x02
+#define NPT_USER       0x04
+#define NPT_PS_2MB     (1 << 7)
+#define NPT_RWU        0x07
+
+// SLAT mode tags
+#define DOS_SLAT_EPT   1
+#define DOS_SLAT_NPT   2
+
+namespace dos
+{
+    void guest_mem_free(dos_mem_t *m)
+    {
+        if (m == nullptr) { return; }
+
+        if (m->ram_base != nullptr && m->ram_pages > 0)
+        {
+            c::pmm_free_bulk(m->ram_base, m->ram_pages);
+        }
+        if (m->vbe_lfb_base != nullptr && m->vbe_lfb_pages > 0)
+        {
+            c::pmm_free_bulk(m->vbe_lfb_base, m->vbe_lfb_pages);
+        }
+        if (m->slat_pml4 != nullptr)   { c::pmm_free(m->slat_pml4); }
+        if (m->slat_pdpt != nullptr)   { c::pmm_free(m->slat_pdpt); }
+        if (m->slat_pd_low != nullptr) { c::pmm_free(m->slat_pd_low); }
+        if (m->slat_pt_low != nullptr) { c::pmm_free(m->slat_pt_low); }
+        if (m->slat_pts_hi != nullptr && m->slat_pts_hi_pages > 0)
+        {
+            c::pmm_free_bulk(m->slat_pts_hi, m->slat_pts_hi_pages);
+        }
+        if (m->slat_pd_vbe != nullptr) { c::pmm_free(m->slat_pd_vbe); }
+        if (m->slat_pt_vbe != nullptr) { c::pmm_free(m->slat_pt_vbe); }
+        if (m->io_bitmap != nullptr && m->io_bitmap_pages > 0)
+        {
+            c::pmm_free_bulk(m->io_bitmap, m->io_bitmap_pages);
+        }
+        if (m->vga_slat_pages != nullptr)
+        {
+            c::pmm_free_bulk(m->vga_slat_pages, 16);
+        }
+
+        c::memset((u8 *)m, 0, sizeof(dos_mem_t));
+    }
+
+    // Compute SLAT leaf flags respecting m->ept_wb_ok (never hardcoding WB on non-WB Intel CPUs)
+    u64 _slat_leaf_flags(dos_mem_t *m, u32 writable)
+    {
+        if (m->slat_mode == DOS_SLAT_EPT)
+        {
+            u64 perms = (writable != 0) ? EPT_RWX : (EPT_READ | EPT_EXEC);
+            u64 mt    = (m->ept_wb_ok != 0) ? (EPT_MT_WB | EPT_IPAT) : EPT_MT_UC;
+            return perms | mt;
+        }
+        return (writable != 0) ? NPT_RWU : (NPT_PRESENT | NPT_USER);
+    }
+
+    // Build 4-level EPT (Intel) or NPT (AMD) tables:
+    //   GPA 0x000000..0x1FFFFF (first 2 MiB): 512 x 4KB entries in slat_pt_low
+    //     so 0xA0000..0xAFFFF can toggle RW permissions independently for planar VGA
+    //   GPA 0x200000..(ram_size-1): 4 KiB page tables in slat_pts_hi
+    //   GPA 0xE0000000..0xE01FFFFF (2 MiB VBE LFB): mapped lazily when VBE mode is set
+    void guest_mem_build_slat(dos_mem_t *m, u32 slat_mode, u32 wb_ok)
+    {
+        m->slat_mode = slat_mode;
+        m->ept_wb_ok = wb_ok;
+
+        c::memset(m->slat_pml4, 0, DOS_PAGE_SIZE);
+        c::memset(m->slat_pdpt, 0, DOS_PAGE_SIZE);
+        c::memset(m->slat_pd_low, 0, DOS_PAGE_SIZE);
+        c::memset(m->slat_pt_low, 0, DOS_PAGE_SIZE);
+        if (m->slat_pts_hi != nullptr && m->slat_pts_hi_pages > 0)
+        {
+            c::memset(m->slat_pts_hi, 0, m->slat_pts_hi_pages * DOS_PAGE_SIZE);
+        }
+        c::memset(m->slat_pd_vbe, 0, DOS_PAGE_SIZE);
+        c::memset(m->slat_pt_vbe, 0, DOS_PAGE_SIZE);
+
+        u64 *pml4   = (u64 *)m->slat_pml4;
+        u64 *pdpt   = (u64 *)m->slat_pdpt;
+        u64 *pd_low = (u64 *)m->slat_pd_low;
+        u64 *pt_low = (u64 *)m->slat_pt_low;
+        u64 *pd_vbe = (u64 *)m->slat_pd_vbe;
+        u64 *pt_vbe = (u64 *)m->slat_pt_vbe;
+
+        u64 dir_flags     = (slat_mode == DOS_SLAT_EPT) ? EPT_RWX : NPT_RWU;
+        u64 leaf_4k_flags = _slat_leaf_flags(m, 1);
+
+        // PML4[0] -> PDPT (covers 0..512 GiB)
+        pml4[0] = ((u64)m->slat_pdpt) | dir_flags;
+
+        // PDPT[0] -> pd_low (covers 0..1 GiB)
+        pdpt[0] = ((u64)m->slat_pd_low) | dir_flags;
+
+        // PDPT[3] -> pd_vbe (covers 3..4 GiB, where 0xE0000000 is PD index 256)
+        pdpt[3] = ((u64)m->slat_pd_vbe) | dir_flags;
+
+        // PD_LOW[0] -> pt_low (first 2 MiB in 4KB granularity)
+        pd_low[0] = ((u64)m->slat_pt_low) | dir_flags;
+
+        u64 ram_pa = (u64)m->ram_base;
+        for (u64 i = 0; i < 512; i++)
+        {
+            u64 gpa = i * DOS_PAGE_SIZE;
+            if (gpa < m->ram_size)
+            {
+                pt_low[i] = (ram_pa + gpa) | leaf_4k_flags;
+            }
+        }
+
+        // Remaining guest RAM (2 MiB .. ram_size) using 4 KiB page tables so
+        // 4 KiB-aligned PMM allocations never violate 2 MiB PDE reserved bits
+        u64 total_2m = m->ram_size / (2 * 1024 * 1024);
+        for (u64 idx = 1; idx < total_2m && idx <= m->slat_pts_hi_pages && idx < 512; idx++)
+        {
+            u8 *pt_page = m->slat_pts_hi + (idx - 1) * DOS_PAGE_SIZE;
+            pd_low[idx] = ((u64)pt_page) | dir_flags;
+            u64 *pt = (u64 *)pt_page;
+            u64 base_gpa = idx * (2 * 1024 * 1024);
+            for (u64 p = 0; p < 512; p++)
+            {
+                u64 gpa = base_gpa + p * DOS_PAGE_SIZE;
+                if (gpa < m->ram_size)
+                {
+                    pt[p] = (ram_pa + gpa) | leaf_4k_flags;
+                }
+            }
+        }
+
+        // VBE LFB at GPA 0xE0000000 -> PDPT[3], PD[256] -> pt_vbe (512 x 4 KiB = 2 MiB)
+        if (m->vbe_lfb_base != nullptr)
+        {
+            pd_vbe[256] = ((u64)m->slat_pt_vbe) | dir_flags;
+            u64 lfb_pa = (u64)m->vbe_lfb_base;
+            for (u64 p = 0; p < 512; p++)
+            {
+                pt_vbe[p] = (lfb_pa + p * DOS_PAGE_SIZE) | leaf_4k_flags;
+            }
+        }
+
+        m->planar_trap_on = 0;
+        m->slat_low_vga_state = 0;
+    }
+
+    // Lazily allocate and SLAT-map the 2 MiB VBE Linear Framebuffer on first VBE mode set
+    i32 guest_mem_ensure_vbe_lfb(dos_mem_t *m)
+    {
+        if (m == nullptr) { return -1; }
+        if (m->vbe_lfb_base != nullptr) { return 0; }
+
+        u64 pages = DOS_VBE_LFB_SIZE / DOS_PAGE_SIZE;
+        u8 *lfb = c::pmm_alloc_pages(pages);
+        if (lfb == nullptr) { return -1; }
+        c::memset(lfb, 0, DOS_VBE_LFB_SIZE);
+        m->vbe_lfb_base  = lfb;
+        m->vbe_lfb_pages = pages;
+
+        if (m->slat_pd_vbe != nullptr && m->slat_pt_vbe != nullptr)
+        {
+            u64 dir_flags     = (m->slat_mode == DOS_SLAT_EPT) ? EPT_RWX : NPT_RWU;
+            u64 leaf_4k_flags = _slat_leaf_flags(m, 1);
+            u64 *pd_vbe = (u64 *)m->slat_pd_vbe;
+            u64 *pt_vbe = (u64 *)m->slat_pt_vbe;
+            pd_vbe[256] = ((u64)m->slat_pt_vbe) | dir_flags;
+            u64 lfb_pa = (u64)lfb;
+            for (u64 p = 0; p < 512; p++)
+            {
+                pt_vbe[p] = (lfb_pa + p * DOS_PAGE_SIZE) | leaf_4k_flags;
+            }
+        }
+        return 0;
+    }
+
+    // Toggle EPT/NPT RW trapping on VGA window 0xA0000..0xAFFFF (16 x 4KB pages: indices 160..175)
+    void guest_mem_set_vga_planar_trap(dos_mem_t *m, u32 enabled)
+    {
+        if (m == nullptr || m->slat_pt_low == nullptr) { return; }
+
+        u64 *pt_low = (u64 *)m->slat_pt_low;
+        u64 ram_pa  = (u64)m->ram_base;
+        u64 rw_flags = _slat_leaf_flags(m, 1);
+
+        for (u64 idx = 160; idx < 176; idx++)
+        {
+            u64 gpa = idx * DOS_PAGE_SIZE;
+            if (enabled != 0)
+            {
+                // Clear R/W/X (EPT) or Present (NPT) so any guest load/store faults cleanly
+                pt_low[idx] = 0;
+            }
+            else
+            {
+                pt_low[idx] = (ram_pa + gpa) | rw_flags;
+            }
+        }
+
+        m->planar_trap_on = (enabled != 0) ? 1 : 0;
+        m->slat_low_vga_state = (enabled != 0) ? 1 : 0;
+    }
+
+    // Directly map VGA window 0xA0000..0xAFFFF (16 x 4KB pages) to one 64KB plane buffer in SLAT
+    void guest_mem_map_vga_plane(dos_mem_t *m, u8 *planes_base, u32 plane, u32 writable)
+    {
+        if (m == nullptr || m->slat_pt_low == nullptr || planes_base == nullptr || plane >= 4)
+        {
+            return;
+        }
+
+        u64 *pt_low  = (u64 *)m->slat_pt_low;
+        u64 plane_pa = (u64)planes_base + (((u64)plane) << 16);
+        u64 flags    = _slat_leaf_flags(m, writable);
+
+        for (u64 p = 0; p < 16; p++)
+        {
+            pt_low[160 + p] = (plane_pa + p * DOS_PAGE_SIZE) | flags;
+        }
+
+        m->planar_trap_on = 1;
+        m->slat_low_vga_state = (writable != 0) ? (6 + plane) : (2 + plane);
+    }
+
+    // Prebuild 4 independent SLAT PML4 roots (16 PMM pages total: 4 planes x 4 levels)
+    // mapping 0xA0000..0xAFFFF directly RW to v->planes[0..3] so Mode X/Y plane switches
+    // swap EPTP (Intel VT-x) or N_CR3+ASID (AMD-V) with ZERO TLB flushes!
+    void guest_mem_init_vga_planes(dos_mem_t *m, u8 *planes_base)
+    {
+        if (m == nullptr || m->slat_pml4 == nullptr || m->slat_pdpt == nullptr ||
+            m->slat_pd_low == nullptr || m->slat_pt_low == nullptr || planes_base == nullptr)
+        {
+            return;
+        }
+        if (m->vga_slat_pages != nullptr)
+        {
+            return;
+        }
+
+        m->vga_slat_pages = c::pmm_alloc_pages(16);
+        if (m->vga_slat_pages == nullptr)
+        {
+            return;
+        }
+
+        u64 dir_flags = (m->slat_mode == DOS_SLAT_EPT) ? EPT_RWX : NPT_RWU;
+        u64 rw_flags  = _slat_leaf_flags(m, 1);
+
+        for (u64 plane = 0; plane < 4; plane++)
+        {
+            u8 *base   = m->vga_slat_pages + (plane * 4) * DOS_PAGE_SIZE;
+            u8 *pml4_b = base + 0 * DOS_PAGE_SIZE;
+            u8 *pdpt_b = base + 1 * DOS_PAGE_SIZE;
+            u8 *pd_b   = base + 2 * DOS_PAGE_SIZE;
+            u8 *pt_b   = base + 3 * DOS_PAGE_SIZE;
+
+            c::memcpy(pml4_b, m->slat_pml4,   DOS_PAGE_SIZE);
+            c::memcpy(pdpt_b, m->slat_pdpt,   DOS_PAGE_SIZE);
+            c::memcpy(pd_b,   m->slat_pd_low, DOS_PAGE_SIZE);
+            c::memcpy(pt_b,   m->slat_pt_low, DOS_PAGE_SIZE);
+
+            u64 *pt_p   = (u64 *)pt_b;
+            u64 *pd_p   = (u64 *)pd_b;
+            u64 *pdpt_p = (u64 *)pdpt_b;
+            u64 *pml4_p = (u64 *)pml4_b;
+
+            u64 plane_pa = (u64)planes_base + (plane << 16);
+            for (u64 i = 0; i < 16; i++)
+            {
+                pt_p[160 + i] = (plane_pa + i * DOS_PAGE_SIZE) | rw_flags;
+            }
+
+            pd_p[0]   = ((u64)pt_b)   | dir_flags;
+            pdpt_p[0] = ((u64)pd_b)   | dir_flags;
+            pml4_p[0] = ((u64)pdpt_b) | dir_flags;
+
+            m->vga_slat_pml4[plane] = (u64)pml4_b;
+        }
+    }
+
+    // Configure I/O bitmap to intercept all virtualized legacy DOS PC hardware ports
+    void guest_mem_init_io_bitmap(dos_mem_t *m)
+    {
+        // Default: intercept ALL ports (0xFF) so unmodeled hardware ports never hit host silicon!
+        c::memset(m->io_bitmap, 0xFF, m->io_bitmap_pages * DOS_PAGE_SIZE);
+    }
+
+    // ---- Bounds-checked Guest Physical Memory Accessors (direct fast-path in RAM) ----
+    u8 gpa_read8(dos_mem_t *m, u64 gpa)
+    {
+        if (gpa < m->ram_size)
+        {
+            return m->ram_base[gpa];
+        }
+        if (m->vbe_lfb_base != nullptr && gpa >= DOS_VBE_LFB_GPA && gpa < DOS_VBE_LFB_GPA + DOS_VBE_LFB_SIZE)
+        {
+            return m->vbe_lfb_base[gpa - DOS_VBE_LFB_GPA];
+        }
+        return 0;
+    }
+
+    void gpa_write8(dos_mem_t *m, u64 gpa, u8 val)
+    {
+        if (gpa < m->ram_size)
+        {
+            m->ram_base[gpa] = val;
+            return;
+        }
+        if (m->vbe_lfb_base != nullptr && gpa >= DOS_VBE_LFB_GPA && gpa < DOS_VBE_LFB_GPA + DOS_VBE_LFB_SIZE)
+        {
+            m->vbe_lfb_base[gpa - DOS_VBE_LFB_GPA] = val;
+        }
+    }
+
+    u16 gpa_read16(dos_mem_t *m, u64 gpa)
+    {
+        if (gpa + 2 <= m->ram_size)
+        {
+            return *((u16 *)(m->ram_base + gpa));
+        }
+        return (u16)gpa_read8(m, gpa) | ((u16)gpa_read8(m, gpa + 1) << 8);
+    }
+
+    void gpa_write16(dos_mem_t *m, u64 gpa, u16 val)
+    {
+        if (gpa + 2 <= m->ram_size)
+        {
+            *((u16 *)(m->ram_base + gpa)) = val;
+            return;
+        }
+        gpa_write8(m, gpa, (u8)(val & 0xFF));
+        gpa_write8(m, gpa + 1, (u8)((val >> 8) & 0xFF));
+    }
+
+    u32 gpa_read32(dos_mem_t *m, u64 gpa)
+    {
+        if (gpa + 4 <= m->ram_size)
+        {
+            return *((u32 *)(m->ram_base + gpa));
+        }
+        return (u32)gpa_read16(m, gpa) | ((u32)gpa_read16(m, gpa + 2) << 16);
+    }
+
+    void gpa_write32(dos_mem_t *m, u64 gpa, u32 val)
+    {
+        if (gpa + 4 <= m->ram_size)
+        {
+            *((u32 *)(m->ram_base + gpa)) = val;
+            return;
+        }
+        gpa_write16(m, gpa, (u16)(val & 0xFFFF));
+        gpa_write16(m, gpa + 2, (u16)((val >> 16) & 0xFFFF));
+    }
+
+    void gpa_memmove(dos_mem_t *m, u64 dst_gpa, u64 src_gpa, u64 len)
+    {
+        if (len == 0) { return; }
+        if (dst_gpa < m->ram_size && len <= m->ram_size - dst_gpa &&
+            src_gpa < m->ram_size && len <= m->ram_size - src_gpa)
+        {
+            c::memmove(m->ram_base + dst_gpa, m->ram_base + src_gpa, len);
+            return;
+        }
+        if (dst_gpa <= src_gpa)
+        {
+            for (u64 i = 0; i < len; i++) { gpa_write8(m, dst_gpa + i, gpa_read8(m, src_gpa + i)); }
+        }
+        else
+        {
+            for (u64 i = len; i > 0; i--) { gpa_write8(m, dst_gpa + (i - 1), gpa_read8(m, src_gpa + (i - 1))); }
+        }
+    }
+
+    void gpa_copy_in(dos_mem_t *m, u64 gpa, u8 *src, u64 len)
+    {
+        if (src == nullptr || len == 0) { return; }
+        if (gpa < m->ram_size && len <= m->ram_size - gpa)
+        {
+            c::memcpy(m->ram_base + gpa, src, len);
+            return;
+        }
+        for (u64 i = 0; i < len; i++)
+        {
+            gpa_write8(m, gpa + i, src[i]);
+        }
+    }
+
+    void gpa_copy_out(dos_mem_t *m, u8 *dst, u64 gpa, u64 len)
+    {
+        if (dst == nullptr || len == 0) { return; }
+        if (gpa < m->ram_size && len <= m->ram_size - gpa)
+        {
+            c::memcpy(dst, m->ram_base + gpa, len);
+            return;
+        }
+        for (u64 i = 0; i < len; i++)
+        {
+            dst[i] = gpa_read8(m, gpa + i);
+        }
+    }
+
+    void gpa_zero(dos_mem_t *m, u64 gpa, u64 len)
+    {
+        if (len == 0) { return; }
+        if (gpa < m->ram_size && len <= m->ram_size - gpa)
+        {
+            c::memset(m->ram_base + gpa, 0, len);
+            return;
+        }
+        for (u64 i = 0; i < len; i++)
+        {
+            gpa_write8(m, gpa + i, 0);
+        }
+    }
+
+    u64 seg_off_to_gpa(u16 seg, u16 off)
+    {
+        return (((u64)seg) << 4) + (u64)off;
+    }
+
+    // Install real-mode IVT (0..255), BDA (0x0040:0000), and vendor-matched ROM hypercall stubs
+    void guest_mem_install_rom(dos_mem_t *m, u32 vendor)
+    {
+        // Intel VMCALL = 0F 01 C1; AMD VMMCALL = 0F 01 D9
+        u8 op3 = (vendor == DOS_HV_VENDOR_AMD) ? 0xD9 : 0xC1;
+        m->hypercall_op3 = op3;
+
+        // 1. Install classic IBM PC BIOS dummy IRET at F000:FF53 and ROM stubs at F000:(vec * 8).
+        // Serviced BIOS/DOS/IRQ vectors point to their hypercall stub; unused vectors share
+        // F000:FF53 (required by DOS/4GW IVT dummy-IRET detection).
+        gpa_write8(m, DOS_ROM_BASE + 0xFF53, 0xCF);
+
+        for (u32 vec = 0; vec < 256; vec++)
+        {
+            u16 off = (u16)(vec * 8);
+            u64 stub = DOS_ROM_BASE + (u64)off;
+            gpa_write8(m, stub + 0, 0x0F);
+            gpa_write8(m, stub + 1, 0x01);
+            gpa_write8(m, stub + 2, op3);
+            gpa_write8(m, stub + 3, 0xCF);   // iret
+            gpa_write8(m, stub + 4, 0x90);
+            gpa_write8(m, stub + 5, 0x90);
+            gpa_write8(m, stub + 6, 0x90);
+            gpa_write8(m, stub + 7, 0x90);
+
+            bool serviced = (vec == 0x08 || vec == 0x09 || vec == 0x10 || vec == 0x11 ||
+                             vec == 0x12 || vec == 0x15 || vec == 0x16 || vec == 0x1A ||
+                             vec == 0x20 || vec == 0x21 || vec == 0x2F || vec == 0x31 ||
+                             vec == 0x33);
+            u16 ivt_off = serviced ? off : 0xFF53;
+            gpa_write16(m, (u64)(vec * 4), ivt_off);
+            gpa_write16(m, (u64)(vec * 4 + 2), DOS_ROM_SEG);
+        }
+
+        // 2. XMS far-call entry at F000:0800 (VMCALL/VMMCALL + RETF)
+        u64 xms_stub = DOS_ROM_BASE + DOS_XMS_STUB_OFF;
+        gpa_write8(m, xms_stub + 0, 0x0F);
+        gpa_write8(m, xms_stub + 1, 0x01);
+        gpa_write8(m, xms_stub + 2, op3);
+        gpa_write8(m, xms_stub + 3, 0xCB);   // retf
+
+        // 3. DPMI real-to-protected switch stub at F000:0810 (VMCALL/VMMCALL + RETF)
+        u64 dpmi_stub = DOS_ROM_BASE + DOS_DPMI_STUB_OFF;
+        gpa_write8(m, dpmi_stub + 0, 0x0F);
+        gpa_write8(m, dpmi_stub + 1, 0x01);
+        gpa_write8(m, dpmi_stub + 2, op3);
+        gpa_write8(m, dpmi_stub + 3, 0xCB);  // retf
+
+        // 4. DPMI INT 31h PM stub at F000:0820 (VMCALL/VMMCALL + IRETD)
+        u64 dpmi31 = DOS_ROM_BASE + DOS_DPMI_INT31_OFF;
+        gpa_write8(m, dpmi31 + 0, 0x0F);
+        gpa_write8(m, dpmi31 + 1, 0x01);
+        gpa_write8(m, dpmi31 + 2, op3);
+        gpa_write8(m, dpmi31 + 3, 0xCF);     // iret / iretd
+
+        // 5. Mouse callback return trampoline at F000:0830 (VMCALL/VMMCALL + HLT)
+        u64 mcb_ret = DOS_ROM_BASE + DOS_MOUSE_CB_RET_OFF;
+        gpa_write8(m, mcb_ret + 0, 0x0F);
+        gpa_write8(m, mcb_ret + 1, 0x01);
+        gpa_write8(m, mcb_ret + 2, op3);
+        gpa_write8(m, mcb_ret + 3, 0xF4);
+
+        // 5b. DPMI no-op state save/restore (RETF) and raw mode switch stubs
+        gpa_write8(m, DOS_ROM_BASE + DOS_DPMI_RETF_OFF, 0xCB); // retf / retfd
+
+        u64 rm2pm = DOS_ROM_BASE + DOS_DPMI_RAW_RM2PM_OFF;
+        gpa_write8(m, rm2pm + 0, 0x0F);
+        gpa_write8(m, rm2pm + 1, 0x01);
+        gpa_write8(m, rm2pm + 2, op3);
+        gpa_write8(m, rm2pm + 3, 0x90);
+
+        u64 pm2rm = DOS_ROM_BASE + DOS_DPMI_RAW_PM2RM_OFF;
+        gpa_write8(m, pm2rm + 0, 0x0F);
+        gpa_write8(m, pm2rm + 1, 0x01);
+        gpa_write8(m, pm2rm + 2, op3);
+        gpa_write8(m, pm2rm + 3, 0x90);
+
+        u64 rmret = DOS_ROM_BASE + DOS_DPMI_RM_RET_OFF;
+        gpa_write8(m, rmret + 0, 0x0F);
+        gpa_write8(m, rmret + 1, 0x01);
+        gpa_write8(m, rmret + 2, op3);
+        gpa_write8(m, rmret + 3, 0xF4);
+
+        // 6. Initialize BIOS Data Area (0x0040:0000)
+        gpa_zero(m, DOS_BDA_BASE, 256);
+        // 0x0410: equipment word (VGA color 80x25, FPU, PS/2 mouse)
+        gpa_write16(m, 0x0410, 0x0026);
+        // 0x0413: conventional memory size in KB (639 KB)
+        gpa_write16(m, 0x0413, 639);
+        // 0x041A/0x041C: keyboard ring head/tail = 0x001E (empty)
+        gpa_write16(m, 0x041A, 0x001E);
+        gpa_write16(m, 0x041C, 0x001E);
+        // 0x0480/0x0482: keyboard buffer start/end
+        gpa_write16(m, 0x0480, 0x001E);
+        gpa_write16(m, 0x0482, 0x003E);
+        // 0x0449: video mode 03h (80x25 color text)
+        gpa_write8(m, 0x0449, 0x03);
+        // 0x044A: screen columns = 80
+        gpa_write16(m, 0x044A, 80);
+        // 0x044C: video page size = 4096
+        gpa_write16(m, 0x044C, 4096);
+        // 0x0463: CRTC base port = 0x3D4
+        gpa_write16(m, 0x0463, 0x03D4);
+        // 0x0484: rows - 1 = 24
+        gpa_write8(m, 0x0484, 24);
+        // 0x0485: char height = 16
+        gpa_write16(m, 0x0485, 16);
+
+        // 7. System BIOS ROM date & model byte at 0xFFFF5..0xFFFFE (IBM AT = 0xFC)
+        gpa_write8(m, 0xFFFFE, 0xFC);
+
+        m->a20_enabled = 1;
+    }
+
+    // Allocate all guest memory, SLAT tables, and I/O bitmaps from PMM
+    i32 guest_mem_init(dos_mem_t *m, u64 ram_size, u32 slat_mode, u32 wb_ok, u32 vendor)
+    {
+        c::memset((u8 *)m, 0, sizeof(dos_mem_t));
+
+        if (ram_size < DOS_GUEST_RAM_MIN) { ram_size = DOS_GUEST_RAM_MIN; }
+        if (ram_size > DOS_GUEST_RAM_MAX) { ram_size = DOS_GUEST_RAM_MAX; }
+        // Round up to 2 MiB boundary for clean 2 MiB SLAT entries
+        u64 align_2m = 2 * 1024 * 1024;
+        ram_size = ((ram_size + align_2m - 1) / align_2m) * align_2m;
+
+        m->ram_size  = ram_size;
+        m->ram_pages = ram_size / DOS_PAGE_SIZE;
+        m->ram_base  = c::pmm_alloc_pages(m->ram_pages);
+        if (m->ram_base == nullptr)
+        {
+            guest_mem_free(m);
+            return DOS_HV_ERR_OOM;
+        }
+        c::memset(m->ram_base, 0, m->ram_size);
+
+        // VBE 2 MiB LFB is allocated lazily on first INT 10h AX=4F02h call
+        m->vbe_lfb_base  = nullptr;
+        m->vbe_lfb_pages = 0;
+
+        m->slat_pml4   = c::pmm_alloc();
+        m->slat_pdpt   = c::pmm_alloc();
+        m->slat_pd_low = c::pmm_alloc();
+        m->slat_pt_low = c::pmm_alloc();
+        m->slat_pd_vbe = c::pmm_alloc();
+        m->slat_pt_vbe = c::pmm_alloc();
+
+        u64 total_2m = m->ram_size / (2 * 1024 * 1024);
+        m->slat_pts_hi_pages = (total_2m > 1) ? (total_2m - 1) : 1;
+        m->slat_pts_hi = c::pmm_alloc_pages(m->slat_pts_hi_pages);
+
+        // 3 pages (12 KB) satisfies both Intel VMX (8 KB) and AMD SVM (12 KB) IOPM
+        m->io_bitmap_pages = 3;
+        m->io_bitmap = c::pmm_alloc_pages(m->io_bitmap_pages);
+
+        if (m->slat_pml4 == nullptr || m->slat_pdpt == nullptr ||
+            m->slat_pd_low == nullptr || m->slat_pt_low == nullptr ||
+            m->slat_pts_hi == nullptr || m->slat_pd_vbe == nullptr ||
+            m->slat_pt_vbe == nullptr || m->io_bitmap == nullptr)
+        {
+            guest_mem_free(m);
+            return DOS_HV_ERR_OOM;
+        }
+
+        guest_mem_build_slat(m, slat_mode, wb_ok);
+        guest_mem_init_io_bitmap(m);
+        guest_mem_install_rom(m, vendor);
+
+        c::dbg_log("DOS:HV:MEM guest RAM and SLAT tables initialized\r\n");
+        return DOS_HV_OK;
+    }
+
+    // ---- Shared Guest Register, Segment, FLAGS, and BCD Helpers (single source of truth) ----
+    void dos_set_r8_lo(u64 *r, u8 v)  { *r = (*r & (~((u64)0xFF))) | (u64)v; }
+    void dos_set_r8_hi(u64 *r, u8 v)  { *r = (*r & (~((u64)0xFF00))) | (((u64)v) << 8); }
+    void dos_set_r16(u64 *r, u16 v)   { *r = (*r & (~((u64)0xFFFF))) | (u64)v; }
+    void dos_set_r32(u64 *r, u32 v)   { *r = (u64)v; }
+
+    u64 dos_seg_base(dos_regs_t *r, dos_seg_t *s)
+    {
+        if (r != nullptr && (r->cr0 & 1) != 0) { return s->base; }
+        return (s->base != 0) ? s->base : (((u64)s->selector) << 4);
+    }
+
+    u64 dos_seg_off(dos_regs_t *r, dos_seg_t *s, u16 off)
+    {
+        return dos_seg_base(r, s) + (u64)off;
+    }
+
+    // Unified stacked + live guest FLAGS updater (handles 16-bit RM +4, 32-bit PM +8, and IVT guard)
+    void dos_set_guest_flag(dos_vm_t *vm, u32 mask, u32 val)
+    {
+        if (vm == nullptr) { return; }
+        if (val != 0) { vm->regs.rflags = vm->regs.rflags | (u64)mask; }
+        else          { vm->regs.rflags = vm->regs.rflags & (~((u64)mask)); }
+
+        if (vm->mem.ram_base == nullptr) { return; }
+        if ((vm->regs.cr0 & 1) != 0)
+        {
+            u64 sp_off = ((vm->regs.ss.access & 0x4000) != 0)
+                ? (vm->regs.rsp & 0xFFFFFFFF)
+                : (vm->regs.rsp & 0xFFFF);
+            u64 fgpa = vm->regs.ss.base + sp_off + 8;
+            if (fgpa >= 0x0400 && fgpa + 4 <= vm->mem.ram_size)
+            {
+                u32 ef = gpa_read32(&vm->mem, fgpa);
+                ef = (val != 0) ? (ef | mask) : (ef & (~mask));
+                gpa_write32(&vm->mem, fgpa, ef);
+            }
+            return;
+        }
+        u64 fgpa = dos_seg_base(&vm->regs, &vm->regs.ss) + (vm->regs.rsp & 0xFFFF) + 4;
+        if (fgpa >= 0x0400 && fgpa + 2 <= vm->mem.ram_size)
+        {
+            u16 fl = gpa_read16(&vm->mem, fgpa);
+            fl = (val != 0) ? (u16)(fl | (u16)mask) : (u16)(fl & (~((u16)mask)));
+            gpa_write16(&vm->mem, fgpa, fl);
+        }
+    }
+
+    u8 dos_bin_to_bcd(u8 v)
+    {
+        return (u8)(((v / 10) << 4) | (v % 10));
+    }
+}
+
+#endif

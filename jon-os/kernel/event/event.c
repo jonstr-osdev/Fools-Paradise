@@ -20,6 +20,10 @@ static volatile struct task *focused = (0);
 
 static volatile struct task *wm_task = (0);
 
+/* ---- TopBar task (receives row-0 mouse clicks forwarded by WM) ---- */
+
+static volatile struct task *topbar_task = (0);
+
 struct task *event_get_focused(void)
 {
     return (struct task *)focused;
@@ -59,6 +63,26 @@ void event_set_wm_task(struct task *t)
 void event_post_wm(const event_t *ev)
 {
     struct task *t = (struct task *)wm_task;
+    if (t)
+    {
+        event_post(&t->events, ev);
+        task_wake(t);
+    }
+}
+
+struct task *event_get_topbar_task(void)
+{
+    return (struct task *)topbar_task;
+}
+
+void event_set_topbar_task(struct task *t)
+{
+    topbar_task = t;
+}
+
+void event_post_topbar(const event_t *ev)
+{
+    struct task *t = (struct task *)topbar_task;
     if (t)
     {
         event_post(&t->events, ev);

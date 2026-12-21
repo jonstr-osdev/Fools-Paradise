@@ -120,6 +120,7 @@
 #define HDA_PARAM_AUDIO_CAPS    0x09
 #define HDA_PARAM_PIN_CAPS      0x0C
 #define HDA_PARAM_CONN_LIST_LEN 0x0E
+#define HDA_PARAM_OUT_AMP_CAPS  0x12
 #define HDA_PARAM_AUDIO_WIDGET  0x09
 
 /* ---- widget types (bits 23:20 of audio widget caps) ---- */
@@ -215,6 +216,9 @@ typedef struct {
     u8             *stream_dma_buf; /* cached contiguous DMA buffer          */
     u32             stream_dma_pages; /* size of cached DMA buffer in pages  */
     u32             stream_rate;    /* sample rate in Hz                     */
+    u8              volume_pct;     /* cached master volume (0..100)         */
+    bool            muted;          /* cached master mute flag               */
+    u8              amp_steps;      /* codec output amp NumSteps (<= 0x7F)   */
 } hda_controller_t;
 
 /* ---- public API ---- */
@@ -222,6 +226,10 @@ void hda_init(void);
 i32  hda_play_wav(u8 *wav_data, u32 wav_size);
 void hda_stop(void);
 u8   hda_is_playing(void);
+void hda_set_volume(u8 pct);
+u8   hda_get_volume(void);
+void hda_set_mute(u8 muted);
+u8   hda_get_mute(void);
 
 /* streaming API */
 i32  hda_stream_open(u32 sample_rate, u16 bits, u16 channels, u32 buf_frames);

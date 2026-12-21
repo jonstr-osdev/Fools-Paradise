@@ -118,6 +118,11 @@ void         event_post_wm(const event_t *ev);
 void         event_set_wm_task(struct task *t);
 struct task *event_get_wm_task(void);
 
+/* route an event to the topbar task (row-0 mouse events) */
+void         event_post_topbar(const event_t *ev);
+void         event_set_topbar_task(struct task *t);
+struct task *event_get_topbar_task(void);
+
 /* ---- IPC messaging ---- */
 int  msg_post(struct task *target, int64_t code, int64_t arg1, int64_t arg2);
 int  msg_get(struct task *t, ev_msg_t *out);

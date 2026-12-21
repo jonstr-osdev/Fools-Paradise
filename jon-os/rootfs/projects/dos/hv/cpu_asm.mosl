@@ -1,0 +1,671 @@
+// ================================================================
+// dos/hv/cpu_asm.mosl -- Ring 0 x86-64 CPU/MSR/CR/VMX/SVM inline
+// assembly primitives and CPUID virtualization prober (100% MOSL)
+// ================================================================
+
+#ifndef MOSL_DOS_CPU_ASM
+#define MOSL_DOS_CPU_ASM
+
+#include "/projects/dos/types.mosl"
+
+// ---- Architectural MSR addresses ----
+#define MSR_IA32_FEATURE_CONTROL  0x0000003A
+#define MSR_IA32_MPERF            0x000000E7
+#define MSR_IA32_APERF            0x000000E8
+#define MSR_IA32_SYSENTER_CS      0x00000174
+#define MSR_IA32_SYSENTER_ESP     0x00000175
+#define MSR_IA32_SYSENTER_EIP     0x00000176
+#define MSR_IA32_PERF_STATUS      0x00000198
+#define MSR_IA32_PAT              0x00000277
+#define MSR_IA32_VMX_BASIC        0x00000480
+#define MSR_IA32_VMX_PINBASED     0x00000481
+#define MSR_IA32_VMX_PROCBASED    0x00000482
+#define MSR_IA32_VMX_EXIT_CTLS    0x00000483
+#define MSR_IA32_VMX_ENTRY_CTLS   0x00000484
+#define MSR_IA32_VMX_CR0_FIXED0   0x00000486
+#define MSR_IA32_VMX_CR0_FIXED1   0x00000487
+#define MSR_IA32_VMX_CR4_FIXED0   0x00000488
+#define MSR_IA32_VMX_CR4_FIXED1   0x00000489
+#define MSR_IA32_VMX_PROCBASED2   0x0000048B
+#define MSR_IA32_VMX_EPT_VPID_CAP 0x0000048C
+#define MSR_IA32_VMX_TRUE_PIN     0x0000048D
+#define MSR_IA32_VMX_TRUE_PROC    0x0000048E
+#define MSR_IA32_VMX_TRUE_EXIT    0x0000048F
+#define MSR_IA32_VMX_TRUE_ENTRY   0x00000490
+
+#define MSR_IA32_EFER             0xC0000080
+#define MSR_IA32_FS_BASE          0xC0000100
+#define MSR_IA32_GS_BASE          0xC0000101
+#define MSR_AMD_VM_CR             0xC0010114
+#define MSR_AMD_VM_HSAVE_PA       0xC0010117
+
+namespace dos
+{
+    // ---- CPUID wrapper (preserves callee-saved rbx/rbp/r12-r15) ----
+    void cpu_cpuid(u32 leaf, u32 subleaf, u32 *out_a, u32 *out_b, u32 *out_c, u32 *out_d)
+    {
+        u64 in_leaf = (u64)leaf;
+        u64 in_sub  = (u64)subleaf;
+        u64 r_a = 0;
+        u64 r_b = 0;
+        u64 r_c = 0;
+        u64 r_d = 0;
+
+        asm {
+            push rbx
+            mov rax, [in_leaf]
+            mov rcx, [in_sub]
+            db 0x0F, 0xA2           ; cpuid
+            mov [r_a], rax
+            mov [r_b], rbx
+            mov [r_c], rcx
+            mov [r_d], rdx
+            pop rbx
+        }
+
+        if (out_a != nullptr) { *out_a = (u32)(r_a & 0xFFFFFFFF); }
+        if (out_b != nullptr) { *out_b = (u32)(r_b & 0xFFFFFFFF); }
+        if (out_c != nullptr) { *out_c = (u32)(r_c & 0xFFFFFFFF); }
+        if (out_d != nullptr) { *out_d = (u32)(r_d & 0xFFFFFFFF); }
+    }
+
+    // ---- Zero-DIV hardware timestamp counter ----
+    u64 cpu_rdtsc()
+    {
+        u64 val = 0;
+        asm {
+            rdtsc
+            shl rdx, 32
+            or rax, rdx
+            mov [val], rax
+        }
+        return val;
+    }
+
+    // ---- MSR read/write ----
+    u64 cpu_rdmsr(u32 msr)
+    {
+        u64 m = (u64)msr;
+        u64 lo = 0;
+        u64 hi = 0;
+
+        asm {
+            mov rcx, [m]
+            rdmsr
+            mov [lo], rax
+            mov [hi], rdx
+        }
+
+        return (hi << 32) | (lo & 0xFFFFFFFF);
+    }
+
+    void cpu_wrmsr(u32 msr, u64 val)
+    {
+        u64 m  = (u64)msr;
+        u64 lo = val & 0xFFFFFFFF;
+        u64 hi = val >> 32;
+
+        asm {
+            mov rcx, [m]
+            mov rax, [lo]
+            mov rdx, [hi]
+            wrmsr
+        }
+    }
+
+    // ---- Control register reads/writes ----
+    u64 cpu_read_cr0()
+    {
+        u64 val = 0;
+        asm {
+            db 0x0F, 0x20, 0xC0     ; mov rax, cr0
+            mov [val], rax
+        }
+        return val;
+    }
+
+    void cpu_write_cr0(u64 val)
+    {
+        u64 v = val;
+        asm {
+            mov rax, [v]
+            db 0x0F, 0x22, 0xC0     ; mov cr0, rax
+        }
+    }
+
+    u64 cpu_read_cr3()
+    {
+        u64 val = 0;
+        asm {
+            db 0x0F, 0x20, 0xD8     ; mov rax, cr3
+            mov [val], rax
+        }
+        return val;
+    }
+
+    u64 cpu_read_cr4()
+    {
+        u64 val = 0;
+        asm {
+            db 0x0F, 0x20, 0xE0     ; mov rax, cr4
+            mov [val], rax
+        }
+        return val;
+    }
+
+    void cpu_write_cr4(u64 val)
+    {
+        u64 v = val;
+        asm {
+            mov rax, [v]
+            db 0x0F, 0x22, 0xE0     ; mov cr4, rax
+        }
+    }
+
+    // ---- Descriptor table & segment register reads ----
+    void cpu_sgdt(u8 *buf10)
+    {
+        u64 p = (u64)buf10;
+        asm {
+            mov rax, [p]
+            db 0x0F, 0x01, 0x00     ; sgdt [rax]
+        }
+    }
+
+    void cpu_sidt(u8 *buf10)
+    {
+        u64 p = (u64)buf10;
+        asm {
+            mov rax, [p]
+            db 0x0F, 0x01, 0x08     ; sidt [rax]
+        }
+    }
+
+    u64 cpu_dt_base(u8 *buf10)
+    {
+        u64 b = 0;
+        for (u64 i = 0; i < 8; i++)
+        {
+            b = b | (((u64)buf10[2 + i]) << (i * 8));
+        }
+        return b;
+    }
+
+    u16 cpu_read_tr()
+    {
+        u64 val = 0;
+        asm {
+            xor rax, rax
+            db 0x66, 0x0F, 0x00, 0xC8   ; str ax
+            mov [val], rax
+        }
+        return (u16)(val & 0xFFFF);
+    }
+
+    u16 cpu_read_cs()
+    {
+        u64 val = 0;
+        asm {
+            xor rax, rax
+            db 0x66, 0x8C, 0xC8         ; mov ax, cs
+            mov [val], rax
+        }
+        return (u16)(val & 0xFFFF);
+    }
+
+    u16 cpu_read_ds()
+    {
+        u64 val = 0;
+        asm {
+            xor rax, rax
+            db 0x66, 0x8C, 0xD8         ; mov ax, ds
+            mov [val], rax
+        }
+        return (u16)(val & 0xFFFF);
+    }
+
+    u16 cpu_read_es()
+    {
+        u64 val = 0;
+        asm {
+            xor rax, rax
+            db 0x66, 0x8C, 0xC0         ; mov ax, es
+            mov [val], rax
+        }
+        return (u16)(val & 0xFFFF);
+    }
+
+    u16 cpu_read_ss()
+    {
+        u64 val = 0;
+        asm {
+            xor rax, rax
+            db 0x66, 0x8C, 0xD0         ; mov ax, ss
+            mov [val], rax
+        }
+        return (u16)(val & 0xFFFF);
+    }
+
+    u16 cpu_read_fs()
+    {
+        u64 val = 0;
+        asm {
+            xor rax, rax
+            db 0x66, 0x8C, 0xE0         ; mov ax, fs
+            mov [val], rax
+        }
+        return (u16)(val & 0xFFFF);
+    }
+
+    u16 cpu_read_gs()
+    {
+        u64 val = 0;
+        asm {
+            xor rax, rax
+            db 0x66, 0x8C, 0xE8         ; mov ax, gs
+            mov [val], rax
+        }
+        return (u16)(val & 0xFFFF);
+    }
+
+    // Decode 64-bit TSS base from live GDT for HOST_TR_BASE
+    u64 cpu_decode_tr_base(u64 gdtr_base, u16 tr_sel)
+    {
+        u64 off = (u64)(tr_sel & 0xFFF8);
+        u8 *d = (u8 *)(gdtr_base + off);
+        u64 lo  = (u64)d[2] | ((u64)d[3] << 8);
+        u64 mid = (u64)d[4];
+        u64 hi  = (u64)d[7];
+        u64 u32_hi = (u64)d[8] | ((u64)d[9] << 8) | ((u64)d[10] << 16) | ((u64)d[11] << 24);
+        return lo | (mid << 16) | (hi << 24) | (u32_hi << 32);
+    }
+
+    // ---- Intel VT-x raw instruction wrappers ----
+    // Return value: 0 = success, 1 = CF=1 (VMfailInvalid), 2 = ZF=1 (VMfailValid)
+    i64 cpu_vmxon(u64 phys_addr)
+    {
+        u64 pa  = phys_addr;
+        u64 err = 0;
+        asm {
+            lea rax, [pa]
+            db 0xF3, 0x0F, 0xC7, 0x30   ; vmxon [rax]
+            jc .vmxon_cf
+            jz .vmxon_zf
+            jmp .vmxon_ok
+        .vmxon_cf:
+            mov rax, 1
+            mov [err], rax
+            jmp .vmxon_ok
+        .vmxon_zf:
+            mov rax, 2
+            mov [err], rax
+        .vmxon_ok:
+        }
+        return (i64)err;
+    }
+
+    i64 cpu_vmclear(u64 phys_addr)
+    {
+        u64 pa  = phys_addr;
+        u64 err = 0;
+        asm {
+            lea rax, [pa]
+            db 0x66, 0x0F, 0xC7, 0x30   ; vmclear [rax]
+            jc .vmc_cf
+            jz .vmc_zf
+            jmp .vmc_ok
+        .vmc_cf:
+            mov rax, 1
+            mov [err], rax
+            jmp .vmc_ok
+        .vmc_zf:
+            mov rax, 2
+            mov [err], rax
+        .vmc_ok:
+        }
+        return (i64)err;
+    }
+
+    i64 cpu_vmptrld(u64 phys_addr)
+    {
+        u64 pa  = phys_addr;
+        u64 err = 0;
+        asm {
+            lea rax, [pa]
+            db 0x0F, 0xC7, 0x30         ; vmptrld [rax]
+            jc .vmp_cf
+            jz .vmp_zf
+            jmp .vmp_ok
+        .vmp_cf:
+            mov rax, 1
+            mov [err], rax
+            jmp .vmp_ok
+        .vmp_zf:
+            mov rax, 2
+            mov [err], rax
+        .vmp_ok:
+        }
+        return (i64)err;
+    }
+
+    i64 cpu_vmread(u64 field, u64 *out_val)
+    {
+        u64 f   = field;
+        u64 v   = 0;
+        u64 err = 0;
+        asm {
+            mov rax, [f]
+            xor rdx, rdx
+            db 0x0F, 0x78, 0xC2         ; vmread rdx, rax
+            jc .vmr_cf
+            jz .vmr_zf
+            mov [v], rdx
+            jmp .vmr_ok
+        .vmr_cf:
+            mov rax, 1
+            mov [err], rax
+            jmp .vmr_ok
+        .vmr_zf:
+            mov rax, 2
+            mov [err], rax
+        .vmr_ok:
+        }
+        if (out_val != nullptr) { *out_val = v; }
+        return (i64)err;
+    }
+
+    i64 cpu_vmwrite(u64 field, u64 val)
+    {
+        u64 f   = field;
+        u64 v   = val;
+        u64 err = 0;
+        asm {
+            mov rax, [f]
+            mov rdx, [v]
+            db 0x0F, 0x79, 0xC2         ; vmwrite rax, rdx
+            jc .vmw_cf
+            jz .vmw_zf
+            jmp .vmw_ok
+        .vmw_cf:
+            mov rax, 1
+            mov [err], rax
+            jmp .vmw_ok
+        .vmw_zf:
+            mov rax, 2
+            mov [err], rax
+        .vmw_ok:
+        }
+        return (i64)err;
+    }
+
+    i64 cpu_vmxoff()
+    {
+        u64 err = 0;
+        asm {
+            db 0x0F, 0x01, 0xC4         ; vmxoff
+            jc .vmo_cf
+            jz .vmo_zf
+            jmp .vmo_ok
+        .vmo_cf:
+            mov rax, 1
+            mov [err], rax
+            jmp .vmo_ok
+        .vmo_zf:
+            mov rax, 2
+            mov [err], rax
+        .vmo_ok:
+        }
+        return (i64)err;
+    }
+
+    i64 cpu_invept(u64 inv_type, u64 eptp)
+    {
+        u64 t = inv_type;
+        u64 desc[2];
+        desc[0] = eptp;
+        desc[1] = 0;
+        u64 desc_ptr = (u64)&desc[0];
+        u64 err = 0;
+        asm {
+            mov rax, [t]
+            mov rdx, [desc_ptr]
+            db 0x66, 0x0F, 0x38, 0x80, 0x02 ; invept rax, [rdx]
+            jc .ie_cf
+            jz .ie_zf
+            jmp .ie_ok
+        .ie_cf:
+            mov rax, 1
+            mov [err], rax
+            jmp .ie_ok
+        .ie_zf:
+            mov rax, 2
+            mov [err], rax
+        .ie_ok:
+        }
+        return (i64)err;
+    }
+
+    i64 cpu_invvpid(u64 inv_type, u64 vpid)
+    {
+        u64 t = inv_type;
+        u64 desc[2];
+        desc[0] = vpid & 0xFFFF;
+        desc[1] = 0;
+        u64 desc_ptr = (u64)&desc[0];
+        u64 err = 0;
+        asm {
+            mov rax, [t]
+            mov rdx, [desc_ptr]
+            db 0x66, 0x0F, 0x38, 0x81, 0x02 ; invvpid rax, [rdx]
+            jc .iv_cf
+            jz .iv_zf
+            jmp .iv_ok
+        .iv_cf:
+            mov rax, 1
+            mov [err], rax
+            jmp .iv_ok
+        .iv_zf:
+            mov rax, 2
+            mov [err], rax
+        .iv_ok:
+        }
+        return (i64)err;
+    }
+
+    // ---- AMD-V SVM raw instruction wrappers ----
+    void cpu_stgi()
+    {
+        asm {
+            db 0x0F, 0x01, 0xDC         ; stgi
+        }
+    }
+
+    void cpu_vmsave(u64 pa)
+    {
+        u64 p = pa;
+        asm {
+            mov rax, [p]
+            db 0x0F, 0x01, 0xDB         ; vmsave rax
+        }
+    }
+
+    // ---- Runtime CPUID & MSR virtualization capability probe ----
+    void _write_u32_chars(u8 *dst, u32 v)
+    {
+        dst[0] = (u8)(v & 0xFF);
+        dst[1] = (u8)((v >> 8) & 0xFF);
+        dst[2] = (u8)((v >> 16) & 0xFF);
+        dst[3] = (u8)((v >> 24) & 0xFF);
+    }
+
+    i32 hv_probe_cpu(dos_hv_caps_t *caps)
+    {
+        c::memset((u8 *)caps, 0, sizeof(dos_hv_caps_t));
+
+        u32 a = 0;
+        u32 b = 0;
+        u32 c_reg = 0;
+        u32 d = 0;
+        cpu_cpuid(0, 0, &a, &b, &c_reg, &d);
+        u32 max_std_leaf = a;
+
+        _write_u32_chars(&caps->vendor_str[0], b);
+        _write_u32_chars(&caps->vendor_str[4], d);
+        _write_u32_chars(&caps->vendor_str[8], c_reg);
+        caps->vendor_str[12] = 0;
+
+        if (max_std_leaf >= 6)
+        {
+            u32 pa = 0; u32 pb = 0; u32 pc = 0; u32 pd = 0;
+            cpu_cpuid(6, 0, &pa, &pb, &pc, &pd);
+            if ((pc & 1) != 0)
+            {
+                caps->has_aperf = 1;
+            }
+        }
+
+        if (c::strcmp(caps->vendor_str, "GenuineIntel") == 0)
+        {
+            caps->vendor = DOS_HV_VENDOR_INTEL;
+        }
+        else if (c::strcmp(caps->vendor_str, "AuthenticAMD") == 0)
+        {
+            caps->vendor = DOS_HV_VENDOR_AMD;
+        }
+        else
+        {
+            caps->vendor = DOS_HV_VENDOR_NONE;
+            caps->status = DOS_HV_ERR_UNSUPPORTED;
+            c::dbg_log("DOS:HV:CPUID vendor=OTHER unsupported\r\n");
+            return caps->status;
+        }
+
+        if (caps->vendor == DOS_HV_VENDOR_INTEL)
+        {
+            cpu_cpuid(1, 0, &a, &b, &c_reg, &d);
+            if ((c_reg & (1 << 7)) != 0)
+            {
+                caps->has_est = 1;
+            }
+            if ((c_reg & (1 << 5)) == 0)
+            {
+                caps->status = DOS_HV_ERR_UNSUPPORTED;
+                c::dbg_log("DOS:HV:CPUID vendor=Intel vmx=0\r\n");
+                return caps->status;
+            }
+            caps->has_vmx = 1;
+
+            // Check IA32_FEATURE_CONTROL lock (bit 0) and enable outside SMX (bit 2)
+            u64 fc = cpu_rdmsr(MSR_IA32_FEATURE_CONTROL);
+            caps->feature_ctrl = fc;
+            if ((fc & 1) != 0 && (fc & 4) == 0)
+            {
+                caps->bios_disabled = 1;
+                caps->status = DOS_HV_ERR_BIOS_DISABLED;
+                c::dbg_log("DOS:HV:CPUID vendor=Intel vmx=1 bios_locked_off=1\r\n");
+                return caps->status;
+            }
+
+            u64 vmx_basic = cpu_rdmsr(MSR_IA32_VMX_BASIC);
+            caps->vmx_rev_id = (u32)(vmx_basic & 0x7FFFFFFF);
+            caps->vmx_true_ctls = (u32)((vmx_basic >> 55) & 1);
+
+            u64 proc_msr = (caps->vmx_true_ctls != 0)
+                ? cpu_rdmsr(MSR_IA32_VMX_TRUE_PROC)
+                : cpu_rdmsr(MSR_IA32_VMX_PROCBASED);
+            u32 proc_allowed1 = (u32)(proc_msr >> 32);
+
+            u32 proc2_allowed1 = 0;
+            if ((proc_allowed1 & (1 << 31)) != 0)
+            {
+                u64 proc2_msr = cpu_rdmsr(MSR_IA32_VMX_PROCBASED2);
+                proc2_allowed1 = (u32)(proc2_msr >> 32);
+                if ((proc2_allowed1 & (1 << 1)) != 0)
+                {
+                    caps->has_ept = 1;
+                }
+                if ((proc2_allowed1 & (1 << 7)) != 0)
+                {
+                    caps->has_ug = 1;
+                }
+            }
+
+            if (caps->has_ept == 0)
+            {
+                caps->status = DOS_HV_ERR_NO_SLAT;
+                c::dbg_log("DOS:HV:CPUID vendor=Intel vmx=1 ept=0\r\n");
+                return caps->status;
+            }
+            if (caps->has_ug == 0)
+            {
+                caps->status = DOS_HV_ERR_NO_UG;
+                c::dbg_log("DOS:HV:CPUID vendor=Intel vmx=1 ept=1 ug=0\r\n");
+                return caps->status;
+            }
+
+            u64 ept_cap = cpu_rdmsr(MSR_IA32_VMX_EPT_VPID_CAP);
+            caps->ept_vpid_cap = ept_cap;
+            if ((ept_cap & (1 << 14)) != 0)
+            {
+                caps->ept_wb_ok = 1;
+            }
+            if ((proc2_allowed1 & (1 << 5)) != 0 &&
+                ((ept_cap >> 32) & 1) != 0 &&
+                ((ept_cap >> 41) & 1) != 0)
+            {
+                caps->has_vpid = 1;
+            }
+
+            caps->status = DOS_HV_OK;
+            u8 cbuf[96];
+            c::snprintf(&cbuf[0], 96, "DOS:HV:CPUID vendor=Intel vmx=1 ept=1 ug=1 vpid=%u wb=%u OK\r\n",
+                        caps->has_vpid, caps->ept_wb_ok);
+            c::dbg_log(&cbuf[0]);
+            return DOS_HV_OK;
+        }
+
+        // AMD-V SVM probe
+        u32 max_ext = 0;
+        cpu_cpuid(0x80000000, 0, &max_ext, &b, &c_reg, &d);
+        if (max_ext < 0x8000000A)
+        {
+            caps->status = DOS_HV_ERR_UNSUPPORTED;
+            c::dbg_log("DOS:HV:CPUID vendor=AMD svm=0\r\n");
+            return caps->status;
+        }
+
+        cpu_cpuid(0x80000001, 0, &a, &b, &c_reg, &d);
+        if ((c_reg & (1 << 2)) == 0)
+        {
+            caps->status = DOS_HV_ERR_UNSUPPORTED;
+            c::dbg_log("DOS:HV:CPUID vendor=AMD svm=0\r\n");
+            return caps->status;
+        }
+        caps->has_svm = 1;
+
+        u64 vm_cr = cpu_rdmsr(MSR_AMD_VM_CR);
+        caps->vm_cr = vm_cr;
+        if ((vm_cr & (1 << 4)) != 0)
+        {
+            caps->bios_disabled = 1;
+            caps->status = DOS_HV_ERR_BIOS_DISABLED;
+            c::dbg_log("DOS:HV:CPUID vendor=AMD svm=1 bios_disabled=1\r\n");
+            return caps->status;
+        }
+
+        cpu_cpuid(0x8000000A, 0, &a, &b, &c_reg, &d);
+        caps->svm_nasid = b;
+        if ((d & 1) == 0)
+        {
+            caps->status = DOS_HV_ERR_NO_SLAT;
+            c::dbg_log("DOS:HV:CPUID vendor=AMD svm=1 npt=0\r\n");
+            return caps->status;
+        }
+        caps->has_npt = 1;
+        caps->status = DOS_HV_OK;
+        c::dbg_log("DOS:HV:CPUID vendor=AMD svm=1 npt=1 OK\r\n");
+        return DOS_HV_OK;
+    }
+}
+
+#endif

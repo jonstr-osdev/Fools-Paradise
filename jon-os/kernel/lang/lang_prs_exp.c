@@ -586,11 +586,11 @@ void prs_expression(compiler_ctx_t *cc, i64 min_prec)
     }
 }
 
-/* Decaying a 1D struct array yields a pointer to its element type. */
+/* Decaying a 1D array yields a pointer to its element type. */
 static void _decay_struct_array(compiler_ctx_t *cc, hash_class_t *elem_cls)
 {
     cc->cur_arr_dim.cnt = 0;
-    if (elem_cls && elem_cls->member_lst && elem_cls->ptr_stars_cnt == 0)
+    if (elem_cls && elem_cls->ptr_stars_cnt == 0)
     {
         cc->last_expr_class = type_ptr_to(elem_cls);
     }
@@ -2078,6 +2078,13 @@ static void _prs_primary_and_prefix(compiler_ctx_t *cc)
         if (_needs_lvalue(cc))
         {
             cc->cur_deref_size = deref_sz;
+        }
+        else if (cc->last_expr_class && cc->last_expr_class->member_lst
+                 && cc->last_expr_class->ptr_stars_cnt == 0)
+        {
+            /* Struct values flow as pointers in RAX (IC_ASSIGN / IC_SRET_COPY /
+               member access all consume the struct address directly). */
+            cc->cur_deref_size = 0;
         }
         else
         {

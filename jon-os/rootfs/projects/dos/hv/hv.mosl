@@ -1,0 +1,347 @@
+// ================================================================
+// dos/hv/hv.mosl -- Unified pure-MOSL hypervisor interface
+// dispatching Intel VT-x (UG+EPT), AMD-V (SVM+NPT), or
+// HV_BACKEND_SYNTHETIC for automated QEMU TCG unit tests
+// ================================================================
+
+#ifndef MOSL_DOS_HV
+#define MOSL_DOS_HV
+
+#include "/projects/dos/types.mosl"
+#include "/projects/dos/hv/cpu_asm.mosl"
+#include "/projects/dos/hv/guest_mem.mosl"
+#include "/projects/dos/hv/vmx.mosl"
+#include "/projects/dos/hv/svm.mosl"
+
+namespace dos
+{
+    void hv_init_real_mode_regs(dos_regs_t *r)
+    {
+        c::memset((u8 *)r, 0, sizeof(dos_regs_t));
+        r->rflags = 0x0202;  // reserved bit 1 + IF=1
+        r->cr0    = 0x0010;  // ET=1, PE=0, PG=0 (16-bit real mode)
+
+        // CS: 16-bit real-mode code segment (P=1, S=1, Code/Read/Accessed = 0x9B)
+        r->cs.selector = DOS_ROM_SEG;
+        r->cs.base     = DOS_ROM_BASE;
+        r->cs.limit    = 0xFFFF;
+        r->cs.access   = 0x009B;
+
+        // Data/stack segments: 16-bit real-mode data (P=1, S=1, Data/RW/Accessed = 0x93)
+        r->ds.selector = 0; r->ds.base = 0; r->ds.limit = 0xFFFF; r->ds.access = 0x0093;
+        r->es.selector = 0; r->es.base = 0; r->es.limit = 0xFFFF; r->es.access = 0x0093;
+        r->fs.selector = 0; r->fs.base = 0; r->fs.limit = 0xFFFF; r->fs.access = 0x0093;
+        r->gs.selector = 0; r->gs.base = 0; r->gs.limit = 0xFFFF; r->gs.access = 0x0093;
+        r->ss.selector = 0; r->ss.base = 0; r->ss.limit = 0xFFFF; r->ss.access = 0x0093;
+
+        // LDTR unusable (0x10000); TR usable 32-bit busy TSS (0x008B -- required by Intel UG)
+        r->ldtr.selector = 0; r->ldtr.base = 0; r->ldtr.limit = 0xFFFF; r->ldtr.access = 0x10000;
+        r->tr.selector   = 0; r->tr.base   = 0; r->tr.limit   = 0xFFFF; r->tr.access   = 0x008B;
+
+        r->gdtr_base  = 0;
+        r->gdtr_limit = 0xFFFF;
+        r->idtr_base  = 0;
+        r->idtr_limit = 0x03FF; // 256 x 4-byte real-mode IVT
+    }
+
+    void hv_set_real_seg(dos_seg_t *s, u16 seg, u32 is_code)
+    {
+        s->selector = seg;
+        s->base     = ((u64)seg) << 4;
+        s->limit    = 0xFFFF;
+        s->access   = (is_code != 0) ? 0x009B : 0x0093;
+    }
+
+    i32 hv_probe(dos_hv_caps_t *caps)
+    {
+        return hv_probe_cpu(caps);
+    }
+
+    void hv_destroy(dos_hv_t *hv, dos_mem_t *mem)
+    {
+        if (hv != nullptr && hv->active != 0)
+        {
+            if (hv->backend == DOS_HV_BACKEND_VMX)
+            {
+                vmx_destroy(&hv->vmx);
+            }
+            else if (hv->backend == DOS_HV_BACKEND_SVM)
+            {
+                svm_destroy(&hv->svm);
+            }
+            hv->active  = 0;
+            hv->backend = DOS_HV_BACKEND_NONE;
+        }
+        if (mem != nullptr)
+        {
+            guest_mem_free(mem);
+        }
+    }
+
+    // Create a real hardware-virtualized guest (Intel VT-x UG+EPT or AMD-V SVM+NPT)
+    i32 hv_create(dos_hv_t *hv, dos_mem_t *mem, dos_regs_t *regs, u64 ram_size)
+    {
+        c::memset((u8 *)hv, 0, sizeof(dos_hv_t));
+        i32 pstatus = hv_probe_cpu(&hv->caps);
+        if (pstatus != DOS_HV_OK)
+        {
+            c::dbg_log("DOS:HV:BACKEND NONE\r\n");
+            return pstatus;
+        }
+
+        hv_init_real_mode_regs(regs);
+
+        u32 slat_mode = (hv->caps.vendor == DOS_HV_VENDOR_AMD) ? DOS_SLAT_NPT : DOS_SLAT_EPT;
+        i32 mrc = guest_mem_init(mem, ram_size, slat_mode, hv->caps.ept_wb_ok, hv->caps.vendor);
+        if (mrc != DOS_HV_OK)
+        {
+            return mrc;
+        }
+
+        if (hv->caps.vendor == DOS_HV_VENDOR_INTEL)
+        {
+            c::dbg_log("DOS:HV:BACKEND VMX\r\n");
+            i32 vrc = vmx_init(&hv->vmx, &hv->caps, mem, regs);
+            if (vrc != DOS_HV_OK)
+            {
+                guest_mem_free(mem);
+                return vrc;
+            }
+            hv->backend = DOS_HV_BACKEND_VMX;
+            hv->active  = 1;
+            return DOS_HV_OK;
+        }
+
+        if (hv->caps.vendor == DOS_HV_VENDOR_AMD)
+        {
+            c::dbg_log("DOS:HV:BACKEND SVM\r\n");
+            i32 src = svm_init(&hv->svm, mem, regs);
+            if (src != DOS_HV_OK)
+            {
+                guest_mem_free(mem);
+                return src;
+            }
+            hv->backend = DOS_HV_BACKEND_SVM;
+            hv->active  = 1;
+            return DOS_HV_OK;
+        }
+
+        guest_mem_free(mem);
+        return DOS_HV_ERR_UNSUPPORTED;
+    }
+
+    // Create a synthetic-backend VM for automated QEMU TCG unit tests (same guest memory & exit loop)
+    i32 hv_create_synthetic(dos_hv_t *hv, dos_mem_t *mem, dos_regs_t *regs, u64 ram_size, u32 sim_vendor)
+    {
+        c::memset((u8 *)hv, 0, sizeof(dos_hv_t));
+        hv_init_real_mode_regs(regs);
+
+        u32 slat_mode = (sim_vendor == DOS_HV_VENDOR_AMD) ? DOS_SLAT_NPT : DOS_SLAT_EPT;
+        i32 mrc = guest_mem_init(mem, ram_size, slat_mode, 1, sim_vendor);
+        if (mrc != DOS_HV_OK)
+        {
+            return mrc;
+        }
+
+        hv->caps.vendor = sim_vendor;
+        hv->caps.status = DOS_HV_OK;
+        hv->backend     = DOS_HV_BACKEND_SYNTHETIC;
+        hv->active      = 1;
+        c::dbg_log("DOS:HV:BACKEND SYNTHETIC\r\n");
+        return DOS_HV_OK;
+    }
+
+    i32 hv_synth_push_exit(dos_hv_t *hv, dos_exit_info_t *ev)
+    {
+        u32 next = (hv->synth.tail + 1) % DOS_SYNTH_MAX_EXITS;
+        if (next == hv->synth.head)
+        {
+            return -1;
+        }
+        hv->synth.queue[hv->synth.tail] = *ev;
+        hv->synth.tail = next;
+        return 0;
+    }
+
+    i32 hv_run_once(dos_hv_t *hv, dos_regs_t *regs, dos_exit_info_t *out)
+    {
+        if (hv->backend == DOS_HV_BACKEND_VMX)
+        {
+            return vmx_run_once(&hv->vmx, regs, out, &hv->fast);
+        }
+        if (hv->backend == DOS_HV_BACKEND_SVM)
+        {
+            return svm_run_once(&hv->svm, regs, out, &hv->fast);
+        }
+        if (hv->backend == DOS_HV_BACKEND_SYNTHETIC)
+        {
+            if (hv->synth.head == hv->synth.tail)
+            {
+                c::memset((u8 *)out, 0, sizeof(dos_exit_info_t));
+                out->reason = DOS_EXIT_HLT;
+                return DOS_HV_OK;
+            }
+            *out = hv->synth.queue[hv->synth.head];
+            hv->synth.head = (hv->synth.head + 1) % DOS_SYNTH_MAX_EXITS;
+            return DOS_HV_OK;
+        }
+        return DOS_HV_ERR_UNSUPPORTED;
+    }
+
+    u32 hv_in_irq_shadow(dos_hv_t *hv)
+    {
+        if (hv == nullptr) { return 0; }
+        if (hv->backend == DOS_HV_BACKEND_VMX)
+        {
+            return (hv->vmx.intr_shadow != 0) ? 1 : 0;
+        }
+        if (hv->backend == DOS_HV_BACKEND_SVM)
+        {
+            return (hv->svm.intr_shadow != 0) ? 1 : 0;
+        }
+        return 0;
+    }
+
+    u32 hv_has_pending_irq(dos_hv_t *hv)
+    {
+        if (hv == nullptr) { return 0; }
+        if (hv->backend == DOS_HV_BACKEND_VMX)
+        {
+            return (hv->vmx.irq_injected != 0) ? 1 : 0;
+        }
+        if (hv->backend == DOS_HV_BACKEND_SVM)
+        {
+            return svm_has_pending_irq(&hv->svm);
+        }
+        return 0;
+    }
+
+    void hv_inject_irq(dos_hv_t *hv, u8 vector)
+    {
+        if (hv->backend == DOS_HV_BACKEND_VMX)
+        {
+            vmx_inject_irq(&hv->vmx, vector);
+        }
+        else if (hv->backend == DOS_HV_BACKEND_SVM)
+        {
+            svm_inject_irq(&hv->svm, vector);
+        }
+        else if (hv->backend == DOS_HV_BACKEND_SYNTHETIC)
+        {
+            if (hv->synth.injected_count < 32)
+            {
+                hv->synth.injected_irqs[hv->synth.injected_count] = (u32)vector;
+                hv->synth.injected_count++;
+            }
+        }
+    }
+
+    void hv_set_irq_window(dos_hv_t *hv, u32 enable)
+    {
+        if (hv->backend == DOS_HV_BACKEND_VMX)
+        {
+            vmx_set_irq_window(&hv->vmx, enable);
+        }
+        else if (hv->backend == DOS_HV_BACKEND_SVM)
+        {
+            svm_set_irq_window(&hv->svm, enable);
+        }
+    }
+
+    void hv_set_vga_planar_trap(dos_hv_t *hv, dos_mem_t *mem, u32 enabled)
+    {
+        u32 want_state = (enabled != 0) ? 1 : 0;
+        u32 need_flush = 0;
+        if (mem != nullptr && mem->slat_low_vga_state != want_state)
+        {
+            guest_mem_set_vga_planar_trap(mem, enabled);
+            need_flush = 1;
+        }
+        else if (mem != nullptr)
+        {
+            mem->planar_trap_on = want_state;
+        }
+        if (hv->backend == DOS_HV_BACKEND_VMX)
+        {
+            vmx_switch_ept(&hv->vmx, (u64)mem->slat_pml4, hv->caps.ept_wb_ok, need_flush);
+        }
+        else if (hv->backend == DOS_HV_BACKEND_SVM)
+        {
+            svm_switch_npt(&hv->svm, (u64)mem->slat_pml4, 1, need_flush);
+        }
+        else if (hv->backend == DOS_HV_BACKEND_SYNTHETIC)
+        {
+            hv->synth.planar_trap_count++;
+        }
+    }
+
+    void hv_map_vga_plane(dos_hv_t *hv, dos_mem_t *mem, u8 *planes_base, u32 plane, u32 writable)
+    {
+        // Fast path: switch directly to prebuilt per-plane SLAT PML4 with ZERO TLB flushes!
+        if (writable != 0 && plane < 4 && mem != nullptr && mem->vga_slat_pml4[plane] != 0)
+        {
+            mem->planar_trap_on = 1;
+            if (hv->backend == DOS_HV_BACKEND_VMX)
+            {
+                vmx_switch_ept(&hv->vmx, mem->vga_slat_pml4[plane], hv->caps.ept_wb_ok, 0);
+                return;
+            }
+            if (hv->backend == DOS_HV_BACKEND_SVM && hv->caps.svm_nasid >= 6)
+            {
+                svm_switch_npt(&hv->svm, mem->vga_slat_pml4[plane], 2 + plane, 0);
+                return;
+            }
+        }
+
+        u32 want_state = (writable != 0) ? (6 + plane) : (2 + plane);
+        u32 need_flush = 0;
+        if (mem != nullptr && mem->slat_low_vga_state != want_state)
+        {
+            guest_mem_map_vga_plane(mem, planes_base, plane, writable);
+            need_flush = 1;
+        }
+        else if (mem != nullptr)
+        {
+            mem->planar_trap_on = 1;
+        }
+        if (hv->backend == DOS_HV_BACKEND_VMX)
+        {
+            vmx_switch_ept(&hv->vmx, (u64)mem->slat_pml4, hv->caps.ept_wb_ok, need_flush);
+        }
+        else if (hv->backend == DOS_HV_BACKEND_SVM)
+        {
+            svm_switch_npt(&hv->svm, (u64)mem->slat_pml4, 1, need_flush);
+        }
+    }
+
+    void hv_ensure_vbe_lfb(dos_hv_t *hv, dos_mem_t *mem)
+    {
+        if (mem == nullptr || mem->vbe_lfb_base != nullptr) { return; }
+        if (guest_mem_ensure_vbe_lfb(mem) != 0) { return; }
+        if (hv != nullptr && hv->backend == DOS_HV_BACKEND_VMX && hv->vmx.vmxon_active != 0)
+        {
+            cpu_invept(1, hv->vmx.eptp);
+        }
+        else if (hv != nullptr && hv->backend == DOS_HV_BACKEND_SVM)
+        {
+            hv->svm.tlb_flush_req = 1;
+        }
+    }
+
+    u8 *hv_status_str(i32 status)
+    {
+        if (status == DOS_HV_OK)                { return "OK"; }
+        if (status == DOS_HV_ERR_UNSUPPORTED)   { return "CPU lacks VT-x / AMD-V"; }
+        if (status == DOS_HV_ERR_BIOS_DISABLED) { return "Virtualization disabled in BIOS"; }
+        if (status == DOS_HV_ERR_NO_SLAT)       { return "CPU lacks EPT / NPT"; }
+        if (status == DOS_HV_ERR_NO_UG)         { return "Intel CPU lacks Unrestricted Guest"; }
+        if (status == DOS_HV_ERR_OOM)           { return "PMM out of memory"; }
+        if (status == DOS_HV_ERR_VMXON)         { return "VMXON failed"; }
+        if (status == DOS_HV_ERR_VMCS)          { return "VMCLEAR/VMPTRLD failed"; }
+        if (status == DOS_HV_ERR_VMLAUNCH)      { return "VMLAUNCH/VMRESUME failed"; }
+        if (status == DOS_HV_ERR_VMRUN)         { return "AMD VMRUN failed"; }
+        return "Unknown hypervisor error";
+    }
+}
+
+#endif

@@ -1,0 +1,506 @@
+// ================================================================
+// dos/os/loader.mosl -- .COM and relocated MZ .EXE loader,
+// decoupled console I/O buffers, and nested EXEC 4Bh / EXIT 4Ch
+// process stack (up to DOS_MAX_PROC_DEPTH levels)
+// ================================================================
+
+#ifndef MOSL_DOS_LOADER
+#define MOSL_DOS_LOADER
+
+#include "/projects/dos/types.mosl"
+#include "/projects/dos/hv/guest_mem.mosl"
+#include "/projects/dos/hv/hv.mosl"
+#include "/projects/dos/os/fs_fpfs.mosl"
+#include "/projects/dos/os/mem_psp.mosl"
+
+// ---- Saved parent process context frame for nested EXEC 4Bh ----
+struct dos_proc_frame_t {
+    u16        psp_seg;
+    u16        env_seg;
+    u16        dta_seg;
+    u16        dta_off;
+    dos_regs_t saved_regs;
+};
+
+// ---- DOS OS process state & decoupled console I/O buffers ----
+struct dos_os_t {
+    u32              proc_depth;
+    u32              _pad0;
+    dos_proc_frame_t frames[DOS_MAX_PROC_DEPTH];
+    u16              last_exit_code;
+    u8               dos_ver_major;
+    u8               dos_ver_minor;
+    u8               break_flag;
+    u8               switchar;
+    u8               _pad1[2];
+    u8               con_out_buf[512];
+    u32              con_out_len;
+    u8               con_in_buf[128];
+    u32              con_in_head;
+    u32              con_in_tail;
+    u32              terminated;
+    i32              final_exit_code;
+};
+
+namespace dos
+{
+    u16 _ldr_r16(u8 *buf, u32 off)
+    {
+        return (u16)buf[off] | (((u16)buf[off + 1]) << 8);
+    }
+
+    dos_os_t *os_create()
+    {
+        dos_os_t *os = (dos_os_t *)c::malloc(sizeof(dos_os_t));
+        if (os == nullptr)
+        {
+            return nullptr;
+        }
+        c::memset((u8 *)os, 0, sizeof(dos_os_t));
+
+        os->dos_ver_major = 5;
+        os->dos_ver_minor = 0;
+        os->break_flag = 0;
+        os->switchar = '/';
+        os->proc_depth = 0;
+        os->terminated = 0;
+        os->final_exit_code = 0;
+        return os;
+    }
+
+    void os_destroy(dos_os_t *os)
+    {
+        if (os != nullptr)
+        {
+            c::free((u8 *)os);
+        }
+    }
+
+    // ---- Decoupled console I/O ring / output buffer helpers ----
+
+    void os_con_write_byte(dos_os_t *os, u8 ch)
+    {
+        if (os == nullptr)
+        {
+            return;
+        }
+        if (os->con_out_len < 512)
+        {
+            os->con_out_buf[os->con_out_len] = ch;
+            os->con_out_len++;
+        }
+    }
+
+    void os_con_push_input(dos_os_t *os, u8 ch)
+    {
+        if (os == nullptr)
+        {
+            return;
+        }
+        u32 next = (os->con_in_tail + 1) % 128;
+        if (next != os->con_in_head)
+        {
+            os->con_in_buf[os->con_in_tail] = ch;
+            os->con_in_tail = next;
+        }
+    }
+
+    bool os_con_has_input(dos_os_t *os)
+    {
+        if (os == nullptr)
+        {
+            return false;
+        }
+        return os->con_in_head != os->con_in_tail;
+    }
+
+    u8 os_con_pop_input(dos_os_t *os)
+    {
+        if (os == nullptr || os->con_in_head == os->con_in_tail)
+        {
+            return 0;
+        }
+        u8 ch = os->con_in_buf[os->con_in_head];
+        os->con_in_head = (os->con_in_head + 1) % 128;
+        return ch;
+    }
+
+    // ---- Binary loader: MZ .EXE (with full relocations) and flat .COM ----
+
+    i32 loader_load_buffer(dos_vm_t *vm, dos_mem_psp_t *mp, dos_os_t *os,
+                           u8 *img, u32 img_size, u8 *exe_name, u8 *cmdline,
+                           u16 parent_psp)
+    {
+        if (vm == nullptr || mp == nullptr || os == nullptr || img == nullptr || img_size == 0)
+        {
+            return DOS_ERR_INVALID_FORMAT;
+        }
+        if (os->proc_depth >= DOS_MAX_PROC_DEPTH)
+        {
+            return DOS_ERR_NO_MEMORY;
+        }
+
+        bool is_mz = false;
+        if (img_size >= 28)
+        {
+            if ((img[0] == 0x4D && img[1] == 0x5A) || (img[0] == 0x5A && img[1] == 0x4D))
+            {
+                is_mz = true;
+            }
+        }
+
+        u16 env_seg = env_build(&vm->mem, mp, 0x0008, exe_name);
+        if (env_seg == 0)
+        {
+            return DOS_ERR_NO_MEMORY;
+        }
+
+        u16 psp_seg = 0;
+
+        if (is_mz)
+        {
+            u16 e_cblp     = _ldr_r16(img, 2);
+            u16 e_cp       = _ldr_r16(img, 4);
+            u16 e_crlc     = _ldr_r16(img, 6);
+            u16 e_cparhdr  = _ldr_r16(img, 8);
+            u16 e_minalloc = _ldr_r16(img, 10);
+            u16 e_maxalloc = _ldr_r16(img, 12);
+            u16 e_ss       = _ldr_r16(img, 14);
+            u16 e_sp       = _ldr_r16(img, 16);
+            u16 e_ip       = _ldr_r16(img, 20);
+            u16 e_cs       = _ldr_r16(img, 22);
+            u16 e_lfarlc   = _ldr_r16(img, 24);
+
+            u32 hdr_bytes = ((u32)e_cparhdr) * 16;
+            if (hdr_bytes < 28 || hdr_bytes > img_size)
+            {
+                mcb_free(&vm->mem, env_seg);
+                return DOS_ERR_INVALID_FORMAT;
+            }
+
+            u32 file_end = img_size;
+            if (e_cp > 0)
+            {
+                file_end = ((u32)e_cp) * 512;
+                if (e_cblp != 0 && file_end >= 512)
+                {
+                    file_end = file_end - 512 + (u32)e_cblp;
+                }
+                if (file_end > img_size)
+                {
+                    file_end = img_size;
+                }
+            }
+            if (file_end < hdr_bytes)
+            {
+                mcb_free(&vm->mem, env_seg);
+                return DOS_ERR_INVALID_FORMAT;
+            }
+
+            if (e_crlc > 0)
+            {
+                u64 rel_end = (u64)e_lfarlc + ((u64)e_crlc) * 4;
+                if (rel_end > (u64)img_size)
+                {
+                    mcb_free(&vm->mem, env_seg);
+                    return DOS_ERR_INVALID_FORMAT;
+                }
+            }
+
+            u32 code_bytes = file_end - hdr_bytes;
+            u32 img_paras  = (code_bytes + 15) / 16;
+            u32 min_paras  = 16 + img_paras + (u32)e_minalloc;
+            u32 max_paras  = 16 + img_paras + (u32)e_maxalloc;
+            if (e_minalloc == 0 && e_maxalloc == 0)
+            {
+                max_paras = 0xFFFF;
+            }
+            if (max_paras < min_paras)
+            {
+                max_paras = min_paras;
+            }
+
+            u16 max_avail = 0;
+            mcb_alloc(&vm->mem, mp, 0xFFFF, 0, &max_avail);
+            if ((u32)max_avail < min_paras)
+            {
+                mcb_free(&vm->mem, env_seg);
+                return DOS_ERR_NO_MEMORY;
+            }
+
+            u16 want_paras = ((u32)max_avail < max_paras) ? max_avail : (u16)max_paras;
+            if ((u32)want_paras < min_paras)
+            {
+                want_paras = (u16)min_paras;
+            }
+
+            psp_seg = mcb_alloc(&vm->mem, mp, want_paras, 0, nullptr);
+            if (psp_seg == 0)
+            {
+                mcb_free(&vm->mem, env_seg);
+                return DOS_ERR_NO_MEMORY;
+            }
+
+            // Assign both environment and program MCBs to this process's PSP
+            gpa_write16(&vm->mem, (((u64)(env_seg - 1)) << 4) + 1, psp_seg);
+            gpa_write16(&vm->mem, (((u64)(psp_seg - 1)) << 4) + 1, psp_seg);
+
+            u16 load_seg    = (u16)(psp_seg + 0x10);
+            u16 mem_top_seg = (u16)(psp_seg + want_paras);
+            psp_build(&vm->mem, mp, psp_seg, mem_top_seg, parent_psp, env_seg, cmdline);
+
+            u64 load_gpa = ((u64)load_seg) << 4;
+            u64 payload_bytes = ((u64)(want_paras - 16)) * 16;
+            gpa_zero(&vm->mem, load_gpa, payload_bytes);
+            if (code_bytes > 0)
+            {
+                gpa_copy_in(&vm->mem, load_gpa, img + hdr_bytes, (u64)code_bytes);
+            }
+
+            // Apply all 16-bit MZ segment relocations
+            u64 block_end_gpa = ((u64)mem_top_seg) << 4;
+            for (u32 i = 0; i < (u32)e_crlc; i++)
+            {
+                u32 ro = (u32)e_lfarlc + i * 4;
+                u16 r_off = _ldr_r16(img, ro);
+                u16 r_seg = _ldr_r16(img, ro + 2);
+                u16 fix_seg = (u16)(load_seg + r_seg);
+                u64 target_gpa = seg_off_to_gpa(fix_seg, r_off);
+                if (target_gpa + 1 < block_end_gpa)
+                {
+                    u16 old_val = gpa_read16(&vm->mem, target_gpa);
+                    gpa_write16(&vm->mem, target_gpa, (u16)(old_val + load_seg));
+                }
+            }
+
+            // Initialize guest 16-bit real-mode registers for MZ .EXE entry
+            hv_set_real_seg(&vm->regs.cs, (u16)(load_seg + e_cs), 1);
+            vm->regs.rip = (u64)e_ip;
+            hv_set_real_seg(&vm->regs.ss, (u16)(load_seg + e_ss), 0);
+            vm->regs.rsp = (u64)e_sp;
+            hv_set_real_seg(&vm->regs.ds, psp_seg, 0);
+            hv_set_real_seg(&vm->regs.es, psp_seg, 0);
+            hv_set_real_seg(&vm->regs.fs, 0, 0);
+            hv_set_real_seg(&vm->regs.gs, 0, 0);
+
+            vm->regs.rax    = 0;
+            vm->regs.rbx    = 0;
+            vm->regs.rcx    = 0x00FF;
+            vm->regs.rdx    = (u64)psp_seg;
+            vm->regs.rsi    = 0;
+            vm->regs.rdi    = 0;
+            vm->regs.rbp    = 0;
+            vm->regs.rflags = 0x0202;
+            vm->regs.cr0    = 0x0010;
+
+            c::dbg_log("DOS:LOAD MZ\r\n");
+        }
+        else
+        {
+            // Flat .COM image (must fit within 64 KB segment minus 256-byte PSP)
+            if (img_size > 65280)
+            {
+                mcb_free(&vm->mem, env_seg);
+                return DOS_ERR_NO_MEMORY;
+            }
+
+            u32 min_paras = (img_size + 0x100 + 256 + 15) / 16;
+            u16 max_avail = 0;
+            mcb_alloc(&vm->mem, mp, 0xFFFF, 0, &max_avail);
+            if ((u32)max_avail < min_paras)
+            {
+                mcb_free(&vm->mem, env_seg);
+                return DOS_ERR_NO_MEMORY;
+            }
+
+            // Cap single .COM allocation at full 64 KB segment (0x1000 paras)
+            u16 want_paras = (max_avail > 0x1000) ? 0x1000 : max_avail;
+            psp_seg = mcb_alloc(&vm->mem, mp, want_paras, 0, nullptr);
+            if (psp_seg == 0)
+            {
+                mcb_free(&vm->mem, env_seg);
+                return DOS_ERR_NO_MEMORY;
+            }
+
+            gpa_write16(&vm->mem, (((u64)(env_seg - 1)) << 4) + 1, psp_seg);
+            gpa_write16(&vm->mem, (((u64)(psp_seg - 1)) << 4) + 1, psp_seg);
+
+            u16 mem_top_seg = (u16)(psp_seg + want_paras);
+            psp_build(&vm->mem, mp, psp_seg, mem_top_seg, parent_psp, env_seg, cmdline);
+
+            u64 psp_gpa = ((u64)psp_seg) << 4;
+            u64 clear_len = ((u64)want_paras) * 16 - 0x100;
+            gpa_zero(&vm->mem, psp_gpa + 0x100, clear_len);
+            gpa_copy_in(&vm->mem, psp_gpa + 0x100, img, (u64)img_size);
+
+            u16 init_sp = (want_paras >= 0x1000) ? 0xFFFE : (u16)((want_paras * 16) - 2);
+            // Push 0x0000 return word onto stack so RET jumps to PSP:0000 (INT 20h)
+            gpa_write16(&vm->mem, psp_gpa + (u64)init_sp, 0x0000);
+
+            hv_set_real_seg(&vm->regs.cs, psp_seg, 1);
+            vm->regs.rip = 0x0100;
+            hv_set_real_seg(&vm->regs.ss, psp_seg, 0);
+            vm->regs.rsp = (u64)init_sp;
+            hv_set_real_seg(&vm->regs.ds, psp_seg, 0);
+            hv_set_real_seg(&vm->regs.es, psp_seg, 0);
+            hv_set_real_seg(&vm->regs.fs, 0, 0);
+            hv_set_real_seg(&vm->regs.gs, 0, 0);
+
+            vm->regs.rax    = 0;
+            vm->regs.rbx    = 0;
+            vm->regs.rcx    = 0x00FF;
+            vm->regs.rdx    = (u64)psp_seg;
+            vm->regs.rsi    = 0x0100;
+            vm->regs.rdi    = (u64)init_sp;
+            vm->regs.rbp    = 0;
+            vm->regs.rflags = 0x0202;
+            vm->regs.cr0    = 0x0010;
+
+            c::dbg_log("DOS:LOAD COM\r\n");
+        }
+
+        u32 idx = os->proc_depth;
+        c::memset((u8 *)&os->frames[idx], 0, sizeof(dos_proc_frame_t));
+        os->frames[idx].psp_seg = psp_seg;
+        os->frames[idx].env_seg = env_seg;
+        os->frames[idx].dta_seg = psp_seg;
+        os->frames[idx].dta_off = 0x0080;
+        os->proc_depth++;
+        os->terminated = 0;
+
+        return DOS_ERR_OK;
+    }
+
+    i32 loader_load_file(dos_vm_t *vm, dos_fs_t *fs, dos_mem_psp_t *mp, dos_os_t *os,
+                         u8 *dos_path, u8 *cmdline, u16 parent_psp)
+    {
+        if (vm == nullptr || fs == nullptr || mp == nullptr || os == nullptr || dos_path == nullptr)
+        {
+            return DOS_ERR_FILE_NOT_FOUND;
+        }
+
+        i32 err = DOS_ERR_OK;
+        i32 handle = fs_open(fs, dos_path, DOS_OPEN_READ, &err);
+        if (handle < 0)
+        {
+            return (err != DOS_ERR_OK) ? err : DOS_ERR_FILE_NOT_FOUND;
+        }
+
+        dos_file_handle_t *h = &fs->handles[handle];
+        if (h->is_console != 0 || h->data == nullptr || h->size == 0)
+        {
+            fs_close(fs, handle);
+            return DOS_ERR_INVALID_FORMAT;
+        }
+
+        // Extract basename for environment program path suffix
+        u32 bstart = 0;
+        for (u32 i = 0; dos_path[i] != 0; i++)
+        {
+            if (dos_path[i] == '\\' || dos_path[i] == '/' || dos_path[i] == ':')
+            {
+                if (dos_path[i + 1] != 0)
+                {
+                    bstart = i + 1;
+                }
+            }
+        }
+        u8 *exe_name = dos_path + bstart;
+
+        i32 rc = loader_load_buffer(vm, mp, os, h->data, h->size, exe_name, cmdline, parent_psp);
+        fs_close(fs, handle);
+        return rc;
+    }
+
+    i32 loader_exec_child(dos_vm_t *vm, dos_fs_t *fs, dos_mem_psp_t *mp, dos_os_t *os,
+                          u8 *dos_path, u8 *cmdline)
+    {
+        if (vm == nullptr || fs == nullptr || mp == nullptr || os == nullptr || dos_path == nullptr)
+        {
+            return DOS_ERR_FILE_NOT_FOUND;
+        }
+        if (os->proc_depth >= DOS_MAX_PROC_DEPTH)
+        {
+            return DOS_ERR_NO_MEMORY;
+        }
+
+        u16 parent_psp = mp->cur_psp_seg;
+        u16 saved_dta_seg = mp->dta_seg;
+        u16 saved_dta_off = mp->dta_off;
+        dos_regs_t backup_regs;
+        c::memcpy((u8 *)&backup_regs, (u8 *)&vm->regs, sizeof(dos_regs_t));
+
+        if (os->proc_depth > 0)
+        {
+            u32 pidx = os->proc_depth - 1;
+            os->frames[pidx].dta_seg = mp->dta_seg;
+            os->frames[pidx].dta_off = mp->dta_off;
+            c::memcpy((u8 *)&os->frames[pidx].saved_regs, (u8 *)&vm->regs, sizeof(dos_regs_t));
+            // If called from ROM INT 21h VMCALL stub, resume parent right on the IRET instruction
+            if (vm->regs.cs.selector == DOS_ROM_SEG)
+            {
+                os->frames[pidx].saved_regs.rip = vm->regs.rip + 3;
+            }
+        }
+
+        i32 rc = loader_load_file(vm, fs, mp, os, dos_path, cmdline, parent_psp);
+        if (rc != DOS_ERR_OK)
+        {
+            c::memcpy((u8 *)&vm->regs, (u8 *)&backup_regs, sizeof(dos_regs_t));
+            mp->cur_psp_seg = parent_psp;
+            mp->dta_seg = saved_dta_seg;
+            mp->dta_off = saved_dta_off;
+            return rc;
+        }
+
+        return DOS_ERR_OK;
+    }
+
+    void loader_exit_process(dos_vm_t *vm, dos_mem_psp_t *mp, dos_os_t *os, u8 exit_code)
+    {
+        if (vm == nullptr || mp == nullptr || os == nullptr)
+        {
+            return;
+        }
+
+        os->last_exit_code = (u16)exit_code;
+
+        if (mp->cur_psp_seg != 0)
+        {
+            mcb_free_by_owner(&vm->mem, mp, mp->cur_psp_seg);
+        }
+
+        if (os->proc_depth > 1)
+        {
+            os->proc_depth--;
+            u32 pidx = os->proc_depth - 1;
+            mp->cur_psp_seg = os->frames[pidx].psp_seg;
+            mp->dta_seg     = os->frames[pidx].dta_seg;
+            mp->dta_off     = os->frames[pidx].dta_off;
+            c::memcpy((u8 *)&vm->regs, (u8 *)&os->frames[pidx].saved_regs, sizeof(dos_regs_t));
+
+            if ((vm->regs.cr0 & 1) == 0)
+            {
+                mp->dpmi_active = 0;
+            }
+
+            // Return CF=0, AX=0 to parent process after EXEC 4Bh
+            vm->regs.rax    = vm->regs.rax & (~((u64)0xFFFF));
+            vm->regs.rflags = vm->regs.rflags & (~((u64)1));
+
+            u64 fgpa = vm->regs.ss.base + (vm->regs.rsp & 0xFFFF) + 4;
+            u16 f = gpa_read16(&vm->mem, fgpa);
+            gpa_write16(&vm->mem, fgpa, f & 0xFFFE);
+        }
+        else
+        {
+            os->proc_depth = 0;
+            os->terminated = 1;
+            os->final_exit_code = (i32)exit_code;
+            vm->running = 0;
+            vm->exit_code = (i32)exit_code;
+        }
+    }
+}
+
+#endif

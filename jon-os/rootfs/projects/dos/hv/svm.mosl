@@ -1,0 +1,760 @@
+// ================================================================
+// dos/hv/svm.mosl -- Pure-MOSL AMD-V (SVM + NPT) hypervisor
+// backend for native 16-bit/32-bit DOS execution
+// ================================================================
+
+#ifndef MOSL_DOS_SVM
+#define MOSL_DOS_SVM
+
+#include "/projects/dos/types.mosl"
+#include "/projects/dos/hv/cpu_asm.mosl"
+#include "/projects/dos/hv/guest_mem.mosl"
+
+// ---- VMCB Control Area offsets (AMD APM Vol 2 Appendix B) ----
+#define VMCB_INTERCEPT_EXC       0x008
+#define VMCB_INTERCEPT_VEC3      0x00C
+#define VMCB_INTERCEPT_VEC4      0x010
+#define VMCB_IOPM_BASE_PA        0x040
+#define VMCB_MSRPM_BASE_PA       0x048
+#define VMCB_GUEST_ASID          0x058
+#define VMCB_TLB_CONTROL         0x05C
+#define VMCB_V_INTR_CTL          0x060
+#define VMCB_INTERRUPT_SHADOW    0x068
+#define VMCB_EXITCODE            0x070
+#define VMCB_EXITINFO1           0x078
+#define VMCB_EXITINFO2           0x080
+#define VMCB_EXITINTINFO         0x088
+#define VMCB_NP_ENABLE           0x090
+#define VMCB_EVENTINJ            0x0A8
+#define VMCB_N_CR3               0x0B0
+#define VMCB_CLEAN               0x0C0
+#define VMCB_NRIP                0x0C8
+
+// ---- VMCB State Save Area offsets (base 0x400) ----
+#define VMCB_ES_OFF              0x400
+#define VMCB_CS_OFF              0x410
+#define VMCB_SS_OFF              0x420
+#define VMCB_DS_OFF              0x430
+#define VMCB_FS_OFF              0x440
+#define VMCB_GS_OFF              0x450
+#define VMCB_GDTR_OFF            0x460
+#define VMCB_LDTR_OFF            0x470
+#define VMCB_IDTR_OFF            0x480
+#define VMCB_TR_OFF              0x490
+#define VMCB_CPL                 0x4CB
+#define VMCB_EFER                0x4D0
+#define VMCB_CR4                 0x548
+#define VMCB_CR3                 0x550
+#define VMCB_CR0                 0x558
+#define VMCB_DR7                 0x560
+#define VMCB_DR6                 0x568
+#define VMCB_RFLAGS              0x570
+#define VMCB_RIP                 0x578
+#define VMCB_RSP                 0x5D8
+#define VMCB_RAX                 0x5F8
+#define VMCB_G_PAT               0x668
+
+// ---- Intercept bit masks ----
+#define SVM_INT3_INTR            (1 << 0)
+#define SVM_INT3_VINTR           (1 << 4)
+#define SVM_INT3_CPUID           (1 << 18)
+#define SVM_INT3_HLT             (1 << 24)
+#define SVM_INT3_IOIO            (1 << 27)
+#define SVM_INT3_SHUTDOWN        (1 << 31)
+#define SVM_INT4_VMRUN           (1 << 0)
+#define SVM_INT4_VMMCALL         (1 << 1)
+
+// ---- #VMEXIT codes ----
+#define SVM_EXIT_INTR            0x060
+#define SVM_EXIT_VINTR           0x064
+#define SVM_EXIT_CPUID           0x072
+#define SVM_EXIT_HLT             0x078
+#define SVM_EXIT_IOIO            0x07B
+#define SVM_EXIT_SHUTDOWN        0x07F
+#define SVM_EXIT_VMMCALL         0x081
+#define SVM_EXIT_NPF             0x400
+
+namespace dos
+{
+    void _vmcb_w16(u8 *vmcb, u64 off, u16 val)
+    {
+        vmcb[off + 0] = (u8)(val & 0xFF);
+        vmcb[off + 1] = (u8)((val >> 8) & 0xFF);
+    }
+
+    void _vmcb_w32(u8 *vmcb, u64 off, u32 val)
+    {
+        u32 *p = (u32 *)(vmcb + off);
+        *p = val;
+    }
+
+    void _vmcb_w64(u8 *vmcb, u64 off, u64 val)
+    {
+        u64 *p = (u64 *)(vmcb + off);
+        *p = val;
+    }
+
+    u16 _vmcb_r16(u8 *vmcb, u64 off)
+    {
+        return (u16)vmcb[off + 0] | ((u16)vmcb[off + 1] << 8);
+    }
+
+    u32 _vmcb_r32(u8 *vmcb, u64 off)
+    {
+        u32 *p = (u32 *)(vmcb + off);
+        return *p;
+    }
+
+    u64 _vmcb_r64(u8 *vmcb, u64 off)
+    {
+        u64 *p = (u64 *)(vmcb + off);
+        return *p;
+    }
+
+    // Compress VMX 32-bit access rights (bits 0..7 + bits 12..15) into AMD 16-bit attrib
+    u16 svm_pack_seg_attr(u32 vmx_ar)
+    {
+        if ((vmx_ar & 0x10000) != 0)
+        {
+            return 0;
+        }
+        return (u16)((vmx_ar & 0xFF) | ((vmx_ar >> 4) & 0x0F00));
+    }
+
+    u32 svm_unpack_seg_attr(u16 amd_attr)
+    {
+        if (amd_attr == 0)
+        {
+            return 0x10000;
+        }
+        return (u32)(amd_attr & 0xFF) | (((u32)(amd_attr & 0x0F00)) << 4);
+    }
+
+    void svm_write_seg(u8 *vmcb, u64 off, dos_seg_t *s)
+    {
+        _vmcb_w16(vmcb, off + 0, s->selector);
+        _vmcb_w16(vmcb, off + 2, svm_pack_seg_attr(s->access));
+        _vmcb_w32(vmcb, off + 4, s->limit);
+        _vmcb_w64(vmcb, off + 8, s->base);
+    }
+
+    void svm_read_seg(u8 *vmcb, u64 off, dos_seg_t *s)
+    {
+        s->selector = _vmcb_r16(vmcb, off + 0);
+        s->access   = svm_unpack_seg_attr(_vmcb_r16(vmcb, off + 2));
+        s->limit    = _vmcb_r32(vmcb, off + 4);
+        s->base     = _vmcb_r64(vmcb, off + 8);
+    }
+
+    // Pure-data VMCB builder (also directly unit-testable on QEMU TCG)
+    void svm_populate_vmcb(u8 *vmcb, dos_mem_t *mem, dos_regs_t *r)
+    {
+        c::memset(vmcb, 0, DOS_PAGE_SIZE);
+
+        // Control area
+        u32 exc_mask = (1 << 6) | (1 << 8) | (1 << 11) | (1 << 12) | (1 << 13);
+        u32 vec3 = SVM_INT3_INTR | SVM_INT3_CPUID | SVM_INT3_HLT | SVM_INT3_IOIO | SVM_INT3_SHUTDOWN;
+        u32 vec4 = SVM_INT4_VMRUN | SVM_INT4_VMMCALL;
+        _vmcb_w32(vmcb, VMCB_INTERCEPT_EXC, exc_mask);
+        _vmcb_w32(vmcb, VMCB_INTERCEPT_VEC3, vec3);
+        _vmcb_w32(vmcb, VMCB_INTERCEPT_VEC4, vec4);
+        _vmcb_w64(vmcb, VMCB_IOPM_BASE_PA, (u64)mem->io_bitmap);
+        _vmcb_w32(vmcb, VMCB_GUEST_ASID, 1);
+        _vmcb_w32(vmcb, VMCB_TLB_CONTROL, 1);
+        _vmcb_w64(vmcb, VMCB_NP_ENABLE, 1);
+        _vmcb_w64(vmcb, VMCB_N_CR3, (u64)mem->slat_pml4);
+
+        // State save area
+        svm_write_seg(vmcb, VMCB_ES_OFF, &r->es);
+        svm_write_seg(vmcb, VMCB_CS_OFF, &r->cs);
+        svm_write_seg(vmcb, VMCB_SS_OFF, &r->ss);
+        svm_write_seg(vmcb, VMCB_DS_OFF, &r->ds);
+        svm_write_seg(vmcb, VMCB_FS_OFF, &r->fs);
+        svm_write_seg(vmcb, VMCB_GS_OFF, &r->gs);
+        svm_write_seg(vmcb, VMCB_LDTR_OFF, &r->ldtr);
+        svm_write_seg(vmcb, VMCB_TR_OFF, &r->tr);
+
+        _vmcb_w32(vmcb, VMCB_GDTR_OFF + 4, r->gdtr_limit);
+        _vmcb_w64(vmcb, VMCB_GDTR_OFF + 8, r->gdtr_base);
+        _vmcb_w32(vmcb, VMCB_IDTR_OFF + 4, r->idtr_limit);
+        _vmcb_w64(vmcb, VMCB_IDTR_OFF + 8, r->idtr_base);
+
+        vmcb[VMCB_CPL] = ((r->cr0 & 1) != 0) ? (u8)(r->cs.selector & 3) : 0;
+        // AMD SVM requires EFER.SVME = 1 in guest VMCB state-save area
+        _vmcb_w64(vmcb, VMCB_EFER, r->efer | (1 << 12));
+        _vmcb_w64(vmcb, VMCB_CR0, r->cr0 | 0x10);
+        _vmcb_w64(vmcb, VMCB_CR3, r->cr3);
+        _vmcb_w64(vmcb, VMCB_CR4, r->cr4);
+        _vmcb_w64(vmcb, VMCB_DR7, 0x0400);
+        _vmcb_w64(vmcb, VMCB_DR6, 0xFFFF0FF0);
+        _vmcb_w64(vmcb, VMCB_RFLAGS, r->rflags | 0x02);
+        _vmcb_w64(vmcb, VMCB_RIP, r->rip);
+        _vmcb_w64(vmcb, VMCB_RSP, r->rsp);
+        _vmcb_w64(vmcb, VMCB_RAX, r->rax);
+        _vmcb_w64(vmcb, VMCB_G_PAT, 0x0007040600070406);
+    }
+
+    void svm_sync_guest_in(dos_svm_t *s, dos_regs_t *r)
+    {
+        u8 *vmcb = s->vmcb_region;
+        svm_write_seg(vmcb, VMCB_ES_OFF, &r->es);
+        svm_write_seg(vmcb, VMCB_CS_OFF, &r->cs);
+        svm_write_seg(vmcb, VMCB_SS_OFF, &r->ss);
+        svm_write_seg(vmcb, VMCB_DS_OFF, &r->ds);
+        svm_write_seg(vmcb, VMCB_FS_OFF, &r->fs);
+        svm_write_seg(vmcb, VMCB_GS_OFF, &r->gs);
+        svm_write_seg(vmcb, VMCB_LDTR_OFF, &r->ldtr);
+        svm_write_seg(vmcb, VMCB_TR_OFF, &r->tr);
+        _vmcb_w32(vmcb, VMCB_GDTR_OFF + 4, r->gdtr_limit);
+        _vmcb_w64(vmcb, VMCB_GDTR_OFF + 8, r->gdtr_base);
+        _vmcb_w32(vmcb, VMCB_IDTR_OFF + 4, r->idtr_limit);
+        _vmcb_w64(vmcb, VMCB_IDTR_OFF + 8, r->idtr_base);
+        vmcb[VMCB_CPL] = ((r->cr0 & 1) != 0) ? (u8)(r->cs.selector & 3) : 0;
+        _vmcb_w64(vmcb, VMCB_CR0, r->cr0 | 0x10);
+        _vmcb_w64(vmcb, VMCB_CR3, r->cr3);
+        _vmcb_w64(vmcb, VMCB_CR4, r->cr4);
+        _vmcb_w64(vmcb, VMCB_EFER, r->efer | (1 << 12));
+        _vmcb_w64(vmcb, VMCB_RFLAGS, r->rflags | 0x02);
+        _vmcb_w64(vmcb, VMCB_RIP, r->rip);
+        _vmcb_w64(vmcb, VMCB_RSP, r->rsp);
+        _vmcb_w64(vmcb, VMCB_RAX, r->rax);
+        _vmcb_w32(vmcb, VMCB_CLEAN, 0);
+        if (s->tlb_flush_req != 0)
+        {
+            _vmcb_w32(vmcb, VMCB_TLB_CONTROL, 1);
+            s->tlb_flush_req = 0;
+        }
+        else
+        {
+            _vmcb_w32(vmcb, VMCB_TLB_CONTROL, 0);
+        }
+    }
+
+    void svm_sync_guest_out(dos_svm_t *s, dos_regs_t *r)
+    {
+        u8 *vmcb = s->vmcb_region;
+        svm_read_seg(vmcb, VMCB_ES_OFF, &r->es);
+        svm_read_seg(vmcb, VMCB_CS_OFF, &r->cs);
+        svm_read_seg(vmcb, VMCB_SS_OFF, &r->ss);
+        svm_read_seg(vmcb, VMCB_DS_OFF, &r->ds);
+        svm_read_seg(vmcb, VMCB_FS_OFF, &r->fs);
+        svm_read_seg(vmcb, VMCB_GS_OFF, &r->gs);
+        svm_read_seg(vmcb, VMCB_LDTR_OFF, &r->ldtr);
+        svm_read_seg(vmcb, VMCB_TR_OFF, &r->tr);
+        r->gdtr_limit = _vmcb_r32(vmcb, VMCB_GDTR_OFF + 4);
+        r->gdtr_base  = _vmcb_r64(vmcb, VMCB_GDTR_OFF + 8);
+        r->idtr_limit = _vmcb_r32(vmcb, VMCB_IDTR_OFF + 4);
+        r->idtr_base  = _vmcb_r64(vmcb, VMCB_IDTR_OFF + 8);
+        r->cr0    = _vmcb_r64(vmcb, VMCB_CR0);
+        r->cr3    = _vmcb_r64(vmcb, VMCB_CR3);
+        r->cr4    = _vmcb_r64(vmcb, VMCB_CR4);
+        r->efer   = _vmcb_r64(vmcb, VMCB_EFER) & (~((u64)(1 << 12)));
+        r->rflags = _vmcb_r64(vmcb, VMCB_RFLAGS);
+        r->rip    = _vmcb_r64(vmcb, VMCB_RIP);
+        r->rsp    = _vmcb_r64(vmcb, VMCB_RSP);
+        r->rax    = _vmcb_r64(vmcb, VMCB_RAX);
+        s->intr_shadow = (u32)(_vmcb_r64(vmcb, VMCB_INTERRUPT_SHADOW) & 1);
+    }
+
+    void svm_destroy(dos_svm_t *s)
+    {
+        if (s == nullptr) { return; }
+
+        if (s->svme_active != 0)
+        {
+            cpu_stgi();
+            cpu_wrmsr(MSR_AMD_VM_HSAVE_PA, s->saved_hsave_pa);
+            cpu_wrmsr(MSR_IA32_EFER, s->saved_efer);
+            s->svme_active = 0;
+            c::dbg_log("DOS:HV:SVMOFF\r\n");
+        }
+        if (s->vmcb_region != nullptr)
+        {
+            c::pmm_free(s->vmcb_region);
+            s->vmcb_region = nullptr;
+        }
+        if (s->host_extra_region != nullptr)
+        {
+            c::pmm_free(s->host_extra_region);
+            s->host_extra_region = nullptr;
+        }
+        if (s->hsave_region != nullptr)
+        {
+            c::pmm_free(s->hsave_region);
+            s->hsave_region = nullptr;
+        }
+    }
+
+    i32 svm_init(dos_svm_t *s, dos_mem_t *mem, dos_regs_t *regs)
+    {
+        c::memset((u8 *)s, 0, sizeof(dos_svm_t));
+
+        s->hsave_region      = c::pmm_alloc();
+        s->host_extra_region = c::pmm_alloc();
+        s->vmcb_region       = c::pmm_alloc();
+        if (s->hsave_region == nullptr || s->host_extra_region == nullptr || s->vmcb_region == nullptr)
+        {
+            svm_destroy(s);
+            return DOS_HV_ERR_OOM;
+        }
+        c::memset(s->hsave_region, 0, DOS_PAGE_SIZE);
+        c::memset(s->host_extra_region, 0, DOS_PAGE_SIZE);
+
+        s->saved_efer     = cpu_rdmsr(MSR_IA32_EFER);
+        s->saved_hsave_pa = cpu_rdmsr(MSR_AMD_VM_HSAVE_PA);
+
+        c::dbg_log("DOS:HV:SVME\r\n");
+        cpu_wrmsr(MSR_IA32_EFER, s->saved_efer | (1 << 12));
+        cpu_wrmsr(MSR_AMD_VM_HSAVE_PA, (u64)s->hsave_region);
+        s->svme_active = 1;
+
+        svm_populate_vmcb(s->vmcb_region, mem, regs);
+        // Capture host FS/GS/TR/LDTR/SYSENTER state once (refreshed after task_yield)
+        cpu_vmsave((u64)s->host_extra_region);
+        c::dbg_log("DOS:HV:VMCB_READY\r\n");
+        return DOS_HV_OK;
+    }
+
+    // Low-level AMD-V VMRUN stub with in-loop single-plane OUT 0x3C5 fast-path:
+    // Handles Mode X/Y plane switches directly inside CLGI/VMLOAD without VMSAVE/VMLOAD/STGI or GPR spills!
+    void svm_enter_guest(u64 vmcb_pa, u64 host_extra_pa, dos_regs_t *regs, dos_hv_fast_t *fast)
+    {
+        u64 v_vmcb = vmcb_pa;
+        u64 v_host = host_extra_pa;
+        u64 v_regs = (u64)regs;
+        u64 v_fast = (u64)fast;
+
+        asm {
+            push rbx
+            push rbp
+            push r12
+            push r13
+            push r14
+            push r15
+            pushf
+
+            mov rax, [v_fast]
+            push rax
+            mov rax, [v_regs]
+            push rax
+            mov rax, [v_host]
+            push rax
+            mov rax, [v_vmcb]
+            push rax
+
+            db 0x0F, 0x01, 0xDD         ; clgi
+
+            mov rax, [rsp]
+            db 0x0F, 0x01, 0xDA         ; vmload guest vmcb
+
+            mov rax, [rsp+16]
+            mov rbx, [rax+8]
+            mov rcx, [rax+16]
+            mov rdx, [rax+24]
+            mov rsi, [rax+32]
+            mov rdi, [rax+40]
+            mov rbp, [rax+48]
+            mov r8,  [rax+64]
+            mov r9,  [rax+72]
+            mov r10, [rax+80]
+            mov r11, [rax+88]
+            mov r12, [rax+96]
+            mov r13, [rax+104]
+            mov r14, [rax+112]
+            mov r15, [rax+120]
+
+        .svm_vmrun_loop:
+            mov rax, [rsp]
+            db 0x0F, 0x01, 0xD8         ; vmrun rax
+
+            ; In-loop fast-path for 8-bit non-string OUT 0x3C5/0x3C4, AL (single plane 1/2/4/8)
+            push rcx
+            push rdx
+            mov rcx, [rsp+40]           ; fast_ptr
+            test rcx, rcx
+            jz .svm_slow_exit
+            mov rdx, [rcx+48]           ; fast->enabled
+            test rdx, rdx
+            jz .svm_slow_exit
+            mov rdx, [rcx+32]           ; fast->max_batch
+            test rdx, rdx
+            jz .svm_slow_exit
+
+            mov rdx, [rax+0x70]         ; VMCB_EXITCODE
+            cmp rdx, 0x7B               ; SVM_EXIT_IOIO
+            jne .svm_slow_exit
+
+            mov rdx, [rax+0x78]         ; VMCB_EXITINFO1
+            mov rcx, 0x00000000FFFF0015 ; port(31:16) | SZ8(bit 4) | STR(bit 2) | IN(bit 0)
+            and rdx, rcx
+            cmp rdx, 0x03C50010         ; port=0x3C5, SZ8=1, STR=0, OUT(0)
+            je .svm_fast_3c5
+            cmp rdx, 0x03C40010         ; port=0x3C4, SZ8=1, STR=0, OUT(0)
+            jne .svm_slow_exit
+            mov rdx, [rax+0x80]         ; VMCB_EXITINFO2 (next RIP)
+            test rdx, rdx
+            jz .svm_slow_exit
+            movzx rdx, byte [rax+0x5F8] ; guest AL from VMCB_RAX
+            and rdx, 0x07
+            cmp rdx, 2                  ; seq_idx already 2 when fast->enabled == 1
+            jne .svm_slow_exit
+            mov rcx, [rsp+40]
+            jmp .svm_same_plane
+
+        .svm_fast_3c5:
+            mov rdx, [rax+0x80]         ; VMCB_EXITINFO2 (next RIP)
+            test rdx, rdx
+            jz .svm_slow_exit
+
+            mov rcx, [rsp+40]           ; reload fast_ptr
+            movzx rdx, byte [rax+0x5F8] ; guest AL from VMCB_RAX
+            and rdx, 0x0F
+            cmp rdx, 1
+            je .svm_fp0
+            cmp rdx, 2
+            je .svm_fp1
+            cmp rdx, 4
+            je .svm_fp2
+            cmp rdx, 8
+            je .svm_fp3
+            jmp .svm_slow_exit
+
+        .svm_fp0:
+            cmp rdx, [rcx+56]
+            je .svm_same_plane
+            mov [rcx+56], rdx
+            mov rdx, [rcx+0]
+            mov [rax+0xB0], rdx         ; VMCB_N_CR3 = slat_roots[0]
+            mov rdx, 2
+            mov [rax+0x58], rdx         ; VMCB_GUEST_ASID=2, VMCB_TLB_CONTROL=0
+            jmp .svm_fast_resume_np
+        .svm_fp1:
+            cmp rdx, [rcx+56]
+            je .svm_same_plane
+            mov [rcx+56], rdx
+            mov rdx, [rcx+8]
+            mov [rax+0xB0], rdx
+            mov rdx, 3
+            mov [rax+0x58], rdx         ; VMCB_GUEST_ASID=3, VMCB_TLB_CONTROL=0
+            jmp .svm_fast_resume_np
+        .svm_fp2:
+            cmp rdx, [rcx+56]
+            je .svm_same_plane
+            mov [rcx+56], rdx
+            mov rdx, [rcx+16]
+            mov [rax+0xB0], rdx
+            mov rdx, 4
+            mov [rax+0x58], rdx         ; VMCB_GUEST_ASID=4, VMCB_TLB_CONTROL=0
+            jmp .svm_fast_resume_np
+        .svm_fp3:
+            cmp rdx, [rcx+56]
+            je .svm_same_plane
+            mov [rcx+56], rdx
+            mov rdx, [rcx+24]
+            mov [rax+0xB0], rdx
+            mov rdx, 5
+            mov [rax+0x58], rdx         ; VMCB_GUEST_ASID=5, VMCB_TLB_CONTROL=0
+
+        .svm_fast_resume_np:
+            mov rdx, 0x00000FEB         ; VMCB_CLEAN: all clean except ASID(bit 2) & NP(bit 4)
+            mov [rax+0xC0], rdx
+            jmp .svm_fast_resume
+
+        .svm_same_plane:
+            mov rdx, 0x00000FFF         ; VMCB_CLEAN: all fields clean (same plane!)
+            mov [rax+0xC0], rdx
+
+        .svm_fast_resume:
+            mov rdx, [rax+0x80]         ; VMCB_EXITINFO2 (next RIP)
+            mov [rax+0x578], rdx        ; VMCB_RIP = next RIP
+            dec qword [rcx+32]
+            inc qword [rcx+40]
+            pop rdx
+            pop rcx
+            jmp .svm_vmrun_loop
+
+        .svm_slow_exit:
+            pop rdx
+            pop rcx
+
+            mov rax, [rsp+16]
+            mov [rax+8],   rbx
+            mov [rax+16],  rcx
+            mov [rax+24],  rdx
+            mov [rax+32],  rsi
+            mov [rax+40],  rdi
+            mov [rax+48],  rbp
+            mov [rax+64],  r8
+            mov [rax+72],  r9
+            mov [rax+80],  r10
+            mov [rax+88],  r11
+            mov [rax+96],  r12
+            mov [rax+104], r13
+            mov [rax+112], r14
+            mov [rax+120], r15
+
+            mov rax, [rsp]
+            db 0x0F, 0x01, 0xDB         ; vmsave guest vmcb
+
+            mov rax, [rsp+8]
+            db 0x0F, 0x01, 0xDA         ; vmload host_extra (restores IA32_GS_BASE!)
+
+            db 0x0F, 0x01, 0xDC         ; stgi
+
+            pop rax
+            pop rax
+            pop rax
+            pop rax
+            popf
+            pop r15
+            pop r14
+            pop r13
+            pop r12
+            pop rbp
+            pop rbx
+        }
+    }
+
+    void svm_inject_irq(dos_svm_t *s, u8 vector)
+    {
+        // Use AMD SVM V_IRQ with VINTR intercept cleared so the CPU delivers a true
+        // maskable external interrupt (no error code, no RF=1 fault flag, honors IF/shadow)
+        // and avoids QEMU TCG's stale cs->exception_index double-delivery bug on EVENTINJ.
+        u32 vec3 = _vmcb_r32(s->vmcb_region, VMCB_INTERCEPT_VEC3) & (~SVM_INT3_VINTR);
+        _vmcb_w32(s->vmcb_region, VMCB_INTERCEPT_VEC3, vec3);
+        u64 ctl = ((u64)1 << 8) | ((u64)0xF << 16) | ((u64)1 << 20) | (((u64)vector) << 32);
+        _vmcb_w64(s->vmcb_region, VMCB_V_INTR_CTL, ctl);
+        s->irq_window_req = 0;
+    }
+
+    u32 svm_has_pending_irq(dos_svm_t *s)
+    {
+        if (s == nullptr || s->vmcb_region == nullptr) { return 0; }
+        if (s->irq_window_req != 0) { return 0; }
+        return ((_vmcb_r64(s->vmcb_region, VMCB_V_INTR_CTL) & ((u64)1 << 8)) != 0) ? 1 : 0;
+    }
+
+    void svm_set_irq_window(dos_svm_t *s, u32 enable)
+    {
+        u32 vec3 = _vmcb_r32(s->vmcb_region, VMCB_INTERCEPT_VEC3);
+        if (enable != 0)
+        {
+            vec3 = vec3 | SVM_INT3_VINTR;
+            // Set V_IRQ=1, V_IGN_TPR=1, V_INTR_PRIO=0xF to trigger VINTR exit when guest IF=1
+            _vmcb_w64(s->vmcb_region, VMCB_V_INTR_CTL, (1 << 8) | (1 << 20) | (0xF << 16));
+        }
+        else
+        {
+            vec3 = vec3 & (~SVM_INT3_VINTR);
+            if (s->irq_window_req != 0)
+            {
+                _vmcb_w64(s->vmcb_region, VMCB_V_INTR_CTL, 0);
+            }
+        }
+        _vmcb_w32(s->vmcb_region, VMCB_INTERCEPT_VEC3, vec3);
+        s->irq_window_req = (enable != 0) ? 1 : 0;
+    }
+
+    void svm_switch_npt(dos_svm_t *s, u64 pml4_pa, u32 asid, u32 flush)
+    {
+        if (s == nullptr || s->vmcb_region == nullptr) { return; }
+        _vmcb_w64(s->vmcb_region, VMCB_N_CR3, pml4_pa);
+        _vmcb_w32(s->vmcb_region, VMCB_GUEST_ASID, asid);
+        if (flush != 0)
+        {
+            s->tlb_flush_req = 1;
+        }
+    }
+
+    void svm_sync_guest_in_fast(dos_svm_t *s, dos_regs_t *r)
+    {
+        u8 *vmcb = s->vmcb_region;
+        _vmcb_w64(vmcb, VMCB_RFLAGS, r->rflags | 0x02);
+        _vmcb_w64(vmcb, VMCB_RIP, r->rip);
+        _vmcb_w64(vmcb, VMCB_RSP, r->rsp);
+        _vmcb_w64(vmcb, VMCB_RAX, r->rax);
+        // Preserve hardware-cached IOPM(1), CRX(5), DRX(6), DT(7), SEG(8), CR2(9), LBR(10), AVIC(11)
+        _vmcb_w32(vmcb, VMCB_CLEAN, 0x00000FE2);
+        if (s->tlb_flush_req != 0)
+        {
+            _vmcb_w32(vmcb, VMCB_TLB_CONTROL, 1);
+            s->tlb_flush_req = 0;
+        }
+        else
+        {
+            _vmcb_w32(vmcb, VMCB_TLB_CONTROL, 0);
+        }
+    }
+
+    void svm_sync_guest_out_fast(dos_svm_t *s, dos_regs_t *r)
+    {
+        u8 *vmcb = s->vmcb_region;
+        svm_read_seg(vmcb, VMCB_CS_OFF, &r->cs);
+        r->cr0    = _vmcb_r64(vmcb, VMCB_CR0);
+        r->rflags = _vmcb_r64(vmcb, VMCB_RFLAGS);
+        r->rip    = _vmcb_r64(vmcb, VMCB_RIP);
+        r->rsp    = _vmcb_r64(vmcb, VMCB_RSP);
+        r->rax    = _vmcb_r64(vmcb, VMCB_RAX);
+        s->intr_shadow = (u32)(_vmcb_r64(vmcb, VMCB_INTERRUPT_SHADOW) & 1);
+    }
+
+    void svm_sync_ept_out(dos_svm_t *s, dos_regs_t *r)
+    {
+        u8 *vmcb = s->vmcb_region;
+        svm_read_seg(vmcb, VMCB_CS_OFF, &r->cs);
+        svm_read_seg(vmcb, VMCB_DS_OFF, &r->ds);
+        svm_read_seg(vmcb, VMCB_ES_OFF, &r->es);
+        svm_read_seg(vmcb, VMCB_SS_OFF, &r->ss);
+        svm_read_seg(vmcb, VMCB_FS_OFF, &r->fs);
+        svm_read_seg(vmcb, VMCB_GS_OFF, &r->gs);
+        r->cr0    = _vmcb_r64(vmcb, VMCB_CR0);
+        r->rflags = _vmcb_r64(vmcb, VMCB_RFLAGS);
+        r->rip    = _vmcb_r64(vmcb, VMCB_RIP);
+        r->rsp    = _vmcb_r64(vmcb, VMCB_RSP);
+        r->rax    = _vmcb_r64(vmcb, VMCB_RAX);
+        s->intr_shadow = (u32)(_vmcb_r64(vmcb, VMCB_INTERRUPT_SHADOW) & 1);
+    }
+
+    i32 svm_run_once(dos_svm_t *s, dos_regs_t *regs, dos_exit_info_t *out, dos_hv_fast_t *fast)
+    {
+        if (s->fast_resync != 0)
+        {
+            svm_sync_guest_in_fast(s, regs);
+        }
+        else
+        {
+            svm_sync_guest_in(s, regs);
+        }
+
+        if (s->launched == 0)
+        {
+            c::dbg_log("DOS:HV:VMRUN\r\n");
+            if (fast != nullptr) { fast->enabled = 0; }
+        }
+        u64 t_in = cpu_rdtsc();
+        svm_enter_guest((u64)s->vmcb_region, (u64)s->host_extra_region, regs, fast);
+        u64 t_out = cpu_rdtsc();
+        if (fast != nullptr)
+        {
+            fast->guest_cyc = (t_out > t_in) ? (t_out - t_in) : 0;
+        }
+        if (s->launched == 0)
+        {
+            s->launched = 1;
+            c::dbg_log("DOS:HV:VMEXIT first\r\n");
+        }
+        _vmcb_w64(s->vmcb_region, VMCB_EVENTINJ, 0);
+
+        u64 code  = _vmcb_r64(s->vmcb_region, VMCB_EXITCODE);
+        u64 info1 = _vmcb_r64(s->vmcb_region, VMCB_EXITINFO1);
+        u64 info2 = _vmcb_r64(s->vmcb_region, VMCB_EXITINFO2);
+        u64 nrip  = _vmcb_r64(s->vmcb_region, VMCB_NRIP);
+
+        bool is_fast_exit = (code == SVM_EXIT_INTR || code == SVM_EXIT_VINTR ||
+                             code == SVM_EXIT_CPUID ||
+                             (code == SVM_EXIT_IOIO && ((info1 >> 2) & 1) == 0));
+        if (is_fast_exit)
+        {
+            svm_sync_guest_out_fast(s, regs);
+            s->fast_resync = 1;
+        }
+        else if (code == SVM_EXIT_NPF && info2 >= DOS_VGA_MEM_BASE && info2 < 0xB0000)
+        {
+            svm_sync_ept_out(s, regs);
+            s->fast_resync = 1;
+        }
+        else
+        {
+            svm_sync_guest_out(s, regs);
+            s->fast_resync = 0;
+        }
+
+        out->raw_reason = (u32)(code & 0xFFFFFFFF);
+        out->qual       = info1;
+        out->info2      = info2;
+        out->instr_len  = 0;
+        if (nrip > regs->rip && (nrip - regs->rip) <= 15)
+        {
+            out->instr_len = (u16)(nrip - regs->rip);
+        }
+
+        if (code == 0xFFFFFFFFFFFFFFFF)
+        {
+            out->reason = DOS_EXIT_ERROR;
+            c::dbg_log("DOS:HV:VMEXIT_INVALID\r\n");
+            return DOS_HV_ERR_VMRUN;
+        }
+
+        if (code == SVM_EXIT_VMMCALL)
+        {
+            out->reason = DOS_EXIT_HYPERCALL;
+            if (out->instr_len == 0) { out->instr_len = 3; }
+        }
+        else if (code == SVM_EXIT_IOIO)
+        {
+            out->io_port      = (u16)((info1 >> 16) & 0xFFFF);
+            out->io_is_string = (u8)((info1 >> 2) & 1);
+            out->io_is_rep    = (u8)((info1 >> 3) & 1);
+            if ((info1 & (1 << 4)) != 0)      { out->io_size = 1; }
+            else if ((info1 & (1 << 5)) != 0) { out->io_size = 2; }
+            else                              { out->io_size = 4; }
+            // SVM EXITINFO2 holds next RIP for IOIO!
+            if (info2 > regs->rip && (info2 - regs->rip) <= 15)
+            {
+                out->instr_len = (u16)(info2 - regs->rip);
+            }
+            if ((info1 & 1) != 0)
+            {
+                out->reason = DOS_EXIT_IO_IN;
+            }
+            else
+            {
+                out->reason = DOS_EXIT_IO_OUT;
+                out->io_val = (u32)(regs->rax & 0xFFFFFFFF);
+            }
+        }
+        else if (code == SVM_EXIT_INTR)
+        {
+            out->reason = DOS_EXIT_EXTERNAL_IRQ;
+        }
+        else if (code == SVM_EXIT_HLT)
+        {
+            out->reason = DOS_EXIT_HLT;
+            if (out->instr_len == 0) { out->instr_len = 1; }
+        }
+        else if (code == SVM_EXIT_VINTR)
+        {
+            svm_set_irq_window(s, 0);
+            out->reason = DOS_EXIT_IRQ_WINDOW;
+        }
+        else if (code == SVM_EXIT_NPF)
+        {
+            out->fault_gpa = info2;
+            out->fault_is_write = (u8)((info1 >> 1) & 1);
+            out->reason = DOS_EXIT_EPT_NPT_FAULT;
+        }
+        else if (code == SVM_EXIT_CPUID)
+        {
+            out->reason = DOS_EXIT_CPUID;
+            if (out->instr_len == 0) { out->instr_len = 2; }
+        }
+        else if (code >= 0x40 && code <= 0x5F)
+        {
+            out->reason     = DOS_EXIT_EXCEPTION;
+            out->raw_reason = (u32)(code - 0x40);
+            out->qual       = info1;
+        }
+        else if (code == SVM_EXIT_SHUTDOWN)
+        {
+            out->reason = DOS_EXIT_SHUTDOWN;
+        }
+        else
+        {
+            out->reason = DOS_EXIT_ERROR;
+        }
+
+        return DOS_HV_OK;
+    }
+}
+
+#endif

@@ -27,18 +27,13 @@ static wm_state_t _wm;
 static uint64_t focus_clock;
 static bool cycling;
 static heap_t    *_wm_heap;
+static uint32_t   _last_popup_dismissed_tid;
 
 #define BTN_SIZE        FONT_CELL_H
 #define BTN_PAD         WM_CHROME_VPAD
 #define MIN_BAR_W       (TITLE_BAR_H * 5)
 #define TITLE_TEXT_PAD  WM_CHROME_HPAD
 #define TITLE_TEXT_GAP  (WM_CHROME_HPAD + WM_CHROME_VPAD)
-
-#define WM_ORDINARY_Z_BASE 10
-#define WM_TOPMOST_Z_BASE  10010
-#define WM_MODAL_Z_BASE    20010
-#define WM_BAND_SPAN       10000
-#define WM_Z_STEP          2
 
 /* ---- cascade position tracking ---- */
 
@@ -85,13 +80,33 @@ static int _window_is_normal(window_t *win)
     return win && ((win->flags & WF_MODE_MASK) == 0);
 }
 
-/* band enum: 0=ordinary, 1=modal, 2=topmost */
-#define BAND_ORDINARY 0
-#define BAND_MODAL    1
-#define BAND_TOPMOST  2
+static int _window_is_borderless(const window_t *win)
+{
+    return win && ((win->style & WS_BORDERLESS) != 0);
+}
+
+static int _window_is_popup(const window_t *win)
+{
+    return win && ((win->style & WS_POPUP) != 0);
+}
+
+/* band enum: 0=ordinary, 1=modal, 2=topmost, 3=popup, 4=fullscreen */
+#define BAND_ORDINARY   0
+#define BAND_MODAL      1
+#define BAND_TOPMOST    2
+#define BAND_POPUP      3
+#define BAND_FULLSCREEN 4
 
 static int _window_band(window_t *win)
 {
+    if (_window_is_fullscreen(win))
+    {
+        return BAND_FULLSCREEN;
+    }
+    if (_window_is_popup(win))
+    {
+        return BAND_POPUP;
+    }
     if (_window_is_topmost(win))
     {
         return BAND_TOPMOST;
@@ -108,7 +123,19 @@ static void _apply_window_z(window_t *win, int16_t new_z);
 static int16_t _next_z_in_band(int band, window_t *raising)
 {
     int16_t base;
-    if (band == BAND_TOPMOST)
+    int16_t span = WM_BAND_SPAN;
+
+    if (band == BAND_FULLSCREEN)
+    {
+        base = WM_FULLSCREEN_Z_BASE;
+        span = WM_FULLSCREEN_SPAN;
+    }
+    else if (band == BAND_POPUP)
+    {
+        base = WM_POPUP_Z_BASE;
+        span = WM_POPUP_BAND_SPAN;
+    }
+    else if (band == BAND_TOPMOST)
     {
         base = WM_TOPMOST_Z_BASE;
     }
@@ -129,7 +156,7 @@ static int16_t _next_z_in_band(int band, window_t *raising)
             max_z = w->z_order;
         }
     }
-    if (max_z + WM_Z_STEP < base + WM_BAND_SPAN)
+    if (max_z + WM_Z_STEP < base + span)
     {
         return max_z + WM_Z_STEP;
     }
@@ -149,9 +176,15 @@ static int16_t _next_z_in_band(int band, window_t *raising)
                 low = w;
             }
         }
-        if (!low) { return next; }
+        if (!low)
+        {
+            return next;
+        }
         old = low->z_order;
-        if (old != next) { _apply_window_z(low, next); }
+        if (old != next)
+        {
+            _apply_window_z(low, next);
+        }
         next += WM_Z_STEP;
     }
 }
@@ -306,7 +339,7 @@ static uint16_t _compute_minimized_width(window_t *win)
 
 static uint16_t _client_h_for_live(window_t *win, uint16_t frame_h)
 {
-    if (_window_is_fullscreen(win))
+    if (_window_is_fullscreen(win) || _window_is_borderless(win))
     {
         return frame_h;
     }
@@ -415,10 +448,11 @@ static void _sync_window_canvases_ex(window_t *win, bool redraw_deco)
         else
         {
             uint16_t client_h = _client_h_for_live(win, win->h);
+            bool no_deco = (_window_is_fullscreen(win) || _window_is_borderless(win));
 
             win->canvas->visible = true;
             win->canvas->x = win->x;
-            win->canvas->y = _window_is_fullscreen(win) ? win->y : (win->y + TITLE_BAR_H);
+            win->canvas->y = no_deco ? win->y : (win->y + TITLE_BAR_H);
 
             if (win->canvas->w != win->w || win->canvas->h != client_h)
             {
@@ -429,11 +463,12 @@ static void _sync_window_canvases_ex(window_t *win, bool redraw_deco)
 
     if (win->deco)
     {
-        win->deco->visible = !_window_is_fullscreen(win);
+        bool no_deco = (_window_is_fullscreen(win) || _window_is_borderless(win));
+        win->deco->visible = !no_deco;
         win->deco->x = win->x;
         win->deco->y = win->y;
 
-        if (!_window_is_fullscreen(win))
+        if (!no_deco)
         {
             if (win->deco->w != win->w || win->deco->h != TITLE_BAR_H)
             {
@@ -597,7 +632,7 @@ void wm_render_decorations(window_t *win)
     }
 }
 
-bool wm_get_client_border(const canvas_t *c, uint32_t *out_color)
+bool wm_get_client_border(const canvas_t *c, uint32_t *out_color, bool *out_top)
 {
     if (!c)
     {
@@ -609,7 +644,8 @@ bool wm_get_client_border(const canvas_t *c, uint32_t *out_color)
         {
             if (!(w->flags & WF_VISIBLE) ||
                 _window_is_fullscreen(w) ||
-                _window_is_minimized(w))
+                _window_is_minimized(w) ||
+                (w->style & WS_NO_BORDER))
             {
                 return false;
             }
@@ -617,10 +653,43 @@ bool wm_get_client_border(const canvas_t *c, uint32_t *out_color)
             {
                 *out_color = (w->flags & WF_FOCUSED) ? 0x00666699 : 0x00444444;
             }
+            if (out_top)
+            {
+                *out_top = _window_is_borderless(w) != 0;
+            }
             return true;
         }
     }
     return false;
+}
+
+void wm_set_border(window_t *win, int enabled)
+{
+    if (!win)
+    {
+        return;
+    }
+
+    if (enabled)
+    {
+        win->style &= (uint16_t)~WS_NO_BORDER;
+    }
+    else
+    {
+        win->style |= WS_NO_BORDER;
+    }
+
+    if (win->canvas && win->canvas->visible)
+    {
+        compositor_mark_dirty(win->canvas->x, win->canvas->y,
+                              win->canvas->w, win->canvas->h);
+        compositor_wake();
+    }
+}
+
+uint32_t wm_last_dismissed_tid(void)
+{
+    return _last_popup_dismissed_tid;
 }
 
 /* ==================================================================== */
@@ -732,6 +801,173 @@ window_t *wm_create(uint32_t owner_task_id, uint16_t w, uint16_t h)
     dbg_hex32(win->id);
     dbg_serial(" owner=");
     dbg_hex32(owner_task_id);
+    dbg_serial("\r\n");
+
+    return win;
+}
+
+/* ==================================================================== */
+/*  wm_create_open -- configurable window / borderless / popup           */
+/* ==================================================================== */
+
+window_t *wm_create_open(uint32_t owner_task_id, uint16_t x, uint16_t y,
+                         uint16_t w, uint16_t h, uint16_t style)
+{
+    if (_wm.window_count >= WM_BAND_SPAN / WM_Z_STEP)
+    {
+        return (0);
+    }
+
+    bool borderless = (style & WS_BORDERLESS) != 0;
+    bool topmost    = (style & WS_TOPMOST) != 0;
+    bool use_cascade = (x == WM_POS_CASCADE || y == WM_POS_CASCADE);
+
+    uint16_t full_h = borderless ? h : (uint16_t)(h + TITLE_BAR_H);
+    uint16_t min_w  = borderless ? 16 : WIN_MIN_W;
+    uint16_t min_h  = borderless ? 16 : WIN_MIN_H;
+
+    if (w < min_w)
+    {
+        w = min_w;
+    }
+    if (full_h < min_h)
+    {
+        full_h = min_h;
+    }
+
+    window_t *win = (window_t *)calloc(1, sizeof(window_t));
+    if (!win)
+    {
+        return (0);
+    }
+
+    uint16_t wx;
+    uint16_t wy;
+    if (use_cascade)
+    {
+        wx = _wm.cascade_x;
+        wy = _wm.cascade_y;
+    }
+    else
+    {
+        wx = x;
+        wy = y;
+    }
+
+    if (w >= _wm.screen_w)
+    {
+        wx = 0;
+    }
+    else if ((uint32_t)wx + w > _wm.screen_w)
+    {
+        wx = (uint16_t)(_wm.screen_w - w);
+    }
+
+    if (wy < (uint16_t)FONT_CELL_H)
+    {
+        wy = (uint16_t)FONT_CELL_H;
+    }
+    if ((uint32_t)wy + full_h > _wm.screen_h)
+    {
+        if ((uint32_t)full_h + FONT_CELL_H <= _wm.screen_h)
+        {
+            wy = (uint16_t)(_wm.screen_h - full_h);
+        }
+        else
+        {
+            wy = (uint16_t)FONT_CELL_H;
+        }
+    }
+
+    win->id            = _wm.next_id++;
+    win->x             = wx;
+    win->y             = wy;
+    win->w             = w;
+    win->h             = full_h;
+    win->min_w         = min_w;
+    win->min_h         = min_h;
+    win->normal_x      = win->x;
+    win->normal_y      = win->y;
+    win->normal_w      = win->w;
+    win->normal_h      = win->h;
+    win->owner_task_id = owner_task_id;
+    win->style         = style;
+
+    if (borderless)
+    {
+        win->flags = WF_VISIBLE | WF_CAN_CLOSE;
+        if (topmost)
+        {
+            win->flags |= WF_ALWAYS_ON_TOP | WF_CAN_PIN_TOPMOST;
+        }
+    }
+    else
+    {
+        win->flags = WF_VISIBLE | WF_CAN_CLOSE | WF_CAN_MINIMIZE |
+                     WF_CAN_MAXIMIZE | WF_RESIZABLE | WF_DRAGGABLE |
+                     WF_CAN_PIN_TOPMOST;
+        if (topmost)
+        {
+            win->flags |= WF_ALWAYS_ON_TOP;
+        }
+    }
+
+    strncpy(win->title, "Window", 31);
+    task_t *owner = task_find(owner_task_id);
+    if (owner)
+    {
+        strncpy(win->title, owner->name, 31);
+        win->title[31] = '\0';
+    }
+
+    uint16_t client_h = borderless ? full_h : ((full_h > TITLE_BAR_H) ? (uint16_t)(full_h - TITLE_BAR_H) : 1);
+    uint16_t client_y = borderless ? win->y : (uint16_t)(win->y + TITLE_BAR_H);
+    int16_t z = _next_z_in_band(_window_band(win), (0));
+    win->z_order = z;
+
+    canvas_t *cvs = canvas_create(win->x, client_y, w, client_h, z);
+    if (!cvs)
+    {
+        free(win);
+        return (0);
+    }
+    compositor_add(cvs);
+    win->canvas = cvs;
+
+    if (!borderless)
+    {
+        canvas_t *deco = canvas_create(win->x, win->y, w, TITLE_BAR_H, z + 1);
+        if (!deco)
+        {
+            compositor_remove(cvs);
+            canvas_destroy(cvs);
+            free(win);
+            return (0);
+        }
+        deco->transparent = false;
+        compositor_add(deco);
+        win->deco = deco;
+        wm_render_decorations(win);
+    }
+
+    win->next       = _wm.window_list;
+    _wm.window_list = win;
+    _wm.window_count++;
+
+    if (use_cascade && !borderless && !_window_is_popup(win))
+    {
+        _advance_cascade();
+    }
+
+    compositor_mark_dirty(win->x, win->y, win->w, win->h);
+    compositor_wake();
+
+    dbg_serial("WM:OPEN id=");
+    dbg_hex32(win->id);
+    dbg_serial(" owner=");
+    dbg_hex32(owner_task_id);
+    dbg_serial(" style=");
+    dbg_hex32(style);
     dbg_serial("\r\n");
 
     return win;
@@ -1074,7 +1310,10 @@ void wm_resize(window_t *win, uint16_t w, uint16_t h)
     }
 
     /* h is client-area height; convert to full frame including title bar */
-    h += TITLE_BAR_H;
+    if (!_window_is_borderless(win))
+    {
+        h += TITLE_BAR_H;
+    }
 
     if (w < win->min_w)
     {
@@ -1207,10 +1446,23 @@ void wm_restore(window_t *win)
     }
 
     uint16_t prior = _window_is_minimized(win) ? win->pre_minimize_mode : 0;
+    bool was_fs = _window_is_fullscreen(win) != 0;
     win->pre_minimize_mode = 0;
     win->flags &= ~WF_MODE_MASK;
-    if (prior == WF_MAXIMIZED) { wm_maximize_toggle(win); return; }
-    if (prior == WF_FULLSCREEN) { wm_fullscreen(win); return; }
+    if (prior == WF_MAXIMIZED)
+    {
+        wm_maximize_toggle(win);
+        return;
+    }
+    if (prior == WF_FULLSCREEN)
+    {
+        wm_fullscreen(win);
+        return;
+    }
+    if (was_fs)
+    {
+        _raise_window_in_band(win);
+    }
     _set_live_geometry(win, win->normal_x, win->normal_y, win->normal_w, win->normal_h);
 }
 
@@ -1276,6 +1528,7 @@ void wm_fullscreen(window_t *win)
 
     win->flags &= ~WF_MODE_MASK;
     win->flags |= WF_FULLSCREEN;
+    _raise_window_in_band(win);
     _set_live_geometry(win, 0, 0, _wm.screen_w, _wm.screen_h);
 }
 
@@ -1345,7 +1598,8 @@ static bool _wm_is_debug_stopped(window_t *win)
 
 static bool _wm_is_focus_candidate(window_t *win, bool skip_dbg_stopped)
 {
-    if (!win || !(win->flags & WF_VISIBLE) || (win->flags & WF_CLOSE_REQUESTED))
+    if (!win || !(win->flags & WF_VISIBLE) || (win->flags & WF_CLOSE_REQUESTED) ||
+        _window_is_popup(win))
     {
         return false;
     }
@@ -1354,6 +1608,52 @@ static bool _wm_is_focus_candidate(window_t *win, bool skip_dbg_stopped)
         return false;
     }
     return true;
+}
+
+static void _dismiss_popup(window_t *p)
+{
+    if (!p || !(p->flags & WF_VISIBLE) || !_window_is_popup(p))
+    {
+        return;
+    }
+
+    _last_popup_dismissed_tid = p->owner_task_id;
+    p->flags |= WF_CLOSE_REQUESTED;
+    p->flags &= ~WF_VISIBLE;
+
+    if (_wm.focus == p)
+    {
+        p->flags &= ~WF_FOCUSED;
+        _wm.focus = (0);
+        _wm_transfer_focus_on_close(p);
+    }
+
+    _sync_window_canvases(p);
+
+    task_t *owner = p->owner_task_id ? task_find(p->owner_task_id) : (0);
+    if (owner)
+    {
+        msg_post(owner, MSG_WM_WINDOW_DESTROYED, (int64_t)p->id, 0);
+        task_wake(owner);
+    }
+    else
+    {
+        wm_destroy(p);
+    }
+}
+
+static bool _fullscreen_covers(int32_t x, int32_t y)
+{
+    for (window_t *w = _wm.window_list; w; w = w->next)
+    {
+        if ((w->flags & WF_VISIBLE) && _window_is_fullscreen(w) &&
+            x >= w->x && x < w->x + w->w &&
+            y >= w->y && y < w->y + w->h)
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 void wm_focus_next(void)
@@ -1367,6 +1667,12 @@ void wm_focus_next(void)
     if (_wm.focus && (_wm.focus->flags & WF_MODAL))
     {
         return;
+    }
+
+    /* dismiss any active popup before cycling windows */
+    if (_wm.focus && _window_is_popup(_wm.focus))
+    {
+        _dismiss_popup(_wm.focus);
     }
 
     /* skip debug-stopped windows whenever at least one non-stopped visible window exists */
@@ -1492,7 +1798,8 @@ window_t *wm_hit_test(int32_t x, int32_t y)
 /* returns true if (x,y) is within the window's title bar */
 static int _in_title_bar(window_t *win, int32_t x, int32_t y)
 {
-    if (_window_is_fullscreen(win) || !(win->flags & WF_VISIBLE))
+    if (_window_is_fullscreen(win) || _window_is_borderless(win) ||
+        !(win->flags & WF_VISIBLE))
     {
         return 0;
     }
@@ -1648,13 +1955,14 @@ void wm_entry(void)
             {
                 int32_t new_x = mx - _wm.drag.offset_x;
                 int32_t new_y = my - _wm.drag.offset_y;
+                int32_t min_y = (int32_t)FONT_CELL_H;
                 if (new_x < 0)
                 {
                     new_x = 0;
                 }
-                if (new_y < 0)
+                if (new_y < min_y)
                 {
-                    new_y = 0;
+                    new_y = min_y;
                 }
                 wm_move(_wm.drag.target, (uint16_t)new_x, (uint16_t)new_y);
             }
@@ -1707,9 +2015,9 @@ void wm_entry(void)
                 {
                     nx = 0;
                 }
-                if (ny < 0)
+                if (ny < (int32_t)FONT_CELL_H)
                 {
-                    ny = 0;
+                    ny = (int32_t)FONT_CELL_H;
                 }
 
                 if ((uint16_t)nx != rwin->x || (uint16_t)ny != rwin->y)
@@ -1747,6 +2055,39 @@ void wm_entry(void)
                 /* end any active drag/resize first */
                 _wm.drag.active = 0;
                 _wm.resize.active = 0;
+                _last_popup_dismissed_tid = 0;
+
+                /* dismiss any visible WS_POPUP window clicked outside its rect */
+                {
+                    window_t *pw = _wm.window_list;
+                    while (pw)
+                    {
+                        window_t *pnext = pw->next;
+                        if ((pw->flags & WF_VISIBLE) && _window_is_popup(pw))
+                        {
+                            bool inside = (mx >= pw->x && mx < pw->x + pw->w &&
+                                           my >= pw->y && my < pw->y + pw->h);
+                            if (!inside)
+                            {
+                                _dismiss_popup(pw);
+                            }
+                        }
+                        pw = pnext;
+                    }
+                }
+
+                /* route row-0 topbar clicks to the TopBar task without dropping focus */
+                if (event_get_topbar_task() &&
+                    my < (int32_t)FONT_CELL_H &&
+                    !_fullscreen_covers(mx, my))
+                {
+                    event_t fwd = ev;
+                    fwd.mouse_button.x = (int16_t)mx;
+                    fwd.mouse_button.y = (int16_t)my;
+                    fwd.mouse_button.modifiers = keyboard_get_modifiers();
+                    event_post_topbar(&fwd);
+                    break;
+                }
 
                 cycling = false;
                 window_t *hit = wm_hit_test(mx, my);
@@ -1992,13 +2333,44 @@ void wm_entry(void)
                 uint16_t req_h    = (uint16_t)(ev.msg.arg2 & 0xFFFF);
                 window_t *win = wm_create(owner_id, req_w, req_h);
 
-                /* auto-focus the new window */
-                if (win)
+                /* auto-focus unless a modal dialog currently owns focus */
+                if (win && !(_wm.focus && (_wm.focus->flags & WF_MODAL)))
                 {
                     wm_focus(win);
                 }
 
                 /* respond to requesting task */
+                task_t *req = task_find(owner_id);
+                if (req)
+                {
+                    int64_t win_ptr = win ? (int64_t)(uint64_t)win : 0;
+                    int64_t canvas_ptr = win ? (int64_t)(uint64_t)win->canvas : 0;
+                    bool prev_dead = (req->window != (0) &&
+                                      ((req->window->flags & WF_CLOSE_REQUESTED) ||
+                                       !(req->window->flags & WF_VISIBLE)));
+                    if (win && owner_id != 1 && (req->window == (0) || prev_dead))
+                    {
+                        req->window = win;
+                    }
+                    msg_post(req, MSG_WM_WINDOW_CREATED, win_ptr, canvas_ptr);
+                }
+            }
+            else if (code == MSG_WM_OPEN_WINDOW)
+            {
+                uint32_t owner_id = (uint32_t)((uint64_t)ev.msg.arg1 & 0xFFFFFFFFULL);
+                uint16_t style    = (uint16_t)(((uint64_t)ev.msg.arg1 >> 32) & 0xFFFFULL);
+                uint16_t req_x    = (uint16_t)(((uint64_t)ev.msg.arg2 >> 48) & 0xFFFFULL);
+                uint16_t req_y    = (uint16_t)(((uint64_t)ev.msg.arg2 >> 32) & 0xFFFFULL);
+                uint16_t req_w    = (uint16_t)(((uint64_t)ev.msg.arg2 >> 16) & 0xFFFFULL);
+                uint16_t req_h    = (uint16_t)((uint64_t)ev.msg.arg2 & 0xFFFFULL);
+                window_t *win = wm_create_open(owner_id, req_x, req_y, req_w, req_h, style);
+
+                /* popups may focus above an active modal; ordinary windows do not steal modal focus */
+                if (win && (!(_wm.focus && (_wm.focus->flags & WF_MODAL)) || _window_is_popup(win)))
+                {
+                    wm_focus(win);
+                }
+
                 task_t *req = task_find(owner_id);
                 if (req)
                 {
@@ -2108,7 +2480,9 @@ void wm_entry(void)
                 if (win)
                 {
                     rw = win->w;
-                    rh = (win->h > TITLE_BAR_H) ? (win->h - TITLE_BAR_H) : 1;
+                    rh = _window_is_borderless(win)
+                       ? win->h
+                       : ((win->h > TITLE_BAR_H) ? (win->h - TITLE_BAR_H) : 1);
                     if (!notify_tid)
                     {
                         notify_tid = win->owner_task_id;

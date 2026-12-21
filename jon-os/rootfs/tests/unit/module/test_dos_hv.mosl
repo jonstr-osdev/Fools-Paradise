@@ -1,0 +1,212 @@
+// ================================================================
+// test_dos_hv.mosl -- Unit tests for pure-MOSL DOS hypervisor core
+// Covers: CPUID/MSR probing, asm callee-saved preservation, PMM
+// guest RAM + 4-level EPT/NPT tables + planar VGA trap toggle,
+// IVT/ROM hypercall stubs (Intel & AMD), I/O bitmaps, VMX controls,
+// and AMD VMCB layout construction.
+// ================================================================
+
+#include "/tests/unit/module/harness.mosl"
+#include "/projects/dos/dos.mosl"
+
+_mod_start("DOS_HV");
+
+void test_dos_hv_suite()
+{
+    _section("DOS HV: CPUID & ASM PRIMITIVES");
+
+    // 1. CPUID executes cleanly and preserves callee-saved registers
+    u32 a = 0;
+    u32 b = 0;
+    u32 c_reg = 0;
+    u32 d = 0;
+    dos::cpu_cpuid(0, 0, &a, &b, &c_reg, &d);
+    _check(a >= 1, "hv_cpuid: max leaf >= 1");
+    _check((b | c_reg | d) != 0, "hv_cpuid: non-zero vendor string");
+
+    // Verify control register and descriptor table reads execute cleanly
+    u64 cr0 = dos::cpu_read_cr0();
+    u64 cr3 = dos::cpu_read_cr3();
+    u64 cr4 = dos::cpu_read_cr4();
+    _check((cr0 & 0x80000001) == 0x80000001, "hv_cr0: PE and PG active in 64-bit host");
+    _check(cr3 != 0, "hv_cr3: non-zero host PML4");
+    _check((cr4 & (1 << 5)) != 0, "hv_cr4: PAE active in 64-bit host");
+
+    u8 gdtr_buf[16];
+    u8 idtr_buf[16];
+    dos::cpu_sgdt(&gdtr_buf[0]);
+    dos::cpu_sidt(&idtr_buf[0]);
+    u64 gdtr_base = dos::cpu_dt_base(&gdtr_buf[0]);
+    u64 idtr_base = dos::cpu_dt_base(&idtr_buf[0]);
+    u16 cs_sel = dos::cpu_read_cs();
+    u16 tr_sel = dos::cpu_read_tr();
+    u64 tr_base = dos::cpu_decode_tr_base(gdtr_base, tr_sel);
+    u64 gs_base = dos::cpu_rdmsr(MSR_IA32_GS_BASE);
+    u64 efer    = dos::cpu_rdmsr(MSR_IA32_EFER);
+    _check(gdtr_base != 0, "hv_sgdt: non-zero host GDT base");
+    _check(idtr_base != 0, "hv_sidt: non-zero host IDT base");
+    _check_hex((i64)cs_sel, 0x08, "hv_cs: host CS selector == 0x08");
+    _check_hex((i64)tr_sel, 0x28, "hv_tr: host TR selector == 0x28");
+    _check(tr_base != 0, "hv_tr_base: decoded host TSS base non-zero");
+    _check(gs_base != 0, "hv_gs_base: live IA32_GS_BASE non-zero (smp_this_cpu)");
+    _check((efer & (1 << 10)) != 0, "hv_efer: LMA active in host EFER");
+
+    // 2. Runtime capability probe does not crash on QEMU TCG
+    dos_hv_caps_t caps;
+    i32 pst = dos::hv_probe(&caps);
+    _check(caps.vendor_str[0] != 0, "hv_probe: populated vendor_str");
+    _check(dos::hv_status_str(pst) != nullptr, "hv_probe: diagnostic string non-null");
+
+    _section("DOS HV: GUEST MEMORY, EPT/NPT, IVT & ROM STUBS");
+
+    u8 *heap_warm = c::malloc(256 * 1024);
+    if (heap_warm != nullptr) { c::free(heap_warm); }
+    u64 pages_before = c::pmm_free_pages();
+
+    // Test Intel EPT layout + VMCALL (0xC1) stubs
+    dos_mem_t mem_intel;
+    i32 mrc = dos::guest_mem_init(&mem_intel, 4 * 1024 * 1024, DOS_SLAT_EPT, 1, DOS_HV_VENDOR_INTEL);
+    _check_eq(mrc, DOS_HV_OK, "hv_mem_intel: guest_mem_init OK");
+    _check(((u64)mem_intel.ram_base & 0xFFF) == 0, "hv_mem_intel: ram_base 4KB aligned");
+    _check(((u64)mem_intel.slat_pml4 & 0xFFF) == 0, "hv_mem_intel: ept_pml4 4KB aligned");
+    _check(((u64)mem_intel.io_bitmap & 0xFFF) == 0, "hv_mem_intel: io_bitmap 4KB aligned");
+    _check((u64)mem_intel.ram_base >= 0x100000, "hv_mem_intel: guest RAM isolated above 1 MiB");
+
+    // Verify EPT 4-level translation for GPA 0x00000, GPA 0xA0000, and 4KB PT above 2 MiB
+    u64 *ept_pml4 = (u64 *)mem_intel.slat_pml4;
+    u64 *ept_pd   = (u64 *)mem_intel.slat_pd_low;
+    u64 *ept_pt   = (u64 *)mem_intel.slat_pt_low;
+    u64 *ept_hi   = (u64 *)mem_intel.slat_pts_hi;
+    _check((ept_pml4[0] & 0x07) == 0x07, "hv_ept: PML4[0] RWX set");
+    _check((ept_pt[0] & 0xFFFFFFFFFFFFF000) == (u64)mem_intel.ram_base, "hv_ept: GPA 0 maps to ram_base");
+    _check((ept_pt[160] & 0xFFFFFFFFFFFFF000) == ((u64)mem_intel.ram_base + 0xA0000), "hv_ept: GPA 0xA0000 mapped");
+    _check(ept_hi != nullptr && mem_intel.slat_pt_vbe != nullptr, "hv_ept: 4KB high-RAM and VBE PTs allocated");
+    _check((ept_pd[1] & 0x80) == 0, "hv_ept: PDE[1] (>=2MiB) uses 4KB PT (PS=0) for 4KB-aligned PMM");
+    _check((ept_hi[0] & 0xFFFFFFFFFFFFF000) == ((u64)mem_intel.ram_base + 0x200000), "hv_ept: GPA 0x200000 mapped via 4KB PT");
+
+    // Verify planar VGA trap toggle clears/restores 0xA0000..0xAFFFF
+    dos::guest_mem_set_vga_planar_trap(&mem_intel, 1);
+    _check_eq((i64)mem_intel.planar_trap_on, 1, "hv_ept: planar_trap_on == 1");
+    _check_hex((i64)ept_pt[160], 0, "hv_ept: GPA 0xA0000 cleared for planar trap");
+    _check_hex((i64)ept_pt[175], 0, "hv_ept: GPA 0xAF000 cleared for planar trap");
+    _check((ept_pt[176] & 0x07) == 0x07, "hv_ept: GPA 0xB0000 remains direct-mapped");
+    dos::guest_mem_set_vga_planar_trap(&mem_intel, 0);
+    _check((ept_pt[160] & 0x07) == 0x07, "hv_ept: GPA 0xA0000 restored after trap off");
+
+    // Verify IVT vector 0x21 -> F000:0108 containing VMCALL (0F 01 C1) + IRET (CF)
+    u16 ivt21_off = dos::gpa_read16(&mem_intel, 0x21 * 4);
+    u16 ivt21_seg = dos::gpa_read16(&mem_intel, 0x21 * 4 + 2);
+    _check_hex((i64)ivt21_seg, DOS_ROM_SEG, "hv_ivt: INT 21h seg == 0xF000");
+    _check_hex((i64)ivt21_off, 0x21 * 8, "hv_ivt: INT 21h off == 0x108");
+    u64 stub21 = DOS_ROM_BASE + (u64)ivt21_off;
+    _check_hex((i64)dos::gpa_read8(&mem_intel, stub21 + 0), 0x0F, "hv_rom_intel: stub byte0 == 0x0F");
+    _check_hex((i64)dos::gpa_read8(&mem_intel, stub21 + 1), 0x01, "hv_rom_intel: stub byte1 == 0x01");
+    _check_hex((i64)dos::gpa_read8(&mem_intel, stub21 + 2), 0xC1, "hv_rom_intel: stub byte2 == 0xC1 (VMCALL)");
+    _check_hex((i64)dos::gpa_read8(&mem_intel, stub21 + 3), 0xCF, "hv_rom_intel: stub byte3 == 0xCF (IRET)");
+
+    // Verify XMS & DPMI far-call stubs (RETF = 0xCB)
+    _check_hex((i64)dos::gpa_read8(&mem_intel, DOS_ROM_BASE + DOS_XMS_STUB_OFF + 3), 0xCB, "hv_rom: XMS stub RETF");
+    _check_hex((i64)dos::gpa_read8(&mem_intel, DOS_ROM_BASE + DOS_DPMI_STUB_OFF + 3), 0xCB, "hv_rom: DPMI stub RETF");
+
+    // Verify I/O bitmap intercepts VGA (0x3D4), PIT (0x40), PIC (0x20), SB16 (0x220)
+    _check((mem_intel.io_bitmap[0x3D4 >> 3] & (1 << (0x3D4 & 7))) != 0, "hv_iobmp: VGA 0x3D4 trapped");
+    _check((mem_intel.io_bitmap[0x40 >> 3] & (1 << (0x40 & 7))) != 0, "hv_iobmp: PIT 0x40 trapped");
+    _check((mem_intel.io_bitmap[0x220 >> 3] & (1 << (0x220 & 7))) != 0, "hv_iobmp: SB16 0x220 trapped");
+
+    // Verify VMX control adjustment and EPTP computation
+    dos_vmx_t vmx_sim;
+    c::memset((u8 *)&vmx_sim, 0, sizeof(dos_vmx_t));
+    u64 all_allowed = 0xFFFFFFFF00000000;
+    dos::vmx_compute_controls(&vmx_sim, all_allowed, all_allowed, all_allowed, all_allowed, all_allowed);
+    _check((vmx_sim.pin_ctls & VMX_PIN_EXT_INTR_EXIT) != 0, "hv_vmx_ctl: ext-intr exiting set");
+    _check((vmx_sim.proc_ctls & VMX_PROC_IO_BITMAPS) != 0, "hv_vmx_ctl: I/O bitmaps set");
+    _check((vmx_sim.proc_ctls & VMX_PROC_HLT_EXIT) != 0, "hv_vmx_ctl: HLT exiting set");
+    _check((vmx_sim.proc2_ctls & VMX_PROC2_EPT) != 0, "hv_vmx_ctl: EPT enabled");
+    _check((vmx_sim.proc2_ctls & VMX_PROC2_UG) != 0, "hv_vmx_ctl: Unrestricted Guest enabled");
+    _check((vmx_sim.proc2_ctls & VMX_PROC2_VPID) != 0, "hv_vmx_ctl: VPID enabled when supported");
+    _check((ept_pt[0] & EPT_IPAT) != 0, "hv_ept: WB leaf sets EPT_IPAT");
+    _check((vmx_sim.exit_ctls & VMX_EXIT_HOST_64) != 0, "hv_vmx_ctl: Host 64-bit exit set");
+    _check((vmx_sim.exit_ctls & (1 << 15)) == 0, "hv_vmx_ctl: Ack-on-Exit == 0 for host IDT");
+    _check((vmx_sim.entry_ctls & (1 << 9)) == 0, "hv_vmx_ctl: IA-32e guest == 0");
+
+    u64 eptp = dos::vmx_build_eptp((u64)mem_intel.slat_pml4, 1);
+    _check((eptp & 0x3F) == ((3 << 3) | 6), "hv_vmx_eptp: 4-level WB EPTP format");
+
+    // Verify direct SLAT VGA plane mapping (RO + 4 prebuilt RW plane roots)
+    u8 *fake_planes = c::pmm_alloc_pages(64);
+    _check(fake_planes != nullptr, "hv_vga_slat: alloc 256KB plane test buffer");
+    dos::guest_mem_init_vga_planes(&mem_intel, fake_planes);
+    _check(mem_intel.vga_slat_pages != nullptr, "hv_vga_slat: 16-page 4-plane SLAT roots allocated");
+    _check(mem_intel.vga_slat_pml4[2] != 0, "hv_vga_slat: plane 2 PML4 root valid");
+    u64 *p2_pt = (u64 *)(mem_intel.vga_slat_pages + (2 * 4 + 3) * DOS_PAGE_SIZE);
+    _check((p2_pt[160] & (~((u64)0xFFF))) == ((u64)fake_planes + 0x20000), "hv_vga_slat: plane 2 0xA0000 maps to planes+0x20000");
+    _check((p2_pt[160] & EPT_RWX) == EPT_RWX, "hv_vga_slat: plane 2 EPT entry is RWX");
+    _check((p2_pt[160] & EPT_IPAT) != 0, "hv_vga_slat: plane 2 EPT entry sets EPT_IPAT");
+    dos::guest_mem_map_vga_plane(&mem_intel, fake_planes, 1, 0);
+    u64 *pt_low_ro = (u64 *)mem_intel.slat_pt_low;
+    _check((pt_low_ro[160] & (~((u64)0xFFF))) == ((u64)fake_planes + 0x10000), "hv_vga_slat: RO map points to plane 1");
+    _check((pt_low_ro[160] & EPT_WRITE) == 0 && (pt_low_ro[160] & EPT_READ) != 0, "hv_vga_slat: RO map clears EPT_WRITE");
+    c::pmm_free_bulk(fake_planes, 64);
+
+    dos::guest_mem_free(&mem_intel);
+
+    // Test AMD NPT layout + VMMCALL (0xD9) + VMCB builder
+    dos_mem_t mem_amd;
+    i32 arc = dos::guest_mem_init(&mem_amd, 4 * 1024 * 1024, DOS_SLAT_NPT, 1, DOS_HV_VENDOR_AMD);
+    _check_eq(arc, DOS_HV_OK, "hv_mem_amd: guest_mem_init OK");
+    _check_hex((i64)dos::gpa_read8(&mem_amd, stub21 + 2), 0xD9, "hv_rom_amd: stub byte2 == 0xD9 (VMMCALL)");
+
+    u8 *vmcb_test = c::pmm_alloc();
+    _check(vmcb_test != nullptr, "hv_svm: alloc test VMCB page");
+    dos_regs_t r_init;
+    dos::hv_init_real_mode_regs(&r_init);
+    dos::svm_populate_vmcb(vmcb_test, &mem_amd, &r_init);
+    _check_eq((i64)dos::_vmcb_r32(vmcb_test, VMCB_GUEST_ASID), 1, "hv_svm_vmcb: GUEST_ASID == 1");
+    _check_eq((i64)dos::_vmcb_r64(vmcb_test, VMCB_NP_ENABLE), 1, "hv_svm_vmcb: NP_ENABLE == 1");
+    _check(dos::_vmcb_r64(vmcb_test, VMCB_N_CR3) == (u64)mem_amd.slat_pml4, "hv_svm_vmcb: N_CR3 == npt_pml4");
+    _check((dos::_vmcb_r32(vmcb_test, VMCB_INTERCEPT_VEC3) & SVM_INT3_INTR) != 0, "hv_svm_vmcb: INTERCEPT_INTR set");
+    _check((dos::_vmcb_r32(vmcb_test, VMCB_INTERCEPT_VEC4) & SVM_INT4_VMMCALL) != 0, "hv_svm_vmcb: INTERCEPT_VMMCALL set");
+    _check((dos::_vmcb_r32(vmcb_test, VMCB_INTERCEPT_EXC) & (1 << 13)) != 0, "hv_svm_vmcb: INTERCEPT_EXC catches #GP");
+    _check((dos::_vmcb_r64(vmcb_test, VMCB_EFER) & (1 << 12)) != 0, "hv_svm_vmcb: guest EFER.SVME == 1");
+    _check_eq((i64)vmcb_test[VMCB_CPL], 0, "hv_svm_vmcb: real-mode VMCB_CPL == 0");
+    r_init.cr0 = 0x0011;
+    r_init.cs.selector = 0x001B;
+    dos::svm_populate_vmcb(vmcb_test, &mem_amd, &r_init);
+    _check_eq((i64)vmcb_test[VMCB_CPL], 3, "hv_svm_vmcb: Ring-3 PM VMCB_CPL == 3");
+
+    // Verify AMD SVM V_IRQ injection (avoids EVENTINJ stale exception_index double-delivery)
+    dos_svm_t svm_sim;
+    c::memset((u8 *)&svm_sim, 0, sizeof(dos_svm_t));
+    svm_sim.vmcb_region = vmcb_test;
+    dos::svm_set_irq_window(&svm_sim, 1);
+    _check((dos::_vmcb_r32(vmcb_test, VMCB_INTERCEPT_VEC3) & SVM_INT3_VINTR) != 0, "hv_svm_virq: window enables VINTR");
+    _check_eq((i64)dos::svm_has_pending_irq(&svm_sim), 0, "hv_svm_virq: window req is not a staged IRQ");
+    dos::svm_inject_irq(&svm_sim, 0x0D);
+    _check((dos::_vmcb_r32(vmcb_test, VMCB_INTERCEPT_VEC3) & SVM_INT3_VINTR) == 0, "hv_svm_virq: inject clears VINTR intercept");
+    u64 vctl = dos::_vmcb_r64(vmcb_test, VMCB_V_INTR_CTL);
+    _check((vctl & (1 << 8)) != 0, "hv_svm_virq: V_IRQ asserted");
+    _check_hex((i64)((vctl >> 32) & 0xFF), 0x0D, "hv_svm_virq: V_INTR_VECTOR == 0x0D");
+    _check_eq((i64)dos::svm_has_pending_irq(&svm_sim), 1, "hv_svm_virq: svm_has_pending_irq == 1");
+    dos::svm_set_irq_window(&svm_sim, 0);
+    _check_eq((i64)dos::svm_has_pending_irq(&svm_sim), 1, "hv_svm_virq: window disable preserves staged V_IRQ");
+    c::pmm_free(vmcb_test);
+
+    dos::guest_mem_free(&mem_amd);
+
+    // Verify perf telemetry port tracker aggregates and sorts cleanly
+    dos_perf_t pf_test;
+    c::memset((u8 *)&pf_test, 0, sizeof(dos_perf_t));
+    dos::dos_perf_note_port(&pf_test, 0x03DA);
+    dos::dos_perf_note_port(&pf_test, 0x03C5);
+    dos::dos_perf_note_port(&pf_test, 0x03DA);
+    dos::dos_perf_note_port(&pf_test, 0x0000);
+    _check_eq((i64)pf_test.port_cnt[0], 2, "hv_perf: port 0x03DA counted twice");
+    _check_eq((i64)pf_test.port_cnt[1], 1, "hv_perf: port 0x03C5 counted once");
+    _check_eq((i64)pf_test.port_cnt[2], 1, "hv_perf: port 0x0000 tracked via key+1");
+
+    u64 pages_after = c::pmm_free_pages();
+    _check_eq((i64)pages_after, (i64)pages_before, "hv_mem: zero PMM page leaks after free");
+}
+
+test_dos_hv_suite();
+_mod_end();

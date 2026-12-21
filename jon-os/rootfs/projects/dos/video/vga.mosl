@@ -1,0 +1,2656 @@
+// ================================================================
+// dos/video/vga.mosl -- Virtual VGA adapter (0x3C0-0x3DF),
+// 256-color DAC palette, 256KB 4-plane VRAM + Mode X/Y planar
+// EPT/NPT MMIO instruction decoder, VBE LFB state, and 32-bit
+// ARGB frame renderer to jon-os canvas_t
+// ================================================================
+
+#ifndef MOSL_DOS_VGA
+#define MOSL_DOS_VGA
+
+#include "/projects/dos/types.mosl"
+#include "/projects/dos/hv/guest_mem.mosl"
+#include "/projects/dos/hv/hv.mosl"
+#include "/projects/dos/video/cp437_font.mosl"
+
+#define DOS_VGA_PLANES_SIZE       262144
+#define DOS_VGA_PLANES_PAGES      64
+#define DOS_VGA_FB_MAX_W          640
+#define DOS_VGA_FB_MAX_H          480
+#define DOS_VGA_FB_TMP_PAGES      300
+#define DOS_VGA_RETRACE_HALF_US   7142
+
+#define DOS_VGA_VBIOS_FONT_SEG    0xC000
+#define DOS_VGA_VBIOS_FONT_OFF    0x1000
+#define DOS_VGA_VBIOS_FONT_GPA    0xC1000
+
+struct dos_vga_t {
+    u8   seq[8];
+    u8   gc[16];
+    u8   crtc[32];
+    u8   attr[32];
+    u8   misc_out;
+    u8   attr_flipflop;
+    u8   attr_idx;
+    u8   seq_idx;
+    u8   gc_idx;
+    u8   crtc_idx;
+    u8   dac_write_idx;
+    u8   dac_write_comp;
+    u8   dac_read_idx;
+    u8   dac_read_comp;
+    u8   dac_state;
+    u8   pel_mask;
+    u8   dac[768];
+    u8   latches[4];
+    u8  *planes;
+    u8   video_mode;
+    u8   active_page;
+    u16  vbe_mode;
+    u16  vbe_w;
+    u16  vbe_h;
+    u8   vbe_bpp;
+    u8   _pad0;
+    u16  vbe_bank;
+    u16  vbe_scanline_len;
+    u16  vbe_disp_x;
+    u16  vbe_disp_y;
+    u32  vbe_enabled;
+    u32  planar_mode;
+    u64  retrace_toggle_us;
+    u32  retrace_phase;
+    u32  retrace_polls;
+    u8   slat_mode;
+    u8   slat_plane;
+    u8   read_map_active;
+    u8   page_dirty;
+    u8   pal_dirty;
+    u8   retrace_hi_polls;
+    u16  last_blit_w;
+    u16  last_blit_h;
+    u32 *fb_tmp;
+    u32  pal_argb[256];
+    u64  pal_pair[256];
+    u64  page_flips;
+};
+
+namespace dos
+{
+    u32 vga_dac_color_argb(dos_vga_t *v, u8 idx)
+    {
+        u32 off = (u32)idx * 3;
+        u32 r6 = (u32)(v->dac[off + 0] & 0x3F);
+        u32 g6 = (u32)(v->dac[off + 1] & 0x3F);
+        u32 b6 = (u32)(v->dac[off + 2] & 0x3F);
+        u32 r8 = (r6 << 2) | (r6 >> 4);
+        u32 g8 = (g6 << 2) | (g6 >> 4);
+        u32 b8 = (b6 << 2) | (b6 >> 4);
+        return 0xFF000000 | (r8 << 16) | (g8 << 8) | b8;
+    }
+
+    void _vga_set_dac_rgb(dos_vga_t *v, u32 idx, u8 r6, u8 g6, u8 b6)
+    {
+        u32 i = idx & 0xFF;
+        u32 off = i * 3;
+        v->dac[off + 0] = r6 & 0x3F;
+        v->dac[off + 1] = g6 & 0x3F;
+        v->dac[off + 2] = b6 & 0x3F;
+        u32 c32 = vga_dac_color_argb(v, (u8)i);
+        v->pal_argb[i] = c32;
+        v->pal_pair[i] = (u64)c32 | (((u64)c32) << 32);
+    }
+
+    void _vga_refresh_pal_argb(dos_vga_t *v)
+    {
+        if (v->pal_dirty == 0)
+        {
+            return;
+        }
+        for (u32 i = 0; i < 256; i++)
+        {
+            u32 c32 = vga_dac_color_argb(v, (u8)i);
+            v->pal_argb[i] = c32;
+            v->pal_pair[i] = (u64)c32 | (((u64)c32) << 32);
+        }
+        v->pal_dirty = 0;
+    }
+
+    void vga_init_default_palette(dos_vga_t *v)
+    {
+        if (v == nullptr)
+        {
+            return;
+        }
+
+        // Standard 16 CGA/EGA colors (indices 0..15)
+        _vga_set_dac_rgb(v, 0,  0,  0,  0);
+        _vga_set_dac_rgb(v, 1,  0,  0,  42);
+        _vga_set_dac_rgb(v, 2,  0,  42, 0);
+        _vga_set_dac_rgb(v, 3,  0,  42, 42);
+        _vga_set_dac_rgb(v, 4,  42, 0,  0);
+        _vga_set_dac_rgb(v, 5,  42, 0,  42);
+        _vga_set_dac_rgb(v, 6,  42, 21, 0);
+        _vga_set_dac_rgb(v, 7,  42, 42, 42);
+        _vga_set_dac_rgb(v, 8,  21, 21, 21);
+        _vga_set_dac_rgb(v, 9,  21, 21, 63);
+        _vga_set_dac_rgb(v, 10, 21, 63, 21);
+        _vga_set_dac_rgb(v, 11, 21, 63, 63);
+        _vga_set_dac_rgb(v, 12, 63, 21, 21);
+        _vga_set_dac_rgb(v, 13, 63, 21, 63);
+        _vga_set_dac_rgb(v, 14, 63, 63, 21);
+        _vga_set_dac_rgb(v, 15, 63, 63, 63);
+
+        // Standard 16-step VGA grayscale ramp (indices 16..31)
+        u8 gray[16] = { 0, 5, 8, 11, 14, 17, 20, 24, 28, 32, 36, 40, 45, 50, 56, 63 };
+        for (u32 i = 0; i < 16; i++)
+        {
+            _vga_set_dac_rgb(v, 16 + i, gray[i], gray[i], gray[i]);
+        }
+
+        // Standard 216-color VGA HSV wheel (indices 32..247: 3 brightness x 3 sat x 24 hue)
+        u32 idx = 32;
+        for (u32 bri = 0; bri < 3; bri++)
+        {
+            u32 hi = 63;
+            if (bri == 1)
+            {
+                hi = 28;
+            }
+            else if (bri == 2)
+            {
+                hi = 16;
+            }
+
+            for (u32 sat = 0; sat < 3; sat++)
+            {
+                u32 lo = 0;
+                if (sat == 1)
+                {
+                    lo = hi / 2;
+                }
+                else if (sat == 2)
+                {
+                    lo = (hi * 7) / 10;
+                }
+
+                u32 span = hi - lo;
+                for (u32 h = 0; h < 24; h++)
+                {
+                    u32 sec = h / 4;
+                    u32 step = h % 4;
+                    u32 up = lo + (span * step) / 4;
+                    u32 dn = hi - (span * step) / 4;
+                    u32 r = lo;
+                    u32 g = lo;
+                    u32 b = lo;
+
+                    if (sec == 0)
+                    {
+                        r = up;
+                        g = lo;
+                        b = hi;
+                    }
+                    else if (sec == 1)
+                    {
+                        r = hi;
+                        g = lo;
+                        b = dn;
+                    }
+                    else if (sec == 2)
+                    {
+                        r = hi;
+                        g = up;
+                        b = lo;
+                    }
+                    else if (sec == 3)
+                    {
+                        r = dn;
+                        g = hi;
+                        b = lo;
+                    }
+                    else if (sec == 4)
+                    {
+                        r = lo;
+                        g = hi;
+                        b = up;
+                    }
+                    else
+                    {
+                        r = lo;
+                        g = dn;
+                        b = hi;
+                    }
+
+                    _vga_set_dac_rgb(v, idx, (u8)r, (u8)g, (u8)b);
+                    idx++;
+                }
+            }
+        }
+
+        // Indices 248..255 default to black
+        for (u32 i = 248; i < 256; i++)
+        {
+            _vga_set_dac_rgb(v, i, 0, 0, 0);
+        }
+
+        // Default identity Attribute Controller palette (0..15)
+        for (u32 i = 0; i < 16; i++)
+        {
+            v->attr[i] = (u8)i;
+        }
+        v->attr[0x11] = 0x00;
+        v->attr[0x12] = 0x0F;
+        v->attr[0x13] = 0x00;
+        v->attr[0x14] = 0x00;
+    }
+
+    void vga_destroy(dos_vga_t *v)
+    {
+        if (v == nullptr)
+        {
+            return;
+        }
+        if (v->planes != nullptr)
+        {
+            c::pmm_free_bulk(v->planes, DOS_VGA_PLANES_PAGES);
+            v->planes = nullptr;
+        }
+        if (v->fb_tmp != nullptr)
+        {
+            c::pmm_free_bulk((u8 *)v->fb_tmp, DOS_VGA_FB_TMP_PAGES);
+            v->fb_tmp = nullptr;
+        }
+        c::free((u8 *)v);
+    }
+
+    // Synchronize SLAT mapping for 0xA0000..0xAFFFF with current VGA planar registers:
+    //   slat_mode 0 = linear guest RAM (non-planar)
+    //   slat_mode 1 = trapped (0x0 PTE -> vga_handle_planar_fault)
+    //   slat_mode 2 = direct RW to v->planes[slat_plane] (zero VM-exits for single-plane writes)
+    //   slat_mode 3 = direct RO to v->planes[slat_plane] (zero VM-exits for single-plane reads)
+    void vga_sync_slat(dos_vm_t *vm, dos_vga_t *v)
+    {
+        if (vm == nullptr || v == nullptr)
+        {
+            return;
+        }
+        if (v->planar_mode == 0)
+        {
+            if (v->slat_mode != 0)
+            {
+                hv_set_vga_planar_trap(&vm->hv, &vm->mem, 0);
+                v->slat_mode = 0;
+            }
+            return;
+        }
+
+        u8 want_mode  = 1;
+        u8 want_plane = 0;
+        bool clean_write = ((v->gc[5] & 0x03) == 0) &&
+                           ((v->gc[3] & 0x1F) == 0) &&
+                           ((v->gc[1] & 0x0F) == 0) &&
+                           (v->gc[8] == 0xFF);
+        bool clean_read  = ((v->gc[5] & 0x08) == 0);
+
+        if (clean_write && clean_read && v->planes != nullptr)
+        {
+            u8 mm = v->seq[2] & 0x0F;
+            i32 sp = -1;
+            if (mm == 0x01)      { sp = 0; }
+            else if (mm == 0x02) { sp = 1; }
+            else if (mm == 0x04) { sp = 2; }
+            else if (mm == 0x08) { sp = 3; }
+
+            u8 rp = v->gc[4] & 0x03;
+            if (sp >= 0 && (v->read_map_active == 0 || (u8)sp == rp))
+            {
+                want_mode  = 2;
+                want_plane = (u8)sp;
+            }
+            else if (v->read_map_active != 0)
+            {
+                want_mode  = 3;
+                want_plane = rp;
+            }
+        }
+
+        if (want_mode != v->slat_mode || (want_mode >= 2 && want_plane != v->slat_plane))
+        {
+            if (want_mode == 2)
+            {
+                hv_map_vga_plane(&vm->hv, &vm->mem, v->planes, (u32)want_plane, 1);
+            }
+            else if (want_mode == 3)
+            {
+                hv_map_vga_plane(&vm->hv, &vm->mem, v->planes, (u32)want_plane, 0);
+            }
+            else
+            {
+                hv_set_vga_planar_trap(&vm->hv, &vm->mem, 1);
+            }
+            v->slat_mode  = want_mode;
+            v->slat_plane = want_plane;
+        }
+    }
+
+    void vga_set_mode(dos_vm_t *vm, dos_vga_t *v, u8 mode)
+    {
+        if (v == nullptr)
+        {
+            return;
+        }
+
+        u8 clear_vram = ((mode & 0x80) == 0) ? 1 : 0;
+        u8 m = mode & 0x7F;
+
+        v->video_mode = m;
+        v->active_page = 0;
+        v->vbe_enabled = 0;
+        v->vbe_mode = 0;
+        v->vbe_w = 0;
+        v->vbe_h = 0;
+        v->vbe_bpp = 0;
+        v->attr_flipflop = 0;
+        v->pel_mask = 0xFF;
+        v->latches[0] = 0;
+        v->latches[1] = 0;
+        v->latches[2] = 0;
+        v->latches[3] = 0;
+
+        vga_init_default_palette(v);
+
+        if (m == 0x13)
+        {
+            v->seq[0] = 0x03;
+            v->seq[1] = 0x01;
+            v->seq[2] = 0x0F;
+            v->seq[3] = 0x00;
+            v->seq[4] = 0x0E;
+            v->gc[0] = 0x00;
+            v->gc[1] = 0x00;
+            v->gc[2] = 0x00;
+            v->gc[3] = 0x00;
+            v->gc[4] = 0x00;
+            v->gc[5] = 0x40;
+            v->gc[6] = 0x05;
+            v->gc[7] = 0x0F;
+            v->gc[8] = 0xFF;
+            v->attr[0x10] = 0x41;
+            v->crtc[0x0C] = 0x00;
+            v->crtc[0x0D] = 0x00;
+            v->crtc[0x12] = 0x8F;
+            v->crtc[0x13] = 40;
+            v->crtc[0x14] = 0x40;
+            v->crtc[0x17] = 0xA3;
+            v->planar_mode = 0;
+            v->read_map_active = 0;
+
+            if (clear_vram != 0 && v->planes != nullptr)
+            {
+                c::memset(v->planes, 0, DOS_VGA_PLANES_SIZE);
+            }
+            if (vm != nullptr)
+            {
+                hv_set_vga_planar_trap(&vm->hv, &vm->mem, 0);
+                v->slat_mode = 0;
+                if (clear_vram != 0)
+                {
+                    gpa_zero(&vm->mem, DOS_VGA_MEM_BASE, 65536);
+                }
+                gpa_write8(&vm->mem, 0x0449, 0x13);
+                gpa_write16(&vm->mem, 0x044A, 40);
+                gpa_write16(&vm->mem, 0x044C, 64000);
+                gpa_write16(&vm->mem, 0x044E, 0);
+                gpa_write8(&vm->mem, 0x0462, 0);
+                gpa_write16(&vm->mem, 0x0463, 0x03D4);
+                gpa_write8(&vm->mem, 0x0484, 24);
+                gpa_write16(&vm->mem, 0x0485, 8);
+            }
+        }
+        else if (m == 0x12 || m == 0x0D || m == 0x0E || m == 0x10)
+        {
+            v->seq[0] = 0x03;
+            v->seq[1] = 0x01;
+            v->seq[2] = 0x0F;
+            v->seq[3] = 0x00;
+            v->seq[4] = 0x06;
+            v->gc[0] = 0x00;
+            v->gc[1] = 0x00;
+            v->gc[2] = 0x00;
+            v->gc[3] = 0x00;
+            v->gc[4] = 0x00;
+            v->gc[5] = 0x00;
+            v->gc[6] = 0x05;
+            v->gc[7] = 0x0F;
+            v->gc[8] = 0xFF;
+            v->attr[0x10] = 0x01;
+            v->crtc[0x0C] = 0x00;
+            v->crtc[0x0D] = 0x00;
+            v->crtc[0x12] = 0xDF;
+            v->crtc[0x13] = 40;
+            v->crtc[0x14] = 0x00;
+            v->crtc[0x17] = 0xE3;
+            v->planar_mode = 1;
+            v->read_map_active = 0;
+
+            if (clear_vram != 0 && v->planes != nullptr)
+            {
+                c::memset(v->planes, 0, DOS_VGA_PLANES_SIZE);
+            }
+            if (vm != nullptr)
+            {
+                if (clear_vram != 0)
+                {
+                    gpa_zero(&vm->mem, DOS_VGA_MEM_BASE, 65536);
+                }
+                hv_set_vga_planar_trap(&vm->hv, &vm->mem, 1);
+                v->slat_mode = 1;
+                gpa_write8(&vm->mem, 0x0449, m);
+                gpa_write16(&vm->mem, 0x044A, 80);
+                gpa_write16(&vm->mem, 0x044C, 38400);
+                gpa_write16(&vm->mem, 0x044E, 0);
+                gpa_write8(&vm->mem, 0x0462, 0);
+                gpa_write16(&vm->mem, 0x0463, 0x03D4);
+                gpa_write8(&vm->mem, 0x0484, 29);
+                gpa_write16(&vm->mem, 0x0485, 16);
+            }
+        }
+        else
+        {
+            // Default: 80x25 color text mode (0x03)
+            v->video_mode = (m == 0x00 || m == 0x01 || m == 0x02 || m == 0x07) ? m : 0x03;
+            v->seq[0] = 0x03;
+            v->seq[1] = 0x00;
+            v->seq[2] = 0x03;
+            v->seq[3] = 0x00;
+            v->seq[4] = 0x02;
+            v->gc[0] = 0x00;
+            v->gc[1] = 0x00;
+            v->gc[2] = 0x00;
+            v->gc[3] = 0x00;
+            v->gc[4] = 0x00;
+            v->gc[5] = 0x10;
+            v->gc[6] = 0x0E;
+            v->gc[7] = 0x00;
+            v->gc[8] = 0xFF;
+            v->attr[0x10] = 0x0C;
+            v->crtc[0x0A] = 0x0D;
+            v->crtc[0x0B] = 0x0E;
+            v->crtc[0x0C] = 0x00;
+            v->crtc[0x0D] = 0x00;
+            v->crtc[0x0E] = 0x00;
+            v->crtc[0x0F] = 0x00;
+            v->crtc[0x13] = 40;
+            v->planar_mode = 0;
+            v->read_map_active = 0;
+
+            if (vm != nullptr)
+            {
+                hv_set_vga_planar_trap(&vm->hv, &vm->mem, 0);
+                v->slat_mode = 0;
+                if (clear_vram != 0)
+                {
+                    for (u64 i = 0; i < 2000; i++)
+                    {
+                        gpa_write16(&vm->mem, DOS_VGA_TEXT_BASE + i * 2, 0x0720);
+                    }
+                }
+                gpa_write8(&vm->mem, 0x0449, v->video_mode);
+                gpa_write16(&vm->mem, 0x044A, 80);
+                gpa_write16(&vm->mem, 0x044C, 4096);
+                gpa_write16(&vm->mem, 0x044E, 0);
+                for (u64 p = 0; p < 8; p++)
+                {
+                    gpa_write16(&vm->mem, 0x0450 + p * 2, 0);
+                }
+                gpa_write8(&vm->mem, 0x0460, 0x0E);
+                gpa_write8(&vm->mem, 0x0461, 0x0D);
+                gpa_write8(&vm->mem, 0x0462, 0);
+                gpa_write16(&vm->mem, 0x0463, 0x03D4);
+                gpa_write8(&vm->mem, 0x0484, 24);
+                gpa_write16(&vm->mem, 0x0485, 16);
+            }
+        }
+
+        c::dbg_log("DOS:VGA:MODE\r\n");
+    }
+
+    dos_vga_t *vga_create(dos_vm_t *vm)
+    {
+        dos_vga_t *v = (dos_vga_t *)c::malloc(sizeof(dos_vga_t));
+        if (v == nullptr)
+        {
+            return nullptr;
+        }
+        c::memset((u8 *)v, 0, sizeof(dos_vga_t));
+
+        v->planes = c::pmm_alloc_pages(DOS_VGA_PLANES_PAGES);
+        if (v->planes == nullptr)
+        {
+            vga_destroy(v);
+            return nullptr;
+        }
+        c::memset(v->planes, 0, DOS_VGA_PLANES_SIZE);
+        if (vm != nullptr)
+        {
+            guest_mem_init_vga_planes(&vm->mem, v->planes);
+        }
+
+        v->fb_tmp = (u32 *)c::pmm_alloc_pages(DOS_VGA_FB_TMP_PAGES);
+        if (v->fb_tmp == nullptr)
+        {
+            vga_destroy(v);
+            return nullptr;
+        }
+        c::memset((u8 *)v->fb_tmp, 0, DOS_VGA_FB_TMP_PAGES * DOS_PAGE_SIZE);
+
+        v->misc_out = 0x67;
+        v->pel_mask = 0xFF;
+        v->retrace_phase = 0;
+
+        // Populate VBIOS ROM signature and 8x16 CP437 font table in guest RAM
+        if (vm != nullptr && vm->mem.ram_base != nullptr)
+        {
+            gpa_write8(&vm->mem, DOS_VBIOS_BASE + 0, 0x55);
+            gpa_write8(&vm->mem, DOS_VBIOS_BASE + 1, 0xAA);
+            gpa_write8(&vm->mem, DOS_VBIOS_BASE + 2, 0x40);
+            gpa_copy_in(&vm->mem, DOS_VGA_VBIOS_FONT_GPA, cp437_font_ptr(), 4096);
+        }
+
+        vga_set_mode(vm, v, 0x03);
+        return v;
+    }
+
+    // ---- VGA Register Port I/O (0x3C0-0x3DF, 0x3B4/0x3B5/0x3BA) ----
+
+    void _vga_copy_linear_to_planes(dos_vm_t *vm, dos_vga_t *v)
+    {
+        if (vm == nullptr || v == nullptr || v->planes == nullptr)
+        {
+            return;
+        }
+        for (u32 i = 0; i < 65536; i++)
+        {
+            u32 plane = i & 3;
+            u32 off = i >> 2;
+            v->planes[(plane << 16) + off] = gpa_read8(&vm->mem, DOS_VGA_MEM_BASE + (u64)i);
+        }
+    }
+
+    void _vga_copy_planes_to_linear(dos_vm_t *vm, dos_vga_t *v)
+    {
+        if (vm == nullptr || v == nullptr || v->planes == nullptr)
+        {
+            return;
+        }
+        for (u32 i = 0; i < 65536; i++)
+        {
+            u32 plane = i & 3;
+            u32 off = i >> 2;
+            gpa_write8(&vm->mem, DOS_VGA_MEM_BASE + (u64)i, v->planes[(plane << 16) + off]);
+        }
+    }
+
+    u8 vga_port_in(dos_vm_t *vm, dos_vga_t *v, u16 port)
+    {
+        if (v == nullptr)
+        {
+            return 0xFF;
+        }
+
+        // Hot paths first: GC Data (0x3CF), Input Status 1 (0x3DA), GC Index (0x3CE)
+        if (port == 0x3CF)
+        {
+            return v->gc[v->gc_idx & 0x0F];
+        }
+        if (port == 0x3DA || port == 0x3BA)
+        {
+            // Reading Input Status 1 resets the Attribute Controller flip-flop
+            v->attr_flipflop = 0;
+
+            // Free-running 70 Hz VGA vertical retrace (period 14286 us, VBlank 12500..14285 us)
+            u64 now = c::pit_timestamp_us();
+            u64 ph  = now % 14286;
+            if (ph >= 12500)
+            {
+                v->retrace_polls = 0;
+                if (v->retrace_hi_polls < 255) { v->retrace_hi_polls++; }
+                if (vm != nullptr && vm->headless == 0 && v->retrace_hi_polls >= 4)
+                {
+                    u64 rem_hi = 14286 - ph;
+                    if (rem_hi >= 400)
+                    {
+                        vm->want_idle_sleep_us = rem_hi;
+                    }
+                }
+                // Vertical retrace (bit 3) + display disabled (bit 0)
+                return 0x09;
+            }
+            // Sleep cooperatively via dos_idle_sleep when guest busy-spins on vsync
+            v->retrace_hi_polls = 0;
+            v->retrace_polls++;
+            if (vm != nullptr && vm->headless == 0 && v->retrace_polls >= 4)
+            {
+                u64 rem_us = 12500 - ph;
+                if (rem_us > 6800) { rem_us = 6800; }
+                vm->want_idle_sleep_us = rem_us;
+            }
+            // Active display with horizontal retrace bit 0 alternating
+            return (u8)((now >> 5) & 1);
+        }
+        if (port == 0x3CE)
+        {
+            return v->gc_idx;
+        }
+        if (port == 0x3C0)
+        {
+            return v->attr_idx;
+        }
+        if (port == 0x3C1)
+        {
+            return v->attr[v->attr_idx & 0x1F];
+        }
+        if (port == 0x3C2)
+        {
+            return 0x10;
+        }
+        if (port == 0x3C4)
+        {
+            return v->seq_idx;
+        }
+        if (port == 0x3C5)
+        {
+            return v->seq[v->seq_idx & 0x07];
+        }
+        if (port == 0x3C6)
+        {
+            return v->pel_mask;
+        }
+        if (port == 0x3C7)
+        {
+            return v->dac_state;
+        }
+        if (port == 0x3C8)
+        {
+            return v->dac_write_idx;
+        }
+        if (port == 0x3C9)
+        {
+            u32 off = (u32)v->dac_read_idx * 3 + (u32)v->dac_read_comp;
+            u8 out = v->dac[off] & 0x3F;
+            v->dac_read_comp++;
+            if (v->dac_read_comp >= 3)
+            {
+                v->dac_read_comp = 0;
+                v->dac_read_idx = (u8)((v->dac_read_idx + 1) & 0xFF);
+            }
+            return out;
+        }
+        if (port == 0x3CC)
+        {
+            return v->misc_out;
+        }
+        if (port == 0x3D4 || port == 0x3B4)
+        {
+            return v->crtc_idx;
+        }
+        if (port == 0x3D5 || port == 0x3B5)
+        {
+            return v->crtc[v->crtc_idx & 0x1F];
+        }
+
+        return 0xFF;
+    }
+
+    void vga_port_out(dos_vm_t *vm, dos_vga_t *v, u16 port, u8 val)
+    {
+        if (v == nullptr)
+        {
+            return;
+        }
+
+        // Hot path first: Sequencer Data (0x3C5 Map Mask plane switches in Mode X/Y)
+        if (port == 0x3C5)
+        {
+            u8 idx = v->seq_idx & 0x07;
+            v->seq[idx] = val;
+
+            // Sequencer Reg 2 (Map Mask): switch SLAT directly to active plane when single-plane
+            if (idx == 2 && v->planar_mode != 0)
+            {
+                v->read_map_active = 0;
+                vga_sync_slat(vm, v);
+                return;
+            }
+
+            // Sequencer Reg 4 bit 3 (Chain-4): clearing in graphics mode enters
+            // unchained planar Mode X / Mode Y (used by Doom!)
+            if (idx == 4)
+            {
+                u32 is_gfx = (v->video_mode == 0x13 || v->video_mode == 0x12 ||
+                              (v->gc[6] & 0x01) != 0) ? 1 : 0;
+                if (is_gfx != 0)
+                {
+                    u32 want_planar = ((val & 0x08) == 0) ? 1 : 0;
+                    if (want_planar != 0 && v->planar_mode == 0)
+                    {
+                        _vga_copy_linear_to_planes(vm, v);
+                        v->planar_mode = 1;
+                        v->read_map_active = 0;
+                        v->slat_mode = 0;
+                        vga_sync_slat(vm, v);
+                        c::dbg_log("DOS:VGA:PLANAR ON\r\n");
+                    }
+                    else if (want_planar == 0 && v->planar_mode != 0)
+                    {
+                        _vga_copy_planes_to_linear(vm, v);
+                        v->planar_mode = 0;
+                        v->read_map_active = 0;
+                        if (vm != nullptr)
+                        {
+                            hv_set_vga_planar_trap(&vm->hv, &vm->mem, 0);
+                        }
+                        v->slat_mode = 0;
+                        c::dbg_log("DOS:VGA:PLANAR OFF\r\n");
+                    }
+                }
+            }
+            return;
+        }
+
+        if (port == 0x3C4)
+        {
+            v->seq_idx = val & 0x07;
+            return;
+        }
+        if (port == 0x3CF)
+        {
+            u8 gidx = v->gc_idx & 0x0F;
+            v->gc[gidx] = val;
+            if (v->planar_mode != 0)
+            {
+                if (gidx == 4)
+                {
+                    v->read_map_active = 1;
+                    vga_sync_slat(vm, v);
+                }
+                else if (gidx == 0 || gidx == 1 || gidx == 3 || gidx == 5 || gidx == 8)
+                {
+                    vga_sync_slat(vm, v);
+                }
+            }
+            return;
+        }
+        if (port == 0x3CE)
+        {
+            v->gc_idx = val & 0x0F;
+            return;
+        }
+        if (port == 0x3C0)
+        {
+            if (v->attr_flipflop == 0)
+            {
+                v->attr_idx = val & 0x3F;
+                v->attr_flipflop = 1;
+            }
+            else
+            {
+                v->attr[v->attr_idx & 0x1F] = val;
+                v->attr_flipflop = 0;
+            }
+            return;
+        }
+        if (port == 0x3C2)
+        {
+            v->misc_out = val;
+            return;
+        }
+        if (port == 0x3C6)
+        {
+            v->pel_mask = val;
+            return;
+        }
+        if (port == 0x3C7)
+        {
+            v->dac_read_idx = val;
+            v->dac_read_comp = 0;
+            v->dac_state = 3;
+            return;
+        }
+        if (port == 0x3C8)
+        {
+            v->dac_write_idx = val;
+            v->dac_write_comp = 0;
+            v->dac_state = 0;
+            return;
+        }
+        if (port == 0x3C9)
+        {
+            u32 color_idx = (u32)v->dac_write_idx;
+            u32 off = color_idx * 3 + (u32)v->dac_write_comp;
+            v->dac[off] = val & 0x3F;
+            v->dac_write_comp++;
+            if (v->dac_write_comp >= 3)
+            {
+                u32 c32 = vga_dac_color_argb(v, (u8)color_idx);
+                v->pal_argb[color_idx] = c32;
+                v->pal_pair[color_idx] = (u64)c32 | (((u64)c32) << 32);
+                v->dac_write_comp = 0;
+                v->dac_write_idx = (u8)((v->dac_write_idx + 1) & 0xFF);
+                // Only mark dirty on end of 256-color palette upload or non-page-flipped modes
+                // (prevents 256 consecutive svc/render interruptions during DOOM palette flashes!)
+                if (color_idx == 255 || v->page_flips <= 2)
+                {
+                    if (v->page_dirty == 0) { v->page_dirty = 1; }
+                }
+            }
+            return;
+        }
+        if (port == 0x3D4 || port == 0x3B4)
+        {
+            v->crtc_idx = val & 0x1F;
+            return;
+        }
+        if (port == 0x3D5 || port == 0x3B5)
+        {
+            u8 cidx = v->crtc_idx & 0x1F;
+            if (cidx == 0x0C && v->crtc[0x0C] != val)
+            {
+                // Hard CRTC page flip (level 2): render immediately without palette throttle lockout
+                v->page_dirty = 2;
+                v->page_flips++;
+            }
+            else if (cidx == 0x0D && v->crtc[0x0D] != val)
+            {
+                if (v->page_dirty == 0) { v->page_dirty = 1; }
+            }
+            v->crtc[cidx] = val;
+            return;
+        }
+    }
+
+    // ---- Planar VGA 4-Plane Read/Write Engine (Write Modes 0-3, Read Modes 0-1) ----
+
+    u8 _vga_alu_op(u8 data, u8 latch, u8 alu)
+    {
+        if (alu == 1)
+        {
+            return data & latch;
+        }
+        if (alu == 2)
+        {
+            return data | latch;
+        }
+        if (alu == 3)
+        {
+            return data ^ latch;
+        }
+        return data;
+    }
+
+    void vga_planar_write(dos_vga_t *v, u32 off16, u8 val)
+    {
+        if (v == nullptr || v->planes == nullptr)
+        {
+            return;
+        }
+
+        u32 off = off16 & 0xFFFF;
+        u8 map_mask = v->seq[2] & 0x0F;
+        u8 wmode = v->gc[5] & 0x03;
+        u8 alu_rot = v->gc[3] & 0x1F;
+        u8 en_sr = v->gc[1] & 0x0F;
+        u8 bmask = v->gc[8];
+
+        // Fast path: straight Write Mode 0 copy (no ALU, rotate, set/reset, or bitmask)
+        if (wmode == 0 && alu_rot == 0 && en_sr == 0 && bmask == 0xFF)
+        {
+            u8 *pl = v->planes;
+            if ((map_mask & 0x01) != 0) { pl[0x00000 + off] = val; }
+            if ((map_mask & 0x02) != 0) { pl[0x10000 + off] = val; }
+            if ((map_mask & 0x04) != 0) { pl[0x20000 + off] = val; }
+            if ((map_mask & 0x08) != 0) { pl[0x30000 + off] = val; }
+            return;
+        }
+
+        u8 set_reset = v->gc[0] & 0x0F;
+        u8 rot = alu_rot & 0x07;
+        u8 alu = (alu_rot >> 3) & 0x03;
+        u8 inv_bmask = bmask ^ 0xFF;
+
+        u8 rot_val = val;
+        if (rot != 0)
+        {
+            rot_val = (u8)(((val >> rot) | (val << (8 - rot))) & 0xFF);
+        }
+
+        for (u32 p = 0; p < 4; p++)
+        {
+            if ((map_mask & (1 << p)) == 0)
+            {
+                continue;
+            }
+
+            u8 latch = v->latches[p];
+            u8 out = latch;
+
+            if (wmode == 0)
+            {
+                u8 src = rot_val;
+                if (((en_sr >> p) & 1) != 0)
+                {
+                    src = (((set_reset >> p) & 1) != 0) ? 0xFF : 0x00;
+                }
+                src = _vga_alu_op(src, latch, alu);
+                out = (u8)((src & bmask) | (latch & inv_bmask));
+            }
+            else if (wmode == 1)
+            {
+                out = latch;
+            }
+            else if (wmode == 2)
+            {
+                u8 src = (((val >> p) & 1) != 0) ? 0xFF : 0x00;
+                src = _vga_alu_op(src, latch, alu);
+                out = (u8)((src & bmask) | (latch & inv_bmask));
+            }
+            else
+            {
+                u8 eff_mask = rot_val & bmask;
+                u8 inv_eff = eff_mask ^ 0xFF;
+                u8 src = (((set_reset >> p) & 1) != 0) ? 0xFF : 0x00;
+                src = _vga_alu_op(src, latch, alu);
+                out = (u8)((src & eff_mask) | (latch & inv_eff));
+            }
+
+            v->planes[(p << 16) + off] = out;
+        }
+    }
+
+    u8 vga_planar_read(dos_vga_t *v, u32 off16)
+    {
+        if (v == nullptr || v->planes == nullptr)
+        {
+            return 0;
+        }
+
+        u32 off = off16 & 0xFFFF;
+        v->latches[0] = v->planes[0x00000 + off];
+        v->latches[1] = v->planes[0x10000 + off];
+        v->latches[2] = v->planes[0x20000 + off];
+        v->latches[3] = v->planes[0x30000 + off];
+
+        u8 rmode = (v->gc[5] >> 3) & 1;
+        if (rmode == 0)
+        {
+            return v->latches[v->gc[4] & 3];
+        }
+
+        // Read Mode 1: Color Compare
+        u8 cmp = v->gc[2] & 0x0F;
+        u8 cdc = v->gc[7] & 0x0F;
+        u8 res = 0xFF;
+        for (u32 p = 0; p < 4; p++)
+        {
+            if (((cdc >> p) & 1) != 0)
+            {
+                u8 exp_bits = (((cmp >> p) & 1) != 0) ? 0xFF : 0x00;
+                u8 match = (v->latches[p] ^ exp_bits) ^ 0xFF;
+                res = res & match;
+            }
+        }
+        return res;
+    }
+
+    void _vga_planar_write_n(dos_vga_t *v, u32 off16, u32 val, u32 sz)
+    {
+        for (u32 i = 0; i < sz; i++)
+        {
+            vga_planar_write(v, (off16 + i) & 0xFFFF, (u8)((val >> (i * 8)) & 0xFF));
+        }
+    }
+
+    u32 _vga_planar_read_n(dos_vga_t *v, u32 off16, u32 sz)
+    {
+        u32 res = 0;
+        for (u32 i = 0; i < sz; i++)
+        {
+            u32 b = (u32)vga_planar_read(v, (off16 + i) & 0xFFFF);
+            res = res | (b << (i * 8));
+        }
+        return res;
+    }
+
+    // ---- Planar MMIO Fault x86 Instruction Decoder ----
+
+    u64 *_vga_gpr_ptr(dos_regs_t *r, u8 idx)
+    {
+        u8 reg = idx & 7;
+        if (reg == 0)
+        {
+            return &r->rax;
+        }
+        if (reg == 1)
+        {
+            return &r->rcx;
+        }
+        if (reg == 2)
+        {
+            return &r->rdx;
+        }
+        if (reg == 3)
+        {
+            return &r->rbx;
+        }
+        if (reg == 4)
+        {
+            return &r->rsp;
+        }
+        if (reg == 5)
+        {
+            return &r->rbp;
+        }
+        if (reg == 6)
+        {
+            return &r->rsi;
+        }
+        return &r->rdi;
+    }
+
+    u8 _vga_get_r8(dos_regs_t *r, u8 idx)
+    {
+        u8 reg = idx & 7;
+        if (reg < 4)
+        {
+            u64 *p = _vga_gpr_ptr(r, reg);
+            return (u8)(*p & 0xFF);
+        }
+        u64 *p = _vga_gpr_ptr(r, reg - 4);
+        return (u8)((*p >> 8) & 0xFF);
+    }
+
+    void _vga_set_r8(dos_regs_t *r, u8 idx, u8 val)
+    {
+        u8 reg = idx & 7;
+        if (reg < 4)
+        {
+            u64 *p = _vga_gpr_ptr(r, reg);
+            *p = (*p & 0xFFFFFFFFFFFFFF00) | (u64)val;
+        }
+        else
+        {
+            u64 *p = _vga_gpr_ptr(r, reg - 4);
+            *p = (*p & 0xFFFFFFFFFFFF00FF) | (((u64)val) << 8);
+        }
+    }
+
+    u32 _vga_get_r16_32(dos_regs_t *r, u8 idx, u32 op32)
+    {
+        u64 *p = _vga_gpr_ptr(r, idx);
+        if (op32 != 0)
+        {
+            return (u32)(*p & 0xFFFFFFFF);
+        }
+        return (u32)(*p & 0xFFFF);
+    }
+
+    void _vga_set_r16_32(dos_regs_t *r, u8 idx, u32 val, u32 op32)
+    {
+        u64 *p = _vga_gpr_ptr(r, idx);
+        if (op32 != 0)
+        {
+            *p = (u64)val;
+        }
+        else
+        {
+            *p = (*p & 0xFFFFFFFFFFFF0000) | (u64)(val & 0xFFFF);
+        }
+    }
+
+    void _vga_update_logic_flags8(dos_regs_t *r, u8 res)
+    {
+        // Clear CF(0), PF(2), ZF(6), SF(7), OF(11)
+        u64 fl = r->rflags & (~((u64)0x08C5));
+        if (res == 0)
+        {
+            fl = fl | 0x0040;
+        }
+        if ((res & 0x80) != 0)
+        {
+            fl = fl | 0x0080;
+        }
+        u32 bits = 0;
+        for (u32 b = 0; b < 8; b++)
+        {
+            if (((res >> b) & 1) != 0)
+            {
+                bits++;
+            }
+        }
+        if ((bits & 1) == 0)
+        {
+            fl = fl | 0x0004;
+        }
+        r->rflags = fl;
+    }
+
+    void _vga_update_sub_flags(dos_regs_t *r, u32 lhs, u32 rhs, u32 bits)
+    {
+        u64 mask = (bits == 8) ? 0xFF : ((bits == 16) ? 0xFFFF : 0xFFFFFFFF);
+        u64 sign = (u64)1 << (bits - 1);
+        u64 a = ((u64)lhs) & mask;
+        u64 b = ((u64)rhs) & mask;
+        u64 res = (a - b) & mask;
+
+        u64 fl = r->rflags & (~((u64)0x08D5));
+        if (a < b)
+        {
+            fl = fl | 0x0001; // CF
+        }
+        if (res == 0)
+        {
+            fl = fl | 0x0040; // ZF
+        }
+        if ((res & sign) != 0)
+        {
+            fl = fl | 0x0080; // SF
+        }
+        if ((((a ^ b) & (a ^ res)) & sign) != 0)
+        {
+            fl = fl | 0x0800; // OF
+        }
+        if (((a ^ b ^ res) & 0x10) != 0)
+        {
+            fl = fl | 0x0010; // AF
+        }
+        u32 pbits = 0;
+        for (u32 i = 0; i < 8; i++)
+        {
+            if (((res >> i) & 1) != 0)
+            {
+                pbits++;
+            }
+        }
+        if ((pbits & 1) == 0)
+        {
+            fl = fl | 0x0004; // PF
+        }
+        r->rflags = fl;
+    }
+
+    void _vga_decode_modrm(dos_mem_t *m, u64 pc, u64 *pos_ptr, u32 addr32, u8 *out_reg)
+    {
+        u64 pos = *pos_ptr;
+        u8 modrm = gpa_read8(m, pc + pos);
+        pos++;
+        u8 mod = (modrm >> 6) & 3;
+        u8 reg = (modrm >> 3) & 7;
+        u8 rm = modrm & 7;
+
+        if (out_reg != nullptr)
+        {
+            *out_reg = reg;
+        }
+
+        if (addr32 == 0)
+        {
+            if (mod == 0 && rm == 6)
+            {
+                pos = pos + 2;
+            }
+            else if (mod == 1)
+            {
+                pos = pos + 1;
+            }
+            else if (mod == 2)
+            {
+                pos = pos + 2;
+            }
+        }
+        else
+        {
+            if (mod != 3 && rm == 4)
+            {
+                u8 sib = gpa_read8(m, pc + pos);
+                pos++;
+                if (mod == 0 && (sib & 7) == 5)
+                {
+                    pos = pos + 4;
+                }
+            }
+            if (mod == 0 && rm == 5)
+            {
+                pos = pos + 4;
+            }
+            else if (mod == 1)
+            {
+                pos = pos + 1;
+            }
+            else if (mod == 2)
+            {
+                pos = pos + 4;
+            }
+        }
+
+        *pos_ptr = pos;
+    }
+
+    u64 _vga_src_seg_base(dos_regs_t *r, u8 seg_ovr)
+    {
+        if (seg_ovr == 1)
+        {
+            return dos_seg_base(r, &r->es);
+        }
+        if (seg_ovr == 2)
+        {
+            return dos_seg_base(r, &r->cs);
+        }
+        if (seg_ovr == 3)
+        {
+            return dos_seg_base(r, &r->ss);
+        }
+        if (seg_ovr == 5)
+        {
+            return dos_seg_base(r, &r->fs);
+        }
+        if (seg_ovr == 6)
+        {
+            return dos_seg_base(r, &r->gs);
+        }
+        return dos_seg_base(r, &r->ds);
+    }
+
+    void vga_handle_planar_fault(dos_vm_t *vm, dos_vga_t *v, dos_exit_info_t *ex)
+    {
+        if (vm == nullptr || v == nullptr || ex == nullptr)
+        {
+            return;
+        }
+
+        dos_regs_t *r = &vm->regs;
+        dos_mem_t *m = &vm->mem;
+        u64 pc = dos_seg_base(r, &r->cs) + r->rip;
+
+        u32 def32 = ((r->cs.access & 0x4000) != 0) ? 1 : 0;
+        u32 op32 = def32;
+        u32 addr32 = def32;
+        u8 rep = 0;
+        u8 seg_ovr = 0;
+        u64 pos = 0;
+
+        // Decode legacy prefixes
+        for (u32 p = 0; p < 8; p++)
+        {
+            u8 b = gpa_read8(m, pc + pos);
+            if (b == 0x66)
+            {
+                op32 = op32 ^ 1;
+                pos++;
+            }
+            else if (b == 0x67)
+            {
+                addr32 = addr32 ^ 1;
+                pos++;
+            }
+            else if (b == 0xF3)
+            {
+                rep = 1;
+                pos++;
+            }
+            else if (b == 0xF2)
+            {
+                rep = 2;
+                pos++;
+            }
+            else if (b == 0x26)
+            {
+                seg_ovr = 1;
+                pos++;
+            }
+            else if (b == 0x2E)
+            {
+                seg_ovr = 2;
+                pos++;
+            }
+            else if (b == 0x36)
+            {
+                seg_ovr = 3;
+                pos++;
+            }
+            else if (b == 0x3E)
+            {
+                seg_ovr = 4;
+                pos++;
+            }
+            else if (b == 0x64)
+            {
+                seg_ovr = 5;
+                pos++;
+            }
+            else if (b == 0x65)
+            {
+                seg_ovr = 6;
+                pos++;
+            }
+            else if (b == 0xF0)
+            {
+                pos++;
+            }
+            else
+            {
+                break;
+            }
+        }
+
+        u8 op = gpa_read8(m, pc + pos);
+        pos++;
+
+        u32 vga_off = (u32)((ex->fault_gpa - DOS_VGA_MEM_BASE) & 0xFFFF);
+        u32 sz = (op32 != 0) ? 4 : 2;
+        u8 reg = 0;
+
+        if (op == 0x88)
+        {
+            // MOV r/m8, r8
+            _vga_decode_modrm(m, pc, &pos, addr32, &reg);
+            vga_planar_write(v, vga_off, _vga_get_r8(r, reg));
+            r->rip = r->rip + pos;
+            return;
+        }
+        if (op == 0x89)
+        {
+            // Fast-path: Watcom 32-bit unrolled memset loop into 0xA0000..0xAFFFF
+            // (collapses 18,432 EPT faults during 64KB VGA clear to a single bulk memset)
+            if (pos == 1 && addr32 != 0 && op32 != 0 && v->planes != nullptr && m->ram_base != nullptr &&
+                (v->gc[5] & 0x03) == 0 && (v->gc[3] & 0x1F) == 0 &&
+                (v->gc[1] & 0x0F) == 0 && v->gc[8] == 0xFF &&
+                pc + 35 < m->ram_size)
+            {
+                u8 *ram = m->ram_base;
+                if (ram[pc + 0] == 0x89 && ram[pc + 1] == 0x10 &&
+                    ram[pc + 2] == 0x89 && ram[pc + 3] == 0x50 && ram[pc + 4] == 0x04 &&
+                    ram[pc + 5] == 0x49 && ram[pc + 12] == 0x74 && ram[pc + 13] == 0x18 &&
+                    ram[pc + 14] == 0x38 && ram[pc + 15] == 0x50 && ram[pc + 16] == 0x20 &&
+                    ram[pc + 30] == 0x8D && ram[pc + 31] == 0x40 && ram[pc + 32] == 0x20 &&
+                    ram[pc + 33] == 0x75 && ram[pc + 34] == 0xDD)
+                {
+                    u32 ecx_v = (u32)(r->rcx & 0xFFFFFFFF);
+                    u32 edx_v = (u32)(r->rdx & 0xFFFFFFFF);
+                    u8  bval  = (u8)(edx_v & 0xFF);
+                    if (ecx_v >= 4 && edx_v == ((u32)bval * 0x01010101))
+                    {
+                        u64 chunks  = (u64)((ecx_v - 2) >> 1);
+                        u64 total_b = chunks * 32;
+                        u64 ds_base = dos_seg_base(r, &r->ds);
+                        u64 dst_gpa = ds_base + (r->rax & 0xFFFFFFFF);
+                        if (dst_gpa >= DOS_VGA_MEM_BASE && dst_gpa + total_b <= DOS_VGA_MEM_BASE + 65536)
+                        {
+                            u32 off0 = (u32)(dst_gpa - DOS_VGA_MEM_BASE);
+                            u8  mm   = v->seq[2] & 0x0F;
+                            if ((mm & 0x01) != 0) { c::memset(v->planes + 0x00000 + off0, bval, total_b); }
+                            if ((mm & 0x02) != 0) { c::memset(v->planes + 0x10000 + off0, bval, total_b); }
+                            if ((mm & 0x04) != 0) { c::memset(v->planes + 0x20000 + off0, bval, total_b); }
+                            if ((mm & 0x08) != 0) { c::memset(v->planes + 0x30000 + off0, bval, total_b); }
+                            r->rax  = (r->rax + total_b) & 0xFFFFFFFF;
+                            r->rcx  = (u64)(ecx_v - (u32)(chunks * 2));
+                            vga_off = (off0 + (u32)total_b) & 0xFFFF;
+                        }
+                    }
+                }
+            }
+            // MOV r/m16/32, r16/32
+            _vga_decode_modrm(m, pc, &pos, addr32, &reg);
+            _vga_planar_write_n(v, vga_off, _vga_get_r16_32(r, reg, op32), sz);
+            r->rip = r->rip + pos;
+            return;
+        }
+        if (op == 0x8A)
+        {
+            // Fast-path 1: DOOM Write Mode 1 backwards 4-plane VGA latch copy loop (R_VideoErase)
+            //   dec edx; mov cl, [ebx]; dec ebx; dec eax; mov [edx+1], cl; test eax, eax; jge -12
+            // Completes ALL (EAX + 1) iterations in a single EPT fault (halving EPT faults on shrunk viewports!)
+            if (pos == 1 && addr32 != 0 && (v->gc[5] & 0x0B) == 1 && (v->seq[2] & 0x0F) == 0x0F &&
+                v->planes != nullptr && m->ram_base != nullptr && pc >= 1 && pc + 11 < m->ram_size)
+            {
+                u8 *ram = m->ram_base;
+                if (ram[pc - 1] == 0x4A && ram[pc + 0] == 0x8A && ram[pc + 1] == 0x0B &&
+                    ram[pc + 2] == 0x4B && ram[pc + 3] == 0x48 &&
+                    ram[pc + 4] == 0x88 && ram[pc + 5] == 0x4A && ram[pc + 6] == 0x01 &&
+                    ram[pc + 7] == 0x85 && ram[pc + 8] == 0xC0 &&
+                    ram[pc + 9] == 0x7D && ram[pc + 10] == 0xF4)
+                {
+                    u32 cnt = (u32)(r->rax & 0xFFFFFFFF);
+                    if (cnt <= 16384)
+                    {
+                        u64 ds_base = dos_seg_base(r, &r->ds);
+                        u64 src_gpa = ds_base + (r->rbx & 0xFFFFFFFF);
+                        u64 dst_gpa = ds_base + ((r->rdx + 1) & 0xFFFFFFFF);
+                        if (src_gpa >= DOS_VGA_MEM_BASE + (u64)cnt && src_gpa < DOS_VGA_MEM_BASE + 65536 &&
+                            dst_gpa >= DOS_VGA_MEM_BASE + (u64)cnt && dst_gpa < DOS_VGA_MEM_BASE + 65536)
+                        {
+                            u32 s_off = (u32)(src_gpa - DOS_VGA_MEM_BASE);
+                            u32 d_off = (u32)(dst_gpa - DOS_VGA_MEM_BASE);
+                            u32 total = cnt + 1;
+                            u32 s_lo  = s_off - cnt;
+                            u32 d_lo  = d_off - cnt;
+                            u8 *p0 = v->planes;
+                            u8 *p1 = v->planes + 0x10000;
+                            u8 *p2 = v->planes + 0x20000;
+                            u8 *p3 = v->planes + 0x30000;
+                            if (d_lo + total <= s_lo || s_lo + total <= d_lo)
+                            {
+                                c::memcpy(p0 + d_lo, p0 + s_lo, (u64)total);
+                                c::memcpy(p1 + d_lo, p1 + s_lo, (u64)total);
+                                c::memcpy(p2 + d_lo, p2 + s_lo, (u64)total);
+                                c::memcpy(p3 + d_lo, p3 + s_lo, (u64)total);
+                            }
+                            else
+                            {
+                                for (u32 k = 0; k <= cnt; k++)
+                                {
+                                    u32 so = s_off - k;
+                                    u32 doff = d_off - k;
+                                    p0[doff] = p0[so];
+                                    p1[doff] = p1[so];
+                                    p2[doff] = p2[so];
+                                    p3[doff] = p3[so];
+                                }
+                            }
+                            v->latches[0] = p0[s_lo];
+                            v->latches[1] = p1[s_lo];
+                            v->latches[2] = p2[s_lo];
+                            v->latches[3] = p3[s_lo];
+                            r->rcx = (r->rcx & 0xFFFFFFFFFFFFFF00) | (u64)v->latches[v->gc[4] & 3];
+                            r->rax = 0xFFFFFFFF;
+                            r->rbx = (r->rbx - (u64)total) & 0xFFFFFFFF;
+                            r->rdx = (r->rdx - (u64)cnt) & 0xFFFFFFFF;
+                            // Exact EFLAGS after test eax, eax on 0xFFFFFFFF: CF=0, PF=1, AF=0, ZF=0, SF=1, OF=0
+                            r->rflags = (r->rflags & (~((u64)0x08D5))) | 0x0084;
+                            r->rip = r->rip + 11;
+                            return;
+                        }
+                    }
+                }
+                // Fast-path 2: DOOM I_BeginRead / I_EndRead 16x4 Write Mode 1 4-plane latch blit
+                // (collapses 128 EPT faults per 16x4 icon blit to 16 faults -- 8x faster WAD loads!)
+                else if (pc + 66 < m->ram_size && (r->rbx & 0xFFFFFFFF) == 0 &&
+                         ram[pc + 61] == 0x83 && ram[pc + 62] == 0xFB &&
+                         ram[pc + 63] == 0x10 && ram[pc + 64] == 0x7C && ram[pc + 65] == 0xBE)
+                {
+                    bool pat_a = (ram[pc + 0] == 0x8A && ram[pc + 1] == 0x08 &&
+                                  ram[pc + 2] == 0x88 && ram[pc + 3] == 0x0A &&
+                                  ram[pc + 22] == 0x8A && ram[pc + 23] == 0x48 && ram[pc + 24] == 0x50);
+                    bool pat_b = (ram[pc + 0] == 0x8A && ram[pc + 1] == 0x0A &&
+                                  ram[pc + 2] == 0x88 && ram[pc + 3] == 0x08 &&
+                                  ram[pc + 22] == 0x8A && ram[pc + 23] == 0x4A && ram[pc + 24] == 0x50);
+                    if (pat_a || pat_b)
+                    {
+                        u64 ds_base = dos_seg_base(r, &r->ds);
+                        u64 s_gpa = ds_base + ((pat_a ? r->rax : r->rdx) & 0xFFFFFFFF);
+                        u64 d_gpa = ds_base + ((pat_a ? r->rdx : r->rax) & 0xFFFFFFFF);
+                        if (s_gpa >= DOS_VGA_MEM_BASE && s_gpa + 1124 <= DOS_VGA_MEM_BASE + 65536 &&
+                            d_gpa >= DOS_VGA_MEM_BASE && d_gpa + 1124 <= DOS_VGA_MEM_BASE + 65536)
+                        {
+                            u32 s_off = (u32)(s_gpa - DOS_VGA_MEM_BASE);
+                            u32 d_off = (u32)(d_gpa - DOS_VGA_MEM_BASE);
+                            u8 *p0 = v->planes;
+                            u8 *p1 = v->planes + 0x10000;
+                            u8 *p2 = v->planes + 0x20000;
+                            u8 *p3 = v->planes + 0x30000;
+                            for (u32 row = 0; row < 14; row++)
+                            {
+                                u32 ro = row * 80;
+                                *(u32 *)(p0 + d_off + ro) = *(u32 *)(p0 + s_off + ro);
+                                *(u32 *)(p1 + d_off + ro) = *(u32 *)(p1 + s_off + ro);
+                                *(u32 *)(p2 + d_off + ro) = *(u32 *)(p2 + s_off + ro);
+                                *(u32 *)(p3 + d_off + ro) = *(u32 *)(p3 + s_off + ro);
+                            }
+                            r->rax = (r->rax + 1120) & 0xFFFFFFFF;
+                            r->rdx = (r->rdx + 1120) & 0xFFFFFFFF;
+                            r->rbx = 14;
+                            vga_off = (s_off + 1120) & 0xFFFF;
+                        }
+                    }
+                }
+            }
+            // MOV r8, r/m8
+            _vga_decode_modrm(m, pc, &pos, addr32, &reg);
+            _vga_set_r8(r, reg, vga_planar_read(v, vga_off));
+            r->rip = r->rip + pos;
+            return;
+        }
+        if (op == 0x8B)
+        {
+            // MOV r16/32, r/m16/32
+            _vga_decode_modrm(m, pc, &pos, addr32, &reg);
+            _vga_set_r16_32(r, reg, _vga_planar_read_n(v, vga_off, sz), op32);
+            r->rip = r->rip + pos;
+            return;
+        }
+        if (op == 0xA0)
+        {
+            // MOV AL, moffs8
+            pos = pos + ((addr32 != 0) ? 4 : 2);
+            _vga_set_r8(r, 0, vga_planar_read(v, vga_off));
+            r->rip = r->rip + pos;
+            return;
+        }
+        if (op == 0xA1)
+        {
+            // MOV AX/EAX, moffs16/32
+            pos = pos + ((addr32 != 0) ? 4 : 2);
+            _vga_set_r16_32(r, 0, _vga_planar_read_n(v, vga_off, sz), op32);
+            r->rip = r->rip + pos;
+            return;
+        }
+        if (op == 0xA2)
+        {
+            // MOV moffs8, AL
+            pos = pos + ((addr32 != 0) ? 4 : 2);
+            vga_planar_write(v, vga_off, _vga_get_r8(r, 0));
+            r->rip = r->rip + pos;
+            return;
+        }
+        if (op == 0xA3)
+        {
+            // MOV moffs16/32, AX/EAX
+            pos = pos + ((addr32 != 0) ? 4 : 2);
+            _vga_planar_write_n(v, vga_off, _vga_get_r16_32(r, 0, op32), sz);
+            r->rip = r->rip + pos;
+            return;
+        }
+        if (op == 0xC6)
+        {
+            // MOV r/m8, imm8
+            _vga_decode_modrm(m, pc, &pos, addr32, &reg);
+            u8 imm8 = gpa_read8(m, pc + pos);
+            pos++;
+            vga_planar_write(v, vga_off, imm8);
+            r->rip = r->rip + pos;
+            return;
+        }
+        if (op == 0xC7)
+        {
+            // MOV r/m16/32, imm16/32
+            _vga_decode_modrm(m, pc, &pos, addr32, &reg);
+            u32 imm = (op32 != 0) ? gpa_read32(m, pc + pos) : (u32)gpa_read16(m, pc + pos);
+            pos = pos + sz;
+            _vga_planar_write_n(v, vga_off, imm, sz);
+            r->rip = r->rip + pos;
+            return;
+        }
+        if (op == 0xAA || op == 0xAB)
+        {
+            // STOSB / STOSW / STOSD
+            u32 elem_sz = (op == 0xAA) ? 1 : sz;
+            u32 df = ((r->rflags & 0x0400) != 0) ? 1 : 0;
+            u64 cnt = 1;
+            if (rep != 0)
+            {
+                cnt = (addr32 != 0) ? (r->rcx & 0xFFFFFFFF) : (r->rcx & 0xFFFF);
+            }
+            u64 di = (addr32 != 0) ? (r->rdi & 0xFFFFFFFF) : (r->rdi & 0xFFFF);
+            u64 di_mask = (addr32 != 0) ? 0xFFFFFFFF : 0xFFFF;
+            u64 es_base = dos_seg_base(r, &r->es);
+            u32 val = (u32)(r->rax & 0xFFFFFFFF);
+
+            // Bulk fast-path for clean Write Mode 0 forward REP STOSB/W/D inside 0xA0000..0xAFFFF
+            if (df == 0 && cnt >= 4 && v->planes != nullptr &&
+                (v->gc[5] & 0x03) == 0 && (v->gc[3] & 0x1F) == 0 &&
+                (v->gc[1] & 0x0F) == 0 && v->gc[8] == 0xFF)
+            {
+                u64 total_b = cnt * (u64)elem_sz;
+                u64 dst_start = es_base + di;
+                if (dst_start >= DOS_VGA_MEM_BASE && dst_start + total_b <= DOS_VGA_MEM_BASE + 65536)
+                {
+                    u8 bval = (u8)(val & 0xFF);
+                    bool uniform = (elem_sz == 1) ||
+                                   (elem_sz == 2 && ((val >> 8) & 0xFF) == (u32)bval) ||
+                                   (elem_sz == 4 && val == (((u32)bval) * 0x01010101));
+                    if (uniform)
+                    {
+                        u32 off0 = (u32)(dst_start - DOS_VGA_MEM_BASE);
+                        u8 mm = v->seq[2] & 0x0F;
+                        if ((mm & 0x01) != 0) { c::memset(v->planes + 0x00000 + off0, bval, total_b); }
+                        if ((mm & 0x02) != 0) { c::memset(v->planes + 0x10000 + off0, bval, total_b); }
+                        if ((mm & 0x04) != 0) { c::memset(v->planes + 0x20000 + off0, bval, total_b); }
+                        if ((mm & 0x08) != 0) { c::memset(v->planes + 0x30000 + off0, bval, total_b); }
+                        di = (di + total_b) & di_mask;
+                        cnt = 0;
+                    }
+                }
+            }
+
+            while (cnt > 0)
+            {
+                u64 dst_gpa = es_base + di;
+                if (dst_gpa >= DOS_VGA_MEM_BASE && dst_gpa < DOS_VGA_MEM_BASE + 65536)
+                {
+                    _vga_planar_write_n(v, (u32)(dst_gpa - DOS_VGA_MEM_BASE), val, elem_sz);
+                }
+                else if (elem_sz == 1)
+                {
+                    gpa_write8(m, dst_gpa, (u8)(val & 0xFF));
+                }
+                else if (elem_sz == 2)
+                {
+                    gpa_write16(m, dst_gpa, (u16)(val & 0xFFFF));
+                }
+                else
+                {
+                    gpa_write32(m, dst_gpa, val);
+                }
+
+                if (df != 0)
+                {
+                    di = (di - (u64)elem_sz) & di_mask;
+                }
+                else
+                {
+                    di = (di + (u64)elem_sz) & di_mask;
+                }
+                cnt--;
+            }
+
+            if (addr32 != 0)
+            {
+                r->rdi = di;
+                if (rep != 0)
+                {
+                    r->rcx = 0;
+                }
+            }
+            else
+            {
+                r->rdi = (r->rdi & 0xFFFFFFFFFFFF0000) | (di & 0xFFFF);
+                if (rep != 0)
+                {
+                    r->rcx = r->rcx & 0xFFFFFFFFFFFF0000;
+                }
+            }
+            r->rip = r->rip + pos;
+            return;
+        }
+        if (op == 0xA4 || op == 0xA5)
+        {
+            // MOVSB / MOVSW / MOVSD
+            u32 elem_sz = (op == 0xA4) ? 1 : sz;
+            u32 df = ((r->rflags & 0x0400) != 0) ? 1 : 0;
+            u64 cnt = 1;
+            if (rep != 0)
+            {
+                cnt = (addr32 != 0) ? (r->rcx & 0xFFFFFFFF) : (r->rcx & 0xFFFF);
+            }
+            u64 si = (addr32 != 0) ? (r->rsi & 0xFFFFFFFF) : (r->rsi & 0xFFFF);
+            u64 di = (addr32 != 0) ? (r->rdi & 0xFFFFFFFF) : (r->rdi & 0xFFFF);
+            u64 idx_mask = (addr32 != 0) ? 0xFFFFFFFF : 0xFFFF;
+            u64 src_base = _vga_src_seg_base(r, seg_ovr);
+            u64 es_base = dos_seg_base(r, &r->es);
+
+            // Bulk fast-path for forward Write Mode 1 VGA->VGA 4-plane latch REP MOVSB/W/D
+            if (df == 0 && cnt >= 4 && v->planes != nullptr &&
+                (v->gc[5] & 0x03) == 1 && (v->seq[2] & 0x0F) == 0x0F)
+            {
+                u64 total_b = cnt * (u64)elem_sz;
+                u64 s0 = src_base + si;
+                u64 d0 = es_base + di;
+                if (s0 >= DOS_VGA_MEM_BASE && s0 + total_b <= DOS_VGA_MEM_BASE + 65536 &&
+                    d0 >= DOS_VGA_MEM_BASE && d0 + total_b <= DOS_VGA_MEM_BASE + 65536 &&
+                    (d0 <= s0 || d0 >= s0 + total_b))
+                {
+                    u32 soff = (u32)(s0 - DOS_VGA_MEM_BASE);
+                    u32 doff = (u32)(d0 - DOS_VGA_MEM_BASE);
+                    c::memcpy(v->planes + 0x00000 + doff, v->planes + 0x00000 + soff, total_b);
+                    c::memcpy(v->planes + 0x10000 + doff, v->planes + 0x10000 + soff, total_b);
+                    c::memcpy(v->planes + 0x20000 + doff, v->planes + 0x20000 + soff, total_b);
+                    c::memcpy(v->planes + 0x30000 + doff, v->planes + 0x30000 + soff, total_b);
+                    u32 last_s = soff + (u32)total_b - 1;
+                    v->latches[0] = v->planes[0x00000 + last_s];
+                    v->latches[1] = v->planes[0x10000 + last_s];
+                    v->latches[2] = v->planes[0x20000 + last_s];
+                    v->latches[3] = v->planes[0x30000 + last_s];
+                    si = (si + total_b) & idx_mask;
+                    di = (di + total_b) & idx_mask;
+                    cnt = 0;
+                }
+            }
+
+            while (cnt > 0)
+            {
+                u64 src_gpa = src_base + si;
+                u64 dst_gpa = es_base + di;
+                u32 val = 0;
+
+                if (src_gpa >= DOS_VGA_MEM_BASE && src_gpa < DOS_VGA_MEM_BASE + 65536)
+                {
+                    val = _vga_planar_read_n(v, (u32)(src_gpa - DOS_VGA_MEM_BASE), elem_sz);
+                }
+                else if (elem_sz == 1)
+                {
+                    val = (u32)gpa_read8(m, src_gpa);
+                }
+                else if (elem_sz == 2)
+                {
+                    val = (u32)gpa_read16(m, src_gpa);
+                }
+                else
+                {
+                    val = gpa_read32(m, src_gpa);
+                }
+
+                if (dst_gpa >= DOS_VGA_MEM_BASE && dst_gpa < DOS_VGA_MEM_BASE + 65536)
+                {
+                    _vga_planar_write_n(v, (u32)(dst_gpa - DOS_VGA_MEM_BASE), val, elem_sz);
+                }
+                else if (elem_sz == 1)
+                {
+                    gpa_write8(m, dst_gpa, (u8)(val & 0xFF));
+                }
+                else if (elem_sz == 2)
+                {
+                    gpa_write16(m, dst_gpa, (u16)(val & 0xFFFF));
+                }
+                else
+                {
+                    gpa_write32(m, dst_gpa, val);
+                }
+
+                if (df != 0)
+                {
+                    si = (si - (u64)elem_sz) & idx_mask;
+                    di = (di - (u64)elem_sz) & idx_mask;
+                }
+                else
+                {
+                    si = (si + (u64)elem_sz) & idx_mask;
+                    di = (di + (u64)elem_sz) & idx_mask;
+                }
+                cnt--;
+            }
+
+            if (addr32 != 0)
+            {
+                r->rsi = si;
+                r->rdi = di;
+                if (rep != 0)
+                {
+                    r->rcx = 0;
+                }
+            }
+            else
+            {
+                r->rsi = (r->rsi & 0xFFFFFFFFFFFF0000) | (si & 0xFFFF);
+                r->rdi = (r->rdi & 0xFFFFFFFFFFFF0000) | (di & 0xFFFF);
+                if (rep != 0)
+                {
+                    r->rcx = r->rcx & 0xFFFFFFFFFFFF0000;
+                }
+            }
+            r->rip = r->rip + pos;
+            return;
+        }
+        if (op == 0xAC || op == 0xAD)
+        {
+            // LODSB / LODSW / LODSD
+            u32 elem_sz = (op == 0xAC) ? 1 : sz;
+            u32 df = ((r->rflags & 0x0400) != 0) ? 1 : 0;
+            u64 si = (addr32 != 0) ? (r->rsi & 0xFFFFFFFF) : (r->rsi & 0xFFFF);
+            u64 idx_mask = (addr32 != 0) ? 0xFFFFFFFF : 0xFFFF;
+            u64 src_gpa = _vga_src_seg_base(r, seg_ovr) + si;
+            u32 val = _vga_planar_read_n(v, (u32)(src_gpa - DOS_VGA_MEM_BASE), elem_sz);
+
+            if (elem_sz == 1)
+            {
+                _vga_set_r8(r, 0, (u8)(val & 0xFF));
+            }
+            else
+            {
+                _vga_set_r16_32(r, 0, val, op32);
+            }
+
+            if (df != 0)
+            {
+                si = (si - (u64)elem_sz) & idx_mask;
+            }
+            else
+            {
+                si = (si + (u64)elem_sz) & idx_mask;
+            }
+            if (addr32 != 0)
+            {
+                r->rsi = si;
+            }
+            else
+            {
+                r->rsi = (r->rsi & 0xFFFFFFFFFFFF0000) | (si & 0xFFFF);
+            }
+            r->rip = r->rip + pos;
+            return;
+        }
+        if (op == 0x20 || op == 0x08 || op == 0x30)
+        {
+            // AND / OR / XOR r/m8, r8
+            _vga_decode_modrm(m, pc, &pos, addr32, &reg);
+            u8 cur = vga_planar_read(v, vga_off);
+            u8 rhs = _vga_get_r8(r, reg);
+            u8 res = cur;
+            if (op == 0x20)
+            {
+                res = cur & rhs;
+            }
+            else if (op == 0x08)
+            {
+                res = cur | rhs;
+            }
+            else
+            {
+                res = cur ^ rhs;
+            }
+            vga_planar_write(v, vga_off, res);
+            _vga_update_logic_flags8(r, res);
+            r->rip = r->rip + pos;
+            return;
+        }
+        if (op == 0x22 || op == 0x0A || op == 0x32)
+        {
+            // AND / OR / XOR r8, r/m8
+            _vga_decode_modrm(m, pc, &pos, addr32, &reg);
+            u8 cur = vga_planar_read(v, vga_off);
+            u8 lhs = _vga_get_r8(r, reg);
+            u8 res = lhs;
+            if (op == 0x22)
+            {
+                res = lhs & cur;
+            }
+            else if (op == 0x0A)
+            {
+                res = lhs | cur;
+            }
+            else
+            {
+                res = lhs ^ cur;
+            }
+            _vga_set_r8(r, reg, res);
+            _vga_update_logic_flags8(r, res);
+            r->rip = r->rip + pos;
+            return;
+        }
+        if (op == 0x80)
+        {
+            // Grp1 r/m8, imm8 (AND /4, OR /1, XOR /6, ADD /0, SUB /5)
+            _vga_decode_modrm(m, pc, &pos, addr32, &reg);
+            u8 imm8 = gpa_read8(m, pc + pos);
+            pos++;
+            u8 cur = vga_planar_read(v, vga_off);
+            u8 res = cur;
+            if (reg == 4)
+            {
+                res = cur & imm8;
+            }
+            else if (reg == 1)
+            {
+                res = cur | imm8;
+            }
+            else if (reg == 6)
+            {
+                res = cur ^ imm8;
+            }
+            else if (reg == 0)
+            {
+                res = (u8)((cur + imm8) & 0xFF);
+            }
+            else if (reg == 5)
+            {
+                res = (u8)((cur - imm8) & 0xFF);
+            }
+            vga_planar_write(v, vga_off, res);
+            _vga_update_logic_flags8(r, res);
+            r->rip = r->rip + pos;
+            return;
+        }
+        if (op == 0x86)
+        {
+            // XCHG r8, r/m8
+            _vga_decode_modrm(m, pc, &pos, addr32, &reg);
+            u8 cur = vga_planar_read(v, vga_off);
+            u8 lhs = _vga_get_r8(r, reg);
+            vga_planar_write(v, vga_off, lhs);
+            _vga_set_r8(r, reg, cur);
+            r->rip = r->rip + pos;
+            return;
+        }
+        if (op == 0x38)
+        {
+            // CMP r/m8, r8 (used by Watcom Pentium cache-line prefetch memset)
+            _vga_decode_modrm(m, pc, &pos, addr32, &reg);
+            u8 lhs = vga_planar_read(v, vga_off);
+            u8 rhs = _vga_get_r8(r, reg);
+            _vga_update_sub_flags(r, (u32)lhs, (u32)rhs, 8);
+            r->rip = r->rip + pos;
+            return;
+        }
+        if (op == 0x39)
+        {
+            // CMP r/m16/32, r16/32
+            _vga_decode_modrm(m, pc, &pos, addr32, &reg);
+            u32 lhs = _vga_planar_read_n(v, vga_off, sz);
+            u32 rhs = _vga_get_r16_32(r, reg, op32);
+            _vga_update_sub_flags(r, lhs, rhs, sz * 8);
+            r->rip = r->rip + pos;
+            return;
+        }
+        if (op == 0x3A)
+        {
+            // CMP r8, r/m8
+            _vga_decode_modrm(m, pc, &pos, addr32, &reg);
+            u8 lhs = _vga_get_r8(r, reg);
+            u8 rhs = vga_planar_read(v, vga_off);
+            _vga_update_sub_flags(r, (u32)lhs, (u32)rhs, 8);
+            r->rip = r->rip + pos;
+            return;
+        }
+        if (op == 0x3B)
+        {
+            // CMP r16/32, r/m16/32
+            _vga_decode_modrm(m, pc, &pos, addr32, &reg);
+            u32 lhs = _vga_get_r16_32(r, reg, op32);
+            u32 rhs = _vga_planar_read_n(v, vga_off, sz);
+            _vga_update_sub_flags(r, lhs, rhs, sz * 8);
+            r->rip = r->rip + pos;
+            return;
+        }
+        if (op == 0x84)
+        {
+            // TEST r/m8, r8
+            _vga_decode_modrm(m, pc, &pos, addr32, &reg);
+            u8 res = vga_planar_read(v, vga_off) & _vga_get_r8(r, reg);
+            _vga_update_logic_flags8(r, res);
+            r->rip = r->rip + pos;
+            return;
+        }
+        if (op == 0x85)
+        {
+            // TEST r/m16/32, r16/32
+            _vga_decode_modrm(m, pc, &pos, addr32, &reg);
+            u32 res = _vga_planar_read_n(v, vga_off, sz) & _vga_get_r16_32(r, reg, op32);
+            _vga_update_sub_flags(r, res, 0, sz * 8);
+            r->rip = r->rip + pos;
+            return;
+        }
+        if (op == 0x0F)
+        {
+            u8 op2 = gpa_read8(m, pc + pos);
+            pos++;
+            if (op2 == 0xB6)
+            {
+                // MOVZX r16/32, r/m8
+                _vga_decode_modrm(m, pc, &pos, addr32, &reg);
+                u32 val = (u32)vga_planar_read(v, vga_off);
+                _vga_set_r16_32(r, reg, val, op32);
+                r->rip = r->rip + pos;
+                return;
+            }
+            if (op2 == 0xB7)
+            {
+                // MOVZX r32, r/m16
+                _vga_decode_modrm(m, pc, &pos, addr32, &reg);
+                u32 val = _vga_planar_read_n(v, vga_off, 2) & 0xFFFF;
+                _vga_set_r16_32(r, reg, val, op32);
+                r->rip = r->rip + pos;
+                return;
+            }
+        }
+
+        // Unsupported opcode fallback: log and advance safely
+        u8 ubuf[96];
+        c::snprintf(ubuf, 96, "DOS:VGA:UNHANDLED_OP op=0x%02x pc=0x%x gpa=0x%x\r\n",
+                    (u32)op, (u32)(pc & 0xFFFFFFFF), (u32)(ex->fault_gpa & 0xFFFFFFFF));
+        c::dbg_log(ubuf);
+        if (ex->instr_len > 0)
+        {
+            r->rip = r->rip + (u64)ex->instr_len;
+        }
+        else
+        {
+            r->rip = r->rip + 1;
+        }
+    }
+
+    // Direct zero-copy 64-bit scaled renderer for 320x200 Mode X/Y straight into dst_buf
+    void _vga_render_planar_scaled_direct(dos_vga_t *v, u32 *dst_buf, u32 sc)
+    {
+        _vga_refresh_pal_argb(v);
+        u32 start_addr = (((u32)v->crtc[0x0C]) << 8) | (u32)v->crtc[0x0D];
+        u32 row_bytes  = (v->crtc[0x13] != 0) ? ((u32)v->crtc[0x13] * 2) : 80;
+        u8  *p0 = v->planes;
+        u8  *p1 = v->planes + 0x10000;
+        u8  *p2 = v->planes + 0x20000;
+        u8  *p3 = v->planes + 0x30000;
+        u8   pmask = v->pel_mask;
+        u32 *pal   = &v->pal_argb[0];
+        u64 *pal2  = &v->pal_pair[0];
+        u32  dst_w = 320 * sc;
+        u64  row_b = (u64)dst_w * 4;
+        bool fast_addr = (pmask == 0xFF && row_bytes == 80 && start_addr <= 0xC180);
+
+        if (sc == 2 && fast_addr)
+        {
+            // Register-resident 64-bit 2x Mode Y kernel: writes both doubled scanlines directly (0 memcpy!)
+            u64 pa_ptr = (u64)pal2;
+            u64 s0_ptr = (u64)(p0 + start_addr);
+            u64 s1_ptr = (u64)(p1 + start_addr);
+            u64 s2_ptr = (u64)(p2 + start_addr);
+            u64 s3_ptr = (u64)(p3 + start_addr);
+            u64 d0_ptr = (u64)dst_buf;
+            asm {
+                push rbx
+                push r12
+                push r13
+                push r14
+                push r15
+                mov r8,  [pa_ptr]
+                mov r9,  [s0_ptr]
+                mov r10, [s1_ptr]
+                mov r11, [s2_ptr]
+                mov r12, [s3_ptr]
+                mov rdi, [d0_ptr]
+                mov rsi, rdi
+                add rsi, 2560           ; second scanline = dst_buf + 640 * 4
+                mov rbx, 200
+            .vga2_row:
+                mov rcx, 80
+            .vga2_col:
+                movzx rax, byte [r9]
+                shl rax, 3
+                add rax, r8
+                mov rdx, [rax]
+                mov [rdi], rdx
+                mov [rsi], rdx
+
+                movzx rax, byte [r10]
+                shl rax, 3
+                add rax, r8
+                mov rdx, [rax]
+                mov [rdi+8], rdx
+                mov [rsi+8], rdx
+
+                movzx rax, byte [r11]
+                shl rax, 3
+                add rax, r8
+                mov rdx, [rax]
+                mov [rdi+16], rdx
+                mov [rsi+16], rdx
+
+                movzx rax, byte [r12]
+                shl rax, 3
+                add rax, r8
+                mov rdx, [rax]
+                mov [rdi+24], rdx
+                mov [rsi+24], rdx
+
+                inc r9
+                inc r10
+                inc r11
+                inc r12
+                add rdi, 32
+                add rsi, 32
+                dec rcx
+                jnz .vga2_col
+
+                add rdi, 2560           ; advance past second scanline
+                add rsi, 2560
+                dec rbx
+                jnz .vga2_row
+
+                pop r15
+                pop r14
+                pop r13
+                pop r12
+                pop rbx
+            }
+            return;
+        }
+
+        for (u32 sy = 0; sy < 200; sy++)
+        {
+            u32 *dst_row = dst_buf + (sy * sc) * dst_w;
+            u64 *d64     = (u64 *)dst_row;
+            u32  rbase   = start_addr + sy * row_bytes;
+
+            if (sc == 2)
+            {
+                for (u32 bx = 0; bx < 80; bx++)
+                {
+                    u32 off = (rbase + bx) & 0xFFFF;
+                    d64[0] = pal2[p0[off] & pmask];
+                    d64[1] = pal2[p1[off] & pmask];
+                    d64[2] = pal2[p2[off] & pmask];
+                    d64[3] = pal2[p3[off] & pmask];
+                    d64 = d64 + 4;
+                }
+            }
+            else if (sc == 3)
+            {
+                for (u32 bx = 0; bx < 80; bx++)
+                {
+                    u32 off = (rbase + bx) & 0xFFFF;
+                    u8 i0 = p0[off] & pmask; u8 i1 = p1[off] & pmask;
+                    u8 i2 = p2[off] & pmask; u8 i3 = p3[off] & pmask;
+                    d64[0] = pal2[i0]; d64[1] = (u64)pal[i0] | (((u64)pal[i1]) << 32); d64[2] = pal2[i1];
+                    d64[3] = pal2[i2]; d64[4] = (u64)pal[i2] | (((u64)pal[i3]) << 32); d64[5] = pal2[i3];
+                    d64 = d64 + 6;
+                }
+            }
+            else if (sc == 4)
+            {
+                for (u32 bx = 0; bx < 80; bx++)
+                {
+                    u32 off = (rbase + bx) & 0xFFFF;
+                    u64 q0 = pal2[p0[off] & pmask]; u64 q1 = pal2[p1[off] & pmask];
+                    u64 q2 = pal2[p2[off] & pmask]; u64 q3 = pal2[p3[off] & pmask];
+                    d64[0] = q0; d64[1] = q0; d64[2] = q1; d64[3] = q1;
+                    d64[4] = q2; d64[5] = q2; d64[6] = q3; d64[7] = q3;
+                    d64 = d64 + 8;
+                }
+            }
+            else
+            {
+                for (u32 bx = 0; bx < 80; bx++)
+                {
+                    u32 off = (rbase + bx) & 0xFFFF;
+                    u8 i0 = p0[off] & pmask; u8 i1 = p1[off] & pmask;
+                    u8 i2 = p2[off] & pmask; u8 i3 = p3[off] & pmask;
+                    u64 q0 = pal2[i0]; u64 q1 = pal2[i1]; u64 q2 = pal2[i2]; u64 q3 = pal2[i3];
+                    d64[0] = q0; d64[1] = q0; d64[2] = (u64)pal[i0] | (((u64)pal[i1]) << 32); d64[3] = q1; d64[4] = q1;
+                    d64[5] = q2; d64[6] = q2; d64[7] = (u64)pal[i2] | (((u64)pal[i3]) << 32); d64[8] = q3; d64[9] = q3;
+                    d64 = d64 + 10;
+                }
+            }
+
+            for (u32 k = 1; k < sc; k++)
+            {
+                c::memcpy((u8 *)(dst_row + k * dst_w), (u8 *)dst_row, row_b);
+            }
+        }
+    }
+
+    // ---- 32-bit ARGB Framebuffer Renderer (Text, Mode 13h, Mode X/Y, Mode 12h, VBE LFB) ----
+
+    void vga_render_to_argb(dos_vm_t *vm, dos_vga_t *v, u32 *out_buf, u32 out_w, u32 out_h)
+    {
+        if (vm == nullptr || v == nullptr || out_buf == nullptr || out_w == 0 || out_h == 0)
+        {
+            return;
+        }
+
+        _vga_refresh_pal_argb(v);
+
+        // 1. VBE Linear Framebuffer mode
+        if (v->vbe_enabled != 0)
+        {
+            u8 *lfb = vm->mem.vbe_lfb_base;
+            if (lfb == nullptr)
+            {
+                return;
+            }
+
+            u32 sw = (v->vbe_w > 0) ? (u32)v->vbe_w : 640;
+            u32 sh = (v->vbe_h > 0) ? (u32)v->vbe_h : 400;
+            u32 pitch = (v->vbe_scanline_len > 0) ? (u32)v->vbe_scanline_len : sw;
+            u32 dx = (u32)v->vbe_disp_x;
+            u32 dy = (u32)v->vbe_disp_y;
+
+            if (sw == 320 && sh == 200 && out_w >= 640 && out_h >= 400)
+            {
+                for (u32 sy = 0; sy < 200; sy++)
+                {
+                    u32 row_off = (dy + sy) * pitch + dx;
+                    u32 *d0 = out_buf + (sy * 2) * out_w;
+                    u32 *d1 = out_buf + (sy * 2 + 1) * out_w;
+                    for (u32 sx = 0; sx < 320; sx++)
+                    {
+                        u32 idx = row_off + sx;
+                        u8 cidx = (idx < DOS_VBE_LFB_SIZE) ? (lfb[idx] & v->pel_mask) : 0;
+                        u32 px = v->pal_argb[cidx];
+                        d0[sx * 2 + 0] = px;
+                        d0[sx * 2 + 1] = px;
+                        d1[sx * 2 + 0] = px;
+                        d1[sx * 2 + 1] = px;
+                    }
+                }
+                return;
+            }
+
+            u32 cw = (sw < out_w) ? sw : out_w;
+            u32 ch = (sh < out_h) ? sh : out_h;
+            for (u32 y = 0; y < ch; y++)
+            {
+                u32 row_off = (dy + y) * pitch + dx;
+                u32 *dst_row = out_buf + y * out_w;
+                for (u32 x = 0; x < cw; x++)
+                {
+                    u32 idx = row_off + x;
+                    u8 cidx = (idx < DOS_VBE_LFB_SIZE) ? (lfb[idx] & v->pel_mask) : 0;
+                    dst_row[x] = v->pal_argb[cidx];
+                }
+            }
+            return;
+        }
+
+        // 2. Text Mode (80x25 CP437 from 0xB8000 -> 640x400)
+        if (v->video_mode <= 0x03 || v->video_mode == 0x07)
+        {
+            u32 start_cell = (((u32)v->crtc[0x0C]) << 8) | (u32)v->crtc[0x0D];
+            u32 cur_pos = (((u32)v->crtc[0x0E]) << 8) | (u32)v->crtc[0x0F];
+            u32 cur_en = ((v->crtc[0x0A] & 0x20) == 0) ? 1 : 0;
+            u32 cur_start = (u32)(v->crtc[0x0A] & 0x1F);
+            u32 cur_end = (u32)(v->crtc[0x0B] & 0x1F);
+            u8 bg_mask = ((v->attr[0x10] & 0x08) != 0) ? 0x07 : 0x0F;
+            u8 *text_ram = (vm->mem.ram_base != nullptr && vm->mem.ram_size >= DOS_VGA_TEXT_BASE + 32768)
+                           ? (vm->mem.ram_base + DOS_VGA_TEXT_BASE) : nullptr;
+
+            for (u32 row = 0; row < 25; row++)
+            {
+                u32 py_base = row * 16;
+                if (py_base >= out_h)
+                {
+                    break;
+                }
+                for (u32 col = 0; col < 80; col++)
+                {
+                    u32 px_base = col * 8;
+                    if (px_base >= out_w)
+                    {
+                        break;
+                    }
+                    u32 cell_idx = start_cell + row * 80 + col;
+                    u32 cell_off = (cell_idx & 0x3FFF) * 2;
+                    u8 ch = 0;
+                    u8 at = 0x07;
+                    if (text_ram != nullptr)
+                    {
+                        ch = text_ram[cell_off];
+                        at = text_ram[cell_off + 1];
+                    }
+                    else
+                    {
+                        u64 gpa = DOS_VGA_TEXT_BASE + (u64)cell_off;
+                        ch = gpa_read8(&vm->mem, gpa);
+                        at = gpa_read8(&vm->mem, gpa + 1);
+                    }
+
+                    u32 fg = v->pal_argb[v->attr[at & 0x0F] & 0xFF];
+                    u32 bg = v->pal_argb[v->attr[(at >> 4) & bg_mask] & 0xFF];
+                    u32 is_cur = (cur_en != 0 && cell_idx == cur_pos) ? 1 : 0;
+
+                    // Fast-path for blank cells (space or NUL with no cursor)
+                    if ((ch == 0x20 || ch == 0x00) && is_cur == 0 && px_base + 8 <= out_w && py_base + 16 <= out_h)
+                    {
+                        u64 bg_pair = (((u64)bg) << 32) | (u64)bg;
+                        u32 *dst_cell = out_buf + py_base * out_w + px_base;
+                        for (u32 gy = 0; gy < 16; gy++)
+                        {
+                            u64 *d64 = (u64 *)dst_cell;
+                            d64[0] = bg_pair;
+                            d64[1] = bg_pair;
+                            d64[2] = bg_pair;
+                            d64[3] = bg_pair;
+                            dst_cell = dst_cell + out_w;
+                        }
+                        continue;
+                    }
+
+                    for (u32 gy = 0; gy < 16; gy++)
+                    {
+                        u32 py = py_base + gy;
+                        if (py >= out_h)
+                        {
+                            break;
+                        }
+                        u8 bits = cp437_glyph_row(ch, (u8)gy);
+                        u32 cur_line = (is_cur != 0 && gy >= cur_start && gy <= cur_end) ? 1 : 0;
+                        u32 *dst_row = out_buf + py * out_w + px_base;
+                        if (px_base + 8 <= out_w)
+                        {
+                            if (cur_line != 0)
+                            {
+                                u64 fg_pair = (((u64)fg) << 32) | (u64)fg;
+                                u64 *d64 = (u64 *)dst_row;
+                                d64[0] = fg_pair;
+                                d64[1] = fg_pair;
+                                d64[2] = fg_pair;
+                                d64[3] = fg_pair;
+                            }
+                            else
+                            {
+                                dst_row[0] = ((bits & 0x80) != 0) ? fg : bg;
+                                dst_row[1] = ((bits & 0x40) != 0) ? fg : bg;
+                                dst_row[2] = ((bits & 0x20) != 0) ? fg : bg;
+                                dst_row[3] = ((bits & 0x10) != 0) ? fg : bg;
+                                dst_row[4] = ((bits & 0x08) != 0) ? fg : bg;
+                                dst_row[5] = ((bits & 0x04) != 0) ? fg : bg;
+                                dst_row[6] = ((bits & 0x02) != 0) ? fg : bg;
+                                dst_row[7] = ((bits & 0x01) != 0) ? fg : bg;
+                            }
+                        }
+                        else
+                        {
+                            for (u32 gx = 0; gx < 8; gx++)
+                            {
+                                if (px_base + gx >= out_w)
+                                {
+                                    break;
+                                }
+                                if (cur_line != 0 || ((bits >> (7 - gx)) & 1) != 0)
+                                {
+                                    dst_row[gx] = fg;
+                                }
+                                else
+                                {
+                                    dst_row[gx] = bg;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (out_h > 400)
+            {
+                for (u32 y = 400; y < out_h; y++)
+                {
+                    u32 *dst_row = out_buf + y * out_w;
+                    for (u32 x = 0; x < out_w; x++)
+                    {
+                        dst_row[x] = 0xFF000000;
+                    }
+                }
+            }
+            return;
+        }
+
+        // 3. Planar 16-color Mode 12h (640x480x16 4-bitplane)
+        if (v->planar_mode != 0 && v->video_mode == 0x12)
+        {
+            if (v->planes == nullptr)
+            {
+                return;
+            }
+            u32 start_addr = (((u32)v->crtc[0x0C]) << 8) | (u32)v->crtc[0x0D];
+            u32 row_bytes = (v->crtc[0x13] != 0) ? ((u32)v->crtc[0x13] * 2) : 80;
+            u32 max_y = (out_h < 480) ? out_h : 480;
+            u32 max_bx = ((out_w < 640) ? out_w : 640) >> 3;
+
+            for (u32 y = 0; y < max_y; y++)
+            {
+                u32 *dst_row = out_buf + y * out_w;
+                for (u32 bx = 0; bx < max_bx; bx++)
+                {
+                    u32 off = (start_addr + y * row_bytes + bx) & 0xFFFF;
+                    u8 b0 = v->planes[0x00000 + off];
+                    u8 b1 = v->planes[0x10000 + off];
+                    u8 b2 = v->planes[0x20000 + off];
+                    u8 b3 = v->planes[0x30000 + off];
+
+                    for (u32 bit = 0; bit < 8; bit++)
+                    {
+                        u32 sh = 7 - bit;
+                        u8 c4 = (u8)(((b0 >> sh) & 1) |
+                                     (((b1 >> sh) & 1) << 1) |
+                                     (((b2 >> sh) & 1) << 2) |
+                                     (((b3 >> sh) & 1) << 3));
+                        dst_row[bx * 8 + bit] = v->pal_argb[v->attr[c4 & 0x0F] & 0xFF];
+                    }
+                }
+            }
+            return;
+        }
+
+        // 4. Planar 256-color Mode X / Mode Y (Doom triple-buffered 4-plane!)
+        if (v->planar_mode != 0)
+        {
+            if (v->planes == nullptr)
+            {
+                return;
+            }
+            u32 start_addr = (((u32)v->crtc[0x0C]) << 8) | (u32)v->crtc[0x0D];
+            u32 row_bytes = (v->crtc[0x13] != 0) ? ((u32)v->crtc[0x13] * 2) : 80;
+            u8 *p0 = v->planes;
+            u8 *p1 = v->planes + 0x10000;
+            u8 *p2 = v->planes + 0x20000;
+            u8 *p3 = v->planes + 0x30000;
+            u8 pmask = v->pel_mask;
+            u32 *pal = &v->pal_argb[0];
+
+            if (out_w == 640 && out_h == 400)
+            {
+                _vga_render_planar_scaled_direct(v, out_buf, 2);
+            }
+            else if (out_w >= 640 && out_h >= 400)
+            {
+                u32 src_h = (out_h >= 480 && v->crtc[0x12] >= 0xDF) ? 240 : 200;
+                for (u32 sy = 0; sy < src_h; sy++)
+                {
+                    u32 *d0 = out_buf + (sy * 2) * out_w;
+                    u32 *d1 = out_buf + (sy * 2 + 1) * out_w;
+                    u32 row_base = start_addr + sy * row_bytes;
+                    for (u32 bx = 0; bx < 80; bx++)
+                    {
+                        u32 off = (row_base + bx) & 0xFFFF;
+                        u32 c0 = pal[p0[off] & pmask]; u32 c1 = pal[p1[off] & pmask];
+                        u32 c2 = pal[p2[off] & pmask]; u32 c3 = pal[p3[off] & pmask];
+                        u32 x0 = bx * 8;
+                        d0[x0 + 0] = c0; d0[x0 + 1] = c0; d0[x0 + 2] = c1; d0[x0 + 3] = c1;
+                        d0[x0 + 4] = c2; d0[x0 + 5] = c2; d0[x0 + 6] = c3; d0[x0 + 7] = c3;
+                    }
+                    c::memcpy((u8 *)d1, (u8 *)d0, 640 * 4);
+                }
+            }
+            else if (out_w == 320 && out_h == 200)
+            {
+                if (pmask == 0xFF && row_bytes == 80 && start_addr <= 0xC180)
+                {
+                    u8 *s0 = p0 + start_addr;
+                    u8 *s1 = p1 + start_addr;
+                    u8 *s2 = p2 + start_addr;
+                    u8 *s3 = p3 + start_addr;
+                    u64 *d64 = (u64 *)out_buf;
+                    for (u32 i = 0; i < 16000; i++)
+                    {
+                        u64 q0 = (u64)pal[s0[i]] | (((u64)pal[s1[i]]) << 32);
+                        u64 q1 = (u64)pal[s2[i]] | (((u64)pal[s3[i]]) << 32);
+                        d64[0] = q0;
+                        d64[1] = q1;
+                        d64 = d64 + 2;
+                    }
+                }
+                else
+                {
+                    for (u32 sy = 0; sy < 200; sy++)
+                    {
+                        u32 *dst_row = out_buf + sy * 320;
+                        u32 row_base = start_addr + sy * row_bytes;
+                        for (u32 bx = 0; bx < 80; bx++)
+                        {
+                            u32 off = (row_base + bx) & 0xFFFF;
+                            u32 x0 = bx * 4;
+                            dst_row[x0 + 0] = pal[p0[off] & pmask];
+                            dst_row[x0 + 1] = pal[p1[off] & pmask];
+                            dst_row[x0 + 2] = pal[p2[off] & pmask];
+                            dst_row[x0 + 3] = pal[p3[off] & pmask];
+                        }
+                    }
+                }
+            }
+            else
+            {
+                u32 cw = (out_w < 320) ? out_w : 320;
+                u32 ch = (out_h < 200) ? out_h : 200;
+                for (u32 sy = 0; sy < ch; sy++)
+                {
+                    u32 *dst_row = out_buf + sy * out_w;
+                    u32 row_base = start_addr + sy * row_bytes;
+                    for (u32 sx = 0; sx < cw; sx++)
+                    {
+                        u32 plane = sx & 3;
+                        u32 off = (row_base + (sx >> 2)) & 0xFFFF;
+                        u8 cidx = v->planes[(plane << 16) + off] & pmask;
+                        dst_row[sx] = pal[cidx];
+                    }
+                }
+            }
+            return;
+        }
+
+        // 5. Linear Mode 13h (320x200x256 from guest 0xA0000, scaled 2x to 640x400)
+        if (vm->mem.ram_base == nullptr || vm->mem.ram_size < DOS_VGA_MEM_BASE + 64000)
+        {
+            return;
+        }
+        u8 *vram = vm->mem.ram_base + DOS_VGA_MEM_BASE;
+
+        if (out_w >= 640 && out_h >= 400)
+        {
+            for (u32 sy = 0; sy < 200; sy++)
+            {
+                u8 *src_row = vram + sy * 320;
+                u32 *d0 = out_buf + (sy * 2) * out_w;
+                u32 *d1 = out_buf + (sy * 2 + 1) * out_w;
+                for (u32 sx = 0; sx < 320; sx++)
+                {
+                    u32 px = v->pal_argb[src_row[sx] & v->pel_mask];
+                    d0[sx * 2 + 0] = px;
+                    d0[sx * 2 + 1] = px;
+                    d1[sx * 2 + 0] = px;
+                    d1[sx * 2 + 1] = px;
+                }
+            }
+        }
+        else
+        {
+            u32 cw = (out_w < 320) ? out_w : 320;
+            u32 ch = (out_h < 200) ? out_h : 200;
+            for (u32 sy = 0; sy < ch; sy++)
+            {
+                u8 *src_row = vram + sy * 320;
+                u32 *dst_row = out_buf + sy * out_w;
+                for (u32 sx = 0; sx < cw; sx++)
+                {
+                    dst_row[sx] = v->pal_argb[src_row[sx] & v->pel_mask];
+                }
+            }
+        }
+    }
+
+    void vga_render_to_canvas(dos_vm_t *vm, dos_vga_t *v, canvas_t *dst)
+    {
+        if (vm == nullptr || v == nullptr || dst == nullptr)
+        {
+            return;
+        }
+
+        u32 *target = (dst->buf != nullptr) ? dst->buf : dst->back_buf;
+        if (target == nullptr)
+        {
+            return;
+        }
+
+        // Determine native source resolution for the active VGA/VBE mode
+        u32 src_w = 320;
+        u32 src_h = 200;
+        if (v->vbe_enabled != 0)
+        {
+            src_w = (v->vbe_w > 0) ? (u32)v->vbe_w : 640;
+            src_h = (v->vbe_h > 0) ? (u32)v->vbe_h : 400;
+        }
+        else if (v->video_mode <= 0x03 || v->video_mode == 0x07)
+        {
+            src_w = 640;
+            src_h = 400;
+        }
+        else if (v->planar_mode != 0 && v->video_mode == 0x12)
+        {
+            src_w = 640;
+            src_h = 480;
+        }
+        else if (v->planar_mode != 0 && v->crtc[0x12] >= 0xDF && dst->h >= 240)
+        {
+            src_w = 320;
+            src_h = 240;
+        }
+
+        // Scale cleanly to any canvas size via direct 64-bit Mode Y fast-path or c::canvas_blit_scaled()
+        if (v->fb_tmp != nullptr && src_w > 0 && src_h > 0 &&
+            src_w <= DOS_VGA_FB_MAX_W && src_h <= DOS_VGA_FB_MAX_H)
+        {
+            u32 sx = (u32)dst->w / src_w;
+            u32 sy = (u32)dst->h / src_h;
+            u32 sc = (sx < sy) ? sx : sy;
+            if (sc >= 1)
+            {
+                u32 blit_w = src_w * sc;
+                u32 blit_h = src_h * sc;
+                u32 dx = ((u32)dst->w - blit_w) >> 1;
+                u32 dy = ((u32)dst->h - blit_h) >> 1;
+
+                if ((dx != 0 || dy != 0) &&
+                    (v->last_blit_w != (u16)blit_w || v->last_blit_h != (u16)blit_h))
+                {
+                    c::canvas_clear((u8 *)dst, 0xFF000000);
+                }
+                v->last_blit_w = (u16)blit_w;
+                v->last_blit_h = (u16)blit_h;
+
+                // Zero-copy direct render when exact 1:1 full-canvas match (e.g. 640x400 text in 2x window)
+                if (sc == 1 && dx == 0 && dy == 0 && dst->stride == dst->w)
+                {
+                    vga_render_to_argb(vm, v, target, src_w, src_h);
+                    dst->has_dirty = false;
+                    c::canvas_present((u8 *)dst);
+                    return;
+                }
+
+                // Direct 64-bit scaled Mode Y render (2x..5x) straight to canvas buf (0 extra copies!)
+                if (v->planar_mode != 0 && v->video_mode != 0x12 && v->vbe_enabled == 0 &&
+                    src_w == 320 && src_h == 200 && dx == 0 && dy == 0 &&
+                    dst->stride == dst->w && sc >= 2 && sc <= 5 && v->planes != nullptr)
+                {
+                    _vga_render_planar_scaled_direct(v, target, sc);
+                    dst->has_dirty = false;
+                    c::canvas_present((u8 *)dst);
+                    return;
+                }
+
+                vga_render_to_argb(vm, v, v->fb_tmp, src_w, src_h);
+                c::canvas_blit_scaled((u8 *)dst, dx, dy, v->fb_tmp, src_w, src_h, sc);
+                c::canvas_present((u8 *)dst);
+                return;
+            }
+        }
+
+        v->last_blit_w = 0;
+        v->last_blit_h = 0;
+
+        if (dst->stride == dst->w)
+        {
+            vga_render_to_argb(vm, v, target, (u32)dst->w, (u32)dst->h);
+        }
+        else if (v->fb_tmp != nullptr)
+        {
+            u32 rw = ((u32)dst->w <= DOS_VGA_FB_MAX_W) ? (u32)dst->w : DOS_VGA_FB_MAX_W;
+            u32 rh = ((u32)dst->h <= DOS_VGA_FB_MAX_H) ? (u32)dst->h : DOS_VGA_FB_MAX_H;
+            vga_render_to_argb(vm, v, v->fb_tmp, rw, rh);
+            for (u32 y = 0; y < rh; y++)
+            {
+                c::memcpy((u8 *)(target + y * (u32)dst->stride),
+                          (u8 *)(v->fb_tmp + y * rw),
+                          (u64)rw * 4);
+            }
+        }
+
+        dst->has_dirty = false;
+        c::canvas_present((u8 *)dst);
+    }
+}
+
+#endif

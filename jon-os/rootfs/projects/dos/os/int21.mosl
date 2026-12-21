@@ -1,0 +1,1206 @@
+// ================================================================
+// dos/os/int21.mosl -- Core MS-DOS 5.00 INT 21h, INT 20h, and
+// BIOS INT 11h / INT 12h interrupt dispatchers with stacked guest
+// FLAGS updates and decoupled console I/O
+// ================================================================
+
+#ifndef MOSL_DOS_INT21
+#define MOSL_DOS_INT21
+
+#include "/projects/dos/types.mosl"
+#include "/projects/dos/hv/guest_mem.mosl"
+#include "/projects/dos/hv/hv.mosl"
+#include "/projects/dos/os/fs_fpfs.mosl"
+#include "/projects/dos/os/mem_psp.mosl"
+#include "/projects/dos/os/loader.mosl"
+
+namespace dos
+{
+    // Update bit 0 (CF) / bit 6 (ZF) of guest stacked + live FLAGS via shared helper
+    void dos_set_guest_cf(dos_vm_t *vm, u32 cf) { dos_set_guest_flag(vm, 0x01, cf); }
+    void dos_set_guest_zf(dos_vm_t *vm, u32 zf) { dos_set_guest_flag(vm, 0x40, zf); }
+
+    void _i21_ok(dos_vm_t *vm)
+    {
+        dos_set_guest_cf(vm, 0);
+    }
+
+    void _i21_err(dos_vm_t *vm, i32 err)
+    {
+        dos_set_r16(&vm->regs.rax, (u16)err);
+        dos_set_guest_cf(vm, 1);
+    }
+
+    void _i21_read_asciiz(dos_mem_t *mem, u64 gpa, u8 *out, u32 max_len)
+    {
+        if (out == nullptr || max_len == 0)
+        {
+            return;
+        }
+        u32 i = 0;
+        while (i + 1 < max_len)
+        {
+            u8 ch = gpa_read8(mem, gpa + (u64)i);
+            if (ch == 0)
+            {
+                break;
+            }
+            out[i] = ch;
+            i++;
+        }
+        out[i] = 0;
+    }
+
+    u8 _i21_day_of_week(u32 y, u32 m, u32 d)
+    {
+        if (m < 1 || m > 12)
+        {
+            return 0;
+        }
+        u32 t[12];
+        t[0]  = 0;
+        t[1]  = 3;
+        t[2]  = 2;
+        t[3]  = 5;
+        t[4]  = 0;
+        t[5]  = 3;
+        t[6]  = 5;
+        t[7]  = 1;
+        t[8]  = 4;
+        t[9]  = 6;
+        t[10] = 2;
+        t[11] = 4;
+
+        u32 yy = y;
+        if (m < 3 && yy > 0)
+        {
+            yy = yy - 1;
+        }
+        u32 dow = (yy + yy / 4 - yy / 100 + yy / 400 + t[m - 1] + d) % 7;
+        return (u8)dow;
+    }
+
+    // ---- BIOS INT 11h (Get Equipment List) & INT 12h (Get Conventional Memory KB) ----
+
+    void bios_int11(dos_vm_t *vm)
+    {
+        if (vm == nullptr)
+        {
+            return;
+        }
+        dos_set_r16(&vm->regs.rax, gpa_read16(&vm->mem, 0x0410));
+    }
+
+    void bios_int12(dos_vm_t *vm)
+    {
+        if (vm == nullptr)
+        {
+            return;
+        }
+        dos_set_r16(&vm->regs.rax, gpa_read16(&vm->mem, 0x0413));
+    }
+
+    // ---- DOS INT 20h (Terminate Program) ----
+
+    void dos_int20(dos_vm_t *vm, dos_mem_psp_t *mp, dos_os_t *os)
+    {
+        loader_exit_process(vm, mp, os, 0);
+    }
+
+    // ---- Core MS-DOS INT 21h Dispatcher ----
+
+    void dos_int21(dos_vm_t *vm, dos_fs_t *fs, dos_mem_psp_t *mp, dos_os_t *os)
+    {
+        if (vm == nullptr || fs == nullptr || mp == nullptr || os == nullptr)
+        {
+            return;
+        }
+
+        u16 ax = (u16)(vm->regs.rax & 0xFFFF);
+        u8  ah = (u8)((ax >> 8) & 0xFF);
+        u8  al = (u8)(ax & 0xFF);
+        u16 bx = (u16)(vm->regs.rbx & 0xFFFF);
+        u16 cx = (u16)(vm->regs.rcx & 0xFFFF);
+        u16 dx = (u16)(vm->regs.rdx & 0xFFFF);
+        u8  dl = (u8)(dx & 0xFF);
+
+        if (vm->trace_int21 != 0)
+        {
+            u8 tbuf[64];
+            c::snprintf(&tbuf[0], 64, "DOS:INT21 AX=0x%04x BX=0x%04x CX=0x%04x DX=0x%04x\r\n",
+                        (u32)ax, (u32)bx, (u32)cx, (u32)dx);
+            c::dbg_log(&tbuf[0]);
+        }
+
+        // 00h: Terminate Program
+        if (ah == 0x00)
+        {
+            loader_exit_process(vm, mp, os, 0);
+            return;
+        }
+
+        // 01h: Read Character from STDIN with Echo
+        if (ah == 0x01)
+        {
+            u8 ch = os_con_pop_input(os);
+            if (ch != 0)
+            {
+                os_con_write_byte(os, ch);
+            }
+            dos_set_r8_lo(&vm->regs.rax, ch);
+            return;
+        }
+
+        // 02h: Write Character to STDOUT
+        if (ah == 0x02)
+        {
+            os_con_write_byte(os, dl);
+            dos_set_r8_lo(&vm->regs.rax, dl);
+            return;
+        }
+
+        // 06h: Direct Console I/O
+        if (ah == 0x06)
+        {
+            if (dl == 0xFF)
+            {
+                if (os_con_has_input(os))
+                {
+                    u8 ch = os_con_pop_input(os);
+                    dos_set_r8_lo(&vm->regs.rax, ch);
+                    dos_set_guest_zf(vm, 0);
+                }
+                else
+                {
+                    dos_set_r8_lo(&vm->regs.rax, 0x00);
+                    dos_set_guest_zf(vm, 1);
+                }
+            }
+            else
+            {
+                os_con_write_byte(os, dl);
+                dos_set_r8_lo(&vm->regs.rax, dl);
+            }
+            return;
+        }
+
+        // 07h / 08h: Direct Character Input without Echo
+        if (ah == 0x07 || ah == 0x08)
+        {
+            u8 ch = os_con_pop_input(os);
+            dos_set_r8_lo(&vm->regs.rax, ch);
+            return;
+        }
+
+        // 09h: Write '$'-Terminated String to STDOUT (DS:DX)
+        if (ah == 0x09)
+        {
+            u64 gpa = _mp_seg_base(mp, &vm->regs.ds) + (u64)dx;
+            for (u32 i = 0; i < 65536; i++)
+            {
+                u8 ch = gpa_read8(&vm->mem, gpa + (u64)i);
+                if (ch == '$')
+                {
+                    break;
+                }
+                os_con_write_byte(os, ch);
+            }
+            dos_set_r8_lo(&vm->regs.rax, '$');
+            return;
+        }
+
+        // 0Ah: Buffered Keyboard Input (DS:DX -> [max, count, data...])
+        if (ah == 0x0A)
+        {
+            u64 gpa = _mp_seg_base(mp, &vm->regs.ds) + (u64)dx;
+            u8 max_len = gpa_read8(&vm->mem, gpa);
+            if (max_len == 0)
+            {
+                return;
+            }
+
+            u32 limit = (u32)max_len - 1;
+            u32 count = 0;
+            while (os_con_has_input(os))
+            {
+                u8 ch = os_con_pop_input(os);
+                if (ch == '\r' || ch == '\n')
+                {
+                    break;
+                }
+                if (ch == 0x08)
+                {
+                    if (count > 0)
+                    {
+                        count--;
+                        os_con_write_byte(os, 0x08);
+                        os_con_write_byte(os, ' ');
+                        os_con_write_byte(os, 0x08);
+                    }
+                    continue;
+                }
+                if (count < limit)
+                {
+                    gpa_write8(&vm->mem, gpa + 2 + (u64)count, ch);
+                    os_con_write_byte(os, ch);
+                    count++;
+                }
+            }
+            gpa_write8(&vm->mem, gpa + 1, (u8)count);
+            gpa_write8(&vm->mem, gpa + 2 + (u64)count, 0x0D);
+            os_con_write_byte(os, 0x0D);
+            return;
+        }
+
+        // 0Bh: Check STDIN Status
+        if (ah == 0x0B)
+        {
+            dos_set_r8_lo(&vm->regs.rax, os_con_has_input(os) ? 0xFF : 0x00);
+            return;
+        }
+
+        // 0Ch: Flush Input Buffer and Invoke Input Function
+        if (ah == 0x0C)
+        {
+            os->con_in_head = os->con_in_tail;
+            if (al == 0x01 || al == 0x06 || al == 0x07 || al == 0x08 || al == 0x0A)
+            {
+                dos_set_r8_hi(&vm->regs.rax, al);
+                dos_int21(vm, fs, mp, os);
+            }
+            else
+            {
+                dos_set_r8_lo(&vm->regs.rax, 0x00);
+            }
+            return;
+        }
+
+        // 0Dh: Disk Reset (flush dirty buffers if writable)
+        if (ah == 0x0D)
+        {
+            if (c::fpfs_is_read_only() == 0)
+            {
+                for (i32 i = 3; i < DOS_MAX_HANDLES; i++)
+                {
+                    if (fs->handles[i].in_use != 0 && fs->handles[i].dirty != 0)
+                    {
+                        fs_flush(fs, i);
+                    }
+                }
+            }
+            return;
+        }
+
+        // 0Eh: Select Default Drive (DL: 0=A, 1=B, 2=C -> AL=total logical drives)
+        if (ah == 0x0E)
+        {
+            if (dl == 2)
+            {
+                fs->cur_drive = 2;
+            }
+            dos_set_r8_lo(&vm->regs.rax, 3);
+            return;
+        }
+
+        // 19h: Get Current Default Drive (2 = C:)
+        if (ah == 0x19)
+        {
+            dos_set_r8_lo(&vm->regs.rax, fs->cur_drive);
+            return;
+        }
+
+        // 1Ah: Set DTA Address (DS:DX)
+        if (ah == 0x1A)
+        {
+            mp->dta_seg = vm->regs.ds.selector;
+            mp->dta_off = dx;
+            return;
+        }
+
+        // 25h: Set Interrupt Vector (AL = vector, DS:DX = handler)
+        if (ah == 0x25)
+        {
+            u64 ivt_gpa = ((u64)al) * 4;
+            gpa_write16(&vm->mem, ivt_gpa + 0, dx);
+            gpa_write16(&vm->mem, ivt_gpa + 2, vm->regs.ds.selector);
+            return;
+        }
+
+        // 2Ah: Get System Date (RTC via c::rtc_read)
+        if (ah == 0x2A)
+        {
+            dos_rtc_time_t rt;
+            c::memset((u8 *)&rt, 0, sizeof(dos_rtc_time_t));
+            c::rtc_read((u8 *)&rt);
+            if (rt.year < 1980 || rt.month < 1 || rt.month > 12 || rt.day < 1 || rt.day > 31)
+            {
+                rt.year  = 1993;
+                rt.month = 12;
+                rt.day   = 10;
+            }
+            u8 dow = _i21_day_of_week((u32)rt.year, (u32)rt.month, (u32)rt.day);
+            dos_set_r16(&vm->regs.rcx, rt.year);
+            dos_set_r8_hi(&vm->regs.rdx, rt.month);
+            dos_set_r8_lo(&vm->regs.rdx, rt.day);
+            dos_set_r8_lo(&vm->regs.rax, dow);
+            return;
+        }
+
+        // 2Bh: Set System Date (CX=year, DH=month, DL=day)
+        if (ah == 0x2B)
+        {
+            u8 dh = (u8)((dx >> 8) & 0xFF);
+            if (cx >= 1980 && cx <= 2099 && dh >= 1 && dh <= 12 && dl >= 1 && dl <= 31)
+            {
+                dos_set_r8_lo(&vm->regs.rax, 0x00);
+            }
+            else
+            {
+                dos_set_r8_lo(&vm->regs.rax, 0xFF);
+            }
+            return;
+        }
+
+        // 2Ch: Get System Time (RTC via c::rtc_read)
+        if (ah == 0x2C)
+        {
+            dos_rtc_time_t rt;
+            c::memset((u8 *)&rt, 0, sizeof(dos_rtc_time_t));
+            c::rtc_read((u8 *)&rt);
+            u8 csec = (u8)((c::pit_get_uptime_ms() / 10) % 100);
+            dos_set_r8_hi(&vm->regs.rcx, rt.hour);
+            dos_set_r8_lo(&vm->regs.rcx, rt.minute);
+            dos_set_r8_hi(&vm->regs.rdx, rt.second);
+            dos_set_r8_lo(&vm->regs.rdx, csec);
+            return;
+        }
+
+        // 2Dh: Set System Time (CH=hr, CL=min, DH=sec, DL=hundredths)
+        if (ah == 0x2D)
+        {
+            u8 ch = (u8)((cx >> 8) & 0xFF);
+            u8 cl = (u8)(cx & 0xFF);
+            u8 dh = (u8)((dx >> 8) & 0xFF);
+            if (ch < 24 && cl < 60 && dh < 60 && dl < 100)
+            {
+                dos_set_r8_lo(&vm->regs.rax, 0x00);
+            }
+            else
+            {
+                dos_set_r8_lo(&vm->regs.rax, 0xFF);
+            }
+            return;
+        }
+
+        // 2Fh: Get DTA Address (-> ES:BX)
+        if (ah == 0x2F)
+        {
+            hv_set_real_seg(&vm->regs.es, mp->dta_seg, 0);
+            dos_set_r16(&vm->regs.rbx, mp->dta_off);
+            return;
+        }
+
+        // 30h: Get DOS Version (MS-DOS 5.00)
+        if (ah == 0x30)
+        {
+            dos_set_r8_lo(&vm->regs.rax, os->dos_ver_major);
+            dos_set_r8_hi(&vm->regs.rax, os->dos_ver_minor);
+            dos_set_r8_hi(&vm->regs.rbx, 0xFF); // MS-DOS OEM ID
+            dos_set_r8_lo(&vm->regs.rbx, 0x00);
+            dos_set_r16(&vm->regs.rcx, 0x0000);
+            return;
+        }
+
+        // 33h: Ctrl-Break / Boot Drive / True DOS Version
+        if (ah == 0x33)
+        {
+            if (al == 0x00)
+            {
+                dos_set_r8_lo(&vm->regs.rdx, os->break_flag);
+            }
+            else if (al == 0x01)
+            {
+                os->break_flag = dl & 1;
+            }
+            else if (al == 0x05)
+            {
+                dos_set_r8_lo(&vm->regs.rdx, 3); // 1-based drive C:
+            }
+            else if (al == 0x06)
+            {
+                dos_set_r8_lo(&vm->regs.rbx, os->dos_ver_major);
+                dos_set_r8_hi(&vm->regs.rbx, os->dos_ver_minor);
+                dos_set_r8_lo(&vm->regs.rdx, 0x00);
+                dos_set_r8_hi(&vm->regs.rdx, 0x10); // DOS in HMA
+            }
+            return;
+        }
+
+        // 35h: Get Interrupt Vector (AL = vector -> ES:BX)
+        if (ah == 0x35)
+        {
+            u64 ivt_gpa = ((u64)al) * 4;
+            u16 off = gpa_read16(&vm->mem, ivt_gpa + 0);
+            u16 seg = gpa_read16(&vm->mem, ivt_gpa + 2);
+            hv_set_real_seg(&vm->regs.es, seg, 0);
+            dos_set_r16(&vm->regs.rbx, off);
+            return;
+        }
+
+        // 36h: Get Free Disk Space (DL: 0=default, 3=C:)
+        if (ah == 0x36)
+        {
+            if (dl == 0 || dl == 3)
+            {
+                dos_set_r16(&vm->regs.rax, 64);   // sectors per cluster
+                dos_set_r16(&vm->regs.rbx, 2048); // available clusters
+                dos_set_r16(&vm->regs.rcx, 512);  // bytes per sector
+                dos_set_r16(&vm->regs.rdx, 4096); // total clusters
+            }
+            else
+            {
+                dos_set_r16(&vm->regs.rax, 0xFFFF);
+            }
+            return;
+        }
+
+        // 37h: Get / Set Switch Character
+        if (ah == 0x37)
+        {
+            if (al == 0x00)
+            {
+                dos_set_r8_lo(&vm->regs.rdx, os->switchar);
+                dos_set_r8_lo(&vm->regs.rax, 0x00);
+            }
+            else if (al == 0x01)
+            {
+                os->switchar = dl;
+                dos_set_r8_lo(&vm->regs.rax, 0x00);
+            }
+            else
+            {
+                dos_set_r8_lo(&vm->regs.rax, 0xFF);
+            }
+            return;
+        }
+
+        // 39h: MKDIR (DS:DX)
+        if (ah == 0x39)
+        {
+            u8 path[DOS_MAX_PATH];
+            _i21_read_asciiz(&vm->mem, _mp_seg_base(mp, &vm->regs.ds) + (u64)dx, &path[0], DOS_MAX_PATH);
+            i32 rc = fs_mkdir(fs, &path[0]);
+            if (rc != DOS_ERR_OK)
+            {
+                _i21_err(vm, rc);
+            }
+            else
+            {
+                _i21_ok(vm);
+            }
+            return;
+        }
+
+        // 3Ah: RMDIR (DS:DX)
+        if (ah == 0x3A)
+        {
+            u8 path[DOS_MAX_PATH];
+            _i21_read_asciiz(&vm->mem, _mp_seg_base(mp, &vm->regs.ds) + (u64)dx, &path[0], DOS_MAX_PATH);
+            i32 rc = fs_rmdir(fs, &path[0]);
+            if (rc != DOS_ERR_OK)
+            {
+                _i21_err(vm, rc);
+            }
+            else
+            {
+                _i21_ok(vm);
+            }
+            return;
+        }
+
+        // 3Bh: CHDIR (DS:DX)
+        if (ah == 0x3B)
+        {
+            u8 path[DOS_MAX_PATH];
+            _i21_read_asciiz(&vm->mem, _mp_seg_base(mp, &vm->regs.ds) + (u64)dx, &path[0], DOS_MAX_PATH);
+            i32 rc = fs_chdir(fs, &path[0]);
+            if (rc != DOS_ERR_OK)
+            {
+                _i21_err(vm, rc);
+            }
+            else
+            {
+                _i21_ok(vm);
+            }
+            return;
+        }
+
+        // 3Ch: Create or Truncate File (DS:DX)
+        if (ah == 0x3C)
+        {
+            u8 path[DOS_MAX_PATH];
+            _i21_read_asciiz(&vm->mem, _mp_seg_base(mp, &vm->regs.ds) + (u64)dx, &path[0], DOS_MAX_PATH);
+            i32 err = DOS_ERR_OK;
+            i32 h = fs_create_file(fs, &path[0], &err);
+            if (h < 0)
+            {
+                _i21_err(vm, err);
+            }
+            else
+            {
+                dos_set_r16(&vm->regs.rax, (u16)h);
+                _i21_ok(vm);
+            }
+            return;
+        }
+
+        // 3Dh: Open Existing File (DS:DX, AL = access mode)
+        if (ah == 0x3D)
+        {
+            u8 path[DOS_MAX_PATH];
+            _i21_read_asciiz(&vm->mem, _mp_seg_base(mp, &vm->regs.ds) + (u64)dx, &path[0], DOS_MAX_PATH);
+            i32 err = DOS_ERR_OK;
+            i32 h = fs_open(fs, &path[0], al, &err);
+            if (h < 0)
+            {
+                _i21_err(vm, err);
+            }
+            else
+            {
+                dos_set_r16(&vm->regs.rax, (u16)h);
+                _i21_ok(vm);
+            }
+            return;
+        }
+
+        // 3Eh: Close File Handle (BX)
+        if (ah == 0x3E)
+        {
+            i32 rc = fs_close(fs, (i32)bx);
+            if (rc != DOS_ERR_OK)
+            {
+                _i21_err(vm, rc);
+            }
+            else
+            {
+                _i21_ok(vm);
+            }
+            return;
+        }
+
+        // 3Fh: Read from File or Device (BX = handle, CX = count, DS:DX = dst)
+        if (ah == 0x3F)
+        {
+            if (bx >= DOS_MAX_HANDLES || fs->handles[bx].in_use == 0)
+            {
+                _i21_err(vm, DOS_ERR_INVALID_HANDLE);
+                return;
+            }
+            u64 dst_gpa = _mp_seg_base(mp, &vm->regs.ds) + (u64)dx;
+
+            if (fs->handles[bx].is_console == 1)
+            {
+                u32 count = 0;
+                while (count < (u32)cx && os_con_has_input(os))
+                {
+                    u8 ch = os_con_pop_input(os);
+                    gpa_write8(&vm->mem, dst_gpa + (u64)count, ch);
+                    count++;
+                    if (ch == '\r' || ch == '\n')
+                    {
+                        break;
+                    }
+                }
+                dos_set_r16(&vm->regs.rax, (u16)count);
+                _i21_ok(vm);
+                return;
+            }
+
+            // Direct zero-bounce copy from in-RAM handle buffer to guest RAM
+            dos_file_handle_t *fh = &fs->handles[bx];
+            if (fh->access_mode == DOS_OPEN_WRITE)
+            {
+                _i21_err(vm, DOS_ERR_ACCESS_DENIED);
+                return;
+            }
+            if (fh->is_console == 2 || cx == 0 || fh->pos >= fh->size || fh->data == nullptr)
+            {
+                dos_set_r16(&vm->regs.rax, 0);
+                _i21_ok(vm);
+                return;
+            }
+            u32 avail = fh->size - fh->pos;
+            u32 got = ((u32)cx < avail) ? (u32)cx : avail;
+            gpa_copy_in(&vm->mem, dst_gpa, fh->data + fh->pos, (u64)got);
+            fh->pos = fh->pos + got;
+            dos_set_r16(&vm->regs.rax, (u16)got);
+            _i21_ok(vm);
+            return;
+        }
+
+        // 40h: Write to File or Device (BX = handle, CX = count, DS:DX = src)
+        if (ah == 0x40)
+        {
+            if (bx >= DOS_MAX_HANDLES || fs->handles[bx].in_use == 0)
+            {
+                _i21_err(vm, DOS_ERR_INVALID_HANDLE);
+                return;
+            }
+            u64 src_gpa = _mp_seg_base(mp, &vm->regs.ds) + (u64)dx;
+
+            if (fs->handles[bx].is_console == 1)
+            {
+                for (u32 i = 0; i < (u32)cx; i++)
+                {
+                    os_con_write_byte(os, gpa_read8(&vm->mem, src_gpa + (u64)i));
+                }
+                dos_set_r16(&vm->regs.rax, cx);
+                _i21_ok(vm);
+                return;
+            }
+
+            // Direct zero-bounce copy from guest RAM directly into handle buffer (when in RAM)
+            i32 err = DOS_ERR_OK;
+            u8 *src_ptr = (cx > 0 && src_gpa < vm->mem.ram_size && (u64)cx <= vm->mem.ram_size - src_gpa)
+                ? (vm->mem.ram_base + src_gpa)
+                : nullptr;
+            if (cx == 0 || src_ptr != nullptr)
+            {
+                i32 wrote = fs_write(fs, (i32)bx, src_ptr, (u32)cx, &err);
+                if (wrote < 0)
+                {
+                    _i21_err(vm, err);
+                }
+                else
+                {
+                    dos_set_r16(&vm->regs.rax, (u16)wrote);
+                    _i21_ok(vm);
+                }
+                return;
+            }
+            u8 chunk_buf[512];
+            u32 total = 0;
+            while (total < (u32)cx)
+            {
+                u32 want = ((u32)cx - total > 512) ? 512 : ((u32)cx - total);
+                gpa_copy_out(&vm->mem, &chunk_buf[0], src_gpa + (u64)total, (u64)want);
+                i32 wrote = fs_write(fs, (i32)bx, &chunk_buf[0], want, &err);
+                if (wrote < 0)
+                {
+                    _i21_err(vm, err);
+                    return;
+                }
+                total = total + (u32)wrote;
+            }
+            dos_set_r16(&vm->regs.rax, (u16)total);
+            _i21_ok(vm);
+            return;
+        }
+
+        // 41h: Delete File (DS:DX)
+        if (ah == 0x41)
+        {
+            u8 path[DOS_MAX_PATH];
+            _i21_read_asciiz(&vm->mem, _mp_seg_base(mp, &vm->regs.ds) + (u64)dx, &path[0], DOS_MAX_PATH);
+            i32 rc = fs_delete(fs, &path[0]);
+            if (rc != DOS_ERR_OK)
+            {
+                _i21_err(vm, rc);
+            }
+            else
+            {
+                _i21_ok(vm);
+            }
+            return;
+        }
+
+        // 42h: LSEEK (BX = handle, AL = origin, CX:DX = offset -> DX:AX = new pos)
+        if (ah == 0x42)
+        {
+            i32 off = (i32)((((u32)cx) << 16) | (u32)dx);
+            i32 err = DOS_ERR_OK;
+            i64 pos = fs_lseek(fs, (i32)bx, off, al, &err);
+            if (pos < 0)
+            {
+                _i21_err(vm, err);
+            }
+            else
+            {
+                dos_set_r16(&vm->regs.rdx, (u16)((pos >> 16) & 0xFFFF));
+                dos_set_r16(&vm->regs.rax, (u16)(pos & 0xFFFF));
+                _i21_ok(vm);
+            }
+            return;
+        }
+
+        // 43h: Get / Set File Attributes (DS:DX)
+        if (ah == 0x43)
+        {
+            u8 path[DOS_MAX_PATH];
+            _i21_read_asciiz(&vm->mem, _mp_seg_base(mp, &vm->regs.ds) + (u64)dx, &path[0], DOS_MAX_PATH);
+            if (al == 0x00)
+            {
+                u16 attr = 0;
+                i32 rc = fs_get_attr(fs, &path[0], &attr);
+                if (rc != DOS_ERR_OK)
+                {
+                    _i21_err(vm, rc);
+                }
+                else
+                {
+                    dos_set_r16(&vm->regs.rcx, attr);
+                    _i21_ok(vm);
+                }
+            }
+            else if (al == 0x01)
+            {
+                if (c::fpfs_is_read_only() != 0)
+                {
+                    _i21_err(vm, DOS_ERR_WRITE_PROTECT);
+                }
+                else
+                {
+                    u16 attr = 0;
+                    i32 rc = fs_get_attr(fs, &path[0], &attr);
+                    if (rc != DOS_ERR_OK)
+                    {
+                        _i21_err(vm, rc);
+                    }
+                    else
+                    {
+                        _i21_ok(vm);
+                    }
+                }
+            }
+            else
+            {
+                _i21_err(vm, DOS_ERR_INVALID_FUNC);
+            }
+            return;
+        }
+
+        // 44h: IOCTL
+        if (ah == 0x44)
+        {
+            if (al == 0x00)
+            {
+                // 4400h: Get Device Information (BX = handle -> DX)
+                if (bx >= DOS_MAX_HANDLES || fs->handles[bx].in_use == 0)
+                {
+                    _i21_err(vm, DOS_ERR_INVALID_HANDLE);
+                    return;
+                }
+                u16 info = 0x0002; // Disk file on drive C: (bit 7 = 0)
+                if (fs->handles[bx].is_console == 1)
+                {
+                    // Character device CON (bit 7 = 1; bit 0 = STDIN, bit 1 = STDOUT)
+                    info = (bx == 0) ? 0x0081 : 0x0082;
+                }
+                else if (fs->handles[bx].is_console == 2)
+                {
+                    info = 0x0084; // NUL character device
+                }
+                dos_set_r16(&vm->regs.rdx, info);
+                dos_set_r16(&vm->regs.rax, info);
+                _i21_ok(vm);
+                return;
+            }
+            if (al == 0x01)
+            {
+                // 4401h: Set Device Information
+                if (bx >= DOS_MAX_HANDLES || fs->handles[bx].in_use == 0)
+                {
+                    _i21_err(vm, DOS_ERR_INVALID_HANDLE);
+                    return;
+                }
+                if (fs->handles[bx].is_console == 0)
+                {
+                    _i21_err(vm, DOS_ERR_INVALID_FUNC);
+                    return;
+                }
+                _i21_ok(vm);
+                return;
+            }
+            if (al == 0x06 || al == 0x07)
+            {
+                // 4406h/4407h: Get Input / Output Status (ready)
+                dos_set_r8_lo(&vm->regs.rax, 0xFF);
+                _i21_ok(vm);
+                return;
+            }
+            if (al == 0x08)
+            {
+                // 4408h: Check if Block Device Removable (BL: 0=default, 3=C:)
+                u8 drv = (u8)(bx & 0xFF);
+                if (drv == 0 || drv == 3)
+                {
+                    dos_set_r16(&vm->regs.rax, 0x0001); // Fixed (non-removable)
+                    _i21_ok(vm);
+                }
+                else
+                {
+                    _i21_err(vm, DOS_ERR_INVALID_DRIVE);
+                }
+                return;
+            }
+            if (al == 0x09)
+            {
+                // 4409h: Check if Block Device Remote (BL: 0=default, 3=C:)
+                u8 drv = (u8)(bx & 0xFF);
+                if (drv == 0 || drv == 3)
+                {
+                    dos_set_r16(&vm->regs.rdx, 0x0000); // Local drive
+                    _i21_ok(vm);
+                }
+                else
+                {
+                    _i21_err(vm, DOS_ERR_INVALID_DRIVE);
+                }
+                return;
+            }
+            if (al == 0x0A)
+            {
+                // 440Ah: Check if Handle is Remote
+                dos_set_r16(&vm->regs.rdx, 0x0000);
+                _i21_ok(vm);
+                return;
+            }
+            _i21_err(vm, DOS_ERR_INVALID_FUNC);
+            return;
+        }
+
+        // 45h: Duplicate File Handle (BX -> AX)
+        if (ah == 0x45)
+        {
+            i32 err = DOS_ERR_OK;
+            i32 nh = fs_dup_handle(fs, (i32)bx, -1, &err);
+            if (nh < 0)
+            {
+                _i21_err(vm, err);
+            }
+            else
+            {
+                dos_set_r16(&vm->regs.rax, (u16)nh);
+                _i21_ok(vm);
+            }
+            return;
+        }
+
+        // 46h: Force Duplicate File Handle (BX -> CX)
+        if (ah == 0x46)
+        {
+            i32 err = DOS_ERR_OK;
+            i32 nh = fs_dup_handle(fs, (i32)bx, (i32)cx, &err);
+            if (nh < 0)
+            {
+                _i21_err(vm, err);
+            }
+            else
+            {
+                _i21_ok(vm);
+            }
+            return;
+        }
+
+        // 47h: Get Current Directory (DL: 0=default, 3=C:, DS:SI = 64-byte buffer)
+        if (ah == 0x47)
+        {
+            if (dl != 0 && dl != 3)
+            {
+                _i21_err(vm, DOS_ERR_INVALID_DRIVE);
+                return;
+            }
+            u64 dst_gpa = _mp_seg_base(mp, &vm->regs.ds) + (vm->regs.rsi & 0xFFFF);
+            u32 i = 0;
+            while (i < 63 && fs->cwd[i] != 0)
+            {
+                gpa_write8(&vm->mem, dst_gpa + (u64)i, fs->cwd[i]);
+                i++;
+            }
+            gpa_write8(&vm->mem, dst_gpa + (u64)i, 0);
+            dos_set_r16(&vm->regs.rax, 0x0100);
+            _i21_ok(vm);
+            return;
+        }
+
+        // 48h: Allocate Conventional Memory (BX = paragraphs -> AX = segment)
+        if (ah == 0x48)
+        {
+            u16 max_avail = 0;
+            u16 seg = mcb_alloc(&vm->mem, mp, bx, mp->cur_psp_seg, &max_avail);
+            if (seg == 0)
+            {
+                dos_set_r16(&vm->regs.rbx, max_avail);
+                _i21_err(vm, DOS_ERR_NO_MEMORY);
+            }
+            else
+            {
+                dos_set_r16(&vm->regs.rax, seg);
+                _i21_ok(vm);
+            }
+            return;
+        }
+
+        // 49h: Free Conventional Memory (ES = segment)
+        if (ah == 0x49)
+        {
+            i32 rc = mcb_free(&vm->mem, vm->regs.es.selector);
+            if (rc != DOS_ERR_OK)
+            {
+                _i21_err(vm, rc);
+            }
+            else
+            {
+                _i21_ok(vm);
+            }
+            return;
+        }
+
+        // 4Ah: Resize Conventional Memory Block (ES = segment, BX = new paras)
+        if (ah == 0x4A)
+        {
+            u16 max_avail = 0;
+            i32 rc = mcb_resize(&vm->mem, vm->regs.es.selector, bx, &max_avail);
+            if (rc != DOS_ERR_OK)
+            {
+                dos_set_r16(&vm->regs.rbx, max_avail);
+                _i21_err(vm, rc);
+            }
+            else
+            {
+                _i21_ok(vm);
+            }
+            return;
+        }
+
+        // 4Bh: EXEC -- Load and Execute Program (AL = 00h, DS:DX = path, ES:BX = param block)
+        if (ah == 0x4B)
+        {
+            if (al != 0x00)
+            {
+                _i21_err(vm, DOS_ERR_INVALID_FUNC);
+                return;
+            }
+            u8 path[DOS_MAX_PATH];
+            _i21_read_asciiz(&vm->mem, _mp_seg_base(mp, &vm->regs.ds) + (u64)dx, &path[0], DOS_MAX_PATH);
+
+            u64 pb_gpa = _mp_seg_base(mp, &vm->regs.es) + (u64)bx;
+            u16 tail_off = gpa_read16(&vm->mem, pb_gpa + 2);
+            u16 tail_seg = gpa_read16(&vm->mem, pb_gpa + 4);
+
+            u8 cmdline[128];
+            cmdline[0] = 0;
+            if (tail_seg != 0 || tail_off != 0)
+            {
+                u64 tail_gpa = seg_off_to_gpa(tail_seg, tail_off);
+                u8 tlen = gpa_read8(&vm->mem, tail_gpa);
+                if (tlen > 126)
+                {
+                    tlen = 126;
+                }
+                u32 ci = 0;
+                for (u32 i = 0; i < (u32)tlen; i++)
+                {
+                    u8 ch = gpa_read8(&vm->mem, tail_gpa + 1 + (u64)i);
+                    if (ch == 0x0D || ch == 0x00)
+                    {
+                        break;
+                    }
+                    cmdline[ci] = ch;
+                    ci++;
+                }
+                cmdline[ci] = 0;
+            }
+
+            i32 rc = loader_exec_child(vm, fs, mp, os, &path[0], &cmdline[0]);
+            if (rc != DOS_ERR_OK)
+            {
+                _i21_err(vm, rc);
+            }
+            return;
+        }
+
+        // 4Ch: Terminate Process with Return Code (AL)
+        if (ah == 0x4C)
+        {
+            loader_exit_process(vm, mp, os, al);
+            return;
+        }
+
+        // 4Dh: Get Return Code of Child Process
+        if (ah == 0x4D)
+        {
+            dos_set_r16(&vm->regs.rax, os->last_exit_code);
+            os->last_exit_code = 0;
+            _i21_ok(vm);
+            return;
+        }
+
+        // 4Eh: FindFirst (DS:DX = pattern, CX = attr mask)
+        if (ah == 0x4E)
+        {
+            u8 pat[DOS_MAX_PATH];
+            _i21_read_asciiz(&vm->mem, _mp_seg_base(mp, &vm->regs.ds) + (u64)dx, &pat[0], DOS_MAX_PATH);
+            u64 dta_gpa = seg_off_to_gpa(mp->dta_seg, mp->dta_off);
+            i32 rc = fs_find_first(fs, &pat[0], cx, &vm->mem, dta_gpa);
+            if (rc != DOS_ERR_OK)
+            {
+                _i21_err(vm, rc);
+            }
+            else
+            {
+                _i21_ok(vm);
+            }
+            return;
+        }
+
+        // 4Fh: FindNext
+        if (ah == 0x4F)
+        {
+            u64 dta_gpa = seg_off_to_gpa(mp->dta_seg, mp->dta_off);
+            i32 rc = fs_find_next(fs, &vm->mem, dta_gpa);
+            if (rc != DOS_ERR_OK)
+            {
+                _i21_err(vm, rc);
+            }
+            else
+            {
+                _i21_ok(vm);
+            }
+            return;
+        }
+
+        // 50h: Set Current PSP (BX)
+        if (ah == 0x50)
+        {
+            mp->cur_psp_seg = bx;
+            return;
+        }
+
+        // 51h / 62h: Get Current PSP (-> BX)
+        if (ah == 0x51 || ah == 0x62)
+        {
+            dos_set_r16(&vm->regs.rbx, mp->cur_psp_seg);
+            return;
+        }
+
+        // 56h: Rename File (DS:DX = old, ES:DI = new)
+        if (ah == 0x56)
+        {
+            u8 old_path[DOS_MAX_PATH];
+            u8 new_path[DOS_MAX_PATH];
+            _i21_read_asciiz(&vm->mem, _mp_seg_base(mp, &vm->regs.ds) + (u64)dx, &old_path[0], DOS_MAX_PATH);
+            _i21_read_asciiz(&vm->mem, _mp_seg_base(mp, &vm->regs.es) + (vm->regs.rdi & 0xFFFF), &new_path[0], DOS_MAX_PATH);
+            i32 rc = fs_rename(fs, &old_path[0], &new_path[0]);
+            if (rc != DOS_ERR_OK)
+            {
+                _i21_err(vm, rc);
+            }
+            else
+            {
+                _i21_ok(vm);
+            }
+            return;
+        }
+
+        // 57h: Get / Set File Date and Time (BX = handle)
+        if (ah == 0x57)
+        {
+            if (bx >= DOS_MAX_HANDLES || fs->handles[bx].in_use == 0)
+            {
+                _i21_err(vm, DOS_ERR_INVALID_HANDLE);
+                return;
+            }
+            if (al == 0x00)
+            {
+                dos_set_r16(&vm->regs.rcx, 0x0000);
+                dos_set_r16(&vm->regs.rdx, 0x1821); // 1992-01-01
+                _i21_ok(vm);
+            }
+            else if (al == 0x01)
+            {
+                if (c::fpfs_is_read_only() != 0)
+                {
+                    _i21_err(vm, DOS_ERR_WRITE_PROTECT);
+                }
+                else
+                {
+                    _i21_ok(vm);
+                }
+            }
+            else
+            {
+                _i21_err(vm, DOS_ERR_INVALID_FUNC);
+            }
+            return;
+        }
+
+        // 58h: Get / Set Memory Allocation Strategy
+        if (ah == 0x58)
+        {
+            if (al == 0x00 || al == 0x02)
+            {
+                dos_set_r16(&vm->regs.rax, 0x0000);
+                _i21_ok(vm);
+            }
+            else if (al == 0x01 || al == 0x03)
+            {
+                _i21_ok(vm);
+            }
+            else
+            {
+                _i21_err(vm, DOS_ERR_INVALID_FUNC);
+            }
+            return;
+        }
+
+        // 5Bh: Create New File (DS:DX -- fails if file already exists)
+        if (ah == 0x5B)
+        {
+            u8 path[DOS_MAX_PATH];
+            _i21_read_asciiz(&vm->mem, _mp_seg_base(mp, &vm->regs.ds) + (u64)dx, &path[0], DOS_MAX_PATH);
+            i32 err = DOS_ERR_OK;
+            i32 h = fs_create_new_file(fs, &path[0], &err);
+            if (h < 0)
+            {
+                _i21_err(vm, err);
+            }
+            else
+            {
+                dos_set_r16(&vm->regs.rax, (u16)h);
+                _i21_ok(vm);
+            }
+            return;
+        }
+
+        // 67h: Set Handle Count (succeed cleanly for Watcom / DOS4GW extenders)
+        if (ah == 0x67)
+        {
+            _i21_ok(vm);
+            return;
+        }
+
+        // 68h: Commit / Flush File Handle (BX)
+        if (ah == 0x68)
+        {
+            i32 rc = fs_flush(fs, (i32)bx);
+            if (rc != DOS_ERR_OK)
+            {
+                _i21_err(vm, rc);
+            }
+            else
+            {
+                _i21_ok(vm);
+            }
+            return;
+        }
+
+        // Unimplemented INT 21h function
+        u8 ubuf[48];
+        c::snprintf(&ubuf[0], 48, "DOS:INT21:UNIMPL AH=0x%02x\r\n", (u32)ah);
+        c::dbg_log(&ubuf[0]);
+        _i21_err(vm, DOS_ERR_INVALID_FUNC);
+    }
+}
+
+#endif

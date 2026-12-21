@@ -1,0 +1,585 @@
+#ifndef MOSL_TOPBAR
+#define MOSL_TOPBAR
+
+// topbar.mosl -- MOSL TopBar status bar + clickable right-aligned widget tray
+//
+// Usage (in /init/00_sys_init.mosl or interactively in Fool):
+//
+//     void my_click() { c::fool_exec("clear();"); }
+//     topbar::widget_t w_clear = {
+//         .name     = "C",
+//         .icon     = (gfx::sprite_t *)0,
+//         .on_click = (u8 *)&my_click
+//     };
+//     topbar::install(&w_clear);
+//
+// Widgets stack leftward from the far-right edge in install order.
+// Reorder by changing install order. Icons auto-scale to bar height (FONT_CELL_H).
+// Clicking a widget invokes w->on_click() directly on the TopBar task;
+// inspect topbar::last_button / topbar::last_mods / topbar::last_widget if needed.
+// Popup/window widgets can spawn a task and call topbar::open_win(&w) or c::win_open(...).
+
+#include "/lib/c/all.mosl"
+#include "/lib/events.mosl"
+#include "/lib/gfx/assets.mosl"
+#include "/lib/gfx/window.mosl"
+
+#define TOPBAR_MAX_WIDGETS 16
+#define TOPBAR_BG          0xFF222244
+#define TOPBAR_SLOT_BG     0xFF333366
+#define TOPBAR_FG          0xFFFFFFFF
+#define TOPBAR_PAD         4
+#define TOPBAR_LINE_MAX    320
+#define TOPBAR_PAGE_SIZE   4096
+
+namespace topbar
+{
+
+struct _rtc_time_t {
+    u16 year;
+    u8  month;
+    u8  day;
+    u8  hour;
+    u8  minute;
+    u8  second;
+};
+
+struct widget_t {
+    u8            *name;       // label; first char drawn as fallback if icon == 0
+    gfx::sprite_t *icon;       // optional scalable sprite (alpha != 0 drawn over bar bg)
+    u8            *on_click;   // void (*fn)() invoked directly on row-0 click
+    u16            win_w;      // optional preferred window width  (for topbar::open_win)
+    u16            win_h;      // optional preferred window height (for topbar::open_win)
+    u16            win_style;  // optional WS_* style bitmask      (for topbar::open_win)
+    u16            x;          // computed slot X in TopBar (filled by topbar)
+    u16            w;          // computed slot width in TopBar (filled by topbar)
+    u16            _pad;
+};
+
+u64       _slots[TOPBAR_MAX_WIDGETS];
+u32       count = 0;
+
+//# Get installed widget pointer at slot index (0 = rightmost).
+widget_t *get(u32 idx)
+{
+    if (idx >= count || idx >= TOPBAR_MAX_WIDGETS)
+    {
+        return (widget_t *)0;
+    }
+    return (widget_t *)_slots[idx];
+}
+
+u8        last_button = 0;
+u8        last_mods   = 0;
+widget_t *last_widget = (widget_t *)0;
+
+canvas_t *_bar_canvas      = (canvas_t *)0;
+u8        _prev_line[TOPBAR_LINE_MAX];
+u8        _bar_initialized = 0;
+u8        _stats_first     = 1;
+u8        _stats_force     = 0;
+u8        _tray_dirty      = 1;
+u64       _prev_comp_runs  = 0;
+u32       _last_comp_rps   = 0;
+u64       _last_stat_ms    = 0;
+u16       _tray_left_x     = 0;
+u16       _prev_tray_x     = 0;
+
+void _relayout()
+{
+    u16 bar_w = c::con_get_screen_width();
+    u16 bar_h = (u16)c::font_cell_h();
+    if (_bar_canvas)
+    {
+        bar_w = _bar_canvas->w;
+        bar_h = _bar_canvas->h;
+    }
+    if (bar_h == 0)
+    {
+        bar_h = 13;
+    }
+
+    i32 cur_x = (i32)bar_w;
+    for (u32 i = 0; i < count; i++)
+    {
+        widget_t *w = (widget_t *)_slots[i];
+        u16 sw = bar_h;
+        if (w && w->icon && w->icon->w > 0 && w->icon->h > 0)
+        {
+            u32 scaled_w = ((u32)w->icon->w * (u32)bar_h + ((u32)w->icon->h / 2)) / (u32)w->icon->h;
+            if (scaled_w < (u32)bar_h)
+            {
+                scaled_w = (u32)bar_h;
+            }
+            if (scaled_w > (u32)bar_h * 3)
+            {
+                scaled_w = (u32)bar_h * 3;
+            }
+            sw = (u16)scaled_w;
+        }
+
+        cur_x -= (i32)TOPBAR_PAD + (i32)sw;
+        if (cur_x < 0)
+        {
+            cur_x = 0;
+        }
+        if (w)
+        {
+            w->x = (u16)cur_x;
+            w->w = sw;
+        }
+    }
+
+    if (count > 0)
+    {
+        i32 left = cur_x - (i32)TOPBAR_PAD;
+        _tray_left_x = (left > 0) ? (u16)left : 0;
+    }
+    else
+    {
+        _tray_left_x = bar_w;
+    }
+}
+
+void _blit_icon_scaled(canvas_t *dst, gfx::sprite_t *spr, u32 dx, u32 dy, u32 dw, u32 dh)
+{
+    if (!dst || !dst->buf || !spr || !spr->pixels || spr->w == 0 || spr->h == 0 || dw == 0 || dh == 0)
+    {
+        return;
+    }
+
+    u32 cw = (u32)dst->w;
+    u32 ch = (u32)dst->h;
+    u32 stride = (u32)dst->stride;
+    u32 sw = (u32)spr->w;
+    u32 sh = (u32)spr->h;
+
+    for (u32 py = 0; py < dh; py++)
+    {
+        u32 ty = dy + py;
+        if (ty >= ch)
+        {
+            break;
+        }
+        u32 sy = (py * sh) / dh;
+        u32 src_row = sy * sw;
+        u32 dst_row = ty * stride;
+        for (u32 px = 0; px < dw; px++)
+        {
+            u32 tx = dx + px;
+            if (tx >= cw)
+            {
+                break;
+            }
+            u32 sx = (px * sw) / dw;
+            u32 col = spr->pixels[src_row + sx];
+            if (((col >> 24) & 0xFF) != 0)
+            {
+                dst->buf[dst_row + tx] = col;
+            }
+        }
+    }
+}
+
+//# Request a tray repaint on the TopBar task (safe to call from any task).
+void dirty()
+{
+    _tray_dirty = 1;
+    u8 *tb = c::event_get_topbar_task();
+    if (tb)
+    {
+        c::msg_post(tb, 1, 0, 0);
+    }
+}
+
+//# Install a widget into the right-aligned TopBar tray (replaces in place if same pointer/name).
+i32 install(widget_t *w)
+{
+    if (!w)
+    {
+        return -1;
+    }
+
+    for (u32 i = 0; i < count; i++)
+    {
+        widget_t *cur = (widget_t *)_slots[i];
+        if (cur == w || (cur && w->name && cur->name && c::strcmp(cur->name, w->name) == 0))
+        {
+            _slots[i] = (u64)w;
+            _relayout();
+            dirty();
+            return (i32)i;
+        }
+    }
+
+    if (count >= TOPBAR_MAX_WIDGETS)
+    {
+        return -1;
+    }
+
+    u32 idx = count;
+    _slots[idx] = (u64)w;
+    count++;
+    _relayout();
+    dirty();
+    return (i32)idx;
+}
+
+//# Remove an installed widget from the TopBar tray.
+i32 remove(widget_t *w)
+{
+    if (!w)
+    {
+        return -1;
+    }
+
+    for (u32 i = 0; i < count; i++)
+    {
+        widget_t *cur = (widget_t *)_slots[i];
+        if (cur == w || (cur && w->name && cur->name && c::strcmp(cur->name, w->name) == 0))
+        {
+            for (u32 j = i + 1; j < count; j++)
+            {
+                _slots[j - 1] = _slots[j];
+            }
+            count--;
+            _slots[count] = 0;
+            _relayout();
+            dirty();
+            return 0;
+        }
+    }
+
+    return -1;
+}
+
+//# Convenience helper: open a window anchored below widget w using w's configured size/style.
+u8 *open_win(widget_t *w)
+{
+    u16 ww = (w && w->win_w > 0) ? w->win_w : 240;
+    u16 wh = (w && w->win_h > 0) ? w->win_h : 160;
+    u16 style = w ? w->win_style : WS_DEFAULT;
+    u16 bar_h = (u16)c::font_cell_h();
+
+    if (!w)
+    {
+        return c::win_open(WM_POS_CASCADE, WM_POS_CASCADE, ww, wh, style);
+    }
+
+    i32 px = (i32)w->x + (i32)w->w - (i32)ww;
+    if (px < 0)
+    {
+        px = 0;
+    }
+    return c::win_open((u16)px, bar_h, ww, wh, style);
+}
+
+u8 _render_stats(u64 now_ms)
+{
+    if (!_bar_canvas)
+    {
+        return 0;
+    }
+
+    u32 cell_w = c::font_cell_w();
+    if (cell_w == 0)
+    {
+        cell_w = 7;
+    }
+    u32 max_cols = (u32)_tray_left_x / cell_w;
+    if (max_cols > TOPBAR_LINE_MAX - 1)
+    {
+        max_cols = TOPBAR_LINE_MAX - 1;
+    }
+
+    _rtc_time_t t;
+    c::rtc_read((u8 *)&t);
+
+    u64 free_bytes = c::pmm_free_pages() * (u64)TOPBAR_PAGE_SIZE;
+    u32 cpu = c::pit_cpu_usage();
+
+    u64 comp_runs = c::compositor_stat_runs();
+    if (_stats_first)
+    {
+        _last_comp_rps = 0;
+        _prev_comp_runs = comp_runs;
+        _last_stat_ms = now_ms;
+        _stats_first = 0;
+    }
+    else if ((now_ms - _last_stat_ms) >= 450)
+    {
+        u64 dt = now_ms - _last_stat_ms;
+        _last_comp_rps = (u32)(((comp_runs - _prev_comp_runs) * 1000) / dt);
+        _prev_comp_runs = comp_runs;
+        _last_stat_ms = now_ms;
+    }
+    u32 comp_rps = _last_comp_rps;
+
+    u64 up = c::pit_get_uptime_secs();
+    u64 h  = up / 3600;
+    u64 m  = (up % 3600) / 60;
+    u64 s  = up % 60;
+
+    u8 line[TOPBAR_LINE_MAX];
+    i32 cap = TOPBAR_LINE_MAX;
+    i32 len = 0;
+
+    i32 n = c::snprintf(line + len, (u64)(cap - len), " %04u-%02u-%02u",
+                        (u64)t.year, (u64)t.month, (u64)t.day);
+    if (n > 0)
+    {
+        len += n;
+    }
+    if (len < cap)
+    {
+        n = c::snprintf(line + len, (u64)(cap - len), " %02u:%02u:%02u",
+                        (u64)t.hour, (u64)t.minute, (u64)t.second);
+        if (n > 0)
+        {
+            len += n;
+        }
+    }
+    if (len < cap)
+    {
+        n = c::snprintf(line + len, (u64)(cap - len),
+                        "  |  %llu bytes free  |  CPU %u%%  |  comp %u/s",
+                        free_bytes, (u64)cpu, (u64)comp_rps);
+        if (n > 0)
+        {
+            len += n;
+        }
+    }
+    if (len < cap)
+    {
+        n = c::snprintf(line + len, (u64)(cap - len), "  |  up %lu:%02lu:%02lu", h, m, s);
+        if (n > 0)
+        {
+            len += n;
+        }
+    }
+    if (len >= cap)
+    {
+        len = cap - 1;
+    }
+
+    while (len < (i32)max_cols && len < cap - 1)
+    {
+        line[len++] = ' ';
+    }
+    line[len] = 0;
+
+    u8 changed = 0;
+    for (u32 i = 0; i < max_cols && line[i] != 0; i++)
+    {
+        if (_prev_line[i] == line[i])
+        {
+            continue;
+        }
+        c::canvas_glyph((u8 *)_bar_canvas, i, 0, line[i], TOPBAR_FG, TOPBAR_BG);
+        _prev_line[i] = line[i];
+        changed = 1;
+    }
+
+    return changed;
+}
+
+void _render_tray()
+{
+    if (!_bar_canvas)
+    {
+        return;
+    }
+
+    _relayout();
+
+    u32 cell_w = c::font_cell_w();
+    if (cell_w == 0)
+    {
+        cell_w = 7;
+    }
+    u32 max_cols = (u32)_tray_left_x / cell_w;
+    u32 clear_x = max_cols * cell_w;
+    u32 wipe_x = clear_x;
+    if (_prev_tray_x < wipe_x)
+    {
+        wipe_x = (u32)_prev_tray_x;
+        _stats_force = 1;
+    }
+
+    if (wipe_x < (u32)_bar_canvas->w)
+    {
+        c::canvas_fill_rect((u8 *)_bar_canvas, wipe_x, 0,
+                            (u32)_bar_canvas->w - wipe_x, (u32)_bar_canvas->h,
+                            TOPBAR_BG);
+    }
+
+    u32 wipe_col = wipe_x / cell_w;
+    for (u32 ci = wipe_col; ci < TOPBAR_LINE_MAX; ci++)
+    {
+        _prev_line[ci] = 0;
+    }
+    _prev_tray_x = (u16)clear_x;
+
+    for (u32 i = 0; i < count; i++)
+    {
+        widget_t *w = (widget_t *)_slots[i];
+        if (!w || w->w == 0)
+        {
+            continue;
+        }
+        if (w->icon && w->icon->pixels && w->icon->w > 0 && w->icon->h > 0)
+        {
+            _blit_icon_scaled(_bar_canvas, w->icon, (u32)w->x, 0, (u32)w->w, (u32)_bar_canvas->h);
+        }
+        else
+        {
+            u8 ch = '?';
+            if (w->name && w->name[0] != 0)
+            {
+                ch = w->name[0];
+            }
+            c::canvas_fill_rect((u8 *)_bar_canvas, (u32)w->x, 0,
+                                (u32)w->w, (u32)_bar_canvas->h, TOPBAR_SLOT_BG);
+            u32 gx = (u32)w->x;
+            if ((u32)w->w > cell_w)
+            {
+                gx += ((u32)w->w - cell_w) / 2;
+            }
+            c::canvas_glyph_px((u8 *)_bar_canvas, gx, 0, ch, TOPBAR_FG, TOPBAR_SLOT_BG);
+        }
+    }
+}
+
+void _handle_click(i16 mx, i16 my, u8 button, u8 mods)
+{
+    if (!_bar_canvas || my < 0 || my >= (i16)_bar_canvas->h)
+    {
+        return;
+    }
+
+    for (u32 i = 0; i < count; i++)
+    {
+        widget_t *w = (widget_t *)_slots[i];
+        if (!w)
+        {
+            continue;
+        }
+        i32 x0 = (i32)w->x;
+        i32 x1 = x0 + (i32)w->w;
+        if ((i32)mx >= x0 && (i32)mx < x1)
+        {
+            last_button = button;
+            last_mods = mods;
+            last_widget = w;
+            u8 *fn = w->on_click;
+            if (fn)
+            {
+                fn();
+            }
+            return;
+        }
+    }
+}
+
+void entry()
+{
+    c::event_set_topbar_task(c::task_current());
+
+    u16 screen_w = c::con_get_screen_width();
+    u16 bar_h = (u16)c::font_cell_h();
+    _bar_canvas = (canvas_t *)c::canvas_new(0, 0, screen_w, bar_h, WM_TOPBAR_Z);
+    if (!_bar_canvas)
+    {
+        return;
+    }
+
+    _bar_initialized = 0;
+    _stats_first = 1;
+    _stats_force = 0;
+    _tray_dirty = 1;
+    _prev_comp_runs = c::compositor_stat_runs();
+    _last_comp_rps = 0;
+    _last_stat_ms = c::pit_get_uptime_ms();
+    _prev_tray_x = screen_w;
+    for (u32 i = 0; i < TOPBAR_LINE_MAX; i++)
+    {
+        _prev_line[i] = 0;
+    }
+
+    c::task_wake_timer_add(500, 0);
+
+    for (;;)
+    {
+        event_t ev;
+        while (c::event_poll_mask(c::task_events(), 0xFFFFFFFF, (u8 *)&ev) != EV_NONE)
+        {
+            if (ev.type == EV_MOUSE_BUTTON && ev.payload.mouse_buttons.pressed != 0)
+            {
+                _handle_click(ev.payload.mouse_buttons.x,
+                              ev.payload.mouse_buttons.y,
+                              ev.payload.mouse_buttons.button,
+                              ev.payload.mouse_buttons.modifiers);
+            }
+        }
+
+        u64 now_ms = c::pit_get_uptime_ms();
+        u8 need_present = 0;
+
+        if (!_bar_initialized)
+        {
+            c::canvas_fill_rect((u8 *)_bar_canvas, 0, 0,
+                                (u32)_bar_canvas->w, (u32)_bar_canvas->h, TOPBAR_BG);
+            _relayout();
+            _bar_initialized = 1;
+            _tray_dirty = 1;
+            need_present = 1;
+        }
+
+        if (_tray_dirty != 0)
+        {
+            _render_tray();
+            _tray_dirty = 0;
+            need_present = 1;
+        }
+
+        if (_stats_first || _stats_force || (now_ms - _last_stat_ms) >= 450)
+        {
+            _stats_force = 0;
+            if (_render_stats(now_ms) != 0)
+            {
+                need_present = 1;
+            }
+        }
+
+        if (need_present != 0)
+        {
+            c::canvas_present((u8 *)_bar_canvas);
+        }
+
+        c::task_sleep();
+    }
+}
+
+//# Spawn the MOSL TopBar task and register it synchronously as the row-0 target.
+i32 start()
+{
+    if (c::event_get_topbar_task())
+    {
+        return 0;
+    }
+
+    i32 tid = c::task_create("TopBar", (u8 *)&entry);
+    if (tid > 0)
+    {
+        u8 *t = c::task_find((u32)tid);
+        if (t)
+        {
+            c::event_set_topbar_task(t);
+        }
+    }
+    return tid;
+}
+
+} // namespace topbar
+
+#endif

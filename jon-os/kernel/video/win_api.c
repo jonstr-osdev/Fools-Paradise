@@ -124,6 +124,53 @@ window_t *win_create(uint16_t w, uint16_t h)
     return (0);
 }
 
+/* ---- win_open (configurable position + WS_* style) ---- */
+
+window_t *win_open(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint16_t style)
+{
+    task_t *self = task_current();
+    if (!self)
+    {
+        return (0);
+    }
+
+    task_t *wm = event_get_wm_task();
+    if (!wm)
+    {
+        return (0);
+    }
+
+    int64_t arg1 = (int64_t)(((uint64_t)style << 32) | (uint64_t)self->id);
+    int64_t arg2 = (int64_t)(((uint64_t)x << 48) | ((uint64_t)y << 32) |
+                             ((uint64_t)w << 16) | (uint64_t)h);
+    msg_post(wm, MSG_WM_OPEN_WINDOW, arg1, arg2);
+
+    ev_msg_t reply;
+    if (_win_wait_reply(self, MSG_WM_WINDOW_CREATED, 0, false, &reply) == 0)
+    {
+        window_t *win = (window_t *)(uint64_t)reply.arg1;
+        bool prev_dead = (self->window != (0) &&
+                          ((self->window->flags & WF_CLOSE_REQUESTED) ||
+                           !(self->window->flags & WF_VISIBLE)));
+        if (win && self->id != 1 &&
+            (self->window == (0) || self->window == win || prev_dead))
+        {
+            self->window = win;
+            if (task_is_default_sink(self->sink[TASK_CHAN_OUT].emit))
+            {
+                self->sink[TASK_CHAN_OUT].emit = win_sink_emit;
+            }
+            if (task_is_default_sink(self->sink[TASK_CHAN_ERR].emit))
+            {
+                self->sink[TASK_CHAN_ERR].emit = win_sink_emit;
+            }
+        }
+        return win;
+    }
+
+    return (0);
+}
+
 /* ---- win_canvas ---- */
 
 canvas_t *win_canvas(window_t *win)
@@ -227,6 +274,15 @@ void win_set_always_on_top(window_t *win, int enabled)
     int64_t arg1 = ((int64_t)self->id << 32) | (int64_t)win_id;
     msg_post(wm, MSG_WM_SET_TOPMOST, arg1, (int64_t)enabled);
     _win_wait_ack(self, win_id);
+}
+
+void win_set_border(window_t *win, int enabled)
+{
+    if (!win)
+    {
+        return;
+    }
+    wm_set_border(win, enabled);
 }
 
 void win_destroy_id(uint32_t win_id)

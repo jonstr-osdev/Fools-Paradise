@@ -1101,6 +1101,7 @@ MOSL_EXPORT_SIG(frame_present,      "(ptr canvas) -> U0");
 MOSL_EXPORT_SIG(frame_wait_until,   "(u64 deadline_us) -> U0");
 MOSL_EXPORT_NAMED("browse", wrap_browse, "() -> U0");
 MOSL_EXPORT_NAMED("popup",  wrap_popup,  "(str code) -> i32");
+MOSL_EXPORT_SIG(fool_exec,  "(str line) -> i32");
 
 /* ---- PMT callback: blocking keyboard input for the JIT REPL ---- */
 
@@ -1123,6 +1124,55 @@ int fool_queue_repl_line(const char *line)
     _fool_injected_line[sizeof(_fool_injected_line) - 1] = '\0';
     _fool_injected_ready = 1;
     return 0;
+}
+
+int fool_exec(const char *line)
+{
+    if (!line || !line[0])
+    {
+        return -1;
+    }
+
+    char buf[FOOL_PMT_MAX];
+    size_t len = strlen(line);
+    if (len >= sizeof(buf) - 1)
+    {
+        len = sizeof(buf) - 2;
+    }
+    memcpy(buf, line, len);
+    if (len == 0 || buf[len - 1] != '\n')
+    {
+        buf[len++] = '\n';
+    }
+    buf[len] = '\0';
+
+    if (fool_queue_repl_line(buf) < 0)
+    {
+        return -1;
+    }
+
+    task_t *fool = task_find(1);
+    if (fool)
+    {
+        msg_post(fool, MSG_FOOL_EXEC, 0, 0);
+    }
+    return 0;
+}
+
+static char *_fool_consume_injected(void)
+{
+    size_t len = strlen(_fool_injected_line);
+    char *out = (char *)malloc(len + 1);
+
+    if (!out)
+    {
+        return (0);
+    }
+
+    memcpy(out, _fool_injected_line, len + 1);
+    _fool_injected_line[0] = '\0';
+    _fool_injected_ready = 0;
+    return out;
 }
 
 /* history ring (Ctrl+Up / Ctrl+Down) */
@@ -1307,6 +1357,11 @@ static void _pmt_next_event(event_t *out, bool pass_scroll)
             if (ev.msg.code == MSG_WM_WINDOW_DESTROYED && ev.msg.arg1 != 0)
             {
                 win_destroy_id((uint32_t)ev.msg.arg1);
+            }
+            else if (ev.msg.code == MSG_FOOL_EXEC && !pass_scroll)
+            {
+                *out = ev;
+                return;
             }
             continue;
         }
@@ -2566,18 +2621,7 @@ static char *fool_pmt(void *userdata)
     _editing_note = false;
     if (_fool_injected_ready)
     {
-        size_t len = strlen(_fool_injected_line);
-        char *out = (char *)malloc(len + 1);
-
-        if (!out)
-        {
-            return (0);
-        }
-
-        memcpy(out, _fool_injected_line, len + 1);
-        _fool_injected_line[0] = '\0';
-        _fool_injected_ready = 0;
-        return out;
+        return _fool_consume_injected();
     }
 
     if (event_get_focused() == task_current())
@@ -2608,6 +2652,19 @@ static char *fool_pmt(void *userdata)
     {
         event_t ev;
         _pmt_next_key(&ev);
+
+        if (ev.type == EV_MSG && ev.msg.code == MSG_FOOL_EXEC && _fool_injected_ready)
+        {
+            if (_pmt_buf[0])
+            {
+                strcpy(_screen_draft, _pmt_buf);
+                _screen_cursor = _pmt_idx;
+            }
+            con_scroll_fwd(0xFFFFFFFFu);
+            _pmt_set_cursor_clamped(0, pmt_row);
+            con_clear_row_from(0);
+            return _fool_consume_injected();
+        }
 
         uint8_t  sc      = ev.key.scancode;
         char     ch      = ev.key.ascii;
@@ -3322,7 +3379,10 @@ void fool_entry(void)
 
     /* spawn Fool's children */
     task_create("Compositor", compositor_entry);
-    task_create("TopBar", topbar_entry);
+    if (!event_get_topbar_task())
+    {
+        task_create("TopBar", topbar_entry);
+    }
     task_create("WM", wm_entry);
 
     //bad idea

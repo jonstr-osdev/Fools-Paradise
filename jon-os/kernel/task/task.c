@@ -100,6 +100,17 @@ static void _sleep_timer_cb(void *ctx)
     task_wake(t);
 }
 
+static void _wake_task_timer_cb(void *ctx)
+{
+    uint32_t tid = (uint32_t)(uintptr_t)ctx;
+    task_t *t = task_find(tid);
+
+    if (t)
+    {
+        task_wake(t);
+    }
+}
+
 static void _free_pending(void)
 {
     uint64_t flags = cpu_save_cli();
@@ -216,6 +227,12 @@ static void _teardown_task_resources(task_t *t)
 
     /* (3) remove any software timers owned by this task */
     timer_remove_for_task(t->id);
+
+    /* clear topbar event target if this task owned it */
+    if (event_get_topbar_task() == t)
+    {
+        event_set_topbar_task((0));
+    }
 
     /* (4) execute registered hardware quiesce writes before freeing DMA */
     for (uint8_t i = 0; i < t->hw_quiesce_count; i++)
@@ -652,6 +669,19 @@ void task_sleep_until(uint64_t deadline_us)
     }
 
     task_sleep_us(deadline_us - now);
+}
+
+int task_wake_timer_add(uint32_t interval_ms, int oneshot)
+{
+    task_t *self = task_current();
+
+    if (!self)
+    {
+        return -1;
+    }
+
+    return timer_add(_wake_task_timer_cb, (void *)(uintptr_t)self->id,
+                     interval_ms, oneshot);
 }
 
 void task_wake(task_t *t)

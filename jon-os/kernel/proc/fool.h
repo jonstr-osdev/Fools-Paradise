@@ -16,11 +16,13 @@
 #define FOOL_MOSL_INTEROP_FUN    HTT_FUN
 #define FOOL_MOSL_INTEROP_GLOBAL HTT_GLBL_VAR
 #define FOOL_MOSL_INTEROP_DEFINE HTT_GLBL_VAR
+#define MSG_FOOL_EXEC            300
 
 void fool_entry(void);
 
 void *fool_get_mosl_interop(const char *name, u64 type);
 
 int fool_queue_repl_line(const char *line);
+int fool_exec(const char *line);
 
 #endif /* FOOL_H */

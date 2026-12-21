@@ -11,6 +11,7 @@
 #include "video/console.h"
 #include "video/color.h"
 #include "video/font_scale.h"
+#include "video/wm.h"
 #include "arch/rtc.h"
 #include "arch/pit.h"
 #include "arch/asm.h"
@@ -122,7 +123,7 @@ void topbar_entry(void)
     _bar_task = task_current();
 
     uint16_t screen_w = con_get_screen_width();
-    _bar_canvas = canvas_new(0, 0, screen_w, FONT_CELL_H, 200);
+    _bar_canvas = canvas_new(0, 0, screen_w, FONT_CELL_H, WM_TOPBAR_Z);
 
     timer_add(topbar_timer_cb, (0), 500, 0);
 

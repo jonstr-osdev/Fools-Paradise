@@ -1,0 +1,1725 @@
+// ================================================================
+// dos/os/fs_fpfs.mosl -- FPFS-backed DOS C:\ filesystem bridge,
+// 8.3 normalization, wildcard matcher, DTA FindFirst/FindNext,
+// buffered handle table (ADR-0003), and strict read-only fence
+// ================================================================
+
+#ifndef MOSL_DOS_FS_FPFS
+#define MOSL_DOS_FS_FPFS
+
+#include "/projects/dos/types.mosl"
+#include "/projects/dos/hv/guest_mem.mosl"
+
+// ---- FPFS dirent flag constants (matching kernel/fs/fpfs.h) ----
+#define DOS_FPFS_FLAG_VALID     0x01
+#define DOS_FPFS_FLAG_DIR       0x02
+#define DOS_FPFS_FLAG_DELETED   0x80
+#define DOS_FPFS_SECTOR_SIZE    512
+
+#define DOS_FIND_MAX_ENTRIES    128
+#define DOS_FS_PMM_THRESHOLD    65536
+
+// ---- DOS file attributes ----
+#define DOS_ATTR_READONLY       0x01
+#define DOS_ATTR_HIDDEN         0x02
+#define DOS_ATTR_SYSTEM         0x04
+#define DOS_ATTR_VOLUME         0x08
+#define DOS_ATTR_DIRECTORY      0x10
+#define DOS_ATTR_ARCHIVE        0x20
+
+// ---- DOS open access modes ----
+#define DOS_OPEN_READ           0
+#define DOS_OPEN_WRITE          1
+#define DOS_OPEN_RDWR           2
+
+// ---- DOS seek origins ----
+#define DOS_SEEK_SET            0
+#define DOS_SEEK_CUR            1
+#define DOS_SEEK_END            2
+
+// ---- Open file handle descriptor ----
+struct dos_file_handle_t {
+    u32 in_use;
+    u32 is_console;
+    u32 access_mode;
+    u32 dirty;
+    u32 pos;
+    u32 size;
+    u32 cap;
+    u32 is_pmm;
+    u64 pmm_pages;
+    u8 *data;
+    u32 dir_lba;
+    u32 dir_secs;
+    u8  name[64];
+    u8  full_path[DOS_MAX_PATH];
+};
+
+// ---- FindFirst / FindNext enumeration state ----
+struct dos_find_state_t {
+    u32 active;
+    u32 count;
+    u32 index;
+    u32 attr_mask;
+    u8  pattern[16];
+    dos_fpfs_dirent_t *entries;
+};
+
+// ---- DOS filesystem state ----
+struct dos_fs_t {
+    u8  root_dir[DOS_MAX_PATH];
+    u8  cwd[DOS_MAX_PATH];
+    u8  cur_drive;
+    u8  _pad0[3];
+    dos_file_handle_t  handles[DOS_MAX_HANDLES];
+    dos_find_state_t   find;
+    dos_fpfs_dirent_t *scan_buf;
+};
+
+namespace dos
+{
+    u8 _fs_toupper(u8 ch)
+    {
+        if (ch >= 'a' && ch <= 'z')
+        {
+            return (u8)(ch - ('a' - 'A'));
+        }
+        return ch;
+    }
+
+    i32 _fs_strcasecmp(u8 *a, u8 *b)
+    {
+        u32 i = 0;
+        while (a[i] != 0 && b[i] != 0)
+        {
+            u8 ca = _fs_toupper(a[i]);
+            u8 cb = _fs_toupper(b[i]);
+            if (ca != cb)
+            {
+                return (i32)ca - (i32)cb;
+            }
+            i++;
+        }
+        return (i32)_fs_toupper(a[i]) - (i32)_fs_toupper(b[i]);
+    }
+
+    void _fs_str_copy(u8 *dst, u8 *src, u32 max_len)
+    {
+        if (dst == nullptr || max_len == 0)
+        {
+            return;
+        }
+        if (src == nullptr)
+        {
+            dst[0] = 0;
+            return;
+        }
+        u32 i = 0;
+        while (i + 1 < max_len && src[i] != 0)
+        {
+            dst[i] = src[i];
+            i++;
+        }
+        dst[i] = 0;
+    }
+
+    void _fs_handle_buf_free(dos_file_handle_t *h)
+    {
+        if (h == nullptr || h->data == nullptr)
+        {
+            return;
+        }
+        if (h->is_pmm != 0 && h->pmm_pages > 0)
+        {
+            c::pmm_free_bulk(h->data, h->pmm_pages);
+        }
+        else
+        {
+            c::free(h->data);
+        }
+        h->data = nullptr;
+        h->cap = 0;
+        h->is_pmm = 0;
+        h->pmm_pages = 0;
+    }
+
+    i32 _fs_handle_buf_alloc(dos_file_handle_t *h, u32 min_cap)
+    {
+        u32 want = min_cap;
+        if (want < 256)
+        {
+            want = 256;
+        }
+
+        if (want > DOS_FS_PMM_THRESHOLD)
+        {
+            u64 pages = ((u64)want + DOS_PAGE_SIZE - 1) / DOS_PAGE_SIZE;
+            u8 *p = c::pmm_alloc_pages(pages);
+            if (p == nullptr)
+            {
+                return -1;
+            }
+            c::memset(p, 0, pages * DOS_PAGE_SIZE);
+            h->data = p;
+            h->cap = (u32)(pages * DOS_PAGE_SIZE);
+            h->is_pmm = 1;
+            h->pmm_pages = pages;
+            return 0;
+        }
+
+        u8 *p = c::malloc((u64)want);
+        if (p == nullptr)
+        {
+            return -1;
+        }
+        c::memset(p, 0, (u64)want);
+        h->data = p;
+        h->cap = want;
+        h->is_pmm = 0;
+        h->pmm_pages = 0;
+        return 0;
+    }
+
+    i32 _fs_fail(i32 *out_err, i32 err)
+    {
+        if (out_err != nullptr) { *out_err = err; }
+        return -1;
+    }
+
+    i32 _fs_handle_buf_grow(dos_file_handle_t *h, u32 need_cap)
+    {
+        if (need_cap <= h->cap && h->data != nullptr) { return 0; }
+
+        u32 new_cap = (h->cap > 0) ? h->cap : 256;
+        while (new_cap < need_cap)
+        {
+            new_cap = (new_cap < 1048576) ? (new_cap * 2) : (new_cap + 1048576);
+            if (new_cap < need_cap && new_cap > 0x40000000)
+            {
+                new_cap = need_cap;
+                break;
+            }
+        }
+
+        dos_file_handle_t tmp;
+        c::memset((u8 *)&tmp, 0, sizeof(dos_file_handle_t));
+        if (_fs_handle_buf_alloc(&tmp, new_cap) != 0) { return -1; }
+        if (h->data != nullptr && h->size > 0)
+        {
+            c::memcpy(tmp.data, h->data, (u64)h->size);
+        }
+        _fs_handle_buf_free(h);
+        h->data      = tmp.data;
+        h->cap       = tmp.cap;
+        h->is_pmm    = tmp.is_pmm;
+        h->pmm_pages = tmp.pmm_pages;
+        return 0;
+    }
+
+    dos_fs_t *fs_create(u8 *root_dir)
+    {
+        dos_fs_t *fs = (dos_fs_t *)c::malloc(sizeof(dos_fs_t));
+        if (fs == nullptr)
+        {
+            return nullptr;
+        }
+        c::memset((u8 *)fs, 0, sizeof(dos_fs_t));
+
+        fs->find.entries = (dos_fpfs_dirent_t *)c::malloc(sizeof(dos_fpfs_dirent_t) * DOS_FIND_MAX_ENTRIES);
+        fs->scan_buf = (dos_fpfs_dirent_t *)c::malloc(sizeof(dos_fpfs_dirent_t) * DOS_FIND_MAX_ENTRIES);
+        if (fs->find.entries == nullptr || fs->scan_buf == nullptr)
+        {
+            if (fs->find.entries != nullptr)
+            {
+                c::free((u8 *)fs->find.entries);
+            }
+            if (fs->scan_buf != nullptr)
+            {
+                c::free((u8 *)fs->scan_buf);
+            }
+            c::free((u8 *)fs);
+            return nullptr;
+        }
+        c::memset((u8 *)fs->find.entries, 0, sizeof(dos_fpfs_dirent_t) * DOS_FIND_MAX_ENTRIES);
+        c::memset((u8 *)fs->scan_buf, 0, sizeof(dos_fpfs_dirent_t) * DOS_FIND_MAX_ENTRIES);
+
+        // Normalize root_dir to canonical FPFS path starting with '/' and no trailing '/'
+        if (root_dir == nullptr || root_dir[0] == 0)
+        {
+            fs->root_dir[0] = '/';
+            fs->root_dir[1] = 0;
+        }
+        else
+        {
+            u32 out_i = 0;
+            u32 in_i = 0;
+            if (root_dir[0] != '/' && root_dir[0] != '\\')
+            {
+                fs->root_dir[out_i] = '/';
+                out_i++;
+            }
+            while (root_dir[in_i] != 0 && out_i + 1 < DOS_MAX_PATH)
+            {
+                u8 ch = root_dir[in_i];
+                if (ch == '\\')
+                {
+                    ch = '/';
+                }
+                if (ch == '/' && out_i > 0 && fs->root_dir[out_i - 1] == '/')
+                {
+                    in_i++;
+                    continue;
+                }
+                fs->root_dir[out_i] = ch;
+                out_i++;
+                in_i++;
+            }
+            while (out_i > 1 && fs->root_dir[out_i - 1] == '/')
+            {
+                out_i--;
+            }
+            fs->root_dir[out_i] = 0;
+        }
+
+        fs->cwd[0] = 0;
+        fs->cur_drive = 2; // C:
+
+        // Pre-open standard DOS handles 0 (STDIN), 1 (STDOUT), 2 (STDERR) as console
+        for (u32 i = 0; i < 3; i++)
+        {
+            fs->handles[i].in_use = 1;
+            fs->handles[i].is_console = 1;
+            fs->handles[i].access_mode = (i == 0) ? DOS_OPEN_READ : DOS_OPEN_WRITE;
+            _fs_str_copy(&fs->handles[i].name[0], "CON", 64);
+        }
+
+        return fs;
+    }
+
+    void fs_destroy(dos_fs_t *fs)
+    {
+        if (fs == nullptr)
+        {
+            return;
+        }
+
+        for (u32 i = 0; i < DOS_MAX_HANDLES; i++)
+        {
+            if (fs->handles[i].in_use != 0 && fs->handles[i].is_console == 0)
+            {
+                _fs_handle_buf_free(&fs->handles[i]);
+            }
+        }
+
+        if (fs->find.entries != nullptr)
+        {
+            c::free((u8 *)fs->find.entries);
+            fs->find.entries = nullptr;
+        }
+        if (fs->scan_buf != nullptr)
+        {
+            c::free((u8 *)fs->scan_buf);
+            fs->scan_buf = nullptr;
+        }
+        c::free((u8 *)fs);
+    }
+
+    // Uppercase 8.3 DOS filename conversion (out_83 must hold at least 13 bytes)
+    void fs_to_83(u8 *in_name, u8 *out_83)
+    {
+        if (out_83 == nullptr)
+        {
+            return;
+        }
+        if (in_name == nullptr || in_name[0] == 0)
+        {
+            out_83[0] = 0;
+            return;
+        }
+
+        if (in_name[0] == '.' && in_name[1] == 0)
+        {
+            out_83[0] = '.';
+            out_83[1] = 0;
+            return;
+        }
+        if (in_name[0] == '.' && in_name[1] == '.' && in_name[2] == 0)
+        {
+            out_83[0] = '.';
+            out_83[1] = '.';
+            out_83[2] = 0;
+            return;
+        }
+
+        i32 last_dot = -1;
+        u32 len = 0;
+        while (in_name[len] != 0)
+        {
+            if (in_name[len] == '.')
+            {
+                last_dot = (i32)len;
+            }
+            len++;
+        }
+
+        u32 base_end = (last_dot > 0) ? (u32)last_dot : len;
+        u32 out_i = 0;
+        u32 base_cnt = 0;
+        for (u32 i = 0; i < base_end && base_cnt < 8; i++)
+        {
+            u8 ch = in_name[i];
+            if (ch == ' ' || ch == '.')
+            {
+                continue;
+            }
+            out_83[out_i] = _fs_toupper(ch);
+            out_i++;
+            base_cnt++;
+        }
+
+        if (last_dot > 0)
+        {
+            u32 ext_start = (u32)last_dot + 1;
+            u32 ext_cnt = 0;
+            u8 ext_buf[4];
+            for (u32 i = ext_start; i < len && ext_cnt < 3; i++)
+            {
+                u8 ch = in_name[i];
+                if (ch == ' ' || ch == '.')
+                {
+                    continue;
+                }
+                ext_buf[ext_cnt] = _fs_toupper(ch);
+                ext_cnt++;
+            }
+            if (ext_cnt > 0)
+            {
+                out_83[out_i] = '.';
+                out_i++;
+                for (u32 j = 0; j < ext_cnt; j++)
+                {
+                    out_83[out_i] = ext_buf[j];
+                    out_i++;
+                }
+            }
+        }
+
+        out_83[out_i] = 0;
+    }
+
+    bool _fs_glob_match(u8 *pat, u8 *str)
+    {
+        u32 pi = 0;
+        u32 si = 0;
+        i32 star_pi = -1;
+        u32 star_si = 0;
+
+        while (str[si] != 0)
+        {
+            if (pat[pi] == '*')
+            {
+                star_pi = (i32)pi;
+                pi++;
+                star_si = si;
+            }
+            else if (pat[pi] == '?' || _fs_toupper(pat[pi]) == _fs_toupper(str[si]))
+            {
+                pi++;
+                si++;
+            }
+            else if (star_pi >= 0)
+            {
+                pi = (u32)star_pi + 1;
+                star_si++;
+                si = star_si;
+            }
+            else
+            {
+                return false;
+            }
+        }
+
+        while (pat[pi] == '*')
+        {
+            pi++;
+        }
+
+        return pat[pi] == 0;
+    }
+
+    // Case-insensitive DOS wildcard matcher supporting '*' and '?'
+    bool fs_match_wildcard(u8 *pattern, u8 *name)
+    {
+        if (pattern == nullptr || name == nullptr)
+        {
+            return false;
+        }
+
+        // Standard DOS "*.*" matches all files including extensionless names
+        if (pattern[0] == '*' && pattern[1] == '.' && pattern[2] == '*' && pattern[3] == 0)
+        {
+            return true;
+        }
+
+        if (_fs_glob_match(pattern, name))
+        {
+            return true;
+        }
+
+        // Handle DOS patterns like "FOO.*" or "FOO." against extensionless names like "FOO"
+        bool name_has_dot = false;
+        for (u32 i = 0; name[i] != 0; i++)
+        {
+            if (name[i] == '.')
+            {
+                name_has_dot = true;
+                break;
+            }
+        }
+
+        if (!name_has_dot)
+        {
+            i32 pat_dot = -1;
+            for (u32 i = 0; pattern[i] != 0; i++)
+            {
+                if (pattern[i] == '.')
+                {
+                    pat_dot = (i32)i;
+                }
+            }
+            if (pat_dot >= 0)
+            {
+                bool ext_allows_empty = true;
+                for (u32 i = (u32)pat_dot + 1; pattern[i] != 0; i++)
+                {
+                    if (pattern[i] != '*')
+                    {
+                        ext_allows_empty = false;
+                        break;
+                    }
+                }
+                if (ext_allows_empty && pat_dot < 64)
+                {
+                    u8 pat_base[64];
+                    for (u32 i = 0; i < (u32)pat_dot; i++)
+                    {
+                        pat_base[i] = pattern[i];
+                    }
+                    pat_base[pat_dot] = 0;
+                    return _fs_glob_match(&pat_base[0], name);
+                }
+            }
+        }
+
+        return false;
+    }
+
+    // Resolve DOS path into normalized relative path under C:\ (no leading slash)
+    // and/or full FPFS path under fs->root_dir.
+    i32 _fs_resolve_internal(dos_fs_t *fs, u8 *dos_path, u8 *out_rel, u32 rel_max,
+                             u8 *out_fpfs, u32 fpfs_max)
+    {
+        if (fs == nullptr || dos_path == nullptr)
+        {
+            return DOS_ERR_PATH_NOT_FOUND;
+        }
+
+        u32 idx = 0;
+        if (dos_path[0] != 0 && dos_path[1] == ':')
+        {
+            u8 drv = _fs_toupper(dos_path[0]);
+            if (drv != 'C')
+            {
+                return DOS_ERR_INVALID_DRIVE;
+            }
+            idx = 2;
+        }
+
+        bool is_abs = (dos_path[idx] == '\\' || dos_path[idx] == '/');
+
+        // Normalized path segments stored consecutively in seg_buf
+        u8  seg_buf[DOS_MAX_PATH];
+        u32 seg_off[32];
+        u32 seg_len[32];
+        u32 seg_cnt = 0;
+        u32 buf_pos = 0;
+
+        // If relative, seed segments from fs->cwd
+        if (!is_abs && fs->cwd[0] != 0)
+        {
+            u32 ci = 0;
+            while (fs->cwd[ci] != 0)
+            {
+                while (fs->cwd[ci] == '\\' || fs->cwd[ci] == '/')
+                {
+                    ci++;
+                }
+                if (fs->cwd[ci] == 0)
+                {
+                    break;
+                }
+                u32 start = ci;
+                while (fs->cwd[ci] != 0 && fs->cwd[ci] != '\\' && fs->cwd[ci] != '/')
+                {
+                    ci++;
+                }
+                u32 slen = ci - start;
+                if (seg_cnt < 32 && buf_pos + slen < DOS_MAX_PATH)
+                {
+                    seg_off[seg_cnt] = buf_pos;
+                    seg_len[seg_cnt] = slen;
+                    for (u32 k = 0; k < slen; k++)
+                    {
+                        seg_buf[buf_pos] = fs->cwd[start + k];
+                        buf_pos++;
+                    }
+                    seg_cnt++;
+                }
+            }
+        }
+
+        // Parse remaining DOS path components
+        while (dos_path[idx] != 0)
+        {
+            while (dos_path[idx] == '\\' || dos_path[idx] == '/')
+            {
+                idx++;
+            }
+            if (dos_path[idx] == 0)
+            {
+                break;
+            }
+
+            u32 start = idx;
+            while (dos_path[idx] != 0 && dos_path[idx] != '\\' && dos_path[idx] != '/')
+            {
+                idx++;
+            }
+            u32 slen = idx - start;
+
+            if (slen == 1 && dos_path[start] == '.')
+            {
+                continue;
+            }
+            if (slen == 2 && dos_path[start] == '.' && dos_path[start + 1] == '.')
+            {
+                if (seg_cnt > 0)
+                {
+                    seg_cnt--;
+                    buf_pos = seg_off[seg_cnt];
+                }
+                continue;
+            }
+
+            if (seg_cnt >= 32 || buf_pos + slen >= DOS_MAX_PATH)
+            {
+                return DOS_ERR_PATH_NOT_FOUND;
+            }
+            seg_off[seg_cnt] = buf_pos;
+            seg_len[seg_cnt] = slen;
+            for (u32 k = 0; k < slen; k++)
+            {
+                seg_buf[buf_pos] = dos_path[start + k];
+                buf_pos++;
+            }
+            seg_cnt++;
+        }
+
+        // Emit relative DOS path (backslash separated, no leading backslash)
+        if (out_rel != nullptr && rel_max > 0)
+        {
+            u32 rp = 0;
+            for (u32 s = 0; s < seg_cnt; s++)
+            {
+                if (s > 0)
+                {
+                    if (rp + 1 >= rel_max)
+                    {
+                        return DOS_ERR_PATH_NOT_FOUND;
+                    }
+                    out_rel[rp] = '\\';
+                    rp++;
+                }
+                for (u32 k = 0; k < seg_len[s]; k++)
+                {
+                    if (rp + 1 >= rel_max)
+                    {
+                        return DOS_ERR_PATH_NOT_FOUND;
+                    }
+                    out_rel[rp] = _fs_toupper(seg_buf[seg_off[s] + k]);
+                    rp++;
+                }
+            }
+            out_rel[rp] = 0;
+        }
+
+        // Emit FPFS absolute path (fs->root_dir + '/' + segments)
+        if (out_fpfs != nullptr && fpfs_max > 0)
+        {
+            u32 fp = 0;
+            u32 ri = 0;
+            while (fs->root_dir[ri] != 0)
+            {
+                if (fp + 1 >= fpfs_max)
+                {
+                    return DOS_ERR_PATH_NOT_FOUND;
+                }
+                out_fpfs[fp] = fs->root_dir[ri];
+                fp++;
+                ri++;
+            }
+            if (fp == 0)
+            {
+                if (fp + 1 >= fpfs_max)
+                {
+                    return DOS_ERR_PATH_NOT_FOUND;
+                }
+                out_fpfs[fp] = '/';
+                fp++;
+            }
+
+            for (u32 s = 0; s < seg_cnt; s++)
+            {
+                if (fp > 0 && out_fpfs[fp - 1] != '/')
+                {
+                    if (fp + 1 >= fpfs_max)
+                    {
+                        return DOS_ERR_PATH_NOT_FOUND;
+                    }
+                    out_fpfs[fp] = '/';
+                    fp++;
+                }
+                for (u32 k = 0; k < seg_len[s]; k++)
+                {
+                    if (fp + 1 >= fpfs_max)
+                    {
+                        return DOS_ERR_PATH_NOT_FOUND;
+                    }
+                    out_fpfs[fp] = seg_buf[seg_off[s] + k];
+                    fp++;
+                }
+            }
+            out_fpfs[fp] = 0;
+        }
+
+        return DOS_ERR_OK;
+    }
+
+    i32 fs_resolve_dos_path(dos_fs_t *fs, u8 *dos_path, u8 *out_fpfs_path, u32 out_max)
+    {
+        return _fs_resolve_internal(fs, dos_path, nullptr, 0, out_fpfs_path, out_max);
+    }
+
+    // Case-insensitive + 8.3 lookup inside an FPFS directory
+    // Returns 0 if found, 1 if absent, -1 on I/O error
+    i32 fs_find_in_dir_ci(dos_fs_t *fs, u32 dir_lba, u32 dir_secs, u8 *name, dos_fpfs_dirent_t *out_ent)
+    {
+        if (fs == nullptr || name == nullptr || out_ent == nullptr)
+        {
+            return -1;
+        }
+
+        i32 exact_rc = c::fpfs_find(dir_lba, dir_secs, name, (u8 *)out_ent);
+        if (exact_rc == 0)
+        {
+            return 0;
+        }
+        if (exact_rc < 0)
+        {
+            return -1;
+        }
+
+        i32 count = c::fpfs_readdir(dir_lba, dir_secs, (u8 *)fs->scan_buf, DOS_FIND_MAX_ENTRIES);
+        if (count < 0)
+        {
+            return -1;
+        }
+
+        for (i32 i = 0; i < count; i++)
+        {
+            if (_fs_strcasecmp(&fs->scan_buf[i].name[0], name) == 0)
+            {
+                c::memcpy((u8 *)out_ent, (u8 *)&fs->scan_buf[i], sizeof(dos_fpfs_dirent_t));
+                return 0;
+            }
+        }
+
+        u8 target_83[16];
+        u8 cand_83[16];
+        fs_to_83(name, &target_83[0]);
+        for (i32 i = 0; i < count; i++)
+        {
+            fs_to_83(&fs->scan_buf[i].name[0], &cand_83[0]);
+            if (_fs_strcasecmp(&cand_83[0], &target_83[0]) == 0)
+            {
+                c::memcpy((u8 *)out_ent, (u8 *)&fs->scan_buf[i], sizeof(dos_fpfs_dirent_t));
+                return 0;
+            }
+        }
+
+        return 1;
+    }
+
+    // Walk an FPFS path case-insensitively, yielding parent dir LBA/secs, leaf name, and dirent.
+    // Returns DOS_ERR_OK if found, DOS_ERR_FILE_NOT_FOUND if parent dir exists but leaf is absent,
+    // or DOS_ERR_PATH_NOT_FOUND if an intermediate directory is missing.
+    i32 fs_lookup_fpfs_path(dos_fs_t *fs, u8 *fpfs_path, dos_fpfs_dirent_t *out_ent,
+                            u32 *out_parent_lba, u32 *out_parent_secs, u8 *out_leaf_name)
+    {
+        if (fs == nullptr || fpfs_path == nullptr)
+        {
+            return DOS_ERR_PATH_NOT_FOUND;
+        }
+
+        dos_fpfs_super_t *sb = (dos_fpfs_super_t *)c::fpfs_get_super();
+        if (sb == nullptr)
+        {
+            return DOS_ERR_PATH_NOT_FOUND;
+        }
+
+        u32 cur_lba = sb->root_dir_lba;
+        u32 cur_secs = sb->root_dir_secs;
+        u32 idx = 0;
+
+        while (fpfs_path[idx] == '/')
+        {
+            idx++;
+        }
+
+        // Root directory itself
+        if (fpfs_path[idx] == 0)
+        {
+            if (out_ent != nullptr)
+            {
+                c::memset((u8 *)out_ent, 0, sizeof(dos_fpfs_dirent_t));
+                out_ent->flags = DOS_FPFS_FLAG_VALID | DOS_FPFS_FLAG_DIR;
+                out_ent->start_lba = cur_lba;
+                out_ent->size = cur_secs * DOS_FPFS_SECTOR_SIZE;
+                out_ent->name[0] = '/';
+                out_ent->name[1] = 0;
+            }
+            if (out_parent_lba != nullptr)
+            {
+                *out_parent_lba = cur_lba;
+            }
+            if (out_parent_secs != nullptr)
+            {
+                *out_parent_secs = cur_secs;
+            }
+            if (out_leaf_name != nullptr)
+            {
+                out_leaf_name[0] = 0;
+            }
+            return DOS_ERR_OK;
+        }
+
+        dos_fpfs_dirent_t ent;
+        u8 comp[64];
+
+        while (fpfs_path[idx] != 0)
+        {
+            u32 ci = 0;
+            while (fpfs_path[idx] != 0 && fpfs_path[idx] != '/')
+            {
+                if (ci < 59)
+                {
+                    comp[ci] = fpfs_path[idx];
+                    ci++;
+                }
+                idx++;
+            }
+            comp[ci] = 0;
+
+            while (fpfs_path[idx] == '/')
+            {
+                idx++;
+            }
+
+            bool has_more = (fpfs_path[idx] != 0);
+            i32 frc = fs_find_in_dir_ci(fs, cur_lba, cur_secs, &comp[0], &ent);
+
+            if (has_more)
+            {
+                if (frc != 0)
+                {
+                    return DOS_ERR_PATH_NOT_FOUND;
+                }
+                if ((ent.flags & DOS_FPFS_FLAG_DIR) == 0 || ent.size == 0 ||
+                    (ent.size % DOS_FPFS_SECTOR_SIZE) != 0)
+                {
+                    return DOS_ERR_PATH_NOT_FOUND;
+                }
+                cur_lba = ent.start_lba;
+                cur_secs = ent.size / DOS_FPFS_SECTOR_SIZE;
+            }
+            else
+            {
+                if (out_parent_lba != nullptr)
+                {
+                    *out_parent_lba = cur_lba;
+                }
+                if (out_parent_secs != nullptr)
+                {
+                    *out_parent_secs = cur_secs;
+                }
+                if (frc == 0)
+                {
+                    if (out_ent != nullptr)
+                    {
+                        c::memcpy((u8 *)out_ent, (u8 *)&ent, sizeof(dos_fpfs_dirent_t));
+                    }
+                    if (out_leaf_name != nullptr)
+                    {
+                        _fs_str_copy(out_leaf_name, &ent.name[0], 64);
+                    }
+                    return DOS_ERR_OK;
+                }
+                if (frc == 1)
+                {
+                    if (out_leaf_name != nullptr)
+                    {
+                        _fs_str_copy(out_leaf_name, &comp[0], 64);
+                    }
+                    return DOS_ERR_FILE_NOT_FOUND;
+                }
+                return DOS_ERR_PATH_NOT_FOUND;
+            }
+        }
+
+        return DOS_ERR_PATH_NOT_FOUND;
+    }
+
+    // Check if DOS path refers to a special character device (1=CON, 2=NUL, 0=disk)
+    u32 _fs_check_device_name(u8 *dos_path)
+    {
+        if (dos_path == nullptr)
+        {
+            return 0;
+        }
+        u32 start = 0;
+        for (u32 i = 0; dos_path[i] != 0; i++)
+        {
+            if (dos_path[i] == '\\' || dos_path[i] == '/' || dos_path[i] == ':')
+            {
+                if (dos_path[i + 1] != 0)
+                {
+                    start = i + 1;
+                }
+            }
+        }
+        u8 base[16];
+        u32 bi = 0;
+        for (u32 i = start; dos_path[i] != 0 && dos_path[i] != ':' && bi < 15; i++)
+        {
+            base[bi] = _fs_toupper(dos_path[i]);
+            bi++;
+        }
+        base[bi] = 0;
+
+        if (_fs_strcasecmp(&base[0], "CON") == 0)
+        {
+            return 1;
+        }
+        if (_fs_strcasecmp(&base[0], "NUL") == 0)
+        {
+            return 2;
+        }
+        return 0;
+    }
+
+    i32 _fs_alloc_handle_slot(dos_fs_t *fs)
+    {
+        for (u32 i = 3; i < DOS_MAX_HANDLES; i++)
+        {
+            if (fs->handles[i].in_use == 0)
+            {
+                return (i32)i;
+            }
+        }
+        return -1;
+    }
+
+    i32 fs_open(dos_fs_t *fs, u8 *dos_path, u8 access_mode, i32 *out_err)
+    {
+        if (fs == nullptr || dos_path == nullptr) { return _fs_fail(out_err, DOS_ERR_PATH_NOT_FOUND); }
+
+        u8 mode = access_mode & 0x07;
+        if (mode > DOS_OPEN_RDWR) { return _fs_fail(out_err, DOS_ERR_INVALID_ACCESS); }
+
+        // Character device special open (CON / NUL)
+        u32 dev_kind = _fs_check_device_name(dos_path);
+        if (dev_kind != 0)
+        {
+            i32 slot = _fs_alloc_handle_slot(fs);
+            if (slot < 0) { return _fs_fail(out_err, DOS_ERR_TOO_MANY_FILES); }
+            c::memset((u8 *)&fs->handles[slot], 0, sizeof(dos_file_handle_t));
+            fs->handles[slot].in_use = 1;
+            fs->handles[slot].is_console = dev_kind;
+            fs->handles[slot].access_mode = (u32)mode;
+            _fs_str_copy(&fs->handles[slot].name[0], (dev_kind == 1) ? "CON" : "NUL", 64);
+            if (out_err != nullptr) { *out_err = DOS_ERR_OK; }
+            return slot;
+        }
+
+        // Strict read-only enforcement for any write/read-write open
+        if ((mode == DOS_OPEN_WRITE || mode == DOS_OPEN_RDWR) && c::fpfs_is_read_only() != 0)
+        {
+            return _fs_fail(out_err, DOS_ERR_WRITE_PROTECT);
+        }
+
+        u8 fpfs_path[DOS_MAX_PATH];
+        i32 rrc = fs_resolve_dos_path(fs, dos_path, &fpfs_path[0], DOS_MAX_PATH);
+        if (rrc != DOS_ERR_OK) { return _fs_fail(out_err, rrc); }
+
+        dos_fpfs_dirent_t ent;
+        u32 parent_lba = 0;
+        u32 parent_secs = 0;
+        u8 leaf_name[64];
+        i32 lrc = fs_lookup_fpfs_path(fs, &fpfs_path[0], &ent, &parent_lba, &parent_secs, &leaf_name[0]);
+        if (lrc != DOS_ERR_OK) { return _fs_fail(out_err, lrc); }
+        if ((ent.flags & DOS_FPFS_FLAG_DIR) != 0) { return _fs_fail(out_err, DOS_ERR_ACCESS_DENIED); }
+
+        i32 slot = _fs_alloc_handle_slot(fs);
+        if (slot < 0) { return _fs_fail(out_err, DOS_ERR_TOO_MANY_FILES); }
+
+        dos_file_handle_t *h = &fs->handles[slot];
+        c::memset((u8 *)h, 0, sizeof(dos_file_handle_t));
+
+        if (_fs_handle_buf_alloc(h, (ent.size > 0) ? ent.size : 256) != 0)
+        {
+            return _fs_fail(out_err, DOS_ERR_NO_MEMORY);
+        }
+
+        if (ent.size > 0)
+        {
+            i32 nread = c::fpfs_read((u8 *)&ent, h->data, ent.size);
+            if (nread < 0)
+            {
+                _fs_handle_buf_free(h);
+                return _fs_fail(out_err, DOS_ERR_ACCESS_DENIED);
+            }
+            h->size = (u32)nread;
+        }
+        else
+        {
+            h->size = 0;
+        }
+
+        h->in_use = 1;
+        h->is_console = 0;
+        h->access_mode = (u32)mode;
+        h->dirty = 0;
+        h->pos = 0;
+        h->dir_lba = parent_lba;
+        h->dir_secs = parent_secs;
+        _fs_str_copy(&h->name[0], &leaf_name[0], 64);
+        _fs_str_copy(&h->full_path[0], &fpfs_path[0], DOS_MAX_PATH);
+
+        if (out_err != nullptr) { *out_err = DOS_ERR_OK; }
+        return slot;
+    }
+
+    i32 _fs_create_impl(dos_fs_t *fs, u8 *dos_path, bool fail_if_exists, i32 *out_err)
+    {
+        if (fs == nullptr || dos_path == nullptr) { return _fs_fail(out_err, DOS_ERR_PATH_NOT_FOUND); }
+        if (c::fpfs_is_read_only() != 0)          { return _fs_fail(out_err, DOS_ERR_WRITE_PROTECT); }
+
+        u8 fpfs_path[DOS_MAX_PATH];
+        i32 rrc = fs_resolve_dos_path(fs, dos_path, &fpfs_path[0], DOS_MAX_PATH);
+        if (rrc != DOS_ERR_OK) { return _fs_fail(out_err, rrc); }
+
+        dos_fpfs_dirent_t ent;
+        u32 parent_lba = 0;
+        u32 parent_secs = 0;
+        u8 leaf_name[64];
+        i32 lrc = fs_lookup_fpfs_path(fs, &fpfs_path[0], &ent, &parent_lba, &parent_secs, &leaf_name[0]);
+        if (lrc != DOS_ERR_OK && lrc != DOS_ERR_FILE_NOT_FOUND) { return _fs_fail(out_err, lrc); }
+
+        if (lrc == DOS_ERR_OK)
+        {
+            if (fail_if_exists)                       { return _fs_fail(out_err, DOS_ERR_FILE_EXISTS); }
+            if ((ent.flags & DOS_FPFS_FLAG_DIR) != 0) { return _fs_fail(out_err, DOS_ERR_ACCESS_DENIED); }
+        }
+        if (leaf_name[0] == 0) { return _fs_fail(out_err, DOS_ERR_ACCESS_DENIED); }
+
+        i32 slot = _fs_alloc_handle_slot(fs);
+        if (slot < 0) { return _fs_fail(out_err, DOS_ERR_TOO_MANY_FILES); }
+
+        dos_file_handle_t *h = &fs->handles[slot];
+        c::memset((u8 *)h, 0, sizeof(dos_file_handle_t));
+
+        if (_fs_handle_buf_alloc(h, 256) != 0) { return _fs_fail(out_err, DOS_ERR_NO_MEMORY); }
+
+        // Persist initial 0-byte file immediately so it exists on FPFS
+        i32 src = c::fpfs_save(parent_lba, parent_secs, &leaf_name[0], h->data, 0, c::fpfs_mount_generation());
+        if (src != 0)
+        {
+            _fs_handle_buf_free(h);
+            return _fs_fail(out_err, DOS_ERR_ACCESS_DENIED);
+        }
+
+        h->in_use = 1;
+        h->is_console = 0;
+        h->access_mode = DOS_OPEN_RDWR;
+        h->dirty = 0;
+        h->pos = 0;
+        h->size = 0;
+        h->dir_lba = parent_lba;
+        h->dir_secs = parent_secs;
+        _fs_str_copy(&h->name[0], &leaf_name[0], 64);
+        _fs_str_copy(&h->full_path[0], &fpfs_path[0], DOS_MAX_PATH);
+
+        if (out_err != nullptr) { *out_err = DOS_ERR_OK; }
+        return slot;
+    }
+
+    i32 fs_create_file(dos_fs_t *fs, u8 *dos_path, i32 *out_err)
+    {
+        return _fs_create_impl(fs, dos_path, false, out_err);
+    }
+
+    i32 fs_create_new_file(dos_fs_t *fs, u8 *dos_path, i32 *out_err)
+    {
+        return _fs_create_impl(fs, dos_path, true, out_err);
+    }
+
+    i32 fs_flush(dos_fs_t *fs, i32 handle)
+    {
+        if (fs == nullptr || handle < 0 || handle >= DOS_MAX_HANDLES)
+        {
+            return DOS_ERR_INVALID_HANDLE;
+        }
+        dos_file_handle_t *h = &fs->handles[handle];
+        if (h->in_use == 0)
+        {
+            return DOS_ERR_INVALID_HANDLE;
+        }
+        if (h->is_console != 0 || h->dirty == 0)
+        {
+            return DOS_ERR_OK;
+        }
+        if (c::fpfs_is_read_only() != 0)
+        {
+            return DOS_ERR_WRITE_PROTECT;
+        }
+
+        u8 empty_byte[4];
+        empty_byte[0] = 0;
+        u8 *src = (h->data != nullptr) ? h->data : &empty_byte[0];
+        i32 rc = c::fpfs_save(h->dir_lba, h->dir_secs, &h->name[0], src, h->size, c::fpfs_mount_generation());
+        if (rc != 0)
+        {
+            return DOS_ERR_ACCESS_DENIED;
+        }
+        h->dirty = 0;
+        return DOS_ERR_OK;
+    }
+
+    i32 fs_close(dos_fs_t *fs, i32 handle)
+    {
+        if (fs == nullptr || handle < 0 || handle >= DOS_MAX_HANDLES)
+        {
+            return DOS_ERR_INVALID_HANDLE;
+        }
+        dos_file_handle_t *h = &fs->handles[handle];
+        if (h->in_use == 0)
+        {
+            return DOS_ERR_INVALID_HANDLE;
+        }
+
+        // Preserve standard console slots 0..2
+        if (handle < 3 && h->is_console != 0)
+        {
+            return DOS_ERR_OK;
+        }
+
+        i32 flush_rc = DOS_ERR_OK;
+        if (h->is_console == 0 && h->dirty != 0)
+        {
+            flush_rc = fs_flush(fs, handle);
+        }
+
+        _fs_handle_buf_free(h);
+        c::memset((u8 *)h, 0, sizeof(dos_file_handle_t));
+        return flush_rc;
+    }
+
+    i32 fs_read(dos_fs_t *fs, i32 handle, u8 *buf, u32 count, i32 *out_err)
+    {
+        if (fs == nullptr || handle < 0 || handle >= DOS_MAX_HANDLES ||
+            fs->handles[handle].in_use == 0)
+        {
+            return _fs_fail(out_err, DOS_ERR_INVALID_HANDLE);
+        }
+
+        dos_file_handle_t *h = &fs->handles[handle];
+        if (h->access_mode == DOS_OPEN_WRITE) { return _fs_fail(out_err, DOS_ERR_ACCESS_DENIED); }
+        if (h->is_console == 2 || count == 0 || h->pos >= h->size || h->data == nullptr)
+        {
+            if (out_err != nullptr) { *out_err = DOS_ERR_OK; }
+            return 0;
+        }
+
+        u32 avail = h->size - h->pos;
+        u32 n = (count < avail) ? count : avail;
+        if (buf != nullptr && n > 0) { c::memcpy(buf, h->data + h->pos, (u64)n); }
+        h->pos = h->pos + n;
+        if (out_err != nullptr) { *out_err = DOS_ERR_OK; }
+        return (i32)n;
+    }
+
+    i32 fs_write(dos_fs_t *fs, i32 handle, u8 *buf, u32 count, i32 *out_err)
+    {
+        if (fs == nullptr || handle < 0 || handle >= DOS_MAX_HANDLES ||
+            fs->handles[handle].in_use == 0)
+        {
+            return _fs_fail(out_err, DOS_ERR_INVALID_HANDLE);
+        }
+
+        dos_file_handle_t *h = &fs->handles[handle];
+        if (h->is_console == 2)
+        {
+            if (out_err != nullptr) { *out_err = DOS_ERR_OK; }
+            return (i32)count;
+        }
+        if (h->access_mode == DOS_OPEN_READ) { return _fs_fail(out_err, DOS_ERR_ACCESS_DENIED); }
+        if (c::fpfs_is_read_only() != 0)     { return _fs_fail(out_err, DOS_ERR_WRITE_PROTECT); }
+
+        // DOS spec: writing 0 bytes truncates or extends the file to current pos
+        if (count == 0)
+        {
+            if (h->pos > h->cap && _fs_handle_buf_grow(h, h->pos) != 0)
+            {
+                return _fs_fail(out_err, DOS_ERR_NO_MEMORY);
+            }
+            if (h->pos > h->size && h->data != nullptr)
+            {
+                c::memset(h->data + h->size, 0, (u64)(h->pos - h->size));
+            }
+            h->size = h->pos;
+            h->dirty = 1;
+            if (out_err != nullptr) { *out_err = DOS_ERR_OK; }
+            return 0;
+        }
+
+        u64 end_pos = (u64)h->pos + (u64)count;
+        if (end_pos > 0x7FFFFFFF) { return _fs_fail(out_err, DOS_ERR_ACCESS_DENIED); }
+        if (end_pos > (u64)h->cap && _fs_handle_buf_grow(h, (u32)end_pos) != 0)
+        {
+            return _fs_fail(out_err, DOS_ERR_NO_MEMORY);
+        }
+
+        if (h->pos > h->size) { c::memset(h->data + h->size, 0, (u64)(h->pos - h->size)); }
+        if (buf != nullptr)   { c::memcpy(h->data + h->pos, buf, (u64)count); }
+        h->pos = (u32)end_pos;
+        if (h->pos > h->size) { h->size = h->pos; }
+        h->dirty = 1;
+
+        if (out_err != nullptr) { *out_err = DOS_ERR_OK; }
+        return (i32)count;
+    }
+
+    i64 fs_lseek(dos_fs_t *fs, i32 handle, i32 offset, u8 origin, i32 *out_err)
+    {
+        if (fs == nullptr || handle < 0 || handle >= DOS_MAX_HANDLES ||
+            fs->handles[handle].in_use == 0)
+        {
+            return (i64)_fs_fail(out_err, DOS_ERR_INVALID_HANDLE);
+        }
+
+        dos_file_handle_t *h = &fs->handles[handle];
+        if (h->is_console != 0)
+        {
+            if (out_err != nullptr) { *out_err = DOS_ERR_OK; }
+            return 0;
+        }
+
+        i64 target = 0;
+        if (origin == DOS_SEEK_SET)      { target = (i64)((u32)offset); }
+        else if (origin == DOS_SEEK_CUR) { target = (i64)h->pos + (i64)offset; }
+        else if (origin == DOS_SEEK_END) { target = (i64)h->size + (i64)offset; }
+        else                             { return (i64)_fs_fail(out_err, DOS_ERR_INVALID_FUNC); }
+
+        if (target < 0) { return (i64)_fs_fail(out_err, DOS_ERR_ACCESS_DENIED); }
+
+        h->pos = (u32)target;
+        if (out_err != nullptr) { *out_err = DOS_ERR_OK; }
+        return target;
+    }
+
+    i32 fs_dup_handle(dos_fs_t *fs, i32 old_handle, i32 target_handle, i32 *out_err)
+    {
+        if (fs == nullptr || old_handle < 0 || old_handle >= DOS_MAX_HANDLES ||
+            fs->handles[old_handle].in_use == 0)
+        {
+            return _fs_fail(out_err, DOS_ERR_INVALID_HANDLE);
+        }
+
+        i32 dst = target_handle;
+        if (dst < 0)
+        {
+            dst = _fs_alloc_handle_slot(fs);
+            if (dst < 0) { return _fs_fail(out_err, DOS_ERR_TOO_MANY_FILES); }
+        }
+        else
+        {
+            if (dst >= DOS_MAX_HANDLES) { return _fs_fail(out_err, DOS_ERR_INVALID_HANDLE); }
+            if (dst == old_handle)
+            {
+                if (out_err != nullptr) { *out_err = DOS_ERR_OK; }
+                return dst;
+            }
+            if (fs->handles[dst].in_use != 0 && fs->handles[dst].is_console == 0)
+            {
+                fs_close(fs, dst);
+            }
+        }
+
+        dos_file_handle_t *src_h = &fs->handles[old_handle];
+        dos_file_handle_t *dst_h = &fs->handles[dst];
+        c::memset((u8 *)dst_h, 0, sizeof(dos_file_handle_t));
+
+        dst_h->in_use = 1;
+        dst_h->is_console = src_h->is_console;
+        dst_h->access_mode = src_h->access_mode;
+        dst_h->dirty = src_h->dirty;
+        dst_h->pos = src_h->pos;
+        dst_h->size = src_h->size;
+        dst_h->dir_lba = src_h->dir_lba;
+        dst_h->dir_secs = src_h->dir_secs;
+        _fs_str_copy(&dst_h->name[0], &src_h->name[0], 64);
+        _fs_str_copy(&dst_h->full_path[0], &src_h->full_path[0], DOS_MAX_PATH);
+
+        if (src_h->is_console == 0 && src_h->data != nullptr)
+        {
+            u32 alloc_sz = (src_h->size > 0) ? src_h->size : 256;
+            if (_fs_handle_buf_alloc(dst_h, alloc_sz) != 0)
+            {
+                c::memset((u8 *)dst_h, 0, sizeof(dos_file_handle_t));
+                return _fs_fail(out_err, DOS_ERR_NO_MEMORY);
+            }
+            if (src_h->size > 0) { c::memcpy(dst_h->data, src_h->data, (u64)src_h->size); }
+        }
+
+        if (out_err != nullptr) { *out_err = DOS_ERR_OK; }
+        return dst;
+    }
+
+    i32 fs_get_attr(dos_fs_t *fs, u8 *dos_path, u16 *out_attr)
+    {
+        if (fs == nullptr || dos_path == nullptr)
+        {
+            return DOS_ERR_PATH_NOT_FOUND;
+        }
+
+        u8 fpfs_path[DOS_MAX_PATH];
+        i32 rrc = fs_resolve_dos_path(fs, dos_path, &fpfs_path[0], DOS_MAX_PATH);
+        if (rrc != DOS_ERR_OK)
+        {
+            return rrc;
+        }
+
+        dos_fpfs_dirent_t ent;
+        i32 lrc = fs_lookup_fpfs_path(fs, &fpfs_path[0], &ent, nullptr, nullptr, nullptr);
+        if (lrc != DOS_ERR_OK)
+        {
+            return lrc;
+        }
+
+        if (out_attr != nullptr)
+        {
+            if ((ent.flags & DOS_FPFS_FLAG_DIR) != 0)
+            {
+                *out_attr = DOS_ATTR_DIRECTORY;
+            }
+            else
+            {
+                *out_attr = DOS_ATTR_ARCHIVE;
+            }
+        }
+        return DOS_ERR_OK;
+    }
+
+    i32 fs_delete(dos_fs_t *fs, u8 *dos_path)
+    {
+        if (fs == nullptr || dos_path == nullptr)
+        {
+            return DOS_ERR_PATH_NOT_FOUND;
+        }
+        if (c::fpfs_is_read_only() != 0)
+        {
+            return DOS_ERR_WRITE_PROTECT;
+        }
+
+        u8 fpfs_path[DOS_MAX_PATH];
+        i32 rrc = fs_resolve_dos_path(fs, dos_path, &fpfs_path[0], DOS_MAX_PATH);
+        if (rrc != DOS_ERR_OK)
+        {
+            return rrc;
+        }
+
+        dos_fpfs_dirent_t ent;
+        u32 parent_lba = 0;
+        u32 parent_secs = 0;
+        u8 leaf_name[64];
+        i32 lrc = fs_lookup_fpfs_path(fs, &fpfs_path[0], &ent, &parent_lba, &parent_secs, &leaf_name[0]);
+        if (lrc != DOS_ERR_OK)
+        {
+            return lrc;
+        }
+
+        if ((ent.flags & DOS_FPFS_FLAG_DIR) != 0 || leaf_name[0] == 0)
+        {
+            return DOS_ERR_ACCESS_DENIED;
+        }
+
+        if (c::fpfs_delete(parent_lba, parent_secs, &leaf_name[0]) != 0)
+        {
+            return DOS_ERR_ACCESS_DENIED;
+        }
+        return DOS_ERR_OK;
+    }
+
+    i32 fs_rename(dos_fs_t *fs, u8 *old_path, u8 *new_path)
+    {
+        if (fs == nullptr || old_path == nullptr || new_path == nullptr)
+        {
+            return DOS_ERR_PATH_NOT_FOUND;
+        }
+        if (c::fpfs_is_read_only() != 0)
+        {
+            return DOS_ERR_WRITE_PROTECT;
+        }
+
+        u8 old_fpfs[DOS_MAX_PATH];
+        u8 new_fpfs[DOS_MAX_PATH];
+        i32 rrc = fs_resolve_dos_path(fs, old_path, &old_fpfs[0], DOS_MAX_PATH);
+        if (rrc != DOS_ERR_OK)
+        {
+            return rrc;
+        }
+        rrc = fs_resolve_dos_path(fs, new_path, &new_fpfs[0], DOS_MAX_PATH);
+        if (rrc != DOS_ERR_OK)
+        {
+            return rrc;
+        }
+
+        dos_fpfs_dirent_t old_ent;
+        u32 old_p_lba = 0;
+        u32 old_p_secs = 0;
+        u8 old_leaf[64];
+        i32 olrc = fs_lookup_fpfs_path(fs, &old_fpfs[0], &old_ent, &old_p_lba, &old_p_secs, &old_leaf[0]);
+        if (olrc != DOS_ERR_OK)
+        {
+            return olrc;
+        }
+
+        dos_fpfs_dirent_t new_ent;
+        u32 new_p_lba = 0;
+        u32 new_p_secs = 0;
+        u8 new_leaf[64];
+        i32 nlrc = fs_lookup_fpfs_path(fs, &new_fpfs[0], &new_ent, &new_p_lba, &new_p_secs, &new_leaf[0]);
+        if (nlrc == DOS_ERR_OK)
+        {
+            return DOS_ERR_ACCESS_DENIED;
+        }
+        if (nlrc != DOS_ERR_FILE_NOT_FOUND || new_leaf[0] == 0)
+        {
+            return DOS_ERR_PATH_NOT_FOUND;
+        }
+
+        if (old_p_lba == new_p_lba && old_p_secs == new_p_secs)
+        {
+            if (c::fpfs_rename(old_p_lba, old_p_secs, &old_leaf[0], &new_leaf[0]) != 0)
+            {
+                return DOS_ERR_ACCESS_DENIED;
+            }
+            return DOS_ERR_OK;
+        }
+
+        // Cross-directory file rename via copy + save + delete (uses PMM fallback for large files)
+        if ((old_ent.flags & DOS_FPFS_FLAG_DIR) != 0)
+        {
+            return DOS_ERR_NOT_SAME_DEV;
+        }
+
+        u32 fsz = old_ent.size;
+        dos_file_handle_t tmp_h;
+        c::memset((u8 *)&tmp_h, 0, sizeof(dos_file_handle_t));
+        if (_fs_handle_buf_alloc(&tmp_h, (fsz > 0) ? fsz : 256) != 0)
+        {
+            return DOS_ERR_NO_MEMORY;
+        }
+        if (fsz > 0 && c::fpfs_read((u8 *)&old_ent, tmp_h.data, fsz) < 0)
+        {
+            _fs_handle_buf_free(&tmp_h);
+            return DOS_ERR_ACCESS_DENIED;
+        }
+        i32 save_rc = c::fpfs_save(new_p_lba, new_p_secs, &new_leaf[0], tmp_h.data, fsz, c::fpfs_mount_generation());
+        _fs_handle_buf_free(&tmp_h);
+        if (save_rc != 0)
+        {
+            return DOS_ERR_ACCESS_DENIED;
+        }
+        if (c::fpfs_delete(old_p_lba, old_p_secs, &old_leaf[0]) != 0)
+        {
+            return DOS_ERR_ACCESS_DENIED;
+        }
+        return DOS_ERR_OK;
+    }
+
+    i32 fs_mkdir(dos_fs_t *fs, u8 *dos_path)
+    {
+        if (fs == nullptr || dos_path == nullptr)
+        {
+            return DOS_ERR_PATH_NOT_FOUND;
+        }
+        if (c::fpfs_is_read_only() != 0)
+        {
+            return DOS_ERR_WRITE_PROTECT;
+        }
+
+        u8 fpfs_path[DOS_MAX_PATH];
+        i32 rrc = fs_resolve_dos_path(fs, dos_path, &fpfs_path[0], DOS_MAX_PATH);
+        if (rrc != DOS_ERR_OK)
+        {
+            return rrc;
+        }
+
+        dos_fpfs_dirent_t ent;
+        u32 parent_lba = 0;
+        u32 parent_secs = 0;
+        u8 leaf_name[64];
+        i32 lrc = fs_lookup_fpfs_path(fs, &fpfs_path[0], &ent, &parent_lba, &parent_secs, &leaf_name[0]);
+        if (lrc == DOS_ERR_OK)
+        {
+            return DOS_ERR_ACCESS_DENIED;
+        }
+        if (lrc != DOS_ERR_FILE_NOT_FOUND || leaf_name[0] == 0)
+        {
+            return DOS_ERR_PATH_NOT_FOUND;
+        }
+
+        if (c::fpfs_mkdir(parent_lba, parent_secs, &leaf_name[0]) != 0)
+        {
+            return DOS_ERR_ACCESS_DENIED;
+        }
+        return DOS_ERR_OK;
+    }
+
+    i32 fs_rmdir(dos_fs_t *fs, u8 *dos_path)
+    {
+        if (fs == nullptr || dos_path == nullptr)
+        {
+            return DOS_ERR_PATH_NOT_FOUND;
+        }
+        if (c::fpfs_is_read_only() != 0)
+        {
+            return DOS_ERR_WRITE_PROTECT;
+        }
+
+        u8 rel_path[DOS_MAX_PATH];
+        u8 fpfs_path[DOS_MAX_PATH];
+        i32 rrc = _fs_resolve_internal(fs, dos_path, &rel_path[0], DOS_MAX_PATH, &fpfs_path[0], DOS_MAX_PATH);
+        if (rrc != DOS_ERR_OK)
+        {
+            return rrc;
+        }
+
+        if (rel_path[0] == 0)
+        {
+            return DOS_ERR_ACCESS_DENIED;
+        }
+        if (_fs_strcasecmp(&rel_path[0], &fs->cwd[0]) == 0)
+        {
+            return DOS_ERR_RMDIR_CURRENT;
+        }
+
+        dos_fpfs_dirent_t ent;
+        u32 parent_lba = 0;
+        u32 parent_secs = 0;
+        u8 leaf_name[64];
+        i32 lrc = fs_lookup_fpfs_path(fs, &fpfs_path[0], &ent, &parent_lba, &parent_secs, &leaf_name[0]);
+        if (lrc != DOS_ERR_OK)
+        {
+            return DOS_ERR_PATH_NOT_FOUND;
+        }
+        if ((ent.flags & DOS_FPFS_FLAG_DIR) == 0 || leaf_name[0] == 0)
+        {
+            return DOS_ERR_ACCESS_DENIED;
+        }
+
+        if (c::fpfs_delete(parent_lba, parent_secs, &leaf_name[0]) != 0)
+        {
+            return DOS_ERR_ACCESS_DENIED;
+        }
+        return DOS_ERR_OK;
+    }
+
+    i32 fs_chdir(dos_fs_t *fs, u8 *dos_path)
+    {
+        if (fs == nullptr || dos_path == nullptr)
+        {
+            return DOS_ERR_PATH_NOT_FOUND;
+        }
+
+        u8 rel_path[DOS_MAX_PATH];
+        u8 fpfs_path[DOS_MAX_PATH];
+        i32 rrc = _fs_resolve_internal(fs, dos_path, &rel_path[0], DOS_MAX_PATH, &fpfs_path[0], DOS_MAX_PATH);
+        if (rrc != DOS_ERR_OK)
+        {
+            return rrc;
+        }
+
+        dos_fpfs_dirent_t ent;
+        i32 lrc = fs_lookup_fpfs_path(fs, &fpfs_path[0], &ent, nullptr, nullptr, nullptr);
+        if (lrc != DOS_ERR_OK || (ent.flags & DOS_FPFS_FLAG_DIR) == 0)
+        {
+            return DOS_ERR_PATH_NOT_FOUND;
+        }
+
+        _fs_str_copy(&fs->cwd[0], &rel_path[0], DOS_MAX_PATH);
+        return DOS_ERR_OK;
+    }
+
+    i32 fs_find_next(dos_fs_t *fs, dos_mem_t *mem, u64 dta_gpa)
+    {
+        if (fs == nullptr || mem == nullptr || fs->find.active == 0)
+        {
+            return DOS_ERR_NO_MORE_FILES;
+        }
+
+        u8 name83[16];
+        while (fs->find.index < fs->find.count)
+        {
+            dos_fpfs_dirent_t *e = &fs->find.entries[fs->find.index];
+            fs->find.index++;
+
+            if ((e->flags & DOS_FPFS_FLAG_VALID) == 0 || (e->flags & DOS_FPFS_FLAG_DELETED) != 0)
+            {
+                continue;
+            }
+
+            bool is_dir = (e->flags & DOS_FPFS_FLAG_DIR) != 0;
+            if (is_dir && (fs->find.attr_mask & DOS_ATTR_DIRECTORY) == 0)
+            {
+                continue;
+            }
+
+            fs_to_83(&e->name[0], &name83[0]);
+            bool matched = fs_match_wildcard(&fs->find.pattern[0], &e->name[0]);
+            if (!matched)
+            {
+                matched = fs_match_wildcard(&fs->find.pattern[0], &name83[0]);
+            }
+            if (!matched)
+            {
+                continue;
+            }
+
+            // Write 43-byte DOS DTA FindFirst/FindNext record
+            gpa_zero(mem, dta_gpa, 43);
+            gpa_write8(mem, dta_gpa + 0, 3); // 1-based drive C:
+            gpa_write8(mem, dta_gpa + 21, is_dir ? DOS_ATTR_DIRECTORY : DOS_ATTR_ARCHIVE);
+            gpa_write16(mem, dta_gpa + 22, 0x0000); // DOS packed time (00:00:00)
+            gpa_write16(mem, dta_gpa + 24, 0x1821); // DOS packed date (1992-01-01)
+            gpa_write32(mem, dta_gpa + 26, is_dir ? 0 : e->size);
+
+            for (u32 i = 0; i < 12 && name83[i] != 0; i++)
+            {
+                gpa_write8(mem, dta_gpa + 30 + (u64)i, name83[i]);
+            }
+            gpa_write8(mem, dta_gpa + 42, 0);
+            return DOS_ERR_OK;
+        }
+
+        fs->find.active = 0;
+        return DOS_ERR_NO_MORE_FILES;
+    }
+
+    i32 fs_find_first(dos_fs_t *fs, u8 *pattern, u16 attr, dos_mem_t *mem, u64 dta_gpa)
+    {
+        if (fs == nullptr || pattern == nullptr || mem == nullptr)
+        {
+            return DOS_ERR_PATH_NOT_FOUND;
+        }
+
+        fs->find.active = 0;
+        fs->find.count = 0;
+        fs->find.index = 0;
+
+        // Split pattern into directory prefix and wildcard leaf
+        i32 last_sep = -1;
+        u32 plen = 0;
+        while (pattern[plen] != 0)
+        {
+            if (pattern[plen] == '\\' || pattern[plen] == '/' || pattern[plen] == ':')
+            {
+                last_sep = (i32)plen;
+            }
+            plen++;
+        }
+
+        u8 dir_part[DOS_MAX_PATH];
+        u8 pat_part[64];
+
+        if (last_sep < 0)
+        {
+            dir_part[0] = '.';
+            dir_part[1] = 0;
+            _fs_str_copy(&pat_part[0], pattern, 64);
+        }
+        else
+        {
+            u32 dlen = (u32)last_sep + 1;
+            if (dlen >= DOS_MAX_PATH)
+            {
+                return DOS_ERR_PATH_NOT_FOUND;
+            }
+            for (u32 i = 0; i < dlen; i++)
+            {
+                dir_part[i] = pattern[i];
+            }
+            dir_part[dlen] = 0;
+            _fs_str_copy(&pat_part[0], pattern + dlen, 64);
+        }
+
+        if (pat_part[0] == 0)
+        {
+            _fs_str_copy(&pat_part[0], "*.*", 64);
+        }
+
+        u8 fpfs_dir[DOS_MAX_PATH];
+        i32 rrc = fs_resolve_dos_path(fs, &dir_part[0], &fpfs_dir[0], DOS_MAX_PATH);
+        if (rrc != DOS_ERR_OK)
+        {
+            return rrc;
+        }
+
+        dos_fpfs_dirent_t dir_ent;
+        i32 lrc = fs_lookup_fpfs_path(fs, &fpfs_dir[0], &dir_ent, nullptr, nullptr, nullptr);
+        if (lrc != DOS_ERR_OK || (dir_ent.flags & DOS_FPFS_FLAG_DIR) == 0 ||
+            dir_ent.size == 0 || (dir_ent.size % DOS_FPFS_SECTOR_SIZE) != 0)
+        {
+            return DOS_ERR_PATH_NOT_FOUND;
+        }
+
+        u32 dir_lba = dir_ent.start_lba;
+        u32 dir_secs = dir_ent.size / DOS_FPFS_SECTOR_SIZE;
+        i32 count = c::fpfs_readdir(dir_lba, dir_secs, (u8 *)fs->find.entries, DOS_FIND_MAX_ENTRIES);
+        if (count < 0)
+        {
+            return DOS_ERR_PATH_NOT_FOUND;
+        }
+
+        fs->find.active = 1;
+        fs->find.count = (u32)count;
+        fs->find.index = 0;
+        fs->find.attr_mask = (u32)attr;
+        _fs_str_copy(&fs->find.pattern[0], &pat_part[0], 16);
+
+        return fs_find_next(fs, mem, dta_gpa);
+    }
+}
+
+#endif

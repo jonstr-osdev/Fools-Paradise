@@ -10,8 +10,10 @@
 /
 *//*************************************************************************************/
 
-#ifndef MOSL_SEA_GAME_TEMPLATE_LOGIC
+#if !defined(SEA_TEMPLATE_STANDALONE) || !defined(MOSL_SEA_GAME_TEMPLATE_LOGIC)
+#ifdef SEA_TEMPLATE_STANDALONE
 #define MOSL_SEA_GAME_TEMPLATE_LOGIC
+#endif
 
 #include "/lib/sea/sea.mosl"
 
@@ -27,7 +29,7 @@ namespace sea_tpl
 struct game_state_t {
     i32                mode;
     bool               day_cycle;
-    bool               show_help;
+    bool               skip_mouse_frame;
     u8                 _pad0[2];
 
     sea::action_sys_t  act;
@@ -70,11 +72,16 @@ void _on_action_event(u8 *ctx, sea::game_event_t *ev)
 void _set_mode(sea::runtime_t *rt, i32 new_mode)
 {
     G.mode = new_mode;
+    if (rt)
+    {
+        rt->ui_modal_open = (new_mode != TPL_MODE_PLAY);
+    }
     if (rt && !rt->in_editor && G.win)
     {
         bool lock = (new_mode == TPL_MODE_PLAY);
         c::win_set_mouse_capture((u8 *)G.win, lock ? 1 : 0);
-        rt->mouse_locked = (c::win_get_mouse_capture((u8 *)G.win) != 0);
+        rt->mouse_locked   = (c::win_get_mouse_capture((u8 *)G.win) != 0);
+        G.skip_mouse_frame = lock && rt->mouse_locked;
     }
 }
 
@@ -116,15 +123,33 @@ bool _load_game(sea::runtime_t *rt)
         return false;
     }
 
-    if (doc.active_scene[0] != 0 && c::strcmp(&doc.active_scene[0], &rt->world->scene_path[0]) != 0)
+    u8 target_scene[SEA_SCENE_PATH_MAX];
+    if (doc.active_scene[0] != 0)
     {
-        sea::scene_load_fpfs(rt->world, rt->cam, &doc.active_scene[0]);
+        sea::_copy_str_n(&target_scene[0], SEA_SCENE_PATH_MAX, &doc.active_scene[0]);
+    }
+    else
+    {
+        sea::_copy_str_n(&target_scene[0], SEA_SCENE_PATH_MAX, &rt->world->scene_path[0]);
+    }
+
+    /* Always reload scene cleanly and clear suspended world stack so pre-pickup saves never softlock */
+    sea::world_stack_shutdown(&G.wstack);
+    sea::world_stack_init(&G.wstack);
+    if (target_scene[0] != 0)
+    {
+        if (!sea::scene_load_fpfs(rt->world, rt->cam, &target_scene[0]))
+        {
+            sea::save_shutdown(&doc);
+            sea::actions_toast(&G.act, "Failed to reload saved scene", 2.4f);
+            return false;
+        }
+        sea::actions_sync_scene(&G.act, rt->world);
         if (rt->phys)
         {
             sea::phys_clear(rt->phys);
             sea::phys_sync_world(rt->phys, rt->world);
         }
-        sea::actions_sync_scene(&G.act, rt->world);
     }
 
     G.clk = doc.clock;
@@ -151,14 +176,29 @@ void on_init(sea::runtime_t *rt)
     c::memset((u8 *)&G, 0, sizeof(game_state_t));
     G.win = saved_win;
     sea::_copy_str_n(&G.title[0], 48, "SEA 3D GAME TEMPLATE");
-    sea::_copy_str_n(&G.save_path[0], 128, "/projects/sea_template/save0.seasave");
+    if (rt && rt->world && rt->world->scene_path[0] == '/')
+    {
+        u8 sdir[128];
+        sea::_copy_str_n(&sdir[0], 128, &rt->world->scene_path[0]);
+        i32 slash = -1;
+        for (i32 ci = 0; sdir[ci] != 0; ci++)
+        {
+            if (sdir[ci] == '/') { slash = ci; }
+        }
+        if (slash >= 0) { sdir[slash + 1] = 0; }
+        else            { sdir[0] = '/'; sdir[1] = 0; }
+        c::snprintf(&G.save_path[0], 128, "%ssave0.seasave", &sdir[0]);
+    }
+    else
+    {
+        sea::_copy_str_n(&G.save_path[0], 128, "/projects/sea_template/save0.seasave");
+    }
 
     sea::world_stack_init(&G.wstack);
     sea::audio3d_init(&G.aud, rt->mixer, rt->assets);
     sea::actions_init(&G.act, &G.aud, &G.wstack, (sea::project_t *)(0));
     sea::clock_init(&G.clk, 10.5f, 1.0f, 1, 5);
     G.day_cycle = false;
-    G.show_help = true;
 
     /* Subscribe custom gameplay reactions on the shared event bus */
     sea::events_subscribe(&G.act.bus, SEA_EV_ACT_PICKUP, (u8 *)&_on_action_event, (u8 *)rt);
@@ -206,6 +246,7 @@ void on_fixed_update(sea::runtime_t *rt)
 void on_update(sea::runtime_t *rt)
 {
     if (!rt || !rt->cam) { return; }
+    rt->ui_modal_open = (G.mode != TPL_MODE_PLAY);
 
     /* Sign modal dismissal */
     if (G.mode == TPL_MODE_SIGN)
@@ -232,12 +273,20 @@ void on_update(sea::runtime_t *rt)
         return;
     }
 
-    /* Toggle Pause (Esc) or Inventory (Tab / I) during standalone play.
-       In Editor PLAY mode, Esc stops PLAY cleanly so use P / Tab for menus. */
-    if (!rt->in_editor && input::pressed(SC_ESCAPE))
+    /* Toggle Pause (Esc / P) or Inventory (Tab / I).
+       In Editor PLAY mode, Esc closes open in-game modals cleanly and stops PLAY when no modal is open. */
+    if (input::pressed(SC_ESCAPE))
     {
-        _set_mode(rt, (G.mode == TPL_MODE_PLAY) ? TPL_MODE_PAUSE : TPL_MODE_PLAY);
-        return;
+        if (!rt->in_editor)
+        {
+            _set_mode(rt, (G.mode == TPL_MODE_PLAY) ? TPL_MODE_PAUSE : TPL_MODE_PLAY);
+            return;
+        }
+        else if (G.mode != TPL_MODE_PLAY)
+        {
+            _set_mode(rt, TPL_MODE_PLAY);
+            return;
+        }
     }
     if (input::pressed(SC_P))
     {
@@ -249,14 +298,29 @@ void on_update(sea::runtime_t *rt)
         _set_mode(rt, (G.mode == TPL_MODE_INV) ? TPL_MODE_PLAY : TPL_MODE_INV);
         return;
     }
-    if (input::pressed(SC_F1))
-    {
-        G.show_help = !G.show_help;
-    }
 
     if (G.mode != TPL_MODE_PLAY)
     {
         return;
+    }
+
+    /* Standalone focus-loss release & click-to-recapture */
+    if (!rt->in_editor && G.win)
+    {
+        if (rt->mouse_locked)
+        {
+            if (input::focus_lost() || c::win_get_mouse_capture((u8 *)G.win) == 0)
+            {
+                rt->mouse_locked   = false;
+                G.skip_mouse_frame = false;
+            }
+        }
+        else if (input::mouse_pressed(0))
+        {
+            c::win_set_mouse_capture((u8 *)G.win, 1);
+            rt->mouse_locked   = (c::win_get_mouse_capture((u8 *)G.win) != 0);
+            G.skip_mouse_frame = rt->mouse_locked;
+        }
     }
 
     /* Camera look (Arrow keys + captured mouse / LMB drag) */
@@ -270,8 +334,15 @@ void on_update(sea::runtime_t *rt)
 
     if (!rt->in_editor && rt->mouse_locked)
     {
-        dyaw   = dyaw   + (f32)input::mouse_dx() * 0.0035f;
-        dpitch = dpitch - (f32)input::mouse_dy() * 0.0035f;
+        if (G.skip_mouse_frame)
+        {
+            G.skip_mouse_frame = false;
+        }
+        else
+        {
+            dyaw   = dyaw   + (f32)input::mouse_dx() * 0.0035f;
+            dpitch = dpitch - (f32)input::mouse_dy() * 0.0035f;
+        }
     }
     else if (!rt->in_editor && input::mouse_down(0))
     {
@@ -409,11 +480,11 @@ void on_hud(sea::runtime_t *rt)
         return;
     }
 
-    /* ---- 3. Inventory Modal ---- */
+    /* ---- 3. Inventory Modal (up to 12 slots in 4x3 grid) ---- */
     if (G.mode == TPL_MODE_INV)
     {
         i32 ix, iy;
-        if (sea::ui_modal_begin(&ui, 380, 260, "INVENTORY (Tab / Click Item)", &ix, &iy))
+        if (sea::ui_modal_begin(&ui, 380, 284, "INVENTORY (Tab / Click Item)", &ix, &iy))
         {
             if (G.act.inv.count == 0)
             {
@@ -423,8 +494,8 @@ void on_hud(sea::runtime_t *rt)
             else
             {
                 i32 sw = 84;
-                i32 sh = 64;
-                for (u32 i = 0; i < G.act.inv.count && i < 8; i++)
+                i32 sh = 60;
+                for (u32 i = 0; i < G.act.inv.count && i < 12; i++)
                 {
                     i32 col = (i32)(i % 4);
                     i32 row = (i32)(i / 4);
@@ -445,7 +516,7 @@ void on_hud(sea::runtime_t *rt)
                     }
                 }
             }
-            if (sea::ui_button(&ui, ix, iy + 180, 364, 30, "Close Inventory (Tab)", true))
+            if (sea::ui_button(&ui, ix, iy + 202, 364, 30, "Close Inventory (Tab)", true))
             {
                 _set_mode(rt, TPL_MODE_PLAY);
             }
@@ -495,9 +566,17 @@ void on_hud(sea::runtime_t *rt)
                          0xFF28A055, &hplbl[0]);
 
     u8 inv_hdr[64];
-    c::snprintf(&inv_hdr[0], 64, "Items: %u  |  [Tab] Inv  [Esc/P] Menu", (u64)G.act.inv.count);
-    sea::ui_panel(&ui, vx + 190, vy + 12, 310, 22, SEA_UI_COL_HEADER, SEA_UI_COL_BORDER);
-    sea::ui_text_clip(rt->cv, vx + 198, vy + 15, 294, &inv_hdr[0], SEA_UI_COL_TEXT, SEA_UI_COL_HEADER, ui.gw);
+    c::snprintf(&inv_hdr[0], 64, "Items: %u | [Tab] Inv [Esc/P] Menu", (u64)G.act.inv.count);
+    i32 ih_w = 330;
+    if (vx + 190 + ih_w > vx + vw - 8)
+    {
+        ih_w = (vx + vw - 8) - (vx + 190);
+    }
+    if (ih_w > 60)
+    {
+        sea::ui_panel(&ui, vx + 190, vy + 12, ih_w, 22, SEA_UI_COL_HEADER, SEA_UI_COL_BORDER);
+        sea::ui_text_clip(rt->cv, vx + 198, vy + 15, ih_w - 14, &inv_hdr[0], SEA_UI_COL_TEXT, SEA_UI_COL_HEADER, ui.gw);
+    }
 
     /* Bottom-center Interaction Prompt ("[E] Flip lever_gate") */
     if (G.act.hover_prompt[0] != 0)
@@ -543,9 +622,9 @@ void _auto_register()
 
 } // namespace sea_tpl
 
+#endif
+
 /* Auto-register game hooks whenever loaded via Sea Editor [Script] or Fool load() */
 #ifndef SEA_TEMPLATE_STANDALONE
 sea_tpl::_auto_register();
-#endif
-
 #endif

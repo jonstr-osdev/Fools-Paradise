@@ -20,6 +20,7 @@
 #define TEXED_TOOL_PICK   2
 #define TEXED_TOOL_FILL   3
 #define TEXED_UNDO_MAX    8
+#define TEXED_MAX_DIM     512
 
 namespace tex_ed
 {
@@ -103,7 +104,7 @@ void _push_undo(inst_t *s)
 
 void _sync_to_target(inst_t *s)
 {
-    if (!s || !s->pixels) { return; }
+    if (!s || !s->pixels || (s->cfg_flags & PLUG_F_READONLY) != 0) { return; }
     u64 bytes = (u64)s->w * (u64)s->h * 4;
 
     if (s->target_kind == PLUG_ASSET_TEX && s->target_tex)
@@ -139,7 +140,7 @@ void _sync_to_target(inst_t *s)
 
 bool _do_undo(inst_t *s)
 {
-    if (!s || s->undo_count == 0) { return false; }
+    if (!s || (s->cfg_flags & PLUG_F_READONLY) != 0 || s->undo_count == 0) { return false; }
     s->undo_count--;
     u32 *snap = s->undo_buf[s->undo_count];
     u32 nw = s->undo_w[s->undo_count];
@@ -156,7 +157,11 @@ bool _do_undo(inst_t *s)
 
 bool _resize_image(inst_t *s, u32 nw, u32 nh)
 {
-    if (!s || nw == 0 || nh == 0 || nw > 256 || nh > 256) { return false; }
+    if (!s || (s->cfg_flags & PLUG_F_READONLY) != 0 ||
+        nw == 0 || nh == 0 || nw > TEXED_MAX_DIM || nh > TEXED_MAX_DIM)
+    {
+        return false;
+    }
     u32 *np = (u32 *)c::malloc((u64)nw * (u64)nh * 4);
     if (!np) { return false; }
     c::memset((u8 *)np, 0, (u64)nw * (u64)nh * 4);
@@ -179,11 +184,11 @@ bool _resize_image(inst_t *s, u32 nw, u32 nh)
     return true;
 }
 
-void _flood_fill(inst_t *s, i32 sx, i32 sy, u32 new_col)
+bool _flood_fill(inst_t *s, i32 sx, i32 sy, u32 new_col)
 {
-    if (!s || !s->pixels || sx < 0 || sy < 0 || sx >= (i32)s->w || sy >= (i32)s->h) { return; }
+    if (!s || !s->pixels || sx < 0 || sy < 0 || sx >= (i32)s->w || sy >= (i32)s->h) { return false; }
     u32 target = s->pixels[(u64)sy * s->w + (u64)sx];
-    if (target == new_col) { return; }
+    if (target == new_col) { return false; }
 
     u32 cap = s->w * s->h;
     u32 *qx = (u32 *)c::malloc((u64)cap * 4);
@@ -192,7 +197,7 @@ void _flood_fill(inst_t *s, i32 sx, i32 sy, u32 new_col)
     {
         if (qx) { c::free((u8 *)qx); }
         if (qy) { c::free((u8 *)qy); }
-        return;
+        return false;
     }
 
     u32 head = 0, tail = 0;
@@ -227,6 +232,7 @@ void _flood_fill(inst_t *s, i32 sx, i32 sy, u32 new_col)
 
     c::free((u8 *)qx);
     c::free((u8 *)qy);
+    return true;
 }
 
 void _put_pixel_mirrored(inst_t *s, i32 px, i32 py, u32 col)
@@ -291,28 +297,96 @@ bool _save_bmp(inst_t *s, u8 *path)
 
     bool ok = plug::write_fpfs(path, buf, total);
     c::free(buf);
-    if (ok) { s->dirty = false; }
+    if (ok)
+    {
+        s->dirty = false;
+        c::strncpy(&s->file_path[0], path, 255);
+    }
     return ok;
 }
 
-bool _load_bmp(inst_t *s, u8 *path)
+bool _load_bmp(inst_t *s, u8 *path, bool sync_target = true)
 {
-    gfx::tex_t *t = gfx::tex_load_bmp(path);
-    if (!t) { return false; }
-    if (t->w > 256 || t->h > 256)
+    if (!s || !path || path[0] == 0) { return false; }
+    if (sync_target && (s->cfg_flags & PLUG_F_READONLY) != 0) { return false; }
+
+    u32 *new_px = (u32 *)(0);
+    u32 nw = 0;
+    u32 nh = 0;
+
+    /* Direct 32-bit BGRA parse to preserve alpha round-trip */
+    u32 raw_sz = 0;
+    u8 *raw = plug::read_fpfs(path, &raw_sz, 16777216);
+    if (raw)
     {
-        gfx::tex_free(t);
-        return false;
+        gfx::bmp_header_t hdr;
+        if (gfx::bmp_parse_header(raw, raw_sz, TEXED_MAX_DIM, TEXED_MAX_DIM, &hdr) == BMP_OK && hdr.bpp == 32)
+        {
+            u64 cnt = (u64)hdr.w * (u64)hdr.h;
+            new_px = (u32 *)c::malloc(cnt * 4);
+            if (new_px)
+            {
+                bool any_alpha = false;
+                for (u32 y = 0; y < hdr.h; y++)
+                {
+                    u32 src_y = hdr.top_down ? y : (hdr.h - 1 - y);
+                    u8 *row = raw + hdr.pixel_data_offs + ((u64)src_y * hdr.row_stride);
+                    for (u32 x = 0; x < hdr.w; x++)
+                    {
+                        u64 off = (u64)x * 4;
+                        u32 b = (u32)row[off + 0];
+                        u32 g = (u32)row[off + 1];
+                        u32 r = (u32)row[off + 2];
+                        u32 a = (u32)row[off + 3];
+                        if (a != 0) { any_alpha = true; }
+                        new_px[(u64)y * (u64)hdr.w + (u64)x] = (a << 24) | (r << 16) | (g << 8) | b;
+                    }
+                }
+                if (!any_alpha)
+                {
+                    for (u64 i = 0; i < cnt; i++)
+                    {
+                        new_px[i] |= 0xFF000000;
+                    }
+                }
+                nw = hdr.w;
+                nh = hdr.h;
+            }
+        }
+        c::free(raw);
     }
-    _push_undo(s);
+
+    /* Fallback to gfx::tex_load_bmp for 24-bit and other BMPs */
+    if (!new_px)
+    {
+        gfx::tex_t *t = gfx::tex_load_bmp(path);
+        if (!t) { return false; }
+        if (t->w == 0 || t->h == 0 || t->w > TEXED_MAX_DIM || t->h > TEXED_MAX_DIM)
+        {
+            gfx::tex_free(t);
+            return false;
+        }
+        new_px = t->pixels;
+        nw = t->w;
+        nh = t->h;
+        t->pixels = (u32 *)(0);
+        gfx::tex_free(t);
+    }
+
+    if (sync_target) { _push_undo(s); }
     if (s->pixels) { c::free((u8 *)s->pixels); }
-    s->pixels = t->pixels;
-    s->w = t->w;
-    s->h = t->h;
-    t->pixels = (u32 *)(0);
-    gfx::tex_free(t);
+    s->pixels = new_px;
+    s->w = nw;
+    s->h = nh;
     c::strncpy(&s->file_path[0], path, 255);
-    _sync_to_target(s);
+    if (sync_target)
+    {
+        _sync_to_target(s);
+    }
+    else
+    {
+        s->dirty = false;
+    }
     return true;
 }
 
@@ -336,15 +410,14 @@ u8 *pl_open(u8 *target, u32 kind, plug_host_t *host, plug_cfg_t *cfg)
     {
         def_w = (u32)plug::arg_i32(cfg->args, "w", 16);
         def_h = (u32)plug::arg_i32(cfg->args, "h", 16);
-        if (def_w < 4 || def_w > 256) { def_w = 16; }
-        if (def_h < 4 || def_h > 256) { def_h = 16; }
+        if (def_w < 4 || def_w > TEXED_MAX_DIM) { def_w = 16; }
+        if (def_h < 4 || def_h > TEXED_MAX_DIM) { def_h = 16; }
     }
 
     if (kind == PLUG_ASSET_TEX && target)
     {
         gfx::tex_t *t = (gfx::tex_t *)target;
-        s->target_tex = t;
-        if (t->pixels && t->w > 0 && t->h > 0 && t->w <= 256 && t->h <= 256)
+        if (t->pixels && t->w > 0 && t->h > 0 && t->w <= TEXED_MAX_DIM && t->h <= TEXED_MAX_DIM)
         {
             s->w = t->w;
             s->h = t->h;
@@ -352,14 +425,29 @@ u8 *pl_open(u8 *target, u32 kind, plug_host_t *host, plug_cfg_t *cfg)
             if (s->pixels)
             {
                 c::memcpy((u8 *)s->pixels, (u8 *)t->pixels, (u64)s->w * (u64)s->h * 4);
+                s->target_tex = t;
             }
+            else
+            {
+                s->target_tex = (gfx::tex_t *)(0);
+                s->target_spr = (gfx::sprite_t *)(0);
+            }
+        }
+        else if (!t->pixels && t->w == 0 && t->h == 0)
+        {
+            s->target_tex = t;
+        }
+        else
+        {
+            /* Exceeds max editable size -> detach so fallback never clobbers live texture */
+            s->target_tex = (gfx::tex_t *)(0);
+            s->target_spr = (gfx::sprite_t *)(0);
         }
     }
     else if (kind == PLUG_ASSET_SPRITE && target)
     {
         gfx::sprite_t *sp = (gfx::sprite_t *)target;
-        s->target_spr = sp;
-        if (sp->pixels && sp->w > 0 && sp->h > 0 && sp->w <= 256 && sp->h <= 256)
+        if (sp->pixels && sp->w > 0 && sp->h > 0 && sp->w <= TEXED_MAX_DIM && sp->h <= TEXED_MAX_DIM)
         {
             s->w = (u32)sp->w;
             s->h = (u32)sp->h;
@@ -367,12 +455,27 @@ u8 *pl_open(u8 *target, u32 kind, plug_host_t *host, plug_cfg_t *cfg)
             if (s->pixels)
             {
                 c::memcpy((u8 *)s->pixels, (u8 *)sp->pixels, (u64)s->w * (u64)s->h * 4);
+                s->target_spr = sp;
             }
+            else
+            {
+                s->target_tex = (gfx::tex_t *)(0);
+                s->target_spr = (gfx::sprite_t *)(0);
+            }
+        }
+        else if (!sp->pixels && sp->w == 0 && sp->h == 0)
+        {
+            s->target_spr = sp;
+        }
+        else
+        {
+            s->target_tex = (gfx::tex_t *)(0);
+            s->target_spr = (gfx::sprite_t *)(0);
         }
     }
     else if (kind == PLUG_ASSET_PATH && target)
     {
-        _load_bmp(s, target);
+        _load_bmp(s, target, false);
     }
 
     if (!s->pixels)
@@ -416,6 +519,14 @@ void _compute_layout(inst_t *s, i32 cw, i32 ch)
     s->side_w = compact ? 110 : 168;
     if (s->side_w > cw / 3) { s->side_w = cw / 3; }
 
+    if (s->w == 0 || s->h == 0)
+    {
+        s->cell_px = 0;
+        s->grid_x  = s->side_w + 10;
+        s->grid_y  = s->bar_h + 10;
+        return;
+    }
+
     i32 avail_w = cw - s->side_w - 20;
     i32 avail_h = ch - s->bar_h - 20;
     if (avail_w < 16) { avail_w = 16; }
@@ -433,41 +544,58 @@ void _compute_layout(inst_t *s, i32 cw, i32 ch)
     s->grid_y = s->bar_h + 10 + (avail_h - gh) / 2;
 }
 
-void _apply_grid_hit(inst_t *s, i32 mx, i32 my, u8 btn, bool is_drag)
+bool _apply_grid_hit(inst_t *s, i32 mx, i32 my, u8 btn, bool is_drag)
 {
-    if ((s->cfg_flags & PLUG_F_READONLY) != 0) { return; }
+    if (!s || !s->pixels || s->cell_px <= 0 || mx < s->grid_x || my < s->grid_y) { return false; }
     i32 px = (mx - s->grid_x) / s->cell_px;
     i32 py = (my - s->grid_y) / s->cell_px;
-    if (px < 0 || py < 0 || px >= (i32)s->w || py >= (i32)s->h) { return; }
+    if (px < 0 || py < 0 || px >= (i32)s->w || py >= (i32)s->h) { return false; }
 
     if (btn == 1 || s->tool == TEXED_TOOL_PICK)
     {
         s->fg_color = s->pixels[(u64)py * s->w + (u64)px];
-        return;
+        return false;
     }
 
-    if (!is_drag && !s->stroke_saved)
+    if ((s->cfg_flags & PLUG_F_READONLY) != 0 || btn != 0) { return false; }
+
+    if (s->tool == TEXED_TOOL_FILL)
+    {
+        if (is_drag) { return false; }
+        if (s->pixels[(u64)py * s->w + (u64)px] == s->fg_color) { return false; }
+        if (!s->stroke_saved)
+        {
+            _push_undo(s);
+            s->stroke_saved = true;
+        }
+        if (!_flood_fill(s, px, py, s->fg_color)) { return false; }
+        _sync_to_target(s);
+        return true;
+    }
+
+    if (!s->stroke_saved)
     {
         _push_undo(s);
         s->stroke_saved = true;
     }
 
-    if (s->tool == TEXED_TOOL_FILL && !is_drag)
-    {
-        _flood_fill(s, px, py, s->fg_color);
-        _sync_to_target(s);
-        return;
-    }
-
     u32 col = (s->tool == TEXED_TOOL_ERASE) ? 0x00000000 : s->fg_color;
     _put_pixel_mirrored(s, px, py, col);
     _sync_to_target(s);
+    return true;
 }
 
 u32 pl_event(u8 *inst, event_t *ev)
 {
     inst_t *s = (inst_t *)inst;
     if (!s || !ev) { return PLUG_EV_NONE; }
+
+    if (ev->type == EV_FOCUS_LOST)
+    {
+        s->painting = false;
+        s->stroke_saved = false;
+        return PLUG_EV_NONE;
+    }
 
     if (ev->type == EV_KEY_PRESS)
     {
@@ -479,6 +607,7 @@ u32 pl_event(u8 *inst, event_t *ev)
         {
             return _do_undo(s) ? (PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED) : PLUG_EV_CONSUMED;
         }
+        if ((mods & (MOD_CTRL | MOD_ALT)) != 0) { return PLUG_EV_NONE; }
         if (ch == 'b' || ch == 'B') { s->tool = TEXED_TOOL_DRAW;  return PLUG_EV_CONSUMED | PLUG_EV_DIRTY; }
         if (ch == 'e' || ch == 'E') { s->tool = TEXED_TOOL_ERASE; return PLUG_EV_CONSUMED | PLUG_EV_DIRTY; }
         if (ch == 'i' || ch == 'I') { s->tool = TEXED_TOOL_PICK;  return PLUG_EV_CONSUMED | PLUG_EV_DIRTY; }
@@ -495,8 +624,11 @@ u32 pl_event(u8 *inst, event_t *ev)
         s->my = ev->payload.mouse_move.y_abs;
         if (s->painting)
         {
-            _apply_grid_hit(s, s->mx, s->my, 0, true);
-            return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED;
+            if (_apply_grid_hit(s, s->mx, s->my, 0, true))
+            {
+                return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED;
+            }
+            return PLUG_EV_CONSUMED;
         }
         return PLUG_EV_NONE;
     }
@@ -519,15 +651,17 @@ u32 pl_event(u8 *inst, event_t *ev)
         /* Top toolbar buttons */
         if (my < s->bar_h)
         {
+            if (btn != 0) { return PLUG_EV_CONSUMED; }
             i32 bx = 6;
             i32 bw = 54;
             i32 bh = s->bar_h - 6;
             if (plug::pt_in(mx, my, bx, 3, bw, bh))
             {
+                if ((s->cfg_flags & PLUG_F_READONLY) != 0) { return PLUG_EV_CONSUMED; }
                 u8 path[256];
-                if (plug::browse(&path[0], "mode=open;title=Open BMP"))
+                if (plug::browse(&path[0], "mode=open;title=Open BMP") && _load_bmp(s, &path[0], true))
                 {
-                    _load_bmp(s, &path[0]);
+                    return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED;
                 }
                 return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
             }
@@ -544,26 +678,22 @@ u32 pl_event(u8 *inst, event_t *ev)
             bx += bw + 4;
             if (plug::pt_in(mx, my, bx, 3, bw, bh))
             {
-                _do_undo(s);
-                return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED;
+                return _do_undo(s) ? (PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED) : PLUG_EV_CONSUMED;
             }
             bx += bw + 4;
             if (plug::pt_in(mx, my, bx, 3, 46, bh))
             {
-                _resize_image(s, 16, 16);
-                return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED;
+                return _resize_image(s, 16, 16) ? (PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED) : PLUG_EV_CONSUMED;
             }
             bx += 50;
             if (plug::pt_in(mx, my, bx, 3, 46, bh))
             {
-                _resize_image(s, 32, 32);
-                return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED;
+                return _resize_image(s, 32, 32) ? (PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED) : PLUG_EV_CONSUMED;
             }
             bx += 50;
             if (plug::pt_in(mx, my, bx, 3, 46, bh))
             {
-                _resize_image(s, 64, 64);
-                return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED;
+                return _resize_image(s, 64, 64) ? (PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED) : PLUG_EV_CONSUMED;
             }
             bx += 54;
             if (plug::pt_in(mx, my, bx, 3, 56, bh))
@@ -577,6 +707,7 @@ u32 pl_event(u8 *inst, event_t *ev)
         /* Left sidebar: tools + toggles + 16-color palette */
         if (mx < s->side_w)
         {
+            if (btn != 0) { return PLUG_EV_CONSUMED; }
             i32 y = s->bar_h + 8;
             i32 bw = s->side_w - 16;
             for (u32 ti = 0; ti < 4; ti++)
@@ -626,15 +757,20 @@ u32 pl_event(u8 *inst, event_t *ev)
         /* Pixel canvas grid */
         i32 gw = s->cell_px * (i32)s->w;
         i32 gh = s->cell_px * (i32)s->h;
-        if (plug::pt_in(mx, my, s->grid_x, s->grid_y, gw, gh))
+        if (s->cell_px > 0 && plug::pt_in(mx, my, s->grid_x, s->grid_y, gw, gh))
         {
             s->stroke_saved = false;
-            _apply_grid_hit(s, mx, my, btn, false);
-            if (btn == 0 && (s->tool == TEXED_TOOL_DRAW || s->tool == TEXED_TOOL_ERASE))
+            bool mutated = _apply_grid_hit(s, mx, my, btn, false);
+            if (btn == 0 && (s->cfg_flags & PLUG_F_READONLY) == 0 &&
+                (s->tool == TEXED_TOOL_DRAW || s->tool == TEXED_TOOL_ERASE))
             {
                 s->painting = true;
             }
-            return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED;
+            if (mutated)
+            {
+                return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED;
+            }
+            return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
         }
     }
 
@@ -652,9 +788,18 @@ void pl_render(u8 *inst, canvas_t *sub)
 
     c::canvas_fill_rect((u8 *)sub, 0, 0, (u32)cw, (u32)ch, 0xFF151820);
     c::canvas_fill_rect((u8 *)sub, 0, 0, (u32)cw, (u32)s->bar_h, 0xFF202532);
-    c::canvas_fill_rect((u8 *)sub, 0, (u32)s->bar_h, (u32)s->side_w, (u32)(ch - s->bar_h), 0xFF1B1F2A);
-    c::canvas_hline((u8 *)sub, 0, (u32)(s->bar_h - 1), (u32)cw, 0xFF3A4458);
-    c::canvas_vline((u8 *)sub, (u32)(s->side_w - 1), (u32)s->bar_h, (u32)(ch - s->bar_h), 0xFF3A4458);
+    if (ch > s->bar_h)
+    {
+        c::canvas_fill_rect((u8 *)sub, 0, (u32)s->bar_h, (u32)s->side_w, (u32)(ch - s->bar_h), 0xFF1B1F2A);
+        if (s->side_w > 0)
+        {
+            c::canvas_vline((u8 *)sub, (u32)(s->side_w - 1), (u32)s->bar_h, (u32)(ch - s->bar_h), 0xFF3A4458);
+        }
+    }
+    if (s->bar_h > 0)
+    {
+        c::canvas_hline((u8 *)sub, 0, (u32)(s->bar_h - 1), (u32)cw, 0xFF3A4458);
+    }
 
     /* Top bar buttons */
     i32 bx = 6;
@@ -709,7 +854,7 @@ void pl_render(u8 *inst, canvas_t *sub)
     }
 
     /* Pixel grid canvas */
-    if (!s->pixels) { return; }
+    if (!s->pixels || s->w == 0 || s->h == 0 || s->cell_px <= 0) { return; }
     i32 cp = s->cell_px;
     for (u32 row = 0; row < s->h; row++)
     {

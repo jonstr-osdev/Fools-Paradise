@@ -441,6 +441,21 @@ u32 doc_save(const char *path)
     doc_buffer_t *buf=doc_buffer_create();
     if (!buf) return 0;
     bool ok=doc_append(buf,"#include \"/lib/gfx/assets.mosl\"");
+    bool has_sea_mesh = false;
+    for (u32 i = 0; i < SLOTS; ++i)
+    {
+        if (entries[i].book == book && entries[i].v.kind == DOC_SEA_MESH &&
+            entries[i].sea_mesh.tris && entries[i].sea_mesh.tri_count > 0 &&
+            entries[i].sea_mesh.tri_count <= 2048u)
+        {
+            has_sea_mesh = true;
+            break;
+        }
+    }
+    if (ok && has_sea_mesh)
+    {
+        ok = doc_append(buf, "#include \"/lib/sea/mesh.mosl\"");
+    }
     for (u32 i=seq>EVENTS ? seq-EVENTS : 0; ok && i<seq; ++i)
     {
         record_t *r=&records[i%EVENTS];
@@ -450,6 +465,18 @@ u32 doc_save(const char *path)
     {
         doc_value_t *v=&entries[i].v;
         if (!v->kind || entries[i].book!=book) continue;
+        if (v->kind == DOC_SEA_MESH || v->kind == DOC_SOUND || v->kind == DOC_TEX)
+        {
+            if (v->kind == DOC_SEA_MESH && entries[i].sea_mesh.tris &&
+                entries[i].sea_mesh.tri_count > 0 && entries[i].sea_mesh.tri_count <= 2048u)
+            {
+                u32 row = buf->line_count - 1;
+                u32 start = row;
+                doc_emit_seamesh_block(0, buf, &row, v->name, &entries[i].sea_mesh);
+                ok = (row > start);
+            }
+            continue;
+        }
         ok=valid(v);
         if (ok && v->kind>=DOC_TEXT)
         {
@@ -485,7 +512,12 @@ u32 doc_open(const char *path)
     {
         ed_line_t *ln=buf->lines[i];
         bool meta=!strncmp(ln->text,"// @doc ",8);
-        if (!meta && !ln->drawer_kind) continue;
+        if (!meta && (!ln->drawer_kind ||
+            ln->drawer_kind == ED_DRAWER_SEA_MESH ||
+            ln->drawer_kind == ED_DRAWER_ASSET))
+        {
+            continue;
+        }
         if (count==SLOTS && strncmp(ln->text,"// @doc - ",10)) { ok=false; break; }
         doc_value_t *v=items[count++]=calloc(1,sizeof(*v));
         if (!v) { ok=false; break; }

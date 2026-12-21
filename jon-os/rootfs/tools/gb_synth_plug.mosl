@@ -25,6 +25,7 @@ struct inst_t {
     aot_sound_t *target_snd;
     u32          target_kind;
     plug_host_t *host;
+    u32          cfg_flags;
 
     /* 6 live patch parameters */
     f32          p_channel;    /* 0=Pulse1, 1=Pulse2, 2=Wave, 3=Noise */
@@ -35,7 +36,10 @@ struct inst_t {
     f32          p_bake_ms;    /* 50..2000 ms for Bake to Sound       */
 
     u8           active_note;
+    bool         mouse_note;
+    i32          active_ch;
     i32          drag_param;
+    i32          last_w;
     i16          scope[256];
     u8           status[64];
 };
@@ -54,10 +58,19 @@ u32 _midi_to_hz(u8 midi)
     return base;
 }
 
+void _set_p(inst_t *s, u32 id, f32 v)
+{
+    if (id == 0) { s->p_channel  = clamp_f32(v, 0.0f, 3.0f); }
+    if (id == 1) { s->p_duty     = clamp_f32(v, 0.0f, 3.0f); }
+    if (id == 2) { s->p_vol      = clamp_f32(v, 1.0f, 15.0f); }
+    if (id == 3) { s->p_env_pace = clamp_f32(v, 0.0f, 7.0f); }
+    if (id == 4) { s->p_sweep    = clamp_f32(v, 0.0f, 7.0f); }
+    if (id == 5) { s->p_bake_ms  = clamp_f32(v, 50.0f, 2000.0f); }
+}
+
 void _trigger_note(inst_t *s, u8 midi_note, u8 velocity)
 {
     if (!s || !s->synth) { return; }
-    s->active_note = midi_note;
 
     /* Ensure GB APU master power (NR52) and L+R mixer routing (NR51) are enabled */
     if (!s->synth->power)
@@ -69,16 +82,29 @@ void _trigger_note(inst_t *s, u8 midi_note, u8 velocity)
 
     u32 hz = _midi_to_hz(midi_note);
     u16 gb_freq = synth_freq_from_hz(hz);
-    i32 ch = (i32)s->p_channel;
-    u8 duty = (u8)((i32)s->p_duty & 3);
-    u8 vol  = (u8)((i32)s->p_vol & 15);
+    i32 ch = (i32)floor_f32(s->p_channel + 0.5f);
+    if (ch < 0) { ch = 0; }
+    if (ch > 3) { ch = 3; }
+
+    if (s->active_ch >= 0 && s->active_ch != ch)
+    {
+        synth_note_off(s->synth, s->active_ch);
+    }
+    s->active_ch = ch;
+    s->active_note = midi_note;
+
+    u8 duty = (u8)((i32)floor_f32(s->p_duty + 0.5f) & 3);
+    i32 vol_i = (i32)floor_f32(s->p_vol + 0.5f);
+    if (vol_i < 0)  { vol_i = 0; }
+    if (vol_i > 15) { vol_i = 15; }
+    u8 vol = (u8)vol_i;
     if (velocity > 0 && velocity < 127)
     {
         vol = (u8)((vol * (u32)velocity) / 127);
         if (vol == 0) { vol = 1; }
     }
-    u8 pace  = (u8)((i32)s->p_env_pace & 7);
-    u8 sweep = (u8)((i32)s->p_sweep & 7);
+    u8 pace  = (u8)((i32)floor_f32(s->p_env_pace + 0.5f) & 7);
+    u8 sweep = (u8)((i32)floor_f32(s->p_sweep + 0.5f) & 7);
 
     if (ch == 0)
     {
@@ -102,42 +128,70 @@ void _trigger_note(inst_t *s, u8 midi_note, u8 velocity)
         u8 wave[16] = { 0x01,0x23,0x45,0x67,0x89,0xAB,0xCD,0xEF,
                         0xFE,0xDC,0xBA,0x98,0x76,0x54,0x32,0x10 };
         synth_set_wave(s->synth, &wave[0]);
-        synth_wave_on(s->synth, gb_freq, 1);
+        u16 wfreq = synth_freq_from_hz(hz * 2);
+        u8 wvol = 0;
+        if (vol >= 11)     { wvol = 1; }
+        else if (vol >= 6) { wvol = 2; }
+        else if (vol >= 1) { wvol = 3; }
+        synth_wave_on(s->synth, wfreq, wvol);
     }
     else
     {
-        u8 shift = (u8)((96 - midi_note) / 6);
+        i32 diff = 96 - (i32)midi_note;
+        if (diff < 0) { diff = 0; }
+        u8 shift = (u8)(diff / 6);
         if (shift > 13) { shift = 13; }
-        synth_noise_on(s->synth, shift, (duty >= 2), (u8)(duty & 7), vol);
+        u8 poly = (u8)((shift << 4) | ((duty >= 2) ? 0x08 : 0x00) | (duty & 7));
+        synth_write(s->synth, 0xFF20, 0x3F);
+        synth_write(s->synth, 0xFF21, (u8)((vol << 4) | pace));
+        synth_write(s->synth, 0xFF22, poly);
+        synth_write(s->synth, 0xFF23, 0x80);
     }
 }
 
 void _release_note(inst_t *s)
 {
     if (!s || !s->synth) { return; }
-    i32 ch = (i32)s->p_channel;
-    synth_note_off(s->synth, ch);
+    if (s->active_ch >= 0 && s->active_ch <= 3)
+    {
+        synth_note_off(s->synth, s->active_ch);
+    }
+    else
+    {
+        i32 ch = (i32)floor_f32(s->p_channel + 0.5f);
+        if (ch >= 0 && ch <= 3)
+        {
+            synth_note_off(s->synth, ch);
+        }
+    }
+    s->active_ch   = -1;
     s->active_note = 0;
+    s->mouse_note  = false;
 }
 
 bool _bake_to_sound(inst_t *s, aot_sound_t *dst, u32 rate, u32 dur_ms, u8 note)
 {
-    if (!s || !dst) { return false; }
+    if (!s || !dst || (s->cfg_flags & PLUG_F_READONLY) != 0) { return false; }
     if (rate < 8000 || rate > 96000) { rate = 48000; }
     if (dur_ms < 20)   { dur_ms = 20; }
     if (dur_ms > 5000) { dur_ms = 5000; }
 
     gb_synth_t *tmp = synth_new(rate);
     if (!tmp) { return false; }
-    synth_set_master_vol(tmp, 7, 7);
 
-    /* Swap synth briefly to trigger identical patch offline */
-    gb_synth_t *saved = s->synth;
-    s->synth = tmp;
+    /* Swap synth briefly to trigger identical patch offline without perturbing live UI state */
+    gb_synth_t *saved_synth = s->synth;
+    u8 saved_note = s->active_note;
+    i32 saved_ch  = s->active_ch;
+    s->synth      = tmp;
+    s->active_ch  = -1;
     _trigger_note(s, note, 127);
-    s->synth = saved;
+    s->synth       = saved_synth;
+    s->active_note = saved_note;
+    s->active_ch   = saved_ch;
 
     u32 frames = (u32)(((u64)rate * (u64)dur_ms) / 1000);
+    if (frames == 0) { frames = 1; }
     i16 *pcm = (i16 *)c::malloc((u64)frames * 4);
     if (!pcm)
     {
@@ -161,12 +215,16 @@ bool _bake_to_sound(inst_t *s, aot_sound_t *dst, u32 rate, u32 dur_ms, u8 note)
     }
 
     synth_free(tmp);
+
+    aot_sound_t out_snd;
+    out_snd.pcm      = pcm;
+    out_snd.frames   = frames;
+    out_snd.rate     = rate;
+    out_snd.channels = 2;
+    out_snd._pad     = 0;
+
     aot_sound_free(dst);
-    dst->pcm      = pcm;
-    dst->frames   = frames;
-    dst->rate     = rate;
-    dst->channels = 2;
-    dst->_pad     = 0;
+    c::memcpy((u8 *)dst, (u8 *)&out_snd, sizeof(aot_sound_t));
 
     c::snprintf(&s->status[0], 64, "Baked %ums (%u frames)", dur_ms, frames);
     c::plug_host_change(s->host);
@@ -188,27 +246,30 @@ u8 *pl_open(u8 *target, u32 kind, plug_host_t *host, plug_cfg_t *cfg)
         c::free((u8 *)s);
         return (u8 *)(0);
     }
-    synth_set_master_vol(s->synth, 7, 7);
 
     s->target_kind = kind;
     if (kind == PLUG_ASSET_SOUND && target) { s->target_snd = (aot_sound_t *)target; }
     s->host        = host;
+    s->cfg_flags   = cfg ? cfg->flags : 0;
     s->p_channel   = 0.0f;
     s->p_duty      = 2.0f;
     s->p_vol       = 12.0f;
     s->p_env_pace  = 2.0f;
     s->p_sweep     = 0.0f;
     s->p_bake_ms   = 400.0f;
+    s->active_ch   = -1;
+    s->mouse_note  = false;
     s->drag_param  = -1;
+    s->last_w      = 720;
     c::strncpy(&s->status[0], "Keys Z-M / Click Piano", 63);
 
     if (cfg && cfg->args)
     {
-        s->p_channel  = plug::arg_f32(cfg->args, "ch",    s->p_channel);
-        s->p_duty     = plug::arg_f32(cfg->args, "duty",  s->p_duty);
-        s->p_vol      = plug::arg_f32(cfg->args, "vol",   s->p_vol);
-        s->p_env_pace = plug::arg_f32(cfg->args, "env",   s->p_env_pace);
-        s->p_sweep    = plug::arg_f32(cfg->args, "sweep", s->p_sweep);
+        _set_p(s, 0, plug::arg_f32(cfg->args, "ch",    s->p_channel));
+        _set_p(s, 1, plug::arg_f32(cfg->args, "duty",  s->p_duty));
+        _set_p(s, 2, plug::arg_f32(cfg->args, "vol",   s->p_vol));
+        _set_p(s, 3, plug::arg_f32(cfg->args, "env",   s->p_env_pace));
+        _set_p(s, 4, plug::arg_f32(cfg->args, "sweep", s->p_sweep));
     }
 
     return (u8 *)s;
@@ -226,20 +287,39 @@ u32 pl_audio(u8 *inst, i16 *io_lr, u32 frames, u32 rate)
 {
     inst_t *s = (inst_t *)inst;
     if (!s || !s->synth || !io_lr || frames == 0) { return 0; }
-    if (rate < 8000) { rate = 48000; }
-    while ((s->synth->ring_wr - s->synth->ring_rd) < frames)
+    if (rate < 8000 || rate > 96000) { rate = 48000; }
+    if (rate != s->sample_rate)
     {
-        u32 need = frames - (s->synth->ring_wr - s->synth->ring_rd);
-        u32 cyc = (u32)(((u64)need * SYNTH_CPU_CLOCK) / (u64)rate) + 128;
-        synth_tick(s->synth, cyc);
+        s->sample_rate = rate;
+        s->synth->sample_period_fp = (u32)(((u64)SYNTH_CPU_CLOCK * 256) / (u64)rate);
     }
-    u32 n = synth_render(s->synth, io_lr, frames);
-    u32 sc_n = (n < 256) ? n : 256;
-    for (u32 i = 0; i < sc_n; i++)
+
+    u32 done = 0;
+    while (done < frames)
     {
-        s->scope[i] = io_lr[i * 2];
+        u32 chunk = frames - done;
+        if (chunk > 512) { chunk = 512; }
+        while ((s->synth->ring_wr - s->synth->ring_rd) < chunk)
+        {
+            u32 need = chunk - (s->synth->ring_wr - s->synth->ring_rd);
+            u32 cyc = (u32)(((u64)need * SYNTH_CPU_CLOCK) / (u64)rate) + 128;
+            synth_tick(s->synth, cyc);
+        }
+        u32 n = synth_render(s->synth, io_lr + (u64)done * 2, chunk);
+        if (n == 0) { break; }
+        done += n;
     }
-    return n;
+
+    u32 sc_n = (done < 256) ? done : 256;
+    if (sc_n > 0)
+    {
+        u32 start = done - sc_n;
+        for (u32 i = 0; i < sc_n; i++)
+        {
+            s->scope[i] = io_lr[(u64)(start + i) * 2];
+        }
+    }
+    return done;
 }
 
 f32 _get_p(inst_t *s, u32 id)
@@ -250,16 +330,6 @@ f32 _get_p(inst_t *s, u32 id)
     if (id == 3) { return s->p_env_pace; }
     if (id == 4) { return s->p_sweep; }
     return s->p_bake_ms;
-}
-
-void _set_p(inst_t *s, u32 id, f32 v)
-{
-    if (id == 0) { s->p_channel  = v; }
-    if (id == 1) { s->p_duty     = v; }
-    if (id == 2) { s->p_vol      = v; }
-    if (id == 3) { s->p_env_pace = v; }
-    if (id == 4) { s->p_sweep    = v; }
-    if (id == 5) { s->p_bake_ms  = v; }
 }
 
 i32 pl_cmd(u8 *inst, u32 op, u8 *arg)
@@ -315,6 +385,7 @@ i32 pl_cmd(u8 *inst, u32 op, u8 *arg)
 
 u8 _key_to_midi(u8 ch)
 {
+    if (ch >= 'A' && ch <= 'Z') { ch = (u8)(ch + 32); }
     if (ch == 'z') { return 60; } if (ch == 's') { return 61; }
     if (ch == 'x') { return 62; } if (ch == 'd') { return 63; }
     if (ch == 'c') { return 64; } if (ch == 'v') { return 65; }
@@ -328,13 +399,18 @@ u8 _key_to_midi(u8 ch)
 
 void _set_param_from_x(inst_t *s, i32 pi, i32 mx)
 {
-    f32 t = (f32)(mx - 120) / 240.0f;
+    f32 t = (f32)(mx - 120) / 239.0f;
     if (t < 0.0f) { t = 0.0f; }
     if (t > 1.0f) { t = 1.0f; }
     plug_param_t info;
     info.id = (u32)pi;
     pl_cmd((u8 *)s, PLUG_CMD_PARAM_INFO, (u8 *)&info);
-    _set_p(s, (u32)pi, info.min_val + t * (info.max_val - info.min_val));
+    f32 v = info.min_val + t * (info.max_val - info.min_val);
+    if (info.step > 0.0f)
+    {
+        v = floor_f32(v / info.step + 0.5f) * info.step;
+    }
+    _set_p(s, (u32)pi, v);
 }
 
 u32 pl_event(u8 *inst, event_t *ev)
@@ -342,11 +418,23 @@ u32 pl_event(u8 *inst, event_t *ev)
     inst_t *s = (inst_t *)inst;
     if (!s || !ev) { return PLUG_EV_NONE; }
 
+    if (ev->type == EV_FOCUS_LOST)
+    {
+        s->drag_param = -1;
+        if (s->active_note != 0 || s->mouse_note)
+        {
+            _release_note(s);
+            return PLUG_EV_DIRTY;
+        }
+        return PLUG_EV_NONE;
+    }
+
     if (ev->type == EV_KEY_PRESS)
     {
         u8 midi = _key_to_midi(ev->payload.keys.ascii);
         if (midi > 0)
         {
+            s->mouse_note = false;
             _trigger_note(s, midi, 127);
             return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
         }
@@ -369,14 +457,28 @@ u32 pl_event(u8 *inst, event_t *ev)
         if (!ev->payload.mouse_buttons.pressed)
         {
             s->drag_param = -1;
+            if (s->mouse_note)
+            {
+                _release_note(s);
+                return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+            }
             return PLUG_EV_CONSUMED;
+        }
+        if (ev->payload.mouse_buttons.button != 0)
+        {
+            return PLUG_EV_NONE;
         }
 
         /* Bake button */
         if (s->target_snd && plug::pt_in(mx, my, 400, 10, 130, 24))
         {
-            _bake_to_sound(s, s->target_snd, 48000, (u32)s->p_bake_ms, s->active_note ? s->active_note : 60);
-            return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED;
+            if ((s->cfg_flags & PLUG_F_READONLY) != 0)
+            {
+                return PLUG_EV_CONSUMED;
+            }
+            bool ok = _bake_to_sound(s, s->target_snd, 48000, (u32)floor_f32(s->p_bake_ms + 0.5f),
+                                     s->active_note ? s->active_note : 60);
+            return ok ? (PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED) : (PLUG_EV_CONSUMED | PLUG_EV_DIRTY);
         }
 
         /* Parameter sliders */
@@ -391,12 +493,20 @@ u32 pl_event(u8 *inst, event_t *ev)
             }
         }
 
-        /* Clickable 12-key piano at bottom */
-        if (my >= 260 && my <= 350 && mx >= 16 && mx < 16 + 12 * 44)
+        /* Clickable 12-key piano at bottom (matches drawn bounds) */
+        if (my >= 260 && my < 348)
         {
-            u8 kidx = (u8)((mx - 16) / 44);
-            _trigger_note(s, (u8)(60 + kidx), 127);
-            return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+            for (u32 k = 0; k < 12; k++)
+            {
+                i32 kx = 16 + (i32)k * 44;
+                if (s->last_w > 0 && kx + 40 >= s->last_w) { break; }
+                if (mx >= kx && mx < kx + 40)
+                {
+                    s->mouse_note = true;
+                    _trigger_note(s, (u8)(60 + k), 127);
+                    return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+                }
+            }
         }
     }
     else if (ev->type == EV_MOUSE_MOVE && s->drag_param >= 0)
@@ -419,6 +529,8 @@ void pl_render(u8 *inst, canvas_t *sub)
     inst_t *s = (inst_t *)inst;
     if (!s || !sub || !sub->buf) { return; }
 
+    s->last_w = (i32)sub->w;
+
     c::canvas_fill_rect((u8 *)sub, 0, 0, sub->w, sub->h, 0xFF131822);
     c::canvas_text_px((u8 *)sub, 16, 12, "GB SYNTH INSTRUMENT", 0xFF66EE99, 0xFF131822);
 
@@ -435,7 +547,7 @@ void pl_render(u8 *inst, canvas_t *sub)
         pl_cmd((u8 *)s, PLUG_CMD_PARAM_INFO, (u8 *)&info);
         i32 sy = 44 + (i32)pi * 30;
         u8 lbl[32];
-        c::snprintf(&lbl[0], 32, "%s:%d", &info.name[0], (i32)info.value);
+        c::snprintf(&lbl[0], 32, "%s:%d", &info.name[0], (i32)floor_f32(info.value + 0.5f));
         c::canvas_text_px((u8 *)sub, 16, (u32)(sy + 4), &lbl[0], 0xFFD0DCEB, 0xFF131822);
         f32 frac = (info.value - info.min_val) / (info.max_val - info.min_val);
         plug::draw_slider(sub, 120, sy, 240, 20, frac, 0xFF44BB88);
@@ -443,16 +555,18 @@ void pl_render(u8 *inst, canvas_t *sub)
 
     /* Live oscilloscope */
     i32 ox = 390, oy = 44, ow = (i32)sub->w - 406, oh = 174;
-    if (ow > 60)
+    if (ow > 60 && oy + oh <= (i32)sub->h)
     {
         c::canvas_fill_rect((u8 *)sub, (u32)ox, (u32)oy, (u32)ow, (u32)oh, 0xFF0A0E14);
         c::canvas_rect((u8 *)sub, (u32)ox, (u32)oy, (u32)ow, (u32)oh, 0xFF335544);
         i32 my = oy + oh / 2;
         c::canvas_hline((u8 *)sub, (u32)ox, (u32)my, (u32)ow, 0xFF1C2C24);
         i32 prev_py = my;
-        for (i32 x = 0; x < ow && x < 256; x++)
+        for (i32 x = 0; x < ow; x++)
         {
-            i32 py = my - ((i32)s->scope[x] * (oh / 2 - 6)) / 32768;
+            u32 si = (u32)(((u64)x * 256) / (u64)ow);
+            if (si >= 256) { si = 255; }
+            i32 py = my - ((i32)s->scope[si] * (oh / 2 - 6)) / 32768;
             if (py < oy + 2)      { py = oy + 2; }
             if (py > oy + oh - 3) { py = oy + oh - 3; }
             i32 y0 = (x == 0 || prev_py <= py) ? py : prev_py;
@@ -478,7 +592,10 @@ void pl_render(u8 *inst, canvas_t *sub)
         c::canvas_rect((u8 *)sub, (u32)kx, 260, 40, 88, 0xFF10141C);
     }
 
-    c::canvas_text_px((u8 *)sub, 16, (u32)(sub->h - 22), &s->status[0], 0xFF99AABB, 0xFF131822);
+    if (sub->h >= 24)
+    {
+        c::canvas_text_px((u8 *)sub, 16, (u32)(sub->h - 22), &s->status[0], 0xFF99AABB, 0xFF131822);
+    }
 }
 
 plug_desc_t desc;

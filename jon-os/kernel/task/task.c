@@ -28,6 +28,7 @@
 #include "drivers/keyboard.h"
 #include "dbg/debugger.h"
 #include "dbg.h"
+#include "../sys/plug.h"
 
 /* asm routines (context_switch.asm) */
 extern void context_switch(task_t *old_task, task_t *new_task);
@@ -234,6 +235,9 @@ static void _teardown_task_resources(task_t *t)
 
     /* (3) remove any software timers owned by this task */
     timer_remove_for_task(t->id);
+
+    /* (3b) detach any plugin vtables owned by this task before freeing JIT heap */
+    plug_detach_for_task(t->id);
 
     /* clear topbar event target if this task owned it */
     if (event_get_topbar_task() == t)

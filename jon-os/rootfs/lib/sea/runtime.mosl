@@ -50,6 +50,8 @@ struct runtime_t {
     bool              in_editor;
     bool              initialized;
     bool              owns_phys;
+    bool              ui_modal_open;
+    u64               hook_owner_task;
     player_t          player;
     phys_world_t      owned_phys;
     game_hooks_t      hooks;
@@ -246,6 +248,61 @@ game_hooks_t default_walker_hooks()
 game_hooks_t _registered_hooks;
 bool         _has_registered_hooks = false;
 
+void _rt_encode_ptr(u8 *dst, u32 cap, u8 *ptr)
+{
+    if (!dst || cap < 19)
+    {
+        if (dst && cap > 0)
+        {
+            dst[0] = 0;
+        }
+        return;
+    }
+    u64 v = (u64)ptr;
+    u8 *hex = "0123456789ABCDEF";
+    dst[0] = '0';
+    dst[1] = 'x';
+    for (i32 i = 0; i < 16; i++)
+    {
+        u32 nib = (u32)((v >> (u32)((15 - i) * 4)) & 0xF);
+        dst[2 + i] = hex[nib];
+    }
+    dst[18] = 0;
+}
+
+u8 *_rt_decode_ptr(u8 *src)
+{
+    if (!src || src[0] != '0' || src[1] != 'x')
+    {
+        return (u8 *)(0);
+    }
+    u64 v = 0;
+    for (i32 i = 0; i < 16; i++)
+    {
+        u8 ch = src[2 + i];
+        u64 d = 0;
+        if (ch >= '0' && ch <= '9')      { d = (u64)(ch - '0'); }
+        else if (ch >= 'a' && ch <= 'f') { d = (u64)(ch - 'a' + 10); }
+        else if (ch >= 'A' && ch <= 'F') { d = (u64)(ch - 'A' + 10); }
+        else { return (u8 *)(0); }
+        v = (v << 4) | d;
+    }
+    return (u8 *)v;
+}
+
+bool _runtime_hooks_alive(runtime_t *rt)
+{
+    if (!rt)
+    {
+        return false;
+    }
+    if (rt->hook_owner_task <= 1)
+    {
+        return true;
+    }
+    return c::task_is_alive((u32)rt->hook_owner_task);
+}
+
 //# Register custom game hooks (callable from external MOSL scripts loaded via load_game_script).
 void register_game_hooks(game_hooks_t *hooks)
 {
@@ -259,15 +316,17 @@ void register_game_hooks(game_hooks_t *hooks)
     _registered_hooks     = *hooks;
     _has_registered_hooks = true;
 
-    /* Publish hooks + input bridge into kernel plug registry so run() child tasks (e.g. Sea Editor) see them */
+    /* Publish hooks + input bridge into kernel plug registry so run() child tasks (e.g. Sea Editor) see them.
+       Never store data pointers in vt.invoke; encode user_ctx safely in ext_list instead. */
     plug_desc_t d;
     plug::desc_init(&d, "__sea_game_hooks", "Sea Active Game Hooks", "", "", PLUG_ROLE_NONE, 0, 0, 0, 0);
+    _rt_encode_ptr(&d.ext_list[0], PLUG_EXT_MAX, hooks->user_ctx);
     d.vt.open          = hooks->on_init;
     d.vt.event         = hooks->on_update;
     d.vt.tick          = hooks->on_fixed_update;
     d.vt.render        = hooks->on_hud;
     d.vt.close         = hooks->on_shutdown;
-    d.vt.invoke        = hooks->user_ctx;
+    d.vt.invoke        = (u8 *)(0);
     d.vt.process_audio = (u8 *)&input::begin_frame;
     d.vt.cmd           = (u8 *)&input::handle;
     c::plug_register(&d);
@@ -317,7 +376,7 @@ game_hooks_t get_active_hooks()
         h.on_fixed_update = d->vt.tick;
         h.on_hud          = d->vt.render;
         h.on_shutdown     = d->vt.close;
-        h.user_ctx        = d->vt.invoke;
+        h.user_ctx        = _rt_decode_ptr(&d->ext_list[0]);
         return h;
     }
     if (_has_registered_hooks)
@@ -341,8 +400,11 @@ bool load_game_script(u8 *fpfs_path)
         return false;
     }
 
-    /* Register an unloaded stub pointing at fpfs_path and call plug_ensure_loaded()
-       so the kernel loader compiles & executes the script synchronously before PLAY begins. */
+    /* Clear local hook cache, register an unloaded stub pointing at fpfs_path, and call
+       plug_ensure_loaded() so the kernel loader compiles & re-registers the script synchronously. */
+    c::memset((u8 *)&_registered_hooks, 0, sizeof(game_hooks_t));
+    _has_registered_hooks = false;
+
     plug_desc_t stub;
     plug::desc_init(&stub, "__sea_game_hooks", "Sea Active Game Hooks", ".mosl", fpfs_path, PLUG_ROLE_NONE, 0, 0, 0, 0);
     c::plug_register(&stub);
@@ -397,11 +459,21 @@ bool runtime_init(runtime_t *rt, world_t *world, phys_world_t *phys,
 
     if (hooks)
     {
-        rt->hooks = *hooks;
+        rt->hooks           = *hooks;
+        rt->hook_owner_task = 0;
     }
     else
     {
         rt->hooks = get_active_hooks();
+        plug_desc_t *hd = c::plug_find("__sea_game_hooks");
+        if (hd && (hd->vt.open || hd->vt.event || hd->vt.tick || hd->vt.render))
+        {
+            rt->hook_owner_task = (u64)hd->owner_task_id;
+        }
+        else
+        {
+            rt->hook_owner_task = 0;
+        }
     }
     rt->user_ctx    = rt->hooks.user_ctx;
     rt->initialized = true;
@@ -409,7 +481,7 @@ bool runtime_init(runtime_t *rt, world_t *world, phys_world_t *phys,
     phys_sync_world(rt->phys, rt->world);
 
     u8 *init_fn = rt->hooks.on_init;
-    if (init_fn)
+    if (init_fn && _runtime_hooks_alive(rt))
     {
         init_fn(rt);
     }
@@ -436,11 +508,17 @@ void runtime_step(runtime_t *rt, f32 dt)
     rt->elapsed = rt->elapsed + dt;
     rt->accum   = rt->accum + dt;
 
+    if (!_runtime_hooks_alive(rt))
+    {
+        rt->running = false;
+        return;
+    }
+
     u32 steps = 0;
     u8 *fixed_fn = rt->hooks.on_fixed_update;
     while (rt->accum >= rt->fixed_dt && steps < rt->max_substeps && rt->running)
     {
-        if (fixed_fn)
+        if (fixed_fn && _runtime_hooks_alive(rt))
         {
             fixed_fn(rt);
         }
@@ -454,7 +532,7 @@ void runtime_step(runtime_t *rt, f32 dt)
     }
 
     u8 *upd_fn = rt->hooks.on_update;
-    if (upd_fn && rt->running)
+    if (upd_fn && rt->running && _runtime_hooks_alive(rt))
     {
         upd_fn(rt);
     }
@@ -475,7 +553,7 @@ void runtime_draw_hud(runtime_t *rt, canvas_t *cv, i32 vp_x, i32 vp_y, i32 vp_w,
     rt->vp_h = vp_h;
 
     u8 *hud_fn = rt->hooks.on_hud;
-    if (hud_fn)
+    if (hud_fn && _runtime_hooks_alive(rt))
     {
         hud_fn(rt);
     }
@@ -490,7 +568,7 @@ void runtime_shutdown(runtime_t *rt)
     }
 
     u8 *shut_fn = rt->hooks.on_shutdown;
-    if (shut_fn)
+    if (shut_fn && _runtime_hooks_alive(rt))
     {
         shut_fn(rt);
     }

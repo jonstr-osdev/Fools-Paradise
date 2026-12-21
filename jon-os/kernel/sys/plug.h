@@ -203,6 +203,7 @@ typedef int (*plug_loader_fn)(const char *path);
 
 void         plug_init(void);
 void         plug_set_loader(plug_loader_fn fn);
+void         plug_detach_for_task(uint64_t task_id);
 int32_t      plug_register(const plug_desc_t *desc);
 int32_t      plug_unregister(const char *name);
 plug_desc_t *plug_find(const char *name);

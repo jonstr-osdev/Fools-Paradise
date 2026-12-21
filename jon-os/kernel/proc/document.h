@@ -64,11 +64,12 @@ typedef struct {
 _Static_assert(sizeof(doc_sea_mesh_t) == 40, "doc_sea_mesh_t ABI == sea::mesh_t");
 
 typedef struct {
-    i16 *pcm;
-    u32  frames;
-    u32  rate;
-    u16  channels;
-    u16  _pad;
+    i16      *pcm;
+    u32       frames;
+    u32       rate;
+    u16       channels;
+    u16       _pad;
+    uint32_t  _pad2;
 } doc_sound_t;
 _Static_assert(sizeof(doc_sound_t) == 24, "doc_sound_t ABI == aot_sound_t");
 

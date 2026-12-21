@@ -587,15 +587,24 @@ static void _doc_refresh_assets_buf(doc_buffer_t *buf, bool raw_open)
         u8 dkind = doc_detect_para_tag(ln, &drows);
         if (dkind != ED_DRAWER_NONE)
         {
-            cur_asset_id = ln->uid;
-            has_para_anchor = true;
-            anchor_kind = dkind;
-            in_raw_blob = false;
             ln->drawer_kind = dkind;
             ln->drawer_rows = drows;
             ln->drawer_collapsed = (old_kind == dkind) ? old_collapsed : 0;
-            ln->asset_id = cur_asset_id;
+            ln->asset_id = ln->uid;
             ln->fold_hidden = 0;
+            in_raw_blob = false;
+            if (dkind == ED_DRAWER_ASSET)
+            {
+                has_para_anchor = false;
+                anchor_kind = ED_DRAWER_NONE;
+                cur_asset_id = 0;
+            }
+            else
+            {
+                cur_asset_id = ln->uid;
+                has_para_anchor = true;
+                anchor_kind = dkind;
+            }
             continue;
         }
 
@@ -632,10 +641,6 @@ static void _doc_refresh_assets_buf(doc_buffer_t *buf, bool raw_open)
                         || doc_str_contains_lit(ln->text, ln->len, "sea::mesh_t")
                         || doc_str_contains_lit(ln->text, ln->len, "sea::tri_t")
                         || in_raw_blob;
-            if (anchor_kind == ED_DRAWER_ASSET)
-            {
-                is_body = false;
-            }
             if (!is_body)
             {
                 u32 q = 0;
@@ -6078,18 +6083,16 @@ static void _drawer_render(paradise_state_t *state, doc_buffer_t *buf,
     }
     else if (ln->drawer_kind == ED_DRAWER_ASSET)
     {
-        char kind[24], name[64], path[160];
+        char kind[24], name[64], path[FILE_BROWSER_PATH_MAX];
         if (doc_parse_asset_anchor(ln, kind, sizeof(kind), name, sizeof(name), path, sizeof(path)))
         {
             i32 hdr_h = (i32)FONT_CELL_H + 4;
             char hdr[128];
             snprintf(hdr, sizeof(hdr), "Asset [%s] %s  [Edit->Plugin]", kind, name);
             _dr_draw_header(&sub, off_x, off_y, dr_w, hdr, 0xFFE5C07B);
-            char info[192];
+            char info[FILE_BROWSER_PATH_MAX + 16];
             snprintf(info, sizeof(info), "FPFS: %s", path);
-            canvas_text_px(&sub, (u32)(10 - off_x > 0 ? 10 - off_x : 2),
-                           (u32)(hdr_h + 10 - off_y > 0 ? hdr_h + 10 - off_y : hdr_h + 4),
-                           info, 0xFFC8D6EC, 0xFF161B26);
+            _dr_text(&sub, off_x, off_y, 10, hdr_h + 10, info, 0xFFC8D6EC, 0xFF161B26);
         }
     }
 }
@@ -6891,13 +6894,21 @@ static void _seamesh_edit_modal(paradise_state_t *state, doc_buffer_t *buf, u32 
     }
     if (nt > 2048u) { nt = 2048u; }
 
+    u32 want_bytes = nt * (u32)sizeof(doc_sea_tri_t);
     doc_sea_mesh_t sm;
     memset(&sm, 0, sizeof(sm));
     sm.tris = (doc_sea_tri_t *)calloc(nt, sizeof(doc_sea_tri_t));
     if (!sm.tris) { return; }
     sm.tri_count = nt;
     sm.tri_cap = nt;
-    doc_blob_read_bytes(buf, anchor_row, 0, (u8 *)sm.tris, nt * (u32)sizeof(doc_sea_tri_t));
+    if (doc_blob_read_bytes(buf, anchor_row, 0, (u8 *)sm.tris, want_bytes) != want_bytes)
+    {
+        free(sm.tris);
+        snprintf(state->status_msg, sizeof(state->status_msg),
+                 "SeaMesh '%s' blob is corrupt or truncated", name);
+        state->render_dirty = true;
+        return;
+    }
 
     plug_desc_t *pd = plug_find("model_editor");
     if (pd && plug_run_modal_c(pd, &sm, PLUG_ASSET_MESH, (0), "Sea Model Editor (Voxel+PS1)") > 0 &&
@@ -6917,7 +6928,7 @@ static void _asset_link_edit_modal(paradise_state_t *state, doc_buffer_t *buf, u
     {
         return;
     }
-    char kind[24], name[64], path[160];
+    char kind[24], name[64], path[FILE_BROWSER_PATH_MAX];
     if (!doc_parse_asset_anchor(buf->lines[anchor_row], kind, sizeof(kind),
                                 name, sizeof(name), path, sizeof(path)))
     {
@@ -7220,6 +7231,33 @@ static void _make_unique_asset_name(const doc_buffer_t *buf, const char *base,
     snprintf(out, out_cap, "%s_1", base);
 }
 
+static bool _str_ends_with_ci(const char *str, const char *suffix)
+{
+    if (!str || !suffix)
+    {
+        return false;
+    }
+    size_t slen = strlen(str);
+    size_t suflen = strlen(suffix);
+    if (slen < suflen)
+    {
+        return false;
+    }
+    const char *p = str + (slen - suflen);
+    for (size_t i = 0; i < suflen; i++)
+    {
+        char a = p[i];
+        char b = suffix[i];
+        if (a >= 'A' && a <= 'Z') { a = (char)(a + ('a' - 'A')); }
+        if (b >= 'A' && b <= 'Z') { b = (char)(b + ('a' - 'A')); }
+        if (a != b)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 static void _insert_asset_block(paradise_state_t *s, doc_buffer_t *buf,
                                 i32 preset_kind, const char *asset_name)
 {
@@ -7228,7 +7266,23 @@ static void _insert_asset_block(paradise_state_t *s, doc_buffer_t *buf,
         return;
     }
 
-    if (!_doc_has_assets_include(buf))
+    char picked_link[FILE_BROWSER_PATH_MAX];
+    picked_link[0] = '\0';
+    if (preset_kind == 5)
+    {
+        plug_cfg_t bcfg;
+        memset(&bcfg, 0, sizeof(bcfg));
+        bcfg.size = sizeof(bcfg);
+        bcfg.mode = PLUG_MODE_MODAL;
+        bcfg.args = "mode=open;title=Link FPFS Asset";
+        if (plug_invoke_by_name("browse", (0), PLUG_ASSET_NONE, (0), &bcfg, picked_link) <= 0 ||
+            !picked_link[0])
+        {
+            return;
+        }
+    }
+
+    if (preset_kind != 5 && !_doc_has_assets_include(buf))
     {
         doc_insert_line_at(s, buf, 0, "#include \"/lib/gfx/assets.mosl\"");
     }
@@ -7427,31 +7481,26 @@ static void _insert_asset_block(paradise_state_t *s, doc_buffer_t *buf,
         sm.tris = tris;
         sm.tri_count = 12;
         sm.tri_cap = 12;
+        sm.bounds_min[0] = doc_q8_to_f32_bits(-128);
+        sm.bounds_min[1] = doc_q8_to_f32_bits(0);
+        sm.bounds_min[2] = doc_q8_to_f32_bits(-128);
+        sm.bounds_max[0] = doc_q8_to_f32_bits(128);
+        sm.bounds_max[1] = doc_q8_to_f32_bits(256);
+        sm.bounds_max[2] = doc_q8_to_f32_bits(128);
         doc_emit_seamesh_block(s, buf, &ins_row, asset_name, &sm);
     }
     else if (preset_kind == 5)
     {
-        char picked[256];
-        picked[0] = '\0';
-        plug_cfg_t bcfg;
-        memset(&bcfg, 0, sizeof(bcfg));
-        bcfg.size = sizeof(bcfg);
-        bcfg.mode = PLUG_MODE_MODAL;
-        bcfg.args = "mode=open;title=Link FPFS Asset";
-        if (plug_invoke_by_name("browse", (0), PLUG_ASSET_NONE, (0), &bcfg, picked) > 0 && picked[0])
+        const char *kind = "mesh";
+        if (_str_ends_with_ci(picked_link, ".bmp") || _str_ends_with_ci(picked_link, ".spr"))
         {
-            const char *kind = "mesh";
-            size_t plen = strlen(picked);
-            if (plen >= 4 && (strcmp(picked + plen - 4, ".bmp") == 0 || strcmp(picked + plen - 4, ".spr") == 0))
-            {
-                kind = "tex";
-            }
-            else if (plen >= 4 && strcmp(picked + plen - 4, ".wav") == 0)
-            {
-                kind = "wav";
-            }
-            doc_emit_asset_link(s, buf, &ins_row, kind, asset_name, picked);
+            kind = "tex";
         }
+        else if (_str_ends_with_ci(picked_link, ".wav"))
+        {
+            kind = "wav";
+        }
+        doc_emit_asset_link(s, buf, &ins_row, kind, asset_name, picked_link);
     }
     else
     {
@@ -8008,9 +8057,23 @@ static void _chip_execute(paradise_state_t *s, doc_buffer_t *buf,
             ed_line_t *target=buf->lines[i];
             if (!target->drawer_kind) continue;
             char name[64];
-            const char *tag=target->drawer_kind==DOC_WAVE ? "@para:wave " :
-                            target->drawer_kind==DOC_MESH ? "@para:mesh3d " : "@para:sprite ";
-            if (!doc_parse_para_anchor(target,tag,name,sizeof(name),0,0) || strcmp(name,payload)) continue;
+            bool matched = false;
+            if (target->drawer_kind == ED_DRAWER_ASSET)
+            {
+                char kind_tmp[24], path_tmp[FILE_BROWSER_PATH_MAX];
+                matched = doc_parse_asset_anchor(target, kind_tmp, sizeof(kind_tmp),
+                                                 name, sizeof(name),
+                                                 path_tmp, sizeof(path_tmp));
+            }
+            else
+            {
+                const char *tag = target->drawer_kind == ED_DRAWER_WAVEFORM ? "@para:wave " :
+                                  target->drawer_kind == ED_DRAWER_MESH3D   ? "@para:mesh3d " :
+                                  target->drawer_kind == ED_DRAWER_SEA_MESH ? "@para:seamesh " :
+                                                                              "@para:sprite ";
+                matched = doc_parse_para_anchor(target, tag, name, sizeof(name), 0, 0);
+            }
+            if (!matched || strcmp(name, payload)) continue;
             buf->cursor_row=i;
             buf->cursor_col=0;
             target->drawer_collapsed=0;

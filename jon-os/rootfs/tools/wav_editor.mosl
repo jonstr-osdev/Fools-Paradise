@@ -50,17 +50,32 @@ struct inst_t {
 void _save_undo(inst_t *s)
 {
     if (!s || !s->snd.pcm || s->snd.frames == 0) { return; }
-    aot_sound_free(&s->undo_snd);
-    aot_sound_from_pcm(s->snd.pcm, s->snd.frames, s->snd.rate, s->snd.channels, &s->undo_snd);
+    aot_sound_t tmp;
+    c::memset((u8 *)&tmp, 0, sizeof(aot_sound_t));
+    if (aot_sound_from_pcm(s->snd.pcm, s->snd.frames, s->snd.rate, s->snd.channels, &tmp))
+    {
+        aot_sound_free(&s->undo_snd);
+        c::memcpy((u8 *)&s->undo_snd, (u8 *)&tmp, sizeof(aot_sound_t));
+    }
 }
 
 void _sync_to_target(inst_t *s)
 {
-    if (!s) { return; }
+    if (!s || (s->cfg_flags & PLUG_F_READONLY) != 0) { return; }
     if (s->target_kind == PLUG_ASSET_SOUND && s->target_snd && s->snd.pcm && s->snd.frames > 0)
     {
-        aot_sound_free(s->target_snd);
-        aot_sound_from_pcm(s->snd.pcm, s->snd.frames, s->snd.rate, s->snd.channels, s->target_snd);
+        aot_sound_t tmp;
+        c::memset((u8 *)&tmp, 0, sizeof(aot_sound_t));
+        if (aot_sound_from_pcm(s->snd.pcm, s->snd.frames, s->snd.rate, s->snd.channels, &tmp))
+        {
+            aot_sound_free(s->target_snd);
+            c::memcpy((u8 *)s->target_snd, (u8 *)&tmp, sizeof(aot_sound_t));
+        }
+        else
+        {
+            c::strncpy(&s->status[0], "OOM syncing target", 63);
+            return;
+        }
     }
     s->dirty = true;
     c::plug_host_change(s->host);
@@ -140,8 +155,11 @@ bool _save_wav(inst_t *s, u8 *path)
     return ok;
 }
 
-bool _load_wav(inst_t *s, u8 *path)
+bool _load_wav(inst_t *s, u8 *path, bool sync_target = true)
 {
+    if (!s || !path || path[0] == 0) { return false; }
+    if (sync_target && (s->cfg_flags & PLUG_F_READONLY) != 0) { return false; }
+
     u32 sz = 0;
     u8 *raw = plug::read_fpfs(path, &sz, 16777216);
     if (!raw) { return false; }
@@ -153,13 +171,20 @@ bool _load_wav(inst_t *s, u8 *path)
     if (!ok) { return false; }
 
     _stop_play(s);
-    _save_undo(s);
+    if (sync_target) { _save_undo(s); }
     aot_sound_free(&s->snd);
     s->snd = tmp;
     s->has_sel = false;
     c::strncpy(&s->file_path[0], path, 255);
     c::strncpy(&s->status[0], "Loaded WAV", 63);
-    _sync_to_target(s);
+    if (sync_target)
+    {
+        _sync_to_target(s);
+    }
+    else
+    {
+        s->dirty = false;
+    }
     return true;
 }
 
@@ -167,6 +192,7 @@ bool _load_wav(inst_t *s, u8 *path)
 
 bool _op_trim(inst_t *s)
 {
+    if (!s || (s->cfg_flags & PLUG_F_READONLY) != 0 || !s->snd.pcm || s->snd.frames == 0) { return false; }
     u32 a = 0, b = 0;
     _get_range(s, &a, &b);
     if (b <= a || (a == 0 && b == s->snd.frames)) { return false; }
@@ -186,15 +212,18 @@ bool _op_trim(inst_t *s)
     return true;
 }
 
-void _op_normalize(inst_t *s)
+bool _op_normalize(inst_t *s)
 {
-    if (!s->snd.pcm || s->snd.frames == 0) { return; }
+    if (!s || (s->cfg_flags & PLUG_F_READONLY) != 0 || !s->snd.pcm || s->snd.frames == 0) { return false; }
     u32 a = 0, b = 0;
     _get_range(s, &a, &b);
+    if (b <= a) { return false; }
     u32 ch = (s->snd.channels == 2) ? 2 : 1;
 
     i32 peak = 1;
-    for (u32 i = a * ch; i < b * ch; i++)
+    u64 start_s = (u64)a * ch;
+    u64 end_s   = (u64)b * ch;
+    for (u64 i = start_s; i < end_s; i++)
     {
         i32 v = (i32)s->snd.pcm[i];
         if (v < 0) { v = -v; }
@@ -202,7 +231,7 @@ void _op_normalize(inst_t *s)
     }
     _save_undo(s);
     f32 scale = 30000.0f / (f32)peak;
-    for (u32 i = a * ch; i < b * ch; i++)
+    for (u64 i = start_s; i < end_s; i++)
     {
         i32 nv = (i32)((f32)s->snd.pcm[i] * scale);
         if (nv > 32767)  { nv = 32767; }
@@ -211,14 +240,15 @@ void _op_normalize(inst_t *s)
     }
     c::strncpy(&s->status[0], "Normalized", 63);
     _sync_to_target(s);
+    return true;
 }
 
-void _op_fade(inst_t *s, bool fade_in)
+bool _op_fade(inst_t *s, bool fade_in)
 {
-    if (!s->snd.pcm || s->snd.frames == 0) { return; }
+    if (!s || (s->cfg_flags & PLUG_F_READONLY) != 0 || !s->snd.pcm || s->snd.frames == 0) { return false; }
     u32 a = 0, b = 0;
     _get_range(s, &a, &b);
-    if (b <= a) { return; }
+    if (b <= a) { return false; }
     _save_undo(s);
     u32 ch = (s->snd.channels == 2) ? 2 : 1;
     u32 span = b - a;
@@ -234,14 +264,15 @@ void _op_fade(inst_t *s, bool fade_in)
     }
     c::strncpy(&s->status[0], fade_in ? "Fade In" : "Fade Out", 63);
     _sync_to_target(s);
+    return true;
 }
 
-void _op_reverse(inst_t *s)
+bool _op_reverse(inst_t *s)
 {
-    if (!s->snd.pcm || s->snd.frames < 2) { return; }
+    if (!s || (s->cfg_flags & PLUG_F_READONLY) != 0 || !s->snd.pcm || s->snd.frames < 2) { return false; }
     u32 a = 0, b = 0;
     _get_range(s, &a, &b);
-    if (b <= a + 1) { return; }
+    if (b <= a + 1) { return false; }
     _save_undo(s);
     u32 ch = (s->snd.channels == 2) ? 2 : 1;
     u32 lo = a, hi = b - 1;
@@ -258,24 +289,31 @@ void _op_reverse(inst_t *s)
     }
     c::strncpy(&s->status[0], "Reversed", 63);
     _sync_to_target(s);
+    return true;
 }
 
-void _op_silence(inst_t *s)
+bool _op_silence(inst_t *s)
 {
-    if (!s->snd.pcm || s->snd.frames == 0) { return; }
+    if (!s || (s->cfg_flags & PLUG_F_READONLY) != 0 || !s->snd.pcm || s->snd.frames == 0) { return false; }
     u32 a = 0, b = 0;
     _get_range(s, &a, &b);
+    if (b <= a) { return false; }
     _save_undo(s);
     u32 ch = (s->snd.channels == 2) ? 2 : 1;
     c::memset((u8 *)(s->snd.pcm + (u64)a * ch), 0, (u64)(b - a) * ch * 2);
     c::strncpy(&s->status[0], "Silenced", 63);
     _sync_to_target(s);
+    return true;
 }
 
 //# Apply any registered PLUG_ROLE_AUDIO_FX plugin offline to the selected region!
 bool _op_apply_fx(inst_t *s, u8 *fx_name = (u8 *)(0))
 {
-    if (!s || !s->snd.pcm || s->snd.frames == 0) { return false; }
+    if (!s || (s->cfg_flags & PLUG_F_READONLY) != 0 || !s->snd.pcm || s->snd.frames == 0) { return false; }
+    u32 a = 0, b = 0;
+    _get_range(s, &a, &b);
+    if (b <= a) { return false; }
+
     plug_desc_t *fx = (fx_name && fx_name[0] != 0)
         ? c::plug_find(fx_name)
         : c::plug_find_for(PLUG_ROLE_AUDIO_FX, PLUG_ASSET_SOUND, (u8 *)(0));
@@ -290,8 +328,6 @@ bool _op_apply_fx(inst_t *s, u8 *fx_name = (u8 *)(0))
     u8 *fx_inst = c::plug_call_open(fx, (u8 *)(0), PLUG_ASSET_SOUND, (plug_host_t *)(0), &cfg);
     if (!fx_inst) { return false; }
 
-    u32 a = 0, b = 0;
-    _get_range(s, &a, &b);
     _save_undo(s);
 
     u32 ch = (s->snd.channels == 2) ? 2 : 1;
@@ -339,7 +375,7 @@ bool _op_apply_fx(inst_t *s, u8 *fx_name = (u8 *)(0))
 
 bool _do_undo(inst_t *s)
 {
-    if (!s || !s->undo_snd.pcm || s->undo_snd.frames == 0) { return false; }
+    if (!s || (s->cfg_flags & PLUG_F_READONLY) != 0 || !s->undo_snd.pcm || s->undo_snd.frames == 0) { return false; }
     _stop_play(s);
     aot_sound_free(&s->snd);
     s->snd = s->undo_snd;
@@ -373,7 +409,7 @@ u8 *pl_open(u8 *target, u32 kind, plug_host_t *host, plug_cfg_t *cfg)
     }
     else if (kind == PLUG_ASSET_PATH && target)
     {
-        _load_wav(s, target);
+        _load_wav(s, target, false);
     }
 
     if (!s->snd.pcm || s->snd.frames == 0)
@@ -408,9 +444,20 @@ u32 pl_tick(u8 *inst, u64 dt_us)
 {
     inst_t *s = (inst_t *)inst;
     if (!s || !s->playing) { return PLUG_EV_NONE; }
+    if (!s->snd.pcm || s->snd.frames == 0)
+    {
+        _stop_play(s);
+        return PLUG_EV_DIRTY;
+    }
+    if (s->play_end > s->snd.frames) { s->play_end = s->snd.frames; }
 
     i32 q = c::hda_stream_queued_frames();
-    if (q >= 0 && q < 2048)
+    if (q < 0)
+    {
+        _stop_play(s);
+        return PLUG_EV_DIRTY;
+    }
+    if (q < 2048)
     {
         i16 blk[512 * 2];
         u32 rem = (s->play_pos < s->play_end) ? (s->play_end - s->play_pos) : 0;
@@ -439,9 +486,19 @@ u32 pl_tick(u8 *inst, u64 dt_us)
                 blk[i * 2 + 1] = v;
             }
         }
-        c::hda_stream_write((u8 *)&blk[0], n * 4);
-        s->play_pos += n;
-        return PLUG_EV_DIRTY;
+        i32 wrote = c::hda_stream_write((u8 *)&blk[0], n * 4);
+        if (wrote < 0)
+        {
+            _stop_play(s);
+            return PLUG_EV_DIRTY;
+        }
+        if (wrote > 0)
+        {
+            u32 adv = (u32)(wrote / 4);
+            if (adv > rem) { adv = rem; }
+            s->play_pos += adv;
+            return PLUG_EV_DIRTY;
+        }
     }
     return PLUG_EV_NONE;
 }
@@ -451,13 +508,19 @@ u32 pl_event(u8 *inst, event_t *ev)
     inst_t *s = (inst_t *)inst;
     if (!s || !ev) { return PLUG_EV_NONE; }
 
+    if (ev->type == EV_FOCUS_LOST)
+    {
+        s->dragging_sel = false;
+        return PLUG_EV_NONE;
+    }
+
     if (ev->type == EV_KEY_PRESS)
     {
         u8 sc   = ev->payload.keys.scancode;
         u8 mods = ev->payload.keys.modifiers;
         u8 ch   = ev->payload.keys.ascii;
 
-        if (sc == SC_SPACE)
+        if (sc == SC_SPACE && (mods & (MOD_CTRL | MOD_ALT)) == 0)
         {
             if (s->playing) { _stop_play(s); } else { _start_play(s); }
             return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
@@ -486,11 +549,16 @@ u32 pl_event(u8 *inst, event_t *ev)
     {
         i32 mx = (i32)ev->payload.mouse_buttons.x;
         i32 my = (i32)ev->payload.mouse_buttons.y;
+        u8 btn = ev->payload.mouse_buttons.button;
         s->mx = mx; s->my = my;
         if (!ev->payload.mouse_buttons.pressed)
         {
             s->dragging_sel = false;
             return PLUG_EV_CONSUMED;
+        }
+        if (btn != 0)
+        {
+            return PLUG_EV_NONE;
         }
 
         /* Top bar buttons */
@@ -506,8 +574,12 @@ u32 pl_event(u8 *inst, event_t *ev)
             bx += 56;
             if (plug::pt_in(mx, my, bx, 3, 50, bh))
             {
+                if ((s->cfg_flags & PLUG_F_READONLY) != 0) { return PLUG_EV_CONSUMED; }
                 u8 path[256];
-                if (plug::browse(&path[0], "mode=open;title=Open WAV")) { _load_wav(s, &path[0]); }
+                if (plug::browse(&path[0], "mode=open;title=Open WAV") && _load_wav(s, &path[0], true))
+                {
+                    return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED;
+                }
                 return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
             }
             bx += 54;
@@ -518,28 +590,57 @@ u32 pl_event(u8 *inst, event_t *ev)
                 return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
             }
             bx += 54;
-            if (plug::pt_in(mx, my, bx, 3, 48, bh)) { _op_trim(s); return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED; }
+            if (plug::pt_in(mx, my, bx, 3, 48, bh))
+            {
+                return _op_trim(s) ? (PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED) : (PLUG_EV_CONSUMED | PLUG_EV_DIRTY);
+            }
             bx += 52;
-            if (plug::pt_in(mx, my, bx, 3, 54, bh)) { _op_normalize(s); return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED; }
+            if (plug::pt_in(mx, my, bx, 3, 54, bh))
+            {
+                return _op_normalize(s) ? (PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED) : (PLUG_EV_CONSUMED | PLUG_EV_DIRTY);
+            }
             bx += 58;
-            if (plug::pt_in(mx, my, bx, 3, 52, bh)) { _op_fade(s, true); return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED; }
+            if (plug::pt_in(mx, my, bx, 3, 52, bh))
+            {
+                return _op_fade(s, true) ? (PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED) : (PLUG_EV_CONSUMED | PLUG_EV_DIRTY);
+            }
             bx += 56;
-            if (plug::pt_in(mx, my, bx, 3, 58, bh)) { _op_fade(s, false); return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED; }
+            if (plug::pt_in(mx, my, bx, 3, 58, bh))
+            {
+                return _op_fade(s, false) ? (PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED) : (PLUG_EV_CONSUMED | PLUG_EV_DIRTY);
+            }
             bx += 62;
-            if (plug::pt_in(mx, my, bx, 3, 46, bh)) { _op_reverse(s); return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED; }
+            if (plug::pt_in(mx, my, bx, 3, 46, bh))
+            {
+                return _op_reverse(s) ? (PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED) : (PLUG_EV_CONSUMED | PLUG_EV_DIRTY);
+            }
             bx += 50;
-            if (plug::pt_in(mx, my, bx, 3, 52, bh)) { _op_silence(s); return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED; }
+            if (plug::pt_in(mx, my, bx, 3, 52, bh))
+            {
+                return _op_silence(s) ? (PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED) : (PLUG_EV_CONSUMED | PLUG_EV_DIRTY);
+            }
             bx += 56;
-            if (plug::pt_in(mx, my, bx, 3, 56, bh)) { _op_apply_fx(s); return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED; }
+            if (plug::pt_in(mx, my, bx, 3, 56, bh))
+            {
+                return _op_apply_fx(s) ? (PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED) : (PLUG_EV_CONSUMED | PLUG_EV_DIRTY);
+            }
             bx += 60;
-            if (plug::pt_in(mx, my, bx, 3, 48, bh)) { _do_undo(s); return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED; }
+            if (plug::pt_in(mx, my, bx, 3, 48, bh))
+            {
+                return _do_undo(s) ? (PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED) : (PLUG_EV_CONSUMED | PLUG_EV_DIRTY);
+            }
             bx += 52;
-            if (plug::pt_in(mx, my, bx, 3, 50, bh)) { c::plug_host_commit(s->host); return PLUG_EV_CONSUMED | PLUG_EV_COMMIT; }
+            if (plug::pt_in(mx, my, bx, 3, 50, bh))
+            {
+                _stop_play(s);
+                c::plug_host_commit(s->host);
+                return PLUG_EV_CONSUMED | PLUG_EV_COMMIT;
+            }
             return PLUG_EV_CONSUMED;
         }
 
         /* Drag selection on waveform */
-        if (plug::pt_in(mx, my, s->wave_x, s->wave_y, s->wave_w, s->wave_h))
+        if (s->wave_w > 0 && s->wave_h > 0 && plug::pt_in(mx, my, s->wave_x, s->wave_y, s->wave_w, s->wave_h))
         {
             s->sel_a = _x_to_frame(s, mx);
             s->sel_b = s->sel_a;
@@ -564,12 +665,13 @@ void pl_render(u8 *inst, canvas_t *sub)
     s->wave_y = s->bar_h + 12;
     s->wave_w = cw - 24;
     s->wave_h = ch - s->bar_h - 46;
-    if (s->wave_w < 32) { s->wave_w = 32; }
-    if (s->wave_h < 32) { s->wave_h = 32; }
 
     c::canvas_fill_rect((u8 *)sub, 0, 0, (u32)cw, (u32)ch, 0xFF141820);
     c::canvas_fill_rect((u8 *)sub, 0, 0, (u32)cw, (u32)s->bar_h, 0xFF202532);
-    c::canvas_hline((u8 *)sub, 0, (u32)(s->bar_h - 1), (u32)cw, 0xFF3A4458);
+    if (s->bar_h > 0)
+    {
+        c::canvas_hline((u8 *)sub, 0, (u32)(s->bar_h - 1), (u32)cw, 0xFF3A4458);
+    }
 
     i32 bx = 6;
     i32 bh = s->bar_h - 6;
@@ -587,64 +689,76 @@ void pl_render(u8 *inst, canvas_t *sub)
     plug::draw_btn(sub, bx, 3, 50, bh, "Done", true,  false);
 
     /* Waveform viewport */
-    c::canvas_fill_rect((u8 *)sub, (u32)s->wave_x, (u32)s->wave_y, (u32)s->wave_w, (u32)s->wave_h, 0xFF0D1118);
-    c::canvas_rect((u8 *)sub, (u32)s->wave_x, (u32)s->wave_y, (u32)s->wave_w, (u32)s->wave_h, 0xFF3A4A66);
-
-    /* Selection highlight */
-    if (s->has_sel && s->snd.frames > 0)
+    if (s->wave_w > 4 && s->wave_h > 4)
     {
-        u32 a = 0, b = 0;
-        _get_range(s, &a, &b);
-        i32 sx0 = s->wave_x + (i32)(((u64)a * (u64)s->wave_w) / (u64)s->snd.frames);
-        i32 sx1 = s->wave_x + (i32)(((u64)b * (u64)s->wave_w) / (u64)s->snd.frames);
-        if (sx1 > sx0)
+        c::canvas_fill_rect((u8 *)sub, (u32)s->wave_x, (u32)s->wave_y, (u32)s->wave_w, (u32)s->wave_h, 0xFF0D1118);
+        c::canvas_rect((u8 *)sub, (u32)s->wave_x, (u32)s->wave_y, (u32)s->wave_w, (u32)s->wave_h, 0xFF3A4A66);
+
+        /* Selection highlight */
+        if (s->has_sel && s->snd.frames > 0)
         {
-            c::canvas_fill_rect((u8 *)sub, (u32)sx0, (u32)(s->wave_y + 1), (u32)(sx1 - sx0), (u32)(s->wave_h - 2), 0xFF1F385A);
-        }
-    }
-
-    i32 mid_y = s->wave_y + s->wave_h / 2;
-    c::canvas_hline((u8 *)sub, (u32)s->wave_x, (u32)mid_y, (u32)s->wave_w, 0xFF283448);
-
-    if (s->snd.pcm && s->snd.frames > 0)
-    {
-        u32 ch_n = (s->snd.channels == 2) ? 2 : 1;
-        i32 half_h = s->wave_h / 2 - 4;
-        for (i32 x = 0; x < s->wave_w; x++)
-        {
-            u32 f0 = (u32)(((u64)x * (u64)s->snd.frames) / (u64)s->wave_w);
-            u32 f1 = (u32)(((u64)(x + 1) * (u64)s->snd.frames) / (u64)s->wave_w);
-            if (f1 <= f0) { f1 = f0 + 1; }
-            if (f1 > s->snd.frames) { f1 = s->snd.frames; }
-
-            i32 mn = 32767;
-            i32 mx_v = -32768;
-            u32 step = (f1 - f0 > 32) ? ((f1 - f0) / 32) : 1;
-            for (u32 f = f0; f < f1; f += step)
+            u32 a = 0, b = 0;
+            _get_range(s, &a, &b);
+            i32 sx0 = s->wave_x + (i32)(((u64)a * (u64)s->wave_w) / (u64)s->snd.frames);
+            i32 sx1 = s->wave_x + (i32)(((u64)b * (u64)s->wave_w) / (u64)s->snd.frames);
+            if (sx1 > sx0)
             {
-                i32 v = (i32)s->snd.pcm[(u64)f * ch_n];
-                if (v < mn)   { mn = v; }
-                if (v > mx_v) { mx_v = v; }
+                c::canvas_fill_rect((u8 *)sub, (u32)sx0, (u32)(s->wave_y + 1), (u32)(sx1 - sx0), (u32)(s->wave_h - 2), 0xFF1F385A);
             }
-            i32 y0 = mid_y - (mx_v * half_h) / 32768;
-            i32 y1 = mid_y - (mn   * half_h) / 32768;
-            if (y1 <= y0) { y1 = y0 + 1; }
-            c::canvas_vline((u8 *)sub, (u32)(s->wave_x + x), (u32)y0, (u32)(y1 - y0), 0xFF44EE99);
         }
 
-        if (s->playing && s->play_pos <= s->snd.frames)
+        i32 mid_y = s->wave_y + s->wave_h / 2;
+        c::canvas_hline((u8 *)sub, (u32)s->wave_x, (u32)mid_y, (u32)s->wave_w, 0xFF283448);
+
+        if (s->snd.pcm && s->snd.frames > 0)
         {
-            i32 px = s->wave_x + (i32)(((u64)s->play_pos * (u64)s->wave_w) / (u64)s->snd.frames);
-            c::canvas_vline((u8 *)sub, (u32)px, (u32)s->wave_y, (u32)s->wave_h, 0xFFFFEE44);
+            u32 ch_n = (s->snd.channels == 2) ? 2 : 1;
+            i32 half_h = s->wave_h / 2 - 4;
+            if (half_h < 1) { half_h = 1; }
+            for (i32 x = 0; x < s->wave_w; x++)
+            {
+                u32 f0 = (u32)(((u64)x * (u64)s->snd.frames) / (u64)s->wave_w);
+                u32 f1 = (u32)(((u64)(x + 1) * (u64)s->snd.frames) / (u64)s->wave_w);
+                if (f1 <= f0) { f1 = f0 + 1; }
+                if (f1 > s->snd.frames) { f1 = s->snd.frames; }
+
+                i32 mn = 32767;
+                i32 mx_v = -32768;
+                u32 step = (f1 - f0 > 32) ? ((f1 - f0) / 32) : 1;
+                for (u32 f = f0; f < f1; f += step)
+                {
+                    for (u32 c_i = 0; c_i < ch_n; c_i++)
+                    {
+                        i32 v = (i32)s->snd.pcm[(u64)f * ch_n + c_i];
+                        if (v < mn)   { mn = v; }
+                        if (v > mx_v) { mx_v = v; }
+                    }
+                }
+                i32 y0 = mid_y - (mx_v * half_h) / 32768;
+                i32 y1 = mid_y - (mn   * half_h) / 32768;
+                if (y1 <= y0) { y1 = y0 + 1; }
+                c::canvas_vline((u8 *)sub, (u32)(s->wave_x + x), (u32)y0, (u32)(y1 - y0), 0xFF44EE99);
+            }
+
+            if (s->playing && s->play_pos <= s->snd.frames)
+            {
+                i32 px = s->wave_x + (i32)(((u64)s->play_pos * (u64)s->wave_w) / (u64)s->snd.frames);
+                if (px >= s->wave_x + s->wave_w) { px = s->wave_x + s->wave_w - 1; }
+                if (px < s->wave_x) { px = s->wave_x; }
+                c::canvas_vline((u8 *)sub, (u32)px, (u32)s->wave_y, (u32)s->wave_h, 0xFFFFEE44);
+            }
         }
     }
 
     /* Footer status bar */
-    u32 ms = (s->snd.rate > 0) ? (u32)(((u64)s->snd.frames * 1000) / (u64)s->snd.rate) : 0;
-    u8 foot[128];
-    c::snprintf(&foot[0], 128, "%u frames | %u Hz | %uch | %ums | %s",
-                s->snd.frames, s->snd.rate, (u32)s->snd.channels, ms, &s->status[0]);
-    c::canvas_text_px((u8 *)sub, 12, (u32)(ch - 22), &foot[0], 0xFFAAB8D0, 0xFF141820);
+    if (ch >= 24)
+    {
+        u32 ms = (s->snd.rate > 0) ? (u32)(((u64)s->snd.frames * 1000) / (u64)s->snd.rate) : 0;
+        u8 foot[128];
+        c::snprintf(&foot[0], 128, "%u frames | %u Hz | %uch | %ums | %s",
+                    s->snd.frames, s->snd.rate, (u32)s->snd.channels, ms, &s->status[0]);
+        c::canvas_text_px((u8 *)sub, 12, (u32)(ch - 22), &foot[0], 0xFFAAB8D0, 0xFF141820);
+    }
 }
 
 i32 pl_cmd(u8 *inst, u32 op, u8 *arg)

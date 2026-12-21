@@ -930,7 +930,7 @@ u32 doc_q8_to_f32_bits(i32 q8)
         return 0u;
     }
     u32 sign = (q8 < 0) ? 0x80000000u : 0u;
-    u32 mag  = (u32)(q8 < 0 ? -q8 : q8);
+    uint32_t mag = (q8 < 0) ? (0u - (uint32_t)q8) : (uint32_t)q8;
     i32 msb  = 31 - __builtin_clz(mag);
     i32 exp  = (msb - 8) + 127;
     u32 mant = (msb >= 23) ? ((mag >> (u32)(msb - 23)) & 0x7FFFFFu)
@@ -942,7 +942,8 @@ bool doc_parse_asset_anchor(const ed_line_t *ln, char *kind_out, u32 kind_cap,
                             char *name_out, u32 name_cap,
                             char *path_out, u32 path_cap)
 {
-    if (!ln || !ln->text || !kind_out || !name_out || !path_out)
+    if (!ln || !ln->text || !kind_out || !name_out || !path_out ||
+        kind_cap == 0 || name_cap == 0 || path_cap == 0)
     {
         return false;
     }
@@ -989,7 +990,7 @@ void doc_draw_sea_mesh(canvas_t *sub, i32 off_x, i32 off_y,
                        const doc_sea_tri_t *tris, u32 tri_count,
                        i32 yaw, i32 pitch, i32 zoom)
 {
-    if (!sub || !tris || tri_count == 0)
+    if (!sub || !tris || tri_count == 0 || dr_w <= 0 || dr_h <= 0)
     {
         return;
     }
@@ -1023,8 +1024,16 @@ void doc_draw_sea_mesh(canvas_t *sub, i32 off_x, i32 off_y,
                 ok = false;
                 break;
             }
-            sx[k]   = cx + (rx * zoom) / denom;
-            sy_p[k] = cy_mid - (ry * zoom) / denom;
+            i64 px64 = (i64)cx + ((i64)rx * (i64)zoom) / (i64)denom;
+            i64 py64 = (i64)cy_mid - ((i64)ry * (i64)zoom) / (i64)denom;
+            if (px64 < -(i64)dr_w || px64 > (i64)(2 * dr_w) ||
+                py64 < -(i64)dr_h || py64 > (i64)(2 * dr_h))
+            {
+                ok = false;
+                break;
+            }
+            sx[k]   = (i32)px64;
+            sy_p[k] = (i32)py64;
         }
         if (!ok)
         {
@@ -1037,6 +1046,20 @@ void doc_draw_sea_mesh(canvas_t *sub, i32 off_x, i32 off_y,
     }
 }
 
+static void _fmt_q8_f32(char *out, u32 cap, i32 q8)
+{
+    bool neg = (q8 < 0);
+    uint32_t mag = neg ? (0u - (uint32_t)q8) : (uint32_t)q8;
+    uint32_t whole = mag >> 8;
+    uint32_t frac = ((mag & 0xFFu) * 1000u + 128u) >> 8;
+    if (frac >= 1000u)
+    {
+        whole++;
+        frac -= 1000u;
+    }
+    snprintf(out, cap, "%s%u.%03uf", (neg && (whole || frac)) ? "-" : "", whole, frac);
+}
+
 void doc_emit_seamesh_block(void *s, doc_buffer_t *buf, u32 *ins,
                             const char *name, const doc_sea_mesh_t *mesh)
 {
@@ -1044,7 +1067,7 @@ void doc_emit_seamesh_block(void *s, doc_buffer_t *buf, u32 *ins,
     {
         return;
     }
-    char line[192];
+    char line[320];
     u32 nt = mesh->tri_count;
     snprintf(line, sizeof(line), "// @para:seamesh %s %u", name, nt);
     doc_insert_line_at(s, buf, (*ins)++, line);
@@ -1052,8 +1075,58 @@ void doc_emit_seamesh_block(void *s, doc_buffer_t *buf, u32 *ins,
     doc_insert_line_at(s, buf, (*ins)++, line);
     _insert_blob_lines(s, buf, ins, (const u8 *)mesh->tris, nt * (u32)sizeof(doc_sea_tri_t));
     doc_insert_line_at(s, buf, (*ins)++, ");");
-    snprintf(line, sizeof(line), "sea::mesh_t %s = { %s_tris, %u, %u, { { -1.0f, 0.0f, -1.0f }, { 1.0f, 2.0f, 1.0f } } };",
-             name, name, nt, nt);
+
+    i32 bmin[3], bmax[3];
+    bool has_bounds = false;
+    for (u32 a = 0; a < 3; a++)
+    {
+        if (mesh->bounds_min[a] != 0u || mesh->bounds_max[a] != 0u)
+        {
+            has_bounds = true;
+            break;
+        }
+    }
+    if (has_bounds)
+    {
+        for (u32 a = 0; a < 3; a++)
+        {
+            bmin[a] = doc_f32_bits_to_q8(mesh->bounds_min[a]);
+            bmax[a] = doc_f32_bits_to_q8(mesh->bounds_max[a]);
+            if (bmin[a] > bmax[a])
+            {
+                has_bounds = false;
+                break;
+            }
+        }
+    }
+    if (!has_bounds)
+    {
+        bmin[0] = bmin[1] = bmin[2] = 32767;
+        bmax[0] = bmax[1] = bmax[2] = -32767;
+        for (u32 ti = 0; ti < nt; ti++)
+        {
+            const u32 *pts[3] = { mesh->tris[ti].p0, mesh->tris[ti].p1, mesh->tris[ti].p2 };
+            for (u32 k = 0; k < 3; k++)
+            {
+                for (u32 a = 0; a < 3; a++)
+                {
+                    i32 v = doc_f32_bits_to_q8(pts[k][a]);
+                    if (v < bmin[a]) { bmin[a] = v; }
+                    if (v > bmax[a]) { bmax[a] = v; }
+                }
+            }
+        }
+    }
+
+    char mn[3][20], mx[3][20];
+    for (u32 a = 0; a < 3; a++)
+    {
+        _fmt_q8_f32(mn[a], sizeof(mn[a]), bmin[a]);
+        _fmt_q8_f32(mx[a], sizeof(mx[a]), bmax[a]);
+    }
+    snprintf(line, sizeof(line),
+             "sea::mesh_t %s = { %s_tris, %u, %u, { { %s, %s, %s }, { %s, %s, %s } } };",
+             name, name, nt, nt, mn[0], mn[1], mn[2], mx[0], mx[1], mx[2]);
     doc_insert_line_at(s, buf, (*ins)++, line);
 }
 
@@ -1064,7 +1137,7 @@ void doc_emit_asset_link(void *s, doc_buffer_t *buf, u32 *ins,
     {
         return;
     }
-    char line[256];
+    char line[384];
     snprintf(line, sizeof(line), "// @para:asset %s %s %s", kind, name, path);
     doc_insert_line_at(s, buf, (*ins)++, line);
 }

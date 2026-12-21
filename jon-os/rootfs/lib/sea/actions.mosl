@@ -248,6 +248,10 @@ void actions_register_default_assets(asset_mgr_t *am)
     {
         assets_push_sound(am, "sfx_portal", &sfx);
     }
+    if (assets_id(am, "sfx_spawn") == 0 && aot_sound_make_tone(&sfx, 660, 80, 48000, 5000, AOT_WAVE_TRI))
+    {
+        assets_push_sound(am, "sfx_spawn", &sfx);
+    }
 }
 
 /* ---- Inventory API ---- */
@@ -435,6 +439,15 @@ void _door_apply_pose(entity_t *e, door_track_t *d)
     {
         e->rot.y = d->base_rot.y + o;
     }
+
+    if (d->open_t > 0.0005f)
+    {
+        entity_kv_set_f32(e, "_dopen", d->open_t);
+    }
+    else
+    {
+        entity_kv_remove(e, "_dopen");
+    }
 }
 
 //# Scan world for all "door" entities and reset trigger overlap tracking (call after loading/switching scenes).
@@ -464,13 +477,34 @@ u32 actions_sync_scene(action_sys_t *as, world_t *w)
             if (d->speed < 0.2f) { d->speed = 2.5f; }
             d->auto_close = entity_kv_get_f32(e, "auto_close", 0.0f);
             i64 st        = entity_kv_get_i64(e, "state", 0);
+            f32 applied_t = entity_kv_get_f32(e, "_dopen", 0.0f);
             d->open       = (st != 0) ? 1 : 0;
-            d->open_t     = (st != 0) ? 1.0f : 0.0f;
-            d->target_t   = d->open_t;
+            d->target_t   = (st != 0) ? 1.0f : 0.0f;
             d->active     = 1;
-            if (st != 0)
+
+            if (applied_t > 0.0005f)
             {
+                /* Restored snapshot pose already includes applied_t * dist; recover closed base_pos/base_rot */
+                f32 o = applied_t * d->dist;
+                if (d->axis == SEA_DOOR_AXIS_Y)          { d->base_pos.y = e->pos.y - o; }
+                else if (d->axis == SEA_DOOR_AXIS_X)     { d->base_pos.x = e->pos.x - o; }
+                else if (d->axis == SEA_DOOR_AXIS_Z)     { d->base_pos.z = e->pos.z - o; }
+                else if (d->axis == SEA_DOOR_AXIS_ROT_Y) { d->base_rot.y = e->rot.y - o; }
+                d->open_t = applied_t;
+                if (abs_f32(d->open_t - d->target_t) <= 0.001f)
+                {
+                    d->open_t = d->target_t;
+                    _door_apply_pose(e, d);
+                }
+            }
+            else if (st != 0)
+            {
+                d->open_t = 1.0f;
                 _door_apply_pose(e, d);
+            }
+            else
+            {
+                d->open_t = 0.0f;
             }
             as->door_count++;
         }
@@ -550,6 +584,28 @@ bool _activate_door(action_sys_t *as, runtime_t *rt, u64 dh, u8 *mode, u64 src_h
     return true;
 }
 
+void _act_resolve_scene_path(world_t *w, u8 *rel, u8 *out, u32 cap)
+{
+    if (!out || cap == 0) { return; }
+    out[0] = 0;
+    if (!rel || rel[0] == 0) { return; }
+    if (rel[0] == '/')
+    {
+        _copy_str_n(out, cap, rel);
+        return;
+    }
+    u8 dir[SEA_SCENE_PATH_MAX];
+    _copy_str_n(&dir[0], SEA_SCENE_PATH_MAX, (w && w->scene_path[0] != 0) ? &w->scene_path[0] : "/");
+    i32 slash = -1;
+    for (i32 ci = 0; dir[ci] != 0; ci++)
+    {
+        if (dir[ci] == '/') { slash = ci; }
+    }
+    if (slash >= 0) { dir[slash + 1] = 0; }
+    else            { dir[0] = '/'; dir[1] = 0; }
+    c::snprintf(out, cap, "%s%s", &dir[0], rel);
+}
+
 bool _activate_portal(action_sys_t *as, runtime_t *rt, u64 ph, u64 src_h)
 {
     if (!as || !rt || !rt->world) { return false; }
@@ -568,15 +624,24 @@ bool _activate_portal(action_sys_t *as, runtime_t *rt, u64 ph, u64 src_h)
             _act_play_sfx(as, rt, "", "sfx_locked", e->pos);
             return false;
         }
-        entity_kv_set(e, "locked", "");
+        entity_kv_remove(e, "locked");
     }
 
-    u8 *warp_to = entity_kv_get(e, "warp_to", "");
-    u8 *scene_p = entity_kv_get(e, "scene", "");
+    /* Copy entity metadata before potential world_clear / scene transition */
+    u8 ename[SEA_ENT_NAME_MAX];
+    u8 warp_buf[SEA_KV_VAL_MAX];
+    u8 scene_buf[SEA_KV_VAL_MAX];
+    u8 fb_scene[SEA_KV_VAL_MAX];
+    u8 psfx[SEA_KV_VAL_MAX];
+    _copy_str_n(&ename[0],     SEA_ENT_NAME_MAX, &e->name[0]);
+    _copy_str_n(&warp_buf[0],  SEA_KV_VAL_MAX,   entity_kv_get(e, "warp_to", ""));
+    _copy_str_n(&scene_buf[0], SEA_KV_VAL_MAX,   entity_kv_get(e, "scene", ""));
+    _copy_str_n(&fb_scene[0],  SEA_KV_VAL_MAX,   entity_kv_get(e, "fallback_scene", ""));
+    _copy_str_n(&psfx[0],      SEA_KV_VAL_MAX,   entity_kv_get(e, "sfx", ""));
 
-    if (warp_to[0] != 0)
+    if (warp_buf[0] != 0)
     {
-        u64 dst_h = entity_find_by_name(rt->world, warp_to);
+        u64 dst_h = entity_find_by_name(rt->world, &warp_buf[0]);
         entity_t *de = entity_get(rt->world, dst_h);
         if (de)
         {
@@ -586,58 +651,64 @@ bool _activate_portal(action_sys_t *as, runtime_t *rt, u64 ph, u64 src_h)
             {
                 player_sync_camera(&rt->player, rt->cam);
             }
-            _act_play_sfx(as, rt, entity_kv_get(e, "sfx", ""), "sfx_portal", de->pos);
+            _act_play_sfx(as, rt, &psfx[0], "sfx_portal", de->pos);
             actions_toast(as, "Warped!", 1.8f);
             _act_emit(as, SEA_EV_ACT_PORTAL, src_h, ph, de->pos, 3);
             return true;
         }
     }
 
-    if (scene_p[0] != 0 && as->wstack)
+    if (scene_buf[0] != 0)
     {
         bool ok = false;
+        bool is_pop = false;
         i64 pkind = 1;
-        if (c::strcmp(scene_p, "pop") == 0)
+        if (c::strcmp(&scene_buf[0], "pop") == 0)
         {
             pkind = 2;
-            ok = world_stack_pop(as->wstack, rt->world, rt->cam);
+            if (as->wstack && world_stack_depth(as->wstack) > 0)
+            {
+                ok     = world_stack_pop(as->wstack, rt->world, rt->cam);
+                is_pop = ok;
+            }
+            else if (fb_scene[0] != 0)
+            {
+                u8 full_path[SEA_SCENE_PATH_MAX];
+                _act_resolve_scene_path(rt->world, &fb_scene[0], &full_path[0], SEA_SCENE_PATH_MAX);
+                ok     = scene_load_fpfs(rt->world, rt->cam, &full_path[0]);
+                is_pop = false;
+            }
         }
-        else
+        else if (as->wstack)
         {
             u8 full_path[SEA_SCENE_PATH_MAX];
-            if (scene_p[0] == '/')
-            {
-                _copy_str_n(&full_path[0], SEA_SCENE_PATH_MAX, scene_p);
-            }
-            else
-            {
-                /* Resolve relative to current scene's directory so projects can be copied freely! */
-                u8 dir[SEA_SCENE_PATH_MAX];
-                _copy_str_n(&dir[0], SEA_SCENE_PATH_MAX, &rt->world->scene_path[0]);
-                i32 slash = -1;
-                for (i32 ci = 0; dir[ci] != 0; ci++)
-                {
-                    if (dir[ci] == '/') { slash = ci; }
-                }
-                if (slash >= 0) { dir[slash + 1] = 0; }
-                else            { dir[0] = '/'; dir[1] = 0; }
-                c::snprintf(&full_path[0], SEA_SCENE_PATH_MAX, "%s%s", &dir[0], scene_p);
-            }
-            ok = world_stack_push_and_load_fpfs(as->wstack, &e->name[0], &full_path[0], rt->world, rt->cam);
+            _act_resolve_scene_path(rt->world, &scene_buf[0], &full_path[0], SEA_SCENE_PATH_MAX);
+            ok = world_stack_push_and_load_fpfs(as->wstack, &ename[0], &full_path[0], rt->world, rt->cam);
         }
         if (ok)
         {
+            actions_sync_scene(as, rt->world);
             if (rt->phys)
             {
                 phys_clear(rt->phys);
                 phys_sync_world(rt->phys, rt->world);
             }
-            actions_sync_scene(as, rt->world);
             vec3_f32_t fb = rt->cam ? vec3_f32(rt->cam->pos.x, max_f32(rt->cam->pos.y - 1.58f, 0.0f), rt->cam->pos.z)
                                     : vec3_f32(0.0f, 0.5f, 0.0f);
-            actions_place_player_at_spawn(rt, fb);
+            if (is_pop)
+            {
+                player_init(&rt->player, fb);
+                if (rt->cam)
+                {
+                    player_sync_camera(&rt->player, rt->cam);
+                }
+            }
+            else
+            {
+                actions_place_player_at_spawn(rt, fb);
+            }
             as->scene_changed = true;
-            _act_play_sfx(as, rt, "", "sfx_portal", rt->player.feet_pos);
+            _act_play_sfx(as, rt, &psfx[0], "sfx_portal", rt->player.feet_pos);
             actions_toast(as, (pkind == 2) ? "Returned to previous area" : "Entered new area", 2.4f);
             _act_emit(as, SEA_EV_ACT_PORTAL, src_h, ph, rt->player.feet_pos, pkind);
             return true;
@@ -662,7 +733,7 @@ bool _activate_single_target(action_sys_t *as, runtime_t *rt, u8 *tname, u8 *mod
         u8 *lk = entity_kv_get(e, "locked", "");
         if (lk[0] != 0)
         {
-            entity_kv_set(e, "locked", "");
+            entity_kv_remove(e, "locked");
         }
         return _activate_door(as, rt, th, mode, src_h);
     }
@@ -701,13 +772,27 @@ bool _activate_single_target(action_sys_t *as, runtime_t *rt, u8 *tname, u8 *mod
         return _activate_portal(as, rt, th, src_h);
     }
 
-    /* Generic visibility toggle/show/hide */
+    /* Generic visibility toggle/show/hide (also toggles collider & syncs physics) */
     bool want_vis = (e->visible == 0);
     if (mode && c::strcmp(mode, "open") == 0)       { want_vis = true; }
     else if (mode && c::strcmp(mode, "close") == 0) { want_vis = false; }
     e->visible = want_vis ? 1 : 0;
-    if (want_vis) { e->flags = e->flags | SEA_ENT_VISIBLE; }
-    else          { e->flags = e->flags & (~SEA_ENT_VISIBLE); }
+    if (want_vis)
+    {
+        e->flags = e->flags | SEA_ENT_VISIBLE;
+        if (e->col_shape != SEA_COL_NONE)
+        {
+            e->flags = e->flags | SEA_ENT_COLLIDABLE;
+        }
+    }
+    else
+    {
+        e->flags = e->flags & (~(SEA_ENT_VISIBLE | SEA_ENT_COLLIDABLE));
+    }
+    if (rt->phys)
+    {
+        phys_sync_entity(rt->phys, rt->world, th);
+    }
     return true;
 }
 
@@ -716,8 +801,13 @@ u32 actions_fire_target(action_sys_t *as, runtime_t *rt, u8 *target_list,
                         u8 *mode = "toggle", u64 src_h = 0)
 {
     if (!as || !rt || !target_list || target_list[0] == 0) { return 0; }
+    u8 tlist_copy[64];
+    u8 mode_copy[32];
+    _copy_str_n(&tlist_copy[0], 64, target_list);
+    _copy_str_n(&mode_copy[0],  32, mode ? mode : "toggle");
+
     u32 fired = 0;
-    u8 *p = target_list;
+    u8 *p = &tlist_copy[0];
     while (*p != 0)
     {
         u8 tok[36];
@@ -732,9 +822,13 @@ u32 actions_fire_target(action_sys_t *as, runtime_t *rt, u8 *target_list,
         }
         tok[n] = 0;
         if (*p == ',' || *p == ';') { p++; }
-        if (n > 0 && _activate_single_target(as, rt, &tok[0], mode, src_h))
+        if (n > 0 && _activate_single_target(as, rt, &tok[0], &mode_copy[0], src_h))
         {
             fired++;
+            if (as->scene_changed)
+            {
+                break;
+            }
         }
     }
     return fired;
@@ -759,35 +853,18 @@ void _build_prompt(action_sys_t *as, entity_t *e, u8 *out, u32 cap)
     out[0] = 0;
     if (!e) { return; }
 
-    u8 *custom = entity_kv_get(e, "prompt", "");
-    if (custom[0] != 0)
-    {
-        u8 pretty[56];
-        _act_pretty_text(&pretty[0], 56, custom);
-        c::snprintf(out, cap, "[E] %s", &pretty[0]);
-        return;
-    }
-
-    u8 *a = &e->archetype[0];
+    u8 *a  = &e->archetype[0];
     u8 *lk = entity_kv_get(e, "locked", "");
-    if (c::strcmp(a, "switch") == 0)
-    {
-        if (lk[0] != 0 && !inv_has(&as->inv, lk))
-        {
-            c::snprintf(out, cap, "[E] Switch (Needs %s)", lk);
-        }
-        else
-        {
-            c::snprintf(out, cap, "[E] Flip %s", &e->name[0]);
-        }
-    }
-    else if (c::strcmp(a, "door") == 0)
+
+    /* Check mechanism/lock gates BEFORE returning custom KV prompt */
+    if (c::strcmp(a, "door") == 0)
     {
         if (entity_kv_get_i64(e, "no_direct", 0) != 0)
         {
             c::snprintf(out, cap, "Locked by mechanism");
+            return;
         }
-        else if (lk[0] != 0)
+        if (lk[0] != 0)
         {
             if (inv_has(&as->inv, lk))
             {
@@ -797,12 +874,50 @@ void _build_prompt(action_sys_t *as, entity_t *e, u8 *out, u32 cap)
             {
                 c::snprintf(out, cap, "Locked (Requires %s)", lk);
             }
+            return;
         }
-        else
+    }
+    else if (c::strcmp(a, "switch") == 0)
+    {
+        if (lk[0] != 0 && !inv_has(&as->inv, lk))
         {
-            bool is_open = (entity_kv_get_i64(e, "state", 0) != 0);
-            c::snprintf(out, cap, is_open ? "[E] Close %s" : "[E] Open %s", &e->name[0]);
+            c::snprintf(out, cap, "[E] Switch (Needs %s)", lk);
+            return;
         }
+    }
+    else if (c::strcmp(a, "portal") == 0)
+    {
+        if (lk[0] != 0)
+        {
+            if (inv_has(&as->inv, lk))
+            {
+                c::snprintf(out, cap, "[E] Unlock & Enter (%s)", lk);
+            }
+            else
+            {
+                c::snprintf(out, cap, "Locked (Requires %s)", lk);
+            }
+            return;
+        }
+    }
+
+    u8 *custom = entity_kv_get(e, "prompt", "");
+    if (custom[0] != 0)
+    {
+        u8 pretty[56];
+        _act_pretty_text(&pretty[0], 56, custom);
+        c::snprintf(out, cap, "[E] %s", &pretty[0]);
+        return;
+    }
+
+    if (c::strcmp(a, "switch") == 0)
+    {
+        c::snprintf(out, cap, "[E] Flip %s", &e->name[0]);
+    }
+    else if (c::strcmp(a, "door") == 0)
+    {
+        bool is_open = (entity_kv_get_i64(e, "state", 0) != 0);
+        c::snprintf(out, cap, is_open ? "[E] Close %s" : "[E] Open %s", &e->name[0]);
     }
     else if (c::strcmp(a, "pickup") == 0)
     {
@@ -890,7 +1005,7 @@ bool actions_interact(action_sys_t *as, runtime_t *rt, u64 target_h)
             {
                 inv_remove(&as->inv, lk, 1);
             }
-            entity_kv_set(e, "locked", "");
+            entity_kv_remove(e, "locked");
         }
 
         bool next_on = !already;
@@ -898,22 +1013,35 @@ bool actions_interact(action_sys_t *as, runtime_t *rt, u64 target_h)
         e->color    = next_on ? 0xFF33EE77 : 0xFFEE4444;
         e->emission = next_on ? 0.65f : 0.15f;
 
-        u8 *target = entity_kv_get(e, "target", "");
-        u8 *fmode  = (c::strcmp(mode, "once") == 0) ? "open" : mode;
-        actions_fire_target(as, rt, target, fmode, target_h);
-        _act_play_sfx(as, rt, entity_kv_get(e, "sfx", ""), "sfx_switch", e->pos);
-        u8 *cmsg = entity_kv_get(e, "msg", "");
-        if (cmsg[0] != 0)
+        /* Copy KVs & pos to stack BEFORE target dispatch in case target is a portal that swaps scenes */
+        u8 tgt_buf[SEA_KV_VAL_MAX];
+        u8 fmode_buf[32];
+        u8 sfx_buf[SEA_KV_VAL_MAX];
+        u8 msg_buf[SEA_KV_VAL_MAX];
+        vec3_f32_t epos = e->pos;
+        _copy_str_n(&tgt_buf[0],   SEA_KV_VAL_MAX, entity_kv_get(e, "target", ""));
+        _copy_str_n(&fmode_buf[0], 32,             (c::strcmp(mode, "once") == 0) ? "open" : mode);
+        _copy_str_n(&sfx_buf[0],   SEA_KV_VAL_MAX, entity_kv_get(e, "sfx", ""));
+        _copy_str_n(&msg_buf[0],   SEA_KV_VAL_MAX, entity_kv_get(e, "msg", ""));
+
+        as->scene_changed = false;
+        actions_fire_target(as, rt, &tgt_buf[0], &fmode_buf[0], target_h);
+        if (as->scene_changed)
+        {
+            return true;
+        }
+        _act_play_sfx(as, rt, &sfx_buf[0], "sfx_switch", epos);
+        if (msg_buf[0] != 0)
         {
             u8 pretty[96];
-            _act_pretty_text(&pretty[0], 96, cmsg);
+            _act_pretty_text(&pretty[0], 96, &msg_buf[0]);
             actions_toast(as, &pretty[0], 2.4f);
         }
         else
         {
             actions_toast(as, next_on ? "Switch activated!" : "Switch reset", 1.8f);
         }
-        _act_emit(as, SEA_EV_ACT_SWITCH, 0, target_h, e->pos, next_on ? 1 : 0);
+        _act_emit(as, SEA_EV_ACT_SWITCH, 0, target_h, epos, next_on ? 1 : 0);
         return true;
     }
 
@@ -937,13 +1065,15 @@ bool actions_interact(action_sys_t *as, runtime_t *rt, u64 target_h)
                 _act_play_sfx(as, rt, "", "sfx_locked", e->pos);
                 return false;
             }
+            u8 key_lbl[SEA_KV_VAL_MAX];
+            _copy_str_n(&key_lbl[0], SEA_KV_VAL_MAX, lk);
             if (entity_kv_get_i64(e, "consume", 0) != 0)
             {
-                inv_remove(&as->inv, lk, 1);
+                inv_remove(&as->inv, &key_lbl[0], 1);
             }
-            entity_kv_set(e, "locked", "");
+            entity_kv_remove(e, "locked");
             u8 msg[96];
-            c::snprintf(&msg[0], 96, "Unlocked %s with %s!", &e->name[0], lk);
+            c::snprintf(&msg[0], 96, "Unlocked %s with %s!", &e->name[0], &key_lbl[0]);
             actions_toast(as, &msg[0], 2.6f);
         }
         return _activate_door(as, rt, target_h, "toggle", 0);
@@ -961,11 +1091,11 @@ bool actions_interact(action_sys_t *as, runtime_t *rt, u64 target_h)
         return _activate_portal(as, rt, target_h, 0);
     }
 
-    /* 5. Readable Sign / Terminal (concatenates text + optional text2 + text3 KVs) */
+    /* 5. Readable Sign / Terminal (concatenates whichever of text, text2, text3 are non-empty) */
     if (c::strcmp(a, "sign") == 0)
     {
         u8 *ttl = entity_kv_get(e, "title", &e->name[0]);
-        u8 *t1  = entity_kv_get(e, "text", "Nothing_written_here.");
+        u8 *t1  = entity_kv_get(e, "text", "");
         u8 *t2  = entity_kv_get(e, "text2", "");
         u8 *t3  = entity_kv_get(e, "text3", "");
         u8 p1[48]; u8 p2[48]; u8 p3[48];
@@ -973,17 +1103,29 @@ bool actions_interact(action_sys_t *as, runtime_t *rt, u64 target_h)
         _act_pretty_text(&p1[0], 48, t1);
         _act_pretty_text(&p2[0], 48, t2);
         _act_pretty_text(&p3[0], 48, t3);
-        if (p2[0] != 0 && p3[0] != 0)
+
+        u8 *parts[3];
+        parts[0] = &p1[0];
+        parts[1] = &p2[0];
+        parts[2] = &p3[0];
+        u32 pos = 0;
+        for (i32 pi = 0; pi < 3; pi++)
         {
-            c::snprintf(&as->sign_body[0], 192, "%s %s %s", &p1[0], &p2[0], &p3[0]);
+            if (parts[pi][0] == 0) { continue; }
+            if (pos > 0 && pos + 1 < 192)
+            {
+                as->sign_body[pos++] = ' ';
+            }
+            u32 j = 0;
+            while (parts[pi][j] != 0 && pos + 1 < 192)
+            {
+                as->sign_body[pos++] = parts[pi][j++];
+            }
         }
-        else if (p2[0] != 0)
+        as->sign_body[pos] = 0;
+        if (as->sign_body[0] == 0)
         {
-            c::snprintf(&as->sign_body[0], 192, "%s %s", &p1[0], &p2[0]);
-        }
-        else
-        {
-            _copy_str_n(&as->sign_body[0], 192, &p1[0]);
+            _copy_str_n(&as->sign_body[0], 192, "Nothing written here.");
         }
         as->sign_open = true;
         _act_emit(as, SEA_EV_ACT_SIGN, 0, target_h, e->pos, 1);
@@ -1073,23 +1215,34 @@ void actions_step_fixed(action_sys_t *as, runtime_t *rt)
                     if (!once || !done)
                     {
                         entity_kv_set(te, "fired", "1");
-                        u8 *tgt  = entity_kv_get(te, "target", "");
-                        u8 *mode = entity_kv_get(te, "mode", "open");
-                        if (tgt[0] != 0)
+                        u8 tgt_buf[SEA_KV_VAL_MAX];
+                        u8 mode_buf[32];
+                        u8 msg_buf[SEA_KV_VAL_MAX];
+                        u8 sfx_buf[SEA_KV_VAL_MAX];
+                        vec3_f32_t tpos = te->pos;
+                        _copy_str_n(&tgt_buf[0],  SEA_KV_VAL_MAX, entity_kv_get(te, "target", ""));
+                        _copy_str_n(&mode_buf[0], 32,             entity_kv_get(te, "mode", "open"));
+                        _copy_str_n(&msg_buf[0],  SEA_KV_VAL_MAX, entity_kv_get(te, "msg", ""));
+                        _copy_str_n(&sfx_buf[0],  SEA_KV_VAL_MAX, entity_kv_get(te, "sfx", ""));
+
+                        if (tgt_buf[0] != 0)
                         {
-                            actions_fire_target(as, rt, tgt, mode, th);
+                            as->scene_changed = false;
+                            actions_fire_target(as, rt, &tgt_buf[0], &mode_buf[0], th);
+                            if (as->scene_changed)
+                            {
+                                return;
+                            }
                         }
-                        u8 *msg = entity_kv_get(te, "msg", "");
-                        if (msg[0] != 0)
+                        if (msg_buf[0] != 0)
                         {
                             u8 pretty[96];
-                            _act_pretty_text(&pretty[0], 96, msg);
+                            _act_pretty_text(&pretty[0], 96, &msg_buf[0]);
                             actions_toast(as, &pretty[0], 2.5f);
                         }
-                        u8 *sfx = entity_kv_get(te, "sfx", "");
-                        if (sfx[0] != 0)
+                        if (sfx_buf[0] != 0)
                         {
-                            _act_play_sfx(as, rt, sfx, "", te->pos);
+                            _act_play_sfx(as, rt, &sfx_buf[0], "", tpos);
                         }
                     }
                 }
@@ -1118,11 +1271,18 @@ void actions_step_fixed(action_sys_t *as, runtime_t *rt)
                 entity_t *te = entity_get(rt->world, th);
                 if (te && c::strcmp(&te->archetype[0], "trigger") == 0)
                 {
-                    u8 *on_exit = entity_kv_get(te, "on_exit", "");
-                    u8 *tgt     = entity_kv_get(te, "target", "");
-                    if (on_exit[0] != 0 && tgt[0] != 0)
+                    u8 ex_buf[32];
+                    u8 tgt_buf[SEA_KV_VAL_MAX];
+                    _copy_str_n(&ex_buf[0],  32,             entity_kv_get(te, "on_exit", ""));
+                    _copy_str_n(&tgt_buf[0], SEA_KV_VAL_MAX, entity_kv_get(te, "target", ""));
+                    if (ex_buf[0] != 0 && tgt_buf[0] != 0)
                     {
-                        actions_fire_target(as, rt, tgt, on_exit, th);
+                        as->scene_changed = false;
+                        actions_fire_target(as, rt, &tgt_buf[0], &ex_buf[0], th);
+                        if (as->scene_changed)
+                        {
+                            return;
+                        }
                     }
                 }
             }
@@ -1157,19 +1317,46 @@ void actions_step_update(action_sys_t *as, runtime_t *rt, bool allow_input = tru
     if (allow_input && rt->world && rt->phys && rt->cam)
     {
         ray_hit_t hit;
+        bool got_hit = false;
+        entity_t *he = (entity_t *)(0);
+
+        /* First raycast solid colliders only so non-interactive trigger volumes never block [E] */
         if (raycast(rt->phys, rt->world, rt->cam->pos, rt->cam->forward,
-                    as->interact_range, SEA_LAYER_ALL, true, &hit))
+                    as->interact_range, SEA_LAYER_ALL, false, &hit))
         {
             entity_t *e = entity_get(rt->world, hit.ent_h);
             if (_is_interactive(e))
             {
-                as->hover_ent_h = hit.ent_h;
-                _build_prompt(as, e, &as->hover_prompt[0], 64);
-                if (input::pressed(SC_E))
+                he      = e;
+                got_hit = true;
+            }
+        }
+
+        /* Fallback: check trigger volumes for interactive trigger-based pickups/portals */
+        if (!got_hit)
+        {
+            ray_hit_t thit;
+            if (raycast(rt->phys, rt->world, rt->cam->pos, rt->cam->forward,
+                        as->interact_range, SEA_LAYER_ALL, true, &thit))
+            {
+                entity_t *te = entity_get(rt->world, thit.ent_h);
+                if (_is_interactive(te))
                 {
-                    events_emit_interact(&as->bus, 0, hit.ent_h, hit.point, 0);
-                    actions_interact(as, rt, hit.ent_h);
+                    hit     = thit;
+                    he      = te;
+                    got_hit = true;
                 }
+            }
+        }
+
+        if (got_hit && he)
+        {
+            as->hover_ent_h = hit.ent_h;
+            _build_prompt(as, he, &as->hover_prompt[0], 64);
+            if (input::pressed(SC_E))
+            {
+                events_emit_interact(&as->bus, 0, hit.ent_h, hit.point, 0);
+                actions_interact(as, rt, hit.ent_h);
             }
         }
     }
@@ -1215,10 +1402,62 @@ void actions_save(action_sys_t *as, world_t *w, save_doc_t *doc)
             c::snprintf(&dk[0], 32, "door_%s", &e->name[0]);
             save_set_i64(doc, &dk[0], (i64)d->open);
         }
+
+        for (u32 i = 1; i < w->ents.top; i++)
+        {
+            if ((w->ents.gen[i] & 1) == 0) { continue; }
+            entity_t *e = (entity_t *)pool_at(&w->ents, i);
+            if (e->name[0] == 0) { continue; }
+
+            u8 *a = &e->archetype[0];
+            if (c::strcmp(a, "pickup") == 0)
+            {
+                u8 pk[32];
+                c::snprintf(&pk[0], 32, "pk_%s", &e->name[0]);
+                save_set_i64(doc, &pk[0], (e->visible == 0) ? 1 : 0);
+            }
+            else if (c::strcmp(a, "switch") == 0)
+            {
+                u8 sk[32];
+                c::snprintf(&sk[0], 32, "sw_%s", &e->name[0]);
+                save_set_i64(doc, &sk[0], (entity_kv_get_i64(e, "fired", 0) != 0) ? 1 : 0);
+            }
+            else if (c::strcmp(a, "trigger") == 0)
+            {
+                u8 tk[32];
+                c::snprintf(&tk[0], 32, "tr_%s", &e->name[0]);
+                save_set_i64(doc, &tk[0], (entity_kv_get_i64(e, "fired", 0) != 0) ? 1 : 0);
+            }
+
+            if (c::strcmp(a, "door") == 0 || c::strcmp(a, "switch") == 0 || c::strcmp(a, "portal") == 0)
+            {
+                u8 uk[32];
+                c::snprintf(&uk[0], 32, "_unl_%s", &e->name[0]);
+                u8 *lk = entity_kv_get(e, "locked", "");
+                if (lk[0] == 0)
+                {
+                    save_set_i64(doc, &uk[0], 1);
+                }
+                else
+                {
+                    save_set_i64(doc, &uk[0], 0);
+                    u8 lkk[32];
+                    c::snprintf(&lkk[0], 32, "lck_%s", &e->name[0]);
+                    save_set_kv(doc, &lkk[0], lk);
+                }
+            }
+
+            if ((e->flags & SEA_ENT_HAS_LIGHT) != 0 || c::strcmp(a, "light_ctrl") == 0)
+            {
+                u8 lk2[32];
+                c::snprintf(&lk2[0], 32, "lt_%s", &e->name[0]);
+                save_set_i64(doc, &lk2[0], (e->light_enabled != 0) ? 1 : 0);
+            }
+        }
     }
 }
 
-//# Restore player HP, inventory, flags, and tracked door states from save_doc_t.
+//# Restore player HP, inventory, flags, and tracked door/pickup/switch/trigger/lock/light states from save_doc_t.
 void actions_load(action_sys_t *as, world_t *w, phys_world_t *phys, save_doc_t *doc)
 {
     if (!as || !doc) { return; }
@@ -1274,6 +1513,96 @@ void actions_load(action_sys_t *as, world_t *w, phys_world_t *phys, save_doc_t *
             if (phys)
             {
                 phys_sync_entity(phys, w, d->ent_h);
+            }
+        }
+
+        for (u32 i = 1; i < w->ents.top; i++)
+        {
+            if ((w->ents.gen[i] & 1) == 0) { continue; }
+            entity_t *e = (entity_t *)pool_at(&w->ents, i);
+            if (e->name[0] == 0) { continue; }
+            u64 eh = ((u64)w->ents.gen[i] << 32) | (u64)i;
+            u8 *a = &e->archetype[0];
+
+            if (c::strcmp(a, "pickup") == 0)
+            {
+                u8 pk[32];
+                c::snprintf(&pk[0], 32, "pk_%s", &e->name[0]);
+                i64 taken = save_get_i64(doc, &pk[0], -1);
+                if (taken == 1)
+                {
+                    e->visible   = 0;
+                    e->flags     = e->flags & (~(SEA_ENT_VISIBLE | SEA_ENT_COLLIDABLE));
+                    e->col_shape = SEA_COL_NONE;
+                    if (phys) { phys_sync_entity(phys, w, eh); }
+                }
+                else if (taken == 0 && e->visible == 0)
+                {
+                    e->visible = 1;
+                    e->flags   = e->flags | SEA_ENT_VISIBLE | SEA_ENT_COLLIDABLE;
+                    if (e->col_shape == SEA_COL_NONE) { e->col_shape = SEA_COL_AABB; }
+                    if (phys) { phys_sync_entity(phys, w, eh); }
+                }
+            }
+            else if (c::strcmp(a, "switch") == 0)
+            {
+                u8 sk[32];
+                c::snprintf(&sk[0], 32, "sw_%s", &e->name[0]);
+                i64 sf = save_get_i64(doc, &sk[0], -1);
+                if (sf >= 0)
+                {
+                    bool is_on = (sf != 0);
+                    entity_kv_set(e, "fired", is_on ? "1" : "0");
+                    e->color    = is_on ? 0xFF33EE77 : 0xFFEE4444;
+                    e->emission = is_on ? 0.65f : 0.15f;
+                }
+            }
+            else if (c::strcmp(a, "trigger") == 0)
+            {
+                u8 tk[32];
+                c::snprintf(&tk[0], 32, "tr_%s", &e->name[0]);
+                i64 tf = save_get_i64(doc, &tk[0], -1);
+                if (tf >= 0)
+                {
+                    entity_kv_set(e, "fired", (tf != 0) ? "1" : "0");
+                }
+            }
+
+            if (c::strcmp(a, "door") == 0 || c::strcmp(a, "switch") == 0 || c::strcmp(a, "portal") == 0)
+            {
+                u8 uk[32];
+                c::snprintf(&uk[0], 32, "_unl_%s", &e->name[0]);
+                i64 unl = save_get_i64(doc, &uk[0], -1);
+                if (unl == 1)
+                {
+                    entity_kv_remove(e, "locked");
+                }
+                else if (unl == 0)
+                {
+                    u8 lkk[32];
+                    c::snprintf(&lkk[0], 32, "lck_%s", &e->name[0]);
+                    u8 *lval = save_get_kv(doc, &lkk[0], "");
+                    if (lval[0] != 0)
+                    {
+                        entity_kv_set(e, "locked", lval);
+                    }
+                }
+            }
+
+            if ((e->flags & SEA_ENT_HAS_LIGHT) != 0 || c::strcmp(a, "light_ctrl") == 0)
+            {
+                u8 lk2[32];
+                c::snprintf(&lk2[0], 32, "lt_%s", &e->name[0]);
+                i64 lo = save_get_i64(doc, &lk2[0], -1);
+                if (lo >= 0)
+                {
+                    bool want_on = (lo != 0);
+                    e->light_enabled = want_on ? 1 : 0;
+                    if (c::strcmp(a, "light_ctrl") == 0)
+                    {
+                        e->emission = want_on ? 1.2f : 0.05f;
+                    }
+                }
             }
         }
     }

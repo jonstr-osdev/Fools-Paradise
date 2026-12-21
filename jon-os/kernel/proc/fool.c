@@ -251,6 +251,60 @@ static int load(const char *path)
     return 0;
 }
 
+/* Quiet plugin lazy-loader: compiles a plugin from FPFS without writing cprintf
+   text onto whichever GUI window canvas happens to be active. */
+static int plug_load_silent(const char *path)
+{
+    if (!path || !path[0])
+    {
+        dbg_printf("PLUG: load failed (empty path)\r\n");
+        return -1;
+    }
+
+    fpfs_dirent_t ent;
+    task_t *me = task_current();
+    uint32_t cwd_lba = me ? me->cwd_lba : 0;
+    uint32_t cwd_secs = me ? me->cwd_secs : 0;
+    if (fpfs_resolve_path(path, cwd_lba, cwd_secs, &ent) < 0)
+    {
+        dbg_printf("PLUG: '%s' not found\r\n", path);
+        return -1;
+    }
+    if ((ent.flags & FPFS_FLAG_DIR) || ent.size == 0)
+    {
+        dbg_printf("PLUG: bad file '%s' (size=%u)\r\n", path, ent.size);
+        return -1;
+    }
+
+    char *buf = malloc(ent.size + 1);
+    if (!buf)
+    {
+        dbg_printf("PLUG: OOM loading '%s'\r\n", path);
+        return -1;
+    }
+
+    if (fpfs_read(&ent, buf, ent.size) < 0)
+    {
+        free(buf);
+        dbg_printf("PLUG: read error '%s'\r\n", path);
+        return -1;
+    }
+
+    buf[ent.size] = '\0';
+    dbg_printf("PLUG: compiling '%s' (%u bytes)\r\n", path, ent.size);
+    i32 rc = compiler_entry(me, buf, (char *)path);
+    free(buf);
+
+    if (rc < 0)
+    {
+        dbg_printf("PLUG: FAILED '%s'\r\n", path);
+        return -1;
+    }
+
+    dbg_printf("PLUG: OK '%s'\r\n", path);
+    return 0;
+}
+
 /* ---- MOSL-facing game loop primitives ---- */
 
 /* Non-blocking event poll: copies next event into caller's 32-byte buffer.
@@ -778,6 +832,97 @@ static size_t _copy_with_newline(char *dst, size_t cap, const char *src)
     return len;
 }
 
+static void _fool_normalize_run_path(char *out, size_t out_cap,
+                                     const char *cwd, const char *path)
+{
+    if (!out || out_cap == 0)
+    {
+        return;
+    }
+    out[0] = '\0';
+    if (!path || !path[0])
+    {
+        return;
+    }
+
+    char combined[TASK_CWD_PATH_MAX + 128];
+    if (path[0] == '/')
+    {
+        snprintf(combined, sizeof(combined), "%s", path);
+    }
+    else if (cwd && cwd[0] == '/' && cwd[1] != '\0')
+    {
+        snprintf(combined, sizeof(combined), "%s/%s", cwd, path);
+    }
+    else
+    {
+        snprintf(combined, sizeof(combined), "/%s", path);
+    }
+
+    if (out_cap < 2)
+    {
+        return;
+    }
+    size_t len = 0;
+    out[len++] = '/';
+    out[len] = '\0';
+
+    const char *p = combined;
+    while (*p)
+    {
+        while (*p == '/')
+        {
+            p++;
+        }
+        if (!*p)
+        {
+            break;
+        }
+        const char *seg = p;
+        while (*p && *p != '/')
+        {
+            p++;
+        }
+        size_t slen = (size_t)(p - seg);
+        if (slen == 1 && seg[0] == '.')
+        {
+            continue;
+        }
+        if (slen == 2 && seg[0] == '.' && seg[1] == '.')
+        {
+            if (len > 1)
+            {
+                len--;
+                while (len > 1 && out[len - 1] != '/')
+                {
+                    len--;
+                }
+                if (len > 1)
+                {
+                    len--;
+                }
+                out[len] = '\0';
+            }
+            continue;
+        }
+        if (len > 1)
+        {
+            if (len + 1 >= out_cap)
+            {
+                break;
+            }
+            out[len++] = '/';
+        }
+        if (len + slen >= out_cap)
+        {
+            slen = out_cap - 1 - len;
+        }
+        memcpy(out + len, seg, slen);
+        len += slen;
+        out[len] = '\0';
+    }
+}
+
 static void _child_task_entry(void)
 {
     fool_child_handoff_t *h = _child_handoff;
@@ -807,8 +952,7 @@ static void _child_task_entry(void)
         else if (path)
         {
             task_t *me = task_current();
-            strncpy(me->run_path, path, sizeof(me->run_path) - 1);
-            me->run_path[sizeof(me->run_path) - 1] = '\0';
+            _fool_normalize_run_path(me->run_path, sizeof(me->run_path), me->cwd_path, path);
             if (args && args[0])
             {
                 task_set_cmdline(me, args);
@@ -3153,7 +3297,7 @@ void fool_entry(void)
        task_init() wired kernel_task.ht -> _root_ht, so Fool -> _root_ht
        and all children inherit everything via ht->parent. */
     u32 exp_cnt = hash_import_exports(task_current()->ht);
-    plug_set_loader(load);
+    plug_set_loader(plug_load_silent);
     dbg_serial("SYM:OK count=");
     dbg_hex32(exp_cnt);
     dbg_serial("\r\n");

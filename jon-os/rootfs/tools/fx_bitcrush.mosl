@@ -25,6 +25,64 @@ struct inst_t {
     i32         drag_param;
 };
 
+void _clamp_params(inst_t *s)
+{
+    if (!s)
+    {
+        return;
+    }
+    if (s->bits < 2.0f)        { s->bits = 2.0f; }
+    if (s->bits > 16.0f)       { s->bits = 16.0f; }
+    if (s->downsample < 1.0f)  { s->downsample = 1.0f; }
+    if (s->downsample > 32.0f) { s->downsample = 32.0f; }
+    if (s->mix < 0.0f)         { s->mix = 0.0f; }
+    if (s->mix > 1.0f)         { s->mix = 1.0f; }
+}
+
+i16 _quantize_sym(i32 x, i32 shift)
+{
+    if (shift <= 0)
+    {
+        if (x > 32767)  { return 32767; }
+        if (x < -32768) { return -32768; }
+        return (i16)x;
+    }
+    i32 mask = ~((1 << shift) - 1);
+    i32 half = 1 << (shift - 1);
+    i32 mag  = (x < 0) ? -x : x;
+    i32 q    = (mag + half) & mask;
+    i32 res  = (x < 0) ? -q : q;
+    if (res > 32767)  { res = 32767; }
+    if (res < -32768) { res = -32768; }
+    return (i16)res;
+}
+
+void _set_param_from_x(inst_t *s, i32 pi, i32 mx)
+{
+    f32 t = (f32)(mx - 120) / 259.0f;
+    if (t < 0.0f) { t = 0.0f; }
+    if (t > 1.0f) { t = 1.0f; }
+    if (pi == 0)
+    {
+        i32 v = (i32)(2.0f + t * 14.0f + 0.5f);
+        if (v < 2)  { v = 2; }
+        if (v > 16) { v = 16; }
+        s->bits = (f32)v;
+    }
+    else if (pi == 1)
+    {
+        i32 v = (i32)(1.0f + t * 31.0f + 0.5f);
+        if (v < 1)  { v = 1; }
+        if (v > 32) { v = 32; }
+        s->downsample = (f32)v;
+    }
+    else if (pi == 2)
+    {
+        s->mix = t;
+    }
+    _clamp_params(s);
+}
+
 u8 *pl_open(u8 *target, u32 kind, plug_host_t *host, plug_cfg_t *cfg)
 {
     inst_t *s = (inst_t *)c::malloc(sizeof(inst_t));
@@ -42,6 +100,7 @@ u8 *pl_open(u8 *target, u32 kind, plug_host_t *host, plug_cfg_t *cfg)
         s->downsample = plug::arg_f32(cfg->args, "ds",   s->downsample);
         s->mix        = plug::arg_f32(cfg->args, "mix",  s->mix);
     }
+    _clamp_params(s);
     return (u8 *)s;
 }
 
@@ -55,17 +114,19 @@ u32 pl_audio(u8 *inst, i16 *io_lr, u32 frames, u32 rate)
     inst_t *s = (inst_t *)inst;
     if (!s || !io_lr || frames == 0) { return 0; }
 
-    i32 bits = (i32)s->bits;
+    _clamp_params(s);
+
+    i32 bits = (i32)(s->bits + 0.5f);
     if (bits < 2)  { bits = 2; }
     if (bits > 16) { bits = 16; }
     i32 shift = 16 - bits;
-    i32 mask  = ~((1 << shift) - 1);
 
-    u32 ds = (u32)s->downsample;
-    if (ds < 1)  { ds = 1; }
-    if (ds > 32) { ds = 32; }
+    i32 ds_i = (i32)((s->downsample >= 0.0f) ? (s->downsample + 0.5f) : (s->downsample - 0.5f));
+    if (ds_i < 1)  { ds_i = 1; }
+    if (ds_i > 32) { ds_i = 32; }
+    u32 ds = (u32)ds_i;
 
-    i32 wet = (i32)(s->mix * 256.0f);
+    i32 wet = (i32)(s->mix * 256.0f + 0.5f);
     if (wet < 0)   { wet = 0; }
     if (wet > 256) { wet = 256; }
     i32 dry = 256 - wet;
@@ -77,8 +138,8 @@ u32 pl_audio(u8 *inst, i16 *io_lr, u32 frames, u32 rate)
 
         if (s->hold_cnt == 0)
         {
-            s->hold_l = (i16)(in_l & mask);
-            s->hold_r = (i16)(in_r & mask);
+            s->hold_l = _quantize_sym(in_l, shift);
+            s->hold_r = _quantize_sym(in_r, shift);
         }
         s->hold_cnt++;
         if (s->hold_cnt >= ds)
@@ -128,9 +189,24 @@ i32 pl_cmd(u8 *inst, u32 op, u8 *arg)
 
     if (op == PLUG_CMD_SET_PARAM)
     {
-        if (p->id == 0) { s->bits = p->value; return 0; }
-        if (p->id == 1) { s->downsample = p->value; return 0; }
-        if (p->id == 2) { s->mix = p->value; return 0; }
+        if (p->id == 0)
+        {
+            s->bits = p->value;
+            _clamp_params(s);
+            return 0;
+        }
+        if (p->id == 1)
+        {
+            s->downsample = p->value;
+            _clamp_params(s);
+            return 0;
+        }
+        if (p->id == 2)
+        {
+            s->mix = p->value;
+            _clamp_params(s);
+            return 0;
+        }
         return -1;
     }
     return -1;
@@ -141,6 +217,12 @@ u32 pl_event(u8 *inst, event_t *ev)
     inst_t *s = (inst_t *)inst;
     if (!s || !ev) { return PLUG_EV_NONE; }
 
+    if (ev->type == EV_FOCUS_LOST)
+    {
+        s->drag_param = -1;
+        return PLUG_EV_NONE;
+    }
+
     if (ev->type == EV_MOUSE_BUTTON)
     {
         i32 mx = (i32)ev->payload.mouse_buttons.x;
@@ -150,18 +232,17 @@ u32 pl_event(u8 *inst, event_t *ev)
             s->drag_param = -1;
             return PLUG_EV_CONSUMED;
         }
+        if (ev->payload.mouse_buttons.button != 0)
+        {
+            return PLUG_EV_NONE;
+        }
         for (i32 pi = 0; pi < 3; pi++)
         {
             i32 sy = 38 + pi * 42;
             if (plug::pt_in(mx, my, 120, sy, 260, 22))
             {
                 s->drag_param = pi;
-                f32 t = (f32)(mx - 120) / 260.0f;
-                if (t < 0.0f) { t = 0.0f; }
-                if (t > 1.0f) { t = 1.0f; }
-                if (pi == 0) { s->bits = 2.0f + t * 14.0f; }
-                if (pi == 1) { s->downsample = 1.0f + t * 31.0f; }
-                if (pi == 2) { s->mix = t; }
+                _set_param_from_x(s, pi, mx);
                 c::plug_host_change(s->host);
                 return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED;
             }
@@ -169,13 +250,7 @@ u32 pl_event(u8 *inst, event_t *ev)
     }
     else if (ev->type == EV_MOUSE_MOVE && s->drag_param >= 0)
     {
-        i32 mx = ev->payload.mouse_move.x_abs;
-        f32 t = (f32)(mx - 120) / 260.0f;
-        if (t < 0.0f) { t = 0.0f; }
-        if (t > 1.0f) { t = 1.0f; }
-        if (s->drag_param == 0) { s->bits = 2.0f + t * 14.0f; }
-        if (s->drag_param == 1) { s->downsample = 1.0f + t * 31.0f; }
-        if (s->drag_param == 2) { s->mix = t; }
+        _set_param_from_x(s, s->drag_param, ev->payload.mouse_move.x_abs);
         c::plug_host_change(s->host);
         return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED;
     }
@@ -191,15 +266,15 @@ void pl_render(u8 *inst, canvas_t *sub)
     c::canvas_text_px((u8 *)sub, 12, 10, "BITCRUSHER FX", 0xFF88CCFF, 0xFF181C26);
 
     u8 lbl[32];
-    c::snprintf(&lbl[0], 32, "Bits: %d", (i32)s->bits);
+    c::snprintf(&lbl[0], 32, "Bits: %d", (i32)(s->bits + 0.5f));
     c::canvas_text_px((u8 *)sub, 12, 42, &lbl[0], 0xFFDDE6F2, 0xFF181C26);
     plug::draw_slider(sub, 120, 38, 260, 22, (s->bits - 2.0f) / 14.0f, 0xFF44AAFF);
 
-    c::snprintf(&lbl[0], 32, "Rate /%d", (i32)s->downsample);
+    c::snprintf(&lbl[0], 32, "Rate /%d", (i32)(s->downsample + 0.5f));
     c::canvas_text_px((u8 *)sub, 12, 84, &lbl[0], 0xFFDDE6F2, 0xFF181C26);
     plug::draw_slider(sub, 120, 80, 260, 22, (s->downsample - 1.0f) / 31.0f, 0xFFFF9944);
 
-    c::snprintf(&lbl[0], 32, "Mix: %d%%", (i32)(s->mix * 100.0f));
+    c::snprintf(&lbl[0], 32, "Mix: %d%%", (i32)(s->mix * 100.0f + 0.5f));
     c::canvas_text_px((u8 *)sub, 12, 126, &lbl[0], 0xFFDDE6F2, 0xFF181C26);
     plug::draw_slider(sub, 120, 122, 260, 22, s->mix, 0xFF55DD88);
 }

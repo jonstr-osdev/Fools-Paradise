@@ -23,7 +23,6 @@ typedef enum {
 
 typedef struct {
     char *text;             /* character data */
-    u8   *fg;               /* per-character foreground color (palette index) */
     u32   len;              /* current character count */
     u32   cap;              /* allocated capacity */
     u8    drawer_kind;      /* ed_drawer_kind_t on drawer anchor line */

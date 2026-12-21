@@ -196,8 +196,10 @@ typedef struct paradise_state {
 } paradise_state_t;
 
 typedef struct {
+    int  done;
     bool ok;
-    bool cancel;
+    bool enter_ok;
+    u32  modal_id;
 } goto_line_ctx_t;
 
 /* forward decls */
@@ -205,8 +207,10 @@ static void _update_title(paradise_state_t *state, doc_buffer_t *buf);
 static void _kill_child(void);
 static void _dbg_clear_all_expanded(paradise_state_t *ps);
 static void _dbg_search_close(paradise_state_t *s);
-static void _bp_adjust_lines(paradise_state_t *state, u32 after_row, i32 delta);
-static void _bp_adjust_lines_span(paradise_state_t *state, u32 first_removed, u32 count);
+static void _bp_shift_buf(paradise_state_t *state, doc_buffer_t *buf,
+                          u32 min_line_1, i32 delta);
+static void _bp_adjust_lines_span(paradise_state_t *state, doc_buffer_t *buf,
+                                  u32 first_removed, u32 count);
 static void _f4_spawn(doc_buffer_t *buf);
 static void _f5_spawn(doc_buffer_t *buf);
 static void _hotpatch_current_item(paradise_state_t *state, doc_buffer_t *buf);
@@ -293,11 +297,8 @@ ed_line_t *ed_line_create(u32 initial_cap)
     static u32 serial;
     ln->uid = __atomic_add_fetch(&serial, 1, __ATOMIC_RELAXED);
     ln->text = (char *)calloc(initial_cap, 1);
-    ln->fg   = (u8 *)calloc(initial_cap, 1);
-    if (!ln->text || !ln->fg)
+    if (!ln->text)
     {
-        free(ln->text);
-        free(ln->fg);
         free(ln);
         return (0);
     }
@@ -313,7 +314,6 @@ void ed_line_destroy(ed_line_t *line)
         return;
     }
     free(line->text);
-    free(line->fg);
     free(line);
 }
 
@@ -329,19 +329,13 @@ void ed_line_ensure_cap(ed_line_t *line, u32 needed)
         new_cap *= 2;
     }
     char *new_text = (char *)calloc(new_cap, 1);
-    u8   *new_fg   = (u8 *)calloc(new_cap, 1);
-    if (!new_text || !new_fg)
+    if (!new_text)
     {
-        free(new_text);
-        free(new_fg);
         return;
     }
     memcpy(new_text, line->text, line->len);
-    memcpy(new_fg, line->fg, line->len);
     free(line->text);
-    free(line->fg);
     line->text = new_text;
-    line->fg   = new_fg;
     line->cap  = new_cap;
 }
 
@@ -920,7 +914,7 @@ static void doc_cursor_goto_line(doc_buffer_t *buf, u32 line_number, u32 visible
 /* ==================================================================== */
 
 /* fill virtual space with spaces if cursor is past EOL */
-static void _fill_virtual_space(ed_line_t *ln, u32 col, u8 fg_color)
+static void _fill_virtual_space(ed_line_t *ln, u32 col)
 {
     if (col > ln->len)
     {
@@ -928,7 +922,6 @@ static void _fill_virtual_space(ed_line_t *ln, u32 col, u8 fg_color)
         for (u32 i = ln->len; i < col; i++)
         {
             ln->text[i] = ' ';
-            ln->fg[i]   = fg_color;
         }
         ln->len = col;
     }
@@ -936,10 +929,11 @@ static void _fill_virtual_space(ed_line_t *ln, u32 col, u8 fg_color)
 
 void doc_insert_char(doc_buffer_t *buf, char ch, u8 fg_color)
 {
+    (void)fg_color;
     ed_line_t *ln = buf->lines[buf->cursor_row];
 
     /* fill virtual space if cursor past EOL */
-    _fill_virtual_space(ln, buf->cursor_col, fg_color);
+    _fill_virtual_space(ln, buf->cursor_col);
 
     ed_line_ensure_cap(ln, ln->len + 2);
     u32 pos = buf->cursor_col;
@@ -948,10 +942,8 @@ void doc_insert_char(doc_buffer_t *buf, char ch, u8 fg_color)
     if (pos < ln->len)
     {
         memmove(&ln->text[pos + 1], &ln->text[pos], ln->len - pos);
-        memmove(&ln->fg[pos + 1], &ln->fg[pos], ln->len - pos);
     }
     ln->text[pos] = ch;
-    ln->fg[pos]   = fg_color;
     ln->len++;
     buf->cursor_col++;
     buf->modified = 1;
@@ -974,7 +966,6 @@ void doc_backspace(doc_buffer_t *buf)
 
         ed_line_ensure_cap(prev, prev->len + cur->len + 1);
         memcpy(&prev->text[prev->len], cur->text, cur->len);
-        memcpy(&prev->fg[prev->len], cur->fg, cur->len);
         prev->len += cur->len;
 
         /* remove current line from array */
@@ -1000,7 +991,6 @@ void doc_backspace(doc_buffer_t *buf)
             if (pos < ln->len)
             {
                 memmove(&ln->text[pos - 1], &ln->text[pos], ln->len - pos);
-                memmove(&ln->fg[pos - 1], &ln->fg[pos], ln->len - pos);
             }
             ln->len--;
         }
@@ -1020,7 +1010,6 @@ void doc_delete(doc_buffer_t *buf)
         if (pos < ln->len - 1)
         {
             memmove(&ln->text[pos], &ln->text[pos + 1], ln->len - pos - 1);
-            memmove(&ln->fg[pos], &ln->fg[pos + 1], ln->len - pos - 1);
         }
         ln->len--;
         buf->modified = 1;
@@ -1031,7 +1020,6 @@ void doc_delete(doc_buffer_t *buf)
         ed_line_t *next = buf->lines[buf->cursor_row + 1];
         ed_line_ensure_cap(ln, ln->len + next->len + 1);
         memcpy(&ln->text[ln->len], next->text, next->len);
-        memcpy(&ln->fg[ln->len], next->fg, next->len);
         ln->len += next->len;
 
         ed_line_destroy(next);
@@ -1061,7 +1049,6 @@ void doc_split_line(doc_buffer_t *buf)
     if (tail_len > 0)
     {
         memcpy(new_ln->text, &ln->text[pos], tail_len);
-        memcpy(new_ln->fg, &ln->fg[pos], tail_len);
         new_ln->len = tail_len;
     }
 
@@ -1154,13 +1141,17 @@ static bool _word_in_list(const char *word, u32 len, const char **list)
     return false;
 }
 
-static void _editor_highlight_line(ed_line_t *ln)
+static void _editor_highlight_line(const ed_line_t *ln, u8 *fg_out)
 {
-    char *text = ln->text;
+    if (!ln || !fg_out || ln->len == 0)
+    {
+        return;
+    }
+    const char *text = ln->text;
     u32 len = ln->len;
     u32 i = 0;
 
-    memset(ln->fg, SYN_DEFAULT, len);
+    memset(fg_out, SYN_DEFAULT, len);
 
     /* preprocessor directives: #define, #include, etc. */
     {
@@ -1182,7 +1173,7 @@ static void _editor_highlight_line(ed_line_t *ln)
                 j++;
             }
             /* color '#' + directive keyword */
-            memset(ln->fg + hash_pos, SYN_PREPROC, j - hash_pos);
+            memset(fg_out + hash_pos, SYN_PREPROC, j - hash_pos);
 
             /* skip whitespace after directive, color the macro name */
             while (j < len && (text[j] == ' ' || text[j] == '\t'))
@@ -1196,7 +1187,7 @@ static void _editor_highlight_line(ed_line_t *ln)
                 {
                     j++;
                 }
-                memset(ln->fg + name_start, SYN_IDENT, j - name_start);
+                memset(fg_out + name_start, SYN_IDENT, j - name_start);
             }
             /* let the rest of the line fall through to normal highlighting */
             i = j;
@@ -1208,7 +1199,7 @@ static void _editor_highlight_line(ed_line_t *ln)
         /* line comments */
         if (i + 1 < len && text[i] == '/' && text[i + 1] == '/')
         {
-            memset(ln->fg + i, SYN_COMMENT, len - i);
+            memset(fg_out + i, SYN_COMMENT, len - i);
             return;
         }
 
@@ -1230,7 +1221,7 @@ static void _editor_highlight_line(ed_line_t *ln)
             {
                 i++;
             }
-            memset(ln->fg + start, SYN_STRING, i - start);
+            memset(fg_out + start, SYN_STRING, i - start);
             continue;
         }
 
@@ -1263,7 +1254,7 @@ static void _editor_highlight_line(ed_line_t *ln)
                     }
                 }
             }
-            memset(ln->fg + start, SYN_NUMBER, i - start);
+            memset(fg_out + start, SYN_NUMBER, i - start);
             continue;
         }
 
@@ -1278,15 +1269,15 @@ static void _editor_highlight_line(ed_line_t *ln)
             u32 word_len = i - start;
             if (_word_in_list(text + start, word_len, _kw_list))
             {
-                memset(ln->fg + start, SYN_KEYWORD, word_len);
+                memset(fg_out + start, SYN_KEYWORD, word_len);
             }
             else if (_word_in_list(text + start, word_len, _type_list))
             {
-                memset(ln->fg + start, SYN_TYPE, word_len);
+                memset(fg_out + start, SYN_TYPE, word_len);
             }
             else
             {
-                memset(ln->fg + start, SYN_IDENT, word_len);
+                memset(fg_out + start, SYN_IDENT, word_len);
             }
             continue;
         }
@@ -1298,7 +1289,7 @@ static void _editor_highlight_line(ed_line_t *ln)
             text[i] == '!' || text[i] == '<' || text[i] == '>' ||
             text[i] == '=' || text[i] == '?')
         {
-            ln->fg[i] = SYN_OPERATOR;
+            fg_out[i] = SYN_OPERATOR;
             i++;
             continue;
         }
@@ -1309,7 +1300,7 @@ static void _editor_highlight_line(ed_line_t *ln)
             text[i] == ';' || text[i] == ',' || text[i] == '.' ||
             text[i] == ':')
         {
-            ln->fg[i] = SYN_PUNC;
+            fg_out[i] = SYN_PUNC;
             i++;
             continue;
         }
@@ -1500,7 +1491,6 @@ static const char *_doc_load_error(doc_buffer_t *dst, const char *filename)
                 ln->text[out_i++] = p[k];
             }
         }
-        memset(ln->fg, COLOR_INPUT, len);
         ln->len = len;
         buf->lines[buf->line_count++] = ln;
 
@@ -1786,7 +1776,6 @@ static void doc_sel_delete(doc_buffer_t *buf)
             if (tail > 0)
             {
                 memmove(ln->text + del_start, ln->text + del_end, tail);
-                memmove(ln->fg + del_start, ln->fg + del_end, tail);
             }
             ln->len -= (del_end - del_start);
         }
@@ -1806,7 +1795,6 @@ static void doc_sel_delete(doc_buffer_t *buf)
         {
             ed_line_ensure_cap(first, first->len + last_tail + 1);
             memcpy(first->text + first->len, last->text + ec, last_tail);
-            memcpy(first->fg + first->len, last->fg + ec, last_tail);
             first->len += last_tail;
         }
 
@@ -2056,69 +2044,80 @@ static u8 undo_try_coalesce(undo_stack_t *stk, undo_entry_t *entry)
     return 0;
 }
 
-static void _undo_apply_inverse(doc_buffer_t *buf, undo_entry_t *e)
+static void _undo_record_ex(doc_buffer_t *buf, undo_action_type_t type,
+                            u32 row, u32 col, u32 cur_row, u32 cur_col,
+                            const char *text, u32 len, bool try_coalesce)
 {
-    if (!e)
+    if (!buf || _undo_in_progress)
     {
         return;
     }
-    _undo_in_progress = 1;
-
-    switch (e->type)
+    undo_entry_t ue;
+    memset(&ue, 0, sizeof(ue));
+    ue.type = type;
+    ue.row = row;
+    ue.col = col;
+    ue.cursor_row = cur_row;
+    ue.cursor_col = cur_col;
+    ue.text_len = len;
+    if (len > 0 && text)
     {
-        case UNDO_INSERT_CHAR:
-        case UNDO_INSERT_TEXT:
+        if (len <= UNDO_TEXT_INLINE)
         {
-            buf->cursor_row = e->row;
-            buf->cursor_col = e->col;
-            for (u32 i = 0; i < e->text_len; i++)
+            memcpy(ue.text_inline, text, len);
+        }
+        else
+        {
+            ue.text_heap = (char *)malloc(len);
+            if (!ue.text_heap)
             {
-                doc_delete(buf);
+                return;
             }
-            break;
-        }
-        case UNDO_DELETE_CHAR:
-        case UNDO_DELETE_TEXT:
-        {
-            buf->cursor_row = e->row;
-            buf->cursor_col = e->col;
-            char *text = undo_entry_text(e);
-            for (u32 i = 0; i < e->text_len; i++)
-            {
-                if (text[i] == '\n')
-                {
-                    doc_split_line(buf);
-                }
-                else
-                {
-                    doc_insert_char(buf, text[i], COLOR_INPUT);
-                }
-            }
-            break;
-        }
-        case UNDO_SPLIT_LINE:
-        {
-            buf->cursor_row = e->row + 1;
-            buf->cursor_col = 0;
-            doc_backspace(buf);
-            break;
-        }
-        case UNDO_JOIN_LINE:
-        {
-            buf->cursor_row = e->row;
-            buf->cursor_col = e->col;
-            doc_split_line(buf);
-            break;
+            memcpy(ue.text_heap, text, len);
         }
     }
-
-    buf->cursor_row = e->cursor_row;
-    buf->cursor_col = e->cursor_col;
-    buf->modified = 1;
-    _undo_in_progress = 0;
+    if (!try_coalesce || !undo_try_coalesce(&buf->undo, &ue))
+    {
+        undo_push(&buf->undo, &ue);
+    }
 }
 
-static void _redo_apply(doc_buffer_t *buf, undo_entry_t *e)
+static void _undo_record(doc_buffer_t *buf, undo_action_type_t type,
+                         u32 row, u32 col, u32 cur_row, u32 cur_col,
+                         const char *text, u32 len)
+{
+    _undo_record_ex(buf, type, row, col, cur_row, cur_col, text, len, false);
+}
+
+static void _undo_insert_raw(doc_buffer_t *buf, u32 row, u32 col,
+                             const char *text, u32 len)
+{
+    buf->cursor_row = row;
+    buf->cursor_col = col;
+    for (u32 i = 0; i < len; i++)
+    {
+        if (text[i] == '\n')
+        {
+            doc_split_line(buf);
+        }
+        else
+        {
+            doc_insert_char(buf, text[i], COLOR_INPUT);
+        }
+    }
+}
+
+static void _undo_delete_raw(doc_buffer_t *buf, u32 row, u32 col, u32 len)
+{
+    buf->cursor_row = row;
+    buf->cursor_col = col;
+    for (u32 i = 0; i < len; i++)
+    {
+        doc_delete(buf);
+    }
+}
+
+static void _undo_apply(doc_buffer_t *buf, undo_entry_t *e, bool is_undo)
 {
     if (!e)
     {
@@ -2126,54 +2125,37 @@ static void _redo_apply(doc_buffer_t *buf, undo_entry_t *e)
     }
     _undo_in_progress = 1;
 
-    switch (e->type)
+    bool is_ins = (e->type == UNDO_INSERT_CHAR || e->type == UNDO_INSERT_TEXT);
+    bool is_del = (e->type == UNDO_DELETE_CHAR || e->type == UNDO_DELETE_TEXT);
+
+    if ((is_del && is_undo) || (is_ins && !is_undo))
     {
-        case UNDO_INSERT_CHAR:
-        case UNDO_INSERT_TEXT:
-        {
-            buf->cursor_row = e->row;
-            buf->cursor_col = e->col;
-            char *text = undo_entry_text(e);
-            for (u32 i = 0; i < e->text_len; i++)
-            {
-                if (text[i] == '\n')
-                {
-                    doc_split_line(buf);
-                }
-                else
-                {
-                    doc_insert_char(buf, text[i], COLOR_INPUT);
-                }
-            }
-            break;
-        }
-        case UNDO_DELETE_CHAR:
-        case UNDO_DELETE_TEXT:
-        {
-            buf->cursor_row = e->row;
-            buf->cursor_col = e->col;
-            for (u32 i = 0; i < e->text_len; i++)
-            {
-                doc_delete(buf);
-            }
-            break;
-        }
-        case UNDO_SPLIT_LINE:
-        {
-            buf->cursor_row = e->row;
-            buf->cursor_col = e->col;
-            doc_split_line(buf);
-            break;
-        }
-        case UNDO_JOIN_LINE:
-        {
-            buf->cursor_row = e->row + 1;
-            buf->cursor_col = 0;
-            doc_backspace(buf);
-            break;
-        }
+        _undo_insert_raw(buf, e->row, e->col, undo_entry_text(e), e->text_len);
+    }
+    else if ((is_ins && is_undo) || (is_del && !is_undo))
+    {
+        _undo_delete_raw(buf, e->row, e->col, e->text_len);
+    }
+    else if ((e->type == UNDO_SPLIT_LINE && is_undo)
+             || (e->type == UNDO_JOIN_LINE && !is_undo))
+    {
+        buf->cursor_row = e->row + 1;
+        buf->cursor_col = 0;
+        doc_backspace(buf);
+    }
+    else if ((e->type == UNDO_JOIN_LINE && is_undo)
+             || (e->type == UNDO_SPLIT_LINE && !is_undo))
+    {
+        buf->cursor_row = e->row;
+        buf->cursor_col = e->col;
+        doc_split_line(buf);
     }
 
+    if (is_undo)
+    {
+        buf->cursor_row = e->cursor_row;
+        buf->cursor_col = e->cursor_col;
+    }
     buf->modified = 1;
     _undo_in_progress = 0;
 }
@@ -2195,26 +2177,10 @@ static void _delete_sel_with_undo(paradise_state_t *state, doc_buffer_t *buf)
         char *stxt = doc_sel_to_text(buf, &slen);
         if (stxt && slen > 0)
         {
-            undo_entry_t ue;
-            memset(&ue, 0, sizeof(ue));
-            ue.type = UNDO_DELETE_TEXT;
-            ue.row = s_sr;
-            ue.col = s_sc;
-            ue.cursor_row = buf->cursor_row;
-            ue.cursor_col = buf->cursor_col;
-            ue.text_len = slen;
-            if (slen <= UNDO_TEXT_INLINE)
-            {
-                memcpy(ue.text_inline, stxt, slen);
-                free(stxt);
-            }
-            else
-            {
-                ue.text_heap = stxt;
-            }
-            undo_push(&buf->undo, &ue);
+            _undo_record(buf, UNDO_DELETE_TEXT, s_sr, s_sc,
+                         buf->cursor_row, buf->cursor_col, stxt, slen);
         }
-        else if (stxt)
+        if (stxt)
         {
             free(stxt);
         }
@@ -2222,7 +2188,7 @@ static void _delete_sel_with_undo(paradise_state_t *state, doc_buffer_t *buf)
     doc_sel_delete(buf);
     if (s_er > s_sr)
     {
-        _bp_adjust_lines_span(state, s_sr + 1, s_er - s_sr);
+        _bp_adjust_lines_span(state, buf, s_sr + 1, s_er - s_sr);
     }
 }
 
@@ -2256,30 +2222,8 @@ static void _edit_paste(paradise_state_t *s, doc_buffer_t *buf)
             doc_split_line(buf);
         }
         u32 paste_row = buf->cursor_row;
-        if (!_undo_in_progress)
-        {
-            undo_entry_t ue;
-            memset(&ue, 0, sizeof(ue));
-            ue.type = UNDO_INSERT_TEXT;
-            ue.row = buf->cursor_row;
-            ue.col = buf->cursor_col;
-            ue.cursor_row = buf->cursor_row;
-            ue.cursor_col = buf->cursor_col;
-            ue.text_len = g_clipboard_len;
-            if (g_clipboard_len <= UNDO_TEXT_INLINE)
-            {
-                memcpy(ue.text_inline, g_clipboard_buf, g_clipboard_len);
-            }
-            else
-            {
-                ue.text_heap = (char *)malloc(g_clipboard_len);
-                if (ue.text_heap)
-                {
-                    memcpy(ue.text_heap, g_clipboard_buf, g_clipboard_len);
-                }
-            }
-            undo_push(&buf->undo, &ue);
-        }
+        _undo_record(buf, UNDO_INSERT_TEXT, buf->cursor_row, buf->cursor_col,
+                     buf->cursor_row, buf->cursor_col, g_clipboard_buf, g_clipboard_len);
         u32 nl_count = 0;
         for (u32 i = 0; i < g_clipboard_len; i++)
         {
@@ -2291,7 +2235,7 @@ static void _edit_paste(paradise_state_t *s, doc_buffer_t *buf)
         _clipboard_paste(buf);
         if (nl_count > 0)
         {
-            _bp_adjust_lines(s, paste_row, (i32)nl_count);
+            _bp_shift_buf(s, buf, paste_row + 1, (i32)nl_count);
         }
     }
     _doc_refresh_assets_buf(buf, s ? s->asset_region_raw_open : false);
@@ -2445,59 +2389,20 @@ static void _find_replace_one(paradise_state_t *s, doc_buffer_t *buf)
         return;
     }
 
-    if (!_undo_in_progress)
-    {
-        undo_entry_t ue;
-        memset(&ue, 0, sizeof(ue));
-        ue.type = UNDO_DELETE_TEXT;
-        ue.row = buf->cursor_row;
-        ue.col = buf->cursor_col;
-        ue.cursor_row = buf->cursor_row;
-        ue.cursor_col = buf->cursor_col;
-        ue.text_len = s->find_text_len;
-        if (s->find_text_len <= UNDO_TEXT_INLINE)
-        {
-            memcpy(ue.text_inline, ln->text + buf->cursor_col, s->find_text_len);
-        }
-        else
-        {
-            ue.text_heap = (char *)malloc(s->find_text_len);
-            if (ue.text_heap)
-            {
-                memcpy(ue.text_heap, ln->text + buf->cursor_col, s->find_text_len);
-            }
-        }
-        undo_push(&buf->undo, &ue);
-    }
+    _undo_record(buf, UNDO_DELETE_TEXT, buf->cursor_row, buf->cursor_col,
+                 buf->cursor_row, buf->cursor_col,
+                 ln->text + buf->cursor_col, s->find_text_len);
 
     for (u32 i = 0; i < s->find_text_len; i++)
     {
         doc_delete(buf);
     }
 
-    if (!_undo_in_progress && s->replace_text_len > 0)
+    if (s->replace_text_len > 0)
     {
-        undo_entry_t ue;
-        memset(&ue, 0, sizeof(ue));
-        ue.type = UNDO_INSERT_TEXT;
-        ue.row = buf->cursor_row;
-        ue.col = buf->cursor_col;
-        ue.cursor_row = buf->cursor_row;
-        ue.cursor_col = buf->cursor_col;
-        ue.text_len = s->replace_text_len;
-        if (s->replace_text_len <= UNDO_TEXT_INLINE)
-        {
-            memcpy(ue.text_inline, s->replace_text, s->replace_text_len);
-        }
-        else
-        {
-            ue.text_heap = (char *)malloc(s->replace_text_len);
-            if (ue.text_heap)
-            {
-                memcpy(ue.text_heap, s->replace_text, s->replace_text_len);
-            }
-        }
-        undo_push(&buf->undo, &ue);
+        _undo_record(buf, UNDO_INSERT_TEXT, buf->cursor_row, buf->cursor_col,
+                     buf->cursor_row, buf->cursor_col,
+                     s->replace_text, s->replace_text_len);
     }
 
     for (u32 i = 0; i < s->replace_text_len; i++)
@@ -2611,82 +2516,53 @@ static void _find_bar_key(paradise_state_t *s, doc_buffer_t *buf,
     }
 }
 
-static void _find_bar_render(paradise_state_t *s, canvas_t *cvs,
-                             u32 bar_y, u32 width)
+static void _find_bar_render_row(canvas_t *cvs, u32 row_y, u32 width,
+                                 const char *label, const char *text, u32 len,
+                                 u32 cursor, bool focused)
 {
     color_t bar_bg = 0xFF3C3C3C;
     color_t text_fg = COL_WHITE;
     color_t label_fg = 0xFFCCCCCC;
 
-    /* clear find bar row(s) */
     for (u32 c = 0; c < width; c++)
     {
-        canvas_glyph(cvs, c, bar_y, ' ', text_fg, bar_bg);
+        canvas_glyph(cvs, c, row_y, ' ', text_fg, bar_bg);
     }
 
-    if (s->find_active == 2)
-    {
-        for (u32 c = 0; c < width; c++)
-        {
-            canvas_glyph(cvs, c, bar_y + 1, ' ', text_fg, bar_bg);
-        }
-    }
-
-    /* "Find: " label + text */
-    const char *fl = "Find: ";
     u32 col = 1;
-    while (*fl && col < width)
+    while (*label && col < width)
     {
-        canvas_glyph(cvs, col++, bar_y, (u8)*fl, label_fg, bar_bg);
-        fl++;
+        canvas_glyph(cvs, col++, row_y, (u8)*label++, label_fg, bar_bg);
     }
-    u32 find_field_start = col;
+    u32 field_start = col;
 
-    for (u32 i = 0; i < s->find_text_len && col < width; i++)
+    for (u32 i = 0; i < len && col < width; i++)
     {
-        canvas_glyph(cvs, col++, bar_y, (u8)s->find_text[i], text_fg, bar_bg);
+        canvas_glyph(cvs, col++, row_y, (u8)text[i], text_fg, bar_bg);
     }
 
-    /* cursor in find field */
-    if (s->find_focus == 0)
+    if (focused)
     {
-        u32 cur_col = find_field_start + s->find_cursor;
+        u32 cur_col = field_start + cursor;
         if (cur_col < width)
         {
-            u8 ch = (s->find_cursor < s->find_text_len)
-                   ? (u8)s->find_text[s->find_cursor] : ' ';
-            canvas_glyph(cvs, cur_col, bar_y, ch, bar_bg, text_fg);
+            u8 ch = (cursor < len) ? (u8)text[cursor] : ' ';
+            canvas_glyph(cvs, cur_col, row_y, ch, bar_bg, text_fg);
         }
     }
+}
 
-    /* replace row */
+static void _find_bar_render(paradise_state_t *s, canvas_t *cvs,
+                             u32 bar_y, u32 width)
+{
+    _find_bar_render_row(cvs, bar_y, width, "Find: ",
+                         s->find_text, s->find_text_len, s->find_cursor,
+                         s->find_focus == 0);
     if (s->find_active == 2)
     {
-        const char *rl = "Repl: ";
-        col = 1;
-        while (*rl && col < width)
-        {
-            canvas_glyph(cvs, col++, bar_y + 1, (u8)*rl, label_fg, bar_bg);
-            rl++;
-        }
-        u32 repl_field_start = col;
-
-        for (u32 i = 0; i < s->replace_text_len && col < width; i++)
-        {
-            canvas_glyph(cvs, col++, bar_y + 1,
-                         (u8)s->replace_text[i], text_fg, bar_bg);
-        }
-
-        if (s->find_focus == 1)
-        {
-            u32 cur_col = repl_field_start + s->replace_cursor;
-            if (cur_col < width)
-            {
-                u8 ch = (s->replace_cursor < s->replace_text_len)
-                       ? (u8)s->replace_text[s->replace_cursor] : ' ';
-                canvas_glyph(cvs, cur_col, bar_y + 1, ch, bar_bg, text_fg);
-            }
-        }
+        _find_bar_render_row(cvs, bar_y + 1, width, "Repl: ",
+                             s->replace_text, s->replace_text_len,
+                             s->replace_cursor, s->find_focus == 1);
     }
 }
 
@@ -2694,34 +2570,23 @@ static void _find_bar_render(paradise_state_t *s, canvas_t *cvs,
 /*  Editor rendering (W-018)                                            */
 /* ==================================================================== */
 
-/* helper: render a decimal number right-aligned in a column range */
-static void _gutter_draw_num(canvas_t *canvas, u32 row, u32 num, color_t fg, color_t bg)
+/* helper: render a right-aligned decimal line number (with optional prefix) in the 6-col gutter */
+static void _gutter_draw_num(canvas_t *canvas, u32 row, char prefix, u32 num,
+                             color_t fg, color_t bg)
 {
-    char digits[6];
-    i32 pos = 4;  /* max 5 digits: columns 0-4 */
-    digits[5] = '\0';
-    for (i32 i = 0; i < 5; i++)
+    char buf[16];
+    if (prefix)
     {
-        digits[i] = ' ';
-    }
-    if (num == 0)
-    {
-        digits[4] = '0';
+        snprintf(buf, sizeof(buf), "%c%4u ", prefix, num);
     }
     else
     {
-        while (num > 0 && pos >= 0)
-        {
-            digits[pos--] = (char)('0' + (num % 10));
-            num /= 10;
-        }
+        snprintf(buf, sizeof(buf), "%5u ", num);
     }
-    for (u32 c = 0; c < 5; c++)
+    for (u32 c = 0; c < GUTTER_COLS && buf[c]; c++)
     {
-        canvas_glyph(canvas, c, row, (u8)digits[c], fg, bg);
+        canvas_glyph(canvas, c, row, (u8)buf[c], fg, bg);
     }
-    /* separator column */
-    canvas_glyph(canvas, 5, row, ' ', fg, bg);
 }
 
 static u32 _dbg_panel_height(canvas_t *cvs)
@@ -2826,40 +2691,13 @@ static void _viewport_row_to_doc(paradise_state_t *state, doc_buffer_t *buf,
 static void _update_title(paradise_state_t *state, doc_buffer_t *buf)
 {
     char title[280];
-    if (buf->modified)
-    {
-        title[0] = '*';
-        title[1] = ' ';
-        u32 i = 0;
-        while (buf->filename[i] && i < sizeof(title) - 3)
-        {
-            title[i + 2] = buf->filename[i];
-            i++;
-        }
-        title[i + 2] = '\0';
-    }
-    else
-    {
-        u32 i = 0;
-        while (buf->filename[i] && i < sizeof(title) - 1)
-        {
-            title[i] = buf->filename[i];
-            i++;
-        }
-        title[i] = '\0';
-    }
+    snprintf(title, sizeof(title), "%s%s", buf->modified ? "* " : "", buf->filename);
     win_set_title(state->editor_window, title);
 }
 
 /* ==================================================================== */
 /*  Autocomplete popup                                                  */
 /* ==================================================================== */
-
-static int _ac_is_ident_char(char c)
-{
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-           (c >= '0' && c <= '9') || c == '_';
-}
 
 static void _ac_apply_completion(paradise_state_t *s, doc_buffer_t *buf,
                                  u32 row, u32 start, u32 old_end, const char *name)
@@ -2873,96 +2711,34 @@ static void _ac_apply_completion(paradise_state_t *s, doc_buffer_t *buf,
     u32 old_len = (old_end > start) ? (old_end - start) : 0;
     u8 was_modified = buf->modified;
 
-    if (!_undo_in_progress)
+    if (nlen >= old_len && old_len > 0
+        && memcmp(&ln->text[start], name, old_len) == 0)
     {
-        if (nlen >= old_len && old_len > 0
-            && memcmp(&ln->text[start], name, old_len) == 0)
+        u32 add_len = nlen - old_len;
+        if (add_len > 0)
         {
-            u32 add_len = nlen - old_len;
-            if (add_len > 0)
-            {
-                undo_entry_t ue;
-                memset(&ue, 0, sizeof(ue));
-                ue.type = UNDO_INSERT_TEXT;
-                ue.row = row;
-                ue.col = old_end;
-                ue.cursor_row = row;
-                ue.cursor_col = old_end;
-                ue.text_len = add_len;
-                if (add_len <= UNDO_TEXT_INLINE)
-                {
-                    memcpy(ue.text_inline, name + old_len, add_len);
-                }
-                else
-                {
-                    ue.text_heap = (char *)malloc(add_len);
-                    if (ue.text_heap)
-                    {
-                        memcpy(ue.text_heap, name + old_len, add_len);
-                    }
-                }
-                undo_push(&buf->undo, &ue);
-            }
+            _undo_record(buf, UNDO_INSERT_TEXT, row, old_end,
+                         row, old_end, name + old_len, add_len);
         }
-        else
+    }
+    else
+    {
+        if (old_len > 0)
         {
-            if (old_len > 0)
-            {
-                undo_entry_t udel;
-                memset(&udel, 0, sizeof(udel));
-                udel.type = UNDO_DELETE_TEXT;
-                udel.row = row;
-                udel.col = start;
-                udel.cursor_row = row;
-                udel.cursor_col = old_end;
-                udel.text_len = old_len;
-                if (old_len <= UNDO_TEXT_INLINE)
-                {
-                    memcpy(udel.text_inline, &ln->text[start], old_len);
-                }
-                else
-                {
-                    udel.text_heap = (char *)malloc(old_len);
-                    if (udel.text_heap)
-                    {
-                        memcpy(udel.text_heap, &ln->text[start], old_len);
-                    }
-                }
-                undo_push(&buf->undo, &udel);
-            }
-            if (nlen > 0)
-            {
-                undo_entry_t uins;
-                memset(&uins, 0, sizeof(uins));
-                uins.type = UNDO_INSERT_TEXT;
-                uins.row = row;
-                uins.col = start;
-                uins.cursor_row = row;
-                uins.cursor_col = old_end;
-                uins.text_len = nlen;
-                if (nlen <= UNDO_TEXT_INLINE)
-                {
-                    memcpy(uins.text_inline, name, nlen);
-                }
-                else
-                {
-                    uins.text_heap = (char *)malloc(nlen);
-                    if (uins.text_heap)
-                    {
-                        memcpy(uins.text_heap, name, nlen);
-                    }
-                }
-                undo_push(&buf->undo, &uins);
-            }
+            _undo_record(buf, UNDO_DELETE_TEXT, row, start,
+                         row, old_end, &ln->text[start], old_len);
+        }
+        if (nlen > 0)
+        {
+            _undo_record(buf, UNDO_INSERT_TEXT, row, start,
+                         row, old_end, name, nlen);
         }
     }
 
     u32 tail = ln->len - old_end;
     ed_line_ensure_cap(ln, start + nlen + tail + 1);
     memmove(&ln->text[start + nlen], &ln->text[old_end], tail);
-    memmove(&ln->fg[start + nlen], &ln->fg[old_end], tail);
     memcpy(&ln->text[start], name, nlen);
-    memset(&ln->fg[start], COLOR_INPUT, nlen);
     ln->len = start + nlen + tail;
     buf->cursor_row = row;
     buf->cursor_col = start + nlen;
@@ -2989,7 +2765,7 @@ static void _ac_trigger(paradise_state_t *s)
     }
 
     u32 start = end;
-    while (start > 0 && _ac_is_ident_char(ln->text[start - 1]))
+    while (start > 0 && _is_ident_char(ln->text[start - 1]))
     {
         start--;
     }
@@ -3209,11 +2985,11 @@ static void _extract_word_at_cursor(doc_buffer_t *buf, char *out, u32 cap)
     }
     u32 start = pos;
     u32 end = pos;
-    while (start > 0 && _ac_is_ident_char(ln->text[start - 1]))
+    while (start > 0 && _is_ident_char(ln->text[start - 1]))
     {
         start--;
     }
-    while (end < ln->len && _ac_is_ident_char(ln->text[end]))
+    while (end < ln->len && _is_ident_char(ln->text[end]))
     {
         end++;
     }
@@ -3226,7 +3002,7 @@ static void _extract_word_at_cursor(doc_buffer_t *buf, char *out, u32 cap)
     if (ns_start >= 2 && ln->text[ns_start - 1] == ':' && ln->text[ns_start - 2] == ':')
     {
         u32 ns = ns_start - 2;
-        while (ns > 0 && _ac_is_ident_char(ln->text[ns - 1]))
+        while (ns > 0 && _is_ident_char(ln->text[ns - 1]))
         {
             ns--;
         }
@@ -3272,6 +3048,62 @@ static bool _tab_is_debug_active(paradise_state_t *s, doc_buffer_t *buf)
     return s->tab_count <= 1 || buf == s->active_buf;
 }
 
+static para_tab_t *_tab_find_for_buf(paradise_state_t *s, doc_buffer_t *buf)
+{
+    if (!s || !buf)
+    {
+        return (0);
+    }
+    for (u8 i = 0; i < s->tab_count; i++)
+    {
+        if (s->tabs[i].buf == buf)
+        {
+            return &s->tabs[i];
+        }
+    }
+    return (0);
+}
+
+/* True iff `buf`'s authoritative breakpoints currently live in `s->debug_session`. */
+static bool _bp_uses_ds(paradise_state_t *s, doc_buffer_t *buf)
+{
+    if (!s || !buf || !s->debug_session)
+    {
+        return false;
+    }
+    return s->debug_buf ? (s->debug_buf == buf) : (buf == s->active_buf);
+}
+
+static i32 _tab_bp_find_idx(const para_tab_t *tab, u32 line_1)
+{
+    if (!tab)
+    {
+        return -1;
+    }
+    for (u32 i = 0; i < tab->bp_count; i++)
+    {
+        if (tab->bp_lines[i] == line_1)
+        {
+            return (i32)i;
+        }
+    }
+    return -1;
+}
+
+static void _tab_bp_remove_at(para_tab_t *tab, u32 idx)
+{
+    if (!tab || idx >= tab->bp_count)
+    {
+        return;
+    }
+    for (u32 j = idx; j + 1 < tab->bp_count; j++)
+    {
+        tab->bp_lines[j] = tab->bp_lines[j + 1];
+        tab->bp_enabled[j] = tab->bp_enabled[j + 1];
+    }
+    tab->bp_count--;
+}
+
 static void _tab_save_bps_from_ds(para_tab_t *tab, debug_session_t *ds)
 {
     if (!tab || !ds)
@@ -3313,13 +3145,10 @@ static void _tab_sync_ds_on_child_end(paradise_state_t *s)
     }
     if (s->debug_buf)
     {
-        for (u8 i = 0; i < s->tab_count; i++)
+        para_tab_t *dtab = _tab_find_for_buf(s, s->debug_buf);
+        if (dtab)
         {
-            if (s->tabs[i].buf == s->debug_buf)
-            {
-                _tab_save_bps_from_ds(&s->tabs[i], s->debug_session);
-                break;
-            }
+            _tab_save_bps_from_ds(dtab, s->debug_session);
         }
         if (s->active_buf != s->debug_buf && s->active_tab < s->tab_count)
         {
@@ -3338,33 +3167,18 @@ static void _tab_bp_query(paradise_state_t *s, doc_buffer_t *buf, u32 line_1,
     {
         return;
     }
-    if (!_tab_child_alive(s) || _tab_is_debug_active(s, buf))
+    if (_bp_uses_ds(s, buf))
     {
-        if (s->debug_session)
-        {
-            *out_enabled = dbg_has_breakpoint(s->debug_session, line_1);
-            *out_disabled = dbg_has_breakpoint_disabled(s->debug_session, line_1);
-        }
+        *out_enabled = dbg_has_breakpoint(s->debug_session, line_1);
+        *out_disabled = dbg_has_breakpoint_disabled(s->debug_session, line_1);
         return;
     }
-    if (s->active_tab < s->tab_count && s->tabs[s->active_tab].buf == buf)
+    para_tab_t *tab = _tab_find_for_buf(s, buf);
+    i32 idx = _tab_bp_find_idx(tab, line_1);
+    if (idx >= 0)
     {
-        para_tab_t *tab = &s->tabs[s->active_tab];
-        for (u32 i = 0; i < tab->bp_count; i++)
-        {
-            if (tab->bp_lines[i] == line_1)
-            {
-                if (tab->bp_enabled[i])
-                {
-                    *out_enabled = true;
-                }
-                else
-                {
-                    *out_disabled = true;
-                }
-                return;
-            }
-        }
+        *out_enabled = tab->bp_enabled[idx];
+        *out_disabled = !tab->bp_enabled[idx];
     }
 }
 
@@ -3374,31 +3188,21 @@ static void _tab_bp_toggle(paradise_state_t *s, u32 line_1)
     {
         return;
     }
-    if (!_tab_child_alive(s) || _tab_is_debug_active(s, s->active_buf))
+    if (_bp_uses_ds(s, s->active_buf))
     {
-        if (s->debug_session)
-        {
-            dbg_toggle_breakpoint(s->debug_session, line_1);
-        }
+        dbg_toggle_breakpoint(s->debug_session, line_1);
         return;
     }
-    if (s->active_tab >= s->tab_count)
+    para_tab_t *tab = _tab_find_for_buf(s, s->active_buf);
+    if (!tab)
     {
         return;
     }
-    para_tab_t *tab = &s->tabs[s->active_tab];
-    for (u32 i = 0; i < tab->bp_count; i++)
+    i32 idx = _tab_bp_find_idx(tab, line_1);
+    if (idx >= 0)
     {
-        if (tab->bp_lines[i] == line_1)
-        {
-            for (u32 j = i; j + 1 < tab->bp_count; j++)
-            {
-                tab->bp_lines[j] = tab->bp_lines[j + 1];
-                tab->bp_enabled[j] = tab->bp_enabled[j + 1];
-            }
-            tab->bp_count--;
-            return;
-        }
+        _tab_bp_remove_at(tab, (u32)idx);
+        return;
     }
     if (tab->bp_count < DBG_MAX_BREAKPOINTS)
     {
@@ -3414,26 +3218,16 @@ static void _tab_bp_disable_toggle(paradise_state_t *s, u32 line_1)
     {
         return;
     }
-    if (!_tab_child_alive(s) || _tab_is_debug_active(s, s->active_buf))
+    if (_bp_uses_ds(s, s->active_buf))
     {
-        if (s->debug_session)
-        {
-            dbg_disable_toggle(s->debug_session, line_1);
-        }
+        dbg_disable_toggle(s->debug_session, line_1);
         return;
     }
-    if (s->active_tab >= s->tab_count)
+    para_tab_t *tab = _tab_find_for_buf(s, s->active_buf);
+    i32 idx = _tab_bp_find_idx(tab, line_1);
+    if (idx >= 0)
     {
-        return;
-    }
-    para_tab_t *tab = &s->tabs[s->active_tab];
-    for (u32 i = 0; i < tab->bp_count; i++)
-    {
-        if (tab->bp_lines[i] == line_1)
-        {
-            tab->bp_enabled[i] = !tab->bp_enabled[i];
-            return;
-        }
+        tab->bp_enabled[idx] = !tab->bp_enabled[idx];
     }
 }
 
@@ -3449,10 +3243,11 @@ static void _tab_switch(paradise_state_t *s, u8 idx)
     {
         return;
     }
+    bool swap_ds = (!s->debug_buf && s->debug_session != (0));
     if (s->active_tab < s->tab_count)
     {
         s->tabs[s->active_tab].asset_region_raw_open = s->asset_region_raw_open;
-        if (!_tab_child_alive(s) && s->debug_session)
+        if (swap_ds)
         {
             _tab_save_bps_from_ds(&s->tabs[s->active_tab], s->debug_session);
         }
@@ -3460,7 +3255,7 @@ static void _tab_switch(paradise_state_t *s, u8 idx)
     s->active_tab = idx;
     s->active_buf = s->tabs[idx].buf;
     s->asset_region_raw_open = s->tabs[idx].asset_region_raw_open;
-    if (!_tab_child_alive(s) && s->debug_session)
+    if (swap_ds)
     {
         _tab_load_bps_into_ds(&s->tabs[idx], s->debug_session);
     }
@@ -3601,18 +3396,19 @@ static bool _tab_close(paradise_state_t *s, u8 idx)
     s->tab_x0[s->tab_count] = 0;
     s->tab_x1[s->tab_count] = 0;
 
+    bool closed_active = (s->active_tab == idx);
     u8 next = (idx < s->tab_count) ? idx : (u8)(s->tab_count - 1);
     if (s->active_tab > idx && s->active_tab > 0)
     {
         s->active_tab--;
     }
-    else if (s->active_tab == idx)
+    else if (closed_active)
     {
         s->active_tab = next;
     }
     s->active_buf = s->tabs[s->active_tab].buf;
     s->asset_region_raw_open = s->tabs[s->active_tab].asset_region_raw_open;
-    if (!_tab_child_alive(s) && s->debug_session)
+    if (closed_active && !s->debug_buf && s->debug_session)
     {
         _tab_load_bps_into_ds(&s->tabs[s->active_tab], s->debug_session);
     }
@@ -3748,11 +3544,11 @@ static void _goto_definition(paradise_state_t *s, doc_buffer_t *buf, u32 vis_row
                 continue;
             }
             /* check word boundary */
-            if (c > 0 && _ac_is_ident_char(scan->text[c - 1]))
+            if (c > 0 && _is_ident_char(scan->text[c - 1]))
             {
                 continue;
             }
-            if (c + nlen < scan->len && _ac_is_ident_char(scan->text[c + nlen]))
+            if (c + nlen < scan->len && _is_ident_char(scan->text[c + nlen]))
             {
                 continue;
             }
@@ -3779,7 +3575,7 @@ static void _goto_definition(paradise_state_t *s, doc_buffer_t *buf, u32 vis_row
                     {
                         before--;
                     }
-                    if (_ac_is_ident_char(scan->text[before]) || scan->text[before] == '*')
+                    if (_is_ident_char(scan->text[before]) || scan->text[before] == '*')
                     {
                         looks_like_def = true;
                     }
@@ -3794,7 +3590,7 @@ static void _goto_definition(paradise_state_t *s, doc_buffer_t *buf, u32 vis_row
                 {
                     before--;
                 }
-                if (_ac_is_ident_char(scan->text[before]))
+                if (_is_ident_char(scan->text[before]))
                 {
                     if (after < scan->len &&
                         (scan->text[after] == ';' || scan->text[after] == '='
@@ -4061,10 +3857,9 @@ static void _save_as_dialog(paradise_state_t *s)
     _update_title(s, buf);
 }
 
-static void _menu_action_new(void *ctx)
+static void _doc_new_blank(paradise_state_t *s)
 {
-    paradise_state_t *s = (paradise_state_t *)ctx;
-    doc_buffer_t *buf = s->active_buf;
+    doc_buffer_t *buf = s ? s->active_buf : (0);
     ed_line_t *blank;
 
     if (!buf || !_confirm_document_replace(buf))
@@ -4088,10 +3883,9 @@ static void _menu_action_new(void *ctx)
     _update_title(s, buf);
 }
 
-static void _menu_action_new_from_template(void *ctx)
+static void _doc_new_from_template(paradise_state_t *s)
 {
-    paradise_state_t *s = (paradise_state_t *)ctx;
-    doc_buffer_t *buf = s->active_buf;
+    doc_buffer_t *buf = s ? s->active_buf : (0);
     doc_buffer_t *template_buf;
     file_browser_config_t cfg;
     file_browser_result_t source;
@@ -4163,39 +3957,9 @@ static void _menu_action_new_from_template(void *ctx)
     _update_title(s, buf);
 }
 
-/* ---- menu action callbacks ---- */
-
-static void _menu_action_open(void *ctx)
+static void _doc_save(paradise_state_t *s)
 {
-    struct paradise_state *s = (struct paradise_state *)ctx;
-    _open_dialog(s);
-}
-
-static void _menu_action_new_tab(void *ctx)
-{
-    struct paradise_state *s = (struct paradise_state *)ctx;
-    _tab_open_new(s, (0));
-}
-
-static void _menu_action_open_in_tab(void *ctx)
-{
-    struct paradise_state *s = (struct paradise_state *)ctx;
-    _open_file_dialog(s, true);
-}
-
-static void _menu_action_close_tab(void *ctx)
-{
-    struct paradise_state *s = (struct paradise_state *)ctx;
-    if (s)
-    {
-        _tab_close(s, s->active_tab);
-    }
-}
-
-static void _menu_action_save(void *ctx)
-{
-    struct paradise_state *s = (struct paradise_state *)ctx;
-    doc_buffer_t *buf = s->active_buf;
+    doc_buffer_t *buf = s ? s->active_buf : (0);
     dbg_printf("PARADISE:MENU_SAVE: buf=%p filename='%s'\r\n",
               (void *)buf, (buf && buf->filename[0]) ? buf->filename : "(empty)");
     if (buf && buf->filename[0])
@@ -4217,125 +3981,191 @@ static void _menu_action_save(void *ctx)
     }
 }
 
-static void _menu_action_save_as(void *ctx)
+/* ---- unified integer parsers ---- */
+
+#define PARSE_INT_ALLOW_SIGN   0x01u
+#define PARSE_INT_ALLOW_SPACE  0x02u
+#define PARSE_INT_ALLOW_HEX    0x04u
+#define PARSE_INT_FORCE_HEX    0x08u
+#define PARSE_INT_FULL_MATCH   0x10u
+
+static bool _parse_int_core(const char *s, u32 len, u32 flags, i64 *out_val)
 {
-    struct paradise_state *s = (struct paradise_state *)ctx;
-    _save_as_dialog(s);
+    if (!s || !out_val)
+    {
+        return false;
+    }
+    u32 i = 0;
+    if (flags & PARSE_INT_ALLOW_SPACE)
+    {
+        while (i < len && (s[i] == ' ' || s[i] == '\t'))
+        {
+            i++;
+        }
+        if (flags & PARSE_INT_FULL_MATCH)
+        {
+            while (len > i && (s[len - 1] == ' ' || s[len - 1] == '\t'))
+            {
+                len--;
+            }
+        }
+    }
+    if (i >= len)
+    {
+        return false;
+    }
+    bool neg = false;
+    if (flags & PARSE_INT_ALLOW_SIGN)
+    {
+        if (s[i] == '-')
+        {
+            neg = true;
+            i++;
+        }
+        else if (s[i] == '+')
+        {
+            i++;
+        }
+    }
+    bool is_hex = (flags & PARSE_INT_FORCE_HEX) != 0;
+    if (is_hex || (flags & PARSE_INT_ALLOW_HEX))
+    {
+        if (i + 2 <= len && s[i] == '0' && (s[i + 1] == 'x' || s[i + 1] == 'X'))
+        {
+            is_hex = true;
+            i += 2;
+        }
+        else if (is_hex && i < len && s[i] == '#')
+        {
+            i++;
+        }
+    }
+    u32 start = i;
+    u64 acc = 0;
+    while (i < len)
+    {
+        i32 d = is_hex ? doc_hex_nibble(s[i])
+                       : ((s[i] >= '0' && s[i] <= '9') ? (s[i] - '0') : -1);
+        if (d < 0)
+        {
+            if (flags & PARSE_INT_FULL_MATCH)
+            {
+                return false;
+            }
+            break;
+        }
+        acc = is_hex ? ((acc << 4) | (u64)d) : (acc * 10ULL + (u64)d);
+        i++;
+    }
+    if (i == start)
+    {
+        return false;
+    }
+    *out_val = neg ? -(i64)acc : (i64)acc;
+    return true;
 }
 
-static void _menu_action_undo(void *ctx)
+static u32 _parse_u32_decimal(const char *text)
 {
-    struct paradise_state *s = (struct paradise_state *)ctx;
-    doc_buffer_t *buf = s->active_buf;
-    if (!buf)
+    i64 val = 0;
+    if (!text || !_parse_int_core(text, (u32)strlen(text), PARSE_INT_FULL_MATCH, &val))
     {
-        return;
+        return 0;
     }
-    undo_entry_t *ue = undo_pop(&buf->undo);
-    if (ue)
-    {
-        _undo_apply_inverse(buf, ue);
-        _doc_refresh_assets_buf(buf, s->asset_region_raw_open);
-        _update_title(s, buf);
-    }
+    return (u32)val;
 }
 
-static void _menu_action_redo(void *ctx)
+static bool _parse_i64_tok(const char *s, u32 len, i64 *out_val)
 {
-    struct paradise_state *s = (struct paradise_state *)ctx;
-    doc_buffer_t *buf = s->active_buf;
-    if (!buf)
-    {
-        return;
-    }
-    undo_entry_t *ue = undo_pop_redo(&buf->undo);
-    if (ue)
-    {
-        _redo_apply(buf, ue);
-        _doc_refresh_assets_buf(buf, s->asset_region_raw_open);
-        _update_title(s, buf);
-    }
+    return _parse_int_core(s, len,
+                           PARSE_INT_ALLOW_SIGN | PARSE_INT_ALLOW_SPACE
+                           | PARSE_INT_ALLOW_HEX | PARSE_INT_FULL_MATCH,
+                           out_val);
 }
 
-static void _menu_action_cut(void *ctx)
+static i32 _parse_i32_str(const char *s, i32 fallback)
 {
-    struct paradise_state *s = (struct paradise_state *)ctx;
-    if (s && s->active_buf)
+    i64 val = 0;
+    if (!s || !_parse_int_core(s, (u32)strlen(s),
+                               PARSE_INT_ALLOW_SIGN | PARSE_INT_ALLOW_SPACE, &val))
     {
-        _edit_cut(s, s->active_buf);
+        return fallback;
     }
+    return (i32)val;
 }
 
-static void _menu_action_copy(void *ctx)
+static u32 _parse_hex_u32_str(const char *s, u32 fallback)
 {
-    struct paradise_state *s = (struct paradise_state *)ctx;
-    if (s && s->active_buf)
+    i64 val = 0;
+    if (!s || !_parse_int_core(s, (u32)strlen(s),
+                               PARSE_INT_ALLOW_SPACE | PARSE_INT_FORCE_HEX, &val))
     {
-        _clipboard_copy(s->active_buf);
+        return fallback;
     }
+    return (u32)val;
 }
 
-static void _menu_action_paste(void *ctx)
-{
-    struct paradise_state *s = (struct paradise_state *)ctx;
-    if (s && s->active_buf)
-    {
-        _edit_paste(s, s->active_buf);
-    }
-}
-
-static void _menu_action_find(void *ctx)
-{
-    struct paradise_state *s = (struct paradise_state *)ctx;
-    _find_open(s);
-}
-
-static void _menu_action_replace(void *ctx)
-{
-    struct paradise_state *s = (struct paradise_state *)ctx;
-    _find_open(s);
-    s->find_active = 2;
-}
+/* ---- shared modal helpers (routed through ui_modal_run) ---- */
 
 static void _gl_ok_click(ui_widget_t *w, void *ctx)
 {
+    (void)w;
     goto_line_ctx_t *gctx = (goto_line_ctx_t *)ctx;
     if (gctx)
     {
         gctx->ok = true;
+        gctx->done = 1;
     }
 }
 
 static void _gl_cancel_click(ui_widget_t *w, void *ctx)
 {
+    (void)w;
     goto_line_ctx_t *gctx = (goto_line_ctx_t *)ctx;
     if (gctx)
     {
-        gctx->cancel = true;
+        gctx->done = 1;
     }
 }
 
-static u32 _parse_u32_decimal(const char *text)
+static int _modal_simple_event(const event_t *ev, void *ctx)
 {
-    u32 value = 0;
-
-    if (!text || !text[0])
+    goto_line_ctx_t *mc = (goto_line_ctx_t *)ctx;
+    if (!mc)
     {
         return 0;
     }
-
-    for (u32 i = 0; text[i]; i++)
+    if (ev->type == EV_KEY_PRESS)
     {
-        char ch = text[i];
-        if (ch < '0' || ch > '9')
+        if (ev->key.scancode == SC_ESCAPE)
         {
-            return 0;
+            mc->done = 1;
+            return 1;
         }
-
-        value = (value * 10) + (u32)(ch - '0');
+        if (mc->enter_ok && ev->key.scancode == SC_ENTER)
+        {
+            mc->ok = true;
+            mc->done = 1;
+            return 1;
+        }
     }
+    else if (ev->type == EV_MSG && ev->msg.code == MSG_WM_WINDOW_DESTROYED
+             && mc->modal_id && (u32)ev->msg.arg1 == mc->modal_id)
+    {
+        mc->done = 1;
+        return 1;
+    }
+    return 0;
+}
 
-    return value;
+static void _modal_run_simple(window_t *modal, window_t *parent, ui_panel_t *panel,
+                              goto_line_ctx_t *ctx, bool enter_ok)
+{
+    ctx->done = 0;
+    ctx->ok = false;
+    ctx->enter_ok = enter_ok;
+    ctx->modal_id = modal ? modal->id : 0;
+    ui_modal_run(modal, parent, panel, &ctx->done, _modal_simple_event, (0), ctx);
 }
 
 static void _goto_line_dialog(paradise_state_t *s, doc_buffer_t *buf)
@@ -4380,8 +4210,7 @@ static void _goto_line_dialog(paradise_state_t *s, doc_buffer_t *buf)
     }
 
     goto_line_ctx_t ctx;
-    ctx.ok = false;
-    ctx.cancel = false;
+    memset(&ctx, 0, sizeof(ctx));
 
     ui_panel_t panel;
     ui_widget_t lbl;
@@ -4413,49 +4242,7 @@ static void _goto_line_dialog(paradise_state_t *s, doc_buffer_t *buf)
                    "Cancel", _gl_cancel_click, &ctx);
     ui_panel_add(&panel, &btn_cancel);
 
-    ui_panel_draw(&panel);
-
-    task_t *self = task_current();
-    bool done = false;
-
-    while (!done)
-    {
-        if (modal->modal_done)
-        {
-            done = true;
-            continue;
-        }
-
-        event_t ev = event_poll(&self->events);
-        if (ev.type == EV_NONE)
-        {
-            task_sleep();
-            continue;
-        }
-
-        if (ev.type == EV_KEY_PRESS)
-        {
-            if (ev.key.scancode == SC_ESCAPE)
-            {
-                done = true;
-                continue;
-            }
-            if (ev.key.scancode == SC_ENTER)
-            {
-                ctx.ok = true;
-                done = true;
-                continue;
-            }
-        }
-
-        ui_panel_handle_event(&panel, &ev);
-        ui_panel_draw(&panel);
-
-        if (ctx.ok || ctx.cancel)
-        {
-            done = true;
-        }
-    }
+    _modal_run_simple(modal, s->editor_window, &panel, &ctx, true);
 
     if (ctx.ok)
     {
@@ -4469,27 +4256,9 @@ static void _goto_line_dialog(paradise_state_t *s, doc_buffer_t *buf)
             doc_cursor_goto_line(buf, line_number, visible_rows);
         }
     }
-
-    win_modal_result(modal, ctx.ok ? 1 : 0);
 }
 
 /* ---- symbol info modal (Ctrl+H / F1 on word) ---- */
-
-typedef struct {
-    bool edit_src;
-    bool done;
-} si_modal_ctx_t;
-
-static void _si_edit_src_cb(ui_widget_t *w, void *ctx)
-{
-    (void)w;
-    si_modal_ctx_t *mc = (si_modal_ctx_t *)ctx;
-    if (mc)
-    {
-        mc->edit_src = true;
-        mc->done = true;
-    }
-}
 
 static bool _symbol_info_name(paradise_state_t *s, const char *word)
 {
@@ -4633,9 +4402,8 @@ static bool _symbol_info_name(paradise_state_t *s, const char *word)
     ui_panel_t panel;
     ui_widget_t textarea;
     ui_widget_t btn_edit;
-    si_modal_ctx_t mc;
-    mc.edit_src = false;
-    mc.done = false;
+    goto_line_ctx_t mc;
+    memset(&mc, 0, sizeof(mc));
 
     uint16_t btn_h = (uint16_t)(UI_ROW_H + 6);
     uint16_t ta_h = (cvs->h > 2 * UI_PAD) ? (uint16_t)(cvs->h - 2 * UI_PAD) : 16;
@@ -4658,42 +4426,15 @@ static bool _symbol_info_name(paradise_state_t *s, const char *word)
             btn_w = (uint16_t)(cvs->w - 2 * UI_PAD);
         }
         ui_button_init(&btn_edit, UI_PAD, (int16_t)(UI_PAD + ta_h + UI_PAD),
-                       btn_w, btn_h, "Edit source", _si_edit_src_cb, &mc);
+                       btn_w, btn_h, "Edit source", _gl_ok_click, &mc);
         ui_panel_add(&panel, &btn_edit);
     }
 
-    ui_panel_draw(&panel);
+    _modal_run_simple(modal, s->editor_window, &panel, &mc, false);
 
-    task_t *self = task_current();
-    while (!mc.done)
+    if (mc.ok && has_src)
     {
-        if (modal->modal_done)
-        {
-            mc.done = true;
-            continue;
-        }
-
-        event_t ev = event_poll(&self->events);
-        if (ev.type == EV_NONE)
-        {
-            task_sleep();
-            continue;
-        }
-
-        if (ev.type == EV_KEY_PRESS && ev.key.scancode == SC_ESCAPE)
-        {
-            mc.done = true;
-            continue;
-        }
-
-        ui_panel_handle_event(&panel, &ev);
-        ui_panel_draw(&panel);
-    }
-
-    win_modal_result(modal, 0);
-
-    if (mc.edit_src && has_src)
-    {
+        task_t *self = task_current();
         u32 vis_rows = _calc_vis_rows(s, s->editor_window->canvas);
         if (strcmp(edit_file, "F5") == 0)
         {
@@ -4702,7 +4443,7 @@ static bool _symbol_info_name(paradise_state_t *s, const char *word)
                 doc_cursor_goto_line(s->active_buf, edit_line, vis_rows);
             }
         }
-        else
+        else if (self)
         {
             fpfs_dirent_t ent;
             if (fpfs_resolve_path(edit_file, self->cwd_lba, self->cwd_secs, &ent) == 0)
@@ -4726,28 +4467,6 @@ static void _symbol_info(paradise_state_t *s, doc_buffer_t *buf)
     {
         _symbol_info_name(s, word);
     }
-}
-
-static void _menu_action_symbol_info(void *ctx)
-{
-    struct paradise_state *s = (struct paradise_state *)ctx;
-    if (!s)
-    {
-        return;
-    }
-
-    _symbol_info(s, s->active_buf);
-}
-
-static void _menu_action_goto_line(void *ctx)
-{
-    struct paradise_state *s = (struct paradise_state *)ctx;
-    if (!s)
-    {
-        return;
-    }
-
-    _goto_line_dialog(s, s->active_buf);
 }
 
 /* ---- read-only Paradise help screen ---- */
@@ -4813,14 +4532,12 @@ static void _help_paradise(paradise_state_t *s)
     ui_panel_t panel;
     ui_widget_t instructions;
     ui_widget_t text;
-    task_t *self;
-    bool done = false;
+    goto_line_ctx_t ctx;
     uint16_t margin = 3 * UI_PAD;
     uint16_t gap = 2 * UI_PAD;
     uint16_t modal_w = 72 * UI_GLYPH_W + 2 * margin;
     uint16_t modal_h = 24 * UI_ROW_H + 2 * margin;
 
-    (void)s;
     modal = win_create_modal(modal_w, modal_h, "Paradise Help");
     if (!modal || !modal->canvas)
     {
@@ -4844,46 +4561,8 @@ static void _help_paradise(paradise_state_t *s)
                      cvs->h - 2 * margin - UI_GLYPH_H - gap);
     ui_textarea_set_text(&text, help_text);
     ui_panel_add(&panel, &text);
-    ui_panel_draw(&panel);
 
-    self = task_current();
-    while (!done)
-    {
-        event_t ev;
-
-        if (modal->modal_done)
-        {
-            break;
-        }
-        ev = event_poll(&self->events);
-        if (ev.type == EV_NONE)
-        {
-            task_sleep();
-            continue;
-        }
-        if (ev.type == EV_KEY_PRESS
-            && (ev.key.scancode == SC_ESCAPE || ev.key.scancode == SC_ENTER))
-        {
-            done = true;
-            continue;
-        }
-        if (ev.type == EV_MSG && ev.msg.code == MSG_WM_WINDOW_DESTROYED)
-        {
-            done = true;
-            continue;
-        }
-        if (ui_panel_handle_event(&panel, &ev))
-        {
-            ui_panel_draw(&panel);
-        }
-    }
-
-    win_modal_result(modal, 0);
-}
-
-static void _menu_action_help(void *ctx)
-{
-    _help_paradise((paradise_state_t *)ctx);
+    _modal_run_simple(modal, s ? s->editor_window : (0), &panel, &ctx, true);
 }
 
 /* ---- unified debug actions (keyboard + Debug menu) ---- */
@@ -4974,38 +4653,32 @@ static void _dbg_action_stop(paradise_state_t *s)
     _para_reset_child_session(s, false);
 }
 
-static void _dbg_action_step_into(paradise_state_t *s)
+typedef enum {
+    DBG_STEP_ACT_INTO = 0,
+    DBG_STEP_ACT_OVER,
+    DBG_STEP_ACT_OUT,
+} dbg_step_act_t;
+
+static void _dbg_action_step(paradise_state_t *s, dbg_step_act_t kind)
 {
     debug_session_t *ds = s ? s->debug_session : (0);
-    if (ds && ds->stop_reason != DBG_STOP_NONE && ds->stop_reason != DBG_STOP_EXIT)
+    if (!ds || ds->stop_reason == DBG_STOP_NONE || ds->stop_reason == DBG_STOP_EXIT)
     {
-        s->debug_stopped_line = 0;
-        s->debug_panel_focus = false;
-        _dbg_search_close(s);
+        return;
+    }
+    s->debug_stopped_line = 0;
+    s->debug_panel_focus = false;
+    _dbg_search_close(s);
+    if (kind == DBG_STEP_ACT_INTO)
+    {
         dbg_step_into(ds);
     }
-}
-
-static void _dbg_action_step_over(paradise_state_t *s)
-{
-    debug_session_t *ds = s ? s->debug_session : (0);
-    if (ds && ds->stop_reason != DBG_STOP_NONE && ds->stop_reason != DBG_STOP_EXIT)
+    else if (kind == DBG_STEP_ACT_OVER)
     {
-        s->debug_stopped_line = 0;
-        s->debug_panel_focus = false;
-        _dbg_search_close(s);
         dbg_step_over(ds);
     }
-}
-
-static void _dbg_action_step_out(paradise_state_t *s)
-{
-    debug_session_t *ds = s ? s->debug_session : (0);
-    if (ds && ds->stop_reason != DBG_STOP_NONE && ds->stop_reason != DBG_STOP_EXIT)
+    else
     {
-        s->debug_stopped_line = 0;
-        s->debug_panel_focus = false;
-        _dbg_search_close(s);
         dbg_step_out(ds);
     }
 }
@@ -5304,7 +4977,7 @@ static bool _hotpatch_find_item(doc_buffer_t *buf, u32 cursor_row,
             if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '_')
             {
                 u32 id_start = col;
-                while (col < len && _ac_is_ident_char(text[col]))
+                while (col < len && _is_ident_char(text[col]))
                 {
                     col++;
                 }
@@ -5766,103 +5439,161 @@ static void _hotpatch_current_item(paradise_state_t *state, doc_buffer_t *buf)
     }
 }
 
-static void _menu_action_run_no_debug(void *ctx)
-{
-    _dbg_action_run_no_debug((struct paradise_state *)ctx);
-}
+/* ---- unified menu & command action dispatch ---- */
 
-static void _menu_action_start_cont(void *ctx)
-{
-    _dbg_action_start_continue((struct paradise_state *)ctx);
-}
+typedef enum {
+    PARA_ACT_NONE = 0,
+    PARA_ACT_NEW,
+    PARA_ACT_NEW_TEMPLATE,
+    PARA_ACT_OPEN,
+    PARA_ACT_SAVE,
+    PARA_ACT_SAVE_AS,
+    PARA_ACT_NEW_TAB,
+    PARA_ACT_OPEN_IN_TAB,
+    PARA_ACT_CLOSE_TAB,
+    PARA_ACT_UNDO,
+    PARA_ACT_REDO,
+    PARA_ACT_CUT,
+    PARA_ACT_COPY,
+    PARA_ACT_PASTE,
+    PARA_ACT_FIND,
+    PARA_ACT_GOTO_LINE,
+    PARA_ACT_REPLACE,
+    PARA_ACT_SYMBOL_INFO,
+    PARA_ACT_INSERT_ASSET,
+    PARA_ACT_RUN_NO_DBG,
+    PARA_ACT_START_CONT,
+    PARA_ACT_STOP_DBG,
+    PARA_ACT_STEP_INTO,
+    PARA_ACT_STEP_OVER,
+    PARA_ACT_STEP_OUT,
+    PARA_ACT_TOGGLE_BP,
+    PARA_ACT_HOTPATCH,
+    PARA_ACT_HELP,
+} para_action_id_t;
 
-static void _menu_action_stop_dbg(void *ctx)
+static void _para_exec_action(paradise_state_t *s, para_action_id_t act)
 {
-    _dbg_action_stop((struct paradise_state *)ctx);
-}
-
-static void _menu_action_step_into(void *ctx)
-{
-    _dbg_action_step_into((struct paradise_state *)ctx);
-}
-
-static void _menu_action_step_over(void *ctx)
-{
-    _dbg_action_step_over((struct paradise_state *)ctx);
-}
-
-static void _menu_action_step_out(void *ctx)
-{
-    _dbg_action_step_out((struct paradise_state *)ctx);
-}
-
-static void _menu_action_toggle_bp(void *ctx)
-{
-    _dbg_action_toggle_bp((struct paradise_state *)ctx);
-}
-
-static void _menu_action_hotpatch(void *ctx)
-{
-    paradise_state_t *s = (struct paradise_state *)ctx;
-    if (s)
+    if (!s)
     {
-        _hotpatch_current_item(s, s->active_buf);
+        return;
+    }
+    doc_buffer_t *buf = s->active_buf;
+    switch (act)
+    {
+        case PARA_ACT_NEW:          _doc_new_blank(s); break;
+        case PARA_ACT_NEW_TEMPLATE: _doc_new_from_template(s); break;
+        case PARA_ACT_OPEN:         _open_dialog(s); break;
+        case PARA_ACT_SAVE:         _doc_save(s); break;
+        case PARA_ACT_SAVE_AS:      _save_as_dialog(s); break;
+        case PARA_ACT_NEW_TAB:      _tab_open_new(s, (0)); break;
+        case PARA_ACT_OPEN_IN_TAB:  _open_file_dialog(s, true); break;
+        case PARA_ACT_CLOSE_TAB:    _tab_close(s, s->active_tab); break;
+        case PARA_ACT_UNDO:
+        case PARA_ACT_REDO:
+            if (buf)
+            {
+                bool is_undo = (act == PARA_ACT_UNDO);
+                undo_entry_t *ue = is_undo ? undo_pop(&buf->undo)
+                                           : undo_pop_redo(&buf->undo);
+                if (ue)
+                {
+                    _undo_apply(buf, ue, is_undo);
+                    _doc_refresh_assets_buf(buf, s->asset_region_raw_open);
+                    _update_title(s, buf);
+                }
+            }
+            break;
+        case PARA_ACT_CUT:          if (buf) { _edit_cut(s, buf); } break;
+        case PARA_ACT_COPY:         if (buf) { _clipboard_copy(buf); } break;
+        case PARA_ACT_PASTE:        if (buf) { _edit_paste(s, buf); } break;
+        case PARA_ACT_FIND:         _find_open(s); break;
+        case PARA_ACT_GOTO_LINE:    _goto_line_dialog(s, buf); break;
+        case PARA_ACT_REPLACE:      _find_open(s); s->find_active = 2; break;
+        case PARA_ACT_SYMBOL_INFO:  _symbol_info(s, buf); break;
+        case PARA_ACT_INSERT_ASSET: if (buf) { _ctrl_r_modal(s, buf); } break;
+        case PARA_ACT_RUN_NO_DBG:   _dbg_action_run_no_debug(s); break;
+        case PARA_ACT_START_CONT:   _dbg_action_start_continue(s); break;
+        case PARA_ACT_STOP_DBG:     _dbg_action_stop(s); break;
+        case PARA_ACT_STEP_INTO:    _dbg_action_step(s, DBG_STEP_ACT_INTO); break;
+        case PARA_ACT_STEP_OVER:    _dbg_action_step(s, DBG_STEP_ACT_OVER); break;
+        case PARA_ACT_STEP_OUT:     _dbg_action_step(s, DBG_STEP_ACT_OUT); break;
+        case PARA_ACT_TOGGLE_BP:    _dbg_action_toggle_bp(s); break;
+        case PARA_ACT_HOTPATCH:     _hotpatch_current_item(s, buf); break;
+        case PARA_ACT_HELP:         _help_paradise(s); break;
+        default: break;
     }
 }
 
-static void _menu_action_insert_asset(void *ctx)
+static void _menu_dispatch(void *ctx)
 {
-    paradise_state_t *s = (struct paradise_state *)ctx;
-    if (s && s->active_buf)
-    {
-        _ctrl_r_modal(s, s->active_buf);
-    }
+    paradise_state_t *s = (paradise_state_t *)task_current()->proc_data;
+    _para_exec_action(s, (para_action_id_t)(uintptr_t)ctx);
 }
 
 /* ---- menu population ---- */
 
 static void _menu_bar_populate(paradise_state_t *s)
 {
-    menu_t *file = menubar_add_menu(&s->menu_bar, "File");
-    menu_add_entry(file, "New", "Ctrl+N", _menu_action_new, s);
-    menu_add_entry(file, "New From Template...", "Ctrl+Shift+N",
-                   _menu_action_new_from_template, s);
-    menu_add_entry(file, "Open",    "Ctrl+O",       _menu_action_open,    s);
-    menu_add_entry(file, "Save",    "Ctrl+S",       _menu_action_save,    s);
-    menu_add_entry(file, "Save As", "Ctrl+Shift+S", _menu_action_save_as, s);
-    menu_add_separator(file);
-    menu_add_entry(file, "New Tab",     "Ctrl+T", _menu_action_new_tab,     s);
-    menu_add_entry(file, "Open in Tab", "",       _menu_action_open_in_tab, s);
-    menu_add_entry(file, "Close Tab",   "Ctrl+W", _menu_action_close_tab,   s);
+    static const struct {
+        const char      *label;
+        const char      *shortcut;
+        para_action_id_t act;
+        u8               sep_after;
+    } spec[] = {
+        { "File",                 (0),            PARA_ACT_NONE,         0 },
+        { "New",                  "Ctrl+N",       PARA_ACT_NEW,          0 },
+        { "New From Template...", "Ctrl+Shift+N", PARA_ACT_NEW_TEMPLATE, 0 },
+        { "Open",                 "Ctrl+O",       PARA_ACT_OPEN,         0 },
+        { "Save",                 "Ctrl+S",       PARA_ACT_SAVE,         0 },
+        { "Save As",              "Ctrl+Shift+S", PARA_ACT_SAVE_AS,      1 },
+        { "New Tab",              "Ctrl+T",       PARA_ACT_NEW_TAB,      0 },
+        { "Open in Tab",          "",             PARA_ACT_OPEN_IN_TAB,  0 },
+        { "Close Tab",            "Ctrl+W",       PARA_ACT_CLOSE_TAB,    0 },
 
-    menu_t *edit = menubar_add_menu(&s->menu_bar, "Edit");
-    menu_add_entry(edit, "Undo",    "Ctrl+Z", _menu_action_undo, s);
-    menu_add_entry(edit, "Redo",    "Ctrl+Y", _menu_action_redo, s);
-    menu_add_separator(edit);
-    menu_add_entry(edit, "Cut",     "Ctrl+X", _menu_action_cut,   s);
-    menu_add_entry(edit, "Copy",    "Ctrl+C", _menu_action_copy,  s);
-    menu_add_entry(edit, "Paste",   "Ctrl+V", _menu_action_paste, s);
-    menu_add_separator(edit);
-    menu_add_entry(edit, "Find",    "Ctrl+F", _menu_action_find,    s);
-    menu_add_entry(edit, "Go To Line", "Ctrl+G", _menu_action_goto_line, s);
-    menu_add_entry(edit, "Replace", "Ctrl+Shift+H", _menu_action_replace, s);
-    menu_add_entry(edit, "Symbol Info", "Ctrl+H", _menu_action_symbol_info, s);
-    menu_add_entry(edit, "Insert Asset", "Ctrl+R", _menu_action_insert_asset, s);
+        { "Edit",                 (0),            PARA_ACT_NONE,         0 },
+        { "Undo",                 "Ctrl+Z",       PARA_ACT_UNDO,         0 },
+        { "Redo",                 "Ctrl+Y",       PARA_ACT_REDO,         1 },
+        { "Cut",                  "Ctrl+X",       PARA_ACT_CUT,          0 },
+        { "Copy",                 "Ctrl+C",       PARA_ACT_COPY,         0 },
+        { "Paste",                "Ctrl+V",       PARA_ACT_PASTE,        1 },
+        { "Find",                 "Ctrl+F",       PARA_ACT_FIND,         0 },
+        { "Go To Line",           "Ctrl+G",       PARA_ACT_GOTO_LINE,    0 },
+        { "Replace",              "Ctrl+Shift+H", PARA_ACT_REPLACE,      0 },
+        { "Symbol Info",          "Ctrl+H",       PARA_ACT_SYMBOL_INFO,  0 },
+        { "Insert Asset",         "Ctrl+R",       PARA_ACT_INSERT_ASSET, 0 },
 
-    menu_t *dbg = menubar_add_menu(&s->menu_bar, "Debug");
-    menu_add_entry(dbg, "Run (No Debug)",    "F4",         _menu_action_run_no_debug, s);
-    menu_add_entry(dbg, "Start / Continue",  "F5",         _menu_action_start_cont,   s);
-    menu_add_entry(dbg, "Stop",              "F6",         _menu_action_stop_dbg,     s);
-    menu_add_separator(dbg);
-    menu_add_entry(dbg, "Step Into",         "F7",         _menu_action_step_into,    s);
-    menu_add_entry(dbg, "Step Over",         "F8",         _menu_action_step_over,    s);
-    menu_add_entry(dbg, "Step Out",          "F10",        _menu_action_step_out,     s);
-    menu_add_separator(dbg);
-    menu_add_entry(dbg, "Toggle Breakpoint", "F9",         _menu_action_toggle_bp,    s);
-    menu_add_entry(dbg, "Hot-Patch Function", "Ctrl+Enter", _menu_action_hotpatch,     s);
+        { "Debug",                (0),            PARA_ACT_NONE,         0 },
+        { "Run (No Debug)",       "F4",           PARA_ACT_RUN_NO_DBG,   0 },
+        { "Start / Continue",     "F5",           PARA_ACT_START_CONT,   0 },
+        { "Stop",                 "F6",           PARA_ACT_STOP_DBG,     1 },
+        { "Step Into",            "F7",           PARA_ACT_STEP_INTO,    0 },
+        { "Step Over",            "F8",           PARA_ACT_STEP_OVER,    0 },
+        { "Step Out",             "F10",          PARA_ACT_STEP_OUT,     1 },
+        { "Toggle Breakpoint",    "F9",           PARA_ACT_TOGGLE_BP,    0 },
+        { "Hot-Patch Function",   "Ctrl+Enter",   PARA_ACT_HOTPATCH,     0 },
 
-    menu_t *help = menubar_add_menu(&s->menu_bar, "Help");
-    menu_add_entry(help, "Paradise Help", "F1", _menu_action_help, s);
+        { "Help",                 (0),            PARA_ACT_NONE,         0 },
+        { "Paradise Help",        "F1",           PARA_ACT_HELP,         0 },
+    };
+
+    menu_t *cur = (0);
+    for (u32 i = 0; i < (u32)(sizeof(spec) / sizeof(spec[0])); i++)
+    {
+        if (spec[i].act == PARA_ACT_NONE)
+        {
+            cur = menubar_add_menu(&s->menu_bar, spec[i].label);
+        }
+        else if (cur)
+        {
+            menu_add_entry(cur, spec[i].label, spec[i].shortcut,
+                           _menu_dispatch, (void *)(uintptr_t)spec[i].act);
+            if (spec[i].sep_after)
+            {
+                menu_add_separator(cur);
+            }
+        }
+    }
 
     menubar_layout(&s->menu_bar);
 }
@@ -5914,74 +5645,6 @@ static void _dr_text(canvas_t *sub, i32 off_x, i32 off_y,
             canvas_glyph_px(sub, (u32)gx, (u32)sy, (u8)str[i], fg, bg);
         }
     }
-}
-
-static bool _parse_i64_tok(const char *s, u32 len, i64 *out_val)
-{
-    if (!s || len == 0 || !out_val)
-    {
-        return false;
-    }
-    u32 i = 0;
-    while (i < len && (s[i] == ' ' || s[i] == '\t'))
-    {
-        i++;
-    }
-    while (len > i && (s[len - 1] == ' ' || s[len - 1] == '\t'))
-    {
-        len--;
-    }
-    if (i >= len)
-    {
-        return false;
-    }
-    bool neg = false;
-    if (s[i] == '-')
-    {
-        neg = true;
-        i++;
-    }
-    else if (s[i] == '+')
-    {
-        i++;
-    }
-    if (i >= len)
-    {
-        return false;
-    }
-    u64 acc = 0;
-    if (i + 2 <= len && s[i] == '0' && (s[i + 1] == 'x' || s[i + 1] == 'X'))
-    {
-        i += 2;
-        if (i >= len)
-        {
-            return false;
-        }
-        while (i < len)
-        {
-            i32 nib = doc_hex_nibble(s[i]);
-            if (nib < 0)
-            {
-                return false;
-            }
-            acc = (acc << 4) | (u64)nib;
-            i++;
-        }
-    }
-    else
-    {
-        while (i < len)
-        {
-            if (s[i] < '0' || s[i] > '9')
-            {
-                return false;
-            }
-            acc = acc * 10ULL + (u64)(s[i] - '0');
-            i++;
-        }
-    }
-    *out_val = neg ? -(i64)acc : (i64)acc;
-    return true;
 }
 
 static bool _read_sprite_obj(void *obj_ptr, hash_class_t *sc,
@@ -6456,79 +6119,6 @@ static bool _drawer_handle_sprite_at(paradise_state_t *state, doc_buffer_t *buf,
     return false;
 }
 
-static i32 _parse_i32_str(const char *s, i32 fallback)
-{
-    if (!s)
-    {
-        return fallback;
-    }
-    while (*s == ' ' || *s == '\t')
-    {
-        s++;
-    }
-    if (!*s)
-    {
-        return fallback;
-    }
-    bool neg = false;
-    if (*s == '-')
-    {
-        neg = true;
-        s++;
-    }
-    else if (*s == '+')
-    {
-        s++;
-    }
-    if (*s < '0' || *s > '9')
-    {
-        return fallback;
-    }
-    i64 v = 0;
-    while (*s >= '0' && *s <= '9')
-    {
-        v = v * 10 + (*s - '0');
-        s++;
-    }
-    return neg ? (i32)(-v) : (i32)v;
-}
-
-static u32 _parse_hex_u32_str(const char *s, u32 fallback)
-{
-    if (!s)
-    {
-        return fallback;
-    }
-    while (*s == ' ' || *s == '\t')
-    {
-        s++;
-    }
-    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X'))
-    {
-        s += 2;
-    }
-    else if (s[0] == '#')
-    {
-        s++;
-    }
-    if (doc_hex_nibble(*s) < 0)
-    {
-        return fallback;
-    }
-    u32 v = 0;
-    while (*s)
-    {
-        i32 n = doc_hex_nibble(*s);
-        if (n < 0)
-        {
-            break;
-        }
-        v = (v << 4) | (u32)n;
-        s++;
-    }
-    return v;
-}
-
 static bool _doc_delete_line_at(paradise_state_t *state, doc_buffer_t *buf, u32 row)
 {
     if (!buf || row >= buf->line_count || buf->line_count <= 1)
@@ -6549,9 +6139,9 @@ static bool _doc_delete_line_at(paradise_state_t *state, doc_buffer_t *buf, u32 
     {
         buf->cursor_row = buf->line_count - 1;
     }
-    if (state && state->debug_session)
+    if (state)
     {
-        _bp_adjust_lines_span(state, row, 1);
+        _bp_adjust_lines_span(state, buf, row, 1);
     }
     buf->modified = 1;
     return true;
@@ -6682,21 +6272,6 @@ static void _modal_add_ok_cancel(ui_panel_t *panel, canvas_t *cvs,
     ui_panel_add(panel, btn_cancel);
 }
 
-static void _modal_run_simple(window_t *modal, ui_panel_t *panel, goto_line_ctx_t *ctx)
-{
-    ui_panel_draw(panel);
-    task_t *self = task_current();
-    while (!ctx->ok && !ctx->cancel && !modal->modal_done)
-    {
-        event_t ev = event_poll(&self->events);
-        if (ev.type == EV_NONE) { task_sleep(); continue; }
-        if (ev.type == EV_KEY_PRESS && ev.key.scancode == SC_ESCAPE) { ctx->cancel = true; continue; }
-        if (ev.type == EV_KEY_PRESS && ev.key.scancode == SC_ENTER) { ctx->ok = true; continue; }
-        ui_panel_handle_event(panel, &ev);
-        ui_panel_draw(panel);
-    }
-}
-
 static void _asset_delete_span(paradise_state_t *state, doc_buffer_t *buf, u32 anchor_row)
 {
     u32 end_row = _asset_find_end_row(buf, anchor_row);
@@ -6753,7 +6328,8 @@ static void _sprite_edit_modal(paradise_state_t *state, doc_buffer_t *buf, u32 a
         return;
     }
 
-    goto_line_ctx_t ctx = {false, false};
+    goto_line_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
     ui_panel_t panel;
     ui_widget_t lbl_w, in_w, lbl_h, in_h, btn_ok, btn_cancel;
     ui_panel_init(&panel, modal->canvas, 0xFF2D2D2D);
@@ -6768,15 +6344,14 @@ static void _sprite_edit_modal(paradise_state_t *state, doc_buffer_t *buf, u32 a
     _modal_add_field(&panel, &lbl_h, &in_h, (int16_t)margin, &cy, inner_w, 8, gap, btn_h, h_prompt, tmp);
     _modal_add_ok_cancel(&panel, modal->canvas, &btn_ok, &btn_cancel,
                          margin, gap, (uint16_t)(8 * UI_GLYPH_W), btn_h, "Apply", &ctx);
-    _modal_run_simple(modal, &panel, &ctx);
+    _modal_run_simple(modal, state->editor_window, &panel, &ctx, true);
 
-    i32 nw_i = _parse_i32_str(ui_textinput_get_text(&in_w), (i32)sw);
-    i32 nh_i = _parse_i32_str(ui_textinput_get_text(&in_h), (i32)sh);
-    win_modal_result(modal, ctx.ok ? 1 : 0);
     if (!ctx.ok)
     {
         return;
     }
+    i32 nw_i = _parse_i32_str(ui_textinput_get_text(&in_w), (i32)sw);
+    i32 nh_i = _parse_i32_str(ui_textinput_get_text(&in_h), (i32)sh);
     if (nw_i < 4) { nw_i = 4; }
     if (nw_i > (i32)max_w) { nw_i = (i32)max_w; }
     if (nh_i < 4) { nh_i = 4; }
@@ -6847,7 +6422,8 @@ static void _wave_edit_modal(paradise_state_t *state, doc_buffer_t *buf, u32 anc
         return;
     }
 
-    goto_line_ctx_t ctx = {false, false};
+    goto_line_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
     ui_panel_t panel;
     ui_widget_t lbl_sh, lb_sh, lbl_n, in_n, lbl_cyc, in_cyc, lbl_amp, in_amp, lbl_duty, in_duty;
     ui_widget_t btn_ok, btn_cancel;
@@ -6871,18 +6447,17 @@ static void _wave_edit_modal(paradise_state_t *state, doc_buffer_t *buf, u32 anc
     _modal_add_field(&panel, &lbl_duty, &in_duty, (int16_t)margin, &cy, inner_w, 8, gap, btn_h, "Square Duty % (1..99):", "50");
     _modal_add_ok_cancel(&panel, modal->canvas, &btn_ok, &btn_cancel,
                          margin, gap, (uint16_t)(8 * UI_GLYPH_W), btn_h, "Apply", &ctx);
-    _modal_run_simple(modal, &panel, &ctx);
+    _modal_run_simple(modal, state->editor_window, &panel, &ctx, true);
 
+    if (!ctx.ok)
+    {
+        return;
+    }
     i16 shape = ui_listbox_get_selected(&lb_sh);
     i32 n_i = _parse_i32_str(ui_textinput_get_text(&in_n), (i32)nsamples);
     i32 cyc_i = _parse_i32_str(ui_textinput_get_text(&in_cyc), 1);
     i32 amp_i = _parse_i32_str(ui_textinput_get_text(&in_amp), 28000);
     i32 duty_i = _parse_i32_str(ui_textinput_get_text(&in_duty), 50);
-    win_modal_result(modal, ctx.ok ? 1 : 0);
-    if (!ctx.ok)
-    {
-        return;
-    }
 
     if (n_i < 1) { n_i = 1; }
     if (n_i > DOC_BYTES / 2) { n_i = DOC_BYTES / 2; }
@@ -6936,6 +6511,193 @@ static void _wave_edit_modal(paradise_state_t *state, doc_buffer_t *buf, u32 anc
     _asset_finish_edit(state, buf, anchor_row);
 }
 
+typedef struct {
+    goto_line_ctx_t   ctx;
+    para_mesh_vert_t *verts;
+    para_mesh_tri_t  *tris;
+    u32               nv;
+    u32               nt;
+    char            (*v_labels)[36];
+    const char      **v_ptrs;
+    char            (*t_labels)[40];
+    const char      **t_ptrs;
+    ui_widget_t       lb_v, lb_t;
+    ui_widget_t       in_vx, in_vy, in_vz;
+    ui_widget_t       in_ti0, in_ti1, in_ti2, in_tc;
+    ui_widget_t       btn_v_upd, btn_v_add, btn_v_del;
+    ui_widget_t       btn_t_upd, btn_t_add, btn_t_del;
+    i16               prev_vs;
+    i16               prev_ts;
+} mesh_modal_t;
+
+static void _mesh_sync_vert_inputs(mesh_modal_t *m, i16 idx)
+{
+    if (!m || idx < 0 || (u32)idx >= m->nv)
+    {
+        return;
+    }
+    char tmp[24];
+    snprintf(tmp, sizeof(tmp), "%d", (int)m->verts[idx].x);
+    ui_textinput_set_text(&m->in_vx, tmp);
+    snprintf(tmp, sizeof(tmp), "%d", (int)m->verts[idx].y);
+    ui_textinput_set_text(&m->in_vy, tmp);
+    snprintf(tmp, sizeof(tmp), "%d", (int)m->verts[idx].z);
+    ui_textinput_set_text(&m->in_vz, tmp);
+}
+
+static void _mesh_sync_tri_inputs(mesh_modal_t *m, i16 idx)
+{
+    if (!m || idx < 0 || (u32)idx >= m->nt)
+    {
+        return;
+    }
+    char tmp[24];
+    snprintf(tmp, sizeof(tmp), "%u", m->tris[idx].i0);
+    ui_textinput_set_text(&m->in_ti0, tmp);
+    snprintf(tmp, sizeof(tmp), "%u", m->tris[idx].i1);
+    ui_textinput_set_text(&m->in_ti1, tmp);
+    snprintf(tmp, sizeof(tmp), "%u", m->tris[idx].i2);
+    ui_textinput_set_text(&m->in_ti2, tmp);
+    snprintf(tmp, sizeof(tmp), "%08X", m->tris[idx].color);
+    ui_textinput_set_text(&m->in_tc, tmp);
+}
+
+static void _mesh_rebuild_verts(mesh_modal_t *m, i16 sel)
+{
+    for (u32 i = 0; i < m->nv; i++)
+    {
+        snprintf(m->v_labels[i], 36, "V%u: %d,%d,%d",
+                 i, (int)m->verts[i].x, (int)m->verts[i].y, (int)m->verts[i].z);
+        m->v_ptrs[i] = m->v_labels[i];
+    }
+    ui_listbox_set_items(&m->lb_v, m->v_ptrs, (uint16_t)m->nv);
+    if (sel >= (i16)m->nv)
+    {
+        sel = (i16)(m->nv - 1);
+    }
+    m->lb_v.listbox.selected = sel;
+    m->prev_vs = sel;
+}
+
+static void _mesh_rebuild_tris(mesh_modal_t *m, i16 sel)
+{
+    for (u32 i = 0; i < m->nt; i++)
+    {
+        snprintf(m->t_labels[i], 40, "T%u: %u,%u,%u #%06X",
+                 i, m->tris[i].i0, m->tris[i].i1, m->tris[i].i2,
+                 m->tris[i].color & 0xFFFFFFu);
+        m->t_ptrs[i] = m->t_labels[i];
+    }
+    ui_listbox_set_items(&m->lb_t, m->t_ptrs, (uint16_t)m->nt);
+    if (sel >= (i16)m->nt)
+    {
+        sel = (i16)(m->nt - 1);
+    }
+    m->lb_t.listbox.selected = sel;
+    m->prev_ts = sel;
+}
+
+static u16 _mesh_clamp_vidx(i32 v, u32 nv)
+{
+    if (v < 0)
+    {
+        return 0;
+    }
+    if (v >= (i32)nv)
+    {
+        return (u16)(nv - 1);
+    }
+    return (u16)v;
+}
+
+static void _mesh_read_tri(mesh_modal_t *m, para_mesh_tri_t *dst,
+                           i32 d0, i32 d1, i32 d2, u32 def_col)
+{
+    dst->i0 = _mesh_clamp_vidx(_parse_i32_str(ui_textinput_get_text(&m->in_ti0), d0), m->nv);
+    dst->i1 = _mesh_clamp_vidx(_parse_i32_str(ui_textinput_get_text(&m->in_ti1), d1), m->nv);
+    dst->i2 = _mesh_clamp_vidx(_parse_i32_str(ui_textinput_get_text(&m->in_ti2), d2), m->nv);
+    dst->color = _parse_hex_u32_str(ui_textinput_get_text(&m->in_tc), def_col);
+}
+
+static void _mesh_on_vert_sel(ui_widget_t *w, void *ctx)
+{
+    (void)w;
+    mesh_modal_t *m = (mesh_modal_t *)ctx;
+    i16 vs = ui_listbox_get_selected(&m->lb_v);
+    if (vs != m->prev_vs && vs >= 0 && (u32)vs < m->nv)
+    {
+        m->prev_vs = vs;
+        _mesh_sync_vert_inputs(m, vs);
+    }
+}
+
+static void _mesh_on_tri_sel(ui_widget_t *w, void *ctx)
+{
+    (void)w;
+    mesh_modal_t *m = (mesh_modal_t *)ctx;
+    i16 ts = ui_listbox_get_selected(&m->lb_t);
+    if (ts != m->prev_ts && ts >= 0 && (u32)ts < m->nt)
+    {
+        m->prev_ts = ts;
+        _mesh_sync_tri_inputs(m, ts);
+    }
+}
+
+static void _mesh_btn_click(ui_widget_t *w, void *ctx)
+{
+    mesh_modal_t *m = (mesh_modal_t *)ctx;
+    i16 vs = ui_listbox_get_selected(&m->lb_v);
+    i16 ts = ui_listbox_get_selected(&m->lb_t);
+
+    if (w == &m->btn_v_upd && vs >= 0 && (u32)vs < m->nv)
+    {
+        m->verts[vs].x = (i16)_parse_i32_str(ui_textinput_get_text(&m->in_vx), m->verts[vs].x);
+        m->verts[vs].y = (i16)_parse_i32_str(ui_textinput_get_text(&m->in_vy), m->verts[vs].y);
+        m->verts[vs].z = (i16)_parse_i32_str(ui_textinput_get_text(&m->in_vz), m->verts[vs].z);
+        _mesh_rebuild_verts(m, vs);
+    }
+    else if (w == &m->btn_v_add && m->nv < 64)
+    {
+        m->verts[m->nv].x = (i16)_parse_i32_str(ui_textinput_get_text(&m->in_vx), 0);
+        m->verts[m->nv].y = (i16)_parse_i32_str(ui_textinput_get_text(&m->in_vy), 0);
+        m->verts[m->nv].z = (i16)_parse_i32_str(ui_textinput_get_text(&m->in_vz), 0);
+        m->verts[m->nv]._pad = 0;
+        m->nv++;
+        _mesh_rebuild_verts(m, (i16)(m->nv - 1));
+    }
+    else if (w == &m->btn_v_del && vs >= 0 && (u32)vs < m->nv && m->nv > 3)
+    {
+        for (u32 i = (u32)vs; i + 1 < m->nv; i++)
+        {
+            m->verts[i] = m->verts[i + 1];
+        }
+        m->nv--;
+        _mesh_rebuild_verts(m, m->prev_vs);
+    }
+    else if (w == &m->btn_t_upd && ts >= 0 && (u32)ts < m->nt)
+    {
+        _mesh_read_tri(m, &m->tris[ts], m->tris[ts].i0, m->tris[ts].i1,
+                       m->tris[ts].i2, m->tris[ts].color);
+        _mesh_rebuild_tris(m, ts);
+    }
+    else if (w == &m->btn_t_add && m->nt < 64)
+    {
+        m->tris[m->nt]._pad = 0;
+        _mesh_read_tri(m, &m->tris[m->nt], 0, 1, 2, 0xFF4488FF);
+        m->nt++;
+        _mesh_rebuild_tris(m, (i16)(m->nt - 1));
+    }
+    else if (w == &m->btn_t_del && ts >= 0 && (u32)ts < m->nt && m->nt > 1)
+    {
+        for (u32 i = (u32)ts; i + 1 < m->nt; i++)
+        {
+            m->tris[i] = m->tris[i + 1];
+        }
+        m->nt--;
+        _mesh_rebuild_tris(m, m->prev_ts);
+    }
+}
+
 static void _mesh_edit_modal(paradise_state_t *state, doc_buffer_t *buf, u32 anchor_row)
 {
     if (!state || !buf || anchor_row >= buf->line_count)
@@ -6982,11 +6744,20 @@ static void _mesh_edit_modal(paradise_state_t *state, doc_buffer_t *buf, u32 anc
         return;
     }
 
-    goto_line_ctx_t ctx = {false, false};
+    mesh_modal_t m;
+    memset(&m, 0, sizeof(m));
+    m.verts = verts;
+    m.tris = tris;
+    m.nv = nv;
+    m.nt = nt;
+    m.v_labels = v_labels;
+    m.v_ptrs = v_ptrs;
+    m.t_labels = t_labels;
+    m.t_ptrs = t_ptrs;
+
     ui_panel_t panel;
-    ui_widget_t lbl_v, lb_v, lbl_vx, in_vx, lbl_vy, in_vy, lbl_vz, in_vz;
-    ui_widget_t lbl_t, lb_t, lbl_ti0, in_ti0, lbl_ti1, in_ti1, lbl_ti2, in_ti2, lbl_tc, in_tc;
-    ui_widget_t btn_v_upd, btn_v_add, btn_v_del, btn_t_upd, btn_t_add, btn_t_del;
+    ui_widget_t lbl_v, lbl_vx, lbl_vy, lbl_vz;
+    ui_widget_t lbl_t, lbl_ti0, lbl_ti1, lbl_ti2, lbl_tc;
     ui_widget_t btn_ok, btn_cancel;
     ui_panel_init(&panel, modal->canvas, 0xFF2D2D2D);
 
@@ -7000,207 +6771,60 @@ static void _mesh_edit_modal(paradise_state_t *state, doc_buffer_t *buf, u32 anc
     ui_panel_add(&panel, &lbl_t);
     cy += (int16_t)(UI_GLYPH_H + gap);
 
-    ui_listbox_init(&lb_v, lx, cy, col_w, list_h);
-    ui_listbox_init(&lb_t, rx, cy, col_w, list_h);
-    ui_panel_add(&panel, &lb_v);
-    ui_panel_add(&panel, &lb_t);
+    ui_listbox_init(&m.lb_v, lx, cy, col_w, list_h);
+    m.lb_v.listbox.on_select = _mesh_on_vert_sel;
+    m.lb_v.listbox.ctx = &m;
+    ui_listbox_init(&m.lb_t, rx, cy, col_w, list_h);
+    m.lb_t.listbox.on_select = _mesh_on_tri_sel;
+    m.lb_t.listbox.ctx = &m;
+    ui_panel_add(&panel, &m.lb_v);
+    ui_panel_add(&panel, &m.lb_t);
     cy += (int16_t)(list_h + gap);
 
     int16_t vy = cy;
-    _modal_add_field(&panel, &lbl_vx, &in_vx, lx, &vy, col_w, 12, gap, btn_h, "X:", (0));
-    _modal_add_field(&panel, &lbl_vy, &in_vy, lx, &vy, col_w, 12, gap, btn_h, "Y:", (0));
-    _modal_add_field(&panel, &lbl_vz, &in_vz, lx, &vy, col_w, 12, gap, btn_h, "Z:", (0));
+    _modal_add_field(&panel, &lbl_vx, &m.in_vx, lx, &vy, col_w, 12, gap, btn_h, "X:", (0));
+    _modal_add_field(&panel, &lbl_vy, &m.in_vy, lx, &vy, col_w, 12, gap, btn_h, "Y:", (0));
+    _modal_add_field(&panel, &lbl_vz, &m.in_vz, lx, &vy, col_w, 12, gap, btn_h, "Z:", (0));
 
     int16_t ty = cy;
-    _modal_add_field(&panel, &lbl_ti0, &in_ti0, rx, &ty, col_w, 8, gap, btn_h, "i0:", (0));
-    _modal_add_field(&panel, &lbl_ti1, &in_ti1, rx, &ty, col_w, 8, gap, btn_h, "i1:", (0));
-    _modal_add_field(&panel, &lbl_ti2, &in_ti2, rx, &ty, col_w, 8, gap, btn_h, "i2:", (0));
-    _modal_add_field(&panel, &lbl_tc, &in_tc, rx, &ty, col_w, 12, gap, btn_h, "Color (hex ARGB):", (0));
+    _modal_add_field(&panel, &lbl_ti0, &m.in_ti0, rx, &ty, col_w, 8, gap, btn_h, "i0:", (0));
+    _modal_add_field(&panel, &lbl_ti1, &m.in_ti1, rx, &ty, col_w, 8, gap, btn_h, "i1:", (0));
+    _modal_add_field(&panel, &lbl_ti2, &m.in_ti2, rx, &ty, col_w, 8, gap, btn_h, "i2:", (0));
+    _modal_add_field(&panel, &lbl_tc, &m.in_tc, rx, &ty, col_w, 12, gap, btn_h, "Color (hex ARGB):", (0));
 
     int16_t act_y = (int16_t)(modal->canvas->h - margin - 2 * btn_h - gap);
     uint16_t sbw = (uint16_t)((col_w - 2 * gap) / 3);
-    goto_line_ctx_t act_vu = {false, false}, act_va = {false, false}, act_vd = {false, false};
-    goto_line_ctx_t act_tu = {false, false}, act_ta = {false, false}, act_td = {false, false};
-    ui_button_init(&btn_v_upd, lx, act_y, sbw, btn_h, "SetV", _gl_ok_click, &act_vu);
-    ui_button_init(&btn_v_add, lx + (int16_t)(sbw + gap), act_y, sbw, btn_h, "AddV", _gl_ok_click, &act_va);
-    ui_button_init(&btn_v_del, lx + (int16_t)(2 * (sbw + gap)), act_y, sbw, btn_h, "DelV", _gl_ok_click, &act_vd);
-    ui_button_init(&btn_t_upd, rx, act_y, sbw, btn_h, "SetT", _gl_ok_click, &act_tu);
-    ui_button_init(&btn_t_add, rx + (int16_t)(sbw + gap), act_y, sbw, btn_h, "AddT", _gl_ok_click, &act_ta);
-    ui_button_init(&btn_t_del, rx + (int16_t)(2 * (sbw + gap)), act_y, sbw, btn_h, "DelT", _gl_ok_click, &act_td);
-    ui_panel_add(&panel, &btn_v_upd);
-    ui_panel_add(&panel, &btn_v_add);
-    ui_panel_add(&panel, &btn_v_del);
-    ui_panel_add(&panel, &btn_t_upd);
-    ui_panel_add(&panel, &btn_t_add);
-    ui_panel_add(&panel, &btn_t_del);
+    ui_button_init(&m.btn_v_upd, lx, act_y, sbw, btn_h, "SetV", _mesh_btn_click, &m);
+    ui_button_init(&m.btn_v_add, lx + (int16_t)(sbw + gap), act_y, sbw, btn_h, "AddV", _mesh_btn_click, &m);
+    ui_button_init(&m.btn_v_del, lx + (int16_t)(2 * (sbw + gap)), act_y, sbw, btn_h, "DelV", _mesh_btn_click, &m);
+    ui_button_init(&m.btn_t_upd, rx, act_y, sbw, btn_h, "SetT", _mesh_btn_click, &m);
+    ui_button_init(&m.btn_t_add, rx + (int16_t)(sbw + gap), act_y, sbw, btn_h, "AddT", _mesh_btn_click, &m);
+    ui_button_init(&m.btn_t_del, rx + (int16_t)(2 * (sbw + gap)), act_y, sbw, btn_h, "DelT", _mesh_btn_click, &m);
+    ui_panel_add(&panel, &m.btn_v_upd);
+    ui_panel_add(&panel, &m.btn_v_add);
+    ui_panel_add(&panel, &m.btn_v_del);
+    ui_panel_add(&panel, &m.btn_t_upd);
+    ui_panel_add(&panel, &m.btn_t_add);
+    ui_panel_add(&panel, &m.btn_t_del);
 
     _modal_add_ok_cancel(&panel, modal->canvas, &btn_ok, &btn_cancel,
-                         margin, gap, (uint16_t)(8 * UI_GLYPH_W), btn_h, "Apply", &ctx);
+                         margin, gap, (uint16_t)(8 * UI_GLYPH_W), btn_h, "Apply", &m.ctx);
 
-    for (u32 i = 0; i < nv; i++)
-    {
-        snprintf(v_labels[i], sizeof(v_labels[i]), "V%u: %d,%d,%d",
-                 i, (int)verts[i].x, (int)verts[i].y, (int)verts[i].z);
-        v_ptrs[i] = v_labels[i];
-    }
-    for (u32 i = 0; i < nt; i++)
-    {
-        snprintf(t_labels[i], sizeof(t_labels[i]), "T%u: %u,%u,%u #%06X",
-                 i, tris[i].i0, tris[i].i1, tris[i].i2, tris[i].color & 0xFFFFFFu);
-        t_ptrs[i] = t_labels[i];
-    }
-    ui_listbox_set_items(&lb_v, v_ptrs, (uint16_t)nv);
-    ui_listbox_set_items(&lb_t, t_ptrs, (uint16_t)nt);
+    _mesh_rebuild_verts(&m, 0);
+    _mesh_rebuild_tris(&m, 0);
+    _mesh_sync_vert_inputs(&m, 0);
+    _mesh_sync_tri_inputs(&m, 0);
 
-    char tmp[24];
-    snprintf(tmp, sizeof(tmp), "%d", (int)verts[0].x); ui_textinput_set_text(&in_vx, tmp);
-    snprintf(tmp, sizeof(tmp), "%d", (int)verts[0].y); ui_textinput_set_text(&in_vy, tmp);
-    snprintf(tmp, sizeof(tmp), "%d", (int)verts[0].z); ui_textinput_set_text(&in_vz, tmp);
-    snprintf(tmp, sizeof(tmp), "%u", tris[0].i0); ui_textinput_set_text(&in_ti0, tmp);
-    snprintf(tmp, sizeof(tmp), "%u", tris[0].i1); ui_textinput_set_text(&in_ti1, tmp);
-    snprintf(tmp, sizeof(tmp), "%u", tris[0].i2); ui_textinput_set_text(&in_ti2, tmp);
-    snprintf(tmp, sizeof(tmp), "%08X", tris[0].color); ui_textinput_set_text(&in_tc, tmp);
-    ui_panel_draw(&panel);
+    _modal_run_simple(modal, state->editor_window, &panel, &m.ctx, false);
 
-    i16 prev_vs = 0;
-    i16 prev_ts = 0;
-    task_t *self = task_current();
-    while (!ctx.ok && !ctx.cancel && !modal->modal_done)
-    {
-        event_t ev = event_poll(&self->events);
-        if (ev.type == EV_NONE) { task_sleep(); continue; }
-        if (ev.type == EV_KEY_PRESS && ev.key.scancode == SC_ESCAPE) { ctx.cancel = true; continue; }
-        ui_panel_handle_event(&panel, &ev);
-
-        i16 vs = ui_listbox_get_selected(&lb_v);
-        i16 ts = ui_listbox_get_selected(&lb_t);
-        if (vs != prev_vs && vs >= 0 && (u32)vs < nv)
-        {
-            prev_vs = vs;
-            snprintf(tmp, sizeof(tmp), "%d", (int)verts[vs].x); ui_textinput_set_text(&in_vx, tmp);
-            snprintf(tmp, sizeof(tmp), "%d", (int)verts[vs].y); ui_textinput_set_text(&in_vy, tmp);
-            snprintf(tmp, sizeof(tmp), "%d", (int)verts[vs].z); ui_textinput_set_text(&in_vz, tmp);
-        }
-        if (ts != prev_ts && ts >= 0 && (u32)ts < nt)
-        {
-            prev_ts = ts;
-            snprintf(tmp, sizeof(tmp), "%u", tris[ts].i0); ui_textinput_set_text(&in_ti0, tmp);
-            snprintf(tmp, sizeof(tmp), "%u", tris[ts].i1); ui_textinput_set_text(&in_ti1, tmp);
-            snprintf(tmp, sizeof(tmp), "%u", tris[ts].i2); ui_textinput_set_text(&in_ti2, tmp);
-            snprintf(tmp, sizeof(tmp), "%08X", tris[ts].color); ui_textinput_set_text(&in_tc, tmp);
-        }
-
-        bool rebuild_v = false;
-        bool rebuild_t = false;
-        if (act_vu.ok && vs >= 0 && (u32)vs < nv)
-        {
-            act_vu.ok = false;
-            verts[vs].x = (i16)_parse_i32_str(ui_textinput_get_text(&in_vx), verts[vs].x);
-            verts[vs].y = (i16)_parse_i32_str(ui_textinput_get_text(&in_vy), verts[vs].y);
-            verts[vs].z = (i16)_parse_i32_str(ui_textinput_get_text(&in_vz), verts[vs].z);
-            rebuild_v = true;
-        }
-        if (act_va.ok)
-        {
-            act_va.ok = false;
-            if (nv < 64)
-            {
-                verts[nv].x = (i16)_parse_i32_str(ui_textinput_get_text(&in_vx), 0);
-                verts[nv].y = (i16)_parse_i32_str(ui_textinput_get_text(&in_vy), 0);
-                verts[nv].z = (i16)_parse_i32_str(ui_textinput_get_text(&in_vz), 0);
-                verts[nv]._pad = 0;
-                nv++;
-                prev_vs = (i16)(nv - 1);
-                rebuild_v = true;
-            }
-        }
-        if (act_vd.ok && vs >= 0 && (u32)vs < nv && nv > 3)
-        {
-            act_vd.ok = false;
-            for (u32 i = (u32)vs; i + 1 < nv; i++) { verts[i] = verts[i + 1]; }
-            nv--;
-            if (prev_vs >= (i16)nv) { prev_vs = (i16)(nv - 1); }
-            rebuild_v = true;
-        }
-        if (act_tu.ok && ts >= 0 && (u32)ts < nt)
-        {
-            act_tu.ok = false;
-            i32 i0 = _parse_i32_str(ui_textinput_get_text(&in_ti0), tris[ts].i0);
-            i32 i1 = _parse_i32_str(ui_textinput_get_text(&in_ti1), tris[ts].i1);
-            i32 i2 = _parse_i32_str(ui_textinput_get_text(&in_ti2), tris[ts].i2);
-            if (i0 < 0) { i0 = 0; } if (i0 >= (i32)nv) { i0 = (i32)nv - 1; }
-            if (i1 < 0) { i1 = 0; } if (i1 >= (i32)nv) { i1 = (i32)nv - 1; }
-            if (i2 < 0) { i2 = 0; } if (i2 >= (i32)nv) { i2 = (i32)nv - 1; }
-            tris[ts].i0 = (u16)i0;
-            tris[ts].i1 = (u16)i1;
-            tris[ts].i2 = (u16)i2;
-            tris[ts].color = _parse_hex_u32_str(ui_textinput_get_text(&in_tc), tris[ts].color);
-            rebuild_t = true;
-        }
-        if (act_ta.ok)
-        {
-            act_ta.ok = false;
-            if (nt < 64)
-            {
-                i32 i0 = _parse_i32_str(ui_textinput_get_text(&in_ti0), 0);
-                i32 i1 = _parse_i32_str(ui_textinput_get_text(&in_ti1), 1);
-                i32 i2 = _parse_i32_str(ui_textinput_get_text(&in_ti2), 2);
-                if (i0 < 0) { i0 = 0; } if (i0 >= (i32)nv) { i0 = (i32)nv - 1; }
-                if (i1 < 0) { i1 = 0; } if (i1 >= (i32)nv) { i1 = (i32)nv - 1; }
-                if (i2 < 0) { i2 = 0; } if (i2 >= (i32)nv) { i2 = (i32)nv - 1; }
-                tris[nt].i0 = (u16)i0;
-                tris[nt].i1 = (u16)i1;
-                tris[nt].i2 = (u16)i2;
-                tris[nt]._pad = 0;
-                tris[nt].color = _parse_hex_u32_str(ui_textinput_get_text(&in_tc), 0xFF4488FF);
-                nt++;
-                prev_ts = (i16)(nt - 1);
-                rebuild_t = true;
-            }
-        }
-        if (act_td.ok && ts >= 0 && (u32)ts < nt && nt > 1)
-        {
-            act_td.ok = false;
-            for (u32 i = (u32)ts; i + 1 < nt; i++) { tris[i] = tris[i + 1]; }
-            nt--;
-            if (prev_ts >= (i16)nt) { prev_ts = (i16)(nt - 1); }
-            rebuild_t = true;
-        }
-
-        if (rebuild_v)
-        {
-            for (u32 i = 0; i < nv; i++)
-            {
-                snprintf(v_labels[i], sizeof(v_labels[i]), "V%u: %d,%d,%d",
-                         i, (int)verts[i].x, (int)verts[i].y, (int)verts[i].z);
-                v_ptrs[i] = v_labels[i];
-            }
-            ui_listbox_set_items(&lb_v, v_ptrs, (uint16_t)nv);
-            lb_v.listbox.selected = prev_vs;
-        }
-        if (rebuild_t)
-        {
-            for (u32 i = 0; i < nt; i++)
-            {
-                snprintf(t_labels[i], sizeof(t_labels[i]), "T%u: %u,%u,%u #%06X",
-                         i, tris[i].i0, tris[i].i1, tris[i].i2, tris[i].color & 0xFFFFFFu);
-                t_ptrs[i] = t_labels[i];
-            }
-            ui_listbox_set_items(&lb_t, t_ptrs, (uint16_t)nt);
-            lb_t.listbox.selected = prev_ts;
-        }
-        ui_panel_draw(&panel);
-    }
-
-    win_modal_result(modal, ctx.ok ? 1 : 0);
-    if (!ctx.ok)
+    if (!m.ctx.ok)
     {
         return;
     }
 
     _asset_delete_span(state, buf, anchor_row);
     u32 ins = anchor_row;
-    doc_emit_mesh_block(state, buf, &ins, name, nv, nt, verts, tris);
+    doc_emit_mesh_block(state, buf, &ins, name, m.nv, m.nt, verts, tris);
     _asset_finish_edit(state, buf, anchor_row);
 }
 
@@ -7404,7 +7028,6 @@ bool doc_insert_line_at(void *context, doc_buffer_t *buf,
     if (len > 0)
     {
         memcpy(ln->text, text, len);
-        memset(ln->fg, COLOR_INPUT, len);
         ln->len = len;
     }
     _doc_ensure_lines_cap(buf, buf->line_count + 1);
@@ -7419,16 +7042,9 @@ bool doc_insert_line_at(void *context, doc_buffer_t *buf,
     {
         buf->cursor_row++;
     }
-    if (state && row > 0)
+    if (state)
     {
-        _bp_adjust_lines(state, row - 1, +1);
-    }
-    else if (state && row == 0 && state->debug_session)
-    {
-        for (u32 i = 0; i < state->debug_session->bp_count; i++)
-        {
-            state->debug_session->breakpoints[i].line++;
-        }
+        _bp_shift_buf(state, buf, row, +1);
     }
     buf->modified = 1;
     return true;
@@ -7767,6 +7383,28 @@ static void _asset_delete_block(paradise_state_t *s, doc_buffer_t *buf)
     doc_sel_clear(buf);
 }
 
+typedef struct {
+    doc_buffer_t *buf;
+    ui_widget_t  *input;
+    char         *def_name;
+    u32           def_cap;
+    i16           prev_sel;
+} ctrl_r_sel_ctx_t;
+
+static void _ctrl_r_on_select(ui_widget_t *w, void *ctx)
+{
+    ctrl_r_sel_ctx_t *rc = (ctrl_r_sel_ctx_t *)ctx;
+    i16 cur_sel = ui_listbox_get_selected(w);
+    if (rc && cur_sel != rc->prev_sel && cur_sel >= 0)
+    {
+        rc->prev_sel = cur_sel;
+        const char *base = (cur_sel == 0) ? "spr"
+                         : (cur_sel == 3) ? "wave" : "mesh";
+        _make_unique_asset_name(rc->buf, base, rc->def_name, rc->def_cap);
+        ui_textinput_set_text(rc->input, rc->def_name);
+    }
+}
+
 static void _ctrl_r_modal(paradise_state_t *s, doc_buffer_t *buf)
 {
     if (!s || !buf || !s->editor_window || !s->editor_window->canvas)
@@ -7786,37 +7424,28 @@ static void _ctrl_r_modal(paradise_state_t *s, doc_buffer_t *buf)
     uint16_t inner_w = 34 * UI_GLYPH_W;
     uint16_t list_h = 4 * UI_ROW_H + 2 * UI_BORDER_WIDTH;
     uint16_t btn_h = (uint16_t)(UI_GLYPH_H + 2 * UI_PAD + 2);
-    uint16_t btn_ok_w = (uint16_t)(8 * UI_GLYPH_W);
-    uint16_t btn_cancel_w = (uint16_t)(8 * UI_GLYPH_W);
     uint16_t modal_w = inner_w + 2 * margin;
     uint16_t client_h = (uint16_t)(margin + UI_GLYPH_H + gap + list_h + gap
                                    + UI_GLYPH_H + gap + btn_h + gap + btn_h + margin);
 
     window_t *modal = win_create_modal(modal_w, client_h, "Insert Living Asset");
-    if (!modal)
+    if (!modal || !modal->canvas)
     {
-        return;
-    }
-    canvas_t *cvs = modal->canvas;
-    if (!cvs)
-    {
-        win_modal_result(modal, 0);
+        if (modal) { win_modal_result(modal, 0); }
         return;
     }
 
     goto_line_ctx_t ctx;
-    ctx.ok = false;
-    ctx.cancel = false;
+    memset(&ctx, 0, sizeof(ctx));
 
     ui_panel_t panel;
-    ui_widget_t lbl_type;
-    ui_widget_t listbox;
-    ui_widget_t lbl_name;
-    ui_widget_t input;
-    ui_widget_t btn_ok;
-    ui_widget_t btn_cancel;
+    ui_widget_t lbl_type, listbox, lbl_name, input, btn_ok, btn_cancel;
+    char def_name[48];
+    _make_unique_asset_name(buf, "spr", def_name, sizeof(def_name));
 
-    ui_panel_init(&panel, cvs, 0xFF2D2D2D);
+    ctrl_r_sel_ctx_t sel_ctx = { buf, &input, def_name, sizeof(def_name), 0 };
+
+    ui_panel_init(&panel, modal->canvas, 0xFF2D2D2D);
     int16_t cy = (int16_t)margin;
 
     ui_label_init(&lbl_type, (int16_t)margin, cy, "Asset Type:", 0xFFCCCCCC);
@@ -7825,92 +7454,30 @@ static void _ctrl_r_modal(paradise_state_t *s, doc_buffer_t *buf)
 
     ui_listbox_init(&listbox, (int16_t)margin, cy, inner_w, list_h);
     ui_listbox_set_items(&listbox, presets, 4);
+    listbox.listbox.on_select = _ctrl_r_on_select;
+    listbox.listbox.ctx = &sel_ctx;
     ui_panel_add(&panel, &listbox);
     cy += (int16_t)(list_h + gap);
 
-    ui_label_init(&lbl_name, (int16_t)margin, cy, "Variable Name:", 0xFFCCCCCC);
-    ui_panel_add(&panel, &lbl_name);
-    cy += (int16_t)(UI_GLYPH_H + gap);
+    _modal_add_field(&panel, &lbl_name, &input, (int16_t)margin, &cy,
+                     inner_w, 32, gap, btn_h, "Variable Name:", def_name);
+    _modal_add_ok_cancel(&panel, modal->canvas, &btn_ok, &btn_cancel,
+                         margin, gap, (uint16_t)(8 * UI_GLYPH_W), btn_h, "Insert", &ctx);
 
-    char def_name[48];
-    _make_unique_asset_name(buf, "spr", def_name, sizeof(def_name));
-    ui_textinput_init(&input, (int16_t)margin, cy, inner_w, 32);
-    ui_textinput_set_text(&input, def_name);
-    ui_panel_add(&panel, &input);
+    _modal_run_simple(modal, s->editor_window, &panel, &ctx, true);
 
-    int16_t btn_y = (int16_t)(cvs->h - margin) - (int16_t)btn_h;
-    int16_t btn_cancel_x = (int16_t)(cvs->w - margin) - (int16_t)btn_cancel_w;
-    int16_t btn_ok_x = btn_cancel_x - (int16_t)gap - (int16_t)btn_ok_w;
-
-    ui_button_init(&btn_ok, btn_ok_x, btn_y, btn_ok_w, btn_h,
-                   "Insert", _gl_ok_click, &ctx);
-    ui_panel_add(&panel, &btn_ok);
-
-    ui_button_init(&btn_cancel, btn_cancel_x, btn_y, btn_cancel_w, btn_h,
-                   "Cancel", _gl_cancel_click, &ctx);
-    ui_panel_add(&panel, &btn_cancel);
-
-    ui_panel_draw(&panel);
-
-    task_t *self = task_current();
-    i16 prev_sel = 0;
-    bool done = false;
-    while (!done)
+    if (ctx.ok)
     {
-        if (modal->modal_done)
+        i16 chosen = ui_listbox_get_selected(&listbox);
+        if (chosen >= 0)
         {
-            done = true;
-            continue;
+            char final_name[48];
+            const char *raw_name = ui_textinput_get_text(&input);
+            strncpy(final_name, (raw_name && raw_name[0]) ? raw_name : def_name,
+                    sizeof(final_name) - 1);
+            final_name[sizeof(final_name) - 1] = '\0';
+            _insert_asset_block(s, buf, (i32)chosen, final_name);
         }
-        event_t ev = event_poll(&self->events);
-        if (ev.type == EV_NONE)
-        {
-            task_sleep();
-            continue;
-        }
-        if (ev.type == EV_KEY_PRESS)
-        {
-            if (ev.key.scancode == SC_ESCAPE)
-            {
-                done = true;
-                continue;
-            }
-            if (ev.key.scancode == SC_ENTER)
-            {
-                ctx.ok = true;
-                done = true;
-                continue;
-            }
-        }
-        ui_panel_handle_event(&panel, &ev);
-        i16 cur_sel = ui_listbox_get_selected(&listbox);
-        if (cur_sel != prev_sel && cur_sel >= 0)
-        {
-            prev_sel = cur_sel;
-            const char *base = (cur_sel == 0) ? "spr"
-                             : (cur_sel == 3) ? "wave" : "mesh";
-            _make_unique_asset_name(buf, base, def_name, sizeof(def_name));
-            ui_textinput_set_text(&input, def_name);
-        }
-        ui_panel_draw(&panel);
-        if (ctx.ok || ctx.cancel)
-        {
-            done = true;
-        }
-    }
-
-    i16 chosen = ui_listbox_get_selected(&listbox);
-    char final_name[48];
-    const char *raw_name = ui_textinput_get_text(&input);
-    strncpy(final_name, (raw_name && raw_name[0]) ? raw_name : def_name,
-            sizeof(final_name) - 1);
-    final_name[sizeof(final_name) - 1] = '\0';
-
-    win_modal_result(modal, ctx.ok ? 1 : 0);
-
-    if (ctx.ok && chosen >= 0)
-    {
-        _insert_asset_block(s, buf, (i32)chosen, final_name);
     }
 }
 
@@ -8039,28 +7606,47 @@ static void _run_chip_entry(void)
     }
 }
 
-static void _output_panel_render(paradise_state_t *state, canvas_t *cvs)
+static bool _output_panel_bounds(paradise_state_t *state, canvas_t *cvs,
+                                 u32 *out_start_row, u32 *out_oh)
 {
     if (!state || !state->output_panel_open || !cvs)
     {
-        return;
+        return false;
     }
     u32 total_rows = cvs->h / FONT_CELL_H;
-    u32 vis_cols = cvs->w / FONT_CELL_W;
     u32 oh = _output_panel_height(state, cvs);
-    if (oh == 0)
-    {
-        return;
-    }
     bool show_dbg = (state->debug_stopped_line > 0
                      && _tab_is_debug_active(state, state->active_buf));
     u32 dbg_h = show_dbg ? _dbg_panel_height(cvs) : 0;
     u32 bottom_reserved = (dbg_h > 0) ? dbg_h : 1;
-    if (total_rows <= oh + bottom_reserved)
+    if (oh == 0 || total_rows <= oh + bottom_reserved)
+    {
+        return false;
+    }
+    *out_start_row = total_rows - bottom_reserved - oh;
+    *out_oh = oh;
+    return true;
+}
+
+static u32 _output_line_end(const paradise_state_t *state, u32 start)
+{
+    u32 end = start;
+    while (end < state->output_len && state->output_buf[end] != '\n')
+    {
+        end++;
+    }
+    return end;
+}
+
+static void _output_panel_render(paradise_state_t *state, canvas_t *cvs)
+{
+    u32 start_row = 0;
+    u32 oh = 0;
+    if (!_output_panel_bounds(state, cvs, &start_row, &oh))
     {
         return;
     }
-    u32 start_row = total_rows - bottom_reserved - oh;
+    u32 vis_cols = cvs->w / FONT_CELL_W;
 
     color_t bg = 0xFF141E1A;
     color_t hdr_bg = 0xFF1E322A;
@@ -8090,11 +7676,7 @@ static void _output_panel_render(paradise_state_t *state, canvas_t *cvs)
     {
         u32 row = start_row + 1 + (li - first_line);
         u32 p = line_starts[li];
-        u32 end = p;
-        while (end < state->output_len && state->output_buf[end] != '\n')
-        {
-            end++;
-        }
+        u32 end = _output_line_end(state, p);
         bool is_err = doc_str_contains_lit(state->output_buf + p, end - p, "error:")
                    || doc_str_contains_lit(state->output_buf + p, end - p, "runtime exception");
         color_t fg = is_err ? 0xFFFF7777 : 0xFFCCCCCC;
@@ -8116,21 +7698,12 @@ static bool _output_panel_handle_click(paradise_state_t *state, doc_buffer_t *bu
                                        canvas_t *cvs, u32 click_grid,
                                        u32 click_col, u32 vis_rows)
 {
-    if (!state || !state->output_panel_open || !cvs)
+    u32 start_row = 0;
+    u32 oh = 0;
+    if (!_output_panel_bounds(state, cvs, &start_row, &oh))
     {
         return false;
     }
-    u32 total_rows = cvs->h / FONT_CELL_H;
-    u32 oh = _output_panel_height(state, cvs);
-    bool show_dbg = (state->debug_stopped_line > 0
-                     && _tab_is_debug_active(state, state->active_buf));
-    u32 dbg_h = show_dbg ? _dbg_panel_height(cvs) : 0;
-    u32 bottom_reserved = (dbg_h > 0) ? dbg_h : 1;
-    if (oh == 0 || total_rows <= oh + bottom_reserved)
-    {
-        return false;
-    }
-    u32 start_row = total_rows - bottom_reserved - oh;
     if (click_grid < start_row || click_grid >= start_row + oh)
     {
         return false;
@@ -8158,11 +7731,7 @@ static bool _output_panel_handle_click(paradise_state_t *state, doc_buffer_t *bu
     }
 
     u32 p = line_starts[li];
-    u32 end = p;
-    while (end < state->output_len && state->output_buf[end] != '\n')
-    {
-        end++;
-    }
+    u32 end = _output_line_end(state, p);
     /* Parse "<file>:<line>: ..." */
     u32 len = end - p;
     char path[256];
@@ -8505,6 +8074,15 @@ static void _tabs_render(paradise_state_t *s, canvas_t *cvs, u32 vis_cols)
     }
 }
 
+static void _bar_emit(canvas_t *cvs, u32 *col, u32 max_col, u32 row,
+                      const char *s, color_t fg, color_t bg)
+{
+    while (*s && *col < max_col)
+    {
+        canvas_glyph(cvs, (*col)++, row, (u8)*s++, fg, bg);
+    }
+}
+
 static void _editor_render(doc_buffer_t *buf, canvas_t *canvas)
 {
     paradise_state_t *state = (paradise_state_t *)task_current()->proc_data;
@@ -8591,42 +8169,22 @@ static void _editor_render(doc_buffer_t *buf, canvas_t *canvas)
         {
             /* breakpoint marker: red if enabled, dim grey if disabled */
             color_t bp_col = is_bp ? COL_RED : 0xFF555555;
-            canvas_glyph(canvas, 0, row, '*', bp_col, COL_BLACK);
-            /* draw line number in columns 1-4 */
-            char digits[5];
-            for (i32 i = 0; i < 4; i++)
-            {
-                digits[i] = ' ';
-            }
-            u32 n = line_num_1;
-            i32 pos = 3;
-            if (n == 0)
-            {
-                digits[3] = '0';
-            }
-            else
-            {
-                while (n > 0 && pos >= 0)
-                {
-                    digits[pos--] = (char)('0' + (n % 10));
-                    n /= 10;
-                }
-            }
-            for (u32 c = 0; c < 4; c++)
-            {
-                canvas_glyph(canvas, c + 1, row, (u8)digits[c], bp_col, COL_BLACK);
-            }
-            canvas_glyph(canvas, 5, row, ' ', bp_col, COL_BLACK);
+            _gutter_draw_num(canvas, row, '*', line_num_1, bp_col, COL_BLACK);
         }
         else
         {
             /* normal line number */
             color_t gutter_fg = 0xFF555555;  /* dim grey */
-            _gutter_draw_num(canvas, row, line_num_1, gutter_fg, COL_BLACK);
+            _gutter_draw_num(canvas, row, 0, line_num_1, gutter_fg, COL_BLACK);
         }
 
-        /* syntax highlight before drawing */
-        _editor_highlight_line(ln);
+        /* syntax highlight into stack buffer (heap fallback only for lines > 512 chars) */
+        u8 fg_stack[512];
+        u8 *fg_buf = (ln->len > sizeof(fg_stack)) ? (u8 *)malloc(ln->len) : fg_stack;
+        if (fg_buf)
+        {
+            _editor_highlight_line(ln, fg_buf);
+        }
 
         /* pre-scan find matches and comment action chips on this line */
         u32 find_matches[64];
@@ -8655,7 +8213,7 @@ static void _editor_render(doc_buffer_t *buf, canvas_t *canvas)
         color_t line_bg = is_stop ? 0xFF333300 : COL_BLACK;
         for (u32 col = 0; col < text_cols && col < ln->len; col++)
         {
-            color_t fg = _fg_to_rgb(ln->fg[col]);
+            color_t fg = _fg_to_rgb(fg_buf ? fg_buf[col] : SYN_DEFAULT);
             bool in_sel = false;
             if (buf->sel_active)
             {
@@ -8743,6 +8301,10 @@ static void _editor_render(doc_buffer_t *buf, canvas_t *canvas)
                 canvas_glyph(canvas, col + GUTTER_COLS, row, (u8)ln->text[col], fg, line_bg);
             }
         }
+        if (fg_buf && fg_buf != fg_stack)
+        {
+            free(fg_buf);
+        }
 
         /* drawer collapse badge or asset fold badge after line text */
         if (ln->drawer_kind != ED_DRAWER_NONE)
@@ -8820,85 +8382,41 @@ static void _editor_render(doc_buffer_t *buf, canvas_t *canvas)
         }
 
         u32 col = 1;
-
-        /* filename or [untitled] */
         const char *fname = buf->filename[0] ? buf->filename : "[untitled]";
-        while (*fname && col < vis_cols - 1)
+        _bar_emit(canvas, &col, vis_cols > 0 ? vis_cols - 1 : 0,
+                  bar_row, fname, bar_fg, bar_bg);
+
+        if (buf->modified && col + 2 < vis_cols)
         {
-            canvas_glyph(canvas, col++, bar_row, (u8)*fname, bar_fg, bar_bg);
-            fname++;
+            canvas_glyph(canvas, col++, bar_row, ' ', bar_fg, bar_bg);
+            canvas_glyph(canvas, col++, bar_row, '*', 0xFFFF8888, bar_bg);
         }
 
-        /* modified indicator */
-        if (buf->modified)
-        {
-            if (col + 2 < vis_cols)
-            {
-                canvas_glyph(canvas, col++, bar_row, ' ', bar_fg, bar_bg);
-                canvas_glyph(canvas, col++, bar_row, '*', 0xFFFF8888, bar_bg);
-            }
-        }
-
-        /* spacer */
         col += 2;
+        char ln_num[16], col_num[16];
+        snprintf(ln_num, sizeof(ln_num), "%u", buf->cursor_row + 1);
+        snprintf(col_num, sizeof(col_num), "%u", buf->cursor_col + 1);
+        _bar_emit(canvas, &col, vis_cols, bar_row, "Ln ", bar_fg, bar_bg);
+        _bar_emit(canvas, &col, vis_cols, bar_row, ln_num, acc_fg, bar_bg);
+        _bar_emit(canvas, &col, vis_cols, bar_row, ", Col ", bar_fg, bar_bg);
+        _bar_emit(canvas, &col, vis_cols, bar_row, col_num, acc_fg, bar_bg);
 
-        /* Ln X, Col Y */
-        {
-            char num[16];
-            const char *p;
-            for (p = "Ln "; *p && col < vis_cols; p++)
-            {
-                canvas_glyph(canvas, col++, bar_row, (u8)*p, bar_fg, bar_bg);
-            }
-            snprintf(num, sizeof(num), "%u", buf->cursor_row + 1);
-            for (p = num; *p && col < vis_cols; p++)
-            {
-                canvas_glyph(canvas, col++, bar_row, (u8)*p, acc_fg, bar_bg);
-            }
-            for (p = ", Col "; *p && col < vis_cols; p++)
-            {
-                canvas_glyph(canvas, col++, bar_row, (u8)*p, bar_fg, bar_bg);
-            }
-            snprintf(num, sizeof(num), "%u", buf->cursor_col + 1);
-            for (p = num; *p && col < vis_cols; p++)
-            {
-                canvas_glyph(canvas, col++, bar_row, (u8)*p, acc_fg, bar_bg);
-            }
-        }
+        col += 3;
+        const char *hints = (state && state->status_msg[0])
+                          ? state->status_msg
+                          : "F4 Run | F5 Debug | F9 BP | ^+C Break";
+        color_t hint_fg = (state && state->status_msg[0]) ? acc_fg : 0xFF666666;
+        _bar_emit(canvas, &col, vis_cols > 15 ? vis_cols - 15 : 0,
+                  bar_row, hints, hint_fg, bar_bg);
 
-        /* F-key hints / transient status message (center of bar) */
+        char cnt[16];
+        int p = snprintf(cnt, sizeof(cnt), "%u", buf->line_count);
+        i32 start_col = (i32)vis_cols - (p + 6) - 1;
+        if (start_col > (i32)col)
         {
-            const char *hints = (state && state->status_msg[0])
-                              ? state->status_msg
-                              : "F4 Run | F5 Debug | F9 BP | ^+C Break";
-            col += 3;
-            color_t hint_fg = (state && state->status_msg[0]) ? acc_fg : 0xFF666666;
-            while (*hints && col < vis_cols - 15)
-            {
-                canvas_glyph(canvas, col++, bar_row, (u8)*hints, hint_fg, bar_bg);
-                hints++;
-            }
-        }
-
-        /* right-aligned: line count */
-        {
-            char cnt[16];
-            int p = snprintf(cnt, sizeof(cnt), "%u", buf->line_count);
-            const char *suffix = " lines";
-            i32 slen = 6;
-            i32 start_col = (i32)vis_cols - (p + slen) - 1;
-            if (start_col > (i32)col)
-            {
-                u32 sc = (u32)start_col;
-                for (i32 i = 0; i < p && sc < vis_cols; i++)
-                {
-                    canvas_glyph(canvas, sc++, bar_row, (u8)cnt[i], acc_fg, bar_bg);
-                }
-                for (i32 i = 0; i < slen && sc < vis_cols; i++)
-                {
-                    canvas_glyph(canvas, sc++, bar_row, (u8)suffix[i], bar_fg, bar_bg);
-                }
-            }
+            u32 sc = (u32)start_col;
+            _bar_emit(canvas, &sc, vis_cols, bar_row, cnt, acc_fg, bar_bg);
+            _bar_emit(canvas, &sc, vis_cols, bar_row, " lines", bar_fg, bar_bg);
         }
     }
 
@@ -8934,12 +8452,25 @@ static void _dbg_draw_i64(canvas_t *cvs, u32 *col, u32 row, i64 val, color_t fg,
     *col += (u32)(n > 0 ? n : 0);
 }
 
-static void _dbg_draw_hex64(canvas_t *cvs, u32 *col, u32 row, u64 val, color_t fg, color_t bg)
+static void _dbg_draw_hex_n(canvas_t *cvs, u32 *col, u32 row, u64 val,
+                            u32 nibbles, color_t fg, color_t bg)
 {
-    char buf[24];
-    snprintf(buf, sizeof(buf), "0x%016llX", (unsigned long long)val);
+    char buf[19];
+    const char *hex = "0123456789ABCDEF";
+    if (nibbles == 0 || nibbles > 16)
+    {
+        nibbles = 16;
+    }
+    buf[0] = '0';
+    buf[1] = 'x';
+    for (u32 i = 0; i < nibbles; i++)
+    {
+        u32 shift = (nibbles - 1 - i) * 4;
+        buf[2 + i] = hex[(val >> shift) & 0xF];
+    }
+    buf[2 + nibbles] = '\0';
     _dbg_draw_str(cvs, *col, row, buf, fg, bg);
-    *col += 18;
+    *col += 2 + nibbles;
 }
 
 static u32 _dbg_panel_body_rows(canvas_t *cvs)
@@ -9463,112 +8994,9 @@ typedef struct {
     char           label[24];  /* "[idx]" storage for array elements */
 } dbg_walk_item_t;
 
-static u32 _dbg_count_struct_items(paradise_state_t *ps, hash_class_t *cls,
-                                   void *addr, u32 depth);
 static u32 _dbg_walk_struct(paradise_state_t *ps, hash_class_t *cls, void *addr,
                             u32 depth, u32 *flat_idx, i32 target_idx,
                             dbg_walk_item_t *out);
-
-static u32 _dbg_count_array_items(paradise_state_t *ps, hash_class_t *cls,
-                                  void *addr, u32 elem_count, u32 depth)
-{
-    if (!cls || !addr || elem_count == 0 || depth >= DBG_MAX_EXPAND_DEPTH)
-    {
-        return 0;
-    }
-    u32 show = (elem_count > DBG_ARRAY_EXPAND_CAP) ? DBG_ARRAY_EXPAND_CAP : elem_count;
-    u64 elem_sz = (cls->size > 0) ? (u64)cls->size : 8;
-    u32 count = 0;
-
-    for (u32 i = 0; i < show; i++)
-    {
-        void *eaddr = (void *)((u8 *)addr + (u64)i * elem_sz);
-        if (!_dbg_addr_is_safe_ram((u64)(uintptr_t)eaddr, elem_sz))
-        {
-            break;
-        }
-        count++;
-        if (_dbg_is_expandable(cls, eaddr, 0) && _dbg_is_expanded(ps, eaddr, depth))
-        {
-            count += _dbg_count_struct_items(ps, cls, eaddr, depth + 1);
-        }
-    }
-    return count;
-}
-
-/*
- * _dbg_count_struct_items -- recursively count how many items an expanded struct
- * contributes (its members, plus recursively expanded sub-structs/arrays).
- */
-static u32 _dbg_count_struct_items(paradise_state_t *ps, hash_class_t *cls,
-                                   void *addr, u32 depth)
-{
-    if (!cls || depth >= DBG_MAX_EXPAND_DEPTH)
-    {
-        return 0;
-    }
-    hash_class_t *sc = _dbg_struct_class(cls);
-    if (!sc)
-    {
-        return 0;
-    }
-    void *struct_addr = _dbg_deref_struct_addr(cls, addr);
-    if (!struct_addr)
-    {
-        return 0;
-    }
-
-    u32 count = 0;
-    member_lst_t *m = sc->member_lst;
-    while (m)
-    {
-        if (m->flags & MLF_FUN)
-        {
-            m = m->next;
-            continue;
-        }
-        count++;
-        void *maddr = _dbg_member_data_addr(struct_addr, m);
-        u32 melem = _dbg_dim_elem_count(&m->dim);
-        if (maddr && _dbg_is_expandable(m->member_class, maddr, melem)
-            && _dbg_is_expanded(ps, maddr, depth))
-        {
-            if (melem > 0)
-            {
-                count += _dbg_count_array_items(ps, m->member_class, maddr, melem, depth + 1);
-            }
-            else
-            {
-                count += _dbg_count_struct_items(ps, m->member_class, maddr, depth + 1);
-            }
-        }
-        m = m->next;
-    }
-    return count;
-}
-
-/*
- * _dbg_count_var_items -- count items for one variable: 1 for the variable itself,
- * plus recursively expanded struct members or array elements.
- */
-static u32 _dbg_count_var_items(paradise_state_t *ps, hash_class_t *cls,
-                                void *addr, u32 elem_count)
-{
-    u32 count = 1;
-    if (cls && addr && _dbg_is_expandable(cls, addr, elem_count)
-        && _dbg_is_expanded(ps, addr, 0))
-    {
-        if (elem_count > 0)
-        {
-            count += _dbg_count_array_items(ps, cls, addr, elem_count, 1);
-        }
-        else
-        {
-            count += _dbg_count_struct_items(ps, cls, addr, 1);
-        }
-    }
-    return count;
-}
 
 static u32 _dbg_walk_array(paradise_state_t *ps, hash_class_t *cls, void *addr,
                            u32 elem_count, u32 depth, u32 *flat_idx,
@@ -9691,27 +9119,69 @@ static u32 _dbg_walk_struct(paradise_state_t *ps, hash_class_t *cls, void *addr,
     return visited;
 }
 
-/*
- * _dbg_walk_item -- resolve flat item_idx to a walk info struct.
- */
-static bool _dbg_walk_item(paradise_state_t *ps, debug_session_t *ds,
-                           debug_info_t *di, u32 item_idx, dbg_walk_item_t *out)
+static bool _dbg_walk_var(paradise_state_t *ps, const char *name,
+                          hash_class_t *cls, void *vaddr, u8 scope, u32 elem_cnt,
+                          u32 *fidx, i32 target_idx, dbg_walk_item_t *out)
 {
-    if (!out)
+    if (target_idx >= 0 && (i32)*fidx == target_idx && out)
     {
-        return false;
+        out->name = name;
+        out->cls = cls;
+        out->addr = vaddr;
+        out->depth = 0;
+        out->is_header = false;
+        out->scope = scope;
+        out->elem_count = elem_cnt;
+        return true;
     }
-    memset(out, 0, sizeof(*out));
+    (*fidx)++;
+
+    if (cls && vaddr && _dbg_is_expandable(cls, vaddr, elem_cnt)
+        && _dbg_is_expanded(ps, vaddr, 0))
+    {
+        if (elem_cnt > 0)
+        {
+            _dbg_walk_array(ps, cls, vaddr, elem_cnt, 1, fidx, target_idx, out);
+        }
+        else
+        {
+            _dbg_walk_struct(ps, cls, vaddr, 1, fidx, target_idx, out);
+        }
+        if (target_idx >= 0 && out && out->name)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * _dbg_walk_tree -- unified tree walker & counter.
+ * Pass target_idx = -1, out = NULL to count total visible items without allocating.
+ */
+static u32 _dbg_walk_tree(paradise_state_t *ps, debug_session_t *ds,
+                          debug_info_t *di, i32 target_idx,
+                          dbg_walk_item_t *out, bool *found)
+{
+    if (out)
+    {
+        memset(out, 0, sizeof(*out));
+    }
+    if (found)
+    {
+        *found = false;
+    }
 
     u32 fidx = 0;
 
     /* Locals header at position 0 */
-    if (item_idx == fidx)
+    if (target_idx >= 0 && (i32)fidx == target_idx && out)
     {
         out->name = "Locals";
         out->is_header = true;
         out->scope = 'L';
-        return true;
+        if (found) { *found = true; }
+        return fidx;
     }
     fidx++;
 
@@ -9729,49 +9199,24 @@ static bool _dbg_walk_item(paradise_state_t *ps, debug_session_t *ds,
             }
             void *vaddr = _dbg_local_data_addr(ds, dv);
             u32 velem = _dbg_dim_elem_count(&dv->dim);
-
-            if (item_idx == fidx)
+            if (_dbg_walk_var(ps, dv->name, dv->var_class, vaddr,
+                              (dv->flags & MLF_PARAM) ? 'P' : 'L',
+                              velem, &fidx, target_idx, out))
             {
-                out->name = dv->name;
-                out->cls = dv->var_class;
-                out->addr = vaddr;
-                out->depth = 0;
-                out->is_header = false;
-                out->scope = (dv->flags & MLF_PARAM) ? 'P' : 'L';
-                out->elem_count = velem;
-                return true;
-            }
-            fidx++;
-
-            if (dv->var_class && vaddr
-                && _dbg_is_expandable(dv->var_class, vaddr, velem)
-                && _dbg_is_expanded(ps, vaddr, 0))
-            {
-                if (velem > 0)
-                {
-                    _dbg_walk_array(ps, dv->var_class, vaddr, velem, 1,
-                                    &fidx, (i32)item_idx, out);
-                }
-                else
-                {
-                    _dbg_walk_struct(ps, dv->var_class, vaddr, 1,
-                                     &fidx, (i32)item_idx, out);
-                }
-                if (out->name)
-                {
-                    return true;
-                }
+                if (found) { *found = true; }
+                return fidx;
             }
         }
     }
 
     /* Globals header */
-    if (item_idx == fidx)
+    if (target_idx >= 0 && (i32)fidx == target_idx && out)
     {
         out->name = "Globals";
         out->is_header = true;
         out->scope = 'G';
-        return true;
+        if (found) { *found = true; }
+        return fidx;
     }
     fidx++;
 
@@ -9786,45 +9231,28 @@ static bool _dbg_walk_item(paradise_state_t *ps, debug_session_t *ds,
             {
                 continue;
             }
-            void *vaddr = gv->data_addr;
-            u32 gelem = gv->dim_cnt;
-
-            if (item_idx == fidx)
+            if (_dbg_walk_var(ps, gv->str, gv->var_class, gv->data_addr,
+                              'G', gv->dim_cnt, &fidx, target_idx, out))
             {
-                out->name = gv->str;
-                out->cls = gv->var_class;
-                out->addr = vaddr;
-                out->depth = 0;
-                out->is_header = false;
-                out->scope = 'G';
-                out->elem_count = gelem;
-                return true;
-            }
-            fidx++;
-
-            if (gv->var_class && vaddr
-                && _dbg_is_expandable(gv->var_class, vaddr, gelem)
-                && _dbg_is_expanded(ps, vaddr, 0))
-            {
-                if (gelem > 0)
-                {
-                    _dbg_walk_array(ps, gv->var_class, vaddr, gelem, 1,
-                                    &fidx, (i32)item_idx, out);
-                }
-                else
-                {
-                    _dbg_walk_struct(ps, gv->var_class, vaddr, 1,
-                                     &fidx, (i32)item_idx, out);
-                }
-                if (out->name)
-                {
-                    return true;
-                }
+                if (found) { *found = true; }
+                return fidx;
             }
         }
     }
 
-    return false;
+    return fidx;
+}
+
+static bool _dbg_walk_item(paradise_state_t *ps, debug_session_t *ds,
+                           debug_info_t *di, u32 item_idx, dbg_walk_item_t *out)
+{
+    if (!out)
+    {
+        return false;
+    }
+    bool found = false;
+    _dbg_walk_tree(ps, ds, di, (i32)item_idx, out, &found);
+    return found;
 }
 
 static void _dbg_rebuild_globals_cache(paradise_state_t *ps, debug_session_t *ds)
@@ -9919,42 +9347,7 @@ static hash_glbl_var_t *_dbg_global_at(paradise_state_t *ps, debug_session_t *ds
 static u32 _dbg_panel_total_items(debug_session_t *ds, debug_info_t *di,
                                   paradise_state_t *ps)
 {
-    u32 total = 1; /* Locals header */
-
-    u32 local_count = di ? di->var_count : 0;
-    u32 stop_ln = ds ? ds->stopped_line : 0;
-    if (!ps || !ps->locals_collapsed)
-    {
-        for (u32 li = 0; li < local_count; li++)
-        {
-            debug_var_t *dv = &di->vars[li];
-            if (!_dbg_var_in_scope(dv, stop_ln))
-            {
-                continue;
-            }
-            void *vaddr = _dbg_local_data_addr(ds, dv);
-            u32 velem = _dbg_dim_elem_count(&dv->dim);
-            total += _dbg_count_var_items(ps, dv->var_class, vaddr, velem);
-        }
-    }
-
-    total++; /* Globals header */
-
-    if (!ps || !ps->globals_collapsed)
-    {
-        u32 gcnt = _dbg_global_count(ps, ds);
-        for (u32 gi = 0; gi < gcnt; gi++)
-        {
-            hash_glbl_var_t *gv = _dbg_global_at(ps, ds, gi);
-            if (!gv)
-            {
-                continue;
-            }
-            total += _dbg_count_var_items(ps, gv->var_class, gv->data_addr, gv->dim_cnt);
-        }
-    }
-
-    return total;
+    return _dbg_walk_tree(ps, ds, di, -1, (0), (0));
 }
 
 static void _dbg_panel_clamp(paradise_state_t *state, canvas_t *cvs,
@@ -10052,27 +9445,6 @@ static void _dbg_draw_str_preview(canvas_t *cvs, u32 *col, u32 row,
     (*col)++;
 }
 
-static void _dbg_draw_hex_n(canvas_t *cvs, u32 *col, u32 row, u64 val,
-                            u32 nibbles, color_t fg, color_t bg)
-{
-    char buf[19];
-    const char *hex = "0123456789ABCDEF";
-    if (nibbles == 0 || nibbles > 16)
-    {
-        nibbles = 16;
-    }
-    buf[0] = '0';
-    buf[1] = 'x';
-    for (u32 i = 0; i < nibbles; i++)
-    {
-        u32 shift = (nibbles - 1 - i) * 4;
-        buf[2 + i] = hex[(val >> shift) & 0xF];
-    }
-    buf[2 + nibbles] = '\0';
-    _dbg_draw_str(cvs, *col, row, buf, fg, bg);
-    *col += 2 + nibbles;
-}
-
 static void _dbg_draw_mmio_guard(canvas_t *cvs, u32 *col, u32 row,
                                  paradise_state_t *ps, debug_session_t *ds,
                                  u64 mmio_addr, u32 width,
@@ -10081,7 +9453,7 @@ static void _dbg_draw_mmio_guard(canvas_t *cvs, u32 *col, u32 row,
     u64 sampled_val = 0;
     _dbg_draw_str(cvs, *col, row, "[MMIO @ ", type_fg, bg);
     *col += 8;
-    _dbg_draw_hex64(cvs, col, row, mmio_addr, val_fg, bg);
+    _dbg_draw_hex_n(cvs, col, row, mmio_addr, 16, val_fg, bg);
     if (_dbg_mmio_sample_find(ps, ds, mmio_addr, width, &sampled_val))
     {
         _dbg_draw_str(cvs, *col, row, " = ", type_fg, bg);
@@ -10133,7 +9505,7 @@ static void _dbg_panel_draw_value(canvas_t *cvs, u32 *col, u32 row,
         {
             _dbg_draw_str(cvs, *col, row, "@ ", type_fg, bg);
             *col += 2;
-            _dbg_draw_hex64(cvs, col, row, (u64)(uintptr_t)addr, val_fg, bg);
+            _dbg_draw_hex_n(cvs, col, row, (u64)(uintptr_t)addr, 16, val_fg, bg);
         }
         return;
     }
@@ -10159,7 +9531,7 @@ static void _dbg_panel_draw_value(canvas_t *cvs, u32 *col, u32 row,
                                  type_fg, val_fg, bg);
             return;
         }
-        _dbg_draw_hex64(cvs, col, row, pval, val_fg, bg);
+        _dbg_draw_hex_n(cvs, col, row, pval, 16, val_fg, bg);
         /* u8* / i8*: also show string content after the hex address */
         if (pval && cls->ptr_stars_cnt == 1
             && (cls->raw_type == RT_U8 || cls->raw_type == RT_I8)
@@ -10213,7 +9585,7 @@ static void _dbg_panel_draw_value(canvas_t *cvs, u32 *col, u32 row,
     {
         _dbg_draw_str(cvs, *col, row, "struct@", type_fg, bg);
         *col += 7;
-        _dbg_draw_hex64(cvs, col, row, (u64)(uintptr_t)addr, val_fg, bg);
+        _dbg_draw_hex_n(cvs, col, row, (u64)(uintptr_t)addr, 16, val_fg, bg);
         return;
     }
 
@@ -10289,98 +9661,16 @@ static void _dbg_search_close(paradise_state_t *s)
 }
 
 /*
- * _dbg_search_ci -- case-insensitive substring match.
+ * _dbg_search_find -- unified search-as-you-type (reset=true) and next/prev
+ * match (reset=false, dir=+1/-1) over debug panel items.
  */
-static bool _dbg_search_ci(const char *hay, const char *needle, u32 needle_len)
+static void _dbg_search_find(paradise_state_t *s, debug_session_t *ds,
+                             canvas_t *cvs, i32 dir, bool reset)
 {
-    if (!hay || !needle || needle_len == 0)
+    if (reset)
     {
-        return false;
+        s->dbg_search_match = ~0u;
     }
-    u32 hlen = strlen(hay);
-    if (hlen < needle_len)
-    {
-        return false;
-    }
-    for (u32 i = 0; i + needle_len <= hlen; i++)
-    {
-        u32 j;
-        for (j = 0; j < needle_len; j++)
-        {
-            char a = hay[i + j];
-            char b = needle[j];
-            if (a >= 'A' && a <= 'Z')
-            {
-                a += 32;
-            }
-            if (b >= 'A' && b <= 'Z')
-            {
-                b += 32;
-            }
-            if (a != b)
-            {
-                break;
-            }
-        }
-        if (j == needle_len)
-        {
-            return true;
-        }
-    }
-    return false;
-}
-
-/*
- * _dbg_search_update -- search-as-you-type: walk all items, find first match,
- * set cursor to it. A match is any item whose name contains the query (CI).
- */
-static void _dbg_search_update(paradise_state_t *s, debug_session_t *ds,
-                                canvas_t *cvs)
-{
-    s->dbg_search_match = ~0u;
-    if (s->dbg_search_len == 0)
-    {
-        return;
-    }
-    debug_info_t *di = dbg_get_func_debug_info(ds);
-    u32 total = _dbg_panel_total_items(ds, di, s);
-    for (u32 idx = 0; idx < total; idx++)
-    {
-        dbg_walk_item_t wi;
-        if (!_dbg_walk_item(s, ds, di, idx, &wi))
-        {
-            continue;
-        }
-        if (wi.is_header)
-        {
-            continue;
-        }
-        if (_dbg_search_ci(wi.name, s->dbg_search_text, s->dbg_search_len))
-        {
-            s->dbg_search_match = idx;
-            s->debug_panel_cursor = idx;
-            /* scroll to make it visible */
-            u32 body_rows = _dbg_panel_body_rows(cvs);
-            if (idx < s->debug_panel_scroll)
-            {
-                s->debug_panel_scroll = idx;
-            }
-            else if (body_rows > 0 && idx >= s->debug_panel_scroll + body_rows)
-            {
-                s->debug_panel_scroll = idx - body_rows + 1;
-            }
-            return;
-        }
-    }
-}
-
-/*
- * _dbg_search_next -- find next match after current cursor position.
- * dir: +1 forward, -1 backward.
- */
-static void _dbg_search_next(paradise_state_t *s, debug_session_t *ds,
-                              canvas_t *cvs, i32 dir)
-{
     if (s->dbg_search_len == 0)
     {
         return;
@@ -10391,11 +9681,14 @@ static void _dbg_search_next(paradise_state_t *s, debug_session_t *ds,
     {
         return;
     }
-    u32 start = s->debug_panel_cursor;
-    u32 idx = start;
+    u32 idx = reset ? 0 : s->debug_panel_cursor;
     for (u32 i = 0; i < total; i++)
     {
-        if (dir > 0)
+        if (reset)
+        {
+            idx = i;
+        }
+        else if (dir > 0)
         {
             idx = (idx + 1) % total;
         }
@@ -10404,15 +9697,12 @@ static void _dbg_search_next(paradise_state_t *s, debug_session_t *ds,
             idx = (idx == 0) ? total - 1 : idx - 1;
         }
         dbg_walk_item_t wi;
-        if (!_dbg_walk_item(s, ds, di, idx, &wi))
+        if (!_dbg_walk_item(s, ds, di, idx, &wi) || wi.is_header || !wi.name)
         {
             continue;
         }
-        if (wi.is_header)
-        {
-            continue;
-        }
-        if (_dbg_search_ci(wi.name, s->dbg_search_text, s->dbg_search_len))
+        if (_str_find_ci(wi.name, (u32)strlen(wi.name),
+                         s->dbg_search_text, s->dbg_search_len, 0) >= 0)
         {
             s->dbg_search_match = idx;
             s->debug_panel_cursor = idx;
@@ -10654,6 +9944,98 @@ static void _dbg_lens_render(canvas_t *cvs, paradise_state_t *state,
     canvas_rect(cvs, (u32)lx, (u32)ly, (u32)lw, (u32)lh, 0xFF3B4B6B);
 }
 
+static void _dbg_panel_render_var_row(canvas_t *cvs, paradise_state_t *state,
+                                      debug_session_t *ds, const dbg_walk_item_t *wi,
+                                      u32 panel_row, u32 vis_cols,
+                                      color_t name_fg, color_t member_fg,
+                                      color_t type_fg, color_t val_fg,
+                                      color_t scope_fg, color_t expand_fg,
+                                      color_t row_bg)
+{
+    u32 col = 1;
+    bool is_nested = (wi->scope == 'M' || wi->scope == 'E');
+    bool expandable = wi->cls && wi->addr
+                      && _dbg_is_expandable(wi->cls, wi->addr, wi->elem_count);
+    bool exp = expandable && _dbg_is_expanded(state, wi->addr, wi->depth);
+
+    if (is_nested)
+    {
+        u32 indent = 2 + wi->depth * 2;
+        for (u32 s = 0; s < indent && col < vis_cols - 1; s++)
+        {
+            col++;
+        }
+        if (expandable)
+        {
+            _dbg_draw_str(cvs, col, panel_row, exp ? "v" : ">", expand_fg, row_bg);
+        }
+        col += 1;
+        if (wi->scope == 'M')
+        {
+            _dbg_draw_str(cvs, col, panel_row, ".", member_fg, row_bg);
+            col += 1;
+        }
+    }
+    else
+    {
+        if (expandable)
+        {
+            _dbg_draw_str(cvs, col, panel_row, exp ? "v " : "> ", expand_fg, row_bg);
+        }
+        else
+        {
+            _dbg_draw_str(cvs, col, panel_row, "  ", row_bg, row_bg);
+        }
+        col += 2;
+
+        const char *scope_str = (wi->scope == 'P') ? "P "
+                              : (wi->scope == 'L') ? "L "
+                              : (wi->scope == 'G') ? "G " : "  ";
+        _dbg_draw_str(cvs, col, panel_row, scope_str, scope_fg, row_bg);
+        col += 2;
+    }
+
+    color_t label_fg = is_nested ? member_fg : name_fg;
+    if (wi->name)
+    {
+        _dbg_draw_str(cvs, col, panel_row, wi->name, label_fg, row_bg);
+        col += strlen(wi->name);
+    }
+    _dbg_draw_str(cvs, col, panel_row, " : ", type_fg, row_bg);
+    col += 3;
+    if (wi->cls && wi->cls->str)
+    {
+        _dbg_draw_str(cvs, col, panel_row, wi->cls->str, type_fg, row_bg);
+        col += strlen(wi->cls->str);
+    }
+
+    if (wi->elem_count > 0)
+    {
+        _dbg_draw_str(cvs, col, panel_row, " = ", val_fg, row_bg);
+        col += 3;
+        _dbg_panel_draw_value(cvs, &col, panel_row, state, ds, wi->cls, wi->addr,
+                              wi->elem_count, type_fg, val_fg, row_bg);
+    }
+    else if (expandable && !exp)
+    {
+        hash_class_t *sc = _dbg_struct_class(wi->cls);
+        if (sc)
+        {
+            _dbg_draw_str(cvs, col, panel_row, " {", type_fg, row_bg);
+            col += 2;
+            _dbg_draw_i64(cvs, &col, panel_row, (i64)sc->member_cnt, type_fg, row_bg);
+            _dbg_draw_str(cvs, col, panel_row, " fields}", type_fg, row_bg);
+        }
+    }
+    else if (!is_nested || !expandable)
+    {
+        _dbg_draw_str(cvs, col, panel_row, " = ", val_fg, row_bg);
+        col += 3;
+        _dbg_panel_draw_value(cvs, &col, panel_row, state, ds, wi->cls, wi->addr,
+                              0, type_fg, val_fg, row_bg);
+    }
+}
+
 static void _debug_panel_render(canvas_t *cvs, debug_session_t *ds)
 {
     paradise_state_t *state = (paradise_state_t *)task_current()->proc_data;
@@ -10795,152 +10177,11 @@ static void _debug_panel_render(canvas_t *cvs, debug_session_t *ds)
             _dbg_draw_i64(cvs, &col, panel_row, (i64)count, header_fg, row_bg);
             _dbg_draw_str(cvs, col, panel_row, ")", header_fg, row_bg);
         }
-        else if (wi.scope == 'M' || wi.scope == 'E')
-        {
-            /* Struct member or array element row -- indented by depth */
-            u32 indent = 2 + wi.depth * 2;
-            for (u32 s = 0; s < indent && col < vis_cols - 1; s++)
-            {
-                col++;
-            }
-
-            /* expand/collapse indicator for nested structs/arrays */
-            bool expandable = wi.cls && wi.addr
-                              && _dbg_is_expandable(wi.cls, wi.addr, wi.elem_count);
-            bool exp = expandable && _dbg_is_expanded(state, wi.addr, wi.depth);
-            if (expandable)
-            {
-                const char *arrow = exp ? "v" : ">";
-                _dbg_draw_str(cvs, col, panel_row, arrow, expand_fg, row_bg);
-                col += 1;
-            }
-            else
-            {
-                col += 1;
-            }
-
-            if (wi.scope == 'M')
-            {
-                _dbg_draw_str(cvs, col, panel_row, ".", member_fg, row_bg);
-                col += 1;
-            }
-            if (wi.name)
-            {
-                _dbg_draw_str(cvs, col, panel_row, wi.name, member_fg, row_bg);
-                col += strlen(wi.name);
-            }
-            _dbg_draw_str(cvs, col, panel_row, " : ", type_fg, row_bg);
-            col += 3;
-            if (wi.cls && wi.cls->str)
-            {
-                _dbg_draw_str(cvs, col, panel_row, wi.cls->str, type_fg, row_bg);
-                col += strlen(wi.cls->str);
-            }
-
-            if (wi.elem_count > 0)
-            {
-                _dbg_draw_str(cvs, col, panel_row, " = ", val_fg, row_bg);
-                col += 3;
-                _dbg_panel_draw_value(cvs, &col, panel_row, state, ds, wi.cls, wi.addr,
-                                      wi.elem_count, type_fg, val_fg, row_bg);
-            }
-            else if (expandable && !exp)
-            {
-                /* collapsed struct member: show field count */
-                hash_class_t *sc = _dbg_struct_class(wi.cls);
-                if (sc)
-                {
-                    _dbg_draw_str(cvs, col, panel_row, " {", type_fg, row_bg);
-                    col += 2;
-                    _dbg_draw_i64(cvs, &col, panel_row, (i64)sc->member_cnt,
-                                  type_fg, row_bg);
-                    _dbg_draw_str(cvs, col, panel_row, " fields}", type_fg, row_bg);
-                }
-            }
-            else if (!expandable)
-            {
-                /* leaf member/element: show value */
-                _dbg_draw_str(cvs, col, panel_row, " = ", val_fg, row_bg);
-                col += 3;
-                _dbg_panel_draw_value(cvs, &col, panel_row, state, ds, wi.cls, wi.addr,
-                                      0, type_fg, val_fg, row_bg);
-            }
-        }
         else
         {
-            /* Top-level variable (P, L, G) */
-            bool expandable = wi.cls && wi.addr
-                              && _dbg_is_expandable(wi.cls, wi.addr, wi.elem_count);
-            bool exp = expandable && _dbg_is_expanded(state, wi.addr, wi.depth);
-            if (expandable)
-            {
-                const char *arrow = exp ? "v " : "> ";
-                _dbg_draw_str(cvs, col, panel_row, arrow, expand_fg, row_bg);
-                col += 2;
-            }
-            else
-            {
-                _dbg_draw_str(cvs, col, panel_row, "  ", row_bg, row_bg);
-                col += 2;
-            }
-
-            const char *scope_str = "  ";
-            if (wi.scope == 'P')
-            {
-                scope_str = "P ";
-            }
-            else if (wi.scope == 'L')
-            {
-                scope_str = "L ";
-            }
-            else if (wi.scope == 'G')
-            {
-                scope_str = "G ";
-            }
-            _dbg_draw_str(cvs, col, panel_row, scope_str, scope_fg, row_bg);
-            col += 2;
-
-            if (wi.name)
-            {
-                _dbg_draw_str(cvs, col, panel_row, wi.name, name_fg, row_bg);
-                col += strlen(wi.name);
-            }
-            _dbg_draw_str(cvs, col, panel_row, " : ", type_fg, row_bg);
-            col += 3;
-            if (wi.cls && wi.cls->str)
-            {
-                _dbg_draw_str(cvs, col, panel_row, wi.cls->str, type_fg, row_bg);
-                col += strlen(wi.cls->str);
-            }
-
-            if (wi.elem_count > 0)
-            {
-                _dbg_draw_str(cvs, col, panel_row, " = ", val_fg, row_bg);
-                col += 3;
-                _dbg_panel_draw_value(cvs, &col, panel_row, state, ds, wi.cls, wi.addr,
-                                      wi.elem_count, type_fg, val_fg, row_bg);
-            }
-            else if (expandable && !exp)
-            {
-                /* collapsed struct: show field count */
-                hash_class_t *sc = _dbg_struct_class(wi.cls);
-                if (sc)
-                {
-                    _dbg_draw_str(cvs, col, panel_row, " {", type_fg, row_bg);
-                    col += 2;
-                    _dbg_draw_i64(cvs, &col, panel_row, (i64)sc->member_cnt,
-                                  type_fg, row_bg);
-                    _dbg_draw_str(cvs, col, panel_row, " fields}", type_fg, row_bg);
-                }
-            }
-            else
-            {
-                /* non-struct or expanded struct: show value */
-                _dbg_draw_str(cvs, col, panel_row, " = ", val_fg, row_bg);
-                col += 3;
-                _dbg_panel_draw_value(cvs, &col, panel_row, state, ds, wi.cls, wi.addr,
-                                      0, type_fg, val_fg, row_bg);
-            }
+            _dbg_panel_render_var_row(cvs, state, ds, &wi, panel_row, vis_cols,
+                                      name_fg, member_fg, type_fg, val_fg,
+                                      scope_fg, expand_fg, row_bg);
         }
     }
 
@@ -11373,98 +10614,90 @@ static void _f5_spawn(doc_buffer_t *buf)
 }
 
 /* ==================================================================== */
-/*  _bp_adjust_lines -- shift BP line numbers after editor line changes  */
+/*  _bp_shift_buf / _bp_adjust_lines_span -- shift BP line numbers      */
 /* ==================================================================== */
 
-static void _bp_adjust_lines(paradise_state_t *state, u32 after_row, i32 delta)
+/* Shift 1-based BP lines strictly greater than min_line_1 by delta
+ * (pass min_line_1 = 0 to shift all breakpoints, e.g. line 0 insert). */
+static void _bp_shift_buf(paradise_state_t *state, doc_buffer_t *buf,
+                          u32 min_line_1, i32 delta)
 {
-    if (!state)
+    if (!state || !buf || delta == 0)
     {
         return;
     }
-    u32 threshold = after_row + 1;   /* BPs are 1-based, after_row is 0-based */
-    if (_tab_child_alive(state) && !_tab_is_debug_active(state, state->active_buf))
+    if (_bp_uses_ds(state, buf))
     {
-        if (state->active_tab < state->tab_count)
+        debug_session_t *ds = state->debug_session;
+        for (u32 i = 0; i < ds->bp_count; i++)
         {
-            para_tab_t *tab = &state->tabs[state->active_tab];
-            for (u32 i = 0; i < tab->bp_count; i++)
+            if (ds->breakpoints[i].line > min_line_1)
             {
-                if (tab->bp_lines[i] > threshold)
-                {
-                    tab->bp_lines[i] = (u32)((i32)tab->bp_lines[i] + delta);
-                }
+                ds->breakpoints[i].line = (u32)((i32)ds->breakpoints[i].line + delta);
             }
         }
         return;
     }
-    if (!state->debug_session)
+    para_tab_t *tab = _tab_find_for_buf(state, buf);
+    if (!tab)
     {
         return;
     }
-    for (u32 i = 0; i < state->debug_session->bp_count; i++)
+    for (u32 i = 0; i < tab->bp_count; i++)
     {
-        dbg_breakpoint_t *bp = &state->debug_session->breakpoints[i];
-        if (bp->line > threshold)
+        if (tab->bp_lines[i] > min_line_1)
         {
-            bp->line = (u32)((i32)bp->line + delta);
+            tab->bp_lines[i] = (u32)((i32)tab->bp_lines[i] + delta);
         }
     }
 }
 
-static void _bp_adjust_lines_span(paradise_state_t *state, u32 first_removed, u32 count)
+static void _bp_adjust_lines_span(paradise_state_t *state, doc_buffer_t *buf,
+                                  u32 first_removed, u32 count)
 {
-    if (!state || count == 0)
+    if (!state || !buf || count == 0)
     {
         return;
     }
     u32 del_start = first_removed + 1;
     u32 del_end = first_removed + count;
-    if (_tab_child_alive(state) && !_tab_is_debug_active(state, state->active_buf))
+    if (_bp_uses_ds(state, buf))
     {
-        if (state->active_tab < state->tab_count)
+        debug_session_t *ds = state->debug_session;
+        u32 i = 0;
+        while (i < ds->bp_count)
         {
-            para_tab_t *tab = &state->tabs[state->active_tab];
-            u32 i = 0;
-            while (i < tab->bp_count)
+            u32 ln = ds->breakpoints[i].line;
+            if (ln >= del_start && ln <= del_end)
             {
-                u32 ln = tab->bp_lines[i];
-                if (ln >= del_start && ln <= del_end)
-                {
-                    for (u32 j = i; j + 1 < tab->bp_count; j++)
-                    {
-                        tab->bp_lines[j] = tab->bp_lines[j + 1];
-                        tab->bp_enabled[j] = tab->bp_enabled[j + 1];
-                    }
-                    tab->bp_count--;
-                    continue;
-                }
-                if (ln > del_end)
-                {
-                    tab->bp_lines[i] = ln - count;
-                }
-                i++;
+                dbg_remove_breakpoint(ds, ln);
+                continue;
             }
+            if (ln > del_end)
+            {
+                ds->breakpoints[i].line = ln - count;
+            }
+            i++;
         }
         return;
     }
-    if (!state->debug_session)
+    para_tab_t *tab = _tab_find_for_buf(state, buf);
+    if (!tab)
     {
         return;
     }
-    debug_session_t *ds = state->debug_session;
     u32 i = 0;
-    while (i < ds->bp_count)
+    while (i < tab->bp_count)
     {
-        u32 ln = ds->breakpoints[i].line;
+        u32 ln = tab->bp_lines[i];
         if (ln >= del_start && ln <= del_end)
         {
-            dbg_remove_breakpoint(ds, ln);
+            _tab_bp_remove_at(tab, i);
             continue;
         }
         if (ln > del_end)
         {
-            ds->breakpoints[i].line = ln - count;
+            tab->bp_lines[i] = ln - count;
         }
         i++;
     }
@@ -11522,6 +10755,50 @@ static void _editor_flush_render(paradise_state_t *state,
     if (state->ac_active)
     {
         _ac_render_popup(state, buf, cvs);
+    }
+}
+
+/* action: -1 = collapse, 0 = toggle, +1 = expand */
+static void _dbg_panel_apply_item_action(paradise_state_t *state, canvas_t *cvs,
+                                         i32 action, bool allow_mmio_sample)
+{
+    debug_session_t *ds = state->debug_session;
+    debug_info_t *di = dbg_get_func_debug_info(ds);
+    dbg_walk_item_t wi;
+    if (_dbg_walk_item(state, ds, di, state->debug_panel_cursor, &wi))
+    {
+        if (wi.is_header && wi.scope == 'L')
+        {
+            state->locals_collapsed = (action == 0)
+                                    ? !state->locals_collapsed : (action < 0);
+        }
+        else if (wi.is_header && wi.scope == 'G')
+        {
+            state->globals_collapsed = (action == 0)
+                                     ? !state->globals_collapsed : (action < 0);
+        }
+        else
+        {
+            u64 mmio_addr = 0;
+            u32 mmio_width = 4;
+            if (allow_mmio_sample && _dbg_item_mmio_target(&wi, &mmio_addr, &mmio_width))
+            {
+                _dbg_mmio_sample_now(state, ds, mmio_addr, mmio_width);
+            }
+            else if (!wi.is_header && wi.cls && wi.addr
+                     && _dbg_is_expandable(wi.cls, wi.addr, wi.elem_count))
+            {
+                if (action == 0)
+                {
+                    _dbg_toggle_expanded(state, wi.addr, wi.depth);
+                }
+                else
+                {
+                    _dbg_set_expanded(state, wi.addr, wi.depth, action > 0);
+                }
+            }
+        }
+        _dbg_panel_clamp(state, cvs, ds, di);
     }
 }
 
@@ -11832,11 +11109,11 @@ void paradise_entry(void)
                     _editor_flush_render(state, buf, cvs);
                     if (ev.key.modifiers & MOD_SHIFT)
                     {
-                        _menu_action_new_from_template(state);
+                        _doc_new_from_template(state);
                     }
                     else
                     {
-                        _menu_action_new(state);
+                        _doc_new_blank(state);
                     }
                     state->assets_dirty = true;
                     goto after_key;
@@ -11862,7 +11139,7 @@ void paradise_entry(void)
                     else
                     {
                         if (!buf->filename[0]) { _editor_flush_render(state, buf, cvs); }
-                        _menu_action_save(state);
+                        _doc_save(state);
                     }
                 }
                 else if (sc == 0x18)  /* Ctrl+O */
@@ -11908,53 +11185,29 @@ void paradise_entry(void)
                         ed_line_t *dln = buf->lines[del_row];
                         if (!_undo_in_progress)
                         {
-                            undo_entry_t ue;
-                            memset(&ue, 0, sizeof(ue));
-                            ue.type = UNDO_DELETE_TEXT;
-                            ue.cursor_row = buf->cursor_row;
-                            ue.cursor_col = buf->cursor_col;
                             u32 ulen = dln->len + 1;
-                            if (del_row < buf->line_count - 1)
+                            bool trailing_nl = (del_row < buf->line_count - 1);
+                            u32 urow = trailing_nl ? del_row : (del_row - 1);
+                            u32 ucol = trailing_nl ? 0 : buf->lines[del_row - 1]->len;
+                            char tmp_stack[256];
+                            char *tmp = (ulen <= sizeof(tmp_stack))
+                                      ? tmp_stack : (char *)malloc(ulen);
+                            if (tmp)
                             {
-                                ue.row = del_row;
-                                ue.col = 0;
-                                ue.text_len = ulen;
-                                char *dst = ue.text_inline;
-                                if (ulen > UNDO_TEXT_INLINE)
+                                if (trailing_nl)
                                 {
-                                    ue.text_heap = (char *)malloc(ulen);
-                                    dst = ue.text_heap;
+                                    if (dln->len > 0) { memcpy(tmp, dln->text, dln->len); }
+                                    tmp[dln->len] = '\n';
                                 }
-                                if (dst)
+                                else
                                 {
-                                    if (dln->len > 0)
-                                    {
-                                        memcpy(dst, dln->text, dln->len);
-                                    }
-                                    dst[dln->len] = '\n';
+                                    tmp[0] = '\n';
+                                    if (dln->len > 0) { memcpy(tmp + 1, dln->text, dln->len); }
                                 }
+                                _undo_record(buf, UNDO_DELETE_TEXT, urow, ucol,
+                                             buf->cursor_row, buf->cursor_col, tmp, ulen);
+                                if (tmp != tmp_stack) { free(tmp); }
                             }
-                            else
-                            {
-                                ue.row = del_row - 1;
-                                ue.col = buf->lines[del_row - 1]->len;
-                                ue.text_len = ulen;
-                                char *dst = ue.text_inline;
-                                if (ulen > UNDO_TEXT_INLINE)
-                                {
-                                    ue.text_heap = (char *)malloc(ulen);
-                                    dst = ue.text_heap;
-                                }
-                                if (dst)
-                                {
-                                    dst[0] = '\n';
-                                    if (dln->len > 0)
-                                    {
-                                        memcpy(dst + 1, dln->text, dln->len);
-                                    }
-                                }
-                            }
-                            undo_push(&buf->undo, &ue);
                         }
                         ed_line_destroy(dln);
                         for (u32 i = del_row; i < buf->line_count - 1; i++)
@@ -11971,34 +11224,16 @@ void paradise_entry(void)
                         {
                             buf->cursor_col = buf->lines[buf->cursor_row]->len;
                         }
-                        _bp_adjust_lines_span(state, del_row, 1);
+                        _bp_adjust_lines_span(state, buf, del_row, 1);
                     }
                     else
                     {
                         ed_line_t *ln = buf->lines[0];
-                        if (!_undo_in_progress && ln->len > 0)
+                        if (ln->len > 0)
                         {
-                            undo_entry_t ue;
-                            memset(&ue, 0, sizeof(ue));
-                            ue.type = UNDO_DELETE_TEXT;
-                            ue.row = 0;
-                            ue.col = 0;
-                            ue.cursor_row = buf->cursor_row;
-                            ue.cursor_col = buf->cursor_col;
-                            ue.text_len = ln->len;
-                            if (ln->len <= UNDO_TEXT_INLINE)
-                            {
-                                memcpy(ue.text_inline, ln->text, ln->len);
-                            }
-                            else
-                            {
-                                ue.text_heap = (char *)malloc(ln->len);
-                                if (ue.text_heap)
-                                {
-                                    memcpy(ue.text_heap, ln->text, ln->len);
-                                }
-                            }
-                            undo_push(&buf->undo, &ue);
+                            _undo_record(buf, UNDO_DELETE_TEXT, 0, 0,
+                                         buf->cursor_row, buf->cursor_col,
+                                         ln->text, ln->len);
                         }
                         ln->len = 0;
                         buf->cursor_col = 0;
@@ -12043,7 +11278,7 @@ void paradise_entry(void)
                     undo_entry_t *ue = undo_pop(&buf->undo);
                     if (ue)
                     {
-                        _undo_apply_inverse(buf, ue);
+                        _undo_apply(buf, ue, true);
                         _update_title(state, buf);
                         state->assets_dirty = true;
                     }
@@ -12053,7 +11288,7 @@ void paradise_entry(void)
                     undo_entry_t *ue = undo_pop_redo(&buf->undo);
                     if (ue)
                     {
-                        _redo_apply(buf, ue);
+                        _undo_apply(buf, ue, false);
                         _update_title(state, buf);
                         state->assets_dirty = true;
                     }
@@ -12136,7 +11371,7 @@ void paradise_entry(void)
                 else if (sc == SC_ENTER)
                 {
                     /* Enter on search: find next match */
-                    _dbg_search_next(state, state->debug_session, cvs, +1);
+                    _dbg_search_find(state, state->debug_session, cvs, +1, false);
                 }
                 else if (sc == SC_BACKSPACE)
                 {
@@ -12145,19 +11380,13 @@ void paradise_entry(void)
                         state->dbg_search_len--;
                         state->dbg_search_text[state->dbg_search_len] = '\0';
                         state->dbg_search_cursor = state->dbg_search_len;
-                        _dbg_search_update(state, state->debug_session, cvs);
+                        _dbg_search_find(state, state->debug_session, cvs, +1, true);
                     }
                 }
                 else if (sc == SC_F3)
                 {
-                    if (mods & MOD_SHIFT)
-                    {
-                        _dbg_search_next(state, state->debug_session, cvs, -1);
-                    }
-                    else
-                    {
-                        _dbg_search_next(state, state->debug_session, cvs, +1);
-                    }
+                    _dbg_search_find(state, state->debug_session, cvs,
+                                     (mods & MOD_SHIFT) ? -1 : +1, false);
                 }
                 else if (ch >= 0x20 && ch < 0x7F
                          && state->dbg_search_len < DBG_SEARCH_MAX_LEN - 1)
@@ -12166,7 +11395,7 @@ void paradise_entry(void)
                     state->dbg_search_len++;
                     state->dbg_search_text[state->dbg_search_len] = '\0';
                     state->dbg_search_cursor = state->dbg_search_len;
-                    _dbg_search_update(state, state->debug_session, cvs);
+                    _dbg_search_find(state, state->debug_session, cvs, +1, true);
                 }
                 goto after_key;
             }
@@ -12220,26 +11449,7 @@ void paradise_entry(void)
                 case SC_LEFT_ARROW:
                     if (state->debug_stopped_line > 0 && state->debug_panel_focus)
                     {
-                        debug_info_t *ldi = dbg_get_func_debug_info(state->debug_session);
-                        dbg_walk_item_t lwi;
-                        if (_dbg_walk_item(state, state->debug_session, ldi,
-                                           state->debug_panel_cursor, &lwi))
-                        {
-                            if (lwi.is_header && lwi.scope == 'L')
-                            {
-                                state->locals_collapsed = true;
-                            }
-                            else if (lwi.is_header && lwi.scope == 'G')
-                            {
-                                state->globals_collapsed = true;
-                            }
-                            else if (!lwi.is_header && lwi.cls && lwi.addr
-                                     && _dbg_is_expandable(lwi.cls, lwi.addr, lwi.elem_count))
-                            {
-                                _dbg_set_expanded(state, lwi.addr, lwi.depth, false);
-                            }
-                            _dbg_panel_clamp(state, cvs, state->debug_session, ldi);
-                        }
+                        _dbg_panel_apply_item_action(state, cvs, -1, false);
                     }
                     else
                     {
@@ -12250,26 +11460,7 @@ void paradise_entry(void)
                 case SC_RIGHT_ARROW:
                     if (state->debug_stopped_line > 0 && state->debug_panel_focus)
                     {
-                        debug_info_t *rdi = dbg_get_func_debug_info(state->debug_session);
-                        dbg_walk_item_t rwi;
-                        if (_dbg_walk_item(state, state->debug_session, rdi,
-                                           state->debug_panel_cursor, &rwi))
-                        {
-                            if (rwi.is_header && rwi.scope == 'L')
-                            {
-                                state->locals_collapsed = false;
-                            }
-                            else if (rwi.is_header && rwi.scope == 'G')
-                            {
-                                state->globals_collapsed = false;
-                            }
-                            else if (!rwi.is_header && rwi.cls && rwi.addr
-                                     && _dbg_is_expandable(rwi.cls, rwi.addr, rwi.elem_count))
-                            {
-                                _dbg_set_expanded(state, rwi.addr, rwi.depth, true);
-                            }
-                            _dbg_panel_clamp(state, cvs, state->debug_session, rdi);
-                        }
+                        _dbg_panel_apply_item_action(state, cvs, +1, false);
                     }
                     else
                     {
@@ -12367,44 +11558,26 @@ void paradise_entry(void)
                             break;
                         }
                         u32 join_row = buf->cursor_row;
-                        if (!_undo_in_progress)
+                        if (was_line_join)
                         {
-                            if (was_line_join)
-                            {
-                                undo_entry_t ue;
-                                memset(&ue, 0, sizeof(ue));
-                                ue.type = UNDO_JOIN_LINE;
-                                ue.row = buf->cursor_row - 1;
-                                ue.col = buf->lines[buf->cursor_row - 1]->len;
-                                ue.cursor_row = buf->cursor_row;
-                                ue.cursor_col = buf->cursor_col;
-                                undo_push(&buf->undo, &ue);
-                            }
-                            else if (buf->cursor_col > 0)
-                            {
-                                ed_line_t *bln = buf->lines[buf->cursor_row];
-                                undo_entry_t ue;
-                                memset(&ue, 0, sizeof(ue));
-                                ue.type = UNDO_DELETE_CHAR;
-                                ue.row = buf->cursor_row;
-                                ue.col = buf->cursor_col - 1;
-                                ue.cursor_row = buf->cursor_row;
-                                ue.cursor_col = buf->cursor_col;
-                                ue.text_len = 1;
-                                if (buf->cursor_col - 1 < bln->len)
-                                {
-                                    ue.text_inline[0] = bln->text[buf->cursor_col - 1];
-                                }
-                                if (!undo_try_coalesce(&buf->undo, &ue))
-                                {
-                                    undo_push(&buf->undo, &ue);
-                                }
-                            }
+                            _undo_record(buf, UNDO_JOIN_LINE,
+                                         buf->cursor_row - 1, buf->lines[buf->cursor_row - 1]->len,
+                                         buf->cursor_row, buf->cursor_col, (0), 0);
+                        }
+                        else if (buf->cursor_col > 0)
+                        {
+                            ed_line_t *bln = buf->lines[buf->cursor_row];
+                            char bch = (buf->cursor_col - 1 < bln->len)
+                                     ? bln->text[buf->cursor_col - 1] : '\0';
+                            _undo_record_ex(buf, UNDO_DELETE_CHAR,
+                                            buf->cursor_row, buf->cursor_col - 1,
+                                            buf->cursor_row, buf->cursor_col,
+                                            &bch, 1, true);
                         }
                         doc_backspace(buf);
                         if (was_line_join)
                         {
-                            _bp_adjust_lines(state, join_row - 1, -1);
+                            _bp_shift_buf(state, buf, join_row, -1);
                         }
                         if (!was_modified && buf->modified)
                         {
@@ -12434,38 +11607,24 @@ void paradise_entry(void)
                             break;   /* never hand-edit an asset tag/body/marker */
                         }
                         u32 del_row = buf->cursor_row;
-                        if (!_undo_in_progress)
+                        if (was_eol_join)
                         {
-                            if (was_eol_join)
-                            {
-                                undo_entry_t ue;
-                                memset(&ue, 0, sizeof(ue));
-                                ue.type = UNDO_JOIN_LINE;
-                                ue.row = buf->cursor_row;
-                                ue.col = buf->lines[buf->cursor_row]->len;
-                                ue.cursor_row = buf->cursor_row;
-                                ue.cursor_col = buf->cursor_col;
-                                undo_push(&buf->undo, &ue);
-                            }
-                            else if (buf->cursor_col < buf->lines[buf->cursor_row]->len)
-                            {
-                                ed_line_t *dln = buf->lines[buf->cursor_row];
-                                undo_entry_t ue;
-                                memset(&ue, 0, sizeof(ue));
-                                ue.type = UNDO_DELETE_CHAR;
-                                ue.row = buf->cursor_row;
-                                ue.col = buf->cursor_col;
-                                ue.cursor_row = buf->cursor_row;
-                                ue.cursor_col = buf->cursor_col;
-                                ue.text_len = 1;
-                                ue.text_inline[0] = dln->text[buf->cursor_col];
-                                undo_push(&buf->undo, &ue);
-                            }
+                            _undo_record(buf, UNDO_JOIN_LINE,
+                                         buf->cursor_row, buf->lines[buf->cursor_row]->len,
+                                         buf->cursor_row, buf->cursor_col, (0), 0);
+                        }
+                        else if (buf->cursor_col < buf->lines[buf->cursor_row]->len)
+                        {
+                            ed_line_t *dln = buf->lines[buf->cursor_row];
+                            _undo_record(buf, UNDO_DELETE_CHAR,
+                                         buf->cursor_row, buf->cursor_col,
+                                         buf->cursor_row, buf->cursor_col,
+                                         &dln->text[buf->cursor_col], 1);
                         }
                         doc_delete(buf);
                         if (was_eol_join)
                         {
-                            _bp_adjust_lines(state, del_row, -1);
+                            _bp_shift_buf(state, buf, del_row + 1, -1);
                         }
                         if (!was_modified && buf->modified)
                         {
@@ -12476,36 +11635,7 @@ void paradise_entry(void)
                 case SC_ENTER:
                     if (state->debug_stopped_line > 0 && state->debug_panel_focus)
                     {
-                        debug_info_t *edi = dbg_get_func_debug_info(state->debug_session);
-                        dbg_walk_item_t ewi;
-                        if (_dbg_walk_item(state, state->debug_session, edi,
-                                           state->debug_panel_cursor, &ewi))
-                        {
-                            if (ewi.is_header && ewi.scope == 'L')
-                            {
-                                state->locals_collapsed = !state->locals_collapsed;
-                            }
-                            else if (ewi.is_header && ewi.scope == 'G')
-                            {
-                                state->globals_collapsed = !state->globals_collapsed;
-                            }
-                            else
-                            {
-                                u64 mmio_addr = 0;
-                                u32 mmio_width = 4;
-                                if (_dbg_item_mmio_target(&ewi, &mmio_addr, &mmio_width))
-                                {
-                                    _dbg_mmio_sample_now(state, state->debug_session,
-                                                         mmio_addr, mmio_width);
-                                }
-                                else if (!ewi.is_header && ewi.cls && ewi.addr
-                                         && _dbg_is_expandable(ewi.cls, ewi.addr, ewi.elem_count))
-                                {
-                                    _dbg_toggle_expanded(state, ewi.addr, ewi.depth);
-                                }
-                            }
-                            _dbg_panel_clamp(state, cvs, state->debug_session, edi);
-                        }
+                        _dbg_panel_apply_item_action(state, cvs, 0, true);
                     }
                     else
                     {
@@ -12522,20 +11652,12 @@ void paradise_entry(void)
                         {
                             _delete_sel_with_undo(state, buf);
                         }
-                        if (!_undo_in_progress)
-                        {
-                            undo_entry_t ue;
-                            memset(&ue, 0, sizeof(ue));
-                            ue.type = UNDO_SPLIT_LINE;
-                            ue.row = buf->cursor_row;
-                            ue.col = buf->cursor_col;
-                            ue.cursor_row = buf->cursor_row;
-                            ue.cursor_col = buf->cursor_col;
-                            undo_push(&buf->undo, &ue);
-                        }
+                        _undo_record(buf, UNDO_SPLIT_LINE,
+                                     buf->cursor_row, buf->cursor_col,
+                                     buf->cursor_row, buf->cursor_col, (0), 0);
                         u32 split_row = buf->cursor_row;
                         doc_split_line(buf);
-                        _bp_adjust_lines(state, split_row, +1);
+                        _bp_shift_buf(state, buf, split_row + 1, +1);
                         if (!was_modified && buf->modified)
                         {
                             _update_title(state, buf);
@@ -12552,20 +11674,11 @@ void paradise_entry(void)
                         {
                             _asset_cursor_below(state, buf);
                         }
-                        if (!_undo_in_progress)
-                        {
-                            u32 tab_spaces = 4 - (buf->cursor_col % 4);
-                            undo_entry_t ue;
-                            memset(&ue, 0, sizeof(ue));
-                            ue.type = UNDO_INSERT_TEXT;
-                            ue.row = buf->cursor_row;
-                            ue.col = buf->cursor_col;
-                            ue.cursor_row = buf->cursor_row;
-                            ue.cursor_col = buf->cursor_col;
-                            ue.text_len = tab_spaces;
-                            memset(ue.text_inline, ' ', tab_spaces);
-                            undo_push(&buf->undo, &ue);
-                        }
+                        u32 tab_spaces = 4 - (buf->cursor_col % 4);
+                        _undo_record(buf, UNDO_INSERT_TEXT,
+                                     buf->cursor_row, buf->cursor_col,
+                                     buf->cursor_row, buf->cursor_col,
+                                     "    ", tab_spaces);
                         doc_tab(buf, COLOR_INPUT);
                         if (!was_modified && buf->modified)
                         {
@@ -12593,11 +11706,11 @@ void paradise_entry(void)
                     _editor_flush_render(state, buf, cvs);
                     _dbg_action_start_continue(state);
                     break;
-                case SC_F6:  _dbg_action_stop(state);            break;
-                case SC_F7:  _dbg_action_step_into(state);       break;
-                case SC_F8:  _dbg_action_step_over(state);       break;
-                case SC_F9:  _dbg_action_toggle_bp(state);       break;
-                case SC_F10: _dbg_action_step_out(state);        break;
+                case SC_F6:  _dbg_action_stop(state);                        break;
+                case SC_F7:  _dbg_action_step(state, DBG_STEP_ACT_INTO);     break;
+                case SC_F8:  _dbg_action_step(state, DBG_STEP_ACT_OVER);     break;
+                case SC_F9:  _dbg_action_toggle_bp(state);                   break;
+                case SC_F10: _dbg_action_step(state, DBG_STEP_ACT_OUT);      break;
                 case SC_F12:  /* go-to-definition */
                     _goto_definition(state, buf, vis_rows);
                     buf = state->active_buf;
@@ -12617,22 +11730,10 @@ void paradise_entry(void)
                             _delete_sel_with_undo(state, buf);
                         }
                         doc_sel_clear(buf);
-                        if (!_undo_in_progress)
-                        {
-                            undo_entry_t ue;
-                            memset(&ue, 0, sizeof(ue));
-                            ue.type = UNDO_INSERT_CHAR;
-                            ue.row = buf->cursor_row;
-                            ue.col = buf->cursor_col;
-                            ue.cursor_row = buf->cursor_row;
-                            ue.cursor_col = buf->cursor_col;
-                            ue.text_inline[0] = ch;
-                            ue.text_len = 1;
-                            if (!undo_try_coalesce(&buf->undo, &ue))
-                            {
-                                undo_push(&buf->undo, &ue);
-                            }
-                        }
+                        _undo_record_ex(buf, UNDO_INSERT_CHAR,
+                                        buf->cursor_row, buf->cursor_col,
+                                        buf->cursor_row, buf->cursor_col,
+                                        &ch, 1, true);
                         doc_insert_char(buf, ch, COLOR_INPUT);
                         if (!was_modified && buf->modified)
                         {
@@ -12769,25 +11870,7 @@ after_key:
                                 if (item_idx < total)
                                 {
                                     state->debug_panel_cursor = item_idx;
-                                    dbg_walk_item_t mwi;
-                                    if (_dbg_walk_item(state, state->debug_session,
-                                                       di, item_idx, &mwi))
-                                    {
-                                        if (mwi.is_header && mwi.scope == 'L')
-                                        {
-                                            state->locals_collapsed = !state->locals_collapsed;
-                                        }
-                                        else if (mwi.is_header && mwi.scope == 'G')
-                                        {
-                                            state->globals_collapsed = !state->globals_collapsed;
-                                        }
-                                        else if (!mwi.is_header && mwi.cls && mwi.addr
-                                                 && _dbg_is_expandable(mwi.cls, mwi.addr, mwi.elem_count))
-                                        {
-                                            _dbg_toggle_expanded(state, mwi.addr, mwi.depth);
-                                        }
-                                    }
-                                    _dbg_panel_clamp(state, cvs, state->debug_session, di);
+                                    _dbg_panel_apply_item_action(state, cvs, 0, false);
                                 }
                             }
                         }

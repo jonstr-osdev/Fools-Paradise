@@ -173,99 +173,8 @@ static void fool_reset(void)
     /* Reset the compiler context in-place */
     if (_fool_cc)
     {
-        compiler_ctx_t *cc = _fool_cc;
-
-        /* Free active owned include source and include stack */
-        if (cc->own_src && cc->src)
-        {
-            free(cc->src);
-            cc->src = (0);
-        }
-        include_stk_t *stk = cc->include_stk;
-        while (stk)
-        {
-            include_stk_t *next = stk->next;
-            if (stk->own_src && stk->src)
-            {
-                free(stk->src);
-            }
-            free(stk);
-            stk = next;
-        }
-        cc->include_stk = (0);
-        cc->own_src = false;
-
-        /* Free IC stack */
-        ic_ctx_stk_t *ics = cc->ic_stk;
-        while (ics)
-        {
-            ic_ctx_stk_t *next = ics->next;
-            free(ics);
-            ics = next;
-        }
-        cc->ic_stk = (0);
-
-        /* Free IC nodes and reinit sentinel */
-        ic_init(cc);
-
-        /* Free local vars */
-        member_lst_t *local = cc->local_vars;
-        while (local)
-        {
-            member_lst_t *next = local->next;
-            if (local->str)
-            {
-                free(local->str);
-            }
-            free(local);
-            local = next;
-        }
-        cc->local_vars = (0);
-
-        /* Free PMT buffer */
-        if (cc->pmt_buf)
-        {
-            free(cc->pmt_buf);
-            cc->pmt_buf = (0);
-        }
-
-        /* Reset lexer state -- empty string triggers PMT on next lex() */
-        cc->src      = "";
-        cc->pos      = cc->src;
-        cc->filename = "<fool>";
-        cc->line_num = 1;
-        cc->token    = TOK_SEMICOLON;
-
-        /* Clear compilation temporaries */
-        cc->cur_fun         = (0);
-        cc->frame_min_offset = 0;
-        cc->lb_leave        = (0);
-        cc->goto_labels     = (0);
-        cc->lb_break        = (0);
-        cc->lb_continue     = (0);
-        cc->lock_cnt        = 0;
-        cc->want_lvalue     = false;
-        cc->in_do_body      = 0;
-        cc->brace_depth     = 0;
-        cc->no_pmt          = 0;
-        cc->pmt_eof         = false;
-        cc->last_expr_class = (0);
-        cc->cur_deref_size  = 0;
-        cc->cur_arr_dim.cnt = 0;
-        cc->cur_arr_dim_idx = 0;
-        cc->cur_arr_elem_sz = 0;
-        cc->doc_buf_len     = 0;
-        cc->last_was_expr   = false;
-        cc->last_call_void  = false;
-        cc->no_stmt_record  = false;
-
-        /* Clear diagnostics */
-        cc->error_cnt   = 0;
-        cc->warning_cnt = 0;
-
-        /* Clear namespace state */
-        cc->current_namespace[0] = '\0';
-        cc->using_namespace[0]   = '\0';
+        compiler_ctx_reset(_fool_cc);
+        _fool_cc->filename = "<fool>";
     }
 
     cprintf(COL_GREEN, "reset: OK (seq checkpoint %u)\n", _init_seq_checkpoint);
@@ -443,9 +352,9 @@ static void _browse_use_in_command(const char *path, u8 is_dir, void *ctx)
 #define CMD_COMPOSE_INPUT_COLS  50
 
 typedef struct {
-    uint8_t     done;
-    uint8_t     accepted;
-    window_t   *modal;
+    int          done;
+    uint8_t      accepted;
+    ui_panel_t  *panel;
     ui_widget_t *cb_parens;
     ui_widget_t *cb_quotes;
     ui_widget_t *cb_semi;
@@ -460,10 +369,6 @@ static void _cc_on_run(ui_widget_t *w, void *ctx)
     (void)w;
     s->accepted = 1;
     s->done = 1;
-    if (s->modal)
-    {
-        win_modal_result(s->modal, 1);
-    }
 }
 
 static void _cc_on_cancel(ui_widget_t *w, void *ctx)
@@ -472,10 +377,6 @@ static void _cc_on_cancel(ui_widget_t *w, void *ctx)
 
     (void)w;
     s->done = 1;
-    if (s->modal)
-    {
-        win_modal_result(s->modal, 0);
-    }
 }
 
 static void _cc_rebuild_text(cmd_compose_state_t *s)
@@ -576,6 +477,45 @@ static void _cc_on_semi_toggle(ui_widget_t *w, void *ctx)
     _cc_rebuild_text(s);
 }
 
+static int _cc_on_event(const event_t *ev, void *ctx)
+{
+    cmd_compose_state_t *s = (cmd_compose_state_t *)ctx;
+
+    if (ev->type == EV_KEY_PRESS)
+    {
+        if (ev->key.scancode == SC_ESCAPE)
+        {
+            s->done = 1;
+            return 1;
+        }
+        if (ev->key.scancode == SC_ENTER && s->panel->focus == s->input)
+        {
+            s->accepted = 1;
+            s->done = 1;
+            return 1;
+        }
+    }
+
+    if (ev->type == EV_MOUSE_BUTTON)
+    {
+        if (ui_panel_handle_event(s->panel, ev))
+        {
+            if (s->panel->focus == s->cb_parens
+                || s->panel->focus == s->cb_quotes
+                || s->panel->focus == s->cb_semi)
+            {
+                s->panel->focus->focused = 0;
+                s->panel->focus = s->input;
+                s->input->focused = 1;
+            }
+            return -1;
+        }
+        return 1;
+    }
+
+    return 0;
+}
+
 static int _command_compose_modal(const char *path, char *out, uint32_t out_cap)
 {
     cmd_compose_state_t state;
@@ -587,9 +527,9 @@ static int _command_compose_modal(const char *path, char *out, uint32_t out_cap)
     ui_widget_t cb_semi;
     ui_widget_t run_btn;
     ui_widget_t cancel_btn;
-    task_t *self = task_current();
 
     memset(&state, 0, sizeof(state));
+    state.panel     = &panel;
     state.cb_parens = &cb_parens;
     state.cb_quotes = &cb_quotes;
     state.cb_semi   = &cb_semi;
@@ -629,17 +569,17 @@ static int _command_compose_modal(const char *path, char *out, uint32_t out_cap)
                                    + cb_h + gap
                                    + btn_h + margin);
 
-    state.modal = win_create_modal(modal_w, client_h, "Use in command");
-    if (!state.modal || !state.modal->canvas)
+    window_t *modal = win_create_modal(modal_w, client_h, "Use in command");
+    if (!modal || !modal->canvas)
     {
-        if (state.modal)
+        if (modal)
         {
-            win_modal_result(state.modal, 0);
+            win_modal_result(modal, 0);
         }
         return 0;
     }
 
-    ui_panel_init(&panel, state.modal->canvas, 0xFF2D2D2D);
+    ui_panel_init(&panel, modal->canvas, 0xFF2D2D2D);
 
     int16_t cur_y = (int16_t)margin;
     ui_label_init(&label, (int16_t)margin, cur_y,
@@ -675,12 +615,12 @@ static int _command_compose_modal(const char *path, char *out, uint32_t out_cap)
     cb_semi.y = cur_y;
     ui_panel_add(&panel, &cb_semi);
 
-    int16_t btn_y = (int16_t)state.modal->canvas->h - (int16_t)margin - (int16_t)btn_h;
+    int16_t btn_y = (int16_t)modal->canvas->h - (int16_t)margin - (int16_t)btn_h;
     uint16_t run_w = (uint16_t)(3 * UI_GLYPH_W + 2 * UI_GLYPH_W + 2);
     uint16_t cancel_w = (uint16_t)(6 * UI_GLYPH_W + 2 * UI_GLYPH_W + 2);
 
     ui_button_init(&cancel_btn,
-                   (int16_t)state.modal->canvas->w - (int16_t)margin - (int16_t)cancel_w,
+                   (int16_t)modal->canvas->w - (int16_t)margin - (int16_t)cancel_w,
                    btn_y, cancel_w, btn_h,
                    "Cancel", _cc_on_cancel, &state);
     ui_panel_add(&panel, &cancel_btn);
@@ -694,56 +634,7 @@ static int _command_compose_modal(const char *path, char *out, uint32_t out_cap)
     panel.focus = &input;
     input.focused = 1;
 
-    ui_panel_draw(&panel);
-
-    while (!state.done)
-    {
-        event_t ev;
-
-        if (state.modal->modal_done)
-        {
-            break;
-        }
-
-        ev = event_poll(&self->events);
-        if (ev.type == EV_NONE)
-        {
-            task_sleep();
-            continue;
-        }
-
-        if (ev.type == EV_KEY_PRESS)
-        {
-            if (ev.key.scancode == SC_ESCAPE)
-            {
-                state.done = 1;
-                win_modal_result(state.modal, 0);
-                continue;
-            }
-            if (ev.key.scancode == SC_ENTER && panel.focus == &input)
-            {
-                state.accepted = 1;
-                state.done = 1;
-                win_modal_result(state.modal, 1);
-                continue;
-            }
-        }
-
-        if (ui_panel_handle_event(&panel, &ev))
-        {
-            if (ev.type == EV_MOUSE_BUTTON
-                && (panel.focus == &cb_parens
-                    || panel.focus == &cb_quotes
-                    || panel.focus == &cb_semi))
-            {
-                panel.focus->focused = 0;
-                panel.focus = &input;
-                input.focused = 1;
-            }
-            ui_panel_draw(&panel);
-            continue;
-        }
-    }
+    ui_modal_run(modal, win_current(), &panel, &state.done, _cc_on_event, (0), &state);
 
     if (state.accepted)
     {
@@ -862,55 +753,130 @@ static void wrap_browse(void)
 
 typedef struct {
     const char   *src;
-    u32           src_len;
     const char   *path;
     const char   *args;
+    bool          detach_console;
     volatile int  copied;
-} fool_run_handoff_t;
+} fool_child_handoff_t;
 
-static fool_run_handoff_t *volatile _run_handoff = (0);
+static fool_child_handoff_t *volatile _child_handoff = (0);
 
-static char *_dup_str(const char *s, size_t len)
+static size_t _copy_with_newline(char *dst, size_t cap, const char *src)
 {
-    char *copy = (char *)malloc(len + 1);
-    if (copy)
+    size_t len = strlen(src);
+    if (len >= cap - 1)
     {
-        memcpy(copy, s, len);
-        copy[len] = '\0';
+        len = cap - 2;
     }
-    return copy;
+    memcpy(dst, src, len);
+    if (len == 0 || dst[len - 1] != '\n')
+    {
+        dst[len++] = '\n';
+    }
+    dst[len] = '\0';
+    return len;
 }
 
-static void _run_task_entry(void)
+static void _child_task_entry(void)
 {
-    fool_run_handoff_t *h = _run_handoff;
-    /* Copy handoff strings into THIS child's own heap before releasing Fool. */
-    char *src  = (h && h->src) ? _dup_str(h->src, h->src_len) : (0);
-    char *path = (h && h->path) ? _dup_str(h->path, strlen(h->path)) : (0);
-    char *args = (h && h->args && h->args[0]) ? _dup_str(h->args, strlen(h->args)) : (0);
-    _run_handoff = (0);
+    fool_child_handoff_t *h = _child_handoff;
+    /* Copy handoff strings into THIS child's own heap before releasing caller. */
+    char *src  = (h && h->src) ? kstrdup(h->src) : (0);
+    char *path = (h && h->path) ? kstrdup(h->path) : (0);
+    char *args = (h && h->args && h->args[0]) ? kstrdup(h->args) : (0);
+    bool detach = h ? h->detach_console : false;
+    _child_handoff = (0);
     if (h)
     {
         h->copied = 1;
     }
 
-    if (src && path)
+    if (src)
     {
-        task_t *me = task_current();
-        if (args && args[0])
+        if (detach)
         {
-            task_set_cmdline(me, args);
+            task_detach_console();
+            compiler_ctx_t *cc = compiler_ctx_new(src, 0, "<popup>");
+            if (cc)
+            {
+                exec_cmd_line(cc);
+                compiler_ctx_del(cc);
+            }
         }
-        dbg_printf("RUN: compiling '%s'\r\n", path);
-        compiler_entry(me, src, path);
-        me->argc = 0;
-        me->cmdline[0] = '\0';
-        dbg_serial("RUN: done\r\n");
+        else if (path)
+        {
+            task_t *me = task_current();
+            if (args && args[0])
+            {
+                task_set_cmdline(me, args);
+            }
+            dbg_printf("RUN: compiling '%s'\r\n", path);
+            compiler_entry(me, src, path);
+            me->argc = 0;
+            me->cmdline[0] = '\0';
+            dbg_serial("RUN: done\r\n");
+        }
     }
 
     if (src)  { free(src);  }
     if (path) { free(path); }
     if (args) { free(args); }
+}
+
+static int _fool_spawn_child(const char *task_name, const char *src,
+                             const char *path, const char *args,
+                             bool detach_console, bool *out_copied)
+{
+    fool_child_handoff_t h = { src, path, args, detach_console, 0 };
+
+    for (;;)
+    {
+        uint64_t fl = cpu_save_cli();
+        if (!_child_handoff)
+        {
+            _child_handoff = &h;
+            cpu_restore_flags(fl);
+            break;
+        }
+        cpu_restore_flags(fl);
+        task_yield();
+    }
+
+    int tid = task_create(task_name, _child_task_entry);
+    if (tid < 0)
+    {
+        uint64_t fl = cpu_save_cli();
+        if (_child_handoff == &h)
+        {
+            _child_handoff = (0);
+        }
+        cpu_restore_flags(fl);
+        if (out_copied)
+        {
+            *out_copied = false;
+        }
+        return -1;
+    }
+
+    while (!h.copied && task_is_alive((uint32_t)tid))
+    {
+        task_yield();
+    }
+
+    {
+        uint64_t fl = cpu_save_cli();
+        if (_child_handoff == &h)
+        {
+            _child_handoff = (0);
+        }
+        cpu_restore_flags(fl);
+    }
+
+    if (out_copied)
+    {
+        *out_copied = (h.copied != 0);
+    }
+    return tid;
 }
 
 static void fool_run(const char *file, const char *args)
@@ -921,16 +887,10 @@ static void fool_run(const char *file, const char *args)
         return;
     }
 
-    u32 sz = 0;
-    char *src = fool_read_file("run", file, &sz);
+    char *src = fool_read_file("run", file, (0));
     if (!src)
     {
         return;
-    }
-
-    while (_run_handoff)
-    {
-        task_yield();
     }
 
     const char *base = file;
@@ -942,30 +902,17 @@ static void fool_run(const char *file, const char *args)
         }
     }
 
-    fool_run_handoff_t h = { src, sz, file, args, 0 };
-    _run_handoff = &h;
-
-    int tid = task_create(base, _run_task_entry);
-    if (tid < 0)
-    {
-        _run_handoff = (0);
-        free(src);
-        cprintf(COL_RED, "run: failed to spawn '%s'\n", file);
-        return;
-    }
-
-    while (!h.copied && task_is_alive((u32)tid))
-    {
-        task_yield();
-    }
-    if (_run_handoff == &h)
-    {
-        _run_handoff = (0);
-    }
+    bool copied = false;
+    int tid = _fool_spawn_child(base, src, file, args, false, &copied);
     /* Free Fool's own buffer on Fool's own heap (child owns its private copy). */
     free(src);
 
-    if (!h.copied)
+    if (tid < 0)
+    {
+        cprintf(COL_RED, "run: failed to spawn '%s'\n", file);
+        return;
+    }
+    if (!copied)
     {
         return;
     }
@@ -989,41 +936,6 @@ static void fool_run(const char *file, const char *args)
     }
 }
 
-typedef struct {
-    const char  *src;
-    size_t       len;
-    volatile int copied;
-} popup_handoff_t;
-
-static popup_handoff_t *volatile _popup_handoff = (0);
-
-static void _popup_task_entry(void)
-{
-    popup_handoff_t *h = _popup_handoff;
-    char *src = (h && h->src) ? _dup_str(h->src, h->len) : (0);
-    _popup_handoff = (0);
-    if (h)
-    {
-        h->copied = 1;
-    }
-
-    if (!src)
-    {
-        return;
-    }
-
-    task_detach_console();
-
-    compiler_ctx_t *cc = compiler_ctx_new(src, 0, "<popup>");
-    if (cc)
-    {
-        exec_cmd_line(cc);
-        compiler_ctx_del(cc);
-    }
-
-    free(src);
-}
-
 static i32 wrap_popup(const char *mosl_code)
 {
     if (!mosl_code || !mosl_code[0])
@@ -1032,58 +944,9 @@ static i32 wrap_popup(const char *mosl_code)
     }
 
     char local_src[512];
-    size_t len = strlen(mosl_code);
-    if (len >= sizeof(local_src) - 1)
-    {
-        len = sizeof(local_src) - 2;
-    }
-    memcpy(local_src, mosl_code, len);
-    if (len == 0 || local_src[len - 1] != '\n')
-    {
-        local_src[len++] = '\n';
-    }
-    local_src[len] = '\0';
+    _copy_with_newline(local_src, sizeof(local_src), mosl_code);
 
-    popup_handoff_t h = { local_src, len, 0 };
-    for (;;)
-    {
-        uint64_t fl = cpu_save_cli();
-        if (!_popup_handoff)
-        {
-            _popup_handoff = &h;
-            cpu_restore_flags(fl);
-            break;
-        }
-        cpu_restore_flags(fl);
-        task_yield();
-    }
-
-    int tid = task_create("PopUp", _popup_task_entry);
-    if (tid < 0)
-    {
-        uint64_t fl = cpu_save_cli();
-        if (_popup_handoff == &h)
-        {
-            _popup_handoff = (0);
-        }
-        cpu_restore_flags(fl);
-        return -1;
-    }
-
-    while (!h.copied && task_is_alive((uint32_t)tid))
-    {
-        task_yield();
-    }
-    {
-        uint64_t fl = cpu_save_cli();
-        if (_popup_handoff == &h)
-        {
-            _popup_handoff = (0);
-        }
-        cpu_restore_flags(fl);
-    }
-
-    return (i32)tid;
+    return (i32)_fool_spawn_child("PopUp", local_src, (0), (0), true, (0));
 }
 
 /* ---- MOSL exports for fool-local static functions ---- */
@@ -1134,17 +997,7 @@ int fool_exec(const char *line)
     }
 
     char buf[FOOL_PMT_MAX];
-    size_t len = strlen(line);
-    if (len >= sizeof(buf) - 1)
-    {
-        len = sizeof(buf) - 2;
-    }
-    memcpy(buf, line, len);
-    if (len == 0 || buf[len - 1] != '\n')
-    {
-        buf[len++] = '\n';
-    }
-    buf[len] = '\0';
+    _copy_with_newline(buf, sizeof(buf), line);
 
     if (fool_queue_repl_line(buf) < 0)
     {
@@ -1161,15 +1014,12 @@ int fool_exec(const char *line)
 
 static char *_fool_consume_injected(void)
 {
-    size_t len = strlen(_fool_injected_line);
-    char *out = (char *)malloc(len + 1);
-
+    char *out = kstrdup(_fool_injected_line);
     if (!out)
     {
         return (0);
     }
 
-    memcpy(out, _fool_injected_line, len + 1);
     _fool_injected_line[0] = '\0';
     _fool_injected_ready = 0;
     return out;
@@ -1390,6 +1240,53 @@ static bool _is_ctrl_c(uint8_t sc, char ch, uint8_t mods)
            (sc == SC_C || ch == 'c' || ch == 'C');
 }
 
+static char *_dup_with_newline(const char *s)
+{
+    size_t len = strlen(s);
+    bool has_nl = (len > 0 && s[len - 1] == '\n');
+    char *out = (char *)malloc(len + (has_nl ? 1 : 2));
+    if (!out)
+    {
+        return (0);
+    }
+    memcpy(out, s, len);
+    if (!has_nl)
+    {
+        out[len++] = '\n';
+    }
+    out[len] = '\0';
+    return out;
+}
+
+static size_t _line_insert_chars(char *buf, size_t *col, char ch, size_t count)
+{
+    size_t len = strlen(buf);
+    size_t avail = (FOOL_PMT_MAX - 1 > len) ? (FOOL_PMT_MAX - 1 - len) : 0;
+    if (count > avail)
+    {
+        count = avail;
+    }
+    if (count == 0)
+    {
+        return 0;
+    }
+    memmove(&buf[*col + count], &buf[*col], len - *col + 1);
+    memset(&buf[*col], (unsigned char)ch, count);
+    *col += count;
+    return count;
+}
+
+static bool _line_delete_char(char *buf, size_t col)
+{
+    size_t len = strlen(buf);
+    if (col >= len)
+    {
+        return false;
+    }
+    memmove(&buf[col], &buf[col + 1], len - col);
+    return true;
+}
+
 static char *_pmt_cancel_line(uint32_t row)
 {
     if (_fool_cc)
@@ -1399,19 +1296,24 @@ static char *_pmt_cancel_line(uint32_t row)
     _pmt_set_cursor_clamped(0, row);
     con_putchar('\n');
     con_puts("^C\n");
-    char *empty = (char *)malloc(2);
-    if (!empty)
-    {
-        return (0);
-    }
-    empty[0] = '\n';
-    empty[1] = '\0';
-    return empty;
+    return _dup_with_newline("");
 }
 
 static size_t _block_prefix(int line)
 {
     return line == 0 && !_editing_note ? strlen(FOOL_PROMPT) : 0;
+}
+
+static size_t _blk_view_left(int line_idx, size_t col, size_t *out_width)
+{
+    size_t plen = _block_prefix(line_idx);
+    size_t cols = con_get_cols();
+    size_t width = cols > plen ? cols - plen : 1;
+    if (out_width)
+    {
+        *out_width = width;
+    }
+    return col >= width ? col - width + 1 : 0;
 }
 
 static void _blk_draw_line(int top_row, int view_top, int line_idx)
@@ -1446,9 +1348,8 @@ static void _blk_place_cursor(int top_row, int view_top, int cur_line, size_t cu
         return;
     }
     size_t plen = _block_prefix(cur_line);
-    size_t cols = con_get_cols();
-    size_t width = cols > plen ? cols - plen : 1;
-    size_t left = cur_col >= width ? cur_col - width + 1 : 0;
+    size_t width = 1;
+    size_t left = _blk_view_left(cur_line, cur_col, &width);
     if (strlen(_blk_lines[cur_line]) >= width)
     {
         _blk_draw_line(top_row, view_top, cur_line);
@@ -1565,10 +1466,75 @@ static bool _blk_join_lines(int dst, int *nlines)
     return true;
 }
 
+static void _blk_sync_cursor(int *top_row, int *view_top, int nlines, int prev_nlines,
+                             int cur_line, size_t cur_col, bool force_redraw)
+{
+    if (force_redraw || _blk_ensure_visible(top_row, view_top, nlines, cur_line))
+    {
+        _blk_redraw(*top_row, *view_top, nlines, prev_nlines, cur_line, cur_col);
+    }
+    else
+    {
+        _blk_place_cursor(*top_row, *view_top, cur_line, cur_col);
+    }
+}
+
+static void _blk_redraw_visible(int *top_row, int *view_top, int nlines, int *prev_nlines,
+                                int cur_line, size_t cur_col)
+{
+    _blk_ensure_visible(top_row, view_top, nlines, cur_line);
+    _blk_redraw(*top_row, *view_top, nlines, *prev_nlines, cur_line, cur_col);
+    *prev_nlines = nlines;
+}
+
+static char *_blk_join_output(int nlines)
+{
+    size_t total = 0;
+    for (int i = 0; i < nlines; i++)
+    {
+        total += strlen(_blk_lines[i]) + 1;
+    }
+    char *out = (char *)malloc(total + 1);
+    if (!out)
+    {
+        return (0);
+    }
+    char *dst = out;
+    for (int i = 0; i < nlines; i++)
+    {
+        size_t len = strlen(_blk_lines[i]);
+        memcpy(dst, _blk_lines[i], len);
+        dst += len;
+        *dst++ = '\n';
+    }
+    *dst = '\0';
+    return out;
+}
+
+static void _blk_exit_to_single_line(int top_row, int nlines,
+                                     const char *text, size_t cursor)
+{
+    for (int i = top_row; i < (int)con_get_rows() && i < top_row + nlines; ++i)
+    {
+        con_clear_row((uint32_t)i);
+    }
+    con_set_cursor(0, (uint32_t)top_row);
+    strcpy(_pmt_buf, text);
+    _pmt_idx = cursor;
+    _editing_note = false;
+    _pmt_redraw();
+}
+
 static const char *_blk_newline(const char *s)
 {
     while (*s && *s != '\n') { s++; }
     return *s ? s : (0);
+}
+
+static void _pmt_save_draft(void)
+{
+    strcpy(_draft, _pmt_buf);
+    _draft_cursor = _pmt_idx;
 }
 
 /* History is chronological even across ring wrap. Moving past the newest
@@ -1578,8 +1544,7 @@ static void _history_step(int older)
     if (_hist_browse < 0)
     {
         if (!older || !_hist_count) { return; }
-        strcpy(_draft, _pmt_buf);
-        _draft_cursor = _pmt_idx;
+        _pmt_save_draft();
         _hist_browse = (_hist_write + FOOL_HIST_MAX - 1) % FOOL_HIST_MAX;
         return;
     }
@@ -1653,9 +1618,7 @@ load_entry:
         memcpy(_blk_lines[1], first_line + split_idx, flen - split_idx + 1);
     }
 redraw_entry:
-    _blk_ensure_visible(&top_row, &view_top, nlines, cur_line);
-    _blk_redraw(top_row, view_top, nlines, prev_nlines, cur_line, cur_col);
-    prev_nlines = nlines;
+    _blk_redraw_visible(&top_row, &view_top, nlines, &prev_nlines, cur_line, cur_col);
 
     for (;;)
     {
@@ -1751,15 +1714,7 @@ redraw_entry:
                 bool is_note = _entries[_hist_browse].kind == DOC_TEXT;
                 if (!draft_lines && !is_note && !_blk_newline(text) && strlen(text) < FOOL_PMT_MAX)
                 {
-                    for (int i = top_row; i < (int)con_get_rows() && i < top_row + nlines; ++i)
-                    {
-                        con_clear_row(i);
-                    }
-                    con_set_cursor(0, top_row);
-                    strcpy(_pmt_buf, text);
-                    _pmt_idx = strlen(_pmt_buf);
-                    _editing_note = false;
-                    _pmt_redraw();
+                    _blk_exit_to_single_line(top_row, nlines, text, strlen(text));
                     return (0);
                 }
                 _editing_note = is_note;
@@ -1787,15 +1742,7 @@ redraw_entry:
                 recalled = draft_note;
                 goto redraw_entry;
             }
-            for (int i = top_row; i < (int)con_get_rows() && i < top_row + nlines; ++i)
-            {
-                con_clear_row(i);
-            }
-            con_set_cursor(0, top_row);
-            strcpy(_pmt_buf, _draft);
-            _pmt_idx = _draft_cursor;
-            _editing_note = false;
-            _pmt_redraw();
+            _blk_exit_to_single_line(top_row, nlines, _draft, _draft_cursor);
             return (0);
         }
         if (sc == SC_ESCAPE || _is_ctrl_c(sc, ch, mods))
@@ -1818,17 +1765,8 @@ redraw_entry:
             {
                 /* Preserve the complete draft before narrowing to the range.
                  * Keep it inert even if the selected snippet fails to compile. */
-                char *original = malloc((size_t)nlines * FOOL_PMT_MAX + 1);
+                char *original = _blk_join_output(nlines);
                 if (!original) continue;
-                char *pos = original;
-                for (int i=0; i<nlines; ++i)
-                {
-                    size_t n = strlen(_blk_lines[i]);
-                    memcpy(pos, _blk_lines[i], n);
-                    pos += n;
-                    *pos++ = '\n';
-                }
-                *pos = 0;
                 bool was_note = _editing_note;
                 _editing_note = true;
                 u32 saved = _pmt_store_history(original);
@@ -1861,9 +1799,7 @@ redraw_entry:
                 goal_col = cur_col = start;
                 anchor = -1;
                 dirty = true;
-                _blk_ensure_visible(&top_row, &view_top, nlines, cur_line);
-                _blk_redraw(top_row,view_top,nlines,prev_nlines,cur_line,cur_col);
-                prev_nlines = nlines;
+                _blk_redraw_visible(&top_row, &view_top, nlines, &prev_nlines, cur_line, cur_col);
                 if (sc == SC_DELETE || sc == SC_BACKSPACE) continue;
                 if (sc == SC_ENTER) mods |= MOD_SHIFT;
             }
@@ -1893,25 +1829,11 @@ redraw_entry:
             if (keep_note || (!(mods & MOD_SHIFT) && (explicit_run ||
                 ((!_editing_note || (wrapper_typed && wrapped)) && complete && (single || at_end)))))
             {
-                size_t total = 0;
-                for (int i = 0; i < nlines; i++)
-                {
-                    total += strlen(_blk_lines[i]) + 1;
-                }
-                char *out = (char *)malloc(total + 1);
+                char *out = _blk_join_output(nlines);
                 if (!out)
                 {
                     return (0);
                 }
-                size_t pos = 0;
-                for (int i = 0; i < nlines; i++)
-                {
-                    size_t l = strlen(_blk_lines[i]);
-                    memcpy(out + pos, _blk_lines[i], l);
-                    pos += l;
-                    out[pos++] = '\n';
-                }
-                out[pos] = '\0';
                 if (_editing_note != keep_note)
                 {
                     _editing_note = keep_note;
@@ -1920,13 +1842,7 @@ redraw_entry:
                 uint32_t id = _pmt_store_history(single ? _blk_lines[0] : out);
                 for (int j = view_top; j < nlines && top_row + j - view_top < (int)con_get_rows(); j++)
                 {
-                    size_t left = 0;
-                    if (j == cur_line)
-                    {
-                        size_t cols = con_get_cols(), plen = _block_prefix(j);
-                        size_t width = cols > plen ? cols - plen : 1;
-                        left = cur_col >= width ? cur_col - width + 1 : 0;
-                    }
+                    size_t left = (j == cur_line) ? _blk_view_left(j, cur_col, (0)) : 0;
                     con_bind_source(top_row + j - view_top, doc_position(id, j, left, false));
                 }
                 _pmt_set_cursor_clamped(0, _blk_last_visible_row(top_row, view_top, nlines));
@@ -1949,9 +1865,7 @@ redraw_entry:
                 cur_col = 0;
                 dirty = true;
 
-                _blk_ensure_visible(&top_row, &view_top, nlines, cur_line);
-                _blk_redraw(top_row, view_top, nlines, prev_nlines, cur_line, cur_col);
-                prev_nlines = nlines;
+                _blk_redraw_visible(&top_row, &view_top, nlines, &prev_nlines, cur_line, cur_col);
             }
             else
             {
@@ -1974,14 +1888,7 @@ redraw_entry:
                 {
                     cur_col = len;
                 }
-                if (_blk_ensure_visible(&top_row, &view_top, nlines, cur_line))
-                {
-                    _blk_redraw(top_row, view_top, nlines, prev_nlines, cur_line, cur_col);
-                }
-                else
-                {
-                    _blk_place_cursor(top_row, view_top, cur_line, cur_col);
-                }
+                _blk_sync_cursor(&top_row, &view_top, nlines, prev_nlines, cur_line, cur_col, false);
             }
             break;
         }
@@ -1996,14 +1903,7 @@ redraw_entry:
             {
                 cur_line--;
                 cur_col = strlen(_blk_lines[cur_line]);
-                if (_blk_ensure_visible(&top_row, &view_top, nlines, cur_line))
-                {
-                    _blk_redraw(top_row, view_top, nlines, prev_nlines, cur_line, cur_col);
-                }
-                else
-                {
-                    _blk_place_cursor(top_row, view_top, cur_line, cur_col);
-                }
+                _blk_sync_cursor(&top_row, &view_top, nlines, prev_nlines, cur_line, cur_col, false);
             }
             break;
 
@@ -2019,14 +1919,7 @@ redraw_entry:
             {
                 cur_line++;
                 cur_col = 0;
-                if (_blk_ensure_visible(&top_row, &view_top, nlines, cur_line))
-                {
-                    _blk_redraw(top_row, view_top, nlines, prev_nlines, cur_line, cur_col);
-                }
-                else
-                {
-                    _blk_place_cursor(top_row, view_top, cur_line, cur_col);
-                }
+                _blk_sync_cursor(&top_row, &view_top, nlines, prev_nlines, cur_line, cur_col, false);
             }
             break;
         }
@@ -2077,14 +1970,8 @@ redraw_entry:
                 {
                     cur_col = len;
                 }
-                if (view_top != old_vt || _blk_ensure_visible(&top_row, &view_top, nlines, cur_line))
-                {
-                    _blk_redraw(top_row, view_top, nlines, prev_nlines, cur_line, cur_col);
-                }
-                else
-                {
-                    _blk_place_cursor(top_row, view_top, cur_line, cur_col);
-                }
+                _blk_sync_cursor(&top_row, &view_top, nlines, prev_nlines,
+                                 cur_line, cur_col, view_top != old_vt);
             }
             break;
         }
@@ -2094,14 +1981,7 @@ redraw_entry:
             {
                 cur_line = 0;
                 cur_col = 0;
-                if (_blk_ensure_visible(&top_row, &view_top, nlines, cur_line))
-                {
-                    _blk_redraw(top_row, view_top, nlines, prev_nlines, cur_line, cur_col);
-                }
-                else
-                {
-                    _blk_place_cursor(top_row, view_top, cur_line, cur_col);
-                }
+                _blk_sync_cursor(&top_row, &view_top, nlines, prev_nlines, cur_line, cur_col, false);
             }
             else
             {
@@ -2115,14 +1995,7 @@ redraw_entry:
             {
                 cur_line = nlines - 1;
                 cur_col = strlen(_blk_lines[cur_line]);
-                if (_blk_ensure_visible(&top_row, &view_top, nlines, cur_line))
-                {
-                    _blk_redraw(top_row, view_top, nlines, prev_nlines, cur_line, cur_col);
-                }
-                else
-                {
-                    _blk_place_cursor(top_row, view_top, cur_line, cur_col);
-                }
+                _blk_sync_cursor(&top_row, &view_top, nlines, prev_nlines, cur_line, cur_col, false);
             }
             else
             {
@@ -2134,10 +2007,8 @@ redraw_entry:
         case SC_BACKSPACE:
             if (cur_col > 0)
             {
-                size_t len = strlen(_blk_lines[cur_line]);
                 cur_col--;
-                memmove(&_blk_lines[cur_line][cur_col],
-                        &_blk_lines[cur_line][cur_col + 1], len - cur_col);
+                _line_delete_char(_blk_lines[cur_line], cur_col);
                 dirty = true;
                 _blk_draw_line(top_row, view_top, cur_line);
                 _blk_place_cursor(top_row, view_top, cur_line, cur_col);
@@ -2150,20 +2021,14 @@ redraw_entry:
                     cur_line--;
                     cur_col = prev_len;
                     dirty = true;
-                    _blk_ensure_visible(&top_row, &view_top, nlines, cur_line);
-                    _blk_redraw(top_row, view_top, nlines, prev_nlines, cur_line, cur_col);
-                    prev_nlines = nlines;
+                    _blk_redraw_visible(&top_row, &view_top, nlines, &prev_nlines, cur_line, cur_col);
                 }
             }
             break;
 
         case SC_DELETE:
-        {
-            size_t len = strlen(_blk_lines[cur_line]);
-            if (cur_col < len)
+            if (_line_delete_char(_blk_lines[cur_line], cur_col))
             {
-                memmove(&_blk_lines[cur_line][cur_col],
-                        &_blk_lines[cur_line][cur_col + 1], len - cur_col);
                 dirty = true;
                 _blk_draw_line(top_row, view_top, cur_line);
                 _blk_place_cursor(top_row, view_top, cur_line, cur_col);
@@ -2171,27 +2036,13 @@ redraw_entry:
             else if (cur_line + 1 < nlines && _blk_join_lines(cur_line, &nlines))
             {
                 dirty = true;
-                _blk_ensure_visible(&top_row, &view_top, nlines, cur_line);
-                _blk_redraw(top_row, view_top, nlines, prev_nlines, cur_line, cur_col);
-                prev_nlines = nlines;
+                _blk_redraw_visible(&top_row, &view_top, nlines, &prev_nlines, cur_line, cur_col);
             }
             break;
-        }
 
         case SC_TAB:
-        {
-            size_t len = strlen(_blk_lines[cur_line]);
-            size_t add = (FOOL_PMT_MAX - 1 > len) ? (FOOL_PMT_MAX - 1 - len) : 0;
-            if (add > 4)
+            if (_line_insert_chars(_blk_lines[cur_line], &cur_col, ' ', 4) > 0)
             {
-                add = 4;
-            }
-            if (add > 0)
-            {
-                memmove(&_blk_lines[cur_line][cur_col + add],
-                        &_blk_lines[cur_line][cur_col], len - cur_col + 1);
-                memset(&_blk_lines[cur_line][cur_col], ' ', add);
-                cur_col += add;
                 dirty = true;
                 _blk_draw_line(top_row, view_top, cur_line);
                 _blk_place_cursor(top_row, view_top, cur_line, cur_col);
@@ -2201,18 +2052,12 @@ redraw_entry:
                 limit_shown = true;
             }
             break;
-        }
 
         default:
             if (ch >= ' ' && !(mods & (MOD_CTRL | MOD_ALT)))
             {
-                size_t len = strlen(_blk_lines[cur_line]);
-                if (len < FOOL_PMT_MAX - 1)
+                if (_line_insert_chars(_blk_lines[cur_line], &cur_col, ch, 1) > 0)
                 {
-                    memmove(&_blk_lines[cur_line][cur_col + 1],
-                            &_blk_lines[cur_line][cur_col], len - cur_col + 1);
-                    _blk_lines[cur_line][cur_col] = ch;
-                    cur_col++;
                     dirty = true;
                     _blk_draw_line(top_row, view_top, cur_line);
                     _blk_place_cursor(top_row, view_top, cur_line, cur_col);
@@ -2264,6 +2109,25 @@ static size_t _pmt_view_start(size_t plen)
     return _pmt_idx > last ? _pmt_idx - last : 0;
 }
 
+static bool _pmt_sel_bounds(size_t *lo, size_t *hi)
+{
+    if (_pmt_sel_anchor < 0 || (size_t)_pmt_sel_anchor == _pmt_idx)
+    {
+        return false;
+    }
+    if (_pmt_sel_anchor < (int32_t)_pmt_idx)
+    {
+        *lo = (size_t)_pmt_sel_anchor;
+        *hi = _pmt_idx;
+    }
+    else
+    {
+        *lo = _pmt_idx;
+        *hi = (size_t)_pmt_sel_anchor;
+    }
+    return true;
+}
+
 static void _pmt_redraw(void)
 {
     size_t plen = strlen(FOOL_PROMPT);
@@ -2274,13 +2138,9 @@ static void _pmt_redraw(void)
     con_set_cursor(0, con_get_cy());
     _pmt_prompt();
 
-    if (_pmt_sel_anchor >= 0 && (size_t)_pmt_sel_anchor != _pmt_idx)
+    size_t lo, hi;
+    if (_pmt_sel_bounds(&lo, &hi))
     {
-        size_t lo = (_pmt_sel_anchor < (int32_t)_pmt_idx)
-                    ? (size_t)_pmt_sel_anchor : _pmt_idx;
-        size_t hi = (_pmt_sel_anchor < (int32_t)_pmt_idx)
-                    ? _pmt_idx : (size_t)_pmt_sel_anchor;
-
         size_t start = _pmt_view_start(plen);
         if (lo < start) lo = start;
         if (hi > len) hi = len;
@@ -2305,16 +2165,12 @@ static void _pmt_redraw(void)
 
 static int _pmt_delete_selection(void)
 {
-    if (_pmt_sel_anchor < 0 || (size_t)_pmt_sel_anchor == _pmt_idx)
+    size_t lo, hi;
+    if (!_pmt_sel_bounds(&lo, &hi))
     {
         _pmt_sel_anchor = -1;
         return 0;
     }
-
-    size_t lo = (_pmt_sel_anchor < (int32_t)_pmt_idx)
-                ? (size_t)_pmt_sel_anchor : _pmt_idx;
-    size_t hi = (_pmt_sel_anchor < (int32_t)_pmt_idx)
-                ? _pmt_idx : (size_t)_pmt_sel_anchor;
 
     memmove(&_pmt_buf[lo], &_pmt_buf[hi], strlen(_pmt_buf) - hi + 1);
     _pmt_idx = lo;
@@ -2385,6 +2241,29 @@ static uint32_t _screen_store_history(const char *out)
     return _pmt_store_history(out);
 }
 
+static void _screen_commit(const char *out, uint32_t pmt_row,
+                           bool rebind, int rebind_start, int rebind_end)
+{
+    strcpy(_screen_draft, _pmt_buf);
+    _screen_cursor = _pmt_idx;
+    _editing_note = false;
+    if (rebind)
+    {
+        uint32_t new_id = _screen_store_history(out);
+        if (new_id)
+        {
+            con_rebind_abs_source(rebind_start, rebind_end, new_id);
+        }
+    }
+    else
+    {
+        _pmt_store_history(out);
+    }
+    con_scroll_fwd(0xffffffffu);
+    con_set_cursor(0, pmt_row);
+    con_clear_row_from(0);
+}
+
 /* Execute a bound command or multiline block directly off the screen (with any
  * in-place edits preserved) without cloning it down onto the prompt line. */
 static char *_screen_exec_source(uint32_t vis_row, uint32_t pmt_row)
@@ -2451,19 +2330,11 @@ static char *_screen_exec_source(uint32_t vis_row, uint32_t pmt_row)
     char *out = (0);
     if (!any_edited && have_entry)
     {
-        size_t elen = strlen(_entries[slot].text);
-        bool has_nl = (elen > 0 && _entries[slot].text[elen - 1] == '\n');
-        out = (char *)malloc(elen + (has_nl ? 1 : 2));
+        out = _dup_with_newline(_entries[slot].text);
         if (!out)
         {
             return (0);
         }
-        memcpy(out, _entries[slot].text, elen);
-        if (!has_nl)
-        {
-            out[elen++] = '\n';
-        }
-        out[elen] = '\0';
     }
     else
     {
@@ -2485,17 +2356,7 @@ static char *_screen_exec_source(uint32_t vis_row, uint32_t pmt_row)
         *dst = '\0';
     }
 
-    strcpy(_screen_draft, _pmt_buf);
-    _screen_cursor = _pmt_idx;
-    _editing_note = false;
-    uint32_t new_id = _screen_store_history(out);
-    if (new_id)
-    {
-        con_rebind_abs_source(start, end, new_id);
-    }
-    con_scroll_fwd(0xffffffffu);
-    con_set_cursor(0, pmt_row);
-    con_clear_row_from(0);
+    _screen_commit(out, pmt_row, true, start, end);
     return out;
 }
 
@@ -2531,28 +2392,14 @@ static char *_screen_exec_edited_line(uint32_t vis_row, uint32_t pmt_row)
         return (0);
     }
 
-    size_t n = strlen(text);
-    char *out = (char *)malloc(n + 2);
+    char *out = _dup_with_newline(text);
     if (!out)
     {
         return (0);
     }
-    memcpy(out, text, n);
-    out[n] = '\n';
-    out[n + 1] = '\0';
 
     int abs_row = con_vis_to_abs(vis_row);
-    strcpy(_screen_draft, _pmt_buf);
-    _screen_cursor = _pmt_idx;
-    _editing_note = false;
-    uint32_t new_id = _screen_store_history(out);
-    if (new_id)
-    {
-        con_rebind_abs_source(abs_row, abs_row, new_id);
-    }
-    con_scroll_fwd(0xffffffffu);
-    con_set_cursor(0, pmt_row);
-    con_clear_row_from(0);
+    _screen_commit(out, pmt_row, true, abs_row, abs_row);
     return out;
 }
 
@@ -2572,14 +2419,12 @@ static char *_screen_block(int row, int bottom, int column, bool ctrl, int promp
         int first=0;
         while (line[first]==' ') ++first;
         if (line[first]!='{' || !con_typed_at(start,first)) continue;
-        size_t total=0;
         for (int r=start; r<bottom && r-start<FOOL_BLK_MAX_LINES; ++r)
         {
             if (con_source_at(r)) return 0;
             size_t len=con_read_row(r,line,sizeof(line));
             if (len>=FOOL_PMT_MAX) return 0;
             strcpy(_blk_lines[r-start],line);
-            total+=len+1;
             blk_scan_t scan;
             _blk_scan(_blk_lines,r-start+1,&scan);
             if (scan.depth || scan.close_line<0)
@@ -2595,28 +2440,57 @@ static char *_screen_block(int row, int bottom, int column, bool ctrl, int promp
             if (*tail==';') ++tail;
             while (*tail==' ') ++tail;
             if (*tail && strncmp(tail,"//",2)) return 0;
-            char *out=malloc(total+1);
+            char *out = _blk_join_output(r - start + 1);
             if (!out) return 0;
-            char *dst=out;
-            for (int i=0; i<=r-start; ++i)
-            {
-                size_t n=strlen(_blk_lines[i]);
-                memcpy(dst,_blk_lines[i],n);
-                dst+=n;
-                *dst++='\n';
-            }
-            *dst=0;
-            strcpy(_screen_draft,_pmt_buf);
-            _screen_cursor=_pmt_idx;
-            _pmt_store_history(out);
-            con_scroll_fwd(0xffffffffu);
-            con_set_cursor(0,prompt);
-            con_clear_row_from(0);
+            _screen_commit(out, (uint32_t)prompt, false, 0, 0);
             dbg_printf("FOOL:SCREEN_BLOCK lines=%d\r\n",r-start+1);
             return out;
         }
     }
     return 0;
+}
+
+static void _pmt_follow_doc_tag(uint64_t tag, uint32_t *pmt_row)
+{
+    con_scroll_fwd(0xffffffffu);
+    con_set_cursor(0, *pmt_row);
+    con_clear_row_from(0);
+    if (!doc_follow(tag))
+    {
+        printf("[unresolved document reference]\n");
+    }
+    *pmt_row = con_get_cy();
+    _pmt_redraw();
+}
+
+static void _pmt_return_to_prompt(uint32_t cur_cx, uint32_t pmt_row, size_t plen)
+{
+    size_t len = strlen(_pmt_buf);
+    uint32_t nx = cur_cx;
+    if (nx < plen)
+    {
+        nx = (uint32_t)plen;
+    }
+    nx += (uint32_t)_pmt_view_start(plen);
+    if (nx > plen + len)
+    {
+        nx = (uint32_t)(plen + len);
+    }
+    _pmt_idx = nx - plen;
+    con_set_cursor(0, pmt_row);
+    _pmt_redraw();
+}
+
+static void _pmt_splice(size_t start, size_t end, const char *rep, size_t rlen)
+{
+    size_t tail = strlen(_pmt_buf) - end;
+    if (rlen + tail + start < FOOL_PMT_MAX)
+    {
+        memmove(&_pmt_buf[start + rlen], &_pmt_buf[end], tail + 1);
+        memcpy(&_pmt_buf[start], rep, rlen);
+        _pmt_idx = start + rlen;
+        _pmt_redraw();
+    }
 }
 
 static char *fool_pmt(void *userdata)
@@ -2708,15 +2582,7 @@ static char *fool_pmt(void *userdata)
             }
             if ((tag >> 16) == 0x4000)
             {
-                con_scroll_fwd(0xffffffffu);
-                con_set_cursor(0, pmt_row);
-                con_clear_row_from(0);
-                if (!doc_follow(tag))
-                {
-                    printf("[unresolved document reference]\n");
-                }
-                pmt_row = con_get_cy();
-                _pmt_redraw();
+                _pmt_follow_doc_tag(tag, &pmt_row);
                 continue;
             }
             char *src_out = _screen_exec_source(cur_cy, pmt_row);
@@ -2744,8 +2610,7 @@ static char *fool_pmt(void *userdata)
         /* F2 explicitly opens note mode (kept out of the way of normal roaming). */
         if (sc == SC_F2 && !roaming)
         {
-            strcpy(_draft, _pmt_buf);
-            _draft_cursor = _pmt_idx;
+            _pmt_save_draft();
             con_scroll_fwd(0xffffffffu);
             _editing_note = true;
             char *result = _fool_block_edit(pmt_row, _pmt_buf, _pmt_idx, 0, (0));
@@ -2766,15 +2631,7 @@ static char *fool_pmt(void *userdata)
             uint64_t tag = con_source_at(cur_cy);
             if ((tag >> 16) == 0x4000 && sc == SC_ENTER)
             {
-                con_scroll_fwd(0xffffffffu);
-                con_set_cursor(0, pmt_row);
-                con_clear_row_from(0);
-                if (!doc_follow(tag))
-                {
-                    printf("[unresolved document reference]\n");
-                }
-                pmt_row = con_get_cy();
-                _pmt_redraw();
+                _pmt_follow_doc_tag(tag, &pmt_row);
                 continue;
             }
             uint32_t id = (uint32_t)(tag >> 32);
@@ -2800,8 +2657,7 @@ static char *fool_pmt(void *userdata)
                 {
                     if (_hist_browse < 0)
                     {
-                        strcpy(_draft, _pmt_buf);
-                        _draft_cursor = _pmt_idx;
+                        _pmt_save_draft();
                     }
                     _hist_browse = slot;
                     _pmt_sel_anchor = -1;
@@ -2827,8 +2683,7 @@ static char *fool_pmt(void *userdata)
                     continue;
                 }
                 con_scroll_fwd(0xffffffffu);
-                strcpy(_draft, _pmt_buf);
-                _draft_cursor = _pmt_idx;
+                _pmt_save_draft();
                 _pmt_sel_anchor = -1;
                 _editing_note = true;
                 char *result = _fool_block_edit(pmt_row, row, cur_cx, 0, (0));
@@ -2900,16 +2755,15 @@ static char *fool_pmt(void *userdata)
 
         case SC_ENTER:
         {
-            if (!roaming && (mods & MOD_CTRL) && !(mods & MOD_SHIFT) && _pmt_sel_anchor >= 0 && (size_t)_pmt_sel_anchor != _pmt_idx)
+            size_t a, b;
+            if (!roaming && (mods & MOD_CTRL) && !(mods & MOD_SHIFT) && _pmt_sel_bounds(&a, &b))
             {
-                size_t a = _pmt_sel_anchor, b = _pmt_idx;
-                if (a > b) { size_t t = a; a = b; b = t; }
                 _editing_note = true;
                 u32 saved = _pmt_store_history(_pmt_buf);
                 _editing_note = false;
                 if (!saved) continue;
-                memmove(_pmt_buf, _pmt_buf + a, b-a);
-                _pmt_buf[_pmt_idx = b-a] = 0;
+                memmove(_pmt_buf, _pmt_buf + a, b - a);
+                _pmt_buf[_pmt_idx = b - a] = 0;
             }
             _pmt_clear_sel(!roaming);
             con_scroll_fwd(0xffffffffu);
@@ -2935,16 +2789,7 @@ static char *fool_pmt(void *userdata)
             con_bind_source(pmt_row, doc_position(id, 0, _pmt_view_start(plen), false));
             con_putchar('\n');
 
-            size_t len = strlen(_pmt_buf);
-            char *out = (char *)malloc(len + 2);
-            if (!out)
-            {
-                return (0);
-            }
-            memcpy(out, _pmt_buf, len);
-            out[len]     = '\n';
-            out[len + 1] = '\0';
-            return out;
+            return _dup_with_newline(_pmt_buf);
         }
 
         case SC_BACKSPACE:
@@ -2964,9 +2809,7 @@ static char *fool_pmt(void *userdata)
             else if (_pmt_idx > 0)
             {
                 _pmt_idx--;
-                memmove(&_pmt_buf[_pmt_idx],
-                        &_pmt_buf[_pmt_idx + 1],
-                        strlen(_pmt_buf) - _pmt_idx);
+                _line_delete_char(_pmt_buf, _pmt_idx);
                 _pmt_redraw();
             }
             break;
@@ -2981,11 +2824,8 @@ static char *fool_pmt(void *userdata)
             {
                 _pmt_redraw();
             }
-            else if (_pmt_idx < strlen(_pmt_buf))
+            else if (_line_delete_char(_pmt_buf, _pmt_idx))
             {
-                memmove(&_pmt_buf[_pmt_idx],
-                        &_pmt_buf[_pmt_idx + 1],
-                        strlen(_pmt_buf) - _pmt_idx);
                 _pmt_redraw();
             }
             break;
@@ -3021,20 +2861,7 @@ static char *fool_pmt(void *userdata)
                     uint32_t ny = cur_cy + 1;
                     if (ny == pmt_row && !con_get_sb_offset())
                     {
-                        size_t len = strlen(_pmt_buf);
-                        uint32_t nx = cur_cx;
-                        if (nx < plen)
-                        {
-                            nx = (uint32_t)plen;
-                        }
-                        nx += _pmt_view_start(plen);
-                        if (nx > plen + len)
-                        {
-                            nx = (uint32_t)(plen + len);
-                        }
-                        _pmt_idx = nx - plen;
-                        con_set_cursor(0, pmt_row);
-                        _pmt_redraw();
+                        _pmt_return_to_prompt(cur_cx, pmt_row, plen);
                     }
                     else
                     {
@@ -3047,20 +2874,7 @@ static char *fool_pmt(void *userdata)
                     con_scroll_fwd(1);
                     if (!con_get_sb_offset())
                     {
-                        size_t len = strlen(_pmt_buf);
-                        uint32_t nx = cur_cx;
-                        if (nx < plen)
-                        {
-                            nx = (uint32_t)plen;
-                        }
-                        nx += _pmt_view_start(plen);
-                        if (nx > plen + len)
-                        {
-                            nx = (uint32_t)(plen + len);
-                        }
-                        _pmt_idx = nx - plen;
-                        con_set_cursor(0, pmt_row);
-                        _pmt_redraw();
+                        _pmt_return_to_prompt(cur_cx, pmt_row, plen);
                         compositor_wake();
                     }
                 }
@@ -3260,16 +3074,7 @@ static char *fool_pmt(void *userdata)
             if (nmatches == 1)
             {
                 /* single match -- complete in-place */
-                const char *name = matches[0]->str;
-                size_t nlen = strlen(name);
-                size_t tail = strlen(_pmt_buf) - end;
-                if (nlen + tail + start < FOOL_PMT_MAX)
-                {
-                    memmove(&_pmt_buf[start + nlen], &_pmt_buf[end], tail + 1);
-                    memcpy(&_pmt_buf[start], name, nlen);
-                    _pmt_idx = start + nlen;
-                    _pmt_redraw();
-                }
+                _pmt_splice(start, end, matches[0]->str, strlen(matches[0]->str));
             }
             else
             {
@@ -3288,14 +3093,7 @@ static char *fool_pmt(void *userdata)
                 /* extend to common prefix if longer than typed prefix */
                 if (common > pflen)
                 {
-                    size_t tail = strlen(_pmt_buf) - end;
-                    if (common + tail + start < FOOL_PMT_MAX)
-                    {
-                        memmove(&_pmt_buf[start + common], &_pmt_buf[end], tail + 1);
-                        memcpy(&_pmt_buf[start], matches[0]->str, common);
-                        _pmt_idx = start + common;
-                        _pmt_redraw();
-                    }
+                    _pmt_splice(start, end, matches[0]->str, common);
                 }
                 else
                 {
@@ -3332,13 +3130,7 @@ static char *fool_pmt(void *userdata)
                 {
                     con_scroll_fwd(0xFFFFFFFFu);
                     _pmt_delete_selection();
-                    size_t len = strlen(_pmt_buf);
-                    for (size_t i = len + 1; i > _pmt_idx; i--)
-                    {
-                        _pmt_buf[i] = _pmt_buf[i - 1];
-                    }
-                    _pmt_buf[_pmt_idx] = ch;
-                    _pmt_idx++;
+                    _line_insert_chars(_pmt_buf, &_pmt_idx, ch, 1);
                     _pmt_redraw();
                 }
             }

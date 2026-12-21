@@ -11735,6 +11735,11 @@ void paradise_entry(void)
         if (ev.type == EV_KEY_PRESS)
         {
             u8 sc   = ev.key.scancode;
+            if (sc == SC_LSHIFT || sc == SC_RSHIFT || sc == SC_LCTRL ||
+                sc == SC_LALT || sc == SC_CAPSLOCK)
+            {
+                continue;
+            }
             u8 mods = ev.key.modifiers;
             char ch  = ev.key.ascii;
             state->status_msg[0] = '\0';

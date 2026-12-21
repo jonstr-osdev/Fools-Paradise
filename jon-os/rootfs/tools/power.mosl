@@ -1,0 +1,127 @@
+#ifndef MOSL_POWER
+#define MOSL_POWER
+
+// power.mosl -- reboot (0xCF9 / 8042) and ACPI S5 shutdown
+// Reuses kernel ACPI table lookup (c::acpi_find_table) and port I/O (c::io_*).
+//
+// Usage:
+//     power::reboot();    // or reboot();
+//     power::shutdown();  // or shutdown();
+
+namespace power
+{
+    u8 _aml_byte(u8 *p, u64 *idx)
+    {
+        u64 k = *idx;
+        if (p[k] == 0x0A) { *idx = k + 2; return p[k + 1]; } // BytePrefix
+        if (p[k] == 0x00) { *idx = k + 1; return 0; }        // ZeroOp
+        if (p[k] == 0x01) { *idx = k + 1; return 1; }        // OneOp
+        *idx = k + 1;
+        return p[k];
+    }
+
+    void reboot()
+    {
+        c::dbg_log("POWER:REBOOT\r\n");
+        c::unsafe_raw_io(1);
+        asm { cli }
+        c::io_out8(0xCF9, 0x02);    // Intel PCH / PCI reset
+        c::io_out8(0xCF9, 0x06);
+        c::io_out8(0x64,  0xFE);    // 8042 keyboard controller fallback
+        asm {
+        .hang:
+            hlt
+            jmp .hang
+        }
+    }
+
+    void shutdown()
+    {
+        c::dbg_log("POWER:SHUTDOWN\r\n");
+        c::unsafe_raw_io(1);
+
+        u8 *fadt = c::acpi_find_table("FACP");
+        if (fadt != nullptr)
+        {
+            u32 fadt_len = *(u32 *)(fadt + 4);
+            u32 smi_cmd  = *(u32 *)(fadt + 48);
+            u8  acpi_en  = fadt[52];
+            u16 pm1a     = (u16)(*(u32 *)(fadt + 64));
+            u16 pm1b     = (u16)(*(u32 *)(fadt + 68));
+
+            if (pm1a == 0 && fadt_len >= 220 && fadt[208] == 1)
+            {
+                pm1a = (u16)(*(u64 *)(fadt + 212)); // X_PM1aControlBlock (I/O)
+            }
+
+            u64 dsdt_addr = (u64)(*(u32 *)(fadt + 40));
+            if (dsdt_addr == 0 && fadt_len >= 148)
+            {
+                dsdt_addr = *(u64 *)(fadt + 140);   // X_Dsdt
+            }
+
+            u64 max_id = 0x800000000;
+            if (pm1a != 0 && dsdt_addr != 0 && dsdt_addr < max_id - 36)
+            {
+                u8 *dsdt = (u8 *)dsdt_addr;
+                u32 dlen = *(u32 *)(dsdt + 4);
+                if (dlen >= 36 && dlen <= 0x100000 && dsdt_addr <= max_id - (u64)dlen)
+                {
+                    for (u32 i = 36; i + 12 < dlen; i++)
+                    {
+                        u8 *p = dsdt + i;
+                        if (c::memcmp(p, "_S5_", 4) != 0 || p[4] != 0x12) { continue; }
+                        if (dsdt[i - 1] != 0x08 && !(dsdt[i - 2] == 0x08 && dsdt[i - 1] == 0x5C))
+                        {
+                            continue;
+                        }
+
+                        u64 k = 5 + 1 + (u64)((p[5] >> 6) & 3) + 1;
+                        if ((u64)i + k + 4 > (u64)dlen) { continue; }
+                        u16 slp_a = (u16)_aml_byte(p, &k);
+                        u16 slp_b = (u16)_aml_byte(p, &k);
+
+                        if (smi_cmd != 0 && acpi_en != 0 && (c::io_in16(pm1a) & 1) == 0)
+                        {
+                            c::io_out8((u16)smi_cmd, acpi_en);
+                            for (u32 t = 0; t < 100000; t++)
+                            {
+                                if ((c::io_in16(pm1a) & 1) != 0) { break; }
+                            }
+                        }
+
+                        asm { cli }
+                        c::io_out16(pm1a, (u16)((slp_a << 10) | 0x2000));
+                        if (pm1b != 0)
+                        {
+                            c::io_out16(pm1b, (u16)((slp_b << 10) | 0x2000));
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        // QEMU / Bochs fallbacks
+        asm { cli }
+        c::io_out16(0x0604, 0x2000);
+        c::io_out16(0xB004, 0x2000);
+        asm {
+        .hang:
+            hlt
+            jmp .hang
+        }
+    }
+}
+
+void reboot()
+{
+    power::reboot();
+}
+
+void shutdown()
+{
+    power::shutdown();
+}
+
+#endif

@@ -1,0 +1,331 @@
+/*************************************************************************************//*
+/
+/  GFX Texture & Procedural Material Library
+/   - Shared ARGB8888 texture buffer (gfx::tex_t) for 2D & 3D MOSL rendering
+/   - Bridges FPFS BMP images (gfx::bmp_load_fpfs) and Paradise sprites (gfx::sprite_t)
+/   - SIMD-accelerated canvas blitting and procedural material generators
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_GFX_TEX
+#define MOSL_GFX_TEX
+
+#include "/lib/c/all.mosl"
+#include "/lib/simd.mosl"
+#include "/lib/gfx/canvas.mosl"
+#include "/lib/gfx/color.mosl"
+#include "/lib/gfx/bmp.mosl"
+#include "/lib/gfx/assets.mosl"
+
+namespace gfx
+{
+
+struct tex_t {
+    u32 *pixels;
+    u32  w;
+    u32  h;
+};
+
+//# Allocate a blank w x h ARGB8888 texture (power-of-2 sizes enable 8-wide AVX2 gather).
+tex_t *tex_new(u32 w, u32 h)
+{
+    if (w == 0 || h == 0)
+    {
+        return (tex_t *)(0);
+    }
+
+    tex_t *t = (tex_t *)c::malloc(sizeof(tex_t));
+    if (!t)
+    {
+        return (tex_t *)(0);
+    }
+
+    t->pixels = (u32 *)c::malloc((u64)w * (u64)h * 4);
+    if (!t->pixels)
+    {
+        c::free((u8 *)t);
+        return (tex_t *)(0);
+    }
+
+    t->w = w;
+    t->h = h;
+    return t;
+}
+
+//# Free a texture allocated by tex_new, tex_load_bmp, tex_from_*, or procedural generators.
+void tex_free(tex_t *t)
+{
+    if (!t)
+    {
+        return;
+    }
+
+    if (t->pixels)
+    {
+        c::free((u8 *)t->pixels);
+    }
+
+    c::free((u8 *)t);
+}
+
+//# Convert an already-decoded gfx::bmp_image_t (0x00RRGGBB) into an opaque ARGB gfx::tex_t.
+tex_t *tex_from_bmp_image(bmp_image_t *img)
+{
+    if (!img || !img->pixels || img->w == 0 || img->h == 0)
+    {
+        return (tex_t *)(0);
+    }
+
+    tex_t *t = tex_new(img->w, img->h);
+    if (!t)
+    {
+        return (tex_t *)(0);
+    }
+
+    u64 n = (u64)img->w * (u64)img->h;
+    for (u64 i = 0; i < n; i++)
+    {
+        t->pixels[i] = 0xFF000000 | (img->pixels[i] & 0x00FFFFFF);
+    }
+
+    return t;
+}
+
+//# Load a 24/32-bit BMP image from FPFS into a gfx::tex_t.
+tex_t *tex_load_bmp(u8 *fpfs_path)
+{
+    bmp_image_t img;
+    bmp_init_empty(&img);
+    if (bmp_load_fpfs(fpfs_path, 1024, 1024, &img) != BMP_OK)
+    {
+        return (tex_t *)(0);
+    }
+
+    tex_t *t = tex_from_bmp_image(&img);
+    bmp_free(&img);
+    return t;
+}
+
+//# Convert a Paradise / doc::get_sprite() gfx::sprite_t into a gfx::tex_t.
+tex_t *tex_from_sprite(sprite_t *spr)
+{
+    if (!spr || !spr->pixels || spr->w == 0 || spr->h == 0)
+    {
+        return (tex_t *)(0);
+    }
+
+    tex_t *t = tex_new((u32)spr->w, (u32)spr->h);
+    if (!t)
+    {
+        return (tex_t *)(0);
+    }
+
+    u64 n = (u64)spr->w * (u64)spr->h;
+    simd::copy_u32(t->pixels, spr->pixels, n);
+    return t;
+}
+
+//# Blit a texture onto a standard canvas_t at (dx, dy) with optional alpha blending.
+void tex_blit(canvas_t *dst, i32 dx, i32 dy, tex_t *src, bool alpha_blend)
+{
+    if (!dst || !dst->buf || !src || !src->pixels)
+    {
+        return;
+    }
+
+    i32 sx = 0;
+    i32 sy = 0;
+    i32 w  = (i32)src->w;
+    i32 h  = (i32)src->h;
+
+    if (dx < 0)
+    {
+        sx -= dx;
+        w  += dx;
+        dx = 0;
+    }
+    if (dy < 0)
+    {
+        sy -= dy;
+        h  += dy;
+        dy = 0;
+    }
+    if (dx + w > (i32)dst->w)
+    {
+        w = (i32)dst->w - dx;
+    }
+    if (dy + h > (i32)dst->h)
+    {
+        h = (i32)dst->h - dy;
+    }
+    if (w <= 0 || h <= 0)
+    {
+        return;
+    }
+
+    u32 dst_stride = (dst->stride > 0) ? (u32)dst->stride : (u32)dst->w;
+
+    for (i32 row = 0; row < h; row++)
+    {
+        u32 *dp = dst->buf + ((u64)(dy + row) * (u64)dst_stride) + (u64)dx;
+        u32 *sp = src->pixels + ((u64)(sy + row) * (u64)src->w) + (u64)sx;
+        if (alpha_blend)
+        {
+            simd::blend_over_u32(dp, sp, (u64)w);
+        }
+        else
+        {
+            simd::copy_u32(dp, sp, (u64)w);
+        }
+    }
+
+    _assets_mark_dirty(dst, dx, dy, w, h);
+}
+
+//# Generate a procedural checkerboard texture.
+tex_t *tex_checker(u32 w, u32 h, u32 cell, u32 col_a, u32 col_b)
+{
+    tex_t *t = tex_new(w, h);
+    if (!t)
+    {
+        return (tex_t *)(0);
+    }
+
+    if (cell == 0)
+    {
+        cell = 8;
+    }
+
+    for (u32 y = 0; y < h; y++)
+    {
+        for (u32 x = 0; x < w; x++)
+        {
+            u32 cx = x / cell;
+            u32 cy = y / cell;
+            u32 col = (((cx + cy) & 1) == 0) ? col_a : col_b;
+            if ((x % cell) == 0 || (y % cell) == 0)
+            {
+                col = gfx_color_scale_256(col, 224);
+            }
+            t->pixels[(u64)y * (u64)w + (u64)x] = col;
+        }
+    }
+
+    return t;
+}
+
+//# Generate a procedural brick wall texture with mortar and per-brick variation.
+tex_t *tex_brick(u32 w, u32 h)
+{
+    tex_t *t = tex_new(w, h);
+    if (!t)
+    {
+        return (tex_t *)(0);
+    }
+
+    u32 mortar = gfx_rgb(92, 88, 82);
+    for (u32 y = 0; y < h; y++)
+    {
+        u32 row  = y >> 4;
+        u32 ly   = y & 15;
+        u32 xoff = ((row & 1) != 0) ? 16 : 0;
+        for (u32 x = 0; x < w; x++)
+        {
+            u32 bx = (x + xoff) & 31;
+            u32 bcol_id = ((x + xoff) >> 5) ^ (row * 7);
+            if (ly < 2 || bx < 2)
+            {
+                t->pixels[(u64)y * (u64)w + (u64)x] = mortar;
+            }
+            else
+            {
+                u32 hash = (bcol_id * 37 + x * 3 + y * 5) & 31;
+                u32 r = 148 + (hash & 31);
+                u32 g = 66  + ((hash >> 1) & 15);
+                u32 b = 50  + ((hash >> 2) & 15);
+                if (ly == 2 || bx == 2)
+                {
+                    r += 16;
+                    g += 10;
+                    b += 8;
+                }
+                if (ly == 15)
+                {
+                    r -= 22;
+                    g -= 12;
+                    b -= 10;
+                }
+                t->pixels[(u64)y * (u64)w + (u64)x] = gfx_rgb(r, g, b);
+            }
+        }
+    }
+
+    return t;
+}
+
+//# Generate a procedural carved stone texture.
+tex_t *tex_stone(u32 w, u32 h)
+{
+    tex_t *t = tex_new(w, h);
+    if (!t)
+    {
+        return (tex_t *)(0);
+    }
+
+    for (u32 y = 0; y < h; y++)
+    {
+        for (u32 x = 0; x < w; x++)
+        {
+            u32 n = ((x * 73 ^ y * 151) + (x * y * 17)) & 31;
+            u32 base = 132 + n;
+            if (x == 0 || y == 0 || x == w - 1 || y == h - 1)
+            {
+                base = 82;
+            }
+            else if (x == 1 || y == 1)
+            {
+                base = 178;
+            }
+            t->pixels[(u64)y * (u64)w + (u64)x] = gfx_rgb(base, base - 4, base - 10);
+        }
+    }
+
+    return t;
+}
+
+//# Generate a grid-panel texture.
+tex_t *tex_grid(u32 w, u32 h, u32 bg_col, u32 line_col)
+{
+    tex_t *t = tex_new(w, h);
+    if (!t)
+    {
+        return (tex_t *)(0);
+    }
+
+    for (u32 y = 0; y < h; y++)
+    {
+        for (u32 x = 0; x < w; x++)
+        {
+            bool border = (x < 2 || y < 2 || x >= w - 2 || y >= h - 2);
+            bool mid    = ((x == (w >> 1)) || (y == (h >> 1)));
+            if (border)
+            {
+                t->pixels[(u64)y * (u64)w + (u64)x] = line_col;
+            }
+            else if (mid)
+            {
+                t->pixels[(u64)y * (u64)w + (u64)x] = gfx_color_lerp_256(bg_col, line_col, 140);
+            }
+            else
+            {
+                t->pixels[(u64)y * (u64)w + (u64)x] = bg_col;
+            }
+        }
+    }
+
+    return t;
+}
+
+} // namespace gfx
+
+#endif

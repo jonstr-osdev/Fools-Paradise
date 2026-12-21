@@ -54,6 +54,7 @@ uint8_t     keyboard_get_modifiers(void);   /* snapshot MOD_CTRL|MOD_SHIFT|MOD_A
 void        keyboard_rx_byte(uint8_t scancode);          /* feed one Set-1 byte from PS/2 */
 void        keyboard_inject(const char *data, int len);  /* push ASCII chars into ring (for testing) */
 void        keyboard_inject_event(key_event_t *ev);     /* push a full key event (for USB HID keyboard) */
+void        keyboard_inject_modifier_press(uint8_t scancode); /* post EV_KEY_PRESS for modifier key */
 void        keyboard_inject_release(uint8_t scancode);   /* post EV_KEY_RELEASE for USB HID keyboard */
 void        keyboard_update_modifiers(uint8_t hid_mods);  /* sync modifier statics from HID report byte 0 */
 void        keyboard_drain(void);           /* reset kb_ascii ring to empty */

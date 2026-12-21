@@ -93,6 +93,7 @@ typedef struct {
 /* ---- module state ---- */
 
 static acpi_info_t _info;
+static const rsdp_t *_rsdp = (0);
 static int _initialized = 0;
 
 
@@ -354,6 +355,8 @@ int acpi_init(void)
         return -1;
     }
 
+    _rsdp = rsdp;
+
     dbg_serial("ACPI:RSDP rev=");
     dbg_hex32(rsdp->revision);
     dbg_serial(" rsdt=");
@@ -439,4 +442,34 @@ const acpi_info_t *acpi_get_info(void)
     }
 
     return &_info;
+}
+
+const void *acpi_find_table(const char *sig)
+{
+    if (!sig)
+    {
+        return (0);
+    }
+
+    const rsdp_t *rsdp = _rsdp ? _rsdp : _find_rsdp();
+    if (!rsdp)
+    {
+        return (0);
+    }
+
+    const sdt_header_t *tbl = (0);
+
+    if (rsdp->revision >= 2 && rsdp->xsdt_address != 0
+        && rsdp->length >= sizeof(rsdp_t) && rsdp->length <= 4096
+        && _validate_checksum(rsdp, rsdp->length))
+    {
+        tbl = _find_table_xsdt(rsdp->xsdt_address, sig);
+    }
+
+    if (!tbl && rsdp->rsdt_address != 0)
+    {
+        tbl = _find_table_rsdt(rsdp->rsdt_address, sig);
+    }
+
+    return tbl;
 }

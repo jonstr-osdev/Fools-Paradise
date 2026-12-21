@@ -1367,6 +1367,12 @@ static void _pmt_next_event(event_t *out, bool pass_scroll)
         }
         if (ev.type == EV_KEY_PRESS)
         {
+            uint8_t sc = ev.key.scancode;
+            if (sc == SC_LSHIFT || sc == SC_RSHIFT || sc == SC_LCTRL ||
+                sc == SC_LALT || sc == SC_CAPSLOCK)
+            {
+                continue;
+            }
             *out = ev;
             return;
         }

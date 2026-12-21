@@ -22,6 +22,8 @@ void      win_resize(window_t *win, uint16_t new_w, uint16_t new_h);
 void      win_move(window_t *win, uint16_t x, uint16_t y);
 void      win_focus(window_t *win);
 void      win_set_always_on_top(window_t *win, int enabled);
+void      win_set_mouse_capture(window_t *win, int enabled);
+int       win_get_mouse_capture(window_t *win);
 void      win_set_border(window_t *win, int enabled);
 void      win_destroy(window_t *win);
 void      win_destroy_id(uint32_t win_id);

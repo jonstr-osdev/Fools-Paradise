@@ -29,6 +29,7 @@ RINGBUF_DEFINE(key_event_t, kb_event, 64)
 static uint8_t lshift_held = 0;    /* 1 when left shift is down  */
 static uint8_t rshift_held = 0;    /* 1 when right shift is down */
 static uint8_t caps_active = 0;    /* toggled by Caps Lock */
+static uint8_t capslock_held = 0;  /* 1 while Caps Lock is held  */
 static uint8_t lctrl_held  = 0;    /* 1 when left ctrl is down   */
 static uint8_t rctrl_held  = 0;    /* 1 when right ctrl is down  */
 static uint8_t lalt_held   = 0;    /* 1 when left alt is down    */
@@ -283,6 +284,10 @@ void keyboard_rx_byte(uint8_t scancode)
         {
             lalt_held = 0;
         }
+        else if (released == SC_CAPSLOCK)
+        {
+            capslock_held = 0;
+        }
 
         /* post release event to focused task */
         event_t ev;
@@ -296,17 +301,21 @@ void keyboard_rx_byte(uint8_t scancode)
 
     /* --- key press --- */
 
-    /* modifier keys */
+    /* modifier keys: update internal state and still deliver EV_KEY_PRESS
+     * (ascii=0) to focused tasks so DOS games (DOOM Fire/Strafe/Run, Keen
+     * Jump/Pogo) and MOSL input::down() see modifier presses as well as releases. */
     if (ext)
     {
         if (scancode == SC_LCTRL)
         {
             rctrl_held = 1;
+            keyboard_inject_modifier_press(scancode);
             return;
         }
         if (scancode == SC_LALT)
         {
             ralt_held = 1;
+            keyboard_inject_modifier_press(scancode);
             return;
         }
     }
@@ -315,26 +324,35 @@ void keyboard_rx_byte(uint8_t scancode)
         if (scancode == SC_LCTRL)
         {
             lctrl_held = 1;
+            keyboard_inject_modifier_press(scancode);
             return;
         }
         if (scancode == SC_LALT)
         {
             lalt_held = 1;
+            keyboard_inject_modifier_press(scancode);
             return;
         }
         if (scancode == SC_LSHIFT)
         {
             lshift_held = 1;
+            keyboard_inject_modifier_press(scancode);
             return;
         }
         if (scancode == SC_RSHIFT)
         {
             rshift_held = 1;
+            keyboard_inject_modifier_press(scancode);
             return;
         }
         if (scancode == SC_CAPSLOCK)
         {
-            caps_active = !caps_active;
+            if (!capslock_held)
+            {
+                caps_active = !caps_active;
+                capslock_held = 1;
+            }
+            keyboard_inject_modifier_press(scancode);
             return;
         }
     }
@@ -427,6 +445,16 @@ void keyboard_inject_event(key_event_t *ev)
     _dispatch_key_press_event(&uev);
 }
 
+void keyboard_inject_modifier_press(uint8_t scancode)
+{
+    event_t uev;
+    uev.type          = EV_KEY_PRESS;
+    uev.key.scancode  = scancode;
+    uev.key.ascii     = 0;
+    uev.key.modifiers = _mod_mask();
+    event_post_focused(&uev);
+}
+
 void keyboard_inject_release(uint8_t scancode)
 {
     event_t uev;
@@ -447,14 +475,15 @@ void keyboard_flush_state(void)
     /* Reset modifier tracking -- after JIT execution or focus switch, a
      * break code may have been lost. Drain only keyboard bytes so live
      * PS/2 mouse packets are forwarded instead of corrupted mid-stream. */
-    lctrl_held  = 0;
-    rctrl_held  = 0;
-    lshift_held = 0;
-    rshift_held = 0;
-    lalt_held   = 0;
-    ralt_held   = 0;
-    e0_prefix   = 0;
-    e1_skip     = 0;
+    lctrl_held    = 0;
+    rctrl_held    = 0;
+    lshift_held   = 0;
+    rshift_held   = 0;
+    lalt_held     = 0;
+    ralt_held     = 0;
+    capslock_held = 0;
+    e0_prefix     = 0;
+    e1_skip       = 0;
 
     ps2_drain(true);
 }

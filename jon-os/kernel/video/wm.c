@@ -13,9 +13,11 @@
 #include "video/canvas.h"
 #include "video/compositor.h"
 #include "video/console.h"
+#include "video/cursor.h"
 #include "video/color.h"
 #include "task/task.h"
 #include "event/event.h"
+#include "drivers/input.h"
 #include "drivers/keyboard.h"
 #include "stdlib/stdlib.h"
 #include "stdlib/stdio.h"
@@ -34,6 +36,77 @@ static uint32_t   _last_popup_dismissed_tid;
 #define MIN_BAR_W       (TITLE_BAR_H * 5)
 #define TITLE_TEXT_PAD  WM_CHROME_HPAD
 #define TITLE_TEXT_GAP  (WM_CHROME_HPAD + WM_CHROME_VPAD)
+
+static void _wm_release_capture(void)
+{
+    if (!_wm.mouse_capture)
+    {
+        return;
+    }
+    _wm.mouse_capture = (0);
+    input_mouse_set_captured(false);
+    cursor_set_visible(true);
+}
+
+static bool _wm_capture_valid(void)
+{
+    window_t *cap = _wm.mouse_capture;
+    if (!cap)
+    {
+        return false;
+    }
+    if (cap != _wm.focus || !(cap->flags & WF_VISIBLE) ||
+        (cap->flags & (WF_MINIMIZED | WF_CLOSE_REQUESTED)))
+    {
+        _wm_release_capture();
+        return false;
+    }
+    return true;
+}
+
+void wm_set_mouse_capture(window_t *win, int enabled)
+{
+    if (!enabled)
+    {
+        if (!win || _wm.mouse_capture == win)
+        {
+            _wm_release_capture();
+        }
+        return;
+    }
+
+    if (!win || win != _wm.focus || !(win->flags & WF_VISIBLE) ||
+        (win->flags & (WF_MINIMIZED | WF_CLOSE_REQUESTED)))
+    {
+        return;
+    }
+
+    _wm.drag.active = 0;
+    _wm.resize.active = 0;
+
+    int32_t cx = (int32_t)win->x + (int32_t)win->w / 2;
+    int32_t cy = (int32_t)win->y + (int32_t)win->h / 2;
+    if (win->canvas)
+    {
+        cx = (int32_t)win->canvas->x + (int32_t)win->canvas->w / 2;
+        cy = (int32_t)win->canvas->y + (int32_t)win->canvas->h / 2;
+    }
+    _wm.mouse_x = cx;
+    _wm.mouse_y = cy;
+    _wm.mouse_capture = win;
+    input_mouse_set_captured(true);
+    input_mouse_set_pos(cx, cy);
+    cursor_set_visible(false);
+}
+
+int wm_get_mouse_capture(window_t *win)
+{
+    if (!win)
+    {
+        return _wm.mouse_capture != (0) ? 1 : 0;
+    }
+    return (_wm.mouse_capture == win) ? 1 : 0;
+}
 
 /* ---- cascade position tracking ---- */
 
@@ -1228,6 +1301,11 @@ void wm_destroy(window_t *win)
         _wm.resize.edge   = 0;
     }
 
+    if (_wm.mouse_capture == win)
+    {
+        _wm_release_capture();
+    }
+
     if (_wm.focus == win)
     {
         _wm.focus = (0);
@@ -1365,6 +1443,10 @@ void wm_focus(window_t *win)
     if (_window_is_minimized(win)) { wm_restore(win); }
     /* unfocus previous, re-render its decorations */
     window_t *old = _wm.focus;
+    if (_wm.mouse_capture && _wm.mouse_capture != win)
+    {
+        _wm_release_capture();
+    }
     if (old && old != win)
     {
         old->flags &= ~WF_FOCUSED;
@@ -1504,6 +1586,10 @@ void wm_minimize(window_t *win)
     win->flags &= ~WF_MODE_MASK;
     win->flags |= WF_MINIMIZED;
     _set_live_geometry(win, live_x, live_y, bar_w, TITLE_BAR_H);
+    if (_wm.mouse_capture == win)
+    {
+        _wm_release_capture();
+    }
     if (win == _wm.focus)
     {
         win->flags &= ~WF_FOCUSED;
@@ -1668,6 +1754,9 @@ void wm_focus_next(void)
     {
         return;
     }
+
+    /* Alt+Tab always releases FPS pointer capture */
+    _wm_release_capture();
 
     /* dismiss any active popup before cycling windows */
     if (_wm.focus && _window_is_popup(_wm.focus))
@@ -1941,9 +2030,21 @@ void wm_entry(void)
         {
         case EV_MOUSE_MOVE:
         {
+            int32_t sum_dx = ev.mouse_move.dx;
+            int32_t sum_dy = ev.mouse_move.dy;
             while (event_peek(&task_current()->events).type == EV_MOUSE_MOVE)
             {
                 ev = event_poll(&task_current()->events);
+                sum_dx += ev.mouse_move.dx;
+                sum_dy += ev.mouse_move.dy;
+            }
+            ev.mouse_move.dx = sum_dx;
+            ev.mouse_move.dy = sum_dy;
+
+            if (_wm_capture_valid())
+            {
+                event_post_focused(&ev);
+                break;
             }
 
             int32_t mx = ev.mouse_move.x;
@@ -2047,6 +2148,16 @@ void wm_entry(void)
 
         case EV_MOUSE_BUTTON:
         {
+            if (_wm_capture_valid())
+            {
+                event_t fwd = ev;
+                fwd.mouse_button.x = (int16_t)_wm.mouse_x;
+                fwd.mouse_button.y = (int16_t)_wm.mouse_y;
+                fwd.mouse_button.modifiers = keyboard_get_modifiers();
+                event_post_focused(&fwd);
+                break;
+            }
+
             int32_t mx = _wm.mouse_x;
             int32_t my = _wm.mouse_y;
 
@@ -2099,6 +2210,7 @@ void wm_entry(void)
                         break;
                     }
                     /* unfocus all windows, return to Fool */
+                    _wm_release_capture();
                     if (_wm.focus)
                     {
                         _wm.focus->flags &= ~WF_FOCUSED;
@@ -2456,6 +2568,22 @@ void wm_entry(void)
                 int      enabled   = (int)ev.msg.arg2;
                 window_t *win = wm_find(win_id);
                 wm_set_always_on_top(win, enabled);
+                if (reply_tid)
+                {
+                    task_t *req = task_find(reply_tid);
+                    if (req)
+                    {
+                        msg_post(req, MSG_WM_WINDOW_ACK, (int64_t)win_id, 0);
+                    }
+                }
+            }
+            else if (code == MSG_WM_SET_MOUSE_CAPTURE)
+            {
+                uint32_t win_id    = (uint32_t)((uint64_t)ev.msg.arg1 & 0xFFFFFFFFULL);
+                uint32_t reply_tid = (uint32_t)((uint64_t)ev.msg.arg1 >> 32);
+                int      enabled   = (int)ev.msg.arg2;
+                window_t *win = wm_find(win_id);
+                wm_set_mouse_capture(win, enabled);
                 if (reply_tid)
                 {
                     task_t *req = task_find(reply_tid);

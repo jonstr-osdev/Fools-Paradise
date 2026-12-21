@@ -282,7 +282,30 @@ void usb_hid_process_transfer_event(u8 slot_id, u8 ep_dci, u32 cc, u16 remainder
            bytes 2-7 = up to 6 simultaneous key usage IDs */
         u8 *data = (u8 *)hid_keyboard.dma_buffer;
         u8 modifiers = data[0];
+        u8 prev_mods = hid_keyboard.prev_modifiers;
         keyboard_update_modifiers(modifiers);
+
+        /* emit EV_KEY_PRESS / EV_KEY_RELEASE for modifier transitions so games
+           and DOS apps (Ctrl/Alt/Shift) work identically on USB and PS/2 */
+        u8 mod_diff = (u8)(modifiers ^ prev_mods);
+        if (mod_diff != 0)
+        {
+            u8 mod_pressed  = (u8)(mod_diff & modifiers);
+            u8 mod_released = (u8)(mod_diff & prev_mods);
+
+            if (mod_pressed & 0x01) { keyboard_inject_modifier_press(SC_LCTRL);  }
+            if (mod_pressed & 0x10) { keyboard_inject_modifier_press(SC_LCTRL);  }
+            if (mod_pressed & 0x02) { keyboard_inject_modifier_press(SC_LSHIFT); }
+            if (mod_pressed & 0x20) { keyboard_inject_modifier_press(SC_RSHIFT); }
+            if (mod_pressed & 0x04) { keyboard_inject_modifier_press(SC_LALT);   }
+            if (mod_pressed & 0x40) { keyboard_inject_modifier_press(SC_LALT);   }
+
+            if ((mod_released & 0x11) && !(modifiers & 0x11)) { keyboard_inject_release(SC_LCTRL);  }
+            if (mod_released & 0x02)                          { keyboard_inject_release(SC_LSHIFT); }
+            if (mod_released & 0x20)                          { keyboard_inject_release(SC_RSHIFT); }
+            if ((mod_released & 0x44) && !(modifiers & 0x44)) { keyboard_inject_release(SC_LALT);   }
+        }
+
         int shift = (modifiers & 0x22) != 0;  /* left or right shift */
 
         /* Software key repeat constants.

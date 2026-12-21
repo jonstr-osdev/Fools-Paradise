@@ -276,6 +276,32 @@ void win_set_always_on_top(window_t *win, int enabled)
     _win_wait_ack(self, win_id);
 }
 
+void win_set_mouse_capture(window_t *win, int enabled)
+{
+    if (!win && enabled)
+    {
+        return;
+    }
+
+    task_t *self = task_current();
+    task_t *wm = event_get_wm_task();
+    if (!self || !wm || self == wm)
+    {
+        wm_set_mouse_capture(win, enabled);
+        return;
+    }
+
+    uint32_t win_id = win ? win->id : 0;
+    int64_t arg1 = ((int64_t)self->id << 32) | (int64_t)win_id;
+    msg_post(wm, MSG_WM_SET_MOUSE_CAPTURE, arg1, (int64_t)enabled);
+    _win_wait_ack(self, win_id);
+}
+
+int win_get_mouse_capture(window_t *win)
+{
+    return wm_get_mouse_capture(win);
+}
+
 void win_set_border(window_t *win, int enabled)
 {
     if (!win)

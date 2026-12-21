@@ -84,6 +84,7 @@ typedef struct task   task_t;       /* forward decl */
 #define MSG_WM_MOVE_WINDOW         6
 #define MSG_WM_SET_TOPMOST         7
 #define MSG_WM_OPEN_WINDOW         8
+#define MSG_WM_SET_MOUSE_CAPTURE   9
 #define MSG_WM_WINDOW_CREATED      100
 #define MSG_WM_WINDOW_DESTROYED    101
 #define MSG_WM_WINDOW_RESIZED      102
@@ -152,6 +153,7 @@ typedef struct {
 typedef struct {
     window_t      *window_list;    /* head of window linked list */
     window_t      *focus;          /* currently focused window */
+    window_t      *mouse_capture;  /* window holding FPS pointer lock (or NULL) */
     uint32_t       window_count;
     uint32_t       next_id;
     uint16_t       cascade_x, cascade_y; /* next cascade position */
@@ -191,6 +193,8 @@ void       wm_minimize(window_t *win);
 void       wm_restore(window_t *win);
 void       wm_fullscreen(window_t *win);
 void       wm_set_always_on_top(window_t *win, int enabled);
+void       wm_set_mouse_capture(window_t *win, int enabled);
+int        wm_get_mouse_capture(window_t *win);
 void       wm_set_title(window_t *win, const char *title);
 int        wm_should_close(window_t *win);
 void       wm_destroy_for_task_except(uint32_t task_id, window_t *keep);

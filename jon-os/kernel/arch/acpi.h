@@ -36,4 +36,7 @@ int acpi_init(void);
 /* get the parsed ACPI info (valid after acpi_init returns 0) */
 const acpi_info_t *acpi_get_info(void);
 
+/* find any ACPI SDT table by 4-char signature (e.g. "FACP", "APIC"); returns NULL if not found */
+const void *acpi_find_table(const char *sig);
+
 #endif /* ACPI_H */

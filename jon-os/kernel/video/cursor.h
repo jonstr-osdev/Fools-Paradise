@@ -17,6 +17,10 @@ void cursor_init(canvas_t *canvas);
 /* call from PIT handler -- repositions cursor canvas */
 void cursor_update(void);
 
+/* show or hide hardware cursor overlay (used by pointer-lock / FPS capture) */
+void cursor_set_visible(bool visible);
+bool cursor_is_visible(void);
+
 /* consume cursor dirty state (returns old rect + new position, clears flag) */
 bool cursor_consume_dirty(uint16_t *old_x, uint16_t *old_y,
                           uint16_t *old_w, uint16_t *old_h,

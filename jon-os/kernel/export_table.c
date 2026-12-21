@@ -29,6 +29,7 @@
 #include "arch/pit.h"
 #include "arch/rtc.h"
 #include "arch/apic.h"
+#include "arch/acpi.h"
 #include "arch/smp.h"
 #include "arch/tss.h"
 #include "drivers/keyboard.h"
@@ -181,6 +182,11 @@ MOSL_EXPORT(apic_eoi);
 MOSL_EXPORT(apic_timer_ticks_per_ms);
 MOSL_EXPORT(apic_timer_start);
 MOSL_EXPORT(apic_timer_stop);
+
+/* ======================================================================
+   arch/acpi
+   ====================================================================== */
+MOSL_EXPORT_SIG(acpi_find_table, "(str sig) -> ptr");
 
 /* ======================================================================
    arch/smp
@@ -379,6 +385,7 @@ MOSL_EXPORT(compositor_stat_runs);
 MOSL_EXPORT(canvas_new);
 MOSL_EXPORT(canvas_free);
 MOSL_EXPORT_SIG(blit_scaled_sse2, "(ptr dst, u32 dst_pitch, ptr src, u32 src_stride, u32 src_w, u32 src_h, u32 scale) -> U0");
+MOSL_EXPORT_SIG(blit_stretch_u32, "(ptr dst, u32 dst_stride, u32 dst_w, u32 dst_h, ptr src, u32 src_stride, u32 src_w, u32 src_h) -> U0");
 MOSL_EXPORT_SIG(fb_blit_scaled_direct, "(u32 dx, u32 dy, ptr src, u32 src_w, u32 src_h, u32 scale) -> U0");
 
 /* ======================================================================
@@ -399,6 +406,8 @@ MOSL_EXPORT(wm_maximize_toggle);
 MOSL_EXPORT(wm_minimize);
 MOSL_EXPORT(wm_restore);
 MOSL_EXPORT_SIG(wm_set_always_on_top, "(ptr win, i32 enabled) -> U0");
+MOSL_EXPORT_SIG(wm_set_mouse_capture, "(ptr win, i32 enabled) -> U0");
+MOSL_EXPORT_SIG(wm_get_mouse_capture, "(ptr win) -> i32");
 MOSL_EXPORT(wm_focus_next);
 MOSL_EXPORT(wm_get_width);
 MOSL_EXPORT(wm_get_height);
@@ -417,6 +426,8 @@ MOSL_EXPORT_SIG(win_resize, "(ptr win, u16 w, u16 h) -> U0");
 MOSL_EXPORT_SIG(win_move, "(ptr win, u16 x, u16 y) -> U0");
 MOSL_EXPORT_SIG(win_focus, "(ptr win) -> U0");
 MOSL_EXPORT_SIG(win_set_always_on_top, "(ptr win, i32 enabled) -> U0");
+MOSL_EXPORT_SIG(win_set_mouse_capture, "(ptr win, i32 enabled) -> U0");
+MOSL_EXPORT_SIG(win_get_mouse_capture, "(ptr win) -> i32");
 MOSL_EXPORT_SIG(win_set_border, "(ptr win, i32 enabled) -> U0");
 MOSL_EXPORT_SIG(win_destroy, "(ptr win) -> U0");
 MOSL_EXPORT_SIG(win_destroy_id, "(u32 win_id) -> U0");

@@ -1,0 +1,1029 @@
+/*************************************************************************************//*
+/
+/  AOT Unified Asset Manager for MOSL & Sea 3D
+/   - Built on /lib/aot/pool.mosl (O(1) generational handle lookup + gap recycling)
+/   - Open-addressed FNV-1a 64-bit sidecar table for O(1) lookup & push by name
+/   - Anonymous tagged union stores Textures, Sprites, Meshes, Sounds, and Text in one pool
+/   - In-place hot-reload on push with existing name; pinned fallback sentinels never NULL
+/   - Bridges Paradise (doc::), FPFS disk (.bmp, .obj, .wav, text), and procedural assets
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_AOT_ASSETS
+#define MOSL_AOT_ASSETS
+
+#include "/lib/c/all.mosl"
+#include "/lib/aot/pool.mosl"
+#include "/lib/aot/mixer.mosl"
+#include "/lib/doc.mosl"
+#include "/lib/gfx/tex.mosl"
+#include "/lib/sea/mesh.mosl"
+
+#define ASSET_NONE         0
+#define ASSET_TEX          1
+#define ASSET_SPRITE       2
+#define ASSET_MESH         3
+#define ASSET_SOUND        4
+#define ASSET_TEXT         5
+
+#define ASSET_FLAG_PINNED  1
+#define ASSET_NAME_MAX     48
+#define ASSET_BUCKET_TOMB  0xFFFFFFFF
+
+struct asset_text_t {
+    u8  *data;
+    u32  len;
+    u32  _pad;
+};
+
+struct asset_t {
+    u64 hash;
+    u32 kind;
+    u32 flags;
+    u8  name[ASSET_NAME_MAX];
+    union {
+        gfx::tex_t    tex;
+        gfx::sprite_t sprite;
+        sea::mesh_t   mesh;
+        aot_sound_t   sound;
+        asset_text_t  text;
+    };
+};
+
+struct asset_mgr_t {
+    pool_t       pool;
+    u32         *buckets;
+    u32          bucket_mask;
+    u32          tombstones;
+    aot_mixer_t *mixer;
+    u64          nil_tex_h;
+    u64          nil_mesh_h;
+    u64          nil_sprite_h;
+};
+
+/* ---- Internal Hash & Open-Addressed Name Table ---- */
+
+u64 _assets_fnv1a(u8 *s)
+{
+    u64 h = 0xCBF29CE484222325;
+    if (!s)
+    {
+        return 1;
+    }
+
+    while (*s != 0)
+    {
+        h = (h ^ (u64)(*s)) * 0x100000001B3;
+        s++;
+    }
+
+    if (h == 0)
+    {
+        h = 1;
+    }
+    return h;
+}
+
+void _assets_copy_name(u8 *dst, u8 *src)
+{
+    u32 i = 0;
+    if (src)
+    {
+        while (i + 1 < ASSET_NAME_MAX && src[i] != 0)
+        {
+            dst[i] = src[i];
+            i++;
+        }
+    }
+    dst[i] = 0;
+}
+
+u32 _assets_next_pow2(u32 v)
+{
+    u32 p = 16;
+    while (p < v && p < 0x40000000)
+    {
+        p = p << 1;
+    }
+    return p;
+}
+
+void _assets_rehash(asset_mgr_t *am)
+{
+    if (!am || !am->buckets)
+    {
+        return;
+    }
+
+    u32 bcnt = am->bucket_mask + 1;
+    c::memset((u8 *)am->buckets, 0, (u64)bcnt * 4);
+    am->tombstones = 0;
+
+    for (u32 i = 1; i < am->pool.top; i++)
+    {
+        if ((am->pool.gen[i] & 1) == 0)
+        {
+            continue;
+        }
+        asset_t *a = (asset_t *)pool_at(&am->pool, i);
+        if (a->name[0] == 0)
+        {
+            continue;
+        }
+
+        u32 pos = (u32)(a->hash & (u64)am->bucket_mask);
+        for (u32 step = 0; step < bcnt; step++)
+        {
+            u32 b = (pos + step) & am->bucket_mask;
+            if (am->buckets[b] == 0)
+            {
+                am->buckets[b] = i;
+                break;
+            }
+        }
+    }
+}
+
+u32 _assets_find_slot(asset_mgr_t *am, u8 *name, u64 hash)
+{
+    if (!am || !am->buckets || !name || name[0] == 0)
+    {
+        return 0;
+    }
+
+    u32 bcnt = am->bucket_mask + 1;
+    u32 pos  = (u32)(hash & (u64)am->bucket_mask);
+
+    for (u32 step = 0; step < bcnt; step++)
+    {
+        u32 b    = (pos + step) & am->bucket_mask;
+        u32 slot = am->buckets[b];
+        if (slot == 0)
+        {
+            return 0;
+        }
+        if (slot == ASSET_BUCKET_TOMB)
+        {
+            continue;
+        }
+        if (slot < am->pool.top && (am->pool.gen[slot] & 1) != 0)
+        {
+            asset_t *a = (asset_t *)pool_at(&am->pool, slot);
+            if (a->hash == hash && c::strcmp(&a->name[0], name) == 0)
+            {
+                return slot;
+            }
+        }
+    }
+
+    return 0;
+}
+
+void _assets_table_insert(asset_mgr_t *am, u32 slot_idx, u64 hash)
+{
+    if (!am || !am->buckets || slot_idx == 0)
+    {
+        return;
+    }
+
+    u32 bcnt = am->bucket_mask + 1;
+    if ((am->pool.count + am->tombstones) * 4 >= bcnt * 3)
+    {
+        _assets_rehash(am);
+    }
+
+    u32 pos = (u32)(hash & (u64)am->bucket_mask);
+    for (u32 step = 0; step < bcnt; step++)
+    {
+        u32 b   = (pos + step) & am->bucket_mask;
+        u32 cur = am->buckets[b];
+        if (cur == 0)
+        {
+            am->buckets[b] = slot_idx;
+            return;
+        }
+        if (cur == ASSET_BUCKET_TOMB)
+        {
+            am->buckets[b] = slot_idx;
+            if (am->tombstones > 0)
+            {
+                am->tombstones--;
+            }
+            return;
+        }
+    }
+}
+
+void _assets_table_remove(asset_mgr_t *am, u8 *name, u64 hash)
+{
+    if (!am || !am->buckets || !name || name[0] == 0)
+    {
+        return;
+    }
+
+    u32 bcnt = am->bucket_mask + 1;
+    u32 pos  = (u32)(hash & (u64)am->bucket_mask);
+
+    for (u32 step = 0; step < bcnt; step++)
+    {
+        u32 b    = (pos + step) & am->bucket_mask;
+        u32 slot = am->buckets[b];
+        if (slot == 0)
+        {
+            return;
+        }
+        if (slot == ASSET_BUCKET_TOMB)
+        {
+            continue;
+        }
+        if (slot < am->pool.top && (am->pool.gen[slot] & 1) != 0)
+        {
+            asset_t *a = (asset_t *)pool_at(&am->pool, slot);
+            if (a->hash == hash && c::strcmp(&a->name[0], name) == 0)
+            {
+                am->buckets[b] = ASSET_BUCKET_TOMB;
+                am->tombstones++;
+                return;
+            }
+        }
+    }
+}
+
+void _assets_free_payload(asset_mgr_t *am, asset_t *a, u64 h)
+{
+    if (!a)
+    {
+        return;
+    }
+
+    if (a->kind == ASSET_TEX)
+    {
+        if (a->tex.pixels)
+        {
+            c::free((u8 *)a->tex.pixels);
+            a->tex.pixels = (u32 *)(0);
+        }
+        a->tex.w = 0;
+        a->tex.h = 0;
+    }
+    else if (a->kind == ASSET_SPRITE)
+    {
+        if (a->sprite.pixels)
+        {
+            c::free((u8 *)a->sprite.pixels);
+            a->sprite.pixels = (u32 *)(0);
+        }
+        a->sprite.w = 0;
+        a->sprite.h = 0;
+    }
+    else if (a->kind == ASSET_MESH)
+    {
+        if (a->mesh.tris)
+        {
+            c::free((u8 *)a->mesh.tris);
+            a->mesh.tris = (sea::tri_t *)(0);
+        }
+        a->mesh.tri_count = 0;
+        a->mesh.tri_cap   = 0;
+    }
+    else if (a->kind == ASSET_SOUND)
+    {
+        if (am && am->mixer && h != 0)
+        {
+            mixer_stop_asset(am->mixer, h);
+        }
+        aot_sound_free(&a->sound);
+    }
+    else if (a->kind == ASSET_TEXT)
+    {
+        if (a->text.data)
+        {
+            c::free(a->text.data);
+            a->text.data = (u8 *)(0);
+        }
+        a->text.len = 0;
+    }
+}
+
+/* Reserve an existing slot for hot-reload (if name exists & matches kind) or allocate a fresh slot. */
+u64 _assets_acquire_slot(asset_mgr_t *am, u8 *name, u32 kind, bool *out_reused)
+{
+    if (out_reused)
+    {
+        *out_reused = false;
+    }
+    if (!am || !am->pool.slots || kind == ASSET_NONE)
+    {
+        return 0;
+    }
+
+    u8 norm[ASSET_NAME_MAX];
+    _assets_copy_name(&norm[0], name);
+    u64 hash = (norm[0] != 0) ? _assets_fnv1a(&norm[0]) : 0;
+
+    if (norm[0] != 0)
+    {
+        u32 existing = _assets_find_slot(am, &norm[0], hash);
+        if (existing != 0)
+        {
+            asset_t *ea = (asset_t *)pool_at(&am->pool, existing);
+            if (ea->kind != kind || (ea->flags & ASSET_FLAG_PINNED) != 0)
+            {
+                return 0;
+            }
+            u64 eh = ((u64)am->pool.gen[existing] << 32) | (u64)existing;
+            _assets_free_payload(am, ea, eh);
+            if (out_reused)
+            {
+                *out_reused = true;
+            }
+            return eh;
+        }
+    }
+
+    u64 h = pool_alloc(&am->pool);
+    if (h == 0)
+    {
+        return 0;
+    }
+
+    u32 idx    = (u32)(h & 0xFFFFFFFF);
+    asset_t *a = (asset_t *)pool_at(&am->pool, idx);
+    a->hash    = hash;
+    a->kind    = kind;
+    a->flags   = 0;
+    _assets_copy_name(&a->name[0], &norm[0]);
+
+    if (norm[0] != 0)
+    {
+        _assets_table_insert(am, idx, hash);
+    }
+
+    return h;
+}
+
+/* ---- Lifecycle ---- */
+
+bool assets_init(asset_mgr_t *am, u32 usable_cap = 128, aot_mixer_t *mixer = (aot_mixer_t *)(0))
+{
+    if (!am || usable_cap == 0)
+    {
+        return false;
+    }
+
+    c::memset((u8 *)am, 0, sizeof(asset_mgr_t));
+    /* Reserve 3 extra slots for pinned fallback sentinels (tex, mesh, sprite) */
+    u32 total_cap = usable_cap + 3;
+    if (!pool_init(&am->pool, sizeof(asset_t), total_cap))
+    {
+        return false;
+    }
+
+    u32 bcnt = _assets_next_pow2((total_cap + 1) * 2);
+    am->buckets = (u32 *)c::calloc((u64)bcnt, 4);
+    if (!am->buckets)
+    {
+        pool_destroy(&am->pool);
+        return false;
+    }
+
+    am->bucket_mask = bcnt - 1;
+    am->tombstones  = 0;
+    am->mixer       = mixer;
+
+    /* Pin fallback texture (16x16 magenta/black checkerboard) */
+    gfx::tex_t *fb_tex = gfx::tex_checker(16, 16, 4, 0xFFFF00FF, 0xFF000000);
+    if (fb_tex)
+    {
+        u64 h = _assets_acquire_slot(am, "__nil_tex", ASSET_TEX, (bool *)(0));
+        if (h != 0)
+        {
+            asset_t *a = (asset_t *)pool_get(&am->pool, h);
+            a->flags   = ASSET_FLAG_PINNED;
+            c::memcpy((u8 *)&a->tex, (u8 *)fb_tex, sizeof(gfx::tex_t));
+            am->nil_tex_h = h;
+        }
+        else
+        {
+            c::free((u8 *)fb_tex->pixels);
+        }
+        c::free((u8 *)fb_tex);
+    }
+
+    /* Pin fallback mesh (unit cube) */
+    sea::mesh_t *fb_mesh = sea::mesh_cube();
+    if (fb_mesh)
+    {
+        u64 h = _assets_acquire_slot(am, "__nil_mesh", ASSET_MESH, (bool *)(0));
+        if (h != 0)
+        {
+            asset_t *a = (asset_t *)pool_get(&am->pool, h);
+            a->flags   = ASSET_FLAG_PINNED;
+            c::memcpy((u8 *)&a->mesh, (u8 *)fb_mesh, sizeof(sea::mesh_t));
+            am->nil_mesh_h = h;
+        }
+        else
+        {
+            c::free((u8 *)fb_mesh->tris);
+        }
+        c::free((u8 *)fb_mesh);
+    }
+
+    /* Pin fallback sprite (8x8 magenta/black checkerboard) */
+    u32 *fb_spr = (u32 *)c::malloc(8 * 8 * 4);
+    if (fb_spr)
+    {
+        for (u32 y = 0; y < 8; y++)
+        {
+            for (u32 x = 0; x < 8; x++)
+            {
+                fb_spr[y * 8 + x] = ((((x >> 1) + (y >> 1)) & 1) == 0) ? 0xFFFF00FF : 0xFF000000;
+            }
+        }
+        u64 h = _assets_acquire_slot(am, "__nil_sprite", ASSET_SPRITE, (bool *)(0));
+        if (h != 0)
+        {
+            asset_t *a       = (asset_t *)pool_get(&am->pool, h);
+            a->flags         = ASSET_FLAG_PINNED;
+            a->sprite.w      = 8;
+            a->sprite.h      = 8;
+            a->sprite.flags  = 0;
+            a->sprite.pixels = fb_spr;
+            am->nil_sprite_h = h;
+        }
+        else
+        {
+            c::free((u8 *)fb_spr);
+        }
+    }
+
+    return true;
+}
+
+void assets_bind_mixer(asset_mgr_t *am, aot_mixer_t *mixer)
+{
+    if (am)
+    {
+        am->mixer = mixer;
+    }
+}
+
+void assets_destroy(asset_mgr_t *am)
+{
+    if (!am)
+    {
+        return;
+    }
+
+    if (am->pool.slots)
+    {
+        for (u32 i = 1; i < am->pool.top; i++)
+        {
+            if ((am->pool.gen[i] & 1) != 0)
+            {
+                asset_t *a = (asset_t *)pool_at(&am->pool, i);
+                u64 h      = ((u64)am->pool.gen[i] << 32) | (u64)i;
+                _assets_free_payload(am, a, h);
+            }
+        }
+    }
+
+    if (am->buckets)
+    {
+        c::free((u8 *)am->buckets);
+        am->buckets = (u32 *)(0);
+    }
+
+    pool_destroy(&am->pool);
+    c::memset((u8 *)am, 0, sizeof(asset_mgr_t));
+}
+
+/* ---- Push / Adopt API (Creates or Hot-Reloads In-Place by Name) ---- */
+
+//# Adopt a heap-allocated gfx::tex_t into the manager (frees outer tex_t box; pool owns pixels).
+u64 assets_push_tex(asset_mgr_t *am, u8 *name, gfx::tex_t *tmp)
+{
+    if (!am || !tmp)
+    {
+        return 0;
+    }
+
+    u64 h = _assets_acquire_slot(am, name, ASSET_TEX, (bool *)(0));
+    if (h == 0)
+    {
+        gfx::tex_free(tmp);
+        return 0;
+    }
+
+    asset_t *a = (asset_t *)pool_get(&am->pool, h);
+    c::memcpy((u8 *)&a->tex, (u8 *)tmp, sizeof(gfx::tex_t));
+    c::free((u8 *)tmp);
+    return h;
+}
+
+//# Adopt a heap-allocated sea::mesh_t into the manager (frees outer mesh_t box; pool owns tris).
+u64 assets_push_mesh(asset_mgr_t *am, u8 *name, sea::mesh_t *tmp)
+{
+    if (!am || !tmp)
+    {
+        return 0;
+    }
+
+    u64 h = _assets_acquire_slot(am, name, ASSET_MESH, (bool *)(0));
+    if (h == 0)
+    {
+        sea::mesh_free(tmp);
+        return 0;
+    }
+
+    asset_t *a = (asset_t *)pool_get(&am->pool, h);
+    c::memcpy((u8 *)&a->mesh, (u8 *)tmp, sizeof(sea::mesh_t));
+    c::free((u8 *)tmp);
+    return h;
+}
+
+//# Push a 2D sprite (deep-copies pixel buffer into manager-owned storage).
+u64 assets_push_sprite(asset_mgr_t *am, u8 *name, u16 w, u16 h_px, u32 *pixels, u32 flags = 0)
+{
+    if (!am || !pixels || w == 0 || h_px == 0)
+    {
+        return 0;
+    }
+
+    u64 bytes = (u64)w * (u64)h_px * 4;
+    u32 *copy = (u32 *)c::malloc(bytes);
+    if (!copy)
+    {
+        return 0;
+    }
+
+    u64 id = _assets_acquire_slot(am, name, ASSET_SPRITE, (bool *)(0));
+    if (id == 0)
+    {
+        c::free((u8 *)copy);
+        return 0;
+    }
+
+    c::memcpy((u8 *)copy, (u8 *)pixels, bytes);
+    asset_t *a       = (asset_t *)pool_get(&am->pool, id);
+    a->sprite.w      = w;
+    a->sprite.h      = h_px;
+    a->sprite.flags  = flags;
+    a->sprite.pixels = copy;
+    return id;
+}
+
+//# Push PCM audio frames into the manager (deep-copies PCM into manager-owned storage).
+u64 assets_push_sound_pcm(asset_mgr_t *am, u8 *name, i16 *pcm, u32 frames, u32 rate, u16 channels = 1)
+{
+    if (!am)
+    {
+        return 0;
+    }
+
+    aot_sound_t snd;
+    c::memset((u8 *)&snd, 0, sizeof(aot_sound_t));
+    if (!aot_sound_from_pcm(pcm, frames, rate, channels, &snd))
+    {
+        return 0;
+    }
+
+    u64 id = _assets_acquire_slot(am, name, ASSET_SOUND, (bool *)(0));
+    if (id == 0)
+    {
+        aot_sound_free(&snd);
+        return 0;
+    }
+
+    asset_t *a = (asset_t *)pool_get(&am->pool, id);
+    c::memcpy((u8 *)&a->sound, (u8 *)&snd, sizeof(aot_sound_t));
+    return id;
+}
+
+//# Adopt an already-allocated aot_sound_t (e.g. from aot_sound_make_tone / aot_sound_parse_wav).
+u64 assets_push_sound(asset_mgr_t *am, u8 *name, aot_sound_t *snd)
+{
+    if (!am || !snd || !snd->pcm || snd->frames == 0)
+    {
+        return 0;
+    }
+
+    u64 id = _assets_acquire_slot(am, name, ASSET_SOUND, (bool *)(0));
+    if (id == 0)
+    {
+        aot_sound_free(snd);
+        return 0;
+    }
+
+    asset_t *a = (asset_t *)pool_get(&am->pool, id);
+    c::memcpy((u8 *)&a->sound, (u8 *)snd, sizeof(aot_sound_t));
+    c::memset((u8 *)snd, 0, sizeof(aot_sound_t));
+    return id;
+}
+
+//# Push text / config / level data into the manager (copies + NUL-terminates).
+u64 assets_push_text(asset_mgr_t *am, u8 *name, u8 *text, u32 len = 0)
+{
+    if (!am || !text)
+    {
+        return 0;
+    }
+
+    if (len == 0)
+    {
+        len = (u32)c::strlen(text);
+    }
+
+    u8 *copy = (u8 *)c::malloc((u64)len + 1);
+    if (!copy)
+    {
+        return 0;
+    }
+
+    u64 id = _assets_acquire_slot(am, name, ASSET_TEXT, (bool *)(0));
+    if (id == 0)
+    {
+        c::free(copy);
+        return 0;
+    }
+
+    if (len > 0)
+    {
+        c::memcpy(copy, text, (u64)len);
+    }
+    copy[len] = 0;
+
+    asset_t *a   = (asset_t *)pool_get(&am->pool, id);
+    a->text.data = copy;
+    a->text.len  = len;
+    return id;
+}
+
+/* ---- FPFS Disk & Paradise (doc::) Loaders ---- */
+
+u8 *_assets_read_fpfs(u8 *path, u32 *out_size, u32 max_bytes = 8388608)
+{
+    if (!path || path[0] == 0)
+    {
+        return (u8 *)(0);
+    }
+
+    fpfs_dirent_t ent;
+    if (c::fpfs_resolve_path(path, 0, 0, (u8 *)&ent) < 0)
+    {
+        return (u8 *)(0);
+    }
+    if ((ent.flags & FPFS_FLAG_DIR) != 0 || ent.size == 0 || ent.size > max_bytes)
+    {
+        return (u8 *)(0);
+    }
+
+    u8 *buf = (u8 *)c::malloc((u64)ent.size + 1);
+    if (!buf)
+    {
+        return (u8 *)(0);
+    }
+
+    i32 nread = c::fpfs_read((u8 *)&ent, buf, ent.size);
+    if (nread <= 0)
+    {
+        c::free(buf);
+        return (u8 *)(0);
+    }
+
+    buf[nread] = 0;
+    if (out_size)
+    {
+        *out_size = (u32)nread;
+    }
+    return buf;
+}
+
+u64 assets_load_bmp(asset_mgr_t *am, u8 *name, u8 *fpfs_path)
+{
+    return assets_push_tex(am, name, gfx::tex_load_bmp(fpfs_path));
+}
+
+u64 assets_load_obj(asset_mgr_t *am, u8 *name, u8 *fpfs_path)
+{
+    return assets_push_mesh(am, name, sea::mesh_load_obj(fpfs_path));
+}
+
+u64 assets_load_wav(asset_mgr_t *am, u8 *name, u8 *fpfs_path)
+{
+    u32 sz  = 0;
+    u8 *raw = _assets_read_fpfs(fpfs_path, &sz, 16777216);
+    if (!raw)
+    {
+        return 0;
+    }
+
+    aot_sound_t snd;
+    c::memset((u8 *)&snd, 0, sizeof(aot_sound_t));
+    bool ok = aot_sound_parse_wav(raw, sz, &snd);
+    c::free(raw);
+    if (!ok)
+    {
+        return 0;
+    }
+
+    return assets_push_sound(am, name, &snd);
+}
+
+u64 assets_load_text(asset_mgr_t *am, u8 *name, u8 *fpfs_path)
+{
+    u32 sz  = 0;
+    u8 *raw = _assets_read_fpfs(fpfs_path, &sz, 4194304);
+    if (!raw)
+    {
+        return 0;
+    }
+
+    u64 id = assets_push_text(am, name, raw, sz);
+    c::free(raw);
+    return id;
+}
+
+//# Pull any Paradise doc:: asset (sprite, mesh, wave, text, or link) into the runtime pool.
+u64 assets_load_doc(asset_mgr_t *am, u8 *name, f32 mesh_scale = 0.01f, bool sprite_as_tex = true)
+{
+    if (!am || !name || name[0] == 0)
+    {
+        return 0;
+    }
+
+    u8 *src_name = name;
+    u32 k        = doc::kind(src_name);
+
+    /* Follow DOC_LINK (kind == 5) chain up to 4 hops */
+    for (u32 hop = 0; hop < 4 && k == 5; hop++)
+    {
+        u8 *target = doc::get_link(src_name);
+        if (!target || target[0] == 0)
+        {
+            return 0;
+        }
+        src_name = target;
+        k        = doc::kind(src_name);
+    }
+
+    if (k == 1) /* DOC_SPRITE */
+    {
+        gfx::sprite_t *spr = doc::get_sprite(src_name);
+        if (!spr)
+        {
+            return 0;
+        }
+        if (sprite_as_tex)
+        {
+            return assets_push_tex(am, name, gfx::tex_from_sprite(spr));
+        }
+        return assets_push_sprite(am, name, spr->w, spr->h, spr->pixels, spr->flags);
+    }
+
+    if (k == 2) /* DOC_MESH */
+    {
+        gfx::mesh3d_t *dm = doc::get_mesh(src_name);
+        if (!dm)
+        {
+            return 0;
+        }
+        return assets_push_mesh(am, name, sea::mesh_from_asset(dm, mesh_scale));
+    }
+
+    if (k == 3) /* DOC_WAVE */
+    {
+        doc::wave_t *w = doc::get_wave(src_name);
+        if (!w || !w->samples || w->count == 0)
+        {
+            return 0;
+        }
+        return assets_push_sound_pcm(am, name, w->samples, w->count, w->rate, 1);
+    }
+
+    if (k == 4) /* DOC_TEXT */
+    {
+        u8 *txt = doc::get_text(src_name);
+        if (!txt)
+        {
+            return 0;
+        }
+        return assets_push_text(am, name, txt, (u32)c::strlen(txt));
+    }
+
+    return 0;
+}
+
+/* ---- Lookup by Name & ID (O(1)) ---- */
+
+u64 assets_id(asset_mgr_t *am, u8 *name)
+{
+    if (!am || !name || name[0] == 0)
+    {
+        return 0;
+    }
+
+    u8 norm[ASSET_NAME_MAX];
+    _assets_copy_name(&norm[0], name);
+    u64 hash = _assets_fnv1a(&norm[0]);
+    u32 slot = _assets_find_slot(am, &norm[0], hash);
+    if (slot == 0)
+    {
+        return 0;
+    }
+
+    return ((u64)am->pool.gen[slot] << 32) | (u64)slot;
+}
+
+bool assets_valid(asset_mgr_t *am, u64 id)
+{
+    if (!am)
+    {
+        return false;
+    }
+    return pool_valid(&am->pool, id);
+}
+
+u32 assets_kind(asset_mgr_t *am, u64 id)
+{
+    if (!am || !pool_valid(&am->pool, id))
+    {
+        return ASSET_NONE;
+    }
+    return ((asset_t *)pool_get(&am->pool, id))->kind;
+}
+
+gfx::tex_t *assets_tex(asset_mgr_t *am, u64 id)
+{
+    if (!am || !am->pool.slots)
+    {
+        return (gfx::tex_t *)(0);
+    }
+
+    if (pool_valid(&am->pool, id))
+    {
+        asset_t *a = (asset_t *)pool_get(&am->pool, id);
+        if (a->kind == ASSET_TEX)
+        {
+            return &a->tex;
+        }
+    }
+
+    if (am->nil_tex_h != 0 && pool_valid(&am->pool, am->nil_tex_h))
+    {
+        return &((asset_t *)pool_get(&am->pool, am->nil_tex_h))->tex;
+    }
+    return (gfx::tex_t *)(0);
+}
+
+gfx::tex_t *assets_tex_named(asset_mgr_t *am, u8 *name)
+{
+    return assets_tex(am, assets_id(am, name));
+}
+
+sea::mesh_t *assets_mesh(asset_mgr_t *am, u64 id)
+{
+    if (!am || !am->pool.slots)
+    {
+        return (sea::mesh_t *)(0);
+    }
+
+    if (pool_valid(&am->pool, id))
+    {
+        asset_t *a = (asset_t *)pool_get(&am->pool, id);
+        if (a->kind == ASSET_MESH)
+        {
+            return &a->mesh;
+        }
+    }
+
+    if (am->nil_mesh_h != 0 && pool_valid(&am->pool, am->nil_mesh_h))
+    {
+        return &((asset_t *)pool_get(&am->pool, am->nil_mesh_h))->mesh;
+    }
+    return (sea::mesh_t *)(0);
+}
+
+sea::mesh_t *assets_mesh_named(asset_mgr_t *am, u8 *name)
+{
+    return assets_mesh(am, assets_id(am, name));
+}
+
+gfx::sprite_t *assets_sprite(asset_mgr_t *am, u64 id)
+{
+    if (!am || !am->pool.slots)
+    {
+        return (gfx::sprite_t *)(0);
+    }
+
+    if (pool_valid(&am->pool, id))
+    {
+        asset_t *a = (asset_t *)pool_get(&am->pool, id);
+        if (a->kind == ASSET_SPRITE)
+        {
+            return &a->sprite;
+        }
+    }
+
+    if (am->nil_sprite_h != 0 && pool_valid(&am->pool, am->nil_sprite_h))
+    {
+        return &((asset_t *)pool_get(&am->pool, am->nil_sprite_h))->sprite;
+    }
+    return (gfx::sprite_t *)(0);
+}
+
+gfx::sprite_t *assets_sprite_named(asset_mgr_t *am, u8 *name)
+{
+    return assets_sprite(am, assets_id(am, name));
+}
+
+aot_sound_t *assets_sound(asset_mgr_t *am, u64 id)
+{
+    if (!am || !pool_valid(&am->pool, id))
+    {
+        return (aot_sound_t *)(0);
+    }
+
+    asset_t *a = (asset_t *)pool_get(&am->pool, id);
+    if (a->kind != ASSET_SOUND)
+    {
+        return (aot_sound_t *)(0);
+    }
+    return &a->sound;
+}
+
+aot_sound_t *assets_sound_named(asset_mgr_t *am, u8 *name)
+{
+    return assets_sound(am, assets_id(am, name));
+}
+
+u8 *assets_text(asset_mgr_t *am, u64 id)
+{
+    if (!am || !pool_valid(&am->pool, id))
+    {
+        return "";
+    }
+
+    asset_t *a = (asset_t *)pool_get(&am->pool, id);
+    if (a->kind != ASSET_TEXT || !a->text.data)
+    {
+        return "";
+    }
+    return a->text.data;
+}
+
+u8 *assets_text_named(asset_mgr_t *am, u8 *name)
+{
+    return assets_text(am, assets_id(am, name));
+}
+
+u64 assets_play(asset_mgr_t *am, u64 id, u32 gain_q8 = 256, i32 pan_q8 = 0, bool loop = false)
+{
+    if (!am || !am->mixer)
+    {
+        return 0;
+    }
+
+    aot_sound_t *snd = assets_sound(am, id);
+    if (!snd)
+    {
+        return 0;
+    }
+    return mixer_play(am->mixer, snd, gain_q8, pan_q8, loop, id);
+}
+
+u64 assets_play_named(asset_mgr_t *am, u8 *name, u32 gain_q8 = 256, i32 pan_q8 = 0, bool loop = false)
+{
+    return assets_play(am, assets_id(am, name), gain_q8, pan_q8, loop);
+}
+
+/* ---- Unload (Recycles Pool Slot Gap in O(1)) ---- */
+
+bool assets_unload(asset_mgr_t *am, u64 id)
+{
+    if (!am || !pool_valid(&am->pool, id))
+    {
+        return false;
+    }
+
+    asset_t *a = (asset_t *)pool_get(&am->pool, id);
+    if ((a->flags & ASSET_FLAG_PINNED) != 0)
+    {
+        return false;
+    }
+
+    if (a->name[0] != 0)
+    {
+        _assets_table_remove(am, &a->name[0], a->hash);
+    }
+
+    _assets_free_payload(am, a, id);
+    return pool_free(&am->pool, id);
+}
+
+bool assets_unload_named(asset_mgr_t *am, u8 *name)
+{
+    return assets_unload(am, assets_id(am, name));
+}
+
+#endif

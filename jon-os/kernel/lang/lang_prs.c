@@ -4573,6 +4573,303 @@ void prs_namespace(compiler_ctx_t *cc)
     }
 }
 
+static void _prs_class_members(compiler_ctx_t *cc,
+                               member_lst_t **out_head,
+                               member_lst_t **out_tail,
+                               i64 *out_size,
+                               u32 *out_count,
+                               bool is_union)
+{
+    member_lst_t *head = (0);
+    member_lst_t *tail = (0);
+    i64 offset = 0;
+    i64 max_sz = 0;
+    u32 count = 0;
+
+    while (cc->token != TOK_RBRACE && cc->token != TOK_EOF)
+    {
+        hash_class_t *m_type = (0);
+
+        if (cc->token == TOK_KW_STRUCT || cc->token == TOK_KW_UNION)
+        {
+            bool sub_union = (cc->token == TOK_KW_UNION);
+            lex(cc);
+
+            char sub_tag[CUR_STR_BUF_SIZE];
+            sub_tag[0] = '\0';
+            if (cc->token == TOK_IDENT)
+            {
+                memcpy(sub_tag, cc->cur_str_buf, sizeof(cc->cur_str_buf));
+                lex(cc);
+            }
+
+            if (cc->token == TOK_LBRACE)
+            {
+                cc->brace_depth++;
+                lex(cc);
+
+                member_lst_t *sub_head = (0);
+                member_lst_t *sub_tail = (0);
+                i64 sub_size = 0;
+                u32 sub_count = 0;
+                _prs_class_members(cc, &sub_head, &sub_tail, &sub_size, &sub_count, sub_union);
+
+                cc->brace_depth--;
+                if (cc->token == TOK_RBRACE)
+                {
+                    lex(cc);
+                }
+
+                /* Anonymous inline struct/union: flatten members into enclosing scope */
+                if (cc->token == TOK_SEMICOLON || cc->token == TOK_RBRACE)
+                {
+                    if (cc->token == TOK_SEMICOLON)
+                    {
+                        lex(cc);
+                    }
+
+                    i64 base_off = is_union ? 0 : offset;
+                    member_lst_t *p = sub_head;
+                    while (p)
+                    {
+                        p->offset += base_off;
+                        p = p->next;
+                    }
+
+                    if (sub_head)
+                    {
+                        if (!head)
+                        {
+                            head = sub_head;
+                        }
+                        else
+                        {
+                            tail->next = sub_head;
+                        }
+                        tail = sub_tail;
+                    }
+
+                    if (is_union)
+                    {
+                        if (sub_size > max_sz)
+                        {
+                            max_sz = sub_size;
+                        }
+                    }
+                    else
+                    {
+                        offset += sub_size;
+                    }
+                    count += sub_count;
+                    continue;
+                }
+
+                /* Named inline struct/union member */
+                static u32 _anon_cls_seq = 0;
+                hash_class_t *sub_cls = (hash_class_t *)calloc(1, sizeof(hash_class_t));
+                if (!sub_cls)
+                {
+                    _free_member_list(sub_head);
+                    break;
+                }
+
+                char anon_name[CUR_STR_BUF_SIZE];
+                if (sub_tag[0] != '\0')
+                {
+                    char mangled[CUR_STR_BUF_SIZE];
+                    const char *mname = _ns_mangle(cc, sub_tag, mangled, sizeof(mangled));
+                    snprintf(anon_name, sizeof(anon_name), "%s", mname);
+                }
+                else
+                {
+                    snprintf(anon_name, sizeof(anon_name), "__anon_%u", ++_anon_cls_seq);
+                }
+
+                size_t anlen = strlen(anon_name) + 1;
+                sub_cls->str = (char *)malloc(anlen);
+                if (sub_cls->str)
+                {
+                    memcpy(sub_cls->str, anon_name, anlen);
+                }
+                sub_cls->type = HTT_CLASS;
+                sub_cls->raw_type = RT_STRUCT;
+                sub_cls->member_lst = sub_head;
+                sub_cls->member_cnt = sub_count;
+                sub_cls->size = sub_size;
+                sub_cls->src_line = cc->line_num;
+                sub_cls->src_file = cc->filename;
+                hash_add((void *)sub_cls, cc->global_syms);
+
+                m_type = sub_cls;
+                while (cc->token == TOK_STAR)
+                {
+                    m_type = type_ptr_to(m_type);
+                    lex(cc);
+                }
+            }
+            else if (sub_tag[0] != '\0')
+            {
+                hash_entry_t *he = (hash_entry_t *)_ns_find(cc, sub_tag, HTT_CLASS);
+                if (!he)
+                {
+                    lang_error(cc, "unknown struct/union type '%s'", sub_tag);
+                    break;
+                }
+                m_type = (hash_class_t *)he;
+                while (cc->token == TOK_STAR)
+                {
+                    m_type = type_ptr_to(m_type);
+                    lex(cc);
+                }
+            }
+            else
+            {
+                lang_error(cc, "expected '{' or tag name after struct/union");
+                break;
+            }
+        }
+        else
+        {
+            m_type = _parse_type_spec(cc);
+        }
+
+        if (!m_type)
+        {
+            lang_error(cc, "expected member type");
+            break;
+        }
+        if (m_type->raw_type == RT_VOID && m_type->ptr_stars_cnt == 0)
+        {
+            lang_error(cc, "'void' is not a valid member type (did you mean 'void *'?)");
+            break;
+        }
+
+        if (cc->token != TOK_IDENT)
+        {
+            lang_error(cc, "expected member name");
+            break;
+        }
+
+        member_lst_t *m = (member_lst_t *)calloc(1, sizeof(member_lst_t));
+        if (!m)
+        {
+            break;
+        }
+
+        size_t mlen = strlen(cc->cur_str_buf) + 1;
+        m->str = (char *)malloc(mlen);
+        if (m->str)
+        {
+            memcpy(m->str, cc->cur_str_buf, mlen);
+        }
+        m->member_class = m_type;
+        m->size = m_type->size;
+
+        lex(cc);
+
+        /* Check for array member: name[size] */
+        if (cc->token == TOK_LBRACKET)
+        {
+            lex(cc);
+            i64 code_sz = 0;
+            void *code = lex_expression_to_bin(cc, &code_sz);
+            i64 arr_count = 0;
+            if (code)
+            {
+                typedef i64 (*eval_fn)(void);
+                arr_count = ((eval_fn)code)();
+                _free_jit_code(cc, code);
+            }
+            if (arr_count < 1)
+            {
+                lang_error(cc, "array size must be >= 1");
+                arr_count = 1;
+            }
+            if (cc->token != TOK_RBRACKET)
+            {
+                lang_error(cc, "expected ']'");
+            }
+            else
+            {
+                lex(cc);
+            }
+            m->dim.cnt = 1;
+            m->dim.sizes[0] = (u32)arr_count;
+
+            /* Multi-dimensional: parse additional [N] */
+            while (cc->token == TOK_LBRACKET && m->dim.cnt < 8)
+            {
+                lex(cc);
+                i64 csz = 0;
+                void *cd = lex_expression_to_bin(cc, &csz);
+                i64 dcnt = 0;
+                if (cd)
+                {
+                    typedef i64 (*eval_fn)(void);
+                    dcnt = ((eval_fn)cd)();
+                    _free_jit_code(cc, cd);
+                }
+                if (dcnt < 1)
+                {
+                    lang_error(cc, "array dimension must be >= 1");
+                    dcnt = 1;
+                }
+                if (cc->token != TOK_RBRACKET)
+                {
+                    lang_error(cc, "expected ']'");
+                }
+                else
+                {
+                    lex(cc);
+                }
+                m->dim.sizes[m->dim.cnt] = (u32)dcnt;
+                m->dim.cnt++;
+            }
+
+            /* Compute total size */
+            i64 total_elems = 1;
+            for (u32 d = 0; d < m->dim.cnt; d++)
+            {
+                total_elems *= (i64)m->dim.sizes[d];
+            }
+            m->size = m_type->size * total_elems;
+        }
+
+        if (is_union)
+        {
+            m->offset = 0;
+            if (m->size > max_sz)
+            {
+                max_sz = m->size;
+            }
+        }
+        else
+        {
+            m->offset = offset;
+            offset += m->size;
+        }
+
+        _expect_semi(cc);
+
+        m->next = (0);
+        if (!head)
+        {
+            head = m;
+        }
+        else
+        {
+            tail->next = m;
+        }
+        tail = m;
+        count++;
+    }
+
+    *out_head = head;
+    *out_tail = tail;
+    *out_size = is_union ? max_sz : offset;
+    *out_count = count;
+}
+
 void prs_class(compiler_ctx_t *cc)
 {
     bool is_union = (cc->token == TOK_KW_UNION);
@@ -4630,138 +4927,9 @@ void prs_class(compiler_ctx_t *cc)
         cls->member_lst = (0);
 
         member_lst_t *tail = (0);
-        i64 offset = 0;
+        i64 total_size = 0;
         u32 count = 0;
-
-        while (cc->token != TOK_RBRACE && cc->token != TOK_EOF)
-        {
-            hash_class_t *m_type = _parse_type_spec(cc);
-            if (!m_type)
-            {
-                lang_error(cc, "expected member type");
-                break;
-            }
-            if (m_type->raw_type == RT_VOID && m_type->ptr_stars_cnt == 0)
-            {
-                lang_error(cc, "'void' is not a valid member type (did you mean 'void *'?)");
-                break;
-            }
-
-            if (cc->token != TOK_IDENT)
-            {
-                lang_error(cc, "expected member name");
-                break;
-            }
-
-            member_lst_t *m = (member_lst_t *)calloc(1, sizeof(member_lst_t));
-            if (!m)
-            {
-                break;
-            }
-
-            size_t mlen = strlen(cc->cur_str_buf) + 1;
-            m->str = (char *)malloc(mlen);
-            if (m->str)
-            {
-                memcpy(m->str, cc->cur_str_buf, mlen);
-            }
-            m->member_class = m_type;
-            m->size = m_type->size;
-
-            lex(cc);
-
-            /* Check for array member: name[size] */
-            if (cc->token == TOK_LBRACKET)
-            {
-                lex(cc);
-                i64 code_sz = 0;
-                void *code = lex_expression_to_bin(cc, &code_sz);
-                i64 arr_count = 0;
-                if (code)
-                {
-                    typedef i64 (*eval_fn)(void);
-                    arr_count = ((eval_fn)code)();
-                    _free_jit_code(cc, code);
-                }
-                if (arr_count < 1)
-                {
-                    lang_error(cc, "array size must be >= 1");
-                    arr_count = 1;
-                }
-                if (cc->token != TOK_RBRACKET)
-                {
-                    lang_error(cc, "expected ']'");
-                }
-                else
-                {
-                    lex(cc);
-                }
-                m->dim.cnt = 1;
-                m->dim.sizes[0] = (u32)arr_count;
-
-                /* Multi-dimensional: parse additional [N] */
-                while (cc->token == TOK_LBRACKET && m->dim.cnt < 8)
-                {
-                    lex(cc);
-                    i64 csz = 0;
-                    void *cd = lex_expression_to_bin(cc, &csz);
-                    i64 dcnt = 0;
-                    if (cd)
-                    {
-                        typedef i64 (*eval_fn)(void);
-                        dcnt = ((eval_fn)cd)();
-                        _free_jit_code(cc, cd);
-                    }
-                    if (dcnt < 1)
-                    {
-                        lang_error(cc, "array dimension must be >= 1");
-                        dcnt = 1;
-                    }
-                    if (cc->token != TOK_RBRACKET)
-                    {
-                        lang_error(cc, "expected ']'");
-                    }
-                    else
-                    {
-                        lex(cc);
-                    }
-                    m->dim.sizes[m->dim.cnt] = (u32)dcnt;
-                    m->dim.cnt++;
-                }
-
-                /* Compute total size */
-                i64 total_elems = 1;
-                for (u32 d = 0; d < m->dim.cnt; d++)
-                {
-                    total_elems *= (i64)m->dim.sizes[d];
-                }
-                m->size = m_type->size * total_elems;
-            }
-
-            if (is_union)
-            {
-                m->offset = 0;
-            }
-            else
-            {
-                m->offset = offset;
-                offset += m->size;
-            }
-
-            _expect_semi(cc);
-
-            m->next = (0);
-            if (!cls->member_lst)
-            {
-                cls->member_lst = m;
-            }
-            else
-            {
-                tail->next = m;
-            }
-            tail = m;
-            count++;
-        }
+        _prs_class_members(cc, &cls->member_lst, &tail, &total_size, &count, is_union);
 
         cc->brace_depth--;
         if (cc->token == TOK_RBRACE)
@@ -4770,26 +4938,7 @@ void prs_class(compiler_ctx_t *cc)
         }
 
         cls->member_cnt = count;
-
-        if (is_union)
-        {
-            i64 max_sz = 0;
-            member_lst_t *p = cls->member_lst;
-            while (p)
-            {
-                if (p->size > max_sz)
-                {
-                    max_sz = p->size;
-                }
-                p = p->next;
-            }
-            cls->size = max_sz;
-        }
-        else
-        {
-            cls->size = offset;
-        }
-
+        cls->size = total_size;
         cls->flags &= ~Cf_EXTERN;
     }
     else if (cc->token == TOK_SEMICOLON)

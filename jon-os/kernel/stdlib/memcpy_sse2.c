@@ -249,3 +249,122 @@ void blit_scaled_sse2(uint8_t *dst, uint32_t dst_pitch,
     blit_scaled_sse2_nofence(dst, dst_pitch, src, src_stride, src_w, src_h, scale);
     _mm_sfence();
 }
+
+static inline void _copy_u32_cached(uint32_t *dst, const uint32_t *src, uint32_t count)
+{
+    uint32_t i = 0;
+    for (; i + 16 <= count; i += 16)
+    {
+        __m128i v0 = _mm_loadu_si128((const __m128i *)(src + i +  0));
+        __m128i v1 = _mm_loadu_si128((const __m128i *)(src + i +  4));
+        __m128i v2 = _mm_loadu_si128((const __m128i *)(src + i +  8));
+        __m128i v3 = _mm_loadu_si128((const __m128i *)(src + i + 12));
+        _mm_storeu_si128((__m128i *)(dst + i +  0), v0);
+        _mm_storeu_si128((__m128i *)(dst + i +  4), v1);
+        _mm_storeu_si128((__m128i *)(dst + i +  8), v2);
+        _mm_storeu_si128((__m128i *)(dst + i + 12), v3);
+    }
+    for (; i + 4 <= count; i += 4)
+    {
+        __m128i v = _mm_loadu_si128((const __m128i *)(src + i));
+        _mm_storeu_si128((__m128i *)(dst + i), v);
+    }
+    for (; i < count; i++)
+    {
+        dst[i] = src[i];
+    }
+}
+
+void blit_stretch_u32(uint32_t *dst, uint32_t dst_stride, uint32_t dst_w, uint32_t dst_h,
+                      const uint32_t *src, uint32_t src_stride, uint32_t src_w, uint32_t src_h)
+{
+    if (!dst || !src || dst_w == 0 || dst_h == 0 || src_w == 0 || src_h == 0)
+    {
+        return;
+    }
+
+    if (dst_w == src_w && dst_h == src_h)
+    {
+        for (uint32_t y = 0; y < dst_h; y++)
+        {
+            _copy_u32_cached(dst + (size_t)y * dst_stride,
+                             src + (size_t)y * src_stride, dst_w);
+        }
+        return;
+    }
+
+    if (dst_w == src_w * 2 && dst_h == src_h * 2)
+    {
+        for (uint32_t y = 0; y < src_h; y++)
+        {
+            const uint32_t *srow = src + (size_t)y * src_stride;
+            uint32_t *d0 = dst + (size_t)(y * 2) * dst_stride;
+            uint32_t *d1 = dst + (size_t)(y * 2 + 1) * dst_stride;
+            uint32_t x = 0;
+            for (; x + 4 <= src_w; x += 4)
+            {
+                __m128i s  = _mm_loadu_si128((const __m128i *)(srow + x));
+                __m128i lo = _mm_unpacklo_epi32(s, s);
+                __m128i hi = _mm_unpackhi_epi32(s, s);
+                _mm_storeu_si128((__m128i *)(d0 + x * 2 + 0), lo);
+                _mm_storeu_si128((__m128i *)(d0 + x * 2 + 4), hi);
+                _mm_storeu_si128((__m128i *)(d1 + x * 2 + 0), lo);
+                _mm_storeu_si128((__m128i *)(d1 + x * 2 + 4), hi);
+            }
+            for (; x < src_w; x++)
+            {
+                uint32_t p = srow[x];
+                d0[x * 2 + 0] = p; d0[x * 2 + 1] = p;
+                d1[x * 2 + 0] = p; d1[x * 2 + 1] = p;
+            }
+        }
+        return;
+    }
+
+    uint64_t x_step = (((uint64_t)src_w) << 16) / (uint64_t)dst_w;
+    uint64_t y_step = (((uint64_t)src_h) << 16) / (uint64_t)dst_h;
+    uint64_t fy = 0;
+    uint32_t prev_sy = 0xFFFFFFFFu;
+    uint32_t *prev_drow = (uint32_t *)0;
+
+    for (uint32_t dy = 0; dy < dst_h; dy++)
+    {
+        uint32_t sy = (uint32_t)(fy >> 16);
+        if (sy >= src_h)
+        {
+            sy = src_h - 1;
+        }
+        fy += y_step;
+
+        uint32_t *drow = dst + (size_t)dy * dst_stride;
+        if (sy == prev_sy && prev_drow)
+        {
+            _copy_u32_cached(drow, prev_drow, dst_w);
+            continue;
+        }
+
+        const uint32_t *srow = src + (size_t)sy * src_stride;
+        uint64_t fx = 0;
+        uint32_t dx = 0;
+        for (; dx + 4 <= dst_w; dx += 4)
+        {
+            uint32_t p0 = srow[fx >> 16]; fx += x_step;
+            uint32_t p1 = srow[fx >> 16]; fx += x_step;
+            uint32_t p2 = srow[fx >> 16]; fx += x_step;
+            uint32_t p3 = srow[fx >> 16]; fx += x_step;
+            drow[dx + 0] = p0;
+            drow[dx + 1] = p1;
+            drow[dx + 2] = p2;
+            drow[dx + 3] = p3;
+        }
+        for (; dx < dst_w; dx++)
+        {
+            uint32_t sx = (uint32_t)(fx >> 16);
+            if (sx >= src_w) { sx = src_w - 1; }
+            drow[dx] = srow[sx];
+            fx += x_step;
+        }
+        prev_sy = sy;
+        prev_drow = drow;
+    }
+}

@@ -2,7 +2,38 @@
 #define MOSL_GFX_DRAW
 
 #include "/lib/gfx/canvas.mosl"
+#include "/lib/gfx/color.mosl"
 #include "/lib/math.mosl"
+#include "/lib/simd.mosl"
+
+/* ================================================================ */
+/* gfx_canvas_init_view -- wrap an arbitrary u32 buffer as canvas_t */
+/* ================================================================ */
+
+void gfx_canvas_init_view(canvas_t *cv, u32 *buf, u16 w, u16 h, u16 stride)
+{
+    if (!cv)
+    {
+        return;
+    }
+
+    c::memset((u8 *)cv, 0, sizeof(canvas_t));
+    cv->buf = buf;
+    cv->w = w;
+    cv->h = h;
+    cv->stride = (stride > 0) ? stride : w;
+    cv->visible = true;
+}
+
+inline i64 _gfx_stride(canvas_t *cv)
+{
+    if (cv->stride > 0)
+    {
+        return (i64)cv->stride;
+    }
+
+    return (i64)cv->w;
+}
 
 /* ================================================================ */
 /* gfx_blend -- alpha composite src over dst (ARGB packed u32)      */
@@ -37,10 +68,22 @@ u32 gfx_blend(u32 dst, u32 src)
     i64 rg = (sg * sa + dg * inv) / 255;
     i64 rb = (sb * sa + db * inv) / 255;
 
-    if (ra > 255) { ra = 255; }
-    if (rr > 255) { rr = 255; }
-    if (rg > 255) { rg = 255; }
-    if (rb > 255) { rb = 255; }
+    if (ra > 255)
+    {
+        ra = 255;
+    }
+    if (rr > 255)
+    {
+        rr = 255;
+    }
+    if (rg > 255)
+    {
+        rg = 255;
+    }
+    if (rb > 255)
+    {
+        rb = 255;
+    }
 
     return (ra << 24) | (rr << 16) | (rg << 8) | rb;
 }
@@ -51,8 +94,14 @@ u32 gfx_blend(u32 dst, u32 src)
 
 u32 gfx_shade_color(u32 color, f64 intensity)
 {
-    if (intensity < 0.0) { intensity = 0.0; }
-    if (intensity > 1.0) { intensity = 1.0; }
+    if (intensity < 0.0)
+    {
+        intensity = 0.0;
+    }
+    if (intensity > 1.0)
+    {
+        intensity = 1.0;
+    }
 
     i64 a = (color >> 24) & 0xFF;
     i64 r = ((color >> 16) & 0xFF) * intensity + 0.5;
@@ -63,21 +112,35 @@ u32 gfx_shade_color(u32 color, f64 intensity)
 }
 
 /* ================================================================ */
-/* internal helpers                                                 */
+/* pixel & span helpers (SIMD-accelerated for opaque colors)        */
 /* ================================================================ */
 
 void _gfx_put_pixel(canvas_t *cv, i64 x, i64 y, u32 color)
 {
     if (x >= 0 && x < cv->w && y >= 0 && y < cv->h)
     {
-        u32 *px = cv->buf + y * cv->w + x;
+        i64 st = _gfx_stride(cv);
+        u32 *px = cv->buf + y * st + x;
         *px = gfx_blend(*px, color);
     }
 }
 
+void gfx_put_pixel(canvas_t *cv, i64 x, i64 y, u32 color)
+{
+    if (!cv || !cv->buf)
+    {
+        return;
+    }
+
+    _gfx_put_pixel(cv, x, y, color);
+}
+
 void _gfx_hline(canvas_t *cv, i64 x0, i64 x1, i64 y, u32 color)
 {
-    if (y < 0 || y >= cv->h) { return; }
+    if (y < 0 || y >= cv->h)
+    {
+        return;
+    }
 
     if (x0 > x1)
     {
@@ -86,50 +149,123 @@ void _gfx_hline(canvas_t *cv, i64 x0, i64 x1, i64 y, u32 color)
         x1 = tmp;
     }
 
-    if (x0 < 0) { x0 = 0; }
-    if (x1 >= cv->w) { x1 = cv->w - 1; }
+    if (x0 < 0)
+    {
+        x0 = 0;
+    }
+    if (x1 >= cv->w)
+    {
+        x1 = cv->w - 1;
+    }
+    if (x1 < x0)
+    {
+        return;
+    }
+
+    i64 st = _gfx_stride(cv);
+    u32 alpha = (color >> 24) & 0xFF;
+    if (alpha == 0)
+    {
+        return;
+    }
+    if (alpha == 255)
+    {
+        simd::fill_u32(cv->buf + (u64)(y * st + x0), color, (u64)(x1 - x0 + 1));
+        return;
+    }
 
     for (i64 x = x0; x <= x1; x++)
     {
-        u32 *px = cv->buf + y * cv->w + x;
+        u32 *px = cv->buf + y * st + x;
         *px = gfx_blend(*px, color);
     }
 }
 
 /* ================================================================ */
-/* gfx_fill -- overwrite all canvas pixels with color               */
+/* gfx_fill -- overwrite all canvas pixels with color (SIMD fast)   */
 /* ================================================================ */
 
 void gfx_fill(canvas_t *cv, u32 color)
 {
-    i64 total = cv->w * cv->h;
-
-    for (i64 i = 0; i < total; i++)
+    if (!cv || !cv->buf || cv->w == 0 || cv->h == 0)
     {
-        *(cv->buf + i) = color;
+        return;
     }
+
+    i64 st = _gfx_stride(cv);
+    if (st == (i64)cv->w)
+    {
+        simd::fill_u32(cv->buf, color, (u64)cv->w * (u64)cv->h);
+        return;
+    }
+
+    simd::fill_rect_u32(cv->buf, (u32)st, 0, 0, (u32)cv->w, (u32)cv->h, color);
 }
 
 /* ================================================================ */
-/* gfx_draw_rect -- filled rectangle with alpha blend               */
+/* gfx_draw_rect -- filled rectangle with alpha blend (SIMD opaque) */
 /* x1, y1 are exclusive                                             */
 /* ================================================================ */
 
 void gfx_draw_rect(canvas_t *cv, i64 x0, i64 y0, i64 x1, i64 y1, u32 color)
 {
-    if (x0 > x1) { i64 t = x0; x0 = x1; x1 = t; }
-    if (y0 > y1) { i64 t = y0; y0 = y1; y1 = t; }
+    if (!cv || !cv->buf)
+    {
+        return;
+    }
 
-    if (x0 < 0) { x0 = 0; }
-    if (y0 < 0) { y0 = 0; }
-    if (x1 > cv->w) { x1 = cv->w; }
-    if (y1 > cv->h) { y1 = cv->h; }
+    if (x0 > x1)
+    {
+        i64 t = x0;
+        x0 = x1;
+        x1 = t;
+    }
+    if (y0 > y1)
+    {
+        i64 t = y0;
+        y0 = y1;
+        y1 = t;
+    }
+
+    if (x0 < 0)
+    {
+        x0 = 0;
+    }
+    if (y0 < 0)
+    {
+        y0 = 0;
+    }
+    if (x1 > cv->w)
+    {
+        x1 = cv->w;
+    }
+    if (y1 > cv->h)
+    {
+        y1 = cv->h;
+    }
+    if (x1 <= x0 || y1 <= y0)
+    {
+        return;
+    }
+
+    i64 st = _gfx_stride(cv);
+    u32 alpha = (color >> 24) & 0xFF;
+    if (alpha == 0)
+    {
+        return;
+    }
+    if (alpha == 255)
+    {
+        simd::fill_rect_u32(cv->buf, (u32)st, (u32)x0, (u32)y0,
+                            (u32)(x1 - x0), (u32)(y1 - y0), color);
+        return;
+    }
 
     for (i64 y = y0; y < y1; y++)
     {
         for (i64 x = x0; x < x1; x++)
         {
-            u32 *px = cv->buf + y * cv->w + x;
+            u32 *px = cv->buf + y * st + x;
             *px = gfx_blend(*px, color);
         }
     }
@@ -142,22 +278,44 @@ void gfx_draw_rect(canvas_t *cv, i64 x0, i64 y0, i64 x1, i64 y1, u32 color)
 
 void gfx_draw_frame(canvas_t *cv, i64 x0, i64 y0, i64 x1, i64 y1, u32 color)
 {
-    if (x0 > x1) { i64 t = x0; x0 = x1; x1 = t; }
-    if (y0 > y1) { i64 t = y0; y0 = y1; y1 = t; }
+    if (!cv || !cv->buf)
+    {
+        return;
+    }
+
+    if (x0 > x1)
+    {
+        i64 t = x0;
+        x0 = x1;
+        x1 = t;
+    }
+    if (y0 > y1)
+    {
+        i64 t = y0;
+        y0 = y1;
+        y1 = t;
+    }
+    if (x1 <= x0 || y1 <= y0)
+    {
+        return;
+    }
 
     i64 ex = x1 - 1;
     i64 ey = y1 - 1;
 
-    for (i64 x = x0; x <= ex; x++)
+    _gfx_hline(cv, x0, ex, y0, color);
+    if (ey > y0)
     {
-        _gfx_put_pixel(cv, x, y0, color);
-        _gfx_put_pixel(cv, x, ey, color);
+        _gfx_hline(cv, x0, ex, ey, color);
     }
 
     for (i64 y = y0 + 1; y < ey; y++)
     {
         _gfx_put_pixel(cv, x0, y, color);
-        _gfx_put_pixel(cv, ex, y, color);
+        if (ex > x0)
+        {
+            _gfx_put_pixel(cv, ex, y, color);
+        }
     }
 }
 
@@ -167,13 +325,19 @@ void gfx_draw_frame(canvas_t *cv, i64 x0, i64 y0, i64 x1, i64 y1, u32 color)
 
 void gfx_draw_line(canvas_t *cv, i64 x0, i64 y0, i64 x1, i64 y1, u32 color)
 {
+    if (!cv || !cv->buf)
+    {
+        return;
+    }
+
     i64 dx = abs_i(x1 - x0);
     i64 dy = -abs_i(y1 - y0);
     i64 sx = x0 < x1 ? 1 : -1;
     i64 sy = y0 < y1 ? 1 : -1;
     i64 err = dx + dy;
+    i64 steps = 0;
 
-    while (1)
+    while (steps < 16384)
     {
         _gfx_put_pixel(cv, x0, y0, color);
 
@@ -195,6 +359,8 @@ void gfx_draw_line(canvas_t *cv, i64 x0, i64 y0, i64 x1, i64 y1, u32 color)
             err = err + dx;
             y0 = y0 + sy;
         }
+
+        steps++;
     }
 }
 
@@ -204,7 +370,10 @@ void gfx_draw_line(canvas_t *cv, i64 x0, i64 y0, i64 x1, i64 y1, u32 color)
 
 void gfx_draw_circle(canvas_t *cv, i64 cx, i64 cy, i64 r, u32 color)
 {
-    if (r <= 0) { return; }
+    if (!cv || !cv->buf || r <= 0)
+    {
+        return;
+    }
 
     i64 x = r;
     i64 y = 0;
@@ -236,12 +405,15 @@ void gfx_draw_circle(canvas_t *cv, i64 cx, i64 cy, i64 r, u32 color)
 }
 
 /* ================================================================ */
-/* gfx_fill_circle -- filled circle via horizontal spans            */
+/* gfx_fill_circle -- filled circle via horizontal SIMD spans       */
 /* ================================================================ */
 
 void gfx_fill_circle(canvas_t *cv, i64 cx, i64 cy, i64 r, u32 color)
 {
-    if (r <= 0) { return; }
+    if (!cv || !cv->buf || r <= 0)
+    {
+        return;
+    }
 
     i64 x = r;
     i64 y = 0;
@@ -274,7 +446,10 @@ void gfx_fill_circle(canvas_t *cv, i64 cx, i64 cy, i64 r, u32 color)
 
 void gfx_draw_ellipse(canvas_t *cv, i64 cx, i64 cy, i64 rx, i64 ry, u32 color)
 {
-    if (rx <= 0 || ry <= 0) { return; }
+    if (!cv || !cv->buf || rx <= 0 || ry <= 0)
+    {
+        return;
+    }
 
     i64 rx2 = rx * rx;
     i64 ry2 = ry * ry;

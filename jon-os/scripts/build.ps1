@@ -14,6 +14,7 @@
         .\build.ps1 all         - build + run  (default if no arg)
         .\build.ps1 rebuild     - clean + build (fresh filesystem)
         .\build.ps1 t470        - build T470 image (build\disk-t470.img, Tamzen 7x13 @ 2x) + default 1x
+        .\build.ps1 -Special    - force clean + fresh QEMU (1x) and T470 (2x) images + print USB flash command
         .\build.ps1 update-disk - repack FPFS from rootfs\ using existing build artifacts
         .\build.ps1 test        - rebuild + run test suite headless, exit code = pass/fail
         .\build.ps1 fs-export <folder> - copy files from disk.img to a host folder
@@ -38,7 +39,8 @@ param(
     [Parameter(Position = 1)]
     [string]$Path,
     [switch]$UseExisting,
-    [switch]$Force
+    [switch]$Force,
+    [switch]$Special
 )
 
 Set-StrictMode -Version Latest
@@ -107,7 +109,7 @@ function ConvertTo-FontScaleRatio {
 
 $FontFamilyName = if ($env:JONOS_FONT_FAMILY) { $env:JONOS_FONT_FAMILY } else { "tamzen" }
 $FontSizeName = if ($env:JONOS_FONT_SIZE) { $env:JONOS_FONT_SIZE } else { if ($FontFamilyName -eq "vga") { "8x16" } else { "7x13" } }
-$FontScaleText = if ($env:JONOS_FONT_SCALE) { $env:JONOS_FONT_SCALE } else { if ($Action -eq "t470") { "2" } else { "1" } }
+$FontScaleText = if ($env:JONOS_FONT_SCALE) { $env:JONOS_FONT_SCALE } else { if ($Action -eq "t470" -or $Special) { "2" } else { "1" } }
 $FontScale = ConvertTo-FontScaleRatio $FontScaleText
 $FontScaleNum = $FontScale.Num
 $FontScaleDen = $FontScale.Den
@@ -2164,15 +2166,64 @@ function Do-FreshBuild {
     Do-Build -AllowFilesystemChanges
 }
 
+function Show-UsbFlashCommands {
+    param([Parameter(Mandatory = $true)][string]$ImagePath)
+
+    Write-Host "`n[FLASH]" -ForegroundColor Yellow
+
+    $fullImg = [System.IO.Path]::GetFullPath($ImagePath)
+    $flashScript = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "flash-usb.ps1"))
+    $imgLen = [int64](Get-Item -LiteralPath $fullImg).Length
+
+    if (-not $IsWindowsHost -or -not (Get-Command Get-Disk -ErrorAction SilentlyContinue)) {
+        Write-Host "  USB disk scan requires Windows Get-Disk." -ForegroundColor DarkGray
+        Write-Host "  Image: $fullImg" -ForegroundColor DarkGray
+        return
+    }
+
+    $usbDisks = @(Get-Disk | Where-Object { $_.BusType -eq "USB" } | Sort-Object Number)
+    if ($usbDisks.Count -eq 0) {
+        Write-Host "  No USB drives detected. Plug in a USB drive and run (in Admin PowerShell):" -ForegroundColor Yellow
+        Write-Host ""
+        Write-Host "& `"$flashScript`" -DiskNumber <N> -ImagePath `"$fullImg`"" -ForegroundColor Green
+        Write-Host ""
+        return
+    }
+
+    foreach ($d in $usbDisks) {
+        $sizeGb = [Math]::Round(([double]$d.Size / 1GB), 1)
+        $serial = if ($d.SerialNumber) { $d.SerialNumber.Trim() } else { "" }
+        $serialArg = if ($serial) { " -SerialNumber `"$serial`"" } else { "" }
+        $serialNote = if ($serial) { "  SN=$serial" } else { "" }
+
+        Write-Host ("  Disk {0}: {1} ({2} GB){3}" -f $d.Number, $d.FriendlyName, $sizeGb, $serialNote) -ForegroundColor Cyan
+        if ([int64]$d.Size -lt $imgLen) {
+            Write-Host ("  !! Skipping: drive size ({0} B) is smaller than image ({1} B)" -f $d.Size, $imgLen) -ForegroundColor Red
+            continue
+        }
+        Write-Host ""
+        Write-Host "& `"$flashScript`" -DiskNumber $($d.Number) -ImagePath `"$fullImg`"$serialArg" -ForegroundColor Green
+        Write-Host ""
+    }
+}
+
 function Build-T470 {
-    param([switch]$Force)
+    param(
+        [switch]$Force,
+        [switch]$Clean,
+        [switch]$ShowFlash
+    )
 
     $t470Stage = Join-Path ([System.IO.Path]::GetTempPath()) ("jonos-t470-stage-{0}" -f [Guid]::NewGuid().ToString('N'))
     try {
         Write-Host "`n[T470] Building ThinkPad T470 image ($FontFamilyName $FontSizeName @ $($FontScaleNum)/$($FontScaleDen))..." -ForegroundColor Yellow
         Sync-FontConfig
-        Assert-FpfsMatchesRootfs -Force:$Force
         Assert-QemuStopped
+        if ($Clean) {
+            Do-Clean
+        } else {
+            Assert-FpfsMatchesRootfs -Force:$Force
+        }
         $outputDir = $BUILDDIR
         New-Item -ItemType Directory -Path $t470Stage -ErrorAction Stop | Out-Null
         $BUILDDIR = $t470Stage
@@ -2185,10 +2236,15 @@ function Build-T470 {
         }
         Do-Build -AllowFilesystemChanges
 
-        Move-Item -LiteralPath (Join-Path $t470Stage "disk.img")   -Destination (Join-Path $BUILDDIR "disk-t470.img")   -Force
+        $t470DiskPath = Join-Path $BUILDDIR "disk-t470.img"
+        Move-Item -LiteralPath (Join-Path $t470Stage "disk.img")   -Destination $t470DiskPath                             -Force
         Move-Item -LiteralPath (Join-Path $t470Stage "kernel.bin") -Destination (Join-Path $BUILDDIR "kernel-t470.bin") -Force
         Move-Item -LiteralPath (Join-Path $t470Stage "kernel.elf") -Destination (Join-Path $BUILDDIR "kernel-t470.elf") -Force
+        Write-Ok "disk.img ready (QEMU default 1/1)"
         Write-Ok "disk-t470.img ready ($FontFamilyName $FontSizeName scale $($FontScaleNum)/$($FontScaleDen))"
+        if ($ShowFlash) {
+            Show-UsbFlashCommands -ImagePath $t470DiskPath
+        }
     } finally {
         Write-FontConfig -FamilyValue "2" -SizeValue "2" -ScaleNum 1 -ScaleDen 1
         if (Test-Path -LiteralPath $t470Stage) {
@@ -2200,7 +2256,15 @@ function Build-T470 {
 # Recompile every object and repack rootfs without clearing other image variants.
 # A matching build hash means only host sources could have changed. Otherwise
 # retain the filesystem comparison guard for files created inside the guest.
-$diskRun = $Action -in @("all","run","run-log","run-whpx","run-whpx-log","run-kvm","run-kvm-log")
+if ($Special) {
+    if ($UseExisting) {
+        throw "Cannot combine -Special with -UseExisting."
+    }
+    if ($PSBoundParameters.ContainsKey("Action") -and $Action -ne "t470") {
+        throw "Use -Special by itself (e.g. .\scripts\build.ps1 -Special)."
+    }
+}
+$diskRun = (-not $Special) -and ($Action -in @("all","run","run-log","run-whpx","run-whpx-log","run-kvm","run-kvm-log"))
 if ($UseExisting -and (!$diskRun -or $Force)) {
     throw "Use -UseExisting only with a disk run action and without -Force."
 }
@@ -2218,35 +2282,39 @@ if ($diskRun) {
     }
 }
 
-switch ($Action) {
-    "clean"        { Do-Clean }
-    "build"        { Assert-FpfsMatchesRootfs -Force:$Force; Sync-FontConfig; Do-Build -AllowFilesystemChanges }
-    "update"       { Sync-FontConfig; Do-Update }
-    "run"          { Do-Run }
-    "run-log"      { Do-Run -LogToFile }
-    "debug"        { Do-FreshBuild -Force:$Force; Do-Debug }
-    "rebuild"      { Do-FreshBuild -Force:$Force }
-    "t470"         { Build-T470 -Force:$Force }
-    "update-disk"  { Do-UpdateDisk -Force:$Force }
-    "test"         { Do-Test }
-    "fs-export"    {
-        if (-not $Path) { throw "Usage: .\build.ps1 fs-export <folder>" }
-        Do-FsExport -DestinationPath $Path
+if ($Special) {
+    Build-T470 -Force -Clean -ShowFlash
+} else {
+    switch ($Action) {
+        "clean"        { Do-Clean }
+        "build"        { Assert-FpfsMatchesRootfs -Force:$Force; Sync-FontConfig; Do-Build -AllowFilesystemChanges }
+        "update"       { Sync-FontConfig; Do-Update }
+        "run"          { Do-Run }
+        "run-log"      { Do-Run -LogToFile }
+        "debug"        { Do-FreshBuild -Force:$Force; Do-Debug }
+        "rebuild"      { Do-FreshBuild -Force:$Force }
+        "t470"         { Build-T470 -Force:$Force }
+        "update-disk"  { Do-UpdateDisk -Force:$Force }
+        "test"         { Do-Test }
+        "fs-export"    {
+            if (-not $Path) { throw "Usage: .\build.ps1 fs-export <folder>" }
+            Do-FsExport -DestinationPath $Path
+        }
+        "fs-import"    {
+            if (-not $Path) { throw "Usage: .\build.ps1 fs-import <folder>" }
+            Do-FsImport -SourcePath $Path
+        }
+        "run-whpx"     { Do-RunWhpx }
+        "run-whpx-log" { Do-RunWhpx -LogToFile }
+        "run-kvm"      { Do-RunKvm }
+        "run-kvm-log"  { Do-RunKvm -LogToFile }
+        "vdi"          { Do-FreshBuild -Force:$Force; Build-VDI }
+        "vmdk"         { Do-FreshBuild -Force:$Force; Build-VMDK }
+        "grub-iso"     { Do-FreshBuild -Force:$Force; Build-ISO }
+        "run-grub"     { Do-FreshBuild -Force:$Force; Build-ISO; Do-RunGrub }
+        "run-grub-log" { Do-FreshBuild -Force:$Force; Build-ISO; Do-RunGrub -LogToFile }
+        "run-grub-whpx"     { Do-FreshBuild -Force:$Force; Build-ISO; Do-RunGrubWhpx }
+        "run-grub-whpx-log" { Do-FreshBuild -Force:$Force; Build-ISO; Do-RunGrubWhpx -LogToFile }
+        "all"          { Do-Run }
     }
-    "fs-import"    {
-        if (-not $Path) { throw "Usage: .\build.ps1 fs-import <folder>" }
-        Do-FsImport -SourcePath $Path
-    }
-    "run-whpx"     { Do-RunWhpx }
-    "run-whpx-log" { Do-RunWhpx -LogToFile }
-    "run-kvm"      { Do-RunKvm }
-    "run-kvm-log"  { Do-RunKvm -LogToFile }
-    "vdi"          { Do-FreshBuild -Force:$Force; Build-VDI }
-    "vmdk"         { Do-FreshBuild -Force:$Force; Build-VMDK }
-    "grub-iso"     { Do-FreshBuild -Force:$Force; Build-ISO }
-    "run-grub"     { Do-FreshBuild -Force:$Force; Build-ISO; Do-RunGrub }
-    "run-grub-log" { Do-FreshBuild -Force:$Force; Build-ISO; Do-RunGrub -LogToFile }
-    "run-grub-whpx"     { Do-FreshBuild -Force:$Force; Build-ISO; Do-RunGrubWhpx }
-    "run-grub-whpx-log" { Do-FreshBuild -Force:$Force; Build-ISO; Do-RunGrubWhpx -LogToFile }
-    "all"          { Do-Run }
 }

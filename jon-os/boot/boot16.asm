@@ -83,22 +83,22 @@ stage2_start:
 ;;; DATA ;;;
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 
-_msg_stage2 db 'STAGE2:16', 0
-_msg_a20_fail db 'ERR: A20 FAIL', 0
+_msg_stage2    db 'STAGE2:16', 0
+_msg_a20_fail  db 'ERR: A20 FAIL', 0
 _msg_e820_fail db 'ERR: E820 FAIL', 0
 
 _boot_drive db 0
 
 ; debug checkpoint strings (serial port 0xE9)
-_dbg_pre_a20    db 'DBG:pre-a20', 0x0D, 0x0A, 0
-_dbg_post_a20   db 'DBG:post-a20', 0x0D, 0x0A, 0
-_dbg_post_e820  db 'DBG:post-e820', 0x0D, 0x0A, 0
-_dbg_post_vbe   db 'DBG:post-vbe', 0x0D, 0x0A, 0
-_dbg_post_kern  db 'DBG:post-kern', 0x0D, 0x0A, 0
-_dbg_pre_pm     db 'DBG:pre-pm', 0x0D, 0x0A, 0
-_dbg_sb_ok      db 'DBG:sb-ok', 0x0D, 0x0A, 0
-_dbg_pre_bounce db 'DBG:pre-bounce', 0x0D, 0x0A, 0
-_dbg_chunk_ok   db 'DBG:chunk-ok', 0x0D, 0x0A, 0
+_dbg_pre_a20     db 'DBG:pre-a20', 0x0D, 0x0A, 0
+_dbg_post_a20    db 'DBG:post-a20', 0x0D, 0x0A, 0
+_dbg_post_e820   db 'DBG:post-e820', 0x0D, 0x0A, 0
+_dbg_post_vbe    db 'DBG:post-vbe', 0x0D, 0x0A, 0
+_dbg_post_kern   db 'DBG:post-kern', 0x0D, 0x0A, 0
+_dbg_pre_pm      db 'DBG:pre-pm', 0x0D, 0x0A, 0
+_dbg_sb_ok       db 'DBG:sb-ok', 0x0D, 0x0A, 0
+_dbg_pre_bounce  db 'DBG:pre-bounce', 0x0D, 0x0A, 0
+_dbg_chunk_ok    db 'DBG:chunk-ok', 0x0D, 0x0A, 0
 _dbg_bounce_done db 'DBG:bounce-done', 0x0D, 0x0A, 0
 
 ; VBE tracking (scratch for mode enumeration)

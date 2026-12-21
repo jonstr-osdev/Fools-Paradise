@@ -25,4 +25,9 @@ void blit_scaled_sse2(uint8_t *dst, uint32_t dst_pitch,
                       const uint32_t *src, uint32_t src_stride,
                       uint32_t src_w, uint32_t src_h, uint32_t scale);
 
+/* Arbitrary nearest-neighbor 32bpp stretch blit (strides in pixels).
+   Uses SSE2 fast paths for 1x/2x/3x/4x and row-cached DDA for arbitrary resize/maximize. */
+void blit_stretch_u32(uint32_t *dst, uint32_t dst_stride, uint32_t dst_w, uint32_t dst_h,
+                      const uint32_t *src, uint32_t src_stride, uint32_t src_w, uint32_t src_h);
+
 #endif /* MEMCPY_SSE2_H */

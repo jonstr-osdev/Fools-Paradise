@@ -43,7 +43,7 @@ void cursor_init(canvas_t *canvas)
 
 void cursor_update(void)
 {
-    if (!_cur_canvas)
+    if (!_cur_canvas || !_cur_canvas->visible)
     {
         return;
     }
@@ -69,6 +69,57 @@ void cursor_update(void)
     {
         compositor_wake();
     }
+}
+
+void cursor_set_visible(bool visible)
+{
+    if (!_cur_canvas)
+    {
+        return;
+    }
+
+    uint64_t flags = cpu_save_cli();
+    if (_cur_canvas->visible == visible)
+    {
+        cpu_restore_flags(flags);
+        return;
+    }
+
+    uint16_t old_x = _cur_canvas->x;
+    uint16_t old_y = _cur_canvas->y;
+    uint16_t old_w = _cur_canvas->w;
+    uint16_t old_h = _cur_canvas->h;
+
+    _cur_canvas->visible = visible;
+    if (visible)
+    {
+        uint16_t nx = (uint16_t)mouse_get_x();
+        uint16_t ny = (uint16_t)mouse_get_y();
+        _cursor_old_x = old_x;
+        _cursor_old_y = old_y;
+        _cursor_old_w = old_w;
+        _cursor_old_h = old_h;
+        _cursor_new_x = nx;
+        _cursor_new_y = ny;
+        _cursor_dirty = true;
+    }
+    else
+    {
+        _cursor_dirty = false;
+    }
+    cpu_restore_flags(flags);
+
+    compositor_mark_dirty(old_x, old_y, old_w, old_h);
+    if (visible)
+    {
+        compositor_mark_dirty((uint16_t)mouse_get_x(), (uint16_t)mouse_get_y(), old_w, old_h);
+    }
+    compositor_wake();
+}
+
+bool cursor_is_visible(void)
+{
+    return _cur_canvas ? _cur_canvas->visible : false;
 }
 
 bool cursor_consume_dirty(uint16_t *old_x, uint16_t *old_y,

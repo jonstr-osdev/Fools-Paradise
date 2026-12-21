@@ -29,6 +29,7 @@ void input_init(u32 screen_width, u32 screen_height)
     input.current_source = INPUT_SRC_NONE;
     input.usb_mouse_active = false;
     input.ps2_mouse_active = false;
+    input.mouse_captured = false;
 
     dbg_printf("Input: init %dx%d\r\n", screen_width, screen_height);
 }
@@ -56,6 +57,19 @@ void input_mouse_delta(i32 dx, i32 dy)
     event_t ev;
     i32 max_x = 0;
     i32 max_y = 0;
+
+    if (input.mouse_captured)
+    {
+        /* Captured / FPS relative mode: deliver raw linear deltas without
+         * moving the hidden desktop cursor or hitting screen edges. */
+        ev.type = EV_MOUSE_MOVE;
+        ev.mouse_move.x = input.x;
+        ev.mouse_move.y = input.y;
+        ev.mouse_move.dx = dx;
+        ev.mouse_move.dy = dy;
+        event_post_wm(&ev);
+        return;
+    }
 
     dx = accel_delta(dx);
     dy = accel_delta(dy);
@@ -125,6 +139,32 @@ i32 input_mouse_x(void)
 i32 input_mouse_y(void)
 {
     return input.y;
+}
+
+void input_mouse_set_pos(i32 x, i32 y)
+{
+    i32 max_x = (input.screen_width > 0) ? ((i32)input.screen_width - 1) : 0;
+    i32 max_y = (input.screen_height > 0) ? ((i32)input.screen_height - 1) : 0;
+    if (x < 0)     { x = 0; }
+    if (x > max_x) { x = max_x; }
+    if (y < 0)     { y = 0; }
+    if (y > max_y) { y = max_y; }
+    input.x = x;
+    input.y = y;
+    if (!input.mouse_captured)
+    {
+        cursor_update();
+    }
+}
+
+void input_mouse_set_captured(bool captured)
+{
+    input.mouse_captured = captured;
+}
+
+bool input_mouse_is_captured(void)
+{
+    return input.mouse_captured;
 }
 
 void input_detect_and_init(void)

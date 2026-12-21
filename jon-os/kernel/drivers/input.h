@@ -25,6 +25,7 @@ typedef struct {
     u8   current_source;
     bool usb_mouse_active;
     bool ps2_mouse_active;
+    bool mouse_captured;
 } input_state_t;
 
 void input_init(u32 screen_width, u32 screen_height);
@@ -33,6 +34,9 @@ void input_mouse_button(u8 button, bool pressed);
 void input_mouse_scroll(i32 delta);
 i32  input_mouse_x(void);
 i32  input_mouse_y(void);
+void input_mouse_set_pos(i32 x, i32 y);
+void input_mouse_set_captured(bool captured);
+bool input_mouse_is_captured(void);
 void input_detect_and_init(void);
 void input_notify_usb_disconnect(void);
 void input_notify_usb_connect(void);

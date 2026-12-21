@@ -1,107 +1,82 @@
+/*************************************************************************************//*
+/
+/  Sea 3D Scene, Entities, FPS Controls & Windowed Engine Loop
+/   - Camera: gfx_camera_f32_t from /lib/gfx/camera.mosl (+ spline camera_path.mosl)
+/   - Culling: Gribb-Hartmann frustum_f32_t + Arvo world-AABB culling (/lib/gfx/geo.mosl)
+/   - Timing & Pacing: glib::frame_ctx_t from /lib/game.mosl
+/   - HUD & Window Layout: font-relative metrics via c::font_cell_w() / c::font_cell_h()
+/
+*//*************************************************************************************/
+
 #ifndef MOSL_SEA_SCENE
 #define MOSL_SEA_SCENE
 
-// sea/scene.mosl -- Slick, on-rails Sea 3D Game Engine wrapper:
-//                   FPS camera, entities, world, live HUD, and one-line game loop.
-
 #include "/lib/c/all.mosl"
+#include "/lib/aot/pool.mosl"
+#include "/lib/aot/mixer.mosl"
+#include "/lib/game.mosl"
 #include "/lib/input.mosl"
 #include "/lib/keycodes.mosl"
+#include "/lib/gfx/camera.mosl"
+#include "/lib/gfx/camera_path.mosl"
+#include "/lib/gfx/intersect.mosl"
 #include "/lib/gfx/window.mosl"
 #include "/lib/sea/raster.mosl"
+#include "/lib/aot/assets.mosl"
 
 #define SEA_MAX_ENTITIES 128
 
 namespace sea
 {
 
-struct cam_t {
-    vec3_t pos;
-    vec3_t forward;
-    vec3_t right;
-    vec3_t up;
-    f32    yaw;
-    f32    pitch;
-    f32    fov_deg;
-    f32    aspect;
-    f32    near_z;
-    f32    far_z;
-};
-
 struct entity_t {
-    u8      active;
-    u8      visible;
-    u16     _pad;
-    mesh_t *mesh;
-    tex_t  *tex;
-    vec3_t  pos;
-    vec3_t  rot;
-    vec3_t  scale;
-    u32     color;
+    u8          visible;
+    u8          use_handles;
+    u16         _pad;
+    u64         mesh_h;
+    u64         tex_h;
+    mesh_t     *mesh;
+    gfx::tex_t *tex;
+    vec3_f32_t  pos;
+    vec3_f32_t  rot;
+    vec3_f32_t  scale;
+    u32         color;
 };
 
 struct world_t {
-    entity_t ents[SEA_MAX_ENTITIES];
-    u32      sky_top;
-    u32      sky_bot;
+    pool_t       ents;
+    asset_mgr_t *assets;
+    u32          sky_top;
+    u32          sky_bot;
 };
 
 struct engine_t {
-    window_t   *win;
-    canvas_t   *cv;
-    i32         cv_gpu_surf_id;
-    u32         scale;
-    renderer_t  r;
-    world_t     world;
-    cam_t       cam;
-    u64         last_us;
-    u64         frame_us;
-    f32         dt;
-    f32         fps;
-    u64         frame_count;
-    bool        running;
+    window_t         *win;
+    canvas_t         *cv;
+    glib::frame_ctx_t frame;
+    u32              *last_cv_buf;
+    u16               last_cv_w;
+    u16               last_cv_h;
+    i32               cv_gpu_surf_id;
+    u32               scale;
+    renderer_t        r;
+    world_t           world;
+    asset_mgr_t       assets;
+    aot_mixer_t       mixer;
+    gfx_camera_f32_t  cam;
+    u64               frame_us;
+    f32               dt;
+    f32               fps;
+    u64               frame_count;
+    bool              running;
+    bool              mouse_look;
+    bool              mouse_locked;
+    bool              skip_mouse_frame;
 };
 
-// ---- Camera API ----
+/* ---- FPS Input Controls layered on gfx_camera_f32_t ---- */
 
-//# Recompute camera basis vectors (forward, right, up) from yaw/pitch.
-void cam_update_vectors(cam_t *c)
-{
-    f32 cp = f32_cos(c->pitch);
-    f32 sp = f32_sin(c->pitch);
-    f32 cy = f32_cos(c->yaw);
-    f32 sy = f32_sin(c->yaw);
-    c->forward = v3_norm(v3(cp * sy, sp, -cp * cy));
-    vec3_t world_up = v3(0.0f, 1.0f, 0.0f);
-    c->right = v3_norm(v3_cross(c->forward, world_up));
-    c->up    = v3_cross(c->right, c->forward);
-}
-
-//# Initialize an FPS camera looking down -Z.
-void cam_init(cam_t *c, vec3_t pos, f32 fov_deg, f32 aspect)
-{
-    c->pos     = pos;
-    c->yaw     = 0.0f;
-    c->pitch   = 0.0f;
-    c->fov_deg = fov_deg;
-    c->aspect  = aspect;
-    c->near_z  = 0.15f;
-    c->far_z   = 120.0f;
-    cam_update_vectors(c);
-}
-
-//# Build combined View * Projection matrix for a camera.
-void cam_vp_matrix(cam_t *c, mat4_t *out_vp)
-{
-    mat4_t v;
-    mat4_t p;
-    mat4_look_at(&v, c->pos, v3_add(c->pos, c->forward), c->up);
-    mat4_perspective(&p, c->fov_deg, c->aspect, c->near_z, c->far_z);
-    mat4_mul(out_vp, &p, &v);
-}
-
-//# Standard FPS camera controls (WASD move, Q/E vertical, Arrows or mouse-drag look, Shift sprint).
-void cam_fps_controls(cam_t *c, f32 dt, f32 speed)
+void _cam_apply_key_movement(gfx_camera_f32_t *c, f32 dt, f32 speed)
 {
     f32 spd = speed * dt;
     if (input::down(SC_LSHIFT) || input::down(SC_RSHIFT))
@@ -109,74 +84,299 @@ void cam_fps_controls(cam_t *c, f32 dt, f32 speed)
         spd = spd * 2.2f;
     }
 
-    vec3_t flat_fwd = v3_norm(v3(c->forward.x, 0.0f, c->forward.z));
-    if (input::down(SC_W)) { c->pos = v3_add(c->pos, v3_scale(flat_fwd,  spd)); }
-    if (input::down(SC_S)) { c->pos = v3_add(c->pos, v3_scale(flat_fwd, -spd)); }
-    if (input::down(SC_D)) { c->pos = v3_add(c->pos, v3_scale(c->right,  spd)); }
-    if (input::down(SC_A)) { c->pos = v3_add(c->pos, v3_scale(c->right, -spd)); }
-    if (input::down(SC_E) || input::down(SC_SPACE)) { c->pos.y = c->pos.y + spd; }
-    if (input::down(SC_Q))                          { c->pos.y = c->pos.y - spd; }
+    if (input::down(SC_W))
+    {
+        gfx_camera_f32_move_flat_forward(c, spd);
+    }
+    if (input::down(SC_S))
+    {
+        gfx_camera_f32_move_flat_forward(c, -spd);
+    }
+    if (input::down(SC_D))
+    {
+        gfx_camera_f32_move_right(c, spd);
+    }
+    if (input::down(SC_A))
+    {
+        gfx_camera_f32_move_right(c, -spd);
+    }
+    if (input::down(SC_E) || input::down(SC_SPACE))
+    {
+        c->pos.y = c->pos.y + spd;
+    }
+    if (input::down(SC_Q))
+    {
+        c->pos.y = c->pos.y - spd;
+    }
 
-    f32 turn = 2.0f * dt;
-    if (input::down(SC_LEFT))  { c->yaw   = c->yaw   - turn; }
-    if (input::down(SC_RIGHT)) { c->yaw   = c->yaw   + turn; }
-    if (input::down(SC_UP))    { c->pitch = c->pitch + turn * 0.75f; }
-    if (input::down(SC_DOWN))  { c->pitch = c->pitch - turn * 0.75f; }
+    f32 turn  = 2.0f * dt;
+    f32 dyaw  = 0.0f;
+    f32 dpitch = 0.0f;
+
+    if (input::down(SC_LEFT))
+    {
+        dyaw = dyaw - turn;
+    }
+    if (input::down(SC_RIGHT))
+    {
+        dyaw = dyaw + turn;
+    }
+    if (input::down(SC_UP))
+    {
+        dpitch = dpitch + turn * 0.75f;
+    }
+    if (input::down(SC_DOWN))
+    {
+        dpitch = dpitch - turn * 0.75f;
+    }
+
+    if (dyaw != 0.0f || dpitch != 0.0f)
+    {
+        gfx_camera_f32_rotate(c, dyaw, dpitch);
+    }
+}
+
+//# Standalone FPS camera controls (WASD/QE/Shift move, Arrows or LMB-drag look).
+void cam_fps_controls(gfx_camera_f32_t *c, f32 dt, f32 speed)
+{
+    if (!c)
+    {
+        return;
+    }
+
+    _cam_apply_key_movement(c, dt, speed);
 
     if (input::mouse_down(0))
     {
-        c->yaw   = c->yaw   + (f32)input::mouse_dx() * 0.0045f;
-        c->pitch = c->pitch - (f32)input::mouse_dy() * 0.0045f;
+        f32 dyaw   =  (f32)input::mouse_dx() * 0.0045f;
+        f32 dpitch = -(f32)input::mouse_dy() * 0.0045f;
+        gfx_camera_f32_rotate(c, dyaw, dpitch);
+    }
+}
+
+//# Engine-aware FPS camera update (raw mouse-look when pointer-locked, LMB-drag fallback otherwise).
+void cam_fps_update(engine_t *eng, f32 speed)
+{
+    if (!eng)
+    {
+        return;
     }
 
-    c->pitch = f32_clamp(c->pitch, -1.45f, 1.45f);
-    cam_update_vectors(c);
-}
+    gfx_camera_f32_t *c = &eng->cam;
+    _cam_apply_key_movement(c, eng->dt, speed);
 
-// ---- World & Entity API ----
-
-//# Reset a world with default twilight sky colors.
-void world_init(world_t *w)
-{
-    c::memset((u8 *)w, 0, sizeof(world_t));
-    w->sky_top = rgb(14, 22, 46);
-    w->sky_bot = rgb(44, 62, 92);
-}
-
-//# Spawn a 3D entity in the world; returns entity index (0..SEA_MAX_ENTITIES-1) or -1.
-i32 spawn(world_t *w, mesh_t *mesh, tex_t *tex,
-          vec3_t pos, vec3_t rot, vec3_t scl, u32 color)
-{
-    if (!w) { return -1; }
-    for (i32 i = 0; i < SEA_MAX_ENTITIES; i++)
+    if (eng->mouse_look)
     {
-        if (w->ents[i].active == 0)
+        if (eng->mouse_locked)
         {
-            w->ents[i].active  = 1;
-            w->ents[i].visible = 1;
-            w->ents[i].mesh    = mesh;
-            w->ents[i].tex     = tex;
-            w->ents[i].pos     = pos;
-            w->ents[i].rot     = rot;
-            w->ents[i].scale   = scl;
-            w->ents[i].color   = color;
-            return i;
+            if (eng->skip_mouse_frame)
+            {
+                eng->skip_mouse_frame = false;
+            }
+            else
+            {
+                f32 dyaw   =  (f32)input::mouse_dx() * 0.0035f;
+                f32 dpitch = -(f32)input::mouse_dy() * 0.0035f;
+                gfx_camera_f32_rotate(c, dyaw, dpitch);
+            }
         }
     }
-    return -1;
+    else if (input::mouse_down(0))
+    {
+        f32 dyaw   =  (f32)input::mouse_dx() * 0.0045f;
+        f32 dpitch = -(f32)input::mouse_dy() * 0.0045f;
+        gfx_camera_f32_rotate(c, dyaw, dpitch);
+    }
 }
 
-//# Remove an entity by handle.
-void despawn(world_t *w, i32 idx)
+//# Enable or disable FPS pointer-lock mouse look (Tab releases cursor; click re-locks).
+void set_mouse_look(engine_t *eng, bool enabled)
 {
-    if (!w || idx < 0 || idx >= SEA_MAX_ENTITIES) { return; }
-    w->ents[idx].active = 0;
+    if (!eng || !eng->win)
+    {
+        return;
+    }
+
+    eng->mouse_look = enabled;
+    if (enabled)
+    {
+        c::win_set_mouse_capture((u8 *)eng->win, 1);
+        eng->mouse_locked     = (c::win_get_mouse_capture((u8 *)eng->win) != 0);
+        eng->skip_mouse_frame = true;
+    }
+    else
+    {
+        c::win_set_mouse_capture((u8 *)eng->win, 0);
+        eng->mouse_locked     = false;
+        eng->skip_mouse_frame = false;
+    }
+}
+
+/* ---- World & Entity API ---- */
+
+//# Initialize a world entity AOT pool with default twilight sky colors.
+bool world_init(world_t *w, u32 max_entities = SEA_MAX_ENTITIES)
+{
+    if (!w)
+    {
+        return false;
+    }
+
+    c::memset((u8 *)w, 0, sizeof(world_t));
+    if (!pool_init(&w->ents, sizeof(entity_t), max_entities))
+    {
+        return false;
+    }
+
+    w->sky_top = gfx_rgb(14, 22, 46);
+    w->sky_bot = gfx_rgb(44, 62, 92);
+    return true;
+}
+
+//# Destroy a world's backing entity pool.
+void world_shutdown(world_t *w)
+{
+    if (!w)
+    {
+        return;
+    }
+
+    pool_destroy(&w->ents);
+}
+
+//# Bind an asset_mgr_t to a world so handle-based entities resolve meshes/textures safely.
+void world_bind_assets(world_t *w, asset_mgr_t *assets)
+{
+    if (w)
+    {
+        w->assets = assets;
+    }
+}
+
+//# Spawn a 3D entity using raw mesh/tex pointers (backwards-compatible); returns generational handle.
+u64 spawn(world_t *w, mesh_t *mesh, gfx::tex_t *tex,
+          vec3_f32_t pos, vec3_f32_t rot, vec3_f32_t scl, u32 color)
+{
+    if (!w)
+    {
+        return 0;
+    }
+
+    u64 h = pool_alloc(&w->ents);
+    if (h == 0)
+    {
+        return 0;
+    }
+
+    entity_t *e    = (entity_t *)pool_get(&w->ents, h);
+    e->visible     = 1;
+    e->use_handles = 0;
+    e->mesh_h      = 0;
+    e->tex_h       = 0;
+    e->mesh        = mesh;
+    e->tex         = tex;
+    e->pos         = pos;
+    e->rot         = rot;
+    e->scale       = scl;
+    e->color       = color;
+    return h;
+}
+
+//# Spawn a 3D entity using safe asset_mgr_t handles (tex_h == 0 means flat-shaded untextured).
+u64 spawn_asset(world_t *w, u64 mesh_h, u64 tex_h,
+                vec3_f32_t pos, vec3_f32_t rot, vec3_f32_t scl, u32 color)
+{
+    if (!w)
+    {
+        return 0;
+    }
+
+    u64 h = pool_alloc(&w->ents);
+    if (h == 0)
+    {
+        return 0;
+    }
+
+    entity_t *e    = (entity_t *)pool_get(&w->ents, h);
+    e->visible     = 1;
+    e->use_handles = 1;
+    e->mesh_h      = mesh_h;
+    e->tex_h       = tex_h;
+    e->mesh        = (mesh_t *)(0);
+    e->tex         = (gfx::tex_t *)(0);
+    e->pos         = pos;
+    e->rot         = rot;
+    e->scale       = scl;
+    e->color       = color;
+    return h;
+}
+
+//# Spawn a 3D entity by asset names (looks up mesh_name & optional tex_name in w->assets).
+u64 spawn_named(world_t *w, u8 *mesh_name, u8 *tex_name,
+                vec3_f32_t pos, vec3_f32_t rot, vec3_f32_t scl, u32 color)
+{
+    if (!w || !w->assets)
+    {
+        return 0;
+    }
+
+    u64 mh = assets_id(w->assets, mesh_name);
+    u64 th = (tex_name && tex_name[0] != 0) ? assets_id(w->assets, tex_name) : 0;
+    return spawn_asset(w, mh, th, pos, rot, scl, color);
+}
+
+//# Play a named sound asset through the engine's multi-voice audio mixer.
+u64 play_sound(engine_t *eng, u8 *name, u32 gain_q8 = 256, i32 pan_q8 = 0, bool loop = false)
+{
+    if (!eng)
+    {
+        return 0;
+    }
+
+    return assets_play_named(&eng->assets, name, gain_q8, pan_q8, loop);
+}
+
+//# Remove an entity by generational handle (recycles slot gap in O(1)).
+bool despawn(world_t *w, u64 handle)
+{
+    if (!w)
+    {
+        return false;
+    }
+
+    return pool_free(&w->ents, handle);
+}
+
+//# Check whether an entity handle is still live.
+bool entity_valid(world_t *w, u64 handle)
+{
+    if (!w)
+    {
+        return false;
+    }
+
+    return pool_valid(&w->ents, handle);
+}
+
+//# Resolve an entity handle (returns nil slot 0 sentinel if stale/0, never crashes).
+entity_t *entity_get(world_t *w, u64 handle)
+{
+    if (!w)
+    {
+        return (entity_t *)(0);
+    }
+
+    return (entity_t *)pool_get(&w->ents, handle);
 }
 
 //# Configure one of the 4 dynamic point lights (slot 0..3).
-void set_point_light(renderer_t *r, i32 slot, vec3_t pos, f32 radius, f32 intensity, u32 color)
+void set_point_light(renderer_t *r, i32 slot, vec3_f32_t pos, f32 radius, f32 intensity, u32 color)
 {
-    if (!r || slot < 0 || slot >= SEA_MAX_LIGHTS) { return; }
+    if (!r || slot < 0 || slot >= SEA_MAX_LIGHTS)
+    {
+        return;
+    }
+
     r->lights[slot].pos       = pos;
     r->lights[slot].radius    = radius;
     r->lights[slot].intensity = intensity;
@@ -184,88 +384,250 @@ void set_point_light(renderer_t *r, i32 slot, vec3_t pos, f32 radius, f32 intens
     r->lights[slot].enabled   = 1;
 }
 
-//# Render an entire world into a renderer from cam (clear -> submit all entities -> SMP flush).
-void render_world(renderer_t *r, world_t *w, cam_t *cam)
+//# Render an entire world into a renderer from cam (clear -> frustum-culled entity submit -> SMP flush).
+void render_world(renderer_t *r, world_t *w, gfx_camera_f32_t *cam)
 {
-    if (!r || !w || !cam) { return; }
+    if (!r || !w || !cam)
+    {
+        return;
+    }
+
     renderer_begin(r, w->sky_top, w->sky_bot);
 
-    mat4_t vp;
-    cam_vp_matrix(cam, &vp);
+    mat4_f32_t vp;
+    gfx_camera_f32_get_vp(cam, &vp);
 
-    for (i32 i = 0; i < SEA_MAX_ENTITIES; i++)
+    frustum_f32_t frustum;
+    frustum_f32_from_vp(&frustum, &vp);
+
+    for (u32 i = 1; i < w->ents.top; i++)
     {
-        entity_t *e = &w->ents[i];
-        if (e->active == 0 || e->visible == 0 || !e->mesh) { continue; }
-        mat4_t model;
-        mat4_trs(&model, e->pos, e->rot, e->scale);
-        renderer_submit_mesh(r, e->mesh, &model, &vp, cam->pos, e->tex, e->color);
+        if ((w->ents.gen[i] & 1) == 0)
+        {
+            continue;
+        }
+
+        entity_t *e = (entity_t *)pool_at(&w->ents, i);
+        if (e->visible == 0)
+        {
+            continue;
+        }
+
+        mesh_t     *mesh = e->mesh;
+        gfx::tex_t *tex  = e->tex;
+        if (e->use_handles != 0 && w->assets != (asset_mgr_t *)(0))
+        {
+            mesh = assets_mesh(w->assets, e->mesh_h);
+            tex  = (e->tex_h != 0) ? assets_tex(w->assets, e->tex_h) : (gfx::tex_t *)(0);
+        }
+
+        if (!mesh || mesh->tri_count == 0)
+        {
+            continue;
+        }
+
+        mat4_f32_t model;
+        mat4_f32_trs(&model, e->pos, e->rot, e->scale);
+
+        aabb_f32_t world_bounds;
+        aabb_f32_transform(&world_bounds, &mesh->bounds, &model);
+        if (gfx_frustum_f32_cull_aabb(&frustum, &world_bounds))
+        {
+            r->entities_culled++;
+            continue;
+        }
+
+        renderer_submit_mesh(r, mesh, &model, &vp, cam->pos, tex, e->color);
     }
 
     renderer_flush(r);
 }
 
-// ---- One-Line Windowed Engine Wrapper ----
+/* ---- Windowed Engine Wrapper (backed by glib::frame_ctx_t) ---- */
 
-//# Create a Sea Engine window + renderer + camera + world in one call.
-//# render_scale=1 renders at native window size; 2 renders at half-res with SSE2 2x upscale.
-bool init(engine_t *eng, u8 *title, u32 win_w, u32 win_h, u32 render_scale = 1)
+//# Create a Sea Engine window + renderer + gfx_camera_f32_t + world + glib::frame_ctx_t.
+bool init(engine_t *eng, u8 *title, u32 win_w, u32 win_h, u32 render_scale = 1, u64 fps_target = 0)
 {
-    if (!eng) { return false; }
+    if (!eng)
+    {
+        return false;
+    }
+
     c::memset((u8 *)eng, 0, sizeof(engine_t));
-    if (render_scale == 0) { render_scale = 1; }
+    if (render_scale == 0)
+    {
+        render_scale = 1;
+    }
+
     u32 rw = win_w / render_scale;
     u32 rh = win_h / render_scale;
-    if (rw < 64) { rw = 64; }
-    if (rh < 64) { rh = 64; }
+    if (rw < 64)
+    {
+        rw = 64;
+    }
+    if (rh < 64)
+    {
+        rh = 64;
+    }
 
-    eng->win = (window_t *)c::win_create((u16)win_w, (u16)win_h);
-    if (!eng->win) { return false; }
+    u32 bar_h = c::font_cell_h();
+    if (bar_h == 0)
+    {
+        bar_h = 16;
+    }
+    u32 chrome_reserve = bar_h * 3;
+
+    u32 scr_w = (u32)c::wm_get_width();
+    u32 scr_h = (u32)c::wm_get_height();
+    u32 cw = win_w;
+    u32 ch = win_h;
+    if (scr_w > 0 && cw > scr_w)
+    {
+        cw = scr_w;
+    }
+    if (scr_h > chrome_reserve && ch > scr_h - chrome_reserve)
+    {
+        ch = scr_h - chrome_reserve;
+    }
+
+    eng->win = (window_t *)c::win_create((u16)cw, (u16)ch);
+    if (!eng->win)
+    {
+        return false;
+    }
+
     c::win_set_title((u8 *)eng->win, title);
+    if (scr_w > 0 && scr_h > 0)
+    {
+        u16 wx = (scr_w > (u32)eng->win->w) ? (u16)((scr_w - (u32)eng->win->w) / 2) : 0;
+        u32 avail_h = (scr_h > bar_h) ? (scr_h - bar_h) : scr_h;
+        u16 wy = (avail_h > (u32)eng->win->h) ? (u16)(bar_h + (avail_h - (u32)eng->win->h) / 2) : (u16)bar_h;
+        c::win_move((u8 *)eng->win, wx, wy);
+    }
+
     eng->cv = (canvas_t *)c::win_canvas((u8 *)eng->win);
     if (!eng->cv)
     {
         c::win_destroy((u8 *)eng->win);
-        eng->win = (window_t *)0;
+        eng->win = (window_t *)(0);
         return false;
     }
 
     if (!renderer_init(&eng->r, rw, rh))
     {
         c::win_destroy((u8 *)eng->win);
-        eng->win = (window_t *)0;
+        eng->win = (window_t *)(0);
         return false;
     }
 
-    world_init(&eng->world);
-    cam_init(&eng->cam, v3(0.0f, 2.0f, 8.0f), 65.0f, (f32)rw / (f32)rh);
-    eng->cv_gpu_surf_id = gpu::map_canvas(eng->cv);
-    eng->scale   = render_scale;
-    eng->last_us = c::pit_timestamp_us();
-    eng->dt      = 0.016f;
-    eng->running = true;
+    if (!world_init(&eng->world))
+    {
+        renderer_shutdown(&eng->r);
+        c::win_destroy((u8 *)eng->win);
+        eng->win = (window_t *)(0);
+        return false;
+    }
+
+    mixer_init(&eng->mixer, AOT_MIXER_DEFAULT_RATE, AOT_MIXER_MAX_VOICES, true);
+    if (!assets_init(&eng->assets, 128, &eng->mixer))
+    {
+        mixer_shutdown(&eng->mixer);
+        world_shutdown(&eng->world);
+        renderer_shutdown(&eng->r);
+        c::win_destroy((u8 *)eng->win);
+        eng->win = (window_t *)(0);
+        return false;
+    }
+    world_bind_assets(&eng->world, &eng->assets);
+    f32 aspect = (eng->cv->h > 0) ? ((f32)eng->cv->w / (f32)eng->cv->h) : ((f32)rw / (f32)rh);
+    gfx_camera_f32_init(&eng->cam, vec3_f32(0.0f, 2.0f, 8.0f), 65.0f, aspect, 0.15f, 120.0f);
+
+    glib::frame_init(&eng->frame, eng->win, fps_target);
+
+    eng->cv_gpu_surf_id = (eng->cv->w == (u16)rw && eng->cv->h == (u16)rh) ? gpu::map_canvas(eng->cv) : -1;
+    eng->last_cv_buf    = eng->cv->buf;
+    eng->last_cv_w      = eng->cv->w;
+    eng->last_cv_h      = eng->cv->h;
+    eng->scale          = render_scale;
+    eng->dt             = 0.016f;
+    eng->running        = true;
     input::reset();
     return true;
 }
 
-//# Poll input, update dt/FPS, and check window close / Esc. Returns false when loop should exit.
+//# Poll input, advance glib::frame_ctx_t timing, and check window close / Esc.
 bool begin_frame(engine_t *eng)
 {
-    if (!eng || !eng->running || !eng->win) { return false; }
+    if (!eng || !eng->running || !eng->win)
+    {
+        return false;
+    }
+
     if (c::win_should_close((u8 *)eng->win) != 0)
     {
-        eng->running = false;
+        c::win_set_mouse_capture((u8 *)eng->win, 0);
+        eng->mouse_locked = false;
+        eng->running      = false;
         return false;
+    }
+
+    eng->cv = (canvas_t *)c::win_canvas((u8 *)eng->win);
+    eng->frame.canvas = eng->cv;
+
+    if (eng->cv && (eng->cv->w != eng->last_cv_w || eng->cv->h != eng->last_cv_h || eng->cv->buf != eng->last_cv_buf))
+    {
+        if (eng->cv_gpu_surf_id > 0)
+        {
+            gpu::unmap(eng->cv_gpu_surf_id);
+            eng->cv_gpu_surf_id = -1;
+        }
+        if (eng->cv->w == (u16)eng->r.w && eng->cv->h == (u16)eng->r.h)
+        {
+            eng->cv_gpu_surf_id = gpu::map_canvas(eng->cv);
+        }
+        eng->last_cv_buf = eng->cv->buf;
+        eng->last_cv_w   = eng->cv->w;
+        eng->last_cv_h   = eng->cv->h;
+        if (eng->cv->w > 0 && eng->cv->h > 0)
+        {
+            eng->cam.aspect = (f32)eng->cv->w / (f32)eng->cv->h;
+        }
     }
 
     input::poll();
     if (input::pressed(SC_ESCAPE))
     {
-        eng->running = false;
+        c::win_set_mouse_capture((u8 *)eng->win, 0);
+        eng->mouse_locked = false;
+        eng->running      = false;
         return false;
     }
 
-    // Live built-in developer toggles (on rails!)
+    if (eng->mouse_look)
+    {
+        if (eng->mouse_locked)
+        {
+            if (input::focus_lost() || c::win_get_mouse_capture((u8 *)eng->win) == 0)
+            {
+                eng->mouse_locked = false;
+            }
+            else if (input::pressed(SC_TAB))
+            {
+                c::win_set_mouse_capture((u8 *)eng->win, 0);
+                eng->mouse_locked = false;
+            }
+        }
+        else
+        {
+            if (input::pressed(SC_TAB) || input::mouse_pressed(0))
+            {
+                c::win_set_mouse_capture((u8 *)eng->win, 1);
+                eng->mouse_locked     = (c::win_get_mouse_capture((u8 *)eng->win) != 0);
+                eng->skip_mouse_frame = true;
+            }
+        }
+    }
+
     if (input::pressed(SC_G))
     {
         eng->r.use_gpu = gpu::toggle();
@@ -292,15 +654,25 @@ bool begin_frame(engine_t *eng)
         eng->r.textured = !eng->r.textured;
     }
 
-    u64 now = c::pit_timestamp_us();
-    u64 dt_us = now - eng->last_us;
-    eng->last_us = now;
-    if (dt_us < 100)    { dt_us = 100; }
-    if (dt_us > 100000) { dt_us = 100000; }
+    glib::frame_begin(&eng->frame);
+    u64 dt_us = eng->frame.delta_us;
+    if (eng->frame_count == 0 && dt_us < 1000)
+    {
+        dt_us = 16667;
+    }
+    if (dt_us < 100)
+    {
+        dt_us = 100;
+    }
+    if (dt_us > 100000)
+    {
+        dt_us = 100000;
+    }
+
     eng->frame_us = dt_us;
-    eng->dt = (f32)dt_us * 0.000001f;
-    f32 inst_fps = 1000000.0f / (f32)dt_us;
-    eng->fps = (eng->frame_count == 0) ? inst_fps : (eng->fps * 0.85f + inst_fps * 0.15f);
+    eng->dt       = (f32)dt_us * 0.000001f;
+    f32 inst_fps  = 1000000.0f / (f32)dt_us;
+    eng->fps      = (eng->frame_count == 0) ? inst_fps : (eng->fps * 0.85f + inst_fps * 0.15f);
     eng->frame_count++;
     return true;
 }
@@ -308,18 +680,31 @@ bool begin_frame(engine_t *eng)
 //# Render eng->world from eng->cam into eng->r.
 void draw_world(engine_t *eng)
 {
-    if (!eng) { return; }
+    if (!eng)
+    {
+        return;
+    }
+
     render_world(&eng->r, &eng->world, &eng->cam);
 }
 
-//# Present frame and overlay a crisp telemetry HUD on the window canvas.
+//# Overlay font-scaled telemetry HUD and present via glib::frame_end.
 void end_frame(engine_t *eng, bool show_hud = true)
 {
-    if (!eng || !eng->cv) { return; }
+    if (!eng || !eng->cv || !eng->win)
+    {
+        return;
+    }
+
+    if ((eng->win->flags & WF_MINIMIZED) != 0 || eng->cv->w == 0 || eng->cv->h == 0)
+    {
+        c::task_yield();
+        return;
+    }
+
     u64 t0 = c::pit_timestamp_us();
 
-    // Blit 3D buffer into window canvas without presenting yet so HUD draws cleanly on top
-    if (eng->scale == 1 && eng->cv->w == (u16)eng->r.w && eng->cv->h == (u16)eng->r.h)
+    if (eng->cv->w == (u16)eng->r.w && eng->cv->h == (u16)eng->r.h)
     {
         if (eng->r.use_gpu && gpu::is_enabled() && eng->cv_gpu_surf_id > 0 && eng->r.gpu_surf_id > 0)
         {
@@ -338,16 +723,32 @@ void end_frame(engine_t *eng, bool show_hud = true)
     }
     else
     {
-        c::blit_scaled_sse2((u8 *)eng->cv->buf, (u32)eng->cv->stride * 4,
-                            eng->r.color_buf, eng->r.w, eng->r.w, eng->r.h, eng->scale);
+        c::blit_stretch_u32(eng->cv->buf, (u32)eng->cv->stride, (u32)eng->cv->w, (u32)eng->cv->h,
+                            eng->r.color_buf, eng->r.w, eng->r.w, eng->r.h);
     }
 
-    // Ensure compositor publishes the full 3D viewport (not just the 30px HUD strip!)
-    eng->cv->has_dirty = true;
-    eng->cv->dirty_x   = 0;
-    eng->cv->dirty_y   = 0;
-    eng->cv->dirty_w   = eng->cv->w;
-    eng->cv->dirty_h   = eng->cv->h;
+    u32 cell_w = c::font_cell_w();
+    u32 cell_h = c::font_cell_h();
+    if (cell_w == 0)
+    {
+        cell_w = 8;
+    }
+    if (cell_h == 0)
+    {
+        cell_h = 16;
+    }
+
+    if (eng->mouse_look && eng->mouse_locked && (u32)eng->cv->w >= cell_w * 4 && (u32)eng->cv->h >= cell_h * 4)
+    {
+        u32 cx  = (u32)eng->cv->w >> 1;
+        u32 cy  = (u32)eng->cv->h >> 1;
+        u32 gap = (cell_w >> 1) > 2 ? (cell_w >> 1) : 2;
+        u32 arm = cell_w;
+        c::canvas_hline((u8 *)eng->cv, cx - gap - arm, cy, arm, 0xFFE8FFF0);
+        c::canvas_hline((u8 *)eng->cv, cx + gap + 1,   cy, arm, 0xFFE8FFF0);
+        c::canvas_vline((u8 *)eng->cv, cx, cy - gap - arm, arm, 0xFFE8FFF0);
+        c::canvas_vline((u8 *)eng->cv, cx, cy + gap + 1,   arm, 0xFFE8FFF0);
+    }
 
     if (show_hud)
     {
@@ -355,43 +756,81 @@ void end_frame(engine_t *eng, bool show_hud = true)
         u8 line2[160];
         u32 fps_i = (u32)(eng->fps + 0.5f);
         u32 ms_i  = (u32)(eng->frame_us / 1000);
+
+        u32 ents_hwm = (eng->world.ents.top > 0) ? (eng->world.ents.top - 1) : 0;
         c::snprintf(&line1[0], 160,
-                    "SEA 3D | %u FPS (%u ms) | Tris:%u/%u | SIMD:%s | SMP:%u CPU | GPU:%s",
+                    "SEA 3D | %u FPS (%u ms) | %ux%u->%ux%u | Tris:%u/%u | Ents:%u/%u | SIMD:%s | SMP:%u | GPU:%s",
                     (u64)fps_i, (u64)ms_i,
+                    (u64)eng->r.w, (u64)eng->r.h,
+                    (u64)eng->cv->w, (u64)eng->cv->h,
                     (u64)eng->r.tris_drawn, (u64)eng->r.tris_submitted,
+                    (u64)eng->world.ents.count, (u64)ents_hwm,
                     simd::mode_name(), (u64)eng->r.active_cpus, gpu::mode_name());
+
+        u8 *lock_hint = eng->mouse_look
+            ? (eng->mouse_locked ? "[Tab]FreeMouse" : "[Click/Tab]LockMouse")
+            : "[Drag]Look";
         c::snprintf(&line2[0], 160,
-                    "[WASD/Arrows/Drag] Move  [V]SIMD [M]SMP [G]GPU [H]HiZ:%d [T]Tex:%d [F]Wire:%d [Esc]Quit",
+                    "[WASD/Shift]Move %s [Esc]Quit | [V]SIMD [M]SMP [G]GPU [H]HiZ:%d [T]Tex:%d [F]Wire:%d",
+                    lock_hint,
                     (i64)(eng->r.use_hiz ? 1 : 0),
                     (i64)(eng->r.textured ? 1 : 0),
                     (i64)(eng->r.wireframe ? 1 : 0));
-        c::canvas_fill_rect((u8 *)eng->cv, 0, 0, (u32)eng->cv->w, 30, 0xFF101420);
-        c::canvas_text_1x((u8 *)eng->cv, 6, 4,  &line1[0], 0xFF88FFAA, 0xFF101420);
-        c::canvas_text_1x((u8 *)eng->cv, 6, 17, &line2[0], 0xFFCCCCDD, 0xFF101420);
+
+        u32 vpad  = (cell_h >> 2) > 2 ? (cell_h >> 2) : 2;
+        u32 hud_h = cell_h * 2 + vpad * 3;
+        c::canvas_fill_rect((u8 *)eng->cv, 0, 0, (u32)eng->cv->w, hud_h, 0xFF101420);
+        c::canvas_text_px((u8 *)eng->cv, cell_w, vpad,                  &line1[0], 0xFF88FFAA, 0xFF101420);
+        c::canvas_text_px((u8 *)eng->cv, cell_w, vpad * 2 + cell_h,     &line2[0], 0xFFCCCCDD, 0xFF101420);
     }
 
-    c::canvas_present((u8 *)eng->cv);
-    eng->r.present_us = c::pit_timestamp_us() - t0;
-    c::task_yield();
+    eng->cv->has_dirty = true;
+    eng->cv->dirty_x   = 0;
+    eng->cv->dirty_y   = 0;
+    eng->cv->dirty_w   = eng->cv->w;
+    eng->cv->dirty_h   = eng->cv->h;
+
+    mixer_pump(&eng->mixer);
+    eng->frame.canvas  = eng->cv;
+    eng->r.present_us  = c::pit_timestamp_us() - t0;
+    glib::frame_end(&eng->frame);
 }
 
 //# Cleanly shut down renderer and destroy engine window.
 void shutdown(engine_t *eng)
 {
-    if (!eng) { return; }
+    if (!eng)
+    {
+        return;
+    }
+
+    if (eng->win)
+    {
+        c::win_set_mouse_capture((u8 *)eng->win, 0);
+    }
+    eng->mouse_locked = false;
+
     if (eng->cv_gpu_surf_id > 0)
     {
         gpu::unmap(eng->cv_gpu_surf_id);
         eng->cv_gpu_surf_id = -1;
     }
+
+    mixer_shutdown(&eng->mixer);
+    world_shutdown(&eng->world);
+    assets_destroy(&eng->assets);
     renderer_shutdown(&eng->r);
+
     if (eng->win)
     {
         c::win_destroy((u8 *)eng->win);
-        eng->win = (window_t *)0;
+        eng->win = (window_t *)(0);
     }
-    eng->cv = (canvas_t *)0;
-    eng->running = false;
+
+    eng->cv           = (canvas_t *)(0);
+    eng->frame.win    = (window_t *)(0);
+    eng->frame.canvas = (canvas_t *)(0);
+    eng->running      = false;
 }
 
 } // namespace sea

@@ -353,104 +353,23 @@ bool doc_parse_para_anchor(const ed_line_t *ln, const char *prefix,
     return true;
 }
 
-u32 doc_blob_read_bytes(const doc_buffer_t *buf, u32 anchor_row, u32 blob_idx,
-                            u8 *out_bytes, u32 max_bytes)
+static const char _doc_hex[] = "0123456789ABCDEF";
+
+static u32 _doc_blob_rw(const doc_buffer_t *buf, u32 anchor_row, u32 blob_idx,
+                        u32 byte_off, u8 *out_bytes, const u8 *in_bytes, u32 count)
 {
-    if (!buf || !out_bytes || max_bytes == 0 || anchor_row + 1 >= buf->line_count)
+    bool is_write = (in_bytes != (0));
+    if (!buf || count == 0 || anchor_row + 1 >= buf->line_count
+        || (!is_write && !out_bytes))
     {
         return 0;
     }
-    u32 cur_blob = 0;
-    bool in_blob = false;
-    bool found = false;
-    u32 out_cnt = 0;
 
-    for (u32 r = anchor_row + 1; r < buf->line_count; r++)
-    {
-        ed_line_t *ln = buf->lines[r];
-        if (!ln)
-        {
-            continue;
-        }
-        if (doc_str_contains_lit(ln->text, ln->len, "PARADISE_ASSETS_END")
-            || doc_detect_para_tag(ln, (0)) != ED_DRAWER_NONE)
-        {
-            break;
-        }
-
-        u32 c = 0;
-        while (c < ln->len)
-        {
-            if (!in_blob)
-            {
-                if (c + 7 <= ln->len && memcmp(ln->text + c, "__blob(", 7) == 0)
-                {
-                    in_blob = true;
-                    found = (cur_blob == blob_idx);
-                    c += 7;
-                    continue;
-                }
-                c++;
-                continue;
-            }
-
-            if (ln->text[c] == ')')
-            {
-                if (found)
-                {
-                    return out_cnt;
-                }
-                in_blob = false;
-                cur_blob++;
-                c++;
-                continue;
-            }
-            if (ln->text[c] == '"')
-            {
-                c++;
-                while (c < ln->len && ln->text[c] != '"')
-                {
-                    if (found && c + 1 < ln->len && ln->text[c + 1] != '"')
-                    {
-                        i32 hi = doc_hex_nibble(ln->text[c]);
-                        i32 lo = doc_hex_nibble(ln->text[c + 1]);
-                        if (hi >= 0 && lo >= 0 && out_cnt < max_bytes)
-                        {
-                            out_bytes[out_cnt++] = (u8)((hi << 4) | lo);
-                            c += 2;
-                            continue;
-                        }
-                    }
-                    /* Reject odd, nonhex and excess payload bytes. */
-                    if (found) return 0;
-                    c++;
-                }
-                if (found && c == ln->len) return 0;
-                if (c < ln->len && ln->text[c] == '"')
-                {
-                    c++;
-                }
-                continue;
-            }
-            c++;
-        }
-    }
-    return 0; /* missing closing parenthesis */
-}
-
-bool doc_blob_write_bytes(doc_buffer_t *buf, u32 anchor_row, u32 blob_idx,
-                              u32 byte_off, const u8 *in_bytes, u32 count)
-{
-    if (!buf || !in_bytes || count == 0 || anchor_row + 1 >= buf->line_count)
-    {
-        return false;
-    }
-    static const char hex[] = "0123456789ABCDEF";
     u32 cur_blob = 0;
     bool in_blob = false;
     bool found = false;
     u32 cur_byte = 0;
-    bool any_written = false;
+    u32 written = 0;
 
     for (u32 r = anchor_row + 1; r < buf->line_count; r++)
     {
@@ -485,7 +404,7 @@ bool doc_blob_write_bytes(doc_buffer_t *buf, u32 anchor_row, u32 blob_idx,
             {
                 if (found)
                 {
-                    return any_written;
+                    return is_write ? written : cur_byte;
                 }
                 in_blob = false;
                 cur_blob++;
@@ -503,19 +422,40 @@ bool doc_blob_write_bytes(doc_buffer_t *buf, u32 anchor_row, u32 blob_idx,
                         i32 lo = doc_hex_nibble(ln->text[c + 1]);
                         if (hi >= 0 && lo >= 0)
                         {
-                            if (cur_byte >= byte_off && cur_byte < byte_off + count)
+                            if (!is_write)
                             {
-                                u8 b = in_bytes[cur_byte - byte_off];
-                                ln->text[c] = hex[(b >> 4) & 0xF];
-                                ln->text[c + 1] = hex[b & 0xF];
-                                any_written = true;
+                                if (cur_byte < count)
+                                {
+                                    out_bytes[cur_byte++] = (u8)((hi << 4) | lo);
+                                    c += 2;
+                                    continue;
+                                }
                             }
-                            cur_byte++;
-                            c += 2;
-                            continue;
+                            else
+                            {
+                                if (cur_byte >= byte_off && cur_byte - byte_off < count)
+                                {
+                                    u8 b = in_bytes[cur_byte - byte_off];
+                                    ln->text[c] = _doc_hex[(b >> 4) & 0xF];
+                                    ln->text[c + 1] = _doc_hex[b & 0xF];
+                                    written++;
+                                }
+                                cur_byte++;
+                                c += 2;
+                                continue;
+                            }
                         }
                     }
+                    /* Read rejects odd, nonhex and excess payload bytes. */
+                    if (found && !is_write)
+                    {
+                        return 0;
+                    }
                     c++;
+                }
+                if (found && !is_write && c == ln->len)
+                {
+                    return 0;
                 }
                 if (c < ln->len && ln->text[c] == '"')
                 {
@@ -526,7 +466,27 @@ bool doc_blob_write_bytes(doc_buffer_t *buf, u32 anchor_row, u32 blob_idx,
             c++;
         }
     }
-    return any_written;
+    return is_write ? written : 0; /* read rejects missing closing parenthesis */
+}
+
+u32 doc_blob_read_bytes(const doc_buffer_t *buf, u32 anchor_row, u32 blob_idx,
+                            u8 *out_bytes, u32 max_bytes)
+{
+    if (!out_bytes)
+    {
+        return 0;
+    }
+    return _doc_blob_rw(buf, anchor_row, blob_idx, 0, out_bytes, (0), max_bytes);
+}
+
+bool doc_blob_write_bytes(doc_buffer_t *buf, u32 anchor_row, u32 blob_idx,
+                              u32 byte_off, const u8 *in_bytes, u32 count)
+{
+    if (!in_bytes)
+    {
+        return false;
+    }
+    return _doc_blob_rw(buf, anchor_row, blob_idx, byte_off, (0), in_bytes, count) > 0;
 }
 
 void doc_draw_sprite(canvas_t *sub, i32 off_x, i32 off_y,
@@ -793,7 +753,6 @@ u32 doc_scan_line_chips(const ed_line_t *ln, para_chip_t *out, u32 max_chips)
 
 static void _bytes_to_hex_line(const u8 *src, u32 count, char *out, u32 out_cap)
 {
-    static const char hex[] = "0123456789ABCDEF";
     u32 pos = 0;
     const char *indent = "    \"";
     u32 ilen = 5;
@@ -804,8 +763,8 @@ static void _bytes_to_hex_line(const u8 *src, u32 count, char *out, u32 out_cap)
     }
     for (u32 i = 0; i < count && pos + 2 < out_cap; i++)
     {
-        out[pos++] = hex[(src[i] >> 4) & 0xF];
-        out[pos++] = hex[src[i] & 0xF];
+        out[pos++] = _doc_hex[(src[i] >> 4) & 0xF];
+        out[pos++] = _doc_hex[src[i] & 0xF];
     }
     if (pos + 2 < out_cap)
     {

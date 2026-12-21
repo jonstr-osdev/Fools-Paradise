@@ -86,6 +86,47 @@ static inline void _vram_copy(void *dst, const void *src, size_t n)
     }
 }
 
+static inline void _vram_copy_dual(size_t fb_off, const void *src, size_t n)
+{
+    _vram_copy(_hw_fb + fb_off, src, n);
+    if (_hw_fb_p1)
+    {
+        _vram_copy(_hw_fb_p1 + fb_off, src, n);
+    }
+}
+
+/* Blit a rectangle from src_base (byte stride src_pitch) to both VRAM pages,
+   optionally mirroring into _backbuf (used by the direct-blit fast path). */
+static void _vram_blit_rect(uint16_t dx, uint16_t dy, uint16_t dw, uint16_t dh,
+                            const uint8_t *src_base, uint32_t src_pitch,
+                            bool mirror_backbuf)
+{
+    uint32_t row_bytes = (uint32_t)dw * sizeof(uint32_t);
+    size_t fb_off = (size_t)dy * _hw_pitch + (size_t)dx * sizeof(uint32_t);
+
+    if (dx == 0 && src_pitch == (uint32_t)_hw_pitch && row_bytes == (uint32_t)_hw_pitch)
+    {
+        size_t total_bytes = (size_t)dh * _hw_pitch;
+        _vram_copy_dual(fb_off, src_base, total_bytes);
+        if (mirror_backbuf)
+        {
+            memcpy(_backbuf + fb_off, src_base, total_bytes);
+        }
+        return;
+    }
+
+    for (uint16_t row = 0; row < dh; row++)
+    {
+        const uint8_t *src = src_base + (size_t)row * src_pitch;
+        size_t row_off = fb_off + (size_t)row * _hw_pitch;
+        _vram_copy_dual(row_off, src, row_bytes);
+        if (mirror_backbuf)
+        {
+            memcpy(_backbuf + row_off, src, row_bytes);
+        }
+    }
+}
+
 static canvas_t *compositor_find_base_layer(uint16_t x, uint16_t y, uint16_t w, uint16_t h)
 {
     canvas_t *base = _layer_head;
@@ -276,9 +317,9 @@ static void _composite_rect(uint16_t dx, uint16_t dy, uint16_t dw, uint16_t dh)
                        (uint32_t)base->x + base->w >= (uint32_t)dx + dw &&
                        (uint32_t)base->y + base->h >= (uint32_t)dy + dh);
 
-    /* direct-blit fast path: if base fully covers dirty rect and no visible
-       canvas above base intersects the dirty rect, skip the backbuf entirely */
-    if (skip_clear)
+    /* direct-blit fast path: if an unbordered base fully covers dirty rect and no
+       visible canvas above base intersects it, blit straight to VRAM + mirror backbuf */
+    if (skip_clear && !wm_get_client_border(base, (0), (0)))
     {
         bool direct_blit = true;
         for (canvas_t *c = base->next_comp; c; c = c->next_comp)
@@ -298,64 +339,8 @@ static void _composite_rect(uint16_t dx, uint16_t dy, uint16_t dw, uint16_t dh)
         {
             uint16_t src_x = dx - base->x;
             uint16_t src_y = dy - base->y;
-            uint32_t row_bytes = (uint32_t)dw * sizeof(uint32_t);
-            uint32_t base_border = 0;
-            bool base_border_top = false;
-            bool has_border = wm_get_client_border(base, &base_border, &base_border_top);
-
-            if (!has_border)
-            {
-                if (dx == 0 && base->x == 0 && base->stride == _hw_width &&
-                    row_bytes == (uint32_t)_hw_pitch)
-                {
-                    uint32_t *src = &base->buf[src_y * base->stride];
-                    size_t total_bytes = (size_t)dh * _hw_pitch;
-                    _vram_copy(_hw_fb + dy * _hw_pitch, src, total_bytes);
-                    memcpy(_backbuf + dy * _hw_pitch, src, total_bytes);
-                    if (_hw_fb_p1)
-                    {
-                        _vram_copy(_hw_fb_p1 + dy * _hw_pitch, src, total_bytes);
-                    }
-                }
-                else
-                {
-                    for (uint16_t row = 0; row < dh; row++)
-                    {
-                        uint32_t *src = &base->buf[(src_y + row) * base->stride + src_x];
-                        uint8_t  *dst_hw = _hw_fb   + (dy + row) * _hw_pitch + dx * sizeof(uint32_t);
-                        uint8_t  *dst_bb = _backbuf + (dy + row) * _hw_pitch + dx * sizeof(uint32_t);
-                        _vram_copy(dst_hw, src, row_bytes);
-                        memcpy(dst_bb, src, row_bytes);
-                        if (_hw_fb_p1)
-                        {
-                            uint8_t *dst_p1 = _hw_fb_p1 + (dy + row) * _hw_pitch + dx * sizeof(uint32_t);
-                            _vram_copy(dst_p1, src, row_bytes);
-                        }
-                    }
-                }
-            }
-            else
-            {
-                for (uint16_t row = 0; row < dh; row++)
-                {
-                    uint32_t *src = &base->buf[(src_y + row) * base->stride + src_x];
-                    uint8_t  *dst_bb = _backbuf + (dy + row) * _hw_pitch + dx * sizeof(uint32_t);
-                    memcpy(dst_bb, src, row_bytes);
-                }
-                _stamp_client_border(base, base_border, base_border_top,
-                                     dx, dy, (uint16_t)(dx + dw), (uint16_t)(dy + dh));
-                for (uint16_t row = 0; row < dh; row++)
-                {
-                    uint8_t *src_bb = _backbuf + (dy + row) * _hw_pitch + dx * sizeof(uint32_t);
-                    uint8_t *dst_hw = _hw_fb   + (dy + row) * _hw_pitch + dx * sizeof(uint32_t);
-                    _vram_copy(dst_hw, src_bb, row_bytes);
-                    if (_hw_fb_p1)
-                    {
-                        uint8_t *dst_p1 = _hw_fb_p1 + (dy + row) * _hw_pitch + dx * sizeof(uint32_t);
-                        _vram_copy(dst_p1, src_bb, row_bytes);
-                    }
-                }
-            }
+            const uint8_t *src = (const uint8_t *)&base->buf[(size_t)src_y * base->stride + src_x];
+            _vram_blit_rect(dx, dy, dw, dh, src, (uint32_t)base->stride * sizeof(uint32_t), true);
             return;
         }
     }
@@ -433,33 +418,8 @@ static void _composite_rect(uint16_t dx, uint16_t dy, uint16_t dw, uint16_t dh)
     }
 
     /* present: copy dirty region to hardware framebuffer (both VRAM pages) */
-    if (dx == 0 && dw * sizeof(uint32_t) == (uint32_t)_hw_pitch)
-    {
-        /* contiguous rows -- single blit */
-        uint8_t *src = _backbuf + dy * _hw_pitch;
-        uint8_t *dst = _hw_fb   + dy * _hw_pitch;
-        _vram_copy(dst, src, (uint32_t)dh * _hw_pitch);
-        if (_hw_fb_p1)
-        {
-            uint8_t *dst_p1 = _hw_fb_p1 + dy * _hw_pitch;
-            _vram_copy(dst_p1, src, (uint32_t)dh * _hw_pitch);
-        }
-    }
-    else
-    {
-        uint32_t row_bytes = (uint32_t)dw * sizeof(uint32_t);
-        for (uint16_t row = 0; row < dh; row++)
-        {
-            uint8_t *src = _backbuf + (dy + row) * _hw_pitch + dx * sizeof(uint32_t);
-            uint8_t *dst = _hw_fb   + (dy + row) * _hw_pitch + dx * sizeof(uint32_t);
-            _vram_copy(dst, src, row_bytes);
-            if (_hw_fb_p1)
-            {
-                uint8_t *dst_p1 = _hw_fb_p1 + (dy + row) * _hw_pitch + dx * sizeof(uint32_t);
-                _vram_copy(dst_p1, src, row_bytes);
-            }
-        }
-    }
+    const uint8_t *src = _backbuf + (size_t)dy * _hw_pitch + (size_t)dx * sizeof(uint32_t);
+    _vram_blit_rect(dx, dy, dw, dh, src, _hw_pitch, false);
 }
 
 static void _ensure_dblbuf_init(void)

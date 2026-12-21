@@ -40,6 +40,9 @@ _Static_assert(sizeof(para_mesh3d_t) == 24, "para_mesh3d_t ABI");
 
 typedef struct { u32 count, rate; i16 *samples; } doc_wave_t;
 enum { DOC_SPRITE=1, DOC_MESH, DOC_WAVE, DOC_TEXT, DOC_LINK, DOC_SOURCE, DOC_OUTPUT, DOC_ERROR };
+_Static_assert(ED_DRAWER_SPRITE == DOC_SPRITE, "ED_DRAWER_SPRITE must match DOC_SPRITE");
+_Static_assert(ED_DRAWER_MESH3D == DOC_MESH, "ED_DRAWER_MESH3D must match DOC_MESH");
+_Static_assert(ED_DRAWER_WAVEFORM == DOC_WAVE, "ED_DRAWER_WAVEFORM must match DOC_WAVE");
 #define DOC_BYTES 16384
 #define DOC_W 128
 #define DOC_H 80

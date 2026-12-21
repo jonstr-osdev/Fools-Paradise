@@ -110,6 +110,35 @@ void menubar_render(menu_bar_t *bar, canvas_t *cvs, u32 vis_cols)
     }
 }
 
+static u32 _menu_dropdown_width(const menu_t *m, u32 *out_h)
+{
+    u32 dd_w = 0;
+    u32 dd_h = 0;
+
+    for (u8 i = 0; i < m->entry_count; i++)
+    {
+        u32 total = (u32)(strlen(m->entries[i].label) + strlen(m->entries[i].shortcut) + 4);
+        if (total > dd_w)
+        {
+            dd_w = total;
+        }
+        dd_h++;
+        if (m->entries[i].separator)
+        {
+            dd_h++;
+        }
+    }
+    if (dd_w < 12)
+    {
+        dd_w = 12;
+    }
+    if (out_h)
+    {
+        *out_h = dd_h;
+    }
+    return dd_w;
+}
+
 void menubar_dropdown_render(menu_bar_t *bar, canvas_t *cvs, u32 vis_cols)
 {
     if (bar->open_menu < 0)
@@ -117,22 +146,7 @@ void menubar_dropdown_render(menu_bar_t *bar, canvas_t *cvs, u32 vis_cols)
         return;
     }
     menu_t *m = &bar->menus[bar->open_menu];
-
-    u32 dd_w = 0;
-    for (u8 i = 0; i < m->entry_count; i++)
-    {
-        u32 lw    = strlen(m->entries[i].label);
-        u32 sw    = strlen(m->entries[i].shortcut);
-        u32 total = lw + sw + 4;
-        if (total > dd_w)
-        {
-            dd_w = total;
-        }
-    }
-    if (dd_w < 12)
-    {
-        dd_w = 12;
-    }
+    u32 dd_w = _menu_dropdown_width(m, (0));
 
     color_t dd_bg      = 0xFF2A2A2A;
     color_t hover_bg   = 0xFF555555;
@@ -231,25 +245,8 @@ int menubar_click(menu_bar_t *bar, u32 col, u32 row)
     menu_t *m = &bar->menus[bar->open_menu];
 
     /* check if click is within dropdown area */
-    u32 dd_w = 0;
     u32 dd_h = 0;
-    for (u8 i = 0; i < m->entry_count; i++)
-    {
-        u32 ew = strlen(m->entries[i].label) + strlen(m->entries[i].shortcut) + 4;
-        if (ew > dd_w)
-        {
-            dd_w = ew;
-        }
-        dd_h++;
-        if (m->entries[i].separator)
-        {
-            dd_h++;
-        }
-    }
-    if (dd_w < 12)
-    {
-        dd_w = 12;
-    }
+    u32 dd_w = _menu_dropdown_width(m, &dd_h);
 
     if (row >= 1 && row <= dd_h
         && col >= m->x_offset && col < m->x_offset + dd_w)

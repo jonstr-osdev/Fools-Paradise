@@ -70,13 +70,12 @@ static const struct {
     {"drive",    "drive(\"select <index>\") - list or select a storage drive"},
     {"ro",       "ro() - refuse FPFS writes"},
     {"rw",       "rw() - allow writes inside the mounted FPFS partition"},
-    {0, 0}
 };
 
 static void cmd_help(void)
 {
     con_puts_color("~ Available commands ~\n", THEME_HEADING);
-    for (int i = 0; _help_items[i].name; i++)
+    for (size_t i = 0; i < sizeof(_help_items) / sizeof(_help_items[0]); i++)
     {
         cprintf(THEME_ACCENT, "  %-8s", _help_items[i].name);
         printf(" %s\n", _help_items[i].desc);
@@ -197,8 +196,29 @@ static void cmd_timers(void)
     }
 }
 
+static const char *_cmd_skip_spaces(const char *s)
+{
+    if (!s)
+    {
+        return s;
+    }
+    while (*s == ' ')
+    {
+        s++;
+    }
+    return s;
+}
+
 static void cmd_tasks(void)
 {
+    static const char *state_names[] = {
+        [TASK_READY]         = "ready",
+        [TASK_RUNNING]       = "running",
+        [TASK_SLEEPING]      = "sleeping",
+        [TASK_DEBUG_STOPPED] = "stopped",
+        [TASK_CRASHED]       = "crashed",
+    };
+
     cprintf(THEME_HEADING, "~ Tasks ~\n");
     printf("  %-4s %-16s %s\n", "ID", "Name", "State");
 
@@ -206,22 +226,10 @@ static void cmd_tasks(void)
     task_t *t = root;
     do
     {
-        const char *st;
-        switch (t->state)
-        {
-        case TASK_READY:
-            st = "ready";
-            break;
-        case TASK_RUNNING:
-            st = "running";
-            break;
-        case TASK_SLEEPING:
-            st = "sleeping";
-            break;
-        default:
-            st = "?";
-            break;
-        }
+        unsigned int idx = (unsigned int)t->state;
+        const char *st = (idx < sizeof(state_names) / sizeof(state_names[0]) && state_names[idx])
+                             ? state_names[idx]
+                             : "?";
 
         cprintf(THEME_ACCENT, "  %-4u", t->id);
         printf(" %-16s %s\n", t->name, st);
@@ -262,13 +270,7 @@ static void cmd_spawn(const char *args)
 
 static void cmd_paradise(const char *args)
 {
-    if (args)
-    {
-        while (*args == ' ')
-        {
-            args++;
-        }
-    }
+    args = _cmd_skip_spaces(args);
 
     int id = task_create_with_path("Paradise", paradise_entry, args);
     if (id < 0)
@@ -303,11 +305,55 @@ static inline uint32_t fpfs_dir_secs(const fpfs_dirent_t *d)
     return s ? s : FPFS_ROOT_DIR_SECS;
 }
 
-static void cmd_err_not_found(const char *name)
+static void _cmd_err_path(const char *prefix, const char *path)
 {
-    con_puts_color("File not found: ", THEME_ERROR);
-    con_puts(name);
+    con_puts_color(prefix, THEME_ERROR);
+    con_puts(path);
     con_putchar('\n');
+}
+
+static bool _cmd_resolve_entry(const char *path, fpfs_dirent_t *out)
+{
+    task_t *me = task_current();
+    if (fpfs_resolve_path(path, me->cwd_lba, me->cwd_secs, out) < 0)
+    {
+        _cmd_err_path("File not found: ", path);
+        return false;
+    }
+    return true;
+}
+
+static bool _cmd_resolve_dir(const char *path, fpfs_dirent_t *out)
+{
+    task_t *me = task_current();
+    if (fpfs_resolve_path(path, me->cwd_lba, me->cwd_secs, out) < 0)
+    {
+        _cmd_err_path("No such directory: ", path);
+        return false;
+    }
+    if (!(out->flags & FPFS_FLAG_DIR))
+    {
+        _cmd_err_path("Not a directory: ", path);
+        return false;
+    }
+    return true;
+}
+
+static fpfs_dirent_t *_cmd_alloc_dirents(void)
+{
+    fpfs_dirent_t *buf = (fpfs_dirent_t *)malloc(sizeof(fpfs_dirent_t) * CMD_MAX_DIRENTS);
+    if (!buf)
+    {
+        con_puts_color("Out of memory\n", THEME_ERROR);
+    }
+    return buf;
+}
+
+static void _cmd_print_dirent(const fpfs_dirent_t *ent)
+{
+    const char *type = (ent->flags & FPFS_FLAG_DIR) ? "<DIR>" : "file";
+    cprintf(THEME_ACCENT, "  %-6s", type);
+    printf(" %-10u %s", ent->size, ent->name);
 }
 
 static bool _cmd_resolve_parent(const char *path, fpfs_dirent_t *parent,
@@ -331,8 +377,7 @@ static bool _cmd_resolve_parent(const char *path, fpfs_dirent_t *parent,
 
 static void cmd_ls(const char *args)
 {
-    const fpfs_super_t *sb = cmd_require_fpfs();
-    if (!sb)
+    if (!cmd_require_fpfs())
     {
         return;
     }
@@ -345,28 +390,17 @@ static void cmd_ls(const char *args)
     if (has_arg)
     {
         fpfs_dirent_t d;
-        if (fpfs_resolve_path(args, me->cwd_lba, me->cwd_secs, &d) < 0)
+        if (!_cmd_resolve_dir(args, &d))
         {
-            con_puts_color("No such directory: ", THEME_ERROR);
-            con_puts(args);
-            con_putchar('\n');
-            return;
-        }
-        if (!(d.flags & FPFS_FLAG_DIR))
-        {
-            con_puts_color("Not a directory: ", THEME_ERROR);
-            con_puts(args);
-            con_putchar('\n');
             return;
         }
         dir_lba  = d.start_lba;
         dir_secs = fpfs_dir_secs(&d);
     }
 
-    fpfs_dirent_t *entries = (fpfs_dirent_t *)malloc(sizeof(fpfs_dirent_t) * CMD_MAX_DIRENTS);
+    fpfs_dirent_t *entries = _cmd_alloc_dirents();
     if (!entries)
     {
-        con_puts_color("Out of memory\n", THEME_ERROR);
         return;
     }
     int n = fpfs_readdir(dir_lba, dir_secs, entries, CMD_MAX_DIRENTS);
@@ -382,9 +416,7 @@ static void cmd_ls(const char *args)
 
     for (int i = 0; i < n; i++)
     {
-        const char *type = (entries[i].flags & FPFS_FLAG_DIR) ? "<DIR>" : "file";
-        cprintf(THEME_ACCENT, "  %-6s", type);
-        printf(" %-10u %s", entries[i].size, entries[i].name);
+        _cmd_print_dirent(&entries[i]);
 
         if (entries[i].tag_count > 0)
         {
@@ -420,18 +452,9 @@ static void cmd_cat(const char *file)
         return;
     }
 
-    const fpfs_super_t *sb = cmd_require_fpfs();
-    if (!sb)
-    {
-        return;
-    }
-
-    task_t *me = task_current();
     fpfs_dirent_t ent;
-
-    if (fpfs_resolve_path(file, me->cwd_lba, me->cwd_secs, &ent) < 0)
+    if (!cmd_require_fpfs() || !_cmd_resolve_entry(file, &ent))
     {
-        cmd_err_not_found(file);
         return;
     }
 
@@ -537,7 +560,7 @@ static void cmd_tag_op(const char *file, const char *tagname, int set)
     fpfs_dirent_t ent;
     if (fpfs_find(parent.start_lba, p_secs, basename, &ent) != 0)
     {
-        cmd_err_not_found(file);
+        _cmd_err_path("File not found: ", file);
         return;
     }
 
@@ -573,19 +596,16 @@ static void cmd_untag(const char *file, const char *tagname)
 
 static void cmd_tags(const char *file)
 {
-    const fpfs_super_t *sb = cmd_require_fpfs();
-    if (!sb)
+    if (!cmd_require_fpfs())
     {
         return;
     }
 
     if (file && *file)
     {
-        task_t *me = task_current();
         fpfs_dirent_t ent;
-        if (fpfs_resolve_path(file, me->cwd_lba, me->cwd_secs, &ent) < 0)
+        if (!_cmd_resolve_entry(file, &ent))
         {
-            cmd_err_not_found(file);
             return;
         }
 
@@ -631,10 +651,9 @@ static void cmd_fsfind(const char *tagname)
         return;
     }
 
-    fpfs_dirent_t *results = (fpfs_dirent_t *)malloc(sizeof(fpfs_dirent_t) * CMD_MAX_DIRENTS);
+    fpfs_dirent_t *results = _cmd_alloc_dirents();
     if (!results)
     {
-        con_puts_color("Out of memory\n", THEME_ERROR);
         return;
     }
     int n = fpfs_find_by_tag(tagname, results, CMD_MAX_DIRENTS);
@@ -655,9 +674,8 @@ static void cmd_fsfind(const char *tagname)
     cprintf(THEME_HEADING, "~ Files tagged '%s' ~\n", tagname);
     for (int i = 0; i < n; i++)
     {
-        const char *type = (results[i].flags & FPFS_FLAG_DIR) ? "<DIR>" : "file";
-        cprintf(THEME_ACCENT, "  %-6s", type);
-        printf(" %-10u %s\n", results[i].size, results[i].name);
+        _cmd_print_dirent(&results[i]);
+        printf("\n");
     }
 
     printf("  (%d results)\n", n);
@@ -674,31 +692,13 @@ static void cmd_cd(const char *path)
         return;
     }
 
-    const fpfs_super_t *sb = cmd_require_fpfs();
-    if (!sb)
+    fpfs_dirent_t d;
+    if (!cmd_require_fpfs() || !_cmd_resolve_dir(path, &d))
     {
         return;
     }
 
     task_t *me = task_current();
-    fpfs_dirent_t d;
-
-    if (fpfs_resolve_path(path, me->cwd_lba, me->cwd_secs, &d) < 0)
-    {
-        con_puts_color("No such directory: ", THEME_ERROR);
-        con_puts(path);
-        con_putchar('\n');
-        return;
-    }
-
-    if (!(d.flags & FPFS_FLAG_DIR))
-    {
-        con_puts_color("Not a directory: ", THEME_ERROR);
-        con_puts(path);
-        con_putchar('\n');
-        return;
-    }
-
     me->cwd_lba  = d.start_lba;
     me->cwd_secs = fpfs_dir_secs(&d);
 
@@ -799,9 +799,7 @@ static void cmd_rm(const char *file)
 
     if (fpfs_delete(parent.start_lba, p_secs, basename) < 0)
     {
-        con_puts_color("rm failed: ", THEME_ERROR);
-        con_puts(file);
-        con_putchar('\n');
+        _cmd_err_path("rm failed: ", file);
         return;
     }
 
@@ -923,21 +921,10 @@ static void cmd_usb(void)
 
 static void cmd_drive(const char *args)
 {
-    if (!args)
-    {
-        args = "";
-    }
-    while (*args == ' ')
-    {
-        args++;
-    }
+    args = _cmd_skip_spaces(args ? args : "");
     if (strncmp(args, "select", 6) == 0 && (args[6] == ' ' || args[6] == '\0'))
     {
-        args += 6;
-        while (*args == ' ')
-        {
-            args++;
-        }
+        args = _cmd_skip_spaces(args + 6);
         if (!*args)
         {
             con_puts("Usage: drive(\"select <index>\");\n");
@@ -948,10 +935,7 @@ static void cmd_drive(const char *args)
         {
             index = index * 10 + (*args++ - '0');
         }
-        while (*args == ' ')
-        {
-            args++;
-        }
+        args = _cmd_skip_spaces(args);
         if (*args || fpfs_select_storage(index) != 0)
         {
             con_puts_color("Drive selection failed; the previous drive remains selected.\n", THEME_ERROR);

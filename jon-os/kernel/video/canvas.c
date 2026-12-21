@@ -15,7 +15,7 @@
 _Static_assert(__builtin_offsetof(canvas_t, next_comp) == 48, "canvas_t next_comp");
 _Static_assert(sizeof(canvas_t) == 72, "canvas_t ABI");
 
-static void canvas_mark_dirty(canvas_t *c, uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+void canvas_mark_dirty(canvas_t *c, uint32_t x, uint32_t y, uint32_t w, uint32_t h)
 {
     if (!c || w == 0 || h == 0)
     {
@@ -229,7 +229,7 @@ static inline void _fill_u32(uint32_t *dst, uint32_t count, uint32_t argb)
 
 void canvas_fill_rect(canvas_t *c, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t argb)
 {
-    if (!c)
+    if (!c || w == 0 || h == 0)
     {
         return;
     }
@@ -237,11 +237,11 @@ void canvas_fill_rect(canvas_t *c, uint32_t x, uint32_t y, uint32_t w, uint32_t 
     {
         return;
     }
-    if (x + w > c->w)
+    if (w > c->w - x)
     {
         w = c->w - x;
     }
-    if (y + h > c->h)
+    if (h > c->h - y)
     {
         h = c->h - y;
     }
@@ -290,95 +290,11 @@ void canvas_clear(canvas_t *c, uint32_t argb)
     canvas_mark_dirty(c, 0, 0, c->w, c->h);
 }
 
-void canvas_blit_scaled(canvas_t *c, uint32_t dx, uint32_t dy,
-                        uint32_t *src, uint32_t src_w, uint32_t src_h,
-                        uint32_t scale)
-{
-    if (!c || !src || scale == 0)
-    {
-        return;
-    }
-
-    uint32_t dst_w = src_w * scale;
-    uint32_t dst_h = src_h * scale;
-
-    /* clip to canvas bounds */
-    if (dx >= c->w || dy >= c->h)
-    {
-        return;
-    }
-    if (dx + dst_w > c->w)
-    {
-        dst_w = c->w - dx;
-    }
-    if (dy + dst_h > c->h)
-    {
-        dst_h = c->h - dy;
-    }
-
-    uint32_t cw = c->stride;
-
-    for (uint32_t sy = 0; sy < src_h; sy++)
-    {
-        uint32_t base_dy = dy + sy * scale;
-        if (base_dy >= c->h)
-        {
-            break;
-        }
-
-        /* expand one source row into the first destination row */
-        uint32_t *dst_row = &c->buf[base_dy * cw + dx];
-        uint32_t *src_row = &src[sy * src_w];
-        uint32_t cols = (dst_w < src_w * scale) ? dst_w : src_w * scale;
-
-        if (scale == 1)
-        {
-            memcpy(dst_row, src_row, cols * sizeof(uint32_t));
-        }
-        else if (scale == 4 && cols == src_w * 4)
-        {
-            uint64_t *dst64 = (uint64_t *)dst_row;
-            for (uint32_t sx = 0; sx < src_w; sx++)
-            {
-                uint64_t px64 = (uint64_t)src_row[sx];
-                uint64_t pair = (px64 << 32) | px64;
-                dst64[sx * 2]     = pair;
-                dst64[sx * 2 + 1] = pair;
-            }
-        }
-        else
-        {
-            uint32_t col = 0;
-            for (uint32_t sx = 0; sx < src_w && col < cols; sx++)
-            {
-                uint32_t pixel = src_row[sx];
-                for (uint32_t k = 0; k < scale && col < cols; k++)
-                {
-                    dst_row[col++] = pixel;
-                }
-            }
-        }
-
-        /* duplicate expanded row for remaining scale lines */
-        uint32_t row_bytes = cols * sizeof(uint32_t);
-        for (uint32_t k = 1; k < scale; k++)
-        {
-            uint32_t ry = base_dy + k;
-            if (ry >= c->h)
-            {
-                break;
-            }
-            memcpy(&c->buf[ry * cw + dx], dst_row, row_bytes);
-        }
-    }
-
-    canvas_mark_dirty(c, (uint16_t)dx, (uint16_t)dy, (uint16_t)dst_w, (uint16_t)dst_h);
-}
-
-void canvas_blit_scaled_clipped(canvas_t *c, int32_t dx, int32_t dy,
-                                const uint32_t *src, uint32_t src_w, uint32_t src_h,
-                                uint32_t scale,
-                                int32_t vp_x, int32_t vp_y, int32_t vp_w, int32_t vp_h)
+static void _canvas_blit_scaled_core(canvas_t *c, int32_t dx, int32_t dy,
+                                     const uint32_t *src, uint32_t src_w, uint32_t src_h,
+                                     uint32_t scale,
+                                     int32_t vp_x, int32_t vp_y, int32_t vp_w, int32_t vp_h,
+                                     bool check_trans)
 {
     if (!c || !c->buf || !src || src_w == 0 || src_h == 0 || scale == 0 || vp_w <= 0 || vp_h <= 0)
     {
@@ -427,7 +343,8 @@ void canvas_blit_scaled_clipped(canvas_t *c, int32_t dx, int32_t dy,
     }
 
     uint32_t stride = c->stride;
-    bool check_trans = c->transparent;
+    uint32_t cols = (uint32_t)(out_x1 - out_x0);
+    uint32_t rows = (uint32_t)(out_y1 - out_y0);
     int64_t rel_x0 = out_x0 - (int64_t)dx;
     int64_t rel_y0 = out_y0 - (int64_t)dy;
     uint32_t sy = (uint32_t)(rel_y0 / (int64_t)scale);
@@ -435,38 +352,122 @@ void canvas_blit_scaled_clipped(canvas_t *c, int32_t dx, int32_t dy,
     uint32_t start_sx = (uint32_t)(rel_x0 / (int64_t)scale);
     uint32_t start_sub_x = (uint32_t)(rel_x0 % (int64_t)scale);
 
-    for (int64_t py = out_y0; py < out_y1; py++)
+    if (!check_trans)
     {
-        const uint32_t *src_row = &src[sy * src_w];
-        uint32_t *dst_row = &c->buf[(uint32_t)py * stride];
-        uint32_t sx = start_sx;
-        uint32_t sub_x = start_sub_x;
+        uint32_t row_bytes = cols * sizeof(uint32_t);
+        int64_t py = out_y0;
 
-        for (int64_t px = out_x0; px < out_x1; px++)
+        while (py < out_y1)
         {
-            uint32_t pixel = src_row[sx];
-            if (!check_trans || pixel != CANVAS_TRANSPARENT)
-            {
-                dst_row[(uint32_t)px] = pixel;
-            }
-            sub_x++;
-            if (sub_x == scale)
-            {
-                sub_x = 0;
-                sx++;
-            }
-        }
+            const uint32_t *src_row = &src[sy * src_w + start_sx];
+            uint32_t *dst_row = &c->buf[(uint32_t)py * stride + (uint32_t)out_x0];
 
-        sub_y++;
-        if (sub_y == scale)
-        {
+            if (scale == 1)
+            {
+                memcpy(dst_row, src_row, row_bytes);
+            }
+            else if (scale == 4 && start_sub_x == 0 && (cols & 3u) == 0)
+            {
+                uint32_t pair_src_w = cols / 4;
+                uint64_t *dst64 = (uint64_t *)dst_row;
+                for (uint32_t sx = 0; sx < pair_src_w; sx++)
+                {
+                    uint64_t px64 = (uint64_t)src_row[sx];
+                    uint64_t pair = (px64 << 32) | px64;
+                    dst64[sx * 2]     = pair;
+                    dst64[sx * 2 + 1] = pair;
+                }
+            }
+            else
+            {
+                uint32_t sx = 0;
+                uint32_t sub_x = start_sub_x;
+                for (uint32_t col = 0; col < cols; col++)
+                {
+                    dst_row[col] = src_row[sx];
+                    sub_x++;
+                    if (sub_x == scale)
+                    {
+                        sub_x = 0;
+                        sx++;
+                    }
+                }
+            }
+
+            /* duplicate expanded row for remaining lines of this source row */
+            uint32_t dup_lines = scale - sub_y;
+            for (uint32_t k = 1; k < dup_lines && (py + (int64_t)k) < out_y1; k++)
+            {
+                memcpy(&c->buf[(uint32_t)(py + (int64_t)k) * stride + (uint32_t)out_x0],
+                       dst_row, row_bytes);
+            }
+
+            py += (int64_t)dup_lines;
             sub_y = 0;
             sy++;
         }
     }
+    else
+    {
+        for (int64_t py = out_y0; py < out_y1; py++)
+        {
+            const uint32_t *src_row = &src[sy * src_w];
+            uint32_t *dst_row = &c->buf[(uint32_t)py * stride];
+            uint32_t sx = start_sx;
+            uint32_t sub_x = start_sub_x;
 
-    canvas_mark_dirty(c, (uint32_t)out_x0, (uint32_t)out_y0,
-                      (uint32_t)(out_x1 - out_x0), (uint32_t)(out_y1 - out_y0));
+            for (int64_t px = out_x0; px < out_x1; px++)
+            {
+                uint32_t pixel = src_row[sx];
+                if (pixel != CANVAS_TRANSPARENT)
+                {
+                    dst_row[(uint32_t)px] = pixel;
+                }
+                sub_x++;
+                if (sub_x == scale)
+                {
+                    sub_x = 0;
+                    sx++;
+                }
+            }
+
+            sub_y++;
+            if (sub_y == scale)
+            {
+                sub_y = 0;
+                sy++;
+            }
+        }
+    }
+
+    canvas_mark_dirty(c, (uint32_t)out_x0, (uint32_t)out_y0, cols, rows);
+}
+
+void canvas_blit_scaled(canvas_t *c, uint32_t dx, uint32_t dy,
+                        uint32_t *src, uint32_t src_w, uint32_t src_h,
+                        uint32_t scale)
+{
+    if (!c || dx >= c->w || dy >= c->h)
+    {
+        return;
+    }
+
+    _canvas_blit_scaled_core(c, (int32_t)dx, (int32_t)dy, src, src_w, src_h, scale,
+                             0, 0, (int32_t)c->w, (int32_t)c->h, false);
+}
+
+void canvas_blit_scaled_clipped(canvas_t *c, int32_t dx, int32_t dy,
+                                const uint32_t *src, uint32_t src_w, uint32_t src_h,
+                                uint32_t scale,
+                                int32_t vp_x, int32_t vp_y, int32_t vp_w, int32_t vp_h)
+{
+    if (!c)
+    {
+        return;
+    }
+
+    _canvas_blit_scaled_core(c, dx, dy, src, src_w, src_h, scale,
+                             vp_x, vp_y, vp_w, vp_h, c->transparent);
 }
 
 void canvas_glyph(canvas_t *cvs, uint32_t cx, uint32_t cy_abs, uint8_t ch, uint32_t fg, uint32_t bg)
@@ -557,28 +558,16 @@ void canvas_text_1x(canvas_t *cvs, uint32_t px, uint32_t py,
 
 void canvas_hline(canvas_t *c, uint32_t x, uint32_t y, uint32_t w, uint32_t color)
 {
-    if (!c || y >= c->h)
-    {
-        return;
-    }
-    if (x + w > c->w)
-    {
-        w = c->w - x;
-    }
-    for (uint32_t i = 0; i < w; i++)
-    {
-        c->buf[y * c->stride + x + i] = color;
-    }
-    canvas_mark_dirty(c, x, y, w, 1);
+    canvas_fill_rect(c, x, y, w, 1, color);
 }
 
 void canvas_vline(canvas_t *c, uint32_t x, uint32_t y, uint32_t h, uint32_t color)
 {
-    if (!c || x >= c->w)
+    if (!c || h == 0 || x >= c->w || y >= c->h)
     {
         return;
     }
-    if (y + h > c->h)
+    if (h > c->h - y)
     {
         h = c->h - y;
     }

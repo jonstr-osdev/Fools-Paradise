@@ -69,6 +69,41 @@ static uint32_t  sb_write  = 0;             /* next write slot in ring  */
 static uint32_t  sb_count  = 0;             /* total rows stored        */
 static uint32_t  sb_offset = 0;             /* 0 = live, >0 = scrolled back */
 
+static sb_cell_t *_con_row_ptr(int abs_row, uint64_t **out_src, uint8_t **out_edited)
+{
+    if (abs_row < 0 || (uint32_t)abs_row >= sb_count + con_rows)
+    {
+        return (0);
+    }
+    if ((uint32_t)abs_row < sb_count)
+    {
+        uint32_t ring_idx = (sb_write + SB_MAX_ROWS - sb_count + (uint32_t)abs_row) % SB_MAX_ROWS;
+        if (out_src)
+        {
+            *out_src = &sb_source[ring_idx];
+        }
+        if (out_edited)
+        {
+            *out_edited = &sb_edited[ring_idx];
+        }
+        return sb_buf[ring_idx];
+    }
+    if (con_rows == 0)
+    {
+        return (0);
+    }
+    uint32_t slot = (live_top + ((uint32_t)abs_row - sb_count)) % con_rows;
+    if (out_src)
+    {
+        *out_src = &live_source[slot];
+    }
+    if (out_edited)
+    {
+        *out_edited = &live_edited[slot];
+    }
+    return &live_cells[slot * SB_MAX_COLS];
+}
+
 void con_bind_source(uint32_t row, uint64_t source)
 {
     if (row < con_rows)
@@ -85,11 +120,12 @@ uint64_t con_source_at(uint32_t row)
     {
         return 0;
     }
-    if (row < sb_offset)
+    uint64_t *src = (0);
+    if (!_con_row_ptr(con_vis_to_abs(row), &src, (0)))
     {
-        return sb_source[(sb_write + SB_MAX_ROWS - sb_offset + row) % SB_MAX_ROWS];
+        return 0;
     }
-    return live_source[(live_top + row - sb_offset) % con_rows];
+    return *src;
 }
 
 bool con_row_edited_at(uint32_t row)
@@ -98,11 +134,12 @@ bool con_row_edited_at(uint32_t row)
     {
         return false;
     }
-    if (row < sb_offset)
+    uint8_t *edited = (0);
+    if (!_con_row_ptr(con_vis_to_abs(row), (0), &edited))
     {
-        return sb_edited[(sb_write + SB_MAX_ROWS - sb_offset + row) % SB_MAX_ROWS] != 0;
+        return false;
     }
-    return live_edited[(live_top + row - sb_offset) % con_rows] != 0;
+    return *edited != 0;
 }
 
 static void _con_mark_view_edited(uint32_t row)
@@ -111,13 +148,10 @@ static void _con_mark_view_edited(uint32_t row)
     {
         return;
     }
-    if (row < sb_offset)
+    uint8_t *edited = (0);
+    if (_con_row_ptr(con_vis_to_abs(row), (0), &edited))
     {
-        sb_edited[(sb_write + SB_MAX_ROWS - sb_offset + row) % SB_MAX_ROWS] = 1;
-    }
-    else
-    {
-        live_edited[(live_top + row - sb_offset) % con_rows] = 1;
+        *edited = 1;
     }
 }
 
@@ -153,14 +187,6 @@ static volatile int caret_suppress;         /* set during scroll to block caret 
 
 static int _suppress_wake = 0;
 
-static struct {
-    uint32_t x;
-    uint32_t y;
-    uint32_t w;
-    uint32_t h;
-    int      valid;
-} _pending_dirty;
-
 static inline void mark_dirty_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h)
 {
     if (!_con_canvas || w == 0 || h == 0)
@@ -170,41 +196,7 @@ static inline void mark_dirty_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t 
 
     if (_suppress_wake)
     {
-        uint32_t x2 = x + w;
-        uint32_t y2 = y + h;
-
-        if (!_pending_dirty.valid)
-        {
-            _pending_dirty.x = x;
-            _pending_dirty.y = y;
-            _pending_dirty.w = w;
-            _pending_dirty.h = h;
-            _pending_dirty.valid = 1;
-            return;
-        }
-
-        uint32_t pending_x2 = _pending_dirty.x + _pending_dirty.w;
-        uint32_t pending_y2 = _pending_dirty.y + _pending_dirty.h;
-
-        if (x < _pending_dirty.x)
-        {
-            _pending_dirty.x = x;
-        }
-        if (y < _pending_dirty.y)
-        {
-            _pending_dirty.y = y;
-        }
-        if (x2 > pending_x2)
-        {
-            pending_x2 = x2;
-        }
-        if (y2 > pending_y2)
-        {
-            pending_y2 = y2;
-        }
-
-        _pending_dirty.w = pending_x2 - _pending_dirty.x;
-        _pending_dirty.h = pending_y2 - _pending_dirty.y;
+        canvas_mark_dirty(_con_canvas, x, y, w, h);
         return;
     }
 
@@ -215,17 +207,6 @@ static inline void flush_dirty(void)
 {
     if (!_con_canvas)
     {
-        return;
-    }
-
-    if (_pending_dirty.valid)
-    {
-        canvas_present_rect(_con_canvas,
-                            _pending_dirty.x,
-                            _pending_dirty.y,
-                            _pending_dirty.w,
-                            _pending_dirty.h);
-        _pending_dirty.valid = 0;
         return;
     }
 
@@ -302,12 +283,8 @@ static void fb_glyph(uint32_t cx, uint32_t cy, uint8_t ch, uint32_t fg, uint32_t
 
 static sb_cell_t *view_row(uint32_t r)
 {
-    if (r < sb_offset)
-    {
-        uint32_t ring_idx = (sb_write + SB_MAX_ROWS - sb_offset + r) % SB_MAX_ROWS;
-        return sb_buf[ring_idx];
-    }
-    return live_row(r - sb_offset);
+    sb_cell_t *ptr = _con_row_ptr(con_vis_to_abs(r), (0), (0));
+    return ptr ? ptr : live_row((r >= sb_offset) ? (r - sb_offset) : 0);
 }
 
 static int _cell_same(const sb_cell_t *a, const sb_cell_t *b)
@@ -719,7 +696,11 @@ uint32_t con_read_abs_row(int abs_row, char *out, uint32_t max_len,
     {
         *out_edited = false;
     }
-    if (!out || max_len == 0 || abs_row < 0 || abs_row >= (int)(sb_count + con_rows))
+
+    uint64_t *src = (0);
+    uint8_t *edited = (0);
+    const sb_cell_t *r = _con_row_ptr(abs_row, &src, &edited);
+    if (!out || max_len == 0 || !r)
     {
         if (out && max_len > 0)
         {
@@ -728,33 +709,13 @@ uint32_t con_read_abs_row(int abs_row, char *out, uint32_t max_len,
         return 0;
     }
 
-    const sb_cell_t *r;
-    if ((uint32_t)abs_row < sb_count)
+    if (out_src)
     {
-        uint32_t ring_idx = (sb_write + SB_MAX_ROWS - sb_count + (uint32_t)abs_row) % SB_MAX_ROWS;
-        r = sb_buf[ring_idx];
-        if (out_src)
-        {
-            *out_src = sb_source[ring_idx];
-        }
-        if (out_edited)
-        {
-            *out_edited = sb_edited[ring_idx] != 0;
-        }
+        *out_src = *src;
     }
-    else
+    if (out_edited)
     {
-        uint32_t live_idx = (uint32_t)abs_row - sb_count;
-        uint32_t slot = (live_top + live_idx) % con_rows;
-        r = &live_cells[slot * SB_MAX_COLS];
-        if (out_src)
-        {
-            *out_src = live_source[slot];
-        }
-        if (out_edited)
-        {
-            *out_edited = live_edited[slot] != 0;
-        }
+        *out_edited = *edited != 0;
     }
 
     uint32_t cols = (con_cols < SB_MAX_COLS) ? con_cols : SB_MAX_COLS;
@@ -784,17 +745,12 @@ void con_rebind_abs_source(int start_abs, int end_abs, uint32_t new_id)
     {
         uint32_t line = (uint32_t)(abs_row - start_abs);
         uint64_t tag = ((uint64_t)new_id << 32) | (line & 0xFFFFu);
-        if ((uint32_t)abs_row < sb_count)
+        uint64_t *src = (0);
+        uint8_t *edited = (0);
+        if (_con_row_ptr(abs_row, &src, &edited))
         {
-            uint32_t ring_idx = (sb_write + SB_MAX_ROWS - sb_count + (uint32_t)abs_row) % SB_MAX_ROWS;
-            sb_source[ring_idx] = tag;
-            sb_edited[ring_idx] = 0;
-        }
-        else
-        {
-            uint32_t slot = (live_top + ((uint32_t)abs_row - sb_count)) % con_rows;
-            live_source[slot] = tag;
-            live_edited[slot] = 0;
+            *src = tag;
+            *edited = 0;
         }
     }
 }
@@ -808,17 +764,12 @@ bool con_jump_to_source(uint32_t id, uint32_t line, uint32_t col)
     int total = (int)(sb_count + con_rows);
     for (int abs_row = total - 1; abs_row >= 0; abs_row--)
     {
-        uint64_t src = 0;
-        if ((uint32_t)abs_row < sb_count)
+        uint64_t *src_ptr = (0);
+        if (!_con_row_ptr(abs_row, &src_ptr, (0)))
         {
-            uint32_t ring_idx = (sb_write + SB_MAX_ROWS - sb_count + (uint32_t)abs_row) % SB_MAX_ROWS;
-            src = sb_source[ring_idx];
+            continue;
         }
-        else
-        {
-            uint32_t slot = (live_top + ((uint32_t)abs_row - sb_count)) % con_rows;
-            src = live_source[slot];
-        }
+        uint64_t src = *src_ptr;
         if ((uint32_t)(src >> 32) == id && !(src & 0x80000000u) && (src & 0xFFFFu) == line)
         {
             int view_start = (int)sb_count - (int)sb_offset;
@@ -853,7 +804,7 @@ bool con_jump_to_source(uint32_t id, uint32_t line, uint32_t col)
 
 uint32_t con_read_row(uint32_t row, char *out, uint32_t max_len)
 {
-    if (!out || max_len == 0 || row >= con_rows)
+    if (row >= con_rows)
     {
         if (out && max_len > 0)
         {
@@ -861,23 +812,7 @@ uint32_t con_read_row(uint32_t row, char *out, uint32_t max_len)
         }
         return 0;
     }
-
-    uint32_t cols = (con_cols < SB_MAX_COLS) ? con_cols : SB_MAX_COLS;
-    const sb_cell_t *r = view_row(row);
-    uint32_t end = cols;
-
-    while (end > 0 && r[end - 1].ch <= ' ')
-    {
-        end--;
-    }
-
-    uint32_t n = (end < max_len - 1) ? end : (max_len - 1);
-    for (uint32_t i = 0; i < n; i++)
-    {
-        out[i] = (r[i].ch >= ' ') ? (char)r[i].ch : ' ';
-    }
-    out[n] = '\0';
-    return n;
+    return con_read_abs_row(con_vis_to_abs(row), out, max_len, (0), (0));
 }
 
 void con_draw_row_at(uint32_t row, uint32_t col, const char *buf, uint32_t len)

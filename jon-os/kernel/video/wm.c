@@ -300,66 +300,38 @@ static void _raise_window_in_band(window_t *win)
     _apply_window_z(win, _next_z_in_band(_window_band(win), win));
 }
 
-static int _button_count(window_t *win)
+typedef struct {
+    uint16_t cap_flag;
+    uint16_t alt_flag;
+    uint32_t bg;
+    uint8_t  glyph;
+    uint8_t  alt_glyph;
+} wm_btn_spec_t;
+
+static const wm_btn_spec_t _wm_buttons[3] = {
+    { WF_CAN_CLOSE,    0,            0x00CC0000, 'X', 'X' },
+    { WF_CAN_MAXIMIZE, WF_MAXIMIZED, 0x00888888, '#', 'r' },
+    { WF_CAN_MINIMIZE, WF_MINIMIZED, 0x00666666, '_', 'r' },
+};
+
+static inline int32_t _button_slot_x(const window_t *win, int slot)
+{
+    return (int32_t)win->w - BTN_PAD - BTN_SIZE - (slot * (BTN_SIZE + BTN_PAD));
+}
+
+static int _button_count(const window_t *win)
 {
     int count = 0;
 
-    if (win->flags & WF_CAN_CLOSE)
+    for (int i = 0; i < 3; i++)
     {
-        count++;
-    }
-    if (win->flags & WF_CAN_MAXIMIZE)
-    {
-        count++;
-    }
-    if (win->flags & WF_CAN_MINIMIZE)
-    {
-        count++;
+        if (win->flags & _wm_buttons[i].cap_flag)
+        {
+            count++;
+        }
     }
 
     return count;
-}
-
-static int32_t _button_x(window_t *win, uint16_t capability)
-{
-    int index = -1;
-
-    if (capability == WF_CAN_CLOSE)
-    {
-        if (win->flags & WF_CAN_CLOSE)
-        {
-            index = 0;
-        }
-    }
-    else if (capability == WF_CAN_MAXIMIZE)
-    {
-        if (win->flags & WF_CAN_MAXIMIZE)
-        {
-            index = ((win->flags & WF_CAN_CLOSE) != 0) ? 1 : 0;
-        }
-    }
-    else if (capability == WF_CAN_MINIMIZE)
-    {
-        if (win->flags & WF_CAN_MINIMIZE)
-        {
-            index = 0;
-            if (win->flags & WF_CAN_CLOSE)
-            {
-                index++;
-            }
-            if (win->flags & WF_CAN_MAXIMIZE)
-            {
-                index++;
-            }
-        }
-    }
-
-    if (index < 0)
-    {
-        return -1;
-    }
-
-    return (int32_t)win->w - BTN_PAD - BTN_SIZE - (index * (BTN_SIZE + BTN_PAD));
 }
 
 static uint16_t _control_cluster_px(window_t *win)
@@ -640,37 +612,22 @@ void wm_render_decorations(window_t *win)
                          ? (uint32_t)((BTN_SIZE - FONT_CELL_H) / 2)
                          : 0);
 
-    int32_t close_x = _button_x(win, WF_CAN_CLOSE);
-    if (close_x >= 0)
+    int btn_slot = 0;
+    for (int i = 0; i < 3; i++)
     {
-        canvas_fill_rect(d, (uint32_t)close_x, btn_y, BTN_SIZE, BTN_SIZE, 0x00CC0000);
-        canvas_glyph_px(d, (uint32_t)close_x + btn_glyph_x, btn_glyph_y, 'X', 0x00FFFFFF, 0x00CC0000);
-    }
-
-    int32_t max_x = _button_x(win, WF_CAN_MAXIMIZE);
-    if (max_x >= 0)
-    {
-        uint32_t max_bg = 0x00888888;
-
-        canvas_fill_rect(d, (uint32_t)max_x, btn_y, BTN_SIZE, BTN_SIZE, max_bg);
-        if (win->flags & WF_MAXIMIZED)
+        const wm_btn_spec_t *spec = &_wm_buttons[i];
+        if (!(win->flags & spec->cap_flag))
         {
-            canvas_glyph_px(d, (uint32_t)max_x + btn_glyph_x, btn_glyph_y, 'r', 0x00FFFFFF, max_bg);
+            continue;
         }
-        else
+        int32_t bx = _button_slot_x(win, btn_slot++);
+        if (bx >= 0)
         {
-            canvas_glyph_px(d, (uint32_t)max_x + btn_glyph_x, btn_glyph_y, '#', 0x00FFFFFF, max_bg);
+            uint8_t glyph = (spec->alt_flag && (win->flags & spec->alt_flag))
+                          ? spec->alt_glyph : spec->glyph;
+            canvas_fill_rect(d, (uint32_t)bx, btn_y, BTN_SIZE, BTN_SIZE, spec->bg);
+            canvas_glyph_px(d, (uint32_t)bx + btn_glyph_x, btn_glyph_y, glyph, 0x00FFFFFF, spec->bg);
         }
-    }
-
-    int32_t min_x = _button_x(win, WF_CAN_MINIMIZE);
-    if (min_x >= 0)
-    {
-        uint32_t min_bg = 0x00666666;
-        uint8_t glyph = _window_is_minimized(win) ? 'r' : '_';
-
-        canvas_fill_rect(d, (uint32_t)min_x, btn_y, BTN_SIZE, BTN_SIZE, min_bg);
-        canvas_glyph_px(d, (uint32_t)min_x + btn_glyph_x, btn_glyph_y, glyph, 0x00FFFFFF, min_bg);
     }
 
     /* 1px border around the title bar frame; client edges are stamped by compositor */
@@ -780,121 +737,30 @@ void wm_init(uint16_t screen_w, uint16_t screen_h)
 }
 
 /* ==================================================================== */
-/*  wm_create                                                    */
+/*  wm_create / wm_create_open / wm_create_modal                        */
 /* ==================================================================== */
 
-window_t *wm_create(uint32_t owner_task_id, uint16_t w, uint16_t h)
-{
-    if (_wm.window_count >= WM_BAND_SPAN / WM_Z_STEP) { return (0); }
-    /* h is client-area height; convert to full frame including title bar */
-    h += TITLE_BAR_H;
+typedef enum {
+    WM_CREATE_STANDARD,
+    WM_CREATE_OPEN,
+    WM_CREATE_MODAL
+} wm_create_kind_t;
 
-    if (w < WIN_MIN_W)
-    {
-        w = WIN_MIN_W;
-    }
-    if (h < WIN_MIN_H)
-    {
-        h = WIN_MIN_H;
-    }
-
-    window_t *win = (window_t *)malloc(sizeof(window_t));
-    if (!win)
-    {
-        return (0);
-    }
-    memset(win, 0, sizeof(window_t));
-
-    win->id             = _wm.next_id++;
-    win->x              = _wm.cascade_x;
-    win->y              = _wm.cascade_y;
-    win->w              = w;
-    win->h              = h;
-    win->min_w          = WIN_MIN_W;
-    win->min_h          = WIN_MIN_H;
-    win->normal_x       = win->x;
-    win->normal_y       = win->y;
-    win->normal_w       = win->w;
-    win->normal_h       = win->h;
-    win->owner_task_id  = owner_task_id;
-    win->flags          = WF_VISIBLE | WF_CAN_CLOSE | WF_CAN_MINIMIZE |
-                          WF_CAN_MAXIMIZE | WF_RESIZABLE | WF_DRAGGABLE |
-                          WF_CAN_PIN_TOPMOST;
-    strncpy(win->title, "Window", 31);
-
-    /* canvas covers the client area (below title bar) */
-    uint16_t client_h = (h > TITLE_BAR_H) ? (h - TITLE_BAR_H) : 1;
-    int16_t z = _next_z_in_band(BAND_ORDINARY, (0));
-    win->z_order = z;
-    canvas_t *cvs = canvas_create(win->x, win->y + TITLE_BAR_H, w, client_h, z);
-    if (!cvs)
-    {
-        free(win);
-        return (0);
-    }
-    compositor_add(cvs);
-    win->canvas = cvs;
-
-    /* opaque decoration canvas covers the title bar at z+1 */
-    canvas_t *deco = canvas_create(win->x, win->y, w, TITLE_BAR_H, z + 1);
-    if (!deco)
-    {
-        compositor_remove(cvs);
-        canvas_destroy(cvs);
-        free(win);
-        return (0);
-    }
-    deco->transparent = false;
-    compositor_add(deco);
-    win->deco = deco;
-
-    /* set title from owning task name, append window id */
-    task_t *owner = task_find(owner_task_id);
-    if (owner)
-    {
-        strncpy(win->title, owner->name, 31);
-    }
-    {
-        char tmp[32];
-        snprintf(tmp, sizeof(tmp), "%s Id = %u", win->title, win->id);
-        strncpy(win->title, tmp, 31);
-        win->title[31] = '\0';
-    }
-
-    wm_render_decorations(win);
-
-    /* prepend to window list */
-    win->next          = _wm.window_list;
-    _wm.window_list    = win;
-    _wm.window_count++;
-
-    _advance_cascade();
-
-    dbg_serial("WM:CREATE id=");
-    dbg_hex32(win->id);
-    dbg_serial(" owner=");
-    dbg_hex32(owner_task_id);
-    dbg_serial("\r\n");
-
-    return win;
-}
-
-/* ==================================================================== */
-/*  wm_create_open -- configurable window / borderless / popup           */
-/* ==================================================================== */
-
-window_t *wm_create_open(uint32_t owner_task_id, uint16_t x, uint16_t y,
-                         uint16_t w, uint16_t h, uint16_t style)
+static window_t *_wm_create_impl(wm_create_kind_t kind, uint32_t owner_task_id,
+                                 uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+                                 uint16_t style, const char *title)
 {
     if (_wm.window_count >= WM_BAND_SPAN / WM_Z_STEP)
     {
         return (0);
     }
 
-    bool borderless = (style & WS_BORDERLESS) != 0;
-    bool topmost    = (style & WS_TOPMOST) != 0;
-    bool use_cascade = (x == WM_POS_CASCADE || y == WM_POS_CASCADE);
+    bool borderless  = (kind == WM_CREATE_OPEN) && ((style & WS_BORDERLESS) != 0);
+    bool topmost     = (kind == WM_CREATE_OPEN) && ((style & WS_TOPMOST) != 0);
+    bool use_cascade = (kind == WM_CREATE_STANDARD) ||
+                       (kind == WM_CREATE_OPEN && (x == WM_POS_CASCADE || y == WM_POS_CASCADE));
 
+    /* h is client-area height; convert to full frame including title bar */
     uint16_t full_h = borderless ? h : (uint16_t)(h + TITLE_BAR_H);
     uint16_t min_w  = borderless ? 16 : WIN_MIN_W;
     uint16_t min_h  = borderless ? 16 : WIN_MIN_H;
@@ -916,39 +782,41 @@ window_t *wm_create_open(uint32_t owner_task_id, uint16_t x, uint16_t y,
 
     uint16_t wx;
     uint16_t wy;
-    if (use_cascade)
+    if (kind == WM_CREATE_MODAL)
     {
-        wx = _wm.cascade_x;
-        wy = _wm.cascade_y;
+        wx = (_wm.screen_w > w) ? (uint16_t)((_wm.screen_w - w) / 2) : 0;
+        wy = (_wm.screen_h > full_h) ? (uint16_t)((_wm.screen_h - full_h) / 2) : 0;
     }
     else
     {
-        wx = x;
-        wy = y;
-    }
-
-    if (w >= _wm.screen_w)
-    {
-        wx = 0;
-    }
-    else if ((uint32_t)wx + w > _wm.screen_w)
-    {
-        wx = (uint16_t)(_wm.screen_w - w);
-    }
-
-    if (wy < (uint16_t)FONT_CELL_H)
-    {
-        wy = (uint16_t)FONT_CELL_H;
-    }
-    if ((uint32_t)wy + full_h > _wm.screen_h)
-    {
-        if ((uint32_t)full_h + FONT_CELL_H <= _wm.screen_h)
+        wx = use_cascade ? _wm.cascade_x : x;
+        wy = use_cascade ? _wm.cascade_y : y;
+        if (kind == WM_CREATE_OPEN)
         {
-            wy = (uint16_t)(_wm.screen_h - full_h);
-        }
-        else
-        {
-            wy = (uint16_t)FONT_CELL_H;
+            if (w >= _wm.screen_w)
+            {
+                wx = 0;
+            }
+            else if ((uint32_t)wx + w > _wm.screen_w)
+            {
+                wx = (uint16_t)(_wm.screen_w - w);
+            }
+
+            if (wy < (uint16_t)FONT_CELL_H)
+            {
+                wy = (uint16_t)FONT_CELL_H;
+            }
+            if ((uint32_t)wy + full_h > _wm.screen_h)
+            {
+                if ((uint32_t)full_h + FONT_CELL_H <= _wm.screen_h)
+                {
+                    wy = (uint16_t)(_wm.screen_h - full_h);
+                }
+                else
+                {
+                    wy = (uint16_t)FONT_CELL_H;
+                }
+            }
         }
     }
 
@@ -957,16 +825,21 @@ window_t *wm_create_open(uint32_t owner_task_id, uint16_t x, uint16_t y,
     win->y             = wy;
     win->w             = w;
     win->h             = full_h;
-    win->min_w         = min_w;
-    win->min_h         = min_h;
+    win->min_w         = (kind == WM_CREATE_MODAL) ? w : min_w;
+    win->min_h         = (kind == WM_CREATE_MODAL) ? full_h : min_h;
     win->normal_x      = win->x;
     win->normal_y      = win->y;
     win->normal_w      = win->w;
     win->normal_h      = win->h;
     win->owner_task_id = owner_task_id;
-    win->style         = style;
+    win->style         = (kind == WM_CREATE_OPEN) ? style : 0;
 
-    if (borderless)
+    if (kind == WM_CREATE_MODAL)
+    {
+        /* modal flags: visible, closable, draggable -- no resize/min/max/pin */
+        win->flags = WF_MODAL | WF_VISIBLE | WF_CAN_CLOSE | WF_DRAGGABLE;
+    }
+    else if (borderless)
     {
         win->flags = WF_VISIBLE | WF_CAN_CLOSE;
         if (topmost)
@@ -985,12 +858,23 @@ window_t *wm_create_open(uint32_t owner_task_id, uint16_t x, uint16_t y,
         }
     }
 
-    strncpy(win->title, "Window", 31);
-    task_t *owner = task_find(owner_task_id);
-    if (owner)
+    if (kind == WM_CREATE_MODAL)
     {
-        strncpy(win->title, owner->name, 31);
+        strncpy(win->title, title ? title : "Dialog", 31);
         win->title[31] = '\0';
+    }
+    else
+    {
+        task_t *owner = task_find(owner_task_id);
+        strncpy(win->title, owner ? owner->name : "Window", 31);
+        win->title[31] = '\0';
+        if (kind == WM_CREATE_STANDARD)
+        {
+            char tmp[32];
+            snprintf(tmp, sizeof(tmp), "%s Id = %u", win->title, win->id);
+            strncpy(win->title, tmp, 31);
+            win->title[31] = '\0';
+        }
     }
 
     uint16_t client_h = borderless ? full_h : ((full_h > TITLE_BAR_H) ? (uint16_t)(full_h - TITLE_BAR_H) : 1);
@@ -1023,129 +907,65 @@ window_t *wm_create_open(uint32_t owner_task_id, uint16_t x, uint16_t y,
         wm_render_decorations(win);
     }
 
-    win->next       = _wm.window_list;
-    _wm.window_list = win;
-    _wm.window_count++;
-
-    if (use_cascade && !borderless && !_window_is_popup(win))
-    {
-        _advance_cascade();
-    }
-
-    compositor_mark_dirty(win->x, win->y, win->w, win->h);
-    compositor_wake();
-
-    dbg_serial("WM:OPEN id=");
-    dbg_hex32(win->id);
-    dbg_serial(" owner=");
-    dbg_hex32(owner_task_id);
-    dbg_serial(" style=");
-    dbg_hex32(style);
-    dbg_serial("\r\n");
-
-    return win;
-}
-
-/* ==================================================================== */
-/*  wm_create_modal                                                      */
-/* ==================================================================== */
-
-window_t *wm_create_modal(uint32_t owner_task_id, uint16_t w, uint16_t h,
-                           const char *title)
-{
-    if (_wm.window_count >= WM_BAND_SPAN / WM_Z_STEP) { return (0); }
-    h += TITLE_BAR_H;
-
-    if (w < WIN_MIN_W)
-    {
-        w = WIN_MIN_W;
-    }
-    if (h < WIN_MIN_H)
-    {
-        h = WIN_MIN_H;
-    }
-
-    window_t *win = (window_t *)calloc(1, sizeof(window_t));
-    if (!win)
-    {
-        return (0);
-    }
-
-    win->id   = _wm.next_id++;
-    win->w    = w;
-    win->h    = h;
-    win->min_w = w;
-    win->min_h = h;
-    win->owner_task_id = owner_task_id;
-    win->modal_result = 0;
-    win->modal_done   = 0;
-
-    /* center on screen */
-    win->x = (_wm.screen_w > w) ? (_wm.screen_w - w) / 2 : 0;
-    win->y = (_wm.screen_h > h) ? (_wm.screen_h - h) / 2 : 0;
-
-    /* save normal geometry */
-    win->normal_x = win->x;
-    win->normal_y = win->y;
-    win->normal_w = win->w;
-    win->normal_h = win->h;
-
-    /* modal flags: visible, closable, draggable -- no resize/min/max/pin */
-    win->flags = WF_MODAL | WF_VISIBLE | WF_CAN_CLOSE | WF_DRAGGABLE;
-
-    if (title)
-    {
-        strncpy(win->title, title, 31);
-        win->title[31] = '\0';
-    }
-    else
-    {
-        strncpy(win->title, "Dialog", 31);
-    }
-
-    /* canvas covers the client area (below title bar) */
-    uint16_t client_h = (h > TITLE_BAR_H) ? (h - TITLE_BAR_H) : 1;
-    int16_t z = _next_z_in_band(BAND_MODAL, (0));
-    win->z_order = z;
-    canvas_t *cvs = canvas_create(win->x, win->y + TITLE_BAR_H, w, client_h, z);
-    if (!cvs)
-    {
-        free(win);
-        return (0);
-    }
-    compositor_add(cvs);
-    win->canvas = cvs;
-
-    /* decoration canvas (title bar), z+1 so it renders above the client area */
-    canvas_t *deco = canvas_create(win->x, win->y, w, TITLE_BAR_H, z + 1);
-    if (!deco)
-    {
-        compositor_remove(cvs);
-        canvas_destroy(cvs);
-        free(win);
-        return (0);
-    }
-    deco->transparent = false;
-    compositor_add(deco);
-    win->deco = deco;
-
-    wm_render_decorations(win);
-
     /* prepend to window list */
     win->next       = _wm.window_list;
     _wm.window_list = win;
     _wm.window_count++;
 
-    /* auto-focus the modal */
-    wm_focus(win);
-
-    dbg_serial("WM:CREATE_MODAL id=");
-    dbg_hex32(win->id);
-    dbg_serial(" owner=");
-    dbg_hex32(owner_task_id);
-    dbg_serial("\r\n");
+    if (kind == WM_CREATE_STANDARD)
+    {
+        _advance_cascade();
+        dbg_serial("WM:CREATE id=");
+        dbg_hex32(win->id);
+        dbg_serial(" owner=");
+        dbg_hex32(owner_task_id);
+        dbg_serial("\r\n");
+    }
+    else if (kind == WM_CREATE_OPEN)
+    {
+        if (use_cascade && !borderless && !_window_is_popup(win))
+        {
+            _advance_cascade();
+        }
+        compositor_mark_dirty(win->x, win->y, win->w, win->h);
+        compositor_wake();
+        dbg_serial("WM:OPEN id=");
+        dbg_hex32(win->id);
+        dbg_serial(" owner=");
+        dbg_hex32(owner_task_id);
+        dbg_serial(" style=");
+        dbg_hex32(style);
+        dbg_serial("\r\n");
+    }
+    else
+    {
+        /* auto-focus the modal */
+        wm_focus(win);
+        dbg_serial("WM:CREATE_MODAL id=");
+        dbg_hex32(win->id);
+        dbg_serial(" owner=");
+        dbg_hex32(owner_task_id);
+        dbg_serial("\r\n");
+    }
 
     return win;
+}
+
+window_t *wm_create(uint32_t owner_task_id, uint16_t w, uint16_t h)
+{
+    return _wm_create_impl(WM_CREATE_STANDARD, owner_task_id, 0, 0, w, h, 0, (0));
+}
+
+window_t *wm_create_open(uint32_t owner_task_id, uint16_t x, uint16_t y,
+                         uint16_t w, uint16_t h, uint16_t style)
+{
+    return _wm_create_impl(WM_CREATE_OPEN, owner_task_id, x, y, w, h, style, (0));
+}
+
+window_t *wm_create_modal(uint32_t owner_task_id, uint16_t w, uint16_t h,
+                          const char *title)
+{
+    return _wm_create_impl(WM_CREATE_MODAL, owner_task_id, 0, 0, w, h, 0, title);
 }
 
 /* ==================================================================== */
@@ -1183,6 +1003,20 @@ static window_t *_wm_find_top_visible(window_t *exclude, uint32_t owner_filter,
     return best;
 }
 
+static void _wm_focus_fool(bool flush_kbd)
+{
+    task_t *fool = task_find(1);
+    if (flush_kbd)
+    {
+        keyboard_flush_state();
+    }
+    if (fool)
+    {
+        event_set_focused(fool);
+        task_wake(fool);
+    }
+}
+
 /* Transfer focus when closing/destroying the focused window, returning modal
  * focus to its owner's window rather than a debug-stopped topmost child window. */
 static void _wm_transfer_focus_on_close(window_t *closing)
@@ -1209,13 +1043,23 @@ static void _wm_transfer_focus_on_close(window_t *closing)
     }
 
     /* No windows left -- return keyboard focus to Fool (task 1). */
-    task_t *fool = task_find(1);
-    if (fool)
+    _wm_focus_fool(true);
+}
+
+static void _wm_destroy_canvas(canvas_t **slot)
+{
+    canvas_t *c = *slot;
+    if (!c)
     {
-        keyboard_flush_state();
-        event_set_focused(fool);
-        task_wake(fool);
+        return;
     }
+    compositor_remove(c);
+    if (_wm_heap)
+    {
+        c->owner_heap = _wm_heap;
+    }
+    canvas_destroy(c);
+    *slot = (0);
 }
 
 void wm_destroy(window_t *win)
@@ -1229,29 +1073,8 @@ void wm_destroy(window_t *win)
     dbg_hex32(win->id);
     dbg_serial("\r\n");
 
-    if (win->canvas)
-    {
-        compositor_remove(win->canvas);
-        heap_free(_wm_heap, win->canvas->buf);
-        if (win->canvas->back_buf)
-        {
-            heap_free(_wm_heap, win->canvas->back_buf);
-        }
-        heap_free(_wm_heap, win->canvas);
-        win->canvas = (0);
-    }
-
-    if (win->deco)
-    {
-        compositor_remove(win->deco);
-        heap_free(_wm_heap, win->deco->buf);
-        if (win->deco->back_buf)
-        {
-            heap_free(_wm_heap, win->deco->back_buf);
-        }
-        heap_free(_wm_heap, win->deco);
-        win->deco = (0);
-    }
+    _wm_destroy_canvas(&win->canvas);
+    _wm_destroy_canvas(&win->deco);
 
     /* clear owner task's primary window if it points to this window */
     {
@@ -1325,16 +1148,7 @@ void wm_destroy(window_t *win)
 
 void wm_destroy_for_task(uint32_t task_id)
 {
-    window_t *w = _wm.window_list;
-    while (w)
-    {
-        window_t *next = w->next;
-        if (w->owner_task_id == task_id)
-        {
-            wm_destroy(w);
-        }
-        w = next;
-    }
+    wm_destroy_for_task_except(task_id, (0));
 }
 
 void wm_destroy_for_task_except(uint32_t task_id, window_t *keep)
@@ -1804,13 +1618,7 @@ void wm_focus_next(void)
         wm_render_decorations(cur);
         _wm.focus = (0);
         cycling = false;
-        keyboard_flush_state();
-        task_t *fool = task_find(1);
-        if (fool)
-        {
-            event_set_focused(fool);
-            task_wake(fool);
-        }
+        _wm_focus_fool(true);
         compositor_wake();
     }
 }
@@ -1894,67 +1702,43 @@ static int _in_title_bar(window_t *win, int32_t x, int32_t y)
     }
 
     return (x >= win->x && x < win->x + win->w &&
-            y >= win->y && y < win->y + TITLE_BAR_H);
+            y >= win->y && y < (int32_t)(win->y + TITLE_BAR_H));
 }
 
-/* returns true if (x,y) is on the close button */
-static int _on_close_btn(window_t *win, int32_t x, int32_t y)
+/* returns the WF_CAN_* flag of the titlebar button at (x,y), or 0 if none */
+static uint16_t _hit_title_btn(window_t *win, int32_t x, int32_t y)
 {
     if (!_in_title_bar(win, x, y))
     {
         return 0;
     }
-    int32_t btn_x = win->x + _button_x(win, WF_CAN_CLOSE);
-    uint32_t btn_y = win->y + (TITLE_BAR_H - BTN_SIZE) / 2;
 
-    if (btn_x < win->x)
+    int32_t btn_y = (int32_t)win->y + (int32_t)(TITLE_BAR_H - BTN_SIZE) / 2;
+    if (y < btn_y || y >= btn_y + (int32_t)BTN_SIZE)
     {
         return 0;
     }
 
-    return (x >= btn_x && x < btn_x + BTN_SIZE &&
-            y >= (int32_t)btn_y && y < (int32_t)(btn_y + BTN_SIZE));
-}
-
-/* returns true if (x,y) is on the maximize/restore button */
-static int _on_max_btn(window_t *win, int32_t x, int32_t y)
-{
-    if (!_in_title_bar(win, x, y))
+    int slot = 0;
+    for (int i = 0; i < 3; i++)
     {
-        return 0;
-    }
-    int32_t btn_x = win->x + _button_x(win, WF_CAN_MAXIMIZE);
-    uint32_t btn_y = win->y + (TITLE_BAR_H - BTN_SIZE) / 2;
-
-    if (btn_x < win->x)
-    {
-        return 0;
-    }
-
-    return (x >= btn_x && x < btn_x + BTN_SIZE &&
-            y >= (int32_t)btn_y && y < (int32_t)(btn_y + BTN_SIZE));
-}
-
-static int _on_min_btn(window_t *win, int32_t x, int32_t y)
-{
-    int32_t btn_x;
-    uint32_t btn_y;
-
-    if (!_in_title_bar(win, x, y))
-    {
-        return 0;
+        if (!(win->flags & _wm_buttons[i].cap_flag))
+        {
+            continue;
+        }
+        int32_t rel_x = _button_slot_x(win, slot++);
+        if (rel_x < 0)
+        {
+            continue;
+        }
+        int32_t btn_x = (int32_t)win->x + rel_x;
+        if (x >= btn_x && x < btn_x + (int32_t)BTN_SIZE)
+        {
+            return _wm_buttons[i].cap_flag;
+        }
     }
 
-    btn_x = win->x + _button_x(win, WF_CAN_MINIMIZE);
-    btn_y = win->y + (TITLE_BAR_H - BTN_SIZE) / 2;
-
-    if (btn_x < win->x)
-    {
-        return 0;
-    }
-
-    return (x >= btn_x && x < btn_x + BTN_SIZE &&
-            y >= (int32_t)btn_y && y < (int32_t)(btn_y + BTN_SIZE));
+    return 0;
 }
 
 /* detect edge grab zone -- returns bitmask of EDGE_LEFT/RIGHT/TOP/BOTTOM */
@@ -1998,6 +1782,102 @@ static window_t *_find_modal_for_task(uint32_t task_id)
         }
     }
     return (0);
+}
+
+/* ---- wm_entry helpers ---- */
+
+static void _wm_begin_resize(window_t *win, uint8_t edge, int32_t mx, int32_t my)
+{
+    _wm.resize.active  = 1;
+    _wm.resize.target  = win;
+    _wm.resize.edge    = edge;
+    _wm.resize.start_x = (int16_t)mx;
+    _wm.resize.start_y = (int16_t)my;
+    _wm.resize.orig_x  = win->x;
+    _wm.resize.orig_y  = win->y;
+    _wm.resize.orig_w  = win->w;
+    _wm.resize.orig_h  = win->h;
+}
+
+static void _wm_forward_mouse_button(const event_t *ev, int32_t x, int32_t y, bool to_topbar)
+{
+    event_t fwd = *ev;
+    fwd.mouse_button.x = (int16_t)x;
+    fwd.mouse_button.y = (int16_t)y;
+    fwd.mouse_button.modifiers = keyboard_get_modifiers();
+    if (to_topbar)
+    {
+        event_post_topbar(&fwd);
+    }
+    else
+    {
+        event_post_focused(&fwd);
+    }
+}
+
+static void _wm_notify_resized(window_t *win, uint32_t win_id, uint32_t reply_tid)
+{
+    uint16_t rw = 0;
+    uint16_t rh = 0;
+    uint32_t notify_tid = reply_tid;
+
+    if (win)
+    {
+        rw = win->w;
+        rh = _window_is_borderless(win)
+           ? win->h
+           : ((win->h > TITLE_BAR_H) ? (uint16_t)(win->h - TITLE_BAR_H) : 1);
+        if (!notify_tid)
+        {
+            notify_tid = win->owner_task_id;
+        }
+    }
+    if (!notify_tid)
+    {
+        return;
+    }
+    task_t *owner = task_find(notify_tid);
+    if (owner)
+    {
+        msg_post(owner, MSG_WM_WINDOW_RESIZED,
+                 (int64_t)win_id,
+                 ((int64_t)rw << 16) | (int64_t)rh);
+    }
+}
+
+static void _wm_reply_ack(uint32_t reply_tid, uint32_t win_id)
+{
+    if (!reply_tid)
+    {
+        return;
+    }
+    task_t *req = task_find(reply_tid);
+    if (req)
+    {
+        msg_post(req, MSG_WM_WINDOW_ACK, (int64_t)win_id, 0);
+    }
+}
+
+static void _wm_reply_created(uint32_t owner_id, window_t *win, bool bind_owner)
+{
+    task_t *req = task_find(owner_id);
+    if (!req)
+    {
+        return;
+    }
+    int64_t win_ptr    = win ? (int64_t)(uint64_t)win : 0;
+    int64_t canvas_ptr = win ? (int64_t)(uint64_t)win->canvas : 0;
+    if (bind_owner && win && owner_id != 1)
+    {
+        bool prev_dead = (req->window != (0) &&
+                          ((req->window->flags & WF_CLOSE_REQUESTED) ||
+                           !(req->window->flags & WF_VISIBLE)));
+        if (req->window == (0) || prev_dead)
+        {
+            req->window = win;
+        }
+    }
+    msg_post(req, MSG_WM_WINDOW_CREATED, win_ptr, canvas_ptr);
 }
 
 /* ==================================================================== */
@@ -2133,7 +2013,7 @@ void wm_entry(void)
                 }
                 /* nh is frame height from drag; wm_resize expects client height */
                 wm_resize(rwin, (uint16_t)nw,
-                          (uint16_t)(nh > TITLE_BAR_H ? nh - TITLE_BAR_H : 1));
+                          (uint16_t)(nh > (int32_t)TITLE_BAR_H ? nh - (int32_t)TITLE_BAR_H : 1));
             }
 
             /* forward mouse move to focused task so MOSL games can track it */
@@ -2150,11 +2030,7 @@ void wm_entry(void)
         {
             if (_wm_capture_valid())
             {
-                event_t fwd = ev;
-                fwd.mouse_button.x = (int16_t)_wm.mouse_x;
-                fwd.mouse_button.y = (int16_t)_wm.mouse_y;
-                fwd.mouse_button.modifiers = keyboard_get_modifiers();
-                event_post_focused(&fwd);
+                _wm_forward_mouse_button(&ev, _wm.mouse_x, _wm.mouse_y, false);
                 break;
             }
 
@@ -2192,11 +2068,7 @@ void wm_entry(void)
                     my < (int32_t)FONT_CELL_H &&
                     !_fullscreen_covers(mx, my))
                 {
-                    event_t fwd = ev;
-                    fwd.mouse_button.x = (int16_t)mx;
-                    fwd.mouse_button.y = (int16_t)my;
-                    fwd.mouse_button.modifiers = keyboard_get_modifiers();
-                    event_post_topbar(&fwd);
+                    _wm_forward_mouse_button(&ev, mx, my, true);
                     break;
                 }
 
@@ -2211,19 +2083,14 @@ void wm_entry(void)
                     }
                     /* unfocus all windows, return to Fool */
                     _wm_release_capture();
+                    bool had_focus = (_wm.focus != (0));
                     if (_wm.focus)
                     {
                         _wm.focus->flags &= ~WF_FOCUSED;
                         wm_render_decorations(_wm.focus);
                         _wm.focus = (0);
-                        keyboard_flush_state();
                     }
-                    task_t *fool = task_find(1);
-                    if (fool)
-                    {
-                        event_set_focused(fool);
-                        task_wake(fool);
-                    }
+                    _wm_focus_fool(had_focus);
                     break;
                 }
 
@@ -2239,9 +2106,11 @@ void wm_entry(void)
                     }
                 }
 
+                uint16_t hit_btn = _hit_title_btn(hit, mx, my);
+
                 /* Restore the collapsed bar before recomputing button geometry.
                  * A close click must still target the collapsed bar itself. */
-                if (_window_is_minimized(hit) && !_on_close_btn(hit, mx, my))
+                if (_window_is_minimized(hit) && hit_btn != WF_CAN_CLOSE)
                 {
                     wm_focus(hit);
                     break;
@@ -2253,7 +2122,7 @@ void wm_entry(void)
                 }
 
                 /* check decoration button clicks */
-                if (_on_close_btn(hit, mx, my))
+                if (hit_btn == WF_CAN_CLOSE)
                 {
                     /* modal windows: signal done, hide, notify owner (caller destroys via win_modal_result) */
                     if (hit->flags & WF_MODAL)
@@ -2305,7 +2174,7 @@ void wm_entry(void)
                     break;
                 }
 
-                if (_on_min_btn(hit, mx, my))
+                if (hit_btn == WF_CAN_MINIMIZE)
                 {
                     if (hit->flags & WF_MINIMIZED)
                     {
@@ -2318,22 +2187,10 @@ void wm_entry(void)
                     break;
                 }
 
-                if (_on_max_btn(hit, mx, my))
+                if (hit_btn == WF_CAN_MAXIMIZE)
                 {
                     wm_maximize_toggle(hit);
-                    /* notify owner task of new client dimensions */
-                    {
-                        uint16_t client_h = (hit->h > TITLE_BAR_H)
-                                          ? (hit->h - TITLE_BAR_H) : 1;
-                        task_t *owner = task_find(hit->owner_task_id);
-                        if (owner)
-                        {
-                            msg_post(owner, MSG_WM_WINDOW_RESIZED,
-                                     (int64_t)hit->id,
-                                     ((int64_t)hit->w << 16) |
-                                     (int64_t)client_h);
-                        }
-                    }
+                    _wm_notify_resized(hit, hit->id, 0);
                     break;
                 }
 
@@ -2341,15 +2198,7 @@ void wm_entry(void)
                 uint8_t top_edge = _detect_edge(hit, mx, my);
                 if ((top_edge & EDGE_TOP) && my < (int32_t)hit->y + 4)
                 {
-                    _wm.resize.active  = 1;
-                    _wm.resize.target  = hit;
-                    _wm.resize.edge    = top_edge;
-                    _wm.resize.start_x = (int16_t)mx;
-                    _wm.resize.start_y = (int16_t)my;
-                    _wm.resize.orig_x  = hit->x;
-                    _wm.resize.orig_y  = hit->y;
-                    _wm.resize.orig_w  = hit->w;
-                    _wm.resize.orig_h  = hit->h;
+                    _wm_begin_resize(hit, top_edge, mx, my);
                     break;
                 }
 
@@ -2369,54 +2218,26 @@ void wm_entry(void)
                 uint8_t edge = _detect_edge(hit, mx, my);
                 if (edge)
                 {
-                    _wm.resize.active  = 1;
-                    _wm.resize.target  = hit;
-                    _wm.resize.edge    = edge;
-                    _wm.resize.start_x = (int16_t)mx;
-                    _wm.resize.start_y = (int16_t)my;
-                    _wm.resize.orig_x  = hit->x;
-                    _wm.resize.orig_y  = hit->y;
-                    _wm.resize.orig_w  = hit->w;
-                    _wm.resize.orig_h  = hit->h;
+                    _wm_begin_resize(hit, edge, mx, my);
                     break;
                 }
 
                 /* client area click -- forward to owning task */
-                {
-                    event_t fwd = ev;
-                    fwd.mouse_button.x = (int16_t)mx;
-                    fwd.mouse_button.y = (int16_t)my;
-                    fwd.mouse_button.modifiers = keyboard_get_modifiers();
-                    event_post_focused(&fwd);
-                }
+                _wm_forward_mouse_button(&ev, mx, my, false);
             }
             else
             {
                 /* mouse-up: end drag or resize */
                 if (_wm.resize.active && _wm.resize.target)
                 {
-                    /* notify owner task of new client dimensions */
                     window_t *rw = _wm.resize.target;
-                    uint16_t client_h = (rw->h > TITLE_BAR_H) ? (rw->h - TITLE_BAR_H) : 1;
-                    task_t *owner = task_find(rw->owner_task_id);
-                    if (owner)
-                    {
-                        msg_post(owner, MSG_WM_WINDOW_RESIZED,
-                                 (int64_t)rw->id,
-                                 ((int64_t)rw->w << 16) | (int64_t)client_h);
-                    }
+                    _wm_notify_resized(rw, rw->id, 0);
                 }
                 _wm.drag.active = 0;
                 _wm.resize.active = 0;
 
                 /* forward mouse-up to focused task */
-                {
-                    event_t fwd = ev;
-                    fwd.mouse_button.x = (int16_t)_wm.mouse_x;
-                    fwd.mouse_button.y = (int16_t)_wm.mouse_y;
-                    fwd.mouse_button.modifiers = keyboard_get_modifiers();
-                    event_post_focused(&fwd);
-                }
+                _wm_forward_mouse_button(&ev, _wm.mouse_x, _wm.mouse_y, false);
             }
             break;
         }
@@ -2438,44 +2259,28 @@ void wm_entry(void)
         {
             int64_t code = ev.msg.code;
 
-            if (code == MSG_WM_CREATE_WINDOW)
+            if (code == MSG_WM_CREATE_WINDOW || code == MSG_WM_OPEN_WINDOW)
             {
-                uint32_t owner_id = (uint32_t)ev.msg.arg1;
-                uint16_t req_w    = (uint16_t)(ev.msg.arg2 >> 16);
-                uint16_t req_h    = (uint16_t)(ev.msg.arg2 & 0xFFFF);
-                window_t *win = wm_create(owner_id, req_w, req_h);
+                uint32_t owner_id;
+                window_t *win;
 
-                /* auto-focus unless a modal dialog currently owns focus */
-                if (win && !(_wm.focus && (_wm.focus->flags & WF_MODAL)))
+                if (code == MSG_WM_CREATE_WINDOW)
                 {
-                    wm_focus(win);
+                    owner_id = (uint32_t)ev.msg.arg1;
+                    uint16_t req_w = (uint16_t)(ev.msg.arg2 >> 16);
+                    uint16_t req_h = (uint16_t)(ev.msg.arg2 & 0xFFFF);
+                    win = wm_create(owner_id, req_w, req_h);
                 }
-
-                /* respond to requesting task */
-                task_t *req = task_find(owner_id);
-                if (req)
+                else
                 {
-                    int64_t win_ptr = win ? (int64_t)(uint64_t)win : 0;
-                    int64_t canvas_ptr = win ? (int64_t)(uint64_t)win->canvas : 0;
-                    bool prev_dead = (req->window != (0) &&
-                                      ((req->window->flags & WF_CLOSE_REQUESTED) ||
-                                       !(req->window->flags & WF_VISIBLE)));
-                    if (win && owner_id != 1 && (req->window == (0) || prev_dead))
-                    {
-                        req->window = win;
-                    }
-                    msg_post(req, MSG_WM_WINDOW_CREATED, win_ptr, canvas_ptr);
+                    owner_id       = (uint32_t)((uint64_t)ev.msg.arg1 & 0xFFFFFFFFULL);
+                    uint16_t style = (uint16_t)(((uint64_t)ev.msg.arg1 >> 32) & 0xFFFFULL);
+                    uint16_t req_x = (uint16_t)(((uint64_t)ev.msg.arg2 >> 48) & 0xFFFFULL);
+                    uint16_t req_y = (uint16_t)(((uint64_t)ev.msg.arg2 >> 32) & 0xFFFFULL);
+                    uint16_t req_w = (uint16_t)(((uint64_t)ev.msg.arg2 >> 16) & 0xFFFFULL);
+                    uint16_t req_h = (uint16_t)((uint64_t)ev.msg.arg2 & 0xFFFFULL);
+                    win = wm_create_open(owner_id, req_x, req_y, req_w, req_h, style);
                 }
-            }
-            else if (code == MSG_WM_OPEN_WINDOW)
-            {
-                uint32_t owner_id = (uint32_t)((uint64_t)ev.msg.arg1 & 0xFFFFFFFFULL);
-                uint16_t style    = (uint16_t)(((uint64_t)ev.msg.arg1 >> 32) & 0xFFFFULL);
-                uint16_t req_x    = (uint16_t)(((uint64_t)ev.msg.arg2 >> 48) & 0xFFFFULL);
-                uint16_t req_y    = (uint16_t)(((uint64_t)ev.msg.arg2 >> 32) & 0xFFFFULL);
-                uint16_t req_w    = (uint16_t)(((uint64_t)ev.msg.arg2 >> 16) & 0xFFFFULL);
-                uint16_t req_h    = (uint16_t)((uint64_t)ev.msg.arg2 & 0xFFFFULL);
-                window_t *win = wm_create_open(owner_id, req_x, req_y, req_w, req_h, style);
 
                 /* popups may focus above an active modal; ordinary windows do not steal modal focus */
                 if (win && (!(_wm.focus && (_wm.focus->flags & WF_MODAL)) || _window_is_popup(win)))
@@ -2483,20 +2288,7 @@ void wm_entry(void)
                     wm_focus(win);
                 }
 
-                task_t *req = task_find(owner_id);
-                if (req)
-                {
-                    int64_t win_ptr = win ? (int64_t)(uint64_t)win : 0;
-                    int64_t canvas_ptr = win ? (int64_t)(uint64_t)win->canvas : 0;
-                    bool prev_dead = (req->window != (0) &&
-                                      ((req->window->flags & WF_CLOSE_REQUESTED) ||
-                                       !(req->window->flags & WF_VISIBLE)));
-                    if (win && owner_id != 1 && (req->window == (0) || prev_dead))
-                    {
-                        req->window = win;
-                    }
-                    msg_post(req, MSG_WM_WINDOW_CREATED, win_ptr, canvas_ptr);
-                }
+                _wm_reply_created(owner_id, win, true);
             }
             else if (code == MSG_WM_CREATE_MODAL_WINDOW)
             {
@@ -2505,44 +2297,21 @@ void wm_entry(void)
                 uint16_t req_h    = (uint16_t)(ev.msg.arg2 & 0xFFFF);
                 window_t *win = wm_create_modal(owner_id, req_w, req_h, (0));
 
-                /* respond to requesting task */
-                task_t *req = task_find(owner_id);
-                if (req)
-                {
-                    int64_t win_ptr = win ? (int64_t)(uint64_t)win : 0;
-                    int64_t canvas_ptr = win ? (int64_t)(uint64_t)win->canvas : 0;
-                    msg_post(req, MSG_WM_WINDOW_CREATED, win_ptr, canvas_ptr);
-                }
+                _wm_reply_created(owner_id, win, false);
             }
             else if (code == MSG_WM_DESTROY_WINDOW)
             {
                 uint32_t win_id    = (uint32_t)ev.msg.arg1;
                 uint32_t reply_tid = (uint32_t)ev.msg.arg2;
-                window_t *win = wm_find(win_id);
-                wm_destroy(win);
-                if (reply_tid)
-                {
-                    task_t *req = task_find(reply_tid);
-                    if (req)
-                    {
-                        msg_post(req, MSG_WM_WINDOW_ACK, (int64_t)win_id, 0);
-                    }
-                }
+                wm_destroy(wm_find(win_id));
+                _wm_reply_ack(reply_tid, win_id);
             }
             else if (code == MSG_WM_FOCUS_WINDOW)
             {
                 uint32_t win_id    = (uint32_t)ev.msg.arg1;
                 uint32_t reply_tid = (uint32_t)ev.msg.arg2;
-                window_t *win = wm_find(win_id);
-                wm_focus(win);
-                if (reply_tid)
-                {
-                    task_t *req = task_find(reply_tid);
-                    if (req)
-                    {
-                        msg_post(req, MSG_WM_WINDOW_ACK, (int64_t)win_id, 0);
-                    }
-                }
+                wm_focus(wm_find(win_id));
+                _wm_reply_ack(reply_tid, win_id);
             }
             else if (code == MSG_WM_MOVE_WINDOW)
             {
@@ -2550,48 +2319,24 @@ void wm_entry(void)
                 uint32_t reply_tid = (uint32_t)((uint64_t)ev.msg.arg1 >> 32);
                 uint16_t nx        = (uint16_t)((uint64_t)ev.msg.arg2 >> 16);
                 uint16_t ny        = (uint16_t)((uint64_t)ev.msg.arg2 & 0xFFFF);
-                window_t *win = wm_find(win_id);
-                wm_move(win, nx, ny);
-                if (reply_tid)
-                {
-                    task_t *req = task_find(reply_tid);
-                    if (req)
-                    {
-                        msg_post(req, MSG_WM_WINDOW_ACK, (int64_t)win_id, 0);
-                    }
-                }
+                wm_move(wm_find(win_id), nx, ny);
+                _wm_reply_ack(reply_tid, win_id);
             }
             else if (code == MSG_WM_SET_TOPMOST)
             {
                 uint32_t win_id    = (uint32_t)((uint64_t)ev.msg.arg1 & 0xFFFFFFFFULL);
                 uint32_t reply_tid = (uint32_t)((uint64_t)ev.msg.arg1 >> 32);
                 int      enabled   = (int)ev.msg.arg2;
-                window_t *win = wm_find(win_id);
-                wm_set_always_on_top(win, enabled);
-                if (reply_tid)
-                {
-                    task_t *req = task_find(reply_tid);
-                    if (req)
-                    {
-                        msg_post(req, MSG_WM_WINDOW_ACK, (int64_t)win_id, 0);
-                    }
-                }
+                wm_set_always_on_top(wm_find(win_id), enabled);
+                _wm_reply_ack(reply_tid, win_id);
             }
             else if (code == MSG_WM_SET_MOUSE_CAPTURE)
             {
                 uint32_t win_id    = (uint32_t)((uint64_t)ev.msg.arg1 & 0xFFFFFFFFULL);
                 uint32_t reply_tid = (uint32_t)((uint64_t)ev.msg.arg1 >> 32);
                 int      enabled   = (int)ev.msg.arg2;
-                window_t *win = wm_find(win_id);
-                wm_set_mouse_capture(win, enabled);
-                if (reply_tid)
-                {
-                    task_t *req = task_find(reply_tid);
-                    if (req)
-                    {
-                        msg_post(req, MSG_WM_WINDOW_ACK, (int64_t)win_id, 0);
-                    }
-                }
+                wm_set_mouse_capture(wm_find(win_id), enabled);
+                _wm_reply_ack(reply_tid, win_id);
             }
             else if (code == MSG_WM_RESIZE_WINDOW)
             {
@@ -2601,31 +2346,7 @@ void wm_entry(void)
                 uint16_t new_h     = (uint16_t)((uint64_t)ev.msg.arg2 & 0xFFFF);
                 window_t *win      = wm_find(win_id);
                 wm_resize(win, new_w, new_h);
-
-                /* notify owner/requester task of new dimensions (or unblock if destroyed) */
-                uint16_t rw = 0, rh = 0;
-                uint32_t notify_tid = reply_tid;
-                if (win)
-                {
-                    rw = win->w;
-                    rh = _window_is_borderless(win)
-                       ? win->h
-                       : ((win->h > TITLE_BAR_H) ? (win->h - TITLE_BAR_H) : 1);
-                    if (!notify_tid)
-                    {
-                        notify_tid = win->owner_task_id;
-                    }
-                }
-                if (notify_tid)
-                {
-                    task_t *owner = task_find(notify_tid);
-                    if (owner)
-                    {
-                        msg_post(owner, MSG_WM_WINDOW_RESIZED,
-                                 (int64_t)win_id,
-                                 ((int64_t)rw << 16) | (int64_t)rh);
-                    }
-                }
+                _wm_notify_resized(win, win_id, reply_tid);
             }
             break;
         }

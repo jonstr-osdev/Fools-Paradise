@@ -10,6 +10,9 @@
 #include "ui/ui.h"
 #include "video/canvas.h"
 #include "video/color.h"
+#include "video/wm.h"
+#include "video/win_api.h"
+#include "task/task.h"
 #include "drivers/keyboard.h"
 #include "stdlib/string.h"
 #include "stdlib/stdlib.h"
@@ -44,20 +47,26 @@ static int _hit(ui_widget_t *w, int16_t mx, int16_t my)
 /*  draw helpers                                                         */
 /* ==================================================================== */
 
+static void _draw_bordered_box(canvas_t *c, int16_t x, int16_t y,
+                               uint16_t w, uint16_t h,
+                               uint32_t bg, uint8_t focused)
+{
+    uint32_t border = focused ? UI_COL_FOCUS_BORDER : UI_COL_BORDER;
+
+    canvas_fill_rect(c, (uint32_t)x, (uint32_t)y, w, h, bg);
+    canvas_rect(c, (uint32_t)x, (uint32_t)y, w, h, border);
+}
+
 static void _draw_label(canvas_t *c, ui_widget_t *w, uint32_t panel_bg)
 {
     canvas_text_px(c, (uint32_t)w->x, (uint32_t)w->y, w->label.text,
                    w->label.fg, panel_bg);
 }
 
-static void _draw_button(canvas_t *c, ui_widget_t *w)
+static void _draw_button(canvas_t *c, ui_widget_t *w, uint32_t panel_bg)
 {
-    uint32_t border = w->focused ? UI_COL_FOCUS_BORDER : UI_COL_BORDER;
-
-    canvas_fill_rect(c, (uint32_t)w->x, (uint32_t)w->y,
-                     w->w, w->h, w->button.bg);
-    canvas_rect(c, (uint32_t)w->x, (uint32_t)w->y,
-                w->w, w->h, border);
+    (void)panel_bg;
+    _draw_bordered_box(c, w->x, w->y, w->w, w->h, w->button.bg, w->focused);
 
     uint16_t tw = (uint16_t)(strlen(w->button.text) * UI_GLYPH_W);
     int16_t tx = w->x + (int16_t)((w->w - tw) / 2);
@@ -70,16 +79,13 @@ static void _draw_button(canvas_t *c, ui_widget_t *w)
                    w->button.fg, w->button.bg);
 }
 
-static void _draw_textinput(canvas_t *c, ui_widget_t *w)
+static void _draw_textinput(canvas_t *c, ui_widget_t *w, uint32_t panel_bg)
 {
-    uint32_t border = w->focused ? UI_COL_FOCUS_BORDER : UI_COL_BORDER;
+    (void)panel_bg;
+    _draw_bordered_box(c, w->x, w->y, w->w, w->h, w->textinput.bg, w->focused);
 
-    canvas_fill_rect(c, (uint32_t)w->x, (uint32_t)w->y,
-                     w->w, w->h, w->textinput.bg);
-    canvas_rect(c, (uint32_t)w->x, (uint32_t)w->y,
-                w->w, w->h, border);
-
-    uint16_t inner_w = w->w - 2 * UI_BORDER_WIDTH - 2 * UI_PAD;
+    uint16_t pad_x = 2 * UI_BORDER_WIDTH + 2 * UI_PAD;
+    uint16_t inner_w = (w->w > pad_x) ? (uint16_t)(w->w - pad_x) : 0;
     uint16_t vis_chars = inner_w / UI_GLYPH_W;
     uint16_t text_x = (uint16_t)w->x + UI_BORDER_WIDTH + UI_PAD;
     uint16_t text_y = (uint16_t)w->y + UI_BORDER_WIDTH + UI_PAD;
@@ -109,20 +115,17 @@ static void _draw_textinput(canvas_t *c, ui_widget_t *w)
     }
 }
 
-static void _draw_listbox(canvas_t *c, ui_widget_t *w)
+static void _draw_listbox(canvas_t *c, ui_widget_t *w, uint32_t panel_bg)
 {
-    uint32_t border = w->focused ? UI_COL_FOCUS_BORDER : UI_COL_BORDER;
-
-    canvas_fill_rect(c, (uint32_t)w->x, (uint32_t)w->y,
-                     w->w, w->h, w->listbox.bg);
-    canvas_rect(c, (uint32_t)w->x, (uint32_t)w->y,
-                w->w, w->h, border);
+    (void)panel_bg;
+    _draw_bordered_box(c, w->x, w->y, w->w, w->h, w->listbox.bg, w->focused);
 
     uint16_t row_x = (uint16_t)w->x + UI_BORDER_WIDTH + UI_PAD;
     uint16_t row_y = (uint16_t)w->y + UI_BORDER_WIDTH;
     uint16_t vis = w->listbox.visible_rows;
     uint16_t scroll = w->listbox.scroll;
-    uint16_t row_w = w->w - 2 * UI_BORDER_WIDTH;
+    uint16_t row_w = (w->w > 2 * UI_BORDER_WIDTH) ? (uint16_t)(w->w - 2 * UI_BORDER_WIDTH) : 0;
+    uint16_t max_chars = (row_w > 2 * UI_PAD) ? (uint16_t)((row_w - 2 * UI_PAD) / UI_GLYPH_W) : 0;
 
     for (uint16_t i = 0; i < vis && (scroll + i) < w->listbox.count; i++)
     {
@@ -139,7 +142,6 @@ static void _draw_listbox(canvas_t *c, ui_widget_t *w)
         }
 
         const char *item = w->listbox.items[idx];
-        uint16_t max_chars = (row_w - 2 * UI_PAD) / UI_GLYPH_W;
         for (uint16_t j = 0; j < max_chars && item[j]; j++)
         {
             canvas_glyph_px(c, row_x + j * UI_GLYPH_W,
@@ -149,14 +151,10 @@ static void _draw_listbox(canvas_t *c, ui_widget_t *w)
     }
 }
 
-static void _draw_textarea(canvas_t *c, ui_widget_t *w)
+static void _draw_textarea(canvas_t *c, ui_widget_t *w, uint32_t panel_bg)
 {
-    uint32_t border = w->focused ? UI_COL_FOCUS_BORDER : UI_COL_BORDER;
-
-    canvas_fill_rect(c, (uint32_t)w->x, (uint32_t)w->y,
-                     w->w, w->h, w->textarea.bg);
-    canvas_rect(c, (uint32_t)w->x, (uint32_t)w->y,
-                w->w, w->h, border);
+    (void)panel_bg;
+    _draw_bordered_box(c, w->x, w->y, w->w, w->h, w->textarea.bg, w->focused);
 
     if (!w->textarea.text)
     {
@@ -165,7 +163,8 @@ static void _draw_textarea(canvas_t *c, ui_widget_t *w)
 
     uint16_t vis = w->textarea.visible_rows;
     uint16_t scroll = w->textarea.scroll;
-    uint16_t max_chars = (w->w - 2 * UI_BORDER_WIDTH - 2 * UI_PAD) / UI_GLYPH_W;
+    uint16_t pad_x = 2 * UI_BORDER_WIDTH + 2 * UI_PAD;
+    uint16_t max_chars = (w->w > pad_x) ? (uint16_t)((w->w - pad_x) / UI_GLYPH_W) : 0;
     uint16_t text_x = (uint16_t)w->x + UI_BORDER_WIDTH + UI_PAD;
     uint16_t text_y = (uint16_t)w->y + UI_BORDER_WIDTH;
 
@@ -283,17 +282,17 @@ static void _slider_track_rect(const ui_widget_t *w, int16_t *tx, int16_t *ty,
 
 static void _draw_slider(canvas_t *c, ui_widget_t *w, uint32_t panel_bg)
 {
-    uint32_t border = w->focused ? UI_COL_FOCUS_BORDER : UI_COL_BORDER;
     int16_t tx = 0;
     int16_t ty = 0;
     uint16_t tw = 0;
     uint16_t th = 0;
     char vbuf[32];
+    int is_vert = (w->slider.orientation == UI_SLIDER_VERTICAL);
 
     _slider_track_rect(w, &tx, &ty, &tw, &th);
     snprintf(vbuf, sizeof(vbuf), "%d%s", (int)w->slider.value, w->slider.suffix);
 
-    if (w->slider.orientation == UI_SLIDER_VERTICAL)
+    if (is_vert)
     {
         if (w->slider.label[0] != '\0' && w->h >= (uint16_t)(UI_GLYPH_H * 2 + 12))
         {
@@ -307,55 +306,8 @@ static void _draw_slider(canvas_t *c, ui_widget_t *w, uint32_t panel_bg)
             _draw_text_clipped(c, vx, (uint16_t)(w->y + w->h - UI_GLYPH_H), w->w,
                                vbuf, w->slider.fg, panel_bg);
         }
-
-        if (tw >= 2 && th >= 2)
-        {
-            canvas_fill_rect(c, (uint32_t)tx, (uint32_t)ty, tw, th, w->slider.bg);
-            canvas_rect(c, (uint32_t)tx, (uint32_t)ty, tw, th, border);
-
-            uint16_t inner_h = (uint16_t)(th - 2);
-            uint16_t fill_h = 0;
-            int64_t span = (int64_t)w->slider.max - (int64_t)w->slider.min;
-            if (span > 0 && inner_h > 0)
-            {
-                int64_t off = (int64_t)w->slider.value - (int64_t)w->slider.min;
-                if (off < 0)
-                {
-                    off = 0;
-                }
-                if (off > span)
-                {
-                    off = span;
-                }
-                fill_h = (uint16_t)((off * (int64_t)inner_h) / span);
-            }
-
-            if (fill_h > 0 && tw > 2)
-            {
-                uint32_t fy = (uint32_t)(ty + th - 1 - fill_h);
-                canvas_fill_rect(c, (uint32_t)(tx + 1), fy, (uint32_t)(tw - 2), fill_h,
-                                 w->slider.fill_col);
-            }
-
-            if (tw > 2 && inner_h >= 2)
-            {
-                int32_t thumb_y = (int32_t)(ty + th - 1 - fill_h);
-                if (thumb_y < ty + 1)
-                {
-                    thumb_y = ty + 1;
-                }
-                if (thumb_y > ty + th - 3)
-                {
-                    thumb_y = ty + th - 3;
-                }
-                canvas_fill_rect(c, (uint32_t)(tx + 1), (uint32_t)thumb_y,
-                                 (uint32_t)(tw - 2), 2, COL_WHITE);
-            }
-        }
-        return;
     }
-
-    if (w->slider.label[0] != '\0' && w->h >= (uint16_t)(UI_GLYPH_H + 8))
+    else if (w->slider.label[0] != '\0' && w->h >= (uint16_t)(UI_GLYPH_H + 8))
     {
         uint16_t vw = (uint16_t)(strlen(vbuf) * UI_GLYPH_W);
         uint16_t vx = (vw < w->w) ? (uint16_t)(w->x + w->w - vw) : (uint16_t)w->x;
@@ -369,43 +321,69 @@ static void _draw_slider(canvas_t *c, ui_widget_t *w, uint32_t panel_bg)
                            (uint16_t)(w->x + w->w - vx), vbuf, w->slider.fg, panel_bg);
     }
 
-    if (tw >= 2 && th >= 2)
+    if (tw < 2 || th < 2)
     {
-        canvas_fill_rect(c, (uint32_t)tx, (uint32_t)ty, tw, th, w->slider.bg);
-        canvas_rect(c, (uint32_t)tx, (uint32_t)ty, tw, th, border);
+        return;
+    }
 
-        uint16_t inner_w = (uint16_t)(tw - 2);
-        uint16_t fill_w = 0;
-        int64_t span = (int64_t)w->slider.max - (int64_t)w->slider.min;
-        if (span > 0 && inner_w > 0)
+    _draw_bordered_box(c, tx, ty, tw, th, w->slider.bg, w->focused);
+
+    uint16_t axis_len = is_vert ? (uint16_t)(th - 2) : (uint16_t)(tw - 2);
+    uint16_t cross_len = is_vert ? (uint16_t)(tw - 2) : (uint16_t)(th - 2);
+    uint16_t fill_len = 0;
+    int64_t span = (int64_t)w->slider.max - (int64_t)w->slider.min;
+    if (span > 0 && axis_len > 0)
+    {
+        int64_t off = (int64_t)w->slider.value - (int64_t)w->slider.min;
+        if (off < 0)
         {
-            int64_t off = (int64_t)w->slider.value - (int64_t)w->slider.min;
-            if (off < 0)
-            {
-                off = 0;
-            }
-            if (off > span)
-            {
-                off = span;
-            }
-            fill_w = (uint16_t)((off * (int64_t)inner_w) / span);
+            off = 0;
         }
+        if (off > span)
+        {
+            off = span;
+        }
+        fill_len = (uint16_t)((off * (int64_t)axis_len) / span);
+    }
 
-        if (fill_w > 0 && th > 2)
+    if (fill_len > 0 && cross_len > 0)
+    {
+        if (is_vert)
+        {
+            canvas_fill_rect(c, (uint32_t)(tx + 1), (uint32_t)(ty + th - 1 - fill_len),
+                             cross_len, fill_len, w->slider.fill_col);
+        }
+        else
         {
             canvas_fill_rect(c, (uint32_t)(tx + 1), (uint32_t)(ty + 1),
-                             fill_w, (uint32_t)(th - 2), w->slider.fill_col);
+                             fill_len, cross_len, w->slider.fill_col);
         }
+    }
 
-        if (th > 2 && inner_w >= 2)
+    if (cross_len > 0 && axis_len >= 2)
+    {
+        int32_t axis_start = is_vert ? (int32_t)(ty + 1) : (int32_t)(tx + 1);
+        int32_t thumb_pos = is_vert
+                          ? (int32_t)(ty + th - 1 - fill_len)
+                          : (int32_t)(tx + 1 + fill_len);
+        int32_t thumb_max = axis_start + (int32_t)axis_len - 2;
+        if (thumb_pos < axis_start)
         {
-            int32_t thumb_x = (int32_t)(tx + 1 + fill_w);
-            if (thumb_x > tx + tw - 3)
-            {
-                thumb_x = tx + tw - 3;
-            }
-            canvas_fill_rect(c, (uint32_t)thumb_x, (uint32_t)(ty + 1),
-                             2, (uint32_t)(th - 2), COL_WHITE);
+            thumb_pos = axis_start;
+        }
+        if (thumb_pos > thumb_max)
+        {
+            thumb_pos = thumb_max;
+        }
+        if (is_vert)
+        {
+            canvas_fill_rect(c, (uint32_t)(tx + 1), (uint32_t)thumb_pos,
+                             cross_len, 2, COL_WHITE);
+        }
+        else
+        {
+            canvas_fill_rect(c, (uint32_t)thumb_pos, (uint32_t)(ty + 1),
+                             2, cross_len, COL_WHITE);
         }
     }
 }
@@ -416,7 +394,8 @@ static void _draw_slider(canvas_t *c, ui_widget_t *w, uint32_t panel_bg)
 
 static void _ti_ensure_visible(ui_widget_t *w)
 {
-    uint16_t inner_w = w->w - 2 * UI_BORDER_WIDTH - 2 * UI_PAD;
+    uint16_t pad_x = 2 * UI_BORDER_WIDTH + 2 * UI_PAD;
+    uint16_t inner_w = (w->w > pad_x) ? (uint16_t)(w->w - pad_x) : 0;
     uint16_t vis = inner_w / UI_GLYPH_W;
     if (vis == 0)
     {
@@ -470,6 +449,29 @@ static int _ti_pos_in_readonly(ui_widget_t *w, uint16_t pos)
            pos < w->textinput.readonly_end;
 }
 
+static void _ti_delete_at(ui_widget_t *w, uint16_t pos)
+{
+    if (pos >= w->textinput.len || _ti_pos_in_readonly(w, pos))
+    {
+        return;
+    }
+    memmove(&w->textinput.buf[pos],
+            &w->textinput.buf[pos + 1],
+            w->textinput.len - pos - 1);
+    w->textinput.len--;
+    w->textinput.buf[w->textinput.len] = '\0';
+    if (pos < w->textinput.cursor)
+    {
+        w->textinput.cursor--;
+    }
+    if (_ti_has_readonly(w) && pos < w->textinput.readonly_start)
+    {
+        w->textinput.readonly_start--;
+        w->textinput.readonly_end--;
+    }
+    _ti_ensure_visible(w);
+}
+
 static int _key_textinput(ui_widget_t *w, const ev_key_t *k)
 {
     uint8_t sc = k->scancode;
@@ -509,22 +511,7 @@ static int _key_textinput(ui_widget_t *w, const ev_key_t *k)
     {
         if (w->textinput.cursor > 0)
         {
-            if (_ti_pos_in_readonly(w, w->textinput.cursor - 1))
-            {
-                return 1;
-            }
-            memmove(&w->textinput.buf[w->textinput.cursor - 1],
-                    &w->textinput.buf[w->textinput.cursor],
-                    w->textinput.len - w->textinput.cursor);
-            w->textinput.cursor--;
-            w->textinput.len--;
-            w->textinput.buf[w->textinput.len] = '\0';
-            if (_ti_has_readonly(w) && w->textinput.cursor < w->textinput.readonly_start)
-            {
-                w->textinput.readonly_start--;
-                w->textinput.readonly_end--;
-            }
-            _ti_ensure_visible(w);
+            _ti_delete_at(w, (uint16_t)(w->textinput.cursor - 1));
         }
         return 1;
     }
@@ -532,20 +519,7 @@ static int _key_textinput(ui_widget_t *w, const ev_key_t *k)
     {
         if (w->textinput.cursor < w->textinput.len)
         {
-            if (_ti_pos_in_readonly(w, w->textinput.cursor))
-            {
-                return 1;
-            }
-            memmove(&w->textinput.buf[w->textinput.cursor],
-                    &w->textinput.buf[w->textinput.cursor + 1],
-                    w->textinput.len - w->textinput.cursor - 1);
-            w->textinput.len--;
-            w->textinput.buf[w->textinput.len] = '\0';
-            if (_ti_has_readonly(w) && w->textinput.cursor < w->textinput.readonly_start)
-            {
-                w->textinput.readonly_start--;
-                w->textinput.readonly_end--;
-            }
+            _ti_delete_at(w, w->textinput.cursor);
         }
         return 1;
     }
@@ -763,40 +737,27 @@ static int32_t _slider_pos_to_value(const ui_widget_t *w, int16_t mx, int16_t my
 
     _slider_track_rect(w, &tx, &ty, &tw, &th);
 
-    if (w->slider.orientation == UI_SLIDER_VERTICAL)
-    {
-        if (th <= 2)
-        {
-            return w->slider.min;
-        }
-        int32_t inner_h = (int32_t)(th - 2);
-        int32_t rel = (int32_t)(ty + th - 2) - (int32_t)my;
-        if (rel <= 0)
-        {
-            return w->slider.min;
-        }
-        if (rel >= inner_h)
-        {
-            return w->slider.max;
-        }
-        return (int32_t)((int64_t)w->slider.min + ((int64_t)rel * span + (int64_t)(inner_h / 2)) / (int64_t)inner_h);
-    }
-
-    if (tw <= 2)
+    int is_vert = (w->slider.orientation == UI_SLIDER_VERTICAL);
+    uint16_t track_len = is_vert ? th : tw;
+    if (track_len <= 2)
     {
         return w->slider.min;
     }
-    int32_t inner_w = (int32_t)(tw - 2);
-    int32_t rel = (int32_t)mx - (int32_t)(tx + 1);
+
+    int32_t inner = (int32_t)(track_len - 2);
+    int32_t rel = is_vert
+                ? ((int32_t)(ty + th - 2) - (int32_t)my)
+                : ((int32_t)mx - (int32_t)(tx + 1));
     if (rel <= 0)
     {
         return w->slider.min;
     }
-    if (rel >= inner_w)
+    if (rel >= inner)
     {
         return w->slider.max;
     }
-    return (int32_t)((int64_t)w->slider.min + ((int64_t)rel * span + (int64_t)(inner_w / 2)) / (int64_t)inner_w);
+    return (int32_t)((int64_t)w->slider.min +
+                     ((int64_t)rel * span + (int64_t)(inner / 2)) / (int64_t)inner);
 }
 
 static int _key_slider(ui_widget_t *w, const ev_key_t *k)
@@ -851,11 +812,25 @@ static int _key_slider(ui_widget_t *w, const ev_key_t *k)
 }
 
 /* ==================================================================== */
-/*  mouse handlers                                                       */
+/*  mouse & scroll handlers                                              */
 /* ==================================================================== */
 
-static int _mouse_textinput(ui_widget_t *w, int16_t mx)
+static int _mouse_button(ui_widget_t *w, int16_t mx, int16_t my, uint8_t button)
 {
+    (void)mx;
+    (void)my;
+    (void)button;
+    if (w->button.on_click)
+    {
+        w->button.on_click(w, w->button.ctx);
+    }
+    return 1;
+}
+
+static int _mouse_textinput(ui_widget_t *w, int16_t mx, int16_t my, uint8_t button)
+{
+    (void)my;
+    (void)button;
     uint16_t text_x = (uint16_t)w->x + 1 + UI_PAD;
     int16_t rel = mx - (int16_t)text_x;
     uint16_t col = 0;
@@ -872,29 +847,117 @@ static int _mouse_textinput(ui_widget_t *w, int16_t mx)
     return 1;
 }
 
-static int _mouse_listbox(ui_widget_t *w, int16_t my)
+static int _mouse_listbox(ui_widget_t *w, int16_t mx, int16_t my, uint8_t button)
 {
-    int16_t rel = my - w->y - 1;
-    if (rel < 0)
+    (void)button;
+    int16_t idx = ui_listbox_row_at(w, mx, my);
+    if (idx >= 0)
     {
-        return 0;
-    }
-    uint16_t vis_rows = (w->h > 2) ? (uint16_t)((w->h - 2) / UI_ROW_H) : 1;
-    uint16_t row = (uint16_t)rel / UI_ROW_H;
-    if (row >= vis_rows)
-    {
-        return 1;
-    }
-    uint16_t idx = w->listbox.scroll + row;
-    if (idx < w->listbox.count)
-    {
-        w->listbox.selected = (int16_t)idx;
+        w->listbox.selected = idx;
         if (w->listbox.on_select)
         {
             w->listbox.on_select(w, w->listbox.ctx);
         }
     }
     return 1;
+}
+
+static int _mouse_checkbox(ui_widget_t *w, int16_t mx, int16_t my, uint8_t button)
+{
+    (void)mx;
+    (void)my;
+    (void)button;
+    _checkbox_toggle(w);
+    return 1;
+}
+
+static int _mouse_slider(ui_widget_t *w, int16_t mx, int16_t my, uint8_t button)
+{
+    if (button == 0)
+    {
+        w->slider.dragging = 1;
+        _slider_apply_value(w, _slider_pos_to_value(w, mx, my), 1);
+    }
+    return 1;
+}
+
+static int _scroll_listbox(ui_widget_t *w, int8_t delta)
+{
+    if (w->listbox.count == 0)
+    {
+        return 0;
+    }
+    uint16_t max_scroll = 0;
+    if (w->listbox.count > w->listbox.visible_rows)
+    {
+        max_scroll = w->listbox.count - w->listbox.visible_rows;
+    }
+    if (delta > 0 && w->listbox.scroll > 0)
+    {
+        w->listbox.scroll--;
+        return 1;
+    }
+    if (delta < 0 && w->listbox.scroll < max_scroll)
+    {
+        w->listbox.scroll++;
+        return 1;
+    }
+    return 0;
+}
+
+static int _scroll_textarea(ui_widget_t *w, int8_t delta)
+{
+    if (delta > 0 && w->textarea.scroll > 0)
+    {
+        w->textarea.scroll--;
+        return 1;
+    }
+    if (delta < 0 && w->textarea.scroll + w->textarea.visible_rows
+        < w->textarea.total_lines)
+    {
+        w->textarea.scroll++;
+        return 1;
+    }
+    return 0;
+}
+
+static int _scroll_slider(ui_widget_t *w, int8_t delta)
+{
+    int32_t step = w->slider.step > 0 ? w->slider.step : 1;
+    _slider_apply_value(w, w->slider.value + (int32_t)delta * step, 1);
+    return 1;
+}
+
+/* ==================================================================== */
+/*  widget vtable                                                        */
+/* ==================================================================== */
+
+typedef struct {
+    void (*draw)(canvas_t *c, ui_widget_t *w, uint32_t panel_bg);
+    int  (*on_mouse)(ui_widget_t *w, int16_t mx, int16_t my, uint8_t button);
+    int  (*on_key)(ui_widget_t *w, const ev_key_t *k);
+    int  (*on_scroll)(ui_widget_t *w, int8_t delta);
+} ui_widget_ops_t;
+
+static const ui_widget_ops_t _widget_ops[] = {
+    [UI_LABEL]     = { _draw_label,     (0),              (0),            (0)              },
+    [UI_BUTTON]    = { _draw_button,    _mouse_button,    _key_button,    (0)              },
+    [UI_TEXTINPUT] = { _draw_textinput, _mouse_textinput, _key_textinput, (0)              },
+    [UI_LISTBOX]   = { _draw_listbox,   _mouse_listbox,   _key_listbox,   _scroll_listbox  },
+    [UI_TEXTAREA]  = { _draw_textarea,  (0),              _key_textarea,  _scroll_textarea },
+    [UI_CHECKBOX]  = { _draw_checkbox,  _mouse_checkbox,  _key_checkbox,  (0)              },
+    [UI_SLIDER]    = { _draw_slider,    _mouse_slider,    _key_slider,    _scroll_slider   },
+};
+
+#define UI_WIDGET_TYPE_COUNT (sizeof(_widget_ops) / sizeof(_widget_ops[0]))
+
+static const ui_widget_ops_t *_ops_for(const ui_widget_t *w)
+{
+    if (!w || (unsigned int)w->type >= UI_WIDGET_TYPE_COUNT)
+    {
+        return (0);
+    }
+    return &_widget_ops[w->type];
 }
 
 /* ==================================================================== */
@@ -1026,62 +1089,20 @@ int ui_panel_handle_event(ui_panel_t *p, const event_t *ev)
 
         if (p->focus && p->focus->enabled)
         {
-            switch (p->focus->type)
+            const ui_widget_ops_t *ops = _ops_for(p->focus);
+            if (ops && ops->on_key)
             {
-                case UI_TEXTINPUT: return _key_textinput(p->focus, k);
-                case UI_LISTBOX:   return _key_listbox(p->focus, k);
-                case UI_BUTTON:    return _key_button(p->focus, k);
-                case UI_TEXTAREA:  return _key_textarea(p->focus, k);
-                case UI_CHECKBOX:  return _key_checkbox(p->focus, k);
-                case UI_SLIDER:    return _key_slider(p->focus, k);
-                case UI_LABEL:     break;
+                return ops->on_key(p->focus, k);
             }
         }
     }
 
     if (ev->type == EV_MOUSE_SCROLL && p->focus && p->focus->enabled)
     {
-        int8_t delta = ev->mouse_scroll.delta;
-
-        if (p->focus->type == UI_LISTBOX && p->focus->listbox.count > 0)
+        const ui_widget_ops_t *ops = _ops_for(p->focus);
+        if (ops && ops->on_scroll)
         {
-            uint16_t max_scroll = 0;
-            if (p->focus->listbox.count > p->focus->listbox.visible_rows)
-            {
-                max_scroll = p->focus->listbox.count - p->focus->listbox.visible_rows;
-            }
-            if (delta > 0 && p->focus->listbox.scroll > 0)
-            {
-                p->focus->listbox.scroll--;
-                return 1;
-            }
-            if (delta < 0 && p->focus->listbox.scroll < max_scroll)
-            {
-                p->focus->listbox.scroll++;
-                return 1;
-            }
-            return 0;
-        }
-        if (p->focus->type == UI_TEXTAREA)
-        {
-            if (delta > 0 && p->focus->textarea.scroll > 0)
-            {
-                p->focus->textarea.scroll--;
-                return 1;
-            }
-            if (delta < 0 && p->focus->textarea.scroll + p->focus->textarea.visible_rows
-                < p->focus->textarea.total_lines)
-            {
-                p->focus->textarea.scroll++;
-                return 1;
-            }
-            return 0;
-        }
-        if (p->focus->type == UI_SLIDER)
-        {
-            int32_t step = p->focus->slider.step > 0 ? p->focus->slider.step : 1;
-            _slider_apply_value(p->focus, p->focus->slider.value + (int32_t)delta * step, 1);
-            return 1;
+            return ops->on_scroll(p->focus, ev->mouse_scroll.delta);
         }
     }
 
@@ -1118,6 +1139,7 @@ int ui_panel_handle_event(ui_panel_t *p, const event_t *ev)
 
         int16_t mx = ev->mouse_button.x - (int16_t)p->canvas->x;
         int16_t my = ev->mouse_button.y - (int16_t)p->canvas->y;
+        int focus_changed = 0;
 
         for (ui_widget_t *w = p->widgets; w; w = w->next)
         {
@@ -1134,43 +1156,23 @@ int ui_panel_handle_event(ui_panel_t *p, const event_t *ev)
                 }
                 p->focus = w;
                 w->focused = 1;
+                focus_changed = 1;
             }
 
-            switch (w->type)
+            const ui_widget_ops_t *ops = _ops_for(w);
+            if (ops && ops->on_mouse)
             {
-                case UI_BUTTON:
-                    if (w->button.on_click)
-                    {
-                        w->button.on_click(w, w->button.ctx);
-                    }
-                    return 1;
-                case UI_TEXTINPUT:
-                    _mouse_textinput(w, mx);
-                    return 1;
-                case UI_LISTBOX:
-                    _mouse_listbox(w, my);
-                    return 1;
-                case UI_CHECKBOX:
-                    _checkbox_toggle(w);
-                    return 1;
-                case UI_SLIDER:
-                    if (ev->mouse_button.button == 0)
-                    {
-                        w->slider.dragging = 1;
-                        _slider_apply_value(w, _slider_pos_to_value(w, mx, my), 1);
-                    }
-                    return 1;
-                case UI_LABEL:
-                case UI_TEXTAREA:
-                    break;
+                return ops->on_mouse(w, mx, my, ev->mouse_button.button);
             }
         }
+
+        return focus_changed;
     }
 
     return 0;
 }
 
-void ui_panel_draw(ui_panel_t *p)
+static void _panel_render(ui_panel_t *p)
 {
     canvas_clear(p->canvas, p->bg);
 
@@ -1181,55 +1183,165 @@ void ui_panel_draw(ui_panel_t *p)
             continue;
         }
 
-        switch (w->type)
+        const ui_widget_ops_t *ops = _ops_for(w);
+        if (ops && ops->draw)
         {
-            case UI_LABEL:     _draw_label(p->canvas, w, p->bg);   break;
-            case UI_BUTTON:    _draw_button(p->canvas, w);         break;
-            case UI_TEXTINPUT: _draw_textinput(p->canvas, w);      break;
-            case UI_LISTBOX:   _draw_listbox(p->canvas, w);        break;
-            case UI_TEXTAREA:  _draw_textarea(p->canvas, w);       break;
-            case UI_CHECKBOX:  _draw_checkbox(p->canvas, w, p->bg); break;
-            case UI_SLIDER:    _draw_slider(p->canvas, w, p->bg);   break;
+            ops->draw(p->canvas, w, p->bg);
+        }
+    }
+}
+
+void ui_panel_draw(ui_panel_t *p)
+{
+    _panel_render(p);
+    canvas_present(p->canvas);
+}
+
+static void _modal_redraw(window_t *modal, ui_panel_t *panel,
+                          ui_modal_draw_fn on_draw, void *ctx)
+{
+    _panel_render(panel);
+    if (on_draw)
+    {
+        on_draw(ctx);
+    }
+    if (panel->canvas && panel->canvas != modal->canvas)
+    {
+        canvas_present(panel->canvas);
+    }
+    canvas_present(modal->canvas);
+}
+
+void ui_modal_run(window_t *modal, window_t *parent, ui_panel_t *panel,
+                  int *done, ui_modal_event_fn on_event,
+                  ui_modal_draw_fn on_draw, void *ctx)
+{
+    if (!modal || !panel)
+    {
+        return;
+    }
+
+    int local_done = 0;
+    if (!done)
+    {
+        done = &local_done;
+    }
+
+    uint32_t modal_id = modal->id;
+    task_t *self = task_current();
+
+    if (self && !*done)
+    {
+        _modal_redraw(modal, panel, on_draw, ctx);
+
+        while (!*done)
+        {
+            if (modal->modal_done || win_should_close(modal))
+            {
+                *done = 1;
+                break;
+            }
+
+            int dirty = 0;
+            int got_event = 0;
+
+            for (;;)
+            {
+                if (*done)
+                {
+                    break;
+                }
+                if (modal->modal_done || win_should_close(modal))
+                {
+                    *done = 1;
+                    break;
+                }
+
+                event_t ev = event_poll(&self->events);
+                if (ev.type == EV_NONE)
+                {
+                    break;
+                }
+                got_event = 1;
+
+                if (on_event)
+                {
+                    int handled = on_event(&ev, ctx);
+                    if (handled < 0)
+                    {
+                        dirty = 1;
+                        continue;
+                    }
+                    if (handled > 0)
+                    {
+                        continue;
+                    }
+                }
+
+                if (ui_panel_handle_event(panel, &ev))
+                {
+                    dirty = 1;
+                }
+            }
+
+            if (*done)
+            {
+                break;
+            }
+
+            if (dirty)
+            {
+                _modal_redraw(modal, panel, on_draw, ctx);
+            }
+
+            if (!got_event)
+            {
+                task_sleep();
+            }
         }
     }
 
-    canvas_present(p->canvas);
+    win_destroy_id(modal_id);
+    if (parent)
+    {
+        win_focus(parent);
+    }
 }
 
 /* ==================================================================== */
 /*  widget init functions                                                */
 /* ==================================================================== */
 
+static void _widget_init_base(ui_widget_t *w, ui_widget_type_t type,
+                              int16_t x, int16_t y, uint16_t width, uint16_t height,
+                              uint8_t focusable)
+{
+    memset(w, 0, sizeof(*w));
+    w->type      = type;
+    w->x         = x;
+    w->y         = y;
+    w->w         = width;
+    w->h         = height;
+    w->visible   = 1;
+    w->enabled   = 1;
+    w->focusable = focusable;
+}
+
 void ui_label_init(ui_widget_t *w, int16_t x, int16_t y,
                    const char *text, uint32_t fg)
 {
-    memset(w, 0, sizeof(*w));
-    w->type      = UI_LABEL;
-    w->x         = x;
-    w->y         = y;
-    w->visible   = 1;
-    w->enabled   = 1;
-    w->focusable = 0;
-    strncpy(w->label.text, text, sizeof(w->label.text) - 1);
-    w->label.fg  = fg;
+    _widget_init_base(w, UI_LABEL, x, y, 0, UI_GLYPH_H, 0);
+    strncpy(w->label.text, text ? text : "", sizeof(w->label.text) - 1);
+    w->label.fg = fg;
     w->w = (uint16_t)(strlen(w->label.text) * UI_GLYPH_W);
-    w->h = UI_GLYPH_H;
 }
 
 void ui_button_init(ui_widget_t *w, int16_t x, int16_t y,
                     uint16_t bw, uint16_t bh, const char *text,
                     ui_callback_fn on_click, void *ctx)
 {
-    memset(w, 0, sizeof(*w));
-    w->type            = UI_BUTTON;
-    w->x               = x;
-    w->y               = y;
-    w->w               = bw;
-    w->h               = bh;
-    w->visible         = 1;
-    w->enabled         = 1;
-    w->focusable       = 1;
-    strncpy(w->button.text, text, sizeof(w->button.text) - 1);
+    _widget_init_base(w, UI_BUTTON, x, y, bw, bh, 1);
+    strncpy(w->button.text, text ? text : "", sizeof(w->button.text) - 1);
     w->button.fg       = UI_COL_BTN_FG;
     w->button.bg       = UI_COL_BTN_BG;
     w->button.on_click = on_click;
@@ -1239,15 +1351,8 @@ void ui_button_init(ui_widget_t *w, int16_t x, int16_t y,
 void ui_textinput_init(ui_widget_t *w, int16_t x, int16_t y,
                        uint16_t ti_w, uint16_t max_len)
 {
-    memset(w, 0, sizeof(*w));
-    w->type              = UI_TEXTINPUT;
-    w->x                 = x;
-    w->y                 = y;
-    w->w                 = ti_w;
-    w->h                 = 2 * UI_BORDER_WIDTH + 2 * UI_PAD + UI_GLYPH_H;
-    w->visible           = 1;
-    w->enabled           = 1;
-    w->focusable         = 1;
+    _widget_init_base(w, UI_TEXTINPUT, x, y, ti_w,
+                      (uint16_t)(2 * UI_BORDER_WIDTH + 2 * UI_PAD + UI_GLYPH_H), 1);
     w->textinput.max_len = max_len < 255 ? max_len : 255;
     w->textinput.fg      = UI_COL_INPUT_FG;
     w->textinput.bg      = UI_COL_INPUT_BG;
@@ -1256,21 +1361,14 @@ void ui_textinput_init(ui_widget_t *w, int16_t x, int16_t y,
 void ui_listbox_init(ui_widget_t *w, int16_t x, int16_t y,
                      uint16_t lw, uint16_t lh)
 {
-    memset(w, 0, sizeof(*w));
-    w->type                  = UI_LISTBOX;
-    w->x                     = x;
-    w->y                     = y;
-    w->w                     = lw;
-    w->h                     = lh;
-    w->visible               = 1;
-    w->enabled               = 1;
-    w->focusable             = 1;
-    w->listbox.selected      = -1;
-    w->listbox.visible_rows  = (lh - 2 * UI_BORDER_WIDTH) / UI_ROW_H;
-    w->listbox.fg            = UI_COL_INPUT_FG;
-    w->listbox.bg            = UI_COL_INPUT_BG;
-    w->listbox.sel_fg        = UI_COL_SEL_FG;
-    w->listbox.sel_bg        = UI_COL_SEL_BG;
+    _widget_init_base(w, UI_LISTBOX, x, y, lw, lh, 1);
+    w->listbox.selected     = -1;
+    w->listbox.visible_rows = (lh > 2 * UI_BORDER_WIDTH)
+                            ? (uint16_t)((lh - 2 * UI_BORDER_WIDTH) / UI_ROW_H) : 0;
+    w->listbox.fg           = UI_COL_INPUT_FG;
+    w->listbox.bg           = UI_COL_INPUT_BG;
+    w->listbox.sel_fg       = UI_COL_SEL_FG;
+    w->listbox.sel_bg       = UI_COL_SEL_BG;
 }
 
 /* ==================================================================== */
@@ -1335,6 +1433,47 @@ int16_t ui_listbox_get_selected(ui_widget_t *w)
     return w->listbox.selected;
 }
 
+int16_t ui_listbox_row_at(const ui_widget_t *w, int32_t mx, int32_t my)
+{
+    if (!w || w->type != UI_LISTBOX || !w->visible)
+    {
+        return -1;
+    }
+    if (mx < (int32_t)w->x || mx >= (int32_t)w->x + (int32_t)w->w ||
+        my < (int32_t)w->y || my >= (int32_t)w->y + (int32_t)w->h)
+    {
+        return -1;
+    }
+
+    int32_t rel = my - (int32_t)w->y - UI_BORDER_WIDTH;
+    if (rel < 0)
+    {
+        return -1;
+    }
+
+    uint16_t vis_rows = w->listbox.visible_rows;
+    if (vis_rows == 0)
+    {
+        vis_rows = (w->h > 2 * UI_BORDER_WIDTH)
+                 ? (uint16_t)((w->h - 2 * UI_BORDER_WIDTH) / UI_ROW_H)
+                 : 1;
+    }
+
+    uint32_t row = (uint32_t)rel / UI_ROW_H;
+    if (row >= vis_rows)
+    {
+        return -1;
+    }
+
+    uint32_t idx = (uint32_t)w->listbox.scroll + row;
+    if (idx >= w->listbox.count)
+    {
+        return -1;
+    }
+
+    return (int16_t)idx;
+}
+
 /* ==================================================================== */
 /*  textarea init / set_text                                             */
 /* ==================================================================== */
@@ -1360,21 +1499,11 @@ static uint16_t _ta_count_lines(const char *text)
 void ui_textarea_init(ui_widget_t *w, int16_t x, int16_t y,
                       uint16_t tw, uint16_t th)
 {
-    memset(w, 0, sizeof(*w));
-    w->type           = UI_TEXTAREA;
-    w->x              = x;
-    w->y              = y;
-    w->w              = tw;
-    w->h              = th;
-    w->visible        = 1;
-    w->enabled        = 1;
-    w->focusable      = 1;
-    w->textarea.fg    = UI_COL_INPUT_FG;
-    w->textarea.bg    = UI_COL_INPUT_BG;
-    w->textarea.text  = (0);
-    w->textarea.scroll = 0;
-    w->textarea.visible_rows = (th - 2) / UI_ROW_H;
-    w->textarea.total_lines  = 0;
+    _widget_init_base(w, UI_TEXTAREA, x, y, tw, th, 1);
+    w->textarea.fg           = UI_COL_INPUT_FG;
+    w->textarea.bg           = UI_COL_INPUT_BG;
+    w->textarea.visible_rows = (th > 2 * UI_BORDER_WIDTH)
+                             ? (uint16_t)((th - 2 * UI_BORDER_WIDTH) / UI_ROW_H) : 0;
 }
 
 void ui_textarea_set_text(ui_widget_t *w, const char *text)
@@ -1391,23 +1520,16 @@ void ui_textarea_set_text(ui_widget_t *w, const char *text)
 void ui_checkbox_init(ui_widget_t *w, int16_t x, int16_t y,
                       const char *text, ui_callback_fn on_toggle, void *ctx)
 {
-    memset(w, 0, sizeof(*w));
-    w->type              = UI_CHECKBOX;
-    w->x                 = x;
-    w->y                 = y;
-    w->visible           = 1;
-    w->enabled           = 1;
-    w->focusable         = 1;
-    strncpy(w->checkbox.text, text, sizeof(w->checkbox.text) - 1);
-    w->checkbox.fg       = UI_COL_INPUT_FG;
-    w->checkbox.bg       = UI_COL_INPUT_BG;
-    w->checkbox.checked  = 0;
-    w->checkbox.on_toggle = on_toggle;
-    w->checkbox.ctx      = ctx;
-
+    const char *label = text ? text : "";
     uint16_t box_sz = UI_GLYPH_H;
-    w->w = (uint16_t)(box_sz + UI_PAD + strlen(text) * UI_GLYPH_W);
-    w->h = (uint16_t)(UI_GLYPH_H + 2);
+    uint16_t cw = (uint16_t)(box_sz + UI_PAD + strlen(label) * UI_GLYPH_W);
+
+    _widget_init_base(w, UI_CHECKBOX, x, y, cw, (uint16_t)(UI_GLYPH_H + 2), 1);
+    strncpy(w->checkbox.text, label, sizeof(w->checkbox.text) - 1);
+    w->checkbox.fg        = UI_COL_INPUT_FG;
+    w->checkbox.bg        = UI_COL_INPUT_BG;
+    w->checkbox.on_toggle = on_toggle;
+    w->checkbox.ctx       = ctx;
 }
 
 uint8_t ui_checkbox_is_checked(ui_widget_t *w)
@@ -1460,18 +1582,8 @@ void ui_slider_init(ui_widget_t *w, int16_t x, int16_t y,
     {
         return;
     }
-    memset(w, 0, sizeof(*w));
-    w->type               = UI_SLIDER;
-    w->x                  = x;
-    w->y                  = y;
-    w->w                  = sw;
-    w->h                  = sh;
-    w->visible            = 1;
-    w->enabled            = 1;
-    w->focusable          = 1;
-    w->slider.min         = 0;
+    _widget_init_base(w, UI_SLIDER, x, y, sw, sh, 1);
     w->slider.max         = 100;
-    w->slider.value       = 0;
     w->slider.step        = 1;
     w->slider.orientation = (orientation == UI_SLIDER_VERTICAL)
                             ? UI_SLIDER_VERTICAL : UI_SLIDER_HORIZONTAL;

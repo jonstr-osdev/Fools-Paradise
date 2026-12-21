@@ -39,8 +39,11 @@ typedef enum {
 #define UI_SLIDER_VERTICAL   1
 
 typedef struct ui_widget ui_widget_t;
+typedef struct window    window_t;
 
 typedef void (*ui_callback_fn)(ui_widget_t *w, void *ctx);
+typedef int  (*ui_modal_event_fn)(const event_t *ev, void *ctx);
+typedef void (*ui_modal_draw_fn)(void *ctx);
 
 struct ui_widget {
     ui_widget_type_t type;
@@ -144,6 +147,14 @@ void ui_panel_draw(ui_panel_t *p);
 void ui_panel_focus_next(ui_panel_t *p);
 void ui_panel_focus_prev(ui_panel_t *p);
 
+/* Generic modal event loop for panel-backed dialogs.
+ * on_event (optional): return <0 handled+redraw, >0 handled/no-redraw, 0 pass to ui_panel_handle_event.
+ * on_draw  (optional): called after ui_panel_draw(panel) and before canvas_present(modal->canvas).
+ * Destroys modal and refocuses parent (if non-NULL) before returning. */
+void ui_modal_run(window_t *modal, window_t *parent, ui_panel_t *panel,
+                  int *done, ui_modal_event_fn on_event,
+                  ui_modal_draw_fn on_draw, void *ctx);
+
 /* ---- widget init ---- */
 void ui_label_init(ui_widget_t *w, int16_t x, int16_t y,
                    const char *text, uint32_t fg);
@@ -163,6 +174,8 @@ void        ui_textinput_set_readonly_span(ui_widget_t *w, uint16_t start, uint1
 /* ---- listbox helpers ---- */
 void    ui_listbox_set_items(ui_widget_t *w, const char **items, uint16_t count);
 int16_t ui_listbox_get_selected(ui_widget_t *w);
+/* Hit-test listbox item row index at panel-local (mx, my), or -1 if outside/invalid. */
+int16_t ui_listbox_row_at(const ui_widget_t *w, int32_t mx, int32_t my);
 
 /* ---- textarea ---- */
 void ui_textarea_init(ui_widget_t *w, int16_t x, int16_t y,

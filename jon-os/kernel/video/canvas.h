@@ -83,6 +83,7 @@ void canvas_vline(canvas_t *c, uint32_t x, uint32_t y, uint32_t h, uint32_t colo
 void canvas_rect(canvas_t *c, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t color);
 
 /* present canvas to compositor (publishes accumulated dirty region, wakes compositor) */
+void canvas_mark_dirty(canvas_t *c, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 void canvas_present(canvas_t *c);
 void canvas_present_rect(canvas_t *c, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 

@@ -292,11 +292,6 @@ static bool comment(doc_buffer_t *buf, const char *key, u32 kind, u32 ref, const
     return ok;
 }
 
-static int digit(char c)
-{
-    return c>='0' && c<='9' ? c-'0' : c>='A' && c<='F' ? c-'A'+10 : -1;
-}
-
 static bool number(char **p, u32 *n)
 {
     *n=0;
@@ -319,12 +314,20 @@ static bool parse_comment(char *s, doc_value_t *v)
     while (*s)
     {
         if (n>=DOC_BYTES-1) return false;
-        if (*s=='%')
+        if (*s == '%')
         {
-            if (digit(s[1])<0 || digit(s[2])<0) return false;
-            v->text[n]=(digit(s[1])<<4)|digit(s[2]);
-            if (!v->text[n++]) return false;
-            s+=3;
+            i32 hi = doc_hex_nibble(s[1]);
+            i32 lo = (hi >= 0) ? doc_hex_nibble(s[2]) : -1;
+            if (hi < 0 || lo < 0)
+            {
+                return false;
+            }
+            v->text[n] = (char)((hi << 4) | lo);
+            if (!v->text[n++])
+            {
+                return false;
+            }
+            s += 3;
         }
         else v->text[n++]=*s++;
     }

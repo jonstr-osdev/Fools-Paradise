@@ -50,6 +50,20 @@ void event_set_focused(struct task *t)
     }
 }
 
+static int _event_post_task(struct task *t, const event_t *ev, bool wake_always)
+{
+    if (!t)
+    {
+        return -1;
+    }
+    int rc = event_post(&t->events, ev);
+    if (wake_always || rc == 0)
+    {
+        task_wake(t);
+    }
+    return rc;
+}
+
 struct task *event_get_wm_task(void)
 {
     return (struct task *)wm_task;
@@ -62,12 +76,7 @@ void event_set_wm_task(struct task *t)
 
 void event_post_wm(const event_t *ev)
 {
-    struct task *t = (struct task *)wm_task;
-    if (t)
-    {
-        event_post(&t->events, ev);
-        task_wake(t);
-    }
+    _event_post_task((struct task *)wm_task, ev, true);
 }
 
 struct task *event_get_topbar_task(void)
@@ -82,12 +91,7 @@ void event_set_topbar_task(struct task *t)
 
 void event_post_topbar(const event_t *ev)
 {
-    struct task *t = (struct task *)topbar_task;
-    if (t)
-    {
-        event_post(&t->events, ev);
-        task_wake(t);
-    }
+    _event_post_task((struct task *)topbar_task, ev, true);
 }
 
 /* ---- ring buffer operations (delegated to ringbuf.h) ---- */
@@ -249,33 +253,19 @@ void event_inject_key(event_queue_t *q, uint8_t scancode, char ascii, uint8_t mo
 
 void event_post_focused(const event_t *ev)
 {
-    struct task *t = (struct task *)focused;
-    if (t)
-    {
-        event_post(&t->events, ev);
-        task_wake(t);
-    }
+    _event_post_task((struct task *)focused, ev, true);
 }
 
 /* ---- IPC messaging ---- */
 
 int msg_post(struct task *target, int64_t code, int64_t arg1, int64_t arg2)
 {
-    if (!target)
-    {
-        return -1;
-    }
     event_t ev;
     ev.type      = EV_MSG;
     ev.msg.code  = code;
     ev.msg.arg1  = arg1;
     ev.msg.arg2  = arg2;
-    int rc = event_post(&target->events, &ev);
-    if (rc == 0)
-    {
-        task_wake(target);
-    }
-    return rc;
+    return _event_post_task(target, &ev, false);
 }
 
 int msg_get(struct task *t, ev_msg_t *out)

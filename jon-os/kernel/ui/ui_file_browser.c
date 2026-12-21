@@ -65,7 +65,7 @@ typedef struct {
     char                  selected_path[FILE_BROWSER_PATH_MAX];
     char                  status[FILE_BROWSER_STATUS_MAX];
     uint16_t              entry_count;
-    uint8_t               done;
+    int                   done;
     uint8_t               accepted;
     uint8_t               popup_action_fired;
     int16_t               last_click_idx;
@@ -461,10 +461,6 @@ static void _finish_accept(file_browser_state_t *browser, const char *path)
     browser->done = 1;
     strncpy(browser->selected_path, path, sizeof(browser->selected_path) - 1);
     browser->selected_path[sizeof(browser->selected_path) - 1] = '\0';
-    if (browser->modal)
-    {
-        win_modal_result(browser->modal, 1);
-    }
 }
 
 static void _accept_current(file_browser_state_t *browser)
@@ -531,10 +527,6 @@ static void _on_cancel(ui_widget_t *w, void *ctx)
 
     (void)w;
     browser->done = 1;
-    if (browser->modal)
-    {
-        win_modal_result(browser->modal, 0);
-    }
 }
 
 static void _on_create_folder(ui_widget_t *w, void *ctx)
@@ -582,10 +574,6 @@ static void _popup_invoke(void *ctx)
     ui_popup_close(&popup_action->browser->popup);
     popup_action->browser->popup_action_fired = 1;
     popup_action->browser->done = 1;
-    if (popup_action->browser->modal)
-    {
-        win_modal_result(popup_action->browser->modal, 0);
-    }
 
     if (popup_action->action.action)
     {
@@ -643,56 +631,101 @@ static void _open_context_menu(file_browser_state_t *browser, int16_t x, int16_t
     ui_popup_open(&browser->popup, browser->modal->canvas, x, y);
 }
 
-static int _listbox_hit(file_browser_state_t *browser, int16_t x, int16_t y)
+static void _browser_on_draw(void *ctx)
 {
-    return x >= browser->listbox.x && x < browser->listbox.x + browser->listbox.w
-        && y >= browser->listbox.y && y < browser->listbox.y + browser->listbox.h;
-}
+    file_browser_state_t *browser = (file_browser_state_t *)ctx;
 
-static int16_t _listbox_index_at(file_browser_state_t *browser, int16_t x, int16_t y)
-{
-    int16_t rel;
-    uint16_t row;
-    uint16_t idx;
-
-    if (!_listbox_hit(browser, x, y))
-    {
-        return -1;
-    }
-
-    rel = y - browser->listbox.y - 1;
-    if (rel < 0)
-    {
-        return -1;
-    }
-
-    row = (uint16_t)rel / UI_ROW_H;
-    if (browser->listbox.listbox.visible_rows > 0
-        && row >= browser->listbox.listbox.visible_rows)
-    {
-        return -1;
-    }
-    idx = browser->listbox.listbox.scroll + row;
-    if (idx >= browser->listbox.listbox.count)
-    {
-        return -1;
-    }
-
-    return (int16_t)idx;
-}
-
-static void _browser_redraw(file_browser_state_t *browser)
-{
-    ui_panel_draw(&browser->panel);
     ui_popup_render(&browser->popup, browser->modal->canvas);
-    canvas_present(browser->modal->canvas);
+}
+
+static int _browser_on_event(const event_t *ev, void *ctx)
+{
+    file_browser_state_t *browser = (file_browser_state_t *)ctx;
+
+    if (ui_popup_handle_event(&browser->popup, browser->modal->canvas, ev))
+    {
+        if (browser->popup_action_fired || browser->done)
+        {
+            return 1;
+        }
+        return -1;
+    }
+
+    if (ev->type == EV_KEY_PRESS)
+    {
+        if (ev->key.scancode == SC_ESCAPE)
+        {
+            browser->done = 1;
+            return 1;
+        }
+
+        if (ev->key.scancode == SC_ENTER
+            && browser->panel.focus == &browser->folder_input)
+        {
+            _on_create_folder(&browser->folder_button, browser);
+            return -1;
+        }
+
+        if (ev->key.scancode == SC_ENTER
+            && (browser->panel.focus == &browser->listbox
+                || (browser->cfg.mode == FILE_BROWSER_MODE_SAVE
+                    && browser->panel.focus == &browser->name_input)))
+        {
+            _accept_current(browser);
+            return browser->done ? 1 : -1;
+        }
+    }
+
+    if (ev->type == EV_MOUSE_BUTTON && ev->mouse_button.pressed)
+    {
+        int16_t cx = (int16_t)(ev->mouse_button.x - browser->modal->canvas->x);
+        int16_t cy = (int16_t)(ev->mouse_button.y - browser->modal->canvas->y);
+        int16_t clicked_idx = ui_listbox_row_at(&browser->listbox, cx, cy);
+
+        if (ev->mouse_button.button == 1 && clicked_idx >= 0)
+        {
+            ui_panel_handle_event(&browser->panel, ev);
+            _sync_name_from_selection(browser);
+            browser->last_click_idx = -1;
+            _open_context_menu(browser, cx, cy);
+            return -1;
+        }
+
+        if (ev->mouse_button.button == 0 && clicked_idx >= 0)
+        {
+            uint64_t now = pit_timestamp_us();
+
+            if (ui_panel_handle_event(&browser->panel, ev))
+            {
+                _sync_name_from_selection(browser);
+            }
+
+            if (clicked_idx == browser->last_click_idx
+                && (now - browser->last_click_us) <= FILE_BROWSER_DBLCLICK_US)
+            {
+                if (browser->entries[clicked_idx].is_dir || browser->entries[clicked_idx].is_parent)
+                {
+                    _enter_selected(browser);
+                }
+                browser->last_click_idx = -1;
+            }
+            else
+            {
+                browser->last_click_idx = clicked_idx;
+                browser->last_click_us = now;
+            }
+
+            return -1;
+        }
+    }
+
+    return 0;
 }
 
 int ui_file_browser_modal(const file_browser_config_t *cfg,
                           file_browser_result_t *result)
 {
     file_browser_state_t browser;
-    task_t *self = task_current();
 
     memset(&browser, 0, sizeof(browser));
     memset(result, 0, sizeof(*result));
@@ -749,207 +782,63 @@ int ui_file_browser_modal(const file_browser_config_t *cfg,
     ui_popup_init(&browser.popup);
     browser.last_click_idx = -1;
 
-    uint16_t margin = FILE_BROWSER_MARGIN;
-    uint16_t gap = FILE_BROWSER_GAP;
-    uint16_t content_w = browser.modal->canvas->w - 2 * margin;
-    int16_t cur_y = (int16_t)margin;
-
-    ui_label_init(&browser.path_label, (int16_t)margin, cur_y, "Path:", 0xFFCCCCCC);
+    ui_label_init(&browser.path_label, 0, 0, "Path:", 0xFFCCCCCC);
     ui_panel_add(&browser.panel, &browser.path_label);
-    cur_y += UI_GLYPH_H + (int16_t)gap;
 
-    uint16_t list_h = (uint16_t)(list_rows * UI_ROW_H + 2 * UI_BORDER_WIDTH);
-    ui_listbox_init(&browser.listbox, (int16_t)margin, cur_y, content_w, list_h);
+    ui_listbox_init(&browser.listbox, 0, 0, 0, 0);
     browser.listbox.listbox.on_select = _on_select;
     browser.listbox.listbox.ctx = &browser;
     ui_panel_add(&browser.panel, &browser.listbox);
-    cur_y += (int16_t)list_h + (int16_t)gap;
 
-    ui_label_init(&browser.folder_label, (int16_t)margin, cur_y,
-                  "New folder:", 0xFFCCCCCC);
+    ui_label_init(&browser.folder_label, 0, 0, "New folder:", 0xFFCCCCCC);
     ui_panel_add(&browser.panel, &browser.folder_label);
-    cur_y += UI_GLYPH_H + (int16_t)gap;
 
-    uint16_t create_w = _btn_w("Create");
-    ui_textinput_init(&browser.folder_input, (int16_t)margin, cur_y,
-                      content_w - create_w - gap, FPFS_NAME_LEN);
+    ui_textinput_init(&browser.folder_input, 0, 0, 0, FPFS_NAME_LEN);
     ui_panel_add(&browser.panel, &browser.folder_input);
 
-    ui_button_init(&browser.folder_button,
-                   (int16_t)(margin + content_w - create_w), cur_y,
-                   create_w, FILE_BROWSER_BUTTON_H, "Create",
+    ui_button_init(&browser.folder_button, 0, 0, 0, 0, "Create",
                    _on_create_folder, &browser);
     ui_panel_add(&browser.panel, &browser.folder_button);
-    cur_y += FILE_BROWSER_BUTTON_H + (int16_t)gap;
 
     if (browser.cfg.mode == FILE_BROWSER_MODE_SAVE)
     {
-        ui_label_init(&browser.name_label, (int16_t)margin, cur_y, "Filename:", 0xFFCCCCCC);
+        ui_label_init(&browser.name_label, 0, 0, "Filename:", 0xFFCCCCCC);
         ui_panel_add(&browser.panel, &browser.name_label);
-        cur_y += UI_GLYPH_H + (int16_t)gap;
 
-        ui_textinput_init(&browser.name_input, (int16_t)margin, cur_y, content_w, FILE_BROWSER_NAME_MAX - 1);
-        if (browser.cfg.name_hint && browser.cfg.name_hint[0])
-        {
-            ui_textinput_set_text(&browser.name_input, browser.cfg.name_hint);
-        }
+        ui_textinput_init(&browser.name_input, 0, 0, 0, FILE_BROWSER_NAME_MAX - 1);
         ui_panel_add(&browser.panel, &browser.name_input);
-        cur_y += FILE_BROWSER_BUTTON_H + (int16_t)gap;
     }
 
-    ui_label_init(&browser.status_label, (int16_t)margin, cur_y, "", 0xFFBBBBBB);
+    ui_label_init(&browser.status_label, 0, 0, "", 0xFFBBBBBB);
     ui_panel_add(&browser.panel, &browser.status_label);
 
-    ui_button_init(&browser.up_button,
-                   (int16_t)margin,
-                   cur_y,
-                   _btn_w("Up"),
-                   FILE_BROWSER_BUTTON_H,
-                   "Up",
-                   _on_up,
-                   &browser);
+    ui_button_init(&browser.up_button, 0, 0, 0, 0, "Up", _on_up, &browser);
     ui_panel_add(&browser.panel, &browser.up_button);
 
-    uint16_t cancel_w = _btn_w("Cancel");
-    uint16_t ok_w = _btn_w(browser.cfg.mode == FILE_BROWSER_MODE_SAVE ? "Save" : "Open");
-    int16_t right_x = (int16_t)(browser.modal->canvas->w - margin);
-
-    ui_button_init(&browser.cancel_button,
-                   right_x - (int16_t)cancel_w,
-                   cur_y,
-                   cancel_w,
-                   FILE_BROWSER_BUTTON_H,
-                   "Cancel",
-                   _on_cancel,
-                   &browser);
+    ui_button_init(&browser.cancel_button, 0, 0, 0, 0, "Cancel",
+                   _on_cancel, &browser);
     ui_panel_add(&browser.panel, &browser.cancel_button);
 
-    ui_button_init(&browser.ok_button,
-                   browser.cancel_button.x - (int16_t)gap - (int16_t)ok_w,
-                   cur_y,
-                   ok_w,
-                   FILE_BROWSER_BUTTON_H,
-                   browser.cfg.mode == FILE_BROWSER_MODE_SAVE ? "Save" : "Open",
-                   _on_ok,
-                   &browser);
+    ui_button_init(&browser.ok_button, 0, 0, 0, 0, ok_text,
+                   _on_ok, &browser);
     ui_panel_add(&browser.panel, &browser.ok_button);
 
     _layout_browser(&browser);
     if (browser.cfg.mode == FILE_BROWSER_MODE_SAVE)
     {
+        if (browser.cfg.name_hint && browser.cfg.name_hint[0])
+        {
+            ui_textinput_set_text(&browser.name_input, browser.cfg.name_hint);
+        }
         /* typing should land in the filename box, not the file list */
         browser.listbox.focused = 0;
         browser.panel.focus = &browser.name_input;
         browser.name_input.focused = 1;
     }
     _reload_entries(&browser);
-    _browser_redraw(&browser);
 
-    while (!browser.done)
-    {
-        event_t ev;
-
-        if (browser.modal->modal_done)
-        {
-            break;
-        }
-
-        ev = event_poll(&self->events);
-        if (ev.type == EV_NONE)
-        {
-            task_sleep();
-            continue;
-        }
-
-        if (ui_popup_handle_event(&browser.popup, browser.modal->canvas, &ev))
-        {
-            if (browser.popup_action_fired || browser.done)
-            {
-                continue;
-            }
-            _browser_redraw(&browser);
-            continue;
-        }
-
-        if (ev.type == EV_KEY_PRESS)
-        {
-            if (ev.key.scancode == SC_ESCAPE)
-            {
-                browser.done = 1;
-                win_modal_result(browser.modal, 0);
-                continue;
-            }
-
-            if (ev.key.scancode == SC_ENTER
-                && browser.panel.focus == &browser.folder_input)
-            {
-                _on_create_folder(&browser.folder_button, &browser);
-                _browser_redraw(&browser);
-                continue;
-            }
-
-            if (ev.key.scancode == SC_ENTER
-                && (browser.panel.focus == &browser.listbox
-                    || (browser.cfg.mode == FILE_BROWSER_MODE_SAVE
-                        && browser.panel.focus == &browser.name_input)))
-            {
-                _accept_current(&browser);
-                _browser_redraw(&browser);
-                continue;
-            }
-        }
-
-        if (ev.type == EV_MOUSE_BUTTON && ev.mouse_button.pressed)
-        {
-            int16_t cx = (int16_t)(ev.mouse_button.x - browser.modal->canvas->x);
-            int16_t cy = (int16_t)(ev.mouse_button.y - browser.modal->canvas->y);
-            int16_t clicked_idx = _listbox_index_at(&browser, cx, cy);
-
-            if (ev.mouse_button.button == 1 && _listbox_hit(&browser, cx, cy))
-            {
-                ui_panel_handle_event(&browser.panel, &ev);
-                _sync_name_from_selection(&browser);
-                browser.last_click_idx = -1;
-                _open_context_menu(&browser, cx, cy);
-                _browser_redraw(&browser);
-                continue;
-            }
-
-            if (ev.mouse_button.button == 0 && clicked_idx >= 0)
-            {
-                uint64_t now = pit_timestamp_us();
-
-                if (ui_panel_handle_event(&browser.panel, &ev))
-                {
-                    _sync_name_from_selection(&browser);
-                }
-
-                if (clicked_idx == browser.last_click_idx
-                    && (now - browser.last_click_us) <= FILE_BROWSER_DBLCLICK_US)
-                {
-                    if (browser.entries[clicked_idx].is_dir || browser.entries[clicked_idx].is_parent)
-                    {
-                        _enter_selected(&browser);
-                    }
-                    browser.last_click_idx = -1;
-                }
-                else
-                {
-                    browser.last_click_idx = clicked_idx;
-                    browser.last_click_us = now;
-                }
-
-                _browser_redraw(&browser);
-                continue;
-            }
-        }
-
-        if (ui_panel_handle_event(&browser.panel, &ev))
-        {
-            _browser_redraw(&browser);
-            continue;
-        }
-    }
+    ui_modal_run(browser.modal, (0), &browser.panel, &browser.done,
+                 _browser_on_event, _browser_on_draw, &browser);
 
     if (browser.accepted)
     {

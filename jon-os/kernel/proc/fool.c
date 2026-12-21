@@ -12,6 +12,7 @@
 *//*************************************************************************************/
 
 #include "proc/fool.h"
+#include "sys/plug.h"
 #include "proc/paradise.h"
 #include "arch/asm.h"
 #include "task/task.h"
@@ -806,12 +807,15 @@ static void _child_task_entry(void)
         else if (path)
         {
             task_t *me = task_current();
+            strncpy(me->run_path, path, sizeof(me->run_path) - 1);
+            me->run_path[sizeof(me->run_path) - 1] = '\0';
             if (args && args[0])
             {
                 task_set_cmdline(me, args);
             }
             dbg_printf("RUN: compiling '%s'\r\n", path);
             compiler_entry(me, src, path);
+            me->run_path[0] = '\0';
             me->argc = 0;
             me->cmdline[0] = '\0';
             dbg_serial("RUN: done\r\n");
@@ -3149,6 +3153,7 @@ void fool_entry(void)
        task_init() wired kernel_task.ht -> _root_ht, so Fool -> _root_ht
        and all children inherit everything via ht->parent. */
     u32 exp_cnt = hash_import_exports(task_current()->ht);
+    plug_set_loader(load);
     dbg_serial("SYM:OK count=");
     dbg_hex32(exp_cnt);
     dbg_serial("\r\n");

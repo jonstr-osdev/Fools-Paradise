@@ -1,0 +1,1643 @@
+/*************************************************************************************//*
+/
+/  Voxel + PS1 Low-Poly Model Editor Plugin (/tools/model_editor.mosl)
+/   - Operates directly on sea::mesh_t (PLUG_ASSET_MESH) or .obj FPFS files
+/   - Mode 1 (VOXEL): 16x16x16 voxel sculpting (Add/Carve/Paint, Mirror X/Z, Raycast,
+/     Presets) + Greedy Mesher -> clean UV-mapped sea::mesh_t
+/   - Mode 2 (PS1 MESH): Auto-welded indexed vertices + faces (Box/Pyramid/Prism,
+/     Select Vert/Face, Move w/ PS1 Grid Snap, Extrude Face, Inset/Scale Face, Paint,
+/     Flip Normals, Delete, Undo) -> live sea::mesh_t
+/   - Bridge: "Bake -> PS1" converts greedy-meshed voxels into editable PS1 geometry!
+/   - Standard .OBJ load & save via "browse" plugin; dual standalone/plugin entry
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_MODEL_EDITOR_PLUG
+#define MOSL_MODEL_EDITOR_PLUG
+
+#include "/lib/plug.mosl"
+#include "/lib/math.mosl"
+#include "/lib/sea/mesh.mosl"
+
+#define MODED_MODE_VOXEL     0
+#define MODED_MODE_PS1       1
+
+#define MODED_VTOOL_ADD      0
+#define MODED_VTOOL_CARVE    1
+#define MODED_VTOOL_PAINT    2
+
+#define MODED_PSEL_FACE      0
+#define MODED_PSEL_VERT      1
+
+#define MODED_VOX_DIM        16
+#define MODED_VOX_TOTAL      4096
+
+#define MODED_MAX_VERTS      1024
+#define MODED_MAX_FACES      1024
+
+namespace model_ed
+{
+
+struct edit_face_t {
+    u16 v0;
+    u16 v1;
+    u16 v2;
+    u16 v3;        /* 0xFFFF for triangle, else quad */
+    u32 color;
+    u8  is_quad;
+    u8  _pad[3];
+};
+
+struct edit_mesh_t {
+    vec3_f32_t  *verts;
+    u32          vert_count;
+    u32          vert_cap;
+    edit_face_t *faces;
+    u32          face_count;
+    u32          face_cap;
+};
+
+struct inst_t {
+    /* Live target + owned working mesh */
+    sea::mesh_t *mesh;          /* always up-to-date sea::mesh_t preview/export */
+    sea::mesh_t *target_mesh;   /* non-null if PLUG_ASSET_MESH */
+    u32          target_kind;
+    plug_host_t *host;
+    u32          cfg_flags;
+    u8           file_path[256];
+
+    /* Authoring state */
+    u32          mode;          /* MODED_MODE_VOXEL or MODED_MODE_PS1 */
+    u8          *voxels;        /* 16*16*16 palette index (0=empty, 1..16=color) */
+    u32          vox_tool;      /* ADD / CARVE / PAINT */
+    bool         mirror_x;
+    bool         mirror_z;
+
+    edit_mesh_t  em;            /* welded indexed PS1 edit mesh */
+    edit_mesh_t  undo_em;       /* 1-level undo for PS1 mesh */
+    u8          *undo_vox;      /* 1-level undo for voxel grid */
+    bool         has_undo_em;
+    bool         has_undo_vox;
+
+    u32          ps1_sel_kind;  /* FACE or VERT */
+    i32          sel_face;
+    i32          sel_vert;
+    f32          snap;          /* PS1 vertex grid snap (0.125 / 0.25 / 0.5) */
+
+    u32          palette[16];
+    u8           pal_idx;       /* 1..16 */
+    bool         wireframe;
+    bool         dirty;
+
+    /* Orbit camera */
+    f32          yaw;
+    f32          pitch;
+    f32          dist;
+    vec3_f32_t   focus;
+    bool         orbiting;
+    i32          drag_lx;
+    i32          drag_ly;
+
+    /* Viewport layout + software z-buffer */
+    i32          bar_h;
+    i32          side_w;
+    i32          vp_x;
+    i32          vp_y;
+    i32          vp_w;
+    i32          vp_h;
+    f32         *zbuf;
+    u32          zbuf_cap;
+    i32          mx;
+    i32          my;
+    u8           status[80];
+};
+
+/* ---- Palette ---- */
+
+void _init_palette(inst_t *s)
+{
+    s->palette[0]  = 0xFFD8D0C4; /* plaster white */
+    s->palette[1]  = 0xFF8C7A6B; /* warm stone    */
+    s->palette[2]  = 0xFF6B5A4C; /* dark stone    */
+    s->palette[3]  = 0xFF9E4738; /* brick red     */
+    s->palette[4]  = 0xFFC76B38; /* terracotta    */
+    s->palette[5]  = 0xFFDCA652; /* ochre wood    */
+    s->palette[6]  = 0xFF7A5230; /* oak timber    */
+    s->palette[7]  = 0xFF4C3320; /* dark bark     */
+    s->palette[8]  = 0xFF4D8A46; /* grass green   */
+    s->palette[9]  = 0xFF2F5E38; /* pine green    */
+    s->palette[10] = 0xFF4282B8; /* sky / water   */
+    s->palette[11] = 0xFF284870; /* slate roof    */
+    s->palette[12] = 0xFF8899AA; /* metal grey    */
+    s->palette[13] = 0xFF3A404D; /* iron dark     */
+    s->palette[14] = 0xFFF2D252; /* lantern gold  */
+    s->palette[15] = 0xFFCC4477; /* accent berry  */
+    s->pal_idx     = 4;          /* brick red default */
+}
+
+/* ---- Editable Indexed Mesh Helpers ---- */
+
+void _em_init(edit_mesh_t *em)
+{
+    em->verts      = (vec3_f32_t *)c::malloc((u64)MODED_MAX_VERTS * sizeof(vec3_f32_t));
+    em->vert_cap   = MODED_MAX_VERTS;
+    em->vert_count = 0;
+    em->faces      = (edit_face_t *)c::malloc((u64)MODED_MAX_FACES * sizeof(edit_face_t));
+    em->face_cap   = MODED_MAX_FACES;
+    em->face_count = 0;
+}
+
+void _em_free(edit_mesh_t *em)
+{
+    if (em->verts) { c::free((u8 *)em->verts); em->verts = (vec3_f32_t *)(0); }
+    if (em->faces) { c::free((u8 *)em->faces); em->faces = (edit_face_t *)(0); }
+    em->vert_count = 0;
+    em->face_count = 0;
+}
+
+void _em_copy(edit_mesh_t *dst, edit_mesh_t *src)
+{
+    if (!dst->verts) { _em_init(dst); }
+    dst->vert_count = src->vert_count;
+    dst->face_count = src->face_count;
+    if (src->vert_count > 0)
+    {
+        c::memcpy((u8 *)dst->verts, (u8 *)src->verts, (u64)src->vert_count * sizeof(vec3_f32_t));
+    }
+    if (src->face_count > 0)
+    {
+        c::memcpy((u8 *)dst->faces, (u8 *)src->faces, (u64)src->face_count * sizeof(edit_face_t));
+    }
+}
+
+u16 _em_weld_vert(edit_mesh_t *em, vec3_f32_t p)
+{
+    for (u32 i = 0; i < em->vert_count; i++)
+    {
+        f32 dx = em->verts[i].x - p.x; if (dx < 0.0f) { dx = -dx; }
+        f32 dy = em->verts[i].y - p.y; if (dy < 0.0f) { dy = -dy; }
+        f32 dz = em->verts[i].z - p.z; if (dz < 0.0f) { dz = -dz; }
+        if (dx < 0.0005f && dy < 0.0005f && dz < 0.0005f)
+        {
+            return (u16)i;
+        }
+    }
+    if (em->vert_count >= em->vert_cap)
+    {
+        return (u16)(em->vert_cap - 1);
+    }
+    u16 idx = (u16)em->vert_count;
+    em->verts[em->vert_count++] = p;
+    return idx;
+}
+
+void _em_push_tri(edit_mesh_t *em, vec3_f32_t a, vec3_f32_t b, vec3_f32_t c_pt, u32 col)
+{
+    if (em->face_count >= em->face_cap) { return; }
+    edit_face_t *f = &em->faces[em->face_count++];
+    f->v0 = _em_weld_vert(em, a);
+    f->v1 = _em_weld_vert(em, b);
+    f->v2 = _em_weld_vert(em, c_pt);
+    f->v3 = 0xFFFF;
+    f->color = col;
+    f->is_quad = 0;
+}
+
+void _em_push_quad(edit_mesh_t *em, vec3_f32_t a, vec3_f32_t b, vec3_f32_t c_pt, vec3_f32_t d, u32 col)
+{
+    if (em->face_count >= em->face_cap) { return; }
+    edit_face_t *f = &em->faces[em->face_count++];
+    f->v0 = _em_weld_vert(em, a);
+    f->v1 = _em_weld_vert(em, b);
+    f->v2 = _em_weld_vert(em, c_pt);
+    f->v3 = _em_weld_vert(em, d);
+    f->color = col;
+    f->is_quad = 1;
+}
+
+void _em_from_sea_mesh(edit_mesh_t *em, sea::mesh_t *m)
+{
+    em->vert_count = 0;
+    em->face_count = 0;
+    if (!m || !m->tris) { return; }
+    u32 n = m->tri_count;
+    if (n > em->face_cap) { n = em->face_cap; }
+    for (u32 i = 0; i < n; i++)
+    {
+        sea::tri_t *t = &m->tris[i];
+        _em_push_tri(em, t->p0, t->p1, t->p2, t->color ? t->color : 0xFFD8D0C4);
+    }
+}
+
+sea::mesh_t *_em_to_sea_mesh(edit_mesh_t *em)
+{
+    u32 est = (em->face_count > 0) ? (em->face_count * 2) : 16;
+    sea::mesh_t *m = sea::mesh_new(est);
+    if (!m) { return (sea::mesh_t *)(0); }
+
+    for (u32 i = 0; i < em->face_count; i++)
+    {
+        edit_face_t *f = &em->faces[i];
+        if (f->v0 >= em->vert_count || f->v1 >= em->vert_count || f->v2 >= em->vert_count) { continue; }
+        vec3_f32_t a = em->verts[f->v0];
+        vec3_f32_t b = em->verts[f->v1];
+        vec3_f32_t c_pt = em->verts[f->v2];
+        if (f->is_quad && f->v3 < em->vert_count)
+        {
+            vec3_f32_t d = em->verts[f->v3];
+            sea::mesh_push_tri_col(m, a, b, c_pt,
+                                   vec2_f32(0.0f, 1.0f), vec2_f32(1.0f, 1.0f), vec2_f32(1.0f, 0.0f), f->color);
+            sea::mesh_push_tri_col(m, a, c_pt, d,
+                                   vec2_f32(0.0f, 1.0f), vec2_f32(1.0f, 0.0f), vec2_f32(0.0f, 0.0f), f->color);
+        }
+        else
+        {
+            sea::mesh_push_tri_col(m, a, b, c_pt,
+                                   vec2_f32(0.0f, 1.0f), vec2_f32(1.0f, 1.0f), vec2_f32(0.5f, 0.0f), f->color);
+        }
+    }
+    return m;
+}
+
+/* ---- Voxel Grid + Greedy Mesher -> sea::mesh_t ---- */
+
+u32 _vox_idx(i32 x, i32 y, i32 z)
+{
+    return (u32)((y * MODED_VOX_DIM + z) * MODED_VOX_DIM + x);
+}
+
+u8 _vox_get(inst_t *s, i32 x, i32 y, i32 z)
+{
+    if (x < 0 || y < 0 || z < 0 || x >= MODED_VOX_DIM || y >= MODED_VOX_DIM || z >= MODED_VOX_DIM)
+    {
+        return 0;
+    }
+    return s->voxels[_vox_idx(x, y, z)];
+}
+
+void _vox_set_raw(inst_t *s, i32 x, i32 y, i32 z, u8 v)
+{
+    if (x < 0 || y < 0 || z < 0 || x >= MODED_VOX_DIM || y >= MODED_VOX_DIM || z >= MODED_VOX_DIM)
+    {
+        return;
+    }
+    s->voxels[_vox_idx(x, y, z)] = v;
+}
+
+void _vox_set(inst_t *s, i32 x, i32 y, i32 z, u8 v)
+{
+    _vox_set_raw(s, x, y, z, v);
+    if (s->mirror_x)
+    {
+        _vox_set_raw(s, MODED_VOX_DIM - 1 - x, y, z, v);
+    }
+    if (s->mirror_z)
+    {
+        _vox_set_raw(s, x, y, MODED_VOX_DIM - 1 - z, v);
+    }
+    if (s->mirror_x && s->mirror_z)
+    {
+        _vox_set_raw(s, MODED_VOX_DIM - 1 - x, y, MODED_VOX_DIM - 1 - z, v);
+    }
+}
+
+void _vox_preset_cube(inst_t *s)
+{
+    c::memset(s->voxels, 0, MODED_VOX_TOTAL);
+    for (i32 y = 0; y < 4; y++)
+    {
+        for (i32 z = 6; z < 10; z++)
+        {
+            for (i32 x = 6; x < 10; x++)
+            {
+                _vox_set_raw(s, x, y, z, (y == 3) ? 5 : 4);
+            }
+        }
+    }
+}
+
+void _vox_preset_cottage(inst_t *s)
+{
+    c::memset(s->voxels, 0, MODED_VOX_TOTAL);
+    /* Stone foundation + plaster walls */
+    for (i32 y = 0; y < 5; y++)
+    {
+        for (i32 z = 5; z <= 10; z++)
+        {
+            for (i32 x = 5; x <= 10; x++)
+            {
+                bool edge = (x == 5 || x == 10 || z == 5 || z == 10);
+                if (!edge && y > 0) { continue; }
+                u8 c_i = (y == 0) ? 2 : 1;
+                if (z == 10 && x >= 7 && x <= 8 && y >= 1 && y <= 2) { c_i = 7; } /* door */
+                if ((x == 5 || x == 10) && z >= 7 && z <= 8 && y == 2) { c_i = 15; } /* lantern window */
+                _vox_set_raw(s, x, y, z, c_i);
+            }
+        }
+    }
+    /* Pitched slate roof */
+    for (i32 r = 0; r < 4; r++)
+    {
+        for (i32 z = 4; z <= 11; z++)
+        {
+            for (i32 x = 4 + r; x <= 11 - r; x++)
+            {
+                _vox_set_raw(s, x, 5 + r, z, 12);
+            }
+        }
+    }
+    /* Chimney */
+    for (i32 y = 6; y <= 10; y++)
+    {
+        _vox_set_raw(s, 9, y, 6, 4);
+    }
+}
+
+//# Greedy mesher: culls all internal faces and merges adjacent coplanar same-color voxels!
+//# Writes into both a sea::mesh_t and (optionally) an edit_mesh_t for Voxel -> PS1 baking.
+sea::mesh_t *_vox_greedy_mesh(inst_t *s, edit_mesh_t *opt_em)
+{
+    sea::mesh_t *m = sea::mesh_new(64);
+    if (!m) { return (sea::mesh_t *)(0); }
+    if (opt_em)
+    {
+        opt_em->vert_count = 0;
+        opt_em->face_count = 0;
+    }
+
+    f32 cell = 0.25f;
+    f32 half = (f32)MODED_VOX_DIM * 0.5f * cell;
+    u8 mask[MODED_VOX_DIM * MODED_VOX_DIM];
+
+    /* 6 directions: d=0 (+X), 1 (-X), 2 (+Y), 3 (-Y), 4 (+Z), 5 (-Z) */
+    for (i32 dir = 0; dir < 6; dir++)
+    {
+        i32 axis = dir / 2;       /* 0=X, 1=Y, 2=Z */
+        i32 sign = ((dir & 1) == 0) ? 1 : -1;
+        i32 u_ax = (axis + 1) % 3;
+        i32 v_ax = (axis + 2) % 3;
+
+        for (i32 slice = 0; slice < MODED_VOX_DIM; slice++)
+        {
+            /* Build 2D visibility mask for this slice */
+            for (i32 v = 0; v < MODED_VOX_DIM; v++)
+            {
+                for (i32 u = 0; u < MODED_VOX_DIM; u++)
+                {
+                    i32 p[3];
+                    p[axis] = slice; p[u_ax] = u; p[v_ax] = v;
+                    u8 cur = _vox_get(s, p[0], p[1], p[2]);
+                    if (cur == 0)
+                    {
+                        mask[v * MODED_VOX_DIM + u] = 0;
+                    }
+                    else
+                    {
+                        i32 q[3];
+                        q[0] = p[0]; q[1] = p[1]; q[2] = p[2];
+                        q[axis] += sign;
+                        u8 nb = _vox_get(s, q[0], q[1], q[2]);
+                        mask[v * MODED_VOX_DIM + u] = (nb == 0) ? cur : 0;
+                    }
+                }
+            }
+
+            /* Greedy merge maximal rectangles in mask */
+            for (i32 v = 0; v < MODED_VOX_DIM; v++)
+            {
+                for (i32 u = 0; u < MODED_VOX_DIM; u++)
+                {
+                    u8 c_idx = mask[v * MODED_VOX_DIM + u];
+                    if (c_idx == 0) { continue; }
+
+                    i32 w = 1;
+                    while (u + w < MODED_VOX_DIM && mask[v * MODED_VOX_DIM + (u + w)] == c_idx)
+                    {
+                        w++;
+                    }
+                    i32 h = 1;
+                    bool grow = true;
+                    while (v + h < MODED_VOX_DIM && grow)
+                    {
+                        for (i32 k = 0; k < w; k++)
+                        {
+                            if (mask[(v + h) * MODED_VOX_DIM + (u + k)] != c_idx)
+                            {
+                                grow = false;
+                                break;
+                            }
+                        }
+                        if (grow) { h++; }
+                    }
+
+                    /* Clear consumed cells */
+                    for (i32 dv = 0; dv < h; dv++)
+                    {
+                        for (i32 du = 0; du < w; du++)
+                        {
+                            mask[(v + dv) * MODED_VOX_DIM + (u + du)] = 0;
+                        }
+                    }
+
+                    /* Emit 4 corners in world space (Y grounded at 0) */
+                    f32 plane = (f32)(slice + ((sign > 0) ? 1 : 0)) * cell;
+                    f32 u0 = (f32)u * cell;
+                    f32 u1 = (f32)(u + w) * cell;
+                    f32 v0 = (f32)v * cell;
+                    f32 v1 = (f32)(v + h) * cell;
+
+                    f32 c0[3]; f32 c1[3]; f32 c2[3]; f32 c3[3];
+                    c0[axis] = plane; c0[u_ax] = u0; c0[v_ax] = v0;
+                    c1[axis] = plane; c1[u_ax] = u1; c1[v_ax] = v0;
+                    c2[axis] = plane; c2[u_ax] = u1; c2[v_ax] = v1;
+                    c3[axis] = plane; c3[u_ax] = u0; c3[v_ax] = v1;
+
+                    vec3_f32_t pa = vec3_f32(c0[0] - half, c0[1], c0[2] - half);
+                    vec3_f32_t pb = vec3_f32(c1[0] - half, c1[1], c1[2] - half);
+                    vec3_f32_t pc = vec3_f32(c2[0] - half, c2[1], c2[2] - half);
+                    vec3_f32_t pd = vec3_f32(c3[0] - half, c3[1], c3[2] - half);
+
+                    u32 col = s->palette[(c_idx - 1) & 15];
+                    if (sign > 0)
+                    {
+                        sea::mesh_push_tri_col(m, pa, pb, pc,
+                                               vec2_f32(0.0f, (f32)h), vec2_f32((f32)w, (f32)h), vec2_f32((f32)w, 0.0f), col);
+                        sea::mesh_push_tri_col(m, pa, pc, pd,
+                                               vec2_f32(0.0f, (f32)h), vec2_f32((f32)w, 0.0f), vec2_f32(0.0f, 0.0f), col);
+                        if (opt_em) { _em_push_quad(opt_em, pa, pb, pc, pd, col); }
+                    }
+                    else
+                    {
+                        sea::mesh_push_tri_col(m, pa, pc, pb,
+                                               vec2_f32(0.0f, (f32)h), vec2_f32((f32)w, 0.0f), vec2_f32((f32)w, (f32)h), col);
+                        sea::mesh_push_tri_col(m, pa, pd, pc,
+                                               vec2_f32(0.0f, (f32)h), vec2_f32(0.0f, 0.0f), vec2_f32((f32)w, 0.0f), col);
+                        if (opt_em) { _em_push_quad(opt_em, pa, pd, pc, pb, col); }
+                    }
+                }
+            }
+        }
+    }
+
+    return m;
+}
+
+/* ---- Sync Working Mesh -> Live Target sea::mesh_t ---- */
+
+void _sync_to_target(inst_t *s)
+{
+    if (!s || !s->mesh) { return; }
+    if (s->target_kind == PLUG_ASSET_MESH && s->target_mesh)
+    {
+        u32 n = s->mesh->tri_count;
+        u32 cap = (n > 16) ? n : 16;
+        sea::tri_t *nt = (sea::tri_t *)c::malloc((u64)cap * sizeof(sea::tri_t));
+        if (nt)
+        {
+            if (n > 0 && s->mesh->tris)
+            {
+                c::memcpy((u8 *)nt, (u8 *)s->mesh->tris, (u64)n * sizeof(sea::tri_t));
+            }
+            if (s->target_mesh->tris) { c::free((u8 *)s->target_mesh->tris); }
+            s->target_mesh->tris      = nt;
+            s->target_mesh->tri_count = n;
+            s->target_mesh->tri_cap   = cap;
+            s->target_mesh->bounds    = s->mesh->bounds;
+        }
+    }
+    s->dirty = true;
+    c::plug_host_change(s->host);
+}
+
+void _rebuild_mesh(inst_t *s)
+{
+    sea::mesh_t *nm = (s->mode == MODED_MODE_VOXEL)
+        ? _vox_greedy_mesh(s, (edit_mesh_t *)(0))
+        : _em_to_sea_mesh(&s->em);
+    if (!nm) { return; }
+    if (s->mesh) { sea::mesh_free(s->mesh); }
+    s->mesh = nm;
+    _sync_to_target(s);
+}
+
+/* ---- PS1 Modeling Primitives & Operations ---- */
+
+void _save_undo(inst_t *s)
+{
+    if (s->mode == MODED_MODE_VOXEL)
+    {
+        if (!s->undo_vox) { s->undo_vox = (u8 *)c::malloc(MODED_VOX_TOTAL); }
+        if (s->undo_vox)
+        {
+            c::memcpy(s->undo_vox, s->voxels, MODED_VOX_TOTAL);
+            s->has_undo_vox = true;
+        }
+    }
+    else
+    {
+        _em_copy(&s->undo_em, &s->em);
+        s->has_undo_em = true;
+    }
+}
+
+bool _do_undo(inst_t *s)
+{
+    if (s->mode == MODED_MODE_VOXEL && s->has_undo_vox && s->undo_vox)
+    {
+        c::memcpy(s->voxels, s->undo_vox, MODED_VOX_TOTAL);
+        s->has_undo_vox = false;
+        _rebuild_mesh(s);
+        c::strncpy(&s->status[0], "Undid voxel op", 79);
+        return true;
+    }
+    if (s->mode == MODED_MODE_PS1 && s->has_undo_em)
+    {
+        _em_copy(&s->em, &s->undo_em);
+        s->has_undo_em = false;
+        if (s->sel_face >= (i32)s->em.face_count) { s->sel_face = (i32)s->em.face_count - 1; }
+        if (s->sel_vert >= (i32)s->em.vert_count) { s->sel_vert = (i32)s->em.vert_count - 1; }
+        _rebuild_mesh(s);
+        c::strncpy(&s->status[0], "Undid mesh op", 79);
+        return true;
+    }
+    return false;
+}
+
+f32 _snap_f32(f32 v, f32 step)
+{
+    if (step <= 0.001f) { return v; }
+    f32 q = v / step;
+    i32 qi = (i32)((q >= 0.0f) ? (q + 0.5f) : (q - 0.5f));
+    return (f32)qi * step;
+}
+
+void _ps1_add_box(inst_t *s, f32 cx, f32 cy, f32 cz, f32 sx, f32 sy, f32 sz)
+{
+    _save_undo(s);
+    u32 col = s->palette[(s->pal_idx - 1) & 15];
+    f32 x0 = cx - sx * 0.5f, x1 = cx + sx * 0.5f;
+    f32 y0 = cy,             y1 = cy + sy;
+    f32 z0 = cz - sz * 0.5f, z1 = cz + sz * 0.5f;
+
+    vec3_f32_t v000 = vec3_f32(x0, y0, z0); vec3_f32_t v100 = vec3_f32(x1, y0, z0);
+    vec3_f32_t v110 = vec3_f32(x1, y1, z0); vec3_f32_t v010 = vec3_f32(x0, y1, z0);
+    vec3_f32_t v001 = vec3_f32(x0, y0, z1); vec3_f32_t v101 = vec3_f32(x1, y0, z1);
+    vec3_f32_t v111 = vec3_f32(x1, y1, z1); vec3_f32_t v011 = vec3_f32(x0, y1, z1);
+
+    _em_push_quad(&s->em, v001, v101, v111, v011, col); /* +Z */
+    _em_push_quad(&s->em, v100, v000, v010, v110, col); /* -Z */
+    _em_push_quad(&s->em, v101, v100, v110, v111, col); /* +X */
+    _em_push_quad(&s->em, v000, v001, v011, v010, col); /* -X */
+    _em_push_quad(&s->em, v011, v111, v110, v010, col); /* +Y */
+    _em_push_quad(&s->em, v000, v100, v101, v001, col); /* -Y */
+    s->sel_face = (i32)s->em.face_count - 2;
+    _rebuild_mesh(s);
+    c::strncpy(&s->status[0], "Added PS1 Box", 79);
+}
+
+void _ps1_add_pyramid(inst_t *s)
+{
+    _save_undo(s);
+    u32 col = s->palette[(s->pal_idx - 1) & 15];
+    vec3_f32_t a = vec3_f32(-0.5f, 0.0f, -0.5f);
+    vec3_f32_t b = vec3_f32( 0.5f, 0.0f, -0.5f);
+    vec3_f32_t c_pt = vec3_f32( 0.5f, 0.0f,  0.5f);
+    vec3_f32_t d = vec3_f32(-0.5f, 0.0f,  0.5f);
+    vec3_f32_t apex = vec3_f32(0.0f, 1.0f, 0.0f);
+    _em_push_quad(&s->em, a, b, c_pt, d, col);
+    _em_push_tri(&s->em, d, c_pt, apex, col);
+    _em_push_tri(&s->em, c_pt, b, apex, col);
+    _em_push_tri(&s->em, b, a, apex, col);
+    _em_push_tri(&s->em, a, d, apex, col);
+    s->sel_face = (i32)s->em.face_count - 1;
+    _rebuild_mesh(s);
+    c::strncpy(&s->status[0], "Added Pyramid", 79);
+}
+
+vec3_f32_t _face_normal(edit_mesh_t *em, edit_face_t *f)
+{
+    vec3_f32_t a = em->verts[f->v0];
+    vec3_f32_t b = em->verts[f->v1];
+    vec3_f32_t c_pt = em->verts[f->v2];
+    return vec3_f32_normalize(vec3_f32_cross(vec3_f32_sub(b, a), vec3_f32_sub(c_pt, a)));
+}
+
+void _ps1_extrude_face(inst_t *s, f32 dist)
+{
+    if (s->sel_face < 0 || s->sel_face >= (i32)s->em.face_count) { return; }
+    _save_undo(s);
+
+    edit_face_t orig = s->em.faces[s->sel_face];
+    vec3_f32_t n = _face_normal(&s->em, &orig);
+    vec3_f32_t off = vec3_f32(n.x * dist, n.y * dist, n.z * dist);
+
+    u16 bv[4];
+    u32 cnt = orig.is_quad ? 4 : 3;
+    bv[0] = orig.v0; bv[1] = orig.v1; bv[2] = orig.v2; bv[3] = orig.v3;
+
+    vec3_f32_t top[4];
+    u16 tv[4];
+    for (u32 i = 0; i < cnt; i++)
+    {
+        vec3_f32_t p = s->em.verts[bv[i]];
+        top[i] = vec3_f32(_snap_f32(p.x + off.x, s->snap),
+                          _snap_f32(p.y + off.y, s->snap),
+                          _snap_f32(p.z + off.z, s->snap));
+        if (s->em.vert_count < s->em.vert_cap)
+        {
+            tv[i] = (u16)s->em.vert_count;
+            s->em.verts[s->em.vert_count++] = top[i];
+        }
+        else
+        {
+            tv[i] = bv[i];
+        }
+    }
+
+    /* Update cap face to use extruded top vertices */
+    s->em.faces[s->sel_face].v0 = tv[0];
+    s->em.faces[s->sel_face].v1 = tv[1];
+    s->em.faces[s->sel_face].v2 = tv[2];
+    if (orig.is_quad) { s->em.faces[s->sel_face].v3 = tv[3]; }
+
+    /* Push side walls connecting old ring -> new ring */
+    for (u32 i = 0; i < cnt; i++)
+    {
+        u32 j = (i + 1) % cnt;
+        if (s->em.face_count < s->em.face_cap)
+        {
+            edit_face_t *sf = &s->em.faces[s->em.face_count++];
+            sf->v0 = bv[i]; sf->v1 = bv[j]; sf->v2 = tv[j]; sf->v3 = tv[i];
+            sf->color = orig.color;
+            sf->is_quad = 1;
+        }
+    }
+
+    _rebuild_mesh(s);
+    c::strncpy(&s->status[0], "Extruded face", 79);
+}
+
+void _ps1_scale_face(inst_t *s, f32 factor)
+{
+    if (s->sel_face < 0 || s->sel_face >= (i32)s->em.face_count) { return; }
+    _save_undo(s);
+    edit_face_t *f = &s->em.faces[s->sel_face];
+    u16 idx[4];
+    u32 cnt = f->is_quad ? 4 : 3;
+    idx[0] = f->v0; idx[1] = f->v1; idx[2] = f->v2; idx[3] = f->v3;
+
+    vec3_f32_t ctr = vec3_f32(0.0f, 0.0f, 0.0f);
+    for (u32 i = 0; i < cnt; i++)
+    {
+        ctr.x += s->em.verts[idx[i]].x;
+        ctr.y += s->em.verts[idx[i]].y;
+        ctr.z += s->em.verts[idx[i]].z;
+    }
+    f32 inv = 1.0f / (f32)cnt;
+    ctr.x *= inv; ctr.y *= inv; ctr.z *= inv;
+
+    for (u32 i = 0; i < cnt; i++)
+    {
+        vec3_f32_t p = s->em.verts[idx[i]];
+        s->em.verts[idx[i]] = vec3_f32(ctr.x + (p.x - ctr.x) * factor,
+                                       ctr.y + (p.y - ctr.y) * factor,
+                                       ctr.z + (p.z - ctr.z) * factor);
+    }
+    _rebuild_mesh(s);
+    c::strncpy(&s->status[0], "Scaled face", 79);
+}
+
+void _ps1_move_sel(inst_t *s, f32 dx, f32 dy, f32 dz)
+{
+    if (s->ps1_sel_kind == MODED_PSEL_VERT)
+    {
+        if (s->sel_vert < 0 || s->sel_vert >= (i32)s->em.vert_count) { return; }
+        _save_undo(s);
+        vec3_f32_t p = s->em.verts[s->sel_vert];
+        s->em.verts[s->sel_vert] = vec3_f32(_snap_f32(p.x + dx, s->snap),
+                                            _snap_f32(p.y + dy, s->snap),
+                                            _snap_f32(p.z + dz, s->snap));
+    }
+    else
+    {
+        if (s->sel_face < 0 || s->sel_face >= (i32)s->em.face_count) { return; }
+        _save_undo(s);
+        edit_face_t *f = &s->em.faces[s->sel_face];
+        u16 idx[4];
+        u32 cnt = f->is_quad ? 4 : 3;
+        idx[0] = f->v0; idx[1] = f->v1; idx[2] = f->v2; idx[3] = f->v3;
+        for (u32 i = 0; i < cnt; i++)
+        {
+            vec3_f32_t p = s->em.verts[idx[i]];
+            s->em.verts[idx[i]] = vec3_f32(_snap_f32(p.x + dx, s->snap),
+                                           _snap_f32(p.y + dy, s->snap),
+                                           _snap_f32(p.z + dz, s->snap));
+        }
+    }
+    _rebuild_mesh(s);
+}
+
+void _ps1_bake_from_voxels(inst_t *s)
+{
+    _save_undo(s);
+    sea::mesh_t *nm = _vox_greedy_mesh(s, &s->em);
+    if (!nm) { return; }
+    if (s->mesh) { sea::mesh_free(s->mesh); }
+    s->mesh = nm;
+    s->mode = MODED_MODE_PS1;
+    s->sel_face = (s->em.face_count > 0) ? 0 : -1;
+    s->sel_vert = (s->em.vert_count > 0) ? 0 : -1;
+    _sync_to_target(s);
+    c::snprintf(&s->status[0], 80, "Baked -> PS1 (%u verts, %u faces)", s->em.vert_count, s->em.face_count);
+}
+
+/* ---- Wavefront .OBJ Save & Load (100% sea::mesh_load_obj compatible + # c color) ---- */
+
+bool _save_obj(inst_t *s, u8 *path)
+{
+    if (!s || !s->mesh || !path || path[0] == 0) { return false; }
+    u32 cap = 1024 + s->mesh->tri_count * 192;
+    u8 *buf = (u8 *)c::malloc(cap);
+    if (!buf) { return false; }
+
+    u32 pos = 0;
+    pos += (u32)c::snprintf(buf + pos, cap - pos, "# JonOS Model Editor (Voxel+PS1)\n");
+    pos += (u32)c::snprintf(buf + pos, cap - pos, "vt 0.0 1.0\nvt 1.0 1.0\nvt 1.0 0.0\nvt 0.0 0.0\n");
+
+    for (u32 i = 0; i < s->mesh->tri_count && pos + 256 < cap; i++)
+    {
+        sea::tri_t *t = &s->mesh->tris[i];
+        u32 base = i * 3 + 1;
+        pos += (u32)c::snprintf(buf + pos, cap - pos, "v %f4 %f4 %f4\n", (f64)t->p0.x, (f64)t->p0.y, (f64)t->p0.z);
+        pos += (u32)c::snprintf(buf + pos, cap - pos, "v %f4 %f4 %f4\n", (f64)t->p1.x, (f64)t->p1.y, (f64)t->p1.z);
+        pos += (u32)c::snprintf(buf + pos, cap - pos, "v %f4 %f4 %f4\n", (f64)t->p2.x, (f64)t->p2.y, (f64)t->p2.z);
+        pos += (u32)c::snprintf(buf + pos, cap - pos, "# c %08x\n", t->color);
+        pos += (u32)c::snprintf(buf + pos, cap - pos, "f %u/1 %u/2 %u/3\n", base, base + 1, base + 2);
+    }
+
+    bool ok = plug::write_fpfs(path, buf, pos);
+    c::free(buf);
+    if (ok)
+    {
+        s->dirty = false;
+        c::strncpy(&s->file_path[0], path, 255);
+        c::snprintf(&s->status[0], 80, "Saved %u tris -> OBJ", s->mesh->tri_count);
+    }
+    return ok;
+}
+
+void _auto_frame(inst_t *s)
+{
+    if (!s || !s->mesh || !s->mesh->tris || s->mesh->tri_count == 0) { return; }
+    vec3_f32_t mn = s->mesh->tris[0].p0;
+    vec3_f32_t mx = mn;
+    for (u32 i = 0; i < s->mesh->tri_count; i++)
+    {
+        sea::tri_t *t = &s->mesh->tris[i];
+        vec3_f32_t pts[3] = { t->p0, t->p1, t->p2 };
+        for (u32 k = 0; k < 3; k++)
+        {
+            if (pts[k].x < mn.x) { mn.x = pts[k].x; }
+            if (pts[k].y < mn.y) { mn.y = pts[k].y; }
+            if (pts[k].z < mn.z) { mn.z = pts[k].z; }
+            if (pts[k].x > mx.x) { mx.x = pts[k].x; }
+            if (pts[k].y > mx.y) { mx.y = pts[k].y; }
+            if (pts[k].z > mx.z) { mx.z = pts[k].z; }
+        }
+    }
+    s->focus = vec3_f32((mn.x + mx.x) * 0.5f, (mn.y + mx.y) * 0.5f, (mn.z + mx.z) * 0.5f);
+    f32 ex = mx.x - mn.x;
+    f32 ey = mx.y - mn.y;
+    f32 ez = mx.z - mn.z;
+    f32 span = ex;
+    if (ey > span) { span = ey; }
+    if (ez > span) { span = ez; }
+    f32 d = span * 1.9f;
+    if (d < 3.6f)   { d = 3.6f; }
+    if (d > 220.0f) { d = 220.0f; }
+    s->dist = d;
+}
+
+bool _load_obj(inst_t *s, u8 *path)
+{
+    sea::mesh_t *m = sea::mesh_load_obj(path);
+    if (!m) { return false; }
+    if (s->mesh) { sea::mesh_free(s->mesh); }
+    s->mesh = m;
+    _em_from_sea_mesh(&s->em, m);
+    s->mode = MODED_MODE_PS1;
+    s->sel_face = (s->em.face_count > 0) ? 0 : -1;
+    s->sel_vert = (s->em.vert_count > 0) ? 0 : -1;
+    _auto_frame(s);
+    c::strncpy(&s->file_path[0], path, 255);
+    _sync_to_target(s);
+    c::snprintf(&s->status[0], 80, "Loaded OBJ (%u tris)", m->tri_count);
+    return true;
+}
+
+/* ---- 3D Camera Projection + Software Z-Buffered Rasterizer ---- */
+
+void _cam_basis(inst_t *s, vec3_f32_t *out_eye, vec3_f32_t *out_right, vec3_f32_t *out_up, vec3_f32_t *out_fwd)
+{
+    f32 cy = cos_f32(s->yaw),   sy = sin_f32(s->yaw);
+    f32 cp = cos_f32(s->pitch), sp = sin_f32(s->pitch);
+
+    vec3_f32_t eye = vec3_f32(s->focus.x + s->dist * cp * sy,
+                              s->focus.y + s->dist * sp,
+                              s->focus.z + s->dist * cp * cy);
+    vec3_f32_t fwd = vec3_f32_normalize(vec3_f32_sub(s->focus, eye));
+    vec3_f32_t world_up = vec3_f32(0.0f, 1.0f, 0.0f);
+    vec3_f32_t right = vec3_f32_normalize(vec3_f32_cross(fwd, world_up));
+    vec3_f32_t up = vec3_f32_cross(right, fwd);
+
+    *out_eye = eye; *out_right = right; *out_up = up; *out_fwd = fwd;
+}
+
+bool _project(inst_t *s, vec3_f32_t p, vec3_f32_t eye, vec3_f32_t right, vec3_f32_t up, vec3_f32_t fwd,
+              f32 *sx, f32 *sy, f32 *sz)
+{
+    vec3_f32_t d = vec3_f32_sub(p, eye);
+    f32 cz = vec3_f32_dot(d, fwd);
+    if (cz < 0.08f) { return false; }
+    f32 cx = vec3_f32_dot(d, right);
+    f32 cy = vec3_f32_dot(d, up);
+    f32 fov = (f32)((s->vp_w < s->vp_h) ? s->vp_w : s->vp_h) * 0.95f;
+    *sx = (f32)s->vp_x + (f32)s->vp_w * 0.5f + (cx / cz) * fov;
+    *sy = (f32)s->vp_y + (f32)s->vp_h * 0.5f - (cy / cz) * fov;
+    *sz = cz;
+    return true;
+}
+
+void _draw_line(canvas_t *cv, i32 x0, i32 y0, i32 x1, i32 y1, u32 col, i32 vx, i32 vy, i32 vw, i32 vh)
+{
+    i32 dx = x1 - x0; if (dx < 0) { dx = -dx; }
+    i32 dy = y1 - y0; if (dy < 0) { dy = -dy; }
+    i32 sx = (x0 < x1) ? 1 : -1;
+    i32 sy = (y0 < y1) ? 1 : -1;
+    i32 err = dx - dy;
+    i32 steps = dx + dy + 2;
+    while (steps-- > 0)
+    {
+        if (x0 >= vx && y0 >= vy && x0 < vx + vw && y0 < vy + vh)
+        {
+            cv->buf[(u64)y0 * cv->stride + (u64)x0] = col;
+        }
+        if (x0 == x1 && y0 == y1) { break; }
+        i32 e2 = err * 2;
+        if (e2 > -dy) { err -= dy; x0 += sx; }
+        if (e2 < dx)  { err += dx; y0 += sy; }
+    }
+}
+
+void _draw_line_z(inst_t *s, canvas_t *cv,
+                  i32 x0, i32 y0, f32 z0, i32 x1, i32 y1, f32 z1, u32 col)
+{
+    i32 dx = x1 - x0; if (dx < 0) { dx = -dx; }
+    i32 dy = y1 - y0; if (dy < 0) { dy = -dy; }
+    i32 sx = (x0 < x1) ? 1 : -1;
+    i32 sy = (y0 < y1) ? 1 : -1;
+    i32 err = dx - dy;
+    i32 total = (dx > dy) ? dx : dy;
+    if (total <= 0) { total = 1; }
+    f32 inv_tot = 1.0f / (f32)total;
+    f32 bias = s->dist * 0.012f;
+    if (bias < 0.04f) { bias = 0.04f; }
+    i32 step = 0;
+    i32 limit = dx + dy + 2;
+    while (limit-- > 0)
+    {
+        if (x0 >= s->vp_x && y0 >= s->vp_y && x0 < s->vp_x + s->vp_w && y0 < s->vp_y + s->vp_h)
+        {
+            f32 t = (f32)step * inv_tot;
+            if (t > 1.0f) { t = 1.0f; }
+            f32 z = z0 + (z1 - z0) * t;
+            i32 zi = (y0 - s->vp_y) * s->vp_w + (x0 - s->vp_x);
+            if (z <= s->zbuf[zi] + bias)
+            {
+                cv->buf[(u64)y0 * cv->stride + (u64)x0] = col;
+            }
+        }
+        if (x0 == x1 && y0 == y1) { break; }
+        i32 e2 = err * 2;
+        if (e2 > -dy) { err -= dy; x0 += sx; }
+        if (e2 < dx)  { err += dx; y0 += sy; }
+        step++;
+    }
+}
+
+void _fill_tri_z(inst_t *s, canvas_t *cv,
+                 f32 x0, f32 y0, f32 z0, f32 x1, f32 y1, f32 z1, f32 x2, f32 y2, f32 z2, u32 col)
+{
+    f32 area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
+    if (area > -0.25f && area < 0.25f) { return; }
+    f32 inv_a = 1.0f / area;
+
+    i32 min_x = (i32)x0; if ((i32)x1 < min_x) { min_x = (i32)x1; } if ((i32)x2 < min_x) { min_x = (i32)x2; }
+    i32 max_x = (i32)x0; if ((i32)x1 > max_x) { max_x = (i32)x1; } if ((i32)x2 > max_x) { max_x = (i32)x2; }
+    i32 min_y = (i32)y0; if ((i32)y1 < min_y) { min_y = (i32)y1; } if ((i32)y2 < min_y) { min_y = (i32)y2; }
+    i32 max_y = (i32)y0; if ((i32)y1 > max_y) { max_y = (i32)y1; } if ((i32)y2 > max_y) { max_y = (i32)y2; }
+
+    if (min_x < s->vp_x) { min_x = s->vp_x; }
+    if (min_y < s->vp_y) { min_y = s->vp_y; }
+    if (max_x >= s->vp_x + s->vp_w) { max_x = s->vp_x + s->vp_w - 1; }
+    if (max_y >= s->vp_y + s->vp_h) { max_y = s->vp_y + s->vp_h - 1; }
+
+    for (i32 y = min_y; y <= max_y; y++)
+    {
+        f32 py = (f32)y + 0.5f;
+        i32 zrow = (y - s->vp_y) * s->vp_w;
+        for (i32 x = min_x; x <= max_x; x++)
+        {
+            f32 px = (f32)x + 0.5f;
+            f32 w0 = ((x1 - px) * (y2 - py) - (x2 - px) * (y1 - py)) * inv_a;
+            f32 w1 = ((x2 - px) * (y0 - py) - (x0 - px) * (y2 - py)) * inv_a;
+            f32 w2 = 1.0f - w0 - w1;
+            if (w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f)
+            {
+                f32 z = w0 * z0 + w1 * z1 + w2 * z2;
+                i32 zi = zrow + (x - s->vp_x);
+                if (z < s->zbuf[zi])
+                {
+                    s->zbuf[zi] = z;
+                    cv->buf[(u64)y * cv->stride + (u64)x] = col;
+                }
+            }
+        }
+    }
+}
+
+u32 _shade_color(u32 col, vec3_f32_t n)
+{
+    vec3_f32_t ldir = vec3_f32_normalize(vec3_f32(0.55f, 0.85f, 0.45f));
+    f32 ndl = vec3_f32_dot(n, ldir);
+    if (ndl < 0.0f) { ndl = -ndl * 0.25f; }
+    f32 lit = 0.38f + 0.62f * ndl;
+    if (lit > 1.0f) { lit = 1.0f; }
+    u32 r = (u32)((f32)((col >> 16) & 0xFF) * lit);
+    u32 g = (u32)((f32)((col >> 8)  & 0xFF) * lit);
+    u32 b = (u32)((f32)(col & 0xFF)         * lit);
+    return 0xFF000000 | (r << 16) | (g << 8) | b;
+}
+
+/* ---- Voxel 3D Raycast DDA Picker ---- */
+
+bool _vox_raycast(inst_t *s, i32 mx, i32 my, i32 *hx, i32 *hy, i32 *hz, i32 *nx, i32 *ny, i32 *nz)
+{
+    vec3_f32_t eye, right, up, fwd;
+    _cam_basis(s, &eye, &right, &up, &fwd);
+    f32 fov = (f32)((s->vp_w < s->vp_h) ? s->vp_w : s->vp_h) * 0.95f;
+    f32 u = ((f32)mx - ((f32)s->vp_x + (f32)s->vp_w * 0.5f)) / fov;
+    f32 v = (((f32)s->vp_y + (f32)s->vp_h * 0.5f) - (f32)my) / fov;
+    vec3_f32_t rd = vec3_f32_normalize(vec3_f32(fwd.x + right.x * u + up.x * v,
+                                                fwd.y + right.y * u + up.y * v,
+                                                fwd.z + right.z * u + up.z * v));
+
+    f32 cell = 0.25f;
+    f32 half = (f32)MODED_VOX_DIM * 0.5f * cell;
+    i32 prev_x = -1, prev_y = -1, prev_z = -1;
+
+    for (i32 step = 1; step < 320; step++)
+    {
+        f32 t = (f32)step * 0.045f;
+        f32 wx = eye.x + rd.x * t;
+        f32 wy = eye.y + rd.y * t;
+        f32 wz = eye.z + rd.z * t;
+
+        i32 gx = (i32)((wx + half) / cell);
+        i32 gy = (i32)(wy / cell);
+        i32 gz = (i32)((wz + half) / cell);
+
+        if (wy < 0.0f && prev_y >= 0 && gx >= 0 && gx < MODED_VOX_DIM && gz >= 0 && gz < MODED_VOX_DIM)
+        {
+            *hx = gx; *hy = -1; *hz = gz;
+            *nx = 0;  *ny = 1;  *nz = 0;
+            return true;
+        }
+        if (gx >= 0 && gx < MODED_VOX_DIM && gy >= 0 && gy < MODED_VOX_DIM && gz >= 0 && gz < MODED_VOX_DIM)
+        {
+            if (_vox_get(s, gx, gy, gz) != 0)
+            {
+                *hx = gx; *hy = gy; *hz = gz;
+                *nx = (prev_x >= 0) ? (prev_x - gx) : 0;
+                *ny = (prev_y >= 0) ? (prev_y - gy) : 1;
+                *nz = (prev_z >= 0) ? (prev_z - gz) : 0;
+                return true;
+            }
+        }
+        prev_x = gx; prev_y = gy; prev_z = gz;
+    }
+    return false;
+}
+
+/* ---- Plugin VTable ---- */
+
+u8 *pl_open(u8 *target, u32 kind, plug_host_t *host, plug_cfg_t *cfg)
+{
+    inst_t *s = (inst_t *)c::malloc(sizeof(inst_t));
+    if (!s) { return (u8 *)(0); }
+    c::memset((u8 *)s, 0, sizeof(inst_t));
+
+    s->target_kind = kind;
+    s->host        = host;
+    s->cfg_flags   = cfg ? cfg->flags : 0;
+    s->snap        = 0.25f;
+    s->yaw         = 0.65f;
+    s->pitch       = 0.48f;
+    s->dist        = 5.2f;
+    s->focus       = vec3_f32(0.0f, 0.8f, 0.0f);
+    s->wireframe   = true;
+    s->sel_face    = -1;
+    s->sel_vert    = -1;
+
+    _init_palette(s);
+    _em_init(&s->em);
+    s->voxels = (u8 *)c::malloc(MODED_VOX_TOTAL);
+    c::memset(s->voxels, 0, MODED_VOX_TOTAL);
+
+    u8 mode_arg[24];
+    bool force_voxel = (cfg && cfg->args && plug::arg_str(cfg->args, "mode", &mode_arg[0], 24) &&
+                        c::strcmp(&mode_arg[0], "voxel") == 0);
+
+    if (kind == PLUG_ASSET_MESH && target)
+    {
+        sea::mesh_t *tm = (sea::mesh_t *)target;
+        s->target_mesh = tm;
+        if (tm->tri_count > 0 && !force_voxel)
+        {
+            _em_from_sea_mesh(&s->em, tm);
+            s->mode = MODED_MODE_PS1;
+            s->sel_face = 0;
+            s->sel_vert = 0;
+            s->mesh = _em_to_sea_mesh(&s->em);
+            c::snprintf(&s->status[0], 80, "PS1 Mesh (%u verts, %u faces)", s->em.vert_count, s->em.face_count);
+        }
+        else
+        {
+            _vox_preset_cube(s);
+            s->mode = MODED_MODE_VOXEL;
+            s->mesh = _vox_greedy_mesh(s, (edit_mesh_t *)(0));
+            c::strncpy(&s->status[0], "Voxel mode: LMB Add, RMB Carve, Drag Orbit", 79);
+        }
+    }
+    else if (kind == PLUG_ASSET_PATH && target)
+    {
+        if (!_load_obj(s, target))
+        {
+            _vox_preset_cottage(s);
+            s->mode = MODED_MODE_VOXEL;
+            s->mesh = _vox_greedy_mesh(s, (edit_mesh_t *)(0));
+        }
+    }
+    else
+    {
+        _vox_preset_cottage(s);
+        s->mode = force_voxel ? MODED_MODE_VOXEL : MODED_MODE_VOXEL;
+        s->mesh = _vox_greedy_mesh(s, (edit_mesh_t *)(0));
+        c::strncpy(&s->status[0], "Voxel Cottage ready (click Bake->PS1 to edit verts)", 79);
+    }
+
+    _auto_frame(s);
+    return (u8 *)s;
+}
+
+void pl_close(u8 *inst)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s) { return; }
+    if (s->mesh)     { sea::mesh_free(s->mesh); }
+    if (s->voxels)   { c::free(s->voxels); }
+    if (s->undo_vox) { c::free(s->undo_vox); }
+    if (s->zbuf)     { c::free((u8 *)s->zbuf); }
+    _em_free(&s->em);
+    _em_free(&s->undo_em);
+    c::free((u8 *)s);
+}
+
+void _pick_ps1_at(inst_t *s, i32 mx, i32 my)
+{
+    vec3_f32_t eye, right, up, fwd;
+    _cam_basis(s, &eye, &right, &up, &fwd);
+
+    if (s->ps1_sel_kind == MODED_PSEL_VERT)
+    {
+        f32 best_d2 = 900.0f;
+        i32 best = -1;
+        for (u32 i = 0; i < s->em.vert_count; i++)
+        {
+            f32 sx, sy, sz;
+            if (_project(s, s->em.verts[i], eye, right, up, fwd, &sx, &sy, &sz))
+            {
+                f32 dx = sx - (f32)mx;
+                f32 dy = sy - (f32)my;
+                f32 d2 = dx * dx + dy * dy;
+                if (d2 < best_d2) { best_d2 = d2; best = (i32)i; }
+            }
+        }
+        if (best >= 0) { s->sel_vert = best; }
+    }
+    else
+    {
+        f32 best_d2 = 2500.0f;
+        i32 best = -1;
+        for (u32 i = 0; i < s->em.face_count; i++)
+        {
+            edit_face_t *f = &s->em.faces[i];
+            vec3_f32_t c_pt = s->em.verts[f->v0];
+            c_pt = vec3_f32_add(c_pt, s->em.verts[f->v1]);
+            c_pt = vec3_f32_add(c_pt, s->em.verts[f->v2]);
+            f32 div = 3.0f;
+            if (f->is_quad && f->v3 < s->em.vert_count)
+            {
+                c_pt = vec3_f32_add(c_pt, s->em.verts[f->v3]);
+                div = 4.0f;
+            }
+            c_pt = vec3_f32(c_pt.x / div, c_pt.y / div, c_pt.z / div);
+            f32 sx, sy, sz;
+            if (_project(s, c_pt, eye, right, up, fwd, &sx, &sy, &sz))
+            {
+                f32 dx = sx - (f32)mx;
+                f32 dy = sy - (f32)my;
+                f32 d2 = dx * dx + dy * dy;
+                if (d2 < best_d2) { best_d2 = d2; best = (i32)i; }
+            }
+        }
+        if (best >= 0) { s->sel_face = best; }
+    }
+}
+
+u32 pl_event(u8 *inst, event_t *ev)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s || !ev) { return PLUG_EV_NONE; }
+
+    if (ev->type == EV_MOUSE_SCROLL)
+    {
+        s->dist -= (f32)ev->payload.mouse_scroll.delta * 0.45f;
+        if (s->dist < 1.2f)  { s->dist = 1.2f; }
+        if (s->dist > 18.0f) { s->dist = 18.0f; }
+        return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+    }
+
+    if (ev->type == EV_KEY_PRESS)
+    {
+        u8 sc   = ev->payload.keys.scancode;
+        u8 mods = ev->payload.keys.modifiers;
+        u8 ch   = ev->payload.keys.ascii;
+
+        if ((mods & MOD_CTRL) != 0 && (ch == 'z' || ch == 'Z' || sc == SC_Z))
+        {
+            return _do_undo(s) ? (PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED) : PLUG_EV_CONSUMED;
+        }
+        if (ch == 'w' || ch == 'W')
+        {
+            if (s->mode == MODED_MODE_PS1) { _ps1_move_sel(s, 0.0f, 0.0f, -s->snap); return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED; }
+            s->wireframe = !s->wireframe;
+            return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+        }
+        if (s->mode == MODED_MODE_PS1)
+        {
+            if (ch == 's' || ch == 'S') { _ps1_move_sel(s, 0.0f, 0.0f,  s->snap); return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED; }
+            if (ch == 'a' || ch == 'A') { _ps1_move_sel(s, -s->snap, 0.0f, 0.0f); return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED; }
+            if (ch == 'd' || ch == 'D') { _ps1_move_sel(s,  s->snap, 0.0f, 0.0f); return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED; }
+            if (ch == 'e' || ch == 'E') { _ps1_move_sel(s, 0.0f,  s->snap, 0.0f); return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED; }
+            if (ch == 'q' || ch == 'Q') { _ps1_move_sel(s, 0.0f, -s->snap, 0.0f); return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED; }
+            if (ch == 'x' || ch == 'X') { _ps1_extrude_face(s, s->snap); return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED; }
+            if (ch == '[')
+            {
+                if (s->ps1_sel_kind == MODED_PSEL_FACE && s->em.face_count > 0)
+                {
+                    s->sel_face = (s->sel_face <= 0) ? ((i32)s->em.face_count - 1) : (s->sel_face - 1);
+                }
+                else if (s->em.vert_count > 0)
+                {
+                    s->sel_vert = (s->sel_vert <= 0) ? ((i32)s->em.vert_count - 1) : (s->sel_vert - 1);
+                }
+                return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+            }
+            if (ch == ']')
+            {
+                if (s->ps1_sel_kind == MODED_PSEL_FACE && s->em.face_count > 0)
+                {
+                    s->sel_face = (s->sel_face + 1) % (i32)s->em.face_count;
+                }
+                else if (s->em.vert_count > 0)
+                {
+                    s->sel_vert = (s->sel_vert + 1) % (i32)s->em.vert_count;
+                }
+                return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+            }
+        }
+        return PLUG_EV_NONE;
+    }
+
+    if (ev->type == EV_MOUSE_MOVE)
+    {
+        i32 mx = ev->payload.mouse_move.x_abs;
+        i32 my = ev->payload.mouse_move.y_abs;
+        s->mx = mx; s->my = my;
+        if (s->orbiting)
+        {
+            s->yaw   += (f32)(mx - s->drag_lx) * 0.012f;
+            s->pitch += (f32)(my - s->drag_ly) * 0.010f;
+            if (s->pitch > 1.35f)  { s->pitch = 1.35f; }
+            if (s->pitch < -1.10f) { s->pitch = -1.10f; }
+            s->drag_lx = mx; s->drag_ly = my;
+            return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+        }
+        return PLUG_EV_NONE;
+    }
+
+    if (ev->type == EV_MOUSE_BUTTON)
+    {
+        i32 mx = (i32)ev->payload.mouse_buttons.x;
+        i32 my = (i32)ev->payload.mouse_buttons.y;
+        u8 btn = ev->payload.mouse_buttons.button;
+        u8 dn  = ev->payload.mouse_buttons.pressed;
+        s->mx = mx; s->my = my;
+
+        if (!dn)
+        {
+            s->orbiting = false;
+            return PLUG_EV_CONSUMED;
+        }
+
+        /* Top bar */
+        if (my < s->bar_h)
+        {
+            i32 bx = 6;
+            i32 bh = s->bar_h - 6;
+            if (plug::pt_in(mx, my, bx, 3, 62, bh)) { s->mode = MODED_MODE_VOXEL; _rebuild_mesh(s); return PLUG_EV_CONSUMED | PLUG_EV_DIRTY; }
+            bx += 66;
+            if (plug::pt_in(mx, my, bx, 3, 74, bh)) { s->mode = MODED_MODE_PS1; if (s->em.face_count == 0) { _ps1_bake_from_voxels(s); } else { _rebuild_mesh(s); } return PLUG_EV_CONSUMED | PLUG_EV_DIRTY; }
+            bx += 78;
+            if (plug::pt_in(mx, my, bx, 3, 86, bh)) { _ps1_bake_from_voxels(s); return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED; }
+            bx += 90;
+            if (plug::pt_in(mx, my, bx, 3, 52, bh))
+            {
+                u8 path[256];
+                if (plug::browse(&path[0], "mode=open;title=Open OBJ")) { _load_obj(s, &path[0]); }
+                return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+            }
+            bx += 56;
+            if (plug::pt_in(mx, my, bx, 3, 52, bh))
+            {
+                u8 path[256];
+                if (plug::browse(&path[0], "mode=save;title=Save OBJ;hint=model.obj")) { _save_obj(s, &path[0]); }
+                return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+            }
+            bx += 56;
+            if (plug::pt_in(mx, my, bx, 3, 50, bh)) { s->wireframe = !s->wireframe; return PLUG_EV_CONSUMED | PLUG_EV_DIRTY; }
+            bx += 54;
+            if (plug::pt_in(mx, my, bx, 3, 50, bh)) { _do_undo(s); return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED; }
+            bx += 54;
+            if (plug::pt_in(mx, my, bx, 3, 54, bh)) { c::plug_host_commit(s->host); return PLUG_EV_CONSUMED | PLUG_EV_COMMIT; }
+            return PLUG_EV_CONSUMED;
+        }
+
+        /* Left sidebar */
+        if (mx < s->side_w)
+        {
+            i32 bw = s->side_w - 16;
+            i32 y  = s->bar_h + 10;
+
+            if (s->mode == MODED_MODE_VOXEL)
+            {
+                if (plug::pt_in(mx, my, 8, y, bw, 22)) { s->vox_tool = MODED_VTOOL_ADD;   return PLUG_EV_CONSUMED | PLUG_EV_DIRTY; } y += 26;
+                if (plug::pt_in(mx, my, 8, y, bw, 22)) { s->vox_tool = MODED_VTOOL_CARVE; return PLUG_EV_CONSUMED | PLUG_EV_DIRTY; } y += 26;
+                if (plug::pt_in(mx, my, 8, y, bw, 22)) { s->vox_tool = MODED_VTOOL_PAINT; return PLUG_EV_CONSUMED | PLUG_EV_DIRTY; } y += 30;
+                if (plug::pt_in(mx, my, 8, y, bw / 2 - 2, 22)) { s->mirror_x = !s->mirror_x; return PLUG_EV_CONSUMED | PLUG_EV_DIRTY; }
+                if (plug::pt_in(mx, my, 8 + bw / 2 + 2, y, bw / 2 - 2, 22)) { s->mirror_z = !s->mirror_z; return PLUG_EV_CONSUMED | PLUG_EV_DIRTY; }
+                y += 30;
+                if (plug::pt_in(mx, my, 8, y, bw / 2 - 2, 22)) { _save_undo(s); _vox_preset_cube(s); _rebuild_mesh(s); return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED; }
+                if (plug::pt_in(mx, my, 8 + bw / 2 + 2, y, bw / 2 - 2, 22)) { _save_undo(s); _vox_preset_cottage(s); _rebuild_mesh(s); return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED; }
+                y += 26;
+                if (plug::pt_in(mx, my, 8, y, bw, 22)) { _save_undo(s); c::memset(s->voxels, 0, MODED_VOX_TOTAL); _rebuild_mesh(s); return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED; }
+                y += 34;
+            }
+            else
+            {
+                if (plug::pt_in(mx, my, 8, y, bw / 2 - 2, 22)) { s->ps1_sel_kind = MODED_PSEL_FACE; return PLUG_EV_CONSUMED | PLUG_EV_DIRTY; }
+                if (plug::pt_in(mx, my, 8 + bw / 2 + 2, y, bw / 2 - 2, 22)) { s->ps1_sel_kind = MODED_PSEL_VERT; return PLUG_EV_CONSUMED | PLUG_EV_DIRTY; }
+                y += 28;
+                if (plug::pt_in(mx, my, 8, y, bw / 2 - 2, 22)) { _ps1_add_box(s, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f); return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED; }
+                if (plug::pt_in(mx, my, 8 + bw / 2 + 2, y, bw / 2 - 2, 22)) { _ps1_add_pyramid(s); return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED; }
+                y += 28;
+                if (plug::pt_in(mx, my, 8, y, bw, 22)) { _ps1_extrude_face(s, s->snap); return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED; } y += 26;
+                if (plug::pt_in(mx, my, 8, y, bw / 2 - 2, 22)) { _ps1_scale_face(s, 0.85f); return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED; }
+                if (plug::pt_in(mx, my, 8 + bw / 2 + 2, y, bw / 2 - 2, 22)) { _ps1_scale_face(s, 1.15f); return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED; }
+                y += 26;
+                if (plug::pt_in(mx, my, 8, y, bw / 2 - 2, 22))
+                {
+                    if (s->sel_face >= 0 && s->sel_face < (i32)s->em.face_count)
+                    {
+                        _save_undo(s);
+                        s->em.faces[s->sel_face].color = s->palette[(s->pal_idx - 1) & 15];
+                        _rebuild_mesh(s);
+                    }
+                    return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED;
+                }
+                if (plug::pt_in(mx, my, 8 + bw / 2 + 2, y, bw / 2 - 2, 22))
+                {
+                    s->snap = (s->snap < 0.2f) ? 0.25f : ((s->snap < 0.4f) ? 0.5f : 0.125f);
+                    return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+                }
+                y += 32;
+            }
+
+            /* 4x4 palette */
+            i32 sw = (bw - 12) / 4;
+            if (sw < 14) { sw = 14; }
+            for (u32 pi = 0; pi < 16; pi++)
+            {
+                i32 sx = 8 + (i32)(pi % 4) * (sw + 4);
+                i32 sy = y + (i32)(pi / 4) * (sw + 4);
+                if (plug::pt_in(mx, my, sx, sy, sw, sw))
+                {
+                    s->pal_idx = (u8)(pi + 1);
+                    return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+                }
+            }
+            return PLUG_EV_CONSUMED;
+        }
+
+        /* 3D Viewport click */
+        if (plug::pt_in(mx, my, s->vp_x, s->vp_y, s->vp_w, s->vp_h))
+        {
+            if (btn == 1 || btn == 2)
+            {
+                s->orbiting = true;
+                s->drag_lx = mx;
+                s->drag_ly = my;
+                return PLUG_EV_CONSUMED;
+            }
+            if (s->mode == MODED_MODE_VOXEL)
+            {
+                i32 hx, hy, hz, nx, ny, nz;
+                if (_vox_raycast(s, mx, my, &hx, &hy, &hz, &nx, &ny, &nz))
+                {
+                    _save_undo(s);
+                    if (s->vox_tool == MODED_VTOOL_ADD)
+                    {
+                        _vox_set(s, hx + nx, hy + ny, hz + nz, s->pal_idx);
+                    }
+                    else if (s->vox_tool == MODED_VTOOL_CARVE && hy >= 0)
+                    {
+                        _vox_set(s, hx, hy, hz, 0);
+                    }
+                    else if (s->vox_tool == MODED_VTOOL_PAINT && hy >= 0)
+                    {
+                        _vox_set(s, hx, hy, hz, s->pal_idx);
+                    }
+                    _rebuild_mesh(s);
+                    return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED;
+                }
+                else
+                {
+                    s->orbiting = true;
+                    s->drag_lx = mx;
+                    s->drag_ly = my;
+                }
+            }
+            else
+            {
+                _pick_ps1_at(s, mx, my);
+                return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+            }
+        }
+    }
+
+    return PLUG_EV_NONE;
+}
+
+void pl_render(u8 *inst, canvas_t *sub)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s || !sub || !sub->buf) { return; }
+
+    i32 cw = (i32)sub->w;
+    i32 ch = (i32)sub->h;
+    s->bar_h  = ((s->cfg_flags & PLUG_F_COMPACT) != 0) ? 24 : 30;
+    s->side_w = (cw < 480) ? 144 : 186;
+    s->vp_x   = s->side_w;
+    s->vp_y   = s->bar_h;
+    s->vp_w   = cw - s->side_w;
+    s->vp_h   = ch - s->bar_h - 22;
+    if (s->vp_w < 32) { s->vp_w = 32; }
+    if (s->vp_h < 32) { s->vp_h = 32; }
+
+    u32 need_z = (u32)(s->vp_w * s->vp_h);
+    if (!s->zbuf || s->zbuf_cap < need_z)
+    {
+        if (s->zbuf) { c::free((u8 *)s->zbuf); }
+        s->zbuf = (f32 *)c::malloc((u64)need_z * 4);
+        s->zbuf_cap = s->zbuf ? need_z : 0;
+    }
+
+    /* Backgrounds */
+    c::canvas_fill_rect((u8 *)sub, 0, 0, (u32)cw, (u32)ch, 0xFF141820);
+    c::canvas_fill_rect((u8 *)sub, 0, 0, (u32)cw, (u32)s->bar_h, 0xFF202532);
+    c::canvas_fill_rect((u8 *)sub, 0, (u32)s->bar_h, (u32)s->side_w, (u32)(ch - s->bar_h), 0xFF1A1F2B);
+    c::canvas_fill_rect((u8 *)sub, (u32)s->vp_x, (u32)s->vp_y, (u32)s->vp_w, (u32)s->vp_h, 0xFF11151E);
+
+    /* Top bar buttons */
+    i32 bx = 6;
+    i32 bh = s->bar_h - 6;
+    plug::draw_btn(sub, bx, 3, 62, bh, "Voxel",    s->mode == MODED_MODE_VOXEL, false); bx += 66;
+    plug::draw_btn(sub, bx, 3, 74, bh, "PS1 Mesh", s->mode == MODED_MODE_PS1,   false); bx += 78;
+    plug::draw_btn(sub, bx, 3, 86, bh, "Bake->PS1", false, false); bx += 90;
+    plug::draw_btn(sub, bx, 3, 52, bh, "Open",     false, false); bx += 56;
+    plug::draw_btn(sub, bx, 3, 52, bh, "Save",     false, false); bx += 56;
+    plug::draw_btn(sub, bx, 3, 50, bh, "Wire",     s->wireframe, false); bx += 54;
+    plug::draw_btn(sub, bx, 3, 50, bh, "Undo",     false, false); bx += 54;
+    plug::draw_btn(sub, bx, 3, 54, bh, "Done",     true,  false);
+
+    /* Sidebar tools */
+    i32 bw = s->side_w - 16;
+    i32 y  = s->bar_h + 10;
+    if (s->mode == MODED_MODE_VOXEL)
+    {
+        plug::draw_btn(sub, 8, y, bw, 22, "Add Voxel",   s->vox_tool == MODED_VTOOL_ADD,   false); y += 26;
+        plug::draw_btn(sub, 8, y, bw, 22, "Carve Voxel", s->vox_tool == MODED_VTOOL_CARVE, false); y += 26;
+        plug::draw_btn(sub, 8, y, bw, 22, "Paint Voxel", s->vox_tool == MODED_VTOOL_PAINT, false); y += 30;
+        plug::draw_btn(sub, 8, y, bw / 2 - 2, 22, "MirX", s->mirror_x, false);
+        plug::draw_btn(sub, 8 + bw / 2 + 2, y, bw / 2 - 2, 22, "MirZ", s->mirror_z, false);
+        y += 30;
+        plug::draw_btn(sub, 8, y, bw / 2 - 2, 22, "Cube", false, false);
+        plug::draw_btn(sub, 8 + bw / 2 + 2, y, bw / 2 - 2, 22, "House", false, false);
+        y += 26;
+        plug::draw_btn(sub, 8, y, bw, 22, "Clear Grid", false, false);
+        y += 34;
+    }
+    else
+    {
+        plug::draw_btn(sub, 8, y, bw / 2 - 2, 22, "Face", s->ps1_sel_kind == MODED_PSEL_FACE, false);
+        plug::draw_btn(sub, 8 + bw / 2 + 2, y, bw / 2 - 2, 22, "Vert", s->ps1_sel_kind == MODED_PSEL_VERT, false);
+        y += 28;
+        plug::draw_btn(sub, 8, y, bw / 2 - 2, 22, "+Box", false, false);
+        plug::draw_btn(sub, 8 + bw / 2 + 2, y, bw / 2 - 2, 22, "+Pyra", false, false);
+        y += 28;
+        plug::draw_btn(sub, 8, y, bw, 22, "Extrude (X)", false, false); y += 26;
+        plug::draw_btn(sub, 8, y, bw / 2 - 2, 22, "Inset", false, false);
+        plug::draw_btn(sub, 8 + bw / 2 + 2, y, bw / 2 - 2, 22, "Flare", false, false);
+        y += 26;
+        u8 snap_lbl[20];
+        c::snprintf(&snap_lbl[0], 20, "Snap%f2", (f64)s->snap);
+        plug::draw_btn(sub, 8, y, bw / 2 - 2, 22, "Paint", false, false);
+        plug::draw_btn(sub, 8 + bw / 2 + 2, y, bw / 2 - 2, 22, &snap_lbl[0], false, false);
+        y += 32;
+    }
+
+    /* 4x4 palette */
+    i32 sw = (bw - 12) / 4;
+    if (sw < 14) { sw = 14; }
+    for (u32 pi = 0; pi < 16; pi++)
+    {
+        i32 sx = 8 + (i32)(pi % 4) * (sw + 4);
+        i32 sy = y + (i32)(pi / 4) * (sw + 4);
+        c::canvas_fill_rect((u8 *)sub, (u32)sx, (u32)sy, (u32)sw, (u32)sw, s->palette[pi]);
+        u32 bd = ((u8)(pi + 1) == s->pal_idx) ? 0xFFFFFF00 : 0xFF4A5468;
+        c::canvas_rect((u8 *)sub, (u32)sx, (u32)sy, (u32)sw, (u32)sw, bd);
+    }
+
+    /* Render 3D scene */
+    if (s->zbuf)
+    {
+        for (u32 i = 0; i < need_z; i++) { s->zbuf[i] = 100000.0f; }
+
+        vec3_f32_t eye, right, up, fwd;
+        _cam_basis(s, &eye, &right, &up, &fwd);
+
+        /* Ground reference grid scaled to camera framing */
+        f32 gstep = s->dist * 0.12f;
+        if (gstep < 0.5f) { gstep = 0.5f; }
+        f32 ghalf = gstep * 4.0f;
+        for (i32 gi = -4; gi <= 4; gi++)
+        {
+            f32 g = (f32)gi * gstep;
+            u32 gcol = (gi == 0) ? 0xFF3A4B6A : 0xFF212836;
+            f32 ax, ay, az, bx0, by0, bz0;
+            if (_project(s, vec3_f32(s->focus.x + g, 0.0f, s->focus.z - ghalf), eye, right, up, fwd, &ax, &ay, &az) &&
+                _project(s, vec3_f32(s->focus.x + g, 0.0f, s->focus.z + ghalf), eye, right, up, fwd, &bx0, &by0, &bz0))
+            {
+                _draw_line(sub, (i32)ax, (i32)ay, (i32)bx0, (i32)by0, gcol, s->vp_x, s->vp_y, s->vp_w, s->vp_h);
+            }
+            if (_project(s, vec3_f32(s->focus.x - ghalf, 0.0f, s->focus.z + g), eye, right, up, fwd, &ax, &ay, &az) &&
+                _project(s, vec3_f32(s->focus.x + ghalf, 0.0f, s->focus.z + g), eye, right, up, fwd, &bx0, &by0, &bz0))
+            {
+                _draw_line(sub, (i32)ax, (i32)ay, (i32)bx0, (i32)by0, gcol, s->vp_x, s->vp_y, s->vp_w, s->vp_h);
+            }
+        }
+
+        /* Pass 1: Z-buffered solid triangles */
+        if (s->mesh && s->mesh->tris)
+        {
+            for (u32 ti = 0; ti < s->mesh->tri_count; ti++)
+            {
+                sea::tri_t *t = &s->mesh->tris[ti];
+                f32 x0, y0, z0, x1, y1, z1, x2, y2, z2;
+                if (_project(s, t->p0, eye, right, up, fwd, &x0, &y0, &z0) &&
+                    _project(s, t->p1, eye, right, up, fwd, &x1, &y1, &z1) &&
+                    _project(s, t->p2, eye, right, up, fwd, &x2, &y2, &z2))
+                {
+                    u32 col = _shade_color(t->color ? t->color : 0xFFD8D0C4, t->n);
+                    _fill_tri_z(s, sub, x0, y0, z0, x1, y1, z1, x2, y2, z2, col);
+                }
+            }
+            /* Pass 2: Z-occluded wireframe edges (no see-through back lines) */
+            if (s->wireframe)
+            {
+                for (u32 ti = 0; ti < s->mesh->tri_count; ti++)
+                {
+                    sea::tri_t *t = &s->mesh->tris[ti];
+                    f32 x0, y0, z0, x1, y1, z1, x2, y2, z2;
+                    if (_project(s, t->p0, eye, right, up, fwd, &x0, &y0, &z0) &&
+                        _project(s, t->p1, eye, right, up, fwd, &x1, &y1, &z1) &&
+                        _project(s, t->p2, eye, right, up, fwd, &x2, &y2, &z2))
+                    {
+                        _draw_line_z(s, sub, (i32)x0, (i32)y0, z0, (i32)x1, (i32)y1, z1, 0xFF1A202C);
+                        _draw_line_z(s, sub, (i32)x1, (i32)y1, z1, (i32)x2, (i32)y2, z2, 0xFF1A202C);
+                        _draw_line_z(s, sub, (i32)x2, (i32)y2, z2, (i32)x0, (i32)y0, z0, 0xFF1A202C);
+                    }
+                }
+            }
+        }
+
+        /* PS1 mode selection overlays */
+        if (s->mode == MODED_MODE_PS1)
+        {
+            if (s->sel_face >= 0 && s->sel_face < (i32)s->em.face_count)
+            {
+                edit_face_t *f = &s->em.faces[s->sel_face];
+                u16 idx[4];
+                u32 cnt = f->is_quad ? 4 : 3;
+                idx[0] = f->v0; idx[1] = f->v1; idx[2] = f->v2; idx[3] = f->v3;
+                for (u32 i = 0; i < cnt; i++)
+                {
+                    f32 ax, ay, az, bx0, by0, bz0;
+                    if (_project(s, s->em.verts[idx[i]], eye, right, up, fwd, &ax, &ay, &az) &&
+                        _project(s, s->em.verts[idx[(i + 1) % cnt]], eye, right, up, fwd, &bx0, &by0, &bz0))
+                    {
+                        _draw_line(sub, (i32)ax, (i32)ay, (i32)bx0, (i32)by0, 0xFFFFFF33, s->vp_x, s->vp_y, s->vp_w, s->vp_h);
+                    }
+                }
+            }
+            if (s->ps1_sel_kind == MODED_PSEL_VERT)
+            {
+                for (u32 i = 0; i < s->em.vert_count; i++)
+                {
+                    f32 sx, sy, sz;
+                    if (_project(s, s->em.verts[i], eye, right, up, fwd, &sx, &sy, &sz))
+                    {
+                        i32 vx = (i32)sx - 2, vy = (i32)sy - 2;
+                        if (vx >= s->vp_x && vy >= s->vp_y && vx + 5 < s->vp_x + s->vp_w && vy + 5 < s->vp_y + s->vp_h)
+                        {
+                            u32 vc = ((i32)i == s->sel_vert) ? 0xFFFFFF00 : 0xFF55DDFF;
+                            c::canvas_fill_rect((u8 *)sub, (u32)vx, (u32)vy, 5, 5, vc);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /* Footer status bar */
+    u32 tris = s->mesh ? s->mesh->tri_count : 0;
+    u8 foot[128];
+    c::snprintf(&foot[0], 128, "%s | %u tris | %s",
+                (s->mode == MODED_MODE_VOXEL) ? "VOXEL" : "PS1", tris, &s->status[0]);
+    c::canvas_text_px((u8 *)sub, (u32)(s->side_w + 8), (u32)(ch - 18), &foot[0], 0xFFAAB8D0, 0xFF141820);
+}
+
+i32 pl_cmd(u8 *inst, u32 op, u8 *arg)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s) { return -1; }
+    if (op == PLUG_CMD_UNDO)     { return _do_undo(s) ? 1 : 0; }
+    if (op == PLUG_CMD_IS_DIRTY) { return s->dirty ? 1 : 0; }
+    if (op == PLUG_CMD_SAVE && s->file_path[0] != 0) { return _save_obj(s, &s->file_path[0]) ? 1 : 0; }
+    return -1;
+}
+
+plug_desc_t desc;
+
+void _init_desc()
+{
+    plug::desc_init(&desc, "model_editor", "Voxel + PS1 Model Editor",
+                    ".obj,.vox", "/tools/model_editor.mosl",
+                    PLUG_ROLE_EDIT,
+                    plug::kind_bit(PLUG_ASSET_MESH) | plug::kind_bit(PLUG_ASSET_PATH),
+                    PLUG_CAP_WINDOW | PLUG_CAP_MODAL | PLUG_CAP_INLINE | PLUG_CAP_LIVE_EDIT,
+                    960, 660);
+    desc.vt.open   = (u8 *)&pl_open;
+    desc.vt.close  = (u8 *)&pl_close;
+    desc.vt.event  = (u8 *)&pl_event;
+    desc.vt.render = (u8 *)&pl_render;
+    desc.vt.cmd    = (u8 *)&pl_cmd;
+}
+
+} // namespace model_ed
+
+model_ed::_init_desc();
+plug::entry(&model_ed::desc);
+
+#endif

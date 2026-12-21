@@ -1,0 +1,693 @@
+/*************************************************************************************//*
+/
+/  Sea 3D Chunk Navigation Grid, Bounded A* Pathfinding & Steering / LOS Helpers
+/   - Coarse 2D XZ walkability grid built directly from physics colliders & terrain slopes
+/   - Reuses /lib/sea/physics.mosl (phys_sample_ground, sphere_overlap, raycast)
+/   - Pre-allocated binary-heap A* scratch buffers (ZERO per-query heap churn!)
+/   - 8-directional octile A* with strict no-corner-cutting + debug wireframe overlay
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_SEA_NAV
+#define MOSL_SEA_NAV
+
+#include "/lib/sea/physics.mosl"
+#include "/lib/sea/pick.mosl"
+
+#define SEA_NAV_WALKABLE 0
+#define SEA_NAV_BLOCKED  1
+#define SEA_NAV_STEEP    2
+
+namespace sea
+{
+
+struct nav_grid_t {
+    f32  origin_x;
+    f32  origin_z;
+    f32  cell_size;
+    f32  inv_cell;
+    u32  width;
+    u32  depth;
+    u32  cell_count;
+    u8  *cells;
+    f32 *heights;
+    /* Pre-allocated A* scratch buffers (zero heap allocations per nav_find_path) */
+    f32 *g_score;
+    f32 *f_score;
+    i32 *parent;
+    i32 *heap_pos;
+    u32 *open_heap;
+    u16 *stamp;
+    u8  *closed;
+    u16  search_gen;
+    u16  _pad;
+};
+
+/* ---- Lifecycle ---- */
+
+//# Initialize a 2D navigation grid covering [origin_x, origin_x + width*cell_size] x [origin_z, origin_z + depth*cell_size].
+bool nav_init(nav_grid_t *ng, f32 origin_x, f32 origin_z, u32 width, u32 depth, f32 cell_size = 1.0f)
+{
+    if (!ng || width == 0 || depth == 0 || width > 256 || depth > 256)
+    {
+        return false;
+    }
+    c::memset((u8 *)ng, 0, sizeof(nav_grid_t));
+
+    if (cell_size < 0.25f)
+    {
+        cell_size = 0.25f;
+    }
+    u32 count = width * depth;
+
+    ng->cells     = (u8 *)c::calloc((u64)count, 1);
+    ng->heights   = (f32 *)c::calloc((u64)count, 4);
+    ng->g_score   = (f32 *)c::malloc((u64)count * 4);
+    ng->f_score   = (f32 *)c::malloc((u64)count * 4);
+    ng->parent    = (i32 *)c::malloc((u64)count * 4);
+    ng->heap_pos  = (i32 *)c::malloc((u64)count * 4);
+    ng->open_heap = (u32 *)c::malloc((u64)count * 4);
+    ng->stamp     = (u16 *)c::calloc((u64)count, 2);
+    ng->closed    = (u8 *)c::calloc((u64)count, 1);
+
+    if (!ng->cells || !ng->heights || !ng->g_score || !ng->f_score ||
+        !ng->parent || !ng->heap_pos || !ng->open_heap || !ng->stamp || !ng->closed)
+    {
+        if (ng->cells)
+        {
+            c::free(ng->cells);
+        }
+        if (ng->heights)
+        {
+            c::free((u8 *)ng->heights);
+        }
+        if (ng->g_score)
+        {
+            c::free((u8 *)ng->g_score);
+        }
+        if (ng->f_score)
+        {
+            c::free((u8 *)ng->f_score);
+        }
+        if (ng->parent)
+        {
+            c::free((u8 *)ng->parent);
+        }
+        if (ng->heap_pos)
+        {
+            c::free((u8 *)ng->heap_pos);
+        }
+        if (ng->open_heap)
+        {
+            c::free((u8 *)ng->open_heap);
+        }
+        if (ng->stamp)
+        {
+            c::free((u8 *)ng->stamp);
+        }
+        if (ng->closed)
+        {
+            c::free(ng->closed);
+        }
+        c::memset((u8 *)ng, 0, sizeof(nav_grid_t));
+        return false;
+    }
+
+    ng->origin_x   = origin_x;
+    ng->origin_z   = origin_z;
+    ng->cell_size  = cell_size;
+    ng->inv_cell   = 1.0f / cell_size;
+    ng->width      = width;
+    ng->depth      = depth;
+    ng->cell_count = count;
+    ng->search_gen = 1;
+    return true;
+}
+
+//# Free all buffers owned by a nav_grid_t cleanly.
+void nav_shutdown(nav_grid_t *ng)
+{
+    if (!ng)
+    {
+        return;
+    }
+    if (ng->cells)
+    {
+        c::free(ng->cells);
+    }
+    if (ng->heights)
+    {
+        c::free((u8 *)ng->heights);
+    }
+    if (ng->g_score)
+    {
+        c::free((u8 *)ng->g_score);
+    }
+    if (ng->f_score)
+    {
+        c::free((u8 *)ng->f_score);
+    }
+    if (ng->parent)
+    {
+        c::free((u8 *)ng->parent);
+    }
+    if (ng->heap_pos)
+    {
+        c::free((u8 *)ng->heap_pos);
+    }
+    if (ng->open_heap)
+    {
+        c::free((u8 *)ng->open_heap);
+    }
+    if (ng->stamp)
+    {
+        c::free((u8 *)ng->stamp);
+    }
+    if (ng->closed)
+    {
+        c::free(ng->closed);
+    }
+    c::memset((u8 *)ng, 0, sizeof(nav_grid_t));
+}
+
+//# Reset every cell in the navigation grid to val (default SEA_NAV_WALKABLE).
+void nav_clear(nav_grid_t *ng, u8 val = SEA_NAV_WALKABLE, f32 ground_y = 0.0f)
+{
+    if (!ng || !ng->cells || !ng->heights)
+    {
+        return;
+    }
+    c::memset(ng->cells, val, (u64)ng->cell_count);
+    for (u32 i = 0; i < ng->cell_count; i++)
+    {
+        ng->heights[i] = ground_y;
+    }
+}
+
+/* ---- Coordinate Mapping & Cell Accessors ---- */
+
+//# Convert world (x, z) to grid cell (out_gx, out_gz); returns false if outside grid bounds.
+bool nav_world_to_cell(nav_grid_t *ng, f32 wx, f32 wz, i32 *out_gx, i32 *out_gz)
+{
+    if (!ng || ng->width == 0 || ng->depth == 0)
+    {
+        return false;
+    }
+    i32 gx = _phys_floor_i32((wx - ng->origin_x) * ng->inv_cell);
+    i32 gz = _phys_floor_i32((wz - ng->origin_z) * ng->inv_cell);
+    if (out_gx)
+    {
+        *out_gx = gx;
+    }
+    if (out_gz)
+    {
+        *out_gz = gz;
+    }
+    return (gx >= 0 && gz >= 0 && (u32)gx < ng->width && (u32)gz < ng->depth);
+}
+
+//# Convert grid cell (gx, gz) center into a 3D world position using its sampled height.
+vec3_f32_t nav_cell_to_world(nav_grid_t *ng, i32 gx, i32 gz)
+{
+    if (!ng)
+    {
+        return vec3_f32(0.0f, 0.0f, 0.0f);
+    }
+    f32 wx = ng->origin_x + ((f32)gx + 0.5f) * ng->cell_size;
+    f32 wz = ng->origin_z + ((f32)gz + 0.5f) * ng->cell_size;
+    f32 wy = 0.0f;
+    if (gx >= 0 && gz >= 0 && (u32)gx < ng->width && (u32)gz < ng->depth && ng->heights)
+    {
+        wy = ng->heights[(u32)gz * ng->width + (u32)gx];
+    }
+    return vec3_f32(wx, wy, wz);
+}
+
+//# True if cell (gx, gz) is in-bounds and marked SEA_NAV_WALKABLE.
+bool nav_is_walkable(nav_grid_t *ng, i32 gx, i32 gz)
+{
+    if (!ng || !ng->cells || gx < 0 || gz < 0)
+    {
+        return false;
+    }
+    if ((u32)gx >= ng->width || (u32)gz >= ng->depth)
+    {
+        return false;
+    }
+    return (ng->cells[(u32)gz * ng->width + (u32)gx] == SEA_NAV_WALKABLE);
+}
+
+//# Manually override a cell's walkability flag (SEA_NAV_WALKABLE / BLOCKED / STEEP).
+void nav_set_cell(nav_grid_t *ng, i32 gx, i32 gz, u8 val)
+{
+    if (!ng || !ng->cells || gx < 0 || gz < 0)
+    {
+        return;
+    }
+    if ((u32)gx >= ng->width || (u32)gz >= ng->depth)
+    {
+        return;
+    }
+    ng->cells[(u32)gz * ng->width + (u32)gx] = val;
+}
+
+/* ---- Baking Walkability from Physics World & Terrain ---- */
+
+//# Build walkability & heights across all cells from physics colliders and terrain/ground slope.
+void nav_build_from_world(nav_grid_t *ng, phys_world_t *pw, world_t *w,
+                          f32 max_slope_cos = 0.70f, f32 agent_radius = 0.35f,
+                          f32 agent_height = 1.7f, f32 step_height = 0.45f,
+                          u32 layer_mask = SEA_LAYER_WORLD)
+{
+    if (!ng || !ng->cells || !ng->heights || !pw || !w)
+    {
+        return;
+    }
+
+    phys_sync_world(pw, w);
+
+    f32 pr = (agent_radius > 0.1f) ? agent_radius : 0.1f;
+    f32 ah = (agent_height > pr * 2.0f + 0.1f) ? agent_height : (pr * 2.0f + 0.1f);
+    f32 sh = (step_height >= 0.0f) ? step_height : 0.0f;
+
+    overlap_hit_t hit;
+    for (u32 gz = 0; gz < ng->depth; gz++)
+    {
+        f32 wz = ng->origin_z + ((f32)gz + 0.5f) * ng->cell_size;
+        for (u32 gx = 0; gx < ng->width; gx++)
+        {
+            f32 wx = ng->origin_x + ((f32)gx + 0.5f) * ng->cell_size;
+            u32 idx = gz * ng->width + gx;
+
+            f32 gy = 0.0f;
+            vec3_f32_t gn = vec3_f32(0.0f, 1.0f, 0.0f);
+            phys_sample_ground(pw, w, wx, wz, &gy, &gn);
+            ng->heights[idx] = gy;
+
+            if (gn.y < max_slope_cos)
+            {
+                ng->cells[idx] = SEA_NAV_STEEP;
+                continue;
+            }
+
+            f32 y_low  = gy + sh + pr;
+            f32 y_high = gy + ah - pr;
+            if (y_high < y_low)
+            {
+                y_high = y_low;
+            }
+
+            u32 n0 = sphere_overlap(pw, w, vec3_f32(wx, y_low, wz), pr, layer_mask, false, &hit, 1, 0);
+            if (n0 > 0)
+            {
+                ng->cells[idx] = SEA_NAV_BLOCKED;
+                continue;
+            }
+
+            if (y_high > y_low + 0.05f)
+            {
+                u32 n1 = sphere_overlap(pw, w, vec3_f32(wx, y_high, wz), pr, layer_mask, false, &hit, 1, 0);
+                if (n1 > 0)
+                {
+                    ng->cells[idx] = SEA_NAV_BLOCKED;
+                    continue;
+                }
+            }
+
+            ng->cells[idx] = SEA_NAV_WALKABLE;
+        }
+    }
+}
+
+/* ---- Bounded 8-Directional A* Pathfinder (Binary Min-Heap, Zero Per-Call Allocs) ---- */
+
+u16 _nav_next_gen(nav_grid_t *ng)
+{
+    ng->search_gen++;
+    if (ng->search_gen == 0)
+    {
+        c::memset((u8 *)ng->stamp, 0, (u64)ng->cell_count * 2);
+        ng->search_gen = 1;
+    }
+    return ng->search_gen;
+}
+
+void _nav_heap_swap(nav_grid_t *ng, u32 a, u32 b)
+{
+    u32 na = ng->open_heap[a];
+    u32 nb = ng->open_heap[b];
+    ng->open_heap[a] = nb;
+    ng->open_heap[b] = na;
+    ng->heap_pos[nb] = (i32)a;
+    ng->heap_pos[na] = (i32)b;
+}
+
+void _nav_heap_sift_up(nav_grid_t *ng, u32 pos)
+{
+    while (pos > 0)
+    {
+        u32 par = (pos - 1) >> 1;
+        if (ng->f_score[ng->open_heap[pos]] < ng->f_score[ng->open_heap[par]])
+        {
+            _nav_heap_swap(ng, pos, par);
+            pos = par;
+        }
+        else
+        {
+            break;
+        }
+    }
+}
+
+void _nav_heap_sift_down(nav_grid_t *ng, u32 pos, u32 heap_len)
+{
+    while (true)
+    {
+        u32 left  = (pos << 1) + 1;
+        u32 right = left + 1;
+        u32 best  = pos;
+
+        if (left < heap_len && ng->f_score[ng->open_heap[left]] < ng->f_score[ng->open_heap[best]])
+        {
+            best = left;
+        }
+        if (right < heap_len && ng->f_score[ng->open_heap[right]] < ng->f_score[ng->open_heap[best]])
+        {
+            best = right;
+        }
+        if (best == pos)
+        {
+            break;
+        }
+        _nav_heap_swap(ng, pos, best);
+        pos = best;
+    }
+}
+
+f32 _nav_octile(i32 ax, i32 az, i32 bx, i32 bz)
+{
+    i32 dx = (ax >= bx) ? (ax - bx) : (bx - ax);
+    i32 dz = (az >= bz) ? (az - bz) : (bz - az);
+    i32 mn = (dx < dz) ? dx : dz;
+    i32 mx = (dx > dz) ? dx : dz;
+    return (f32)(mx - mn) + 1.41421356f * (f32)mn;
+}
+
+bool _nav_snap_walkable(nav_grid_t *ng, i32 *gx, i32 *gz, i32 max_rad)
+{
+    if (nav_is_walkable(ng, *gx, *gz))
+    {
+        return true;
+    }
+    for (i32 r = 1; r <= max_rad; r++)
+    {
+        for (i32 dz = -r; dz <= r; dz++)
+        {
+            for (i32 dx = -r; dx <= r; dx++)
+            {
+                if (nav_is_walkable(ng, *gx + dx, *gz + dz))
+                {
+                    *gx = *gx + dx;
+                    *gz = *gz + dz;
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+//# Find a walkable 8-directional A* path from start_world to goal_world (returns waypoint count, 0 if unreachable).
+u32 nav_find_path(nav_grid_t *ng, vec3_f32_t start_world, vec3_f32_t goal_world,
+                  vec3_f32_t *out_waypoints, u32 max_waypoints,
+                  u32 max_expansions = 1024, bool snap_blocked = false)
+{
+    if (!ng || !ng->cells || !out_waypoints || max_waypoints == 0 || ng->cell_count == 0)
+    {
+        return 0;
+    }
+
+    i32 sx = 0;
+    i32 sz = 0;
+    i32 gx = 0;
+    i32 gz = 0;
+    bool s_in = nav_world_to_cell(ng, start_world.x, start_world.z, &sx, &sz);
+    bool g_in = nav_world_to_cell(ng, goal_world.x, goal_world.z, &gx, &gz);
+    if (!s_in || !g_in)
+    {
+        return 0;
+    }
+
+    if (snap_blocked)
+    {
+        if (!_nav_snap_walkable(ng, &sx, &sz, 2) || !_nav_snap_walkable(ng, &gx, &gz, 2))
+        {
+            return 0;
+        }
+    }
+    else
+    {
+        if (!nav_is_walkable(ng, sx, sz) || !nav_is_walkable(ng, gx, gz))
+        {
+            return 0;
+        }
+    }
+
+    u32 start_idx = (u32)sz * ng->width + (u32)sx;
+    u32 goal_idx  = (u32)gz * ng->width + (u32)gx;
+
+    if (start_idx == goal_idx)
+    {
+        out_waypoints[0] = nav_cell_to_world(ng, gx, gz);
+        return 1;
+    }
+
+    u16 gen = _nav_next_gen(ng);
+    u32 heap_len = 0;
+
+    ng->stamp[start_idx]    = gen;
+    ng->closed[start_idx]   = 0;
+    ng->g_score[start_idx]  = 0.0f;
+    ng->f_score[start_idx]  = _nav_octile(sx, sz, gx, gz);
+    ng->parent[start_idx]   = -1;
+    ng->open_heap[0]        = start_idx;
+    ng->heap_pos[start_idx] = 0;
+    heap_len = 1;
+
+    i32 dx_lut[8];
+    i32 dz_lut[8];
+    dx_lut[0] =  1; dz_lut[0] =  0;
+    dx_lut[1] = -1; dz_lut[1] =  0;
+    dx_lut[2] =  0; dz_lut[2] =  1;
+    dx_lut[3] =  0; dz_lut[3] = -1;
+    dx_lut[4] =  1; dz_lut[4] =  1;
+    dx_lut[5] = -1; dz_lut[5] =  1;
+    dx_lut[6] =  1; dz_lut[6] = -1;
+    dx_lut[7] = -1; dz_lut[7] = -1;
+
+    bool found = false;
+    u32 expanded = 0;
+    u32 limit = (max_expansions > 0) ? max_expansions : ng->cell_count;
+
+    while (heap_len > 0 && expanded < limit)
+    {
+        u32 cur = ng->open_heap[0];
+        heap_len--;
+        if (heap_len > 0)
+        {
+            ng->open_heap[0] = ng->open_heap[heap_len];
+            ng->heap_pos[ng->open_heap[0]] = 0;
+            _nav_heap_sift_down(ng, 0, heap_len);
+        }
+        ng->heap_pos[cur] = -1;
+        ng->closed[cur]   = 1;
+
+        if (cur == goal_idx)
+        {
+            found = true;
+            break;
+        }
+
+        expanded++;
+        i32 cx = (i32)(cur % ng->width);
+        i32 cz = (i32)(cur / ng->width);
+        f32 cur_g = ng->g_score[cur];
+
+        for (u32 dir = 0; dir < 8; dir++)
+        {
+            i32 dx = dx_lut[dir];
+            i32 dz = dz_lut[dir];
+            i32 nx = cx + dx;
+            i32 nz = cz + dz;
+
+            if (!nav_is_walkable(ng, nx, nz))
+            {
+                continue;
+            }
+            /* Strict no-corner-cutting on diagonal steps */
+            if (dx != 0 && dz != 0)
+            {
+                if (!nav_is_walkable(ng, cx + dx, cz) || !nav_is_walkable(ng, cx, cz + dz))
+                {
+                    continue;
+                }
+            }
+
+            u32 nidx = (u32)nz * ng->width + (u32)nx;
+            f32 step_cost = (dx != 0 && dz != 0) ? 1.41421356f : 1.0f;
+            f32 cand_g    = cur_g + step_cost;
+
+            if (ng->stamp[nidx] != gen)
+            {
+                ng->stamp[nidx]   = gen;
+                ng->closed[nidx]  = 0;
+                ng->g_score[nidx] = cand_g;
+                ng->f_score[nidx] = cand_g + _nav_octile(nx, nz, gx, gz);
+                ng->parent[nidx]  = (i32)cur;
+                ng->open_heap[heap_len] = nidx;
+                ng->heap_pos[nidx]      = (i32)heap_len;
+                heap_len++;
+                _nav_heap_sift_up(ng, heap_len - 1);
+            }
+            else if (ng->closed[nidx] == 0 && cand_g < ng->g_score[nidx])
+            {
+                ng->g_score[nidx] = cand_g;
+                ng->f_score[nidx] = cand_g + _nav_octile(nx, nz, gx, gz);
+                ng->parent[nidx]  = (i32)cur;
+                if (ng->heap_pos[nidx] >= 0)
+                {
+                    _nav_heap_sift_up(ng, (u32)ng->heap_pos[nidx]);
+                }
+            }
+        }
+    }
+
+    if (!found)
+    {
+        return 0;
+    }
+
+    /* Reuse ng->open_heap (now idle) to store reversed cell indices cleanly with zero allocation */
+    u32 rev_len = 0;
+    i32 trace = (i32)goal_idx;
+    while (trace >= 0 && rev_len < ng->cell_count)
+    {
+        ng->open_heap[rev_len] = (u32)trace;
+        rev_len++;
+        trace = ng->parent[trace];
+    }
+
+    u32 out_n = (rev_len < max_waypoints) ? rev_len : max_waypoints;
+    for (u32 i = 0; i < out_n; i++)
+    {
+        u32 idx = ng->open_heap[rev_len - 1 - i];
+        i32 px  = (i32)(idx % ng->width);
+        i32 pz  = (i32)(idx / ng->width);
+        out_waypoints[i] = nav_cell_to_world(ng, px, pz);
+    }
+    return out_n;
+}
+
+/* ---- Line-of-Sight & Steering Helpers ---- */
+
+//# Check unobstructed line-of-sight between two world positions using sea::raycast.
+bool nav_has_los(phys_world_t *pw, world_t *w, vec3_f32_t from_pos, vec3_f32_t to_pos,
+                 u32 layer_mask = SEA_LAYER_WORLD, u64 ignore_ent_h = 0)
+{
+    if (!pw || !w)
+    {
+        return true;
+    }
+    vec3_f32_t diff = vec3_f32_sub(to_pos, from_pos);
+    f32 dist = vec3_f32_length(diff);
+    if (dist < 0.05f)
+    {
+        return true;
+    }
+
+    ray_hit_t hit;
+    return !raycast(pw, w, from_pos, diff, dist - 0.04f, layer_mask, false, &hit, ignore_ent_h);
+}
+
+//# Compute horizontal steering velocity toward target_pos with optional radial avoidance from avoid_pos.
+vec3_f32_t nav_steer_toward(vec3_f32_t cur_pos, vec3_f32_t target_pos, f32 speed,
+                            vec3_f32_t avoid_pos = vec3_f32(0.0f, 0.0f, 0.0f),
+                            f32 avoid_radius = 0.0f, bool has_avoid = false)
+{
+    f32 dx = target_pos.x - cur_pos.x;
+    f32 dz = target_pos.z - cur_pos.z;
+    f32 dlen = sqrt_f32(dx * dx + dz * dz);
+
+    f32 vx = 0.0f;
+    f32 vz = 0.0f;
+    if (dlen > 0.001f)
+    {
+        vx = dx / dlen;
+        vz = dz / dlen;
+    }
+
+    if (has_avoid && avoid_radius > 0.05f)
+    {
+        f32 ax = cur_pos.x - avoid_pos.x;
+        f32 az = cur_pos.z - avoid_pos.z;
+        f32 ad = sqrt_f32(ax * ax + az * az);
+        if (ad < avoid_radius && ad > 0.0001f)
+        {
+            f32 push = (avoid_radius - ad) / avoid_radius;
+            vx = vx + (ax / ad) * push * 1.5f;
+            vz = vz + (az / ad) * push * 1.5f;
+        }
+    }
+
+    f32 vlen = sqrt_f32(vx * vx + vz * vz);
+    if (vlen > 0.001f)
+    {
+        vx = (vx / vlen) * speed;
+        vz = (vz / vlen) * speed;
+    }
+    return vec3_f32(vx, 0.0f, vz);
+}
+
+/* ---- Debug Viewport Overlay ---- */
+
+//# Draw blocked (red) and steep (amber) navgrid cells clipped to the 3D viewport.
+void nav_debug_draw(canvas_t *cv, nav_grid_t *ng, mat4_f32_t *vp,
+                    i32 vx, i32 vy, i32 vw, i32 vh)
+{
+    if (!cv || !ng || !ng->cells || !vp || vw <= 0 || vh <= 0)
+    {
+        return;
+    }
+
+    f32 half = ng->cell_size * 0.42f;
+    u32 col_blocked = gfx_rgb(235, 70, 70);
+    u32 col_steep   = gfx_rgb(245, 175, 55);
+
+    for (u32 gz = 0; gz < ng->depth; gz++)
+    {
+        for (u32 gx = 0; gx < ng->width; gx++)
+        {
+            u32 idx = gz * ng->width + gx;
+            u8 st   = ng->cells[idx];
+            if (st == SEA_NAV_WALKABLE)
+            {
+                continue;
+            }
+            vec3_f32_t c = nav_cell_to_world(ng, (i32)gx, (i32)gz);
+            f32 y = c.y + 0.06f;
+            u32 col = (st == SEA_NAV_STEEP) ? col_steep : col_blocked;
+
+            vec3_f32_t p0 = vec3_f32(c.x - half, y, c.z - half);
+            vec3_f32_t p1 = vec3_f32(c.x + half, y, c.z - half);
+            vec3_f32_t p2 = vec3_f32(c.x + half, y, c.z + half);
+            vec3_f32_t p3 = vec3_f32(c.x - half, y, c.z + half);
+
+            draw_3d_line(cv, p0, p2, vp, vx, vy, vw, vh, col, false);
+            draw_3d_line(cv, p1, p3, vp, vx, vy, vw, vh, col, false);
+        }
+    }
+}
+
+} // namespace sea
+
+#endif

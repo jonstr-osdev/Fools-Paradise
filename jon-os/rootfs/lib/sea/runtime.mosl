@@ -1,0 +1,546 @@
+/*************************************************************************************//*
+/
+/  Sea 3D Shared Game Runtime Contract (Standalone & Editor PLAY Mode)
+/   - Unified sea::game_hooks_t lifecycle: on_init, on_update, on_fixed_update, on_hud, on_shutdown
+/   - Deterministic fixed-timestep accumulator (default 60 Hz, clamped max_substeps)
+/   - Built-in default FPS walker hooks (grounded collision + jump/crouch/sprint + crate drop test)
+/   - Global hot-load hook registration so external MOSL game scripts run directly in Editor F5 PLAY
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_SEA_RUNTIME
+#define MOSL_SEA_RUNTIME
+
+#include "/lib/sea/player.mosl"
+#include "/lib/plug.mosl"
+
+namespace sea
+{
+
+struct game_hooks_t {
+    u8 *on_init;          // void fn(sea::runtime_t *rt)
+    u8 *on_update;        // void fn(sea::runtime_t *rt)
+    u8 *on_fixed_update;  // void fn(sea::runtime_t *rt)
+    u8 *on_hud;           // void fn(sea::runtime_t *rt)
+    u8 *on_shutdown;      // void fn(sea::runtime_t *rt)
+    u8 *user_ctx;
+};
+
+struct runtime_t {
+    world_t          *world;
+    phys_world_t     *phys;
+    asset_mgr_t      *assets;
+    aot_mixer_t      *mixer;
+    renderer_t       *r;
+    gfx_camera_f32_t *cam;
+    canvas_t         *cv;
+    i32               vp_x;
+    i32               vp_y;
+    i32               vp_w;
+    i32               vp_h;
+    f32               dt;
+    f32               fixed_dt;
+    f32               accum;
+    f32               elapsed;
+    u32               max_substeps;
+    u64               fixed_ticks;
+    u64               frames;
+    bool              mouse_locked;
+    bool              running;
+    bool              in_editor;
+    bool              initialized;
+    bool              owns_phys;
+    player_t          player;
+    phys_world_t      owned_phys;
+    game_hooks_t      hooks;
+    u8               *user_ctx;
+};
+
+/* ---- Built-In Default Grounded FPS Walker Hooks ---- */
+
+void _default_walker_init(runtime_t *rt)
+{
+    if (!rt || !rt->world || !rt->cam)
+    {
+        return;
+    }
+
+    vec3_f32_t feet = vec3_f32(rt->cam->pos.x,
+                               rt->cam->pos.y - 1.58f,
+                               rt->cam->pos.z);
+    f32 gy = 0.0f;
+    if (rt->phys && phys_sample_ground(rt->phys, rt->world, feet.x, feet.z, &gy))
+    {
+        if (feet.y < gy)
+        {
+            feet.y = gy;
+        }
+    }
+
+    player_init(&rt->player, feet);
+    if (rt->phys)
+    {
+        phys_sync_world(rt->phys, rt->world);
+    }
+    player_sync_camera(&rt->player, rt->cam);
+}
+
+void _default_walker_fixed(runtime_t *rt)
+{
+    if (!rt || !rt->world || !rt->phys || !rt->cam)
+    {
+        return;
+    }
+
+    physics_step(rt->phys, rt->world, rt->fixed_dt);
+
+    player_input_t inp;
+    player_input_from_keys(&inp, rt->cam->yaw);
+    player_move(&rt->player, rt->phys, rt->world, &inp, rt->fixed_dt);
+    player_sync_camera(&rt->player, rt->cam);
+}
+
+void _default_walker_update(runtime_t *rt)
+{
+    if (!rt || !rt->cam)
+    {
+        return;
+    }
+
+    /* Arrow-key look fallback */
+    f32 turn   = 2.0f * rt->dt;
+    f32 dyaw   = 0.0f;
+    f32 dpitch = 0.0f;
+    if (input::down(SC_LEFT))
+    {
+        dyaw = dyaw - turn;
+    }
+    if (input::down(SC_RIGHT))
+    {
+        dyaw = dyaw + turn;
+    }
+    if (input::down(SC_UP))
+    {
+        dpitch = dpitch + turn * 0.75f;
+    }
+    if (input::down(SC_DOWN))
+    {
+        dpitch = dpitch - turn * 0.75f;
+    }
+
+    if (!rt->in_editor && rt->mouse_locked)
+    {
+        dyaw   = dyaw   + (f32)input::mouse_dx() * 0.0035f;
+        dpitch = dpitch - (f32)input::mouse_dy() * 0.0035f;
+    }
+    else if (!rt->in_editor && input::mouse_down(0))
+    {
+        dyaw   = dyaw   + (f32)input::mouse_dx() * 0.0045f;
+        dpitch = dpitch - (f32)input::mouse_dy() * 0.0045f;
+    }
+
+    if (dyaw != 0.0f || dpitch != 0.0f)
+    {
+        gfx_camera_f32_rotate(rt->cam, dyaw, dpitch);
+    }
+
+    /* [R] Spawn a dynamic collidable physics crate ahead of the camera to verify live gravity/collision */
+    if (input::pressed(SC_R) && rt->world && rt->assets)
+    {
+        u64 mh = assets_id(rt->assets, "mesh_cube");
+        if (mh == 0)
+        {
+            mh = assets_id(rt->assets, "mesh_sphere");
+        }
+        u64 th = assets_id(rt->assets, "tex_cyber");
+        if (mh != 0)
+        {
+            vec3_f32_t sp = vec3_f32_add(rt->cam->pos, vec3_f32_mul_scalar(rt->cam->forward, 3.5f));
+            u64 eh = spawn_asset(rt->world, mh, th,
+                                 sp, vec3_f32(0.0f, 0.0f, 0.0f),
+                                 vec3_f32(0.8f, 0.8f, 0.8f), 0xFF66FFEE);
+            if (eh != 0)
+            {
+                entity_t *e = entity_get(rt->world, eh);
+                entity_set_collider(e, SEA_COL_AABB, vec3_f32(0.0f, 0.0f, 0.0f), false, SEA_LAYER_PROP, SEA_LAYER_ALL);
+                entity_set_dynamic(e, true, 1.0f, 0.15f, 0.2f);
+                e->vel = vec3_f32_mul_scalar(rt->cam->forward, 4.0f);
+                e->flags = e->flags | SEA_ENT_CAST_SHADOW;
+                assets_play_named(rt->assets, "sfx_spawn", 180, 0, false);
+            }
+        }
+    }
+}
+
+void _default_walker_hud(runtime_t *rt)
+{
+    if (!rt || !rt->cv || rt->vp_w < 64 || rt->vp_h < 64)
+    {
+        return;
+    }
+
+    /* Center crosshair inside active viewport */
+    u32 cx = (u32)(rt->vp_x + rt->vp_w / 2);
+    u32 cy = (u32)(rt->vp_y + rt->vp_h / 2);
+    c::canvas_hline((u8 *)rt->cv, cx - 10, cy, 7, 0xFFE8FFF0);
+    c::canvas_hline((u8 *)rt->cv, cx + 4,  cy, 7, 0xFFE8FFF0);
+    c::canvas_vline((u8 *)rt->cv, cx, cy - 10, 7, 0xFFE8FFF0);
+    c::canvas_vline((u8 *)rt->cv, cx, cy + 4,  7, 0xFFE8FFF0);
+
+    u32 gh = c::font_cell_h();
+    if (gh < 12)
+    {
+        gh = 16;
+    }
+    u8 sx[16];
+    u8 sy[16];
+    u8 sz[16];
+    fmt_f32(&sx[0], 16, rt->player.feet_pos.x, 1);
+    fmt_f32(&sy[0], 16, rt->player.feet_pos.y, 1);
+    fmt_f32(&sz[0], 16, rt->player.feet_pos.z, 1);
+
+    u8 *stance = rt->player.crouching ? "CROUCH" : (rt->player.sprinting ? "SPRINT" : "WALK");
+    u8 *gstr   = rt->player.on_ground ? "GROUND" : "AIR";
+    u8 msg[128];
+    c::snprintf(&msg[0], 128, "PLAY | %s %s | Pos:(%s,%s,%s) | [R] Drop Crate",
+                stance, gstr, &sx[0], &sy[0], &sz[0]);
+
+    u32 bx = (u32)(rt->vp_x + 8);
+    u32 by = (u32)(rt->vp_y + 8);
+    u32 bw = (u32)rt->vp_w;
+    if (bw > 520)
+    {
+        bw = 520;
+    }
+    if (bx + bw <= (u32)rt->cv->w && by + gh + 6 <= (u32)rt->cv->h)
+    {
+        c::canvas_fill_rect((u8 *)rt->cv, bx, by, bw, gh + 6, 0xFF101824);
+        c::canvas_text_px((u8 *)rt->cv, bx + 6, by + 3, &msg[0], 0xFF88FFAA, 0xFF101824);
+    }
+}
+
+void _default_walker_shutdown(runtime_t *rt)
+{
+    if (!rt)
+    {
+        return;
+    }
+}
+
+//# Return the built-in grounded FPS walker game_hooks_t (default when no custom game hook is attached).
+game_hooks_t default_walker_hooks()
+{
+    game_hooks_t h;
+    c::memset((u8 *)&h, 0, sizeof(game_hooks_t));
+    h.on_init         = (u8 *)&_default_walker_init;
+    h.on_update       = (u8 *)&_default_walker_update;
+    h.on_fixed_update = (u8 *)&_default_walker_fixed;
+    h.on_hud          = (u8 *)&_default_walker_hud;
+    h.on_shutdown     = (u8 *)&_default_walker_shutdown;
+    h.user_ctx        = (u8 *)(0);
+    return h;
+}
+
+/* ---- Global Hot-Load Game Hook Registration (Cross-Task via Kernel Plug Registry) ---- */
+
+game_hooks_t _registered_hooks;
+bool         _has_registered_hooks = false;
+
+//# Register custom game hooks (callable from external MOSL scripts loaded via load_game_script).
+void register_game_hooks(game_hooks_t *hooks)
+{
+    if (!hooks)
+    {
+        c::memset((u8 *)&_registered_hooks, 0, sizeof(game_hooks_t));
+        _has_registered_hooks = false;
+        c::plug_unregister("__sea_game_hooks");
+        return;
+    }
+    _registered_hooks     = *hooks;
+    _has_registered_hooks = true;
+
+    /* Publish hooks + input bridge into kernel plug registry so run() child tasks (e.g. Sea Editor) see them */
+    plug_desc_t d;
+    plug::desc_init(&d, "__sea_game_hooks", "Sea Active Game Hooks", "", "", PLUG_ROLE_NONE, 0, 0, 0, 0);
+    d.vt.open          = hooks->on_init;
+    d.vt.event         = hooks->on_update;
+    d.vt.tick          = hooks->on_fixed_update;
+    d.vt.render        = hooks->on_hud;
+    d.vt.close         = hooks->on_shutdown;
+    d.vt.invoke        = hooks->user_ctx;
+    d.vt.process_audio = (u8 *)&input::begin_frame;
+    d.vt.cmd           = (u8 *)&input::handle;
+    c::plug_register(&d);
+}
+
+//# Clear any registered custom game hooks (reverts Editor PLAY mode to default_walker_hooks).
+void clear_registered_hooks()
+{
+    c::memset((u8 *)&_registered_hooks, 0, sizeof(game_hooks_t));
+    _has_registered_hooks = false;
+    c::plug_unregister("__sea_game_hooks");
+}
+
+//# Forward per-frame input begin to a cross-task hot-loaded game script (no-op if same JIT context).
+void runtime_forward_input_begin()
+{
+    plug_desc_t *d = c::plug_find("__sea_game_hooks");
+    if (d && d->vt.process_audio && d->vt.process_audio != (u8 *)&input::begin_frame)
+    {
+        u8 *fn = d->vt.process_audio;
+        fn();
+    }
+}
+
+//# Forward an input event to a cross-task hot-loaded game script (no-op if same JIT context).
+void runtime_forward_input_event(event_t *ev)
+{
+    if (!ev) { return; }
+    plug_desc_t *d = c::plug_find("__sea_game_hooks");
+    if (d && d->vt.cmd && d->vt.cmd != (u8 *)&input::handle)
+    {
+        u8 *fn = d->vt.cmd;
+        fn(ev);
+    }
+}
+
+//# Return registered custom game hooks if present (local or cross-task via plug registry), else default_walker_hooks().
+game_hooks_t get_active_hooks()
+{
+    plug_desc_t *d = c::plug_find("__sea_game_hooks");
+    if (d && (d->vt.open || d->vt.event || d->vt.tick || d->vt.render))
+    {
+        game_hooks_t h;
+        c::memset((u8 *)&h, 0, sizeof(game_hooks_t));
+        h.on_init         = d->vt.open;
+        h.on_update       = d->vt.event;
+        h.on_fixed_update = d->vt.tick;
+        h.on_hud          = d->vt.render;
+        h.on_shutdown     = d->vt.close;
+        h.user_ctx        = d->vt.invoke;
+        return h;
+    }
+    if (_has_registered_hooks)
+    {
+        return _registered_hooks;
+    }
+    return default_walker_hooks();
+}
+
+//# Synchronously hot-load a MOSL gameplay script from FPFS (script calls sea::register_game_hooks).
+bool load_game_script(u8 *fpfs_path)
+{
+    if (!fpfs_path || fpfs_path[0] == 0)
+    {
+        return false;
+    }
+
+    fpfs_dirent_t ent;
+    if (c::fpfs_resolve_path(fpfs_path, 0, 0, (u8 *)&ent) < 0 || (ent.flags & FPFS_FLAG_DIR) != 0)
+    {
+        return false;
+    }
+
+    /* Register an unloaded stub pointing at fpfs_path and call plug_ensure_loaded()
+       so the kernel loader compiles & executes the script synchronously before PLAY begins. */
+    plug_desc_t stub;
+    plug::desc_init(&stub, "__sea_game_hooks", "Sea Active Game Hooks", ".mosl", fpfs_path, PLUG_ROLE_NONE, 0, 0, 0, 0);
+    c::plug_register(&stub);
+
+    plug_desc_t *slot = c::plug_find("__sea_game_hooks");
+    if (!slot)
+    {
+        return false;
+    }
+    return (c::plug_ensure_loaded(slot) == 0);
+}
+
+/* ---- Shared Runtime Lifecycle ---- */
+
+//# Initialize a runtime_t over host world/assets/mixer/renderer/camera with fixed-timestep accumulator.
+bool runtime_init(runtime_t *rt, world_t *world, phys_world_t *phys,
+                  asset_mgr_t *assets, aot_mixer_t *mixer,
+                  renderer_t *r, gfx_camera_f32_t *cam,
+                  game_hooks_t *hooks = (game_hooks_t *)(0),
+                  f32 fixed_dt = 0.0166667f, bool in_editor = false)
+{
+    if (!rt || !world || !cam)
+    {
+        return false;
+    }
+
+    c::memset((u8 *)rt, 0, sizeof(runtime_t));
+    rt->world        = world;
+    rt->assets       = assets;
+    rt->mixer        = mixer;
+    rt->r            = r;
+    rt->cam          = cam;
+    rt->fixed_dt     = (fixed_dt > 0.001f && fixed_dt <= 0.1f) ? fixed_dt : 0.0166667f;
+    rt->max_substeps = 4;
+    rt->in_editor    = in_editor;
+    rt->running      = true;
+
+    if (phys)
+    {
+        rt->phys      = phys;
+        rt->owns_phys = false;
+    }
+    else
+    {
+        if (!phys_init(&rt->owned_phys, 4.0f))
+        {
+            return false;
+        }
+        rt->phys      = &rt->owned_phys;
+        rt->owns_phys = true;
+    }
+
+    if (hooks)
+    {
+        rt->hooks = *hooks;
+    }
+    else
+    {
+        rt->hooks = get_active_hooks();
+    }
+    rt->user_ctx    = rt->hooks.user_ctx;
+    rt->initialized = true;
+
+    phys_sync_world(rt->phys, rt->world);
+
+    u8 *init_fn = rt->hooks.on_init;
+    if (init_fn)
+    {
+        init_fn(rt);
+    }
+    return true;
+}
+
+//# Advance the runtime by frame delta dt: executes fixed-timestep ticks followed by on_update.
+void runtime_step(runtime_t *rt, f32 dt)
+{
+    if (!rt || !rt->initialized || !rt->running)
+    {
+        return;
+    }
+    if (dt < 0.0f)
+    {
+        dt = 0.0f;
+    }
+    if (dt > 0.1f)
+    {
+        dt = 0.1f;
+    }
+
+    rt->dt      = dt;
+    rt->elapsed = rt->elapsed + dt;
+    rt->accum   = rt->accum + dt;
+
+    u32 steps = 0;
+    u8 *fixed_fn = rt->hooks.on_fixed_update;
+    while (rt->accum >= rt->fixed_dt && steps < rt->max_substeps && rt->running)
+    {
+        if (fixed_fn)
+        {
+            fixed_fn(rt);
+        }
+        rt->accum = rt->accum - rt->fixed_dt;
+        rt->fixed_ticks++;
+        steps++;
+    }
+    if (steps >= rt->max_substeps && rt->accum > rt->fixed_dt)
+    {
+        rt->accum = rt->fixed_dt;
+    }
+
+    u8 *upd_fn = rt->hooks.on_update;
+    if (upd_fn && rt->running)
+    {
+        upd_fn(rt);
+    }
+    rt->frames++;
+}
+
+//# Invoke the active game's on_hud hook clipped to viewport rect (vp_x, vp_y, vp_w, vp_h).
+void runtime_draw_hud(runtime_t *rt, canvas_t *cv, i32 vp_x, i32 vp_y, i32 vp_w, i32 vp_h)
+{
+    if (!rt || !rt->initialized || !cv)
+    {
+        return;
+    }
+    rt->cv   = cv;
+    rt->vp_x = vp_x;
+    rt->vp_y = vp_y;
+    rt->vp_w = vp_w;
+    rt->vp_h = vp_h;
+
+    u8 *hud_fn = rt->hooks.on_hud;
+    if (hud_fn)
+    {
+        hud_fn(rt);
+    }
+}
+
+//# Invoke on_shutdown hook and free any runtime-owned physics world cleanly.
+void runtime_shutdown(runtime_t *rt)
+{
+    if (!rt || !rt->initialized)
+    {
+        return;
+    }
+
+    u8 *shut_fn = rt->hooks.on_shutdown;
+    if (shut_fn)
+    {
+        shut_fn(rt);
+    }
+    if (rt->owns_phys)
+    {
+        phys_shutdown(&rt->owned_phys);
+    }
+    c::memset((u8 *)rt, 0, sizeof(runtime_t));
+}
+
+//# Run a standalone sea::engine_t using the exact same sea::game_hooks_t lifecycle as Editor PLAY mode.
+bool run_game(engine_t *eng, game_hooks_t *hooks = (game_hooks_t *)(0), f32 fixed_dt = 0.0166667f)
+{
+    if (!eng || !eng->running)
+    {
+        return false;
+    }
+
+    runtime_t rt;
+    if (!runtime_init(&rt, &eng->world, (phys_world_t *)(0),
+                      &eng->assets, &eng->mixer, &eng->r, &eng->cam,
+                      hooks, fixed_dt, false))
+    {
+        return false;
+    }
+
+    while (rt.running && begin_frame(eng))
+    {
+        rt.mouse_locked = eng->mouse_locked;
+        runtime_step(&rt, eng->dt);
+        if (!rt.running)
+        {
+            break;
+        }
+        draw_world(eng);
+        if (blit_to_canvas(eng))
+        {
+            runtime_draw_hud(&rt, eng->cv, 0, 0, (i32)eng->cv->w, (i32)eng->cv->h);
+            finish_frame(eng, false);
+        }
+        else
+        {
+            c::task_yield();
+        }
+    }
+
+    runtime_shutdown(&rt);
+    return true;
+}
+
+} // namespace sea
+
+#endif

@@ -407,6 +407,7 @@ $KERN_C = @(
     "ui/ui_popup.c",
     "ui/ui_file_browser.c",
     "ui/ui_menubar.c",
+    "sys/plug.c",
     "dbg/debugger.c"
 )
 

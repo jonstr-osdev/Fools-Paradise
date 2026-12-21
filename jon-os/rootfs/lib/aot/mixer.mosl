@@ -267,6 +267,149 @@ bool aot_sound_make_tone(aot_sound_t *out, u32 freq_hz, u32 ms, u32 rate, i16 am
     return true;
 }
 
+//# Generate a decaying procedural white/filtered noise SFX clip via 32-bit Galois LFSR.
+bool aot_sound_make_noise(aot_sound_t *out, u32 ms, u32 rate, i16 amp,
+                          u32 seed = 0xACE1, f32 lowpass = 0.0f)
+{
+    if (!out || ms == 0 || rate < 4000 || rate > 192000)
+    {
+        return false;
+    }
+
+    u32 frames = (u32)(((u64)rate * (u64)ms) / 1000);
+    if (frames == 0)
+    {
+        frames = 1;
+    }
+
+    i16 *pcm = (i16 *)c::malloc((u64)frames * 2);
+    if (!pcm)
+    {
+        return false;
+    }
+
+    f32 lp = lowpass;
+    if (lp < 0.0f)
+    {
+        lp = 0.0f;
+    }
+    if (lp > 0.98f)
+    {
+        lp = 0.98f;
+    }
+    f32 keep = 1.0f - lp;
+    f32 prev = 0.0f;
+    u32 lfsr = (seed != 0) ? seed : 0xACE1;
+
+    for (u32 i = 0; i < frames; i++)
+    {
+        u32 lsb = lfsr & 1;
+        lfsr = lfsr >> 1;
+        if (lsb != 0)
+        {
+            lfsr = lfsr ^ 0xB4BCD35C;
+        }
+
+        i32 n16 = (i32)((lfsr & 0xFFFF) - 32768);
+        f32 raw = ((f32)n16 / 32768.0f) * (f32)amp;
+        f32 filt = prev * lp + raw * keep;
+        prev = filt;
+
+        f32 env = (f32)(frames - i) / (f32)frames;
+        i32 s   = (i32)(filt * env);
+        if (s > 32767)
+        {
+            s = 32767;
+        }
+        else if (s < -32768)
+        {
+            s = -32768;
+        }
+        pcm[i] = (i16)s;
+    }
+
+    out->pcm      = pcm;
+    out->frames   = frames;
+    out->rate     = rate;
+    out->channels = 1;
+    out->_pad     = 0;
+    return true;
+}
+
+//# Generate a phase-continuous pitch-sweep SFX clip from freq_start_hz to freq_end_hz.
+bool aot_sound_make_sweep(aot_sound_t *out, u32 freq_start_hz, u32 freq_end_hz,
+                          u32 ms, u32 rate, i16 amp, u8 wave_kind = AOT_WAVE_TRI)
+{
+    if (!out || freq_start_hz == 0 || freq_end_hz == 0 || ms == 0 || rate < 4000 || rate > 192000)
+    {
+        return false;
+    }
+
+    u32 frames = (u32)(((u64)rate * (u64)ms) / 1000);
+    if (frames == 0)
+    {
+        frames = 1;
+    }
+
+    i16 *pcm = (i16 *)c::malloc((u64)frames * 2);
+    if (!pcm)
+    {
+        return false;
+    }
+
+    f32 f0     = (f32)freq_start_hz;
+    f32 f1     = (f32)freq_end_hz;
+    f32 inv_sr = 1.0f / (f32)rate;
+    f32 phase  = 0.0f;
+
+    for (u32 i = 0; i < frames; i++)
+    {
+        f32 t    = (f32)i / (f32)frames;
+        f32 freq = f0 + (f1 - f0) * t;
+        phase = phase + freq * inv_sr;
+        while (phase >= 1.0f)
+        {
+            phase = phase - 1.0f;
+        }
+
+        f32 raw = 0.0f;
+        if (wave_kind == AOT_WAVE_SQUARE)
+        {
+            raw = (phase < 0.5f) ? (f32)amp : -(f32)amp;
+        }
+        else
+        {
+            if (phase < 0.5f)
+            {
+                raw = -(f32)amp + (phase * 4.0f) * (f32)amp;
+            }
+            else
+            {
+                raw = (f32)amp - ((phase - 0.5f) * 4.0f) * (f32)amp;
+            }
+        }
+
+        f32 env = 1.0f - t;
+        i32 s   = (i32)(raw * env);
+        if (s > 32767)
+        {
+            s = 32767;
+        }
+        else if (s < -32768)
+        {
+            s = -32768;
+        }
+        pcm[i] = (i16)s;
+    }
+
+    out->pcm      = pcm;
+    out->frames   = frames;
+    out->rate     = rate;
+    out->channels = 1;
+    out->_pad     = 0;
+    return true;
+}
+
 /* ---- Mixer Lifecycle ---- */
 
 bool mixer_init(aot_mixer_t *m, u32 out_rate = AOT_MIXER_DEFAULT_RATE,
@@ -404,6 +547,132 @@ bool mixer_voice_valid(aot_mixer_t *m, u64 voice_h)
     }
 
     return pool_valid(&m->voices, voice_h);
+}
+
+//# Live-update a playing voice's gain (256 = 1.0x).
+bool mixer_voice_set_gain(aot_mixer_t *m, u64 voice_h, u32 gain_q8)
+{
+    if (!m || voice_h == 0)
+    {
+        return false;
+    }
+    aot_voice_t *v = (aot_voice_t *)pool_get(&m->voices, voice_h);
+    if (!v)
+    {
+        return false;
+    }
+    v->gain_q8 = gain_q8;
+    return true;
+}
+
+//# Live-update a playing voice's stereo pan (-128 = full left, 0 = center, 128 = full right).
+bool mixer_voice_set_pan(aot_mixer_t *m, u64 voice_h, i32 pan_q8)
+{
+    if (!m || voice_h == 0)
+    {
+        return false;
+    }
+    aot_voice_t *v = (aot_voice_t *)pool_get(&m->voices, voice_h);
+    if (!v)
+    {
+        return false;
+    }
+    if (pan_q8 < -128)
+    {
+        pan_q8 = -128;
+    }
+    if (pan_q8 > 128)
+    {
+        pan_q8 = 128;
+    }
+    v->pan_q8 = pan_q8;
+    return true;
+}
+
+//# Live-update a playing voice's pitch playback rate multiplier (clamped to [0.125, 4.0]).
+bool mixer_voice_set_pitch(aot_mixer_t *m, u64 voice_h, f32 pitch_scale)
+{
+    if (!m || voice_h == 0 || m->out_rate == 0)
+    {
+        return false;
+    }
+    aot_voice_t *v = (aot_voice_t *)pool_get(&m->voices, voice_h);
+    if (!v || !v->snd || v->snd->rate == 0)
+    {
+        return false;
+    }
+    f32 p = pitch_scale;
+    if (p < 0.125f)
+    {
+        p = 0.125f;
+    }
+    if (p > 4.0f)
+    {
+        p = 4.0f;
+    }
+    u64 step = (u64)((((f32)v->snd->rate * p) * 65536.0f) / (f32)m->out_rate);
+    if (step == 0)
+    {
+        step = 1;
+    }
+    v->step_fp = step;
+    return true;
+}
+
+//# Live-update a playing voice's gain, pan, and pitch in a single handle lookup.
+bool mixer_voice_set_params(aot_mixer_t *m, u64 voice_h, u32 gain_q8, i32 pan_q8, f32 pitch_scale)
+{
+    if (!m || voice_h == 0 || m->out_rate == 0)
+    {
+        return false;
+    }
+    aot_voice_t *v = (aot_voice_t *)pool_get(&m->voices, voice_h);
+    if (!v || !v->snd || v->snd->rate == 0)
+    {
+        return false;
+    }
+    if (pan_q8 < -128)
+    {
+        pan_q8 = -128;
+    }
+    if (pan_q8 > 128)
+    {
+        pan_q8 = 128;
+    }
+    f32 p = pitch_scale;
+    if (p < 0.125f)
+    {
+        p = 0.125f;
+    }
+    if (p > 4.0f)
+    {
+        p = 4.0f;
+    }
+    u64 step = (u64)((((f32)v->snd->rate * p) * 65536.0f) / (f32)m->out_rate);
+    if (step == 0)
+    {
+        step = 1;
+    }
+    v->gain_q8 = gain_q8;
+    v->pan_q8  = pan_q8;
+    v->step_fp = step;
+    return true;
+}
+
+//# Pause or resume a playing voice without freeing its slot.
+bool mixer_voice_set_paused(aot_mixer_t *m, u64 voice_h, bool paused)
+{
+    if (!m || voice_h == 0)
+    {
+        return false;
+    }
+    aot_voice_t *v = (aot_voice_t *)pool_get(&m->voices, voice_h);
+    if (!v)
+    {
+        return false;
+    }
+    v->paused = paused ? 1 : 0;
+    return true;
 }
 
 /* ---- Software Stereo S16LE Mixing & Non-Blocking HDA Pump ---- */

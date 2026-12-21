@@ -1,0 +1,230 @@
+/*************************************************************************************//*
+/
+/  Bitcrusher Audio FX Plugin (/tools/fx_bitcrush.mosl)
+/   - PLUG_ROLE_AUDIO_FX: works live on Tracker buses AND offline in wav_editor
+/   - Parameters: Bits (2..16), Downsample (1..32), Mix (0..1)
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_FX_BITCRUSH_PLUG
+#define MOSL_FX_BITCRUSH_PLUG
+
+#include "/lib/plug.mosl"
+
+namespace fx_bitcrush
+{
+
+struct inst_t {
+    f32         bits;
+    f32         downsample;
+    f32         mix;
+    i16         hold_l;
+    i16         hold_r;
+    u32         hold_cnt;
+    plug_host_t *host;
+    i32         drag_param;
+};
+
+u8 *pl_open(u8 *target, u32 kind, plug_host_t *host, plug_cfg_t *cfg)
+{
+    inst_t *s = (inst_t *)c::malloc(sizeof(inst_t));
+    if (!s) { return (u8 *)(0); }
+    c::memset((u8 *)s, 0, sizeof(inst_t));
+    s->bits       = 6.0f;
+    s->downsample = 4.0f;
+    s->mix        = 1.0f;
+    s->host       = host;
+    s->drag_param = -1;
+
+    if (cfg && cfg->args)
+    {
+        s->bits       = plug::arg_f32(cfg->args, "bits", s->bits);
+        s->downsample = plug::arg_f32(cfg->args, "ds",   s->downsample);
+        s->mix        = plug::arg_f32(cfg->args, "mix",  s->mix);
+    }
+    return (u8 *)s;
+}
+
+void pl_close(u8 *inst)
+{
+    if (inst) { c::free(inst); }
+}
+
+u32 pl_audio(u8 *inst, i16 *io_lr, u32 frames, u32 rate)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s || !io_lr || frames == 0) { return 0; }
+
+    i32 bits = (i32)s->bits;
+    if (bits < 2)  { bits = 2; }
+    if (bits > 16) { bits = 16; }
+    i32 shift = 16 - bits;
+    i32 mask  = ~((1 << shift) - 1);
+
+    u32 ds = (u32)s->downsample;
+    if (ds < 1)  { ds = 1; }
+    if (ds > 32) { ds = 32; }
+
+    i32 wet = (i32)(s->mix * 256.0f);
+    if (wet < 0)   { wet = 0; }
+    if (wet > 256) { wet = 256; }
+    i32 dry = 256 - wet;
+
+    for (u32 i = 0; i < frames; i++)
+    {
+        i32 in_l = (i32)io_lr[i * 2];
+        i32 in_r = (i32)io_lr[i * 2 + 1];
+
+        if (s->hold_cnt == 0)
+        {
+            s->hold_l = (i16)(in_l & mask);
+            s->hold_r = (i16)(in_r & mask);
+        }
+        s->hold_cnt++;
+        if (s->hold_cnt >= ds)
+        {
+            s->hold_cnt = 0;
+        }
+
+        i32 out_l = (in_l * dry + (i32)s->hold_l * wet) >> 8;
+        i32 out_r = (in_r * dry + (i32)s->hold_r * wet) >> 8;
+        io_lr[i * 2]     = (i16)out_l;
+        io_lr[i * 2 + 1] = (i16)out_r;
+    }
+    return frames;
+}
+
+i32 pl_cmd(u8 *inst, u32 op, u8 *arg)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s) { return -1; }
+    if (op == PLUG_CMD_PARAM_COUNT) { return 3; }
+
+    plug_param_t *p = (plug_param_t *)arg;
+    if (!p) { return -1; }
+
+    if (op == PLUG_CMD_PARAM_INFO || op == PLUG_CMD_GET_PARAM)
+    {
+        if (p->id == 0)
+        {
+            c::strncpy(&p->name[0], "Bits", 23);
+            p->min_val = 2.0f; p->max_val = 16.0f; p->step = 1.0f; p->value = s->bits;
+            return 0;
+        }
+        if (p->id == 1)
+        {
+            c::strncpy(&p->name[0], "Downsample", 23);
+            p->min_val = 1.0f; p->max_val = 32.0f; p->step = 1.0f; p->value = s->downsample;
+            return 0;
+        }
+        if (p->id == 2)
+        {
+            c::strncpy(&p->name[0], "Mix", 23);
+            p->min_val = 0.0f; p->max_val = 1.0f; p->step = 0.05f; p->value = s->mix;
+            return 0;
+        }
+        return -1;
+    }
+
+    if (op == PLUG_CMD_SET_PARAM)
+    {
+        if (p->id == 0) { s->bits = p->value; return 0; }
+        if (p->id == 1) { s->downsample = p->value; return 0; }
+        if (p->id == 2) { s->mix = p->value; return 0; }
+        return -1;
+    }
+    return -1;
+}
+
+u32 pl_event(u8 *inst, event_t *ev)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s || !ev) { return PLUG_EV_NONE; }
+
+    if (ev->type == EV_MOUSE_BUTTON)
+    {
+        i32 mx = (i32)ev->payload.mouse_buttons.x;
+        i32 my = (i32)ev->payload.mouse_buttons.y;
+        if (!ev->payload.mouse_buttons.pressed)
+        {
+            s->drag_param = -1;
+            return PLUG_EV_CONSUMED;
+        }
+        for (i32 pi = 0; pi < 3; pi++)
+        {
+            i32 sy = 38 + pi * 42;
+            if (plug::pt_in(mx, my, 120, sy, 260, 22))
+            {
+                s->drag_param = pi;
+                f32 t = (f32)(mx - 120) / 260.0f;
+                if (t < 0.0f) { t = 0.0f; }
+                if (t > 1.0f) { t = 1.0f; }
+                if (pi == 0) { s->bits = 2.0f + t * 14.0f; }
+                if (pi == 1) { s->downsample = 1.0f + t * 31.0f; }
+                if (pi == 2) { s->mix = t; }
+                c::plug_host_change(s->host);
+                return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED;
+            }
+        }
+    }
+    else if (ev->type == EV_MOUSE_MOVE && s->drag_param >= 0)
+    {
+        i32 mx = ev->payload.mouse_move.x_abs;
+        f32 t = (f32)(mx - 120) / 260.0f;
+        if (t < 0.0f) { t = 0.0f; }
+        if (t > 1.0f) { t = 1.0f; }
+        if (s->drag_param == 0) { s->bits = 2.0f + t * 14.0f; }
+        if (s->drag_param == 1) { s->downsample = 1.0f + t * 31.0f; }
+        if (s->drag_param == 2) { s->mix = t; }
+        c::plug_host_change(s->host);
+        return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED;
+    }
+    return PLUG_EV_NONE;
+}
+
+void pl_render(u8 *inst, canvas_t *sub)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s || !sub || !sub->buf) { return; }
+
+    c::canvas_fill_rect((u8 *)sub, 0, 0, sub->w, sub->h, 0xFF181C26);
+    c::canvas_text_px((u8 *)sub, 12, 10, "BITCRUSHER FX", 0xFF88CCFF, 0xFF181C26);
+
+    u8 lbl[32];
+    c::snprintf(&lbl[0], 32, "Bits: %d", (i32)s->bits);
+    c::canvas_text_px((u8 *)sub, 12, 42, &lbl[0], 0xFFDDE6F2, 0xFF181C26);
+    plug::draw_slider(sub, 120, 38, 260, 22, (s->bits - 2.0f) / 14.0f, 0xFF44AAFF);
+
+    c::snprintf(&lbl[0], 32, "Rate /%d", (i32)s->downsample);
+    c::canvas_text_px((u8 *)sub, 12, 84, &lbl[0], 0xFFDDE6F2, 0xFF181C26);
+    plug::draw_slider(sub, 120, 80, 260, 22, (s->downsample - 1.0f) / 31.0f, 0xFFFF9944);
+
+    c::snprintf(&lbl[0], 32, "Mix: %d%%", (i32)(s->mix * 100.0f));
+    c::canvas_text_px((u8 *)sub, 12, 126, &lbl[0], 0xFFDDE6F2, 0xFF181C26);
+    plug::draw_slider(sub, 120, 122, 260, 22, s->mix, 0xFF55DD88);
+}
+
+plug_desc_t desc;
+
+void _init_desc()
+{
+    plug::desc_init(&desc, "fx_bitcrush", "Bitcrusher FX",
+                    "", "/tools/fx_bitcrush.mosl",
+                    PLUG_ROLE_AUDIO_FX,
+                    plug::kind_bit(PLUG_ASSET_SOUND),
+                    PLUG_CAP_WINDOW | PLUG_CAP_INLINE | PLUG_CAP_AUDIO | PLUG_CAP_LIVE_EDIT,
+                    420, 200);
+    desc.vt.open          = (u8 *)&pl_open;
+    desc.vt.close         = (u8 *)&pl_close;
+    desc.vt.event         = (u8 *)&pl_event;
+    desc.vt.render        = (u8 *)&pl_render;
+    desc.vt.process_audio = (u8 *)&pl_audio;
+    desc.vt.cmd           = (u8 *)&pl_cmd;
+}
+
+} // namespace fx_bitcrush
+
+fx_bitcrush::_init_desc();
+plug::entry(&fx_bitcrush::desc);
+
+#endif

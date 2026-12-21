@@ -1,0 +1,508 @@
+/*************************************************************************************//*
+/
+/  Game Boy Synth Instrument Plugin (/tools/gb_synth_plug.mosl)
+/   - Wraps /lib/audio/gb_synth.mosl into the unified JonOS Plugin ABI
+/   - Standalone jam box (auto HDA stream via plug::run_window), live Tracker VST-style
+/     instrument (process_audio + NOTE_ON/NOTE_OFF + GET/SET_PARAM), AND offline SFX
+/     baker (PLUG_CMD_BAKE straight into aot_sound_t for Sea / Asset Studio / Paradise!)
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_GB_SYNTH_PLUG
+#define MOSL_GB_SYNTH_PLUG
+
+#include "/lib/plug.mosl"
+#include "/lib/math.mosl"
+#include "/lib/audio/gb_synth.mosl"
+#include "/lib/aot/mixer.mosl"
+
+namespace gb_synth_plug
+{
+
+struct inst_t {
+    gb_synth_t  *synth;
+    u32          sample_rate;
+    aot_sound_t *target_snd;
+    u32          target_kind;
+    plug_host_t *host;
+
+    /* 6 live patch parameters */
+    f32          p_channel;    /* 0=Pulse1, 1=Pulse2, 2=Wave, 3=Noise */
+    f32          p_duty;       /* 0..3 (12.5%, 25%, 50%, 75%)         */
+    f32          p_vol;        /* 1..15                               */
+    f32          p_env_pace;   /* 0..7 (decay speed)                  */
+    f32          p_sweep;      /* 0..7 (pitch sweep shift on CH1)     */
+    f32          p_bake_ms;    /* 50..2000 ms for Bake to Sound       */
+
+    u8           active_note;
+    i32          drag_param;
+    i16          scope[256];
+    u8           status[64];
+};
+
+u32 _midi_to_hz(u8 midi)
+{
+    /* Lookup table for octave 4 (C4=60..B4=71), then shift by octave */
+    u32 oct4[12] = { 262, 277, 294, 311, 330, 349, 370, 392, 415, 440, 466, 494 };
+    i32 note = (i32)midi;
+    if (note < 24) { note = 24; }
+    if (note > 96) { note = 96; }
+    i32 oct = (note / 12) - 5; /* C4 = 60 -> oct = 0 */
+    u32 base = oct4[note % 12];
+    if (oct > 0) { return base << (u32)oct; }
+    if (oct < 0) { return base >> (u32)(-oct); }
+    return base;
+}
+
+void _trigger_note(inst_t *s, u8 midi_note, u8 velocity)
+{
+    if (!s || !s->synth) { return; }
+    s->active_note = midi_note;
+
+    /* Ensure GB APU master power (NR52) and L+R mixer routing (NR51) are enabled */
+    if (!s->synth->power)
+    {
+        synth_write(s->synth, 0xFF26, 0x80);
+    }
+    synth_write(s->synth, 0xFF25, 0xFF);
+    synth_set_master_vol(s->synth, 7, 7);
+
+    u32 hz = _midi_to_hz(midi_note);
+    u16 gb_freq = synth_freq_from_hz(hz);
+    i32 ch = (i32)s->p_channel;
+    u8 duty = (u8)((i32)s->p_duty & 3);
+    u8 vol  = (u8)((i32)s->p_vol & 15);
+    if (velocity > 0 && velocity < 127)
+    {
+        vol = (u8)((vol * (u32)velocity) / 127);
+        if (vol == 0) { vol = 1; }
+    }
+    u8 pace  = (u8)((i32)s->p_env_pace & 7);
+    u8 sweep = (u8)((i32)s->p_sweep & 7);
+
+    if (ch == 0)
+    {
+        /* Channel 1 with optional pitch sweep + decay envelope */
+        u8 nr10 = (sweep > 0) ? (u8)((2 << 4) | 0x08 | sweep) : 0;
+        synth_write(s->synth, 0xFF10, nr10);
+        synth_write(s->synth, 0xFF11, (u8)(duty << 6));
+        synth_write(s->synth, 0xFF12, (u8)((vol << 4) | pace));
+        synth_write(s->synth, 0xFF13, (u8)(gb_freq & 0xFF));
+        synth_write(s->synth, 0xFF14, (u8)(0x80 | ((gb_freq >> 8) & 0x07)));
+    }
+    else if (ch == 1)
+    {
+        synth_write(s->synth, 0xFF16, (u8)(duty << 6));
+        synth_write(s->synth, 0xFF17, (u8)((vol << 4) | pace));
+        synth_write(s->synth, 0xFF18, (u8)(gb_freq & 0xFF));
+        synth_write(s->synth, 0xFF19, (u8)(0x80 | ((gb_freq >> 8) & 0x07)));
+    }
+    else if (ch == 2)
+    {
+        u8 wave[16] = { 0x01,0x23,0x45,0x67,0x89,0xAB,0xCD,0xEF,
+                        0xFE,0xDC,0xBA,0x98,0x76,0x54,0x32,0x10 };
+        synth_set_wave(s->synth, &wave[0]);
+        synth_wave_on(s->synth, gb_freq, 1);
+    }
+    else
+    {
+        u8 shift = (u8)((96 - midi_note) / 6);
+        if (shift > 13) { shift = 13; }
+        synth_noise_on(s->synth, shift, (duty >= 2), (u8)(duty & 7), vol);
+    }
+}
+
+void _release_note(inst_t *s)
+{
+    if (!s || !s->synth) { return; }
+    i32 ch = (i32)s->p_channel;
+    synth_note_off(s->synth, ch);
+    s->active_note = 0;
+}
+
+bool _bake_to_sound(inst_t *s, aot_sound_t *dst, u32 rate, u32 dur_ms, u8 note)
+{
+    if (!s || !dst) { return false; }
+    if (rate < 8000 || rate > 96000) { rate = 48000; }
+    if (dur_ms < 20)   { dur_ms = 20; }
+    if (dur_ms > 5000) { dur_ms = 5000; }
+
+    gb_synth_t *tmp = synth_new(rate);
+    if (!tmp) { return false; }
+    synth_set_master_vol(tmp, 7, 7);
+
+    /* Swap synth briefly to trigger identical patch offline */
+    gb_synth_t *saved = s->synth;
+    s->synth = tmp;
+    _trigger_note(s, note, 127);
+    s->synth = saved;
+
+    u32 frames = (u32)(((u64)rate * (u64)dur_ms) / 1000);
+    i16 *pcm = (i16 *)c::malloc((u64)frames * 4);
+    if (!pcm)
+    {
+        synth_free(tmp);
+        return false;
+    }
+
+    u32 done = 0;
+    while (done < frames)
+    {
+        u32 n = frames - done;
+        if (n > 512) { n = 512; }
+        while ((tmp->ring_wr - tmp->ring_rd) < n)
+        {
+            u32 need = n - (tmp->ring_wr - tmp->ring_rd);
+            u32 cyc = (u32)(((u64)need * SYNTH_CPU_CLOCK) / (u64)rate) + 128;
+            synth_tick(tmp, cyc);
+        }
+        synth_render(tmp, pcm + (u64)done * 2, n);
+        done += n;
+    }
+
+    synth_free(tmp);
+    aot_sound_free(dst);
+    dst->pcm      = pcm;
+    dst->frames   = frames;
+    dst->rate     = rate;
+    dst->channels = 2;
+    dst->_pad     = 0;
+
+    c::snprintf(&s->status[0], 64, "Baked %ums (%u frames)", dur_ms, frames);
+    c::plug_host_change(s->host);
+    return true;
+}
+
+/* ---- Plugin VTable ---- */
+
+u8 *pl_open(u8 *target, u32 kind, plug_host_t *host, plug_cfg_t *cfg)
+{
+    inst_t *s = (inst_t *)c::malloc(sizeof(inst_t));
+    if (!s) { return (u8 *)(0); }
+    c::memset((u8 *)s, 0, sizeof(inst_t));
+
+    s->sample_rate = 48000;
+    s->synth       = synth_new(s->sample_rate);
+    if (!s->synth)
+    {
+        c::free((u8 *)s);
+        return (u8 *)(0);
+    }
+    synth_set_master_vol(s->synth, 7, 7);
+
+    s->target_kind = kind;
+    if (kind == PLUG_ASSET_SOUND && target) { s->target_snd = (aot_sound_t *)target; }
+    s->host        = host;
+    s->p_channel   = 0.0f;
+    s->p_duty      = 2.0f;
+    s->p_vol       = 12.0f;
+    s->p_env_pace  = 2.0f;
+    s->p_sweep     = 0.0f;
+    s->p_bake_ms   = 400.0f;
+    s->drag_param  = -1;
+    c::strncpy(&s->status[0], "Keys Z-M / Click Piano", 63);
+
+    if (cfg && cfg->args)
+    {
+        s->p_channel  = plug::arg_f32(cfg->args, "ch",    s->p_channel);
+        s->p_duty     = plug::arg_f32(cfg->args, "duty",  s->p_duty);
+        s->p_vol      = plug::arg_f32(cfg->args, "vol",   s->p_vol);
+        s->p_env_pace = plug::arg_f32(cfg->args, "env",   s->p_env_pace);
+        s->p_sweep    = plug::arg_f32(cfg->args, "sweep", s->p_sweep);
+    }
+
+    return (u8 *)s;
+}
+
+void pl_close(u8 *inst)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s) { return; }
+    if (s->synth) { synth_free(s->synth); }
+    c::free((u8 *)s);
+}
+
+u32 pl_audio(u8 *inst, i16 *io_lr, u32 frames, u32 rate)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s || !s->synth || !io_lr || frames == 0) { return 0; }
+    if (rate < 8000) { rate = 48000; }
+    while ((s->synth->ring_wr - s->synth->ring_rd) < frames)
+    {
+        u32 need = frames - (s->synth->ring_wr - s->synth->ring_rd);
+        u32 cyc = (u32)(((u64)need * SYNTH_CPU_CLOCK) / (u64)rate) + 128;
+        synth_tick(s->synth, cyc);
+    }
+    u32 n = synth_render(s->synth, io_lr, frames);
+    u32 sc_n = (n < 256) ? n : 256;
+    for (u32 i = 0; i < sc_n; i++)
+    {
+        s->scope[i] = io_lr[i * 2];
+    }
+    return n;
+}
+
+f32 _get_p(inst_t *s, u32 id)
+{
+    if (id == 0) { return s->p_channel; }
+    if (id == 1) { return s->p_duty; }
+    if (id == 2) { return s->p_vol; }
+    if (id == 3) { return s->p_env_pace; }
+    if (id == 4) { return s->p_sweep; }
+    return s->p_bake_ms;
+}
+
+void _set_p(inst_t *s, u32 id, f32 v)
+{
+    if (id == 0) { s->p_channel  = v; }
+    if (id == 1) { s->p_duty     = v; }
+    if (id == 2) { s->p_vol      = v; }
+    if (id == 3) { s->p_env_pace = v; }
+    if (id == 4) { s->p_sweep    = v; }
+    if (id == 5) { s->p_bake_ms  = v; }
+}
+
+i32 pl_cmd(u8 *inst, u32 op, u8 *arg)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s) { return -1; }
+
+    if (op == PLUG_CMD_NOTE_ON && arg)
+    {
+        plug_note_t *n = (plug_note_t *)arg;
+        _trigger_note(s, n->note, n->velocity ? n->velocity : 127);
+        return 0;
+    }
+    if (op == PLUG_CMD_NOTE_OFF)
+    {
+        _release_note(s);
+        return 0;
+    }
+    if (op == PLUG_CMD_PARAM_COUNT)
+    {
+        return 6;
+    }
+    if (op == PLUG_CMD_BAKE && arg)
+    {
+        plug_bake_t *bk = (plug_bake_t *)arg;
+        aot_sound_t *dst = bk->dst ? (aot_sound_t *)bk->dst : s->target_snd;
+        u32 dur = (bk->duration_ms > 0) ? bk->duration_ms : (u32)s->p_bake_ms;
+        u8 note = (bk->note > 0) ? bk->note : 60;
+        return _bake_to_sound(s, dst, bk->rate ? bk->rate : 48000, dur, note) ? 0 : -1;
+    }
+
+    plug_param_t *p = (plug_param_t *)arg;
+    if (!p || p->id >= 6) { return -1; }
+
+    if (op == PLUG_CMD_PARAM_INFO || op == PLUG_CMD_GET_PARAM)
+    {
+        if (p->id == 0) { c::strncpy(&p->name[0], "Channel",  23); p->min_val = 0.0f;  p->max_val = 3.0f;    p->step = 1.0f; }
+        if (p->id == 1) { c::strncpy(&p->name[0], "Duty",     23); p->min_val = 0.0f;  p->max_val = 3.0f;    p->step = 1.0f; }
+        if (p->id == 2) { c::strncpy(&p->name[0], "Volume",   23); p->min_val = 1.0f;  p->max_val = 15.0f;   p->step = 1.0f; }
+        if (p->id == 3) { c::strncpy(&p->name[0], "EnvDecay", 23); p->min_val = 0.0f;  p->max_val = 7.0f;    p->step = 1.0f; }
+        if (p->id == 4) { c::strncpy(&p->name[0], "Sweep",    23); p->min_val = 0.0f;  p->max_val = 7.0f;    p->step = 1.0f; }
+        if (p->id == 5) { c::strncpy(&p->name[0], "BakeMs",   23); p->min_val = 50.0f; p->max_val = 2000.0f; p->step = 50.0f; }
+        p->value = _get_p(s, p->id);
+        return 0;
+    }
+    if (op == PLUG_CMD_SET_PARAM)
+    {
+        _set_p(s, p->id, p->value);
+        return 0;
+    }
+    return -1;
+}
+
+u8 _key_to_midi(u8 ch)
+{
+    if (ch == 'z') { return 60; } if (ch == 's') { return 61; }
+    if (ch == 'x') { return 62; } if (ch == 'd') { return 63; }
+    if (ch == 'c') { return 64; } if (ch == 'v') { return 65; }
+    if (ch == 'g') { return 66; } if (ch == 'b') { return 67; }
+    if (ch == 'h') { return 68; } if (ch == 'n') { return 69; }
+    if (ch == 'j') { return 70; } if (ch == 'm') { return 71; }
+    if (ch == 'q') { return 72; } if (ch == 'w') { return 74; }
+    if (ch == 'e') { return 76; } if (ch == 'r') { return 77; }
+    return 0;
+}
+
+void _set_param_from_x(inst_t *s, i32 pi, i32 mx)
+{
+    f32 t = (f32)(mx - 120) / 240.0f;
+    if (t < 0.0f) { t = 0.0f; }
+    if (t > 1.0f) { t = 1.0f; }
+    plug_param_t info;
+    info.id = (u32)pi;
+    pl_cmd((u8 *)s, PLUG_CMD_PARAM_INFO, (u8 *)&info);
+    _set_p(s, (u32)pi, info.min_val + t * (info.max_val - info.min_val));
+}
+
+u32 pl_event(u8 *inst, event_t *ev)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s || !ev) { return PLUG_EV_NONE; }
+
+    if (ev->type == EV_KEY_PRESS)
+    {
+        u8 midi = _key_to_midi(ev->payload.keys.ascii);
+        if (midi > 0)
+        {
+            _trigger_note(s, midi, 127);
+            return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+        }
+        return PLUG_EV_NONE;
+    }
+    if (ev->type == EV_KEY_RELEASE)
+    {
+        u8 midi = _key_to_midi(ev->payload.keys.ascii);
+        if (midi > 0 && midi == s->active_note)
+        {
+            _release_note(s);
+            return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+        }
+        return PLUG_EV_NONE;
+    }
+    if (ev->type == EV_MOUSE_BUTTON)
+    {
+        i32 mx = (i32)ev->payload.mouse_buttons.x;
+        i32 my = (i32)ev->payload.mouse_buttons.y;
+        if (!ev->payload.mouse_buttons.pressed)
+        {
+            s->drag_param = -1;
+            return PLUG_EV_CONSUMED;
+        }
+
+        /* Bake button */
+        if (s->target_snd && plug::pt_in(mx, my, 400, 10, 130, 24))
+        {
+            _bake_to_sound(s, s->target_snd, 48000, (u32)s->p_bake_ms, s->active_note ? s->active_note : 60);
+            return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED;
+        }
+
+        /* Parameter sliders */
+        for (i32 pi = 0; pi < 6; pi++)
+        {
+            i32 sy = 44 + pi * 30;
+            if (plug::pt_in(mx, my, 120, sy, 240, 20))
+            {
+                s->drag_param = pi;
+                _set_param_from_x(s, pi, mx);
+                return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+            }
+        }
+
+        /* Clickable 12-key piano at bottom */
+        if (my >= 260 && my <= 350 && mx >= 16 && mx < 16 + 12 * 44)
+        {
+            u8 kidx = (u8)((mx - 16) / 44);
+            _trigger_note(s, (u8)(60 + kidx), 127);
+            return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+        }
+    }
+    else if (ev->type == EV_MOUSE_MOVE && s->drag_param >= 0)
+    {
+        _set_param_from_x(s, s->drag_param, ev->payload.mouse_move.x_abs);
+        return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+    }
+
+    return PLUG_EV_NONE;
+}
+
+u32 pl_tick(u8 *inst, u64 dt_us)
+{
+    inst_t *s = (inst_t *)inst;
+    return (s && s->active_note != 0) ? PLUG_EV_DIRTY : PLUG_EV_NONE;
+}
+
+void pl_render(u8 *inst, canvas_t *sub)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s || !sub || !sub->buf) { return; }
+
+    c::canvas_fill_rect((u8 *)sub, 0, 0, sub->w, sub->h, 0xFF131822);
+    c::canvas_text_px((u8 *)sub, 16, 12, "GB SYNTH INSTRUMENT", 0xFF66EE99, 0xFF131822);
+
+    if (s->target_snd)
+    {
+        plug::draw_btn(sub, 400, 10, 130, 24, "Bake -> Sound", true, false);
+    }
+
+    /* 6 parameter sliders */
+    for (u32 pi = 0; pi < 6; pi++)
+    {
+        plug_param_t info;
+        info.id = pi;
+        pl_cmd((u8 *)s, PLUG_CMD_PARAM_INFO, (u8 *)&info);
+        i32 sy = 44 + (i32)pi * 30;
+        u8 lbl[32];
+        c::snprintf(&lbl[0], 32, "%s:%d", &info.name[0], (i32)info.value);
+        c::canvas_text_px((u8 *)sub, 16, (u32)(sy + 4), &lbl[0], 0xFFD0DCEB, 0xFF131822);
+        f32 frac = (info.value - info.min_val) / (info.max_val - info.min_val);
+        plug::draw_slider(sub, 120, sy, 240, 20, frac, 0xFF44BB88);
+    }
+
+    /* Live oscilloscope */
+    i32 ox = 390, oy = 44, ow = (i32)sub->w - 406, oh = 174;
+    if (ow > 60)
+    {
+        c::canvas_fill_rect((u8 *)sub, (u32)ox, (u32)oy, (u32)ow, (u32)oh, 0xFF0A0E14);
+        c::canvas_rect((u8 *)sub, (u32)ox, (u32)oy, (u32)ow, (u32)oh, 0xFF335544);
+        i32 my = oy + oh / 2;
+        c::canvas_hline((u8 *)sub, (u32)ox, (u32)my, (u32)ow, 0xFF1C2C24);
+        i32 prev_py = my;
+        for (i32 x = 0; x < ow && x < 256; x++)
+        {
+            i32 py = my - ((i32)s->scope[x] * (oh / 2 - 6)) / 32768;
+            if (py < oy + 2)      { py = oy + 2; }
+            if (py > oy + oh - 3) { py = oy + oh - 3; }
+            i32 y0 = (x == 0 || prev_py <= py) ? py : prev_py;
+            i32 y1 = (x == 0 || prev_py >= py) ? py : prev_py;
+            if (y0 > y1) { i32 t = y0; y0 = y1; y1 = t; }
+            for (i32 yy = y0; yy <= y1; yy++)
+            {
+                c::canvas_pixel((u8 *)sub, (u32)(ox + x), (u32)yy, 0xFF55FF99);
+            }
+            prev_py = py;
+        }
+    }
+
+    /* 12 clickable keys (C4..B4) */
+    for (u32 k = 0; k < 12; k++)
+    {
+        i32 kx = 16 + (i32)k * 44;
+        if (kx + 40 >= (i32)sub->w) { break; }
+        bool lit = (s->active_note == (u8)(60 + k));
+        bool sharp = (k == 1 || k == 3 || k == 6 || k == 8 || k == 10);
+        u32 col = lit ? 0xFF44DD88 : (sharp ? 0xFF282E3A : 0xFFCCD6E4);
+        c::canvas_fill_rect((u8 *)sub, (u32)kx, 260, 40, 88, col);
+        c::canvas_rect((u8 *)sub, (u32)kx, 260, 40, 88, 0xFF10141C);
+    }
+
+    c::canvas_text_px((u8 *)sub, 16, (u32)(sub->h - 22), &s->status[0], 0xFF99AABB, 0xFF131822);
+}
+
+plug_desc_t desc;
+
+void _init_desc()
+{
+    plug::desc_init(&desc, "gb_synth", "Game Boy Synth",
+                    ".gbp", "/tools/gb_synth_plug.mosl",
+                    PLUG_ROLE_SYNTH,
+                    plug::kind_bit(PLUG_ASSET_SOUND),
+                    PLUG_CAP_WINDOW | PLUG_CAP_MODAL | PLUG_CAP_INLINE | PLUG_CAP_AUDIO | PLUG_CAP_LIVE_EDIT,
+                    720, 400);
+    desc.vt.open          = (u8 *)&pl_open;
+    desc.vt.close         = (u8 *)&pl_close;
+    desc.vt.event         = (u8 *)&pl_event;
+    desc.vt.tick          = (u8 *)&pl_tick;
+    desc.vt.render        = (u8 *)&pl_render;
+    desc.vt.process_audio = (u8 *)&pl_audio;
+    desc.vt.cmd           = (u8 *)&pl_cmd;
+}
+
+} // namespace gb_synth_plug
+
+gb_synth_plug::_init_desc();
+plug::entry(&gb_synth_plug::desc);
+
+#endif

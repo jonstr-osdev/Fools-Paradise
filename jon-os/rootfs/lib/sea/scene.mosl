@@ -24,9 +24,12 @@
 #include "/lib/sea/raster.mosl"
 #include "/lib/aot/assets.mosl"
 
-#define SEA_MAX_ENTITIES    256
+#define SEA_MAX_ENTITIES    512
 #define SEA_ENT_NAME_MAX    32
 #define SEA_SCENE_PATH_MAX  128
+#define SEA_ENT_MAX_KV      8
+#define SEA_KV_KEY_MAX      20
+#define SEA_KV_VAL_MAX      32
 
 #define SEA_ENT_VISIBLE     0x01
 #define SEA_ENT_STATIC      0x02
@@ -36,8 +39,26 @@
 #define SEA_ENT_HAS_LIGHT   0x20
 #define SEA_ENT_HAS_MESH    0x40
 
+#define SEA_COL_NONE        0
+#define SEA_COL_AABB        1
+#define SEA_COL_SPHERE      2
+#define SEA_COL_CAPSULE     3
+#define SEA_COL_HEIGHTFIELD 4
+
+#define SEA_LAYER_WORLD     0x00000001
+#define SEA_LAYER_PLAYER    0x00000002
+#define SEA_LAYER_ACTOR     0x00000004
+#define SEA_LAYER_PROP      0x00000008
+#define SEA_LAYER_TRIGGER   0x00000010
+#define SEA_LAYER_ALL       0xFFFFFFFF
+
 namespace sea
 {
+
+struct entity_kv_t {
+    u8 key[SEA_KV_KEY_MAX];
+    u8 val[SEA_KV_VAL_MAX];
+};
 
 struct entity_t {
     u8          visible;
@@ -66,6 +87,27 @@ struct entity_t {
     f32         light_radius;
     vec3_f32_t  light_dir;
     f32         light_spot_deg;
+    u8          col_shape;
+    u8          is_trigger;
+    u8          is_dynamic;
+    u8          on_ground;
+    u32         col_layer;
+    u32         col_mask;
+    vec3_f32_t  col_extents;
+    vec3_f32_t  col_offset;
+    vec3_f32_t  vel;
+    f32         mass;
+    f32         drag;
+    f32         restitution;
+    u8          blend_mode;
+    u8          alpha_255;
+    u8          limb_role;
+    u8          world_mat_valid;
+    u64         parent_h;
+    mat4_f32_t  world_mat;
+    u8          kv_count;
+    u8          _kvpad[3];
+    entity_kv_t kvs[SEA_ENT_MAX_KV];
 };
 
 struct world_t {
@@ -83,6 +125,7 @@ struct world_t {
     u8           sync_env;
     u16          _wpad;
     u32          next_serial;
+    f32          ground_y;
     u8           scene_path[SEA_SCENE_PATH_MAX];
 };
 
@@ -335,6 +378,24 @@ void _entity_init_defaults(world_t *w, entity_t *e, u8 *default_prefix)
     e->light_radius    = 12.0f;
     e->light_dir       = vec3_f32(0.0f, -1.0f, 0.0f);
     e->light_spot_deg  = 45.0f;
+    e->col_shape       = SEA_COL_AABB;
+    e->is_trigger      = 0;
+    e->is_dynamic      = 0;
+    e->on_ground       = 0;
+    e->col_layer       = SEA_LAYER_WORLD;
+    e->col_mask        = SEA_LAYER_ALL;
+    e->col_extents     = vec3_f32(0.0f, 0.0f, 0.0f);
+    e->col_offset      = vec3_f32(0.0f, 0.0f, 0.0f);
+    e->vel             = vec3_f32(0.0f, 0.0f, 0.0f);
+    e->mass            = 1.0f;
+    e->drag            = 0.15f;
+    e->restitution     = 0.1f;
+    e->blend_mode      = SEA_BLEND_OPAQUE;
+    e->alpha_255       = 255;
+    e->limb_role       = 0;
+    e->world_mat_valid = 0;
+    e->parent_h        = 0;
+    e->kv_count        = 0;
     e->archetype[0]    = 0;
 
     u32 ser = w ? (++w->next_serial) : 1;
@@ -357,6 +418,7 @@ bool world_init(world_t *w, u32 max_entities = SEA_MAX_ENTITIES)
     {
         return false;
     }
+    pool_set_growable(&w->ents, true);
 
     w->sky_top      = gfx_rgb(14, 22, 46);
     w->sky_bot      = gfx_rgb(44, 62, 92);
@@ -369,6 +431,7 @@ bool world_init(world_t *w, u32 max_entities = SEA_MAX_ENTITIES)
     w->fog_enabled  = 1;
     w->sync_env     = 0;
     w->next_serial  = 0;
+    w->ground_y     = 0.0f;
     _copy_str_n(&w->scene_path[0], SEA_SCENE_PATH_MAX, "/projects/sea/assets/starter.scene");
     return true;
 }
@@ -432,6 +495,111 @@ void entity_set_archetype(entity_t *e, u8 *arch)
     _copy_str_n(&e->archetype[0], SEA_ENT_NAME_MAX, arch);
 }
 
+//# Set or update a generic string KV metadata property on an entity (up to SEA_ENT_MAX_KV).
+bool entity_kv_set(entity_t *e, u8 *key, u8 *val)
+{
+    if (!e || !key || key[0] == 0)
+    {
+        return false;
+    }
+    for (u8 i = 0; i < e->kv_count && i < SEA_ENT_MAX_KV; i++)
+    {
+        if (c::strcmp(&e->kvs[i].key[0], key) == 0)
+        {
+            _copy_str_n(&e->kvs[i].val[0], SEA_KV_VAL_MAX, val ? val : "");
+            return true;
+        }
+    }
+    if (e->kv_count >= SEA_ENT_MAX_KV)
+    {
+        return false;
+    }
+    u8 idx = e->kv_count;
+    _copy_str_n(&e->kvs[idx].key[0], SEA_KV_KEY_MAX, key);
+    _copy_str_n(&e->kvs[idx].val[0], SEA_KV_VAL_MAX, val ? val : "");
+    e->kv_count++;
+    return true;
+}
+
+//# Set a typed f32 KV property on an entity.
+bool entity_kv_set_f32(entity_t *e, u8 *key, f32 v)
+{
+    u8 buf[32];
+    fmt_f32(&buf[0], 32, v, 3);
+    return entity_kv_set(e, key, &buf[0]);
+}
+
+//# Set a typed i64 KV property on an entity.
+bool entity_kv_set_i64(entity_t *e, u8 *key, i64 v)
+{
+    u8 buf[32];
+    c::snprintf(&buf[0], 32, "%d", v);
+    return entity_kv_set(e, key, &buf[0]);
+}
+
+//# Look up a generic string KV property on an entity (returns fallback if absent).
+u8 *entity_kv_get(entity_t *e, u8 *key, u8 *fallback = "")
+{
+    if (!e || !key || key[0] == 0)
+    {
+        return fallback;
+    }
+    for (u8 i = 0; i < e->kv_count && i < SEA_ENT_MAX_KV; i++)
+    {
+        if (c::strcmp(&e->kvs[i].key[0], key) == 0)
+        {
+            return &e->kvs[i].val[0];
+        }
+    }
+    return fallback;
+}
+
+//# Look up a numeric f32 KV property on an entity.
+f32 entity_kv_get_f32(entity_t *e, u8 *key, f32 fallback = 0.0f)
+{
+    u8 *s = entity_kv_get(e, key, (u8 *)(0));
+    if (!s || s[0] == 0)
+    {
+        return fallback;
+    }
+    u8 *p = s;
+    return std::parse_f32(&p);
+}
+
+//# Look up a numeric i64 KV property on an entity.
+i64 entity_kv_get_i64(entity_t *e, u8 *key, i64 fallback = 0)
+{
+    u8 *s = entity_kv_get(e, key, (u8 *)(0));
+    if (!s || s[0] == 0)
+    {
+        return fallback;
+    }
+    u8 *p = s;
+    return std::parse_i64(&p);
+}
+
+//# Remove a KV property by key; returns true if removed.
+bool entity_kv_remove(entity_t *e, u8 *key)
+{
+    if (!e || !key || key[0] == 0)
+    {
+        return false;
+    }
+    for (u8 i = 0; i < e->kv_count && i < SEA_ENT_MAX_KV; i++)
+    {
+        if (c::strcmp(&e->kvs[i].key[0], key) == 0)
+        {
+            for (u8 j = i; j + 1 < e->kv_count; j++)
+            {
+                e->kvs[j] = e->kvs[j + 1];
+            }
+            e->kv_count--;
+            return true;
+        }
+    }
+    return false;
+}
+
 //# Set material lighting parameters on an entity.
 void entity_set_material(entity_t *e, f32 specular, f32 shininess, f32 emission, f32 roughness)
 {
@@ -443,6 +611,27 @@ void entity_set_material(entity_t *e, f32 specular, f32 shininess, f32 emission,
     e->shininess = clamp_f32(shininess, 2.0f, 128.0f);
     e->emission  = clamp_f32(emission,  0.0f, 2.0f);
     e->roughness = clamp_f32(roughness, 0.0f, 1.0f);
+}
+
+//# Recompute entity light_dir by rotating default downward (0, -1, 0) by entity Euler rot.
+void entity_sync_light_dir_from_rot(entity_t *e)
+{
+    if (!e)
+    {
+        return;
+    }
+    mat4_f32_t mrot;
+    mat4_f32_trs(&mrot, vec3_f32(0.0f, 0.0f, 0.0f), e->rot, vec3_f32(1.0f, 1.0f, 1.0f));
+    vec3_f32_t d = mat4_f32_mul_dir(&mrot, vec3_f32(0.0f, -1.0f, 0.0f));
+    f32 len = vec3_f32_length(d);
+    if (len > EPSILON_F32)
+    {
+        e->light_dir = vec3_f32_mul_scalar(d, 1.0f / len);
+    }
+    else
+    {
+        e->light_dir = vec3_f32(0.0f, -1.0f, 0.0f);
+    }
 }
 
 //# Attach or configure a light component on an entity.
@@ -465,6 +654,167 @@ void entity_set_light(entity_t *e, u8 type, u32 color, f32 intensity, f32 radius
     {
         e->flags = e->flags & (~SEA_ENT_HAS_LIGHT);
     }
+}
+
+//# Configure collider shape, extents (zero = auto-fit mesh bounds), trigger flag, and collision layers.
+void entity_set_collider(entity_t *e, u8 shape, vec3_f32_t extents,
+                         bool is_trigger = false, u32 layer = SEA_LAYER_WORLD, u32 mask = SEA_LAYER_ALL)
+{
+    if (!e)
+    {
+        return;
+    }
+    e->col_shape   = shape;
+    e->col_extents = extents;
+    e->is_trigger  = is_trigger ? 1 : 0;
+    e->col_layer   = layer;
+    e->col_mask    = mask;
+    if (shape != SEA_COL_NONE)
+    {
+        e->flags = e->flags | SEA_ENT_COLLIDABLE;
+    }
+    else
+    {
+        e->flags = e->flags & (~SEA_ENT_COLLIDABLE);
+    }
+}
+
+//# Configure dynamic physics integration properties on an entity.
+void entity_set_dynamic(entity_t *e, bool dynamic, f32 mass = 1.0f, f32 drag = 0.15f, f32 restitution = 0.1f)
+{
+    if (!e)
+    {
+        return;
+    }
+    e->is_dynamic  = dynamic ? 1 : 0;
+    e->mass        = clamp_f32(mass, 0.05f, 10000.0f);
+    e->drag        = clamp_f32(drag, 0.0f, 20.0f);
+    e->restitution = clamp_f32(restitution, 0.0f, 0.98f);
+    if (dynamic)
+    {
+        e->flags = e->flags & (~SEA_ENT_STATIC);
+    }
+}
+
+//# Configure blend mode (SEA_BLEND_OPAQUE/CUTOUT/ALPHA/ADDITIVE) and opacity (0..255).
+void entity_set_blend(entity_t *e, u8 blend_mode, u8 alpha_255 = 255)
+{
+    if (!e)
+    {
+        return;
+    }
+    e->blend_mode = blend_mode;
+    e->alpha_255  = alpha_255;
+}
+
+//# Attach child_h under parent_h (parent_h == 0 unparents). Rejects self-parenting and cycles!
+bool entity_set_parent(world_t *w, u64 child_h, u64 parent_h)
+{
+    if (!w || !pool_valid(&w->ents, child_h))
+    {
+        return false;
+    }
+    if (parent_h == 0)
+    {
+        ((entity_t *)pool_get(&w->ents, child_h))->parent_h = 0;
+        return true;
+    }
+    if (child_h == parent_h || !pool_valid(&w->ents, parent_h))
+    {
+        return false;
+    }
+
+    /* Cycle detection: walk ancestor chain of parent_h up to 32 levels */
+    u64 cur = parent_h;
+    for (i32 depth = 0; depth < 32 && cur != 0; depth++)
+    {
+        if (cur == child_h)
+        {
+            return false;
+        }
+        if (!pool_valid(&w->ents, cur))
+        {
+            break;
+        }
+        cur = ((entity_t *)pool_get(&w->ents, cur))->parent_h;
+    }
+
+    ((entity_t *)pool_get(&w->ents, child_h))->parent_h = parent_h;
+    return true;
+}
+
+void _world_resolve_slot_mat(world_t *w, u32 slot, i32 depth)
+{
+    if (slot == 0 || slot >= w->ents.top || (w->ents.gen[slot] & 1) == 0)
+    {
+        return;
+    }
+    entity_t *e = (entity_t *)pool_at(&w->ents, slot);
+    if (e->world_mat_valid == 2)
+    {
+        return;
+    }
+
+    mat4_f32_t local_m;
+    mat4_f32_trs(&local_m, e->pos, e->rot, e->scale);
+
+    /* Guard against cycles (world_mat_valid == 1 means in-progress) or excessive depth */
+    if (e->parent_h == 0 || depth >= 16 || e->world_mat_valid == 1 || !pool_valid(&w->ents, e->parent_h))
+    {
+        e->world_mat       = local_m;
+        e->world_mat_valid = 2;
+        return;
+    }
+
+    e->world_mat_valid = 1;
+    u32 pslot = (u32)(e->parent_h & 0xFFFFFFFF);
+    _world_resolve_slot_mat(w, pslot, depth + 1);
+    entity_t *pe = (entity_t *)pool_at(&w->ents, pslot);
+    mat4_f32_mul(&e->world_mat, &pe->world_mat, &local_m);
+    e->world_mat_valid = 2;
+}
+
+//# Resolve all entity local-to-world hierarchy transforms (cycle-safe, caches world_mat on each entity).
+void world_update_transforms(world_t *w)
+{
+    if (!w || !w->ents.slots)
+    {
+        return;
+    }
+    for (u32 i = 1; i < w->ents.top; i++)
+    {
+        if ((w->ents.gen[i] & 1) != 0)
+        {
+            ((entity_t *)pool_at(&w->ents, i))->world_mat_valid = 0;
+        }
+    }
+    for (u32 i = 1; i < w->ents.top; i++)
+    {
+        if ((w->ents.gen[i] & 1) != 0)
+        {
+            _world_resolve_slot_mat(w, i, 0);
+        }
+    }
+}
+
+//# Return resolved world-space position of an entity (call after world_update_transforms, or computes on demand).
+vec3_f32_t entity_world_pos(world_t *w, u64 ent_h)
+{
+    if (!w || !pool_valid(&w->ents, ent_h))
+    {
+        return vec3_f32(0.0f, 0.0f, 0.0f);
+    }
+    u32 slot = (u32)(ent_h & 0xFFFFFFFF);
+    entity_t *e = (entity_t *)pool_at(&w->ents, slot);
+    if (e->parent_h == 0)
+    {
+        return e->pos;
+    }
+    if (e->world_mat_valid != 2)
+    {
+        world_update_transforms(w);
+    }
+    return vec3_f32(e->world_mat.m[12], e->world_mat.m[13], e->world_mat.m[14]);
 }
 
 //# Spawn a 3D entity using raw mesh/tex pointers (backwards-compatible); returns generational handle.
@@ -669,8 +1019,8 @@ void set_point_light(renderer_t *r, i32 slot, vec3_f32_t pos, f32 radius, f32 in
     r->lights[slot].type      = SEA_LIGHT_POINT;
 }
 
-//# Sync world environment and all live light-component entities into renderer_t.
-void world_sync_env_and_lights(world_t *w, renderer_t *r)
+//# Sync world environment and the SEA_MAX_LIGHTS highest-priority/nearest lights relative to cam_pos.
+void world_sync_env_and_lights_at(world_t *w, renderer_t *r, vec3_f32_t cam_pos)
 {
     if (!w || !r)
     {
@@ -690,8 +1040,11 @@ void world_sync_env_and_lights(world_t *w, renderer_t *r)
         r->lights[i].enabled = 0;
     }
 
-    i32 slot = 0;
-    for (u32 i = 1; i < w->ents.top && slot < SEA_MAX_LIGHTS; i++)
+    u32 best_idx[SEA_MAX_LIGHTS];
+    f32 best_score[SEA_MAX_LIGHTS];
+    i32 best_cnt = 0;
+
+    for (u32 i = 1; i < w->ents.top; i++)
     {
         if ((w->ents.gen[i] & 1) == 0)
         {
@@ -707,16 +1060,71 @@ void world_sync_env_and_lights(world_t *w, renderer_t *r)
             continue;
         }
 
+        // Smaller score = higher priority: directional lights always win, then closest effective distance.
+        f32 score = 0.0f;
+        if (e->light_type != SEA_LIGHT_DIR)
+        {
+            f32 dist_sq = vec3_f32_distance_sq(e->pos, cam_pos);
+            f32 rad = (e->light_radius > 0.5f) ? e->light_radius : 0.5f;
+            score = 1.0f + dist_sq / (rad * rad + 1.0f);
+        }
+
+        if (best_cnt < SEA_MAX_LIGHTS)
+        {
+            i32 pos = best_cnt;
+            while (pos > 0 && score < best_score[pos - 1])
+            {
+                best_score[pos] = best_score[pos - 1];
+                best_idx[pos]   = best_idx[pos - 1];
+                pos--;
+            }
+            best_score[pos] = score;
+            best_idx[pos]   = i;
+            best_cnt++;
+        }
+        else if (score < best_score[SEA_MAX_LIGHTS - 1])
+        {
+            i32 pos = SEA_MAX_LIGHTS - 1;
+            while (pos > 0 && score < best_score[pos - 1])
+            {
+                best_score[pos] = best_score[pos - 1];
+                best_idx[pos]   = best_idx[pos - 1];
+                pos--;
+            }
+            best_score[pos] = score;
+            best_idx[pos]   = i;
+        }
+    }
+
+    for (i32 slot = 0; slot < best_cnt; slot++)
+    {
+        entity_t *e = (entity_t *)pool_at(&w->ents, best_idx[slot]);
+        vec3_f32_t ldir = e->light_dir;
+        f32 dlen = vec3_f32_length(ldir);
+        if (dlen > EPSILON_F32)
+        {
+            ldir = vec3_f32_mul_scalar(ldir, 1.0f / dlen);
+        }
+        else
+        {
+            ldir = vec3_f32(0.0f, -1.0f, 0.0f);
+        }
+
         r->lights[slot].pos       = e->pos;
-        r->lights[slot].dir       = e->light_dir;
+        r->lights[slot].dir       = ldir;
         r->lights[slot].radius    = e->light_radius;
         r->lights[slot].intensity = e->light_intensity;
         r->lights[slot].spot_cos  = cos_f32(e->light_spot_deg * DEG2RAD_F32);
         r->lights[slot].color     = e->light_color;
         r->lights[slot].enabled   = 1;
         r->lights[slot].type      = e->light_type;
-        slot++;
     }
+}
+
+//# Sync world environment and live light entities into renderer_t (origin reference).
+void world_sync_env_and_lights(world_t *w, renderer_t *r)
+{
+    world_sync_env_and_lights_at(w, r, vec3_f32(0.0f, 0.0f, 0.0f));
 }
 
 //# Render an entire world into a renderer from cam (clear -> frustum-culled entity submit -> SMP flush).
@@ -729,10 +1137,11 @@ void render_world(renderer_t *r, world_t *w, gfx_camera_f32_t *cam)
 
     if (w->sync_env != 0)
     {
-        world_sync_env_and_lights(w, r);
+        world_sync_env_and_lights_at(w, r, cam->pos);
     }
 
     renderer_begin(r, w->sky_top, w->sky_bot);
+    world_update_transforms(w);
 
     mat4_f32_t vp;
     gfx_camera_f32_get_vp(cam, &vp);
@@ -770,8 +1179,7 @@ void render_world(renderer_t *r, world_t *w, gfx_camera_f32_t *cam)
             continue;
         }
 
-        mat4_f32_t model;
-        mat4_f32_trs(&model, e->pos, e->rot, e->scale);
+        mat4_f32_t model = e->world_mat;
 
         aabb_f32_t world_bounds;
         aabb_f32_transform(&world_bounds, &mesh->bounds, &model);
@@ -781,8 +1189,19 @@ void render_world(renderer_t *r, world_t *w, gfx_camera_f32_t *cam)
             continue;
         }
 
-        renderer_submit_mesh_mat(r, mesh, &model, &vp, cam->pos, tex, e->color,
-                                 e->specular, e->shininess, e->emission);
+        renderer_submit_mesh_ext(r, mesh, &model, &vp, cam->pos, tex, e->color,
+                                 e->specular, e->shininess, e->emission,
+                                 e->blend_mode, e->alpha_255, false);
+
+        if ((e->flags & SEA_ENT_CAST_SHADOW) != 0)
+        {
+            f32 rx = (world_bounds.max.x - world_bounds.min.x) * 0.45f;
+            f32 rz = (world_bounds.max.z - world_bounds.min.z) * 0.45f;
+            vec3_f32_t sc = vec3_f32((world_bounds.min.x + world_bounds.max.x) * 0.5f,
+                                     world_bounds.min.y,
+                                     (world_bounds.min.z + world_bounds.max.z) * 0.5f);
+            renderer_submit_blob_shadow(r, &vp, cam->pos, sc, rx, rz, w->ground_y);
+        }
     }
 
     renderer_flush(r);
@@ -874,7 +1293,7 @@ bool init(engine_t *eng, u8 *title, u32 win_w, u32 win_h, u32 render_scale = 1, 
     }
 
     mixer_init(&eng->mixer, AOT_MIXER_DEFAULT_RATE, AOT_MIXER_MAX_VOICES, true);
-    if (!assets_init(&eng->assets, 128, &eng->mixer))
+    if (!assets_init(&eng->assets, 256, &eng->mixer))
     {
         mixer_shutdown(&eng->mixer);
         world_shutdown(&eng->world);
@@ -1033,21 +1452,18 @@ void draw_world(engine_t *eng)
     render_world(&eng->r, &eng->world, &eng->cam);
 }
 
-//# Overlay font-scaled telemetry HUD and present via glib::frame_end.
-void end_frame(engine_t *eng, bool show_hud = true)
+//# Blit eng->r color buffer onto eng->cv without presenting yet (allows custom HUD overlays before finish_frame).
+bool blit_to_canvas(engine_t *eng)
 {
     if (!eng || !eng->cv || !eng->win)
     {
-        return;
+        return false;
     }
 
     if ((eng->win->flags & WF_MINIMIZED) != 0 || eng->cv->w == 0 || eng->cv->h == 0)
     {
-        c::task_yield();
-        return;
+        return false;
     }
-
-    u64 t0 = c::pit_timestamp_us();
 
     if (eng->cv->w == (u16)eng->r.w && eng->cv->h == (u16)eng->r.h)
     {
@@ -1081,6 +1497,25 @@ void end_frame(engine_t *eng, bool show_hud = true)
                             eng->r.color_buf, eng->r.w, eng->r.w, eng->r.h);
     }
 
+    return true;
+}
+
+//# Overlay optional telemetry HUD, pump audio mixer, and present eng->cv via glib::frame_end.
+void finish_frame(engine_t *eng, bool show_hud = true)
+{
+    if (!eng || !eng->cv || !eng->win)
+    {
+        return;
+    }
+
+    if ((eng->win->flags & WF_MINIMIZED) != 0 || eng->cv->w == 0 || eng->cv->h == 0)
+    {
+        c::task_yield();
+        return;
+    }
+
+    u64 t0 = c::pit_timestamp_us();
+
     u32 cell_w = c::font_cell_w();
     u32 cell_h = c::font_cell_h();
     if (cell_w == 0)
@@ -1092,7 +1527,7 @@ void end_frame(engine_t *eng, bool show_hud = true)
         cell_h = 16;
     }
 
-    if (eng->mouse_look && eng->mouse_locked && (u32)eng->cv->w >= cell_w * 4 && (u32)eng->cv->h >= cell_h * 4)
+    if (show_hud && eng->mouse_look && eng->mouse_locked && (u32)eng->cv->w >= cell_w * 4 && (u32)eng->cv->h >= cell_h * 4)
     {
         u32 cx  = (u32)eng->cv->w >> 1;
         u32 cy  = (u32)eng->cv->h >> 1;
@@ -1148,6 +1583,17 @@ void end_frame(engine_t *eng, bool show_hud = true)
     eng->frame.canvas  = eng->cv;
     eng->r.present_us  = c::pit_timestamp_us() - t0;
     glib::frame_end(&eng->frame);
+}
+
+//# Blit rendered 3D buffer, overlay font-scaled telemetry HUD, and present via glib::frame_end.
+void end_frame(engine_t *eng, bool show_hud = true)
+{
+    if (!blit_to_canvas(eng))
+    {
+        c::task_yield();
+        return;
+    }
+    finish_frame(eng, show_hud);
 }
 
 //# Cleanly shut down renderer and destroy engine window.

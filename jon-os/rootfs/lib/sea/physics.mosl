@@ -1,0 +1,1800 @@
+/*************************************************************************************//*
+/
+/  Sea 3D Physics, Colliders, Spatial Hash Broadphase & Gameplay Queries
+/   - Reuses /lib/gfx/geo.mosl (aabb_f32_t, sphere_f32_t, ray_f32_t) and mat4_f32_trs
+/   - Incremental 2D XZ spatial hash grid with oversized-entity bucket & O(1) stamp dedup
+/   - Exact masked raycast, sphere_overlap, capsule depenetration, dynamic body integration
+/   - Generic heightfield callback hook (height_query_t) for Phase 2 terrain integration
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_SEA_PHYSICS
+#define MOSL_SEA_PHYSICS
+
+#include "/lib/sea/scene.mosl"
+
+#define SEA_PHYS_BUCKETS           1024
+#define SEA_PHYS_BUCKET_MASK       1023
+#define SEA_PHYS_MAX_CELLS_PER_ENT 64
+#define SEA_PHYS_MAX_TRIGGERS      256
+
+namespace sea
+{
+
+struct height_query_t {
+    f32        x;
+    f32        z;
+    f32        out_y;
+    vec3_f32_t out_normal;
+    u8         hit;
+    u8         _pad[3];
+};
+
+struct ray_hit_t {
+    u64        ent_h;
+    f32        dist;
+    vec3_f32_t point;
+    vec3_f32_t normal;
+    u8         is_trigger;
+    u8         _pad[3];
+};
+
+struct overlap_hit_t {
+    u64        ent_h;
+    f32        penetration;
+    vec3_f32_t point;
+    vec3_f32_t normal;
+    u8         is_trigger;
+    u8         _pad[3];
+};
+
+struct trigger_event_t {
+    u64 actor_h;
+    u64 trigger_h;
+};
+
+struct _phys_node_t {
+    u32 slot;
+    i32 cx;
+    i32 cz;
+    i32 next;
+};
+
+struct _phys_slot_t {
+    u32        gen;
+    u8         in_grid;
+    u8         oversized;
+    u8         shape;
+    u8         is_trigger;
+    u32        layer;
+    u32        mask;
+    i32        cx0;
+    i32        cz0;
+    i32        cx1;
+    i32        cz1;
+    aabb_f32_t aabb;
+    vec3_f32_t center;
+    f32        radius;
+    f32        half_h;
+    vec3_f32_t last_pos;
+    vec3_f32_t last_rot;
+    vec3_f32_t last_scl;
+    vec3_f32_t last_ext;
+    vec3_f32_t last_off;
+    u32        last_flags;
+    u32        query_stamp;
+};
+
+struct phys_world_t {
+    f32              cell_size;
+    f32              inv_cell;
+    f32              gravity;
+    i32             *buckets;
+    _phys_node_t    *nodes;
+    u32              node_cap;
+    u32              node_top;
+    i32              free_head;
+    _phys_slot_t    *slots;
+    u32              slot_cap;
+    u32             *oversized;
+    u32              oversized_count;
+    u32              oversized_cap;
+    u32              query_stamp;
+    u32              active_colliders;
+    u8              *height_fn;
+    u8              *height_ctx;
+    trigger_event_t *triggers;
+    u32              trigger_count;
+    u32              trigger_cap;
+    u8              *on_trigger_fn;
+    u8              *on_trigger_ctx;
+};
+
+/* ---- Internal Hash & Math Helpers ---- */
+
+i32 _phys_floor_i32(f32 v)
+{
+    i32 i = (i32)v;
+    if ((f32)i > v)
+    {
+        i = i - 1;
+    }
+    return i;
+}
+
+u32 _phys_cell_hash(i32 cx, i32 cz)
+{
+    u32 hx = (u32)cx * 73856093;
+    u32 hz = (u32)cz * 19349663;
+    return (hx ^ hz) & SEA_PHYS_BUCKET_MASK;
+}
+
+bool _phys_vec3_eq(vec3_f32_t a, vec3_f32_t b)
+{
+    return (a.x == b.x && a.y == b.y && a.z == b.z);
+}
+
+mesh_t *_phys_resolve_mesh(world_t *w, entity_t *e)
+{
+    if (!e)
+    {
+        return (mesh_t *)(0);
+    }
+    if (e->use_handles != 0)
+    {
+        if (w && w->assets && e->mesh_h != 0)
+        {
+            return assets_mesh(w->assets, e->mesh_h);
+        }
+        return (mesh_t *)(0);
+    }
+    return e->mesh;
+}
+
+//# Compute world-space AABB and canonical collider center/radius/half_h for any entity.
+bool entity_collider_bounds(world_t *w, entity_t *e, aabb_f32_t *out_aabb,
+                            vec3_f32_t *out_center = (vec3_f32_t *)(0),
+                            f32 *out_radius = (f32 *)(0),
+                            f32 *out_half_h = (f32 *)(0))
+{
+    if (!e || !out_aabb)
+    {
+        return false;
+    }
+
+    bool has_ext = (e->col_extents.x > 0.0001f || e->col_extents.y > 0.0001f || e->col_extents.z > 0.0001f);
+    f32 sx = abs_f32(e->scale.x);
+    f32 sy = abs_f32(e->scale.y);
+    f32 sz = abs_f32(e->scale.z);
+    if (sx < 0.001f)
+    {
+        sx = 1.0f;
+    }
+    if (sy < 0.001f)
+    {
+        sy = 1.0f;
+    }
+    if (sz < 0.001f)
+    {
+        sz = 1.0f;
+    }
+
+    if (e->col_shape == SEA_COL_SPHERE)
+    {
+        f32 smax = max_f32(sx, max_f32(sy, sz));
+        f32 rad = has_ext ? (e->col_extents.x * smax) : (0.5f * smax);
+        vec3_f32_t ctr = vec3_f32_add(e->pos, e->col_offset);
+        if (!has_ext)
+        {
+            mesh_t *m = _phys_resolve_mesh(w, e);
+            if (m && m->tri_count > 0)
+            {
+                mat4_f32_t model;
+                mat4_f32_trs(&model, e->pos, e->rot, e->scale);
+                aabb_f32_t wb;
+                aabb_f32_transform(&wb, &m->bounds, &model);
+                ctr = vec3_f32((wb.min.x + wb.max.x) * 0.5f,
+                               (wb.min.y + wb.max.y) * 0.5f,
+                               (wb.min.z + wb.max.z) * 0.5f);
+                ctr = vec3_f32_add(ctr, e->col_offset);
+                f32 hx = (wb.max.x - wb.min.x) * 0.5f;
+                f32 hy = (wb.max.y - wb.min.y) * 0.5f;
+                f32 hz = (wb.max.z - wb.min.z) * 0.5f;
+                rad = max_f32(hx, max_f32(hy, hz));
+            }
+        }
+        if (rad < 0.05f)
+        {
+            rad = 0.05f;
+        }
+        out_aabb->min = vec3_f32(ctr.x - rad, ctr.y - rad, ctr.z - rad);
+        out_aabb->max = vec3_f32(ctr.x + rad, ctr.y + rad, ctr.z + rad);
+        if (out_center)
+        {
+            *out_center = ctr;
+        }
+        if (out_radius)
+        {
+            *out_radius = rad;
+        }
+        if (out_half_h)
+        {
+            *out_half_h = rad;
+        }
+        return true;
+    }
+
+    if (e->col_shape == SEA_COL_CAPSULE)
+    {
+        f32 s_xz = max_f32(sx, sz);
+        f32 rad = (e->col_extents.x > 0.0001f) ? (e->col_extents.x * s_xz) : (0.4f * s_xz);
+        f32 hh  = (e->col_extents.y > 0.0001f) ? (e->col_extents.y * sy)   : (0.9f * sy);
+        if (rad < 0.05f)
+        {
+            rad = 0.05f;
+        }
+        if (hh < rad)
+        {
+            hh = rad;
+        }
+        vec3_f32_t ctr = vec3_f32_add(e->pos, e->col_offset);
+        out_aabb->min = vec3_f32(ctr.x - rad, ctr.y - hh, ctr.z - rad);
+        out_aabb->max = vec3_f32(ctr.x + rad, ctr.y + hh, ctr.z + rad);
+        if (out_center)
+        {
+            *out_center = ctr;
+        }
+        if (out_radius)
+        {
+            *out_radius = rad;
+        }
+        if (out_half_h)
+        {
+            *out_half_h = hh;
+        }
+        return true;
+    }
+
+    /* Default: SEA_COL_AABB */
+    aabb_f32_t lbox;
+    if (has_ext)
+    {
+        f32 ex = (e->col_extents.x > 0.0001f) ? e->col_extents.x : 0.05f;
+        f32 ey = (e->col_extents.y > 0.0001f) ? e->col_extents.y : 0.05f;
+        f32 ez = (e->col_extents.z > 0.0001f) ? e->col_extents.z : 0.05f;
+        lbox.min = vec3_f32(e->col_offset.x - ex, e->col_offset.y - ey, e->col_offset.z - ez);
+        lbox.max = vec3_f32(e->col_offset.x + ex, e->col_offset.y + ey, e->col_offset.z + ez);
+    }
+    else
+    {
+        mesh_t *m = _phys_resolve_mesh(w, e);
+        if (m && m->tri_count > 0)
+        {
+            lbox.min = vec3_f32_add(m->bounds.min, e->col_offset);
+            lbox.max = vec3_f32_add(m->bounds.max, e->col_offset);
+        }
+        else
+        {
+            lbox.min = vec3_f32(e->col_offset.x - 0.5f, e->col_offset.y - 0.5f, e->col_offset.z - 0.5f);
+            lbox.max = vec3_f32(e->col_offset.x + 0.5f, e->col_offset.y + 0.5f, e->col_offset.z + 0.5f);
+        }
+    }
+
+    mat4_f32_t model;
+    mat4_f32_trs(&model, e->pos, e->rot, e->scale);
+    aabb_f32_transform(out_aabb, &lbox, &model);
+
+    /* Ensure thin flat floor planes have non-zero thickness below top face */
+    if ((out_aabb->max.y - out_aabb->min.y) < 0.04f)
+    {
+        out_aabb->min.y = out_aabb->max.y - 0.10f;
+    }
+
+    vec3_f32_t ctr = vec3_f32((out_aabb->min.x + out_aabb->max.x) * 0.5f,
+                              (out_aabb->min.y + out_aabb->max.y) * 0.5f,
+                              (out_aabb->min.z + out_aabb->max.z) * 0.5f);
+    f32 hx = (out_aabb->max.x - out_aabb->min.x) * 0.5f;
+    f32 hy = (out_aabb->max.y - out_aabb->min.y) * 0.5f;
+    f32 hz = (out_aabb->max.z - out_aabb->min.z) * 0.5f;
+
+    if (out_center)
+    {
+        *out_center = ctr;
+    }
+    if (out_radius)
+    {
+        *out_radius = max_f32(hx, max_f32(hy, hz));
+    }
+    if (out_half_h)
+    {
+        *out_half_h = hy;
+    }
+    return true;
+}
+
+//# Compute world-space AABB for an entity (convenience wrapper).
+bool entity_world_aabb(world_t *w, entity_t *e, aabb_f32_t *out_aabb)
+{
+    return entity_collider_bounds(w, e, out_aabb);
+}
+
+/* ---- Physics World Lifecycle ---- */
+
+//# Initialize a spatial-hash physics world (cell_size default 4.0m, gravity -20.0 m/s^2).
+bool phys_init(phys_world_t *pw, f32 cell_size = 4.0f)
+{
+    if (!pw)
+    {
+        return false;
+    }
+    c::memset((u8 *)pw, 0, sizeof(phys_world_t));
+
+    if (cell_size < 0.5f)
+    {
+        cell_size = 0.5f;
+    }
+    pw->cell_size = cell_size;
+    pw->inv_cell  = 1.0f / cell_size;
+    pw->gravity   = -20.0f;
+
+    pw->buckets       = (i32 *)c::malloc((u64)SEA_PHYS_BUCKETS * 4);
+    pw->node_cap      = 1024;
+    pw->nodes         = (_phys_node_t *)c::calloc((u64)pw->node_cap, sizeof(_phys_node_t));
+    pw->slot_cap      = 512;
+    pw->slots         = (_phys_slot_t *)c::calloc((u64)pw->slot_cap, sizeof(_phys_slot_t));
+    pw->oversized_cap = 32;
+    pw->oversized     = (u32 *)c::calloc((u64)pw->oversized_cap, 4);
+    pw->trigger_cap   = SEA_PHYS_MAX_TRIGGERS;
+    pw->triggers      = (trigger_event_t *)c::calloc((u64)pw->trigger_cap, sizeof(trigger_event_t));
+
+    if (!pw->buckets || !pw->nodes || !pw->slots || !pw->oversized || !pw->triggers)
+    {
+        if (pw->buckets)
+        {
+            c::free((u8 *)pw->buckets);
+        }
+        if (pw->nodes)
+        {
+            c::free((u8 *)pw->nodes);
+        }
+        if (pw->slots)
+        {
+            c::free((u8 *)pw->slots);
+        }
+        if (pw->oversized)
+        {
+            c::free((u8 *)pw->oversized);
+        }
+        if (pw->triggers)
+        {
+            c::free((u8 *)pw->triggers);
+        }
+        c::memset((u8 *)pw, 0, sizeof(phys_world_t));
+        return false;
+    }
+
+    for (u32 i = 0; i < SEA_PHYS_BUCKETS; i++)
+    {
+        pw->buckets[i] = -1;
+    }
+    pw->free_head   = -1;
+    pw->query_stamp = 1;
+    return true;
+}
+
+//# Destroy a physics world and free all spatial grid heap buffers cleanly.
+void phys_shutdown(phys_world_t *pw)
+{
+    if (!pw)
+    {
+        return;
+    }
+    if (pw->buckets)
+    {
+        c::free((u8 *)pw->buckets);
+    }
+    if (pw->nodes)
+    {
+        c::free((u8 *)pw->nodes);
+    }
+    if (pw->slots)
+    {
+        c::free((u8 *)pw->slots);
+    }
+    if (pw->oversized)
+    {
+        c::free((u8 *)pw->oversized);
+    }
+    if (pw->triggers)
+    {
+        c::free((u8 *)pw->triggers);
+    }
+    c::memset((u8 *)pw, 0, sizeof(phys_world_t));
+}
+
+//# Clear all spatial grid entries while preserving heap allocations and callbacks.
+void phys_clear(phys_world_t *pw)
+{
+    if (!pw || !pw->buckets)
+    {
+        return;
+    }
+    for (u32 i = 0; i < SEA_PHYS_BUCKETS; i++)
+    {
+        pw->buckets[i] = -1;
+    }
+    if (pw->slots && pw->slot_cap > 0)
+    {
+        c::memset((u8 *)pw->slots, 0, (u64)pw->slot_cap * sizeof(_phys_slot_t));
+    }
+    pw->node_top         = 0;
+    pw->free_head        = -1;
+    pw->oversized_count  = 0;
+    pw->active_colliders = 0;
+    pw->trigger_count    = 0;
+    pw->query_stamp      = 1;
+}
+
+//# Bind an optional heightfield callback: void fn(u8 *ctx, sea::height_query_t *q).
+void phys_set_heightfield(phys_world_t *pw, u8 *fn, u8 *ctx)
+{
+    if (!pw)
+    {
+        return;
+    }
+    pw->height_fn  = fn;
+    pw->height_ctx = ctx;
+}
+
+//# Bind an optional trigger overlap callback: void fn(u8 *ctx, sea::trigger_event_t *ev).
+void phys_set_trigger_callback(phys_world_t *pw, u8 *fn, u8 *ctx)
+{
+    if (!pw)
+    {
+        return;
+    }
+    pw->on_trigger_fn  = fn;
+    pw->on_trigger_ctx = ctx;
+}
+
+//# Sample ground height & normal at (x, z) using heightfield callback if bound, else world->ground_y.
+bool phys_sample_ground(phys_world_t *pw, world_t *w, f32 x, f32 z,
+                        f32 *out_y, vec3_f32_t *out_normal = (vec3_f32_t *)(0))
+{
+    if (pw && pw->height_fn)
+    {
+        height_query_t q;
+        q.x          = x;
+        q.z          = z;
+        q.out_y      = w ? w->ground_y : 0.0f;
+        q.out_normal = vec3_f32(0.0f, 1.0f, 0.0f);
+        q.hit        = 0;
+        u8 *hfn      = pw->height_fn;
+        hfn(pw->height_ctx, &q);
+        if (q.hit != 0)
+        {
+            if (out_y)
+            {
+                *out_y = q.out_y;
+            }
+            if (out_normal)
+            {
+                *out_normal = q.out_normal;
+            }
+            return true;
+        }
+    }
+
+    if (out_y)
+    {
+        *out_y = w ? w->ground_y : 0.0f;
+    }
+    if (out_normal)
+    {
+        *out_normal = vec3_f32(0.0f, 1.0f, 0.0f);
+    }
+    return true;
+}
+
+/* ---- Incremental Spatial Grid Maintenance ---- */
+
+bool _phys_ensure_slot_cap(phys_world_t *pw, u32 need)
+{
+    if (need <= pw->slot_cap)
+    {
+        return true;
+    }
+    u32 ncap = (pw->slot_cap > 0) ? (pw->slot_cap * 2) : 512;
+    while (ncap < need)
+    {
+        ncap = ncap * 2;
+    }
+    _phys_slot_t *ns = (_phys_slot_t *)c::calloc((u64)ncap, sizeof(_phys_slot_t));
+    if (!ns)
+    {
+        return false;
+    }
+    if (pw->slots && pw->slot_cap > 0)
+    {
+        c::memcpy((u8 *)ns, (u8 *)pw->slots, (u64)pw->slot_cap * sizeof(_phys_slot_t));
+        c::free((u8 *)pw->slots);
+    }
+    pw->slots    = ns;
+    pw->slot_cap = ncap;
+    return true;
+}
+
+i32 _phys_alloc_node(phys_world_t *pw)
+{
+    if (pw->free_head >= 0)
+    {
+        i32 idx = pw->free_head;
+        pw->free_head = pw->nodes[idx].next;
+        return idx;
+    }
+    if (pw->node_top >= pw->node_cap)
+    {
+        u32 ncap = (pw->node_cap > 0) ? (pw->node_cap * 2) : 1024;
+        _phys_node_t *nn = (_phys_node_t *)c::realloc((u8 *)pw->nodes, (u64)ncap * sizeof(_phys_node_t));
+        if (!nn)
+        {
+            return -1;
+        }
+        pw->nodes    = nn;
+        pw->node_cap = ncap;
+    }
+    i32 idx = (i32)pw->node_top;
+    pw->node_top++;
+    return idx;
+}
+
+void _phys_free_node(phys_world_t *pw, i32 idx)
+{
+    if (idx < 0)
+    {
+        return;
+    }
+    pw->nodes[idx].next = pw->free_head;
+    pw->free_head       = idx;
+}
+
+void _phys_oversized_add(phys_world_t *pw, u32 slot)
+{
+    for (u32 i = 0; i < pw->oversized_count; i++)
+    {
+        if (pw->oversized[i] == slot)
+        {
+            return;
+        }
+    }
+    if (pw->oversized_count >= pw->oversized_cap)
+    {
+        u32 ncap = (pw->oversized_cap > 0) ? (pw->oversized_cap * 2) : 32;
+        u32 *no  = (u32 *)c::realloc((u8 *)pw->oversized, (u64)ncap * 4);
+        if (!no)
+        {
+            return;
+        }
+        pw->oversized     = no;
+        pw->oversized_cap = ncap;
+    }
+    pw->oversized[pw->oversized_count] = slot;
+    pw->oversized_count++;
+}
+
+void _phys_oversized_remove(phys_world_t *pw, u32 slot)
+{
+    for (u32 i = 0; i < pw->oversized_count; i++)
+    {
+        if (pw->oversized[i] == slot)
+        {
+            pw->oversized_count--;
+            pw->oversized[i] = pw->oversized[pw->oversized_count];
+            return;
+        }
+    }
+}
+
+void _phys_unlink_slot(phys_world_t *pw, u32 slot)
+{
+    if (slot == 0 || slot >= pw->slot_cap)
+    {
+        return;
+    }
+    _phys_slot_t *ps = &pw->slots[slot];
+    if (ps->in_grid == 0)
+    {
+        return;
+    }
+
+    if (ps->oversized != 0)
+    {
+        _phys_oversized_remove(pw, slot);
+        ps->oversized = 0;
+    }
+    else
+    {
+        for (i32 cz = ps->cz0; cz <= ps->cz1; cz++)
+        {
+            for (i32 cx = ps->cx0; cx <= ps->cx1; cx++)
+            {
+                u32 b   = _phys_cell_hash(cx, cz);
+                i32 prev = -1;
+                i32 cur  = pw->buckets[b];
+                while (cur >= 0)
+                {
+                    i32 nxt = pw->nodes[cur].next;
+                    if (pw->nodes[cur].slot == slot && pw->nodes[cur].cx == cx && pw->nodes[cur].cz == cz)
+                    {
+                        if (prev < 0)
+                        {
+                            pw->buckets[b] = nxt;
+                        }
+                        else
+                        {
+                            pw->nodes[prev].next = nxt;
+                        }
+                        _phys_free_node(pw, cur);
+                        break;
+                    }
+                    prev = cur;
+                    cur  = nxt;
+                }
+            }
+        }
+    }
+
+    ps->in_grid = 0;
+    if (pw->active_colliders > 0)
+    {
+        pw->active_colliders--;
+    }
+}
+
+void _phys_insert_slot(phys_world_t *pw, u32 slot, i32 cx0, i32 cz0, i32 cx1, i32 cz1)
+{
+    _phys_slot_t *ps = &pw->slots[slot];
+    ps->cx0     = cx0;
+    ps->cz0     = cz0;
+    ps->cx1     = cx1;
+    ps->cz1     = cz1;
+    ps->in_grid = 1;
+    pw->active_colliders++;
+
+    i64 span_x = (i64)(cx1 - cx0) + 1;
+    i64 span_z = (i64)(cz1 - cz0) + 1;
+    if (span_x * span_z > SEA_PHYS_MAX_CELLS_PER_ENT)
+    {
+        ps->oversized = 1;
+        _phys_oversized_add(pw, slot);
+        return;
+    }
+
+    ps->oversized = 0;
+    for (i32 cz = cz0; cz <= cz1; cz++)
+    {
+        for (i32 cx = cx0; cx <= cx1; cx++)
+        {
+            i32 nidx = _phys_alloc_node(pw);
+            if (nidx < 0)
+            {
+                return;
+            }
+            u32 b = _phys_cell_hash(cx, cz);
+            pw->nodes[nidx].slot = slot;
+            pw->nodes[nidx].cx   = cx;
+            pw->nodes[nidx].cz   = cz;
+            pw->nodes[nidx].next = pw->buckets[b];
+            pw->buckets[b]       = nidx;
+        }
+    }
+}
+
+void _phys_sync_slot(phys_world_t *pw, world_t *w, u32 slot)
+{
+    if (!pw || !w || slot == 0)
+    {
+        return;
+    }
+    if (!_phys_ensure_slot_cap(pw, slot + 1))
+    {
+        return;
+    }
+
+    bool live = (slot < w->ents.top && (w->ents.gen[slot] & 1) != 0);
+    if (!live)
+    {
+        _phys_unlink_slot(pw, slot);
+        pw->slots[slot].gen = 0;
+        return;
+    }
+
+    entity_t *e = (entity_t *)pool_at(&w->ents, slot);
+    bool active = ((e->flags & SEA_ENT_COLLIDABLE) != 0 && e->col_shape != SEA_COL_NONE);
+    if (!active)
+    {
+        _phys_unlink_slot(pw, slot);
+        pw->slots[slot].gen = w->ents.gen[slot];
+        return;
+    }
+
+    _phys_slot_t *ps = &pw->slots[slot];
+    u32 cur_gen = w->ents.gen[slot];
+
+    if (ps->in_grid != 0 &&
+        ps->gen == cur_gen &&
+        ps->shape == e->col_shape &&
+        ps->is_trigger == e->is_trigger &&
+        ps->layer == e->col_layer &&
+        ps->mask == e->col_mask &&
+        ps->last_flags == e->flags &&
+        _phys_vec3_eq(ps->last_pos, e->pos) &&
+        _phys_vec3_eq(ps->last_rot, e->rot) &&
+        _phys_vec3_eq(ps->last_scl, e->scale) &&
+        _phys_vec3_eq(ps->last_ext, e->col_extents) &&
+        _phys_vec3_eq(ps->last_off, e->col_offset))
+    {
+        return;
+    }
+
+    aabb_f32_t wb;
+    vec3_f32_t ctr;
+    f32 rad = 0.5f;
+    f32 hh  = 0.5f;
+    entity_collider_bounds(w, e, &wb, &ctr, &rad, &hh);
+
+    i32 ncx0 = _phys_floor_i32(wb.min.x * pw->inv_cell);
+    i32 ncz0 = _phys_floor_i32(wb.min.z * pw->inv_cell);
+    i32 ncx1 = _phys_floor_i32(wb.max.x * pw->inv_cell);
+    i32 ncz1 = _phys_floor_i32(wb.max.z * pw->inv_cell);
+
+    bool same_cells = (ps->in_grid != 0 && ps->gen == cur_gen &&
+                       ps->cx0 == ncx0 && ps->cz0 == ncz0 &&
+                       ps->cx1 == ncx1 && ps->cz1 == ncz1);
+
+    ps->gen        = cur_gen;
+    ps->shape      = e->col_shape;
+    ps->is_trigger = e->is_trigger;
+    ps->layer      = e->col_layer;
+    ps->mask       = e->col_mask;
+    ps->aabb       = wb;
+    ps->center     = ctr;
+    ps->radius     = rad;
+    ps->half_h     = hh;
+    ps->last_pos   = e->pos;
+    ps->last_rot   = e->rot;
+    ps->last_scl   = e->scale;
+    ps->last_ext   = e->col_extents;
+    ps->last_off   = e->col_offset;
+    ps->last_flags = e->flags;
+
+    if (!same_cells)
+    {
+        _phys_unlink_slot(pw, slot);
+        _phys_insert_slot(pw, slot, ncx0, ncz0, ncx1, ncz1);
+    }
+}
+
+//# Incrementally synchronize one entity handle with the spatial hash broadphase.
+void phys_sync_entity(phys_world_t *pw, world_t *w, u64 ent_h)
+{
+    if (!pw || !w || ent_h == 0)
+    {
+        return;
+    }
+    u32 slot = (u32)(ent_h & 0xFFFFFFFF);
+    _phys_sync_slot(pw, w, slot);
+}
+
+//# Incrementally synchronize all live/despawned entities in world with the spatial hash broadphase.
+void phys_sync_world(phys_world_t *pw, world_t *w)
+{
+    if (!pw || !w || !pw->buckets)
+    {
+        return;
+    }
+    if (!_phys_ensure_slot_cap(pw, w->ents.top + 1))
+    {
+        return;
+    }
+
+    for (u32 i = 1; i < w->ents.top; i++)
+    {
+        _phys_sync_slot(pw, w, i);
+    }
+    for (u32 i = w->ents.top; i < pw->slot_cap; i++)
+    {
+        if (pw->slots[i].in_grid != 0)
+        {
+            _phys_unlink_slot(pw, i);
+            pw->slots[i].gen = 0;
+        }
+    }
+}
+
+u32 _phys_next_stamp(phys_world_t *pw)
+{
+    pw->query_stamp++;
+    if (pw->query_stamp == 0)
+    {
+        for (u32 i = 0; i < pw->slot_cap; i++)
+        {
+            pw->slots[i].query_stamp = 0;
+        }
+        pw->query_stamp = 1;
+    }
+    return pw->query_stamp;
+}
+
+/* ---- Narrowphase Ray & Overlap Primitives ---- */
+
+bool _ray_test_aabb_normal(ray_f32_t *ray, aabb_f32_t *b, f32 max_dist, f32 *out_t, vec3_f32_t *out_n)
+{
+    f32 t = 0.0f;
+    if (!ray_f32_intersect_aabb(ray, b, &t))
+    {
+        return false;
+    }
+    if (t < 0.0f || t > max_dist)
+    {
+        return false;
+    }
+
+    vec3_f32_t hp = vec3_f32_add(ray->origin, vec3_f32_mul_scalar(ray->direction, t));
+    f32 dx0 = abs_f32(hp.x - b->min.x);
+    f32 dx1 = abs_f32(hp.x - b->max.x);
+    f32 dy0 = abs_f32(hp.y - b->min.y);
+    f32 dy1 = abs_f32(hp.y - b->max.y);
+    f32 dz0 = abs_f32(hp.z - b->min.z);
+    f32 dz1 = abs_f32(hp.z - b->max.z);
+
+    f32 best = dx0;
+    vec3_f32_t n = vec3_f32(-1.0f, 0.0f, 0.0f);
+    if (dx1 < best)
+    {
+        best = dx1;
+        n = vec3_f32(1.0f, 0.0f, 0.0f);
+    }
+    if (dy0 < best)
+    {
+        best = dy0;
+        n = vec3_f32(0.0f, -1.0f, 0.0f);
+    }
+    if (dy1 < best)
+    {
+        best = dy1;
+        n = vec3_f32(0.0f, 1.0f, 0.0f);
+    }
+    if (dz0 < best)
+    {
+        best = dz0;
+        n = vec3_f32(0.0f, 0.0f, -1.0f);
+    }
+    if (dz1 < best)
+    {
+        n = vec3_f32(0.0f, 0.0f, 1.0f);
+    }
+
+    *out_t = t;
+    *out_n = n;
+    return true;
+}
+
+bool _ray_test_capsule(ray_f32_t *ray, vec3_f32_t ctr, f32 rad, f32 half_h,
+                       f32 max_dist, f32 *out_t, vec3_f32_t *out_n)
+{
+    f32 cyl_hh = (half_h > rad) ? (half_h - rad) : 0.0f;
+    f32 best_t = max_dist + 1.0f;
+    vec3_f32_t best_n = vec3_f32(0.0f, 1.0f, 0.0f);
+    bool hit = false;
+
+    /* Infinite Y cylinder clipped to [ctr.y - cyl_hh, ctr.y + cyl_hh] */
+    if (cyl_hh > 0.0001f)
+    {
+        f32 ox = ray->origin.x - ctr.x;
+        f32 oz = ray->origin.z - ctr.z;
+        f32 dx = ray->direction.x;
+        f32 dz = ray->direction.z;
+        f32 a  = dx * dx + dz * dz;
+        if (a > EPSILON_F32)
+        {
+            f32 b    = 2.0f * (ox * dx + oz * dz);
+            f32 c    = ox * ox + oz * oz - rad * rad;
+            f32 disc = b * b - 4.0f * a * c;
+            if (disc >= 0.0f)
+            {
+                f32 sq = sqrt_f32(disc);
+                f32 t0 = (-b - sq) / (2.0f * a);
+                if (t0 >= 0.0f && t0 < best_t)
+                {
+                    f32 hy = ray->origin.y + ray->direction.y * t0;
+                    if (hy >= ctr.y - cyl_hh && hy <= ctr.y + cyl_hh)
+                    {
+                        best_t = t0;
+                        vec3_f32_t hp = vec3_f32_add(ray->origin, vec3_f32_mul_scalar(ray->direction, t0));
+                        best_n = vec3_f32_normalize(vec3_f32(hp.x - ctr.x, 0.0f, hp.z - ctr.z));
+                        hit = true;
+                    }
+                }
+            }
+        }
+    }
+
+    /* Top & bottom hemisphere caps */
+    sphere_f32_t cap;
+    cap.radius = rad;
+    f32 ct = 0.0f;
+
+    cap.center = vec3_f32(ctr.x, ctr.y + cyl_hh, ctr.z);
+    if (ray_f32_intersect_sphere(ray, &cap, &ct) && ct >= 0.0f && ct < best_t)
+    {
+        best_t = ct;
+        vec3_f32_t hp = vec3_f32_add(ray->origin, vec3_f32_mul_scalar(ray->direction, ct));
+        best_n = vec3_f32_normalize(vec3_f32_sub(hp, cap.center));
+        hit = true;
+    }
+
+    cap.center = vec3_f32(ctr.x, ctr.y - cyl_hh, ctr.z);
+    if (ray_f32_intersect_sphere(ray, &cap, &ct) && ct >= 0.0f && ct < best_t)
+    {
+        best_t = ct;
+        vec3_f32_t hp = vec3_f32_add(ray->origin, vec3_f32_mul_scalar(ray->direction, ct));
+        best_n = vec3_f32_normalize(vec3_f32_sub(hp, cap.center));
+        hit = true;
+    }
+
+    if (hit && best_t <= max_dist)
+    {
+        *out_t = best_t;
+        *out_n = best_n;
+        return true;
+    }
+    return false;
+}
+
+void _phys_ray_test_slot(phys_world_t *pw, world_t *w, u32 slot, u32 stamp,
+                         ray_f32_t *ray, u32 layer_mask, bool hit_triggers,
+                         u64 ignore_h, f32 *best_t, ray_hit_t *out_hit, bool *found)
+{
+    if (slot == 0 || slot >= pw->slot_cap)
+    {
+        return;
+    }
+    _phys_slot_t *ps = &pw->slots[slot];
+    if (ps->in_grid == 0 || ps->query_stamp == stamp)
+    {
+        return;
+    }
+    ps->query_stamp = stamp;
+
+    if ((ps->layer & layer_mask) == 0)
+    {
+        return;
+    }
+    if (!hit_triggers && ps->is_trigger != 0)
+    {
+        return;
+    }
+    if (slot >= w->ents.top || w->ents.gen[slot] != ps->gen || (ps->gen & 1) == 0)
+    {
+        return;
+    }
+
+    u64 eh = ((u64)ps->gen << 32) | (u64)slot;
+    if (eh == ignore_h)
+    {
+        return;
+    }
+
+    /* Fast world-AABB broadphase test */
+    f32 bt = 0.0f;
+    if (!ray_f32_intersect_aabb(ray, &ps->aabb, &bt) || bt > *best_t)
+    {
+        return;
+    }
+
+    f32 ht = 0.0f;
+    vec3_f32_t hn = vec3_f32(0.0f, 1.0f, 0.0f);
+    bool hit = false;
+
+    if (ps->shape == SEA_COL_SPHERE)
+    {
+        sphere_f32_t sph;
+        sph.center = ps->center;
+        sph.radius = ps->radius;
+        if (ray_f32_intersect_sphere(ray, &sph, &ht) && ht >= 0.0f && ht < *best_t)
+        {
+            vec3_f32_t hp = vec3_f32_add(ray->origin, vec3_f32_mul_scalar(ray->direction, ht));
+            hn  = vec3_f32_normalize(vec3_f32_sub(hp, sph.center));
+            hit = true;
+        }
+    }
+    else if (ps->shape == SEA_COL_CAPSULE)
+    {
+        hit = _ray_test_capsule(ray, ps->center, ps->radius, ps->half_h, *best_t, &ht, &hn);
+    }
+    else
+    {
+        hit = _ray_test_aabb_normal(ray, &ps->aabb, *best_t, &ht, &hn);
+    }
+
+    if (hit && ht < *best_t)
+    {
+        *best_t             = ht;
+        *found              = true;
+        out_hit->ent_h      = eh;
+        out_hit->dist       = ht;
+        out_hit->point      = vec3_f32_add(ray->origin, vec3_f32_mul_scalar(ray->direction, ht));
+        out_hit->normal     = hn;
+        out_hit->is_trigger = ps->is_trigger;
+    }
+}
+
+//# Masked, max-distance gameplay raycast using 2D XZ DDA over the spatial hash broadphase.
+bool raycast(phys_world_t *pw, world_t *w, vec3_f32_t origin, vec3_f32_t dir,
+             f32 max_dist, u32 layer_mask, bool hit_triggers, ray_hit_t *out_hit,
+             u64 ignore_ent_h = 0)
+{
+    if (!pw || !w || !pw->buckets || !out_hit || max_dist <= 0.0f)
+    {
+        return false;
+    }
+
+    f32 dlen = vec3_f32_length(dir);
+    if (dlen < EPSILON_F32)
+    {
+        return false;
+    }
+
+    ray_f32_t ray;
+    ray.origin    = origin;
+    ray.direction = vec3_f32_mul_scalar(dir, 1.0f / dlen);
+
+    c::memset((u8 *)out_hit, 0, sizeof(ray_hit_t));
+    f32 best_t = max_dist;
+    bool found = false;
+    u32 stamp  = _phys_next_stamp(pw);
+
+    /* Always test oversized entities (e.g. huge ground planes) */
+    for (u32 i = 0; i < pw->oversized_count; i++)
+    {
+        _phys_ray_test_slot(pw, w, pw->oversized[i], stamp, &ray, layer_mask, hit_triggers,
+                            ignore_ent_h, &best_t, out_hit, &found);
+    }
+
+    /* 2D Amanatides-Woo DDA along XZ grid cells up to max_dist */
+    i32 cx = _phys_floor_i32(ray.origin.x * pw->inv_cell);
+    i32 cz = _phys_floor_i32(ray.origin.z * pw->inv_cell);
+
+    f32 dx = ray.direction.x;
+    f32 dz = ray.direction.z;
+
+    i32 step_x = (dx >= 0.0f) ? 1 : -1;
+    i32 step_z = (dz >= 0.0f) ? 1 : -1;
+
+    f32 t_delta_x = (abs_f32(dx) > 1.0e-6f) ? abs_f32(pw->cell_size / dx) : 1.0e30f;
+    f32 t_delta_z = (abs_f32(dz) > 1.0e-6f) ? abs_f32(pw->cell_size / dz) : 1.0e30f;
+
+    f32 next_bx = (dx >= 0.0f) ? ((f32)(cx + 1) * pw->cell_size) : ((f32)cx * pw->cell_size);
+    f32 next_bz = (dz >= 0.0f) ? ((f32)(cz + 1) * pw->cell_size) : ((f32)cz * pw->cell_size);
+
+    f32 t_max_x = (abs_f32(dx) > 1.0e-6f) ? ((next_bx - ray.origin.x) / dx) : 1.0e30f;
+    f32 t_max_z = (abs_f32(dz) > 1.0e-6f) ? ((next_bz - ray.origin.z) / dz) : 1.0e30f;
+    if (t_max_x < 0.0f)
+    {
+        t_max_x = 0.0f;
+    }
+    if (t_max_z < 0.0f)
+    {
+        t_max_z = 0.0f;
+    }
+
+    f32 cur_t = 0.0f;
+    for (i32 step = 0; step < 512; step++)
+    {
+        u32 b = _phys_cell_hash(cx, cz);
+        i32 ni = pw->buckets[b];
+        while (ni >= 0)
+        {
+            if (pw->nodes[ni].cx == cx && pw->nodes[ni].cz == cz)
+            {
+                _phys_ray_test_slot(pw, w, pw->nodes[ni].slot, stamp, &ray, layer_mask, hit_triggers,
+                                    ignore_ent_h, &best_t, out_hit, &found);
+            }
+            ni = pw->nodes[ni].next;
+        }
+
+        if (t_max_x < t_max_z)
+        {
+            cur_t = t_max_x;
+            if (cur_t > best_t)
+            {
+                break;
+            }
+            cx = cx + step_x;
+            t_max_x = t_max_x + t_delta_x;
+        }
+        else
+        {
+            cur_t = t_max_z;
+            if (cur_t > best_t)
+            {
+                break;
+            }
+            cz = cz + step_z;
+            t_max_z = t_max_z + t_delta_z;
+        }
+    }
+
+    return found;
+}
+
+bool _sphere_test_slot(_phys_slot_t *ps, vec3_f32_t center, f32 radius,
+                       vec3_f32_t *out_pt, vec3_f32_t *out_n, f32 *out_pen)
+{
+    if (ps->shape == SEA_COL_SPHERE)
+    {
+        vec3_f32_t diff = vec3_f32_sub(center, ps->center);
+        f32 dsq  = vec3_f32_length_sq(diff);
+        f32 rsum = radius + ps->radius;
+        if (dsq > rsum * rsum)
+        {
+            return false;
+        }
+        f32 d = sqrt_f32(dsq);
+        vec3_f32_t n = (d > EPSILON_F32) ? vec3_f32_mul_scalar(diff, 1.0f / d) : vec3_f32(0.0f, 1.0f, 0.0f);
+        *out_n   = n;
+        *out_pen = rsum - d;
+        *out_pt  = vec3_f32_add(ps->center, vec3_f32_mul_scalar(n, ps->radius));
+        return true;
+    }
+
+    if (ps->shape == SEA_COL_CAPSULE)
+    {
+        f32 cyl_hh = (ps->half_h > ps->radius) ? (ps->half_h - ps->radius) : 0.0f;
+        f32 ay = clamp_f32(center.y, ps->center.y - cyl_hh, ps->center.y + cyl_hh);
+        vec3_f32_t axis_pt = vec3_f32(ps->center.x, ay, ps->center.z);
+        vec3_f32_t diff = vec3_f32_sub(center, axis_pt);
+        f32 dsq  = vec3_f32_length_sq(diff);
+        f32 rsum = radius + ps->radius;
+        if (dsq > rsum * rsum)
+        {
+            return false;
+        }
+        f32 d = sqrt_f32(dsq);
+        vec3_f32_t n = (d > EPSILON_F32) ? vec3_f32_mul_scalar(diff, 1.0f / d) : vec3_f32(0.0f, 1.0f, 0.0f);
+        *out_n   = n;
+        *out_pen = rsum - d;
+        *out_pt  = vec3_f32_add(axis_pt, vec3_f32_mul_scalar(n, ps->radius));
+        return true;
+    }
+
+    /* SEA_COL_AABB */
+    vec3_f32_t cl;
+    cl.x = clamp_f32(center.x, ps->aabb.min.x, ps->aabb.max.x);
+    cl.y = clamp_f32(center.y, ps->aabb.min.y, ps->aabb.max.y);
+    cl.z = clamp_f32(center.z, ps->aabb.min.z, ps->aabb.max.z);
+
+    vec3_f32_t diff = vec3_f32_sub(center, cl);
+    f32 dsq = vec3_f32_length_sq(diff);
+    if (dsq > radius * radius)
+    {
+        return false;
+    }
+
+    if (dsq > 1.0e-8f)
+    {
+        f32 d = sqrt_f32(dsq);
+        *out_n   = vec3_f32_mul_scalar(diff, 1.0f / d);
+        *out_pen = radius - d;
+        *out_pt  = cl;
+        return true;
+    }
+
+    /* Center is inside AABB: choose shallowest exit face */
+    f32 dx0 = center.x - ps->aabb.min.x;
+    f32 dx1 = ps->aabb.max.x - center.x;
+    f32 dy0 = center.y - ps->aabb.min.y;
+    f32 dy1 = ps->aabb.max.y - center.y;
+    f32 dz0 = center.z - ps->aabb.min.z;
+    f32 dz1 = ps->aabb.max.z - center.z;
+
+    f32 best = dx0;
+    vec3_f32_t n = vec3_f32(-1.0f, 0.0f, 0.0f);
+    if (dx1 < best)
+    {
+        best = dx1;
+        n = vec3_f32(1.0f, 0.0f, 0.0f);
+    }
+    if (dy0 < best)
+    {
+        best = dy0;
+        n = vec3_f32(0.0f, -1.0f, 0.0f);
+    }
+    if (dy1 < best)
+    {
+        best = dy1;
+        n = vec3_f32(0.0f, 1.0f, 0.0f);
+    }
+    if (dz0 < best)
+    {
+        best = dz0;
+        n = vec3_f32(0.0f, 0.0f, -1.0f);
+    }
+    if (dz1 < best)
+    {
+        best = dz1;
+        n = vec3_f32(0.0f, 0.0f, 1.0f);
+    }
+
+    *out_n   = n;
+    *out_pen = best + radius;
+    *out_pt  = cl;
+    return true;
+}
+
+void _phys_sphere_collect_slot(phys_world_t *pw, world_t *w, u32 slot, u32 stamp,
+                               vec3_f32_t center, f32 radius, u32 layer_mask,
+                               bool include_triggers, u64 ignore_h,
+                               overlap_hit_t *out_hits, u32 max_hits, u32 *hit_count)
+{
+    if (*hit_count >= max_hits || slot == 0 || slot >= pw->slot_cap)
+    {
+        return;
+    }
+    _phys_slot_t *ps = &pw->slots[slot];
+    if (ps->in_grid == 0 || ps->query_stamp == stamp)
+    {
+        return;
+    }
+    ps->query_stamp = stamp;
+
+    if ((ps->layer & layer_mask) == 0)
+    {
+        return;
+    }
+    if (!include_triggers && ps->is_trigger != 0)
+    {
+        return;
+    }
+    if (slot >= w->ents.top || w->ents.gen[slot] != ps->gen || (ps->gen & 1) == 0)
+    {
+        return;
+    }
+
+    u64 eh = ((u64)ps->gen << 32) | (u64)slot;
+    if (eh == ignore_h)
+    {
+        return;
+    }
+
+    vec3_f32_t pt;
+    vec3_f32_t n;
+    f32 pen = 0.0f;
+    if (_sphere_test_slot(ps, center, radius, &pt, &n, &pen))
+    {
+        overlap_hit_t *h = &out_hits[*hit_count];
+        h->ent_h       = eh;
+        h->penetration = pen;
+        h->point       = pt;
+        h->normal      = n;
+        h->is_trigger  = ps->is_trigger;
+        *hit_count     = *hit_count + 1;
+    }
+}
+
+//# Masked sphere overlap query against the spatial hash broadphase; returns number of hits written.
+u32 sphere_overlap(phys_world_t *pw, world_t *w, vec3_f32_t center, f32 radius,
+                   u32 layer_mask, bool include_triggers,
+                   overlap_hit_t *out_hits, u32 max_hits, u64 ignore_ent_h = 0)
+{
+    if (!pw || !w || !pw->buckets || !out_hits || max_hits == 0 || radius <= 0.0f)
+    {
+        return 0;
+    }
+
+    u32 count = 0;
+    u32 stamp = _phys_next_stamp(pw);
+
+    for (u32 i = 0; i < pw->oversized_count; i++)
+    {
+        _phys_sphere_collect_slot(pw, w, pw->oversized[i], stamp, center, radius,
+                                  layer_mask, include_triggers, ignore_ent_h,
+                                  out_hits, max_hits, &count);
+        if (count >= max_hits)
+        {
+            return count;
+        }
+    }
+
+    i32 cx0 = _phys_floor_i32((center.x - radius) * pw->inv_cell);
+    i32 cz0 = _phys_floor_i32((center.z - radius) * pw->inv_cell);
+    i32 cx1 = _phys_floor_i32((center.x + radius) * pw->inv_cell);
+    i32 cz1 = _phys_floor_i32((center.z + radius) * pw->inv_cell);
+
+    for (i32 cz = cz0; cz <= cz1; cz++)
+    {
+        for (i32 cx = cx0; cx <= cx1; cx++)
+        {
+            u32 b  = _phys_cell_hash(cx, cz);
+            i32 ni = pw->buckets[b];
+            while (ni >= 0)
+            {
+                if (pw->nodes[ni].cx == cx && pw->nodes[ni].cz == cz)
+                {
+                    _phys_sphere_collect_slot(pw, w, pw->nodes[ni].slot, stamp, center, radius,
+                                              layer_mask, include_triggers, ignore_ent_h,
+                                              out_hits, max_hits, &count);
+                    if (count >= max_hits)
+                    {
+                        return count;
+                    }
+                }
+                ni = pw->nodes[ni].next;
+            }
+        }
+    }
+
+    return count;
+}
+
+/* ---- Capsule vs Collider Depenetration (shared by Player & Character Controllers) ---- */
+
+bool _capsule_vs_slot(_phys_slot_t *ps, vec3_f32_t feet_pos, f32 radius, f32 height,
+                      vec3_f32_t *out_push, vec3_f32_t *out_normal)
+{
+    f32 ay = feet_pos.y + radius;
+    f32 by = feet_pos.y + height - radius;
+    if (by < ay)
+    {
+        f32 mid = feet_pos.y + height * 0.5f;
+        ay = mid;
+        by = mid;
+    }
+
+    /* Quick vertical & XZ bounding-box reject */
+    if (feet_pos.x + radius < ps->aabb.min.x || feet_pos.x - radius > ps->aabb.max.x ||
+        feet_pos.y + height < ps->aabb.min.y || feet_pos.y > ps->aabb.max.y ||
+        feet_pos.z + radius < ps->aabb.min.z || feet_pos.z - radius > ps->aabb.max.z)
+    {
+        return false;
+    }
+
+    if (ps->shape == SEA_COL_SPHERE || ps->shape == SEA_COL_CAPSULE)
+    {
+        f32 sy = clamp_f32(ps->center.y, ay, by);
+        vec3_f32_t sp_pt;
+        vec3_f32_t n;
+        f32 pen = 0.0f;
+        if (!_sphere_test_slot(ps, vec3_f32(feet_pos.x, sy, feet_pos.z), radius, &sp_pt, &n, &pen))
+        {
+            return false;
+        }
+        *out_normal = n;
+        *out_push   = vec3_f32_mul_scalar(n, pen);
+        return true;
+    }
+
+    /* SEA_COL_AABB vs vertical capsule */
+    f32 sy = 0.0f;
+    if (by < ps->aabb.min.y)
+    {
+        sy = by;
+    }
+    else if (ay > ps->aabb.max.y)
+    {
+        sy = ay;
+    }
+    else
+    {
+        f32 lo = max_f32(ay, ps->aabb.min.y);
+        f32 hi = min_f32(by, ps->aabb.max.y);
+        sy = (lo + hi) * 0.5f;
+    }
+
+    f32 clx = clamp_f32(feet_pos.x, ps->aabb.min.x, ps->aabb.max.x);
+    f32 cly = clamp_f32(sy,         ps->aabb.min.y, ps->aabb.max.y);
+    f32 clz = clamp_f32(feet_pos.z, ps->aabb.min.z, ps->aabb.max.z);
+
+    f32 dx = feet_pos.x - clx;
+    f32 dy = sy - cly;
+    f32 dz = feet_pos.z - clz;
+    f32 dsq = dx * dx + dy * dy + dz * dz;
+
+    if (dsq >= radius * radius)
+    {
+        return false;
+    }
+
+    if (dsq > 1.0e-8f)
+    {
+        f32 d   = sqrt_f32(dsq);
+        f32 pen = radius - d;
+        vec3_f32_t n = vec3_f32(dx / d, dy / d, dz / d);
+        *out_normal = n;
+        *out_push   = vec3_f32_mul_scalar(n, pen);
+        return true;
+    }
+
+    /* Axis point is inside AABB: resolve along minimum AABB-vs-capsule-box penetration */
+    f32 px0 = (feet_pos.x + radius) - ps->aabb.min.x;
+    f32 px1 = ps->aabb.max.x - (feet_pos.x - radius);
+    f32 py0 = (feet_pos.y + height) - ps->aabb.min.y;
+    f32 py1 = ps->aabb.max.y - feet_pos.y;
+    f32 pz0 = (feet_pos.z + radius) - ps->aabb.min.z;
+    f32 pz1 = ps->aabb.max.z - (feet_pos.z - radius);
+
+    f32 best = px0;
+    vec3_f32_t n = vec3_f32(-1.0f, 0.0f, 0.0f);
+    if (px1 < best)
+    {
+        best = px1;
+        n = vec3_f32(1.0f, 0.0f, 0.0f);
+    }
+    if (py0 < best)
+    {
+        best = py0;
+        n = vec3_f32(0.0f, -1.0f, 0.0f);
+    }
+    if (py1 < best)
+    {
+        best = py1;
+        n = vec3_f32(0.0f, 1.0f, 0.0f);
+    }
+    if (pz0 < best)
+    {
+        best = pz0;
+        n = vec3_f32(0.0f, 0.0f, -1.0f);
+    }
+    if (pz1 < best)
+    {
+        best = pz1;
+        n = vec3_f32(0.0f, 0.0f, 1.0f);
+    }
+
+    if (best <= 0.0f)
+    {
+        return false;
+    }
+    *out_normal = n;
+    *out_push   = vec3_f32_mul_scalar(n, best);
+    return true;
+}
+
+//# Query all candidate broadphase slots overlapping an XZ AABB into out_slots; returns count.
+u32 phys_query_aabb_slots(phys_world_t *pw, world_t *w, aabb_f32_t *box,
+                          u32 layer_mask, bool include_triggers, u64 ignore_h,
+                          u32 *out_slots, u32 max_slots)
+{
+    if (!pw || !w || !pw->buckets || !box || !out_slots || max_slots == 0)
+    {
+        return 0;
+    }
+
+    u32 count = 0;
+    u32 stamp = _phys_next_stamp(pw);
+
+    for (u32 i = 0; i < pw->oversized_count; i++)
+    {
+        u32 slot = pw->oversized[i];
+        if (slot == 0 || slot >= pw->slot_cap)
+        {
+            continue;
+        }
+        _phys_slot_t *ps = &pw->slots[slot];
+        if (ps->in_grid == 0 || ps->query_stamp == stamp)
+        {
+            continue;
+        }
+        ps->query_stamp = stamp;
+        if ((ps->layer & layer_mask) == 0 || (!include_triggers && ps->is_trigger != 0))
+        {
+            continue;
+        }
+        if (slot >= w->ents.top || w->ents.gen[slot] != ps->gen || (ps->gen & 1) == 0)
+        {
+            continue;
+        }
+        u64 eh = ((u64)ps->gen << 32) | (u64)slot;
+        if (eh == ignore_h)
+        {
+            continue;
+        }
+        if (aabb_f32_intersects_aabb(box, &ps->aabb))
+        {
+            out_slots[count] = slot;
+            count++;
+            if (count >= max_slots)
+            {
+                return count;
+            }
+        }
+    }
+
+    i32 cx0 = _phys_floor_i32(box->min.x * pw->inv_cell);
+    i32 cz0 = _phys_floor_i32(box->min.z * pw->inv_cell);
+    i32 cx1 = _phys_floor_i32(box->max.x * pw->inv_cell);
+    i32 cz1 = _phys_floor_i32(box->max.z * pw->inv_cell);
+
+    for (i32 cz = cz0; cz <= cz1; cz++)
+    {
+        for (i32 cx = cx0; cx <= cx1; cx++)
+        {
+            u32 b  = _phys_cell_hash(cx, cz);
+            i32 ni = pw->buckets[b];
+            while (ni >= 0)
+            {
+                if (pw->nodes[ni].cx == cx && pw->nodes[ni].cz == cz)
+                {
+                    u32 slot = pw->nodes[ni].slot;
+                    if (slot > 0 && slot < pw->slot_cap)
+                    {
+                        _phys_slot_t *ps = &pw->slots[slot];
+                        if (ps->in_grid != 0 && ps->query_stamp != stamp)
+                        {
+                            ps->query_stamp = stamp;
+                            if ((ps->layer & layer_mask) != 0 &&
+                                (include_triggers || ps->is_trigger == 0) &&
+                                slot < w->ents.top && w->ents.gen[slot] == ps->gen && (ps->gen & 1) != 0)
+                            {
+                                u64 eh = ((u64)ps->gen << 32) | (u64)slot;
+                                if (eh != ignore_h && aabb_f32_intersects_aabb(box, &ps->aabb))
+                                {
+                                    out_slots[count] = slot;
+                                    count++;
+                                    if (count >= max_slots)
+                                    {
+                                        return count;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                ni = pw->nodes[ni].next;
+            }
+        }
+    }
+
+    return count;
+}
+
+/* ---- Dynamic Body Stepping & Trigger Overlap Dispatch ---- */
+
+void _phys_push_trigger(phys_world_t *pw, u64 actor_h, u64 trigger_h)
+{
+    if (!pw || actor_h == 0 || trigger_h == 0)
+    {
+        return;
+    }
+    trigger_event_t ev;
+    ev.actor_h   = actor_h;
+    ev.trigger_h = trigger_h;
+
+    if (pw->triggers && pw->trigger_count < pw->trigger_cap)
+    {
+        pw->triggers[pw->trigger_count] = ev;
+        pw->trigger_count++;
+    }
+    if (pw->on_trigger_fn)
+    {
+        u8 *tfn = pw->on_trigger_fn;
+        tfn(pw->on_trigger_ctx, &ev);
+    }
+}
+
+//# Number of trigger overlaps recorded during the latest physics_step.
+u32 phys_trigger_count(phys_world_t *pw)
+{
+    return pw ? pw->trigger_count : 0;
+}
+
+//# Read trigger overlap event by index (0 .. phys_trigger_count - 1).
+bool phys_trigger_get(phys_world_t *pw, u32 idx, trigger_event_t *out_ev)
+{
+    if (!pw || !pw->triggers || !out_ev || idx >= pw->trigger_count)
+    {
+        return false;
+    }
+    *out_ev = pw->triggers[idx];
+    return true;
+}
+
+//# Step dynamic entities (gravity, drag, axis-separated AABB + ground settle) and fire trigger overlaps.
+void physics_step(phys_world_t *pw, world_t *w, f32 dt)
+{
+    if (!pw || !w || !pw->buckets || dt <= 0.0f)
+    {
+        return;
+    }
+    if (dt > 0.1f)
+    {
+        dt = 0.1f;
+    }
+
+    phys_sync_world(pw, w);
+    pw->trigger_count = 0;
+
+    u32 cand[64];
+
+    for (u32 i = 1; i < w->ents.top; i++)
+    {
+        if ((w->ents.gen[i] & 1) == 0)
+        {
+            continue;
+        }
+        entity_t *e = (entity_t *)pool_at(&w->ents, i);
+        if (e->is_dynamic == 0 || (e->flags & (SEA_ENT_STATIC | SEA_ENT_LOCKED)) != 0)
+        {
+            continue;
+        }
+
+        u64 eh = ((u64)w->ents.gen[i] << 32) | (u64)i;
+
+        /* Gravity + linear drag */
+        e->vel.y = e->vel.y + pw->gravity * dt;
+        if (e->vel.y < -45.0f)
+        {
+            e->vel.y = -45.0f;
+        }
+        f32 damp = 1.0f / (1.0f + e->drag * dt);
+        e->vel.x = e->vel.x * damp;
+        e->vel.z = e->vel.z * damp;
+
+        aabb_f32_t box;
+        entity_collider_bounds(w, e, &box);
+        f32 dy_bot = e->pos.y - box.min.y;
+        f32 dy_top = box.max.y - e->pos.y;
+        f32 hx     = (box.max.x - box.min.x) * 0.5f;
+        f32 hz     = (box.max.z - box.min.z) * 0.5f;
+        f32 off_x  = (box.min.x + box.max.x) * 0.5f - e->pos.x;
+        f32 off_z  = (box.min.z + box.max.z) * 0.5f - e->pos.z;
+
+        e->on_ground = 0;
+
+        /* 1. Vertical axis step + settle */
+        e->pos.y = e->pos.y + e->vel.y * dt;
+        box.min.y = e->pos.y - dy_bot;
+        box.max.y = e->pos.y + dy_top;
+
+        u32 n_cand = phys_query_aabb_slots(pw, w, &box, e->col_mask, false, eh, &cand[0], 64);
+        for (u32 ci = 0; ci < n_cand; ci++)
+        {
+            _phys_slot_t *os = &pw->slots[cand[ci]];
+            if (!aabb_f32_intersects_aabb(&box, &os->aabb))
+            {
+                continue;
+            }
+            if (e->vel.y <= 0.0f)
+            {
+                e->pos.y  = os->aabb.max.y + dy_bot;
+                box.min.y = e->pos.y - dy_bot;
+                box.max.y = e->pos.y + dy_top;
+                f32 bounce = -e->vel.y * e->restitution;
+                if (bounce > 0.6f)
+                {
+                    e->vel.y = bounce;
+                }
+                else
+                {
+                    e->vel.y     = 0.0f;
+                    e->on_ground = 1;
+                }
+            }
+            else
+            {
+                e->pos.y  = os->aabb.min.y - dy_top;
+                box.min.y = e->pos.y - dy_bot;
+                box.max.y = e->pos.y + dy_top;
+                e->vel.y  = 0.0f;
+            }
+        }
+
+        /* Ground / heightfield floor check */
+        f32 gy = 0.0f;
+        if (phys_sample_ground(pw, w, e->pos.x + off_x, e->pos.z + off_z, &gy))
+        {
+            if (e->pos.y - dy_bot <= gy)
+            {
+                e->pos.y  = gy + dy_bot;
+                box.min.y = e->pos.y - dy_bot;
+                box.max.y = e->pos.y + dy_top;
+                f32 bounce = -e->vel.y * e->restitution;
+                if (bounce > 0.6f)
+                {
+                    e->vel.y = bounce;
+                }
+                else
+                {
+                    e->vel.y     = 0.0f;
+                    e->on_ground = 1;
+                }
+            }
+        }
+
+        /* Ground friction for resting dynamic bodies */
+        if (e->on_ground != 0)
+        {
+            f32 fric = clamp_f32(1.0f - 8.0f * dt, 0.0f, 1.0f);
+            e->vel.x = e->vel.x * fric;
+            e->vel.z = e->vel.z * fric;
+        }
+
+        /* 2. Horizontal X step */
+        if (abs_f32(e->vel.x) > 1.0e-5f)
+        {
+            e->pos.x  = e->pos.x + e->vel.x * dt;
+            box.min.x = e->pos.x + off_x - hx;
+            box.max.x = e->pos.x + off_x + hx;
+            aabb_f32_t qbox = box;
+            qbox.min.y = qbox.min.y + 0.02f;
+            n_cand = phys_query_aabb_slots(pw, w, &qbox, e->col_mask, false, eh, &cand[0], 64);
+            for (u32 ci = 0; ci < n_cand; ci++)
+            {
+                _phys_slot_t *os = &pw->slots[cand[ci]];
+                if (!aabb_f32_intersects_aabb(&qbox, &os->aabb))
+                {
+                    continue;
+                }
+                if (e->vel.x > 0.0f)
+                {
+                    e->pos.x = os->aabb.min.x - hx - off_x;
+                }
+                else
+                {
+                    e->pos.x = os->aabb.max.x + hx - off_x;
+                }
+                e->vel.x  = -e->vel.x * e->restitution;
+                box.min.x = e->pos.x + off_x - hx;
+                box.max.x = e->pos.x + off_x + hx;
+            }
+        }
+
+        /* 3. Horizontal Z step */
+        if (abs_f32(e->vel.z) > 1.0e-5f)
+        {
+            e->pos.z  = e->pos.z + e->vel.z * dt;
+            box.min.z = e->pos.z + off_z - hz;
+            box.max.z = e->pos.z + off_z + hz;
+            aabb_f32_t qbox = box;
+            qbox.min.y = qbox.min.y + 0.02f;
+            n_cand = phys_query_aabb_slots(pw, w, &qbox, e->col_mask, false, eh, &cand[0], 64);
+            for (u32 ci = 0; ci < n_cand; ci++)
+            {
+                _phys_slot_t *os = &pw->slots[cand[ci]];
+                if (!aabb_f32_intersects_aabb(&qbox, &os->aabb))
+                {
+                    continue;
+                }
+                if (e->vel.z > 0.0f)
+                {
+                    e->pos.z = os->aabb.min.z - hz - off_z;
+                }
+                else
+                {
+                    e->pos.z = os->aabb.max.z + hz - off_z;
+                }
+                e->vel.z  = -e->vel.z * e->restitution;
+                box.min.z = e->pos.z + off_z - hz;
+                box.max.z = e->pos.z + off_z + hz;
+            }
+        }
+
+        /* Keep broadphase fresh & detect trigger overlaps */
+        _phys_sync_slot(pw, w, i);
+        n_cand = phys_query_aabb_slots(pw, w, &box, e->col_mask, true, eh, &cand[0], 64);
+        for (u32 ci = 0; ci < n_cand; ci++)
+        {
+            _phys_slot_t *os = &pw->slots[cand[ci]];
+            if (os->is_trigger != 0 && aabb_f32_intersects_aabb(&box, &os->aabb))
+            {
+                u64 th = ((u64)os->gen << 32) | (u64)cand[ci];
+                _phys_push_trigger(pw, eh, th);
+            }
+        }
+    }
+}
+
+} // namespace sea
+
+#endif

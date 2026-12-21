@@ -39,7 +39,50 @@ _Static_assert(sizeof(para_mesh3d_t) == 24, "para_mesh3d_t ABI");
 
 
 typedef struct { u32 count, rate; i16 *samples; } doc_wave_t;
-enum { DOC_SPRITE=1, DOC_MESH, DOC_WAVE, DOC_TEXT, DOC_LINK, DOC_SOURCE, DOC_OUTPUT, DOC_ERROR };
+
+/* MOSL SSOT C mirror structs (pure integer / IEEE-754 u32 bits; zero kernel SSE)
+ * Byte-for-byte identical to sea::tri_t, sea::mesh_t, aot_sound_t, gfx::tex_t. */
+typedef struct {
+    u32 p0[3];
+    u32 p1[3];
+    u32 p2[3];
+    u32 n[3];
+    u32 uv0[2];
+    u32 uv1[2];
+    u32 uv2[2];
+    u32 color;
+} doc_sea_tri_t;
+_Static_assert(sizeof(doc_sea_tri_t) == 76, "doc_sea_tri_t ABI == sea::tri_t");
+
+typedef struct {
+    doc_sea_tri_t *tris;
+    u32            tri_count;
+    u32            tri_cap;
+    u32            bounds_min[3];
+    u32            bounds_max[3];
+} doc_sea_mesh_t;
+_Static_assert(sizeof(doc_sea_mesh_t) == 40, "doc_sea_mesh_t ABI == sea::mesh_t");
+
+typedef struct {
+    i16 *pcm;
+    u32  frames;
+    u32  rate;
+    u16  channels;
+    u16  _pad;
+} doc_sound_t;
+_Static_assert(sizeof(doc_sound_t) == 24, "doc_sound_t ABI == aot_sound_t");
+
+typedef struct {
+    u32 *pixels;
+    u32  w;
+    u32  h;
+} doc_tex_t;
+_Static_assert(sizeof(doc_tex_t) == 16, "doc_tex_t ABI == gfx::tex_t");
+
+enum {
+    DOC_SPRITE = 1, DOC_MESH, DOC_WAVE, DOC_TEXT, DOC_LINK, DOC_SOURCE, DOC_OUTPUT, DOC_ERROR,
+    DOC_SEA_MESH = 9, DOC_SOUND = 10, DOC_TEX = 11
+};
 _Static_assert(ED_DRAWER_SPRITE == DOC_SPRITE, "ED_DRAWER_SPRITE must match DOC_SPRITE");
 _Static_assert(ED_DRAWER_MESH3D == DOC_MESH, "ED_DRAWER_MESH3D must match DOC_MESH");
 _Static_assert(ED_DRAWER_WAVEFORM == DOC_WAVE, "ED_DRAWER_WAVEFORM must match DOC_WAVE");
@@ -138,3 +181,18 @@ void doc_emit_mesh_block(void *s, doc_buffer_t *buf, u32 *ins,
                              const para_mesh_vert_t *verts, const para_mesh_tri_t *tris);
 void doc_emit_wave_block(void *s, doc_buffer_t *buf, u32 *ins,
                              const char *name, u32 nsamples, const i16 *samp);
+
+/* MOSL SSOT sea::mesh_t & @para:asset helpers (zero SSE in kernel) */
+i32  doc_f32_bits_to_q8(u32 bits);
+u32  doc_q8_to_f32_bits(i32 q8);
+bool doc_parse_asset_anchor(const ed_line_t *ln, char *kind_out, u32 kind_cap,
+                            char *name_out, u32 name_cap,
+                            char *path_out, u32 path_cap);
+void doc_draw_sea_mesh(canvas_t *sub, i32 off_x, i32 off_y,
+                       i32 dr_w, i32 dr_h, i32 hdr_h,
+                       const doc_sea_tri_t *tris, u32 tri_count,
+                       i32 yaw, i32 pitch, i32 zoom);
+void doc_emit_seamesh_block(void *s, doc_buffer_t *buf, u32 *ins,
+                            const char *name, const doc_sea_mesh_t *mesh);
+void doc_emit_asset_link(void *s, doc_buffer_t *buf, u32 *ins,
+                         const char *kind, const char *name, const char *path);

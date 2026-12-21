@@ -1,0 +1,358 @@
+/*************************************************************************************//*
+/
+/  Sea 3D Deterministic PRNG, Coordinate Hashing & 2D Procedural Noise
+/   - Single canonical source of truth for RNG & noise across Sea (zero ad-hoc hashes)
+/   - SplitMix64 mixer, PCG32 (XSH-RR) stateless stream RNG, deterministic (seed, cx, cz, salt)
+/   - 2D Value noise, 2D Gradient (Perlin) noise, FBM, Ridged FBM, and 2D Voronoi/Cellular
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_SEA_PROCGEN
+#define MOSL_SEA_PROCGEN
+
+#include "/lib/std.mosl"
+#include "/lib/math.mosl"
+
+namespace sea
+{
+
+struct rng_t {
+    u64 state;
+    u64 inc;
+};
+
+/* ---- Stateless 64-Bit Mixing & Deterministic Coordinate Hashing ---- */
+
+//# Stateless SplitMix64 avalanche mixer (high statistical quality, deterministic across runs).
+u64 splitmix64(u64 x)
+{
+    u64 z = x + 0x9E3779B97F4A7C15;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB;
+    return z ^ (z >> 31);
+}
+
+//# Deterministic 64-bit hash for (world_seed, cx, cz, salt).
+u64 hash_coord(u64 world_seed, i32 cx, i32 cz, u64 salt = 0)
+{
+    u64 ux = (u64)(u32)cx;
+    u64 uz = (u64)(u32)cz;
+    u64 h  = splitmix64(world_seed ^ (salt * 0x9E3779B97F4A7C15));
+    h = splitmix64(h ^ (ux * 0xBF58476D1CE4E5B9));
+    h = splitmix64(h ^ (uz * 0x94D049BB133111EB));
+    return h;
+}
+
+/* ---- PCG32 Seeded PRNG ---- */
+
+//# Generate the next deterministic 32-bit unsigned value from a PCG32 stream.
+u32 rng_u32(rng_t *r)
+{
+    if (!r)
+    {
+        return 0;
+    }
+    u64 oldstate = r->state;
+    r->state = oldstate * 6364136223846793005 + r->inc;
+    u32 xorshifted = (u32)(((oldstate >> 18) ^ oldstate) >> 27);
+    u32 rot = (u32)(oldstate >> 59);
+    u32 inv_rot = (32 - rot) & 31;
+    return (xorshifted >> rot) | (xorshifted << inv_rot);
+}
+
+//# Initialize a PCG32 RNG with seed and optional independent stream ID.
+void rng_seed(rng_t *r, u64 seed, u64 stream = 1)
+{
+    if (!r)
+    {
+        return;
+    }
+    r->state = 0;
+    r->inc   = (stream << 1) | 1;
+    rng_u32(r);
+    r->state = r->state + splitmix64(seed);
+    rng_u32(r);
+}
+
+//# Seed a PCG32 RNG deterministically for chunk/cell (cx, cz) and salt.
+void rng_seed_chunk(rng_t *r, u64 world_seed, i32 cx, i32 cz, u64 salt = 0)
+{
+    u64 h = hash_coord(world_seed, cx, cz, salt);
+    rng_seed(r, h, splitmix64(h ^ 0xA5A5A5A55A5A5A5A));
+}
+
+//# Uniform f32 in [0.0, 1.0).
+f32 rng_f32(rng_t *r)
+{
+    u32 v = rng_u32(r) >> 8;
+    return (f32)v * (1.0f / 16777216.0f);
+}
+
+//# Uniform f32 in [lo, hi].
+f32 rng_range_f32(rng_t *r, f32 lo, f32 hi)
+{
+    return lo + (hi - lo) * rng_f32(r);
+}
+
+//# Uniform inclusive i32 in [lo, hi].
+i32 rng_range_i32(rng_t *r, i32 lo, i32 hi)
+{
+    if (hi <= lo)
+    {
+        return lo;
+    }
+    u64 span = (u64)((i64)hi - (i64)lo) + 1;
+    u32 v = rng_u32(r);
+    return lo + (i32)((u64)v % span);
+}
+
+//# Return true with probability prob in [0, 1].
+bool rng_chance(rng_t *r, f32 prob)
+{
+    if (prob <= 0.0f)
+    {
+        return false;
+    }
+    if (prob >= 1.0f)
+    {
+        return true;
+    }
+    return rng_f32(r) < prob;
+}
+
+//# Roll a fair N-sided die returning 1..sides.
+i32 rng_roll(rng_t *r, i32 sides)
+{
+    if (sides <= 1)
+    {
+        return 1;
+    }
+    return rng_range_i32(r, 1, sides);
+}
+
+/* ---- 2D Noise, FBM, Ridged FBM & Voronoi/Cellular ---- */
+
+i32 _pg_floor_i32(f32 x)
+{
+    i32 i = (i32)x;
+    if ((f32)i > x)
+    {
+        i = i - 1;
+    }
+    return i;
+}
+
+f32 _pg_fade(f32 t)
+{
+    return t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);
+}
+
+f32 _pg_hash_u01(u64 seed, i32 ix, i32 iz)
+{
+    u64 h = hash_coord(seed, ix, iz, 0x517CC1B727220A95);
+    return (f32)((u32)(h >> 40)) * (1.0f / 16777216.0f);
+}
+
+f32 _pg_grad_dot(u64 seed, i32 ix, i32 iz, f32 dx, f32 dz)
+{
+    u64 h = hash_coord(seed, ix, iz, 0x2545F4914F6CDD1D);
+    u32 g = (u32)(h & 7);
+    f32 gx = 0.0f;
+    f32 gz = 0.0f;
+    if (g == 0)
+    {
+        gx = 1.0f;
+        gz = 0.0f;
+    }
+    else if (g == 1)
+    {
+        gx = -1.0f;
+        gz = 0.0f;
+    }
+    else if (g == 2)
+    {
+        gx = 0.0f;
+        gz = 1.0f;
+    }
+    else if (g == 3)
+    {
+        gx = 0.0f;
+        gz = -1.0f;
+    }
+    else if (g == 4)
+    {
+        gx = 0.70710678f;
+        gz = 0.70710678f;
+    }
+    else if (g == 5)
+    {
+        gx = -0.70710678f;
+        gz = 0.70710678f;
+    }
+    else if (g == 6)
+    {
+        gx = 0.70710678f;
+        gz = -0.70710678f;
+    }
+    else
+    {
+        gx = -0.70710678f;
+        gz = -0.70710678f;
+    }
+    return gx * dx + gz * dz;
+}
+
+//# Smooth Quintic-interpolated 2D value noise in [0.0, 1.0].
+f32 value_noise_2d(u64 seed, f32 x, f32 z)
+{
+    i32 ix = _pg_floor_i32(x);
+    i32 iz = _pg_floor_i32(z);
+    f32 fx = x - (f32)ix;
+    f32 fz = z - (f32)iz;
+    f32 u  = _pg_fade(fx);
+    f32 v  = _pg_fade(fz);
+
+    f32 v00 = _pg_hash_u01(seed, ix,     iz);
+    f32 v10 = _pg_hash_u01(seed, ix + 1, iz);
+    f32 v01 = _pg_hash_u01(seed, ix,     iz + 1);
+    f32 v11 = _pg_hash_u01(seed, ix + 1, iz + 1);
+
+    f32 a = v00 + (v10 - v00) * u;
+    f32 b = v01 + (v11 - v01) * u;
+    return a + (b - a) * v;
+}
+
+//# Smooth 2D gradient (Perlin) noise approximately in [-1.0, 1.0].
+f32 grad_noise_2d(u64 seed, f32 x, f32 z)
+{
+    i32 ix = _pg_floor_i32(x);
+    i32 iz = _pg_floor_i32(z);
+    f32 fx = x - (f32)ix;
+    f32 fz = z - (f32)iz;
+    f32 u  = _pg_fade(fx);
+    f32 v  = _pg_fade(fz);
+
+    f32 n00 = _pg_grad_dot(seed, ix,     iz,     fx,        fz);
+    f32 n10 = _pg_grad_dot(seed, ix + 1, iz,     fx - 1.0f, fz);
+    f32 n01 = _pg_grad_dot(seed, ix,     iz + 1, fx,        fz - 1.0f);
+    f32 n11 = _pg_grad_dot(seed, ix + 1, iz + 1, fx - 1.0f, fz - 1.0f);
+
+    f32 a = n00 + (n10 - n00) * u;
+    f32 b = n01 + (n11 - n01) * u;
+    return clamp_f32((a + (b - a) * v) * 1.4142135f, -1.0f, 1.0f);
+}
+
+//# Multi-octave 2D Fractal Brownian Motion (FBM) normalized to [-1.0, 1.0].
+f32 fbm_2d(u64 seed, f32 x, f32 z, i32 octaves = 4, f32 lacunarity = 2.0f, f32 gain = 0.5f)
+{
+    if (octaves < 1)
+    {
+        octaves = 1;
+    }
+    if (octaves > 8)
+    {
+        octaves = 8;
+    }
+
+    f32 sum  = 0.0f;
+    f32 amp  = 1.0f;
+    f32 freq = 1.0f;
+    f32 norm = 0.0f;
+
+    for (i32 i = 0; i < octaves; i++)
+    {
+        u64 oseed = splitmix64(seed + (u64)i * 0x9E3779B97F4A7C15);
+        sum  = sum  + grad_noise_2d(oseed, x * freq, z * freq) * amp;
+        norm = norm + amp;
+        amp  = amp  * gain;
+        freq = freq * lacunarity;
+    }
+
+    return (norm > EPSILON_F32) ? (sum / norm) : 0.0f;
+}
+
+//# Ridged 2D multifractal noise in [0.0, 1.0] (great for hills, ridges, canyons).
+f32 ridged_fbm_2d(u64 seed, f32 x, f32 z, i32 octaves = 4, f32 lacunarity = 2.0f, f32 gain = 0.5f)
+{
+    if (octaves < 1)
+    {
+        octaves = 1;
+    }
+    if (octaves > 8)
+    {
+        octaves = 8;
+    }
+
+    f32 sum  = 0.0f;
+    f32 amp  = 1.0f;
+    f32 freq = 1.0f;
+    f32 norm = 0.0f;
+
+    for (i32 i = 0; i < octaves; i++)
+    {
+        u64 oseed = splitmix64(seed + (u64)(i + 17) * 0x9E3779B97F4A7C15);
+        f32 n = 1.0f - abs_f32(grad_noise_2d(oseed, x * freq, z * freq));
+        n = n * n;
+        sum  = sum  + n * amp;
+        norm = norm + amp;
+        amp  = amp  * gain;
+        freq = freq * lacunarity;
+    }
+
+    return (norm > EPSILON_F32) ? clamp_f32(sum / norm, 0.0f, 1.0f) : 0.0f;
+}
+
+//# 2D Voronoi/Cellular distance query: outputs nearest F1, 2nd-nearest F2, and nearest cell ID.
+void voronoi_2d(u64 seed, f32 x, f32 z, f32 *out_f1, f32 *out_f2 = (f32 *)(0), u64 *out_cell_id = (u64 *)(0))
+{
+    i32 cx = _pg_floor_i32(x);
+    i32 cz = _pg_floor_i32(z);
+
+    f32 d1 = 1.0e9f;
+    f32 d2 = 1.0e9f;
+    u64 best_id = 0;
+
+    for (i32 oz = -1; oz <= 1; oz++)
+    {
+        for (i32 ox = -1; ox <= 1; ox++)
+        {
+            i32 nx = cx + ox;
+            i32 nz = cz + oz;
+            u64 h  = hash_coord(seed, nx, nz, 0xD6E8FEB86659FD93);
+            f32 jx = (f32)((u32)(h & 0xFFFF)) * (1.0f / 65536.0f);
+            f32 jz = (f32)((u32)((h >> 16) & 0xFFFF)) * (1.0f / 65536.0f);
+            f32 px = (f32)nx + jx;
+            f32 pz = (f32)nz + jz;
+            f32 dx = px - x;
+            f32 dz = pz - z;
+            f32 dsq = dx * dx + dz * dz;
+            if (dsq < d1)
+            {
+                d2 = d1;
+                d1 = dsq;
+                best_id = h;
+            }
+            else if (dsq < d2)
+            {
+                d2 = dsq;
+            }
+        }
+    }
+
+    if (out_f1)
+    {
+        *out_f1 = sqrt_f32(d1);
+    }
+    if (out_f2)
+    {
+        *out_f2 = sqrt_f32(d2);
+    }
+    if (out_cell_id)
+    {
+        *out_cell_id = best_id;
+    }
+}
+
+} // namespace sea
+
+#endif

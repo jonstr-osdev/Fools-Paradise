@@ -1,0 +1,836 @@
+/*************************************************************************************//*
+/
+/  Sea 3D Project Manifest (.seaproj), Prefab Registry & Procgen Preview Registry
+/   - Human-readable SEA_PROJECT 1 format (reuses scene_io _sbuf / _parse helpers)
+/   - Multi-scene manifest, asset table, game script path, and data-driven Prefab library
+/   - Generic Procgen Preview callback registry for Editor live seed/Generate/Clear tooling
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_SEA_PROJECT
+#define MOSL_SEA_PROJECT
+
+#include "/lib/sea/scene_io.mosl"
+#include "/lib/sea/procgen.mosl"
+
+#define SEA_PROJ_MAX_SCENES   16
+#define SEA_PROJ_MAX_ASSETS   64
+#define SEA_PROJ_MAX_PROCGENS 16
+
+namespace sea
+{
+
+struct project_asset_t {
+    u32 kind;
+    u32 _pad;
+    u8  name[48];
+    u8  path[128];
+};
+
+struct prefab_t {
+    u8       name[SEA_ENT_NAME_MAX];
+    u8       mesh_name[48];
+    u8       tex_name[48];
+    entity_t tmpl;
+};
+
+struct project_t {
+    u8              name[48];
+    u8              project_path[SEA_SCENE_PATH_MAX];
+    u8              game_script[SEA_SCENE_PATH_MAX];
+    u8              scenes[SEA_PROJ_MAX_SCENES][SEA_SCENE_PATH_MAX];
+    u32             scene_count;
+    u32             active_scene;
+    project_asset_t assets[SEA_PROJ_MAX_ASSETS];
+    u32             asset_count;
+    prefab_t       *prefabs;
+    u32             prefab_count;
+    u32             prefab_cap;
+};
+
+struct procgen_preview_ctx_t {
+    world_t     *world;
+    asset_mgr_t *assets;
+    u64          seed;
+    u64         *spawned_out;
+    u32          spawned_count;
+    u32          spawned_cap;
+};
+
+struct procgen_entry_t {
+    u8  name[32];
+    u8 *fn;
+    u8 *ctx;
+};
+
+/* ---- Project & Prefab Registry API ---- */
+
+//# Initialize an empty Sea project manifest.
+bool project_init(project_t *p, u8 *name = "UntitledProject")
+{
+    if (!p)
+    {
+        return false;
+    }
+    c::memset((u8 *)p, 0, sizeof(project_t));
+    _copy_str_n(&p->name[0], 48, name ? name : "UntitledProject");
+    return true;
+}
+
+//# Free all heap memory owned by a project_t.
+void project_shutdown(project_t *p)
+{
+    if (!p)
+    {
+        return;
+    }
+    if (p->prefabs)
+    {
+        c::free((u8 *)p->prefabs);
+    }
+    c::memset((u8 *)p, 0, sizeof(project_t));
+}
+
+//# Add a scene path to the project manifest (deduplicated); returns scene index or -1.
+i32 project_add_scene(project_t *p, u8 *scene_path)
+{
+    if (!p || !scene_path || scene_path[0] == 0)
+    {
+        return -1;
+    }
+    for (u32 i = 0; i < p->scene_count; i++)
+    {
+        if (c::strcmp(&p->scenes[i][0], scene_path) == 0)
+        {
+            return (i32)i;
+        }
+    }
+    if (p->scene_count >= SEA_PROJ_MAX_SCENES)
+    {
+        return -1;
+    }
+    u32 idx = p->scene_count;
+    _copy_str_n(&p->scenes[idx][0], SEA_SCENE_PATH_MAX, scene_path);
+    p->scene_count++;
+    return (i32)idx;
+}
+
+//# Register an asset declaration (ASSET_SRC_OBJ/BMP/WAV/DOC) in the project manifest.
+bool project_add_asset(project_t *p, u32 src_kind, u8 *name, u8 *path)
+{
+    if (!p || !name || name[0] == 0)
+    {
+        return false;
+    }
+    for (u32 i = 0; i < p->asset_count; i++)
+    {
+        if (c::strcmp(&p->assets[i].name[0], name) == 0)
+        {
+            p->assets[i].kind = src_kind;
+            _copy_str_n(&p->assets[i].path[0], 128, path ? path : "");
+            return true;
+        }
+    }
+    if (p->asset_count >= SEA_PROJ_MAX_ASSETS)
+    {
+        return false;
+    }
+    project_asset_t *a = &p->assets[p->asset_count];
+    a->kind = src_kind;
+    _copy_str_n(&a->name[0], 48, name);
+    _copy_str_n(&a->path[0], 128, path ? path : "");
+    p->asset_count++;
+    return true;
+}
+
+//# Load all declared project assets into an asset_mgr_t (skips already-loaded names).
+u32 project_load_assets(project_t *p, asset_mgr_t *am)
+{
+    if (!p || !am)
+    {
+        return 0;
+    }
+    u32 loaded = 0;
+    for (u32 i = 0; i < p->asset_count; i++)
+    {
+        project_asset_t *a = &p->assets[i];
+        if (assets_id(am, &a->name[0]) != 0)
+        {
+            continue;
+        }
+        u64 h = 0;
+        if (a->kind == ASSET_SRC_OBJ)
+        {
+            h = assets_load_obj(am, &a->name[0], &a->path[0]);
+        }
+        else if (a->kind == ASSET_SRC_BMP)
+        {
+            h = assets_load_bmp(am, &a->name[0], &a->path[0]);
+        }
+        else if (a->kind == ASSET_SRC_WAV)
+        {
+            h = assets_load_wav(am, &a->name[0], &a->path[0]);
+        }
+        else if (a->kind == ASSET_SRC_DOC)
+        {
+            h = assets_load_doc(am, &a->name[0], 0.01f, true);
+        }
+        if (h != 0)
+        {
+            loaded++;
+        }
+    }
+    return loaded;
+}
+
+//# Register or update a data-driven Prefab template in the project library.
+bool project_register_prefab(project_t *p, u8 *name, u8 *mesh_name, u8 *tex_name, entity_t *tmpl)
+{
+    if (!p || !name || name[0] == 0 || !tmpl)
+    {
+        return false;
+    }
+    for (u32 i = 0; i < p->prefab_count; i++)
+    {
+        if (c::strcmp(&p->prefabs[i].name[0], name) == 0)
+        {
+            _copy_str_n(&p->prefabs[i].mesh_name[0], 48, mesh_name ? mesh_name : "none");
+            _copy_str_n(&p->prefabs[i].tex_name[0],  48, tex_name  ? tex_name  : "none");
+            p->prefabs[i].tmpl = *tmpl;
+            return true;
+        }
+    }
+
+    if (p->prefab_count >= p->prefab_cap)
+    {
+        u32 ncap = (p->prefab_cap > 0) ? (p->prefab_cap * 2) : 16;
+        prefab_t *np = (prefab_t *)c::realloc((u8 *)p->prefabs, (u64)ncap * sizeof(prefab_t));
+        if (!np)
+        {
+            return false;
+        }
+        p->prefabs    = np;
+        p->prefab_cap = ncap;
+    }
+
+    prefab_t *pf = &p->prefabs[p->prefab_count];
+    c::memset((u8 *)pf, 0, sizeof(prefab_t));
+    _copy_str_n(&pf->name[0],      SEA_ENT_NAME_MAX, name);
+    _copy_str_n(&pf->mesh_name[0], 48, mesh_name ? mesh_name : "none");
+    _copy_str_n(&pf->tex_name[0],  48, tex_name  ? tex_name  : "none");
+    pf->tmpl = *tmpl;
+    p->prefab_count++;
+    return true;
+}
+
+//# Find a registered prefab by name; returns null if not found.
+prefab_t *project_find_prefab(project_t *p, u8 *name)
+{
+    if (!p || !name || name[0] == 0 || !p->prefabs)
+    {
+        return (prefab_t *)(0);
+    }
+    for (u32 i = 0; i < p->prefab_count; i++)
+    {
+        if (c::strcmp(&p->prefabs[i].name[0], name) == 0)
+        {
+            return &p->prefabs[i];
+        }
+    }
+    return (prefab_t *)(0);
+}
+
+//# Spawn a new entity in world from a registered prefab template at (pos, rot); copies all components & KV properties.
+u64 project_spawn_prefab(project_t *p, world_t *w, u8 *prefab_name, vec3_f32_t pos, vec3_f32_t rot)
+{
+    prefab_t *pf = project_find_prefab(p, prefab_name);
+    if (!pf || !w)
+    {
+        return 0;
+    }
+
+    u64 h = pool_alloc(&w->ents);
+    if (h == 0)
+    {
+        return 0;
+    }
+
+    entity_t *e = (entity_t *)pool_get(&w->ents, h);
+    *e = pf->tmpl;
+    e->use_handles = 1;
+    e->pos         = pos;
+    e->rot         = rot;
+    e->parent_h    = 0;
+    if (w->assets)
+    {
+        e->mesh_h = (pf->mesh_name[0] != 0 && c::strcmp(&pf->mesh_name[0], "none") != 0)
+                    ? assets_id(w->assets, &pf->mesh_name[0]) : 0;
+        e->tex_h  = (pf->tex_name[0]  != 0 && c::strcmp(&pf->tex_name[0],  "none") != 0)
+                    ? assets_id(w->assets, &pf->tex_name[0])  : 0;
+    }
+    u32 ser = ++w->next_serial;
+    c::snprintf(&e->name[0], SEA_ENT_NAME_MAX, "%s_%u", &pf->name[0], (u64)ser);
+    return h;
+}
+
+/* ---- .seaproj Serialization & Atomic FPFS Persistence ---- */
+
+//# Serialize a project_t manifest into a heap-allocated SEA_PROJECT 1 text buffer (caller frees).
+u8 *project_serialize(project_t *p, u32 *out_len)
+{
+    if (!p)
+    {
+        if (out_len)
+        {
+            *out_len = 0;
+        }
+        return (u8 *)(0);
+    }
+
+    _sbuf_t sb;
+    _sbuf_init(&sb, 4096);
+    if (sb.oom)
+    {
+        if (out_len)
+        {
+            *out_len = 0;
+        }
+        return (u8 *)(0);
+    }
+
+    _sbuf_append(&sb, "SEA_PROJECT 1\n");
+    _sbuf_append(&sb, "NAME ");
+    _sbuf_sanitized(&sb, &p->name[0], "Project");
+    _sbuf_append(&sb, "\n");
+
+    if (p->game_script[0] != 0)
+    {
+        _sbuf_append(&sb, "SCRIPT ");
+        _sbuf_append(&sb, &p->game_script[0]);
+        _sbuf_append(&sb, "\n");
+    }
+
+    for (u32 i = 0; i < p->scene_count; i++)
+    {
+        _sbuf_append(&sb, "SCENE ");
+        _sbuf_append(&sb, &p->scenes[i][0]);
+        _sbuf_append(&sb, "\n");
+    }
+
+    for (u32 i = 0; i < p->asset_count; i++)
+    {
+        project_asset_t *a = &p->assets[i];
+        if (a->kind == ASSET_SRC_OBJ)
+        {
+            _sbuf_append(&sb, "ASSET_OBJ ");
+        }
+        else if (a->kind == ASSET_SRC_BMP)
+        {
+            _sbuf_append(&sb, "ASSET_BMP ");
+        }
+        else if (a->kind == ASSET_SRC_WAV)
+        {
+            _sbuf_append(&sb, "ASSET_WAV ");
+        }
+        else
+        {
+            _sbuf_append(&sb, "ASSET_DOC ");
+        }
+        _sbuf_sanitized(&sb, &a->name[0], "asset");
+        if (a->path[0] != 0)
+        {
+            _sbuf_append(&sb, " ");
+            _sbuf_append(&sb, &a->path[0]);
+        }
+        _sbuf_append(&sb, "\n");
+    }
+
+    u8 nbuf[32];
+    for (u32 i = 0; i < p->prefab_count; i++)
+    {
+        prefab_t *pf = &p->prefabs[i];
+        entity_t *e  = &pf->tmpl;
+        _sbuf_append(&sb, "PREFAB ");
+        _sbuf_sanitized(&sb, &pf->name[0], "Prefab");
+        _sbuf_append(&sb, "\n");
+
+        if (e->archetype[0] != 0)
+        {
+            _sbuf_append(&sb, "  ARCH ");
+            _sbuf_sanitized(&sb, &e->archetype[0], "prop");
+            _sbuf_append(&sb, "\n");
+        }
+        _sbuf_append(&sb, "  MESH ");
+        _sbuf_sanitized(&sb, &pf->mesh_name[0], "none");
+        _sbuf_append(&sb, "\n");
+        _sbuf_append(&sb, "  TEX ");
+        _sbuf_sanitized(&sb, &pf->tex_name[0], "none");
+        _sbuf_append(&sb, "\n");
+        _sbuf_append(&sb, "  SCL ");
+        _sbuf_f32(&sb, e->scale.x); _sbuf_append(&sb, " ");
+        _sbuf_f32(&sb, e->scale.y); _sbuf_append(&sb, " ");
+        _sbuf_f32(&sb, e->scale.z); _sbuf_append(&sb, "\n");
+        _sbuf_append(&sb, "  COL ");
+        _sbuf_hex32(&sb, e->color);
+        _sbuf_append(&sb, "\n");
+        _sbuf_append(&sb, "  FLAGS ");
+        _sbuf_hex32(&sb, e->flags);
+        _sbuf_append(&sb, "\n");
+
+        c::snprintf(&nbuf[0], 32, "%u %u %u ", (u64)e->col_shape, (u64)e->is_trigger, (u64)e->is_dynamic);
+        _sbuf_append(&sb, "  PHYS ");
+        _sbuf_append(&sb, &nbuf[0]);
+        _sbuf_hex32(&sb, e->col_layer); _sbuf_append(&sb, " ");
+        _sbuf_hex32(&sb, e->col_mask); _sbuf_append(&sb, " ");
+        _sbuf_f32(&sb, e->col_extents.x); _sbuf_append(&sb, " ");
+        _sbuf_f32(&sb, e->col_extents.y); _sbuf_append(&sb, " ");
+        _sbuf_f32(&sb, e->col_extents.z); _sbuf_append(&sb, " ");
+        _sbuf_f32(&sb, e->mass); _sbuf_append(&sb, " ");
+        _sbuf_f32(&sb, e->drag); _sbuf_append(&sb, " ");
+        _sbuf_f32(&sb, e->restitution); _sbuf_append(&sb, "\n");
+
+        for (u8 ki = 0; ki < e->kv_count && ki < SEA_ENT_MAX_KV; ki++)
+        {
+            if (e->kvs[ki].key[0] != 0)
+            {
+                _sbuf_append(&sb, "  KV ");
+                _sbuf_sanitized(&sb, &e->kvs[ki].key[0], "k");
+                _sbuf_append(&sb, " ");
+                _sbuf_sanitized(&sb, &e->kvs[ki].val[0], "_");
+                _sbuf_append(&sb, "\n");
+            }
+        }
+        _sbuf_append(&sb, "END\n");
+    }
+
+    if (sb.oom)
+    {
+        if (sb.data)
+        {
+            c::free(sb.data);
+        }
+        if (out_len)
+        {
+            *out_len = 0;
+        }
+        return (u8 *)(0);
+    }
+    if (out_len)
+    {
+        *out_len = sb.len;
+    }
+    return sb.data;
+}
+
+//# Deserialize a SEA_PROJECT 1 manifest buffer into p.
+bool project_deserialize(project_t *p, u8 *buf, u32 len)
+{
+    if (!p || !buf || len == 0)
+    {
+        return false;
+    }
+
+    u8 *copy = (u8 *)c::malloc((u64)len + 1);
+    if (!copy)
+    {
+        return false;
+    }
+    c::memcpy(copy, buf, (u64)len);
+    copy[len] = 0;
+
+    project_shutdown(p);
+    project_init(p, "Project");
+
+    bool in_pf = false;
+    u8 pf_name[SEA_ENT_NAME_MAX];
+    u8 pf_mesh[48];
+    u8 pf_tex[48];
+    entity_t cur;
+    c::memset((u8 *)&cur, 0, sizeof(entity_t));
+
+    u8 *ptr = copy;
+    while (*ptr != 0)
+    {
+        u8 *line = ptr;
+        while (*ptr != 0 && *ptr != '\n' && *ptr != '\r')
+        {
+            ptr++;
+        }
+        while (*ptr == '\r' || *ptr == '\n')
+        {
+            *ptr = 0;
+            ptr++;
+        }
+        u8 *lp = std::skip_hspace(line);
+        if (*lp == 0 || *lp == '#')
+        {
+            continue;
+        }
+
+        u8 key[32];
+        if (!_parse_token(&lp, &key[0], 32))
+        {
+            continue;
+        }
+
+        if (!in_pf)
+        {
+            if (c::strcmp(&key[0], "NAME") == 0)
+            {
+                u8 tok[48];
+                if (_parse_token(&lp, &tok[0], 48))
+                {
+                    _copy_str_n(&p->name[0], 48, &tok[0]);
+                }
+            }
+            else if (c::strcmp(&key[0], "SCRIPT") == 0)
+            {
+                u8 tok[SEA_SCENE_PATH_MAX];
+                if (_parse_token(&lp, &tok[0], SEA_SCENE_PATH_MAX))
+                {
+                    _copy_str_n(&p->game_script[0], SEA_SCENE_PATH_MAX, &tok[0]);
+                }
+            }
+            else if (c::strcmp(&key[0], "SCENE") == 0)
+            {
+                u8 tok[SEA_SCENE_PATH_MAX];
+                if (_parse_token(&lp, &tok[0], SEA_SCENE_PATH_MAX))
+                {
+                    project_add_scene(p, &tok[0]);
+                }
+            }
+            else if (c::strcmp(&key[0], "ASSET_OBJ") == 0 ||
+                     c::strcmp(&key[0], "ASSET_BMP") == 0 ||
+                     c::strcmp(&key[0], "ASSET_WAV") == 0 ||
+                     c::strcmp(&key[0], "ASSET_DOC") == 0)
+            {
+                u32 sk = ASSET_SRC_DOC;
+                if (c::strcmp(&key[0], "ASSET_OBJ") == 0)
+                {
+                    sk = ASSET_SRC_OBJ;
+                }
+                else if (c::strcmp(&key[0], "ASSET_BMP") == 0)
+                {
+                    sk = ASSET_SRC_BMP;
+                }
+                else if (c::strcmp(&key[0], "ASSET_WAV") == 0)
+                {
+                    sk = ASSET_SRC_WAV;
+                }
+                u8 aname[48];
+                u8 apath[128];
+                apath[0] = 0;
+                if (_parse_token(&lp, &aname[0], 48))
+                {
+                    _parse_token(&lp, &apath[0], 128);
+                    project_add_asset(p, sk, &aname[0], &apath[0]);
+                }
+            }
+            else if (c::strcmp(&key[0], "PREFAB") == 0)
+            {
+                pf_name[0] = 0;
+                _copy_str_n(&pf_mesh[0], 48, "none");
+                _copy_str_n(&pf_tex[0],  48, "none");
+                _parse_token(&lp, &pf_name[0], SEA_ENT_NAME_MAX);
+                c::memset((u8 *)&cur, 0, sizeof(entity_t));
+                _entity_init_defaults((world_t *)(0), &cur, "Prefab");
+                cur.scale = vec3_f32(1.0f, 1.0f, 1.0f);
+                cur.color = 0xFFFFFFFF;
+                in_pf     = true;
+            }
+        }
+        else
+        {
+            if (c::strcmp(&key[0], "END") == 0)
+            {
+                if (pf_name[0] != 0)
+                {
+                    project_register_prefab(p, &pf_name[0], &pf_mesh[0], &pf_tex[0], &cur);
+                }
+                in_pf = false;
+            }
+            else if (c::strcmp(&key[0], "ARCH") == 0)
+            {
+                u8 tok[SEA_ENT_NAME_MAX];
+                if (_parse_token(&lp, &tok[0], SEA_ENT_NAME_MAX))
+                {
+                    entity_set_archetype(&cur, &tok[0]);
+                }
+            }
+            else if (c::strcmp(&key[0], "MESH") == 0)
+            {
+                _parse_token(&lp, &pf_mesh[0], 48);
+            }
+            else if (c::strcmp(&key[0], "TEX") == 0)
+            {
+                _parse_token(&lp, &pf_tex[0], 48);
+            }
+            else if (c::strcmp(&key[0], "SCL") == 0)
+            {
+                cur.scale.x = clamp_f32(std::parse_f32(&lp), 0.01f, 200.0f);
+                cur.scale.y = clamp_f32(std::parse_f32(&lp), 0.01f, 200.0f);
+                cur.scale.z = clamp_f32(std::parse_f32(&lp), 0.01f, 200.0f);
+            }
+            else if (c::strcmp(&key[0], "COL") == 0)
+            {
+                cur.color = _parse_hex32(&lp) | 0xFF000000;
+            }
+            else if (c::strcmp(&key[0], "FLAGS") == 0)
+            {
+                cur.flags   = _parse_hex32(&lp);
+                cur.visible = ((cur.flags & SEA_ENT_VISIBLE) != 0) ? 1 : 0;
+            }
+            else if (c::strcmp(&key[0], "PHYS") == 0)
+            {
+                cur.col_shape   = (u8)std::parse_i64(&lp);
+                cur.is_trigger  = (std::parse_i64(&lp) != 0) ? 1 : 0;
+                cur.is_dynamic  = (std::parse_i64(&lp) != 0) ? 1 : 0;
+                u32 cl = _parse_hex32(&lp);
+                u32 cm = _parse_hex32(&lp);
+                cur.col_layer   = (cl != 0) ? cl : SEA_LAYER_WORLD;
+                cur.col_mask    = (cm != 0) ? cm : SEA_LAYER_ALL;
+                cur.col_extents.x = std::parse_f32(&lp);
+                cur.col_extents.y = std::parse_f32(&lp);
+                cur.col_extents.z = std::parse_f32(&lp);
+                f32 ms = std::parse_f32(&lp);
+                cur.mass        = clamp_f32((ms > 0.0f) ? ms : 1.0f, 0.05f, 10000.0f);
+                cur.drag        = clamp_f32(std::parse_f32(&lp), 0.0f, 20.0f);
+                cur.restitution = clamp_f32(std::parse_f32(&lp), 0.0f, 0.98f);
+            }
+            else if (c::strcmp(&key[0], "KV") == 0)
+            {
+                u8 kb[SEA_KV_KEY_MAX];
+                u8 vb[SEA_KV_VAL_MAX];
+                if (_parse_token(&lp, &kb[0], SEA_KV_KEY_MAX) &&
+                    _parse_token(&lp, &vb[0], SEA_KV_VAL_MAX))
+                {
+                    entity_kv_set(&cur, &kb[0], &vb[0]);
+                }
+            }
+        }
+    }
+
+    c::free(copy);
+    return true;
+}
+
+//# Atomically save a .seaproj manifest to FPFS.
+bool project_save_fpfs(project_t *p, u8 *fpfs_path)
+{
+    if (!p || !fpfs_path || fpfs_path[0] != '/')
+    {
+        return false;
+    }
+    u32 slen = 0;
+    u8 *data = project_serialize(p, &slen);
+    if (!data || slen == 0)
+    {
+        if (data)
+        {
+            c::free(data);
+        }
+        return false;
+    }
+
+    u32 gen = c::fpfs_mount_generation();
+    u32 expected_lba = 0;
+    fpfs_dirent_t old;
+    if (c::fpfs_resolve_path(fpfs_path, 0, 0, (u8 *)&old) == 0)
+    {
+        if ((old.flags & FPFS_FLAG_DIR) != 0)
+        {
+            c::free(data);
+            return false;
+        }
+        expected_lba = old.start_lba;
+    }
+
+    i32 rc = c::fpfs_save_path_if(fpfs_path, data, slen, gen, expected_lba);
+    c::free(data);
+    if (rc == 0)
+    {
+        _copy_str_n(&p->project_path[0], SEA_SCENE_PATH_MAX, fpfs_path);
+        return true;
+    }
+    return false;
+}
+
+//# Load a .seaproj manifest from FPFS.
+bool project_load_fpfs(project_t *p, u8 *fpfs_path)
+{
+    if (!p || !fpfs_path || fpfs_path[0] == 0)
+    {
+        return false;
+    }
+    fpfs_dirent_t ent;
+    if (c::fpfs_resolve_path(fpfs_path, 0, 0, (u8 *)&ent) < 0)
+    {
+        return false;
+    }
+    if ((ent.flags & FPFS_FLAG_DIR) != 0 || ent.size == 0 || ent.size > 1048576)
+    {
+        return false;
+    }
+    u8 *buf = (u8 *)c::malloc((u64)ent.size + 1);
+    if (!buf)
+    {
+        return false;
+    }
+    i32 nread = c::fpfs_read((u8 *)&ent, buf, ent.size);
+    if (nread <= 0)
+    {
+        c::free(buf);
+        return false;
+    }
+    buf[nread] = 0;
+    bool ok = project_deserialize(p, buf, (u32)nread);
+    c::free(buf);
+    if (ok)
+    {
+        _copy_str_n(&p->project_path[0], SEA_SCENE_PATH_MAX, fpfs_path);
+    }
+    return ok;
+}
+
+/* ---- Generic Procgen Preview Callback Registry (Editor Procgen Panel) ---- */
+
+procgen_entry_t _procgen_reg[SEA_PROJ_MAX_PROCGENS];
+u32             _procgen_reg_count = 0;
+
+void _procgen_push_spawned(procgen_preview_ctx_t *pctx, u64 eh)
+{
+    if (!pctx || eh == 0)
+    {
+        return;
+    }
+    if (pctx->spawned_out && pctx->spawned_count < pctx->spawned_cap)
+    {
+        pctx->spawned_out[pctx->spawned_count] = eh;
+    }
+    pctx->spawned_count++;
+}
+
+//# Built-in generic seeded scatter preview generator (100% generic props using loaded cube/pyramid/sphere).
+void procgen_default_preview(u8 *ctx_raw, procgen_preview_ctx_t *pctx)
+{
+    if (!pctx || !pctx->world)
+    {
+        return;
+    }
+    rng_t rng;
+    rng_seed(&rng, pctx->seed, 11);
+
+    u8 *meshes[3];
+    meshes[0] = "mesh_cube";
+    meshes[1] = "mesh_pyramid";
+    meshes[2] = "mesh_sphere";
+    u8 *texs[3];
+    texs[0] = "tex_brick";
+    texs[1] = "tex_stone";
+    texs[2] = "tex_cyber";
+
+    for (i32 i = 0; i < 12; i++)
+    {
+        f32 px = rng_range_f32(&rng, -12.0f, 12.0f);
+        f32 pz = rng_range_f32(&rng, -12.0f, 12.0f);
+        f32 sy = rng_range_f32(&rng, 0.8f, 3.2f);
+        f32 sx = rng_range_f32(&rng, 0.8f, 2.2f);
+        i32 k  = rng_range_i32(&rng, 0, 2);
+        f32 py = (k == 1) ? 0.0f : (sy * 0.5f);
+        u64 eh = spawn_named(pctx->world, meshes[k], texs[k],
+                             vec3_f32(px, py, pz),
+                             vec3_f32(0.0f, rng_range_f32(&rng, 0.0f, TAU_F32), 0.0f),
+                             vec3_f32(sx, sy, sx), 0xFFFFFFFF);
+        if (eh != 0)
+        {
+            entity_t *e = entity_get(pctx->world, eh);
+            entity_set_archetype(e, "procgen_prop");
+            entity_set_collider(e, SEA_COL_AABB, vec3_f32(0.0f, 0.0f, 0.0f), false, SEA_LAYER_WORLD, SEA_LAYER_ALL);
+            e->flags = e->flags | SEA_ENT_CAST_SHADOW;
+            _procgen_push_spawned(pctx, eh);
+        }
+    }
+}
+
+//# Register a named procedural preview generator callback: void fn(u8 *ctx, sea::procgen_preview_ctx_t *pctx).
+bool register_procgen(u8 *name, u8 *fn, u8 *ctx = (u8 *)(0))
+{
+    if (!name || name[0] == 0 || !fn)
+    {
+        return false;
+    }
+    for (u32 i = 0; i < _procgen_reg_count; i++)
+    {
+        if (c::strcmp(&_procgen_reg[i].name[0], name) == 0)
+        {
+            _procgen_reg[i].fn  = fn;
+            _procgen_reg[i].ctx = ctx;
+            return true;
+        }
+    }
+    if (_procgen_reg_count >= SEA_PROJ_MAX_PROCGENS)
+    {
+        return false;
+    }
+    _copy_str_n(&_procgen_reg[_procgen_reg_count].name[0], 32, name);
+    _procgen_reg[_procgen_reg_count].fn  = fn;
+    _procgen_reg[_procgen_reg_count].ctx = ctx;
+    _procgen_reg_count++;
+    return true;
+}
+
+//# Total number of registered procgen preview generators (at least 1 via built-in default).
+u32 procgen_count()
+{
+    return (_procgen_reg_count > 0) ? _procgen_reg_count : 1;
+}
+
+//# Return display name of registered procgen generator at idx.
+u8 *procgen_name(u32 idx)
+{
+    if (_procgen_reg_count == 0)
+    {
+        return "DefaultScatter";
+    }
+    if (idx >= _procgen_reg_count)
+    {
+        idx = 0;
+    }
+    return &_procgen_reg[idx].name[0];
+}
+
+//# Run registered procgen generator at idx with seed into world; records spawned entity handles into out_handles.
+u32 procgen_run(u32 idx, world_t *w, asset_mgr_t *am, u64 seed, u64 *out_handles, u32 max_handles)
+{
+    if (!w)
+    {
+        return 0;
+    }
+    procgen_preview_ctx_t pctx;
+    pctx.world         = w;
+    pctx.assets        = am;
+    pctx.seed          = seed;
+    pctx.spawned_out   = out_handles;
+    pctx.spawned_count = 0;
+    pctx.spawned_cap   = max_handles;
+
+    if (_procgen_reg_count == 0)
+    {
+        procgen_default_preview((u8 *)(0), &pctx);
+        return pctx.spawned_count;
+    }
+    if (idx >= _procgen_reg_count)
+    {
+        idx = 0;
+    }
+    u8 *pfn = _procgen_reg[idx].fn;
+    if (pfn)
+    {
+        pfn(_procgen_reg[idx].ctx, &pctx);
+    }
+    return pctx.spawned_count;
+}
+
+} // namespace sea
+
+#endif

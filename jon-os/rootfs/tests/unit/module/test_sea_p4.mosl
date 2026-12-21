@@ -1,0 +1,491 @@
+// ================================================================
+// Sea 3D Engine Phase 4 Unit Tests
+//  - Mixer live voice params (gain/pan/pitch) + noise & sweep SFX
+//  - 3D Spatial Audio (attenuation, stereo pan, entity tracking, BGM crossfade)
+//  - Chunk Navgrid baking (walls + steep slopes), 8-dir A* (no corner cutting), LOS & steering
+//  - Gameplay Event Bus (FIFO ring, filtered/wildcard subscribers, unsubscribe, zero heap churn)
+//  - World-Stack Scene Transitions (push/pop overworld + chunk deltas + camera restoration)
+//  - Structured Run Save/Load (SEA_SAVE 1 version check, seed, clock, KVs, blobs, deltas, FPFS)
+//  - Compile verification of /projects/sea/demo.mosl alongside editor.mosl
+// ================================================================
+
+#include "/tests/unit/module/harness.mosl"
+#include "/lib/sea/sea.mosl"
+
+#define SEA_DEMO_NO_AUTORUN
+#include "/projects/sea/demo.mosl"
+
+_mod_start("SEA PHASE 4 AUDIO3D, NAV, EVENTS, WORLD STACK & SAVE IO");
+
+struct _p4_ev_spy_t {
+    u32 count;
+    u32 last_type;
+    u32 sum_tags;
+    f32 last_val_f;
+    i64 last_val_i;
+};
+
+void _p4_ev_cb(u8 *ctx, sea::game_event_t *ev)
+{
+    _p4_ev_spy_t *spy = (_p4_ev_spy_t *)ctx;
+    spy->count++;
+    spy->last_type  = ev->type;
+    spy->sum_tags   = spy->sum_tags + ev->tag;
+    spy->last_val_f = ev->val_f;
+    spy->last_val_i = ev->val_i;
+}
+
+void _p4_steep_height_cb(u8 *ctx, sea::height_query_t *q)
+{
+    /* Cliff band for x >= 6.0f */
+    if (q->x >= 6.0f)
+    {
+        q->out_y      = (q->x - 6.0f) * 2.5f;
+        q->out_normal = vec3_f32_normalize(vec3_f32(-2.5f, 1.0f, 0.0f));
+        q->hit        = 1;
+        return;
+    }
+    q->out_y      = 0.0f;
+    q->out_normal = vec3_f32(0.0f, 1.0f, 0.0f);
+    q->hit        = 1;
+}
+
+void _run_sea_phase4_tests()
+{
+    /* ------------------------------------------------------------
+     * 1. Mixer Live Params + Procedural Noise & Pitch-Sweep SFX
+     * ------------------------------------------------------------ */
+    _section("P4: MIXER LIVE PARAMS & PROCEDURAL SFX");
+
+    aot_mixer_t mx;
+    bool mx_ok = mixer_init(&mx, 48000, 16, false);
+    _check(mx_ok, "p4: offline mixer_init succeeds");
+
+    aot_sound_t s_noise;
+    aot_sound_t s_sweep;
+    aot_sound_t s_bgm1;
+    aot_sound_t s_bgm2;
+    c::memset((u8 *)&s_noise, 0, sizeof(aot_sound_t));
+    c::memset((u8 *)&s_sweep, 0, sizeof(aot_sound_t));
+    c::memset((u8 *)&s_bgm1,  0, sizeof(aot_sound_t));
+    c::memset((u8 *)&s_bgm2,  0, sizeof(aot_sound_t));
+
+    bool mk_noise = aot_sound_make_noise(&s_noise, 120, 48000, 12000, 0x1234, 0.35f);
+    bool mk_sweep = aot_sound_make_sweep(&s_sweep, 880, 220, 150, 48000, 14000, AOT_WAVE_TRI);
+    bool mk_bgm1  = aot_sound_make_tone(&s_bgm1, 220, 200, 48000, 10000, AOT_WAVE_TRI);
+    bool mk_bgm2  = aot_sound_make_tone(&s_bgm2, 330, 200, 48000, 10000, AOT_WAVE_SQUARE);
+
+    _check(mk_noise && s_noise.frames == 5760, "p4: aot_sound_make_noise generates expected frames");
+    _check(mk_sweep && s_sweep.frames == 7200, "p4: aot_sound_make_sweep generates expected frames");
+
+    u32 nz_noise = 0;
+    u32 nz_sweep = 0;
+    for (u32 i = 0; i < 512; i++)
+    {
+        if (s_noise.pcm[i] != 0)
+        {
+            nz_noise++;
+        }
+        if (s_sweep.pcm[i] != 0)
+        {
+            nz_sweep++;
+        }
+    }
+    _check(nz_noise > 256, "p4: noise clip has non-zero audio energy");
+    _check(nz_sweep > 256, "p4: pitch-sweep clip has non-zero audio energy");
+
+    /* Live gain / pan / pitch voice update */
+    u64 vh = mixer_play(&mx, &s_bgm1, 256, 0, true, 0);
+    _check(vh != 0, "p4: mixer_play returns valid voice handle");
+    _check(mixer_voice_set_params(&mx, vh, 256, 128, 2.0f), "p4: mixer_voice_set_params succeeds");
+
+    aot_voice_t *vp = (aot_voice_t *)pool_get(&mx.voices, vh);
+    _check(vp->pan_q8 == 128, "p4: live pan updated to full right");
+    _check(vp->step_fp == 131072, "p4: live pitch 2.0x doubled fixed-point step");
+
+    i16 mix_buf[256];
+    mixer_mix_block(&mx, &mix_buf[0], 128);
+    i64 energy_l = 0;
+    i64 energy_r = 0;
+    for (u32 f = 0; f < 128; f++)
+    {
+        i64 sl = (i64)mix_buf[f * 2];
+        i64 sr = (i64)mix_buf[f * 2 + 1];
+        energy_l = energy_l + ((sl < 0) ? -sl : sl);
+        energy_r = energy_r + ((sr < 0) ? -sr : sr);
+    }
+    _check(energy_l == 0, "p4: full-right pan yields zero left-channel energy");
+    _check(energy_r > 10000, "p4: full-right pan yields strong right-channel energy");
+    mixer_stop(&mx, vh);
+
+    /* ------------------------------------------------------------
+     * 2. 3D Spatial Audio (Attenuation, Stereo Pan, Entity Tracking, BGM Crossfade)
+     * ------------------------------------------------------------ */
+    _section("P4: 3D SPATIAL AUDIO & BGM CROSSFADE");
+
+    u32 g_near = 0;
+    u32 g_mid  = 0;
+    u32 g_far  = 0;
+    i32 p_r    = 0;
+    i32 p_l    = 0;
+    sea::audio3d_attenuate(vec3_f32(1.0f, 0.0f, 0.0f), 2.0f, 20.0f, 1.0f,
+                           vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 0.0f, 0.0f), &g_near, &p_r);
+    sea::audio3d_attenuate(vec3_f32(11.0f, 0.0f, 0.0f), 2.0f, 20.0f, 1.0f,
+                           vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 0.0f, 0.0f), &g_mid, &p_r);
+    sea::audio3d_attenuate(vec3_f32(-10.0f, 0.0f, 0.0f), 2.0f, 20.0f, 1.0f,
+                           vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 0.0f, 0.0f), &g_far, &p_l);
+    u32 g_out = 0;
+    i32 p_out = 0;
+    sea::audio3d_attenuate(vec3_f32(25.0f, 0.0f, 0.0f), 2.0f, 20.0f, 1.0f,
+                           vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 0.0f, 0.0f), &g_out, &p_out);
+
+    _check(g_near == 256, "p4: spatial gain is 256 inside min_dist");
+    _check(g_mid > 0 && g_mid < g_near, "p4: spatial gain rolls off smoothly with distance");
+    _check(g_out == 0, "p4: spatial gain is 0 beyond max_dist");
+    _check(p_r == 128, "p4: source directly right pans +128");
+    _check(p_l == -128, "p4: source directly left pans -128");
+
+    sea::world_t aw;
+    sea::world_init(&aw, 64);
+    sea::audio3d_t a3d;
+    _check(sea::audio3d_init(&a3d, &mx, (asset_mgr_t *)(0), 16), "p4: audio3d_init succeeds");
+
+    u64 snd_ent = sea::spawn_asset(&aw, 0, 0, vec3_f32(-8.0f, 0.0f, 0.0f),
+                                   vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+    sea::entity_set_name(sea::entity_get(&aw, snd_ent), "emitter");
+    u64 sh = sea::audio3d_play_entity(&a3d, &aw, snd_ent, &s_bgm1, 2.0f, 30.0f, 1.0f, 1.0f, true, 0);
+    _check(sh != 0, "p4: audio3d_play_entity spawns tracked source");
+
+    sea::audio3d_update(&a3d, &aw, vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 0.0f, 0.0f), 0.016f);
+    sea::audio3d_source_t *srcp = (sea::audio3d_source_t *)pool_get(&a3d.sources, sh);
+    aot_voice_t *sv = (aot_voice_t *)pool_get(&mx.voices, srcp->voice_h);
+    _check(sv->pan_q8 < -100, "p4: entity-tracked voice initially pans left");
+
+    /* Move entity to the right and update: stereo pan follows live */
+    sea::entity_get(&aw, snd_ent)->pos = vec3_f32(8.0f, 0.0f, 0.0f);
+    sea::world_update_transforms(&aw);
+    sea::audio3d_update(&a3d, &aw, vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 0.0f, 0.0f), 0.016f);
+    _check(sv->pan_q8 > 100, "p4: moving tracked entity flips voice pan right");
+
+    /* BGM crossfade test */
+    sea::audio3d_crossfade_bgm(&a3d, &s_bgm1, 1.0f, 0.0f, 0);
+    _check(a3d.bgm_cur_vh != 0, "p4: initial BGM starts immediately when fade=0");
+    u64 old_bgm = a3d.bgm_cur_vh;
+    sea::audio3d_crossfade_bgm(&a3d, &s_bgm2, 1.0f, 1.0f, 0);
+    _check(a3d.bgm_prev_vh == old_bgm && a3d.bgm_cur_vh != old_bgm, "p4: BGM crossfade holds prev + cur");
+    sea::audio3d_update(&a3d, &aw, vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 0.0f, 0.0f), 0.5f);
+    aot_voice_t *cv_mid = (aot_voice_t *)pool_get(&mx.voices, a3d.bgm_cur_vh);
+    aot_voice_t *pv_mid = (aot_voice_t *)pool_get(&mx.voices, a3d.bgm_prev_vh);
+    _check(cv_mid->gain_q8 >= 120 && cv_mid->gain_q8 <= 136, "p4: new BGM reaches ~50% at midpoint");
+    _check(pv_mid->gain_q8 >= 120 && pv_mid->gain_q8 <= 136, "p4: old BGM fades to ~50% at midpoint");
+    sea::audio3d_update(&a3d, &aw, vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 0.0f, 0.0f), 0.6f);
+    _check(a3d.bgm_prev_vh == 0, "p4: completed BGM crossfade stops and clears previous voice");
+
+    sea::audio3d_shutdown(&a3d);
+    sea::world_shutdown(&aw);
+    mixer_shutdown(&mx);
+    aot_sound_free(&s_noise);
+    aot_sound_free(&s_sweep);
+    aot_sound_free(&s_bgm1);
+    aot_sound_free(&s_bgm2);
+
+    /* ------------------------------------------------------------
+     * 3. Chunk Navgrid Baking, 8-Dir A* Pathfinding, LOS & Steering
+     * ------------------------------------------------------------ */
+    _section("P4: NAVGRID, BOUNDED A* PATHFINDING, LOS & STEERING");
+
+    sea::world_t nw;
+    sea::phys_world_t npw;
+    sea::nav_grid_t ng;
+    sea::world_init(&nw, 64);
+    sea::phys_init(&npw, 4.0f);
+    _check(sea::nav_init(&ng, 0.0f, 0.0f, 12, 12, 1.0f), "p4: nav_init 12x12 succeeds");
+
+    /* Place a solid wall at x=4..5, z=1..8 (leaves gap around z=0 and z=9..11) */
+    u64 wall_h = sea::spawn_asset(&nw, 0, 0, vec3_f32(4.5f, 1.5f, 4.5f),
+                                  vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+    sea::entity_t *we = sea::entity_get(&nw, wall_h);
+    sea::entity_set_name(we, "nav_wall");
+    we->flags       = we->flags | SEA_ENT_COLLIDABLE;
+    we->col_shape   = SEA_COL_AABB;
+    we->col_layer   = SEA_LAYER_WORLD;
+    we->col_extents = vec3_f32(0.5f, 1.5f, 3.5f);
+
+    /* Attach steep cliff callback at x >= 6.0f briefly to verify slope rejection */
+    sea::phys_set_heightfield(&npw, (u8 *)_p4_steep_height_cb, (u8 *)(0));
+    sea::nav_build_from_world(&ng, &npw, &nw, 0.70f, 0.35f, 1.7f, 0.45f);
+    _check(ng.cells[4 * 12 + 4] == SEA_NAV_BLOCKED,  "p4: wall cell baked as SEA_NAV_BLOCKED");
+    _check(ng.cells[4 * 12 + 8] == SEA_NAV_STEEP,    "p4: steep cliff cell baked as SEA_NAV_STEEP");
+    _check(ng.cells[4 * 12 + 1] == SEA_NAV_WALKABLE, "p4: open flat cell baked as SEA_NAV_WALKABLE");
+
+    /* Clear steep cliff so goal at (8.5, 4.5) is reachable around wall */
+    sea::phys_set_heightfield(&npw, (u8 *)(0), (u8 *)(0));
+    sea::nav_build_from_world(&ng, &npw, &nw, 0.70f, 0.35f, 1.7f, 0.45f);
+
+    vec3_f32_t path[64];
+    u32 plen = sea::nav_find_path(&ng, vec3_f32(1.5f, 0.0f, 4.5f), vec3_f32(8.5f, 0.0f, 4.5f),
+                                  &path[0], 64, 512, false);
+    _check(plen >= 5, "p4: A* routes around wall obstacle cleanly");
+
+    bool all_walkable = true;
+    bool no_corner_cut = true;
+    for (u32 i = 0; i < plen; i++)
+    {
+        i32 px = 0;
+        i32 pz = 0;
+        sea::nav_world_to_cell(&ng, path[i].x, path[i].z, &px, &pz);
+        if (!sea::nav_is_walkable(&ng, px, pz))
+        {
+            all_walkable = false;
+        }
+        if (i > 0)
+        {
+            i32 ox = 0;
+            i32 oz = 0;
+            sea::nav_world_to_cell(&ng, path[i - 1].x, path[i - 1].z, &ox, &oz);
+            i32 ddx = px - ox;
+            i32 ddz = pz - oz;
+            if (ddx != 0 && ddz != 0)
+            {
+                if (!sea::nav_is_walkable(&ng, ox + ddx, oz) || !sea::nav_is_walkable(&ng, ox, oz + ddz))
+                {
+                    no_corner_cut = false;
+                }
+            }
+        }
+    }
+    _check(all_walkable, "p4: every A* waypoint lies on a walkable cell");
+    _check(no_corner_cut, "p4: A* never cuts diagonally across blocked corners");
+
+    /* LOS & steering checks */
+    _check(!sea::nav_has_los(&npw, &nw, vec3_f32(1.5f, 1.0f, 4.5f), vec3_f32(8.5f, 1.0f, 4.5f)),
+           "p4: nav_has_los returns false through solid wall");
+    _check(sea::nav_has_los(&npw, &nw, vec3_f32(1.5f, 1.0f, 10.5f), vec3_f32(8.5f, 1.0f, 10.5f)),
+           "p4: nav_has_los returns true across open corridor");
+
+    vec3_f32_t sv_seek = sea::nav_steer_toward(vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(10.0f, 0.0f, 0.0f), 5.0f);
+    _check(sv_seek.x > 4.9f && abs_f32(sv_seek.z) < 0.1f, "p4: nav_steer_toward seeks target at speed");
+    vec3_f32_t sv_avoid = sea::nav_steer_toward(vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(10.0f, 0.0f, 0.0f), 5.0f,
+                                                vec3_f32(0.0f, 0.0f, 0.5f), 2.0f, true);
+    _check(sv_avoid.z < -1.0f, "p4: nav_steer_toward pushes away from nearby hazard");
+
+    /* Nav debug draw clips safely onto an offscreen canvas */
+    canvas_t *dbg_cv = (canvas_t *)c::canvas_create(0, 0, 64, 48, 0);
+    c::canvas_fill_rect((u8 *)dbg_cv, 0, 0, 64, 48, 0xFF000000);
+    gfx_camera_f32_t dbg_cam;
+    gfx_camera_f32_init(&dbg_cam, vec3_f32(6.0f, 10.0f, 16.0f), 60.0f, 64.0f / 48.0f, 0.1f, 100.0f);
+    dbg_cam.pitch = -0.6f;
+    gfx_camera_f32_update_vectors(&dbg_cam);
+    mat4_f32_t dbg_vp;
+    gfx_camera_f32_get_vp(&dbg_cam, &dbg_vp);
+    sea::nav_debug_draw(dbg_cv, &ng, &dbg_vp, 0, 0, 64, 48);
+    u32 dbg_lit = 0;
+    for (u32 y = 0; y < 48; y++)
+    {
+        for (u32 x = 0; x < 64; x++)
+        {
+            if (dbg_cv->buf[y * dbg_cv->stride + x] != 0xFF000000)
+            {
+                dbg_lit++;
+            }
+        }
+    }
+    _check(dbg_lit > 0, "p4: nav_debug_draw renders blocked cell markers into viewport");
+    c::canvas_free((u8 *)dbg_cv);
+
+    sea::nav_shutdown(&ng);
+    sea::phys_shutdown(&npw);
+    sea::world_shutdown(&nw);
+
+    /* ------------------------------------------------------------
+     * 4. Gameplay Event Bus (FIFO, Filtered/Wildcard Subs, Unsub, Poll)
+     * ------------------------------------------------------------ */
+    _section("P4: GAMEPLAY EVENT BUS");
+
+    sea::event_bus_t bus;
+    sea::events_init(&bus);
+
+    _p4_ev_spy_t spy_all;
+    _p4_ev_spy_t spy_snd;
+    c::memset((u8 *)&spy_all, 0, sizeof(_p4_ev_spy_t));
+    c::memset((u8 *)&spy_snd, 0, sizeof(_p4_ev_spy_t));
+
+    u32 sub_all = sea::events_subscribe(&bus, 0, (u8 *)_p4_ev_cb, (u8 *)&spy_all);
+    u32 sub_snd = sea::events_subscribe(&bus, SEA_EV_SOUND, (u8 *)_p4_ev_cb, (u8 *)&spy_snd);
+    _check(sub_all != 0 && sub_snd != 0 && sub_all != sub_snd, "p4: events_subscribe returns unique ids");
+
+    sea::events_emit_sound(&bus, 11, vec3_f32(1.0f, 2.0f, 3.0f), 18.0f, 0.9f, 10);
+    sea::events_emit_damage(&bus, 11, 22, 25.0f, vec3_f32(0.0f, 1.0f, 0.0f), 20);
+    sea::events_emit_time_skip(&bus, 480.0f, 7, 30);
+
+    u32 disp = sea::events_dispatch(&bus);
+    _check(disp == 3, "p4: events_dispatch processes all 3 queued events");
+    _check(spy_all.count == 3, "p4: wildcard subscriber received all 3 events");
+    _check(spy_all.sum_tags == 60, "p4: wildcard subscriber received events with exact tags");
+    _check(spy_all.last_type == SEA_EV_TIME_SKIP, "p4: events dispatched in FIFO order");
+    _check(spy_all.last_val_i == 7, "p4: time-skip result_code preserved");
+    _check(spy_snd.count == 1, "p4: filtered subscriber only received SEA_EV_SOUND");
+
+    _check(sea::events_unsubscribe(&bus, sub_snd), "p4: events_unsubscribe removes subscriber");
+    sea::events_emit_sound(&bus, 11, vec3_f32(0.0f, 0.0f, 0.0f), 10.0f, 1.0f, 99);
+    sea::events_dispatch(&bus);
+    _check(spy_snd.count == 1, "p4: unsubscribed handler stops receiving events");
+    _check(spy_all.count == 4, "p4: remaining subscriber still receives events");
+
+    /* Poll test */
+    sea::events_emit_interact(&bus, 5, 9, vec3_f32(2.0f, 0.0f, 4.0f), 77);
+    sea::game_event_t polled;
+    _check(sea::events_poll(&bus, &polled), "p4: events_poll pops queued event");
+    _check(polled.type == SEA_EV_INTERACT, "p4: polled event type matches");
+    _check(polled.tag == 77, "p4: polled event tag matches");
+    _check(!sea::events_poll(&bus, &polled), "p4: events_poll returns false when empty");
+
+    /* ------------------------------------------------------------
+     * 5. World-Stack Scene Transitions (Overworld <-> Sub-level)
+     * ------------------------------------------------------------ */
+    _section("P4: WORLD-STACK SCENE TRANSITIONS");
+
+    sea::world_t sw;
+    sea::world_init(&sw, 64);
+    gfx_camera_f32_t scam;
+    gfx_camera_f32_init(&scam, vec3_f32(12.0f, 3.0f, -8.0f), 65.0f, 1.5f, 0.1f, 200.0f);
+    scam.yaw = 0.75f;
+    gfx_camera_f32_update_vectors(&scam);
+
+    u64 ow_ent = sea::spawn_asset(&sw, 0, 0, vec3_f32(10.0f, 0.0f, -5.0f),
+                                  vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+    sea::entity_t *owe = sea::entity_get(&sw, ow_ent);
+    sea::entity_set_name(owe, "overworld_house");
+    sea::entity_kv_set(owe, "loot_state", "opened");
+
+    sea::chunk_mgr_t scm;
+    sea::chunks_init(&scm, 32.0f, 1, 4);
+    scm.origin_offset = vec3_f32(128.0f, 0.0f, -64.0f);
+    sea::delta_store_set(&scm.deltas, 3, -2, 42, 7, 999, 1.5f, 0x3);
+
+    sea::world_stack_t ws;
+    sea::world_stack_init(&ws);
+    _check(sea::world_stack_push(&ws, "overworld", &sw, &scam, &scm), "p4: world_stack_push saves overworld");
+    _check(sea::world_stack_depth(&ws) == 1, "p4: world_stack depth is 1 after push");
+    _check(c::strcmp(sea::world_stack_peek_label(&ws), "overworld") == 0, "p4: peek label matches");
+
+    /* Enter completely different sub-level scene and mutate chunk manager + camera */
+    sea::world_clear(&sw);
+    u64 sub_ent = sea::spawn_asset(&sw, 0, 0, vec3_f32(0.0f, 0.0f, 0.0f),
+                                   vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+    sea::entity_set_name(sea::entity_get(&sw, sub_ent), "sublevel_cell");
+    scam.pos = vec3_f32(0.0f, 1.7f, 0.0f);
+    scm.origin_offset = vec3_f32(0.0f, 0.0f, 0.0f);
+    sea::delta_store_clear(&scm.deltas);
+
+    /* Pop restores overworld entities, KVs, camera, origin offset, and chunk deltas! */
+    _check(sea::world_stack_pop(&ws, &sw, &scam, &scm), "p4: world_stack_pop restores overworld");
+    _check(sea::world_stack_depth(&ws) == 0, "p4: world_stack depth returns to 0");
+    _check(abs_f32(scam.pos.x - 12.0f) < 0.05f, "p4: camera X restored after pop");
+    _check(abs_f32(scm.origin_offset.x - 128.0f) < 0.05f, "p4: chunk origin_offset restored after pop");
+
+    sea::chunk_delta_t rd;
+    _check(sea::delta_store_get(&scm.deltas, 3, -2, 42, 7, &rd) && rd.val_i == 999,
+           "p4: chunk deltas restored intact after pop");
+
+    bool found_house = false;
+    for (u32 i = 1; i < sw.ents.top; i++)
+    {
+        if ((sw.ents.gen[i] & 1) == 0)
+        {
+            continue;
+        }
+        sea::entity_t *e = (sea::entity_t *)pool_at(&sw.ents, i);
+        if (c::strcmp(&e->name[0], "overworld_house") == 0 &&
+            c::strcmp(sea::entity_kv_get(e, "loot_state", ""), "opened") == 0)
+        {
+            found_house = true;
+        }
+    }
+    _check(found_house, "p4: overworld entity + KV restored after sub-level pop");
+
+    sea::world_stack_shutdown(&ws);
+    sea::chunks_shutdown(&scm, &sw);
+    sea::world_shutdown(&sw);
+
+    /* ------------------------------------------------------------
+     * 6. Structured Run Save/Load (Version Check, Blobs, KVs, Deltas, FPFS)
+     * ------------------------------------------------------------ */
+    _section("P4: RUN SAVE/LOAD SERIALIZER & ATOMIC FPFS");
+
+    sea::save_doc_t sdoc;
+    sea::save_init(&sdoc);
+    sdoc.world_seed        = 0xDEADBEEFCAFE1234;
+    sdoc.clock.day         = 4;
+    sdoc.clock.day_of_week = 2;
+    sdoc.clock.minutes     = 1325.5f;
+    sdoc.player_pos        = vec3_f32(44.25f, 2.5f, -19.75f);
+    sdoc.player_yaw        = 1.25f;
+    sdoc.player_pitch      = -0.15f;
+    sdoc.origin_offset     = vec3_f32(256.0f, 0.0f, -128.0f);
+    c::memcpy(&sdoc.active_scene[0], "/projects/sea/assets/starter.scene", 35);
+
+    sea::save_set_kv(&sdoc, "mode", "survival");
+    sea::save_set_i64(&sdoc, "score", 4200);
+    sea::save_set_f32(&sdoc, "stamina", 78.5f);
+
+    u8 raw_blob[16];
+    for (u32 i = 0; i < 16; i++)
+    {
+        raw_blob[i] = (u8)(0xA0 + i * 3);
+    }
+    _check(sea::save_set_blob(&sdoc, "inv_bin", &raw_blob[0], 16), "p4: save_set_blob succeeds");
+    sea::delta_store_set(&sdoc.deltas, -5, 9, 101, 2, -77, 3.25f, 0x0F);
+
+    /* Atomic FPFS write + read round-trip */
+    u8 *save_path = "/tmp_sea_p4_test.seasave";
+    _check(sea::save_write_fpfs(&sdoc, save_path), "p4: save_write_fpfs atomic write succeeds");
+
+    sea::save_doc_t ldoc;
+    sea::save_init(&ldoc);
+    _check(sea::save_read_fpfs(&ldoc, save_path), "p4: save_read_fpfs loads saved file");
+    _check(ldoc.world_seed == 0xDEADBEEFCAFE1234, "p4: 64-bit world_seed round-trips bit-exact");
+    _check(ldoc.clock.day == 4, "p4: clock day round-trips");
+    _check(abs_f32(ldoc.clock.minutes - 1325.5f) < 0.05f, "p4: clock minutes round-trips");
+    _check(abs_f32(ldoc.player_pos.x - 44.25f) < 0.05f, "p4: player_pos round-trips");
+    _check(abs_f32(ldoc.origin_offset.z - (-128.0f)) < 0.05f, "p4: origin_offset round-trips");
+    _check(c::strcmp(&ldoc.active_scene[0], "/projects/sea/assets/starter.scene") == 0,
+           "p4: active_scene path round-trips");
+    _check(c::strcmp(sea::save_get_kv(&ldoc, "mode", ""), "survival") == 0, "p4: string KV round-trips");
+    _check(sea::save_get_i64(&ldoc, "score", 0) == 4200, "p4: i64 KV round-trips");
+    _check(abs_f32(sea::save_get_f32(&ldoc, "stamina", 0.0f) - 78.5f) < 0.05f, "p4: f32 KV round-trips");
+
+    u32 bsz = 0;
+    u8 *loaded_blob = sea::save_get_blob(&ldoc, "inv_bin", &bsz);
+    bool blob_ok = (loaded_blob != (u8 *)(0) && bsz == 16);
+    for (u32 i = 0; i < 16 && blob_ok; i++)
+    {
+        if (loaded_blob[i] != raw_blob[i])
+        {
+            blob_ok = false;
+        }
+    }
+    _check(blob_ok, "p4: hex-encoded binary blob round-trips byte-exact");
+
+    sea::chunk_delta_t ldelta;
+    _check(sea::delta_store_get(&ldoc.deltas, -5, 9, 101, 2, &ldelta) && ldelta.val_i == -77 && ldelta.flags == 0x0F,
+           "p4: chunk delta store round-trips through save file");
+
+    /* Version rejection check */
+    u8 *bad_ver = "SEA_SAVE 99\nSEED 0x1\n";
+    _check(!sea::save_deserialize(&ldoc, bad_ver, (u32)c::strlen(bad_ver)),
+           "p4: save_deserialize rejects incompatible future version cleanly");
+
+    /* Clean up temporary test file on FPFS */
+    fpfs_dirent_t rdir;
+    if (c::fpfs_resolve_path("/", 0, 0, (u8 *)&rdir) == 0)
+    {
+        c::fpfs_delete(rdir.start_lba, rdir.size / 512, "tmp_sea_p4_test.seasave");
+    }
+
+    sea::save_shutdown(&sdoc);
+    sea::save_shutdown(&ldoc);
+}
+
+_run_sea_phase4_tests();
+_mod_end();

@@ -1,0 +1,1284 @@
+/*************************************************************************************//*
+/
+/  Sea 3D Data-Driven Gameplay Actions, Triggers, Doors, Switches & Inventory
+/   - Quake / Dark-Engine style entity interactions driven purely by entity archetype + KV
+/   - Built directly over sea::world_t, sea::phys_world_t, sea::event_bus_t,
+/     sea::audio3d_t, sea::world_stack_t, sea::project_t, and sea::save_doc_t
+/   - Zero per-frame heap allocations; works identically in Editor F5 PLAY and standalone
+/
+/  Supported Entity Archetypes & KV Keys:
+/    door       : axis (y|x|z|ry), dist (2.8), speed (3.5), locked (<item>),
+/                 state (0|1), no_direct (0|1), auto_close (sec), sfx, prompt
+/    switch     : target (name or a,b,c), mode (toggle|open|close|once),
+/                 locked (<item>), consume (0|1), sfx, prompt, fired (0|1)
+/    trigger    : is_trigger=1, target (name or a,b,c), mode (open|toggle|close),
+/                 on_exit (close|toggle|""), once (0|1), msg, sfx
+/    pickup     : item (<id>), amount (1), heal (0), auto (0|1), sfx, prompt
+/    portal     : scene (/path.scene or "pop"), warp_to (<ent_name>),
+/                 locked (<item>), touch (0|1), sfx, prompt
+/    sign       : title (<heading>), text (<message>), prompt
+/    spawn      : prefab (<prefab_name>), clone (<ent_name>), sfx
+/    light_ctrl : (or any SEA_ENT_HAS_LIGHT entity) toggled on/off when targeted
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_SEA_ACTIONS
+#define MOSL_SEA_ACTIONS
+
+#include "/lib/sea/events.mosl"
+#include "/lib/sea/audio3d.mosl"
+#include "/lib/sea/project.mosl"
+#include "/lib/sea/world_stack.mosl"
+#include "/lib/sea/save_io.mosl"
+#include "/lib/sea/runtime.mosl"
+
+#define SEA_ACT_MAX_INV       32
+#define SEA_ACT_MAX_DOORS     64
+#define SEA_ACT_MAX_OVERLAPS  16
+#define SEA_ACT_MAX_FLAGS     32
+
+#define SEA_DOOR_AXIS_Y       0
+#define SEA_DOOR_AXIS_X       1
+#define SEA_DOOR_AXIS_Z       2
+#define SEA_DOOR_AXIS_ROT_Y   3
+
+/* Gameplay action custom event IDs on sea::event_bus_t */
+#define SEA_EV_ACT_DOOR       (SEA_EV_USER_BASE + 1)
+#define SEA_EV_ACT_SWITCH     (SEA_EV_USER_BASE + 2)
+#define SEA_EV_ACT_PICKUP     (SEA_EV_USER_BASE + 3)
+#define SEA_EV_ACT_PORTAL     (SEA_EV_USER_BASE + 4)
+#define SEA_EV_ACT_SIGN       (SEA_EV_USER_BASE + 5)
+
+namespace sea
+{
+
+struct inv_item_t {
+    u8  name[32];
+    i32 count;
+    u32 _pad;
+};
+
+struct inventory_t {
+    inv_item_t items[SEA_ACT_MAX_INV];
+    u32        count;
+    u32        _pad;
+};
+
+struct door_track_t {
+    u64        ent_h;
+    vec3_f32_t base_pos;
+    vec3_f32_t base_rot;
+    f32        open_t;
+    f32        target_t;
+    f32        dist;
+    f32        speed;
+    f32        auto_close;
+    f32        auto_timer;
+    u8         axis;
+    u8         open;
+    u8         active;
+    u8         _pad;
+};
+
+struct action_flag_t {
+    u8  name[32];
+    i64 val;
+};
+
+struct action_sys_t {
+    event_bus_t    bus;
+    audio3d_t     *aud;
+    world_stack_t *wstack;
+    project_t     *proj;
+
+    inventory_t    inv;
+    door_track_t   doors[SEA_ACT_MAX_DOORS];
+    u32            door_count;
+    u32            _pad0;
+
+    u64            prev_triggers[SEA_ACT_MAX_OVERLAPS];
+    u32            prev_trigger_count;
+    u32            _pad1;
+
+    action_flag_t  flags[SEA_ACT_MAX_FLAGS];
+    u32            flag_count;
+    u32            _pad2;
+
+    f32            player_hp;
+    f32            player_max_hp;
+    f32            interact_range;
+    u32            _pad3;
+
+    u64            hover_ent_h;
+    u8             hover_prompt[64];
+    u8             toast_msg[96];
+    f32            toast_timer;
+    u32            _pad4;
+
+    u8             sign_title[48];
+    u8             sign_body[192];
+    bool           sign_open;
+    bool           scene_changed;
+    u8             _pad5[2];
+};
+
+/* ---- String & Entity Helpers ---- */
+
+void _act_pretty_text(u8 *dst, u32 cap, u8 *src)
+{
+    if (!dst || cap == 0) { return; }
+    if (!src)
+    {
+        dst[0] = 0;
+        return;
+    }
+    u32 i = 0;
+    while (i + 1 < cap && src[i] != 0)
+    {
+        dst[i] = (src[i] == '_') ? ' ' : src[i];
+        i++;
+    }
+    dst[i] = 0;
+}
+
+//# Find the first active entity matching name (exact match); returns 0 if not found.
+u64 entity_find_by_name(world_t *w, u8 *name)
+{
+    if (!w || !name || name[0] == 0)
+    {
+        return 0;
+    }
+    for (u32 i = 1; i < w->ents.top; i++)
+    {
+        if ((w->ents.gen[i] & 1) == 0)
+        {
+            continue;
+        }
+        entity_t *e = (entity_t *)pool_at(&w->ents, i);
+        if (c::strcmp(&e->name[0], name) == 0)
+        {
+            return ((u64)w->ents.gen[i] << 32) | (u64)i;
+        }
+    }
+    return 0;
+}
+
+//# Find the first active entity matching archetype (exact match); returns 0 if not found.
+u64 entity_find_by_arch(world_t *w, u8 *arch)
+{
+    if (!w || !arch || arch[0] == 0)
+    {
+        return 0;
+    }
+    for (u32 i = 1; i < w->ents.top; i++)
+    {
+        if ((w->ents.gen[i] & 1) == 0)
+        {
+            continue;
+        }
+        entity_t *e = (entity_t *)pool_at(&w->ents, i);
+        if (c::strcmp(&e->archetype[0], arch) == 0)
+        {
+            return ((u64)w->ents.gen[i] << 32) | (u64)i;
+        }
+    }
+    return 0;
+}
+
+/* ---- Shared Starter Primitive Mesh/Tex/SFX Assets ---- */
+
+//# Register standard Sea primitive meshes, procedural textures, and action SFX into am (skips existing names).
+void actions_register_default_assets(asset_mgr_t *am)
+{
+    if (!am)
+    {
+        return;
+    }
+    if (assets_id(am, "tex_floor") == 0)
+    {
+        assets_push_tex(am, "tex_floor", gfx::tex_checker(64, 64, 16, gfx_rgb(70, 78, 96), gfx_rgb(46, 52, 66)));
+    }
+    if (assets_id(am, "tex_brick") == 0)
+    {
+        assets_push_tex(am, "tex_brick", gfx::tex_brick(64, 64));
+    }
+    if (assets_id(am, "tex_stone") == 0)
+    {
+        assets_push_tex(am, "tex_stone", gfx::tex_stone(64, 64));
+    }
+    if (assets_id(am, "tex_cyber") == 0)
+    {
+        assets_push_tex(am, "tex_cyber", gfx::tex_grid(64, 64, gfx_rgb(18, 34, 56), gfx_rgb(70, 220, 255)));
+    }
+    if (assets_id(am, "mesh_floor") == 0)
+    {
+        assets_push_mesh(am, "mesh_floor", sea::mesh_plane(32.0f, 32.0f, 8, 8, 2.0f));
+    }
+    if (assets_id(am, "mesh_cube") == 0)
+    {
+        assets_push_mesh(am, "mesh_cube", sea::mesh_cube());
+    }
+    if (assets_id(am, "mesh_pyramid") == 0)
+    {
+        assets_push_mesh(am, "mesh_pyramid", sea::mesh_pyramid());
+    }
+    if (assets_id(am, "mesh_sphere") == 0)
+    {
+        assets_push_mesh(am, "mesh_sphere", sea::mesh_sphere(14, 10));
+    }
+
+    aot_sound_t sfx;
+    if (assets_id(am, "sfx_switch") == 0 && aot_sound_make_tone(&sfx, 520, 75, 48000, 6200, AOT_WAVE_SQUARE))
+    {
+        assets_push_sound(am, "sfx_switch", &sfx);
+    }
+    if (assets_id(am, "sfx_door") == 0 && aot_sound_make_tone(&sfx, 180, 220, 48000, 5600, AOT_WAVE_TRI))
+    {
+        assets_push_sound(am, "sfx_door", &sfx);
+    }
+    if (assets_id(am, "sfx_pickup") == 0 && aot_sound_make_tone(&sfx, 780, 110, 48000, 6400, AOT_WAVE_TRI))
+    {
+        assets_push_sound(am, "sfx_pickup", &sfx);
+    }
+    if (assets_id(am, "sfx_locked") == 0 && aot_sound_make_tone(&sfx, 140, 130, 48000, 5800, AOT_WAVE_SQUARE))
+    {
+        assets_push_sound(am, "sfx_locked", &sfx);
+    }
+    if (assets_id(am, "sfx_portal") == 0 && aot_sound_make_tone(&sfx, 440, 260, 48000, 6000, AOT_WAVE_TRI))
+    {
+        assets_push_sound(am, "sfx_portal", &sfx);
+    }
+}
+
+/* ---- Inventory API ---- */
+
+void inv_clear(inventory_t *inv)
+{
+    if (!inv) { return; }
+    c::memset((u8 *)inv, 0, sizeof(inventory_t));
+}
+
+i32 inv_count(inventory_t *inv, u8 *name)
+{
+    if (!inv || !name || name[0] == 0) { return 0; }
+    for (u32 i = 0; i < inv->count && i < SEA_ACT_MAX_INV; i++)
+    {
+        if (c::strcmp(&inv->items[i].name[0], name) == 0)
+        {
+            return inv->items[i].count;
+        }
+    }
+    return 0;
+}
+
+bool inv_has(inventory_t *inv, u8 *name)
+{
+    return inv_count(inv, name) > 0;
+}
+
+bool inv_add(inventory_t *inv, u8 *name, i32 qty = 1)
+{
+    if (!inv || !name || name[0] == 0 || qty <= 0) { return false; }
+    for (u32 i = 0; i < inv->count && i < SEA_ACT_MAX_INV; i++)
+    {
+        if (c::strcmp(&inv->items[i].name[0], name) == 0)
+        {
+            inv->items[i].count = inv->items[i].count + qty;
+            return true;
+        }
+    }
+    if (inv->count >= SEA_ACT_MAX_INV) { return false; }
+    _copy_str_n(&inv->items[inv->count].name[0], 32, name);
+    inv->items[inv->count].count = qty;
+    inv->count++;
+    return true;
+}
+
+bool inv_remove(inventory_t *inv, u8 *name, i32 qty = 1)
+{
+    if (!inv || !name || name[0] == 0 || qty <= 0) { return false; }
+    for (u32 i = 0; i < inv->count && i < SEA_ACT_MAX_INV; i++)
+    {
+        if (c::strcmp(&inv->items[i].name[0], name) == 0)
+        {
+            if (inv->items[i].count < qty) { return false; }
+            inv->items[i].count = inv->items[i].count - qty;
+            if (inv->items[i].count <= 0)
+            {
+                for (u32 j = i; j + 1 < inv->count; j++)
+                {
+                    inv->items[j] = inv->items[j + 1];
+                }
+                inv->count--;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+/* ---- Named World Flags ---- */
+
+bool actions_flag_set(action_sys_t *as, u8 *name, i64 val)
+{
+    if (!as || !name || name[0] == 0) { return false; }
+    for (u32 i = 0; i < as->flag_count && i < SEA_ACT_MAX_FLAGS; i++)
+    {
+        if (c::strcmp(&as->flags[i].name[0], name) == 0)
+        {
+            as->flags[i].val = val;
+            return true;
+        }
+    }
+    if (as->flag_count >= SEA_ACT_MAX_FLAGS) { return false; }
+    _copy_str_n(&as->flags[as->flag_count].name[0], 32, name);
+    as->flags[as->flag_count].val = val;
+    as->flag_count++;
+    return true;
+}
+
+i64 actions_flag_get(action_sys_t *as, u8 *name, i64 fallback = 0)
+{
+    if (!as || !name || name[0] == 0) { return fallback; }
+    for (u32 i = 0; i < as->flag_count && i < SEA_ACT_MAX_FLAGS; i++)
+    {
+        if (c::strcmp(&as->flags[i].name[0], name) == 0)
+        {
+            return as->flags[i].val;
+        }
+    }
+    return fallback;
+}
+
+/* ---- Toast & Sound Helpers ---- */
+
+void actions_toast(action_sys_t *as, u8 *msg, f32 dur = 2.6f)
+{
+    if (!as || !msg) { return; }
+    _copy_str_n(&as->toast_msg[0], 96, msg);
+    as->toast_timer = (dur > 0.1f) ? dur : 2.0f;
+}
+
+void _act_play_sfx(action_sys_t *as, runtime_t *rt, u8 *sfx_name, u8 *fallback, vec3_f32_t pos)
+{
+    u8 *nm = (sfx_name && sfx_name[0] != 0) ? sfx_name : fallback;
+    if (!nm || nm[0] == 0) { return; }
+    if (as && as->aud)
+    {
+        audio3d_play_at_named(as->aud, nm, pos, 2.0f, 22.0f, 1.0f);
+    }
+    else if (rt && rt->assets)
+    {
+        assets_play_named(rt->assets, nm, 180, 0, false);
+    }
+}
+
+void _act_emit(action_sys_t *as, u32 type, u64 src_h, u64 dst_h, vec3_f32_t pos, i64 val_i)
+{
+    if (!as) { return; }
+    game_event_t ev;
+    c::memset((u8 *)&ev, 0, sizeof(game_event_t));
+    ev.type      = type;
+    ev.src_ent_h = src_h;
+    ev.dst_ent_h = dst_h;
+    ev.pos       = pos;
+    ev.val_i     = val_i;
+    events_post(&as->bus, &ev);
+}
+
+/* ---- Lifecycle & Scene Sync ---- */
+
+//# Initialize a data-driven gameplay action system over optional 3D audio, world stack, and project.
+void actions_init(action_sys_t *as, audio3d_t *aud = (audio3d_t *)(0),
+                  world_stack_t *wstack = (world_stack_t *)(0),
+                  project_t *proj = (project_t *)(0))
+{
+    if (!as) { return; }
+    c::memset((u8 *)as, 0, sizeof(action_sys_t));
+    events_init(&as->bus);
+    as->aud            = aud;
+    as->wstack         = wstack;
+    as->proj           = proj;
+    as->player_hp      = 100.0f;
+    as->player_max_hp  = 100.0f;
+    as->interact_range = 3.6f;
+}
+
+u8 _parse_door_axis(u8 *s)
+{
+    if (!s || s[0] == 0) { return SEA_DOOR_AXIS_Y; }
+    if (c::strcmp(s, "x") == 0 || c::strcmp(s, "X") == 0)   { return SEA_DOOR_AXIS_X; }
+    if (c::strcmp(s, "z") == 0 || c::strcmp(s, "Z") == 0)   { return SEA_DOOR_AXIS_Z; }
+    if (c::strcmp(s, "ry") == 0 || c::strcmp(s, "RY") == 0) { return SEA_DOOR_AXIS_ROT_Y; }
+    return SEA_DOOR_AXIS_Y;
+}
+
+void _door_apply_pose(entity_t *e, door_track_t *d)
+{
+    if (!e || !d) { return; }
+    f32 o = d->open_t * d->dist;
+    e->pos = d->base_pos;
+    e->rot = d->base_rot;
+    if (d->axis == SEA_DOOR_AXIS_Y)
+    {
+        e->pos.y = d->base_pos.y + o;
+    }
+    else if (d->axis == SEA_DOOR_AXIS_X)
+    {
+        e->pos.x = d->base_pos.x + o;
+    }
+    else if (d->axis == SEA_DOOR_AXIS_Z)
+    {
+        e->pos.z = d->base_pos.z + o;
+    }
+    else if (d->axis == SEA_DOOR_AXIS_ROT_Y)
+    {
+        e->rot.y = d->base_rot.y + o;
+    }
+}
+
+//# Scan world for all "door" entities and reset trigger overlap tracking (call after loading/switching scenes).
+u32 actions_sync_scene(action_sys_t *as, world_t *w)
+{
+    if (!as || !w) { return 0; }
+    as->door_count         = 0;
+    as->prev_trigger_count = 0;
+    as->hover_ent_h        = 0;
+    as->hover_prompt[0]    = 0;
+
+    for (u32 i = 1; i < w->ents.top && as->door_count < SEA_ACT_MAX_DOORS; i++)
+    {
+        if ((w->ents.gen[i] & 1) == 0) { continue; }
+        entity_t *e = (entity_t *)pool_at(&w->ents, i);
+        if (c::strcmp(&e->archetype[0], "door") == 0)
+        {
+            door_track_t *d = &as->doors[as->door_count];
+            c::memset((u8 *)d, 0, sizeof(door_track_t));
+            d->ent_h      = ((u64)w->ents.gen[i] << 32) | (u64)i;
+            d->base_pos   = e->pos;
+            d->base_rot   = e->rot;
+            d->axis       = _parse_door_axis(entity_kv_get(e, "axis", "y"));
+            f32 def_dist  = (d->axis == SEA_DOOR_AXIS_ROT_Y) ? 1.5708f : 2.8f;
+            d->dist       = entity_kv_get_f32(e, "dist", def_dist);
+            d->speed      = entity_kv_get_f32(e, "speed", 2.5f);
+            if (d->speed < 0.2f) { d->speed = 2.5f; }
+            d->auto_close = entity_kv_get_f32(e, "auto_close", 0.0f);
+            i64 st        = entity_kv_get_i64(e, "state", 0);
+            d->open       = (st != 0) ? 1 : 0;
+            d->open_t     = (st != 0) ? 1.0f : 0.0f;
+            d->target_t   = d->open_t;
+            d->active     = 1;
+            if (st != 0)
+            {
+                _door_apply_pose(e, d);
+            }
+            as->door_count++;
+        }
+    }
+    return as->door_count;
+}
+
+//# Spawn/place player at entity named "player_spawn" (or fallback feet position) and sync camera.
+void actions_place_player_at_spawn(runtime_t *rt, vec3_f32_t fallback_feet)
+{
+    if (!rt || !rt->world) { return; }
+    vec3_f32_t feet = fallback_feet;
+    u64 sh = entity_find_by_name(rt->world, "player_spawn");
+    if (sh == 0)
+    {
+        sh = entity_find_by_arch(rt->world, "player_spawn");
+    }
+    if (sh != 0)
+    {
+        entity_t *se = entity_get(rt->world, sh);
+        if (se)
+        {
+            feet = se->pos;
+            if (rt->cam)
+            {
+                rt->cam->yaw   = se->rot.y;
+                rt->cam->pitch = 0.0f;
+                gfx_camera_f32_update_vectors(rt->cam);
+            }
+        }
+    }
+    player_init(&rt->player, feet);
+    if (rt->cam)
+    {
+        player_sync_camera(&rt->player, rt->cam);
+    }
+}
+
+door_track_t *_find_door(action_sys_t *as, u64 eh)
+{
+    if (!as || eh == 0) { return (door_track_t *)(0); }
+    for (u32 i = 0; i < as->door_count; i++)
+    {
+        if (as->doors[i].active != 0 && as->doors[i].ent_h == eh)
+        {
+            return &as->doors[i];
+        }
+    }
+    return (door_track_t *)(0);
+}
+
+/* ---- Core Target Action Dispatcher ---- */
+
+bool _activate_door(action_sys_t *as, runtime_t *rt, u64 dh, u8 *mode, u64 src_h)
+{
+    if (!as || !rt || !rt->world) { return false; }
+    entity_t *e = entity_get(rt->world, dh);
+    door_track_t *d = _find_door(as, dh);
+    if (!e || !d) { return false; }
+
+    bool want_open = (d->open == 0);
+    if (mode && c::strcmp(mode, "open") == 0)       { want_open = true; }
+    else if (mode && c::strcmp(mode, "close") == 0) { want_open = false; }
+
+    if ((want_open ? 1 : 0) == d->open)
+    {
+        return false;
+    }
+
+    d->open       = want_open ? 1 : 0;
+    d->target_t   = want_open ? 1.0f : 0.0f;
+    d->auto_timer = want_open ? d->auto_close : 0.0f;
+    entity_kv_set(e, "state", want_open ? "1" : "0");
+
+    _act_play_sfx(as, rt, entity_kv_get(e, "sfx", ""), "sfx_door", e->pos);
+    _act_emit(as, SEA_EV_ACT_DOOR, src_h, dh, e->pos, want_open ? 1 : 0);
+    return true;
+}
+
+bool _activate_portal(action_sys_t *as, runtime_t *rt, u64 ph, u64 src_h)
+{
+    if (!as || !rt || !rt->world) { return false; }
+    entity_t *e = entity_get(rt->world, ph);
+    if (!e) { return false; }
+
+    /* Optional key gate */
+    u8 *req_key = entity_kv_get(e, "locked", "");
+    if (req_key[0] != 0)
+    {
+        if (!inv_has(&as->inv, req_key))
+        {
+            u8 msg[96];
+            c::snprintf(&msg[0], 96, "Locked -- requires %s", req_key);
+            actions_toast(as, &msg[0], 2.2f);
+            _act_play_sfx(as, rt, "", "sfx_locked", e->pos);
+            return false;
+        }
+        entity_kv_set(e, "locked", "");
+    }
+
+    u8 *warp_to = entity_kv_get(e, "warp_to", "");
+    u8 *scene_p = entity_kv_get(e, "scene", "");
+
+    if (warp_to[0] != 0)
+    {
+        u64 dst_h = entity_find_by_name(rt->world, warp_to);
+        entity_t *de = entity_get(rt->world, dst_h);
+        if (de)
+        {
+            rt->player.feet_pos = de->pos;
+            rt->player.vel      = vec3_f32(0.0f, 0.0f, 0.0f);
+            if (rt->cam)
+            {
+                player_sync_camera(&rt->player, rt->cam);
+            }
+            _act_play_sfx(as, rt, entity_kv_get(e, "sfx", ""), "sfx_portal", de->pos);
+            actions_toast(as, "Warped!", 1.8f);
+            _act_emit(as, SEA_EV_ACT_PORTAL, src_h, ph, de->pos, 3);
+            return true;
+        }
+    }
+
+    if (scene_p[0] != 0 && as->wstack)
+    {
+        bool ok = false;
+        i64 pkind = 1;
+        if (c::strcmp(scene_p, "pop") == 0)
+        {
+            pkind = 2;
+            ok = world_stack_pop(as->wstack, rt->world, rt->cam);
+        }
+        else
+        {
+            u8 full_path[SEA_SCENE_PATH_MAX];
+            if (scene_p[0] == '/')
+            {
+                _copy_str_n(&full_path[0], SEA_SCENE_PATH_MAX, scene_p);
+            }
+            else
+            {
+                /* Resolve relative to current scene's directory so projects can be copied freely! */
+                u8 dir[SEA_SCENE_PATH_MAX];
+                _copy_str_n(&dir[0], SEA_SCENE_PATH_MAX, &rt->world->scene_path[0]);
+                i32 slash = -1;
+                for (i32 ci = 0; dir[ci] != 0; ci++)
+                {
+                    if (dir[ci] == '/') { slash = ci; }
+                }
+                if (slash >= 0) { dir[slash + 1] = 0; }
+                else            { dir[0] = '/'; dir[1] = 0; }
+                c::snprintf(&full_path[0], SEA_SCENE_PATH_MAX, "%s%s", &dir[0], scene_p);
+            }
+            ok = world_stack_push_and_load_fpfs(as->wstack, &e->name[0], &full_path[0], rt->world, rt->cam);
+        }
+        if (ok)
+        {
+            if (rt->phys)
+            {
+                phys_clear(rt->phys);
+                phys_sync_world(rt->phys, rt->world);
+            }
+            actions_sync_scene(as, rt->world);
+            vec3_f32_t fb = rt->cam ? vec3_f32(rt->cam->pos.x, max_f32(rt->cam->pos.y - 1.58f, 0.0f), rt->cam->pos.z)
+                                    : vec3_f32(0.0f, 0.5f, 0.0f);
+            actions_place_player_at_spawn(rt, fb);
+            as->scene_changed = true;
+            _act_play_sfx(as, rt, "", "sfx_portal", rt->player.feet_pos);
+            actions_toast(as, (pkind == 2) ? "Returned to previous area" : "Entered new area", 2.4f);
+            _act_emit(as, SEA_EV_ACT_PORTAL, src_h, ph, rt->player.feet_pos, pkind);
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool _activate_single_target(action_sys_t *as, runtime_t *rt, u8 *tname, u8 *mode, u64 src_h)
+{
+    if (!as || !rt || !rt->world || !tname || tname[0] == 0) { return false; }
+    u64 th = entity_find_by_name(rt->world, tname);
+    if (th == 0) { return false; }
+    entity_t *e = entity_get(rt->world, th);
+    if (!e) { return false; }
+
+    /* Door target */
+    if (c::strcmp(&e->archetype[0], "door") == 0)
+    {
+        /* Unlock remotely if targeted by switch/trigger and KV remote_unlock != 0 */
+        u8 *lk = entity_kv_get(e, "locked", "");
+        if (lk[0] != 0)
+        {
+            entity_kv_set(e, "locked", "");
+        }
+        return _activate_door(as, rt, th, mode, src_h);
+    }
+
+    /* Light target */
+    if ((e->flags & SEA_ENT_HAS_LIGHT) != 0 || c::strcmp(&e->archetype[0], "light_ctrl") == 0)
+    {
+        bool want_on = (e->light_enabled == 0);
+        if (mode && c::strcmp(mode, "open") == 0)       { want_on = true; }
+        else if (mode && c::strcmp(mode, "close") == 0) { want_on = false; }
+        e->light_enabled = want_on ? 1 : 0;
+        e->emission      = want_on ? 1.2f : 0.05f;
+        return true;
+    }
+
+    /* Spawner target */
+    if (c::strcmp(&e->archetype[0], "spawn") == 0)
+    {
+        u8 *pf = entity_kv_get(e, "prefab", "");
+        if (pf[0] != 0 && as->proj)
+        {
+            u64 nh = project_spawn_prefab(as->proj, rt->world, pf, e->pos, e->rot);
+            if (nh != 0 && rt->phys)
+            {
+                phys_sync_entity(rt->phys, rt->world, nh);
+            }
+            _act_play_sfx(as, rt, entity_kv_get(e, "sfx", ""), "sfx_spawn", e->pos);
+            return (nh != 0);
+        }
+        return false;
+    }
+
+    /* Portal target */
+    if (c::strcmp(&e->archetype[0], "portal") == 0)
+    {
+        return _activate_portal(as, rt, th, src_h);
+    }
+
+    /* Generic visibility toggle/show/hide */
+    bool want_vis = (e->visible == 0);
+    if (mode && c::strcmp(mode, "open") == 0)       { want_vis = true; }
+    else if (mode && c::strcmp(mode, "close") == 0) { want_vis = false; }
+    e->visible = want_vis ? 1 : 0;
+    if (want_vis) { e->flags = e->flags | SEA_ENT_VISIBLE; }
+    else          { e->flags = e->flags & (~SEA_ENT_VISIBLE); }
+    return true;
+}
+
+//# Fire one or more comma-separated target entity names (e.g. "gate_door,hall_light"). Returns targets activated.
+u32 actions_fire_target(action_sys_t *as, runtime_t *rt, u8 *target_list,
+                        u8 *mode = "toggle", u64 src_h = 0)
+{
+    if (!as || !rt || !target_list || target_list[0] == 0) { return 0; }
+    u32 fired = 0;
+    u8 *p = target_list;
+    while (*p != 0)
+    {
+        u8 tok[36];
+        u32 n = 0;
+        while (*p != 0 && *p != ',' && *p != ';')
+        {
+            if (n + 1 < 36 && *p != ' ')
+            {
+                tok[n++] = *p;
+            }
+            p++;
+        }
+        tok[n] = 0;
+        if (*p == ',' || *p == ';') { p++; }
+        if (n > 0 && _activate_single_target(as, rt, &tok[0], mode, src_h))
+        {
+            fired++;
+        }
+    }
+    return fired;
+}
+
+/* ---- Direct Entity Interaction ([E] or Touch) ---- */
+
+bool _is_interactive(entity_t *e)
+{
+    if (!e || e->visible == 0) { return false; }
+    u8 *a = &e->archetype[0];
+    if (c::strcmp(a, "switch") == 0) { return true; }
+    if (c::strcmp(a, "door") == 0)   { return true; }
+    if (c::strcmp(a, "pickup") == 0) { return true; }
+    if (c::strcmp(a, "portal") == 0) { return true; }
+    if (c::strcmp(a, "sign") == 0)   { return true; }
+    return false;
+}
+
+void _build_prompt(action_sys_t *as, entity_t *e, u8 *out, u32 cap)
+{
+    out[0] = 0;
+    if (!e) { return; }
+
+    u8 *custom = entity_kv_get(e, "prompt", "");
+    if (custom[0] != 0)
+    {
+        u8 pretty[56];
+        _act_pretty_text(&pretty[0], 56, custom);
+        c::snprintf(out, cap, "[E] %s", &pretty[0]);
+        return;
+    }
+
+    u8 *a = &e->archetype[0];
+    u8 *lk = entity_kv_get(e, "locked", "");
+    if (c::strcmp(a, "switch") == 0)
+    {
+        if (lk[0] != 0 && !inv_has(&as->inv, lk))
+        {
+            c::snprintf(out, cap, "[E] Switch (Needs %s)", lk);
+        }
+        else
+        {
+            c::snprintf(out, cap, "[E] Flip %s", &e->name[0]);
+        }
+    }
+    else if (c::strcmp(a, "door") == 0)
+    {
+        if (entity_kv_get_i64(e, "no_direct", 0) != 0)
+        {
+            c::snprintf(out, cap, "Locked by mechanism");
+        }
+        else if (lk[0] != 0)
+        {
+            if (inv_has(&as->inv, lk))
+            {
+                c::snprintf(out, cap, "[E] Unlock with %s", lk);
+            }
+            else
+            {
+                c::snprintf(out, cap, "Locked (Requires %s)", lk);
+            }
+        }
+        else
+        {
+            bool is_open = (entity_kv_get_i64(e, "state", 0) != 0);
+            c::snprintf(out, cap, is_open ? "[E] Close %s" : "[E] Open %s", &e->name[0]);
+        }
+    }
+    else if (c::strcmp(a, "pickup") == 0)
+    {
+        u8 *it = entity_kv_get(e, "item", &e->name[0]);
+        c::snprintf(out, cap, "[E] Take %s", it);
+    }
+    else if (c::strcmp(a, "portal") == 0)
+    {
+        c::snprintf(out, cap, "[E] Enter %s", &e->name[0]);
+    }
+    else if (c::strcmp(a, "sign") == 0)
+    {
+        c::snprintf(out, cap, "[E] Read %s", &e->name[0]);
+    }
+}
+
+bool _do_pickup(action_sys_t *as, runtime_t *rt, u64 eh)
+{
+    entity_t *e = entity_get(rt->world, eh);
+    if (!e || e->visible == 0) { return false; }
+
+    u8 *item   = entity_kv_get(e, "item", &e->name[0]);
+    i32 amount = (i32)entity_kv_get_i64(e, "amount", 1);
+    if (amount < 1) { amount = 1; }
+    f32 heal   = entity_kv_get_f32(e, "heal", 0.0f);
+
+    if (heal > 0.0f)
+    {
+        as->player_hp = clamp_f32(as->player_hp + heal, 0.0f, as->player_max_hp);
+    }
+    if (item[0] != 0)
+    {
+        inv_add(&as->inv, item, amount);
+    }
+
+    e->visible   = 0;
+    e->flags     = e->flags & (~(SEA_ENT_VISIBLE | SEA_ENT_COLLIDABLE));
+    e->col_shape = SEA_COL_NONE;
+    if (rt->phys)
+    {
+        phys_sync_entity(rt->phys, rt->world, eh);
+    }
+
+    _act_play_sfx(as, rt, entity_kv_get(e, "sfx", ""), "sfx_pickup", e->pos);
+    u8 msg[96];
+    if (amount > 1) { c::snprintf(&msg[0], 96, "Picked up %s x%d", item, (i64)amount); }
+    else            { c::snprintf(&msg[0], 96, "Picked up %s", item); }
+    actions_toast(as, &msg[0], 2.4f);
+    _act_emit(as, SEA_EV_ACT_PICKUP, 0, eh, e->pos, (i64)amount);
+    return true;
+}
+
+//# Execute player interaction with target_h based on its archetype & KVs. Returns true if handled.
+bool actions_interact(action_sys_t *as, runtime_t *rt, u64 target_h)
+{
+    if (!as || !rt || !rt->world || target_h == 0) { return false; }
+    entity_t *e = entity_get(rt->world, target_h);
+    if (!e || e->visible == 0) { return false; }
+
+    u8 *a = &e->archetype[0];
+
+    /* 1. Switch / Lever / Button */
+    if (c::strcmp(a, "switch") == 0)
+    {
+        u8 *mode = entity_kv_get(e, "mode", "toggle");
+        bool already = (entity_kv_get_i64(e, "fired", 0) != 0);
+        if (c::strcmp(mode, "once") == 0 && already)
+        {
+            actions_toast(as, "Switch already activated", 1.8f);
+            return false;
+        }
+
+        u8 *lk = entity_kv_get(e, "locked", "");
+        if (lk[0] != 0)
+        {
+            if (!inv_has(&as->inv, lk))
+            {
+                u8 msg[96];
+                c::snprintf(&msg[0], 96, "Requires %s", lk);
+                actions_toast(as, &msg[0], 2.2f);
+                _act_play_sfx(as, rt, "", "sfx_locked", e->pos);
+                return false;
+            }
+            if (entity_kv_get_i64(e, "consume", 0) != 0)
+            {
+                inv_remove(&as->inv, lk, 1);
+            }
+            entity_kv_set(e, "locked", "");
+        }
+
+        bool next_on = !already;
+        entity_kv_set(e, "fired", next_on ? "1" : "0");
+        e->color    = next_on ? 0xFF33EE77 : 0xFFEE4444;
+        e->emission = next_on ? 0.65f : 0.15f;
+
+        u8 *target = entity_kv_get(e, "target", "");
+        u8 *fmode  = (c::strcmp(mode, "once") == 0) ? "open" : mode;
+        actions_fire_target(as, rt, target, fmode, target_h);
+        _act_play_sfx(as, rt, entity_kv_get(e, "sfx", ""), "sfx_switch", e->pos);
+        u8 *cmsg = entity_kv_get(e, "msg", "");
+        if (cmsg[0] != 0)
+        {
+            u8 pretty[96];
+            _act_pretty_text(&pretty[0], 96, cmsg);
+            actions_toast(as, &pretty[0], 2.4f);
+        }
+        else
+        {
+            actions_toast(as, next_on ? "Switch activated!" : "Switch reset", 1.8f);
+        }
+        _act_emit(as, SEA_EV_ACT_SWITCH, 0, target_h, e->pos, next_on ? 1 : 0);
+        return true;
+    }
+
+    /* 2. Door */
+    if (c::strcmp(a, "door") == 0)
+    {
+        if (entity_kv_get_i64(e, "no_direct", 0) != 0)
+        {
+            actions_toast(as, "Opened by a remote switch", 2.0f);
+            _act_play_sfx(as, rt, "", "sfx_locked", e->pos);
+            return false;
+        }
+        u8 *lk = entity_kv_get(e, "locked", "");
+        if (lk[0] != 0)
+        {
+            if (!inv_has(&as->inv, lk))
+            {
+                u8 msg[96];
+                c::snprintf(&msg[0], 96, "Locked -- find %s", lk);
+                actions_toast(as, &msg[0], 2.2f);
+                _act_play_sfx(as, rt, "", "sfx_locked", e->pos);
+                return false;
+            }
+            if (entity_kv_get_i64(e, "consume", 0) != 0)
+            {
+                inv_remove(&as->inv, lk, 1);
+            }
+            entity_kv_set(e, "locked", "");
+            u8 msg[96];
+            c::snprintf(&msg[0], 96, "Unlocked %s with %s!", &e->name[0], lk);
+            actions_toast(as, &msg[0], 2.6f);
+        }
+        return _activate_door(as, rt, target_h, "toggle", 0);
+    }
+
+    /* 3. Pickup */
+    if (c::strcmp(a, "pickup") == 0)
+    {
+        return _do_pickup(as, rt, target_h);
+    }
+
+    /* 4. Portal */
+    if (c::strcmp(a, "portal") == 0)
+    {
+        return _activate_portal(as, rt, target_h, 0);
+    }
+
+    /* 5. Readable Sign / Terminal (concatenates text + optional text2 + text3 KVs) */
+    if (c::strcmp(a, "sign") == 0)
+    {
+        u8 *ttl = entity_kv_get(e, "title", &e->name[0]);
+        u8 *t1  = entity_kv_get(e, "text", "Nothing_written_here.");
+        u8 *t2  = entity_kv_get(e, "text2", "");
+        u8 *t3  = entity_kv_get(e, "text3", "");
+        u8 p1[48]; u8 p2[48]; u8 p3[48];
+        _act_pretty_text(&as->sign_title[0], 48, ttl);
+        _act_pretty_text(&p1[0], 48, t1);
+        _act_pretty_text(&p2[0], 48, t2);
+        _act_pretty_text(&p3[0], 48, t3);
+        if (p2[0] != 0 && p3[0] != 0)
+        {
+            c::snprintf(&as->sign_body[0], 192, "%s %s %s", &p1[0], &p2[0], &p3[0]);
+        }
+        else if (p2[0] != 0)
+        {
+            c::snprintf(&as->sign_body[0], 192, "%s %s", &p1[0], &p2[0]);
+        }
+        else
+        {
+            _copy_str_n(&as->sign_body[0], 192, &p1[0]);
+        }
+        as->sign_open = true;
+        _act_emit(as, SEA_EV_ACT_SIGN, 0, target_h, e->pos, 1);
+        return true;
+    }
+
+    return false;
+}
+
+/* ---- Fixed-Timestep & Frame Update ---- */
+
+bool _list_contains(u64 *arr, u32 n, u64 h)
+{
+    for (u32 i = 0; i < n; i++)
+    {
+        if (arr[i] == h) { return true; }
+    }
+    return false;
+}
+
+//# Fixed-rate step (60 Hz): animate doors + sync colliders + fire enter/exit trigger volumes.
+void actions_step_fixed(action_sys_t *as, runtime_t *rt)
+{
+    if (!as || !rt || !rt->world) { return; }
+    f32 dt = rt->fixed_dt;
+
+    /* 1. Animate all tracked doors and sync moving colliders */
+    for (u32 i = 0; i < as->door_count; i++)
+    {
+        door_track_t *d = &as->doors[i];
+        if (d->active == 0) { continue; }
+        if (!entity_valid(rt->world, d->ent_h))
+        {
+            d->active = 0;
+            continue;
+        }
+        entity_t *e = entity_get(rt->world, d->ent_h);
+
+        if (d->open != 0 && d->auto_close > 0.0f && d->open_t >= 0.999f)
+        {
+            d->auto_timer = d->auto_timer - dt;
+            if (d->auto_timer <= 0.0f)
+            {
+                _activate_door(as, rt, d->ent_h, "close", 0);
+            }
+        }
+
+        if (abs_f32(d->open_t - d->target_t) > 0.0005f)
+        {
+            f32 step = (d->speed / max_f32(abs_f32(d->dist), 0.25f)) * dt;
+            if (d->open_t < d->target_t)
+            {
+                d->open_t = min_f32(d->open_t + step, d->target_t);
+            }
+            else
+            {
+                d->open_t = max_f32(d->open_t - step, d->target_t);
+            }
+            _door_apply_pose(e, d);
+            if (rt->phys)
+            {
+                phys_sync_entity(rt->phys, rt->world, d->ent_h);
+            }
+        }
+    }
+
+    /* 2. Detect trigger volume ENTER / EXIT transitions against player capsule */
+    if (rt->phys)
+    {
+        u64 cur[SEA_ACT_MAX_OVERLAPS];
+        u32 cur_n = player_query_triggers(&rt->player, rt->phys, rt->world, &cur[0], SEA_ACT_MAX_OVERLAPS);
+
+        /* Newly entered triggers */
+        for (u32 i = 0; i < cur_n; i++)
+        {
+            u64 th = cur[i];
+            if (!_list_contains(&as->prev_triggers[0], as->prev_trigger_count, th))
+            {
+                entity_t *te = entity_get(rt->world, th);
+                if (!te) { continue; }
+                events_emit_trigger(&as->bus, true, 0, th, rt->player.feet_pos);
+
+                if (c::strcmp(&te->archetype[0], "trigger") == 0)
+                {
+                    bool once = (entity_kv_get_i64(te, "once", 0) != 0);
+                    bool done = (entity_kv_get_i64(te, "fired", 0) != 0);
+                    if (!once || !done)
+                    {
+                        entity_kv_set(te, "fired", "1");
+                        u8 *tgt  = entity_kv_get(te, "target", "");
+                        u8 *mode = entity_kv_get(te, "mode", "open");
+                        if (tgt[0] != 0)
+                        {
+                            actions_fire_target(as, rt, tgt, mode, th);
+                        }
+                        u8 *msg = entity_kv_get(te, "msg", "");
+                        if (msg[0] != 0)
+                        {
+                            u8 pretty[96];
+                            _act_pretty_text(&pretty[0], 96, msg);
+                            actions_toast(as, &pretty[0], 2.5f);
+                        }
+                        u8 *sfx = entity_kv_get(te, "sfx", "");
+                        if (sfx[0] != 0)
+                        {
+                            _act_play_sfx(as, rt, sfx, "", te->pos);
+                        }
+                    }
+                }
+                else if (c::strcmp(&te->archetype[0], "pickup") == 0 && entity_kv_get_i64(te, "auto", 1) != 0)
+                {
+                    _do_pickup(as, rt, th);
+                }
+                else if (c::strcmp(&te->archetype[0], "portal") == 0 && entity_kv_get_i64(te, "touch", 0) != 0)
+                {
+                    if (_activate_portal(as, rt, th, 0))
+                    {
+                        /* World changed; skip stale exit checks */
+                        return;
+                    }
+                }
+            }
+        }
+
+        /* Newly exited triggers */
+        for (u32 i = 0; i < as->prev_trigger_count; i++)
+        {
+            u64 th = as->prev_triggers[i];
+            if (!_list_contains(&cur[0], cur_n, th))
+            {
+                events_emit_trigger(&as->bus, false, 0, th, rt->player.feet_pos);
+                entity_t *te = entity_get(rt->world, th);
+                if (te && c::strcmp(&te->archetype[0], "trigger") == 0)
+                {
+                    u8 *on_exit = entity_kv_get(te, "on_exit", "");
+                    u8 *tgt     = entity_kv_get(te, "target", "");
+                    if (on_exit[0] != 0 && tgt[0] != 0)
+                    {
+                        actions_fire_target(as, rt, tgt, on_exit, th);
+                    }
+                }
+            }
+        }
+
+        as->prev_trigger_count = cur_n;
+        for (u32 i = 0; i < cur_n; i++)
+        {
+            as->prev_triggers[i] = cur[i];
+        }
+    }
+}
+
+//# Per-frame step: crosshair interact raycast, [E] activation, toast decay, and event bus dispatch.
+void actions_step_update(action_sys_t *as, runtime_t *rt, bool allow_input = true)
+{
+    if (!as || !rt) { return; }
+
+    if (as->toast_timer > 0.0f)
+    {
+        as->toast_timer = as->toast_timer - rt->dt;
+        if (as->toast_timer <= 0.0f)
+        {
+            as->toast_timer  = 0.0f;
+            as->toast_msg[0] = 0;
+        }
+    }
+
+    as->hover_ent_h     = 0;
+    as->hover_prompt[0] = 0;
+
+    if (allow_input && rt->world && rt->phys && rt->cam)
+    {
+        ray_hit_t hit;
+        if (raycast(rt->phys, rt->world, rt->cam->pos, rt->cam->forward,
+                    as->interact_range, SEA_LAYER_ALL, true, &hit))
+        {
+            entity_t *e = entity_get(rt->world, hit.ent_h);
+            if (_is_interactive(e))
+            {
+                as->hover_ent_h = hit.ent_h;
+                _build_prompt(as, e, &as->hover_prompt[0], 64);
+                if (input::pressed(SC_E))
+                {
+                    events_emit_interact(&as->bus, 0, hit.ent_h, hit.point, 0);
+                    actions_interact(as, rt, hit.ent_h);
+                }
+            }
+        }
+    }
+
+    events_dispatch(&as->bus);
+}
+
+/* ---- Save / Load Persistence Integration ---- */
+
+//# Persist player HP, inventory items, flags, and current scene door states into save_doc_t.
+void actions_save(action_sys_t *as, world_t *w, save_doc_t *doc)
+{
+    if (!as || !doc) { return; }
+    save_set_f32(doc, "player_hp", as->player_hp);
+    save_set_i64(doc, "inv_count", (i64)as->inv.count);
+    for (u32 i = 0; i < as->inv.count && i < SEA_ACT_MAX_INV; i++)
+    {
+        u8 k1[32];
+        u8 k2[32];
+        c::snprintf(&k1[0], 32, "inv_n_%u", (u64)i);
+        c::snprintf(&k2[0], 32, "inv_c_%u", (u64)i);
+        save_set_kv(doc, &k1[0], &as->inv.items[i].name[0]);
+        save_set_i64(doc, &k2[0], (i64)as->inv.items[i].count);
+    }
+    save_set_i64(doc, "flag_count", (i64)as->flag_count);
+    for (u32 i = 0; i < as->flag_count && i < SEA_ACT_MAX_FLAGS; i++)
+    {
+        u8 k1[32];
+        u8 k2[32];
+        c::snprintf(&k1[0], 32, "flg_n_%u", (u64)i);
+        c::snprintf(&k2[0], 32, "flg_v_%u", (u64)i);
+        save_set_kv(doc, &k1[0], &as->flags[i].name[0]);
+        save_set_i64(doc, &k2[0], as->flags[i].val);
+    }
+    if (w)
+    {
+        for (u32 i = 0; i < as->door_count; i++)
+        {
+            door_track_t *d = &as->doors[i];
+            entity_t *e = entity_get(w, d->ent_h);
+            if (!e) { continue; }
+            u8 dk[32];
+            c::snprintf(&dk[0], 32, "door_%s", &e->name[0]);
+            save_set_i64(doc, &dk[0], (i64)d->open);
+        }
+    }
+}
+
+//# Restore player HP, inventory, flags, and tracked door states from save_doc_t.
+void actions_load(action_sys_t *as, world_t *w, phys_world_t *phys, save_doc_t *doc)
+{
+    if (!as || !doc) { return; }
+    as->player_hp = clamp_f32(save_get_f32(doc, "player_hp", as->player_max_hp), 0.0f, as->player_max_hp);
+
+    inv_clear(&as->inv);
+    i64 ic = save_get_i64(doc, "inv_count", 0);
+    for (i64 i = 0; i < ic && i < SEA_ACT_MAX_INV; i++)
+    {
+        u8 k1[32];
+        u8 k2[32];
+        c::snprintf(&k1[0], 32, "inv_n_%d", i);
+        c::snprintf(&k2[0], 32, "inv_c_%d", i);
+        u8 *nm  = save_get_kv(doc, &k1[0], "");
+        i32 qty = (i32)save_get_i64(doc, &k2[0], 0);
+        if (nm[0] != 0 && qty > 0)
+        {
+            inv_add(&as->inv, nm, qty);
+        }
+    }
+
+    as->flag_count = 0;
+    i64 fc = save_get_i64(doc, "flag_count", 0);
+    for (i64 i = 0; i < fc && i < SEA_ACT_MAX_FLAGS; i++)
+    {
+        u8 k1[32];
+        u8 k2[32];
+        c::snprintf(&k1[0], 32, "flg_n_%d", i);
+        c::snprintf(&k2[0], 32, "flg_v_%d", i);
+        u8 *nm = save_get_kv(doc, &k1[0], "");
+        i64 vl = save_get_i64(doc, &k2[0], 0);
+        if (nm[0] != 0)
+        {
+            actions_flag_set(as, nm, vl);
+        }
+    }
+
+    if (w)
+    {
+        for (u32 i = 0; i < as->door_count; i++)
+        {
+            door_track_t *d = &as->doors[i];
+            entity_t *e = entity_get(w, d->ent_h);
+            if (!e) { continue; }
+            u8 dk[32];
+            c::snprintf(&dk[0], 32, "door_%s", &e->name[0]);
+            i64 op = save_get_i64(doc, &dk[0], (i64)d->open);
+            d->open     = (op != 0) ? 1 : 0;
+            d->open_t   = (op != 0) ? 1.0f : 0.0f;
+            d->target_t = d->open_t;
+            entity_kv_set(e, "state", (op != 0) ? "1" : "0");
+            _door_apply_pose(e, d);
+            if (phys)
+            {
+                phys_sync_entity(phys, w, d->ent_h);
+            }
+        }
+    }
+}
+
+} // namespace sea
+
+#endif

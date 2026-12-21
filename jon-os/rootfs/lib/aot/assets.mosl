@@ -28,7 +28,15 @@
 
 #define ASSET_FLAG_PINNED  1
 #define ASSET_NAME_MAX     48
+#define ASSET_SRC_PATH_MAX 128
 #define ASSET_BUCKET_TOMB  0xFFFFFFFF
+
+#define ASSET_SRC_NONE     0
+#define ASSET_SRC_OBJ      1
+#define ASSET_SRC_BMP      2
+#define ASSET_SRC_WAV      3
+#define ASSET_SRC_TEXT     4
+#define ASSET_SRC_DOC      5
 
 struct asset_text_t {
     u8  *data;
@@ -40,7 +48,10 @@ struct asset_t {
     u64 hash;
     u32 kind;
     u32 flags;
+    u32 src_kind;
+    u32 _spad;
     u8  name[ASSET_NAME_MAX];
+    u8  src_path[ASSET_SRC_PATH_MAX];
     union {
         gfx::tex_t    tex;
         gfx::sprite_t sprite;
@@ -179,6 +190,53 @@ u32 _assets_find_slot(asset_mgr_t *am, u8 *name, u64 hash)
     return 0;
 }
 
+void _assets_copy_path(u8 *dst, u8 *src)
+{
+    u32 i = 0;
+    if (src)
+    {
+        while (i + 1 < ASSET_SRC_PATH_MAX && src[i] != 0)
+        {
+            dst[i] = src[i];
+            i++;
+        }
+    }
+    dst[i] = 0;
+}
+
+void _assets_set_source(asset_mgr_t *am, u64 id, u32 src_kind, u8 *src_path)
+{
+    if (!am || !pool_valid(&am->pool, id))
+    {
+        return;
+    }
+    asset_t *a  = (asset_t *)pool_get(&am->pool, id);
+    a->src_kind = src_kind;
+    _assets_copy_path(&a->src_path[0], src_path);
+}
+
+bool _assets_grow_buckets(asset_mgr_t *am, u32 min_bcnt)
+{
+    if (!am)
+    {
+        return false;
+    }
+    u32 new_bcnt = _assets_next_pow2(min_bcnt);
+    u32 *nb      = (u32 *)c::calloc((u64)new_bcnt, 4);
+    if (!nb)
+    {
+        return false;
+    }
+    if (am->buckets)
+    {
+        c::free((u8 *)am->buckets);
+    }
+    am->buckets     = nb;
+    am->bucket_mask = new_bcnt - 1;
+    _assets_rehash(am);
+    return true;
+}
+
 void _assets_table_insert(asset_mgr_t *am, u32 slot_idx, u64 hash)
 {
     if (!am || !am->buckets || slot_idx == 0)
@@ -187,9 +245,17 @@ void _assets_table_insert(asset_mgr_t *am, u32 slot_idx, u64 hash)
     }
 
     u32 bcnt = am->bucket_mask + 1;
-    if ((am->pool.count + am->tombstones) * 4 >= bcnt * 3)
+    if ((am->pool.count + 1) * 2 >= bcnt)
+    {
+        if (_assets_grow_buckets(am, (am->pool.count + 1) * 4))
+        {
+            return;
+        }
+    }
+    else if ((am->pool.count + am->tombstones) * 4 >= bcnt * 3)
     {
         _assets_rehash(am);
+        return;
     }
 
     u32 pos = (u32)(hash & (u64)am->bucket_mask);
@@ -333,6 +399,8 @@ u64 _assets_acquire_slot(asset_mgr_t *am, u8 *name, u32 kind, bool *out_reused)
             }
             u64 eh = ((u64)am->pool.gen[existing] << 32) | (u64)existing;
             _assets_free_payload(am, ea, eh);
+            ea->src_kind    = ASSET_SRC_NONE;
+            ea->src_path[0] = 0;
             if (out_reused)
             {
                 *out_reused = true;
@@ -378,6 +446,7 @@ bool assets_init(asset_mgr_t *am, u32 usable_cap = 128, aot_mixer_t *mixer = (ao
     {
         return false;
     }
+    pool_set_growable(&am->pool, true);
 
     u32 bcnt = _assets_next_pow2((total_cap + 1) * 2);
     am->buckets = (u32 *)c::calloc((u64)bcnt, 4);
@@ -701,12 +770,22 @@ u8 *_assets_read_fpfs(u8 *path, u32 *out_size, u32 max_bytes = 8388608)
 
 u64 assets_load_bmp(asset_mgr_t *am, u8 *name, u8 *fpfs_path)
 {
-    return assets_push_tex(am, name, gfx::tex_load_bmp(fpfs_path));
+    u64 id = assets_push_tex(am, name, gfx::tex_load_bmp(fpfs_path));
+    if (id != 0)
+    {
+        _assets_set_source(am, id, ASSET_SRC_BMP, fpfs_path);
+    }
+    return id;
 }
 
 u64 assets_load_obj(asset_mgr_t *am, u8 *name, u8 *fpfs_path)
 {
-    return assets_push_mesh(am, name, sea::mesh_load_obj(fpfs_path));
+    u64 id = assets_push_mesh(am, name, sea::mesh_load_obj(fpfs_path));
+    if (id != 0)
+    {
+        _assets_set_source(am, id, ASSET_SRC_OBJ, fpfs_path);
+    }
+    return id;
 }
 
 u64 assets_load_wav(asset_mgr_t *am, u8 *name, u8 *fpfs_path)
@@ -727,7 +806,12 @@ u64 assets_load_wav(asset_mgr_t *am, u8 *name, u8 *fpfs_path)
         return 0;
     }
 
-    return assets_push_sound(am, name, &snd);
+    u64 id = assets_push_sound(am, name, &snd);
+    if (id != 0)
+    {
+        _assets_set_source(am, id, ASSET_SRC_WAV, fpfs_path);
+    }
+    return id;
 }
 
 u64 assets_load_text(asset_mgr_t *am, u8 *name, u8 *fpfs_path)
@@ -741,6 +825,10 @@ u64 assets_load_text(asset_mgr_t *am, u8 *name, u8 *fpfs_path)
 
     u64 id = assets_push_text(am, name, raw, sz);
     c::free(raw);
+    if (id != 0)
+    {
+        _assets_set_source(am, id, ASSET_SRC_TEXT, fpfs_path);
+    }
     return id;
 }
 
@@ -774,11 +862,20 @@ u64 assets_load_doc(asset_mgr_t *am, u8 *name, f32 mesh_scale = 0.01f, bool spri
         {
             return 0;
         }
+        u64 id = 0;
         if (sprite_as_tex)
         {
-            return assets_push_tex(am, name, gfx::tex_from_sprite(spr));
+            id = assets_push_tex(am, name, gfx::tex_from_sprite(spr));
         }
-        return assets_push_sprite(am, name, spr->w, spr->h, spr->pixels, spr->flags);
+        else
+        {
+            id = assets_push_sprite(am, name, spr->w, spr->h, spr->pixels, spr->flags);
+        }
+        if (id != 0)
+        {
+            _assets_set_source(am, id, ASSET_SRC_DOC, src_name);
+        }
+        return id;
     }
 
     if (k == 2) /* DOC_MESH */
@@ -788,7 +885,12 @@ u64 assets_load_doc(asset_mgr_t *am, u8 *name, f32 mesh_scale = 0.01f, bool spri
         {
             return 0;
         }
-        return assets_push_mesh(am, name, sea::mesh_from_asset(dm, mesh_scale));
+        u64 id = assets_push_mesh(am, name, sea::mesh_from_asset(dm, mesh_scale));
+        if (id != 0)
+        {
+            _assets_set_source(am, id, ASSET_SRC_DOC, src_name);
+        }
+        return id;
     }
 
     if (k == 3) /* DOC_WAVE */
@@ -798,7 +900,12 @@ u64 assets_load_doc(asset_mgr_t *am, u8 *name, f32 mesh_scale = 0.01f, bool spri
         {
             return 0;
         }
-        return assets_push_sound_pcm(am, name, w->samples, w->count, w->rate, 1);
+        u64 id = assets_push_sound_pcm(am, name, w->samples, w->count, w->rate, 1);
+        if (id != 0)
+        {
+            _assets_set_source(am, id, ASSET_SRC_DOC, src_name);
+        }
+        return id;
     }
 
     if (k == 4) /* DOC_TEXT */
@@ -808,7 +915,12 @@ u64 assets_load_doc(asset_mgr_t *am, u8 *name, f32 mesh_scale = 0.01f, bool spri
         {
             return 0;
         }
-        return assets_push_text(am, name, txt, (u32)c::strlen(txt));
+        u64 id = assets_push_text(am, name, txt, (u32)c::strlen(txt));
+        if (id != 0)
+        {
+            _assets_set_source(am, id, ASSET_SRC_DOC, src_name);
+        }
+        return id;
     }
 
     return 0;
@@ -862,6 +974,25 @@ u8 *assets_name(asset_mgr_t *am, u64 id)
     }
     asset_t *a = (asset_t *)pool_get(&am->pool, id);
     return &a->name[0];
+}
+
+//# Query an asset's origin kind (ASSET_SRC_*) and optional FPFS/doc source path.
+u32 assets_source(asset_mgr_t *am, u64 id, u8 **out_path = (u8 **)(0))
+{
+    if (!am || !pool_valid(&am->pool, id))
+    {
+        if (out_path)
+        {
+            *out_path = "";
+        }
+        return ASSET_SRC_NONE;
+    }
+    asset_t *a = (asset_t *)pool_get(&am->pool, id);
+    if (out_path)
+    {
+        *out_path = &a->src_path[0];
+    }
+    return a->src_kind;
 }
 
 //# Enumerate all non-pinned live assets of a given ASSET_* kind into out_ids.

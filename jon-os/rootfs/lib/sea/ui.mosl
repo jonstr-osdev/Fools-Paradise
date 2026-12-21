@@ -1,0 +1,467 @@
+/*************************************************************************************//*
+/
+/  Sea Shared Immediate-Mode 2D Canvas UI Layer (Editor + In-Game HUD & Menus)
+/   - Single source of truth for immediate-mode widgets across Sea Editor & Games
+/   - Zero stale hit-rect state: hit-test + draw in one pass per frame via sea::ui_ctx_t
+/   - Includes buttons, checkboxes, progress bars, item/inventory grid slots, tabs,
+/     scroll controls, RGB color pickers, modal dialogs, and status/prompt toasts
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_SEA_UI
+#define MOSL_SEA_UI
+
+#include "/lib/c/all.mosl"
+#include "/lib/std.mosl"
+#include "/lib/math.mosl"
+#include "/lib/gfx/canvas.mosl"
+
+#define SEA_UI_COL_BG        0xFF141822
+#define SEA_UI_COL_PANEL     0xFF1A202C
+#define SEA_UI_COL_HEADER    0xFF232B3A
+#define SEA_UI_COL_BORDER    0xFF333F54
+#define SEA_UI_COL_BTN       0xFF2A3446
+#define SEA_UI_COL_BTN_HOV   0xFF3A4962
+#define SEA_UI_COL_ACT       0xFF2D6CC0
+#define SEA_UI_COL_OK        0xFF28884A
+#define SEA_UI_COL_DANGER    0xFF993338
+#define SEA_UI_COL_INPUT     0xFF10141C
+#define SEA_UI_COL_INPUT_ACT 0xFF1E2D45
+#define SEA_UI_COL_SEL       0xFF294B7A
+#define SEA_UI_COL_TEXT      0xFFE6ECF5
+#define SEA_UI_COL_TEXT_DIM  0xFF8C9BB0
+#define SEA_UI_COL_ACCENT    0xFF66CCFF
+
+namespace sea
+{
+
+struct ui_ctx_t {
+    canvas_t *cv;
+    i32       gw;
+    i32       gh;
+    i32       mx;
+    i32       my;
+    i32       click_x;
+    i32       click_y;
+    bool      lmb_down;
+    bool      lmb_pressed;
+    bool      consumed;
+    bool      modal_open;
+};
+
+//# Return true when (px, py) lies inside [x, x+w) x [y, y+h).
+bool ui_pt_in(i32 px, i32 py, i32 x, i32 y, i32 w, i32 h)
+{
+    return (px >= x && px < x + w && py >= y && py < y + h);
+}
+
+//# Begin an immediate-mode UI frame bound to canvas cv and canvas-local pointer state.
+void ui_begin(ui_ctx_t *ctx, canvas_t *cv, i32 mx, i32 my, i32 click_x, i32 click_y,
+              bool lmb_down, bool lmb_pressed)
+{
+    if (!ctx)
+    {
+        return;
+    }
+    ctx->cv          = cv;
+    ctx->gw          = (i32)c::font_cell_w();
+    ctx->gh          = (i32)c::font_cell_h();
+    if (ctx->gw < 8)
+    {
+        ctx->gw = 8;
+    }
+    if (ctx->gh < 12)
+    {
+        ctx->gh = 16;
+    }
+    ctx->mx          = mx;
+    ctx->my          = my;
+    ctx->click_x     = click_x;
+    ctx->click_y     = click_y;
+    ctx->lmb_down    = lmb_down;
+    ctx->lmb_pressed = lmb_pressed;
+    ctx->consumed    = false;
+    ctx->modal_open  = false;
+}
+
+//# Draw single-line ASCII text clipped strictly to max_w pixels without bleeding outside panels.
+void ui_text_clip(canvas_t *cv, i32 x, i32 y, i32 max_w, u8 *str, u32 fg, u32 bg, i32 gw = 0)
+{
+    if (!cv || !str || max_w <= 0)
+    {
+        return;
+    }
+    if (gw <= 0)
+    {
+        gw = (i32)c::font_cell_w();
+        if (gw < 8)
+        {
+            gw = 8;
+        }
+    }
+    i32 max_chars = max_w / gw;
+    if (max_chars <= 0)
+    {
+        return;
+    }
+    if (max_chars > 127)
+    {
+        max_chars = 127;
+    }
+
+    u8 tmp[128];
+    i32 i = 0;
+    while (i < max_chars && str[i] != 0)
+    {
+        tmp[i] = str[i];
+        i++;
+    }
+    tmp[i] = 0;
+
+    if (i > 0 && x >= 0 && y >= 0 && x < (i32)cv->w && y < (i32)cv->h)
+    {
+        c::canvas_text_px((u8 *)cv, (u32)x, (u32)y, &tmp[0], fg, bg);
+    }
+}
+
+//# Draw a filled bordered panel rectangle.
+void ui_panel(ui_ctx_t *ctx, i32 x, i32 y, i32 w, i32 h,
+              u32 bg = SEA_UI_COL_PANEL, u32 border = SEA_UI_COL_BORDER)
+{
+    if (!ctx || !ctx->cv || w <= 0 || h <= 0)
+    {
+        return;
+    }
+    c::canvas_fill_rect((u8 *)ctx->cv, (u32)x, (u32)y, (u32)w, (u32)h, bg);
+    if (border != 0)
+    {
+        c::canvas_rect((u8 *)ctx->cv, (u32)x, (u32)y, (u32)w, (u32)h, border);
+    }
+}
+
+//# Immediate-mode clickable button; returns true on LMB press inside bounds.
+bool ui_button(ui_ctx_t *ctx, i32 x, i32 y, i32 w, i32 h, u8 *label,
+               bool active = false, u32 act_col = SEA_UI_COL_ACT)
+{
+    if (!ctx || !ctx->cv || w <= 0 || h <= 0)
+    {
+        return false;
+    }
+    bool hover   = ui_pt_in(ctx->mx, ctx->my, x, y, w, h);
+    bool clicked = (ctx->lmb_pressed && !ctx->consumed && ui_pt_in(ctx->click_x, ctx->click_y, x, y, w, h));
+    u32 bg = active ? act_col : (hover ? SEA_UI_COL_BTN_HOV : SEA_UI_COL_BTN);
+    u32 fg = active ? 0xFFFFFFFF : SEA_UI_COL_TEXT;
+
+    c::canvas_fill_rect((u8 *)ctx->cv, (u32)x, (u32)y, (u32)w, (u32)h, bg);
+    c::canvas_rect((u8 *)ctx->cv, (u32)x, (u32)y, (u32)w, (u32)h, active ? 0xFF88CCFF : SEA_UI_COL_BORDER);
+
+    if (label && label[0] != 0)
+    {
+        i32 llen = (i32)c::strlen(label);
+        i32 tw   = llen * ctx->gw;
+        i32 tx   = (w > tw) ? (x + (w - tw) / 2) : (x + 2);
+        i32 ty   = (h > ctx->gh) ? (y + (h - ctx->gh) / 2) : y;
+        ui_text_clip(ctx->cv, tx, ty, w - 4, label, fg, bg, ctx->gw);
+    }
+
+    if (clicked)
+    {
+        ctx->consumed = true;
+        return true;
+    }
+    return false;
+}
+
+//# Immediate-mode checkbox; returns true when toggled.
+bool ui_checkbox(ui_ctx_t *ctx, i32 x, i32 y, i32 w, i32 h, u8 *label, bool checked,
+                 u32 bg_col = SEA_UI_COL_PANEL)
+{
+    if (!ctx || !ctx->cv || w <= 0 || h <= 0)
+    {
+        return false;
+    }
+    bool hover   = ui_pt_in(ctx->mx, ctx->my, x, y, w, h);
+    bool clicked = (ctx->lmb_pressed && !ctx->consumed && ui_pt_in(ctx->click_x, ctx->click_y, x, y, w, h));
+
+    i32 bs = (ctx->gh > 12) ? (ctx->gh - 4) : 10;
+    i32 by = y + (h - bs) / 2;
+    u32 bbg = checked ? SEA_UI_COL_ACT : SEA_UI_COL_INPUT;
+    c::canvas_fill_rect((u8 *)ctx->cv, (u32)x, (u32)by, (u32)bs, (u32)bs, bbg);
+    c::canvas_rect((u8 *)ctx->cv, (u32)x, (u32)by, (u32)bs, (u32)bs, hover ? SEA_UI_COL_ACCENT : SEA_UI_COL_BORDER);
+    if (checked && bs >= 6)
+    {
+        c::canvas_fill_rect((u8 *)ctx->cv, (u32)(x + 3), (u32)(by + 3), (u32)(bs - 6), (u32)(bs - 6), 0xFFFFFFFF);
+    }
+
+    if (label && label[0] != 0)
+    {
+        ui_text_clip(ctx->cv, x + bs + 6, y + (h - ctx->gh) / 2, w - bs - 8, label,
+                     checked ? SEA_UI_COL_TEXT : SEA_UI_COL_TEXT_DIM, bg_col, ctx->gw);
+    }
+
+    if (clicked)
+    {
+        ctx->consumed = true;
+        return true;
+    }
+    return false;
+}
+
+//# Progress bar widget (frac in 0..1) for health, stamina, sleep, loading, or meters.
+void ui_progress_bar(ui_ctx_t *ctx, i32 x, i32 y, i32 w, i32 h, f32 frac,
+                     u32 fill_col = SEA_UI_COL_OK, u8 *label = "", u32 bg_col = SEA_UI_COL_INPUT)
+{
+    if (!ctx || !ctx->cv || w <= 2 || h <= 2)
+    {
+        return;
+    }
+    f32 cf = clamp_f32(frac, 0.0f, 1.0f);
+    c::canvas_fill_rect((u8 *)ctx->cv, (u32)x, (u32)y, (u32)w, (u32)h, bg_col);
+    i32 fw = (i32)((f32)(w - 2) * cf);
+    if (fw > 0)
+    {
+        c::canvas_fill_rect((u8 *)ctx->cv, (u32)(x + 1), (u32)(y + 1), (u32)fw, (u32)(h - 2), fill_col);
+    }
+    c::canvas_rect((u8 *)ctx->cv, (u32)x, (u32)y, (u32)w, (u32)h, SEA_UI_COL_BORDER);
+
+    if (label && label[0] != 0)
+    {
+        i32 llen = (i32)c::strlen(label);
+        i32 tw   = llen * ctx->gw;
+        i32 tx   = (w > tw) ? (x + (w - tw) / 2) : (x + 4);
+        i32 ty   = (h > ctx->gh) ? (y + (h - ctx->gh) / 2) : (y + 1);
+        u32 tbg  = (fw > (w / 2)) ? fill_col : bg_col;
+        ui_text_clip(ctx->cv, tx, ty, w - 6, label, 0xFFFFFFFF, tbg, ctx->gw);
+    }
+}
+
+//# Clickable inventory / hotbar / asset tile grid slot; returns true on click.
+bool ui_item_slot(ui_ctx_t *ctx, i32 x, i32 y, i32 w, i32 h,
+                  u8 *label, i32 count, bool selected, u32 swatch_col = 0)
+{
+    if (!ctx || !ctx->cv || w <= 4 || h <= 4)
+    {
+        return false;
+    }
+    bool hover   = ui_pt_in(ctx->mx, ctx->my, x, y, w, h);
+    bool clicked = (ctx->lmb_pressed && !ctx->consumed && ui_pt_in(ctx->click_x, ctx->click_y, x, y, w, h));
+
+    u32 bg  = selected ? SEA_UI_COL_SEL : (hover ? SEA_UI_COL_BTN_HOV : SEA_UI_COL_INPUT);
+    u32 bdr = selected ? 0xFFFFFF55 : (hover ? SEA_UI_COL_ACCENT : SEA_UI_COL_BORDER);
+    c::canvas_fill_rect((u8 *)ctx->cv, (u32)x, (u32)y, (u32)w, (u32)h, bg);
+    c::canvas_rect((u8 *)ctx->cv, (u32)x, (u32)y, (u32)w, (u32)h, bdr);
+
+    if (swatch_col != 0 && w >= 12 && h >= 12)
+    {
+        i32 sw = w - 10;
+        i32 sh = (h > ctx->gh + 12) ? (h - ctx->gh - 10) : (h / 2);
+        if (sh > 4)
+        {
+            c::canvas_fill_rect((u8 *)ctx->cv, (u32)(x + 5), (u32)(y + 4), (u32)sw, (u32)sh, swatch_col);
+        }
+    }
+
+    if (label && label[0] != 0)
+    {
+        i32 ty = (swatch_col != 0 && h > ctx->gh + 8) ? (y + h - ctx->gh - 3) : (y + (h - ctx->gh) / 2);
+        ui_text_clip(ctx->cv, x + 4, ty, w - 8, label, SEA_UI_COL_TEXT, bg, ctx->gw);
+    }
+
+    if (count > 0)
+    {
+        u8 cbuf[16];
+        c::snprintf(&cbuf[0], 16, "%d", (i64)count);
+        i32 cw = (i32)c::strlen(&cbuf[0]) * ctx->gw;
+        ui_text_clip(ctx->cv, x + w - cw - 3, y + 3, cw + 2, &cbuf[0], 0xFFFFDD66, bg, ctx->gw);
+    }
+
+    if (clicked)
+    {
+        ctx->consumed = true;
+        return true;
+    }
+    return false;
+}
+
+//# Horizontal tab bar; returns newly selected tab index (or active_idx if unchanged).
+i32 ui_tabs(ui_ctx_t *ctx, i32 x, i32 y, i32 w, i32 h, u8 **labels, i32 count, i32 active_idx)
+{
+    if (!ctx || !labels || count <= 0 || w <= 0 || h <= 0)
+    {
+        return active_idx;
+    }
+    i32 tw  = (w - (count - 1) * 2) / count;
+    i32 out = active_idx;
+    for (i32 i = 0; i < count; i++)
+    {
+        i32 tx = x + i * (tw + 2);
+        if (ui_button(ctx, tx, y, tw, h, labels[i], i == active_idx, SEA_UI_COL_ACT))
+        {
+            out = i;
+        }
+    }
+    return out;
+}
+
+//# Horizontal clickable slider bar returning true when *val changed.
+bool ui_slider_f32(ui_ctx_t *ctx, i32 x, i32 y, i32 w, i32 h, f32 *val, f32 vmin, f32 vmax,
+                   u32 fill_col = SEA_UI_COL_ACT, u8 *label = "")
+{
+    if (!ctx || !ctx->cv || !val || w <= 4 || h <= 4 || vmax <= vmin)
+    {
+        return false;
+    }
+    bool changed = false;
+    bool hit = (ctx->lmb_down && !ctx->consumed && ui_pt_in(ctx->mx, ctx->my, x, y, w, h));
+    if (hit)
+    {
+        f32 t = clamp_f32((f32)(ctx->mx - x) / (f32)(w - 1), 0.0f, 1.0f);
+        f32 nv = vmin + (vmax - vmin) * t;
+        if (abs_f32(nv - *val) > 0.0001f)
+        {
+            *val = nv;
+            changed = true;
+        }
+        ctx->consumed = true;
+    }
+
+    f32 frac = clamp_f32((*val - vmin) / (vmax - vmin), 0.0f, 1.0f);
+    ui_progress_bar(ctx, x, y, w, h, frac, fill_col, label, SEA_UI_COL_INPUT);
+    return changed;
+}
+
+//# Compact RGB color picker (live swatch + R/G/B draggable bars); returns true if *argb changed.
+bool ui_color_rgb(ui_ctx_t *ctx, i32 x, i32 y, i32 w, i32 row_h, u8 *label, u32 *argb)
+{
+    if (!ctx || !ctx->cv || !argb || w < 60 || row_h < 12)
+    {
+        return false;
+    }
+
+    u32 col = *argb | 0xFF000000;
+    f32 rf  = (f32)((col >> 16) & 0xFF);
+    f32 gf  = (f32)((col >> 8)  & 0xFF);
+    f32 bf  = (f32)(col & 0xFF);
+
+    i32 sw = row_h - 2;
+    ui_text_clip(ctx->cv, x, y + (row_h - ctx->gh) / 2, w - sw - 6, label, SEA_UI_COL_TEXT_DIM, SEA_UI_COL_PANEL, ctx->gw);
+    c::canvas_fill_rect((u8 *)ctx->cv, (u32)(x + w - sw), (u32)(y + 1), (u32)sw, (u32)(row_h - 2), col);
+    c::canvas_rect((u8 *)ctx->cv, (u32)(x + w - sw), (u32)(y + 1), (u32)sw, (u32)(row_h - 2), SEA_UI_COL_BORDER);
+
+    i32 bar_w = (w - 8) / 3;
+    i32 by    = y + row_h;
+    bool chg  = false;
+    if (ui_slider_f32(ctx, x,                 by, bar_w, row_h - 4, &rf, 0.0f, 255.0f, 0xFFCC3333, "R"))
+    {
+        chg = true;
+    }
+    if (ui_slider_f32(ctx, x + bar_w + 4,     by, bar_w, row_h - 4, &gf, 0.0f, 255.0f, 0xFF33AA44, "G"))
+    {
+        chg = true;
+    }
+    if (ui_slider_f32(ctx, x + bar_w * 2 + 8, by, bar_w, row_h - 4, &bf, 0.0f, 255.0f, 0xFF3377DD, "B"))
+    {
+        chg = true;
+    }
+
+    if (chg)
+    {
+        u32 ri = (u32)clamp_f32(rf + 0.5f, 0.0f, 255.0f);
+        u32 gi = (u32)clamp_f32(gf + 0.5f, 0.0f, 255.0f);
+        u32 bi = (u32)clamp_f32(bf + 0.5f, 0.0f, 255.0f);
+        *argb  = 0xFF000000 | (ri << 16) | (gi << 8) | bi;
+    }
+    return chg;
+}
+
+//# Scroll control bar (up/down buttons + thumb indicator); returns clamped updated scroll offset.
+i32 ui_scroll_controls(ui_ctx_t *ctx, i32 x, i32 y, i32 w, i32 h,
+                       i32 scroll, i32 visible_rows, i32 total_rows)
+{
+    i32 max_s = (total_rows > visible_rows) ? (total_rows - visible_rows) : 0;
+    if (scroll < 0)
+    {
+        scroll = 0;
+    }
+    if (scroll > max_s)
+    {
+        scroll = max_s;
+    }
+    if (!ctx || !ctx->cv || max_s <= 0)
+    {
+        return scroll;
+    }
+
+    i32 bw = (w - 4) / 2;
+    if (ui_button(ctx, x, y, bw, h, "Up", false))
+    {
+        scroll = scroll - 3;
+    }
+    if (ui_button(ctx, x + bw + 4, y, bw, h, "Dn", false))
+    {
+        scroll = scroll + 3;
+    }
+    if (scroll < 0)
+    {
+        scroll = 0;
+    }
+    if (scroll > max_s)
+    {
+        scroll = max_s;
+    }
+    return scroll;
+}
+
+//# Draw a centered modal dialog frame and output its inner content origin (*out_x, *out_y).
+bool ui_modal_begin(ui_ctx_t *ctx, i32 w, i32 h, u8 *title, i32 *out_x, i32 *out_y)
+{
+    if (!ctx || !ctx->cv || w <= 40 || h <= 40)
+    {
+        return false;
+    }
+    i32 cw = (i32)ctx->cv->w;
+    i32 ch = (i32)ctx->cv->h;
+    i32 mx = (cw > w) ? ((cw - w) / 2) : 0;
+    i32 my = (ch > h) ? ((ch - h) / 2) : 0;
+    i32 hh = ctx->gh + 8;
+
+    ui_panel(ctx, mx, my, w, h, SEA_UI_COL_PANEL, SEA_UI_COL_ACCENT);
+    c::canvas_fill_rect((u8 *)ctx->cv, (u32)(mx + 1), (u32)(my + 1), (u32)(w - 2), (u32)hh, SEA_UI_COL_HEADER);
+    ui_text_clip(ctx->cv, mx + 8, my + 4, w - 16, title ? title : "Dialog", 0xFFFFFFFF, SEA_UI_COL_HEADER, ctx->gw);
+
+    ctx->modal_open = true;
+    if (out_x)
+    {
+        *out_x = mx + 8;
+    }
+    if (out_y)
+    {
+        *out_y = my + hh + 8;
+    }
+    return true;
+}
+
+//# Finish a modal dialog pass (consumes any stray clicks outside modal buttons).
+void ui_modal_end(ui_ctx_t *ctx)
+{
+    if (ctx && ctx->modal_open && ctx->lmb_pressed)
+    {
+        ctx->consumed = true;
+    }
+}
+
+//# Draw a prompt/status toast banner with border & clipped text.
+void ui_toast(ui_ctx_t *ctx, i32 x, i32 y, i32 w, i32 h, u8 *msg,
+              u32 fg = 0xFF88FFAA, u32 bg = SEA_UI_COL_HEADER)
+{
+    if (!ctx || !ctx->cv || !msg || msg[0] == 0 || w <= 8 || h <= 8)
+    {
+        return;
+    }
+    ui_panel(ctx, x, y, w, h, bg, fg);
+    ui_text_clip(ctx->cv, x + 8, y + (h - ctx->gh) / 2, w - 16, msg, fg, bg, ctx->gw);
+}
+
+} // namespace sea
+
+#endif

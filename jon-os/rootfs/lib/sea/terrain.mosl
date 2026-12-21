@@ -1,0 +1,304 @@
+/*************************************************************************************//*
+/
+/  Sea 3D Chunked Heightfield Terrain & Physics Integration
+/   - Deterministic multi-octave FBM terrain built on /lib/sea/procgen.mosl
+/   - Declarative circular/road flattening pads + optional custom flatten callback
+/   - Fast terrain_height_at(x, z), terrain_normal_at(x, z), and chunk mesh builder
+/   - Plugs directly into Phase 1 sea::phys_set_heightfield for player/crate collision
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_SEA_TERRAIN
+#define MOSL_SEA_TERRAIN
+
+#include "/lib/sea/procgen.mosl"
+#include "/lib/sea/mesh.mosl"
+#include "/lib/sea/physics.mosl"
+
+namespace sea
+{
+
+struct terrain_pad_t {
+    f32 cx;
+    f32 cz;
+    f32 radius;
+    f32 blend_w;
+    f32 target_y;
+};
+
+struct terrain_flatten_query_t {
+    f32 x;
+    f32 z;
+    f32 base_h;
+    f32 out_h;
+    f32 out_weight;
+};
+
+struct terrain_t {
+    u64            seed;
+    f32            chunk_size;
+    i32            grid_res;
+    f32            scale;
+    f32            amplitude;
+    f32            base_y;
+    i32            octaves;
+    terrain_pad_t *pads;
+    u32            pad_count;
+    u32            pad_cap;
+    u8            *flatten_fn;
+    u8            *flatten_ctx;
+};
+
+//# Initialize a procedural heightfield terrain configuration.
+bool terrain_init(terrain_t *t, u64 seed, f32 chunk_size = 32.0f, i32 grid_res = 16,
+                  f32 scale = 0.02f, f32 amplitude = 8.0f, f32 base_y = 0.0f, i32 octaves = 4)
+{
+    if (!t)
+    {
+        return false;
+    }
+    c::memset((u8 *)t, 0, sizeof(terrain_t));
+    t->seed       = seed;
+    t->chunk_size = (chunk_size >= 4.0f) ? chunk_size : 32.0f;
+    t->grid_res   = (grid_res >= 2 && grid_res <= 64) ? grid_res : 16;
+    t->scale      = (scale > 0.0001f) ? scale : 0.02f;
+    t->amplitude  = amplitude;
+    t->base_y     = base_y;
+    t->octaves    = (octaves >= 1 && octaves <= 8) ? octaves : 4;
+    return true;
+}
+
+//# Free any heap-allocated flattening pads on a terrain_t.
+void terrain_shutdown(terrain_t *t)
+{
+    if (!t)
+    {
+        return;
+    }
+    if (t->pads)
+    {
+        c::free((u8 *)t->pads);
+    }
+    c::memset((u8 *)t, 0, sizeof(terrain_t));
+}
+
+//# Bind an optional procedural flattening callback: void fn(u8 *ctx, sea::terrain_flatten_query_t *q).
+void terrain_set_flatten_callback(terrain_t *t, u8 *fn, u8 *ctx)
+{
+    if (!t)
+    {
+        return;
+    }
+    t->flatten_fn  = fn;
+    t->flatten_ctx = ctx;
+}
+
+//# Register a circular building/road flat pad at (cx, cz) with smooth outer falloff blend_w.
+bool terrain_add_pad(terrain_t *t, f32 cx, f32 cz, f32 radius, f32 blend_w, f32 target_y)
+{
+    if (!t || radius <= 0.0f)
+    {
+        return false;
+    }
+    if (t->pad_count >= t->pad_cap)
+    {
+        u32 ncap = (t->pad_cap > 0) ? (t->pad_cap * 2) : 16;
+        terrain_pad_t *np = (terrain_pad_t *)c::realloc((u8 *)t->pads, (u64)ncap * sizeof(terrain_pad_t));
+        if (!np)
+        {
+            return false;
+        }
+        t->pads    = np;
+        t->pad_cap = ncap;
+    }
+    terrain_pad_t *p = &t->pads[t->pad_count];
+    p->cx       = cx;
+    p->cz       = cz;
+    p->radius   = radius;
+    p->blend_w  = (blend_w > 0.01f) ? blend_w : 0.01f;
+    p->target_y = target_y;
+    t->pad_count++;
+    return true;
+}
+
+//# Remove all registered flattening pads cleanly.
+void terrain_clear_pads(terrain_t *t)
+{
+    if (t)
+    {
+        t->pad_count = 0;
+    }
+}
+
+//# Sample deterministic terrain elevation at world (x, z), including pads & custom flatten callback.
+f32 terrain_height_at(terrain_t *t, f32 x, f32 z)
+{
+    if (!t)
+    {
+        return 0.0f;
+    }
+
+    f32 h = t->base_y + fbm_2d(t->seed, x * t->scale, z * t->scale, t->octaves) * t->amplitude;
+
+    /* Apply registered circular flat pads with smoothstep blend */
+    for (u32 i = 0; i < t->pad_count; i++)
+    {
+        terrain_pad_t *p = &t->pads[i];
+        f32 dx = x - p->cx;
+        f32 dz = z - p->cz;
+        f32 outer = p->radius + p->blend_w;
+        f32 dsq = dx * dx + dz * dz;
+        if (dsq >= outer * outer)
+        {
+            continue;
+        }
+        f32 d = sqrt_f32(dsq);
+        if (d <= p->radius)
+        {
+            h = p->target_y;
+        }
+        else
+        {
+            f32 u = clamp_f32((d - p->radius) / p->blend_w, 0.0f, 1.0f);
+            f32 w = u * u * (3.0f - 2.0f * u);
+            h = p->target_y + (h - p->target_y) * w;
+        }
+    }
+
+    /* Apply optional custom road/lot flattening callback */
+    if (t->flatten_fn)
+    {
+        terrain_flatten_query_t fq;
+        fq.x          = x;
+        fq.z          = z;
+        fq.base_h     = h;
+        fq.out_h      = h;
+        fq.out_weight = 0.0f;
+        u8 *ffn = t->flatten_fn;
+        ffn(t->flatten_ctx, &fq);
+        f32 w = clamp_f32(fq.out_weight, 0.0f, 1.0f);
+        if (w > 0.0f)
+        {
+            h = h + (fq.out_h - h) * w;
+        }
+    }
+
+    return h;
+}
+
+//# Compute smooth unit surface normal of the terrain heightfield at world (x, z).
+vec3_f32_t terrain_normal_at(terrain_t *t, f32 x, f32 z, f32 eps = 0.5f)
+{
+    if (!t)
+    {
+        return vec3_f32(0.0f, 1.0f, 0.0f);
+    }
+    f32 hl = terrain_height_at(t, x - eps, z);
+    f32 hr = terrain_height_at(t, x + eps, z);
+    f32 hd = terrain_height_at(t, x, z - eps);
+    f32 hu = terrain_height_at(t, x, z + eps);
+    return vec3_f32_normalize(vec3_f32(hl - hr, 2.0f * eps, hd - hu));
+}
+
+//# Build a local-space heightfield chunk mesh for chunk (cx, cz) covering [0..chunk_size]^2.
+//# Place the entity at world position (cx * chunk_size, 0, cz * chunk_size).
+mesh_t *terrain_build_chunk_mesh(terrain_t *t, i32 cx, i32 cz, f32 uv_scale = 0.25f)
+{
+    if (!t)
+    {
+        return (mesh_t *)(0);
+    }
+
+    i32 n    = t->grid_res;
+    f32 step = t->chunk_size / (f32)n;
+    f32 wx0  = (f32)cx * t->chunk_size;
+    f32 wz0  = (f32)cz * t->chunk_size;
+
+    mesh_t *m = mesh_new((u32)(n * n * 2));
+    if (!m)
+    {
+        return (mesh_t *)(0);
+    }
+
+    i32 row_w = n + 1;
+    f32 *heights = (f32 *)c::malloc((u64)(row_w * row_w) * 4);
+    if (!heights)
+    {
+        mesh_free(m);
+        return (mesh_t *)(0);
+    }
+
+    for (i32 gz = 0; gz <= n; gz++)
+    {
+        f32 wz = wz0 + (f32)gz * step;
+        for (i32 gx = 0; gx <= n; gx++)
+        {
+            f32 wx = wx0 + (f32)gx * step;
+            heights[gz * row_w + gx] = terrain_height_at(t, wx, wz);
+        }
+    }
+
+    for (i32 gz = 0; gz < n; gz++)
+    {
+        f32 lz0 = (f32)gz * step;
+        f32 lz1 = lz0 + step;
+        f32 v0  = (f32)gz * uv_scale;
+        f32 v1  = (f32)(gz + 1) * uv_scale;
+
+        for (i32 gx = 0; gx < n; gx++)
+        {
+            f32 lx0 = (f32)gx * step;
+            f32 lx1 = lx0 + step;
+            f32 u0  = (f32)gx * uv_scale;
+            f32 u1  = (f32)(gx + 1) * uv_scale;
+
+            f32 h00 = heights[gz * row_w + gx];
+            f32 h10 = heights[gz * row_w + (gx + 1)];
+            f32 h01 = heights[(gz + 1) * row_w + gx];
+            f32 h11 = heights[(gz + 1) * row_w + (gx + 1)];
+
+            vec3_f32_t p00 = vec3_f32(lx0, h00, lz0);
+            vec3_f32_t p10 = vec3_f32(lx1, h10, lz0);
+            vec3_f32_t p01 = vec3_f32(lx0, h01, lz1);
+            vec3_f32_t p11 = vec3_f32(lx1, h11, lz1);
+
+            /* Subtle height tinting (low = deeper green/soil, high = lighter rock) */
+            f32 avg_h = (h00 + h10 + h01 + h11) * 0.25f;
+            f32 ht = clamp_f32((avg_h - (t->base_y - t->amplitude)) / max_f32(t->amplitude * 2.0f, 1.0f), 0.0f, 1.0f);
+            u32 col = gfx_color_lerp_256(gfx_rgb(180, 195, 175), gfx_rgb(245, 242, 232), (u32)(ht * 256.0f));
+
+            /* CCW facing +Y */
+            mesh_push_tri_col(m, p01, p11, p10, vec2_f32(u0, v1), vec2_f32(u1, v1), vec2_f32(u1, v0), col);
+            mesh_push_tri_col(m, p01, p10, p00, vec2_f32(u0, v1), vec2_f32(u1, v0), vec2_f32(u0, v0), col);
+        }
+    }
+
+    c::free((u8 *)heights);
+    return m;
+}
+
+void _terrain_phys_height_cb(u8 *ctx_raw, height_query_t *q)
+{
+    terrain_t *t = (terrain_t *)ctx_raw;
+    if (!t || !q)
+    {
+        return;
+    }
+    q->out_y      = terrain_height_at(t, q->x, q->z);
+    q->out_normal = terrain_normal_at(t, q->x, q->z, 0.35f);
+    q->hit        = 1;
+}
+
+//# Bind this terrain_t directly to a Phase 1 phys_world_t heightfield hook.
+void terrain_bind_physics(terrain_t *t, phys_world_t *pw)
+{
+    if (!t || !pw)
+    {
+        return;
+    }
+    phys_set_heightfield(pw, (u8 *)&_terrain_phys_height_cb, (u8 *)t);
+}
+
+} // namespace sea
+
+#endif

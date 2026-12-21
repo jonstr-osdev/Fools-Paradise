@@ -1,0 +1,278 @@
+/*************************************************************************************//*
+/
+/  Sea 3D Gameplay Event Bus (Zero Per-Frame Heap Churn)
+/   - Fixed-capacity 128-entry FIFO ring queue + up to 32 filtered/wildcard subscribers
+/   - Built-in generic gameplay event types: Sound stimulus, Trigger enter/exit,
+/     Damage, Interact, Time-skip, plus SEA_EV_USER_BASE for game-defined events
+/   - Safe against re-entrant event posting during dispatch
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_SEA_EVENTS
+#define MOSL_SEA_EVENTS
+
+#include "/lib/c/all.mosl"
+#include "/lib/gfx/vec.mosl"
+
+#define SEA_EVENT_QUEUE_CAP 128
+#define SEA_EVENT_MAX_SUBS  32
+
+#define SEA_EV_NONE          0
+#define SEA_EV_SOUND         1
+#define SEA_EV_TRIGGER_ENTER 2
+#define SEA_EV_TRIGGER_EXIT  3
+#define SEA_EV_DAMAGE        4
+#define SEA_EV_INTERACT      5
+#define SEA_EV_TIME_SKIP     6
+#define SEA_EV_USER_BASE     64
+
+namespace sea
+{
+
+struct game_event_t {
+    u32        type;
+    u32        flags;
+    u64        src_ent_h;
+    u64        dst_ent_h;
+    vec3_f32_t pos;
+    f32        val_f;
+    f32        radius;
+    i64        val_i;
+    u32        tag;
+    u32        _pad;
+};
+
+struct event_sub_t {
+    u32 sub_id;
+    u32 type_filter; /* 0 = wildcard (receive all event types) */
+    u8 *fn;          /* void fn(u8 *ctx, sea::game_event_t *ev) */
+    u8 *ctx;
+    u8  active;
+    u8  _pad[3];
+};
+
+struct event_bus_t {
+    game_event_t queue[SEA_EVENT_QUEUE_CAP];
+    u32          head;
+    u32          tail;
+    u32          count;
+    u32          dropped;
+    event_sub_t  subs[SEA_EVENT_MAX_SUBS];
+    u32          next_sub_id;
+    u32          _pad;
+};
+
+/* ---- Lifecycle & Subscriptions ---- */
+
+//# Initialize an empty zero-allocation gameplay event bus.
+void events_init(event_bus_t *bus)
+{
+    if (!bus)
+    {
+        return;
+    }
+    c::memset((u8 *)bus, 0, sizeof(event_bus_t));
+    bus->next_sub_id = 1;
+}
+
+//# Clear all queued events without removing registered subscribers.
+void events_clear(event_bus_t *bus)
+{
+    if (!bus)
+    {
+        return;
+    }
+    bus->head    = 0;
+    bus->tail    = 0;
+    bus->count   = 0;
+    bus->dropped = 0;
+}
+
+//# Subscribe callback fn(u8 *ctx, sea::game_event_t *ev); type_filter=0 receives all types. Returns sub_id or 0.
+u32 events_subscribe(event_bus_t *bus, u32 type_filter, u8 *fn, u8 *ctx = (u8 *)(0))
+{
+    if (!bus || !fn)
+    {
+        return 0;
+    }
+    for (u32 i = 0; i < SEA_EVENT_MAX_SUBS; i++)
+    {
+        if (bus->subs[i].active == 0)
+        {
+            u32 id = bus->next_sub_id;
+            bus->next_sub_id++;
+            if (bus->next_sub_id == 0)
+            {
+                bus->next_sub_id = 1;
+            }
+            bus->subs[i].sub_id      = id;
+            bus->subs[i].type_filter = type_filter;
+            bus->subs[i].fn          = fn;
+            bus->subs[i].ctx         = ctx;
+            bus->subs[i].active      = 1;
+            return id;
+        }
+    }
+    return 0;
+}
+
+//# Remove an active subscriber by its sub_id.
+bool events_unsubscribe(event_bus_t *bus, u32 sub_id)
+{
+    if (!bus || sub_id == 0)
+    {
+        return false;
+    }
+    for (u32 i = 0; i < SEA_EVENT_MAX_SUBS; i++)
+    {
+        if (bus->subs[i].active != 0 && bus->subs[i].sub_id == sub_id)
+        {
+            bus->subs[i].active = 0;
+            bus->subs[i].fn     = (u8 *)(0);
+            bus->subs[i].ctx    = (u8 *)(0);
+            return true;
+        }
+    }
+    return false;
+}
+
+/* ---- Posting & Generic Emitters ---- */
+
+//# Enqueue a generic game_event_t onto the ring buffer (returns false & increments dropped if full).
+bool events_post(event_bus_t *bus, game_event_t *ev)
+{
+    if (!bus || !ev || ev->type == SEA_EV_NONE)
+    {
+        return false;
+    }
+    if (bus->count >= SEA_EVENT_QUEUE_CAP)
+    {
+        bus->dropped++;
+        return false;
+    }
+    bus->queue[bus->tail] = *ev;
+    bus->tail = (bus->tail + 1) % SEA_EVENT_QUEUE_CAP;
+    bus->count++;
+    return true;
+}
+
+//# Post a 3D sound stimulus event (for AI hearing / alert systems).
+bool events_emit_sound(event_bus_t *bus, u64 src_ent_h, vec3_f32_t pos,
+                       f32 radius, f32 loudness, u32 tag = 0)
+{
+    game_event_t ev;
+    c::memset((u8 *)&ev, 0, sizeof(game_event_t));
+    ev.type      = SEA_EV_SOUND;
+    ev.src_ent_h = src_ent_h;
+    ev.pos       = pos;
+    ev.radius    = radius;
+    ev.val_f     = loudness;
+    ev.tag       = tag;
+    return events_post(bus, &ev);
+}
+
+//# Post a trigger enter/exit event (entered=true -> SEA_EV_TRIGGER_ENTER, false -> SEA_EV_TRIGGER_EXIT).
+bool events_emit_trigger(event_bus_t *bus, bool entered, u64 actor_h, u64 trigger_h, vec3_f32_t pos)
+{
+    game_event_t ev;
+    c::memset((u8 *)&ev, 0, sizeof(game_event_t));
+    ev.type      = entered ? SEA_EV_TRIGGER_ENTER : SEA_EV_TRIGGER_EXIT;
+    ev.src_ent_h = actor_h;
+    ev.dst_ent_h = trigger_h;
+    ev.pos       = pos;
+    return events_post(bus, &ev);
+}
+
+//# Post a generic damage event between source and target entities.
+bool events_emit_damage(event_bus_t *bus, u64 src_ent_h, u64 dst_ent_h,
+                        f32 amount, vec3_f32_t hit_pos, u32 damage_tag = 0)
+{
+    game_event_t ev;
+    c::memset((u8 *)&ev, 0, sizeof(game_event_t));
+    ev.type      = SEA_EV_DAMAGE;
+    ev.src_ent_h = src_ent_h;
+    ev.dst_ent_h = dst_ent_h;
+    ev.pos       = hit_pos;
+    ev.val_f     = amount;
+    ev.tag       = damage_tag;
+    return events_post(bus, &ev);
+}
+
+//# Post a generic interaction event (actor interacting with target entity).
+bool events_emit_interact(event_bus_t *bus, u64 actor_h, u64 target_h, vec3_f32_t pos, u32 tag = 0)
+{
+    game_event_t ev;
+    c::memset((u8 *)&ev, 0, sizeof(game_event_t));
+    ev.type      = SEA_EV_INTERACT;
+    ev.src_ent_h = actor_h;
+    ev.dst_ent_h = target_h;
+    ev.pos       = pos;
+    ev.tag       = tag;
+    return events_post(bus, &ev);
+}
+
+//# Post a generic time-skip event (e.g. rest/sleep elapsed minutes + optional result code).
+bool events_emit_time_skip(event_bus_t *bus, f32 minutes_skipped, i64 result_code = 0, u32 tag = 0)
+{
+    game_event_t ev;
+    c::memset((u8 *)&ev, 0, sizeof(game_event_t));
+    ev.type  = SEA_EV_TIME_SKIP;
+    ev.val_f = minutes_skipped;
+    ev.val_i = result_code;
+    ev.tag   = tag;
+    return events_post(bus, &ev);
+}
+
+/* ---- Polling & Subscriber Dispatch ---- */
+
+//# Pop the oldest queued event into out_ev without invoking subscribers; returns false if empty.
+bool events_poll(event_bus_t *bus, game_event_t *out_ev)
+{
+    if (!bus || !out_ev || bus->count == 0)
+    {
+        return false;
+    }
+    *out_ev   = bus->queue[bus->head];
+    bus->head = (bus->head + 1) % SEA_EVENT_QUEUE_CAP;
+    bus->count--;
+    return true;
+}
+
+//# Dispatch all currently queued events in FIFO order to matching subscribers; returns events dispatched.
+u32 events_dispatch(event_bus_t *bus)
+{
+    if (!bus || bus->count == 0)
+    {
+        return 0;
+    }
+
+    u32 to_process = bus->count;
+    u32 dispatched = 0;
+
+    for (u32 n = 0; n < to_process; n++)
+    {
+        game_event_t ev;
+        if (!events_poll(bus, &ev))
+        {
+            break;
+        }
+        for (u32 s = 0; s < SEA_EVENT_MAX_SUBS; s++)
+        {
+            if (bus->subs[s].active == 0 || !bus->subs[s].fn)
+            {
+                continue;
+            }
+            if (bus->subs[s].type_filter == 0 || bus->subs[s].type_filter == ev.type)
+            {
+                u8 *sfn = bus->subs[s].fn;
+                sfn(bus->subs[s].ctx, &ev);
+            }
+        }
+        dispatched++;
+    }
+    return dispatched;
+}
+
+} // namespace sea
+
+#endif

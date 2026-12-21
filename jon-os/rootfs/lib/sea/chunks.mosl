@@ -1,0 +1,567 @@
+/*************************************************************************************//*
+/
+/  Sea 3D Endless Chunk Ring Streamer, Origin Rebasing & Persistent Chunk Delta Store
+/   - Active (cx, cz) chunk ring around focus position with load/unload callbacks
+/   - Per-chunk spawned entity tracking for leak-free automatic cleanup on unload
+/   - Floating-point origin rebasing to keep coordinates crisp across endless travel
+/   - Generic per-chunk delta store (cx, cz, local_id, key_u32) -> (i64, f32, flags)
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_SEA_CHUNKS
+#define MOSL_SEA_CHUNKS
+
+#include "/lib/sea/terrain.mosl"
+#include "/lib/sea/player.mosl"
+
+namespace sea
+{
+
+struct chunk_slot_t {
+    i32  cx;
+    i32  cz;
+    u8   active;
+    u8   _pad[3];
+    u64  terrain_ent_h;
+    u64  mesh_h;
+    u64 *ents;
+    u32  ent_count;
+    u32  ent_cap;
+};
+
+struct chunk_delta_t {
+    i32 cx;
+    i32 cz;
+    u32 local_id;
+    u32 key;
+    i64 val_i;
+    f32 val_f;
+    u32 flags;
+};
+
+struct chunk_delta_store_t {
+    chunk_delta_t *items;
+    u32            count;
+    u32            cap;
+};
+
+struct chunk_mgr_t {
+    f32                 chunk_size;
+    i32                 radius;
+    u32                 max_loads_per_frame;
+    chunk_slot_t       *slots;
+    u32                 slot_cap;
+    u32                 active_count;
+    i32                 focus_cx;
+    i32                 focus_cz;
+    bool                has_focus;
+    vec3_f32_t          origin_offset;
+    u8                 *on_load_fn;
+    u8                 *on_unload_fn;
+    u8                 *cb_ctx;
+    chunk_delta_store_t deltas;
+};
+
+struct chunk_event_t {
+    chunk_mgr_t  *mgr;
+    chunk_slot_t *slot;
+    world_t      *world;
+    i32           cx;
+    i32           cz;
+};
+
+/* ---- Generic Persistent Chunk Delta Store ---- */
+
+//# Initialize an empty chunk delta store.
+void delta_store_init(chunk_delta_store_t *ds)
+{
+    if (!ds)
+    {
+        return;
+    }
+    c::memset((u8 *)ds, 0, sizeof(chunk_delta_store_t));
+}
+
+//# Free all memory owned by a chunk delta store.
+void delta_store_shutdown(chunk_delta_store_t *ds)
+{
+    if (!ds)
+    {
+        return;
+    }
+    if (ds->items)
+    {
+        c::free((u8 *)ds->items);
+    }
+    c::memset((u8 *)ds, 0, sizeof(chunk_delta_store_t));
+}
+
+//# Clear all stored chunk deltas without freeing the backing buffer.
+void delta_store_clear(chunk_delta_store_t *ds)
+{
+    if (ds)
+    {
+        ds->count = 0;
+    }
+}
+
+//# Set or update a persistent mutation delta for (cx, cz, local_id, key).
+bool delta_store_set(chunk_delta_store_t *ds, i32 cx, i32 cz, u32 local_id, u32 key,
+                     i64 val_i, f32 val_f = 0.0f, u32 flags = 0)
+{
+    if (!ds)
+    {
+        return false;
+    }
+    for (u32 i = 0; i < ds->count; i++)
+    {
+        chunk_delta_t *d = &ds->items[i];
+        if (d->cx == cx && d->cz == cz && d->local_id == local_id && d->key == key)
+        {
+            d->val_i = val_i;
+            d->val_f = val_f;
+            d->flags = flags;
+            return true;
+        }
+    }
+
+    if (ds->count >= ds->cap)
+    {
+        u32 ncap = (ds->cap > 0) ? (ds->cap * 2) : 64;
+        chunk_delta_t *ni = (chunk_delta_t *)c::realloc((u8 *)ds->items, (u64)ncap * sizeof(chunk_delta_t));
+        if (!ni)
+        {
+            return false;
+        }
+        ds->items = ni;
+        ds->cap   = ncap;
+    }
+
+    chunk_delta_t *nd = &ds->items[ds->count];
+    nd->cx       = cx;
+    nd->cz       = cz;
+    nd->local_id = local_id;
+    nd->key      = key;
+    nd->val_i    = val_i;
+    nd->val_f    = val_f;
+    nd->flags    = flags;
+    ds->count++;
+    return true;
+}
+
+//# Look up a persistent chunk delta for (cx, cz, local_id, key); returns true if found.
+bool delta_store_get(chunk_delta_store_t *ds, i32 cx, i32 cz, u32 local_id, u32 key, chunk_delta_t *out)
+{
+    if (!ds || !ds->items)
+    {
+        return false;
+    }
+    for (u32 i = 0; i < ds->count; i++)
+    {
+        chunk_delta_t *d = &ds->items[i];
+        if (d->cx == cx && d->cz == cz && d->local_id == local_id && d->key == key)
+        {
+            if (out)
+            {
+                *out = *d;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+//# Remove a stored delta entry if present.
+bool delta_store_remove(chunk_delta_store_t *ds, i32 cx, i32 cz, u32 local_id, u32 key)
+{
+    if (!ds || !ds->items)
+    {
+        return false;
+    }
+    for (u32 i = 0; i < ds->count; i++)
+    {
+        chunk_delta_t *d = &ds->items[i];
+        if (d->cx == cx && d->cz == cz && d->local_id == local_id && d->key == key)
+        {
+            ds->count--;
+            ds->items[i] = ds->items[ds->count];
+            return true;
+        }
+    }
+    return false;
+}
+
+/* ---- Chunk Slot Entity Tracking ---- */
+
+//# Track an entity handle inside a chunk_slot_t so unloading cleans it up automatically.
+bool chunk_track_entity(chunk_slot_t *slot, u64 ent_h)
+{
+    if (!slot || ent_h == 0)
+    {
+        return false;
+    }
+    if (slot->ent_count >= slot->ent_cap)
+    {
+        u32 ncap = (slot->ent_cap > 0) ? (slot->ent_cap * 2) : 16;
+        u64 *ne  = (u64 *)c::realloc((u8 *)slot->ents, (u64)ncap * 8);
+        if (!ne)
+        {
+            return false;
+        }
+        slot->ents    = ne;
+        slot->ent_cap = ncap;
+    }
+    slot->ents[slot->ent_count] = ent_h;
+    slot->ent_count++;
+    return true;
+}
+
+//# Despawn all tracked entities (and terrain_ent_h / mesh_h if present) belonging to a chunk_slot_t.
+void chunk_despawn_entities(chunk_slot_t *slot, world_t *w)
+{
+    if (!slot)
+    {
+        return;
+    }
+    if (w)
+    {
+        for (u32 i = 0; i < slot->ent_count; i++)
+        {
+            if (slot->ents[i] != 0)
+            {
+                despawn(w, slot->ents[i]);
+            }
+        }
+        if (slot->terrain_ent_h != 0)
+        {
+            despawn(w, slot->terrain_ent_h);
+        }
+        if (slot->mesh_h != 0 && w->assets)
+        {
+            assets_unload(w->assets, slot->mesh_h);
+        }
+    }
+    slot->ent_count     = 0;
+    slot->terrain_ent_h = 0;
+    slot->mesh_h        = 0;
+}
+
+/* ---- Endless Chunk Ring Manager ---- */
+
+//# Initialize a chunk ring manager (radius=2 -> 5x5 = 25 active chunks around focus).
+bool chunks_init(chunk_mgr_t *cm, f32 chunk_size = 32.0f, i32 radius = 2, u32 max_loads_per_frame = 4)
+{
+    if (!cm)
+    {
+        return false;
+    }
+    c::memset((u8 *)cm, 0, sizeof(chunk_mgr_t));
+    if (chunk_size < 4.0f)
+    {
+        chunk_size = 32.0f;
+    }
+    if (radius < 0)
+    {
+        radius = 0;
+    }
+    if (radius > 8)
+    {
+        radius = 8;
+    }
+
+    u32 side = (u32)(radius * 2 + 1);
+    u32 cap  = side * side + 8;
+    cm->slots = (chunk_slot_t *)c::calloc((u64)cap, sizeof(chunk_slot_t));
+    if (!cm->slots)
+    {
+        return false;
+    }
+
+    cm->chunk_size          = chunk_size;
+    cm->radius              = radius;
+    cm->max_loads_per_frame = (max_loads_per_frame > 0) ? max_loads_per_frame : 4;
+    cm->slot_cap            = cap;
+    delta_store_init(&cm->deltas);
+    return true;
+}
+
+//# Bind load/unload callbacks: void fn(u8 *ctx, sea::chunk_event_t *ev).
+void chunks_set_callbacks(chunk_mgr_t *cm, u8 *on_load_fn, u8 *on_unload_fn, u8 *cb_ctx)
+{
+    if (!cm)
+    {
+        return;
+    }
+    cm->on_load_fn   = on_load_fn;
+    cm->on_unload_fn = on_unload_fn;
+    cm->cb_ctx       = cb_ctx;
+}
+
+//# Unload all active chunks and free all memory owned by a chunk_mgr_t.
+void chunks_shutdown(chunk_mgr_t *cm, world_t *w = (world_t *)(0))
+{
+    if (!cm)
+    {
+        return;
+    }
+    if (cm->slots)
+    {
+        for (u32 i = 0; i < cm->slot_cap; i++)
+        {
+            chunk_slot_t *s = &cm->slots[i];
+            if (s->active != 0)
+            {
+                if (cm->on_unload_fn)
+                {
+                    chunk_event_t ev;
+                    ev.mgr   = cm;
+                    ev.slot  = s;
+                    ev.world = w;
+                    ev.cx    = s->cx;
+                    ev.cz    = s->cz;
+                    u8 *ufn  = cm->on_unload_fn;
+                    ufn(cm->cb_ctx, &ev);
+                }
+                chunk_despawn_entities(s, w);
+                s->active = 0;
+            }
+            if (s->ents)
+            {
+                c::free((u8 *)s->ents);
+                s->ents    = (u64 *)(0);
+                s->ent_cap = 0;
+            }
+        }
+        c::free((u8 *)cm->slots);
+    }
+    delta_store_shutdown(&cm->deltas);
+    c::memset((u8 *)cm, 0, sizeof(chunk_mgr_t));
+}
+
+//# Convert a local (rebased) scene position into true global world coordinates.
+vec3_f32_t chunks_local_to_global(chunk_mgr_t *cm, vec3_f32_t local_pos)
+{
+    if (!cm)
+    {
+        return local_pos;
+    }
+    return vec3_f32_add(local_pos, cm->origin_offset);
+}
+
+//# Convert a true global world position into local (rebased) scene coordinates.
+vec3_f32_t chunks_global_to_local(chunk_mgr_t *cm, vec3_f32_t global_pos)
+{
+    if (!cm)
+    {
+        return global_pos;
+    }
+    return vec3_f32_sub(global_pos, cm->origin_offset);
+}
+
+//# Find an active chunk_slot_t for (cx, cz), or null if not currently loaded.
+chunk_slot_t *chunks_find(chunk_mgr_t *cm, i32 cx, i32 cz)
+{
+    if (!cm || !cm->slots)
+    {
+        return (chunk_slot_t *)(0);
+    }
+    for (u32 i = 0; i < cm->slot_cap; i++)
+    {
+        if (cm->slots[i].active != 0 && cm->slots[i].cx == cx && cm->slots[i].cz == cz)
+        {
+            return &cm->slots[i];
+        }
+    }
+    return (chunk_slot_t *)(0);
+}
+
+//# Stream chunks around focus_pos (scene-local coords): unloads out-of-ring chunks and loads missing ones.
+//# Returns number of chunks loaded during this update.
+u32 chunks_update(chunk_mgr_t *cm, world_t *w, vec3_f32_t focus_local_pos)
+{
+    if (!cm || !cm->slots)
+    {
+        return 0;
+    }
+
+    vec3_f32_t gpos = chunks_local_to_global(cm, focus_local_pos);
+    f32 inv_sz = 1.0f / cm->chunk_size;
+    i32 fcx = _pg_floor_i32(gpos.x * inv_sz);
+    i32 fcz = _pg_floor_i32(gpos.z * inv_sz);
+    cm->focus_cx  = fcx;
+    cm->focus_cz  = fcz;
+    cm->has_focus = true;
+
+    /* 1. Unload chunks outside [fcx-radius..fcx+radius] x [fcz-radius..fcz+radius] */
+    for (u32 i = 0; i < cm->slot_cap; i++)
+    {
+        chunk_slot_t *s = &cm->slots[i];
+        if (s->active == 0)
+        {
+            continue;
+        }
+        i32 dx = s->cx - fcx;
+        i32 dz = s->cz - fcz;
+        if (dx < 0)
+        {
+            dx = -dx;
+        }
+        if (dz < 0)
+        {
+            dz = -dz;
+        }
+        if (dx > cm->radius || dz > cm->radius)
+        {
+            if (cm->on_unload_fn)
+            {
+                chunk_event_t ev;
+                ev.mgr   = cm;
+                ev.slot  = s;
+                ev.world = w;
+                ev.cx    = s->cx;
+                ev.cz    = s->cz;
+                u8 *ufn  = cm->on_unload_fn;
+                ufn(cm->cb_ctx, &ev);
+            }
+            chunk_despawn_entities(s, w);
+            s->active = 0;
+            if (cm->active_count > 0)
+            {
+                cm->active_count--;
+            }
+        }
+    }
+
+    /* 2. Load missing chunks inside ring (nearest-ring-first up to max_loads_per_frame) */
+    u32 loaded = 0;
+    for (i32 ring = 0; ring <= cm->radius && loaded < cm->max_loads_per_frame; ring++)
+    {
+        for (i32 dz = -ring; dz <= ring && loaded < cm->max_loads_per_frame; dz++)
+        {
+            for (i32 dx = -ring; dx <= ring && loaded < cm->max_loads_per_frame; dx++)
+            {
+                i32 adx = (dx < 0) ? -dx : dx;
+                i32 adz = (dz < 0) ? -dz : dz;
+                if (adx != ring && adz != ring)
+                {
+                    continue;
+                }
+                i32 cx = fcx + dx;
+                i32 cz = fcz + dz;
+                if (chunks_find(cm, cx, cz) != (chunk_slot_t *)(0))
+                {
+                    continue;
+                }
+
+                /* Find a free slot */
+                chunk_slot_t *free_s = (chunk_slot_t *)(0);
+                for (u32 si = 0; si < cm->slot_cap; si++)
+                {
+                    if (cm->slots[si].active == 0)
+                    {
+                        free_s = &cm->slots[si];
+                        break;
+                    }
+                }
+                if (!free_s)
+                {
+                    return loaded;
+                }
+
+                free_s->cx            = cx;
+                free_s->cz            = cz;
+                free_s->active        = 1;
+                free_s->terrain_ent_h = 0;
+                free_s->mesh_h        = 0;
+                free_s->ent_count     = 0;
+                cm->active_count++;
+
+                if (cm->on_load_fn)
+                {
+                    chunk_event_t ev;
+                    ev.mgr   = cm;
+                    ev.slot  = free_s;
+                    ev.world = w;
+                    ev.cx    = cx;
+                    ev.cz    = cz;
+                    u8 *lfn  = cm->on_load_fn;
+                    lfn(cm->cb_ctx, &ev);
+                }
+                loaded++;
+            }
+        }
+    }
+
+    return loaded;
+}
+
+//# Floating-point origin rebasing: if focus exceeds threshold on XZ, shift world/cam/player back near (0, 0).
+//# Returns true if a rebase occurred (caller should re-sync phys_world_t if active).
+bool chunks_rebase_origin(chunk_mgr_t *cm, world_t *w, gfx_camera_f32_t *cam,
+                          player_t *player, f32 threshold = 256.0f)
+{
+    if (!cm || threshold < 16.0f)
+    {
+        return false;
+    }
+
+    vec3_f32_t ref = vec3_f32(0.0f, 0.0f, 0.0f);
+    if (player)
+    {
+        ref = player->feet_pos;
+    }
+    else if (cam)
+    {
+        ref = cam->pos;
+    }
+
+    if (abs_f32(ref.x) < threshold && abs_f32(ref.z) < threshold)
+    {
+        return false;
+    }
+
+    /* Snap shift to whole chunk_size multiples for crisp grid alignment */
+    f32 sx = (f32)_pg_floor_i32(ref.x / cm->chunk_size) * cm->chunk_size;
+    f32 sz = (f32)_pg_floor_i32(ref.z / cm->chunk_size) * cm->chunk_size;
+    if (abs_f32(sx) < 0.01f && abs_f32(sz) < 0.01f)
+    {
+        return false;
+    }
+
+    cm->origin_offset.x = cm->origin_offset.x + sx;
+    cm->origin_offset.z = cm->origin_offset.z + sz;
+
+    if (w && w->ents.slots)
+    {
+        for (u32 i = 1; i < w->ents.top; i++)
+        {
+            if ((w->ents.gen[i] & 1) == 0)
+            {
+                continue;
+            }
+            entity_t *e = (entity_t *)pool_at(&w->ents, i);
+            /* Only shift root entities; children inherit parent world transform */
+            if (e->parent_h == 0)
+            {
+                e->pos.x = e->pos.x - sx;
+                e->pos.z = e->pos.z - sz;
+            }
+        }
+    }
+    if (player)
+    {
+        player->feet_pos.x = player->feet_pos.x - sx;
+        player->feet_pos.z = player->feet_pos.z - sz;
+    }
+    if (cam)
+    {
+        cam->pos.x = cam->pos.x - sx;
+        cam->pos.z = cam->pos.z - sz;
+    }
+
+    return true;
+}
+
+} // namespace sea
+
+#endif

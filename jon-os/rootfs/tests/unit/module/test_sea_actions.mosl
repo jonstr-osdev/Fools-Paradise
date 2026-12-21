@@ -1,0 +1,198 @@
+/*************************************************************************************//*
+/
+/  Unit & Integration Tests for /lib/sea/actions.mosl & /projects/sea_template/
+/   - Tests data-driven doors, switches, multi-target lights, pickups, inventory,
+/     walk-in triggers (enter/exit + once), readable signs, world_stack portals,
+/     and save/load persistence round-trip on the real template project & scenes.
+/
+*//*************************************************************************************/
+
+#include "/lib/sea/sea.mosl"
+
+namespace test_sea_actions
+{
+
+u32 _pass = 0;
+u32 _fail = 0;
+u32 _ev_pickups = 0;
+u32 _ev_doors   = 0;
+u32 _ev_trigs   = 0;
+
+void _chk(bool cond, u8 *label)
+{
+    if (cond)
+    {
+        _pass++;
+    }
+    else
+    {
+        _fail++;
+        u8 msg[160];
+        c::snprintf(&msg[0], 160, "SEA_ACT_TEST:FAIL:%s\r\n", label);
+        c::dbg_log(&msg[0]);
+    }
+}
+
+void _on_ev(u8 *ctx, sea::game_event_t *ev)
+{
+    if (!ev) { return; }
+    if (ev->type == SEA_EV_ACT_PICKUP)    { _ev_pickups++; }
+    if (ev->type == SEA_EV_ACT_DOOR)      { _ev_doors++; }
+    if (ev->type == SEA_EV_TRIGGER_ENTER) { _ev_trigs++; }
+}
+
+void run_all()
+{
+    _pass = 0; _fail = 0;
+    _ev_pickups = 0; _ev_doors = 0; _ev_trigs = 0;
+
+    /* 1. Inventory standalone checks */
+    sea::inventory_t inv;
+    sea::inv_clear(&inv);
+    _chk(!sea::inv_has(&inv, "key_red"), "inv starts empty");
+    _chk(sea::inv_add(&inv, "key_red", 1), "inv_add key_red");
+    _chk(sea::inv_add(&inv, "ammo", 12), "inv_add ammo");
+    _chk(sea::inv_add(&inv, "ammo", 8), "inv_add stacks");
+    _chk(sea::inv_count(&inv, "ammo") == 20, "inv_count == 20");
+    _chk(sea::inv_remove(&inv, "ammo", 5) && sea::inv_count(&inv, "ammo") == 15, "inv_remove partial");
+    _chk(sea::inv_remove(&inv, "key_red", 1) && !sea::inv_has(&inv, "key_red"), "inv_remove clears item");
+
+    /* 2. Load real /projects/sea_template/game.seaproj + level_main.scene */
+    asset_mgr_t assets;
+    aot_mixer_t mixer;
+    sea::world_t world;
+    sea::phys_world_t phys;
+    sea::world_stack_t wstack;
+    sea::project_t proj;
+    gfx_camera_f32_t cam;
+
+    mixer_init(&mixer, AOT_MIXER_DEFAULT_RATE, 8, false);
+    _chk(assets_init(&assets, 128, &mixer), "assets_init");
+    sea::actions_register_default_assets(&assets);
+    _chk(sea::world_init(&world, SEA_MAX_ENTITIES), "world_init");
+    sea::world_bind_assets(&world, &assets);
+    _chk(sea::phys_init(&phys, 4.0f), "phys_init");
+    sea::world_stack_init(&wstack);
+    gfx_camera_f32_init(&cam, vec3_f32(0.0f, 1.8f, 10.0f), 68.0f, 1.6f, 0.15f, 120.0f);
+
+    sea::project_init(&proj, "Test");
+    _chk(sea::project_load_fpfs(&proj, "/projects/sea_template/game.seaproj"), "load template .seaproj");
+    _chk(proj.scene_count == 2, "template has 2 scenes");
+    _chk(c::strcmp(&proj.game_script[0], "/projects/sea_template/game_logic.mosl") == 0, "project script path matches");
+    sea::project_load_assets(&proj, &assets);
+    _chk(sea::scene_load_fpfs(&world, &cam, &proj.scenes[0][0]), "load level_main.scene");
+
+    sea::runtime_t rt;
+    c::memset((u8 *)&rt, 0, sizeof(sea::runtime_t));
+    rt.world    = &world;
+    rt.phys     = &phys;
+    rt.assets   = &assets;
+    rt.mixer    = &mixer;
+    rt.cam      = &cam;
+    rt.dt       = 0.0166667f;
+    rt.fixed_dt = 0.0166667f;
+    rt.running  = true;
+    sea::phys_sync_world(&phys, &world);
+
+    sea::action_sys_t act;
+    sea::actions_init(&act, (sea::audio3d_t *)(0), &wstack, &proj);
+    sea::events_subscribe(&act.bus, 0, (u8 *)&_on_ev, (u8 *)(0));
+    u32 ndoors = sea::actions_sync_scene(&act, &world);
+    _chk(ndoors == 1, "sync_scene found 1 door (gate_door)");
+
+    sea::actions_place_player_at_spawn(&rt, vec3_f32(0.0f, 0.0f, 0.0f));
+    _chk(abs_f32(rt.player.feet_pos.z - 10.0f) < 0.25f, "player placed at player_spawn z=10");
+
+    /* 3. Locked gate_door refuses direct interaction without key_red */
+    u64 h_door = sea::entity_find_by_name(&world, "gate_door");
+    u64 h_sw   = sea::entity_find_by_name(&world, "lever_gate");
+    u64 h_lamp = sea::entity_find_by_name(&world, "vault_lamp");
+    u64 h_key  = sea::entity_find_by_name(&world, "key_red");
+    u64 h_sign = sea::entity_find_by_name(&world, "info_sign");
+    u64 h_port = sea::entity_find_by_name(&world, "vault_portal");
+    _chk(h_door != 0 && h_sw != 0 && h_lamp != 0 && h_key != 0 && h_sign != 0 && h_port != 0, "all template entities exist");
+
+    f32 closed_y = sea::entity_get(&world, h_door)->pos.y;
+    _chk(!sea::actions_interact(&act, &rt, h_door), "locked gate_door refuses without key");
+
+    /* 4. Take key_red pickup */
+    _chk(sea::actions_interact(&act, &rt, h_key), "pickup key_red succeeds");
+    _chk(sea::inv_has(&act.inv, "key_red"), "inventory now holds key_red");
+    _chk(sea::entity_get(&world, h_key)->visible == 0, "picked up key_red is hidden");
+
+    /* 5. Flip lever_gate -> opens gate_door AND turns on vault_lamp */
+    _chk(sea::entity_get(&world, h_lamp)->light_enabled == 0, "vault_lamp starts off");
+    _chk(sea::actions_interact(&act, &rt, h_sw), "lever_gate switch fires");
+    _chk(sea::entity_get(&world, h_lamp)->light_enabled == 1, "vault_lamp turned ON by switch");
+    for (u32 step = 0; step < 120; step++)
+    {
+        sea::actions_step_fixed(&act, &rt);
+    }
+    f32 open_y = sea::entity_get(&world, h_door)->pos.y;
+    _chk(open_y > closed_y + 3.0f, "gate_door slid open smoothly (+3.4m)");
+
+    /* 6. Walk into plate_welcome trigger volume -> fires once */
+    rt.player.feet_pos = vec3_f32(0.0f, 0.1f, 6.2f);
+    sea::actions_step_fixed(&act, &rt);
+    sea::events_dispatch(&act.bus);
+    _chk(_ev_trigs >= 1, "plate_welcome trigger entered event posted");
+    _chk(act.toast_msg[0] != 0, "plate_welcome displayed welcome toast");
+
+    /* 7. Read info_sign -> opens sign modal with pretty spaces */
+    _chk(sea::actions_interact(&act, &rt, h_sign), "info_sign interact succeeds");
+    _chk(act.sign_open, "sign_open is true");
+    _chk(c::strcmp(&act.sign_title[0], "Courtyard Instructions") == 0, "sign underscores prettified to spaces");
+
+    /* 8. Portal into level_vault.scene, grab gold_relic, pop back to Courtyard */
+    _chk(sea::actions_interact(&act, &rt, h_port), "vault_portal transitions to level_vault.scene");
+    _chk(sea::world_stack_depth(&wstack) == 1, "world_stack depth == 1");
+    u64 h_relic = sea::entity_find_by_name(&world, "gold_relic");
+    u64 h_ret   = sea::entity_find_by_name(&world, "return_portal");
+    _chk(h_relic != 0 && h_ret != 0, "level_vault entities loaded");
+    _chk(sea::actions_interact(&act, &rt, h_relic), "claimed gold_relic in vault");
+    _chk(sea::inv_has(&act.inv, "gold_relic"), "inventory has gold_relic");
+    _chk(sea::actions_interact(&act, &rt, h_ret), "return_portal pops back to level_main.scene");
+    _chk(sea::world_stack_depth(&wstack) == 0, "world_stack depth restored to 0");
+    _chk(sea::entity_find_by_name(&world, "gate_door") != 0, "level_main entities restored");
+    _chk(sea::inv_has(&act.inv, "gold_relic") && sea::inv_has(&act.inv, "key_red"), "inventory persisted across portal");
+
+    /* 9. Save / Load round-trip via sea::save_io */
+    sea::actions_flag_set(&act, "boss_cleared", 42);
+    act.player_hp = 77.0f;
+    sea::save_doc_t sdoc;
+    sea::save_init(&sdoc);
+    sea::actions_save(&act, &world, &sdoc);
+    _chk(sea::save_write_fpfs(&sdoc, "/projects/sea_template/_test_save.seasave"), "save_write_fpfs");
+    sea::save_shutdown(&sdoc);
+
+    /* Wipe action state and reload */
+    sea::inv_clear(&act.inv);
+    act.player_hp = 10.0f;
+    act.flag_count = 0;
+
+    sea::save_doc_t rdoc;
+    sea::save_init(&rdoc);
+    _chk(sea::save_read_fpfs(&rdoc, "/projects/sea_template/_test_save.seasave"), "save_read_fpfs");
+    sea::actions_load(&act, &world, &phys, &rdoc);
+    sea::save_shutdown(&rdoc);
+    _chk(abs_f32(act.player_hp - 77.0f) < 0.5f, "restored player_hp == 77");
+    _chk(sea::inv_has(&act.inv, "gold_relic") && sea::inv_has(&act.inv, "key_red"), "restored inventory items");
+    _chk(sea::actions_flag_get(&act, "boss_cleared", 0) == 42, "restored world flag == 42");
+    sea::events_dispatch(&act.bus);
+    _chk(_ev_pickups >= 2 && _ev_doors >= 1, "event bus received pickup & door events");
+
+    sea::project_shutdown(&proj);
+    sea::world_stack_shutdown(&wstack);
+    sea::phys_shutdown(&phys);
+    sea::world_shutdown(&world);
+    assets_destroy(&assets);
+    mixer_shutdown(&mixer);
+
+    u8 sum[96];
+    c::snprintf(&sum[0], 96, "SEA_ACT_TEST:SUMMARY:%d:%d:%d\r\n", (i64)(_pass + _fail), (i64)_pass, (i64)_fail);
+    c::dbg_log(&sum[0]);
+}
+
+} // namespace test_sea_actions
+
+test_sea_actions::run_all();

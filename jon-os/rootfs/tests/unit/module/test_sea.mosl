@@ -843,12 +843,266 @@ void _test_sea_editor_phases_1_to_4()
     assets_destroy(&am);
 }
 
+void _test_sea_phase0_fixes()
+{
+    _section("SEA PHASE 0: GROWABLE POOLS, RGB+FOG TEX, NEAREST LIGHTS, ASSET IO, SHADOWS");
+
+    /* 1. Growable pool_t preserves live handles, slot 0 sentinel, and free-list gaps */
+    pool_t gp;
+    _check(pool_init(&gp, sizeof(_aot_test_item_t), 4), "p0: pool_init cap=4");
+    pool_set_growable(&gp, true);
+    ((_aot_test_item_t *)gp.slots)->tag = 0xCAFEBABE;
+
+    u64 gh[40];
+    for (u32 i = 0; i < 40; i++)
+    {
+        gh[i] = pool_alloc(&gp);
+        if (gh[i] != 0)
+        {
+            ((_aot_test_item_t *)pool_get(&gp, gh[i]))->val = i * 3 + 7;
+        }
+    }
+    bool gp_ok = (gp.count == 40 && gp.cap > 40 && ((_aot_test_item_t *)gp.slots)->tag == 0xCAFEBABE);
+    for (u32 i = 0; i < 40; i++)
+    {
+        if (!pool_valid(&gp, gh[i]) || ((_aot_test_item_t *)pool_get(&gp, gh[i]))->val != i * 3 + 7)
+        {
+            gp_ok = false;
+        }
+    }
+    _check(gp_ok, "p0: growable pool_t expanded 4 -> 40 preserving all handles & nil sentinel");
+    pool_destroy(&gp);
+
+    /* 2. Growable asset_mgr_t + hash bucket growth beyond initial cap */
+    asset_mgr_t gam;
+    _check(assets_init(&gam, 4, (aot_mixer_t *)(0)), "p0: assets_init small cap=4");
+    bool gam_ok = true;
+    for (u32 i = 0; i < 30; i++)
+    {
+        u8 an[24];
+        c::snprintf(&an[0], 24, "g_txt_%u", (u64)i);
+        u64 aid = assets_push_text(&gam, &an[0], "payload", 7);
+        if (aid == 0 || assets_id(&gam, &an[0]) != aid)
+        {
+            gam_ok = false;
+            break;
+        }
+    }
+    for (u32 i = 0; i < 30 && gam_ok; i++)
+    {
+        u8 an[24];
+        c::snprintf(&an[0], 24, "g_txt_%u", (u64)i);
+        if (assets_id(&gam, &an[0]) == 0)
+        {
+            gam_ok = false;
+        }
+    }
+    _check(gam_ok, "p0: asset_mgr_t grew pool & hash buckets cleanly across 30 entries");
+    assets_destroy(&gam);
+
+    /* 3. Growable world_t > 300 entities & nearest-16 dynamic light selection */
+    sea::world_t w;
+    _check(sea::world_init(&w, 16), "p0: world_init cap=16 (growable)");
+    sea::mesh_t *mc = sea::mesh_cube();
+    u32 spawned = 0;
+    for (u32 i = 0; i < 300; i++)
+    {
+        u64 eh = sea::spawn(&w, mc, (gfx::tex_t *)(0),
+                            vec3_f32((f32)i * 2.0f, 0.0f, -20.0f),
+                            vec3_f32(0.0f, 0.0f, 0.0f),
+                            vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+        if (eh != 0)
+        {
+            spawned++;
+        }
+    }
+    _check_eq((i64)spawned, 300, "p0: world_t grew seamlessly to 300 live entities");
+
+    sea::world_clear(&w);
+    // Spawn 20 far lights first, then 1 very close green light and 1 directional light
+    for (u32 i = 0; i < 20; i++)
+    {
+        sea::spawn_light(&w, "FarL", vec3_f32(200.0f + (f32)i * 5.0f, 2.0f, 0.0f), 0xFFFF0000, 1.0f, 10.0f);
+    }
+    u64 near_lh = sea::spawn_light(&w, "NearGreen", vec3_f32(0.0f, 2.0f, -1.0f), 0xFF00FF00, 2.0f, 15.0f);
+    u64 dir_lh  = sea::spawn_light(&w, "SkyDir",    vec3_f32(500.0f, 50.0f, 500.0f), 0xFF88AAFF, 0.8f, 10.0f, SEA_LIGHT_DIR);
+    sea::entity_t *dl = sea::entity_get(&w, dir_lh);
+    dl->rot = vec3_f32(HALF_PI_F32, 0.0f, 0.0f);
+    sea::entity_sync_light_dir_from_rot(dl);
+    _check(abs_f32(dl->light_dir.y) < 0.05f && abs_f32(dl->light_dir.z) > 0.9f,
+           "p0: entity_sync_light_dir_from_rot rotates light_dir from entity Euler rot");
+
+    sea::renderer_t r;
+    _check(sea::renderer_init(&r, 96, 64), "p0: renderer_init");
+    sea::world_sync_env_and_lights_at(&w, &r, vec3_f32(0.0f, 2.0f, 0.0f));
+    bool found_dir  = false;
+    bool found_near = false;
+    for (i32 li = 0; li < SEA_MAX_LIGHTS; li++)
+    {
+        if (r.lights[li].enabled != 0)
+        {
+            if (r.lights[li].type == SEA_LIGHT_DIR && r.lights[li].color == 0xFF88AAFF)
+            {
+                found_dir = true;
+            }
+            if (r.lights[li].color == 0xFF00FF00)
+            {
+                found_near = true;
+            }
+        }
+    }
+    _check(found_dir && found_near && near_lh != 0,
+           "p0: nearest-16 light selection picks directional + closest lights over 20 older far lights");
+
+    /* 4. RGB colored lighting + entity tint + distance fog on TEXTURED meshes + SIMD/SMP parity */
+    sea::world_clear(&w);
+    w.sync_env     = 1;
+    w.sky_top      = 0xFF000000;
+    w.sky_bot      = 0xFF000000;
+    w.sun_strength = 0.0f;
+    w.ambient      = 0.10f;
+    w.fog_enabled  = 0;
+
+    gfx::tex_t *t_white = gfx::tex_checker(32, 32, 16, 0xFFFFFFFF, 0xFFFFFFFF);
+    u64 h_lit_cube = sea::spawn(&w, mc, t_white,
+                                vec3_f32(0.0f, 0.0f, -3.0f),
+                                vec3_f32(0.0f, 0.0f, 0.0f),
+                                vec3_f32(2.0f, 2.0f, 2.0f),
+                                0xFFFFFFFF);
+    sea::spawn_light(&w, "AlienGreen", vec3_f32(0.0f, 0.0f, -0.5f), 0xFF00FF00, 1.8f, 12.0f);
+
+    gfx_camera_f32_t cam;
+    gfx_camera_f32_init(&cam, vec3_f32(0.0f, 0.0f, 1.0f), 60.0f, 96.0f / 64.0f, 0.15f, 100.0f);
+    r.use_simd = false;
+    r.use_smp  = false;
+    sea::render_world(&r, &w, &cam);
+    u32 px_g = r.color_buf[32 * 96 + 48];
+    u32 pg_r = (px_g >> 16) & 0xFF;
+    u32 pg_g = (px_g >> 8)  & 0xFF;
+    u32 pg_b = px_g & 0xFF;
+    _check(pg_g > pg_r + 80 && pg_g > pg_b + 80,
+           "p0: textured cube receives RGB green point light (no grayscale collapse)");
+
+    // Entity tint on textured cube (red tint under white sun)
+    sea::world_clear(&w);
+    w.sun_dir      = vec3_f32_normalize(vec3_f32(0.0f, 0.0f, 1.0f));
+    w.sun_strength = 0.9f;
+    w.ambient      = 0.1f;
+    w.fog_enabled  = 0;
+    sea::spawn(&w, mc, t_white,
+               vec3_f32(0.0f, 0.0f, -3.0f),
+               vec3_f32(0.0f, 0.0f, 0.0f),
+               vec3_f32(2.0f, 2.0f, 2.0f),
+               0xFFFF2020);
+    sea::render_world(&r, &w, &cam);
+    u32 px_t = r.color_buf[32 * 96 + 48];
+    _check(((px_t >> 16) & 0xFF) > (((px_t >> 8) & 0xFF) + 100),
+           "p0: entity tint e->color modulates textured mesh");
+
+    // Textured distance fog blends to fog_color + SIMD/SMP pixel parity
+    w.fog_enabled = 1;
+    w.fog_color   = 0xFF183060;
+    w.fog_start   = 0.5f;
+    w.fog_end     = 2.0f;
+    r.use_simd    = false;
+    r.use_smp     = false;
+    sea::render_world(&r, &w, &cam);
+    u32 px_f = r.color_buf[32 * 96 + 48];
+    _check_hex((i64)px_f, 0xFF183060, "p0: distant textured cube fades cleanly to fog_color");
+
+    u32 *ref_f = (u32 *)c::malloc(96 * 64 * 4);
+    c::memcpy((u8 *)ref_f, (u8 *)r.color_buf, 96 * 64 * 4);
+    r.use_simd = true;
+    r.use_smp  = true;
+    sea::render_world(&r, &w, &cam);
+    bool ok_p0_par = (c::memcmp((u8 *)ref_f, (u8 *)r.color_buf, 96 * 64 * 4) == 0);
+    _check(ok_p0_par, "p0: RGB+fog textured SIMD+SMP matches Scalar reference pixel-for-pixel");
+    c::free((u8 *)ref_f);
+
+    /* 5. SEA_ENT_CAST_SHADOW renders blob shadow on ground */
+    sea::world_clear(&w);
+    w.sky_top      = 0xFF88AADD;
+    w.sky_bot      = 0xFF88AADD;
+    w.sun_dir      = vec3_f32(0.0f, 1.0f, 0.0f);
+    w.sun_strength = 0.8f;
+    w.ambient      = 0.2f;
+    w.fog_enabled  = 0;
+    w.ground_y     = 0.0f;
+    sea::mesh_t *mfl = sea::mesh_plane(20.0f, 20.0f, 2, 2, 1.0f);
+    sea::spawn(&w, mfl, (gfx::tex_t *)(0), vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFE0E0E0);
+    u64 h_sh = sea::spawn(&w, mc, (gfx::tex_t *)(0), vec3_f32(0.0f, 3.0f, -4.0f), vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.5f, 1.0f, 1.5f), 0xFFFF8844);
+    sea::entity_get(&w, h_sh)->flags = sea::entity_get(&w, h_sh)->flags | SEA_ENT_CAST_SHADOW;
+    gfx_camera_f32_init(&cam, vec3_f32(0.0f, 2.0f, 2.0f), 60.0f, 96.0f / 64.0f, 0.15f, 100.0f);
+    gfx_camera_f32_rotate(&cam, 0.0f, -0.35f);
+    sea::render_world(&r, &w, &cam);
+    _check(r.tris_submitted >= 22, "p0: SEA_ENT_CAST_SHADOW submits ground-projected blob shadow disc");
+    sea::mesh_free(mfl);
+
+    /* 6. Growable screen triangle queue (> SEA_INIT_SCREEN_TRIS = 8192) */
+    sea::world_clear(&w);
+    for (i32 k = 0; k < 750; k++)
+    {
+        sea::spawn(&w, mc, (gfx::tex_t *)(0),
+                   vec3_f32(0.0f, 0.0f, -4.0f - (f32)k * 0.002f),
+                   vec3_f32(0.0f, 0.0f, 0.0f),
+                   vec3_f32(2.0f, 2.0f, 2.0f), 0xFF88CCFF);
+    }
+    gfx_camera_f32_init(&cam, vec3_f32(0.0f, 0.0f, 2.0f), 65.0f, 96.0f / 64.0f, 0.15f, 100.0f);
+    r.backface_cull = false;
+    sea::render_world(&r, &w, &cam);
+    r.backface_cull = true;
+    _check(r.tri_cap > SEA_INIT_SCREEN_TRIS && r.tris_drawn > SEA_INIT_SCREEN_TRIS && r.tris_dropped == 0,
+           "p0: renderer triangle queue grew past 8192 tris with zero drops");
+
+    /* 7. scene_serialize emits ASSET_OBJ / ASSET_WAV and reloads cleanly into an EMPTY asset_mgr_t */
+    asset_mgr_t am_src;
+    asset_mgr_t am_dst;
+    _check(assets_init(&am_src, 16, (aot_mixer_t *)(0)) && assets_init(&am_dst, 16, (aot_mixer_t *)(0)),
+           "p0: init src & empty dst asset_mgr_t");
+    u64 h_cot = assets_load_obj(&am_src, "custom_cottage", "/projects/sea/assets/cottage.obj");
+    u64 h_wav = assets_load_wav(&am_src, "custom_wav", "/audio/Hallelujah.wav");
+    u8 *src_p = "";
+    _check(h_cot != 0 && h_wav != 0 && assets_source(&am_src, h_cot, &src_p) == ASSET_SRC_OBJ &&
+           c::strcmp(src_p, "/projects/sea/assets/cottage.obj") == 0,
+           "p0: asset_mgr_t tracks FPFS source metadata");
+
+    sea::world_clear(&w);
+    sea::world_bind_assets(&w, &am_src);
+    u64 h_ce = sea::spawn_named(&w, "custom_cottage", "",
+                                vec3_f32(1.0f, 0.0f, -5.0f), vec3_f32(0.0f, 0.0f, 0.0f),
+                                vec3_f32(0.2f, 0.2f, 0.2f), 0xFFFFFFFF);
+    sea::entity_set_archetype(sea::entity_get(&w, h_ce), "house_suburban");
+
+    u32 slen = 0;
+    u8 *sbuf = sea::scene_serialize(&w, &cam, &slen);
+    _check(sbuf != (u8 *)(0) && slen > 50, "p0: scene_serialize succeeded with custom assets");
+
+    sea::world_t w2;
+    sea::world_init(&w2, 16);
+    sea::world_bind_assets(&w2, &am_dst);
+    _check(sea::scene_deserialize(&w2, &cam, sbuf, slen), "p0: scene_deserialize into empty asset_mgr_t");
+    c::free(sbuf);
+    _check(assets_id(&am_dst, "custom_cottage") != 0 && assets_id(&am_dst, "custom_wav") != 0,
+           "p0: scene_serialize emitted ASSET_OBJ & ASSET_WAV and auto-reloaded them into empty asset_mgr_t");
+    _check(w2.ents.count == 1, "p0: reloaded custom entity present in fresh world");
+
+    sea::world_shutdown(&w2);
+    assets_destroy(&am_src);
+    assets_destroy(&am_dst);
+    sea::renderer_shutdown(&r);
+    sea::world_shutdown(&w);
+    sea::mesh_free(mc);
+    gfx::tex_free(t_white);
+    _check(h_lit_cube != 0, "p0: cleanup complete");
+}
+
 _test_unified_std_math_gfx();
 _test_gfx_tex_canvas_and_sea_meshes();
 _test_sea_raster_frustum_simd_smp();
 _test_aot_pool_and_sea_handles();
 _test_aot_assets_mixer_and_sea_integration();
 _test_sea_editor_phases_1_to_4();
+_test_sea_phase0_fixes();
 
 simd::set_mode(SIMD_MODE_AUTO);
 _mod_end();

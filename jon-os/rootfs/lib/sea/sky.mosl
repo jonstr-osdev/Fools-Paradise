@@ -1,0 +1,455 @@
+/*************************************************************************************//*
+/
+/  Sea 3D Time-of-Day Clock & Pitch-Aware Atmospheric Sky Dome
+/   - Generic sea::clock_t (day, minutes 0..1440, time_scale, advance_minutes time-skip)
+/   - Smooth dawn / day / dusk / night sky, fog, sun, moon, ambient, and star curves
+/   - Camera-orientation-aware sky dome renderer (zenith/horizon/nadir, sun & moon discs,
+/     deterministic procgen starfield) + depth/Hi-Z clear
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_SEA_SKY
+#define MOSL_SEA_SKY
+
+#include "/lib/sea/procgen.mosl"
+#include "/lib/sea/raster.mosl"
+#include "/lib/sea/scene.mosl"
+
+namespace sea
+{
+
+struct clock_t {
+    u32 day;
+    u32 day_of_week;
+    f32 minutes;
+    f32 time_scale;
+};
+
+struct sky_state_t {
+    u32        zenith_color;
+    u32        horizon_color;
+    u32        nadir_color;
+    u32        fog_color;
+    u32        sun_color;
+    u32        moon_color;
+    vec3_f32_t sun_dir;
+    vec3_f32_t moon_dir;
+    f32        sun_strength;
+    f32        ambient;
+    f32        star_alpha;
+    u64        star_seed;
+};
+
+/* ---- Time-of-Day Clock ---- */
+
+//# Initialize a generic game clock (start_hour in 0..24, time_scale = game minutes per real second).
+void clock_init(clock_t *clk, f32 start_hour = 8.0f, f32 time_scale = 1.0f, u32 start_day = 1, u32 start_dow = 5)
+{
+    if (!clk)
+    {
+        return;
+    }
+    clk->day         = (start_day > 0) ? start_day : 1;
+    clk->day_of_week = start_dow % 7;
+    clk->minutes     = clamp_f32(start_hour, 0.0f, 23.99f) * 60.0f;
+    clk->time_scale  = (time_scale >= 0.0f) ? time_scale : 1.0f;
+}
+
+//# Advance clock by a number of in-game minutes (supports time-skip / sleep); returns days elapsed.
+u32 clock_advance_minutes(clock_t *clk, f32 delta_minutes)
+{
+    if (!clk || delta_minutes <= 0.0f)
+    {
+        return 0;
+    }
+    clk->minutes = clk->minutes + delta_minutes;
+    u32 days_wrapped = 0;
+    while (clk->minutes >= 1440.0f)
+    {
+        clk->minutes     = clk->minutes - 1440.0f;
+        clk->day         = clk->day + 1;
+        clk->day_of_week = (clk->day_of_week + 1) % 7;
+        days_wrapped++;
+    }
+    return days_wrapped;
+}
+
+//# Advance clock by real elapsed seconds dt_sec scaled by clk->time_scale.
+u32 clock_advance(clock_t *clk, f32 dt_sec)
+{
+    if (!clk || dt_sec <= 0.0f)
+    {
+        return 0;
+    }
+    return clock_advance_minutes(clk, dt_sec * clk->time_scale);
+}
+
+//# Current clock hour (0..23).
+u32 clock_hour(clock_t *clk)
+{
+    if (!clk)
+    {
+        return 0;
+    }
+    u32 m = (u32)clk->minutes;
+    return (m / 60) % 24;
+}
+
+//# Current clock minute (0..59).
+u32 clock_minute(clock_t *clk)
+{
+    if (!clk)
+    {
+        return 0;
+    }
+    u32 m = (u32)clk->minutes;
+    return m % 60;
+}
+
+//# Fraction of the 24-hour day in [0.0, 1.0).
+f32 clock_day_frac(clock_t *clk)
+{
+    if (!clk)
+    {
+        return 0.0f;
+    }
+    return clamp_f32(clk->minutes / 1440.0f, 0.0f, 0.9999f);
+}
+
+//# True when the sun is below the horizon (before 06:00 or after 19:30).
+bool clock_is_night(clock_t *clk)
+{
+    if (!clk)
+    {
+        return false;
+    }
+    return (clk->minutes < 360.0f || clk->minutes >= 1170.0f);
+}
+
+//# Format clock time as "Day N HH:MM" into out_buf.
+void clock_fmt_time(clock_t *clk, u8 *out_buf, u32 cap)
+{
+    if (!clk || !out_buf || cap == 0)
+    {
+        return;
+    }
+    u32 h = clock_hour(clk);
+    u32 m = clock_minute(clk);
+    u8 hs[4];
+    u8 ms[4];
+    hs[0] = (u8)('0' + (h / 10));
+    hs[1] = (u8)('0' + (h % 10));
+    hs[2] = 0;
+    ms[0] = (u8)('0' + (m / 10));
+    ms[1] = (u8)('0' + (m % 10));
+    ms[2] = 0;
+    c::snprintf(out_buf, cap, "Day %u %s:%s", (u64)clk->day, &hs[0], &ms[0]);
+}
+
+/* ---- Atmospheric Time-of-Day Curve Evaluation ---- */
+
+u32 _sky_lerp_col(u32 a, u32 b, f32 t)
+{
+    f32 ct = clamp_f32(t, 0.0f, 1.0f);
+    return gfx_color_lerp_256(a, b, (u32)(ct * 256.0f));
+}
+
+//# Evaluate sun/moon orientation, sky/fog palette, lighting, and stars from a clock_t.
+void sky_eval_clock(sky_state_t *sky, clock_t *clk)
+{
+    if (!sky || !clk)
+    {
+        return;
+    }
+
+    /* Sun angle: 06:00 -> sunrise (0), 12:00 -> noon (PI/2), 18:00 -> sunset (PI), 00:00 -> midnight (-PI/2) */
+    f32 day_f = clock_day_frac(clk);
+    f32 angle = (day_f - 0.25f) * TAU_F32;
+    f32 elev  = sin_f32(angle);
+    f32 horiz = cos_f32(angle);
+
+    sky->sun_dir  = vec3_f32_normalize(vec3_f32(horiz * 0.92f, elev, 0.38f));
+    sky->moon_dir = vec3_f32_normalize(vec3_f32(-sky->sun_dir.x, -sky->sun_dir.y, -sky->sun_dir.z));
+    if (sky->star_seed == 0)
+    {
+        sky->star_seed = 0x57A25EED12345678;
+    }
+
+    u32 night_zen = gfx_rgb(6,   10,  22);
+    u32 night_hor = gfx_rgb(16,  24,  44);
+    u32 night_nad = gfx_rgb(10,  14,  24);
+    u32 night_fog = gfx_rgb(12,  18,  34);
+
+    u32 dusk_zen  = gfx_rgb(36,  42,  82);
+    u32 dusk_hor  = gfx_rgb(225, 118, 66);
+    u32 dusk_nad  = gfx_rgb(56,  40,  46);
+    u32 dusk_fog  = gfx_rgb(142, 92,  76);
+
+    u32 day_zen   = gfx_rgb(46,  112, 210);
+    u32 day_hor   = gfx_rgb(156, 202, 240);
+    u32 day_nad   = gfx_rgb(76,  86,  98);
+    u32 day_fog   = gfx_rgb(148, 186, 224);
+
+    if (elev <= -0.15f)
+    {
+        sky->zenith_color  = night_zen;
+        sky->horizon_color = night_hor;
+        sky->nadir_color   = night_nad;
+        sky->fog_color     = night_fog;
+        sky->sun_strength  = 0.08f;
+        sky->ambient       = 0.14f;
+        sky->star_alpha    = 1.0f;
+    }
+    else if (elev < 0.15f)
+    {
+        f32 t = (elev + 0.15f) / 0.30f;
+        sky->zenith_color  = _sky_lerp_col(night_zen, dusk_zen, t);
+        sky->horizon_color = _sky_lerp_col(night_hor, dusk_hor, t);
+        sky->nadir_color   = _sky_lerp_col(night_nad, dusk_nad, t);
+        sky->fog_color     = _sky_lerp_col(night_fog, dusk_fog, t);
+        sky->sun_strength  = 0.08f + t * 0.42f;
+        sky->ambient       = 0.14f + t * 0.10f;
+        sky->star_alpha    = clamp_f32(1.0f - t * 1.4f, 0.0f, 1.0f);
+    }
+    else if (elev < 0.45f)
+    {
+        f32 t = (elev - 0.15f) / 0.30f;
+        sky->zenith_color  = _sky_lerp_col(dusk_zen, day_zen, t);
+        sky->horizon_color = _sky_lerp_col(dusk_hor, day_hor, t);
+        sky->nadir_color   = _sky_lerp_col(dusk_nad, day_nad, t);
+        sky->fog_color     = _sky_lerp_col(dusk_fog, day_fog, t);
+        sky->sun_strength  = 0.50f + t * 0.45f;
+        sky->ambient       = 0.24f + t * 0.12f;
+        sky->star_alpha    = 0.0f;
+    }
+    else
+    {
+        sky->zenith_color  = day_zen;
+        sky->horizon_color = day_hor;
+        sky->nadir_color   = day_nad;
+        sky->fog_color     = day_fog;
+        sky->sun_strength  = 0.95f;
+        sky->ambient       = 0.36f;
+        sky->star_alpha    = 0.0f;
+    }
+
+    sky->sun_color  = (elev < 0.25f) ? gfx_rgb(255, 190, 110) : gfx_rgb(255, 248, 224);
+    sky->moon_color = gfx_rgb(210, 224, 248);
+}
+
+//# Apply evaluated sky_state_t palette, sun direction, ambient, and fog to a world_t.
+void sky_apply_to_world(sky_state_t *sky, world_t *w)
+{
+    if (!sky || !w)
+    {
+        return;
+    }
+    w->sky_top      = sky->zenith_color;
+    w->sky_bot      = sky->horizon_color;
+    w->fog_color    = sky->fog_color;
+    w->sun_dir      = (sky->sun_dir.y >= -0.05f) ? sky->sun_dir : sky->moon_dir;
+    w->sun_strength = sky->sun_strength;
+    w->ambient      = sky->ambient;
+    w->sync_env     = 1;
+}
+
+/* ---- Pitch-Aware Sky Dome Renderer (Gradient + Sun/Moon Discs + Night Stars) ---- */
+
+void _sky_draw_disc(renderer_t *r, gfx_camera_f32_t *cam, vec3_f32_t dir,
+                    f32 angular_rad, u32 core_col, u32 halo_col)
+{
+    if (dir.y < -0.15f)
+    {
+        return;
+    }
+    f32 fwd_dot = vec3_f32_dot(dir, cam->forward);
+    if (fwd_dot <= 0.05f)
+    {
+        return;
+    }
+
+    mat4_f32_t vp;
+    gfx_camera_f32_get_vp(cam, &vp);
+    vec3_f32_t far_pt = vec3_f32_add(cam->pos, vec3_f32_mul_scalar(dir, 80.0f));
+    vec4_f32_t clip   = mat4_f32_mul_point(&vp, far_pt);
+    if (clip.w <= 0.1f)
+    {
+        return;
+    }
+
+    f32 invw = 1.0f / clip.w;
+    f32 sx   = (clip.x * invw + 1.0f) * (f32)r->w * 0.5f;
+    f32 sy   = (1.0f - clip.y * invw) * (f32)r->h * 0.5f;
+
+    f32 tan_half = tan_f32(cam->fov_deg * 0.5f * DEG2RAD_F32);
+    f32 px_rad   = (angular_rad / max_f32(tan_half, 0.1f)) * ((f32)r->h * 0.5f);
+    if (px_rad < 2.0f)
+    {
+        px_rad = 2.0f;
+    }
+    f32 halo_rad = px_rad * 2.2f;
+
+    i32 ix0 = (i32)(sx - halo_rad);
+    i32 ix1 = (i32)(sx + halo_rad);
+    i32 iy0 = (i32)(sy - halo_rad);
+    i32 iy1 = (i32)(sy + halo_rad);
+    if (ix0 < 0)
+    {
+        ix0 = 0;
+    }
+    if (iy0 < 0)
+    {
+        iy0 = 0;
+    }
+    if (ix1 >= (i32)r->w)
+    {
+        ix1 = (i32)r->w - 1;
+    }
+    if (iy1 >= (i32)r->h)
+    {
+        iy1 = (i32)r->h - 1;
+    }
+
+    f32 core_sq = px_rad * px_rad;
+    f32 halo_sq = halo_rad * halo_rad;
+
+    for (i32 py = iy0; py <= iy1; py++)
+    {
+        f32 dy = ((f32)py + 0.5f) - sy;
+        u64 row = (u64)py * (u64)r->w;
+        for (i32 px = ix0; px <= ix1; px++)
+        {
+            f32 dx  = ((f32)px + 0.5f) - sx;
+            f32 dsq = dx * dx + dy * dy;
+            if (dsq <= core_sq)
+            {
+                r->color_buf[row + (u64)px] = core_col;
+            }
+            else if (dsq <= halo_sq)
+            {
+                f32 d = sqrt_f32(dsq);
+                f32 fall = 1.0f - (d - px_rad) / (halo_rad - px_rad);
+                u32 t256 = (u32)(clamp_f32(fall * fall * 0.65f, 0.0f, 1.0f) * 256.0f);
+                r->color_buf[row + (u64)px] = gfx_color_lerp_256(r->color_buf[row + (u64)px], halo_col, t256);
+            }
+        }
+    }
+}
+
+void _sky_draw_stars(renderer_t *r, gfx_camera_f32_t *cam, sky_state_t *sky)
+{
+    if (sky->star_alpha <= 0.02f)
+    {
+        return;
+    }
+
+    mat4_f32_t vp;
+    gfx_camera_f32_get_vp(cam, &vp);
+
+    rng_t rng;
+    rng_seed(&rng, sky->star_seed, 7);
+
+    u32 star_count = 96;
+    for (u32 i = 0; i < star_count; i++)
+    {
+        f32 az   = rng_f32(&rng) * TAU_F32;
+        f32 el   = 0.08f + rng_f32(&rng) * 1.40f;
+        f32 brt  = 0.45f + rng_f32(&rng) * 0.55f;
+        f32 ce   = cos_f32(el);
+        vec3_f32_t dir = vec3_f32(ce * cos_f32(az), sin_f32(el), ce * sin_f32(az));
+
+        if (vec3_f32_dot(dir, cam->forward) <= 0.05f)
+        {
+            continue;
+        }
+        vec3_f32_t wp   = vec3_f32_add(cam->pos, vec3_f32_mul_scalar(dir, 80.0f));
+        vec4_f32_t clip = mat4_f32_mul_point(&vp, wp);
+        if (clip.w <= 0.1f)
+        {
+            continue;
+        }
+        f32 invw = 1.0f / clip.w;
+        i32 sx = (i32)((clip.x * invw + 1.0f) * (f32)r->w * 0.5f);
+        i32 sy = (i32)((1.0f - clip.y * invw) * (f32)r->h * 0.5f);
+        if (sx >= 0 && sx < (i32)r->w && sy >= 0 && sy < (i32)r->h)
+        {
+            u32 t256 = (u32)(clamp_f32(sky->star_alpha * brt, 0.0f, 1.0f) * 256.0f);
+            u64 idx  = (u64)sy * (u64)r->w + (u64)sx;
+            r->color_buf[idx] = gfx_color_lerp_256(r->color_buf[idx], 0xFFF2F6FF, t256);
+        }
+    }
+}
+
+//# Clear depth/Hi-Z and render a camera-pitch-aware sky dome (zenith/horizon/nadir + sun/moon + stars).
+void renderer_render_sky_dome(renderer_t *r, gfx_camera_f32_t *cam, sky_state_t *sky)
+{
+    if (!r || !r->color_buf || !cam || !sky)
+    {
+        return;
+    }
+
+    u64 t0 = c::pit_timestamp_us();
+
+    r->tri_count         = 0;
+    r->blend_count       = 0;
+    r->entities_culled   = 0;
+    r->tris_submitted    = 0;
+    r->tris_culled       = 0;
+    r->tris_dropped      = 0;
+    r->tris_hiz_rejected = 0;
+    r->tris_drawn        = 0;
+    r->geom_us           = 0;
+    r->rast_us           = 0;
+
+    if (!r->use_simd && simd::is_enabled())
+    {
+        simd::enable(false);
+    }
+    else if (r->use_simd && !simd::is_enabled())
+    {
+        simd::enable(true);
+    }
+
+    f32 tan_half = tan_f32(cam->fov_deg * 0.5f * DEG2RAD_F32);
+    f32 inv_h    = 1.0f / (f32)r->h;
+
+    for (u32 y = 0; y < r->h; y++)
+    {
+        /* Vertical NDC in [+1 top .. -1 bottom], projected along camera forward/up for true pitch awareness */
+        f32 ndc_y = 1.0f - 2.0f * (((f32)y + 0.5f) * inv_h);
+        f32 ray_y = cam->forward.y + cam->up.y * (ndc_y * tan_half);
+        f32 norm_y = clamp_f32(ray_y, -1.0f, 1.0f);
+
+        u32 row_col = sky->horizon_color;
+        if (norm_y >= 0.0f)
+        {
+            /* Horizon -> Zenith smooth ease-out curve */
+            f32 t = sqrt_f32(norm_y);
+            row_col = _sky_lerp_col(sky->horizon_color, sky->zenith_color, t);
+        }
+        else
+        {
+            /* Horizon -> Nadir haze */
+            f32 t = clamp_f32(-norm_y * 1.4f, 0.0f, 1.0f);
+            row_col = _sky_lerp_col(sky->horizon_color, sky->nadir_color, t);
+        }
+        simd::fill_u32(r->color_buf + ((u64)y * (u64)r->w), row_col, (u64)r->w);
+    }
+
+    u64 npix = (u64)r->w * (u64)r->h;
+    simd::fill_f32(r->depth_buf, 0.0f, npix);
+    if (r->use_hiz && r->hiz_buf)
+    {
+        simd::fill_f32(r->hiz_buf, 0.0f, (u64)r->hiz_tx * (u64)r->hiz_ty);
+    }
+
+    _sky_draw_stars(r, cam, sky);
+    _sky_draw_disc(r, cam, sky->sun_dir,  0.048f, sky->sun_color,  sky->horizon_color);
+    _sky_draw_disc(r, cam, sky->moon_dir, 0.034f, sky->moon_color, sky->zenith_color);
+
+    r->clear_us = c::pit_timestamp_us() - t0;
+}
+
+} // namespace sea
+
+#endif

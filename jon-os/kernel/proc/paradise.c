@@ -33,6 +33,7 @@
 #include "dbg/debugger.h"
 #include "mm/pmm.h"
 #include "arch/pit.h"
+#include "sys/plug.h"
 
 /* palette-index colors for document lines (VGA compatible) */
 #define COLOR_PROMPT  0x03   /* cyan    */
@@ -628,7 +629,13 @@ static void _doc_refresh_assets_buf(doc_buffer_t *buf, bool raw_open)
                         || doc_str_contains_lit(ln->text, ln->len, ");")
                         || doc_str_contains_lit(ln->text, ln->len, "sprite_t")
                         || doc_str_contains_lit(ln->text, ln->len, "mesh3d_t")
+                        || doc_str_contains_lit(ln->text, ln->len, "sea::mesh_t")
+                        || doc_str_contains_lit(ln->text, ln->len, "sea::tri_t")
                         || in_raw_blob;
+            if (anchor_kind == ED_DRAWER_ASSET)
+            {
+                is_body = false;
+            }
             if (!is_body)
             {
                 u32 q = 0;
@@ -663,7 +670,8 @@ static void _doc_refresh_assets_buf(doc_buffer_t *buf, bool raw_open)
                     }
                 }
                 if (doc_str_contains_lit(ln->text, ln->len, "sprite_t")
-                    || doc_str_contains_lit(ln->text, ln->len, "mesh3d_t"))
+                    || doc_str_contains_lit(ln->text, ln->len, "mesh3d_t")
+                    || doc_str_contains_lit(ln->text, ln->len, "sea::mesh_t"))
                 {
                     has_para_anchor = false;
                     anchor_kind = ED_DRAWER_NONE;
@@ -6043,6 +6051,47 @@ static void _drawer_render(paradise_state_t *state, doc_buffer_t *buf,
     {
         _drawer_render_waveform(buf, doc_row, &sub, off_x, off_y, dr_w, dr_h);
     }
+    else if (ln->drawer_kind == ED_DRAWER_SEA_MESH)
+    {
+        char name[64];
+        u32 nt = 0;
+        name[0] = '\0';
+        if (doc_parse_para_anchor(ln, "@para:seamesh ", name, sizeof(name), &nt, (0)) && nt > 0)
+        {
+            if (nt > 2048u) { nt = 2048u; }
+            doc_sea_tri_t *tris = (doc_sea_tri_t *)calloc(nt, sizeof(doc_sea_tri_t));
+            if (tris)
+            {
+                doc_blob_read_bytes(buf, doc_row, 0, (u8 *)tris, nt * (u32)sizeof(doc_sea_tri_t));
+                u32 slot = state ? _mesh_state_slot(state, ln->asset_id) : 0;
+                i32 yaw = state ? (i32)state->mesh_yaws[slot] : 28;
+                i32 pitch = state ? (i32)state->mesh_pitches[slot] : 20;
+                i32 zoom = state ? (i32)state->mesh_zooms[slot] : 220;
+                i32 hdr_h = (i32)FONT_CELL_H + 4;
+                char hdr[96];
+                snprintf(hdr, sizeof(hdr), "SeaMesh %s (%u tris) [Edit->ModelEd]", name, nt);
+                _dr_draw_header(&sub, off_x, off_y, dr_w, hdr, 0xFF66CCFF);
+                doc_draw_sea_mesh(&sub, off_x, off_y, dr_w, dr_h, hdr_h, tris, nt, yaw, pitch, zoom);
+                free(tris);
+            }
+        }
+    }
+    else if (ln->drawer_kind == ED_DRAWER_ASSET)
+    {
+        char kind[24], name[64], path[160];
+        if (doc_parse_asset_anchor(ln, kind, sizeof(kind), name, sizeof(name), path, sizeof(path)))
+        {
+            i32 hdr_h = (i32)FONT_CELL_H + 4;
+            char hdr[128];
+            snprintf(hdr, sizeof(hdr), "Asset [%s] %s  [Edit->Plugin]", kind, name);
+            _dr_draw_header(&sub, off_x, off_y, dr_w, hdr, 0xFFE5C07B);
+            char info[192];
+            snprintf(info, sizeof(info), "FPFS: %s", path);
+            canvas_text_px(&sub, (u32)(10 - off_x > 0 ? 10 - off_x : 2),
+                           (u32)(hdr_h + 10 - off_y > 0 ? hdr_h + 10 - off_y : hdr_h + 4),
+                           info, 0xFFC8D6EC, 0xFF161B26);
+        }
+    }
 }
 
 static bool _drawer_handle_sprite_at(paradise_state_t *state, doc_buffer_t *buf,
@@ -6828,6 +6877,68 @@ static void _mesh_edit_modal(paradise_state_t *state, doc_buffer_t *buf, u32 anc
     _asset_finish_edit(state, buf, anchor_row);
 }
 
+static void _seamesh_edit_modal(paradise_state_t *state, doc_buffer_t *buf, u32 anchor_row)
+{
+    if (!state || !buf || anchor_row >= buf->line_count)
+    {
+        return;
+    }
+    char name[64];
+    u32 nt = 0;
+    if (!doc_parse_para_anchor(buf->lines[anchor_row], "@para:seamesh ", name, sizeof(name), &nt, (0)) || nt == 0)
+    {
+        return;
+    }
+    if (nt > 2048u) { nt = 2048u; }
+
+    doc_sea_mesh_t sm;
+    memset(&sm, 0, sizeof(sm));
+    sm.tris = (doc_sea_tri_t *)calloc(nt, sizeof(doc_sea_tri_t));
+    if (!sm.tris) { return; }
+    sm.tri_count = nt;
+    sm.tri_cap = nt;
+    doc_blob_read_bytes(buf, anchor_row, 0, (u8 *)sm.tris, nt * (u32)sizeof(doc_sea_tri_t));
+
+    plug_desc_t *pd = plug_find("model_editor");
+    if (pd && plug_run_modal_c(pd, &sm, PLUG_ASSET_MESH, (0), "Sea Model Editor (Voxel+PS1)") > 0 &&
+        sm.tris && sm.tri_count > 0)
+    {
+        _asset_delete_span(state, buf, anchor_row);
+        u32 ins = anchor_row;
+        doc_emit_seamesh_block(state, buf, &ins, name, &sm);
+        _asset_finish_edit(state, buf, anchor_row);
+    }
+    if (sm.tris) { free(sm.tris); }
+}
+
+static void _asset_link_edit_modal(paradise_state_t *state, doc_buffer_t *buf, u32 anchor_row)
+{
+    if (!state || !buf || anchor_row >= buf->line_count)
+    {
+        return;
+    }
+    char kind[24], name[64], path[160];
+    if (!doc_parse_asset_anchor(buf->lines[anchor_row], kind, sizeof(kind),
+                                name, sizeof(name), path, sizeof(path)))
+    {
+        return;
+    }
+    const char *pname = "model_editor";
+    if (strcmp(kind, "tex") == 0 || strcmp(kind, "sprite") == 0 || strcmp(kind, "bmp") == 0)
+    {
+        pname = "sprite_editor";
+    }
+    else if (strcmp(kind, "wav") == 0 || strcmp(kind, "sound") == 0 || strcmp(kind, "audio") == 0)
+    {
+        pname = "wav_editor";
+    }
+    plug_desc_t *pd = plug_find(pname);
+    if (pd)
+    {
+        plug_run_modal_c(pd, path, PLUG_ASSET_PATH, (0), name);
+    }
+}
+
 static bool _drawer_handle_mouse(paradise_state_t *state, doc_buffer_t *buf,
                                  canvas_t *cvs, u32 doc_row, u32 grid_row,
                                  i32 subrow, i32 client_x, i32 client_y,
@@ -6877,6 +6988,14 @@ static bool _drawer_handle_mouse(paradise_state_t *state, doc_buffer_t *buf,
         {
             _wave_edit_modal(state, buf, doc_row);
         }
+        else if (ln->drawer_kind == ED_DRAWER_SEA_MESH)
+        {
+            _seamesh_edit_modal(state, buf, doc_row);
+        }
+        else if (ln->drawer_kind == ED_DRAWER_ASSET)
+        {
+            _asset_link_edit_modal(state, buf, doc_row);
+        }
         return true;
     }
 
@@ -6894,10 +7013,10 @@ static bool _drawer_handle_mouse(paradise_state_t *state, doc_buffer_t *buf,
         return true;
     }
 
-    if (ln->drawer_kind == ED_DRAWER_MESH3D && btn == 0)
+    if ((ln->drawer_kind == ED_DRAWER_MESH3D || ln->drawer_kind == ED_DRAWER_SEA_MESH) && btn == 0)
     {
         state->drawer_drag_active = true;
-        state->drawer_drag_kind = ED_DRAWER_MESH3D;
+        state->drawer_drag_kind = ln->drawer_kind;
         state->drawer_drag_row = doc_row;
         state->drawer_drag_last_x = client_x;
         state->drawer_drag_last_y = client_y;
@@ -6934,7 +7053,8 @@ static void _drawer_handle_drag(paradise_state_t *state, doc_buffer_t *buf,
         return;
     }
 
-    if (state->drawer_drag_kind == ED_DRAWER_MESH3D)
+    if (state->drawer_drag_kind == ED_DRAWER_MESH3D ||
+        state->drawer_drag_kind == ED_DRAWER_SEA_MESH)
     {
         i32 dx = client_x - state->drawer_drag_last_x;
         i32 dy = client_y - state->drawer_drag_last_y;
@@ -6987,7 +7107,8 @@ static bool _drawer_handle_scroll(paradise_state_t *state, doc_buffer_t *buf,
     i32 subrow = -1;
     _viewport_row_to_doc(state, buf, cvs, grid_row, &hit_row, &subrow);
     if (subrow >= 0 && hit_row < buf->line_count && buf->lines[hit_row]
-        && buf->lines[hit_row]->drawer_kind == ED_DRAWER_MESH3D)
+        && (buf->lines[hit_row]->drawer_kind == ED_DRAWER_MESH3D ||
+            buf->lines[hit_row]->drawer_kind == ED_DRAWER_SEA_MESH))
     {
         u32 slot = _mesh_state_slot(state, buf->lines[hit_row]->asset_id);
         i32 z = (i32)state->mesh_zooms[slot] + (i32)delta * 24;
@@ -7110,6 +7231,22 @@ static void _insert_asset_block(paradise_state_t *s, doc_buffer_t *buf,
     if (!_doc_has_assets_include(buf))
     {
         doc_insert_line_at(s, buf, 0, "#include \"/lib/gfx/assets.mosl\"");
+    }
+    if (preset_kind == 4)
+    {
+        bool has_sea_mesh = false;
+        for (u32 r = 0; r < buf->line_count; r++)
+        {
+            if (buf->lines[r] && doc_str_contains_lit(buf->lines[r]->text, buf->lines[r]->len, "/lib/sea/mesh.mosl"))
+            {
+                has_sea_mesh = true;
+                break;
+            }
+        }
+        if (!has_sea_mesh)
+        {
+            doc_insert_line_at(s, buf, 0, "#include \"/lib/sea/mesh.mosl\"");
+        }
     }
 
     i32 end_row = -1;
@@ -7255,6 +7392,67 @@ static void _insert_asset_block(paradise_state_t *s, doc_buffer_t *buf,
 
         doc_emit_mesh_block(s, buf, &ins_row, asset_name, nv, nt, verts, tris);
     }
+    else if (preset_kind == 4)
+    {
+        /* Sea 3D Mesh (sea::mesh_t) starter cube in pure integer IEEE-754 f32 bits */
+        static const i16 cv[8][3] = {
+            {-128, 0, -128}, { 128, 0, -128}, { 128, 256, -128}, {-128, 256, -128},
+            {-128, 0,  128}, { 128, 0,  128}, { 128, 256,  128}, {-128, 256,  128}
+        };
+        static const u16 ct[12][3] = {
+            {4,5,6},{4,6,7}, {1,0,3},{1,3,2},
+            {5,1,2},{5,2,6}, {0,4,7},{0,7,3},
+            {7,6,2},{7,2,3}, {0,1,5},{0,5,4}
+        };
+        static const u32 cc[12] = {
+            0xFF9E4738,0xFF9E4738, 0xFF8C7A6B,0xFF8C7A6B,
+            0xFFDCA652,0xFFDCA652, 0xFF7A5230,0xFF7A5230,
+            0xFF4282B8,0xFF4282B8, 0xFF4D8A46,0xFF4D8A46
+        };
+        doc_sea_tri_t tris[12];
+        memset(tris, 0, sizeof(tris));
+        for (u32 i = 0; i < 12; i++)
+        {
+            for (u32 a = 0; a < 3; a++)
+            {
+                tris[i].p0[a] = doc_q8_to_f32_bits(cv[ct[i][0]][a]);
+                tris[i].p1[a] = doc_q8_to_f32_bits(cv[ct[i][1]][a]);
+                tris[i].p2[a] = doc_q8_to_f32_bits(cv[ct[i][2]][a]);
+            }
+            tris[i].n[1]  = doc_q8_to_f32_bits(256);
+            tris[i].color = cc[i];
+        }
+        doc_sea_mesh_t sm;
+        memset(&sm, 0, sizeof(sm));
+        sm.tris = tris;
+        sm.tri_count = 12;
+        sm.tri_cap = 12;
+        doc_emit_seamesh_block(s, buf, &ins_row, asset_name, &sm);
+    }
+    else if (preset_kind == 5)
+    {
+        char picked[256];
+        picked[0] = '\0';
+        plug_cfg_t bcfg;
+        memset(&bcfg, 0, sizeof(bcfg));
+        bcfg.size = sizeof(bcfg);
+        bcfg.mode = PLUG_MODE_MODAL;
+        bcfg.args = "mode=open;title=Link FPFS Asset";
+        if (plug_invoke_by_name("browse", (0), PLUG_ASSET_NONE, (0), &bcfg, picked) > 0 && picked[0])
+        {
+            const char *kind = "mesh";
+            size_t plen = strlen(picked);
+            if (plen >= 4 && (strcmp(picked + plen - 4, ".bmp") == 0 || strcmp(picked + plen - 4, ".spr") == 0))
+            {
+                kind = "tex";
+            }
+            else if (plen >= 4 && strcmp(picked + plen - 4, ".wav") == 0)
+            {
+                kind = "wav";
+            }
+            doc_emit_asset_link(s, buf, &ins_row, kind, asset_name, picked);
+        }
+    }
     else
     {
         i16 samp[64];
@@ -7399,7 +7597,9 @@ static void _ctrl_r_on_select(ui_widget_t *w, void *ctx)
     {
         rc->prev_sel = cur_sel;
         const char *base = (cur_sel == 0) ? "spr"
-                         : (cur_sel == 3) ? "wave" : "mesh";
+                         : (cur_sel == 3) ? "wave"
+                         : (cur_sel == 4) ? "seamesh"
+                         : (cur_sel == 5) ? "asset" : "mesh";
         _make_unique_asset_name(rc->buf, base, rc->def_name, rc->def_cap);
         ui_textinput_set_text(rc->input, rc->def_name);
     }
@@ -7412,17 +7612,19 @@ static void _ctrl_r_modal(paradise_state_t *s, doc_buffer_t *buf)
         return;
     }
 
-    static const char *presets[4] = {
+    static const char *presets[6] = {
         "2D Sprite (16x16 ARGB)",
         "3D Mesh (Q8.8 Cube)",
         "3D Mesh (Q8.8 Pyramid)",
         "Waveform (64 x i16)",
+        "Sea 3D Mesh (sea::mesh_t)",
+        "Link FPFS Asset (@para:asset)",
     };
 
     uint16_t margin = UI_PAD * 2;
     uint16_t gap = UI_PAD;
     uint16_t inner_w = 34 * UI_GLYPH_W;
-    uint16_t list_h = 4 * UI_ROW_H + 2 * UI_BORDER_WIDTH;
+    uint16_t list_h = 6 * UI_ROW_H + 2 * UI_BORDER_WIDTH;
     uint16_t btn_h = (uint16_t)(UI_GLYPH_H + 2 * UI_PAD + 2);
     uint16_t modal_w = inner_w + 2 * margin;
     uint16_t client_h = (uint16_t)(margin + UI_GLYPH_H + gap + list_h + gap
@@ -7453,7 +7655,7 @@ static void _ctrl_r_modal(paradise_state_t *s, doc_buffer_t *buf)
     cy += (int16_t)(UI_GLYPH_H + gap);
 
     ui_listbox_init(&listbox, (int16_t)margin, cy, inner_w, list_h);
-    ui_listbox_set_items(&listbox, presets, 4);
+    ui_listbox_set_items(&listbox, presets, 6);
     listbox.listbox.on_select = _ctrl_r_on_select;
     listbox.listbox.ctx = &sel_ctx;
     ui_panel_add(&panel, &listbox);

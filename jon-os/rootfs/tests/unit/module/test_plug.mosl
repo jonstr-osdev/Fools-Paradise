@@ -1,0 +1,354 @@
+/*************************************************************************************//*
+/
+/  Unified Plugin System, Voxel/PS1 Model Editor, Wav/Synth/FX, Asset Studio &
+/  MOSL SSOT doc:: Integration Test (/tests/unit/module/test_plug.mosl)
+/
+*//*************************************************************************************/
+
+#include "/lib/plug.mosl"
+#include "/lib/doc.mosl"
+#include "/lib/aot/assets.mosl"
+#include "/tools/tex_editor.mosl"
+#include "/tools/fx_bitcrush.mosl"
+#include "/tools/wav_editor.mosl"
+#include "/tools/gb_synth_plug.mosl"
+#include "/tools/model_editor.mosl"
+#include "/tools/asset_studio.mosl"
+
+namespace test_plug
+{
+
+i32 pass_cnt = 0;
+i32 fail_cnt = 0;
+
+void chk(bool cond, u8 *msg)
+{
+    if (cond)
+    {
+        pass_cnt++;
+    }
+    else
+    {
+        fail_cnt++;
+        u8 buf[160];
+        c::snprintf(&buf[0], 160, "PLUG_TEST:FAIL %s\r\n", msg);
+        c::dbg_log(&buf[0]);
+    }
+}
+
+/* Dummy host callback counter */
+struct test_host_cnt_t {
+    i32 dirty;
+    i32 changes;
+    i32 commits;
+};
+
+void _th_dirty(u8 *ctx)  { ((test_host_cnt_t *)ctx)->dirty++; }
+void _th_change(u8 *ctx) { ((test_host_cnt_t *)ctx)->changes++; }
+void _th_commit(u8 *ctx) { ((test_host_cnt_t *)ctx)->commits++; }
+
+void test_abi_and_1024_registry()
+{
+    chk(sizeof(plug_cfg_t)   == 32,  "abi: sizeof(plug_cfg_t) == 32");
+    chk(sizeof(plug_host_t)  == 48,  "abi: sizeof(plug_host_t) == 48");
+    chk(sizeof(plug_vt_t)    == 64,  "abi: sizeof(plug_vt_t) == 64");
+    chk(sizeof(plug_desc_t)  == 384, "abi: sizeof(plug_desc_t) == 384");
+    chk(sizeof(plug_param_t) == 48,  "abi: sizeof(plug_param_t) == 48");
+    chk(sizeof(plug_note_t)  == 16,  "abi: sizeof(plug_note_t) == 16");
+    chk(sizeof(plug_bake_t)  == 32,  "abi: sizeof(plug_bake_t) == 32");
+
+    /* Built-in browse + 6 registered MOSL plugins */
+    chk(c::plug_find("browse")        != (plug_desc_t *)(0), "reg: browse registered");
+    chk(c::plug_find("sprite_editor") != (plug_desc_t *)(0), "reg: sprite_editor registered");
+    chk(c::plug_find("model_editor")  != (plug_desc_t *)(0), "reg: model_editor registered");
+    chk(c::plug_find("wav_editor")    != (plug_desc_t *)(0), "reg: wav_editor registered");
+    chk(c::plug_find("gb_synth")      != (plug_desc_t *)(0), "reg: gb_synth registered");
+    chk(c::plug_find("fx_bitcrush")   != (plug_desc_t *)(0), "reg: fx_bitcrush registered");
+    chk(c::plug_find("asset_studio")  != (plug_desc_t *)(0), "reg: asset_studio registered");
+
+    /* Capability-based lookup */
+    plug_desc_t *ed_m = c::plug_find_for(PLUG_ROLE_EDIT, PLUG_ASSET_MESH, ".obj");
+    chk(ed_m != (plug_desc_t *)(0) && c::strcmp(&ed_m->name[0], "model_editor") == 0,
+        "reg: find_for(EDIT, MESH, .obj) -> model_editor");
+    plug_desc_t *ed_t = c::plug_find_for(PLUG_ROLE_EDIT, PLUG_ASSET_TEX, ".bmp");
+    chk(ed_t != (plug_desc_t *)(0) && c::strcmp(&ed_t->name[0], "sprite_editor") == 0,
+        "reg: find_for(EDIT, TEX, .bmp) -> sprite_editor");
+    plug_desc_t *fx = c::plug_find_for(PLUG_ROLE_AUDIO_FX, PLUG_ASSET_SOUND, (u8 *)(0));
+    chk(fx != (plug_desc_t *)(0) && c::strcmp(&fx->name[0], "fx_bitcrush") == 0,
+        "reg: find_for(AUDIO_FX, SOUND) -> fx_bitcrush");
+
+    /* Plan-9 args parsing */
+    u8 val[32];
+    chk(plug::arg_str("mode=voxel;grid=16;snap=0.25", "mode", &val[0], 32) &&
+        c::strcmp(&val[0], "voxel") == 0, "args: str key=value");
+    chk(plug::arg_i32("mode=voxel;grid=16;snap=0.25", "grid", 0) == 16, "args: i32 parse");
+
+    /* Verify 1024-slot capacity (> 128 slots!) */
+    u32 base_cnt = c::plug_count();
+    bool reg_ok = true;
+    for (u32 i = 0; i < 200; i++)
+    {
+        plug_desc_t d;
+        u8 nm[32];
+        c::snprintf(&nm[0], 32, "_cap_test_%u", i);
+        plug::desc_init(&d, &nm[0], "Cap", "", "", PLUG_ROLE_FILTER, 0, PLUG_CAP_HEADLESS, 0, 0);
+        if (c::plug_register(&d) < 0) { reg_ok = false; break; }
+    }
+    chk(reg_ok && c::plug_count() == base_cnt + 200, "reg: 200+ concurrent slots in 1024-slot table");
+
+    /* Unregister temporary test slots */
+    for (u32 i = 0; i < 200; i++)
+    {
+        u8 nm[32];
+        c::snprintf(&nm[0], 32, "_cap_test_%u", i);
+        c::plug_unregister(&nm[0]);
+    }
+    chk(c::plug_count() == base_cnt, "reg: unregister restores count");
+}
+
+void test_tex_editor_multi_instance()
+{
+    plug_desc_t *d = c::plug_find("sprite_editor");
+    chk(d != (plug_desc_t *)(0), "tex_ed: found");
+
+    gfx::tex_t *t1 = gfx::tex_new(16, 16);
+    gfx::tex_t *t2 = gfx::tex_new(8, 8);
+    c::memset((u8 *)t1->pixels, 0, 16 * 16 * 4);
+    c::memset((u8 *)t2->pixels, 0, 8 * 8 * 4);
+
+    test_host_cnt_t hc;
+    c::memset((u8 *)&hc, 0, sizeof(test_host_cnt_t));
+    plug_host_t host;
+    plug::make_host(&host, (u8 *)&hc, (u8 *)&_th_dirty, (u8 *)&_th_change, (u8 *)&_th_commit, (u8 *)(0), (u8 *)(0));
+    plug_cfg_t cfg;
+    plug::cfg_init(&cfg, PLUG_MODE_PANEL, PLUG_F_LIVE_APPLY, (u8 *)(0));
+
+    /* Two simultaneous independent instances (zero globals!) */
+    u8 *i1 = c::plug_call_open(d, (u8 *)t1, PLUG_ASSET_TEX, &host, &cfg);
+    u8 *i2 = c::plug_call_open(d, (u8 *)t2, PLUG_ASSET_TEX, &host, &cfg);
+    chk(i1 != (u8 *)(0) && i2 != (u8 *)(0) && i1 != i2, "tex_ed: two distinct instances");
+
+    canvas_t *cv = (canvas_t *)c::canvas_create(0, 0, 480, 360, 0);
+    c::plug_call_render(d, i1, cv);
+    c::plug_call_render(d, i2, cv);
+
+    /* Mutate i1 via flood fill and verify live sync to t1 without touching t2 */
+    tex_ed::inst_t *s1 = (tex_ed::inst_t *)i1;
+    s1->fg_color = 0xFF112233;
+    tex_ed::_flood_fill(s1, 0, 0, 0xFF112233);
+    tex_ed::_sync_to_target(s1);
+    chk(t1->pixels[0] == 0xFF112233 && t2->pixels[0] == 0, "tex_ed: live sync isolated per instance");
+    chk(hc.changes >= 1, "tex_ed: fired host->on_change");
+
+    /* Undo restores t1 */
+    chk(c::plug_call_cmd(d, i1, PLUG_CMD_UNDO, (u8 *)(0)) >= 0, "tex_ed: cmd undo");
+
+    c::plug_call_close(d, i1);
+    c::plug_call_close(d, i2);
+    c::canvas_destroy((u8 *)cv);
+    gfx::tex_free(t1);
+    gfx::tex_free(t2);
+}
+
+void test_model_editor_voxel_and_ps1()
+{
+    plug_desc_t *d = c::plug_find("model_editor");
+    chk(d != (plug_desc_t *)(0), "model_ed: found");
+
+    sea::mesh_t *target = sea::mesh_new(16);
+    test_host_cnt_t hc;
+    c::memset((u8 *)&hc, 0, sizeof(test_host_cnt_t));
+    plug_host_t host;
+    plug::make_host(&host, (u8 *)&hc, (u8 *)&_th_dirty, (u8 *)&_th_change, (u8 *)&_th_commit, (u8 *)(0), (u8 *)(0));
+    plug_cfg_t cfg;
+    plug::cfg_init(&cfg, PLUG_MODE_PANEL, PLUG_F_LIVE_APPLY, "mode=voxel");
+
+    u8 *inst = c::plug_call_open(d, (u8 *)target, PLUG_ASSET_MESH, &host, &cfg);
+    chk(inst != (u8 *)(0), "model_ed: open in voxel mode");
+
+    model_ed::inst_t *ms = (model_ed::inst_t *)inst;
+    /* Two-tone 4x4x4 voxel cube (bottom 3 rows col 4, top row col 5) -> exact 20 tris */
+    model_ed::_vox_preset_cube(ms);
+    model_ed::_rebuild_mesh(ms);
+    chk(ms->mesh != (sea::mesh_t *)(0) && ms->mesh->tri_count == 20,
+        "model_ed: greedy mesher reduces two-tone 4x4x4 cube (64 voxels) -> exact 20 tris");
+    chk(target->tri_count == 20, "model_ed: live synced greedy mesh into target sea::mesh_t");
+
+    /* Uniform-color 4x4x4 voxel cube (64 voxels) -> exact 12 tris (6 faces x 2 tris!) */
+    c::memset(ms->voxels, 0, MODED_VOX_TOTAL);
+    for (i32 vy = 0; vy < 4; vy++)
+    {
+        for (i32 vz = 6; vz < 10; vz++)
+        {
+            for (i32 vx = 6; vx < 10; vx++)
+            {
+                model_ed::_vox_set_raw(ms, vx, vy, vz, 4);
+            }
+        }
+    }
+    model_ed::_rebuild_mesh(ms);
+    chk(ms->mesh != (sea::mesh_t *)(0) && ms->mesh->tri_count == 12 && target->tri_count == 12,
+        "model_ed: uniform 4x4x4 cube greedy-meshes -> exact 12 tris");
+
+    /* Voxel cottage preset + Bake -> PS1 Mesh + Extrude face */
+    model_ed::_vox_preset_cottage(ms);
+    model_ed::_ps1_bake_from_voxels(ms);
+    u32 before_tris = target->tri_count;
+    chk(ms->mode == MODED_MODE_PS1 && before_tris > 20 && ms->em.vert_count > 10,
+        "model_ed: Voxel cottage baked cleanly to welded PS1 edit_mesh_t");
+
+    model_ed::_ps1_extrude_face(ms, 0.25f);
+    chk(target->tri_count > before_tris, "model_ed: PS1 extrude adds side walls and live-syncs");
+
+    /* Render 3D viewport into canvas */
+    canvas_t *cv = (canvas_t *)c::canvas_create(0, 0, 520, 360, 0);
+    c::plug_call_render(d, inst, cv);
+    chk(c::canvas_read_pixel((u8 *)cv, 10, 10) != 0, "model_ed: rendered 3D viewport");
+
+    /* Save OBJ to FPFS and reload via sea::mesh_load_obj */
+    chk(model_ed::_save_obj(ms, "/_plug_test_model.obj"), "model_ed: saved .obj to FPFS");
+    sea::mesh_t *reloaded = sea::mesh_load_obj("/_plug_test_model.obj");
+    chk(reloaded != (sea::mesh_t *)(0) && reloaded->tri_count == target->tri_count,
+        "model_ed: sea::mesh_load_obj round-tripped exact tri count");
+    if (reloaded) { sea::mesh_free(reloaded); }
+
+    c::plug_call_close(d, inst);
+    c::canvas_destroy((u8 *)cv);
+    sea::mesh_free(target);
+}
+
+void test_synth_fx_and_wav_editor()
+{
+    /* 1. Game Boy Synth: PARAM_COUNT, PARAM_INFO, NOTE_ON, process_audio, BAKE -> aot_sound_t */
+    plug_desc_t *sd = c::plug_find("gb_synth");
+    chk(sd != (plug_desc_t *)(0), "synth: found gb_synth");
+
+    aot_sound_t baked;
+    c::memset((u8 *)&baked, 0, sizeof(aot_sound_t));
+    plug_cfg_t scfg;
+    plug::cfg_init(&scfg, PLUG_MODE_PANEL, 0, "ch=0;duty=2;vol=14");
+
+    u8 *si = c::plug_call_open(sd, (u8 *)&baked, PLUG_ASSET_SOUND, (plug_host_t *)(0), &scfg);
+    chk(si != (u8 *)(0), "synth: open");
+    chk(c::plug_call_cmd(sd, si, PLUG_CMD_PARAM_COUNT, (u8 *)(0)) == 6, "synth: 6 params exposed");
+
+    plug_param_t pm;
+    c::memset((u8 *)&pm, 0, sizeof(plug_param_t));
+    pm.id = 1;
+    chk(c::plug_call_cmd(sd, si, PLUG_CMD_PARAM_INFO, (u8 *)&pm) == 0 && c::strcmp(&pm.name[0], "Duty") == 0,
+        "synth: PARAM_INFO[1] == Duty");
+
+    plug_note_t nt;
+    c::memset((u8 *)&nt, 0, sizeof(plug_note_t));
+    nt.note = 69; nt.velocity = 127; /* A4 = 440 Hz */
+    c::plug_call_cmd(sd, si, PLUG_CMD_NOTE_ON, (u8 *)&nt);
+
+    i16 pcm[256 * 2];
+    c::memset((u8 *)&pcm[0], 0, sizeof(pcm));
+    u32 got = c::plug_call_audio(sd, si, &pcm[0], 256, 48000);
+    i32 energy = 0;
+    for (u32 k = 0; k < 512; k++)
+    {
+        i32 v = (i32)pcm[k];
+        if (v < 0) { v = -v; }
+        if (v > energy) { energy = v; }
+    }
+    chk(got == 256 && energy > 100, "synth: process_audio produced live non-zero stereo PCM");
+
+    plug_bake_t bk;
+    c::memset((u8 *)&bk, 0, sizeof(plug_bake_t));
+    bk.dst = (u8 *)&baked; bk.dst_kind = PLUG_ASSET_SOUND;
+    bk.rate = 48000; bk.duration_ms = 120; bk.note = 60; bk.velocity = 127;
+    chk(c::plug_call_cmd(sd, si, PLUG_CMD_BAKE, (u8 *)&bk) == 0 &&
+        baked.pcm != (i16 *)(0) && baked.frames > 5000,
+        "synth: PLUG_CMD_BAKE rendered offline into aot_sound_t");
+    c::plug_call_close(sd, si);
+
+    /* 2. WAV Editor: open baked sound, apply fx_bitcrush offline, save/reload RIFF WAV */
+    plug_desc_t *wd = c::plug_find("wav_editor");
+    plug_cfg_t wcfg;
+    plug::cfg_init(&wcfg, PLUG_MODE_PANEL, PLUG_F_LIVE_APPLY, (u8 *)(0));
+    u8 *wi = c::plug_call_open(wd, (u8 *)&baked, PLUG_ASSET_SOUND, (plug_host_t *)(0), &wcfg);
+    chk(wi != (u8 *)(0), "wav_ed: open on aot_sound_t");
+
+    wav_ed::inst_t *ws = (wav_ed::inst_t *)wi;
+    chk(wav_ed::_op_apply_fx(ws, "fx_bitcrush"), "wav_ed: applied fx_bitcrush plugin offline");
+    wav_ed::_op_normalize(ws);
+    chk(wav_ed::_save_wav(ws, "/_plug_test_snd.wav"), "wav_ed: saved RIFF WAV to FPFS");
+
+    u32 wframes = baked.frames;
+    chk(wav_ed::_load_wav(ws, "/_plug_test_snd.wav") && baked.frames == wframes,
+        "wav_ed: reloaded RIFF WAV with matching frame count");
+
+    c::plug_call_close(wd, wi);
+    aot_sound_free(&baked);
+}
+
+void test_asset_studio_and_doc_ssot()
+{
+    /* Asset Studio attached to live asset_mgr_t */
+    asset_mgr_t am;
+    assets_init(&am, 32, (aot_mixer_t *)(0));
+    u64 h_cot = assets_load_obj(&am, "cottage", "/projects/sea/assets/cottage.obj");
+    chk(h_cot != 0, "studio: loaded cottage.obj (255 faces) into asset_mgr_t");
+
+    plug_desc_t *ad = c::plug_find("asset_studio");
+    plug_cfg_t acfg;
+    plug::cfg_init(&acfg, PLUG_MODE_WINDOW, 0, (u8 *)(0));
+    u8 *ai = c::plug_call_open(ad, (u8 *)&am, PLUG_ASSET_ASSETS, (plug_host_t *)(0), &acfg);
+    chk(ai != (u8 *)(0), "studio: opened on live asset_mgr_t");
+
+    canvas_t *cv = (canvas_t *)c::canvas_create(0, 0, 800, 520, 0);
+    c::plug_call_render(ad, ai, cv);
+    asset_studio::inst_t *as = (asset_studio::inst_t *)ai;
+    chk(as->child_desc != (plug_desc_t *)(0) && c::strcmp(&as->child_desc->name[0], "model_editor") == 0,
+        "studio: auto-mounted model_editor plugin on zero-copy subview");
+
+    c::plug_call_close(ad, ai);
+    c::canvas_destroy((u8 *)cv);
+
+    /* Paradise / doc:: MOSL SSOT (unlimited sea::mesh_t, aot_sound_t, gfx::tex_t!) */
+    sea::mesh_t *cot = assets_mesh(&am, h_cot);
+    chk(cot != (sea::mesh_t *)(0) && cot->tri_count >= 255, "doc_ssot: cottage >= 255 tris");
+    chk(doc::put_sea_mesh("ssot_cottage", (u8 *)cot) != 0,
+        "doc_ssot: doc::put_sea_mesh stores 255+ tri cottage.obj (bypassing old 64-tri cap!)");
+    sea::mesh_t *got_m = (sea::mesh_t *)doc::get_sea_mesh("ssot_cottage");
+    chk(got_m != (sea::mesh_t *)(0) && got_m->tri_count == cot->tri_count,
+        "doc_ssot: doc::get_sea_mesh returns live sea::mesh_t with exact tri_count");
+
+    aot_sound_t snd;
+    c::memset((u8 *)&snd, 0, sizeof(aot_sound_t));
+    aot_sound_make_tone(&snd, 330, 500, 48000, 14000, AOT_WAVE_TRI);
+    chk(snd.frames == 24000, "doc_ssot: 24000-frame sound (> old 8192 cap)");
+    chk(doc::put_sound("ssot_snd", (u8 *)&snd) != 0, "doc_ssot: doc::put_sound stores 24000-frame sound");
+    aot_sound_t *got_s = (aot_sound_t *)doc::get_sound("ssot_snd");
+    chk(got_s != (aot_sound_t *)(0) && got_s->frames == 24000 && got_s->rate == 48000,
+        "doc_ssot: doc::get_sound returns live aot_sound_t");
+    aot_sound_free(&snd);
+
+    gfx::tex_t *tx = gfx::tex_checker(128, 128, 16, 0xFFAA4422, 0xFF2244AA);
+    chk(doc::put_tex("ssot_tex", (u8 *)tx) != 0, "doc_ssot: doc::put_tex stores 128x128 tex (> old 64x64 cap)");
+    gfx::tex_t *got_t = (gfx::tex_t *)doc::get_tex("ssot_tex");
+    chk(got_t != (gfx::tex_t *)(0) && got_t->w == 128 && got_t->h == 128 && got_t->pixels[0] == tx->pixels[0],
+        "doc_ssot: doc::get_tex returns live gfx::tex_t");
+    gfx::tex_free(tx);
+
+    assets_destroy(&am);
+}
+
+void run_all()
+{
+    test_abi_and_1024_registry();
+    test_tex_editor_multi_instance();
+    test_model_editor_voxel_and_ps1();
+    test_synth_fx_and_wav_editor();
+    test_asset_studio_and_doc_ssot();
+
+    u8 sum[96];
+    c::snprintf(&sum[0], 96, "PLUG_TEST:SUMMARY:%d:%d:%d\r\n", pass_cnt + fail_cnt, pass_cnt, fail_cnt);
+    c::dbg_log(&sum[0]);
+}
+
+} // namespace test_plug
+
+test_plug::run_all();

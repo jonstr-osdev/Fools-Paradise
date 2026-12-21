@@ -1,0 +1,217 @@
+// test_sea_p3.mosl -- Phase 3 Shared UI, Kernel File Browser Export, KV Props, .seaproj & Prefabs, Debug Overlays, Procgen Preview
+#include "/tests/unit/module/harness.mosl"
+#include "/lib/sea/sea.mosl"
+
+_mod_start("SEA PHASE 3 EDITOR & UI");
+
+/* ---- Custom Procgen Preview Callback (defined before callers) ---- */
+
+void _p3_custom_gen(u8 *ctx_raw, sea::procgen_preview_ctx_t *pctx)
+{
+    if (!pctx || !pctx->world)
+    {
+        return;
+    }
+    sea::rng_t rng;
+    sea::rng_seed(&rng, pctx->seed, 3);
+    for (i32 i = 0; i < 4; i++)
+    {
+        u64 eh = sea::spawn_asset(pctx->world, 0, 0,
+                                  vec3_f32((f32)i * 2.0f, 0.0f, sea::rng_range_f32(&rng, -3.0f, 3.0f)),
+                                  vec3_f32(0.0f, 0.0f, 0.0f),
+                                  vec3_f32(1.0f, 1.0f, 1.0f), 0xFF88FFAA);
+        if (eh != 0)
+        {
+            sea::entity_set_archetype(sea::entity_get(pctx->world, eh), "gen_custom");
+            sea::_procgen_push_spawned(pctx, eh);
+        }
+    }
+}
+
+/* ---- 1. Shared sea::ui Immediate-Mode Widgets & Kernel File Browser ABI ---- */
+
+void _test_p3_ui_and_file_browser()
+{
+    _section("P3: SHARED SEA::UI WIDGETS & KERNEL FILE BROWSER EXPORT");
+
+    /* Verify exact x86_64 ABI struct sizes & null-safe call to exported kernel ui_file_browser_modal */
+    _check(sizeof(file_browser_config_t) == 48 && sizeof(file_browser_result_t) == 257,
+           "p3: file_browser_config_t (48B) & file_browser_result_t (257B) match kernel C ABI");
+    _check(c::ui_file_browser_modal((file_browser_config_t *)(0), (file_browser_result_t *)(0)) == 0,
+           "p3: exported kernel ui_file_browser_modal callable from MOSL and rejects null safely");
+
+    canvas_t *cv = (canvas_t *)c::canvas_create(0, 0, 320, 200, 0);
+    _check(cv != (canvas_t *)(0) && cv->buf != (u32 *)(0), "p3: offscreen canvas for sea::ui tests");
+    c::canvas_fill_rect((u8 *)cv, 0, 0, 320, 200, 0xFF000000);
+
+    sea::ui_ctx_t ui;
+    /* Click at (30, 20) -> should fire button [10..90, 10..34] and consume click */
+    sea::ui_begin(&ui, cv, 30, 20, 30, 20, true, true);
+    bool b1 = sea::ui_button(&ui, 10, 10, 80, 24, "Play", false);
+    bool b2 = sea::ui_button(&ui, 10, 10, 80, 24, "Dup",  false);
+    _check(b1 && !b2 && ui.consumed, "p3: ui_button clicks once and consumes click cleanly");
+
+    /* Progress bar renders filled & unfilled regions */
+    sea::ui_progress_bar(&ui, 10, 45, 102, 16, 0.5f, 0xFF20EE40, "HP");
+    u32 px_fill  = cv->buf[52 * cv->stride + 20];
+    u32 px_empty = cv->buf[52 * cv->stride + 95];
+    _check(px_fill != px_empty, "p3: ui_progress_bar renders distinct filled & empty regions");
+
+    /* Item slot click */
+    sea::ui_begin(&ui, cv, 150, 60, 150, 60, true, true);
+    bool sl = sea::ui_item_slot(&ui, 130, 45, 48, 48, "Med", 3, true, 0xFF44AA66);
+    _check(sl && ui.consumed, "p3: ui_item_slot clickable and consumes click");
+
+    /* Tabs switch index */
+    u8 *tlbls[3];
+    tlbls[0] = "Inv";
+    tlbls[1] = "Map";
+    tlbls[2] = "Log";
+    sea::ui_begin(&ui, cv, 150, 110, 150, 110, true, true);
+    i32 t_idx = sea::ui_tabs(&ui, 10, 100, 180, 22, &tlbls[0], 3, 0);
+    _check(t_idx == 2, "p3: ui_tabs switches to clicked tab index 2");
+
+    /* RGB color picker drags Red bar */
+    u32 col = 0xFF000000;
+    sea::ui_begin(&ui, cv, 60, 162, 60, 162, true, true);
+    bool col_chg = sea::ui_color_rgb(&ui, 10, 136, 180, 20, "Tint", &col);
+    _check(col_chg && ((col >> 16) & 0xFF) > 150, "p3: ui_color_rgb updates red channel interactively");
+
+    /* Modal dialog consumes stray clicks */
+    sea::ui_begin(&ui, cv, 5, 5, 5, 5, true, true);
+    i32 mx = 0;
+    i32 my = 0;
+    bool mok = sea::ui_modal_begin(&ui, 160, 100, "Confirm", &mx, &my);
+    sea::ui_toast(&ui, 10, 175, 180, 20, "Toast OK");
+    sea::ui_modal_end(&ui);
+    _check(mok && mx > 0 && my > 0 && ui.consumed, "p3: ui_modal_begin/end & ui_toast work cleanly");
+
+    c::canvas_destroy((u8 *)cv);
+}
+
+/* ---- 2. Generic Entity KV Properties, .seaproj, Prefabs, Debug Overlays & Procgen ---- */
+
+void _test_p3_kv_project_prefabs_procgen()
+{
+    _section("P3: ENTITY KV, .SEAPROJ, PREFABS, DEBUG OVERLAYS & PROCGEN");
+
+    sea::world_t w;
+    asset_mgr_t am;
+    _check(sea::world_init(&w, 32) && assets_init(&am, 32, (aot_mixer_t *)(0)), "p3: init world & assets");
+    sea::world_bind_assets(&w, &am);
+    assets_push_mesh(&am, "mesh_cube", sea::mesh_cube());
+    assets_push_tex(&am, "tex_cyber", gfx::tex_checker(16, 16, 8, 0xFF204060, 0xFF40CCFF));
+
+    /* Entity KV properties + scene_io round-trip */
+    u64 eh = sea::spawn_named(&w, "mesh_cube", "tex_cyber",
+                              vec3_f32(1.0f, 2.0f, 3.0f), vec3_f32(0.0f, 0.0f, 0.0f),
+                              vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+    sea::entity_t *e = sea::entity_get(&w, eh);
+    _check(sea::entity_kv_set(e, "loot_table", "residential_med") &&
+           sea::entity_kv_set_i64(e, "hp", 75) &&
+           sea::entity_kv_set_f32(e, "weight", 2.5f),
+           "p3: entity_kv_set string/i64/f32");
+    _check(c::strcmp(sea::entity_kv_get(e, "loot_table"), "residential_med") == 0 &&
+           sea::entity_kv_get_i64(e, "hp") == 75 &&
+           abs_f32(sea::entity_kv_get_f32(e, "weight") - 2.5f) < 0.01f,
+           "p3: entity_kv_get returns exact typed values");
+
+    gfx_camera_f32_t cam;
+    gfx_camera_f32_init(&cam, vec3_f32(0.0f, 2.0f, 8.0f), 65.0f, 1.5f, 0.15f, 100.0f);
+    u32 slen = 0;
+    u8 *sbuf = sea::scene_serialize(&w, &cam, &slen);
+    sea::world_t w2;
+    sea::world_init(&w2, 16);
+    sea::world_bind_assets(&w2, &am);
+    _check(sbuf != (u8 *)(0) && sea::scene_deserialize(&w2, &cam, sbuf, slen), "p3: scene_io KV round-trip");
+    c::free(sbuf);
+    u64 eh2 = ((u64)w2.ents.gen[1] << 32) | 1;
+    sea::entity_t *e2 = sea::entity_get(&w2, eh2);
+    _check(c::strcmp(sea::entity_kv_get(e2, "loot_table"), "residential_med") == 0 &&
+           sea::entity_kv_get_i64(e2, "hp") == 75 &&
+           abs_f32(sea::entity_kv_get_f32(e2, "weight") - 2.5f) < 0.01f,
+           "p3: deserialized entity preserved all KV properties");
+    _check(sea::entity_kv_remove(e2, "hp") && sea::entity_kv_get_i64(e2, "hp", -1) == -1,
+           "p3: entity_kv_remove deletes key cleanly");
+
+    /* .seaproj manifest + Prefab library serialize/deserialize + spawn_prefab */
+    sea::project_t proj;
+    _check(sea::project_init(&proj, "SurvivalDemo"), "p3: project_init");
+    sea::_copy_str_n(&proj.game_script[0], SEA_SCENE_PATH_MAX, "/projects/demo/game.mosl");
+    _check(sea::project_add_scene(&proj, "/projects/sea/assets/starter.scene") == 0 &&
+           sea::project_add_scene(&proj, "/projects/sea/assets/interior.scene") == 1,
+           "p3: project_add_scene supports multi-scene list");
+    _check(sea::project_add_asset(&proj, ASSET_SRC_OBJ, "mesh_cottage", "/projects/sea/assets/cottage.obj"),
+           "p3: project_add_asset");
+    _check(sea::project_register_prefab(&proj, "SupplyCrate", "mesh_cube", "tex_cyber", e),
+           "p3: project_register_prefab with KV & physics template");
+
+    u32 plen = 0;
+    u8 *pbuf = sea::project_serialize(&proj, &plen);
+    sea::project_t proj2;
+    sea::project_init(&proj2, "");
+    _check(pbuf != (u8 *)(0) && sea::project_deserialize(&proj2, pbuf, plen),
+           "p3: .seaproj serialize/deserialize round-trip");
+    c::free(pbuf);
+
+    _check(c::strcmp(&proj2.name[0], "SurvivalDemo") == 0 &&
+           c::strcmp(&proj2.game_script[0], "/projects/demo/game.mosl") == 0 &&
+           proj2.scene_count == 2 && proj2.asset_count == 1 && proj2.prefab_count == 1,
+           "p3: reloaded .seaproj preserved name, game_script, scenes, assets, and prefabs");
+
+    sea::world_clear(&w2);
+    u64 ph = sea::project_spawn_prefab(&proj2, &w2, "SupplyCrate",
+                                       vec3_f32(4.0f, 1.0f, -2.0f), vec3_f32(0.0f, 0.0f, 0.0f));
+    sea::entity_t *pe = sea::entity_get(&w2, ph);
+    _check(ph != 0 && pe->mesh_h != 0 &&
+           c::strcmp(sea::entity_kv_get(pe, "loot_table"), "residential_med") == 0 &&
+           abs_f32(pe->pos.x - 4.0f) < 0.01f,
+           "p3: project_spawn_prefab spawns entity with resolved assets & KV metadata");
+
+    /* Debug wireframe overlays stay strictly inside viewport rect */
+    sea::entity_set_collider(pe, SEA_COL_AABB, vec3_f32(0.5f, 0.5f, 0.5f), false, SEA_LAYER_WORLD, SEA_LAYER_ALL);
+    sea::spawn_light(&w2, "DbgLight", vec3_f32(0.0f, 2.0f, -4.0f), 0xFFFFCC44, 1.2f, 5.0f);
+    canvas_t *dcv = (canvas_t *)c::canvas_create(0, 0, 160, 120, 0);
+    c::canvas_fill_rect((u8 *)dcv, 0, 0, 160, 120, 0xFF000000);
+    mat4_f32_t vp;
+    gfx_camera_f32_get_vp(&cam, &vp);
+    sea::draw_debug_overlays(dcv, &w2, &vp, 20, 15, 120, 90);
+    bool outside_bleed = false;
+    bool drew_inside   = false;
+    for (u32 y = 0; y < 120; y++)
+    {
+        for (u32 x = 0; x < 160; x++)
+        {
+            u32 px = dcv->buf[y * dcv->stride + x];
+            bool in_vp = (x >= 20 && x < 140 && y >= 15 && y < 105);
+            if (!in_vp && px != 0xFF000000)
+            {
+                outside_bleed = true;
+            }
+            if (in_vp && px != 0xFF000000)
+            {
+                drew_inside = true;
+            }
+        }
+    }
+    _check(drew_inside && !outside_bleed, "p3: draw_debug_overlays draws collider/light wireframes with zero viewport bleed");
+    c::canvas_destroy((u8 *)dcv);
+
+    /* Procgen preview registry */
+    sea::world_clear(&w2);
+    _check(sea::register_procgen("TestCustomGen", (u8 *)&_p3_custom_gen, (u8 *)(0)), "p3: register_procgen");
+    u64 gen_h[16];
+    u32 gcnt = sea::procgen_run(0, &w2, &am, 4242, &gen_h[0], 16);
+    _check(gcnt == 4 && w2.ents.count == 4, "p3: procgen_run spawned 4 deterministic preview entities");
+
+    sea::project_shutdown(&proj);
+    sea::project_shutdown(&proj2);
+    sea::world_shutdown(&w2);
+    sea::world_shutdown(&w);
+    assets_destroy(&am);
+}
+
+_test_p3_ui_and_file_browser();
+_test_p3_kv_project_prefabs_procgen();
+
+_mod_end();

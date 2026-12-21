@@ -11,6 +11,8 @@
 
 #include "/lib/c/all.mosl"
 
+#define POOL_MAX_USABLE_CAP 65536
+
 struct pool_t {
     u8 *slots;
     u32 *gen;
@@ -19,8 +21,11 @@ struct pool_t {
     u32 top;
     u32 free_head;
     u32 count;
+    u8  growable;
+    u8  _pad[3];
 };
 
+//# Initialize a generational object pool (slot 0 is reserved as nil sentinel).
 bool pool_init(pool_t *p, u32 elem_size, u32 usable_cap)
 {
     if (!p || elem_size == 0 || usable_cap == 0)
@@ -32,34 +37,109 @@ bool pool_init(pool_t *p, u32 elem_size, u32 usable_cap)
     u64 total      = (u64)usable_cap + 1;
     u64 slot_bytes = (u64)stride * total;
 
-    u8 *mem = c::calloc(1, slot_bytes + total * 4);
-    if (!mem)
+    u8  *slots_mem = c::calloc(1, slot_bytes);
+    u32 *gen_mem   = (u32 *)c::calloc(total, 4);
+    if (!slots_mem || !gen_mem)
     {
+        if (slots_mem)
+        {
+            c::free(slots_mem);
+        }
+        if (gen_mem)
+        {
+            c::free((u8 *)gen_mem);
+        }
         return false;
     }
 
-    p->slots     = mem;
-    p->gen       = (u32 *)(mem + slot_bytes);
+    p->slots     = slots_mem;
+    p->gen       = gen_mem;
     p->stride    = stride;
     p->cap       = (u32)total;
     p->top       = 1;
     p->free_head = 0;
     p->count     = 0;
+    p->growable  = 0;
+    p->_pad[0]   = 0;
+    p->_pad[1]   = 0;
+    p->_pad[2]   = 0;
     return true;
 }
 
-void pool_destroy(pool_t *p)
+//# Enable or disable automatic capacity doubling on pool_alloc().
+void pool_set_growable(pool_t *p, bool enabled)
 {
-    if (p && p->slots)
+    if (!p)
     {
-        c::free(p->slots);
-        c::memset((u8 *)p, 0, sizeof(pool_t));
+        return;
     }
+    p->growable = enabled ? 1 : 0;
 }
 
+//# Grow pool capacity to at least new_usable_cap without invalidating live handles or slot 0.
+bool pool_reserve(pool_t *p, u32 new_usable_cap)
+{
+    if (!p || !p->slots || !p->gen)
+    {
+        return false;
+    }
+    if (new_usable_cap > POOL_MAX_USABLE_CAP)
+    {
+        new_usable_cap = POOL_MAX_USABLE_CAP;
+    }
+
+    u64 new_total = (u64)new_usable_cap + 1;
+    if (new_total <= (u64)p->cap)
+    {
+        return true;
+    }
+
+    u64 old_total      = (u64)p->cap;
+    u64 old_slot_bytes = old_total * (u64)p->stride;
+    u64 new_slot_bytes = new_total * (u64)p->stride;
+
+    u8 *new_slots = (u8 *)c::realloc(p->slots, new_slot_bytes);
+    if (!new_slots)
+    {
+        return false;
+    }
+    p->slots = new_slots;
+
+    u32 *new_gen = (u32 *)c::realloc((u8 *)p->gen, new_total * 4);
+    if (!new_gen)
+    {
+        return false;
+    }
+    p->gen = new_gen;
+
+    c::memset(p->slots + old_slot_bytes, 0, new_slot_bytes - old_slot_bytes);
+    c::memset((u8 *)(p->gen + old_total), 0, (new_total - old_total) * 4);
+    p->cap = (u32)new_total;
+    return true;
+}
+
+//# Free pool backing storage and reset state.
+void pool_destroy(pool_t *p)
+{
+    if (!p)
+    {
+        return;
+    }
+    if (p->slots)
+    {
+        c::free(p->slots);
+    }
+    if (p->gen)
+    {
+        c::free((u8 *)p->gen);
+    }
+    c::memset((u8 *)p, 0, sizeof(pool_t));
+}
+
+//# Allocate a zeroed slot (recycles free gaps first; grows if growable != 0).
 u64 pool_alloc(pool_t *p)
 {
-    if (!p || !p->slots)
+    if (!p || !p->slots || !p->gen)
     {
         return 0;
     }
@@ -78,7 +158,20 @@ u64 pool_alloc(pool_t *p)
     {
         if (p->top >= p->cap)
         {
-            return 0;
+            if (p->growable == 0)
+            {
+                return 0;
+            }
+            u32 old_usable = (p->cap > 1) ? (p->cap - 1) : 16;
+            u32 next_usable = old_usable * 2;
+            if (next_usable < old_usable || next_usable > POOL_MAX_USABLE_CAP)
+            {
+                next_usable = POOL_MAX_USABLE_CAP;
+            }
+            if (next_usable <= old_usable || !pool_reserve(p, next_usable))
+            {
+                return 0;
+            }
         }
         idx  = p->top++;
         slot = p->slots + (u64)idx * (u64)p->stride;

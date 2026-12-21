@@ -580,6 +580,142 @@ mesh_t *mesh_load_obj(u8 *fpfs_path)
     return m;
 }
 
+/* ---- Static Chunk Mesh Batching & Spatial-Grid LOD Simplification ---- */
+
+u32 _mesh_mod_color(u32 a, u32 b)
+{
+    if (b == 0xFFFFFFFF)
+    {
+        return a;
+    }
+    if (a == 0xFFFFFFFF)
+    {
+        return b;
+    }
+    u32 ar = ((a >> 16) & 0xFF) * ((b >> 16) & 0xFF) / 255;
+    u32 ag = ((a >> 8)  & 0xFF) * ((b >> 8)  & 0xFF) / 255;
+    u32 ab = (a & 0xFF)         * (b & 0xFF)         / 255;
+    u32 aa = ((a >> 24) & 0xFF) * ((b >> 24) & 0xFF) / 255;
+    return (aa << 24) | (ar << 16) | (ag << 8) | ab;
+}
+
+//# Append all triangles of src transformed by xform into dst (for chunk static-mesh batching).
+bool mesh_append_transformed(mesh_t *dst, mesh_t *src, mat4_f32_t *xform, u32 tint = 0xFFFFFFFF)
+{
+    if (!dst || !src || !xform || src->tri_count == 0)
+    {
+        return false;
+    }
+
+    for (u32 i = 0; i < src->tri_count; i++)
+    {
+        tri_t *t = &src->tris[i];
+        vec4_f32_t w0 = mat4_f32_mul_point(xform, t->p0);
+        vec4_f32_t w1 = mat4_f32_mul_point(xform, t->p1);
+        vec4_f32_t w2 = mat4_f32_mul_point(xform, t->p2);
+        u32 col = _mesh_mod_color(t->color, tint);
+        mesh_push_tri_col(dst,
+                          vec3_f32(w0.x, w0.y, w0.z),
+                          vec3_f32(w1.x, w1.y, w1.z),
+                          vec3_f32(w2.x, w2.y, w2.z),
+                          t->uv0, t->uv1, t->uv2, col);
+    }
+    return true;
+}
+
+vec3_f32_t _mesh_snap_grid(vec3_f32_t p, vec3_f32_t origin, f32 inv_cell, f32 cell)
+{
+    f32 qx = (p.x - origin.x) * inv_cell;
+    f32 qy = (p.y - origin.y) * inv_cell;
+    f32 qz = (p.z - origin.z) * inv_cell;
+    i32 ix = (i32)(qx >= 0.0f ? (qx + 0.5f) : (qx - 0.5f));
+    i32 iy = (i32)(qy >= 0.0f ? (qy + 0.5f) : (qy - 0.5f));
+    i32 iz = (i32)(qz >= 0.0f ? (qz + 0.5f) : (qz - 0.5f));
+    return vec3_f32(origin.x + (f32)ix * cell,
+                    origin.y + (f32)iy * cell,
+                    origin.z + (f32)iz * cell);
+}
+
+bool _mesh_v3_near(vec3_f32_t a, vec3_f32_t b)
+{
+    return (abs_f32(a.x - b.x) < 1.0e-5f &&
+            abs_f32(a.y - b.y) < 1.0e-5f &&
+            abs_f32(a.z - b.z) < 1.0e-5f);
+}
+
+//# Build a simplified LOD mesh via uniform spatial-grid vertex clustering (drops degenerate tris).
+mesh_t *mesh_simplify_grid(mesh_t *src, f32 cell_size)
+{
+    if (!src || src->tri_count == 0)
+    {
+        return (mesh_t *)(0);
+    }
+    if (cell_size <= 0.0001f)
+    {
+        cell_size = 0.01f;
+    }
+
+    mesh_t *out = mesh_new(src->tri_count > 16 ? (src->tri_count / 2) : 16);
+    if (!out)
+    {
+        return (mesh_t *)(0);
+    }
+
+    f32 inv_cell = 1.0f / cell_size;
+    vec3_f32_t org = src->bounds.min;
+
+    for (u32 i = 0; i < src->tri_count; i++)
+    {
+        tri_t *t = &src->tris[i];
+        vec3_f32_t s0 = _mesh_snap_grid(t->p0, org, inv_cell, cell_size);
+        vec3_f32_t s1 = _mesh_snap_grid(t->p1, org, inv_cell, cell_size);
+        vec3_f32_t s2 = _mesh_snap_grid(t->p2, org, inv_cell, cell_size);
+
+        if (_mesh_v3_near(s0, s1) || _mesh_v3_near(s1, s2) || _mesh_v3_near(s2, s0))
+        {
+            continue;
+        }
+        vec3_f32_t cr = vec3_f32_cross(vec3_f32_sub(s1, s0), vec3_f32_sub(s2, s0));
+        if (vec3_f32_length_sq(cr) < 1.0e-8f)
+        {
+            continue;
+        }
+        mesh_push_tri_col(out, s0, s1, s2, t->uv0, t->uv1, t->uv2, t->color);
+    }
+
+    return out;
+}
+
+//# Generate an approximate LOD mesh targeting target_ratio (0.05..0.95) of src's triangle count.
+mesh_t *mesh_make_lod(mesh_t *src, f32 target_ratio)
+{
+    if (!src || src->tri_count == 0)
+    {
+        return (mesh_t *)(0);
+    }
+    f32 ratio = clamp_f32(target_ratio, 0.05f, 0.95f);
+    f32 ex = src->bounds.max.x - src->bounds.min.x;
+    f32 ey = src->bounds.max.y - src->bounds.min.y;
+    f32 ez = src->bounds.max.z - src->bounds.min.z;
+    f32 diag = sqrt_f32(ex * ex + ey * ey + ez * ez);
+    if (diag < 0.01f)
+    {
+        diag = 1.0f;
+    }
+
+    f32 est_step = diag / (sqrt_f32((f32)src->tri_count * ratio) + 1.0f);
+    mesh_t *lod = mesh_simplify_grid(src, est_step);
+    if (!lod || lod->tri_count == 0)
+    {
+        if (lod)
+        {
+            mesh_free(lod);
+        }
+        lod = mesh_simplify_grid(src, est_step * 0.4f);
+    }
+    return lod;
+}
+
 } // namespace sea
 
 #endif

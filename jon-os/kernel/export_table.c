@@ -44,6 +44,7 @@
 #include "event/event.h"
 #include "fs/fpfs.h"
 #include "ui/ui.h"
+#include "ui/ui_file_browser.h"
 #include "lang/lang.h"
 #include "panic.h"
 #include "proc/fool.h"
@@ -525,6 +526,7 @@ MOSL_EXPORT(ui_slider_set_label);
 MOSL_EXPORT(ui_slider_set_callback);
 MOSL_EXPORT(ui_widget_alloc);
 MOSL_EXPORT(ui_widget_free);
+MOSL_EXPORT(ui_file_browser_modal);
 
 /* ======================================================================
    lang symbol / doc reflection

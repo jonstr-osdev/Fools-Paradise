@@ -65,6 +65,22 @@ u8 doc_detect_para_tag(const ed_line_t *ln, u8 *out_rows)
         }
         return ED_DRAWER_WAVEFORM;
     }
+    if (i + 14 <= ln->len && memcmp(ln->text + i, "@para:seamesh ", 14) == 0)
+    {
+        if (out_rows)
+        {
+            *out_rows = 12;
+        }
+        return ED_DRAWER_SEA_MESH;
+    }
+    if (i + 12 <= ln->len && memcmp(ln->text + i, "@para:asset ", 12) == 0)
+    {
+        if (out_rows)
+        {
+            *out_rows = 6;
+        }
+        return ED_DRAWER_ASSET;
+    }
     return ED_DRAWER_NONE;
 }
 
@@ -880,4 +896,175 @@ bool doc_decode(doc_buffer_t *buf, u32 row, doc_value_t *v)
         return doc_blob_read_bytes(buf, row, 0, (u8 *)v->verts, a*8) == a*8 &&
                doc_blob_read_bytes(buf, row, 1, (u8 *)v->tris, b*12) == b*12;
     return false;
+}
+
+/* ---- Pure-Integer IEEE-754 f32 <-> Q8.8 Converters (zero kernel SSE) ---- */
+
+i32 doc_f32_bits_to_q8(u32 bits)
+{
+    u32 sign = bits >> 31;
+    i32 exp  = (i32)((bits >> 23) & 0xFFu) - 127;
+    u32 mant = bits & 0x7FFFFFu;
+    if (exp < -12)
+    {
+        return 0;
+    }
+    if (exp > 16)
+    {
+        return sign ? -32767 : 32767;
+    }
+    u64 val = (u64)(0x800000u | mant);
+    i32 shift = 15 - exp; /* 23 - 8 = 15 */
+    u64 q = (shift >= 0) ? (val >> (u32)shift) : (val << (u32)(-shift));
+    if (q > 32767u)
+    {
+        q = 32767u;
+    }
+    return sign ? -(i32)q : (i32)q;
+}
+
+u32 doc_q8_to_f32_bits(i32 q8)
+{
+    if (q8 == 0)
+    {
+        return 0u;
+    }
+    u32 sign = (q8 < 0) ? 0x80000000u : 0u;
+    u32 mag  = (u32)(q8 < 0 ? -q8 : q8);
+    i32 msb  = 31 - __builtin_clz(mag);
+    i32 exp  = (msb - 8) + 127;
+    u32 mant = (msb >= 23) ? ((mag >> (u32)(msb - 23)) & 0x7FFFFFu)
+                           : ((mag << (u32)(23 - msb)) & 0x7FFFFFu);
+    return sign | ((u32)exp << 23) | mant;
+}
+
+bool doc_parse_asset_anchor(const ed_line_t *ln, char *kind_out, u32 kind_cap,
+                            char *name_out, u32 name_cap,
+                            char *path_out, u32 path_cap)
+{
+    if (!ln || !ln->text || !kind_out || !name_out || !path_out)
+    {
+        return false;
+    }
+    u32 p = 0;
+    while (p < ln->len && (ln->text[p] == ' ' || ln->text[p] == '\t' || ln->text[p] == '/'))
+    {
+        p++;
+    }
+    if (p + 12 > ln->len || memcmp(ln->text + p, "@para:asset ", 12) != 0)
+    {
+        return false;
+    }
+    p += 12;
+
+    char *dsts[3] = { kind_out, name_out, path_out };
+    u32   caps[3] = { kind_cap, name_cap, path_cap };
+    for (u32 tok = 0; tok < 3; tok++)
+    {
+        while (p < ln->len && (ln->text[p] == ' ' || ln->text[p] == '\t'))
+        {
+            p++;
+        }
+        u32 n = 0;
+        while (p < ln->len && ln->text[p] != ' ' && ln->text[p] != '\t' &&
+               ln->text[p] != '\r' && ln->text[p] != '\n')
+        {
+            if (n + 1 < caps[tok])
+            {
+                dsts[tok][n++] = ln->text[p];
+            }
+            p++;
+        }
+        dsts[tok][n] = '\0';
+        if (n == 0)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+void doc_draw_sea_mesh(canvas_t *sub, i32 off_x, i32 off_y,
+                       i32 dr_w, i32 dr_h, i32 hdr_h,
+                       const doc_sea_tri_t *tris, u32 tri_count,
+                       i32 yaw, i32 pitch, i32 zoom)
+{
+    if (!sub || !tris || tri_count == 0)
+    {
+        return;
+    }
+    i32 sy = doc_sin_q8(yaw);
+    i32 cy = doc_sin_q8(yaw + 64);
+    i32 sp = doc_sin_q8(pitch);
+    i32 cp = doc_sin_q8(pitch + 64);
+    i32 cx = dr_w / 2;
+    i32 cy_mid = hdr_h + (dr_h - hdr_h) / 2;
+
+    u32 limit = (tri_count > 512u) ? 512u : tri_count;
+    for (u32 ti = 0; ti < limit; ti++)
+    {
+        const doc_sea_tri_t *t = &tris[ti];
+        const u32 *pts[3] = { t->p0, t->p1, t->p2 };
+        i32 sx[3], sy_p[3];
+        bool ok = true;
+
+        for (u32 k = 0; k < 3; k++)
+        {
+            i32 x = doc_f32_bits_to_q8(pts[k][0]);
+            i32 y = doc_f32_bits_to_q8(pts[k][1]);
+            i32 z = doc_f32_bits_to_q8(pts[k][2]);
+            i32 rx = (x * cy - z * sy) / 256;
+            i32 rz = (x * sy + z * cy) / 256;
+            i32 ry = (y * cp - rz * sp) / 256;
+            i32 rz2 = (y * sp + rz * cp) / 256;
+            i32 denom = 900 + rz2;
+            if (denom < 64)
+            {
+                ok = false;
+                break;
+            }
+            sx[k]   = cx + (rx * zoom) / denom;
+            sy_p[k] = cy_mid - (ry * zoom) / denom;
+        }
+        if (!ok)
+        {
+            continue;
+        }
+        u32 col = t->color ? t->color : 0xFF88CCFF;
+        doc_dr_line(sub, off_x, off_y, sx[0], sy_p[0], sx[1], sy_p[1], col);
+        doc_dr_line(sub, off_x, off_y, sx[1], sy_p[1], sx[2], sy_p[2], col);
+        doc_dr_line(sub, off_x, off_y, sx[2], sy_p[2], sx[0], sy_p[0], col);
+    }
+}
+
+void doc_emit_seamesh_block(void *s, doc_buffer_t *buf, u32 *ins,
+                            const char *name, const doc_sea_mesh_t *mesh)
+{
+    if (!buf || !ins || !name || !mesh || !mesh->tris || mesh->tri_count == 0)
+    {
+        return;
+    }
+    char line[192];
+    u32 nt = mesh->tri_count;
+    snprintf(line, sizeof(line), "// @para:seamesh %s %u", name, nt);
+    doc_insert_line_at(s, buf, (*ins)++, line);
+    snprintf(line, sizeof(line), "sea::tri_t *%s_tris = (sea::tri_t *)__blob(", name);
+    doc_insert_line_at(s, buf, (*ins)++, line);
+    _insert_blob_lines(s, buf, ins, (const u8 *)mesh->tris, nt * (u32)sizeof(doc_sea_tri_t));
+    doc_insert_line_at(s, buf, (*ins)++, ");");
+    snprintf(line, sizeof(line), "sea::mesh_t %s = { %s_tris, %u, %u, { { -1.0f, 0.0f, -1.0f }, { 1.0f, 2.0f, 1.0f } } };",
+             name, name, nt, nt);
+    doc_insert_line_at(s, buf, (*ins)++, line);
+}
+
+void doc_emit_asset_link(void *s, doc_buffer_t *buf, u32 *ins,
+                         const char *kind, const char *name, const char *path)
+{
+    if (!buf || !ins || !kind || !name || !path)
+    {
+        return;
+    }
+    char line[256];
+    snprintf(line, sizeof(line), "// @para:asset %s %s %s", kind, name, path);
+    doc_insert_line_at(s, buf, (*ins)++, line);
 }

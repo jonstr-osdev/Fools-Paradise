@@ -1,0 +1,572 @@
+/*************************************************************************************//*
+/
+/  Sea 3D Grounded FPS Character Controller
+/   - Capsule swept/sub-stepped movement over sea::phys_world_t + heightfield/ground_y
+/   - Gravity, ground detection, jump, crouch (with ceiling clearance), sprint
+/   - Curb/stair step-up, slope limit, smooth wall sliding, and gfx_camera_f32_t sync
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_SEA_PLAYER
+#define MOSL_SEA_PLAYER
+
+#include "/lib/sea/physics.mosl"
+
+namespace sea
+{
+
+struct player_input_t {
+    f32  move_fwd;
+    f32  move_right;
+    f32  yaw;
+    bool jump;
+    bool crouch;
+    bool sprint;
+};
+
+struct player_t {
+    vec3_f32_t feet_pos;
+    vec3_f32_t vel;
+    f32        radius;
+    f32        stand_height;
+    f32        crouch_height;
+    f32        height;
+    f32        eye_offset_stand;
+    f32        eye_offset_crouch;
+    f32        eye_height;
+    f32        walk_speed;
+    f32        sprint_speed;
+    f32        crouch_speed;
+    f32        jump_speed;
+    f32        gravity;
+    f32        step_height;
+    f32        max_slope_cos;
+    u32        col_mask;
+    u64        ignore_ent_h;
+    bool       on_ground;
+    bool       crouching;
+    bool       sprinting;
+    vec3_f32_t ground_normal;
+    u64        ground_ent_h;
+};
+
+//# Initialize a grounded FPS player controller at feet_pos with standard human dimensions.
+void player_init(player_t *p, vec3_f32_t feet_pos)
+{
+    if (!p)
+    {
+        return;
+    }
+    c::memset((u8 *)p, 0, sizeof(player_t));
+    p->feet_pos          = feet_pos;
+    p->vel               = vec3_f32(0.0f, 0.0f, 0.0f);
+    p->radius            = 0.38f;
+    p->stand_height      = 1.75f;
+    p->crouch_height     = 1.05f;
+    p->height            = p->stand_height;
+    p->eye_offset_stand  = 1.58f;
+    p->eye_offset_crouch = 0.90f;
+    p->eye_height        = p->eye_offset_stand;
+    p->walk_speed        = 5.2f;
+    p->sprint_speed      = 8.6f;
+    p->crouch_speed      = 2.6f;
+    p->jump_speed        = 7.6f;
+    p->gravity           = 20.0f;
+    p->step_height       = 0.55f;
+    p->max_slope_cos     = 0.707f;
+    p->col_mask          = SEA_LAYER_ALL;
+    p->ignore_ent_h      = 0;
+    p->on_ground         = false;
+    p->crouching         = false;
+    p->sprinting         = false;
+    p->ground_normal     = vec3_f32(0.0f, 1.0f, 0.0f);
+    p->ground_ent_h      = 0;
+}
+
+//# Populate a player_input_t from live keyboard state (WASD, Space, Shift, Ctrl/C) and camera yaw.
+void player_input_from_keys(player_input_t *inp, f32 yaw)
+{
+    if (!inp)
+    {
+        return;
+    }
+    inp->move_fwd   = 0.0f;
+    inp->move_right = 0.0f;
+    inp->yaw        = yaw;
+    if (input::down(SC_W))
+    {
+        inp->move_fwd = inp->move_fwd + 1.0f;
+    }
+    if (input::down(SC_S))
+    {
+        inp->move_fwd = inp->move_fwd - 1.0f;
+    }
+    if (input::down(SC_D))
+    {
+        inp->move_right = inp->move_right + 1.0f;
+    }
+    if (input::down(SC_A))
+    {
+        inp->move_right = inp->move_right - 1.0f;
+    }
+    inp->jump   = input::down(SC_SPACE);
+    inp->sprint = input::down(SC_LSHIFT) || input::down(SC_RSHIFT);
+    inp->crouch = input::down(SC_LCTRL) || input::down(SC_C);
+}
+
+/* ---- Internal Capsule Sweep & Step-Up Helpers ---- */
+
+bool _player_capsule_overlaps_solid(phys_world_t *pw, world_t *w, player_t *p,
+                                    vec3_f32_t feet_pos, f32 height)
+{
+    aabb_f32_t qbox;
+    qbox.min = vec3_f32(feet_pos.x - p->radius, feet_pos.y + 0.02f, feet_pos.z - p->radius);
+    qbox.max = vec3_f32(feet_pos.x + p->radius, feet_pos.y + height, feet_pos.z + p->radius);
+
+    u32 cand[64];
+    u32 n = phys_query_aabb_slots(pw, w, &qbox, p->col_mask, false, p->ignore_ent_h, &cand[0], 64);
+    for (u32 i = 0; i < n; i++)
+    {
+        vec3_f32_t push;
+        vec3_f32_t nrm;
+        if (_capsule_vs_slot(&pw->slots[cand[i]],
+                             vec3_f32(feet_pos.x, feet_pos.y + 0.02f, feet_pos.z),
+                             p->radius, height - 0.02f, &push, &nrm))
+        {
+            if (vec3_f32_length_sq(push) > 1.0e-6f)
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool _player_resolve_horizontal(phys_world_t *pw, world_t *w, player_t *p,
+                                vec3_f32_t *pos, vec3_f32_t *out_wall_normal)
+{
+    bool hit_wall = false;
+    vec3_f32_t wall_n = vec3_f32(0.0f, 0.0f, 0.0f);
+    f32 skin = 0.03f;
+    f32 h_eff = p->height - skin;
+    if (h_eff < p->radius * 2.0f)
+    {
+        h_eff = p->radius * 2.0f;
+    }
+
+    u32 cand[64];
+    for (i32 iter = 0; iter < 4; iter++)
+    {
+        aabb_f32_t qbox;
+        qbox.min = vec3_f32(pos->x - p->radius - 0.02f, pos->y + skin, pos->z - p->radius - 0.02f);
+        qbox.max = vec3_f32(pos->x + p->radius + 0.02f, pos->y + skin + h_eff, pos->z + p->radius + 0.02f);
+
+        u32 n = phys_query_aabb_slots(pw, w, &qbox, p->col_mask, false, p->ignore_ent_h, &cand[0], 64);
+        bool moved = false;
+
+        for (u32 i = 0; i < n; i++)
+        {
+            _phys_slot_t *ps = &pw->slots[cand[i]];
+            vec3_f32_t push;
+            vec3_f32_t nrm;
+            if (!_capsule_vs_slot(ps, vec3_f32(pos->x, pos->y + skin, pos->z), p->radius, h_eff, &push, &nrm))
+            {
+                continue;
+            }
+
+            /* Ignore walkable floors/ceilings during horizontal sweep */
+            if (abs_f32(nrm.y) >= p->max_slope_cos)
+            {
+                continue;
+            }
+
+            f32 hlen = sqrt_f32(push.x * push.x + push.z * push.z);
+            if (hlen > 1.0e-5f)
+            {
+                pos->x = pos->x + push.x;
+                pos->z = pos->z + push.z;
+                wall_n = vec3_f32_normalize(vec3_f32(nrm.x, 0.0f, nrm.z));
+                hit_wall = true;
+                moved = true;
+            }
+        }
+
+        if (!moved)
+        {
+            break;
+        }
+    }
+
+    if (out_wall_normal)
+    {
+        *out_wall_normal = wall_n;
+    }
+    return hit_wall;
+}
+
+bool _player_find_step_landing(phys_world_t *pw, world_t *w, player_t *p,
+                               vec3_f32_t top_pos, f32 min_y, f32 *out_land_y)
+{
+    f32 best_y = min_y - 1.0f;
+    bool found = false;
+
+    /* Candidate 1: terrain / world ground_y */
+    f32 gy = 0.0f;
+    vec3_f32_t gn = vec3_f32(0.0f, 1.0f, 0.0f);
+    if (phys_sample_ground(pw, w, top_pos.x, top_pos.z, &gy, &gn))
+    {
+        if (gn.y >= p->max_slope_cos && gy >= min_y && gy <= top_pos.y + 0.02f && gy > best_y)
+        {
+            best_y = gy;
+            found  = true;
+        }
+    }
+
+    /* Candidate 2: top surfaces of solid colliders under capsule footprint */
+    aabb_f32_t qbox;
+    qbox.min = vec3_f32(top_pos.x - p->radius, min_y - 0.1f, top_pos.z - p->radius);
+    qbox.max = vec3_f32(top_pos.x + p->radius, top_pos.y + 0.05f, top_pos.z + p->radius);
+
+    u32 cand[64];
+    u32 n = phys_query_aabb_slots(pw, w, &qbox, p->col_mask, false, p->ignore_ent_h, &cand[0], 64);
+    for (u32 i = 0; i < n; i++)
+    {
+        _phys_slot_t *ps = &pw->slots[cand[i]];
+        /* Check horizontal circle-vs-AABB overlap */
+        f32 clx = clamp_f32(top_pos.x, ps->aabb.min.x, ps->aabb.max.x);
+        f32 clz = clamp_f32(top_pos.z, ps->aabb.min.z, ps->aabb.max.z);
+        f32 dx  = top_pos.x - clx;
+        f32 dz  = top_pos.z - clz;
+        if (dx * dx + dz * dz > p->radius * p->radius)
+        {
+            continue;
+        }
+        f32 surf_y = ps->aabb.max.y;
+        if (surf_y >= min_y && surf_y <= top_pos.y + 0.02f && surf_y > best_y)
+        {
+            best_y = surf_y;
+            found  = true;
+        }
+    }
+
+    if (!found)
+    {
+        return false;
+    }
+
+    /* Verify standing capsule fits cleanly at best_y without ceiling/side embed */
+    if (_player_capsule_overlaps_solid(pw, w, p, vec3_f32(top_pos.x, best_y, top_pos.z), p->height))
+    {
+        return false;
+    }
+
+    *out_land_y = best_y;
+    return true;
+}
+
+//# Step grounded FPS character movement (crouch, sprint, jump, step-up, slope limit, wall slide).
+void player_move(player_t *p, phys_world_t *pw, world_t *w, player_input_t *inp, f32 dt)
+{
+    if (!p || !pw || !w || !inp || dt <= 0.0f)
+    {
+        return;
+    }
+    if (dt > 0.1f)
+    {
+        dt = 0.1f;
+    }
+
+    phys_sync_world(pw, w);
+
+    /* 1. Crouch / Uncrouch with standing ceiling-clearance verification */
+    if (inp->crouch)
+    {
+        p->crouching = true;
+        p->height    = p->crouch_height;
+    }
+    else if (p->crouching)
+    {
+        if (!_player_capsule_overlaps_solid(pw, w, p, p->feet_pos, p->stand_height))
+        {
+            p->crouching = false;
+            p->height    = p->stand_height;
+        }
+    }
+
+    /* 2. Desired horizontal velocity in camera-yaw XZ basis (-Z forward at yaw=0) */
+    f32 sy = sin_f32(inp->yaw);
+    f32 cy = cos_f32(inp->yaw);
+    vec3_f32_t fwd   = vec3_f32(sy, 0.0f, -cy);
+    vec3_f32_t right = vec3_f32(cy, 0.0f,  sy);
+
+    f32 wx = fwd.x * inp->move_fwd + right.x * inp->move_right;
+    f32 wz = fwd.z * inp->move_fwd + right.z * inp->move_right;
+    f32 wlen = sqrt_f32(wx * wx + wz * wz);
+    if (wlen > 1.0f)
+    {
+        wx = wx / wlen;
+        wz = wz / wlen;
+    }
+
+    p->sprinting = (!p->crouching && inp->sprint && inp->move_fwd > 0.1f);
+    f32 target_spd = p->walk_speed;
+    if (p->crouching)
+    {
+        target_spd = p->crouch_speed;
+    }
+    else if (p->sprinting)
+    {
+        target_spd = p->sprint_speed;
+    }
+
+    f32 want_vx = wx * target_spd;
+    f32 want_vz = wz * target_spd;
+    f32 accel = p->on_ground ? 16.0f : 4.5f;
+    f32 blend = clamp_f32(accel * dt, 0.0f, 1.0f);
+    p->vel.x = p->vel.x + (want_vx - p->vel.x) * blend;
+    p->vel.z = p->vel.z + (want_vz - p->vel.z) * blend;
+
+    /* 3. Jump & Gravity */
+    bool was_on_ground = p->on_ground;
+    if (p->on_ground && inp->jump && !p->crouching)
+    {
+        p->vel.y     = p->jump_speed;
+        p->on_ground = false;
+    }
+
+    p->vel.y = p->vel.y - p->gravity * dt;
+    if (p->vel.y < -40.0f)
+    {
+        p->vel.y = -40.0f;
+    }
+
+    /* 4. Sub-stepped Horizontal Move + Wall Slide + Step-Up */
+    f32 total_dx = p->vel.x * dt;
+    f32 total_dz = p->vel.z * dt;
+    f32 hdist = sqrt_f32(total_dx * total_dx + total_dz * total_dz);
+    f32 max_step = p->radius * 0.45f;
+    if (max_step < 0.08f)
+    {
+        max_step = 0.08f;
+    }
+    i32 substeps = 1;
+    if (hdist > max_step)
+    {
+        substeps = (i32)(hdist / max_step) + 1;
+        if (substeps > 8)
+        {
+            substeps = 8;
+        }
+    }
+
+    f32 sdx = total_dx / (f32)substeps;
+    f32 sdz = total_dz / (f32)substeps;
+
+    for (i32 s = 0; s < substeps; s++)
+    {
+        vec3_f32_t start_pos = p->feet_pos;
+        vec3_f32_t flat_pos  = vec3_f32(start_pos.x + sdx, start_pos.y, start_pos.z + sdz);
+        vec3_f32_t wall_n    = vec3_f32(0.0f, 0.0f, 0.0f);
+        bool hit_wall = _player_resolve_horizontal(pw, w, p, &flat_pos, &wall_n);
+
+        bool stepped_up = false;
+        if (hit_wall && was_on_ground && p->step_height > 0.02f)
+        {
+            /* Verify clearance above head for lifting by step_height */
+            if (!_player_capsule_overlaps_solid(pw, w, p,
+                                                vec3_f32(start_pos.x, start_pos.y + p->step_height, start_pos.z),
+                                                p->height))
+            {
+                vec3_f32_t up_pos = vec3_f32(start_pos.x + sdx, start_pos.y + p->step_height, start_pos.z + sdz);
+                vec3_f32_t up_wn;
+                _player_resolve_horizontal(pw, w, p, &up_pos, &up_wn);
+
+                f32 flat_prog = (flat_pos.x - start_pos.x) * (flat_pos.x - start_pos.x) +
+                                (flat_pos.z - start_pos.z) * (flat_pos.z - start_pos.z);
+                f32 up_prog   = (up_pos.x - start_pos.x) * (up_pos.x - start_pos.x) +
+                                (up_pos.z - start_pos.z) * (up_pos.z - start_pos.z);
+
+                if (up_prog > flat_prog + 1.0e-5f)
+                {
+                    f32 land_y = 0.0f;
+                    if (_player_find_step_landing(pw, w, p, up_pos, start_pos.y - 0.02f, &land_y))
+                    {
+                        if (land_y > start_pos.y + 0.005f && land_y <= start_pos.y + p->step_height + 0.02f)
+                        {
+                            p->feet_pos.x = up_pos.x;
+                            p->feet_pos.y = land_y;
+                            p->feet_pos.z = up_pos.z;
+                            stepped_up    = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!stepped_up)
+        {
+            p->feet_pos = flat_pos;
+            if (hit_wall)
+            {
+                /* Project horizontal velocity onto wall tangent for smooth sliding */
+                f32 vn = p->vel.x * wall_n.x + p->vel.z * wall_n.z;
+                if (vn < 0.0f)
+                {
+                    p->vel.x = p->vel.x - wall_n.x * vn;
+                    p->vel.z = p->vel.z - wall_n.z * vn;
+                }
+            }
+        }
+    }
+
+    /* 5. Vertical Move + Ground / Ceiling / Slope Resolution */
+    p->feet_pos.y   = p->feet_pos.y + p->vel.y * dt;
+    p->on_ground    = false;
+    p->ground_ent_h = 0;
+    p->ground_normal = vec3_f32(0.0f, 1.0f, 0.0f);
+
+    u32 cand[64];
+    for (i32 iter = 0; iter < 4; iter++)
+    {
+        aabb_f32_t qbox;
+        qbox.min = vec3_f32(p->feet_pos.x - p->radius, p->feet_pos.y - 0.02f, p->feet_pos.z - p->radius);
+        qbox.max = vec3_f32(p->feet_pos.x + p->radius, p->feet_pos.y + p->height + 0.02f, p->feet_pos.z + p->radius);
+
+        u32 n = phys_query_aabb_slots(pw, w, &qbox, p->col_mask, false, p->ignore_ent_h, &cand[0], 64);
+        bool moved = false;
+
+        for (u32 i = 0; i < n; i++)
+        {
+            _phys_slot_t *ps = &pw->slots[cand[i]];
+            vec3_f32_t push;
+            vec3_f32_t nrm;
+            if (!_capsule_vs_slot(ps, p->feet_pos, p->radius, p->height, &push, &nrm))
+            {
+                continue;
+            }
+
+            if (nrm.y >= p->max_slope_cos)
+            {
+                p->feet_pos.y = p->feet_pos.y + push.y;
+                if (p->vel.y <= 0.0f)
+                {
+                    p->vel.y         = 0.0f;
+                    p->on_ground     = true;
+                    p->ground_normal = nrm;
+                    p->ground_ent_h  = ((u64)ps->gen << 32) | (u64)cand[i];
+                }
+                moved = true;
+            }
+            else if (nrm.y <= -0.5f)
+            {
+                p->feet_pos.y = p->feet_pos.y + push.y;
+                if (p->vel.y > 0.0f)
+                {
+                    p->vel.y = 0.0f;
+                }
+                moved = true;
+            }
+            else
+            {
+                p->feet_pos = vec3_f32_add(p->feet_pos, push);
+                f32 vn = vec3_f32_dot(p->vel, nrm);
+                if (vn < 0.0f)
+                {
+                    p->vel = vec3_f32_sub(p->vel, vec3_f32_mul_scalar(nrm, vn));
+                }
+                moved = true;
+            }
+        }
+
+        if (!moved)
+        {
+            break;
+        }
+    }
+
+    /* 6. Terrain Heightfield / World ground_y Resolution & Slope Enforcement */
+    f32 gy = 0.0f;
+    vec3_f32_t gn = vec3_f32(0.0f, 1.0f, 0.0f);
+    if (phys_sample_ground(pw, w, p->feet_pos.x, p->feet_pos.z, &gy, &gn))
+    {
+        f32 snap_tol = (was_on_ground && p->vel.y <= 0.0f) ? 0.06f : 0.005f;
+        if (p->feet_pos.y <= gy + snap_tol)
+        {
+            if (gn.y >= p->max_slope_cos)
+            {
+                p->feet_pos.y    = gy;
+                if (p->vel.y <= 0.0f)
+                {
+                    p->vel.y = 0.0f;
+                }
+                p->on_ground     = true;
+                p->ground_normal = gn;
+            }
+            else if (p->feet_pos.y < gy)
+            {
+                /* Too steep to stand on: push out and slide downhill */
+                p->feet_pos.y = gy;
+                if (p->vel.y < 0.0f)
+                {
+                    p->vel.y = 0.0f;
+                }
+                p->vel.x = p->vel.x + gn.x * p->gravity * dt * 0.5f;
+                p->vel.z = p->vel.z + gn.z * p->gravity * dt * 0.5f;
+            }
+        }
+    }
+
+    /* 7. Smooth eye-height interpolation for crouch transitions */
+    f32 target_eye = p->crouching ? p->eye_offset_crouch : p->eye_offset_stand;
+    f32 eye_blend  = clamp_f32(14.0f * dt, 0.0f, 1.0f);
+    p->eye_height  = p->eye_height + (target_eye - p->eye_height) * eye_blend;
+}
+
+//# Query trigger volumes overlapping the player's capsule; returns count of overlapping triggers.
+u32 player_query_triggers(player_t *p, phys_world_t *pw, world_t *w,
+                          u64 *out_triggers, u32 max_triggers)
+{
+    if (!p || !pw || !w || !out_triggers || max_triggers == 0)
+    {
+        return 0;
+    }
+
+    aabb_f32_t qbox;
+    qbox.min = vec3_f32(p->feet_pos.x - p->radius, p->feet_pos.y, p->feet_pos.z - p->radius);
+    qbox.max = vec3_f32(p->feet_pos.x + p->radius, p->feet_pos.y + p->height, p->feet_pos.z + p->radius);
+
+    u32 cand[64];
+    u32 n = phys_query_aabb_slots(pw, w, &qbox, p->col_mask, true, p->ignore_ent_h, &cand[0], 64);
+    u32 found = 0;
+
+    for (u32 i = 0; i < n && found < max_triggers; i++)
+    {
+        _phys_slot_t *ps = &pw->slots[cand[i]];
+        if (ps->is_trigger == 0)
+        {
+            continue;
+        }
+        vec3_f32_t push;
+        vec3_f32_t nrm;
+        if (_capsule_vs_slot(ps, p->feet_pos, p->radius, p->height, &push, &nrm))
+        {
+            out_triggers[found] = ((u64)ps->gen << 32) | (u64)cand[i];
+            found++;
+        }
+    }
+    return found;
+}
+
+//# Synchronize gfx_camera_f32_t eye position to the player controller's feet + eye_height.
+void player_sync_camera(player_t *p, gfx_camera_f32_t *cam)
+{
+    if (!p || !cam)
+    {
+        return;
+    }
+    cam->pos = vec3_f32(p->feet_pos.x, p->feet_pos.y + p->eye_height, p->feet_pos.z);
+}
+
+} // namespace sea
+
+#endif

@@ -1,0 +1,232 @@
+/*************************************************************************************//*
+/
+/  Sea 3D World-Stack Scene Transitions
+/   - Push / pop / swap active world_t + camera + chunk delta contexts cleanly
+/   - Preserves suspended overworld state (entities, KVs, env, camera, origin offset,
+/     and chunk_delta_store_t mutations) in memory while entering interior/sub-level scenes
+/   - Reuses canonical scene_serialize / scene_deserialize / scene_load_fpfs (zero duplication)
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_SEA_WORLD_STACK
+#define MOSL_SEA_WORLD_STACK
+
+#include "/lib/sea/scene_io.mosl"
+#include "/lib/sea/chunks.mosl"
+
+#define SEA_WORLD_STACK_MAX 8
+
+namespace sea
+{
+
+struct world_frame_t {
+    u8                  label[48];
+    u8                  scene_path[SEA_SCENE_PATH_MAX];
+    u8                 *scene_buf;
+    u32                 scene_len;
+    u8                  has_chunks;
+    u8                  _pad[3];
+    vec3_f32_t          origin_offset;
+    chunk_delta_store_t deltas;
+};
+
+struct world_stack_t {
+    world_frame_t frames[SEA_WORLD_STACK_MAX];
+    u32           depth;
+    u32           _pad;
+};
+
+/* ---- Internal Helpers ---- */
+
+bool _ws_copy_deltas(chunk_delta_store_t *dst, chunk_delta_store_t *src)
+{
+    if (!dst)
+    {
+        return false;
+    }
+    delta_store_clear(dst);
+    if (!src || !src->items || src->count == 0)
+    {
+        return true;
+    }
+    for (u32 i = 0; i < src->count; i++)
+    {
+        chunk_delta_t *d = &src->items[i];
+        if (!delta_store_set(dst, d->cx, d->cz, d->local_id, d->key, d->val_i, d->val_f, d->flags))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+void _ws_free_frame(world_frame_t *f)
+{
+    if (!f)
+    {
+        return;
+    }
+    if (f->scene_buf)
+    {
+        c::free(f->scene_buf);
+        f->scene_buf = (u8 *)(0);
+    }
+    f->scene_len = 0;
+    delta_store_shutdown(&f->deltas);
+    c::memset((u8 *)f, 0, sizeof(world_frame_t));
+}
+
+/* ---- Public World-Stack API ---- */
+
+//# Initialize an empty world-transition stack.
+void world_stack_init(world_stack_t *ws)
+{
+    if (!ws)
+    {
+        return;
+    }
+    c::memset((u8 *)ws, 0, sizeof(world_stack_t));
+}
+
+//# Free all suspended world snapshots & chunk delta stores cleanly.
+void world_stack_shutdown(world_stack_t *ws)
+{
+    if (!ws)
+    {
+        return;
+    }
+    for (u32 i = 0; i < ws->depth && i < SEA_WORLD_STACK_MAX; i++)
+    {
+        _ws_free_frame(&ws->frames[i]);
+    }
+    ws->depth = 0;
+}
+
+//# Return number of suspended worlds currently on the stack.
+u32 world_stack_depth(world_stack_t *ws)
+{
+    if (!ws)
+    {
+        return 0;
+    }
+    return ws->depth;
+}
+
+//# Return label of the top suspended world frame, or "" if empty.
+u8 *world_stack_peek_label(world_stack_t *ws)
+{
+    if (!ws || ws->depth == 0)
+    {
+        return "";
+    }
+    return &ws->frames[ws->depth - 1].label[0];
+}
+
+//# Suspend and push current world (+ camera + optional chunk_mgr_t deltas & origin) onto the stack.
+bool world_stack_push(world_stack_t *ws, u8 *label, world_t *w,
+                      gfx_camera_f32_t *cam, chunk_mgr_t *cm = (chunk_mgr_t *)(0))
+{
+    if (!ws || !w || ws->depth >= SEA_WORLD_STACK_MAX)
+    {
+        return false;
+    }
+
+    u32 slen = 0;
+    u8 *sbuf = scene_serialize(w, cam, &slen);
+    if (!sbuf || slen == 0)
+    {
+        if (sbuf)
+        {
+            c::free(sbuf);
+        }
+        return false;
+    }
+
+    world_frame_t *f = &ws->frames[ws->depth];
+    c::memset((u8 *)f, 0, sizeof(world_frame_t));
+    delta_store_init(&f->deltas);
+
+    _copy_str_n(&f->label[0], 48, (label && label[0] != 0) ? label : "world");
+    _copy_str_n(&f->scene_path[0], SEA_SCENE_PATH_MAX, &w->scene_path[0]);
+    f->scene_buf = sbuf;
+    f->scene_len = slen;
+
+    if (cm)
+    {
+        f->has_chunks    = 1;
+        f->origin_offset = cm->origin_offset;
+        if (!_ws_copy_deltas(&f->deltas, &cm->deltas))
+        {
+            _ws_free_frame(f);
+            return false;
+        }
+    }
+
+    ws->depth++;
+    return true;
+}
+
+//# Pop and restore the top suspended world (+ camera + optional chunk_mgr_t deltas & origin).
+bool world_stack_pop(world_stack_t *ws, world_t *w,
+                     gfx_camera_f32_t *cam, chunk_mgr_t *cm = (chunk_mgr_t *)(0))
+{
+    if (!ws || !w || ws->depth == 0)
+    {
+        return false;
+    }
+
+    world_frame_t *f = &ws->frames[ws->depth - 1];
+    if (!f->scene_buf || f->scene_len == 0)
+    {
+        _ws_free_frame(f);
+        ws->depth--;
+        return false;
+    }
+
+    bool ok = scene_deserialize(w, cam, f->scene_buf, f->scene_len);
+    if (ok)
+    {
+        _copy_str_n(&w->scene_path[0], SEA_SCENE_PATH_MAX, &f->scene_path[0]);
+        if (cm && f->has_chunks != 0)
+        {
+            cm->origin_offset = f->origin_offset;
+            cm->has_focus     = false;
+            _ws_copy_deltas(&cm->deltas, &f->deltas);
+        }
+    }
+
+    _ws_free_frame(f);
+    ws->depth--;
+    return ok;
+}
+
+//# Swap active world directly to an FPFS .scene file (does not alter stack depth).
+bool world_stack_swap_fpfs(world_stack_t *ws, u8 *scene_path, world_t *w, gfx_camera_f32_t *cam)
+{
+    if (!ws || !w || !scene_path || scene_path[0] == 0)
+    {
+        return false;
+    }
+    return scene_load_fpfs(w, cam, scene_path);
+}
+
+//# Push current world onto stack, then load next_scene_path from FPFS (auto-restores on load failure).
+bool world_stack_push_and_load_fpfs(world_stack_t *ws, u8 *label, u8 *next_scene_path,
+                                    world_t *w, gfx_camera_f32_t *cam,
+                                    chunk_mgr_t *cm = (chunk_mgr_t *)(0))
+{
+    if (!world_stack_push(ws, label, w, cam, cm))
+    {
+        return false;
+    }
+    if (!scene_load_fpfs(w, cam, next_scene_path))
+    {
+        world_stack_pop(ws, w, cam, cm);
+        return false;
+    }
+    return true;
+}
+
+} // namespace sea
+
+#endif

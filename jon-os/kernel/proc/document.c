@@ -12,13 +12,23 @@
 
 /* Slots never migrate or alias a different name. MOSL borrows the payload
  * until replacement. Only the kernel owns these copies, including after exit. */
-#define SLOTS 32
+#define SLOTS 64
 #define BOOKS 8
 #define EVENTS 128
+#define DOC_HEAP_MAX (8u * 1024u * 1024u)
 typedef struct {
     u32 book, owner;
     doc_value_t v;
-    union { para_sprite_t sprite; para_mesh3d_t mesh; doc_wave_t wave; };
+    union {
+        para_sprite_t  sprite;
+        para_mesh3d_t  mesh;
+        doc_wave_t     wave;
+        doc_sea_mesh_t sea_mesh;
+        doc_sound_t    sound;
+        doc_tex_t      tex;
+    };
+    void *heap_buf;
+    u32   heap_bytes;
     u32 image[DOC_W * DOC_H];
 } entry_t;
 static entry_t entries[SLOTS];
@@ -65,6 +75,9 @@ void *doc_get(const char *name, u32 kind)
     u32 id=doc_id(name);
     if (!id || entries[id-1].v.kind!=kind) return 0;
     entry_t *e=&entries[id-1];
+    if (kind==DOC_SEA_MESH) return (void *)&e->sea_mesh;
+    if (kind==DOC_SOUND)    return (void *)&e->sound;
+    if (kind==DOC_TEX)      return (void *)&e->tex;
     return kind>=DOC_TEXT ? (void *)e->v.text : (void *)&e->sprite;
 }
 
@@ -101,8 +114,86 @@ static u32 publish(doc_value_t *v)
     return id;
 }
 
+static u32 _publish_heap(const char *name, u32 kind, u32 a, u32 b,
+                         const void *src_bytes, u32 byte_len,
+                         const doc_sea_mesh_t *sm, const doc_sound_t *snd, const doc_tex_t *tx)
+{
+    if (!identifier(name) || !src_bytes || byte_len == 0 || byte_len > DOC_HEAP_MAX) return 0;
+    u32 id = doc_id(name);
+    if (id && entries[id-1].v.kind != kind) return 0;
+    for (u32 i = 0; !id && i < SLOTS; ++i) if (!entries[i].v.kind) id = i + 1;
+    if (!id) return 0;
+
+    void *copy = pmm_alloc_pages((byte_len + 4095u) / 4096u);
+    if (!copy) return 0;
+    memcpy(copy, src_bytes, byte_len);
+
+    entry_t *e = &entries[id-1];
+    if (e->heap_buf && e->heap_bytes)
+    {
+        pmm_free_bulk(e->heap_buf, (e->heap_bytes + 4095u) / 4096u);
+    }
+    memset(&e->v, 0, sizeof(e->v));
+    strcpy(e->v.name, name);
+    e->v.kind = kind;
+    e->v.a = a;
+    e->v.b = b;
+    e->book = current_book();
+    e->owner = task_current()->id;
+    e->heap_buf = copy;
+    e->heap_bytes = byte_len;
+
+    if (kind == DOC_SEA_MESH && sm)
+    {
+        e->sea_mesh = *sm;
+        e->sea_mesh.tris = (doc_sea_tri_t *)copy;
+        e->sea_mesh.tri_cap = sm->tri_count;
+    }
+    else if (kind == DOC_SOUND && snd)
+    {
+        e->sound = *snd;
+        e->sound.pcm = (i16 *)copy;
+    }
+    else if (kind == DOC_TEX && tx)
+    {
+        e->tex = *tx;
+        e->tex.pixels = (u32 *)copy;
+    }
+
+    dbg_printf("DOC:PUT %s id=%u kind=%u bytes=%u owner=%u\r\n", name, id, kind, byte_len, e->owner);
+    return id;
+}
+
 u32 doc_put(const char *name, u32 kind, const void *data)
 {
+    if (kind == DOC_SEA_MESH)
+    {
+        if (!data || !pmm_is_ram_range((u64)data, sizeof(doc_sea_mesh_t))) return 0;
+        const doc_sea_mesh_t *sm = (const doc_sea_mesh_t *)data;
+        if (!sm->tris || sm->tri_count == 0 || sm->tri_count > 65536u) return 0;
+        u32 bytes = sm->tri_count * (u32)sizeof(doc_sea_tri_t);
+        if (!pmm_is_ram_range((u64)sm->tris, bytes)) return 0;
+        return _publish_heap(name, DOC_SEA_MESH, sm->tri_count, 0, sm->tris, bytes, sm, 0, 0);
+    }
+    if (kind == DOC_SOUND)
+    {
+        if (!data || !pmm_is_ram_range((u64)data, sizeof(doc_sound_t))) return 0;
+        const doc_sound_t *snd = (const doc_sound_t *)data;
+        if (!snd->pcm || snd->frames == 0 || snd->rate < 4000 || snd->rate > 192000 ||
+            (snd->channels != 1 && snd->channels != 2)) return 0;
+        u64 bytes64 = (u64)snd->frames * (u64)snd->channels * 2u;
+        if (bytes64 == 0 || bytes64 > DOC_HEAP_MAX || !pmm_is_ram_range((u64)snd->pcm, bytes64)) return 0;
+        return _publish_heap(name, DOC_SOUND, snd->frames, snd->rate, snd->pcm, (u32)bytes64, 0, snd, 0);
+    }
+    if (kind == DOC_TEX)
+    {
+        if (!data || !pmm_is_ram_range((u64)data, sizeof(doc_tex_t))) return 0;
+        const doc_tex_t *tx = (const doc_tex_t *)data;
+        if (!tx->pixels || tx->w == 0 || tx->h == 0 || tx->w > 1024 || tx->h > 1024) return 0;
+        u64 bytes64 = (u64)tx->w * (u64)tx->h * 4u;
+        if (bytes64 > DOC_HEAP_MAX || !pmm_is_ram_range((u64)tx->pixels, bytes64)) return 0;
+        return _publish_heap(name, DOC_TEX, tx->w, tx->h, tx->pixels, (u32)bytes64, 0, 0, tx);
+    }
     if (!identifier(name) || !data || !pmm_is_ram_range((u64)data,
         kind==DOC_MESH ? 24 : kind<=DOC_WAVE ? 16 : 1)) return 0;
     doc_value_t *v=calloc(1,sizeof(*v));
@@ -157,18 +248,26 @@ u32 doc_show(const char *name)
     if (!id) return 0;
     entry_t *e=&entries[id-1];
     doc_value_t *v=&e->v;
-    const char *labels[]={"","sprite","mesh","wave","text","link"};
-    printf("[%s #%u %s %u x %u task %u]",labels[v->kind],id,name,v->a,v->b,e->owner);
+    const char *labels[]={"","sprite","mesh","wave","text","link","","","","sea_mesh","sound","tex"};
+    const char *lbl = (v->kind < 12 && labels[v->kind][0]) ? labels[v->kind] : "asset";
+    printf("[%s #%u %s %u x %u task %u]",lbl,id,name,v->a,v->b,e->owner);
     u64 tag=0x40000000u | ((id-1)<<8);
-    if (v->kind>=DOC_TEXT) printf(" %s",v->text);
+    if (v->kind>=DOC_TEXT && v->kind<=DOC_ERROR) printf(" %s",v->text);
     bool inline_view=!task_current()->sink[task_current()->active_chan].emit;
     if (inline_view) con_bind_source(con_get_cy(),tag|255);
     printf("\n");
-    if (inline_view && v->kind<=DOC_WAVE)
+    if (inline_view && (v->kind<=DOC_WAVE || v->kind==DOC_SEA_MESH))
     {
         canvas_t sub={.buf=e->image,.w=DOC_W,.h=DOC_H,.stride=DOC_W};
         memset(e->image,0,sizeof(e->image));
-        doc_preview(v,&sub);
+        if (v->kind==DOC_SEA_MESH)
+        {
+            doc_draw_sea_mesh(&sub,0,0,DOC_W,DOC_H,0,e->sea_mesh.tris,e->sea_mesh.tri_count,28,20,220);
+        }
+        else
+        {
+            doc_preview(v,&sub);
+        }
         for (u32 y=0;y<DOC_H/FONT_CELL_H;++y)
         {
             con_bind_source(con_get_cy(),tag|y);
@@ -447,8 +546,21 @@ u32 doc_play(const char *name)
 {
     static u8 audio[DOC_BYTES+44] __attribute__((aligned(128)));
     u32 id=doc_id(name);
-    if (!id || entries[id-1].v.kind!=DOC_WAVE) return 0;
-    doc_value_t *v=&entries[id-1].v;
+    if (!id) return 0;
+    entry_t *e=&entries[id-1];
+    if (e->v.kind==DOC_SOUND && e->sound.pcm && e->sound.frames>0)
+    {
+        u32 ch = (e->sound.channels == 2) ? 2u : 1u;
+        u32 n = e->sound.frames * ch * 2u;
+        if (n > DOC_BYTES) n = DOC_BYTES;
+        wav_t head={"RIFF",36+n,"WAVEfmt ",16,1,(u16)ch,e->sound.rate,e->sound.rate*ch*2u,(u16)(ch*2u),16,"data",n};
+        hda_stop();
+        memcpy(audio,&head,44);
+        memcpy(audio+44,e->sound.pcm,n);
+        return hda_play_wav(audio,n+44)==0;
+    }
+    if (e->v.kind!=DOC_WAVE) return 0;
+    doc_value_t *v=&e->v;
     u32 n=v->a*2;
     wav_t head={"RIFF",36+n,"WAVEfmt ",16,1,1,v->b,v->b*2,2,16,"data",n};
     hda_stop();

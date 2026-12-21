@@ -1,0 +1,549 @@
+/*************************************************************************************//*
+/
+/  Sea Asset Studio (/tools/asset_studio.mosl)
+/   - Unified plugin-hosting asset editor over /lib/aot/assets.mosl (asset_mgr_t)
+/   - Can run standalone (owns an asset_mgr_t) OR attach live to Sea Editor's asset_mgr_t!
+/   - Left rail: asset filter + live asset list + New Mesh/Tex/Sound + Import ("browse")
+/   - Center stage: zero-copy canvas_t subview hosting whichever plugin matches the
+/     selected asset (model_editor, sprite_editor, wav_editor, or gb_synth for baking!)
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_ASSET_STUDIO_PLUG
+#define MOSL_ASSET_STUDIO_PLUG
+
+#include "/lib/plug.mosl"
+#include "/lib/aot/assets.mosl"
+
+#define ASTUDIO_FILT_ALL   0
+#define ASTUDIO_FILT_MESH  1
+#define ASTUDIO_FILT_TEX   2
+#define ASTUDIO_FILT_SND   3
+
+namespace asset_studio
+{
+
+struct inst_t {
+    asset_mgr_t  owned_am;
+    asset_mgr_t *am;
+    bool         owns_am;
+    plug_host_t *parent_host;
+
+    u32          filter;
+    u64          sel_id;
+    u32          sel_kind;
+    bool         use_synth_for_snd;
+    u32          next_seq;
+
+    /* Currently mounted child plugin */
+    plug_desc_t *child_desc;
+    u8          *child_inst;
+    plug_host_t  child_host;
+    bool         child_dirty;
+    bool         audio_on;
+    i16         *audio_buf;
+
+    /* Layout */
+    i32          rail_w;
+    i32          top_h;
+    i32          sub_x;
+    i32          sub_y;
+    i32          sub_w;
+    i32          sub_h;
+    u8           status[96];
+};
+
+void _ch_dirty(u8 *ctx)
+{
+    inst_t *s = (inst_t *)ctx;
+    if (s)
+    {
+        s->child_dirty = true;
+        c::plug_host_dirty(s->parent_host);
+    }
+}
+
+void _ch_change(u8 *ctx)
+{
+    inst_t *s = (inst_t *)ctx;
+    if (s)
+    {
+        s->child_dirty = true;
+        c::plug_host_change(s->parent_host);
+    }
+}
+
+void _ch_commit(u8 *ctx)
+{
+    inst_t *s = (inst_t *)ctx;
+    if (s)
+    {
+        s->child_dirty = true;
+        c::plug_host_change(s->parent_host);
+        c::strncpy(&s->status[0], "Asset updated live", 95);
+    }
+}
+
+void _ch_close(u8 *ctx)
+{
+    inst_t *s = (inst_t *)ctx;
+    if (s) { s->child_dirty = true; }
+}
+
+i32 _ch_invoke(u8 *ctx, u8 *name, u8 *target, u32 kind, plug_cfg_t *cfg, u8 *out)
+{
+    return c::plug_invoke_by_name(name, target, kind, (plug_host_t *)(0), cfg, out);
+}
+
+void _unmount_child(inst_t *s)
+{
+    if (s->audio_on)
+    {
+        c::hda_stream_stop();
+        s->audio_on = false;
+    }
+    if (s->child_desc && s->child_inst)
+    {
+        c::plug_call_close(s->child_desc, s->child_inst);
+    }
+    s->child_desc = (plug_desc_t *)(0);
+    s->child_inst = (u8 *)(0);
+}
+
+bool _mount_for_asset(inst_t *s, u64 id)
+{
+    _unmount_child(s);
+    s->sel_id = id;
+    if (!s->am || id == 0) { return false; }
+
+    asset_t *a = (asset_t *)pool_get(&s->am->pool, id);
+    if (!a) { return false; }
+    s->sel_kind = a->kind;
+
+    plug_desc_t *d = (plug_desc_t *)(0);
+    u8 *target = (u8 *)(0);
+    u32 tkind = PLUG_ASSET_NONE;
+
+    if (a->kind == ASSET_MESH)
+    {
+        d = c::plug_find_for(PLUG_ROLE_EDIT, PLUG_ASSET_MESH, (u8 *)(0));
+        target = (u8 *)&a->mesh;
+        tkind  = PLUG_ASSET_MESH;
+    }
+    else if (a->kind == ASSET_TEX)
+    {
+        d = c::plug_find_for(PLUG_ROLE_EDIT, PLUG_ASSET_TEX, (u8 *)(0));
+        target = (u8 *)&a->tex;
+        tkind  = PLUG_ASSET_TEX;
+    }
+    else if (a->kind == ASSET_SPRITE)
+    {
+        d = c::plug_find_for(PLUG_ROLE_EDIT, PLUG_ASSET_SPRITE, (u8 *)(0));
+        target = (u8 *)&a->sprite;
+        tkind  = PLUG_ASSET_SPRITE;
+    }
+    else if (a->kind == ASSET_SOUND)
+    {
+        d = s->use_synth_for_snd
+            ? c::plug_find_for(PLUG_ROLE_SYNTH, PLUG_ASSET_SOUND, (u8 *)(0))
+            : c::plug_find_for(PLUG_ROLE_EDIT,  PLUG_ASSET_SOUND, (u8 *)(0));
+        target = (u8 *)&a->sound;
+        tkind  = PLUG_ASSET_SOUND;
+    }
+
+    if (!d || c::plug_ensure_loaded(d) != 0)
+    {
+        c::snprintf(&s->status[0], 96, "No plugin for kind %u", a->kind);
+        return false;
+    }
+
+    plug_cfg_t cfg;
+    plug::cfg_init(&cfg, PLUG_MODE_PANEL, PLUG_F_LIVE_APPLY, (u8 *)(0));
+    u8 *ci = c::plug_call_open(d, target, tkind, &s->child_host, &cfg);
+    if (!ci)
+    {
+        c::strncpy(&s->status[0], "Failed to open plugin", 95);
+        return false;
+    }
+
+    s->child_desc  = d;
+    s->child_inst  = ci;
+    s->child_dirty = true;
+
+    if ((d->caps & PLUG_CAP_AUDIO) != 0 && d->vt.process_audio != (u8 *)(0))
+    {
+        if (!s->audio_buf) { s->audio_buf = (i16 *)c::malloc(512 * 4); }
+        if (s->audio_buf && c::hda_stream_open(48000, 16, 2, 4096) == 0)
+        {
+            s->audio_on = true;
+        }
+    }
+
+    c::snprintf(&s->status[0], 96, "Editing '%s' via %s", &a->name[0], &d->label[0]);
+    return true;
+}
+
+bool _matches_filter(u32 kind, u32 filt)
+{
+    if (filt == ASTUDIO_FILT_ALL)  { return kind >= ASSET_TEX && kind <= ASSET_SOUND; }
+    if (filt == ASTUDIO_FILT_MESH) { return kind == ASSET_MESH; }
+    if (filt == ASTUDIO_FILT_TEX)  { return kind == ASSET_TEX || kind == ASSET_SPRITE; }
+    if (filt == ASTUDIO_FILT_SND)  { return kind == ASSET_SOUND; }
+    return false;
+}
+
+bool _ends_with_ci(u8 *s, u8 *suf)
+{
+    u64 sl = c::strlen(s);
+    u64 fl = c::strlen(suf);
+    if (sl < fl) { return false; }
+    for (u64 i = 0; i < fl; i++)
+    {
+        u8 a = s[sl - fl + i];
+        u8 b = suf[i];
+        if (a >= 'A' && a <= 'Z') { a = (u8)(a + 32); }
+        if (b >= 'A' && b <= 'Z') { b = (u8)(b + 32); }
+        if (a != b) { return false; }
+    }
+    return true;
+}
+
+void _basename(u8 *path, u8 *out, u32 cap)
+{
+    u8 *p = path;
+    u8 *last = path;
+    while (*p != 0)
+    {
+        if (*p == '/' && p[1] != 0) { last = p + 1; }
+        p++;
+    }
+    u32 i = 0;
+    while (i + 1 < cap && last[i] != 0 && last[i] != '.')
+    {
+        out[i] = last[i];
+        i++;
+    }
+    out[i] = 0;
+}
+
+/* ---- Plugin VTable ---- */
+
+u8 *pl_open(u8 *target, u32 kind, plug_host_t *host, plug_cfg_t *cfg)
+{
+    inst_t *s = (inst_t *)c::malloc(sizeof(inst_t));
+    if (!s) { return (u8 *)(0); }
+    c::memset((u8 *)s, 0, sizeof(inst_t));
+
+    s->parent_host = host;
+    s->rail_w = 216;
+    s->top_h  = 28;
+    s->next_seq = 1;
+
+    plug::make_host(&s->child_host, (u8 *)s, (u8 *)&_ch_dirty, (u8 *)&_ch_change,
+                    (u8 *)&_ch_commit, (u8 *)&_ch_close, (u8 *)&_ch_invoke);
+
+    if (kind == PLUG_ASSET_ASSETS && target)
+    {
+        s->am = (asset_mgr_t *)target;
+        s->owns_am = false;
+    }
+    else
+    {
+        assets_init(&s->owned_am, 64, (aot_mixer_t *)(0));
+        s->am = &s->owned_am;
+        s->owns_am = true;
+
+        /* Seed studio with one mesh, one texture, and one sound so every plugin is 1 click away */
+        u64 first = assets_load_obj(s->am, "cottage", "/projects/sea/assets/cottage.obj");
+        if (first == 0)
+        {
+            first = assets_push_mesh(s->am, "starter_box", sea::mesh_cube());
+        }
+        assets_push_tex(s->am, "checker_tex", gfx::tex_checker(32, 32, 4, 0xFF5588CC, 0xFF223344));
+        aot_sound_t sfx;
+        c::memset((u8 *)&sfx, 0, sizeof(aot_sound_t));
+        if (aot_sound_make_tone(&sfx, 520, 280, 48000, 18000, AOT_WAVE_TRI))
+        {
+            assets_push_sound(s->am, "chime_sfx", &sfx);
+        }
+        _mount_for_asset(s, first);
+    }
+
+    if (!s->child_inst && s->am)
+    {
+        /* Mount first non-pinned asset in provided asset_mgr_t */
+        for (u32 slot = 1; slot < s->am->pool.top; slot++)
+        {
+            if ((s->am->pool.gen[slot] & 1) != 0)
+            {
+                asset_t *a = (asset_t *)pool_at(&s->am->pool, slot);
+                if ((a->flags & ASSET_FLAG_PINNED) == 0 && _matches_filter(a->kind, ASTUDIO_FILT_ALL))
+                {
+                    u64 hid = ((u64)s->am->pool.gen[slot] << 32) | (u64)slot;
+                    _mount_for_asset(s, hid);
+                    break;
+                }
+            }
+        }
+    }
+
+    return (u8 *)s;
+}
+
+void pl_close(u8 *inst)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s) { return; }
+    _unmount_child(s);
+    if (s->audio_buf) { c::free((u8 *)s->audio_buf); }
+    if (s->owns_am)   { assets_destroy(&s->owned_am); }
+    c::free((u8 *)s);
+}
+
+u32 pl_tick(u8 *inst, u64 dt_us)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s) { return PLUG_EV_NONE; }
+    u32 out = PLUG_EV_NONE;
+
+    if (s->audio_on && s->child_desc && s->child_inst && s->audio_buf)
+    {
+        i32 q = c::hda_stream_queued_frames();
+        if (q >= 0 && q < 2048)
+        {
+            c::memset((u8 *)s->audio_buf, 0, 512 * 4);
+            c::plug_call_audio(s->child_desc, s->child_inst, s->audio_buf, 512, 48000);
+            c::hda_stream_write((u8 *)s->audio_buf, 512 * 4);
+        }
+    }
+
+    if (s->child_desc && s->child_inst && s->child_desc->vt.tick != (u8 *)(0))
+    {
+        out = c::plug_call_tick(s->child_desc, s->child_inst, dt_us);
+    }
+    return out;
+}
+
+u32 pl_event(u8 *inst, event_t *ev)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s || !ev) { return PLUG_EV_NONE; }
+
+    if (ev->type == EV_MOUSE_BUTTON && ev->payload.mouse_buttons.pressed)
+    {
+        i32 mx = (i32)ev->payload.mouse_buttons.x;
+        i32 my = (i32)ev->payload.mouse_buttons.y;
+
+        /* Top bar: +Mesh, +Tex, +Snd, Import, Synth toggle */
+        if (my < s->top_h)
+        {
+            i32 bx = 8;
+            if (plug::pt_in(mx, my, bx, 3, 56, 22))
+            {
+                u8 nm[32]; c::snprintf(&nm[0], 32, "mesh_%u", s->next_seq++);
+                u64 id = assets_push_mesh(s->am, &nm[0], sea::mesh_cube());
+                _mount_for_asset(s, id);
+                return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED;
+            }
+            bx += 60;
+            if (plug::pt_in(mx, my, bx, 3, 52, 22))
+            {
+                u8 nm[32]; c::snprintf(&nm[0], 32, "tex_%u", s->next_seq++);
+                u64 id = assets_push_tex(s->am, &nm[0], gfx::tex_new(32, 32));
+                _mount_for_asset(s, id);
+                return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED;
+            }
+            bx += 56;
+            if (plug::pt_in(mx, my, bx, 3, 52, 22))
+            {
+                u8 nm[32]; c::snprintf(&nm[0], 32, "sfx_%u", s->next_seq++);
+                aot_sound_t tmp; c::memset((u8 *)&tmp, 0, sizeof(aot_sound_t));
+                aot_sound_make_tone(&tmp, 440, 300, 48000, 16000, AOT_WAVE_TRI);
+                u64 id = assets_push_sound(s->am, &nm[0], &tmp);
+                _mount_for_asset(s, id);
+                return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED;
+            }
+            bx += 56;
+            if (plug::pt_in(mx, my, bx, 3, 62, 22))
+            {
+                u8 path[256];
+                if (plug::browse(&path[0], "mode=open;title=Import Asset (.obj/.bmp/.wav)"))
+                {
+                    u8 nm[48]; _basename(&path[0], &nm[0], 48);
+                    u64 id = 0;
+                    if (_ends_with_ci(&path[0], ".obj"))      { id = assets_load_obj(s->am, &nm[0], &path[0]); }
+                    else if (_ends_with_ci(&path[0], ".bmp")) { id = assets_load_bmp(s->am, &nm[0], &path[0]); }
+                    else if (_ends_with_ci(&path[0], ".wav")) { id = assets_load_wav(s->am, &nm[0], &path[0]); }
+                    if (id != 0) { _mount_for_asset(s, id); }
+                }
+                return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED;
+            }
+            bx += 66;
+            if (s->sel_kind == ASSET_SOUND && plug::pt_in(mx, my, bx, 3, 86, 22))
+            {
+                s->use_synth_for_snd = !s->use_synth_for_snd;
+                _mount_for_asset(s, s->sel_id);
+                return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+            }
+            return PLUG_EV_CONSUMED;
+        }
+
+        /* Left rail: filter buttons + asset rows */
+        if (mx < s->rail_w)
+        {
+            i32 fy = s->top_h + 6;
+            i32 fw = (s->rail_w - 22) / 4;
+            for (u32 fi = 0; fi < 4; fi++)
+            {
+                if (plug::pt_in(mx, my, 6 + (i32)fi * (fw + 3), fy, fw, 20))
+                {
+                    s->filter = fi;
+                    return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+                }
+            }
+
+            i32 ry = fy + 28;
+            for (u32 slot = 1; slot < s->am->pool.top; slot++)
+            {
+                if ((s->am->pool.gen[slot] & 1) == 0) { continue; }
+                asset_t *a = (asset_t *)pool_at(&s->am->pool, slot);
+                if ((a->flags & ASSET_FLAG_PINNED) != 0) { continue; }
+                if (!_matches_filter(a->kind, s->filter)) { continue; }
+                if (plug::pt_in(mx, my, 6, ry, s->rail_w - 12, 22))
+                {
+                    u64 hid = ((u64)s->am->pool.gen[slot] << 32) | (u64)slot;
+                    _mount_for_asset(s, hid);
+                    return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+                }
+                ry += 24;
+            }
+            return PLUG_EV_CONSUMED;
+        }
+    }
+
+    /* Forward translated events to embedded child plugin */
+    if (s->child_desc && s->child_inst)
+    {
+        event_t cev;
+        plug::translate_event(&cev, ev, s->sub_x, s->sub_y);
+        u32 r = c::plug_call_event(s->child_desc, s->child_inst, &cev);
+        if ((r & PLUG_EV_COMMIT) != 0)
+        {
+            c::plug_host_change(s->parent_host);
+            return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED;
+        }
+        return r & (~PLUG_EV_CLOSE);
+    }
+
+    return PLUG_EV_NONE;
+}
+
+void pl_render(u8 *inst, canvas_t *sub)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s || !sub || !sub->buf) { return; }
+
+    i32 cw = (i32)sub->w;
+    i32 ch = (i32)sub->h;
+    s->sub_x = s->rail_w;
+    s->sub_y = s->top_h;
+    s->sub_w = cw - s->rail_w;
+    s->sub_h = ch - s->top_h;
+    if (s->sub_w < 32) { s->sub_w = 32; }
+    if (s->sub_h < 32) { s->sub_h = 32; }
+
+    c::canvas_fill_rect((u8 *)sub, 0, 0, (u32)cw, (u32)s->top_h, 0xFF1D2230);
+    c::canvas_fill_rect((u8 *)sub, 0, (u32)s->top_h, (u32)s->rail_w, (u32)(ch - s->top_h), 0xFF171B26);
+    c::canvas_hline((u8 *)sub, 0, (u32)(s->top_h - 1), (u32)cw, 0xFF3A4458);
+    c::canvas_vline((u8 *)sub, (u32)(s->rail_w - 1), (u32)s->top_h, (u32)(ch - s->top_h), 0xFF3A4458);
+
+    /* Top bar actions */
+    i32 bx = 8;
+    plug::draw_btn(sub, bx, 3, 56, 22, "+Mesh",  false, false); bx += 60;
+    plug::draw_btn(sub, bx, 3, 52, 22, "+Tex",   false, false); bx += 56;
+    plug::draw_btn(sub, bx, 3, 52, 22, "+Snd",   false, false); bx += 56;
+    plug::draw_btn(sub, bx, 3, 62, 22, "Import", false, false); bx += 66;
+    if (s->sel_kind == ASSET_SOUND)
+    {
+        plug::draw_btn(sub, bx, 3, 86, 22, s->use_synth_for_snd ? "Wav View" : "GB Synth", s->use_synth_for_snd, false);
+        bx += 92;
+    }
+    if (cw > bx + 120)
+    {
+        c::canvas_text_px((u8 *)sub, (u32)(bx + 6), 7, &s->status[0], 0xFF9FB4D0, 0xFF1D2230);
+    }
+
+    /* Filter tabs */
+    i32 fy = s->top_h + 6;
+    i32 fw = (s->rail_w - 22) / 4;
+    plug::draw_btn(sub, 6 + 0 * (fw + 3), fy, fw, 20, "All", s->filter == ASTUDIO_FILT_ALL,  false);
+    plug::draw_btn(sub, 6 + 1 * (fw + 3), fy, fw, 20, "Msh", s->filter == ASTUDIO_FILT_MESH, false);
+    plug::draw_btn(sub, 6 + 2 * (fw + 3), fy, fw, 20, "Tex", s->filter == ASTUDIO_FILT_TEX,  false);
+    plug::draw_btn(sub, 6 + 3 * (fw + 3), fy, fw, 20, "Snd", s->filter == ASTUDIO_FILT_SND,  false);
+
+    /* Asset list */
+    i32 ry = fy + 28;
+    if (s->am)
+    {
+        for (u32 slot = 1; slot < s->am->pool.top && ry + 22 < ch; slot++)
+        {
+            if ((s->am->pool.gen[slot] & 1) == 0) { continue; }
+            asset_t *a = (asset_t *)pool_at(&s->am->pool, slot);
+            if ((a->flags & ASSET_FLAG_PINNED) != 0) { continue; }
+            if (!_matches_filter(a->kind, s->filter)) { continue; }
+
+            u64 hid = ((u64)s->am->pool.gen[slot] << 32) | (u64)slot;
+            bool sel = (hid == s->sel_id);
+            u32 bg = sel ? 0xFF2B4C7E : 0xFF1F2533;
+            u32 fg = sel ? 0xFFFFFFFF : 0xFFC8D4E6;
+            c::canvas_fill_rect((u8 *)sub, 6, (u32)ry, (u32)(s->rail_w - 12), 20, bg);
+            u8 *tag = (a->kind == ASSET_MESH) ? "[M]" : ((a->kind == ASSET_SOUND) ? "[S]" : "[T]");
+            u8 row_txt[64];
+            c::snprintf(&row_txt[0], 64, "%s %s", tag, &a->name[0]);
+            c::canvas_text_px((u8 *)sub, 10, (u32)(ry + 4), &row_txt[0], fg, bg);
+            ry += 24;
+        }
+    }
+
+    /* Render hosted child plugin into a zero-copy sub-canvas! */
+    if (s->child_desc && s->child_inst)
+    {
+        canvas_t *csub = (canvas_t *)c::canvas_subview((u8 *)sub, (u16)s->sub_x, (u16)s->sub_y, (u16)s->sub_w, (u16)s->sub_h);
+        if (csub)
+        {
+            c::plug_call_render(s->child_desc, s->child_inst, csub);
+            c::canvas_subview_destroy((u8 *)csub);
+        }
+    }
+    else
+    {
+        c::canvas_fill_rect((u8 *)sub, (u32)s->sub_x, (u32)s->sub_y, (u32)s->sub_w, (u32)s->sub_h, 0xFF12161F);
+        c::canvas_text_px((u8 *)sub, (u32)(s->sub_x + 24), (u32)(s->sub_y + 24),
+                          "Select or create an asset on the left.", 0xFF8899B0, 0xFF12161F);
+    }
+}
+
+plug_desc_t desc;
+
+void _init_desc()
+{
+    plug::desc_init(&desc, "asset_studio", "Sea Asset Studio",
+                    ".obj,.bmp,.wav,.spr", "/tools/asset_studio.mosl",
+                    PLUG_ROLE_STUDIO,
+                    plug::kind_bit(PLUG_ASSET_ASSETS) | plug::kind_bit(PLUG_ASSET_MESH) |
+                    plug::kind_bit(PLUG_ASSET_TEX) | plug::kind_bit(PLUG_ASSET_SOUND),
+                    PLUG_CAP_WINDOW | PLUG_CAP_MODAL | PLUG_CAP_LIVE_EDIT,
+                    1160, 720);
+    desc.vt.open   = (u8 *)&pl_open;
+    desc.vt.close  = (u8 *)&pl_close;
+    desc.vt.event  = (u8 *)&pl_event;
+    desc.vt.tick   = (u8 *)&pl_tick;
+    desc.vt.render = (u8 *)&pl_render;
+}
+
+} // namespace asset_studio
+
+asset_studio::_init_desc();
+plug::entry(&asset_studio::desc);
+
+#endif

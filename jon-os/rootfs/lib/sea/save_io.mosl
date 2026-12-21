@@ -1,0 +1,837 @@
+/*************************************************************************************//*
+/
+/  Sea 3D Structured Run Save/Load Persistence (Separate from .scene)
+/   - Human-readable, version-checked SEA_SAVE 1 format
+/   - Persists world_seed, sea::clock_t, player pose, origin_offset, active_scene,
+/     arbitrary generic KV table, hex-encoded binary blobs, and chunk_delta_store_t
+/   - Reuses scene_io _sbuf / _parse helpers and atomic c::fpfs_save_path_if writes
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_SEA_SAVE_IO
+#define MOSL_SEA_SAVE_IO
+
+#include "/lib/sea/scene_io.mosl"
+#include "/lib/sea/sky.mosl"
+#include "/lib/sea/chunks.mosl"
+
+#define SEA_SAVE_VERSION     1
+#define SEA_SAVE_MAX_BLOB_SZ 65536
+
+namespace sea
+{
+
+struct save_kv_t {
+    u8 key[32];
+    u8 val[64];
+};
+
+struct save_blob_t {
+    u8  name[32];
+    u8 *data;
+    u32 size;
+    u32 _pad;
+};
+
+struct save_doc_t {
+    u32                 version;
+    u32                 _pad;
+    u64                 world_seed;
+    clock_t             clock;
+    vec3_f32_t          player_pos;
+    f32                 player_yaw;
+    f32                 player_pitch;
+    vec3_f32_t          origin_offset;
+    u8                  active_scene[SEA_SCENE_PATH_MAX];
+    save_kv_t          *kvs;
+    u32                 kv_count;
+    u32                 kv_cap;
+    save_blob_t        *blobs;
+    u32                 blob_count;
+    u32                 blob_cap;
+    chunk_delta_store_t deltas;
+};
+
+/* ---- Internal 64-bit & Blob Hex Helpers ---- */
+
+void _sbuf_hex64(_sbuf_t *sb, u64 v)
+{
+    u8 tmp[24];
+    u8 *hex = "0123456789ABCDEF";
+    tmp[0] = '0';
+    tmp[1] = 'x';
+    for (i32 i = 0; i < 16; i++)
+    {
+        u32 nib = (u32)((v >> (u32)((15 - i) * 4)) & 0xF);
+        tmp[2 + i] = hex[nib];
+    }
+    tmp[18] = 0;
+    _sbuf_append(sb, &tmp[0]);
+}
+
+u64 _parse_hex64(u8 **pp)
+{
+    if (!pp || !*pp)
+    {
+        return 0;
+    }
+    u8 *p = std::skip_hspace(*pp);
+    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X'))
+    {
+        p += 2;
+    }
+    u64 val = 0;
+    while (*p != 0)
+    {
+        u8 ch = *p;
+        u64 d = 0;
+        if (ch >= '0' && ch <= '9')
+        {
+            d = (u64)(ch - '0');
+        }
+        else if (ch >= 'a' && ch <= 'f')
+        {
+            d = (u64)(ch - 'a' + 10);
+        }
+        else if (ch >= 'A' && ch <= 'F')
+        {
+            d = (u64)(ch - 'A' + 10);
+        }
+        else
+        {
+            break;
+        }
+        val = (val << 4) | d;
+        p++;
+    }
+    *pp = p;
+    return val;
+}
+
+i32 _hex_nibble(u8 ch)
+{
+    if (ch >= '0' && ch <= '9')
+    {
+        return (i32)(ch - '0');
+    }
+    if (ch >= 'a' && ch <= 'f')
+    {
+        return (i32)(ch - 'a' + 10);
+    }
+    if (ch >= 'A' && ch <= 'F')
+    {
+        return (i32)(ch - 'A' + 10);
+    }
+    return -1;
+}
+
+/* ---- Lifecycle ---- */
+
+//# Initialize an empty run save document with SEA_SAVE_VERSION header.
+void save_init(save_doc_t *doc)
+{
+    if (!doc)
+    {
+        return;
+    }
+    c::memset((u8 *)doc, 0, sizeof(save_doc_t));
+    doc->version = SEA_SAVE_VERSION;
+    clock_init(&doc->clock, 8.0f, 1.0f, 1, 5);
+    delta_store_init(&doc->deltas);
+}
+
+//# Clear all KV entries, binary blobs, and chunk deltas without destroying the struct.
+void save_clear(save_doc_t *doc)
+{
+    if (!doc)
+    {
+        return;
+    }
+    if (doc->blobs)
+    {
+        for (u32 i = 0; i < doc->blob_count; i++)
+        {
+            if (doc->blobs[i].data)
+            {
+                c::free(doc->blobs[i].data);
+                doc->blobs[i].data = (u8 *)(0);
+            }
+            doc->blobs[i].size = 0;
+        }
+    }
+    doc->kv_count   = 0;
+    doc->blob_count = 0;
+    delta_store_clear(&doc->deltas);
+    doc->active_scene[0] = 0;
+}
+
+//# Free all heap memory owned by a save_doc_t cleanly.
+void save_shutdown(save_doc_t *doc)
+{
+    if (!doc)
+    {
+        return;
+    }
+    save_clear(doc);
+    if (doc->kvs)
+    {
+        c::free((u8 *)doc->kvs);
+    }
+    if (doc->blobs)
+    {
+        c::free((u8 *)doc->blobs);
+    }
+    delta_store_shutdown(&doc->deltas);
+    c::memset((u8 *)doc, 0, sizeof(save_doc_t));
+}
+
+/* ---- Generic KV Table ---- */
+
+//# Set or update a string key/value property in the save document.
+bool save_set_kv(save_doc_t *doc, u8 *key, u8 *val)
+{
+    if (!doc || !key || key[0] == 0)
+    {
+        return false;
+    }
+    for (u32 i = 0; i < doc->kv_count; i++)
+    {
+        if (c::strcmp(&doc->kvs[i].key[0], key) == 0)
+        {
+            _copy_str_n(&doc->kvs[i].val[0], 64, val ? val : "");
+            return true;
+        }
+    }
+
+    if (doc->kv_count >= doc->kv_cap)
+    {
+        u32 ncap = (doc->kv_cap > 0) ? (doc->kv_cap * 2) : 32;
+        save_kv_t *nk = (save_kv_t *)c::realloc((u8 *)doc->kvs, (u64)ncap * sizeof(save_kv_t));
+        if (!nk)
+        {
+            return false;
+        }
+        doc->kvs    = nk;
+        doc->kv_cap = ncap;
+    }
+
+    save_kv_t *kv = &doc->kvs[doc->kv_count];
+    c::memset((u8 *)kv, 0, sizeof(save_kv_t));
+    _copy_str_n(&kv->key[0], 32, key);
+    _copy_str_n(&kv->val[0], 64, val ? val : "");
+    doc->kv_count++;
+    return true;
+}
+
+//# Set an i64 property in the save document.
+bool save_set_i64(save_doc_t *doc, u8 *key, i64 val)
+{
+    u8 buf[32];
+    std::itoa(val, &buf[0], 10);
+    return save_set_kv(doc, key, &buf[0]);
+}
+
+//# Set an f32 property in the save document.
+bool save_set_f32(save_doc_t *doc, u8 *key, f32 val)
+{
+    u8 buf[32];
+    fmt_f32(&buf[0], 32, val, 3);
+    return save_set_kv(doc, key, &buf[0]);
+}
+
+//# Look up a string KV property; returns fallback if not present.
+u8 *save_get_kv(save_doc_t *doc, u8 *key, u8 *fallback = "")
+{
+    if (!doc || !key || key[0] == 0 || !doc->kvs)
+    {
+        return fallback;
+    }
+    for (u32 i = 0; i < doc->kv_count; i++)
+    {
+        if (c::strcmp(&doc->kvs[i].key[0], key) == 0)
+        {
+            return &doc->kvs[i].val[0];
+        }
+    }
+    return fallback;
+}
+
+//# Look up an i64 KV property; returns fallback if not present.
+i64 save_get_i64(save_doc_t *doc, u8 *key, i64 fallback = 0)
+{
+    u8 *v = save_get_kv(doc, key, (u8 *)(0));
+    if (!v || v[0] == 0)
+    {
+        return fallback;
+    }
+    u8 *p = v;
+    return std::parse_i64(&p);
+}
+
+//# Look up an f32 KV property; returns fallback if not present.
+f32 save_get_f32(save_doc_t *doc, u8 *key, f32 fallback = 0.0f)
+{
+    u8 *v = save_get_kv(doc, key, (u8 *)(0));
+    if (!v || v[0] == 0)
+    {
+        return fallback;
+    }
+    u8 *p = v;
+    return std::parse_f32(&p);
+}
+
+/* ---- Named Binary State Blobs ---- */
+
+//# Store a named opaque binary state blob (deep-copied, up to SEA_SAVE_MAX_BLOB_SZ bytes).
+bool save_set_blob(save_doc_t *doc, u8 *name, u8 *data, u32 size)
+{
+    if (!doc || !name || name[0] == 0 || size > SEA_SAVE_MAX_BLOB_SZ)
+    {
+        return false;
+    }
+    if (size > 0 && !data)
+    {
+        return false;
+    }
+
+    u8 *copy = (u8 *)(0);
+    if (size > 0)
+    {
+        copy = (u8 *)c::malloc((u64)size);
+        if (!copy)
+        {
+            return false;
+        }
+        c::memcpy(copy, data, (u64)size);
+    }
+
+    for (u32 i = 0; i < doc->blob_count; i++)
+    {
+        if (c::strcmp(&doc->blobs[i].name[0], name) == 0)
+        {
+            if (doc->blobs[i].data)
+            {
+                c::free(doc->blobs[i].data);
+            }
+            doc->blobs[i].data = copy;
+            doc->blobs[i].size = size;
+            return true;
+        }
+    }
+
+    if (doc->blob_count >= doc->blob_cap)
+    {
+        u32 ncap = (doc->blob_cap > 0) ? (doc->blob_cap * 2) : 8;
+        save_blob_t *nb = (save_blob_t *)c::realloc((u8 *)doc->blobs, (u64)ncap * sizeof(save_blob_t));
+        if (!nb)
+        {
+            if (copy)
+            {
+                c::free(copy);
+            }
+            return false;
+        }
+        doc->blobs    = nb;
+        doc->blob_cap = ncap;
+    }
+
+    save_blob_t *b = &doc->blobs[doc->blob_count];
+    c::memset((u8 *)b, 0, sizeof(save_blob_t));
+    _copy_str_n(&b->name[0], 32, name);
+    b->data = copy;
+    b->size = size;
+    doc->blob_count++;
+    return true;
+}
+
+//# Look up a named binary blob; returns pointer to owned bytes (or null) and writes byte length to out_size.
+u8 *save_get_blob(save_doc_t *doc, u8 *name, u32 *out_size)
+{
+    if (out_size)
+    {
+        *out_size = 0;
+    }
+    if (!doc || !name || name[0] == 0 || !doc->blobs)
+    {
+        return (u8 *)(0);
+    }
+    for (u32 i = 0; i < doc->blob_count; i++)
+    {
+        if (c::strcmp(&doc->blobs[i].name[0], name) == 0)
+        {
+            if (out_size)
+            {
+                *out_size = doc->blobs[i].size;
+            }
+            return doc->blobs[i].data;
+        }
+    }
+    return (u8 *)(0);
+}
+
+/* ---- Chunk Delta Capture / Restore ---- */
+
+//# Copy all chunk mutations from a live chunk_delta_store_t into the save document.
+bool save_capture_deltas(save_doc_t *doc, chunk_delta_store_t *src)
+{
+    if (!doc)
+    {
+        return false;
+    }
+    delta_store_clear(&doc->deltas);
+    if (!src || !src->items)
+    {
+        return true;
+    }
+    for (u32 i = 0; i < src->count; i++)
+    {
+        chunk_delta_t *d = &src->items[i];
+        if (!delta_store_set(&doc->deltas, d->cx, d->cz, d->local_id, d->key, d->val_i, d->val_f, d->flags))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+//# Restore saved chunk mutations from the save document into a live chunk_delta_store_t.
+bool save_restore_deltas(save_doc_t *doc, chunk_delta_store_t *dst)
+{
+    if (!doc || !dst)
+    {
+        return false;
+    }
+    delta_store_clear(dst);
+    if (!doc->deltas.items)
+    {
+        return true;
+    }
+    for (u32 i = 0; i < doc->deltas.count; i++)
+    {
+        chunk_delta_t *d = &doc->deltas.items[i];
+        if (!delta_store_set(dst, d->cx, d->cz, d->local_id, d->key, d->val_i, d->val_f, d->flags))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* ---- Serialization & Atomic FPFS Persistence ---- */
+
+//# Serialize save_doc_t into a heap-allocated SEA_SAVE 1 buffer (caller frees).
+u8 *save_serialize(save_doc_t *doc, u32 *out_len)
+{
+    if (out_len)
+    {
+        *out_len = 0;
+    }
+    if (!doc)
+    {
+        return (u8 *)(0);
+    }
+
+    _sbuf_t sb;
+    _sbuf_init(&sb, 4096);
+    if (sb.oom)
+    {
+        return (u8 *)(0);
+    }
+
+    u8 ibuf[32];
+    u8 *hex = "0123456789ABCDEF";
+
+    _sbuf_append(&sb, "SEA_SAVE ");
+    std::itoa((i64)SEA_SAVE_VERSION, &ibuf[0], 10);
+    _sbuf_append(&sb, &ibuf[0]);
+    _sbuf_append(&sb, "\n");
+
+    _sbuf_append(&sb, "SEED ");
+    _sbuf_hex64(&sb, doc->world_seed);
+    _sbuf_append(&sb, "\n");
+
+    _sbuf_append(&sb, "CLOCK ");
+    std::itoa((i64)doc->clock.day, &ibuf[0], 10);
+    _sbuf_append(&sb, &ibuf[0]);
+    _sbuf_append(&sb, " ");
+    std::itoa((i64)doc->clock.day_of_week, &ibuf[0], 10);
+    _sbuf_append(&sb, &ibuf[0]);
+    _sbuf_append(&sb, " ");
+    _sbuf_f32(&sb, doc->clock.minutes);
+    _sbuf_append(&sb, " ");
+    _sbuf_f32(&sb, doc->clock.time_scale);
+    _sbuf_append(&sb, "\n");
+
+    _sbuf_append(&sb, "PLAYER ");
+    _sbuf_f32(&sb, doc->player_pos.x);
+    _sbuf_append(&sb, " ");
+    _sbuf_f32(&sb, doc->player_pos.y);
+    _sbuf_append(&sb, " ");
+    _sbuf_f32(&sb, doc->player_pos.z);
+    _sbuf_append(&sb, " ");
+    _sbuf_f32(&sb, doc->player_yaw);
+    _sbuf_append(&sb, " ");
+    _sbuf_f32(&sb, doc->player_pitch);
+    _sbuf_append(&sb, "\n");
+
+    _sbuf_append(&sb, "ORIGIN ");
+    _sbuf_f32(&sb, doc->origin_offset.x);
+    _sbuf_append(&sb, " ");
+    _sbuf_f32(&sb, doc->origin_offset.y);
+    _sbuf_append(&sb, " ");
+    _sbuf_f32(&sb, doc->origin_offset.z);
+    _sbuf_append(&sb, "\n");
+
+    if (doc->active_scene[0] != 0)
+    {
+        _sbuf_append(&sb, "SCENE ");
+        _sbuf_append(&sb, &doc->active_scene[0]);
+        _sbuf_append(&sb, "\n");
+    }
+
+    for (u32 i = 0; i < doc->kv_count; i++)
+    {
+        _sbuf_append(&sb, "KV ");
+        _sbuf_sanitized(&sb, &doc->kvs[i].key[0], "k");
+        _sbuf_append(&sb, " ");
+        _sbuf_sanitized(&sb, &doc->kvs[i].val[0], "0");
+        _sbuf_append(&sb, "\n");
+    }
+
+    for (u32 i = 0; i < doc->blob_count; i++)
+    {
+        save_blob_t *b = &doc->blobs[i];
+        _sbuf_append(&sb, "BLOB ");
+        _sbuf_sanitized(&sb, &b->name[0], "blob");
+        _sbuf_append(&sb, " ");
+        std::itoa((i64)b->size, &ibuf[0], 10);
+        _sbuf_append(&sb, &ibuf[0]);
+        _sbuf_append(&sb, " ");
+
+        u8 chunk[65];
+        u32 pos = 0;
+        while (pos < b->size)
+        {
+            u32 run = b->size - pos;
+            if (run > 32)
+            {
+                run = 32;
+            }
+            for (u32 j = 0; j < run; j++)
+            {
+                u8 bv = b->data[pos + j];
+                chunk[j * 2]     = hex[(bv >> 4) & 0xF];
+                chunk[j * 2 + 1] = hex[bv & 0xF];
+            }
+            chunk[run * 2] = 0;
+            _sbuf_append(&sb, &chunk[0]);
+            pos = pos + run;
+        }
+        _sbuf_append(&sb, "\n");
+    }
+
+    for (u32 i = 0; i < doc->deltas.count; i++)
+    {
+        chunk_delta_t *d = &doc->deltas.items[i];
+        _sbuf_append(&sb, "DELTA ");
+        std::itoa((i64)d->cx, &ibuf[0], 10);
+        _sbuf_append(&sb, &ibuf[0]);
+        _sbuf_append(&sb, " ");
+        std::itoa((i64)d->cz, &ibuf[0], 10);
+        _sbuf_append(&sb, &ibuf[0]);
+        _sbuf_append(&sb, " ");
+        std::itoa((i64)d->local_id, &ibuf[0], 10);
+        _sbuf_append(&sb, &ibuf[0]);
+        _sbuf_append(&sb, " ");
+        std::itoa((i64)d->key, &ibuf[0], 10);
+        _sbuf_append(&sb, &ibuf[0]);
+        _sbuf_append(&sb, " ");
+        std::itoa(d->val_i, &ibuf[0], 10);
+        _sbuf_append(&sb, &ibuf[0]);
+        _sbuf_append(&sb, " ");
+        _sbuf_f32(&sb, d->val_f);
+        _sbuf_append(&sb, " ");
+        _sbuf_hex32(&sb, d->flags);
+        _sbuf_append(&sb, "\n");
+    }
+
+    if (sb.oom)
+    {
+        if (sb.data)
+        {
+            c::free(sb.data);
+        }
+        return (u8 *)(0);
+    }
+
+    if (out_len)
+    {
+        *out_len = sb.len;
+    }
+    return sb.data;
+}
+
+//# Deserialize a SEA_SAVE 1 text buffer into save_doc_t (rejects missing/incompatible versions).
+bool save_deserialize(save_doc_t *doc, u8 *text, u32 len)
+{
+    if (!doc || !text || len < 10)
+    {
+        return false;
+    }
+
+    u8 *copy = (u8 *)c::malloc((u64)len + 1);
+    if (!copy)
+    {
+        return false;
+    }
+    c::memcpy(copy, text, (u64)len);
+    copy[len] = 0;
+
+    u8 *p = copy;
+    bool got_header = false;
+
+    /* Validate header line before clearing existing save_doc_t */
+    while (*p != 0)
+    {
+        u8 *ls = p;
+        while (*p != 0 && *p != '\n' && *p != '\r')
+        {
+            p++;
+        }
+        u8 saved = *p;
+        *p = 0;
+        u8 *cur = std::skip_hspace(ls);
+        if (*cur != 0 && *cur != '#')
+        {
+            u8 tag[32];
+            if (_parse_token(&cur, &tag[0], 32) && c::strcmp(&tag[0], "SEA_SAVE") == 0)
+            {
+                i64 ver = std::parse_i64(&cur);
+                if (ver == (i64)SEA_SAVE_VERSION)
+                {
+                    got_header = true;
+                }
+            }
+            *p = saved;
+            break;
+        }
+        *p = saved;
+        while (*p == '\r' || *p == '\n')
+        {
+            p++;
+        }
+    }
+
+    if (!got_header)
+    {
+        c::free(copy);
+        return false;
+    }
+
+    save_clear(doc);
+    doc->version = SEA_SAVE_VERSION;
+
+    p = copy;
+    while (*p != 0)
+    {
+        u8 *ls = p;
+        while (*p != 0 && *p != '\n' && *p != '\r')
+        {
+            p++;
+        }
+        if (*p != 0)
+        {
+            *p = 0;
+            p++;
+            while (*p == '\r' || *p == '\n')
+            {
+                p++;
+            }
+        }
+
+        u8 *cur = std::skip_hspace(ls);
+        if (*cur == 0 || *cur == '#')
+        {
+            continue;
+        }
+
+        u8 tag[32];
+        if (!_parse_token(&cur, &tag[0], 32))
+        {
+            continue;
+        }
+
+        if (c::strcmp(&tag[0], "SEED") == 0)
+        {
+            doc->world_seed = _parse_hex64(&cur);
+        }
+        else if (c::strcmp(&tag[0], "CLOCK") == 0)
+        {
+            i64 day = std::parse_i64(&cur);
+            i64 dow = std::parse_i64(&cur);
+            f32 min = std::parse_f32(&cur);
+            f32 scl = std::parse_f32(&cur);
+            doc->clock.day         = (day > 0) ? (u32)day : 1;
+            doc->clock.day_of_week = (dow >= 0) ? ((u32)dow % 7) : 0;
+            doc->clock.minutes     = clamp_f32(min, 0.0f, 1439.99f);
+            doc->clock.time_scale  = (scl >= 0.0f) ? scl : 1.0f;
+        }
+        else if (c::strcmp(&tag[0], "PLAYER") == 0)
+        {
+            doc->player_pos.x = std::parse_f32(&cur);
+            doc->player_pos.y = std::parse_f32(&cur);
+            doc->player_pos.z = std::parse_f32(&cur);
+            doc->player_yaw   = std::parse_f32(&cur);
+            doc->player_pitch = std::parse_f32(&cur);
+        }
+        else if (c::strcmp(&tag[0], "ORIGIN") == 0)
+        {
+            doc->origin_offset.x = std::parse_f32(&cur);
+            doc->origin_offset.y = std::parse_f32(&cur);
+            doc->origin_offset.z = std::parse_f32(&cur);
+        }
+        else if (c::strcmp(&tag[0], "SCENE") == 0)
+        {
+            u8 spath[SEA_SCENE_PATH_MAX];
+            if (_parse_token(&cur, &spath[0], SEA_SCENE_PATH_MAX))
+            {
+                _copy_str_n(&doc->active_scene[0], SEA_SCENE_PATH_MAX, &spath[0]);
+            }
+        }
+        else if (c::strcmp(&tag[0], "KV") == 0)
+        {
+            u8 kbuf[32];
+            u8 vbuf[64];
+            if (_parse_token(&cur, &kbuf[0], 32) && _parse_token(&cur, &vbuf[0], 64))
+            {
+                save_set_kv(doc, &kbuf[0], &vbuf[0]);
+            }
+        }
+        else if (c::strcmp(&tag[0], "BLOB") == 0)
+        {
+            u8 bname[32];
+            if (_parse_token(&cur, &bname[0], 32))
+            {
+                i64 bsz = std::parse_i64(&cur);
+                if (bsz >= 0 && bsz <= (i64)SEA_SAVE_MAX_BLOB_SZ)
+                {
+                    u32 sz = (u32)bsz;
+                    u8 *hp = std::skip_hspace(cur);
+                    u8 *raw = (sz > 0) ? (u8 *)c::malloc((u64)sz) : (u8 *)(0);
+                    bool ok_hex = (sz == 0 || raw != (u8 *)(0));
+                    for (u32 bi = 0; bi < sz && ok_hex; bi++)
+                    {
+                        i32 hi = _hex_nibble(hp[bi * 2]);
+                        i32 lo = _hex_nibble(hp[bi * 2 + 1]);
+                        if (hi < 0 || lo < 0)
+                        {
+                            ok_hex = false;
+                            break;
+                        }
+                        raw[bi] = (u8)((hi << 4) | lo);
+                    }
+                    if (ok_hex)
+                    {
+                        save_set_blob(doc, &bname[0], raw, sz);
+                    }
+                    if (raw)
+                    {
+                        c::free(raw);
+                    }
+                }
+            }
+        }
+        else if (c::strcmp(&tag[0], "DELTA") == 0)
+        {
+            i32 cx  = (i32)std::parse_i64(&cur);
+            i32 cz  = (i32)std::parse_i64(&cur);
+            u32 lid = (u32)std::parse_i64(&cur);
+            u32 key = (u32)std::parse_i64(&cur);
+            i64 vi  = std::parse_i64(&cur);
+            f32 vf  = std::parse_f32(&cur);
+            u32 flg = _parse_hex32(&cur);
+            delta_store_set(&doc->deltas, cx, cz, lid, key, vi, vf, flg);
+        }
+    }
+
+    c::free(copy);
+    return true;
+}
+
+//# Atomically write save_doc_t to an FPFS path via c::fpfs_save_path_if.
+bool save_write_fpfs(save_doc_t *doc, u8 *fpfs_path)
+{
+    if (!doc || !fpfs_path || fpfs_path[0] != '/')
+    {
+        return false;
+    }
+
+    u32 slen = 0;
+    u8 *data = save_serialize(doc, &slen);
+    if (!data || slen == 0)
+    {
+        if (data)
+        {
+            c::free(data);
+        }
+        return false;
+    }
+
+    u32 gen = c::fpfs_mount_generation();
+    u32 expected_lba = 0;
+    fpfs_dirent_t old;
+    if (c::fpfs_resolve_path(fpfs_path, 0, 0, (u8 *)&old) == 0)
+    {
+        if ((old.flags & FPFS_FLAG_DIR) != 0)
+        {
+            c::free(data);
+            return false;
+        }
+        expected_lba = old.start_lba;
+    }
+
+    i32 rc = c::fpfs_save_path_if(fpfs_path, data, slen, gen, expected_lba);
+    c::free(data);
+    return (rc == 0);
+}
+
+//# Load a SEA_SAVE 1 file from FPFS into save_doc_t.
+bool save_read_fpfs(save_doc_t *doc, u8 *fpfs_path)
+{
+    if (!doc || !fpfs_path || fpfs_path[0] == 0)
+    {
+        return false;
+    }
+
+    fpfs_dirent_t ent;
+    if (c::fpfs_resolve_path(fpfs_path, 0, 0, (u8 *)&ent) < 0)
+    {
+        return false;
+    }
+    if ((ent.flags & FPFS_FLAG_DIR) != 0 || ent.size == 0 || ent.size > 4194304)
+    {
+        return false;
+    }
+
+    u8 *buf = (u8 *)c::malloc((u64)ent.size + 1);
+    if (!buf)
+    {
+        return false;
+    }
+
+    i32 nread = c::fpfs_read((u8 *)&ent, buf, ent.size);
+    if (nread <= 0)
+    {
+        c::free(buf);
+        return false;
+    }
+    buf[nread] = 0;
+
+    bool ok = save_deserialize(doc, buf, (u32)nread);
+    c::free(buf);
+    return ok;
+}
+
+} // namespace sea
+
+#endif

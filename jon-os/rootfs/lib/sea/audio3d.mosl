@@ -1,0 +1,490 @@
+/*************************************************************************************//*
+/
+/  Sea 3D Spatial Audio System & BGM/Ambient Crossfade Controller
+/   - Built directly on /lib/aot/mixer.mosl, /lib/aot/pool.mosl, and /lib/aot/assets.mosl
+/   - Positioned or entity-attached 3D sound sources with smooth distance rolloff + stereo pan
+/   - Listener-right stereo projection in [-128..128] updated live every frame
+/   - Dual-channel ambient/music crossfade controller (zero clicks or leaked voices)
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_SEA_AUDIO3D
+#define MOSL_SEA_AUDIO3D
+
+#include "/lib/aot/mixer.mosl"
+#include "/lib/sea/scene.mosl"
+
+namespace sea
+{
+
+struct audio3d_source_t {
+    u64        voice_h;
+    u64        ent_h;
+    vec3_f32_t pos;
+    f32        min_dist;
+    f32        max_dist;
+    f32        volume;
+    f32        pitch;
+    u8         looping;
+    u8         _pad[3];
+};
+
+struct audio3d_t {
+    aot_mixer_t *mixer;
+    asset_mgr_t *assets;
+    pool_t       sources;
+    vec3_f32_t   listener_pos;
+    vec3_f32_t   listener_right;
+    u64          bgm_cur_vh;
+    u64          bgm_prev_vh;
+    f32          bgm_fade_t;
+    f32          bgm_fade_dur;
+    f32          bgm_target_vol;
+    f32          bgm_prev_vol;
+};
+
+/* ---- Spatial Attenuation & Panning Math ---- */
+
+//# Compute spatial (gain_q8, pan_q8) for a 3D source relative to listener position & right vector.
+void audio3d_attenuate(vec3_f32_t src_pos, f32 min_dist, f32 max_dist, f32 volume,
+                       vec3_f32_t listener_pos, vec3_f32_t listener_right,
+                       u32 *out_gain_q8, i32 *out_pan_q8)
+{
+    vec3_f32_t diff = vec3_f32_sub(src_pos, listener_pos);
+    f32 dist = vec3_f32_length(diff);
+
+    f32 dmin = (min_dist > 0.05f) ? min_dist : 0.05f;
+    f32 dmax = (max_dist > dmin + 0.1f) ? max_dist : (dmin + 0.1f);
+    f32 vol  = clamp_f32(volume, 0.0f, 4.0f);
+
+    f32 atten = 1.0f;
+    if (dist >= dmax)
+    {
+        atten = 0.0f;
+    }
+    else if (dist > dmin)
+    {
+        f32 t = (dist - dmin) / (dmax - dmin);
+        f32 inv = 1.0f - t;
+        atten = inv * inv;
+    }
+
+    f32 pan_f = 0.0f;
+    if (dist > 0.001f)
+    {
+        vec3_f32_t dir = vec3_f32_mul_scalar(diff, 1.0f / dist);
+        pan_f = clamp_f32(vec3_f32_dot(dir, listener_right), -1.0f, 1.0f);
+        if (dist < dmin)
+        {
+            pan_f = pan_f * (dist / dmin);
+        }
+    }
+
+    if (out_gain_q8)
+    {
+        i32 g = (i32)(vol * atten * 256.0f + 0.5f);
+        if (g < 0)
+        {
+            g = 0;
+        }
+        *out_gain_q8 = (u32)g;
+    }
+    if (out_pan_q8)
+    {
+        i32 p = (i32)(pan_f * 128.0f);
+        if (p < -128)
+        {
+            p = -128;
+        }
+        if (p > 128)
+        {
+            p = 128;
+        }
+        *out_pan_q8 = p;
+    }
+}
+
+/* ---- Lifecycle ---- */
+
+//# Initialize a 3D spatial audio system bound to an aot_mixer_t and optional asset_mgr_t.
+bool audio3d_init(audio3d_t *a3d, aot_mixer_t *mixer, asset_mgr_t *assets = (asset_mgr_t *)(0),
+                  u32 max_sources = 32)
+{
+    if (!a3d || !mixer)
+    {
+        return false;
+    }
+    c::memset((u8 *)a3d, 0, sizeof(audio3d_t));
+    if (!pool_init(&a3d->sources, sizeof(audio3d_source_t), (max_sources > 0) ? max_sources : 32))
+    {
+        return false;
+    }
+    pool_set_growable(&a3d->sources, true);
+    a3d->mixer          = mixer;
+    a3d->assets         = assets;
+    a3d->listener_pos   = vec3_f32(0.0f, 0.0f, 0.0f);
+    a3d->listener_right = vec3_f32(1.0f, 0.0f, 0.0f);
+    return true;
+}
+
+//# Stop all active spatial sources & BGM channels and free pool memory cleanly.
+void audio3d_shutdown(audio3d_t *a3d)
+{
+    if (!a3d)
+    {
+        return;
+    }
+    if (a3d->mixer)
+    {
+        if (a3d->sources.slots)
+        {
+            for (u32 i = 1; i < a3d->sources.top; i++)
+            {
+                if ((a3d->sources.gen[i] & 1) == 0)
+                {
+                    continue;
+                }
+                audio3d_source_t *s = (audio3d_source_t *)pool_at(&a3d->sources, i);
+                if (s->voice_h != 0)
+                {
+                    mixer_stop(a3d->mixer, s->voice_h);
+                }
+            }
+        }
+        if (a3d->bgm_cur_vh != 0)
+        {
+            mixer_stop(a3d->mixer, a3d->bgm_cur_vh);
+        }
+        if (a3d->bgm_prev_vh != 0)
+        {
+            mixer_stop(a3d->mixer, a3d->bgm_prev_vh);
+        }
+    }
+    pool_destroy(&a3d->sources);
+    c::memset((u8 *)a3d, 0, sizeof(audio3d_t));
+}
+
+/* ---- 3D Source Playback ---- */
+
+u64 _audio3d_spawn(audio3d_t *a3d, aot_sound_t *snd, u64 asset_h, u64 ent_h, vec3_f32_t pos,
+                   f32 min_dist, f32 max_dist, f32 volume, f32 pitch, bool loop)
+{
+    if (!a3d || !a3d->mixer || !snd || !snd->pcm || snd->frames == 0)
+    {
+        return 0;
+    }
+
+    u32 gain_q8 = 0;
+    i32 pan_q8  = 0;
+    audio3d_attenuate(pos, min_dist, max_dist, volume,
+                      a3d->listener_pos, a3d->listener_right, &gain_q8, &pan_q8);
+
+    u64 vh = mixer_play(a3d->mixer, snd, gain_q8, pan_q8, loop, asset_h);
+    if (vh == 0)
+    {
+        return 0;
+    }
+    mixer_voice_set_pitch(a3d->mixer, vh, pitch);
+
+    u64 sh = pool_alloc(&a3d->sources);
+    if (sh == 0)
+    {
+        mixer_stop(a3d->mixer, vh);
+        return 0;
+    }
+
+    audio3d_source_t *s = (audio3d_source_t *)pool_get(&a3d->sources, sh);
+    s->voice_h  = vh;
+    s->ent_h    = ent_h;
+    s->pos      = pos;
+    s->min_dist = (min_dist > 0.05f) ? min_dist : 1.0f;
+    s->max_dist = (max_dist > s->min_dist + 0.1f) ? max_dist : (s->min_dist + 16.0f);
+    s->volume   = volume;
+    s->pitch    = pitch;
+    s->looping  = loop ? 1 : 0;
+    return sh;
+}
+
+//# Play a 3D positioned sound clip at world pos; returns generational audio3d source handle.
+u64 audio3d_play_at(audio3d_t *a3d, aot_sound_t *snd, vec3_f32_t pos,
+                    f32 min_dist = 2.0f, f32 max_dist = 32.0f, f32 volume = 1.0f,
+                    f32 pitch = 1.0f, bool loop = false, u64 asset_h = 0)
+{
+    return _audio3d_spawn(a3d, snd, asset_h, 0, pos, min_dist, max_dist, volume, pitch, loop);
+}
+
+//# Play a named sound asset from a3d->assets at a 3D world position.
+u64 audio3d_play_at_named(audio3d_t *a3d, u8 *asset_name, vec3_f32_t pos,
+                          f32 min_dist = 2.0f, f32 max_dist = 32.0f, f32 volume = 1.0f,
+                          f32 pitch = 1.0f, bool loop = false)
+{
+    if (!a3d || !a3d->assets || !asset_name)
+    {
+        return 0;
+    }
+    u64 ah = assets_id(a3d->assets, asset_name);
+    if (ah == 0)
+    {
+        return 0;
+    }
+    aot_sound_t *snd = assets_sound(a3d->assets, ah);
+    if (!snd)
+    {
+        return 0;
+    }
+    return _audio3d_spawn(a3d, snd, ah, 0, pos, min_dist, max_dist, volume, pitch, loop);
+}
+
+//# Play a 3D sound attached to a live entity (tracks its world position every audio3d_update).
+u64 audio3d_play_entity(audio3d_t *a3d, world_t *w, u64 ent_h, aot_sound_t *snd,
+                        f32 min_dist = 2.0f, f32 max_dist = 32.0f, f32 volume = 1.0f,
+                        f32 pitch = 1.0f, bool loop = false, u64 asset_h = 0)
+{
+    if (!w || ent_h == 0 || !entity_valid(w, ent_h))
+    {
+        return 0;
+    }
+    vec3_f32_t pos = entity_world_pos(w, ent_h);
+    return _audio3d_spawn(a3d, snd, asset_h, ent_h, pos, min_dist, max_dist, volume, pitch, loop);
+}
+
+//# Play a named sound asset attached to a live entity.
+u64 audio3d_play_entity_named(audio3d_t *a3d, world_t *w, u64 ent_h, u8 *asset_name,
+                              f32 min_dist = 2.0f, f32 max_dist = 32.0f, f32 volume = 1.0f,
+                              f32 pitch = 1.0f, bool loop = false)
+{
+    if (!a3d || !a3d->assets || !asset_name)
+    {
+        return 0;
+    }
+    u64 ah = assets_id(a3d->assets, asset_name);
+    if (ah == 0)
+    {
+        return 0;
+    }
+    aot_sound_t *snd = assets_sound(a3d->assets, ah);
+    if (!snd)
+    {
+        return 0;
+    }
+    return audio3d_play_entity(a3d, w, ent_h, snd, min_dist, max_dist, volume, pitch, loop, ah);
+}
+
+//# Stop a single spatial audio source by handle.
+bool audio3d_stop(audio3d_t *a3d, u64 src_h)
+{
+    if (!a3d || src_h == 0)
+    {
+        return false;
+    }
+    audio3d_source_t *s = (audio3d_source_t *)pool_get(&a3d->sources, src_h);
+    if (!s)
+    {
+        return false;
+    }
+    if (a3d->mixer && s->voice_h != 0)
+    {
+        mixer_stop(a3d->mixer, s->voice_h);
+    }
+    return pool_free(&a3d->sources, src_h);
+}
+
+//# Update position of a non-entity-attached spatial source.
+bool audio3d_set_source_pos(audio3d_t *a3d, u64 src_h, vec3_f32_t pos)
+{
+    if (!a3d || src_h == 0)
+    {
+        return false;
+    }
+    audio3d_source_t *s = (audio3d_source_t *)pool_get(&a3d->sources, src_h);
+    if (!s)
+    {
+        return false;
+    }
+    s->pos = pos;
+    return true;
+}
+
+//# Stop all active spatial 3D sound sources (does not stop BGM channel).
+void audio3d_stop_all(audio3d_t *a3d)
+{
+    if (!a3d || !a3d->sources.slots)
+    {
+        return;
+    }
+    for (u32 i = 1; i < a3d->sources.top; i++)
+    {
+        if ((a3d->sources.gen[i] & 1) == 0)
+        {
+            continue;
+        }
+        audio3d_source_t *s = (audio3d_source_t *)pool_at(&a3d->sources, i);
+        if (a3d->mixer && s->voice_h != 0)
+        {
+            mixer_stop(a3d->mixer, s->voice_h);
+        }
+        u64 sh = ((u64)a3d->sources.gen[i] << 32) | (u64)i;
+        pool_free(&a3d->sources, sh);
+    }
+}
+
+/* ---- Ambient / Music Crossfade Channel ---- */
+
+//# Start crossfading the ambient/music channel to a new looping sound clip over fade_sec seconds.
+bool audio3d_crossfade_bgm(audio3d_t *a3d, aot_sound_t *snd, f32 target_vol = 0.75f,
+                           f32 fade_sec = 1.5f, u64 asset_h = 0)
+{
+    if (!a3d || !a3d->mixer)
+    {
+        return false;
+    }
+
+    if (a3d->bgm_prev_vh != 0)
+    {
+        mixer_stop(a3d->mixer, a3d->bgm_prev_vh);
+        a3d->bgm_prev_vh = 0;
+    }
+
+    a3d->bgm_prev_vh  = a3d->bgm_cur_vh;
+    a3d->bgm_prev_vol = a3d->bgm_target_vol;
+    a3d->bgm_cur_vh   = 0;
+
+    f32 tv = clamp_f32(target_vol, 0.0f, 2.0f);
+    a3d->bgm_target_vol = tv;
+    a3d->bgm_fade_dur   = (fade_sec > 0.001f) ? fade_sec : 0.0f;
+    a3d->bgm_fade_t     = 0.0f;
+
+    if (snd && snd->pcm && snd->frames > 0)
+    {
+        u32 init_gain = (a3d->bgm_fade_dur <= 0.001f) ? (u32)(tv * 256.0f + 0.5f) : 0;
+        a3d->bgm_cur_vh = mixer_play(a3d->mixer, snd, init_gain, 0, true, asset_h);
+    }
+
+    if (a3d->bgm_fade_dur <= 0.001f && a3d->bgm_prev_vh != 0)
+    {
+        mixer_stop(a3d->mixer, a3d->bgm_prev_vh);
+        a3d->bgm_prev_vh = 0;
+    }
+    return true;
+}
+
+//# Start crossfading the ambient/music channel to a named asset in a3d->assets (null/empty fades to silence).
+bool audio3d_crossfade_bgm_named(audio3d_t *a3d, u8 *asset_name, f32 target_vol = 0.75f, f32 fade_sec = 1.5f)
+{
+    if (!a3d)
+    {
+        return false;
+    }
+    if (!asset_name || asset_name[0] == 0)
+    {
+        return audio3d_crossfade_bgm(a3d, (aot_sound_t *)(0), 0.0f, fade_sec, 0);
+    }
+    if (!a3d->assets)
+    {
+        return false;
+    }
+    u64 ah = assets_id(a3d->assets, asset_name);
+    if (ah == 0)
+    {
+        return false;
+    }
+    aot_sound_t *snd = assets_sound(a3d->assets, ah);
+    if (!snd)
+    {
+        return false;
+    }
+    return audio3d_crossfade_bgm(a3d, snd, target_vol, fade_sec, ah);
+}
+
+/* ---- Per-Frame Spatial & Crossfade Update ---- */
+
+//# Update all live 3D sound sources (entity tracking, rolloff, stereo pan) and BGM crossfade.
+void audio3d_update(audio3d_t *a3d, world_t *w, vec3_f32_t listener_pos,
+                    vec3_f32_t listener_right, f32 dt)
+{
+    if (!a3d || !a3d->mixer)
+    {
+        return;
+    }
+
+    a3d->listener_pos = listener_pos;
+    f32 rlen = vec3_f32_length(listener_right);
+    if (rlen > 0.0001f)
+    {
+        a3d->listener_right = vec3_f32_mul_scalar(listener_right, 1.0f / rlen);
+    }
+    else
+    {
+        a3d->listener_right = vec3_f32(1.0f, 0.0f, 0.0f);
+    }
+
+    if (a3d->sources.slots)
+    {
+        for (u32 i = 1; i < a3d->sources.top; i++)
+        {
+            if ((a3d->sources.gen[i] & 1) == 0)
+            {
+                continue;
+            }
+            audio3d_source_t *s = (audio3d_source_t *)pool_at(&a3d->sources, i);
+            u64 sh = ((u64)a3d->sources.gen[i] << 32) | (u64)i;
+
+            if (!mixer_voice_valid(a3d->mixer, s->voice_h))
+            {
+                pool_free(&a3d->sources, sh);
+                continue;
+            }
+
+            if (s->ent_h != 0)
+            {
+                if (w && entity_valid(w, s->ent_h))
+                {
+                    s->pos = entity_world_pos(w, s->ent_h);
+                }
+                else if (s->looping != 0)
+                {
+                    mixer_stop(a3d->mixer, s->voice_h);
+                    pool_free(&a3d->sources, sh);
+                    continue;
+                }
+            }
+
+            u32 gain_q8 = 0;
+            i32 pan_q8  = 0;
+            audio3d_attenuate(s->pos, s->min_dist, s->max_dist, s->volume,
+                              a3d->listener_pos, a3d->listener_right, &gain_q8, &pan_q8);
+            mixer_voice_set_params(a3d->mixer, s->voice_h, gain_q8, pan_q8, s->pitch);
+        }
+    }
+
+    /* Update BGM crossfade envelope */
+    if (a3d->bgm_fade_dur > 0.001f && a3d->bgm_fade_t < a3d->bgm_fade_dur)
+    {
+        f32 step_dt = (dt > 0.0f) ? dt : 0.0f;
+        a3d->bgm_fade_t = a3d->bgm_fade_t + step_dt;
+        f32 alpha = clamp_f32(a3d->bgm_fade_t / a3d->bgm_fade_dur, 0.0f, 1.0f);
+
+        if (a3d->bgm_cur_vh != 0)
+        {
+            u32 cg = (u32)(a3d->bgm_target_vol * alpha * 256.0f + 0.5f);
+            mixer_voice_set_gain(a3d->mixer, a3d->bgm_cur_vh, cg);
+        }
+        if (a3d->bgm_prev_vh != 0)
+        {
+            if (alpha >= 1.0f)
+            {
+                mixer_stop(a3d->mixer, a3d->bgm_prev_vh);
+                a3d->bgm_prev_vh = 0;
+            }
+            else
+            {
+                u32 pg = (u32)(a3d->bgm_prev_vol * (1.0f - alpha) * 256.0f + 0.5f);
+                mixer_voice_set_gain(a3d->mixer, a3d->bgm_prev_vh, pg);
+            }
+        }
+    }
+}
+
+} // namespace sea
+
+#endif

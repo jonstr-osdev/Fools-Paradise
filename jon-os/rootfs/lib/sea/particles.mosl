@@ -1,0 +1,213 @@
+/*************************************************************************************//*
+/
+/  Sea 3D Particle Emitter Pool (Smoke, Sparks, Muzzle Flash, Impact Bursts)
+/   - Backed by canonical growable /lib/aot/pool.mosl (zero parallel pool arrays)
+/   - Deterministic bursts via /lib/sea/procgen.mosl rng_t
+/   - Submits camera-facing translucent/additive billboards via renderer_submit_billboard
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_SEA_PARTICLES
+#define MOSL_SEA_PARTICLES
+
+#include "/lib/aot/pool.mosl"
+#include "/lib/sea/procgen.mosl"
+#include "/lib/sea/raster.mosl"
+
+namespace sea
+{
+
+struct particle_t {
+    vec3_f32_t  pos;
+    vec3_f32_t  vel;
+    vec3_f32_t  accel;
+    f32         size_start;
+    f32         size_end;
+    f32         age;
+    f32         max_age;
+    u32         color_start;
+    u32         color_end;
+    gfx::tex_t *tex;
+    u8          blend_mode;
+    u8          alpha_start;
+    u8          alpha_end;
+    u8          _pad;
+};
+
+struct particle_sys_t {
+    pool_t pool;
+};
+
+//# Initialize a pool_t-backed 3D particle system.
+bool particles_init(particle_sys_t *ps, u32 initial_cap = 256)
+{
+    if (!ps)
+    {
+        return false;
+    }
+    c::memset((u8 *)ps, 0, sizeof(particle_sys_t));
+    if (!pool_init(&ps->pool, sizeof(particle_t), initial_cap))
+    {
+        return false;
+    }
+    pool_set_growable(&ps->pool, true);
+    return true;
+}
+
+//# Destroy a particle system and free its backing pool cleanly.
+void particles_shutdown(particle_sys_t *ps)
+{
+    if (!ps)
+    {
+        return;
+    }
+    pool_destroy(&ps->pool);
+}
+
+//# Remove all live particles cleanly.
+void particles_clear(particle_sys_t *ps)
+{
+    if (!ps || !ps->pool.slots)
+    {
+        return;
+    }
+    for (u32 i = 1; i < ps->pool.top; i++)
+    {
+        if ((ps->pool.gen[i] & 1) != 0)
+        {
+            u64 h = ((u64)ps->pool.gen[i] << 32) | (u64)i;
+            pool_free(&ps->pool, h);
+        }
+    }
+}
+
+//# Emit a single particle; returns generational handle or 0 on allocation failure.
+u64 particles_emit(particle_sys_t *ps, vec3_f32_t pos, vec3_f32_t vel, vec3_f32_t accel,
+                   f32 size_start, f32 size_end, f32 max_age,
+                   u32 color_start, u32 color_end,
+                   u8 blend_mode = SEA_BLEND_ADDITIVE,
+                   u8 alpha_start = 255, u8 alpha_end = 0,
+                   gfx::tex_t *tex = (gfx::tex_t *)(0))
+{
+    if (!ps || max_age <= 0.001f)
+    {
+        return 0;
+    }
+    u64 h = pool_alloc(&ps->pool);
+    if (h == 0)
+    {
+        return 0;
+    }
+    particle_t *p = (particle_t *)pool_get(&ps->pool, h);
+    p->pos         = pos;
+    p->vel         = vel;
+    p->accel       = accel;
+    p->size_start  = size_start;
+    p->size_end    = size_end;
+    p->age         = 0.0f;
+    p->max_age     = max_age;
+    p->color_start = color_start;
+    p->color_end   = color_end;
+    p->tex         = tex;
+    p->blend_mode  = blend_mode;
+    p->alpha_start = alpha_start;
+    p->alpha_end   = alpha_end;
+    return h;
+}
+
+//# Emit a deterministic radial burst of particles using rng_t (sparks, impacts, smoke plumes).
+u32 particles_emit_burst(particle_sys_t *ps, rng_t *rng, vec3_f32_t origin, u32 count,
+                         f32 speed_min, f32 speed_max, vec3_f32_t accel,
+                         f32 size_start, f32 size_end, f32 life_min, f32 life_max,
+                         u32 color_start, u32 color_end,
+                         u8 blend_mode = SEA_BLEND_ADDITIVE, gfx::tex_t *tex = (gfx::tex_t *)(0))
+{
+    if (!ps || !rng || count == 0)
+    {
+        return 0;
+    }
+    u32 emitted = 0;
+    for (u32 i = 0; i < count; i++)
+    {
+        f32 az  = rng_f32(rng) * TAU_F32;
+        f32 uy  = rng_range_f32(rng, -0.4f, 1.0f);
+        f32 rxy = sqrt_f32(max_f32(0.0f, 1.0f - uy * uy));
+        f32 spd = rng_range_f32(rng, speed_min, speed_max);
+        f32 lif = rng_range_f32(rng, life_min, life_max);
+        vec3_f32_t vel = vec3_f32(cos_f32(az) * rxy * spd, uy * spd, sin_f32(az) * rxy * spd);
+        if (particles_emit(ps, origin, vel, accel, size_start, size_end, lif,
+                           color_start, color_end, blend_mode, 255, 0, tex) != 0)
+        {
+            emitted++;
+        }
+    }
+    return emitted;
+}
+
+//# Integrate all live particles by dt and auto-reclaim expired slots.
+void particles_update(particle_sys_t *ps, f32 dt)
+{
+    if (!ps || !ps->pool.slots || dt <= 0.0f)
+    {
+        return;
+    }
+    for (u32 i = 1; i < ps->pool.top; i++)
+    {
+        if ((ps->pool.gen[i] & 1) == 0)
+        {
+            continue;
+        }
+        particle_t *p = (particle_t *)pool_at(&ps->pool, i);
+        p->age = p->age + dt;
+        if (p->age >= p->max_age)
+        {
+            u64 h = ((u64)ps->pool.gen[i] << 32) | (u64)i;
+            pool_free(&ps->pool, h);
+            continue;
+        }
+        p->vel = vec3_f32_add(p->vel, vec3_f32_mul_scalar(p->accel, dt));
+        p->pos = vec3_f32_add(p->pos, vec3_f32_mul_scalar(p->vel, dt));
+    }
+}
+
+//# Submit all live particles as camera-facing billboards into renderer_t.
+void particles_submit(particle_sys_t *ps, renderer_t *r, mat4_f32_t *vp, gfx_camera_f32_t *cam)
+{
+    if (!ps || !ps->pool.slots || !r || !vp || !cam)
+    {
+        return;
+    }
+    for (u32 i = 1; i < ps->pool.top; i++)
+    {
+        if ((ps->pool.gen[i] & 1) == 0)
+        {
+            continue;
+        }
+        particle_t *p = (particle_t *)pool_at(&ps->pool, i);
+        f32 t = clamp_f32(p->age / p->max_age, 0.0f, 1.0f);
+        f32 sz = p->size_start + (p->size_end - p->size_start) * t;
+        if (sz <= 0.002f)
+        {
+            continue;
+        }
+        u32 col = gfx_color_lerp_256(p->color_start, p->color_end, (u32)(t * 256.0f));
+        i32 a   = (i32)p->alpha_start + (i32)(((f32)p->alpha_end - (f32)p->alpha_start) * t);
+        if (a < 0)
+        {
+            a = 0;
+        }
+        if (a > 255)
+        {
+            a = 255;
+        }
+        if (a == 0)
+        {
+            continue;
+        }
+        renderer_submit_billboard(r, vp, cam, p->pos, sz, sz, p->tex, col, p->blend_mode, (u8)a, false);
+    }
+}
+
+} // namespace sea
+
+#endif

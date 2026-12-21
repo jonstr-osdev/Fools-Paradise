@@ -25,6 +25,7 @@
 #include "mm/pmm.h"
 #include "task/task.h"
 #include "proc/fool.h"
+#include "sys/plug.h"
 #include "lang/lang.h"
 #include "fs/fpfs.h"
 #include "arch/asm.h"
@@ -186,6 +187,9 @@ void kmain(boot_info_t *boot_info)
 
     /* language subsystem */
     lang_init();
+
+    /* unified 1024-slot plugin registry */
+    plug_init();
 
     /* filesystem */
     fpfs_init();

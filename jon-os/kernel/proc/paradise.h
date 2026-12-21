@@ -19,6 +19,8 @@ typedef enum {
     ED_DRAWER_SPRITE,
     ED_DRAWER_MESH3D,
     ED_DRAWER_WAVEFORM,
+    ED_DRAWER_SEA_MESH,
+    ED_DRAWER_ASSET,
 } ed_drawer_kind_t;
 
 typedef struct {

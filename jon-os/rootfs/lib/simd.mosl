@@ -1334,17 +1334,48 @@ struct _tex_span_args_t {
     f32 one_f;
     u32 wmask;
     u32 hmask;
-    u32 sh_shift;
-    u32 shade;
+    u32 shade_r;
+    u32 shade_g;
+    u32 shade_b;
+    u32 inv_fog;
+    u32 fog_r_mul;
+    u32 fog_g_mul;
+    u32 fog_b_mul;
     u32 mask_ff;
     u32 mask_alpha;
 };
+
+inline u32 _shade_fog_texel(u32 tc, u32 sr, u32 sg, u32 sb,
+                            u32 inv_fog, u32 fog_r_mul, u32 fog_g_mul, u32 fog_b_mul)
+{
+    u32 r = (((tc >> 16) & 0xFF) * sr) >> 8;
+    u32 g = (((tc >> 8)  & 0xFF) * sg) >> 8;
+    u32 b = ((tc & 0xFF) * sb) >> 8;
+    if (r > 255)
+    {
+        r = 255;
+    }
+    if (g > 255)
+    {
+        g = 255;
+    }
+    if (b > 255)
+    {
+        b = 255;
+    }
+    r = (r * inv_fog + fog_r_mul) >> 8;
+    g = (g * inv_fog + fog_g_mul) >> 8;
+    b = (b * inv_fog + fog_b_mul) >> 8;
+    return 0xFF000000 | (r << 16) | (g << 8) | b;
+}
 
 void _rast_tex_z_pow2_avx2(u32 *cp, f32 *zp, u64 count,
                            f32 invz0, f32 dinvz,
                            f32 uoz0, f32 duoz,
                            f32 voz0, f32 dvoz,
-                           u32 *tex, u32 wmask, u32 hmask, u32 w_shift, u32 shade_256)
+                           u32 *tex, u32 wmask, u32 hmask, u32 w_shift,
+                           u32 sr, u32 sg, u32 sb,
+                           u32 inv_fog, u32 fog_r_mul, u32 fog_g_mul, u32 fog_b_mul)
 {
     _tex_span_args_t a;
     f32 cz = invz0;
@@ -1362,8 +1393,13 @@ void _rast_tex_z_pow2_avx2(u32 *cp, f32 *zp, u64 count,
     a.one_f      = 1.0f;
     a.wmask      = wmask;
     a.hmask      = hmask;
-    a.sh_shift   = w_shift;
-    a.shade      = shade_256;
+    a.shade_r    = sr;
+    a.shade_g    = sg;
+    a.shade_b    = sb;
+    a.inv_fog    = inv_fog;
+    a.fog_r_mul  = fog_r_mul;
+    a.fog_g_mul  = fog_g_mul;
+    a.fog_b_mul  = fog_b_mul;
     a.mask_ff    = 0xFF;
     a.mask_alpha = 0xFF000000;
 
@@ -1375,7 +1411,6 @@ void _rast_tex_z_pow2_avx2(u32 *cp, f32 *zp, u64 count,
 
     if (n8 > 0)
     {
-        // Note: w_shift is applied via vpslld with xmm count in ymm/xmm15
         u32 sh32 = w_shift;
         u64 p_sh = (u64)&sh32;
         asm {
@@ -1395,9 +1430,8 @@ void _rast_tex_z_pow2_avx2(u32 *cp, f32 *zp, u64 count,
             vbroadcastss ymm6, [rsi+108]    ; 1.0f
             vpbroadcastd ymm7, [rsi+112]    ; wmask
             vpbroadcastd ymm8, [rsi+116]    ; hmask
-            vpbroadcastd ymm9, [rsi+124]    ; shade (0..256)
-            vpbroadcastd ymm10, [rsi+128]   ; 0xFF
-            vpbroadcastd ymm11, [rsi+132]   ; 0xFF000000
+            vpbroadcastd ymm10, [rsi+148]   ; 0xFF
+            vpbroadcastd ymm11, [rsi+152]   ; 0xFF000000
             vmovd        xmm15, [r9]        ; w_shift count (low 32 bits)
 
         loop_rt_a:
@@ -1423,34 +1457,52 @@ void _rast_tex_z_pow2_avx2(u32 *cp, f32 *zp, u64 count,
             vpslld     ymm14, ymm14, xmm15  ; ty << w_shift
             vpaddd     ymm14, ymm14, ymm12  ; tidx = (ty << w_shift) + tx
 
-            ; Hardware 8-way texture gather: dst=ymm12, idx=ymm14, gmask=ymm13_copy?
-            ; Keep ymm13 intact for final vpblendvb! Copy mask into scratch? We need 1 free reg:
-            ; Wait: push/reuse ymm6 (1.0f) temporarily and reload from [rsi+108]!
-            vmovdqu    ymm6, ymm13          ; gmask = mask (3 distinct regs: ymm12, ymm14, ymm6)
+            ; Hardware 8-way texture gather
+            vmovdqu    ymm6, ymm13
             vpgatherdd ymm12, [r8+ymm14*4], ymm6
 
-            ; Shade RGB by shade_256 (0..256) in ymm9:
-            ; B = ((texel & 0xFF) * shade) >> 8
-            vpand   ymm14, ymm12, ymm10
-            vpmulld ymm14, ymm14, ymm9
-            vpsrld  ymm14, ymm14, 8
-            vpor    ymm14, ymm14, ymm11     ; 0xFF000000 | B
+            ; Blue channel: clamp((B * shade_b) >> 8, 255) -> fog blend
+            vpand        ymm14, ymm12, ymm10
+            vpbroadcastd ymm9,  [rsi+128]   ; shade_b
+            vpmulld      ymm14, ymm14, ymm9
+            vpsrld       ymm14, ymm14, 8
+            vpminsd      ymm14, ymm14, ymm10
+            vpbroadcastd ymm9,  [rsi+132]   ; inv_fog
+            vpmulld      ymm14, ymm14, ymm9
+            vpbroadcastd ymm9,  [rsi+144]   ; fog_b_mul
+            vpaddd       ymm14, ymm14, ymm9
+            vpsrld       ymm14, ymm14, 8
+            vpor         ymm14, ymm14, ymm11
 
-            ; G = (((texel >> 8) & 0xFF) * shade) >> 8 -> << 8
-            vpsrld  ymm6,  ymm12, 8
-            vpand   ymm6,  ymm6,  ymm10
-            vpmulld ymm6,  ymm6,  ymm9
-            vpsrld  ymm6,  ymm6,  8
-            vpslld  ymm6,  ymm6,  8
-            vpor    ymm14, ymm14, ymm6
+            ; Green channel
+            vpsrld       ymm6,  ymm12, 8
+            vpand        ymm6,  ymm6,  ymm10
+            vpbroadcastd ymm9,  [rsi+124]   ; shade_g
+            vpmulld      ymm6,  ymm6,  ymm9
+            vpsrld       ymm6,  ymm6,  8
+            vpminsd      ymm6,  ymm6,  ymm10
+            vpbroadcastd ymm9,  [rsi+132]   ; inv_fog
+            vpmulld      ymm6,  ymm6,  ymm9
+            vpbroadcastd ymm9,  [rsi+140]   ; fog_g_mul
+            vpaddd       ymm6,  ymm6,  ymm9
+            vpsrld       ymm6,  ymm6,  8
+            vpslld       ymm6,  ymm6,  8
+            vpor         ymm14, ymm14, ymm6
 
-            ; R = (((texel >> 16) & 0xFF) * shade) >> 8 -> << 16
-            vpsrld  ymm12, ymm12, 16
-            vpand   ymm12, ymm12, ymm10
-            vpmulld ymm12, ymm12, ymm9
-            vpsrld  ymm12, ymm12, 8
-            vpslld  ymm12, ymm12, 16
-            vpor    ymm14, ymm14, ymm12     ; shaded ARGB in ymm14
+            ; Red channel
+            vpsrld       ymm12, ymm12, 16
+            vpand        ymm12, ymm12, ymm10
+            vpbroadcastd ymm9,  [rsi+120]   ; shade_r
+            vpmulld      ymm12, ymm12, ymm9
+            vpsrld       ymm12, ymm12, 8
+            vpminsd      ymm12, ymm12, ymm10
+            vpbroadcastd ymm9,  [rsi+132]   ; inv_fog
+            vpmulld      ymm12, ymm12, ymm9
+            vpbroadcastd ymm9,  [rsi+136]   ; fog_r_mul
+            vpaddd       ymm12, ymm12, ymm9
+            vpsrld       ymm12, ymm12, 8
+            vpslld       ymm12, ymm12, 16
+            vpor         ymm14, ymm14, ymm12
 
             ; Restore 1.0f in ymm6
             vbroadcastss ymm6, [rsi+108]
@@ -1486,10 +1538,7 @@ void _rast_tex_z_pow2_avx2(u32 *cp, f32 *zp, u64 count,
             i32 tx = (i32)(uu * w) & (i32)wmask;
             i32 ty = (i32)(vv * w) & (i32)hmask;
             u32 tc = tex[((u32)ty << w_shift) + (u32)tx];
-            u32 r = (((tc >> 16) & 0xFF) * shade_256) >> 8;
-            u32 g = (((tc >> 8)  & 0xFF) * shade_256) >> 8;
-            u32 b = ((tc & 0xFF) * shade_256) >> 8;
-            cp[i] = 0xFF000000 | (r << 16) | (g << 8) | b;
+            cp[i] = _shade_fog_texel(tc, sr, sg, sb, inv_fog, fog_r_mul, fog_g_mul, fog_b_mul);
         }
         iz = iz + dinvz;
         uu = uu + duoz;
@@ -1497,14 +1546,15 @@ void _rast_tex_z_pow2_avx2(u32 *cp, f32 *zp, u64 count,
     }
 }
 
-//# Perspective-correct textured + lit + Z-buffered horizontal span rasterizer.
-//# uoz = (u_texel / z), voz = (v_texel / z), shade_256 in 0..256.
-//# Power-of-2 textures take the 8-wide AVX2 vpgatherdd fast path on T470.
-void rast_span_tex_z(u32 *col_row, f32 *z_row, i32 x0, i32 x1,
-                     f32 invz_start, f32 dinvz_dx,
-                     f32 uoz_start, f32 duoz_dx,
-                     f32 voz_start, f32 dvoz_dx,
-                     u32 *tex, i32 tex_w, i32 tex_h, u32 shade_256)
+//# Perspective-correct textured + RGB-lit + fog-blended + Z-buffered horizontal span rasterizer.
+//# shade_r/g/b_256 are 8.8 fixed-point multipliers (0..512); fog_256 in 0..256 blends toward fog_color.
+void rast_span_tex_rgb_z(u32 *col_row, f32 *z_row, i32 x0, i32 x1,
+                         f32 invz_start, f32 dinvz_dx,
+                         f32 uoz_start, f32 duoz_dx,
+                         f32 voz_start, f32 dvoz_dx,
+                         u32 *tex, i32 tex_w, i32 tex_h,
+                         u32 shade_r_256, u32 shade_g_256, u32 shade_b_256,
+                         u32 fog_color, u32 fog_256)
 {
     if (!col_row || !z_row || !tex || tex_w <= 0 || tex_h <= 0 || x1 < x0)
     {
@@ -1514,7 +1564,15 @@ void rast_span_tex_z(u32 *col_row, f32 *z_row, i32 x0, i32 x1,
     u64 count = (u64)(x1 - x0 + 1);
     u32 *cp = col_row + (u64)x0;
     f32 *zp = z_row + (u64)x0;
-    if (shade_256 > 256) { shade_256 = 256; }
+
+    u32 sr = (shade_r_256 > 512) ? 512 : shade_r_256;
+    u32 sg = (shade_g_256 > 512) ? 512 : shade_g_256;
+    u32 sb = (shade_b_256 > 512) ? 512 : shade_b_256;
+    u32 f256 = (fog_256 > 256) ? 256 : fog_256;
+    u32 inv_fog   = 256 - f256;
+    u32 fog_r_mul = ((fog_color >> 16) & 0xFF) * f256;
+    u32 fog_g_mul = ((fog_color >> 8)  & 0xFF) * f256;
+    u32 fog_b_mul = (fog_color & 0xFF)         * f256;
 
     u32 tw = (u32)tex_w;
     u32 th = (u32)tex_h;
@@ -1524,12 +1582,17 @@ void rast_span_tex_z(u32 *col_row, f32 *z_row, i32 x0, i32 x1,
     {
         u32 w_shift = 0;
         u32 tmp = tw;
-        while (tmp > 1) { tmp = tmp >> 1; w_shift++; }
+        while (tmp > 1)
+        {
+            tmp = tmp >> 1;
+            w_shift++;
+        }
         _rast_tex_z_pow2_avx2(cp, zp, count,
                               invz_start, dinvz_dx,
                               uoz_start, duoz_dx,
                               voz_start, dvoz_dx,
-                              tex, tw - 1, th - 1, w_shift, shade_256);
+                              tex, tw - 1, th - 1, w_shift,
+                              sr, sg, sb, inv_fog, fog_r_mul, fog_g_mul, fog_b_mul);
         return;
     }
 
@@ -1543,7 +1606,11 @@ void rast_span_tex_z(u32 *col_row, f32 *z_row, i32 x0, i32 x1,
         u32 hmask = th - 1;
         u32 w_shift = 0;
         u32 tmp = tw;
-        while (tmp > 1) { tmp = tmp >> 1; w_shift++; }
+        while (tmp > 1)
+        {
+            tmp = tmp >> 1;
+            w_shift++;
+        }
         for (u64 i = 0; i < count; i++)
         {
             if (iz > zp[i])
@@ -1553,10 +1620,7 @@ void rast_span_tex_z(u32 *col_row, f32 *z_row, i32 x0, i32 x1,
                 u32 tx = (u32)((i32)(uu * w)) & wmask;
                 u32 ty = (u32)((i32)(vv * w)) & hmask;
                 u32 tc = tex[(ty << w_shift) + tx];
-                u32 r = (((tc >> 16) & 0xFF) * shade_256) >> 8;
-                u32 g = (((tc >> 8)  & 0xFF) * shade_256) >> 8;
-                u32 b = ((tc & 0xFF) * shade_256) >> 8;
-                cp[i] = 0xFF000000 | (r << 16) | (g << 8) | b;
+                cp[i] = _shade_fog_texel(tc, sr, sg, sb, inv_fog, fog_r_mul, fog_g_mul, fog_b_mul);
             }
             iz = iz + dinvz_dx;
             uu = uu + duoz_dx;
@@ -1573,15 +1637,301 @@ void rast_span_tex_z(u32 *col_row, f32 *z_row, i32 x0, i32 x1,
             f32 w = 1.0f / iz;
             i32 tx = (i32)(uu * w);
             i32 ty = (i32)(vv * w);
-            if (tx < 0) { tx = 0; }
-            if (ty < 0) { ty = 0; }
-            if (tx >= tex_w) { tx = tex_w - 1; }
-            if (ty >= tex_h) { ty = tex_h - 1; }
+            if (tx < 0)
+            {
+                tx = 0;
+            }
+            if (ty < 0)
+            {
+                ty = 0;
+            }
+            if (tx >= tex_w)
+            {
+                tx = tex_w - 1;
+            }
+            if (ty >= tex_h)
+            {
+                ty = tex_h - 1;
+            }
             u32 tc = tex[(u32)ty * tw + (u32)tx];
-            u32 r = (((tc >> 16) & 0xFF) * shade_256) >> 8;
-            u32 g = (((tc >> 8)  & 0xFF) * shade_256) >> 8;
-            u32 b = ((tc & 0xFF) * shade_256) >> 8;
-            cp[i] = 0xFF000000 | (r << 16) | (g << 8) | b;
+            cp[i] = _shade_fog_texel(tc, sr, sg, sb, inv_fog, fog_r_mul, fog_g_mul, fog_b_mul);
+        }
+        iz = iz + dinvz_dx;
+        uu = uu + duoz_dx;
+        vv = vv + dvoz_dx;
+    }
+}
+
+//# Perspective-correct textured + grayscale-lit + Z-buffered span (wrapper over rast_span_tex_rgb_z).
+void rast_span_tex_z(u32 *col_row, f32 *z_row, i32 x0, i32 x1,
+                     f32 invz_start, f32 dinvz_dx,
+                     f32 uoz_start, f32 duoz_dx,
+                     f32 voz_start, f32 dvoz_dx,
+                     u32 *tex, i32 tex_w, i32 tex_h, u32 shade_256)
+{
+    u32 s = (shade_256 > 256) ? 256 : shade_256;
+    rast_span_tex_rgb_z(col_row, z_row, x0, x1,
+                        invz_start, dinvz_dx,
+                        uoz_start, duoz_dx,
+                        voz_start, dvoz_dx,
+                        tex, tex_w, tex_h,
+                        s, s, s, 0, 0);
+}
+
+u32 _blend_pixel_alpha(u32 dst, u32 src, u32 a256)
+{
+    if (a256 == 0)
+    {
+        return dst;
+    }
+    if (a256 >= 256)
+    {
+        return src | 0xFF000000;
+    }
+    u32 inv = 256 - a256;
+    u32 dr = (dst >> 16) & 0xFF;
+    u32 dg = (dst >> 8)  & 0xFF;
+    u32 db = dst & 0xFF;
+    u32 sr = (src >> 16) & 0xFF;
+    u32 sg = (src >> 8)  & 0xFF;
+    u32 sb = src & 0xFF;
+    u32 rr = (sr * a256 + dr * inv) >> 8;
+    u32 rg = (sg * a256 + dg * inv) >> 8;
+    u32 rb = (sb * a256 + db * inv) >> 8;
+    return 0xFF000000 | (rr << 16) | (rg << 8) | rb;
+}
+
+u32 _blend_pixel_additive(u32 dst, u32 src, u32 a256)
+{
+    if (a256 == 0)
+    {
+        return dst;
+    }
+    u32 dr = (dst >> 16) & 0xFF;
+    u32 dg = (dst >> 8)  & 0xFF;
+    u32 db = dst & 0xFF;
+    u32 sr = (((src >> 16) & 0xFF) * a256) >> 8;
+    u32 sg = (((src >> 8)  & 0xFF) * a256) >> 8;
+    u32 sb = ((src & 0xFF)         * a256) >> 8;
+    u32 rr = dr + sr;
+    u32 rg = dg + sg;
+    u32 rb = db + sb;
+    if (rr > 255)
+    {
+        rr = 255;
+    }
+    if (rg > 255)
+    {
+        rg = 255;
+    }
+    if (rb > 255)
+    {
+        rb = 255;
+    }
+    return 0xFF000000 | (rr << 16) | (rg << 8) | rb;
+}
+
+//# Perspective-correct alpha-cutout (a < 128 discard) textured RGB-lit + fogged + Z-buffered span.
+void rast_span_tex_cutout_rgb_z(u32 *col_row, f32 *z_row, i32 x0, i32 x1,
+                                f32 invz_start, f32 dinvz_dx,
+                                f32 uoz_start, f32 duoz_dx,
+                                f32 voz_start, f32 dvoz_dx,
+                                u32 *tex, i32 tex_w, i32 tex_h,
+                                u32 shade_r_256, u32 shade_g_256, u32 shade_b_256,
+                                u32 fog_color, u32 fog_256)
+{
+    if (!col_row || !z_row || !tex || tex_w <= 0 || tex_h <= 0 || x1 < x0)
+    {
+        return;
+    }
+    init();
+    u64 count = (u64)(x1 - x0 + 1);
+    u32 *cp = col_row + (u64)x0;
+    f32 *zp = z_row + (u64)x0;
+
+    u32 sr = (shade_r_256 > 512) ? 512 : shade_r_256;
+    u32 sg = (shade_g_256 > 512) ? 512 : shade_g_256;
+    u32 sb = (shade_b_256 > 512) ? 512 : shade_b_256;
+    u32 f256 = (fog_256 > 256) ? 256 : fog_256;
+    u32 inv_fog   = 256 - f256;
+    u32 fog_r_mul = ((fog_color >> 16) & 0xFF) * f256;
+    u32 fog_g_mul = ((fog_color >> 8)  & 0xFF) * f256;
+    u32 fog_b_mul = (fog_color & 0xFF)         * f256;
+
+    u32 tw = (u32)tex_w;
+    u32 th = (u32)tex_h;
+    bool pow2 = ((tw & (tw - 1)) == 0) && ((th & (th - 1)) == 0);
+    u32 wmask = tw - 1;
+    u32 hmask = th - 1;
+    u32 w_shift = 0;
+    if (pow2)
+    {
+        u32 tmp = tw;
+        while (tmp > 1)
+        {
+            tmp = tmp >> 1;
+            w_shift++;
+        }
+    }
+
+    f32 iz = invz_start;
+    f32 uu = uoz_start;
+    f32 vv = voz_start;
+    for (u64 i = 0; i < count; i++)
+    {
+        if (iz > zp[i])
+        {
+            f32 w = 1.0f / iz;
+            u32 tc = 0;
+            if (pow2)
+            {
+                u32 tx = (u32)((i32)(uu * w)) & wmask;
+                u32 ty = (u32)((i32)(vv * w)) & hmask;
+                tc = tex[(ty << w_shift) + tx];
+            }
+            else
+            {
+                i32 tx = (i32)(uu * w);
+                i32 ty = (i32)(vv * w);
+                if (tx < 0)
+                {
+                    tx = 0;
+                }
+                if (ty < 0)
+                {
+                    ty = 0;
+                }
+                if (tx >= tex_w)
+                {
+                    tx = tex_w - 1;
+                }
+                if (ty >= tex_h)
+                {
+                    ty = tex_h - 1;
+                }
+                tc = tex[(u32)ty * tw + (u32)tx];
+            }
+            if (((tc >> 24) & 0xFF) >= 128)
+            {
+                zp[i] = iz;
+                cp[i] = _shade_fog_texel(tc, sr, sg, sb, inv_fog, fog_r_mul, fog_g_mul, fog_b_mul);
+            }
+        }
+        iz = iz + dinvz_dx;
+        uu = uu + duoz_dx;
+        vv = vv + dvoz_dx;
+    }
+}
+
+//# Depth-tested (read-only Z) translucent alpha or additive span (textured or flat; mode 2=alpha, 3=additive).
+void rast_span_blend_z(u32 *col_row, f32 *z_row, i32 x0, i32 x1,
+                       f32 invz_start, f32 dinvz_dx,
+                       f32 uoz_start, f32 duoz_dx,
+                       f32 voz_start, f32 dvoz_dx,
+                       u32 *tex, i32 tex_w, i32 tex_h,
+                       u32 flat_color,
+                       u32 shade_r_256, u32 shade_g_256, u32 shade_b_256,
+                       u32 fog_color, u32 fog_256,
+                       u32 alpha_255, u32 blend_mode)
+{
+    if (!col_row || !z_row || x1 < x0 || alpha_255 == 0)
+    {
+        return;
+    }
+    init();
+    u64 count = (u64)(x1 - x0 + 1);
+    u32 *cp = col_row + (u64)x0;
+    f32 *zp = z_row + (u64)x0;
+
+    u32 sr = (shade_r_256 > 512) ? 512 : shade_r_256;
+    u32 sg = (shade_g_256 > 512) ? 512 : shade_g_256;
+    u32 sb = (shade_b_256 > 512) ? 512 : shade_b_256;
+    u32 f256 = (fog_256 > 256) ? 256 : fog_256;
+    u32 inv_fog   = 256 - f256;
+    u32 fog_r_mul = ((fog_color >> 16) & 0xFF) * f256;
+    u32 fog_g_mul = ((fog_color >> 8)  & 0xFF) * f256;
+    u32 fog_b_mul = (fog_color & 0xFF)         * f256;
+
+    bool has_tex = (tex != (u32 *)(0) && tex_w > 0 && tex_h > 0);
+    u32 tw = has_tex ? (u32)tex_w : 1;
+    u32 th = has_tex ? (u32)tex_h : 1;
+    bool pow2 = has_tex && ((tw & (tw - 1)) == 0) && ((th & (th - 1)) == 0);
+    u32 wmask = tw - 1;
+    u32 hmask = th - 1;
+    u32 w_shift = 0;
+    if (pow2)
+    {
+        u32 tmp = tw;
+        while (tmp > 1)
+        {
+            tmp = tmp >> 1;
+            w_shift++;
+        }
+    }
+
+    u32 a_base = (alpha_255 >= 255) ? 256 : alpha_255;
+    bool is_add = (blend_mode == 3);
+
+    f32 iz = invz_start;
+    f32 uu = uoz_start;
+    f32 vv = voz_start;
+    for (u64 i = 0; i < count; i++)
+    {
+        if (iz > zp[i])
+        {
+            u32 src = flat_color;
+            u32 eff_a = a_base;
+            if (has_tex)
+            {
+                f32 w = 1.0f / iz;
+                u32 tc = 0;
+                if (pow2)
+                {
+                    u32 tx = (u32)((i32)(uu * w)) & wmask;
+                    u32 ty = (u32)((i32)(vv * w)) & hmask;
+                    tc = tex[(ty << w_shift) + tx];
+                }
+                else
+                {
+                    i32 tx = (i32)(uu * w);
+                    i32 ty = (i32)(vv * w);
+                    if (tx < 0)
+                    {
+                        tx = 0;
+                    }
+                    if (ty < 0)
+                    {
+                        ty = 0;
+                    }
+                    if (tx >= tex_w)
+                    {
+                        tx = tex_w - 1;
+                    }
+                    if (ty >= tex_h)
+                    {
+                        ty = tex_h - 1;
+                    }
+                    tc = tex[(u32)ty * tw + (u32)tx];
+                }
+                u32 ta = (tc >> 24) & 0xFF;
+                eff_a = (ta * a_base + 127) >> 8;
+                if (eff_a == 0)
+                {
+                    iz = iz + dinvz_dx;
+                    uu = uu + duoz_dx;
+                    vv = vv + dvoz_dx;
+                    continue;
+                }
+                src = _shade_fog_texel(tc, sr, sg, sb, inv_fog, fog_r_mul, fog_g_mul, fog_b_mul);
+            }
+            if (is_add)
+            {
+                cp[i] = _blend_pixel_additive(cp[i], src, eff_a);
+            }
+            else
+            {
+                cp[i] = _blend_pixel_alpha(cp[i], src, eff_a);
+            }
         }
         iz = iz + dinvz_dx;
         uu = uu + duoz_dx;

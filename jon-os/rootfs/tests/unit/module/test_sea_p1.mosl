@@ -1,0 +1,584 @@
+// test_sea_p1.mosl -- Phase 1 Playable Runtime Core Tests (Physics, Spatial Hash, Player, Runtime)
+#include "/tests/unit/module/harness.mosl"
+#include "/lib/sea/sea.mosl"
+
+_mod_start("SEA PHASE 1 RUNTIME");
+
+/* ---- Test Callbacks (defined before callers per MOSL single-pass JIT) ---- */
+
+struct _p1_trig_ctx_t {
+    u32 count;
+    u64 last_actor;
+    u64 last_trig;
+};
+
+void _p1_on_trigger(u8 *ctx_raw, sea::trigger_event_t *ev)
+{
+    _p1_trig_ctx_t *ctx = (_p1_trig_ctx_t *)ctx_raw;
+    if (!ctx || !ev)
+    {
+        return;
+    }
+    ctx->count++;
+    ctx->last_actor = ev->actor_h;
+    ctx->last_trig  = ev->trigger_h;
+}
+
+struct _p1_hf_ctx_t {
+    f32 slope;
+    f32 base_y;
+};
+
+void _p1_height_ramp(u8 *ctx_raw, sea::height_query_t *q)
+{
+    _p1_hf_ctx_t *ctx = (_p1_hf_ctx_t *)ctx_raw;
+    if (!ctx || !q)
+    {
+        return;
+    }
+    /* Ramp rising along -Z: y = base_y + (-z) * slope for z < 0 */
+    f32 rz = (q->z < 0.0f) ? (-q->z) : 0.0f;
+    q->out_y = ctx->base_y + rz * ctx->slope;
+    if (q->z < 0.0f)
+    {
+        q->out_normal = vec3_f32_normalize(vec3_f32(0.0f, 1.0f, ctx->slope));
+    }
+    else
+    {
+        q->out_normal = vec3_f32(0.0f, 1.0f, 0.0f);
+    }
+    q->hit = 1;
+}
+
+struct _p1_hook_ctx_t {
+    u32 init_cnt;
+    u32 fixed_cnt;
+    u32 update_cnt;
+    u32 hud_cnt;
+    u32 shut_cnt;
+    i32 last_vp_w;
+    i32 last_vp_h;
+};
+
+void _p1_hook_init(sea::runtime_t *rt)
+{
+    _p1_hook_ctx_t *c = (_p1_hook_ctx_t *)rt->user_ctx;
+    if (c)
+    {
+        c->init_cnt++;
+    }
+}
+
+void _p1_hook_fixed(sea::runtime_t *rt)
+{
+    _p1_hook_ctx_t *c = (_p1_hook_ctx_t *)rt->user_ctx;
+    if (c)
+    {
+        c->fixed_cnt++;
+    }
+}
+
+void _p1_hook_update(sea::runtime_t *rt)
+{
+    _p1_hook_ctx_t *c = (_p1_hook_ctx_t *)rt->user_ctx;
+    if (c)
+    {
+        c->update_cnt++;
+    }
+}
+
+void _p1_hook_hud(sea::runtime_t *rt)
+{
+    _p1_hook_ctx_t *c = (_p1_hook_ctx_t *)rt->user_ctx;
+    if (c)
+    {
+        c->hud_cnt++;
+        c->last_vp_w = rt->vp_w;
+        c->last_vp_h = rt->vp_h;
+    }
+}
+
+void _p1_hook_shutdown(sea::runtime_t *rt)
+{
+    _p1_hook_ctx_t *c = (_p1_hook_ctx_t *)rt->user_ctx;
+    if (c)
+    {
+        c->shut_cnt++;
+    }
+}
+
+/* ---- 1. Spatial Hash Broadphase, Raycast & Sphere Overlap ---- */
+
+void _test_p1_spatial_raycast_overlap()
+{
+    _section("P1: SPATIAL HASH, RAYCAST & SPHERE OVERLAP");
+
+    sea::world_t w;
+    sea::phys_world_t pw;
+    _check(sea::world_init(&w, 32), "p1: world_init");
+    _check(sea::phys_init(&pw, 4.0f), "p1: phys_init");
+
+    sea::mesh_t *mc = sea::mesh_cube();
+    sea::mesh_t *mf = sea::mesh_plane(64.0f, 64.0f, 4, 4, 1.0f);
+
+    /* Oversized floor entity (> 64 cells at 4m cell size -> oversized list) */
+    u64 h_floor = sea::spawn(&w, mf, (gfx::tex_t *)(0),
+                             vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(0.0f, 0.0f, 0.0f),
+                             vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+    sea::entity_set_collider(sea::entity_get(&w, h_floor), SEA_COL_AABB,
+                             vec3_f32(0.0f, 0.0f, 0.0f), false, SEA_LAYER_WORLD, SEA_LAYER_ALL);
+
+    /* Solid wall box at z = -6 (spans x:-2..2, y:0..4, z:-7..-5) */
+    u64 h_wall = sea::spawn(&w, mc, (gfx::tex_t *)(0),
+                            vec3_f32(0.0f, 2.0f, -6.0f), vec3_f32(0.0f, 0.0f, 0.0f),
+                            vec3_f32(4.0f, 4.0f, 2.0f), 0xFFFFFFFF);
+    sea::entity_set_collider(sea::entity_get(&w, h_wall), SEA_COL_AABB,
+                             vec3_f32(0.0f, 0.0f, 0.0f), false, SEA_LAYER_WORLD, SEA_LAYER_ALL);
+
+    /* Non-collidable decorative prop in front of wall at z = -3 (must be ignored by raycast!) */
+    u64 h_ghost = sea::spawn(&w, mc, (gfx::tex_t *)(0),
+                             vec3_f32(0.0f, 2.0f, -3.0f), vec3_f32(0.0f, 0.0f, 0.0f),
+                             vec3_f32(2.0f, 2.0f, 2.0f), 0xFFFFFFFF);
+    sea::entity_get(&w, h_ghost)->flags = sea::entity_get(&w, h_ghost)->flags & (~SEA_ENT_COLLIDABLE);
+
+    /* Trigger volume in front of wall at z = -4 (spans z:-4.5..-3.5) */
+    u64 h_trig = sea::spawn(&w, (sea::mesh_t *)(0), (gfx::tex_t *)(0),
+                            vec3_f32(0.0f, 2.0f, -4.0f), vec3_f32(0.0f, 0.0f, 0.0f),
+                            vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+    sea::entity_set_collider(sea::entity_get(&w, h_trig), SEA_COL_AABB,
+                             vec3_f32(1.0f, 1.0f, 0.5f), true, SEA_LAYER_TRIGGER, SEA_LAYER_ALL);
+
+    /* Sphere actor on SEA_LAYER_ACTOR at x = 8, y = 2, z = 0 */
+    u64 h_sph = sea::spawn(&w, (sea::mesh_t *)(0), (gfx::tex_t *)(0),
+                           vec3_f32(8.0f, 2.0f, 0.0f), vec3_f32(0.0f, 0.0f, 0.0f),
+                           vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+    sea::entity_set_collider(sea::entity_get(&w, h_sph), SEA_COL_SPHERE,
+                             vec3_f32(1.0f, 0.0f, 0.0f), false, SEA_LAYER_ACTOR, SEA_LAYER_ALL);
+
+    /* Capsule actor on SEA_LAYER_ACTOR at x = -8, y = 2, z = 0 */
+    u64 h_cap = sea::spawn(&w, (sea::mesh_t *)(0), (gfx::tex_t *)(0),
+                           vec3_f32(-8.0f, 2.0f, 0.0f), vec3_f32(0.0f, 0.0f, 0.0f),
+                           vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+    sea::entity_set_collider(sea::entity_get(&w, h_cap), SEA_COL_CAPSULE,
+                             vec3_f32(0.5f, 1.2f, 0.0f), false, SEA_LAYER_ACTOR, SEA_LAYER_ALL);
+
+    sea::phys_sync_world(&pw, &w);
+    _check(pw.active_colliders == 5 && pw.oversized_count == 1,
+           "p1: broadphase indexed 5 colliders (1 oversized floor, 4 hashed, ghost excluded)");
+
+    /* Raycast ignoring triggers: shoots past ghost & trigger, hits wall front face at z=-5 (dist=5.0) */
+    sea::ray_hit_t hit;
+    bool ok = sea::raycast(&pw, &w, vec3_f32(0.0f, 2.0f, 0.0f), vec3_f32(0.0f, 0.0f, -1.0f),
+                           20.0f, SEA_LAYER_ALL, false, &hit);
+    _check(ok && hit.ent_h == h_wall && abs_f32(hit.dist - 5.0f) < 0.05f && hit.normal.z > 0.9f,
+           "p1: raycast hits solid wall through non-collidable & trigger with accurate dist & +Z normal");
+
+    /* Raycast WITH hit_triggers=true hits trigger first at z=-3.5 (dist=3.5) */
+    ok = sea::raycast(&pw, &w, vec3_f32(0.0f, 2.0f, 0.0f), vec3_f32(0.0f, 0.0f, -1.0f),
+                      20.0f, SEA_LAYER_ALL, true, &hit);
+    _check(ok && hit.ent_h == h_trig && hit.is_trigger != 0 && abs_f32(hit.dist - 3.5f) < 0.05f,
+           "p1: raycast with hit_triggers=true hits trigger volume first");
+
+    /* Max distance cutoff */
+    ok = sea::raycast(&pw, &w, vec3_f32(0.0f, 2.0f, 0.0f), vec3_f32(0.0f, 0.0f, -1.0f),
+                      3.0f, SEA_LAYER_ALL, true, &hit);
+    _check(!ok, "p1: raycast obeys max_dist cutoff");
+
+    /* Layer mask filtering + Sphere & Capsule narrowphase raycast */
+    ok = sea::raycast(&pw, &w, vec3_f32(0.0f, 2.0f, 0.0f), vec3_f32(1.0f, 0.0f, 0.0f),
+                      20.0f, SEA_LAYER_WORLD, false, &hit);
+    _check(!ok, "p1: raycast layer_mask excludes SEA_LAYER_ACTOR when querying SEA_LAYER_WORLD");
+
+    ok = sea::raycast(&pw, &w, vec3_f32(0.0f, 2.0f, 0.0f), vec3_f32(1.0f, 0.0f, 0.0f),
+                      20.0f, SEA_LAYER_ACTOR, false, &hit);
+    _check(ok && hit.ent_h == h_sph && abs_f32(hit.dist - 7.0f) < 0.05f && hit.normal.x < -0.9f,
+           "p1: raycast hits SEA_COL_SPHERE with exact distance and -X normal");
+
+    ok = sea::raycast(&pw, &w, vec3_f32(0.0f, 2.0f, 0.0f), vec3_f32(-1.0f, 0.0f, 0.0f),
+                      20.0f, SEA_LAYER_ACTOR, false, &hit);
+    _check(ok && hit.ent_h == h_cap && abs_f32(hit.dist - 7.5f) < 0.05f && hit.normal.x > 0.9f,
+           "p1: raycast hits SEA_COL_CAPSULE with exact distance and +X normal");
+
+    /* Incremental move across cells updates broadphase cleanly */
+    sea::entity_get(&w, h_sph)->pos = vec3_f32(24.0f, 2.0f, 0.0f);
+    sea::phys_sync_entity(&pw, &w, h_sph);
+    ok = sea::raycast(&pw, &w, vec3_f32(0.0f, 2.0f, 0.0f), vec3_f32(1.0f, 0.0f, 0.0f),
+                      12.0f, SEA_LAYER_ACTOR, false, &hit);
+    _check(!ok, "p1: moved sphere no longer occupies old spatial cell");
+    ok = sea::raycast(&pw, &w, vec3_f32(0.0f, 2.0f, 0.0f), vec3_f32(1.0f, 0.0f, 0.0f),
+                      30.0f, SEA_LAYER_ACTOR, false, &hit);
+    _check(ok && hit.ent_h == h_sph && abs_f32(hit.dist - 23.0f) < 0.05f,
+           "p1: moved sphere cleanly indexed in new spatial cell");
+
+    /* Sphere overlap across AABB + Trigger + Capsule */
+    sea::overlap_hit_t ov[16];
+    u32 n_ov = sea::sphere_overlap(&pw, &w, vec3_f32(0.0f, 2.0f, -4.6f), 0.7f,
+                                   SEA_LAYER_ALL, false, &ov[0], 16);
+    _check(n_ov == 1 && ov[0].ent_h == h_wall && ov[0].penetration > 0.25f && ov[0].normal.z > 0.9f,
+           "p1: sphere_overlap detects solid wall & skips trigger when include_triggers=false");
+
+    n_ov = sea::sphere_overlap(&pw, &w, vec3_f32(0.0f, 2.0f, -4.6f), 0.7f,
+                               SEA_LAYER_ALL, true, &ov[0], 16);
+    _check(n_ov == 2, "p1: sphere_overlap detects both wall and trigger when include_triggers=true");
+
+    /* Churn stress: 80 spawn/move/despawn cycles keep node reuse clean with zero ghost colliders */
+    for (i32 k = 0; k < 80; k++)
+    {
+        u64 th = sea::spawn(&w, mc, (gfx::tex_t *)(0),
+                            vec3_f32((f32)(k % 10) * 3.0f, 1.0f, 10.0f),
+                            vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+        sea::entity_set_collider(sea::entity_get(&w, th), SEA_COL_AABB,
+                                 vec3_f32(0.5f, 0.5f, 0.5f), false, SEA_LAYER_PROP, SEA_LAYER_ALL);
+        sea::phys_sync_entity(&pw, &w, th);
+        sea::entity_get(&w, th)->pos.z = 22.0f;
+        sea::phys_sync_entity(&pw, &w, th);
+        sea::despawn(&w, th);
+        sea::phys_sync_entity(&pw, &w, th);
+    }
+    _check(pw.active_colliders == 5, "p1: broadphase churn leaves exact live collider count with zero ghosts");
+
+    sea::phys_shutdown(&pw);
+    sea::world_shutdown(&w);
+    sea::mesh_free(mc);
+    sea::mesh_free(mf);
+}
+
+/* ---- 2. Dynamic Bodies & Trigger Events ---- */
+
+void _test_p1_dynamic_and_triggers()
+{
+    _section("P1: DYNAMIC BODIES & TRIGGER OVERLAPS");
+
+    sea::world_t w;
+    sea::phys_world_t pw;
+    sea::world_init(&w, 32);
+    sea::phys_init(&pw, 4.0f);
+    w.ground_y = 0.0f;
+
+    _p1_trig_ctx_t tctx;
+    c::memset((u8 *)&tctx, 0, sizeof(_p1_trig_ctx_t));
+    sea::phys_set_trigger_callback(&pw, (u8 *)&_p1_on_trigger, (u8 *)&tctx);
+
+    sea::mesh_t *mc = sea::mesh_cube();
+
+    /* Static platform at y = 0..1 */
+    u64 h_plat = sea::spawn(&w, mc, (gfx::tex_t *)(0),
+                            vec3_f32(0.0f, 0.5f, 0.0f), vec3_f32(0.0f, 0.0f, 0.0f),
+                            vec3_f32(4.0f, 1.0f, 4.0f), 0xFFFFFFFF);
+    sea::entity_t *pe = sea::entity_get(&w, h_plat);
+    pe->flags = pe->flags | SEA_ENT_STATIC;
+    sea::entity_set_collider(pe, SEA_COL_AABB, vec3_f32(0.0f, 0.0f, 0.0f), false, SEA_LAYER_WORLD, SEA_LAYER_ALL);
+
+    /* Trigger zone sitting at y = 2..3 above platform */
+    u64 h_zone = sea::spawn(&w, (sea::mesh_t *)(0), (gfx::tex_t *)(0),
+                            vec3_f32(0.0f, 2.5f, 0.0f), vec3_f32(0.0f, 0.0f, 0.0f),
+                            vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+    sea::entity_set_collider(sea::entity_get(&w, h_zone), SEA_COL_AABB,
+                             vec3_f32(1.5f, 0.5f, 1.5f), true, SEA_LAYER_TRIGGER, SEA_LAYER_ALL);
+
+    /* Dynamic crate dropped from y = 5.0 (height = 1.0 -> center settles at y = 1.5 on top of platform) */
+    u64 h_crate = sea::spawn(&w, mc, (gfx::tex_t *)(0),
+                             vec3_f32(0.0f, 5.0f, 0.0f), vec3_f32(0.0f, 0.0f, 0.0f),
+                             vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+    sea::entity_t *ce = sea::entity_get(&w, h_crate);
+    sea::entity_set_collider(ce, SEA_COL_AABB, vec3_f32(0.0f, 0.0f, 0.0f), false, SEA_LAYER_PROP, SEA_LAYER_ALL);
+    sea::entity_set_dynamic(ce, true, 2.0f, 0.1f, 0.0f);
+
+    for (i32 step = 0; step < 90; step++)
+    {
+        sea::physics_step(&pw, &w, 0.0166667f);
+    }
+
+    _check(ce->on_ground != 0 && abs_f32(ce->pos.y - 1.5f) < 0.03f && abs_f32(ce->vel.y) < 0.05f,
+           "p1: dynamic crate falls through trigger and settles cleanly on static platform");
+    _check(tctx.count > 0 && tctx.last_actor == h_crate && tctx.last_trig == h_zone,
+           "p1: trigger volume callback fired when dynamic crate passed through without blocking it");
+
+    sea::phys_shutdown(&pw);
+    sea::world_shutdown(&w);
+    sea::mesh_free(mc);
+}
+
+/* ---- 3. Grounded FPS Player Controller ---- */
+
+void _test_p1_grounded_player()
+{
+    _section("P1: GROUNDED FPS PLAYER (GRAVITY, SLIDE, STEP-UP, JUMP, CROUCH, SLOPE)");
+
+    sea::world_t w;
+    sea::phys_world_t pw;
+    sea::world_init(&w, 32);
+    sea::phys_init(&pw, 4.0f);
+    w.ground_y = 0.0f;
+
+    sea::mesh_t *mc = sea::mesh_cube();
+
+    /* 3a. Gravity & Grounding */
+    sea::player_t pl;
+    sea::player_init(&pl, vec3_f32(0.0f, 4.0f, 0.0f));
+    sea::player_input_t inp;
+    c::memset((u8 *)&inp, 0, sizeof(sea::player_input_t));
+
+    for (i32 i = 0; i < 90; i++)
+    {
+        sea::player_move(&pl, &pw, &w, &inp, 0.0166667f);
+    }
+    _check(pl.on_ground && abs_f32(pl.feet_pos.y) < 0.02f && abs_f32(pl.vel.y) < 0.05f,
+           "p1: player falls under gravity and lands cleanly on ground_y");
+
+    /* 3b. Jump & Landing */
+    inp.jump = true;
+    sea::player_move(&pl, &pw, &w, &inp, 0.0166667f);
+    inp.jump = false;
+    f32 max_y = pl.feet_pos.y;
+    for (i32 i = 0; i < 90; i++)
+    {
+        sea::player_move(&pl, &pw, &w, &inp, 0.0166667f);
+        if (pl.feet_pos.y > max_y)
+        {
+            max_y = pl.feet_pos.y;
+        }
+    }
+    _check(max_y > 1.1f && pl.on_ground && abs_f32(pl.feet_pos.y) < 0.02f,
+           "p1: player jumps > 1.1m and lands back on ground");
+
+    /* 3c. High Wall Blocking & Diagonal Wall Sliding */
+    /* Wall spanning x:-5..5, y:0..3, z:-3..-2 (front face at z = -2.0) */
+    u64 h_wall = sea::spawn(&w, mc, (gfx::tex_t *)(0),
+                            vec3_f32(0.0f, 1.5f, -2.5f), vec3_f32(0.0f, 0.0f, 0.0f),
+                            vec3_f32(10.0f, 3.0f, 1.0f), 0xFFFFFFFF);
+    sea::entity_set_collider(sea::entity_get(&w, h_wall), SEA_COL_AABB,
+                             vec3_f32(0.0f, 0.0f, 0.0f), false, SEA_LAYER_WORLD, SEA_LAYER_ALL);
+
+    /* Walk straight forward (-Z) into wall */
+    sea::player_init(&pl, vec3_f32(0.0f, 0.0f, 0.0f));
+    pl.on_ground = true;
+    inp.move_fwd = 1.0f;
+    inp.move_right = 0.0f;
+    for (i32 i = 0; i < 60; i++)
+    {
+        sea::player_move(&pl, &pw, &w, &inp, 0.0166667f);
+    }
+    _check(pl.feet_pos.z >= -2.0f + pl.radius - 0.03f && abs_f32(pl.feet_pos.y) < 0.05f,
+           "p1: player blocked cleanly by 3m wall (cannot tunnel or step over high wall)");
+
+    /* Walk diagonally (+X, -Z) along wall -> Z stays blocked, X slides smoothly > +1.5m */
+    f32 start_x = pl.feet_pos.x;
+    inp.move_fwd   = 1.0f;
+    inp.move_right = 1.0f;
+    for (i32 i = 0; i < 45; i++)
+    {
+        sea::player_move(&pl, &pw, &w, &inp, 0.0166667f);
+    }
+    _check(pl.feet_pos.z >= -2.0f + pl.radius - 0.03f && (pl.feet_pos.x - start_x) > 1.5f,
+           "p1: player slides smoothly sideways along wall without snagging");
+
+    /* 3d. Step-Up over Curb (0.40m <= step_height 0.55m) */
+    sea::world_clear(&w);
+    sea::phys_clear(&pw);
+    u64 h_curb = sea::spawn(&w, mc, (gfx::tex_t *)(0),
+                            vec3_f32(0.0f, 0.20f, -2.5f), vec3_f32(0.0f, 0.0f, 0.0f),
+                            vec3_f32(4.0f, 0.40f, 3.0f), 0xFFFFFFFF);
+    sea::entity_set_collider(sea::entity_get(&w, h_curb), SEA_COL_AABB,
+                             vec3_f32(0.0f, 0.0f, 0.0f), false, SEA_LAYER_WORLD, SEA_LAYER_ALL);
+
+    sea::player_init(&pl, vec3_f32(0.0f, 0.0f, 0.0f));
+    pl.on_ground = true;
+    inp.move_fwd   = 1.0f;
+    inp.move_right = 0.0f;
+    for (i32 i = 0; i < 45; i++)
+    {
+        sea::player_move(&pl, &pw, &w, &inp, 0.0166667f);
+    }
+    _check(pl.on_ground && abs_f32(pl.feet_pos.y - 0.40f) < 0.04f && pl.feet_pos.z < -1.2f,
+           "p1: player climbs 0.40m curb automatically via step-up");
+
+    /* 3e. Crouch & Ceiling Clearance */
+    sea::world_clear(&w);
+    sea::phys_clear(&pw);
+    /* Low beam at y = 1.35..2.35, z = -3..-1 (fits crouching 1.05m, blocks standing 1.75m) */
+    u64 h_beam = sea::spawn(&w, mc, (gfx::tex_t *)(0),
+                            vec3_f32(0.0f, 1.85f, -2.0f), vec3_f32(0.0f, 0.0f, 0.0f),
+                            vec3_f32(4.0f, 1.0f, 2.0f), 0xFFFFFFFF);
+    sea::entity_set_collider(sea::entity_get(&w, h_beam), SEA_COL_AABB,
+                             vec3_f32(0.0f, 0.0f, 0.0f), false, SEA_LAYER_WORLD, SEA_LAYER_ALL);
+
+    sea::player_init(&pl, vec3_f32(0.0f, 0.0f, 0.5f));
+    pl.on_ground = true;
+    inp.crouch     = true;
+    inp.move_fwd   = 1.0f;
+    inp.move_right = 0.0f;
+    for (i32 i = 0; i < 65; i++)
+    {
+        sea::player_move(&pl, &pw, &w, &inp, 0.0166667f);
+    }
+    bool under_beam = (pl.feet_pos.z < -1.2f && pl.feet_pos.z > -2.8f && pl.crouching);
+    /* Release crouch while directly underneath the low beam -> must stay crouched! */
+    inp.crouch   = false;
+    inp.move_fwd = 0.0f;
+    sea::player_move(&pl, &pw, &w, &inp, 0.0166667f);
+    bool stayed_crouched = pl.crouching;
+
+    /* Walk out past the beam -> must stand up automatically! */
+    inp.move_fwd = 1.0f;
+    for (i32 i = 0; i < 60; i++)
+    {
+        sea::player_move(&pl, &pw, &w, &inp, 0.0166667f);
+    }
+    _check(under_beam && stayed_crouched && !pl.crouching && abs_f32(pl.height - pl.stand_height) < 0.02f,
+           "p1: player crouches under low ceiling, stays crouched until clear, then uncrouches");
+
+    /* 3f. Heightfield Hook + Slope Limit + Camera Sync */
+    sea::world_clear(&w);
+    sea::phys_clear(&pw);
+    _p1_hf_ctx_t hf;
+    hf.base_y = 0.0f;
+    hf.slope  = 0.35f; // ~19.3 deg gentle walkable ramp (normal.y ~ 0.94 >= 0.707)
+    sea::phys_set_heightfield(&pw, (u8 *)&_p1_height_ramp, (u8 *)&hf);
+
+    sea::player_init(&pl, vec3_f32(0.0f, 0.0f, 0.0f));
+    pl.on_ground = true;
+    inp.crouch   = false;
+    inp.move_fwd = 1.0f;
+    for (i32 i = 0; i < 40; i++)
+    {
+        sea::player_move(&pl, &pw, &w, &inp, 0.0166667f);
+    }
+    _check(pl.on_ground && pl.feet_pos.y > 0.7f,
+           "p1: heightfield callback lets player walk smoothly up gentle 19-deg slope");
+
+    /* Steep 68-deg cliff (slope = 2.5 -> normal.y ~ 0.37 < 0.707): NOT grounded, slides back */
+    hf.slope = 2.5f;
+    sea::player_init(&pl, vec3_f32(0.0f, 5.2f, -2.0f));
+    inp.move_fwd = 0.0f;
+    for (i32 i = 0; i < 20; i++)
+    {
+        sea::player_move(&pl, &pw, &w, &inp, 0.0166667f);
+    }
+    _check(!pl.on_ground && pl.feet_pos.z > -1.95f,
+           "p1: steep heightfield slope (>45 deg) rejects grounding and slides player downhill");
+
+    gfx_camera_f32_t cam;
+    gfx_camera_f32_init(&cam, vec3_f32(0.0f, 0.0f, 0.0f), 65.0f, 1.5f, 0.15f, 100.0f);
+    sea::player_sync_camera(&pl, &cam);
+    _check(abs_f32(cam.pos.y - (pl.feet_pos.y + pl.eye_height)) < 0.001f,
+           "p1: player_sync_camera aligns camera eye height to feet_pos + eye_height");
+
+    sea::phys_shutdown(&pw);
+    sea::world_shutdown(&w);
+    sea::mesh_free(mc);
+}
+
+/* ---- 4. Shared Runtime Contract, Fixed Accumulator & PHYS Scene IO ---- */
+
+void _test_p1_runtime_and_scene_io()
+{
+    _section("P1: GAME HOOKS RUNTIME, DEFAULT WALKER & PHYS SCENE ROUND-TRIP");
+
+    sea::world_t w;
+    sea::world_init(&w, 32);
+    w.ground_y = 0.0f;
+
+    gfx_camera_f32_t cam;
+    gfx_camera_f32_init(&cam, vec3_f32(0.0f, 4.0f, 0.0f), 65.0f, 1.5f, 0.15f, 100.0f);
+
+    /* Custom hooks + fixed-timestep accumulator */
+    _p1_hook_ctx_t hctx;
+    c::memset((u8 *)&hctx, 0, sizeof(_p1_hook_ctx_t));
+
+    sea::game_hooks_t hooks;
+    hooks.on_init         = (u8 *)&_p1_hook_init;
+    hooks.on_update       = (u8 *)&_p1_hook_update;
+    hooks.on_fixed_update = (u8 *)&_p1_hook_fixed;
+    hooks.on_hud          = (u8 *)&_p1_hook_hud;
+    hooks.on_shutdown     = (u8 *)&_p1_hook_shutdown;
+    hooks.user_ctx        = (u8 *)&hctx;
+
+    sea::register_game_hooks(&hooks);
+    sea::game_hooks_t active = sea::get_active_hooks();
+    _check(active.on_init == hooks.on_init && active.user_ctx == hooks.user_ctx,
+           "p1: register_game_hooks / get_active_hooks hot-load slot works");
+
+    sea::runtime_t rt;
+    _check(sea::runtime_init(&rt, &w, (sea::phys_world_t *)(0),
+                             (asset_mgr_t *)(0), (aot_mixer_t *)(0),
+                             (sea::renderer_t *)(0), &cam,
+                             (sea::game_hooks_t *)(0), 0.02f, true),
+           "p1: runtime_init with registered hooks");
+    _check(hctx.init_cnt == 1, "p1: on_init invoked once on runtime_init");
+
+    /* Step 0.065s at fixed_dt=0.02s -> 3 fixed ticks + 1 update */
+    sea::runtime_step(&rt, 0.065f);
+    _check(hctx.fixed_cnt == 3 && hctx.update_cnt == 1 && rt.fixed_ticks == 3,
+           "p1: fixed-timestep accumulator ran exact 3 fixed ticks & 1 update");
+
+    canvas_t dummy_cv;
+    c::memset((u8 *)&dummy_cv, 0, sizeof(canvas_t));
+    sea::runtime_draw_hud(&rt, &dummy_cv, 10, 20, 640, 480);
+    _check(hctx.hud_cnt == 1 && hctx.last_vp_w == 640 && hctx.last_vp_h == 480,
+           "p1: runtime_draw_hud passed exact viewport rect to on_hud");
+
+    sea::runtime_shutdown(&rt);
+    _check(hctx.shut_cnt == 1 && !rt.initialized, "p1: runtime_shutdown invoked on_shutdown & cleaned up");
+
+    /* Clear registered hooks -> reverts to built-in default grounded walker */
+    sea::clear_registered_hooks();
+    input::reset();
+    gfx_camera_f32_init(&cam, vec3_f32(0.0f, 5.0f, 0.0f), 65.0f, 1.5f, 0.15f, 100.0f);
+    _check(sea::runtime_init(&rt, &w, (sea::phys_world_t *)(0),
+                             (asset_mgr_t *)(0), (aot_mixer_t *)(0),
+                             (sea::renderer_t *)(0), &cam,
+                             (sea::game_hooks_t *)(0), 0.0166667f, true),
+           "p1: runtime_init with default_walker_hooks");
+    for (i32 f = 0; f < 90; f++)
+    {
+        sea::runtime_step(&rt, 0.0166667f);
+    }
+    _check(rt.player.on_ground && abs_f32(rt.player.feet_pos.y) < 0.03f &&
+           abs_f32(cam.pos.y - rt.player.eye_offset_stand) < 0.05f,
+           "p1: default_walker_hooks lands player & camera on ground (not noclip)");
+    sea::runtime_shutdown(&rt);
+
+    /* PHYS line round-trip in scene_serialize / scene_deserialize */
+    sea::world_clear(&w);
+    u64 eh = sea::spawn_asset(&w, 0, 0,
+                              vec3_f32(1.0f, 2.0f, 3.0f),
+                              vec3_f32(0.0f, 0.0f, 0.0f),
+                              vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+    sea::entity_t *e = sea::entity_get(&w, eh);
+    sea::entity_set_collider(e, SEA_COL_CAPSULE, vec3_f32(0.45f, 1.15f, 0.0f),
+                             true, SEA_LAYER_TRIGGER, SEA_LAYER_PLAYER);
+    sea::entity_set_dynamic(e, true, 4.5f, 0.35f, 0.6f);
+
+    u32 slen = 0;
+    u8 *sbuf = sea::scene_serialize(&w, &cam, &slen);
+    _check(sbuf != (u8 *)(0) && slen > 40, "p1: scene_serialize with PHYS line");
+
+    sea::world_t w2;
+    sea::world_init(&w2, 16);
+    _check(sea::scene_deserialize(&w2, &cam, sbuf, slen), "p1: scene_deserialize PHYS round-trip");
+    c::free(sbuf);
+
+    u64 eh2 = ((u64)w2.ents.gen[1] << 32) | 1;
+    sea::entity_t *e2 = sea::entity_get(&w2, eh2);
+    _check(e2->col_shape == SEA_COL_CAPSULE &&
+           e2->is_trigger == 1 &&
+           e2->is_dynamic == 1 &&
+           e2->col_layer == SEA_LAYER_TRIGGER &&
+           e2->col_mask == SEA_LAYER_PLAYER &&
+           abs_f32(e2->col_extents.x - 0.45f) < 0.01f &&
+           abs_f32(e2->col_extents.y - 1.15f) < 0.01f &&
+           abs_f32(e2->mass - 4.5f) < 0.02f &&
+           abs_f32(e2->restitution - 0.6f) < 0.02f,
+           "p1: PHYS collider/trigger/dynamic/layer/mask/extents/mass/restitution preserved across scene_io");
+
+    sea::world_shutdown(&w2);
+    sea::world_shutdown(&w);
+}
+
+_test_p1_spatial_raycast_overlap();
+_test_p1_dynamic_and_triggers();
+_test_p1_grounded_player();
+_test_p1_runtime_and_scene_io();
+
+_mod_end();

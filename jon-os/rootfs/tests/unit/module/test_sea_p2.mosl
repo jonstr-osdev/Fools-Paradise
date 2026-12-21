@@ -1,0 +1,481 @@
+// test_sea_p2.mosl -- Phase 2 Endless World, Terrain, Chunks, Sky, Blend/Cutout, Particles, Viewmodel, Hierarchy/Anim
+#include "/tests/unit/module/harness.mosl"
+#include "/lib/sea/sea.mosl"
+
+_mod_start("SEA PHASE 2 WORLD & RENDER");
+
+/* ---- Callbacks (defined before callers per MOSL single-pass JIT) ---- */
+
+void _p2_road_flatten_cb(u8 *ctx_raw, sea::terrain_flatten_query_t *q)
+{
+    if (!q)
+    {
+        return;
+    }
+    /* Flat road strip along X=0 (width 6m) at elevation 2.0 */
+    f32 ax = abs_f32(q->x);
+    if (ax <= 3.0f)
+    {
+        q->out_h      = 2.0f;
+        q->out_weight = 1.0f;
+    }
+    else if (ax < 6.0f)
+    {
+        q->out_h      = 2.0f;
+        q->out_weight = 1.0f - (ax - 3.0f) / 3.0f;
+    }
+}
+
+struct _p2_chunk_ctx_t {
+    u32 loaded_cnt;
+    u32 unloaded_cnt;
+    sea::mesh_t *cube;
+};
+
+void _p2_chunk_load(u8 *ctx_raw, sea::chunk_event_t *ev)
+{
+    _p2_chunk_ctx_t *ctx = (_p2_chunk_ctx_t *)ctx_raw;
+    if (!ctx || !ev || !ev->world)
+    {
+        return;
+    }
+    ctx->loaded_cnt++;
+    vec3_f32_t pos = vec3_f32((f32)ev->cx * ev->mgr->chunk_size + 4.0f - ev->mgr->origin_offset.x,
+                              1.0f,
+                              (f32)ev->cz * ev->mgr->chunk_size + 4.0f - ev->mgr->origin_offset.z);
+    u64 eh = sea::spawn(ev->world, ctx->cube, (gfx::tex_t *)(0),
+                        pos, vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+    sea::chunk_track_entity(ev->slot, eh);
+}
+
+void _p2_chunk_unload(u8 *ctx_raw, sea::chunk_event_t *ev)
+{
+    _p2_chunk_ctx_t *ctx = (_p2_chunk_ctx_t *)ctx_raw;
+    if (ctx)
+    {
+        ctx->unloaded_cnt++;
+    }
+}
+
+/* ---- 1. Deterministic PRNG & 2D Noise ---- */
+
+void _test_p2_procgen()
+{
+    _section("P2: PROCGEN PRNG, COORD HASH & 2D NOISE");
+
+    sea::rng_t r1;
+    sea::rng_t r2;
+    sea::rng_seed_chunk(&r1, 1337, -3, 7, 42);
+    sea::rng_seed_chunk(&r2, 1337, -3, 7, 42);
+    bool match = true;
+    for (i32 i = 0; i < 16; i++)
+    {
+        if (sea::rng_u32(&r1) != sea::rng_u32(&r2))
+        {
+            match = false;
+        }
+    }
+    _check(match, "p2: rng_seed_chunk produces bit-identical streams for same (seed,cx,cz,salt)");
+
+    sea::rng_t r3;
+    sea::rng_seed_chunk(&r3, 1337, -3, 8, 42);
+    _check(sea::rng_u32(&r1) != sea::rng_u32(&r3), "p2: adjacent chunk seeds diverge cleanly");
+
+    bool roll_ok = true;
+    for (i32 i = 0; i < 32; i++)
+    {
+        i32 d = sea::rng_roll(&r1, 20);
+        if (d < 1 || d > 20)
+        {
+            roll_ok = false;
+        }
+    }
+    _check(roll_ok, "p2: rng_roll(20) stays strictly in 1..20");
+
+    f32 vn = sea::value_noise_2d(99, 12.34f, -56.78f);
+    f32 gn = sea::grad_noise_2d(99, 12.34f, -56.78f);
+    f32 fb = sea::fbm_2d(99, 12.34f, -56.78f, 4);
+    f32 rf = sea::ridged_fbm_2d(99, 12.34f, -56.78f, 4);
+    _check(vn >= 0.0f && vn <= 1.0f && gn >= -1.0f && gn <= 1.0f &&
+           fb >= -1.0f && fb <= 1.0f && rf >= 0.0f && rf <= 1.0f,
+           "p2: value/grad/fbm/ridged 2D noise outputs within canonical bounds");
+    _check(abs_f32(sea::fbm_2d(99, 12.34f, -56.78f, 4) - fb) < 0.0001f,
+           "p2: fbm_2d is deterministic");
+
+    f32 f1 = 0.0f;
+    f32 f2 = 0.0f;
+    u64 cid1 = 0;
+    u64 cid2 = 0;
+    sea::voronoi_2d(99, 4.25f, -9.75f, &f1, &f2, &cid1);
+    sea::voronoi_2d(99, 4.25f, -9.75f, &f1, &f2, &cid2);
+    _check(f1 >= 0.0f && f2 >= f1 && cid1 == cid2 && cid1 != 0,
+           "p2: voronoi_2d satisfies 0 <= F1 <= F2 with deterministic cell_id");
+}
+
+/* ---- 2. Terrain, Pads, Batching, LOD & Physics Binding ---- */
+
+void _test_p2_terrain_and_mesh_tools()
+{
+    _section("P2: TERRAIN HEIGHTFIELD, PADS, BATCHING, LOD & PHYSICS");
+
+    sea::terrain_t ter;
+    _check(sea::terrain_init(&ter, 2026, 32.0f, 8, 0.03f, 6.0f, 1.0f, 4), "p2: terrain_init");
+
+    f32 h_base = sea::terrain_height_at(&ter, 15.0f, -20.0f);
+    vec3_f32_t nrm = sea::terrain_normal_at(&ter, 15.0f, -20.0f);
+    _check(abs_f32(vec3_f32_length(nrm) - 1.0f) < 0.02f && nrm.y > 0.3f,
+           "p2: terrain_normal_at returns normalized upward vector");
+
+    /* Circular flat building pad at (15, -20) target_y = 4.5 */
+    _check(sea::terrain_add_pad(&ter, 15.0f, -20.0f, 5.0f, 4.0f, 4.5f), "p2: terrain_add_pad");
+    _check(abs_f32(sea::terrain_height_at(&ter, 15.0f, -20.0f) - 4.5f) < 0.001f,
+           "p2: building pad flattens terrain to exact target_y");
+
+    /* Custom road flatten callback along X=0 -> elevation 2.0 */
+    sea::terrain_set_flatten_callback(&ter, (u8 *)&_p2_road_flatten_cb, (u8 *)(0));
+    _check(abs_f32(sea::terrain_height_at(&ter, 0.0f, 40.0f) - 2.0f) < 0.001f,
+           "p2: custom road flatten callback overrides terrain elevation cleanly");
+    _check(abs_f32(h_base) < 100.0f, "p2: baseline terrain height finite");
+
+    sea::mesh_t *cm = sea::terrain_build_chunk_mesh(&ter, 0, 0, 0.25f);
+    _check(cm != (sea::mesh_t *)(0) && cm->tri_count == 128,
+           "p2: terrain_build_chunk_mesh generates exact grid_res*grid_res*2 triangles");
+    sea::mesh_free(cm);
+
+    /* Bind terrain to Phase 1 physics and land grounded player on flattened pad */
+    sea::world_t w;
+    sea::phys_world_t pw;
+    sea::world_init(&w, 16);
+    sea::phys_init(&pw, 4.0f);
+    sea::terrain_bind_physics(&ter, &pw);
+
+    sea::player_t pl;
+    sea::player_init(&pl, vec3_f32(15.0f, 8.0f, -20.0f));
+    sea::player_input_t inp;
+    c::memset((u8 *)&inp, 0, sizeof(sea::player_input_t));
+    for (i32 i = 0; i < 90; i++)
+    {
+        sea::player_move(&pl, &pw, &w, &inp, 0.0166667f);
+    }
+    _check(pl.on_ground && abs_f32(pl.feet_pos.y - 4.5f) < 0.04f,
+           "p2: terrain_bind_physics lands grounded player accurately on heightfield pad");
+
+    sea::phys_shutdown(&pw);
+    sea::world_shutdown(&w);
+    sea::terrain_shutdown(&ter);
+
+    /* Mesh batching & LOD simplification */
+    sea::mesh_t *batch = sea::mesh_new(40);
+    sea::mesh_t *cube  = sea::mesh_cube();
+    for (i32 i = 0; i < 3; i++)
+    {
+        mat4_f32_t xf;
+        mat4_f32_trs(&xf, vec3_f32((f32)i * 4.0f, 0.0f, 0.0f),
+                     vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f));
+        sea::mesh_append_transformed(batch, cube, &xf, 0xFFFFFFFF);
+    }
+    _check(batch->tri_count == 36 && batch->bounds.max.x > 8.4f,
+           "p2: mesh_append_transformed batches 3 cubes into single mesh with updated bounds");
+
+    sea::mesh_t *sph = sea::mesh_sphere(16, 12);
+    sea::mesh_t *lod = sea::mesh_make_lod(sph, 0.25f);
+    _check(lod != (sea::mesh_t *)(0) && lod->tri_count > 0 && lod->tri_count < sph->tri_count,
+           "p2: mesh_make_lod reduces sphere triangle count cleanly");
+
+    sea::mesh_free(lod);
+    sea::mesh_free(sph);
+    sea::mesh_free(batch);
+    sea::mesh_free(cube);
+}
+
+/* ---- 3. Endless Chunk Ring Streamer, Origin Rebasing & Delta Store ---- */
+
+void _test_p2_chunks_rebase_deltas()
+{
+    _section("P2: CHUNK STREAMER, ORIGIN REBASING & DELTA STORE");
+
+    sea::world_t w;
+    sea::world_init(&w, 32);
+    sea::mesh_t *mc = sea::mesh_cube();
+
+    sea::chunk_mgr_t cm;
+    _check(sea::chunks_init(&cm, 32.0f, 1, 4), "p2: chunks_init radius=1 (3x3 ring)");
+
+    _p2_chunk_ctx_t ctx;
+    ctx.loaded_cnt   = 0;
+    ctx.unloaded_cnt = 0;
+    ctx.cube         = mc;
+    sea::chunks_set_callbacks(&cm, (u8 *)&_p2_chunk_load, (u8 *)&_p2_chunk_unload, (u8 *)&ctx);
+
+    /* Budgeted load: 4 + 4 + 1 = 9 chunks */
+    u32 l1 = sea::chunks_update(&cm, &w, vec3_f32(0.0f, 0.0f, 0.0f));
+    u32 l2 = sea::chunks_update(&cm, &w, vec3_f32(0.0f, 0.0f, 0.0f));
+    u32 l3 = sea::chunks_update(&cm, &w, vec3_f32(0.0f, 0.0f, 0.0f));
+    _check(l1 == 4 && l2 == 4 && l3 == 1 && cm.active_count == 9 && w.ents.count == 9,
+           "p2: budgeted chunk streaming loaded 3x3 ring (9 chunks, 9 tracked entities)");
+
+    /* Move focus far away -> all 9 old chunks unload & despawn cleanly, 9 new chunks load */
+    for (i32 k = 0; k < 4; k++)
+    {
+        sea::chunks_update(&cm, &w, vec3_f32(320.0f, 0.0f, 0.0f));
+    }
+    _check(ctx.unloaded_cnt == 9 && cm.active_count == 9 && w.ents.count == 9 &&
+           sea::chunks_find(&cm, 10, 0) != (sea::chunk_slot_t *)(0) &&
+           sea::chunks_find(&cm, 0, 0) == (sea::chunk_slot_t *)(0),
+           "p2: streaming unloaded old chunks & auto-despawned entities with zero leaks");
+
+    /* Floating-point origin rebasing preserves global coordinates */
+    gfx_camera_f32_t cam;
+    gfx_camera_f32_init(&cam, vec3_f32(320.0f, 2.0f, 0.0f), 65.0f, 1.5f, 0.15f, 100.0f);
+    sea::player_t pl;
+    sea::player_init(&pl, vec3_f32(320.0f, 0.0f, 0.0f));
+    vec3_f32_t global_before = sea::chunks_local_to_global(&cm, pl.feet_pos);
+    bool rebased = sea::chunks_rebase_origin(&cm, &w, &cam, &pl, 256.0f);
+    vec3_f32_t global_after  = sea::chunks_local_to_global(&cm, pl.feet_pos);
+    _check(rebased && abs_f32(pl.feet_pos.x) < 32.0f && abs_f32(cam.pos.x) < 32.0f &&
+           abs_f32(global_after.x - global_before.x) < 0.01f,
+           "p2: origin rebasing resets local coords near 0 while keeping global coords exact");
+
+    /* Persistent per-chunk delta store */
+    _check(sea::delta_store_set(&cm.deltas, 10, 0, 7, 1, 99, 0.5f, 0x3), "p2: delta_store_set");
+    sea::chunk_delta_t d_out;
+    _check(sea::delta_store_get(&cm.deltas, 10, 0, 7, 1, &d_out) &&
+           d_out.val_i == 99 && abs_f32(d_out.val_f - 0.5f) < 0.001f && d_out.flags == 0x3,
+           "p2: delta_store_get retrieves persistent chunk mutation");
+    sea::delta_store_set(&cm.deltas, 10, 0, 7, 1, 123, 1.25f, 0x7);
+    _check(sea::delta_store_get(&cm.deltas, 10, 0, 7, 1, &d_out) && d_out.val_i == 123 && cm.deltas.count == 1,
+           "p2: delta_store_set updates existing key in place");
+    _check(sea::delta_store_remove(&cm.deltas, 10, 0, 7, 1) && cm.deltas.count == 0,
+           "p2: delta_store_remove deletes entry cleanly");
+
+    sea::chunks_shutdown(&cm, &w);
+    _check(w.ents.count == 0, "p2: chunks_shutdown despawns all active chunk entities cleanly");
+    sea::world_shutdown(&w);
+    sea::mesh_free(mc);
+}
+
+/* ---- 4. Sky Dome, Clock, Cutout/Alpha/Additive, Billboards, Particles, Viewmodel, Hierarchy/Anim ---- */
+
+void _test_p2_render_sky_particles_hierarchy()
+{
+    _section("P2: SKY DOME, CUTOUT/ALPHA/ADDITIVE, PARTICLES, VIEWMODEL, HIERARCHY");
+
+    /* 4a. Time-of-day clock + pitch-aware sky dome */
+    sea::clock_t clk;
+    sea::clock_init(&clk, 22.0f, 1.0f, 1, 5);
+    _check(sea::clock_hour(&clk) == 22 && sea::clock_is_night(&clk), "p2: clock starts at 22:00 (night)");
+    u32 days = sea::clock_advance_minutes(&clk, 840.0f); // +14h -> Day 2, 12:00 (noon)
+    _check(days == 1 && clk.day == 2 && sea::clock_hour(&clk) == 12 && !sea::clock_is_night(&clk),
+           "p2: clock_advance_minutes wraps midnight to Day 2 12:00 (day)");
+
+    sea::sky_state_t sky_day;
+    sea::sky_state_t sky_night;
+    c::memset((u8 *)&sky_day, 0, sizeof(sea::sky_state_t));
+    c::memset((u8 *)&sky_night, 0, sizeof(sea::sky_state_t));
+    sea::sky_eval_clock(&sky_day, &clk);
+    sea::clock_init(&clk, 1.0f, 1.0f, 2, 6);
+    sea::sky_eval_clock(&sky_night, &clk);
+    _check(sky_day.sun_strength > 0.8f && sky_day.star_alpha < 0.01f &&
+           sky_night.sun_strength < 0.15f && sky_night.star_alpha > 0.9f,
+           "p2: sky_eval_clock transitions sun_strength & star_alpha cleanly between noon and night");
+
+    sea::renderer_t r;
+    _check(sea::renderer_init(&r, 96, 64), "p2: renderer_init");
+    gfx_camera_f32_t cam;
+    gfx_camera_f32_init(&cam, vec3_f32(0.0f, 2.0f, 0.0f), 65.0f, 96.0f / 64.0f, 0.15f, 100.0f);
+    gfx_camera_f32_rotate(&cam, 0.0f, 0.85f); // look up toward zenith
+    sea::renderer_render_sky_dome(&r, &cam, &sky_day);
+    u32 px_up = r.color_buf[32 * 96 + 48];
+
+    gfx_camera_f32_init(&cam, vec3_f32(0.0f, 2.0f, 0.0f), 65.0f, 96.0f / 64.0f, 0.15f, 100.0f);
+    gfx_camera_f32_rotate(&cam, 0.0f, -0.85f); // look down toward nadir
+    sea::renderer_render_sky_dome(&r, &cam, &sky_day);
+    u32 px_dn = r.color_buf[32 * 96 + 48];
+    _check(px_up != px_dn && ((px_up & 0xFF) > (px_dn & 0xFF)),
+           "p2: pitch-aware sky dome shifts center pixel from blue zenith to darker nadir");
+
+    /* 4b. Alpha-cutout, Alpha-blend, Additive-blend + SIMD/SMP parity */
+    gfx::tex_t *t_cut = gfx::tex_new(16, 16);
+    for (u32 y = 0; y < 16; y++)
+    {
+        for (u32 x = 0; x < 16; x++)
+        {
+            /* Left half opaque green, right half alpha=0 transparent */
+            t_cut->pixels[y * 16 + x] = (x < 8) ? 0xFF20E020 : 0x00000000;
+        }
+    }
+
+    sea::mesh_t *mc = sea::mesh_cube();
+    sea::world_t w;
+    sea::world_init(&w, 32);
+    w.sync_env     = 1;
+    w.sky_top      = 0xFF000000;
+    w.sky_bot      = 0xFF000000;
+    w.sun_dir      = vec3_f32(0.0f, 0.0f, 1.0f);
+    w.sun_strength = 0.0f;
+    w.ambient      = 1.0f;
+    w.fog_enabled  = 0;
+
+    /* Red opaque wall behind at z = -4 */
+    sea::spawn(&w, mc, (gfx::tex_t *)(0),
+               vec3_f32(0.0f, 0.0f, -4.5f), vec3_f32(0.0f, 0.0f, 0.0f),
+               vec3_f32(6.0f, 6.0f, 1.0f), 0xFFE02020);
+    /* Alpha-cutout quad in front at z = -2.2 */
+    u64 h_cut = sea::spawn(&w, mc, t_cut,
+                           vec3_f32(0.0f, 0.0f, -2.5f), vec3_f32(0.0f, 0.0f, 0.0f),
+                           vec3_f32(2.0f, 2.0f, 0.2f), 0xFFFFFFFF);
+    sea::entity_set_blend(sea::entity_get(&w, h_cut), SEA_BLEND_CUTOUT, 255);
+
+    gfx_camera_f32_init(&cam, vec3_f32(0.0f, 0.0f, 0.0f), 60.0f, 96.0f / 64.0f, 0.15f, 100.0f);
+    r.use_simd = false;
+    r.use_smp  = false;
+    sea::render_world(&r, &w, &cam);
+    u32 px_left  = r.color_buf[32 * 96 + 38]; // opaque green left half of cutout
+    u32 px_right = r.color_buf[32 * 96 + 58]; // transparent right half -> reveals red wall behind
+    _check(((px_left >> 8) & 0xFF) > 150 && ((px_right >> 16) & 0xFF) > 150 && ((px_right >> 8) & 0xFF) < 60,
+           "p2: SEA_BLEND_CUTOUT renders opaque texels and discards alpha<128 revealing background wall");
+
+    /* Translucent alpha & additive billboards over red wall + SIMD/SMP parity */
+    sea::world_clear(&w);
+    sea::spawn(&w, mc, (gfx::tex_t *)(0),
+               vec3_f32(0.0f, 0.0f, -4.5f), vec3_f32(0.0f, 0.0f, 0.0f),
+               vec3_f32(8.0f, 8.0f, 1.0f), 0xFFC00000);
+    u64 h_alp = sea::spawn(&w, mc, (gfx::tex_t *)(0),
+                           vec3_f32(-0.8f, 0.0f, -2.5f), vec3_f32(0.0f, 0.0f, 0.0f),
+                           vec3_f32(1.2f, 2.0f, 0.2f), 0xFF0000C0);
+    sea::entity_set_blend(sea::entity_get(&w, h_alp), SEA_BLEND_ALPHA, 128);
+    u64 h_add = sea::spawn(&w, mc, (gfx::tex_t *)(0),
+                           vec3_f32(0.8f, 0.0f, -2.5f), vec3_f32(0.0f, 0.0f, 0.0f),
+                           vec3_f32(1.2f, 2.0f, 0.2f), 0xFF00C000);
+    sea::entity_set_blend(sea::entity_get(&w, h_add), SEA_BLEND_ADDITIVE, 255);
+
+    r.use_simd = false;
+    r.use_smp  = false;
+    sea::render_world(&r, &w, &cam);
+    u32 px_a = r.color_buf[32 * 96 + 28]; // 50% blue over red -> purple (both R & B visible)
+    u32 px_d = r.color_buf[32 * 96 + 68]; // additive green over red -> bright yellow (high R & G)
+    _check(((px_a >> 16) & 0xFF) > 60 && (px_a & 0xFF) > 60,
+           "p2: SEA_BLEND_ALPHA blends translucent blue over opaque red wall");
+    _check(((px_d >> 16) & 0xFF) > 150 && ((px_d >> 8) & 0xFF) > 150,
+           "p2: SEA_BLEND_ADDITIVE sums green over red wall into bright yellow");
+
+    u32 *ref = (u32 *)c::malloc(96 * 64 * 4);
+    c::memcpy((u8 *)ref, (u8 *)r.color_buf, 96 * 64 * 4);
+    r.use_simd = true;
+    r.use_smp  = true;
+    sea::render_world(&r, &w, &cam);
+    _check(c::memcmp((u8 *)ref, (u8 *)r.color_buf, 96 * 64 * 4) == 0,
+           "p2: translucent/additive pass matches SIMD+SMP vs Scalar pixel-for-pixel");
+    c::free((u8 *)ref);
+
+    /* 4c. First-person viewmodel near-pass (renders over closer world wall after depth clear) */
+    sea::world_clear(&w);
+    sea::spawn(&w, mc, (gfx::tex_t *)(0),
+               vec3_f32(0.0f, 0.0f, -2.0f), vec3_f32(0.0f, 0.0f, 0.0f),
+               vec3_f32(6.0f, 6.0f, 0.2f), 0xFFCC2020); // close red wall
+    sea::render_world(&r, &w, &cam);
+    sea::renderer_begin_viewmodel_pass(&r);
+    mat4_f32_t vp;
+    mat4_f32_t vm_m;
+    gfx_camera_f32_get_vp(&cam, &vp);
+    mat4_f32_trs(&vm_m, vec3_f32(0.0f, 0.0f, -3.5f), vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(0.8f, 0.8f, 0.8f));
+    sea::renderer_submit_mesh_mat(&r, mc, &vm_m, &vp, cam.pos, (gfx::tex_t *)(0), 0xFF20EE40, 0.0f, 16.0f, 0.0f);
+    sea::renderer_flush(&r);
+    u32 px_vm_ctr = r.color_buf[32 * 96 + 48];
+    u32 px_vm_bg  = r.color_buf[4 * 96 + 4];
+    _check(((px_vm_ctr >> 8) & 0xFF) > 160 && ((px_vm_bg >> 16) & 0xFF) > 140,
+           "p2: renderer_begin_viewmodel_pass draws viewmodel over close wall while preserving color_buf");
+
+    /* 4d. Particle pool + billboard submit + expiration */
+    sea::particle_sys_t ps;
+    sea::rng_t prng;
+    sea::rng_seed(&prng, 777);
+    _check(sea::particles_init(&ps, 32), "p2: particles_init");
+    u32 em = sea::particles_emit_burst(&ps, &prng, vec3_f32(0.0f, 0.0f, -3.0f), 12,
+                                       1.0f, 3.0f, vec3_f32(0.0f, -5.0f, 0.0f),
+                                       0.3f, 0.05f, 0.2f, 0.5f, 0xFFFFAA33, 0xFF441100);
+    _check(em == 12 && ps.pool.count == 12, "p2: particles_emit_burst spawned 12 particles");
+    sea::particles_update(&ps, 0.1f);
+    sea::renderer_begin(&r, 0xFF000000, 0xFF000000);
+    sea::particles_submit(&ps, &r, &vp, &cam);
+    sea::renderer_flush(&r);
+    _check(r.blend_count > 0 && r.tris_drawn > 0, "p2: particles_submit queued & drew billboard particles");
+    sea::particles_update(&ps, 1.0f);
+    _check(ps.pool.count == 0, "p2: expired particles cleanly reclaimed back to pool");
+    sea::particles_shutdown(&ps);
+
+    /* 4e. Scene hierarchy, cycle rejection, procedural limb anim & scene_io round-trip */
+    sea::world_clear(&w);
+    u64 h_root = sea::spawn_asset(&w, 0, 0, vec3_f32(10.0f, 0.0f, 0.0f),
+                                  vec3_f32(0.0f, HALF_PI_F32, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+    sea::entity_set_name(sea::entity_get(&w, h_root), "ActorRoot");
+    u64 h_leg_l = sea::spawn_asset(&w, 0, 0, vec3_f32(0.0f, 0.0f, 1.0f),
+                                   vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+    sea::entity_set_name(sea::entity_get(&w, h_leg_l), "LegL");
+    sea::entity_get(&w, h_leg_l)->limb_role = SEA_LIMB_LEG_L;
+    u64 h_leg_r = sea::spawn_asset(&w, 0, 0, vec3_f32(0.0f, 0.0f, -1.0f),
+                                   vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+    sea::entity_set_name(sea::entity_get(&w, h_leg_r), "LegR");
+    sea::entity_get(&w, h_leg_r)->limb_role = SEA_LIMB_LEG_R;
+
+    _check(sea::entity_set_parent(&w, h_leg_l, h_root) && sea::entity_set_parent(&w, h_leg_r, h_root),
+           "p2: entity_set_parent links children to ActorRoot");
+    _check(!sea::entity_set_parent(&w, h_root, h_leg_l) && !sea::entity_set_parent(&w, h_root, h_root),
+           "p2: entity_set_parent rejects self-parenting and hierarchy cycles");
+
+    sea::world_update_transforms(&w);
+    vec3_f32_t wp_l = sea::entity_world_pos(&w, h_leg_l);
+    /* Local (0,0,1) rotated +90 deg around Y -> (+1,0,0), plus root (10,0,0) -> (11,0,0) */
+    _check(abs_f32(wp_l.x - 11.0f) < 0.05f && abs_f32(wp_l.z) < 0.05f,
+           "p2: world_update_transforms resolves parent*local hierarchy matrix accurately");
+
+    sea::anim_apply_hierarchy(&w, h_root, HALF_PI_F32, 1.0f);
+    f32 rx_l = sea::entity_get(&w, h_leg_l)->rot.x;
+    f32 rx_r = sea::entity_get(&w, h_leg_r)->rot.x;
+    _check(rx_l > 0.4f && rx_r < -0.4f && abs_f32(rx_l + rx_r) < 0.01f,
+           "p2: anim_apply_hierarchy counter-swings left & right legs procedurally");
+
+    /* Round-trip PARENT, BLEND & LIMB through scene_io */
+    sea::entity_set_blend(sea::entity_get(&w, h_leg_l), SEA_BLEND_ALPHA, 180);
+    u32 slen = 0;
+    u8 *sbuf = sea::scene_serialize(&w, &cam, &slen);
+    sea::world_t w2;
+    sea::world_init(&w2, 16);
+    _check(sbuf != (u8 *)(0) && sea::scene_deserialize(&w2, &cam, sbuf, slen),
+           "p2: scene_io round-trips hierarchy + blend + limb_role");
+    c::free(sbuf);
+
+    bool found_parented = false;
+    for (u32 i = 1; i < w2.ents.top; i++)
+    {
+        if ((w2.ents.gen[i] & 1) == 0)
+        {
+            continue;
+        }
+        sea::entity_t *e = (sea::entity_t *)pool_at(&w2.ents, i);
+        if (c::strcmp(&e->name[0], "LegL") == 0 &&
+            e->parent_h != 0 &&
+            sea::entity_valid(&w2, e->parent_h) &&
+            c::strcmp(&sea::entity_get(&w2, e->parent_h)->name[0], "ActorRoot") == 0 &&
+            e->blend_mode == SEA_BLEND_ALPHA &&
+            e->alpha_255 == 180 &&
+            e->limb_role == SEA_LIMB_LEG_L)
+        {
+            found_parented = true;
+        }
+    }
+    _check(found_parented, "p2: deserialized child preserved PARENT link, BLEND, and LIMB role");
+
+    sea::world_shutdown(&w2);
+    sea::world_shutdown(&w);
+    sea::renderer_shutdown(&r);
+    sea::mesh_free(mc);
+    gfx::tex_free(t_cut);
+}
+
+_test_p2_procgen();
+_test_p2_terrain_and_mesh_tools();
+_test_p2_chunks_rebase_deltas();
+_test_p2_render_sky_particles_hierarchy();
+
+_mod_end();

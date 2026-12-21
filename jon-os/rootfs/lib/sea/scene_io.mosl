@@ -205,6 +205,55 @@ u8 *scene_serialize(world_t *w, gfx_camera_f32_t *cam, u32 *out_len)
         _sbuf_f32(&sb, cam->fov_deg); _sbuf_append(&sb, "\n");
     }
 
+    /* Emit file/doc-backed asset declarations so custom scenes reload without hardcoded lists */
+    if (w->assets && w->assets->pool.slots)
+    {
+        for (u32 i = 1; i < w->assets->pool.top; i++)
+        {
+            if ((w->assets->pool.gen[i] & 1) == 0)
+            {
+                continue;
+            }
+            asset_t *a = (asset_t *)pool_at(&w->assets->pool, i);
+            if ((a->flags & ASSET_FLAG_PINNED) != 0 || a->src_kind == ASSET_SRC_NONE ||
+                a->name[0] == 0 || a->src_path[0] == 0)
+            {
+                continue;
+            }
+
+            if (a->src_kind == ASSET_SRC_OBJ)
+            {
+                _sbuf_append(&sb, "ASSET_OBJ ");
+                _sbuf_sanitized(&sb, &a->name[0], "mesh");
+                _sbuf_append(&sb, " ");
+                _sbuf_append(&sb, &a->src_path[0]);
+                _sbuf_append(&sb, "\n");
+            }
+            else if (a->src_kind == ASSET_SRC_BMP)
+            {
+                _sbuf_append(&sb, "ASSET_BMP ");
+                _sbuf_sanitized(&sb, &a->name[0], "tex");
+                _sbuf_append(&sb, " ");
+                _sbuf_append(&sb, &a->src_path[0]);
+                _sbuf_append(&sb, "\n");
+            }
+            else if (a->src_kind == ASSET_SRC_WAV)
+            {
+                _sbuf_append(&sb, "ASSET_WAV ");
+                _sbuf_sanitized(&sb, &a->name[0], "sfx");
+                _sbuf_append(&sb, " ");
+                _sbuf_append(&sb, &a->src_path[0]);
+                _sbuf_append(&sb, "\n");
+            }
+            else if (a->src_kind == ASSET_SRC_DOC)
+            {
+                _sbuf_append(&sb, "ASSET_DOC ");
+                _sbuf_sanitized(&sb, &a->name[0], "doc_asset");
+                _sbuf_append(&sb, "\n");
+            }
+        }
+    }
+
     u8 numbuf[32];
     for (u32 i = 1; i < w->ents.top; i++)
     {
@@ -279,6 +328,54 @@ u8 *scene_serialize(world_t *w, gfx_camera_f32_t *cam, u32 *out_len)
         _sbuf_f32(&sb, e->light_dir.z); _sbuf_append(&sb, " ");
         _sbuf_f32(&sb, e->light_spot_deg); _sbuf_append(&sb, "\n");
 
+        c::snprintf(&numbuf[0], 32, "%u %u %u ", (u64)e->col_shape, (u64)e->is_trigger, (u64)e->is_dynamic);
+        _sbuf_append(&sb, "  PHYS ");
+        _sbuf_append(&sb, &numbuf[0]);
+        _sbuf_hex32(&sb, e->col_layer); _sbuf_append(&sb, " ");
+        _sbuf_hex32(&sb, e->col_mask); _sbuf_append(&sb, " ");
+        _sbuf_f32(&sb, e->col_extents.x); _sbuf_append(&sb, " ");
+        _sbuf_f32(&sb, e->col_extents.y); _sbuf_append(&sb, " ");
+        _sbuf_f32(&sb, e->col_extents.z); _sbuf_append(&sb, " ");
+        _sbuf_f32(&sb, e->mass); _sbuf_append(&sb, " ");
+        _sbuf_f32(&sb, e->drag); _sbuf_append(&sb, " ");
+        _sbuf_f32(&sb, e->restitution); _sbuf_append(&sb, "\n");
+
+        if (e->blend_mode != SEA_BLEND_OPAQUE || e->alpha_255 != 255)
+        {
+            c::snprintf(&numbuf[0], 32, "%u %u", (u64)e->blend_mode, (u64)e->alpha_255);
+            _sbuf_append(&sb, "  BLEND ");
+            _sbuf_append(&sb, &numbuf[0]);
+            _sbuf_append(&sb, "\n");
+        }
+
+        if (e->limb_role != 0)
+        {
+            c::snprintf(&numbuf[0], 32, "%u", (u64)e->limb_role);
+            _sbuf_append(&sb, "  LIMB ");
+            _sbuf_append(&sb, &numbuf[0]);
+            _sbuf_append(&sb, "\n");
+        }
+
+        if (e->parent_h != 0 && entity_valid(w, e->parent_h))
+        {
+            entity_t *pe = entity_get(w, e->parent_h);
+            _sbuf_append(&sb, "  PARENT ");
+            _sbuf_sanitized(&sb, &pe->name[0], "none");
+            _sbuf_append(&sb, "\n");
+        }
+
+        for (u8 ki = 0; ki < e->kv_count && ki < SEA_ENT_MAX_KV; ki++)
+        {
+            if (e->kvs[ki].key[0] != 0)
+            {
+                _sbuf_append(&sb, "  KV ");
+                _sbuf_sanitized(&sb, &e->kvs[ki].key[0], "k");
+                _sbuf_append(&sb, " ");
+                _sbuf_sanitized(&sb, &e->kvs[ki].val[0], "_");
+                _sbuf_append(&sb, "\n");
+            }
+        }
+
         _sbuf_append(&sb, "END\n");
     }
 
@@ -318,6 +415,13 @@ bool scene_deserialize(world_t *w, gfx_camera_f32_t *cam, u8 *buf, u32 len)
     bool in_ent = false;
     entity_t cur;
     c::memset((u8 *)&cur, 0, sizeof(entity_t));
+    u8 cur_parent_name[SEA_ENT_NAME_MAX];
+    cur_parent_name[0] = 0;
+
+    u32 pend_cap = 32;
+    u32 pend_cnt = 0;
+    u64 *pend_child = (u64 *)c::calloc((u64)pend_cap, 8);
+    u8  *pend_pname = (u8 *)c::calloc((u64)pend_cap, SEA_ENT_NAME_MAX);
 
     u8 *p = copy;
     while (*p != 0)
@@ -398,6 +502,29 @@ bool scene_deserialize(world_t *w, gfx_camera_f32_t *cam, u8 *buf, u32 len)
                 }
             }
         }
+        else if (c::strcmp(&key[0], "ASSET_WAV") == 0 && w->assets)
+        {
+            u8 aname[48];
+            u8 apath[128];
+            if (_parse_token(&lp, &aname[0], 48) && _parse_token(&lp, &apath[0], 128))
+            {
+                if (assets_id(w->assets, &aname[0]) == 0)
+                {
+                    assets_load_wav(w->assets, &aname[0], &apath[0]);
+                }
+            }
+        }
+        else if (c::strcmp(&key[0], "ASSET_DOC") == 0 && w->assets)
+        {
+            u8 aname[48];
+            if (_parse_token(&lp, &aname[0], 48))
+            {
+                if (assets_id(w->assets, &aname[0]) == 0)
+                {
+                    assets_load_doc(w->assets, &aname[0], 0.01f, true);
+                }
+            }
+        }
         else if (c::strcmp(&key[0], "ENT") == 0)
         {
             c::memset((u8 *)&cur, 0, sizeof(entity_t));
@@ -405,6 +532,7 @@ bool scene_deserialize(world_t *w, gfx_camera_f32_t *cam, u8 *buf, u32 len)
             cur.use_handles = 1;
             cur.scale       = vec3_f32(1.0f, 1.0f, 1.0f);
             cur.color       = 0xFFFFFFFF;
+            cur_parent_name[0] = 0;
             in_ent          = true;
         }
         else if (c::strcmp(&key[0], "END") == 0 && in_ent)
@@ -414,7 +542,29 @@ bool scene_deserialize(world_t *w, gfx_camera_f32_t *cam, u8 *buf, u32 len)
             {
                 entity_t *dst = (entity_t *)pool_get(&w->ents, eh);
                 *dst = cur;
+                if (cur_parent_name[0] != 0 && c::strcmp(&cur_parent_name[0], "none") != 0 && pend_child && pend_pname)
+                {
+                    if (pend_cnt >= pend_cap)
+                    {
+                        u32 ncap = pend_cap * 2;
+                        u64 *nc = (u64 *)c::realloc((u8 *)pend_child, (u64)ncap * 8);
+                        u8  *np = (u8 *)c::realloc(pend_pname, (u64)ncap * SEA_ENT_NAME_MAX);
+                        if (nc && np)
+                        {
+                            pend_child = nc;
+                            pend_pname = np;
+                            pend_cap   = ncap;
+                        }
+                    }
+                    if (pend_cnt < pend_cap)
+                    {
+                        pend_child[pend_cnt] = eh;
+                        _copy_str_n(pend_pname + (u64)pend_cnt * SEA_ENT_NAME_MAX, SEA_ENT_NAME_MAX, &cur_parent_name[0]);
+                        pend_cnt++;
+                    }
+                }
             }
+            cur_parent_name[0] = 0;
             in_ent = false;
         }
         else if (in_ent)
@@ -524,7 +674,94 @@ bool scene_deserialize(world_t *w, gfx_camera_f32_t *cam, u8 *buf, u32 len)
                 cur.light_dir       = vec3_f32(dx, dy, dz);
                 cur.light_spot_deg  = (sd > 1.0f) ? sd : 45.0f;
             }
+            else if (c::strcmp(&key[0], "PHYS") == 0)
+            {
+                u8  cs = (u8)std::parse_i64(&lp);
+                u8  tr = (u8)std::parse_i64(&lp);
+                u8  dy = (u8)std::parse_i64(&lp);
+                u32 cl = _parse_hex32(&lp);
+                u32 cm = _parse_hex32(&lp);
+                f32 ex = std::parse_f32(&lp);
+                f32 ey = std::parse_f32(&lp);
+                f32 ez = std::parse_f32(&lp);
+                f32 ms = std::parse_f32(&lp);
+                f32 dr = std::parse_f32(&lp);
+                f32 rs = std::parse_f32(&lp);
+                cur.col_shape   = cs;
+                cur.is_trigger  = (tr != 0) ? 1 : 0;
+                cur.is_dynamic  = (dy != 0) ? 1 : 0;
+                cur.col_layer   = (cl != 0) ? cl : SEA_LAYER_WORLD;
+                cur.col_mask    = (cm != 0) ? cm : SEA_LAYER_ALL;
+                cur.col_extents = vec3_f32(ex, ey, ez);
+                cur.mass        = clamp_f32((ms > 0.0f) ? ms : 1.0f, 0.05f, 10000.0f);
+                cur.drag        = clamp_f32(dr, 0.0f, 20.0f);
+                cur.restitution = clamp_f32(rs, 0.0f, 0.98f);
+            }
+            else if (c::strcmp(&key[0], "BLEND") == 0)
+            {
+                u8 bm = (u8)std::parse_i64(&lp);
+                i64 av = std::parse_i64(&lp);
+                if (av < 0)
+                {
+                    av = 0;
+                }
+                if (av > 255)
+                {
+                    av = 255;
+                }
+                cur.blend_mode = bm;
+                cur.alpha_255  = (u8)av;
+            }
+            else if (c::strcmp(&key[0], "LIMB") == 0)
+            {
+                cur.limb_role = (u8)std::parse_i64(&lp);
+            }
+            else if (c::strcmp(&key[0], "PARENT") == 0)
+            {
+                _parse_token(&lp, &cur_parent_name[0], SEA_ENT_NAME_MAX);
+            }
+            else if (c::strcmp(&key[0], "KV") == 0)
+            {
+                u8 kbuf[SEA_KV_KEY_MAX];
+                u8 vbuf[SEA_KV_VAL_MAX];
+                if (_parse_token(&lp, &kbuf[0], SEA_KV_KEY_MAX) &&
+                    _parse_token(&lp, &vbuf[0], SEA_KV_VAL_MAX))
+                {
+                    entity_kv_set(&cur, &kbuf[0], &vbuf[0]);
+                }
+            }
         }
+    }
+
+    /* Resolve deferred parent links by name */
+    if (pend_child && pend_pname)
+    {
+        for (u32 pi = 0; pi < pend_cnt; pi++)
+        {
+            u8 *pname = pend_pname + (u64)pi * SEA_ENT_NAME_MAX;
+            for (u32 j = 1; j < w->ents.top; j++)
+            {
+                if ((w->ents.gen[j] & 1) == 0)
+                {
+                    continue;
+                }
+                entity_t *cand = (entity_t *)pool_at(&w->ents, j);
+                if (c::strcmp(&cand->name[0], pname) == 0)
+                {
+                    u64 ph = ((u64)w->ents.gen[j] << 32) | (u64)j;
+                    entity_set_parent(w, pend_child[pi], ph);
+                    break;
+                }
+            }
+        }
+    }
+    if (pend_child)
+    {
+        c::free((u8 *)pend_child);
+    }
+    if (pend_pname)
+    {
+        c::free(pend_pname);
     }
 
     c::free(copy);
@@ -583,7 +820,7 @@ bool scene_load_fpfs(world_t *w, gfx_camera_f32_t *cam, u8 *fpfs_path)
     {
         return false;
     }
-    if ((ent.flags & FPFS_FLAG_DIR) != 0 || ent.size == 0 || ent.size > 1048576)
+    if ((ent.flags & FPFS_FLAG_DIR) != 0 || ent.size == 0 || ent.size > 8388608)
     {
         return false;
     }

@@ -47,6 +47,10 @@ void canvas_free(canvas_t *c);
 /* create the system canvases (console + cursor) */
 void compositor_create_system_canvases(void);
 
+/* single-pass SSE2 scaled blit directly to hardware VRAM (bypasses backbuf) */
+void fb_blit_scaled_direct(uint32_t dx, uint32_t dy, const uint32_t *src,
+                           uint32_t src_w, uint32_t src_h, uint32_t scale);
+
 /* instrumentation -- cumulative counters */
 uint64_t compositor_stat_runs(void);
 

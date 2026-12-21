@@ -63,3 +63,189 @@ void memcpy_sse2(void *dst, const void *src, size_t n)
     /* fence: ensure all streaming stores are globally visible */
     _mm_sfence();
 }
+
+void blit_scaled_sse2_nofence(uint8_t *dst, uint32_t dst_pitch,
+                              const uint32_t *src, uint32_t src_stride,
+                              uint32_t src_w, uint32_t src_h, uint32_t scale)
+{
+    if (!dst || !src || src_w == 0 || src_h == 0 || scale == 0)
+    {
+        return;
+    }
+
+    if (scale == 1)
+    {
+        size_t row_bytes = (size_t)src_w * 4;
+        for (uint32_t y = 0; y < src_h; y++)
+        {
+            _memcpy_sse2_body(dst + (size_t)y * dst_pitch,
+                              src + (size_t)y * src_stride, row_bytes);
+        }
+        return;
+    }
+
+    int aligned = ((((uintptr_t)dst & 15u) == 0) && ((dst_pitch & 15u) == 0));
+
+    if (scale == 2)
+    {
+        for (uint32_t y = 0; y < src_h; y++)
+        {
+            const uint32_t *srow = src + (size_t)y * src_stride;
+            uint32_t *d0 = (uint32_t *)(dst + (size_t)(y * 2) * dst_pitch);
+            uint32_t *d1 = (uint32_t *)(dst + (size_t)(y * 2 + 1) * dst_pitch);
+            uint32_t x = 0;
+            if (aligned)
+            {
+                for (; x + 4 <= src_w; x += 4)
+                {
+                    __m128i s  = _mm_loadu_si128((const __m128i *)(srow + x));
+                    __m128i lo = _mm_unpacklo_epi32(s, s);
+                    __m128i hi = _mm_unpackhi_epi32(s, s);
+                    _mm_stream_si128((__m128i *)(d0 + x * 2 + 0), lo);
+                    _mm_stream_si128((__m128i *)(d0 + x * 2 + 4), hi);
+                    _mm_stream_si128((__m128i *)(d1 + x * 2 + 0), lo);
+                    _mm_stream_si128((__m128i *)(d1 + x * 2 + 4), hi);
+                }
+            }
+            else
+            {
+                for (; x + 4 <= src_w; x += 4)
+                {
+                    __m128i s  = _mm_loadu_si128((const __m128i *)(srow + x));
+                    __m128i lo = _mm_unpacklo_epi32(s, s);
+                    __m128i hi = _mm_unpackhi_epi32(s, s);
+                    _mm_storeu_si128((__m128i *)(d0 + x * 2 + 0), lo);
+                    _mm_storeu_si128((__m128i *)(d0 + x * 2 + 4), hi);
+                    _mm_storeu_si128((__m128i *)(d1 + x * 2 + 0), lo);
+                    _mm_storeu_si128((__m128i *)(d1 + x * 2 + 4), hi);
+                }
+            }
+            for (; x < src_w; x++)
+            {
+                uint32_t p = srow[x];
+                d0[x * 2 + 0] = p; d0[x * 2 + 1] = p;
+                d1[x * 2 + 0] = p; d1[x * 2 + 1] = p;
+            }
+        }
+        return;
+    }
+
+    if (scale == 3)
+    {
+        for (uint32_t y = 0; y < src_h; y++)
+        {
+            const uint32_t *srow = src + (size_t)y * src_stride;
+            uint32_t *d0 = (uint32_t *)(dst + (size_t)(y * 3 + 0) * dst_pitch);
+            uint32_t *d1 = (uint32_t *)(dst + (size_t)(y * 3 + 1) * dst_pitch);
+            uint32_t *d2 = (uint32_t *)(dst + (size_t)(y * 3 + 2) * dst_pitch);
+            uint32_t x = 0;
+            for (; x + 4 <= src_w; x += 4)
+            {
+                __m128i a0 = _mm_set1_epi32((int)srow[x + 0]);
+                __m128i a1 = _mm_set1_epi32((int)srow[x + 1]);
+                __m128i a2 = _mm_set1_epi32((int)srow[x + 2]);
+                __m128i a3 = _mm_set1_epi32((int)srow[x + 3]);
+                __m128i v0 = _mm_unpacklo_epi64(a0, _mm_unpacklo_epi32(a0, a1));
+                __m128i v1 = _mm_unpacklo_epi64(a1, a2);
+                __m128i v2 = _mm_unpacklo_epi64(_mm_unpacklo_epi32(a2, a3), a3);
+                uint32_t dx = x * 3;
+                if (aligned)
+                {
+                    _mm_stream_si128((__m128i *)(d0 + dx + 0), v0);
+                    _mm_stream_si128((__m128i *)(d0 + dx + 4), v1);
+                    _mm_stream_si128((__m128i *)(d0 + dx + 8), v2);
+                    _mm_stream_si128((__m128i *)(d1 + dx + 0), v0);
+                    _mm_stream_si128((__m128i *)(d1 + dx + 4), v1);
+                    _mm_stream_si128((__m128i *)(d1 + dx + 8), v2);
+                    _mm_stream_si128((__m128i *)(d2 + dx + 0), v0);
+                    _mm_stream_si128((__m128i *)(d2 + dx + 4), v1);
+                    _mm_stream_si128((__m128i *)(d2 + dx + 8), v2);
+                }
+                else
+                {
+                    _mm_storeu_si128((__m128i *)(d0 + dx + 0), v0);
+                    _mm_storeu_si128((__m128i *)(d0 + dx + 4), v1);
+                    _mm_storeu_si128((__m128i *)(d0 + dx + 8), v2);
+                    _mm_storeu_si128((__m128i *)(d1 + dx + 0), v0);
+                    _mm_storeu_si128((__m128i *)(d1 + dx + 4), v1);
+                    _mm_storeu_si128((__m128i *)(d1 + dx + 8), v2);
+                    _mm_storeu_si128((__m128i *)(d2 + dx + 0), v0);
+                    _mm_storeu_si128((__m128i *)(d2 + dx + 4), v1);
+                    _mm_storeu_si128((__m128i *)(d2 + dx + 8), v2);
+                }
+            }
+            for (; x < src_w; x++)
+            {
+                uint32_t p = srow[x];
+                uint32_t dx = x * 3;
+                d0[dx + 0] = p; d0[dx + 1] = p; d0[dx + 2] = p;
+                d1[dx + 0] = p; d1[dx + 1] = p; d1[dx + 2] = p;
+                d2[dx + 0] = p; d2[dx + 1] = p; d2[dx + 2] = p;
+            }
+        }
+        return;
+    }
+
+    if (scale == 4)
+    {
+        for (uint32_t y = 0; y < src_h; y++)
+        {
+            const uint32_t *srow = src + (size_t)y * src_stride;
+            uint32_t *d0 = (uint32_t *)(dst + (size_t)(y * 4 + 0) * dst_pitch);
+            uint32_t *d1 = (uint32_t *)(dst + (size_t)(y * 4 + 1) * dst_pitch);
+            uint32_t *d2 = (uint32_t *)(dst + (size_t)(y * 4 + 2) * dst_pitch);
+            uint32_t *d3 = (uint32_t *)(dst + (size_t)(y * 4 + 3) * dst_pitch);
+            if (aligned)
+            {
+                for (uint32_t x = 0; x < src_w; x++)
+                {
+                    __m128i v = _mm_set1_epi32((int)srow[x]);
+                    uint32_t dx = x * 4;
+                    _mm_stream_si128((__m128i *)(d0 + dx), v);
+                    _mm_stream_si128((__m128i *)(d1 + dx), v);
+                    _mm_stream_si128((__m128i *)(d2 + dx), v);
+                    _mm_stream_si128((__m128i *)(d3 + dx), v);
+                }
+            }
+            else
+            {
+                for (uint32_t x = 0; x < src_w; x++)
+                {
+                    __m128i v = _mm_set1_epi32((int)srow[x]);
+                    uint32_t dx = x * 4;
+                    _mm_storeu_si128((__m128i *)(d0 + dx), v);
+                    _mm_storeu_si128((__m128i *)(d1 + dx), v);
+                    _mm_storeu_si128((__m128i *)(d2 + dx), v);
+                    _mm_storeu_si128((__m128i *)(d3 + dx), v);
+                }
+            }
+        }
+        return;
+    }
+
+    for (uint32_t y = 0; y < src_h; y++)
+    {
+        const uint32_t *srow = src + (size_t)y * src_stride;
+        for (uint32_t sy = 0; sy < scale; sy++)
+        {
+            uint32_t *drow = (uint32_t *)(dst + (size_t)(y * scale + sy) * dst_pitch);
+            for (uint32_t x = 0; x < src_w; x++)
+            {
+                uint32_t p = srow[x];
+                uint32_t base = x * scale;
+                for (uint32_t sx = 0; sx < scale; sx++)
+                {
+                    drow[base + sx] = p;
+                }
+            }
+        }
+    }
+}
+
+void blit_scaled_sse2(uint8_t *dst, uint32_t dst_pitch,
+                      const uint32_t *src, uint32_t src_stride,
+                      uint32_t src_w, uint32_t src_h, uint32_t scale)
+{
+    blit_scaled_sse2_nofence(dst, dst_pitch, src, src_stride, src_w, src_h, scale);
+    _mm_sfence();
+}

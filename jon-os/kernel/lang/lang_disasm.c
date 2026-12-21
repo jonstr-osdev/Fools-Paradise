@@ -226,6 +226,7 @@ void disasm(const char *name)
         bool has_66 = false;
         bool has_f2 = false;
         bool has_f3 = false;
+        bool has_gs = false;
 
         while (pos < size)
         {
@@ -233,6 +234,11 @@ void disasm(const char *name)
             if (b == 0x66)
             {
                 has_66 = true;
+                pos++;
+            }
+            else if (b == 0x65)
+            {
+                has_gs = true;
                 pos++;
             }
             else if (b == 0xF2)
@@ -782,6 +788,26 @@ void disasm(const char *name)
                 continue;
             }
             goto unknown;
+        }
+
+        /* ---- CMP dword [abs32] / gs:[disp32], imm8 (JIT break-check) ---- */
+        if (op == 0x83 && !rex_w && pos + 7 <= size
+            && code[pos] == 0x3C && code[pos + 1] == 0x25)
+        {
+            u32 disp = read_u32(code + pos + 2);
+            i8 imm = (i8)code[pos + 6];
+            pos += 7;
+            print_hex_bytes(code + start, pos - start, base, start);
+            if (has_gs)
+            {
+                printf("cmp dword gs:[0x%x], 0x%x\n", disp, (u32)(u8)imm);
+            }
+            else
+            {
+                printf("cmp dword [0x%x], 0x%x\n", disp, (u32)(u8)imm);
+            }
+            last_movabs_reg = 0xFF;
+            continue;
         }
 
         /* ---- ALU reg64, imm8 (sign-ext): REX.W 83 /ext ModRM(11,...) imm8 ---- */

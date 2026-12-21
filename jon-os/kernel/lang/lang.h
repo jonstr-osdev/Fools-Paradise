@@ -23,6 +23,7 @@ typedef int8_t   i8;
 typedef int16_t  i16;
 typedef int32_t  i32;
 typedef int64_t  i64;
+typedef float    f32;
 typedef double   f64;
 
 /* ---- forward declarations ---- */
@@ -48,6 +49,7 @@ typedef enum {
     /* Literals */
     TOK_INT_LIT,
     TOK_FLOAT_LIT,
+    TOK_FLOAT32_LIT,
     TOK_STR_LIT,
     TOK_CHAR_LIT,
 
@@ -94,6 +96,7 @@ typedef enum {
     TOK_KW_I16,
     TOK_KW_I32,
     TOK_KW_I64,
+    TOK_KW_F32,
     TOK_KW_F64,
     TOK_KW_BOOL,
 
@@ -172,6 +175,7 @@ typedef enum {
     /* Load/Store */
     IC_IMM_I64,
     IC_IMM_F64,
+    IC_IMM_F32,
     IC_STR_CONST,
     IC_LOAD_LOCAL,
     IC_LOAD_GLOBAL,
@@ -223,6 +227,10 @@ typedef enum {
     IC_MM_,
     IC__PP,
     IC__MM,
+    IC_LOCAL_PP_,
+    IC_LOCAL_MM_,
+    IC_LOCAL__PP,
+    IC_LOCAL__MM,
 
     /* Dereference / Address */
     IC_DEREF,
@@ -284,6 +292,7 @@ typedef enum {
     RT_U32,
     RT_I64,
     RT_U64,
+    RT_F32,
     RT_F64,
     RT_BOOL,
     RT_STRUCT,
@@ -326,6 +335,7 @@ typedef enum {
 #define Ff_C_IMPORT      0x0004    /* imported kernel C symbol (SysV C ABI) */
 #define Ff_INLINEABLE    0x0008    /* small leaf function eligible for call-site inlining */
 #define Ff_NO_SIG        0x0010    /* C import without explicit signature */
+#define Ff_FORCE_INLINE  0x0020    /* 'inline' keyword -- higher cap, allowed under CCF_LIVE */
 
 /* ==== Member list flags ==== */
 
@@ -648,8 +658,9 @@ struct compiler_ctx {
     /* Suppress call-site inlining (set inside lex_expression_to_bin) */
     bool            no_inline;
 
-    /* extern keyword -- set by lex_stmt_to_bin before calling prs_fun */
+    /* extern / inline keywords -- set before calling prs_fun */
     bool            extern_prefix;
+    bool            inline_prefix;
 
     /* Doc comment buffer -- accumulated //# lines before next declaration */
 #define DOC_BUF_SIZE      512

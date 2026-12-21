@@ -1,0 +1,479 @@
+// test_simd_f32_compiler.mosl -- Kernel XSAVE/AVX, native f32 type, and SIMD assembler tests
+#include "/tests/unit/module/harness.mosl"
+#include "/lib/c/all.mosl"
+_mod_start("SIMD_F32_COMPILER");
+
+// ================================================================
+// 1. CPU Feature Exports
+// ================================================================
+
+void test_cpu_features()
+{
+    _section("CPU FEATURE EXPORTS");
+
+    i32 h_sse2  = c::cpu_has_sse2();
+    i32 h_sse41 = c::cpu_has_sse41();
+    i32 h_avx   = c::cpu_has_avx();
+    i32 h_avx2  = c::cpu_has_avx2();
+    i32 h_fma   = c::cpu_has_fma();
+
+    _check_eq((i64)h_sse2, 1, "cpu: sse2 must be present on x86-64");
+    _check(h_sse41 == 0 || h_sse41 == 1, "cpu: sse41 bool");
+    _check(h_avx   == 0 || h_avx   == 1, "cpu: avx bool");
+    _check(h_avx2  == 0 || h_avx2  == 1, "cpu: avx2 bool");
+    _check(h_fma   == 0 || h_fma   == 1, "cpu: fma bool");
+    if (h_avx2 == 1)
+    {
+        _check_eq((i64)h_avx, 1, "cpu: avx2 implies avx");
+    }
+    if (h_fma == 1)
+    {
+        _check_eq((i64)h_avx, 1, "cpu: fma implies avx");
+    }
+}
+
+test_cpu_features();
+
+// ================================================================
+// 2. Native f32 Type: Layout, Literals, Arithmetic, Casts, Calls
+// ================================================================
+
+struct _sf_vec3 {
+    f32 x;
+    f32 y;
+    f32 z;
+}
+
+f32 _sf_glob = 3.25f;
+f32 _sf_garr[4];
+
+f32 _sf_leaf_dot(f32 *a, f32 *b, i32 n)
+{
+    f32 acc = 0.0f;
+    i32 i;
+    for (i = 0; i < n; i++)
+    {
+        acc = acc + a[i] * b[i];
+    }
+    return acc;
+}
+
+f32 _sf_helper(f32 x)
+{
+    return x * 2.0f + 1.0f;
+}
+
+f32 _sf_nonleaf(f32 a, f32 b)
+{
+    f32 t = _sf_helper(a);
+    return t + b * 3.0f;
+}
+
+inline f32 _sf_inl_fma(f32 a, f32 b, f32 c)
+{
+    return a * b + c;
+}
+
+f32 _sf_many_f32(f32 a0, f32 a1, f32 a2, f32 a3,
+                 f32 a4, f32 a5, f32 a6, f32 a7)
+{
+    return a0 + a1 * 2.0f + a2 * 3.0f + a3 * 4.0f
+         + a4 * 5.0f + a5 * 6.0f + a6 * 7.0f + a7 * 8.0f;
+}
+
+i32 _sf_take_i32(i32 v)
+{
+    return v * 10;
+}
+
+f32 _sf_ret_from_i32(i32 v)
+{
+    return v;
+}
+
+f32 _sf_ret_from_f64(f64 v)
+{
+    return v;
+}
+
+void test_f32_core()
+{
+    _section("NATIVE F32 CORE");
+
+    _check_eq((i64)sizeof(f32), 4, "f32: sizeof(f32) == 4");
+    _check_eq((i64)sizeof(_sf_vec3), 12, "f32: sizeof(struct {f32 x,y,z}) == 12");
+
+    f32 one = 1.0f;
+    f32 neg = -2.5f;
+    f32 sci = 2.5e2f;
+    f32 tiny = 1e-2f;
+    _check_eq((i64)(*(u32 *)&one), 0x3F800000, "f32: 1.0f IEEE754 bits");
+    _check_eq((i64)(*(u32 *)&neg), 0xC0200000, "f32: -2.5f IEEE754 bits");
+    _check_eq((i64)sci, 250, "f32: 2.5e2f literal");
+    _check_eq((i64)(tiny * 100.0f + 0.5f), 1, "f32: 1e-2f literal");
+
+    // Arithmetic & unary minus
+    f32 a = 6.5f;
+    f32 b = 2.0f;
+    _check_eq((i64)((a + b) * 2.0f), 17, "f32: add");
+    _check_eq((i64)((a - b) * 2.0f), 9,  "f32: sub");
+    _check_eq((i64)(a * b), 13,          "f32: mul");
+    _check_eq((i64)((a / b) * 4.0f), 13, "f32: div");
+    f32 na = -a;
+    _check_eq((i64)(na * 2.0f), -13,     "f32: unary neg");
+
+    // Compound assignment (positive and negative)
+    f32 cv = 10.0f;
+    cv += 2.5f;
+    _check_eq((i64)(cv * 2.0f), 25, "f32: +=");
+    cv -= 20.0f;
+    _check_eq((i64)(cv * 2.0f), -15, "f32: -= negative");
+    f32 c_res = (cv *= 2.0f);
+    _check_eq((i64)cv, -15, "f32: *= negative");
+    _check_eq((i64)c_res, -15, "f32: *= expr result");
+    cv /= -3.0f;
+    _check_eq((i64)cv, 5, "f32: /=");
+
+    // Comparisons (branch and value contexts)
+    f32 x1 = -1.5f;
+    f32 x2 = 2.25f;
+    f32 x3 = 2.25f;
+    _check(x1 < x2,  "f32: < true");
+    _check(!(x2 < x1), "f32: < false");
+    _check(x2 > x1,  "f32: > true");
+    _check(x2 <= x3, "f32: <= eq");
+    _check(x2 >= x3, "f32: >= eq");
+    _check(x2 == x3, "f32: == true");
+    _check(x1 != x2, "f32: != true");
+    i64 v_lt = (x1 < x2);
+    i64 v_eq = (x2 == x3);
+    i64 v_gt = (x1 > x2);
+    _check_eq(v_lt, 1, "f32: < value");
+    _check_eq(v_eq, 1, "f32: == value");
+    _check_eq(v_gt, 0, "f32: > value");
+
+    // Casts: int <-> f32 <-> f64
+    i32 iv = -42;
+    f32 fi = (f32)iv;
+    _check_eq((i64)fi, -42, "f32: i32 -> f32 -> i64");
+    u32 uv = 1000;
+    f32 fu = (f32)uv;
+    _check_eq((i64)fu, 1000, "f32: u32 -> f32");
+    f64 d = 7.75;
+    f32 fd = (f32)d;
+    f64 back = (f64)fd;
+    _check_eq((i64)(back * 4.0), 31, "f32: f64 -> f32 -> f64");
+    _check_eq((i64)_sf_take_i32(4.9f), 40, "f32: implicit arg f32 -> i32");
+    _check_eq((i64)_sf_ret_from_i32(19), 19, "f32: implicit ret i32 -> f32");
+    _check_eq((i64)(_sf_ret_from_f64(3.5) * 2.0f), 7, "f32: implicit ret f64 -> f32");
+
+    // Globals, arrays, structs, pointers
+    _check_eq((i64)(_sf_glob * 4.0f), 13, "f32: global init");
+    _sf_glob = -4.5f;
+    _check_eq((i64)(_sf_glob * 2.0f), -9, "f32: global store");
+    _sf_garr[0] = 1.0f;
+    _sf_garr[1] = 2.0f;
+    _sf_garr[2] = 3.0f;
+    _sf_garr[3] = 4.0f;
+
+    f32 loc_b[4];
+    loc_b[0] = 10.0f;
+    loc_b[1] = 20.0f;
+    loc_b[2] = 30.0f;
+    loc_b[3] = 40.0f;
+    // 1*10 + 2*20 + 3*30 + 4*40 = 300
+    _check_eq((i64)_sf_leaf_dot(&_sf_garr[0], &loc_b[0], 4), 300, "f32: leaf pinned dot");
+    _check_eq((i64)_sf_nonleaf(5.0f, 4.0f), 23, "f32: non-leaf call");
+    _check_eq((i64)(_sf_inl_fma(2.5f, 4.0f, 1.5f) * 2.0f), 23, "f32: inline f32 fma");
+    // 1*1 + 2*2 + 3*3 + 4*4 + 5*5 + 6*6 + 7*7 + 8*8 = 204
+    f32 m8 = _sf_many_f32(1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f);
+    _check_eq((i64)m8, 204, "f32: 8 stack+reg f32 params");
+
+    _sf_vec3 v3;
+    v3.x = 1.5f;
+    v3.y = -2.5f;
+    v3.z = 4.0f;
+    _sf_vec3 *vp = &v3;
+    _check_eq((i64)((vp->x + vp->y + vp->z) * 2.0f), 6, "f32: struct ptr members");
+
+    // Variadic f32 -> f64 promotion in snprintf
+    u8 buf[64];
+    f32 pv = 12.5f;
+    c::snprintf(&buf[0], 64, "%f1", pv);
+    _check_eq((i64)c::strcmp(&buf[0], "12.5"), 0, "f32: vararg snprintf promotion");
+}
+
+test_f32_core();
+
+// ================================================================
+// 3. SMP AP f32 Job Test
+// ================================================================
+
+struct _sf_ap_arg {
+    f32 *in_a;
+    f32 *in_b;
+    i32  n;
+    f32  out_dot;
+}
+
+u64 _sf_ap_f32_worker(u8 *raw)
+{
+    _sf_ap_arg *a = (_sf_ap_arg *)raw;
+    f32 s = 0.0f;
+    i32 i;
+    for (i = 0; i < a->n; i++)
+    {
+        s = s + a->in_a[i] * a->in_b[i];
+    }
+    a->out_dot = s;
+    return (u64)(i64)s;
+}
+
+void test_f32_smp_ap()
+{
+    _section("F32 ON SMP AP");
+
+    f32 a[8];
+    f32 b[8];
+    i32 i;
+    for (i = 0; i < 8; i++)
+    {
+        a[i] = (f32)(i + 1);
+        b[i] = 2.0f;
+    }
+    _sf_ap_arg arg;
+    arg.in_a = &a[0];
+    arg.in_b = &b[0];
+    arg.n = 8;
+    arg.out_dot = 0.0f;
+
+    u8 cpu = (c::smp_online_cpus() >= 2) ? 1 : 0;
+    u8 *job = c::job_submit(cpu, (u8 *)&_sf_ap_f32_worker, (u8 *)&arg);
+    u64 ret = c::job_wait(job);
+    // (1+2+3+4+5+6+7+8) * 2 = 72
+    _check_eq((i64)ret, 72, "f32: AP job return");
+    _check_eq((i64)arg.out_dot, 72, "f32: AP job out_dot");
+}
+
+test_f32_smp_ap();
+
+// ================================================================
+// 4. Inline Assembler: SSE2 + 32-bit GPR + SIB
+// ================================================================
+
+void test_asm_sse2()
+{
+    _section("ASM SSE2 & SIB");
+
+    f32 a[4];
+    f32 b[4];
+    f32 out[4];
+    a[0] = 1.0f; a[1] = 5.0f; a[2] = 3.0f; a[3] = 8.0f;
+    b[0] = 4.0f; b[1] = 2.0f; b[2] = 3.0f; b[3] = 1.0f;
+
+    u64 pa = (u64)&a[0];
+    u64 pb = (u64)&b[0];
+    u64 po = (u64)&out[0];
+    u64 mask_out = 0;
+    u64 pm = (u64)&mask_out;
+
+    asm {
+        mov rsi, [pa]
+        mov rdx, [pb]
+        mov rdi, [po]
+        movups xmm0, [rsi]
+        movups xmm1, [rdx]
+        addps  xmm0, xmm1
+        movups [rdi], xmm0
+
+        movups xmm2, [rsi]
+        cmpps  xmm2, [rdx], 1
+        movmskps eax, xmm2
+        test eax, eax
+        jz sse_zero
+        mov r8, [pm]
+        mov [r8], eax
+    sse_zero:
+        sfence
+    }
+    _check_eq((i64)out[0], 5, "asm sse2: addps[0]");
+    _check_eq((i64)out[1], 7, "asm sse2: addps[1]");
+    _check_eq((i64)out[2], 6, "asm sse2: addps[2]");
+    _check_eq((i64)out[3], 9, "asm sse2: addps[3]");
+    // a < b only at lane 0 (1 < 4) -> mask = 0x1
+    _check_eq((i64)mask_out, 1, "asm sse2: cmpps + movmskps + test eax,eax");
+
+    // SIB addressing [rsi+rcx*4]
+    u32 vals[4];
+    vals[0] = 11; vals[1] = 22; vals[2] = 33; vals[3] = 44;
+    u64 pv = (u64)&vals[0];
+    u64 got = 0;
+    u64 pg = (u64)&got;
+    asm {
+        mov rsi, [pv]
+        mov rcx, 2
+        mov eax, [rsi+rcx*4]
+        mov rdi, [pg]
+        mov [rdi], eax
+    }
+    _check_eq((i64)got, 33, "asm: SIB [rsi+rcx*4] 32-bit load");
+}
+
+test_asm_sse2();
+
+// ================================================================
+// 5. Inline Assembler: AVX2, FMA3, VSIB Gather, Blend, XSAVE
+// ================================================================
+
+void _sf_yield_wrap()
+{
+    c::task_yield();
+}
+
+void test_asm_avx2_fma_xsave()
+{
+    _section("ASM AVX2 / FMA3 / XSAVE");
+
+    if (c::cpu_has_avx2() == 0)
+    {
+        tprintf("  [SKIP] AVX2 not available on this CPU\n");
+        return;
+    }
+
+    // 8-wide vaddps + vblendvps + vmovmskps + test eax,eax
+    f32 a[8];
+    f32 b[8];
+    f32 out[8];
+    i32 i;
+    for (i = 0; i < 8; i++)
+    {
+        a[i] = (f32)(i + 1);
+        b[i] = (f32)(8 - i);
+    }
+    u64 pa = (u64)&a[0];
+    u64 pb = (u64)&b[0];
+    u64 po = (u64)&out[0];
+    u64 mval = 0;
+    u64 pm = (u64)&mval;
+
+    asm {
+        mov rsi, [pa]
+        mov rdx, [pb]
+        mov rdi, [po]
+        vmovups ymm0, [rsi]
+        vmovups ymm1, [rdx]
+        vcmpps  ymm2, ymm0, ymm1, 1
+        vmovmskps eax, ymm2
+        mov r8, [pm]
+        mov [r8], eax
+        vblendvps ymm3, ymm0, ymm1, ymm2
+        vmovups [rdi], ymm3
+        vzeroupper
+    }
+    // Lanes 0..3 have a[i] < b[i] (1<8,2<7,3<6,4<5) -> mask 0x0F, max(a,b) in out
+    _check_eq((i64)mval, 0x0F, "asm avx2: vcmpps + vmovmskps");
+    _check_eq((i64)out[0], 8, "asm avx2: vblendvps[0]");
+    _check_eq((i64)out[3], 5, "asm avx2: vblendvps[3]");
+    _check_eq((i64)out[4], 5, "asm avx2: vblendvps[4]");
+    _check_eq((i64)out[7], 8, "asm avx2: vblendvps[7]");
+
+    // vpslld ymm, ymm, xmm (variable scalar shift count) + vpgatherdd (VSIB!)
+    u32 table[16];
+    for (i = 0; i < 16; i++)
+    {
+        table[i] = 1000 + (u32)(i * 11);
+    }
+    u32 idx_in[8];
+    idx_in[0] = 0; idx_in[1] = 3; idx_in[2] = 7; idx_in[3] = 1;
+    idx_in[4] = 5; idx_in[5] = 2; idx_in[6] = 6; idx_in[7] = 4;
+    u32 g_out[8];
+    u32 shift_cnt = 1;
+    u32 all_ones = 0xFFFFFFFF;
+
+    u64 pt = (u64)&table[0];
+    u64 pi = (u64)&idx_in[0];
+    u64 pg = (u64)&g_out[0];
+    u64 ps = (u64)&shift_cnt;
+    u64 pk = (u64)&all_ones;
+
+    asm {
+        mov r8,  [pt]
+        mov rsi, [pi]
+        mov rdi, [pg]
+        mov r9,  [ps]
+        mov r10, [pk]
+        vmovdqu      ymm14, [rsi]
+        vmovd        xmm15, [r9]
+        vpslld       ymm14, ymm14, xmm15
+        vpbroadcastd ymm6,  [r10]
+        vpgatherdd   ymm12, [r8+ymm14*4], ymm6
+        vmovdqu      [rdi], ymm12
+        vzeroupper
+    }
+    // idx << 1 -> {0, 6, 14, 2, 10, 4, 12, 8}
+    _check_eq((i64)g_out[0], 1000, "asm avx2: vpslld(xmm)+vpgatherdd[0]");
+    _check_eq((i64)g_out[2], 1154, "asm avx2: vpslld(xmm)+vpgatherdd[2]");
+    _check_eq((i64)g_out[4], 1110, "asm avx2: vpslld(xmm)+vpgatherdd[4]");
+    _check_eq((i64)g_out[7], 1088, "asm avx2: vpslld(xmm)+vpgatherdd[7]");
+
+    // FMA3: vfmadd231ps
+    if (c::cpu_has_fma() != 0)
+    {
+        f32 fc[8];
+        for (i = 0; i < 8; i++)
+        {
+            fc[i] = 10.0f;
+        }
+        u64 pc = (u64)&fc[0];
+        asm {
+            mov rsi, [pa]
+            mov rdx, [pb]
+            mov r8,  [pc]
+            mov rdi, [po]
+            vmovups     ymm0, [r8]
+            vmovups     ymm1, [rsi]
+            vfmadd231ps ymm0, ymm1, [rdx]
+            vmovups     [rdi], ymm0
+            vzeroupper
+        }
+        // a[0]*b[0]+10 = 1*8+10 = 18; a[7]*b[7]+10 = 8*1+10 = 18; a[3]*b[3]+10 = 4*5+10 = 30
+        _check_eq((i64)out[0], 18, "asm fma3: vfmadd231ps[0]");
+        _check_eq((i64)out[3], 30, "asm fma3: vfmadd231ps[3]");
+        _check_eq((i64)out[7], 18, "asm fma3: vfmadd231ps[7]");
+    }
+
+    // XSAVE/XRSTOR preservation across timer IRQs & task_yield()
+    u32 pat_in[8];
+    u32 pat_out[8];
+    for (i = 0; i < 8; i++)
+    {
+        pat_in[i] = 0xA5000000 | (u32)(i * 0x1111 + 0x42);
+        pat_out[i] = 0;
+    }
+    u64 pin  = (u64)&pat_in[0];
+    u64 pout = (u64)&pat_out[0];
+    u64 fn_yield = (u64)&_sf_yield_wrap;
+    asm {
+        push rbx
+        mov rsi, [pin]
+        mov rdi, [pout]
+        vmovdqu ymm2, [rsi]
+        ; Call task_yield() 3 times (kernel C is -mno-sse; context_switch uses XSAVE/XRSTOR)
+        mov rbx, [fn_yield]
+        push rdi
+        call rbx
+        call rbx
+        call rbx
+        pop rdi
+        vmovdqu [rdi], ymm2
+        vzeroupper
+        pop rbx
+    }
+    _check_eq((i64)pat_out[0], (i64)pat_in[0], "xsave: ymm2 low lane 0 preserved across yield");
+    _check_eq((i64)pat_out[4], (i64)pat_in[4], "xsave: ymm2 high lane 4 preserved across yield");
+    _check_eq((i64)pat_out[7], (i64)pat_in[7], "xsave: ymm2 high lane 7 preserved across yield");
+}
+
+test_asm_avx2_fma_xsave();
+
+_mod_end();

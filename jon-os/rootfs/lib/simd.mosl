@@ -1,0 +1,1647 @@
+#ifndef MOSL_SIMD
+#define MOSL_SIMD
+
+// simd.mosl -- Sea-Engine-inspired runtime-dispatched SIMD library for MOSL.
+//
+// Auto-detects CPU features on first call (AVX2 8-wide -> SSE2 4-wide -> Scalar)
+// via c::cpu_has_avx2() / c::cpu_has_sse2() / c::cpu_has_fma().
+//
+// Supports instant live mode switching for testing and live FPS comparisons:
+//   simd::enable(false) / simd::enable(true)
+//   simd::set_mode(SIMD_MODE_AUTO | SIMD_MODE_AVX2 | SIMD_MODE_SSE2 | SIMD_MODE_SCALAR)
+//
+// All AVX2 asm blocks end with vzeroupper and touch only caller-saved GPRs
+// (rax, rcx, rdx, rsi, rdi, r8..r11).
+
+#include "/lib/c/all.mosl"
+
+#define SIMD_MODE_AUTO   0
+#define SIMD_MODE_SCALAR 1
+#define SIMD_MODE_SSE2   2
+#define SIMD_MODE_AVX2   3
+
+namespace simd
+{
+
+u8  _inited   = 0;
+u8  _has_sse2 = 0;
+u8  _has_sse41 = 0;
+u8  _has_avx  = 0;
+u8  _has_avx2 = 0;
+u8  _has_fma  = 0;
+u32 _req_mode = SIMD_MODE_AUTO;
+u32 _eff_mode = SIMD_MODE_SCALAR;
+
+void _recompute_mode()
+{
+    if (_req_mode == SIMD_MODE_SCALAR)
+    {
+        _eff_mode = SIMD_MODE_SCALAR;
+        return;
+    }
+    if (_req_mode == SIMD_MODE_SSE2)
+    {
+        _eff_mode = (_has_sse2 != 0) ? SIMD_MODE_SSE2 : SIMD_MODE_SCALAR;
+        return;
+    }
+    if (_req_mode == SIMD_MODE_AVX2)
+    {
+        if (_has_avx2 != 0)      { _eff_mode = SIMD_MODE_AVX2; }
+        else if (_has_sse2 != 0) { _eff_mode = SIMD_MODE_SSE2; }
+        else                     { _eff_mode = SIMD_MODE_SCALAR; }
+        return;
+    }
+    // SIMD_MODE_AUTO
+    if (_has_avx2 != 0)      { _eff_mode = SIMD_MODE_AVX2; }
+    else if (_has_sse2 != 0) { _eff_mode = SIMD_MODE_SSE2; }
+    else                     { _eff_mode = SIMD_MODE_SCALAR; }
+}
+
+//# Probe CPU SIMD capabilities (called automatically on first use).
+void init()
+{
+    if (_inited != 0)
+    {
+        return;
+    }
+    _has_sse2  = (c::cpu_has_sse2()  != 0) ? 1 : 0;
+    _has_sse41 = (c::cpu_has_sse41() != 0) ? 1 : 0;
+    _has_avx   = (c::cpu_has_avx()   != 0) ? 1 : 0;
+    _has_avx2  = (c::cpu_has_avx2()  != 0) ? 1 : 0;
+    _has_fma   = (c::cpu_has_fma()   != 0) ? 1 : 0;
+    _inited = 1;
+    _recompute_mode();
+}
+
+//# Enable (AUTO best available) or disable (force SCALAR) SIMD kernels.
+void enable(bool on)
+{
+    init();
+    _req_mode = on ? SIMD_MODE_AUTO : SIMD_MODE_SCALAR;
+    _recompute_mode();
+}
+
+//# True if SIMD (SSE2 or AVX2) is currently active.
+bool is_enabled()
+{
+    init();
+    return _eff_mode != SIMD_MODE_SCALAR;
+}
+
+//# Force a specific mode (SIMD_MODE_AUTO, SCALAR, SSE2, AVX2); clamped to CPU support.
+void set_mode(u32 mode)
+{
+    init();
+    _req_mode = mode;
+    _recompute_mode();
+}
+
+//# Cycle active SIMD mode (AVX2 -> SSE2 -> SCALAR -> AVX2) for live demos.
+u32 cycle_mode()
+{
+    init();
+    if (_eff_mode == SIMD_MODE_AVX2)
+    {
+        set_mode(SIMD_MODE_SSE2);
+    }
+    else if (_eff_mode == SIMD_MODE_SSE2)
+    {
+        set_mode(SIMD_MODE_SCALAR);
+    }
+    else
+    {
+        set_mode(SIMD_MODE_AUTO);
+    }
+    return _eff_mode;
+}
+
+//# Active effective SIMD mode (SIMD_MODE_SCALAR / SSE2 / AVX2).
+u32 mode()
+{
+    init();
+    return _eff_mode;
+}
+
+//# Human-readable name of active SIMD mode ("AVX2", "SSE2", or "SCALAR").
+u8 *mode_name()
+{
+    init();
+    if (_eff_mode == SIMD_MODE_AVX2) { return "AVX2"; }
+    if (_eff_mode == SIMD_MODE_SSE2) { return "SSE2"; }
+    return "SCALAR";
+}
+
+//# Active 32-bit lane width (8 = AVX2, 4 = SSE2, 1 = SCALAR).
+u32 width()
+{
+    init();
+    if (_eff_mode == SIMD_MODE_AVX2) { return 8; }
+    if (_eff_mode == SIMD_MODE_SSE2) { return 4; }
+    return 1;
+}
+
+bool has_sse2()  { init(); return _has_sse2  != 0; }
+bool has_sse41() { init(); return _has_sse41 != 0; }
+bool has_avx()   { init(); return _has_avx   != 0; }
+bool has_avx2()  { init(); return _has_avx2  != 0; }
+bool has_fma()   { init(); return _has_fma   != 0; }
+
+// ====================================================================
+// 1. Pixel & Buffer Fill / Copy Kernels (sea_simd.h equivalents)
+// ====================================================================
+
+void _fill_u32_avx2(u32 *dst, u32 val, u64 count)
+{
+    u32 v32 = val;
+    u64 p_dst = (u64)dst;
+    u64 p_val = (u64)&v32;
+    u64 n8    = count & ~7;
+    if (n8 > 0)
+    {
+        asm {
+            mov rdi, [p_dst]
+            mov rax, [p_val]
+            mov rcx, [n8]
+            vpbroadcastd ymm0, [rax]
+        loop_f32_a:
+            vmovdqu [rdi], ymm0
+            add rdi, 32
+            sub rcx, 8
+            jnz loop_f32_a
+            vzeroupper
+        }
+    }
+    for (u64 i = n8; i < count; i++)
+    {
+        dst[i] = val;
+    }
+}
+
+void _fill_u32_sse2(u32 *dst, u32 val, u64 count)
+{
+    u32 v32 = val;
+    u64 p_dst = (u64)dst;
+    u64 p_val = (u64)&v32;
+    u64 n4    = count & ~3;
+    if (n4 > 0)
+    {
+        asm {
+            mov rdi, [p_dst]
+            mov rax, [p_val]
+            mov rcx, [n4]
+            movd xmm0, [rax]
+            pshufd xmm0, xmm0, 0
+        loop_f32_s:
+            movdqu [rdi], xmm0
+            add rdi, 16
+            sub rcx, 4
+            jnz loop_f32_s
+        }
+    }
+    for (u64 i = n4; i < count; i++)
+    {
+        dst[i] = val;
+    }
+}
+
+//# Fill count u32 pixels with val (8-wide AVX2 / 4-wide SSE2 / scalar).
+void fill_u32(u32 *dst, u32 val, u64 count)
+{
+    if (!dst || count == 0) { return; }
+    init();
+    if (_eff_mode == SIMD_MODE_AVX2)
+    {
+        _fill_u32_avx2(dst, val, count);
+        return;
+    }
+    if (_eff_mode == SIMD_MODE_SSE2)
+    {
+        _fill_u32_sse2(dst, val, count);
+        return;
+    }
+    for (u64 i = 0; i < count; i++)
+    {
+        dst[i] = val;
+    }
+}
+
+//# Fill count f32 elements with val (ideal for Z-buffer clears).
+void fill_f32(f32 *dst, f32 val, u64 count)
+{
+    if (!dst || count == 0) { return; }
+    u32 bits = *(u32 *)&val;
+    fill_u32((u32 *)dst, bits, count);
+}
+
+void _clear_cd_avx2(u32 *color, u32 argb, f32 *depth, f32 z, u64 count)
+{
+    u32 c32 = argb;
+    f32 z32 = z;
+    u64 p_col = (u64)color;
+    u64 p_dep = (u64)depth;
+    u64 p_cv  = (u64)&c32;
+    u64 p_zv  = (u64)&z32;
+    u64 n8    = count & ~7;
+    if (n8 > 0)
+    {
+        asm {
+            mov rdi, [p_col]
+            mov rdx, [p_dep]
+            mov rax, [p_cv]
+            mov rsi, [p_zv]
+            mov rcx, [n8]
+            vpbroadcastd ymm0, [rax]
+            vbroadcastss ymm1, [rsi]
+        loop_cd_a:
+            vmovdqu [rdi], ymm0
+            vmovups [rdx], ymm1
+            add rdi, 32
+            add rdx, 32
+            sub rcx, 8
+            jnz loop_cd_a
+            vzeroupper
+        }
+    }
+    for (u64 i = n8; i < count; i++)
+    {
+        color[i] = argb;
+        depth[i] = z;
+    }
+}
+
+void _clear_cd_sse2(u32 *color, u32 argb, f32 *depth, f32 z, u64 count)
+{
+    u32 c32 = argb;
+    u32 z32 = *(u32 *)&z;
+    u64 p_col = (u64)color;
+    u64 p_dep = (u64)depth;
+    u64 p_cv  = (u64)&c32;
+    u64 p_zv  = (u64)&z32;
+    u64 n4    = count & ~3;
+    if (n4 > 0)
+    {
+        asm {
+            mov rdi, [p_col]
+            mov rdx, [p_dep]
+            mov rax, [p_cv]
+            mov rsi, [p_zv]
+            mov rcx, [n4]
+            movd xmm0, [rax]
+            pshufd xmm0, xmm0, 0
+            movd xmm1, [rsi]
+            pshufd xmm1, xmm1, 0
+        loop_cd_s:
+            movdqu [rdi], xmm0
+            movdqu [rdx], xmm1
+            add rdi, 16
+            add rdx, 16
+            sub rcx, 4
+            jnz loop_cd_s
+        }
+    }
+    for (u64 i = n4; i < count; i++)
+    {
+        color[i] = argb;
+        depth[i] = z;
+    }
+}
+
+//# Clear color and f32 depth buffer in a single combined SIMD pass (sea_code hot path).
+void clear_color_depth(u32 *color, u32 argb, f32 *depth, f32 z, u64 count)
+{
+    if (!color || !depth || count == 0) { return; }
+    init();
+    if (_eff_mode == SIMD_MODE_AVX2)
+    {
+        _clear_cd_avx2(color, argb, depth, z, count);
+        return;
+    }
+    if (_eff_mode == SIMD_MODE_SSE2)
+    {
+        _clear_cd_sse2(color, argb, depth, z, count);
+        return;
+    }
+    for (u64 i = 0; i < count; i++)
+    {
+        color[i] = argb;
+        depth[i] = z;
+    }
+}
+
+void _copy_u32_avx2(u32 *dst, u32 *src, u64 count)
+{
+    u64 p_dst = (u64)dst;
+    u64 p_src = (u64)src;
+    u64 n8    = count & ~7;
+    if (n8 > 0)
+    {
+        asm {
+            mov rdi, [p_dst]
+            mov rsi, [p_src]
+            mov rcx, [n8]
+        loop_cp_a:
+            vmovdqu ymm0, [rsi]
+            vmovdqu [rdi], ymm0
+            add rsi, 32
+            add rdi, 32
+            sub rcx, 8
+            jnz loop_cp_a
+            vzeroupper
+        }
+    }
+    for (u64 i = n8; i < count; i++)
+    {
+        dst[i] = src[i];
+    }
+}
+
+void _copy_u32_sse2(u32 *dst, u32 *src, u64 count)
+{
+    u64 p_dst = (u64)dst;
+    u64 p_src = (u64)src;
+    u64 n4    = count & ~3;
+    if (n4 > 0)
+    {
+        asm {
+            mov rdi, [p_dst]
+            mov rsi, [p_src]
+            mov rcx, [n4]
+        loop_cp_s:
+            movdqu xmm0, [rsi]
+            movdqu [rdi], xmm0
+            add rsi, 16
+            add rdi, 16
+            sub rcx, 4
+            jnz loop_cp_s
+        }
+    }
+    for (u64 i = n4; i < count; i++)
+    {
+        dst[i] = src[i];
+    }
+}
+
+//# Copy count u32 pixels from src to dst using AVX2/SSE2/scalar.
+void copy_u32(u32 *dst, u32 *src, u64 count)
+{
+    if (!dst || !src || count == 0) { return; }
+    init();
+    if (_eff_mode == SIMD_MODE_AVX2)
+    {
+        _copy_u32_avx2(dst, src, count);
+        return;
+    }
+    if (_eff_mode == SIMD_MODE_SSE2)
+    {
+        _copy_u32_sse2(dst, src, count);
+        return;
+    }
+    for (u64 i = 0; i < count; i++)
+    {
+        dst[i] = src[i];
+    }
+}
+
+//# Streaming non-temporal copy of count u32 pixels to WC VRAM (uses movntdq + sfence).
+void copy_u32_stream(u32 *dst, u32 *src, u64 count)
+{
+    if (!dst || !src || count == 0) { return; }
+    init();
+    if (_eff_mode == SIMD_MODE_AVX2 && count >= 16)
+    {
+        u64 i = 0;
+        while (i < count && (((u64)(dst + i)) & 31) != 0)
+        {
+            dst[i] = src[i];
+            i++;
+        }
+        u64 rem = count - i;
+        u64 n8  = rem & ~7;
+        if (n8 > 0)
+        {
+            u64 p_dst = (u64)(dst + i);
+            u64 p_src = (u64)(src + i);
+            asm {
+                mov rdi, [p_dst]
+                mov rsi, [p_src]
+                mov rcx, [n8]
+            loop_nt_a:
+                vmovdqu ymm0, [rsi]
+                vmovntdq [rdi], ymm0
+                add rsi, 32
+                add rdi, 32
+                sub rcx, 8
+                jnz loop_nt_a
+                sfence
+                vzeroupper
+            }
+            i += n8;
+        }
+        while (i < count)
+        {
+            dst[i] = src[i];
+            i++;
+        }
+        return;
+    }
+    if (_eff_mode != SIMD_MODE_SCALAR)
+    {
+        c::memcpy_sse2((u8 *)dst, (u8 *)src, count * 4);
+        return;
+    }
+    for (u64 i = 0; i < count; i++)
+    {
+        dst[i] = src[i];
+    }
+}
+
+//# Fill a rectangle in a 32bpp pixel buffer using SIMD rows.
+void fill_rect_u32(u32 *buf, u32 stride, u32 x, u32 y, u32 w, u32 h, u32 argb)
+{
+    if (!buf || w == 0 || h == 0) { return; }
+    for (u32 row = 0; row < h; row++)
+    {
+        fill_u32(buf + ((u64)(y + row) * (u64)stride) + (u64)x, argb, (u64)w);
+    }
+}
+
+//# Copy a rectangle between 32bpp pixel buffers using SIMD rows.
+void blit_rect_u32(u32 *dst, u32 dst_stride, u32 dx, u32 dy,
+                   u32 *src, u32 src_stride, u32 sx, u32 sy, u32 w, u32 h)
+{
+    if (!dst || !src || w == 0 || h == 0) { return; }
+    for (u32 row = 0; row < h; row++)
+    {
+        copy_u32(dst + ((u64)(dy + row) * (u64)dst_stride) + (u64)dx,
+                 src + ((u64)(sy + row) * (u64)src_stride) + (u64)sx,
+                 (u64)w);
+    }
+}
+
+//# Alpha-blend src over dst (ARGB8888, src_a in bits 31:24). Fast-skips 0 and 255.
+void blend_over_u32(u32 *dst, u32 *src, u64 count)
+{
+    if (!dst || !src || count == 0) { return; }
+    for (u64 i = 0; i < count; i++)
+    {
+        u32 s = src[i];
+        u32 a = (s >> 24) & 0xFF;
+        if (a == 0)
+        {
+            continue;
+        }
+        if (a == 255)
+        {
+            dst[i] = s;
+            continue;
+        }
+        u32 d = dst[i];
+        u32 inv_a = 255 - a;
+        u32 sr = (s >> 16) & 0xFF;
+        u32 sg = (s >> 8)  & 0xFF;
+        u32 sb = s & 0xFF;
+        u32 dr = (d >> 16) & 0xFF;
+        u32 dg = (d >> 8)  & 0xFF;
+        u32 db = d & 0xFF;
+        u32 rr = (sr * a + dr * inv_a) >> 8;
+        u32 rg = (sg * a + dg * inv_a) >> 8;
+        u32 rb = (sb * a + db * inv_a) >> 8;
+        dst[i] = 0xFF000000 | (rr << 16) | (rg << 8) | rb;
+    }
+}
+
+//# Multiply RGB channels of src by tint_argb (preserving src alpha) into dst.
+void tint_u32(u32 *dst, u32 *src, u32 tint_argb, u64 count)
+{
+    if (!dst || !src || count == 0) { return; }
+    u32 tr = ((tint_argb >> 16) & 0xFF) + 1;
+    u32 tg = ((tint_argb >> 8)  & 0xFF) + 1;
+    u32 tb = (tint_argb & 0xFF) + 1;
+    for (u64 i = 0; i < count; i++)
+    {
+        u32 s = src[i];
+        u32 r = (((s >> 16) & 0xFF) * tr) >> 8;
+        u32 g = (((s >> 8)  & 0xFF) * tg) >> 8;
+        u32 b = ((s & 0xFF) * tb) >> 8;
+        dst[i] = (s & 0xFF000000) | (r << 16) | (g << 8) | b;
+    }
+}
+
+// ====================================================================
+// 2. f32 Vector Math Kernels (AVX2 / FMA3 / SSE2 / Scalar)
+// ====================================================================
+
+void _vec_add_f32_avx2(f32 *dst, f32 *a, f32 *b, u64 count)
+{
+    u64 p_d = (u64)dst;
+    u64 p_a = (u64)a;
+    u64 p_b = (u64)b;
+    u64 n8  = count & ~7;
+    if (n8 > 0)
+    {
+        asm {
+            mov rdi, [p_d]
+            mov rsi, [p_a]
+            mov rdx, [p_b]
+            mov rcx, [n8]
+        loop_va_a:
+            vmovups ymm0, [rsi]
+            vaddps ymm0, ymm0, [rdx]
+            vmovups [rdi], ymm0
+            add rsi, 32
+            add rdx, 32
+            add rdi, 32
+            sub rcx, 8
+            jnz loop_va_a
+            vzeroupper
+        }
+    }
+    for (u64 i = n8; i < count; i++) { dst[i] = a[i] + b[i]; }
+}
+
+void _vec_add_f32_sse2(f32 *dst, f32 *a, f32 *b, u64 count)
+{
+    u64 p_d = (u64)dst;
+    u64 p_a = (u64)a;
+    u64 p_b = (u64)b;
+    u64 n4  = count & ~3;
+    if (n4 > 0)
+    {
+        asm {
+            mov rdi, [p_d]
+            mov rsi, [p_a]
+            mov rdx, [p_b]
+            mov rcx, [n4]
+        loop_va_s:
+            movups xmm0, [rsi]
+            addps xmm0, [rdx]
+            movups [rdi], xmm0
+            add rsi, 16
+            add rdx, 16
+            add rdi, 16
+            sub rcx, 4
+            jnz loop_va_s
+        }
+    }
+    for (u64 i = n4; i < count; i++) { dst[i] = a[i] + b[i]; }
+}
+
+//# Elementwise dst[i] = a[i] + b[i] for f32 arrays.
+void vec_add_f32(f32 *dst, f32 *a, f32 *b, u64 count)
+{
+    if (!dst || !a || !b || count == 0) { return; }
+    init();
+    if (_eff_mode == SIMD_MODE_AVX2) { _vec_add_f32_avx2(dst, a, b, count); return; }
+    if (_eff_mode == SIMD_MODE_SSE2) { _vec_add_f32_sse2(dst, a, b, count); return; }
+    for (u64 i = 0; i < count; i++) { dst[i] = a[i] + b[i]; }
+}
+
+void _vec_sub_f32_avx2(f32 *dst, f32 *a, f32 *b, u64 count)
+{
+    u64 p_d = (u64)dst;
+    u64 p_a = (u64)a;
+    u64 p_b = (u64)b;
+    u64 n8  = count & ~7;
+    if (n8 > 0)
+    {
+        asm {
+            mov rdi, [p_d]
+            mov rsi, [p_a]
+            mov rdx, [p_b]
+            mov rcx, [n8]
+        loop_vs_a:
+            vmovups ymm0, [rsi]
+            vsubps ymm0, ymm0, [rdx]
+            vmovups [rdi], ymm0
+            add rsi, 32
+            add rdx, 32
+            add rdi, 32
+            sub rcx, 8
+            jnz loop_vs_a
+            vzeroupper
+        }
+    }
+    for (u64 i = n8; i < count; i++) { dst[i] = a[i] - b[i]; }
+}
+
+void _vec_sub_f32_sse2(f32 *dst, f32 *a, f32 *b, u64 count)
+{
+    u64 p_d = (u64)dst;
+    u64 p_a = (u64)a;
+    u64 p_b = (u64)b;
+    u64 n4  = count & ~3;
+    if (n4 > 0)
+    {
+        asm {
+            mov rdi, [p_d]
+            mov rsi, [p_a]
+            mov rdx, [p_b]
+            mov rcx, [n4]
+        loop_vs_s:
+            movups xmm0, [rsi]
+            subps xmm0, [rdx]
+            movups [rdi], xmm0
+            add rsi, 16
+            add rdx, 16
+            add rdi, 16
+            sub rcx, 4
+            jnz loop_vs_s
+        }
+    }
+    for (u64 i = n4; i < count; i++) { dst[i] = a[i] - b[i]; }
+}
+
+//# Elementwise dst[i] = a[i] - b[i] for f32 arrays.
+void vec_sub_f32(f32 *dst, f32 *a, f32 *b, u64 count)
+{
+    if (!dst || !a || !b || count == 0) { return; }
+    init();
+    if (_eff_mode == SIMD_MODE_AVX2) { _vec_sub_f32_avx2(dst, a, b, count); return; }
+    if (_eff_mode == SIMD_MODE_SSE2) { _vec_sub_f32_sse2(dst, a, b, count); return; }
+    for (u64 i = 0; i < count; i++) { dst[i] = a[i] - b[i]; }
+}
+
+void _vec_mul_f32_avx2(f32 *dst, f32 *a, f32 *b, u64 count)
+{
+    u64 p_d = (u64)dst;
+    u64 p_a = (u64)a;
+    u64 p_b = (u64)b;
+    u64 n8  = count & ~7;
+    if (n8 > 0)
+    {
+        asm {
+            mov rdi, [p_d]
+            mov rsi, [p_a]
+            mov rdx, [p_b]
+            mov rcx, [n8]
+        loop_vm_a:
+            vmovups ymm0, [rsi]
+            vmulps ymm0, ymm0, [rdx]
+            vmovups [rdi], ymm0
+            add rsi, 32
+            add rdx, 32
+            add rdi, 32
+            sub rcx, 8
+            jnz loop_vm_a
+            vzeroupper
+        }
+    }
+    for (u64 i = n8; i < count; i++) { dst[i] = a[i] * b[i]; }
+}
+
+void _vec_mul_f32_sse2(f32 *dst, f32 *a, f32 *b, u64 count)
+{
+    u64 p_d = (u64)dst;
+    u64 p_a = (u64)a;
+    u64 p_b = (u64)b;
+    u64 n4  = count & ~3;
+    if (n4 > 0)
+    {
+        asm {
+            mov rdi, [p_d]
+            mov rsi, [p_a]
+            mov rdx, [p_b]
+            mov rcx, [n4]
+        loop_vm_s:
+            movups xmm0, [rsi]
+            mulps xmm0, [rdx]
+            movups [rdi], xmm0
+            add rsi, 16
+            add rdx, 16
+            add rdi, 16
+            sub rcx, 4
+            jnz loop_vm_s
+        }
+    }
+    for (u64 i = n4; i < count; i++) { dst[i] = a[i] * b[i]; }
+}
+
+//# Elementwise dst[i] = a[i] * b[i] for f32 arrays.
+void vec_mul_f32(f32 *dst, f32 *a, f32 *b, u64 count)
+{
+    if (!dst || !a || !b || count == 0) { return; }
+    init();
+    if (_eff_mode == SIMD_MODE_AVX2) { _vec_mul_f32_avx2(dst, a, b, count); return; }
+    if (_eff_mode == SIMD_MODE_SSE2) { _vec_mul_f32_sse2(dst, a, b, count); return; }
+    for (u64 i = 0; i < count; i++) { dst[i] = a[i] * b[i]; }
+}
+
+void _vec_scale_f32_avx2(f32 *dst, f32 *a, f32 s, u64 count)
+{
+    f32 s32 = s;
+    u64 p_d = (u64)dst;
+    u64 p_a = (u64)a;
+    u64 p_s = (u64)&s32;
+    u64 n8  = count & ~7;
+    if (n8 > 0)
+    {
+        asm {
+            mov rdi, [p_d]
+            mov rsi, [p_a]
+            mov rax, [p_s]
+            mov rcx, [n8]
+            vbroadcastss ymm1, [rax]
+        loop_vsc_a:
+            vmovups ymm0, [rsi]
+            vmulps ymm0, ymm0, ymm1
+            vmovups [rdi], ymm0
+            add rsi, 32
+            add rdi, 32
+            sub rcx, 8
+            jnz loop_vsc_a
+            vzeroupper
+        }
+    }
+    for (u64 i = n8; i < count; i++) { dst[i] = a[i] * s; }
+}
+
+void _vec_scale_f32_sse2(f32 *dst, f32 *a, f32 s, u64 count)
+{
+    u32 s32 = *(u32 *)&s;
+    u64 p_d = (u64)dst;
+    u64 p_a = (u64)a;
+    u64 p_s = (u64)&s32;
+    u64 n4  = count & ~3;
+    if (n4 > 0)
+    {
+        asm {
+            mov rdi, [p_d]
+            mov rsi, [p_a]
+            mov rax, [p_s]
+            mov rcx, [n4]
+            movd xmm1, [rax]
+            pshufd xmm1, xmm1, 0
+        loop_vsc_s:
+            movups xmm0, [rsi]
+            mulps xmm0, xmm1
+            movups [rdi], xmm0
+            add rsi, 16
+            add rdi, 16
+            sub rcx, 4
+            jnz loop_vsc_s
+        }
+    }
+    for (u64 i = n4; i < count; i++) { dst[i] = a[i] * s; }
+}
+
+//# Scale an f32 array: dst[i] = a[i] * s.
+void vec_scale_f32(f32 *dst, f32 *a, f32 s, u64 count)
+{
+    if (!dst || !a || count == 0) { return; }
+    init();
+    if (_eff_mode == SIMD_MODE_AVX2) { _vec_scale_f32_avx2(dst, a, s, count); return; }
+    if (_eff_mode == SIMD_MODE_SSE2) { _vec_scale_f32_sse2(dst, a, s, count); return; }
+    for (u64 i = 0; i < count; i++) { dst[i] = a[i] * s; }
+}
+
+void _vec_fma_f32_fma3(f32 *dst, f32 *a, f32 *b, f32 *c_in, u64 count)
+{
+    u64 p_d = (u64)dst;
+    u64 p_a = (u64)a;
+    u64 p_b = (u64)b;
+    u64 p_c = (u64)c_in;
+    u64 n8  = count & ~7;
+    if (n8 > 0)
+    {
+        asm {
+            mov rdi, [p_d]
+            mov rsi, [p_a]
+            mov rdx, [p_b]
+            mov r8,  [p_c]
+            mov rcx, [n8]
+        loop_vfma:
+            vmovups ymm0, [r8]
+            vmovups ymm1, [rsi]
+            vfmadd231ps ymm0, ymm1, [rdx]
+            vmovups [rdi], ymm0
+            add rsi, 32
+            add rdx, 32
+            add r8,  32
+            add rdi, 32
+            sub rcx, 8
+            jnz loop_vfma
+            vzeroupper
+        }
+    }
+    for (u64 i = n8; i < count; i++) { dst[i] = a[i] * b[i] + c_in[i]; }
+}
+
+void _vec_fma_f32_avx2(f32 *dst, f32 *a, f32 *b, f32 *c_in, u64 count)
+{
+    u64 p_d = (u64)dst;
+    u64 p_a = (u64)a;
+    u64 p_b = (u64)b;
+    u64 p_c = (u64)c_in;
+    u64 n8  = count & ~7;
+    if (n8 > 0)
+    {
+        asm {
+            mov rdi, [p_d]
+            mov rsi, [p_a]
+            mov rdx, [p_b]
+            mov r8,  [p_c]
+            mov rcx, [n8]
+        loop_vfma_a:
+            vmovups ymm0, [rsi]
+            vmulps ymm0, ymm0, [rdx]
+            vaddps ymm0, ymm0, [r8]
+            vmovups [rdi], ymm0
+            add rsi, 32
+            add rdx, 32
+            add r8,  32
+            add rdi, 32
+            sub rcx, 8
+            jnz loop_vfma_a
+            vzeroupper
+        }
+    }
+    for (u64 i = n8; i < count; i++) { dst[i] = a[i] * b[i] + c_in[i]; }
+}
+
+void _vec_fma_f32_sse2(f32 *dst, f32 *a, f32 *b, f32 *c_in, u64 count)
+{
+    u64 p_d = (u64)dst;
+    u64 p_a = (u64)a;
+    u64 p_b = (u64)b;
+    u64 p_c = (u64)c_in;
+    u64 n4  = count & ~3;
+    if (n4 > 0)
+    {
+        asm {
+            mov rdi, [p_d]
+            mov rsi, [p_a]
+            mov rdx, [p_b]
+            mov r8,  [p_c]
+            mov rcx, [n4]
+        loop_vfma_s:
+            movups xmm0, [rsi]
+            mulps xmm0, [rdx]
+            addps xmm0, [r8]
+            movups [rdi], xmm0
+            add rsi, 16
+            add rdx, 16
+            add r8,  16
+            add rdi, 16
+            sub rcx, 4
+            jnz loop_vfma_s
+        }
+    }
+    for (u64 i = n4; i < count; i++) { dst[i] = a[i] * b[i] + c_in[i]; }
+}
+
+//# Fused multiply-add: dst[i] = a[i] * b[i] + c_in[i] (uses FMA3 on Skylake/T470).
+void vec_fma_f32(f32 *dst, f32 *a, f32 *b, f32 *c_in, u64 count)
+{
+    if (!dst || !a || !b || !c_in || count == 0) { return; }
+    init();
+    if (_eff_mode == SIMD_MODE_AVX2)
+    {
+        if (_has_fma != 0) { _vec_fma_f32_fma3(dst, a, b, c_in, count); }
+        else               { _vec_fma_f32_avx2(dst, a, b, c_in, count); }
+        return;
+    }
+    if (_eff_mode == SIMD_MODE_SSE2) { _vec_fma_f32_sse2(dst, a, b, c_in, count); return; }
+    for (u64 i = 0; i < count; i++) { dst[i] = a[i] * b[i] + c_in[i]; }
+}
+
+f32 _dot_f32_avx2(f32 *a, f32 *b, u64 count)
+{
+    f32 sum = 0.0f;
+    u64 p_a = (u64)a;
+    u64 p_b = (u64)b;
+    u64 p_s = (u64)&sum;
+    u64 n8  = count & ~7;
+    if (n8 > 0)
+    {
+        asm {
+            mov rsi, [p_a]
+            mov rdx, [p_b]
+            mov rcx, [n8]
+            vxorps ymm0, ymm0, ymm0
+        loop_dot_a:
+            vmovups ymm1, [rsi]
+            vmulps ymm1, ymm1, [rdx]
+            vaddps ymm0, ymm0, ymm1
+            add rsi, 32
+            add rdx, 32
+            sub rcx, 8
+            jnz loop_dot_a
+            vextractf128 xmm1, ymm0, 1
+            vaddps xmm0, xmm0, xmm1
+            vmovhlps xmm1, xmm0, xmm0
+            vaddps xmm0, xmm0, xmm1
+            vshufps xmm1, xmm0, xmm0, 1
+            vaddps xmm0, xmm0, xmm1
+            mov rax, [p_s]
+            vmovss [rax], xmm0
+            vzeroupper
+        }
+    }
+    for (u64 i = n8; i < count; i++) { sum = sum + a[i] * b[i]; }
+    return sum;
+}
+
+f32 _dot_f32_sse2(f32 *a, f32 *b, u64 count)
+{
+    f32 sum = 0.0f;
+    u64 p_a = (u64)a;
+    u64 p_b = (u64)b;
+    u64 p_s = (u64)&sum;
+    u64 n4  = count & ~3;
+    if (n4 > 0)
+    {
+        asm {
+            mov rsi, [p_a]
+            mov rdx, [p_b]
+            mov rcx, [n4]
+            xorps xmm0, xmm0
+        loop_dot_s:
+            movups xmm1, [rsi]
+            mulps xmm1, [rdx]
+            addps xmm0, xmm1
+            add rsi, 16
+            add rdx, 16
+            sub rcx, 4
+            jnz loop_dot_s
+            movhlps xmm1, xmm0
+            addps xmm0, xmm1
+            pshufd xmm1, xmm0, 1
+            addps xmm0, xmm1
+            mov rax, [p_s]
+            movss [rax], xmm0
+        }
+    }
+    for (u64 i = n4; i < count; i++) { sum = sum + a[i] * b[i]; }
+    return sum;
+}
+
+//# Dot product of two f32 arrays.
+f32 dot_f32(f32 *a, f32 *b, u64 count)
+{
+    if (!a || !b || count == 0) { return 0.0f; }
+    init();
+    if (_eff_mode == SIMD_MODE_AVX2) { return _dot_f32_avx2(a, b, count); }
+    if (_eff_mode == SIMD_MODE_SSE2) { return _dot_f32_sse2(a, b, count); }
+    f32 sum = 0.0f;
+    for (u64 i = 0; i < count; i++) { sum = sum + a[i] * b[i]; }
+    return sum;
+}
+
+// ====================================================================
+// 3. Column-Major 4x4 Matrix Multiply (sea_code/src/math/mat4.c)
+// ====================================================================
+
+void _mat4_mul_sse2(f32 *out, f32 *a, f32 *b)
+{
+    u64 p_o = (u64)out;
+    u64 p_a = (u64)a;
+    u64 p_b = (u64)b;
+    asm {
+        mov rdi, [p_o]
+        mov rsi, [p_a]
+        mov rdx, [p_b]
+        movups xmm0, [rsi]
+        movups xmm1, [rsi+16]
+        movups xmm2, [rsi+32]
+        movups xmm3, [rsi+48]
+        mov rcx, 4
+    loop_m4:
+        movups xmm4, [rdx]
+        pshufd xmm5, xmm4, 0x00
+        mulps  xmm5, xmm0
+        pshufd xmm6, xmm4, 0x55
+        mulps  xmm6, xmm1
+        addps  xmm5, xmm6
+        pshufd xmm6, xmm4, 0xAA
+        mulps  xmm6, xmm2
+        addps  xmm5, xmm6
+        pshufd xmm6, xmm4, 0xFF
+        mulps  xmm6, xmm3
+        addps  xmm5, xmm6
+        movups [rdi], xmm5
+        add rdx, 16
+        add rdi, 16
+        dec rcx
+        jnz loop_m4
+    }
+}
+
+//# Multiply column-major 4x4 f32 matrices: out = a * b (SSE2 accelerated; out may alias a/b).
+void mat4_mul_f32(f32 *out, f32 *a, f32 *b)
+{
+    if (!out || !a || !b) { return; }
+    init();
+    f32 tmp[16];
+    if (_eff_mode != SIMD_MODE_SCALAR)
+    {
+        _mat4_mul_sse2(&tmp[0], a, b);
+        for (i32 k = 0; k < 16; k++) { out[k] = tmp[k]; }
+        return;
+    }
+    for (i32 col = 0; col < 4; col++)
+    {
+        for (i32 row = 0; row < 4; row++)
+        {
+            tmp[col * 4 + row] =
+                a[0 * 4 + row] * b[col * 4 + 0] +
+                a[1 * 4 + row] * b[col * 4 + 1] +
+                a[2 * 4 + row] * b[col * 4 + 2] +
+                a[3 * 4 + row] * b[col * 4 + 3];
+        }
+    }
+    for (i32 k = 0; k < 16; k++) { out[k] = tmp[k]; }
+}
+
+// ====================================================================
+// 4. Hi-Z 8x8 Tile Minimum Reduction (sea_code/src/engine/renderer.c)
+// ====================================================================
+
+f32 _hiz_min_8x8_avx2(f32 *tile_ptr, u64 stride_bytes)
+{
+    f32 out_min = 0.0f;
+    u64 p_t = (u64)tile_ptr;
+    u64 st  = stride_bytes;
+    u64 p_o = (u64)&out_min;
+    asm {
+        mov rsi, [p_t]
+        mov rdx, [st]
+        vmovups ymm0, [rsi]
+        add rsi, rdx
+        vminps ymm0, ymm0, [rsi]
+        add rsi, rdx
+        vminps ymm0, ymm0, [rsi]
+        add rsi, rdx
+        vminps ymm0, ymm0, [rsi]
+        add rsi, rdx
+        vminps ymm0, ymm0, [rsi]
+        add rsi, rdx
+        vminps ymm0, ymm0, [rsi]
+        add rsi, rdx
+        vminps ymm0, ymm0, [rsi]
+        add rsi, rdx
+        vminps ymm0, ymm0, [rsi]
+        vextractf128 xmm1, ymm0, 1
+        vminps xmm0, xmm0, xmm1
+        vmovhlps xmm1, xmm0, xmm0
+        vminps xmm0, xmm0, xmm1
+        vshufps xmm1, xmm0, xmm0, 1
+        vminps xmm0, xmm0, xmm1
+        mov rax, [p_o]
+        vmovss [rax], xmm0
+        vzeroupper
+    }
+    return out_min;
+}
+
+f32 _hiz_min_8x8_sse2(f32 *tile_ptr, u64 stride_bytes)
+{
+    f32 out_min = 0.0f;
+    u64 p_t = (u64)tile_ptr;
+    u64 st  = stride_bytes;
+    u64 p_o = (u64)&out_min;
+    asm {
+        mov rsi, [p_t]
+        mov rdx, [st]
+        movups xmm0, [rsi]
+        minps  xmm0, [rsi+16]
+        mov rcx, 7
+    loop_hz_s:
+        add rsi, rdx
+        minps xmm0, [rsi]
+        minps xmm0, [rsi+16]
+        dec rcx
+        jnz loop_hz_s
+        movhlps xmm1, xmm0
+        minps xmm0, xmm1
+        pshufd xmm1, xmm0, 1
+        minps xmm0, xmm1
+        mov rax, [p_o]
+        movss [rax], xmm0
+    }
+    return out_min;
+}
+
+//# Compute minimum inverse-depth across an 8x8 tile starting at (px0, py0).
+//# Caller must ensure px0 + 8 <= stride and py0 + 8 <= height.
+f32 hiz_tile_min_8x8(f32 *depth, u32 stride, u32 px0, u32 py0)
+{
+    if (!depth) { return 0.0f; }
+    init();
+    f32 *tile_ptr = depth + ((u64)py0 * (u64)stride) + (u64)px0;
+    u64 stride_bytes = (u64)stride * 4;
+    if (_eff_mode == SIMD_MODE_AVX2)
+    {
+        return _hiz_min_8x8_avx2(tile_ptr, stride_bytes);
+    }
+    if (_eff_mode == SIMD_MODE_SSE2)
+    {
+        return _hiz_min_8x8_sse2(tile_ptr, stride_bytes);
+    }
+    f32 mn = tile_ptr[0];
+    for (u32 y = 0; y < 8; y++)
+    {
+        f32 *row = tile_ptr + ((u64)y * (u64)stride);
+        for (u32 x = 0; x < 8; x++)
+        {
+            if (row[x] < mn) { mn = row[x]; }
+        }
+    }
+    return mn;
+}
+
+// ====================================================================
+// 5. 3D Span Rasterizer SIMD Kernels (Inverse-Z: larger inv_z = closer)
+// ====================================================================
+
+void _rast_flat_z_avx2(u32 *col_ptr, f32 *z_ptr, u64 count, f32 z0, f32 dz, u32 color)
+{
+    f32 z_init[8];
+    f32 z_cur = z0;
+    for (i32 k = 0; k < 8; k++)
+    {
+        z_init[k] = z_cur;
+        z_cur = z_cur + dz;
+    }
+    f32 dz8 = dz * 8.0f;
+    u32 col32 = color;
+    u64 p_c  = (u64)col_ptr;
+    u64 p_z  = (u64)z_ptr;
+    u64 p_zi = (u64)&z_init[0];
+    u64 p_dz = (u64)&dz8;
+    u64 p_cl = (u64)&col32;
+    u64 n8   = count & ~7;
+
+    if (n8 > 0)
+    {
+        asm {
+            mov rdi, [p_c]
+            mov rdx, [p_z]
+            mov rsi, [p_zi]
+            mov r8,  [p_dz]
+            mov r9,  [p_cl]
+            mov rcx, [n8]
+            vmovups      ymm0, [rsi]    ; new_z (8 lanes)
+            vbroadcastss ymm1, [r8]     ; dz * 8
+            vpbroadcastd ymm2, [r9]     ; flat color
+        loop_rf_a:
+            vmovups ymm3, [rdx]         ; old_z
+            vcmpps  ymm4, ymm3, ymm0, 1 ; mask = (old_z < new_z)
+            vmovmskps eax, ymm4
+            test rax, rax
+            jz skip_rf_a
+            vblendvps ymm3, ymm3, ymm0, ymm4
+            vmovups [rdx], ymm3
+            vmovdqu ymm5, [rdi]
+            vpblendvb ymm5, ymm5, ymm2, ymm4
+            vmovdqu [rdi], ymm5
+        skip_rf_a:
+            vaddps ymm0, ymm0, ymm1
+            add rdi, 32
+            add rdx, 32
+            sub rcx, 8
+            jnz loop_rf_a
+            vzeroupper
+        }
+    }
+
+    f32 zt = z0 + dz * (f32)n8;
+    for (u64 i = n8; i < count; i++)
+    {
+        if (zt > z_ptr[i])
+        {
+            z_ptr[i] = zt;
+            col_ptr[i] = color;
+        }
+        zt = zt + dz;
+    }
+}
+
+void _rast_flat_z_sse2(u32 *col_ptr, f32 *z_ptr, u64 count, f32 z0, f32 dz, u32 color)
+{
+    f32 z_init[4];
+    f32 z_cur = z0;
+    for (i32 k = 0; k < 4; k++)
+    {
+        z_init[k] = z_cur;
+        z_cur = z_cur + dz;
+    }
+    f32 dz4_f = dz * 4.0f;
+    u32 dz4_u = *(u32 *)&dz4_f;
+    u32 col32 = color;
+    u64 p_c  = (u64)col_ptr;
+    u64 p_z  = (u64)z_ptr;
+    u64 p_zi = (u64)&z_init[0];
+    u64 p_dz = (u64)&dz4_u;
+    u64 p_cl = (u64)&col32;
+    u64 n4   = count & ~3;
+
+    if (n4 > 0)
+    {
+        asm {
+            mov rdi, [p_c]
+            mov rdx, [p_z]
+            mov rsi, [p_zi]
+            mov r8,  [p_dz]
+            mov r9,  [p_cl]
+            mov rcx, [n4]
+            movups xmm0, [rsi]          ; new_z (4 lanes)
+            movd   xmm1, [r8]
+            pshufd xmm1, xmm1, 0        ; dz * 4
+            movd   xmm2, [r9]
+            pshufd xmm2, xmm2, 0        ; flat color
+        loop_rf_s:
+            movups xmm3, [rdx]          ; old_z
+            movaps xmm4, xmm3
+            cmpps  xmm4, xmm0, 1        ; mask = (old_z < new_z)
+            movmskps eax, xmm4
+            test rax, rax
+            jz skip_rf_s
+            ; merged_z = (new_z & mask) | (old_z & ~mask)
+            movaps xmm5, xmm0
+            andps  xmm5, xmm4
+            movaps xmm6, xmm4
+            andnps xmm6, xmm3
+            orps   xmm5, xmm6
+            movups [rdx], xmm5
+            ; merged_col = (flat_col & mask) | (old_col & ~mask)
+            movdqu xmm7, [rdi]
+            movaps xmm5, xmm2
+            andps  xmm5, xmm4
+            movaps xmm6, xmm4
+            andnps xmm6, xmm7
+            orps   xmm5, xmm6
+            movdqu [rdi], xmm5
+        skip_rf_s:
+            addps xmm0, xmm1
+            add rdi, 16
+            add rdx, 16
+            sub rcx, 4
+            jnz loop_rf_s
+        }
+    }
+
+    f32 zt = z0 + dz * (f32)n4;
+    for (u64 i = n4; i < count; i++)
+    {
+        if (zt > z_ptr[i])
+        {
+            z_ptr[i] = zt;
+            col_ptr[i] = color;
+        }
+        zt = zt + dz;
+    }
+}
+
+//# Depth-tested flat-color horizontal span rasterizer (inverse-Z: larger = closer).
+//# Uses 8-wide AVX2 / 4-wide SSE2 early-Z skip + masked stores.
+void rast_span_flat_z(u32 *col_row, f32 *z_row, i32 x0, i32 x1,
+                      f32 invz_start, f32 dinvz_dx, u32 color)
+{
+    if (!col_row || !z_row || x1 < x0) { return; }
+    init();
+    u64 count = (u64)(x1 - x0 + 1);
+    u32 *cp = col_row + (u64)x0;
+    f32 *zp = z_row + (u64)x0;
+    if (_eff_mode == SIMD_MODE_AVX2)
+    {
+        _rast_flat_z_avx2(cp, zp, count, invz_start, dinvz_dx, color);
+        return;
+    }
+    if (_eff_mode == SIMD_MODE_SSE2)
+    {
+        _rast_flat_z_sse2(cp, zp, count, invz_start, dinvz_dx, color);
+        return;
+    }
+    f32 z = invz_start;
+    for (u64 i = 0; i < count; i++)
+    {
+        if (z > zp[i])
+        {
+            zp[i] = z;
+            cp[i] = color;
+        }
+        z = z + dinvz_dx;
+    }
+}
+
+struct _tex_span_args_t {
+    f32 invz_init[8];
+    f32 uoz_init[8];
+    f32 voz_init[8];
+    f32 dinvz8;
+    f32 duoz8;
+    f32 dvoz8;
+    f32 one_f;
+    u32 wmask;
+    u32 hmask;
+    u32 sh_shift;
+    u32 shade;
+    u32 mask_ff;
+    u32 mask_alpha;
+};
+
+void _rast_tex_z_pow2_avx2(u32 *cp, f32 *zp, u64 count,
+                           f32 invz0, f32 dinvz,
+                           f32 uoz0, f32 duoz,
+                           f32 voz0, f32 dvoz,
+                           u32 *tex, u32 wmask, u32 hmask, u32 w_shift, u32 shade_256)
+{
+    _tex_span_args_t a;
+    f32 cz = invz0;
+    f32 cu = uoz0;
+    f32 cv = voz0;
+    for (i32 k = 0; k < 8; k++)
+    {
+        a.invz_init[k] = cz; cz = cz + dinvz;
+        a.uoz_init[k]  = cu; cu = cu + duoz;
+        a.voz_init[k]  = cv; cv = cv + dvoz;
+    }
+    a.dinvz8     = dinvz * 8.0f;
+    a.duoz8      = duoz  * 8.0f;
+    a.dvoz8      = dvoz  * 8.0f;
+    a.one_f      = 1.0f;
+    a.wmask      = wmask;
+    a.hmask      = hmask;
+    a.sh_shift   = w_shift;
+    a.shade      = shade_256;
+    a.mask_ff    = 0xFF;
+    a.mask_alpha = 0xFF000000;
+
+    u64 p_c   = (u64)cp;
+    u64 p_z   = (u64)zp;
+    u64 p_tex = (u64)tex;
+    u64 p_arg = (u64)&a;
+    u64 n8    = count & ~7;
+
+    if (n8 > 0)
+    {
+        // Note: w_shift is applied via vpslld with xmm count in ymm/xmm15
+        u32 sh32 = w_shift;
+        u64 p_sh = (u64)&sh32;
+        asm {
+            mov rdi, [p_c]
+            mov rdx, [p_z]
+            mov r8,  [p_tex]
+            mov rsi, [p_arg]
+            mov r9,  [p_sh]
+            mov rcx, [n8]
+
+            vmovups      ymm0, [rsi]        ; invz (offset 0)
+            vmovups      ymm1, [rsi+32]     ; uoz  (offset 32)
+            vmovups      ymm2, [rsi+64]     ; voz  (offset 64)
+            vbroadcastss ymm3, [rsi+96]     ; dinvz8
+            vbroadcastss ymm4, [rsi+100]    ; duoz8
+            vbroadcastss ymm5, [rsi+104]    ; dvoz8
+            vbroadcastss ymm6, [rsi+108]    ; 1.0f
+            vpbroadcastd ymm7, [rsi+112]    ; wmask
+            vpbroadcastd ymm8, [rsi+116]    ; hmask
+            vpbroadcastd ymm9, [rsi+124]    ; shade (0..256)
+            vpbroadcastd ymm10, [rsi+128]   ; 0xFF
+            vpbroadcastd ymm11, [rsi+132]   ; 0xFF000000
+            vmovd        xmm15, [r9]        ; w_shift count (low 32 bits)
+
+        loop_rt_a:
+            vmovups ymm12, [rdx]            ; old_z
+            vcmpps  ymm13, ymm12, ymm0, 1   ; mask = (old_z < invz)
+            vmovmskps eax, ymm13
+            test rax, rax
+            jz skip_rt_a
+
+            ; Update Z buffer (masked)
+            vblendvps ymm12, ymm12, ymm0, ymm13
+            vmovups [rdx], ymm12
+
+            ; Perspective-correct U, V = (uoz / invz, voz / invz)
+            vdivps     ymm14, ymm6, ymm0    ; w = 1.0f / invz
+            vmulps     ymm12, ymm1, ymm14   ; u_texel
+            vcvttps2dq ymm12, ymm12         ; tx
+            vpand      ymm12, ymm12, ymm7   ; tx & wmask
+
+            vmulps     ymm14, ymm2, ymm14   ; v_texel
+            vcvttps2dq ymm14, ymm14         ; ty
+            vpand      ymm14, ymm14, ymm8   ; ty & hmask
+            vpslld     ymm14, ymm14, xmm15  ; ty << w_shift
+            vpaddd     ymm14, ymm14, ymm12  ; tidx = (ty << w_shift) + tx
+
+            ; Hardware 8-way texture gather: dst=ymm12, idx=ymm14, gmask=ymm13_copy?
+            ; Keep ymm13 intact for final vpblendvb! Copy mask into scratch? We need 1 free reg:
+            ; Wait: push/reuse ymm6 (1.0f) temporarily and reload from [rsi+108]!
+            vmovdqu    ymm6, ymm13          ; gmask = mask (3 distinct regs: ymm12, ymm14, ymm6)
+            vpgatherdd ymm12, [r8+ymm14*4], ymm6
+
+            ; Shade RGB by shade_256 (0..256) in ymm9:
+            ; B = ((texel & 0xFF) * shade) >> 8
+            vpand   ymm14, ymm12, ymm10
+            vpmulld ymm14, ymm14, ymm9
+            vpsrld  ymm14, ymm14, 8
+            vpor    ymm14, ymm14, ymm11     ; 0xFF000000 | B
+
+            ; G = (((texel >> 8) & 0xFF) * shade) >> 8 -> << 8
+            vpsrld  ymm6,  ymm12, 8
+            vpand   ymm6,  ymm6,  ymm10
+            vpmulld ymm6,  ymm6,  ymm9
+            vpsrld  ymm6,  ymm6,  8
+            vpslld  ymm6,  ymm6,  8
+            vpor    ymm14, ymm14, ymm6
+
+            ; R = (((texel >> 16) & 0xFF) * shade) >> 8 -> << 16
+            vpsrld  ymm12, ymm12, 16
+            vpand   ymm12, ymm12, ymm10
+            vpmulld ymm12, ymm12, ymm9
+            vpsrld  ymm12, ymm12, 8
+            vpslld  ymm12, ymm12, 16
+            vpor    ymm14, ymm14, ymm12     ; shaded ARGB in ymm14
+
+            ; Restore 1.0f in ymm6
+            vbroadcastss ymm6, [rsi+108]
+
+            ; Masked color store into [rdi]
+            vmovdqu   ymm12, [rdi]
+            vpblendvb ymm12, ymm12, ymm14, ymm13
+            vmovdqu   [rdi], ymm12
+
+        skip_rt_a:
+            vaddps ymm0, ymm0, ymm3
+            vaddps ymm1, ymm1, ymm4
+            vaddps ymm2, ymm2, ymm5
+            add rdi, 32
+            add rdx, 32
+            sub rcx, 8
+            jnz loop_rt_a
+            vzeroupper
+        }
+    }
+
+    // Scalar tail (< 8 pixels)
+    f32 fn = (f32)n8;
+    f32 iz = invz0 + dinvz * fn;
+    f32 uu = uoz0  + duoz  * fn;
+    f32 vv = voz0  + dvoz  * fn;
+    for (u64 i = n8; i < count; i++)
+    {
+        if (iz > zp[i])
+        {
+            zp[i] = iz;
+            f32 w = 1.0f / iz;
+            i32 tx = (i32)(uu * w) & (i32)wmask;
+            i32 ty = (i32)(vv * w) & (i32)hmask;
+            u32 tc = tex[((u32)ty << w_shift) + (u32)tx];
+            u32 r = (((tc >> 16) & 0xFF) * shade_256) >> 8;
+            u32 g = (((tc >> 8)  & 0xFF) * shade_256) >> 8;
+            u32 b = ((tc & 0xFF) * shade_256) >> 8;
+            cp[i] = 0xFF000000 | (r << 16) | (g << 8) | b;
+        }
+        iz = iz + dinvz;
+        uu = uu + duoz;
+        vv = vv + dvoz;
+    }
+}
+
+//# Perspective-correct textured + lit + Z-buffered horizontal span rasterizer.
+//# uoz = (u_texel / z), voz = (v_texel / z), shade_256 in 0..256.
+//# Power-of-2 textures take the 8-wide AVX2 vpgatherdd fast path on T470.
+void rast_span_tex_z(u32 *col_row, f32 *z_row, i32 x0, i32 x1,
+                     f32 invz_start, f32 dinvz_dx,
+                     f32 uoz_start, f32 duoz_dx,
+                     f32 voz_start, f32 dvoz_dx,
+                     u32 *tex, i32 tex_w, i32 tex_h, u32 shade_256)
+{
+    if (!col_row || !z_row || !tex || tex_w <= 0 || tex_h <= 0 || x1 < x0)
+    {
+        return;
+    }
+    init();
+    u64 count = (u64)(x1 - x0 + 1);
+    u32 *cp = col_row + (u64)x0;
+    f32 *zp = z_row + (u64)x0;
+    if (shade_256 > 256) { shade_256 = 256; }
+
+    u32 tw = (u32)tex_w;
+    u32 th = (u32)tex_h;
+    bool pow2 = ((tw & (tw - 1)) == 0) && ((th & (th - 1)) == 0);
+
+    if (pow2 && _eff_mode == SIMD_MODE_AVX2 && count >= 8)
+    {
+        u32 w_shift = 0;
+        u32 tmp = tw;
+        while (tmp > 1) { tmp = tmp >> 1; w_shift++; }
+        _rast_tex_z_pow2_avx2(cp, zp, count,
+                              invz_start, dinvz_dx,
+                              uoz_start, duoz_dx,
+                              voz_start, dvoz_dx,
+                              tex, tw - 1, th - 1, w_shift, shade_256);
+        return;
+    }
+
+    // Fast scalar / power-of-2 fallback (also used on SSE2/QEMU)
+    f32 iz = invz_start;
+    f32 uu = uoz_start;
+    f32 vv = voz_start;
+    if (pow2)
+    {
+        u32 wmask = tw - 1;
+        u32 hmask = th - 1;
+        u32 w_shift = 0;
+        u32 tmp = tw;
+        while (tmp > 1) { tmp = tmp >> 1; w_shift++; }
+        for (u64 i = 0; i < count; i++)
+        {
+            if (iz > zp[i])
+            {
+                zp[i] = iz;
+                f32 w = 1.0f / iz;
+                u32 tx = (u32)((i32)(uu * w)) & wmask;
+                u32 ty = (u32)((i32)(vv * w)) & hmask;
+                u32 tc = tex[(ty << w_shift) + tx];
+                u32 r = (((tc >> 16) & 0xFF) * shade_256) >> 8;
+                u32 g = (((tc >> 8)  & 0xFF) * shade_256) >> 8;
+                u32 b = ((tc & 0xFF) * shade_256) >> 8;
+                cp[i] = 0xFF000000 | (r << 16) | (g << 8) | b;
+            }
+            iz = iz + dinvz_dx;
+            uu = uu + duoz_dx;
+            vv = vv + dvoz_dx;
+        }
+        return;
+    }
+
+    for (u64 i = 0; i < count; i++)
+    {
+        if (iz > zp[i])
+        {
+            zp[i] = iz;
+            f32 w = 1.0f / iz;
+            i32 tx = (i32)(uu * w);
+            i32 ty = (i32)(vv * w);
+            if (tx < 0) { tx = 0; }
+            if (ty < 0) { ty = 0; }
+            if (tx >= tex_w) { tx = tex_w - 1; }
+            if (ty >= tex_h) { ty = tex_h - 1; }
+            u32 tc = tex[(u32)ty * tw + (u32)tx];
+            u32 r = (((tc >> 16) & 0xFF) * shade_256) >> 8;
+            u32 g = (((tc >> 8)  & 0xFF) * shade_256) >> 8;
+            u32 b = ((tc & 0xFF) * shade_256) >> 8;
+            cp[i] = 0xFF000000 | (r << 16) | (g << 8) | b;
+        }
+        iz = iz + dinvz_dx;
+        uu = uu + duoz_dx;
+        vv = vv + dvoz_dx;
+    }
+}
+
+// ====================================================================
+// 6. Diagnostics & Quick Benchmark
+// ====================================================================
+
+//# Print detected CPU SIMD capabilities and active mode.
+void status()
+{
+    init();
+    c::printf("SIMD: active=%s (%u-wide) | SSE2=%d SSE4.1=%d AVX=%d AVX2=%d FMA=%d\n",
+              mode_name(), (u64)width(),
+              (i64)_has_sse2, (i64)_has_sse41, (i64)_has_avx, (i64)_has_avx2, (i64)_has_fma);
+}
+
+//# Run a quick Scalar vs SSE2 vs AVX2 throughput benchmark on 1M pixels.
+void bench()
+{
+    init();
+    u64 n = 262144; // 512x512 = 1 MiB color + 1 MiB depth
+    u32 *col = (u32 *)c::malloc(n * 4);
+    f32 *dep = (f32 *)c::malloc(n * 4);
+    if (!col || !dep)
+    {
+        if (col) { c::free((u8 *)col); }
+        if (dep) { c::free((u8 *)dep); }
+        return;
+    }
+
+    u32 saved = _req_mode;
+    u32 modes[3];
+    modes[0] = SIMD_MODE_SCALAR;
+    modes[1] = SIMD_MODE_SSE2;
+    modes[2] = SIMD_MODE_AVX2;
+
+    c::printf("SIMD bench (262144 px x 16 iters clear_color_depth):\n");
+    for (i32 m = 0; m < 3; m++)
+    {
+        set_mode(modes[m]);
+        if (modes[m] == SIMD_MODE_AVX2 && _has_avx2 == 0) { continue; }
+        if (modes[m] == SIMD_MODE_SSE2 && _has_sse2 == 0) { continue; }
+        u64 t0 = c::pit_timestamp_us();
+        for (i32 it = 0; it < 16; it++)
+        {
+            clear_color_depth(col, 0xFF112233, dep, 0.0f, n);
+        }
+        u64 dt = c::pit_timestamp_us() - t0;
+        c::printf("  %-6s: %llu us\n", mode_name(), dt);
+    }
+
+    set_mode(saved);
+    c::free((u8 *)col);
+    c::free((u8 *)dep);
+}
+
+} // namespace simd
+
+#endif

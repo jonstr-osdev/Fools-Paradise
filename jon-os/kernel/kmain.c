@@ -107,6 +107,8 @@ void kmain(boot_info_t *boot_info)
     serial_init();
     dbg_serial("KMAIN:ALIVE\r\n");
 
+    cpu_simd_init_bsp();
+
     vbe_boot_info = &boot_info->vbe;
 
     dbg_serial("FB: ");

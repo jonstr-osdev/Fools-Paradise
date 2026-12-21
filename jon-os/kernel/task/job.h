@@ -50,9 +50,11 @@ job_t *job_submit(uint8_t cpu_index, job_fn_t fn, void *arg);
 
 /* wait for a job to complete.
    yield-spins until job->state == JOB_DONE.
-   returns the job result.
-   caller is responsible for freeing the job_t afterward. */
+   returns the job result and frees the job_t. */
 uint64_t job_wait(job_t *job);
+
+/* non-blocking check: returns 1 if job has finished, 0 otherwise. */
+int job_is_done(job_t *job);
 
 /* poll and execute one job from this CPU's ring.
    called from AP idle loop. returns 1 if a job was executed, 0 if ring empty. */

@@ -79,6 +79,58 @@ static inline void cpu_write_cr0(uint64_t val)
     __asm__ volatile("mov cr0, %0" :: "r"(val) : "memory");
 }
 
+static inline uint64_t cpu_read_cr4(void)
+{
+    uint64_t val;
+    __asm__ volatile("mov %0, cr4" : "=r"(val));
+    return val;
+}
+
+static inline void cpu_write_cr4(uint64_t val)
+{
+    __asm__ volatile("mov cr4, %0" :: "r"(val) : "memory");
+}
+
+static inline void cpu_cpuid(uint32_t leaf, uint32_t subleaf,
+                             uint32_t *eax, uint32_t *ebx,
+                             uint32_t *ecx, uint32_t *edx)
+{
+    uint32_t a, b, c, d;
+    __asm__ volatile("cpuid"
+                     : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
+                     : "a"(leaf), "c"(subleaf));
+    if (eax)
+    {
+        *eax = a;
+    }
+    if (ebx)
+    {
+        *ebx = b;
+    }
+    if (ecx)
+    {
+        *ecx = c;
+    }
+    if (edx)
+    {
+        *edx = d;
+    }
+}
+
+static inline uint64_t cpu_xgetbv(uint32_t xcr)
+{
+    uint32_t lo, hi;
+    __asm__ volatile(".byte 0x0F, 0x01, 0xD0" : "=a"(lo), "=d"(hi) : "c"(xcr));
+    return ((uint64_t)hi << 32) | lo;
+}
+
+static inline void cpu_xsetbv(uint32_t xcr, uint64_t val)
+{
+    uint32_t lo = (uint32_t)val;
+    uint32_t hi = (uint32_t)(val >> 32);
+    __asm__ volatile(".byte 0x0F, 0x01, 0xD1" :: "c"(xcr), "a"(lo), "d"(hi) : "memory");
+}
+
 /* ---- alignment helpers ---- */
 
 #define PAGE_ALIGN_UP(addr) (((addr) + 0xFFFULL) & ~0xFFFULL)

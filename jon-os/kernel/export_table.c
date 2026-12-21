@@ -24,10 +24,12 @@
 #include "stdlib/stdio.h"
 #include "stdlib/string.h"
 #include "stdlib/stdlib.h"
+#include "stdlib/memcpy_sse2.h"
 #include "arch/idt.h"
 #include "arch/pit.h"
 #include "arch/rtc.h"
 #include "arch/apic.h"
+#include "arch/smp.h"
 #include "arch/tss.h"
 #include "drivers/keyboard.h"
 #include "drivers/mouse.h"
@@ -37,6 +39,7 @@
 #include "drivers/pci.h"
 #include "mm/pmm.h"
 #include "task/task.h"
+#include "task/job.h"
 #include "event/event.h"
 #include "fs/fpfs.h"
 #include "ui/ui.h"
@@ -103,6 +106,7 @@ MOSL_EXPORT_NAMED("vsnprintf", mosl_vsnprintf, (0));
    stdlib/string
    ====================================================================== */
 MOSL_EXPORT(memcpy);
+MOSL_EXPORT_SIG(memcpy_sse2, "(ptr dst, ptr src, u64 n) -> U0");
 MOSL_EXPORT(memmove);
 MOSL_EXPORT(memset);
 MOSL_EXPORT(memcmp);
@@ -177,6 +181,17 @@ MOSL_EXPORT(apic_eoi);
 MOSL_EXPORT(apic_timer_ticks_per_ms);
 MOSL_EXPORT(apic_timer_start);
 MOSL_EXPORT(apic_timer_stop);
+
+/* ======================================================================
+   arch/smp
+   ====================================================================== */
+MOSL_EXPORT_SIG(smp_cpu_count, "() -> u32");
+MOSL_EXPORT_SIG(smp_online_cpus, "() -> u32");
+MOSL_EXPORT_SIG(cpu_has_sse2, "() -> i32");
+MOSL_EXPORT_SIG(cpu_has_sse41, "() -> i32");
+MOSL_EXPORT_SIG(cpu_has_avx, "() -> i32");
+MOSL_EXPORT_SIG(cpu_has_avx2, "() -> i32");
+MOSL_EXPORT_SIG(cpu_has_fma, "() -> i32");
 
 /* ======================================================================
    arch/tss
@@ -285,6 +300,9 @@ MOSL_EXPORT(task_dma_alloc_pages);
 MOSL_EXPORT(task_dma_free_pages);
 MOSL_EXPORT(task_register_hw_quiesce);
 MOSL_EXPORT(task_clear_hw_quiesce);
+MOSL_EXPORT_SIG(job_submit, "(u8 cpu_index, ptr fn, ptr arg) -> ptr");
+MOSL_EXPORT_SIG(job_wait, "(ptr job) -> u64");
+MOSL_EXPORT_SIG(job_is_done, "(ptr job) -> i32");
 
 /* ======================================================================
    proc
@@ -360,6 +378,8 @@ MOSL_EXPORT(compositor_remove);
 MOSL_EXPORT(compositor_stat_runs);
 MOSL_EXPORT(canvas_new);
 MOSL_EXPORT(canvas_free);
+MOSL_EXPORT_SIG(blit_scaled_sse2, "(ptr dst, u32 dst_pitch, ptr src, u32 src_stride, u32 src_w, u32 src_h, u32 scale) -> U0");
+MOSL_EXPORT_SIG(fb_blit_scaled_direct, "(u32 dx, u32 dy, ptr src, u32 src_w, u32 src_h, u32 scale) -> U0");
 
 /* ======================================================================
    wm

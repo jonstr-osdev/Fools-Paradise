@@ -11,9 +11,10 @@
 [BITS 64]
 
 extern task_exit
+extern g_use_xsave
 
 %define TASK_RSP_OFF		0
-%define TASK_FXSAVE_OFF		16
+%define TASK_FPU_PTR_OFF	8
 
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
@@ -36,11 +37,22 @@ context_switch:
 	; save current RSP
 	mov	[rdi + TASK_RSP_OFF], rsp
 
-	; save old task's FPU/SSE state
-	fxsave	[rdi + TASK_FXSAVE_OFF]
-
-	; restore new task's FPU/SSE state
-	fxrstor	[rsi + TASK_FXSAVE_OFF]
+	; save old task's FPU/SSE/AVX state and restore new task's state
+	mov	rcx, [rdi + TASK_FPU_PTR_OFF]
+	mov	r8,  [rsi + TASK_FPU_PTR_OFF]
+	cmp	byte [rel g_use_xsave], 0
+	jne	.use_xsave
+	fxsave	[rcx]
+	fxrstor	[r8]
+	jmp	.fpu_done
+.use_xsave:
+	mov	eax, 7
+	xor	edx, edx
+	xsave	[rcx]
+	mov	eax, 7
+	xor	edx, edx
+	xrstor	[r8]
+.fpu_done:
 
 	; load new task's RSP
 	mov	rsp, [rsi + TASK_RSP_OFF]

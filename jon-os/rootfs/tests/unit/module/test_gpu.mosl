@@ -1,0 +1,190 @@
+// test_gpu.mosl -- Unit tests for /lib/gpu.mosl (Gen9 BCS packet encoding,
+//                  toggle/fallback lifecycle, surface map/fill/blit/clip, zero leaks)
+#include "/tests/unit/module/harness.mosl"
+#include "/lib/gpu.mosl"
+#include "/widgets/gpu_toggle.mosl"
+_mod_start("GPU");
+
+void _test_gpu_packets()
+{
+    _section("GPU GEN9 64-BIT PACKET ENCODERS");
+
+    u32 pkt[10];
+
+    // 1. XY_COLOR_BLT (7 DWords + MI_NOOP pad = 8 DWords)
+    u32 n_col = gpu::encode_color_blt(&pkt[0], 0x0000000102030000, 7680,
+                                      10, 20, 110, 220, 0xFF336699);
+    _check_eq((i64)n_col, 8, "gpu: XY_COLOR_BLT length == 8 dwords");
+    _check_hex((i64)pkt[0], 0x54300005, "gpu: XY_COLOR_BLT DW0 opcode+len");
+    _check_hex((i64)pkt[1], (i64)(0x03F00000 | 7680), "gpu: XY_COLOR_BLT DW1 32bpp+PATCOPY+pitch");
+    _check_hex((i64)pkt[2], (i64)((20 << 16) | 10), "gpu: XY_COLOR_BLT DW2 (x1,y1)");
+    _check_hex((i64)pkt[3], (i64)((220 << 16) | 110), "gpu: XY_COLOR_BLT DW3 (x2,y2)");
+    _check_hex((i64)pkt[4], 0x02030000, "gpu: XY_COLOR_BLT DW4 addr low32");
+    _check_hex((i64)pkt[5], 0x00000001, "gpu: XY_COLOR_BLT DW5 addr high16");
+    _check_hex((i64)pkt[6], 0xFF336699, "gpu: XY_COLOR_BLT DW6 fill color");
+    _check_hex((i64)pkt[7], 0x00000000, "gpu: XY_COLOR_BLT DW7 MI_NOOP QWORD pad");
+
+    // 2. XY_SRC_COPY_BLT (10 DWords)
+    u32 n_cpy = gpu::encode_src_copy_blt(&pkt[0],
+                                         0x0000000211220000, 3200,
+                                         5, 6, 85, 66,
+                                         0x0000000333440000, 1600,
+                                         1, 2);
+    _check_eq((i64)n_cpy, 10, "gpu: XY_SRC_COPY_BLT length == 10 dwords");
+    _check_hex((i64)pkt[0], 0x54F00008, "gpu: XY_SRC_COPY_BLT DW0 opcode+len");
+    _check_hex((i64)pkt[1], (i64)(0x03CC0000 | 3200), "gpu: XY_SRC_COPY_BLT DW1 32bpp+SRCCOPY+pitch");
+    _check_hex((i64)pkt[2], (i64)((6 << 16) | 5), "gpu: XY_SRC_COPY_BLT DW2 dst (x1,y1)");
+    _check_hex((i64)pkt[3], (i64)((66 << 16) | 85), "gpu: XY_SRC_COPY_BLT DW3 dst (x2,y2)");
+    _check_hex((i64)pkt[4], 0x11220000, "gpu: XY_SRC_COPY_BLT DW4 dst low32");
+    _check_hex((i64)pkt[5], 0x00000002, "gpu: XY_SRC_COPY_BLT DW5 dst high16");
+    _check_hex((i64)pkt[6], (i64)((2 << 16) | 1), "gpu: XY_SRC_COPY_BLT DW6 src (x1,y1)");
+    _check_hex((i64)pkt[7], 1600, "gpu: XY_SRC_COPY_BLT DW7 src pitch");
+    _check_hex((i64)pkt[8], 0x33440000, "gpu: XY_SRC_COPY_BLT DW8 src low32");
+    _check_hex((i64)pkt[9], 0x00000003, "gpu: XY_SRC_COPY_BLT DW9 src high16");
+
+    // 3. MI_FLUSH_DW (5 DWords + MI_NOOP = 6 DWords, with & without TLB invalidate)
+    u32 n_fl = gpu::encode_flush_dw(&pkt[0], 0x0000000001004080, 42, false);
+    _check_eq((i64)n_fl, 6, "gpu: MI_FLUSH_DW length == 6 dwords");
+    _check_hex((i64)pkt[0], 0x13004003, "gpu: MI_FLUSH_DW DW0 no TLB");
+    _check_hex((i64)pkt[1], 0x01004084, "gpu: MI_FLUSH_DW DW1 GGTT addr | USE_GTT");
+    _check_hex((i64)pkt[2], 0x00000000, "gpu: MI_FLUSH_DW DW2 high16");
+    _check_eq((i64)pkt[3], 42, "gpu: MI_FLUSH_DW DW3 seqno");
+    _check_hex((i64)pkt[5], 0x00000000, "gpu: MI_FLUSH_DW DW5 MI_NOOP pad");
+
+    gpu::encode_flush_dw(&pkt[0], 0x0000000001004080, 99, true);
+    _check_hex((i64)pkt[0], 0x13044003, "gpu: MI_FLUSH_DW DW0 with TLB bit 18");
+}
+
+void _test_gpu_lifecycle_and_ops()
+{
+    _section("GPU LIFECYCLE, TOGGLE & 2D OPS");
+
+    gpu::shutdown();
+    u64 free_before = c::pmm_free_pages();
+
+    i32 hw = gpu::init();
+    if (!gpu::is_hw_available())
+    {
+        // Standard QEMU / non-Gen9 software fallback path
+        _check_eq((i64)hw, 0, "gpu: init returns 0 on non-Gen9 hardware");
+        _check(!gpu::is_enabled(), "gpu: is_enabled false in CPU-SW");
+        _check_eq((i64)c::strcmp(gpu::mode_name(), "CPU-SW"), 0, "gpu: mode_name is CPU-SW");
+        _check(!gpu::enable(true), "gpu: enable(true) cleanly stays false without Gen9");
+        _check(!gpu::toggle(), "gpu: toggle() cleanly stays false without Gen9");
+        _check(gpu::sync(), "gpu: sync() no-op returns true in CPU-SW");
+    }
+    else
+    {
+        // Real Intel Gen9 hardware path (e.g. ThinkPad T470 HD 520)
+        _check(gpu::enable(false) == false, "gpu: enable(false) turns HD520 OFF");
+        _check_eq((i64)c::strcmp(gpu::mode_name(), "HD520-OFF"), 0, "gpu: mode_name HD520-OFF");
+        _check(gpu::enable(true) == true, "gpu: enable(true) turns HD520 ON");
+        _check_eq((i64)c::strcmp(gpu::mode_name(), "HD520-BCS"), 0, "gpu: mode_name HD520-BCS");
+        _check(gpu::sync(), "gpu: sync() completes on HD520");
+    }
+
+    // Surface map with non-tight stride (w=32, h=24, stride=40)
+    u32 w = 32;
+    u32 h = 24;
+    u32 stride = 40;
+    u32 *b1 = (u32 *)c::malloc((u64)stride * (u64)h * 4);
+    u32 *b2 = (u32 *)c::malloc((u64)stride * (u64)h * 4);
+    _check(b1 != nullptr && b2 != nullptr, "gpu: alloc test surface buffers");
+
+    for (u32 i = 0; i < stride * h; i++)
+    {
+        b1[i] = 0xDEADBEEF;
+        b2[i] = 0xFEEDFACE;
+    }
+
+    i32 s1 = gpu::map_buffer(b1, w, h, stride);
+    i32 s2 = gpu::map_buffer(b2, w, h, stride);
+    _check(s1 > 0 && s2 > 0 && s1 != s2, "gpu: map_buffer returns distinct handles > 0");
+
+    // 1. Clear surface 1 (must respect stride padding!)
+    gpu::clear(s1, 0xFF112233);
+    gpu::sync();
+    bool ok_clear = true;
+    for (u32 y = 0; y < h; y++)
+    {
+        for (u32 x = 0; x < stride; x++)
+        {
+            u32 want = (x < w) ? 0xFF112233 : 0xDEADBEEF;
+            if (b1[y * stride + x] != want) { ok_clear = false; }
+        }
+    }
+    _check(ok_clear, "gpu: clear fills [0..w) and preserves stride padding");
+
+    // 2. Clipped fill_rect (negative start + right/bottom clipping + out-of-bounds)
+    gpu::fill_rect(s1, -4, -3, 10, 8, 0xFFAABBCC);      // clips to [0..6) x [0..5)
+    gpu::fill_rect(s1, 28, 20, 10, 10, 0xFF445566);     // clips to [28..32) x [20..24)
+    gpu::fill_rect(s1, 200, 200, 10, 10, 0xFFFFFFFF);   // completely out-of-bounds
+    gpu::sync();
+    _check_hex((i64)b1[0 * stride + 0],  0xFFAABBCC, "gpu: fill_rect top-left clip interior");
+    _check_hex((i64)b1[4 * stride + 5],  0xFFAABBCC, "gpu: fill_rect top-left clip corner");
+    _check_hex((i64)b1[4 * stride + 6],  0xFF112233, "gpu: fill_rect top-left clip outside X");
+    _check_hex((i64)b1[5 * stride + 5],  0xFF112233, "gpu: fill_rect top-left clip outside Y");
+    _check_hex((i64)b1[23 * stride + 31], 0xFF445566, "gpu: fill_rect bottom-right clip");
+    _check_hex((i64)b1[23 * stride + 32], 0xDEADBEEF, "gpu: fill_rect stride sentinel intact");
+
+    // 3. Blit s1 -> s2 with clipping
+    gpu::clear(s2, 0xFF000000);
+    gpu::blit(s2, 5, 4, s1, 0, 0, 10, 8);
+    gpu::blit(s2, -2, -2, s1, 0, 0, 4, 4); // clips to dst (0,0) <- src (2,2), 2x2
+    gpu::sync();
+    _check_hex((i64)b2[4 * stride + 5],  0xFFAABBCC, "gpu: blit s1->s2 interior");
+    _check_hex((i64)b2[8 * stride + 10], 0xFFAABBCC, "gpu: blit s1->s2 corner (5+5,4+4)");
+    _check_hex((i64)b2[9 * stride + 11], 0xFF112233, "gpu: blit s1->s2 bg pixel");
+    _check_hex((i64)b2[0 * stride + 0],  0xFFAABBCC, "gpu: blit negative-dst clip");
+
+    // 4. Vertical self-overlap blit (s2 -> s2, dy > sy)
+    for (u32 y = 0; y < 8; y++)
+    {
+        for (u32 x = 0; x < 8; x++)
+        {
+            b2[y * stride + x] = 0xFF000000 | ((y + 1) << 16) | x;
+        }
+    }
+    gpu::blit(s2, 0, 2, s2, 0, 0, 8, 6);
+    gpu::sync();
+    bool ok_ovl = true;
+    for (u32 y = 0; y < 6; y++)
+    {
+        for (u32 x = 0; x < 8; x++)
+        {
+            u32 want = 0xFF000000 | ((y + 1) << 16) | x;
+            if (b2[(y + 2) * stride + x] != want) { ok_ovl = false; }
+        }
+    }
+    _check(ok_ovl, "gpu: self-overlap blit (dy > sy) preserves rows");
+
+    gpu::unmap(s1);
+    gpu::unmap(s2);
+    c::free((u8 *)b1);
+    c::free((u8 *)b2);
+
+    // Shutdown must release any DMA pages cleanly
+    gpu::shutdown();
+    u64 free_after = c::pmm_free_pages();
+    _check_eq((i64)free_after, (i64)free_before, "gpu: zero PMM page leak across init/shutdown");
+
+    // Verify pci_bar_size returns sane 32/64-bit sizes (guards against ~u32 -> 0xFFFFFFFF........ bug)
+    pci_device_t *bga_dev = c::pci_find_vid_did(0x1234, 0x1111);
+    if (bga_dev)
+    {
+        u64 bga_sz = c::pci_bar_size(bga_dev, 0);
+        _check(bga_sz >= 0x00800000 && bga_sz <= 0x10000000 && (bga_sz & (bga_sz - 1)) == 0,
+               "gpu: pci_bar_size(BGA BAR0) is valid power-of-2 without upper-32b sign garbage");
+    }
+
+    // Verify TopBar GPU toggle widget compiled, installed, and removes cleanly
+    _check(topbar::remove(&gpu_widget::widget) == 0, "gpu: TopBar widget compiled, installed, and removed cleanly");
+
+    // Leave GPU initialized for subsequent tests
+    gpu::init();
+}
+
+_test_gpu_packets();
+_test_gpu_lifecycle_and_ops();
+
+_mod_end();

@@ -398,12 +398,24 @@ static void _lex_float_frac(compiler_ctx_t *cc, f64 fval)
             fval *= mul;
         }
     }
+    bool is_f32 = false;
     if (_peek(cc) == 'f' || _peek(cc) == 'F')
     {
+        is_f32 = true;
         cc->pos++;
     }
-    cc->token = TOK_FLOAT_LIT;
-    cc->token_val.float_val = fval;
+    if (is_f32)
+    {
+        union { f32 f; u32 u; } uf;
+        uf.f = (f32)fval;
+        cc->token = TOK_FLOAT32_LIT;
+        cc->token_val.int_val = (i64)(u64)uf.u;
+    }
+    else
+    {
+        cc->token = TOK_FLOAT_LIT;
+        cc->token_val.float_val = fval;
+    }
 }
 
 /* ==== Number parsing ==== */
@@ -457,10 +469,15 @@ static void _lex_number(compiler_ctx_t *cc)
         cc->pos++;
     }
 
-    /* float: digits followed by '.' (but not '..') */
+    /* float: digits followed by '.' (but not '..') or exponent 'e'/'E' */
     if (_peek(cc) == '.' && cc->pos[1] != '.')
     {
         cc->pos++;
+        _lex_float_frac(cc, (f64)val);
+        return;
+    }
+    if (_peek(cc) == 'e' || _peek(cc) == 'E')
+    {
         _lex_float_frac(cc, (f64)val);
         return;
     }
@@ -838,6 +855,7 @@ static void _lex_preproc(compiler_ctx_t *cc)
             gv->type = HTT_GLBL_VAR;
             if (gv->var_class && gv->var_class->ptr_stars_cnt == 0
                 && gv->var_class->raw_type != RT_F64
+                && gv->var_class->raw_type != RT_F32
                 && gv->var_class->raw_type != RT_STRUCT)
             {
                 gv->type = HTT_GLBL_VAR | HTT_CONST_VAL;

@@ -187,7 +187,7 @@ static void _check_jit_break(uint8_t scancode)
         && scancode == 0x2E)
     {
         g_jit_break = 1;
-        g_jit_poll = 1;
+        task_set_jit_poll(1);
     }
 }
 

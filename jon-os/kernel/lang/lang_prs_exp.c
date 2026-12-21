@@ -159,6 +159,24 @@ static u16 _assign_ic(tok_kind_t tok)
     }
 }
 
+static u16 _compound_bin_ic(tok_kind_t tok)
+{
+    switch (tok)
+    {
+    case TOK_PLUS_ASSIGN:    return IC_ADD;
+    case TOK_MINUS_ASSIGN:   return IC_SUB;
+    case TOK_STAR_ASSIGN:    return IC_MUL;
+    case TOK_SLASH_ASSIGN:   return IC_DIV;
+    case TOK_PERCENT_ASSIGN: return IC_MOD;
+    case TOK_AMP_ASSIGN:     return IC_AND;
+    case TOK_PIPE_ASSIGN:    return IC_OR;
+    case TOK_CARET_ASSIGN:   return IC_XOR;
+    case TOK_SHL_ASSIGN:     return IC_SHL;
+    case TOK_SHR_ASSIGN:     return IC_SHR;
+    default:                 return IC_NOP1;
+    }
+}
+
 static bool _is_assign_op(tok_kind_t tok)
 {
     return tok >= TOK_ASSIGN && tok <= TOK_SHR_ASSIGN;
@@ -299,6 +317,72 @@ void prs_expression(compiler_ctx_t *cc, i64 min_prec)
             i64 assign_sz = cc->cur_deref_size;
             hash_class_t *lhs_class = cc->last_expr_class;
             cc->cur_deref_size = 0;
+
+            /* Fast path: scalar local assignment / compound assignment.
+               Avoids IC_LEA_LOCAL + IC_DUP + IC_ASSIGN so non-address-taken
+               locals stay eligible for register pinning and direct stores. */
+            ic_node_t *lhs_node = cc->ic_head.prev;
+            bool is_scalar_local = (lhs_node != &cc->ic_head
+                                    && lhs_node->ic_code == IC_LEA_LOCAL
+                                    && lhs_node->ic_class == lhs_class
+                                    && !(lhs_class && lhs_class->member_lst
+                                         && lhs_class->ptr_stars_cnt == 0));
+
+            if (is_scalar_local && op == TOK_ASSIGN)
+            {
+                i64 local_off = lhs_node->ic_data;
+                hash_class_t *local_cls = lhs_node->ic_class;
+                lhs_node->prev->next = &cc->ic_head;
+                cc->ic_head.prev = lhs_node->prev;
+                free(lhs_node);
+
+                lex(cc);
+                prs_expression(cc, PREC_ASSIGN);
+
+                hash_class_t *rhs_class = cc->last_expr_class;
+                if (rhs_class && lhs_class && !type_eq(rhs_class, lhs_class)
+                    && _is_numeric_class(rhs_class) && _is_numeric_class(lhs_class))
+                {
+                    ic_add(cc, IC_TYPECAST, (i64)rhs_class->raw_type, lhs_class);
+                }
+
+                ic_add(cc, IC_STORE_LOCAL, local_off, local_cls);
+                cc->last_expr_class = lhs_class;
+                continue;
+            }
+            if (is_scalar_local && op != TOK_ASSIGN)
+            {
+                i64 local_off = lhs_node->ic_data;
+                hash_class_t *local_cls = lhs_node->ic_class;
+                lhs_node->ic_code = IC_LOAD_LOCAL;
+
+                lex(cc);
+                ic_add(cc, IC_DUP, 0, (0));
+                prs_expression(cc, PREC_ASSIGN);
+
+                hash_class_t *rhs_class = cc->last_expr_class;
+                if (rhs_class && lhs_class && !type_eq(rhs_class, lhs_class)
+                    && _is_numeric_class(rhs_class) && _is_numeric_class(lhs_class))
+                {
+                    ic_add(cc, IC_TYPECAST, (i64)rhs_class->raw_type, lhs_class);
+                }
+
+                ic_add(cc, _compound_bin_ic(op), 0, lhs_class);
+
+                /* Preserve narrow compound wrap/sign-extension semantics */
+                if (lhs_class && lhs_class->ptr_stars_cnt == 0
+                    && lhs_class->raw_type != RT_F64
+                    && lhs_class->raw_type != RT_F32
+                    && lhs_class->size > 0 && lhs_class->size < 8)
+                {
+                    ic_add(cc, IC_TYPECAST, (i64)RT_I64, lhs_class);
+                }
+
+                ic_add(cc, IC_STORE_LOCAL, local_off, local_cls);
+                cc->last_expr_class = lhs_class;
+                continue;
+            }
+
             lex(cc);
             ic_add(cc, IC_DUP, 0, (0));
             prs_expression(cc, PREC_ASSIGN);
@@ -612,6 +696,17 @@ static void _prs_postfix(compiler_ctx_t *cc)
         {
             i64 pp_sz = 0;
             ic_node_t *last = cc->ic_head.prev;
+            if (last != &cc->ic_head
+                && (last->ic_code == IC_LOAD_LOCAL || last->ic_code == IC_LEA_LOCAL)
+                && last->ic_class == cc->last_expr_class
+                && !(last->ic_class && last->ic_class->member_lst
+                     && last->ic_class->ptr_stars_cnt == 0))
+            {
+                last->ic_code = IC_LOCAL__PP;
+                cc->cur_deref_size = 0;
+                lex(cc);
+                continue;
+            }
             /* Peephole: IC_DEREF → undo it, capture element size for
                size-aware inc (e.g. (*p)++ on u8* must inc byte) */
             if (last != &cc->ic_head && last->ic_code == IC_DEREF)
@@ -657,6 +752,14 @@ static void _prs_postfix(compiler_ctx_t *cc)
             {
                 pp_sz = last->ic_class->size;
             }
+            /* Capture narrow scalar width (e.g. struct member m->u32_field++) */
+            if (pp_sz == 0 && cc->last_expr_class
+                && cc->last_expr_class->ptr_stars_cnt == 0
+                && !cc->last_expr_class->member_lst
+                && cc->last_expr_class->size > 0 && cc->last_expr_class->size < 8)
+            {
+                pp_sz = cc->last_expr_class->size;
+            }
             /* Pointer type with stride > 1: encode as negative ic_data
                so codegen emits ADD qword instead of INC. */
             if (pp_sz == 0 && cc->last_expr_class
@@ -675,6 +778,17 @@ static void _prs_postfix(compiler_ctx_t *cc)
         {
             i64 mm_sz = 0;
             ic_node_t *last = cc->ic_head.prev;
+            if (last != &cc->ic_head
+                && (last->ic_code == IC_LOAD_LOCAL || last->ic_code == IC_LEA_LOCAL)
+                && last->ic_class == cc->last_expr_class
+                && !(last->ic_class && last->ic_class->member_lst
+                     && last->ic_class->ptr_stars_cnt == 0))
+            {
+                last->ic_code = IC_LOCAL__MM;
+                cc->cur_deref_size = 0;
+                lex(cc);
+                continue;
+            }
             if (last != &cc->ic_head && last->ic_code == IC_DEREF)
             {
                 mm_sz = last->ic_data;
@@ -709,6 +823,13 @@ static void _prs_postfix(compiler_ctx_t *cc)
                      && last->ic_class->size > 0 && last->ic_class->size < 8)
             {
                 mm_sz = last->ic_class->size;
+            }
+            if (mm_sz == 0 && cc->last_expr_class
+                && cc->last_expr_class->ptr_stars_cnt == 0
+                && !cc->last_expr_class->member_lst
+                && cc->last_expr_class->size > 0 && cc->last_expr_class->size < 8)
+            {
+                mm_sz = cc->last_expr_class->size;
             }
             if (mm_sz == 0 && cc->last_expr_class
                 && cc->last_expr_class->ptr_stars_cnt > 0
@@ -1526,7 +1647,7 @@ static void _prs_primary_and_prefix(compiler_ctx_t *cc)
         lex(cc);
         return;
 
-    /* Float literal */
+    /* Float literal (f64) */
     case TOK_FLOAT_LIT:
     {
         /* bitcast f64 → i64 for ic_data transmission */
@@ -1537,6 +1658,13 @@ static void _prs_primary_and_prefix(compiler_ctx_t *cc)
         lex(cc);
         return;
     }
+
+    /* Float literal (f32) */
+    case TOK_FLOAT32_LIT:
+        ic_add(cc, IC_IMM_F32, cc->token_val.int_val, (0));
+        cc->last_expr_class = type_from_name("f32");
+        lex(cc);
+        return;
 
     /* String literal */
     case TOK_STR_LIT:
@@ -1960,7 +2088,13 @@ static void _prs_primary_and_prefix(compiler_ctx_t *cc)
             }
             _prs_unary_term(cc);
             {
-                i64 src_rt = cc->last_expr_class ? (i64)cc->last_expr_class->raw_type : 0;
+                i64 src_rt = 0;
+                if (cc->last_expr_class)
+                {
+                    src_rt = (cc->last_expr_class->ptr_stars_cnt > 0)
+                             ? (i64)RT_U64
+                             : (i64)cc->last_expr_class->raw_type;
+                }
                 ic_add(cc, IC_TYPECAST, src_rt, cast_type);
             }
             cc->last_expr_class = cast_type;
@@ -2102,8 +2236,25 @@ static void _prs_primary_and_prefix(compiler_ctx_t *cc)
         cc->want_lvalue = true;
         _prs_unary_term(cc);
         cc->want_lvalue = old_lv;
+        ic_node_t *last = cc->ic_head.prev;
+        if (last != &cc->ic_head && last->ic_code == IC_LEA_LOCAL
+            && last->ic_class == cc->last_expr_class
+            && !(last->ic_class && last->ic_class->member_lst
+                 && last->ic_class->ptr_stars_cnt == 0))
+        {
+            last->ic_code = IC_LOCAL_PP_;
+            cc->cur_deref_size = 0;
+            return;
+        }
         i64 pp_sz = cc->cur_deref_size;
         cc->cur_deref_size = 0;
+        if (pp_sz == 0 && cc->last_expr_class
+            && cc->last_expr_class->ptr_stars_cnt == 0
+            && !cc->last_expr_class->member_lst
+            && cc->last_expr_class->size > 0 && cc->last_expr_class->size < 8)
+        {
+            pp_sz = cc->last_expr_class->size;
+        }
         if (pp_sz == 0 && cc->last_expr_class
             && cc->last_expr_class->ptr_stars_cnt > 0
             && cc->last_expr_class->base_class
@@ -2123,8 +2274,25 @@ static void _prs_primary_and_prefix(compiler_ctx_t *cc)
         cc->want_lvalue = true;
         _prs_unary_term(cc);
         cc->want_lvalue = old_lv;
+        ic_node_t *last = cc->ic_head.prev;
+        if (last != &cc->ic_head && last->ic_code == IC_LEA_LOCAL
+            && last->ic_class == cc->last_expr_class
+            && !(last->ic_class && last->ic_class->member_lst
+                 && last->ic_class->ptr_stars_cnt == 0))
+        {
+            last->ic_code = IC_LOCAL_MM_;
+            cc->cur_deref_size = 0;
+            return;
+        }
         i64 mm_sz = cc->cur_deref_size;
         cc->cur_deref_size = 0;
+        if (mm_sz == 0 && cc->last_expr_class
+            && cc->last_expr_class->ptr_stars_cnt == 0
+            && !cc->last_expr_class->member_lst
+            && cc->last_expr_class->size > 0 && cc->last_expr_class->size < 8)
+        {
+            mm_sz = cc->last_expr_class->size;
+        }
         if (mm_sz == 0 && cc->last_expr_class
             && cc->last_expr_class->ptr_stars_cnt > 0
             && cc->last_expr_class->base_class

@@ -462,9 +462,8 @@ static void _composite_rect(uint16_t dx, uint16_t dy, uint16_t dw, uint16_t dh)
     }
 }
 
-static void _compositor_present(void)
+static void _ensure_dblbuf_init(void)
 {
-    /* one-time: detect WHPX + BGA double-buffering for page-flip invalidation */
     if (!_dblbuf_inited)
     {
         _dblbuf_inited = true;
@@ -485,6 +484,12 @@ static void _compositor_present(void)
             dbg_serial("COMP:DBLBUF off\r\n");
         }
     }
+}
+
+static void _compositor_present(void)
+{
+    /* one-time: detect WHPX + BGA double-buffering for page-flip invalidation */
+    _ensure_dblbuf_init();
 
     /* consume cursor movement from ISR -- restore old 4x4 rect only;
        cursor itself is stamped post-composite as a hardware-like overlay */
@@ -663,6 +668,45 @@ void compositor_present_now(void)
 void compositor_flush(void)
 {
     compositor_run();
+}
+
+void fb_blit_scaled_direct(uint32_t dx, uint32_t dy, const uint32_t *src,
+                           uint32_t src_w, uint32_t src_h, uint32_t scale)
+{
+    if (!_hw_fb || !src || src_w == 0 || src_h == 0 || scale == 0)
+    {
+        return;
+    }
+    if (dx >= _hw_width || dy >= _hw_height)
+    {
+        return;
+    }
+
+    _ensure_dblbuf_init();
+
+    uint32_t max_src_w = ((uint32_t)_hw_width - dx) / scale;
+    uint32_t max_src_h = ((uint32_t)_hw_height - dy) / scale;
+    uint32_t vis_w = (src_w < max_src_w) ? src_w : max_src_w;
+    uint32_t vis_h = (src_h < max_src_h) ? src_h : max_src_h;
+    if (vis_w == 0 || vis_h == 0)
+    {
+        return;
+    }
+
+    size_t off = (size_t)dy * _hw_pitch + (size_t)dx * 4;
+    blit_scaled_sse2_nofence(_hw_fb + off, _hw_pitch, src, src_w, vis_w, vis_h, scale);
+    if (_hw_fb_p1)
+    {
+        blit_scaled_sse2_nofence(_hw_fb_p1 + off, _hw_pitch, src, src_w, vis_w, vis_h, scale);
+    }
+
+    cpu_sfence();
+
+    if (_hw_fb_p1)
+    {
+        _flip_page ^= 1;
+        bga_flip(_flip_page);
+    }
 }
 
 void compositor_mark_dirty(uint16_t x, uint16_t y, uint16_t w, uint16_t h)

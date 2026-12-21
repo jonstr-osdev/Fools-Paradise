@@ -345,6 +345,28 @@ void *lex_stmt_to_bin(compiler_ctx_t *cc, i64 *out_size)
 
     if (cc->flags & CCF_HOTPATCH)
     {
+        if (cc->token == TOK_KW_INLINE)
+        {
+            lex(cc);
+            cc->inline_prefix = true;
+            if (prs_is_func_def(cc))
+            {
+                prs_fun(cc);
+                cc->inline_prefix = false;
+                if (out_size)
+                {
+                    *out_size = 0;
+                }
+                return (0);
+            }
+            cc->inline_prefix = false;
+            lang_error(cc, "expected function definition after 'inline'");
+            if (out_size)
+            {
+                *out_size = 0;
+            }
+            return (0);
+        }
         if (prs_is_func_def(cc))
         {
             prs_fun(cc);
@@ -389,6 +411,30 @@ void *lex_stmt_to_bin(compiler_ctx_t *cc, i64 *out_size)
         }
         cc->extern_prefix = false;
         lang_error(cc, "expected function declaration after 'extern'");
+        if (out_size)
+        {
+            *out_size = 0;
+        }
+        return (0);
+    }
+
+    /* inline function definition: inline TYPE NAME(params) { ... } */
+    if (cc->token == TOK_KW_INLINE)
+    {
+        lex(cc);  /* consume 'inline' */
+        cc->inline_prefix = true;
+        if (prs_is_func_def(cc))
+        {
+            prs_fun(cc);
+            cc->inline_prefix = false;
+            if (out_size)
+            {
+                *out_size = 0;
+            }
+            return (0);
+        }
+        cc->inline_prefix = false;
+        lang_error(cc, "expected function definition after 'inline'");
         if (out_size)
         {
             *out_size = 0;
@@ -789,6 +835,16 @@ void exec_cmd_line(compiler_ctx_t *cc)
                 {
                     char fbuf[64];
                     fmt_f64_bits(fbuf, sizeof(fbuf), (uint64_t)result, 6);
+                    printf("%s\n", fbuf);
+                }
+                else if (rc && rc->ptr_stars_cnt == 0 && rc->raw_type == RT_F32)
+                {
+                    union { f32 f; u32 u; } uf;
+                    union { f64 d; u64 u; } ud;
+                    uf.u = (u32)(u64)result;
+                    ud.d = (f64)uf.f;
+                    char fbuf[64];
+                    fmt_f64_bits(fbuf, sizeof(fbuf), ud.u, 6);
                     printf("%s\n", fbuf);
                 }
                 else if (rc && rc->ptr_stars_cnt > 0)

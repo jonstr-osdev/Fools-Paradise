@@ -1,0 +1,870 @@
+#ifndef MOSL_SEA_RASTER
+#define MOSL_SEA_RASTER
+
+// sea/raster.mosl -- High-performance 3D Software Rasterizer for MOSL.
+//
+// Features:
+//   - Inverse-Z f32 depth buffer (0.0f = far, larger = closer)
+//   - 8x8 Hi-Z tile depth buffer (simd::hiz_tile_min_8x8 early rejection)
+//   - Sutherland-Hodgman near-plane triangle clipper
+//   - Perspective-correct textured + lit spans (simd::rast_span_tex_z / rast_span_flat_z)
+//   - Directional sun + ambient + up to 4 point lights + distance fog
+//   - SMP multi-core horizontal band parallelism via c::job_submit / c::job_wait
+//   - Optional Intel HD 520 gpu:: clear/blit integration with instant on/off toggle
+
+#include "/lib/c/all.mosl"
+#include "/lib/simd.mosl"
+#include "/lib/gpu.mosl"
+#include "/lib/sea/math.mosl"
+#include "/lib/sea/canvas.mosl"
+#include "/lib/sea/mesh.mosl"
+
+#define SEA_MAX_SCREEN_TRIS 8192
+#define SEA_MAX_LIGHTS      4
+#define SEA_MAX_SMP_BANDS   16
+
+namespace sea
+{
+
+struct point_light_t {
+    vec3_t pos;
+    f32    radius;
+    f32    intensity;
+    u32    color;
+    u8     enabled;
+    u8     _pad[3];
+};
+
+// Projected, clipped, lit screen-space triangle queued for SMP band rasterization
+struct screen_tri_t {
+    // Sorted top-to-bottom by y: v0.y <= v1.y <= v2.y
+    f32 x0; f32 y0; f32 invz0; f32 uoz0; f32 voz0;
+    f32 x1; f32 y1; f32 invz1; f32 uoz1; f32 voz1;
+    f32 x2; f32 y2; f32 invz2; f32 uoz2; f32 voz2;
+    i32 min_x;
+    i32 max_x;
+    i32 min_y;
+    i32 max_y;
+    f32 max_invz;       // closest vertex inv_z (for Hi-Z early reject)
+    u32 flat_color;     // pre-lit + fogged flat color (or tint)
+    u32 shade_256;      // lighting brightness 0..256 for textured mode
+    u32 *tex_pixels;    // null => flat shaded
+    i32 tex_w;
+    i32 tex_h;
+};
+
+struct renderer_t {
+    u32  w;
+    u32  h;
+    u32 *color_buf;
+    f32 *depth_buf;
+    f32 *hiz_buf;
+    u32  hiz_tx;
+    u32  hiz_ty;
+    surf_t surf;
+
+    i32  gpu_surf_id;   // GGTT handle from gpu::map_buffer (-1 if unmapped)
+
+    screen_tri_t *tris;
+    u16 *tri_order;
+    u32  tri_count;
+    u32  tri_cap;
+
+    // Lighting & atmosphere
+    vec3_t sun_dir;     // normalized direction TOWARD the sun
+    f32    sun_strength;
+    f32    ambient;
+    u32    fog_color;
+    f32    fog_start;
+    f32    fog_end;
+    point_light_t lights[SEA_MAX_LIGHTS];
+
+    // Live toggles (change anytime!)
+    bool use_simd;
+    bool use_smp;
+    bool use_gpu;
+    bool use_hiz;
+    bool wireframe;
+    bool textured;
+    bool backface_cull;
+    bool fog_enabled;
+    f32  near_clip;
+
+    // Per-frame telemetry
+    u32  tris_submitted;
+    u32  tris_culled;
+    u32  tris_hiz_rejected;
+    u32  tris_drawn;
+    u32  active_cpus;
+    u64  clear_us;
+    u64  geom_us;
+    u64  rast_us;
+    u64  present_us;
+};
+
+struct _band_job_t {
+    renderer_t *r;
+    i32 y_start;
+    i32 y_end;
+    u32 hiz_rejected;
+};
+
+// ---- Lifecycle ----
+
+//# Initialize a Sea 3D renderer of size (w x h). Auto-probes SIMD, SMP CPUs, and Intel GPU.
+bool renderer_init(renderer_t *r, u32 w, u32 h)
+{
+    if (!r || w == 0 || h == 0) { return false; }
+    c::memset((u8 *)r, 0, sizeof(renderer_t));
+
+    simd::init();
+    gpu::init();
+
+    r->w = w;
+    r->h = h;
+    u64 npix = (u64)w * (u64)h;
+    r->color_buf = (u32 *)c::malloc(npix * 4);
+    r->depth_buf = (f32 *)c::malloc(npix * 4);
+    r->hiz_tx    = (w + 7) >> 3;
+    r->hiz_ty    = (h + 7) >> 3;
+    r->hiz_buf   = (f32 *)c::malloc((u64)r->hiz_tx * (u64)r->hiz_ty * 4);
+    r->tri_cap   = SEA_MAX_SCREEN_TRIS;
+    r->tris      = (screen_tri_t *)c::malloc((u64)r->tri_cap * sizeof(screen_tri_t));
+    r->tri_order = (u16 *)c::malloc((u64)r->tri_cap * 2);
+
+    if (!r->color_buf || !r->depth_buf || !r->hiz_buf || !r->tris || !r->tri_order)
+    {
+        if (r->color_buf) { c::free((u8 *)r->color_buf); }
+        if (r->depth_buf) { c::free((u8 *)r->depth_buf); }
+        if (r->hiz_buf)   { c::free((u8 *)r->hiz_buf); }
+        if (r->tris)      { c::free((u8 *)r->tris); }
+        if (r->tri_order) { c::free((u8 *)r->tri_order); }
+        c::memset((u8 *)r, 0, sizeof(renderer_t));
+        return false;
+    }
+
+    r->surf.pixels = r->color_buf;
+    r->surf.w      = w;
+    r->surf.h      = h;
+    r->surf.stride = w;
+
+    r->gpu_surf_id = gpu::map_buffer(r->color_buf, w, h, w);
+
+    // Sensible defaults
+    r->sun_dir       = v3_norm(v3(0.45f, 0.80f, 0.35f));
+    r->sun_strength  = 0.85f;
+    r->ambient       = 0.25f;
+    r->fog_color     = rgb(20, 26, 42);
+    r->fog_start     = 18.0f;
+    r->fog_end       = 60.0f;
+
+    r->use_simd      = true;
+    r->use_smp       = (c::smp_online_cpus() > 1);
+    r->use_gpu       = gpu::is_enabled();
+    r->use_hiz       = true;
+    r->wireframe     = false;
+    r->textured      = true;
+    r->backface_cull = true;
+    r->fog_enabled   = true;
+    r->near_clip     = 0.15f;
+    r->active_cpus   = c::smp_online_cpus();
+    return true;
+}
+
+//# Free all renderer buffers and unmap any GPU GGTT surface.
+void renderer_shutdown(renderer_t *r)
+{
+    if (!r) { return; }
+    if (r->gpu_surf_id > 0)
+    {
+        gpu::unmap(r->gpu_surf_id);
+        r->gpu_surf_id = -1;
+    }
+    if (r->color_buf) { c::free((u8 *)r->color_buf); }
+    if (r->depth_buf) { c::free((u8 *)r->depth_buf); }
+    if (r->hiz_buf)   { c::free((u8 *)r->hiz_buf); }
+    if (r->tris)      { c::free((u8 *)r->tris); }
+    if (r->tri_order) { c::free((u8 *)r->tri_order); }
+    c::memset((u8 *)r, 0, sizeof(renderer_t));
+}
+
+// ---- Frame Begin (Combined Color + Z + Hi-Z Clear) ----
+
+//# Clear color, depth, Hi-Z, and reset per-frame triangle queue.
+void renderer_begin(renderer_t *r, u32 sky_top, u32 sky_bot)
+{
+    if (!r || !r->color_buf) { return; }
+    u64 t0 = c::pit_timestamp_us();
+
+    r->tri_count         = 0;
+    r->tris_submitted    = 0;
+    r->tris_culled       = 0;
+    r->tris_hiz_rejected = 0;
+    r->tris_drawn        = 0;
+    r->geom_us           = 0;
+    r->rast_us           = 0;
+
+    // Sync runtime SIMD toggle with renderer flag
+    if (!r->use_simd && simd::is_enabled())
+    {
+        simd::enable(false);
+    }
+    else if (r->use_simd && !simd::is_enabled())
+    {
+        simd::enable(true);
+    }
+
+    u64 npix = (u64)r->w * (u64)r->h;
+    if (sky_top == sky_bot)
+    {
+        if (r->use_gpu && gpu::is_enabled() && r->gpu_surf_id > 0)
+        {
+            gpu::clear(r->gpu_surf_id, sky_top);
+            simd::fill_f32(r->depth_buf, 0.0f, npix);
+            gpu::sync();
+        }
+        else
+        {
+            simd::clear_color_depth(r->color_buf, sky_top, r->depth_buf, 0.0f, npix);
+        }
+    }
+    else
+    {
+        // Vertical sky gradient with SIMD row fills + fast Z clear
+        u32 h = r->h;
+        for (u32 y = 0; y < h; y++)
+        {
+            u32 t256 = (y * 256) / h;
+            u32 row_col = color_lerp_256(sky_top, sky_bot, t256);
+            simd::fill_u32(r->color_buf + ((u64)y * (u64)r->w), row_col, (u64)r->w);
+        }
+        simd::fill_f32(r->depth_buf, 0.0f, npix);
+    }
+
+    if (r->use_hiz && r->hiz_buf)
+    {
+        simd::fill_f32(r->hiz_buf, 0.0f, (u64)r->hiz_tx * (u64)r->hiz_ty);
+    }
+
+    r->clear_us = c::pit_timestamp_us() - t0;
+}
+
+// ---- Clipping, Projection & Lighting -> Queue Screen Triangle ----
+
+struct _clip_v_t {
+    vec4_t clip;
+    f32 u;
+    f32 v;
+};
+
+void _queue_projected_tri(renderer_t *r,
+                          _clip_v_t *a, _clip_v_t *b, _clip_v_t *c_v,
+                          u32 flat_color, u32 shade_256, tex_t *tex)
+{
+    if (r->tri_count >= r->tri_cap) { return; }
+
+    f32 invw0 = 1.0f / a->clip.w;
+    f32 invw1 = 1.0f / b->clip.w;
+    f32 invw2 = 1.0f / c_v->clip.w;
+
+    f32 hw = (f32)r->w * 0.5f;
+    f32 hh = (f32)r->h * 0.5f;
+
+    f32 sx0 = (a->clip.x   * invw0 + 1.0f) * hw;
+    f32 sy0 = (1.0f - a->clip.y   * invw0) * hh;
+    f32 sx1 = (b->clip.x   * invw1 + 1.0f) * hw;
+    f32 sy1 = (1.0f - b->clip.y   * invw1) * hh;
+    f32 sx2 = (c_v->clip.x * invw2 + 1.0f) * hw;
+    f32 sy2 = (1.0f - c_v->clip.y * invw2) * hh;
+
+    // 2D screen-space signed area (Y-down: CCW world front-face has area < 0)
+    f32 area = (sx1 - sx0) * (sy2 - sy0) - (sy1 - sy0) * (sx2 - sx0);
+    if (r->backface_cull && area >= 0.0f)
+    {
+        r->tris_culled++;
+        return;
+    }
+    if (f32_abs(area) < 0.25f)
+    {
+        r->tris_culled++;
+        return;
+    }
+
+    // Bounding box & frustum screen reject
+    f32 fminx = f32_min(f32_min(sx0, sx1), sx2);
+    f32 fmaxx = f32_max(f32_max(sx0, sx1), sx2);
+    f32 fminy = f32_min(f32_min(sy0, sy1), sy2);
+    f32 fmaxy = f32_max(f32_max(sy0, sy1), sy2);
+
+    i32 min_x = (i32)fminx;
+    i32 max_x = (i32)fmaxx;
+    i32 min_y = (i32)fminy;
+    i32 max_y = (i32)fmaxy;
+
+    if (max_x < 0 || max_y < 0 || min_x >= (i32)r->w || min_y >= (i32)r->h)
+    {
+        r->tris_culled++;
+        return;
+    }
+    if (min_x < 0) { min_x = 0; }
+    if (min_y < 0) { min_y = 0; }
+    if (max_x >= (i32)r->w) { max_x = (i32)r->w - 1; }
+    if (max_y >= (i32)r->h) { max_y = (i32)r->h - 1; }
+
+    f32 tw_f = (tex && tex->pixels) ? (f32)tex->w : 1.0f;
+    f32 th_f = (tex && tex->pixels) ? (f32)tex->h : 1.0f;
+
+    f32 uoz0 = (a->u   * tw_f) * invw0;
+    f32 voz0 = (a->v   * th_f) * invw0;
+    f32 uoz1 = (b->u   * tw_f) * invw1;
+    f32 voz1 = (b->v   * th_f) * invw1;
+    f32 uoz2 = (c_v->u * tw_f) * invw2;
+    f32 voz2 = (c_v->v * th_f) * invw2;
+
+    // Sort 3 vertices by Y ascending (y0 <= y1 <= y2)
+    f32 tx; f32 ty; f32 tz; f32 tu; f32 tv;
+    if (sy0 > sy1)
+    {
+        tx=sx0; sx0=sx1; sx1=tx; ty=sy0; sy0=sy1; sy1=ty;
+        tz=invw0; invw0=invw1; invw1=tz; tu=uoz0; uoz0=uoz1; uoz1=tu; tv=voz0; voz0=voz1; voz1=tv;
+    }
+    if (sy1 > sy2)
+    {
+        tx=sx1; sx1=sx2; sx2=tx; ty=sy1; sy1=sy2; sy2=ty;
+        tz=invw1; invw1=invw2; invw2=tz; tu=uoz1; uoz1=uoz2; uoz2=tu; tv=voz1; voz1=voz2; voz2=tv;
+    }
+    if (sy0 > sy1)
+    {
+        tx=sx0; sx0=sx1; sx1=tx; ty=sy0; sy0=sy1; sy1=ty;
+        tz=invw0; invw0=invw1; invw1=tz; tu=uoz0; uoz0=uoz1; uoz1=tu; tv=voz0; voz0=voz1; voz1=tv;
+    }
+
+    screen_tri_t *st = &r->tris[r->tri_count++];
+    st->x0 = sx0; st->y0 = sy0; st->invz0 = invw0; st->uoz0 = uoz0; st->voz0 = voz0;
+    st->x1 = sx1; st->y1 = sy1; st->invz1 = invw1; st->uoz1 = uoz1; st->voz1 = voz1;
+    st->x2 = sx2; st->y2 = sy2; st->invz2 = invw2; st->uoz2 = uoz2; st->voz2 = voz2;
+    st->min_x = min_x;
+    st->max_x = max_x;
+    st->min_y = min_y;
+    st->max_y = max_y;
+    st->max_invz   = f32_max(f32_max(invw0, invw1), invw2);
+    st->flat_color = flat_color;
+    st->shade_256  = shade_256;
+    if (r->textured && tex && tex->pixels)
+    {
+        st->tex_pixels = tex->pixels;
+        st->tex_w      = (i32)tex->w;
+        st->tex_h      = (i32)tex->h;
+    }
+    else
+    {
+        st->tex_pixels = (u32 *)0;
+        st->tex_w      = 0;
+        st->tex_h      = 0;
+    }
+}
+
+void _clip_and_queue(renderer_t *r,
+                     _clip_v_t *v0, _clip_v_t *v1, _clip_v_t *v2,
+                     u32 flat_color, u32 shade_256, tex_t *tex)
+{
+    f32 near_w = r->near_clip;
+    bool in0 = (v0->clip.w >= near_w);
+    bool in1 = (v1->clip.w >= near_w);
+    bool in2 = (v2->clip.w >= near_w);
+
+    i32 inside = (in0 ? 1 : 0) + (in1 ? 1 : 0) + (in2 ? 1 : 0);
+    if (inside == 0)
+    {
+        r->tris_culled++;
+        return;
+    }
+    if (inside == 3)
+    {
+        _queue_projected_tri(r, v0, v1, v2, flat_color, shade_256, tex);
+        return;
+    }
+
+    // Sutherland-Hodgman clip against w >= near_w
+    _clip_v_t inp[3];
+    _clip_v_t outp[4];
+    inp[0] = *v0;
+    inp[1] = *v1;
+    inp[2] = *v2;
+    i32 out_n = 0;
+
+    for (i32 i = 0; i < 3; i++)
+    {
+        _clip_v_t *cur = &inp[i];
+        _clip_v_t *nxt = &inp[(i + 1) % 3];
+        bool ci = (cur->clip.w >= near_w);
+        bool ni = (nxt->clip.w >= near_w);
+        if (ci)
+        {
+            outp[out_n++] = *cur;
+        }
+        if (ci != ni)
+        {
+            f32 denom = nxt->clip.w - cur->clip.w;
+            f32 t = (f32_abs(denom) > 0.000001f) ? ((near_w - cur->clip.w) / denom) : 0.0f;
+            _clip_v_t iv;
+            iv.clip.x = cur->clip.x + (nxt->clip.x - cur->clip.x) * t;
+            iv.clip.y = cur->clip.y + (nxt->clip.y - cur->clip.y) * t;
+            iv.clip.z = cur->clip.z + (nxt->clip.z - cur->clip.z) * t;
+            iv.clip.w = near_w;
+            iv.u      = cur->u + (nxt->u - cur->u) * t;
+            iv.v      = cur->v + (nxt->v - cur->v) * t;
+            outp[out_n++] = iv;
+        }
+    }
+
+    if (out_n >= 3)
+    {
+        _queue_projected_tri(r, &outp[0], &outp[1], &outp[2], flat_color, shade_256, tex);
+    }
+    if (out_n == 4)
+    {
+        _queue_projected_tri(r, &outp[0], &outp[2], &outp[3], flat_color, shade_256, tex);
+    }
+}
+
+//# Transform, light, near-clip, and enqueue all triangles of a mesh for this frame.
+void renderer_submit_mesh(renderer_t *r, mesh_t *m, mat4_t *model, mat4_t *vp,
+                          vec3_t cam_pos, tex_t *tex, u32 base_color)
+{
+    if (!r || !m || !model || !vp || m->tri_count == 0) { return; }
+    u64 t0 = c::pit_timestamp_us();
+
+    mat4_t mvp;
+    mat4_mul(&mvp, vp, model);
+
+    for (u32 i = 0; i < m->tri_count; i++)
+    {
+        tri_t *tr = &m->tris[i];
+        r->tris_submitted++;
+
+        // World-space face normal & center for lighting + distance fog
+        vec3_t wn = v3_norm(mat4_mul_dir(model, tr->n));
+        f32 ndotl = v3_dot(wn, r->sun_dir);
+        if (ndotl < 0.0f) { ndotl = 0.0f; }
+        f32 light = r->ambient + ndotl * r->sun_strength;
+
+        // Centroid in world space for point lights + fog
+        vec3_t lc = v3((tr->p0.x + tr->p1.x + tr->p2.x) * 0.3333333f,
+                       (tr->p0.y + tr->p1.y + tr->p2.y) * 0.3333333f,
+                       (tr->p0.z + tr->p1.z + tr->p2.z) * 0.3333333f);
+        vec4_t wc4 = mat4_mul_point(model, lc);
+        vec3_t wc  = v3(wc4.x, wc4.y, wc4.z);
+
+        for (i32 li = 0; li < SEA_MAX_LIGHTS; li++)
+        {
+            if (r->lights[li].enabled == 0) { continue; }
+            vec3_t to_l = v3_sub(r->lights[li].pos, wc);
+            f32 dist_sq = v3_len_sq(to_l);
+            f32 rad = r->lights[li].radius;
+            if (dist_sq < rad * rad && dist_sq > 0.0001f)
+            {
+                f32 dist = f32_sqrt(dist_sq);
+                f32 att  = 1.0f - (dist / rad);
+                f32 pnd  = v3_dot(wn, v3_scale(to_l, 1.0f / dist));
+                if (pnd < 0.0f) { pnd = 0.0f; }
+                light = light + pnd * att * att * r->lights[li].intensity;
+            }
+        }
+
+        light = f32_clamp(light, 0.08f, 1.0f);
+        u32 shade_256 = (u32)(light * 256.0f);
+        if (shade_256 > 256) { shade_256 = 256; }
+
+        u32 flat_col = color_scale_256(base_color, shade_256);
+        if (r->fog_enabled)
+        {
+            f32 cam_dist = v3_len(v3_sub(wc, cam_pos));
+            if (cam_dist > r->fog_start)
+            {
+                f32 ft = (cam_dist - r->fog_start) / (r->fog_end - r->fog_start);
+                ft = f32_clamp(ft, 0.0f, 1.0f);
+                u32 f256 = (u32)(ft * 256.0f);
+                flat_col = color_lerp_256(flat_col, r->fog_color, f256);
+                // Slightly dim textured shade with distance fog
+                shade_256 = (shade_256 * (256 - (f256 >> 1))) >> 8;
+            }
+        }
+
+        _clip_v_t cv0;
+        _clip_v_t cv1;
+        _clip_v_t cv2;
+        cv0.clip = mat4_mul_point(&mvp, tr->p0); cv0.u = tr->uv0.x; cv0.v = tr->uv0.y;
+        cv1.clip = mat4_mul_point(&mvp, tr->p1); cv1.u = tr->uv1.x; cv1.v = tr->uv1.y;
+        cv2.clip = mat4_mul_point(&mvp, tr->p2); cv2.u = tr->uv2.x; cv2.v = tr->uv2.y;
+
+        _clip_and_queue(r, &cv0, &cv1, &cv2, flat_col, shade_256, tex);
+    }
+
+    r->geom_us += (c::pit_timestamp_us() - t0);
+}
+
+// ---- Band Scanline Rasterizer (Safe for Parallel Execution on SMP APs) ----
+
+bool _raster_tri_in_band(renderer_t *r, screen_tri_t *t, i32 band_y0, i32 band_y1)
+{
+    i32 y_lo = (t->min_y > band_y0) ? t->min_y : band_y0;
+    i32 y_hi = (t->max_y < band_y1) ? t->max_y : band_y1;
+    if (y_lo > y_hi) { return false; }
+
+    // Hi-Z tile rejection: if every 8x8 tile overlapped by this tri in the band
+    // already has min_invz >= tri.max_invz, skip the whole triangle!
+    u32 tx0 = 0;
+    u32 tx1 = 0;
+    u32 ty0 = 0;
+    u32 ty1 = 0;
+    if (r->use_hiz && r->hiz_buf)
+    {
+        tx0 = (u32)t->min_x >> 3;
+        tx1 = (u32)t->max_x >> 3;
+        ty0 = (u32)y_lo >> 3;
+        ty1 = (u32)y_hi >> 3;
+        if (tx1 >= r->hiz_tx) { tx1 = r->hiz_tx - 1; }
+        if (ty1 >= r->hiz_ty) { ty1 = r->hiz_ty - 1; }
+        bool any_visible = false;
+        for (u32 ty = ty0; ty <= ty1 && !any_visible; ty++)
+        {
+            u64 row_off = (u64)ty * (u64)r->hiz_tx;
+            for (u32 tx = tx0; tx <= tx1; tx++)
+            {
+                if (t->max_invz * 1.0001f > r->hiz_buf[row_off + (u64)tx])
+                {
+                    any_visible = true;
+                    break;
+                }
+            }
+        }
+        if (!any_visible)
+        {
+            return false;
+        }
+    }
+
+    f32 dy02 = t->y2 - t->y0;
+    if (dy02 < 0.001f) { return false; }
+    f32 inv_dy02 = 1.0f / dy02;
+
+    f32 dy01 = t->y1 - t->y0;
+    f32 dy12 = t->y2 - t->y1;
+    f32 inv_dy01 = (dy01 > 0.001f) ? (1.0f / dy01) : 0.0f;
+    f32 inv_dy12 = (dy12 > 0.001f) ? (1.0f / dy12) : 0.0f;
+
+    i32 max_w = (i32)r->w - 1;
+    u32 stride = r->w;
+
+    for (i32 py = y_lo; py <= y_hi; py++)
+    {
+        f32 fy = (f32)py + 0.5f;
+        if (fy < t->y0) { fy = t->y0; }
+        if (fy > t->y2) { fy = t->y2; }
+
+        // Long edge (v0 -> v2)
+        f32 t_long = (fy - t->y0) * inv_dy02;
+        f32 xa  = t->x0    + (t->x2    - t->x0)    * t_long;
+        f32 za  = t->invz0 + (t->invz2 - t->invz0) * t_long;
+        f32 ua  = t->uoz0  + (t->uoz2  - t->uoz0)  * t_long;
+        f32 va  = t->voz0  + (t->voz2  - t->voz0)  * t_long;
+
+        // Short edge (v0 -> v1 or v1 -> v2)
+        f32 xb; f32 zb; f32 ub; f32 vb;
+        if (fy < t->y1 && dy01 > 0.001f)
+        {
+            f32 ts = (fy - t->y0) * inv_dy01;
+            xb = t->x0    + (t->x1    - t->x0)    * ts;
+            zb = t->invz0 + (t->invz1 - t->invz0) * ts;
+            ub = t->uoz0  + (t->uoz1  - t->uoz0)  * ts;
+            vb = t->voz0  + (t->voz1  - t->voz0)  * ts;
+        }
+        else if (dy12 > 0.001f)
+        {
+            f32 ts = (fy - t->y1) * inv_dy12;
+            xb = t->x1    + (t->x2    - t->x1)    * ts;
+            zb = t->invz1 + (t->invz2 - t->invz1) * ts;
+            ub = t->uoz1  + (t->uoz2  - t->uoz1)  * ts;
+            vb = t->voz1  + (t->voz2  - t->voz1)  * ts;
+        }
+        else
+        {
+            xb = t->x1; zb = t->invz1; ub = t->uoz1; vb = t->voz1;
+        }
+
+        // Order left -> right
+        if (xa > xb)
+        {
+            f32 tmp;
+            tmp = xa; xa = xb; xb = tmp;
+            tmp = za; za = zb; zb = tmp;
+            tmp = ua; ua = ub; ub = tmp;
+            tmp = va; va = vb; vb = tmp;
+        }
+
+        i32 x0 = (i32)xa;
+        i32 x1 = (i32)xb;
+        if (x1 < 0 || x0 > max_w) { continue; }
+
+        f32 span_w = xb - xa;
+        f32 inv_sw = (span_w > 0.001f) ? (1.0f / span_w) : 0.0f;
+        f32 dz_dx  = (zb - za) * inv_sw;
+        f32 du_dx  = (ub - ua) * inv_sw;
+        f32 dv_dx  = (vb - va) * inv_sw;
+
+        if (x0 < 0)
+        {
+            f32 clip_dx = (f32)(0 - x0);
+            za = za + dz_dx * clip_dx;
+            ua = ua + du_dx * clip_dx;
+            va = va + dv_dx * clip_dx;
+            x0 = 0;
+        }
+        if (x1 > max_w) { x1 = max_w; }
+        if (x1 < x0) { continue; }
+
+        u64 row_base = (u64)py * (u64)stride;
+        u32 *col_row = r->color_buf + row_base;
+        f32 *z_row   = r->depth_buf + row_base;
+
+        if (t->tex_pixels)
+        {
+            simd::rast_span_tex_z(col_row, z_row, x0, x1,
+                                  za, dz_dx, ua, du_dx, va, dv_dx,
+                                  t->tex_pixels, t->tex_w, t->tex_h, t->shade_256);
+        }
+        else
+        {
+            simd::rast_span_flat_z(col_row, z_row, x0, x1, za, dz_dx, t->flat_color);
+        }
+    }
+
+    // Incrementally update covered 8x8 Hi-Z tiles for occluders so farther tris reject early
+    if (r->use_hiz && r->hiz_buf && (t->max_x - t->min_x >= 7) && (t->max_y - t->min_y >= 7))
+    {
+        u64 rw = (u64)r->w;
+        for (u32 ty = ty0; ty <= ty1; ty++)
+        {
+            u32 py0 = ty << 3;
+            if (py0 + 8 > r->h) { continue; }
+            u64 hrow = (u64)ty * (u64)r->hiz_tx;
+            u64 top_row = (u64)py0 * rw;
+            u64 bot_row = (u64)(py0 + 7) * rw;
+            for (u32 tx = tx0; tx <= tx1; tx++)
+            {
+                u32 px0 = tx << 3;
+                if (px0 + 8 > r->w) { continue; }
+                f32 cur_z = r->hiz_buf[hrow + (u64)tx];
+                if (t->max_invz <= cur_z) { continue; }
+                // 4-corner pre-check: if any corner <= cur_z, 8x8 min cannot increase
+                if (r->depth_buf[top_row + (u64)px0] <= cur_z) { continue; }
+                if (r->depth_buf[top_row + (u64)(px0 + 7)] <= cur_z) { continue; }
+                if (r->depth_buf[bot_row + (u64)px0] <= cur_z) { continue; }
+                if (r->depth_buf[bot_row + (u64)(px0 + 7)] <= cur_z) { continue; }
+                f32 tile_min = simd::hiz_tile_min_8x8(r->depth_buf, r->w, px0, py0);
+                if (tile_min > cur_z)
+                {
+                    r->hiz_buf[hrow + (u64)tx] = tile_min;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+u64 _band_worker(u8 *raw)
+{
+    _band_job_t *job = (_band_job_t *)raw;
+    renderer_t *r = job->r;
+    i32 y0 = job->y_start;
+    i32 y1 = job->y_end;
+    u32 drawn = 0;
+    u32 hiz_rej = 0;
+
+    for (u32 i = 0; i < r->tri_count; i++)
+    {
+        u32 tidx = (r->tri_order) ? (u32)r->tri_order[i] : i;
+        screen_tri_t *t = &r->tris[tidx];
+        if (t->max_y < y0 || t->min_y > y1)
+        {
+            continue;
+        }
+        if (_raster_tri_in_band(r, t, y0, y1))
+        {
+            drawn++;
+        }
+        else
+        {
+            hiz_rej++;
+        }
+    }
+
+    job->hiz_rejected = hiz_rej;
+    return (u64)drawn;
+}
+
+//# Flush and rasterize all queued triangles across 1..N SMP CPUs (or wireframe).
+void renderer_flush(renderer_t *r)
+{
+    if (!r || r->tri_count == 0) { return; }
+    u64 t0 = c::pit_timestamp_us();
+
+    if (r->wireframe)
+    {
+        for (u32 i = 0; i < r->tri_count; i++)
+        {
+            screen_tri_t *t = &r->tris[i];
+            u32 wc = t->flat_color | 0xFF000000;
+            surf_line(&r->surf, (i32)t->x0, (i32)t->y0, (i32)t->x1, (i32)t->y1, wc);
+            surf_line(&r->surf, (i32)t->x1, (i32)t->y1, (i32)t->x2, (i32)t->y2, wc);
+            surf_line(&r->surf, (i32)t->x2, (i32)t->y2, (i32)t->x0, (i32)t->y0, wc);
+        }
+        r->tris_drawn = r->tri_count;
+        r->active_cpus = 1;
+        r->rast_us += (c::pit_timestamp_us() - t0);
+        return;
+    }
+
+    u32 n = r->tri_count;
+    if (r->tri_order)
+    {
+        for (u32 i = 0; i < n; i++)
+        {
+            r->tri_order[i] = (u16)i;
+        }
+        // Sort front-to-back (descending max_invz) for Hi-Z and SIMD early-Z skip
+        if (n > 1)
+        {
+            u32 gap = n >> 1;
+            while (gap > 0)
+            {
+                for (u32 i = gap; i < n; i++)
+                {
+                    u16 key = r->tri_order[i];
+                    f32 key_z = r->tris[key].max_invz;
+                    u32 j = i;
+                    while (j >= gap && r->tris[r->tri_order[j - gap]].max_invz < key_z)
+                    {
+                        r->tri_order[j] = r->tri_order[j - gap];
+                        j -= gap;
+                    }
+                    r->tri_order[j] = key;
+                }
+                gap = gap >> 1;
+            }
+        }
+    }
+
+    u32 n_cpus = 1;
+    if (r->use_smp)
+    {
+        n_cpus = c::smp_online_cpus();
+        if (n_cpus < 1) { n_cpus = 1; }
+        if (n_cpus > SEA_MAX_SMP_BANDS) { n_cpus = SEA_MAX_SMP_BANDS; }
+        if (r->h < n_cpus * 16) { n_cpus = 1; }
+    }
+    r->active_cpus = n_cpus;
+
+    if (n_cpus == 1)
+    {
+        _band_job_t j0;
+        j0.r            = r;
+        j0.y_start      = 0;
+        j0.y_end        = (i32)r->h - 1;
+        j0.hiz_rejected = 0;
+        _band_worker((u8 *)&j0);
+        r->tris_hiz_rejected += j0.hiz_rejected;
+    }
+    else
+    {
+        _band_job_t jobs[SEA_MAX_SMP_BANDS];
+        u8 *handles[SEA_MAX_SMP_BANDS];
+
+        // Tile-row aligned horizontal bands (multiples of 8 pixels)
+        u32 total_tiles = (r->h + 7) >> 3;
+        for (u32 c_idx = 0; c_idx < n_cpus; c_idx++)
+        {
+            u32 t_start = (c_idx * total_tiles) / n_cpus;
+            u32 t_end   = ((c_idx + 1) * total_tiles) / n_cpus;
+            i32 y0 = (i32)(t_start << 3);
+            i32 y1 = (i32)(t_end << 3) - 1;
+            if (y1 >= (i32)r->h) { y1 = (i32)r->h - 1; }
+            jobs[c_idx].r            = r;
+            jobs[c_idx].y_start      = y0;
+            jobs[c_idx].y_end        = y1;
+            jobs[c_idx].hiz_rejected = 0;
+            handles[c_idx]           = (u8 *)0;
+        }
+
+        // Dispatch bands 1..n_cpus-1 to AP CPUs
+        for (u32 c_idx = 1; c_idx < n_cpus; c_idx++)
+        {
+            if (jobs[c_idx].y_start <= jobs[c_idx].y_end)
+            {
+                handles[c_idx] = c::job_submit((u8)c_idx, (u8 *)&_band_worker, (u8 *)&jobs[c_idx]);
+            }
+        }
+
+        // Render band 0 concurrently on BSP (CPU 0)
+        if (jobs[0].y_start <= jobs[0].y_end)
+        {
+            _band_worker((u8 *)&jobs[0]);
+        }
+
+        // Join all AP workers
+        for (u32 c_idx = 1; c_idx < n_cpus; c_idx++)
+        {
+            if (handles[c_idx])
+            {
+                c::job_wait(handles[c_idx]);
+            }
+        }
+
+        for (u32 c_idx = 0; c_idx < n_cpus; c_idx++)
+        {
+            r->tris_hiz_rejected += jobs[c_idx].hiz_rejected;
+        }
+    }
+
+    r->tris_drawn = r->tri_count;
+    r->rast_us += (c::pit_timestamp_us() - t0);
+}
+
+//# Present rendered buffer to a jon-os window canvas (uses scale 1..4; HW GPU blit if 1x & enabled).
+void renderer_present(renderer_t *r, canvas_t *dst_cv, u32 scale)
+{
+    if (!r || !dst_cv || !dst_cv->buf) { return; }
+    u64 t0 = c::pit_timestamp_us();
+    if (scale == 0) { scale = 1; }
+
+    if (scale == 1 && dst_cv->w == (u16)r->w && dst_cv->h == (u16)r->h)
+    {
+        if (dst_cv->stride == (u16)r->w)
+        {
+            simd::copy_u32(dst_cv->buf, r->color_buf, (u64)r->w * (u64)r->h);
+        }
+        else
+        {
+            simd::blit_rect_u32(dst_cv->buf, (u32)dst_cv->stride, 0, 0,
+                                r->color_buf, r->w, 0, 0, r->w, r->h);
+        }
+    }
+    else
+    {
+        c::blit_scaled_sse2((u8 *)dst_cv->buf, (u32)dst_cv->stride * 4,
+                            r->color_buf, r->w, r->w, r->h, scale);
+    }
+
+    dst_cv->has_dirty = true;
+    dst_cv->dirty_x   = 0;
+    dst_cv->dirty_y   = 0;
+    dst_cv->dirty_w   = dst_cv->w;
+    dst_cv->dirty_h   = dst_cv->h;
+    c::canvas_present((u8 *)dst_cv);
+    r->present_us = c::pit_timestamp_us() - t0;
+}
+
+} // namespace sea
+
+#endif

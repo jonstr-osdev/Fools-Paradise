@@ -6,6 +6,7 @@
 *//*************************************************************************************/
 
 #include "pci.h"
+#include "../arch/asm.h"
 #include "../arch/io.h"
 #include "../dbg.h"
 
@@ -240,32 +241,64 @@ u64 pci_bar_size(pci_device_t *dev, int bar_index)
         return 0;
     }
 
+    uint64_t flags = cpu_save_cli();
+    u16 orig_cmd = pci_read16(dev->bus, dev->dev, dev->func, PCI_COMMAND);
+    pci_write16(dev->bus, dev->dev, dev->func, PCI_COMMAND,
+                (u16)(orig_cmd & ~(PCI_CMD_IO_SPACE | PCI_CMD_MEM_SPACE)));
+
     u8 reg = PCI_BAR0 + (u8)(bar_index * 4);
-    u32 orig = pci_read32(dev->bus, dev->dev, dev->func, reg);
+    u32 orig_lo = pci_read32(dev->bus, dev->dev, dev->func, reg);
 
-    /* write all 1s */
-    pci_write32(dev->bus, dev->dev, dev->func, reg, 0xFFFFFFFF);
-    u32 readback = pci_read32(dev->bus, dev->dev, dev->func, reg);
+    /* write all 1s to probe decoded address bits */
+    pci_write32(dev->bus, dev->dev, dev->func, reg, 0xFFFFFFFFu);
+    u32 read_lo = pci_read32(dev->bus, dev->dev, dev->func, reg);
+    pci_write32(dev->bus, dev->dev, dev->func, reg, orig_lo);
 
-    /* restore */
-    pci_write32(dev->bus, dev->dev, dev->func, reg, orig);
+    u64 size = 0;
 
-    if (readback == 0)
+    if (orig_lo & 1u)
     {
-        return 0;
-    }
-
-    /* mask info bits */
-    if (orig & 1)
-    {
-        readback &= ~0x3u;     /* I/O BAR */
+        /* I/O BAR (16-bit or 32-bit) */
+        u32 mask = read_lo & ~0x3u;
+        if (mask != 0)
+        {
+            if ((mask & 0xFFFF0000u) == 0)
+            {
+                mask |= 0xFFFF0000u;
+            }
+            size = (u64)(u32)(~mask + 1u);
+        }
     }
     else
     {
-        readback &= ~0xFu;     /* MMIO BAR */
+        u32 type = (orig_lo >> 1) & 0x3u;
+        u32 mask_lo = read_lo & ~0xFu;
+
+        if (type == 0x2u && bar_index < 5)
+        {
+            /* 64-bit MMIO BAR: probe upper 32-bit half too */
+            u8 reg_hi = (u8)(reg + 4);
+            u32 orig_hi = pci_read32(dev->bus, dev->dev, dev->func, reg_hi);
+            pci_write32(dev->bus, dev->dev, dev->func, reg_hi, 0xFFFFFFFFu);
+            u32 read_hi = pci_read32(dev->bus, dev->dev, dev->func, reg_hi);
+            pci_write32(dev->bus, dev->dev, dev->func, reg_hi, orig_hi);
+
+            u64 mask = ((u64)read_hi << 32) | (u64)mask_lo;
+            if (mask != 0)
+            {
+                size = (~mask) + 1ULL;
+            }
+        }
+        else if (mask_lo != 0)
+        {
+            /* 32-bit MMIO BAR */
+            size = (u64)(u32)(~mask_lo + 1u);
+        }
     }
 
-    return (~(u64)readback) + 1;
+    pci_write16(dev->bus, dev->dev, dev->func, PCI_COMMAND, orig_cmd);
+    cpu_restore_flags(flags);
+    return size;
 }
 
 void pci_enable_bus_master(pci_device_t *dev)

@@ -93,6 +93,15 @@ job_t *job_submit(uint8_t cpu_index, job_fn_t fn, void *arg)
 }
 
 
+int job_is_done(job_t *job)
+{
+    if (!job)
+    {
+        return 1;
+    }
+    return (__atomic_load_n(&job->state, __ATOMIC_ACQUIRE) == JOB_DONE) ? 1 : 0;
+}
+
 uint64_t job_wait(job_t *job)
 {
     if (!job)
@@ -102,7 +111,15 @@ uint64_t job_wait(job_t *job)
 
     while (__atomic_load_n(&job->state, __ATOMIC_ACQUIRE) != JOB_DONE)
     {
-        task_yield();
+        cpu_t *self = g_smp_ready ? smp_this_cpu() : (0);
+        if (self && self->cpu_index == job->cpu_index)
+        {
+            job_poll(self->cpu_index);
+        }
+        else
+        {
+            task_yield();
+        }
     }
 
     uint64_t res = __atomic_load_n(&job->result, __ATOMIC_RELAXED);

@@ -41,7 +41,8 @@ static int _is_arith_binop(u16 op)
 
 static int _is_f64(ic_node_t *n)
 {
-    return n->ic_class && n->ic_class->raw_type == RT_F64;
+    return n->ic_class
+        && (n->ic_class->raw_type == RT_F64 || n->ic_class->raw_type == RT_F32);
 }
 
 static int _log2_exact(i64 val)
@@ -332,6 +333,52 @@ static int _pass_double_unary(ic_node_t *head)
 }
 
 /* ==================================================================== */
+/*  Pass 6: Chained IC_MEMBER collapse & zero-offset elimination        */
+/*  IC_MEMBER(o1) -> IC_MEMBER(o2)  =>  IC_MEMBER(o1 + o2)              */
+/*  IC_LEA_LOCAL(o1) -> IC_MEMBER(o2)  =>  IC_LEA_LOCAL(o1 + o2)        */
+/*  IC_MEMBER(0)  =>  remove                                            */
+/* ==================================================================== */
+
+static int _pass_member_fold(ic_node_t *head)
+{
+    int changed = 0;
+    ic_node_t *n = head->next;
+
+    while (n != head)
+    {
+        if (n->ic_code == IC_MEMBER && n->ic_data == 0)
+        {
+            ic_node_t *after = n->next;
+            _remove(n);
+            changed = 1;
+            n = after;
+            continue;
+        }
+        if (n->ic_code == IC_MEMBER && n->next != head && n->next->ic_code == IC_MEMBER)
+        {
+            ic_node_t *m2 = n->next;
+            n->ic_data += m2->ic_data;
+            n->ic_class = m2->ic_class;
+            _remove(m2);
+            changed = 1;
+            continue;
+        }
+        if (n->ic_code == IC_LEA_LOCAL && n->next != head && n->next->ic_code == IC_MEMBER)
+        {
+            ic_node_t *m = n->next;
+            n->ic_data += m->ic_data;
+            n->ic_class = m->ic_class;
+            _remove(m);
+            changed = 1;
+            continue;
+        }
+        n = n->next;
+    }
+
+    return changed;
+}
+
+/* ==================================================================== */
 /*  ic_peephole -- run all passes to fixpoint                            */
 /* ==================================================================== */
 
@@ -346,5 +393,6 @@ void ic_peephole(compiler_ctx_t *cc)
         changed |= _pass_dup_pop(&cc->ic_head);
         changed |= _pass_strength_reduce(&cc->ic_head);
         changed |= _pass_double_unary(&cc->ic_head);
+        changed |= _pass_member_fold(&cc->ic_head);
     } while (changed);
 }

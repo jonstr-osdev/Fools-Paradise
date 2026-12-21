@@ -14,4 +14,15 @@ void memcpy_sse2(void *dst, const void *src, size_t n);
 /* Same streaming-store copy without trailing _mm_sfence(); caller must fence. */
 void memcpy_sse2_nofence(void *dst, const void *src, size_t n);
 
+/* Single-pass SSE2 nearest-neighbor scaled 32bpp blit (dst_pitch in bytes, src_stride in pixels).
+   Uses streaming movntdq when dst and dst_pitch are 16-byte aligned; caller must sfence. */
+void blit_scaled_sse2_nofence(uint8_t *dst, uint32_t dst_pitch,
+                              const uint32_t *src, uint32_t src_stride,
+                              uint32_t src_w, uint32_t src_h, uint32_t scale);
+
+/* Same as blit_scaled_sse2_nofence with trailing _mm_sfence(). */
+void blit_scaled_sse2(uint8_t *dst, uint32_t dst_pitch,
+                      const uint32_t *src, uint32_t src_stride,
+                      uint32_t src_w, uint32_t src_h, uint32_t scale);
+
 #endif /* MEMCPY_SSE2_H */

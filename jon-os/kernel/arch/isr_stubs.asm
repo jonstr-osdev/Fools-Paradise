@@ -11,6 +11,8 @@
 
 extern isr_dispatch
 extern irq_dispatch
+extern g_irq_has_user_handler
+extern g_use_xsave
 
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
@@ -160,12 +162,37 @@ IRQ_STUB 18, 254                        ; SMP reschedule IPI
     cld                                 ; SysV ABI requires DF=0
     mov rdi, rsp                        ; arg1 = pointer to registers_t on stack
     mov rbx, rsp
+    cmp byte [rel g_use_xsave], 0
+    jne %%use_xsave
     sub rsp, 512
     and rsp, -16
     fxsave [rsp]
     call %1
     fxrstor [rsp]
     mov rsp, rbx
+    jmp %%fpu_done
+%%use_xsave:
+    sub rsp, 1024
+    and rsp, -64
+    xor eax, eax
+    mov [rsp + 512], rax
+    mov [rsp + 520], rax
+    mov [rsp + 528], rax
+    mov [rsp + 536], rax
+    mov [rsp + 544], rax
+    mov [rsp + 552], rax
+    mov [rsp + 560], rax
+    mov [rsp + 568], rax
+    mov eax, 7
+    xor edx, edx
+    xsave [rsp]
+    mov rdi, rbx
+    call %1
+    mov eax, 7
+    xor edx, edx
+    xrstor [rsp]
+    mov rsp, rbx
+%%fpu_done:
 
     pop r15
     pop r14
@@ -191,7 +218,81 @@ isr_common:
     INT_COMMON isr_dispatch
 
 irq_common:
-    INT_COMMON irq_dispatch
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+
+    cld                                 ; SysV ABI requires DF=0
+    mov rdi, rsp                        ; arg1 = pointer to registers_t on stack
+    mov rbx, rsp
+    cmp byte [rel g_irq_has_user_handler], 0
+    jne .irq_with_fpu
+    and rsp, -16
+    call irq_dispatch
+    mov rsp, rbx
+    jmp .irq_done
+.irq_with_fpu:
+    cmp byte [rel g_use_xsave], 0
+    jne .irq_with_xsave
+    sub rsp, 512
+    and rsp, -16
+    fxsave [rsp]
+    call irq_dispatch
+    fxrstor [rsp]
+    mov rsp, rbx
+    jmp .irq_done
+.irq_with_xsave:
+    sub rsp, 1024
+    and rsp, -64
+    xor eax, eax
+    mov [rsp + 512], rax
+    mov [rsp + 520], rax
+    mov [rsp + 528], rax
+    mov [rsp + 536], rax
+    mov [rsp + 544], rax
+    mov [rsp + 552], rax
+    mov [rsp + 560], rax
+    mov [rsp + 568], rax
+    mov eax, 7
+    xor edx, edx
+    xsave [rsp]
+    mov rdi, rbx
+    call irq_dispatch
+    mov eax, 7
+    xor edx, edx
+    xrstor [rsp]
+    mov rsp, rbx
+.irq_done:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+
+    add rsp, 16                         ; pop int_no + error_code
+    iretq
 
 
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;

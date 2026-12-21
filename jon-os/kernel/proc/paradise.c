@@ -9007,6 +9007,7 @@ static u32 _dbg_mmio_access_width(hash_class_t *cls)
                 return 2;
             case RT_U32:
             case RT_I32:
+            case RT_F32:
                 return 4;
             case RT_U64:
             case RT_I64:
@@ -10168,6 +10169,26 @@ static void _dbg_panel_draw_value(canvas_t *cvs, u32 *col, u32 row,
             (*col)++;
             _dbg_draw_str_preview(cvs, col, row, pval, 0, val_fg, bg);
         }
+        return;
+    }
+
+    if (cls->raw_type == RT_F32)
+    {
+        if (addr && _dbg_addr_is_mmio((u64)(uintptr_t)addr, 4))
+        {
+            _dbg_draw_mmio_guard(cvs, col, row, ps, ds,
+                                 (u64)(uintptr_t)addr, 4,
+                                 type_fg, val_fg, bg);
+            return;
+        }
+        char fbuf[32];
+        union { f32 f; u32 u; } uf;
+        union { f64 d; u64 u; } ud;
+        uf.u = (u32)_dbg_read_f64_bits_mem(addr);
+        ud.d = (f64)uf.f;
+        fmt_f64_bits(fbuf, sizeof(fbuf), ud.u, 6);
+        _dbg_draw_str(cvs, *col, row, fbuf, val_fg, bg);
+        *col += strlen(fbuf);
         return;
     }
 

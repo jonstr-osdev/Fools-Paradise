@@ -1,0 +1,342 @@
+#ifndef MOSL_SEA_MATH
+#define MOSL_SEA_MATH
+
+// sea/math.mosl -- Native f32 3D math library for Sea Engine (column-major mat4,
+//                  SSE2-accelerated mat4 multiply, AABB & ray intersection).
+
+#include "/lib/math.mosl"
+#include "/lib/simd.mosl"
+
+#define SEA_PI      3.14159265f
+#define SEA_TAU     6.28318530f
+#define SEA_DEG2RAD 0.0174532925f
+#define SEA_RAD2DEG 57.2957795f
+
+namespace sea
+{
+
+struct vec2_t {
+    f32 x;
+    f32 y;
+};
+
+struct vec3_t {
+    f32 x;
+    f32 y;
+    f32 z;
+};
+
+struct vec4_t {
+    f32 x;
+    f32 y;
+    f32 z;
+    f32 w;
+};
+
+// Column-major 4x4 matrix (m[col * 4 + row], matches sea_code/src/math/mat4.c)
+struct mat4_t {
+    f32 m[16];
+};
+
+struct aabb_t {
+    vec3_t min;
+    vec3_t max;
+};
+
+struct ray_t {
+    vec3_t origin;
+    vec3_t dir;
+};
+
+// ---- Scalar f32 helpers ----
+
+inline f32 f32_min(f32 a, f32 b) { return (a < b) ? a : b; }
+inline f32 f32_max(f32 a, f32 b) { return (a > b) ? a : b; }
+inline f32 f32_abs(f32 x)        { return (x < 0.0f) ? -x : x; }
+
+inline f32 f32_clamp(f32 x, f32 lo, f32 hi)
+{
+    if (x < lo) { return lo; }
+    if (x > hi) { return hi; }
+    return x;
+}
+
+inline f32 f32_lerp(f32 a, f32 b, f32 t) { return a + (b - a) * t; }
+inline f32 f32_sqrt(f32 x)               { return (f32)sqrt_f((f64)x); }
+inline f32 f32_sin(f32 x)                { return (f32)sin_f((f64)x); }
+inline f32 f32_cos(f32 x)                { return (f32)cos_f((f64)x); }
+inline f32 f32_tan(f32 x)                { return (f32)tan_f((f64)x); }
+
+// ---- vec2 / vec3 / vec4 constructors & ops ----
+
+//# Construct a 2D f32 vector.
+inline vec2_t v2(f32 x, f32 y)
+{
+    vec2_t r;
+    r.x = x; r.y = y;
+    return r;
+}
+
+//# Construct a 3D f32 vector.
+inline vec3_t v3(f32 x, f32 y, f32 z)
+{
+    vec3_t r;
+    r.x = x; r.y = y; r.z = z;
+    return r;
+}
+
+//# Construct a 4D f32 vector.
+inline vec4_t v4(f32 x, f32 y, f32 z, f32 w)
+{
+    vec4_t r;
+    r.x = x; r.y = y; r.z = z; r.w = w;
+    return r;
+}
+
+inline vec3_t v3_add(vec3_t a, vec3_t b)   { return v3(a.x + b.x, a.y + b.y, a.z + b.z); }
+inline vec3_t v3_sub(vec3_t a, vec3_t b)   { return v3(a.x - b.x, a.y - b.y, a.z - b.z); }
+inline vec3_t v3_scale(vec3_t a, f32 s)    { return v3(a.x * s, a.y * s, a.z * s); }
+inline vec3_t v3_neg(vec3_t a)             { return v3(-a.x, -a.y, -a.z); }
+inline f32    v3_dot(vec3_t a, vec3_t b)   { return a.x * b.x + a.y * b.y + a.z * b.z; }
+inline f32    v3_len_sq(vec3_t a)          { return a.x * a.x + a.y * a.y + a.z * a.z; }
+inline f32    v3_len(vec3_t a)             { return f32_sqrt(v3_len_sq(a)); }
+
+inline vec3_t v3_cross(vec3_t a, vec3_t b)
+{
+    return v3(a.y * b.z - a.z * b.y,
+              a.z * b.x - a.x * b.z,
+              a.x * b.y - a.y * b.x);
+}
+
+inline vec3_t v3_norm(vec3_t a)
+{
+    f32 lsq = v3_len_sq(a);
+    if (lsq <= 0.00000001f) { return v3(0.0f, 0.0f, 0.0f); }
+    f32 inv = 1.0f / f32_sqrt(lsq);
+    return v3(a.x * inv, a.y * inv, a.z * inv);
+}
+
+inline vec3_t v3_lerp(vec3_t a, vec3_t b, f32 t)
+{
+    return v3(a.x + (b.x - a.x) * t,
+              a.y + (b.y - a.y) * t,
+              a.z + (b.z - a.z) * t);
+}
+
+// ---- Column-major mat4 operations (zero-copy pointer API) ----
+
+//# Set out to the 4x4 identity matrix.
+void mat4_identity(mat4_t *out)
+{
+    for (i32 i = 0; i < 16; i++) { out->m[i] = 0.0f; }
+    out->m[0]  = 1.0f;
+    out->m[5]  = 1.0f;
+    out->m[10] = 1.0f;
+    out->m[15] = 1.0f;
+}
+
+//# Multiply two 4x4 column-major matrices: *out = (*a) * (*b) (uses SSE2 simd::mat4_mul_f32).
+void mat4_mul(mat4_t *out, mat4_t *a, mat4_t *b)
+{
+    simd::mat4_mul_f32(&out->m[0], &a->m[0], &b->m[0]);
+}
+
+//# Build translation matrix.
+void mat4_translate(mat4_t *out, vec3_t t)
+{
+    mat4_identity(out);
+    out->m[12] = t.x;
+    out->m[13] = t.y;
+    out->m[14] = t.z;
+}
+
+//# Build scale matrix.
+void mat4_scale(mat4_t *out, vec3_t s)
+{
+    mat4_identity(out);
+    out->m[0]  = s.x;
+    out->m[5]  = s.y;
+    out->m[10] = s.z;
+}
+
+//# Build rotation around X axis (radians).
+void mat4_rotate_x(mat4_t *out, f32 rad)
+{
+    mat4_identity(out);
+    f32 c = f32_cos(rad);
+    f32 s = f32_sin(rad);
+    out->m[5]  = c;
+    out->m[6]  = s;
+    out->m[9]  = -s;
+    out->m[10] = c;
+}
+
+//# Build rotation around Y axis (radians).
+void mat4_rotate_y(mat4_t *out, f32 rad)
+{
+    mat4_identity(out);
+    f32 c = f32_cos(rad);
+    f32 s = f32_sin(rad);
+    out->m[0]  = c;
+    out->m[2]  = -s;
+    out->m[8]  = s;
+    out->m[10] = c;
+}
+
+//# Build rotation around Z axis (radians).
+void mat4_rotate_z(mat4_t *out, f32 rad)
+{
+    mat4_identity(out);
+    f32 c = f32_cos(rad);
+    f32 s = f32_sin(rad);
+    out->m[0] = c;
+    out->m[1] = s;
+    out->m[4] = -s;
+    out->m[5] = c;
+}
+
+//# Build model matrix T * Ry * Rx * Rz * S from position, Euler radians, and scale.
+void mat4_trs(mat4_t *out, vec3_t pos, vec3_t rot, vec3_t scl)
+{
+    mat4_t mt;
+    mat4_t mry;
+    mat4_t mrx;
+    mat4_t mrz;
+    mat4_t ms;
+    mat4_t tmp1;
+    mat4_t tmp2;
+
+    mat4_translate(&mt, pos);
+    mat4_rotate_y(&mry, rot.y);
+    mat4_rotate_x(&mrx, rot.x);
+    mat4_rotate_z(&mrz, rot.z);
+    mat4_scale(&ms, scl);
+
+    mat4_mul(&tmp1, &mt, &mry);
+    mat4_mul(&tmp2, &tmp1, &mrx);
+    mat4_mul(&tmp1, &tmp2, &mrz);
+    mat4_mul(out, &tmp1, &ms);
+}
+
+//# Build right-handed perspective projection matrix (fov_deg in degrees, clip z in [-1, 1], w = -z_view).
+void mat4_perspective(mat4_t *out, f32 fov_deg, f32 aspect, f32 near_z, f32 far_z)
+{
+    for (i32 i = 0; i < 16; i++) { out->m[i] = 0.0f; }
+    f32 half_rad = (fov_deg * 0.5f) * SEA_DEG2RAD;
+    f32 f = 1.0f / f32_tan(half_rad);
+    f32 inv_nf = 1.0f / (near_z - far_z);
+
+    out->m[0]  = f / aspect;
+    out->m[5]  = f;
+    out->m[10] = (far_z + near_z) * inv_nf;
+    out->m[11] = -1.0f;
+    out->m[14] = (2.0f * far_z * near_z) * inv_nf;
+}
+
+//# Build right-handed LookAt view matrix.
+void mat4_look_at(mat4_t *out, vec3_t eye, vec3_t target, vec3_t up)
+{
+    vec3_t f = v3_norm(v3_sub(target, eye));
+    vec3_t s = v3_norm(v3_cross(f, up));
+    vec3_t u = v3_cross(s, f);
+
+    mat4_identity(out);
+    out->m[0]  = s.x;  out->m[4]  = s.y;  out->m[8]  = s.z;
+    out->m[1]  = u.x;  out->m[5]  = u.y;  out->m[9]  = u.z;
+    out->m[2]  = -f.x; out->m[6]  = -f.y; out->m[10] = -f.z;
+    out->m[12] = -v3_dot(s, eye);
+    out->m[13] = -v3_dot(u, eye);
+    out->m[14] =  v3_dot(f, eye);
+}
+
+//# Transform a 3D point (w=1) by a 4x4 column-major matrix -> vec4_t.
+inline vec4_t mat4_mul_point(mat4_t *m, vec3_t p)
+{
+    vec4_t r;
+    r.x = m->m[0] * p.x + m->m[4] * p.y + m->m[8]  * p.z + m->m[12];
+    r.y = m->m[1] * p.x + m->m[5] * p.y + m->m[9]  * p.z + m->m[13];
+    r.z = m->m[2] * p.x + m->m[6] * p.y + m->m[10] * p.z + m->m[14];
+    r.w = m->m[3] * p.x + m->m[7] * p.y + m->m[11] * p.z + m->m[15];
+    return r;
+}
+
+//# Transform a 3D direction/normal (w=0) by the upper 3x3 of a column-major matrix.
+inline vec3_t mat4_mul_dir(mat4_t *m, vec3_t d)
+{
+    return v3(m->m[0] * d.x + m->m[4] * d.y + m->m[8]  * d.z,
+              m->m[1] * d.x + m->m[5] * d.y + m->m[9]  * d.z,
+              m->m[2] * d.x + m->m[6] * d.y + m->m[10] * d.z);
+}
+
+// ---- AABB & Ray Collision Helpers ----
+
+//# Test whether two axis-aligned bounding boxes overlap.
+bool aabb_overlap(aabb_t *a, aabb_t *b)
+{
+    if (a->max.x < b->min.x || a->min.x > b->max.x) { return false; }
+    if (a->max.y < b->min.y || a->min.y > b->max.y) { return false; }
+    if (a->max.z < b->min.z || a->min.z > b->max.z) { return false; }
+    return true;
+}
+
+//# Slab ray-vs-AABB test; writes entry distance to *t_out if non-null.
+bool ray_aabb_hit(ray_t *r, aabb_t *b, f32 *t_out)
+{
+    f32 tmin = 0.0f;
+    f32 tmax = 1000000.0f;
+
+    // X slab
+    if (f32_abs(r->dir.x) < 0.000001f)
+    {
+        if (r->origin.x < b->min.x || r->origin.x > b->max.x) { return false; }
+    }
+    else
+    {
+        f32 inv = 1.0f / r->dir.x;
+        f32 t0 = (b->min.x - r->origin.x) * inv;
+        f32 t1 = (b->max.x - r->origin.x) * inv;
+        if (t0 > t1) { f32 tmp = t0; t0 = t1; t1 = tmp; }
+        if (t0 > tmin) { tmin = t0; }
+        if (t1 < tmax) { tmax = t1; }
+        if (tmax < tmin) { return false; }
+    }
+
+    // Y slab
+    if (f32_abs(r->dir.y) < 0.000001f)
+    {
+        if (r->origin.y < b->min.y || r->origin.y > b->max.y) { return false; }
+    }
+    else
+    {
+        f32 inv = 1.0f / r->dir.y;
+        f32 t0 = (b->min.y - r->origin.y) * inv;
+        f32 t1 = (b->max.y - r->origin.y) * inv;
+        if (t0 > t1) { f32 tmp = t0; t0 = t1; t1 = tmp; }
+        if (t0 > tmin) { tmin = t0; }
+        if (t1 < tmax) { tmax = t1; }
+        if (tmax < tmin) { return false; }
+    }
+
+    // Z slab
+    if (f32_abs(r->dir.z) < 0.000001f)
+    {
+        if (r->origin.z < b->min.z || r->origin.z > b->max.z) { return false; }
+    }
+    else
+    {
+        f32 inv = 1.0f / r->dir.z;
+        f32 t0 = (b->min.z - r->origin.z) * inv;
+        f32 t1 = (b->max.z - r->origin.z) * inv;
+        if (t0 > t1) { f32 tmp = t0; t0 = t1; t1 = tmp; }
+        if (t0 > tmin) { tmin = t0; }
+        if (t1 < tmax) { tmax = t1; }
+        if (tmax < tmin) { return false; }
+    }
+
+    if (t_out) { *t_out = tmin; }
+    return true;
+}
+
+} // namespace sea
+
+#endif

@@ -278,7 +278,7 @@ $CFLAGS = @(
     "-mno-red-zone",
     "-mno-mmx", "-mno-sse", "-mno-sse2",
     "-fno-omit-frame-pointer",
-    "-O1", "-g",
+    "-O2", "-g",
     "-I$KERNDIR"
 )
 $CFLAGS_STDIO = @(
@@ -289,7 +289,7 @@ $CFLAGS_STDIO = @(
     "-mno-red-zone",
     "-mno-mmx", "-msse2",
     "-fno-omit-frame-pointer",
-    "-O1", "-g",
+    "-O2", "-g",
     "-I$KERNDIR"
 )
 $CFLAGS_SSE2 = @(
@@ -300,7 +300,7 @@ $CFLAGS_SSE2 = @(
     "-mno-red-zone",
     "-mno-mmx", "-msse2",
     "-fno-omit-frame-pointer",
-    "-O1", "-g",
+    "-O2", "-g",
     "-I$KERNDIR"
 )
 $LDFLAGS = @("-T", $LINKER, "-nostdlib")

@@ -114,7 +114,7 @@ static void apic_timer_handler(registers_t *r)
     if (task_has_ready_other())
     {
         g_jit_resched = 1;
-        g_jit_poll = 1;
+        task_set_jit_poll(1);
     }
 }
 

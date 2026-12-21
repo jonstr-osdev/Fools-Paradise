@@ -1,0 +1,297 @@
+// test_perf_features.mosl -- PHASE 3/4 INLINE, SMP JOBS & SSE2 SCALED BLIT TESTS
+#include "/tests/unit/module/harness.mosl"
+#include "/lib/c/all.mosl"
+_mod_start("PERF_FEATURES");
+
+// ================================================================
+// 1. Explicit 'inline' keyword & raised inlining caps
+// ================================================================
+
+inline i64 _pf_add_mul(i64 a, i64 b, i64 c)
+{
+    return a * b + c;
+}
+
+inline u32 _pf_narrow_mix(u32 x, u8 shift)
+{
+    u32 r = (x << (shift & 7)) ^ (x >> 3);
+    return r + 0x9E3779B9;
+}
+
+inline u32 _pf_transitive(u32 x, u32 y)
+{
+    u32 a = _pf_narrow_mix(x, 2);
+    u32 b = _pf_narrow_mix(y, 5);
+    return a ^ b;
+}
+
+inline f64 _pf_fma(f64 a, f64 b, f64 c)
+{
+    return a * b + c;
+}
+
+inline i64 _pf_early_ret(i64 x)
+{
+    if (x < 0)
+    {
+        return -x * 2;
+    }
+    if (x == 0)
+    {
+        return 77;
+    }
+    return x + 10;
+}
+
+inline i64 _pf_def(i64 a, i64 b = 15)
+{
+    return a * 3 + b;
+}
+
+inline i64 _pf_large_inline(i64 x)
+{
+    i64 acc = x;
+    acc = (acc ^ 0x1234) + (acc >> 1);
+    acc = (acc ^ 0x5678) + (acc >> 2);
+    acc = (acc ^ 0x9ABC) + (acc >> 3);
+    acc = (acc ^ 0xDEF0) + (acc >> 4);
+    if (acc & 1)
+    {
+        acc += 31;
+    }
+    else
+    {
+        acc -= 17;
+    }
+    return acc;
+}
+
+namespace pf_ns {
+    inline i64 sq(i64 x)
+    {
+        return x * x;
+    }
+}
+
+void test_inline_keyword()
+{
+    _section("INLINE KEYWORD");
+
+    _check_eq(_pf_add_mul(6, 7, 5), 47, "pf: inline add_mul");
+    _check_eq(100 + _pf_add_mul(3, 4, 5), 117, "pf: inline inside expr");
+
+    u32 m1 = _pf_narrow_mix(0x12345678, 2);
+    u32 exp_m1 = (u32)(((0x12345678 << 2) ^ (0x12345678 >> 3)) + 0x9E3779B9);
+    _check_eq((i64)m1, (i64)exp_m1, "pf: inline narrow u32/u8");
+
+    u32 m2 = _pf_narrow_mix(0xDEADBEEF, 5);
+    _check_eq((i64)_pf_transitive(0x12345678, 0xDEADBEEF), (i64)(m1 ^ m2), "pf: transitive inline");
+
+    f64 f = _pf_fma(2.5, 4.0, 1.5);
+    _check_eq((i64)(f * 10.0), 115, "pf: inline f64 fma");
+
+    _check_eq(_pf_early_ret(-9), 18, "pf: inline early ret neg");
+    _check_eq(_pf_early_ret(0), 77, "pf: inline early ret zero");
+    _check_eq(_pf_early_ret(5), 15, "pf: inline early ret pos");
+    _check_eq(1000 + _pf_early_ret(-4), 1008, "pf: inline early ret in expr");
+
+    _check_eq(_pf_def(10), 45, "pf: inline default arg");
+    _check_eq(_pf_def(10, 2), 32, "pf: inline explicit arg");
+
+    _check_eq(pf_ns::sq(9), 81, "pf: namespace inline");
+
+    i64 big = _pf_large_inline(42);
+    i64 exp_big = 42;
+    exp_big = (exp_big ^ 0x1234) + (exp_big >> 1);
+    exp_big = (exp_big ^ 0x5678) + (exp_big >> 2);
+    exp_big = (exp_big ^ 0x9ABC) + (exp_big >> 3);
+    exp_big = (exp_big ^ 0xDEF0) + (exp_big >> 4);
+    if (exp_big & 1) { exp_big += 31; } else { exp_big -= 17; }
+    _check_eq(big, exp_big, "pf: large inline >16 IC nodes");
+}
+
+test_inline_keyword();
+
+// ================================================================
+// 2. SMP Multicore Job Dispatch
+// ================================================================
+
+struct PfJobArg {
+    u32 *buf;
+    i64  n;
+    f64  scale;
+    f64  out_sum;
+}
+
+u64 _pf_ap_worker(u8 *raw)
+{
+    PfJobArg *a = (PfJobArg *)raw;
+    u64 chk = 0;
+    f64 fsum = 0.0;
+    i64 i;
+    for (i = 0; i < a->n; i++)
+    {
+        u32 v = (u32)(i * 3 + 7);
+        a->buf[i] = v;
+        chk += (u64)v;
+        fsum = fsum + (f64)(i & 15) * a->scale;
+    }
+    a->out_sum = fsum;
+    return chk;
+}
+
+void test_smp_jobs()
+{
+    _section("SMP MULTICORE JOBS");
+
+    u32 total_cpus = c::smp_cpu_count();
+    u32 online_cpus = c::smp_online_cpus();
+    _check(total_cpus >= 1, "pf: smp_cpu_count >= 1");
+    _check(online_cpus >= 1 && online_cpus <= total_cpus, "pf: smp_online_cpus valid");
+    _check_eq((i64)c::job_is_done(nullptr), 1, "pf: job_is_done(null) == 1");
+
+    i64 N = 1024;
+    u32 *buf = (u32 *)c::malloc((u64)N * 4);
+    _check(buf != nullptr, "pf: alloc job buffer");
+
+    // Expected checksum: sum_{i=0}^{1023} (3*i + 7) = 3*(1023*1024/2) + 7*1024 = 1578496
+    // Expected f64 sum: 64 groups of (0+1+...+15)=120 -> 64*120*0.5 = 3840.0
+    u64 expected_chk = 1578496;
+
+    // Dispatch to AP (CPU 1) when SMP has >= 2 online CPUs
+    u8 target_cpu = (online_cpus >= 2) ? 1 : 0;
+    PfJobArg arg;
+    arg.buf = buf;
+    arg.n = N;
+    arg.scale = 0.5;
+    arg.out_sum = 0.0;
+    c::memset((u8 *)buf, 0, (u64)N * 4);
+
+    u8 *job = c::job_submit(target_cpu, (u8 *)&_pf_ap_worker, (u8 *)&arg);
+    _check(job != nullptr, "pf: job_submit non-null");
+    u64 res = c::job_wait(job);
+    _check_eq((i64)res, (i64)expected_chk, "pf: AP job checksum");
+    _check_eq((i64)buf[0], 7, "pf: AP job buf[0]");
+    _check_eq((i64)buf[1023], 3076, "pf: AP job buf[1023]");
+    _check_eq((i64)arg.out_sum, 3840, "pf: AP job f64 SSE2 sum");
+
+    // Also test CPU 0 self-dispatch fallback (must not deadlock)
+    arg.out_sum = 0.0;
+    c::memset((u8 *)buf, 0, (u64)N * 4);
+    u8 *job0 = c::job_submit(0, (u8 *)&_pf_ap_worker, (u8 *)&arg);
+    _check(job0 != nullptr, "pf: job_submit CPU 0 non-null");
+    u64 res0 = c::job_wait(job0);
+    _check_eq((i64)res0, (i64)expected_chk, "pf: CPU 0 job checksum");
+    _check_eq((i64)arg.out_sum, 3840, "pf: CPU 0 job f64 sum");
+
+    c::free((u8 *)buf);
+}
+
+test_smp_jobs();
+
+// ================================================================
+// 3. SSE2 memcpy & Scaled Blit + Direct VRAM Present
+// ================================================================
+
+bool _pf_verify_scaled(u32 *dst, u32 dst_pitch_px, u32 *src, u32 src_stride,
+                       u32 src_w, u32 src_h, u32 scale)
+{
+    u32 y;
+    u32 x;
+    u32 sy;
+    u32 sx;
+    for (y = 0; y < src_h; y++)
+    {
+        for (x = 0; x < src_w; x++)
+        {
+            u32 want = src[y * src_stride + x];
+            for (sy = 0; sy < scale; sy++)
+            {
+                u32 dy = y * scale + sy;
+                for (sx = 0; sx < scale; sx++)
+                {
+                    u32 dx = x * scale + sx;
+                    if (dst[dy * dst_pitch_px + dx] != want)
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
+void test_sse2_blit()
+{
+    _section("SSE2 MEMCPY & SCALED BLIT");
+
+    // Test memcpy_sse2 (aligned & unaligned)
+    u8 *m_src = (u8 *)c::malloc(300);
+    u8 *m_dst = (u8 *)c::malloc(300);
+    i64 i;
+    for (i = 0; i < 300; i++)
+    {
+        m_src[i] = (u8)((i * 29 + 13) & 0xFF);
+        m_dst[i] = 0;
+    }
+    c::memcpy_sse2(m_dst, m_src, 256);
+    _check_eq((i64)c::memcmp(m_dst, m_src, 256), 0, "pf: memcpy_sse2 256B aligned");
+    c::memset(m_dst, 0, 300);
+    c::memcpy_sse2(m_dst + 3, m_src + 5, 137);
+    _check_eq((i64)c::memcmp(m_dst + 3, m_src + 5, 137), 0, "pf: memcpy_sse2 137B unaligned");
+    c::free(m_src);
+    c::free(m_dst);
+
+    // 7x5 source pattern (stride 10 to test src_stride != src_w as well)
+    u32 *src = (u32 *)c::malloc(10 * 5 * 4);
+    u32 y;
+    u32 x;
+    for (y = 0; y < 5; y++)
+    {
+        for (x = 0; x < 10; x++)
+        {
+            src[y * 10 + x] = 0xFF000000 | ((y + 1) << 16) | ((x + 1) << 8) | (y * 13 + x * 7);
+        }
+    }
+
+    // Aligned destination buffer (pitch = 64 px = 256 bytes, multiple of 16)
+    u32 pitch_px = 64;
+    u32 pitch_bytes = pitch_px * 4;
+    u8 *raw = (u8 *)c::malloc((u64)pitch_bytes * 32 + 32);
+    u64 aligned_addr = ((u64)raw + 15) & ~15;
+    u32 *dst_aligned = (u32 *)aligned_addr;
+    u32 *dst_unaligned = (u32 *)(aligned_addr + 4);
+
+    u32 s;
+    for (s = 1; s <= 5; s++)
+    {
+        c::memset((u8 *)dst_aligned, 0, (u64)pitch_bytes * 28);
+        c::blit_scaled_sse2((u8 *)dst_aligned, pitch_bytes, src, 10, 7, 5, s);
+        _check(_pf_verify_scaled(dst_aligned, pitch_px, src, 10, 7, 5, s),
+               "pf: blit_scaled_sse2 aligned");
+
+        c::memset((u8 *)dst_unaligned, 0, (u64)pitch_bytes * 28);
+        c::blit_scaled_sse2((u8 *)dst_unaligned, pitch_bytes, src, 10, 7, 5, s);
+        _check(_pf_verify_scaled(dst_unaligned, pitch_px, src, 10, 7, 5, s),
+               "pf: blit_scaled_sse2 unaligned");
+    }
+
+    // Direct VRAM scaled blit: valid + edge-clipped + out-of-bounds safety
+    u32 sw = (u32)c::con_get_screen_width();
+    u32 sh = (u32)c::con_get_screen_height();
+    c::fb_blit_scaled_direct(0, 0, src, 4, 4, 2);
+    if (sw > 4 && sh > 4)
+    {
+        c::fb_blit_scaled_direct(sw - 3, sh - 3, src, 4, 4, 2);
+    }
+    c::fb_blit_scaled_direct(99999, 99999, src, 4, 4, 2);
+    _check(true, "pf: fb_blit_scaled_direct clip safety");
+
+    c::free(raw);
+    c::free((u8 *)src);
+}
+
+test_sse2_blit();
+
+_mod_end();

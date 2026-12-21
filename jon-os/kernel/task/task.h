@@ -83,10 +83,13 @@ typedef struct retired_code_node {
     struct debug_info        *dbg;
 } retired_code_node_t;
 
+#define TASK_FPU_AREA_SIZE  1024
+
 typedef struct task {
-    /* --- asm-visible (offset 0) --- */
+    /* --- asm-visible (offset 0 and 8) --- */
     uint64_t       rsp;                 /* saved stack pointer (offset 0 for asm) */
-    uint8_t        fxsave_area[512] __attribute__((aligned(16))); /* FPU/SSE state (offset 16 for asm) */
+    uint8_t       *fpu_state;           /* 64-byte aligned ptr into fpu_raw (offset 8 for asm) */
+    uint8_t        fpu_raw[TASK_FPU_AREA_SIZE + 64]; /* backing store for FXSAVE/XSAVE */
 
     /* --- identity --- */
     uint8_t       *stack_base;          /* bottom of allocated stack (NULL for boot task) */
@@ -154,7 +157,7 @@ typedef struct task {
     uint32_t             save_mount; /* temporary FPFS write privilege for one save */
 } task_t;
 _Static_assert(__builtin_offsetof(task_t, rsp) == 0, "task_t.rsp must be at offset 0 for context_switch");
-_Static_assert(__builtin_offsetof(task_t, fxsave_area) == 16, "task_t.fxsave_area must be at offset 16 for context_switch");
+_Static_assert(__builtin_offsetof(task_t, fpu_state) == 8, "task_t.fpu_state must be at offset 8 for context_switch");
 
 void     task_init(void);
 int      task_create_with_path(const char *name, void (*entry)(void), const char *path);
@@ -164,6 +167,7 @@ int      task_has_ready_other(void);
 
 extern volatile int g_jit_poll;
 extern volatile int g_jit_resched;
+void     task_set_jit_poll(int val);
 void     task_sleep(void);
 void     task_sleep_us(uint64_t us);
 void     task_sleep_until(uint64_t deadline_us);

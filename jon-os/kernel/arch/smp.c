@@ -69,6 +69,124 @@ static uint8_t _cpu_count = 0;
 static volatile uint8_t _aps_started = 0;
 volatile uint8_t g_smp_ready = 0;
 
+/* ---- CPU SIMD / XSAVE state ---- */
+volatile uint8_t g_use_xsave = 0;
+static uint8_t _feat_sse2  = 0;
+static uint8_t _feat_sse41 = 0;
+static uint8_t _feat_avx   = 0;
+static uint8_t _feat_avx2  = 0;
+static uint8_t _feat_fma   = 0;
+
+void cpu_simd_init_bsp(void)
+{
+    uint32_t max_leaf = 0;
+    uint32_t eax1 = 0, ebx1 = 0, ecx1 = 0, edx1 = 0;
+
+    cpu_cpuid(0, 0, &max_leaf, (0), (0), (0));
+    if (max_leaf >= 1)
+    {
+        cpu_cpuid(1, 0, &eax1, &ebx1, &ecx1, &edx1);
+    }
+
+    _feat_sse2  = (uint8_t)((edx1 >> 26) & 1u);
+    _feat_sse41 = (uint8_t)((ecx1 >> 19) & 1u);
+
+    uint8_t has_xsave = (uint8_t)((ecx1 >> 26) & 1u);
+    uint8_t has_avx   = (uint8_t)((ecx1 >> 28) & 1u);
+    uint8_t has_fma   = (uint8_t)((ecx1 >> 12) & 1u);
+
+    g_use_xsave = 0;
+    _feat_avx   = 0;
+    _feat_avx2  = 0;
+    _feat_fma   = 0;
+
+    if (has_xsave && has_avx && max_leaf >= 0x0Du)
+    {
+        uint32_t x_eax = 0, x_ebx = 0, x_ecx = 0, x_edx = 0;
+        cpu_cpuid(0x0Du, 0, &x_eax, &x_ebx, &x_ecx, &x_edx);
+        if ((x_eax & 7u) == 7u)
+        {
+            uint64_t cr4 = cpu_read_cr4();
+            cr4 |= (1ULL << 18);    /* CR4.OSXSAVE */
+            cpu_write_cr4(cr4);
+
+            uint64_t xcr0 = cpu_xgetbv(0);
+            xcr0 |= 7ULL;           /* x87 (bit 0) + SSE (bit 1) + AVX (bit 2) */
+            cpu_xsetbv(0, xcr0);
+
+            /* Re-read active XSAVE area size for enabled XCR0 mask */
+            cpu_cpuid(0x0Du, 0, &x_eax, &x_ebx, &x_ecx, &x_edx);
+            if (x_ebx <= TASK_FPU_AREA_SIZE)
+            {
+                g_use_xsave = 1;
+                _feat_avx   = 1;
+                _feat_fma   = has_fma;
+                if (max_leaf >= 7)
+                {
+                    uint32_t eax7 = 0, ebx7 = 0, ecx7 = 0, edx7 = 0;
+                    cpu_cpuid(7, 0, &eax7, &ebx7, &ecx7, &edx7);
+                    _feat_avx2 = (uint8_t)((ebx7 >> 5) & 1u);
+                }
+            }
+        }
+    }
+
+    dbg_serial("SIMD: sse2=");
+    dbg_hex32(_feat_sse2);
+    dbg_serial(" sse41=");
+    dbg_hex32(_feat_sse41);
+    dbg_serial(" avx=");
+    dbg_hex32(_feat_avx);
+    dbg_serial(" avx2=");
+    dbg_hex32(_feat_avx2);
+    dbg_serial(" fma=");
+    dbg_hex32(_feat_fma);
+    dbg_serial(" xsave=");
+    dbg_hex32(g_use_xsave);
+    dbg_serial("\r\n");
+}
+
+void cpu_simd_init_ap(void)
+{
+    if (!g_use_xsave)
+    {
+        return;
+    }
+
+    uint64_t cr4 = cpu_read_cr4();
+    cr4 |= (1ULL << 18);    /* CR4.OSXSAVE */
+    cpu_write_cr4(cr4);
+
+    uint64_t xcr0 = cpu_xgetbv(0);
+    xcr0 |= 7ULL;           /* x87 + SSE + AVX */
+    cpu_xsetbv(0, xcr0);
+}
+
+int cpu_has_sse2(void)
+{
+    return (int)_feat_sse2;
+}
+
+int cpu_has_sse41(void)
+{
+    return (int)_feat_sse41;
+}
+
+int cpu_has_avx(void)
+{
+    return (int)_feat_avx;
+}
+
+int cpu_has_avx2(void)
+{
+    return (int)_feat_avx2;
+}
+
+int cpu_has_fma(void)
+{
+    return (int)_feat_fma;
+}
+
 
 /* ---- APIC MMIO helpers (using base from ACPI) ---- */
 
@@ -110,7 +228,8 @@ static void _ap_idle_loop(void);
 
 void smp_ap_entry(cpu_t *cpu)
 {
-    /* Mirror BSP's PAT / MTRR configuration on this AP. */
+    /* Mirror BSP's XSAVE/AVX and PAT/MTRR configuration on this AP. */
+    cpu_simd_init_ap();
     mtrr_sync_ap();
 
     /* set up this AP's LAPIC */
@@ -283,8 +402,16 @@ void smp_init(void)
 
     if (_cpu_count == 0)
     {
-        /* no BSP found in MADT -- shouldn't happen */
+        /* no BSP found in MADT -- shouldn't happen; fall back to single-CPU BSP */
         dbg_serial("SMP:NO BSP IN MADT\r\n");
+        memset(&_cpus[0], 0, sizeof(cpu_t));
+        _cpus[0].self = &_cpus[0];
+        _cpus[0].cpu_index = 0;
+        _cpus[0].started = 1;
+        _cpus[0].current = task_current();
+        _cpu_count = 1;
+        _set_gs_base(&_cpus[0]);
+        __atomic_store_n(&g_smp_ready, 1, __ATOMIC_RELEASE);
         return;
     }
 
@@ -368,6 +495,25 @@ cpu_t *smp_get_cpu(uint8_t index)
     }
 
     return (0);
+}
+
+uint32_t smp_cpu_count(void)
+{
+    return (uint32_t)_cpu_count;
+}
+
+uint32_t smp_online_cpus(void)
+{
+    if (_cpu_count == 0)
+    {
+        return 0;
+    }
+    return 1u + (uint32_t)_aps_started;
+}
+
+void smp_set_bsp_jit_poll(uint32_t val)
+{
+    __atomic_store_n(&_cpus[0].jit_poll, val, __ATOMIC_RELAXED);
 }
 
 void smp_send_ipi(uint8_t target_apic_id, uint8_t vector)

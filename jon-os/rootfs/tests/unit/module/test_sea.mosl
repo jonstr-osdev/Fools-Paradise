@@ -1,0 +1,277 @@
+// test_sea.mosl -- Unit tests for /lib/sea/sea.mosl (f32 3D math, textures,
+//                  meshes & OBJ loader, clipping, Hi-Z, SIMD & SMP raster parity)
+#include "/tests/unit/module/harness.mosl"
+#define SEA_DEMO_NO_AUTORUN
+#include "/projects/sea/demo.mosl"
+_mod_start("SEA_ENGINE");
+
+bool _sea_near(f32 a, f32 b, f32 eps)
+{
+    f32 d = a - b;
+    if (d < 0.0f) { d = -d; }
+    return d <= eps;
+}
+
+void _test_sea_math()
+{
+    _section("SEA F32 3D MATH & COLLISION");
+
+    sea::vec3_t a = sea::v3(3.0f, 4.0f, 0.0f);
+    sea::vec3_t b = sea::v3(0.0f, 0.0f, 1.0f);
+    _check(_sea_near(sea::v3_len(a), 5.0f, 0.001f), "sea: v3_len(3,4,0) == 5");
+    _check(_sea_near(sea::v3_dot(a, b), 0.0f, 0.001f), "sea: v3_dot orthogonal == 0");
+
+    sea::vec3_t n = sea::v3_norm(a);
+    _check(_sea_near(n.x, 0.6f, 0.001f) && _sea_near(n.y, 0.8f, 0.001f), "sea: v3_norm");
+
+    sea::vec3_t cr = sea::v3_cross(sea::v3(1.0f, 0.0f, 0.0f), sea::v3(0.0f, 1.0f, 0.0f));
+    _check(_sea_near(cr.z, 1.0f, 0.001f) && _sea_near(cr.x, 0.0f, 0.001f), "sea: v3_cross X x Y = Z");
+
+    sea::mat4_t m_id;
+    sea::mat4_t m_tr;
+    sea::mat4_t m_sc;
+    sea::mat4_t m_mul;
+    sea::mat4_identity(&m_id);
+    sea::mat4_translate(&m_tr, sea::v3(10.0f, -2.0f, 5.0f));
+    sea::mat4_scale(&m_sc, sea::v3(2.0f, 3.0f, 4.0f));
+    sea::mat4_mul(&m_mul, &m_tr, &m_sc);
+
+    sea::vec4_t p = sea::mat4_mul_point(&m_mul, sea::v3(1.0f, 2.0f, 3.0f));
+    _check(_sea_near(p.x, 12.0f, 0.001f) &&
+           _sea_near(p.y, 4.0f, 0.001f) &&
+           _sea_near(p.z, 17.0f, 0.001f) &&
+           _sea_near(p.w, 1.0f, 0.001f), "sea: mat4_mul T*S*point");
+
+    // Perspective projection of point straight ahead at (0, 0, -5)
+    sea::mat4_t m_proj;
+    sea::mat4_perspective(&m_proj, 60.0f, 1.5f, 0.1f, 100.0f);
+    sea::vec4_t cp = sea::mat4_mul_point(&m_proj, sea::v3(0.0f, 0.0f, -5.0f));
+    _check(_sea_near(cp.x, 0.0f, 0.001f) &&
+           _sea_near(cp.y, 0.0f, 0.001f) &&
+           _sea_near(cp.w, 5.0f, 0.001f), "sea: mat4_perspective w == -z");
+
+    // AABB overlap & Ray-AABB slab intersection
+    sea::aabb_t box1;
+    box1.min = sea::v3(-1.0f, -1.0f, -1.0f);
+    box1.max = sea::v3( 1.0f,  1.0f,  1.0f);
+    sea::aabb_t box2;
+    box2.min = sea::v3(0.5f, 0.5f, 0.5f);
+    box2.max = sea::v3(2.0f, 2.0f, 2.0f);
+    sea::aabb_t box3;
+    box3.min = sea::v3(5.0f, 5.0f, 5.0f);
+    box3.max = sea::v3(6.0f, 6.0f, 6.0f);
+    _check(sea::aabb_overlap(&box1, &box2), "sea: aabb_overlap hit");
+    _check(!sea::aabb_overlap(&box1, &box3), "sea: aabb_overlap miss");
+
+    sea::ray_t ray;
+    ray.origin = sea::v3(0.0f, 0.0f, 5.0f);
+    ray.dir    = sea::v3(0.0f, 0.0f, -1.0f);
+    f32 hit_t = 0.0f;
+    _check(sea::ray_aabb_hit(&ray, &box1, &hit_t) && _sea_near(hit_t, 4.0f, 0.001f),
+           "sea: ray_aabb_hit t == 4.0");
+    ray.origin = sea::v3(3.0f, 0.0f, 5.0f);
+    _check(!sea::ray_aabb_hit(&ray, &box1, &hit_t), "sea: ray_aabb_hit miss");
+}
+
+void _test_sea_canvas_and_meshes()
+{
+    _section("SEA TEXTURES, 2D SURFACE, MESHES & OBJ");
+
+    sea::tex_t *t_chk = sea::tex_checker(32, 32, 8, sea::rgb(200, 100, 50), sea::rgb(20, 40, 60));
+    sea::tex_t *t_brk = sea::tex_brick(32, 32);
+    sea::tex_t *t_stn = sea::tex_stone(32, 32);
+    sea::tex_t *t_grd = sea::tex_grid(32, 32, sea::rgb(10, 20, 30), sea::rgb(0, 255, 255));
+    _check(t_chk != nullptr && t_brk != nullptr && t_stn != nullptr && t_grd != nullptr,
+           "sea: procedural textures allocated");
+    _check_hex((i64)t_chk->pixels[1 * 32 + 1], (i64)sea::rgb(200, 100, 50), "sea: tex_checker cell A");
+    _check_hex((i64)t_chk->pixels[1 * 32 + 9], (i64)sea::rgb(20, 40, 60), "sea: tex_checker cell B");
+    _check_hex((i64)t_grd->pixels[0], (i64)sea::rgb(0, 255, 255), "sea: tex_grid border");
+
+    // 2D surf primitives
+    u32 *sbuf = (u32 *)c::malloc(32 * 32 * 4);
+    sea::surf_t sf;
+    sf.pixels = sbuf; sf.w = 32; sf.h = 32; sf.stride = 32;
+    sea::surf_clear(&sf, 0xFF000000);
+    sea::surf_rect(&sf, 4, 4, 10, 10, 0xFF112233);
+    sea::surf_line(&sf, 0, 0, 31, 31, 0xFFFFFFFF);
+    sea::surf_circle(&sf, 24, 24, 4, 0xFF00FF00);
+    _check_hex((i64)sbuf[5 * 32 + 6], 0xFF112233, "sea: surf_rect pixel");
+    _check_hex((i64)sbuf[0], 0xFFFFFFFF, "sea: surf_line origin");
+    _check_hex((i64)sbuf[24 * 32 + 24], 0xFF00FF00, "sea: surf_circle center");
+    c::free((u8 *)sbuf);
+
+    // Built-in 3D meshes
+    sea::mesh_t *mc = sea::mesh_cube();
+    sea::mesh_t *mp = sea::mesh_plane(10.0f, 10.0f, 3, 2, 1.0f);
+    sea::mesh_t *my = sea::mesh_pyramid();
+    sea::mesh_t *ms = sea::mesh_sphere(8, 6);
+    _check_eq((i64)mc->tri_count, 12, "sea: mesh_cube has 12 tris");
+    _check_eq((i64)mp->tri_count, 12, "sea: mesh_plane 3x2 has 12 tris");
+    _check_eq((i64)my->tri_count, 6,  "sea: mesh_pyramid has 6 tris");
+    _check(ms->tri_count > 40, "sea: mesh_sphere tessellated");
+    _check(_sea_near(mc->bounds.min.x, -0.5f, 0.001f) &&
+           _sea_near(mc->bounds.max.y,  0.5f, 0.001f), "sea: mesh_cube AABB [-0.5, 0.5]");
+
+    // Wavefront .OBJ parser (tris + quad fan + v/vt/vn + negative index)
+    u8 *obj_src = "# sample obj\nv 0.0 0.0 0.0\nv 1.0 0.0 0.0\nv 1.0 1.0 0.0\nv 0.0 1.0 0.0\nvt 0.0 0.0\nvt 1.0 0.0\nvt 1.0 1.0\nvt 0.0 1.0\nf 1/1/1 2/2/1 3/3/1 4/4/1\nf -4 -3 -2\n";
+    sea::mesh_t *mo = sea::mesh_load_obj_mem(obj_src, (u32)c::strlen(obj_src));
+    _check(mo != nullptr, "sea: mesh_load_obj_mem succeeded");
+    _check_eq((i64)mo->tri_count, 3, "sea: OBJ quad (2) + neg-idx tri (1) == 3 tris");
+    _check(_sea_near(mo->tris[0].uv2.x, 1.0f, 0.001f) &&
+           _sea_near(mo->tris[0].uv2.y, 1.0f, 0.001f), "sea: OBJ parsed UV coords");
+
+    sea::mesh_free(mc);
+    sea::mesh_free(mp);
+    sea::mesh_free(my);
+    sea::mesh_free(ms);
+    sea::mesh_free(mo);
+    sea::tex_free(t_chk);
+    sea::tex_free(t_brk);
+    sea::tex_free(t_stn);
+    sea::tex_free(t_grd);
+}
+
+void _test_sea_raster_clip_simd_smp()
+{
+    _section("SEA 3D RASTERIZER: CLIP, HI-Z, SIMD & SMP PARITY");
+
+    u32 W = 96;
+    u32 H = 64;
+    u64 N = (u64)W * (u64)H;
+
+    sea::renderer_t r;
+    _check(sea::renderer_init(&r, W, H), "sea: renderer_init 96x64");
+
+    sea::tex_t *t_chk = sea::tex_checker(32, 32, 8, sea::rgb(220, 180, 90), sea::rgb(50, 90, 160));
+    sea::tex_t *t_brk = sea::tex_brick(32, 32);
+    sea::mesh_t *m_cube = sea::mesh_cube();
+    sea::mesh_t *m_pyr  = sea::mesh_pyramid();
+    sea::mesh_t *m_flr  = sea::mesh_plane(16.0f, 16.0f, 4, 4, 2.0f);
+
+    sea::world_t world;
+    sea::world_init(&world);
+    world.sky_top = sea::rgb(12, 18, 36);
+    world.sky_bot = sea::rgb(12, 18, 36);
+
+    sea::spawn(&world, m_flr,  t_chk, sea::v3(0.0f, 0.0f, 0.0f), sea::v3(0.0f, 0.0f, 0.0f), sea::v3(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+    sea::spawn(&world, m_cube, t_brk, sea::v3(0.0f, 1.2f, -3.5f), sea::v3(0.2f, 0.5f, 0.0f), sea::v3(1.6f, 1.6f, 1.6f), 0xFFFFFFFF);
+    sea::spawn(&world, m_pyr,  (sea::tex_t *)0, sea::v3(2.2f, 0.0f, -4.5f), sea::v3(0.0f, 0.3f, 0.0f), sea::v3(1.8f, 2.2f, 1.8f), sea::rgb(220, 120, 80));
+    // Near-plane straddling cube (camera is at z=+2.0, near=0.15, cube spans z=[1.3..2.7])
+    sea::spawn(&world, m_cube, t_chk, sea::v3(-1.4f, 1.0f, 2.0f), sea::v3(0.0f, 0.2f, 0.0f), sea::v3(1.4f, 1.4f, 1.4f), 0xFFFFFFFF);
+
+    sea::set_point_light(&r, 0, sea::v3(1.5f, 3.0f, -1.5f), 10.0f, 1.0f, sea::rgb(255, 220, 160));
+
+    sea::cam_t cam;
+    sea::cam_init(&cam, sea::v3(0.0f, 1.6f, 2.0f), 65.0f, (f32)W / (f32)H);
+
+    u32 *ref_col = (u32 *)c::malloc(N * 4);
+    f32 *ref_z   = (f32 *)c::malloc(N * 4);
+    _check(ref_col != nullptr && ref_z != nullptr, "sea: alloc reference framebuffers");
+
+    // 1. Render Scalar + Single-Core reference
+    r.use_simd = false;
+    r.use_smp  = false;
+    r.use_gpu  = false;
+    r.use_hiz  = true;
+    sea::render_world(&r, &world, &cam);
+    _check(r.tris_drawn > 0 && r.tris_submitted > 0, "sea: scene produced visible tris");
+
+    u32 non_sky = 0;
+    u32 hiz_nonzero = 0;
+    for (u64 i = 0; i < N; i++)
+    {
+        ref_col[i] = r.color_buf[i];
+        ref_z[i]   = r.depth_buf[i];
+        if (ref_col[i] != world.sky_top) { non_sky++; }
+    }
+    for (u32 i = 0; i < r.hiz_tx * r.hiz_ty; i++)
+    {
+        if (r.hiz_buf[i] > 0.0f) { hiz_nonzero++; }
+    }
+    _check(non_sky > 400, "sea: rendered substantial non-sky geometry pixels");
+    _check(hiz_nonzero > 0, "sea: Hi-Z buffer populated on covered 8x8 tiles");
+
+    // 2. Render SIMD (SSE2/AVX2 auto) + Single-Core -> verify exact parity vs Scalar!
+    r.use_simd = true;
+    r.use_smp  = false;
+    sea::render_world(&r, &world, &cam);
+    bool ok_simd = true;
+    for (u64 i = 0; i < N; i++)
+    {
+        if (r.color_buf[i] != ref_col[i] || !_sea_near(r.depth_buf[i], ref_z[i], 0.0001f))
+        {
+            ok_simd = false;
+            break;
+        }
+    }
+    _check(ok_simd, "sea: SIMD frame matches Scalar reference pixel-for-pixel");
+
+    // 3. Render SIMD + SMP Multi-Core (BSP + APs) -> verify exact byte-for-byte parity!
+    r.use_simd = true;
+    r.use_smp  = true;
+    sea::render_world(&r, &world, &cam);
+    bool ok_smp = true;
+    for (u64 i = 0; i < N; i++)
+    {
+        if (r.color_buf[i] != ref_col[i] || !_sea_near(r.depth_buf[i], ref_z[i], 0.0001f))
+        {
+            ok_smp = false;
+            break;
+        }
+    }
+    _check(ok_smp, "sea: SMP multi-core frame matches single-core reference pixel-for-pixel");
+
+    // 3b. Render Hi-Z OFF -> verify Hi-Z ON matches Hi-Z OFF pixel-for-pixel!
+    r.use_hiz = false;
+    sea::render_world(&r, &world, &cam);
+    bool ok_nohiz = true;
+    for (u64 i = 0; i < N; i++)
+    {
+        if (r.color_buf[i] != ref_col[i] || !_sea_near(r.depth_buf[i], ref_z[i], 0.0001f))
+        {
+            ok_nohiz = false;
+            break;
+        }
+    }
+    _check(ok_nohiz, "sea: Hi-Z ON matches Hi-Z OFF pixel-for-pixel");
+    r.use_hiz = true;
+
+    // 4. Depth occlusion test: near flat red cube directly in front of far flat blue cube
+    sea::world_t occ_w;
+    sea::world_init(&occ_w);
+    occ_w.sky_top = 0xFF000000;
+    occ_w.sky_bot = 0xFF000000;
+    sea::spawn(&occ_w, m_cube, (sea::tex_t *)0, sea::v3(0.0f, 0.0f, -6.0f), sea::v3(0.0f, 0.0f, 0.0f), sea::v3(2.0f, 2.0f, 2.0f), sea::rgb(0, 0, 255));
+    sea::spawn(&occ_w, m_cube, (sea::tex_t *)0, sea::v3(0.0f, 0.0f, -3.0f), sea::v3(0.0f, 0.0f, 0.0f), sea::v3(1.5f, 1.5f, 1.5f), sea::rgb(255, 0, 0));
+    sea::cam_t occ_c;
+    sea::cam_init(&occ_c, sea::v3(0.0f, 0.0f, 0.0f), 60.0f, (f32)W / (f32)H);
+    r.fog_enabled = false;
+    sea::render_world(&r, &occ_w, &occ_c);
+    u32 center_px = r.color_buf[(H >> 1) * W + (W >> 1)];
+    u32 cr_ch = (center_px >> 16) & 0xFF;
+    u32 cb_ch = center_px & 0xFF;
+    _check(cr_ch > 40 && cb_ch == 0, "sea: inverse-Z depth occludes far blue cube with near red cube");
+    _check(r.tris_hiz_rejected > 0, "sea: Hi-Z rejects occluded far cube tris behind near cube");
+
+    // 5. Wireframe smoke test + verify demo.mosl entry compiled cleanly
+    r.wireframe = true;
+    sea::render_world(&r, &world, &cam);
+    _check(r.tris_drawn > 0, "sea: wireframe mode renders cleanly");
+    _check((u64)&sea_demo_run != 0, "sea: /projects/sea/demo.mosl compiled cleanly");
+
+    c::free((u8 *)ref_col);
+    c::free((u8 *)ref_z);
+    sea::renderer_shutdown(&r);
+    sea::mesh_free(m_cube);
+    sea::mesh_free(m_pyr);
+    sea::mesh_free(m_flr);
+    sea::tex_free(t_chk);
+    sea::tex_free(t_brk);
+}
+
+_test_sea_math();
+_test_sea_canvas_and_meshes();
+_test_sea_raster_clip_simd_smp();
+
+simd::set_mode(SIMD_MODE_AUTO);
+_mod_end();

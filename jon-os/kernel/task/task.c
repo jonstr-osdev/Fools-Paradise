@@ -40,6 +40,13 @@ static uint32_t  next_id = 0;
 volatile int g_jit_poll = 0;
 volatile int g_jit_resched = 0;
 
+void task_set_jit_poll(int val)
+{
+    int norm = val ? 1 : 0;
+    g_jit_poll = norm;
+    smp_set_bsp_jit_poll((uint32_t)norm);
+}
+
 /* deferred free for task_exit (see spec section 16.4) */
 static task_t *_pending_free = (0);
 
@@ -318,6 +325,10 @@ void task_init(void)
     memset(&kernel_task, 0, sizeof(task_t));
 
     task_t *t  = &kernel_task;
+    t->fpu_state = (uint8_t *)(((uintptr_t)t->fpu_raw + 63ULL) & ~63ULL);
+    *(uint16_t *)&t->fpu_state[0]   = 0x037F;
+    *(uint32_t *)&t->fpu_state[24]  = 0x1F80;
+    *(uint64_t *)&t->fpu_state[512] = 0x3ULL;
     t->id      = next_id++;
     t->state   = TASK_RUNNING;
     strncpy(t->name, "kernel", TASK_NAME_MAX - 1);
@@ -506,9 +517,11 @@ int task_create_with_path(const char *name, void (*entry)(void), const char *pat
 
     t->rsp = (uint64_t)sp;
 
-    /* init fxsave_area to valid default FPU/SSE state */
-    *(uint16_t *)&t->fxsave_area[0]  = 0x037F;  /* FCW: all x87 exceptions masked */
-    *(uint32_t *)&t->fxsave_area[24] = 0x1F80;  /* MXCSR: all SSE exceptions masked */
+    /* init 64-byte aligned fpu_state to valid default FPU/SSE/XSAVE state */
+    t->fpu_state = (uint8_t *)(((uintptr_t)t->fpu_raw + 63ULL) & ~63ULL);
+    *(uint16_t *)&t->fpu_state[0]   = 0x037F;   /* FCW: all x87 exceptions masked */
+    *(uint32_t *)&t->fpu_state[24]  = 0x1F80;   /* MXCSR: all SSE exceptions masked */
+    *(uint64_t *)&t->fpu_state[512] = 0x3ULL;   /* XSTATE_BV: x87+SSE active, AVX clean */
 
     /* insert into scheduler ring after current task */
     uint64_t flags = cpu_save_cli();
@@ -549,6 +562,14 @@ int task_yield(void)
     _free_pending();
 
     uint64_t flags = cpu_save_cli();
+    if (g_jit_resched)
+    {
+        g_jit_resched = 0;
+        if (!g_jit_break)
+        {
+            task_set_jit_poll(0);
+        }
+    }
     prev = current;
     next = _find_next_ready_task(prev->next);
     if (!next || next == prev || (next->id == 0 && prev->state == TASK_RUNNING && prev->id != 0))

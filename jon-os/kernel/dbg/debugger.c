@@ -15,6 +15,7 @@
 #include "stdlib/string.h"
 #include "drivers/keyboard.h"
 #include "arch/asm.h"
+#include "arch/smp.h"
 #include "mm/pmm.h"
 #include "mm/code_heap.h"
 #include "dbg.h"
@@ -1239,7 +1240,7 @@ static bool _jit_poll_service(void)
     uint64_t flags = cpu_save_cli();
     bool serviced = (g_jit_poll != 0);
     bool do_resched = (g_jit_resched != 0);
-    g_jit_poll = 0;
+    task_set_jit_poll(0);
     g_jit_resched = 0;
     cpu_restore_flags(flags);
 
@@ -1364,6 +1365,17 @@ static void _enter_debug_stop(debug_session_t *s, registers_t *r,
 
 void dbg_bp_handler(registers_t *r)
 {
+    /* APs execute submitted jobs directly without BSP scheduler/debugger;
+     * ignore g_jit_poll int3 traps on APs so BSP retains poll/resched flags. */
+    if (g_smp_ready)
+    {
+        cpu_t *cpu = smp_this_cpu();
+        if (cpu && cpu->cpu_index != 0)
+        {
+            return;
+        }
+    }
+
     u64 addr = r->rip - 1;
     debug_session_t *s = g_dbg_session;
 
@@ -1389,7 +1401,7 @@ void dbg_bp_handler(registers_t *r)
         /* non-target or no session -- check if Ctrl+Shift+C abort requested */
         if (g_jit_break)
         {
-            g_jit_poll = 0;
+            task_set_jit_poll(0);
             if (!g_jit_abort_active)
             {
                 g_jit_break = 0;
@@ -1490,7 +1502,7 @@ void dbg_bp_handler(registers_t *r)
     if (g_jit_break)
     {
         g_jit_break = 0;
-        g_jit_poll = 0;
+        task_set_jit_poll(0);
         /* do NOT rewind RIP -- inline INT3 is permanent code */
         u32 line = 0;
         stmt_entry_t *se = _stmt_find_nearest_after(s->stmt_map, addr);

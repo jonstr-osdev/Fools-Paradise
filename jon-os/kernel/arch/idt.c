@@ -289,6 +289,28 @@ typedef struct {
 static irq_slot_t      irq_handlers[NUM_IRQ_HANDLERS][MAX_IRQ_SHARES] = {0};
 static irq_task_bind_t irq_task_binds[NUM_IRQ_HANDLERS][MAX_IRQ_SHARES] = {0};
 
+/* Non-zero if any task-owned (MOSL JIT) IRQ handler is installed.
+   C kernel IRQ handlers are compiled -mno-sse/-mno-sse2 so irq_common
+   can skip 512-byte fxsave/fxrstor whenever this flag is 0. */
+volatile uint8_t g_irq_has_user_handler = 0;
+
+static void _refresh_irq_user_flag(void)
+{
+    uint8_t found = 0;
+    for (int irq = 0; irq < NUM_IRQ_HANDLERS && !found; irq++)
+    {
+        for (int s = 0; s < MAX_IRQ_SHARES; s++)
+        {
+            if (irq_handlers[irq][s].handler && irq_handlers[irq][s].owner_task_id != 0)
+            {
+                found = 1;
+                break;
+            }
+        }
+    }
+    g_irq_has_user_handler = found;
+}
+
 static void _clear_task_bind(irq_task_bind_t *b)
 {
     b->task_id          = 0;
@@ -323,6 +345,7 @@ void irq_install_handler(int irq, irq_handler_t handler)
         {
             irq_handlers[irq][free_slot].handler       = handler;
             irq_handlers[irq][free_slot].owner_task_id = owner_id;
+            _refresh_irq_user_flag();
         }
         cpu_restore_flags(flags);
     }
@@ -338,6 +361,7 @@ void irq_uninstall_handler(int irq)
             irq_handlers[irq][s].handler       = 0;
             irq_handlers[irq][s].owner_task_id = 0;
         }
+        _refresh_irq_user_flag();
         cpu_restore_flags(flags);
     }
 }
@@ -650,6 +674,7 @@ void irq_detach_for_task(uint32_t task_id)
             }
         }
     }
+    _refresh_irq_user_flag();
     cpu_restore_flags(flags);
 }
 

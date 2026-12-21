@@ -1,0 +1,413 @@
+// test_simd.mosl -- Unit tests for /lib/simd.mosl (Scalar, SSE2, AVX2/FMA3 parity)
+#include "/tests/unit/module/harness.mosl"
+#include "/lib/simd.mosl"
+_mod_start("SIMD");
+
+bool _simd_f32_near(f32 a, f32 b, f32 eps)
+{
+    f32 d = a - b;
+    if (d < 0.0f) { d = -d; }
+    return d <= eps;
+}
+
+void _test_simd_modes()
+{
+    _section("SIMD CAPABILITIES & MODE SWITCH");
+
+    simd::init();
+    _check(simd::has_sse2(), "simd: x86-64 has SSE2");
+
+    simd::set_mode(SIMD_MODE_SCALAR);
+    _check_eq((i64)simd::mode(), SIMD_MODE_SCALAR, "simd: forced SCALAR mode");
+    _check_eq((i64)simd::width(), 1, "simd: SCALAR width == 1");
+    _check(!simd::is_enabled(), "simd: is_enabled false in SCALAR");
+    _check_eq((i64)c::strcmp(simd::mode_name(), "SCALAR"), 0, "simd: name SCALAR");
+
+    simd::set_mode(SIMD_MODE_SSE2);
+    _check_eq((i64)simd::mode(), SIMD_MODE_SSE2, "simd: forced SSE2 mode");
+    _check_eq((i64)simd::width(), 4, "simd: SSE2 width == 4");
+    _check(simd::is_enabled(), "simd: is_enabled true in SSE2");
+    _check_eq((i64)c::strcmp(simd::mode_name(), "SSE2"), 0, "simd: name SSE2");
+
+    if (simd::has_avx2())
+    {
+        simd::set_mode(SIMD_MODE_AVX2);
+        _check_eq((i64)simd::mode(), SIMD_MODE_AVX2, "simd: forced AVX2 mode");
+        _check_eq((i64)simd::width(), 8, "simd: AVX2 width == 8");
+        _check_eq((i64)c::strcmp(simd::mode_name(), "AVX2"), 0, "simd: name AVX2");
+    }
+
+    simd::enable(false);
+    _check_eq((i64)simd::mode(), SIMD_MODE_SCALAR, "simd: enable(false) -> SCALAR");
+    simd::enable(true);
+    _check(simd::is_enabled(), "simd: enable(true) -> active SIMD");
+
+    u32 before = simd::mode();
+    u32 after  = simd::cycle_mode();
+    _check(after != before, "simd: cycle_mode changes active mode");
+
+    simd::set_mode(SIMD_MODE_AUTO);
+}
+
+void _test_simd_pixel_ops_for_mode(u32 mode, u8 *tag)
+{
+    simd::set_mode(mode);
+
+    u64 lens[9];
+    lens[0] = 1; lens[1] = 3; lens[2] = 4; lens[3] = 7;
+    lens[4] = 8; lens[5] = 9; lens[6] = 15; lens[7] = 17; lens[8] = 65;
+
+    u32 *cbuf = (u32 *)c::malloc(80 * 4);
+    u32 *sbuf = (u32 *)c::malloc(80 * 4);
+    f32 *dbuf = (f32 *)c::malloc(80 * 4);
+    _check(cbuf != nullptr && sbuf != nullptr && dbuf != nullptr, "simd: alloc pixel bufs");
+
+    bool ok_fill = true;
+    bool ok_cd   = true;
+    bool ok_copy = true;
+    bool ok_nt   = true;
+
+    for (i32 li = 0; li < 9; li++)
+    {
+        u64 n = lens[li];
+        // Fill with sentinel guards at [0] and [n+1]
+        for (u64 i = 0; i < n + 2; i++)
+        {
+            cbuf[i] = 0xDEADBEEF;
+            dbuf[i] = -99.0f;
+            sbuf[i] = 0xFF000000 | (u32)(i * 2654435761);
+        }
+
+        simd::fill_u32(cbuf + 1, 0xFF123456, n);
+        if (cbuf[0] != 0xDEADBEEF || cbuf[n + 1] != 0xDEADBEEF) { ok_fill = false; }
+        for (u64 i = 0; i < n; i++)
+        {
+            if (cbuf[1 + i] != 0xFF123456) { ok_fill = false; }
+        }
+
+        simd::clear_color_depth(cbuf + 1, 0xFFCAFE01, dbuf + 1, 0.25f, n);
+        if (cbuf[0] != 0xDEADBEEF || cbuf[n + 1] != 0xDEADBEEF) { ok_cd = false; }
+        if (dbuf[0] != -99.0f || dbuf[n + 1] != -99.0f) { ok_cd = false; }
+        for (u64 i = 0; i < n; i++)
+        {
+            if (cbuf[1 + i] != 0xFFCAFE01 || dbuf[1 + i] != 0.25f) { ok_cd = false; }
+        }
+
+        for (u64 i = 0; i < n + 2; i++) { cbuf[i] = 0xDEADBEEF; }
+        simd::copy_u32(cbuf + 1, sbuf + 1, n);
+        if (cbuf[0] != 0xDEADBEEF || cbuf[n + 1] != 0xDEADBEEF) { ok_copy = false; }
+        for (u64 i = 0; i < n; i++)
+        {
+            if (cbuf[1 + i] != sbuf[1 + i]) { ok_copy = false; }
+        }
+
+        for (u64 i = 0; i < n + 2; i++) { cbuf[i] = 0xDEADBEEF; }
+        simd::copy_u32_stream(cbuf + 1, sbuf + 1, n);
+        if (cbuf[0] != 0xDEADBEEF || cbuf[n + 1] != 0xDEADBEEF) { ok_nt = false; }
+        for (u64 i = 0; i < n; i++)
+        {
+            if (cbuf[1 + i] != sbuf[1 + i]) { ok_nt = false; }
+        }
+    }
+
+    _check(ok_fill, tag);
+    _check(ok_cd,   "simd: clear_color_depth parity + guards");
+    _check(ok_copy, "simd: copy_u32 parity + guards");
+    _check(ok_nt,   "simd: copy_u32_stream parity + guards");
+
+    // Rect fill + blit with stride > width
+    u32 stride = 20;
+    u32 *grid = (u32 *)c::malloc((u64)stride * 12 * 4);
+    u32 *dstg = (u32 *)c::malloc((u64)stride * 12 * 4);
+    simd::fill_u32(grid, 0xFF000000, (u64)stride * 12);
+    simd::fill_u32(dstg, 0xFF000000, (u64)stride * 12);
+    simd::fill_rect_u32(grid, stride, 3, 2, 11, 5, 0xFF336699);
+    simd::blit_rect_u32(dstg, stride, 5, 4, grid, stride, 3, 2, 11, 5);
+    bool ok_rect = true;
+    for (u32 y = 0; y < 12; y++)
+    {
+        for (u32 x = 0; x < stride; x++)
+        {
+            u32 want = (x >= 5 && x < 16 && y >= 4 && y < 9) ? 0xFF336699 : 0xFF000000;
+            if (dstg[y * stride + x] != want) { ok_rect = false; }
+        }
+    }
+    _check(ok_rect, "simd: fill_rect_u32 & blit_rect_u32");
+
+    c::free((u8 *)grid);
+    c::free((u8 *)dstg);
+    c::free((u8 *)cbuf);
+    c::free((u8 *)sbuf);
+    c::free((u8 *)dbuf);
+}
+
+void _test_simd_f32_math_parity()
+{
+    _section("SIMD F32 VECTOR, DOT, MAT4 & HI-Z PARITY");
+
+    u64 N = 37;
+    f32 *a   = (f32 *)c::malloc(N * 4);
+    f32 *b   = (f32 *)c::malloc(N * 4);
+    f32 *c_v = (f32 *)c::malloc(N * 4);
+    f32 *ref_add = (f32 *)c::malloc(N * 4);
+    f32 *ref_sub = (f32 *)c::malloc(N * 4);
+    f32 *ref_mul = (f32 *)c::malloc(N * 4);
+    f32 *ref_scl = (f32 *)c::malloc(N * 4);
+    f32 *ref_fma = (f32 *)c::malloc(N * 4);
+    f32 *out     = (f32 *)c::malloc(N * 4);
+
+    for (u64 i = 0; i < N; i++)
+    {
+        a[i]   = ((f32)i - 18.0f) * 0.375f;
+        b[i]   = ((f32)i * 0.25f) + 1.5f;
+        c_v[i] = ((f32)(37 - i)) * 0.125f;
+    }
+
+    // Scalar reference
+    simd::set_mode(SIMD_MODE_SCALAR);
+    simd::vec_add_f32(ref_add, a, b, N);
+    simd::vec_sub_f32(ref_sub, a, b, N);
+    simd::vec_mul_f32(ref_mul, a, b, N);
+    simd::vec_scale_f32(ref_scl, a, 2.5f, N);
+    simd::vec_fma_f32(ref_fma, a, b, c_v, N);
+    f32 ref_dot = simd::dot_f32(a, b, N);
+
+    f32 ma[16];
+    f32 mb[16];
+    f32 m_ref[16];
+    f32 m_out[16];
+    for (i32 i = 0; i < 16; i++)
+    {
+        ma[i] = (f32)(i + 1) * 0.5f;
+        mb[i] = (f32)(16 - i) * 0.25f;
+    }
+    simd::mat4_mul_f32(&m_ref[0], &ma[0], &mb[0]);
+
+    // Compare SSE2 and (if supported) AVX2 against scalar reference
+    u32 modes[2];
+    modes[0] = SIMD_MODE_SSE2;
+    modes[1] = SIMD_MODE_AVX2;
+    i32 nmodes = simd::has_avx2() ? 2 : 1;
+
+    for (i32 mi = 0; mi < nmodes; mi++)
+    {
+        simd::set_mode(modes[mi]);
+        bool ok_v = true;
+
+        simd::vec_add_f32(out, a, b, N);
+        for (u64 i = 0; i < N; i++) { if (!_simd_f32_near(out[i], ref_add[i], 0.0001f)) { ok_v = false; } }
+        simd::vec_sub_f32(out, a, b, N);
+        for (u64 i = 0; i < N; i++) { if (!_simd_f32_near(out[i], ref_sub[i], 0.0001f)) { ok_v = false; } }
+        simd::vec_mul_f32(out, a, b, N);
+        for (u64 i = 0; i < N; i++) { if (!_simd_f32_near(out[i], ref_mul[i], 0.0001f)) { ok_v = false; } }
+        simd::vec_scale_f32(out, a, 2.5f, N);
+        for (u64 i = 0; i < N; i++) { if (!_simd_f32_near(out[i], ref_scl[i], 0.0001f)) { ok_v = false; } }
+        simd::vec_fma_f32(out, a, b, c_v, N);
+        for (u64 i = 0; i < N; i++) { if (!_simd_f32_near(out[i], ref_fma[i], 0.001f)) { ok_v = false; } }
+        _check(ok_v, (modes[mi] == SIMD_MODE_AVX2) ? "simd: AVX2/FMA vec ops match scalar" : "simd: SSE2 vec ops match scalar");
+
+        f32 got_dot = simd::dot_f32(a, b, N);
+        _check(_simd_f32_near(got_dot, ref_dot, 0.01f),
+               (modes[mi] == SIMD_MODE_AVX2) ? "simd: AVX2 dot_f32 matches scalar" : "simd: SSE2 dot_f32 matches scalar");
+
+        // mat4_mul_f32 including output aliasing input
+        simd::mat4_mul_f32(&m_out[0], &ma[0], &mb[0]);
+        bool ok_m = true;
+        for (i32 i = 0; i < 16; i++) { if (!_simd_f32_near(m_out[i], m_ref[i], 0.001f)) { ok_m = false; } }
+        f32 ma_alias[16];
+        for (i32 i = 0; i < 16; i++) { ma_alias[i] = ma[i]; }
+        simd::mat4_mul_f32(&ma_alias[0], &ma_alias[0], &mb[0]);
+        for (i32 i = 0; i < 16; i++) { if (!_simd_f32_near(ma_alias[i], m_ref[i], 0.001f)) { ok_m = false; } }
+        _check(ok_m, "simd: mat4_mul_f32 matches scalar & handles aliasing");
+    }
+
+    // Hi-Z 8x8 tile min test across corners and interior with stride=24
+    u32 hstride = 24;
+    f32 *zbuf = (f32 *)c::malloc((u64)hstride * 16 * 4);
+    u32 xs[5]; u32 ys[5];
+    xs[0] = 0; ys[0] = 0;
+    xs[1] = 7; ys[1] = 0;
+    xs[2] = 0; ys[2] = 7;
+    xs[3] = 7; ys[3] = 7;
+    xs[4] = 5; ys[4] = 3;
+
+    bool ok_hiz = true;
+    for (i32 k = 0; k < 5; k++)
+    {
+        for (u32 i = 0; i < hstride * 16; i++) { zbuf[i] = 10.0f + (f32)(i & 7) * 0.25f; }
+        zbuf[(4 + ys[k]) * hstride + (8 + xs[k])] = 0.125f;
+
+        simd::set_mode(SIMD_MODE_SCALAR);
+        f32 r_s = simd::hiz_tile_min_8x8(zbuf, hstride, 8, 4);
+        simd::set_mode(SIMD_MODE_SSE2);
+        f32 r_4 = simd::hiz_tile_min_8x8(zbuf, hstride, 8, 4);
+        if (r_s != 0.125f || r_4 != 0.125f) { ok_hiz = false; }
+        if (simd::has_avx2())
+        {
+            simd::set_mode(SIMD_MODE_AVX2);
+            f32 r_8 = simd::hiz_tile_min_8x8(zbuf, hstride, 8, 4);
+            if (r_8 != 0.125f) { ok_hiz = false; }
+        }
+    }
+    _check(ok_hiz, "simd: hiz_tile_min_8x8 exact across all lanes & modes");
+
+    c::free((u8 *)zbuf);
+    c::free((u8 *)a);
+    c::free((u8 *)b);
+    c::free((u8 *)c_v);
+    c::free((u8 *)ref_add);
+    c::free((u8 *)ref_sub);
+    c::free((u8 *)ref_mul);
+    c::free((u8 *)ref_scl);
+    c::free((u8 *)ref_fma);
+    c::free((u8 *)out);
+}
+
+void _test_simd_blend_and_spans()
+{
+    _section("SIMD BLEND, TINT & 3D SPAN RASTERIZERS");
+
+    // blend_over_u32 + tint_u32
+    u32 dst[4];
+    u32 src[4];
+    dst[0] = 0xFF102030; src[0] = 0x00FFFFFF; // alpha 0 -> unchanged
+    dst[1] = 0xFF102030; src[1] = 0xFFAABBCC; // alpha 255 -> overwrite
+    dst[2] = 0xFF000000; src[2] = 0x80FFFFFF; // alpha 128 -> ~0x7F
+    dst[3] = 0xFFFFFFFF; src[3] = 0x80000000; // alpha 128 -> ~0x7F
+    simd::blend_over_u32(&dst[0], &src[0], 4);
+    _check_hex((i64)dst[0], 0xFF102030, "simd: blend alpha=0 skip");
+    _check_hex((i64)dst[1], 0xFFAABBCC, "simd: blend alpha=255 copy");
+    _check(((dst[2] >> 16) & 0xFF) >= 120 && ((dst[2] >> 16) & 0xFF) <= 135, "simd: blend alpha=128 mid");
+
+    u32 tin[2]; u32 tout[2];
+    tin[0] = 0xFF804020; tin[1] = 0x80FFFFFF;
+    simd::tint_u32(&tout[0], &tin[0], 0xFF80FF80, 2);
+    _check_eq((i64)((tout[1] >> 24) & 0xFF), 0x80, "simd: tint preserves alpha");
+    _check(((tout[0] >> 8) & 0xFF) == 0x40, "simd: tint green=255 identity");
+
+    // 3D flat + textured span parity across SCALAR / SSE2 / AVX2
+    u64 W = 45;
+    u32 *ref_c = (u32 *)c::malloc(W * 4);
+    f32 *ref_z = (f32 *)c::malloc(W * 4);
+    u32 *tst_c = (u32 *)c::malloc(W * 4);
+    f32 *tst_z = (f32 *)c::malloc(W * 4);
+    u32 *tex16 = (u32 *)c::malloc(16 * 16 * 4);
+    for (u32 ty = 0; ty < 16; ty++)
+    {
+        for (u32 tx = 0; tx < 16; tx++)
+        {
+            tex16[ty * 16 + tx] = 0xFF000000 | ((tx * 16) << 16) | ((ty * 16) << 8) | ((tx + ty) * 7);
+        }
+    }
+
+    // Prepare partial-occlusion initial depth buffer
+    for (u64 i = 0; i < W; i++)
+    {
+        ref_c[i] = 0xFF111111;
+        ref_z[i] = (i >= 10 && i < 22) ? 0.90f : 0.20f;
+    }
+
+    // Flat span reference
+    simd::set_mode(SIMD_MODE_SCALAR);
+    simd::rast_span_flat_z(ref_c, ref_z, 3, 41, 0.15f, 0.025f, 0xFF33AA55);
+    // Fully occluded second pass (must skip everything cleanly)
+    simd::rast_span_flat_z(ref_c, ref_z, 3, 41, 0.05f, 0.001f, 0xFFFF0000);
+
+    u32 modes[2];
+    modes[0] = SIMD_MODE_SSE2;
+    modes[1] = SIMD_MODE_AVX2;
+    i32 nmodes = simd::has_avx2() ? 2 : 1;
+
+    for (i32 mi = 0; mi < nmodes; mi++)
+    {
+        for (u64 i = 0; i < W; i++)
+        {
+            tst_c[i] = 0xFF111111;
+            tst_z[i] = (i >= 10 && i < 22) ? 0.90f : 0.20f;
+        }
+        simd::set_mode(modes[mi]);
+        simd::rast_span_flat_z(tst_c, tst_z, 3, 41, 0.15f, 0.025f, 0xFF33AA55);
+        simd::rast_span_flat_z(tst_c, tst_z, 3, 41, 0.05f, 0.001f, 0xFFFF0000);
+
+        bool ok_flat = true;
+        for (u64 i = 0; i < W; i++)
+        {
+            if (tst_c[i] != ref_c[i] || !_simd_f32_near(tst_z[i], ref_z[i], 0.00001f))
+            {
+                ok_flat = false;
+            }
+        }
+        _check(ok_flat, (modes[mi] == SIMD_MODE_AVX2) ? "simd: AVX2 rast_span_flat_z exact parity" : "simd: SSE2 rast_span_flat_z exact parity");
+    }
+
+    // Textured power-of-2 span parity (exercises AVX2 vpgatherdd path when available)
+    for (u64 i = 0; i < W; i++)
+    {
+        ref_c[i] = 0xFF222222;
+        ref_z[i] = (i >= 14 && i < 20) ? 0.95f : 0.10f;
+    }
+    simd::set_mode(SIMD_MODE_SCALAR);
+    simd::rast_span_tex_z(ref_c, ref_z, 2, 42,
+                          0.25f, 0.01f,
+                          0.5f, 0.12f,
+                          0.75f, 0.08f,
+                          tex16, 16, 16, 192);
+
+    for (i32 mi = 0; mi < nmodes; mi++)
+    {
+        for (u64 i = 0; i < W; i++)
+        {
+            tst_c[i] = 0xFF222222;
+            tst_z[i] = (i >= 14 && i < 20) ? 0.95f : 0.10f;
+        }
+        simd::set_mode(modes[mi]);
+        simd::rast_span_tex_z(tst_c, tst_z, 2, 42,
+                              0.25f, 0.01f,
+                              0.5f, 0.12f,
+                              0.75f, 0.08f,
+                              tex16, 16, 16, 192);
+
+        bool ok_tex = true;
+        for (u64 i = 0; i < W; i++)
+        {
+            if (tst_c[i] != ref_c[i] || !_simd_f32_near(tst_z[i], ref_z[i], 0.00001f))
+            {
+                ok_tex = false;
+            }
+        }
+        _check(ok_tex, (modes[mi] == SIMD_MODE_AVX2) ? "simd: AVX2 vpgatherdd rast_span_tex_z parity" : "simd: SSE2 rast_span_tex_z parity");
+    }
+
+    // Non-power-of-2 texture clamping fallback safety
+    u32 *tex10 = (u32 *)c::malloc(10 * 6 * 4);
+    for (u32 i = 0; i < 60; i++) { tex10[i] = 0xFF4488CC; }
+    for (u64 i = 0; i < W; i++) { tst_c[i] = 0; tst_z[i] = 0.0f; }
+    simd::set_mode(SIMD_MODE_AUTO);
+    simd::rast_span_tex_z(tst_c, tst_z, 0, 15,
+                          0.5f, 0.0f,
+                          -5.0f, 1.5f,
+                          -3.0f, 1.0f,
+                          tex10, 10, 6, 256);
+    _check_hex((i64)tst_c[0], 0xFF4488CC, "simd: non-pow2 tex clamp safe");
+    _check_hex((i64)tst_c[15], 0xFF4488CC, "simd: non-pow2 tex upper clamp safe");
+
+    c::free((u8 *)tex10);
+    c::free((u8 *)tex16);
+    c::free((u8 *)ref_c);
+    c::free((u8 *)ref_z);
+    c::free((u8 *)tst_c);
+    c::free((u8 *)tst_z);
+}
+
+_test_simd_modes();
+_test_simd_pixel_ops_for_mode(SIMD_MODE_SCALAR, "simd: SCALAR fill_u32 parity + guards");
+_test_simd_pixel_ops_for_mode(SIMD_MODE_SSE2,   "simd: SSE2 fill_u32 parity + guards");
+if (simd::has_avx2())
+{
+    _test_simd_pixel_ops_for_mode(SIMD_MODE_AVX2, "simd: AVX2 fill_u32 parity + guards");
+}
+_test_simd_f32_math_parity();
+_test_simd_blend_and_spans();
+
+simd::set_mode(SIMD_MODE_AUTO);
+_mod_end();

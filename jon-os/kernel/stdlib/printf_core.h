@@ -35,6 +35,7 @@ static inline void fmt_emit_padding(void (*emit)(char, void *), void *ctx,
     }
 }
 
+#ifdef __SSE2__
 static inline void fmt_build_f64(char *buf, double value, int frac_digits)
 {
     union {
@@ -121,6 +122,7 @@ static inline void fmt_build_f64(char *buf, double value, int frac_digits)
 
     *out = '\0';
 }
+#endif /* __SSE2__ */
 
 static inline void format_core(void (*emit)(char, void *), void *ctx,
                                const char *fmt, va_list args)
@@ -361,6 +363,7 @@ static inline void format_core(void (*emit)(char, void *), void *ctx,
             break;
         }
 
+#ifdef __SSE2__
         case 'f':
         case 'F':
         {
@@ -398,6 +401,7 @@ static inline void format_core(void (*emit)(char, void *), void *ctx,
             }
             break;
         }
+#endif /* __SSE2__ */
 
         default:
             emit('%', ctx);

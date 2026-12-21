@@ -77,6 +77,12 @@ static hash_class_t _prim_i64 = {
     .base_class = (0), .ptr_stars_cnt = 0, .raw_type = RT_I64
 };
 
+static hash_class_t _prim_f32 = {
+    .next = (0), .str = "f32", .type = HTT_INTERNAL_TYPE, .seq = 0,
+    .flags = 0, .size = 4, .member_lst = (0), .member_cnt = 0,
+    .base_class = (0), .ptr_stars_cnt = 0, .raw_type = RT_F32
+};
+
 static hash_class_t _prim_f64 = {
     .next = (0), .str = "f64", .type = HTT_INTERNAL_TYPE, .seq = 0,
     .flags = 0, .size = 8, .member_lst = (0), .member_cnt = 0,
@@ -95,7 +101,7 @@ void type_init(hash_table_t *ht)
         &_prim_void, &_prim_bool,
         &_prim_u8, &_prim_u16, &_prim_u32, &_prim_u64,
         &_prim_i8, &_prim_i16, &_prim_i32, &_prim_i64,
-        &_prim_f64
+        &_prim_f32, &_prim_f64
     };
 
     for (u32 i = 0; i < sizeof(prims) / sizeof(prims[0]); i++)
@@ -152,6 +158,7 @@ static const kw_entry_t _keywords[] = {
     { "i16",      TOK_KW_I16      },
     { "i32",      TOK_KW_I32      },
     { "i64",      TOK_KW_I64      },
+    { "f32",      TOK_KW_F32      },
     { "f64",      TOK_KW_F64      },
     { "bool",     TOK_KW_BOOL     },
     { "__va_arg",   TOK_KW_VA_ARG   },
@@ -209,7 +216,7 @@ bool type_is_float(hash_class_t *c)
         return false;
     }
 
-    return c->raw_type == RT_F64;
+    return c->raw_type == RT_F64 || c->raw_type == RT_F32;
 }
 
 bool type_is_signed(hash_class_t *c)
@@ -325,7 +332,12 @@ hash_class_t *type_common(hash_class_t *a, hash_class_t *b)
     if ((type_is_float(a) && (type_is_float(b) || type_is_integer(b))) ||
         (type_is_float(b) && (type_is_float(a) || type_is_integer(a))))
     {
-        return type_from_name("f64");
+        if ((a->ptr_stars_cnt == 0 && a->raw_type == RT_F64)
+            || (b->ptr_stars_cnt == 0 && b->raw_type == RT_F64))
+        {
+            return type_from_name("f64");
+        }
+        return type_from_name("f32");
     }
     if (type_is_integer(a) && type_is_integer(b))
     {

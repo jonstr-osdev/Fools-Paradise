@@ -212,7 +212,8 @@ static bool _try_fast_literal(compiler_ctx_t *cc, hash_class_t *dst_type,
                               i64 *out_val)
 {
     if (dst_type && ((dst_type->member_lst && dst_type->ptr_stars_cnt == 0)
-                     || dst_type->raw_type == RT_BOOL))
+                     || dst_type->raw_type == RT_BOOL
+                     || (dst_type->ptr_stars_cnt == 0 && dst_type->raw_type == RT_F32)))
     {
         return false;
     }
@@ -221,6 +222,10 @@ static bool _try_fast_literal(compiler_ctx_t *cc, hash_class_t *dst_type,
                     && dst_type->raw_type == RT_F64);
 
     tok_kind_t t = cc->token;
+    if (t == TOK_FLOAT32_LIT)
+    {
+        return false;
+    }
     if (t != TOK_INT_LIT && t != TOK_CHAR_LIT && t != TOK_FLOAT_LIT
         && t != TOK_MINUS)
     {
@@ -766,35 +771,45 @@ static void _prs_for(compiler_ctx_t *cc)
      * empty ';', type decls, and comma-separated expression-stmts */
     _prs_stmt_impl(cc, CMPF_PRS_SEMICOLON);
 
-    /* Condition label */
-    ic_add(cc, IC_LABEL, 0, (0));
-    ic_node_t *lb_cond = cc->ic_head.prev;
-
-    ic_node_t *lb_end = _new_label();
-
-    /* Condition */
+    /* Capture condition IC into a detached list so we can place it at the
+     * loop bottom: single taken branch and single back-edge per iteration. */
+    ic_node_t cond_first = { 0 };
+    ic_node_t *c_head = (0);
+    ic_node_t *c_tail = (0);
+    bool has_cond = false;
     if (cc->token != TOK_SEMICOLON)
     {
+        has_cond = true;
+        ic_push(cc);
         prs_expression(cc, 1);
-        _jmp_to_silent(cc, IC_JZ, lb_end);
+        if (cc->ic_head.next != &cc->ic_head)
+        {
+            c_head = cc->ic_head.next;
+            c_tail = cc->ic_head.prev;
+            cc->ic_head.next = &cc->ic_head;
+            cc->ic_head.prev = &cc->ic_head;
+        }
+        ic_pop(cc);
     }
+    (void)cond_first;
     _expect_semi(cc);
 
-    /* TempleOS layout: JMP over increment to body, increment parsed now */
-    ic_node_t *lb_body = _new_label();
-    _jmp_to_silent(cc, IC_JMP, lb_body);
-
-    /* Increment label (continue target) */
-    ic_add(cc, IC_LABEL, 0, (0));
-    ic_node_t *lb_incr = cc->ic_head.prev;
-
+    /* Capture increment IC into a detached list so it lands after body. */
+    ic_node_t *i_head = (0);
+    ic_node_t *i_tail = (0);
     if (cc->token != TOK_RPAREN)
     {
+        ic_push(cc);
         _prs_stmt_impl(cc, 0);  /* no semicolon -- stops at ')' */
+        if (cc->ic_head.next != &cc->ic_head)
+        {
+            i_head = cc->ic_head.next;
+            i_tail = cc->ic_head.prev;
+            cc->ic_head.next = &cc->ic_head;
+            cc->ic_head.prev = &cc->ic_head;
+        }
+        ic_pop(cc);
     }
-
-    /* Jump back to condition */
-    _jmp_to_silent(cc, IC_JMP, lb_cond);
 
     if (cc->token == TOK_RPAREN)
     {
@@ -805,8 +820,19 @@ static void _prs_for(compiler_ctx_t *cc)
         lang_error(cc, "expected ')'");
     }
 
+    ic_node_t *lb_cond = _new_label();
+    ic_node_t *lb_incr = _new_label();
+    ic_node_t *lb_end  = _new_label();
+
+    /* On entry: jump forward to condition test (no back-edge break check). */
+    if (has_cond)
+    {
+        _jmp_to_silent(cc, IC_JMP, lb_cond);
+    }
+
     /* Body label */
-    _place_label(cc, lb_body);
+    ic_add(cc, IC_LABEL, 0, (0));
+    ic_node_t *lb_body = cc->ic_head.prev;
 
     /* Save/set break+continue */
     ic_node_t *old_break = cc->lb_break;
@@ -819,8 +845,34 @@ static void _prs_for(compiler_ctx_t *cc)
     cc->lb_break = old_break;
     cc->lb_continue = old_cont;
 
-    /* After body → increment */
-    _jmp_to_silent(cc, IC_JMP, lb_incr);
+    /* Increment label (continue target) */
+    _place_label(cc, lb_incr);
+    if (i_head)
+    {
+        i_head->prev = cc->ic_head.prev;
+        i_tail->next = &cc->ic_head;
+        cc->ic_head.prev->next = i_head;
+        cc->ic_head.prev = i_tail;
+    }
+
+    /* Condition label at bottom -> single back-edge to body */
+    _place_label(cc, lb_cond);
+    if (has_cond)
+    {
+        if (c_head)
+        {
+            c_head->prev = cc->ic_head.prev;
+            c_tail->next = &cc->ic_head;
+            cc->ic_head.prev->next = c_head;
+            cc->ic_head.prev = c_tail;
+        }
+        _jmp_to_silent(cc, IC_JNZ, lb_body);
+    }
+    else
+    {
+        _jmp_to_silent(cc, IC_JMP, lb_body);
+    }
+
     _place_label(cc, lb_end);
 
     prs_retire_scoped_locals(cc, for_saved_locals, cc->last_end_line);
@@ -1281,6 +1333,11 @@ static void _prs_return(compiler_ctx_t *cc)
         }
         else
         {
+            if (ret_class && (type_is_float(ret_class)
+                              || type_is_float(cc->last_expr_class)))
+            {
+                _emit_implicit_numeric_cast(cc, ret_class);
+            }
             ic_add(cc, IC_RETURN_VAL, 0, ret_class ? ret_class : cc->last_expr_class);
         }
     }
@@ -2250,6 +2307,13 @@ static void _prs_terry_string(compiler_ctx_t *cc)
     {
         lex(cc);  /* consume ',' */
         prs_expression(cc, 1);  /* PREC_ASSIGN */
+        if (cc->last_expr_class && cc->last_expr_class->ptr_stars_cnt == 0
+            && cc->last_expr_class->raw_type == RT_F32)
+        {
+            hash_class_t *f64_cls = type_from_name("f64");
+            ic_add(cc, IC_TYPECAST, (i64)RT_F32, f64_cls);
+            cc->last_expr_class = f64_cls;
+        }
         check_format_arg(cc, &format_cursor);
         ic_add(cc, IC_PUSH_ARG, (i64)arg_count, cc->last_expr_class);
         arg_count++;
@@ -2497,6 +2561,23 @@ static void _prs_stmt_impl(compiler_ctx_t *cc, u32 cmp_flags)
         }
         break;
 
+    case TOK_KW_INLINE:
+        if (!cc->cur_fun)
+        {
+            lex(cc);
+            cc->inline_prefix = true;
+            if (prs_is_func_def(cc))
+            {
+                prs_fun(cc);
+                cc->inline_prefix = false;
+                return;
+            }
+            cc->inline_prefix = false;
+            lang_error(cc, "expected function definition after 'inline'");
+            return;
+        }
+        break;
+
     case TOK_KW_NAMESPACE:
         if (!cc->cur_fun)
         {
@@ -2729,6 +2810,8 @@ static bool _hotpatch_sig_abi_eq(const hash_fun_t *a, const hash_fun_t *b)
 void prs_fun(compiler_ctx_t *cc)
 {
     bool in_include = (cc->include_stk != (0));
+    bool is_inline_kw = cc->inline_prefix;
+    cc->inline_prefix = false;
 
     /* Snapshot doc_buf now, before lex() calls inside this function
        read ahead and overwrite it with the NEXT declaration's doc. */
@@ -2834,6 +2917,10 @@ void prs_fun(compiler_ctx_t *cc)
     }
 
     hf->return_class = ret_type;
+    if (is_inline_kw)
+    {
+        hf->flags |= Ff_FORCE_INLINE;
+    }
     cc->cur_fun = hf;
 
     /* TempleOS model: register in hash table BEFORE parsing body.
@@ -3169,8 +3256,12 @@ void prs_fun(compiler_ctx_t *cc)
      * at call sites instead of emitting IC_CALL.  Restrictions:
      *   - not extern, variadic, sret, or goto
      *   - leaf (no IC_CALL variants, IC_ASM, IC_SWITCH_TABLE)
-     *   - body IC count <= 16 */
-    if (has_body && !cc->error_cnt && !(cc->flags & CCF_LIVE) && !is_extern_decl && !has_variadic
+     *   - body IC count <= 64 (or <= 192 with explicit 'inline' keyword)
+     *   - allowed under CCF_LIVE only with 'inline' and not CCF_DEBUG */
+    bool allow_inline = !(cc->flags & CCF_LIVE)
+                        || (is_inline_kw && !(cc->flags & CCF_DEBUG));
+    u32 max_inline_nodes = is_inline_kw ? 192u : 64u;
+    if (has_body && !cc->error_cnt && allow_inline && !is_extern_decl && !has_variadic
         && cc->sret_buf_offset == 0 && !cc->goto_labels)
     {
         /* Find body start: skip ENTER and all LOAD_ARG nodes */
@@ -3217,7 +3308,7 @@ void prs_fun(compiler_ctx_t *cc)
                     break;
                 }
             }
-            if (body_cnt > 16 || body_cnt == 0)
+            if (body_cnt > max_inline_nodes || body_cnt == 0)
             {
                 can_inline = false;
             }
@@ -3241,6 +3332,7 @@ void prs_fun(compiler_ctx_t *cc)
                 }
 
                 /* Remap jump targets: convert ic_class pointer to array index */
+                bool jmp_ok = true;
                 for (u32 i = 0; i < body_cnt; i++)
                 {
                     u16 c = buf[i].ic_code;
@@ -3257,13 +3349,25 @@ void prs_fun(compiler_ctx_t *cc)
                             }
                         }
                         buf[i].ic_class = (0);  /* clear dangling pointer */
+                        if (buf[i].ic_data < 0)
+                        {
+                            jmp_ok = false;
+                            break;
+                        }
                     }
                 }
 
-                hf->flags |= Ff_INLINEABLE;
-                hf->inline_body = buf;
-                hf->inline_body_cnt = (u16)body_cnt;
-                hf->inline_frame = frame_size;
+                if (jmp_ok)
+                {
+                    hf->flags |= Ff_INLINEABLE;
+                    hf->inline_body = buf;
+                    hf->inline_body_cnt = (u16)body_cnt;
+                    hf->inline_frame = frame_size;
+                }
+                else
+                {
+                    free(buf);
+                }
             }
             else
             {
@@ -3399,6 +3503,11 @@ void prs_fun(compiler_ctx_t *cc)
                 free(stage_hf.label_offsets);
                 stage_hf.label_offsets = (0);
             }
+            if (stage_hf.inline_body)
+            {
+                free(stage_hf.inline_body);
+                stage_hf.inline_body = (0);
+            }
             if (exe)
             {
                 _free_jit_code(cc, exe);
@@ -3433,6 +3542,11 @@ void prs_fun(compiler_ctx_t *cc)
                     free(stage_hf.label_offsets);
                     stage_hf.label_offsets = (0);
                 }
+                if (stage_hf.inline_body)
+                {
+                    free(stage_hf.inline_body);
+                    stage_hf.inline_body = (0);
+                }
                 _free_jit_code(cc, exe);
                 exe = (0);
             }
@@ -3443,6 +3557,7 @@ void prs_fun(compiler_ctx_t *cc)
                 member_lst_t *old_members = existing_hf->member_lst;
                 char         *old_doc     = (0);
                 u32          *old_labels  = existing_hf->label_offsets;
+                ic_node_t    *old_inline  = existing_hf->inline_body;
 
                 rc->code_ptr  = old_addr;
                 rc->code_size = old_size;
@@ -3454,20 +3569,23 @@ void prs_fun(compiler_ctx_t *cc)
                 rc->next = target->retired_code;
                 target->retired_code = rc;
 
-                existing_hf->exe_addr      = stage_hf.exe_addr;
-                existing_hf->code_size     = stage_hf.code_size;
-                existing_hf->src_line      = stage_hf.src_line;
-                existing_hf->src_file      = stage_hf.src_file;
-                existing_hf->member_lst    = stage_hf.member_lst;
-                existing_hf->arg_cnt       = stage_hf.arg_cnt;
-                existing_hf->dbg           = stage_hf.dbg;
-                existing_hf->flags         = stage_hf.flags;
-                existing_hf->return_class  = stage_hf.return_class;
-                existing_hf->size          = stage_hf.size;
-                existing_hf->va_save_off   = stage_hf.va_save_off;
-                existing_hf->va_pos_off    = stage_hf.va_pos_off;
-                existing_hf->label_offsets = stage_hf.label_offsets;
-                existing_hf->label_count   = stage_hf.label_count;
+                existing_hf->exe_addr        = stage_hf.exe_addr;
+                existing_hf->code_size       = stage_hf.code_size;
+                existing_hf->src_line        = stage_hf.src_line;
+                existing_hf->src_file        = stage_hf.src_file;
+                existing_hf->member_lst      = stage_hf.member_lst;
+                existing_hf->arg_cnt         = stage_hf.arg_cnt;
+                existing_hf->dbg             = stage_hf.dbg;
+                existing_hf->flags           = stage_hf.flags;
+                existing_hf->return_class    = stage_hf.return_class;
+                existing_hf->size            = stage_hf.size;
+                existing_hf->va_save_off     = stage_hf.va_save_off;
+                existing_hf->va_pos_off      = stage_hf.va_pos_off;
+                existing_hf->label_offsets   = stage_hf.label_offsets;
+                existing_hf->label_count     = stage_hf.label_count;
+                existing_hf->inline_body     = stage_hf.inline_body;
+                existing_hf->inline_body_cnt = stage_hf.inline_body_cnt;
+                existing_hf->inline_frame    = stage_hf.inline_frame;
                 if (stage_hf.doc)
                 {
                     old_doc = existing_hf->doc;
@@ -3506,6 +3624,10 @@ void prs_fun(compiler_ctx_t *cc)
                 if (old_labels)
                 {
                     free(old_labels);
+                }
+                if (old_inline)
+                {
+                    free(old_inline);
                 }
             }
         }
@@ -3631,7 +3753,9 @@ void prs_fun_call(compiler_ctx_t *cc)
     lex(cc);
 
     /* ==== Inline path: splice callee body IC instead of IC_CALL ==== */
-    if (!(cc->flags & CCF_LIVE) && hf && (hf->flags & Ff_INLINEABLE)
+    bool can_inline_here = !(cc->flags & CCF_LIVE)
+                           || (!(cc->flags & CCF_DEBUG) && hf && (hf->flags & Ff_FORCE_INLINE));
+    if (can_inline_here && hf && (hf->flags & Ff_INLINEABLE)
         && hf->inline_body && hf->inline_body_cnt > 0 && !cc->no_inline)
     {
         /* Remove the IC_IMM_I64 that loaded the function address */
@@ -3692,12 +3816,25 @@ void prs_fun_call(compiler_ctx_t *cc)
             /* Struct by-value: copy to caller-owned temp */
             _prs_copy_struct_arg(cc);
 
+            /* Implicit float conversion for typed scalar float/int params */
+            if (iparam && iparam->member_class
+                && (type_is_float(iparam->member_class)
+                    || (cc->last_expr_class && type_is_float(cc->last_expr_class))))
+            {
+                _emit_implicit_numeric_cast(cc, iparam->member_class);
+                cc->last_expr_class = iparam->member_class;
+            }
+
             /* Store arg to remapped callee param slot instead of IC_PUSH_ARG.
-             * Always 8-byte store (class=null): matches IC_LOAD_ARG semantics
-             * which stores the raw register value (pointer for structs). */
+             * Preserve scalar/f64 member_class so regalloc can pin inlined params;
+             * keep class=null for struct by-value params (raw pointer). */
             if (iparam)
             {
-                ic_add(cc, IC_STORE_LOCAL, (i64)iparam->offset + delta, (0));
+                hash_class_t *pcls = (iparam->member_class
+                                      && iparam->member_class->member_lst
+                                      && iparam->member_class->ptr_stars_cnt == 0)
+                                     ? (0) : iparam->member_class;
+                ic_add(cc, IC_STORE_LOCAL, (i64)iparam->offset + delta, pcls);
             }
 
             if (iparam)
@@ -3719,8 +3856,12 @@ void prs_fun_call(compiler_ctx_t *cc)
         /* Fill remaining defaulted params */
         while (iparam && (iparam->flags & MLF_DFT_AVAILABLE))
         {
-            ic_add(cc, IC_IMM_I64, iparam->dft_val, (0));
-            ic_add(cc, IC_STORE_LOCAL, (i64)iparam->offset + delta, (0));
+            hash_class_t *pcls = (iparam->member_class
+                                  && iparam->member_class->member_lst
+                                  && iparam->member_class->ptr_stars_cnt == 0)
+                                 ? (0) : iparam->member_class;
+            ic_add(cc, IC_IMM_I64, iparam->dft_val, pcls);
+            ic_add(cc, IC_STORE_LOCAL, (i64)iparam->offset + delta, pcls);
             iparam = iparam->next;
         }
 
@@ -3748,12 +3889,11 @@ void prs_fun_call(compiler_ctx_t *cc)
             }
         }
 
-        /* Determine if we need an end_label (any LEAVE/RET in body) */
+        /* Determine if we need an end_label (any non-trailing RET in body) */
         bool needs_end = false;
-        for (u16 i = 0; i < bcnt; i++)
+        for (u16 i = 0; i + 1 < bcnt; i++)
         {
-            u16 c = hf->inline_body[i].ic_code;
-            if (c == IC_LEAVE || c == IC_RET)
+            if (hf->inline_body[i].ic_code == IC_RET)
             {
                 needs_end = true;
                 break;
@@ -3774,6 +3914,10 @@ void prs_fun_call(compiler_ctx_t *cc)
             case IC_LOAD_LOCAL:
             case IC_STORE_LOCAL:
             case IC_LEA_LOCAL:
+            case IC_LOCAL_PP_:
+            case IC_LOCAL_MM_:
+            case IC_LOCAL__PP:
+            case IC_LOCAL__MM:
                 ic_add(cc, src->ic_code, src->ic_data + delta, src->ic_class);
                 cc->ic_head.prev->ic_flags = src->ic_flags;
                 break;
@@ -3803,13 +3947,40 @@ void prs_fun_call(compiler_ctx_t *cc)
                 break;
             }
 
+            case IC_RETURN_VAL:
+                if (!needs_end && i + 2 == bcnt
+                    && hf->inline_body[bcnt - 2].ic_code == IC_LEAVE
+                    && hf->inline_body[bcnt - 1].ic_code == IC_RET)
+                {
+                    hash_class_t *rc = src->ic_class;
+                    if (!rc || rc->ptr_stars_cnt > 0
+                        || rc->raw_type == RT_I64 || rc->raw_type == RT_U64
+                        || rc->raw_type == RT_F32 || rc->raw_type == RT_F64
+                        || rc->raw_type == RT_VOID)
+                    {
+                        /* Result already in vstack cur; no forced RAX move needed */
+                        break;
+                    }
+                    if (!rc->member_lst
+                        && (rc->raw_type == RT_U8 || rc->raw_type == RT_I8
+                            || rc->raw_type == RT_U16 || rc->raw_type == RT_I16
+                            || rc->raw_type == RT_U32 || rc->raw_type == RT_I32))
+                    {
+                        ic_add(cc, IC_TYPECAST, (i64)RT_I64, rc);
+                        break;
+                    }
+                }
+                ic_add(cc, src->ic_code, src->ic_data, src->ic_class);
+                cc->ic_head.prev->ic_flags = src->ic_flags;
+                break;
+
             case IC_LEAVE:
                 /* Skip -- no frame to undo in inlined code */
                 break;
 
             case IC_RET:
-                /* Replace with JMP to end of inlined region */
-                if (end_label)
+                /* Final trailing RET falls through; earlier RETs jump to end */
+                if (i + 1 < bcnt && end_label)
                 {
                     _jmp_to(cc, IC_JMP, end_label);
                 }
@@ -3903,6 +4074,23 @@ void prs_fun_call(compiler_ctx_t *cc)
         /* Struct by-value: copy to caller-owned temp so callee can't
            mutate the original.  RAX = source address after expression. */
         _prs_copy_struct_arg(cc);
+
+        /* Implicit float conversion for typed params, and C varargs f32 -> f64 promotion */
+        if (param && param->member_class
+            && (type_is_float(param->member_class)
+                || (cc->last_expr_class && type_is_float(cc->last_expr_class))))
+        {
+            _emit_implicit_numeric_cast(cc, param->member_class);
+            cc->last_expr_class = param->member_class;
+        }
+        else if (!param && hf && (hf->flags & Ff_DOT_DOT_DOT)
+                 && cc->last_expr_class && cc->last_expr_class->ptr_stars_cnt == 0
+                 && cc->last_expr_class->raw_type == RT_F32)
+        {
+            hash_class_t *f64_cls = type_from_name("f64");
+            ic_add(cc, IC_TYPECAST, (i64)RT_F32, f64_cls);
+            cc->last_expr_class = f64_cls;
+        }
 
         ic_add(cc, IC_PUSH_ARG, (i64)arg_count, cc->last_expr_class);
         arg_count++;

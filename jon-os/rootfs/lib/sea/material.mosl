@@ -1,0 +1,1018 @@
+/*************************************************************************************//*
+/
+/  Sea 3D Canonical PBR & Wavefront .MTL Material Module
+/   - Single Source of Truth (SSOT) POD material_t for Wavefront .mtl, GLB, FBX, and
+/     procedural/entity materials across CPU-SW, HD520-3D, and SIM-3D backends
+/   - Zero raw heap pointers inside material_t (handle-based via asset_mgr_t u64 IDs)
+/
+/  Mental Model:
+/   1. Wavefront .mtl -> Metallic-Roughness PBR & Classic-Lit mapping:
+/      - Kd (r, g, b)   -> albedo_col (0xAARRGGBB base color / sRGB diffuse tint)
+/      - Ks (r, g, b)   -> specular (Classic-Lit scalar average)
+/      - Ke (r, g, b)   -> emissive_rgb (linear color; activates emissive_strength)
+/      - Ns (exponent)  -> shininess (Classic-Lit Phong exponent) AND default PBR
+/                          roughness = clamp(sqrt(2 / (Ns + 2)), 0.04, 1.0) when Pr absent
+/      - d / Tr         -> alpha_255 (d * 255 or (1 - Tr) * 255), albedo_col alpha byte,
+/                          and automatic SEA_BLEND_ALPHA promotion when alpha_255 < 255
+/      - Pr             -> PBR roughness (clamped [0.04, 1.0]; overrides Ns conversion)
+/      - Pm             -> PBR metallic (clamped [0.0, 1.0])
+/      - illum 0        -> SEA_MAT_F_UNLIT
+/      - map_Kd         -> tex_albedo_h
+/      - map_Bump/bump/norm -> tex_normal_h (honors -bm <scale> into normal_scale)
+/      - map_Pr/map_Ns  -> tex_roughness_h
+/      - map_Pm         -> tex_metallic_h
+/      - map_Ka/map_Ao  -> tex_ao_h
+/      - map_Ke         -> tex_emissive_h
+/   2. Multi-material submesh slices:
+/      - A single sea::mesh_t stores all triangles in one contiguous tri_t array while
+/        mesh_ext_t.submeshes[] defines contiguous (tri_start, tri_count, mat_idx) slices
+/        indexing mesh_ext_t.materials[]. This avoids splitting mesh_t across materials.
+/   3. Acyclic texture registration:
+/      - material.mosl sits below mesh.mosl and assets.mosl in the include graph.
+/      - Callers (auto-wired by scene.mosl) register a texture-loader callback via
+/        mtl_set_tex_loader() so map_* textures register directly into asset_mgr_t
+/        without circular includes or duplicate texture dictionaries.
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_SEA_MATERIAL
+#define MOSL_SEA_MATERIAL
+
+#include "/lib/c/all.mosl"
+#include "/lib/std.mosl"
+#include "/lib/math.mosl"
+#include "/lib/log.mosl"
+#include "/lib/gfx/geo.mosl"
+
+#ifndef SEA_BLEND_OPAQUE
+#define SEA_BLEND_OPAQUE        0
+#define SEA_BLEND_CUTOUT        1
+#define SEA_BLEND_ALPHA         2
+#define SEA_BLEND_ADDITIVE      3
+#endif
+
+#define SEA_SHADE_FLAT          0
+#define SEA_SHADE_GOURAUD       1
+#define SEA_SHADE_PIXEL         2
+
+#define SEA_MAT_F_PACKED_ORM    1   /* tex_roughness_h holds glTF ORM (R=AO, G=Rough, B=Metal) */
+#define SEA_MAT_F_DOUBLE_SIDED  2
+#define SEA_MAT_F_UNLIT         4
+
+#define SEA_MAT_NAME_MAX        48
+#define SEA_MTL_PATH_MAX        256
+
+namespace sea
+{
+
+struct material_t {
+    u8         name[SEA_MAT_NAME_MAX];
+    u32        albedo_col;          /* 0xAARRGGBB base tint (Kd) */
+    f32        metallic;            /* 0..1 */
+    f32        roughness;           /* 0.04..1.0 */
+    f32        ao_strength;         /* 0..1 */
+    f32        normal_scale;        /* tangent normal XY multiplier */
+    vec3_f32_t emissive_rgb;        /* Ke linear color */
+    f32        emissive_strength;   /* HDR emission gain */
+    f32        specular;            /* Classic-Lit specular factor (Ks) */
+    f32        shininess;           /* Classic-Lit Phong exponent (Ns) */
+    u8         blend_mode;          /* SEA_BLEND_OPAQUE / CUTOUT / ALPHA / ADDITIVE */
+    u8         alpha_255;
+    u8         shade_mode;          /* SEA_SHADE_FLAT / GOURAUD / PIXEL */
+    u8         flags;               /* SEA_MAT_F_* */
+    u64        tex_albedo_h;        /* asset_mgr_t handle (0 = none) */
+    u64        tex_normal_h;
+    u64        tex_roughness_h;
+    u64        tex_metallic_h;
+    u64        tex_ao_h;
+    u64        tex_emissive_h;
+};
+
+/* Callback signature: void fn(u8 *am_ptr, u8 *asset_name, u8 *fpfs_path, u64 *out_h) */
+u8 *g_mtl_tex_loader_fn = (u8 *)(0);
+
+//# Register the texture-loading callback used by mtl_parse_mem / mtl_load_fpfs.
+void mtl_set_tex_loader(u8 *fn)
+{
+    g_mtl_tex_loader_fn = fn;
+}
+
+//# Initialize a material_t with canonical neutral PBR and Classic-Lit defaults.
+void material_init_default(material_t *m)
+{
+    if (!m)
+    {
+        return;
+    }
+
+    c::memset((u8 *)m, 0, sizeof(material_t));
+    c::memcpy(&m->name[0], "default", 8);
+    m->albedo_col        = 0xFFFFFFFF;
+    m->metallic          = 0.0f;
+    m->roughness         = 0.75f;
+    m->ao_strength       = 1.0f;
+    m->normal_scale      = 1.0f;
+    m->emissive_rgb      = vec3_f32(0.0f, 0.0f, 0.0f);
+    m->emissive_strength = 0.0f;
+    m->specular          = 0.15f;
+    m->shininess         = 16.0f;
+    m->blend_mode        = SEA_BLEND_OPAQUE;
+    m->alpha_255         = 255;
+    m->shade_mode        = SEA_SHADE_PIXEL;
+    m->flags             = 0;
+    m->tex_albedo_h      = 0;
+    m->tex_normal_h      = 0;
+    m->tex_roughness_h   = 0;
+    m->tex_metallic_h    = 0;
+    m->tex_ao_h          = 0;
+    m->tex_emissive_h    = 0;
+}
+
+//# Multiply two 0xAARRGGBB colors channel-wise (used by material tint modulation).
+u32 material_mod_color(u32 a, u32 b)
+{
+    if (b == 0xFFFFFFFF)
+    {
+        return a;
+    }
+    if (a == 0xFFFFFFFF)
+    {
+        return b;
+    }
+    u32 aa = (((a >> 24) & 0xFF) * ((b >> 24) & 0xFF)) / 255;
+    u32 ar = (((a >> 16) & 0xFF) * ((b >> 16) & 0xFF)) / 255;
+    u32 ag = (((a >> 8)  & 0xFF) * ((b >> 8)  & 0xFF)) / 255;
+    u32 ab = ((a & 0xFF)         * (b & 0xFF))         / 255;
+    return (aa << 24) | (ar << 16) | (ag << 8) | ab;
+}
+
+//# Find material index by exact name in a material_t array; returns -1 if absent.
+i32 material_find_index(material_t *mats, u32 count, u8 *name)
+{
+    if (!mats || count == 0 || !name || name[0] == 0)
+    {
+        return -1;
+    }
+
+    for (u32 i = 0; i < count; i++)
+    {
+        if (c::strcmp(&mats[i].name[0], name) == 0)
+        {
+            return (i32)i;
+        }
+    }
+    return -1;
+}
+
+/* ---- Internal String, Path, and Token Helpers ---- */
+
+u8 _mtl_lower(u8 ch)
+{
+    if (ch >= 'A' && ch <= 'Z')
+    {
+        return (u8)(ch + 32);
+    }
+    return ch;
+}
+
+bool _mtl_streq_ci(u8 *a, u8 *b)
+{
+    if (!a || !b)
+    {
+        return false;
+    }
+
+    u32 i = 0;
+    while (a[i] != 0 && b[i] != 0)
+    {
+        if (_mtl_lower(a[i]) != _mtl_lower(b[i]))
+        {
+            return false;
+        }
+        i++;
+    }
+    return (a[i] == 0 && b[i] == 0);
+}
+
+void _mtl_copy_str(u8 *dst, u32 cap, u8 *src)
+{
+    if (!dst || cap == 0)
+    {
+        return;
+    }
+
+    u32 i = 0;
+    if (src)
+    {
+        while (i + 1 < cap && src[i] != 0)
+        {
+            dst[i] = src[i];
+            i++;
+        }
+    }
+    dst[i] = 0;
+}
+
+void _mtl_copy_trimmed(u8 *dst, u32 cap, u8 *src)
+{
+    if (!dst || cap == 0)
+    {
+        return;
+    }
+    dst[0] = 0;
+    if (!src)
+    {
+        return;
+    }
+
+    u8 *p = std::skip_hspace(src);
+    u32 len = 0;
+    while (p[len] != 0 && p[len] != '\r' && p[len] != '\n')
+    {
+        len++;
+    }
+    while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t'))
+    {
+        len--;
+    }
+    if (len >= cap)
+    {
+        len = cap - 1;
+    }
+    if (len > 0)
+    {
+        c::memcpy(dst, p, (u64)len);
+    }
+    dst[len] = 0;
+}
+
+//# Extract parent directory of an FPFS path into out_dir (normalized with '/').
+void _mtl_dir_of_path(u8 *fpfs_path, u8 *out_dir, u32 cap)
+{
+    if (!out_dir || cap == 0)
+    {
+        return;
+    }
+    out_dir[0] = 0;
+    if (!fpfs_path || fpfs_path[0] == 0)
+    {
+        return;
+    }
+
+    i32 last_sep = -1;
+    u32 i = 0;
+    while (fpfs_path[i] != 0)
+    {
+        if (fpfs_path[i] == '/' || fpfs_path[i] == '\\')
+        {
+            last_sep = (i32)i;
+        }
+        i++;
+    }
+
+    if (last_sep < 0)
+    {
+        return;
+    }
+    if (last_sep == 0)
+    {
+        if (cap >= 2)
+        {
+            out_dir[0] = '/';
+            out_dir[1] = 0;
+        }
+        return;
+    }
+
+    u32 copy_len = (u32)last_sep;
+    if (copy_len >= cap)
+    {
+        copy_len = cap - 1;
+    }
+    for (u32 k = 0; k < copy_len; k++)
+    {
+        u8 ch = fpfs_path[k];
+        out_dir[k] = (ch == '\\') ? '/' : ch;
+    }
+    out_dir[copy_len] = 0;
+}
+
+//# Safely resolve rel_path against base_dir into out_buf (rejects traversal past root and overflows).
+bool _mtl_resolve_path(u8 *base_dir, u8 *rel_path, u8 *out_buf, u32 cap)
+{
+    if (!out_buf || cap < 2)
+    {
+        return false;
+    }
+    out_buf[0] = 0;
+    if (!rel_path)
+    {
+        return false;
+    }
+
+    u8 *rp = std::skip_hspace(rel_path);
+    u32 rlen = 0;
+    while (rp[rlen] != 0 && rp[rlen] != '\r' && rp[rlen] != '\n')
+    {
+        rlen++;
+    }
+    while (rlen > 0 && (rp[rlen - 1] == ' ' || rp[rlen - 1] == '\t'))
+    {
+        rlen--;
+    }
+    if (rlen >= 2 && rp[0] == '"' && rp[rlen - 1] == '"')
+    {
+        rp++;
+        rlen -= 2;
+    }
+    if (rlen == 0)
+    {
+        return false;
+    }
+    if (rlen >= 2 && rp[1] == ':')
+    {
+        return false;
+    }
+    for (u32 i = 0; i < rlen; i++)
+    {
+        if (rp[i] < 32)
+        {
+            return false;
+        }
+    }
+
+    bool rel_abs = (rp[0] == '/' || rp[0] == '\\');
+    bool has_base = (!rel_abs && base_dir != (u8 *)(0) && base_dir[0] != 0);
+    bool leading_slash = rel_abs || (has_base && (base_dir[0] == '/' || base_dir[0] == '\\'));
+
+    u8 raw[512];
+    u32 raw_len = 0;
+    if (has_base)
+    {
+        u32 blen = (u32)c::strlen(base_dir);
+        if (blen + 1 + rlen >= 512)
+        {
+            return false;
+        }
+        c::memcpy(&raw[0], base_dir, (u64)blen);
+        raw_len = blen;
+        raw[raw_len++] = '/';
+    }
+    else
+    {
+        if (rlen >= 512)
+        {
+            return false;
+        }
+    }
+    c::memcpy(&raw[raw_len], rp, (u64)rlen);
+    raw_len += rlen;
+    raw[raw_len] = 0;
+
+    u32 seg_start[32];
+    u32 seg_len[32];
+    u32 seg_cnt = 0;
+    u32 cur = 0;
+    while (cur < raw_len)
+    {
+        while (cur < raw_len && (raw[cur] == '/' || raw[cur] == '\\'))
+        {
+            cur++;
+        }
+        if (cur >= raw_len)
+        {
+            break;
+        }
+        u32 ts = cur;
+        while (cur < raw_len && raw[cur] != '/' && raw[cur] != '\\')
+        {
+            cur++;
+        }
+        u32 tl = cur - ts;
+        if (tl == 1 && raw[ts] == '.')
+        {
+            continue;
+        }
+        if (tl == 2 && raw[ts] == '.' && raw[ts + 1] == '.')
+        {
+            if (seg_cnt == 0)
+            {
+                return false;
+            }
+            seg_cnt--;
+            continue;
+        }
+        if (seg_cnt >= 32)
+        {
+            return false;
+        }
+        seg_start[seg_cnt] = ts;
+        seg_len[seg_cnt]   = tl;
+        seg_cnt++;
+    }
+
+    if (seg_cnt == 0)
+    {
+        return false;
+    }
+
+    u32 pos = 0;
+    if (leading_slash)
+    {
+        if (pos + 1 >= cap)
+        {
+            out_buf[0] = 0;
+            return false;
+        }
+        out_buf[pos++] = '/';
+    }
+    for (u32 i = 0; i < seg_cnt; i++)
+    {
+        if (i > 0)
+        {
+            if (pos + 1 >= cap)
+            {
+                out_buf[0] = 0;
+                return false;
+            }
+            out_buf[pos++] = '/';
+        }
+        if (pos + seg_len[i] >= cap)
+        {
+            out_buf[0] = 0;
+            return false;
+        }
+        c::memcpy(out_buf + pos, &raw[seg_start[i]], (u64)seg_len[i]);
+        pos += seg_len[i];
+    }
+    out_buf[pos] = 0;
+    return true;
+}
+
+void _mtl_make_asset_name(u8 *full_path, u8 *out_name, u32 cap)
+{
+    if (!out_name || cap < 16)
+    {
+        return;
+    }
+
+    u32 h = 0x811C9DC5;
+    u32 i = 0;
+    i32 last_sep = -1;
+    while (full_path[i] != 0)
+    {
+        u8 ch = full_path[i];
+        h = (h ^ (u32)ch) * 0x01000193;
+        if (ch == '/' || ch == '\\')
+        {
+            last_sep = (i32)i;
+        }
+        i++;
+    }
+
+    u8 *hex = "0123456789abcdef";
+    out_name[0] = 'm';
+    out_name[1] = '_';
+    for (u32 k = 0; k < 8; k++)
+    {
+        u32 nib = (h >> ((7 - k) * 4)) & 0xF;
+        out_name[2 + k] = hex[nib];
+    }
+    out_name[10] = '_';
+
+    u8 *base = (last_sep >= 0) ? (full_path + last_sep + 1) : full_path;
+    u32 pos = 11;
+    u32 bi  = 0;
+    while (base[bi] != 0 && pos + 1 < cap)
+    {
+        u8 ch = base[bi];
+        if (ch <= 32 || ch > 126)
+        {
+            ch = '_';
+        }
+        out_name[pos++] = ch;
+        bi++;
+    }
+    out_name[pos] = 0;
+}
+
+u64 _mtl_load_tex(u8 *am_ptr, u8 *base_dir, u8 *rel_path)
+{
+    if (!am_ptr || !g_mtl_tex_loader_fn || !rel_path || rel_path[0] == 0)
+    {
+        return 0;
+    }
+
+    u8 full_path[SEA_MTL_PATH_MAX];
+    if (!_mtl_resolve_path(base_dir, rel_path, &full_path[0], SEA_MTL_PATH_MAX))
+    {
+        return 0;
+    }
+
+    u8 aname[SEA_MAT_NAME_MAX];
+    _mtl_make_asset_name(&full_path[0], &aname[0], SEA_MAT_NAME_MAX);
+
+    u64 tex_h = 0;
+    u8 *fn = g_mtl_tex_loader_fn;
+    (*fn)(am_ptr, &aname[0], &full_path[0], &tex_h);
+    return tex_h;
+}
+
+bool _mtl_is_num_start(u8 ch)
+{
+    return ((ch >= '0' && ch <= '9') || ch == '-' || ch == '+' || ch == '.');
+}
+
+bool _mtl_parse_map_args(u8 *p, f32 *out_bm, bool *out_has_bm, u8 *out_rel, u32 cap)
+{
+    if (out_has_bm)
+    {
+        *out_has_bm = false;
+    }
+    if (!out_rel || cap == 0)
+    {
+        return false;
+    }
+    out_rel[0] = 0;
+    if (!p)
+    {
+        return false;
+    }
+
+    p = std::skip_hspace(p);
+    while (*p == '-')
+    {
+        u8 opt[24];
+        u32 oi = 0;
+        u8 *op = p;
+        while (*op != 0 && *op != ' ' && *op != '\t' && *op != '\r' && *op != '\n')
+        {
+            if (oi + 1 < 24)
+            {
+                opt[oi++] = *op;
+            }
+            op++;
+        }
+        opt[oi] = 0;
+        u8 *after_opt = std::skip_hspace(op);
+
+        if (_mtl_streq_ci(&opt[0], "-bm"))
+        {
+            p = after_opt;
+            f32 v = std::parse_f32(&p);
+            if (out_bm)
+            {
+                *out_bm = v;
+            }
+            if (out_has_bm)
+            {
+                *out_has_bm = true;
+            }
+        }
+        else if (_mtl_streq_ci(&opt[0], "-boost") || _mtl_streq_ci(&opt[0], "-texres"))
+        {
+            p = after_opt;
+            std::parse_f32(&p);
+        }
+        else if (_mtl_streq_ci(&opt[0], "-mm"))
+        {
+            p = after_opt;
+            std::parse_f32(&p);
+            std::parse_f32(&p);
+        }
+        else if (_mtl_streq_ci(&opt[0], "-s") || _mtl_streq_ci(&opt[0], "-o") || _mtl_streq_ci(&opt[0], "-t"))
+        {
+            p = after_opt;
+            for (u32 k = 0; k < 3; k++)
+            {
+                p = std::skip_hspace(p);
+                if (!_mtl_is_num_start(*p))
+                {
+                    break;
+                }
+                std::parse_f32(&p);
+            }
+        }
+        else if (_mtl_streq_ci(&opt[0], "-clamp") || _mtl_streq_ci(&opt[0], "-blendu") ||
+                 _mtl_streq_ci(&opt[0], "-blendv") || _mtl_streq_ci(&opt[0], "-cc") ||
+                 _mtl_streq_ci(&opt[0], "-imfchan") || _mtl_streq_ci(&opt[0], "-type"))
+        {
+            p = after_opt;
+            while (*p != 0 && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n')
+            {
+                p++;
+            }
+        }
+        else
+        {
+            break;
+        }
+        p = std::skip_hspace(p);
+    }
+
+    _mtl_copy_trimmed(out_rel, cap, p);
+    return (out_rel[0] != 0);
+}
+
+void _mtl_read_rgb(u8 *p, f32 *out_r, f32 *out_g, f32 *out_b)
+{
+    f32 r = std::parse_f32(&p);
+    f32 g = r;
+    f32 b = r;
+    p = std::skip_hspace(p);
+    if (*p != 0 && *p != '#')
+    {
+        g = std::parse_f32(&p);
+        p = std::skip_hspace(p);
+        if (*p != 0 && *p != '#')
+        {
+            b = std::parse_f32(&p);
+        }
+        else
+        {
+            b = g;
+        }
+    }
+    *out_r = r;
+    *out_g = g;
+    *out_b = b;
+}
+
+u8 _mtl_f32_to_u8(f32 v)
+{
+    f32 c = clamp_f32(v, 0.0f, 1.0f);
+    i32 q = (i32)(c * 255.0f + 0.5f);
+    if (q < 0)
+    {
+        q = 0;
+    }
+    if (q > 255)
+    {
+        q = 255;
+    }
+    return (u8)q;
+}
+
+/* ---- Wavefront .MTL Parser ---- */
+
+//# Parse Wavefront .mtl text buffer into heap-allocated material_t array (caller frees *out_mats).
+bool mtl_parse_mem(u8 *text, u32 len, u8 *base_dir, u8 *am_ptr,
+                   material_t **out_mats, u32 *out_count)
+{
+    if (out_mats)
+    {
+        *out_mats = (material_t *)(0);
+    }
+    if (out_count)
+    {
+        *out_count = 0;
+    }
+    if (!text || len == 0 || !out_mats || !out_count)
+    {
+        return false;
+    }
+
+    u8 *copy = (u8 *)c::malloc((u64)len + 1);
+    if (!copy)
+    {
+        return false;
+    }
+    c::memcpy(copy, text, (u64)len);
+    copy[len] = 0;
+
+    material_t *mats = (material_t *)(0);
+    u32 mat_cnt = 0;
+    u32 mat_cap = 0;
+    i32 cur_idx = -1;
+    bool cur_has_pr = false;
+
+    u8 *cur = copy;
+    u8 *end = copy + len;
+    while (cur < end)
+    {
+        u8 *line = cur;
+        while (cur < end && *cur != '\n' && *cur != '\r')
+        {
+            cur++;
+        }
+        if (cur < end)
+        {
+            *cur = 0;
+            cur++;
+        }
+        while (cur < end && (*cur == '\n' || *cur == '\r'))
+        {
+            cur++;
+        }
+
+        u8 *p = std::skip_hspace(line);
+        if (*p == 0 || *p == '#')
+        {
+            continue;
+        }
+
+        u8 kw[32];
+        u32 ki = 0;
+        while (*p != 0 && *p != ' ' && *p != '\t')
+        {
+            if (ki + 1 < 32)
+            {
+                kw[ki++] = *p;
+            }
+            p++;
+        }
+        kw[ki] = 0;
+        p = std::skip_hspace(p);
+
+        if (_mtl_streq_ci(&kw[0], "newmtl"))
+        {
+            if (mat_cnt >= mat_cap)
+            {
+                u32 ncap = (mat_cap > 0) ? (mat_cap * 2) : 8;
+                material_t *nm = (material_t *)(0);
+                if (mats != (material_t *)(0))
+                {
+                    nm = (material_t *)c::realloc((u8 *)mats, (u64)ncap * sizeof(material_t));
+                }
+                else
+                {
+                    nm = (material_t *)c::malloc((u64)ncap * sizeof(material_t));
+                }
+                if (!nm)
+                {
+                    if (mats)
+                    {
+                        c::free((u8 *)mats);
+                    }
+                    c::free(copy);
+                    return false;
+                }
+                mats    = nm;
+                mat_cap = ncap;
+            }
+
+            cur_idx    = (i32)mat_cnt;
+            mat_cnt++;
+            cur_has_pr = false;
+            material_init_default(&mats[cur_idx]);
+            if (*p != 0)
+            {
+                _mtl_copy_trimmed(&mats[cur_idx].name[0], SEA_MAT_NAME_MAX, p);
+            }
+            continue;
+        }
+
+        if (cur_idx < 0)
+        {
+            continue;
+        }
+
+        material_t *m = &mats[cur_idx];
+
+        if (_mtl_streq_ci(&kw[0], "Kd"))
+        {
+            f32 r = 1.0f;
+            f32 g = 1.0f;
+            f32 b = 1.0f;
+            _mtl_read_rgb(p, &r, &g, &b);
+            u32 ri = (u32)_mtl_f32_to_u8(r);
+            u32 gi = (u32)_mtl_f32_to_u8(g);
+            u32 bi = (u32)_mtl_f32_to_u8(b);
+            m->albedo_col = (m->albedo_col & 0xFF000000) | (ri << 16) | (gi << 8) | bi;
+        }
+        else if (_mtl_streq_ci(&kw[0], "Ks"))
+        {
+            f32 r = 0.0f;
+            f32 g = 0.0f;
+            f32 b = 0.0f;
+            _mtl_read_rgb(p, &r, &g, &b);
+            f32 avg = (r + g + b) * (1.0f / 3.0f);
+            m->specular = clamp_f32(avg, 0.0f, 2.0f);
+        }
+        else if (_mtl_streq_ci(&kw[0], "Ke"))
+        {
+            f32 r = 0.0f;
+            f32 g = 0.0f;
+            f32 b = 0.0f;
+            _mtl_read_rgb(p, &r, &g, &b);
+            if (r < 0.0f)
+            {
+                r = 0.0f;
+            }
+            if (g < 0.0f)
+            {
+                g = 0.0f;
+            }
+            if (b < 0.0f)
+            {
+                b = 0.0f;
+            }
+            m->emissive_rgb = vec3_f32(r, g, b);
+            if (r > 0.0001f || g > 0.0001f || b > 0.0001f)
+            {
+                if (m->emissive_strength <= 0.0f)
+                {
+                    m->emissive_strength = 1.0f;
+                }
+            }
+            else if (m->tex_emissive_h == 0)
+            {
+                m->emissive_strength = 0.0f;
+            }
+        }
+        else if (_mtl_streq_ci(&kw[0], "Ns"))
+        {
+            f32 ns = clamp_f32(std::parse_f32(&p), 0.0f, 1000.0f);
+            m->shininess = ns;
+            if (!cur_has_pr)
+            {
+                f32 r_est = sqrt_f32(2.0f / (ns + 2.0f));
+                m->roughness = clamp_f32(r_est, 0.04f, 1.0f);
+            }
+        }
+        else if (_mtl_streq_ci(&kw[0], "d"))
+        {
+            f32 d = clamp_f32(std::parse_f32(&p), 0.0f, 1.0f);
+            u8 a255 = _mtl_f32_to_u8(d);
+            m->alpha_255  = a255;
+            m->albedo_col = ((u32)a255 << 24) | (m->albedo_col & 0x00FFFFFF);
+            if (a255 < 255 && m->blend_mode == SEA_BLEND_OPAQUE)
+            {
+                m->blend_mode = SEA_BLEND_ALPHA;
+            }
+            else if (a255 == 255 && m->blend_mode == SEA_BLEND_ALPHA)
+            {
+                m->blend_mode = SEA_BLEND_OPAQUE;
+            }
+        }
+        else if (_mtl_streq_ci(&kw[0], "Tr"))
+        {
+            f32 tr = clamp_f32(std::parse_f32(&p), 0.0f, 1.0f);
+            u8 a255 = _mtl_f32_to_u8(1.0f - tr);
+            m->alpha_255  = a255;
+            m->albedo_col = ((u32)a255 << 24) | (m->albedo_col & 0x00FFFFFF);
+            if (a255 < 255 && m->blend_mode == SEA_BLEND_OPAQUE)
+            {
+                m->blend_mode = SEA_BLEND_ALPHA;
+            }
+            else if (a255 == 255 && m->blend_mode == SEA_BLEND_ALPHA)
+            {
+                m->blend_mode = SEA_BLEND_OPAQUE;
+            }
+        }
+        else if (_mtl_streq_ci(&kw[0], "Pr"))
+        {
+            f32 pr = clamp_f32(std::parse_f32(&p), 0.04f, 1.0f);
+            m->roughness = pr;
+            cur_has_pr   = true;
+        }
+        else if (_mtl_streq_ci(&kw[0], "Pm"))
+        {
+            m->metallic = clamp_f32(std::parse_f32(&p), 0.0f, 1.0f);
+        }
+        else if (_mtl_streq_ci(&kw[0], "illum"))
+        {
+            i64 illum = std::parse_i64(&p);
+            if (illum == 0)
+            {
+                m->flags = m->flags | SEA_MAT_F_UNLIT;
+            }
+        }
+        else if (_mtl_streq_ci(&kw[0], "map_Kd"))
+        {
+            u8 rel[SEA_MTL_PATH_MAX];
+            if (_mtl_parse_map_args(p, (f32 *)(0), (bool *)(0), &rel[0], SEA_MTL_PATH_MAX))
+            {
+                m->tex_albedo_h = _mtl_load_tex(am_ptr, base_dir, &rel[0]);
+            }
+        }
+        else if (_mtl_streq_ci(&kw[0], "map_Bump") || _mtl_streq_ci(&kw[0], "bump") ||
+                 _mtl_streq_ci(&kw[0], "norm"))
+        {
+            f32 bm = 1.0f;
+            bool has_bm = false;
+            u8 rel[SEA_MTL_PATH_MAX];
+            if (_mtl_parse_map_args(p, &bm, &has_bm, &rel[0], SEA_MTL_PATH_MAX))
+            {
+                if (has_bm)
+                {
+                    m->normal_scale = clamp_f32(bm, 0.0f, 4.0f);
+                }
+                m->tex_normal_h = _mtl_load_tex(am_ptr, base_dir, &rel[0]);
+            }
+        }
+        else if (_mtl_streq_ci(&kw[0], "map_Pr") || _mtl_streq_ci(&kw[0], "map_Ns"))
+        {
+            u8 rel[SEA_MTL_PATH_MAX];
+            if (_mtl_parse_map_args(p, (f32 *)(0), (bool *)(0), &rel[0], SEA_MTL_PATH_MAX))
+            {
+                m->tex_roughness_h = _mtl_load_tex(am_ptr, base_dir, &rel[0]);
+            }
+        }
+        else if (_mtl_streq_ci(&kw[0], "map_Pm"))
+        {
+            u8 rel[SEA_MTL_PATH_MAX];
+            if (_mtl_parse_map_args(p, (f32 *)(0), (bool *)(0), &rel[0], SEA_MTL_PATH_MAX))
+            {
+                m->tex_metallic_h = _mtl_load_tex(am_ptr, base_dir, &rel[0]);
+            }
+        }
+        else if (_mtl_streq_ci(&kw[0], "map_Ka") || _mtl_streq_ci(&kw[0], "map_Ao"))
+        {
+            u8 rel[SEA_MTL_PATH_MAX];
+            if (_mtl_parse_map_args(p, (f32 *)(0), (bool *)(0), &rel[0], SEA_MTL_PATH_MAX))
+            {
+                m->tex_ao_h = _mtl_load_tex(am_ptr, base_dir, &rel[0]);
+            }
+        }
+        else if (_mtl_streq_ci(&kw[0], "map_Ke"))
+        {
+            u8 rel[SEA_MTL_PATH_MAX];
+            if (_mtl_parse_map_args(p, (f32 *)(0), (bool *)(0), &rel[0], SEA_MTL_PATH_MAX))
+            {
+                m->tex_emissive_h = _mtl_load_tex(am_ptr, base_dir, &rel[0]);
+                if (m->tex_emissive_h != 0)
+                {
+                    if (m->emissive_strength <= 0.0f)
+                    {
+                        m->emissive_strength = 1.0f;
+                    }
+                    if (m->emissive_rgb.x <= 0.0001f && m->emissive_rgb.y <= 0.0001f && m->emissive_rgb.z <= 0.0001f)
+                    {
+                        m->emissive_rgb = vec3_f32(1.0f, 1.0f, 1.0f);
+                    }
+                }
+            }
+        }
+    }
+
+    c::free(copy);
+    if (mat_cnt == 0)
+    {
+        if (mats)
+        {
+            c::free((u8 *)mats);
+        }
+        return false;
+    }
+
+    *out_mats  = mats;
+    *out_count = mat_cnt;
+    return true;
+}
+
+//# Load and parse a Wavefront .mtl file from FPFS (resolving map_* textures relative to its directory).
+bool mtl_load_fpfs(u8 *fpfs_path, u8 *am_ptr, material_t **out_mats, u32 *out_count)
+{
+    if (out_mats)
+    {
+        *out_mats = (material_t *)(0);
+    }
+    if (out_count)
+    {
+        *out_count = 0;
+    }
+    if (!fpfs_path || fpfs_path[0] == 0 || !out_mats || !out_count)
+    {
+        return false;
+    }
+
+    fpfs_dirent_t ent;
+    if (c::fpfs_resolve_path(fpfs_path, 0, 0, (u8 *)&ent) < 0)
+    {
+        return false;
+    }
+    if ((ent.flags & FPFS_FLAG_DIR) != 0)
+    {
+        return false;
+    }
+    if (ent.size == 0 || ent.size > 1048576)
+    {
+        return false;
+    }
+
+    u8 *buf = (u8 *)c::malloc((u64)ent.size + 1);
+    if (!buf)
+    {
+        return false;
+    }
+
+    i32 nread = c::fpfs_read((u8 *)&ent, buf, ent.size);
+    if (nread <= 0)
+    {
+        c::free(buf);
+        return false;
+    }
+    buf[nread] = 0;
+
+    u8 base_dir[SEA_MTL_PATH_MAX];
+    _mtl_dir_of_path(fpfs_path, &base_dir[0], SEA_MTL_PATH_MAX);
+
+    bool ok = mtl_parse_mem(buf, (u32)nread, &base_dir[0], am_ptr, out_mats, out_count);
+    c::free(buf);
+    return ok;
+}
+
+} // namespace sea
+
+#endif

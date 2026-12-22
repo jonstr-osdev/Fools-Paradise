@@ -725,14 +725,16 @@ static int _browser_on_event(const event_t *ev, void *ctx)
 int ui_file_browser_modal(const file_browser_config_t *cfg,
                           file_browser_result_t *result)
 {
+    if (!cfg || !result)
+    {
+        return 0;
+    }
+
     file_browser_state_t browser;
 
     memset(&browser, 0, sizeof(browser));
     memset(result, 0, sizeof(*result));
-    if (cfg)
-    {
-        browser.cfg = *cfg;
-    }
+    browser.cfg = *cfg;
 
     if (browser.cfg.initial_path)
     {

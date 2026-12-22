@@ -1,0 +1,441 @@
+/*************************************************************************************//*
+/
+/  PAPER PLAINS — Origin Safehouse Fortification, Traps & Hybrid 2:30 AM Sleep Breaches
+/   - Built 100% on Layer 2 /lib/sea/kit/shelter.mosl backed by chunk_delta_store_t
+/   - Interactive window boarding (0..3 planks), curtain closing, door locking/bracing,
+/     and tin-can hallway tripwire with live 3D visual entities
+/   - Hybrid Sleep resolution: Peaceful Dawn (+ Sleep-Only Save), playable 2:30 AM
+/     night breach ambush, or Abduction Ending (UNSAFE)
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_PP_SHELTER
+#define MOSL_PP_SHELTER
+
+#include "/lib/sea/sea.mosl"
+#include "/lib/sea/kit/shelter.mosl"
+#include "/projects/paper_plains/manifest.mosl"
+#include "/projects/paper_plains/world.mosl"
+#include "/projects/paper_plains/survival.mosl"
+
+#define PP_SHELTER_SLOTS      4
+#define PP_SHL_WIN_FRONT      0
+#define PP_SHL_WIN_KITCHEN    1
+#define PP_SHL_FRONT_DOOR     2
+#define PP_SHL_HALL_TRAP      3
+#define PP_SLEEP_BLOCKED      99
+
+namespace pp
+{
+
+struct pp_shelter_t
+{
+    sea::fort_slot_t    slots[PP_SHELTER_SLOTS];
+    vec3_f32_t          slot_pos[PP_SHELTER_SLOTS];
+    u64                 plank_ents[2];
+    u64                 plank_ents_hi[2][2];
+    u64                 curtain_ents[2];
+    u64                 trap_ent;
+    sea::shelter_eval_t last_eval;
+    bool                breach_active;
+    i32                 breach_slot_idx;
+    f32                 breach_timer;
+    u32                 breaches_survived;
+};
+
+/* ---- Visual Synchronization ---- */
+
+//# Sync 3D plank, curtain, and tin-can tripwire visual meshes with current fort_slot_t states.
+void shelter_sync_visuals(pp_shelter_t *sh, pp_world_t *pw, sea::world_t *w, pp_assets_t *pa)
+{
+    if (!sh || !pw || !w || !pa)
+    {
+        return;
+    }
+    for (u32 i = 0; i < 2; i++)
+    {
+        vec3_f32_t lp = sea::chunks_global_to_local(&pw->cm, sh->slot_pos[i]);
+        f32 yaw  = (i == PP_SHL_WIN_KITCHEN) ? HALF_PI_F32 : PI_F32;
+        f32 z_in = (i == PP_SHL_WIN_KITCHEN) ? 0.0f : -0.12f;
+        f32 x_in = (i == PP_SHL_WIN_KITCHEN) ? 0.12f : 0.0f;
+        f32 psx  = (i == PP_SHL_WIN_KITCHEN) ? 1.08f : 1.0f;
+        f32 bw   = (i == PP_SHL_WIN_KITCHEN) ? 2.04f : 1.88f;
+
+        /* Progressive 1 / 2 / 3 nailed timber barricade boards across the framed window */
+        if (sh->slots[i].planks >= 1 && sh->plank_ents[i] == 0)
+        {
+            vec3_f32_t p0 = vec3_f32(lp.x + x_in, lp.y - 0.36f, lp.z + z_in);
+            sh->plank_ents[i] = sea::spawn_asset(w, pa->m_plank_single, pa->t_wood, p0,
+                                                 vec3_f32(0.0f, yaw, 0.05f),
+                                                 vec3_f32(psx, 1.0f, 1.0f), 0xFFFFFFFF);
+            if (sh->plank_ents[i] != 0 && sea::entity_valid(w, sh->plank_ents[i]))
+            {
+                /* Solid barricade collider sealing the window opening against player & actors */
+                sea::entity_t *pe = sea::entity_get(w, sh->plank_ents[i]);
+                sea::entity_set_collider(pe, SEA_COL_AABB, vec3_f32(1.05f, 0.68f, 0.18f),
+                                         false, SEA_LAYER_WORLD, SEA_LAYER_ALL);
+                pe->col_offset = vec3_f32(0.0f, 0.36f, 0.0f);
+                u32 pslot = (u32)(sh->plank_ents[i] & 0xFFFFFFFF);
+                if (pslot >= pw->pw.slot_cap)
+                {
+                    sea::phys_sync_world(&pw->pw, w);
+                }
+                else
+                {
+                    sea::phys_sync_entity(&pw->pw, w, sh->plank_ents[i]);
+                }
+            }
+        }
+        else if (sh->slots[i].planks < 1 && sh->plank_ents[i] != 0)
+        {
+            u64 old_h = sh->plank_ents[i];
+            sea::despawn(w, old_h);
+            sh->plank_ents[i] = 0;
+            sea::phys_sync_entity(&pw->pw, w, old_h);
+        }
+
+        if (sh->slots[i].planks >= 2 && sh->plank_ents_hi[i][0] == 0)
+        {
+            vec3_f32_t p1 = vec3_f32(lp.x + x_in, lp.y + 0.02f, lp.z + z_in);
+            sh->plank_ents_hi[i][0] = sea::spawn_asset(w, pa->m_plank_single, pa->t_wood, p1,
+                                                       vec3_f32(0.0f, yaw, -0.06f),
+                                                       vec3_f32(psx, 1.0f, 1.0f), 0xFFFFFFFF);
+        }
+        else if (sh->slots[i].planks < 2 && sh->plank_ents_hi[i][0] != 0)
+        {
+            sea::despawn(w, sh->plank_ents_hi[i][0]);
+            sh->plank_ents_hi[i][0] = 0;
+        }
+
+        if (sh->slots[i].planks >= 3 && sh->plank_ents_hi[i][1] == 0)
+        {
+            vec3_f32_t p2 = vec3_f32(lp.x + x_in, lp.y + 0.38f, lp.z + z_in);
+            sh->plank_ents_hi[i][1] = sea::spawn_asset(w, pa->m_plank_single, pa->t_wood, p2,
+                                                       vec3_f32(0.0f, yaw, 0.08f),
+                                                       vec3_f32(psx, 1.0f, 1.0f), 0xFFFFFFFF);
+        }
+        else if (sh->slots[i].planks < 3 && sh->plank_ents_hi[i][1] != 0)
+        {
+            sea::despawn(w, sh->plank_ents_hi[i][1]);
+            sh->plank_ents_hi[i][1] = 0;
+        }
+
+        if (sh->slots[i].curtain_closed != 0 && sh->curtain_ents[i] == 0)
+        {
+            vec3_f32_t cp = vec3_f32(lp.x + x_in * 0.6f, lp.y, lp.z + z_in * 0.6f);
+            sh->curtain_ents[i] = sea::spawn_asset(w, pa->m_cube, pa->t_blinds, cp,
+                                                   vec3_f32(0.0f, yaw, 0.0f),
+                                                   vec3_f32(bw, 1.24f, 0.06f), 0xFFF2EDE0);
+        }
+        else if (sh->slots[i].curtain_closed == 0 && sh->curtain_ents[i] != 0)
+        {
+            sea::despawn(w, sh->curtain_ents[i]);
+            sh->curtain_ents[i] = 0;
+        }
+    }
+
+    vec3_f32_t tp = sea::chunks_global_to_local(&pw->cm, sh->slot_pos[PP_SHL_HALL_TRAP]);
+    if (sh->slots[PP_SHL_HALL_TRAP].trap_armed != 0 && sh->trap_ent == 0)
+    {
+        sh->trap_ent = sea::spawn_asset(w, pa->m_tripwire, 0, tp,
+                                        vec3_f32(0.0f, 0.0f, 0.0f),
+                                        vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+    }
+    else if (sh->slots[PP_SHL_HALL_TRAP].trap_armed == 0 && sh->trap_ent != 0)
+    {
+        sea::despawn(w, sh->trap_ent);
+        sh->trap_ent = 0;
+    }
+}
+
+//# Initialize the Origin House fortification slots from persistent chunk_delta_store_t.
+void shelter_init(pp_shelter_t *sh, pp_world_t *pw, sea::world_t *w, pp_assets_t *pa)
+{
+    if (!sh || !pw)
+    {
+        return;
+    }
+    c::memset((u8 *)sh, 0, sizeof(pp_shelter_t));
+    sh->breach_slot_idx = -1;
+
+    vec3_f32_t ho = pw->house_origin;
+    sh->slot_pos[PP_SHL_WIN_FRONT]   = vec3_f32(ho.x - 2.6f, ho.y + 1.80f, ho.z + 3.95f);
+    sh->slot_pos[PP_SHL_WIN_KITCHEN] = vec3_f32(ho.x - 3.95f, ho.y + 1.80f, ho.z);
+    sh->slot_pos[PP_SHL_FRONT_DOOR]  = vec3_f32(ho.x - 0.40f, ho.y + 1.35f, ho.z + 4.00f);
+    sh->slot_pos[PP_SHL_HALL_TRAP]   = vec3_f32(ho.x - 0.20f, ho.y + 0.30f, ho.z + 2.60f);
+
+    sea::fort_slot_load(&pw->cm.deltas, 0, 0, 200, KIT_SLOT_WINDOW,  &sh->slots[PP_SHL_WIN_FRONT]);
+    sea::fort_slot_load(&pw->cm.deltas, 0, 0, 201, KIT_SLOT_WINDOW,  &sh->slots[PP_SHL_WIN_KITCHEN]);
+    sea::fort_slot_load(&pw->cm.deltas, 0, 0, 202, KIT_SLOT_DOOR,    &sh->slots[PP_SHL_FRONT_DOOR]);
+    sea::fort_slot_load(&pw->cm.deltas, 0, 0, 203, KIT_SLOT_HALLWAY, &sh->slots[PP_SHL_HALL_TRAP]);
+
+    sea::shelter_eval_security(&sh->slots[0], PP_SHELTER_SLOTS, false, &sh->last_eval);
+    if (w && pa)
+    {
+        shelter_sync_visuals(sh, pw, w, pa);
+    }
+}
+
+//# Despawn live 3D plank, curtain, and tripwire visual entities cleanly.
+void shelter_shutdown(pp_shelter_t *sh, sea::world_t *w)
+{
+    if (!sh)
+    {
+        return;
+    }
+    if (w)
+    {
+        for (u32 i = 0; i < 2; i++)
+        {
+            if (sh->plank_ents[i] != 0)
+            {
+                sea::despawn(w, sh->plank_ents[i]);
+                sh->plank_ents[i] = 0;
+            }
+            for (u32 j = 0; j < 2; j++)
+            {
+                if (sh->plank_ents_hi[i][j] != 0)
+                {
+                    sea::despawn(w, sh->plank_ents_hi[i][j]);
+                    sh->plank_ents_hi[i][j] = 0;
+                }
+            }
+            if (sh->curtain_ents[i] != 0)
+            {
+                sea::despawn(w, sh->curtain_ents[i]);
+                sh->curtain_ents[i] = 0;
+            }
+        }
+        if (sh->trap_ent != 0)
+        {
+            sea::despawn(w, sh->trap_ent);
+            sh->trap_ent = 0;
+        }
+    }
+}
+
+//# Human-readable label for a shelter security tier.
+u8 *shelter_tier_name(u32 tier)
+{
+    if (tier == KIT_SEC_FORTIFIED)
+    {
+        return "FORTIFIED";
+    }
+    if (tier == KIT_SEC_SECURE)
+    {
+        return "SECURE";
+    }
+    if (tier == KIT_SEC_RISKY)
+    {
+        return "RISKY";
+    }
+    return "UNSAFE";
+}
+
+//# Find the closest fortification slot within max_dist meters of player_gpos (or -1).
+i32 shelter_nearest_slot(pp_shelter_t *sh, vec3_f32_t gpos, f32 max_dist = 2.6f)
+{
+    if (!sh)
+    {
+        return -1;
+    }
+    i32 best = -1;
+    f32 bd2  = max_dist * max_dist;
+    for (u32 i = 0; i < PP_SHELTER_SLOTS; i++)
+    {
+        vec3_f32_t d = vec3_f32_sub(sh->slot_pos[i], gpos);
+        f32 d2 = d.x * d.x + d.y * d.y + d.z * d.z;
+        if (d2 < bd2)
+        {
+            bd2  = d2;
+            best = (i32)i;
+        }
+    }
+    return best;
+}
+
+//# Interact with fortification slot idx: board windows, toggle blinds, lock/brace door, or arm trap.
+bool shelter_fortify_slot(pp_shelter_t *sh, pp_world_t *pw, pp_survival_t *sv,
+                          sea::world_t *w, pp_assets_t *pa, sea::audio3d_t *a3d,
+                          u32 slot_idx, bool toggle_curtain_mode = false)
+{
+    if (!sh || !pw || !sv || slot_idx >= PP_SHELTER_SLOTS)
+    {
+        return false;
+    }
+    sea::fort_slot_t *s = &sh->slots[slot_idx];
+    bool changed = false;
+
+    if (s->kind == KIT_SLOT_WINDOW)
+    {
+        if (toggle_curtain_mode || s->planks >= KIT_FORT_MAX_PLANKS)
+        {
+            bool next_cl = (s->curtain_closed == 0);
+            changed = sea::fort_slot_set_curtain(&pw->cm.deltas, s, next_cl);
+            survival_toast(sv, next_cl ? "Pulled window blinds shut." : "Opened window blinds.");
+        }
+        else if (sea::kit_inv_remove(&sv->inv, PP_ITEM_PLANKS, 1) == 1)
+        {
+            changed = sea::fort_slot_add_plank(&pw->cm.deltas, s);
+            if (a3d)
+            {
+                sea::audio3d_play_at_named(a3d, "sfx_plank", sh->slot_pos[slot_idx], 2.0f, 18.0f, 0.9f);
+            }
+            u8 msg[64];
+            c::snprintf(&msg[0], 64, "Nailed window plank (%u/3)", (u64)s->planks);
+            survival_toast(sv, &msg[0]);
+        }
+        else
+        {
+            survival_toast(sv, "Need Wood Planks to board window (or press [B] for blinds).");
+        }
+    }
+    else if (s->kind == KIT_SLOT_DOOR)
+    {
+        /* Bracing the front door also shuts & latches it physically */
+        if (pw->front_door_open)
+        {
+            world_toggle_front_door(pw, w, (sea::audio3d_t *)(0));
+        }
+        if (s->locked != 0 && s->hp >= 100.0f)
+        {
+            survival_toast(sv, "Front door already locked & fully braced (100/100).");
+            return false;
+        }
+        /* During an active 2:30 AM breach (or reinforcing past 90 HP), repairing/bracing costs 1 Wood Plank */
+        bool needs_plank = (sh->breach_active || (s->locked != 0 && s->hp >= 90.0f));
+        if (needs_plank)
+        {
+            if (sea::kit_inv_remove(&sv->inv, PP_ITEM_PLANKS, 1) != 1)
+            {
+                survival_toast(sv, sh->breach_active
+                                   ? "Need 1 Wood Plank to brace door during breach!"
+                                   : "Door wedged (90/100). Need 1 Wood Plank for 100/100.");
+                return false;
+            }
+        }
+        changed = sea::fort_slot_reinforce_door(&pw->cm.deltas, s, true, 45.0f);
+        if (a3d)
+        {
+            sea::audio3d_play_at_named(a3d, "sfx_door", sh->slot_pos[slot_idx], 2.0f, 15.0f, 0.8f);
+        }
+        u8 msg[64];
+        c::snprintf(&msg[0], 64, "Door locked & braced (HP %u/100)", (u64)s->hp);
+        survival_toast(sv, &msg[0]);
+    }
+    else if (s->kind == KIT_SLOT_HALLWAY)
+    {
+        if (s->trap_armed == 0 && sea::kit_inv_remove(&sv->inv, PP_ITEM_TINCAN_WIRE, 1) == 1)
+        {
+            changed = sea::fort_slot_set_trap(&pw->cm.deltas, s, KIT_TRAP_ALARM, true);
+            if (a3d)
+            {
+                sea::audio3d_play_at_named(a3d, "sfx_tincan", sh->slot_pos[slot_idx], 2.0f, 16.0f, 0.7f);
+            }
+            survival_toast(sv, "Armed Tin-Can Tripwire alarm across hallway!");
+        }
+        else if (s->trap_armed != 0)
+        {
+            survival_toast(sv, "Tin-Can Tripwire already armed.");
+        }
+        else
+        {
+            survival_toast(sv, "Craft a Tin-Can Alarm at the Garage Workbench first.");
+        }
+    }
+
+    if (changed)
+    {
+        sea::shelter_eval_security(&sh->slots[0], PP_SHELTER_SLOTS, sv->flashlight_on, &sh->last_eval);
+        if (w && pa)
+        {
+            shelter_sync_visuals(sh, pw, w, pa);
+        }
+    }
+    return changed;
+}
+
+//# Clear front-door lock/brace security whenever the player physically opens the front door via [E].
+void shelter_on_door_opened(pp_shelter_t *sh, pp_world_t *pw, bool light_on)
+{
+    if (!sh || !pw)
+    {
+        return;
+    }
+    sea::fort_slot_t *ds = &sh->slots[PP_SHL_FRONT_DOOR];
+    if (ds->locked != 0 || ds->hp > 0.0f)
+    {
+        ds->locked = 0;
+        ds->hp     = 0.0f;
+        sea::fort_slot_save(&pw->cm.deltas, ds);
+        sea::shelter_eval_security(&sh->slots[0], PP_SHELTER_SLOTS, light_on, &sh->last_eval);
+    }
+}
+
+//# Execute Hybrid Sleep at the bed: resolves PEACEFUL Dawn, playable 2:30 AM BREACH, or CAPTURED.
+u32 shelter_attempt_sleep(pp_shelter_t *sh, pp_survival_t *sv, sea::clock_t *clk,
+                          u64 world_seed, f32 threat_level, sea::sleep_result_t *out_res)
+{
+    if (!sh || !sv || !clk)
+    {
+        return KIT_SLEEP_PEACEFUL;
+    }
+    if (sh->breach_active)
+    {
+        survival_toast(sv, "Cannot sleep during an active 2:30 AM breach!");
+        return PP_SLEEP_BLOCKED;
+    }
+    sea::shelter_eval_security(&sh->slots[0], PP_SHELTER_SLOTS, sv->flashlight_on, &sh->last_eval);
+
+    sea::sleep_result_t res;
+    u32 outcome = sea::shelter_resolve_sleep(world_seed, clk->day, 1001, &sh->last_eval,
+                                             &sh->slots[0], PP_SHELTER_SLOTS, threat_level, &res);
+    if (out_res)
+    {
+        *out_res = res;
+    }
+
+    if (outcome == KIT_SLEEP_PEACEFUL)
+    {
+        /* Advance to 06:00 Dawn next day, restore HP/Stamina/Lucidity, and drain overnight Hunger/Thirst */
+        f32 cur_m = clk->minutes;
+        f32 target_m = 360.0f;
+        f32 adv = (cur_m < target_m) ? (target_m - cur_m) : (1440.0f - cur_m + target_m);
+        if (adv < 120.0f)
+        {
+            adv = adv + 1440.0f;
+        }
+        f32 hrs = clamp_f32(adv / 60.0f, 2.0f, 16.0f);
+        sea::clock_advance_minutes(clk, adv);
+        sea::vitals_add(&sv->vitals, PP_VIT_HUNGER,   -(hrs * 2.0f));
+        sea::vitals_add(&sv->vitals, PP_VIT_THIRST,   -(hrs * 2.5f));
+        sea::vitals_add(&sv->vitals, PP_VIT_HEALTH,   32.0f);
+        sea::vitals_add(&sv->vitals, PP_VIT_STAMINA, 100.0f);
+        sea::vitals_add(&sv->vitals, PP_VIT_LUCIDITY, 22.0f);
+        sh->breach_active = false;
+        survival_toast(sv, "Slept safely until Dawn. Progress saved!");
+    }
+    else if (outcome == KIT_SLEEP_BREACH)
+    {
+        /* Jolt awake around 2:30 AM for a live breach ambush (do not skip a day if already past midnight) */
+        f32 wake_m = res.wake_hour * 60.0f;
+        if (clk->minutes >= wake_m)
+        {
+            clk->day         = clk->day + 1;
+            clk->day_of_week = (clk->day_of_week + 1) % 7;
+        }
+        clk->minutes        = wake_m;
+        sh->breach_active   = true;
+        sh->breach_slot_idx = res.breach_slot_idx;
+        sh->breach_timer    = 35.0f;
+        sea::vitals_add(&sv->vitals, PP_VIT_LUCIDITY, -14.0f);
+        survival_toast(sv, res.alarm_warned
+                           ? "CLANG! Tin-can alarm! Something is at the house (2:30 AM)!"
+                           : "2:30 AM -- Scraping on the glass! BREACH!");
+    }
+    return outcome;
+}
+
+} // namespace pp
+
+#endif

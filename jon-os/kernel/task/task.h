@@ -181,6 +181,7 @@ void     task_set_jit_poll(int val);
 void     task_sleep(void);
 void     task_sleep_us(uint64_t us);
 void     task_sleep_until(uint64_t deadline_us);
+void     task_check_sleepers(void);
 int      task_wake_timer_add(uint32_t interval_ms, int oneshot);
 void     task_wake(task_t *t);
 void     task_debug_wake(task_t *t);

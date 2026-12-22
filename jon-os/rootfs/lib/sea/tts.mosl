@@ -1,0 +1,1383 @@
+/*************************************************************************************//*
+/
+/  Sea 3D Pure-MOSL 3-Formant Speech Synthesizer (TTS)
+/   - Compact English grapheme-to-phoneme (G2P) rules (~42 phonemes + digits + pauses)
+/   - Parallel 3-formant Klatt-style biquad resonators + glottal pulse & Galois LFSR noise
+/   - Smooth cross-phoneme formant coarticulation + punctuation pitch inflection
+/   - 3 DSP voice profiles: Uncanny (flat/breathy), Radio (bandpass+static), Alien (ring-mod)
+/   - Outputs mono 16 kHz i16 PCM via aot_sound_from_pcm() (offline QEMU & live T470 HDA)
+/   - 100% genre-agnostic Layer 1 engine module; zero disk WAV files, zero heap leaks
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_SEA_TTS
+#define MOSL_SEA_TTS
+
+#include "/lib/c/all.mosl"
+#include "/lib/math.mosl"
+#include "/lib/aot/mixer.mosl"
+#include "/lib/sea/audio3d.mosl"
+
+#define SEA_TTS_VOICE_UNCANNY  0
+#define SEA_TTS_VOICE_RADIO    1
+#define SEA_TTS_VOICE_ALIEN    2
+
+#define SEA_TTS_MAX_PHONEMES   256
+#define SEA_TTS_RATE_HZ        16000
+#define SEA_TTS_MAX_SEC        6
+#define SEA_TTS_MAX_SAMPLES    (SEA_TTS_RATE_HZ * SEA_TTS_MAX_SEC)
+
+/* Phoneme IDs */
+#define SEA_PH_SIL    0
+#define SEA_PH_PAU_S  1
+#define SEA_PH_PAU_M  2
+#define SEA_PH_PAU_L  3
+
+#define SEA_PH_IY     4   /* ee: see */
+#define SEA_PH_IH     5   /* ih: sit */
+#define SEA_PH_EH     6   /* eh: bed */
+#define SEA_PH_AE     7   /* ae: cat */
+#define SEA_PH_AA     8   /* aa: father */
+#define SEA_PH_AO     9   /* ao: thought */
+#define SEA_PH_UH     10  /* uh: book */
+#define SEA_PH_UW     11  /* oo: blue */
+#define SEA_PH_AH     12  /* uh: cup / schwa */
+#define SEA_PH_ER     13  /* er: bird */
+
+#define SEA_PH_M      14
+#define SEA_PH_N      15
+#define SEA_PH_NG     16
+#define SEA_PH_L      17
+#define SEA_PH_R      18
+#define SEA_PH_W      19
+#define SEA_PH_Y      20
+
+#define SEA_PH_S      21
+#define SEA_PH_Z      22
+#define SEA_PH_SH     23
+#define SEA_PH_ZH     24
+#define SEA_PH_F      25
+#define SEA_PH_V      26
+#define SEA_PH_TH     27
+#define SEA_PH_DH     28
+#define SEA_PH_HH     29
+
+#define SEA_PH_P      30
+#define SEA_PH_B      31
+#define SEA_PH_T      32
+#define SEA_PH_D      33
+#define SEA_PH_K      34
+#define SEA_PH_G      35
+#define SEA_PH_CH     36
+#define SEA_PH_JH     37
+
+namespace sea
+{
+
+struct tts_params_t
+{
+    u32 voice_mode;   /* SEA_TTS_VOICE_* */
+    f32 base_pitch;   /* Hz (e.g. 115 boy, 170 girl, 96 alien) */
+    f32 speed;        /* 0.6f..1.6f (1.0f default) */
+    f32 noise_mix;    /* 0.0f..0.4f (radio static / breath) */
+    f32 ring_hz;      /* ring-mod carrier for SEA_TTS_VOICE_ALIEN */
+};
+
+struct _tts_ph_spec_t
+{
+    f32 f1;
+    f32 f2;
+    f32 f3;
+    f32 bw1;
+    f32 bw2;
+    f32 bw3;
+    f32 dur_ms;
+    f32 voiced;
+    f32 noise;
+    f32 noise_fc;
+    u8  is_stop;
+    u8  _pad[3];
+};
+
+struct _tts_res_t
+{
+    f32 y1;
+    f32 y2;
+    f32 a;
+    f32 b;
+    f32 c;
+};
+
+struct tts_stream_t
+{
+    bool         active;
+    bool         done;
+    tts_params_t cfg;
+    f32          pitch_hz;
+    f32          speed;
+    f32          noise_mix;
+    f32          ring_hz;
+    bool         is_question;
+    u8           phs[SEA_TTS_MAX_PHONEMES];
+    u32          ph_frames[SEA_TTS_MAX_PHONEMES];
+    u32          ph_count;
+    u32          total_frames;
+    u32          cur_p;
+    u32          cur_s;
+    u32          out_idx;
+    _tts_res_t   r1;
+    _tts_res_t   r2;
+    _tts_res_t   r3;
+    _tts_res_t   rn;
+    f32          cur_f1;
+    f32          cur_f2;
+    f32          cur_f3;
+    f32          cur_v;
+    f32          cur_n;
+    f32          glot_ph;
+    f32          glot_ph2;
+    f32          ring_ph;
+    f32          hp_prev_x;
+    f32          hp_prev_y;
+    f32          lp_prev;
+    u32          lfsr;
+    f32          last_f1;
+    f32          last_f2;
+    f32          last_f3;
+    f32          last_bw1;
+    f32          last_bw2;
+    f32          last_bw3;
+    i16         *pcm;
+    u32          pcm_cap;
+};
+
+/* Recycled fallback slot when caller omits owned_slot */
+aot_sound_t _tts_shared_slot;
+
+/* ---- Default Voice Presets ---- */
+
+//# Build default TTS parameters for a voice mode (SEA_TTS_VOICE_UNCANNY / RADIO / ALIEN).
+tts_params_t tts_params_default(u32 voice_mode = SEA_TTS_VOICE_UNCANNY)
+{
+    tts_params_t p;
+    p.voice_mode = voice_mode;
+    if (voice_mode == SEA_TTS_VOICE_RADIO)
+    {
+        p.base_pitch = 128.0f;
+        p.speed      = 1.06f;
+        p.noise_mix  = 0.22f;
+        p.ring_hz    = 0.0f;
+    }
+    else if (voice_mode == SEA_TTS_VOICE_ALIEN)
+    {
+        p.base_pitch = 96.0f;
+        p.speed      = 0.86f;
+        p.noise_mix  = 0.08f;
+        p.ring_hz    = 58.0f;
+    }
+    else
+    {
+        p.voice_mode = SEA_TTS_VOICE_UNCANNY;
+        p.base_pitch = 132.0f;
+        p.speed      = 1.00f;
+        p.noise_mix  = 0.05f;
+        p.ring_hz    = 0.0f;
+    }
+    return p;
+}
+
+/* ---- Acoustic Phoneme Specification ---- */
+
+void _tts_ph_spec(u8 ph, _tts_ph_spec_t *s)
+{
+    s->f1       = 500.0f;
+    s->f2       = 1500.0f;
+    s->f3       = 2500.0f;
+    s->bw1      = 70.0f;
+    s->bw2      = 100.0f;
+    s->bw3      = 140.0f;
+    s->dur_ms   = 72.0f;
+    s->voiced   = 0.0f;
+    s->noise    = 0.0f;
+    s->noise_fc = 3200.0f;
+    s->is_stop  = 0;
+
+    if (ph == SEA_PH_SIL)
+    {
+        s->dur_ms = 24.0f;
+        return;
+    }
+    if (ph == SEA_PH_PAU_S)
+    {
+        s->dur_ms = 42.0f;
+        return;
+    }
+    if (ph == SEA_PH_PAU_M)
+    {
+        s->dur_ms = 145.0f;
+        return;
+    }
+    if (ph == SEA_PH_PAU_L)
+    {
+        s->dur_ms = 245.0f;
+        return;
+    }
+
+    /* Vowels */
+    if (ph == SEA_PH_IY)
+    {
+        s->f1 = 280.0f; s->f2 = 2250.0f; s->f3 = 2890.0f;
+        s->dur_ms = 92.0f; s->voiced = 1.0f;
+    }
+    else if (ph == SEA_PH_IH)
+    {
+        s->f1 = 400.0f; s->f2 = 1920.0f; s->f3 = 2560.0f;
+        s->dur_ms = 74.0f; s->voiced = 0.95f;
+    }
+    else if (ph == SEA_PH_EH)
+    {
+        s->f1 = 550.0f; s->f2 = 1770.0f; s->f3 = 2490.0f;
+        s->dur_ms = 82.0f; s->voiced = 1.0f;
+    }
+    else if (ph == SEA_PH_AE)
+    {
+        s->f1 = 690.0f; s->f2 = 1660.0f; s->f3 = 2490.0f;
+        s->dur_ms = 94.0f; s->voiced = 1.0f;
+    }
+    else if (ph == SEA_PH_AA)
+    {
+        s->f1 = 710.0f; s->f2 = 1100.0f; s->f3 = 2540.0f;
+        s->dur_ms = 96.0f; s->voiced = 1.0f;
+    }
+    else if (ph == SEA_PH_AO)
+    {
+        s->f1 = 590.0f; s->f2 = 880.0f; s->f3 = 2540.0f;
+        s->dur_ms = 94.0f; s->voiced = 1.0f;
+    }
+    else if (ph == SEA_PH_UH)
+    {
+        s->f1 = 450.0f; s->f2 = 1030.0f; s->f3 = 2380.0f;
+        s->dur_ms = 76.0f; s->voiced = 0.95f;
+    }
+    else if (ph == SEA_PH_UW)
+    {
+        s->f1 = 310.0f; s->f2 = 870.0f; s->f3 = 2250.0f;
+        s->dur_ms = 96.0f; s->voiced = 1.0f;
+    }
+    else if (ph == SEA_PH_AH)
+    {
+        s->f1 = 560.0f; s->f2 = 1280.0f; s->f3 = 2450.0f;
+        s->dur_ms = 74.0f; s->voiced = 0.92f;
+    }
+    else if (ph == SEA_PH_ER)
+    {
+        s->f1 = 480.0f; s->f2 = 1350.0f; s->f3 = 1690.0f;
+        s->dur_ms = 88.0f; s->voiced = 0.95f;
+    }
+    /* Nasals, Liquids, Glides */
+    else if (ph == SEA_PH_M)
+    {
+        s->f1 = 280.0f; s->f2 = 900.0f; s->f3 = 2200.0f;
+        s->bw1 = 90.0f; s->bw2 = 180.0f; s->dur_ms = 66.0f; s->voiced = 0.58f;
+    }
+    else if (ph == SEA_PH_N)
+    {
+        s->f1 = 280.0f; s->f2 = 1700.0f; s->f3 = 2600.0f;
+        s->bw1 = 90.0f; s->bw2 = 180.0f; s->dur_ms = 64.0f; s->voiced = 0.58f;
+    }
+    else if (ph == SEA_PH_NG)
+    {
+        s->f1 = 280.0f; s->f2 = 2250.0f; s->f3 = 2750.0f;
+        s->bw1 = 95.0f; s->bw2 = 200.0f; s->dur_ms = 70.0f; s->voiced = 0.56f;
+    }
+    else if (ph == SEA_PH_L)
+    {
+        s->f1 = 360.0f; s->f2 = 1050.0f; s->f3 = 2600.0f;
+        s->dur_ms = 62.0f; s->voiced = 0.72f;
+    }
+    else if (ph == SEA_PH_R)
+    {
+        s->f1 = 420.0f; s->f2 = 1300.0f; s->f3 = 1600.0f;
+        s->dur_ms = 62.0f; s->voiced = 0.75f;
+    }
+    else if (ph == SEA_PH_W)
+    {
+        s->f1 = 300.0f; s->f2 = 620.0f; s->f3 = 2200.0f;
+        s->dur_ms = 60.0f; s->voiced = 0.78f;
+    }
+    else if (ph == SEA_PH_Y)
+    {
+        s->f1 = 290.0f; s->f2 = 2200.0f; s->f3 = 2900.0f;
+        s->dur_ms = 58.0f; s->voiced = 0.78f;
+    }
+    /* Fricatives */
+    else if (ph == SEA_PH_S)
+    {
+        s->f1 = 320.0f; s->f2 = 1700.0f; s->f3 = 4400.0f;
+        s->bw3 = 420.0f; s->dur_ms = 78.0f; s->noise = 0.85f; s->noise_fc = 4600.0f;
+    }
+    else if (ph == SEA_PH_Z)
+    {
+        s->f1 = 320.0f; s->f2 = 1700.0f; s->f3 = 4200.0f;
+        s->bw3 = 420.0f; s->dur_ms = 70.0f; s->voiced = 0.45f; s->noise = 0.55f; s->noise_fc = 4300.0f;
+    }
+    else if (ph == SEA_PH_SH)
+    {
+        s->f1 = 340.0f; s->f2 = 1950.0f; s->f3 = 2700.0f;
+        s->bw2 = 280.0f; s->bw3 = 360.0f; s->dur_ms = 82.0f; s->noise = 0.82f; s->noise_fc = 2650.0f;
+    }
+    else if (ph == SEA_PH_ZH)
+    {
+        s->f1 = 340.0f; s->f2 = 1950.0f; s->f3 = 2700.0f;
+        s->dur_ms = 70.0f; s->voiced = 0.48f; s->noise = 0.52f; s->noise_fc = 2600.0f;
+    }
+    else if (ph == SEA_PH_F)
+    {
+        s->f1 = 340.0f; s->f2 = 1300.0f; s->f3 = 3400.0f;
+        s->dur_ms = 70.0f; s->noise = 0.52f; s->noise_fc = 3400.0f;
+    }
+    else if (ph == SEA_PH_V)
+    {
+        s->f1 = 340.0f; s->f2 = 1300.0f; s->f3 = 3200.0f;
+        s->dur_ms = 62.0f; s->voiced = 0.50f; s->noise = 0.34f; s->noise_fc = 3200.0f;
+    }
+    else if (ph == SEA_PH_TH)
+    {
+        s->f1 = 340.0f; s->f2 = 1550.0f; s->f3 = 3800.0f;
+        s->dur_ms = 70.0f; s->noise = 0.55f; s->noise_fc = 3800.0f;
+    }
+    else if (ph == SEA_PH_DH)
+    {
+        s->f1 = 340.0f; s->f2 = 1550.0f; s->f3 = 3200.0f;
+        s->dur_ms = 56.0f; s->voiced = 0.52f; s->noise = 0.32f; s->noise_fc = 3100.0f;
+    }
+    else if (ph == SEA_PH_HH)
+    {
+        s->f1 = 500.0f; s->f2 = 1500.0f; s->f3 = 2500.0f;
+        s->dur_ms = 54.0f; s->noise = 0.48f; s->noise_fc = 1400.0f;
+    }
+    /* Plosives & Affricates */
+    else if (ph == SEA_PH_P)
+    {
+        s->f1 = 300.0f; s->f2 = 900.0f; s->f3 = 2100.0f;
+        s->dur_ms = 56.0f; s->noise = 0.65f; s->noise_fc = 1600.0f; s->is_stop = 1;
+    }
+    else if (ph == SEA_PH_B)
+    {
+        s->f1 = 300.0f; s->f2 = 900.0f; s->f3 = 2100.0f;
+        s->dur_ms = 52.0f; s->voiced = 0.45f; s->noise = 0.32f; s->noise_fc = 1400.0f; s->is_stop = 1;
+    }
+    else if (ph == SEA_PH_T)
+    {
+        s->f1 = 320.0f; s->f2 = 1800.0f; s->f3 = 3300.0f;
+        s->dur_ms = 56.0f; s->noise = 0.78f; s->noise_fc = 3600.0f; s->is_stop = 1;
+    }
+    else if (ph == SEA_PH_D)
+    {
+        s->f1 = 320.0f; s->f2 = 1800.0f; s->f3 = 2800.0f;
+        s->dur_ms = 50.0f; s->voiced = 0.48f; s->noise = 0.38f; s->noise_fc = 2900.0f; s->is_stop = 1;
+    }
+    else if (ph == SEA_PH_K)
+    {
+        s->f1 = 320.0f; s->f2 = 2100.0f; s->f3 = 2600.0f;
+        s->dur_ms = 58.0f; s->noise = 0.75f; s->noise_fc = 2200.0f; s->is_stop = 1;
+    }
+    else if (ph == SEA_PH_G)
+    {
+        s->f1 = 320.0f; s->f2 = 2000.0f; s->f3 = 2500.0f;
+        s->dur_ms = 52.0f; s->voiced = 0.48f; s->noise = 0.35f; s->noise_fc = 2100.0f; s->is_stop = 1;
+    }
+    else if (ph == SEA_PH_CH)
+    {
+        s->f1 = 340.0f; s->f2 = 2000.0f; s->f3 = 2900.0f;
+        s->dur_ms = 74.0f; s->noise = 0.85f; s->noise_fc = 2900.0f; s->is_stop = 1;
+    }
+    else if (ph == SEA_PH_JH)
+    {
+        s->f1 = 340.0f; s->f2 = 2000.0f; s->f3 = 2700.0f;
+        s->dur_ms = 68.0f; s->voiced = 0.48f; s->noise = 0.50f; s->noise_fc = 2600.0f; s->is_stop = 1;
+    }
+}
+
+/* ---- English Grapheme-to-Phoneme (G2P) Frontend ---- */
+
+u8 _tts_lower(u8 ch)
+{
+    if (ch >= 'A' && ch <= 'Z')
+    {
+        return (u8)(ch + 32);
+    }
+    return ch;
+}
+
+bool _tts_is_alpha(u8 ch)
+{
+    u8 lo = _tts_lower(ch);
+    return (lo >= 'a' && lo <= 'z');
+}
+
+bool _tts_is_vowel(u8 ch)
+{
+    u8 lo = _tts_lower(ch);
+    return (lo == 'a' || lo == 'e' || lo == 'i' || lo == 'o' || lo == 'u' || lo == 'y');
+}
+
+void _tts_push_ph(u8 *out_ph, u32 *n, u32 cap, u8 ph)
+{
+    if (*n < cap)
+    {
+        out_ph[*n] = ph;
+        *n = *n + 1;
+    }
+}
+
+void _tts_push_digit(u8 d, u8 *out_ph, u32 *n, u32 cap)
+{
+    if (d == '0')
+    {
+        _tts_push_ph(out_ph, n, cap, SEA_PH_Z);
+        _tts_push_ph(out_ph, n, cap, SEA_PH_IY);
+        _tts_push_ph(out_ph, n, cap, SEA_PH_R);
+        _tts_push_ph(out_ph, n, cap, SEA_PH_AO);
+        _tts_push_ph(out_ph, n, cap, SEA_PH_UW);
+    }
+    else if (d == '1')
+    {
+        _tts_push_ph(out_ph, n, cap, SEA_PH_W);
+        _tts_push_ph(out_ph, n, cap, SEA_PH_AH);
+        _tts_push_ph(out_ph, n, cap, SEA_PH_N);
+    }
+    else if (d == '2')
+    {
+        _tts_push_ph(out_ph, n, cap, SEA_PH_T);
+        _tts_push_ph(out_ph, n, cap, SEA_PH_UW);
+    }
+    else if (d == '3')
+    {
+        _tts_push_ph(out_ph, n, cap, SEA_PH_TH);
+        _tts_push_ph(out_ph, n, cap, SEA_PH_R);
+        _tts_push_ph(out_ph, n, cap, SEA_PH_IY);
+    }
+    else if (d == '4')
+    {
+        _tts_push_ph(out_ph, n, cap, SEA_PH_F);
+        _tts_push_ph(out_ph, n, cap, SEA_PH_AO);
+        _tts_push_ph(out_ph, n, cap, SEA_PH_R);
+    }
+    else if (d == '5')
+    {
+        _tts_push_ph(out_ph, n, cap, SEA_PH_F);
+        _tts_push_ph(out_ph, n, cap, SEA_PH_AA);
+        _tts_push_ph(out_ph, n, cap, SEA_PH_IY);
+        _tts_push_ph(out_ph, n, cap, SEA_PH_V);
+    }
+    else if (d == '6')
+    {
+        _tts_push_ph(out_ph, n, cap, SEA_PH_S);
+        _tts_push_ph(out_ph, n, cap, SEA_PH_IH);
+        _tts_push_ph(out_ph, n, cap, SEA_PH_K);
+        _tts_push_ph(out_ph, n, cap, SEA_PH_S);
+    }
+    else if (d == '7')
+    {
+        _tts_push_ph(out_ph, n, cap, SEA_PH_S);
+        _tts_push_ph(out_ph, n, cap, SEA_PH_EH);
+        _tts_push_ph(out_ph, n, cap, SEA_PH_V);
+        _tts_push_ph(out_ph, n, cap, SEA_PH_AH);
+        _tts_push_ph(out_ph, n, cap, SEA_PH_N);
+    }
+    else if (d == '8')
+    {
+        _tts_push_ph(out_ph, n, cap, SEA_PH_EH);
+        _tts_push_ph(out_ph, n, cap, SEA_PH_IY);
+        _tts_push_ph(out_ph, n, cap, SEA_PH_T);
+    }
+    else if (d == '9')
+    {
+        _tts_push_ph(out_ph, n, cap, SEA_PH_N);
+        _tts_push_ph(out_ph, n, cap, SEA_PH_AA);
+        _tts_push_ph(out_ph, n, cap, SEA_PH_IY);
+        _tts_push_ph(out_ph, n, cap, SEA_PH_N);
+    }
+}
+
+//# Convert ASCII English text (stripping inline {tags}) into phoneme IDs; returns count written.
+u32 tts_text_to_phonemes(u8 *text, u8 *out_ph, u32 cap)
+{
+    if (!text || !out_ph || cap == 0)
+    {
+        return 0;
+    }
+
+    u32 n = 0;
+    u32 i = 0;
+    while (text[i] != 0 && n < cap)
+    {
+        u8 ch = text[i];
+
+        /* Inline markup tags: {p} -> pause, ignore style tags {s}, {/s}, {r}, {y}, {c}, {/c} */
+        if (ch == '{')
+        {
+            u32 j = i + 1;
+            while (text[j] != 0 && text[j] != '}' && (j - i) < 16)
+            {
+                j++;
+            }
+            if (text[j] == '}')
+            {
+                if (j == i + 2 && _tts_lower(text[i + 1]) == 'p')
+                {
+                    _tts_push_ph(out_ph, &n, cap, SEA_PH_PAU_L);
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+
+        /* Whitespace & punctuation */
+        if (ch == ' ' || ch == '\t' || ch == '-')
+        {
+            if (n > 0 && out_ph[n - 1] > SEA_PH_PAU_L)
+            {
+                _tts_push_ph(out_ph, &n, cap, SEA_PH_PAU_S);
+            }
+            i++;
+            continue;
+        }
+        if (ch == ',' || ch == ';' || ch == ':')
+        {
+            _tts_push_ph(out_ph, &n, cap, SEA_PH_PAU_M);
+            i++;
+            continue;
+        }
+        if (ch == '.' || ch == '!' || ch == '?' || ch == '\n')
+        {
+            /* Decimal point between digits: speak "point" */
+            if (ch == '.' && i > 0 && text[i - 1] >= '0' && text[i - 1] <= '9' &&
+                text[i + 1] >= '0' && text[i + 1] <= '9')
+            {
+                _tts_push_ph(out_ph, &n, cap, SEA_PH_PAU_S);
+                _tts_push_ph(out_ph, &n, cap, SEA_PH_P);
+                _tts_push_ph(out_ph, &n, cap, SEA_PH_AO);
+                _tts_push_ph(out_ph, &n, cap, SEA_PH_IY);
+                _tts_push_ph(out_ph, &n, cap, SEA_PH_N);
+                _tts_push_ph(out_ph, &n, cap, SEA_PH_T);
+                _tts_push_ph(out_ph, &n, cap, SEA_PH_PAU_S);
+                i++;
+                continue;
+            }
+            _tts_push_ph(out_ph, &n, cap, SEA_PH_PAU_L);
+            i++;
+            continue;
+        }
+
+        /* Digits 0..9 */
+        if (ch >= '0' && ch <= '9')
+        {
+            _tts_push_digit(ch, out_ph, &n, cap);
+            if (text[i + 1] >= '0' && text[i + 1] <= '9')
+            {
+                _tts_push_ph(out_ph, &n, cap, SEA_PH_PAU_S);
+            }
+            i++;
+            continue;
+        }
+
+        u8 c0 = _tts_lower(ch);
+        if (c0 < 'a' || c0 > 'z')
+        {
+            i++;
+            continue;
+        }
+        u8 c1 = (text[i + 1] != 0) ? _tts_lower(text[i + 1]) : 0;
+        u8 c2 = (c1 != 0 && text[i + 2] != 0) ? _tts_lower(text[i + 2]) : 0;
+        u8 c3 = (c2 != 0 && text[i + 3] != 0) ? _tts_lower(text[i + 3]) : 0;
+
+        /* 4-letter & 3-letter English clusters */
+        if ((c0 == 't' || c0 == 's') && c1 == 'i' && c2 == 'o' && c3 == 'n')
+        {
+            _tts_push_ph(out_ph, &n, cap, SEA_PH_SH);
+            _tts_push_ph(out_ph, &n, cap, SEA_PH_AH);
+            _tts_push_ph(out_ph, &n, cap, SEA_PH_N);
+            i += 4;
+            continue;
+        }
+        if (c0 == 'i' && c1 == 'g' && c2 == 'h')
+        {
+            _tts_push_ph(out_ph, &n, cap, SEA_PH_AA);
+            _tts_push_ph(out_ph, &n, cap, SEA_PH_IY);
+            i += 3;
+            continue;
+        }
+        if (c0 == 'i' && c1 == 'n' && c2 == 'g' && !_tts_is_alpha(c3))
+        {
+            _tts_push_ph(out_ph, &n, cap, SEA_PH_IH);
+            _tts_push_ph(out_ph, &n, cap, SEA_PH_NG);
+            i += 3;
+            continue;
+        }
+
+        /* 2-letter consonant & vowel digraphs */
+        if (c0 == 'c' && c1 == 'h')
+        {
+            _tts_push_ph(out_ph, &n, cap, SEA_PH_CH);
+            i += 2;
+            continue;
+        }
+        if (c0 == 's' && c1 == 'h')
+        {
+            _tts_push_ph(out_ph, &n, cap, SEA_PH_SH);
+            i += 2;
+            continue;
+        }
+        if (c0 == 't' && c1 == 'h')
+        {
+            bool voiced_th = (c2 == 'e' || c2 == 'a' || c2 == 'i' || c2 == 'o');
+            _tts_push_ph(out_ph, &n, cap, voiced_th ? SEA_PH_DH : SEA_PH_TH);
+            i += 2;
+            continue;
+        }
+        if (c0 == 'p' && c1 == 'h')
+        {
+            _tts_push_ph(out_ph, &n, cap, SEA_PH_F);
+            i += 2;
+            continue;
+        }
+        if (c0 == 'w' && c1 == 'h')
+        {
+            _tts_push_ph(out_ph, &n, cap, SEA_PH_W);
+            i += 2;
+            continue;
+        }
+        if (c0 == 'n' && c1 == 'g')
+        {
+            _tts_push_ph(out_ph, &n, cap, SEA_PH_NG);
+            i += 2;
+            continue;
+        }
+        if (c0 == 'c' && c1 == 'k')
+        {
+            _tts_push_ph(out_ph, &n, cap, SEA_PH_K);
+            i += 2;
+            continue;
+        }
+        if (c0 == 'q' && c1 == 'u')
+        {
+            _tts_push_ph(out_ph, &n, cap, SEA_PH_K);
+            _tts_push_ph(out_ph, &n, cap, SEA_PH_W);
+            i += 2;
+            continue;
+        }
+        if (c0 == 'e' && (c1 == 'e' || c1 == 'a'))
+        {
+            _tts_push_ph(out_ph, &n, cap, SEA_PH_IY);
+            i += 2;
+            continue;
+        }
+        if (c0 == 'o' && c1 == 'o')
+        {
+            _tts_push_ph(out_ph, &n, cap, (c2 == 'd' || c2 == 'k') ? SEA_PH_UH : SEA_PH_UW);
+            i += 2;
+            continue;
+        }
+        if (c0 == 'o' && (c1 == 'u' || c1 == 'w'))
+        {
+            if (c1 == 'w' && !_tts_is_alpha(c2))
+            {
+                _tts_push_ph(out_ph, &n, cap, SEA_PH_AO);
+                _tts_push_ph(out_ph, &n, cap, SEA_PH_UW);
+            }
+            else
+            {
+                _tts_push_ph(out_ph, &n, cap, SEA_PH_AA);
+                _tts_push_ph(out_ph, &n, cap, SEA_PH_UW);
+            }
+            i += 2;
+            continue;
+        }
+        if (c0 == 'a' && (c1 == 'i' || c1 == 'y'))
+        {
+            _tts_push_ph(out_ph, &n, cap, SEA_PH_EH);
+            _tts_push_ph(out_ph, &n, cap, SEA_PH_IY);
+            i += 2;
+            continue;
+        }
+        if (c0 == 'o' && (c1 == 'i' || c1 == 'y'))
+        {
+            _tts_push_ph(out_ph, &n, cap, SEA_PH_AO);
+            _tts_push_ph(out_ph, &n, cap, SEA_PH_IY);
+            i += 2;
+            continue;
+        }
+        if (c0 == 'o' && c1 == 'a')
+        {
+            _tts_push_ph(out_ph, &n, cap, SEA_PH_AO);
+            _tts_push_ph(out_ph, &n, cap, SEA_PH_UW);
+            i += 2;
+            continue;
+        }
+        if ((c0 == 'e' || c0 == 'i' || c0 == 'u') && c1 == 'r')
+        {
+            _tts_push_ph(out_ph, &n, cap, SEA_PH_ER);
+            i += 2;
+            continue;
+        }
+        if (c0 == 'a' && c1 == 'r')
+        {
+            _tts_push_ph(out_ph, &n, cap, SEA_PH_AA);
+            _tts_push_ph(out_ph, &n, cap, SEA_PH_R);
+            i += 2;
+            continue;
+        }
+        if (c0 == 'o' && c1 == 'r')
+        {
+            _tts_push_ph(out_ph, &n, cap, SEA_PH_AO);
+            _tts_push_ph(out_ph, &n, cap, SEA_PH_R);
+            i += 2;
+            continue;
+        }
+
+        /* Double consonants collapse cleanly */
+        if (c0 == c1 && !_tts_is_vowel(c0))
+        {
+            i++;
+            continue;
+        }
+
+        /* Check simple magic-e vowel lengthening: V + C + 'e' at word end */
+        bool magic_e = (_tts_is_vowel(c0) && _tts_is_alpha(c1) && !_tts_is_vowel(c1) &&
+                        c2 == 'e' && !_tts_is_alpha(c3));
+
+        /* Single letters */
+        if (c0 == 'a')
+        {
+            if (magic_e)
+            {
+                _tts_push_ph(out_ph, &n, cap, SEA_PH_EH);
+                _tts_push_ph(out_ph, &n, cap, SEA_PH_IY);
+            }
+            else if (c1 == 'l' && (c2 == 'l' || c2 == 'k'))
+            {
+                _tts_push_ph(out_ph, &n, cap, SEA_PH_AO);
+            }
+            else
+            {
+                _tts_push_ph(out_ph, &n, cap, SEA_PH_AE);
+            }
+        }
+        else if (c0 == 'e')
+        {
+            /* Silent trailing e on multi-letter words (e.g. name, time, plate) */
+            if (!_tts_is_alpha(c1) && i > 1 && _tts_is_alpha(text[i - 1]) && !_tts_is_vowel(text[i - 1]))
+            {
+                i++;
+                continue;
+            }
+            _tts_push_ph(out_ph, &n, cap, magic_e ? SEA_PH_IY : SEA_PH_EH);
+        }
+        else if (c0 == 'i')
+        {
+            if (magic_e || !_tts_is_alpha(c1))
+            {
+                _tts_push_ph(out_ph, &n, cap, SEA_PH_AA);
+                _tts_push_ph(out_ph, &n, cap, SEA_PH_IY);
+            }
+            else
+            {
+                _tts_push_ph(out_ph, &n, cap, SEA_PH_IH);
+            }
+        }
+        else if (c0 == 'o')
+        {
+            if (magic_e || !_tts_is_alpha(c1))
+            {
+                _tts_push_ph(out_ph, &n, cap, SEA_PH_AO);
+                _tts_push_ph(out_ph, &n, cap, SEA_PH_UW);
+            }
+            else
+            {
+                _tts_push_ph(out_ph, &n, cap, SEA_PH_AA);
+            }
+        }
+        else if (c0 == 'u')
+        {
+            _tts_push_ph(out_ph, &n, cap, magic_e ? SEA_PH_UW : SEA_PH_AH);
+        }
+        else if (c0 == 'y')
+        {
+            if (!_tts_is_alpha(c1))
+            {
+                _tts_push_ph(out_ph, &n, cap, SEA_PH_IY);
+            }
+            else
+            {
+                _tts_push_ph(out_ph, &n, cap, SEA_PH_Y);
+            }
+        }
+        else if (c0 == 'b')
+        {
+            _tts_push_ph(out_ph, &n, cap, SEA_PH_B);
+        }
+        else if (c0 == 'c')
+        {
+            _tts_push_ph(out_ph, &n, cap, (c1 == 'e' || c1 == 'i' || c1 == 'y') ? SEA_PH_S : SEA_PH_K);
+        }
+        else if (c0 == 'd')
+        {
+            _tts_push_ph(out_ph, &n, cap, SEA_PH_D);
+        }
+        else if (c0 == 'f')
+        {
+            _tts_push_ph(out_ph, &n, cap, SEA_PH_F);
+        }
+        else if (c0 == 'g')
+        {
+            _tts_push_ph(out_ph, &n, cap, (c1 == 'e' || c1 == 'i') ? SEA_PH_JH : SEA_PH_G);
+        }
+        else if (c0 == 'h')
+        {
+            _tts_push_ph(out_ph, &n, cap, SEA_PH_HH);
+        }
+        else if (c0 == 'j')
+        {
+            _tts_push_ph(out_ph, &n, cap, SEA_PH_JH);
+        }
+        else if (c0 == 'k')
+        {
+            _tts_push_ph(out_ph, &n, cap, SEA_PH_K);
+        }
+        else if (c0 == 'l')
+        {
+            _tts_push_ph(out_ph, &n, cap, SEA_PH_L);
+        }
+        else if (c0 == 'm')
+        {
+            _tts_push_ph(out_ph, &n, cap, SEA_PH_M);
+        }
+        else if (c0 == 'n')
+        {
+            _tts_push_ph(out_ph, &n, cap, SEA_PH_N);
+        }
+        else if (c0 == 'p')
+        {
+            _tts_push_ph(out_ph, &n, cap, SEA_PH_P);
+        }
+        else if (c0 == 'q')
+        {
+            _tts_push_ph(out_ph, &n, cap, SEA_PH_K);
+        }
+        else if (c0 == 'r')
+        {
+            _tts_push_ph(out_ph, &n, cap, SEA_PH_R);
+        }
+        else if (c0 == 's')
+        {
+            _tts_push_ph(out_ph, &n, cap, SEA_PH_S);
+        }
+        else if (c0 == 't')
+        {
+            _tts_push_ph(out_ph, &n, cap, SEA_PH_T);
+        }
+        else if (c0 == 'v')
+        {
+            _tts_push_ph(out_ph, &n, cap, SEA_PH_V);
+        }
+        else if (c0 == 'w')
+        {
+            _tts_push_ph(out_ph, &n, cap, SEA_PH_W);
+        }
+        else if (c0 == 'x')
+        {
+            _tts_push_ph(out_ph, &n, cap, SEA_PH_K);
+            _tts_push_ph(out_ph, &n, cap, SEA_PH_S);
+        }
+        else if (c0 == 'z')
+        {
+            _tts_push_ph(out_ph, &n, cap, SEA_PH_Z);
+        }
+
+        i++;
+    }
+
+    return n;
+}
+
+/* ---- 2nd-Order Klatt Resonator Helpers ---- */
+
+void _tts_res_reset(_tts_res_t *r)
+{
+    r->y1 = 0.0f;
+    r->y2 = 0.0f;
+    r->a  = 1.0f;
+    r->b  = 0.0f;
+    r->c  = 0.0f;
+}
+
+void _tts_res_tune(_tts_res_t *r, f32 freq_hz, f32 bw_hz, f32 fs)
+{
+    f32 f = clamp_f32(freq_hz, 80.0f, fs * 0.44f);
+    f32 b = clamp_f32(bw_hz, 35.0f, 1800.0f);
+    f32 rad = exp_f32(-PI_F32 * b / fs);
+    r->c = -(rad * rad);
+    r->b = 2.0f * rad * cos_f32(TAU_F32 * f / fs);
+    r->a = 1.0f - r->b - r->c;
+}
+
+inline f32 _tts_res_step(_tts_res_t *r, f32 x)
+{
+    f32 y = r->a * x + r->b * r->y1 + r->c * r->y2;
+    r->y2 = r->y1;
+    r->y1 = y;
+    return y;
+}
+
+/* ---- Core 3-Formant Speech Synthesizer (Incremental + Sync) ---- */
+
+//# Free any PCM buffer owned by an incremental tts_stream_t (zero heap/PMM leaks).
+void tts_stream_free(tts_stream_t *st)
+{
+    if (!st)
+    {
+        return;
+    }
+    if (st->pcm)
+    {
+        c::free((u8 *)st->pcm);
+        st->pcm = (i16 *)(0);
+    }
+    st->pcm_cap      = 0;
+    st->active       = false;
+    st->done         = false;
+    st->out_idx      = 0;
+    st->total_frames = 0;
+}
+
+//# Prepare incremental 3-formant TTS synthesis (G2P + phoneme timing only; <0.1 ms, reuses st->pcm).
+bool tts_stream_begin(tts_stream_t *st, u8 *text, tts_params_t *params)
+{
+    if (!st || !text)
+    {
+        return false;
+    }
+
+    i16 *old_pcm = st->pcm;
+    u32  old_cap = st->pcm_cap;
+    c::memset((u8 *)st, 0, sizeof(tts_stream_t));
+    st->pcm     = old_pcm;
+    st->pcm_cap = old_cap;
+
+    tts_params_t cfg = params ? *params : tts_params_default(SEA_TTS_VOICE_UNCANNY);
+    st->cfg       = cfg;
+    st->pitch_hz  = clamp_f32(cfg.base_pitch, 55.0f, 360.0f);
+    st->speed     = clamp_f32(cfg.speed, 0.55f, 1.85f);
+    st->noise_mix = clamp_f32(cfg.noise_mix, 0.0f, 0.45f);
+    st->ring_hz   = clamp_f32(cfg.ring_hz, 0.0f, 400.0f);
+
+    st->ph_count = tts_text_to_phonemes(text, &st->phs[0], SEA_TTS_MAX_PHONEMES);
+    if (st->ph_count == 0)
+    {
+        return false;
+    }
+
+    /* Detect question inflection from last non-space char */
+    u32 tlen = (u32)c::strlen(text);
+    while (tlen > 0 && (text[tlen - 1] == ' ' || text[tlen - 1] == '\n'))
+    {
+        tlen--;
+    }
+    st->is_question = (tlen > 0 && text[tlen - 1] == '?');
+
+    /* Pre-calculate exact sample count (clamped to SEA_TTS_MAX_SAMPLES) */
+    f32 fs = (f32)SEA_TTS_RATE_HZ;
+    u32 total_frames = 0;
+    for (u32 p = 0; p < st->ph_count; p++)
+    {
+        _tts_ph_spec_t sp;
+        _tts_ph_spec(st->phs[p], &sp);
+        u32 nf = (u32)((sp.dur_ms / st->speed) * (fs * 0.001f));
+        if (nf < 64)
+        {
+            nf = 64;
+        }
+        if (total_frames + nf > SEA_TTS_MAX_SAMPLES)
+        {
+            nf = SEA_TTS_MAX_SAMPLES - total_frames;
+        }
+        st->ph_frames[p] = nf;
+        total_frames += nf;
+        if (total_frames >= SEA_TTS_MAX_SAMPLES)
+        {
+            st->ph_count = p + 1;
+            break;
+        }
+    }
+
+    if (total_frames == 0)
+    {
+        return false;
+    }
+
+    if (!st->pcm || st->pcm_cap < total_frames)
+    {
+        if (st->pcm)
+        {
+            c::free((u8 *)st->pcm);
+            st->pcm     = (i16 *)(0);
+            st->pcm_cap = 0;
+        }
+        st->pcm = (i16 *)c::malloc((u64)total_frames * 2);
+        if (!st->pcm)
+        {
+            return false;
+        }
+        st->pcm_cap = total_frames;
+    }
+
+    st->total_frames = total_frames;
+    _tts_res_reset(&st->r1);
+    _tts_res_reset(&st->r2);
+    _tts_res_reset(&st->r3);
+    _tts_res_reset(&st->rn);
+
+    st->cur_f1   = 500.0f;
+    st->cur_f2   = 1500.0f;
+    st->cur_f3   = 2500.0f;
+    st->lfsr     = 0xACE1BEEF;
+    st->last_f1  = -1.0f;
+    st->last_f2  = -1.0f;
+    st->last_f3  = -1.0f;
+    st->last_bw1 = -1.0f;
+    st->last_bw2 = -1.0f;
+    st->last_bw3 = -1.0f;
+    st->active   = true;
+    st->done     = false;
+    return true;
+}
+
+//# Synthesize up to max_samples of an active tts_stream_t; returns true once all samples finish.
+bool tts_stream_step(tts_stream_t *st, u32 max_samples)
+{
+    if (!st || !st->pcm || !st->active)
+    {
+        return (st && st->done);
+    }
+
+    f32 fs           = (f32)SEA_TTS_RATE_HZ;
+    f32 inv_fs       = 1.0f / fs;
+    f32 inv_total    = 1.0f / (f32)st->total_frames;
+    f32 inv_042      = 1.0f / 0.42f;
+    f32 inv_016      = 1.0f / 0.16f;
+    f32 inv_128      = 1.0f / 128.0f;
+    f32 inv_256      = 1.0f / 256.0f;
+    f32 ring_step    = st->ring_hz * inv_fs;
+    bool is_uncanny  = (st->cfg.voice_mode == SEA_TTS_VOICE_UNCANNY);
+    bool is_radio    = (st->cfg.voice_mode == SEA_TTS_VOICE_RADIO);
+    bool is_alien    = (st->cfg.voice_mode == SEA_TTS_VOICE_ALIEN);
+    f32 breath_k     = st->noise_mix * 0.25f;
+    f32 radio_stat_k = st->noise_mix * 0.38f;
+    f32 wn_scale     = 1.0f / 32768.0f;
+    u32 budget       = (max_samples > 0) ? max_samples : st->total_frames;
+    u32 done_now     = 0;
+
+    while (st->cur_p < st->ph_count && st->out_idx < st->total_frames && done_now < budget)
+    {
+        u32 p  = st->cur_p;
+        u32 nf = st->ph_frames[p];
+        if (nf == 0)
+        {
+            st->cur_p++;
+            st->cur_s = 0;
+            continue;
+        }
+
+        _tts_ph_spec_t sp;
+        _tts_ph_spec(st->phs[p], &sp);
+        if (st->cur_s == 0)
+        {
+            _tts_res_tune(&st->rn, sp.noise_fc, 650.0f, fs);
+        }
+
+        f32 inv_nf   = 1.0f / (f32)nf;
+        bool is_stop = (sp.is_stop != 0);
+        u32 s        = st->cur_s;
+
+        while (s < nf && st->out_idx < st->total_frames && done_now < budget)
+        {
+            /* Smooth coarticulation toward target phoneme every 64 samples (4 ms) */
+            if ((s & 63) == 0)
+            {
+                f32 alpha = 0.45f;
+                st->cur_f1 = st->cur_f1 + (sp.f1 - st->cur_f1) * alpha;
+                st->cur_f2 = st->cur_f2 + (sp.f2 - st->cur_f2) * alpha;
+                st->cur_f3 = st->cur_f3 + (sp.f3 - st->cur_f3) * alpha;
+                if (abs_f32(st->cur_f1 - st->last_f1) > 1.5f || abs_f32(sp.bw1 - st->last_bw1) > 1.5f)
+                {
+                    _tts_res_tune(&st->r1, st->cur_f1, sp.bw1, fs);
+                    st->last_f1  = st->cur_f1;
+                    st->last_bw1 = sp.bw1;
+                }
+                if (abs_f32(st->cur_f2 - st->last_f2) > 1.5f || abs_f32(sp.bw2 - st->last_bw2) > 1.5f)
+                {
+                    _tts_res_tune(&st->r2, st->cur_f2, sp.bw2, fs);
+                    st->last_f2  = st->cur_f2;
+                    st->last_bw2 = sp.bw2;
+                }
+                if (abs_f32(st->cur_f3 - st->last_f3) > 1.5f || abs_f32(sp.bw3 - st->last_bw3) > 1.5f)
+                {
+                    _tts_res_tune(&st->r3, st->cur_f3, sp.bw3, fs);
+                    st->last_f3  = st->cur_f3;
+                    st->last_bw3 = sp.bw3;
+                }
+            }
+
+            /* Stop-consonant closure -> burst envelope */
+            f32 v_tgt = sp.voiced;
+            f32 n_tgt = sp.noise;
+            if (is_stop)
+            {
+                f32 local_t = (f32)s * inv_nf;
+                if (local_t < 0.45f)
+                {
+                    v_tgt = v_tgt * 0.12f;
+                    n_tgt = 0.0f;
+                }
+                else if (local_t < 0.72f)
+                {
+                    n_tgt = n_tgt * 1.45f;
+                }
+                else
+                {
+                    n_tgt = n_tgt * 0.40f;
+                }
+            }
+
+            /* Soft edge envelope on pauses to avoid clicks */
+            st->cur_v = st->cur_v + (v_tgt - st->cur_v) * 0.08f;
+            st->cur_n = st->cur_n + (n_tgt - st->cur_n) * 0.12f;
+
+            /* Subtle natural pitch contour (uncanny flatter, question lifts slightly at end) */
+            f32 sent_t = (f32)st->out_idx * inv_total;
+            f32 contour = is_uncanny ? (1.0f - sent_t * 0.03f) : (1.0f - sent_t * 0.07f);
+            if (!is_uncanny && st->is_question && sent_t > 0.78f)
+            {
+                contour = contour + (sent_t - 0.78f) * 0.65f;
+            }
+
+            f32 f0_step = (st->pitch_hz * contour) * inv_fs;
+            st->glot_ph = st->glot_ph + f0_step;
+            if (st->glot_ph >= 1.0f)
+            {
+                st->glot_ph = st->glot_ph - 1.0f;
+            }
+
+            /* Glottal excitation: rounded Rosenberg-like pulse */
+            f32 glot = -0.35f;
+            if (st->glot_ph < 0.42f)
+            {
+                f32 u = st->glot_ph * inv_042;
+                glot = (3.0f * u * u - 2.0f * u * u * u) * 2.0f - 1.0f;
+            }
+            else if (st->glot_ph < 0.58f)
+            {
+                f32 u = (st->glot_ph - 0.42f) * inv_016;
+                glot = 1.0f - 2.0f * u;
+            }
+
+            /* Alien mode layers a subtle detuned sub-fifth harmonic */
+            if (is_alien)
+            {
+                st->glot_ph2 = st->glot_ph2 + f0_step * 0.667f;
+                if (st->glot_ph2 >= 1.0f)
+                {
+                    st->glot_ph2 = st->glot_ph2 - 1.0f;
+                }
+                f32 sub = (st->glot_ph2 < 0.5f) ? 0.45f : -0.45f;
+                glot = glot * 0.72f + sub * 0.28f;
+            }
+
+            /* 32-bit Galois LFSR white noise in [-1, 1] */
+            u32 lsb = st->lfsr & 1;
+            st->lfsr = st->lfsr >> 1;
+            if (lsb != 0)
+            {
+                st->lfsr = st->lfsr ^ 0xB4BCD35C;
+            }
+            f32 wn = ((f32)((i32)(st->lfsr & 0xFFFF) - 32768)) * wn_scale;
+
+            f32 exc_v = glot * st->cur_v + wn * (breath_k * st->cur_v);
+            f32 y1    = _tts_res_step(&st->r1, exc_v);
+            f32 y2    = _tts_res_step(&st->r2, exc_v);
+            f32 y3    = _tts_res_step(&st->r3, exc_v);
+            f32 yn    = _tts_res_step(&st->rn, wn * st->cur_n);
+
+            f32 sig = y1 * 0.58f + y2 * 0.34f + y3 * 0.18f + yn * 0.36f;
+
+            /* Voice mode DSP coloration */
+            if (is_radio)
+            {
+                /* AM bandpass (~380 Hz HP + ~2800 Hz LP) + soft overdrive + crackle */
+                f32 hp = 0.86f * (st->hp_prev_y + sig - st->hp_prev_x);
+                st->hp_prev_x = sig;
+                st->hp_prev_y = hp;
+                st->lp_prev   = st->lp_prev * 0.42f + hp * 0.58f;
+                f32 drv       = clamp_f32(st->lp_prev * 1.85f, -1.0f, 1.0f);
+                f32 soft      = drv - (drv * drv * drv) * 0.28f;
+                f32 stat      = wn * radio_stat_k;
+                if ((st->lfsr & 0x3FF) == 0)
+                {
+                    stat = stat + wn * 0.55f;
+                }
+                sig = soft * 0.85f + stat;
+            }
+            else if (is_alien)
+            {
+                st->ring_ph = st->ring_ph + ring_step;
+                if (st->ring_ph >= 1.0f)
+                {
+                    st->ring_ph = st->ring_ph - 1.0f;
+                }
+                f32 mod = 0.52f + 0.48f * sin_f32(st->ring_ph * TAU_F32);
+                sig = sig * mod;
+            }
+
+            /* Gentle fade-in (8 ms) & fade-out (16 ms) across full utterance */
+            f32 env = 1.0f;
+            if (st->out_idx < 128)
+            {
+                env = (f32)st->out_idx * inv_128;
+            }
+            else if (st->out_idx + 256 > st->total_frames)
+            {
+                env = (f32)(st->total_frames - st->out_idx) * inv_256;
+            }
+
+            i32 s16 = (i32)(clamp_f32(sig * env * 1.45f, -1.0f, 1.0f) * 26000.0f);
+            if (s16 > 32767)
+            {
+                s16 = 32767;
+            }
+            if (s16 < -32767)
+            {
+                s16 = -32767;
+            }
+            st->pcm[st->out_idx++] = (i16)s16;
+            s++;
+            done_now++;
+        }
+
+        if (s >= nf)
+        {
+            st->cur_p++;
+            st->cur_s = 0;
+        }
+        else
+        {
+            st->cur_s = s;
+        }
+    }
+
+    if (st->cur_p >= st->ph_count || st->out_idx >= st->total_frames)
+    {
+        st->active = false;
+        st->done   = true;
+        return true;
+    }
+    return false;
+}
+
+//# Synthesize ASCII English text into a mono 16 kHz i16 PCM aot_sound_t (caller frees with aot_sound_free).
+bool tts_synth(u8 *text, tts_params_t *params, aot_sound_t *out_snd)
+{
+    if (!text || !out_snd)
+    {
+        return false;
+    }
+
+    tts_stream_t st;
+    c::memset((u8 *)&st, 0, sizeof(tts_stream_t));
+    if (!tts_stream_begin(&st, text, params))
+    {
+        return false;
+    }
+    tts_stream_step(&st, st.total_frames);
+    bool ok = aot_sound_from_pcm(st.pcm, st.out_idx, SEA_TTS_RATE_HZ, 1, out_snd);
+    tts_stream_free(&st);
+    return ok;
+}
+
+/* ---- Safe Slot Recycling & Playback Helpers ---- */
+
+void _tts_stop_slot_voices(aot_mixer_t *mixer, aot_sound_t *slot)
+{
+    if (!mixer || !mixer->voices.slots || !slot)
+    {
+        return;
+    }
+    for (u32 i = 1; i < mixer->voices.top; i++)
+    {
+        if ((mixer->voices.gen[i] & 1) == 0)
+        {
+            continue;
+        }
+        aot_voice_t *v = (aot_voice_t *)pool_at(&mixer->voices, i);
+        if (v->snd == slot)
+        {
+            u64 vh = ((u64)mixer->voices.gen[i] << 32) | (u64)i;
+            pool_free(&mixer->voices, vh);
+        }
+    }
+}
+
+//# Free the fallback shared TTS sound slot cleanly (call on shutdown if owned_slot was omitted).
+void tts_shutdown(aot_mixer_t *mixer = (aot_mixer_t *)(0))
+{
+    if (mixer)
+    {
+        _tts_stop_slot_voices(mixer, &_tts_shared_slot);
+    }
+    aot_sound_free(&_tts_shared_slot);
+}
+
+//# Synthesize and immediately play text through an aot_mixer_t; recycles owned_slot cleanly (0 leaks).
+u64 tts_speak(aot_mixer_t *mixer, u8 *text, tts_params_t *params,
+              u32 gain_q8 = 210, i32 pan_q8 = 0, aot_sound_t *owned_slot = (aot_sound_t *)(0))
+{
+    if (!mixer || !text || text[0] == 0)
+    {
+        return 0;
+    }
+
+    aot_sound_t *slot = owned_slot ? owned_slot : &_tts_shared_slot;
+    _tts_stop_slot_voices(mixer, slot);
+    aot_sound_free(slot);
+
+    if (!tts_synth(text, params, slot))
+    {
+        return 0;
+    }
+    return mixer_play(mixer, slot, gain_q8, pan_q8, false, 0);
+}
+
+//# Synthesize and play text as a 3D positioned sound through sea::audio3d_t.
+u64 tts_speak_3d(audio3d_t *a3d, u8 *text, tts_params_t *params, vec3_f32_t pos,
+                 f32 min_d = 2.0f, f32 max_d = 35.0f, aot_sound_t *owned_slot = (aot_sound_t *)(0))
+{
+    if (!a3d || !a3d->mixer || !text || text[0] == 0)
+    {
+        return 0;
+    }
+
+    aot_sound_t *slot = owned_slot ? owned_slot : &_tts_shared_slot;
+    _tts_stop_slot_voices(a3d->mixer, slot);
+    aot_sound_free(slot);
+
+    if (!tts_synth(text, params, slot))
+    {
+        return 0;
+    }
+    return audio3d_play_at(a3d, slot, pos, min_d, max_d, 1.0f, 1.0f, false, 0);
+}
+
+} // namespace sea
+
+#endif

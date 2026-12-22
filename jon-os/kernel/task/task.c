@@ -29,6 +29,7 @@
 #include "dbg/debugger.h"
 #include "dbg.h"
 #include "../sys/plug.h"
+#include "../sys/hook.h"
 
 /* asm routines (context_switch.asm) */
 extern void context_switch(task_t *old_task, task_t *new_task);
@@ -236,8 +237,9 @@ static void _teardown_task_resources(task_t *t)
     /* (3) remove any software timers owned by this task */
     timer_remove_for_task(t->id);
 
-    /* (3b) detach any plugin vtables owned by this task before freeing JIT heap */
+    /* (3b) detach any plugin vtables & hook callbacks owned by this task before freeing JIT heap */
     plug_detach_for_task(t->id);
+    hook_detach_for_task(t->id);
 
     /* clear topbar event target if this task owned it */
     if (event_get_topbar_task() == t)
@@ -581,6 +583,16 @@ int task_create_with_path(const char *name, void (*entry)(void), const char *pat
     dbg_serial(name);
     dbg_serial("'\r\n");
 
+    if (hook_active(HOOK_TASK_CREATE))
+    {
+        hook_task_ev_t ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.task_id   = t->id;
+        ev.parent_id = current ? current->id : 0u;
+        strncpy(ev.name, t->name, sizeof(ev.name) - 1);
+        hook_emit(HOOK_TASK_CREATE, &ev);
+    }
+
     return (int)t->id;
 
 fail:
@@ -659,6 +671,27 @@ event_queue_t *task_events(void)
     return &current->events;
 }
 
+void task_check_sleepers(void)
+{
+    uint64_t now = pit_timestamp_us();
+    /* Wake deadline-sleeping tasks 1.5 ms ahead of deadline using calibrated TSC
+       wall-clock time (matching the 2 ms LAPIC tick cadence) so 60 FPS frame budgets
+       stay tight without pegging vCPU 0 in a 4-5 ms pause spin loop every frame. */
+    const uint64_t guard_us = 1500ULL;
+    task_t *t = kernel_task.next;
+    while (t && t != &kernel_task)
+    {
+        if (t->state == TASK_SLEEPING && t->sleep_deadline_us != 0)
+        {
+            if (now + guard_us >= t->sleep_deadline_us)
+            {
+                t->state = TASK_READY;
+            }
+        }
+        t = t->next;
+    }
+}
+
 void task_sleep_us(uint64_t us)
 {
     uint64_t deadline;
@@ -674,7 +707,12 @@ void task_sleep_us(uint64_t us)
     deadline = pit_timestamp_us() + us;
     unsigned long hz = pit_get_hz();
     uint64_t tick_us = hz ? (1000000ULL / hz) : 10000ULL;
-    uint32_t ticks = (us > tick_us + 1500ULL) ? (uint32_t)((us - 1500ULL) / tick_us) : 0;
+    const uint64_t guard_us = 1500ULL;
+    uint32_t ticks = (us > tick_us + guard_us) ? (uint32_t)((us - guard_us) / tick_us) : 0;
+    if (ticks == 0 && us > guard_us + 500ULL)
+    {
+        ticks = 1;
+    }
 
     current->sleep_deadline_us = deadline;
     cookie = current->sleep_cookie + 1;
@@ -696,6 +734,7 @@ void task_sleep_us(uint64_t us)
             cpu_restore_flags(flags);
             task_yield();
             current->state = TASK_RUNNING;
+            timer_remove_ctx(_sleep_timer_cb, (void *)(uintptr_t)packed);
         }
         else
         {
@@ -786,6 +825,18 @@ void task_crash(void)
         msg_post(t->parent, MSG_TASK_CRASHED, (i64)t->id, (i64)crash_info);
     }
 
+    if (hook_active(HOOK_TASK_CRASH))
+    {
+        hook_task_ev_t ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.task_id   = t->id;
+        ev.parent_id = t->parent ? t->parent->id : 0u;
+        ev.crash_rip = t->crash_rip;
+        ev.crash_vec = t->crash_vec;
+        strncpy(ev.name, t->name, sizeof(ev.name) - 1);
+        hook_emit(HOOK_TASK_CRASH, &ev);
+    }
+
     /* reuse task_exit -- it handles cascade kill, visual teardown, heap destroy */
     task_exit();
 }
@@ -798,6 +849,18 @@ void task_exit(void)
     _free_pending();
 
     task_t *dying = current;
+
+    if (hook_active(HOOK_TASK_EXIT))
+    {
+        hook_task_ev_t ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.task_id   = dying->id;
+        ev.parent_id = dying->parent ? dying->parent->id : 0u;
+        ev.crash_rip = dying->crash_rip;
+        ev.crash_vec = dying->crash_vec;
+        strncpy(ev.name, dying->name, sizeof(ev.name) - 1);
+        hook_emit(HOOK_TASK_EXIT, &ev);
+    }
 
     _task_reap_children_and_teardown(dying, "TASK:EXIT id=");
 
@@ -854,6 +917,16 @@ void task_kill(uint32_t target_id)
     if (!target || target == current || target->id == 0)
     {
         return;
+    }
+
+    if (hook_active(HOOK_TASK_EXIT))
+    {
+        hook_task_ev_t ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.task_id   = target->id;
+        ev.parent_id = target->parent ? target->parent->id : 0u;
+        strncpy(ev.name, target->name, sizeof(ev.name) - 1);
+        hook_emit(HOOK_TASK_EXIT, &ev);
     }
 
     _task_reap_children_and_teardown(target, "TASK:KILL id=");

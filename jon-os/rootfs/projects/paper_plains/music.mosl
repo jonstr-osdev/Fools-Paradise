@@ -1,0 +1,651 @@
+/*************************************************************************************//*
+/
+/  PAPER PLAINS — Generative Musical Tape-Chop Engine
+/   - Transforms short .wav BGM stems (especially bgm_liminal_dawn_chord.wav) into an
+/     endlessly evolving, deeply evocative PSX / Boards-of-Canada tape-chop soundtrack
+/   - 4 fixed reusable PCM chop buffers (zero per-frame heap churn, zero PMM leaks)
+/   - Combines:
+/       * Musical beat-grid slicing (1/8, 1/4, 1/2, 1-bar chops in-time)
+/       * Organic out-of-time rubato drift & emotional breathing silence gaps
+/       * Consonant musical pitch-ratio transpositions (root, -4th, -5th, -oct, +2nd, +4th)
+/       * Smooth raised-cosine / linear tape fade envelopes (zero clicks/pops)
+/       * Haunting reversed-PCM tape swells (Dusk, Night, Low Lucidity, Anomalies)
+/       * Multi-voice stereo echo layers + subtle cassette wow/flutter LFO
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_PP_MUSIC
+#define MOSL_PP_MUSIC
+
+#include "/lib/aot/mixer.mosl"
+#include "/lib/aot/assets.mosl"
+#include "/lib/sea/procgen.mosl"
+#include "/lib/sea/sky.mosl"
+#include "/projects/paper_plains/manifest.mosl"
+
+#define PP_MUS_SLOTS          4
+#define PP_MUS_MAX_FRAMES     77175   /* 3.50 s @ 22,050 Hz mono -> ~154 KiB per slot */
+
+#define PP_MUS_PHRASE_OPEN    0       /* Spaced nostalgic chords on beat 1 / 3 */
+#define PP_MUS_PHRASE_ECHO    1       /* In-time rhythmic syncopated echoes (L/R stereo) */
+#define PP_MUS_PHRASE_DRIFT   2       /* Out-of-time rubato liminal tape drift & swells */
+#define PP_MUS_PHRASE_BREATH  3       /* Quiet breathing space so returning chords hit hard */
+
+namespace pp
+{
+
+struct pp_mus_slot_t
+{
+    aot_sound_t snd;
+    u64         voice_h;
+    f32         base_pitch;
+    f32         wow_phase;
+    f32         wow_depth;
+    f32         rem_sec;
+};
+
+struct pp_music_t
+{
+    pp_mus_slot_t slots[PP_MUS_SLOTS];
+    u32           next_slot;
+    sea::rng_t    rng;
+
+    f32           beat_sec;       /* current musical quarter-note duration (~0.75 s = 80 BPM) */
+    f32           step_timer;     /* countdown to next musical chop trigger */
+    f32           phrase_timer;   /* countdown to next emotional phrase transition */
+    u32           phrase_kind;
+    u32           step_idx;
+    u32           last_mode;
+    f32           time_accum;
+    bool          initialized;
+    bool          muted;
+    u8            _pad[2];
+};
+
+/* ---- Lifecycle ---- */
+
+//# Initialize the generative musical tape-chop engine (allocates 4 fixed reusable PCM buffers).
+bool music_init(pp_music_t *mu, u64 seed = 0x19980614)
+{
+    if (!mu)
+    {
+        return false;
+    }
+    c::memset((u8 *)mu, 0, sizeof(pp_music_t));
+    sea::rng_seed(&mu->rng, seed, 0x4D555343);
+
+    for (u32 i = 0; i < PP_MUS_SLOTS; i++)
+    {
+        mu->slots[i].snd.pcm = (i16 *)c::malloc((u64)PP_MUS_MAX_FRAMES * 2);
+        if (!mu->slots[i].snd.pcm)
+        {
+            for (u32 j = 0; j < i; j++)
+            {
+                if (mu->slots[j].snd.pcm)
+                {
+                    c::free((u8 *)mu->slots[j].snd.pcm);
+                    mu->slots[j].snd.pcm = (i16 *)(0);
+                }
+            }
+            return false;
+        }
+        mu->slots[i].snd.frames   = 0;
+        mu->slots[i].snd.rate     = 22050;
+        mu->slots[i].snd.channels = 1;
+    }
+
+    mu->beat_sec     = 0.76f;   /* ~79 BPM nostalgic slow pulse */
+    mu->step_timer   = 0.45f;
+    mu->phrase_timer = 11.0f;
+    mu->phrase_kind  = PP_MUS_PHRASE_OPEN;
+    mu->last_mode    = 99;
+    mu->initialized  = true;
+    return true;
+}
+
+//# Stop all active chop voices cleanly without freeing reusable buffers.
+void music_stop_all(pp_music_t *mu, aot_mixer_t *mixer)
+{
+    if (!mu)
+    {
+        return;
+    }
+    for (u32 i = 0; i < PP_MUS_SLOTS; i++)
+    {
+        if (mixer && mu->slots[i].voice_h != 0)
+        {
+            mixer_stop(mixer, mu->slots[i].voice_h);
+        }
+        mu->slots[i].voice_h = 0;
+        mu->slots[i].rem_sec = 0.0f;
+    }
+}
+
+//# Stop all voices and free all fixed PCM chop buffers (zero PMM leaks).
+void music_shutdown(pp_music_t *mu, aot_mixer_t *mixer)
+{
+    if (!mu)
+    {
+        return;
+    }
+    music_stop_all(mu, mixer);
+    for (u32 i = 0; i < PP_MUS_SLOTS; i++)
+    {
+        if (mu->slots[i].snd.pcm)
+        {
+            c::free((u8 *)mu->slots[i].snd.pcm);
+            mu->slots[i].snd.pcm = (i16 *)(0);
+        }
+        mu->slots[i].snd.frames = 0;
+    }
+    mu->initialized = false;
+}
+
+/* ---- Internal PCM Slicing, Envelope & Harmonic Ratio Helpers ---- */
+
+aot_sound_t *_mus_pick_source(asset_mgr_t *am, u32 audio_mode, u32 mood,
+                              bool breach, bool threat_near, sea::rng_t *rng)
+{
+    if (!am)
+    {
+        return (aot_sound_t *)(0);
+    }
+    u8 *name = "bgm_liminal";
+    u32 r    = sea::rng_u32(rng) % 100;
+
+    if (audio_mode == PP_AUDIO_REACTIVE)
+    {
+        if (breach)
+        {
+            name = (r < 78) ? "bgm_breach" : "bgm_stealth";
+        }
+        else if (threat_near)
+        {
+            name = (r < 68) ? "bgm_stealth" : "bgm_liminal";
+        }
+        else
+        {
+            name = (r < 55) ? "bgm_liminal" : ((r < 85) ? "bgm_stealth" : "bgm_poem_cue");
+        }
+    }
+    else if (audio_mode == PP_AUDIO_DREAMY)
+    {
+        if (mood == PP_MOOD_XEROX || mood == PP_MOOD_ECLIPSE)
+        {
+            name = (r < 50) ? "bgm_liminal" : ((r < 80) ? "bgm_poem_cue" : "bgm_dreamy");
+        }
+        else
+        {
+            name = (r < 58) ? "bgm_dreamy" : ((r < 88) ? "bgm_liminal" : "bgm_poem_cue");
+        }
+    }
+    else
+    {
+        /* PP_AUDIO_LIMINAL: signature dawn_chord hero sample chopped with poem_cue & rare dreamy ghosts */
+        if (mood == PP_MOOD_NIGHT || mood == PP_MOOD_ECLIPSE || mood == PP_MOOD_XEROX)
+        {
+            name = (r < 58) ? "bgm_liminal" : ((r < 88) ? "bgm_poem_cue" : "bgm_stealth");
+        }
+        else if (mood == PP_MOOD_DUSK)
+        {
+            name = (r < 65) ? "bgm_liminal" : ((r < 85) ? "bgm_poem_cue" : "bgm_dreamy");
+        }
+        else
+        {
+            name = (r < 72) ? "bgm_liminal" : ((r < 88) ? "bgm_dreamy" : "bgm_poem_cue");
+        }
+    }
+
+    u64 ah = assets_id(am, name);
+    if (ah == 0)
+    {
+        ah = assets_id(am, "bgm_liminal");
+    }
+    return (ah != 0) ? assets_sound(am, ah) : (aot_sound_t *)(0);
+}
+
+f32 _mus_pick_pitch(u32 audio_mode, u32 mood, bool high_echo, sea::rng_t *rng)
+{
+    u32 r = sea::rng_u32(rng) % 100;
+    if (high_echo)
+    {
+        /* Shimmering upper harmonic ghost (fourth, fifth, or octave up) */
+        if (r < 42)
+        {
+            return 1.3348f; /* +5 semitones (perfect 4th) */
+        }
+        if (r < 78)
+        {
+            return 1.4983f; /* +7 semitones (perfect 5th) */
+        }
+        return 1.1225f;     /* +2 semitones (warm 9th shimmer) */
+    }
+
+    if (mood == PP_MOOD_XEROX || mood == PP_MOOD_ECLIPSE)
+    {
+        /* Uncanny detuned tape drops & deep fifths */
+        if (r < 28)
+        {
+            return 0.5000f; /* -1 octave half-speed */
+        }
+        if (r < 52)
+        {
+            return 0.6674f; /* -5th */
+        }
+        if (r < 72)
+        {
+            return 0.7071f; /* tritone ghost */
+        }
+        if (r < 88)
+        {
+            return 0.9439f; /* sagging tape flat */
+        }
+        return 1.0000f;
+    }
+
+    if (mood == PP_MOOD_NIGHT || mood == PP_MOOD_DUSK)
+    {
+        /* Warm bittersweet fourths, fifths, and deep half-speed tape chords */
+        if (r < 30)
+        {
+            return 1.0000f;
+        }
+        if (r < 54)
+        {
+            return 0.7492f; /* -4th */
+        }
+        if (r < 74)
+        {
+            return 0.6674f; /* -5th */
+        }
+        if (r < 88)
+        {
+            return 0.5000f; /* -1 octave */
+        }
+        return 0.8909f;     /* -2 semitones melancholic */
+    }
+
+    /* Morning Dream-Saturday: nostalgic root, fourth, fifth, gentle +2 lift & warm half-speed */
+    if (audio_mode == PP_AUDIO_DREAMY && r >= 82)
+    {
+        return 1.1225f;
+    }
+    if (r < 38)
+    {
+        return 1.0000f;
+    }
+    if (r < 62)
+    {
+        return 0.7492f;
+    }
+    if (r < 78)
+    {
+        return 0.8909f;
+    }
+    if (r < 90)
+    {
+        return 0.6674f;
+    }
+    return 0.5000f;
+}
+
+//# Copy a musical slice from src into a reusable chop slot with smooth de-click fade envelope & optional reverse.
+bool _mus_fire_chop(pp_music_t *mu, aot_mixer_t *mixer, aot_sound_t *src,
+                    f32 start_frac, f32 dur_sec, f32 pitch, f32 gain, i32 pan_q8,
+                    bool reverse, f32 atk_frac, f32 rel_frac, f32 wow_depth)
+{
+    if (!mu || !mu->initialized || !mixer || !src || !src->pcm || src->frames < 512 || src->rate == 0)
+    {
+        return false;
+    }
+
+    /* Pick oldest / free chop slot */
+    u32 idx = mu->next_slot % PP_MUS_SLOTS;
+    for (u32 i = 0; i < PP_MUS_SLOTS; i++)
+    {
+        u32 cand = (mu->next_slot + i) % PP_MUS_SLOTS;
+        if (mu->slots[cand].voice_h == 0 || mu->slots[cand].rem_sec <= 0.05f)
+        {
+            idx = cand;
+            break;
+        }
+    }
+    mu->next_slot = (idx + 1) % PP_MUS_SLOTS;
+
+    pp_mus_slot_t *sl = &mu->slots[idx];
+    if (sl->voice_h != 0)
+    {
+        mixer_stop(mixer, sl->voice_h);
+        sl->voice_h = 0;
+    }
+
+    u32 n_frames = (u32)(dur_sec * (f32)src->rate);
+    if (n_frames < 1024)
+    {
+        n_frames = 1024;
+    }
+    if (n_frames > PP_MUS_MAX_FRAMES)
+    {
+        n_frames = PP_MUS_MAX_FRAMES;
+    }
+    if (n_frames > src->frames)
+    {
+        n_frames = src->frames;
+    }
+
+    u32 max_start = (src->frames > n_frames) ? (src->frames - n_frames) : 0;
+    u32 start_f   = (u32)(clamp_f32(start_frac, 0.0f, 0.99f) * (f32)max_start);
+    u32 ch        = (src->channels > 0) ? (u32)src->channels : 1;
+
+    u32 atk_n = (u32)((f32)n_frames * clamp_f32(atk_frac, 0.02f, 0.65f));
+    u32 rel_n = (u32)((f32)n_frames * clamp_f32(rel_frac, 0.06f, 0.70f));
+    if (atk_n < 180)
+    {
+        atk_n = 180;
+    }
+    if (rel_n < 320)
+    {
+        rel_n = 320;
+    }
+    if (atk_n + rel_n > n_frames)
+    {
+        atk_n = n_frames / 3;
+        rel_n = n_frames - atk_n;
+    }
+
+    i16 *dst = sl->snd.pcm;
+    i16 *sp  = src->pcm;
+    u32  sus_end = n_frames - rel_n;
+    f32  inv_atk = (atk_n > 0) ? (1.0f / (f32)atk_n) : 1.0f;
+    f32  inv_rel = (rel_n > 0) ? (1.0f / (f32)rel_n) : 1.0f;
+
+    /* 1. Attack fade-in (smoothstep, zero clicks) */
+    for (u32 i = 0; i < atk_n; i++)
+    {
+        u32 si  = reverse ? (start_f + (n_frames - 1 - i)) : (start_f + i);
+        f32 t   = (f32)i * inv_atk;
+        f32 env = t * t * (3.0f - 2.0f * t);
+        i32 out_s = (i32)((f32)sp[si * ch] * env);
+        dst[i] = (i16)out_s;
+    }
+
+    /* 2. Flat sustain body (fast memcpy for forward mono, pure integer copy otherwise) */
+    if (sus_end > atk_n)
+    {
+        if (!reverse && ch == 1)
+        {
+            c::memcpy((u8 *)&dst[atk_n], (u8 *)&sp[start_f + atk_n], (u64)(sus_end - atk_n) * 2);
+        }
+        else if (!reverse)
+        {
+            for (u32 i = atk_n; i < sus_end; i++)
+            {
+                dst[i] = sp[(start_f + i) * ch];
+            }
+        }
+        else
+        {
+            for (u32 i = atk_n; i < sus_end; i++)
+            {
+                dst[i] = sp[(start_f + (n_frames - 1 - i)) * ch];
+            }
+        }
+    }
+
+    /* 3. Release fade-out (smoothstep, zero clicks) */
+    for (u32 i = sus_end; i < n_frames; i++)
+    {
+        u32 si  = reverse ? (start_f + (n_frames - 1 - i)) : (start_f + i);
+        f32 t   = (f32)(n_frames - 1 - i) * inv_rel;
+        f32 env = t * t * (3.0f - 2.0f * t);
+        i32 out_s = (i32)((f32)sp[si * ch] * env);
+        dst[i] = (i16)out_s;
+    }
+
+    sl->snd.frames   = n_frames;
+    sl->snd.rate     = src->rate;
+    sl->snd.channels = 1;
+
+    u32 gq8 = (u32)clamp_f32(gain * 256.0f, 12.0f, 256.0f);
+    u64 vh  = mixer_play(mixer, &sl->snd, gq8, pan_q8, false, 0);
+    if (vh == 0)
+    {
+        return false;
+    }
+    f32 p_clamped = clamp_f32(pitch, 0.35f, 2.0f);
+    mixer_voice_set_pitch(mixer, vh, p_clamped);
+
+    sl->voice_h    = vh;
+    sl->base_pitch = p_clamped;
+    sl->wow_phase  = sea::rng_range_f32(&mu->rng, 0.0f, TAU_F32);
+    sl->wow_depth  = wow_depth;
+    sl->rem_sec    = ((f32)n_frames / (f32)src->rate) / p_clamped;
+    return true;
+}
+
+/* ---- Story Stinger & Per-Frame Generative Update ---- */
+
+//# Trigger an evocative musical reversed/harmonic chop stinger for story milestones or poem discoveries.
+void music_trigger_stinger(pp_music_t *mu, aot_mixer_t *mixer, asset_mgr_t *am, bool reverse_swell = true)
+{
+    if (!mu || !mu->initialized || !mixer || !am || mu->muted)
+    {
+        return;
+    }
+    u64 ah = assets_id(am, "bgm_poem_cue");
+    if (ah == 0)
+    {
+        ah = assets_id(am, "bgm_liminal");
+    }
+    aot_sound_t *src = (ah != 0) ? assets_sound(am, ah) : (aot_sound_t *)(0);
+    if (!src)
+    {
+        return;
+    }
+    _mus_fire_chop(mu, mixer, src, 0.12f, 2.4f, reverse_swell ? 0.75f : 1.0f, 0.42f, 0,
+                   reverse_swell, reverse_swell ? 0.55f : 0.12f, 0.35f, 0.006f);
+}
+
+//# Advance the generative musical chopper each frame (beat-grid + organic rubato + wow/flutter).
+void music_update(pp_music_t *mu, aot_mixer_t *mixer, asset_mgr_t *am,
+                  u32 audio_mode, u32 mood, bool breach, bool vacuum_silence,
+                  bool threat_near, f32 dt)
+{
+    if (!mu || !mu->initialized || !mixer || dt <= 0.0f)
+    {
+        return;
+    }
+
+    /* Diegetic Only or Seam-Weaver Vacuum Silence -> gently clear all music voices */
+    bool should_mute = vacuum_silence || (audio_mode == PP_AUDIO_DIEGETIC);
+    if (should_mute)
+    {
+        if (!mu->muted)
+        {
+            music_stop_all(mu, mixer);
+            mu->muted = true;
+        }
+        return;
+    }
+    if (mu->muted || audio_mode != mu->last_mode)
+    {
+        mu->muted       = false;
+        mu->last_mode   = audio_mode;
+        mu->step_timer  = 0.25f;
+        mu->phrase_kind = (audio_mode == PP_AUDIO_DREAMY) ? PP_MUS_PHRASE_ECHO : PP_MUS_PHRASE_OPEN;
+        mu->phrase_timer = 10.0f;
+    }
+
+    mu->time_accum = mu->time_accum + dt;
+
+    /* 1. Update live cassette wow/flutter pitch LFO on active voices */
+    for (u32 i = 0; i < PP_MUS_SLOTS; i++)
+    {
+        pp_mus_slot_t *sl = &mu->slots[i];
+        if (sl->voice_h == 0)
+        {
+            continue;
+        }
+        sl->rem_sec = sl->rem_sec - dt;
+        if (sl->rem_sec <= 0.0f)
+        {
+            sl->voice_h = 0;
+            sl->rem_sec = 0.0f;
+            continue;
+        }
+        if (sl->wow_depth > 0.0001f)
+        {
+            sl->wow_phase = sl->wow_phase + dt * 1.65f;
+            f32 bend = 1.0f + sin_f32(sl->wow_phase) * sl->wow_depth;
+            mixer_voice_set_pitch(mixer, sl->voice_h, sl->base_pitch * bend);
+        }
+    }
+
+    /* 2. Evolve emotional phrase arc every 8..16 seconds */
+    mu->phrase_timer = mu->phrase_timer - dt;
+    if (mu->phrase_timer <= 0.0f)
+    {
+        u32 pr = sea::rng_u32(&mu->rng) % 100;
+        if (audio_mode == PP_AUDIO_REACTIVE && (breach || threat_near))
+        {
+            mu->phrase_kind  = (pr < 65) ? PP_MUS_PHRASE_ECHO : PP_MUS_PHRASE_DRIFT;
+            mu->phrase_timer = sea::rng_range_f32(&mu->rng, 7.0f, 12.0f);
+        }
+        else if (audio_mode == PP_AUDIO_DREAMY)
+        {
+            mu->phrase_kind  = (pr < 45) ? PP_MUS_PHRASE_ECHO
+                             : ((pr < 78) ? PP_MUS_PHRASE_OPEN
+                             : ((pr < 92) ? PP_MUS_PHRASE_DRIFT : PP_MUS_PHRASE_BREATH));
+            mu->phrase_timer = sea::rng_range_f32(&mu->rng, 9.0f, 15.0f);
+        }
+        else
+        {
+            /* Liminal default: deliberate alternation between open nostalgia, echo, rubato drift & silence */
+            mu->phrase_kind  = (pr < 34) ? PP_MUS_PHRASE_OPEN
+                             : ((pr < 58) ? PP_MUS_PHRASE_ECHO
+                             : ((pr < 80) ? PP_MUS_PHRASE_DRIFT : PP_MUS_PHRASE_BREATH));
+            mu->phrase_timer = (mu->phrase_kind == PP_MUS_PHRASE_BREATH)
+                             ? sea::rng_range_f32(&mu->rng, 3.2f, 6.2f)
+                             : sea::rng_range_f32(&mu->rng, 9.0f, 16.0f);
+        }
+    }
+
+    /* Tempo shifts organically by mode & threat */
+    mu->beat_sec = breach ? 0.52f : ((audio_mode == PP_AUDIO_DREAMY) ? 0.72f : 0.78f);
+
+    /* 3. Fire next musical chop when beat/rubato timer elapses */
+    mu->step_timer = mu->step_timer - dt;
+    if (mu->step_timer > 0.0f)
+    {
+        return;
+    }
+
+    mu->step_idx++;
+    if (mu->phrase_kind == PP_MUS_PHRASE_BREATH)
+    {
+        /* Let the quiet Saturday world breathe; only a very rare distant harmonic whisper */
+        if ((sea::rng_u32(&mu->rng) % 100) < 28)
+        {
+            aot_sound_t *wsrc = _mus_pick_source(am, audio_mode, mood, breach, threat_near, &mu->rng);
+            if (wsrc)
+            {
+                f32 wp  = _mus_pick_pitch(audio_mode, mood, true, &mu->rng);
+                i32 pan = (i32)sea::rng_range_f32(&mu->rng, -150.0f, 150.0f);
+                _mus_fire_chop(mu, mixer, wsrc, sea::rng_range_f32(&mu->rng, 0.1f, 0.75f),
+                               1.6f, wp, 0.14f, pan, true, 0.50f, 0.40f, 0.008f);
+            }
+        }
+        mu->step_timer = sea::rng_range_f32(&mu->rng, 2.2f, 3.8f);
+        return;
+    }
+
+    aot_sound_t *src = _mus_pick_source(am, audio_mode, mood, breach, threat_near, &mu->rng);
+    if (!src)
+    {
+        mu->step_timer = 1.0f;
+        return;
+    }
+
+    /* Quantize slice start onto an 8-slice musical bar grid (with occasional off-grid rubato start) */
+    u32 slice_idx  = sea::rng_u32(&mu->rng) % 8;
+    f32 start_frac = (f32)slice_idx * 0.125f;
+    if (mu->phrase_kind == PP_MUS_PHRASE_DRIFT)
+    {
+        start_frac = clamp_f32(start_frac + sea::rng_range_f32(&mu->rng, -0.05f, 0.07f), 0.0f, 0.88f);
+    }
+
+    bool rev = false;
+    u32 rev_chance = (mood == PP_MOOD_XEROX || mood == PP_MOOD_ECLIPSE) ? 34
+                   : ((mu->phrase_kind == PP_MUS_PHRASE_DRIFT) ? 26 : 10);
+    if ((sea::rng_u32(&mu->rng) % 100) < rev_chance)
+    {
+        rev = true;
+    }
+
+    f32 wow = (mood == PP_MOOD_XEROX) ? 0.011f : ((audio_mode == PP_AUDIO_DREAMY) ? 0.005f : 0.0035f);
+    f32 base_gain = (audio_mode == PP_AUDIO_DREAMY) ? 0.42f : (breach ? 0.50f : 0.34f);
+
+    if (mu->phrase_kind == PP_MUS_PHRASE_ECHO)
+    {
+        /* In-time rhythmic chopped phrasing: crisp 1-beat or 1.5-beat slice + optional stereo echo layer */
+        f32 mult   = ((mu->step_idx & 3) == 0) ? 2.0f : (((mu->step_idx & 1) == 0) ? 1.0f : 0.75f);
+        f32 dur    = mu->beat_sec * mult;
+        f32 pitch  = _mus_pick_pitch(audio_mode, mood, false, &mu->rng);
+        i32 pan    = ((mu->step_idx & 1) == 0) ? -48 : 48;
+        _mus_fire_chop(mu, mixer, src, start_frac, dur, pitch, base_gain, pan,
+                       rev, rev ? 0.45f : 0.08f, 0.35f, wow);
+
+        /* Soft opposing stereo harmonic ghost on every other bar */
+        if ((mu->step_idx % 3) == 0)
+        {
+            f32 hp = _mus_pick_pitch(audio_mode, mood, true, &mu->rng);
+            _mus_fire_chop(mu, mixer, src, clamp_f32(start_frac + 0.125f, 0.0f, 0.85f),
+                           mu->beat_sec * 1.5f, hp, base_gain * 0.42f, -pan * 2,
+                           false, 0.20f, 0.48f, wow * 1.4f);
+        }
+
+        /* Lock tightly to beat grid (0.5, 1.0, or 1.5 beats) */
+        u32 gr = sea::rng_u32(&mu->rng) % 4;
+        f32 grid_beats = (gr == 0) ? 0.5f : ((gr == 1) ? 1.0f : ((gr == 2) ? 1.5f : 2.0f));
+        mu->step_timer = mu->beat_sec * grid_beats;
+    }
+    else if (mu->phrase_kind == PP_MUS_PHRASE_DRIFT)
+    {
+        /* Out-of-time liminal rubato: stretched swells, unpredictable gaps, backwards tape ghosts */
+        f32 dur   = sea::rng_range_f32(&mu->rng, 1.4f, 3.2f);
+        f32 pitch = _mus_pick_pitch(audio_mode, mood, false, &mu->rng);
+        i32 pan   = (i32)sea::rng_range_f32(&mu->rng, -135.0f, 135.0f);
+        _mus_fire_chop(mu, mixer, src, start_frac, dur, pitch, base_gain * 0.92f, pan,
+                       rev, rev ? 0.55f : 0.25f, 0.42f, wow * 1.6f);
+
+        /* Intentionally off-grid human/tape timing */
+        mu->step_timer = sea::rng_range_f32(&mu->rng, mu->beat_sec * 1.35f, mu->beat_sec * 4.4f);
+    }
+    else
+    {
+        /* PP_MUS_PHRASE_OPEN: spacious, aching 2-bar chord chops with soft answering fifth */
+        f32 dur   = mu->beat_sec * ((sea::rng_u32(&mu->rng) & 1) ? 3.0f : 2.0f);
+        f32 pitch = _mus_pick_pitch(audio_mode, mood, false, &mu->rng);
+        i32 pan   = (i32)sea::rng_range_f32(&mu->rng, -64.0f, 64.0f);
+        _mus_fire_chop(mu, mixer, src, start_frac, dur, pitch, base_gain, pan,
+                       rev, rev ? 0.50f : 0.16f, 0.45f, wow);
+
+        /* Occasional gentle high answer chop */
+        if ((sea::rng_u32(&mu->rng) % 100) < 40)
+        {
+            f32 hp = _mus_pick_pitch(audio_mode, mood, true, &mu->rng);
+            _mus_fire_chop(mu, mixer, src, ((f32)((slice_idx + 3) % 8)) * 0.125f,
+                           mu->beat_sec * 1.75f, hp, base_gain * 0.36f, -pan * 2,
+                           false, 0.24f, 0.50f, wow);
+        }
+
+        /* Mix of crisp 2-beat/4-beat timing and slight organic rubato breath */
+        f32 rubato = sea::rng_range_f32(&mu->rng, -0.08f, 0.35f);
+        f32 beats  = ((mu->step_idx & 1) == 0) ? 2.0f : 3.0f;
+        mu->step_timer = max_f32(0.55f, mu->beat_sec * beats + rubato);
+    }
+}
+
+} // namespace pp
+
+#endif

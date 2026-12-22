@@ -1,0 +1,2601 @@
+#ifndef MOSL_GPU_GEN9_3D
+#define MOSL_GPU_GEN9_3D
+
+// gpu/gen9_3d.mosl -- Intel Gen9 (Skylake HD 520) Render Command Streamer (RCS0),
+//                     MOCS/L3/URB setup, Tile-Y Depth helpers, 8 MiB Geometry/Constant
+//                     DMA Arena, and bit-exact 3DSTATE_* / 3DPRIMITIVE / PIPE_CONTROL
+//                     packet builders in 100% pure MOSL.
+//
+// DMA region budget (well below TASK_MAX_DMA_REGIONS = 32):
+//   1. Single 160-page (640 KiB) contiguous RCS0 state slab:
+//      RCS0 ring + HWSP + Instruction Heap + Dynamic State + Surface State + Batch Ring.
+//   2. Single 2048-page (8 MiB) contiguous Geometry & Constant DMA Arena:
+//      - 6 MiB Static VBO Cache (coalescing free-list keyed by (mesh_ptr, mesh_version))
+//      - 2 MiB Double-Buffered Per-Frame Dynamic Ring (2 x 1 MiB halves for transient quads,
+//        uniform/material/light constant blocks, and 4x128 bone matrix textures).
+//      Works identically on T470 hardware AND in QEMU SIM-3D mode (CPU scratch backing).
+//
+// Direct VRAM & Display Engine safety invariant:
+//   - NEVER touches Display Engine MMIO (0x40000..0x7FFFF).
+//   - Hang recovery resets ONLY GRDOM_RENDER (bit 1 of GEN6_GDRST), never full-GT.
+//   - Windowed render targets use Linear TILING_NONE (64B-aligned pitch) with MOCS WB/LLC;
+//     live VBE VRAM (GGTT 0) uses MOCS UC (index 0) so Display Engine reads coherent RAM.
+
+#include "/lib/gpu.mosl"
+#include "/lib/gpu/eu.mosl"
+
+// Gen9 Skylake MOCS, L3 & Hang Telemetry MMIO offsets (Render power domain)
+#define GEN9_RCS_ACTHD_UDW      0x0000205C  // Active Head Pointer Upper 32 bits
+#define GEN9_RCS_IPEHR          0x00002068  // Instruction Parser Error Header Register
+#define GEN9_L3CNTLREG          0x00007034  // L3 Cache Partition Control
+#define GEN9_LNCFCMOCS_BASE     0x0000B020  // L3CC MOCS pairs
+#define GEN9_GFX_MOCS_BASE      0x0000C800  // Render Engine MOCS table
+
+// Skylake MOCS Table Values (matches Linux i915 intel_mocs.c)
+#define GEN9_MOCS_IDX_UC        0           // Uncached (safe for VBE VRAM GGTT 0)
+#define GEN9_MOCS_IDX_PTE       1           // Defer to GGTT PTE
+#define GEN9_MOCS_IDX_WB        2           // WB + LLC + L3 (coherent WB RAM canvases & VBOs)
+
+#define GEN9_MOCS_VAL_UC        0x00000009  // LE_1_UC | TC_LLC_ELLC
+#define GEN9_MOCS_VAL_PTE       0x00000038  // LE_PAGETABLE | TC_LLC_ELLC | LRUM=3
+#define GEN9_MOCS_VAL_WB        0x0000003B  // LE_3_WB | TC_LLC_ELLC | LRUM=3
+#define GEN9_L3CC_UC_WB_PAIR    0x00300010  // low16=UC(0x10), high16=WB(0x30)
+#define GEN9_L3CC_WB_WB_PAIR    0x00300030  // low16=WB(0x30), high16=WB(0x30)
+
+// Skylake GT2 L3CNTLREG partition: URB=32 ways, RO/DC=48 ways, SLM=0 (valid 3D partition)
+#define GEN9_L3CNTLREG_3D_VAL   0x80000140
+
+// Single contiguous RCS0 DMA Slab layout (512 pages = 2 MiB = 1 DMA region)
+//   Surface State uses 8 x 64 KiB banks so every 16-bit Binding Table offset stays
+//   strictly < 64 KiB per Skylake PRM Vol 2a while supporting 2500+ draws/frame.
+#define GEN9_RCS_SLAB_PAGES     512
+#define GEN9_RCS_SLAB_BYTES     (GEN9_RCS_SLAB_PAGES * 4096)
+
+#define GEN9_OFF_RING           0x00000     // 16 KiB   (4 pg)   RCS0 ring buffer
+#define GEN9_OFF_HWSP           0x04000     // 4 KiB    (1 pg)   RCS0 HW Status Page
+#define GEN9_OFF_INST_HEAP      0x05000     // 128 KiB  (32 pg)  EU Shader Instruction Heap
+#define GEN9_OFF_DYN_STATE      0x25000     // 256 KiB  (64 pg)  Dynamic State Ring (VP/Blend/Sampler)
+#define GEN9_OFF_SURF_STATE     0x65000     // 512 KiB  (128 pg) 8 x 64 KiB Surface State Banks
+#define GEN9_OFF_BATCH_RING     0xE5000     // 1132 KiB (283 pg) Transient Command Batch Ring
+
+#define GEN9_INST_HEAP_BYTES    0x20000     // 128 KiB
+#define GEN9_DYN_STATE_BYTES    0x40000     // 256 KiB
+#define GEN9_SURF_BANK_BYTES    0x10000     // 64 KiB per 16-bit PRM-safe Surface State bank
+#define GEN9_SURF_BANK_COUNT    8           // 8 banks = 512 KiB total banked Surface State
+#define GEN9_SURF_STATE_BYTES   GEN9_SURF_BANK_BYTES
+#define GEN9_BATCH_RING_BYTES   0x11B000    // 1132 KiB (289,792 DWords)
+
+// RAM-adaptive single contiguous Geometry & Constant DMA Arena (1 DMA region)
+//   - T460 8 GB HW: up to 64 MiB (48 MiB Static VBO + 2 x 8 MiB Dynamic Ring)
+//   - QEMU SIM-3D:  up to 16 MiB (12 MiB Static VBO + 2 x 2 MiB Dynamic Ring)
+//   - Floor tier:          8 MiB ( 6 MiB Static VBO + 2 x 1 MiB Dynamic Ring)
+#define GEN9_GEO_ARENA_PAGES        2048
+#define GEN9_GEO_ARENA_PAGES_SIM    4096
+#define GEN9_GEO_ARENA_PAGES_MAX    16384
+#define GEN9_GEO_ARENA_BYTES        (GEN9_GEO_ARENA_PAGES * 4096)
+#define GEN9_GEO_STATIC_BYTES       0x00600000
+#define GEN9_GEO_DYN_TOTAL_BYTES    0x00200000
+#define GEN9_GEO_DYN_HALF_BYTES     0x00100000
+#define GEN9_VBO_MAX_SPANS          512
+#define GEN9_VBO_MAX_ENTRIES        512
+
+// Gen9 MI & 3D Command Opcodes
+#define GEN9_MI_LRI_1           0x11000001  // MI_LOAD_REGISTER_IMM (1 reg/val pair = 3 DWords)
+#define GEN9_MI_BATCH_START     0x18800001  // MI_BATCH_BUFFER_START (64-bit, GGTT bit 8 = 0, privileged, 3 DWords)
+#define GEN9_MI_BATCH_END       0x05000000  // MI_BATCH_BUFFER_END
+
+#define GEN9_PIPELINE_SELECT_3D 0x69040300  // Gen9 masked PIPELINE_SELECT: mask=3<<8, 3D=0
+#define GEN9_STATE_BASE_ADDR    0x61010011  // STATE_BASE_ADDRESS (19 DWords, len = 17 = 0x11)
+#define GEN9_PIPE_CONTROL_CMD   0x7A000004  // PIPE_CONTROL (6 DWords, len = 4)
+
+// PIPE_CONTROL DW1 control bits (Gen9 PRM Vol 2a)
+#define GEN9_PC_DEPTH_FLUSH     0x00000001  // bit 0: Depth Cache Flush
+#define GEN9_PC_STALL_AT_SCORE  0x00000002  // bit 1: Stall at Pixel Scoreboard
+#define GEN9_PC_STATE_INVAL     0x00000004  // bit 2: State Cache Invalidation
+#define GEN9_PC_CONST_INVAL     0x00000008  // bit 3: Constant Cache Invalidation
+#define GEN9_PC_VF_INVAL        0x00000010  // bit 4: VF Cache Invalidation
+#define GEN9_PC_DC_FLUSH        0x00000020  // bit 5: DC Flush Enable
+#define GEN9_PC_TEX_INVAL       0x00000400  // bit 10: Texture Cache Invalidation
+#define GEN9_PC_INST_INVAL      0x00000800  // bit 11: Instruction Cache Invalidate
+#define GEN9_PC_RT_FLUSH        0x00001000  // bit 12: Render Target Cache Flush
+#define GEN9_PC_POST_SYNC_IMM   0x00004000  // bits [15:14] = 01b: Write Immediate Data
+#define GEN9_PC_TLB_INVAL       0x00040000  // bit 18: TLB Invalidate
+#define GEN9_PC_CS_STALL        0x00100000  // bit 20: Command Streamer Stall
+#define GEN9_PC_USE_GGTT        0x01000000  // bit 24: Destination Address Type = GGTT
+
+// 3DSTATE Pipelined Command Headers (Skylake PRM Vol 2a / Vol 7)
+#define GEN9_3DSTATE_CLEAR_PARAMS   0x78040001  // 3 DWords
+#define GEN9_3DSTATE_DEPTH_BUF      0x78050006  // 8 DWords
+#define GEN9_3DSTATE_STENCIL_BUF    0x78060003  // 5 DWords
+#define GEN9_3DSTATE_HIER_DEPTH_BUF 0x78070003  // 5 DWords
+#define GEN9_3DSTATE_VERTEX_BUFS    0x78080003  // 1 + 4*N DWords (N=1 -> len=3, 5 DWs)
+#define GEN9_3DSTATE_VERTEX_ELEMS   0x78090000  // base + (2*N - 1) DWords
+#define GEN9_3DSTATE_VF_STATS       0x680B0000  // 1 DWord
+#define GEN9_3DSTATE_VF             0x780C0000  // 2 DWords
+#define GEN9_3DSTATE_MULTISAMPLE    0x780D0000  // 2 DWords
+#define GEN9_3DSTATE_CC_PTRS        0x780E0000  // 2 DWords
+#define GEN9_3DSTATE_SCISSOR_PTRS   0x780F0000  // 2 DWords
+#define GEN9_3DSTATE_VS             0x78100007  // 9 DWords
+#define GEN9_3DSTATE_GS             0x78110008  // 10 DWords
+#define GEN9_3DSTATE_CLIP           0x78120002  // 4 DWords
+#define GEN9_3DSTATE_SF             0x78130002  // 4 DWords
+#define GEN9_3DSTATE_WM             0x78140000  // 2 DWords
+#define GEN9_3DSTATE_CONSTANT_VS    0x78150009  // 11 DWords
+#define GEN9_3DSTATE_CONSTANT_PS    0x78170009  // 11 DWords
+#define GEN9_3DSTATE_SAMPLE_MASK    0x78180000  // 2 DWords
+#define GEN9_3DSTATE_HS             0x781B0007  // 9 DWords
+#define GEN9_3DSTATE_TE             0x781C0002  // 4 DWords
+#define GEN9_3DSTATE_DS             0x781D0009  // 11 DWords
+#define GEN9_3DSTATE_STREAMOUT      0x781E0003  // 5 DWords
+#define GEN9_3DSTATE_SBE            0x781F0004  // 6 DWords (Gen9)
+#define GEN9_3DSTATE_PS             0x7820000A  // 12 DWords (Gen9)
+#define GEN9_3DSTATE_VP_SF_CLIP     0x78210000  // 2 DWords
+#define GEN9_3DSTATE_VP_CC          0x78230000  // 2 DWords
+#define GEN9_3DSTATE_BLEND_PTRS     0x78240000  // 2 DWords
+#define GEN9_3DSTATE_BT_VS          0x78260000  // 2 DWords (Binding Table Pointers VS)
+#define GEN9_3DSTATE_BT_PS          0x782A0000  // 2 DWords (Binding Table Pointers PS)
+#define GEN9_3DSTATE_SAMPLER_VS     0x782B0000  // 2 DWords (Sampler State Pointers VS)
+#define GEN9_3DSTATE_SAMPLER_PS     0x782F0000  // 2 DWords (Sampler State Pointers PS)
+#define GEN9_3DSTATE_URB_VS         0x78300000  // 2 DWords
+#define GEN9_3DSTATE_URB_HS         0x78310000  // 2 DWords
+#define GEN9_3DSTATE_URB_DS         0x78320000  // 2 DWords
+#define GEN9_3DSTATE_URB_GS         0x78330000  // 2 DWords
+#define GEN9_3DSTATE_VF_SGVS        0x78490000  // 2 DWords (System Generated Values Setup)
+#define GEN9_3DSTATE_VF_INSTANCING  0x784A0001  // 3 DWords (Per-VE Instancing Control)
+#define GEN9_3DSTATE_VF_TOPOLOGY    0x784B0000  // 2 DWords (Primitive Topology Type)
+#define GEN9_3DSTATE_PS_BLEND       0x784D0000  // 2 DWords
+#define GEN9_3DSTATE_WM_DEPTH       0x784E0001  // 3 DWords (WM_DEPTH_STENCIL)
+#define GEN9_3DSTATE_PS_EXTRA       0x784F0000  // 2 DWords
+#define GEN9_3DSTATE_RASTER         0x78500003  // 5 DWords
+#define GEN9_3DSTATE_SBE_SWIZ       0x78510009  // 11 DWords (SBE Attribute Swizzle)
+#define GEN9_3DSTATE_PUSH_ALLOC_VS  0x79120000  // 2 DWords
+#define GEN9_3DSTATE_PUSH_ALLOC_HS  0x79130000  // 2 DWords
+#define GEN9_3DSTATE_PUSH_ALLOC_DS  0x79140000  // 2 DWords
+#define GEN9_3DSTATE_PUSH_ALLOC_GS  0x79150000  // 2 DWords
+#define GEN9_3DSTATE_PUSH_ALLOC_PS  0x79160000  // 2 DWords
+#define GEN9_3DPRIMITIVE_CMD        0x7B000005  // 7 DWords (Gen8/Gen9)
+
+// Primitive Topology Types (3DSTATE_VF_TOPOLOGY DW1)
+#define GEN9_PRIM_TRILIST           0x04
+#define GEN9_PRIM_RECTLIST          0x06
+
+// 3DSTATE_RASTER DW1 [17:16] Cull Modes (Skylake PRM Vol 2a)
+#define GEN9_CULL_BOTH              0
+#define GEN9_CULL_NONE              1
+#define GEN9_CULL_FRONT             2
+#define GEN9_CULL_BACK              3
+
+// 3DSTATE_WM_DEPTH_STENCIL DW1 [7:5] Compare Functions (Skylake PRM Vol 2b 3D_Compare_Function)
+#define GEN9_CMP_ALWAYS             0
+#define GEN9_CMP_NEVER              1
+#define GEN9_CMP_LESS               2
+#define GEN9_CMP_EQUAL              3
+#define GEN9_CMP_LEQUAL             4
+#define GEN9_CMP_GREATER            5
+#define GEN9_CMP_NOTEQUAL           6
+#define GEN9_CMP_GEQUAL             7
+
+// SAMPLER_STATE DW3 Address Control Modes (Skylake PRM Vol 2d TEXCOORDMODE)
+#define GEN9_TEXCOORD_WRAP          0
+#define GEN9_TEXCOORD_MIRROR        1
+#define GEN9_TEXCOORD_CLAMP         2
+#define GEN9_TEXCOORD_CUBE          3
+#define GEN9_TEXCOORD_CLAMP_BORDER  4
+
+// SAMPLER_STATE DW1 [3:1] Shadow Prefilter Ops (Skylake PRM Vol 2d PREFILTEROP)
+// Note: Hardware evaluates (texel OP ref) ? 0.0 : 1.0, so PREFILTEROP_LESS (2)
+// yields 1.0 when (ref <= texel), matching OpenGL/Sea LEQUAL shadow visibility!
+#define GEN9_PREFILTER_ALWAYS       0
+#define GEN9_PREFILTER_NEVER        1
+#define GEN9_PREFILTER_LESS         2
+#define GEN9_PREFILTER_EQUAL        3
+#define GEN9_PREFILTER_LEQUAL       4
+#define GEN9_PREFILTER_GREATER      5
+#define GEN9_PREFILTER_NOTEQUAL     6
+#define GEN9_PREFILTER_GEQUAL       7
+
+// BLEND_STATE / 3DSTATE_PS_BLEND High-Level Modes & Hardware Blend Factors
+#define GEN9_BLEND_OPAQUE           0
+#define GEN9_BLEND_CUTOUT           1
+#define GEN9_BLEND_ALPHA            2
+#define GEN9_BLEND_ADDITIVE         3
+
+#define GEN9_BLENDFACTOR_ONE            0x01
+#define GEN9_BLENDFACTOR_SRC_ALPHA      0x04
+#define GEN9_BLENDFACTOR_ZERO           0x11
+#define GEN9_BLENDFACTOR_INV_SRC_ALPHA  0x14
+#define GEN9_BLENDFUNC_ADD              0
+
+// VERTEX_ELEMENT_STATE DW1 Component Controls (Skylake PRM Vol 2d VFCOMP)
+#define GEN9_VFCOMP_NOSTORE         0
+#define GEN9_VFCOMP_STORE_SRC       1
+#define GEN9_VFCOMP_STORE_0         2
+#define GEN9_VFCOMP_STORE_1_FP      3
+#define GEN9_VFCOMP_STORE_1_INT     4
+
+// Surface Types & Formats (Skylake PRM Vol 2d / Intel ISL verified encodings)
+#define GEN9_SURFTYPE_1D                0
+#define GEN9_SURFTYPE_2D                1
+#define GEN9_SURFTYPE_3D                2
+#define GEN9_SURFTYPE_CUBE              3
+#define GEN9_SURFTYPE_BUFFER            4
+#define GEN9_SURFTYPE_NULL              7
+
+#define GEN9_FMT_R32G32B32A32_FLOAT     0x000   // 128-bit vec4 f32 (vertex attr / bone tex / UBO)
+#define GEN9_FMT_R32G32B32_FLOAT        0x040   // 96-bit vec3 f32 (vertex position / normal)
+#define GEN9_FMT_R16G16B16A16_UNORM     0x080   // 64-bit u16[4] normalized (skinned bone weights)
+#define GEN9_FMT_R16G16B16A16_FLOAT     0x084   // 64-bit RGBA16F linear HDR color & bloom targets
+#define GEN9_FMT_R32G32_FLOAT           0x085   // 64-bit vec2 f32 (vertex UV)
+#define GEN9_FMT_B8G8R8A8_UNORM         0x0C0   // 32-bit native jon-os ARGB8888 linear canvas
+#define GEN9_FMT_B8G8R8A8_UNORM_SRGB    0x0C1   // 32-bit sRGB BGRA8
+#define GEN9_FMT_R8G8B8A8_UNORM         0x0C7   // 32-bit RGBA8 UNORM
+#define GEN9_FMT_R8G8B8A8_UINT          0x0CB   // 32-bit u8[4] uint (skinned bone joint indices)
+#define GEN9_FMT_R32_FLOAT              0x0D8   // 32-bit R32_FLOAT (readable Tile-Y shadow map)
+#define GEN9_FMT_R8_UNORM               0x140   // 8-bit single channel
+#define GEN9_FMT_RAW                    0x1FF   // Raw untyped byte-addressed buffer
+
+#define GEN9_DEPTH_FMT_D32_FLOAT        1       // 3DSTATE_DEPTH_BUFFER D32_FLOAT
+#define GEN9_TILE_NONE                  0       // Linear (color RTs, textures, buffers)
+#define GEN9_TILE_Y                     3       // Mandatory for Gen9 Depth & Shadow Surfaces
+
+namespace gpu_3d
+{
+
+struct rcs_state_t
+{
+    u8  inited;
+    u8  hw_ready;
+    u8  mocs_loaded;
+    u8  _pad0;
+    u8 *slab_cpu;
+    u32 slab_ggtt_pg;
+    u32 slab_ggtt_cnt;
+    u64 slab_ggtt_base;     // GGTT base of Inst/Dyn/Surf/Batch sub-arenas
+    u32 *ring_cpu;
+    u32 *hwsp_cpu;
+    u32 ring_tail;
+    u32 ring_head;
+    u32 next_seqno;
+    u32 last_seqno;
+    u32 inst_cursor;        // bump offset inside 128 KiB Instruction Heap (64B aligned)
+    u32 dyn_cursor;         // per-frame bump offset inside 256 KiB Dynamic State Ring
+    u32 surf_cursor;        // per-frame bump offset inside active 64 KiB Surface State Bank
+    u32 surf_bank;          // active 64 KiB Surface State bank index [0..GEN9_SURF_BANK_COUNT-1]
+    u32 surf_bank_gen;      // monotonic generation bumped on frame begin & bank rollover
+    u32 batch_cursor;       // per-frame bump offset inside 1132 KiB Batch Ring
+    u64 stat_batches;
+    u64 stat_draws;
+    u64 stat_syncs;
+};
+
+// Scratch/live command batch builder (works identically on T470 RCS0 and QEMU SIM-3D)
+struct batch_t
+{
+    u32 *dwords;
+    u32  count;
+    u32  cap;
+    u64  ggtt_base;
+    u32  draw_calls;
+    u8   overflow;
+    u8   _pad[3];
+};
+
+// Standard Rigid Hardware Vertex Layout (64 bytes, 16-byte aligned, 5 Vertex Elements)
+//   VE0: offset  0  R32G32B32_FLOAT     (px, py, pz)
+//   VE1: offset 12  R32G32B32_FLOAT     (nx, ny, nz)
+//   VE2: offset 24  R32G32_FLOAT        (u, v)
+//   VE3: offset 32  R32G32B32A32_FLOAT  (r, g, b, a)
+//   VE4: offset 48  R32G32B32A32_FLOAT  (tx, ty, tz, tw)
+struct hw_vtx_t
+{
+    f32 px;
+    f32 py;
+    f32 pz;
+    f32 nx;
+    f32 ny;
+    f32 nz;
+    f32 u;
+    f32 v;
+    f32 r;
+    f32 g;
+    f32 b;
+    f32 a;
+    f32 tx;
+    f32 ty;
+    f32 tz;
+    f32 tw;
+};
+
+// Skinned Hardware Vertex Layout (80 bytes, 16-byte aligned, 7 Vertex Elements)
+//   VE0..VE4: identical to hw_vtx_t (bytes 0..63)
+//   VE5: offset 64  R8G8B8A8_UINT       (j0, j1, j2, j3)
+//   VE6: offset 68  R16G16B16A16_UNORM  (w0, w1, w2, w3 normalized 0..65535 -> 0..1)
+struct hw_skin_vtx_t
+{
+    f32 px;
+    f32 py;
+    f32 pz;
+    f32 nx;
+    f32 ny;
+    f32 nz;
+    f32 u;
+    f32 v;
+    f32 r;
+    f32 g;
+    f32 b;
+    f32 a;
+    f32 tx;
+    f32 ty;
+    f32 tz;
+    f32 tw;
+    u8  j0;
+    u8  j1;
+    u8  j2;
+    u8  j3;
+    u16 w0;
+    u16 w1;
+    u16 w2;
+    u16 w3;
+    u32 _pad;
+};
+
+// Generic Vertex Element descriptor for encode_vertex_elements()
+struct ve_desc_t
+{
+    u32 vb_idx;
+    u32 fmt;
+    u32 src_off;
+    u8  c0;
+    u8  c1;
+    u8  c2;
+    u8  c3;
+};
+
+// Coalescing free-span descriptor inside 6 MiB Static VBO Cache
+struct vbo_span_t
+{
+    u32 offset;
+    u32 size;
+};
+
+// Cached static mesh VBO record keyed by (mesh_ptr, mesh_version)
+struct vbo_entry_t
+{
+    u8  in_use;
+    u8  skinned;            // 0 = 64B hw_vtx_t, 1 = 80B hw_skin_vtx_t
+    u16 _pad;
+    u64 mesh_ptr;           // opaque sea::mesh_t * key
+    u32 mesh_version;       // monotonic mesh geometry version
+    u32 offset;             // byte offset within [0 .. GEN9_GEO_STATIC_BYTES)
+    u32 alloc_bytes;        // 64B-aligned byte span size
+    u32 vert_count;
+    u32 vtx_stride;         // 64 or 80
+    u32 last_used_frame;
+    u8 *cpu_ptr;
+    u64 ggtt_addr;
+};
+
+// Dedicated RAM-Adaptive Geometry & Constant DMA Arena (1 DMA allocation + 1 GGTT mapping)
+struct geo_arena_t
+{
+    u8          inited;
+    u8          dyn_half;           // 0 or 1 (double-buffered dynamic halves)
+    u16         _pad;
+    u8         *arena_cpu;          // single contiguous DMA allocation (8..64 MiB)
+    u32         arena_pages;        // actual allocated 4 KiB pages
+    u32         arena_bytes;        // actual allocated bytes (arena_pages * 4096)
+    u32         static_bytes;       // 3/4 static VBO cache size
+    u32         dyn_half_bytes;     // 1/8 per-frame dynamic half-ring size
+    u32         arena_ggtt_pg;
+    u32         arena_ggtt_cnt;
+    u64         arena_ggtt;         // base GGTT address of geometry arena
+    u32         dyn_cursor;         // bump offset inside active dynamic half [0..dyn_half_bytes)
+    u32         frame_seq;          // monotonic frame counter for VBO LRU eviction
+    u32         span_count;
+    u32         static_live_bytes;
+    u32         entry_count;
+    u32         _pad2;
+    vbo_span_t  spans[GEN9_VBO_MAX_SPANS];
+    vbo_entry_t entries[GEN9_VBO_MAX_ENTRIES];
+};
+
+rcs_state_t _rcs;
+geo_arena_t _geo;
+
+inline u32 _f32_bits(f32 v)
+{
+    return *(u32 *)&v;
+}
+
+// ---- Alignment & Tile-Y Depth Helpers (Gen9 PRM Mandatory Constraints) ----
+
+//# Round a 32bpp linear color render target stride up to Gen9's 64-byte (16-pixel) requirement.
+u32 align_rt_stride_px(u32 w)
+{
+    return (w + 15) & (~15);
+}
+
+//# Compute Gen9 mandatory Tile-Y depth buffer pitch in bytes (128-byte tile width alignment).
+u32 depth_tiley_pitch(u32 w)
+{
+    u32 raw = w * 4;
+    return (raw + 127) & (~127);
+}
+
+//# Compute Gen9 mandatory Tile-Y depth buffer padded height in rows (32-row tile height alignment).
+u32 depth_tiley_height(u32 h)
+{
+    return (h + 31) & (~31);
+}
+
+//# Compute total byte size of a Gen9 Tile-Y D32_FLOAT depth buffer for dimensions (w x h).
+u64 depth_tiley_bytes(u32 w, u32 h)
+{
+    return (u64)depth_tiley_pitch(w) * (u64)depth_tiley_height(h);
+}
+
+// ---- Pure Gen9 3D Packet Encoders (Bit-Verified & Unit-Testable in QEMU) ----
+
+//# Encode a Gen9 6-DWord PIPE_CONTROL command with optional flushes, invalidations, and Post-Sync seqno.
+//#   DW0: 0x7A000004 (len=4 -> 6 DWords)
+//#   DW1: GEN9_PC_* flush/stall/invalidation/post-sync flags
+//#   DW2..DW3: 64-bit GGTT address for Post-Sync immediate write (QWord/DWord aligned)
+//#   DW4..DW5: 64-bit immediate payload (seqno)
+u32 encode_pipe_control(u32 *out, u32 flags, u64 ggtt_addr, u32 imm_lo, u32 imm_hi)
+{
+    out[0] = GEN9_PIPE_CONTROL_CMD;
+    out[1] = flags;
+    out[2] = (u32)(ggtt_addr & 0xFFFFFFFC);
+    out[3] = (u32)((ggtt_addr >> 32) & 0xFFFF);
+    out[4] = imm_lo;
+    out[5] = imm_hi;
+    return 6;
+}
+
+//# Encode a Gen9 masked PIPELINE_SELECT (3D = 0, GPGPU = 2).
+//#   DW0: [31:16]=0x6904 | [9:8]=3 (PipelineSelection mask) | [1:0]=pipe_sel
+u32 encode_pipeline_select(u32 *out, u32 pipe_sel)
+{
+    out[0] = 0x69040300 | (pipe_sel & 0x03);
+    return 1;
+}
+
+//# Encode MI_LOAD_REGISTER_IMM (1 MMIO register + value, 3 DWords + MI_NOOP pad = 4 DWords).
+u32 encode_mi_lri(u32 *out, u32 reg_off, u32 val)
+{
+    out[0] = GEN9_MI_LRI_1;
+    out[1] = reg_off & 0x007FFFFC;
+    out[2] = val;
+    out[3] = GPU_MI_NOOP;
+    return 4;
+}
+
+//# Encode a Skylake Gen9 7-bit MOCS field (bits [6:1] = table index, bit 0 = MBZ).
+inline u32 encode_mocs7(u32 mocs_idx)
+{
+    return (mocs_idx & 0x3F) << 1;
+}
+
+//# Encode Gen9 19-DWord STATE_BASE_ADDRESS (0x61010011) setting all 5 GPU base pointers & bounds.
+u32 encode_state_base_address(u32 *out,
+                              u64 general_ggtt, u32 general_pages,
+                              u64 surface_ggtt,
+                              u64 dynamic_ggtt, u32 dynamic_pages,
+                              u64 indirect_ggtt, u32 indirect_pages,
+                              u64 inst_ggtt, u32 inst_pages,
+                              u32 mocs_idx)
+{
+    u32 mocs_field = encode_mocs7(mocs_idx) << 4;
+    out[0]  = GEN9_STATE_BASE_ADDR;
+    out[1]  = ((u32)(general_ggtt & 0xFFFFF000)) | mocs_field | 1; // Modify Enable = 1
+    out[2]  = (u32)((general_ggtt >> 32) & 0xFFFF);
+    out[3]  = mocs_field;                                          // Stateless MOCS
+    out[4]  = ((u32)(surface_ggtt & 0xFFFFF000)) | mocs_field | 1;
+    out[5]  = (u32)((surface_ggtt >> 32) & 0xFFFF);
+    out[6]  = ((u32)(dynamic_ggtt & 0xFFFFF000)) | mocs_field | 1;
+    out[7]  = (u32)((dynamic_ggtt >> 32) & 0xFFFF);
+    out[8]  = ((u32)(indirect_ggtt & 0xFFFFF000)) | mocs_field | 1;
+    out[9]  = (u32)((indirect_ggtt >> 32) & 0xFFFF);
+    out[10] = ((u32)(inst_ggtt & 0xFFFFF000)) | mocs_field | 1;
+    out[11] = (u32)((inst_ggtt >> 32) & 0xFFFF);
+    out[12] = ((general_pages  & 0xFFFFF) << 12) | 1;
+    out[13] = ((dynamic_pages  & 0xFFFFF) << 12) | 1;
+    out[14] = ((indirect_pages & 0xFFFFF) << 12) | 1;
+    out[15] = ((inst_pages     & 0xFFFFF) << 12) | 1;
+    out[16] = 0;                                                   // Bindless Surface Base Lo
+    out[17] = 0;                                                   // Bindless Surface Base Hi
+    out[18] = 0;                                                   // Bindless Surface Size
+    return 19;
+}
+
+//# Encode a Surface-State-only STATE_BASE_ADDRESS update (ModifyEnable=1 ONLY on DW4 Surface Base).
+//# Preserves all previously bound Dynamic State pointers (VP, Scissor, Blend, CC, Sampler) on bank rollover.
+u32 encode_state_base_address_surf_only(u32 *out, u64 surface_ggtt, u32 mocs_idx)
+{
+    for (u32 i = 0; i < 19; i++)
+    {
+        out[i] = 0;
+    }
+    u32 mocs_field = encode_mocs7(mocs_idx) << 4;
+    out[0] = GEN9_STATE_BASE_ADDR;
+    out[3] = mocs_field;
+    out[4] = ((u32)(surface_ggtt & 0xFFFFF000)) | mocs_field | 1;
+    out[5] = (u32)((surface_ggtt >> 32) & 0xFFFF);
+    return 19;
+}
+
+//# Encode a Gen9 16-DWord (64-byte) RENDER_SURFACE_STATE descriptor for a 2D surface.
+//# Supports B8G8R8A8_UNORM (0x0C0), R16G16B16A16_FLOAT (0x084), R32_FLOAT (0x0D8),
+//# R32G32B32A32_FLOAT (0x000), R8_UNORM (0x140), Linear (0) and Tile-Y (3).
+//# Use GEN9_MOCS_IDX_UC (0) for live VBE VRAM (GGTT 0) and GEN9_MOCS_IDX_WB (2) for WB RAM.
+u32 encode_render_surface_state(u32 *out, u64 ggtt_addr, u32 w, u32 h, u32 pitch_bytes,
+                                u32 fmt, u32 tiling, u32 mocs_idx)
+{
+    for (u32 i = 0; i < 16; i++)
+    {
+        out[i] = 0;
+    }
+
+    u32 w_m1 = (w > 0) ? (w - 1) : 0;
+    u32 h_m1 = (h > 0) ? (h - 1) : 0;
+    u32 p_m1 = (pitch_bytes > 0) ? (pitch_bytes - 1) : 0;
+
+    // DW0: SurfaceType [31:29]=2D | SurfaceFormat [26:18] | HAlign [17:16]=1 | VAlign [15:14]=1 | TileMode [13:12]
+    out[0] = ((u32)GEN9_SURFTYPE_2D << 29)
+           | ((fmt & 0x1FF) << 18)
+           | (1 << 16)
+           | (1 << 14)
+           | ((tiling & 0x03) << 12);
+
+    // DW1: MOCS [30:24] (7-bit field: index << 1, bit 0 MBZ)
+    out[1] = encode_mocs7(mocs_idx) << 24;
+
+    // DW2: Height-1 [29:16] | Width-1 [13:0]
+    out[2] = ((h_m1 & 0x3FFF) << 16) | (w_m1 & 0x3FFF);
+
+    // DW3: Surface Pitch-1 [17:0]
+    out[3] = p_m1 & 0x3FFFF;
+
+    // DW7: Shader Channel Select (R=4, G=5, B=6, A=7)
+    out[7] = (4 << 25) | (5 << 22) | (6 << 19) | (7 << 16);
+
+    // DW8..DW9: 64-bit Surface Base Address in GGTT
+    out[8] = (u32)(ggtt_addr & 0xFFFFFFFF);
+    out[9] = (u32)((ggtt_addr >> 32) & 0xFFFF);
+    return 16;
+}
+
+//# Encode a Gen9 16-DWord (64-byte) RENDER_SURFACE_STATE descriptor for a 1D Buffer
+//# (GEN9_SURFTYPE_BUFFER = 4), used for pull constant UBOs, light arrays, palette LUTs,
+//# and GI probe tables read via SFID_DP_CONST OWord Block Read or typed buffer messages.
+//#
+//# Skylake PRM Vol 2d SURFTYPE_BUFFER element count split (n_m1 = num_elements - 1):
+//#   DW0: [31:29]=4 (BUFFER) | [26:18]=SurfaceFormat (R32G32B32A32_FLOAT=0x000 or RAW=0x1FF) | [13:12]=0 (LINEAR)
+//#   DW1: [30:24]=MOCS (GEN9_MOCS_IDX_WB = 2)
+//#   DW2: [29:16]=n_m1[20:7] (Height) | [6:0]=n_m1[6:0] (Width)
+//#   DW3: [31:21]=n_m1[30:21] (Depth) | [17:0]=elem_stride_bytes - 1 (SurfacePitch)
+//#   DW7: Shader Channel Select RGBA (4,5,6,7)
+//#   DW8..DW9: 64-bit GGTT base address
+u32 encode_buffer_surface_state(u32 *out, u64 ggtt_addr, u32 num_elements, u32 elem_stride_bytes,
+                                u32 fmt = GEN9_FMT_R32G32B32A32_FLOAT, u32 mocs_idx = GEN9_MOCS_IDX_WB)
+{
+    for (u32 i = 0; i < 16; i++)
+    {
+        out[i] = 0;
+    }
+
+    u32 n_m1 = (num_elements > 0) ? (num_elements - 1) : 0;
+    u32 s_m1 = (elem_stride_bytes > 0) ? (elem_stride_bytes - 1) : 0;
+
+    out[0] = ((u32)GEN9_SURFTYPE_BUFFER << 29)
+           | ((fmt & 0x1FF) << 18);
+    out[1] = encode_mocs7(mocs_idx) << 24;
+    out[2] = (((n_m1 >> 7) & 0x3FFF) << 16)
+           | (n_m1 & 0x7F);
+    out[3] = (((n_m1 >> 21) & 0x3FF) << 21)
+           | (s_m1 & 0x3FFFF);
+    out[7] = (4 << 25) | (5 << 22) | (6 << 19) | (7 << 16);
+    out[8] = (u32)(ggtt_addr & 0xFFFFFFFF);
+    out[9] = (u32)((ggtt_addr >> 32) & 0xFFFF);
+    return 16;
+}
+
+//# Encode a Gen9 4-DWord (16-byte) SAMPLER_STATE descriptor (Skylake PRM Vol 2d).
+//#   DW0: [21:20]=MipFilter (0=NONE) | [19:17]=MagFilter | [16:14]=MinFilter (0=NEAREST, 1=LINEAR)
+//#   DW1: [31:20]=MinLOD (0) | [19:8]=MaxLOD (0) | [3:1]=ShadowFunction (0)
+//#   DW2: IndirectStatePointer (64B-aligned Border Color offset in Dynamic State Base)
+//#   DW3: [8:6]=TCX | [5:3]=TCY | [2:0]=TCZ (0=WRAP, 2=CLAMP, 4=CLAMP_BORDER; NEVER 1=MIRROR!)
+u32 encode_sampler_state(u32 *out, bool linear_filter, bool wrap_uv,
+                         bool clamp_border = false, u32 border_color_off = 0)
+{
+    u32 filt = linear_filter ? 1 : 0;
+    u32 addr = GEN9_TEXCOORD_CLAMP;
+    if (clamp_border)
+    {
+        addr = GEN9_TEXCOORD_CLAMP_BORDER;
+    }
+    else if (wrap_uv)
+    {
+        addr = GEN9_TEXCOORD_WRAP;
+    }
+
+    out[0] = (filt << 17) | (filt << 14);
+    out[1] = 0;
+    out[2] = border_color_off & 0xFFFFFFC0;
+    out[3] = (addr << 6) | (addr << 3) | addr;
+    return 4;
+}
+
+//# Encode a Gen9 4-DWord (16-byte) Shadow Comparison SAMPLER_STATE for hardware 2x2 PCF!
+//#   DW0: MagFilter=LINEAR (1<<17) | MinFilter=LINEAR (1<<14) -> 2x2 PCF bilinear compare
+//#   DW1: [3:1]=ShadowFunction (default GEN9_PREFILTER_LESS=2 -> ref <= texel yields 1.0 lit!)
+//#   DW2: 64B-aligned border_color_off in Dynamic State Base (border=1.0 -> lit outside frustum)
+//#   DW3: TCX/TCY/TCZ = GEN9_TEXCOORD_CLAMP_BORDER (4)
+u32 encode_shadow_sampler_state(u32 *out, u32 border_color_off = 0, u32 shadow_func = GEN9_PREFILTER_LESS)
+{
+    u32 addr = GEN9_TEXCOORD_CLAMP_BORDER;
+    out[0] = (1 << 17) | (1 << 14);
+    out[1] = (shadow_func & 0x07) << 1;
+    out[2] = border_color_off & 0xFFFFFFC0;
+    out[3] = (addr << 6) | (addr << 3) | addr;
+    return 4;
+}
+
+//# Encode Gen9 8-DWord 3DSTATE_DEPTH_BUFFER (MANDATORY Tile-Y layout per Gen9 PRM!).
+u32 encode_depth_buffer(u32 *out, u64 ggtt_addr, u32 w, u32 h, bool enable_write)
+{
+    u32 pitch = depth_tiley_pitch(w);
+    u32 w_m1  = (w > 0) ? (w - 1) : 0;
+    u32 h_m1  = (h > 0) ? (h - 1) : 0;
+    u32 p_m1  = (pitch > 0) ? (pitch - 1) : 0;
+
+    out[0] = GEN9_3DSTATE_DEPTH_BUF;
+    // DW1: SurfaceType=2D [31:29] | DepthWrite [28] | Format=D32_FLOAT [20:18] | Pitch-1 [17:0]
+    out[1] = ((u32)GEN9_SURFTYPE_2D << 29)
+           | (enable_write ? (1 << 28) : 0)
+           | ((u32)GEN9_DEPTH_FMT_D32_FLOAT << 18)
+           | (p_m1 & 0x3FFFF);
+    out[2] = (u32)(ggtt_addr & 0xFFFFFFC0);
+    out[3] = (u32)((ggtt_addr >> 32) & 0xFFFF);
+    // DW4: Height-1 [31:18] | Width-1 [17:4]
+    out[4] = ((h_m1 & 0x3FFF) << 18) | ((w_m1 & 0x3FFF) << 4);
+    out[5] = 0;
+    out[6] = encode_mocs7(GEN9_MOCS_IDX_WB);
+    out[7] = 0;
+    return 8;
+}
+
+//# Encode a disabled 3DSTATE_DEPTH_BUFFER (SURFTYPE_NULL) for fullscreen post-process passes.
+u32 encode_depth_buffer_null(u32 *out)
+{
+    out[0] = GEN9_3DSTATE_DEPTH_BUF;
+    out[1] = ((u32)GEN9_SURFTYPE_NULL << 29) | ((u32)GEN9_DEPTH_FMT_D32_FLOAT << 18);
+    out[2] = 0;
+    out[3] = 0;
+    out[4] = 0;
+    out[5] = 0;
+    out[6] = 0;
+    out[7] = 0;
+    return 8;
+}
+
+//# Encode Gen9 9-DWord 3DSTATE_VS (Vertex Shader stage, Skylake PRM Vol 2a).
+//#   DW0: 0x78100007 (len=7 -> 9 DWords)
+//#   DW1..DW2: 64B-aligned KernelStartPointer relative to Instruction Base
+//#   DW3: [29:27]=SamplerCount | [25:18]=BindingTableEntryCount (NO bogus grf_blocks in [3:0]!)
+//#   DW6: [24:20]=DispatchGRFStartReg (default 2: r0=hdr, r1=URB handles, r2+=VEs) | [16:11]=URBEntryReadLength
+//#   DW7: [31:23]=MaxThreads-1 (31 -> 32) | [2]=SIMD8DispatchEnable | [0]=Enable
+//#   Note: _unused_grf_blocks is retained solely for call-site compatibility and ignored.
+u32 encode_3dstate_vs(u32 *out, u32 inst_off, u32 _unused_grf_blocks, u32 urb_read_len, bool enabled,
+                      u32 binding_count = 0, u32 sampler_count = 0, u32 start_grf = 2)
+{
+    for (u32 i = 0; i < 9; i++)
+    {
+        out[i] = 0;
+    }
+    out[0] = GEN9_3DSTATE_VS;
+    out[1] = inst_off & 0xFFFFFFC0;
+    out[2] = 0;
+    out[3] = ((sampler_count & 0x07) << 27) | ((binding_count & 0xFF) << 18);
+    out[4] = 0;
+    out[5] = 0;
+    out[6] = ((start_grf & 0x1F) << 20) | ((urb_read_len & 0x3F) << 11);
+    out[7] = (31 << 23) | (enabled ? ((1 << 2) | 1) : 0);
+    out[8] = 0;
+    return 9;
+}
+
+//# Encode Gen9 6-DWord 3DSTATE_SBE (Setup Backend: maps VS URB outputs to PS GRF plane inputs).
+//#   DW0: 0x781F0004 (6 DWords)
+//#   DW1: [29]=ForceURBReadLen | [28]=ForceURBReadOff | [27:22]=NumOutputs | [15:11]=ReadLen | [10:5]=ReadOff
+//#   DW4: AttributeActiveComponentFormat[0..15]  (2 bits/attr: 3 = ACTIVE_COMPONENT_XYZW)
+//#   DW5: AttributeActiveComponentFormat[16..31] (2 bits/attr: 3 = ACTIVE_COMPONENT_XYZW)
+//#   Note: urb_read_offset=1 skips 16B Vertex Header (OWord 0) + 16B ClipPos (OWord 1) = 1 32B pair.
+u32 encode_3dstate_sbe(u32 *out, u32 attr_count, u32 urb_read_offset)
+{
+    u32 read_len = (attr_count + 1) >> 1;
+    if (read_len == 0)
+    {
+        read_len = 1;
+    }
+
+    u32 active_lo = 0;
+    u32 active_hi = 0;
+    u32 n_attrs = (attr_count <= 32) ? attr_count : 32;
+    for (u32 i = 0; i < n_attrs; i++)
+    {
+        if (i < 16)
+        {
+            active_lo = active_lo | ((u32)0x03 << (i * 2));
+        }
+        else
+        {
+            active_hi = active_hi | ((u32)0x03 << ((i - 16) * 2));
+        }
+    }
+
+    out[0] = GEN9_3DSTATE_SBE;
+    out[1] = (1 << 29) | (1 << 28)
+           | ((attr_count & 0x3F) << 22)
+           | ((read_len & 0x1F) << 11)
+           | ((urb_read_offset & 0x3F) << 5);
+    out[2] = 0;
+    out[3] = 0;
+    out[4] = active_lo;
+    out[5] = active_hi;
+    return 6;
+}
+
+//# Encode Gen9 11-DWord 3DSTATE_SBE_SWIZ (0x78510009, Skylake PRM Vol 2a).
+//# Must accompany 3DSTATE_SBE on Gen8/Gen9; maps attributes 0..min(attr_count,16)-1 sequentially.
+u32 encode_3dstate_sbe_swiz(u32 *out, u32 attr_count = 0)
+{
+    for (u32 i = 0; i < 11; i++)
+    {
+        out[i] = 0;
+    }
+    out[0] = GEN9_3DSTATE_SBE_SWIZ;
+    u32 n = (attr_count <= 16) ? attr_count : 16;
+    for (u32 i = 0; i < n; i++)
+    {
+        u32 dw_idx = 1 + (i >> 1);
+        u32 shift  = ((i & 1) != 0) ? 16 : 0;
+        out[dw_idx] = out[dw_idx] | ((i & 0x1F) << shift);
+    }
+    return 11;
+}
+
+//# Encode Gen9 12-DWord 3DSTATE_PS (Pixel Shader SIMD8 dispatch, Skylake PRM Vol 2a).
+//#   DW0: 0x7820000A (len=10 -> 12 DWords)
+//#   DW1..DW2: 64B-aligned KernelStartPointer0 (SIMD8)
+//#   DW3: [29:27]=SamplerCount | [25:18]=BindingTableEntryCount
+//#   DW6: [31:23]=MaxThreadsPerPSD-1 (63) | [11]=PushConstantEnable | [0]=8PixelDispatchEnable
+//#   DW7: [22:16]=DispatchGRFStartReg0 (3 for SIMD8-only PS: r0=hdr, r1..r2=barycentrics, r3+=SBE planes)
+//#   DW8..DW11: ZEROED (KernelStartPointer1 & KernelStartPointer2 unused; NEVER write grf_blocks to DW8!)
+u32 encode_3dstate_ps(u32 *out, u32 inst_off, u32 _unused_grf_blocks, u32 start_grf,
+                      u32 binding_count, u32 sampler_count, bool simd8_en,
+                      bool push_const_en = false)
+{
+    for (u32 i = 0; i < 12; i++)
+    {
+        out[i] = 0;
+    }
+    out[0] = GEN9_3DSTATE_PS;
+    out[1] = inst_off & 0xFFFFFFC0;
+    out[2] = 0;
+    out[3] = ((sampler_count & 0x07) << 27) | ((binding_count & 0xFF) << 18);
+    out[6] = (63 << 23) | (push_const_en ? (1 << 11) : 0) | (simd8_en ? 1 : 0);
+    out[7] = (start_grf & 0x7F) << 16;
+    out[8] = 0; // KernelStartPointer1 Lo: MUST BE ZERO!
+    out[9] = 0;
+    out[10] = 0;
+    out[11] = 0;
+    return 12;
+}
+
+//# Encode Gen9 2-DWord 3DSTATE_PS_BLEND (0x784D0000, Skylake PRM Vol 2a).
+//#   DW1 [31]:    AlphaToCoverageEnable (0)
+//#   DW1 [30]:    HasWriteableRT (1 << 30 when color writes enabled; 0 for depth-only passes!)
+//#   DW1 [29]:    ColorBufferBlendEnable (1 for alpha/additive blend)
+//#   DW1 [28:24]: SourceAlphaBlendFactor
+//#   DW1 [23:19]: DestinationAlphaBlendFactor
+//#   DW1 [18:14]: SourceBlendFactor
+//#   DW1 [13:9]:  DestinationBlendFactor
+//#   (GEN9_BLEND_CUTOUT uses EU PS cmp + predicated sendc + 3DSTATE_PS_EXTRA::PixelShaderKillsPixel.)
+u32 encode_3dstate_ps_blend(u32 *out, u32 blend_mode, bool has_writeable_rt = true)
+{
+    u32 dw1 = has_writeable_rt ? ((u32)1 << 30) : 0;
+    if (blend_mode == GEN9_BLEND_ALPHA)
+    {
+        dw1 = dw1
+            | ((u32)1 << 29)
+            | ((u32)GEN9_BLENDFACTOR_ONE           << 24)
+            | ((u32)GEN9_BLENDFACTOR_INV_SRC_ALPHA << 19)
+            | ((u32)GEN9_BLENDFACTOR_SRC_ALPHA     << 14)
+            | ((u32)GEN9_BLENDFACTOR_INV_SRC_ALPHA << 9);
+    }
+    else if (blend_mode == GEN9_BLEND_ADDITIVE)
+    {
+        dw1 = dw1
+            | ((u32)1 << 29)
+            | ((u32)GEN9_BLENDFACTOR_ONE << 24)
+            | ((u32)GEN9_BLENDFACTOR_ONE << 19)
+            | ((u32)GEN9_BLENDFACTOR_ONE << 14)
+            | ((u32)GEN9_BLENDFACTOR_ONE << 9);
+    }
+    out[0] = GEN9_3DSTATE_PS_BLEND;
+    out[1] = dw1;
+    return 2;
+}
+
+//# Encode Gen9 2-DWord 3DSTATE_PS_EXTRA (0x784F0000, Skylake PRM Vol 2a).
+//#   DW1 [31]: PixelShaderValid | [8]: AttributeEnable | [2]: PixelShaderKillsPixel (for cutout/alpha test)
+u32 encode_3dstate_ps_extra(u32 *out, bool attr_enable, bool kills_pixel = false)
+{
+    out[0] = GEN9_3DSTATE_PS_EXTRA;
+    out[1] = ((u32)1 << 31)
+           | (attr_enable ? ((u32)1 << 8) : 0)
+           | (kills_pixel ? ((u32)1 << 2) : 0);
+    return 2;
+}
+
+//# Encode a disabled 11-DWord 3DSTATE_CONSTANT_VS or 3DSTATE_CONSTANT_PS (0 push buffers).
+u32 encode_3dstate_constant_null(u32 *out, u32 opcode)
+{
+    out[0] = opcode;
+    for (u32 i = 1; i < 11; i++)
+    {
+        out[i] = 0;
+    }
+    return 11;
+}
+
+//# Encode Gen9 5-DWord 3DSTATE_VERTEX_BUFFERS (0x78080003) for 1 vertex buffer slot.
+//#   DW0: 0x78080003 (1 header + 4 DWords VERTEX_BUFFER_STATE = 5 DWords, len = 3)
+//#   DW1: [31:26]=VertexBufferIndex | [22:16]=MOCS | [14]=AddressModifyEnable(1) | [13]=NullVB | [11:0]=Pitch
+//#   DW2: BufferStartingAddress[31:0]
+//#   DW3: BufferStartingAddress[63:32]
+//#   DW4: BufferSize (bytes)
+u32 encode_vertex_buffers(u32 *out, u32 vb_idx, u64 ggtt_addr, u32 size_bytes, u32 pitch_bytes,
+                          u32 mocs_idx = GEN9_MOCS_IDX_WB)
+{
+    out[0] = GEN9_3DSTATE_VERTEX_BUFS;
+    out[1] = ((vb_idx & 0x3F) << 26)
+           | (encode_mocs7(mocs_idx) << 16)
+           | (1 << 14)
+           | ((size_bytes == 0) ? (1 << 13) : 0)
+           | (pitch_bytes & 0xFFF);
+    out[2] = (u32)(ggtt_addr & 0xFFFFFFFF);
+    out[3] = (u32)((ggtt_addr >> 32) & 0xFFFF);
+    out[4] = size_bytes;
+    return 5;
+}
+
+//# Encode Gen9 variable-length 3DSTATE_VERTEX_ELEMENTS (0x7809, 1 + 2*count DWords).
+//# Per element (VERTEX_ELEMENT_STATE, Skylake PRM Vol 2d):
+//#   DW0: [31:26]=VertexBufferIndex | [25]=Valid (GEN6_VE0_VALID=1<<25!) | [24:16]=Format | [11:0]=SrcOffset
+//#   DW1: [30:28]=Comp0Ctrl | [26:24]=Comp1Ctrl | [22:20]=Comp2Ctrl | [18:16]=Comp3Ctrl
+u32 encode_vertex_elements(u32 *out, ve_desc_t *elems, u32 count)
+{
+    if (!out || !elems || count == 0)
+    {
+        return 0;
+    }
+    u32 dwords = 1 + (count * 2);
+    out[0] = GEN9_3DSTATE_VERTEX_ELEMS | ((dwords - 2) & 0xFF);
+    for (u32 i = 0; i < count; i++)
+    {
+        ve_desc_t *e = &elems[i];
+        out[1 + i * 2 + 0] = ((e->vb_idx & 0x3F) << 26)
+                           | ((u32)1 << 25)
+                           | ((e->fmt & 0x1FF) << 16)
+                           | (e->src_off & 0xFFF);
+        out[1 + i * 2 + 1] = (((u32)(e->c0 & 0x07)) << 28)
+                           | (((u32)(e->c1 & 0x07)) << 24)
+                           | (((u32)(e->c2 & 0x07)) << 20)
+                           | (((u32)(e->c3 & 0x07)) << 16);
+    }
+    return dwords;
+}
+
+//# Encode 3DSTATE_VERTEX_ELEMENTS for standard 64-byte rigid hw_vtx_t (5 VEs = 11 DWords).
+u32 encode_vertex_elements_rigid(u32 *out, u32 vb_idx = 0)
+{
+    ve_desc_t ve[5];
+    // VE0: pos (vec3 f32 @ 0 -> XYZW with W=1.0)
+    ve[0].vb_idx = vb_idx; ve[0].fmt = GEN9_FMT_R32G32B32_FLOAT;    ve[0].src_off = 0;
+    ve[0].c0 = GEN9_VFCOMP_STORE_SRC; ve[0].c1 = GEN9_VFCOMP_STORE_SRC;
+    ve[0].c2 = GEN9_VFCOMP_STORE_SRC; ve[0].c3 = GEN9_VFCOMP_STORE_1_FP;
+    // VE1: normal (vec3 f32 @ 12 -> XYZ0)
+    ve[1].vb_idx = vb_idx; ve[1].fmt = GEN9_FMT_R32G32B32_FLOAT;    ve[1].src_off = 12;
+    ve[1].c0 = GEN9_VFCOMP_STORE_SRC; ve[1].c1 = GEN9_VFCOMP_STORE_SRC;
+    ve[1].c2 = GEN9_VFCOMP_STORE_SRC; ve[1].c3 = GEN9_VFCOMP_STORE_0;
+    // VE2: uv (vec2 f32 @ 24 -> UV01)
+    ve[2].vb_idx = vb_idx; ve[2].fmt = GEN9_FMT_R32G32_FLOAT;       ve[2].src_off = 24;
+    ve[2].c0 = GEN9_VFCOMP_STORE_SRC; ve[2].c1 = GEN9_VFCOMP_STORE_SRC;
+    ve[2].c2 = GEN9_VFCOMP_STORE_0;   ve[2].c3 = GEN9_VFCOMP_STORE_1_FP;
+    // VE3: color (vec4 f32 @ 32 -> RGBA)
+    ve[3].vb_idx = vb_idx; ve[3].fmt = GEN9_FMT_R32G32B32A32_FLOAT; ve[3].src_off = 32;
+    ve[3].c0 = GEN9_VFCOMP_STORE_SRC; ve[3].c1 = GEN9_VFCOMP_STORE_SRC;
+    ve[3].c2 = GEN9_VFCOMP_STORE_SRC; ve[3].c3 = GEN9_VFCOMP_STORE_SRC;
+    // VE4: tangent (vec4 f32 @ 48 -> TX,TY,TZ,TW)
+    ve[4].vb_idx = vb_idx; ve[4].fmt = GEN9_FMT_R32G32B32A32_FLOAT; ve[4].src_off = 48;
+    ve[4].c0 = GEN9_VFCOMP_STORE_SRC; ve[4].c1 = GEN9_VFCOMP_STORE_SRC;
+    ve[4].c2 = GEN9_VFCOMP_STORE_SRC; ve[4].c3 = GEN9_VFCOMP_STORE_SRC;
+    return encode_vertex_elements(out, &ve[0], 5);
+}
+
+//# Encode 3DSTATE_VERTEX_ELEMENTS for 80-byte skinned hw_skin_vtx_t (7 VEs = 15 DWords).
+u32 encode_vertex_elements_skinned(u32 *out, u32 vb_idx = 0)
+{
+    ve_desc_t ve[7];
+    // VE0..VE4: pos, normal, uv, color, tangent (bytes 0..63)
+    ve[0].vb_idx = vb_idx; ve[0].fmt = GEN9_FMT_R32G32B32_FLOAT;    ve[0].src_off = 0;
+    ve[0].c0 = GEN9_VFCOMP_STORE_SRC; ve[0].c1 = GEN9_VFCOMP_STORE_SRC;
+    ve[0].c2 = GEN9_VFCOMP_STORE_SRC; ve[0].c3 = GEN9_VFCOMP_STORE_1_FP;
+
+    ve[1].vb_idx = vb_idx; ve[1].fmt = GEN9_FMT_R32G32B32_FLOAT;    ve[1].src_off = 12;
+    ve[1].c0 = GEN9_VFCOMP_STORE_SRC; ve[1].c1 = GEN9_VFCOMP_STORE_SRC;
+    ve[1].c2 = GEN9_VFCOMP_STORE_SRC; ve[1].c3 = GEN9_VFCOMP_STORE_0;
+
+    ve[2].vb_idx = vb_idx; ve[2].fmt = GEN9_FMT_R32G32_FLOAT;       ve[2].src_off = 24;
+    ve[2].c0 = GEN9_VFCOMP_STORE_SRC; ve[2].c1 = GEN9_VFCOMP_STORE_SRC;
+    ve[2].c2 = GEN9_VFCOMP_STORE_0;   ve[2].c3 = GEN9_VFCOMP_STORE_1_FP;
+
+    ve[3].vb_idx = vb_idx; ve[3].fmt = GEN9_FMT_R32G32B32A32_FLOAT; ve[3].src_off = 32;
+    ve[3].c0 = GEN9_VFCOMP_STORE_SRC; ve[3].c1 = GEN9_VFCOMP_STORE_SRC;
+    ve[3].c2 = GEN9_VFCOMP_STORE_SRC; ve[3].c3 = GEN9_VFCOMP_STORE_SRC;
+
+    ve[4].vb_idx = vb_idx; ve[4].fmt = GEN9_FMT_R32G32B32A32_FLOAT; ve[4].src_off = 48;
+    ve[4].c0 = GEN9_VFCOMP_STORE_SRC; ve[4].c1 = GEN9_VFCOMP_STORE_SRC;
+    ve[4].c2 = GEN9_VFCOMP_STORE_SRC; ve[4].c3 = GEN9_VFCOMP_STORE_SRC;
+
+    // VE5: joints (u8[4] uint @ 64)
+    ve[5].vb_idx = vb_idx; ve[5].fmt = GEN9_FMT_R8G8B8A8_UINT;      ve[5].src_off = 64;
+    ve[5].c0 = GEN9_VFCOMP_STORE_SRC; ve[5].c1 = GEN9_VFCOMP_STORE_SRC;
+    ve[5].c2 = GEN9_VFCOMP_STORE_SRC; ve[5].c3 = GEN9_VFCOMP_STORE_SRC;
+
+    // VE6: weights (u16[4] unorm @ 68 -> 4 floats summing to 1.0)
+    ve[6].vb_idx = vb_idx; ve[6].fmt = GEN9_FMT_R16G16B16A16_UNORM; ve[6].src_off = 68;
+    ve[6].c0 = GEN9_VFCOMP_STORE_SRC; ve[6].c1 = GEN9_VFCOMP_STORE_SRC;
+    ve[6].c2 = GEN9_VFCOMP_STORE_SRC; ve[6].c3 = GEN9_VFCOMP_STORE_SRC;
+    return encode_vertex_elements(out, &ve[0], 7);
+}
+
+//# Encode Gen9 3-DWord 3DSTATE_VF_INSTANCING (0x784A0001) for one vertex element.
+//#   DW0: 0x784A0001 (3 DWords, len = 1)
+//#   DW1: [8]=InstancingEnable | [5:0]=VertexElementIndex
+//#   DW2: InstanceDataStepRate (0 for per-vertex attributes)
+u32 encode_vf_instancing(u32 *out, u32 ve_idx, bool instancing_en = false, u32 step_rate = 0)
+{
+    out[0] = GEN9_3DSTATE_VF_INSTANCING;
+    out[1] = (instancing_en ? (1 << 8) : 0) | (ve_idx & 0x3F);
+    out[2] = step_rate;
+    return 3;
+}
+
+//# Encode Gen9 7-DWord 3DPRIMITIVE (non-indexed vertex draw; topology set by 3DSTATE_VF_TOPOLOGY).
+u32 encode_3dprimitive(u32 *out, u32 vertex_count, u32 start_vertex, u32 instance_count = 1)
+{
+    out[0] = GEN9_3DPRIMITIVE_CMD;
+    out[1] = 0; // Sequential vertex access (non-indexed)
+    out[2] = vertex_count;
+    out[3] = start_vertex;
+    out[4] = instance_count;
+    out[5] = 0;
+    out[6] = 0;
+    return 7;
+}
+
+// ---- Dynamic State Descriptor Writers (Written into 64B/32B Aligned Dynamic State Ring) ----
+
+//# Write a Gen9 16-DWord (64-byte) SF_CLIP_VIEWPORT descriptor (Skylake PRM Vol 2d).
+//# Maps OpenGL NDC [-1, +1] -> screen pixels [0..w, 0..h] (Y-flipped) and depth [0.0, 1.0].
+//#   DW0..DW5:   m00=w/2, m11=-h/2, m22=0.5, m30=w/2, m31=h/2, m32=0.5
+//#   DW6..DW7:   reserved (0)
+//#   DW8..DW11:  guardband XMin=-1.0, XMax=1.0, YMin=-1.0, YMax=1.0
+//#   DW12..DW15: screen viewport bounds XMin=0, XMax=w-1, YMin=0, YMax=h-1
+void write_sf_clip_viewport(u8 *dst_64b, u32 w, u32 h)
+{
+    if (!dst_64b)
+    {
+        return;
+    }
+    u32 *d = (u32 *)dst_64b;
+    f32 hw = (f32)w * 0.5f;
+    f32 hh = (f32)h * 0.5f;
+    f32 xm = (w > 0) ? (f32)(w - 1) : 0.0f;
+    f32 ym = (h > 0) ? (f32)(h - 1) : 0.0f;
+
+    d[0]  = _f32_bits(hw);
+    d[1]  = _f32_bits(-hh);
+    d[2]  = _f32_bits(0.5f);
+    d[3]  = _f32_bits(hw);
+    d[4]  = _f32_bits(hh);
+    d[5]  = _f32_bits(0.5f);
+    d[6]  = 0;
+    d[7]  = 0;
+    d[8]  = _f32_bits(-1.0f);
+    d[9]  = _f32_bits(1.0f);
+    d[10] = _f32_bits(-1.0f);
+    d[11] = _f32_bits(1.0f);
+    d[12] = _f32_bits(0.0f);
+    d[13] = _f32_bits(xm);
+    d[14] = _f32_bits(0.0f);
+    d[15] = _f32_bits(ym);
+}
+
+//# Write a Gen9 32-byte CC_VIEWPORT descriptor (DW0=min_depth, DW1=max_depth).
+void write_cc_viewport(u8 *dst_32b, f32 min_depth = 0.0f, f32 max_depth = 1.0f)
+{
+    if (!dst_32b)
+    {
+        return;
+    }
+    c::memset(dst_32b, 0, 32);
+    u32 *d = (u32 *)dst_32b;
+    d[0] = _f32_bits(min_depth);
+    d[1] = _f32_bits(max_depth);
+}
+
+//# Write a Gen9 32-byte SCISSOR_RECT descriptor (inclusive screen bounds [xmin..xmax, ymin..ymax]).
+//#   DW0: [31:16]=ymin | [15:0]=xmin
+//#   DW1: [31:16]=ymax | [15:0]=xmax
+void write_scissor_rect(u8 *dst_32b, u32 xmin, u32 ymin, u32 xmax, u32 ymax)
+{
+    if (!dst_32b)
+    {
+        return;
+    }
+    c::memset(dst_32b, 0, 32);
+    u32 *d = (u32 *)dst_32b;
+    d[0] = ((ymin & 0xFFFF) << 16) | (xmin & 0xFFFF);
+    d[1] = ((ymax & 0xFFFF) << 16) | (xmax & 0xFFFF);
+}
+
+//# Write a Gen9 64-byte BLEND_STATE descriptor (1 global header DW + RT0 BLEND_STATE_ENTRY 2 DWs).
+//#   blend_mode:         GEN9_BLEND_OPAQUE (0), CUTOUT (1), ALPHA (2), ADDITIVE (3)
+//#   write_disable_mask: 4-bit ARGB disable mask [3]=Alpha, [2]=Red, [1]=Green, [0]=Blue
+//#                       (0x0 = write RGBA; 0xF = disable all color writes for depth/shadow passes!)
+void write_blend_state(u8 *dst_64b, u32 blend_mode, u32 write_disable_mask = 0)
+{
+    if (!dst_64b)
+    {
+        return;
+    }
+    c::memset(dst_64b, 0, 64);
+    u32 *d = (u32 *)dst_64b;
+
+    // DW0: global blend state header (AlphaToCoverage=0, ColorDither=0)
+    // Cutout alpha discard is performed cleanly in EU PS via PixelShaderKillsPixel + predicated sendc.
+    d[0] = 0;
+
+    // DW1: BLEND_STATE_ENTRY[0] DW0
+    //   [31]    ColorBufferBlendEnable
+    //   [30:26] SourceBlendFactor      [25:21] DestinationBlendFactor      [20:18] ColorBlendFunction
+    //   [17:13] SourceAlphaBlendFactor [12:8]  DestinationAlphaBlendFactor [7:5]   AlphaBlendFunction
+    //   [3:0]   WriteDisableAlpha/Red/Green/Blue
+    u32 e0 = write_disable_mask & 0x0F;
+    if (blend_mode == GEN9_BLEND_ALPHA)
+    {
+        e0 = e0
+           | ((u32)1 << 31)
+           | ((u32)GEN9_BLENDFACTOR_SRC_ALPHA     << 26)
+           | ((u32)GEN9_BLENDFACTOR_INV_SRC_ALPHA << 21)
+           | ((u32)GEN9_BLENDFUNC_ADD             << 18)
+           | ((u32)GEN9_BLENDFACTOR_ONE           << 13)
+           | ((u32)GEN9_BLENDFACTOR_INV_SRC_ALPHA << 8)
+           | ((u32)GEN9_BLENDFUNC_ADD             << 5);
+    }
+    else if (blend_mode == GEN9_BLEND_ADDITIVE)
+    {
+        e0 = e0
+           | ((u32)1 << 31)
+           | ((u32)GEN9_BLENDFACTOR_ONE << 26)
+           | ((u32)GEN9_BLENDFACTOR_ONE << 21)
+           | ((u32)GEN9_BLENDFUNC_ADD   << 18)
+           | ((u32)GEN9_BLENDFACTOR_ONE << 13)
+           | ((u32)GEN9_BLENDFACTOR_ONE << 8)
+           | ((u32)GEN9_BLENDFUNC_ADD   << 5);
+    }
+    d[1] = e0;
+
+    // DW2: BLEND_STATE_ENTRY[0] DW1 (LogicOpEnable=0, Pre/Post clamp disabled so HDR floats pass)
+    d[2] = 0;
+}
+
+//# Write a Gen9 64-byte COLOR_CALC_STATE descriptor (zeroed cleanly).
+void write_color_calc_state(u8 *dst_64b)
+{
+    if (!dst_64b)
+    {
+        return;
+    }
+    c::memset(dst_64b, 0, 64);
+}
+
+//# Write a Gen9 64-byte SAMPLER_BORDER_COLOR_STATE descriptor (float32 RGBA in DW0..DW3).
+void write_sampler_border_color(u8 *dst_64b, f32 r, f32 g, f32 b, f32 a)
+{
+    if (!dst_64b)
+    {
+        return;
+    }
+    c::memset(dst_64b, 0, 64);
+    u32 *d = (u32 *)dst_64b;
+    d[0] = _f32_bits(r);
+    d[1] = _f32_bits(g);
+    d[2] = _f32_bits(b);
+    d[3] = _f32_bits(a);
+}
+
+// ---- Batch Builder Helpers (Live RCS0 OR SIM-3D Dry-Run Scratch Buffer) ----
+
+void batch_init(batch_t *b, u32 *storage, u32 cap_dwords, u64 ggtt_base)
+{
+    b->dwords     = storage;
+    b->count      = 0;
+    b->cap        = cap_dwords;
+    b->ggtt_base  = ggtt_base;
+    b->draw_calls = 0;
+    b->overflow   = 0;
+}
+
+inline void batch_dw(batch_t *b, u32 v)
+{
+    if (b->count >= b->cap)
+    {
+        b->overflow = 1;
+        return;
+    }
+    b->dwords[b->count++] = v;
+}
+
+void batch_append(batch_t *b, u32 *src, u32 n)
+{
+    for (u32 i = 0; i < n; i++)
+    {
+        batch_dw(b, src[i]);
+    }
+}
+
+//# Emit zeroed per-vertex 3DSTATE_VF_INSTANCING packets for vertex elements 0..ve_count-1.
+void batch_emit_vf_instancing_range(batch_t *b, u32 ve_count)
+{
+    u32 tmp[3];
+    for (u32 i = 0; i < ve_count; i++)
+    {
+        u32 n = encode_vf_instancing(&tmp[0], i, false, 0);
+        batch_append(b, &tmp[0], n);
+    }
+}
+
+//# Emit PRM-compliant Gen9 3D preamble:
+//#   1. PIPE_CONTROL CS stall + flushes -> MI_LRI(L3CNTLREG) -> PIPE_CONTROL CS stall -> PIPELINE_SELECT(3D)
+//#   2. STATE_BASE_ADDRESS pointing into the single RCS slab
+//#   3. Multisample 1x, SampleMask 0x1, VF_STATS, 3DSTATE_VF, 3DSTATE_VF_SGVS, 3DSTATE_VF_TOPOLOGY(TRILIST)
+//#   4. URB VS/HS/DS/GS + Push Constant Alloc VS/HS/DS/GS/PS (HS/DS/GS zeroed) + PIPE_CONTROL CS stall
+//#   5. Disabled 3DSTATE_CONSTANT_VS/PS (pull constant model) and disabled HS/TE/DS/GS/STREAMOUT
+//#   6. CLIP, SF, RASTER (CULLMODE_BACK = 3<<16!), WM, WM_DEPTH_STENCIL, PS_BLEND (bit 30!), PS_EXTRA (bit 8!)
+//#   7. Disabled Hi-Z/Stencil, Clear Params, and Dynamic State Pointers
+void batch_emit_3d_preamble(batch_t *b, u64 slab_ggtt, u32 w, u32 h,
+                            u32 vp_sf_off, u32 vp_cc_off, u32 scissor_off, u32 blend_off, u32 cc_off,
+                            bool depth_test, bool depth_write, bool cull_back,
+                            bool ps_attr_enable = true,
+                            u32 depth_func = GEN9_CMP_LEQUAL,
+                            bool has_writeable_rt = true,
+                            u32 urb_vs_entry_size = 2)
+{
+    u32 tmp[20];
+    u32 n;
+
+    // 1. Mandatory PIPE_CONTROL CS stall + flushes before L3CNTLREG partition update
+    n = encode_pipe_control(&tmp[0],
+                            GEN9_PC_CS_STALL | GEN9_PC_RT_FLUSH | GEN9_PC_DEPTH_FLUSH | GEN9_PC_TEX_INVAL,
+                            0, 0, 0);
+    batch_append(b, &tmp[0], n);
+
+    n = encode_mi_lri(&tmp[0], GEN9_L3CNTLREG, GEN9_L3CNTLREG_3D_VAL);
+    batch_append(b, &tmp[0], n);
+
+    // 2. Mandatory PIPE_CONTROL CS stall before PIPELINE_SELECT = 3D
+    n = encode_pipe_control(&tmp[0], GEN9_PC_CS_STALL, 0, 0, 0);
+    batch_append(b, &tmp[0], n);
+
+    n = encode_pipeline_select(&tmp[0], 0);
+    batch_append(b, &tmp[0], n);
+
+    // 3. STATE_BASE_ADDRESS pointing into the single RCS slab (active 64 KiB Surface State bank)
+    u64 inst_ggtt = slab_ggtt + (u64)GEN9_OFF_INST_HEAP;
+    u64 dyn_ggtt  = slab_ggtt + (u64)GEN9_OFF_DYN_STATE;
+    u64 surf_ggtt = slab_ggtt + (u64)GEN9_OFF_SURF_STATE + ((u64)_rcs.surf_bank * (u64)GEN9_SURF_BANK_BYTES);
+    n = encode_state_base_address(&tmp[0],
+                                  dyn_ggtt, GEN9_DYN_STATE_BYTES >> 12,
+                                  surf_ggtt,
+                                  dyn_ggtt, GEN9_DYN_STATE_BYTES >> 12,
+                                  dyn_ggtt, GEN9_DYN_STATE_BYTES >> 12,
+                                  inst_ggtt, GEN9_INST_HEAP_BYTES >> 12,
+                                  GEN9_MOCS_IDX_WB);
+    batch_append(b, &tmp[0], n);
+
+    // 4. Multisample 1x + Sample Mask 0x1 + VF Stats + 3DSTATE_VF / SGVS / TOPOLOGY
+    batch_dw(b, GEN9_3DSTATE_VF_STATS);
+    batch_dw(b, GEN9_3DSTATE_MULTISAMPLE);
+    batch_dw(b, 0);
+    batch_dw(b, GEN9_3DSTATE_SAMPLE_MASK);
+    batch_dw(b, 1);
+
+    batch_dw(b, GEN9_3DSTATE_VF);
+    batch_dw(b, 0);
+    batch_dw(b, GEN9_3DSTATE_VF_SGVS);
+    batch_dw(b, 0);
+    batch_dw(b, GEN9_3DSTATE_VF_TOPOLOGY);
+    batch_dw(b, GEN9_PRIM_TRILIST);
+
+    // 5. URB Allocation: VS 256 entries at offset 2 (16 KiB); HS/DS/GS = 0 entries at offset 2 (no push-const overlap!)
+    u32 urb_sz_m1 = (urb_vs_entry_size > 0) ? (urb_vs_entry_size - 1) : 0;
+    batch_dw(b, GEN9_3DSTATE_URB_VS);
+    batch_dw(b, (2 << 25) | ((urb_sz_m1 & 0x1FF) << 16) | 256);
+    batch_dw(b, GEN9_3DSTATE_URB_HS);
+    batch_dw(b, (2 << 25));
+    batch_dw(b, GEN9_3DSTATE_URB_DS);
+    batch_dw(b, (2 << 25));
+    batch_dw(b, GEN9_3DSTATE_URB_GS);
+    batch_dw(b, (2 << 25));
+
+    // 6. Push constant allocations (all 5 stages: VS=8 KiB @ 0, HS/DS/GS=0, PS=8 KiB @ 8) + CS stall
+    batch_dw(b, GEN9_3DSTATE_PUSH_ALLOC_VS);
+    batch_dw(b, (0 << 16) | 8);
+    batch_dw(b, GEN9_3DSTATE_PUSH_ALLOC_HS);
+    batch_dw(b, 0);
+    batch_dw(b, GEN9_3DSTATE_PUSH_ALLOC_DS);
+    batch_dw(b, 0);
+    batch_dw(b, GEN9_3DSTATE_PUSH_ALLOC_GS);
+    batch_dw(b, 0);
+    batch_dw(b, GEN9_3DSTATE_PUSH_ALLOC_PS);
+    batch_dw(b, (8 << 16) | 8);
+
+    n = encode_pipe_control(&tmp[0], GEN9_PC_CS_STALL, 0, 0, 0);
+    batch_append(b, &tmp[0], n);
+
+    // Clear push constant buffer descriptors (all uniforms use pull SURFTYPE_BUFFER BTI slots)
+    n = encode_3dstate_constant_null(&tmp[0], GEN9_3DSTATE_CONSTANT_VS);
+    batch_append(b, &tmp[0], n);
+    n = encode_3dstate_constant_null(&tmp[0], GEN9_3DSTATE_CONSTANT_PS);
+    batch_append(b, &tmp[0], n);
+
+    // 7. Disable unused geometry stages (HS, TE, DS, GS, STREAMOUT)
+    batch_dw(b, GEN9_3DSTATE_HS);
+    for (u32 i = 0; i < 8; i++)
+    {
+        batch_dw(b, 0);
+    }
+    batch_dw(b, GEN9_3DSTATE_TE);
+    batch_dw(b, 0);
+    batch_dw(b, 0);
+    batch_dw(b, 0);
+    batch_dw(b, GEN9_3DSTATE_DS);
+    for (u32 i = 0; i < 10; i++)
+    {
+        batch_dw(b, 0);
+    }
+    batch_dw(b, GEN9_3DSTATE_GS);
+    for (u32 i = 0; i < 9; i++)
+    {
+        batch_dw(b, 0);
+    }
+    batch_dw(b, GEN9_3DSTATE_STREAMOUT);
+    for (u32 i = 0; i < 4; i++)
+    {
+        batch_dw(b, 0);
+    }
+
+    // 8. CLIP, SF, RASTER, WM, WM_DEPTH_STENCIL, PS_BLEND, PS_EXTRA
+    batch_dw(b, GEN9_3DSTATE_CLIP);
+    batch_dw(b, 0);
+    batch_dw(b, (1 << 31) | (1 << 28) | (1 << 26) | (1 << 20)); // ClipEn + XYClipTest + Guardband + VPTransform
+    batch_dw(b, 0);
+
+    batch_dw(b, GEN9_3DSTATE_SF);
+    batch_dw(b, (1 << 1));                          // Skylake bit 1: ViewportTransformEnable
+    batch_dw(b, 0);
+    batch_dw(b, 0);
+
+    // 3DSTATE_RASTER DW1: [21]=FrontWinding(1=CCW) | [17:16]=CullMode (3=BACK, 1=NONE) | [11]=ScissorRectEnable
+    batch_dw(b, GEN9_3DSTATE_RASTER);
+    batch_dw(b, ((cull_back ? (u32)GEN9_CULL_BACK : (u32)GEN9_CULL_NONE) << 16) | (1 << 21) | (1 << 11));
+    batch_dw(b, 0);
+    batch_dw(b, 0);
+    batch_dw(b, 0);
+
+    batch_dw(b, GEN9_3DSTATE_WM);
+    batch_dw(b, (1 << 11));                         // PerspectivePixelBarycentric
+
+    // 3DSTATE_WM_DEPTH_STENCIL DW1: [7:5]=DepthTestFunc | [1]=DepthTestEnable | [0]=DepthWriteEnable
+    batch_dw(b, GEN9_3DSTATE_WM_DEPTH);
+    batch_dw(b, (depth_test ? (1 << 1) : 0)
+              | (depth_write ? (1 << 0) : 0)
+              | ((depth_func & 0x07) << 5));
+    batch_dw(b, 0);
+
+    // 3DSTATE_PS_BLEND DW1: bit 30 = HasWriteableRT (bit 31 is AlphaToCoverageEnable = 0!)
+    n = encode_3dstate_ps_blend(&tmp[0], GEN9_BLEND_OPAQUE, has_writeable_rt);
+    batch_append(b, &tmp[0], n);
+
+    // 3DSTATE_PS_EXTRA DW1: bit 31 = PixelShaderValid | bit 8 = AttributeEnable (SBE -> PS GRFs!)
+    batch_dw(b, GEN9_3DSTATE_PS_EXTRA);
+    batch_dw(b, ((u32)1 << 31) | (ps_attr_enable ? ((u32)1 << 8) : 0));
+
+    // 9. Disable Hi-Z & Stencil initially, set Clear Params
+    batch_dw(b, GEN9_3DSTATE_HIER_DEPTH_BUF);
+    for (u32 i = 0; i < 4; i++)
+    {
+        batch_dw(b, 0);
+    }
+    batch_dw(b, GEN9_3DSTATE_STENCIL_BUF);
+    for (u32 i = 0; i < 4; i++)
+    {
+        batch_dw(b, 0);
+    }
+    batch_dw(b, GEN9_3DSTATE_CLEAR_PARAMS);
+    batch_dw(b, 0x3F800000);                        // depth clear = 1.0f
+    batch_dw(b, 1);
+
+    // 10. Dynamic State Pointers (offsets relative to Dynamic State Base)
+    batch_dw(b, GEN9_3DSTATE_VP_SF_CLIP);
+    batch_dw(b, vp_sf_off & 0xFFFFFFC0);
+    batch_dw(b, GEN9_3DSTATE_VP_CC);
+    batch_dw(b, vp_cc_off & 0xFFFFFFE0);
+    batch_dw(b, GEN9_3DSTATE_SCISSOR_PTRS);
+    batch_dw(b, scissor_off & 0xFFFFFFE0);
+    batch_dw(b, GEN9_3DSTATE_BLEND_PTRS);
+    batch_dw(b, (blend_off & 0xFFFFFFC0) | 1);
+    batch_dw(b, GEN9_3DSTATE_CC_PTRS);
+    batch_dw(b, (cc_off & 0xFFFFFFC0) | 1);
+}
+
+// ---- Instruction Heap & Per-Frame State Ring Allocators ----
+
+//# Upload a 128-bit EU shader program into the 64 KiB Instruction Heap (64-byte aligned).
+//# Returns byte offset from Instruction Base, or 0xFFFFFFFF on overflow/invalid program.
+u32 upload_eu_program(gpu_eu::prog_t *prog)
+{
+    if (!gpu_eu::validate(prog))
+    {
+        return 0xFFFFFFFF;
+    }
+    u32 bytes   = gpu_eu::prog_bytes(prog);
+    u32 aligned = (bytes + 63) & (~63);
+    if (_rcs.inst_cursor + aligned > GEN9_INST_HEAP_BYTES)
+    {
+        return 0xFFFFFFFF;
+    }
+    u32 off = _rcs.inst_cursor;
+    _rcs.inst_cursor += aligned;
+    if (_rcs.slab_cpu != (u8 *)(0))
+    {
+        c::memcpy(_rcs.slab_cpu + GEN9_OFF_INST_HEAP + off, (u8 *)prog->dwords, bytes);
+        gpu::shared_t *s = gpu::get_shared();
+        s->g.tlb_dirty_rcs    = 1;
+        s->g.rcs_icache_dirty = 1;
+    }
+    return off;
+}
+
+//# Allocate aligned bytes from the Dynamic State Ring; returns byte offset from Dynamic Base.
+u32 alloc_dynamic(u32 bytes, u32 align, u8 **out_cpu)
+{
+    u32 mask = (align > 1) ? (align - 1) : 0;
+    u32 off  = (_rcs.dyn_cursor + mask) & (~mask);
+    if (off + bytes > GEN9_DYN_STATE_BYTES)
+    {
+        if (out_cpu)
+        {
+            *out_cpu = (u8 *)(0);
+        }
+        return 0xFFFFFFFF;
+    }
+    _rcs.dyn_cursor = off + bytes;
+    if (out_cpu)
+    {
+        *out_cpu = (_rcs.slab_cpu != (u8 *)(0)) ? (_rcs.slab_cpu + GEN9_OFF_DYN_STATE + off) : (u8 *)(0);
+    }
+    return off;
+}
+
+//# Return slab-relative byte offset of the currently active 64 KiB Surface State bank.
+u32 surf_current_bank_off()
+{
+    return GEN9_OFF_SURF_STATE + (_rcs.surf_bank * GEN9_SURF_BANK_BYTES);
+}
+
+//# Return GGTT base address of the currently active 64 KiB Surface State bank.
+u64 surf_current_bank_ggtt(u64 slab_ggtt)
+{
+    return slab_ggtt + (u64)surf_current_bank_off();
+}
+
+//# Return active Surface State bank index [0..GEN9_SURF_BANK_COUNT-1].
+u32 surf_bank_index()
+{
+    return _rcs.surf_bank;
+}
+
+//# Return monotonic Surface State bank generation (bumped on frame reset & bank rollover).
+u32 surf_bank_gen()
+{
+    return _rcs.surf_bank_gen;
+}
+
+//# Return remaining free bytes in the currently active 64 KiB Surface State bank.
+u32 surf_remaining_bytes()
+{
+    return (_rcs.surf_cursor < GEN9_SURF_BANK_BYTES) ? (GEN9_SURF_BANK_BYTES - _rcs.surf_cursor) : 0;
+}
+
+//# Advance to the next 64 KiB Surface State bank (keeping all 16-bit BT offsets < 64 KiB)
+//# and emit PIPE_CONTROL(CS_STALL | STATE_INVAL) + STATE_BASE_ADDRESS to switch hardware base.
+bool surf_advance_bank(batch_t *b, u64 slab_ggtt)
+{
+    if (_rcs.surf_bank + 1 >= GEN9_SURF_BANK_COUNT)
+    {
+        return false;
+    }
+    _rcs.surf_bank++;
+    _rcs.surf_cursor = 0;
+    _rcs.surf_bank_gen++;
+    if (_rcs.surf_bank_gen == 0)
+    {
+        _rcs.surf_bank_gen = 1;
+    }
+    if (b != (batch_t *)(0))
+    {
+        u32 tmp[20];
+        u32 n = encode_pipe_control(&tmp[0], GEN9_PC_CS_STALL | GEN9_PC_STATE_INVAL, 0, 0, 0);
+        batch_append(b, &tmp[0], n);
+        u64 surf_ggtt = surf_current_bank_ggtt(slab_ggtt);
+        n = encode_state_base_address_surf_only(&tmp[0], surf_ggtt, GEN9_MOCS_IDX_WB);
+        batch_append(b, &tmp[0], n);
+    }
+    return true;
+}
+
+//# Allocate aligned bytes from the active 64 KiB Surface State bank; returns offset < 64 KiB.
+u32 alloc_surface_state(u32 bytes, u32 align, u8 **out_cpu)
+{
+    u32 mask = (align > 1) ? (align - 1) : 0;
+    u32 off  = (_rcs.surf_cursor + mask) & (~mask);
+    if (off + bytes > GEN9_SURF_BANK_BYTES)
+    {
+        if (out_cpu)
+        {
+            *out_cpu = (u8 *)(0);
+        }
+        return 0xFFFFFFFF;
+    }
+    _rcs.surf_cursor = off + bytes;
+    if (out_cpu)
+    {
+        u32 bank_off = surf_current_bank_off();
+        *out_cpu = (_rcs.slab_cpu != (u8 *)(0)) ? (_rcs.slab_cpu + bank_off + off) : (u8 *)(0);
+    }
+    return off;
+}
+
+// ---- RAM-Adaptive Geometry & Constant DMA Arena (Static VBO Cache + Double-Buffered Dynamic Ring) ----
+
+void _geo_static_reset()
+{
+    c::memset((u8 *)&_geo.spans[0], 0, sizeof(vbo_span_t) * GEN9_VBO_MAX_SPANS);
+    c::memset((u8 *)&_geo.entries[0], 0, sizeof(vbo_entry_t) * GEN9_VBO_MAX_ENTRIES);
+    _geo.spans[0].offset   = 0;
+    _geo.spans[0].size     = _geo.static_bytes;
+    _geo.span_count        = 1;
+    _geo.static_live_bytes = 0;
+    _geo.entry_count       = 0;
+}
+
+void _geo_static_free_span(u32 offset, u32 size)
+{
+    if (size == 0 || offset + size > _geo.static_bytes)
+    {
+        return;
+    }
+    if (_geo.static_live_bytes >= size)
+    {
+        _geo.static_live_bytes -= size;
+    }
+    else
+    {
+        _geo.static_live_bytes = 0;
+    }
+
+    u32 ins = 0;
+    while (ins < _geo.span_count && _geo.spans[ins].offset < offset)
+    {
+        ins++;
+    }
+
+    bool merge_left  = (ins > 0) && (_geo.spans[ins - 1].offset + _geo.spans[ins - 1].size == offset);
+    bool merge_right = (ins < _geo.span_count) && (offset + size == _geo.spans[ins].offset);
+
+    if (merge_left && merge_right)
+    {
+        _geo.spans[ins - 1].size += size + _geo.spans[ins].size;
+        for (u32 j = ins; j + 1 < _geo.span_count; j++)
+        {
+            _geo.spans[j] = _geo.spans[j + 1];
+        }
+        _geo.span_count--;
+        return;
+    }
+    if (merge_left)
+    {
+        _geo.spans[ins - 1].size += size;
+        return;
+    }
+    if (merge_right)
+    {
+        _geo.spans[ins].offset = offset;
+        _geo.spans[ins].size  += size;
+        return;
+    }
+    if (_geo.span_count >= GEN9_VBO_MAX_SPANS)
+    {
+        return;
+    }
+    for (u32 j = _geo.span_count; j > ins; j--)
+    {
+        _geo.spans[j] = _geo.spans[j - 1];
+    }
+    _geo.spans[ins].offset = offset;
+    _geo.spans[ins].size   = size;
+    _geo.span_count++;
+}
+
+u32 _geo_static_alloc_span(u32 aligned_bytes)
+{
+    if (aligned_bytes == 0 || aligned_bytes > _geo.static_bytes)
+    {
+        return 0xFFFFFFFF;
+    }
+    for (u32 i = 0; i < _geo.span_count; i++)
+    {
+        if (_geo.spans[i].size >= aligned_bytes)
+        {
+            u32 off = _geo.spans[i].offset;
+            _geo.spans[i].offset += aligned_bytes;
+            _geo.spans[i].size   -= aligned_bytes;
+            if (_geo.spans[i].size == 0)
+            {
+                for (u32 j = i; j + 1 < _geo.span_count; j++)
+                {
+                    _geo.spans[j] = _geo.spans[j + 1];
+                }
+                _geo.span_count--;
+            }
+            _geo.static_live_bytes += aligned_bytes;
+            return off;
+        }
+    }
+    return 0xFFFFFFFF;
+}
+
+bool _geo_vbo_evict_lru()
+{
+    i32 victim = -1;
+    u32 oldest = 0xFFFFFFFF;
+    for (i32 i = 0; i < GEN9_VBO_MAX_ENTRIES; i++)
+    {
+        if (_geo.entries[i].in_use != 0)
+        {
+            if (victim < 0 || _geo.entries[i].last_used_frame < oldest)
+            {
+                oldest = _geo.entries[i].last_used_frame;
+                victim = i;
+            }
+        }
+    }
+    if (victim < 0)
+    {
+        return false;
+    }
+    vbo_entry_t *e = &_geo.entries[victim];
+    _geo_static_free_span(e->offset, e->alloc_bytes);
+    c::memset((u8 *)e, 0, sizeof(vbo_entry_t));
+    if (_geo.entry_count > 0)
+    {
+        _geo.entry_count--;
+    }
+    return true;
+}
+
+//# Initialize the single RAM-adaptive Geometry & Constant DMA Arena (idempotent).
+//# Uses ONE task_dma_alloc_pages() call + ONE GGTT mapping on BOTH T470 HW and QEMU SIM-3D.
+//# Scales up to 64 MiB on 8 GB Gen9 hardware (16 MiB on QEMU SIM-3D) with graceful step-down.
+bool geo_arena_init()
+{
+    if (_geo.inited != 0)
+    {
+        return true;
+    }
+    gpu::init();
+
+    u64 free_pg = c::pmm_free_pages();
+    u32 want_pg = GEN9_GEO_ARENA_PAGES;
+    if (gpu::is_hw_available())
+    {
+        if (free_pg >= 262144)
+        {
+            want_pg = GEN9_GEO_ARENA_PAGES_MAX; // 64 MiB (16384 pg) on >= 1 GiB free RAM
+        }
+        else if (free_pg >= 131072)
+        {
+            want_pg = 8192;                     // 32 MiB
+        }
+        else if (free_pg >= 32768)
+        {
+            want_pg = GEN9_GEO_ARENA_PAGES_SIM; // 16 MiB
+        }
+    }
+    else if (free_pg >= 65536)
+    {
+        want_pg = GEN9_GEO_ARENA_PAGES_SIM;     // 16 MiB in QEMU SIM-3D
+    }
+
+    u8 *mem = (u8 *)(0);
+    u32 alloc_pg = want_pg;
+    while (alloc_pg >= GEN9_GEO_ARENA_PAGES)
+    {
+        mem = c::task_dma_alloc_pages(alloc_pg);
+        if (mem != (u8 *)(0))
+        {
+            break;
+        }
+        alloc_pg = alloc_pg >> 1;
+    }
+    if (!mem)
+    {
+        c::dbg_log("GPU: Geometry/Constant DMA arena alloc failed\r\n");
+        return false;
+    }
+
+    u32 arena_bytes = alloc_pg * 4096;
+    u32 ggtt_pg  = 0;
+    u32 ggtt_cnt = 0;
+    u64 ggtt_addr = gpu::ggtt_map_phys((u64)mem, (u64)arena_bytes, &ggtt_pg, &ggtt_cnt);
+    if (ggtt_addr == 0)
+    {
+        c::task_dma_free_pages(mem);
+        c::dbg_log("GPU: Geometry/Constant GGTT map failed\r\n");
+        return false;
+    }
+
+    c::memset((u8 *)&_geo, 0, sizeof(geo_arena_t));
+    _geo.inited         = 1;
+    _geo.arena_cpu      = mem;
+    _geo.arena_pages    = alloc_pg;
+    _geo.arena_bytes    = arena_bytes;
+    _geo.static_bytes   = (arena_bytes >> 2) * 3;   // 3/4 Static VBO Cache (48/24/12/6 MiB)
+    _geo.dyn_half_bytes = arena_bytes >> 3;         // 1/8 per-frame Dynamic Half-Ring (8/4/2/1 MiB)
+    _geo.arena_ggtt_pg  = ggtt_pg;
+    _geo.arena_ggtt_cnt = ggtt_cnt;
+    _geo.arena_ggtt     = ggtt_addr;
+    _geo.frame_seq      = 1;
+    _geo_static_reset();
+    return true;
+}
+
+//# Release the 8 MiB Geometry & Constant DMA Arena with zero GGTT and zero PMM leaks.
+void geo_arena_shutdown()
+{
+    if (_geo.inited == 0)
+    {
+        return;
+    }
+    if (_geo.arena_ggtt_pg != 0 && _geo.arena_ggtt_cnt > 0)
+    {
+        gpu::ggtt_unmap_range(_geo.arena_ggtt_pg, _geo.arena_ggtt_cnt);
+    }
+    if (_geo.arena_cpu != (u8 *)(0))
+    {
+        c::task_dma_free_pages(_geo.arena_cpu);
+    }
+    c::memset((u8 *)&_geo, 0, sizeof(geo_arena_t));
+}
+
+//# Advance frame sequence and swap double-buffered 1 MiB dynamic VBO/constant ring half.
+void geo_begin_frame()
+{
+    if (_geo.inited == 0)
+    {
+        return;
+    }
+    _geo.frame_seq++;
+    if (_geo.frame_seq == 0)
+    {
+        _geo.frame_seq = 1;
+    }
+    _geo.dyn_half   = _geo.dyn_half ^ 1;
+    _geo.dyn_cursor = 0;
+}
+
+//# Look up a cached static VBO by (mesh_ptr, mesh_version). Updates LRU timestamp on hit.
+vbo_entry_t *geo_vbo_lookup(u64 mesh_ptr, u32 mesh_version)
+{
+    if (_geo.inited == 0 || mesh_ptr == 0)
+    {
+        return (vbo_entry_t *)(0);
+    }
+    for (u32 i = 0; i < GEN9_VBO_MAX_ENTRIES; i++)
+    {
+        vbo_entry_t *e = &_geo.entries[i];
+        if (e->in_use != 0 && e->mesh_ptr == mesh_ptr && e->mesh_version == mesh_version)
+        {
+            e->last_used_frame = _geo.frame_seq;
+            return e;
+        }
+    }
+    return (vbo_entry_t *)(0);
+}
+
+//# Invalidate and free any cached static VBO entry matching mesh_ptr (coalescing its span).
+void geo_vbo_invalidate(u64 mesh_ptr)
+{
+    if (_geo.inited == 0 || mesh_ptr == 0)
+    {
+        return;
+    }
+    for (u32 i = 0; i < GEN9_VBO_MAX_ENTRIES; i++)
+    {
+        vbo_entry_t *e = &_geo.entries[i];
+        if (e->in_use != 0 && e->mesh_ptr == mesh_ptr)
+        {
+            _geo_static_free_span(e->offset, e->alloc_bytes);
+            c::memset((u8 *)e, 0, sizeof(vbo_entry_t));
+            if (_geo.entry_count > 0)
+            {
+                _geo.entry_count--;
+            }
+        }
+    }
+}
+
+//# Clear all cached static VBOs and restore a single coalesced 6 MiB free span.
+void geo_vbo_clear_all()
+{
+    if (_geo.inited == 0)
+    {
+        return;
+    }
+    _geo_static_reset();
+}
+
+//# Allocate (or return hit for) a static VBO in the 6 MiB cache keyed by (mesh_ptr, mesh_version).
+//# Automatically invalidates any stale version of mesh_ptr and evicts LRU entries if space is tight.
+vbo_entry_t *geo_vbo_alloc(u64 mesh_ptr, u32 mesh_version, u32 byte_size,
+                           u32 vert_count, u32 vtx_stride, bool skinned = false)
+{
+    if (mesh_ptr == 0 || byte_size == 0)
+    {
+        return (vbo_entry_t *)(0);
+    }
+    if (_geo.inited == 0 && !geo_arena_init())
+    {
+        return (vbo_entry_t *)(0);
+    }
+
+    u32 aligned = (byte_size + 63) & (~63);
+    if (aligned > _geo.static_bytes)
+    {
+        return (vbo_entry_t *)(0);
+    }
+
+    // Fast path: exact (mesh_ptr, mesh_version) cache hit with matching layout & capacity
+    vbo_entry_t *hit = geo_vbo_lookup(mesh_ptr, mesh_version);
+    if (hit != (vbo_entry_t *)(0) &&
+        hit->skinned == (skinned ? 1 : 0) &&
+        hit->alloc_bytes >= aligned)
+    {
+        return hit;
+    }
+
+    // Version bumped or vertex layout changed: evict stale entry for this mesh_ptr first
+    geo_vbo_invalidate(mesh_ptr);
+
+    // Acquire a coalesced static span (evicting LRU entries until space is available)
+    u32 off = _geo_static_alloc_span(aligned);
+    while (off == 0xFFFFFFFF)
+    {
+        if (!_geo_vbo_evict_lru())
+        {
+            return (vbo_entry_t *)(0);
+        }
+        off = _geo_static_alloc_span(aligned);
+    }
+
+    // Find a free entry slot (evict LRU if entry table is full)
+    i32 slot = -1;
+    for (i32 i = 0; i < GEN9_VBO_MAX_ENTRIES; i++)
+    {
+        if (_geo.entries[i].in_use == 0)
+        {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0)
+    {
+        if (!_geo_vbo_evict_lru())
+        {
+            _geo_static_free_span(off, aligned);
+            return (vbo_entry_t *)(0);
+        }
+        for (i32 i = 0; i < GEN9_VBO_MAX_ENTRIES; i++)
+        {
+            if (_geo.entries[i].in_use == 0)
+            {
+                slot = i;
+                break;
+            }
+        }
+    }
+    if (slot < 0)
+    {
+        _geo_static_free_span(off, aligned);
+        return (vbo_entry_t *)(0);
+    }
+
+    vbo_entry_t *e = &_geo.entries[slot];
+    e->in_use          = 1;
+    e->skinned         = skinned ? 1 : 0;
+    e->mesh_ptr        = mesh_ptr;
+    e->mesh_version    = mesh_version;
+    e->offset          = off;
+    e->alloc_bytes     = aligned;
+    e->vert_count      = vert_count;
+    e->vtx_stride      = vtx_stride;
+    e->last_used_frame = _geo.frame_seq;
+    e->cpu_ptr         = _geo.arena_cpu + off;
+    e->ggtt_addr       = _geo.arena_ggtt + (u64)off;
+    _geo.entry_count++;
+    return e;
+}
+
+//# Bump-allocate aligned bytes in the active 1 MiB half of the 2 MiB per-frame dynamic ring
+//# (for fullscreen quads, per-draw UBOs, lights, bone textures, and palette constant buffers).
+bool geo_dyn_alloc(u32 bytes, u32 align, u8 **out_cpu, u64 *out_ggtt)
+{
+    if (out_cpu)
+    {
+        *out_cpu = (u8 *)(0);
+    }
+    if (out_ggtt)
+    {
+        *out_ggtt = 0;
+    }
+    if (bytes == 0)
+    {
+        return false;
+    }
+    if (_geo.inited == 0 && !geo_arena_init())
+    {
+        return false;
+    }
+
+    u32 mask = (align > 1) ? (align - 1) : 0;
+    u32 off  = (_geo.dyn_cursor + mask) & (~mask);
+    if (off + bytes > _geo.dyn_half_bytes)
+    {
+        return false;
+    }
+    _geo.dyn_cursor = off + bytes;
+
+    u32 abs_off = _geo.static_bytes + ((u32)_geo.dyn_half * _geo.dyn_half_bytes) + off;
+    if (out_cpu)
+    {
+        *out_cpu = _geo.arena_cpu + abs_off;
+    }
+    if (out_ggtt)
+    {
+        *out_ggtt = _geo.arena_ggtt + (u64)abs_off;
+    }
+    return true;
+}
+
+u32 geo_static_live_bytes()
+{
+    return _geo.static_live_bytes;
+}
+
+u32 geo_static_free_span_count()
+{
+    return _geo.span_count;
+}
+
+u32 geo_vbo_entry_count()
+{
+    return _geo.entry_count;
+}
+
+u32 geo_dyn_half_index()
+{
+    return (u32)_geo.dyn_half;
+}
+
+bool geo_is_inited()
+{
+    return _geo.inited != 0;
+}
+
+u64 geo_ggtt_base()
+{
+    return _geo.arena_ggtt;
+}
+
+//# Return actual allocated 4 KiB page count of the RAM-adaptive Geometry/Constant DMA Arena.
+u32 geo_arena_pages()
+{
+    return _geo.arena_pages;
+}
+
+//# Return actual Static VBO Cache byte capacity (3/4 of geometry arena).
+u32 geo_static_bytes()
+{
+    return _geo.static_bytes;
+}
+
+//# Return actual per-frame Dynamic Ring half-buffer byte capacity (1/8 of geometry arena).
+u32 geo_dyn_half_bytes()
+{
+    return _geo.dyn_half_bytes;
+}
+
+//# Reset per-frame transient dynamic/surface/batch ring cursors and flip dynamic geo half-ring.
+void begin_frame_arenas()
+{
+    _rcs.dyn_cursor   = 0;
+    _rcs.surf_bank    = 0;
+    _rcs.surf_cursor  = 0;
+    _rcs.surf_bank_gen++;
+    if (_rcs.surf_bank_gen == 0)
+    {
+        _rcs.surf_bank_gen = 1;
+    }
+    _rcs.batch_cursor = 0;
+    if (_geo.inited != 0)
+    {
+        geo_begin_frame();
+    }
+}
+
+// ---- Hardware Tile-Y Depth Clear Pass (Fullscreen Clip-Space Triangle) ----
+
+//# Emit a hardware depth-only fullscreen triangle pass to clear a Tile-Y D32_FLOAT surface
+//# (main depth or shadow map) at full GPU fillrate without CPU Tile-Y swizzling or Hi-Z state:
+//#   - Covers NDC [-1, 3] x [-1, 3] at z = clear_depth_ndc (1.0f -> depth 1.0f via SF_CLIP_VIEWPORT)
+//#   - DepthTestEnable=1, DepthTestFunction=GEN9_CMP_ALWAYS (0), DepthWriteEnable=1
+//#   - BLEND_STATE ColorWriteDisable = 0xF, 3DSTATE_PS_BLEND HasWriteableRT = 0
+//#   - Trailing PIPE_CONTROL (CS_STALL | DEPTH_FLUSH) ensures cleared depth is visible to draws.
+bool batch_emit_depth_clear_pass(batch_t *b, u64 slab_ggtt,
+                                 u64 depth_ggtt, u32 w, u32 h,
+                                 u32 vs_inst_off, u32 ps_inst_off,
+                                 f32 clear_depth_ndc = 1.0f)
+{
+    if (!b || w == 0 || h == 0)
+    {
+        return false;
+    }
+
+    // 1. Upload 3 fullscreen clip-space vertices (vec4 f32 each = 48 bytes) into dynamic geo ring
+    u8 *vtx_cpu  = (u8 *)(0);
+    u64 vtx_ggtt = 0;
+    if (!geo_dyn_alloc(48, 64, &vtx_cpu, &vtx_ggtt))
+    {
+        return false;
+    }
+    f32 *vf = (f32 *)vtx_cpu;
+    vf[0]  = -1.0f; vf[1]  = -1.0f; vf[2]  = clear_depth_ndc; vf[3]  = 1.0f;
+    vf[4]  =  3.0f; vf[5]  = -1.0f; vf[6]  = clear_depth_ndc; vf[7]  = 1.0f;
+    vf[8]  = -1.0f; vf[9]  =  3.0f; vf[10] = clear_depth_ndc; vf[11] = 1.0f;
+
+    // 2. Allocate & write Dynamic State descriptors (ColorWriteDisable = 0xF!)
+    u8 *vp_sf_cpu = (u8 *)(0);
+    u8 *vp_cc_cpu = (u8 *)(0);
+    u8 *sc_cpu    = (u8 *)(0);
+    u8 *bl_cpu    = (u8 *)(0);
+    u8 *cc_cpu    = (u8 *)(0);
+    u32 vp_sf_off = alloc_dynamic(64, 64, &vp_sf_cpu);
+    u32 vp_cc_off = alloc_dynamic(32, 32, &vp_cc_cpu);
+    u32 sc_off    = alloc_dynamic(32, 32, &sc_cpu);
+    u32 bl_off    = alloc_dynamic(64, 64, &bl_cpu);
+    u32 cc_off    = alloc_dynamic(64, 64, &cc_cpu);
+    if (vp_sf_off == 0xFFFFFFFF || vp_cc_off == 0xFFFFFFFF ||
+        sc_off == 0xFFFFFFFF || bl_off == 0xFFFFFFFF || cc_off == 0xFFFFFFFF)
+    {
+        return false;
+    }
+
+    write_sf_clip_viewport(vp_sf_cpu, w, h);
+    write_cc_viewport(vp_cc_cpu, 0.0f, 1.0f);
+    write_scissor_rect(sc_cpu, 0, 0, w - 1, h - 1);
+    write_blend_state(bl_cpu, GEN9_BLEND_OPAQUE, 0x0F);
+    write_color_calc_state(cc_cpu);
+
+    // 3. Emit preamble: DepthTest=ON, DepthWrite=ON, DepthFunc=ALWAYS(0), Cull=NONE, HasWriteableRT=0
+    batch_emit_3d_preamble(b, slab_ggtt, w, h,
+                           vp_sf_off, vp_cc_off, sc_off, bl_off, cc_off,
+                           true, true, false, false, GEN9_CMP_ALWAYS, false, 2);
+
+    u32 tmp[16];
+    u32 n;
+
+    // 4. Bind Tile-Y D32_FLOAT depth buffer
+    n = encode_depth_buffer(&tmp[0], depth_ggtt, w, h, true);
+    batch_append(b, &tmp[0], n);
+
+    // 5. Vertex Buffer (VB0: 48B, stride 16B) + Vertex Element (VE0: vec4 f32 @ 0) + Instancing
+    n = encode_vertex_buffers(&tmp[0], 0, vtx_ggtt, 48, 16, GEN9_MOCS_IDX_WB);
+    batch_append(b, &tmp[0], n);
+
+    ve_desc_t ve0;
+    ve0.vb_idx  = 0;
+    ve0.fmt     = GEN9_FMT_R32G32B32A32_FLOAT;
+    ve0.src_off = 0;
+    ve0.c0      = GEN9_VFCOMP_STORE_SRC;
+    ve0.c1      = GEN9_VFCOMP_STORE_SRC;
+    ve0.c2      = GEN9_VFCOMP_STORE_SRC;
+    ve0.c3      = GEN9_VFCOMP_STORE_SRC;
+    n = encode_vertex_elements(&tmp[0], &ve0, 1);
+    batch_append(b, &tmp[0], n);
+    batch_emit_vf_instancing_range(b, 1);
+
+    // 6. VS (clip passthrough, start_grf=2), SBE (0 attrs) + SBE_SWIZ, minimal PS (start_grf=3) + null BTI 0
+    n = encode_3dstate_vs(&tmp[0], vs_inst_off, 0, 1, true, 0, 0, 2);
+    batch_append(b, &tmp[0], n);
+    n = encode_3dstate_sbe(&tmp[0], 0, 1);
+    batch_append(b, &tmp[0], n);
+    n = encode_3dstate_sbe_swiz(&tmp[0], 0);
+    batch_append(b, &tmp[0], n);
+    n = encode_3dstate_ps(&tmp[0], ps_inst_off, 0, 3, 0, 0, true, false);
+    batch_append(b, &tmp[0], n);
+    batch_dw(b, GEN9_3DSTATE_BT_PS);
+    batch_dw(b, 0);
+
+    // 7. Draw 3-vertex fullscreen triangle + flush depth cache
+    n = encode_3dprimitive(&tmp[0], 3, 0, 1);
+    batch_append(b, &tmp[0], n);
+    b->draw_calls++;
+
+    n = encode_pipe_control(&tmp[0], GEN9_PC_CS_STALL | GEN9_PC_DEPTH_FLUSH, 0, 0, 0);
+    batch_append(b, &tmp[0], n);
+
+    return b->overflow == 0;
+}
+
+// ---- RCS0 Hardware Ring Lifecycle, Space Wait & Hang Telemetry ----
+
+void _rcs_dump_hang_regs(u8 *reason)
+{
+    if (!gpu::is_hw_available())
+    {
+        return;
+    }
+    u32 head  = gpu::mmio_r32(GPU_RCS_RING_HEAD);
+    u32 tail  = gpu::mmio_r32(GPU_RCS_RING_TAIL);
+    u32 acthd = gpu::mmio_r32(GPU_RCS_ACTHD);
+    u32 ipehr = gpu::mmio_r32(GEN9_RCS_IPEHR);
+    u32 idn   = gpu::mmio_r32(GPU_RCS_INSTDONE);
+    u8 msg[192];
+    c::snprintf(&msg[0], 192,
+                "GPU: RCS0 %s HEAD=0x%x TAIL=0x%x ACTHD=0x%x IPEHR=0x%x INSTDONE=0x%x\r\n",
+                reason, (u64)head, (u64)tail, (u64)acthd, (u64)ipehr, (u64)idn);
+    c::dbg_log(&msg[0]);
+}
+
+inline void _rcs_ring_emit(u32 dw)
+{
+    u32 idx = (_rcs.ring_tail >> 2) & (GPU_RING_DWORDS - 1);
+    _rcs.ring_cpu[idx] = dw;
+    _rcs.ring_tail = (_rcs.ring_tail + 4) & GPU_RING_MASK;
+}
+
+//# Poll GPU_RCS_RING_HEAD until at least needed_bytes of ring space are free (prevents ring overwrite).
+bool _rcs_ring_wait_space(u32 needed_bytes)
+{
+    gpu::shared_t *s = gpu::get_shared();
+    if (_rcs.hw_ready == 0 || s->g.hw_available == 0)
+    {
+        return false;
+    }
+    u32 free_c = (_rcs.ring_head - _rcs.ring_tail - 8) & GPU_RING_MASK;
+    if (free_c >= needed_bytes)
+    {
+        return true;
+    }
+
+    u64 t0       = c::pit_timestamp_us();
+    u64 spin_end = t0 + 2000;
+    u64 deadline = t0 + 50000;
+    while (true)
+    {
+        u32 head = gpu::mmio_r32(GPU_RCS_RING_HEAD) & 0x001FFFFC;
+        _rcs.ring_head = head;
+        u32 free_bytes = (head - _rcs.ring_tail - 8) & GPU_RING_MASK;
+        if (free_bytes >= needed_bytes)
+        {
+            return true;
+        }
+        u64 now = c::pit_timestamp_us();
+        if (now >= deadline)
+        {
+            break;
+        }
+        if (now < spin_end)
+        {
+            asm { pause }
+        }
+        else
+        {
+            c::task_yield();
+        }
+    }
+
+    _rcs_dump_hang_regs("ring_wait_space timeout");
+    s->g.stat_timeouts++;
+    return false;
+}
+
+void _rcs_ring_kick()
+{
+    if ((_rcs.ring_tail & 4) != 0)
+    {
+        _rcs_ring_emit(GPU_MI_NOOP);
+    }
+    asm
+    {
+        sfence
+    }
+    gpu::mmio_w32(GPU_RCS_RING_TAIL, _rcs.ring_tail);
+}
+
+void _rcs_program_mocs()
+{
+    if (_rcs.mocs_loaded != 0 || !gpu::is_hw_available())
+    {
+        return;
+    }
+    if (!gpu::fw_rcs_get())
+    {
+        return;
+    }
+    // Skylake Render Engine MOCS Table (entries 0=UC, 1=PTE, 2=WB+LLC+L3)
+    gpu::mmio_w32(GEN9_GFX_MOCS_BASE + 0, GEN9_MOCS_VAL_UC);
+    gpu::mmio_w32(GEN9_GFX_MOCS_BASE + 4, GEN9_MOCS_VAL_PTE);
+    gpu::mmio_w32(GEN9_GFX_MOCS_BASE + 8, GEN9_MOCS_VAL_WB);
+    // L3CC pairs (entries 0/1 = UC/WB, entries 2/3 = WB/WB)
+    gpu::mmio_w32(GEN9_LNCFCMOCS_BASE + 0, GEN9_L3CC_UC_WB_PAIR);
+    gpu::mmio_w32(GEN9_LNCFCMOCS_BASE + 4, GEN9_L3CC_WB_WB_PAIR);
+    _rcs.mocs_loaded = 1;
+    gpu::fw_rcs_put();
+}
+
+//# Flush RCS0 render/depth/data caches into coherent Skylake LLC and wait for HWSP seqno.
+//# Applies Skylake PIPE_CONTROL CS_STALL + STALL_AT_SCORE WA before post-sync immediate write.
+//# On timeout (GPU hang): dumps ACTHD/IPEHR/INSTDONE/HEAD/TAIL, resets ONLY GRDOM_RENDER,
+//# and falls back cleanly to CPU-SW without disturbing Display Engine / VBE VRAM.
+bool rcs_sync()
+{
+    gpu::shared_t *s = gpu::get_shared();
+    if (_rcs.hw_ready == 0 || s->g.hw_available == 0 || s->g.rcs_enabled == 0)
+    {
+        return true;
+    }
+    if (!gpu::fw_rcs_get())
+    {
+        return false;
+    }
+    if (!_rcs_ring_wait_space(64))
+    {
+        gpu::reset_render_engine();
+        _rcs.hw_ready    = 0;
+        _rcs.mocs_loaded = 0;
+        gpu::fw_rcs_put();
+        return false;
+    }
+
+    _rcs.next_seqno++;
+    if (_rcs.next_seqno == 0)
+    {
+        _rcs.next_seqno = 1;
+    }
+    u32 want = _rcs.next_seqno;
+    u64 fence_ggtt = (u64)GPU_GGTT_RCS_HWSP_BASE + (u64)GPU_HWSP_SEQNO_OFF;
+
+    // Skylake PRM WA: emit preceding CS_STALL + STALL_AT_SCORE PIPE_CONTROL before post-sync flush
+    u32 wa_pkt[6];
+    u32 wn = encode_pipe_control(&wa_pkt[0], GEN9_PC_CS_STALL | GEN9_PC_STALL_AT_SCORE, 0, 0, 0);
+    for (u32 i = 0; i < wn; i++)
+    {
+        _rcs_ring_emit(wa_pkt[i]);
+    }
+
+    u32 flags = GEN9_PC_CS_STALL | GEN9_PC_RT_FLUSH | GEN9_PC_DEPTH_FLUSH
+              | GEN9_PC_DC_FLUSH | GEN9_PC_POST_SYNC_IMM | GEN9_PC_USE_GGTT;
+    if (s->g.tlb_dirty_rcs != 0 || s->g.rcs_icache_dirty != 0)
+    {
+        flags = flags | GEN9_PC_TLB_INVAL | GEN9_PC_TEX_INVAL
+                      | GEN9_PC_STATE_INVAL | GEN9_PC_INST_INVAL
+                      | GEN9_PC_CONST_INVAL | GEN9_PC_VF_INVAL;
+        s->g.tlb_dirty_rcs    = 0;
+        s->g.rcs_icache_dirty = 0;
+    }
+
+    u32 pkt[6];
+    u32 n = encode_pipe_control(&pkt[0], flags, fence_ggtt, want, 0);
+    for (u32 i = 0; i < n; i++)
+    {
+        _rcs_ring_emit(pkt[i]);
+    }
+    _rcs_ring_kick();
+    _rcs.stat_syncs++;
+
+    u32 *hwsp_slot = (u32 *)((u64)_rcs.hwsp_cpu + (u64)GPU_HWSP_SEQNO_OFF);
+    u64 t0       = c::pit_timestamp_us();
+    u64 spin_end = t0 + 3000;
+    u64 deadline = t0 + 150000;
+    while (true)
+    {
+        if (*hwsp_slot == want)
+        {
+            asm
+            {
+                lfence
+            }
+            _rcs.last_seqno = want;
+            _rcs.ring_head  = _rcs.ring_tail;
+            gpu::fw_rcs_put();
+            return true;
+        }
+        u64 now = c::pit_timestamp_us();
+        if (now >= deadline)
+        {
+            break;
+        }
+        if (now < spin_end)
+        {
+            asm { pause }
+        }
+        else
+        {
+            c::task_yield();
+        }
+    }
+
+    // Hang recovery: dump full RCS telemetry, reset GRDOM_RENDER ONLY, preserve VBE display
+    _rcs_dump_hang_regs("sync timeout");
+    c::dbg_log("GPU: RCS0 sync timeout -- issuing render-only reset & CPU fallback\r\n");
+    gpu::reset_render_engine();
+    _rcs.hw_ready    = 0;
+    _rcs.mocs_loaded = 0;
+    gpu::fw_rcs_put();
+    return false;
+}
+
+bool _rcs_hw_start()
+{
+    gpu::shared_t *s = gpu::get_shared();
+    if (s->g.hw_available == 0 || _rcs.slab_cpu == (u8 *)(0))
+    {
+        return false;
+    }
+    if (!gpu::fw_rcs_get())
+    {
+        return false;
+    }
+
+    // Stop RCS0 ring cleanly before programming
+    gpu::mmio_w32(GPU_RCS_MI_MODE, 0x01000100);
+    u64 deadline = c::pit_timestamp_us() + 25000;
+    while (c::pit_timestamp_us() < deadline)
+    {
+        if ((gpu::mmio_r32(GPU_RCS_MI_MODE) & 0x0200) != 0)
+        {
+            break;
+        }
+        c::task_sleep_us(50);
+    }
+
+    gpu::mmio_w32(GPU_RCS_RING_CTL, 0);
+    gpu::mmio_w32(GPU_RCS_RING_HEAD, 0);
+    gpu::mmio_w32(GPU_RCS_RING_TAIL, 0);
+
+    // Select Legacy GGTT Ring Buffer mode on RCS0 (masked clear bit 15 RUN_LIST & bit 9 PPGTT)
+    gpu::mmio_w32(GPU_RCS_GFX_MODE, 0x82000000);
+
+    gpu::mmio_w32(GPU_RCS_HWS_PGA, GPU_GGTT_RCS_HWSP_BASE);
+    gpu::mmio_w32(GPU_RCS_RING_START, GPU_GGTT_RCS_RING_BASE);
+
+    u32 ctl = ((GPU_RING_BYTES - 4096) & 0x001FF000) | 1;
+    gpu::mmio_w32(GPU_RCS_RING_CTL, ctl);
+    gpu::mmio_w32(GPU_RCS_MI_MODE, 0x01000000);
+
+    u32 chk = gpu::mmio_r32(GPU_RCS_RING_CTL);
+    _rcs.ring_tail = 0;
+    _rcs.ring_head = 0;
+    if ((chk & 1) == 0)
+    {
+        gpu::fw_rcs_put();
+        return false;
+    }
+
+    _rcs_program_mocs();
+    _rcs.hw_ready         = 1;
+    s->g.rcs_available    = 1;
+    s->g.rcs_enabled      = 1;
+    s->g.tlb_dirty_rcs    = 1;
+    s->g.rcs_icache_dirty = 1;
+
+    // Smoke-verify RCS0 ring with a single PIPE_CONTROL fence
+    if (!rcs_sync())
+    {
+        s->g.rcs_available = 0;
+        s->g.rcs_enabled   = 0;
+        gpu::fw_rcs_put();
+        return false;
+    }
+
+    gpu::fw_rcs_put();
+    c::dbg_log("GPU:RCS0_START ok (MOCS+L3 configured, VBE preserved)\r\n");
+    return true;
+}
+
+void _rcs_hw_stop()
+{
+    gpu::shared_t *s = gpu::get_shared();
+    if (s->g.hw_available == 0)
+    {
+        return;
+    }
+    if (gpu::fw_rcs_get())
+    {
+        gpu::mmio_w32(GPU_RCS_MI_MODE, 0x01000100);
+        u64 deadline = c::pit_timestamp_us() + 10000;
+        while (c::pit_timestamp_us() < deadline)
+        {
+            if ((gpu::mmio_r32(GPU_RCS_MI_MODE) & 0x0200) != 0)
+            {
+                break;
+            }
+            c::task_sleep_us(50);
+        }
+        gpu::mmio_w32(GPU_RCS_RING_CTL, 0);
+        gpu::fw_rcs_put();
+    }
+    _rcs.hw_ready = 0;
+}
+
+//# Tear down RCS0 ring, unmap GGTT pages, and free both RCS slab and Geometry Arena cleanly.
+void rcs_shutdown()
+{
+    gpu::shared_t *s = gpu::get_shared();
+    u32 me = c::task_self_id();
+    if (s->g.rcs_owner_tid != 0 && me != 0 && s->g.rcs_owner_tid != me &&
+        c::task_is_alive(s->g.rcs_owner_tid))
+    {
+        return;
+    }
+
+    if (_rcs.inited == 0)
+    {
+        geo_arena_shutdown();
+        return;
+    }
+
+    // Drain & stop RCS0 hardware ring BEFORE freeing Geometry Arena or RCS slab!
+    if (_rcs.hw_ready != 0)
+    {
+        rcs_sync();
+        _rcs_hw_stop();
+    }
+
+    geo_arena_shutdown();
+
+    if (s->g.hw_available != 0)
+    {
+        u32 rpg = GPU_GGTT_RCS_RING_BASE >> 12;
+        for (u32 p = 0; p < GPU_RING_PAGES; p++)
+        {
+            gpu::ggtt_clear_pte(rpg + p);
+        }
+        gpu::ggtt_clear_pte(GPU_GGTT_RCS_HWSP_BASE >> 12);
+        c::task_clear_hw_quiesce(s->g.bar0 + GPU_RCS_RING_CTL);
+        c::task_clear_hw_quiesce(s->g.bar0 + GPU_RCS_MI_MODE);
+    }
+
+    if (_rcs.slab_ggtt_pg != 0 && _rcs.slab_ggtt_cnt > 0)
+    {
+        gpu::ggtt_unmap_range(_rcs.slab_ggtt_pg, _rcs.slab_ggtt_cnt);
+    }
+
+    if (_rcs.slab_cpu != (u8 *)(0))
+    {
+        c::task_dma_free_pages(_rcs.slab_cpu);
+    }
+
+    s->g.rcs_available = 0;
+    s->g.rcs_enabled   = 0;
+    s->g.rcs_owner_tid = 0;
+    s->g.rcs_ext       = (u8 *)(0);
+    s->g.rcs_start_fn  = (u8 *)(0);
+    s->g.rcs_stop_fn   = (u8 *)(0);
+    s->g.rcs_sync_fn   = (u8 *)(0);
+    s->g.rcs_shut_fn   = (u8 *)(0);
+    c::memset((u8 *)&_rcs, 0, sizeof(rcs_state_t));
+}
+
+//# Initialize the Gen9 RCS0 3D engine, single 2 MiB state slab, and RAM-adaptive Geometry DMA Arena.
+//# On T470 HW allocates both slabs eagerly; on QEMU/CPU-SW registers hooks cleanly and lets
+//# SIM-3D allocate the CPU scratch arena lazily on first geometry upload.
+bool rcs_init()
+{
+    gpu::init();
+    gpu::shared_t *s = gpu::get_shared();
+    if (_rcs.inited != 0)
+    {
+        return _rcs.hw_ready != 0;
+    }
+
+    // Never stomp another live task's RCS0 callbacks/DMA ownership
+    u32 me = c::task_self_id();
+    if (s->g.rcs_owner_tid != 0 && me != 0 && s->g.rcs_owner_tid != me &&
+        c::task_is_alive(s->g.rcs_owner_tid))
+    {
+        return s->g.rcs_available != 0;
+    }
+
+    c::memset((u8 *)&_rcs, 0, sizeof(rcs_state_t));
+    s->g.rcs_owner_tid = me;
+    s->g.rcs_ext       = (u8 *)&_rcs;
+    s->g.rcs_start_fn  = (u8 *)&_rcs_hw_start;
+    s->g.rcs_stop_fn   = (u8 *)&_rcs_hw_stop;
+    s->g.rcs_sync_fn   = (u8 *)&rcs_sync;
+    s->g.rcs_shut_fn   = (u8 *)&rcs_shutdown;
+    _rcs.inited        = 1;
+
+    if (s->g.hw_available == 0)
+    {
+        return false;
+    }
+
+    u8 *slab = c::task_dma_alloc_pages(GEN9_RCS_SLAB_PAGES);
+    if (!slab)
+    {
+        c::dbg_log("GPU: RCS0 slab DMA alloc failed -- 3D unavailable\r\n");
+        rcs_shutdown();
+        return false;
+    }
+    c::memset(slab, 0, GEN9_RCS_SLAB_BYTES);
+
+    _rcs.slab_cpu = slab;
+    _rcs.ring_cpu = (u32 *)(slab + GEN9_OFF_RING);
+    _rcs.hwsp_cpu = (u32 *)(slab + GEN9_OFF_HWSP);
+
+    // Map fixed RCS ring + HWSP at 0x01005000..0x01009FFF
+    u32 rpg = GPU_GGTT_RCS_RING_BASE >> 12;
+    for (u32 p = 0; p < GPU_RING_PAGES; p++)
+    {
+        gpu::ggtt_write_pte(rpg + p, (u64)(slab + GEN9_OFF_RING) + ((u64)p * 4096));
+    }
+    gpu::ggtt_write_pte(GPU_GGTT_RCS_HWSP_BASE >> 12, (u64)(slab + GEN9_OFF_HWSP));
+
+    // Map Instruction + Dynamic + Surface + Batch sub-arenas into dynamic GGTT
+    u64 sub_phys  = (u64)(slab + GEN9_OFF_INST_HEAP);
+    u64 sub_bytes = GEN9_RCS_SLAB_BYTES - GEN9_OFF_INST_HEAP;
+    u64 sub_ggtt  = gpu::ggtt_map_phys(sub_phys, sub_bytes, &_rcs.slab_ggtt_pg, &_rcs.slab_ggtt_cnt);
+    if (sub_ggtt == 0)
+    {
+        rcs_shutdown();
+        return false;
+    }
+    // Store base adjusted so (slab_ggtt_base + GEN9_OFF_INST_HEAP == sub_ggtt)
+    _rcs.slab_ggtt_base = sub_ggtt - (u64)GEN9_OFF_INST_HEAP;
+
+    if (!geo_arena_init())
+    {
+        rcs_shutdown();
+        return false;
+    }
+
+    c::task_register_hw_quiesce(s->g.bar0 + GPU_RCS_MI_MODE, 0x01000100, HW_QUIESCE_MMIO32);
+    c::task_register_hw_quiesce(s->g.bar0 + GPU_RCS_RING_CTL, 0, HW_QUIESCE_MMIO32);
+    if (!_rcs_hw_start())
+    {
+        rcs_shutdown();
+        return false;
+    }
+    return true;
+}
+
+//# Submit a completed batch buffer (ending with MI_BATCH_BUFFER_END) to RCS0 and sync.
+bool submit_batch_and_sync(batch_t *b)
+{
+    if (!b || b->overflow != 0 || b->count == 0)
+    {
+        return false;
+    }
+    batch_dw(b, GEN9_MI_BATCH_END);
+    if ((b->count & 1) != 0)
+    {
+        batch_dw(b, GPU_MI_NOOP);
+    }
+
+    gpu::shared_t *s = gpu::get_shared();
+    if (_rcs.hw_ready == 0 || s->g.rcs_enabled == 0 || s->g.mode != GPU_MODE_3D)
+    {
+        return true;
+    }
+    if (!gpu::fw_rcs_get())
+    {
+        return false;
+    }
+    if (!_rcs_ring_wait_space(80))
+    {
+        gpu::reset_render_engine();
+        _rcs.hw_ready    = 0;
+        _rcs.mocs_loaded = 0;
+        gpu::fw_rcs_put();
+        return false;
+    }
+
+    // Pre-batch TLB + Instruction/State/Const/VF/Tex invalidation BEFORE MI_BATCH_BUFFER_START
+    if (s->g.tlb_dirty_rcs != 0 || s->g.rcs_icache_dirty != 0)
+    {
+        u32 pre_wa[6];
+        u32 wn = encode_pipe_control(&pre_wa[0], GEN9_PC_CS_STALL | GEN9_PC_STALL_AT_SCORE, 0, 0, 0);
+        for (u32 i = 0; i < wn; i++)
+        {
+            _rcs_ring_emit(pre_wa[i]);
+        }
+        u32 pre_inv[6];
+        u32 inv_flags = GEN9_PC_CS_STALL | GEN9_PC_TLB_INVAL | GEN9_PC_INST_INVAL
+                      | GEN9_PC_STATE_INVAL | GEN9_PC_CONST_INVAL | GEN9_PC_VF_INVAL | GEN9_PC_TEX_INVAL;
+        u32 in = encode_pipe_control(&pre_inv[0], inv_flags, 0, 0, 0);
+        for (u32 i = 0; i < in; i++)
+        {
+            _rcs_ring_emit(pre_inv[i]);
+        }
+        s->g.tlb_dirty_rcs    = 0;
+        s->g.rcs_icache_dirty = 0;
+    }
+
+    asm
+    {
+        sfence
+    }
+    _rcs_ring_emit(GEN9_MI_BATCH_START);
+    _rcs_ring_emit((u32)(b->ggtt_base & 0xFFFFFFFC));
+    _rcs_ring_emit((u32)((b->ggtt_base >> 32) & 0xFFFF));
+    _rcs_ring_emit(GPU_MI_NOOP);
+    _rcs_ring_kick();
+
+    _rcs.stat_batches++;
+    _rcs.stat_draws += (u64)b->draw_calls;
+    bool ok = rcs_sync();
+    gpu::fw_rcs_put();
+    return ok;
+}
+
+rcs_state_t *get_rcs_state()
+{
+    return &_rcs;
+}
+
+geo_arena_t *get_geo_arena()
+{
+    return &_geo;
+}
+
+} // namespace gpu_3d
+
+#endif

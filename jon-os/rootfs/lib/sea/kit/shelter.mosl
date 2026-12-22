@@ -1,0 +1,496 @@
+/*************************************************************************************//*
+/
+/  Sea 3D Survival Kit — Chunk-Persisted Shelter Fortification & Sleep Resolution
+/   - Window planks (0..3), curtains/blinds, door locks/wedges, and hallway traps
+/   - Backed 100% by sea::chunk_delta_store_t keys (zero custom file format)
+/   - Pure deterministic shelter_eval_security() -> UNSAFE / RISKY / SECURE / FORTIFIED
+/   - Pure deterministic shelter_resolve_sleep() via sea/procgen.mosl ->
+/     PEACEFUL / BREACH / CAPTURED with weakest entry selection & alarm warning
+/   - 100% genre-agnostic Layer 2 kit; zero game-specific strings or IDs
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_SEA_KIT_SHELTER
+#define MOSL_SEA_KIT_SHELTER
+
+#include "/lib/c/all.mosl"
+#include "/lib/math.mosl"
+#include "/lib/sea/procgen.mosl"
+#include "/lib/sea/chunks.mosl"
+
+#define KIT_FORT_KEY_STATE    0x46525401
+#define KIT_FORT_DELTA_FLAG   0x00000001
+#define KIT_FORT_MAX_PLANKS   3
+
+#define KIT_SLOT_WINDOW       0
+#define KIT_SLOT_DOOR         1
+#define KIT_SLOT_HALLWAY      2
+
+#define KIT_TRAP_NONE         0
+#define KIT_TRAP_ALARM        1
+#define KIT_TRAP_HAZARD       2
+
+#define KIT_SEC_UNSAFE        0
+#define KIT_SEC_RISKY         1
+#define KIT_SEC_SECURE        2
+#define KIT_SEC_FORTIFIED     3
+
+#define KIT_SLEEP_PEACEFUL    0
+#define KIT_SLEEP_BREACH      1
+#define KIT_SLEEP_CAPTURED    2
+
+namespace sea
+{
+
+struct fort_slot_t
+{
+    i32 cx;
+    i32 cz;
+    u32 local_id;
+    u8  kind;
+    u8  planks;
+    u8  curtain_closed;
+    u8  trap_kind;
+    u8  locked;
+    u8  trap_armed;
+    u16 _pad;
+    f32 hp;
+};
+
+struct shelter_eval_t
+{
+    u32 tier;
+    i32 score;
+    u32 open_entries;
+    u32 uncurtained_windows;
+    u32 armed_alarms;
+    u32 armed_hazards;
+};
+
+struct sleep_result_t
+{
+    u32  outcome;
+    f32  wake_hour;
+    i32  breach_slot_idx;
+    bool alarm_warned;
+    f32  breach_prob;
+    f32  capture_prob;
+};
+
+/* ---- Chunk-Delta-Backed Fortification Slots ---- */
+
+//# Initialize a default unfortified shelter slot bound to (cx, cz, local_id).
+void fort_slot_init(fort_slot_t *s, i32 cx, i32 cz, u32 local_id, u8 kind)
+{
+    if (!s)
+    {
+        return;
+    }
+    c::memset((u8 *)s, 0, sizeof(fort_slot_t));
+    s->cx       = cx;
+    s->cz       = cz;
+    s->local_id = local_id;
+    s->kind     = kind;
+}
+
+//# Persist a fortification slot into sea::chunk_delta_store_t (reuses canonical save_io deltas).
+bool fort_slot_save(chunk_delta_store_t *ds, fort_slot_t *s)
+{
+    if (!ds || !s)
+    {
+        return false;
+    }
+    u64 packed = ((u64)s->kind & 0xFF)
+               | (((u64)s->planks & 0xFF) << 8)
+               | (((u64)s->curtain_closed & 0xFF) << 16)
+               | (((u64)s->trap_kind & 0xFF) << 24)
+               | (((u64)s->locked & 0xFF) << 32)
+               | (((u64)s->trap_armed & 0xFF) << 40);
+    return delta_store_set(ds, s->cx, s->cz, s->local_id, KIT_FORT_KEY_STATE,
+                           (i64)packed, clamp_f32(s->hp, 0.0f, 100.0f), KIT_FORT_DELTA_FLAG);
+}
+
+//# Load a fortification slot from sea::chunk_delta_store_t; initializes defaults if not stored.
+//# Returns true if a persisted record was found, false if defaults were used.
+bool fort_slot_load(chunk_delta_store_t *ds, i32 cx, i32 cz, u32 local_id,
+                    u8 default_kind, fort_slot_t *out_s)
+{
+    if (!out_s)
+    {
+        return false;
+    }
+    fort_slot_init(out_s, cx, cz, local_id, default_kind);
+    if (!ds)
+    {
+        return false;
+    }
+    chunk_delta_t d;
+    if (!delta_store_get(ds, cx, cz, local_id, KIT_FORT_KEY_STATE, &d))
+    {
+        return false;
+    }
+    u64 packed = (u64)d.val_i;
+    out_s->kind           = (u8)(packed & 0xFF);
+    out_s->planks         = (u8)((packed >> 8) & 0xFF);
+    out_s->curtain_closed = (u8)((packed >> 16) & 0xFF);
+    out_s->trap_kind      = (u8)((packed >> 24) & 0xFF);
+    out_s->locked         = (u8)((packed >> 32) & 0xFF);
+    out_s->trap_armed     = (u8)((packed >> 40) & 0xFF);
+    if (out_s->planks > KIT_FORT_MAX_PLANKS)
+    {
+        out_s->planks = KIT_FORT_MAX_PLANKS;
+    }
+    out_s->hp = clamp_f32(d.val_f, 0.0f, 100.0f);
+    return true;
+}
+
+//# Nail a plank onto a window slot (up to KIT_FORT_MAX_PLANKS = 3) and persist to delta store.
+bool fort_slot_add_plank(chunk_delta_store_t *ds, fort_slot_t *s)
+{
+    if (!s || s->kind != KIT_SLOT_WINDOW || s->planks >= KIT_FORT_MAX_PLANKS)
+    {
+        return false;
+    }
+    s->planks = (u8)(s->planks + 1);
+    s->hp     = clamp_f32((f32)s->planks * 33.4f, 0.0f, 100.0f);
+    if (ds)
+    {
+        return fort_slot_save(ds, s);
+    }
+    return true;
+}
+
+//# Open or close curtains/blinds on a window slot and persist to delta store.
+bool fort_slot_set_curtain(chunk_delta_store_t *ds, fort_slot_t *s, bool closed)
+{
+    if (!s || s->kind != KIT_SLOT_WINDOW)
+    {
+        return false;
+    }
+    s->curtain_closed = closed ? 1 : 0;
+    if (ds)
+    {
+        return fort_slot_save(ds, s);
+    }
+    return true;
+}
+
+//# Lock and/or brace a door slot with barricade HP and persist to delta store.
+bool fort_slot_reinforce_door(chunk_delta_store_t *ds, fort_slot_t *s, bool locked, f32 hp_add)
+{
+    if (!s || s->kind != KIT_SLOT_DOOR)
+    {
+        return false;
+    }
+    s->locked = locked ? 1 : 0;
+    if (hp_add > 0.0f)
+    {
+        s->hp = clamp_f32(s->hp + hp_add, 0.0f, 100.0f);
+    }
+    if (ds)
+    {
+        return fort_slot_save(ds, s);
+    }
+    return true;
+}
+
+//# Install or arm/disarm a trap on a hallway or entry slot and persist to delta store.
+bool fort_slot_set_trap(chunk_delta_store_t *ds, fort_slot_t *s, u8 trap_kind, bool armed)
+{
+    if (!s)
+    {
+        return false;
+    }
+    s->trap_kind  = trap_kind;
+    s->trap_armed = (trap_kind != KIT_TRAP_NONE && armed) ? 1 : 0;
+    if (ds)
+    {
+        return fort_slot_save(ds, s);
+    }
+    return true;
+}
+
+//# Apply breach damage to a fortified slot (breaking planks/wedges cleanly) and persist.
+bool fort_slot_damage(chunk_delta_store_t *ds, fort_slot_t *s, f32 dmg)
+{
+    if (!s || dmg <= 0.0f)
+    {
+        return false;
+    }
+    s->hp = clamp_f32(s->hp - dmg, 0.0f, 100.0f);
+    if (s->kind == KIT_SLOT_WINDOW)
+    {
+        if (s->hp <= 0.0f)
+        {
+            s->planks = 0;
+        }
+        else if (s->hp <= 34.0f && s->planks > 1)
+        {
+            s->planks = 1;
+        }
+        else if (s->hp <= 67.0f && s->planks > 2)
+        {
+            s->planks = 2;
+        }
+    }
+    else if (s->kind == KIT_SLOT_DOOR && s->hp <= 0.0f)
+    {
+        s->locked = 0;
+    }
+    if (ds)
+    {
+        return fort_slot_save(ds, s);
+    }
+    return true;
+}
+
+/* ---- Pure Security Rating & Deterministic Sleep Resolver ---- */
+
+f32 _fort_entry_strength(fort_slot_t *s, bool light_leak)
+{
+    if (s->kind == KIT_SLOT_WINDOW)
+    {
+        f32 pts = 0.0f;
+        if (s->planks == 1)
+        {
+            pts = 35.0f;
+        }
+        else if (s->planks == 2)
+        {
+            pts = 65.0f;
+        }
+        else if (s->planks >= 3)
+        {
+            pts = 85.0f;
+        }
+        if (s->curtain_closed != 0)
+        {
+            pts = pts + 15.0f;
+        }
+        else if (light_leak)
+        {
+            pts = pts - 35.0f;
+        }
+        return clamp_f32(pts, 0.0f, 100.0f);
+    }
+    if (s->kind == KIT_SLOT_DOOR)
+    {
+        f32 pts = (s->locked != 0) ? 50.0f : 0.0f;
+        pts = pts + clamp_f32(s->hp, 0.0f, 100.0f) * 0.5f;
+        return clamp_f32(pts, 0.0f, 100.0f);
+    }
+    return 100.0f;
+}
+
+//# Evaluate overall shelter security from fortification slots and indoor light leak status.
+u32 shelter_eval_security(fort_slot_t *slots, u32 count, bool light_leak,
+                          shelter_eval_t *out_eval = (shelter_eval_t *)(0))
+{
+    shelter_eval_t ev;
+    c::memset((u8 *)&ev, 0, sizeof(shelter_eval_t));
+
+    if (!slots || count == 0)
+    {
+        ev.tier  = KIT_SEC_UNSAFE;
+        ev.score = 0;
+        if (out_eval)
+        {
+            *out_eval = ev;
+        }
+        return ev.tier;
+    }
+
+    f32 entry_sum   = 0.0f;
+    u32 entry_count = 0;
+    for (u32 i = 0; i < count; i++)
+    {
+        fort_slot_t *s = &slots[i];
+        if (s->trap_armed != 0)
+        {
+            if (s->trap_kind == KIT_TRAP_ALARM)
+            {
+                ev.armed_alarms++;
+            }
+            else if (s->trap_kind == KIT_TRAP_HAZARD)
+            {
+                ev.armed_hazards++;
+            }
+        }
+
+        if (s->kind == KIT_SLOT_WINDOW)
+        {
+            entry_count++;
+            if (s->planks == 0)
+            {
+                ev.open_entries++;
+            }
+            if (s->curtain_closed == 0)
+            {
+                ev.uncurtained_windows++;
+            }
+            entry_sum = entry_sum + _fort_entry_strength(s, light_leak);
+        }
+        else if (s->kind == KIT_SLOT_DOOR)
+        {
+            entry_count++;
+            if (s->locked == 0 && s->hp <= 0.0f)
+            {
+                ev.open_entries++;
+            }
+            entry_sum = entry_sum + _fort_entry_strength(s, light_leak);
+        }
+    }
+
+    if (entry_count == 0)
+    {
+        ev.tier  = KIT_SEC_UNSAFE;
+        ev.score = 0;
+        if (out_eval)
+        {
+            *out_eval = ev;
+        }
+        return ev.tier;
+    }
+
+    f32 avg = entry_sum / (f32)entry_count;
+    f32 trap_bonus = (f32)(ev.armed_alarms * 8 + ev.armed_hazards * 6);
+    if (trap_bonus > 20.0f)
+    {
+        trap_bonus = 20.0f;
+    }
+    f32 total = clamp_f32(avg + trap_bonus, 0.0f, 100.0f);
+
+    if (ev.open_entries == entry_count && total > 20.0f)
+    {
+        total = 20.0f;
+    }
+    else if (ev.open_entries > 0 && total > 54.0f)
+    {
+        total = 54.0f;
+    }
+    else if (light_leak && ev.uncurtained_windows > 0 && total > 79.0f)
+    {
+        total = 79.0f;
+    }
+
+    ev.score = (i32)(total + 0.5f);
+    if (ev.score < 25)
+    {
+        ev.tier = KIT_SEC_UNSAFE;
+    }
+    else if (ev.score < 55)
+    {
+        ev.tier = KIT_SEC_RISKY;
+    }
+    else if (ev.score < 85)
+    {
+        ev.tier = KIT_SEC_SECURE;
+    }
+    else
+    {
+        ev.tier = KIT_SEC_FORTIFIED;
+    }
+
+    if (out_eval)
+    {
+        *out_eval = ev;
+    }
+    return ev.tier;
+}
+
+//# Deterministically resolve a sleep cycle given world_seed, day, shelter_id, security & threat.
+u32 shelter_resolve_sleep(u64 world_seed, u32 day, u32 shelter_id, shelter_eval_t *ev,
+                          fort_slot_t *slots, u32 slot_count, f32 threat_level,
+                          sleep_result_t *out_res = (sleep_result_t *)(0))
+{
+    sleep_result_t res;
+    c::memset((u8 *)&res, 0, sizeof(sleep_result_t));
+    res.outcome         = KIT_SLEEP_PEACEFUL;
+    res.wake_hour       = 6.0f;
+    res.breach_slot_idx = -1;
+
+    f32 thr  = clamp_f32(threat_level, 0.0f, 1.0f);
+    u32 tier = ev ? ev->tier : KIT_SEC_UNSAFE;
+
+    f32 cap_p = 0.0f;
+    f32 brk_p = 0.0f;
+    if (tier == KIT_SEC_FORTIFIED)
+    {
+        cap_p = 0.0f;
+        brk_p = (thr > 0.85f) ? ((thr - 0.85f) * 0.40f) : 0.0f;
+    }
+    else if (tier == KIT_SEC_SECURE)
+    {
+        cap_p = 0.0f;
+        brk_p = 0.02f + thr * 0.12f;
+    }
+    else if (tier == KIT_SEC_RISKY)
+    {
+        cap_p = (thr > 0.75f) ? ((thr - 0.75f) * 0.30f) : 0.0f;
+        brk_p = 0.25f + thr * 0.45f;
+    }
+    else
+    {
+        cap_p = 0.25f + thr * 0.55f;
+        brk_p = 0.65f + thr * 0.30f;
+    }
+
+    res.capture_prob = clamp_f32(cap_p, 0.0f, 1.0f);
+    res.breach_prob  = clamp_f32(brk_p, 0.0f, 1.0f);
+
+    /* Identify weakest entry slot as the breach target */
+    i32 weakest_idx = -1;
+    f32 weakest_str = 1000.0f;
+    if (slots && slot_count > 0)
+    {
+        for (u32 i = 0; i < slot_count; i++)
+        {
+            if (slots[i].kind == KIT_SLOT_WINDOW || slots[i].kind == KIT_SLOT_DOOR)
+            {
+                f32 st = _fort_entry_strength(&slots[i], false);
+                if (st < weakest_str)
+                {
+                    weakest_str = st;
+                    weakest_idx = (i32)i;
+                }
+            }
+        }
+    }
+
+    rng_t rng;
+    u64 seed = hash_coord(world_seed, (i32)day, (i32)shelter_id, 0x51EE9701);
+    rng_seed(&rng, seed, 0xA1B2C3D4);
+    f32 roll = rng_f32(&rng);
+
+    if (roll < res.capture_prob)
+    {
+        res.outcome         = KIT_SLEEP_CAPTURED;
+        res.wake_hour       = 2.5f;
+        res.breach_slot_idx = weakest_idx;
+        res.alarm_warned    = (ev && ev->armed_alarms > 0);
+    }
+    else if (roll < res.capture_prob + res.breach_prob)
+    {
+        res.outcome         = KIT_SLEEP_BREACH;
+        res.wake_hour       = rng_range_f32(&rng, 1.5f, 3.5f);
+        res.breach_slot_idx = weakest_idx;
+        res.alarm_warned    = (ev && ev->armed_alarms > 0);
+    }
+    else
+    {
+        res.outcome         = KIT_SLEEP_PEACEFUL;
+        res.wake_hour       = 6.0f;
+        res.breach_slot_idx = -1;
+        res.alarm_warned    = false;
+    }
+
+    if (out_res)
+    {
+        *out_res = res;
+    }
+    return res.outcome;
+}
+
+} // namespace sea
+
+#endif

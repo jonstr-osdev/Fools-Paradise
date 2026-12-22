@@ -1,0 +1,859 @@
+#ifndef MOSL_GPU_EU
+#define MOSL_GPU_EU
+
+// gpu/eu.mosl -- Intel Gen9 (Skylake HD 520) 128-bit Uncompressed EU ISA
+//                Instruction Emitter & Validator in 100% pure MOSL.
+//
+// Encodes native uncompressed 128-bit (4 x u32) Gen9 Execution Unit instructions
+// in Align1 (2-source / 1-source / send) and Align16 (3-source MAD/LRP) formats.
+// Every bitfield matches the Intel Gen9 PRM Vol 7 / Mesa brw_inst.h layout.
+
+#include "/lib/c/all.mosl"
+
+// Gen9 EU Opcodes (DW0 bits [6:0])
+#define EU_OP_NOP       0x00
+#define EU_OP_MOV       0x01
+#define EU_OP_SEL       0x02
+#define EU_OP_NOT       0x04
+#define EU_OP_AND       0x05
+#define EU_OP_OR        0x06
+#define EU_OP_XOR       0x07
+#define EU_OP_SHR       0x08
+#define EU_OP_SHL       0x09
+#define EU_OP_ASR       0x0C
+#define EU_OP_CMP       0x10
+#define EU_OP_IF        0x22
+#define EU_OP_ELSE      0x24
+#define EU_OP_ENDIF     0x25
+#define EU_OP_SEND      0x31
+#define EU_OP_SENDC     0x32
+#define EU_OP_MATH      0x38
+#define EU_OP_ADD       0x40
+#define EU_OP_MUL       0x41
+#define EU_OP_FRC       0x43
+#define EU_OP_RNDD      0x45
+#define EU_OP_DP4       0x54
+#define EU_OP_DP3       0x56
+#define EU_OP_PLN       0x5A
+#define EU_OP_MAD       0x5B
+#define EU_OP_LRP       0x5C
+
+// Register Files
+#define EU_FILE_ARF     0
+#define EU_FILE_GRF     1
+#define EU_FILE_IMM     3
+
+// ARF Register Numbers
+#define EU_ARF_NULL     0x00
+
+// Gen9 Hardware Data Types (4-bit)
+#define EU_TYPE_UD      0
+#define EU_TYPE_D       1
+#define EU_TYPE_UW      2
+#define EU_TYPE_W       3
+#define EU_TYPE_UB      4
+#define EU_TYPE_B       5
+#define EU_TYPE_F       7
+
+// Execution Sizes (DW0 bits [23:21])
+#define EU_EXEC_1       0
+#define EU_EXEC_2       1
+#define EU_EXEC_4       2
+#define EU_EXEC_8       3
+#define EU_EXEC_16      4
+
+// Horizontal Stride Encodings
+#define EU_HSTRIDE_0    0
+#define EU_HSTRIDE_1    1
+#define EU_HSTRIDE_2    2
+#define EU_HSTRIDE_4    3
+
+// Width Encodings
+#define EU_WIDTH_1      0
+#define EU_WIDTH_2      1
+#define EU_WIDTH_4      2
+#define EU_WIDTH_8      3
+
+// Vertical Stride Encodings
+#define EU_VSTRIDE_0    0
+#define EU_VSTRIDE_1    1
+#define EU_VSTRIDE_2    2
+#define EU_VSTRIDE_4    3
+#define EU_VSTRIDE_8    4
+#define EU_VSTRIDE_16   5
+
+// Condition Modifiers (DW0 bits [27:24])
+#define EU_COND_NONE    0
+#define EU_COND_Z       1
+#define EU_COND_NZ      2
+#define EU_COND_G       3
+#define EU_COND_GE      4
+#define EU_COND_L       5
+#define EU_COND_LE      6
+
+// Math Function Control (DW0 bits [27:24] when opcode == EU_OP_MATH)
+#define EU_MATH_INV     1
+#define EU_MATH_LOG     2
+#define EU_MATH_EXP     3
+#define EU_MATH_SQRT    4
+#define EU_MATH_RSQ     5
+#define EU_MATH_SIN     6
+#define EU_MATH_COS     7
+#define EU_MATH_POW     9
+
+// Gen9 Shared Function IDs (DW0 bits [27:24] when opcode == SEND/SENDC)
+#define EU_SFID_SAMPLER     2
+#define EU_SFID_DP_RENDER   5
+#define EU_SFID_URB         6
+#define EU_SFID_DP_CONST    9
+
+// Operand modifiers
+#define EU_MOD_ABS          1
+#define EU_MOD_NEG          2
+
+// Gen9 Data Port Render Target Write Message Control (SIMD8 Single Source)
+#define EU_RT_MSG_WRITE     0x0C        // Render Target Write (bits [17:14])
+#define EU_RT_SUBTYPE_SIMD8 0x04        // SIMD8 Single Source (bits [10:8])
+#define EU_RT_LAST_RT_BIT   0x00001000  // bit 12: Last Render Target
+
+// Gen9 Sampler Message Types (DW3 bits [16:12], Skylake PRM Vol 2d Sampling Engine)
+#define EU_SMP_MSG_SAMPLE   0x00        // SIMD8 sample (bits [16:12] = 0x00: filtered 2D/3D sample)
+#define EU_SMP_MSG_SAMPLE_C 0x19        // SIMD8 sample_c_lz (bits [16:12] = 0x19: shadow depth compare @ LOD 0)
+#define EU_SMP_MSG_LD       0x1A        // SIMD8 ld_lz (bits [16:12] = 0x1A: unfiltered integer texel fetch @ LOD 0)
+#define EU_SMP_SIMD8_MODE   0x00020000  // bits [18:17] = 1 (SIMD8)
+
+// Gen9 URB Message Type (SIMD8 Write)
+#define EU_URB_MSG_SIMD8_WR 0x07        // URB_WRITE_SIMD8
+
+// End of Thread bit in DW3 (bit 127 of 128-bit instruction)
+#define EU_SEND_EOT_BIT     0x80000000
+
+namespace gpu_eu
+{
+
+struct reg_t
+{
+    u8  file;
+    u8  num;
+    u8  subreg;         // byte offset 0..31 within 32-byte GRF
+    u8  type;
+    u8  vstride;
+    u8  width;
+    u8  hstride;
+    u8  mods;           // EU_MOD_ABS | EU_MOD_NEG
+    u32 imm32;
+};
+
+struct prog_t
+{
+    u32 *dwords;        // 4 u32 per instruction
+    u32  insn_count;
+    u32  insn_cap;
+    u8   overflow;
+    u8   _pad[3];
+};
+
+// ---- Program Buffer Lifecycle ----
+
+//# Initialize an EU program emitter pointing at caller-owned dword storage (cap_insns * 4 u32s).
+void prog_init(prog_t *p, u32 *buf, u32 cap_insns)
+{
+    if (!p)
+    {
+        return;
+    }
+    p->dwords     = buf;
+    p->insn_count = 0;
+    p->insn_cap   = cap_insns;
+    p->overflow   = 0;
+}
+
+//# Return emitted program size in bytes (always a multiple of 16).
+u32 prog_bytes(prog_t *p)
+{
+    if (!p)
+    {
+        return 0;
+    }
+    return p->insn_count * 16;
+}
+
+// ---- Register Constructors ----
+
+//# Construct a standard SIMD8 GRF register operand (r<num>.<subreg_bytes>:<type>, <8;8,1>).
+reg_t grf(u8 num, u8 type = EU_TYPE_F, u8 subreg_bytes = 0)
+{
+    reg_t r;
+    r.file    = EU_FILE_GRF;
+    r.num     = num;
+    r.subreg  = subreg_bytes & 31;
+    r.type    = type;
+    r.vstride = EU_VSTRIDE_8;
+    r.width   = EU_WIDTH_8;
+    r.hstride = EU_HSTRIDE_1;
+    r.mods    = 0;
+    r.imm32   = 0;
+    return r;
+}
+
+//# Construct a scalar/broadcast GRF operand (r<num>.<subreg_bytes>:<type>, <0;1,0>).
+reg_t grf_scalar(u8 num, u8 type = EU_TYPE_F, u8 subreg_bytes = 0)
+{
+    reg_t r;
+    r.file    = EU_FILE_GRF;
+    r.num     = num;
+    r.subreg  = subreg_bytes & 31;
+    r.type    = type;
+    r.vstride = EU_VSTRIDE_0;
+    r.width   = EU_WIDTH_1;
+    r.hstride = EU_HSTRIDE_0;
+    r.mods    = 0;
+    r.imm32   = 0;
+    return r;
+}
+
+//# Construct the architectural NULL register (used as discard destination on send/cmp).
+reg_t reg_null(u8 type = EU_TYPE_UD)
+{
+    reg_t r;
+    r.file    = EU_FILE_ARF;
+    r.num     = EU_ARF_NULL;
+    r.subreg  = 0;
+    r.type    = type;
+    r.vstride = EU_VSTRIDE_0;
+    r.width   = EU_WIDTH_1;
+    r.hstride = EU_HSTRIDE_1;
+    r.mods    = 0;
+    r.imm32   = 0;
+    return r;
+}
+
+//# Construct a 32-bit float immediate operand.
+reg_t imm_f32(f32 val)
+{
+    reg_t r;
+    r.file    = EU_FILE_IMM;
+    r.num     = 0;
+    r.subreg  = 0;
+    r.type    = EU_TYPE_F;
+    r.vstride = EU_VSTRIDE_0;
+    r.width   = EU_WIDTH_1;
+    r.hstride = EU_HSTRIDE_0;
+    r.mods    = 0;
+    r.imm32   = *(u32 *)&val;
+    return r;
+}
+
+//# Construct a 32-bit unsigned integer immediate operand.
+reg_t imm_u32(u32 val)
+{
+    reg_t r;
+    r.file    = EU_FILE_IMM;
+    r.num     = 0;
+    r.subreg  = 0;
+    r.type    = EU_TYPE_UD;
+    r.vstride = EU_VSTRIDE_0;
+    r.width   = EU_WIDTH_1;
+    r.hstride = EU_HSTRIDE_0;
+    r.mods    = 0;
+    r.imm32   = val;
+    return r;
+}
+
+//# Return a negated copy of a register operand.
+reg_t neg(reg_t r)
+{
+    r.mods = r.mods | EU_MOD_NEG;
+    return r;
+}
+
+//# Return an absolute-value copy of a register operand.
+reg_t abs_reg(reg_t r)
+{
+    r.mods = r.mods | EU_MOD_ABS;
+    return r;
+}
+
+// ---- Low-level 128-bit Instruction Packing ----
+
+void _emit_raw(prog_t *p, u32 dw0, u32 dw1, u32 dw2, u32 dw3)
+{
+    if (!p || !p->dwords)
+    {
+        return;
+    }
+    if (p->insn_count >= p->insn_cap)
+    {
+        p->overflow = 1;
+        return;
+    }
+    u32 base = p->insn_count * 4;
+    p->dwords[base + 0] = dw0;
+    p->dwords[base + 1] = dw1;
+    p->dwords[base + 2] = dw2;
+    p->dwords[base + 3] = dw3;
+    p->insn_count++;
+}
+
+//# Emit a generic Gen9 Align1 1-source or 2-source instruction.
+void emit_alu2(prog_t *p, u8 opcode, u8 exec_size, reg_t dst, reg_t src0, reg_t src1,
+               u8 cond_mod = EU_COND_NONE, bool nomask = false, bool saturate = false)
+{
+    u32 dw0 = (u32)(opcode & 0x7F)
+            | (((u32)(exec_size & 0x07)) << 21)
+            | (((u32)(cond_mod  & 0x0F)) << 24);
+    if (saturate)
+    {
+        dw0 = dw0 | 0x80000000;
+    }
+
+    u32 dw1 = (((u32)(dst.file  & 0x03)) << 3)     // bits 36:35
+            | (((u32)(dst.type  & 0x0F)) << 5)     // bits 40:37
+            | (((u32)(src0.file & 0x03)) << 9)     // bits 42:41
+            | (((u32)(src0.type & 0x0F)) << 11)    // bits 46:43
+            | (((u32)(dst.subreg & 0x1F)) << 16)   // bits 52:48
+            | (((u32)(dst.num    & 0xFF)) << 21)   // bits 60:53
+            | (((u32)(dst.hstride & 0x03)) << 29); // bits 62:61
+    if (nomask)
+    {
+        dw1 = dw1 | (1 << 2);                      // bit 34: MaskCtrl = WE_all
+    }
+
+    u32 dw2 = 0;
+    u32 dw3 = 0;
+
+    if (src0.file == EU_FILE_IMM)
+    {
+        // 1-source instruction with 32-bit immediate in DW3
+        dw3 = src0.imm32;
+    }
+    else
+    {
+        dw2 = ((u32)(src0.subreg & 0x1F))
+            | (((u32)(src0.num     & 0xFF)) << 5)
+            | (((u32)((src0.mods & EU_MOD_ABS) != 0 ? 1 : 0)) << 13)
+            | (((u32)((src0.mods & EU_MOD_NEG) != 0 ? 1 : 0)) << 14)
+            | (((u32)(src0.hstride & 0x03)) << 16)
+            | (((u32)(src0.width   & 0x07)) << 18)
+            | (((u32)(src0.vstride & 0x0F)) << 21);
+
+        if (src1.file == EU_FILE_IMM)
+        {
+            dw2 = dw2 | (((u32)EU_FILE_IMM) << 25)
+                      | (((u32)(src1.type & 0x0F)) << 27);
+            dw3 = src1.imm32;
+        }
+        else if (opcode != EU_OP_MOV && opcode != EU_OP_NOT &&
+                 opcode != EU_OP_FRC && opcode != EU_OP_RNDD &&
+                 opcode != EU_OP_NOP)
+        {
+            dw2 = dw2 | (((u32)(src1.file & 0x03)) << 25)
+                      | (((u32)(src1.type & 0x0F)) << 27);
+            dw3 = ((u32)(src1.subreg & 0x1F))
+                | (((u32)(src1.num     & 0xFF)) << 5)
+                | (((u32)((src1.mods & EU_MOD_ABS) != 0 ? 1 : 0)) << 13)
+                | (((u32)((src1.mods & EU_MOD_NEG) != 0 ? 1 : 0)) << 14)
+                | (((u32)(src1.hstride & 0x03)) << 16)
+                | (((u32)(src1.width   & 0x07)) << 18)
+                | (((u32)(src1.vstride & 0x0F)) << 21);
+        }
+    }
+
+    _emit_raw(p, dw0, dw1, dw2, dw3);
+}
+
+// ---- High-Level Instruction Helpers ----
+
+//# Emit NOP (128-bit zero instruction).
+void nop(prog_t *p)
+{
+    _emit_raw(p, 0, 0, 0, 0);
+}
+
+//# Emit MOV dst, src0.
+void mov(prog_t *p, u8 exec_size, reg_t dst, reg_t src0, bool nomask = false, bool saturate = false)
+{
+    reg_t z = reg_null();
+    emit_alu2(p, EU_OP_MOV, exec_size, dst, src0, z, EU_COND_NONE, nomask, saturate);
+}
+
+//# Emit ADD dst, src0, src1.
+void add(prog_t *p, u8 exec_size, reg_t dst, reg_t src0, reg_t src1, bool saturate = false)
+{
+    emit_alu2(p, EU_OP_ADD, exec_size, dst, src0, src1, EU_COND_NONE, false, saturate);
+}
+
+//# Emit MUL dst, src0, src1.
+void mul(prog_t *p, u8 exec_size, reg_t dst, reg_t src0, reg_t src1, bool saturate = false)
+{
+    emit_alu2(p, EU_OP_MUL, exec_size, dst, src0, src1, EU_COND_NONE, false, saturate);
+}
+
+//# Emit SEL dst, src0, src1 with condition modifier (e.g. EU_COND_L = min, EU_COND_G = max).
+void sel(prog_t *p, u8 exec_size, reg_t dst, reg_t src0, reg_t src1, u8 cond_mod)
+{
+    emit_alu2(p, EU_OP_SEL, exec_size, dst, src0, src1, cond_mod, false, false);
+}
+
+//# Emit PLN dst, src0 (plane coeff GRF), src1 (barycentric delta GRF) for Gen9 PS interpolation.
+void pln(prog_t *p, u8 exec_size, reg_t dst, reg_t plane_src, reg_t bary_src)
+{
+    emit_alu2(p, EU_OP_PLN, exec_size, dst, plane_src, bary_src, EU_COND_NONE, false, false);
+}
+
+//# Emit Gen9 SIMD8 SBE attribute plane interpolation for channel chan_0_to_3 (0=X/R, 1=Y/G, 2=Z/B, 3=W/A).
+//#
+//# Gen9 SBE Dual-Channel Plane Equation Layout (Skylake PRM Vol 2b / Vol 7):
+//#   Each vec4 varying occupies 2 consecutive GRFs starting at attr_base_grf:
+//#     chan 0 (X/R): r(attr_base_grf + 0).0<0;1,0>:f   (byte subreg 0)
+//#     chan 1 (Y/G): r(attr_base_grf + 0).16<0;1,0>:f  (byte subreg 16)
+//#     chan 2 (Z/B): r(attr_base_grf + 1).0<0;1,0>:f   (byte subreg 0)
+//#     chan 3 (W/A): r(attr_base_grf + 1).16<0;1,0>:f  (byte subreg 16)
+//#   bary_grf holds perspective barycentric deltas (r1=u, r2=v for SIMD8-only PS with 1-GRF header).
+void pln_attr(prog_t *p, u8 dst_grf, u8 attr_base_grf, u8 chan_0_to_3, u8 bary_grf = 1)
+{
+    u8 ch     = chan_0_to_3 & 3;
+    u8 reg_nr = (u8)(attr_base_grf + (ch >> 1));
+    u8 subreg = ((ch & 1) != 0) ? 16 : 0;
+    pln(p, EU_EXEC_8,
+        grf(dst_grf, EU_TYPE_F, 0),
+        grf_scalar(reg_nr, EU_TYPE_F, subreg),
+        grf(bary_grf, EU_TYPE_F, 0));
+}
+
+//# Emit FRC dst, src0 (fractional part: dst = src0 - floor(src0), float32).
+void frc(prog_t *p, u8 exec_size, reg_t dst, reg_t src0, bool saturate = false)
+{
+    reg_t z = reg_null();
+    emit_alu2(p, EU_OP_FRC, exec_size, dst, src0, z, EU_COND_NONE, false, saturate);
+}
+
+//# Emit RNDD dst, src0 (round down / floor toward -infinity, float32).
+void rndd(prog_t *p, u8 exec_size, reg_t dst, reg_t src0, bool saturate = false)
+{
+    reg_t z = reg_null();
+    emit_alu2(p, EU_OP_RNDD, exec_size, dst, src0, z, EU_COND_NONE, false, saturate);
+}
+
+//# Emit CMP.<cond_mod> dst, src0, src1 (updates flag f0.0 and optionally writes dst; use reg_null() to discard).
+void cmp(prog_t *p, u8 exec_size, reg_t dst, reg_t src0, reg_t src1, u8 cond_mod, bool nomask = false)
+{
+    emit_alu2(p, EU_OP_CMP, exec_size, dst, src0, src1, cond_mod, nomask, false);
+}
+
+//# Emit DP3 dst, src0, src1 (3-component float dot product per 4-channel group, replicated across XYZW).
+void dp3(prog_t *p, u8 exec_size, reg_t dst, reg_t src0, reg_t src1, bool saturate = false)
+{
+    emit_alu2(p, EU_OP_DP3, exec_size, dst, src0, src1, EU_COND_NONE, false, saturate);
+}
+
+//# Emit DP4 dst, src0, src1 (4-component float dot product per 4-channel group, replicated across XYZW).
+void dp4(prog_t *p, u8 exec_size, reg_t dst, reg_t src0, reg_t src1, bool saturate = false)
+{
+    emit_alu2(p, EU_OP_DP4, exec_size, dst, src0, src1, EU_COND_NONE, false, saturate);
+}
+
+//# Emit bitwise AND / OR / XOR / SHL / SHR.
+void bit_and(prog_t *p, u8 exec_size, reg_t dst, reg_t src0, reg_t src1)
+{
+    emit_alu2(p, EU_OP_AND, exec_size, dst, src0, src1, EU_COND_NONE, false, false);
+}
+
+void bit_or(prog_t *p, u8 exec_size, reg_t dst, reg_t src0, reg_t src1)
+{
+    emit_alu2(p, EU_OP_OR, exec_size, dst, src0, src1, EU_COND_NONE, false, false);
+}
+
+void bit_xor(prog_t *p, u8 exec_size, reg_t dst, reg_t src0, reg_t src1)
+{
+    emit_alu2(p, EU_OP_XOR, exec_size, dst, src0, src1, EU_COND_NONE, false, false);
+}
+
+void bit_shl(prog_t *p, u8 exec_size, reg_t dst, reg_t src0, reg_t src1)
+{
+    emit_alu2(p, EU_OP_SHL, exec_size, dst, src0, src1, EU_COND_NONE, false, false);
+}
+
+void bit_shr(prog_t *p, u8 exec_size, reg_t dst, reg_t src0, reg_t src1)
+{
+    emit_alu2(p, EU_OP_SHR, exec_size, dst, src0, src1, EU_COND_NONE, false, false);
+}
+
+//# Emit Gen9 1-source MATH instruction (EU_MATH_INV, EU_MATH_SQRT, EU_MATH_RSQ, LOG, EXP, SIN, COS).
+void math1(prog_t *p, u8 exec_size, u8 math_fc, reg_t dst, reg_t src0, bool saturate = false)
+{
+    reg_t z = reg_null();
+    emit_alu2(p, EU_OP_MATH, exec_size, dst, src0, z, math_fc, false, saturate);
+}
+
+//# Emit Gen9 2-source MATH instruction (e.g. EU_MATH_POW: dst = pow(src0, src1), GRF operands).
+void math2(prog_t *p, u8 exec_size, u8 math_fc, reg_t dst, reg_t src0, reg_t src1, bool saturate = false)
+{
+    emit_alu2(p, EU_OP_MATH, exec_size, dst, src0, src1, math_fc, false, saturate);
+}
+
+//# Emit a Gen9 Align16 3-source float32 instruction (MAD / LRP) with exact PRM Vol 7 bitfields.
+//#
+//# Gen8/Gen9 128-bit Align16 3-Source Bitfield Diagram (Mesa brw_inst.h / Skylake PRM Vol 7):
+//#   DW0 [ 31:0  ]: [31] Sat | [23:21] ExecSize | [8] AccessMode=1 (Align16) | [6:0] Opcode
+//#   DW1 [ 63:32 ]: [31:24] DstRegNr (63:56) | [23:21] DstSubRegDW (55:53) | [20:17] WriteMask (52:49)=0xF
+//#                  [16:14] DstType=0 (F) | [13:11] SrcType=0 (F) | [10:5] Src2..0 Neg/Abs mods (bits 42:37)
+//#   DW2 [ 95:64 ]: [31:30] Src1SubReg[1:0] (95:94) | [29:22] Src1Swiz (93:86) | [21] Src1RepCtrl (85)
+//#                  [19:12] Src0RegNr (83:76) | [11:9] Src0SubRegDW (75:73) | [8:1] Src0Swiz (72:65) | [0] Src0RepCtrl (64)
+//#   DW3 [127:96 ]: [29:22] Src2RegNr (125:118) | [21:19] Src2SubRegDW (117:115) | [18:11] Src2Swiz (114:107)
+//#                  [10] Src2RepCtrl (106) | [8:1] Src1RegNr (104:97) | [0] Src1SubReg[2] (96)
+//#
+//# RepCtrl auto-enables if repN is true OR if srcN was constructed via grf_scalar() (<0;1,0>).
+void emit_alu3_f32(prog_t *p, u8 opcode, u8 exec_size,
+                   reg_t dst, reg_t src0, reg_t src1, reg_t src2,
+                   bool rep0 = false, bool rep1 = false, bool rep2 = false,
+                   bool saturate = false)
+{
+    bool r0 = rep0 || (src0.vstride == EU_VSTRIDE_0 && src0.width == EU_WIDTH_1 && src0.hstride == EU_HSTRIDE_0);
+    bool r1 = rep1 || (src1.vstride == EU_VSTRIDE_0 && src1.width == EU_WIDTH_1 && src1.hstride == EU_HSTRIDE_0);
+    bool r2 = rep2 || (src2.vstride == EU_VSTRIDE_0 && src2.width == EU_WIDTH_1 && src2.hstride == EU_HSTRIDE_0);
+
+    u32 swiz0 = r0 ? 0 : 0xE4;
+    u32 swiz1 = r1 ? 0 : 0xE4;
+    u32 swiz2 = r2 ? 0 : 0xE4;
+
+    u32 dst_sub  = ((u32)(dst.subreg  >> 2)) & 0x07;
+    u32 src0_sub = ((u32)(src0.subreg >> 2)) & 0x07;
+    u32 src1_sub = ((u32)(src1.subreg >> 2)) & 0x07;
+    u32 src2_sub = ((u32)(src2.subreg >> 2)) & 0x07;
+
+    u32 dw0 = (u32)(opcode & 0x7F)
+            | (1 << 8)
+            | (((u32)(exec_size & 0x07)) << 21);
+    if (saturate)
+    {
+        dw0 = dw0 | 0x80000000;
+    }
+
+    u32 dw1 = (0x0F << 17)
+            | (dst_sub << 21)
+            | (((u32)(dst.num & 0xFF)) << 24);
+    if ((src0.mods & EU_MOD_ABS) != 0)
+    {
+        dw1 = dw1 | (1 << 5);
+    }
+    if ((src0.mods & EU_MOD_NEG) != 0)
+    {
+        dw1 = dw1 | (1 << 6);
+    }
+    if ((src1.mods & EU_MOD_ABS) != 0)
+    {
+        dw1 = dw1 | (1 << 7);
+    }
+    if ((src1.mods & EU_MOD_NEG) != 0)
+    {
+        dw1 = dw1 | (1 << 8);
+    }
+    if ((src2.mods & EU_MOD_ABS) != 0)
+    {
+        dw1 = dw1 | (1 << 9);
+    }
+    if ((src2.mods & EU_MOD_NEG) != 0)
+    {
+        dw1 = dw1 | (1 << 10);
+    }
+
+    u32 dw2 = (r0 ? 1 : 0)
+            | (swiz0 << 1)
+            | (src0_sub << 9)
+            | (((u32)(src0.num & 0xFF)) << 12)
+            | (r1 ? (1 << 21) : 0)
+            | (swiz1 << 22)
+            | ((src1_sub & 0x03) << 30);
+
+    u32 dw3 = ((src1_sub >> 2) & 0x01)
+            | (((u32)(src1.num & 0xFF)) << 1)
+            | (r2 ? (1 << 10) : 0)
+            | (swiz2 << 11)
+            | (src2_sub << 19)
+            | (((u32)(src2.num & 0xFF)) << 22);
+
+    _emit_raw(p, dw0, dw1, dw2, dw3);
+}
+
+//# Emit Gen9 Align16 3-source MAD (Skylake PRM: dst = addend_src0 + mul_src1 * mul_src2, float32).
+void mad_f32(prog_t *p, u8 exec_size, reg_t dst, reg_t addend_src0, reg_t mul_src1, reg_t mul_src2,
+             bool saturate = false)
+{
+    emit_alu3_f32(p, EU_OP_MAD, exec_size, dst, addend_src0, mul_src1, mul_src2, false, false, false, saturate);
+}
+
+//# Emit Gen9 Align16 3-source MAD with explicit RepCtrl scalar-broadcast flags on src0/src1/src2.
+//# Computes dst = addend_src0 + mul_src1 * mul_src2 where any repN=true replicates the dword at srcN.subreg.
+void mad_f32_rep(prog_t *p, u8 exec_size, reg_t dst, reg_t addend_src0, reg_t mul_src1, reg_t mul_src2,
+                 bool rep0, bool rep1, bool rep2, bool saturate = false)
+{
+    emit_alu3_f32(p, EU_OP_MAD, exec_size, dst, addend_src0, mul_src1, mul_src2, rep0, rep1, rep2, saturate);
+}
+
+//# Emit Gen9 Align16 3-source LRP (Skylake PRM: dst = weight_src0 * hi_src1 + (1.0 - weight_src0) * lo_src2).
+void lrp_f32(prog_t *p, u8 exec_size, reg_t dst, reg_t weight_src0, reg_t hi_src1, reg_t lo_src2,
+             bool saturate = false)
+{
+    emit_alu3_f32(p, EU_OP_LRP, exec_size, dst, weight_src0, hi_src1, lo_src2, false, false, false, saturate);
+}
+
+// ---- Shared Function Message Senders (SEND / SENDC) ----
+
+//# Emit a Gen9 SEND or SENDC instruction with explicit SFID and 32-bit immediate message descriptor.
+void emit_send(prog_t *p, bool is_sendc, u8 exec_size, u8 sfid,
+               reg_t dst, reg_t src_payload, u32 msg_desc, bool nomask = false)
+{
+    u8 op = is_sendc ? EU_OP_SENDC : EU_OP_SEND;
+    u32 dw0 = (u32)op
+            | (((u32)(exec_size & 0x07)) << 21)
+            | (((u32)(sfid & 0x0F)) << 24);
+
+    u32 dw1 = (((u32)(dst.file & 0x03)) << 3)
+            | (((u32)(dst.type & 0x0F)) << 5)
+            | (((u32)EU_FILE_GRF) << 9)
+            | (((u32)EU_TYPE_UD) << 11)
+            | (((u32)(dst.subreg & 0x1F)) << 16)
+            | (((u32)(dst.num    & 0xFF)) << 21)
+            | (((u32)EU_HSTRIDE_1) << 29);
+    if (nomask)
+    {
+        dw1 = dw1 | (1 << 2);
+    }
+
+    u32 dw2 = ((u32)(src_payload.subreg & 0x1F))
+            | (((u32)(src_payload.num & 0xFF)) << 5)
+            | (((u32)EU_HSTRIDE_1) << 16)
+            | (((u32)EU_WIDTH_8)   << 18)
+            | (((u32)EU_VSTRIDE_8) << 21)
+            | (((u32)EU_FILE_IMM)  << 25)
+            | (((u32)EU_TYPE_UD)   << 27);
+
+    _emit_raw(p, dw0, dw1, dw2, msg_desc);
+}
+
+//# Emit Gen9 SIMD8 URB Write (VS thread output + optional EOT termination).
+void send_urb_write(prog_t *p, u8 payload_grf, u8 msg_len, u8 global_offset, bool eot)
+{
+    u32 desc = (u32)EU_URB_MSG_SIMD8_WR
+             | (((u32)(global_offset & 0x3F)) << 4)
+             | (1 << 19)                        // Header present (r0 URB handles)
+             | (((u32)(msg_len & 0x0F)) << 25); // mlen
+    if (eot)
+    {
+        desc = desc | EU_SEND_EOT_BIT;
+    }
+    emit_send(p, false, EU_EXEC_8, EU_SFID_URB,
+              reg_null(EU_TYPE_UD), grf(payload_grf, EU_TYPE_UD), desc, true);
+}
+
+//# Emit Gen9 SIMD8 Sampler 2D texture fetch (SFID_SAMPLER = 2, msg_type = 0x00).
+void send_sampler_2d(prog_t *p, u8 dst_grf, u8 src_grf, u8 msg_len, u8 resp_len, u8 bti, u8 sampler_idx)
+{
+    u32 desc = ((u32)(bti & 0xFF))
+             | (((u32)(sampler_idx & 0x0F)) << 8)
+             | (((u32)EU_SMP_MSG_SAMPLE) << 12)
+             | EU_SMP_SIMD8_MODE
+             | (((u32)(resp_len & 0x1F)) << 20)
+             | (((u32)(msg_len  & 0x0F)) << 25);
+    emit_send(p, false, EU_EXEC_8, EU_SFID_SAMPLER,
+              grf(dst_grf, EU_TYPE_F), grf(src_grf, EU_TYPE_F), desc, false);
+}
+
+//# Emit Gen9 SIMD8 Shadow Depth Compare fetch at LOD 0 (SFID_SAMPLER = 2, msg_type = 0x0A sample_c_lz).
+//#
+//# Skylake PRM Vol 2d payload (3 GRFs starting at src_grf, no header):
+//#   src_grf + 0: ref (reference depth in [0, 1])
+//#   src_grf + 1: u   (normalized shadow map U coordinate)
+//#   src_grf + 2: v   (normalized shadow map V coordinate)
+//# Response (1 GRF at dst_grf): hardware 2x2 PCF filtered shadow visibility in [0.0, 1.0].
+void send_sampler_c(prog_t *p, u8 dst_grf, u8 src_grf, u8 bti, u8 sampler_idx,
+                    u8 msg_len = 3, u8 resp_len = 1)
+{
+    u32 desc = ((u32)(bti & 0xFF))
+             | (((u32)(sampler_idx & 0x0F)) << 8)
+             | (((u32)EU_SMP_MSG_SAMPLE_C) << 12)
+             | EU_SMP_SIMD8_MODE
+             | (((u32)(resp_len & 0x1F)) << 20)
+             | (((u32)(msg_len  & 0x0F)) << 25);
+    emit_send(p, false, EU_EXEC_8, EU_SFID_SAMPLER,
+              grf(dst_grf, EU_TYPE_F), grf(src_grf, EU_TYPE_F), desc, false);
+}
+
+//# Emit Gen9 SIMD8 Unfiltered Integer Texel Fetch at LOD 0 (SFID_SAMPLER = 2, msg_type = 0x1D ld_lz).
+//#
+//# Used by skinned SIMD8 VS to fetch per-lane bone matrix rows from a 4x128 R32G32B32A32_FLOAT texture:
+//#   src_grf + 0: integer texel X coordinate (0..3 = matrix row)
+//#   src_grf + 1: integer texel Y coordinate (0..127 = joint index)
+//# Response (4 GRFs at dst_grf..dst_grf+3): RGBA float32 row of the bone skinning matrix per vertex lane.
+void send_sampler_ld(prog_t *p, u8 dst_grf, u8 src_grf, u8 bti,
+                     u8 msg_len = 2, u8 resp_len = 4)
+{
+    u32 desc = ((u32)(bti & 0xFF))
+             | (((u32)EU_SMP_MSG_LD) << 12)
+             | EU_SMP_SIMD8_MODE
+             | (((u32)(resp_len & 0x1F)) << 20)
+             | (((u32)(msg_len  & 0x0F)) << 25);
+    emit_send(p, false, EU_EXEC_8, EU_SFID_SAMPLER,
+              grf(dst_grf, EU_TYPE_F), grf(src_grf, EU_TYPE_D), desc, false);
+}
+
+//# Emit Gen9 Data Port Constant Cache OWord block read (SFID_DP_CONST = 9).
+void send_const_oword(prog_t *p, u8 dst_grf, u8 hdr_grf, u8 bti, u8 resp_grfs)
+{
+    // Gen9 OWord Block Read: MsgType=0 (bits 17:14), BlockSize [10:8]: 2=2 OW(1 GRF), 3=4 OW(2 GRF), 4=8 OW(4 GRF)
+    u32 blk = (resp_grfs >= 4) ? 4 : ((resp_grfs >= 2) ? 3 : 2);
+    u32 desc = ((u32)(bti & 0xFF))
+             | (blk << 8)
+             | (1 << 19)                         // Header present
+             | (((u32)(resp_grfs & 0x1F)) << 20)
+             | (1 << 25);                        // mlen = 1 GRF header
+    emit_send(p, false, EU_EXEC_8, EU_SFID_DP_CONST,
+              grf(dst_grf, EU_TYPE_UD), grf(hdr_grf, EU_TYPE_UD), desc, true);
+}
+
+//# Emit Gen9 SIMD8 Single-Source Render Target Write (SFID_DP_RENDER = 5, SENDC + optional EOT).
+void send_rt_write(prog_t *p, u8 payload_grf, u8 msg_len, u8 bti, bool last_rt, bool eot)
+{
+    u32 desc = ((u32)(bti & 0xFF))
+             | (((u32)EU_RT_SUBTYPE_SIMD8) << 8)
+             | (((u32)EU_RT_MSG_WRITE)     << 14)
+             | (((u32)(msg_len & 0x0F))    << 25);
+    if (last_rt)
+    {
+        desc = desc | EU_RT_LAST_RT_BIT;
+    }
+    if (eot)
+    {
+        desc = desc | EU_SEND_EOT_BIT;
+    }
+    emit_send(p, true, EU_EXEC_8, EU_SFID_DP_RENDER,
+              reg_null(EU_TYPE_UD), grf(payload_grf, EU_TYPE_F), desc, false);
+}
+
+// ---- Program Validator (Catches Bad GRFs / Missing EOT Before Bare Metal!) ----
+
+//# Validate an emitted Gen9 EU program before uploading to Instruction Heap:
+//#   - Rejects NULL, empty, or overflowed programs.
+//#   - Align1 1-src/2-src: verifies dst, src0, AND src1 GRF numbers strictly < 128.
+//#   - Align16 3-src (MAD/LRP): verifies dst, src0, src1, AND src2 GRF numbers strictly < 128.
+//#   - SEND/SENDC: verifies valid SFID, mlen in [1..15], rlen in [0..16], payload & response
+//#     GRF ranges stay within [0..127], and EOT sends expect rlen == 0.
+//#   - Requires EXACTLY one EOT-flagged SEND/SENDC terminator.
+bool validate(prog_t *p)
+{
+    if (!p || !p->dwords || p->insn_count == 0 || p->overflow != 0)
+    {
+        return false;
+    }
+
+    u32 eot_count = 0;
+    for (u32 i = 0; i < p->insn_count; i++)
+    {
+        u32 base = i * 4;
+        u32 dw0  = p->dwords[base + 0];
+        u32 dw1  = p->dwords[base + 1];
+        u32 dw2  = p->dwords[base + 2];
+        u32 dw3  = p->dwords[base + 3];
+
+        u32 op = dw0 & 0x7F;
+        if (op == EU_OP_NOP)
+        {
+            continue;
+        }
+
+        // 1. Align16 3-source instructions (MAD, LRP)
+        bool is_3src = (op == EU_OP_MAD || op == EU_OP_LRP || ((dw0 & (1 << 8)) != 0));
+        if (is_3src)
+        {
+            u32 dst3  = (dw1 >> 24) & 0xFF;
+            u32 src03 = (dw2 >> 12) & 0xFF;
+            u32 src13 = (dw3 >> 1)  & 0xFF;
+            u32 src23 = (dw3 >> 22) & 0xFF;
+            if (dst3 >= 128 || src03 >= 128 || src13 >= 128 || src23 >= 128)
+            {
+                return false;
+            }
+            continue;
+        }
+
+        // 2. Align1 Dst & Src0 GRF bounds
+        u32 dst_file = (dw1 >> 3) & 0x03;
+        u32 dst_reg  = (dw1 >> 21) & 0xFF;
+        if (dst_file == EU_FILE_GRF && dst_reg >= 128)
+        {
+            return false;
+        }
+
+        u32 src0_file = (dw1 >> 9) & 0x03;
+        u32 src0_reg  = (dw2 >> 5) & 0xFF;
+        if (src0_file == EU_FILE_GRF && src0_reg >= 128)
+        {
+            return false;
+        }
+
+        // 3. Shared Function SEND / SENDC validation (SFID, mlen/rlen, GRF span, EOT)
+        if (op == EU_OP_SEND || op == EU_OP_SENDC)
+        {
+            u32 sfid = (dw0 >> 24) & 0x0F;
+            if (sfid != EU_SFID_SAMPLER && sfid != EU_SFID_DP_RENDER &&
+                sfid != EU_SFID_URB && sfid != EU_SFID_DP_CONST)
+            {
+                return false;
+            }
+            if (src0_file != EU_FILE_GRF)
+            {
+                return false;
+            }
+            u32 mlen = (dw3 >> 25) & 0x0F;
+            u32 rlen = (dw3 >> 20) & 0x1F;
+            if (mlen == 0 || (src0_reg + mlen) > 128)
+            {
+                return false;
+            }
+            if (rlen > 16)
+            {
+                return false;
+            }
+            if (dst_file == EU_FILE_GRF && rlen > 0 && (dst_reg + rlen) > 128)
+            {
+                return false;
+            }
+            if (dst_file == EU_FILE_ARF && dst_reg == EU_ARF_NULL && rlen != 0)
+            {
+                return false;
+            }
+            if ((dw3 & EU_SEND_EOT_BIT) != 0)
+            {
+                if (rlen != 0)
+                {
+                    return false;
+                }
+                eot_count++;
+            }
+            continue;
+        }
+
+        // 4. Align1 2-source ALU Src1 GRF bounds
+        if (src0_file != EU_FILE_IMM &&
+            op != EU_OP_MOV && op != EU_OP_NOT &&
+            op != EU_OP_FRC && op != EU_OP_RNDD)
+        {
+            u32 src1_file = (dw2 >> 25) & 0x03;
+            if (src1_file == EU_FILE_GRF)
+            {
+                u32 src1_reg = (dw3 >> 5) & 0xFF;
+                if (src1_reg >= 128)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+
+    return eot_count == 1;
+}
+
+} // namespace gpu_eu
+
+#endif

@@ -3,7 +3,8 @@
 /  Sea Asset Studio (/tools/asset_studio.mosl)
 /   - Unified plugin-hosting asset editor over /lib/aot/assets.mosl (asset_mgr_t)
 /   - Can run standalone (owns an asset_mgr_t) OR attach live to Sea Editor's asset_mgr_t!
-/   - Left rail: asset filter + live asset list + New Mesh/Tex/Sound + Import ("browse")
+/   - Imports all SSOT formats: .obj/.glb/.fbx, .png/.jpg/.jpeg/.tga/.bmp, .wav/.mp3/.ogg
+/   - Strictly font-relative layout (c::font_cell_w / c::font_cell_h) + asset preview card
 /   - Center stage: zero-copy canvas_t subview hosting whichever plugin matches the
 /     selected asset (model_editor, sprite_editor, wav_editor, or gb_synth for baking!)
 /
@@ -42,7 +43,13 @@ struct inst_t {
     bool         audio_on;
     i16         *audio_buf;
 
-    /* Layout & rail scroll */
+    /* Font-relative layout metrics & rail scroll */
+    i32          gw;
+    i32          gh;
+    i32          pad;
+    i32          btn_h;
+    i32          row_h;
+    i32          info_h;
     i32          rail_w;
     i32          top_h;
     i32          sub_x;
@@ -50,11 +57,60 @@ struct inst_t {
     i32          sub_w;
     i32          sub_h;
     i32          scroll_idx;
+    i32          last_cw;
     i32          last_ch;
     i32          mx;
     i32          my;
     u8           status[96];
 };
+
+void _compute_layout(inst_t *s, i32 cw, i32 ch)
+{
+    if (!s)
+    {
+        return;
+    }
+    i32 gw = (i32)c::font_cell_w();
+    i32 gh = (i32)c::font_cell_h();
+    if (gw < 6)
+    {
+        gw = 8;
+    }
+    if (gh < 10)
+    {
+        gh = 16;
+    }
+    i32 pad = gw / 2;
+    if (pad < 4)
+    {
+        pad = 4;
+    }
+
+    s->gw     = gw;
+    s->gh     = gh;
+    s->pad    = pad;
+    s->btn_h  = gh + pad + 2;
+    s->row_h  = gh + pad + 2;
+    s->top_h  = s->btn_h + pad * 2;
+    s->info_h = s->row_h * 2 + pad * 2;
+
+    i32 rw = gw * 26 + pad * 2;
+    if (cw > 0 && rw > cw / 3)
+    {
+        rw = cw / 3;
+    }
+    if (rw < gw * 16)
+    {
+        rw = gw * 16;
+    }
+    s->rail_w  = rw;
+    s->last_cw = cw;
+    s->last_ch = ch;
+    s->sub_x   = s->rail_w;
+    s->sub_y   = s->top_h;
+    s->sub_w   = (cw > s->rail_w) ? (cw - s->rail_w) : 0;
+    s->sub_h   = (ch > s->top_h)  ? (ch - s->top_h)  : 0;
+}
 
 void _stop_sound_if_needed(inst_t *s, u64 id)
 {
@@ -237,14 +293,28 @@ i32 _count_filtered(inst_t *s)
 
 void _clamp_scroll(inst_t *s, i32 ch)
 {
-    i32 fy = s->top_h + 6;
-    i32 vis = (ch > fy + 28) ? ((ch - (fy + 28)) / 24) : 1;
-    if (vis < 1) { vis = 1; }
+    i32 list_y   = s->top_h + s->pad + s->btn_h + s->pad;
+    i32 list_bot = ch - s->info_h - s->pad;
+    i32 step     = (s->row_h > 0) ? (s->row_h + 2) : 20;
+    i32 vis      = (list_bot > list_y) ? ((list_bot - list_y) / step) : 1;
+    if (vis < 1)
+    {
+        vis = 1;
+    }
     i32 total = _count_filtered(s);
     i32 max_scroll = total - vis;
-    if (max_scroll < 0) { max_scroll = 0; }
-    if (s->scroll_idx < 0) { s->scroll_idx = 0; }
-    if (s->scroll_idx > max_scroll) { s->scroll_idx = max_scroll; }
+    if (max_scroll < 0)
+    {
+        max_scroll = 0;
+    }
+    if (s->scroll_idx < 0)
+    {
+        s->scroll_idx = 0;
+    }
+    if (s->scroll_idx > max_scroll)
+    {
+        s->scroll_idx = max_scroll;
+    }
 }
 
 void _next_unique_name(inst_t *s, u8 *prefix, u8 *out, u32 cap)
@@ -305,19 +375,70 @@ void _basename(u8 *path, u8 *out, u32 cap)
     out[i] = 0;
 }
 
+bool _is_model_ext(u8 *path)
+{
+    return _ends_with_ci(path, ".obj") || _ends_with_ci(path, ".glb") || _ends_with_ci(path, ".fbx");
+}
+
+bool _is_image_ext(u8 *path)
+{
+    return _ends_with_ci(path, ".bmp") || _ends_with_ci(path, ".png") ||
+           _ends_with_ci(path, ".jpg") || _ends_with_ci(path, ".jpeg") ||
+           _ends_with_ci(path, ".tga");
+}
+
+bool _is_audio_ext(u8 *path)
+{
+    return _ends_with_ci(path, ".wav") || _ends_with_ci(path, ".mp3") || _ends_with_ci(path, ".ogg");
+}
+
+u8 *_src_kind_label(u32 sk)
+{
+    if (sk == ASSET_SRC_MODEL)
+    {
+        return "Model";
+    }
+    if (sk == ASSET_SRC_IMAGE)
+    {
+        return "Image";
+    }
+    if (sk == ASSET_SRC_AUDIO)
+    {
+        return "Audio";
+    }
+    if (sk == ASSET_SRC_OBJ)
+    {
+        return "OBJ";
+    }
+    if (sk == ASSET_SRC_BMP)
+    {
+        return "BMP";
+    }
+    if (sk == ASSET_SRC_WAV)
+    {
+        return "WAV";
+    }
+    if (sk == ASSET_SRC_DOC)
+    {
+        return "Doc";
+    }
+    return "Proc";
+}
+
 /* ---- Plugin VTable ---- */
 
 u8 *pl_open(u8 *target, u32 kind, plug_host_t *host, plug_cfg_t *cfg)
 {
     inst_t *s = (inst_t *)c::malloc(sizeof(inst_t));
-    if (!s) { return (u8 *)(0); }
+    if (!s)
+    {
+        return (u8 *)(0);
+    }
     c::memset((u8 *)s, 0, sizeof(inst_t));
 
     s->parent_host = host;
-    s->rail_w   = 216;
-    s->top_h    = 28;
-    s->next_seq = 1;
-    s->last_ch  = 720;
+    s->next_seq    = 1;
+    _compute_layout(s, 1160, 720);
 
     plug::make_host(&s->child_host, (u8 *)s, (u8 *)&_ch_dirty, (u8 *)&_ch_change,
                     (u8 *)&_ch_commit, (u8 *)&_ch_close, (u8 *)&_ch_invoke);
@@ -445,12 +566,25 @@ u32 pl_event(u8 *inst, event_t *ev)
         i32 my = (i32)ev->payload.mouse_buttons.y;
         u8 btn = ev->payload.mouse_buttons.button;
 
-        /* Top bar: +Mesh, +Tex, +Snd, Import, Synth toggle */
+        /* Top bar: +Mesh, +Tex, +Snd, Import, Synth toggle (strictly font-relative) */
         if (my < s->top_h)
         {
-            if (btn != 0 || !s->am) { return PLUG_EV_CONSUMED; }
-            i32 bx = 8;
-            if (plug::pt_in(mx, my, bx, 3, 56, 22))
+            if (btn != 0 || !s->am)
+            {
+                return PLUG_EV_CONSUMED;
+            }
+            i32 gw      = s->gw;
+            i32 pad     = s->pad;
+            i32 by      = pad;
+            i32 bh      = s->btn_h;
+            i32 bx      = pad;
+            i32 bw_mesh = 5 * gw + pad * 2;
+            i32 bw_tex  = 4 * gw + pad * 2;
+            i32 bw_snd  = 4 * gw + pad * 2;
+            i32 bw_imp  = 6 * gw + pad * 2;
+            i32 bw_syn  = 8 * gw + pad * 2;
+
+            if (plug::pt_in(mx, my, bx, by, bw_mesh, bh))
             {
                 u8 nm[32];
                 _next_unique_name(s, "mesh", &nm[0], 32);
@@ -462,12 +596,15 @@ u32 pl_event(u8 *inst, event_t *ev)
                     _mount_for_asset(s, id);
                     return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED;
                 }
-                if (prev_id != 0) { _mount_for_asset(s, prev_id); }
+                if (prev_id != 0)
+                {
+                    _mount_for_asset(s, prev_id);
+                }
                 c::strncpy(&s->status[0], "Failed to create mesh", 95);
                 return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
             }
-            bx += 60;
-            if (plug::pt_in(mx, my, bx, 3, 52, 22))
+            bx += bw_mesh + pad;
+            if (plug::pt_in(mx, my, bx, by, bw_tex, bh))
             {
                 u8 nm[32];
                 _next_unique_name(s, "tex", &nm[0], 32);
@@ -484,12 +621,15 @@ u32 pl_event(u8 *inst, event_t *ev)
                     _mount_for_asset(s, id);
                     return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED;
                 }
-                if (prev_id != 0) { _mount_for_asset(s, prev_id); }
+                if (prev_id != 0)
+                {
+                    _mount_for_asset(s, prev_id);
+                }
                 c::strncpy(&s->status[0], "Failed to create texture", 95);
                 return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
             }
-            bx += 56;
-            if (plug::pt_in(mx, my, bx, 3, 52, 22))
+            bx += bw_tex + pad;
+            if (plug::pt_in(mx, my, bx, by, bw_snd, bh))
             {
                 u8 nm[32];
                 _next_unique_name(s, "sfx", &nm[0], 32);
@@ -507,22 +647,25 @@ u32 pl_event(u8 *inst, event_t *ev)
                     _mount_for_asset(s, id);
                     return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED;
                 }
-                if (prev_id != 0) { _mount_for_asset(s, prev_id); }
+                if (prev_id != 0)
+                {
+                    _mount_for_asset(s, prev_id);
+                }
                 c::strncpy(&s->status[0], "Failed to create sound", 95);
                 return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
             }
-            bx += 56;
-            if (plug::pt_in(mx, my, bx, 3, 62, 22))
+            bx += bw_snd + pad;
+            if (plug::pt_in(mx, my, bx, by, bw_imp, bh))
             {
                 u8 path[256];
-                if (plug::browse(&path[0], "mode=open;title=Import Asset (.obj/.bmp/.wav)"))
+                if (plug::browse(&path[0], "mode=open;title=Import (.obj/.glb/.fbx/.png/.jpg/.tga/.bmp/.wav/.mp3/.ogg)"))
                 {
-                    bool is_obj = _ends_with_ci(&path[0], ".obj");
-                    bool is_bmp = _ends_with_ci(&path[0], ".bmp");
-                    bool is_wav = _ends_with_ci(&path[0], ".wav");
-                    if (!is_obj && !is_bmp && !is_wav)
+                    bool is_mdl = _is_model_ext(&path[0]);
+                    bool is_img = _is_image_ext(&path[0]);
+                    bool is_aud = _is_audio_ext(&path[0]);
+                    if (!is_mdl && !is_img && !is_aud)
                     {
-                        c::strncpy(&s->status[0], "Unsupported format (use .obj/.bmp/.wav)", 95);
+                        c::strncpy(&s->status[0], "Unsupported format (model/image/audio)", 95);
                         return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
                     }
                     u8 nm[48];
@@ -530,22 +673,34 @@ u32 pl_event(u8 *inst, event_t *ev)
                     u64 prev_id = s->sel_id;
                     _unmount_child(s);
                     u64 id = 0;
-                    if (is_obj)      { id = assets_load_obj(s->am, &nm[0], &path[0]); }
-                    else if (is_bmp) { id = assets_load_bmp(s->am, &nm[0], &path[0]); }
-                    else if (is_wav) { id = assets_load_wav(s->am, &nm[0], &path[0]); }
+                    if (is_mdl)
+                    {
+                        id = assets_load_model(s->am, &nm[0], &path[0]);
+                    }
+                    else if (is_img)
+                    {
+                        id = assets_load_image(s->am, &nm[0], &path[0]);
+                    }
+                    else if (is_aud)
+                    {
+                        id = assets_load_audio(s->am, &nm[0], &path[0]);
+                    }
                     if (id != 0)
                     {
                         _mount_for_asset(s, id);
                         return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED;
                     }
-                    if (prev_id != 0) { _mount_for_asset(s, prev_id); }
+                    if (prev_id != 0)
+                    {
+                        _mount_for_asset(s, prev_id);
+                    }
                     c::strncpy(&s->status[0], "Import failed", 95);
                     return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
                 }
                 return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
             }
-            bx += 66;
-            if (s->sel_kind == ASSET_SOUND && plug::pt_in(mx, my, bx, 3, 86, 22))
+            bx += bw_imp + pad;
+            if (s->sel_kind == ASSET_SOUND && plug::pt_in(mx, my, bx, by, bw_syn, bh))
             {
                 s->use_synth_for_snd = !s->use_synth_for_snd;
                 _mount_for_asset(s, s->sel_id);
@@ -554,15 +709,20 @@ u32 pl_event(u8 *inst, event_t *ev)
             return PLUG_EV_CONSUMED;
         }
 
-        /* Left rail: filter buttons + asset rows */
+        /* Left rail: filter buttons + asset rows (strictly font-relative) */
         if (mx < s->rail_w)
         {
-            if (btn != 0) { return PLUG_EV_CONSUMED; }
-            i32 fy = s->top_h + 6;
-            i32 fw = (s->rail_w - 22) / 4;
+            if (btn != 0)
+            {
+                return PLUG_EV_CONSUMED;
+            }
+            i32 pad = s->pad;
+            i32 fy  = s->top_h + pad;
+            i32 gap = (pad > 2) ? (pad / 2) : 2;
+            i32 fw  = (s->rail_w - pad * 2 - gap * 3) / 4;
             for (u32 fi = 0; fi < 4; fi++)
             {
-                if (plug::pt_in(mx, my, 6 + (i32)fi * (fw + 3), fy, fw, 20))
+                if (plug::pt_in(mx, my, pad + (i32)fi * (fw + gap), fy, fw, s->btn_h))
                 {
                     s->filter = fi;
                     s->scroll_idx = 0;
@@ -573,26 +733,37 @@ u32 pl_event(u8 *inst, event_t *ev)
             if (s->am)
             {
                 _clamp_scroll(s, s->last_ch);
-                i32 ry = fy + 28;
-                i32 skip = s->scroll_idx;
-                for (u32 slot = 1; slot < s->am->pool.top && ry + 22 < s->last_ch; slot++)
+                i32 ry       = fy + s->btn_h + pad;
+                i32 list_bot = s->last_ch - s->info_h - pad;
+                i32 step     = s->row_h + 2;
+                i32 skip     = s->scroll_idx;
+                for (u32 slot = 1; slot < s->am->pool.top && ry + s->row_h <= list_bot; slot++)
                 {
-                    if ((s->am->pool.gen[slot] & 1) == 0) { continue; }
+                    if ((s->am->pool.gen[slot] & 1) == 0)
+                    {
+                        continue;
+                    }
                     asset_t *a = (asset_t *)pool_at(&s->am->pool, slot);
-                    if ((a->flags & ASSET_FLAG_PINNED) != 0) { continue; }
-                    if (!_matches_filter(a->kind, s->filter)) { continue; }
+                    if ((a->flags & ASSET_FLAG_PINNED) != 0)
+                    {
+                        continue;
+                    }
+                    if (!_matches_filter(a->kind, s->filter))
+                    {
+                        continue;
+                    }
                     if (skip > 0)
                     {
                         skip--;
                         continue;
                     }
-                    if (plug::pt_in(mx, my, 6, ry, s->rail_w - 12, 22))
+                    if (plug::pt_in(mx, my, pad, ry, s->rail_w - pad * 2, s->row_h))
                     {
                         u64 hid = ((u64)s->am->pool.gen[slot] << 32) | (u64)slot;
                         _mount_for_asset(s, hid);
                         return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
                     }
-                    ry += 24;
+                    ry += step;
                 }
             }
             return PLUG_EV_CONSUMED;
@@ -655,15 +826,20 @@ u32 pl_event(u8 *inst, event_t *ev)
 void pl_render(u8 *inst, canvas_t *sub)
 {
     inst_t *s = (inst_t *)inst;
-    if (!s || !sub || !sub->buf) { return; }
+    if (!s || !sub || !sub->buf)
+    {
+        return;
+    }
 
     i32 cw = (i32)sub->w;
     i32 ch = (i32)sub->h;
-    s->last_ch = ch;
-    s->sub_x = s->rail_w;
-    s->sub_y = s->top_h;
-    s->sub_w = cw - s->rail_w;
-    s->sub_h = ch - s->top_h;
+    _compute_layout(s, cw, ch);
+
+    i32 gw  = s->gw;
+    i32 gh  = s->gh;
+    i32 pad = s->pad;
+    i32 by  = pad;
+    i32 bh  = s->btn_h;
 
     c::canvas_fill_rect((u8 *)sub, 0, 0, (u32)cw, (u32)s->top_h, 0xFF1D2230);
     if (ch > s->top_h)
@@ -680,48 +856,77 @@ void pl_render(u8 *inst, canvas_t *sub)
         c::canvas_hline((u8 *)sub, 0, (u32)(s->top_h - 1), (u32)cw, 0xFF3A4458);
     }
 
-    /* Top bar actions */
-    i32 bx = 8;
-    plug::draw_btn(sub, bx, 3, 56, 22, "+Mesh",  false, false); bx += 60;
-    plug::draw_btn(sub, bx, 3, 52, 22, "+Tex",   false, false); bx += 56;
-    plug::draw_btn(sub, bx, 3, 52, 22, "+Snd",   false, false); bx += 56;
-    plug::draw_btn(sub, bx, 3, 62, 22, "Import", false, false); bx += 66;
+    /* Top bar actions (strictly font-relative widths & heights) */
+    i32 bx      = pad;
+    i32 bw_mesh = 5 * gw + pad * 2;
+    i32 bw_tex  = 4 * gw + pad * 2;
+    i32 bw_snd  = 4 * gw + pad * 2;
+    i32 bw_imp  = 6 * gw + pad * 2;
+    i32 bw_syn  = 8 * gw + pad * 2;
+    plug::draw_btn(sub, bx, by, bw_mesh, bh, "+Mesh",  false, false); bx += bw_mesh + pad;
+    plug::draw_btn(sub, bx, by, bw_tex,  bh, "+Tex",   false, false); bx += bw_tex  + pad;
+    plug::draw_btn(sub, bx, by, bw_snd,  bh, "+Snd",   false, false); bx += bw_snd  + pad;
+    plug::draw_btn(sub, bx, by, bw_imp,  bh, "Import", false, false); bx += bw_imp  + pad;
     if (s->sel_kind == ASSET_SOUND)
     {
-        plug::draw_btn(sub, bx, 3, 86, 22, s->use_synth_for_snd ? "Wav View" : "GB Synth", s->use_synth_for_snd, false);
-        bx += 92;
+        plug::draw_btn(sub, bx, by, bw_syn, bh, s->use_synth_for_snd ? "Wav View" : "GB Synth", s->use_synth_for_snd, false);
+        bx += bw_syn + pad;
     }
-    if (cw > bx + 120)
+    if (cw > bx + gw * 12)
     {
-        c::canvas_text_px((u8 *)sub, (u32)(bx + 6), 7, &s->status[0], 0xFF9FB4D0, 0xFF1D2230);
+        i32 max_sc = (cw - bx - pad * 2) / gw;
+        if (max_sc > 95)
+        {
+            max_sc = 95;
+        }
+        u8 st_clip[96];
+        c::strncpy(&st_clip[0], &s->status[0], (u64)max_sc);
+        st_clip[max_sc] = 0;
+        c::canvas_text_px((u8 *)sub, (u32)(bx + pad), (u32)((s->top_h - gh) / 2), &st_clip[0], 0xFF9FB4D0, 0xFF1D2230);
     }
 
     /* Filter tabs */
-    i32 fy = s->top_h + 6;
-    i32 fw = (s->rail_w - 22) / 4;
-    plug::draw_btn(sub, 6 + 0 * (fw + 3), fy, fw, 20, "All", s->filter == ASTUDIO_FILT_ALL,  false);
-    plug::draw_btn(sub, 6 + 1 * (fw + 3), fy, fw, 20, "Msh", s->filter == ASTUDIO_FILT_MESH, false);
-    plug::draw_btn(sub, 6 + 2 * (fw + 3), fy, fw, 20, "Tex", s->filter == ASTUDIO_FILT_TEX,  false);
-    plug::draw_btn(sub, 6 + 3 * (fw + 3), fy, fw, 20, "Snd", s->filter == ASTUDIO_FILT_SND,  false);
+    i32 fy  = s->top_h + pad;
+    i32 gap = (pad > 2) ? (pad / 2) : 2;
+    i32 fw  = (s->rail_w - pad * 2 - gap * 3) / 4;
+    plug::draw_btn(sub, pad + 0 * (fw + gap), fy, fw, bh, "All", s->filter == ASTUDIO_FILT_ALL,  false);
+    plug::draw_btn(sub, pad + 1 * (fw + gap), fy, fw, bh, "Msh", s->filter == ASTUDIO_FILT_MESH, false);
+    plug::draw_btn(sub, pad + 2 * (fw + gap), fy, fw, bh, "Tex", s->filter == ASTUDIO_FILT_TEX,  false);
+    plug::draw_btn(sub, pad + 3 * (fw + gap), fy, fw, bh, "Snd", s->filter == ASTUDIO_FILT_SND,  false);
 
     /* Asset list */
-    i32 ry = fy + 28;
+    i32 ry       = fy + bh + pad;
+    i32 list_bot = ch - s->info_h - pad;
+    i32 step     = s->row_h + 2;
+    i32 max_chars = (s->rail_w - pad * 3) / gw;
+    if (max_chars < 4)
+    {
+        max_chars = 4;
+    }
+    if (max_chars > 63)
+    {
+        max_chars = 63;
+    }
+
     if (s->am)
     {
         _clamp_scroll(s, ch);
-        i32 gw = (i32)c::font_cell_w();
-        if (gw <= 0) { gw = 7; }
-        i32 max_chars = (s->rail_w - 16) / gw;
-        if (max_chars < 4)  { max_chars = 4; }
-        if (max_chars > 63) { max_chars = 63; }
-
         i32 skip = s->scroll_idx;
-        for (u32 slot = 1; slot < s->am->pool.top && ry + 22 < ch; slot++)
+        for (u32 slot = 1; slot < s->am->pool.top && ry + s->row_h <= list_bot; slot++)
         {
-            if ((s->am->pool.gen[slot] & 1) == 0) { continue; }
+            if ((s->am->pool.gen[slot] & 1) == 0)
+            {
+                continue;
+            }
             asset_t *a = (asset_t *)pool_at(&s->am->pool, slot);
-            if ((a->flags & ASSET_FLAG_PINNED) != 0) { continue; }
-            if (!_matches_filter(a->kind, s->filter)) { continue; }
+            if ((a->flags & ASSET_FLAG_PINNED) != 0)
+            {
+                continue;
+            }
+            if (!_matches_filter(a->kind, s->filter))
+            {
+                continue;
+            }
             if (skip > 0)
             {
                 skip--;
@@ -732,7 +937,7 @@ void pl_render(u8 *inst, canvas_t *sub)
             bool sel = (hid == s->sel_id);
             u32 bg = sel ? 0xFF2B4C7E : 0xFF1F2533;
             u32 fg = sel ? 0xFFFFFFFF : 0xFFC8D4E6;
-            c::canvas_fill_rect((u8 *)sub, 6, (u32)ry, (u32)(s->rail_w - 12), 20, bg);
+            c::canvas_fill_rect((u8 *)sub, (u32)pad, (u32)ry, (u32)(s->rail_w - pad * 2), (u32)s->row_h, bg);
             u8 *tag = (a->kind == ASSET_MESH) ? "[M]" : ((a->kind == ASSET_SOUND) ? "[S]" : "[T]");
             u8 row_txt[64];
             c::snprintf(&row_txt[0], 64, "%s %s", tag, &a->name[0]);
@@ -740,8 +945,58 @@ void pl_render(u8 *inst, canvas_t *sub)
             {
                 row_txt[max_chars] = 0;
             }
-            c::canvas_text_px((u8 *)sub, 10, (u32)(ry + 4), &row_txt[0], fg, bg);
-            ry += 24;
+            c::canvas_text_px((u8 *)sub, (u32)(pad + pad / 2), (u32)(ry + (s->row_h - gh) / 2), &row_txt[0], fg, bg);
+            ry += step;
+        }
+    }
+
+    /* Asset Preview Metadata Card at bottom of left rail (font-relative) */
+    i32 iy = ch - s->info_h;
+    if (iy > s->top_h && s->rail_w > pad * 2)
+    {
+        c::canvas_fill_rect((u8 *)sub, 0, (u32)iy, (u32)(s->rail_w - 1), (u32)s->info_h, 0xFF121622);
+        c::canvas_hline((u8 *)sub, 0, (u32)iy, (u32)(s->rail_w - 1), 0xFF3A4458);
+        if (s->am && s->sel_id != 0 && pool_valid(&s->am->pool, s->sel_id))
+        {
+            asset_t *sa = (asset_t *)pool_get(&s->am->pool, s->sel_id);
+            u8 l1[64];
+            u8 l2[64];
+            l1[0] = 0;
+            l2[0] = 0;
+            if (sa->kind == ASSET_MESH)
+            {
+                u32 mc = (sa->mesh.ext != (sea::mesh_ext_t *)(0)) ? sa->mesh.ext->material_count : 0;
+                sea::skeleton_t *sk = sea::mesh_get_skeleton(&sa->mesh);
+                u32 jc = (sk != (sea::skeleton_t *)(0)) ? sk->joint_count : 0;
+                c::snprintf(&l1[0], 64, "%s | %u tris", _src_kind_label(sa->src_kind), (u64)sa->mesh.tri_count);
+                c::snprintf(&l2[0], 64, "Mat:%u Jnt:%u", (u64)mc, (u64)jc);
+            }
+            else if (sa->kind == ASSET_TEX)
+            {
+                c::snprintf(&l1[0], 64, "%s | %ux%u", _src_kind_label(sa->src_kind), (u64)sa->tex.w, (u64)sa->tex.h);
+                c::snprintf(&l2[0], 64, "0xAARRGGBB Tex");
+            }
+            else if (sa->kind == ASSET_SPRITE)
+            {
+                c::snprintf(&l1[0], 64, "Sprite | %ux%u", (u64)sa->sprite.w, (u64)sa->sprite.h);
+                c::snprintf(&l2[0], 64, "RGBA Sprite");
+            }
+            else if (sa->kind == ASSET_SOUND)
+            {
+                u32 ms = (sa->sound.rate > 0) ? (u32)(((u64)sa->sound.frames * 1000) / (u64)sa->sound.rate) : 0;
+                c::snprintf(&l1[0], 64, "%s | %uHz %uch", _src_kind_label(sa->src_kind), (u64)sa->sound.rate, (u64)sa->sound.channels);
+                c::snprintf(&l2[0], 64, "%u fr (%ums)", (u64)sa->sound.frames, (u64)ms);
+            }
+            if ((i32)c::strlen(&l1[0]) > max_chars)
+            {
+                l1[max_chars] = 0;
+            }
+            if ((i32)c::strlen(&l2[0]) > max_chars)
+            {
+                l2[max_chars] = 0;
+            }
+            c::canvas_text_px((u8 *)sub, (u32)pad, (u32)(iy + pad), &l1[0], 0xFF88CCFF, 0xFF121622);
+            c::canvas_text_px((u8 *)sub, (u32)pad, (u32)(iy + pad + s->row_h), &l2[0], 0xFFAAB8D0, 0xFF121622);
         }
     }
 
@@ -760,7 +1015,7 @@ void pl_render(u8 *inst, canvas_t *sub)
         else
         {
             c::canvas_fill_rect((u8 *)sub, (u32)s->sub_x, (u32)s->sub_y, (u32)s->sub_w, (u32)s->sub_h, 0xFF12161F);
-            c::canvas_text_px((u8 *)sub, (u32)(s->sub_x + 24), (u32)(s->sub_y + 24),
+            c::canvas_text_px((u8 *)sub, (u32)(s->sub_x + gw * 2), (u32)(s->sub_y + gh),
                               "Select or create an asset on the left.", 0xFF8899B0, 0xFF12161F);
         }
     }
@@ -771,7 +1026,7 @@ plug_desc_t desc;
 void _init_desc()
 {
     plug::desc_init(&desc, "asset_studio", "Sea Asset Studio",
-                    ".obj,.bmp,.wav,.spr", "/tools/asset_studio.mosl",
+                    ".obj,.glb,.fbx,.bmp,.png,.jpg,.jpeg,.tga,.wav,.mp3,.ogg,.spr", "/tools/asset_studio.mosl",
                     PLUG_ROLE_STUDIO,
                     plug::kind_bit(PLUG_ASSET_ASSETS) | plug::kind_bit(PLUG_ASSET_MESH) |
                     plug::kind_bit(PLUG_ASSET_TEX) | plug::kind_bit(PLUG_ASSET_SOUND),

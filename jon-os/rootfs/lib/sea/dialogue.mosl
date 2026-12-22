@@ -1,0 +1,992 @@
+/*************************************************************************************//*
+/
+/  Sea 3D Zelda-Style Typewriter Dialogue Box (3 Switchable Skins + Formant TTS)
+/   - Built cleanly on /lib/sea/ui.mosl & /lib/sea/tts.mosl (zero duplicate UI code)
+/   - Inline markup: {name} substitution, {p} typewriter pause, {s}/{/s} text shake,
+/     {r}/{y}/{c}/{/c} inline color accents, and explicit '\n' line breaks
+/   - Up to 4 branching choices with keyboard & mouse selection + skip-then-dismiss flow
+/   - 3 built-in switchable aesthetic skins:
+/       SEA_DLG_SKIN_PAPER (0): Cream Cardstock Fold (dark ink, folded corner, red caret)
+/       SEA_DLG_SKIN_NAVY  (1): Retro Translucent Navy PSX (silver double border, gold/cyan)
+/       SEA_DLG_SKIN_INDEX (2): Ruled Index Card (cream card, blue rules, red margin)
+/   - Single recycled aot_sound_t buffer (guaranteed zero heap/PMM leaks)
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_SEA_DIALOGUE
+#define MOSL_SEA_DIALOGUE
+
+#include "/lib/c/all.mosl"
+#include "/lib/math.mosl"
+#include "/lib/sea/ui.mosl"
+#include "/lib/sea/tts.mosl"
+
+#define SEA_DLG_MAX_TEXT     384
+#define SEA_DLG_MAX_CHOICES  4
+
+#define SEA_DLG_SKIN_PAPER   0
+#define SEA_DLG_SKIN_NAVY    1
+#define SEA_DLG_SKIN_INDEX   2
+#define SEA_DLG_SKIN_COUNT   3
+
+#define SEA_DLG_COL_RED      0xFFCC3328
+#define SEA_DLG_COL_YELLOW   0xFFD49218
+#define SEA_DLG_COL_CYAN     0xFF288FA8
+
+namespace sea
+{
+
+struct dialogue_t
+{
+    bool         active;
+    u8           speaker[32];
+    u8           raw_text[SEA_DLG_MAX_TEXT];
+    u8           rendered[SEA_DLG_MAX_TEXT];
+    u32          char_colors[SEA_DLG_MAX_TEXT];
+    u8           char_shake[SEA_DLG_MAX_TEXT];
+    u16          char_pause_ms[SEA_DLG_MAX_TEXT];
+    u32          total_chars;
+    u32          shown_chars;
+    f32          char_accum;
+    f32          chars_per_sec;
+    f32          pause_timer;
+    f32          anim_time;
+    u32          skin;           /* SEA_DLG_SKIN_* */
+    u32          choice_count;
+    u8           choices[SEA_DLG_MAX_CHOICES][48];
+    i32          choice_sel;
+    i32          choice_result;  /* -1 pending, 0..3 picked */
+    i32          last_mx;
+    i32          last_my;
+    bool         has_last_mouse;
+    bool         tts_enabled;
+    bool         async_tts;       /* opt-in time-sliced TTS synthesis (eliminates show spikes) */
+    aot_sound_t  tts_buf;         /* single recycled PCM buffer (zero leak!) */
+    u64          tts_voice_h;
+    tts_stream_t tts_stream;      /* incremental synthesizer state (recycled PCM) */
+    bool         tts_pending_play;
+};
+
+/* ---- Lifecycle & Configuration ---- */
+
+//# Initialize a dialogue_t state with default typewriter cadence and Paper skin.
+void dialogue_init(dialogue_t *d)
+{
+    if (!d)
+    {
+        return;
+    }
+    c::memset((u8 *)d, 0, sizeof(dialogue_t));
+    d->chars_per_sec = 34.0f;
+    d->skin          = SEA_DLG_SKIN_PAPER;
+    d->choice_result = -1;
+    d->tts_enabled   = true;
+}
+
+//# Stop any playing TTS voice and free the recycled PCM buffer cleanly.
+void dialogue_shutdown(dialogue_t *d, aot_mixer_t *mixer = (aot_mixer_t *)(0))
+{
+    if (!d)
+    {
+        return;
+    }
+    if (mixer)
+    {
+        if (d->tts_voice_h != 0)
+        {
+            mixer_stop(mixer, d->tts_voice_h);
+        }
+        _tts_stop_slot_voices(mixer, &d->tts_buf);
+    }
+    d->tts_voice_h = 0;
+    d->tts_pending_play = false;
+    tts_stream_free(&d->tts_stream);
+    aot_sound_free(&d->tts_buf);
+    d->active = false;
+}
+
+//# Set the active dialogue box visual skin (SEA_DLG_SKIN_PAPER / NAVY / INDEX).
+void dialogue_set_skin(dialogue_t *d, u32 skin)
+{
+    if (!d)
+    {
+        return;
+    }
+    d->skin = skin % SEA_DLG_SKIN_COUNT;
+}
+
+//# Human-readable name for a dialogue skin ID.
+u8 *dialogue_skin_name(u32 skin)
+{
+    u32 s = skin % SEA_DLG_SKIN_COUNT;
+    if (s == SEA_DLG_SKIN_NAVY)
+    {
+        return "Skin B: Retro Navy PSX";
+    }
+    if (s == SEA_DLG_SKIN_INDEX)
+    {
+        return "Skin C: Ruled Index Card";
+    }
+    return "Skin A: Cream Cardstock";
+}
+
+/* ---- Inline Tag Parser ---- */
+
+bool _dlg_tag_eq(u8 *s, u32 len, u8 *lit)
+{
+    u32 ll = (u32)c::strlen(lit);
+    if (len != ll)
+    {
+        return false;
+    }
+    for (u32 i = 0; i < len; i++)
+    {
+        u8 a = s[i];
+        u8 b = lit[i];
+        if (a >= 'A' && a <= 'Z')
+        {
+            a = (u8)(a + 32);
+        }
+        if (b >= 'A' && b <= 'Z')
+        {
+            b = (u8)(b + 32);
+        }
+        if (a != b)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+void _dlg_parse_template(dialogue_t *d, u8 *tmpl, u8 *player_name)
+{
+    d->total_chars = 0;
+    c::memset(&d->rendered[0], 0, SEA_DLG_MAX_TEXT);
+    c::memset((u8 *)&d->char_colors[0], 0, SEA_DLG_MAX_TEXT * 4);
+    c::memset(&d->char_shake[0], 0, SEA_DLG_MAX_TEXT);
+    c::memset((u8 *)&d->char_pause_ms[0], 0, SEA_DLG_MAX_TEXT * 2);
+
+    if (!tmpl)
+    {
+        return;
+    }
+
+    u8 *pname = (player_name && player_name[0] != 0) ? player_name : "Friend";
+    u32 cur_col   = 0;
+    u8  cur_shake = 0;
+    u32 i = 0;
+
+    while (tmpl[i] != 0 && d->total_chars < (SEA_DLG_MAX_TEXT - 1))
+    {
+        if (tmpl[i] == '{')
+        {
+            u32 j = i + 1;
+            while (tmpl[j] != 0 && tmpl[j] != '}' && (j - i) < 16)
+            {
+                j++;
+            }
+            if (tmpl[j] == '}')
+            {
+                u8 *tag = &tmpl[i + 1];
+                u32 tlen = j - (i + 1);
+                if (_dlg_tag_eq(tag, tlen, "p"))
+                {
+                    if (d->total_chars > 0)
+                    {
+                        d->char_pause_ms[d->total_chars - 1] = 450;
+                    }
+                    else
+                    {
+                        d->pause_timer = 0.45f;
+                    }
+                }
+                else if (_dlg_tag_eq(tag, tlen, "s"))
+                {
+                    cur_shake = 1;
+                }
+                else if (_dlg_tag_eq(tag, tlen, "/s"))
+                {
+                    cur_shake = 0;
+                }
+                else if (_dlg_tag_eq(tag, tlen, "r"))
+                {
+                    cur_col = SEA_DLG_COL_RED;
+                }
+                else if (_dlg_tag_eq(tag, tlen, "y"))
+                {
+                    cur_col = SEA_DLG_COL_YELLOW;
+                }
+                else if (_dlg_tag_eq(tag, tlen, "c"))
+                {
+                    cur_col = SEA_DLG_COL_CYAN;
+                }
+                else if (_dlg_tag_eq(tag, tlen, "/c"))
+                {
+                    cur_col = 0;
+                }
+                else if (_dlg_tag_eq(tag, tlen, "name"))
+                {
+                    u32 k = 0;
+                    while (pname[k] != 0 && d->total_chars < (SEA_DLG_MAX_TEXT - 1))
+                    {
+                        u32 idx = d->total_chars++;
+                        d->rendered[idx]    = pname[k++];
+                        d->char_colors[idx] = cur_col;
+                        d->char_shake[idx]  = cur_shake;
+                    }
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+
+        if (tmpl[i] == '\r')
+        {
+            i++;
+            continue;
+        }
+
+        u32 idx = d->total_chars++;
+        d->rendered[idx]    = tmpl[i++];
+        d->char_colors[idx] = cur_col;
+        d->char_shake[idx]  = cur_shake;
+    }
+
+    d->rendered[d->total_chars] = 0;
+}
+
+/* ---- Presentation & Choice API ---- */
+
+//# Show a new dialogue box (expands {name}/{p}/{s}/{r}/{y}/{c}, resets choices, optionally speaks via TTS).
+void dialogue_show(dialogue_t *d, aot_mixer_t *mixer, u8 *speaker, u8 *tmpl,
+                   u8 *player_name = "", tts_params_t *tts_opt = (tts_params_t *)(0))
+{
+    if (!d)
+    {
+        return;
+    }
+
+    if (mixer && d->tts_voice_h != 0)
+    {
+        mixer_stop(mixer, d->tts_voice_h);
+        d->tts_voice_h = 0;
+    }
+
+    c::memset(&d->speaker[0], 0, 32);
+    if (speaker && speaker[0] != 0)
+    {
+        c::strncpy(&d->speaker[0], speaker, 31);
+    }
+
+    c::memset(&d->raw_text[0], 0, SEA_DLG_MAX_TEXT);
+    if (tmpl)
+    {
+        c::strncpy(&d->raw_text[0], tmpl, SEA_DLG_MAX_TEXT - 1);
+    }
+
+    d->pause_timer   = 0.0f;
+    _dlg_parse_template(d, tmpl, player_name);
+
+    d->active         = true;
+    d->shown_chars    = 0;
+    d->char_accum     = 0.0f;
+    d->choice_count   = 0;
+    d->choice_sel     = 0;
+    d->choice_result  = -1;
+    d->has_last_mouse = false;
+
+    d->tts_stream.active = false;
+    d->tts_stream.done   = false;
+    d->tts_pending_play  = false;
+
+    if (d->tts_enabled && mixer && d->rendered[0] != 0)
+    {
+        tts_params_t tp = tts_opt ? *tts_opt : tts_params_default(SEA_TTS_VOICE_UNCANNY);
+        if (d->async_tts)
+        {
+            _tts_stop_slot_voices(mixer, &d->tts_buf);
+            aot_sound_free(&d->tts_buf);
+            if (tts_stream_begin(&d->tts_stream, &d->rendered[0], &tp))
+            {
+                d->tts_pending_play = true;
+                if (tts_stream_step(&d->tts_stream, 1800))
+                {
+                    d->tts_pending_play = false;
+                    if (d->tts_stream.out_idx > 0 &&
+                        aot_sound_from_pcm(d->tts_stream.pcm, d->tts_stream.out_idx,
+                                           SEA_TTS_RATE_HZ, 1, &d->tts_buf))
+                    {
+                        d->tts_voice_h = mixer_play(mixer, &d->tts_buf, 210, 0, false, 0);
+                    }
+                }
+            }
+        }
+        else
+        {
+            d->tts_voice_h = tts_speak(mixer, &d->rendered[0], &tp, 210, 0, &d->tts_buf);
+        }
+    }
+}
+
+//# Append a selectable branching choice (up to SEA_DLG_MAX_CHOICES = 4) to the active dialogue.
+void dialogue_add_choice(dialogue_t *d, u8 *label)
+{
+    if (!d || !label || label[0] == 0 || d->choice_count >= SEA_DLG_MAX_CHOICES)
+    {
+        return;
+    }
+    u32 idx = d->choice_count++;
+    c::memset(&d->choices[idx][0], 0, 48);
+    c::strncpy(&d->choices[idx][0], label, 47);
+}
+
+//# Dismiss any active dialogue box and stop active TTS speech cleanly.
+void dialogue_dismiss(dialogue_t *d, aot_mixer_t *mixer = (aot_mixer_t *)(0))
+{
+    if (!d)
+    {
+        return;
+    }
+    d->active        = false;
+    d->choice_count  = 0;
+    d->choice_sel    = 0;
+    d->choice_result = -1;
+    if (mixer)
+    {
+        if (d->tts_voice_h != 0)
+        {
+            mixer_stop(mixer, d->tts_voice_h);
+        }
+        _tts_stop_slot_voices(mixer, &d->tts_buf);
+    }
+    d->tts_voice_h       = 0;
+    d->tts_stream.active = false;
+    d->tts_stream.done   = false;
+    d->tts_pending_play  = false;
+}
+
+//# Advance typewriter, pause timers, choice cursor, and accept/skip input; returns true on dismissal.
+bool dialogue_update(dialogue_t *d, f32 dt, bool accept_pressed, i32 move_dir = 0,
+                     aot_mixer_t *mixer = (aot_mixer_t *)(0))
+{
+    if (!d || !d->active)
+    {
+        return false;
+    }
+
+    /* Advance incremental TTS synthesis in bounded ~1.8 ms slices (0 frame spikes!) */
+    if (d->tts_pending_play)
+    {
+        if (d->tts_stream.active)
+        {
+            tts_stream_step(&d->tts_stream, 1800);
+        }
+        if (d->tts_stream.done)
+        {
+            d->tts_pending_play = false;
+            if (mixer && d->tts_stream.out_idx > 0)
+            {
+                _tts_stop_slot_voices(mixer, &d->tts_buf);
+                aot_sound_free(&d->tts_buf);
+                if (aot_sound_from_pcm(d->tts_stream.pcm, d->tts_stream.out_idx,
+                                       SEA_TTS_RATE_HZ, 1, &d->tts_buf))
+                {
+                    d->tts_voice_h = mixer_play(mixer, &d->tts_buf, 210, 0, false, 0);
+                }
+            }
+        }
+    }
+
+    if (dt > 0.0f)
+    {
+        d->anim_time = d->anim_time + dt;
+    }
+
+    /* Typewriter progression */
+    if (d->shown_chars < d->total_chars)
+    {
+        if (accept_pressed)
+        {
+            /* First accept skips typewriter cleanly to full reveal */
+            d->shown_chars = d->total_chars;
+            d->pause_timer = 0.0f;
+            d->char_accum  = 0.0f;
+            return false;
+        }
+
+        if (d->pause_timer > 0.0f)
+        {
+            d->pause_timer = d->pause_timer - dt;
+            if (d->pause_timer < 0.0f)
+            {
+                d->pause_timer = 0.0f;
+            }
+        }
+        else if (dt > 0.0f)
+        {
+            f32 cps = (d->chars_per_sec > 1.0f) ? d->chars_per_sec : 34.0f;
+            d->char_accum = d->char_accum + dt * cps;
+            while (d->char_accum >= 1.0f && d->shown_chars < d->total_chars)
+            {
+                d->char_accum = d->char_accum - 1.0f;
+                u32 rev = d->shown_chars;
+                d->shown_chars++;
+                if (d->char_pause_ms[rev] > 0)
+                {
+                    d->pause_timer = (f32)d->char_pause_ms[rev] * 0.001f;
+                    d->char_accum  = 0.0f;
+                    break;
+                }
+            }
+        }
+        return false;
+    }
+
+    /* All text revealed: handle branching choices & dismissal */
+    if (d->choice_count > 0 && move_dir != 0)
+    {
+        i32 n = (i32)d->choice_count;
+        d->choice_sel = (d->choice_sel + move_dir) % n;
+        if (d->choice_sel < 0)
+        {
+            d->choice_sel += n;
+        }
+    }
+
+    if (accept_pressed)
+    {
+        if (d->choice_count > 0)
+        {
+            d->choice_result = d->choice_sel;
+        }
+        d->active = false;
+        if (mixer)
+        {
+            if (d->tts_voice_h != 0)
+            {
+                mixer_stop(mixer, d->tts_voice_h);
+            }
+            _tts_stop_slot_voices(mixer, &d->tts_buf);
+        }
+        d->tts_voice_h       = 0;
+        d->tts_stream.active = false;
+        d->tts_stream.done   = false;
+        d->tts_pending_play  = false;
+        return true;
+    }
+
+    return false;
+}
+
+/* ---- 3-Skin Zelda Box Renderer ---- */
+
+u32 _dlg_resolve_char_color(u32 tag_col, u32 skin, u32 default_ink)
+{
+    if (tag_col == 0)
+    {
+        return default_ink;
+    }
+    if (skin == SEA_DLG_SKIN_NAVY)
+    {
+        if (tag_col == SEA_DLG_COL_RED)
+        {
+            return 0xFFFF7A6E;
+        }
+        if (tag_col == SEA_DLG_COL_YELLOW)
+        {
+            return 0xFFFFE078;
+        }
+        if (tag_col == SEA_DLG_COL_CYAN)
+        {
+            return 0xFF7AE8FF;
+        }
+    }
+    return tag_col;
+}
+
+i32 _dlg_measure_lines(dialogue_t *d, i32 max_cols)
+{
+    if (!d || d->total_chars == 0 || max_cols < 1)
+    {
+        return 1;
+    }
+    i32 lines = 1;
+    i32 col   = 0;
+    for (u32 i = 0; i < d->total_chars; i++)
+    {
+        u8 ch = d->rendered[i];
+        if (ch == '\n')
+        {
+            lines++;
+            col = 0;
+            continue;
+        }
+        if (ch != ' ' && (i == 0 || d->rendered[i - 1] == ' ' || d->rendered[i - 1] == '\n'))
+        {
+            i32 wlen = 0;
+            while (i + (u32)wlen < d->total_chars &&
+                   d->rendered[i + (u32)wlen] != ' ' &&
+                   d->rendered[i + (u32)wlen] != '\n' &&
+                   wlen < max_cols)
+            {
+                wlen++;
+            }
+            if (col > 0 && col + wlen > max_cols)
+            {
+                lines++;
+                col = 0;
+            }
+        }
+        if (col >= max_cols)
+        {
+            lines++;
+            col = 0;
+            if (ch == ' ')
+            {
+                continue;
+            }
+        }
+        col++;
+    }
+    return lines;
+}
+
+//# Draw the active Zelda-style dialogue box onto ui->cv inside viewport (vp_x, vp_y, vp_w, vp_h).
+void dialogue_draw(dialogue_t *d, ui_ctx_t *ui, i32 vp_x, i32 vp_y, i32 vp_w, i32 vp_h,
+                   aot_mixer_t *mixer = (aot_mixer_t *)(0))
+{
+    if (!d || !d->active || !ui || !ui->cv || vp_w < 160 || vp_h < 96)
+    {
+        return;
+    }
+
+    canvas_t *cv = ui->cv;
+    i32 gw = (ui->gw >= 6) ? ui->gw : 8;
+    i32 gh = (ui->gh >= 10) ? ui->gh : 16;
+
+    i32 box_w = vp_w - 48;
+    if (box_w > 780)
+    {
+        box_w = 780;
+    }
+    if (box_w < 150)
+    {
+        box_w = vp_w - 12;
+    }
+
+    i32 pad_l    = (d->skin == SEA_DLG_SKIN_INDEX) ? 30 : 18;
+    i32 pad_r    = 20;
+    i32 pad_t    = (d->skin == SEA_DLG_SKIN_INDEX) ? 20 : 14;
+    i32 max_cols = (box_w - pad_l - pad_r) / gw;
+    if (max_cols < 8)
+    {
+        max_cols = 8;
+    }
+
+    i32 req_lines = _dlg_measure_lines(d, max_cols);
+    i32 show_rows = (req_lines > 4) ? req_lines : 4;
+    i32 line_h    = gh + 4;
+    i32 choice_h  = (d->choice_count > 0) ? ((i32)d->choice_count * (gh + 6) + 8) : 0;
+    i32 box_h     = line_h * show_rows + pad_t + 16 + choice_h;
+    i32 max_box_h = (vp_h * 68) / 100;
+    if (max_box_h < 96)
+    {
+        max_box_h = 96;
+    }
+    if (box_h > max_box_h)
+    {
+        box_h = max_box_h;
+    }
+
+    i32 bx = vp_x + (vp_w - box_w) / 2;
+    i32 by = vp_y + vp_h - box_h - 18;
+    if (bx < 4)
+    {
+        bx = 4;
+    }
+    if (by < 4)
+    {
+        by = 4;
+    }
+
+    /* Skin color tokens */
+    u32 bg_col     = 0xFFF7F0DC;
+    u32 bdr_outer  = 0xFF231F1B;
+    u32 bdr_inner  = 0xFFC9BC9E;
+    u32 ink_col    = 0xFF1F1C18;
+    u32 tab_bg     = 0xFF231F1B;
+    u32 tab_fg     = 0xFFFFF8E4;
+    u32 caret_col  = 0xFFCC3328;
+    u32 sel_bg     = 0xFFE5D7B5;
+    u32 sel_fg     = 0xFF1B1714;
+    u32 shadow_col = 0xFF100E12;
+
+    if (d->skin == SEA_DLG_SKIN_NAVY)
+    {
+        bg_col     = 0xFF111B34;
+        bdr_outer  = 0xFFCBD8F0;
+        bdr_inner  = 0xFF4C80B4;
+        ink_col    = 0xFFEEF4FF;
+        tab_bg     = 0xFF1D325C;
+        tab_fg     = 0xFFFFDF7A;
+        caret_col  = 0xFFFFDF7A;
+        sel_bg     = 0xFF25457A;
+        sel_fg     = 0xFFFFFFFF;
+        shadow_col = 0xFF070B16;
+    }
+    else if (d->skin == SEA_DLG_SKIN_INDEX)
+    {
+        bg_col     = 0xFFFAF6EB;
+        bdr_outer  = 0xFF3A3835;
+        bdr_inner  = 0xFFBFD7EC;
+        ink_col    = 0xFF222226;
+        tab_bg     = 0xFFD95F56;
+        tab_fg     = 0xFFFFFDF8;
+        caret_col  = 0xFFD95F56;
+        sel_bg     = 0xFFE6EEF6;
+        sel_fg     = 0xFF1A2230;
+        shadow_col = 0xFF181614;
+    }
+
+    /* Drop shadow + main card */
+    c::canvas_fill_rect((u8 *)cv, (u32)(bx + 4), (u32)(by + 4), (u32)box_w, (u32)box_h, shadow_col);
+    c::canvas_fill_rect((u8 *)cv, (u32)bx, (u32)by, (u32)box_w, (u32)box_h, bg_col);
+
+    /* Skin-specific surface details */
+    if (d->skin == SEA_DLG_SKIN_INDEX)
+    {
+        /* Horizontal blue notebook rules + coral header rule + vertical red left margin */
+        i32 top_rule = by + 14;
+        c::canvas_hline((u8 *)cv, (u32)(bx + 2), (u32)top_rule, (u32)(box_w - 4), 0xFFD96B6B);
+        c::canvas_hline((u8 *)cv, (u32)(bx + 2), (u32)(top_rule + 2), (u32)(box_w - 4), 0xFFD96B6B);
+        for (i32 ry = top_rule + line_h; ry < by + box_h - 6; ry += line_h)
+        {
+            c::canvas_hline((u8 *)cv, (u32)(bx + 2), (u32)ry, (u32)(box_w - 4), 0xFFBFD7EC);
+        }
+        c::canvas_vline((u8 *)cv, (u32)(bx + 22), (u32)(by + 2), (u32)(box_h - 4), 0xFFE6A5A5);
+    }
+
+    /* Borders (2px crisp outer + subtle inner frame) */
+    c::canvas_rect((u8 *)cv, (u32)bx, (u32)by, (u32)box_w, (u32)box_h, bdr_outer);
+    c::canvas_rect((u8 *)cv, (u32)(bx + 1), (u32)(by + 1), (u32)(box_w - 2), (u32)(box_h - 2), bdr_outer);
+    if (d->skin != SEA_DLG_SKIN_INDEX && box_w > 12 && box_h > 12)
+    {
+        c::canvas_rect((u8 *)cv, (u32)(bx + 4), (u32)(by + 4), (u32)(box_w - 8), (u32)(box_h - 8), bdr_inner);
+    }
+
+    /* Skin A folded top-right paper corner accent */
+    if (d->skin == SEA_DLG_SKIN_PAPER && box_w > 40)
+    {
+        i32 fold = 14;
+        i32 fx   = bx + box_w - fold - 1;
+        i32 fy   = by + 1;
+        for (i32 r = 0; r < fold; r++)
+        {
+            c::canvas_hline((u8 *)cv, (u32)(fx + r), (u32)(fy + r), (u32)(fold - r), shadow_col);
+            c::canvas_hline((u8 *)cv, (u32)fx, (u32)(fy + r), (u32)(r + 1), 0xFFE3D5B6);
+        }
+        c::canvas_hline((u8 *)cv, (u32)fx, (u32)(fy + fold), (u32)fold, bdr_outer);
+        c::canvas_vline((u8 *)cv, (u32)fx, (u32)fy, (u32)fold, bdr_outer);
+    }
+
+    /* Speaker nameplate ribbon tab at top-left */
+    if (d->speaker[0] != 0)
+    {
+        i32 slen = (i32)c::strlen(&d->speaker[0]);
+        i32 tw   = slen * gw + 18;
+        i32 th   = gh + 6;
+        i32 tx   = bx + 16;
+        i32 ty   = by - th + 4;
+        if (ty < 2)
+        {
+            ty = 2;
+        }
+        c::canvas_fill_rect((u8 *)cv, (u32)tx, (u32)ty, (u32)tw, (u32)th, tab_bg);
+        c::canvas_rect((u8 *)cv, (u32)tx, (u32)ty, (u32)tw, (u32)th, bdr_outer);
+        ui_text_clip(cv, tx + 9, ty + 3, tw - 12, &d->speaker[0], tab_fg, tab_bg, gw);
+    }
+
+    /* Top-right [X] Close tab for non-choice dialogues (obvious mouse dismissal) */
+    if (d->choice_count == 0)
+    {
+        i32 xw = 42;
+        i32 xh = gh + 6;
+        i32 xx = bx + box_w - xw - 16;
+        i32 xy = by - xh + 4;
+        if (xy < 2)
+        {
+            xy = 2;
+        }
+        bool xhov = ui_pt_in(ui->mx, ui->my, xx, xy, xw, xh);
+        u32 xbg = xhov ? caret_col : tab_bg;
+        u32 xfg = 0xFFFFF8E4;
+        c::canvas_fill_rect((u8 *)cv, (u32)xx, (u32)xy, (u32)xw, (u32)xh, xbg);
+        c::canvas_rect((u8 *)cv, (u32)xx, (u32)xy, (u32)xw, (u32)xh, bdr_outer);
+        ui_text_clip(cv, xx + 9, xy + 3, xw - 8, "[X]", xfg, xbg, gw);
+
+        if (ui->lmb_pressed && !ui->consumed)
+        {
+            if (ui_pt_in(ui->click_x, ui->click_y, xx, xy, xw, xh))
+            {
+                dialogue_dismiss(d, mixer);
+                ui->consumed = true;
+                return;
+            }
+            if (ui_pt_in(ui->click_x, ui->click_y, bx, by, box_w, box_h))
+            {
+                if (d->shown_chars < d->total_chars)
+                {
+                    d->shown_chars = d->total_chars;
+                    d->pause_timer = 0.0f;
+                    d->char_accum  = 0.0f;
+                }
+                else
+                {
+                    dialogue_dismiss(d, mixer);
+                }
+                ui->consumed = true;
+                if (!d->active)
+                {
+                    return;
+                }
+            }
+        }
+    }
+
+    /* Word-wrapped typewriter body text (reusing pad_l/pad_r/pad_t/max_cols measured above) */
+    i32 body_bottom = by + box_h - 10 - ((d->shown_chars >= d->total_chars && d->choice_count > 0) ? choice_h : 0);
+    i32 cur_x = bx + pad_l;
+    i32 cur_y = by + pad_t;
+    i32 col   = 0;
+
+    u8  run_buf[128];
+    i32 run_len = 0;
+    i32 run_x   = 0;
+    i32 run_y   = 0;
+    u32 run_fg  = ink_col;
+
+    for (u32 i = 0; i < d->shown_chars && i < d->total_chars; i++)
+    {
+        u8 ch = d->rendered[i];
+        if (ch == '\n')
+        {
+            if (run_len > 0)
+            {
+                run_buf[run_len] = 0;
+                c::canvas_text_px((u8 *)cv, (u32)run_x, (u32)run_y, &run_buf[0], run_fg, bg_col);
+                run_len = 0;
+            }
+            col = 0;
+            cur_x = bx + pad_l;
+            cur_y += line_h;
+            if (cur_y + gh > body_bottom)
+            {
+                break;
+            }
+            continue;
+        }
+
+        /* Look ahead at word length for clean word-wrapping */
+        if (ch != ' ' && (i == 0 || d->rendered[i - 1] == ' ' || d->rendered[i - 1] == '\n'))
+        {
+            i32 wlen = 0;
+            while (i + (u32)wlen < d->total_chars &&
+                   d->rendered[i + (u32)wlen] != ' ' &&
+                   d->rendered[i + (u32)wlen] != '\n' &&
+                   wlen < max_cols)
+            {
+                wlen++;
+            }
+            if (col > 0 && col + wlen > max_cols)
+            {
+                if (run_len > 0)
+                {
+                    run_buf[run_len] = 0;
+                    c::canvas_text_px((u8 *)cv, (u32)run_x, (u32)run_y, &run_buf[0], run_fg, bg_col);
+                    run_len = 0;
+                }
+                col = 0;
+                cur_x = bx + pad_l;
+                cur_y += line_h;
+                if (cur_y + gh > body_bottom)
+                {
+                    break;
+                }
+            }
+        }
+
+        if (col >= max_cols)
+        {
+            if (run_len > 0)
+            {
+                run_buf[run_len] = 0;
+                c::canvas_text_px((u8 *)cv, (u32)run_x, (u32)run_y, &run_buf[0], run_fg, bg_col);
+                run_len = 0;
+            }
+            col = 0;
+            cur_x = bx + pad_l;
+            cur_y += line_h;
+            if (cur_y + gh > body_bottom)
+            {
+                break;
+            }
+            if (ch == ' ')
+            {
+                continue;
+            }
+        }
+
+        u32 fg = _dlg_resolve_char_color(d->char_colors[i], d->skin, ink_col);
+        if (d->char_shake[i] != 0)
+        {
+            if (run_len > 0)
+            {
+                run_buf[run_len] = 0;
+                c::canvas_text_px((u8 *)cv, (u32)run_x, (u32)run_y, &run_buf[0], run_fg, bg_col);
+                run_len = 0;
+            }
+            f32 ph = d->anim_time * 32.0f + (f32)i * 1.7f;
+            i32 dx = (i32)(sin_f32(ph) * 1.4f);
+            i32 dy = (i32)(cos_f32(ph * 1.3f) * 1.4f);
+            i32 draw_x = cur_x + dx;
+            i32 draw_y = cur_y + dy;
+            if (draw_x >= 0 && draw_y >= 0 && draw_x + gw <= (i32)cv->w && draw_y + gh <= (i32)cv->h)
+            {
+                u8 ch_str[2];
+                ch_str[0] = ch;
+                ch_str[1] = 0;
+                c::canvas_text_px((u8 *)cv, (u32)draw_x, (u32)draw_y, &ch_str[0], fg, bg_col);
+            }
+        }
+        else if (cur_x >= 0 && cur_y >= 0 && cur_x + gw <= (i32)cv->w && cur_y + gh <= (i32)cv->h)
+        {
+            if (run_len > 0 && (fg != run_fg || cur_y != run_y || run_len >= 126))
+            {
+                run_buf[run_len] = 0;
+                c::canvas_text_px((u8 *)cv, (u32)run_x, (u32)run_y, &run_buf[0], run_fg, bg_col);
+                run_len = 0;
+            }
+            if (run_len == 0)
+            {
+                run_x  = cur_x;
+                run_y  = cur_y;
+                run_fg = fg;
+            }
+            run_buf[run_len++] = ch;
+        }
+
+        cur_x += gw;
+        col++;
+    }
+
+    if (run_len > 0)
+    {
+        run_buf[run_len] = 0;
+        c::canvas_text_px((u8 *)cv, (u32)run_x, (u32)run_y, &run_buf[0], run_fg, bg_col);
+    }
+
+    /* Render branching choices once typewriter finishes */
+    if (d->shown_chars >= d->total_chars && d->choice_count > 0)
+    {
+        bool mouse_moved = false;
+        if (!d->has_last_mouse)
+        {
+            d->last_mx        = ui->mx;
+            d->last_my        = ui->my;
+            d->has_last_mouse = true;
+        }
+        else if (ui->mx != d->last_mx || ui->my != d->last_my)
+        {
+            mouse_moved = true;
+            d->last_mx  = ui->mx;
+            d->last_my  = ui->my;
+        }
+
+        i32 cy = body_bottom + 4;
+        i32 cw = box_w - pad_l - pad_r;
+        i32 rh = gh + 4;
+
+        for (u32 ci = 0; ci < d->choice_count; ci++)
+        {
+            i32 ry = cy + (i32)ci * (rh + 2);
+            if (ry + rh > by + box_h - 4)
+            {
+                break;
+            }
+
+            bool hov = ui_pt_in(ui->mx, ui->my, bx + pad_l, ry, cw, rh);
+            if (hov && mouse_moved)
+            {
+                d->choice_sel = (i32)ci;
+            }
+            bool clicked = (ui->lmb_pressed && !ui->consumed &&
+                            ui_pt_in(ui->click_x, ui->click_y, bx + pad_l, ry, cw, rh));
+            if (clicked)
+            {
+                d->choice_sel    = (i32)ci;
+                d->choice_result = (i32)ci;
+                d->active        = false;
+                ui->consumed     = true;
+                if (mixer)
+                {
+                    if (d->tts_voice_h != 0)
+                    {
+                        mixer_stop(mixer, d->tts_voice_h);
+                    }
+                    _tts_stop_slot_voices(mixer, &d->tts_buf);
+                }
+                d->tts_voice_h       = 0;
+                d->tts_stream.active = false;
+                d->tts_stream.done   = false;
+                d->tts_pending_play  = false;
+            }
+            bool sel = ((i32)ci == d->choice_sel);
+
+            u32 rbg = sel ? sel_bg : bg_col;
+            u32 rfg = sel ? sel_fg : ink_col;
+            if (sel)
+            {
+                c::canvas_fill_rect((u8 *)cv, (u32)(bx + pad_l), (u32)ry, (u32)cw, (u32)rh, rbg);
+                c::canvas_rect((u8 *)cv, (u32)(bx + pad_l), (u32)ry, (u32)cw, (u32)rh, caret_col);
+            }
+
+            u8 row_buf[64];
+            c::snprintf(&row_buf[0], 64, "%s %s", sel ? ">" : " ", &d->choices[ci][0]);
+            ui_text_clip(cv, bx + pad_l + 6, ry + 2, cw - 12, &row_buf[0], rfg, rbg, gw);
+        }
+    }
+    else if (d->choice_count == 0)
+    {
+        /* Clear bottom-right dismiss/skip hint + bobbing Zelda caret when fully revealed */
+        u8 *hint = (d->shown_chars >= d->total_chars) ? "[Space/Esc/Click] Close" : "[Space/Click] Skip";
+        i32 hlen = (i32)c::strlen(hint);
+        i32 hw   = hlen * gw;
+        i32 hx   = bx + box_w - hw - 30;
+        i32 hy   = by + box_h - gh - 4;
+        if (hx > bx + pad_l && hy > by + 4)
+        {
+            u32 hfg = (d->skin == SEA_DLG_SKIN_NAVY) ? 0xFFAEC8E8 : 0xFF6B6254;
+            ui_text_clip(cv, hx, hy, hw + 4, hint, hfg, bg_col, gw);
+        }
+
+        if (d->shown_chars >= d->total_chars)
+        {
+            i32 bob = (i32)(sin_f32(d->anim_time * 6.5f) * 2.5f);
+            i32 cx  = bx + box_w - 22;
+            i32 cy  = by + box_h - 14 + bob;
+            for (i32 r = 0; r < 6; r++)
+            {
+                i32 span = 11 - r * 2;
+                if (span > 0)
+                {
+                    c::canvas_hline((u8 *)cv, (u32)(cx + r), (u32)(cy + r), (u32)span, caret_col);
+                }
+            }
+        }
+    }
+}
+
+} // namespace sea
+
+#endif

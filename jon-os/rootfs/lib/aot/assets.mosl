@@ -18,6 +18,7 @@
 #include "/lib/doc.mosl"
 #include "/lib/gfx/tex.mosl"
 #include "/lib/sea/mesh.mosl"
+#include "/lib/sea/model_io.mosl"
 
 #define ASSET_NONE         0
 #define ASSET_TEX          1
@@ -37,6 +38,9 @@
 #define ASSET_SRC_WAV      3
 #define ASSET_SRC_TEXT     4
 #define ASSET_SRC_DOC      5
+#define ASSET_SRC_MODEL    6
+#define ASSET_SRC_IMAGE    7
+#define ASSET_SRC_AUDIO    8
 
 struct asset_text_t {
     u8  *data;
@@ -344,13 +348,7 @@ void _assets_free_payload(asset_mgr_t *am, asset_t *a, u64 h)
     }
     else if (a->kind == ASSET_MESH)
     {
-        if (a->mesh.tris)
-        {
-            c::free((u8 *)a->mesh.tris);
-            a->mesh.tris = (sea::tri_t *)(0);
-        }
-        a->mesh.tri_count = 0;
-        a->mesh.tri_cap   = 0;
+        sea::mesh_clear_contents(&a->mesh);
     }
     else if (a->kind == ASSET_SOUND)
     {
@@ -488,14 +486,10 @@ bool assets_init(asset_mgr_t *am, u32 usable_cap = 128, aot_mixer_t *mixer = (ao
         {
             asset_t *a = (asset_t *)pool_get(&am->pool, h);
             a->flags   = ASSET_FLAG_PINNED;
-            c::memcpy((u8 *)&a->mesh, (u8 *)fb_mesh, sizeof(sea::mesh_t));
+            sea::mesh_move_into(&a->mesh, fb_mesh);
             am->nil_mesh_h = h;
         }
-        else
-        {
-            c::free((u8 *)fb_mesh->tris);
-        }
-        c::free((u8 *)fb_mesh);
+        sea::mesh_free(fb_mesh);
     }
 
     /* Pin fallback sprite (8x8 magenta/black checkerboard) */
@@ -606,8 +600,8 @@ u64 assets_push_mesh(asset_mgr_t *am, u8 *name, sea::mesh_t *tmp)
     }
 
     asset_t *a = (asset_t *)pool_get(&am->pool, h);
-    c::memcpy((u8 *)&a->mesh, (u8 *)tmp, sizeof(sea::mesh_t));
-    c::free((u8 *)tmp);
+    sea::mesh_move_into(&a->mesh, tmp);
+    sea::mesh_free(tmp);
     return h;
 }
 
@@ -768,9 +762,38 @@ u8 *_assets_read_fpfs(u8 *path, u32 *out_size, u32 max_bytes = 8388608)
     return buf;
 }
 
+//# Load any supported image format (.bmp, .png, .jpg, .tga) from FPFS via SSOT tex_load_fpfs.
+u64 assets_load_image(asset_mgr_t *am, u8 *name, u8 *fpfs_path)
+{
+    u64 id = assets_push_tex(am, name, gfx::tex_load_fpfs(fpfs_path));
+    if (id != 0)
+    {
+        _assets_set_source(am, id, ASSET_SRC_IMAGE, fpfs_path);
+    }
+    return id;
+}
+
+//# Load any supported audio format (.wav, .mp3, .ogg) from FPFS via SSOT aot_sound_load_fpfs.
+u64 assets_load_audio(asset_mgr_t *am, u8 *name, u8 *fpfs_path)
+{
+    aot_sound_t snd;
+    c::memset((u8 *)&snd, 0, sizeof(aot_sound_t));
+    if (!aot_sound_load_fpfs(fpfs_path, &snd))
+    {
+        return 0;
+    }
+
+    u64 id = assets_push_sound(am, name, &snd);
+    if (id != 0)
+    {
+        _assets_set_source(am, id, ASSET_SRC_AUDIO, fpfs_path);
+    }
+    return id;
+}
+
 u64 assets_load_bmp(asset_mgr_t *am, u8 *name, u8 *fpfs_path)
 {
-    u64 id = assets_push_tex(am, name, gfx::tex_load_bmp(fpfs_path));
+    u64 id = assets_load_image(am, name, fpfs_path);
     if (id != 0)
     {
         _assets_set_source(am, id, ASSET_SRC_BMP, fpfs_path);
@@ -790,23 +813,7 @@ u64 assets_load_obj(asset_mgr_t *am, u8 *name, u8 *fpfs_path)
 
 u64 assets_load_wav(asset_mgr_t *am, u8 *name, u8 *fpfs_path)
 {
-    u32 sz  = 0;
-    u8 *raw = _assets_read_fpfs(fpfs_path, &sz, 16777216);
-    if (!raw)
-    {
-        return 0;
-    }
-
-    aot_sound_t snd;
-    c::memset((u8 *)&snd, 0, sizeof(aot_sound_t));
-    bool ok = aot_sound_parse_wav(raw, sz, &snd);
-    c::free(raw);
-    if (!ok)
-    {
-        return 0;
-    }
-
-    u64 id = assets_push_sound(am, name, &snd);
+    u64 id = assets_load_audio(am, name, fpfs_path);
     if (id != 0)
     {
         _assets_set_source(am, id, ASSET_SRC_WAV, fpfs_path);
@@ -1192,5 +1199,94 @@ bool assets_unload_named(asset_mgr_t *am, u8 *name)
 {
     return assets_unload(am, assets_id(am, name));
 }
+
+/* ---- Unified Model Loader & Acyclic sea::model_io Texture Hooks ---- */
+
+void _assets_model_io_push_tex(u8 *am_raw, u8 *name, gfx::tex_t *tex, u64 *out_h)
+{
+    if (out_h)
+    {
+        *out_h = 0;
+    }
+    if (!tex)
+    {
+        return;
+    }
+    asset_mgr_t *am = (asset_mgr_t *)am_raw;
+    if (!am)
+    {
+        gfx::tex_free(tex);
+        return;
+    }
+    u64 h = assets_push_tex(am, name, tex);
+    if (out_h)
+    {
+        *out_h = h;
+    }
+}
+
+void _assets_model_io_load_tex(u8 *am_raw, u8 *name, u8 *fpfs_path, u64 *out_h)
+{
+    if (out_h)
+    {
+        *out_h = 0;
+    }
+    asset_mgr_t *am = (asset_mgr_t *)am_raw;
+    if (!am || !fpfs_path || fpfs_path[0] == 0)
+    {
+        return;
+    }
+    if (name && name[0] != 0)
+    {
+        u64 existing = assets_id(am, name);
+        if (existing != 0 && assets_kind(am, existing) == ASSET_TEX)
+        {
+            if (out_h)
+            {
+                *out_h = existing;
+            }
+            return;
+        }
+    }
+    u64 h = assets_load_image(am, name, fpfs_path);
+    if (out_h)
+    {
+        *out_h = h;
+    }
+}
+
+//# Auto-bind asset_mgr_t texture hooks for sea::model_io (GLB/FBX) and Wavefront .mtl.
+void assets_bind_model_io_hooks()
+{
+    sea::model_io_set_tex_pusher((u8 *)&_assets_model_io_push_tex);
+    sea::model_io_set_tex_loader((u8 *)&_assets_model_io_load_tex);
+    if (sea::g_mtl_tex_loader_fn == (u8 *)(0))
+    {
+        sea::mtl_set_tex_loader((u8 *)&_assets_model_io_load_tex);
+    }
+}
+
+//# Load any supported 3D model (.glb, .obj, .fbx) from FPFS via SSOT sea::mesh_load.
+u64 assets_load_model(asset_mgr_t *am, u8 *name, u8 *fpfs_path)
+{
+    if (!am || !fpfs_path || fpfs_path[0] == 0)
+    {
+        return 0;
+    }
+    assets_bind_model_io_hooks();
+    sea::mesh_t *m = sea::mesh_load(fpfs_path, (u8 *)am);
+    if (!m)
+    {
+        return 0;
+    }
+    u64 id = assets_push_mesh(am, name, m);
+    if (id != 0)
+    {
+        _assets_set_source(am, id, ASSET_SRC_MODEL, fpfs_path);
+    }
+    return id;
+}
+
+assets_bind_model_io_hooks();
 
 #endif

@@ -26,6 +26,7 @@
 #include "task/task.h"
 #include "proc/fool.h"
 #include "sys/plug.h"
+#include "sys/hook.h"
 #include "lang/lang.h"
 #include "fs/fpfs.h"
 #include "arch/asm.h"
@@ -139,13 +140,6 @@ void kmain(boot_info_t *boot_info)
     compositor_create_system_canvases();
     con_set_canvas(compositor_get_console());
 
-    /* MTRR: mark framebuffer write-combining for faster blits */
-    mtrr_init();
-    {
-        uint64_t fb_size = (uint64_t)vbe_boot_info->pitch * vbe_boot_info->height;
-        mtrr_set_wc((uint64_t)vbe_boot_info->fb_addr, fb_size);
-    }
-
     /* interrupts + TSS */
     idt_init();
     tss_init();
@@ -185,10 +179,20 @@ void kmain(boot_info_t *boot_info)
     /* Bochs VGA DISPI -- display invalidation + double-buffering */
     bga_init(vbe_boot_info->width, vbe_boot_info->height, vbe_boot_info->pitch);
 
+    /* MTRR / PAT: mark full active framebuffer (both pages if double-buffered) WC
+       BEFORE smp_init() so every AP inherits identical PAT=WC mappings. */
+    mtrr_init();
+    {
+        uint64_t fb_size = (uint64_t)vbe_boot_info->pitch * vbe_boot_info->height;
+        uint64_t wc_size = bga_double_buffered() ? (fb_size * 2ULL) : fb_size;
+        mtrr_set_wc((uint64_t)vbe_boot_info->fb_addr, wc_size);
+    }
+
     /* language subsystem */
     lang_init();
 
-    /* unified 1024-slot plugin registry */
+    /* unified 1024-slot plugin registry & kernel hook bus */
+    hook_init();
     plug_init();
 
     /* filesystem */
@@ -200,10 +204,11 @@ void kmain(boot_info_t *boot_info)
     /* SMP: set up per-CPU state, start APs */
     smp_init();
 
-    /* APIC timer: 10 ms periodic for preemptive scheduling + CPU accounting */
+    /* APIC timer: 2 ms periodic for sub-frame sleeper wakeups (10 ms sub-divided
+       for preemptive scheduling, console tick, and CPU accounting). */
     if (apic_available())
     {
-        apic_timer_start(10, 1);
+        apic_timer_start(2, 1);
     }
 
     /* spawn Fool -- the only process kmain owns */

@@ -13,6 +13,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdarg.h>
+#include "sys/hook.h"
 
 /* ---- integer shorthands (compiler subsystem) ---- */
 typedef uint8_t  u8;
@@ -343,6 +344,7 @@ typedef enum {
 #define MLF_STATIC        0x0002
 #define MLF_FUN           0x0004
 #define MLF_PARAM         0x0008
+#define MLF_DFT_OWNED     0x0010
 
 /* ==== Code misc types ==== */
 
@@ -432,6 +434,7 @@ struct include_stk {
     char          *pos;
     char          *filename;
     u32            line_num;
+    u32            src_len;
     bool           own_src;
 };
 
@@ -648,9 +651,21 @@ struct compiler_ctx {
     u32             warning_cnt;
     bool            abort_on_error;
 
-    /* Pre-exec hook -- called before each top-level fn() in exec_cmd_line */
-    void          (*pre_exec)(struct compiler_ctx *, void *);
-    void           *pre_exec_data;
+    /* Live compile progress & telemetry state */
+    u32             src_len;
+    u32             include_depth;
+    u32             prog_files_done;
+    u32             prog_funcs_done;
+    u32             prog_stmts_done;
+    u32             prog_code_bytes;
+    u64             prog_completed_bytes;
+    u64             prog_start_us;
+    u64             prog_last_emit_us;
+    u64             prog_last_yield_us;
+    u64             prog_est_total_bytes;
+    bool            prog_active;
+    char            prog_root_file[64];
+    char            prog_cur_sym[48];
 
     /* Suppress stmt_map recording during sub-expression compilation */
     bool            no_stmt_record;
@@ -717,10 +732,23 @@ extern void *g_jit_abort_task;
 
 /* ==== Public API ==== */
 
+/* Compile-file flags (lang_compile_file) */
+#define LANG_CF_SILENT    0u
+#define LANG_CF_VERBOSE   (1u << 0)
+#define LANG_CF_BANNER    (1u << 1)
+
 /* Core */
 void             lang_init(void);
 hash_table_t    *lang_get_root_ht(void);
 i32              compiler_entry(void *task, char *source, char *filename);
+i32              lang_compile_file(const char *path, u32 cf_flags);
+i32              lang_get_progress(lang_progress_t *out);
+i32              lang_get_last_progress(lang_progress_t *out);
+void             lang_prog_include_push(compiler_ctx_t *cc, u32 new_src_len);
+void             lang_prog_include_pop(compiler_ctx_t *cc, const char *popped_file, u32 finished_src_len);
+void             lang_prog_fun_done(compiler_ctx_t *cc, const char *sym, i64 code_size);
+void             lang_prog_stmt_done(compiler_ctx_t *cc, i64 code_size);
+void             lang_prog_maybe_yield(compiler_ctx_t *cc);
 compiler_ctx_t  *compiler_ctx_new(char *source, u32 flags, char *filename);
 compiler_ctx_t  *compiler_ctx_new_for_task(void *target_task, char *source, u32 flags, char *filename);
 void             compiler_ctx_reset(compiler_ctx_t *cc);
@@ -818,5 +846,6 @@ void             prs_retire_scoped_locals(compiler_ctx_t *cc, member_lst_t *save
 debug_info_t    *prs_build_debug_info(member_lst_t *locals, u32 first_line, u32 last_line);
 hash_class_t    *prs_type_spec(compiler_ctx_t *cc);
 void             prs_emit_implicit_numeric_cast(compiler_ctx_t *cc, hash_class_t *dst_type);
+void             prs_copy_struct_arg(compiler_ctx_t *cc);
 
 #endif /* LANG_H */

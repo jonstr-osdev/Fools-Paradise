@@ -90,6 +90,30 @@ void palette_rebuild_luma(palette_t *p)
     }
 }
 
+//# Clear a palette to zero colors.
+void palette_clear(palette_t *p)
+{
+    if (!p)
+    {
+        return;
+    }
+    p->count = 0;
+}
+
+//# Append a 0x00RRGGBB color to a palette and compute its perceptual luma.
+bool palette_add(palette_t *p, u32 color)
+{
+    if (!p || p->count >= GFX_PALETTE_MAX)
+    {
+        return false;
+    }
+    u32 idx = p->count;
+    p->colors[idx] = color & 0x00FFFFFF;
+    p->luma[idx]   = rgb_luma_1000(p->colors[idx]);
+    p->count       = idx + 1;
+    return true;
+}
+
 void palette_init_bryce(palette_t *p)
 {
     if (!p)
@@ -220,7 +244,90 @@ i32 bayer_offset(u32 x, u32 y)
     return (i32)bayer_8x8[(x & 7) + ((y & 7) << 3)] - 32;
 }
 
-// Pure-integer 8x8 Bayer ordered dithering with optional signed threshold bias
+// Static 4 KiB L1-resident RGB444 nearest-palette lookup cache (zero heap allocs, zero PMM leaks)
+u8  _pal_lut[4096];
+u64 _pal_lut_hash = 0;
+u32 _pal_lut_cnt  = 0;
+
+u64 _palette_hash(palette_t *p)
+{
+    u64 h = 14695981039346656037 ^ (u64)p->count;
+    for (u32 i = 0; i < p->count; i++)
+    {
+        h = (h ^ (u64)(p->colors[i] & 0x00FFFFFF)) * 1099511628211;
+    }
+    return (h != 0) ? h : 1;
+}
+
+//# Ensure the shared 4 KiB RGB444 perceptual nearest-color LUT matches palette p.
+//# Rebuilds once per palette change (<1 ms, 0 ms steady-state); safe for read-only SMP workers after call.
+u8 *palette_ensure_lut(palette_t *p)
+{
+    if (!p || p->count == 0)
+    {
+        return (u8 *)(0);
+    }
+    u32 cnt = (p->count > GFX_PALETTE_MAX) ? GFX_PALETTE_MAX : p->count;
+    u64 h   = _palette_hash(p);
+    if (h == _pal_lut_hash && cnt == _pal_lut_cnt)
+    {
+        return &_pal_lut[0];
+    }
+
+    i32 pr[GFX_PALETTE_MAX];
+    i32 pg[GFX_PALETTE_MAX];
+    i32 pb[GFX_PALETTE_MAX];
+    i32 pl[GFX_PALETTE_MAX];
+    for (u32 i = 0; i < cnt; i++)
+    {
+        u32 c = p->colors[i];
+        pr[i] = (i32)((c >> 16) & 0xFF);
+        pg[i] = (i32)((c >> 8)  & 0xFF);
+        pb[i] = (i32)(c & 0xFF);
+        pl[i] = (i32)p->luma[i];
+    }
+
+    for (u32 ri = 0; ri < 16; ri++)
+    {
+        i32 r0  = (i32)((ri << 4) | ri);
+        i32 lr0 = r0 * 299;
+        u32 rbase = ri << 8;
+        for (u32 gi = 0; gi < 16; gi++)
+        {
+            i32 g0   = (i32)((gi << 4) | gi);
+            i32 lrg0 = lr0 + g0 * 587;
+            u32 rgbase = rbase | (gi << 4);
+            for (u32 bi = 0; bi < 16; bi++)
+            {
+                i32 b0 = (i32)((bi << 4) | bi);
+                i32 l1 = lrg0 + b0 * 114;
+                u32 best_idx  = 0;
+                i64 best_dist = I64_MAX;
+                for (u32 i = 0; i < cnt; i++)
+                {
+                    i64 dr = (i64)(r0 - pr[i]);
+                    i64 dg = (i64)(g0 - pg[i]);
+                    i64 db = (i64)(b0 - pb[i]);
+                    i64 dl = (i64)((l1 - pl[i]) >> 10);
+                    i64 chroma = dr * dr * 299 + dg * dg * 587 + db * db * 114;
+                    i64 dist   = chroma * 3 + dl * dl * 4194;
+                    if (dist < best_dist)
+                    {
+                        best_dist = dist;
+                        best_idx  = i;
+                    }
+                }
+                _pal_lut[rgbase | bi] = (u8)best_idx;
+            }
+        }
+    }
+
+    _pal_lut_hash = h;
+    _pal_lut_cnt  = cnt;
+    return &_pal_lut[0];
+}
+
+// Pure-integer 8x8 Bayer ordered dithering with O(1) L1-resident RGB444 LUT lookup
 u32 palette_dither_fast(palette_t *p, u32 x, u32 y, i32 r, i32 g, i32 b, i32 spread, i32 threshold_bias)
 {
     if (!p || p->count == 0)
@@ -228,10 +335,40 @@ u32 palette_dither_fast(palette_t *p, u32 x, u32 y, i32 r, i32 g, i32 b, i32 spr
         return rgb_pack(r, g, b);
     }
 
+    u8 *lut = palette_ensure_lut(p);
     i32 b_off = bayer_offset(x, y) + threshold_bias;
     i32 delta = (b_off * spread * 74) / 6400;
 
-    return palette_nearest_rgb(p, r + delta, g + delta, b + delta);
+    i32 nr = r + delta;
+    i32 ng = g + delta;
+    i32 nb = b + delta;
+    if (nr < 0)
+    {
+        nr = 0;
+    }
+    else if (nr > 255)
+    {
+        nr = 255;
+    }
+    if (ng < 0)
+    {
+        ng = 0;
+    }
+    else if (ng > 255)
+    {
+        ng = 255;
+    }
+    if (nb < 0)
+    {
+        nb = 0;
+    }
+    else if (nb > 255)
+    {
+        nb = 255;
+    }
+
+    u32 idx = (((u32)nr >> 4) << 8) | (((u32)ng >> 4) << 4) | ((u32)nb >> 4);
+    return p->colors[lut[idx]];
 }
 
 // Perceptual f64 distance extracted verbatim from img_ld.mosl (used by Yliluoma planner)

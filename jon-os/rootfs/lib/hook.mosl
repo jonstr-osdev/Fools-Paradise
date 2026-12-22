@@ -1,0 +1,365 @@
+/*************************************************************************************//*
+/
+/  JonOS Unified Hook Runtime (/lib/hook.mosl)
+/   - Exact ABI mirror of kernel/sys/hook.h (256-slot kernel hook bus)
+/   - Compiler progress snapshot & live CLI helpers:
+/       compile("/path/file.mosl");              // verbose compile with live progress
+/       load("/path/file.mosl", 1);              // same via load() default arg
+/       hook::watch_compile();                   // persistent live compile output
+/       hook::unwatch_compile();
+/       hook::load_with("/path.mosl", (u8 *)&cb);// scoped custom progress hook
+/       hook::ls();                              // inspect all active hooks + symbols
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_HOOK
+#define MOSL_HOOK
+
+#include "/lib/c/all.mosl"
+
+/* ---- Capacity & Limits ---- */
+
+#define HOOK_MAX_SLOTS          256
+#define HOOK_MAX_ID             128
+#define HOOK_TAG_MAX            24
+
+/* ---- Callback Return Codes ---- */
+
+#define HOOK_CONTINUE           0
+#define HOOK_STOP               1
+#define HOOK_DENY               (-1)
+
+/* ---- Subscription Flags ---- */
+
+#define HOOK_F_NONE             0
+#define HOOK_F_TASK_LOCAL       1
+#define HOOK_F_ONCE             2
+#define HOOK_F_SINGLETON        4
+
+/* ---- Hook IDs ---- */
+
+#define HOOK_NONE               0
+
+#define HOOK_LANG_BEGIN         1
+#define HOOK_LANG_INCLUDE_PUSH  2
+#define HOOK_LANG_INCLUDE_POP   3
+#define HOOK_LANG_FUN_DONE      4
+#define HOOK_LANG_PROGRESS      5
+#define HOOK_LANG_DIAG          6
+#define HOOK_LANG_PRE_EXEC      7
+#define HOOK_LANG_END           8
+
+#define HOOK_PLUG_LOAD_BEGIN    16
+#define HOOK_PLUG_LOAD_END      17
+#define HOOK_PLUG_REGISTER      18
+
+#define HOOK_TASK_CREATE        24
+#define HOOK_TASK_EXIT          25
+#define HOOK_TASK_CRASH         26
+
+#define HOOK_USB_CONNECT        32
+#define HOOK_USB_DISCONNECT     33
+
+#define HOOK_SEA_INIT           48
+#define HOOK_SEA_UPDATE         49
+#define HOOK_SEA_FIXED_UPDATE   50
+#define HOOK_SEA_HUD            51
+#define HOOK_SEA_SHUTDOWN       52
+#define HOOK_SEA_INPUT_BEGIN    53
+#define HOOK_SEA_INPUT_EVENT    54
+
+#define HOOK_USER_BASE          64
+
+/* ---- Compiler Progress Phases & Compile-File Flags ---- */
+
+#define LANG_PHASE_IDLE         0
+#define LANG_PHASE_BEGIN        1
+#define LANG_PHASE_INCLUDE      2
+#define LANG_PHASE_PARSE        3
+#define LANG_PHASE_CODEGEN      4
+#define LANG_PHASE_EXEC         5
+#define LANG_PHASE_DONE         6
+
+#define LANG_CF_SILENT          0
+#define LANG_CF_VERBOSE         1
+#define LANG_CF_BANNER          2
+
+/* ---- Shared C / MOSL ABI Structs ---- */
+
+struct hook_info_t {
+    u32 handle;
+    u32 hook_id;
+    u32 owner_task_id;
+    u32 target_task_id;
+    u32 flags;
+    i32 priority;
+    u64 fn_addr;
+    u64 ctx_addr;
+    u8  tag[HOOK_TAG_MAX];
+};
+
+struct lang_progress_t {
+    u32 active;
+    u32 task_id;
+    u32 phase;
+    u32 include_depth;
+    u32 line_num;
+    u32 cur_byte;
+    u32 cur_total;
+    u32 pct_permille;
+    u32 pct_is_est;
+    u32 files_done;
+    u32 funcs_done;
+    u32 stmts_done;
+    u32 code_bytes;
+    u32 errors;
+    u32 warnings;
+    u32 rc;
+    u64 bytes_done;
+    u64 est_total_bytes;
+    u64 elapsed_us;
+    u8  root_file[64];
+    u8  cur_file[64];
+    u8  cur_sym[48];
+};
+
+struct lang_diag_ev_t {
+    u8 *cc;
+    u8 *filename;
+    u8 *message;
+    u32 line_num;
+    u32 is_warn;
+};
+
+struct hook_task_ev_t {
+    u32 task_id;
+    u32 parent_id;
+    u64 crash_rip;
+    u32 crash_vec;
+    u32 _pad;
+    u8  name[32];
+};
+
+namespace c {
+extern u32  hook_on(u32 hook_id, u8 *fn, u8 *ctx = (u8 *)(0), u32 flags = 0, i32 priority = 0);
+extern u32  hook_on_tagged(u32 hook_id, u8 *fn, u8 *ctx, u32 flags, i32 priority, u8 *tag);
+extern i32  hook_off(u32 handle);
+extern u32  hook_clear_id(u32 hook_id);
+extern i32  hook_emit(u32 hook_id, u8 *payload = (u8 *)(0));
+extern u32  hook_count(u32 hook_id = 0);
+extern i32  hook_get_info(u32 index, hook_info_t *out);
+extern i32  hook_find_first(u32 hook_id, hook_info_t *out);
+extern u8  *hook_id_name(u32 hook_id);
+extern i32  hook_resolve_fn(u32 owner_task_id, u64 fn_addr, u8 *out, u32 cap);
+}
+
+namespace hook
+{
+
+/* ---- Core Subscription & Dispatch Helpers ---- */
+
+//# Subscribe a callback to hook_id (default: task-local). Returns handle or 0.
+u32 on(u32 hook_id, u8 *fn, u8 *ctx = (u8 *)(0), u32 flags = HOOK_F_TASK_LOCAL, i32 priority = 0)
+{
+    return c::hook_on(hook_id, fn, ctx, flags, priority);
+}
+
+//# Subscribe a global callback to hook_id (receives events from all tasks).
+u32 on_global(u32 hook_id, u8 *fn, u8 *ctx = (u8 *)(0), i32 priority = 0)
+{
+    return c::hook_on(hook_id, fn, ctx, HOOK_F_NONE, priority);
+}
+
+//# Subscribe a named/tagged callback visible in hook::ls().
+u32 on_tagged(u32 hook_id, u8 *fn, u8 *ctx, u32 flags, i32 priority, u8 *tag)
+{
+    return c::hook_on_tagged(hook_id, fn, ctx, flags, priority, tag);
+}
+
+//# Unsubscribe a hook handle returned by hook::on().
+i32 off(u32 handle)
+{
+    return c::hook_off(handle);
+}
+
+//# Remove all subscribers for hook_id.
+u32 clear(u32 hook_id)
+{
+    return c::hook_clear_id(hook_id);
+}
+
+//# Emit a hook event to all matching subscribers.
+i32 emit(u32 hook_id, u8 *payload = (u8 *)(0))
+{
+    return c::hook_emit(hook_id, payload);
+}
+
+//# Return active subscriber count (hook_id=0 returns total across all IDs).
+u32 count(u32 hook_id = 0)
+{
+    return c::hook_count(hook_id);
+}
+
+//# Snapshot the currently active compiler progress into out.
+bool progress(lang_progress_t *out)
+{
+    if (!out)
+    {
+        return false;
+    }
+    return c::lang_get_progress((u8 *)out) != 0;
+}
+
+//# Snapshot the most recently completed compile into out (survives nested compiles).
+bool last_progress(lang_progress_t *out)
+{
+    if (!out)
+    {
+        return false;
+    }
+    return c::lang_get_last_progress((u8 *)out) != 0;
+}
+
+/* ---- Layer 2: Persistent Session Compile Watcher ---- */
+
+u32 _watch_handle = 0;
+u8  _watch_last_file[64];
+u64 _watch_last_us = 0;
+
+i32 _watch_cb(u32 id, u8 *payload, u8 *ctx)
+{
+    lang_progress_t *p = (lang_progress_t *)payload;
+    if (!p)
+    {
+        return HOOK_CONTINUE;
+    }
+
+    u32 pct = p->pct_permille / 10;
+    u32 kb  = (p->code_bytes + 1023) / 1024;
+    u32 ms  = (u32)(p->elapsed_us / 1000);
+
+    if (p->phase == LANG_PHASE_DONE)
+    {
+        _watch_last_file[0] = 0;
+        _watch_last_us = 0;
+        if (p->rc == 0)
+        {
+            c::printf("[JIT] OK %s (%u files, %u fns, %u KB, %u ms)\n",
+                      &p->root_file[0], (u64)p->files_done, (u64)p->funcs_done,
+                      (u64)kb, (u64)ms);
+        }
+        else
+        {
+            c::printf("[JIT] FAIL %s (%u errors, %u ms)\n",
+                      &p->root_file[0], (u64)p->errors, (u64)ms);
+        }
+        return HOOK_CONTINUE;
+    }
+
+    bool changed = (c::strcmp(&_watch_last_file[0], &p->cur_file[0]) != 0);
+    if (!changed && p->elapsed_us >= _watch_last_us && (p->elapsed_us - _watch_last_us) < 120000)
+    {
+        return HOOK_CONTINUE;
+    }
+
+    c::strncpy(&_watch_last_file[0], &p->cur_file[0], 63);
+    _watch_last_file[63] = 0;
+    _watch_last_us = p->elapsed_us;
+
+    c::printf("[JIT %3u%%] %s (%u files, %u fns, %u KB, %u ms)\n",
+              (u64)pct, &p->cur_file[0], (u64)p->files_done,
+              (u64)p->funcs_done, (u64)kb, (u64)ms);
+    return HOOK_CONTINUE;
+}
+
+//# Turn on live console compile progress for all load/run/plugin compilations.
+u32 watch_compile()
+{
+    if (_watch_handle != 0)
+    {
+        return _watch_handle;
+    }
+    _watch_last_file[0] = 0;
+    _watch_last_us = 0;
+    _watch_handle = c::hook_on_tagged(HOOK_LANG_PROGRESS, (u8 *)&_watch_cb,
+                                      (u8 *)(0), HOOK_F_NONE, 0, "hook::watch_compile");
+    return _watch_handle;
+}
+
+//# Turn off the session compile watcher installed by hook::watch_compile().
+void unwatch_compile()
+{
+    if (_watch_handle != 0)
+    {
+        c::hook_off(_watch_handle);
+        _watch_handle = 0;
+    }
+}
+
+/* ---- Layer 3: Scoped One-Shot Compile With Custom Callback ---- */
+
+//# Compile a file with a temporary task-local hook callback (guaranteed auto-detach).
+i32 load_with(u8 *path, u8 *fn, u8 *ctx = (u8 *)(0), u32 hook_id = HOOK_LANG_PROGRESS)
+{
+    if (!path || path[0] == 0)
+    {
+        return -1;
+    }
+    u32 h = 0;
+    if (fn)
+    {
+        h = c::hook_on(hook_id, fn, ctx, HOOK_F_TASK_LOCAL, 0);
+    }
+    i32 rc = c::lang_compile_file(path, LANG_CF_BANNER);
+    if (h != 0)
+    {
+        c::hook_off(h);
+    }
+    return rc;
+}
+
+/* ---- Layer 4: Introspection ---- */
+
+//# List all active kernel/MOSL hooks with owner task, scope, priority, and callback symbol.
+void ls()
+{
+    u32 n = c::hook_count(0);
+    c::printf("ID   HOOK                    OWNER   SCOPE   PRI  CALLBACK\n");
+    c::printf("---  ----------------------  ------  ------  ---  ------------------------\n");
+    hook_info_t hi;
+    u8 sym[48];
+    for (u32 i = 0; i < n; i++)
+    {
+        if (c::hook_get_info(i, &hi) == 0)
+        {
+            break;
+        }
+        u8 *hname = c::hook_id_name(hi.hook_id);
+        u8 *scope = ((hi.flags & HOOK_F_TASK_LOCAL) != 0) ? "local " : "global";
+        u8 *cb = &hi.tag[0];
+        if (cb[0] == 0)
+        {
+            c::hook_resolve_fn(hi.owner_task_id, hi.fn_addr, &sym[0], 48);
+            cb = &sym[0];
+        }
+        c::printf("%3u  %-22s  t%-5u  %s  %3d  %s\n",
+                  (u64)hi.handle, hname, (u64)hi.owner_task_id,
+                  scope, (i64)hi.priority, cb);
+    }
+    if (n == 0)
+    {
+        c::printf("(no active hooks)\n");
+    }
+}
+
+} // namespace hook
+
+/* ---- Layer 1: Everyday CLI Verbose Compile Helper ---- */
+
+//# Compile a MOSL file from FPFS with live progress output and timing summary.
+i32 compile(u8 *path, u32 flags = LANG_CF_BANNER | LANG_CF_VERBOSE)
+{
+    return c::lang_compile_file(path, flags);
+}
+
+#endif

@@ -16,9 +16,26 @@
 #include "/lib/log.mosl"
 #include "/lib/gfx/geo.mosl"
 #include "/lib/gfx/assets.mosl"
+#include "/lib/sea/material.mosl"
 
 namespace sea
 {
+
+/* ========================================================================= *
+ * Sea 3D Mesh Data Model & Optional Extended Attributes (mesh_ext_t)        *
+ * Mental model:                                                             *
+ *  - tri_t is ABI-pinned at 76 bytes (matching kernel/proc/document.h       *
+ *    doc_sea_tri_t) so simple PSX/voxel/Paradise meshes pay zero overhead.  *
+ *  - mesh_t is ABI-pinned at 48 bytes (matching doc_sea_mesh_t) with one    *
+ *    optional sidecar pointer `ext` ((0) for simple meshes).                *
+ *  - mesh_ext_t attaches smooth vertex normals (tri_norms), Lengyel/        *
+ *    MikkTSpace orthogonalized tangents + bitangent sign w (tri_tans),      *
+ *    4-bone normalized skinning weights (tri_skin), multi-material submesh  *
+ *    slices (submeshes + materials), skeleton/clips, and a monotonic        *
+ *    geometry `version` counter used as the GPU VBO cache key.              *
+ *  - ALL mesh ownership flows through mesh_clear_contents / mesh_move_into  *
+ *    / mesh_copy_into (used by mesh_free, aot/assets.mosl, model_editor).   *
+ * ========================================================================= */
 
 struct tri_t {
     vec3_f32_t p0;
@@ -31,11 +48,62 @@ struct tri_t {
     u32        color;
 };
 
+struct tri_norm_t {
+    vec3_f32_t n0;
+    vec3_f32_t n1;
+    vec3_f32_t n2;
+};
+
+struct tri_tan_t {
+    f32 tx0; f32 ty0; f32 tz0; f32 tw0;
+    f32 tx1; f32 ty1; f32 tz1; f32 tw1;
+    f32 tx2; f32 ty2; f32 tz2; f32 tw2;
+};
+
+struct vert_skin_t {
+    u8  j[4];
+    u16 w[4];
+};
+
+struct tri_skin_t {
+    vert_skin_t s0;
+    vert_skin_t s1;
+    vert_skin_t s2;
+};
+
+struct submesh_t {
+    u32 tri_start;
+    u32 tri_count;
+    u32 mat_idx;
+    u32 _pad;
+};
+
+struct mesh_ext_t {
+    tri_norm_t *tri_norms;
+    tri_tan_t  *tri_tans;
+    tri_skin_t *tri_skin;
+    u16        *tri_mat_idx;
+    submesh_t  *submeshes;
+    u32         submesh_count;
+    u32         submesh_cap;
+    material_t *materials;
+    u32         material_count;
+    u32         material_cap;
+    u32         _mat_pad;
+    u8         *skeleton;
+    u8         *clips;
+    u32         clip_count;
+    u32         version;
+    u8         *skel_free_fn;
+    u8         *skel_clone_fn;
+};
+
 struct mesh_t {
     tri_t      *tris;
     u32         tri_count;
     u32         tri_cap;
     aabb_f32_t  bounds;
+    mesh_ext_t *ext;
 };
 
 //# Allocate a mesh with initial triangle capacity.
@@ -63,23 +131,264 @@ mesh_t *mesh_new(u32 cap)
     m->tri_cap    = cap;
     m->bounds.min = vec3_f32( 1000000.0f,  1000000.0f,  1000000.0f);
     m->bounds.max = vec3_f32(-1000000.0f, -1000000.0f, -1000000.0f);
+    m->ext        = (mesh_ext_t *)(0);
     return m;
 }
 
-//# Free a mesh and its triangle array.
+//# Ensure m->ext is allocated (lazy sidecar for extended attributes & version tracking).
+mesh_ext_t *mesh_ensure_ext(mesh_t *m)
+{
+    if (!m)
+    {
+        return (mesh_ext_t *)(0);
+    }
+    if (!m->ext)
+    {
+        mesh_ext_t *e = (mesh_ext_t *)c::calloc(1, sizeof(mesh_ext_t));
+        if (!e)
+        {
+            return (mesh_ext_t *)(0);
+        }
+        e->version = 1;
+        m->ext     = e;
+    }
+    return m->ext;
+}
+
+//# Increment geometry version counter so GPU VBO caches detect live edits.
+void mesh_bump_version(mesh_t *m)
+{
+    if (!m || !m->ext)
+    {
+        return;
+    }
+    m->ext->version++;
+    if (m->ext->version == 0)
+    {
+        m->ext->version = 1;
+    }
+}
+
+void _mesh_free_ext(mesh_ext_t *e)
+{
+    if (!e)
+    {
+        return;
+    }
+    if (e->skel_free_fn)
+    {
+        u8 *fn = e->skel_free_fn;
+        (*fn)((u8 *)e);
+    }
+    if (e->tri_norms)
+    {
+        c::free((u8 *)e->tri_norms);
+    }
+    if (e->tri_tans)
+    {
+        c::free((u8 *)e->tri_tans);
+    }
+    if (e->tri_skin)
+    {
+        c::free((u8 *)e->tri_skin);
+    }
+    if (e->tri_mat_idx)
+    {
+        c::free((u8 *)e->tri_mat_idx);
+    }
+    if (e->submeshes)
+    {
+        c::free((u8 *)e->submeshes);
+    }
+    if (e->materials)
+    {
+        c::free((u8 *)e->materials);
+    }
+    c::free((u8 *)e);
+}
+
+//# Release all heap payloads owned by a mesh_t (tris + ext) without freeing the outer struct.
+void mesh_clear_contents(mesh_t *m)
+{
+    if (!m)
+    {
+        return;
+    }
+    if (m->tris)
+    {
+        c::free((u8 *)m->tris);
+        m->tris = (tri_t *)(0);
+    }
+    if (m->ext)
+    {
+        _mesh_free_ext(m->ext);
+        m->ext = (mesh_ext_t *)(0);
+    }
+    m->tri_count  = 0;
+    m->tri_cap    = 0;
+    m->bounds.min = vec3_f32( 1000000.0f,  1000000.0f,  1000000.0f);
+    m->bounds.max = vec3_f32(-1000000.0f, -1000000.0f, -1000000.0f);
+}
+
+//# Free a heap-allocated mesh_t and all owned payloads.
 void mesh_free(mesh_t *m)
 {
     if (!m)
     {
         return;
     }
+    mesh_clear_contents(m);
+    c::free((u8 *)m);
+}
 
-    if (m->tris)
+//# Transfer full ownership of tris + ext from src into dst (clears dst first, zeroes src).
+void mesh_move_into(mesh_t *dst, mesh_t *src)
+{
+    if (!dst || !src || dst == src)
     {
-        c::free((u8 *)m->tris);
+        return;
+    }
+    mesh_clear_contents(dst);
+    dst->tris      = src->tris;
+    dst->tri_count = src->tri_count;
+    dst->tri_cap   = src->tri_cap;
+    dst->bounds    = src->bounds;
+    dst->ext       = src->ext;
+
+    src->tris      = (tri_t *)(0);
+    src->tri_count = 0;
+    src->tri_cap   = 0;
+    src->ext       = (mesh_ext_t *)(0);
+}
+
+//# Deep-copy tris and optional ext payloads from src into dst, incrementing dst version.
+bool mesh_copy_into(mesh_t *dst, mesh_t *src)
+{
+    if (!dst || !src)
+    {
+        return false;
+    }
+    if (dst == src)
+    {
+        mesh_bump_version(dst);
+        return true;
     }
 
-    c::free((u8 *)m);
+    u32 prev_ver = (dst->ext != (mesh_ext_t *)(0)) ? dst->ext->version : 0;
+    u32 n   = src->tri_count;
+    u32 cap = (n > 16) ? n : 16;
+
+    tri_t *nt = (tri_t *)c::malloc((u64)cap * sizeof(tri_t));
+    if (!nt)
+    {
+        return false;
+    }
+    if (n > 0 && src->tris)
+    {
+        c::memcpy((u8 *)nt, (u8 *)src->tris, (u64)n * sizeof(tri_t));
+    }
+
+    mesh_ext_t *ne = (mesh_ext_t *)(0);
+    if (src->ext)
+    {
+        mesh_ext_t *se = src->ext;
+        ne = (mesh_ext_t *)c::calloc(1, sizeof(mesh_ext_t));
+        if (!ne)
+        {
+            c::free((u8 *)nt);
+            return false;
+        }
+        ne->version = (prev_ver > se->version ? prev_ver : se->version) + 1;
+        if (ne->version == 0)
+        {
+            ne->version = 1;
+        }
+
+        if (se->tri_norms && n > 0)
+        {
+            ne->tri_norms = (tri_norm_t *)c::malloc((u64)cap * sizeof(tri_norm_t));
+            if (!ne->tri_norms)
+            {
+                _mesh_free_ext(ne);
+                c::free((u8 *)nt);
+                return false;
+            }
+            c::memcpy((u8 *)ne->tri_norms, (u8 *)se->tri_norms, (u64)n * sizeof(tri_norm_t));
+        }
+        if (se->tri_tans && n > 0)
+        {
+            ne->tri_tans = (tri_tan_t *)c::malloc((u64)cap * sizeof(tri_tan_t));
+            if (!ne->tri_tans)
+            {
+                _mesh_free_ext(ne);
+                c::free((u8 *)nt);
+                return false;
+            }
+            c::memcpy((u8 *)ne->tri_tans, (u8 *)se->tri_tans, (u64)n * sizeof(tri_tan_t));
+        }
+        if (se->tri_skin && n > 0)
+        {
+            ne->tri_skin = (tri_skin_t *)c::malloc((u64)cap * sizeof(tri_skin_t));
+            if (!ne->tri_skin)
+            {
+                _mesh_free_ext(ne);
+                c::free((u8 *)nt);
+                return false;
+            }
+            c::memcpy((u8 *)ne->tri_skin, (u8 *)se->tri_skin, (u64)n * sizeof(tri_skin_t));
+        }
+        if (se->tri_mat_idx && n > 0)
+        {
+            ne->tri_mat_idx = (u16 *)c::malloc((u64)cap * sizeof(u16));
+            if (!ne->tri_mat_idx)
+            {
+                _mesh_free_ext(ne);
+                c::free((u8 *)nt);
+                return false;
+            }
+            c::memcpy((u8 *)ne->tri_mat_idx, (u8 *)se->tri_mat_idx, (u64)n * sizeof(u16));
+        }
+        if (se->submeshes && se->submesh_count > 0)
+        {
+            ne->submeshes = (submesh_t *)c::malloc((u64)se->submesh_count * sizeof(submesh_t));
+            if (!ne->submeshes)
+            {
+                _mesh_free_ext(ne);
+                c::free((u8 *)nt);
+                return false;
+            }
+            c::memcpy((u8 *)ne->submeshes, (u8 *)se->submeshes, (u64)se->submesh_count * sizeof(submesh_t));
+            ne->submesh_count = se->submesh_count;
+            ne->submesh_cap   = se->submesh_count;
+        }
+        if (se->materials && se->material_count > 0)
+        {
+            u64 mbytes = (u64)se->material_count * sizeof(material_t);
+            ne->materials = (material_t *)c::malloc(mbytes);
+            if (!ne->materials)
+            {
+                _mesh_free_ext(ne);
+                c::free((u8 *)nt);
+                return false;
+            }
+            c::memcpy((u8 *)ne->materials, (u8 *)se->materials, mbytes);
+            ne->material_count = se->material_count;
+            ne->material_cap   = se->material_count;
+        }
+        if (se->skel_clone_fn)
+        {
+            u8 *cfn = se->skel_clone_fn;
+            (*cfn)((u8 *)ne, (u8 *)se);
+        }
+    }
+
+    mesh_clear_contents(dst);
+    dst->tris      = nt;
+    dst->tri_count = n;
+    dst->tri_cap   = cap;
+    dst->bounds    = src->bounds;
+    dst->ext       = ne;
+    return true;
 }
 
 void _mesh_grow_bounds(mesh_t *m, vec3_f32_t p)
@@ -123,17 +432,58 @@ void mesh_push_tri_col(mesh_t *m,
 
     if (m->tri_count >= m->tri_cap)
     {
-        u32 ncap = m->tri_cap * 2;
+        u32 ncap = (m->tri_cap > 0) ? (m->tri_cap * 2) : 16;
         tri_t *nt = (tri_t *)c::realloc((u8 *)m->tris, (u64)ncap * sizeof(tri_t));
         if (!nt)
         {
             return;
         }
         m->tris = nt;
+        if (m->ext)
+        {
+            mesh_ext_t *e = m->ext;
+            if (e->tri_norms)
+            {
+                tri_norm_t *nn = (tri_norm_t *)c::realloc((u8 *)e->tri_norms, (u64)ncap * sizeof(tri_norm_t));
+                if (!nn)
+                {
+                    return;
+                }
+                e->tri_norms = nn;
+            }
+            if (e->tri_tans)
+            {
+                tri_tan_t *nta = (tri_tan_t *)c::realloc((u8 *)e->tri_tans, (u64)ncap * sizeof(tri_tan_t));
+                if (!nta)
+                {
+                    return;
+                }
+                e->tri_tans = nta;
+            }
+            if (e->tri_skin)
+            {
+                tri_skin_t *ns = (tri_skin_t *)c::realloc((u8 *)e->tri_skin, (u64)ncap * sizeof(tri_skin_t));
+                if (!ns)
+                {
+                    return;
+                }
+                e->tri_skin = ns;
+            }
+            if (e->tri_mat_idx)
+            {
+                u16 *nm = (u16 *)c::realloc((u8 *)e->tri_mat_idx, (u64)ncap * sizeof(u16));
+                if (!nm)
+                {
+                    return;
+                }
+                e->tri_mat_idx = nm;
+            }
+        }
         m->tri_cap = ncap;
     }
 
-    tri_t *t = &m->tris[m->tri_count++];
+    u32 idx  = m->tri_count++;
+    tri_t *t = &m->tris[idx];
     t->p0    = p0;
     t->p1    = p1;
     t->p2    = p2;
@@ -142,6 +492,36 @@ void mesh_push_tri_col(mesh_t *m,
     t->uv2   = uv2;
     t->color = color;
     t->n     = vec3_f32_normalize(vec3_f32_cross(vec3_f32_sub(p1, p0), vec3_f32_sub(p2, p0)));
+
+    if (m->ext)
+    {
+        mesh_ext_t *e = m->ext;
+        if (e->tri_norms)
+        {
+            e->tri_norms[idx].n0 = t->n;
+            e->tri_norms[idx].n1 = t->n;
+            e->tri_norms[idx].n2 = t->n;
+        }
+        if (e->tri_tans)
+        {
+            c::memset((u8 *)&e->tri_tans[idx], 0, sizeof(tri_tan_t));
+            e->tri_tans[idx].tx0 = 1.0f; e->tri_tans[idx].tw0 = 1.0f;
+            e->tri_tans[idx].tx1 = 1.0f; e->tri_tans[idx].tw1 = 1.0f;
+            e->tri_tans[idx].tx2 = 1.0f; e->tri_tans[idx].tw2 = 1.0f;
+        }
+        if (e->tri_skin)
+        {
+            c::memset((u8 *)&e->tri_skin[idx], 0, sizeof(tri_skin_t));
+            e->tri_skin[idx].s0.w[0] = 65535;
+            e->tri_skin[idx].s1.w[0] = 65535;
+            e->tri_skin[idx].s2.w[0] = 65535;
+        }
+        if (e->tri_mat_idx)
+        {
+            e->tri_mat_idx[idx] = 0;
+        }
+        mesh_bump_version(m);
+    }
 
     _mesh_grow_bounds(m, p0);
     _mesh_grow_bounds(m, p1);
@@ -370,10 +750,513 @@ mesh_t *mesh_from_asset(gfx::mesh3d_t *asset, f32 unit_scale = 0.01f)
     return m;
 }
 
-/* ---- Wavefront .OBJ Parser (uses std:: cursor parsers) ---- */
+/* ---- Wavefront .OBJ Parser (v, vt, vn, mtllib, usemtl, multi-material submeshes) ---- */
 
-//# Parse a Wavefront .OBJ text buffer into a sea::mesh_t (supports v, vt, f tris/quads/ngons).
-mesh_t *mesh_load_obj_mem(u8 *text, u32 len)
+bool _obj_append_mats(material_t **mats_io, u32 *cnt_io, u32 *cap_io,
+                      material_t *src, u32 src_cnt)
+{
+    if (!mats_io || !cnt_io || !cap_io || !src || src_cnt == 0)
+    {
+        return false;
+    }
+
+    u32 need = *cnt_io + src_cnt;
+    if (need > *cap_io)
+    {
+        u32 ncap = (*cap_io > 0) ? (*cap_io * 2) : 8;
+        while (ncap < need)
+        {
+            ncap = ncap * 2;
+        }
+        material_t *cur_arr = *mats_io;
+        material_t *nm = (material_t *)(0);
+        if (cur_arr != (material_t *)(0))
+        {
+            nm = (material_t *)c::realloc((u8 *)cur_arr, (u64)ncap * sizeof(material_t));
+        }
+        else
+        {
+            nm = (material_t *)c::malloc((u64)ncap * sizeof(material_t));
+        }
+        if (!nm)
+        {
+            return false;
+        }
+        *mats_io = nm;
+        *cap_io  = ncap;
+    }
+
+    material_t *dst_arr = *mats_io;
+    c::memcpy((u8 *)&dst_arr[*cnt_io], (u8 *)src, (u64)src_cnt * sizeof(material_t));
+    *cnt_io = need;
+    return true;
+}
+
+i32 _obj_find_or_add_mat(material_t **mats_io, u32 *cnt_io, u32 *cap_io, u8 *name)
+{
+    if (!mats_io || !cnt_io || !cap_io || !name || name[0] == 0)
+    {
+        return -1;
+    }
+
+    i32 found = material_find_index(*mats_io, *cnt_io, name);
+    if (found >= 0)
+    {
+        return found;
+    }
+
+    material_t tmp;
+    material_init_default(&tmp);
+    _mtl_copy_str(&tmp.name[0], SEA_MAT_NAME_MAX, name);
+    if (!_obj_append_mats(mats_io, cnt_io, cap_io, &tmp, 1))
+    {
+        return -1;
+    }
+    return (i32)(*cnt_io - 1);
+}
+
+/* ---- Smooth Vertex Normal & Lengyel/MikkTSpace Tangent Generation ---- */
+/* Mental model:
+ *  - mesh_compute_smooth_normals hashes quantized vertex positions (1e-4 grid)
+ *    in O(N) time and sums area-weighted face normals of all coincident corners
+ *    whose dihedral angle is <= crease_deg (dot(fn_a, fn_b) >= cos(crease_deg)).
+ *    Sharp edges (cube corners at 90 deg with crease_deg = 60) stay crisp while
+ *    curved surfaces (spheres, organic models) become smoothly interpolated.
+ *  - mesh_compute_tangents derives per-triangle tangent T and bitangent B from
+ *    edge/UV Jacobians (dP/du, dP/dv), Gram-Schmidt orthogonalizes T against each
+ *    vertex normal N, and stores handedness w = sign(dot(cross(N, T), B)) so the
+ *    fragment shader reconstructs B = cross(N, T) * w with zero extra interpolants.
+ */
+
+u32 _mesh_hash_pos(vec3_f32_t p)
+{
+    i32 ix = (i32)round_f32(p.x * 1000.0f);
+    i32 iy = (i32)round_f32(p.y * 1000.0f);
+    i32 iz = (i32)round_f32(p.z * 1000.0f);
+    u32 h  = ((u32)ix * 73856093) ^ ((u32)iy * 19349663) ^ ((u32)iz * 83492791);
+    return h;
+}
+
+vec3_f32_t _mesh_tri_corner_pos(tri_t *t, u32 c)
+{
+    if (c == 0) { return t->p0; }
+    if (c == 1) { return t->p1; }
+    return t->p2;
+}
+
+//# Compute area-weighted smooth vertex normals honoring crease_deg (0..180).
+bool mesh_compute_smooth_normals(mesh_t *m, f32 crease_deg = 60.0f)
+{
+    if (!m || !m->tris || m->tri_count == 0)
+    {
+        return false;
+    }
+    mesh_ext_t *ext = mesh_ensure_ext(m);
+    if (!ext)
+    {
+        return false;
+    }
+
+    u32 tc    = m->tri_count;
+    u32 cap   = (m->tri_cap >= tc) ? m->tri_cap : tc;
+    u32 nvert = tc * 3;
+
+    if (!ext->tri_norms)
+    {
+        ext->tri_norms = (tri_norm_t *)c::malloc((u64)cap * sizeof(tri_norm_t));
+        if (!ext->tri_norms)
+        {
+            return false;
+        }
+    }
+
+    /* Spatial hash table sizing (power of 2 >= 2 * nvert) */
+    u32 bcnt = 64;
+    while (bcnt < nvert * 2 && bcnt < 131072)
+    {
+        bcnt = bcnt * 2;
+    }
+    u32 bmask = bcnt - 1;
+
+    i32 *heads = (i32 *)c::malloc((u64)bcnt * sizeof(i32));
+    i32 *nexts = (i32 *)c::malloc((u64)nvert * sizeof(i32));
+    vec3_f32_t *area_n = (vec3_f32_t *)c::malloc((u64)tc * sizeof(vec3_f32_t));
+    if (!heads || !nexts || !area_n)
+    {
+        if (heads)  { c::free((u8 *)heads); }
+        if (nexts)  { c::free((u8 *)nexts); }
+        if (area_n) { c::free((u8 *)area_n); }
+        return false;
+    }
+
+    for (u32 b = 0; b < bcnt; b++)
+    {
+        heads[b] = -1;
+    }
+
+    for (u32 ti = 0; ti < tc; ti++)
+    {
+        tri_t *t = &m->tris[ti];
+        area_n[ti] = vec3_f32_cross(vec3_f32_sub(t->p1, t->p0), vec3_f32_sub(t->p2, t->p0));
+        for (u32 c = 0; c < 3; c++)
+        {
+            u32 vi = ti * 3 + c;
+            u32 bi = _mesh_hash_pos(_mesh_tri_corner_pos(t, c)) & bmask;
+            nexts[vi] = heads[bi];
+            heads[bi] = (i32)vi;
+        }
+    }
+
+    f32 cos_thr = cos_f32(deg_to_rad_f32(clamp_f32(crease_deg, 0.0f, 180.0f)));
+
+    for (u32 ti = 0; ti < tc; ti++)
+    {
+        tri_t *t = &m->tris[ti];
+        vec3_f32_t fn = t->n;
+        for (u32 c = 0; c < 3; c++)
+        {
+            vec3_f32_t p = _mesh_tri_corner_pos(t, c);
+            u32 bi = _mesh_hash_pos(p) & bmask;
+            vec3_f32_t sum = vec3_f32(0.0f, 0.0f, 0.0f);
+
+            i32 cur = heads[bi];
+            while (cur >= 0)
+            {
+                u32 nti = (u32)cur / 3;
+                u32 nc  = (u32)cur % 3;
+                tri_t *nt = &m->tris[nti];
+                vec3_f32_t np = _mesh_tri_corner_pos(nt, nc);
+                if (abs_f32(p.x - np.x) < 1.0e-3f &&
+                    abs_f32(p.y - np.y) < 1.0e-3f &&
+                    abs_f32(p.z - np.z) < 1.0e-3f)
+                {
+                    if (vec3_f32_dot(fn, nt->n) >= cos_thr)
+                    {
+                        sum = vec3_f32_add(sum, area_n[nti]);
+                    }
+                }
+                cur = nexts[cur];
+            }
+
+            f32 len2 = vec3_f32_length_sq(sum);
+            vec3_f32_t sn = (len2 > 1.0e-12f) ? vec3_f32_normalize(sum) : fn;
+            if (c == 0)      { ext->tri_norms[ti].n0 = sn; }
+            else if (c == 1) { ext->tri_norms[ti].n1 = sn; }
+            else             { ext->tri_norms[ti].n2 = sn; }
+        }
+    }
+
+    c::free((u8 *)heads);
+    c::free((u8 *)nexts);
+    c::free((u8 *)area_n);
+    mesh_bump_version(m);
+    return true;
+}
+
+void _mesh_ortho_tangent(vec3_f32_t n, vec3_f32_t t_in, vec3_f32_t b_in,
+                         f32 *ox, f32 *oy, f32 *oz, f32 *ow)
+{
+    f32 ndt = vec3_f32_dot(n, t_in);
+    vec3_f32_t t = vec3_f32_sub(t_in, vec3_f32_mul_scalar(n, ndt));
+    if (vec3_f32_length_sq(t) < 1.0e-10f)
+    {
+        vec3_f32_t ref = (abs_f32(n.y) < 0.9f) ? vec3_f32(0.0f, 1.0f, 0.0f) : vec3_f32(1.0f, 0.0f, 0.0f);
+        t = vec3_f32_normalize(vec3_f32_cross(ref, n));
+        *ox = t.x; *oy = t.y; *oz = t.z; *ow = 1.0f;
+        return;
+    }
+    t = vec3_f32_normalize(t);
+    f32 w = (vec3_f32_dot(vec3_f32_cross(n, t), b_in) < 0.0f) ? -1.0f : 1.0f;
+    *ox = t.x; *oy = t.y; *oz = t.z; *ow = w;
+}
+
+//# Compute Lengyel/MikkTSpace orthogonalized tangents + bitangent handedness sign w.
+bool mesh_compute_tangents(mesh_t *m)
+{
+    if (!m || !m->tris || m->tri_count == 0)
+    {
+        return false;
+    }
+    mesh_ext_t *ext = mesh_ensure_ext(m);
+    if (!ext)
+    {
+        return false;
+    }
+
+    u32 tc  = m->tri_count;
+    u32 cap = (m->tri_cap >= tc) ? m->tri_cap : tc;
+    if (!ext->tri_tans)
+    {
+        ext->tri_tans = (tri_tan_t *)c::malloc((u64)cap * sizeof(tri_tan_t));
+        if (!ext->tri_tans)
+        {
+            return false;
+        }
+    }
+
+    for (u32 ti = 0; ti < tc; ti++)
+    {
+        tri_t *tr = &m->tris[ti];
+        vec3_f32_t e1 = vec3_f32_sub(tr->p1, tr->p0);
+        vec3_f32_t e2 = vec3_f32_sub(tr->p2, tr->p0);
+        f32 du1 = tr->uv1.x - tr->uv0.x;
+        f32 dv1 = tr->uv1.y - tr->uv0.y;
+        f32 du2 = tr->uv2.x - tr->uv0.x;
+        f32 dv2 = tr->uv2.y - tr->uv0.y;
+        f32 det = du1 * dv2 - du2 * dv1;
+
+        vec3_f32_t tf = vec3_f32(1.0f, 0.0f, 0.0f);
+        vec3_f32_t bf = vec3_f32(0.0f, 1.0f, 0.0f);
+        if (abs_f32(det) > 1.0e-8f)
+        {
+            f32 inv = 1.0f / det;
+            tf = vec3_f32((e1.x * dv2 - e2.x * dv1) * inv,
+                          (e1.y * dv2 - e2.y * dv1) * inv,
+                          (e1.z * dv2 - e2.z * dv1) * inv);
+            bf = vec3_f32((e2.x * du1 - e1.x * du2) * inv,
+                          (e2.y * du1 - e1.y * du2) * inv,
+                          (e2.z * du1 - e1.z * du2) * inv);
+        }
+
+        vec3_f32_t n0 = ext->tri_norms ? ext->tri_norms[ti].n0 : tr->n;
+        vec3_f32_t n1 = ext->tri_norms ? ext->tri_norms[ti].n1 : tr->n;
+        vec3_f32_t n2 = ext->tri_norms ? ext->tri_norms[ti].n2 : tr->n;
+        tri_tan_t *tt = &ext->tri_tans[ti];
+        _mesh_ortho_tangent(n0, tf, bf, &tt->tx0, &tt->ty0, &tt->tz0, &tt->tw0);
+        _mesh_ortho_tangent(n1, tf, bf, &tt->tx1, &tt->ty1, &tt->tz1, &tt->tw1);
+        _mesh_ortho_tangent(n2, tf, bf, &tt->tx2, &tt->ty2, &tt->tz2, &tt->tw2);
+    }
+
+    mesh_bump_version(m);
+    return true;
+}
+
+bool _mesh_build_submeshes(mesh_t *m)
+{
+    if (!m || !m->ext || m->tri_count == 0)
+    {
+        return false;
+    }
+    mesh_ext_t *e = m->ext;
+    if (!e->tri_mat_idx || e->material_count == 0)
+    {
+        return false;
+    }
+
+    u32 tc   = m->tri_count;
+    u32 mcnt = e->material_count;
+    u32 cap  = (m->tri_cap >= tc) ? m->tri_cap : tc;
+
+    /* Clamp any out-of-range material indices defensively */
+    for (u32 i = 0; i < tc; i++)
+    {
+        if ((u32)e->tri_mat_idx[i] >= mcnt)
+        {
+            e->tri_mat_idx[i] = 0;
+        }
+    }
+
+    /* Detect whether materials are already contiguous (at most one run per material) */
+    bool need_sort = false;
+    u8 *seen = (u8 *)c::calloc((u64)mcnt, 1);
+    if (!seen)
+    {
+        return false;
+    }
+    u32 prev_m = (u32)e->tri_mat_idx[0];
+    seen[prev_m] = 1;
+    for (u32 i = 1; i < tc; i++)
+    {
+        u32 mi = (u32)e->tri_mat_idx[i];
+        if (mi != prev_m)
+        {
+            if (seen[mi] != 0)
+            {
+                need_sort = true;
+                break;
+            }
+            seen[mi] = 1;
+            prev_m   = mi;
+        }
+    }
+    c::free(seen);
+
+    /* Group interleaved materials via O(N + M) stable counting sort across parallel arrays */
+    if (need_sort)
+    {
+        u32 *counts  = (u32 *)c::calloc((u64)mcnt, 4);
+        u32 *offsets = (u32 *)c::calloc((u64)mcnt, 4);
+        tri_t *ntris = (tri_t *)c::malloc((u64)cap * sizeof(tri_t));
+        u16   *nmats = (u16 *)c::malloc((u64)cap * sizeof(u16));
+        tri_norm_t *nnorms = (tri_norm_t *)(0);
+        tri_tan_t  *ntans  = (tri_tan_t *)(0);
+        tri_skin_t *nskin  = (tri_skin_t *)(0);
+        if (e->tri_norms)
+        {
+            nnorms = (tri_norm_t *)c::malloc((u64)cap * sizeof(tri_norm_t));
+        }
+        if (e->tri_tans)
+        {
+            ntans = (tri_tan_t *)c::malloc((u64)cap * sizeof(tri_tan_t));
+        }
+        if (e->tri_skin)
+        {
+            nskin = (tri_skin_t *)c::malloc((u64)cap * sizeof(tri_skin_t));
+        }
+
+        bool alloc_ok = (counts != (u32 *)(0) && offsets != (u32 *)(0) &&
+                         ntris != (tri_t *)(0) && nmats != (u16 *)(0));
+        if (e->tri_norms && !nnorms)
+        {
+            alloc_ok = false;
+        }
+        if (e->tri_tans && !ntans)
+        {
+            alloc_ok = false;
+        }
+        if (e->tri_skin && !nskin)
+        {
+            alloc_ok = false;
+        }
+
+        if (!alloc_ok)
+        {
+            if (counts)
+            {
+                c::free((u8 *)counts);
+            }
+            if (offsets)
+            {
+                c::free((u8 *)offsets);
+            }
+            if (ntris)
+            {
+                c::free((u8 *)ntris);
+            }
+            if (nmats)
+            {
+                c::free((u8 *)nmats);
+            }
+            if (nnorms)
+            {
+                c::free((u8 *)nnorms);
+            }
+            if (ntans)
+            {
+                c::free((u8 *)ntans);
+            }
+            if (nskin)
+            {
+                c::free((u8 *)nskin);
+            }
+            return false;
+        }
+
+        for (u32 i = 0; i < tc; i++)
+        {
+            counts[e->tri_mat_idx[i]]++;
+        }
+        u32 acc = 0;
+        for (u32 mi = 0; mi < mcnt; mi++)
+        {
+            offsets[mi] = acc;
+            acc += counts[mi];
+        }
+        for (u32 i = 0; i < tc; i++)
+        {
+            u16 mi  = e->tri_mat_idx[i];
+            u32 dst = offsets[mi];
+            offsets[mi]++;
+            c::memcpy((u8 *)&ntris[dst], (u8 *)&m->tris[i], sizeof(tri_t));
+            nmats[dst] = mi;
+            if (nnorms)
+            {
+                c::memcpy((u8 *)&nnorms[dst], (u8 *)&e->tri_norms[i], sizeof(tri_norm_t));
+            }
+            if (ntans)
+            {
+                c::memcpy((u8 *)&ntans[dst], (u8 *)&e->tri_tans[i], sizeof(tri_tan_t));
+            }
+            if (nskin)
+            {
+                c::memcpy((u8 *)&nskin[dst], (u8 *)&e->tri_skin[i], sizeof(tri_skin_t));
+            }
+        }
+
+        c::free((u8 *)m->tris);
+        m->tris = ntris;
+        m->tri_cap = cap;
+
+        c::free((u8 *)e->tri_mat_idx);
+        e->tri_mat_idx = nmats;
+
+        if (nnorms)
+        {
+            c::free((u8 *)e->tri_norms);
+            e->tri_norms = nnorms;
+        }
+        if (ntans)
+        {
+            c::free((u8 *)e->tri_tans);
+            e->tri_tans = ntans;
+        }
+        if (nskin)
+        {
+            c::free((u8 *)e->tri_skin);
+            e->tri_skin = nskin;
+        }
+
+        c::free((u8 *)counts);
+        c::free((u8 *)offsets);
+    }
+
+    /* Count contiguous material runs and emit submesh_t descriptors */
+    u32 run_cnt = 1;
+    for (u32 i = 1; i < tc; i++)
+    {
+        if (e->tri_mat_idx[i] != e->tri_mat_idx[i - 1])
+        {
+            run_cnt++;
+        }
+    }
+
+    submesh_t *subs = (submesh_t *)c::malloc((u64)run_cnt * sizeof(submesh_t));
+    if (!subs)
+    {
+        return false;
+    }
+
+    u32 ri = 0;
+    u32 start = 0;
+    while (start < tc)
+    {
+        u16 mi = e->tri_mat_idx[start];
+        u32 end_i = start + 1;
+        while (end_i < tc && e->tri_mat_idx[end_i] == mi)
+        {
+            end_i++;
+        }
+        subs[ri].tri_start = start;
+        subs[ri].tri_count = end_i - start;
+        subs[ri].mat_idx   = (u32)mi;
+        subs[ri]._pad      = 0;
+        ri++;
+        start = end_i;
+    }
+
+    if (e->submeshes)
+    {
+        c::free((u8 *)e->submeshes);
+    }
+    e->submeshes     = subs;
+    e->submesh_count = ri;
+    e->submesh_cap   = ri;
+    mesh_bump_version(m);
+    return true;
+}
+
+//# Parse a Wavefront .OBJ text buffer with smooth vn normals, mtllib, and usemtl submeshes.
+mesh_t *mesh_load_obj_mem_ex(u8 *text, u32 len, u8 *base_dir, u8 *am_ptr)
 {
     if (!text || len == 0)
     {
@@ -382,13 +1265,16 @@ mesh_t *mesh_load_obj_mem(u8 *text, u32 len)
 
     u32 v_cap  = 256;
     u32 vt_cap = 256;
+    u32 vn_cap = 256;
     u32 v_cnt  = 0;
     u32 vt_cnt = 0;
-    vec3_f32_t *verts = (vec3_f32_t *)c::malloc((u64)v_cap * sizeof(vec3_f32_t));
+    u32 vn_cnt = 0;
+    vec3_f32_t *verts = (vec3_f32_t *)c::malloc((u64)v_cap  * sizeof(vec3_f32_t));
     vec2_f32_t *uvs   = (vec2_f32_t *)c::malloc((u64)vt_cap * sizeof(vec2_f32_t));
+    vec3_f32_t *norms = (vec3_f32_t *)c::malloc((u64)vn_cap * sizeof(vec3_f32_t));
     mesh_t     *m     = mesh_new(256);
 
-    if (!verts || !uvs || !m)
+    if (!verts || !uvs || !norms || !m)
     {
         if (verts)
         {
@@ -397,6 +1283,10 @@ mesh_t *mesh_load_obj_mem(u8 *text, u32 len)
         if (uvs)
         {
             c::free((u8 *)uvs);
+        }
+        if (norms)
+        {
+            c::free((u8 *)norms);
         }
         if (m)
         {
@@ -410,12 +1300,20 @@ mesh_t *mesh_load_obj_mem(u8 *text, u32 len)
     {
         c::free((u8 *)verts);
         c::free((u8 *)uvs);
+        c::free((u8 *)norms);
         mesh_free(m);
         return (mesh_t *)(0);
     }
 
     c::memcpy(copy, text, (u64)len);
     copy[len] = 0;
+
+    material_t *obj_mats = (material_t *)(0);
+    u32 obj_mat_cnt = 0;
+    u32 obj_mat_cap = 0;
+    i32 cur_mat     = -1;
+    bool has_vn_tris  = false;
+    bool has_mat_tris = false;
 
     u32 cur_col = 0xFFFFFFFF;
     u8 *cur = copy;
@@ -438,6 +1336,11 @@ mesh_t *mesh_load_obj_mem(u8 *text, u32 len)
         }
 
         u8 *p = std::skip_hspace(line);
+        if (p[0] == 0)
+        {
+            continue;
+        }
+
         if (p[0] == '#')
         {
             u8 *hp = std::skip_hspace(p + 1);
@@ -488,10 +1391,15 @@ mesh_t *mesh_load_obj_mem(u8 *text, u32 len)
             f32 z = std::parse_f32(&p);
             if (v_cnt >= v_cap)
             {
-                v_cap *= 2;
-                verts = (vec3_f32_t *)c::realloc((u8 *)verts, (u64)v_cap * sizeof(vec3_f32_t));
+                u32 ncap = v_cap * 2;
+                vec3_f32_t *nv = (vec3_f32_t *)c::realloc((u8 *)verts, (u64)ncap * sizeof(vec3_f32_t));
+                if (nv)
+                {
+                    verts = nv;
+                    v_cap = ncap;
+                }
             }
-            if (verts)
+            if (v_cnt < v_cap)
             {
                 verts[v_cnt++] = vec3_f32(x, y, z);
             }
@@ -503,21 +1411,124 @@ mesh_t *mesh_load_obj_mem(u8 *text, u32 len)
             f32 v = std::parse_f32(&p);
             if (vt_cnt >= vt_cap)
             {
-                vt_cap *= 2;
-                uvs = (vec2_f32_t *)c::realloc((u8 *)uvs, (u64)vt_cap * sizeof(vec2_f32_t));
+                u32 ncap = vt_cap * 2;
+                vec2_f32_t *nu = (vec2_f32_t *)c::realloc((u8 *)uvs, (u64)ncap * sizeof(vec2_f32_t));
+                if (nu)
+                {
+                    uvs    = nu;
+                    vt_cap = ncap;
+                }
             }
-            if (uvs)
+            if (vt_cnt < vt_cap)
             {
                 uvs[vt_cnt++] = vec2_f32(u, v);
+            }
+        }
+        else if (p[0] == 'v' && p[1] == 'n' && (p[2] == ' ' || p[2] == '\t'))
+        {
+            p += 3;
+            f32 nx = std::parse_f32(&p);
+            f32 ny = std::parse_f32(&p);
+            f32 nz = std::parse_f32(&p);
+            vec3_f32_t nv = vec3_f32(nx, ny, nz);
+            if (vec3_f32_length_sq(nv) > 1.0e-12f)
+            {
+                nv = vec3_f32_normalize(nv);
+            }
+            else
+            {
+                nv = vec3_f32(0.0f, 1.0f, 0.0f);
+            }
+            if (vn_cnt >= vn_cap)
+            {
+                u32 ncap = vn_cap * 2;
+                vec3_f32_t *nn = (vec3_f32_t *)c::realloc((u8 *)norms, (u64)ncap * sizeof(vec3_f32_t));
+                if (nn)
+                {
+                    norms  = nn;
+                    vn_cap = ncap;
+                }
+            }
+            if (vn_cnt < vn_cap)
+            {
+                norms[vn_cnt++] = nv;
+            }
+        }
+        else if (c::strncmp(p, "mtllib", 6) == 0 && (p[6] == ' ' || p[6] == '\t'))
+        {
+            u8 mtl_rel[SEA_MTL_PATH_MAX];
+            _mtl_copy_trimmed(&mtl_rel[0], SEA_MTL_PATH_MAX, p + 6);
+            u8 mtl_full[SEA_MTL_PATH_MAX];
+            if (mtl_rel[0] != 0 &&
+                _mtl_resolve_path(base_dir, &mtl_rel[0], &mtl_full[0], SEA_MTL_PATH_MAX))
+            {
+                material_t *loaded_mats = (material_t *)(0);
+                u32 loaded_cnt = 0;
+                if (mtl_load_fpfs(&mtl_full[0], am_ptr, &loaded_mats, &loaded_cnt))
+                {
+                    if (loaded_mats && loaded_cnt > 0)
+                    {
+                        _obj_append_mats(&obj_mats, &obj_mat_cnt, &obj_mat_cap, loaded_mats, loaded_cnt);
+                    }
+                    if (loaded_mats)
+                    {
+                        c::free((u8 *)loaded_mats);
+                    }
+                }
+            }
+        }
+        else if (c::strncmp(p, "usemtl", 6) == 0 && (p[6] == ' ' || p[6] == '\t'))
+        {
+            u8 mname[SEA_MAT_NAME_MAX];
+            _mtl_copy_trimmed(&mname[0], SEA_MAT_NAME_MAX, p + 6);
+            if (mname[0] != 0)
+            {
+                if (m->tri_count > 0 && !has_mat_tris)
+                {
+                    i32 def_idx = _obj_find_or_add_mat(&obj_mats, &obj_mat_cnt, &obj_mat_cap, "default");
+                    mesh_ext_t *e = mesh_ensure_ext(m);
+                    if (e && !e->tri_mat_idx)
+                    {
+                        e->tri_mat_idx = (u16 *)c::malloc((u64)m->tri_cap * sizeof(u16));
+                        if (e->tri_mat_idx)
+                        {
+                            u16 dval = (def_idx >= 0) ? (u16)def_idx : 0;
+                            for (u32 ti = 0; ti < m->tri_count; ti++)
+                            {
+                                e->tri_mat_idx[ti] = dval;
+                            }
+                            has_mat_tris = true;
+                        }
+                    }
+                }
+
+                cur_mat = _obj_find_or_add_mat(&obj_mats, &obj_mat_cnt, &obj_mat_cap, &mname[0]);
+                if (cur_mat >= 0 && !has_mat_tris)
+                {
+                    mesh_ext_t *e = mesh_ensure_ext(m);
+                    if (e && !e->tri_mat_idx)
+                    {
+                        e->tri_mat_idx = (u16 *)c::calloc((u64)m->tri_cap, sizeof(u16));
+                        if (e->tri_mat_idx)
+                        {
+                            has_mat_tris = true;
+                        }
+                    }
+                    else if (e && e->tri_mat_idx)
+                    {
+                        has_mat_tris = true;
+                    }
+                }
             }
         }
         else if (p[0] == 'f' && (p[1] == ' ' || p[1] == '\t'))
         {
             p += 2;
-            i32 fv[8];
-            i32 ft[8];
+            i32 fv[16];
+            i32 ft[16];
+            i32 fni[16];
             i32 fn = 0;
-            while (*p != 0 && fn < 8)
+            while (*p != 0 && fn < 16)
             {
                 p = std::skip_hspace(p);
                 if (*p == 0 || *p == '#')
@@ -527,17 +1538,21 @@ mesh_t *mesh_load_obj_mem(u8 *text, u32 len)
 
                 i32 vi = (i32)std::parse_i64(&p);
                 i32 ti = 0;
+                i32 ni = 0;
                 if (*p == '/')
                 {
                     p++;
-                    if (*p != '/' && *p != ' ' && *p != '\t' && *p != 0)
+                    if (*p != '/' && *p != ' ' && *p != '\t' && *p != 0 && *p != '#')
                     {
                         ti = (i32)std::parse_i64(&p);
                     }
                     if (*p == '/')
                     {
                         p++;
-                        std::parse_i64(&p);
+                        if (*p != ' ' && *p != '\t' && *p != 0 && *p != '#')
+                        {
+                            ni = (i32)std::parse_i64(&p);
+                        }
                     }
                 }
                 while (*p != 0 && *p != ' ' && *p != '\t')
@@ -553,8 +1568,13 @@ mesh_t *mesh_load_obj_mem(u8 *text, u32 len)
                 {
                     ti = (i32)vt_cnt + ti + 1;
                 }
-                fv[fn] = vi - 1;
-                ft[fn] = ti - 1;
+                if (ni < 0)
+                {
+                    ni = (i32)vn_cnt + ni + 1;
+                }
+                fv[fn]  = vi - 1;
+                ft[fn]  = ti - 1;
+                fni[fn] = ni - 1;
                 fn++;
             }
 
@@ -570,7 +1590,51 @@ mesh_t *mesh_load_obj_mem(u8 *text, u32 len)
                     vec2_f32_t uv0 = (ft[0] >= 0 && ft[0] < (i32)vt_cnt) ? uvs[ft[0]] : vec2_f32(0.0f, 0.0f);
                     vec2_f32_t uv1 = (ft[k] >= 0 && ft[k] < (i32)vt_cnt) ? uvs[ft[k]] : vec2_f32(1.0f, 0.0f);
                     vec2_f32_t uv2 = (ft[k + 1] >= 0 && ft[k + 1] < (i32)vt_cnt) ? uvs[ft[k + 1]] : vec2_f32(1.0f, 1.0f);
+
+                    bool vn0_ok = (fni[0] >= 0 && fni[0] < (i32)vn_cnt);
+                    bool vn1_ok = (fni[k] >= 0 && fni[k] < (i32)vn_cnt);
+                    bool vn2_ok = (fni[k + 1] >= 0 && fni[k + 1] < (i32)vn_cnt);
+                    if ((vn0_ok || vn1_ok || vn2_ok) && !has_vn_tris)
+                    {
+                        mesh_ext_t *e = mesh_ensure_ext(m);
+                        if (e && !e->tri_norms)
+                        {
+                            e->tri_norms = (tri_norm_t *)c::malloc((u64)m->tri_cap * sizeof(tri_norm_t));
+                            if (e->tri_norms)
+                            {
+                                for (u32 ti = 0; ti < m->tri_count; ti++)
+                                {
+                                    vec3_f32_t fn_old = m->tris[ti].n;
+                                    e->tri_norms[ti].n0 = fn_old;
+                                    e->tri_norms[ti].n1 = fn_old;
+                                    e->tri_norms[ti].n2 = fn_old;
+                                }
+                                has_vn_tris = true;
+                            }
+                        }
+                        else if (e && e->tri_norms)
+                        {
+                            has_vn_tris = true;
+                        }
+                    }
+
+                    u32 prev_tc = m->tri_count;
                     mesh_push_tri_col(m, verts[i0], verts[i1], verts[i2], uv0, uv1, uv2, cur_col);
+                    if (m->tri_count > prev_tc)
+                    {
+                        u32 tidx = m->tri_count - 1;
+                        if (has_vn_tris && m->ext && m->ext->tri_norms)
+                        {
+                            vec3_f32_t fn_cur = m->tris[tidx].n;
+                            m->ext->tri_norms[tidx].n0 = vn0_ok ? norms[fni[0]] : fn_cur;
+                            m->ext->tri_norms[tidx].n1 = vn1_ok ? norms[fni[k]] : fn_cur;
+                            m->ext->tri_norms[tidx].n2 = vn2_ok ? norms[fni[k + 1]] : fn_cur;
+                        }
+                        if (has_mat_tris && m->ext && m->ext->tri_mat_idx)
+                        {
+                            m->ext->tri_mat_idx[tidx] = (cur_mat >= 0) ? (u16)cur_mat : 0;
+                        }
+                    }
                 }
             }
         }
@@ -579,11 +1643,63 @@ mesh_t *mesh_load_obj_mem(u8 *text, u32 len)
     c::free(copy);
     c::free((u8 *)verts);
     c::free((u8 *)uvs);
+    c::free((u8 *)norms);
+
+    if (obj_mat_cnt > 0 && m->tri_count > 0)
+    {
+        mesh_ext_t *e = mesh_ensure_ext(m);
+        if (e)
+        {
+            if (!e->tri_mat_idx)
+            {
+                e->tri_mat_idx = (u16 *)c::calloc((u64)m->tri_cap, sizeof(u16));
+            }
+            if (e->materials)
+            {
+                c::free((u8 *)e->materials);
+            }
+            e->materials      = obj_mats;
+            e->material_count = obj_mat_cnt;
+            e->material_cap   = obj_mat_cap;
+            obj_mats          = (material_t *)(0);
+
+            _mesh_build_submeshes(m);
+
+            bool need_tans = false;
+            if (e->submeshes && e->materials)
+            {
+                for (u32 si = 0; si < e->submesh_count; si++)
+                {
+                    u32 mi = e->submeshes[si].mat_idx;
+                    if (mi < e->material_count && e->materials[mi].tex_normal_h != 0)
+                    {
+                        need_tans = true;
+                        break;
+                    }
+                }
+            }
+            if (need_tans)
+            {
+                mesh_compute_tangents(m);
+            }
+        }
+    }
+
+    if (obj_mats)
+    {
+        c::free((u8 *)obj_mats);
+    }
     return m;
 }
 
-//# Load a Wavefront .OBJ file directly from FPFS into a sea::mesh_t.
-mesh_t *mesh_load_obj(u8 *fpfs_path)
+//# Parse a Wavefront .OBJ text buffer into a sea::mesh_t (supports v, vt, vn, usemtl, f tris/quads/ngons).
+mesh_t *mesh_load_obj_mem(u8 *text, u32 len)
+{
+    return mesh_load_obj_mem_ex(text, len, (u8 *)(0), (u8 *)(0));
+}
+
+//# Load a Wavefront .OBJ file from FPFS, resolving sibling .mtl and optional asset_mgr_t textures.
+mesh_t *mesh_load_obj_ex(u8 *fpfs_path, u8 *am_ptr)
 {
     if (!fpfs_path || fpfs_path[0] == 0)
     {
@@ -618,9 +1734,19 @@ mesh_t *mesh_load_obj(u8 *fpfs_path)
     }
 
     buf[nread] = 0;
-    mesh_t *m = mesh_load_obj_mem(buf, (u32)nread);
+
+    u8 base_dir[SEA_MTL_PATH_MAX];
+    _mtl_dir_of_path(fpfs_path, &base_dir[0], SEA_MTL_PATH_MAX);
+
+    mesh_t *m = mesh_load_obj_mem_ex(buf, (u32)nread, &base_dir[0], am_ptr);
     c::free(buf);
     return m;
+}
+
+//# Load a Wavefront .OBJ file directly from FPFS into a sea::mesh_t.
+mesh_t *mesh_load_obj(u8 *fpfs_path)
+{
+    return mesh_load_obj_ex(fpfs_path, (u8 *)(0));
 }
 
 /* ---- Static Chunk Mesh Batching & Spatial-Grid LOD Simplification ---- */

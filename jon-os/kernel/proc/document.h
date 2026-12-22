@@ -60,8 +60,9 @@ typedef struct {
     u32            tri_cap;
     u32            bounds_min[3];
     u32            bounds_max[3];
+    void          *ext;
 } doc_sea_mesh_t;
-_Static_assert(sizeof(doc_sea_mesh_t) == 40, "doc_sea_mesh_t ABI == sea::mesh_t");
+_Static_assert(sizeof(doc_sea_mesh_t) == 48, "doc_sea_mesh_t ABI == sea::mesh_t");
 
 typedef struct {
     i16      *pcm;

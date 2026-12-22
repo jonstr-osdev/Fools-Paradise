@@ -193,6 +193,8 @@ static void pit_handler(registers_t *r)
         timer_tick(1);
     }
 
+    task_check_sleepers();
+
     unsigned long poll_div = (pit_hz >= 100) ? (pit_hz / 100) : 1;
     _pit_poll_acc += elapsed;
     if (_pit_poll_acc >= poll_div)
@@ -469,6 +471,22 @@ void timer_remove(int id)
     {
         sw_timers[id].active        = 0;
         sw_timers[id].owner_task_id = 0;
+    }
+
+    cpu_restore_flags(flags);
+}
+
+void timer_remove_ctx(timer_callback_t cb, void *ctx)
+{
+    uint64_t flags = cpu_save_cli();
+
+    for (int i = 0; i < MAX_TIMERS; i++)
+    {
+        if (sw_timers[i].active && sw_timers[i].cb == cb && sw_timers[i].ctx == ctx)
+        {
+            sw_timers[i].active        = 0;
+            sw_timers[i].owner_task_id = 0;
+        }
     }
 
     cpu_restore_flags(flags);

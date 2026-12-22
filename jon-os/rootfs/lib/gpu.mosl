@@ -1,29 +1,47 @@
 #ifndef MOSL_GPU
 #define MOSL_GPU
 
-// gpu.mosl -- Toggleable Intel Gen9 (Skylake/Kaby Lake, e.g. T470 HD 520 8086:1916)
-//             2D Blitter (BCS) Hardware Acceleration Driver in 100% pure MOSL.
+// gpu.mosl -- Intel Gen9 (Skylake/Kaby Lake, e.g. T470 HD 520 8086:1916)
+//             Core GPU Substrate & 2D Blitter (BCS) Driver in 100% pure MOSL.
 //
 // Core tenets & safety guarantees:
 //   - NEVER touches display modesetting (pipes, DPLL, transcoders, eDP).
 //     BIOS VBE linear framebuffer stays live at GGTT offset 0 -> direct CPU
 //     VRAM writes ALWAYS continue to work whether GPU accel is ON or OFF.
-//   - Instant runtime toggle: gpu::enable(true/false) / gpu::toggle().
-//     Disabling drains the BCS ring, drops FORCEWAKE, and falls back
-//     transparently to CPU/SSE2 blits.
-//   - Graceful software fallback on QEMU or any machine without an Intel Gen9 iGPU.
-//   - Zero PMM leaks on shutdown or task kill (task_dma_alloc_pages + hw_quiesce).
+//   - Instant runtime mode switching: CPU-SW <-> HD520-BCS <-> HD520-3D (and
+//     SIM-3D dry-run validation mode on QEMU without Intel Gen9 hardware).
+//   - Dual Forcewake domains (Blitter + Render) with clean idle drop.
+//   - Render-only hang recovery (GEN6_GDRST bit 1 GRDOM_RENDER only; never
+//     touches full-GT reset or display reset).
+//   - Reusable coalescing GGTT page allocator strictly >= 16 MiB.
+//   - Shared singleton state anchored via /lib/plug.mosl ("__gpu_core") so
+//     TopBar widgets and apps stay in sync with zero C kernel changes.
+//   - Zero PMM leaks on shutdown or task kill (slab DMA + hw_quiesce).
 
 #include "/lib/c/all.mosl"
 #include "/lib/gfx/canvas.mosl"
+#include "/lib/plug.mosl"
 
 #define GPU_SURF_VRAM          0
-#define GPU_MAX_SURFACES       32
+#define GPU_MAX_SURFACES       256
+#define GPU_MAX_GGTT_SPANS     256
+
+// Runtime backend modes
+#define GPU_MODE_CPU_SW        0
+#define GPU_MODE_BCS           1
+#define GPU_MODE_3D            2
+#define GPU_MODE_SIM_3D        3
 
 // Intel Gen9 (Skylake/Kaby Lake) MMIO offsets (within BAR0)
 #define GPU_FORCEWAKE_BLT_REQ  0x0000A188   // FORCEWAKE_BLITTER_GEN9 (masked write)
 #define GPU_FORCEWAKE_BLT_ACK  0x00130044   // FORCEWAKE_ACK_BLITTER_GEN9
+#define GPU_FORCEWAKE_RCS_REQ  0x0000A278   // FORCEWAKE_RENDER_GEN9 (masked write)
+#define GPU_FORCEWAKE_RCS_ACK  0x00000D84   // FORCEWAKE_ACK_RENDER_GEN9
 
+#define GPU_GEN6_GDRST         0x0000941C   // Graphics Device Reset (engine-scoped)
+#define GPU_GRDOM_RENDER       0x00000002   // bit 1 = Render engine reset ONLY
+
+// BCS (Blitter Command Streamer, base 0x22000)
 #define GPU_BCS_RING_TAIL      0x00022030
 #define GPU_BCS_RING_HEAD      0x00022034
 #define GPU_BCS_RING_START     0x00022038
@@ -32,13 +50,28 @@
 #define GPU_BCS_MI_MODE        0x0002209C   // bit 8 = STOP_RING, bit 9 = MODE_IDLE
 #define GPU_BCS_MODE_GEN7      0x0002229C   // bit 15 = GFX_RUN_LIST_ENABLE (0 = Legacy Ring)
 
+// RCS0 (Render Command Streamer, base 0x02000)
+#define GPU_RCS_RING_TAIL      0x00002030
+#define GPU_RCS_RING_HEAD      0x00002034
+#define GPU_RCS_RING_START     0x00002038
+#define GPU_RCS_RING_CTL       0x0000203C
+#define GPU_RCS_INSTDONE       0x0000206C
+#define GPU_RCS_ACTHD          0x00002074
+#define GPU_RCS_HWS_PGA        0x00002080
+#define GPU_RCS_MI_MODE        0x0000209C
+#define GPU_RCS_RESET_CTL      0x000020D0   // bit 0 = REQUEST_RESET, bit 1 = READY_FOR_RESET
+#define GPU_RCS_GFX_MODE       0x0000229C
+
 // Dynamic GGTT arena layout (strictly >= 16 MiB so VBE VRAM at GGTT 0..8 MiB is untouched)
 #define GPU_GGTT_RING_BASE     0x01000000   // 16 KiB (4 pages) BCS ring buffer
-#define GPU_GGTT_HWSP_BASE     0x01004000   // 4 KiB  (1 page)  Hardware Status Page
-#define GPU_GGTT_SURF_BASE     0x01010000   // dynamic mapped RAM surfaces start here
-#define GPU_GGTT_SURF_LIMIT    0x0FF00000   // ~239 MiB dynamic surface aperture
+#define GPU_GGTT_HWSP_BASE     0x01004000   // 4 KiB  (1 page)  BCS Hardware Status Page
+#define GPU_GGTT_RCS_RING_BASE 0x01005000   // 16 KiB (4 pages) RCS0 ring buffer
+#define GPU_GGTT_RCS_HWSP_BASE 0x01009000   // 4 KiB  (1 page)  RCS0 Hardware Status Page
+#define GPU_GGTT_SURF_BASE     0x01010000   // dynamic mapped RAM/3D arena start
+#define GPU_GGTT_SURF_LIMIT    0xFFE00000   // default ~4078 MiB dynamic aperture (2 MiB top guard)
 
 #define GPU_RING_PAGES         4
+#define GPU_BCS_SLAB_PAGES     5            // 4 ring + 1 HWSP in 1 DMA region
 #define GPU_RING_BYTES         16384        // 4 * 4096
 #define GPU_RING_DWORDS        4096         // 16384 / 4
 #define GPU_RING_MASK          (GPU_RING_BYTES - 1)
@@ -62,7 +95,8 @@
 namespace gpu
 {
 
-struct surface_t {
+struct surface_t
+{
     u8  in_use;
     u8  is_vram;
     u16 _pad0;
@@ -76,63 +110,405 @@ struct surface_t {
     u32 ggtt_page_cnt;  // number of mapped 4 KiB pages
 };
 
-struct state_t {
+struct ggtt_span_t
+{
+    u32 base_pg;
+    u32 count;
+};
+
+struct state_t
+{
     u8  inited;
     u8  hw_available;
     u8  hw_enabled;
-    u8  forcewake_held;
+    u8  forcewake_blt;
+    u8  forcewake_rcs;
+    u8  rcs_available;
+    u8  rcs_enabled;
+    u8  tlb_dirty_bcs;
+    u8  tlb_dirty_rcs;
+    u8  rcs_icache_dirty;
     u16 vendor_id;
     u16 device_id;
+    u16 _pad_id;
+    u32 mode;           // GPU_MODE_*
+    u32 owner_tid;      // task_self_id() that allocated BCS DMA slab
+    u32 rcs_owner_tid;  // task_self_id() that allocated RCS0 DMA slabs & callbacks
+    u32 fw_blt_cnt;     // refcounted Blitter Forcewake acquisitions
+    u32 fw_rcs_cnt;     // refcounted Render Forcewake acquisitions
+    u32 ggtt_limit_pg;  // dynamic GGTT upper page bound derived from bar0_size
     u64 bar0;           // MMIO + GGTT base
     u64 bar0_size;
     u64 ggtt_base;      // BAR0 + bar0_size / 2 (8 MiB on 16 MiB Gen9 BAR0)
     u64 bar2;           // GMADR (VBE aperture)
+    u8  *bcs_slab_cpu;  // 5-page contiguous DMA slab (4 ring + 1 HWSP)
     u32 *ring_cpu;      // 16 KiB DMA ring
     u32 *hwsp_cpu;      // 4 KiB DMA HW Status Page
     u32 ring_tail;      // byte offset in ring [0..GPU_RING_BYTES-1]
     u32 ring_head;      // cached RING_HEAD byte offset (avoids MMIO read per op)
     u32 next_seqno;
     u32 last_completed_seqno;
-    u32 next_ggtt_page; // bump cursor for dynamic surface GGTT mappings
-    u8  tlb_dirty;
-    u8  _pad[3];
+    u32 ggtt_span_count;
+    u32 ggtt_alloc_pages_live;
     u64 stat_hw_fills;
     u64 stat_hw_blits;
     u64 stat_sw_fills;
     u64 stat_sw_blits;
     u64 stat_syncs;
     u64 stat_timeouts;
+    u64 stat_rcs_resets;
+    u8  *rcs_ext;       // opaque extension state owned by /lib/gpu/gen9_3d.mosl
+    u8  *rcs_start_fn;  // bool (*fn)()
+    u8  *rcs_stop_fn;   // void (*fn)()
+    u8  *rcs_sync_fn;   // bool (*fn)()
+    u8  *rcs_shut_fn;   // void (*fn)()
 };
 
-state_t   _g;
-surface_t _surfs[GPU_MAX_SURFACES];
+struct shared_t
+{
+    state_t     g;
+    surface_t   surfs[GPU_MAX_SURFACES];
+    ggtt_span_t spans[GPU_MAX_GGTT_SPANS];
+};
+
+// Local backing store (anchored into kernel plug registry "__gpu_core" by owner task)
+shared_t  _local_shared;
+shared_t *_active_shared = (shared_t *)(0);
+
+// ---- Shared Singleton Resolver (Pure MOSL via kernel plug registry) ----
+
+shared_t *_shared()
+{
+    plug_desc_t *slot = c::plug_find("__gpu_core");
+    if (slot != (plug_desc_t *)(0) &&
+        (slot->flags & PLUG_SLOT_LOADED) != 0 &&
+        slot->vt.open != (u8 *)(0))
+    {
+        shared_t *s = (shared_t *)slot->vt.open;
+        _active_shared = s;
+        return s;
+    }
+
+    _active_shared = &_local_shared;
+    return &_local_shared;
+}
+
+//# Return pointer to the active shared GPU core state (used by /lib/gpu/* submodules).
+shared_t *get_shared()
+{
+    return _shared();
+}
+
+void _anchor_shared(shared_t *s)
+{
+    plug_desc_t d;
+    c::memset((u8 *)&d, 0, sizeof(plug_desc_t));
+    c::strncpy(&d.name[0], "__gpu_core", PLUG_NAME_MAX - 1);
+    c::strncpy(&d.label[0], "Intel Gen9 GPU Core", PLUG_LABEL_MAX - 1);
+    d.role    = PLUG_ROLE_NONE;
+    d.caps    = PLUG_CAP_HEADLESS;
+    d.version = 1;
+    d.vt.open = (u8 *)s;
+    c::plug_register(&d);
+    _active_shared = s;
+}
 
 // ---- Low-level MMIO & GGTT helpers ----
 
-inline u32 _mmio_r32(u64 off)
+//# Read a 32-bit BAR0 MMIO register on the detected Intel Gen9 iGPU.
+u32 mmio_r32(u64 off)
 {
-    u32 *p = (u32 *)(_g.bar0 + off);
+    shared_t *s = _shared();
+    u32 *p = (u32 *)(s->g.bar0 + off);
     return *p;
 }
 
-inline void _mmio_w32(u64 off, u32 val)
+//# Write a 32-bit BAR0 MMIO register on the detected Intel Gen9 iGPU.
+void mmio_w32(u64 off, u32 val)
 {
-    u32 *p = (u32 *)(_g.bar0 + off);
+    shared_t *s = _shared();
+    u32 *p = (u32 *)(s->g.bar0 + off);
     *p = val;
 }
 
-inline void _ggtt_write_pte(u32 page_idx, u64 phys_addr)
+//# Write a 64-bit Gen9 GGTT PTE (PPAT 0 = WB/LLC coherent, Present = 1).
+void ggtt_write_pte(u32 page_idx, u64 phys_addr)
 {
-    u64 *pte = (u64 *)(_g.ggtt_base + ((u64)page_idx * 8));
+    shared_t *s = _shared();
+    if (s->g.hw_available == 0 || s->g.ggtt_base == 0)
+    {
+        return;
+    }
+    u64 *pte = (u64 *)(s->g.ggtt_base + ((u64)page_idx * 8));
     u64 entry = (phys_addr & 0xFFFFFFFFFFFFF000) | (u64)GPU_GGTT_PTE_PRESENT;
     *pte = entry;
 }
 
-inline void _ggtt_clear_pte(u32 page_idx)
+//# Clear a single 64-bit Gen9 GGTT PTE.
+void ggtt_clear_pte(u32 page_idx)
 {
-    u64 *pte = (u64 *)(_g.ggtt_base + ((u64)page_idx * 8));
+    shared_t *s = _shared();
+    if (s->g.hw_available == 0 || s->g.ggtt_base == 0)
+    {
+        return;
+    }
+    u64 *pte = (u64 *)(s->g.ggtt_base + ((u64)page_idx * 8));
     *pte = 0;
 }
+
+// ---- Reusable Coalescing GGTT Page Allocator (strictly >= 16 MiB) ----
+
+u32 _ggtt_compute_limit_pg(u64 bar0_size)
+{
+    u32 min_pg = GPU_GGTT_SURF_BASE >> 12;
+    u32 dft_pg = GPU_GGTT_SURF_LIMIT >> 12;
+    if (bar0_size == 0)
+    {
+        return dft_pg;
+    }
+    // Gen9 BAR0 is split 50/50 between MMIO and 8-byte GGTT PTEs -> total_ptes = (bar0_size / 2) / 8
+    u64 total_ptes = bar0_size >> 4;
+    if (total_ptes > 0x100000)
+    {
+        total_ptes = 0x100000;
+    }
+    if (total_ptes <= (u64)min_pg + 512)
+    {
+        return dft_pg;
+    }
+    return (u32)(total_ptes - 512);
+}
+
+void _ggtt_allocator_reset(shared_t *s)
+{
+    c::memset((u8 *)&s->spans[0], 0, sizeof(ggtt_span_t) * GPU_MAX_GGTT_SPANS);
+    u32 base_pg  = GPU_GGTT_SURF_BASE >> 12;
+    u32 limit_pg = _ggtt_compute_limit_pg(s->g.bar0_size);
+    s->g.ggtt_limit_pg       = limit_pg;
+    s->spans[0].base_pg      = base_pg;
+    s->spans[0].count        = limit_pg - base_pg;
+    s->g.ggtt_span_count     = 1;
+    s->g.ggtt_alloc_pages_live = 0;
+}
+
+//# Allocate pg_cnt contiguous 4 KiB pages from the dynamic GGTT arena (>= 16 MiB).
+//# Returns starting GGTT page index, or 0 on exhaustion.
+u32 ggtt_alloc_pages(u32 pg_cnt)
+{
+    shared_t *s = _shared();
+    if (pg_cnt == 0)
+    {
+        return 0;
+    }
+    if (s->g.ggtt_span_count == 0)
+    {
+        _ggtt_allocator_reset(s);
+    }
+
+    for (u32 i = 0; i < s->g.ggtt_span_count; i++)
+    {
+        if (s->spans[i].count >= pg_cnt)
+        {
+            u32 base = s->spans[i].base_pg;
+            s->spans[i].base_pg += pg_cnt;
+            s->spans[i].count   -= pg_cnt;
+            if (s->spans[i].count == 0)
+            {
+                for (u32 j = i; j + 1 < s->g.ggtt_span_count; j++)
+                {
+                    s->spans[j] = s->spans[j + 1];
+                }
+                s->g.ggtt_span_count--;
+            }
+            s->g.ggtt_alloc_pages_live += pg_cnt;
+            return base;
+        }
+    }
+
+    return 0;
+}
+
+//# Free pg_cnt contiguous GGTT pages back to the dynamic arena with coalescing.
+void ggtt_free_pages(u32 base_pg, u32 pg_cnt)
+{
+    shared_t *s = _shared();
+    u32 min_pg = GPU_GGTT_SURF_BASE >> 12;
+    u32 max_pg = (s->g.ggtt_limit_pg > min_pg) ? s->g.ggtt_limit_pg : (GPU_GGTT_SURF_LIMIT >> 12);
+    if (pg_cnt == 0 || base_pg < min_pg || base_pg + pg_cnt > max_pg)
+    {
+        return;
+    }
+
+    if (s->g.ggtt_alloc_pages_live >= pg_cnt)
+    {
+        s->g.ggtt_alloc_pages_live -= pg_cnt;
+    }
+    else
+    {
+        s->g.ggtt_alloc_pages_live = 0;
+    }
+
+    // Find insertion index in sorted base_pg order
+    u32 ins = 0;
+    while (ins < s->g.ggtt_span_count && s->spans[ins].base_pg < base_pg)
+    {
+        ins++;
+    }
+
+    bool merge_left  = (ins > 0) && (s->spans[ins - 1].base_pg + s->spans[ins - 1].count == base_pg);
+    bool merge_right = (ins < s->g.ggtt_span_count) && (base_pg + pg_cnt == s->spans[ins].base_pg);
+
+    if (merge_left && merge_right)
+    {
+        s->spans[ins - 1].count += pg_cnt + s->spans[ins].count;
+        for (u32 j = ins; j + 1 < s->g.ggtt_span_count; j++)
+        {
+            s->spans[j] = s->spans[j + 1];
+        }
+        s->g.ggtt_span_count--;
+        return;
+    }
+    if (merge_left)
+    {
+        s->spans[ins - 1].count += pg_cnt;
+        return;
+    }
+    if (merge_right)
+    {
+        s->spans[ins].base_pg = base_pg;
+        s->spans[ins].count  += pg_cnt;
+        return;
+    }
+
+    if (s->g.ggtt_span_count >= GPU_MAX_GGTT_SPANS)
+    {
+        return;
+    }
+
+    for (u32 j = s->g.ggtt_span_count; j > ins; j--)
+    {
+        s->spans[j] = s->spans[j - 1];
+    }
+    s->spans[ins].base_pg = base_pg;
+    s->spans[ins].count   = pg_cnt;
+    s->g.ggtt_span_count++;
+}
+
+//# Map an identity-mapped physical RAM range into the dynamic GGTT arena.
+//# Returns byte-exact GGTT address (or 0 on failure). Works in software too (returns virtual GGTT offset).
+u64 ggtt_map_phys(u64 phys_addr, u64 byte_len, u32 *out_pg_base, u32 *out_pg_cnt)
+{
+    shared_t *s = _shared();
+    if (out_pg_base)
+    {
+        *out_pg_base = 0;
+    }
+    if (out_pg_cnt)
+    {
+        *out_pg_cnt = 0;
+    }
+    if (phys_addr == 0 || byte_len == 0)
+    {
+        return 0;
+    }
+
+    u64 first_pg = phys_addr >> 12;
+    u64 last_pg  = (phys_addr + byte_len - 1) >> 12;
+    u32 pg_cnt   = (u32)(last_pg - first_pg + 1);
+    u32 sub_off  = (u32)(phys_addr & 0xFFF);
+
+    u32 ggtt_pg = ggtt_alloc_pages(pg_cnt);
+    if (ggtt_pg == 0)
+    {
+        return 0;
+    }
+
+    if (s->g.hw_available != 0)
+    {
+        for (u32 p = 0; p < pg_cnt; p++)
+        {
+            ggtt_write_pte(ggtt_pg + p, (first_pg + (u64)p) << 12);
+        }
+        // Posting read of last GGTT PTE in UC BAR0 guarantees PCIe write ordering without Forcewake
+        u64 *last_pte = (u64 *)(s->g.ggtt_base + ((u64)(ggtt_pg + pg_cnt - 1) * 8));
+        u64 post_val  = *last_pte;
+        if (post_val == 0xFFFFFFFFFFFFFFFF)
+        {
+            s->g.stat_timeouts++;
+        }
+        s->g.tlb_dirty_bcs = 1;
+        s->g.tlb_dirty_rcs = 1;
+    }
+
+    if (out_pg_base)
+    {
+        *out_pg_base = ggtt_pg;
+    }
+    if (out_pg_cnt)
+    {
+        *out_pg_cnt = pg_cnt;
+    }
+    return ((u64)ggtt_pg << 12) + (u64)sub_off;
+}
+
+//# Unmap and free a GGTT range previously mapped by ggtt_map_phys().
+void ggtt_unmap_range(u32 pg_base, u32 pg_cnt)
+{
+    shared_t *s = _shared();
+    if (pg_base == 0 || pg_cnt == 0)
+    {
+        return;
+    }
+    if (s->g.hw_available != 0)
+    {
+        for (u32 p = 0; p < pg_cnt; p++)
+        {
+            ggtt_clear_pte(pg_base + p);
+        }
+        // Posting read of last cleared GGTT PTE ensures PCIe write ordering before TLB invalidation
+        u64 *last_pte = (u64 *)(s->g.ggtt_base + ((u64)(pg_base + pg_cnt - 1) * 8));
+        u64 post_val  = *last_pte;
+        if (post_val == 0xFFFFFFFFFFFFFFFF)
+        {
+            s->g.stat_timeouts++;
+        }
+        s->g.tlb_dirty_bcs = 1;
+        s->g.tlb_dirty_rcs = 1;
+    }
+    ggtt_free_pages(pg_base, pg_cnt);
+}
+
+//# Return number of currently allocated dynamic GGTT pages (for leak checks & telemetry).
+u32 ggtt_live_pages()
+{
+    return _shared()->g.ggtt_alloc_pages_live;
+}
+
+//# Return number of free GGTT spans (1 means fully coalesced).
+u32 ggtt_free_span_count()
+{
+    return _shared()->g.ggtt_span_count;
+}
+
+//# Return total usable dynamic GGTT page capacity (>= 16 MiB, derived from BAR0 GGTT size).
+u32 ggtt_capacity_pages()
+{
+    shared_t *s = _shared();
+    u32 min_pg = GPU_GGTT_SURF_BASE >> 12;
+    u32 max_pg = (s->g.ggtt_limit_pg > min_pg) ? s->g.ggtt_limit_pg : _ggtt_compute_limit_pg(s->g.bar0_size);
+    return max_pg - min_pg;
+}
+
+//# Return dynamic GGTT upper byte address ceiling (below top guard pages).
+u64 ggtt_limit_addr()
+{
+    shared_t *s = _shared();
+    u32 min_pg = GPU_GGTT_SURF_BASE >> 12;
+    u32 max_pg = (s->g.ggtt_limit_pg > min_pg) ? s->g.ggtt_limit_pg : _ggtt_compute_limit_pg(s->g.bar0_size);
+    return (u64)max_pg << 12;
+}
+
+// ---- Gen9 PCI Detection & Dual Forcewake Domains ----
 
 bool _is_gen9_did(u16 did)
 {
@@ -149,57 +525,200 @@ bool _is_gen9_did(u16 did)
     return false;
 }
 
-bool _forcewake_get()
+//# Acquire Gen9 Blitter Forcewake domain (0xA188 / ACK 0x130044), refcounted.
+bool fw_blt_get()
 {
-    if (!_g.hw_available)
+    shared_t *s = _shared();
+    if (s->g.hw_available == 0)
     {
         return false;
     }
-    if (_g.forcewake_held != 0)
+    if (s->g.fw_blt_cnt > 0)
     {
+        s->g.fw_blt_cnt++;
+        s->g.forcewake_blt = 1;
         return true;
     }
 
-    // Masked set bit 0 on FORCEWAKE_BLITTER_GEN9 (0xA188)
-    _mmio_w32(GPU_FORCEWAKE_BLT_REQ, 0x00010001);
+    mmio_w32(GPU_FORCEWAKE_BLT_REQ, 0x00010001);
     u64 deadline = c::pit_timestamp_us() + 50000;
     while (c::pit_timestamp_us() < deadline)
     {
-        if ((_mmio_r32(GPU_FORCEWAKE_BLT_ACK) & 1) != 0)
+        if ((mmio_r32(GPU_FORCEWAKE_BLT_ACK) & 1) != 0)
         {
-            _g.forcewake_held = 1;
+            s->g.fw_blt_cnt    = 1;
+            s->g.forcewake_blt = 1;
             return true;
         }
         c::task_sleep_us(50);
     }
-    _g.stat_timeouts++;
+    s->g.stat_timeouts++;
     return false;
 }
 
-void _forcewake_put()
+//# Release Gen9 Blitter Forcewake domain (drops HW forcewake when refcount reaches 0).
+void fw_blt_put()
 {
-    if (!_g.hw_available || _g.forcewake_held == 0)
+    shared_t *s = _shared();
+    if (s->g.hw_available == 0 || s->g.fw_blt_cnt == 0)
+    {
+        s->g.forcewake_blt = 0;
+        return;
+    }
+    s->g.fw_blt_cnt--;
+    if (s->g.fw_blt_cnt > 0)
     {
         return;
     }
-    // Masked clear bit 0 on FORCEWAKE_BLITTER_GEN9 (0xA188)
-    _mmio_w32(GPU_FORCEWAKE_BLT_REQ, 0x00010000);
+    mmio_w32(GPU_FORCEWAKE_BLT_REQ, 0x00010000);
     u64 deadline = c::pit_timestamp_us() + 10000;
     while (c::pit_timestamp_us() < deadline)
     {
-        if ((_mmio_r32(GPU_FORCEWAKE_BLT_ACK) & 1) == 0)
+        if ((mmio_r32(GPU_FORCEWAKE_BLT_ACK) & 1) == 0)
         {
             break;
         }
         c::task_sleep_us(50);
     }
-    _g.forcewake_held = 0;
+    s->g.forcewake_blt = 0;
+}
+
+//# Acquire Gen9 Render Forcewake domain (0xA278 / ACK 0x0D84), refcounted.
+bool fw_rcs_get()
+{
+    shared_t *s = _shared();
+    if (s->g.hw_available == 0)
+    {
+        return false;
+    }
+    if (s->g.fw_rcs_cnt > 0)
+    {
+        s->g.fw_rcs_cnt++;
+        s->g.forcewake_rcs = 1;
+        return true;
+    }
+
+    mmio_w32(GPU_FORCEWAKE_RCS_REQ, 0x00010001);
+    u64 deadline = c::pit_timestamp_us() + 50000;
+    while (c::pit_timestamp_us() < deadline)
+    {
+        if ((mmio_r32(GPU_FORCEWAKE_RCS_ACK) & 1) != 0)
+        {
+            s->g.fw_rcs_cnt    = 1;
+            s->g.forcewake_rcs = 1;
+            return true;
+        }
+        c::task_sleep_us(50);
+    }
+    s->g.stat_timeouts++;
+    return false;
+}
+
+//# Release Gen9 Render Forcewake domain (drops HW forcewake when refcount reaches 0).
+void fw_rcs_put()
+{
+    shared_t *s = _shared();
+    if (s->g.hw_available == 0 || s->g.fw_rcs_cnt == 0)
+    {
+        s->g.forcewake_rcs = 0;
+        return;
+    }
+    s->g.fw_rcs_cnt--;
+    if (s->g.fw_rcs_cnt > 0)
+    {
+        return;
+    }
+    mmio_w32(GPU_FORCEWAKE_RCS_REQ, 0x00010000);
+    u64 deadline = c::pit_timestamp_us() + 10000;
+    while (c::pit_timestamp_us() < deadline)
+    {
+        if ((mmio_r32(GPU_FORCEWAKE_RCS_ACK) & 1) == 0)
+        {
+            break;
+        }
+        c::task_sleep_us(50);
+    }
+    s->g.forcewake_rcs = 0;
+}
+
+//# Reset ONLY the Gen9 Render engine (GEN6_GDRST bit 1 = GRDOM_RENDER).
+//# Follows Skylake PRM RCS_RESET_CTL handshake + STOP_RING; never touches full-GT or Display Engine.
+bool reset_render_engine()
+{
+    shared_t *s = _shared();
+    if (s->g.hw_available == 0)
+    {
+        return false;
+    }
+
+    bool got_fw = fw_rcs_get();
+    if (got_fw)
+    {
+        u32 head  = mmio_r32(GPU_RCS_RING_HEAD);
+        u32 tail  = mmio_r32(GPU_RCS_RING_TAIL);
+        u32 ctl   = mmio_r32(GPU_RCS_RING_CTL);
+        u32 acthd = mmio_r32(GPU_RCS_ACTHD);
+        u32 idn   = mmio_r32(GPU_RCS_INSTDONE);
+        u8 msg[160];
+        c::snprintf(&msg[0], 160,
+                    "GPU: RCS0 hang reset HEAD=0x%x TAIL=0x%x CTL=0x%x ACTHD=0x%x INSTDONE=0x%x\r\n",
+                    (u64)head, (u64)tail, (u64)ctl, (u64)acthd, (u64)idn);
+        c::dbg_log(&msg[0]);
+
+        // Stop RCS0 ring and perform Skylake RCS_RESET_CTL (0x20D0) Request/Ready handshake
+        mmio_w32(GPU_RCS_MI_MODE, 0x01000100);
+        mmio_w32(GPU_RCS_RESET_CTL, 0x00010001);
+        u64 rdy_dl = c::pit_timestamp_us() + 50000;
+        while (c::pit_timestamp_us() < rdy_dl)
+        {
+            if ((mmio_r32(GPU_RCS_RESET_CTL) & 0x02) != 0)
+            {
+                break;
+            }
+            c::task_sleep_us(50);
+        }
+    }
+
+    // Issue render-only reset (bit 1 ONLY -- never bit 0 full GT!)
+    mmio_w32(GPU_GEN6_GDRST, GPU_GRDOM_RENDER);
+    bool cleared = false;
+    u64 deadline = c::pit_timestamp_us() + 50000;
+    while (c::pit_timestamp_us() < deadline)
+    {
+        if ((mmio_r32(GPU_GEN6_GDRST) & GPU_GRDOM_RENDER) == 0)
+        {
+            cleared = true;
+            break;
+        }
+        c::task_sleep_us(50);
+    }
+
+    if (got_fw)
+    {
+        mmio_w32(GPU_RCS_RESET_CTL, 0x00010000);
+    }
+
+    s->g.stat_rcs_resets++;
+    s->g.rcs_available    = 0;
+    s->g.rcs_enabled      = 0;
+    s->g.tlb_dirty_rcs    = 1;
+    s->g.rcs_icache_dirty = 1;
+    if (s->g.mode == GPU_MODE_3D)
+    {
+        s->g.mode = (s->g.hw_enabled != 0) ? GPU_MODE_BCS : GPU_MODE_CPU_SW;
+    }
+    if (got_fw)
+    {
+        fw_rcs_put();
+    }
+    return cleared;
 }
 
 // ---- Software fallback kernels (always work on QEMU or when GPU toggled OFF) ----
 
 void _sw_fill_rect(surface_t *dst, u32 x, u32 y, u32 w, u32 h, u32 argb)
 {
+    shared_t *s = _shared();
     if (!dst || !dst->cpu_buf || w == 0 || h == 0)
     {
         return;
@@ -220,12 +739,13 @@ void _sw_fill_rect(surface_t *dst, u32 x, u32 y, u32 w, u32 h, u32 argb)
             p[i] = argb;
         }
     }
-    _g.stat_sw_fills++;
+    s->g.stat_sw_fills++;
 }
 
 void _sw_blit_rect(surface_t *dst, u32 dx, u32 dy,
                    surface_t *src, u32 sx, u32 sy, u32 w, u32 h)
 {
+    shared_t *s = _shared();
     if (!dst || !dst->cpu_buf || !src || !src->cpu_buf || w == 0 || h == 0)
     {
         return;
@@ -261,26 +781,27 @@ void _sw_blit_rect(surface_t *dst, u32 dx, u32 dy,
             }
         }
     }
-    _g.stat_sw_blits++;
+    s->g.stat_sw_blits++;
 }
 
-// ---- Ring buffer emission helpers (pure ring writer; also unit-testable) ----
+// ---- BCS Ring buffer emission helpers ----
 
 inline void _ring_emit(u32 dw)
 {
-    u32 idx = (_g.ring_tail >> 2) & (GPU_RING_DWORDS - 1);
-    _g.ring_cpu[idx] = dw;
-    _g.ring_tail = (_g.ring_tail + 4) & GPU_RING_MASK;
+    shared_t *s = _shared();
+    u32 idx = (s->g.ring_tail >> 2) & (GPU_RING_DWORDS - 1);
+    s->g.ring_cpu[idx] = dw;
+    s->g.ring_tail = (s->g.ring_tail + 4) & GPU_RING_MASK;
 }
 
 bool _ring_wait_space(u32 need_bytes)
 {
-    if (!_g.hw_available)
+    shared_t *s = _shared();
+    if (s->g.hw_available == 0)
     {
         return false;
     }
-    // Fast path: check cached RING_HEAD first (zero MMIO reads!)
-    u32 free_c = (_g.ring_head - _g.ring_tail - 8) & GPU_RING_MASK;
+    u32 free_c = (s->g.ring_head - s->g.ring_tail - 8) & GPU_RING_MASK;
     if (free_c >= need_bytes)
     {
         return true;
@@ -291,9 +812,9 @@ bool _ring_wait_space(u32 need_bytes)
     u64 deadline = t0 + 50000;
     while (true)
     {
-        u32 head = _mmio_r32(GPU_BCS_RING_HEAD) & 0x001FFFFC;
-        _g.ring_head = head;
-        u32 free_bytes = (head - _g.ring_tail - 8) & GPU_RING_MASK;
+        u32 head = mmio_r32(GPU_BCS_RING_HEAD) & 0x001FFFFC;
+        s->g.ring_head = head;
+        u32 free_bytes = (head - s->g.ring_tail - 8) & GPU_RING_MASK;
         if (free_bytes >= need_bytes)
         {
             return true;
@@ -312,22 +833,22 @@ bool _ring_wait_space(u32 need_bytes)
             c::task_yield();
         }
     }
-    _g.stat_timeouts++;
+    s->g.stat_timeouts++;
     return false;
 }
 
 void _ring_kick()
 {
-    // Ensure QWORD (8-byte) alignment required by Gen9 BCS RING_TAIL
-    if ((_g.ring_tail & 4) != 0)
+    shared_t *s = _shared();
+    if ((s->g.ring_tail & 4) != 0)
     {
         _ring_emit(GPU_MI_NOOP);
     }
-    // Compiler/CPU store barrier before doorbell write
-    asm {
+    asm
+    {
         sfence
     }
-    _mmio_w32(GPU_BCS_RING_TAIL, _g.ring_tail);
+    mmio_w32(GPU_BCS_RING_TAIL, s->g.ring_tail);
 }
 
 // ---- Packet builders (exported helpers so unit tests can verify exact Gen9 encodings) ----
@@ -384,52 +905,64 @@ u32 encode_flush_dw(u32 *out, u64 ggtt_addr, u32 seqno, bool inval_tlb)
 
 // ---- Hardware synchronization ----
 
-//# Flush the Intel HD 520 BCS pipeline and wait until all queued GPU ops complete.
+//# Flush the Intel HD 520 BCS (and active RCS0) pipeline and wait until queued GPU ops complete.
 //# Safe no-op when GPU acceleration is disabled or running in software fallback.
 bool sync()
 {
-    if (!_g.hw_available || !_g.hw_enabled)
+    shared_t *s = _shared();
+    if (s->g.rcs_enabled != 0 && s->g.rcs_sync_fn != (u8 *)(0))
+    {
+        u8 *rcs_sync_cb = s->g.rcs_sync_fn;
+        (*rcs_sync_cb)();
+    }
+
+    if (s->g.hw_available == 0 || s->g.hw_enabled == 0)
     {
         return true;
     }
-    if (!_forcewake_get())
+    if (!fw_blt_get())
     {
         return false;
     }
     if (!_ring_wait_space(32))
     {
+        fw_blt_put();
         return false;
     }
 
-    _g.next_seqno++;
-    if (_g.next_seqno == 0)
+    s->g.next_seqno++;
+    if (s->g.next_seqno == 0)
     {
-        _g.next_seqno = 1;
+        s->g.next_seqno = 1;
     }
-    u32 want = _g.next_seqno;
+    u32 want = s->g.next_seqno;
     u64 fence_ggtt = (u64)GPU_GGTT_HWSP_BASE + (u64)GPU_HWSP_SEQNO_OFF;
 
     u32 pkt[6];
-    u32 n = encode_flush_dw(&pkt[0], fence_ggtt, want, _g.tlb_dirty != 0);
-    _g.tlb_dirty = 0;
+    u32 n = encode_flush_dw(&pkt[0], fence_ggtt, want, s->g.tlb_dirty_bcs != 0);
+    s->g.tlb_dirty_bcs = 0;
     for (u32 i = 0; i < n; i++)
     {
         _ring_emit(pkt[i]);
     }
     _ring_kick();
-    _g.stat_syncs++;
+    s->g.stat_syncs++;
 
-    u32 *hwsp_slot = (u32 *)((u64)_g.hwsp_cpu + (u64)GPU_HWSP_SEQNO_OFF);
+    u32 *hwsp_slot = (u32 *)((u64)s->g.hwsp_cpu + (u64)GPU_HWSP_SEQNO_OFF);
     u64 t0       = c::pit_timestamp_us();
     u64 spin_end = t0 + 2000;
     u64 deadline = t0 + 100000;
     while (true)
     {
-        // Poll cached HWSP seqno in RAM first (zero MMIO, zero yield stall on fast blits!)
         if (*hwsp_slot == want)
         {
-            _g.last_completed_seqno = want;
-            _g.ring_head = _g.ring_tail;
+            asm
+            {
+                lfence
+            }
+            s->g.last_completed_seqno = want;
+            s->g.ring_head = s->g.ring_tail;
+            fw_blt_put();
             return true;
         }
         u64 now = c::pit_timestamp_us();
@@ -448,9 +981,10 @@ bool sync()
     }
 
     // Timeout safety: disable HW mode gracefully so CPU fallback keeps the OS alive
-    _g.stat_timeouts++;
-    _g.hw_enabled = 0;
-    _forcewake_put();
+    s->g.stat_timeouts++;
+    s->g.hw_enabled = 0;
+    s->g.mode       = GPU_MODE_CPU_SW;
+    fw_blt_put();
     c::dbg_log("GPU: BCS sync timeout -- fell back to CPU/SIMD\r\n");
     return false;
 }
@@ -459,65 +993,71 @@ bool sync()
 
 bool _bcs_start()
 {
-    if (!_forcewake_get())
+    shared_t *s = _shared();
+    if (!fw_blt_get())
     {
         return false;
     }
 
-    // Stop ring cleanly before programming
-    _mmio_w32(GPU_BCS_MI_MODE, 0x01000100); // masked set STOP_RING (bit 8)
+    mmio_w32(GPU_BCS_MI_MODE, 0x01000100);
     u64 deadline = c::pit_timestamp_us() + 25000;
     while (c::pit_timestamp_us() < deadline)
     {
-        if ((_mmio_r32(GPU_BCS_MI_MODE) & 0x0200) != 0) // MODE_IDLE (bit 9)
+        if ((mmio_r32(GPU_BCS_MI_MODE) & 0x0200) != 0)
         {
             break;
         }
         c::task_sleep_us(50);
     }
 
-    // Disable ring while programming registers
-    _mmio_w32(GPU_BCS_RING_CTL, 0);
-    _mmio_w32(GPU_BCS_RING_HEAD, 0);
-    _mmio_w32(GPU_BCS_RING_TAIL, 0);
+    mmio_w32(GPU_BCS_RING_CTL, 0);
+    mmio_w32(GPU_BCS_RING_HEAD, 0);
+    mmio_w32(GPU_BCS_RING_TAIL, 0);
 
-    // Select Legacy Ring Buffer mode (masked clear GFX_RUN_LIST_ENABLE bit 15)
-    _mmio_w32(GPU_BCS_MODE_GEN7, 0x80000000);
+    // Select Legacy GGTT Ring Buffer mode (masked clear bit 15 RUN_LIST_ENABLE & bit 9 PPGTT_ENABLE)
+    mmio_w32(GPU_BCS_MODE_GEN7, 0x82000000);
 
-    // Point HW Status Page + Ring Start to mapped GGTT pages
-    _mmio_w32(GPU_BCS_HWS_PGA, GPU_GGTT_HWSP_BASE);
-    _mmio_w32(GPU_BCS_RING_START, GPU_GGTT_RING_BASE);
+    mmio_w32(GPU_BCS_HWS_PGA, GPU_GGTT_HWSP_BASE);
+    mmio_w32(GPU_BCS_RING_START, GPU_GGTT_RING_BASE);
 
-    // Enable ring: length field = (RING_BYTES - 4096) in bits 20:12, bit 0 = Enable
     u32 ctl = ((GPU_RING_BYTES - 4096) & 0x001FF000) | 1;
-    _mmio_w32(GPU_BCS_RING_CTL, ctl);
+    mmio_w32(GPU_BCS_RING_CTL, ctl);
 
-    // Clear STOP_RING (masked clear bit 8)
-    _mmio_w32(GPU_BCS_MI_MODE, 0x01000000);
+    mmio_w32(GPU_BCS_MI_MODE, 0x01000000);
 
-    // Posting read
-    u32 chk = _mmio_r32(GPU_BCS_RING_CTL);
-    _g.ring_tail = 0;
-    _g.ring_head = 0;
-    _g.tlb_dirty = 1;
+    u32 chk = mmio_r32(GPU_BCS_RING_CTL);
+    s->g.ring_tail     = 0;
+    s->g.ring_head     = 0;
+    s->g.tlb_dirty_bcs = 1;
+    fw_blt_put();
     return (chk & 1) != 0;
 }
 
 void _bcs_stop()
 {
-    if (!_g.hw_available)
+    shared_t *s = _shared();
+    if (s->g.hw_available == 0)
     {
         return;
     }
-    if (_forcewake_get())
+    if (fw_blt_get())
     {
-        _mmio_w32(GPU_BCS_MI_MODE, 0x01000100);
-        _mmio_w32(GPU_BCS_RING_CTL, 0);
+        mmio_w32(GPU_BCS_MI_MODE, 0x01000100);
+        u64 deadline = c::pit_timestamp_us() + 10000;
+        while (c::pit_timestamp_us() < deadline)
+        {
+            if ((mmio_r32(GPU_BCS_MI_MODE) & 0x0200) != 0)
+            {
+                break;
+            }
+            c::task_sleep_us(50);
+        }
+        mmio_w32(GPU_BCS_RING_CTL, 0);
+        fw_blt_put();
     }
-    _forcewake_put();
 }
 
-// ---- Public Lifecycle & Toggle API ----
+// ---- Public Lifecycle & Mode Switching API ----
 
 //# Initialize the GPU subsystem. Detects Intel Gen9 iGPU (e.g. ThinkPad T470 HD 520)
 //# without modifying display modesetting. Always registers VRAM as surface 0 and
@@ -525,34 +1065,37 @@ void _bcs_stop()
 //# Returns 1 if hardware acceleration is active, 0 if running in software fallback.
 i32 init()
 {
-    if (_g.inited != 0)
+    shared_t *s = _shared();
+    if (s->g.inited != 0)
     {
-        return _g.hw_enabled ? 1 : 0;
+        return (s->g.hw_enabled != 0) ? 1 : 0;
     }
 
-    c::memset((u8 *)&_g, 0, sizeof(state_t));
-    c::memset((u8 *)&_surfs[0], 0, sizeof(surface_t) * GPU_MAX_SURFACES);
+    c::memset((u8 *)s, 0, sizeof(shared_t));
+    _ggtt_allocator_reset(s);
 
     // Register surface 0 = live VBE linear framebuffer (GGTT offset 0)
     u32 fb_phys = c::get_framebuffer();
     u32 fb_w    = c::con_get_screen_width();
     u32 fb_h    = c::con_get_screen_height();
     u32 fb_p    = c::con_get_pitch();
-    _surfs[GPU_SURF_VRAM].in_use      = 1;
-    _surfs[GPU_SURF_VRAM].is_vram     = 1;
-    _surfs[GPU_SURF_VRAM].cpu_buf     = (u32 *)(u64)fb_phys;
-    _surfs[GPU_SURF_VRAM].w           = fb_w;
-    _surfs[GPU_SURF_VRAM].h           = fb_h;
-    _surfs[GPU_SURF_VRAM].pitch_bytes = fb_p;
-    _surfs[GPU_SURF_VRAM].stride_px   = (fb_p >= 4) ? (fb_p >> 2) : fb_w;
-    _surfs[GPU_SURF_VRAM].ggtt_addr   = 0;
+    s->surfs[GPU_SURF_VRAM].in_use      = 1;
+    s->surfs[GPU_SURF_VRAM].is_vram     = 1;
+    s->surfs[GPU_SURF_VRAM].cpu_buf     = (u32 *)(u64)fb_phys;
+    s->surfs[GPU_SURF_VRAM].w           = fb_w;
+    s->surfs[GPU_SURF_VRAM].h           = fb_h;
+    s->surfs[GPU_SURF_VRAM].pitch_bytes = fb_p;
+    s->surfs[GPU_SURF_VRAM].stride_px   = (fb_p >= 4) ? (fb_p >> 2) : fb_w;
+    s->surfs[GPU_SURF_VRAM].ggtt_addr   = 0;
 
-    _g.next_ggtt_page = GPU_GGTT_SURF_BASE >> 12;
-    _g.inited = 1;
+    s->g.owner_tid = c::task_self_id();
+    s->g.mode      = GPU_MODE_CPU_SW;
+    s->g.inited    = 1;
+    _anchor_shared(s);
 
     // Scan PCI for Intel Gen9 Display Controller (class 0x03, subclass 0x00, VID 0x8086)
     u32 pci_cnt = c::pci_get_device_count();
-    pci_device_t *igpu = (pci_device_t *)0;
+    pci_device_t *igpu = (pci_device_t *)(0);
     for (u32 i = 0; i < pci_cnt; i++)
     {
         pci_device_t *d = c::pci_get_device(i);
@@ -581,110 +1124,339 @@ i32 init()
         return 0;
     }
 
-    u8 *ring_mem = c::task_dma_alloc_pages(GPU_RING_PAGES);
-    u8 *hwsp_mem = c::task_dma_alloc_pages(1);
-    if (!ring_mem || !hwsp_mem)
+    // Single contiguous 5-page slab (4 pages BCS ring + 1 page HWSP) = 1 DMA region
+    u8 *bcs_slab = c::task_dma_alloc_pages(GPU_BCS_SLAB_PAGES);
+    if (!bcs_slab)
     {
-        if (ring_mem) { c::task_dma_free_pages(ring_mem); }
-        if (hwsp_mem) { c::task_dma_free_pages(hwsp_mem); }
         c::dbg_log("GPU: DMA alloc failed -- software fallback\r\n");
         return 0;
     }
 
-    c::memset(ring_mem, 0, GPU_RING_BYTES);
-    c::memset(hwsp_mem, 0, 4096);
+    c::memset(bcs_slab, 0, GPU_BCS_SLAB_PAGES * 4096);
     c::pci_enable_bus_master(igpu);
 
-    _g.vendor_id = igpu->vendor_id;
-    _g.device_id = igpu->device_id;
-    _g.bar0      = bar0;
-    _g.bar0_size = bar0_sz;
-    _g.ggtt_base = bar0 + (bar0_sz >> 1);
-    _g.bar2      = bar2;
-    _g.ring_cpu  = (u32 *)ring_mem;
-    _g.hwsp_cpu  = (u32 *)hwsp_mem;
-    _g.hw_available = 1;
+    // Ensure BAR0 MMIO + GGTT PTE region is explicitly Uncacheable (PAT=UC) even if >= 4 GiB
+    c::mtrr_set_uc(bar0, bar0_sz);
 
-    // Map 4 ring pages + 1 HWSP page into free GGTT >= 16 MiB
+    s->g.vendor_id    = igpu->vendor_id;
+    s->g.device_id    = igpu->device_id;
+    s->g.bar0         = bar0;
+    s->g.bar0_size    = bar0_sz;
+    s->g.ggtt_base    = bar0 + (bar0_sz >> 1);
+    s->g.bar2         = bar2;
+
+    // Derive Surface 0 (live VBE scanout) GGTT offset from fb_phys - BAR2 when valid
+    if (bar2 != 0 && (u64)fb_phys >= bar2 && ((u64)fb_phys - bar2) < (u64)GPU_GGTT_RING_BASE)
+    {
+        s->surfs[GPU_SURF_VRAM].ggtt_addr = (u64)fb_phys - bar2;
+    }
+    else
+    {
+        s->surfs[GPU_SURF_VRAM].ggtt_addr = 0;
+    }
+
+    _ggtt_allocator_reset(s);
+    s->g.bcs_slab_cpu = bcs_slab;
+    s->g.ring_cpu     = (u32 *)bcs_slab;
+    s->g.hwsp_cpu     = (u32 *)(bcs_slab + GPU_RING_BYTES);
+    s->g.hw_available = 1;
+
+    // Map 4 ring pages + 1 HWSP page into fixed GGTT slots >= 16 MiB
     u32 ring_pg = GPU_GGTT_RING_BASE >> 12;
     for (u32 p = 0; p < GPU_RING_PAGES; p++)
     {
-        _ggtt_write_pte(ring_pg + p, (u64)ring_mem + ((u64)p * 4096));
+        ggtt_write_pte(ring_pg + p, (u64)bcs_slab + ((u64)p * 4096));
     }
-    _ggtt_write_pte(GPU_GGTT_HWSP_BASE >> 12, (u64)hwsp_mem);
+    ggtt_write_pte(GPU_GGTT_HWSP_BASE >> 12, (u64)bcs_slab + (u64)GPU_RING_BYTES);
 
-    // Register crash-safe hardware quiesce (disables BCS ring if owning task dies)
+    // Register crash-safe hardware quiesce (stops & disables BCS ring if owning task dies)
+    c::task_register_hw_quiesce(bar0 + GPU_BCS_MI_MODE, 0x01000100, HW_QUIESCE_MMIO32);
     c::task_register_hw_quiesce(bar0 + GPU_BCS_RING_CTL, 0, HW_QUIESCE_MMIO32);
 
     if (!_bcs_start())
     {
-        c::dbg_log("GPU: Gen9 BCS start failed -- software fallback\r\n");
-        _g.hw_enabled = 0;
+        c::dbg_log("GPU: Gen9 BCS start failed -- unwinding & software fallback\r\n");
+        _bcs_stop();
+        for (u32 p = 0; p < GPU_RING_PAGES; p++)
+        {
+            ggtt_clear_pte(ring_pg + p);
+        }
+        ggtt_clear_pte(GPU_GGTT_HWSP_BASE >> 12);
+        c::task_clear_hw_quiesce(bar0 + GPU_BCS_RING_CTL);
+        c::task_clear_hw_quiesce(bar0 + GPU_BCS_MI_MODE);
+        c::task_dma_free_pages(bcs_slab);
+        s->g.bcs_slab_cpu = (u8 *)(0);
+        s->g.ring_cpu     = (u32 *)(0);
+        s->g.hwsp_cpu     = (u32 *)(0);
+        s->g.hw_available = 0;
+        s->g.hw_enabled   = 0;
         return 0;
     }
 
-    _g.hw_enabled = 1;
+    s->g.hw_enabled = 1;
+    s->g.mode       = GPU_MODE_BCS;
 
-    // Smoke-verify BCS ring with a single fence sync before advertising HW active
     if (!sync())
     {
-        c::dbg_log("GPU: Gen9 initial BCS sync failed -- software fallback\r\n");
+        c::dbg_log("GPU: Gen9 initial BCS sync failed -- unwinding & software fallback\r\n");
+        _bcs_stop();
+        for (u32 p = 0; p < GPU_RING_PAGES; p++)
+        {
+            ggtt_clear_pte(ring_pg + p);
+        }
+        ggtt_clear_pte(GPU_GGTT_HWSP_BASE >> 12);
+        c::task_clear_hw_quiesce(bar0 + GPU_BCS_RING_CTL);
+        c::task_clear_hw_quiesce(bar0 + GPU_BCS_MI_MODE);
+        c::task_dma_free_pages(bcs_slab);
+        s->g.bcs_slab_cpu = (u8 *)(0);
+        s->g.ring_cpu     = (u32 *)(0);
+        s->g.hwsp_cpu     = (u32 *)(0);
+        s->g.hw_available = 0;
+        s->g.hw_enabled   = 0;
+        s->g.mode         = GPU_MODE_CPU_SW;
         return 0;
     }
-
-    // Release FORCEWAKE after init probe so idle iGPU doesn't steal shared laptop TDP;
-    // actual HW ops lazily re-acquire FORCEWAKE when submitted.
-    _forcewake_put();
 
     c::dbg_log("GPU: Intel Gen9 BCS hardware acceleration ENABLED (VBE VRAM preserved)\r\n");
     return 1;
 }
 
-//# Tear down the GPU driver, stopping the BCS ring and freeing all DMA pages.
+//# Tear down the GPU driver, stopping BCS + RCS0 rings and freeing all DMA slabs.
 void shutdown()
 {
-    if (_g.inited == 0)
+    shared_t *s = _shared();
+    if (s->g.inited == 0)
     {
         return;
     }
-    if (_g.hw_enabled != 0)
+
+    // Only the owning task tears down shared DMA/rings (prevents child task destroying parent's GPU)
+    u32 me = c::task_self_id();
+    if (s->g.owner_tid != 0 && me != 0 && s->g.owner_tid != me && c::task_is_alive(s->g.owner_tid))
+    {
+        return;
+    }
+
+    if (s->g.rcs_shut_fn != (u8 *)(0))
+    {
+        // Only invoke RCS0 JIT callback if RCS0 belongs to this task (never jump into freed child JIT!)
+        if (s->g.rcs_owner_tid == 0 || s->g.rcs_owner_tid == me)
+        {
+            u8 *shut_cb = s->g.rcs_shut_fn;
+            (*shut_cb)();
+        }
+        else
+        {
+            if (s->g.hw_available != 0 && fw_rcs_get())
+            {
+                mmio_w32(GPU_RCS_MI_MODE, 0x01000100);
+                mmio_w32(GPU_RCS_RING_CTL, 0);
+                fw_rcs_put();
+            }
+            s->g.rcs_available = 0;
+            s->g.rcs_enabled   = 0;
+            s->g.rcs_owner_tid = 0;
+            s->g.rcs_ext       = (u8 *)(0);
+            s->g.rcs_start_fn  = (u8 *)(0);
+            s->g.rcs_stop_fn   = (u8 *)(0);
+            s->g.rcs_sync_fn   = (u8 *)(0);
+            s->g.rcs_shut_fn   = (u8 *)(0);
+        }
+    }
+
+    if (s->g.hw_enabled != 0)
     {
         sync();
     }
-    if (_g.hw_available != 0)
+
+    if (s->g.hw_available != 0)
     {
         _bcs_stop();
-        // Clear dynamic GGTT PTEs we wrote
         for (u32 i = 1; i < GPU_MAX_SURFACES; i++)
         {
-            if (_surfs[i].in_use != 0 && _surfs[i].ggtt_page_cnt > 0)
+            if (s->surfs[i].in_use != 0 && s->surfs[i].ggtt_page_cnt > 0)
             {
-                for (u32 p = 0; p < _surfs[i].ggtt_page_cnt; p++)
+                for (u32 p = 0; p < s->surfs[i].ggtt_page_cnt; p++)
                 {
-                    _ggtt_clear_pte(_surfs[i].ggtt_page_base + p);
+                    ggtt_clear_pte(s->surfs[i].ggtt_page_base + p);
                 }
             }
         }
         u32 ring_pg = GPU_GGTT_RING_BASE >> 12;
         for (u32 p = 0; p < GPU_RING_PAGES; p++)
         {
-            _ggtt_clear_pte(ring_pg + p);
+            ggtt_clear_pte(ring_pg + p);
         }
-        _ggtt_clear_pte(GPU_GGTT_HWSP_BASE >> 12);
-        c::task_clear_hw_quiesce(_g.bar0 + GPU_BCS_RING_CTL);
+        ggtt_clear_pte(GPU_GGTT_HWSP_BASE >> 12);
+        c::task_clear_hw_quiesce(s->g.bar0 + GPU_BCS_RING_CTL);
+        c::task_clear_hw_quiesce(s->g.bar0 + GPU_BCS_MI_MODE);
     }
-    if (_g.ring_cpu)
+
+    if (s->g.bcs_slab_cpu)
     {
-        c::task_dma_free_pages((u8 *)_g.ring_cpu);
-        _g.ring_cpu = (u32 *)0;
+        c::task_dma_free_pages(s->g.bcs_slab_cpu);
+        s->g.bcs_slab_cpu = (u8 *)(0);
+        s->g.ring_cpu     = (u32 *)(0);
+        s->g.hwsp_cpu     = (u32 *)(0);
     }
-    if (_g.hwsp_cpu)
+
+    c::plug_unregister("__gpu_core");
+    c::memset((u8 *)s, 0, sizeof(shared_t));
+    _active_shared = (shared_t *)(0);
+}
+
+//# Query active GPU backend mode (GPU_MODE_CPU_SW, GPU_MODE_BCS, GPU_MODE_3D, GPU_MODE_SIM_3D).
+u32 get_mode()
+{
+    shared_t *s = _shared();
+    if (s->g.inited == 0)
     {
-        c::task_dma_free_pages((u8 *)_g.hwsp_cpu);
-        _g.hwsp_cpu = (u32 *)0;
+        init();
+        s = _shared();
     }
-    c::memset((u8 *)&_g, 0, sizeof(state_t));
-    c::memset((u8 *)&_surfs[0], 0, sizeof(surface_t) * GPU_MAX_SURFACES);
+    return s->g.mode;
+}
+
+//# Switch GPU backend mode cleanly, draining active rings and releasing Forcewake as needed.
+//# Returns the effective mode after switching.
+u32 set_mode(u32 want)
+{
+    shared_t *s = _shared();
+    if (s->g.inited == 0)
+    {
+        init();
+        s = _shared();
+    }
+
+    if (want == GPU_MODE_CPU_SW)
+    {
+        if (s->g.rcs_enabled != 0)
+        {
+            if (s->g.rcs_sync_fn != (u8 *)(0))
+            {
+                u8 *sync_cb = s->g.rcs_sync_fn;
+                (*sync_cb)();
+            }
+            s->g.rcs_enabled = 0;
+            fw_rcs_put();
+        }
+        if (s->g.hw_enabled != 0)
+        {
+            sync();
+            s->g.hw_enabled = 0;
+            fw_blt_put();
+        }
+        s->g.mode = GPU_MODE_CPU_SW;
+        return s->g.mode;
+    }
+
+    if (want == GPU_MODE_SIM_3D)
+    {
+        if (s->g.rcs_enabled != 0)
+        {
+            if (s->g.rcs_sync_fn != (u8 *)(0))
+            {
+                u8 *sync_cb = s->g.rcs_sync_fn;
+                (*sync_cb)();
+            }
+            s->g.rcs_enabled = 0;
+            fw_rcs_put();
+        }
+        if (s->g.hw_enabled != 0)
+        {
+            sync();
+            s->g.hw_enabled = 0;
+            fw_blt_put();
+        }
+        s->g.mode = GPU_MODE_SIM_3D;
+        return s->g.mode;
+    }
+
+    if (s->g.hw_available == 0)
+    {
+        s->g.hw_enabled  = 0;
+        s->g.rcs_enabled = 0;
+        s->g.mode        = GPU_MODE_CPU_SW;
+        return s->g.mode;
+    }
+
+    if (want == GPU_MODE_BCS)
+    {
+        if (s->g.rcs_enabled != 0)
+        {
+            if (s->g.rcs_sync_fn != (u8 *)(0))
+            {
+                u8 *sync_cb = s->g.rcs_sync_fn;
+                (*sync_cb)();
+            }
+            s->g.rcs_enabled = 0;
+        }
+        s->g.hw_enabled    = 1;
+        s->g.tlb_dirty_bcs = 1;
+        s->g.mode          = GPU_MODE_BCS;
+        return s->g.mode;
+    }
+
+    if (want == GPU_MODE_3D)
+    {
+        s->g.hw_enabled    = 1;
+        s->g.tlb_dirty_bcs = 1;
+        s->g.tlb_dirty_rcs = 1;
+        if (s->g.rcs_available == 0 && s->g.rcs_start_fn != (u8 *)(0))
+        {
+            u8 *start_cb = s->g.rcs_start_fn;
+            (*start_cb)();
+        }
+        if (s->g.rcs_available != 0)
+        {
+            s->g.rcs_enabled = 1;
+            s->g.mode        = GPU_MODE_3D;
+        }
+        else
+        {
+            s->g.rcs_enabled = 0;
+            s->g.mode        = GPU_MODE_BCS;
+        }
+        return s->g.mode;
+    }
+
+    return s->g.mode;
+}
+
+//# Cycle GPU backend modes live:
+//#   On Gen9 hardware: CPU-SW -> HD520-BCS -> HD520-3D (if RCS0 registered) -> CPU-SW
+//#   On QEMU / non-Gen9: CPU-SW <-> SIM-3D (dry-run Gen9 batch/EU validation + CPU fallback)
+u32 cycle_mode()
+{
+    shared_t *s = _shared();
+    if (s->g.inited == 0)
+    {
+        init();
+        s = _shared();
+    }
+
+    if (s->g.hw_available == 0)
+    {
+        if (s->g.mode == GPU_MODE_CPU_SW)
+        {
+            return set_mode(GPU_MODE_SIM_3D);
+        }
+        return set_mode(GPU_MODE_CPU_SW);
+    }
+
+    if (s->g.mode == GPU_MODE_CPU_SW)
+    {
+        return set_mode(GPU_MODE_BCS);
+    }
+    if (s->g.mode == GPU_MODE_BCS)
+    {
+        if (s->g.rcs_available != 0 || s->g.rcs_start_fn != (u8 *)(0))
+        {
+            return set_mode(GPU_MODE_3D);
+        }
+        return set_mode(GPU_MODE_CPU_SW);
+    }
+    return set_mode(GPU_MODE_CPU_SW);
 }
 
 //# Turn Intel HD 520 hardware acceleration ON or OFF instantly.
@@ -692,77 +1464,118 @@ void shutdown()
 //# affecting direct VRAM writes. Returns true if HW acceleration is now active.
 bool enable(bool on)
 {
-    if (_g.inited == 0)
+    shared_t *s = _shared();
+    if (s->g.inited == 0)
     {
         init();
+        s = _shared();
     }
-    if (!_g.hw_available)
+    if (s->g.hw_available == 0)
     {
-        _g.hw_enabled = 0;
+        s->g.hw_enabled  = 0;
+        s->g.rcs_enabled = 0;
+        if (!on)
+        {
+            s->g.mode = GPU_MODE_CPU_SW;
+        }
         return false;
     }
     if (on)
     {
-        if (_g.hw_enabled == 0)
+        if (s->g.hw_enabled == 0)
         {
-            _g.hw_enabled = 1;
-            _g.tlb_dirty = 1;
+            set_mode(GPU_MODE_BCS);
         }
     }
     else
     {
-        if (_g.hw_enabled != 0)
-        {
-            sync();
-            _g.hw_enabled = 0;
-            _forcewake_put();
-        }
+        set_mode(GPU_MODE_CPU_SW);
     }
-    return _g.hw_enabled != 0;
+    return s->g.hw_enabled != 0;
 }
 
 //# Flip hardware acceleration ON <-> OFF and return the new state.
 bool toggle()
 {
-    if (_g.inited == 0)
+    shared_t *s = _shared();
+    if (s->g.inited == 0)
     {
         init();
+        s = _shared();
     }
-    return enable(_g.hw_enabled == 0);
+    return enable(s->g.hw_enabled == 0);
 }
 
 //# True if Intel Gen9 GPU hardware is detected on this machine.
 bool is_hw_available()
 {
-    if (_g.inited == 0)
+    shared_t *s = _shared();
+    if (s->g.inited == 0)
     {
         init();
+        s = _shared();
     }
-    return _g.hw_available != 0;
+    return s->g.hw_available != 0;
 }
 
-//# True if hardware GPU acceleration is currently turned ON.
+//# True if hardware GPU acceleration (BCS or 3D) is currently turned ON.
 bool is_enabled()
 {
-    if (_g.inited == 0)
+    shared_t *s = _shared();
+    if (s->g.inited == 0)
     {
         init();
+        s = _shared();
     }
-    return _g.hw_enabled != 0;
+    return s->g.hw_enabled != 0;
 }
 
-//# Short human-readable mode string ("HD520-BCS" or "CPU-SW").
-u8 *mode_name()
+//# True if Intel Gen9 RCS0 3D hardware pipeline is currently active.
+bool is_3d_active()
 {
-    if (_g.inited == 0)
+    shared_t *s = _shared();
+    if (s->g.inited == 0)
     {
         init();
+        s = _shared();
     }
-    if (_g.hw_enabled != 0)
+    return (s->g.hw_available != 0 && s->g.rcs_enabled != 0 && s->g.mode == GPU_MODE_3D);
+}
+
+//# True if QEMU dry-run Gen9 3D validation mode ("SIM-3D") is active.
+bool is_sim_3d()
+{
+    shared_t *s = _shared();
+    if (s->g.inited == 0)
+    {
+        init();
+        s = _shared();
+    }
+    return s->g.mode == GPU_MODE_SIM_3D;
+}
+
+//# Short human-readable mode string ("HD520-3D", "HD520-BCS", "HD520-OFF", "SIM-3D", or "CPU-SW").
+u8 *mode_name()
+{
+    shared_t *s = _shared();
+    if (s->g.inited == 0)
+    {
+        init();
+        s = _shared();
+    }
+    if (s->g.mode == GPU_MODE_3D && s->g.rcs_enabled != 0)
+    {
+        return "HD520-3D";
+    }
+    if (s->g.hw_enabled != 0)
     {
         return "HD520-BCS";
     }
-    if (_g.hw_available != 0)
+    if (s->g.mode == GPU_MODE_SIM_3D)
+    {
+        return "SIM-3D";
+    }
+    if (s->g.hw_available != 0)
     {
         return "HD520-OFF";
     }
@@ -775,9 +1588,11 @@ u8 *mode_name()
 //# Returns surface handle (1..GPU_MAX_SURFACES-1), or -1 on failure.
 i32 map_buffer(u32 *buf, u32 w, u32 h, u32 stride_px)
 {
-    if (_g.inited == 0)
+    shared_t *s = _shared();
+    if (s->g.inited == 0)
     {
         init();
+        s = _shared();
     }
     if (!buf || w == 0 || h == 0)
     {
@@ -791,7 +1606,7 @@ i32 map_buffer(u32 *buf, u32 w, u32 h, u32 stride_px)
     i32 slot = -1;
     for (i32 i = 1; i < GPU_MAX_SURFACES; i++)
     {
-        if (_surfs[i].in_use == 0)
+        if (s->surfs[i].in_use == 0)
         {
             slot = i;
             break;
@@ -802,61 +1617,26 @@ i32 map_buffer(u32 *buf, u32 w, u32 h, u32 stride_px)
         return -1;
     }
 
-    u64 addr = (u64)buf;
+    u64 addr     = (u64)buf;
     u64 byte_len = (u64)stride_px * (u64)h * 4;
-    u64 first_pg = addr >> 12;
-    u64 last_pg  = (addr + byte_len - 1) >> 12;
-    u32 pg_cnt   = (u32)(last_pg - first_pg + 1);
-    u32 sub_off  = (u32)(addr & 0xFFF);
-
-    u32 ggtt_pg = 0;
-    u64 ggtt_addr = 0;
-    if (_g.hw_available != 0)
+    u32 ggtt_pg  = 0;
+    u32 pg_cnt   = 0;
+    u64 ggtt_addr = ggtt_map_phys(addr, byte_len, &ggtt_pg, &pg_cnt);
+    if (ggtt_addr == 0)
     {
-        u32 limit_pg = GPU_GGTT_SURF_LIMIT >> 12;
-        if (_g.next_ggtt_page + pg_cnt > limit_pg)
-        {
-            // Wrap allocator only if no higher surfaces are active
-            u32 hi = GPU_GGTT_SURF_BASE >> 12;
-            for (u32 i = 1; i < GPU_MAX_SURFACES; i++)
-            {
-                if (_surfs[i].in_use != 0)
-                {
-                    u32 end_pg = _surfs[i].ggtt_page_base + _surfs[i].ggtt_page_cnt;
-                    if (end_pg > hi)
-                    {
-                        hi = end_pg;
-                    }
-                }
-            }
-            _g.next_ggtt_page = hi;
-            if (_g.next_ggtt_page + pg_cnt > limit_pg)
-            {
-                return -1;
-            }
-        }
-        ggtt_pg = _g.next_ggtt_page;
-        _g.next_ggtt_page += pg_cnt;
-        for (u32 p = 0; p < pg_cnt; p++)
-        {
-            _ggtt_write_pte(ggtt_pg + p, (first_pg + (u64)p) << 12);
-        }
-        // Posting read + mark TLB dirty for next sync/flush
-        u32 post = _mmio_r32(GPU_BCS_MI_MODE);
-        _g.tlb_dirty = 1;
-        ggtt_addr = ((u64)ggtt_pg << 12) + (u64)sub_off;
+        return -1;
     }
 
-    _surfs[slot].in_use         = 1;
-    _surfs[slot].is_vram        = 0;
-    _surfs[slot].cpu_buf        = buf;
-    _surfs[slot].w              = w;
-    _surfs[slot].h              = h;
-    _surfs[slot].stride_px      = stride_px;
-    _surfs[slot].pitch_bytes    = stride_px * 4;
-    _surfs[slot].ggtt_addr      = ggtt_addr;
-    _surfs[slot].ggtt_page_base = ggtt_pg;
-    _surfs[slot].ggtt_page_cnt  = pg_cnt;
+    s->surfs[slot].in_use         = 1;
+    s->surfs[slot].is_vram        = 0;
+    s->surfs[slot].cpu_buf        = buf;
+    s->surfs[slot].w              = w;
+    s->surfs[slot].h              = h;
+    s->surfs[slot].stride_px      = stride_px;
+    s->surfs[slot].pitch_bytes    = stride_px * 4;
+    s->surfs[slot].ggtt_addr      = ggtt_addr;
+    s->surfs[slot].ggtt_page_base = ggtt_pg;
+    s->surfs[slot].ggtt_page_cnt  = pg_cnt;
     return slot;
 }
 
@@ -870,30 +1650,35 @@ i32 map_canvas(canvas_t *c)
     return map_buffer(c->buf, (u32)c->w, (u32)c->h, (u32)c->stride);
 }
 
+//# Look up a mapped surface descriptor by handle (0 = live VBE VRAM).
+surface_t *get_surface(i32 surf_id)
+{
+    shared_t *s = _shared();
+    if (surf_id < 0 || surf_id >= GPU_MAX_SURFACES || s->surfs[surf_id].in_use == 0)
+    {
+        return (surface_t *)(0);
+    }
+    return &s->surfs[surf_id];
+}
+
 //# Unmap a previously mapped GPU surface (surface 0 / VRAM cannot be unmapped).
 void unmap(i32 surf_id)
 {
+    shared_t *s = _shared();
     if (surf_id <= 0 || surf_id >= GPU_MAX_SURFACES)
     {
         return;
     }
-    if (_surfs[surf_id].in_use == 0)
+    if (s->surfs[surf_id].in_use == 0)
     {
         return;
     }
-    if (_g.hw_available != 0)
+    if (s->g.hw_available != 0 && s->g.hw_enabled != 0)
     {
-        if (_g.hw_enabled != 0)
-        {
-            sync();
-        }
-        for (u32 p = 0; p < _surfs[surf_id].ggtt_page_cnt; p++)
-        {
-            _ggtt_clear_pte(_surfs[surf_id].ggtt_page_base + p);
-        }
-        _g.tlb_dirty = 1;
+        sync();
     }
-    c::memset((u8 *)&_surfs[surf_id], 0, sizeof(surface_t));
+    ggtt_unmap_range(s->surfs[surf_id].ggtt_page_base, s->surfs[surf_id].ggtt_page_cnt);
+    c::memset((u8 *)&s->surfs[surf_id], 0, sizeof(surface_t));
 }
 
 // ---- Hardware-Accelerated 2D Ops (With Transparent CPU Fallback) ----
@@ -901,50 +1686,71 @@ void unmap(i32 surf_id)
 //# Fill a clipped rectangle on surface dst_surf (0 = live VBE VRAM, 1+ = mapped buffer).
 void fill_rect(i32 dst_surf, i32 x, i32 y, i32 w, i32 h, u32 argb)
 {
-    if (_g.inited == 0)
+    shared_t *s = _shared();
+    if (s->g.inited == 0)
     {
         init();
+        s = _shared();
     }
-    if (dst_surf < 0 || dst_surf >= GPU_MAX_SURFACES || _surfs[dst_surf].in_use == 0)
+    if (dst_surf < 0 || dst_surf >= GPU_MAX_SURFACES || s->surfs[dst_surf].in_use == 0)
     {
         return;
     }
-    surface_t *dst = &_surfs[dst_surf];
+    surface_t *dst = &s->surfs[dst_surf];
 
-    // Clip to surface bounds
     i32 x1 = x;
     i32 y1 = y;
     i32 x2 = x + w;
     i32 y2 = y + h;
-    if (x1 < 0) { x1 = 0; }
-    if (y1 < 0) { y1 = 0; }
-    if (x2 > (i32)dst->w) { x2 = (i32)dst->w; }
-    if (y2 > (i32)dst->h) { y2 = (i32)dst->h; }
+    if (x1 < 0)
+    {
+        x1 = 0;
+    }
+    if (y1 < 0)
+    {
+        y1 = 0;
+    }
+    if (x2 > (i32)dst->w)
+    {
+        x2 = (i32)dst->w;
+    }
+    if (y2 > (i32)dst->h)
+    {
+        y2 = (i32)dst->h;
+    }
     if (x2 <= x1 || y2 <= y1)
     {
         return;
     }
 
-    if (_g.hw_enabled != 0 && _forcewake_get() && _ring_wait_space(64))
+    if (s->g.hw_enabled != 0 && fw_blt_get())
     {
-        if (_g.tlb_dirty != 0)
+        if (_ring_wait_space(64))
         {
-            u32 fpkt[6];
-            u32 fn = encode_flush_dw(&fpkt[0], (u64)GPU_GGTT_HWSP_BASE + (u64)GPU_HWSP_SEQNO_OFF,
-                                     _g.last_completed_seqno, true);
-            for (u32 i = 0; i < fn; i++) { _ring_emit(fpkt[i]); }
-            _g.tlb_dirty = 0;
+            if (s->g.tlb_dirty_bcs != 0)
+            {
+                u32 fpkt[6];
+                u32 fn = encode_flush_dw(&fpkt[0], (u64)GPU_GGTT_HWSP_BASE + (u64)GPU_HWSP_SEQNO_OFF,
+                                         s->g.last_completed_seqno, true);
+                for (u32 i = 0; i < fn; i++)
+                {
+                    _ring_emit(fpkt[i]);
+                }
+                s->g.tlb_dirty_bcs = 0;
+            }
+            u32 pkt[8];
+            u32 n = encode_color_blt(&pkt[0], dst->ggtt_addr, dst->pitch_bytes,
+                                     (u32)x1, (u32)y1, (u32)x2, (u32)y2, argb);
+            for (u32 i = 0; i < n; i++)
+            {
+                _ring_emit(pkt[i]);
+            }
+            _ring_kick();
+            s->g.stat_hw_fills++;
+            fw_blt_put();
+            return;
         }
-        u32 pkt[8];
-        u32 n = encode_color_blt(&pkt[0], dst->ggtt_addr, dst->pitch_bytes,
-                                 (u32)x1, (u32)y1, (u32)x2, (u32)y2, argb);
-        for (u32 i = 0; i < n; i++)
-        {
-            _ring_emit(pkt[i]);
-        }
-        _ring_kick();
-        _g.stat_hw_fills++;
-        return;
+        fw_blt_put();
     }
 
     _sw_fill_rect(dst, (u32)x1, (u32)y1, (u32)(x2 - x1), (u32)(y2 - y1), argb);
@@ -953,68 +1759,110 @@ void fill_rect(i32 dst_surf, i32 x, i32 y, i32 w, i32 h, u32 argb)
 //# Clear an entire mapped surface to a solid 32bpp ARGB color.
 void clear(i32 dst_surf, u32 argb)
 {
-    if (dst_surf < 0 || dst_surf >= GPU_MAX_SURFACES || _surfs[dst_surf].in_use == 0)
+    shared_t *s = _shared();
+    if (dst_surf < 0 || dst_surf >= GPU_MAX_SURFACES || s->surfs[dst_surf].in_use == 0)
     {
         return;
     }
-    fill_rect(dst_surf, 0, 0, (i32)_surfs[dst_surf].w, (i32)_surfs[dst_surf].h, argb);
+    fill_rect(dst_surf, 0, 0, (i32)s->surfs[dst_surf].w, (i32)s->surfs[dst_surf].h, argb);
 }
 
 //# Copy a clipped rectangle from src_surf to dst_surf (supports RAM->RAM and RAM->VRAM).
 void blit(i32 dst_surf, i32 dx, i32 dy,
           i32 src_surf, i32 sx, i32 sy, i32 w, i32 h)
 {
-    if (_g.inited == 0)
+    shared_t *s = _shared();
+    if (s->g.inited == 0)
     {
         init();
+        s = _shared();
     }
-    if (dst_surf < 0 || dst_surf >= GPU_MAX_SURFACES || _surfs[dst_surf].in_use == 0)
+    if (dst_surf < 0 || dst_surf >= GPU_MAX_SURFACES || s->surfs[dst_surf].in_use == 0)
     {
         return;
     }
-    if (src_surf < 0 || src_surf >= GPU_MAX_SURFACES || _surfs[src_surf].in_use == 0)
+    if (src_surf < 0 || src_surf >= GPU_MAX_SURFACES || s->surfs[src_surf].in_use == 0)
     {
         return;
     }
 
-    surface_t *dst = &_surfs[dst_surf];
-    surface_t *src = &_surfs[src_surf];
+    surface_t *dst = &s->surfs[dst_surf];
+    surface_t *src = &s->surfs[src_surf];
 
-    // Clip against both source and destination
-    if (dx < 0) { sx -= dx; w += dx; dx = 0; }
-    if (dy < 0) { sy -= dy; h += dy; dy = 0; }
-    if (sx < 0) { dx -= sx; w += sx; sx = 0; }
-    if (sy < 0) { dy -= sy; h += sy; sy = 0; }
-    if (dx + w > (i32)dst->w) { w = (i32)dst->w - dx; }
-    if (dy + h > (i32)dst->h) { h = (i32)dst->h - dy; }
-    if (sx + w > (i32)src->w) { w = (i32)src->w - sx; }
-    if (sy + h > (i32)src->h) { h = (i32)src->h - sy; }
+    if (dx < 0)
+    {
+        sx -= dx;
+        w  += dx;
+        dx  = 0;
+    }
+    if (dy < 0)
+    {
+        sy -= dy;
+        h  += dy;
+        dy  = 0;
+    }
+    if (sx < 0)
+    {
+        dx -= sx;
+        w  += sx;
+        sx  = 0;
+    }
+    if (sy < 0)
+    {
+        dy -= sy;
+        h  += sy;
+        sy  = 0;
+    }
+    if (dx + w > (i32)dst->w)
+    {
+        w = (i32)dst->w - dx;
+    }
+    if (dy + h > (i32)dst->h)
+    {
+        h = (i32)dst->h - dy;
+    }
+    if (sx + w > (i32)src->w)
+    {
+        w = (i32)src->w - sx;
+    }
+    if (sy + h > (i32)src->h)
+    {
+        h = (i32)src->h - sy;
+    }
     if (w <= 0 || h <= 0)
     {
         return;
     }
 
-    if (_g.hw_enabled != 0 && _forcewake_get() && _ring_wait_space(80))
+    if (s->g.hw_enabled != 0 && fw_blt_get())
     {
-        if (_g.tlb_dirty != 0)
+        if (_ring_wait_space(80))
         {
-            u32 fpkt[6];
-            u32 fn = encode_flush_dw(&fpkt[0], (u64)GPU_GGTT_HWSP_BASE + (u64)GPU_HWSP_SEQNO_OFF,
-                                     _g.last_completed_seqno, true);
-            for (u32 i = 0; i < fn; i++) { _ring_emit(fpkt[i]); }
-            _g.tlb_dirty = 0;
+            if (s->g.tlb_dirty_bcs != 0)
+            {
+                u32 fpkt[6];
+                u32 fn = encode_flush_dw(&fpkt[0], (u64)GPU_GGTT_HWSP_BASE + (u64)GPU_HWSP_SEQNO_OFF,
+                                         s->g.last_completed_seqno, true);
+                for (u32 i = 0; i < fn; i++)
+                {
+                    _ring_emit(fpkt[i]);
+                }
+                s->g.tlb_dirty_bcs = 0;
+            }
+            u32 pkt[10];
+            u32 n = encode_src_copy_blt(&pkt[0], dst->ggtt_addr, dst->pitch_bytes,
+                                        (u32)dx, (u32)dy, (u32)(dx + w), (u32)(dy + h),
+                                        src->ggtt_addr, src->pitch_bytes, (u32)sx, (u32)sy);
+            for (u32 i = 0; i < n; i++)
+            {
+                _ring_emit(pkt[i]);
+            }
+            _ring_kick();
+            s->g.stat_hw_blits++;
+            fw_blt_put();
+            return;
         }
-        u32 pkt[10];
-        u32 n = encode_src_copy_blt(&pkt[0], dst->ggtt_addr, dst->pitch_bytes,
-                                    (u32)dx, (u32)dy, (u32)(dx + w), (u32)(dy + h),
-                                    src->ggtt_addr, src->pitch_bytes, (u32)sx, (u32)sy);
-        for (u32 i = 0; i < n; i++)
-        {
-            _ring_emit(pkt[i]);
-        }
-        _ring_kick();
-        _g.stat_hw_blits++;
-        return;
+        fw_blt_put();
     }
 
     _sw_blit_rect(dst, (u32)dx, (u32)dy, src, (u32)sx, (u32)sy, (u32)w, (u32)h);
@@ -1024,12 +1872,13 @@ void blit(i32 dst_surf, i32 dx, i32 dy,
 //# Uses Intel HD 520 BCS hardware copy when enabled, or single-pass SSE2 VRAM blit when off.
 void present_direct(i32 src_surf, i32 screen_x, i32 screen_y)
 {
-    if (src_surf <= 0 || src_surf >= GPU_MAX_SURFACES || _surfs[src_surf].in_use == 0)
+    shared_t *s = _shared();
+    if (src_surf <= 0 || src_surf >= GPU_MAX_SURFACES || s->surfs[src_surf].in_use == 0)
     {
         return;
     }
-    surface_t *src = &_surfs[src_surf];
-    if (_g.hw_enabled != 0)
+    surface_t *src = &s->surfs[src_surf];
+    if (s->g.hw_enabled != 0)
     {
         blit(GPU_SURF_VRAM, screen_x, screen_y, src_surf, 0, 0, (i32)src->w, (i32)src->h);
         sync();
@@ -1038,41 +1887,66 @@ void present_direct(i32 src_surf, i32 screen_x, i32 screen_y)
     if (screen_x >= 0 && screen_y >= 0 && src->stride_px == src->w)
     {
         c::fb_blit_scaled_direct((u32)screen_x, (u32)screen_y, src->cpu_buf, src->w, src->h, 1);
-        _g.stat_sw_blits++;
+        s->g.stat_sw_blits++;
         return;
     }
     blit(GPU_SURF_VRAM, screen_x, screen_y, src_surf, 0, 0, (i32)src->w, (i32)src->h);
 }
 
-//# Print GPU status, hardware detection, and counters to console.
+//# Print GPU status, hardware detection, GGTT allocator state, and counters to console.
 void status()
 {
-    if (_g.inited == 0)
+    shared_t *s = _shared();
+    if (s->g.inited == 0)
     {
         init();
+        s = _shared();
     }
-    c::printf("GPU: mode=%s hw=%d enabled=%d vid=0x%04x did=0x%04x\n",
-              mode_name(), (i64)_g.hw_available, (i64)_g.hw_enabled,
-              (u64)_g.vendor_id, (u64)_g.device_id);
-    if (_g.hw_available != 0)
+    c::printf("GPU: mode=%s hw=%d bcs=%d rcs=%d vid=0x%04x did=0x%04x\n",
+              mode_name(), (i64)s->g.hw_available, (i64)s->g.hw_enabled,
+              (i64)s->g.rcs_enabled, (u64)s->g.vendor_id, (u64)s->g.device_id);
+    if (s->g.hw_available != 0)
     {
         c::printf("     BAR0=0x%llx (sz=%llu MB) GGTT=0x%llx BAR2=0x%llx\n",
-                  _g.bar0, _g.bar0_size >> 20, _g.ggtt_base, _g.bar2);
+                  s->g.bar0, s->g.bar0_size >> 20, s->g.ggtt_base, s->g.bar2);
     }
-    c::printf("     hw_fills=%llu hw_blits=%llu sw_fills=%llu sw_blits=%llu syncs=%llu timeouts=%llu\n",
-              _g.stat_hw_fills, _g.stat_hw_blits,
-              _g.stat_sw_fills, _g.stat_sw_blits,
-              _g.stat_syncs, _g.stat_timeouts);
+    c::printf("     GGTT live_pg=%u free_spans=%u | hw_fills=%llu hw_blits=%llu sw_fills=%llu sw_blits=%llu\n",
+              (u64)s->g.ggtt_alloc_pages_live, (u64)s->g.ggtt_span_count,
+              s->g.stat_hw_fills, s->g.stat_hw_blits,
+              s->g.stat_sw_fills, s->g.stat_sw_blits);
+    c::printf("     syncs=%llu timeouts=%llu rcs_resets=%llu\n",
+              s->g.stat_syncs, s->g.stat_timeouts, s->g.stat_rcs_resets);
 }
 
 //# Get total hardware fills executed.
-u64 stat_hw_fills() { return _g.stat_hw_fills; }
+u64 stat_hw_fills()
+{
+    return _shared()->g.stat_hw_fills;
+}
+
 //# Get total hardware blits executed.
-u64 stat_hw_blits() { return _g.stat_hw_blits; }
+u64 stat_hw_blits()
+{
+    return _shared()->g.stat_hw_blits;
+}
+
 //# Get total software fallback fills executed.
-u64 stat_sw_fills() { return _g.stat_sw_fills; }
+u64 stat_sw_fills()
+{
+    return _shared()->g.stat_sw_fills;
+}
+
 //# Get total software fallback blits executed.
-u64 stat_sw_blits() { return _g.stat_sw_blits; }
+u64 stat_sw_blits()
+{
+    return _shared()->g.stat_sw_blits;
+}
+
+//# Get total render-only hang resets executed.
+u64 stat_rcs_resets()
+{
+    return _shared()->g.stat_rcs_resets;
+}
 
 } // namespace gpu
 

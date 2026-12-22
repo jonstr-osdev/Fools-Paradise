@@ -1,0 +1,1544 @@
+#ifndef _LIB_SEA_SW_GI_MOSL_
+#define _LIB_SEA_SW_GI_MOSL_
+
+// ============================================================================
+// Sea Unified Pipeline: Shared Dynamic GI Probe Volume & Octahedral Env Map
+// ============================================================================
+//
+// Plain-English Mental Model:
+//   1. Ambient Cube Probe Grid (8 x 4 x 8 = 256 probes, 18 KiB core payload):
+//      Instead of expensive spherical harmonics or offline lightmaps, we place
+//      a 3D lattice of 256 probes around the camera. Each probe stores 6 linear
+//      RGB irradiance faces (+X, -X, +Y, -Y, +Z, -Z). Evaluating irradiance at
+//      any world surface normal N = (nx, ny, nz) is just 3 weighted faces:
+//        E(N) = nx^2 * face[nx >= 0 ? 0 : 1]
+//             + ny^2 * face[ny >= 0 ? 2 : 3]
+//             + nz^2 * face[nz >= 0 ? 4 : 5]
+//      Between probes, CPU-SW trilinearly blends all 8 surrounding cube corners
+//      with coordinates strictly clamped to [0..7, 0..3, 0..7].
+//
+//   2. World-Snapped Grid Coordinates (Zero Shimmering / Swimming):
+//      The grid origin snaps to integer multiples of cell spacing (default 3m)
+//      around the camera. When the camera crosses a cell boundary, surviving
+//      probes shift cleanly inside the volume so their temporal history moves
+//      seamlessly with zero popping or swimming, while newly entered cells
+//      immediately initialize at full weight.
+//
+//   3. Real-Time Surfel Color Bleeding & 1-Pass Spatial Diffusion:
+//      Every frame, compact bounce surfels (position, outward normal, radius,
+//      linear albedo, linear emissive radiance) are extracted from frame draws.
+//      Each surfel tests directional sun visibility via P12's shadow map
+//      (sw_shadow_test_world_point) so sunlit colored walls and emissive cubes
+//      radiate real shadowed bounce light. Dynamic point/spot lights and active
+//      surfels inject directionally across all 6 faces in SMP-parallel jobs
+//      (AP worker stack < 1 KiB), blend temporally (lerp 0.35 incremental or
+//      1.0 on full refresh), then diffuse 1 pass across 6 grid neighbors.
+//
+//   4. 64x64 Octahedral 2D Environment Sphere Map:
+//      The full 3D reflection sphere is folded onto a single 64x64 linear RGB
+//      2D texture using equal-area octahedral mapping (oct_encode / oct_decode)
+//      capturing dynamic sky zenith/horizon/nadir, sun halo, and GI ground
+//      bounce, plus a 32x32 blurred rough mip for glossy-to-rough reflections.
+//      Runs ONCE per frame in GFX3D_PASS_GI_UPDATE and feeds BOTH CPU-SW and
+//      Intel Gen9 HD 520 (BTI 8 Ambient Cube atlas + BTI 9 64x64 RGBA16F env).
+// ============================================================================
+
+#include "/lib/sea/sw_pbr.mosl"
+
+namespace sea {
+
+const u32 GI_GRID_X          = 8;
+const u32 GI_GRID_Y          = 4;
+const u32 GI_GRID_Z          = 8;
+const u32 GI_PROBE_COUNT     = 256;
+const u32 GI_ENV_SIZE        = 64;
+const u32 GI_ENV_ROUGH_SIZE  = 32;
+const u32 GI_MAX_SURFELS     = 192;
+const f32 GI_DEFAULT_SPACING = 3.0f;
+
+/* ---- Core GI & Environment Data Structures (ABI-Pinned Headers for Gen9) ---- */
+
+struct gi_probe_t {
+    vec3_f32_t face[6];     // 0=+X, 1=-X, 2=+Y, 3=-Y, 4=+Z, 5=-Z (linear RGB)
+};
+
+struct gi_surfel_t {
+    vec3_f32_t pos;         // World-space surfel center
+    vec3_f32_t normal;      // Outward unit normal
+    f32        radius;      // Effective bounce radius (world units)
+    f32        is_emissive; // 1.0f if emissive emitter, 0.0f if passive bounce
+    vec3_f32_t albedo_lin;  // Linear diffuse albedo [0..1]
+    vec3_f32_t emissive_lin;// Linear emissive radiance * strength
+    vec3_f32_t rad_out;     // Precomputed outgoing radiance (sun bounce + emissive)
+};
+
+// ABI-pinned prefix mirrored by lib/gpu/pipeline.mosl (no cyclic includes):
+//   bytes  0..47    : origin[3], spacing, grid_x/y/z, initialized, bounce_gain, frame_tick, pads
+//   bytes 48..18479 : gi_probe_t probes[256] (18 KiB post-diffusion final Ambient Cubes)
+struct gi_volume_t {
+    f32         origin[3];
+    f32         spacing;
+    u32         grid_x;
+    u32         grid_y;
+    u32         grid_z;
+    u32         initialized;
+    f32         bounce_gain;
+    u32         frame_tick;
+    u32         _pad0;
+    u32         _pad1;
+    gi_probe_t  probes[GI_PROBE_COUNT];
+    gi_probe_t  raw_probes[GI_PROBE_COUNT];
+    gi_probe_t  shift_tmp[GI_PROBE_COUNT];
+    u8          cell_valid[GI_PROBE_COUNT];
+    i32         grid_ix;
+    i32         grid_iy;
+    i32         grid_iz;
+    u32         surfel_count;
+    u32         active_surfel_count;
+    u32         _pad2;
+    gi_surfel_t surfels[GI_MAX_SURFELS];
+    gi_surfel_t active_surfels[GI_MAX_SURFELS];
+    u64         scene_cut_hash;
+};
+
+// ABI-pinned prefix mirrored by lib/gpu/pipeline.mosl (no cyclic includes):
+//   bytes  0..23    : size (64), dirty, state_hash (u64), version, _pad0
+//   bytes 24..65559 : f32 pixels[64 * 64 * 4] (linear HDR RGBA crisp octahedral sphere)
+struct env_map_t {
+    u32 size;
+    u32 dirty;
+    u64 state_hash;
+    u32 version;
+    u32 _pad0;
+    f32 pixels[GI_ENV_SIZE * GI_ENV_SIZE * 4];
+    f32 rough_pixels[GI_ENV_ROUGH_SIZE * GI_ENV_ROUGH_SIZE * 4];
+    f32 blur_tmp[GI_ENV_ROUGH_SIZE * GI_ENV_ROUGH_SIZE * 4];
+};
+
+struct _gi_light_t {
+    f32 pos[3];
+    f32 radius;
+    f32 dir[3];
+    f32 spot_cos;
+    f32 rad[3];
+    u32 type;
+};
+
+struct _gi_probe_job_t {
+    gi_volume_t  *gi;
+    _gi_light_t  *lights;
+    u32           light_count;
+    u32           start_idx;
+    u32           end_idx;
+    u32           full_refresh;
+    f32           sky_top[3];
+    f32           sky_bot[3];
+    f32           sky_nad[3];
+    f32           fill_val;
+    f32           ambient;
+};
+
+/* ---- 1. Octahedral Equal-Area Sphere Mapping (CPU-SW & Gen9 Exact Parity) ---- */
+
+//# Encode a 3D unit direction onto [0, 1]^2 octahedral UV coordinates (branchless sign fold).
+void oct_encode(vec3_f32_t dir, f32 *out_u, f32 *out_v)
+{
+    if (!out_u || !out_v)
+    {
+        return;
+    }
+
+    f32 ax = abs_f32(dir.x);
+    f32 ay = abs_f32(dir.y);
+    f32 az = abs_f32(dir.z);
+    f32 l1 = ax + ay + az;
+
+    f32 ox = 0.0f;
+    f32 oy = 0.0f;
+    f32 oz = 1.0f;
+    if (l1 > 0.000001f)
+    {
+        f32 inv = 1.0f / l1;
+        ox = dir.x * inv;
+        oy = dir.y * inv;
+        oz = dir.z * inv;
+    }
+
+    if (oz < 0.0f)
+    {
+        f32 sx = (ox >= 0.0f) ? 1.0f : -1.0f;
+        f32 sy = (oy >= 0.0f) ? 1.0f : -1.0f;
+        f32 nx = (1.0f - abs_f32(oy)) * sx;
+        f32 ny = (1.0f - abs_f32(ox)) * sy;
+        ox = nx;
+        oy = ny;
+    }
+
+    *out_u = clamp_f32(ox * 0.5f + 0.5f, 0.0f, 1.0f);
+    *out_v = clamp_f32(oy * 0.5f + 0.5f, 0.0f, 1.0f);
+}
+
+//# Decode [0, 1]^2 octahedral UV coordinates back to a normalized 3D unit direction.
+vec3_f32_t oct_decode(f32 u, f32 v)
+{
+    f32 ox = clamp_f32(u, 0.0f, 1.0f) * 2.0f - 1.0f;
+    f32 oy = clamp_f32(v, 0.0f, 1.0f) * 2.0f - 1.0f;
+    f32 oz = 1.0f - abs_f32(ox) - abs_f32(oy);
+
+    if (oz < 0.0f)
+    {
+        f32 sx = (ox >= 0.0f) ? 1.0f : -1.0f;
+        f32 sy = (oy >= 0.0f) ? 1.0f : -1.0f;
+        f32 nx = (1.0f - abs_f32(oy)) * sx;
+        f32 ny = (1.0f - abs_f32(ox)) * sy;
+        ox = nx;
+        oy = ny;
+    }
+
+    f32 lsq = ox * ox + oy * oy + oz * oz;
+    if (lsq > 0.000001f)
+    {
+        f32 inv = 1.0f / sqrt_f32(lsq);
+        return vec3_f32(ox * inv, oy * inv, oz * inv);
+    }
+    return vec3_f32(0.0f, 1.0f, 0.0f);
+}
+
+/* ---- 2. Compact Bounce Surfel Extraction from Frame Packet Draws ---- */
+
+void _gi_sample_tex_center_lin(gfx::tex_t *tex, f32 *out_r, f32 *out_g, f32 *out_b)
+{
+    if (!tex || !tex->pixels || tex->w == 0 || tex->h == 0)
+    {
+        *out_r = 1.0f;
+        *out_g = 1.0f;
+        *out_b = 1.0f;
+        return;
+    }
+    u32 cx = tex->w >> 1;
+    u32 cy = tex->h >> 1;
+    u32 px = tex->pixels[(u64)cy * (u64)tex->w + (u64)cx];
+    *out_r = _math_srgb8_to_lin[(px >> 16) & 0xFF];
+    *out_g = _math_srgb8_to_lin[(px >> 8)  & 0xFF];
+    *out_b = _math_srgb8_to_lin[px & 0xFF];
+}
+
+void _gi_emit_surfel(gi_surfel_t *out, u32 *io_count, u32 max_surfels,
+                     vec3_f32_t pos, vec3_f32_t normal, f32 radius,
+                     vec3_f32_t albedo_lin, vec3_f32_t emissive_lin, f32 is_emissive)
+{
+    if (!out || !io_count || *io_count >= max_surfels)
+    {
+        return;
+    }
+    gi_surfel_t *s = &out[*io_count];
+    s->pos          = pos;
+    s->normal       = normal;
+    s->radius       = radius;
+    s->is_emissive  = is_emissive;
+    s->albedo_lin   = albedo_lin;
+    s->emissive_lin = emissive_lin;
+    s->rad_out      = vec3_f32(0.0f, 0.0f, 0.0f);
+    *io_count = *io_count + 1;
+}
+
+void _gi_extract_draw_surfels(gfx3d::draw_item_t *dr, gi_surfel_t *out,
+                              u32 *io_count, u32 max_surfels, bool emissive_pass)
+{
+    if (!dr || !out || !io_count || *io_count >= max_surfels || dr->tri_count == 0)
+    {
+        return;
+    }
+
+    f32 er = dr->emissive_r * dr->emissive_strength;
+    f32 eg = dr->emissive_g * dr->emissive_strength;
+    f32 eb = dr->emissive_b * dr->emissive_strength;
+    if (dr->tex_emissive != (gfx::tex_t *)(0) && (er > 0.0001f || eg > 0.0001f || eb > 0.0001f))
+    {
+        f32 tr = 1.0f;
+        f32 tg = 1.0f;
+        f32 tb = 1.0f;
+        _gi_sample_tex_center_lin(dr->tex_emissive, &tr, &tg, &tb);
+        er = er * tr;
+        eg = eg * tg;
+        eb = eb * tb;
+    }
+
+    bool is_em = (er > 0.005f || eg > 0.005f || eb > 0.005f);
+    if (emissive_pass != is_em)
+    {
+        return;
+    }
+    if (!is_em && (dr->flags & GFX3D_DRAW_F_TRANSPARENT) != 0)
+    {
+        return;
+    }
+
+    u32 acol = dr->albedo_col;
+    f32 ar   = _math_srgb8_to_lin[(acol >> 16) & 0xFF];
+    f32 ag   = _math_srgb8_to_lin[(acol >> 8)  & 0xFF];
+    f32 ab   = _math_srgb8_to_lin[acol & 0xFF];
+    if (dr->tex_albedo != (gfx::tex_t *)(0))
+    {
+        f32 tr = 1.0f;
+        f32 tg = 1.0f;
+        f32 tb = 1.0f;
+        _gi_sample_tex_center_lin(dr->tex_albedo, &tr, &tg, &tb);
+        ar = ar * tr;
+        ag = ag * tg;
+        ab = ab * tb;
+    }
+
+    vec3_f32_t alb = vec3_f32(ar, ag, ab);
+    vec3_f32_t em  = vec3_f32(er, eg, eb);
+    f32 em_flag    = is_em ? 1.0f : 0.0f;
+
+    f32 cx = (dr->bounds_min[0] + dr->bounds_max[0]) * 0.5f;
+    f32 cy = (dr->bounds_min[1] + dr->bounds_max[1]) * 0.5f;
+    f32 cz = (dr->bounds_min[2] + dr->bounds_max[2]) * 0.5f;
+    f32 hx = (dr->bounds_max[0] - dr->bounds_min[0]) * 0.5f;
+    f32 hy = (dr->bounds_max[1] - dr->bounds_min[1]) * 0.5f;
+    f32 hz = (dr->bounds_max[2] - dr->bounds_min[2]) * 0.5f;
+    if (hx < 0.0f)
+    {
+        hx = 0.0f;
+    }
+    if (hy < 0.0f)
+    {
+        hy = 0.0f;
+    }
+    if (hz < 0.0f)
+    {
+        hz = 0.0f;
+    }
+
+    // Flat/thin wall or floor plane: derive exact facing world normal from first triangle
+    if (hx < 0.02f || hy < 0.02f || hz < 0.02f)
+    {
+        vec3_f32_t wn = vec3_f32(0.0f, 1.0f, 0.0f);
+        if (dr->tris_ptr != (u8 *)(0))
+        {
+            tri_t *tris = (tri_t *)dr->tris_ptr;
+            tri_t *t0   = &tris[dr->tri_start];
+            f32 nx = dr->normal_mat[0] * t0->n.x + dr->normal_mat[4] * t0->n.y + dr->normal_mat[8]  * t0->n.z;
+            f32 ny = dr->normal_mat[1] * t0->n.x + dr->normal_mat[5] * t0->n.y + dr->normal_mat[9]  * t0->n.z;
+            f32 nz = dr->normal_mat[2] * t0->n.x + dr->normal_mat[6] * t0->n.y + dr->normal_mat[10] * t0->n.z;
+            f32 lsq = nx * nx + ny * ny + nz * nz;
+            if (lsq > 0.0001f)
+            {
+                f32 inv = 1.0f / sqrt_f32(lsq);
+                wn = vec3_f32(nx * inv, ny * inv, nz * inv);
+            }
+        }
+        else if (hx < 0.02f)
+        {
+            wn = vec3_f32(1.0f, 0.0f, 0.0f);
+        }
+        else if (hz < 0.02f)
+        {
+            wn = vec3_f32(0.0f, 0.0f, 1.0f);
+        }
+
+        f32 e1 = (hx < 0.02f) ? hy : hx;
+        f32 e2 = (hz < 0.02f) ? hy : hz;
+        if (hy < 0.02f)
+        {
+            e1 = hx;
+            e2 = hz;
+        }
+        f32 rad = clamp_f32(sqrt_f32(e1 * e2 + 0.04f), 0.35f, 4.5f);
+        _gi_emit_surfel(out, io_count, max_surfels,
+                        vec3_f32(cx, cy, cz), wn, rad, alb, em, em_flag);
+        if ((dr->flags & GFX3D_DRAW_F_DOUBLE_SIDED) != 0)
+        {
+            _gi_emit_surfel(out, io_count, max_surfels,
+                            vec3_f32(cx, cy, cz), vec3_f32(-wn.x, -wn.y, -wn.z),
+                            rad, alb, em, em_flag);
+        }
+        return;
+    }
+
+    // 3D solid mesh: emit 6 outward AABB-face bounce surfels (+X, -X, +Y, -Y, +Z, -Z)
+    f32 rx = clamp_f32(sqrt_f32(hy * hz + 0.04f), 0.35f, 3.0f);
+    f32 ry = clamp_f32(sqrt_f32(hx * hz + 0.04f), 0.35f, 3.0f);
+    f32 rz = clamp_f32(sqrt_f32(hx * hy + 0.04f), 0.35f, 3.0f);
+
+    _gi_emit_surfel(out, io_count, max_surfels,
+                    vec3_f32(dr->bounds_max[0], cy, cz), vec3_f32(1.0f, 0.0f, 0.0f),
+                    rx, alb, em, em_flag);
+    _gi_emit_surfel(out, io_count, max_surfels,
+                    vec3_f32(dr->bounds_min[0], cy, cz), vec3_f32(-1.0f, 0.0f, 0.0f),
+                    rx, alb, em, em_flag);
+    _gi_emit_surfel(out, io_count, max_surfels,
+                    vec3_f32(cx, dr->bounds_max[1], cz), vec3_f32(0.0f, 1.0f, 0.0f),
+                    ry, alb, em, em_flag);
+    _gi_emit_surfel(out, io_count, max_surfels,
+                    vec3_f32(cx, dr->bounds_min[1], cz), vec3_f32(0.0f, -1.0f, 0.0f),
+                    ry, alb, em, em_flag);
+    _gi_emit_surfel(out, io_count, max_surfels,
+                    vec3_f32(cx, cy, dr->bounds_max[2]), vec3_f32(0.0f, 0.0f, 1.0f),
+                    rz, alb, em, em_flag);
+    _gi_emit_surfel(out, io_count, max_surfels,
+                    vec3_f32(cx, cy, dr->bounds_min[2]), vec3_f32(0.0f, 0.0f, -1.0f),
+                    rz, alb, em, em_flag);
+}
+
+//# Extract compact world-space bounce surfels from compiled frame_packet_t draws.
+//# Prioritizes emissive meshes first so emissive cubes/lamps are never dropped under cap.
+u32 gi_extract_surfels(gfx3d::frame_packet_t *frame, gi_surfel_t *out_surfels, u32 max_surfels)
+{
+    if (!frame || !frame->draws || !out_surfels || max_surfels == 0)
+    {
+        return 0;
+    }
+    math_init_srgb_luts();
+
+    u32 count = 0;
+    for (u32 i = 0; i < frame->draw_count && count < max_surfels; i++)
+    {
+        _gi_extract_draw_surfels(&frame->draws[i], out_surfels, &count, max_surfels, true);
+    }
+    for (u32 i = 0; i < frame->draw_count && count < max_surfels; i++)
+    {
+        _gi_extract_draw_surfels(&frame->draws[i], out_surfels, &count, max_surfels, false);
+    }
+    return count;
+}
+
+/* ---- 3. SMP-Parallel Ambient Cube Probe Integration & Spatial Diffusion ---- */
+
+// SMP worker updating probe range [start_idx, end_idx). Stack usage < 512 bytes.
+u64 _gi_probe_worker(u8 *arg)
+{
+    _gi_probe_job_t *job = (_gi_probe_job_t *)arg;
+    if (!job || !job->gi)
+    {
+        return 0;
+    }
+
+    gi_volume_t *gi      = job->gi;
+    f32          ox      = gi->origin[0];
+    f32          oy      = gi->origin[1];
+    f32          oz      = gi->origin[2];
+    f32          sp      = gi->spacing;
+    gi_surfel_t *surfels = &gi->active_surfels[0];
+    u32          scnt    = gi->active_surfel_count;
+    _gi_light_t *lights  = job->lights;
+    u32          lcnt    = job->light_count;
+
+    // Base 6-face sky hemisphere matching sw_pbr.mosl exactly when no bounce/lights exist
+    f32 base_r[6];
+    f32 base_g[6];
+    f32 base_b[6];
+    f32 amb  = job->ambient;
+    f32 fill = job->fill_val;
+
+    f32 br = job->sky_bot[0] * amb + fill;
+    f32 bg = job->sky_bot[1] * amb + fill;
+    f32 bb = job->sky_bot[2] * amb + fill;
+    base_r[0] = br; base_g[0] = bg; base_b[0] = bb;
+    base_r[1] = br; base_g[1] = bg; base_b[1] = bb;
+    base_r[2] = job->sky_top[0] * amb + fill;
+    base_g[2] = job->sky_top[1] * amb + fill;
+    base_b[2] = job->sky_top[2] * amb + fill;
+    base_r[3] = job->sky_nad[0] * amb + fill;
+    base_g[3] = job->sky_nad[1] * amb + fill;
+    base_b[3] = job->sky_nad[2] * amb + fill;
+    base_r[4] = br; base_g[4] = bg; base_b[4] = bb;
+    base_r[5] = br; base_g[5] = bg; base_b[5] = bb;
+
+    for (u32 idx = job->start_idx; idx < job->end_idx; idx++)
+    {
+        u32 gx = idx & 7;
+        u32 gy = (idx >> 3) & 3;
+        u32 gz = (idx >> 5) & 7;
+
+        f32 px = ox + (f32)gx * sp;
+        f32 py = oy + (f32)gy * sp;
+        f32 pz = oz + (f32)gz * sp;
+
+        f32 fr[6];
+        f32 fg[6];
+        f32 fb[6];
+        for (u32 f = 0; f < 6; f++)
+        {
+            fr[f] = base_r[f];
+            fg[f] = base_g[f];
+            fb[f] = base_b[f];
+        }
+
+        // 1. Surfel bounce (shadowed sun diffuse bounce + emissive emitters)
+        for (u32 si = 0; si < scnt; si++)
+        {
+            gi_surfel_t *s = &surfels[si];
+            f32 vx = s->pos.x - px;
+            f32 vy = s->pos.y - py;
+            f32 vz = s->pos.z - pz;
+            f32 d2 = vx * vx + vy * vy + vz * vz;
+            if (d2 > 256.0f || d2 < 0.0001f)
+            {
+                continue;
+            }
+
+            f32 inv_d = 1.0f / sqrt_f32(d2);
+            f32 dx    = vx * inv_d;
+            f32 dy    = vy * inv_d;
+            f32 dz    = vz * inv_d;
+
+            // Surfel must face toward this probe (dir from surfel to probe is -dir)
+            f32 cos_s = -(s->normal.x * dx + s->normal.y * dy + s->normal.z * dz);
+            if (cos_s <= 0.001f)
+            {
+                continue;
+            }
+
+            f32 area = s->radius * s->radius;
+            f32 ff   = (area * cos_s) / (area + d2 + 0.35f);
+            if (s->is_emissive > 0.5f)
+            {
+                ff = ff * 1.35f;
+            }
+            if (ff > 0.85f)
+            {
+                ff = 0.85f;
+            }
+
+            f32 rr = s->rad_out.x * ff;
+            f32 rg = s->rad_out.y * ff;
+            f32 rb = s->rad_out.z * ff;
+
+            if (dx >= 0.0f)
+            {
+                fr[0] += rr * dx; fg[0] += rg * dx; fb[0] += rb * dx;
+            }
+            else
+            {
+                f32 adx = -dx;
+                fr[1] += rr * adx; fg[1] += rg * adx; fb[1] += rb * adx;
+            }
+            if (dy >= 0.0f)
+            {
+                fr[2] += rr * dy; fg[2] += rg * dy; fb[2] += rb * dy;
+            }
+            else
+            {
+                f32 ady = -dy;
+                fr[3] += rr * ady; fg[3] += rg * ady; fb[3] += rb * ady;
+            }
+            if (dz >= 0.0f)
+            {
+                fr[4] += rr * dz; fg[4] += rg * dz; fb[4] += rb * dz;
+            }
+            else
+            {
+                f32 adz = -dz;
+                fr[5] += rr * adz; fg[5] += rg * adz; fb[5] += rb * adz;
+            }
+        }
+
+        // 2. Dynamic point & spot lights injected directionally into Ambient Cube faces
+        for (u32 li = 0; li < lcnt; li++)
+        {
+            _gi_light_t *lt = &lights[li];
+            f32 vx = lt->pos[0] - px;
+            f32 vy = lt->pos[1] - py;
+            f32 vz = lt->pos[2] - pz;
+            f32 d2 = vx * vx + vy * vy + vz * vz;
+            f32 r2 = lt->radius * lt->radius;
+            if (d2 >= r2 || d2 < 0.0001f)
+            {
+                continue;
+            }
+
+            f32 dist  = sqrt_f32(d2);
+            f32 inv_d = 1.0f / dist;
+            f32 dx    = vx * inv_d;
+            f32 dy    = vy * inv_d;
+            f32 dz    = vz * inv_d;
+
+            f32 att = 1.0f - (dist / lt->radius);
+            att = att * att;
+            if (lt->type == SEA_LIGHT_SPOT)
+            {
+                f32 sc = -(lt->dir[0] * dx + lt->dir[1] * dy + lt->dir[2] * dz);
+                if (sc <= lt->spot_cos)
+                {
+                    continue;
+                }
+                f32 denom = 1.0f - lt->spot_cos;
+                if (denom > 0.0001f)
+                {
+                    f32 t = clamp_f32((sc - lt->spot_cos) / denom, 0.0f, 1.0f);
+                    att = att * t * t;
+                }
+            }
+
+            f32 rr = lt->rad[0] * att;
+            f32 rg = lt->rad[1] * att;
+            f32 rb = lt->rad[2] * att;
+
+            if (dx >= 0.0f)
+            {
+                fr[0] += rr * dx; fg[0] += rg * dx; fb[0] += rb * dx;
+            }
+            else
+            {
+                f32 adx = -dx;
+                fr[1] += rr * adx; fg[1] += rg * adx; fb[1] += rb * adx;
+            }
+            if (dy >= 0.0f)
+            {
+                fr[2] += rr * dy; fg[2] += rg * dy; fb[2] += rb * dy;
+            }
+            else
+            {
+                f32 ady = -dy;
+                fr[3] += rr * ady; fg[3] += rg * ady; fb[3] += rb * ady;
+            }
+            if (dz >= 0.0f)
+            {
+                fr[4] += rr * dz; fg[4] += rg * dz; fb[4] += rb * dz;
+            }
+            else
+            {
+                f32 adz = -dz;
+                fr[5] += rr * adz; fg[5] += rg * adz; fb[5] += rb * adz;
+            }
+        }
+
+        // 3. Temporal blend into raw_probes (a + (b - a) * alpha guarantees bit-exact static frames)
+        f32 alpha = (job->full_refresh != 0 || gi->cell_valid[idx] == 0) ? 1.0f : 0.35f;
+        gi_probe_t *rp = &gi->raw_probes[idx];
+        for (u32 f = 0; f < 6; f++)
+        {
+            f32 nr = clamp_f32(fr[f], 0.0f, 32.0f);
+            f32 ng = clamp_f32(fg[f], 0.0f, 32.0f);
+            f32 nb = clamp_f32(fb[f], 0.0f, 32.0f);
+            if (alpha >= 0.9999f)
+            {
+                rp->face[f].x = nr;
+                rp->face[f].y = ng;
+                rp->face[f].z = nb;
+            }
+            else
+            {
+                rp->face[f].x = rp->face[f].x + (nr - rp->face[f].x) * alpha;
+                rp->face[f].y = rp->face[f].y + (ng - rp->face[f].y) * alpha;
+                rp->face[f].z = rp->face[f].z + (nb - rp->face[f].z) * alpha;
+            }
+        }
+    }
+    return 1;
+}
+
+void _gi_diffuse_pass(gi_volume_t *gi)
+{
+    if (!gi)
+    {
+        return;
+    }
+
+    const f32 inv6 = 0.16666667f;
+    for (u32 gz = 0; gz < GI_GRID_Z; gz++)
+    {
+        u32 zm = (gz > 0) ? (gz - 1) : 0;
+        u32 zp = (gz + 1 < GI_GRID_Z) ? (gz + 1) : (GI_GRID_Z - 1);
+        for (u32 gy = 0; gy < GI_GRID_Y; gy++)
+        {
+            u32 ym = (gy > 0) ? (gy - 1) : 0;
+            u32 yp = (gy + 1 < GI_GRID_Y) ? (gy + 1) : (GI_GRID_Y - 1);
+            for (u32 gx = 0; gx < GI_GRID_X; gx++)
+            {
+                u32 xm = (gx > 0) ? (gx - 1) : 0;
+                u32 xp = (gx + 1 < GI_GRID_X) ? (gx + 1) : (GI_GRID_X - 1);
+
+                u32 ic  = (gz * 4 + gy) * 8 + gx;
+                u32 ixm = (gz * 4 + gy) * 8 + xm;
+                u32 ixp = (gz * 4 + gy) * 8 + xp;
+                u32 iym = (gz * 4 + ym) * 8 + gx;
+                u32 iyp = (gz * 4 + yp) * 8 + gx;
+                u32 izm = (zm * 4 + gy) * 8 + gx;
+                u32 izp = (zp * 4 + gy) * 8 + gx;
+
+                gi_probe_t *dst = &gi->probes[ic];
+                gi_probe_t *pc  = &gi->raw_probes[ic];
+                gi_probe_t *pxm = &gi->raw_probes[ixm];
+                gi_probe_t *pxp = &gi->raw_probes[ixp];
+                gi_probe_t *pym = &gi->raw_probes[iym];
+                gi_probe_t *pyp = &gi->raw_probes[iyp];
+                gi_probe_t *pzm = &gi->raw_probes[izm];
+                gi_probe_t *pzp = &gi->raw_probes[izp];
+
+                for (u32 f = 0; f < 6; f++)
+                {
+                    f32 nr = (pxm->face[f].x + pxp->face[f].x + pym->face[f].x +
+                              pyp->face[f].x + pzm->face[f].x + pzp->face[f].x) * inv6;
+                    f32 ng = (pxm->face[f].y + pxp->face[f].y + pym->face[f].y +
+                              pyp->face[f].y + pzm->face[f].y + pzp->face[f].y) * inv6;
+                    f32 nb = (pxm->face[f].z + pxp->face[f].z + pym->face[f].z +
+                              pyp->face[f].z + pzm->face[f].z + pzp->face[f].z) * inv6;
+
+                    dst->face[f].x = pc->face[f].x * 0.75f + nr * 0.25f;
+                    dst->face[f].y = pc->face[f].y * 0.75f + ng * 0.25f;
+                    dst->face[f].z = pc->face[f].z * 0.75f + nb * 0.25f;
+                }
+            }
+        }
+    }
+}
+
+//# Update the 8x4x8 dynamic GI Ambient Cube volume around the camera.
+//# Snaps grid origin to integer spacing multiples, preserves temporal history across shifts,
+//# integrates shadowed surfel bounce + emissives + dynamic lights in SMP-parallel jobs,
+//# and runs a 1-pass 6-neighbor spatial diffusion pass into gi->probes[256].
+void gi_update_volume(gi_volume_t *gi, gfx3d::frame_packet_t *frame,
+                      renderer_t *r, bool full_refresh)
+{
+    if (!gi || !frame)
+    {
+        return;
+    }
+    math_init_srgb_luts();
+
+    f32 sp = (gi->spacing >= 0.5f) ? gi->spacing : GI_DEFAULT_SPACING;
+    gi->spacing = sp;
+    gi->grid_x  = GI_GRID_X;
+    gi->grid_y  = GI_GRID_Y;
+    gi->grid_z  = GI_GRID_Z;
+    if (gi->bounce_gain <= 0.0f)
+    {
+        gi->bounce_gain = 1.0f;
+    }
+
+    // Detect abrupt lighting/scene-topology cuts (sky/ambient change or entity/light spawn/despawn)
+    // so stale history never ghosts across cuts, while smooth light/camera motion blends at 0.35f.
+    u64 cut_h = 14695981039346656037;
+    cut_h = (cut_h ^ (u64)frame->sky_top)     * 1099511628211;
+    cut_h = (cut_h ^ (u64)frame->sky_bot)     * 1099511628211;
+    cut_h = (cut_h ^ (u64)frame->sky_nadir)   * 1099511628211;
+    cut_h = (cut_h ^ (u64)frame->light_count) * 1099511628211;
+    cut_h = (cut_h ^ (u64)frame->draw_count)  * 1099511628211;
+    i32 amb_q = (i32)floor_f32(frame->ambient * 256.0f + 0.5f);
+    cut_h = (cut_h ^ (u64)(u32)amb_q)         * 1099511628211;
+    bool effective_full = full_refresh || (gi->initialized == 0) || (gi->scene_cut_hash != cut_h);
+    gi->scene_cut_hash  = cut_h;
+
+    // 1. World-snapped origin (integer multiples of spacing -> zero swimming / shimmering)
+    i32 new_ix = (i32)floor_f32(frame->cam_pos[0] / sp) - 3;
+    i32 new_iy = (i32)floor_f32(frame->cam_pos[1] / sp) - 1;
+    i32 new_iz = (i32)floor_f32(frame->cam_pos[2] / sp) - 3;
+
+    if (effective_full)
+    {
+        c::memset(&gi->cell_valid[0], 0, GI_PROBE_COUNT);
+    }
+    else if (new_ix != gi->grid_ix || new_iy != gi->grid_iy || new_iz != gi->grid_iz)
+    {
+        i32 dx = new_ix - gi->grid_ix;
+        i32 dy = new_iy - gi->grid_iy;
+        i32 dz = new_iz - gi->grid_iz;
+        for (i32 gz = 0; gz < (i32)GI_GRID_Z; gz++)
+        {
+            for (i32 gy = 0; gy < (i32)GI_GRID_Y; gy++)
+            {
+                for (i32 gx = 0; gx < (i32)GI_GRID_X; gx++)
+                {
+                    u32 dst_i = (u32)((gz * 4 + gy) * 8 + gx);
+                    i32 sx = gx + dx;
+                    i32 sy = gy + dy;
+                    i32 sz = gz + dz;
+                    if (sx >= 0 && sx < (i32)GI_GRID_X &&
+                        sy >= 0 && sy < (i32)GI_GRID_Y &&
+                        sz >= 0 && sz < (i32)GI_GRID_Z)
+                    {
+                        u32 src_i = (u32)((sz * 4 + sy) * 8 + sx);
+                        gi->shift_tmp[dst_i]  = gi->raw_probes[src_i];
+                        gi->cell_valid[dst_i] = 1;
+                    }
+                    else
+                    {
+                        c::memset((u8 *)&gi->shift_tmp[dst_i], 0, sizeof(gi_probe_t));
+                        gi->cell_valid[dst_i] = 0;
+                    }
+                }
+            }
+        }
+        c::memcpy((u8 *)&gi->raw_probes[0], (u8 *)&gi->shift_tmp[0],
+                  (u64)GI_PROBE_COUNT * sizeof(gi_probe_t));
+    }
+    else
+    {
+        c::memset(&gi->cell_valid[0], 1, GI_PROBE_COUNT);
+    }
+
+    gi->grid_ix   = new_ix;
+    gi->grid_iy   = new_iy;
+    gi->grid_iz   = new_iz;
+    gi->origin[0] = (f32)new_ix * sp;
+    gi->origin[1] = (f32)new_iy * sp;
+    gi->origin[2] = (f32)new_iz * sp;
+
+    // 2. Extract surfels and precompute shadowed direct sun bounce + emissive outgoing radiance
+    gi->surfel_count = gi_extract_surfels(frame, &gi->surfels[0], GI_MAX_SURFELS);
+
+    vec3_f32_t sdir = vec3_f32(frame->sun_dir[0], frame->sun_dir[1], frame->sun_dir[2]);
+    f32 slen = vec3_f32_length(sdir);
+    if (slen > 0.0001f)
+    {
+        sdir = vec3_f32_mul_scalar(sdir, 1.0f / slen);
+    }
+    else
+    {
+        sdir = vec3_f32(0.0f, 1.0f, 0.0f);
+    }
+    u32 scol  = (frame->sun_color != 0) ? frame->sun_color : 0xFFFFF4E0;
+    f32 sun_r = _math_srgb8_to_lin[(scol >> 16) & 0xFF] * frame->sun_strength;
+    f32 sun_g = _math_srgb8_to_lin[(scol >> 8)  & 0xFF] * frame->sun_strength;
+    f32 sun_b = _math_srgb8_to_lin[scol & 0xFF]         * frame->sun_strength;
+
+    u32 acnt = 0;
+    for (u32 si = 0; si < gi->surfel_count; si++)
+    {
+        gi_surfel_t *s = &gi->surfels[si];
+        f32 out_r = s->emissive_lin.x;
+        f32 out_g = s->emissive_lin.y;
+        f32 out_b = s->emissive_lin.z;
+
+        if (frame->sun_strength > 0.001f)
+        {
+            f32 ndl = s->normal.x * sdir.x + s->normal.y * sdir.y + s->normal.z * sdir.z;
+            if (ndl > 0.001f)
+            {
+                f32 vis = (r != (renderer_t *)(0))
+                        ? sw_shadow_test_world_point(r, frame, s->pos, s->normal)
+                        : 1.0f;
+                f32 k = ndl * vis * 0.22f;
+                out_r += sun_r * s->albedo_lin.x * k;
+                out_g += sun_g * s->albedo_lin.y * k;
+                out_b += sun_b * s->albedo_lin.z * k;
+            }
+        }
+
+        if (out_r > 0.001f || out_g > 0.001f || out_b > 0.001f)
+        {
+            s->rad_out = vec3_f32(out_r, out_g, out_b);
+            gi->active_surfels[acnt++] = *s;
+        }
+    }
+    gi->active_surfel_count = acnt;
+
+    // 3. Collect active dynamic point/spot lights into compact read-only array
+    _gi_light_t lights[GFX3D_MAX_FRAME_LIGHTS];
+    u32 lcnt = 0;
+    for (u32 li = 0; li < frame->light_count && li < GFX3D_MAX_FRAME_LIGHTS; li++)
+    {
+        gfx3d::frame_light_t *fl = &frame->lights[li];
+        if (fl->enabled == 0 || (fl->type != SEA_LIGHT_POINT && fl->type != SEA_LIGHT_SPOT) ||
+            fl->radius <= 0.001f || fl->intensity <= 0.001f)
+        {
+            continue;
+        }
+        _gi_light_t *dl = &lights[lcnt++];
+        dl->pos[0]   = fl->pos[0];
+        dl->pos[1]   = fl->pos[1];
+        dl->pos[2]   = fl->pos[2];
+        dl->radius   = fl->radius;
+        dl->dir[0]   = fl->dir[0];
+        dl->dir[1]   = fl->dir[1];
+        dl->dir[2]   = fl->dir[2];
+        dl->spot_cos = fl->spot_cos;
+        dl->rad[0]   = _math_srgb8_to_lin[(fl->color >> 16) & 0xFF] * fl->intensity * 0.45f;
+        dl->rad[1]   = _math_srgb8_to_lin[(fl->color >> 8)  & 0xFF] * fl->intensity * 0.45f;
+        dl->rad[2]   = _math_srgb8_to_lin[fl->color & 0xFF]         * fl->intensity * 0.45f;
+        dl->type     = fl->type;
+    }
+
+    // 4. Precompute linear sky hemisphere matching sw_pbr.mosl fallback exactly
+    f32 stop_r = _math_srgb8_to_lin[(frame->sky_top >> 16) & 0xFF];
+    f32 stop_g = _math_srgb8_to_lin[(frame->sky_top >> 8)  & 0xFF];
+    f32 stop_b = _math_srgb8_to_lin[frame->sky_top & 0xFF];
+    f32 sbot_r = _math_srgb8_to_lin[(frame->sky_bot >> 16) & 0xFF];
+    f32 sbot_g = _math_srgb8_to_lin[(frame->sky_bot >> 8)  & 0xFF];
+    f32 sbot_b = _math_srgb8_to_lin[frame->sky_bot & 0xFF];
+    f32 snad_r = _math_srgb8_to_lin[(frame->sky_nadir >> 16) & 0xFF] * 0.35f;
+    f32 snad_g = _math_srgb8_to_lin[(frame->sky_nadir >> 8)  & 0xFF] * 0.35f;
+    f32 snad_b = _math_srgb8_to_lin[frame->sky_nadir & 0xFF]         * 0.35f;
+    f32 amb    = (frame->ambient > 0.0001f) ? frame->ambient : 0.0f;
+    f32 fill   = amb * 0.20f;
+
+    // 5. SMP-parallel probe integration across 0..255 (bit-exact ST vs SMP parity)
+    u32 n_cpus = 1;
+    if (r != (renderer_t *)(0) && r->use_smp)
+    {
+        n_cpus = c::smp_online_cpus();
+        if (n_cpus < 1)
+        {
+            n_cpus = 1;
+        }
+        if (n_cpus > SEA_MAX_SMP_BANDS)
+        {
+            n_cpus = SEA_MAX_SMP_BANDS;
+        }
+    }
+
+    _gi_probe_job_t jobs[SEA_MAX_SMP_BANDS];
+    u8 *handles[SEA_MAX_SMP_BANDS];
+    for (u32 ci = 0; ci < n_cpus; ci++)
+    {
+        jobs[ci].gi           = gi;
+        jobs[ci].lights       = &lights[0];
+        jobs[ci].light_count  = lcnt;
+        jobs[ci].start_idx    = (ci * GI_PROBE_COUNT) / n_cpus;
+        jobs[ci].end_idx      = ((ci + 1) * GI_PROBE_COUNT) / n_cpus;
+        jobs[ci].full_refresh = effective_full ? 1 : 0;
+        jobs[ci].sky_top[0]   = stop_r; jobs[ci].sky_top[1] = stop_g; jobs[ci].sky_top[2] = stop_b;
+        jobs[ci].sky_bot[0]   = sbot_r; jobs[ci].sky_bot[1] = sbot_g; jobs[ci].sky_bot[2] = sbot_b;
+        jobs[ci].sky_nad[0]   = snad_r; jobs[ci].sky_nad[1] = snad_g; jobs[ci].sky_nad[2] = snad_b;
+        jobs[ci].ambient      = amb;
+        jobs[ci].fill_val     = fill;
+        handles[ci]           = (u8 *)(0);
+    }
+
+    for (u32 ci = 1; ci < n_cpus; ci++)
+    {
+        if (jobs[ci].start_idx < jobs[ci].end_idx)
+        {
+            handles[ci] = c::job_submit((u8)ci, (u8 *)&_gi_probe_worker, (u8 *)&jobs[ci]);
+        }
+    }
+    if (jobs[0].start_idx < jobs[0].end_idx)
+    {
+        _gi_probe_worker((u8 *)&jobs[0]);
+    }
+    for (u32 ci = 1; ci < n_cpus; ci++)
+    {
+        if (handles[ci] != (u8 *)(0))
+        {
+            c::job_wait(handles[ci]);
+        }
+    }
+
+    // 6. Single-pass 6-neighbor spatial diffusion (raw_probes -> probes)
+    _gi_diffuse_pass(gi);
+
+    gi->initialized = 1;
+    gi->frame_tick++;
+}
+
+/* ---- 4. Trilinear 8-Probe Ambient Cube Sampling ---- */
+
+vec3_f32_t _gi_eval_probe_ambient_cube(gi_probe_t *pr, f32 nx2, f32 ny2, f32 nz2,
+                                       u32 fx, u32 fy, u32 fz)
+{
+    f32 r = pr->face[fx].x * nx2 + pr->face[fy].x * ny2 + pr->face[fz].x * nz2;
+    f32 g = pr->face[fx].y * nx2 + pr->face[fy].y * ny2 + pr->face[fz].y * nz2;
+    f32 b = pr->face[fx].z * nx2 + pr->face[fy].z * ny2 + pr->face[fz].z * nz2;
+    return vec3_f32(r, g, b);
+}
+
+//# Sample smooth linear diffuse irradiance at (world_pos, normal) from the 8x4x8 probe grid.
+//# Trilinearly blends 8 enclosing probes (strictly clamped to [0..7, 0..3, 0..7]) using
+//# the 6-face Ambient Cube basis: nx^2*face[+-x] + ny^2*face[+-y] + nz^2*face[+-z].
+vec3_f32_t gi_sample_irradiance(gi_volume_t *gi, vec3_f32_t world_pos, vec3_f32_t normal)
+{
+    if (!gi || gi->initialized == 0 || gi->spacing <= 0.001f)
+    {
+        return vec3_f32(0.0f, 0.0f, 0.0f);
+    }
+
+    f32 inv_sp = 1.0f / gi->spacing;
+    f32 gx = clamp_f32((world_pos.x - gi->origin[0]) * inv_sp, 0.0f, (f32)(GI_GRID_X - 1));
+    f32 gy = clamp_f32((world_pos.y - gi->origin[1]) * inv_sp, 0.0f, (f32)(GI_GRID_Y - 1));
+    f32 gz = clamp_f32((world_pos.z - gi->origin[2]) * inv_sp, 0.0f, (f32)(GI_GRID_Z - 1));
+
+    i32 x0 = (i32)floor_f32(gx);
+    i32 y0 = (i32)floor_f32(gy);
+    i32 z0 = (i32)floor_f32(gz);
+    if (x0 < 0)
+    {
+        x0 = 0;
+    }
+    if (y0 < 0)
+    {
+        y0 = 0;
+    }
+    if (z0 < 0)
+    {
+        z0 = 0;
+    }
+    if (x0 >= (i32)GI_GRID_X)
+    {
+        x0 = (i32)GI_GRID_X - 1;
+    }
+    if (y0 >= (i32)GI_GRID_Y)
+    {
+        y0 = (i32)GI_GRID_Y - 1;
+    }
+    if (z0 >= (i32)GI_GRID_Z)
+    {
+        z0 = (i32)GI_GRID_Z - 1;
+    }
+
+    i32 x1 = (x0 + 1 < (i32)GI_GRID_X) ? (x0 + 1) : x0;
+    i32 y1 = (y0 + 1 < (i32)GI_GRID_Y) ? (y0 + 1) : y0;
+    i32 z1 = (z0 + 1 < (i32)GI_GRID_Z) ? (z0 + 1) : z0;
+
+    f32 tx = clamp_f32(gx - (f32)x0, 0.0f, 1.0f);
+    f32 ty = clamp_f32(gy - (f32)y0, 0.0f, 1.0f);
+    f32 tz = clamp_f32(gz - (f32)z0, 0.0f, 1.0f);
+
+    f32 nx2 = normal.x * normal.x;
+    f32 ny2 = normal.y * normal.y;
+    f32 nz2 = normal.z * normal.z;
+    u32 fx  = (normal.x >= 0.0f) ? 0 : 1;
+    u32 fy  = (normal.y >= 0.0f) ? 2 : 3;
+    u32 fz  = (normal.z >= 0.0f) ? 4 : 5;
+
+    u32 i000 = (u32)((z0 * 4 + y0) * 8 + x0);
+    u32 i100 = (u32)((z0 * 4 + y0) * 8 + x1);
+    u32 i010 = (u32)((z0 * 4 + y1) * 8 + x0);
+    u32 i110 = (u32)((z0 * 4 + y1) * 8 + x1);
+    u32 i001 = (u32)((z1 * 4 + y0) * 8 + x0);
+    u32 i101 = (u32)((z1 * 4 + y0) * 8 + x1);
+    u32 i011 = (u32)((z1 * 4 + y1) * 8 + x0);
+    u32 i111 = (u32)((z1 * 4 + y1) * 8 + x1);
+
+    vec3_f32_t c000 = _gi_eval_probe_ambient_cube(&gi->probes[i000], nx2, ny2, nz2, fx, fy, fz);
+    vec3_f32_t c100 = _gi_eval_probe_ambient_cube(&gi->probes[i100], nx2, ny2, nz2, fx, fy, fz);
+    vec3_f32_t c010 = _gi_eval_probe_ambient_cube(&gi->probes[i010], nx2, ny2, nz2, fx, fy, fz);
+    vec3_f32_t c110 = _gi_eval_probe_ambient_cube(&gi->probes[i110], nx2, ny2, nz2, fx, fy, fz);
+    vec3_f32_t c001 = _gi_eval_probe_ambient_cube(&gi->probes[i001], nx2, ny2, nz2, fx, fy, fz);
+    vec3_f32_t c101 = _gi_eval_probe_ambient_cube(&gi->probes[i101], nx2, ny2, nz2, fx, fy, fz);
+    vec3_f32_t c011 = _gi_eval_probe_ambient_cube(&gi->probes[i011], nx2, ny2, nz2, fx, fy, fz);
+    vec3_f32_t c111 = _gi_eval_probe_ambient_cube(&gi->probes[i111], nx2, ny2, nz2, fx, fy, fz);
+
+    f32 omx = 1.0f - tx;
+    f32 omy = 1.0f - ty;
+    f32 omz = 1.0f - tz;
+
+    f32 w000 = omx * omy * omz;
+    f32 w100 = tx  * omy * omz;
+    f32 w010 = omx * ty  * omz;
+    f32 w110 = tx  * ty  * omz;
+    f32 w001 = omx * omy * tz;
+    f32 w101 = tx  * omy * tz;
+    f32 w011 = omx * ty  * tz;
+    f32 w111 = tx  * ty  * tz;
+
+    f32 gain = (gi->bounce_gain > 0.0f) ? gi->bounce_gain : 1.0f;
+    f32 r = (c000.x * w000 + c100.x * w100 + c010.x * w010 + c110.x * w110 +
+             c001.x * w001 + c101.x * w101 + c011.x * w011 + c111.x * w111) * gain;
+    f32 g = (c000.y * w000 + c100.y * w100 + c010.y * w010 + c110.y * w110 +
+             c001.y * w001 + c101.y * w101 + c011.y * w011 + c111.y * w111) * gain;
+    f32 b = (c000.z * w000 + c100.z * w100 + c010.z * w010 + c110.z * w110 +
+             c001.z * w001 + c101.z * w101 + c011.z * w011 + c111.z * w111) * gain;
+    return vec3_f32(r, g, b);
+}
+
+/* ---- 5. Dynamic 64x64 Octahedral Environment Map & Glossy-to-Rough Sampling ---- */
+
+u64 _gi_fnv_u32(u64 h, u32 v)
+{
+    h = h ^ (u64)v;
+    return h * 1099511628211;
+}
+
+u64 _gi_fnv_f32_q(u64 h, f32 v)
+{
+    i32 q = (i32)floor_f32(v * 256.0f + 0.5f);
+    return _gi_fnv_u32(h, (u32)q);
+}
+
+void _env_build_rough_mip(env_map_t *env)
+{
+    // 1. 2x2 box downsample 64x64 -> 32x32 into rough_pixels
+    for (u32 y = 0; y < GI_ENV_ROUGH_SIZE; y++)
+    {
+        u32 sy0 = y * 2;
+        u32 sy1 = sy0 + 1;
+        for (u32 x = 0; x < GI_ENV_ROUGH_SIZE; x++)
+        {
+            u32 sx0 = x * 2;
+            u32 sx1 = sx0 + 1;
+            u32 o00 = (sy0 * GI_ENV_SIZE + sx0) * 4;
+            u32 o10 = (sy0 * GI_ENV_SIZE + sx1) * 4;
+            u32 o01 = (sy1 * GI_ENV_SIZE + sx0) * 4;
+            u32 o11 = (sy1 * GI_ENV_SIZE + sx1) * 4;
+            u32 od  = (y * GI_ENV_ROUGH_SIZE + x) * 4;
+
+            env->rough_pixels[od + 0] = (env->pixels[o00 + 0] + env->pixels[o10 + 0] +
+                                         env->pixels[o01 + 0] + env->pixels[o11 + 0]) * 0.25f;
+            env->rough_pixels[od + 1] = (env->pixels[o00 + 1] + env->pixels[o10 + 1] +
+                                         env->pixels[o01 + 1] + env->pixels[o11 + 1]) * 0.25f;
+            env->rough_pixels[od + 2] = (env->pixels[o00 + 2] + env->pixels[o10 + 2] +
+                                         env->pixels[o01 + 2] + env->pixels[o11 + 2]) * 0.25f;
+            env->rough_pixels[od + 3] = 1.0f;
+        }
+    }
+
+    // 2. Separable 5-tap Gaussian-like blur ([1, 4, 6, 4, 1] / 16) H then V for smooth rough cone
+    f32 k[5];
+    k[0] = 0.0625f;
+    k[1] = 0.2500f;
+    k[2] = 0.3750f;
+    k[3] = 0.2500f;
+    k[4] = 0.0625f;
+    i32 lim = (i32)GI_ENV_ROUGH_SIZE - 1;
+
+    for (u32 pass = 0; pass < 2; pass++)
+    {
+        for (i32 y = 0; y < (i32)GI_ENV_ROUGH_SIZE; y++)
+        {
+            for (i32 x = 0; x < (i32)GI_ENV_ROUGH_SIZE; x++)
+            {
+                f32 ar = 0.0f;
+                f32 ag = 0.0f;
+                f32 ab = 0.0f;
+                for (i32 t = -2; t <= 2; t++)
+                {
+                    i32 tx = x + t;
+                    if (tx < 0)
+                    {
+                        tx = 0;
+                    }
+                    if (tx > lim)
+                    {
+                        tx = lim;
+                    }
+                    u32 oi = (u32)(y * (i32)GI_ENV_ROUGH_SIZE + tx) * 4;
+                    f32 w  = k[t + 2];
+                    ar += env->rough_pixels[oi + 0] * w;
+                    ag += env->rough_pixels[oi + 1] * w;
+                    ab += env->rough_pixels[oi + 2] * w;
+                }
+                u32 od = (u32)(y * (i32)GI_ENV_ROUGH_SIZE + x) * 4;
+                env->blur_tmp[od + 0] = ar;
+                env->blur_tmp[od + 1] = ag;
+                env->blur_tmp[od + 2] = ab;
+                env->blur_tmp[od + 3] = 1.0f;
+            }
+        }
+        for (i32 y = 0; y < (i32)GI_ENV_ROUGH_SIZE; y++)
+        {
+            for (i32 x = 0; x < (i32)GI_ENV_ROUGH_SIZE; x++)
+            {
+                f32 ar = 0.0f;
+                f32 ag = 0.0f;
+                f32 ab = 0.0f;
+                for (i32 t = -2; t <= 2; t++)
+                {
+                    i32 ty = y + t;
+                    if (ty < 0)
+                    {
+                        ty = 0;
+                    }
+                    if (ty > lim)
+                    {
+                        ty = lim;
+                    }
+                    u32 oi = (u32)(ty * (i32)GI_ENV_ROUGH_SIZE + x) * 4;
+                    f32 w  = k[t + 2];
+                    ar += env->blur_tmp[oi + 0] * w;
+                    ag += env->blur_tmp[oi + 1] * w;
+                    ab += env->blur_tmp[oi + 2] * w;
+                }
+                u32 od = (u32)(y * (i32)GI_ENV_ROUGH_SIZE + x) * 4;
+                env->rough_pixels[od + 0] = ar;
+                env->rough_pixels[od + 1] = ag;
+                env->rough_pixels[od + 2] = ab;
+                env->rough_pixels[od + 3] = 1.0f;
+            }
+        }
+    }
+}
+
+//# Rebuild the 64x64 linear octahedral environment map + 32x32 rough mip whenever sky, sun,
+//# or average GI ground bounce changes. Skips work completely when state_hash is unchanged.
+void env_map_update(env_map_t *env, gfx3d::frame_packet_t *frame, gi_volume_t *gi)
+{
+    if (!env || !frame)
+    {
+        return;
+    }
+    math_init_srgb_luts();
+    env->size = GI_ENV_SIZE;
+
+    // Sample average ground bounce from central GI probes (if available)
+    f32 gb_r = 0.0f;
+    f32 gb_g = 0.0f;
+    f32 gb_b = 0.0f;
+    if (gi != (gi_volume_t *)(0) && gi->initialized != 0)
+    {
+        // Average 4 center probes around camera (gx=3..4, gy=1, gz=3..4) -Y/+Y ground bounce
+        u32 cidx[4];
+        cidx[0] = (3 * 4 + 1) * 8 + 3;
+        cidx[1] = (3 * 4 + 1) * 8 + 4;
+        cidx[2] = (4 * 4 + 1) * 8 + 3;
+        cidx[3] = (4 * 4 + 1) * 8 + 4;
+        for (u32 k = 0; k < 4; k++)
+        {
+            gi_probe_t *cp = &gi->probes[cidx[k]];
+            gb_r += cp->face[3].x;
+            gb_g += cp->face[3].y;
+            gb_b += cp->face[3].z;
+        }
+        gb_r = gb_r * 0.125f;
+        gb_g = gb_g * 0.125f;
+        gb_b = gb_b * 0.125f;
+    }
+
+    u32 scol = (frame->sun_color != 0) ? frame->sun_color : 0xFFFFF4E0;
+    u64 h = 14695981039346656037;
+    h = _gi_fnv_u32(h, frame->sky_top);
+    h = _gi_fnv_u32(h, frame->sky_bot);
+    h = _gi_fnv_u32(h, frame->sky_nadir);
+    h = _gi_fnv_u32(h, scol);
+    h = _gi_fnv_u32(h, (u32)frame->has_sky_state);
+    h = _gi_fnv_f32_q(h, frame->sun_dir[0]);
+    h = _gi_fnv_f32_q(h, frame->sun_dir[1]);
+    h = _gi_fnv_f32_q(h, frame->sun_dir[2]);
+    h = _gi_fnv_f32_q(h, frame->sun_strength);
+    h = _gi_fnv_f32_q(h, gb_r);
+    h = _gi_fnv_f32_q(h, gb_g);
+    h = _gi_fnv_f32_q(h, gb_b);
+
+    if (env->dirty == 0 && env->version != 0 && env->state_hash == h)
+    {
+        return;
+    }
+
+    f32 top_r = _math_srgb8_to_lin[(frame->sky_top >> 16) & 0xFF];
+    f32 top_g = _math_srgb8_to_lin[(frame->sky_top >> 8)  & 0xFF];
+    f32 top_b = _math_srgb8_to_lin[frame->sky_top & 0xFF];
+    f32 bot_r = _math_srgb8_to_lin[(frame->sky_bot >> 16) & 0xFF];
+    f32 bot_g = _math_srgb8_to_lin[(frame->sky_bot >> 8)  & 0xFF];
+    f32 bot_b = _math_srgb8_to_lin[frame->sky_bot & 0xFF];
+    f32 nad_r = _math_srgb8_to_lin[(frame->sky_nadir >> 16) & 0xFF] * 0.35f + gb_r;
+    f32 nad_g = _math_srgb8_to_lin[(frame->sky_nadir >> 8)  & 0xFF] * 0.35f + gb_g;
+    f32 nad_b = _math_srgb8_to_lin[frame->sky_nadir & 0xFF]         * 0.35f + gb_b;
+
+    vec3_f32_t sdir = vec3_f32(frame->sun_dir[0], frame->sun_dir[1], frame->sun_dir[2]);
+    f32 slen = vec3_f32_length(sdir);
+    if (slen > 0.0001f)
+    {
+        sdir = vec3_f32_mul_scalar(sdir, 1.0f / slen);
+    }
+    else
+    {
+        sdir = vec3_f32(0.45f, 0.80f, 0.35f);
+    }
+
+    f32 sun_r = _math_srgb8_to_lin[(scol >> 16) & 0xFF] * frame->sun_strength;
+    f32 sun_g = _math_srgb8_to_lin[(scol >> 8)  & 0xFF] * frame->sun_strength;
+    f32 sun_b = _math_srgb8_to_lin[scol & 0xFF]         * frame->sun_strength;
+    bool draw_sun = (frame->sun_strength > 0.05f &&
+                     (frame->has_sky_state != 0 ||
+                      (frame->sky_top & 0x00FFFFFF) != 0 ||
+                      (frame->sky_bot & 0x00FFFFFF) != 0));
+
+    f32 inv_sz = 1.0f / (f32)GI_ENV_SIZE;
+    for (u32 y = 0; y < GI_ENV_SIZE; y++)
+    {
+        f32 v = ((f32)y + 0.5f) * inv_sz;
+        for (u32 x = 0; x < GI_ENV_SIZE; x++)
+        {
+            f32 u = ((f32)x + 0.5f) * inv_sz;
+            vec3_f32_t d = oct_decode(u, v);
+
+            f32 sr = bot_r;
+            f32 sg = bot_g;
+            f32 sb = bot_b;
+            if (d.y >= 0.0f)
+            {
+                f32 t_up = sqrt_f32(clamp_f32(d.y, 0.0f, 1.0f));
+                sr = sr + (top_r - sr) * t_up;
+                sg = sg + (top_g - sg) * t_up;
+                sb = sb + (top_b - sb) * t_up;
+            }
+            else
+            {
+                f32 t_dn = clamp_f32(-d.y * 1.4f, 0.0f, 1.0f);
+                sr = sr + (nad_r - sr) * t_dn;
+                sg = sg + (nad_g - sg) * t_dn;
+                sb = sb + (nad_b - sb) * t_dn;
+            }
+
+            if (draw_sun)
+            {
+                f32 sd = d.x * sdir.x + d.y * sdir.y + d.z * sdir.z;
+                if (sd > 0.0f)
+                {
+                    f32 s2 = sd * sd;
+                    f32 s4 = s2 * s2;
+                    f32 s8 = s4 * s4;
+                    f32 halo = s8 * s8 * 0.45f;
+                    f32 disc = (sd > 0.990f) ? 3.0f : 0.0f;
+                    f32 gain = halo + disc;
+                    sr += sun_r * gain;
+                    sg += sun_g * gain;
+                    sb += sun_b * gain;
+                }
+            }
+
+            u32 o = (y * GI_ENV_SIZE + x) * 4;
+            env->pixels[o + 0] = clamp_f32(sr, 0.0f, 65504.0f);
+            env->pixels[o + 1] = clamp_f32(sg, 0.0f, 65504.0f);
+            env->pixels[o + 2] = clamp_f32(sb, 0.0f, 65504.0f);
+            env->pixels[o + 3] = 1.0f;
+        }
+    }
+
+    _env_build_rough_mip(env);
+    env->state_hash = h;
+    env->dirty      = 0;
+    env->version++;
+}
+
+vec3_f32_t _env_bilerp_rgba(f32 *buf, u32 dim, f32 u, f32 v)
+{
+    f32 sx = clamp_f32(u, 0.0f, 1.0f) * (f32)dim - 0.5f;
+    f32 sy = clamp_f32(v, 0.0f, 1.0f) * (f32)dim - 0.5f;
+    i32 lim = (i32)dim - 1;
+
+    i32 x0 = (i32)floor_f32(sx);
+    i32 y0 = (i32)floor_f32(sy);
+    f32 fx = clamp_f32(sx - (f32)x0, 0.0f, 1.0f);
+    f32 fy = clamp_f32(sy - (f32)y0, 0.0f, 1.0f);
+
+    i32 x1 = x0 + 1;
+    i32 y1 = y0 + 1;
+    if (x0 < 0)
+    {
+        x0 = 0;
+    }
+    if (y0 < 0)
+    {
+        y0 = 0;
+    }
+    if (x1 < 0)
+    {
+        x1 = 0;
+    }
+    if (y1 < 0)
+    {
+        y1 = 0;
+    }
+    if (x0 > lim)
+    {
+        x0 = lim;
+    }
+    if (y0 > lim)
+    {
+        y0 = lim;
+    }
+    if (x1 > lim)
+    {
+        x1 = lim;
+    }
+    if (y1 > lim)
+    {
+        y1 = lim;
+    }
+
+    u32 o00 = ((u32)y0 * dim + (u32)x0) * 4;
+    u32 o10 = ((u32)y0 * dim + (u32)x1) * 4;
+    u32 o01 = ((u32)y1 * dim + (u32)x0) * 4;
+    u32 o11 = ((u32)y1 * dim + (u32)x1) * 4;
+
+    f32 w00 = (1.0f - fx) * (1.0f - fy);
+    f32 w10 = fx          * (1.0f - fy);
+    f32 w01 = (1.0f - fx) * fy;
+    f32 w11 = fx          * fy;
+
+    f32 r = buf[o00 + 0] * w00 + buf[o10 + 0] * w10 + buf[o01 + 0] * w01 + buf[o11 + 0] * w11;
+    f32 g = buf[o00 + 1] * w00 + buf[o10 + 1] * w10 + buf[o01 + 1] * w01 + buf[o11 + 1] * w11;
+    f32 b = buf[o00 + 2] * w00 + buf[o10 + 2] * w10 + buf[o01 + 2] * w01 + buf[o11 + 2] * w11;
+    return vec3_f32(r, g, b);
+}
+
+//# Sample linear HDR reflection radiance from the 64x64 octahedral env map, blending
+//# smoothly from crisp specular (roughness=0) to blurred rough mip (roughness=1).
+vec3_f32_t env_map_sample(env_map_t *env, vec3_f32_t reflect_dir, f32 roughness)
+{
+    if (!env || env->size == 0)
+    {
+        return vec3_f32(0.0f, 0.0f, 0.0f);
+    }
+
+    f32 u = 0.5f;
+    f32 v = 0.5f;
+    oct_encode(reflect_dir, &u, &v);
+
+    f32 r_clamped = clamp_f32(roughness, 0.0f, 1.0f);
+    f32 r2        = r_clamped * r_clamped;
+
+    vec3_f32_t crisp = _env_bilerp_rgba(&env->pixels[0], GI_ENV_SIZE, u, v);
+    if (r2 < 0.005f)
+    {
+        return crisp;
+    }
+    vec3_f32_t rough = _env_bilerp_rgba(&env->rough_pixels[0], GI_ENV_ROUGH_SIZE, u, v);
+    return vec3_f32(crisp.x + (rough.x - crisp.x) * r2,
+                    crisp.y + (rough.y - crisp.y) * r2,
+                    crisp.z + (rough.z - crisp.z) * r2);
+}
+
+/* ---- 6. Lazy Renderer Ownership, Shared GFX3D_PASS_GI_UPDATE & P09 Hooks ---- */
+
+void _sw_gi_free_cb(u8 *r_raw)
+{
+    renderer_t *r = (renderer_t *)r_raw;
+    if (!r)
+    {
+        return;
+    }
+    if (r->sw_gi_ptr != (u8 *)(0))
+    {
+        c::free(r->sw_gi_ptr);
+        r->sw_gi_ptr = (u8 *)(0);
+    }
+    if (r->sw_env_ptr != (u8 *)(0))
+    {
+        c::free(r->sw_env_ptr);
+        r->sw_env_ptr = (u8 *)(0);
+    }
+    r->frame_pkt.gi_vol_ptr  = (u8 *)(0);
+    r->frame_pkt.env_map_ptr = (u8 *)(0);
+}
+
+bool _sw_gi_ensure_alloc(renderer_t *r)
+{
+    if (!r)
+    {
+        return false;
+    }
+    if (r->sw_gi_ptr == (u8 *)(0))
+    {
+        gi_volume_t *gi = (gi_volume_t *)c::calloc(1, sizeof(gi_volume_t));
+        if (!gi)
+        {
+            return false;
+        }
+        gi->spacing     = GI_DEFAULT_SPACING;
+        gi->grid_x      = GI_GRID_X;
+        gi->grid_y      = GI_GRID_Y;
+        gi->grid_z      = GI_GRID_Z;
+        gi->bounce_gain = 1.0f;
+        r->sw_gi_ptr    = (u8 *)gi;
+    }
+    if (r->sw_env_ptr == (u8 *)(0))
+    {
+        env_map_t *env = (env_map_t *)c::calloc(1, sizeof(env_map_t));
+        if (!env)
+        {
+            if (r->sw_gi_ptr != (u8 *)(0))
+            {
+                c::free(r->sw_gi_ptr);
+                r->sw_gi_ptr = (u8 *)(0);
+            }
+            return false;
+        }
+        env->size     = GI_ENV_SIZE;
+        env->dirty    = 1;
+        r->sw_env_ptr = (u8 *)env;
+    }
+    r->sw_gi_free_fn = (u8 *)&_sw_gi_free_cb;
+    return true;
+}
+
+//# Shared GFX3D_PASS_GI_UPDATE pass callback running ONCE per frame for BOTH CPU-SW & HD520-3D.
+//# Lazily allocates gi_volume_t + env_map_t ONLY when enabled, updates probes & octahedral env,
+//# and publishes frame->gi_vol_ptr & frame->env_map_ptr before GFX3D_PASS_OPAQUE executes.
+void sw_gi_pass_update(u8 *user, gfx3d::ctx_t *ctx, gfx3d::pipeline_desc_t *pipe,
+                       gfx3d::pass_desc_t *pass, gfx3d::frame_packet_t *frame)
+{
+    renderer_t *r = (renderer_t *)user;
+    if (!r || !frame)
+    {
+        return;
+    }
+    if (!_sw_gi_ensure_alloc(r))
+    {
+        return;
+    }
+
+    gi_volume_t *gi  = (gi_volume_t *)r->sw_gi_ptr;
+    env_map_t   *env = (env_map_t *)r->sw_env_ptr;
+
+    if (pass != (gfx3d::pass_desc_t *)(0))
+    {
+        if (pass->param0 >= 0.5f)
+        {
+            gi->spacing = pass->param0;
+        }
+        if (pass->param1 > 0.0f)
+        {
+            gi->bounce_gain = pass->param1;
+        }
+    }
+
+    bool full_ref = (gi->initialized == 0);
+    gi_update_volume(gi, frame, r, full_ref);
+    env_map_update(env, frame, gi);
+
+    frame->gi_vol_ptr  = r->sw_gi_ptr;
+    frame->env_map_ptr = r->sw_env_ptr;
+}
+
+//# P09 pointer-only GI irradiance sampling callback bound to renderer_t::sw_gi_sample_fn.
+void sw_gi_sample_hook(u8 *gi_ptr, f32 *wpos3, f32 *wn3, f32 *out_rgb3)
+{
+    if (!out_rgb3)
+    {
+        return;
+    }
+    if (!gi_ptr || !wpos3 || !wn3)
+    {
+        out_rgb3[0] = 0.0f;
+        out_rgb3[1] = 0.0f;
+        out_rgb3[2] = 0.0f;
+        return;
+    }
+    vec3_f32_t irr = gi_sample_irradiance((gi_volume_t *)gi_ptr,
+                                          vec3_f32(wpos3[0], wpos3[1], wpos3[2]),
+                                          vec3_f32(wn3[0], wn3[1], wn3[2]));
+    out_rgb3[0] = irr.x;
+    out_rgb3[1] = irr.y;
+    out_rgb3[2] = irr.z;
+}
+
+//# P09 pointer-only octahedral environment sampling callback bound to renderer_t::sw_env_sample_fn.
+void sw_env_sample_hook(u8 *env_ptr, f32 *rdir3, f32 *rough_in, f32 *out_rgb3)
+{
+    if (!out_rgb3)
+    {
+        return;
+    }
+    if (!env_ptr || !rdir3 || !rough_in)
+    {
+        out_rgb3[0] = 0.0f;
+        out_rgb3[1] = 0.0f;
+        out_rgb3[2] = 0.0f;
+        return;
+    }
+    vec3_f32_t col = env_map_sample((env_map_t *)env_ptr,
+                                    vec3_f32(rdir3[0], rdir3[1], rdir3[2]),
+                                    *rough_in);
+    out_rgb3[0] = col.x;
+    out_rgb3[1] = col.y;
+    out_rgb3[2] = col.z;
+}
+
+//# Auto-bind shared Dynamic GI pass & CPU-SW GI/env hooks into sea::raster.mosl.
+void sw_gi_bind_default_hooks()
+{
+    sw_gi_set_hooks((u8 *)&sw_gi_pass_update,
+                    (u8 *)&sw_gi_sample_hook,
+                    (u8 *)&sw_env_sample_hook);
+}
+
+sw_gi_bind_default_hooks();
+
+} // namespace sea
+
+#endif

@@ -38,7 +38,20 @@ struct sky_state_t {
     f32        ambient;
     f32        star_alpha;
     u64        star_seed;
+    f32        sun_crack_amount;  /* 0.0f = intact sun, 0.01f..1.0f = porcelain fissure across solar disc */
+    f32        eclipse_factor;    /* 0.0f = normal sky, 0.01f..1.0f = bruised eclipse atmosphere & occluder */
 };
+
+//# Zero-initialize a sky_state_t cleanly (defaults sun_crack_amount & eclipse_factor to 0).
+void sky_init(sky_state_t *sky)
+{
+    if (!sky)
+    {
+        return;
+    }
+    c::memset((u8 *)sky, 0, sizeof(sky_state_t));
+    sky->star_seed = 0x57A25EED12345678;
+}
 
 /* ---- Time-of-Day Clock ---- */
 
@@ -235,6 +248,25 @@ void sky_eval_clock(sky_state_t *sky, clock_t *clk)
 
     sky->sun_color  = (elev < 0.25f) ? gfx_rgb(255, 190, 110) : gfx_rgb(255, 248, 224);
     sky->moon_color = gfx_rgb(210, 224, 248);
+
+    f32 ecl = clamp_f32(sky->eclipse_factor, 0.0f, 1.0f);
+    if (ecl > 0.001f)
+    {
+        u32 ecl_zen = gfx_rgb(16,  11,  36);
+        u32 ecl_hor = gfx_rgb(104, 62,  102);
+        u32 ecl_nad = gfx_rgb(26,  16,  38);
+        u32 ecl_fog = gfx_rgb(66,  42,  76);
+        u32 ecl_sun = gfx_rgb(255, 226, 176);
+
+        sky->zenith_color  = _sky_lerp_col(sky->zenith_color,  ecl_zen, ecl);
+        sky->horizon_color = _sky_lerp_col(sky->horizon_color, ecl_hor, ecl);
+        sky->nadir_color   = _sky_lerp_col(sky->nadir_color,   ecl_nad, ecl);
+        sky->fog_color     = _sky_lerp_col(sky->fog_color,     ecl_fog, ecl);
+        sky->sun_color     = _sky_lerp_col(sky->sun_color,     ecl_sun, ecl);
+        sky->sun_strength  = sky->sun_strength * (1.0f - ecl * 0.65f);
+        sky->ambient       = sky->ambient * (1.0f - ecl * 0.40f);
+        sky->star_alpha    = clamp_f32(sky->star_alpha + ecl * 0.85f, 0.0f, 1.0f);
+    }
 }
 
 //# Apply evaluated sky_state_t palette, sun direction, ambient, and fog to a world_t.
@@ -256,7 +288,7 @@ void sky_apply_to_world(sky_state_t *sky, world_t *w)
 /* ---- Pitch-Aware Sky Dome Renderer (Gradient + Sun/Moon Discs + Night Stars) ---- */
 
 void _sky_draw_disc(renderer_t *r, gfx_camera_f32_t *cam, vec3_f32_t dir,
-                    f32 angular_rad, u32 core_col, u32 halo_col)
+                    f32 angular_rad, u32 core_col, u32 halo_col, bool depth_test = false)
 {
     if (dir.y < -0.15f)
     {
@@ -319,24 +351,29 @@ void _sky_draw_disc(renderer_t *r, gfx_camera_f32_t *cam, vec3_f32_t dir,
         u64 row = (u64)py * (u64)r->w;
         for (i32 px = ix0; px <= ix1; px++)
         {
+            u64 pidx = row + (u64)px;
+            if (depth_test && r->depth_buf != (f32 *)(0) && r->depth_buf[pidx] > 0.0001f)
+            {
+                continue;
+            }
             f32 dx  = ((f32)px + 0.5f) - sx;
             f32 dsq = dx * dx + dy * dy;
             if (dsq <= core_sq)
             {
-                r->color_buf[row + (u64)px] = core_col;
+                r->color_buf[pidx] = core_col;
             }
             else if (dsq <= halo_sq)
             {
                 f32 d = sqrt_f32(dsq);
                 f32 fall = 1.0f - (d - px_rad) / (halo_rad - px_rad);
                 u32 t256 = (u32)(clamp_f32(fall * fall * 0.65f, 0.0f, 1.0f) * 256.0f);
-                r->color_buf[row + (u64)px] = gfx_color_lerp_256(r->color_buf[row + (u64)px], halo_col, t256);
+                r->color_buf[pidx] = gfx_color_lerp_256(r->color_buf[pidx], halo_col, t256);
             }
         }
     }
 }
 
-void _sky_draw_stars(renderer_t *r, gfx_camera_f32_t *cam, sky_state_t *sky)
+void _sky_draw_stars(renderer_t *r, gfx_camera_f32_t *cam, sky_state_t *sky, bool depth_test = false)
 {
     if (sky->star_alpha <= 0.02f)
     {
@@ -373,11 +410,234 @@ void _sky_draw_stars(renderer_t *r, gfx_camera_f32_t *cam, sky_state_t *sky)
         i32 sy = (i32)((1.0f - clip.y * invw) * (f32)r->h * 0.5f);
         if (sx >= 0 && sx < (i32)r->w && sy >= 0 && sy < (i32)r->h)
         {
-            u32 t256 = (u32)(clamp_f32(sky->star_alpha * brt, 0.0f, 1.0f) * 256.0f);
             u64 idx  = (u64)sy * (u64)r->w + (u64)sx;
-            r->color_buf[idx] = gfx_color_lerp_256(r->color_buf[idx], 0xFFF2F6FF, t256);
+            if (!depth_test || r->depth_buf == (f32 *)(0) || r->depth_buf[idx] <= 0.0001f)
+            {
+                u32 t256 = (u32)(clamp_f32(sky->star_alpha * brt, 0.0f, 1.0f) * 256.0f);
+                r->color_buf[idx] = gfx_color_lerp_256(r->color_buf[idx], 0xFFF2F6FF, t256);
+            }
         }
     }
+}
+
+void _sky_plot_clip(renderer_t *r, i32 x, i32 y, u32 col, bool depth_test = false)
+{
+    if (x >= 0 && y >= 0 && x < (i32)r->w && y < (i32)r->h)
+    {
+        u64 idx = (u64)y * (u64)r->w + (u64)x;
+        if (!depth_test || r->depth_buf == (f32 *)(0) || r->depth_buf[idx] <= 0.0001f)
+        {
+            r->color_buf[idx] = col;
+        }
+    }
+}
+
+void _sky_draw_crack_seg(renderer_t *r, f32 x0, f32 y0, f32 x1, f32 y1,
+                         u32 crack_col, u32 rim_col, bool thick, bool depth_test = false)
+{
+    f32 dx = x1 - x0;
+    f32 dy = y1 - y0;
+    f32 adx = abs_f32(dx);
+    f32 ady = abs_f32(dy);
+    f32 steps_f = (adx > ady) ? adx : ady;
+    i32 steps = (i32)(steps_f + 1.0f);
+    if (steps < 1)
+    {
+        steps = 1;
+    }
+    if (steps > 512)
+    {
+        steps = 512;
+    }
+
+    for (i32 i = 0; i <= steps; i++)
+    {
+        f32 t = (f32)i / (f32)steps;
+        i32 px = (i32)(x0 + dx * t + 0.5f);
+        i32 py = (i32)(y0 + dy * t + 0.5f);
+        _sky_plot_clip(r, px + 1, py, rim_col, depth_test);
+        _sky_plot_clip(r, px, py, crack_col, depth_test);
+        if (thick)
+        {
+            _sky_plot_clip(r, px - 1, py, crack_col, depth_test);
+        }
+    }
+}
+
+void _sky_draw_sun_fx(renderer_t *r, gfx_camera_f32_t *cam, sky_state_t *sky, bool depth_test = false)
+{
+    f32 crack = clamp_f32(sky->sun_crack_amount, 0.0f, 1.0f);
+    f32 ecl   = clamp_f32(sky->eclipse_factor, 0.0f, 1.0f);
+    if (crack <= 0.01f && ecl <= 0.05f)
+    {
+        return;
+    }
+    if (sky->sun_dir.y < -0.15f)
+    {
+        return;
+    }
+    if (vec3_f32_dot(sky->sun_dir, cam->forward) <= 0.05f)
+    {
+        return;
+    }
+
+    mat4_f32_t vp;
+    gfx_camera_f32_get_vp(cam, &vp);
+    vec3_f32_t far_pt = vec3_f32_add(cam->pos, vec3_f32_mul_scalar(sky->sun_dir, 80.0f));
+    vec4_f32_t clip   = mat4_f32_mul_point(&vp, far_pt);
+    if (clip.w <= 0.1f)
+    {
+        return;
+    }
+
+    f32 invw     = 1.0f / clip.w;
+    f32 sx       = (clip.x * invw + 1.0f) * (f32)r->w * 0.5f;
+    f32 sy       = (1.0f - clip.y * invw) * (f32)r->h * 0.5f;
+    f32 tan_half = tan_f32(cam->fov_deg * 0.5f * DEG2RAD_F32);
+    f32 px_rad   = (0.048f / max_f32(tan_half, 0.1f)) * ((f32)r->h * 0.5f);
+    if (px_rad < 3.0f)
+    {
+        px_rad = 3.0f;
+    }
+
+    /* Bruised eclipse occluder core + pale corona rim */
+    if (ecl > 0.05f)
+    {
+        f32 occ_r  = px_rad * (0.45f + 0.42f * ecl);
+        f32 occ_sq = occ_r * occ_r;
+        f32 ox     = sx + px_rad * (0.35f * (1.0f - ecl));
+        f32 oy     = sy - px_rad * (0.12f * (1.0f - ecl));
+        i32 ix0    = (i32)(ox - occ_r);
+        i32 ix1    = (i32)(ox + occ_r);
+        i32 iy0    = (i32)(oy - occ_r);
+        i32 iy1    = (i32)(oy + occ_r);
+        if (ix0 < 0)
+        {
+            ix0 = 0;
+        }
+        if (iy0 < 0)
+        {
+            iy0 = 0;
+        }
+        if (ix1 >= (i32)r->w)
+        {
+            ix1 = (i32)r->w - 1;
+        }
+        if (iy1 >= (i32)r->h)
+        {
+            iy1 = (i32)r->h - 1;
+        }
+
+        u32 occ_col = gfx_rgb(14, 10, 26);
+        u32 t256    = (u32)(clamp_f32(ecl * 0.96f, 0.0f, 1.0f) * 256.0f);
+        for (i32 py = iy0; py <= iy1; py++)
+        {
+            f32 dy = ((f32)py + 0.5f) - oy;
+            u64 row = (u64)py * (u64)r->w;
+            for (i32 px = ix0; px <= ix1; px++)
+            {
+                u64 pidx = row + (u64)px;
+                if (depth_test && r->depth_buf != (f32 *)(0) && r->depth_buf[pidx] > 0.0001f)
+                {
+                    continue;
+                }
+                f32 dx = ((f32)px + 0.5f) - ox;
+                if (dx * dx + dy * dy <= occ_sq)
+                {
+                    r->color_buf[pidx] = gfx_color_lerp_256(r->color_buf[pidx], occ_col, t256);
+                }
+            }
+        }
+    }
+
+    /* Jagged branching hairline porcelain fracture across solar disc */
+    if (crack > 0.01f)
+    {
+        f32 reach = px_rad * (0.45f + 0.72f * crack);
+        u32 c_ink = gfx_rgb(12, 8, 18);
+        u32 c_rim = (ecl > 0.35f) ? gfx_rgb(237, 84, 71) : gfx_rgb(129, 208, 230);
+        bool thick = (crack > 0.55f);
+
+        f32 p0x = sx - reach * 0.22f;
+        f32 p0y = sy - reach * 0.92f;
+        f32 p1x = sx + reach * 0.14f;
+        f32 p1y = sy - reach * 0.24f;
+        f32 p2x = sx - reach * 0.18f;
+        f32 p2y = sy + reach * 0.28f;
+        f32 p3x = sx + reach * 0.20f;
+        f32 p3y = sy + reach * 0.92f;
+
+        _sky_draw_crack_seg(r, p0x, p0y, p1x, p1y, c_ink, c_rim, thick, depth_test);
+        _sky_draw_crack_seg(r, p1x, p1y, p2x, p2y, c_ink, c_rim, thick, depth_test);
+        _sky_draw_crack_seg(r, p2x, p2y, p3x, p3y, c_ink, c_rim, thick, depth_test);
+
+        if (crack > 0.35f)
+        {
+            f32 b_len = (crack - 0.35f) * 1.35f * px_rad;
+            _sky_draw_crack_seg(r, p1x, p1y, p1x + b_len * 0.65f, p1y - b_len * 0.25f, c_ink, c_rim, false, depth_test);
+            _sky_draw_crack_seg(r, p2x, p2y, p2x - b_len * 0.62f, p2y + b_len * 0.30f, c_ink, c_rim, false, depth_test);
+        }
+    }
+}
+
+struct _sky_clear_job_t {
+    renderer_t  *r;
+    sky_state_t *sky;
+    f32          cam_fwd_y;
+    f32          cam_up_y;
+    f32          tan_half;
+    u32          y_start;
+    u32          y_end;
+    u32          ty_start;
+    u32          ty_end;
+};
+
+u64 _sky_clear_worker(u8 *raw)
+{
+    _sky_clear_job_t *job = (_sky_clear_job_t *)raw;
+    renderer_t  *r   = job->r;
+    sky_state_t *sky = job->sky;
+    u32 y0 = job->y_start;
+    u32 y1 = job->y_end;
+    if (y0 >= y1)
+    {
+        return 0;
+    }
+
+    u64 rw    = (u64)r->w;
+    f32 inv_h = 1.0f / (f32)r->h;
+    f32 cf_y  = job->cam_fwd_y;
+    f32 cu_y  = job->cam_up_y;
+    f32 th    = job->tan_half;
+
+    for (u32 y = y0; y < y1; y++)
+    {
+        f32 ndc_y  = 1.0f - 2.0f * (((f32)y + 0.5f) * inv_h);
+        f32 ray_y  = cf_y + cu_y * (ndc_y * th);
+        f32 norm_y = clamp_f32(ray_y, -1.0f, 1.0f);
+
+        u32 row_col = sky->horizon_color;
+        if (norm_y >= 0.0f)
+        {
+            f32 t = sqrt_f32(norm_y);
+            row_col = _sky_lerp_col(sky->horizon_color, sky->zenith_color, t);
+        }
+        else
+        {
+            f32 t = clamp_f32(-norm_y * 1.4f, 0.0f, 1.0f);
+            row_col = _sky_lerp_col(sky->horizon_color, sky->nadir_color, t);
+        }
+        simd::fill_u32(r->color_buf + ((u64)y * rw), row_col, rw);
+    }
+
+    simd::fill_f32(r->depth_buf + ((u64)y0 * rw), 0.0f, (u64)(y1 - y0) * rw);
+    if (r->use_hiz && r->hiz_buf && job->ty_start < job->ty_end)
+    {
+        u64 htx = (u64)r->hiz_tx;
+        simd::fill_f32(r->hiz_buf + ((u64)job->ty_start * htx), 0.0f,
+                       (u64)(job->ty_end - job->ty_start) * htx);
+    }
+    return 1;
 }
 
 //# Clear depth/Hi-Z and render a camera-pitch-aware sky dome (zenith/horizon/nadir + sun/moon + stars).
@@ -400,6 +660,11 @@ void renderer_render_sky_dome(renderer_t *r, gfx_camera_f32_t *cam, sky_state_t 
     r->tris_drawn        = 0;
     r->geom_us           = 0;
     r->rast_us           = 0;
+    r->post_us           = 0;
+    r->hw_batch_dwords   = 0;
+    r->hw_draw_calls     = 0;
+    r->hw_eu_insns       = 0;
+    r->queue_flushed     = false;
 
     if (!r->use_simd && simd::is_enabled())
     {
@@ -411,43 +676,678 @@ void renderer_render_sky_dome(renderer_t *r, gfx_camera_f32_t *cam, sky_state_t 
     }
 
     f32 tan_half = tan_f32(cam->fov_deg * 0.5f * DEG2RAD_F32);
-    f32 inv_h    = 1.0f / (f32)r->h;
+    u32 n_cpus   = _renderer_pick_smp_cpus(r);
 
-    for (u32 y = 0; y < r->h; y++)
+    if (n_cpus > 1)
     {
-        /* Vertical NDC in [+1 top .. -1 bottom], projected along camera forward/up for true pitch awareness */
-        f32 ndc_y = 1.0f - 2.0f * (((f32)y + 0.5f) * inv_h);
-        f32 ray_y = cam->forward.y + cam->up.y * (ndc_y * tan_half);
-        f32 norm_y = clamp_f32(ray_y, -1.0f, 1.0f);
+        _sky_clear_job_t jobs[SEA_MAX_SMP_BANDS];
+        u8 *handles[SEA_MAX_SMP_BANDS];
+        u32 total_tiles = (r->h + 7) >> 3;
 
-        u32 row_col = sky->horizon_color;
-        if (norm_y >= 0.0f)
+        for (u32 c_idx = 0; c_idx < n_cpus; c_idx++)
         {
-            /* Horizon -> Zenith smooth ease-out curve */
-            f32 t = sqrt_f32(norm_y);
-            row_col = _sky_lerp_col(sky->horizon_color, sky->zenith_color, t);
+            u32 t_start = (c_idx * total_tiles) / n_cpus;
+            u32 t_end   = ((c_idx + 1) * total_tiles) / n_cpus;
+            u32 y0 = t_start << 3;
+            u32 y1 = t_end << 3;
+            if (y0 > r->h)
+            {
+                y0 = r->h;
+            }
+            if (y1 > r->h)
+            {
+                y1 = r->h;
+            }
+            u32 ty0 = (t_start <= r->hiz_ty) ? t_start : r->hiz_ty;
+            u32 ty1 = (t_end   <= r->hiz_ty) ? t_end   : r->hiz_ty;
+
+            jobs[c_idx].r         = r;
+            jobs[c_idx].sky       = sky;
+            jobs[c_idx].cam_fwd_y = cam->forward.y;
+            jobs[c_idx].cam_up_y  = cam->up.y;
+            jobs[c_idx].tan_half  = tan_half;
+            jobs[c_idx].y_start   = y0;
+            jobs[c_idx].y_end     = y1;
+            jobs[c_idx].ty_start  = ty0;
+            jobs[c_idx].ty_end    = ty1;
+            handles[c_idx]        = (u8 *)(0);
         }
-        else
+
+        for (u32 c_idx = 1; c_idx < n_cpus; c_idx++)
         {
-            /* Horizon -> Nadir haze */
-            f32 t = clamp_f32(-norm_y * 1.4f, 0.0f, 1.0f);
-            row_col = _sky_lerp_col(sky->horizon_color, sky->nadir_color, t);
+            if (jobs[c_idx].y_start < jobs[c_idx].y_end)
+            {
+                handles[c_idx] = c::job_submit((u8)c_idx, (u8 *)&_sky_clear_worker, (u8 *)&jobs[c_idx]);
+            }
         }
-        simd::fill_u32(r->color_buf + ((u64)y * (u64)r->w), row_col, (u64)r->w);
+
+        _sky_clear_worker((u8 *)&jobs[0]);
+
+        for (u32 c_idx = 1; c_idx < n_cpus; c_idx++)
+        {
+            if (handles[c_idx])
+            {
+                c::job_wait(handles[c_idx]);
+            }
+        }
     }
-
-    u64 npix = (u64)r->w * (u64)r->h;
-    simd::fill_f32(r->depth_buf, 0.0f, npix);
-    if (r->use_hiz && r->hiz_buf)
+    else
     {
-        simd::fill_f32(r->hiz_buf, 0.0f, (u64)r->hiz_tx * (u64)r->hiz_ty);
+        _sky_clear_job_t j0;
+        j0.r         = r;
+        j0.sky       = sky;
+        j0.cam_fwd_y = cam->forward.y;
+        j0.cam_up_y  = cam->up.y;
+        j0.tan_half  = tan_half;
+        j0.y_start   = 0;
+        j0.y_end     = r->h;
+        j0.ty_start  = 0;
+        j0.ty_end    = r->hiz_ty;
+        _sky_clear_worker((u8 *)&j0);
     }
 
     _sky_draw_stars(r, cam, sky);
     _sky_draw_disc(r, cam, sky->sun_dir,  0.048f, sky->sun_color,  sky->horizon_color);
+    _sky_draw_sun_fx(r, cam, sky);
     _sky_draw_disc(r, cam, sky->moon_dir, 0.034f, sky->moon_color, sky->zenith_color);
 
     r->clear_us = c::pit_timestamp_us() - t0;
+}
+
+struct _sky_geom_job_t {
+    renderer_t      *r;
+    world_t         *w;
+    mat4_f32_t      *vp;
+    vec3_f32_t       cam_pos;
+    u32             *vis_slots;
+    tri_t          **vis_tris_ptr;
+    u32              start_idx;
+    u32              end_idx;
+    _tri_emit_dst_t  dst;
+};
+
+void _sky_submit_entity_psx(renderer_t *r, world_t *w, entity_t *e, mesh_t *mesh,
+                            gfx::tex_t *raw_tex, tri_t *src_tris, mat4_f32_t *vp,
+                            vec3_f32_t cam_pos, _tri_emit_dst_t *dst)
+{
+    if (!r || !e || !mesh || !src_tris || mesh->tri_count == 0)
+    {
+        return;
+    }
+    bool ent_dbl = ((e->mat_flags & SEA_MAT_F_DOUBLE_SIDED) != 0);
+    if (mesh->ext != (mesh_ext_t *)(0) &&
+        mesh->ext->submesh_count > 0 &&
+        mesh->ext->submeshes != (submesh_t *)(0))
+    {
+        for (u32 si = 0; si < mesh->ext->submesh_count; si++)
+        {
+            submesh_t *sub = &mesh->ext->submeshes[si];
+            if (sub->tri_count == 0 || sub->tri_start >= mesh->tri_count)
+            {
+                continue;
+            }
+            u32 tcnt = sub->tri_count;
+            if (sub->tri_start + tcnt > mesh->tri_count)
+            {
+                tcnt = mesh->tri_count - sub->tri_start;
+            }
+            gfx::tex_t *stex  = raw_tex;
+            u32         scol  = e->color;
+            f32         sspec = e->specular;
+            f32         sshin = e->shininess;
+            f32         semis = e->emission;
+            u8          sbm   = e->blend_mode;
+            u8          salp  = e->alpha_255;
+            bool        sdbl  = ent_dbl;
+            if (sub->mat_idx < mesh->ext->material_count &&
+                mesh->ext->materials != (material_t *)(0))
+            {
+                material_t *mt = &mesh->ext->materials[sub->mat_idx];
+                scol  = mt->albedo_col;
+                sspec = mt->specular;
+                sshin = mt->shininess;
+                semis = mt->emissive_strength;
+                sbm   = mt->blend_mode;
+                salp  = mt->alpha_255;
+                if ((mt->flags & SEA_MAT_F_DOUBLE_SIDED) != 0)
+                {
+                    sdbl = true;
+                }
+                if (w != (world_t *)(0) && w->assets != (asset_mgr_t *)(0) && mt->tex_albedo_h != 0)
+                {
+                    gfx::tex_t *mt_tex = assets_tex(w->assets, mt->tex_albedo_h);
+                    if (mt_tex != (gfx::tex_t *)(0))
+                    {
+                        stex = mt_tex;
+                    }
+                }
+            }
+            _renderer_submit_tri_slice_to(r, dst, src_tris, mesh->tri_count,
+                                          sub->tri_start, tcnt,
+                                          &e->world_mat, vp, cam_pos, stex, scol,
+                                          sspec, sshin, semis, sbm, salp, sdbl);
+        }
+        return;
+    }
+
+    _renderer_submit_tri_slice_to(r, dst, src_tris, mesh->tri_count, 0, mesh->tri_count,
+                                  &e->world_mat, vp, cam_pos, raw_tex, e->color,
+                                  e->specular, e->shininess, e->emission,
+                                  e->blend_mode, e->alpha_255, ent_dbl);
+}
+
+u64 _sky_geom_worker(u8 *raw)
+{
+    _sky_geom_job_t *job = (_sky_geom_job_t *)raw;
+    renderer_t *r = job->r;
+    world_t    *w = job->w;
+
+    for (u32 vi = job->start_idx; vi < job->end_idx; vi++)
+    {
+        u32 slot = job->vis_slots[vi];
+        entity_t *e = (entity_t *)pool_at(&w->ents, slot);
+
+        mesh_t     *mesh = e->mesh;
+        gfx::tex_t *tex  = e->tex;
+        if (e->use_handles != 0 && w->assets != (asset_mgr_t *)(0))
+        {
+            mesh = assets_mesh(w->assets, e->mesh_h);
+            tex  = (e->tex_h != 0) ? assets_tex(w->assets, e->tex_h) : (gfx::tex_t *)(0);
+        }
+        if (!mesh || mesh->tri_count == 0)
+        {
+            continue;
+        }
+        tri_t *src_tris = (job->vis_tris_ptr != (tri_t **)(0) && job->vis_tris_ptr[vi] != (tri_t *)(0))
+                        ? job->vis_tris_ptr[vi]
+                        : mesh->tris;
+
+        _sky_submit_entity_psx(r, w, e, mesh, tex, src_tris, job->vp, job->cam_pos, &job->dst);
+    }
+    return 1;
+}
+
+void _sky_sync_scaled_depth(renderer_t *r)
+{
+    renderer_sync_scaled_depth(r);
+}
+
+//# Render an entire world onto a pitch-aware atmospheric sky dome (preserving sun crack, eclipse, and post-FX).
+//# Automatically dispatches through the unified Stage-1/Stage-2 pipeline for Classic-Lit, Shadowed, Full-PBR,
+//# HD520-3D, and SIM-3D while keeping PSX-Flat CPU-SW locked on the zero-overhead AVX2/SMP fast path.
+void render_world_sky(renderer_t *r, world_t *w, gfx_camera_f32_t *cam, sky_state_t *sky, bool run_post = true)
+{
+    if (!r || !w || !cam || !sky)
+    {
+        return;
+    }
+
+    bool use_unified = (r->pipeline.preset_id != SEA_PIPE_PSX_FLAT ||
+                        gpu::is_3d_active() || gpu::is_sim_3d());
+
+    if (use_unified)
+    {
+        sky_apply_to_world(sky, w);
+        if (!render_prepare_frame(r, w, cam))
+        {
+            return;
+        }
+
+        r->frame_pkt.sky_state_ptr    = (u8 *)sky;
+        r->frame_pkt.has_sky_state    = 1;
+        r->frame_pkt.sky_top          = sky->zenith_color;
+        r->frame_pkt.sky_bot          = sky->horizon_color;
+        r->frame_pkt.sky_nadir        = sky->nadir_color;
+        r->frame_pkt.sun_color        = sky->sun_color;
+        r->frame_pkt.sun_dir[0]       = sky->sun_dir.x;
+        r->frame_pkt.sun_dir[1]       = sky->sun_dir.y;
+        r->frame_pkt.sun_dir[2]       = sky->sun_dir.z;
+        r->frame_pkt.sun_crack_amount = sky->sun_crack_amount;
+        r->frame_pkt.eclipse_factor   = sky->eclipse_factor;
+        r->frame_pkt.star_alpha       = sky->star_alpha;
+
+        /* Temporarily inject GFX3D_PASS_SKY after OPAQUE when running PSX-Flat through unified HD520-3D/SIM-3D */
+        gfx3d::pipeline_desc_t saved_pipe;
+        bool patched_sky_pipe = false;
+        if (!gfx3d::pipeline_has_enabled_pass(&r->pipeline, GFX3D_PASS_SKY) &&
+            r->pipeline.pass_count < GFX3D_MAX_PIPE_PASSES)
+        {
+            saved_pipe       = r->pipeline;
+            patched_sky_pipe = true;
+            u32 ins = r->pipeline.pass_count;
+            for (u32 pi = 0; pi < r->pipeline.pass_count; pi++)
+            {
+                if (r->pipeline.passes[pi].kind == GFX3D_PASS_OPAQUE)
+                {
+                    ins = pi + 1;
+                    break;
+                }
+            }
+            for (u32 pi = r->pipeline.pass_count; pi > ins; pi--)
+            {
+                r->pipeline.passes[pi] = r->pipeline.passes[pi - 1];
+            }
+            gfx3d::pass_desc_t skp;
+            c::memset((u8 *)&skp, 0, sizeof(gfx3d::pass_desc_t));
+            skp.kind       = GFX3D_PASS_SKY;
+            skp.enabled    = 1;
+            skp.dst_slot   = GFX3D_SLOT_LDR_A;
+            skp.src_slot_0 = GFX3D_SLOT_DEPTH;
+            skp.src_slot_1 = GFX3D_SLOT_NONE;
+            skp.shade_tier = GFX3D_SHADE_PSX_FLAT;
+            skp.shader_id  = 0xFFFFFFFF;
+            skp.flags      = GFX3D_PF_DEPTH_TEST;
+            r->pipeline.passes[ins] = skp;
+            r->pipeline.pass_count++;
+        }
+
+        /* Always defer POST_FX until after depth-tested celestials (and any FP viewmodel pass) */
+        bool had_post = gfx3d::pipeline_has_enabled_pass(&r->pipeline, GFX3D_PASS_POST_FX);
+        if (had_post)
+        {
+            gfx3d::pipeline_set_pass_enabled(&r->pipeline, GFX3D_PASS_POST_FX, false);
+        }
+
+        renderer_execute_frame(r);
+
+        if (patched_sky_pipe)
+        {
+            r->pipeline = saved_pipe;
+        }
+        else if (had_post)
+        {
+            gfx3d::pipeline_set_pass_enabled(&r->pipeline, GFX3D_PASS_POST_FX, true);
+        }
+
+        bool hw_pix = (r->gfx_ctx != (gfx3d::ctx_t *)(0) && r->gfx_ctx->hw_rendered_pixels != 0);
+        if (!hw_pix)
+        {
+            if (r->pipeline.preset_id == SEA_PIPE_FULL_PBR)
+            {
+                _sky_sync_scaled_depth(r);
+            }
+            _sky_draw_stars(r, cam, sky, true);
+            if (r->pipeline.preset_id != SEA_PIPE_FULL_PBR)
+            {
+                _sky_draw_disc(r, cam, sky->sun_dir, 0.048f, sky->sun_color, sky->horizon_color, true);
+            }
+            _sky_draw_sun_fx(r, cam, sky, true);
+            _sky_draw_disc(r, cam, sky->moon_dir, 0.034f, sky->moon_color, sky->zenith_color, true);
+        }
+        else if (r->depth_buf != (f32 *)(0))
+        {
+            /* HW rendered world into Tile-Y depth (CPU depth_buf lacks world Z). Fill CPU depth with
+             * near-plane sentinel so world-space CPU immediate overlays cannot draw unoccluded over walls;
+             * renderer_begin_viewmodel_pass() resets CPU depth to 0.0f for camera-locked FP viewmodels. */
+            simd::fill_f32(r->depth_buf, 1000000000.0f, (u64)r->w * (u64)r->h);
+            if (r->use_hiz && r->hiz_buf)
+            {
+                simd::fill_f32(r->hiz_buf, 1000000000.0f, (u64)r->hiz_tx * (u64)r->hiz_ty);
+            }
+        }
+
+        if (run_post)
+        {
+            renderer_run_post_fx(r);
+        }
+        return;
+    }
+
+    sky_apply_to_world(sky, w);
+    world_sync_env_and_lights_at(w, r, cam->pos);
+    renderer_render_sky_dome(r, cam, sky);
+    world_update_transforms(w);
+
+    u64 gt0 = c::pit_timestamp_us();
+
+    mat4_f32_t vp;
+    gfx_camera_f32_get_vp(cam, &vp);
+
+    frustum_f32_t frustum;
+    frustum_f32_from_vp(&frustum, &vp);
+
+    u32    vis_slots[512];
+    u32    vis_tris[512];
+    tri_t *vis_tris_ptr[512];
+    u32    vis_n           = 0;
+    u32    skin_needed     = 0;
+    u32    tot_opaque_tris = 0;
+    u32    tot_blend_tris  = 0;
+    u32    shadow_slots[128];
+    u32    shadow_n        = 0;
+
+    for (u32 i = 1; i < w->ents.top; i++)
+    {
+        if ((w->ents.gen[i] & 1) == 0)
+        {
+            continue;
+        }
+
+        entity_t *e = (entity_t *)pool_at(&w->ents, i);
+        if (e->visible == 0 || (e->flags & SEA_ENT_VISIBLE) == 0)
+        {
+            continue;
+        }
+
+        mesh_t     *mesh = e->mesh;
+        gfx::tex_t *tex  = e->tex;
+        if (e->use_handles != 0 && w->assets != (asset_mgr_t *)(0))
+        {
+            if (e->mesh_h == 0)
+            {
+                continue;
+            }
+            mesh = assets_mesh(w->assets, e->mesh_h);
+            tex  = (e->tex_h != 0) ? assets_tex(w->assets, e->tex_h) : (gfx::tex_t *)(0);
+        }
+
+        if (!mesh || mesh->tri_count == 0)
+        {
+            continue;
+        }
+
+        aabb_f32_t local_bounds = mesh->bounds;
+        bool has_skel_mesh = (mesh->ext != (mesh_ext_t *)(0) &&
+                              mesh->ext->skeleton != (u8 *)(0) &&
+                              mesh->ext->tri_skin != (tri_skin_t *)(0));
+        if (has_skel_mesh)
+        {
+            f32 mx = max_f32(abs_f32(local_bounds.min.x), abs_f32(local_bounds.max.x));
+            f32 my = max_f32(abs_f32(local_bounds.min.y), abs_f32(local_bounds.max.y));
+            f32 mz = max_f32(abs_f32(local_bounds.min.z), abs_f32(local_bounds.max.z));
+            f32 r_env = max_f32(max_f32(mx, my), mz);
+            if (r_env < 1.0f)
+            {
+                r_env = 1.0f;
+            }
+            local_bounds.min = vec3_f32(-r_env, -r_env, -r_env);
+            local_bounds.max = vec3_f32( r_env,  r_env,  r_env);
+        }
+
+        aabb_f32_t world_bounds;
+        aabb_f32_transform(&world_bounds, &local_bounds, &e->world_mat);
+        if (gfx_frustum_f32_cull_aabb(&frustum, &world_bounds))
+        {
+            r->entities_culled++;
+            continue;
+        }
+
+        if ((e->flags & SEA_ENT_CAST_SHADOW) != 0 && shadow_n < 128)
+        {
+            shadow_slots[shadow_n++] = i;
+        }
+
+        if (vis_n < 512)
+        {
+            vis_slots[vis_n]    = i;
+            vis_tris[vis_n]     = mesh->tri_count;
+            vis_tris_ptr[vis_n] = mesh->tris;
+            if (has_skel_mesh)
+            {
+                skin_needed += mesh->tri_count;
+            }
+            vis_n++;
+            if (e->blend_mode == SEA_BLEND_ALPHA || e->blend_mode == SEA_BLEND_ADDITIVE)
+            {
+                tot_blend_tris += mesh->tri_count;
+            }
+            else
+            {
+                tot_opaque_tris += mesh->tri_count;
+            }
+        }
+        else
+        {
+            tri_t *ov_tris = mesh->tris;
+            if (has_skel_mesh && renderer_ensure_sw_skin(r, mesh->tri_count))
+            {
+                pose_t *ep = _world_eval_entity_pose(w, e, mesh);
+                if (ep != (pose_t *)(0) && ep->joint_count > 0)
+                {
+                    skel_skin_tris_cpu(mesh->tris, (tri_norm_t *)(0), (tri_tan_t *)(0),
+                                       mesh->ext->tri_skin, ep, 0, mesh->tri_count,
+                                       r->sw_skin_tris, (tri_norm_t *)(0), (tri_tan_t *)(0), false);
+                    ov_tris = r->sw_skin_tris;
+                }
+            }
+            _sky_submit_entity_psx(r, w, e, mesh, tex, ov_tris, &vp, cam->pos, (_tri_emit_dst_t *)(0));
+        }
+    }
+
+    /* Skin visible skeletal entities once into reusable scratch buffers on PSX-Flat fast path */
+    if (skin_needed > 0 && renderer_ensure_sw_skin(r, skin_needed))
+    {
+        r->sw_skin_used = 0;
+        for (u32 vi = 0; vi < vis_n; vi++)
+        {
+            entity_t *e    = (entity_t *)pool_at(&w->ents, vis_slots[vi]);
+            mesh_t   *mesh = (e->use_handles != 0 && w->assets != (asset_mgr_t *)(0))
+                           ? assets_mesh(w->assets, e->mesh_h)
+                           : e->mesh;
+            if (!mesh || !mesh->ext || !mesh->ext->skeleton || !mesh->ext->tri_skin || mesh->tri_count == 0)
+            {
+                continue;
+            }
+            pose_t *ep = _world_eval_entity_pose(w, e, mesh);
+            if (ep != (pose_t *)(0) && ep->joint_count > 0 &&
+                r->sw_skin_used + mesh->tri_count <= r->sw_skin_cap)
+            {
+                tri_t *dst_t = r->sw_skin_tris + r->sw_skin_used;
+                skel_skin_tris_cpu(mesh->tris, (tri_norm_t *)(0), (tri_tan_t *)(0),
+                                   mesh->ext->tri_skin, ep, 0, mesh->tri_count,
+                                   dst_t, (tri_norm_t *)(0), (tri_tan_t *)(0), false);
+                vis_tris_ptr[vi] = dst_t;
+                r->sw_skin_used += mesh->tri_count;
+            }
+        }
+    }
+
+    u32 n_cpus = _renderer_pick_smp_cpus(r);
+    if (n_cpus > 1 && vis_n >= 4 && (tot_opaque_tris + tot_blend_tris) >= 256)
+    {
+        /* Pre-reserve enough output capacity on BSP so APs write lock-free into disjoint slices */
+        u32 base_opq  = r->tri_count;
+        u32 base_bld  = r->blend_count;
+        u32 need_opq  = base_opq + tot_opaque_tris * 2 + n_cpus * 32;
+        u32 need_bld  = base_bld + tot_blend_tris  * 2 + n_cpus * 16;
+        _renderer_ensure_tri_cap(r, need_opq, need_bld);
+
+        u32 avail_opq = (r->tri_cap   > base_opq) ? (r->tri_cap   - base_opq) : 0;
+        u32 avail_bld = (r->blend_cap > base_bld) ? (r->blend_cap - base_bld) : 0;
+
+        _sky_geom_job_t gjobs[SEA_MAX_SMP_BANDS];
+        u8 *ghandles[SEA_MAX_SMP_BANDS];
+
+        u32 tot_all   = tot_opaque_tris + tot_blend_tris;
+        u32 cur_v     = 0;
+        u32 opq_off   = base_opq;
+        u32 bld_off   = base_bld;
+        u32 active_w  = 0;
+
+        for (u32 ci = 0; ci < n_cpus; ci++)
+        {
+            ghandles[ci] = (u8 *)(0);
+            c::memset((u8 *)&gjobs[ci], 0, sizeof(_sky_geom_job_t));
+            gjobs[ci].r            = r;
+            gjobs[ci].w            = w;
+            gjobs[ci].vp           = &vp;
+            gjobs[ci].cam_pos      = cam->pos;
+            gjobs[ci].vis_slots    = &vis_slots[0];
+            gjobs[ci].vis_tris_ptr = &vis_tris_ptr[0];
+            gjobs[ci].start_idx    = cur_v;
+
+            if (cur_v >= vis_n)
+            {
+                gjobs[ci].end_idx = cur_v;
+                continue;
+            }
+
+            u32 target = (tot_all / n_cpus) + 1;
+            u32 w_all  = 0;
+            u32 w_opq  = 0;
+            u32 w_bld  = 0;
+            u32 end_v  = cur_v;
+
+            while (end_v < vis_n)
+            {
+                entity_t *ve = (entity_t *)pool_at(&w->ents, vis_slots[end_v]);
+                u32 tc       = vis_tris[end_v];
+                if (ve->blend_mode == SEA_BLEND_ALPHA || ve->blend_mode == SEA_BLEND_ADDITIVE)
+                {
+                    w_bld += tc;
+                }
+                else
+                {
+                    w_opq += tc;
+                }
+                w_all += tc;
+                end_v++;
+                if (ci + 1 < n_cpus && w_all >= target)
+                {
+                    break;
+                }
+            }
+            if (ci + 1 == n_cpus)
+            {
+                while (end_v < vis_n)
+                {
+                    entity_t *ve = (entity_t *)pool_at(&w->ents, vis_slots[end_v]);
+                    u32 tc       = vis_tris[end_v];
+                    if (ve->blend_mode == SEA_BLEND_ALPHA || ve->blend_mode == SEA_BLEND_ADDITIVE)
+                    {
+                        w_bld += tc;
+                    }
+                    else
+                    {
+                        w_opq += tc;
+                    }
+                    end_v++;
+                }
+            }
+
+            gjobs[ci].end_idx = end_v;
+            cur_v             = end_v;
+
+            u32 slice_opq = (ci + 1 == n_cpus) ? (r->tri_cap - opq_off) : (w_opq * 2 + 32);
+            if (opq_off + slice_opq > r->tri_cap)
+            {
+                slice_opq = (r->tri_cap > opq_off) ? (r->tri_cap - opq_off) : 0;
+            }
+            u32 slice_bld = (ci + 1 == n_cpus) ? (r->blend_cap - bld_off) : (w_bld * 2 + 16);
+            if (bld_off + slice_bld > r->blend_cap)
+            {
+                slice_bld = (r->blend_cap > bld_off) ? (r->blend_cap - bld_off) : 0;
+            }
+
+            gjobs[ci].dst.opaque_tris = r->tris + opq_off;
+            gjobs[ci].dst.opaque_cap  = slice_opq;
+            gjobs[ci].dst.blend_tris  = r->blend_tris + bld_off;
+            gjobs[ci].dst.blend_cap   = slice_bld;
+
+            opq_off += slice_opq;
+            bld_off += slice_bld;
+            active_w = ci + 1;
+        }
+
+        if (avail_opq > 0 || avail_bld > 0)
+        {
+            for (u32 ci = 1; ci < active_w; ci++)
+            {
+                if (gjobs[ci].start_idx < gjobs[ci].end_idx)
+                {
+                    ghandles[ci] = c::job_submit((u8)ci, (u8 *)&_sky_geom_worker, (u8 *)&gjobs[ci]);
+                }
+            }
+            if (active_w > 0 && gjobs[0].start_idx < gjobs[0].end_idx)
+            {
+                _sky_geom_worker((u8 *)&gjobs[0]);
+            }
+            for (u32 ci = 1; ci < active_w; ci++)
+            {
+                if (ghandles[ci])
+                {
+                    c::job_wait(ghandles[ci]);
+                }
+            }
+
+            /* Compact worker slices in-order back into r->tris / r->blend_tris */
+            u32 dst_o = base_opq;
+            u32 dst_b = base_bld;
+            for (u32 ci = 0; ci < active_w; ci++)
+            {
+                u32 oc = gjobs[ci].dst.opaque_count;
+                if (oc > 0)
+                {
+                    if (gjobs[ci].dst.opaque_tris != r->tris + dst_o)
+                    {
+                        c::memmove((u8 *)(r->tris + dst_o),
+                                   (u8 *)gjobs[ci].dst.opaque_tris,
+                                   (u64)oc * sizeof(screen_tri_t));
+                    }
+                    dst_o += oc;
+                }
+                u32 bc = gjobs[ci].dst.blend_count;
+                if (bc > 0)
+                {
+                    if (gjobs[ci].dst.blend_tris != r->blend_tris + dst_b)
+                    {
+                        c::memmove((u8 *)(r->blend_tris + dst_b),
+                                   (u8 *)gjobs[ci].dst.blend_tris,
+                                   (u64)bc * sizeof(screen_tri_t));
+                    }
+                    dst_b += bc;
+                }
+                r->tris_submitted += gjobs[ci].dst.tris_submitted;
+                r->tris_culled    += gjobs[ci].dst.tris_culled;
+                r->tris_dropped   += gjobs[ci].dst.tris_dropped;
+            }
+            r->tri_count     = dst_o;
+            r->blend_count   = dst_b;
+            r->queue_flushed = false;
+        }
+    }
+    else
+    {
+        for (u32 vi = 0; vi < vis_n; vi++)
+        {
+            entity_t   *e    = (entity_t *)pool_at(&w->ents, vis_slots[vi]);
+            mesh_t     *mesh = e->mesh;
+            gfx::tex_t *tex  = e->tex;
+            if (e->use_handles != 0 && w->assets != (asset_mgr_t *)(0))
+            {
+                mesh = assets_mesh(w->assets, e->mesh_h);
+                tex  = (e->tex_h != 0) ? assets_tex(w->assets, e->tex_h) : (gfx::tex_t *)(0);
+            }
+            if (mesh && mesh->tri_count > 0)
+            {
+                tri_t *src_tris = (vis_tris_ptr[vi] != (tri_t *)(0)) ? vis_tris_ptr[vi] : mesh->tris;
+                _sky_submit_entity_psx(r, w, e, mesh, tex, src_tris, &vp, cam->pos, (_tri_emit_dst_t *)(0));
+            }
+        }
+    }
+
+    for (u32 si = 0; si < shadow_n; si++)
+    {
+        entity_t *e = (entity_t *)pool_at(&w->ents, shadow_slots[si]);
+        mesh_t   *m = (e->use_handles != 0 && w->assets != (asset_mgr_t *)(0))
+                    ? assets_mesh(w->assets, e->mesh_h)
+                    : e->mesh;
+        if (!m)
+        {
+            continue;
+        }
+        aabb_f32_t wb;
+        aabb_f32_transform(&wb, &m->bounds, &e->world_mat);
+        f32 rx = (wb.max.x - wb.min.x) * 0.45f;
+        f32 rz = (wb.max.z - wb.min.z) * 0.45f;
+        vec3_f32_t sc = vec3_f32((wb.min.x + wb.max.x) * 0.5f,
+                                 wb.min.y,
+                                 (wb.min.z + wb.max.z) * 0.5f);
+        renderer_submit_blob_shadow(r, &vp, cam->pos, sc, rx, rz, w->ground_y);
+    }
+
+    r->geom_us = c::pit_timestamp_us() - gt0;
+    renderer_flush(r, run_post);
 }
 
 } // namespace sea

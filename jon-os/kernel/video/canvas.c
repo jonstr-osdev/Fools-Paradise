@@ -506,15 +506,40 @@ void canvas_glyph_px(canvas_t *cvs, uint32_t px, uint32_t py,
 void canvas_text_px(canvas_t *cvs, uint32_t px, uint32_t py,
                     const char *str, uint32_t fg, uint32_t bg)
 {
-    if (!cvs || !str)
+    if (!cvs || !str || px >= cvs->w || py >= cvs->h)
     {
         return;
     }
 
+    uint32_t cell_w = FONT_CELL_W;
+    uint32_t cell_h = FONT_CELL_H;
+    bool native     = (font_scale_num() == font_scale_den());
+    uint32_t cur_x  = px;
+    uint32_t drawn  = 0;
+
     for (uint32_t i = 0; str[i]; i++)
     {
-        canvas_glyph_px(cvs, px + i * FONT_CELL_W, py,
-                        (uint8_t)str[i], fg, bg);
+        if (cur_x >= cvs->w)
+        {
+            break;
+        }
+        if (native)
+        {
+            font_blit_glyph_native(cvs->buf, cvs->w, cvs->h, cvs->stride, cur_x, py,
+                                   (uint8_t)str[i], fg, bg);
+        }
+        else
+        {
+            font_blit_glyph_scaled(cvs->buf, cvs->w, cvs->h, cvs->stride, cur_x, py,
+                                   (uint8_t)str[i], fg, bg);
+        }
+        cur_x += cell_w;
+        drawn++;
+    }
+
+    if (drawn > 0)
+    {
+        canvas_mark_dirty(cvs, px, py, drawn * cell_w, cell_h);
     }
 }
 
@@ -533,14 +558,28 @@ void canvas_glyph_native(canvas_t *cvs, uint32_t px, uint32_t py,
 void canvas_text_native(canvas_t *cvs, uint32_t px, uint32_t py,
                         const char *str, uint32_t fg, uint32_t bg)
 {
-    if (!cvs || !str)
+    if (!cvs || !str || px >= cvs->w || py >= cvs->h)
     {
         return;
     }
+
+    uint32_t cur_x = px;
+    uint32_t drawn = 0;
     for (uint32_t i = 0; str[i]; i++)
     {
-        canvas_glyph_native(cvs, px + i * FONT_GLYPH_WIDTH, py,
-                            (uint8_t)str[i], fg, bg);
+        if (cur_x >= cvs->w)
+        {
+            break;
+        }
+        font_blit_glyph_native(cvs->buf, cvs->w, cvs->h, cvs->stride, cur_x, py,
+                               (uint8_t)str[i], fg, bg);
+        cur_x += FONT_GLYPH_WIDTH;
+        drawn++;
+    }
+
+    if (drawn > 0)
+    {
+        canvas_mark_dirty(cvs, px, py, drawn * FONT_GLYPH_WIDTH, FONT_GLYPH_HEIGHT);
     }
 }
 

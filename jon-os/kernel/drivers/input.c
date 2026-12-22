@@ -80,7 +80,7 @@ static void input_clamp_pos(i32 x, i32 y)
 
 void input_mouse_delta(i32 dx, i32 dy)
 {
-    event_t ev;
+    event_t ev = { 0 };
 
     if (input.mouse_captured)
     {
@@ -111,11 +111,13 @@ void input_mouse_delta(i32 dx, i32 dy)
 
 void input_mouse_button(u8 button, bool pressed)
 {
-    event_t ev;
+    event_t ev = { 0 };
 
     ev.type = EV_MOUSE_BUTTON;
     ev.mouse_button.button = button;
     ev.mouse_button.pressed = pressed ? 1 : 0;
+    ev.mouse_button.x = (int16_t)input.x;
+    ev.mouse_button.y = (int16_t)input.y;
     event_post_wm(&ev);
 }
 
@@ -138,7 +140,7 @@ void input_mouse_buttons(uint8_t *prev, uint8_t cur)
 
 void input_mouse_scroll(i32 delta)
 {
-    event_t ev;
+    event_t ev = { 0 };
 
     ev.type = EV_MOUSE_SCROLL;
     ev.mouse_scroll.delta = (i8)delta;

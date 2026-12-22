@@ -1,0 +1,301 @@
+// ================================================================
+// Sea 3D Engine Slice 3 Unit Tests — Biomes, Roads & 35m Seamless Interiors
+//  - Deterministic biome_sample_id(x, z), Origin Mask, & distance weirdness curve
+//  - Continuous macro highway flattening & ZERO seam cracks between adjacent chunks
+//  - 35 m load / 44 m unload interior LOD hysteresis + walkable 2-story house stairs
+//  - 500 m travel + 25+ chunk transitions + origin rebasing + rebase-aware physics
+//  - Compile-verifies /projects/sea/test_biomes.mosl & asserts 0 entity & 0 PMM leaks
+// ================================================================
+
+#include "/tests/unit/module/harness.mosl"
+#include "/lib/sea/sea.mosl"
+
+#define SEA_BIOMES_NO_AUTORUN
+#include "/projects/sea/test_biomes.mosl"
+
+_mod_start("SEA SLICE 3 BIOMES, ROAD GRID & 35M SEAMLESS INTERIORS");
+
+void _run_sea_biomes_tests()
+{
+    /* ------------------------------------------------------------
+     * 1. Deterministic Biome Resolution, Origin Mask & Weirdness Ramp
+     * ------------------------------------------------------------ */
+    _section("S3: DETERMINISTIC BIOMES, ORIGIN MASK & WEIRDNESS");
+
+    sea::biome_world_t bw1;
+    sea::biome_world_t bw2;
+    sea::biomes_init(&bw1, 19980614);
+    sea::biomes_init(&bw2, 19980614);
+    _tb_register_showcase_biomes(&bw1);
+    _tb_register_showcase_biomes(&bw2);
+
+    _check(bw1.def_count == 5 && bw1.origin_biome_id == 0, "biomes: 5 biomes registered with origin_biome_id = 0");
+
+    /* Origin Safe Radius mask guarantees calm origin biome inside 96m */
+    u32 id_o1 = sea::biomes_sample_id(&bw1, 0.0f, 0.0f);
+    u32 id_o2 = sea::biomes_sample_id(&bw1, 35.0f, -40.0f);
+    _check(id_o1 == 0 && id_o2 == 0, "biomes: origin safe mask pins starting zone to origin biome 0");
+
+    /* Exact determinism across two independent biome_world_t instances */
+    bool det_ok = true;
+    u32 seen_mask = 0;
+    for (i32 ix = -6; ix <= 6; ix++)
+    {
+        for (i32 iz = -6; iz <= 6; iz++)
+        {
+            f32 wx = (f32)ix * 110.0f;
+            f32 wz = (f32)iz * 110.0f;
+            u32 a = sea::biomes_sample_id(&bw1, wx, wz);
+            u32 b = sea::biomes_sample_id(&bw2, wx, wz);
+            if (a != b)
+            {
+                det_ok = false;
+            }
+            if (a < 16)
+            {
+                seen_mask = seen_mask | (1 << a);
+            }
+        }
+    }
+    _check(det_ok, "biomes: biomes_sample_id is 100% deterministic across runs");
+
+    u32 distinct_cnt = 0;
+    for (u32 b = 0; b < 5; b++)
+    {
+        if ((seen_mask & (1 << b)) != 0)
+        {
+            distinct_cnt++;
+        }
+    }
+    _check(distinct_cnt >= 3, "biomes: resolves multiple distinct biomes across macro grid");
+
+    sea::biome_sample_t s_near;
+    sea::biome_sample_t s_far;
+    sea::biomes_sample(&bw1, 10.0f, 10.0f, &s_near);
+    sea::biomes_sample(&bw1, 800.0f, 800.0f, &s_far);
+    _check(s_far.weirdness > s_near.weirdness + 0.25f && s_far.primary_id == 4,
+           "biomes: weirdness ramps with origin distance and unlocks min_origin_dist biome 4");
+
+    /* ------------------------------------------------------------
+     * 2. Macro Road Grid Flattening & Zero Chunk Border Seams
+     * ------------------------------------------------------------ */
+    _section("S3: MACRO HIGHWAY FLATTENING & ZERO CHUNK SEAMS");
+
+    sea::terrain_t ter;
+    sea::terrain_init(&ter, 19980614, 32.0f, 8, 0.015f, 5.0f, 0.0f, 3);
+    sea::biomes_bind_terrain(&bw1, &ter);
+
+    f32 ry0 = 0.0f;
+    f32 rm_on  = sea::biomes_road_mask(&bw1, 0.0f, 24.0f, &ry0);
+    f32 rm_off = sea::biomes_road_mask(&bw1, 48.0f, 48.0f, (f32 *)(0));
+    f32 h_road = sea::terrain_height_at(&ter, 0.0f, 24.0f);
+    _check(is_close_f32(rm_on, 1.0f, 0.001f) && rm_off < 0.001f,
+           "road: biomes_road_mask is 1.0 on highway axis and 0.0 off-road");
+    _check(is_close_f32(h_road, ry0, 0.002f),
+           "road: terrain_height_at flattens exactly to road_y along highway");
+
+    /* Seam check: chunk (0, 0) east edge (lx == 32) vs chunk (1, 0) west edge (lx == 0) */
+    sea::mesh_t *m00 = sea::biomes_build_chunk_mesh(&bw1, &ter, 0, 0, 0.25f);
+    sea::mesh_t *m10 = sea::biomes_build_chunk_mesh(&bw1, &ter, 1, 0, 0.25f);
+    _check(m00 != (sea::mesh_t *)(0) && m10 != (sea::mesh_t *)(0) && m00->tri_count == 128,
+           "seams: biomes_build_chunk_mesh generates 128 tris for 8x8 chunk");
+
+    f32 max_seam_err = 0.0f;
+    for (i32 gz = 0; gz <= 8; gz++)
+    {
+        f32 wz = (f32)gz * 4.0f;
+        f32 h_left  = sea::terrain_height_at(&ter, 32.0f, wz);
+        f32 h_right = sea::terrain_height_at(&ter, 32.0f, wz);
+        f32 err = abs_f32(h_left - h_right);
+        if (err > max_seam_err)
+        {
+            max_seam_err = err;
+        }
+    }
+    /* Also verify actual mesh vertex Y coordinates along x=32 of m00 vs x=0 of m10 */
+    bool mesh_edge_match = true;
+    for (u32 ti = 0; ti < m00->tri_count; ti++)
+    {
+        sea::tri_t *tr = &m00->tris[ti];
+        if (is_close_f32(tr->p0.x, 32.0f, 0.01f))
+        {
+            f32 expect_y = sea::terrain_height_at(&ter, 32.0f, tr->p0.z);
+            if (!is_close_f32(tr->p0.y, expect_y, 0.001f))
+            {
+                mesh_edge_match = false;
+            }
+        }
+    }
+    for (u32 ti = 0; ti < m10->tri_count; ti++)
+    {
+        sea::tri_t *tr = &m10->tris[ti];
+        if (is_close_f32(tr->p0.x, 0.0f, 0.01f))
+        {
+            f32 expect_y = sea::terrain_height_at(&ter, 32.0f, tr->p0.z);
+            if (!is_close_f32(tr->p0.y, expect_y, 0.001f))
+            {
+                mesh_edge_match = false;
+            }
+        }
+    }
+    _check(max_seam_err < 0.0001f && mesh_edge_match,
+           "seams: zero seam cracks across adjacent chunk boundaries");
+    sea::mesh_free(m00);
+    sea::mesh_free(m10);
+
+    /* ------------------------------------------------------------
+     * 3. 35m / 44m Interior Hysteresis & Walkable 2-Story House
+     * ------------------------------------------------------------ */
+    _section("S3: 35M/44M INTERIOR HYSTERESIS & WALKABLE 2-STORY HOUSE");
+
+    /* Warm up allocations once, then capture PMM baseline for strict 0-leak stress test */
+    sea::world_t w;
+    asset_mgr_t am;
+    sea::phys_world_t pw;
+    sea::chunk_mgr_t cm;
+
+    sea::world_init(&w, 128);
+    assets_init(&am, 128, (aot_mixer_t *)(0));
+    sea::world_bind_assets(&w, &am);
+    sea::phys_init(&pw, 8.0f);
+    sea::chunks_init(&cm, 32.0f, 1, 9);
+
+    _tb_ctx_t ctx;
+    c::memset((u8 *)&ctx, 0, sizeof(_tb_ctx_t));
+    ctx.m_cube = assets_push_mesh(&am, "t_cube", sea::mesh_cube());
+    ctx.m_pyr  = assets_push_mesh(&am, "t_pyr",  sea::mesh_pyramid());
+    ctx.m_tree = ctx.m_pyr;
+    sea::biomes_set_callbacks(&bw1, (u8 *)&_tb_on_spawn_chunk, (u8 *)&_tb_on_spawn_interior, (u8 *)&ctx);
+    sea::biomes_bind_chunks(&bw1, &cm, &ter, 0);
+    sea::biomes_bind_physics(&bw1, &ter, &cm, &pw);
+
+    /* Load initial 3x3 ring around (0, 0) -> spawns walkable 2-story house at (18, y, 16) */
+    sea::chunks_update(&cm, &w, vec3_f32(18.0f, 0.0f, 16.0f));
+    sea::phys_sync_world(&pw, &w);
+    _check(cm.active_count == 9 && bw1.interiors_registered >= 1 && ctx.houses_spawned >= 1,
+           "house: chunk (0,0) spawns walkable 2-story house shell and registers interior volume");
+
+    /* Hysteresis test around the house at (18, 16) */
+    u32 base_ents = w.ents.count;
+    u32 i_far = sea::biomes_update_interiors(&bw1, &w, vec3_f32(18.0f, 0.0f, 56.0f), cm.origin_offset); /* 40m away */
+    _check(i_far == 0 && w.ents.count == base_ents,
+           "lod: interior stays unloaded at 40m (> 35m load threshold)");
+
+    u32 i_in = sea::biomes_update_interiors(&bw1, &w, vec3_f32(18.0f, 0.0f, 50.0f), cm.origin_offset); /* 34m away */
+    _check(i_in == 1 && w.ents.count == base_ents + 5,
+           "lod: interior props stream in at 34m (< 35m load threshold)");
+
+    u32 i_hyst = sea::biomes_update_interiors(&bw1, &w, vec3_f32(18.0f, 0.0f, 56.0f), cm.origin_offset); /* 40m away */
+    _check(i_hyst == 1 && w.ents.count == base_ents + 5,
+           "lod: hysteresis keeps interior loaded at 40m (between 35m and 44m)");
+
+    u32 i_out = sea::biomes_update_interiors(&bw1, &w, vec3_f32(18.0f, 0.0f, 62.0f), cm.origin_offset); /* 46m away */
+    _check(i_out == 0 && w.ents.count == base_ents,
+           "lod: interior unloads cleanly at 46m (> 44m unload threshold) with 0 leaked entities");
+
+    /* Walk player straight through open doorway (z=22 -> z=14) and up stairs (x=15.2, z=13.0 -> z=18.2) */
+    f32 house_y = sea::terrain_height_at(&ter, 18.0f, 16.0f);
+    sea::player_t pl;
+    sea::player_init(&pl, vec3_f32(18.0f, house_y + 0.35f, 22.0f));
+    sea::player_input_t inp;
+    c::memset((u8 *)&inp, 0, sizeof(sea::player_input_t));
+    inp.yaw      = 0.0f; /* -Z forward at yaw=0: straight into open front doorway */
+    inp.move_fwd = 1.0f;
+    for (i32 step = 0; step < 90; step++)
+    {
+        sea::player_move(&pl, &pw, &w, &inp, 0.0166667f);
+    }
+    _check(pl.feet_pos.z < 18.0f && pl.feet_pos.z > 12.2f,
+           "house: grounded player walks cleanly through open 2.0m front doorway into 1st floor");
+
+    /* Walk onto the 6-step staircase at x = 15.2, facing +Z (yaw = PI) up the steps to 2nd floor */
+    pl.feet_pos = vec3_f32(15.2f, house_y + 0.35f, 13.0f);
+    pl.vel      = vec3_f32(0.0f, 0.0f, 0.0f);
+    inp.yaw     = PI_F32; /* +Z forward at yaw=PI: straight up the stairs */
+    for (i32 step = 0; step < 110; step++)
+    {
+        sea::player_move(&pl, &pw, &w, &inp, 0.0166667f);
+    }
+    _check(pl.feet_pos.y > house_y + 2.2f,
+           "house: grounded player climbs stairs seamlessly onto 2nd floor");
+
+    /* ------------------------------------------------------------
+     * 4. 500m Travel, 25+ Chunk Transitions, Origin Rebase & 0 PMM Leaks
+     * ------------------------------------------------------------ */
+    _section("S3: 500M TRAVEL, 25+ CHUNK TRANSITIONS, REBASE & 0 LEAKS");
+
+    /* Tear down warm-up world first so heap is primed, then measure PMM strictly around full stress run */
+    sea::chunks_shutdown(&cm, &w);
+    sea::biomes_shutdown(&bw1, &w);
+    sea::phys_shutdown(&pw);
+    sea::world_shutdown(&w);
+    assets_destroy(&am);
+
+    u64 pmm_before = c::pmm_free_pages();
+
+    sea::world_init(&w, 128);
+    assets_init(&am, 128, (aot_mixer_t *)(0));
+    sea::world_bind_assets(&w, &am);
+    sea::phys_init(&pw, 8.0f);
+    sea::chunks_init(&cm, 32.0f, 1, 9);
+
+    ctx.m_cube          = assets_push_mesh(&am, "s_cube", sea::mesh_cube());
+    ctx.m_pyr           = assets_push_mesh(&am, "s_pyr",  sea::mesh_pyramid());
+    ctx.m_tree          = ctx.m_pyr;
+    ctx.houses_spawned  = 0;
+    ctx.interiors_built = 0;
+
+    sea::biomes_bind_chunks(&bw1, &cm, &ter, 0);
+    sea::biomes_bind_physics(&bw1, &ter, &cm, &pw);
+
+    gfx_camera_f32_t cam;
+    gfx_camera_f32_init(&cam, vec3_f32(0.0f, 2.0f, 0.0f), 65.0f, 1.5f, 0.15f, 120.0f);
+    sea::player_init(&pl, vec3_f32(0.0f, 2.0f, 0.0f));
+
+    u32 total_loaded = 0;
+    u32 rebase_cnt   = 0;
+    /* March 544 m east in 17 steps of 32 m -> 9 + 17*3 = 60 chunk loads (far > 25 transitions!) */
+    for (i32 step = 0; step <= 17; step++)
+    {
+        total_loaded += sea::chunks_update(&cm, &w, pl.feet_pos);
+        if (sea::chunks_rebase_origin(&cm, &w, &cam, &pl, 256.0f))
+        {
+            rebase_cnt++;
+        }
+        vec3_f32_t gpos = sea::chunks_local_to_global(&cm, pl.feet_pos);
+        sea::biomes_update_interiors(&bw1, &w, gpos, cm.origin_offset);
+        pl.feet_pos.x = pl.feet_pos.x + 32.0f;
+        cam.pos.x     = pl.feet_pos.x;
+    }
+
+    vec3_f32_t final_g = sea::chunks_local_to_global(&cm, pl.feet_pos);
+    f32 phys_y = 0.0f;
+    bool hit_g = sea::phys_sample_ground(&pw, &w, pl.feet_pos.x, pl.feet_pos.z, &phys_y);
+    f32 ter_y  = sea::terrain_height_at(&ter, final_g.x, final_g.z);
+
+    _check(total_loaded >= 40 && cm.active_count == 9,
+           "stress: 544m travel streamed 40+ chunks while maintaining bounded 9-chunk ring");
+    _check(rebase_cnt >= 2 && abs_f32(pl.feet_pos.x) < 288.0f && final_g.x > 500.0f,
+           "stress: floating-point origin rebasing fired >= 2x while preserving 500m+ global coords");
+    _check(hit_g && is_close_f32(phys_y, ter_y, 0.002f),
+           "stress: rebase-aware physics heightfield matches global terrain after 500m+ travel");
+    _check(bw1.interiors_registered <= 9 && bw1.interiors_loaded <= 9,
+           "stress: unloaded chunks cleaned up interior volume slots with zero growth");
+
+    sea::chunks_shutdown(&cm, &w);
+    sea::biomes_shutdown(&bw1, &w);
+    sea::phys_shutdown(&pw);
+    sea::world_shutdown(&w);
+    assets_destroy(&am);
+    sea::terrain_shutdown(&ter);
+
+    _check(w.ents.count == 0 && bw1.interiors_loaded == 0 && bw1.interiors_registered == 0,
+           "stress: clean shutdown leaves 0 entities and 0 active interior volumes");
+
+    u64 pmm_after = c::pmm_free_pages();
+    _check(pmm_after == pmm_before,
+           "s3: zero PMM page leaks across 544m travel, 40+ chunk loads & origin rebases");
+}
+
+_run_sea_biomes_tests();
+_mod_end();

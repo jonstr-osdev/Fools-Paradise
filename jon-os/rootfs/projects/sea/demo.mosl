@@ -1,13 +1,21 @@
 /*************************************************************************************//*
 /
-/  /projects/sea/demo.mosl -- Playable Sea 3D Engine Sandbox Demo in 100% Pure MOSL
+/  /projects/sea/demo.mosl -- Playable Sea 3D Engine Unified Pipeline Showcase (Pure MOSL)
 /   - Launch from Fool:  load("/projects/sea/demo.mosl");
 /   - Or open in Paradise and press F4
-/   - Built on /lib/aot/pool.mosl, /lib/aot/mixer.mosl, /lib/aot/assets.mosl, and /lib/sea/*
-/   - Interactive AOT showcase:
-/       [R] Spawn prop + play mixed spawn SFX (recycles freed gaps in O(1))
-/       [X] Despawn earliest live prop + play despawn SFX (punches a mid-array gap)
-/       [U] Toggle unloading/reloading "tex_cyber" live (stale handle -> magenta checkerboard!)
+/   - Showcases ALL 4 unified Sea render pipelines across CPU-SW, HD520-BCS, HD520-3D & SIM-3D:
+/       [F1] PSX-Flat      (Integer/fixed-point AVX2/SSE2 + SMP fast path, zero HDR overhead)
+/       [F2] Classic-Lit   (Smooth Blinn-Phong specular + multi-light shading)
+/       [F3] Shadowed      (Directional shadow map + 2x2 PCF shadows)
+/       [F4] Full-PBR      (Cook-Torrance GGX, 5-map PBR, shadows, dynamic GI, HDR bloom & ACES)
+/       [B]  Cycle pipeline preset live
+/       [G]  Cycle GPU backend live (CPU-SW -> HD520-BCS -> HD520-3D / SIM-3D)
+/       [P]  Cycle post-FX passes (OFF -> Bayer-Bryce -> Bayer-Warm -> CRT+Bayer -> Cyber-4)
+/       [[] / []] Adjust ordered dithering spread live
+/       [R]  Spawn dynamic prop + play mixed spawn SFX
+/       [X]  Despawn earliest live prop + play mixed despawn SFX
+/       [U]  Toggle unloading/reloading "tex_cyber" live (stale handle -> magenta checkerboard)
+/       [Shift+F3] Toggle bare-metal telemetry overlay ([F9] exports report to FPFS)
 /
 *//*************************************************************************************/
 
@@ -20,15 +28,589 @@ struct demo_prop_t {
     f32 phase;
 };
 
+/* ---- Procedural 5-Map PBR Texture Generators ---- */
+
+u32 _demo_clamp_u8(i32 v)
+{
+    if (v < 0)
+    {
+        return 0;
+    }
+    if (v > 255)
+    {
+        return 255;
+    }
+    return (u32)v;
+}
+
+u32 _demo_pack_argb(u32 a, u32 r, u32 g, u32 b)
+{
+    return ((a & 0xFF) << 24) | ((r & 0xFF) << 16) | ((g & 0xFF) << 8) | (b & 0xFF);
+}
+
+/* Tangent-space beveled panel + micro-dimple normal map (linear RGB -> XYZ) */
+gfx::tex_t *_demo_make_pbr_normal(u32 w, u32 h)
+{
+    gfx::tex_t *t = gfx::tex_new(w, h);
+    if (!t || !t->pixels)
+    {
+        return t;
+    }
+
+    for (u32 y = 0; y < h; y++)
+    {
+        for (u32 x = 0; x < w; x++)
+        {
+            u32 lx = x & 15;
+            u32 ly = y & 15;
+            f32 nx = 0.0f;
+            f32 ny = 0.0f;
+            f32 nz = 1.0f;
+
+            if (lx == 1 || lx == 2)
+            {
+                nx = -0.58f;
+                nz = 0.81f;
+            }
+            else if (lx == 13 || lx == 14)
+            {
+                nx = 0.58f;
+                nz = 0.81f;
+            }
+
+            if (ly == 1 || ly == 2)
+            {
+                ny = -0.58f;
+                nz = 0.81f;
+            }
+            else if (ly == 13 || ly == 14)
+            {
+                ny = 0.58f;
+                nz = 0.81f;
+            }
+
+            /* Subtle recessed bolt dimple near panel center */
+            f32 dx = (f32)lx - 7.5f;
+            f32 dy = (f32)ly - 7.5f;
+            f32 r2 = dx * dx + dy * dy;
+            if (r2 > 2.2f && r2 < 9.0f)
+            {
+                nx = nx + dx * 0.09f;
+                ny = ny + dy * 0.09f;
+                nz = 0.92f;
+            }
+
+            f32 len = sqrt_f32(nx * nx + ny * ny + nz * nz);
+            if (len > 1.0e-5f)
+            {
+                nx = nx / len;
+                ny = ny / len;
+                nz = nz / len;
+            }
+
+            u32 rb = _demo_clamp_u8((i32)((nx * 0.5f + 0.5f) * 255.0f + 0.5f));
+            u32 gb = _demo_clamp_u8((i32)((ny * 0.5f + 0.5f) * 255.0f + 0.5f));
+            u32 bb = _demo_clamp_u8((i32)((nz * 0.5f + 0.5f) * 255.0f + 0.5f));
+            t->pixels[y * w + x] = _demo_pack_argb(255, rb, gb, bb);
+        }
+    }
+    return t;
+}
+
+/* Linear roughness map: smooth brushed panels (0.20) with rougher grooves (0.74) */
+gfx::tex_t *_demo_make_pbr_roughness(u32 w, u32 h)
+{
+    gfx::tex_t *t = gfx::tex_new(w, h);
+    if (!t || !t->pixels)
+    {
+        return t;
+    }
+
+    for (u32 y = 0; y < h; y++)
+    {
+        for (u32 x = 0; x < w; x++)
+        {
+            u32 lx = x & 15;
+            u32 ly = y & 15;
+            i32 val = 54 + (i32)(((x * 7 + y * 3) & 15));
+            if (lx == 0 || ly == 0 || lx == 15 || ly == 15)
+            {
+                val = 192;
+            }
+            else if (lx == 1 || ly == 1 || lx == 14 || ly == 14)
+            {
+                val = 128;
+            }
+            u32 b = _demo_clamp_u8(val);
+            t->pixels[y * w + x] = _demo_pack_argb(255, b, b, b);
+        }
+    }
+    return t;
+}
+
+/* Linear metallic map: brushed alloy plates (0.94) separated by dielectric seams (0.10) */
+gfx::tex_t *_demo_make_pbr_metallic(u32 w, u32 h)
+{
+    gfx::tex_t *t = gfx::tex_new(w, h);
+    if (!t || !t->pixels)
+    {
+        return t;
+    }
+
+    for (u32 y = 0; y < h; y++)
+    {
+        for (u32 x = 0; x < w; x++)
+        {
+            u32 lx = x & 15;
+            u32 ly = y & 15;
+            u32 b = 240;
+            if (lx == 0 || ly == 0 || lx == 15 || ly == 15)
+            {
+                b = 26;
+            }
+            else if (((x >> 4) + (y >> 4)) & 1)
+            {
+                b = 212;
+            }
+            t->pixels[y * w + x] = _demo_pack_argb(255, b, b, b);
+        }
+    }
+    return t;
+}
+
+/* Linear ambient occlusion map: dark crevices along tile borders, clean faces */
+gfx::tex_t *_demo_make_pbr_ao(u32 w, u32 h)
+{
+    gfx::tex_t *t = gfx::tex_new(w, h);
+    if (!t || !t->pixels)
+    {
+        return t;
+    }
+
+    for (u32 y = 0; y < h; y++)
+    {
+        for (u32 x = 0; x < w; x++)
+        {
+            u32 lx = x & 15;
+            u32 ly = y & 15;
+            u32 b = 250;
+            if (lx == 0 || ly == 0 || lx == 15 || ly == 15)
+            {
+                b = 96;
+            }
+            else if (lx == 1 || ly == 1 || lx == 14 || ly == 14)
+            {
+                b = 178;
+            }
+            t->pixels[y * w + x] = _demo_pack_argb(255, b, b, b);
+        }
+    }
+    return t;
+}
+
+/* Emissive circuit-band texture for HDR bloom + colored GI bounce */
+gfx::tex_t *_demo_make_pbr_emissive(u32 w, u32 h)
+{
+    gfx::tex_t *t = gfx::tex_new(w, h);
+    if (!t || !t->pixels)
+    {
+        return t;
+    }
+
+    for (u32 y = 0; y < h; y++)
+    {
+        for (u32 x = 0; x < w; x++)
+        {
+            u32 ly = y & 15;
+            u32 lx = x & 15;
+            bool band = (ly >= 6 && ly <= 9) || (lx >= 7 && lx <= 8 && (y & 31) < 16);
+            if (band)
+            {
+                t->pixels[y * w + x] = _demo_pack_argb(255, 90, 235, 255);
+            }
+            else
+            {
+                t->pixels[y * w + x] = _demo_pack_argb(255, 4, 14, 22);
+            }
+        }
+    }
+    return t;
+}
+
+/* ---- Procedural 4-Bone Articulated Skinned Character Builder ---- */
+
+void _demo_set_tri_skin(sea::mesh_t *m, u32 tri_idx, u8 ja, u16 wa, u8 jb, u16 wb, u32 joint_count)
+{
+    if (!m || !m->ext || !m->ext->tri_skin || tri_idx >= m->tri_count)
+    {
+        return;
+    }
+    sea::tri_skin_t *ts = &m->ext->tri_skin[tri_idx];
+    c::memset((u8 *)ts, 0, sizeof(sea::tri_skin_t));
+
+    ts->s0.j[0] = ja; ts->s0.w[0] = wa; ts->s0.j[1] = jb; ts->s0.w[1] = wb;
+    ts->s1.j[0] = ja; ts->s1.w[0] = wa; ts->s1.j[1] = jb; ts->s1.w[1] = wb;
+    ts->s2.j[0] = ja; ts->s2.w[0] = wa; ts->s2.j[1] = jb; ts->s2.w[1] = wb;
+
+    sea::vert_skin_normalize(&ts->s0, joint_count);
+    sea::vert_skin_normalize(&ts->s1, joint_count);
+    sea::vert_skin_normalize(&ts->s2, joint_count);
+}
+
+void _demo_push_skinned_quad(sea::mesh_t *m,
+                             vec3_f32_t a, vec3_f32_t b, vec3_f32_t c, vec3_f32_t d,
+                             u32 col, u8 ja, u16 wa, u8 jb, u16 wb, u32 joint_count)
+{
+    vec2_f32_t uv0 = vec2_f32(0.0f, 0.0f);
+    vec2_f32_t uv1 = vec2_f32(1.0f, 0.0f);
+    vec2_f32_t uv2 = vec2_f32(1.0f, 1.0f);
+    vec2_f32_t uv3 = vec2_f32(0.0f, 1.0f);
+
+    u32 t0 = m->tri_count;
+    sea::mesh_push_tri_col(m, a, b, c, uv0, uv1, uv2, col);
+    _demo_set_tri_skin(m, t0, ja, wa, jb, wb, joint_count);
+
+    u32 t1 = m->tri_count;
+    sea::mesh_push_tri_col(m, a, c, d, uv0, uv2, uv3, col);
+    _demo_set_tri_skin(m, t1, ja, wa, jb, wb, joint_count);
+}
+
+/* Push a CCW outward-facing box skinned between up to two joints */
+void _demo_push_skinned_box(sea::mesh_t *m, vec3_f32_t ctr, vec3_f32_t half_ext, u32 col,
+                            u8 ja, u16 wa, u8 jb, u16 wb, u32 joint_count)
+{
+    f32 x0 = ctr.x - half_ext.x; f32 x1 = ctr.x + half_ext.x;
+    f32 y0 = ctr.y - half_ext.y; f32 y1 = ctr.y + half_ext.y;
+    f32 z0 = ctr.z - half_ext.z; f32 z1 = ctr.z + half_ext.z;
+
+    vec3_f32_t p000 = vec3_f32(x0, y0, z0);
+    vec3_f32_t p100 = vec3_f32(x1, y0, z0);
+    vec3_f32_t p110 = vec3_f32(x1, y1, z0);
+    vec3_f32_t p010 = vec3_f32(x0, y1, z0);
+    vec3_f32_t p001 = vec3_f32(x0, y0, z1);
+    vec3_f32_t p101 = vec3_f32(x1, y0, z1);
+    vec3_f32_t p111 = vec3_f32(x1, y1, z1);
+    vec3_f32_t p011 = vec3_f32(x0, y1, z1);
+
+    _demo_push_skinned_quad(m, p001, p101, p111, p011, col, ja, wa, jb, wb, joint_count);
+    _demo_push_skinned_quad(m, p100, p000, p010, p110, col, ja, wa, jb, wb, joint_count);
+    _demo_push_skinned_quad(m, p101, p100, p110, p111, col, ja, wa, jb, wb, joint_count);
+    _demo_push_skinned_quad(m, p000, p001, p011, p010, col, ja, wa, jb, wb, joint_count);
+    _demo_push_skinned_quad(m, p011, p111, p110, p010, col, ja, wa, jb, wb, joint_count);
+    _demo_push_skinned_quad(m, p000, p100, p101, p001, col, ja, wa, jb, wb, joint_count);
+}
+
+void _demo_set_rot_key(sea::anim_channel_t *ch, u32 k, f32 time_s, quat_f32_t q)
+{
+    ch->times[k]          = time_s;
+    ch->values[k * 4 + 0] = q.x;
+    ch->values[k * 4 + 1] = q.y;
+    ch->values[k * 4 + 2] = q.z;
+    ch->values[k * 4 + 3] = q.w;
+}
+
+void _demo_set_pos_key(sea::anim_channel_t *ch, u32 k, f32 time_s, vec3_f32_t p)
+{
+    ch->times[k]          = time_s;
+    ch->values[k * 3 + 0] = p.x;
+    ch->values[k * 3 + 1] = p.y;
+    ch->values[k * 3 + 2] = p.z;
+}
+
+/* Build a 4-bone articulated waving automaton with smooth normals, tangents, and looping clip */
+sea::mesh_t *_demo_build_skinned_automaton()
+{
+    sea::mesh_t *m = sea::mesh_new(128);
+    if (!m)
+    {
+        return (sea::mesh_t *)(0);
+    }
+    if (!sea::mesh_ensure_skin(m))
+    {
+        sea::mesh_free(m);
+        return (sea::mesh_t *)(0);
+    }
+
+    u32 jc = 4;
+    u32 col_body   = gfx_rgb(190, 205, 224);
+    u32 col_accent = gfx_rgb(80, 195, 240);
+    u32 col_limb   = gfx_rgb(235, 178, 86);
+    u32 col_visor  = gfx_rgb(110, 245, 255);
+
+    /* Joint 0 (root_torso): boots, legs, and armored chest */
+    _demo_push_skinned_box(m, vec3_f32(-0.24f, 0.36f, 0.0f), vec3_f32(0.14f, 0.36f, 0.16f), col_body,   0, 65535, 0, 0, jc);
+    _demo_push_skinned_box(m, vec3_f32( 0.24f, 0.36f, 0.0f), vec3_f32(0.14f, 0.36f, 0.16f), col_body,   0, 65535, 0, 0, jc);
+    _demo_push_skinned_box(m, vec3_f32( 0.00f, 1.06f, 0.0f), vec3_f32(0.42f, 0.38f, 0.24f), col_body,   0, 65535, 0, 0, jc);
+    _demo_push_skinned_box(m, vec3_f32( 0.00f, 1.08f, 0.25f), vec3_f32(0.24f, 0.14f, 0.05f), col_accent, 0, 65535, 0, 0, jc);
+
+    /* Blended neck collar (50% torso, 50% head) + Joint 1 rigid head & visor */
+    _demo_push_skinned_box(m, vec3_f32( 0.00f, 1.48f, 0.0f), vec3_f32(0.16f, 0.08f, 0.15f), col_limb,   0, 32768, 1, 32767, jc);
+    _demo_push_skinned_box(m, vec3_f32( 0.00f, 1.78f, 0.0f), vec3_f32(0.27f, 0.24f, 0.24f), col_body,   1, 65535, 0, 0, jc);
+    _demo_push_skinned_box(m, vec3_f32( 0.00f, 1.80f, 0.25f), vec3_f32(0.20f, 0.09f, 0.05f), col_visor,  1, 65535, 0, 0, jc);
+
+    /* Joint 2 (arm_l): blended shoulder + rigid left forearm */
+    _demo_push_skinned_box(m, vec3_f32(-0.56f, 1.24f, 0.0f), vec3_f32(0.14f, 0.14f, 0.14f), col_accent, 0, 19660, 2, 45875, jc);
+    _demo_push_skinned_box(m, vec3_f32(-0.62f, 0.86f, 0.0f), vec3_f32(0.11f, 0.30f, 0.11f), col_limb,   2, 65535, 0, 0, jc);
+
+    /* Joint 3 (arm_r): blended shoulder + rigid right waving arm */
+    _demo_push_skinned_box(m, vec3_f32( 0.56f, 1.24f, 0.0f), vec3_f32(0.14f, 0.14f, 0.14f), col_accent, 0, 19660, 3, 45875, jc);
+    _demo_push_skinned_box(m, vec3_f32( 0.62f, 0.86f, 0.0f), vec3_f32(0.11f, 0.30f, 0.11f), col_limb,   3, 65535, 0, 0, jc);
+
+    sea::mesh_compute_smooth_normals(m, 45.0f);
+    sea::mesh_compute_tangents(m);
+
+    sea::skeleton_t *sk = sea::skel_new(jc);
+    if (!sk)
+    {
+        sea::mesh_free(m);
+        return (sea::mesh_t *)(0);
+    }
+    sk->joints[0].parent   = -1;
+    sk->joints[0].bind_pos = vec3_f32(0.0f, 0.0f, 0.0f);
+    c::strncpy(&sk->joints[0].name[0], "root_torso", SEA_JOINT_NAME_MAX - 1);
+
+    sk->joints[1].parent   = 0;
+    sk->joints[1].bind_pos = vec3_f32(0.0f, 1.50f, 0.0f);
+    c::strncpy(&sk->joints[1].name[0], "head", SEA_JOINT_NAME_MAX - 1);
+
+    sk->joints[2].parent   = 0;
+    sk->joints[2].bind_pos = vec3_f32(-0.56f, 1.26f, 0.0f);
+    c::strncpy(&sk->joints[2].name[0], "arm_l", SEA_JOINT_NAME_MAX - 1);
+
+    sk->joints[3].parent   = 0;
+    sk->joints[3].bind_pos = vec3_f32( 0.56f, 1.26f, 0.0f);
+    c::strncpy(&sk->joints[3].name[0], "arm_r", SEA_JOINT_NAME_MAX - 1);
+
+    sea::skel_compute_inv_bind(sk);
+    sea::mesh_attach_skeleton(m, sk);
+
+    sea::anim_clip_t *clips = (sea::anim_clip_t *)c::calloc(1, sizeof(sea::anim_clip_t));
+    if (clips && sea::anim_clip_init(&clips[0], "wave_idle", 2.4f, 5))
+    {
+        vec3_f32_t ax = vec3_f32(1.0f, 0.0f, 0.0f);
+        vec3_f32_t ay = vec3_f32(0.0f, 1.0f, 0.0f);
+        vec3_f32_t az = vec3_f32(0.0f, 0.0f, 1.0f);
+
+        /* Channel 0: subtle breathing bob on root_torso */
+        if (sea::anim_channel_alloc(&clips[0].channels[0], 0, SEA_ANIM_PATH_POS, SEA_ANIM_INTERP_LINEAR, 5))
+        {
+            _demo_set_pos_key(&clips[0].channels[0], 0, 0.0f, vec3_f32(0.0f, 0.00f, 0.0f));
+            _demo_set_pos_key(&clips[0].channels[0], 1, 0.6f, vec3_f32(0.0f, 0.10f, 0.0f));
+            _demo_set_pos_key(&clips[0].channels[0], 2, 1.2f, vec3_f32(0.0f, 0.00f, 0.0f));
+            _demo_set_pos_key(&clips[0].channels[0], 3, 1.8f, vec3_f32(0.0f, 0.08f, 0.0f));
+            _demo_set_pos_key(&clips[0].channels[0], 4, 2.4f, vec3_f32(0.0f, 0.00f, 0.0f));
+        }
+
+        /* Channel 1: gentle torso twist */
+        if (sea::anim_channel_alloc(&clips[0].channels[1], 0, SEA_ANIM_PATH_ROT, SEA_ANIM_INTERP_LINEAR, 5))
+        {
+            _demo_set_rot_key(&clips[0].channels[1], 0, 0.0f, quat_f32_from_axis_angle(ay,  0.00f));
+            _demo_set_rot_key(&clips[0].channels[1], 1, 0.6f, quat_f32_from_axis_angle(ay,  0.18f));
+            _demo_set_rot_key(&clips[0].channels[1], 2, 1.2f, quat_f32_from_axis_angle(ay,  0.00f));
+            _demo_set_rot_key(&clips[0].channels[1], 3, 1.8f, quat_f32_from_axis_angle(ay, -0.18f));
+            _demo_set_rot_key(&clips[0].channels[1], 4, 2.4f, quat_f32_from_axis_angle(ay,  0.00f));
+        }
+
+        /* Channel 2: curious head look-around */
+        if (sea::anim_channel_alloc(&clips[0].channels[2], 1, SEA_ANIM_PATH_ROT, SEA_ANIM_INTERP_LINEAR, 5))
+        {
+            _demo_set_rot_key(&clips[0].channels[2], 0, 0.0f, quat_f32_from_euler( 0.00f,  0.00f, 0.0f));
+            _demo_set_rot_key(&clips[0].channels[2], 1, 0.6f, quat_f32_from_euler(-0.10f,  0.32f, 0.0f));
+            _demo_set_rot_key(&clips[0].channels[2], 2, 1.2f, quat_f32_from_euler( 0.08f,  0.00f, 0.0f));
+            _demo_set_rot_key(&clips[0].channels[2], 3, 1.8f, quat_f32_from_euler(-0.08f, -0.32f, 0.0f));
+            _demo_set_rot_key(&clips[0].channels[2], 4, 2.4f, quat_f32_from_euler( 0.00f,  0.00f, 0.0f));
+        }
+
+        /* Channel 3: left arm swinging forward/back */
+        if (sea::anim_channel_alloc(&clips[0].channels[3], 2, SEA_ANIM_PATH_ROT, SEA_ANIM_INTERP_LINEAR, 5))
+        {
+            _demo_set_rot_key(&clips[0].channels[3], 0, 0.0f, quat_f32_from_axis_angle(ax,  0.00f));
+            _demo_set_rot_key(&clips[0].channels[3], 1, 0.6f, quat_f32_from_axis_angle(ax, -0.55f));
+            _demo_set_rot_key(&clips[0].channels[3], 2, 1.2f, quat_f32_from_axis_angle(ax,  0.00f));
+            _demo_set_rot_key(&clips[0].channels[3], 3, 1.8f, quat_f32_from_axis_angle(ax,  0.48f));
+            _demo_set_rot_key(&clips[0].channels[3], 4, 2.4f, quat_f32_from_axis_angle(ax,  0.00f));
+        }
+
+        /* Channel 4: right arm raised high and waving side-to-side */
+        if (sea::anim_channel_alloc(&clips[0].channels[4], 3, SEA_ANIM_PATH_ROT, SEA_ANIM_INTERP_LINEAR, 5))
+        {
+            _demo_set_rot_key(&clips[0].channels[4], 0, 0.0f, quat_f32_from_axis_angle(az, 2.25f));
+            _demo_set_rot_key(&clips[0].channels[4], 1, 0.6f, quat_f32_from_axis_angle(az, 2.85f));
+            _demo_set_rot_key(&clips[0].channels[4], 2, 1.2f, quat_f32_from_axis_angle(az, 2.20f));
+            _demo_set_rot_key(&clips[0].channels[4], 3, 1.8f, quat_f32_from_axis_angle(az, 2.85f));
+            _demo_set_rot_key(&clips[0].channels[4], 4, 2.4f, quat_f32_from_axis_angle(az, 2.25f));
+        }
+
+        sea::mesh_attach_clips(m, clips, 1);
+    }
+    else if (clips)
+    {
+        c::free((u8 *)clips);
+    }
+
+    return m;
+}
+
+/* ---- Strictly Font-Relative Showcase HUD ---- */
+
+/* Apply crisp bloom threshold & CPU-SW HDR scale tuning for Full-PBR without altering library defaults */
+void _demo_apply_pbr_tuning(sea::renderer_t *r, u32 sw_res_pct)
+{
+    if (!r || r->pipeline.preset_id != SEA_PIPE_FULL_PBR)
+    {
+        return;
+    }
+    bool hw_live = (gpu::is_3d_active() && gpu::is_hw_available());
+    r->pipeline.sw_res_scale_pct = hw_live ? 100 : sw_res_pct;
+    for (u32 i = 0; i < r->pipeline.pass_count && i < GFX3D_MAX_PIPE_PASSES; i++)
+    {
+        if (r->pipeline.passes[i].kind == GFX3D_PASS_BLOOM_PREFILTER)
+        {
+            r->pipeline.passes[i].param0 = 1.75f;
+            r->pipeline.passes[i].param1 = 0.25f;
+        }
+        else if (r->pipeline.passes[i].kind == GFX3D_PASS_TONEMAP)
+        {
+            r->pipeline.passes[i].param1 = 0.42f;
+        }
+    }
+}
+
+void _demo_draw_hud(sea::engine_t *eng, bool cyber_alive, u32 sw_res_pct)
+{
+    if (!eng || !eng->cv)
+    {
+        return;
+    }
+
+    u32 cw = c::font_cell_w();
+    u32 ch = c::font_cell_h();
+    if (cw == 0)
+    {
+        cw = 8;
+    }
+    if (ch == 0)
+    {
+        ch = 16;
+    }
+
+    u32 vpad  = (ch >> 2) > 2 ? (ch >> 2) : 2;
+    u32 hud_h = ch * 2 + vpad * 3;
+    u32 win_w = (u32)eng->cv->w;
+    u32 win_h = (u32)eng->cv->h;
+
+    if (eng->mouse_look && eng->mouse_locked && win_w >= cw * 4 && win_h >= ch * 4)
+    {
+        u32 cx  = win_w >> 1;
+        u32 cy  = win_h >> 1;
+        u32 gap = (cw >> 1) > 2 ? (cw >> 1) : 2;
+        u32 arm = cw;
+        c::canvas_hline((u8 *)eng->cv, cx - gap - arm, cy, arm, 0xFFE8FFF0);
+        c::canvas_hline((u8 *)eng->cv, cx + gap + 1,   cy, arm, 0xFFE8FFF0);
+        c::canvas_vline((u8 *)eng->cv, cx, cy - gap - arm, arm, 0xFFE8FFF0);
+        c::canvas_vline((u8 *)eng->cv, cx, cy + gap + 1,   arm, 0xFFE8FFF0);
+    }
+
+    u8 line1[192];
+    u8 line2[192];
+    u32 fps_i = (u32)(eng->fps + 0.5f);
+    u32 ms_i  = (u32)(eng->frame_us / 1000);
+    u8 *tex_st = cyber_alive ? "ON" : "UNLOADED";
+
+    if (eng->r.hw_batch_dwords > 0)
+    {
+        c::snprintf(&line1[0], 192,
+                    "SEA SHOWCASE | %u FPS (%ums) | Pipe:%s | GPU:%s(%uDW) | Tris:%u/%u | FX:%s",
+                    (u64)fps_i, (u64)ms_i,
+                    sea::renderer_pipeline_name(&eng->r),
+                    gpu::mode_name(), (u64)eng->r.hw_batch_dwords,
+                    (u64)eng->r.tris_drawn, (u64)eng->r.tris_submitted,
+                    sea::renderer_post_fx_name(&eng->r));
+    }
+    else
+    {
+        c::snprintf(&line1[0], 192,
+                    "SEA SHOWCASE | %u FPS (%ums) | %ux%u | Pipe:%s | GPU:%s | Tris:%u/%u | FX:%s",
+                    (u64)fps_i, (u64)ms_i,
+                    (u64)eng->r.w, (u64)eng->r.h,
+                    sea::renderer_pipeline_name(&eng->r),
+                    gpu::mode_name(),
+                    (u64)eng->r.tris_drawn, (u64)eng->r.tris_submitted,
+                    sea::renderer_post_fx_name(&eng->r));
+    }
+
+    u8 *lock_hint = eng->mouse_locked ? "[Tab]Free" : "[Click/Tab]Look";
+    c::snprintf(&line2[0], 192,
+                "[F1..F4/B]Pipe [G]GPU [O]Res:%u%% [P]FX [[]/[]]Spr:%d [R]Spawn [X]Del [U]Tex:%s [Shift+F3]Perf %s [Esc]Quit",
+                (u64)sw_res_pct, (i64)eng->r.dither_spread, tex_st, lock_hint);
+
+    c::canvas_fill_rect((u8 *)eng->cv, 0, 0, win_w, hud_h, 0xFF101420);
+    c::canvas_text_px((u8 *)eng->cv, cw, vpad,              &line1[0], 0xFF88FFAA, 0xFF101420);
+    c::canvas_text_px((u8 *)eng->cv, cw, vpad * 2 + ch,     &line2[0], 0xFFCCCCDD, 0xFF101420);
+
+    /* Bottom-left font-relative pipeline mode pills */
+    u32 pill_h = ch + vpad * 2;
+    if (win_h > hud_h + pill_h + vpad * 2)
+    {
+        u32 py = win_h - pill_h - vpad;
+        u32 px = cw;
+        u8 *labels[4];
+        labels[0] = "[F1] PSX-Flat";
+        labels[1] = "[F2] Classic-Lit";
+        labels[2] = "[F3] Shadowed";
+        labels[3] = "[F4] Full-PBR";
+
+        u32 cur_p = eng->r.pipeline.preset_id;
+        for (u32 i = 0; i < 4; i++)
+        {
+            u32 tlen = (u32)c::strlen(labels[i]);
+            u32 pw   = (tlen + 2) * cw;
+            if (px + pw + cw > win_w)
+            {
+                break;
+            }
+            bool act = (cur_p == i);
+            u32 bg = act ? 0xFF1E5A78 : 0xFF141826;
+            u32 fg = act ? 0xFF88FFEE : 0xFF9AA4B8;
+            u32 bd = act ? 0xFF46DCFF : 0xFF2B3246;
+            c::canvas_fill_rect((u8 *)eng->cv, px, py, pw, pill_h, bg);
+            c::canvas_hline((u8 *)eng->cv, px, py,              pw, bd);
+            c::canvas_hline((u8 *)eng->cv, px, py + pill_h - 1, pw, bd);
+            c::canvas_vline((u8 *)eng->cv, px,          py, pill_h, bd);
+            c::canvas_vline((u8 *)eng->cv, px + pw - 1, py, pill_h, bd);
+            c::canvas_text_px((u8 *)eng->cv, px + cw, py + vpad, labels[i], fg, bg);
+            px = px + pw + cw;
+        }
+    }
+}
+
 void sea_demo_run()
 {
     sea::engine_t eng;
-    if (!sea::init(&eng, "Sea 3D Engine (MOSL + AOT Assets & Mixer)", 1600, 1000, 2))
+    if (!sea::init(&eng, "Sea 3D Unified Pipeline Showcase (PSX-Flat / Classic / Shadowed / Full-PBR)", 1600, 1000, 2))
     {
         "SEA DEMO: failed to initialize engine window.\n";
         return;
     }
     sea::set_mouse_look(&eng, true);
+
+    sea::telemetry_t tel;
+    sea::telemetry_init(&tel, "sea_demo", true, true);
+    sea::attach_telemetry(&eng, &tel);
+
+    /* Start in Full-PBR with selective emissive/specular bloom & 50% CPU-SW HDR scale (100% on HD520-3D) */
+    u32 sw_res_pct = 50;
+    sea::renderer_set_pipeline_preset(&eng.r, SEA_PIPE_FULL_PBR);
+    _demo_apply_pbr_tuning(&eng.r, sw_res_pct);
+
+    /* Register a custom 4-color "Cyber-4" ordered-dithering post-FX shader */
+    gfx::palette_t cyber_pal;
+    gfx::palette_clear(&cyber_pal);
+    gfx::palette_add(&cyber_pal, 0x000A0F1E);
+    gfx::palette_add(&cyber_pal, 0x001E4D7A);
+    gfx::palette_add(&cyber_pal, 0x0046DCFF);
+    gfx::palette_add(&cyber_pal, 0x00FFF2C8);
+    gfx3d::register_post_palette_fx("Cyber-4", &cyber_pal, 72, 0, false);
 
     pool_t prop_pool;
     c::memset((u8 *)&prop_pool, 0, sizeof(pool_t));
@@ -39,18 +621,45 @@ void sea_demo_run()
         return;
     }
 
-    /* Register textures, meshes, and synth SFX in eng.assets by name + generational ID */
-    u64 h_t_floor = assets_push_tex(&eng.assets, "tex_floor",
-                                    gfx::tex_checker(64, 64, 16, gfx_rgb(68, 76, 94), gfx_rgb(46, 52, 66)));
-    u64 h_t_brick = assets_push_tex(&eng.assets, "tex_brick", gfx::tex_brick(64, 64));
-    u64 h_t_stone = assets_push_tex(&eng.assets, "tex_stone", gfx::tex_stone(64, 64));
-    u64 h_t_cyber = assets_push_tex(&eng.assets, "tex_cyber",
-                                    gfx::tex_grid(64, 64, gfx_rgb(18, 34, 56), gfx_rgb(70, 220, 255)));
+    /* Configure balanced daylight contrast so only emissives & sharp metallic glints cross bloom threshold */
+    eng.world.sky_top      = 0xFF1B3A6B;
+    eng.world.sky_bot      = 0xFF9BC2E6;
+    eng.world.sun_dir      = vec3_f32_normalize(vec3_f32(0.58f, 0.72f, 0.38f));
+    eng.world.sun_strength = 0.92f;
+    eng.world.ambient      = 0.18f;
+    eng.world.fog_enabled  = 0;
+    eng.world.sync_env     = 1;
 
-    u64 h_m_floor   = assets_push_mesh(&eng.assets, "mesh_floor",   sea::mesh_plane(32.0f, 32.0f, 8, 8, 2.0f));
-    u64 h_m_cube    = assets_push_mesh(&eng.assets, "mesh_cube",    sea::mesh_cube());
-    u64 h_m_pyramid = assets_push_mesh(&eng.assets, "mesh_pyramid", sea::mesh_pyramid());
-    u64 h_m_sphere  = assets_push_mesh(&eng.assets, "mesh_sphere",  sea::mesh_sphere(14, 10));
+    /* Register crisp 128x128 base + procedural 5-map PBR textures in eng.assets */
+    u64 h_t_floor   = assets_push_tex(&eng.assets, "tex_floor",
+                                      gfx::tex_checker(128, 128, 32, gfx_rgb(76, 84, 102), gfx_rgb(48, 54, 68)));
+    u64 h_t_brick   = assets_push_tex(&eng.assets, "tex_brick", gfx::tex_brick(128, 128));
+    u64 h_t_stone   = assets_push_tex(&eng.assets, "tex_stone", gfx::tex_stone(128, 128));
+    u64 h_t_cyber   = assets_push_tex(&eng.assets, "tex_cyber",
+                                      gfx::tex_grid(128, 128, gfx_rgb(18, 34, 56), gfx_rgb(70, 220, 255)));
+    u64 h_t_norm    = assets_push_tex(&eng.assets, "tex_pbr_normal",    _demo_make_pbr_normal(128, 128));
+    u64 h_t_rough   = assets_push_tex(&eng.assets, "tex_pbr_roughness", _demo_make_pbr_roughness(128, 128));
+    u64 h_t_metal   = assets_push_tex(&eng.assets, "tex_pbr_metallic",  _demo_make_pbr_metallic(128, 128));
+    u64 h_t_ao      = assets_push_tex(&eng.assets, "tex_pbr_ao",        _demo_make_pbr_ao(128, 128));
+    u64 h_t_emiss   = assets_push_tex(&eng.assets, "tex_pbr_emissive",  _demo_make_pbr_emissive(128, 128));
+
+    /* Procedural meshes with smooth normals & tangents for crisp PBR + normal mapping */
+    sea::mesh_t *m_floor = sea::mesh_plane(32.0f, 32.0f, 8, 8, 2.0f);
+    sea::mesh_compute_tangents(m_floor);
+    sea::mesh_t *m_cube = sea::mesh_cube();
+    sea::mesh_compute_tangents(m_cube);
+    sea::mesh_t *m_pyr = sea::mesh_pyramid();
+    sea::mesh_compute_tangents(m_pyr);
+    sea::mesh_t *m_sph = sea::mesh_sphere(18, 12);
+    sea::mesh_compute_smooth_normals(m_sph, 85.0f);
+    sea::mesh_compute_tangents(m_sph);
+    sea::mesh_t *m_bot = _demo_build_skinned_automaton();
+
+    u64 h_m_floor   = assets_push_mesh(&eng.assets, "mesh_floor",   m_floor);
+    u64 h_m_cube    = assets_push_mesh(&eng.assets, "mesh_cube",    m_cube);
+    u64 h_m_pyramid = assets_push_mesh(&eng.assets, "mesh_pyramid", m_pyr);
+    u64 h_m_sphere  = assets_push_mesh(&eng.assets, "mesh_sphere",  m_sph);
+    u64 h_m_bot     = assets_push_mesh(&eng.assets, "mesh_bot",     m_bot);
 
     aot_sound_t sfx_tmp;
     if (aot_sound_make_tone(&sfx_tmp, 660, 110, 48000, 7000, AOT_WAVE_TRI))
@@ -62,38 +671,121 @@ void sea_demo_run()
         assets_push_sound(&eng.assets, "sfx_despawn", &sfx_tmp);
     }
 
-    /* Spawn world geometry via safe asset handles & names (zero raw asset pointers!) */
-    sea::spawn_named(&eng.world, "mesh_floor", "tex_floor",
-                     vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(0.0f, 0.0f, 0.0f),
-                     vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+    /* Ground floor with normal + AO response for shadow reception & GI bounce */
+    u64 e_floor = sea::spawn_asset(&eng.world, h_m_floor, h_t_floor,
+                                   vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(0.0f, 0.0f, 0.0f),
+                                   vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+    sea::entity_t *fl_ent = sea::entity_get(&eng.world, e_floor);
+    sea::entity_set_name(fl_ent, "PBR_Floor");
+    sea::entity_set_pbr(fl_ent, 0.08f, 0.62f, 0.85f, 0.75f, SEA_SHADE_PIXEL, 0);
+    sea::entity_set_pbr_maps(fl_ent, h_t_norm, 0, 0, h_t_ao, 0);
 
+    /* Center hero cube (demonstrates normal map + live [U] texture unload/reload) */
     u64 e_hero = sea::spawn_asset(&eng.world, h_m_cube, h_t_cyber,
-                                  vec3_f32(0.0f, 2.2f, -2.0f), vec3_f32(0.0f, 0.0f, 0.0f),
-                                  vec3_f32(1.8f, 1.8f, 1.8f), 0xFFFFFFFF);
-    u64 e_orb  = sea::spawn_asset(&eng.world, h_m_sphere, h_t_stone,
-                                  vec3_f32(0.0f, 4.6f, -2.0f), vec3_f32(0.0f, 0.0f, 0.0f),
-                                  vec3_f32(1.6f, 1.6f, 1.6f), gfx_rgb(255, 220, 140));
+                                  vec3_f32(0.0f, 2.2f, -2.5f), vec3_f32(0.0f, 0.0f, 0.0f),
+                                  vec3_f32(1.7f, 1.7f, 1.7f), 0xFFFFFFFF);
+    sea::entity_t *hero_ent = sea::entity_get(&eng.world, e_hero);
+    sea::entity_set_name(hero_ent, "Hero_CyberCube");
+    hero_ent->flags = hero_ent->flags | SEA_ENT_CAST_SHADOW;
+    sea::entity_set_pbr(hero_ent, 0.65f, 0.28f, 1.0f, 1.15f, SEA_SHADE_PIXEL, 0);
+    sea::entity_set_pbr_maps(hero_ent, h_t_norm, h_t_rough, h_t_metal, h_t_ao, 0);
+
+    /* Floating golden metallic orb above hero cube */
+    u64 e_orb = sea::spawn_asset(&eng.world, h_m_sphere, h_t_stone,
+                                 vec3_f32(0.0f, 4.7f, -2.5f), vec3_f32(0.0f, 0.0f, 0.0f),
+                                 vec3_f32(1.3f, 1.3f, 1.3f), gfx_rgb(255, 214, 122));
+    sea::entity_t *orb_ent = sea::entity_get(&eng.world, e_orb);
+    sea::entity_set_name(orb_ent, "Gold_MetalOrb");
+    orb_ent->flags = orb_ent->flags | SEA_ENT_CAST_SHADOW;
+    sea::entity_set_pbr(orb_ent, 0.96f, 0.16f, 1.0f, 0.85f, SEA_SHADE_PIXEL, 0);
+    sea::entity_set_pbr_maps(orb_ent, h_t_norm, 0, 0, h_t_ao, 0);
+
+    /* PBR Material Trio in foreground: Brushed 5-Map Alloy, Rough Clay, and Glossy Chrome */
+    u64 e_pbr_alloy = sea::spawn_asset(&eng.world, h_m_sphere, h_t_stone,
+                                       vec3_f32(-3.2f, 1.15f, 1.4f), vec3_f32(0.0f, 0.0f, 0.0f),
+                                       vec3_f32(1.1f, 1.1f, 1.1f), gfx_rgb(210, 224, 240));
+    sea::entity_t *pa = sea::entity_get(&eng.world, e_pbr_alloy);
+    sea::entity_set_name(pa, "PBR_5Map_Alloy");
+    pa->flags = pa->flags | SEA_ENT_CAST_SHADOW;
+    sea::entity_set_pbr(pa, 0.90f, 0.35f, 1.0f, 1.25f, SEA_SHADE_PIXEL, 0);
+    sea::entity_set_pbr_maps(pa, h_t_norm, h_t_rough, h_t_metal, h_t_ao, 0);
+
+    u64 e_pbr_rough = sea::spawn_asset(&eng.world, h_m_sphere, h_t_brick,
+                                       vec3_f32(-1.1f, 1.05f, 2.2f), vec3_f32(0.0f, 0.0f, 0.0f),
+                                       vec3_f32(1.0f, 1.0f, 1.0f), gfx_rgb(228, 124, 96));
+    sea::entity_t *pr_ent = sea::entity_get(&eng.world, e_pbr_rough);
+    sea::entity_set_name(pr_ent, "PBR_Rough_Clay");
+    pr_ent->flags = pr_ent->flags | SEA_ENT_CAST_SHADOW;
+    sea::entity_set_pbr(pr_ent, 0.02f, 0.92f, 1.0f, 1.0f, SEA_SHADE_PIXEL, 0);
+    sea::entity_set_pbr_maps(pr_ent, h_t_norm, 0, 0, h_t_ao, 0);
+
+    /* Glowing HDR Emissive Cyan Beacon Lamp (demonstrates HDR bloom + colored GI bounce!) */
+    u64 e_beacon = sea::spawn_asset(&eng.world, h_m_cube, h_t_cyber,
+                                    vec3_f32(-3.8f, 1.8f, -1.6f), vec3_f32(0.0f, 0.4f, 0.0f),
+                                    vec3_f32(0.85f, 2.4f, 0.85f), gfx_rgb(160, 240, 255));
+    sea::entity_t *bc_ent = sea::entity_get(&eng.world, e_beacon);
+    sea::entity_set_name(bc_ent, "HDR_Emissive_Beacon");
+    bc_ent->flags = bc_ent->flags | SEA_ENT_CAST_SHADOW;
+    sea::entity_set_pbr(bc_ent, 0.25f, 0.22f, 1.0f, 1.0f, SEA_SHADE_PIXEL, 0);
+    sea::entity_set_emissive(bc_ent, 0.25f, 0.92f, 1.0f, 3.2f);
+    sea::entity_set_pbr_maps(bc_ent, h_t_norm, 0, 0, 0, h_t_emiss);
+
+    /* Articulated 4-Bone Skinned Automaton waving smoothly on BOTH CPU-SW and HD520-3D */
+    u64 e_bot = sea::spawn_asset(&eng.world, h_m_bot, 0,
+                                 vec3_f32(2.8f, 0.0f, 1.6f), vec3_f32(0.0f, -0.45f, 0.0f),
+                                 vec3_f32(1.25f, 1.25f, 1.25f), 0xFFFFFFFF);
+    sea::entity_t *bot_ent = sea::entity_get(&eng.world, e_bot);
+    sea::entity_set_name(bot_ent, "Skinned_Automaton");
+    bot_ent->flags = bot_ent->flags | SEA_ENT_CAST_SHADOW;
+    sea::entity_set_pbr(bot_ent, 0.55f, 0.30f, 1.0f, 1.0f, SEA_SHADE_PIXEL, 0);
+    sea::entity_set_skel_anim(bot_ent, 0, 1.0f, true, true);
+
+    /* Scenic shadow-casting pyramids, colonnade pillars, and back GI-bounce wall */
     u64 e_pyr1 = sea::spawn_asset(&eng.world, h_m_pyramid, h_t_brick,
-                                  vec3_f32(-5.0f, 0.0f, -6.0f), vec3_f32(0.0f, 0.0f, 0.0f),
+                                  vec3_f32(-5.4f, 0.0f, -6.4f), vec3_f32(0.0f, 0.0f, 0.0f),
                                   vec3_f32(2.8f, 3.6f, 2.8f), 0xFFFFFFFF);
+    sea::entity_t *pyr1_ent = sea::entity_get(&eng.world, e_pyr1);
+    pyr1_ent->flags = pyr1_ent->flags | SEA_ENT_CAST_SHADOW;
+
     u64 e_pyr2 = sea::spawn_asset(&eng.world, h_m_pyramid, h_t_brick,
-                                  vec3_f32( 5.0f, 0.0f, -6.0f), vec3_f32(0.0f, 0.0f, 0.0f),
+                                  vec3_f32( 5.4f, 0.0f, -6.4f), vec3_f32(0.0f, 0.0f, 0.0f),
                                   vec3_f32(2.8f, 3.6f, 2.8f), 0xFFFFFFFF);
+    sea::entity_t *pyr2_ent = sea::entity_get(&eng.world, e_pyr2);
+    pyr2_ent->flags = pyr2_ent->flags | SEA_ENT_CAST_SHADOW;
 
     for (i32 i = 0; i < 4; i++)
     {
         f32 z = -10.0f + (f32)i * 4.5f;
-        sea::spawn_asset(&eng.world, h_m_cube, h_t_stone,
-                         vec3_f32(-7.5f, 2.5f, z), vec3_f32(0.0f, 0.0f, 0.0f),
-                         vec3_f32(1.1f, 5.0f, 1.1f), 0xFFFFFFFF);
-        sea::spawn_asset(&eng.world, h_m_cube, h_t_stone,
-                         vec3_f32( 7.5f, 2.5f, z), vec3_f32(0.0f, 0.0f, 0.0f),
-                         vec3_f32(1.1f, 5.0f, 1.1f), 0xFFFFFFFF);
+        u64 pl = sea::spawn_asset(&eng.world, h_m_cube, h_t_stone,
+                                  vec3_f32(-7.5f, 2.5f, z), vec3_f32(0.0f, 0.0f, 0.0f),
+                                  vec3_f32(1.1f, 5.0f, 1.1f), 0xFFFFFFFF);
+        sea::entity_t *ple = sea::entity_get(&eng.world, pl);
+        ple->flags = ple->flags | SEA_ENT_CAST_SHADOW;
+        sea::entity_set_pbr(ple, 0.12f, 0.68f, 1.0f, 1.0f, SEA_SHADE_PIXEL, 0);
+        sea::entity_set_pbr_maps(ple, h_t_norm, 0, 0, h_t_ao, 0);
+
+        u64 pr = sea::spawn_asset(&eng.world, h_m_cube, h_t_stone,
+                                  vec3_f32( 7.5f, 2.5f, z), vec3_f32(0.0f, 0.0f, 0.0f),
+                                  vec3_f32(1.1f, 5.0f, 1.1f), 0xFFFFFFFF);
+        sea::entity_t *pre = sea::entity_get(&eng.world, pr);
+        pre->flags = pre->flags | SEA_ENT_CAST_SHADOW;
+        sea::entity_set_pbr(pre, 0.78f, 0.32f, 1.0f, 1.0f, SEA_SHADE_PIXEL, 0);
+        sea::entity_set_pbr_maps(pre, h_t_norm, h_t_rough, h_t_metal, h_t_ao, 0);
     }
 
-    sea::spawn_asset(&eng.world, h_m_cube, h_t_brick,
-                     vec3_f32(0.0f, 3.0f, -13.0f), vec3_f32(0.0f, 0.0f, 0.0f),
-                     vec3_f32(16.0f, 6.0f, 1.2f), 0xFFFFFFFF);
+    u64 e_wall = sea::spawn_asset(&eng.world, h_m_cube, h_t_brick,
+                                  vec3_f32(0.0f, 3.0f, -13.0f), vec3_f32(0.0f, 0.0f, 0.0f),
+                                  vec3_f32(16.0f, 6.0f, 1.2f), 0xFFFFFFFF);
+    sea::entity_t *wall_ent = sea::entity_get(&eng.world, e_wall);
+    wall_ent->flags = wall_ent->flags | SEA_ENT_CAST_SHADOW;
+
+    /* Dynamic scene lights synced via eng.world.sync_env = 1 */
+    u64 e_orbit_light = sea::spawn_light(&eng.world, "Orbit_Amber",
+                                         vec3_f32(4.2f, 3.4f, -2.5f),
+                                         gfx_rgb(255, 198, 120), 1.45f, 15.0f, SEA_LIGHT_POINT);
+    sea::spawn_light(&eng.world, "Beacon_Cyan",
+                     vec3_f32(-3.6f, 2.2f, -1.2f),
+                     gfx_rgb(70, 225, 255), 1.35f, 11.0f, SEA_LIGHT_POINT);
 
     u64 prop_meshes[3];
     prop_meshes[0] = h_m_cube;
@@ -108,17 +800,40 @@ void sea_demo_run()
     u32  prop_seq    = 0;
     bool cyber_alive = true;
 
-    eng.cam.pos   = vec3_f32(0.0f, 3.0f, 9.5f);
-    eng.cam.pitch = -0.10f;
+    eng.cam.pos   = vec3_f32(0.0f, 3.1f, 9.2f);
+    eng.cam.pitch = -0.11f;
     gfx_camera_f32_update_vectors(&eng.cam);
 
     f32 t_acc = 0.0f;
     while (sea::begin_frame(&eng))
     {
+        u64 sim_t0 = sea::telemetry_mark();
         t_acc = t_acc + eng.dt;
+
+        /* [F3] selects Shadowed pipeline; [Shift+F3] toggles the telemetry overlay */
+        if (input::pressed(SC_F3))
+        {
+            bool shift_held = input::down(SC_LSHIFT) || input::down(SC_RSHIFT);
+            if (!shift_held)
+            {
+                tel.overlay_on = !tel.overlay_on;
+                sea::renderer_set_pipeline_preset(&eng.r, SEA_PIPE_SHADOWED);
+            }
+        }
+        /* [O] cycles CPU-SW HDR resolution scale (50% -> 75% -> 100%) */
+        if (input::pressed(SC_O))
+        {
+            sw_res_pct = (sw_res_pct == 50) ? 75 : ((sw_res_pct == 75) ? 100 : 50);
+            _demo_apply_pbr_tuning(&eng.r, sw_res_pct);
+        }
+        if (input::pressed(SC_B) || input::pressed(SC_F4) || input::pressed(SC_G))
+        {
+            _demo_apply_pbr_tuning(&eng.r, sw_res_pct);
+        }
+
         sea::cam_fps_update(&eng, 7.0f);
 
-        /* [R] Spawn a dynamic prop using safe asset handles + play mixed spawn SFX */
+        /* [R] Spawn a dynamic shadow-casting prop using safe asset handles + play spawn SFX */
         if (input::pressed(SC_R))
         {
             u64 ph = pool_alloc(&prop_pool);
@@ -135,6 +850,12 @@ void sea_demo_run()
                                           vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
                 if (eh != 0)
                 {
+                    sea::entity_t *ne = sea::entity_get(&eng.world, eh);
+                    ne->flags = ne->flags | SEA_ENT_CAST_SHADOW;
+                    if (k == 2)
+                    {
+                        sea::entity_set_pbr(ne, 0.85f, 0.22f, 1.0f, 1.0f, SEA_SHADE_PIXEL, 0);
+                    }
                     demo_prop_t *pr = (demo_prop_t *)pool_get(&prop_pool, ph);
                     pr->ent_h  = eh;
                     pr->base_y = sp.y;
@@ -149,7 +870,7 @@ void sea_demo_run()
             }
         }
 
-        /* [X] Despawn earliest live prop (punches a gap) + play mixed despawn SFX */
+        /* [X] Despawn earliest live prop (punches a gap) + play despawn SFX */
         if (input::pressed(SC_X))
         {
             for (u32 i = 1; i < prop_pool.top; i++)
@@ -177,23 +898,27 @@ void sea_demo_run()
             else
             {
                 h_t_cyber = assets_push_tex(&eng.assets, "tex_cyber",
-                                            gfx::tex_grid(64, 64, gfx_rgb(18, 34, 56), gfx_rgb(70, 220, 255)));
-                sea::entity_get(&eng.world, e_hero)->tex_h = h_t_cyber;
+                                            gfx::tex_grid(128, 128, gfx_rgb(18, 34, 56), gfx_rgb(70, 220, 255)));
+                sea::entity_get(&eng.world, e_hero)->tex_h   = h_t_cyber;
+                sea::entity_get(&eng.world, e_beacon)->tex_h = h_t_cyber;
                 prop_texs[0] = h_t_cyber;
                 cyber_alive  = true;
             }
         }
 
+        /* Animate hero props, PBR spheres, beacon glow, and orbiting warm point light */
         sea::entity_t *hero = sea::entity_get(&eng.world, e_hero);
-        hero->rot.y = t_acc * 0.9f;
-        hero->rot.x = t_acc * 0.45f;
+        hero->rot.y = t_acc * 0.85f;
+        hero->rot.x = t_acc * 0.42f;
 
         sea::entity_t *orb = sea::entity_get(&eng.world, e_orb);
-        orb->pos.y = 4.5f + sin_f32(t_acc * 2.2f) * 0.45f;
+        orb->pos.y = 4.6f + sin_f32(t_acc * 2.2f) * 0.42f;
         orb->rot.y = -t_acc * 1.1f;
 
-        sea::entity_get(&eng.world, e_pyr1)->rot.y =  t_acc * 0.25f;
-        sea::entity_get(&eng.world, e_pyr2)->rot.y = -t_acc * 0.25f;
+        sea::entity_get(&eng.world, e_pbr_alloy)->rot.y = t_acc * 0.55f;
+        sea::entity_get(&eng.world, e_beacon)->rot.y    = 0.4f + sin_f32(t_acc * 0.7f) * 0.35f;
+        sea::entity_get(&eng.world, e_pyr1)->rot.y      =  t_acc * 0.25f;
+        sea::entity_get(&eng.world, e_pyr2)->rot.y      = -t_acc * 0.25f;
 
         for (u32 i = 1; i < prop_pool.top; i++)
         {
@@ -207,14 +932,27 @@ void sea_demo_run()
             pe->rot.y = t_acc * pr->spin;
         }
 
-        sea::set_point_light(&eng.r, 0,
-                             vec3_f32(cos_f32(t_acc * 1.4f) * 4.5f,
-                                      3.2f,
-                                      -2.0f + sin_f32(t_acc * 1.4f) * 4.5f),
-                             14.0f, 1.3f, gfx_rgb(255, 200, 120));
+        sea::entity_t *ol = sea::entity_get(&eng.world, e_orbit_light);
+        ol->pos = vec3_f32(cos_f32(t_acc * 1.35f) * 4.6f,
+                           3.3f + sin_f32(t_acc * 2.0f) * 0.4f,
+                           -2.5f + sin_f32(t_acc * 1.35f) * 4.6f);
+
+        /* Advance articulated skeletal pose on BOTH CPU-SW and HD520-3D */
+        sea::skel_tick_world(&eng.world, eng.dt);
+
+        sea::telemetry_add_sim(&tel, sim_t0);
+        sea::telemetry_set_context(&tel, eng.cam.pos, 0, 1, 8.0f, 0, 0);
 
         sea::draw_world(&eng);
-        sea::end_frame(&eng, true);
+        if (sea::blit_to_canvas(&eng))
+        {
+            _demo_draw_hud(&eng, cyber_alive, sw_res_pct);
+            sea::finish_frame(&eng, false);
+        }
+        else
+        {
+            c::task_yield();
+        }
     }
 
     pool_destroy(&prop_pool);

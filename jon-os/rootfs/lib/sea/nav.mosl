@@ -253,25 +253,35 @@ void nav_set_cell(nav_grid_t *ng, i32 gx, i32 gz, u8 val)
 
 /* ---- Baking Walkability from Physics World & Terrain ---- */
 
-//# Build walkability & heights across all cells from physics colliders and terrain/ground slope.
-void nav_build_from_world(nav_grid_t *ng, phys_world_t *pw, world_t *w,
-                          f32 max_slope_cos = 0.70f, f32 agent_radius = 0.35f,
-                          f32 agent_height = 1.7f, f32 step_height = 0.45f,
-                          u32 layer_mask = SEA_LAYER_WORLD)
+//# Incrementally build walkability & heights across rows [row_start, row_start + row_count).
+void nav_build_from_world_rows(nav_grid_t *ng, phys_world_t *pw, world_t *w,
+                               u32 row_start, u32 row_count, bool sync_world = false,
+                               f32 max_slope_cos = 0.70f, f32 agent_radius = 0.35f,
+                               f32 agent_height = 1.7f, f32 step_height = 0.45f,
+                               u32 layer_mask = SEA_LAYER_WORLD)
 {
-    if (!ng || !ng->cells || !ng->heights || !pw || !w)
+    if (!ng || !ng->cells || !ng->heights || !pw || !w || row_start >= ng->depth || row_count == 0)
     {
         return;
     }
 
-    phys_sync_world(pw, w);
+    if (sync_world)
+    {
+        phys_sync_world(pw, w);
+    }
+
+    u32 row_end = row_start + row_count;
+    if (row_end > ng->depth)
+    {
+        row_end = ng->depth;
+    }
 
     f32 pr = (agent_radius > 0.1f) ? agent_radius : 0.1f;
     f32 ah = (agent_height > pr * 2.0f + 0.1f) ? agent_height : (pr * 2.0f + 0.1f);
     f32 sh = (step_height >= 0.0f) ? step_height : 0.0f;
 
     overlap_hit_t hit;
-    for (u32 gz = 0; gz < ng->depth; gz++)
+    for (u32 gz = row_start; gz < row_end; gz++)
     {
         f32 wz = ng->origin_z + ((f32)gz + 0.5f) * ng->cell_size;
         for (u32 gx = 0; gx < ng->width; gx++)
@@ -300,7 +310,59 @@ void nav_build_from_world(nav_grid_t *ng, phys_world_t *pw, world_t *w,
             u32 n0 = sphere_overlap(pw, w, vec3_f32(wx, y_low, wz), pr, layer_mask, false, &hit, 1, 0);
             if (n0 > 0)
             {
-                ng->cells[idx] = SEA_NAV_BLOCKED;
+                /* Probe downward for elevated walkable decks/plinths/stairs with clear headroom */
+                ray_hit_t rh;
+                bool deck_ok = false;
+                if (raycast(pw, w, vec3_f32(wx, gy + 2.45f, wz), vec3_f32(0.0f, -1.0f, 0.0f),
+                            2.42f, layer_mask, false, &rh, 0) &&
+                    rh.dist > 0.05f && rh.normal.y >= max_slope_cos && rh.point.y > gy + 0.05f)
+                {
+                    bool wide_deck = (rh.point.y <= gy + sh + 0.05f);
+                    if (!wide_deck && rh.ent_h != 0)
+                    {
+                        u32 hslot = (u32)(rh.ent_h & 0xFFFFFFFF);
+                        if (hslot > 0 && hslot < pw->slot_cap)
+                        {
+                            aabb_f32_t *hb = &pw->slots[hslot].aabb;
+                            f32 sx = hb->max.x - hb->min.x;
+                            f32 sz = hb->max.z - hb->min.z;
+                            f32 smax = (sx > sz) ? sx : sz;
+                            f32 smin = (sx < sz) ? sx : sz;
+                            if (smax >= 3.2f && smin >= 0.55f)
+                            {
+                                wide_deck = true;
+                            }
+                        }
+                    }
+                    if (wide_deck)
+                    {
+                        f32 top_y  = rh.point.y;
+                        f32 y_low2 = top_y + sh + pr;
+                        f32 y_hi2  = top_y + ah - pr;
+                        if (y_hi2 < y_low2)
+                        {
+                            y_hi2 = y_low2;
+                        }
+                        if (sphere_overlap(pw, w, vec3_f32(wx, y_low2, wz), pr, layer_mask, false, &hit, 1, 0) == 0)
+                        {
+                            bool hi_ok = true;
+                            if (y_hi2 > y_low2 + 0.05f)
+                            {
+                                hi_ok = (sphere_overlap(pw, w, vec3_f32(wx, y_hi2, wz), pr, layer_mask, false, &hit, 1, 0) == 0);
+                            }
+                            if (hi_ok)
+                            {
+                                ng->heights[idx] = top_y;
+                                ng->cells[idx]   = SEA_NAV_WALKABLE;
+                                deck_ok          = true;
+                            }
+                        }
+                    }
+                }
+                if (!deck_ok)
+                {
+                    ng->cells[idx] = SEA_NAV_BLOCKED;
+                }
                 continue;
             }
 
@@ -317,6 +379,20 @@ void nav_build_from_world(nav_grid_t *ng, phys_world_t *pw, world_t *w,
             ng->cells[idx] = SEA_NAV_WALKABLE;
         }
     }
+}
+
+//# Build walkability & heights across all cells from physics colliders and terrain/ground slope.
+void nav_build_from_world(nav_grid_t *ng, phys_world_t *pw, world_t *w,
+                          f32 max_slope_cos = 0.70f, f32 agent_radius = 0.35f,
+                          f32 agent_height = 1.7f, f32 step_height = 0.45f,
+                          u32 layer_mask = SEA_LAYER_WORLD)
+{
+    if (!ng)
+    {
+        return;
+    }
+    nav_build_from_world_rows(ng, pw, w, 0, ng->depth, true,
+                              max_slope_cos, agent_radius, agent_height, step_height, layer_mask);
 }
 
 /* ---- Bounded 8-Directional A* Pathfinder (Binary Min-Heap, Zero Per-Call Allocs) ---- */
@@ -393,25 +469,79 @@ f32 _nav_octile(i32 ax, i32 az, i32 bx, i32 bz)
     return (f32)(mx - mn) + 1.41421356f * (f32)mn;
 }
 
-bool _nav_snap_walkable(nav_grid_t *ng, i32 *gx, i32 *gz, i32 max_rad)
+bool _nav_snap_walkable(nav_grid_t *ng, i32 *gx, i32 *gz, i32 max_rad,
+                        i32 ref_x = 0, i32 ref_z = 0, bool use_ref = false,
+                        f32 ref_y = 0.0f, bool use_y = false)
 {
     if (nav_is_walkable(ng, *gx, *gz))
     {
         return true;
     }
+    i32 ox = *gx;
+    i32 oz = *gz;
     for (i32 r = 1; r <= max_rad; r++)
     {
+        bool found_y  = false;
+        i32  best_yx  = ox;
+        i32  best_yz  = oz;
+        i32  best_yd2 = 0x7FFFFFFF;
+        bool found_a  = false;
+        i32  best_ax  = ox;
+        i32  best_az  = oz;
+        i32  best_ad2 = 0x7FFFFFFF;
+
         for (i32 dz = -r; dz <= r; dz++)
         {
             for (i32 dx = -r; dx <= r; dx++)
             {
-                if (nav_is_walkable(ng, *gx + dx, *gz + dz))
+                if (dx != -r && dx != r && dz != -r && dz != r)
                 {
-                    *gx = *gx + dx;
-                    *gz = *gz + dz;
-                    return true;
+                    continue;
+                }
+                i32 cx = ox + dx;
+                i32 cz = oz + dz;
+                if (!nav_is_walkable(ng, cx, cz))
+                {
+                    continue;
+                }
+                i32 score = dx * dx + dz * dz;
+                if (use_ref)
+                {
+                    i32 rx = cx - ref_x;
+                    i32 rz = cz - ref_z;
+                    score = rx * rx + rz * rz;
+                }
+                u32 cidx = (u32)cz * ng->width + (u32)cx;
+                if (use_y && abs_f32(ng->heights[cidx] - ref_y) <= 1.15f)
+                {
+                    if (!found_y || score < best_yd2)
+                    {
+                        found_y  = true;
+                        best_yd2 = score;
+                        best_yx  = cx;
+                        best_yz  = cz;
+                    }
+                }
+                if (!found_a || score < best_ad2)
+                {
+                    found_a  = true;
+                    best_ad2 = score;
+                    best_ax  = cx;
+                    best_az  = cz;
                 }
             }
+        }
+        if (found_y)
+        {
+            *gx = best_yx;
+            *gz = best_yz;
+            return true;
+        }
+        if (found_a)
+        {
+            *gx = best_ax;
+            *gz = best_az;
+            return true;
         }
     }
     return false;
@@ -440,7 +570,8 @@ u32 nav_find_path(nav_grid_t *ng, vec3_f32_t start_world, vec3_f32_t goal_world,
 
     if (snap_blocked)
     {
-        if (!_nav_snap_walkable(ng, &sx, &sz, 2) || !_nav_snap_walkable(ng, &gx, &gz, 2))
+        if (!_nav_snap_walkable(ng, &sx, &sz, 2, gx, gz, true, start_world.y, true) ||
+            !_nav_snap_walkable(ng, &gx, &gz, 2, sx, sz, true, goal_world.y, true))
         {
             return 0;
         }
@@ -534,6 +665,15 @@ u32 nav_find_path(nav_grid_t *ng, vec3_f32_t start_world, vec3_f32_t goal_world,
             }
 
             u32 nidx = (u32)nz * ng->width + (u32)nx;
+            f32 max_step = ng->cell_size * 0.80f;
+            if (max_step < 0.80f)
+            {
+                max_step = 0.80f;
+            }
+            if (abs_f32(ng->heights[nidx] - ng->heights[cur]) > max_step)
+            {
+                continue;
+            }
             f32 step_cost = (dx != 0 && dz != 0) ? 1.41421356f : 1.0f;
             f32 cand_g    = cur_g + step_cost;
 

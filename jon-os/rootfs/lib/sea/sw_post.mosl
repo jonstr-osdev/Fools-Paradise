@@ -1,0 +1,2102 @@
+/*************************************************************************************//*
+/
+/  Sea 3D CPU-SW Linear HDR Post-Processing: Bloom, ACES Tone Mapping & Scaled Present
+/  (namespace sea -- /lib/sea/sw_post.mosl, anchored to ADR-01 and ADR-03)
+/
+/  Mental Model:
+/
+/   1. Why Bloom Runs in Linear HDR at 1/4 Resolution Before Tone Mapping:
+/      - Physical camera lens flare and sensor halation scatter real light energy BEFORE
+/        film/display compression. Only linear radiance > 1.0 (emissive cores, sun discs,
+/        bright metallic specular highlights) should bloom; post-tonemap LDR pixels are
+/        already clamped into [0, 1], erasing the energy difference between white paint
+/        (1.0) and a 10.0 HDR lamp.
+/      - Running bloom at 1/4 width x 1/4 height (1/16th pixel count) cuts compute and
+/        memory bandwidth by 16x while naturally giving a 9-tap separable Gaussian kernel
+/        a wide, creamy screen-space halo (equivalent to ~36 full-res pixels wide).
+/
+/   2. How Soft-Knee Thresholding Avoids Flickering Bright Edges:
+/      - A hard cutoff max(0, luma - threshold) creates a sharp derivative jump right at
+/        luma == threshold, causing sub-pixel specular highlights near the boundary to
+/        pop on and off as the camera moves.
+/      - We apply a C1-smooth quadratic ramp over [threshold, threshold + knee]:
+/          luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+/          soft = clamp(luma - threshold, 0.0, knee)
+/          contrib = max((soft * soft) / (2.0 * knee), luma - threshold - 0.5 * knee)
+/          out_rgb = rgb * (contrib / luma)
+/        Every pixel with luma <= threshold contributes EXACT zero bloom (zero bleed on
+/        normal LDR surfaces), while pixels above threshold ramp in smoothly with slope
+/        0 -> 1 across the knee before tracking linear excess radiance.
+/
+/   3. How ACES Filmic Tone Mapping Compresses [0, infinity) into [0, 1]:
+/      - Linear HDR values span [0, infinity), whereas sRGB displays emit [0, 1].
+/      - After adding bilinear-upsampled bloom * bloom_intensity and scaling by exposure,
+/        the Narkowicz ACES rational curve:
+/          f(x) = clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0, 1)
+/        preserves mid-tone contrast while rolling bright highlights smoothly toward white
+/        without harsh channel clipping. Finally, the 4096-entry L1 LUT in lib/math.mosl
+/        (_math_lin_to_srgb8 / lin_to_srgb8_f32) encodes exact IEC 61966-2-1 sRGB8 into
+/        0xFFRRGGBB LDR_A so downstream Bayer/CRT post-FX compose naturally.
+/
+/   4. SMP & Stack Safety Invariant:
+/      - AP worker cores run with AP_STACK_SIZE = 64 KiB. Every horizontal band worker in
+/        this file keeps its stack frame strictly under 1 KiB, uses read-only source rows
+/        for bit-exact ST vs SMP parity, and allocates zero per-frame heap memory.
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_SEA_SW_POST
+#define MOSL_SEA_SW_POST
+
+#include "/lib/sea/sw_pbr.mosl"
+
+/* Exact ADR-03 9-tap separable Gaussian weights (sum = 0.9999994; matches P11 Gen9 EU) */
+#define SEA_BLOOM_W0            0.2270270f
+#define SEA_BLOOM_W1            0.1945946f
+#define SEA_BLOOM_W2            0.1216216f
+#define SEA_BLOOM_W3            0.0540540f
+#define SEA_BLOOM_W4            0.0162160f
+
+/* Exact ADR-03 Rec. 709 linear luminance coefficients */
+#define SEA_LUMA_R              0.2126f
+#define SEA_LUMA_G              0.7152f
+#define SEA_LUMA_B              0.0722f
+
+/* Exact ADR-03 Narkowicz ACES filmic coefficients (matches sw_pbr.mosl and P11 Gen9 EU) */
+#define SEA_ACES_A              2.51f
+#define SEA_ACES_B              0.03f
+#define SEA_ACES_C              2.43f
+#define SEA_ACES_D              0.59f
+#define SEA_ACES_E              0.14f
+#define SEA_HDR_MAX_FINITE      65504.0f
+
+namespace sea
+{
+
+struct _sw_post_prefilter_job_t {
+    f32 *hdr_src;
+    f32 *bloom_dst;
+    u32  w;
+    u32  h;
+    u32  bw;
+    u32  bh;
+    u32  y_start;
+    u32  y_end;
+    f32  threshold;
+    f32  knee;
+    f32  inv_2k;
+    f32  t_shift;
+};
+
+struct _sw_post_blur_job_t {
+    f32 *src;
+    f32 *dst;
+    u32  bw;
+    u32  bh;
+    u32  y_start;
+    u32  y_end;
+};
+
+struct _sw_post_tm_job_t {
+    f32 *hdr_src;
+    f32 *bloom_src;
+    u32 *ldr_dst;
+    u32  hdr_w;
+    u32  hdr_h;
+    u32  bw;
+    u32  bh;
+    u32  ldr_w;
+    u32  ldr_h;
+    u32  ldr_stride;
+    u32  y_start;
+    u32  y_end;
+    u32  tonemap_mode;
+    u32  has_bloom;
+    f32  bloom_intensity;
+    f32  exposure;
+};
+
+struct _sw_post_present_job_t {
+    u32 *src;
+    u32 *dst;
+    u32  sw;
+    u32  sh;
+    u32  src_stride;
+    u32  dw;
+    u32  dh;
+    u32  dst_stride;
+    u32  y_start;
+    u32  y_end;
+};
+
+struct _sw_post_aces_consts_t {
+    f32 exposure;
+    f32 c_zero;
+    f32 c_one;
+    f32 c_half;
+    f32 c_4095;
+    f32 c_a;
+    f32 c_b;
+    f32 c_c;
+    f32 c_d;
+    f32 c_e;
+    f32 c_max_in;
+};
+
+/* ============================================================================ *
+ * 1. SMP Helper & Soft-Knee / Tone-Map Scalar Primitives                       *
+ * ============================================================================ */
+
+u32 _sw_post_pick_smp_cpus(bool allow_smp, u32 rows, u32 min_rows_per_cpu)
+{
+    if (!allow_smp || rows == 0)
+    {
+        return 1;
+    }
+    u32 n_cpus = c::smp_online_cpus();
+    if (n_cpus < 1)
+    {
+        n_cpus = 1;
+    }
+    if (n_cpus > SEA_MAX_SMP_BANDS)
+    {
+        n_cpus = SEA_MAX_SMP_BANDS;
+    }
+    u32 min_r = (min_rows_per_cpu > 0) ? min_rows_per_cpu : 1;
+    while (n_cpus > 1 && rows < n_cpus * min_r)
+    {
+        n_cpus = n_cpus >> 1;
+    }
+    return n_cpus;
+}
+
+//# Evaluate C1-smooth soft-knee bloom weight for linear luminance (zero for luma <= threshold).
+f32 _sw_post_soft_knee_mult(f32 luma, f32 threshold, f32 knee, f32 inv_2k, f32 t_shift)
+{
+    if (!(luma > threshold) || luma <= 0.00001f)
+    {
+        return 0.0f;
+    }
+    f32 soft = luma - threshold;
+    if (soft > knee)
+    {
+        soft = knee;
+    }
+    f32 c_soft  = soft * soft * inv_2k;
+    f32 c_lin   = luma - t_shift;
+    f32 contrib = (c_soft > c_lin) ? c_soft : c_lin;
+    if (!(contrib > 0.0f))
+    {
+        return 0.0f;
+    }
+    return contrib / luma;
+}
+
+u32 _sw_post_tonemap_pixel_scalar(f32 r, f32 g, f32 b, f32 exposure, u32 mode)
+{
+    f32 er = (r > 0.0f) ? (r * exposure) : 0.0f;
+    f32 eg = (g > 0.0f) ? (g * exposure) : 0.0f;
+    f32 eb = (b > 0.0f) ? (b * exposure) : 0.0f;
+
+    if (mode == GFX3D_TONEMAP_ACES)
+    {
+        er = pbr_tonemap_aces_f32(er);
+        eg = pbr_tonemap_aces_f32(eg);
+        eb = pbr_tonemap_aces_f32(eb);
+    }
+    else if (mode == GFX3D_TONEMAP_REINHARD)
+    {
+        er = pbr_tonemap_reinhard_f32(er);
+        eg = pbr_tonemap_reinhard_f32(eg);
+        eb = pbr_tonemap_reinhard_f32(eb);
+    }
+    else
+    {
+        er = clamp_f32(er, 0.0f, 1.0f);
+        eg = clamp_f32(eg, 0.0f, 1.0f);
+        eb = clamp_f32(eb, 0.0f, 1.0f);
+    }
+
+    u32 sr = (u32)lin_to_srgb8_f32(er);
+    u32 sg = (u32)lin_to_srgb8_f32(eg);
+    u32 sb = (u32)lin_to_srgb8_f32(eb);
+    return 0xFF000000 | (sr << 16) | (sg << 8) | sb;
+}
+
+/* ============================================================================ *
+ * 2. AVX2 / SSE2 SIMD Kernels (4x4 Box, 9-Tap Blur H/V, ACES Quantize)         *
+ * ============================================================================ */
+
+void _sw_post_box4x4_avx2(f32 *r0, f32 *r1, f32 *r2, f32 *r3, f32 *out_rgba)
+{
+    f32 z = 0.0f;
+    f32 s8[8];
+    u64 p0 = (u64)r0;
+    u64 p1 = (u64)r1;
+    u64 p2 = (u64)r2;
+    u64 p3 = (u64)r3;
+    u64 pz = (u64)&z;
+    u64 po = (u64)&s8[0];
+
+    asm {
+        mov rax, [pz]
+        vbroadcastss ymm4, [rax]
+
+        mov rsi, [p0]
+        vmovups ymm0, [rsi]
+        vmaxps  ymm0, ymm0, ymm4
+        vmovups ymm1, [rsi+32]
+        vmaxps  ymm1, ymm1, ymm4
+        vaddps  ymm0, ymm0, ymm1
+
+        mov rsi, [p1]
+        vmovups ymm1, [rsi]
+        vmaxps  ymm1, ymm1, ymm4
+        vaddps  ymm0, ymm0, ymm1
+        vmovups ymm1, [rsi+32]
+        vmaxps  ymm1, ymm1, ymm4
+        vaddps  ymm0, ymm0, ymm1
+
+        mov rsi, [p2]
+        vmovups ymm1, [rsi]
+        vmaxps  ymm1, ymm1, ymm4
+        vaddps  ymm0, ymm0, ymm1
+        vmovups ymm1, [rsi+32]
+        vmaxps  ymm1, ymm1, ymm4
+        vaddps  ymm0, ymm0, ymm1
+
+        mov rsi, [p3]
+        vmovups ymm1, [rsi]
+        vmaxps  ymm1, ymm1, ymm4
+        vaddps  ymm0, ymm0, ymm1
+        vmovups ymm1, [rsi+32]
+        vmaxps  ymm1, ymm1, ymm4
+        vaddps  ymm0, ymm0, ymm1
+
+        mov rdi, [po]
+        vmovups [rdi], ymm0
+        vzeroupper
+    }
+
+    out_rgba[0] = (s8[0] + s8[4]) * 0.0625f;
+    out_rgba[1] = (s8[1] + s8[5]) * 0.0625f;
+    out_rgba[2] = (s8[2] + s8[6]) * 0.0625f;
+    out_rgba[3] = 1.0f;
+}
+
+void _sw_post_box4x4_sse2(f32 *r0, f32 *r1, f32 *r2, f32 *r3, f32 *out_rgba)
+{
+    f32 z = 0.0f;
+    f32 s4[4];
+    u64 p0 = (u64)r0;
+    u64 p1 = (u64)r1;
+    u64 p2 = (u64)r2;
+    u64 p3 = (u64)r3;
+    u64 pz = (u64)&z;
+    u64 po = (u64)&s4[0];
+
+    asm {
+        mov rax, [pz]
+        movd xmm4, [rax]
+        pshufd xmm4, xmm4, 0
+
+        mov rsi, [p0]
+        movups xmm0, [rsi]
+        maxps  xmm0, xmm4
+        movups xmm1, [rsi+16]
+        maxps  xmm1, xmm4
+        addps  xmm0, xmm1
+        movups xmm1, [rsi+32]
+        maxps  xmm1, xmm4
+        addps  xmm0, xmm1
+        movups xmm1, [rsi+48]
+        maxps  xmm1, xmm4
+        addps  xmm0, xmm1
+
+        mov rsi, [p1]
+        movups xmm1, [rsi]
+        maxps  xmm1, xmm4
+        addps  xmm0, xmm1
+        movups xmm1, [rsi+16]
+        maxps  xmm1, xmm4
+        addps  xmm0, xmm1
+        movups xmm1, [rsi+32]
+        maxps  xmm1, xmm4
+        addps  xmm0, xmm1
+        movups xmm1, [rsi+48]
+        maxps  xmm1, xmm4
+        addps  xmm0, xmm1
+
+        mov rsi, [p2]
+        movups xmm1, [rsi]
+        maxps  xmm1, xmm4
+        addps  xmm0, xmm1
+        movups xmm1, [rsi+16]
+        maxps  xmm1, xmm4
+        addps  xmm0, xmm1
+        movups xmm1, [rsi+32]
+        maxps  xmm1, xmm4
+        addps  xmm0, xmm1
+        movups xmm1, [rsi+48]
+        maxps  xmm1, xmm4
+        addps  xmm0, xmm1
+
+        mov rsi, [p3]
+        movups xmm1, [rsi]
+        maxps  xmm1, xmm4
+        addps  xmm0, xmm1
+        movups xmm1, [rsi+16]
+        maxps  xmm1, xmm4
+        addps  xmm0, xmm1
+        movups xmm1, [rsi+32]
+        maxps  xmm1, xmm4
+        addps  xmm0, xmm1
+        movups xmm1, [rsi+48]
+        maxps  xmm1, xmm4
+        addps  xmm0, xmm1
+
+        mov rdi, [po]
+        movups [rdi], xmm0
+    }
+
+    out_rgba[0] = s4[0] * 0.0625f;
+    out_rgba[1] = s4[1] * 0.0625f;
+    out_rgba[2] = s4[2] * 0.0625f;
+    out_rgba[3] = 1.0f;
+}
+
+void _sw_post_blur_h_avx2(f32 *src_mid, f32 *dst_mid, u64 n_pairs, f32 *weights)
+{
+    u64 p_src = (u64)src_mid;
+    u64 p_dst = (u64)dst_mid;
+    u64 p_w   = (u64)weights;
+    u64 cnt   = n_pairs;
+
+    asm {
+        mov rax, [p_w]
+        vbroadcastss ymm5, [rax]
+        vbroadcastss ymm6, [rax+4]
+        vbroadcastss ymm7, [rax+8]
+        vbroadcastss ymm8, [rax+12]
+        vbroadcastss ymm9, [rax+16]
+
+        mov rsi, [p_src]
+        mov rdi, [p_dst]
+        mov rcx, [cnt]
+
+    _swpost_bh_avx2:
+        vmovups ymm0, [rsi]
+        vmulps  ymm0, ymm0, ymm5
+
+        vmovups ymm1, [rsi-16]
+        vmovups ymm2, [rsi+16]
+        vaddps  ymm1, ymm1, ymm2
+        vmulps  ymm1, ymm1, ymm6
+        vaddps  ymm0, ymm0, ymm1
+
+        vmovups ymm1, [rsi-32]
+        vmovups ymm2, [rsi+32]
+        vaddps  ymm1, ymm1, ymm2
+        vmulps  ymm1, ymm1, ymm7
+        vaddps  ymm0, ymm0, ymm1
+
+        vmovups ymm1, [rsi-48]
+        vmovups ymm2, [rsi+48]
+        vaddps  ymm1, ymm1, ymm2
+        vmulps  ymm1, ymm1, ymm8
+        vaddps  ymm0, ymm0, ymm1
+
+        vmovups ymm1, [rsi-64]
+        vmovups ymm2, [rsi+64]
+        vaddps  ymm1, ymm1, ymm2
+        vmulps  ymm1, ymm1, ymm9
+        vaddps  ymm0, ymm0, ymm1
+
+        vmovups [rdi], ymm0
+        add rsi, 32
+        add rdi, 32
+        sub rcx, 1
+        jnz _swpost_bh_avx2
+        vzeroupper
+    }
+}
+
+void _sw_post_blur_h_sse2(f32 *src_mid, f32 *dst_mid, u64 n_pixels, f32 *weights)
+{
+    u64 p_src = (u64)src_mid;
+    u64 p_dst = (u64)dst_mid;
+    u64 p_w   = (u64)weights;
+    u64 cnt   = n_pixels;
+
+    asm {
+        mov rax, [p_w]
+        movd xmm5, [rax]
+        pshufd xmm5, xmm5, 0
+        movd xmm6, [rax+4]
+        pshufd xmm6, xmm6, 0
+        movd xmm7, [rax+8]
+        pshufd xmm7, xmm7, 0
+        movd xmm8, [rax+12]
+        pshufd xmm8, xmm8, 0
+        movd xmm9, [rax+16]
+        pshufd xmm9, xmm9, 0
+
+        mov rsi, [p_src]
+        mov rdi, [p_dst]
+        mov rcx, [cnt]
+
+    _swpost_bh_sse2:
+        movups xmm0, [rsi]
+        mulps  xmm0, xmm5
+
+        movups xmm1, [rsi-16]
+        movups xmm2, [rsi+16]
+        addps  xmm1, xmm2
+        mulps  xmm1, xmm6
+        addps  xmm0, xmm1
+
+        movups xmm1, [rsi-32]
+        movups xmm2, [rsi+32]
+        addps  xmm1, xmm2
+        mulps  xmm1, xmm7
+        addps  xmm0, xmm1
+
+        movups xmm1, [rsi-48]
+        movups xmm2, [rsi+48]
+        addps  xmm1, xmm2
+        mulps  xmm1, xmm8
+        addps  xmm0, xmm1
+
+        movups xmm1, [rsi-64]
+        movups xmm2, [rsi+64]
+        addps  xmm1, xmm2
+        mulps  xmm1, xmm9
+        addps  xmm0, xmm1
+
+        movups [rdi], xmm0
+        add rsi, 16
+        add rdi, 16
+        sub rcx, 1
+        jnz _swpost_bh_sse2
+    }
+}
+
+void _sw_post_blur_v_avx2(u64 *ptrs, u64 n_pairs, f32 *weights)
+{
+    u64 p_ptrs = (u64)ptrs;
+    u64 p_w    = (u64)weights;
+    u64 cnt    = n_pairs;
+
+    asm {
+        mov rax, [p_w]
+        vbroadcastss ymm5, [rax]
+        vbroadcastss ymm6, [rax+4]
+        vbroadcastss ymm7, [rax+8]
+        vbroadcastss ymm8, [rax+12]
+        vbroadcastss ymm9, [rax+16]
+
+        mov rax, [p_ptrs]
+        mov rcx, [cnt]
+        mov rdx, 0
+
+    _swpost_bv_avx2:
+        mov rsi, [rax+8]
+        vmovups ymm0, [rsi+rdx]
+        vmulps  ymm0, ymm0, ymm5
+
+        mov rsi, [rax+16]
+        mov rdi, [rax+24]
+        vmovups ymm1, [rsi+rdx]
+        vmovups ymm2, [rdi+rdx]
+        vaddps  ymm1, ymm1, ymm2
+        vmulps  ymm1, ymm1, ymm6
+        vaddps  ymm0, ymm0, ymm1
+
+        mov rsi, [rax+32]
+        mov rdi, [rax+40]
+        vmovups ymm1, [rsi+rdx]
+        vmovups ymm2, [rdi+rdx]
+        vaddps  ymm1, ymm1, ymm2
+        vmulps  ymm1, ymm1, ymm7
+        vaddps  ymm0, ymm0, ymm1
+
+        mov rsi, [rax+48]
+        mov rdi, [rax+56]
+        vmovups ymm1, [rsi+rdx]
+        vmovups ymm2, [rdi+rdx]
+        vaddps  ymm1, ymm1, ymm2
+        vmulps  ymm1, ymm1, ymm8
+        vaddps  ymm0, ymm0, ymm1
+
+        mov rsi, [rax+64]
+        mov rdi, [rax+72]
+        vmovups ymm1, [rsi+rdx]
+        vmovups ymm2, [rdi+rdx]
+        vaddps  ymm1, ymm1, ymm2
+        vmulps  ymm1, ymm1, ymm9
+        vaddps  ymm0, ymm0, ymm1
+
+        mov rdi, [rax]
+        vmovups [rdi+rdx], ymm0
+        add rdx, 32
+        sub rcx, 1
+        jnz _swpost_bv_avx2
+        vzeroupper
+    }
+}
+
+void _sw_post_blur_v_sse2(u64 *ptrs, u64 n_pixels, f32 *weights)
+{
+    u64 p_ptrs = (u64)ptrs;
+    u64 p_w    = (u64)weights;
+    u64 cnt    = n_pixels;
+
+    asm {
+        mov rax, [p_w]
+        movd xmm5, [rax]
+        pshufd xmm5, xmm5, 0
+        movd xmm6, [rax+4]
+        pshufd xmm6, xmm6, 0
+        movd xmm7, [rax+8]
+        pshufd xmm7, xmm7, 0
+        movd xmm8, [rax+12]
+        pshufd xmm8, xmm8, 0
+        movd xmm9, [rax+16]
+        pshufd xmm9, xmm9, 0
+
+        mov rax, [p_ptrs]
+        mov rcx, [cnt]
+        mov rdx, 0
+
+    _swpost_bv_sse2:
+        mov rsi, [rax+8]
+        movups xmm0, [rsi+rdx]
+        mulps  xmm0, xmm5
+
+        mov rsi, [rax+16]
+        mov rdi, [rax+24]
+        movups xmm1, [rsi+rdx]
+        movups xmm2, [rdi+rdx]
+        addps  xmm1, xmm2
+        mulps  xmm1, xmm6
+        addps  xmm0, xmm1
+
+        mov rsi, [rax+32]
+        mov rdi, [rax+40]
+        movups xmm1, [rsi+rdx]
+        movups xmm2, [rdi+rdx]
+        addps  xmm1, xmm2
+        mulps  xmm1, xmm7
+        addps  xmm0, xmm1
+
+        mov rsi, [rax+48]
+        mov rdi, [rax+56]
+        movups xmm1, [rsi+rdx]
+        movups xmm2, [rdi+rdx]
+        addps  xmm1, xmm2
+        mulps  xmm1, xmm8
+        addps  xmm0, xmm1
+
+        mov rsi, [rax+64]
+        mov rdi, [rax+72]
+        movups xmm1, [rsi+rdx]
+        movups xmm2, [rdi+rdx]
+        addps  xmm1, xmm2
+        mulps  xmm1, xmm9
+        addps  xmm0, xmm1
+
+        mov rdi, [rax]
+        movups [rdi+rdx], xmm0
+        add rdx, 16
+        sub rcx, 1
+        jnz _swpost_bv_sse2
+    }
+}
+
+void _sw_post_aces_quant_avx2(f32 *src, i32 *dst_q, u64 n_pairs, _sw_post_aces_consts_t *con)
+{
+    u64 p_src = (u64)src;
+    u64 p_dst = (u64)dst_q;
+    u64 p_con = (u64)con;
+    u64 cnt   = n_pairs;
+
+    asm {
+        mov rsi, [p_src]
+        mov rdi, [p_dst]
+        mov rax, [p_con]
+        mov rcx, [cnt]
+
+        vbroadcastss ymm3,  [rax]
+        vbroadcastss ymm4,  [rax+4]
+        vbroadcastss ymm5,  [rax+8]
+        vbroadcastss ymm6,  [rax+12]
+        vbroadcastss ymm7,  [rax+16]
+        vbroadcastss ymm8,  [rax+20]
+        vbroadcastss ymm9,  [rax+24]
+        vbroadcastss ymm10, [rax+28]
+        vbroadcastss ymm11, [rax+32]
+        vbroadcastss ymm12, [rax+36]
+        vbroadcastss ymm13, [rax+40]
+
+    _swpost_aces_avx2:
+        vmovups    ymm0, [rsi]
+        vmulps     ymm0, ymm0, ymm3
+        vmaxps     ymm0, ymm0, ymm4
+        vminps     ymm0, ymm0, ymm13
+
+        vmulps     ymm1, ymm0, ymm8
+        vaddps     ymm1, ymm1, ymm9
+        vmulps     ymm1, ymm1, ymm0
+
+        vmulps     ymm2, ymm0, ymm10
+        vaddps     ymm2, ymm2, ymm11
+        vmulps     ymm2, ymm2, ymm0
+        vaddps     ymm2, ymm2, ymm12
+
+        vdivps     ymm0, ymm1, ymm2
+        vminps     ymm0, ymm0, ymm5
+        vmaxps     ymm0, ymm0, ymm4
+        vmulps     ymm0, ymm0, ymm7
+        vaddps     ymm0, ymm0, ymm6
+        vcvttps2dq ymm0, ymm0
+        vmovdqu    [rdi], ymm0
+
+        add rsi, 32
+        add rdi, 32
+        sub rcx, 1
+        jnz _swpost_aces_avx2
+        vzeroupper
+    }
+}
+
+void _sw_post_aces_quant_sse2(f32 *src, i32 *dst_q, u64 n_pixels, _sw_post_aces_consts_t *con)
+{
+    u64 p_src = (u64)src;
+    u64 p_dst = (u64)dst_q;
+    u64 p_con = (u64)con;
+    u64 cnt   = n_pixels;
+
+    asm {
+        mov rsi, [p_src]
+        mov rdi, [p_dst]
+        mov rax, [p_con]
+        mov rcx, [cnt]
+
+        movd xmm3,  [rax]
+        pshufd xmm3,  xmm3,  0
+        movd xmm4,  [rax+4]
+        pshufd xmm4,  xmm4,  0
+        movd xmm5,  [rax+8]
+        pshufd xmm5,  xmm5,  0
+        movd xmm6,  [rax+12]
+        pshufd xmm6,  xmm6,  0
+        movd xmm7,  [rax+16]
+        pshufd xmm7,  xmm7,  0
+        movd xmm8,  [rax+20]
+        pshufd xmm8,  xmm8,  0
+        movd xmm9,  [rax+24]
+        pshufd xmm9,  xmm9,  0
+        movd xmm10, [rax+28]
+        pshufd xmm10, xmm10, 0
+        movd xmm11, [rax+32]
+        pshufd xmm11, xmm11, 0
+        movd xmm12, [rax+36]
+        pshufd xmm12, xmm12, 0
+        movd xmm13, [rax+40]
+        pshufd xmm13, xmm13, 0
+
+    _swpost_aces_sse2:
+        movups    xmm0, [rsi]
+        mulps     xmm0, xmm3
+        maxps     xmm0, xmm4
+        minps     xmm0, xmm13
+
+        movups    xmm1, xmm0
+        mulps     xmm1, xmm8
+        addps     xmm1, xmm9
+        mulps     xmm1, xmm0
+
+        movups    xmm2, xmm0
+        mulps     xmm2, xmm10
+        addps     xmm2, xmm11
+        mulps     xmm2, xmm0
+        addps     xmm2, xmm12
+
+        divps     xmm1, xmm2
+        minps     xmm1, xmm5
+        maxps     xmm1, xmm4
+        mulps     xmm1, xmm7
+        addps     xmm1, xmm6
+        cvttps2dq xmm1, xmm1
+        movdqu    [rdi], xmm1
+
+        add rsi, 16
+        add rdi, 16
+        sub rcx, 1
+        jnz _swpost_aces_sse2
+    }
+}
+
+/* ============================================================================ *
+ * 3. SMP Horizontal Band Workers (Stack Frames Strictly < 1 KiB)               *
+ * ============================================================================ */
+
+u64 _sw_post_prefilter_band_worker(u8 *raw)
+{
+    _sw_post_prefilter_job_t *job = (_sw_post_prefilter_job_t *)raw;
+    u32 y0 = job->y_start;
+    u32 y1 = job->y_end;
+    if (y0 >= y1)
+    {
+        return 0;
+    }
+
+    f32 *hdr_src   = job->hdr_src;
+    f32 *bloom_dst = job->bloom_dst;
+    u32  w         = job->w;
+    u32  h         = job->h;
+    u32  bw        = job->bw;
+    f32  threshold = job->threshold;
+    f32  knee      = job->knee;
+    f32  inv_2k    = job->inv_2k;
+    f32  t_shift   = job->t_shift;
+    u32  smode     = simd::mode();
+    f32  avg[4];
+
+    for (u32 by = y0; by < y1; by++)
+    {
+        u32 sy0 = by * 4;
+        f32 *out_row = bloom_dst + ((u64)by * (u64)bw) * 4;
+
+        for (u32 bx = 0; bx < bw; bx++)
+        {
+            u32 sx0 = bx * 4;
+            if (sx0 + 3 < w && sy0 + 3 < h)
+            {
+                f32 *r0 = hdr_src + ((u64)(sy0 + 0) * (u64)w + (u64)sx0) * 4;
+                f32 *r1 = hdr_src + ((u64)(sy0 + 1) * (u64)w + (u64)sx0) * 4;
+                f32 *r2 = hdr_src + ((u64)(sy0 + 2) * (u64)w + (u64)sx0) * 4;
+                f32 *r3 = hdr_src + ((u64)(sy0 + 3) * (u64)w + (u64)sx0) * 4;
+
+                if (smode == SIMD_MODE_AVX2)
+                {
+                    _sw_post_box4x4_avx2(r0, r1, r2, r3, &avg[0]);
+                }
+                else if (smode == SIMD_MODE_SSE2)
+                {
+                    _sw_post_box4x4_sse2(r0, r1, r2, r3, &avg[0]);
+                }
+                else
+                {
+                    f32 sr = 0.0f;
+                    f32 sg = 0.0f;
+                    f32 sb = 0.0f;
+                    for (u32 dy = 0; dy < 4; dy++)
+                    {
+                        f32 *srow = hdr_src + ((u64)(sy0 + dy) * (u64)w + (u64)sx0) * 4;
+                        for (u32 dx = 0; dx < 4; dx++)
+                        {
+                            u64 o = (u64)dx * 4;
+                            f32 pr = srow[o + 0];
+                            f32 pg = srow[o + 1];
+                            f32 pb = srow[o + 2];
+                            if (pr > 0.0f)
+                            {
+                                sr = sr + pr;
+                            }
+                            if (pg > 0.0f)
+                            {
+                                sg = sg + pg;
+                            }
+                            if (pb > 0.0f)
+                            {
+                                sb = sb + pb;
+                            }
+                        }
+                    }
+                    avg[0] = sr * 0.0625f;
+                    avg[1] = sg * 0.0625f;
+                    avg[2] = sb * 0.0625f;
+                    avg[3] = 1.0f;
+                }
+            }
+            else
+            {
+                u32 csx0 = (sx0 < w) ? sx0 : (w - 1);
+                u32 csy0 = (sy0 < h) ? sy0 : (h - 1);
+                u32 csx1 = csx0 + 4;
+                if (csx1 > w)
+                {
+                    csx1 = w;
+                }
+                u32 csy1 = csy0 + 4;
+                if (csy1 > h)
+                {
+                    csy1 = h;
+                }
+                f32 sr = 0.0f;
+                f32 sg = 0.0f;
+                f32 sb = 0.0f;
+                u32 cnt = 0;
+                for (u32 sy = csy0; sy < csy1; sy++)
+                {
+                    f32 *srow = hdr_src + ((u64)sy * (u64)w) * 4;
+                    for (u32 sx = csx0; sx < csx1; sx++)
+                    {
+                        u64 o = (u64)sx * 4;
+                        f32 pr = srow[o + 0];
+                        f32 pg = srow[o + 1];
+                        f32 pb = srow[o + 2];
+                        if (pr > 0.0f)
+                        {
+                            sr = sr + pr;
+                        }
+                        if (pg > 0.0f)
+                        {
+                            sg = sg + pg;
+                        }
+                        if (pb > 0.0f)
+                        {
+                            sb = sb + pb;
+                        }
+                        cnt++;
+                    }
+                }
+                f32 inv_c = (cnt > 0) ? (1.0f / (f32)cnt) : 0.0f;
+                avg[0] = sr * inv_c;
+                avg[1] = sg * inv_c;
+                avg[2] = sb * inv_c;
+                avg[3] = 1.0f;
+            }
+
+            f32 luma = avg[0] * SEA_LUMA_R + avg[1] * SEA_LUMA_G + avg[2] * SEA_LUMA_B;
+            f32 mult = _sw_post_soft_knee_mult(luma, threshold, knee, inv_2k, t_shift);
+            u64 oo   = (u64)bx * 4;
+            out_row[oo + 0] = avg[0] * mult;
+            out_row[oo + 1] = avg[1] * mult;
+            out_row[oo + 2] = avg[2] * mult;
+            out_row[oo + 3] = 1.0f;
+        }
+    }
+    return 1;
+}
+
+inline i32 _sw_post_clamp_i32(i32 v, i32 lo, i32 hi)
+{
+    if (v < lo)
+    {
+        return lo;
+    }
+    if (v > hi)
+    {
+        return hi;
+    }
+    return v;
+}
+
+void _sw_post_blur_h_pixel_clamped(f32 *srow, f32 *drow, u32 x, u32 bw, f32 *w)
+{
+    i32 max_x = (i32)bw - 1;
+    i32 ix    = (i32)x;
+
+    i32 xm1 = _sw_post_clamp_i32(ix - 1, 0, max_x);
+    i32 xp1 = _sw_post_clamp_i32(ix + 1, 0, max_x);
+    i32 xm2 = _sw_post_clamp_i32(ix - 2, 0, max_x);
+    i32 xp2 = _sw_post_clamp_i32(ix + 2, 0, max_x);
+    i32 xm3 = _sw_post_clamp_i32(ix - 3, 0, max_x);
+    i32 xp3 = _sw_post_clamp_i32(ix + 3, 0, max_x);
+    i32 xm4 = _sw_post_clamp_i32(ix - 4, 0, max_x);
+    i32 xp4 = _sw_post_clamp_i32(ix + 4, 0, max_x);
+
+    u64 o0  = (u64)x * 4;
+    u64 om1 = (u64)xm1 * 4; u64 op1 = (u64)xp1 * 4;
+    u64 om2 = (u64)xm2 * 4; u64 op2 = (u64)xp2 * 4;
+    u64 om3 = (u64)xm3 * 4; u64 op3 = (u64)xp3 * 4;
+    u64 om4 = (u64)xm4 * 4; u64 op4 = (u64)xp4 * 4;
+
+    f32 w0 = w[0];
+    f32 w1 = w[1];
+    f32 w2 = w[2];
+    f32 w3 = w[3];
+    f32 w4 = w[4];
+
+    for (u32 c = 0; c < 4; c++)
+    {
+        f32 acc = srow[o0 + c] * w0;
+        acc = acc + (srow[om1 + c] + srow[op1 + c]) * w1;
+        acc = acc + (srow[om2 + c] + srow[op2 + c]) * w2;
+        acc = acc + (srow[om3 + c] + srow[op3 + c]) * w3;
+        acc = acc + (srow[om4 + c] + srow[op4 + c]) * w4;
+        drow[o0 + c] = acc;
+    }
+}
+
+u64 _sw_post_blur_h_band_worker(u8 *raw)
+{
+    _sw_post_blur_job_t *job = (_sw_post_blur_job_t *)raw;
+    u32 y0 = job->y_start;
+    u32 y1 = job->y_end;
+    if (y0 >= y1)
+    {
+        return 0;
+    }
+
+    f32 *src  = job->src;
+    f32 *dst  = job->dst;
+    u32  bw   = job->bw;
+    u32  smode = simd::mode();
+    f32  weights[5];
+    weights[0] = SEA_BLOOM_W0;
+    weights[1] = SEA_BLOOM_W1;
+    weights[2] = SEA_BLOOM_W2;
+    weights[3] = SEA_BLOOM_W3;
+    weights[4] = SEA_BLOOM_W4;
+
+    for (u32 y = y0; y < y1; y++)
+    {
+        f32 *srow = src + ((u64)y * (u64)bw) * 4;
+        f32 *drow = dst + ((u64)y * (u64)bw) * 4;
+
+        if (bw < 9)
+        {
+            for (u32 x = 0; x < bw; x++)
+            {
+                _sw_post_blur_h_pixel_clamped(srow, drow, x, bw, &weights[0]);
+            }
+            continue;
+        }
+
+        for (u32 x = 0; x < 4; x++)
+        {
+            _sw_post_blur_h_pixel_clamped(srow, drow, x, bw, &weights[0]);
+        }
+
+        u32 mid_count = bw - 8;
+        u32 mid_done  = 0;
+        if (smode == SIMD_MODE_AVX2 && mid_count >= 2)
+        {
+            u32 pairs = mid_count >> 1;
+            _sw_post_blur_h_avx2(srow + 16, drow + 16, (u64)pairs, &weights[0]);
+            mid_done = pairs << 1;
+        }
+        else if (smode == SIMD_MODE_SSE2 && mid_count >= 1)
+        {
+            _sw_post_blur_h_sse2(srow + 16, drow + 16, (u64)mid_count, &weights[0]);
+            mid_done = mid_count;
+        }
+
+        for (u32 x = 4 + mid_done; x < bw - 4; x++)
+        {
+            _sw_post_blur_h_pixel_clamped(srow, drow, x, bw, &weights[0]);
+        }
+
+        for (u32 x = bw - 4; x < bw; x++)
+        {
+            _sw_post_blur_h_pixel_clamped(srow, drow, x, bw, &weights[0]);
+        }
+    }
+    return 1;
+}
+
+u64 _sw_post_blur_v_band_worker(u8 *raw)
+{
+    _sw_post_blur_job_t *job = (_sw_post_blur_job_t *)raw;
+    u32 y0 = job->y_start;
+    u32 y1 = job->y_end;
+    if (y0 >= y1)
+    {
+        return 0;
+    }
+
+    f32 *src   = job->src;
+    f32 *dst   = job->dst;
+    u32  bw    = job->bw;
+    u32  bh    = job->bh;
+    i32  max_y = (i32)bh - 1;
+    u32  smode = simd::mode();
+    f32  weights[5];
+    weights[0] = SEA_BLOOM_W0;
+    weights[1] = SEA_BLOOM_W1;
+    weights[2] = SEA_BLOOM_W2;
+    weights[3] = SEA_BLOOM_W3;
+    weights[4] = SEA_BLOOM_W4;
+
+    u64 ptrs[10];
+    u64 row_floats = (u64)bw * 4;
+
+    for (u32 y = y0; y < y1; y++)
+    {
+        i32 iy  = (i32)y;
+        i32 ym1 = _sw_post_clamp_i32(iy - 1, 0, max_y);
+        i32 yp1 = _sw_post_clamp_i32(iy + 1, 0, max_y);
+        i32 ym2 = _sw_post_clamp_i32(iy - 2, 0, max_y);
+        i32 yp2 = _sw_post_clamp_i32(iy + 2, 0, max_y);
+        i32 ym3 = _sw_post_clamp_i32(iy - 3, 0, max_y);
+        i32 yp3 = _sw_post_clamp_i32(iy + 3, 0, max_y);
+        i32 ym4 = _sw_post_clamp_i32(iy - 4, 0, max_y);
+        i32 yp4 = _sw_post_clamp_i32(iy + 4, 0, max_y);
+
+        f32 *drow = dst + (u64)y   * row_floats;
+        f32 *r0   = src + (u64)y   * row_floats;
+        f32 *rm1  = src + (u64)ym1 * row_floats;
+        f32 *rp1  = src + (u64)yp1 * row_floats;
+        f32 *rm2  = src + (u64)ym2 * row_floats;
+        f32 *rp2  = src + (u64)yp2 * row_floats;
+        f32 *rm3  = src + (u64)ym3 * row_floats;
+        f32 *rp3  = src + (u64)yp3 * row_floats;
+        f32 *rm4  = src + (u64)ym4 * row_floats;
+        f32 *rp4  = src + (u64)yp4 * row_floats;
+
+        ptrs[0] = (u64)drow;
+        ptrs[1] = (u64)r0;
+        ptrs[2] = (u64)rm1;
+        ptrs[3] = (u64)rp1;
+        ptrs[4] = (u64)rm2;
+        ptrs[5] = (u64)rp2;
+        ptrs[6] = (u64)rm3;
+        ptrs[7] = (u64)rp3;
+        ptrs[8] = (u64)rm4;
+        ptrs[9] = (u64)rp4;
+
+        u32 done = 0;
+        if (smode == SIMD_MODE_AVX2 && bw >= 2)
+        {
+            u32 pairs = bw >> 1;
+            _sw_post_blur_v_avx2(&ptrs[0], (u64)pairs, &weights[0]);
+            done = pairs << 1;
+        }
+        else if (smode == SIMD_MODE_SSE2 && bw >= 1)
+        {
+            _sw_post_blur_v_sse2(&ptrs[0], (u64)bw, &weights[0]);
+            done = bw;
+        }
+
+        for (u32 x = done; x < bw; x++)
+        {
+            u64 o = (u64)x * 4;
+            for (u32 c = 0; c < 4; c++)
+            {
+                f32 acc = r0[o + c] * weights[0];
+                acc = acc + (rm1[o + c] + rp1[o + c]) * weights[1];
+                acc = acc + (rm2[o + c] + rp2[o + c]) * weights[2];
+                acc = acc + (rm3[o + c] + rp3[o + c]) * weights[3];
+                acc = acc + (rm4[o + c] + rp4[o + c]) * weights[4];
+                drow[o + c] = acc;
+            }
+        }
+    }
+    return 1;
+}
+
+void _sw_post_encode_chunk(f32 *src_rgba, u32 *dst_u32, u32 count,
+                           u32 tm_mode, f32 exp_v, u32 smode,
+                           _sw_post_aces_consts_t *con, i32 *qbuf)
+{
+    if (tm_mode == GFX3D_TONEMAP_ACES && smode != SIMD_MODE_SCALAR)
+    {
+        if (smode == SIMD_MODE_AVX2 && count >= 2)
+        {
+            u32 pairs = count >> 1;
+            u32 done  = pairs << 1;
+            _sw_post_aces_quant_avx2(src_rgba, qbuf, (u64)pairs, con);
+            for (u32 k = 0; k < done; k++)
+            {
+                u32 qi = k * 4;
+                u32 sr = (u32)_math_lin_to_srgb8[(u32)qbuf[qi + 0] & 4095];
+                u32 sg = (u32)_math_lin_to_srgb8[(u32)qbuf[qi + 1] & 4095];
+                u32 sb = (u32)_math_lin_to_srgb8[(u32)qbuf[qi + 2] & 4095];
+                dst_u32[k] = 0xFF000000 | (sr << 16) | (sg << 8) | sb;
+            }
+            if (done < count)
+            {
+                u64 po = (u64)done * 4;
+                dst_u32[done] = _sw_post_tonemap_pixel_scalar(src_rgba[po + 0],
+                                                              src_rgba[po + 1],
+                                                              src_rgba[po + 2],
+                                                              exp_v, tm_mode);
+            }
+            return;
+        }
+
+        _sw_post_aces_quant_sse2(src_rgba, qbuf, (u64)count, con);
+        for (u32 k = 0; k < count; k++)
+        {
+            u32 qi = k * 4;
+            u32 sr = (u32)_math_lin_to_srgb8[(u32)qbuf[qi + 0] & 4095];
+            u32 sg = (u32)_math_lin_to_srgb8[(u32)qbuf[qi + 1] & 4095];
+            u32 sb = (u32)_math_lin_to_srgb8[(u32)qbuf[qi + 2] & 4095];
+            dst_u32[k] = 0xFF000000 | (sr << 16) | (sg << 8) | sb;
+        }
+        return;
+    }
+
+    for (u32 k = 0; k < count; k++)
+    {
+        u64 po = (u64)k * 4;
+        dst_u32[k] = _sw_post_tonemap_pixel_scalar(src_rgba[po + 0],
+                                                   src_rgba[po + 1],
+                                                   src_rgba[po + 2],
+                                                   exp_v, tm_mode);
+    }
+}
+
+u64 _sw_post_tonemap_band_worker(u8 *raw)
+{
+    _sw_post_tm_job_t *job = (_sw_post_tm_job_t *)raw;
+    u32 y0 = job->y_start;
+    u32 y1 = job->y_end;
+    if (y0 >= y1)
+    {
+        return 0;
+    }
+
+    f32 *hdr_src    = job->hdr_src;
+    f32 *bloom_src  = job->bloom_src;
+    u32 *ldr_dst    = job->ldr_dst;
+    u32  hw         = job->hdr_w;
+    u32  hh         = job->hdr_h;
+    u32  bw         = job->bw;
+    u32  bh         = job->bh;
+    u32  lw         = job->ldr_w;
+    u32  lh         = job->ldr_h;
+    u32  ldr_stride = job->ldr_stride;
+    u32  tm_mode    = job->tonemap_mode;
+    bool has_bloom  = (job->has_bloom != 0);
+    f32  b_int      = job->bloom_intensity;
+    f32  exp_v      = job->exposure;
+    u32  smode      = simd::mode();
+    bool same_res   = (hw == lw && hh == lh);
+
+    _sw_post_aces_consts_t con;
+    con.exposure = exp_v;
+    con.c_zero   = 0.0f;
+    con.c_one    = 1.0f;
+    con.c_half   = 0.5f;
+    con.c_4095   = 4095.0f;
+    con.c_a      = SEA_ACES_A;
+    con.c_b      = SEA_ACES_B;
+    con.c_c      = SEA_ACES_C;
+    con.c_d      = SEA_ACES_D;
+    con.c_e      = SEA_ACES_E;
+    con.c_max_in = SEA_HDR_MAX_FINITE;
+
+    f32 comp_buf[64];
+    i32 qbuf[64];
+
+    f32 h_scale_x = (f32)hw / (f32)lw;
+    f32 h_scale_y = (f32)hh / (f32)lh;
+    i32 max_hx    = (i32)hw - 1;
+    i32 max_hy    = (i32)hh - 1;
+
+    f32 b_scale_x = has_bloom ? ((f32)bw / (f32)lw) : 0.0f;
+    f32 b_scale_y = has_bloom ? ((f32)bh / (f32)lh) : 0.0f;
+    i32 max_bx    = has_bloom ? ((i32)bw - 1) : 0;
+    i32 max_by    = has_bloom ? ((i32)bh - 1) : 0;
+
+    /* Precompute incremental 16.16 fixed-point horizontal steps (eliminates 2x floor_f32/pixel!) */
+    i32 h_step_fp = (i32)(h_scale_x * 65536.0f + 0.5f);
+    i32 h_init_fp = (i32)((0.5f * h_scale_x - 0.5f) * 65536.0f);
+    i32 b_step_fp = has_bloom ? (i32)(b_scale_x * 65536.0f + 0.5f) : 0;
+    i32 b_init_fp = has_bloom ? (i32)((0.5f * b_scale_x - 0.5f) * 65536.0f) : 0;
+    f32 inv_65536 = 1.0f / 65536.0f;
+
+    for (u32 y = y0; y < y1; y++)
+    {
+        u32 *lrow = ldr_dst + ((u64)y * (u64)ldr_stride);
+
+        /* Fast zero-copy path: 1:1 HDR -> LDR with no bloom composite */
+        if (same_res && !has_bloom)
+        {
+            f32 *hrow = hdr_src + ((u64)y * (u64)hw) * 4;
+            u32 x = 0;
+            while (x < lw)
+            {
+                u32 chunk = lw - x;
+                if (chunk > 16)
+                {
+                    chunk = 16;
+                }
+                _sw_post_encode_chunk(hrow + (u64)x * 4, lrow + x, chunk,
+                                      tm_mode, exp_v, smode, &con, &qbuf[0]);
+                x += chunk;
+            }
+            continue;
+        }
+
+        /* Precompute vertical bilinear taps for HDR (if scaled) and Bloom (if active) */
+        f32 *hrow0 = hdr_src;
+        f32 *hrow1 = hdr_src;
+        f32  hty   = 0.0f;
+        f32  ht1   = 1.0f;
+        if (same_res)
+        {
+            hrow0 = hdr_src + ((u64)y * (u64)hw) * 4;
+        }
+        else
+        {
+            f32 fy  = ((f32)y + 0.5f) * h_scale_y - 0.5f;
+            f32 fly = floor_f32(fy);
+            i32 hy0 = (i32)fly;
+            hty     = fy - fly;
+            if (hy0 < 0)
+            {
+                hy0 = 0;
+                hty = 0.0f;
+            }
+            if (hy0 > max_hy)
+            {
+                hy0 = max_hy;
+                hty = 0.0f;
+            }
+            ht1     = 1.0f - hty;
+            i32 hy1 = (hy0 < max_hy) ? (hy0 + 1) : max_hy;
+            hrow0   = hdr_src + ((u64)hy0 * (u64)hw) * 4;
+            hrow1   = hdr_src + ((u64)hy1 * (u64)hw) * 4;
+        }
+
+        f32 *brow0 = bloom_src;
+        f32 *brow1 = bloom_src;
+        f32  bty_i = 0.0f;
+        f32  bt1_i = 0.0f;
+        if (has_bloom)
+        {
+            f32 bfy  = ((f32)y + 0.5f) * b_scale_y - 0.5f;
+            f32 bfly = floor_f32(bfy);
+            i32 by0  = (i32)bfly;
+            f32 bty  = bfy - bfly;
+            if (by0 < 0)
+            {
+                by0 = 0;
+                bty = 0.0f;
+            }
+            if (by0 > max_by)
+            {
+                by0 = max_by;
+                bty = 0.0f;
+            }
+            bty_i   = bty * b_int;
+            bt1_i   = (1.0f - bty) * b_int;
+            i32 by1 = (by0 < max_by) ? (by0 + 1) : max_by;
+            brow0   = bloom_src + ((u64)by0 * (u64)bw) * 4;
+            brow1   = bloom_src + ((u64)by1 * (u64)bw) * 4;
+        }
+
+        i32 h_fp = h_init_fp;
+        i32 b_fp = b_init_fp;
+        u32 x    = 0;
+        while (x < lw)
+        {
+            u32 chunk = lw - x;
+            if (chunk > 16)
+            {
+                chunk = 16;
+            }
+
+            for (u32 k = 0; k < chunk; k++)
+            {
+                u32 px = x + k;
+                f32 rr = 0.0f;
+                f32 rg = 0.0f;
+                f32 rb = 0.0f;
+
+                if (same_res)
+                {
+                    u64 ho = (u64)px * 4;
+                    rr = hrow0[ho + 0];
+                    rg = hrow0[ho + 1];
+                    rb = hrow0[ho + 2];
+                }
+                else
+                {
+                    i32 hx0;
+                    f32 htx;
+                    if (h_fp <= 0)
+                    {
+                        hx0 = 0;
+                        htx = 0.0f;
+                    }
+                    else
+                    {
+                        hx0 = h_fp >> 16;
+                        if (hx0 >= max_hx)
+                        {
+                            hx0 = max_hx;
+                            htx = 0.0f;
+                        }
+                        else
+                        {
+                            htx = (f32)(h_fp & 0xFFFF) * inv_65536;
+                        }
+                    }
+                    h_fp = h_fp + h_step_fp;
+                    i32 hx1 = (hx0 < max_hx) ? (hx0 + 1) : max_hx;
+                    u64 o0  = (u64)hx0 * 4;
+                    u64 o1  = (u64)hx1 * 4;
+                    f32 omh = 1.0f - htx;
+                    f32 w00 = omh * ht1;
+                    f32 w10 = htx * ht1;
+                    f32 w01 = omh * hty;
+                    f32 w11 = htx * hty;
+
+                    rr = hrow0[o0 + 0] * w00 + hrow0[o1 + 0] * w10 + hrow1[o0 + 0] * w01 + hrow1[o1 + 0] * w11;
+                    rg = hrow0[o0 + 1] * w00 + hrow0[o1 + 1] * w10 + hrow1[o0 + 1] * w01 + hrow1[o1 + 1] * w11;
+                    rb = hrow0[o0 + 2] * w00 + hrow0[o1 + 2] * w10 + hrow1[o0 + 2] * w01 + hrow1[o1 + 2] * w11;
+                }
+
+                if (!(rr > 0.0f))
+                {
+                    rr = 0.0f;
+                }
+                if (!(rg > 0.0f))
+                {
+                    rg = 0.0f;
+                }
+                if (!(rb > 0.0f))
+                {
+                    rb = 0.0f;
+                }
+
+                if (has_bloom)
+                {
+                    i32 bx0;
+                    f32 btx;
+                    if (b_fp <= 0)
+                    {
+                        bx0 = 0;
+                        btx = 0.0f;
+                    }
+                    else
+                    {
+                        bx0 = b_fp >> 16;
+                        if (bx0 >= max_bx)
+                        {
+                            bx0 = max_bx;
+                            btx = 0.0f;
+                        }
+                        else
+                        {
+                            btx = (f32)(b_fp & 0xFFFF) * inv_65536;
+                        }
+                    }
+                    b_fp = b_fp + b_step_fp;
+                    i32 bx1 = (bx0 < max_bx) ? (bx0 + 1) : max_bx;
+                    u64 bo0 = (u64)bx0 * 4;
+                    u64 bo1 = (u64)bx1 * 4;
+                    f32 omb  = 1.0f - btx;
+                    f32 bw00 = omb * bt1_i;
+                    f32 bw10 = btx * bt1_i;
+                    f32 bw01 = omb * bty_i;
+                    f32 bw11 = btx * bty_i;
+
+                    f32 br = brow0[bo0 + 0] * bw00 + brow0[bo1 + 0] * bw10 + brow1[bo0 + 0] * bw01 + brow1[bo1 + 0] * bw11;
+                    f32 bg = brow0[bo0 + 1] * bw00 + brow0[bo1 + 1] * bw10 + brow1[bo0 + 1] * bw01 + brow1[bo1 + 1] * bw11;
+                    f32 bb = brow0[bo0 + 2] * bw00 + brow0[bo1 + 2] * bw10 + brow1[bo0 + 2] * bw01 + brow1[bo1 + 2] * bw11;
+                    if (br > 0.0f)
+                    {
+                        rr = rr + br;
+                    }
+                    if (bg > 0.0f)
+                    {
+                        rg = rg + bg;
+                    }
+                    if (bb > 0.0f)
+                    {
+                        rb = rb + bb;
+                    }
+                }
+
+                u32 co = k * 4;
+                comp_buf[co + 0] = rr;
+                comp_buf[co + 1] = rg;
+                comp_buf[co + 2] = rb;
+                comp_buf[co + 3] = 1.0f;
+            }
+
+            _sw_post_encode_chunk(&comp_buf[0], lrow + x, chunk,
+                                  tm_mode, exp_v, smode, &con, &qbuf[0]);
+            x += chunk;
+        }
+    }
+    return 1;
+}
+
+u64 _sw_post_present_band_worker(u8 *raw)
+{
+    _sw_post_present_job_t *job = (_sw_post_present_job_t *)raw;
+    u32 y0 = job->y_start;
+    u32 y1 = job->y_end;
+    if (y0 >= y1)
+    {
+        return 0;
+    }
+
+    u32 *src        = job->src;
+    u32 *dst        = job->dst;
+    u32  sw         = job->sw;
+    u32  sh         = job->sh;
+    u32  src_stride = job->src_stride;
+    u32  dw         = job->dw;
+    u32  dh         = job->dh;
+    u32  dst_stride = job->dst_stride;
+
+    i32 max_sx  = (i32)sw - 1;
+    i32 max_sy  = (i32)sh - 1;
+    f32 scale_y = (f32)sh / (f32)dh;
+    i64 step_x  = (i64)(((f64)sw * 65536.0) / (f64)dw + 0.5);
+    i64 start_x = (step_x >> 1) - 32768;
+
+    for (u32 y = y0; y < y1; y++)
+    {
+        f32 fy  = ((f32)y + 0.5f) * scale_y - 0.5f;
+        f32 fly = floor_f32(fy);
+        i32 sy0 = (i32)fly;
+        f32 ty  = fy - fly;
+        if (sy0 < 0)
+        {
+            sy0 = 0;
+            ty  = 0.0f;
+        }
+        if (sy0 > max_sy)
+        {
+            sy0 = max_sy;
+            ty  = 0.0f;
+        }
+        i32 sy1 = (sy0 < max_sy) ? (sy0 + 1) : max_sy;
+
+        u32 wy  = (u32)(ty * 256.0f + 0.5f);
+        if (wy > 256)
+        {
+            wy = 256;
+        }
+        u32 iwy = 256 - wy;
+
+        u32 *srow0 = src + ((u64)sy0 * (u64)src_stride);
+        u32 *srow1 = src + ((u64)sy1 * (u64)src_stride);
+        u32 *drow  = dst + ((u64)y   * (u64)dst_stride);
+
+        i64 fx_fp = start_x;
+        for (u32 x = 0; x < dw; x++)
+        {
+            i32 sx0 = 0;
+            u32 wx  = 0;
+            if (fx_fp > 0)
+            {
+                sx0 = (i32)(fx_fp >> 16);
+                if (sx0 >= max_sx)
+                {
+                    sx0 = max_sx;
+                    wx  = 0;
+                }
+                else
+                {
+                    wx = (u32)((fx_fp & 65535) >> 8);
+                }
+            }
+            i32 sx1 = (sx0 < max_sx) ? (sx0 + 1) : max_sx;
+            u32 iwx = 256 - wx;
+
+            u32 w00 = iwx * iwy;
+            u32 w10 = wx  * iwy;
+            u32 w01 = iwx * wy;
+            u32 w11 = wx  * wy;
+
+            u32 p00 = srow0[sx0];
+            u32 p10 = srow0[sx1];
+            u32 p01 = srow1[sx0];
+            u32 p11 = srow1[sx1];
+
+            u32 rr = ((((p00 >> 16) & 0xFF) * w00 + ((p10 >> 16) & 0xFF) * w10 +
+                       ((p01 >> 16) & 0xFF) * w01 + ((p11 >> 16) & 0xFF) * w11) + 32768) >> 16;
+            u32 rg = ((((p00 >> 8)  & 0xFF) * w00 + ((p10 >> 8)  & 0xFF) * w10 +
+                       ((p01 >> 8)  & 0xFF) * w01 + ((p11 >> 8)  & 0xFF) * w11) + 32768) >> 16;
+            u32 rb = (((p00 & 0xFF) * w00 + (p10 & 0xFF) * w10 +
+                       (p01 & 0xFF) * w01 + (p11 & 0xFF) * w11) + 32768) >> 16;
+
+            drow[x] = 0xFF000000 | (rr << 16) | (rg << 8) | rb;
+            fx_fp += step_x;
+        }
+    }
+    return 1;
+}
+
+/* ============================================================================ *
+ * 4. Public Standalone CPU-SW HDR Post-Processing APIs                         *
+ * ============================================================================ */
+
+void _sw_bloom_prefilter_impl(f32 *hdr_src, u32 w, u32 h,
+                              f32 *bloom_a, u32 bw, u32 bh,
+                              f32 threshold, f32 knee, bool allow_smp)
+{
+    if (!hdr_src || !bloom_a || w == 0 || h == 0 || bw == 0 || bh == 0)
+    {
+        return;
+    }
+
+    f32 t       = (threshold > 0.0f) ? threshold : 0.0f;
+    f32 k       = (knee > 0.0f) ? knee : 0.0f;
+    f32 inv_2k  = (k > 0.00001f) ? (0.5f / k) : 0.0f;
+    f32 t_shift = t + 0.5f * k;
+
+    u32 n_cpus = _sw_post_pick_smp_cpus(allow_smp, bh, 4);
+    if (n_cpus == 1)
+    {
+        _sw_post_prefilter_job_t j0;
+        j0.hdr_src   = hdr_src;
+        j0.bloom_dst = bloom_a;
+        j0.w         = w;
+        j0.h         = h;
+        j0.bw        = bw;
+        j0.bh        = bh;
+        j0.y_start   = 0;
+        j0.y_end     = bh;
+        j0.threshold = t;
+        j0.knee      = k;
+        j0.inv_2k    = inv_2k;
+        j0.t_shift   = t_shift;
+        _sw_post_prefilter_band_worker((u8 *)&j0);
+        return;
+    }
+
+    _sw_post_prefilter_job_t jobs[SEA_MAX_SMP_BANDS];
+    u8 *handles[SEA_MAX_SMP_BANDS];
+    for (u32 ci = 0; ci < n_cpus; ci++)
+    {
+        jobs[ci].hdr_src   = hdr_src;
+        jobs[ci].bloom_dst = bloom_a;
+        jobs[ci].w         = w;
+        jobs[ci].h         = h;
+        jobs[ci].bw        = bw;
+        jobs[ci].bh        = bh;
+        jobs[ci].y_start   = (ci * bh) / n_cpus;
+        jobs[ci].y_end     = ((ci + 1) * bh) / n_cpus;
+        jobs[ci].threshold = t;
+        jobs[ci].knee      = k;
+        jobs[ci].inv_2k    = inv_2k;
+        jobs[ci].t_shift   = t_shift;
+        handles[ci]        = (u8 *)(0);
+    }
+
+    for (u32 ci = 1; ci < n_cpus; ci++)
+    {
+        if (jobs[ci].y_start < jobs[ci].y_end)
+        {
+            handles[ci] = c::job_submit((u8)ci, (u8 *)&_sw_post_prefilter_band_worker, (u8 *)&jobs[ci]);
+        }
+    }
+    if (jobs[0].y_start < jobs[0].y_end)
+    {
+        _sw_post_prefilter_band_worker((u8 *)&jobs[0]);
+    }
+    for (u32 ci = 1; ci < n_cpus; ci++)
+    {
+        if (handles[ci] != (u8 *)(0))
+        {
+            c::job_wait(handles[ci]);
+        }
+    }
+}
+
+//# 4x4 box downsample + luminance soft-knee bright-pass extraction into 1/4-res linear f32[4] bloom_a.
+void sw_bloom_prefilter(f32 *hdr_src, u32 w, u32 h,
+                        f32 *bloom_a, u32 bw, u32 bh,
+                        f32 threshold, f32 knee)
+{
+    _sw_bloom_prefilter_impl(hdr_src, w, h, bloom_a, bw, bh, threshold, knee, true);
+}
+
+void _sw_bloom_blur_h_impl(f32 *src, f32 *dst, u32 bw, u32 bh, bool allow_smp)
+{
+    if (!src || !dst || src == dst || bw == 0 || bh == 0)
+    {
+        return;
+    }
+
+    u32 n_cpus = _sw_post_pick_smp_cpus(allow_smp, bh, 4);
+    if (n_cpus == 1)
+    {
+        _sw_post_blur_job_t j0;
+        j0.src     = src;
+        j0.dst     = dst;
+        j0.bw      = bw;
+        j0.bh      = bh;
+        j0.y_start = 0;
+        j0.y_end   = bh;
+        _sw_post_blur_h_band_worker((u8 *)&j0);
+        return;
+    }
+
+    _sw_post_blur_job_t jobs[SEA_MAX_SMP_BANDS];
+    u8 *handles[SEA_MAX_SMP_BANDS];
+    for (u32 ci = 0; ci < n_cpus; ci++)
+    {
+        jobs[ci].src     = src;
+        jobs[ci].dst     = dst;
+        jobs[ci].bw      = bw;
+        jobs[ci].bh      = bh;
+        jobs[ci].y_start = (ci * bh) / n_cpus;
+        jobs[ci].y_end   = ((ci + 1) * bh) / n_cpus;
+        handles[ci]      = (u8 *)(0);
+    }
+
+    for (u32 ci = 1; ci < n_cpus; ci++)
+    {
+        if (jobs[ci].y_start < jobs[ci].y_end)
+        {
+            handles[ci] = c::job_submit((u8)ci, (u8 *)&_sw_post_blur_h_band_worker, (u8 *)&jobs[ci]);
+        }
+    }
+    if (jobs[0].y_start < jobs[0].y_end)
+    {
+        _sw_post_blur_h_band_worker((u8 *)&jobs[0]);
+    }
+    for (u32 ci = 1; ci < n_cpus; ci++)
+    {
+        if (handles[ci] != (u8 *)(0))
+        {
+            c::job_wait(handles[ci]);
+        }
+    }
+}
+
+//# Separable 9-tap Gaussian horizontal blur with exact ADR-03 weights and clamped edges (SMP + AVX2/SSE2).
+void sw_bloom_blur_h(f32 *src, f32 *dst, u32 bw, u32 bh)
+{
+    _sw_bloom_blur_h_impl(src, dst, bw, bh, true);
+}
+
+void _sw_bloom_blur_v_impl(f32 *src, f32 *dst, u32 bw, u32 bh, bool allow_smp)
+{
+    if (!src || !dst || src == dst || bw == 0 || bh == 0)
+    {
+        return;
+    }
+
+    u32 n_cpus = _sw_post_pick_smp_cpus(allow_smp, bh, 4);
+    if (n_cpus == 1)
+    {
+        _sw_post_blur_job_t j0;
+        j0.src     = src;
+        j0.dst     = dst;
+        j0.bw      = bw;
+        j0.bh      = bh;
+        j0.y_start = 0;
+        j0.y_end   = bh;
+        _sw_post_blur_v_band_worker((u8 *)&j0);
+        return;
+    }
+
+    _sw_post_blur_job_t jobs[SEA_MAX_SMP_BANDS];
+    u8 *handles[SEA_MAX_SMP_BANDS];
+    for (u32 ci = 0; ci < n_cpus; ci++)
+    {
+        jobs[ci].src     = src;
+        jobs[ci].dst     = dst;
+        jobs[ci].bw      = bw;
+        jobs[ci].bh      = bh;
+        jobs[ci].y_start = (ci * bh) / n_cpus;
+        jobs[ci].y_end   = ((ci + 1) * bh) / n_cpus;
+        handles[ci]      = (u8 *)(0);
+    }
+
+    for (u32 ci = 1; ci < n_cpus; ci++)
+    {
+        if (jobs[ci].y_start < jobs[ci].y_end)
+        {
+            handles[ci] = c::job_submit((u8)ci, (u8 *)&_sw_post_blur_v_band_worker, (u8 *)&jobs[ci]);
+        }
+    }
+    if (jobs[0].y_start < jobs[0].y_end)
+    {
+        _sw_post_blur_v_band_worker((u8 *)&jobs[0]);
+    }
+    for (u32 ci = 1; ci < n_cpus; ci++)
+    {
+        if (handles[ci] != (u8 *)(0))
+        {
+            c::job_wait(handles[ci]);
+        }
+    }
+}
+
+//# Separable 9-tap Gaussian vertical blur with exact ADR-03 weights and clamped edges (SMP + AVX2/SSE2).
+void sw_bloom_blur_v(f32 *src, f32 *dst, u32 bw, u32 bh)
+{
+    _sw_bloom_blur_v_impl(src, dst, bw, bh, true);
+}
+
+//# Linear HDR (+ optional bilinear-upsampled HDR/bloom) composite, exposure, ACES/Reinhard/None, sRGB8 LUT.
+void sw_tonemap_and_srgb_scaled(f32 *hdr_src, u32 hdr_w, u32 hdr_h,
+                                f32 *bloom_src, u32 bw, u32 bh,
+                                f32 bloom_intensity, f32 exposure,
+                                u32 tonemap_mode,
+                                u32 *ldr_dst, u32 ldr_w, u32 ldr_h, u32 ldr_stride,
+                                bool allow_smp)
+{
+    if (!hdr_src || !ldr_dst || hdr_w == 0 || hdr_h == 0 ||
+        ldr_w == 0 || ldr_h == 0 || ldr_stride == 0)
+    {
+        return;
+    }
+
+    math_init_srgb_luts();
+
+    u32 has_bloom = (bloom_src != (f32 *)(0) && bw > 0 && bh > 0 && bloom_intensity > 0.0f) ? 1 : 0;
+    f32 b_int     = (bloom_intensity > 0.0f) ? bloom_intensity : 0.0f;
+    f32 exp_v     = (exposure > 0.0f) ? exposure : 0.0f;
+
+    u32 n_cpus = _sw_post_pick_smp_cpus(allow_smp, ldr_h, 8);
+    if (n_cpus == 1)
+    {
+        _sw_post_tm_job_t j0;
+        j0.hdr_src         = hdr_src;
+        j0.bloom_src       = bloom_src;
+        j0.ldr_dst         = ldr_dst;
+        j0.hdr_w           = hdr_w;
+        j0.hdr_h           = hdr_h;
+        j0.bw              = bw;
+        j0.bh              = bh;
+        j0.ldr_w           = ldr_w;
+        j0.ldr_h           = ldr_h;
+        j0.ldr_stride      = ldr_stride;
+        j0.y_start         = 0;
+        j0.y_end           = ldr_h;
+        j0.tonemap_mode    = tonemap_mode;
+        j0.has_bloom       = has_bloom;
+        j0.bloom_intensity = b_int;
+        j0.exposure        = exp_v;
+        _sw_post_tonemap_band_worker((u8 *)&j0);
+        return;
+    }
+
+    _sw_post_tm_job_t jobs[SEA_MAX_SMP_BANDS];
+    u8 *handles[SEA_MAX_SMP_BANDS];
+    for (u32 ci = 0; ci < n_cpus; ci++)
+    {
+        jobs[ci].hdr_src         = hdr_src;
+        jobs[ci].bloom_src       = bloom_src;
+        jobs[ci].ldr_dst         = ldr_dst;
+        jobs[ci].hdr_w           = hdr_w;
+        jobs[ci].hdr_h           = hdr_h;
+        jobs[ci].bw              = bw;
+        jobs[ci].bh              = bh;
+        jobs[ci].ldr_w           = ldr_w;
+        jobs[ci].ldr_h           = ldr_h;
+        jobs[ci].ldr_stride      = ldr_stride;
+        jobs[ci].y_start         = (ci * ldr_h) / n_cpus;
+        jobs[ci].y_end           = ((ci + 1) * ldr_h) / n_cpus;
+        jobs[ci].tonemap_mode    = tonemap_mode;
+        jobs[ci].has_bloom       = has_bloom;
+        jobs[ci].bloom_intensity = b_int;
+        jobs[ci].exposure        = exp_v;
+        handles[ci]              = (u8 *)(0);
+    }
+
+    for (u32 ci = 1; ci < n_cpus; ci++)
+    {
+        if (jobs[ci].y_start < jobs[ci].y_end)
+        {
+            handles[ci] = c::job_submit((u8)ci, (u8 *)&_sw_post_tonemap_band_worker, (u8 *)&jobs[ci]);
+        }
+    }
+    if (jobs[0].y_start < jobs[0].y_end)
+    {
+        _sw_post_tonemap_band_worker((u8 *)&jobs[0]);
+    }
+    for (u32 ci = 1; ci < n_cpus; ci++)
+    {
+        if (handles[ci] != (u8 *)(0))
+        {
+            c::job_wait(handles[ci]);
+        }
+    }
+}
+
+//# Bilinear bloom upsample + additive bloom composite + exposure + ACES/Reinhard/None + sRGB8 LUT -> 0xFFRRGGBB.
+void sw_tonemap_and_srgb(f32 *hdr_src, u32 w, u32 h,
+                         f32 *bloom_src, u32 bw, u32 bh,
+                         f32 bloom_intensity, f32 exposure,
+                         u32 tonemap_mode, u32 *ldr_dst, u32 ldr_stride)
+{
+    sw_tonemap_and_srgb_scaled(hdr_src, w, h, bloom_src, bw, bh,
+                               bloom_intensity, exposure, tonemap_mode,
+                               ldr_dst, w, h, ldr_stride, true);
+}
+
+void _sw_present_scaled_impl(u32 *src, u32 sw, u32 sh, u32 src_stride,
+                             u32 *dst, u32 dw, u32 dh, u32 dst_stride,
+                             bool allow_smp)
+{
+    if (!src || !dst || sw == 0 || sh == 0 || dw == 0 || dh == 0 ||
+        src_stride == 0 || dst_stride == 0)
+    {
+        return;
+    }
+
+    if (sw == dw && sh == dh)
+    {
+        if (src == dst && src_stride == dst_stride)
+        {
+            return;
+        }
+        if (src_stride == sw && dst_stride == dw)
+        {
+            simd::copy_u32(dst, src, (u64)sw * (u64)sh);
+        }
+        else
+        {
+            simd::blit_rect_u32(dst, dst_stride, 0, 0, src, src_stride, 0, 0, sw, sh);
+        }
+        return;
+    }
+
+    u32 n_cpus = _sw_post_pick_smp_cpus(allow_smp, dh, 8);
+    if (n_cpus == 1)
+    {
+        _sw_post_present_job_t j0;
+        j0.src        = src;
+        j0.dst        = dst;
+        j0.sw         = sw;
+        j0.sh         = sh;
+        j0.src_stride = src_stride;
+        j0.dw         = dw;
+        j0.dh         = dh;
+        j0.dst_stride = dst_stride;
+        j0.y_start    = 0;
+        j0.y_end      = dh;
+        _sw_post_present_band_worker((u8 *)&j0);
+        return;
+    }
+
+    _sw_post_present_job_t jobs[SEA_MAX_SMP_BANDS];
+    u8 *handles[SEA_MAX_SMP_BANDS];
+    for (u32 ci = 0; ci < n_cpus; ci++)
+    {
+        jobs[ci].src        = src;
+        jobs[ci].dst        = dst;
+        jobs[ci].sw         = sw;
+        jobs[ci].sh         = sh;
+        jobs[ci].src_stride = src_stride;
+        jobs[ci].dw         = dw;
+        jobs[ci].dh         = dh;
+        jobs[ci].dst_stride = dst_stride;
+        jobs[ci].y_start    = (ci * dh) / n_cpus;
+        jobs[ci].y_end      = ((ci + 1) * dh) / n_cpus;
+        handles[ci]         = (u8 *)(0);
+    }
+
+    for (u32 ci = 1; ci < n_cpus; ci++)
+    {
+        if (jobs[ci].y_start < jobs[ci].y_end)
+        {
+            handles[ci] = c::job_submit((u8)ci, (u8 *)&_sw_post_present_band_worker, (u8 *)&jobs[ci]);
+        }
+    }
+    if (jobs[0].y_start < jobs[0].y_end)
+    {
+        _sw_post_present_band_worker((u8 *)&jobs[0]);
+    }
+    for (u32 ci = 1; ci < n_cpus; ci++)
+    {
+        if (handles[ci] != (u8 *)(0))
+        {
+            c::job_wait(handles[ci]);
+        }
+    }
+}
+
+//# Fast 1:1 SIMD copy (simd::copy_u32 / blit_rect_u32) or SMP bilinear upscale when sw!=dw or sh!=dh.
+void sw_present_scaled(u32 *src, u32 sw, u32 sh, u32 src_stride,
+                       u32 *dst, u32 dw, u32 dh, u32 dst_stride)
+{
+    _sw_present_scaled_impl(src, sw, sh, src_stride, dst, dw, dh, dst_stride, true);
+}
+
+/* ============================================================================ *
+ * 5. Declarative Pass Callbacks (Wired Into renderer_t sw_ops Contract)        *
+ * ============================================================================ */
+
+f32 *_sw_post_slot_bloom_ptr(renderer_t *r, u32 slot, f32 *fallback)
+{
+    if (slot == GFX3D_SLOT_BLOOM_A)
+    {
+        return r->sw_bloom_a;
+    }
+    if (slot == GFX3D_SLOT_BLOOM_B)
+    {
+        return r->sw_bloom_b;
+    }
+    return fallback;
+}
+
+//# CPU-SW GFX3D_PASS_BLOOM_PREFILTER pass callback (lazily allocates sw_bloom_a/b at 1/4 HDR res).
+void sw_post_pass_bloom_prefilter(u8 *user, gfx3d::ctx_t *ctx, gfx3d::pipeline_desc_t *pipe,
+                                  gfx3d::pass_desc_t *pass, gfx3d::frame_packet_t *frame)
+{
+    renderer_t *r = (renderer_t *)user;
+    if (!r || !r->sw_hdr_buf || r->sw_hdr_w == 0 || r->sw_hdr_h == 0)
+    {
+        return;
+    }
+
+    u64 pt0 = c::pit_timestamp_us();
+    u32 bw  = (r->sw_hdr_w >= 4) ? (r->sw_hdr_w >> 2) : 1;
+    u32 bh  = (r->sw_hdr_h >= 4) ? (r->sw_hdr_h >> 2) : 1;
+    if (!renderer_ensure_sw_bloom(r, bw, bh))
+    {
+        return;
+    }
+
+    f32 threshold = 1.0f;
+    f32 knee      = 0.5f;
+    f32 *dst_buf  = r->sw_bloom_a;
+    if (pass != (gfx3d::pass_desc_t *)(0))
+    {
+        threshold = (pass->param0 >= 0.0f) ? pass->param0 : 1.0f;
+        knee      = (pass->param2 >= 0.0f) ? pass->param2 : 0.5f;
+        dst_buf   = _sw_post_slot_bloom_ptr(r, pass->dst_slot, r->sw_bloom_a);
+    }
+
+    _sw_bloom_prefilter_impl(r->sw_hdr_buf, r->sw_hdr_w, r->sw_hdr_h,
+                             dst_buf, r->sw_bloom_w, r->sw_bloom_h,
+                             threshold, knee, r->use_smp);
+    r->post_us += (c::pit_timestamp_us() - pt0);
+}
+
+//# CPU-SW GFX3D_PASS_BLOOM_BLUR_H pass callback (separable 9-tap horizontal Gaussian blur).
+void sw_post_pass_bloom_blur_h(u8 *user, gfx3d::ctx_t *ctx, gfx3d::pipeline_desc_t *pipe,
+                               gfx3d::pass_desc_t *pass, gfx3d::frame_packet_t *frame)
+{
+    renderer_t *r = (renderer_t *)user;
+    if (!r || !r->sw_bloom_a || !r->sw_bloom_b || r->sw_bloom_w == 0 || r->sw_bloom_h == 0)
+    {
+        return;
+    }
+
+    u64  pt0 = c::pit_timestamp_us();
+    f32 *src = r->sw_bloom_a;
+    f32 *dst = r->sw_bloom_b;
+    if (pass != (gfx3d::pass_desc_t *)(0))
+    {
+        src = _sw_post_slot_bloom_ptr(r, pass->src_slot_0, r->sw_bloom_a);
+        dst = _sw_post_slot_bloom_ptr(r, pass->dst_slot,   r->sw_bloom_b);
+    }
+
+    _sw_bloom_blur_h_impl(src, dst, r->sw_bloom_w, r->sw_bloom_h, r->use_smp);
+    r->post_us += (c::pit_timestamp_us() - pt0);
+}
+
+//# CPU-SW GFX3D_PASS_BLOOM_BLUR_V pass callback (separable 9-tap vertical Gaussian blur).
+void sw_post_pass_bloom_blur_v(u8 *user, gfx3d::ctx_t *ctx, gfx3d::pipeline_desc_t *pipe,
+                               gfx3d::pass_desc_t *pass, gfx3d::frame_packet_t *frame)
+{
+    renderer_t *r = (renderer_t *)user;
+    if (!r || !r->sw_bloom_a || !r->sw_bloom_b || r->sw_bloom_w == 0 || r->sw_bloom_h == 0)
+    {
+        return;
+    }
+
+    u64  pt0 = c::pit_timestamp_us();
+    f32 *src = r->sw_bloom_b;
+    f32 *dst = r->sw_bloom_a;
+    if (pass != (gfx3d::pass_desc_t *)(0))
+    {
+        src = _sw_post_slot_bloom_ptr(r, pass->src_slot_0, r->sw_bloom_b);
+        dst = _sw_post_slot_bloom_ptr(r, pass->dst_slot,   r->sw_bloom_a);
+    }
+
+    _sw_bloom_blur_v_impl(src, dst, r->sw_bloom_w, r->sw_bloom_h, r->use_smp);
+    r->post_us += (c::pit_timestamp_us() - pt0);
+}
+
+//# CPU-SW GFX3D_PASS_TONEMAP pass callback (bloom upsample + composite + ACES/Reinhard + sRGB LUT + scale).
+void sw_post_pass_tonemap(u8 *user, gfx3d::ctx_t *ctx, gfx3d::pipeline_desc_t *pipe,
+                          gfx3d::pass_desc_t *pass, gfx3d::frame_packet_t *frame)
+{
+    renderer_t *r = (renderer_t *)user;
+    if (!r || !r->sw_hdr_buf || !r->color_buf || r->sw_hdr_w == 0 || r->sw_hdr_h == 0)
+    {
+        return;
+    }
+
+    u64 pt0 = c::pit_timestamp_us();
+    u32 tm_mode = (pipe != (gfx3d::pipeline_desc_t *)(0)) ? pipe->tonemap_mode : GFX3D_TONEMAP_ACES;
+    f32 exp_v   = (pipe != (gfx3d::pipeline_desc_t *)(0) && pipe->exposure > 0.0f) ? pipe->exposure : 1.0f;
+    f32 b_int   = 0.0f;
+
+    if (pass != (gfx3d::pass_desc_t *)(0))
+    {
+        if (pass->param0 > 0.0f)
+        {
+            exp_v = exp_v * pass->param0;
+        }
+        if (pass->param1 > 0.0f)
+        {
+            b_int = pass->param1;
+        }
+    }
+
+    f32 *bloom_src = (f32 *)(0);
+    if (b_int > 0.0f && r->sw_bloom_w > 0 && r->sw_bloom_h > 0 &&
+        pass != (gfx3d::pass_desc_t *)(0) &&
+        pass->src_slot_1 != GFX3D_SLOT_NONE &&
+        (pipe == (gfx3d::pipeline_desc_t *)(0) ||
+         gfx3d::pipeline_has_enabled_pass(pipe, GFX3D_PASS_BLOOM_PREFILTER)))
+    {
+        bloom_src = _sw_post_slot_bloom_ptr(r, pass->src_slot_1, r->sw_bloom_a);
+    }
+
+    u32 ldr_stride = (r->canvas != (canvas_t *)(0) && r->canvas->stride > 0)
+                   ? (u32)r->canvas->stride
+                   : r->w;
+
+    sw_tonemap_and_srgb_scaled(r->sw_hdr_buf, r->sw_hdr_w, r->sw_hdr_h,
+                               bloom_src, r->sw_bloom_w, r->sw_bloom_h,
+                               b_int, exp_v, tm_mode,
+                               r->color_buf, r->w, r->h, ldr_stride,
+                               r->use_smp);
+    r->post_us += (c::pit_timestamp_us() - pt0);
+}
+
+//# CPU-SW GFX3D_PASS_PRESENT pass callback (copies or bilinear-upscales r->color_buf into frame->dst_canvas).
+void sw_post_pass_present(u8 *user, gfx3d::ctx_t *ctx, gfx3d::pipeline_desc_t *pipe,
+                          gfx3d::pass_desc_t *pass, gfx3d::frame_packet_t *frame)
+{
+    renderer_t *r = (renderer_t *)user;
+    if (!r || !frame || !r->color_buf || !frame->dst_canvas || !frame->dst_canvas->buf)
+    {
+        return;
+    }
+
+    canvas_t *dcv = frame->dst_canvas;
+    if (dcv == r->canvas || dcv->buf == r->color_buf)
+    {
+        return;
+    }
+
+    u64 pt0        = c::pit_timestamp_us();
+    u32 src_stride = (r->canvas != (canvas_t *)(0) && r->canvas->stride > 0)
+                   ? (u32)r->canvas->stride
+                   : r->w;
+    u32 dst_stride = (dcv->stride > 0) ? (u32)dcv->stride : (u32)dcv->w;
+
+    _sw_present_scaled_impl(r->color_buf, r->w, r->h, src_stride,
+                            dcv->buf, (u32)dcv->w, (u32)dcv->h, dst_stride,
+                            r->use_smp);
+    r->present_us += (c::pit_timestamp_us() - pt0);
+}
+
+//# Bind CPU-SW HDR bloom, tone-map, and scaled present passes into sea::raster.mosl global dispatch hooks.
+void sw_post_bind_default_hooks()
+{
+    sw_post_set_hooks((u8 *)&sw_post_pass_bloom_prefilter,
+                      (u8 *)&sw_post_pass_bloom_blur_h,
+                      (u8 *)&sw_post_pass_bloom_blur_v,
+                      (u8 *)&sw_post_pass_tonemap,
+                      (u8 *)&sw_post_pass_present);
+}
+
+sw_post_bind_default_hooks();
+
+} // namespace sea
+
+#endif

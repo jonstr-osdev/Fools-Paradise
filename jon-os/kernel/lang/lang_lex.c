@@ -128,6 +128,7 @@ bool lex_include_str(compiler_ctx_t *cc, const char *filename, char *src)
     frame->pos      = cc->pos;
     frame->filename = cc->filename;
     frame->line_num = cc->line_num;
+    frame->src_len  = cc->src_len;
     frame->own_src  = cc->own_src;
     frame->next     = cc->include_stk;
     cc->include_stk = frame;
@@ -141,9 +142,12 @@ bool lex_include_str(compiler_ctx_t *cc, const char *filename, char *src)
 
     cc->src      = src;
     cc->pos      = start;
+    cc->src_len  = (u32)strlen(src);
     cc->filename = (char *)filename;
     cc->line_num = 1;
     cc->own_src  = false;
+    cc->include_depth++;
+    lang_prog_include_push(cc, cc->src_len);
     return true;
 }
 
@@ -154,17 +158,32 @@ static bool _lex_file_pop(compiler_ctx_t *cc)
     {
         return false;
     }
+    char popped_name[64];
+    popped_name[0] = '\0';
+    if (cc->filename)
+    {
+        strncpy(popped_name, cc->filename, sizeof(popped_name) - 1);
+        popped_name[sizeof(popped_name) - 1] = '\0';
+    }
+    u32 finished_len = cc->src_len;
+
     if (cc->own_src && cc->src)
     {
         free(cc->src);
     }
     cc->src         = frame->src;
     cc->pos         = frame->pos;
+    cc->src_len     = frame->src_len;
     cc->filename    = frame->filename;
     cc->line_num    = frame->line_num;
     cc->own_src     = frame->own_src;
     cc->include_stk = frame->next;
+    if (cc->include_depth > 0u)
+    {
+        cc->include_depth--;
+    }
     free(frame);
+    lang_prog_include_pop(cc, popped_name, finished_len);
     return true;
 }
 

@@ -49,6 +49,8 @@
 #include "panic.h"
 #include "proc/fool.h"
 #include "proc/paradise.h"
+#include "codec/codec.h"
+#include "gfx/sw_pbr_span.h"
 
 /* functions without a dedicated header */
 extern uint32_t get_framebuffer(void);
@@ -537,6 +539,21 @@ MOSL_EXPORT(hash_prefix_match);
 MOSL_EXPORT(sig_render);
 MOSL_EXPORT(lang_list_symbols);
 MOSL_EXPORT(lang_describe_symbol);
+
+/* ======================================================================
+   codec
+   ====================================================================== */
+MOSL_EXPORT_SIG(codec_zlib_inflate, "(u8* src, u32 src_len, u8* dst, u32 dst_cap, u32* out_len) -> i32");
+MOSL_EXPORT_SIG(codec_decode_png,   "(u8* data, u32 len, u32** out_px, u32* out_w, u32* out_h) -> i32");
+MOSL_EXPORT_SIG(codec_decode_jpg,   "(u8* data, u32 len, u32** out_px, u32* out_w, u32* out_h) -> i32");
+MOSL_EXPORT_SIG(codec_decode_mp3,   "(u8* data, u32 len, i16** out_pcm, u32* out_frames, u32* out_rate, u16* out_ch) -> i32");
+MOSL_EXPORT_SIG(codec_decode_ogg,   "(u8* data, u32 len, i16** out_pcm, u32* out_frames, u32* out_rate, u16* out_ch) -> i32");
+
+/* ======================================================================
+   gfx (stateless SSE2 span kernels)
+   ====================================================================== */
+MOSL_EXPORT_SIG(sw_pbr_tri_hdr,     "(ptr desc, ptr tri) -> i32");
+MOSL_EXPORT_SIG(sw_pbr_tri_classic, "(ptr desc, ptr tri) -> i32");
 
 /* ======================================================================
    misc

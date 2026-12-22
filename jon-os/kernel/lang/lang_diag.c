@@ -7,12 +7,11 @@
 *//*************************************************************************************/
 
 #include "lang/lang.h"
+#include "sys/hook.h"
 #include "stdlib/stdio.h"
 #include "video/color.h"
 #include "task/task.h"
 #include "dbg.h"
-
-extern void fool_diag_bind(compiler_ctx_t *cc);
 
 static void _lang_diag(compiler_ctx_t *cc, bool is_warn, const char *fmt, va_list ap)
 {
@@ -39,12 +38,23 @@ static void _lang_diag(compiler_ctx_t *cc, bool is_warn, const char *fmt, va_lis
         cprintf(COL_RED, "error: ");
         dbg_printf("error: ");
     }
+    char msg_buf[256];
     va_list ap2;
     va_copy(ap2, ap);
-    vprintf(fmt, ap);
-    dbg_vprintf(fmt, ap2);
+    vsnprintf(msg_buf, sizeof(msg_buf), fmt, ap2);
     va_end(ap2);
-    fool_diag_bind(cc);
+    printf("%s", msg_buf);
+    dbg_serial(msg_buf);
+    if (hook_active(HOOK_LANG_DIAG))
+    {
+        lang_diag_ev_t ev;
+        ev.cc       = cc;
+        ev.filename = (cc && cc->filename) ? cc->filename : "";
+        ev.message  = msg_buf;
+        ev.line_num = cc ? cc->line_num : 0u;
+        ev.is_warn  = is_warn ? 1u : 0u;
+        hook_emit(HOOK_LANG_DIAG, &ev);
+    }
     printf("\n");
     dbg_printf("\r\n");
     if (_t)

@@ -1,0 +1,1762 @@
+/*************************************************************************************//*
+/
+/  Sea 3D Unified Pipeline End-to-End Parity, Codec SSOT & Leak Certification
+/  (/tests/unit/module/test_sea_parity.mosl -- P18)
+/   - Scenario 1 & 2 (4-Pipeline Matrix + Dual-Backend CPU-SW vs SIM-3D Parity):
+/     One shared multi-entity scene (multi-material .obj+.mtl, 5-map PBR sphere,
+/     bright red HDR emissive cube + white matte GI wall, shadow occluder + sunlit
+/     floor, and 2-bone skinned animated mesh) executed through ALL FOUR declarative
+/     pipelines (PSX-Flat, Classic-Lit, Shadowed, Full-PBR) on BOTH GPU_MODE_CPU_SW
+/     and GPU_MODE_SIM_3D, validating all 20 built-in Gen9 EU shaders, deterministic
+/     CPU-SW pixels, PCF shadows, dynamic red GI bounce, HDR bloom halo, animated
+/     skeletal deformation, full SIM-3D Gen9 batch packets, and hot-switching across
+/     all 4 presets + CPU-SW / BCS / SIM-3D modes with zero PMM+heap+GGTT leaks.
+/   - Scenario 3 (End-to-End Codec & Asset SSOT Certification):
+/     Round-trips PNG, JPG, TGA, RLE8-BMP, 32-bit BI_BITFIELDS BMP (alpha preserved),
+/     IEEE-float WAV, MP3, OGG Vorbis I, .obj+.mtl, .glb, Binary zlib .fbx, and ASCII
+/     .fbx through SSOT loaders + asset_mgr_t -> assets_destroy with exact zero leaks.
+/   - Scenario 4 (Paradise ABI & Scene Serialization Certification):
+/     Verifies ABI-pinned sizes (mesh_t 48B, tri_t 76B, tex_t 16B, aot_sound_t 24B,
+/     hw_vtx_t 64B, hw_skin_vtx_t 80B), additive PIPELINE/PBR/PBR_MAPS/SKEL round-trip,
+/     and legacy SEA_SCENE 1 backward compatibility resetting cleanly to PSX-Flat.
+/
+*//*************************************************************************************/
+
+#include "/tests/unit/module/harness.mosl"
+#include "/lib/sea/sea.mosl"
+
+_mod_start("SEA_PARITY");
+
+namespace test_sea_parity
+{
+
+/* ---- Shared Scalar, Byte-Order, Hex & Image/Projection Helpers ---- */
+
+bool _f32_near(f32 a, f32 b, f32 eps)
+{
+    f32 d = a - b;
+    if (d < 0.0f)
+    {
+        d = -d;
+    }
+    return d <= eps;
+}
+
+f32 _ldr_luma_u32(u32 argb)
+{
+    f32 r = (f32)((argb >> 16) & 0xFF);
+    f32 g = (f32)((argb >> 8)  & 0xFF);
+    f32 b = (f32)(argb & 0xFF);
+    return r * 0.2126f + g * 0.7152f + b * 0.0722f;
+}
+
+f32 _hdr_luma(f32 r, f32 g, f32 b)
+{
+    return r * 0.2126f + g * 0.7152f + b * 0.0722f;
+}
+
+void _wr_u16_le(u8 *dst, u32 off, u16 v)
+{
+    dst[off + 0] = (u8)(v & 0xFF);
+    dst[off + 1] = (u8)((v >> 8) & 0xFF);
+}
+
+void _wr_u32_le(u8 *dst, u32 off, u32 v)
+{
+    dst[off + 0] = (u8)((v >>  0) & 0xFF);
+    dst[off + 1] = (u8)((v >>  8) & 0xFF);
+    dst[off + 2] = (u8)((v >> 16) & 0xFF);
+    dst[off + 3] = (u8)((v >> 24) & 0xFF);
+}
+
+void _wr_u32_be(u8 *dst, u32 off, u32 v)
+{
+    dst[off + 0] = (u8)((v >> 24) & 0xFF);
+    dst[off + 1] = (u8)((v >> 16) & 0xFF);
+    dst[off + 2] = (u8)((v >>  8) & 0xFF);
+    dst[off + 3] = (u8)((v >>  0) & 0xFF);
+}
+
+void _wr_u64_le(u8 *dst, u32 off, u64 v)
+{
+    _wr_u32_le(dst, off + 0, (u32)(v & 0xFFFFFFFF));
+    _wr_u32_le(dst, off + 4, (u32)((v >> 32) & 0xFFFFFFFF));
+}
+
+void _wr_f32_le(u8 *dst, u32 off, f32 v)
+{
+    u32 bits = *(u32 *)&v;
+    _wr_u32_le(dst, off, bits);
+}
+
+void _wr_pal_rgb(u8 *buf, u32 off, u8 r, u8 g, u8 b)
+{
+    buf[off + 0] = b;
+    buf[off + 1] = g;
+    buf[off + 2] = r;
+    buf[off + 3] = 0;
+}
+
+u32 _hex_nibble(u8 ch)
+{
+    if (ch >= '0' && ch <= '9')
+    {
+        return (u32)(ch - '0');
+    }
+    if (ch >= 'A' && ch <= 'F')
+    {
+        return (u32)(ch - 'A' + 10);
+    }
+    if (ch >= 'a' && ch <= 'f')
+    {
+        return (u32)(ch - 'a' + 10);
+    }
+    return 0;
+}
+
+void _hex_append(u8 *dst, u32 *pos, u8 *hex)
+{
+    u32 p = *pos;
+    u32 i = 0;
+    while (hex[i] != 0 && hex[i + 1] != 0)
+    {
+        u32 hi = _hex_nibble(hex[i]);
+        u32 lo = _hex_nibble(hex[i + 1]);
+        dst[p] = (u8)((hi << 4) | lo);
+        p++;
+        i += 2;
+    }
+    *pos = p;
+}
+
+void _append_str(u8 *dst, u32 cap, u8 *src)
+{
+    if (!dst || !src || cap == 0)
+    {
+        return;
+    }
+    u32 dlen = (u32)c::strlen(dst);
+    u32 slen = (u32)c::strlen(src);
+    if (dlen + 1 >= cap)
+    {
+        return;
+    }
+    u32 avail = cap - 1 - dlen;
+    if (slen > avail)
+    {
+        slen = avail;
+    }
+    c::memcpy(dst + dlen, src, (u64)slen);
+    dst[dlen + slen] = 0;
+}
+
+u32 _crc32(u8 *data, u32 len)
+{
+    u32 crc = 0xFFFFFFFF;
+    for (u32 i = 0; i < len; i++)
+    {
+        crc = crc ^ (u32)data[i];
+        for (u32 b = 0; b < 8; b++)
+        {
+            if ((crc & 1) != 0)
+            {
+                crc = (crc >> 1) ^ 0xEDB88320;
+            }
+            else
+            {
+                crc = crc >> 1;
+            }
+        }
+    }
+    return crc ^ 0xFFFFFFFF;
+}
+
+u32 _adler32(u8 *data, u32 len)
+{
+    u32 s1 = 1;
+    u32 s2 = 0;
+    for (u32 i = 0; i < len; i++)
+    {
+        s1 = (s1 + (u32)data[i]) % 65521;
+        s2 = (s2 + s1) % 65521;
+    }
+    return (s2 << 16) | s1;
+}
+
+/* Build a valid 86-byte 2x2 RGBA8 PNG (stored zlib block) */
+void _build_solid_png_2x2(u8 *out, u8 r, u8 g, u8 b, u8 a)
+{
+    out[0] = 0x89; out[1] = 0x50; out[2] = 0x4E; out[3] = 0x47;
+    out[4] = 0x0D; out[5] = 0x0A; out[6] = 0x1A; out[7] = 0x0A;
+
+    _wr_u32_be(out, 8, 13);
+    out[12] = 'I'; out[13] = 'H'; out[14] = 'D'; out[15] = 'R';
+    _wr_u32_be(out, 16, 2);
+    _wr_u32_be(out, 20, 2);
+    out[24] = 8;
+    out[25] = 6;
+    out[26] = 0;
+    out[27] = 0;
+    out[28] = 0;
+    _wr_u32_be(out, 29, _crc32(out + 12, 17));
+
+    _wr_u32_be(out, 33, 29);
+    out[37] = 'I'; out[38] = 'D'; out[39] = 'A'; out[40] = 'T';
+    out[41] = 0x78; out[42] = 0x01;
+    out[43] = 0x01;
+    out[44] = 0x12; out[45] = 0x00;
+    out[46] = 0xED; out[47] = 0xFF;
+
+    out[48] = 0;
+    out[49] = r; out[50] = g; out[51] = b; out[52] = a;
+    out[53] = r; out[54] = g; out[55] = b; out[56] = a;
+    out[57] = 0;
+    out[58] = r; out[59] = g; out[60] = b; out[61] = a;
+    out[62] = r; out[63] = g; out[64] = b; out[65] = a;
+
+    _wr_u32_be(out, 66, _adler32(out + 48, 18));
+    _wr_u32_be(out, 70, _crc32(out + 37, 33));
+
+    _wr_u32_be(out, 74, 0);
+    out[78] = 'I'; out[79] = 'E'; out[80] = 'N'; out[81] = 'D';
+    out[82] = 0xAE; out[83] = 0x42; out[84] = 0x60; out[85] = 0x82;
+}
+
+/* Wrap <= 65535 raw bytes into a valid RFC 1950 stored-block zlib stream */
+u32 _zlib_wrap_stored(u8 *raw, u32 raw_len, u8 *out, u32 out_cap)
+{
+    if (!raw || !out || raw_len > 65535 || out_cap < raw_len + 11)
+    {
+        return 0;
+    }
+    u16 nlen = (u16)(~((u16)raw_len));
+    out[0] = 0x78;
+    out[1] = 0x01;
+    out[2] = 0x01;
+    _wr_u16_le(out, 3, (u16)raw_len);
+    _wr_u16_le(out, 5, nlen);
+    c::memcpy(out + 7, raw, (u64)raw_len);
+    _wr_u32_be(out, 7 + raw_len, _adler32(raw, raw_len));
+    return 11 + raw_len;
+}
+
+bool _project_world_to_px(gfx3d::frame_packet_t *fp, vec3_f32_t wp, u32 w, u32 h, u32 *ox, u32 *oy)
+{
+    f32 cx = fp->vp_mat[0] * wp.x + fp->vp_mat[4] * wp.y + fp->vp_mat[8]  * wp.z + fp->vp_mat[12];
+    f32 cy = fp->vp_mat[1] * wp.x + fp->vp_mat[5] * wp.y + fp->vp_mat[9]  * wp.z + fp->vp_mat[13];
+    f32 cw = fp->vp_mat[3] * wp.x + fp->vp_mat[7] * wp.y + fp->vp_mat[11] * wp.z + fp->vp_mat[15];
+    if (cw <= 0.001f)
+    {
+        return false;
+    }
+    f32 invw = 1.0f / cw;
+    f32 fx   = (cx * invw * 0.5f + 0.5f) * (f32)w;
+    f32 fy   = (0.5f - cy * invw * 0.5f) * (f32)h;
+    if (fx < 0.0f || fy < 0.0f || fx >= (f32)w || fy >= (f32)h)
+    {
+        return false;
+    }
+    *ox = (u32)fx;
+    *oy = (u32)fy;
+    return true;
+}
+
+u32 _count_diff_pixels(u32 *a, u32 *b, u32 w, u32 h, i32 thresh)
+{
+    u32 cnt = 0;
+    u32 n   = w * h;
+    for (u32 i = 0; i < n; i++)
+    {
+        u32 pa = a[i];
+        u32 pb = b[i];
+        i32 dr = (i32)((pa >> 16) & 0xFF) - (i32)((pb >> 16) & 0xFF);
+        i32 dg = (i32)((pa >> 8)  & 0xFF) - (i32)((pb >> 8)  & 0xFF);
+        i32 db = (i32)(pa & 0xFF)         - (i32)(pb & 0xFF);
+        if (dr < 0)
+        {
+            dr = -dr;
+        }
+        if (dg < 0)
+        {
+            dg = -dg;
+        }
+        if (db < 0)
+        {
+            db = -db;
+        }
+        if (dr > thresh || dg > thresh || db > thresh)
+        {
+            cnt++;
+        }
+    }
+    return cnt;
+}
+
+u32 _count_non_bg_pixels(u32 *buf, u32 w, u32 h, u32 bg)
+{
+    u32 cnt = 0;
+    u32 n   = w * h;
+    for (u32 i = 0; i < n; i++)
+    {
+        if (buf[i] != bg)
+        {
+            cnt++;
+        }
+    }
+    return cnt;
+}
+
+u64 _push_solid_tex(asset_mgr_t *am, u8 *name, u32 argb)
+{
+    gfx::tex_t *t = gfx::tex_new(4, 4);
+    if (!t)
+    {
+        return 0;
+    }
+    for (u32 i = 0; i < 16; i++)
+    {
+        t->pixels[i] = argb;
+    }
+    return assets_push_tex(am, name, t);
+}
+
+/* ---- Procedural Shared Scene Meshes ---- */
+
+sea::mesh_t *_make_front_quad(f32 half_w, f32 half_h)
+{
+    sea::mesh_t *m = sea::mesh_new(2);
+    if (!m)
+    {
+        return (sea::mesh_t *)(0);
+    }
+    sea::mesh_push_quad(m,
+                        vec3_f32(-half_w, -half_h, 0.0f),
+                        vec3_f32( half_w, -half_h, 0.0f),
+                        vec3_f32( half_w,  half_h, 0.0f),
+                        vec3_f32(-half_w,  half_h, 0.0f),
+                        1.0f, 1.0f);
+    sea::mesh_compute_smooth_normals(m, 60.0f);
+    sea::mesh_compute_tangents(m);
+    return m;
+}
+
+/* Load a 2-submesh multi-material Wavefront .OBJ referencing staged /_p18_mat.mtl */
+sea::mesh_t *_make_obj_mtl_mesh(asset_mgr_t *am)
+{
+    u8 obj[640];
+    obj[0] = 0;
+    _append_str(&obj[0], 640, "mtllib _p18_mat.mtl\n");
+    _append_str(&obj[0], 640, "v -1.0 -0.6 0.0\n");
+    _append_str(&obj[0], 640, "v  0.0 -0.6 0.0\n");
+    _append_str(&obj[0], 640, "v  0.0  0.6 0.0\n");
+    _append_str(&obj[0], 640, "v -1.0  0.6 0.0\n");
+    _append_str(&obj[0], 640, "v  1.0 -0.6 0.0\n");
+    _append_str(&obj[0], 640, "v  1.0  0.6 0.0\n");
+    _append_str(&obj[0], 640, "vt 0.0 1.0\n");
+    _append_str(&obj[0], 640, "vt 1.0 1.0\n");
+    _append_str(&obj[0], 640, "vt 1.0 0.0\n");
+    _append_str(&obj[0], 640, "vt 0.0 0.0\n");
+    _append_str(&obj[0], 640, "vn 0.0 0.3 0.9539\n");
+    _append_str(&obj[0], 640, "usemtl MatBlue\n");
+    _append_str(&obj[0], 640, "f 1/1/1 2/2/1 3/3/1 4/4/1\n");
+    _append_str(&obj[0], 640, "usemtl MatGold\n");
+    _append_str(&obj[0], 640, "f 2/1/1 5/2/1 6/3/1 3/4/1\n");
+
+    sea::mesh_t *m = sea::mesh_load_obj_mem_ex(&obj[0], (u32)c::strlen(&obj[0]), "/", (u8 *)am);
+    if (m)
+    {
+        sea::mesh_compute_tangents(m);
+    }
+    return m;
+}
+
+/* Build compact 2-bone skinned bar (5 tris, clip 0 rotates joint 1 +90 deg Z at t=0.5s) */
+sea::mesh_t *_make_two_bone_bar()
+{
+    sea::mesh_t *m = sea::mesh_new(8);
+    if (!m)
+    {
+        return (sea::mesh_t *)(0);
+    }
+    if (!sea::mesh_ensure_skin(m))
+    {
+        sea::mesh_free(m);
+        return (sea::mesh_t *)(0);
+    }
+
+    sea::mesh_push_quad(m,
+                        vec3_f32(-0.32f, 0.0f, 0.0f),
+                        vec3_f32( 0.32f, 0.0f, 0.0f),
+                        vec3_f32( 0.32f, 1.0f, 0.0f),
+                        vec3_f32(-0.32f, 1.0f, 0.0f),
+                        1.0f, 1.0f);
+    sea::mesh_push_quad(m,
+                        vec3_f32(-0.32f, 1.0f, 0.0f),
+                        vec3_f32( 0.32f, 1.0f, 0.0f),
+                        vec3_f32( 0.32f, 2.3f, 0.0f),
+                        vec3_f32(-0.32f, 2.3f, 0.0f),
+                        1.0f, 1.0f);
+
+    sea::mesh_compute_smooth_normals(m, 60.0f);
+    sea::mesh_compute_tangents(m);
+
+    sea::tri_skin_t *ts = m->ext->tri_skin;
+    for (u32 ti = 0; ti < 2; ti++)
+    {
+        ts[ti].s0.j[0] = 0; ts[ti].s0.w[0] = 65535;
+        ts[ti].s1.j[0] = 0; ts[ti].s1.w[0] = 65535;
+        ts[ti].s2.j[0] = 0; ts[ti].s2.w[0] = 65535;
+    }
+    for (u32 ti = 2; ti < 4; ti++)
+    {
+        ts[ti].s0.j[0] = 1; ts[ti].s0.w[0] = 65535;
+        ts[ti].s1.j[0] = 1; ts[ti].s1.w[0] = 65535;
+        ts[ti].s2.j[0] = 1; ts[ti].s2.w[0] = 65535;
+    }
+
+    sea::skeleton_t *sk = sea::skel_new(2);
+    if (!sk)
+    {
+        sea::mesh_free(m);
+        return (sea::mesh_t *)(0);
+    }
+    c::strncpy(&sk->joints[0].name[0], "root",  SEA_JOINT_NAME_MAX - 1);
+    c::strncpy(&sk->joints[1].name[0], "upper", SEA_JOINT_NAME_MAX - 1);
+    sk->joints[0].parent   = -1;
+    sk->joints[0].bind_pos = vec3_f32(0.0f, 0.0f, 0.0f);
+    sk->joints[1].parent   = 0;
+    sk->joints[1].bind_pos = vec3_f32(0.0f, 1.0f, 0.0f);
+    sea::skel_compute_inv_bind(sk);
+    sea::mesh_attach_skeleton(m, sk);
+
+    sea::anim_clip_t *clips = (sea::anim_clip_t *)c::calloc(1, sizeof(sea::anim_clip_t));
+    if (!clips || !sea::anim_clip_init(&clips[0], "p18_bend", 1.0f, 1) ||
+        !sea::anim_channel_alloc(&clips[0].channels[0], 1, SEA_ANIM_PATH_ROT, SEA_ANIM_INTERP_LINEAR, 3))
+    {
+        if (clips)
+        {
+            sea::anim_clip_free(clips, 1);
+        }
+        sea::mesh_free(m);
+        return (sea::mesh_t *)(0);
+    }
+
+    sea::anim_channel_t *ch = &clips[0].channels[0];
+    quat_f32_t q_id  = quat_f32_identity();
+    quat_f32_t q_90z = quat_f32_from_axis_angle(vec3_f32(0.0f, 0.0f, 1.0f), PI_F32 * 0.5f);
+    ch->times[0]  = 0.0f;
+    ch->values[0] = q_id.x;  ch->values[1] = q_id.y;  ch->values[2] = q_id.z;  ch->values[3] = q_id.w;
+    ch->times[1]  = 0.5f;
+    ch->values[4] = q_90z.x; ch->values[5] = q_90z.y; ch->values[6] = q_90z.z; ch->values[7] = q_90z.w;
+    ch->times[2]  = 1.0f;
+    ch->values[8] = q_id.x;  ch->values[9] = q_id.y;  ch->values[10] = q_id.z; ch->values[11] = q_id.w;
+    sea::mesh_attach_clips(m, clips, 1);
+    return m;
+}
+
+/* ---- Compact .GLB & Binary/ASCII .FBX Fixture Builders for Scenario 3 ---- */
+
+u8 *_build_parity_glb(u32 *out_len)
+{
+    u8 bin[180];
+    c::memset(&bin[0], 0, 180);
+
+    /* BV 0 (off 0, 48B): quad POSITION */
+    _wr_f32_le(&bin[0],  0, -1.0f); _wr_f32_le(&bin[0],  4, -1.0f); _wr_f32_le(&bin[0],  8, 0.0f);
+    _wr_f32_le(&bin[0], 12,  1.0f); _wr_f32_le(&bin[0], 16, -1.0f); _wr_f32_le(&bin[0], 20, 0.0f);
+    _wr_f32_le(&bin[0], 24,  1.0f); _wr_f32_le(&bin[0], 28,  1.0f); _wr_f32_le(&bin[0], 32, 0.0f);
+    _wr_f32_le(&bin[0], 36, -1.0f); _wr_f32_le(&bin[0], 40,  1.0f); _wr_f32_le(&bin[0], 44, 0.0f);
+    /* BV 1 (off 48, 32B): TEXCOORD_0 */
+    _wr_f32_le(&bin[0], 48, 0.0f); _wr_f32_le(&bin[0], 52, 1.0f);
+    _wr_f32_le(&bin[0], 56, 1.0f); _wr_f32_le(&bin[0], 60, 1.0f);
+    _wr_f32_le(&bin[0], 64, 1.0f); _wr_f32_le(&bin[0], 68, 0.0f);
+    _wr_f32_le(&bin[0], 72, 0.0f); _wr_f32_le(&bin[0], 76, 0.0f);
+    /* BV 2 (off 80, 12B): U16 indices (2 tris) */
+    _wr_u16_le(&bin[0], 80, 0); _wr_u16_le(&bin[0], 82, 1); _wr_u16_le(&bin[0], 84, 2);
+    _wr_u16_le(&bin[0], 86, 0); _wr_u16_le(&bin[0], 88, 2); _wr_u16_le(&bin[0], 90, 3);
+    /* BV 3 (off 92, 86B): embedded 2x2 PNG albedo */
+    _build_solid_png_2x2(&bin[92], 40, 180, 240, 255);
+
+    u8 jbuf[1200];
+    jbuf[0] = 0;
+    _append_str(&jbuf[0], 1200, "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],");
+    _append_str(&jbuf[0], 1200, "\"nodes\":[{\"name\":\"p18_glb\",\"mesh\":0}],");
+    _append_str(&jbuf[0], 1200, "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"TEXCOORD_0\":1},");
+    _append_str(&jbuf[0], 1200, "\"indices\":2,\"material\":0}]}],");
+    _append_str(&jbuf[0], 1200, "\"buffers\":[{\"byteLength\":180}],\"bufferViews\":[");
+    _append_str(&jbuf[0], 1200, "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":48},");
+    _append_str(&jbuf[0], 1200, "{\"buffer\":0,\"byteOffset\":48,\"byteLength\":32},");
+    _append_str(&jbuf[0], 1200, "{\"buffer\":0,\"byteOffset\":80,\"byteLength\":12},");
+    _append_str(&jbuf[0], 1200, "{\"buffer\":0,\"byteOffset\":92,\"byteLength\":86}],");
+    _append_str(&jbuf[0], 1200, "\"accessors\":[");
+    _append_str(&jbuf[0], 1200, "{\"bufferView\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},");
+    _append_str(&jbuf[0], 1200, "{\"bufferView\":1,\"componentType\":5126,\"count\":4,\"type\":\"VEC2\"},");
+    _append_str(&jbuf[0], 1200, "{\"bufferView\":2,\"componentType\":5123,\"count\":6,\"type\":\"SCALAR\"}],");
+    _append_str(&jbuf[0], 1200, "\"images\":[{\"bufferView\":3,\"mimeType\":\"image/png\",\"name\":\"glb_tex\"}],");
+    _append_str(&jbuf[0], 1200, "\"textures\":[{\"source\":0}],");
+    _append_str(&jbuf[0], 1200, "\"materials\":[{\"name\":\"glb_mat\",\"pbrMetallicRoughness\":{");
+    _append_str(&jbuf[0], 1200, "\"baseColorTexture\":{\"index\":0},\"metallicFactor\":0.4,\"roughnessFactor\":0.5}}]}");
+
+    u32 jlen  = (u32)c::strlen(&jbuf[0]);
+    u32 jpad  = (jlen + 3) & 0xFFFFFFFC;
+    u32 bpad  = 180;
+    u32 total = 12 + 8 + jpad + 8 + bpad;
+    u8 *buf   = (u8 *)c::malloc((u64)total);
+    if (!buf)
+    {
+        *out_len = 0;
+        return (u8 *)(0);
+    }
+    _wr_u32_le(buf, 0, SEA_GLB_MAGIC);
+    _wr_u32_le(buf, 4, SEA_GLB_VERSION);
+    _wr_u32_le(buf, 8, total);
+    _wr_u32_le(buf, 12, jpad);
+    _wr_u32_le(buf, 16, SEA_GLB_CHUNK_JSON);
+    c::memcpy(buf + 20, &jbuf[0], (u64)jlen);
+    for (u32 i = jlen; i < jpad; i++)
+    {
+        buf[20 + i] = 0x20;
+    }
+    u32 boff = 20 + jpad;
+    _wr_u32_le(buf, boff + 0, bpad);
+    _wr_u32_le(buf, boff + 4, SEA_GLB_CHUNK_BIN);
+    c::memcpy(buf + boff + 8, &bin[0], 180);
+    *out_len = total;
+    return buf;
+}
+
+struct _p18_fbxw_t {
+    u8  *buf;
+    u32  len;
+    u32  cap;
+    u32  sp;
+    u32  node_start[8];
+    u32  props_start[8];
+    u32  prop_cnt[8];
+    u8   has_children[8];
+};
+
+void _fbx_push(_p18_fbxw_t *w, u8 *src, u32 n)
+{
+    if (w->len + n > w->cap)
+    {
+        return;
+    }
+    c::memcpy(w->buf + w->len, src, (u64)n);
+    w->len += n;
+}
+
+void _fbx_push_zeros(_p18_fbxw_t *w, u32 n)
+{
+    if (w->len + n > w->cap)
+    {
+        return;
+    }
+    c::memset(w->buf + w->len, 0, (u64)n);
+    w->len += n;
+}
+
+void _fbx_begin(_p18_fbxw_t *w, u8 *name)
+{
+    if (w->sp > 0)
+    {
+        w->has_children[w->sp - 1] = 1;
+    }
+    u32 idx  = w->sp++;
+    u32 nlen = (u32)c::strlen(name);
+    w->node_start[idx]   = w->len;
+    w->prop_cnt[idx]     = 0;
+    w->has_children[idx] = 0;
+    _fbx_push_zeros(w, 13);
+    w->buf[w->node_start[idx] + 12] = (u8)nlen;
+    _fbx_push(w, name, nlen);
+    w->props_start[idx] = w->len;
+}
+
+void _fbx_patch_props(_p18_fbxw_t *w)
+{
+    u32 idx = w->sp - 1;
+    u32 ns  = w->node_start[idx];
+    u32 pl  = w->len - w->props_start[idx];
+    _wr_u32_le(w->buf, ns + 4, w->prop_cnt[idx]);
+    _wr_u32_le(w->buf, ns + 8, pl);
+}
+
+void _fbx_prop_i64(_p18_fbxw_t *w, i64 v)
+{
+    u8 b[9];
+    b[0] = 'L';
+    _wr_u64_le(&b[0], 1, (u64)v);
+    _fbx_push(w, &b[0], 9);
+    w->prop_cnt[w->sp - 1]++;
+    _fbx_patch_props(w);
+}
+
+void _fbx_prop_str(_p18_fbxw_t *w, u8 *s)
+{
+    u32 slen = (u32)c::strlen(s);
+    u8 b[5];
+    b[0] = 'S';
+    _wr_u32_le(&b[0], 1, slen);
+    _fbx_push(w, &b[0], 5);
+    _fbx_push(w, s, slen);
+    w->prop_cnt[w->sp - 1]++;
+    _fbx_patch_props(w);
+}
+
+void _fbx_prop_arr_zlib(_p18_fbxw_t *w, u8 code, u8 *raw, u32 arr_len, u32 elem_sz)
+{
+    u32 raw_bytes = arr_len * elem_sz;
+    u8 zbuf[256];
+    u32 zlen = _zlib_wrap_stored(raw, raw_bytes, &zbuf[0], 256);
+    u8 hdr[13];
+    hdr[0] = code;
+    _wr_u32_le(&hdr[0], 1, arr_len);
+    _wr_u32_le(&hdr[0], 5, 1);
+    _wr_u32_le(&hdr[0], 9, zlen);
+    _fbx_push(w, &hdr[0], 13);
+    _fbx_push(w, &zbuf[0], zlen);
+    w->prop_cnt[w->sp - 1]++;
+    _fbx_patch_props(w);
+}
+
+void _fbx_end(_p18_fbxw_t *w)
+{
+    u32 idx = w->sp - 1;
+    if (w->has_children[idx] != 0)
+    {
+        _fbx_push_zeros(w, 13);
+    }
+    _wr_u32_le(w->buf, w->node_start[idx], w->len);
+    w->sp--;
+}
+
+/* Build valid Binary FBX v7400 1-triangle mesh with zlib-compressed Vertices & Indices */
+u8 *_build_zlib_fbx_v7400(u32 *out_len)
+{
+    _p18_fbxw_t w;
+    c::memset((u8 *)&w, 0, sizeof(_p18_fbxw_t));
+    w.cap = 1024;
+    w.buf = (u8 *)c::malloc(1024);
+    if (!w.buf)
+    {
+        *out_len = 0;
+        return (u8 *)(0);
+    }
+    u8 hdr[27];
+    c::memcpy(&hdr[0], "Kaydara FBX Binary  ", 20);
+    hdr[20] = 0x00;
+    hdr[21] = 0x1A;
+    hdr[22] = 0x00;
+    _wr_u32_le(&hdr[0], 23, 7400);
+    _fbx_push(&w, &hdr[0], 27);
+
+    f64 verts[9];
+    verts[0] = 0.0; verts[1] = 0.0; verts[2] = 0.0;
+    verts[3] = 1.0; verts[4] = 0.0; verts[5] = 0.0;
+    verts[6] = 0.0; verts[7] = 1.0; verts[8] = 0.0;
+    i32 pvi[3];
+    pvi[0] = 0; pvi[1] = 1; pvi[2] = -3;
+
+    _fbx_begin(&w, "Objects");
+    _fbx_begin(&w, "Geometry");
+    _fbx_prop_i64(&w, 100);
+    _fbx_prop_str(&w, "p18_zfbx");
+    _fbx_prop_str(&w, "Mesh");
+    _fbx_begin(&w, "Vertices");
+    _fbx_prop_arr_zlib(&w, 'd', (u8 *)&verts[0], 9, 8);
+    _fbx_end(&w);
+    _fbx_begin(&w, "PolygonVertexIndex");
+    _fbx_prop_arr_zlib(&w, 'i', (u8 *)&pvi[0], 3, 4);
+    _fbx_end(&w);
+    _fbx_end(&w);
+    _fbx_end(&w);
+    _fbx_push_zeros(&w, 13);
+
+    *out_len = w.len;
+    return w.buf;
+}
+
+/* ========================================================================= *
+ * SCENARIOS 1 & 2: 4-Pipeline Matrix + Dual-Backend CPU-SW vs SIM-3D Parity *
+ * ========================================================================= */
+
+void _test_parity_4pipe_and_dual_backend()
+{
+    _section("PARITY 1 & 2: 4-PIPELINE MATRIX + DUAL-BACKEND CPU-SW VS SIM-3D");
+
+    u32 prev_mode = gpu::get_mode();
+    gpu::init();
+    gpu_3d::rcs_init();
+    gpu_sh::init();
+    math_init_srgb_luts();
+    simd::init();
+
+    /* 1. Compile & validate ALL 20 built-in Gen9 EU shaders & Instruction Heap headroom */
+    gpu::set_mode(GPU_MODE_SIM_3D);
+    _check_eq((i64)GPU_SH_BUILTIN_COUNT, 20, "parity: GPU_SH_BUILTIN_COUNT == 20");
+    gpu_3d::rcs_state_t *rcs = gpu_3d::get_rcs_state();
+    rcs->inst_cursor = 0;
+    gpu_sh::reset_hw_uploads();
+
+    bool all_sh_ok = true;
+    for (i32 id = 0; id < GPU_SH_BUILTIN_COUNT; id++)
+    {
+        gpu_sh::shader_t *sh = gpu_sh::get(id);
+        if (!sh || !gpu_sh::compile_and_upload(sh))
+        {
+            all_sh_ok = false;
+        }
+    }
+    _check(all_sh_ok, "parity: all 20 built-in Gen9 EU shaders compile, validate & upload");
+    _check(rcs->inst_cursor > 0 && rcs->inst_cursor <= (GEN9_INST_HEAP_BYTES - 20480),
+           "parity: all 20 EU shaders fit 64 KiB Instruction Heap with > 20 KiB headroom");
+
+    gpu_sh::shader_t *sh_pbr    = gpu_sh::get(GPU_SH_3D_PBR_METALLIC);
+    gpu_sh::shader_t *sh_shdep  = gpu_sh::get(GPU_SH_3D_SHADOW_DEPTH);
+    gpu_sh::shader_t *sh_sksh   = gpu_sh::get(GPU_SH_3D_VS_SKINNED_SHADOW);
+    gpu_sh::shader_t *sh_skbas  = gpu_sh::get(GPU_SH_3D_VS_SKINNED_BASIC);
+    gpu_sh::shader_t *sh_skpbr  = gpu_sh::get(GPU_SH_3D_VS_SKINNED_PBR);
+    gpu_sh::shader_t *sh_bpre   = gpu_sh::get(GPU_SH_POST_BLOOM_PREFILTER);
+    gpu_sh::shader_t *sh_bh     = gpu_sh::get(GPU_SH_POST_BLOOM_BLUR_H);
+    gpu_sh::shader_t *sh_bv     = gpu_sh::get(GPU_SH_POST_BLOOM_BLUR_V);
+    gpu_sh::shader_t *sh_tm     = gpu_sh::get(GPU_SH_POST_TONEMAP_ACES);
+
+    /* One-shot warmup + clean geo arena before exact PMM + heap + GGTT leak baseline */
+    sea::renderer_t r_warm;
+    sea::renderer_init(&r_warm, 32, 32);
+    sea::renderer_shutdown(&r_warm);
+    if (!gpu::is_hw_available())
+    {
+        gpu_3d::geo_arena_shutdown();
+    }
+
+    u64 free0   = 0;
+    u64 blocks0 = 0;
+    c::heap_stats(&free0, &blocks0);
+    u64 mem0  = c::pmm_free_pages() * 4096 + free0;
+    u32 live0 = gpu::ggtt_live_pages();
+
+    /* 2. Build ONE shared multi-entity scene containing all 5 DEV_GOAL showcase entities */
+    u32 W = 80;
+    u32 H = 64;
+    sea::renderer_t r;
+    sea::world_t    w;
+    asset_mgr_t     am;
+    _check(sea::renderer_init(&r, W, H) &&
+           sea::world_init(&w, 32) &&
+           assets_init(&am, 64, (aot_mixer_t *)(0)),
+           "parity: init shared 80x64 renderer, world & asset_mgr");
+    sea::world_bind_assets(&w, &am);
+    r.use_smp  = false;
+    r.use_simd = true;
+
+    /* Sun angled from -Z so vertical +Z GI wall receives ZERO direct sun while floor is brightly lit */
+    w.sync_env     = 1;
+    w.sky_top      = 0xFF000000;
+    w.sky_bot      = 0xFF000000;
+    w.sun_dir      = vec3_f32_normalize(vec3_f32(0.0f, 1.0f, -0.35f));
+    w.sun_strength = 1.15f;
+    w.ambient      = 0.05f;
+    w.fog_enabled  = 0;
+
+    /* Procedural 5 PBR maps for Entity 2 */
+    u64 h_nrm = _push_solid_tex(&am, "p18_norm",  0xFFB080E8);
+    u64 h_rgh = _push_solid_tex(&am, "p18_rough", 0xFF404040);
+    u64 h_met = _push_solid_tex(&am, "p18_metal", 0xFFE0E0E0);
+    u64 h_ao  = _push_solid_tex(&am, "p18_ao",    0xFFD8D8D8);
+    u64 h_em  = _push_solid_tex(&am, "p18_em",    0xFF102040);
+
+    /* Shared meshes owned by asset_mgr_t */
+    sea::mesh_t *m_obj = _make_obj_mtl_mesh(&am);
+    _check(m_obj != (sea::mesh_t *)(0) && m_obj->ext != (sea::mesh_ext_t *)(0) &&
+           m_obj->ext->submesh_count == 2 && m_obj->ext->material_count == 2,
+           "parity: Entity 1 multi-material .obj+.mtl loaded with 2 submeshes");
+    u64 hm_obj = assets_push_mesh(&am, "p18_obj_mtl", m_obj);
+
+    sea::mesh_t *m_sph = sea::mesh_sphere(8, 6);
+    sea::mesh_compute_smooth_normals(m_sph, 180.0f);
+    sea::mesh_compute_tangents(m_sph);
+    u64 hm_sph = assets_push_mesh(&am, "p18_pbr_sph", m_sph);
+
+    sea::mesh_t *m_cube = sea::mesh_cube();
+    sea::mesh_compute_smooth_normals(m_cube, 30.0f);
+    sea::mesh_compute_tangents(m_cube);
+    u64 hm_cube = assets_push_mesh(&am, "p18_cube", m_cube);
+
+    sea::mesh_t *m_wall = _make_front_quad(1.0f, 1.0f);
+    u64 hm_wall = assets_push_mesh(&am, "p18_wall", m_wall);
+
+    sea::mesh_t *m_flr = sea::mesh_plane(14.0f, 14.0f, 4, 4, 1.0f);
+    sea::mesh_compute_smooth_normals(m_flr, 60.0f);
+    sea::mesh_compute_tangents(m_flr);
+    u64 hm_flr = assets_push_mesh(&am, "p18_floor", m_flr);
+
+    sea::mesh_t *m_bar = _make_two_bone_bar();
+    u64 hm_bar = assets_push_mesh(&am, "p18_skel_bar", m_bar);
+
+    _check(hm_obj != 0 && hm_sph != 0 && hm_cube != 0 &&
+           hm_wall != 0 && hm_flr != 0 && hm_bar != 0,
+           "parity: all 6 shared scene meshes registered cleanly in asset_mgr_t");
+
+    /* Spawn Entity 0a: Sunlit floor plane (no self-cast shadow) */
+    u64 h_flr = sea::spawn_asset(&w, hm_flr, 0,
+                                 vec3_f32(0.0f, 0.0f, 0.0f),
+                                 vec3_f32(0.0f, 0.0f, 0.0f),
+                                 vec3_f32(1.0f, 1.0f, 1.0f),
+                                 0xFFE0E0E0);
+    sea::entity_t *e_flr = sea::entity_get(&w, h_flr);
+    e_flr->flags = e_flr->flags & (~((u32)SEA_ENT_CAST_SHADOW));
+    sea::entity_set_pbr(e_flr, 0.0f, 0.85f, 1.0f, 1.0f, SEA_SHADE_PIXEL, 0);
+
+    /* Spawn Entity 0b: Shadow occluder box casting onto (0, 0, 0) along sun_dir=(0, 1, -0.35) */
+    u64 h_occ = sea::spawn_asset(&w, hm_cube, 0,
+                                 vec3_f32(0.0f, 2.2f, -0.77f),
+                                 vec3_f32(0.0f, 0.0f, 0.0f),
+                                 vec3_f32(2.2f, 0.5f, 2.2f),
+                                 0xFF708090);
+    sea::entity_t *e_occ = sea::entity_get(&w, h_occ);
+    e_occ->flags = e_occ->flags | SEA_ENT_CAST_SHADOW;
+    sea::entity_set_pbr(e_occ, 0.0f, 0.70f, 1.0f, 1.0f, SEA_SHADE_PIXEL, 0);
+
+    /* Spawn Entity 1: Multi-material .obj+.mtl (2 submeshes) */
+    u64 h_mtl = sea::spawn_asset(&w, hm_obj, 0,
+                                 vec3_f32(0.0f, 1.0f, -3.2f),
+                                 vec3_f32(0.0f, 0.0f, 0.0f),
+                                 vec3_f32(1.0f, 1.0f, 1.0f),
+                                 0xFFFFFFFF);
+    sea::entity_t *e_mtl = sea::entity_get(&w, h_mtl);
+    e_mtl->mat_flags = e_mtl->mat_flags | SEA_MAT_F_DOUBLE_SIDED;
+
+    /* Spawn Entity 2: 5-Map PBR Sphere */
+    u64 h_pbr = sea::spawn_asset(&w, hm_sph, 0,
+                                 vec3_f32(3.5f, 2.6f, -0.8f),
+                                 vec3_f32(0.0f, 0.0f, 0.0f),
+                                 vec3_f32(0.85f, 0.85f, 0.85f),
+                                 0xFFE8D8B8);
+    sea::entity_t *e_pbr = sea::entity_get(&w, h_pbr);
+    sea::entity_set_pbr(e_pbr, 0.85f, 0.35f, 0.90f, 1.0f, SEA_SHADE_PIXEL, 0);
+    sea::entity_set_pbr_maps(e_pbr, h_nrm, h_rgh, h_met, h_ao, h_em);
+    sea::entity_set_emissive(e_pbr, 0.1f, 0.2f, 0.4f, 0.4f);
+
+    /* Spawn Entity 3a: White matte GI receiver wall (facing +Z, dot(N, sun_dir) < 0 -> GI only!) */
+    u64 h_wall = sea::spawn_asset(&w, hm_wall, 0,
+                                  vec3_f32(-2.1f, 1.4f, -1.2f),
+                                  vec3_f32(0.0f, 0.0f, 0.0f),
+                                  vec3_f32(1.0f, 1.0f, 1.0f),
+                                  0xFFFFFFFF);
+    sea::entity_t *e_wall = sea::entity_get(&w, h_wall);
+    e_wall->flags = e_wall->flags & (~((u32)SEA_ENT_CAST_SHADOW));
+    sea::entity_set_pbr(e_wall, 0.0f, 0.90f, 1.0f, 1.0f, SEA_SHADE_PIXEL, 0);
+
+    /* Spawn Entity 3b: Bright red HDR emissive cube beside white wall & against black sky */
+    u64 h_em_c = sea::spawn_asset(&w, hm_cube, 0,
+                                  vec3_f32(-3.4f, 2.6f, 0.2f),
+                                  vec3_f32(0.0f, 0.0f, 0.0f),
+                                  vec3_f32(0.9f, 0.9f, 0.9f),
+                                  0xFFFF1010);
+    sea::entity_t *e_em_c = sea::entity_get(&w, h_em_c);
+    e_em_c->flags = e_em_c->flags & (~((u32)SEA_ENT_CAST_SHADOW));
+    sea::entity_set_pbr(e_em_c, 0.0f, 0.5f, 1.0f, 1.0f, SEA_SHADE_PIXEL, SEA_MAT_F_UNLIT);
+    sea::entity_set_emissive(e_em_c, 1.0f, 0.01f, 0.01f, 16.0f);
+
+    /* Spawn Entity 4: Procedural 2-bone skinned animated mesh */
+    u64 h_sk = sea::spawn_asset(&w, hm_bar, 0,
+                                vec3_f32(2.8f, 0.0f, 0.6f),
+                                vec3_f32(0.0f, 0.0f, 0.0f),
+                                vec3_f32(0.9f, 0.9f, 0.9f),
+                                0xFFE86030);
+    sea::entity_t *e_sk = sea::entity_get(&w, h_sk);
+    e_sk->flags     = e_sk->flags | SEA_ENT_CAST_SHADOW;
+    e_sk->mat_flags = e_sk->mat_flags | SEA_MAT_F_DOUBLE_SIDED;
+    sea::entity_set_skel_anim(e_sk, 0, 1.0f, true, true);
+
+    gfx_camera_f32_t cam;
+    gfx_camera_f32_init(&cam, vec3_f32(0.0f, 2.8f, 8.0f), 60.0f, (f32)W / (f32)H, 0.15f, 50.0f);
+    cam.pitch = -0.22f;
+    gfx_camera_f32_update_vectors(&cam);
+
+    u32 *fb_ref = (u32 *)c::malloc((u64)W * (u64)H * 4);
+    _check(fb_ref != (u32 *)(0), "parity: alloc scratch reference framebuffer");
+
+    vec3_f32_t pt_umbra = vec3_f32( 0.0f, 0.0f,  0.0f);
+    vec3_f32_t pt_lit   = vec3_f32( 0.0f, 0.0f,  2.6f);
+    vec3_f32_t pt_wall  = vec3_f32(-2.1f, 1.4f, -1.2f);
+    vec3_f32_t pt_halo  = vec3_f32(-3.4f, 3.35f, 0.2f);
+
+    /* 3. Execute ALL FOUR built-in pipelines on BOTH GPU_MODE_CPU_SW and GPU_MODE_SIM_3D */
+    for (u32 p = 0; p < SEA_PIPE_PRESET_COUNT; p++)
+    {
+        sea::renderer_set_pipeline_preset(&r, p);
+        if (p == SEA_PIPE_SHADOWED || p == SEA_PIPE_FULL_PBR)
+        {
+            r.pipeline.shadow_res = 128;
+        }
+        e_sk->skel_time = 0.0f;
+
+        /* 3a. CPU-SW deterministic non-blank output */
+        gpu::set_mode(GPU_MODE_CPU_SW);
+        r.use_gpu = false;
+        sea::render_world(&r, &w, &cam);
+        c::memcpy((u8 *)fb_ref, (u8 *)r.color_buf, (u64)W * (u64)H * 4);
+        u32 non_bg = _count_non_bg_pixels(fb_ref, W, H, 0xFF000000);
+        _check(non_bg > 400 && r.tris_drawn > 0, "parity_sw: preset rendered substantial non-blank frame");
+
+        sea::render_world(&r, &w, &cam);
+        _check(c::memcmp((u8 *)fb_ref, (u8 *)r.color_buf, (u64)W * (u64)H * 4) == 0,
+               "parity_sw: preset CPU-SW output is 100% deterministic across repeated frames");
+
+        u32 ux = 0; u32 uy = 0;
+        u32 lx = 0; u32 ly = 0;
+        u32 wx = 0; u32 wy = 0;
+        u32 hx = 0; u32 hy = 0;
+        bool proj_ok = _project_world_to_px(&r.frame_pkt, pt_umbra, W, H, &ux, &uy) &&
+                       _project_world_to_px(&r.frame_pkt, pt_lit,   W, H, &lx, &ly) &&
+                       _project_world_to_px(&r.frame_pkt, pt_wall,  W, H, &wx, &wy) &&
+                       _project_world_to_px(&r.frame_pkt, pt_halo,  W, H, &hx, &hy);
+        _check(proj_ok, "parity_sw: all 4 probe points project cleanly inside 80x64 viewport");
+
+        if (p == SEA_PIPE_PSX_FLAT)
+        {
+            _check(r.sw_shadow_buf == (f32 *)(0) &&
+                   r.sw_hdr_buf == (f32 *)(0) &&
+                   r.sw_gi_ptr == (u8 *)(0),
+                   "parity_sw: PSX-Flat keeps zero shadow/HDR/GI heap allocations");
+            _check_hex((i64)fb_ref[hy * W + hx], 0xFF000000,
+                       "parity_sw: PSX-Flat has pure black sky at bloom halo probe");
+        }
+        else if (p == SEA_PIPE_CLASSIC_LIT)
+        {
+            _check(r.sw_shadow_buf == (f32 *)(0) &&
+                   r.sw_hdr_buf == (f32 *)(0) &&
+                   r.sw_gi_ptr == (u8 *)(0),
+                   "parity_sw: Classic-Lit keeps zero shadow/HDR/GI heap allocations");
+        }
+        else if (p == SEA_PIPE_SHADOWED)
+        {
+            f32 l_in  = _ldr_luma_u32(fb_ref[uy * W + ux]);
+            f32 l_out = _ldr_luma_u32(fb_ref[ly * W + lx]);
+            _check(l_out > 110.0f && l_in < l_out * 0.45f,
+                   "parity_sw: Shadowed darkens occluded floor pixel markedly vs sunlit floor");
+            _check_hex((i64)fb_ref[hy * W + hx], 0xFF000000,
+                       "parity_sw: Shadowed has pure black sky at bloom halo probe (no bloom)");
+        }
+        else if (p == SEA_PIPE_FULL_PBR)
+        {
+            /* Shadow darkening in Full-PBR */
+            f32 pbr_in  = _ldr_luma_u32(fb_ref[uy * W + ux]);
+            f32 pbr_out = _ldr_luma_u32(fb_ref[ly * W + lx]);
+            _check(pbr_out > 110.0f && pbr_in < pbr_out * 0.55f,
+                   "parity_sw: Full-PBR darkens occluded floor pixel vs sunlit floor");
+
+            /* Dynamic colored red GI bounce on white matte wall */
+            sea::gi_volume_t *gi = (sea::gi_volume_t *)r.sw_gi_ptr;
+            _check(gi != (sea::gi_volume_t *)(0) && r.sw_env_ptr != (u8 *)(0),
+                   "parity_sw: Full-PBR allocated live GI volume and octahedral env map");
+            if (gi)
+            {
+                vec3_f32_t wirr = sea::gi_sample_irradiance(gi, pt_wall, vec3_f32(0.0f, 0.0f, 1.0f));
+                _check(wirr.x > 0.08f && wirr.x > wirr.y * 2.5f && wirr.x > wirr.z * 2.5f,
+                       "parity_sw: Full-PBR GI probe irradiance at white wall shows red color bleed");
+            }
+            u32 wpx = fb_ref[wy * W + wx];
+            i32 wr  = (i32)((wpx >> 16) & 0xFF);
+            i32 wg  = (i32)((wpx >>  8) & 0xFF);
+            i32 wb  = (i32)(wpx & 0xFF);
+            _check(wr > wg + 10 && wr > wb + 10,
+                   "parity_sw: Full-PBR white matte receiver wall renders red GI bounce (R > G, B)");
+
+            /* HDR Bloom halo onto dark sky neighbor strictly above red HDR emissive cube */
+            u32 hpx = fb_ref[hy * W + hx];
+            i32 hr  = (i32)((hpx >> 16) & 0xFF);
+            i32 hg  = (i32)((hpx >>  8) & 0xFF);
+            i32 hb  = (i32)(hpx & 0xFF);
+            u32 far_sky = fb_ref[2 * W + (W - 3)];
+            _check(hr > 20 && hr > hg && hr > hb && far_sky == 0xFF000000,
+                   "parity_sw: Full-PBR HDR bloom spills warm red halo onto dark sky neighbor");
+        }
+
+        /* 3b. GPU_MODE_SIM_3D full Gen9 batch build, packet scan & CPU-SW pixel parity */
+        gpu::set_mode(GPU_MODE_SIM_3D);
+        r.use_gpu = true;
+        sea::render_world(&r, &w, &cam);
+
+        _check(c::memcmp((u8 *)fb_ref, (u8 *)r.color_buf, (u64)W * (u64)H * 4) == 0,
+               "parity_sim3d: SIM-3D visible output matches CPU-SW pixel-for-pixel");
+        _check(r.gfx_ctx != (gfx3d::ctx_t *)(0) &&
+               r.gfx_ctx->last_batch_valid == 1 &&
+               r.gfx_ctx->last_batch_dwords > 120 &&
+               r.gfx_ctx->last_draw_calls >= 5,
+               "parity_sim3d: preset emitted valid non-overflowing Gen9 batch with draws");
+
+        /* Scan emitted scratch batch for rigid/skinned VBOs, BTI pointers, shaders & barriers */
+        u32 cnt_vb64  = 0;
+        u32 cnt_vb80  = 0;
+        u32 cnt_bt_vs = 0;
+        u32 cnt_bt_ps = 0;
+        u32 cnt_prim  = 0;
+        u32 cnt_pc    = 0;
+        bool saw_sh_dep  = false;
+        bool saw_sk_sh   = false;
+        bool saw_sk_bas  = false;
+        bool saw_sk_pbr  = false;
+        bool saw_ps_pbr  = false;
+        bool saw_bpre    = false;
+        bool saw_bh      = false;
+        bool saw_bv      = false;
+        bool saw_tm      = false;
+        bool saw_sh_pc   = false;
+        u32 want_sh_pc   = GEN9_PC_CS_STALL | GEN9_PC_DEPTH_FLUSH | GEN9_PC_TEX_INVAL;
+
+        u32 *bdw = r.gfx_ctx->scratch_batch;
+        u32  bn  = r.gfx_ctx->last_batch_dwords;
+        for (u32 i = 0; i + 2 < bn; i++)
+        {
+            u32 cmd = bdw[i];
+            if (cmd == GEN9_3DSTATE_VERTEX_BUFS)
+            {
+                u32 pitch = bdw[i + 1] & 0xFFF;
+                if (pitch == 64)
+                {
+                    cnt_vb64++;
+                }
+                else if (pitch == 80)
+                {
+                    cnt_vb80++;
+                }
+            }
+            else if (cmd == GEN9_3DSTATE_BT_VS)
+            {
+                cnt_bt_vs++;
+            }
+            else if (cmd == GEN9_3DSTATE_BT_PS)
+            {
+                cnt_bt_ps++;
+            }
+            else if (cmd == GEN9_3DPRIMITIVE_CMD)
+            {
+                cnt_prim++;
+            }
+            else if (cmd == GEN9_PIPE_CONTROL_CMD)
+            {
+                cnt_pc++;
+                if ((bdw[i + 1] & want_sh_pc) == want_sh_pc)
+                {
+                    saw_sh_pc = true;
+                }
+            }
+            else if (cmd == GEN9_3DSTATE_VS)
+            {
+                u32 ksp = bdw[i + 1];
+                if (sh_shdep && ksp == sh_shdep->vs_inst_off)
+                {
+                    saw_sh_dep = true;
+                }
+                if (sh_sksh && ksp == sh_sksh->vs_inst_off)
+                {
+                    saw_sk_sh = true;
+                }
+                if (sh_skbas && ksp == sh_skbas->vs_inst_off)
+                {
+                    saw_sk_bas = true;
+                }
+                if (sh_skpbr && ksp == sh_skpbr->vs_inst_off)
+                {
+                    saw_sk_pbr = true;
+                }
+            }
+            else if (cmd == GEN9_3DSTATE_PS)
+            {
+                u32 ksp = bdw[i + 1];
+                if (sh_pbr && ksp == sh_pbr->ps_inst_off)
+                {
+                    saw_ps_pbr = true;
+                }
+                if (sh_bpre && ksp == sh_bpre->ps_inst_off)
+                {
+                    saw_bpre = true;
+                }
+                if (sh_bh && ksp == sh_bh->ps_inst_off)
+                {
+                    saw_bh = true;
+                }
+                if (sh_bv && ksp == sh_bv->ps_inst_off)
+                {
+                    saw_bv = true;
+                }
+                if (sh_tm && ksp == sh_tm->ps_inst_off)
+                {
+                    saw_tm = true;
+                }
+            }
+        }
+
+        _check(cnt_vb64 >= 1 && cnt_vb80 >= 1 && cnt_bt_vs >= 5 &&
+               cnt_bt_ps >= 5 && cnt_prim >= 5 && cnt_pc >= 1,
+               "parity_sim3d: preset emitted rigid 64B & skinned 80B VBOs, BTI_VS/PS, 3DPRIMITIVE & PIPE_CONTROL");
+
+        if (p == SEA_PIPE_PSX_FLAT || p == SEA_PIPE_CLASSIC_LIT)
+        {
+            _check(saw_sk_bas, "parity_sim3d: PSX-Flat/Classic-Lit emitted GPU_SH_3D_VS_SKINNED_BASIC");
+        }
+        else if (p == SEA_PIPE_SHADOWED)
+        {
+            _check(saw_sh_dep && saw_sk_sh && saw_sk_bas && saw_sh_pc,
+                   "parity_sim3d: Shadowed emitted ShadowDepth, SkinnedShadow, SkinnedBasic & DEPTH_FLUSH|TEX_INVAL");
+        }
+        else if (p == SEA_PIPE_FULL_PBR)
+        {
+            _check(saw_sh_dep && saw_sk_sh && saw_sk_pbr && saw_ps_pbr && saw_sh_pc,
+                   "parity_sim3d: Full-PBR emitted ShadowDepth, SkinnedShadow, SkinnedPBR, PBR_METALLIC & shadow barrier");
+            _check(saw_bpre && saw_bh && saw_bv && saw_tm,
+                   "parity_sim3d: Full-PBR emitted Bloom Prefilter, BlurH, BlurV & ACES Tonemap passes");
+            _check(r.gfx_ctx->frame_gi_ggtt != 0 && r.gfx_ctx->frame_env_ggtt != 0,
+                   "parity_sim3d: Full-PBR uploaded live BTI 8 GI probes & BTI 9 octahedral env map");
+
+            /* Skinned mesh animation visibly shifts pixels between t=0.0s (fb_ref) and t=0.5s */
+            gpu::set_mode(GPU_MODE_CPU_SW);
+            r.use_gpu = false;
+            sea::skel_tick_world(&w, 0.5f);
+            sea::render_world(&r, &w, &cam);
+            u32 anim_diff = _count_diff_pixels(fb_ref, r.color_buf, W, H, 15);
+            _check(anim_diff >= 20,
+                   "parity_sw: Full-PBR skinned mesh visibly deforms between t=0.0s and t=0.5s");
+            e_sk->skel_time = 0.0f;
+        }
+    }
+
+    /* 4. Live hot-switching stress across all 4 presets AND CPU-SW / BCS / SIM-3D modes */
+    u32 hot_modes[4];
+    hot_modes[0] = GPU_MODE_CPU_SW;
+    hot_modes[1] = GPU_MODE_BCS;
+    hot_modes[2] = GPU_MODE_SIM_3D;
+    hot_modes[3] = GPU_MODE_CPU_SW;
+
+    bool hot_ok = true;
+    for (u32 mi = 0; mi < 4; mi++)
+    {
+        gpu::set_mode(hot_modes[mi]);
+        r.use_gpu = (hot_modes[mi] != GPU_MODE_CPU_SW);
+        for (u32 pi = 0; pi < SEA_PIPE_PRESET_COUNT; pi++)
+        {
+            sea::renderer_set_pipeline_preset(&r, pi);
+            if (pi == SEA_PIPE_SHADOWED || pi == SEA_PIPE_FULL_PBR)
+            {
+                r.pipeline.shadow_res = 128;
+            }
+            sea::render_world(&r, &w, &cam);
+            if (r.tris_drawn == 0)
+            {
+                hot_ok = false;
+            }
+            if (hot_modes[mi] == GPU_MODE_SIM_3D &&
+                (!r.gfx_ctx || r.gfx_ctx->last_batch_valid == 0))
+            {
+                hot_ok = false;
+            }
+        }
+    }
+    _check(hot_ok, "parity: live hot-switching all 4 presets x (CPU-SW / BCS / SIM-3D) succeeded cleanly");
+
+    /* Returning to PSX-Flat frees all extended shadow/HDR/bloom/GI targets */
+    sea::renderer_set_pipeline_preset(&r, SEA_PIPE_PSX_FLAT);
+    _check(r.sw_shadow_buf == (f32 *)(0) &&
+           r.sw_hdr_buf == (f32 *)(0) &&
+           r.sw_gi_ptr == (u8 *)(0) &&
+           r.sw_env_ptr == (u8 *)(0),
+           "parity: returning to PSX-Flat releases all extended CPU-SW shadow/HDR/GI/env buffers");
+
+    c::free((u8 *)fb_ref);
+    sea::world_destroy(&w);
+    sea::renderer_shutdown(&r);
+    assets_destroy(&am);
+    gpu::set_mode(prev_mode);
+
+    u64 free1   = 0;
+    u64 blocks1 = 0;
+    c::heap_stats(&free1, &blocks1);
+    u64 mem1 = c::pmm_free_pages() * 4096 + free1;
+    _check_eq(c::test_heap_check("sea_parity_scene"), 0, "parity: heap integrity valid after 4-pipe matrix");
+    if (!gpu::is_hw_available())
+    {
+        _check(!gpu_3d::geo_is_inited(), "parity: SIM-3D 8 MiB geo arena released cleanly");
+        _check_eq((i64)gpu::ggtt_live_pages(), (i64)live0, "parity: zero GGTT page leaks after 4-pipe + hot-switch");
+        _check_eq((i64)mem1, (i64)mem0, "parity: exact zero PMM + heap byte leaks after 4-pipe + hot-switch");
+    }
+}
+
+/* ========================================================================= *
+ * SCENARIO 3: End-to-End Codec & Asset SSOT Certification                   *
+ * ========================================================================= */
+
+void _test_parity_codecs_and_asset_ssot()
+{
+    _section("PARITY 3: END-TO-END CODEC & ASSET SSOT CERTIFICATION");
+
+    if (!gpu::is_hw_available())
+    {
+        gpu_3d::geo_arena_shutdown();
+    }
+    u64 free0   = 0;
+    u64 blocks0 = 0;
+    c::heap_stats(&free0, &blocks0);
+    u64 mem0  = c::pmm_free_pages() * 4096 + free0;
+    u32 live0 = gpu::ggtt_live_pages();
+
+    asset_mgr_t am;
+    _check(assets_init(&am, 64, (aot_mixer_t *)(0)), "parity_ssot: assets_init");
+
+    /* ---- 1. Images: PNG, JPG, TGA, RLE8-BMP, 32-bit BI_BITFIELDS BMP ---- */
+
+    /* 1a. PNG (2x2 RGBA8 with semi-transparent alpha 0x80) */
+    u8 png_buf[86];
+    _build_solid_png_2x2(&png_buf[0], 0x33, 0x99, 0xCC, 0x80);
+    gfx::tex_t *t_png = gfx::tex_load_mem(&png_buf[0], 86);
+    _check(t_png != (gfx::tex_t *)(0) && t_png->w == 2 && t_png->h == 2 &&
+           t_png->pixels[0] == 0x803399CC,
+           "parity_ssot: PNG decoded bit-exact with alpha preserved");
+    u64 h_png = assets_push_tex(&am, "ssot_png", t_png);
+
+    /* 1b. JPG (verified 8x8 Baseline SOF0 4-quadrant RGB) */
+    u8 *jpg_buf = (u8 *)c::malloc(744);
+    u32 jpos = 0;
+    _hex_append(jpg_buf, &jpos, "FFD8FFE000104A46494600010100000100010000FFDB00430002010101010102");
+    _hex_append(jpg_buf, &jpos, "0101010202020202040302020202050404030406050606060506060607090806");
+    _hex_append(jpg_buf, &jpos, "0709070606080B08090A0A0A0A0A06080B0C0B0A0C090A0A0AFFDB0043010202");
+    _hex_append(jpg_buf, &jpos, "02020202050303050A0706070A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A");
+    _hex_append(jpg_buf, &jpos, "0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0A0AFFC0");
+    _hex_append(jpg_buf, &jpos, "0011080008000803011100021101031101FFC4001F0000010501010101010100");
+    _hex_append(jpg_buf, &jpos, "000000000000000102030405060708090A0BFFC400B510000201030302040305");
+    _hex_append(jpg_buf, &jpos, "0504040000017D01020300041105122131410613516107227114328191A10823");
+    _hex_append(jpg_buf, &jpos, "42B1C11552D1F02433627282090A161718191A25262728292A3435363738393A");
+    _hex_append(jpg_buf, &jpos, "434445464748494A535455565758595A636465666768696A737475767778797A");
+    _hex_append(jpg_buf, &jpos, "838485868788898A92939495969798999AA2A3A4A5A6A7A8A9AAB2B3B4B5B6B7");
+    _hex_append(jpg_buf, &jpos, "B8B9BAC2C3C4C5C6C7C8C9CAD2D3D4D5D6D7D8D9DAE1E2E3E4E5E6E7E8E9EAF1");
+    _hex_append(jpg_buf, &jpos, "F2F3F4F5F6F7F8F9FAFFC4001F01000301010101010101010100000000000001");
+    _hex_append(jpg_buf, &jpos, "02030405060708090A0BFFC400B5110002010204040304070504040001027700");
+    _hex_append(jpg_buf, &jpos, "0102031104052131061241510761711322328108144291A1B1C109233352F015");
+    _hex_append(jpg_buf, &jpos, "6272D10A162434E125F11718191A262728292A35363738393A43444546474849");
+    _hex_append(jpg_buf, &jpos, "4A535455565758595A636465666768696A737475767778797A82838485868788");
+    _hex_append(jpg_buf, &jpos, "898A92939495969798999AA2A3A4A5A6A7A8A9AAB2B3B4B5B6B7B8B9BAC2C3C4");
+    _hex_append(jpg_buf, &jpos, "C5C6C7C8C9CAD2D3D4D5D6D7D8D9DAE2E3E4E5E6E7E8E9EAF2F3F4F5F6F7F8F9");
+    _hex_append(jpg_buf, &jpos, "FAFFDA000C03010002110311003F00B5FF000469F833FF000D85FF000B1FFE2A");
+    _hex_append(jpg_buf, &jpos, "4FF8477FE11DFEC7FF00973FB5FDA3ED1F6DFF006E3D9B7C9F7CEEED8E578E7F");
+    _hex_append(jpg_buf, &jpos, "459FF887DFD9FF00F0AFEDFDBFB5FF00987E4E5E4F65FF004FE77BF3F95ADD6F");
+    _hex_append(jpg_buf, &jpos, "A5FD23B88BFE269FFB2FF75FD9DFD9DEDFED7D63DA7D63D8F950E4E4F61FDEE6");
+    _hex_append(jpg_buf, &jpos, "E6FB3CBAFF00FFD9");
+    gfx::tex_t *t_jpg = gfx::tex_load_mem(jpg_buf, jpos);
+    c::free(jpg_buf);
+    _check(t_jpg != (gfx::tex_t *)(0) && t_jpg->w == 8 && t_jpg->h == 8 &&
+           t_jpg->pixels[9] == 0xFFE21F1B,
+           "parity_ssot: Baseline JPG decoded bit-exact via tex_load_mem");
+    u64 h_jpg = assets_push_tex(&am, "ssot_jpg", t_jpg);
+
+    /* 1c. TGA (2x2 uncompressed 32-bit top-down with alpha 0x00 / 0x7F / 0xFF) */
+    u8 tga_buf[34];
+    c::memset(&tga_buf[0], 0, 34);
+    tga_buf[2] = TGA_TYPE_RAW_RGB;
+    _wr_u16_le(&tga_buf[0], 12, 2);
+    _wr_u16_le(&tga_buf[0], 14, 2);
+    tga_buf[16] = 32;
+    tga_buf[17] = 0x28;
+    tga_buf[18] = 0x11; tga_buf[19] = 0x22; tga_buf[20] = 0x33; tga_buf[21] = 0x00;
+    tga_buf[22] = 0x44; tga_buf[23] = 0x55; tga_buf[24] = 0x66; tga_buf[25] = 0x7F;
+    tga_buf[26] = 0x77; tga_buf[27] = 0x88; tga_buf[28] = 0x99; tga_buf[29] = 0xCC;
+    tga_buf[30] = 0xAA; tga_buf[31] = 0xBB; tga_buf[32] = 0xCC; tga_buf[33] = 0xFF;
+    gfx::tex_t *t_tga = gfx::tex_load_mem(&tga_buf[0], 34);
+    _check(t_tga != (gfx::tex_t *)(0) && t_tga->pixels[0] == 0x00332211 &&
+           t_tga->pixels[1] == 0x7F665544,
+           "parity_ssot: 32-bit TGA decoded with alpha preserved");
+    u64 h_tga = assets_push_tex(&am, "ssot_tga", t_tga);
+
+    /* 1d. RLE8-BMP (4x2 bottom-up) */
+    u8 bmp_buf[160];
+    c::memset(&bmp_buf[0], 0, 160);
+    bmp_buf[0] = 'B'; bmp_buf[1] = 'M';
+    _wr_u32_le(&bmp_buf[0], BMP_OFFS_PIX_DATA, 66);
+    _wr_u32_le(&bmp_buf[0], BMP_OFFS_DIB_SIZE, 40);
+    _wr_u32_le(&bmp_buf[0], BMP_OFFS_WIDTH, 4);
+    _wr_u32_le(&bmp_buf[0], BMP_OFFS_HEIGHT, 2);
+    _wr_u16_le(&bmp_buf[0], BMP_OFFS_PLANES, 1);
+    _wr_u16_le(&bmp_buf[0], BMP_OFFS_BPP, 8);
+    _wr_u32_le(&bmp_buf[0], BMP_OFFS_COMPRESSION, BMP_BI_RLE8);
+    _wr_u32_le(&bmp_buf[0], BMP_OFFS_COLORS_USED, 3);
+    _wr_pal_rgb(&bmp_buf[0], 54,   0,   0,   0);
+    _wr_pal_rgb(&bmp_buf[0], 58, 255,   0,   0);
+    _wr_pal_rgb(&bmp_buf[0], 62,   0, 255,   0);
+    u32 bp = 66;
+    bmp_buf[bp++] = 4; bmp_buf[bp++] = 1;
+    bmp_buf[bp++] = 0; bmp_buf[bp++] = 0;
+    bmp_buf[bp++] = 4; bmp_buf[bp++] = 2;
+    bmp_buf[bp++] = 0; bmp_buf[bp++] = 1;
+    _wr_u32_le(&bmp_buf[0], BMP_OFFS_FILE_SIZE, bp);
+    gfx::tex_t *t_rle = gfx::tex_load_mem(&bmp_buf[0], bp);
+    _check(t_rle != (gfx::tex_t *)(0) && t_rle->pixels[0] == 0xFF00FF00 &&
+           t_rle->pixels[4] == 0xFFFF0000,
+           "parity_ssot: RLE8-BMP decoded bit-exact via tex_load_mem");
+    u64 h_rle = assets_push_tex(&am, "ssot_rle8", t_rle);
+
+    /* 1e. 32-bit BI_BITFIELDS BMP (BITMAPV4HEADER 108B BGRA alpha preserved) */
+    c::memset(&bmp_buf[0], 0, 160);
+    bmp_buf[0] = 'B'; bmp_buf[1] = 'M';
+    _wr_u32_le(&bmp_buf[0], BMP_OFFS_FILE_SIZE, 138);
+    _wr_u32_le(&bmp_buf[0], BMP_OFFS_PIX_DATA, 122);
+    _wr_u32_le(&bmp_buf[0], BMP_OFFS_DIB_SIZE, 108);
+    _wr_u32_le(&bmp_buf[0], BMP_OFFS_WIDTH, 2);
+    _wr_u32_le(&bmp_buf[0], BMP_OFFS_HEIGHT, 2);
+    _wr_u16_le(&bmp_buf[0], BMP_OFFS_PLANES, 1);
+    _wr_u16_le(&bmp_buf[0], BMP_OFFS_BPP, 32);
+    _wr_u32_le(&bmp_buf[0], BMP_OFFS_COMPRESSION, BMP_BI_BITFIELDS);
+    _wr_u32_le(&bmp_buf[0], BMP_OFFS_IMG_SIZE, 16);
+    _wr_u32_le(&bmp_buf[0], BMP_OFFS_V4_RMASK, 0x00FF0000);
+    _wr_u32_le(&bmp_buf[0], BMP_OFFS_V4_GMASK, 0x0000FF00);
+    _wr_u32_le(&bmp_buf[0], BMP_OFFS_V4_BMASK, 0x000000FF);
+    _wr_u32_le(&bmp_buf[0], BMP_OFFS_V4_AMASK, 0xFF000000);
+    _wr_u32_le(&bmp_buf[0], 122 +  0, 0x80336699);
+    _wr_u32_le(&bmp_buf[0], 122 +  4, 0xFF112233);
+    _wr_u32_le(&bmp_buf[0], 122 +  8, 0x00AABBCC);
+    _wr_u32_le(&bmp_buf[0], 122 + 12, 0x40DDEEFF);
+    gfx::tex_t *t_bf = gfx::tex_load_mem(&bmp_buf[0], 138);
+    _check(t_bf != (gfx::tex_t *)(0) &&
+           t_bf->pixels[0] == 0x00AABBCC &&
+           t_bf->pixels[1] == 0x40DDEEFF &&
+           t_bf->pixels[2] == 0x80336699 &&
+           t_bf->pixels[3] == 0xFF112233,
+           "parity_ssot: 32-bit BI_BITFIELDS BMP preserves exact alpha channel");
+    u64 h_bf = assets_push_tex(&am, "ssot_bfbmp", t_bf);
+
+    /* ---- 2. Audio: IEEE-float WAV, MP3, OGG Vorbis I ---- */
+    aot_sound_t snd;
+
+    /* 2a. 32-bit IEEE-float stereo WAV */
+    u8 wav_buf[80];
+    c::memset(&wav_buf[0], 0, 80);
+    _wr_u32_le(&wav_buf[0],  0, 0x46464952);
+    _wr_u32_le(&wav_buf[0],  4, 36 + 16);
+    _wr_u32_le(&wav_buf[0],  8, 0x45564157);
+    _wr_u32_le(&wav_buf[0], 12, 0x20746D66);
+    _wr_u32_le(&wav_buf[0], 16, 16);
+    _wr_u16_le(&wav_buf[0], 20, AOT_WAV_FMT_IEEE_FLOAT);
+    _wr_u16_le(&wav_buf[0], 22, 2);
+    _wr_u32_le(&wav_buf[0], 24, 48000);
+    _wr_u32_le(&wav_buf[0], 28, 48000 * 8);
+    _wr_u16_le(&wav_buf[0], 32, 8);
+    _wr_u16_le(&wav_buf[0], 34, 32);
+    _wr_u32_le(&wav_buf[0], 36, 0x61746164);
+    _wr_u32_le(&wav_buf[0], 40, 16);
+    _wr_f32_le(&wav_buf[0], 44,  0.0f);
+    _wr_f32_le(&wav_buf[0], 48,  1.0f);
+    _wr_f32_le(&wav_buf[0], 52, -1.0f);
+    _wr_f32_le(&wav_buf[0], 56,  0.5f);
+    c::memset((u8 *)&snd, 0, sizeof(aot_sound_t));
+    _check(aot_sound_decode(&wav_buf[0], 60, &snd) &&
+           snd.frames == 2 && snd.channels == 2 && snd.pcm[1] == 32767 && snd.pcm[3] == 16384,
+           "parity_ssot: IEEE-float WAV decoded via aot_sound_decode");
+    u64 h_fwav = assets_push_sound(&am, "ssot_fwav", &snd);
+
+    /* 2b. Compact verified MPEG-1 Layer III MP3 stream (1670 B) */
+    u8 *mp3_buf = (u8 *)c::malloc(1670);
+    u32 mpos = 0;
+    _hex_append(mp3_buf, &mpos, "FFFB50C00000000000000000000000000000000000496E666F0000000F000000");
+    _hex_append(mp3_buf, &mpos, "0700000686003F3F3F3F3F3F3F3F3F3F3F3F3F3F5F5F5F5F5F5F5F5F5F5F5F5F");
+    _hex_append(mp3_buf, &mpos, "5F5F7F7F7F7F7F7F7F7F7F7F7F7F7F7F9F9F9F9F9F9F9F9F9F9F9F9F9F9F9FBF");
+    _hex_append(mp3_buf, &mpos, "BFBFBFBFBFBFBFBFBFBFBFBFBFDFDFDFDFDFDFDFDFDFDFDFDFDFDFFFFFFFFFFF");
+    _hex_append(mp3_buf, &mpos, "FFFFFFFFFFFFFFFFFF000000004C61766336312E332E00000000000000000000");
+    _hex_append(mp3_buf, &mpos, "00002405220000000000000686FB66C552000000000000000000000000000000");
+    _hex_append(mp3_buf, &mpos, "00000000000000000000000000000000FFFB50C400000A70551815C780096F11");
+    _hex_append(mp3_buf, &mpos, "ACF736F24233BA14D3AB335FAE4D3257301218DD93A3B65E8EB90C03434D5CE6");
+    _hex_append(mp3_buf, &mpos, "374310D306C3250C0C340A070013112112200860E710F2164ECD334D0F43D0C4");
+    _hex_append(mp3_buf, &mpos, "3158AC56323C78F1FBF7EFDFDC3C30000000003C3C3C3D208000035F68F87C3F");
+    _hex_append(mp3_buf, &mpos, "1B0140000000768C89C9378C366B88DC0AA46964E235C8933606564F40547333");
+    _hex_append(mp3_buf, &mpos, "08069B1C7C578717E2F018E791C64F8857FDE0B9A8E88E6243945FFE5CD57B43");
+    _hex_append(mp3_buf, &mpos, "D9E11CC69762FFFFB7F7DDEEC55C3E0D7E59A2A315301F80D3302180D1307782");
+    _hex_append(mp3_buf, &mpos, "FFFB52C40583C8D427141DF1000113052241DFF44829301701E2303CC29837D0");
+    _hex_append(mp3_buf, &mpos, "7C1336260E8F31E604E530EC02A9306FC234307FC1F2308A41AA302E40A84926");
+    _hex_append(mp3_buf, &mpos, "2E98321A0181AFFFFFFFFFFFFFFFFFFF4985A199934541A52A59C5552189FA40");
+    _hex_append(mp3_buf, &mpos, "A9C0DDEE59BF5640D98A281761CCAFA9A9AB89A5CA51A5B18997E57985007200");
+    _hex_append(mp3_buf, &mpos, "D9C3FF18A4B6E5FFFFD7FFFF57FFFFDDFFFF77FBBD6A321C963250C933353C35");
+    _hex_append(mp3_buf, &mpos, "626530C5C75A3529B90E3507473030B5820F35BA28C9C61366AB0E095935819C");
+    _hex_append(mp3_buf, &mpos, "04464D575A5B7F61CFFFFFFFFFFFFFFFFFFFFB52C41D83C7EC27160EFF824116");
+    _hex_append(mp3_buf, &mpos, "856241DFF448FF47FFFD261A05065193E69827871BD1A628C0F907094F704702");
+    _hex_append(mp3_buf, &mpos, "F0FA0629685B27353E06A42E4693AA269147865B16461281E838CEDFC8DD3D8E");
+    _hex_append(mp3_buf, &mpos, "D9FFD9F67FFFFFFFFE9F47FFA7FFF6693218993244CC331143352E7230BD8785");
+    _hex_append(mp3_buf, &mpos, "34F6FA4934D5075B30AD422035126CCB25436928CE1B4A35A98004494D67567A");
+    _hex_append(mp3_buf, &mpos, "F087EFFFFDDFFFFFFFFFFFFFEF30F41F32A09434E52F390A70314CC77B387639");
+    _hex_append(mp3_buf, &mpos, "213842C785315102C239C5EB351D77347956345E4B32BCB730881041F670FFC6");
+    _hex_append(mp3_buf, &mpos, "292DFFFB52C43903C7A025160EFF82410F852241DFF4489C5FFFFD7FFFFFFFFF");
+    _hex_append(mp3_buf, &mpos, "DDFFFF77FFD73214983230D132F54A34EA7F30B547AC34C13B7034A1478230A4");
+    _hex_append(mp3_buf, &mpos, "0231347AA0CC44736DA60E253B35C1740C4E4D575A76F89BFFFFFFFFFFFFFFFF");
+    _hex_append(mp3_buf, &mpos, "FFEEFFFFBCC52068CCD284D70530EA5AB4C60C20A0E74BF8F8E65A20E0C61F0C");
+    _hex_append(mp3_buf, &mpos, "3CECE8B0D726C0D3F64CD32AB0CC0360C2905CB90C3DD87FE5F633B3F4FA7ECF");
+    _hex_append(mp3_buf, &mpos, "FFFB7FFFFD3E9FFF4FFA7ECD2A305280C4301D806A3032C29D30F6447931ACCC");
+    _hex_append(mp3_buf, &mpos, "713475F94735E201B1304A40AE302940BF301AFFFB52C45683C7D825160EFF82");
+    _hex_append(mp3_buf, &mpos, "411E856201DFF4484057300E8039300B4196302CC0523013801C300280045411");
+    _hex_append(mp3_buf, &mpos, "BB61C2CEE900000012B713D2580A00000000030810F931D0F0130670B033FA3D");
+    _hex_append(mp3_buf, &mpos, "F306D11A31911643773193309C090358B1B4300D02F303B10930160293098002");
+    _hex_append(mp3_buf, &mpos, "4B80E1090C0090100E9674D324141986E0260048C99CEBC6258232164A66AAAB");
+    _hex_append(mp3_buf, &mpos, "0275B9630C004CA4517393D97CB0265D06C3F4F6E1C8C3C6EAB6B22869C277A3");
+    _hex_append(mp3_buf, &mpos, "F0D43DCCF3EE186B3FE67F9D6A6CEB5A019F75E2A851E117DE2BD9001F36D1CE");
+    _hex_append(mp3_buf, &mpos, "74F38CE4FFFB52C471000860271615F100225793A5773D9000D30F140066561B");
+    _hex_append(mp3_buf, &mpos, "D8C715C061034AF8E5C837EA814A8500988120A0ADAB220802852C12918E2045");
+    _hex_append(mp3_buf, &mpos, "5124453DA2EB9C892F1C98BB96D5A63ECADACDA595BF5AD6666AB7C1574151E1");
+    _hex_append(mp3_buf, &mpos, "AACEF12A4C414D45332E313031202862657461203329AAAAAAAAAAAAAAAAAAAA");
+    _hex_append(mp3_buf, &mpos, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+    _hex_append(mp3_buf, &mpos, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+    _hex_append(mp3_buf, &mpos, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFFFB52C46283CA7480F41D");
+    _hex_append(mp3_buf, &mpos, "A6000000003480000004AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+    _hex_append(mp3_buf, &mpos, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+    _hex_append(mp3_buf, &mpos, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+    _hex_append(mp3_buf, &mpos, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+    _hex_append(mp3_buf, &mpos, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+    _hex_append(mp3_buf, &mpos, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+    _hex_append(mp3_buf, &mpos, "AAAAAAAAAAAA");
+    c::memset((u8 *)&snd, 0, sizeof(aot_sound_t));
+    _check(aot_sound_decode(mp3_buf, mpos, &snd) &&
+           snd.rate == 44100 && snd.channels == 1 && snd.frames == 6174,
+           "parity_ssot: MP3 decoded via aot_sound_decode");
+    c::free(mp3_buf);
+    u64 h_mp3 = assets_push_sound(&am, "ssot_mp3", &snd);
+
+    /* 2c. Compact verified Ogg Vorbis I stream (3648 B) */
+    u8 *ogg_buf = (u8 *)c::malloc(3648);
+    u32 opos = 0;
+    _hex_append(ogg_buf, &opos, "4F676753000200000000000000001889380E00000000FE53C430011E01766F72");
+    _hex_append(ogg_buf, &opos, "626973000000000144AC00000000000060EA000000000000B8014F6767530000");
+    _hex_append(ogg_buf, &opos, "00000000000000001889380E01000000D058366D0D3EFFFFFFFFFFFFFFFFFFFF");
+    _hex_append(ogg_buf, &opos, "FFC903766F726269730C0000004C61766636312E312E313030010000001E0000");
+    _hex_append(ogg_buf, &opos, "00656E636F6465723D4C61766336312E332E313030206C6962766F7262697301");
+    _hex_append(ogg_buf, &opos, "05766F726269731F424356010000010018635429469952D24A89197394314699");
+    _hex_append(ogg_buf, &opos, "62924A89A5841642489D731453A939D79C6BACB9B52084101A5350290599528E");
+    _hex_append(ogg_buf, &opos, "526919639029059952104B492574123A279D63105B49C1D6986B8B41B61C840D");
+    _hex_append(ogg_buf, &opos, "9A524C29C494528A420819538C29C594524A420725740E3AE61C538E4A2841B8");
+    _hex_append(ogg_buf, &opos, "9C73ABB59696638BA974924AE724644C42482985924A07A5534E42483596D652");
+    _hex_append(ogg_buf, &opos, "291D7352526A41E820841042B620840D82D0905500000100C040101AB20A0050");
+    _hex_append(ogg_buf, &opos, "0000108AA1188A028486AC020032000004A0288EE2288E233992634916101AB2");
+    _hex_append(ogg_buf, &opos, "0A00000200100000C07014499114C9B1244BD22C4BD34451557DD5365555F675");
+    _hex_append(ogg_buf, &opos, "5DD7755DD77520346415000001004048A799A51A20C20C6418080D5905002000");
+    _hex_append(ogg_buf, &opos, "00004628C210034243560100000100006228398826B4E67C738E836639682AC5");
+    _hex_append(ogg_buf, &opos, "E6747022D5E6496E2AE6E69C73CE39279B73C638E79C738A7266316826B4E69C");
+    _hex_append(ogg_buf, &opos, "73128366296826B4E69C739EC4E6416BAAB4E69C73C639A783714618E79C739A");
+    _hex_append(ogg_buf, &opos, "B4E6416A36D6E69C7316B4A6396A2EC5E69C7322E5E6496D2ED5E69C73CE39E7");
+    _hex_append(ogg_buf, &opos, "9C73CE39E79C73AA17A773704E38E79C73A2F6E65A6E4217E79C733E19A77B73");
+    _hex_append(ogg_buf, &opos, "4238E79C73CE39E79C73CE39E79C7382D0905500001000004118368671A72048");
+    _hex_append(ogg_buf, &opos, "9FA38118458869C8A407DDA3C324680C720AA947A3A39152EA209454C649299D");
+    _hex_append(ogg_buf, &opos, "20346415000008000021841452482185145248218514528821861862C829A79C");
+    _hex_append(ogg_buf, &opos, "820A2AA9A4A28A32CA2CB3CC32CB2CB3CC32EBB0B3CE3AEC30C410430CADB412");
+    _hex_append(ogg_buf, &opos, "4B4DB5D55863ADB9E79C6B0ED25A69ADB5D64A29A594524A29080D5905008000");
+    _hex_append(ogg_buf, &opos, "0010081964904146218514528821A69C72CA29A8A00242435601008000000200");
+    _hex_append(ogg_buf, &opos, "00003CC97344477444477444477444477444C7733C47944449944449B44CCBD4");
+    _hex_append(ogg_buf, &opos, "4C4F1555D5955D5BD665DDF66D611776DDF775DFF775E3D78561599665599665");
+    _hex_append(ogg_buf, &opos, "5996655996655996655982D09055000008000080104208218514524821A51863");
+    _hex_append(ogg_buf, &opos, "CC31E7A0935042203464150000080020000000C0511CC57124477224C9922C49");
+    _hex_append(ogg_buf, &opos, "93344BB33CCDD33C4DF44451144DD35445577445DDB445D9944DD7744DD97455");
+    _hex_append(ogg_buf, &opos, "59B55D59B66DD9D66D5F966DDFF77DDFF77DDFF77DDFF77DDFF7751D080D5905");
+    _hex_append(ogg_buf, &opos, "00480000E8488EA4488AA4488EE338922401A121AB00001900000100288AA338");
+    _hex_append(ogg_buf, &opos, "8EE34892244996A4499EE559A2666AA6677AAAA802A121AB0000400000010000");
+    _hex_append(ogg_buf, &opos, "000000289AE229A6E229A2E239A2234AA2655AA2A66AAE289BB2EBBAAEEBBAAE");
+    _hex_append(ogg_buf, &opos, "EBBAAEEBBAAEEBBAAEEBBAAEEBBAAEEBBAAEEBBAAEEBBAAEEBBAAEEBBA2E101A");
+    _hex_append(ogg_buf, &opos, "B20A00900000D0911CC9911C49911449911CC90142435601003200000200700C");
+    _hex_append(ogg_buf, &opos, "C79014C9B12C4BD33CCDD33C4DF4444FF44C4F155DD105424356010080000002");
+    _hex_append(ogg_buf, &opos, "00000000003024C3522C4773344994544BB5544DB5544B15554F555555555555");
+    _hex_append(ogg_buf, &opos, "555555555555555555555555555555555555555555555555555555354DD3344D");
+    _hex_append(ogg_buf, &opos, "2034642500000400C0628DC1E520212525E5DE10C210939E312621B55E210491");
+    _hex_append(ogg_buf, &opos, "92DE310615839E32A20C72DE42E310831E080D59110044010000C620C71073C8");
+    _hex_append(ogg_buf, &opos, "3947A9931239E7A874941AE71CA58E526729C59862CD2895D852AC8D738E5247");
+    _hex_append(ogg_buf, &opos, "ADA394622C2D7694528DA9C6020000021C0000022C8442435604005100008431");
+    _hex_append(ogg_buf, &opos, "4829A414628C39A79C438C29E798738631E61C738E39E7A074522AE79C744E4A");
+    _hex_append(ogg_buf, &opos, "C418738E39A79C73523A2795734E4A27A100008000070080000BA1D090150140");
+    _hex_append(ogg_buf, &opos, "9C008041923C4FF2345194344F144553745D51345DD7F23CD5F44C53553DD154");
+    _hex_append(ogg_buf, &opos, "5553556DD9545559963CCF343DD35455CF3455D5545559365555964555D56DD3");
+    _hex_append(ogg_buf, &opos, "7575DB7455DD966DDBF75D5B167651556DDD545DDB3755D7F65DD9F67D59D675");
+    _hex_append(ogg_buf, &opos, "63F23C55F54CD3753DD37465D5756D5B755D5DF74C53964DD79565D3756DDB95");
+    _hex_append(ogg_buf, &opos, "655D7765D9F735D3745DD35565D9745DD9766557B75D59F67DD37585DF95655F");
+    _hex_append(ogg_buf, &opos, "57655918765DF7855BD795E5745DDD576557375659F67D5BD785E1D67561993C");
+    _hex_append(ogg_buf, &opos, "4F553DD3745DCF345D57755D5F575DD7D635D39465D3756DD9545D597665D9F7");
+    _hex_append(ogg_buf, &opos, "5D57D675CF3465D9745DDB365D57965D59F67D579675DD745D5F576559F85557");
+    _hex_append(ogg_buf, &opos, "F67559D795E1D66DE1375DD7F75559F685579675E1D67561B9755D183E55F57D");
+    _hex_append(ogg_buf, &opos, "537685E17465DFD785DF596E5D3896D1757D61956DE1586559397EE15896DDF7");
+    _hex_append(ogg_buf, &opos, "9565745D5F586DD918565916865FF89DE5F67DE378755D196EDDE7CCBAEF0CC7");
+    _hex_append(ogg_buf, &opos, "EFA4FBCAD3D56D63997DDD59665F778EE1183ABFF0E3A9AAAF9BAE2B0CA72C0B");
+    _hex_append(ogg_buf, &opos, "BFEDEBC6B3FBBEB28CAEEBFBAA2C0BBF2ADBC2B1EBBEF3FCBEB02CA3ECFAC26A");
+    _hex_append(ogg_buf, &opos, "CBC2B0DAB631DCBE6E2CBF701CCB6BEBCA31EBBE51B6757C5F780AC3F374755D");
+    _hex_append(ogg_buf, &opos, "79665DC7F67574E347387ECA000080010700800013CA40A1212B02803801008F");
+    _hex_append(ogg_buf, &opos, "2489A26459A2285996288AA6E8BAA268BAAEA469A6A9699E695A9A679AA669AA");
+    _hex_append(ogg_buf, &opos, "B2299AAE2C699A695A9E669A9AA799A6689AAE6B9AA6AC8AA629CBA66ACAB269");
+    _hex_append(ogg_buf, &opos, "9AB2ECBAB26DBBAE6CDBA269CAB2699AB26C9AA62CBBB2ABDBAEECEABAA459A6");
+    _hex_append(ogg_buf, &opos, "A9799E696A9E679AA66ACAB2699AAEAB799E6A7A9E68AA9E28AAAA6AAAAAADAA");
+    _hex_append(ogg_buf, &opos, "AA2C5B9E679A9AE8A9A6278AAA6AAAA6AD9AAA2ACBA6AADAB269AAB66CAAAA6D");
+    _hex_append(ogg_buf, &opos, "BBAAECFAB26DEBBA69AAB26DAAA62D9BAA6ADBAEECEAB22CDBBA2F699A696A9E");
+    _hex_append(ogg_buf, &opos, "679A9AE799A6699AB26C9AAA2B5B9EA79A9E28AAAAE689A66AAAAA2C9BA6AACA");
+    _hex_append(ogg_buf, &opos, "96E799AA278AAAEA899E6B9AAA2ACBA66ADAAA699AB66CAAAA2D9BA62ACBAE6D");
+    _hex_append(ogg_buf, &opos, "FBBEEBCAB26EAAAA6C9BAA6AEBA66ACAB26CCBBEEFCAAAEE8AA629CBA6AADAB2");
+    _hex_append(ogg_buf, &opos, "69AAB22DDBB2EFCBB2ACFBA269CAB269AAB26DAAAA2ECBB26D1BB36CFBBA689A");
+    _hex_append(ogg_buf, &opos, "B26DAAA62D9BAA2ADBB22DFBBA2CDBBAEFCAAE6FABAAACEBB22DFBBAEEFAAE70");
+    _hex_append(ogg_buf, &opos, "EBBA30BCB26CFBAAACFABA2BDBBA6FEB32DBF67D44D3946553356DDB54555976");
+    _hex_append(ogg_buf, &opos, "65D9F665DBF67DD1346D5B55555B364DD5B66559F67D59B66D61344DD9365555");
+    _hex_append(ogg_buf, &opos, "D64DD5B46D59966D61B665E17665D9B7655BF675D795755FD77DE3D765DDE6BA");
+    _hex_append(ogg_buf, &opos, "B2EDCBB2ADFBAAABFAB6EEFBC270EBAEF00A0000187000000830A10C141AB212");
+    _hex_append(ogg_buf, &opos, "00880200008C618C31088D52CE3907A151CA39E72064CE41082195CC39082194");
+    _hex_append(ogg_buf, &opos, "923907A1949432E72094925208A194945A0B219494526B0500001438000004D8");
+    _hex_append(ogg_buf, &opos, "A029B13840A1212B018054000083E35896E799A26ADAB263499E278AAAA9AAB6");
+    _hex_append(ogg_buf, &opos, "ED4896E789A269AAAA6D5B9E278AA6A9AAAEEBEB9AE789A269AAAAEBEABA689A");
+    _hex_append(ogg_buf, &opos, "A6A9AAAEEBBABA2E9AA2A9AAAAEBBAB2AE9BA6AAAAAE2BBBB2ECEBA6AAAAAAEB");
+    _hex_append(ogg_buf, &opos, "CAAE2CFBC2AABAAE2BCBB26DEBC2B0AAAEEBCAB26CDBB66FDCBAAEEBBEEFFBC2");
+    _hex_append(ogg_buf, &opos, "91ADEBBA2EFCC2310C470100E0090E00400536AC8E705234165868C84A002003");
+    _hex_append(ogg_buf, &opos, "008030062183104206218490524A21A59412000030E000001060421928346425");
+    _hex_append(ogg_buf, &opos, "0010030000100121831042082184104208218410420821841042E79C73CE39E7");
+    _hex_append(ogg_buf, &opos, "9C73CE0900D88F7000907A303131858586AC0400520100006394528A31E72044");
+    _hex_append(ogg_buf, &opos, "8C39C61874124A8A18738E3107A5A45439072184545ACBAD720E420829B5545B");
+    _hex_append(ogg_buf, &opos, "E69C94D6628C39C6CC392929C55673CEA194D462ACB9E69A3B29ADD59A6BCDB9");
+    _hex_append(ogg_buf, &opos, "96D66ACD35E75C732EADC59A6BCE35E7DC72CC35E79C73CE39C69C73CE39E79C");
+    _hex_append(ogg_buf, &opos, "730100380D0E00A00736AC8E705234165868C84A0020150080404629C69C730E");
+    _hex_append(ogg_buf, &opos, "3A841463CE390721844821C69C730E42081563CE39071D84102AC61C730E4208");
+    _hex_append(ogg_buf, &opos, "2164CE390721841042C89C830E3A082184D041072184104228A5731042082184");
+    _hex_append(ogg_buf, &opos, "124A08218410420821840E420821841042082184104208A19412420821845042");
+    _hex_append(ogg_buf, &opos, "282514000058E000001060C3EA08274563818586AC0400800000208725A89433");
+    _hex_append(ogg_buf, &opos, "619063D063439072D44C8310534E74A69893DA4CC514640E44279D44865A50B6");
+    _hex_append(ogg_buf, &opos, "97CC0200002008000830010406080ABE1002620C0040102233444261152C3028");
+    _hex_append(ogg_buf, &opos, "8306877900F00011211100242628D22E2EA0CB00177471D78110821084201607");
+    _hex_append(ogg_buf, &opos, "5040020E4EB8E189373CE10627E814953A080000000000030078000038288088");
+    _hex_append(ogg_buf, &opos, "88E62A2C2E30323436383A3C0200000000C005003E00008E0F2022A2B90A8B0B");
+    _hex_append(ogg_buf, &opos, "8C0C8D0D8E0E8F00000000000000000020202000000000001000000020204F67");
+    _hex_append(ogg_buf, &opos, "675300041E180000000000001889380E020000009E7EE220081F3B212222233B");
+    _hex_append(ogg_buf, &opos, "A26CD3E8F3DCE61F5D00CB0CDFCACBC746F3CD37DF7CF35555A5D3E9743A2D13");
+    _hex_append(ogg_buf, &opos, "7ADADE335729EB88CF897DA70A20710000A0420100000080F5990162FBF186D6");
+    _hex_append(ogg_buf, &opos, "E36B8ECF59F749188DF09D7968BB1434202650053409A6001DB000DEEADE5A77");
+    _hex_append(ogg_buf, &opos, "297D671A9CF833C14901000000000000000000DC17000040D7AA2600DEEADEAA");
+    _hex_append(ogg_buf, &opos, "77297D67C089BF139C14000000000000000000409F690000801BD6600A00DEEA");
+    _hex_append(ogg_buf, &opos, "DEAA77297D67019CF853C049010000000000000000003CBF0000C0F842500600");
+    _hex_append(ogg_buf, &opos, "DEEADE5A77297D67A9C1893F059C14000300000000000000806C930000A0FB2D");
+    _hex_append(ogg_buf, &opos, "4C00005ECADE87AE529E237EDDD8773238451DF0FBAF015016000000A0A264F5");
+    _hex_append(ogg_buf, &opos, "2D3DFB515D79C7F8CCB202121804302695704A630FFCF3970C9C000F74001E78");
+    _hex_append(ogg_buf, &opos, "9D37EEE19DC2AC3F70C2076F0FF4E43E8D311809E770C092244958282BA688E7");
+    _hex_append(ogg_buf, &opos, "A3071DCF799AF47CEDC9FBF79D9FD0686878B76BEF882E66797B7B7BF35856D7");
+    _hex_append(ogg_buf, &opos, "D7D7D7D7E1EDEDEDED4D585B5F5F5F575EDFDEDEDE3C96F5F5F5F562CEDBDBDB");
+    _hex_append(ogg_buf, &opos, "DB1B94EBEBEBEB0ACFDBDBDBA547AFAFAFAFDB9CB7B7B7B714585F5F5F5F87E7");
+    _hex_append(ogg_buf, &opos, "EDEDED4DA0D7D7D76DE0EDED2D05585F5FB7339CCBB71400D612A80136014002");
+    c::memset((u8 *)&snd, 0, sizeof(aot_sound_t));
+    _check(aot_sound_decode(ogg_buf, opos, &snd) &&
+           snd.rate == 44100 && snd.channels == 1 && snd.frames == 6174,
+           "parity_ssot: OGG Vorbis I decoded via aot_sound_decode");
+    c::free(ogg_buf);
+    u64 h_ogg = assets_push_sound(&am, "ssot_ogg", &snd);
+
+    /* ---- 3. 3D Models: .obj+.mtl, .glb, Binary zlib .fbx, ASCII .fbx + FPFS assets_load_* ---- */
+    sea::mesh_t *m_obj = _make_obj_mtl_mesh(&am);
+    _check(m_obj != (sea::mesh_t *)(0) && m_obj->tri_count == 4 &&
+           m_obj->ext != (sea::mesh_ext_t *)(0) && m_obj->ext->submesh_count == 2,
+           "parity_ssot: .obj+.mtl loaded via mesh_load_obj_mem_ex");
+    u64 h_mobj = assets_push_mesh(&am, "ssot_obj", m_obj);
+
+    u32 glb_len = 0;
+    u8 *glb_buf = _build_parity_glb(&glb_len);
+    sea::mesh_t *m_glb = sea::mesh_load_glb_mem(glb_buf, glb_len, (u8 *)&am);
+    c::free(glb_buf);
+    _check(m_glb != (sea::mesh_t *)(0) && m_glb->tri_count == 2 &&
+           m_glb->ext != (sea::mesh_ext_t *)(0) && m_glb->ext->material_count == 1 &&
+           m_glb->ext->materials[0].tex_albedo_h != 0,
+           "parity_ssot: .glb with embedded PNG loaded via mesh_load_glb_mem");
+    u64 h_mglb = assets_push_mesh(&am, "ssot_glb", m_glb);
+
+    u32 fbx_len = 0;
+    u8 *fbx_buf = _build_zlib_fbx_v7400(&fbx_len);
+    sea::mesh_t *m_zfbx = sea::mesh_load_fbx_mem(fbx_buf, fbx_len, (u8 *)(0), (u8 *)&am);
+    c::free(fbx_buf);
+    _check(m_zfbx != (sea::mesh_t *)(0) && m_zfbx->tri_count == 1,
+           "parity_ssot: Binary zlib FBX v7400 loaded via mesh_load_fbx_mem");
+    u64 h_mzfbx = assets_push_mesh(&am, "ssot_zfbx", m_zfbx);
+
+    u8 afbx[640];
+    afbx[0] = 0;
+    _append_str(&afbx[0], 640, "; FBX 7.4.0 ASCII\nObjects: {\n");
+    _append_str(&afbx[0], 640, "  Geometry: 10, \"Geometry::G\", \"Mesh\" {\n");
+    _append_str(&afbx[0], 640, "    Vertices: *12 { a: -1,-1,0, 1,-1,0, 1,1,0, -1,1,0 }\n");
+    _append_str(&afbx[0], 640, "    PolygonVertexIndex: *4 { a: 0,1,2,-4 }\n");
+    _append_str(&afbx[0], 640, "  }\n}\n");
+    sea::mesh_t *m_afbx = sea::mesh_load_fbx_mem(&afbx[0], (u32)c::strlen(&afbx[0]), (u8 *)(0), (u8 *)&am);
+    _check(m_afbx != (sea::mesh_t *)(0) && m_afbx->tri_count == 2,
+           "parity_ssot: ASCII FBX quad loaded via mesh_load_fbx_mem");
+    u64 h_mafbx = assets_push_mesh(&am, "ssot_afbx", m_afbx);
+
+    /* Unified FPFS asset_mgr_t loaders */
+    u64 h_fimg = assets_load_image(&am, "fpfs_img", "/img/terry-a-davis.bmp");
+    u64 h_faud = assets_load_audio(&am, "fpfs_aud", "/audio/Hallelujah.wav");
+    u64 h_fmdl = assets_load_model(&am, "fpfs_mdl", "/projects/sea/assets/cottage.obj");
+
+    _check(h_png != 0 && h_jpg != 0 && h_tga != 0 && h_rle != 0 && h_bf != 0 &&
+           h_fwav != 0 && h_mp3 != 0 && h_ogg != 0 &&
+           h_mobj != 0 && h_mglb != 0 && h_mzfbx != 0 && h_mafbx != 0 &&
+           h_fimg != 0 && h_faud != 0 && h_fmdl != 0,
+           "parity_ssot: all 15 image/audio/model assets registered in single asset_mgr_t");
+
+    assets_destroy(&am);
+
+    u64 free1   = 0;
+    u64 blocks1 = 0;
+    c::heap_stats(&free1, &blocks1);
+    u64 mem1 = c::pmm_free_pages() * 4096 + free1;
+    _check_eq(c::test_heap_check("sea_parity_end"), 0, "parity_ssot: heap integrity clean after full codec round-trip");
+    if (!gpu::is_hw_available())
+    {
+        _check_eq((i64)gpu::ggtt_live_pages(), (i64)live0, "parity_ssot: GGTT live pages restored to baseline");
+        _check_eq((i64)mem1, (i64)mem0, "parity_ssot: exact zero PMM + heap byte leaks across all codecs & assets");
+    }
+}
+
+/* ========================================================================= *
+ * SCENARIO 4: Paradise ABI & Scene Serialization Certification              *
+ * ========================================================================= */
+
+void _test_parity_abi_and_scene_io()
+{
+    _section("PARITY 4: PARADISE ABI PINNING & SCENE SERIALIZATION COMPAT");
+
+    /* 1. ABI-pinned struct sizes mirroring kernel/proc/document.h & Gen9 vertex layouts */
+    _check_eq((i64)sizeof(sea::mesh_t),         48, "parity_abi: sizeof(sea::mesh_t) == 48 (doc_sea_mesh_t)");
+    _check_eq((i64)sizeof(sea::tri_t),          76, "parity_abi: sizeof(sea::tri_t) == 76 (doc_sea_tri_t)");
+    _check_eq((i64)sizeof(gfx::tex_t),          16, "parity_abi: sizeof(gfx::tex_t) == 16 (doc_tex_t)");
+    _check_eq((i64)sizeof(aot_sound_t),         24, "parity_abi: sizeof(aot_sound_t) == 24 (doc_sound_t)");
+    _check_eq((i64)sizeof(gpu_3d::hw_vtx_t),    64, "parity_abi: sizeof(gpu_3d::hw_vtx_t) == 64 (5-VE rigid)");
+    _check_eq((i64)sizeof(gpu_3d::hw_skin_vtx_t), 80, "parity_abi: sizeof(gpu_3d::hw_skin_vtx_t) == 80 (7-VE skinned)");
+
+    u32 prev_mode = gpu::get_mode();
+    gpu::set_mode(GPU_MODE_CPU_SW);
+
+    u64 free0   = 0;
+    u64 blocks0 = 0;
+    c::heap_stats(&free0, &blocks0);
+    u64 mem0 = c::pmm_free_pages() * 4096 + free0;
+
+    /* 2. Additive PIPELINE + PBR + PBR_MAPS + SKEL scene_serialize -> scene_deserialize round-trip */
+    sea::world_t    w1;
+    asset_mgr_t     am1;
+    sea::renderer_t r1;
+    gfx_camera_f32_t cam1;
+    gfx_camera_f32_init(&cam1, vec3_f32(0.0f, 2.0f, 6.0f), 60.0f, 1.25f, 0.15f, 60.0f);
+    _check(sea::world_init(&w1, 16) &&
+           assets_init(&am1, 16, (aot_mixer_t *)(0)) &&
+           sea::renderer_init(&r1, 48, 48),
+           "parity_io: init source world, assets & renderer");
+    sea::world_bind_assets(&w1, &am1);
+
+    u64 hm_cot = assets_load_model(&am1, "p18_cot", "/projects/sea/assets/cottage.obj");
+    u64 ht_img = assets_load_image(&am1, "p18_img", "/img/terry-a-davis.bmp");
+    sea::renderer_set_pipeline_preset(&r1, SEA_PIPE_FULL_PBR);
+    r1.pipeline.shadow_res   = 256;
+    r1.pipeline.tonemap_mode = GFX3D_TONEMAP_ACES;
+    r1.pipeline.exposure     = 1.25f;
+
+    u64 eh1 = sea::spawn_asset(&w1, hm_cot, ht_img,
+                               vec3_f32(1.0f, 0.5f, -2.0f),
+                               vec3_f32(0.0f, 0.0f, 0.0f),
+                               vec3_f32(1.0f, 1.0f, 1.0f),
+                               0xFFEEDDCC);
+    sea::entity_t *e1 = sea::entity_get(&w1, eh1);
+    sea::entity_set_name(e1, "ParityActor");
+    sea::entity_set_pbr(e1, 0.75f, 0.30f, 0.80f, 1.20f, SEA_SHADE_PIXEL, SEA_MAT_F_DOUBLE_SIDED);
+    sea::entity_set_emissive(e1, 0.90f, 0.25f, 0.10f, 3.00f);
+    sea::entity_set_pbr_maps(e1, ht_img, 0, ht_img, 0, 0);
+    sea::entity_set_skel_anim(e1, 1, 1.25f, true, true);
+
+    u32 slen = 0;
+    u8 *sbuf = sea::scene_serialize(&w1, &cam1, &slen, &r1);
+    _check(sbuf != (u8 *)(0) && slen > 0, "parity_io: scene_serialize emitted additive text");
+
+    sea::world_t    w2;
+    asset_mgr_t     am2;
+    sea::renderer_t r2;
+    gfx_camera_f32_t cam2;
+    gfx_camera_f32_init(&cam2, vec3_f32(0.0f, 0.0f, 0.0f), 60.0f, 1.25f, 0.15f, 60.0f);
+    _check(sea::world_init(&w2, 16) &&
+           assets_init(&am2, 16, (aot_mixer_t *)(0)) &&
+           sea::renderer_init(&r2, 48, 48),
+           "parity_io: init fresh destination world, assets & renderer");
+    sea::world_bind_assets(&w2, &am2);
+
+    _check(sea::scene_deserialize(&w2, &cam2, sbuf, slen, &r2),
+           "parity_io: scene_deserialize round-tripped PIPELINE + PBR + PBR_MAPS + SKEL");
+    c::free(sbuf);
+
+    u64 eh2 = ((u64)w2.ents.gen[1] << 32) | 1;
+    sea::entity_t *e2 = sea::entity_get(&w2, eh2);
+    u64 ht2 = assets_id(&am2, "p18_img");
+    _check(r2.pipeline.preset_id == SEA_PIPE_FULL_PBR &&
+           r2.pipeline.shadow_res == 256 &&
+           r2.pipeline.tonemap_mode == GFX3D_TONEMAP_ACES &&
+           _f32_near(r2.pipeline.exposure, 1.25f, 0.01f),
+           "parity_io: PIPELINE preset, shadow_res, tonemap & exposure preserved");
+    _check(e2 != (sea::entity_t *)(0) &&
+           _f32_near(e2->metallic, 0.75f, 0.01f) &&
+           _f32_near(e2->roughness, 0.30f, 0.01f) &&
+           _f32_near(e2->emissive_strength, 3.00f, 0.01f) &&
+           e2->tex_normal_h == ht2 &&
+           e2->tex_roughness_h == 0 &&
+           e2->tex_metallic_h == ht2 &&
+           e2->skel_clip_idx == 1 &&
+           e2->skel_playing == 1 &&
+           e2->pose_slot == SEA_POSE_SLOT_NONE,
+           "parity_io: PBR, PBR_MAPS & SKEL directives round-tripped cleanly");
+
+    /* 3. Legacy SEA_SCENE 1 backward compatibility (no PIPELINE -> clean PSX-Flat reset) */
+    u8 leg[512];
+    leg[0] = 0;
+    _append_str(&leg[0], 512, "SEA_SCENE 1\n");
+    _append_str(&leg[0], 512, "SKY 0xFF102030 0xFF405060\n");
+    _append_str(&leg[0], 512, "CAM 0.0 2.0 6.0 0.0 0.0 60.0\n");
+    _append_str(&leg[0], 512, "ASSET_OBJ l_cot /projects/sea/assets/cottage.obj\n");
+    _append_str(&leg[0], 512, "ENT\n  NAME OldBox\n  MESH l_cot\n  POS 0.0 0.0 -3.0\n  COL 0xFFFFFFFF\nEND\n");
+    _check(sea::scene_deserialize(&w2, &cam2, &leg[0], (u32)c::strlen(&leg[0]), &r2) &&
+           r2.pipeline.preset_id == SEA_PIPE_PSX_FLAT &&
+           r2.sw_hdr_buf == (f32 *)(0) &&
+           r2.sw_shadow_buf == (f32 *)(0) &&
+           w2.ents.count == 1,
+           "parity_io: legacy SEA_SCENE 1 resets Full-PBR renderer back to zero-overhead PSX-Flat");
+
+    sea::world_destroy(&w2);
+    assets_destroy(&am2);
+    sea::renderer_shutdown(&r2);
+    sea::world_destroy(&w1);
+    assets_destroy(&am1);
+    sea::renderer_shutdown(&r1);
+    gpu::set_mode(prev_mode);
+
+    u64 free1   = 0;
+    u64 blocks1 = 0;
+    c::heap_stats(&free1, &blocks1);
+    u64 mem1 = c::pmm_free_pages() * 4096 + free1;
+    _check_eq(c::test_heap_check("sea_parity_io"), 0, "parity_io: heap integrity clean");
+    _check_eq((i64)mem1, (i64)mem0, "parity_io: exact zero PMM + heap byte leaks across scene_io");
+}
+
+void run_all()
+{
+    /* Stage tiny 2-material .mtl fixture on FPFS BEFORE leak baselines */
+    i32 prev_ro = c::fpfs_is_read_only();
+    c::fpfs_set_read_only(0);
+
+    u8 mtl[320];
+    mtl[0] = 0;
+    _append_str(&mtl[0], 320, "newmtl MatBlue\nKd 0.15 0.35 0.90\nPr 0.55\nPm 0.10\n");
+    _append_str(&mtl[0], 320, "newmtl MatGold\nKd 0.95 0.78 0.25\nPr 0.25\nPm 0.90\n");
+    u32 mgen = c::fpfs_mount_generation();
+    _check_eq((i64)c::fpfs_save_path_if("/_p18_mat.mtl", &mtl[0], (u32)c::strlen(&mtl[0]), mgen, 0), 0,
+              "parity: staged /_p18_mat.mtl fixture on FPFS");
+
+    _test_parity_4pipe_and_dual_backend();
+    _test_parity_codecs_and_asset_ssot();
+    _test_parity_abi_and_scene_io();
+
+    /* Remove temporary FPFS fixture and restore read-only state */
+    fpfs_dirent_t rdir;
+    if (c::fpfs_resolve_path("/", 0, 0, (u8 *)&rdir) == 0)
+    {
+        c::fpfs_delete(rdir.start_lba, rdir.size / 512, "_p18_mat.mtl");
+    }
+    c::fpfs_set_read_only(prev_ro);
+}
+
+} // namespace test_sea_parity
+
+test_sea_parity::run_all();
+
+_mod_end();

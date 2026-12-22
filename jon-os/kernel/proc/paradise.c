@@ -34,6 +34,7 @@
 #include "mm/pmm.h"
 #include "arch/pit.h"
 #include "sys/plug.h"
+#include "sys/hook.h"
 
 /* palette-index colors for document lines (VGA compatible) */
 #define COLOR_PROMPT  0x03   /* cyan    */
@@ -6901,6 +6902,7 @@ static void _seamesh_edit_modal(paradise_state_t *state, doc_buffer_t *buf, u32 
     if (!sm.tris) { return; }
     sm.tri_count = nt;
     sm.tri_cap = nt;
+    sm.ext = (0);
     if (doc_blob_read_bytes(buf, anchor_row, 0, (u8 *)sm.tris, want_bytes) != want_bytes)
     {
         free(sm.tris);
@@ -7481,6 +7483,7 @@ static void _insert_asset_block(paradise_state_t *s, doc_buffer_t *buf,
         sm.tris = tris;
         sm.tri_count = 12;
         sm.tri_cap = 12;
+        sm.ext = (0);
         sm.bounds_min[0] = doc_q8_to_f32_bits(-128);
         sm.bounds_min[1] = doc_q8_to_f32_bits(0);
         sm.bounds_min[2] = doc_q8_to_f32_bits(-128);
@@ -7819,19 +7822,9 @@ static void _run_chip_entry(void)
 
     fpfs_dirent_t ent;
     if (cmd[0] && fpfs_resolve_path(cmd, self->cwd_lba, self->cwd_secs, &ent) == 0
-        && ent.size > 0 && ent.size <= 64u * 1024u)
+        && !(ent.flags & FPFS_FLAG_DIR) && ent.size > 0 && ent.size <= 64u * 1024u)
     {
-        char *src = (char *)malloc(ent.size + 1);
-        if (src)
-        {
-            int rb = fpfs_read(&ent, src, ent.size);
-            if (rb > 0)
-            {
-                src[rb] = '\0';
-                compiler_entry(self, src, cmd);
-            }
-            free(src);
-        }
+        lang_compile_file(cmd, LANG_CF_SILENT);
     }
     else if (cmd[0])
     {
@@ -10507,12 +10500,14 @@ static void _debug_panel_render(canvas_t *cvs, debug_session_t *ds)
 /*  F5 child execution (W-021..W-026)                                   */
 /* ==================================================================== */
 
-static void _pre_exec_plant_bps(compiler_ctx_t *cc, void *userdata)
+static int32_t _pre_exec_plant_bps(uint32_t hook_id, void *payload, void *userdata)
 {
+    (void)hook_id;
+    compiler_ctx_t *cc = (compiler_ctx_t *)payload;
     debug_session_t *ds = (debug_session_t *)userdata;
-    if (!ds)
+    if (!cc || !ds)
     {
-        return;
+        return HOOK_CONTINUE;
     }
 
     /* always free old top_level_dbg and adopt cc->top_level_dbg (even if !cc->stmt_map) */
@@ -10540,7 +10535,7 @@ static void _pre_exec_plant_bps(compiler_ctx_t *cc, void *userdata)
 
     if (!cc->stmt_map || cc->stmt_map->count == 0)
     {
-        return;
+        return HOOK_CONTINUE;
     }
 
     stmt_map_t *nw = cc->stmt_map;
@@ -10608,6 +10603,7 @@ static void _pre_exec_plant_bps(compiler_ctx_t *cc, void *userdata)
         free(nw->entries);
         free(nw);
     }
+    return HOOK_CONTINUE;
 }
 
 static void _child_err_emit(char c)
@@ -10699,13 +10695,18 @@ static void _child_entry(void)
             }
 
             cc->abort_on_error = true;
+            uint32_t pre_exec_h = 0u;
             if (dbg_flags & CCF_DEBUG)
             {
-                cc->pre_exec = _pre_exec_plant_bps;
-                cc->pre_exec_data = ds;
+                pre_exec_h = hook_on_tagged(HOOK_LANG_PRE_EXEC, _pre_exec_plant_bps, ds,
+                                            HOOK_F_TASK_LOCAL, 0, "paradise_pre_exec");
             }
             dbg_serial("CHILD:PRE-EXEC\r\n");
             exec_cmd_line(cc);
+            if (pre_exec_h != 0u)
+            {
+                hook_off(pre_exec_h);
+            }
             dbg_serial("CHILD:POST-EXEC\r\n");
 
             /* dump probe map for debugging */

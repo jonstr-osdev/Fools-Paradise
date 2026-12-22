@@ -197,12 +197,9 @@ typedef struct plug_bake {
 } plug_bake_t;
 _Static_assert(sizeof(plug_bake_t) == 32, "plug_bake_t ABI");
 
-typedef int (*plug_loader_fn)(const char *path);
-
 /* ---- Kernel API ---- */
 
 void         plug_init(void);
-void         plug_set_loader(plug_loader_fn fn);
 void         plug_detach_for_task(uint64_t task_id);
 int32_t      plug_register(const plug_desc_t *desc);
 int32_t      plug_unregister(const char *name);

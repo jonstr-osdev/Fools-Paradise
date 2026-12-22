@@ -7,10 +7,14 @@
 *//*************************************************************************************/
 
 #include "lang/lang.h"
+#include "sys/hook.h"
+#include "include/export.h"
+#include "arch/pit.h"
 #include "drivers/keyboard.h"
 #include "task/task.h"
 #include "mm/code_heap.h"
 #include "fs/fpfs.h"
+#include "video/color.h"
 #include "stdlib/stdlib.h"
 #include "stdlib/string.h"
 #include "stdlib/stdio.h"
@@ -24,6 +28,449 @@ static hash_table_t *_root_ht = (0);
 jmp_buf_t    g_jit_abort_buf;
 volatile int g_jit_abort_active = 0;
 void        *g_jit_abort_task   = (0);
+
+/* ==================================================================== */
+/* Live Compiler Progress Snapshot + 16-Entry MRU Total-Bytes Cache     */
+/* ==================================================================== */
+
+#define LANG_PROG_MRU_CAP       16u
+#define LANG_PROG_EMIT_US       16000ULL  /* ~60 Hz progress hook throttle */
+#define LANG_PROG_YIELD_US      20000ULL  /* cooperative UI yield cadence  */
+
+typedef struct {
+    char     root_file[64];
+    uint64_t total_bytes;
+    uint32_t stamp;
+} lang_prog_mru_t;
+
+static lang_progress_t _g_prog;
+static lang_progress_t _g_last_done;
+static yield_lock_t    _g_prog_lock = { 0 };
+static lang_prog_mru_t _g_prog_mru[LANG_PROG_MRU_CAP];
+static uint32_t        _g_prog_mru_tick = 1u;
+
+static void _prog_copy_str(char *dst, u32 cap, const char *src)
+{
+    if (!dst || cap == 0u)
+    {
+        return;
+    }
+    if (!src)
+    {
+        dst[0] = '\0';
+        return;
+    }
+    u32 i = 0u;
+    while (i + 1u < cap && src[i] != '\0')
+    {
+        dst[i] = src[i];
+        i++;
+    }
+    dst[i] = '\0';
+}
+
+static uint64_t _prog_mru_lookup(const char *root_file)
+{
+    if (!root_file || !root_file[0] || root_file[0] == '<')
+    {
+        return 0ULL;
+    }
+    uint64_t out = 0ULL;
+    yield_lock_acquire(&_g_prog_lock);
+    for (u32 i = 0u; i < LANG_PROG_MRU_CAP; i++)
+    {
+        if (_g_prog_mru[i].root_file[0] &&
+            strcmp(_g_prog_mru[i].root_file, root_file) == 0)
+        {
+            _g_prog_mru[i].stamp = _g_prog_mru_tick++;
+            out = _g_prog_mru[i].total_bytes;
+            break;
+        }
+    }
+    yield_lock_release(&_g_prog_lock);
+    return out;
+}
+
+static void _prog_mru_store(const char *root_file, uint64_t total_bytes)
+{
+    if (!root_file || !root_file[0] || root_file[0] == '<' || total_bytes == 0ULL)
+    {
+        return;
+    }
+    yield_lock_acquire(&_g_prog_lock);
+    u32 slot = 0u;
+    uint32_t oldest = 0xFFFFFFFFu;
+    bool found = false;
+    for (u32 i = 0u; i < LANG_PROG_MRU_CAP; i++)
+    {
+        if (_g_prog_mru[i].root_file[0] &&
+            strcmp(_g_prog_mru[i].root_file, root_file) == 0)
+        {
+            slot = i;
+            found = true;
+            break;
+        }
+        if (!_g_prog_mru[i].root_file[0])
+        {
+            slot = i;
+            found = true;
+            break;
+        }
+        if (_g_prog_mru[i].stamp < oldest)
+        {
+            oldest = _g_prog_mru[i].stamp;
+            slot = i;
+        }
+    }
+    (void)found;
+    _prog_copy_str(_g_prog_mru[slot].root_file, sizeof(_g_prog_mru[slot].root_file), root_file);
+    _g_prog_mru[slot].total_bytes = total_bytes;
+    _g_prog_mru[slot].stamp = _g_prog_mru_tick++;
+    yield_lock_release(&_g_prog_lock);
+}
+
+static uint64_t _prog_compute_bytes_done(const compiler_ctx_t *cc, u32 *out_cur_byte)
+{
+    u32 cur_byte = 0u;
+    if (cc->src && cc->pos && cc->pos >= cc->src)
+    {
+        uint64_t diff = (uint64_t)(cc->pos - cc->src);
+        cur_byte = (diff > (uint64_t)cc->src_len) ? cc->src_len : (u32)diff;
+    }
+    if (out_cur_byte)
+    {
+        *out_cur_byte = cur_byte;
+    }
+
+    uint64_t total = cc->prog_completed_bytes + (uint64_t)cur_byte;
+    include_stk_t *stk = cc->include_stk;
+    while (stk)
+    {
+        if (stk->src && stk->pos && stk->pos >= stk->src)
+        {
+            uint64_t d = (uint64_t)(stk->pos - stk->src);
+            if (d > (uint64_t)stk->src_len)
+            {
+                d = (uint64_t)stk->src_len;
+            }
+            total += d;
+        }
+        stk = stk->next;
+    }
+    return total;
+}
+
+static void _prog_fill_snapshot(const compiler_ctx_t *cc, lang_progress_t *p,
+                                u32 phase, const char *override_file,
+                                u32 override_byte, u32 override_total,
+                                u32 active, u32 rc)
+{
+    memset(p, 0, sizeof(*p));
+    task_t *me = task_current();
+    u32 cur_byte = 0u;
+    uint64_t bytes_done = _prog_compute_bytes_done(cc, &cur_byte);
+    u32 cur_total = cc->src_len;
+
+    if (override_file)
+    {
+        cur_byte  = override_byte;
+        cur_total = override_total;
+    }
+
+    u64 now_us = pit_timestamp_us();
+    p->active          = active;
+    p->task_id         = me ? me->id : 0u;
+    p->phase           = phase;
+    p->include_depth   = cc->include_depth;
+    p->line_num        = cc->line_num;
+    p->cur_byte        = cur_byte;
+    p->cur_total       = cur_total;
+    p->files_done      = cc->prog_files_done;
+    p->funcs_done      = cc->prog_funcs_done;
+    p->stmts_done      = cc->prog_stmts_done;
+    p->code_bytes      = cc->prog_code_bytes;
+    p->errors          = cc->total_error_cnt + cc->error_cnt;
+    p->warnings        = cc->warning_cnt;
+    p->rc              = rc;
+    p->bytes_done      = bytes_done;
+    p->est_total_bytes = cc->prog_est_total_bytes;
+    p->elapsed_us      = (now_us >= cc->prog_start_us) ? (now_us - cc->prog_start_us) : 0ULL;
+
+    if (phase == LANG_PHASE_DONE)
+    {
+        p->pct_permille = 1000u;
+        p->pct_is_est   = (cc->prog_est_total_bytes > 0ULL) ? 1u : 0u;
+    }
+    else if (cc->prog_est_total_bytes > 0ULL)
+    {
+        uint64_t pm = (bytes_done * 1000ULL) / cc->prog_est_total_bytes;
+        if (pm > 999ULL)
+        {
+            pm = 999ULL;
+        }
+        p->pct_permille = (u32)pm;
+        p->pct_is_est   = 1u;
+    }
+    else if (cur_total > 0u)
+    {
+        uint64_t pm = ((uint64_t)cur_byte * 1000ULL) / (uint64_t)cur_total;
+        if (pm > 1000ULL)
+        {
+            pm = 1000ULL;
+        }
+        p->pct_permille = (u32)pm;
+        p->pct_is_est   = 0u;
+    }
+
+    _prog_copy_str(p->root_file, sizeof(p->root_file), cc->prog_root_file);
+    _prog_copy_str(p->cur_file, sizeof(p->cur_file),
+                   override_file ? override_file : (cc->filename ? cc->filename : "<input>"));
+    _prog_copy_str(p->cur_sym, sizeof(p->cur_sym), cc->prog_cur_sym);
+}
+
+static void _prog_publish(const lang_progress_t *p)
+{
+    yield_lock_acquire(&_g_prog_lock);
+    _g_prog = *p;
+    yield_lock_release(&_g_prog_lock);
+}
+
+i32 lang_get_progress(lang_progress_t *out)
+{
+    if (!out)
+    {
+        return 0;
+    }
+    yield_lock_acquire(&_g_prog_lock);
+    *out = _g_prog;
+    i32 has_data = (_g_prog.active != 0u || _g_prog.phase != LANG_PHASE_IDLE) ? 1 : 0;
+    yield_lock_release(&_g_prog_lock);
+    return has_data;
+}
+
+i32 lang_get_last_progress(lang_progress_t *out)
+{
+    if (!out)
+    {
+        return 0;
+    }
+    yield_lock_acquire(&_g_prog_lock);
+    *out = _g_last_done;
+    i32 has_data = (_g_last_done.phase == LANG_PHASE_DONE) ? 1 : 0;
+    yield_lock_release(&_g_prog_lock);
+    return has_data;
+}
+
+void lang_prog_maybe_yield(compiler_ctx_t *cc)
+{
+    if (!cc || !cc->prog_active || cc->pmt_fn || cc->no_pmt > 0u ||
+        cc->cur_fun != (0) || cc->ic_stk != (0))
+    {
+        return;
+    }
+
+    u64 now_us = pit_timestamp_us();
+    if ((now_us - cc->prog_last_emit_us) >= LANG_PROG_EMIT_US)
+    {
+        cc->prog_last_emit_us = now_us;
+        lang_progress_t snap;
+        _prog_fill_snapshot(cc, &snap, LANG_PHASE_PARSE, (0), 0u, 0u, 1u, 0u);
+        _prog_publish(&snap);
+        if (hook_active(HOOK_LANG_PROGRESS))
+        {
+            hook_emit(HOOK_LANG_PROGRESS, &snap);
+        }
+    }
+
+    if ((g_jit_resched || (now_us - cc->prog_last_yield_us) >= LANG_PROG_YIELD_US) &&
+        task_has_ready_other())
+    {
+        cc->prog_last_yield_us = now_us;
+        task_yield();
+    }
+}
+
+void lang_prog_include_push(compiler_ctx_t *cc, u32 new_src_len)
+{
+    (void)new_src_len;
+    if (!cc || !cc->prog_active || cc->no_pmt > 0u)
+    {
+        return;
+    }
+    u64 now_us = pit_timestamp_us();
+    cc->prog_last_emit_us = now_us;
+
+    lang_progress_t snap;
+    _prog_fill_snapshot(cc, &snap, LANG_PHASE_INCLUDE, (0), 0u, 0u, 1u, 0u);
+    _prog_publish(&snap);
+
+    if (hook_active(HOOK_LANG_INCLUDE_PUSH))
+    {
+        hook_emit(HOOK_LANG_INCLUDE_PUSH, &snap);
+    }
+    if (hook_active(HOOK_LANG_PROGRESS))
+    {
+        hook_emit(HOOK_LANG_PROGRESS, &snap);
+    }
+    lang_prog_maybe_yield(cc);
+}
+
+void lang_prog_include_pop(compiler_ctx_t *cc, const char *popped_file, u32 finished_src_len)
+{
+    if (!cc || !cc->prog_active || cc->no_pmt > 0u)
+    {
+        return;
+    }
+    cc->prog_completed_bytes += (uint64_t)finished_src_len;
+    cc->prog_files_done++;
+
+    u64 now_us = pit_timestamp_us();
+    cc->prog_last_emit_us = now_us;
+
+    lang_progress_t snap;
+    _prog_fill_snapshot(cc, &snap, LANG_PHASE_INCLUDE,
+                        popped_file, finished_src_len, finished_src_len, 1u, 0u);
+    _prog_publish(&snap);
+
+    if (hook_active(HOOK_LANG_INCLUDE_POP))
+    {
+        hook_emit(HOOK_LANG_INCLUDE_POP, &snap);
+    }
+    if (hook_active(HOOK_LANG_PROGRESS))
+    {
+        hook_emit(HOOK_LANG_PROGRESS, &snap);
+    }
+    lang_prog_maybe_yield(cc);
+}
+
+void lang_prog_fun_done(compiler_ctx_t *cc, const char *sym, i64 code_size)
+{
+    if (!cc || !cc->prog_active || cc->no_pmt > 0u)
+    {
+        return;
+    }
+    cc->prog_funcs_done++;
+    if (code_size > 0)
+    {
+        cc->prog_code_bytes += (u32)code_size;
+    }
+    if (sym)
+    {
+        _prog_copy_str(cc->prog_cur_sym, sizeof(cc->prog_cur_sym), sym);
+    }
+
+    u64 now_us = pit_timestamp_us();
+    bool emit_fun  = hook_active(HOOK_LANG_FUN_DONE);
+    bool emit_prog = (now_us - cc->prog_last_emit_us) >= LANG_PROG_EMIT_US;
+
+    if (emit_fun || emit_prog)
+    {
+        lang_progress_t snap;
+        _prog_fill_snapshot(cc, &snap, LANG_PHASE_CODEGEN, (0), 0u, 0u, 1u, 0u);
+        _prog_publish(&snap);
+        if (emit_fun)
+        {
+            hook_emit(HOOK_LANG_FUN_DONE, &snap);
+        }
+        if (emit_prog)
+        {
+            cc->prog_last_emit_us = now_us;
+            if (hook_active(HOOK_LANG_PROGRESS))
+            {
+                hook_emit(HOOK_LANG_PROGRESS, &snap);
+            }
+        }
+    }
+
+    lang_prog_maybe_yield(cc);
+}
+
+void lang_prog_stmt_done(compiler_ctx_t *cc, i64 code_size)
+{
+    if (!cc || !cc->prog_active || cc->no_pmt > 0u)
+    {
+        return;
+    }
+    cc->prog_stmts_done++;
+    if (code_size > 0)
+    {
+        cc->prog_code_bytes += (u32)code_size;
+    }
+    lang_prog_maybe_yield(cc);
+}
+
+static void _lang_prog_begin(compiler_ctx_t *cc, lang_progress_t *saved_prev)
+{
+    yield_lock_acquire(&_g_prog_lock);
+    *saved_prev = _g_prog;
+    yield_lock_release(&_g_prog_lock);
+
+    u64 now_us = pit_timestamp_us();
+    cc->prog_active          = true;
+    cc->prog_files_done      = 0u;
+    cc->prog_funcs_done      = 0u;
+    cc->prog_stmts_done      = 0u;
+    cc->prog_code_bytes      = 0u;
+    cc->prog_completed_bytes = 0ULL;
+    cc->prog_start_us        = now_us;
+    cc->prog_last_emit_us    = now_us;
+    cc->prog_last_yield_us   = now_us;
+    cc->prog_cur_sym[0]      = '\0';
+    _prog_copy_str(cc->prog_root_file, sizeof(cc->prog_root_file),
+                   cc->filename ? cc->filename : "<input>");
+    cc->prog_est_total_bytes = _prog_mru_lookup(cc->prog_root_file);
+
+    lang_progress_t snap;
+    _prog_fill_snapshot(cc, &snap, LANG_PHASE_BEGIN, (0), 0u, 0u, 1u, 0u);
+    _prog_publish(&snap);
+
+    if (hook_active(HOOK_LANG_BEGIN))
+    {
+        hook_emit(HOOK_LANG_BEGIN, &snap);
+    }
+    if (hook_active(HOOK_LANG_PROGRESS))
+    {
+        hook_emit(HOOK_LANG_PROGRESS, &snap);
+    }
+}
+
+static void _lang_prog_end(compiler_ctx_t *cc, const lang_progress_t *saved_prev, bool had_err)
+{
+    if (!cc || !cc->prog_active)
+    {
+        return;
+    }
+    cc->prog_files_done++;
+
+    lang_progress_t snap;
+    _prog_fill_snapshot(cc, &snap, LANG_PHASE_DONE,
+                        cc->prog_root_file, cc->src_len, cc->src_len,
+                        0u, had_err ? 1u : 0u);
+    if (!had_err && snap.bytes_done > 0ULL)
+    {
+        _prog_mru_store(cc->prog_root_file, snap.bytes_done);
+    }
+
+    cc->prog_active = false;
+    yield_lock_acquire(&_g_prog_lock);
+    _g_prog = snap;
+    _g_last_done = snap;
+    yield_lock_release(&_g_prog_lock);
+
+    if (hook_active(HOOK_LANG_PROGRESS))
+    {
+        hook_emit(HOOK_LANG_PROGRESS, &snap);
+    }
+    if (hook_active(HOOK_LANG_END))
+    {
+        hook_emit(HOOK_LANG_END, &snap);
+    }
+
+    if (saved_prev && saved_prev->active)
+    {
+        _prog_publish(saved_prev);
+    }
+}
 
 /* ==================================================================== */
 /* lang_init -- called once at boot from kmain                          */
@@ -57,6 +504,10 @@ void lang_free_member_list(member_lst_t *lst)
         if (lst->str)
         {
             free(lst->str);
+        }
+        if ((lst->flags & MLF_DFT_OWNED) && lst->dft_val)
+        {
+            free((void *)(uintptr_t)lst->dft_val);
         }
         free(lst);
         lst = next;
@@ -128,6 +579,7 @@ compiler_ctx_t *compiler_ctx_new_for_task(void *target_task, char *source,
     /* Push source onto include stack */
     cc->src = source;
     cc->pos = source;
+    cc->src_len = source ? (u32)strlen(source) : 0u;
     cc->filename = filename ? filename : "<input>";
     cc->line_num = 1;
 
@@ -223,6 +675,8 @@ void compiler_ctx_reset(compiler_ctx_t *cc)
     /* Reset lexer state -- empty string triggers PMT on next lex() */
     cc->src            = "";
     cc->pos            = cc->src;
+    cc->src_len        = 0u;
+    cc->include_depth  = 0u;
     cc->filename       = (char *)(root_filename ? root_filename : "<input>");
     cc->line_num       = 1;
     cc->token          = TOK_SEMICOLON;
@@ -621,12 +1075,14 @@ static void _pmt_drain_error(compiler_ctx_t *cc)
         }
         cc->src         = frame->src;
         cc->pos         = frame->pos;
+        cc->src_len     = frame->src_len;
         cc->filename    = frame->filename;
         cc->line_num    = frame->line_num;
         cc->own_src     = frame->own_src;
         cc->include_stk = frame->next;
         free(frame);
     }
+    cc->include_depth = 0u;
     while (*cc->pos != '\0')
     {
         cc->pos++;
@@ -680,6 +1136,7 @@ static bool _run_with_jit_abort(jit_guarded_fn fn, void *arg, i64 *out_result)
         {
             cur->win_sink_batch_depth = 0;
         }
+        hook_abort_task(cur ? cur->id : 0u);
         aborted = true;
         printf("\n*** JIT aborted (Ctrl+Shift+C) ***\n");
     }
@@ -712,6 +1169,13 @@ static i64 _call_exec_cmd_line(void *arg)
 
 void exec_cmd_line(compiler_ctx_t *cc)
 {
+    bool track_prog = (!cc->pmt_fn && !(cc->flags & CCF_HOTPATCH));
+    lang_progress_t saved_prog;
+    if (track_prog)
+    {
+        _lang_prog_begin(cc, &saved_prog);
+    }
+
     lex(cc);
 
     for (;;)
@@ -766,9 +1230,9 @@ void exec_cmd_line(compiler_ctx_t *cc)
             }
 
             /* Fire pre-exec hook (e.g. plant breakpoints before first execution) */
-            if (cc->pre_exec)
+            if (hook_active(HOOK_LANG_PRE_EXEC))
             {
-                cc->pre_exec(cc, cc->pre_exec_data);
+                hook_emit(HOOK_LANG_PRE_EXEC, cc);
             }
 
             /* Execute the compiled top-level statement */
@@ -823,6 +1287,11 @@ void exec_cmd_line(compiler_ctx_t *cc)
                 lang_free_jit_code(cc, code);
             }
 
+            if (track_prog)
+            {
+                lang_prog_stmt_done(cc, code_size);
+            }
+
             if (aborted && !cc->pmt_fn)
             {
                 break;
@@ -850,6 +1319,16 @@ void exec_cmd_line(compiler_ctx_t *cc)
                 }
             }
         }
+        else if (track_prog)
+        {
+            lang_prog_maybe_yield(cc);
+        }
+    }
+
+    if (track_prog)
+    {
+        bool had_err = (cc->total_error_cnt > 0 || cc->error_cnt > 0);
+        _lang_prog_end(cc, &saved_prog, had_err);
     }
 }
 
@@ -870,10 +1349,194 @@ i32 compiler_entry(void *task, char *source, char *filename)
     cc->abort_on_error = true;
     bool aborted = _run_with_jit_abort(_call_exec_cmd_line, cc, (0));
 
+    if (aborted && cc->prog_active)
+    {
+        _lang_prog_end(cc, (0), true);
+    }
+
     i32 rc = (aborted || cc->total_error_cnt > 0 || cc->error_cnt > 0) ? -1 : 0;
     compiler_ctx_del(cc);
     return rc;
 }
+
+/* ==================================================================== */
+/* lang_compile_file -- unified FPFS loader + optional verbose progress */
+/* ==================================================================== */
+
+typedef struct {
+    char     last_file[64];
+    uint64_t last_print_us;
+} lang_cli_prog_state_t;
+
+static int32_t _lang_cli_verbose_cb(uint32_t hook_id, void *payload, void *ctx)
+{
+    (void)hook_id;
+    const lang_progress_t *p = (const lang_progress_t *)payload;
+    lang_cli_prog_state_t *st = (lang_cli_prog_state_t *)ctx;
+    if (!p || !st)
+    {
+        return HOOK_CONTINUE;
+    }
+    if (p->phase == LANG_PHASE_DONE)
+    {
+        return HOOK_CONTINUE;
+    }
+
+    bool file_changed = (strcmp(st->last_file, p->cur_file) != 0);
+    if (!file_changed && (p->elapsed_us - st->last_print_us) < 120000ULL)
+    {
+        return HOOK_CONTINUE;
+    }
+
+    _prog_copy_str(st->last_file, sizeof(st->last_file), p->cur_file);
+    st->last_print_us = p->elapsed_us;
+
+    u32 pct = p->pct_permille / 10u;
+    u32 kb  = (p->code_bytes + 1023u) / 1024u;
+    u32 ms  = (u32)(p->elapsed_us / 1000ULL);
+    cprintf(COL_CYAN, "  [%3u%%] %s (%u files, %u fns, %u KB, %u ms)\n",
+            pct, p->cur_file, p->files_done, p->funcs_done, kb, ms);
+    return HOOK_CONTINUE;
+}
+
+i32 lang_compile_file(const char *path, u32 cf_flags)
+{
+    bool show_banner = (cf_flags & LANG_CF_BANNER) != 0u;
+    bool verbose     = (cf_flags & LANG_CF_VERBOSE) != 0u;
+
+    if (!path || !path[0])
+    {
+        if (show_banner)
+        {
+            cprintf(COL_RED, "load: no path\n");
+        }
+        return -1;
+    }
+
+    fpfs_dirent_t ent;
+    task_t *me = task_current();
+    uint32_t cwd_lba  = me ? me->cwd_lba  : 0u;
+    uint32_t cwd_secs = me ? me->cwd_secs : 0u;
+
+    if (fpfs_resolve_path(path, cwd_lba, cwd_secs, &ent) < 0)
+    {
+        if (show_banner)
+        {
+            cprintf(COL_RED, "load: '%s' not found\n", path);
+        }
+        else
+        {
+            dbg_printf("LANG: '%s' not found\r\n", path);
+        }
+        return -1;
+    }
+    if ((ent.flags & FPFS_FLAG_DIR) || ent.size == 0u)
+    {
+        if (show_banner)
+        {
+            cprintf(COL_RED, "load: bad file or size %u\n", ent.size);
+        }
+        else
+        {
+            dbg_printf("LANG: bad file '%s' (size=%u)\r\n", path, ent.size);
+        }
+        return -1;
+    }
+
+    char *buf = (char *)malloc(ent.size + 1u);
+    if (!buf)
+    {
+        if (show_banner)
+        {
+            cprintf(COL_RED, "load: OOM\n");
+        }
+        else
+        {
+            dbg_printf("LANG: OOM loading '%s'\r\n", path);
+        }
+        return -1;
+    }
+
+    if (fpfs_read(&ent, buf, ent.size) < 0)
+    {
+        free(buf);
+        if (show_banner)
+        {
+            cprintf(COL_RED, "load: read error\n");
+        }
+        else
+        {
+            dbg_printf("LANG: read error '%s'\r\n", path);
+        }
+        return -1;
+    }
+    buf[ent.size] = '\0';
+
+    dbg_printf("LOAD: compiling '%s' (%u bytes)\r\n", path, ent.size);
+
+    lang_cli_prog_state_t cli_st;
+    uint32_t verbose_handle = 0u;
+    if (verbose)
+    {
+        memset(&cli_st, 0, sizeof(cli_st));
+        verbose_handle = hook_on_tagged(HOOK_LANG_PROGRESS, _lang_cli_verbose_cb,
+                                        &cli_st, HOOK_F_TASK_LOCAL, 0, "lang_cli_verbose");
+    }
+
+    i32 rc = compiler_entry(me, buf, (char *)path);
+
+    if (verbose_handle != 0u)
+    {
+        hook_off(verbose_handle);
+    }
+
+    free(buf);
+
+    if (rc < 0)
+    {
+        if (show_banner)
+        {
+            cprintf(COL_RED, "load: FAILED '%s'\n", path);
+        }
+        else
+        {
+            dbg_printf("COMPILE: FAILED '%s'\r\n", path);
+        }
+        return -1;
+    }
+
+    if (show_banner)
+    {
+        if (verbose)
+        {
+            lang_progress_t fin;
+            if (lang_get_last_progress(&fin))
+            {
+                u32 kb = (fin.code_bytes + 1023u) / 1024u;
+                u32 ms = (u32)(fin.elapsed_us / 1000ULL);
+                cprintf(COL_GREEN, "load: OK '%s' (%u files, %u fns, %u KB JIT, %u ms)\n",
+                        path, fin.files_done, fin.funcs_done, kb, ms);
+            }
+            else
+            {
+                cprintf(COL_GREEN, "load: OK '%s'\n", path);
+            }
+        }
+        else
+        {
+            cprintf(COL_GREEN, "load: OK '%s'\n", path);
+        }
+    }
+    else
+    {
+        dbg_printf("COMPILE: OK '%s'\r\n", path);
+    }
+    return 0;
+}
+
+MOSL_EXPORT_SIG(lang_compile_file,      "(str path, u32 flags = 0) -> i32");
+MOSL_EXPORT_SIG(lang_get_progress,      "(ptr out) -> i32");
+MOSL_EXPORT_SIG(lang_get_last_progress, "(ptr out) -> i32");
 
 /* ==================================================================== */
 /* lang_forget -- remove a named symbol from current task's table       */

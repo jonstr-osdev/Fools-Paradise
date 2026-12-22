@@ -1,0 +1,617 @@
+/*************************************************************************************//*
+/
+/  Sea 3D Survival Kit — Deterministic Weather, Spawn & Event Director
+/   - Data-driven weather_def_t (up to 8 states), spawn_rule_t (32), event_rule_t (32)
+/   - Driven purely by sea::clock_t and sea/procgen.mosl (zero ad-hoc PRNGs)
+/   - Handles weighted weather cycling, midday/night gating, biome bitmasks,
+/     filter-band gating, per-rule cooldowns, and dynamic noise-heat threat scaling
+/   - Versioned binary round-trip persistence directly into sea::save_doc_t blobs
+/   - 100% genre-agnostic Layer 2 kit; zero game-specific strings or IDs
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_SEA_KIT_DIRECTOR
+#define MOSL_SEA_KIT_DIRECTOR
+
+#include "/lib/c/all.mosl"
+#include "/lib/math.mosl"
+#include "/lib/sea/procgen.mosl"
+#include "/lib/sea/sky.mosl"
+#include "/lib/sea/save_io.mosl"
+
+#define KIT_WEATHER_MAX       8
+#define KIT_SPAWN_RULE_MAX    32
+#define KIT_EVENT_RULE_MAX    32
+#define KIT_BIOME_MASK_ALL    0xFFFFFFFF
+
+#define KIT_DIR_BLOB_MAGIC    0x4B444952
+#define KIT_DIR_BLOB_VER      1
+
+namespace sea
+{
+
+struct weather_def_t
+{
+    u32 id;
+    u8  name[24];
+    f32 fog_mult;
+    f32 vis_mult;
+    f32 sound_mask;
+    f32 radio_static_add;
+    f32 stamina_regen_mult;
+    u32 palette_id;
+    f32 weight;
+    u32 min_day;
+    u8  midday_only;
+    u8  is_hazard;
+    u16 _pad;
+    f32 min_dur_min;
+    f32 max_dur_min;
+};
+
+struct spawn_rule_t
+{
+    u32 id;
+    u32 tier;
+    u32 min_day;
+    u32 biome_mask;
+    f32 min_dist;
+    f32 weight;
+    f32 cooldown_sec;
+    u8  night_only;
+    u8  hazard_weather_only;
+    u16 _pad;
+    f32 cooldown_rem;
+};
+
+struct event_rule_t
+{
+    u32 id;
+    u32 min_day;
+    u32 biome_mask;
+    u8  max_filter_band;
+    u8  night_only;
+    u16 _pad;
+    f32 min_dist;
+    f32 weight;
+    f32 cooldown_sec;
+    f32 cooldown_rem;
+};
+
+struct kit_director_t
+{
+    u64           world_seed;
+    rng_t         rng;
+    weather_def_t weathers[KIT_WEATHER_MAX];
+    u32           weather_count;
+    spawn_rule_t  spawns[KIT_SPAWN_RULE_MAX];
+    u32           spawn_count;
+    event_rule_t  events[KIT_EVENT_RULE_MAX];
+    u32           event_count;
+    u32           cur_weather_idx;
+    u32           prev_weather_idx;
+    f32           weather_rem_min;
+    f32           weather_blend_t;
+    f32           threat_level;
+    f32           noise_heat;
+};
+
+struct _kit_dir_save_t
+{
+    u32   magic;
+    u32   version;
+    u64   world_seed;
+    rng_t rng;
+    u32   cur_weather_idx;
+    u32   prev_weather_idx;
+    f32   weather_rem_min;
+    f32   weather_blend_t;
+    f32   threat_level;
+    f32   noise_heat;
+    f32   spawn_cd[KIT_SPAWN_RULE_MAX];
+    f32   event_cd[KIT_EVENT_RULE_MAX];
+};
+
+/* ---- Lifecycle & Registration ---- */
+
+//# Initialize a deterministic weather/spawn/event director from world_seed.
+void director_init(kit_director_t *d, u64 world_seed)
+{
+    if (!d)
+    {
+        return;
+    }
+    c::memset((u8 *)d, 0, sizeof(kit_director_t));
+    d->world_seed      = world_seed;
+    d->weather_blend_t = 1.0f;
+    rng_seed(&d->rng, world_seed, 0xD12EC702);
+}
+
+//# Register a weather state definition (up to KIT_WEATHER_MAX = 8).
+bool director_add_weather(kit_director_t *d, weather_def_t *def)
+{
+    if (!d || !def || d->weather_count >= KIT_WEATHER_MAX)
+    {
+        return false;
+    }
+    weather_def_t clean = *def;
+    if (clean.name[0] == 0)
+    {
+        _copy_str_n(&clean.name[0], 24, "Weather");
+    }
+    if (clean.fog_mult <= 0.0f)
+    {
+        clean.fog_mult = 1.0f;
+    }
+    if (clean.vis_mult <= 0.0f)
+    {
+        clean.vis_mult = 1.0f;
+    }
+    if (clean.stamina_regen_mult <= 0.0f)
+    {
+        clean.stamina_regen_mult = 1.0f;
+    }
+    if (clean.min_dur_min <= 0.0f)
+    {
+        clean.min_dur_min = 60.0f;
+    }
+    if (clean.max_dur_min < clean.min_dur_min)
+    {
+        clean.max_dur_min = clean.min_dur_min;
+    }
+
+    u32 idx = d->weather_count;
+    d->weathers[idx] = clean;
+    d->weather_count++;
+    if (idx == 0)
+    {
+        d->cur_weather_idx  = 0;
+        d->prev_weather_idx = 0;
+        d->weather_rem_min  = clean.min_dur_min;
+        d->weather_blend_t  = 1.0f;
+    }
+    return true;
+}
+
+//# Register a weighted spawn rule (up to KIT_SPAWN_RULE_MAX = 32).
+bool director_add_spawn(kit_director_t *d, spawn_rule_t *rule)
+{
+    if (!d || !rule || rule->id == 0 || d->spawn_count >= KIT_SPAWN_RULE_MAX)
+    {
+        return false;
+    }
+    spawn_rule_t clean = *rule;
+    if (clean.biome_mask == 0)
+    {
+        clean.biome_mask = KIT_BIOME_MASK_ALL;
+    }
+    clean.cooldown_rem = 0.0f;
+    d->spawns[d->spawn_count] = clean;
+    d->spawn_count++;
+    return true;
+}
+
+//# Register a weighted anomaly/world event rule (up to KIT_EVENT_RULE_MAX = 32).
+bool director_add_event(kit_director_t *d, event_rule_t *rule)
+{
+    if (!d || !rule || rule->id == 0 || d->event_count >= KIT_EVENT_RULE_MAX)
+    {
+        return false;
+    }
+    event_rule_t clean = *rule;
+    if (clean.biome_mask == 0)
+    {
+        clean.biome_mask = KIT_BIOME_MASK_ALL;
+    }
+    clean.cooldown_rem = 0.0f;
+    d->events[d->event_count] = clean;
+    d->event_count++;
+    return true;
+}
+
+/* ---- Weather, Threat & Weighted Scheduling ---- */
+
+//# Return pointer to the currently active weather_def_t, or null if none registered.
+weather_def_t *director_cur_weather(kit_director_t *d)
+{
+    if (!d || d->weather_count == 0 || d->cur_weather_idx >= d->weather_count)
+    {
+        return (weather_def_t *)(0);
+    }
+    return &d->weathers[d->cur_weather_idx];
+}
+
+//# Manually override the active weather state by weather_def_t.id for dur_min game minutes.
+bool director_set_weather(kit_director_t *d, u32 weather_id, f32 dur_min)
+{
+    if (!d || d->weather_count == 0)
+    {
+        return false;
+    }
+    for (u32 i = 0; i < d->weather_count; i++)
+    {
+        if (d->weathers[i].id == weather_id)
+        {
+            d->prev_weather_idx = d->cur_weather_idx;
+            d->cur_weather_idx  = i;
+            d->weather_rem_min  = (dur_min > 0.0f) ? dur_min : d->weathers[i].min_dur_min;
+            d->weather_blend_t  = 0.0f;
+            return true;
+        }
+    }
+    return false;
+}
+
+//# Add immediate noise/activity heat (0..1) that raises threat_level and decays over time.
+void director_add_heat(kit_director_t *d, f32 amount)
+{
+    if (!d || amount <= 0.0f)
+    {
+        return;
+    }
+    d->noise_heat = clamp_f32(d->noise_heat + amount, 0.0f, 1.0f);
+}
+
+bool _dir_pick_next_weather(kit_director_t *d, clock_t *clk)
+{
+    if (!d || d->weather_count == 0)
+    {
+        return false;
+    }
+    u32 day  = clk ? clk->day : 1;
+    u32 hour = clk ? clock_hour(clk) : 12;
+
+    f32 wsum = 0.0f;
+    for (u32 i = 0; i < d->weather_count; i++)
+    {
+        weather_def_t *w = &d->weathers[i];
+        if (w->weight <= 0.0f || day < w->min_day)
+        {
+            continue;
+        }
+        if (w->midday_only != 0 && (hour < 10 || hour > 15))
+        {
+            continue;
+        }
+        wsum = wsum + w->weight;
+    }
+
+    u32 chosen = 0;
+    if (wsum > 0.0f)
+    {
+        f32 pick = rng_f32(&d->rng) * wsum;
+        f32 acc  = 0.0f;
+        for (u32 i = 0; i < d->weather_count; i++)
+        {
+            weather_def_t *w = &d->weathers[i];
+            if (w->weight <= 0.0f || day < w->min_day)
+            {
+                continue;
+            }
+            if (w->midday_only != 0 && (hour < 10 || hour > 15))
+            {
+                continue;
+            }
+            acc = acc + w->weight;
+            chosen = i;
+            if (pick <= acc)
+            {
+                break;
+            }
+        }
+    }
+
+    d->prev_weather_idx = d->cur_weather_idx;
+    d->cur_weather_idx  = chosen;
+    d->weather_rem_min  = rng_range_f32(&d->rng,
+                                        d->weathers[chosen].min_dur_min,
+                                        d->weathers[chosen].max_dur_min);
+    d->weather_blend_t  = 0.0f;
+    return true;
+}
+
+//# Advance cooldowns, noise heat decay, weather timer, and computed threat_level.
+//# Returns true if a weather transition occurred during this update.
+bool director_update(kit_director_t *d, f32 dt_sec, clock_t *clk)
+{
+    if (!d || dt_sec <= 0.0f)
+    {
+        return false;
+    }
+
+    for (u32 i = 0; i < d->spawn_count; i++)
+    {
+        if (d->spawns[i].cooldown_rem > 0.0f)
+        {
+            d->spawns[i].cooldown_rem = d->spawns[i].cooldown_rem - dt_sec;
+            if (d->spawns[i].cooldown_rem < 0.0f)
+            {
+                d->spawns[i].cooldown_rem = 0.0f;
+            }
+        }
+    }
+    for (u32 i = 0; i < d->event_count; i++)
+    {
+        if (d->events[i].cooldown_rem > 0.0f)
+        {
+            d->events[i].cooldown_rem = d->events[i].cooldown_rem - dt_sec;
+            if (d->events[i].cooldown_rem < 0.0f)
+            {
+                d->events[i].cooldown_rem = 0.0f;
+            }
+        }
+    }
+
+    if (d->noise_heat > 0.0f)
+    {
+        d->noise_heat = clamp_f32(d->noise_heat - dt_sec * 0.03f, 0.0f, 1.0f);
+    }
+
+    if (d->weather_blend_t < 1.0f)
+    {
+        d->weather_blend_t = clamp_f32(d->weather_blend_t + dt_sec * 0.125f, 0.0f, 1.0f);
+    }
+
+    bool changed = false;
+    f32 tscale = clk ? clk->time_scale : 1.0f;
+    if (d->weather_count > 0 && tscale > 0.0f)
+    {
+        d->weather_rem_min = d->weather_rem_min - dt_sec * tscale;
+        if (d->weather_rem_min <= 0.0f)
+        {
+            changed = _dir_pick_next_weather(d, clk);
+        }
+    }
+
+    /* Update normalized threat_level from day escalation, night, hazard weather, and noise heat */
+    u32 day    = (clk && clk->day > 0) ? clk->day : 1;
+    bool night = clk ? clock_is_night(clk) : false;
+    f32 day_t  = clamp_f32((f32)(day - 1) * 0.08f, 0.0f, 0.45f);
+    f32 ngt_t  = night ? 0.25f : 0.0f;
+    f32 haz_t  = 0.0f;
+    weather_def_t *cw = director_cur_weather(d);
+    if (cw && cw->is_hazard != 0)
+    {
+        haz_t = 0.25f;
+    }
+    d->threat_level = clamp_f32(0.10f + day_t + ngt_t + haz_t + d->noise_heat * 0.35f, 0.0f, 1.0f);
+
+    return changed;
+}
+
+//# Roll a weighted eligible spawn rule for current clock, distance, biome, and weather hazard.
+//# Starts the selected rule's cooldown and returns rule->id (or 0 if none eligible).
+u32 director_roll_spawn(kit_director_t *d, clock_t *clk, f32 dist_from_origin,
+                        u32 biome_id, bool hazard_weather = false)
+{
+    if (!d || d->spawn_count == 0)
+    {
+        return 0;
+    }
+    u32 day    = clk ? clk->day : 1;
+    bool night = clk ? clock_is_night(clk) : false;
+    u32 bbit   = (biome_id < 32) ? ((u32)1 << biome_id) : 0;
+
+    weather_def_t *cw = director_cur_weather(d);
+    bool is_haz = hazard_weather || (cw != (weather_def_t *)(0) && cw->is_hazard != 0);
+
+    f32 wsum = 0.0f;
+    for (u32 i = 0; i < d->spawn_count; i++)
+    {
+        spawn_rule_t *r = &d->spawns[i];
+        if (r->weight <= 0.0f || r->cooldown_rem > 0.0f)
+        {
+            continue;
+        }
+        if (day < r->min_day || dist_from_origin < r->min_dist)
+        {
+            continue;
+        }
+        if (bbit != 0 && (r->biome_mask & bbit) == 0)
+        {
+            continue;
+        }
+        if (r->night_only != 0 && !night && !is_haz)
+        {
+            continue;
+        }
+        if (r->hazard_weather_only != 0 && !is_haz)
+        {
+            continue;
+        }
+        wsum = wsum + r->weight;
+    }
+
+    if (wsum <= 0.0f)
+    {
+        return 0;
+    }
+
+    f32 pick = rng_f32(&d->rng) * wsum;
+    f32 acc  = 0.0f;
+    for (u32 i = 0; i < d->spawn_count; i++)
+    {
+        spawn_rule_t *r = &d->spawns[i];
+        if (r->weight <= 0.0f || r->cooldown_rem > 0.0f)
+        {
+            continue;
+        }
+        if (day < r->min_day || dist_from_origin < r->min_dist)
+        {
+            continue;
+        }
+        if (bbit != 0 && (r->biome_mask & bbit) == 0)
+        {
+            continue;
+        }
+        if (r->night_only != 0 && !night && !is_haz)
+        {
+            continue;
+        }
+        if (r->hazard_weather_only != 0 && !is_haz)
+        {
+            continue;
+        }
+        acc = acc + r->weight;
+        if (pick <= acc)
+        {
+            r->cooldown_rem = r->cooldown_sec;
+            return r->id;
+        }
+    }
+    return 0;
+}
+
+//# Roll a weighted eligible event rule gated by day, distance, biome, night, and filter_band.
+//# Starts the selected rule's cooldown and returns rule->id (or 0 if none eligible).
+u32 director_roll_event(kit_director_t *d, clock_t *clk, f32 dist_from_origin,
+                        u32 biome_id, u32 filter_band = 2)
+{
+    if (!d || d->event_count == 0)
+    {
+        return 0;
+    }
+    u32 day    = clk ? clk->day : 1;
+    bool night = clk ? clock_is_night(clk) : false;
+    u32 bbit   = (biome_id < 32) ? ((u32)1 << biome_id) : 0;
+
+    f32 wsum = 0.0f;
+    for (u32 i = 0; i < d->event_count; i++)
+    {
+        event_rule_t *r = &d->events[i];
+        if (r->weight <= 0.0f || r->cooldown_rem > 0.0f)
+        {
+            continue;
+        }
+        if (day < r->min_day || dist_from_origin < r->min_dist)
+        {
+            continue;
+        }
+        if (bbit != 0 && (r->biome_mask & bbit) == 0)
+        {
+            continue;
+        }
+        if (r->night_only != 0 && !night)
+        {
+            continue;
+        }
+        if (filter_band > (u32)r->max_filter_band)
+        {
+            continue;
+        }
+        wsum = wsum + r->weight;
+    }
+
+    if (wsum <= 0.0f)
+    {
+        return 0;
+    }
+
+    f32 pick = rng_f32(&d->rng) * wsum;
+    f32 acc  = 0.0f;
+    for (u32 i = 0; i < d->event_count; i++)
+    {
+        event_rule_t *r = &d->events[i];
+        if (r->weight <= 0.0f || r->cooldown_rem > 0.0f)
+        {
+            continue;
+        }
+        if (day < r->min_day || dist_from_origin < r->min_dist)
+        {
+            continue;
+        }
+        if (bbit != 0 && (r->biome_mask & bbit) == 0)
+        {
+            continue;
+        }
+        if (r->night_only != 0 && !night)
+        {
+            continue;
+        }
+        if (filter_band > (u32)r->max_filter_band)
+        {
+            continue;
+        }
+        acc = acc + r->weight;
+        if (pick <= acc)
+        {
+            r->cooldown_rem = r->cooldown_sec;
+            return r->id;
+        }
+    }
+    return 0;
+}
+
+/* ---- save_doc_t Binary Blob Round-Trip ---- */
+
+//# Serialize kit_director_t runtime state (RNG, weather timers, heat, cooldowns) into save_doc_t.
+bool director_save_blob(kit_director_t *d, save_doc_t *doc, u8 *blob_name = "kit_dir")
+{
+    if (!d || !doc || !blob_name || blob_name[0] == 0)
+    {
+        return false;
+    }
+    _kit_dir_save_t rec;
+    c::memset((u8 *)&rec, 0, sizeof(_kit_dir_save_t));
+    rec.magic            = KIT_DIR_BLOB_MAGIC;
+    rec.version          = KIT_DIR_BLOB_VER;
+    rec.world_seed       = d->world_seed;
+    rec.rng              = d->rng;
+    rec.cur_weather_idx  = d->cur_weather_idx;
+    rec.prev_weather_idx = d->prev_weather_idx;
+    rec.weather_rem_min  = d->weather_rem_min;
+    rec.weather_blend_t  = d->weather_blend_t;
+    rec.threat_level     = d->threat_level;
+    rec.noise_heat       = d->noise_heat;
+    for (u32 i = 0; i < KIT_SPAWN_RULE_MAX; i++)
+    {
+        rec.spawn_cd[i] = d->spawns[i].cooldown_rem;
+    }
+    for (u32 i = 0; i < KIT_EVENT_RULE_MAX; i++)
+    {
+        rec.event_cd[i] = d->events[i].cooldown_rem;
+    }
+    return save_set_blob(doc, blob_name, (u8 *)&rec, (u32)sizeof(_kit_dir_save_t));
+}
+
+//# Restore kit_director_t runtime state from save_doc_t (rules/weathers must be registered first).
+bool director_load_blob(kit_director_t *d, save_doc_t *doc, u8 *blob_name = "kit_dir")
+{
+    if (!d || !doc || !blob_name || blob_name[0] == 0)
+    {
+        return false;
+    }
+    u32 bsz = 0;
+    u8 *raw = save_get_blob(doc, blob_name, &bsz);
+    if (!raw || bsz != (u32)sizeof(_kit_dir_save_t))
+    {
+        return false;
+    }
+    _kit_dir_save_t rec;
+    c::memcpy((u8 *)&rec, raw, sizeof(_kit_dir_save_t));
+    if (rec.magic != KIT_DIR_BLOB_MAGIC || rec.version != KIT_DIR_BLOB_VER)
+    {
+        return false;
+    }
+    d->world_seed      = rec.world_seed;
+    d->rng             = rec.rng;
+    d->cur_weather_idx = (rec.cur_weather_idx < d->weather_count) ? rec.cur_weather_idx : 0;
+    d->prev_weather_idx = (rec.prev_weather_idx < d->weather_count) ? rec.prev_weather_idx : 0;
+    d->weather_rem_min = rec.weather_rem_min;
+    d->weather_blend_t = clamp_f32(rec.weather_blend_t, 0.0f, 1.0f);
+    d->threat_level    = clamp_f32(rec.threat_level, 0.0f, 1.0f);
+    d->noise_heat      = clamp_f32(rec.noise_heat, 0.0f, 1.0f);
+    for (u32 i = 0; i < d->spawn_count; i++)
+    {
+        d->spawns[i].cooldown_rem = rec.spawn_cd[i];
+    }
+    for (u32 i = 0; i < d->event_count; i++)
+    {
+        d->events[i].cooldown_rem = rec.event_cd[i];
+    }
+    return true;
+}
+
+} // namespace sea
+
+#endif

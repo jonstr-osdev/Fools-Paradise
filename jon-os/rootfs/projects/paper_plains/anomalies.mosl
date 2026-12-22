@@ -1,0 +1,1096 @@
+/*************************************************************************************//*
+/
+/  PAPER PLAINS — Slice 7 Cross-Reality Anomaly Deck, AM/FM Radio & Raw Confessional Lore
+/   - Fixed-capacity anomaly pool (PP_MAX_ANOMALIES = 16, zero per-frame heap churn)
+/   - 6 Signature Cross-Reality Anomalies:
+/       1. Ringing Payphones / Landlines (hold-music coordinates vs uncanny <Name> call)
+/       2. Unplugged Ghost CRT Broadcasts (cheery 90s ads & backpack-reading announcer)
+/       3. Low-Lucidity Red Seam Shortcut Doors (<35 Lucidity teleport & Ending 6 gateway)
+/       4. Collapsing "Everyone Is Back" Cardboard Mirages (snaps flat < 14m)
+/       5. Pebble/Bolt-Testable Paper-Vortex Pockets (pebble discharges 10s safe salvage lane)
+/       6. Rare Raw Confessional Poems & Cassette Tapes (4 fragments + real poem_creek_cabin.txt)
+/   - Full Interactive Handheld Radio AM/FM Dial ([Q] + Mouse Wheel / [ ] / Band Toggle)
+/     built cleanly on Layer 2 /lib/sea/kit/radio.mosl (including 3:00 AM Secret AM 1040)
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_PP_ANOMALIES
+#define MOSL_PP_ANOMALIES
+
+#include "/lib/sea/sea.mosl"
+#include "/lib/sea/kit/radio.mosl"
+#include "/projects/paper_plains/manifest.mosl"
+#include "/projects/paper_plains/world.mosl"
+#include "/projects/paper_plains/survival.mosl"
+
+#define PP_MAX_ANOMALIES      16
+#define PP_MAX_POEMS          4
+
+#define PP_ANOM_NONE          0
+#define PP_ANOM_PAYPHONE      1
+#define PP_ANOM_GHOST_TV      2
+#define PP_ANOM_RED_DOOR      3
+#define PP_ANOM_MIRAGE        4
+#define PP_ANOM_VORTEX        5
+#define PP_ANOM_CONFESSIONAL  6
+
+#define PP_STATION_LOCAL_947  1
+#define PP_STATION_SEAM_1040  2
+#define PP_STATION_TOWER_1015 3
+#define PP_STATION_GHOST_1063 4
+#define PP_STATION_ECLIPSE_680 5
+#define PP_STATION_CURATOR_1210 6
+
+namespace pp
+{
+
+struct pp_anomaly_t
+{
+    u8         active;
+    u8         kind;
+    u8         resolved;       /* 1 if looted/collapsed/read */
+    u8         variant;        /* sub-variant or poem index 0..3 */
+    u8         visible_now;    /* 0 for Low-Lucidity hidden Red Seam doors when Clear */
+    u8         loot_mask;      /* partial-loot bitmask for Payphone / Paper-Vortex drops */
+    u8         _pad[2];
+    u64        ent_h;
+    u64        extra_ent_h;
+    vec3_f32_t world_pos;
+    vec3_f32_t dest_pos;       /* teleport target for PP_ANOM_RED_DOOR */
+    f32        discharged_sec; /* >0 when Paper-Vortex was probed safe with a pebble */
+    f32        ring_timer;
+    u8         label[40];
+};
+
+struct pp_anomalies_t
+{
+    pp_anomaly_t slots[PP_MAX_ANOMALIES];
+    u32          count;
+
+    u32          poems_found_mask; /* bitmask 0..3 for the 4 raw confessional fragments */
+    u32          clues_found;
+    bool         secret_3am_tuned;
+    bool         red_door_ending_ready;
+
+    u32          phones_answered;
+    u32          mirages_collapsed;
+    u32          vortexes_probed;
+    u32          vortex_flings;
+    u32          seam_teleports;
+
+    f32          radio_ping_accum;
+    bool         radio_ui_open;
+    u8           last_broadcast[160];
+    u8           poem_texts[PP_MAX_POEMS][384];
+    u8           poem_titles[PP_MAX_POEMS][48];
+};
+
+/* ---- Raw Confessional Fragment Catalog ---- */
+
+void _ppa_init_poems(pp_anomalies_t *an, pp_assets_t *pa)
+{
+    sea::_copy_str_n(&an->poem_titles[0][0], 48, "Creek Cabin Notebook");
+    sea::_copy_str_n(&an->poem_texts[0][0], 384,
+                     (pa && pa->txt_poem[0] != 0)
+                     ? &pa->txt_poem[0]
+                     : "You turn eighteen and the whole town quietly steps back a foot to watch if you can breathe on your own. Maybe the sky did not break today. Maybe we just stopped pretending it was soft.");
+
+    sea::_copy_str_n(&an->poem_titles[1][0], 48, "Yearbook Cassette (Side B)");
+    sea::_copy_str_n(&an->poem_texts[1][0], 384,
+                     "Everyone signed the back page with 'stay cool' and 'never change' because nobody wants to admit how fast the hallways empty out after June. The fluorescent hum never stops, even when the lights are off.");
+
+    sea::_copy_str_n(&an->poem_titles[2][0], 48, "Overpass Glovebox Tape");
+    sea::_copy_str_n(&an->poem_texts[2][0], 384,
+                     "Cold rain on a windshield at 2 AM is louder than any siren. I drove past the county line twice just to see if the fields ended. They did not. The radio kept promising Saturday.");
+
+    sea::_copy_str_n(&an->poem_titles[3][0], 48, "Observatory Reel #4");
+    sea::_copy_str_n(&an->poem_texts[3][0], 384,
+                     "Do not confuse a preserve with mercy. They folded the lawns so neatly because something about leaving eighteen behind hurts enough to crack glass from the inside.");
+}
+
+/* ---- Full 6-Station Interactive AM/FM Radio Lineup ---- */
+
+//# Register the complete Paper Plains AM/FM station lineup onto kit_radio_t.
+void anomalies_register_radio_stations(sea::kit_radio_t *rad, pp_world_t *pw, pp_assets_t *pa)
+{
+    if (!rad)
+    {
+        return;
+    }
+    sea::radio_init(rad);
+    sea::radio_station_t st;
+
+    /* 1. FM 94.7 Local Saturday Outlook */
+    c::memset((u8 *)&st, 0, sizeof(sea::radio_station_t));
+    st.id = PP_STATION_LOCAL_947; st.band = KIT_BAND_FM; st.active = 1;
+    st.freq_khz = 94700.0f; st.bandwidth_khz = 180.0f;
+    sea::_copy_str_n(&st.label[0], 32, "FM 94.7 Local Saturday");
+    sea::_copy_str_n(&st.tts_text[0], 224,
+                     (pa && pa->txt_radio947[0] != 0)
+                     ? &pa->txt_radio947[0]
+                     : "FM 94.7... Saturday outlook remains clear, {name}. Keep blinds closed after seven.");
+    sea::radio_add_station(rad, &st);
+
+    /* 2. AM 1040 Secret 3:00 AM Seam Frequency (only audible 02:00-04:59 at Low Lucidity < 35!) */
+    c::memset((u8 *)&st, 0, sizeof(sea::radio_station_t));
+    st.id = PP_STATION_SEAM_1040; st.band = KIT_BAND_AM; st.active = 1;
+    st.freq_khz = 1040.0f; st.bandwidth_khz = 18.0f;
+    st.hour_min = 2; st.hour_max = 4;
+    st.min_filter_val = 0.0f; st.max_filter_val = 35.0f;
+    sea::_copy_str_n(&st.label[0], 32, "AM 1040 -- 3:00 AM Seam");
+    sea::_copy_str_n(&st.tts_text[0], 160,
+                     "Three AM, {name}. The solitary red door is open in the wheat. Step through on your own terms.");
+    sea::radio_add_station(rad, &st);
+
+    /* 3. FM 101.5 Hilltop Tower Directional Relay (activates once Radio Tower is switched on) */
+    c::memset((u8 *)&st, 0, sizeof(sea::radio_station_t));
+    st.id = PP_STATION_TOWER_1015; st.band = KIT_BAND_FM;
+    st.active = (pw && pw->radio_tower_active) ? 1 : 0;
+    st.freq_khz = 101500.0f; st.bandwidth_khz = 220.0f;
+    st.has_bearing = 1;
+    st.world_pos = pw ? pw->grad_hall_pos : vec3_f32(-960.0f, 1.0f, -1020.0f);
+    sea::_copy_str_n(&st.label[0], 32, "FM 101.5 Tower Ping");
+    sea::_copy_str_n(&st.tts_text[0], 160,
+                     "Directional relay active, {name}. Follow the stronger pulse toward the next landmark.");
+    sea::radio_add_station(rad, &st);
+
+    /* 4. FM 106.3 Ghost Commercial / Numbers Station */
+    c::memset((u8 *)&st, 0, sizeof(sea::radio_station_t));
+    st.id = PP_STATION_GHOST_1063; st.band = KIT_BAND_FM; st.active = 1;
+    st.freq_khz = 106300.0f; st.bandwidth_khz = 200.0f;
+    sea::_copy_str_n(&st.label[0], 32, "FM 106.3 Ghost Loop");
+    sea::_copy_str_n(&st.tts_text[0], 160,
+                     "EVERY SATURDAY GUARANTEED! Four... nine... zero... {name}, check the closet door when the ink rises.");
+    sea::radio_add_station(rad, &st);
+
+    /* 5. AM 680 Static Weather / Eclipse Warning Band */
+    c::memset((u8 *)&st, 0, sizeof(sea::radio_station_t));
+    st.id = PP_STATION_ECLIPSE_680; st.band = KIT_BAND_AM; st.active = 1;
+    st.freq_khz = 680.0f; st.bandwidth_khz = 24.0f;
+    sea::_copy_str_n(&st.label[0], 32, "AM 680 Sky Advisory");
+    sea::_copy_str_n(&st.tts_text[0], 160,
+                     "Sky aperture advisory. When midday turns violet, seek concrete roofs and kill all lights.");
+    sea::radio_add_station(rad, &st);
+
+    /* 6. AM 1210 Curator Archival Frequency */
+    c::memset((u8 *)&st, 0, sizeof(sea::radio_station_t));
+    st.id = PP_STATION_CURATOR_1210; st.band = KIT_BAND_AM; st.active = 1;
+    st.freq_khz = 1210.0f; st.bandwidth_khz = 20.0f;
+    sea::_copy_str_n(&st.label[0], 32, "AM 1210 Archive Line");
+    sea::_copy_str_n(&st.tts_text[0], 160,
+                     "Good evening, {name}. You do not have to sleep in the cold. Please remain still for cataloguing.");
+    sea::radio_add_station(rad, &st);
+}
+
+/* ---- Pool Helpers & Lifecycle ---- */
+
+i32 _ppa_add(pp_anomalies_t *an, sea::world_t *w, pp_world_t *pw, pp_assets_t *pa,
+             u8 kind, u8 variant, vec3_f32_t wpos, vec3_f32_t dest, u8 *label)
+{
+    if (!an || an->count >= PP_MAX_ANOMALIES)
+    {
+        return -1;
+    }
+    i32 idx = (i32)an->count;
+    pp_anomaly_t *s = &an->slots[idx];
+    c::memset((u8 *)s, 0, sizeof(pp_anomaly_t));
+    s->active      = 1;
+    s->kind        = kind;
+    s->variant     = variant;
+    s->world_pos   = wpos;
+    s->dest_pos    = dest;
+    s->visible_now = (kind == PP_ANOM_RED_DOOR) ? 0 : 1;
+    sea::_copy_str_n(&s->label[0], 40, label);
+    an->count++;
+
+    if (w && pw && pa)
+    {
+        vec3_f32_t lp = sea::chunks_global_to_local(&pw->cm, wpos);
+        if (kind == PP_ANOM_PAYPHONE)
+        {
+            s->ent_h = sea::spawn_asset(w, pa->m_payphone, 0, lp,
+                                        vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+            if (s->ent_h != 0)
+            {
+                sea::entity_t *pe = sea::entity_get(w, s->ent_h);
+                pe->flags = pe->flags | SEA_ENT_CAST_SHADOW;
+                sea::entity_set_collider(pe, SEA_COL_AABB,
+                                         vec3_f32(0.0f, 0.0f, 0.0f), false, SEA_LAYER_WORLD, SEA_LAYER_ALL);
+            }
+        }
+        else if (kind == PP_ANOM_GHOST_TV)
+        {
+            s->ent_h = sea::spawn_asset(w, pa->m_tv, 0, lp,
+                                        vec3_f32(0.0f, 0.6f, 0.0f), vec3_f32(0.95f, 0.95f, 0.95f), 0xFFFFFFFF);
+            if (s->ent_h != 0)
+            {
+                sea::entity_t *te = sea::entity_get(w, s->ent_h);
+                te->flags = te->flags | SEA_ENT_CAST_SHADOW;
+                sea::entity_set_emissive(te, 0.42f, 0.88f, 1.0f, 3.8f);
+                sea::entity_set_light(te, SEA_LIGHT_POINT, 0xFF78E4FF, 0.85f, 6.5f);
+            }
+        }
+        else if (kind == PP_ANOM_RED_DOOR)
+        {
+            s->ent_h = sea::spawn_asset(w, pa->m_cube, pa->t_wood, lp,
+                                        vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.25f, 2.3f, 0.16f), 0xFFCC2828);
+            if (s->ent_h != 0)
+            {
+                sea::entity_t *re = sea::entity_get(w, s->ent_h);
+                re->visible = 0;
+                re->flags   = re->flags | SEA_ENT_CAST_SHADOW;
+                sea::entity_set_emissive(re, 1.0f, 0.14f, 0.18f, 4.5f);
+            }
+        }
+        else if (kind == PP_ANOM_MIRAGE)
+        {
+            s->ent_h = sea::spawn_asset(w, pa->m_ent_flat, pa->t_fw_a, lp,
+                                        vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.15f, 1.15f, 1.15f), 0xFFFFF8E8);
+            if (s->ent_h != 0)
+            {
+                sea::entity_t *me = sea::entity_get(w, s->ent_h);
+                me->flags = me->flags | SEA_ENT_CAST_SHADOW;
+                sea::entity_set_blend(me, SEA_BLEND_CUTOUT, 255);
+                sea::entity_set_skel_anim(me, 0, 0.6f, true, true);
+            }
+            s->extra_ent_h = sea::spawn_asset(w, pa->m_ent_flat, pa->t_fw_back,
+                                              vec3_f32(lp.x + 2.2f, lp.y, lp.z - 0.8f),
+                                              vec3_f32(0.0f, PI_F32, 0.0f),
+                                              vec3_f32(1.15f, 1.15f, 1.15f), 0xFFF2E8D8);
+            if (s->extra_ent_h != 0)
+            {
+                sea::entity_t *ce = sea::entity_get(w, s->extra_ent_h);
+                ce->flags = ce->flags | SEA_ENT_CAST_SHADOW;
+                sea::entity_set_blend(ce, SEA_BLEND_CUTOUT, 255);
+                sea::entity_set_skel_anim(ce, 0, 0.6f, true, true);
+            }
+        }
+        else if (kind == PP_ANOM_VORTEX)
+        {
+            s->ent_h = sea::spawn_asset(w, pa->m_flyer, pa->t_flyer, vec3_f32(lp.x, lp.y + 1.3f, lp.z),
+                                        vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(2.2f, 2.2f, 2.2f), 0xFFF4ECDA);
+        }
+        else if (kind == PP_ANOM_CONFESSIONAL)
+        {
+            s->ent_h = sea::spawn_asset(w, pa->m_flyer, pa->t_flyer, vec3_f32(lp.x, lp.y + 0.55f, lp.z),
+                                        vec3_f32(0.2f, 0.0f, 0.0f), vec3_f32(0.9f, 0.9f, 0.9f), 0xFFFFE599);
+        }
+    }
+    return idx;
+}
+
+//# Initialize the cross-reality anomaly deck and seed world anomalies & confessional fragments.
+void anomalies_init(pp_anomalies_t *an, sea::world_t *w, pp_world_t *pw, pp_assets_t *pa)
+{
+    if (!an)
+    {
+        return;
+    }
+    c::memset((u8 *)an, 0, sizeof(pp_anomalies_t));
+    _ppa_init_poems(an, pa);
+
+    if (!pw)
+    {
+        return;
+    }
+    vec3_f32_t ho = pw->house_origin;
+
+    /* 1. Lone Highway Payphone (near cul-de-sac / highway junction, flush on ground) */
+    f32 p0y = sea::terrain_height_at(&pw->ter, -8.0f, -95.0f);
+    _ppa_add(an, w, pw, pa, PP_ANOM_PAYPHONE, 0,
+             vec3_f32(-8.0f, p0y, -95.0f), vec3_f32(0.0f, 0.0f, 0.0f),
+             "Ringing Highway Payphone");
+
+    /* 2. Strip Mall Payphone (uncanny TTS call variant, flush on ground) */
+    f32 p1y = sea::terrain_height_at(&pw->ter, PP_STRIP_MALL_X - 5.2f, PP_STRIP_MALL_Z + 1.2f);
+    _ppa_add(an, w, pw, pa, PP_ANOM_PAYPHONE, 1,
+             vec3_f32(PP_STRIP_MALL_X - 5.2f, p1y, PP_STRIP_MALL_Z + 1.2f), vec3_f32(0.0f, 0.0f, 0.0f),
+             "Ringing Strip Mall Payphone");
+
+    /* 3. Unplugged Ghost CRT Broadcast (seated flush atop living-room wooden TV console at ho.y+0.85) */
+    _ppa_add(an, w, pw, pa, PP_ANOM_GHOST_TV, 0,
+             vec3_f32(ho.x - 2.8f, ho.y + 0.85f, ho.z + 1.4f), vec3_f32(0.0f, 0.0f, 0.0f),
+             "Unplugged Living-Room CRT");
+
+    /* 4. Low-Lucidity Red Seam Shortcut Door (Origin House north alcove -> Wheat Shed 600m out) */
+    f32 wsy = sea::terrain_height_at(&pw->ter, 280.0f, -540.0f);
+    _ppa_add(an, w, pw, pa, PP_ANOM_RED_DOOR, 0,
+             vec3_f32(ho.x + 2.4f, ho.y + 1.45f, ho.z - 3.78f),
+             vec3_f32(280.0f, wsy + 0.2f, -540.0f),
+             "Red Seam Shortcut Door");
+
+    /* 5. Solitary Red Door in the Wheat (Ending 6 Gateway when 3:00 AM AM-1040 + Poems found!) */
+    f32 r6y = sea::terrain_height_at(&pw->ter, 160.0f, -340.0f);
+    _ppa_add(an, w, pw, pa, PP_ANOM_RED_DOOR, 1,
+             vec3_f32(160.0f, r6y + 1.15f, -340.0f),
+             vec3_f32(160.0f, r6y + 1.15f, -340.0f),
+             "Solitary Red Door in the Wheat");
+
+    /* 6. "Everyone Is Back" Cardboard Mirage on the Paper Plains (flush on terrain) */
+    f32 my = sea::terrain_height_at(&pw->ter, 95.0f, -170.0f);
+    _ppa_add(an, w, pw, pa, PP_ANOM_MIRAGE, 0,
+             vec3_f32(95.0f, my, -170.0f), vec3_f32(0.0f, 0.0f, 0.0f),
+             "Sunlit Street Mirage");
+
+    /* 7. Pebble-Testable Paper-Vortex Pocket guarding pristine HV ammo & weapon parts */
+    f32 vy = sea::terrain_height_at(&pw->ter, -64.0f, -180.0f);
+    _ppa_add(an, w, pw, pa, PP_ANOM_VORTEX, 0,
+             vec3_f32(-64.0f, vy, -180.0f), vec3_f32(0.0f, 0.0f, 0.0f),
+             "Swirling Paper-Vortex Cache");
+
+    /* 8-11. Four Raw Confessional Poems / Cassette Tapes */
+    f32 c0y = sea::terrain_height_at(&pw->ter, -180.0f, 120.0f);
+    _ppa_add(an, w, pw, pa, PP_ANOM_CONFESSIONAL, 0,
+             vec3_f32(-180.0f, c0y, 120.0f), vec3_f32(0.0f, 0.0f, 0.0f),
+             "Crumpled Creek Cabin Notebook");
+
+    _ppa_add(an, w, pw, pa, PP_ANOM_CONFESSIONAL, 1,
+             vec3_f32(PP_GRAD_HALL_X + 1.8f, pw->grad_hall_pos.y + 0.30f, PP_GRAD_HALL_Z - 4.5f),
+             vec3_f32(0.0f, 0.0f, 0.0f),
+             "Yearbook Cassette Tape");
+
+    f32 c2y = sea::terrain_height_at(&pw->ter, -4.5f, PP_HIGHWAY_OVERPASS_Z + 2.5f);
+    _ppa_add(an, w, pw, pa, PP_ANOM_CONFESSIONAL, 2,
+             vec3_f32(-4.5f, c2y, PP_HIGHWAY_OVERPASS_Z + 2.5f),
+             vec3_f32(0.0f, 0.0f, 0.0f),
+             "Glovebox Cassette Tape");
+
+    f32 c3y = sea::terrain_height_at(&pw->ter, PP_RADIO_TOWER_X + 2.0f, PP_RADIO_TOWER_Z - 3.0f);
+    _ppa_add(an, w, pw, pa, PP_ANOM_CONFESSIONAL, 3,
+             vec3_f32(PP_RADIO_TOWER_X + 2.0f, c3y, PP_RADIO_TOWER_Z - 3.0f),
+             vec3_f32(0.0f, 0.0f, 0.0f),
+             "Observatory Tape Reel #4");
+}
+
+//# Despawn all anomaly visual entities cleanly (zero leaks).
+void anomalies_shutdown(pp_anomalies_t *an, sea::world_t *w)
+{
+    if (!an)
+    {
+        return;
+    }
+    if (w)
+    {
+        for (u32 i = 0; i < an->count && i < PP_MAX_ANOMALIES; i++)
+        {
+            if (an->slots[i].ent_h != 0)
+            {
+                sea::despawn(w, an->slots[i].ent_h);
+                an->slots[i].ent_h = 0;
+            }
+            if (an->slots[i].extra_ent_h != 0)
+            {
+                sea::despawn(w, an->slots[i].extra_ent_h);
+                an->slots[i].extra_ent_h = 0;
+            }
+        }
+    }
+    an->count = 0;
+}
+
+//# Count how many distinct Raw Confessional Poems (0..4) have been uncovered.
+u32 anomalies_poem_count(pp_anomalies_t *an)
+{
+    if (!an)
+    {
+        return 0;
+    }
+    u32 cnt = 0;
+    for (u32 i = 0; i < PP_MAX_POEMS; i++)
+    {
+        if ((an->poems_found_mask & (1 << i)) != 0)
+        {
+            cnt++;
+        }
+    }
+    return cnt;
+}
+
+//# Probe Paper-Vortexes with a tossed pebble/bolt -> discharges safe salvage lane for 10s!
+bool anomalies_probe_pebble(pp_anomalies_t *an, pp_survival_t *sv, vec3_f32_t pebble_gpos)
+{
+    if (!an)
+    {
+        return false;
+    }
+    bool hit = false;
+    for (u32 i = 0; i < an->count; i++)
+    {
+        pp_anomaly_t *s = &an->slots[i];
+        if (s->active == 0 || s->kind != PP_ANOM_VORTEX || s->resolved != 0)
+        {
+            continue;
+        }
+        f32 dx = pebble_gpos.x - s->world_pos.x;
+        f32 dz = pebble_gpos.z - s->world_pos.z;
+        if (dx * dx + dz * dz <= 49.0f)
+        {
+            s->discharged_sec = 10.0f;
+            an->vortexes_probed++;
+            hit = true;
+            if (sv)
+            {
+                survival_toast(sv, "Pebble snapped the Paper-Vortex open! Safe lane for 10s!");
+            }
+        }
+    }
+    return hit;
+}
+
+//# Update active anomalies: Red Seam door visibility, Mirage collapse, Vortex hazard, 3 AM secret radio!
+void anomalies_update(pp_anomalies_t *an, sea::world_t *w, pp_world_t *pw,
+                      pp_survival_t *sv, sea::player_t *pl, sea::clock_t *clk,
+                      sea::audio3d_t *a3d, vec3_f32_t player_gpos, f32 dt)
+{
+    if (!an || !pw || !sv || dt <= 0.0f)
+    {
+        return;
+    }
+
+    /* Check if player tossed a pebble this frame */
+    if (sv->pebble_thrown)
+    {
+        sv->pebble_thrown = false;
+        anomalies_probe_pebble(an, sv, sv->last_pebble_pos);
+    }
+
+    /* Keep FM 101.5 Radio Tower relay synced with world breaker & advance target across landmarks */
+    for (u32 si = 0; si < sv->radio.station_count; si++)
+    {
+        if (sv->radio.stations[si].id == PP_STATION_TOWER_1015)
+        {
+            sv->radio.stations[si].active = pw->radio_tower_active ? 1 : 0;
+            if (!pw->grad_hall_visited)
+            {
+                sv->radio.stations[si].world_pos = pw->grad_hall_pos;
+            }
+            else if (!pw->observatory_visited)
+            {
+                sv->radio.stations[si].world_pos = pw->observatory_pos;
+            }
+            else
+            {
+                sv->radio.stations[si].world_pos = pw->rift_pos;
+            }
+        }
+    }
+
+    /* Detect tuning the Secret 3:00 AM AM-1040 Seam Frequency at Low Lucidity */
+    if (sv->radio.power_on != 0 &&
+        sv->radio.active_station_id == PP_STATION_SEAM_1040 &&
+        sv->radio.signal_strength >= 0.45f)
+    {
+        if (!an->secret_3am_tuned)
+        {
+            an->secret_3am_tuned = true;
+            an->clues_found++;
+            survival_toast(sv, "AM 1040 LOCKED! The solitary red door in the wheat is calling...");
+        }
+    }
+
+    /* Play subtle directional bearing ping or gentle radio static hiss when Radio is powered on */
+    if (sv->radio.power_on != 0 && a3d)
+    {
+        if (sv->radio.bearing_beep_rate > 0.2f)
+        {
+            an->radio_ping_accum = an->radio_ping_accum + dt * sv->radio.bearing_beep_rate;
+            if (an->radio_ping_accum >= 1.0f)
+            {
+                an->radio_ping_accum = 0.0f;
+                sea::audio3d_play_at_named(a3d, "sfx_radio_ping", player_gpos, 1.0f, 12.0f, 0.35f);
+            }
+        }
+        else if (sv->radio.static_level > 0.65f)
+        {
+            an->radio_ping_accum = an->radio_ping_accum + dt;
+            if (an->radio_ping_accum >= 3.2f)
+            {
+                an->radio_ping_accum = 0.0f;
+                sea::audio3d_play_at_named(a3d, "sfx_radio_static", player_gpos, 1.0f, 10.0f, 0.16f);
+            }
+        }
+    }
+
+    bool porous_lucidity = (sea::vitals_band(&sv->vitals, PP_VIT_LUCIDITY) == KIT_BAND_LOW);
+
+    for (u32 i = 0; i < an->count; i++)
+    {
+        pp_anomaly_t *s = &an->slots[i];
+        if (s->active == 0)
+        {
+            continue;
+        }
+
+        f32 dx = player_gpos.x - s->world_pos.x;
+        f32 dz = player_gpos.z - s->world_pos.z;
+        f32 d2 = dx * dx + dz * dz;
+
+        if (s->kind == PP_ANOM_PAYPHONE && s->resolved == 0)
+        {
+            s->ring_timer = s->ring_timer + dt;
+            if (d2 < 900.0f && s->ring_timer >= 4.2f)
+            {
+                s->ring_timer = 0.0f;
+                if (a3d)
+                {
+                    sea::audio3d_play_at_named(a3d, "sfx_phone_ring", s->world_pos, 3.0f, 34.0f, 0.75f);
+                }
+            }
+        }
+        else if (s->kind == PP_ANOM_RED_DOOR)
+        {
+            u8 vis = (porous_lucidity || (s->variant == 1 && an->secret_3am_tuned)) ? 1 : 0;
+            s->visible_now = vis;
+            if (w && s->ent_h != 0 && sea::entity_valid(w, s->ent_h))
+            {
+                sea::entity_t *e = sea::entity_get(w, s->ent_h);
+                if (e)
+                {
+                    e->visible = vis;
+                    e->pos     = sea::chunks_global_to_local(&pw->cm, s->world_pos);
+                }
+            }
+        }
+        else if (s->kind == PP_ANOM_MIRAGE && s->resolved == 0)
+        {
+            /* Collapses violently into flat cardboard flyers once player steps within 14m! */
+            if (d2 < 196.0f)
+            {
+                s->resolved = 1;
+                an->mirages_collapsed++;
+                sea::vitals_add(&sv->vitals, PP_VIT_LUCIDITY, -8.0f);
+                if (w)
+                {
+                    if (s->ent_h != 0)
+                    {
+                        sea::despawn(w, s->ent_h);
+                        s->ent_h = 0;
+                    }
+                    if (s->extra_ent_h != 0)
+                    {
+                        sea::despawn(w, s->extra_ent_h);
+                        s->extra_ent_h = 0;
+                    }
+                }
+                if (a3d)
+                {
+                    sea::audio3d_play_at_named(a3d, "sfx_card_crack", s->world_pos, 3.0f, 36.0f, 0.95f);
+                }
+                survival_toast(sv, "The lively street snapped flat into drifting paper...");
+            }
+        }
+        else if (s->kind == PP_ANOM_VORTEX && s->resolved == 0)
+        {
+            if (s->discharged_sec > 0.0f)
+            {
+                s->discharged_sec = max_f32(0.0f, s->discharged_sec - dt);
+            }
+            if (w && s->ent_h != 0 && sea::entity_valid(w, s->ent_h))
+            {
+                sea::entity_t *ve = sea::entity_get(w, s->ent_h);
+                if (ve)
+                {
+                    ve->rot.y = ve->rot.y + dt * ((s->discharged_sec > 0.0f) ? 0.6f : 5.5f);
+                    ve->pos   = sea::chunks_global_to_local(&pw->cm, vec3_f32(s->world_pos.x, s->world_pos.y + 1.3f, s->world_pos.z));
+                }
+            }
+            /* Unprobed Vortex flings reckless players back & drains HP/Lucidity */
+            if (s->discharged_sec <= 0.0f && d2 < 9.0f)
+            {
+                an->vortex_flings++;
+                sea::vitals_add(&sv->vitals, PP_VIT_HEALTH,   -16.0f);
+                sea::vitals_add(&sv->vitals, PP_VIT_LUCIDITY, -10.0f);
+                if (pl)
+                {
+                    f32 fl = sqrt_f32(d2);
+                    f32 nx = (fl > 0.05f) ? (dx / fl) : 1.0f;
+                    f32 nz = (fl > 0.05f) ? (dz / fl) : 0.0f;
+                    pl->feet_pos.x = pl->feet_pos.x + nx * 4.5f;
+                    pl->feet_pos.z = pl->feet_pos.z + nz * 4.5f;
+                }
+                if (a3d)
+                {
+                    sea::audio3d_play_at_named(a3d, "sfx_paper", s->world_pos, 2.0f, 25.0f, 1.0f);
+                }
+                survival_toast(sv, "Paper-Vortex flung you back! Probe with Pebbles first!");
+            }
+        }
+    }
+}
+
+//# Find closest interactive anomaly within max_dist meters (or -1).
+i32 anomalies_nearest(pp_anomalies_t *an, vec3_f32_t gpos, f32 max_dist = 3.2f)
+{
+    if (!an)
+    {
+        return -1;
+    }
+    i32 best = -1;
+    f32 bd2  = max_dist * max_dist;
+    for (u32 i = 0; i < an->count; i++)
+    {
+        pp_anomaly_t *s = &an->slots[i];
+        if (s->active == 0 || s->visible_now == 0 || s->kind == PP_ANOM_MIRAGE)
+        {
+            continue;
+        }
+        if (s->resolved != 0 && s->kind != PP_ANOM_RED_DOOR && s->kind != PP_ANOM_GHOST_TV)
+        {
+            continue;
+        }
+        f32 dx = gpos.x - s->world_pos.x;
+        f32 dz = gpos.z - s->world_pos.z;
+        f32 d2 = dx * dx + dz * dz;
+        if (d2 < bd2)
+        {
+            bd2  = d2;
+            best = (i32)i;
+        }
+    }
+    return best;
+}
+
+//# Interact with anomaly idx ([E]): answer phones, tune ghost TV, use red Seam doors, loot vortexes, read poems.
+bool anomalies_interact(pp_anomalies_t *an, sea::world_t *w, pp_world_t *pw,
+                        pp_survival_t *sv, sea::player_t *pl, sea::dialogue_t *dlg,
+                        aot_mixer_t *mix, sea::audio3d_t *a3d, sea::event_bus_t *bus,
+                        u8 *player_name, i32 idx)
+{
+    if (!an || !pw || !sv || idx < 0 || idx >= (i32)an->count)
+    {
+        return false;
+    }
+    pp_anomaly_t *s = &an->slots[idx];
+    if (s->active == 0 || s->visible_now == 0)
+    {
+        return false;
+    }
+
+    if (s->kind == PP_ANOM_PAYPHONE)
+    {
+        s->resolved = 1;
+        an->phones_answered++;
+        an->clues_found++;
+        sea::tts_params_t tp = sea::tts_params_default(SEA_TTS_VOICE_RADIO);
+        if (s->variant == 0)
+        {
+            bool got_bat = ((s->loot_mask & 1) != 0);
+            if (!got_bat)
+            {
+                if (sea::kit_inv_add(&sv->db, &sv->inv, PP_ITEM_BATTERY, 1, 100, 100) == 1)
+                {
+                    s->loot_mask = s->loot_mask | 1;
+                    got_bat = true;
+                }
+            }
+            if (a3d)
+            {
+                sea::audio3d_play_at_named(a3d, "bgm_diegetic", s->world_pos, 2.0f, 20.0f, 0.45f);
+            }
+            if (dlg)
+            {
+                sea::dialogue_show(dlg, mix, "PAYPHONE (HOLD MUSIC)",
+                                   "Click... hold music fades.{p} Tune AM 1040 at three AM when your lucidity frays, {name}.",
+                                   player_name, &tp);
+            }
+            survival_toast(sv, got_bat
+                               ? "Payphone clue logged (+AA Battery): Secret AM 1040 @ 3:00 AM!"
+                               : "Payphone clue logged (pack full -- AA Battery left in coin return).");
+        }
+        else
+        {
+            sea::vitals_add(&sv->vitals, PP_VIT_LUCIDITY, -10.0f);
+            if (bus)
+            {
+                sea::events_emit_sound(bus, 0, s->world_pos, 45.0f, 0.8f);
+            }
+            if (dlg)
+            {
+                sea::dialogue_show(dlg, mix, "PAYPHONE",
+                                   "Are you still in the yellow house, {name}?{p} You left the porch light on.",
+                                   player_name, &tp);
+            }
+            survival_toast(sv, "Cold voice hung up... Lucidity dropped.");
+        }
+        return true;
+    }
+
+    if (s->kind == PP_ANOM_GHOST_TV)
+    {
+        u32 items_carried = 0;
+        for (u32 gi = 0; gi < sv->inv.active_slots; gi++)
+        {
+            if (sv->inv.grid[gi].def_id != 0)
+            {
+                items_carried++;
+            }
+        }
+        c::snprintf(&an->last_broadcast[0], 160,
+                    "EVERY SATURDAY GUARANTEED! {name} is carrying %u items in their pack right now.",
+                    (u64)items_carried);
+        if (s->resolved == 0)
+        {
+            s->resolved = 1;
+            an->clues_found++;
+        }
+        sea::tts_params_t tp = sea::tts_params_default(SEA_TTS_VOICE_RADIO);
+        if (dlg)
+        {
+            sea::dialogue_show(dlg, mix, "UNPLUGGED CRT TV", &an->last_broadcast[0], player_name, &tp);
+        }
+        return true;
+    }
+
+    if (s->kind == PP_ANOM_RED_DOOR)
+    {
+        /* Variant 1 = Solitary Red Door in the Wheat -> Ending 6 if 3AM AM-1040 tuned & >=2 poems! */
+        if (s->variant == 1)
+        {
+            if (an->secret_3am_tuned && anomalies_poem_count(an) >= 2)
+            {
+                an->red_door_ending_ready = true;
+                survival_toast(sv, "Stepping through the solitary red door into endless quiet...");
+                return true;
+            }
+            survival_toast(sv, "The red door hums... recover raw confessional poems & tune AM 1040 at 3 AM.");
+            return false;
+        }
+        /* Variant 0 = Low-Lucidity Seam Shortcut Door -> teleports seamlessly across the plains */
+        an->seam_teleports++;
+        sea::vitals_add(&sv->vitals, PP_VIT_LUCIDITY, -6.0f);
+        if (pl)
+        {
+            pl->feet_pos = sea::chunks_global_to_local(&pw->cm, s->dest_pos);
+            pl->vel      = vec3_f32(0.0f, 0.0f, 0.0f);
+        }
+        if (a3d)
+        {
+            sea::audio3d_play_at_named(a3d, "sfx_door", s->dest_pos, 2.0f, 20.0f, 0.9f);
+        }
+        survival_toast(sv, "Stepped through the Red Seam Door -- folded 600m across the plains!");
+        return true;
+    }
+
+    if (s->kind == PP_ANOM_VORTEX)
+    {
+        if (s->discharged_sec <= 0.0f)
+        {
+            survival_toast(sv, "Paper-Vortex is lethal! Toss Pebbles first to open a 10s safe lane.");
+            return false;
+        }
+        bool any_got = false;
+        if ((s->loot_mask & 1) == 0)
+        {
+            u32 a1 = sea::kit_inv_add(&sv->db, &sv->inv, PP_ITEM_AMMO_RIFLE_HV, 4, 100, 100);
+            if (a1 == 4)
+            {
+                s->loot_mask = s->loot_mask | 1;
+                any_got = true;
+            }
+            else if (a1 > 0)
+            {
+                sea::kit_inv_remove(&sv->inv, PP_ITEM_AMMO_RIFLE_HV, a1);
+            }
+        }
+        if ((s->loot_mask & 2) == 0)
+        {
+            u32 a2 = sea::kit_inv_add(&sv->db, &sv->inv, PP_ITEM_PARTS, 2, 100, 100);
+            if (a2 == 2)
+            {
+                s->loot_mask = s->loot_mask | 2;
+                any_got = true;
+            }
+            else if (a2 > 0)
+            {
+                sea::kit_inv_remove(&sv->inv, PP_ITEM_PARTS, a2);
+            }
+        }
+        if (s->loot_mask == 3)
+        {
+            s->resolved = 1;
+            an->clues_found++;
+            if (w && s->ent_h != 0)
+            {
+                sea::despawn(w, s->ent_h);
+                s->ent_h = 0;
+            }
+            survival_toast(sv, "Salvaged Paper-Vortex Cache: .308 HV AP + Weapon Parts!");
+            return true;
+        }
+        if (any_got)
+        {
+            survival_toast(sv, "Took partial Vortex salvage -- free a slot in [I] for remaining gear!");
+            return true;
+        }
+        survival_toast(sv, "Pack full! Free slots in [I] to salvage Paper-Vortex cache.");
+        return false;
+    }
+
+    if (s->kind == PP_ANOM_CONFESSIONAL)
+    {
+        u32 pi = s->variant % PP_MAX_POEMS;
+        s->resolved = 1;
+        if ((an->poems_found_mask & (1 << pi)) == 0)
+        {
+            an->poems_found_mask = an->poems_found_mask | (1 << pi);
+            an->clues_found++;
+        }
+        if (a3d)
+        {
+            sea::audio3d_play_at_named(a3d, "bgm_poem_cue", s->world_pos, 4.0f, 30.0f, 0.7f);
+        }
+        sea::tts_params_t tp = sea::tts_params_default(SEA_TTS_VOICE_UNCANNY);
+        if (dlg)
+        {
+            sea::dialogue_show(dlg, mix, &an->poem_titles[pi][0], &an->poem_texts[pi][0], player_name, &tp);
+        }
+        return true;
+    }
+    return false;
+}
+
+/* ---- Interactive Handheld Radio AM/FM Dial Overlay ([Q]) ---- */
+
+//# Draw the interactive Handheld Radio AM/FM dial overlay; returns true if Broadcast Listen clicked.
+bool anomalies_draw_radio_ui(pp_anomalies_t *an, pp_survival_t *sv, sea::ui_ctx_t *ui,
+                             i32 vp_w, i32 vp_h, sea::clock_t *clk)
+{
+    if (!an || !sv || !ui || !ui->cv)
+    {
+        return false;
+    }
+    i32 pw = 460;
+    i32 ph = 286;
+    i32 px = (vp_w - pw) / 2;
+    i32 py = (vp_h - ph) / 2;
+
+    sea::ui_panel(ui, px, py, pw, ph, 0xFF1A2228, 0xFF7AD8A8);
+    sea::ui_text_clip(ui->cv, px + 14, py + 10, pw - 28,
+                      "HANDHELD RADIO  [Q] Close  |  [ / ] Tune",
+                      0xFF98F2BE, 0xFF1A2228, ui->gw);
+
+    sea::kit_radio_t *r = &sv->radio;
+    u8 fbuf[64];
+    if (r->band == KIT_BAND_AM)
+    {
+        c::snprintf(&fbuf[0], 64, "AM  %d kHz   (Bat: %d%%)   Power: %s",
+                    (i64)r->freq_khz, (i64)r->battery_pct, r->power_on ? "ON" : "OFF");
+    }
+    else
+    {
+        i64 mhz_i = (i64)(r->freq_khz / 1000.0f);
+        i64 mhz_d = (i64)(((i64)r->freq_khz % 1000) / 100);
+        c::snprintf(&fbuf[0], 64, "FM  %d.%d MHz   (Bat: %d%%)   Power: %s",
+                    mhz_i, mhz_d, (i64)r->battery_pct, r->power_on ? "ON" : "OFF");
+    }
+    sea::ui_text_clip(ui->cv, px + 14, py + 38, pw - 28, &fbuf[0], 0xFFFFF6DC, 0xFF1A2228, ui->gw);
+
+    /* Frequency dial scale bar */
+    i32 dx = px + 14;
+    i32 dy = py + 64;
+    i32 dw = pw - 28;
+    c::canvas_fill_rect((u8 *)ui->cv, (u32)dx, (u32)dy, (u32)dw, 18, 0xFF0E1418);
+    c::canvas_rect((u8 *)ui->cv, (u32)dx, (u32)dy, (u32)dw, 18, 0xFF4C6860);
+    f32 fmin = (r->band == KIT_BAND_AM) ? KIT_AM_MIN_KHZ : KIT_FM_MIN_KHZ;
+    f32 fmax = (r->band == KIT_BAND_AM) ? KIT_AM_MAX_KHZ : KIT_FM_MAX_KHZ;
+    f32 frac = clamp_f32((r->freq_khz - fmin) / (fmax - fmin), 0.0f, 1.0f);
+    i32 nx   = dx + (i32)(frac * (f32)(dw - 6));
+    c::canvas_fill_rect((u8 *)ui->cv, (u32)nx, (u32)(dy + 1), 6, 16, 0xFFFF5242);
+
+    /* Signal strength & station label */
+    u8 sbuf[80];
+    if (r->power_on != 0 && r->active_station_idx >= 0 && r->active_station_idx < (i32)r->station_count)
+    {
+        c::snprintf(&sbuf[0], 80, "LOCK: %s (%d%% | %d deg)",
+                    &r->stations[r->active_station_idx].label[0],
+                    (i64)(r->signal_strength * 100.0f), (i64)r->bearing_error_deg);
+    }
+    else
+    {
+        c::snprintf(&sbuf[0], 80, "Static: %d%% (AM 530-1700 / FM 88.1-107.9)",
+                    (i64)(r->static_level * 100.0f));
+    }
+    sea::ui_text_clip(ui->cv, px + 14, py + 92, pw - 28, &sbuf[0], 0xFF98F2BE, 0xFF1A2228, ui->gw);
+
+    /* Interactive tuning buttons */
+    if (sea::ui_button(ui, px + 14, py + 124, 96, 30, r->power_on ? "POWER OFF" : "POWER ON",
+                       r->power_on != 0, SEA_UI_COL_OK))
+    {
+        sea::radio_set_power(r, r->power_on == 0);
+    }
+    if (sea::ui_button(ui, px + 118, py + 124, 96, 30, (r->band == KIT_BAND_AM) ? "SWITCH FM" : "SWITCH AM", false))
+    {
+        sea::radio_set_band(r, (r->band == KIT_BAND_AM) ? KIT_BAND_FM : KIT_BAND_AM);
+    }
+    f32 step_khz = (r->band == KIT_BAND_AM) ? 10.0f : 200.0f;
+    if (sea::ui_button(ui, px + 222, py + 124, 108, 30, "<< TUNE -", false))
+    {
+        sea::radio_tune(r, -step_khz);
+    }
+    if (sea::ui_button(ui, px + 338, py + 124, 108, 30, "TUNE + >>", false))
+    {
+        sea::radio_tune(r, step_khz);
+    }
+
+    /* Quick presets & Listen Broadcast */
+    if (sea::ui_button(ui, px + 14, py + 164, 104, 28, "FM 94.7", false))
+    {
+        sea::radio_set_power(r, true);
+        sea::radio_set_band(r, KIT_BAND_FM);
+        r->freq_khz = 94700.0f;
+    }
+    if (sea::ui_button(ui, px + 124, py + 164, 104, 28, "FM 101.5", false))
+    {
+        sea::radio_set_power(r, true);
+        sea::radio_set_band(r, KIT_BAND_FM);
+        r->freq_khz = 101500.0f;
+    }
+    if (sea::ui_button(ui, px + 234, py + 164, 104, 28, "AM 1040", false))
+    {
+        sea::radio_set_power(r, true);
+        sea::radio_set_band(r, KIT_BAND_AM);
+        r->freq_khz = 1040.0f;
+    }
+    if (sea::ui_button(ui, px + 344, py + 164, 102, 28, "AM 1210", false))
+    {
+        sea::radio_set_power(r, true);
+        sea::radio_set_band(r, KIT_BAND_AM);
+        r->freq_khz = 1210.0f;
+    }
+
+    bool listen_now = false;
+    if (sea::ui_button(ui, px + 14, py + 202, 260, 30, "LISTEN TO ACTIVE BROADCAST", true, SEA_UI_COL_ACT))
+    {
+        listen_now = true;
+    }
+    if (sea::ui_button(ui, px + 286, py + 202, 160, 30, "CLOSE [Q]", false))
+    {
+        an->radio_ui_open = false;
+    }
+    u32 aa_cnt = sea::kit_inv_count_item(&sv->inv, PP_ITEM_BATTERY);
+    u8 bat_lbl[48];
+    c::snprintf(&bat_lbl[0], 48, "SWAP AA BATTERY (Have %u)", (u64)aa_cnt);
+    bool can_bat = (aa_cnt > 0 && r->battery_pct < 99.0f);
+    if (sea::ui_button(ui, px + 14, py + 240, 432, 30, &bat_lbl[0], can_bat, SEA_UI_COL_OK))
+    {
+        if (r->battery_pct >= 99.0f)
+        {
+            survival_toast(sv, "Radio battery is already full.");
+        }
+        else if (sea::kit_inv_remove(&sv->inv, PP_ITEM_BATTERY, 1) == 1)
+        {
+            sea::radio_replace_battery(r, 100.0f);
+            survival_toast(sv, "Loaded fresh AA Battery into handheld radio (100%).");
+        }
+        else
+        {
+            survival_toast(sv, "No AA Battery in backpack.");
+        }
+    }
+    return listen_now;
+}
+
+//# Persist anomaly progress (poems, clues, 3 AM lock, resolved slots) into save_doc_t.
+void anomalies_save_doc(pp_anomalies_t *an, sea::save_doc_t *doc)
+{
+    if (!an || !doc)
+    {
+        return;
+    }
+    sea::save_set_i64(doc, "pp_an_poems",   (i64)an->poems_found_mask);
+    sea::save_set_i64(doc, "pp_an_clues",   (i64)an->clues_found);
+    sea::save_set_i64(doc, "pp_an_3am",     an->secret_3am_tuned ? 1 : 0);
+    sea::save_set_i64(doc, "pp_an_phones",  (i64)an->phones_answered);
+    sea::save_set_i64(doc, "pp_an_mirage",  (i64)an->mirages_collapsed);
+    sea::save_set_i64(doc, "pp_an_vprobe",  (i64)an->vortexes_probed);
+    sea::save_set_i64(doc, "pp_an_vfling",  (i64)an->vortex_flings);
+    sea::save_set_i64(doc, "pp_an_stele",   (i64)an->seam_teleports);
+    u32 rmask = 0;
+    for (u32 i = 0; i < an->count && i < PP_MAX_ANOMALIES; i++)
+    {
+        if (an->slots[i].resolved != 0)
+        {
+            rmask = rmask | ((u32)1 << i);
+        }
+    }
+    sea::save_set_i64(doc, "pp_an_rmask", (i64)rmask);
+}
+
+//# Restore anomaly progress & resolved/unresolved slot entities cleanly from save_doc_t.
+void anomalies_load_doc(pp_anomalies_t *an, sea::world_t *w, sea::save_doc_t *doc,
+                        pp_world_t *pw = (pp_world_t *)(0), pp_assets_t *pa = (pp_assets_t *)(0))
+{
+    if (!an || !doc)
+    {
+        return;
+    }
+    an->poems_found_mask  = (u32)sea::save_get_i64(doc, "pp_an_poems",  0);
+    an->clues_found       = (u32)sea::save_get_i64(doc, "pp_an_clues",  0);
+    an->secret_3am_tuned  = (sea::save_get_i64(doc, "pp_an_3am", 0) != 0);
+    an->phones_answered   = (u32)sea::save_get_i64(doc, "pp_an_phones", 0);
+    an->mirages_collapsed = (u32)sea::save_get_i64(doc, "pp_an_mirage", 0);
+    an->vortexes_probed   = (u32)sea::save_get_i64(doc, "pp_an_vprobe", 0);
+    an->vortex_flings     = (u32)sea::save_get_i64(doc, "pp_an_vfling", 0);
+    an->seam_teleports    = (u32)sea::save_get_i64(doc, "pp_an_stele",  0);
+    an->red_door_ending_ready = false;
+    u32 rmask = (u32)sea::save_get_i64(doc, "pp_an_rmask", 0);
+    for (u32 i = 0; i < an->count && i < PP_MAX_ANOMALIES; i++)
+    {
+        pp_anomaly_t *s = &an->slots[i];
+        s->resolved       = ((rmask & ((u32)1 << i)) != 0) ? 1 : 0;
+        s->loot_mask      = (s->resolved != 0) ? 3 : 0;
+        s->discharged_sec = 0.0f;
+        if (s->resolved != 0 && w && (s->kind == PP_ANOM_MIRAGE || s->kind == PP_ANOM_VORTEX))
+        {
+            if (s->ent_h != 0)
+            {
+                sea::despawn(w, s->ent_h);
+                s->ent_h = 0;
+            }
+            if (s->extra_ent_h != 0)
+            {
+                sea::despawn(w, s->extra_ent_h);
+                s->extra_ent_h = 0;
+            }
+        }
+        else if (s->resolved == 0 && w && pw && pa)
+        {
+            vec3_f32_t lp = sea::chunks_global_to_local(&pw->cm, s->world_pos);
+            if (s->kind == PP_ANOM_MIRAGE && (s->ent_h == 0 || !sea::entity_valid(w, s->ent_h)))
+            {
+                s->ent_h = sea::spawn_asset(w, pa->m_ent_flat, pa->t_fw_a, lp,
+                                            vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.15f, 1.15f, 1.15f), 0xFFFFF8E8);
+                if (s->ent_h != 0)
+                {
+                    sea::entity_t *me = sea::entity_get(w, s->ent_h);
+                    me->flags = me->flags | SEA_ENT_CAST_SHADOW;
+                    sea::entity_set_blend(me, SEA_BLEND_CUTOUT, 255);
+                    sea::entity_set_skel_anim(me, 0, 0.6f, true, true);
+                }
+                if (s->extra_ent_h == 0 || !sea::entity_valid(w, s->extra_ent_h))
+                {
+                    s->extra_ent_h = sea::spawn_asset(w, pa->m_ent_flat, pa->t_fw_back,
+                                                      vec3_f32(lp.x + 2.2f, lp.y, lp.z - 0.8f),
+                                                      vec3_f32(0.0f, PI_F32, 0.0f),
+                                                      vec3_f32(1.15f, 1.15f, 1.15f), 0xFFF2E8D8);
+                    if (s->extra_ent_h != 0)
+                    {
+                        sea::entity_t *ce = sea::entity_get(w, s->extra_ent_h);
+                        ce->flags = ce->flags | SEA_ENT_CAST_SHADOW;
+                        sea::entity_set_blend(ce, SEA_BLEND_CUTOUT, 255);
+                        sea::entity_set_skel_anim(ce, 0, 0.6f, true, true);
+                    }
+                }
+            }
+            else if (s->kind == PP_ANOM_VORTEX && (s->ent_h == 0 || !sea::entity_valid(w, s->ent_h)))
+            {
+                s->ent_h = sea::spawn_asset(w, pa->m_flyer, pa->t_flyer, vec3_f32(lp.x, lp.y + 1.3f, lp.z),
+                                            vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(2.2f, 2.2f, 2.2f), 0xFFF4ECDA);
+            }
+        }
+    }
+}
+
+} // namespace pp
+
+#endif

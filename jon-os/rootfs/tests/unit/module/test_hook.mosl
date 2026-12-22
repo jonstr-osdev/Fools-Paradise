@@ -1,0 +1,428 @@
+// ================================================================
+// test_hook.mosl -- KERNEL HOOK BUS & COMPILER PROGRESS TESTS
+// ================================================================
+
+#include "/tests/unit/module/harness.mosl"
+#include "/lib/hook.mosl"
+#include "/lib/plug.mosl"
+
+namespace test_hook
+{
+
+struct _order_ctx_t {
+    i32 seq[8];
+    i32 n;
+};
+
+i32 _cb_rec_1(u32 id, u8 *payload, u8 *ctx)
+{
+    _order_ctx_t *o = (_order_ctx_t *)ctx;
+    if (o && o->n < 8) { o->seq[o->n++] = 1; }
+    return HOOK_CONTINUE;
+}
+
+i32 _cb_rec_2(u32 id, u8 *payload, u8 *ctx)
+{
+    _order_ctx_t *o = (_order_ctx_t *)ctx;
+    if (o && o->n < 8) { o->seq[o->n++] = 2; }
+    return HOOK_CONTINUE;
+}
+
+i32 _cb_rec_3(u32 id, u8 *payload, u8 *ctx)
+{
+    _order_ctx_t *o = (_order_ctx_t *)ctx;
+    if (o && o->n < 8) { o->seq[o->n++] = 3; }
+    return HOOK_CONTINUE;
+}
+
+i32 _cb_stop(u32 id, u8 *payload, u8 *ctx)
+{
+    _order_ctx_t *o = (_order_ctx_t *)ctx;
+    if (o && o->n < 8) { o->seq[o->n++] = 99; }
+    return HOOK_STOP;
+}
+
+i32 _cb_deny(u32 id, u8 *payload, u8 *ctx)
+{
+    return HOOK_DENY;
+}
+
+i32 _cb_payload_add(u32 id, u8 *payload, u8 *ctx)
+{
+    i64 *acc = (i64 *)ctx;
+    i64 *val = (i64 *)payload;
+    if (acc && val) { *acc += *val; }
+    return HOOK_CONTINUE;
+}
+
+u32 _self_unsub_h = 0;
+i32 _self_unsub_cnt = 0;
+
+i32 _cb_self_unsub(u32 id, u8 *payload, u8 *ctx)
+{
+    _self_unsub_cnt++;
+    if (_self_unsub_h != 0)
+    {
+        hook::off(_self_unsub_h);
+        _self_unsub_h = 0;
+    }
+    return HOOK_CONTINUE;
+}
+
+i32 _recurse_cnt = 0;
+
+i32 _cb_recurse(u32 id, u8 *payload, u8 *ctx)
+{
+    _recurse_cnt++;
+    hook::emit(id, payload);
+    return HOOK_CONTINUE;
+}
+
+/* Child task that registers a hook and exits immediately */
+u32 _child_hook_id = HOOK_USER_BASE + 12;
+u32 _child_reg_h   = 0;
+i32 _child_cb_hits = 0;
+
+i32 _cb_child_dummy(u32 id, u8 *payload, u8 *ctx)
+{
+    _child_cb_hits++;
+    return HOOK_CONTINUE;
+}
+
+void _child_reg_and_exit()
+{
+    _child_reg_h = c::hook_on(_child_hook_id, (u8 *)&_cb_child_dummy, (u8 *)(0), HOOK_F_NONE, 0);
+}
+
+/* Task lifecycle hook counters */
+i32 _task_create_hits = 0;
+i32 _task_exit_hits   = 0;
+u32 _task_last_id     = 0;
+
+i32 _cb_task_create(u32 id, u8 *payload, u8 *ctx)
+{
+    hook_task_ev_t *ev = (hook_task_ev_t *)payload;
+    if (ev && c::strcmp(&ev->name[0], "hook_child_t") == 0)
+    {
+        _task_create_hits++;
+        _task_last_id = ev->task_id;
+    }
+    return HOOK_CONTINUE;
+}
+
+i32 _cb_task_exit(u32 id, u8 *payload, u8 *ctx)
+{
+    hook_task_ev_t *ev = (hook_task_ev_t *)payload;
+    if (ev && c::strcmp(&ev->name[0], "hook_child_t") == 0)
+    {
+        _task_exit_hits++;
+    }
+    return HOOK_CONTINUE;
+}
+
+/* Compiler progress + diagnostics capture */
+struct _prog_cap_t {
+    i32 begin_cnt;
+    i32 prog_cnt;
+    i32 fun_cnt;
+    i32 end_cnt;
+    i32 saw_done;
+    i32 saw_est;
+    u32 max_funcs;
+    u32 final_pct;
+    u32 final_code_bytes;
+    u64 final_bytes;
+    u64 est_bytes;
+};
+
+i32 _cb_lang_begin(u32 id, u8 *payload, u8 *ctx)
+{
+    _prog_cap_t *c0 = (_prog_cap_t *)ctx;
+    if (c0) { c0->begin_cnt++; }
+    return HOOK_CONTINUE;
+}
+
+i32 _cb_lang_fun(u32 id, u8 *payload, u8 *ctx)
+{
+    _prog_cap_t *c0 = (_prog_cap_t *)ctx;
+    if (c0) { c0->fun_cnt++; }
+    return HOOK_CONTINUE;
+}
+
+i32 _cb_lang_prog(u32 id, u8 *payload, u8 *ctx)
+{
+    _prog_cap_t *c0 = (_prog_cap_t *)ctx;
+    lang_progress_t *p = (lang_progress_t *)payload;
+    if (!c0 || !p) { return HOOK_CONTINUE; }
+    c0->prog_cnt++;
+    if (p->funcs_done > c0->max_funcs) { c0->max_funcs = p->funcs_done; }
+    if (p->pct_is_est != 0 && p->est_total_bytes > 0)
+    {
+        c0->saw_est = 1;
+        c0->est_bytes = p->est_total_bytes;
+    }
+    if (p->phase == LANG_PHASE_DONE)
+    {
+        c0->saw_done = 1;
+        c0->final_pct = p->pct_permille;
+        c0->final_code_bytes = p->code_bytes;
+        c0->final_bytes = p->bytes_done;
+    }
+    return HOOK_CONTINUE;
+}
+
+i32 _cb_lang_end(u32 id, u8 *payload, u8 *ctx)
+{
+    _prog_cap_t *c0 = (_prog_cap_t *)ctx;
+    if (c0) { c0->end_cnt++; }
+    return HOOK_CONTINUE;
+}
+
+struct _diag_cap_t {
+    i32 count;
+    u32 line;
+    u32 is_warn;
+    u8  msg[128];
+};
+
+i32 _cb_lang_diag(u32 id, u8 *payload, u8 *ctx)
+{
+    _diag_cap_t *dc = (_diag_cap_t *)ctx;
+    lang_diag_ev_t *ev = (lang_diag_ev_t *)payload;
+    if (dc && ev)
+    {
+        dc->count++;
+        dc->line = ev->line_num;
+        dc->is_warn = ev->is_warn;
+        if (ev->message)
+        {
+            c::strncpy(&dc->msg[0], ev->message, 127);
+            dc->msg[127] = 0;
+        }
+    }
+    return HOOK_CONTINUE;
+}
+
+void run_all()
+{
+    _mod_start("HOOKS");
+
+    _section("HOOK ABI & CORE BUS");
+    _check(sizeof(hook_info_t)     == 64,  "hook: sizeof(hook_info_t) == 64");
+    _check(sizeof(lang_progress_t) == 264, "hook: sizeof(lang_progress_t) == 264");
+    _check(sizeof(lang_diag_ev_t)  == 32,  "hook: sizeof(lang_diag_ev_t) == 32");
+    _check(sizeof(hook_task_ev_t)  == 56,  "hook: sizeof(hook_task_ev_t) == 56");
+
+    /* Basic subscribe, payload/ctx, emit, unsubscribe */
+    u32 uid = HOOK_USER_BASE + 1;
+    i64 acc = 0;
+    i64 val = 21;
+    u32 h1 = hook::on(uid, (u8 *)&_cb_payload_add, (u8 *)&acc);
+    _check(h1 != 0 && hook::count(uid) == 1, "hook: on() registers and increments count");
+    _check(hook::emit(uid, (u8 *)&val) == HOOK_CONTINUE && acc == 21, "hook: emit passes payload & ctx");
+    _check(hook::off(h1) == 0 && hook::count(uid) == 0, "hook: off() removes subscription");
+
+    /* Priority order (high first, FIFO tie-break) */
+    u32 pid = HOOK_USER_BASE + 2;
+    _order_ctx_t ord;
+    c::memset((u8 *)&ord, 0, sizeof(_order_ctx_t));
+    u32 p1 = hook::on(pid, (u8 *)&_cb_rec_1, (u8 *)&ord, HOOK_F_TASK_LOCAL, 0);
+    u32 p2 = hook::on(pid, (u8 *)&_cb_rec_2, (u8 *)&ord, HOOK_F_TASK_LOCAL, 10);
+    u32 p3 = hook::on(pid, (u8 *)&_cb_rec_3, (u8 *)&ord, HOOK_F_TASK_LOCAL, 0);
+    hook::emit(pid);
+    _check(ord.n == 3 && ord.seq[0] == 2 && ord.seq[1] == 1 && ord.seq[2] == 3,
+           "hook: priority ordering (10 -> 0 FIFO -> 0 FIFO)");
+    hook::clear(pid);
+    _check(hook::count(pid) == 0, "hook: clear() empties hook_id");
+
+    /* HOOK_STOP & HOOK_DENY short-circuit */
+    c::memset((u8 *)&ord, 0, sizeof(_order_ctx_t));
+    hook::on(pid, (u8 *)&_cb_stop,  (u8 *)&ord, HOOK_F_TASK_LOCAL, 5);
+    hook::on(pid, (u8 *)&_cb_rec_1, (u8 *)&ord, HOOK_F_TASK_LOCAL, 0);
+    _check(hook::emit(pid) == HOOK_STOP && ord.n == 1 && ord.seq[0] == 99,
+           "hook: HOOK_STOP short-circuits lower-priority listeners");
+    hook::clear(pid);
+
+    hook::on(pid, (u8 *)&_cb_deny,  (u8 *)(0), HOOK_F_TASK_LOCAL, 5);
+    hook::on(pid, (u8 *)&_cb_rec_1, (u8 *)&ord, HOOK_F_TASK_LOCAL, 0);
+    _check(hook::emit(pid) == HOOK_DENY, "hook: HOOK_DENY propagates veto return code");
+    hook::clear(pid);
+
+    /* HOOK_F_ONCE & HOOK_F_SINGLETON */
+    u32 oid = HOOK_USER_BASE + 3;
+    acc = 0;
+    hook::on(oid, (u8 *)&_cb_payload_add, (u8 *)&acc, HOOK_F_TASK_LOCAL | HOOK_F_ONCE, 0);
+    hook::emit(oid, (u8 *)&val);
+    hook::emit(oid, (u8 *)&val);
+    _check(acc == 21 && hook::count(oid) == 0, "hook: HOOK_F_ONCE fires once then auto-removes");
+
+    hook::on(oid, (u8 *)&_cb_rec_1, (u8 *)&ord, HOOK_F_NONE, 0);
+    hook::on(oid, (u8 *)&_cb_rec_2, (u8 *)&ord, HOOK_F_NONE, 0);
+    _check(hook::count(oid) == 2, "hook: two global listeners attached");
+    hook::on(oid, (u8 *)&_cb_rec_3, (u8 *)&ord, HOOK_F_SINGLETON, 0);
+    _check(hook::count(oid) == 1, "hook: HOOK_F_SINGLETON replaces prior subscribers");
+    hook::clear(oid);
+
+    /* Self-unsubscribe during dispatch & recursion guard */
+    u32 sid = HOOK_USER_BASE + 4;
+    _self_unsub_cnt = 0;
+    _self_unsub_h = hook::on(sid, (u8 *)&_cb_self_unsub);
+    hook::emit(sid);
+    hook::emit(sid);
+    _check(_self_unsub_cnt == 1 && hook::count(sid) == 0, "hook: safe self-unsubscribe during dispatch");
+
+    u32 rid = HOOK_USER_BASE + 5;
+    _recurse_cnt = 0;
+    u32 rh = hook::on(rid, (u8 *)&_cb_recurse);
+    hook::emit(rid);
+    hook::off(rh);
+    _check(_recurse_cnt == 4, "hook: recursion guard caps re-entrant emit at HOOK_MAX_DEPTH (4)");
+
+    /* Introspection: hook_find_first, hook_id_name, hook_resolve_fn, hook::ls */
+    u32 iid = HOOK_USER_BASE + 6;
+    u32 ih = hook::on_tagged(iid, (u8 *)&_cb_rec_1, (u8 *)(0), HOOK_F_TASK_LOCAL, 7, "test_tag_cb");
+    hook_info_t hi;
+    _check(c::hook_find_first(iid, &hi) != 0 && hi.handle == ih && hi.priority == 7 &&
+           c::strcmp(&hi.tag[0], "test_tag_cb") == 0,
+           "hook: hook_find_first returns exact hook_info_t + tag");
+    _check(c::strcmp(c::hook_id_name(HOOK_LANG_PROGRESS), "HOOK_LANG_PROGRESS") == 0,
+           "hook: hook_id_name resolves built-in names");
+    u8 sym[48];
+    _check(c::hook_resolve_fn(hi.owner_task_id, hi.fn_addr, &sym[0], 48) != 0 &&
+           c::strlen(&sym[0]) > 0,
+           "hook: hook_resolve_fn resolves MOSL JIT callback symbol");
+    hook::off(ih);
+
+    _section("TASK TEARDOWN & LIFECYCLE HOOKS");
+    _task_create_hits = 0;
+    _task_exit_hits   = 0;
+    _task_last_id     = 0;
+    _child_reg_h      = 0;
+    _child_cb_hits    = 0;
+
+    u32 th_c = hook::on_global(HOOK_TASK_CREATE, (u8 *)&_cb_task_create);
+    u32 th_e = hook::on_global(HOOK_TASK_EXIT,   (u8 *)&_cb_task_exit);
+
+    i32 ctid = c::task_create("hook_child_t", (u8 *)&_child_reg_and_exit);
+    _check(ctid > 1, "hook: spawned ephemeral child task");
+    for (i32 w = 0; w < 200 && c::task_is_alive((u32)ctid) != 0; w++)
+    {
+        c::task_yield();
+    }
+    _check(c::task_is_alive((u32)ctid) == 0, "hook: child task exited");
+    _check(_child_reg_h != 0, "hook: child task registered a hook before exit");
+    _check(hook::count(_child_hook_id) == 0, "hook: hook_detach_for_task auto-purged dead child's hook");
+    hook::emit(_child_hook_id);
+    _check(_child_cb_hits == 0, "hook: emitting after child exit never invokes freed callback");
+    _check(_task_create_hits == 1 && _task_last_id == (u32)ctid && _task_exit_hits == 1,
+           "hook: HOOK_TASK_CREATE and HOOK_TASK_EXIT fired for child task");
+
+    hook::off(th_c);
+    hook::off(th_e);
+
+    _section("COMPILER PROGRESS, MRU ESTIMATE, DIAG & CLI LAYERS");
+    u8 *sample_path = "/_tmp_hook_sample.mosl";
+    u8 *sample_src  = "i64 _th_add(i64 a, i64 b) { return a + b; }\ni64 _th_mul(i64 a, i64 b) { return a * b; }\n";
+    u32 gen = c::fpfs_mount_generation();
+    _check(c::fpfs_save_path_if(sample_path, sample_src, (u32)c::strlen(sample_src), gen, 0) == 0,
+           "hook: wrote temporary sample MOSL file");
+
+    /* First compile via Layer 3 hook::load_with + BEGIN/FUN/END listeners */
+    _prog_cap_t cap1;
+    c::memset((u8 *)&cap1, 0, sizeof(_prog_cap_t));
+    u32 hb = hook::on(HOOK_LANG_BEGIN,    (u8 *)&_cb_lang_begin, (u8 *)&cap1);
+    u32 hf = hook::on(HOOK_LANG_FUN_DONE, (u8 *)&_cb_lang_fun,   (u8 *)&cap1);
+    u32 he = hook::on(HOOK_LANG_END,      (u8 *)&_cb_lang_end,   (u8 *)&cap1);
+    u32 before_prog_cnt = hook::count(HOOK_LANG_PROGRESS);
+
+    i32 rc1 = hook::load_with(sample_path, (u8 *)&_cb_lang_prog, (u8 *)&cap1);
+    _check(rc1 == 0, "hook: load_with() compiled sample file");
+    _check(hook::count(HOOK_LANG_PROGRESS) == before_prog_cnt,
+           "hook: load_with() auto-detached progress hook");
+    _check(cap1.begin_cnt == 1 && cap1.end_cnt == 1 && cap1.fun_cnt == 2,
+           "hook: BEGIN(1), FUN_DONE(2), END(1) fired accurately");
+    _check(cap1.prog_cnt >= 2 && cap1.saw_done == 1 && cap1.final_pct == 1000 &&
+           cap1.final_code_bytes > 0 && cap1.final_bytes > 0,
+           "hook: PROGRESS reported 100% done, code_bytes, and bytes_done");
+
+    /* Pull API snapshot checks: outer active compile restored + last completed preserved */
+    lang_progress_t snap;
+    lang_progress_t last;
+    _check(hook::progress(&snap) && snap.active == 1,
+           "hook: hook::progress() preserved outer active compile across nested load");
+    _check(hook::last_progress(&last) && last.active == 0 && last.phase == LANG_PHASE_DONE &&
+           last.funcs_done == 2 && c::strcmp(&last.root_file[0], sample_path) == 0,
+           "hook: hook::last_progress() matches completed nested compile");
+
+    /* Second compile verifies MRU total-bytes estimate cache! */
+    _prog_cap_t cap2;
+    c::memset((u8 *)&cap2, 0, sizeof(_prog_cap_t));
+    i32 rc2 = hook::load_with(sample_path, (u8 *)&_cb_lang_prog, (u8 *)&cap2);
+    _check(rc2 == 0 && cap2.saw_est == 1 && cap2.est_bytes == cap1.final_bytes,
+           "hook: 2nd compile used MRU total-bytes cache for smooth global %");
+
+    hook::off(hb);
+    hook::off(hf);
+    hook::off(he);
+
+    /* Layer 1 CLI: load(path, 1) and compile(path) */
+    _check(load(sample_path, 1) == 0, "hook: load(path, 1) verbose CLI compiles cleanly");
+    _check(compile(sample_path) == 0, "hook: compile(path) verbose helper compiles cleanly");
+
+    /* Layer 2 CLI: watch_compile / unwatch_compile */
+    u32 wh = hook::watch_compile();
+    _check(wh != 0, "hook: watch_compile() attaches global watcher");
+    _check(c::lang_compile_file(sample_path, LANG_CF_SILENT) == 0,
+           "hook: compile runs cleanly under watch_compile()");
+    hook::unwatch_compile();
+    _check(hook::_watch_handle == 0, "hook: unwatch_compile() detaches watcher");
+
+    /* HOOK_LANG_DIAG on syntax error */
+    u8 *bad_path = "/_tmp_hook_bad.mosl";
+    u8 *bad_src  = "i64 _bad_fn( { ;;;\n";
+    gen = c::fpfs_mount_generation();
+    _check(c::fpfs_save_path_if(bad_path, bad_src, (u32)c::strlen(bad_src), gen, 0) == 0,
+           "hook: wrote temporary invalid MOSL file");
+
+    _diag_cap_t dcap;
+    c::memset((u8 *)&dcap, 0, sizeof(_diag_cap_t));
+    u32 hd = hook::on(HOOK_LANG_DIAG, (u8 *)&_cb_lang_diag, (u8 *)&dcap);
+    i32 bad_rc = c::lang_compile_file(bad_path, LANG_CF_SILENT);
+    hook::off(hd);
+    _check(bad_rc < 0 && dcap.count >= 1 && dcap.is_warn == 0 && dcap.line >= 1 &&
+           c::strlen(&dcap.msg[0]) > 0,
+           "hook: HOOK_LANG_DIAG captured structured compiler error");
+
+    /* Plugin lazy-load hooks via lang_compile_file (HOOK_PLUG_LOAD_BEGIN/END/REGISTER) */
+    _section("PLUGIN LAZY-LOAD HOOKS");
+    _order_ctx_t pord;
+    c::memset((u8 *)&pord, 0, sizeof(_order_ctx_t));
+    u32 hpb = hook::on(HOOK_PLUG_LOAD_BEGIN, (u8 *)&_cb_rec_1, (u8 *)&pord);
+    u32 hpr = hook::on(HOOK_PLUG_REGISTER,   (u8 *)&_cb_rec_2, (u8 *)&pord);
+    u32 hpe = hook::on(HOOK_PLUG_LOAD_END,   (u8 *)&_cb_rec_3, (u8 *)&pord);
+    u8 *fx_slot = plug_find("fx_bitcrush");
+    _check(fx_slot != (u8 *)(0), "hook: found lazy fx_bitcrush plugin slot");
+    i32 pl_rc = plug_ensure_loaded(fx_slot);
+    hook::off(hpb);
+    hook::off(hpr);
+    hook::off(hpe);
+    _check(pl_rc == 0 && pord.n == 3 && pord.seq[0] == 1 && pord.seq[1] == 2 && pord.seq[2] == 3,
+           "hook: plug_ensure_loaded fires LOAD_BEGIN -> REGISTER -> LOAD_END via lang_compile_file");
+
+    /* Cleanup temp files */
+    fpfs_super_t *sb = (fpfs_super_t *)c::fpfs_get_super();
+    if (sb)
+    {
+        c::fpfs_delete(sb->root_dir_lba, sb->root_dir_secs, "_tmp_hook_sample.mosl");
+        c::fpfs_delete(sb->root_dir_lba, sb->root_dir_secs, "_tmp_hook_bad.mosl");
+    }
+
+    /* Smoke-test hook::ls() output */
+    hook::ls();
+
+    _mod_end();
+}
+
+} // namespace test_hook
+
+test_hook::run_all();

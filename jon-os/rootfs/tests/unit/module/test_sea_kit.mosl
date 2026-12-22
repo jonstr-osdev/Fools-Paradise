@@ -1,0 +1,894 @@
+// ================================================================
+// Sea 3D Engine Slice 4 Unit Tests — Reusable Survival & World Kit
+//  - /lib/sea/kit/items.mosl    (DB, 8->14->20 grid, worn, jams, ammo swap, recipes, blob)
+//  - /lib/sea/kit/vitals.mosl   (meters, cascades, dual-edged bands, buffs, flags, blob)
+//  - /lib/sea/kit/shelter.mosl  (chunk_delta persistence, security rating, sleep resolver)
+//  - /lib/sea/kit/director.mosl (weather deck, spawns, events, cooldowns, heat, blob)
+//  - /lib/sea/kit/radio.mosl    (AM/FM dial, time/filter gating, battery, bearings, blob)
+//  - Strict 0 PMM page leak assertion across full save/serialize/deserialize round-trips
+// ================================================================
+
+#include "/tests/unit/module/harness.mosl"
+#include "/lib/sea/kit/items.mosl"
+#include "/lib/sea/kit/vitals.mosl"
+#include "/lib/sea/kit/shelter.mosl"
+#include "/lib/sea/kit/director.mosl"
+#include "/lib/sea/kit/radio.mosl"
+
+_mod_start("SEA SLICE 4 SURVIVAL & WORLD KIT");
+
+void _kit_setup_test_db(sea::item_db_t *db)
+{
+    sea::item_db_init(db);
+
+    /* 1: Melee bat */
+    sea::item_def_t d;
+    c::memset((u8 *)&d, 0, sizeof(sea::item_def_t));
+    d.id           = 1;
+    sea::_copy_str_n(&d.name[0], 32, "Club");
+    d.category     = KIT_CAT_MELEE;
+    d.flags        = KIT_IFLAG_USES_COND;
+    d.max_stack    = 1;
+    d.dmg          = 18.0f;
+    d.noise_rad    = 6.0f;
+    d.wear_per_use = 2.0f;
+    sea::item_db_register(db, &d);
+
+    /* 2: Pump firearm (ammo_type=1, mag_cap=6, jams below 60%) */
+    c::memset((u8 *)&d, 0, sizeof(sea::item_def_t));
+    d.id             = 2;
+    sea::_copy_str_n(&d.name[0], 32, "Scattergun");
+    d.category       = KIT_CAT_FIREARM;
+    d.flags          = KIT_IFLAG_USES_COND;
+    d.max_stack      = 1;
+    d.ammo_type      = 1;
+    d.ammo_grade     = KIT_GRADE_LIGHT;
+    d.mag_cap        = 6;
+    d.dmg            = 42.0f;
+    d.noise_rad      = 140.0f;
+    d.wear_per_use   = 2.0f;
+    d.jam_thresh_pct = 60;
+    d.jam_max_prob   = 0.50f;
+    sea::item_db_register(db, &d);
+
+    /* 10: Light shells (ammo_type=1, grade=LIGHT) */
+    c::memset((u8 *)&d, 0, sizeof(sea::item_def_t));
+    d.id         = 10;
+    sea::_copy_str_n(&d.name[0], 32, "LightShell");
+    d.category   = KIT_CAT_AMMO;
+    d.flags      = KIT_IFLAG_STACKABLE;
+    d.max_stack  = 24;
+    d.ammo_type  = 1;
+    d.ammo_grade = KIT_GRADE_LIGHT;
+    sea::item_db_register(db, &d);
+
+    /* 11: Heavy slugs (ammo_type=1, grade=HEAVY) */
+    c::memset((u8 *)&d, 0, sizeof(sea::item_def_t));
+    d.id         = 11;
+    sea::_copy_str_n(&d.name[0], 32, "HeavySlug");
+    d.category   = KIT_CAT_AMMO;
+    d.flags      = KIT_IFLAG_STACKABLE;
+    d.max_stack  = 16;
+    d.ammo_type  = 1;
+    d.ammo_grade = KIT_GRADE_HEAVY;
+    sea::item_db_register(db, &d);
+
+    /* 20: Medium pack (+6 -> 14 slots) */
+    c::memset((u8 *)&d, 0, sizeof(sea::item_def_t));
+    d.id               = 20;
+    sea::_copy_str_n(&d.name[0], 32, "MedPack");
+    d.category         = KIT_CAT_WEARABLE;
+    d.max_stack        = 1;
+    d.wear_slot        = KIT_WEAR_PACK;
+    d.pack_bonus_slots = 6;
+    sea::item_db_register(db, &d);
+
+    /* 21: Large pack (+12 -> 20 slots) */
+    c::memset((u8 *)&d, 0, sizeof(sea::item_def_t));
+    d.id               = 21;
+    sea::_copy_str_n(&d.name[0], 32, "LargePack");
+    d.category         = KIT_CAT_WEARABLE;
+    d.max_stack        = 1;
+    d.wear_slot        = KIT_WEAR_PACK;
+    d.pack_bonus_slots = 12;
+    sea::item_db_register(db, &d);
+
+    /* 22: Armor vest (torso) */
+    c::memset((u8 *)&d, 0, sizeof(sea::item_def_t));
+    d.id        = 22;
+    sea::_copy_str_n(&d.name[0], 32, "Vest");
+    d.category  = KIT_CAT_WEARABLE;
+    d.max_stack = 1;
+    d.wear_slot = KIT_WEAR_TORSO;
+    d.armor     = 24.0f;
+    sea::item_db_register(db, &d);
+
+    /* 30: Cloth material */
+    c::memset((u8 *)&d, 0, sizeof(sea::item_def_t));
+    d.id        = 30;
+    sea::_copy_str_n(&d.name[0], 32, "Cloth");
+    d.category  = KIT_CAT_MATERIAL;
+    d.flags     = KIT_IFLAG_STACKABLE;
+    d.max_stack = 10;
+    sea::item_db_register(db, &d);
+
+    /* 31: Oil */
+    c::memset((u8 *)&d, 0, sizeof(sea::item_def_t));
+    d.id        = 31;
+    sea::_copy_str_n(&d.name[0], 32, "Oil");
+    d.category  = KIT_CAT_MATERIAL;
+    d.flags     = KIT_IFLAG_STACKABLE | KIT_IFLAG_REPAIR_MAT;
+    d.max_stack = 8;
+    sea::item_db_register(db, &d);
+
+    /* 32: Spare parts */
+    c::memset((u8 *)&d, 0, sizeof(sea::item_def_t));
+    d.id        = 32;
+    sea::_copy_str_n(&d.name[0], 32, "Parts");
+    d.category  = KIT_CAT_MATERIAL;
+    d.flags     = KIT_IFLAG_STACKABLE | KIT_IFLAG_REPAIR_MAT;
+    d.max_stack = 8;
+    sea::item_db_register(db, &d);
+
+    /* 40: Raw ration */
+    c::memset((u8 *)&d, 0, sizeof(sea::item_def_t));
+    d.id        = 40;
+    sea::_copy_str_n(&d.name[0], 32, "RawCan");
+    d.category  = KIT_CAT_CONSUMABLE;
+    d.flags     = KIT_IFLAG_STACKABLE | KIT_IFLAG_COOKABLE;
+    d.max_stack = 6;
+    sea::item_db_register(db, &d);
+
+    /* 41: Hot stew (stove output) */
+    c::memset((u8 *)&d, 0, sizeof(sea::item_def_t));
+    d.id             = 41;
+    sea::_copy_str_n(&d.name[0], 32, "HotMeal");
+    d.category       = KIT_CAT_CONSUMABLE;
+    d.flags          = KIT_IFLAG_STACKABLE;
+    d.max_stack      = 4;
+    d.vital_delta[1] = 45.0f;
+    d.buff_tag       = 100;
+    d.buff_dur_sec   = 120.0f;
+    sea::item_db_register(db, &d);
+
+    /* 42: Bandage (pocket output) */
+    c::memset((u8 *)&d, 0, sizeof(sea::item_def_t));
+    d.id               = 42;
+    sea::_copy_str_n(&d.name[0], 32, "Bandage");
+    d.category         = KIT_CAT_CONSUMABLE;
+    d.flags            = KIT_IFLAG_STACKABLE;
+    d.max_stack        = 6;
+    d.cure_status_mask = KIT_STAT_BLEEDING;
+    sea::item_db_register(db, &d);
+
+    /* Recipe 100: Pocket bandage (2 Cloth -> 1 Bandage) */
+    sea::recipe_def_t rec;
+    c::memset((u8 *)&rec, 0, sizeof(sea::recipe_def_t));
+    rec.id              = 100;
+    sea::_copy_str_n(&rec.name[0], 32, "WrapBandage");
+    rec.station_tier    = KIT_STATION_POCKET;
+    rec.inputs[0].def_id = 30;
+    rec.inputs[0].count  = 2;
+    rec.input_count     = 1;
+    rec.out_def_id      = 42;
+    rec.out_count       = 1;
+    sea::item_db_register_recipe(db, &rec);
+
+    /* Recipe 101: Pocket field-oil firearm (>50% cond, +30% up to 90%) */
+    c::memset((u8 *)&rec, 0, sizeof(sea::recipe_def_t));
+    rec.id                = 101;
+    sea::_copy_str_n(&rec.name[0], 32, "QuickOil");
+    rec.station_tier      = KIT_STATION_POCKET;
+    rec.inputs[0].def_id  = 31;
+    rec.inputs[0].count   = 1;
+    rec.input_count       = 1;
+    rec.target_category   = KIT_CAT_FIREARM;
+    rec.min_cond_req      = 50;
+    rec.max_cond_req      = 89;
+    rec.repair_cond_delta = 30;
+    rec.max_cond_out      = 90;
+    sea::item_db_register_recipe(db, &rec);
+
+    /* Recipe 102: Stove hot meal (1 RawCan -> 1 HotMeal) */
+    c::memset((u8 *)&rec, 0, sizeof(sea::recipe_def_t));
+    rec.id               = 102;
+    sea::_copy_str_n(&rec.name[0], 32, "CookMeal");
+    rec.station_tier     = KIT_STATION_STOVE;
+    rec.inputs[0].def_id = 40;
+    rec.inputs[0].count  = 1;
+    rec.input_count      = 1;
+    rec.out_def_id       = 41;
+    rec.out_count        = 1;
+    sea::item_db_register_recipe(db, &rec);
+
+    /* Recipe 103: Bench firearm rebuild (<50% cond -> up to 95%) */
+    c::memset((u8 *)&rec, 0, sizeof(sea::recipe_def_t));
+    rec.id                = 103;
+    sea::_copy_str_n(&rec.name[0], 32, "BenchRebuild");
+    rec.station_tier      = KIT_STATION_BENCH;
+    rec.inputs[0].def_id  = 31;
+    rec.inputs[0].count   = 1;
+    rec.inputs[1].def_id  = 32;
+    rec.inputs[1].count   = 2;
+    rec.input_count       = 2;
+    rec.target_category   = KIT_CAT_FIREARM;
+    rec.min_cond_req      = 1;
+    rec.max_cond_req      = 49;
+    rec.repair_cond_delta = 65;
+    rec.max_cond_out      = 95;
+    sea::item_db_register_recipe(db, &rec);
+}
+
+void _run_sea_kit_tests()
+{
+    u64 pmm_start = c::pmm_free_pages();
+
+    /* ------------------------------------------------------------
+     * 1. kit/items.mosl — Registry, 8->14->20 Packs, Worn & Hotbar
+     * ------------------------------------------------------------ */
+    _section("S4.1: ITEMS DB, PACK EXPANSION (8->14->20), WORN & HOTBAR");
+
+    sea::item_db_t db;
+    _kit_setup_test_db(&db);
+    _check(db.def_count == 13 && db.recipe_count == 4,
+           "items: registered 13 item defs and 4 tiered recipes cleanly");
+
+    sea::kit_inv_t inv;
+    sea::kit_inv_init(&inv, KIT_INV_BASE_SLOTS);
+    _check(sea::kit_inv_capacity(&inv) == 8 && sea::kit_inv_used_slots(&inv) == 0,
+           "items: base inventory starts at 8 slots and 0 used");
+
+    /* Fill all 8 base slots with non-stackable clubs; 9th must be rejected */
+    u32 added_clubs = sea::kit_inv_add(&db, &inv, 1, 9, 80, 100);
+    _check(added_clubs == 8 && sea::kit_inv_used_slots(&inv) == 8,
+           "items: enforces 8-slot base cap cleanly without overflow");
+
+    /* Free 1 slot, add MedPack (+6 -> 14), wear it */
+    sea::kit_inv_remove_slot(&inv, 7, 1);
+    sea::kit_inv_add(&db, &inv, 20, 1, 100, 100);
+    bool wore_med = sea::kit_inv_wear_from_grid(&db, &inv, 7);
+    _check(wore_med && sea::kit_inv_capacity(&inv) == 14 && sea::kit_inv_used_slots(&inv) == 7,
+           "items: wearing medium pack expands capacity 8 -> 14");
+
+    /* Equip LargePack (+12 -> 20) and fill to 16 slots */
+    sea::kit_inv_add(&db, &inv, 21, 1, 100, 100);
+    bool wore_lrg = sea::kit_inv_wear_from_grid(&db, &inv, 7);
+    _check(wore_lrg && sea::kit_inv_capacity(&inv) == 20,
+           "items: wearing large pack expands capacity 14 -> 20 (med pack swapped to grid)");
+
+    sea::kit_inv_add(&db, &inv, 1, 8, 90, 100);
+    _check(sea::kit_inv_used_slots(&inv) == 16,
+           "items: can populate slots beyond 14 when 20-slot pack is worn");
+
+    /* Shrinking pack back to MedPack (14) while 16 slots occupied must fail safely */
+    i32 med_slot = -1;
+    for (u32 i = 0; i < 20; i++)
+    {
+        if (inv.grid[i].def_id == 20)
+        {
+            med_slot = (i32)i;
+            break;
+        }
+    }
+    bool shrink_blocked = !sea::kit_inv_wear_from_grid(&db, &inv, (u32)med_slot);
+    _check(shrink_blocked && sea::kit_inv_capacity(&inv) == 20 && sea::kit_inv_used_slots(&inv) == 16,
+           "items: refuses pack downgrade that would drop items beyond smaller capacity");
+
+    /* Remove excess clubs, shrink to 14, then unwear down to 8 */
+    sea::kit_inv_remove(&inv, 1, 12);
+    bool shrink_ok = sea::kit_inv_wear_from_grid(&db, &inv, (u32)med_slot);
+    _check(shrink_ok && sea::kit_inv_capacity(&inv) == 14,
+           "items: pack downgrade succeeds & compacts grid once items fit");
+
+    bool unwear_ok = sea::kit_inv_unwear_to_grid(&db, &inv, KIT_WEAR_PACK);
+    _check(unwear_ok && sea::kit_inv_capacity(&inv) == 8 && sea::kit_inv_count_item(&inv, 20) == 1,
+           "items: unwearing pack restores 8-slot base capacity and returns pack to grid");
+
+    /* Worn armor scaling + hotbar + stack split */
+    sea::kit_inv_init(&inv, KIT_INV_BASE_SLOTS);
+    sea::kit_inv_add(&db, &inv, 22, 1, 100, 100);
+    sea::kit_inv_wear_from_grid(&db, &inv, 0);
+    f32 arm_full = sea::kit_inv_total_armor(&db, &inv);
+    inv.worn[KIT_WEAR_TORSO - 1].cond_pct = 50;
+    f32 arm_half = sea::kit_inv_total_armor(&db, &inv);
+    _check(is_close_f32(arm_full, 24.0f, 0.01f) && arm_half < arm_full && arm_half > 10.0f,
+           "items: worn armor total scales smoothly with garment condition %");
+
+    sea::kit_inv_add(&db, &inv, 30, 6, 100, 100);
+    bool split_ok = sea::kit_inv_split_stack(&inv, 0, 2);
+    _check(split_ok && inv.grid[0].count == 4 && inv.grid[1].count == 2,
+           "items: kit_inv_split_stack divides stack into free slot");
+
+    sea::kit_inv_set_hotbar(&inv, 0, 1);
+    sea::item_inst_t *hbi = sea::kit_inv_get_hotbar_item(&inv, 0);
+    _check(hbi != (sea::item_inst_t *)(0) && hbi->def_id == 30 && hbi->count == 2,
+           "items: hotbar lookup resolves bound grid item");
+    sea::kit_inv_remove_slot(&inv, 1, 2);
+    _check(sea::kit_inv_get_hotbar_item(&inv, 0) == (sea::item_inst_t *)(0) && inv.hotbar[0] == -1,
+           "items: emptying grid slot automatically clears stale hotbar binding");
+
+    /* ------------------------------------------------------------
+     * 2. kit/items.mosl — Firearms, Jams, Ammo Grade Swap & Recipes
+     * ------------------------------------------------------------ */
+    _section("S4.2: FIREARMS, JAMS, AMMO GRADE SWAP & TIERED RECIPES");
+
+    sea::kit_inv_init(&inv, KIT_INV_BASE_SLOTS);
+    sea::kit_inv_add(&db, &inv, 2, 1, 90, 100);    /* slot 0: Scattergun at 90% */
+    sea::kit_inv_add(&db, &inv, 10, 10, 100, 100); /* slot 1: 10 LightShells */
+    sea::kit_inv_add(&db, &inv, 11, 8, 100, 100);  /* slot 2: 8 HeavySlugs */
+
+    f32 jp90 = sea::kit_item_jam_chance(&db, &inv.grid[0]);
+    inv.grid[0].cond_pct = 45;
+    f32 jp45 = sea::kit_item_jam_chance(&db, &inv.grid[0]);
+    inv.grid[0].cond_pct = 15;
+    f32 jp15 = sea::kit_item_jam_chance(&db, &inv.grid[0]);
+    inv.grid[0].cond_pct = 90;
+    _check(jp90 == 0.0f && jp45 > 0.0f && jp15 > jp45,
+           "firearm: jam chance is 0 above threshold and rises monotonically as condition drops");
+
+    sea::rng_t r1;
+    sea::rng_t r2;
+    sea::rng_seed(&r1, 0xCAFEBABE, 1);
+    sea::rng_seed(&r2, 0xCAFEBABE, 1);
+    _check(sea::kit_firearm_fire(&db, &inv.grid[0], &r1) == KIT_FIRE_EMPTY,
+           "firearm: unloaded weapon reports KIT_FIRE_EMPTY");
+
+    u32 loaded1 = sea::kit_firearm_reload(&db, &inv, 0, KIT_GRADE_LIGHT);
+    _check(loaded1 == 6 && inv.grid[0].loaded_ammo == 6 &&
+           inv.grid[0].loaded_grade == KIT_GRADE_LIGHT && sea::kit_inv_count_item(&inv, 10) == 4,
+           "firearm: loads 6 LightShells up to mag_cap and decrements grid stack");
+
+    u32 shot1 = sea::kit_firearm_fire(&db, &inv.grid[0], &r1);
+    u32 shot2 = sea::kit_firearm_fire(&db, &inv.grid[0], &r1);
+    _check(shot1 == KIT_FIRE_OK && shot2 == KIT_FIRE_OK &&
+           inv.grid[0].loaded_ammo == 4 && inv.grid[0].cond_pct == 86,
+           "firearm: firing decrements loaded_ammo and degrades condition");
+
+    /* Swap ammo grade mid-mag: returns 4 LightShells to grid and loads 6 HeavySlugs */
+    u32 loaded2 = sea::kit_firearm_reload(&db, &inv, 0, KIT_GRADE_HEAVY);
+    _check(loaded2 == 6 && inv.grid[0].loaded_ammo == 6 &&
+           inv.grid[0].loaded_grade == KIT_GRADE_HEAVY &&
+           sea::kit_inv_count_item(&inv, 10) == 8 && sea::kit_inv_count_item(&inv, 11) == 2,
+           "firearm: ammo grade swap returns remaining old rounds cleanly and loads new grade");
+
+    /* Deterministic jam & jam clearing at low condition */
+    sea::item_inst_t w_a = inv.grid[0];
+    w_a.cond_pct = 15;
+    w_a.loaded_ammo = 6;
+    sea::item_inst_t w_b = w_a;
+
+    bool det_jam_match = true;
+    bool saw_jam = false;
+    for (u32 s = 0; s < 16; s++)
+    {
+        u32 ra = sea::kit_firearm_fire(&db, &w_a, &r1);
+        u32 rb = sea::kit_firearm_fire(&db, &w_b, &r2);
+        if (ra != rb)
+        {
+            det_jam_match = false;
+        }
+        if (ra == KIT_FIRE_JAMMED)
+        {
+            saw_jam = true;
+            u8 before_ammo = w_a.loaded_ammo;
+            u32 re_jam = sea::kit_firearm_fire(&db, &w_a, &r1);
+            if (re_jam != KIT_FIRE_JAMMED || w_a.loaded_ammo != before_ammo)
+            {
+                det_jam_match = false;
+            }
+            sea::kit_firearm_clear_jam(&w_a);
+            sea::kit_firearm_clear_jam(&w_b);
+        }
+        if (w_a.loaded_ammo == 0)
+        {
+            w_a.loaded_ammo = 6;
+            w_b.loaded_ammo = 6;
+        }
+        if (w_a.cond_pct < 5)
+        {
+            w_a.cond_pct = 15;
+            w_b.cond_pct = 15;
+        }
+    }
+    _check(det_jam_match && saw_jam,
+           "firearm: low-condition jamming is 100% deterministic and clears cleanly via clear_jam");
+
+    w_a.cond_pct = 0;
+    _check(sea::kit_firearm_fire(&db, &w_a, &r1) == KIT_FIRE_BROKEN,
+           "firearm: 0% condition returns KIT_FIRE_BROKEN");
+
+    /* Tiered recipes: Pocket / Stove / Bench + Repair threshold enforcement */
+    sea::kit_inv_init(&inv, KIT_INV_BASE_SLOTS);
+    sea::kit_inv_add(&db, &inv, 2, 1, 55, 100);  /* slot 0: firearm at 55% */
+    sea::kit_inv_add(&db, &inv, 30, 3, 100, 100); /* Cloth */
+    sea::kit_inv_add(&db, &inv, 31, 3, 100, 100); /* Oil */
+    sea::kit_inv_add(&db, &inv, 32, 3, 100, 100); /* Parts */
+    sea::kit_inv_add(&db, &inv, 40, 2, 100, 100); /* RawCan */
+
+    bool pocket_band = sea::kit_craft(&db, &inv, 100, KIT_STATION_POCKET, -1);
+    _check(pocket_band && sea::kit_inv_count_item(&inv, 42) == 1 && sea::kit_inv_count_item(&inv, 30) == 1,
+           "recipes: Pocket crafting consumes inputs and produces output");
+
+    bool stove_blocked_pocket = !sea::kit_can_craft(&db, &inv, 102, KIT_STATION_POCKET, -1);
+    bool stove_blocked_bench  = !sea::kit_can_craft(&db, &inv, 102, KIT_STATION_BENCH, -1);
+    bool stove_ok             = sea::kit_craft(&db, &inv, 102, KIT_STATION_STOVE, -1);
+    _check(stove_blocked_pocket && stove_blocked_bench && stove_ok && sea::kit_inv_count_item(&inv, 41) == 1,
+           "recipes: Stove recipe strictly requires KIT_STATION_STOVE");
+
+    bool oil_ok = sea::kit_craft(&db, &inv, 101, KIT_STATION_POCKET, 0);
+    _check(oil_ok && inv.grid[0].cond_pct == 85,
+           "recipes: Pocket quick-oil repairs >50% firearm (55% -> 85%)");
+
+    /* Ruined firearm (<50%) cannot use Pocket quick-oil; requires Bench rebuild */
+    inv.grid[0].cond_pct = 35;
+    inv.grid[0].jammed   = 1;
+    bool oil_blocked_ruined   = !sea::kit_can_craft(&db, &inv, 101, KIT_STATION_POCKET, 0);
+    bool bench_blocked_pocket = !sea::kit_can_craft(&db, &inv, 103, KIT_STATION_POCKET, 0);
+    bool bench_rebuild_ok     = sea::kit_craft(&db, &inv, 103, KIT_STATION_BENCH, 0);
+    _check(oil_blocked_ruined && bench_blocked_pocket && bench_rebuild_ok &&
+           inv.grid[0].cond_pct == 95 && inv.grid[0].jammed == 0,
+           "recipes: Bench rebuild repairs <50% ruined firearm to 95% and clears jam");
+
+    /* ------------------------------------------------------------
+     * 3. kit/vitals.mosl — Meters, Dual-Edged Bands, Buffs & Flags
+     * ------------------------------------------------------------ */
+    _section("S4.3: VITALS, DUAL-EDGED BANDS, CASCADES & TIMED BUFFS");
+
+    sea::kit_vitals_t vit;
+    sea::vitals_init(&vit);
+
+    sea::vital_def_t vd;
+    /* 0: Health */
+    c::memset((u8 *)&vd, 0, sizeof(sea::vital_def_t));
+    vd.id = 1; sea::_copy_str_n(&vd.name[0], 24, "Health");
+    vd.min_val = 0.0f; vd.max_val = 100.0f; vd.default_val = 100.0f;
+    vd.low_thresh = 30.0f; vd.high_thresh = 75.0f; vd.zero_damage_vital = KIT_VITAL_NONE;
+    i32 vi_hp = sea::vitals_register(&vit, &vd);
+
+    /* 1: Nutrition (cascades damage to Health when 0) */
+    c::memset((u8 *)&vd, 0, sizeof(sea::vital_def_t));
+    vd.id = 2; sea::_copy_str_n(&vd.name[0], 24, "Nutrition");
+    vd.min_val = 0.0f; vd.max_val = 100.0f; vd.default_val = 80.0f;
+    vd.drain_per_sec = 0.5f; vd.activity_mult = 0.5f;
+    vd.low_thresh = 25.0f; vd.high_thresh = 75.0f;
+    vd.zero_damage_vital = (u32)vi_hp; vd.zero_damage_rate = 2.0f;
+    i32 vi_nut = sea::vitals_register(&vit, &vd);
+
+    /* 2: Clarity (dual-edged: <35 LOW, 35..69 NORMAL, >=70 HIGH) */
+    c::memset((u8 *)&vd, 0, sizeof(sea::vital_def_t));
+    vd.id = 3; sea::_copy_str_n(&vd.name[0], 24, "Clarity");
+    vd.min_val = 0.0f; vd.max_val = 100.0f; vd.default_val = 85.0f;
+    vd.low_thresh = 35.0f; vd.high_thresh = 70.0f; vd.zero_damage_vital = KIT_VITAL_NONE;
+    i32 vi_clr = sea::vitals_register(&vit, &vd);
+
+    _check(vi_hp == 0 && vi_nut == 1 && vi_clr == 2,
+           "vitals: registers generic meters with sequential indices");
+
+    /* Dual-edged band thresholds */
+    sea::vitals_set(&vit, (u32)vi_clr, 85.0f);
+    u32 b_hi = sea::vitals_band(&vit, (u32)vi_clr);
+    sea::vitals_set(&vit, (u32)vi_clr, 52.0f);
+    u32 b_mid = sea::vitals_band(&vit, (u32)vi_clr);
+    sea::vitals_set(&vit, (u32)vi_clr, 20.0f);
+    u32 b_lo = sea::vitals_band(&vit, (u32)vi_clr);
+    _check(b_hi == KIT_BAND_HIGH && b_mid == KIT_BAND_NORMAL && b_lo == KIT_BAND_LOW,
+           "vitals: vitals_band resolves dual-edged HIGH / NORMAL / LOW cleanly");
+
+    /* Passive + activity drain + zero-threshold cascade */
+    sea::vitals_update(&vit, 10.0f, 1.0f); /* Nutrition drains (0.5+0.5)*10 = 10 -> 70 */
+    _check(is_close_f32(sea::vitals_get(&vit, (u32)vi_nut), 70.0f, 0.05f),
+           "vitals: passive + activity drain ticks accurately");
+
+    sea::vitals_set(&vit, (u32)vi_nut, 0.0f);
+    sea::vitals_update(&vit, 5.0f, 0.0f); /* Starving 5s -> Health drops by 2.0*5 = 10 -> 90 */
+    _check(is_close_f32(sea::vitals_get(&vit, (u32)vi_hp), 90.0f, 0.05f),
+           "vitals: zero-threshold cascade drains target vital cleanly");
+
+    /* Timed buff + persistent manual flag interaction */
+    sea::vitals_set(&vit, (u32)vi_nut, 60.0f);
+    sea::vitals_set_flag(&vit, KIT_STAT_BLEEDING, true);
+    sea::vitals_add_buff(&vit, 100, (u32)vi_hp, 2.0f, 4.0f, KIT_STAT_WELL_FED);
+    _check(sea::vitals_has_flag(&vit, KIT_STAT_BLEEDING) &&
+           sea::vitals_has_flag(&vit, KIT_STAT_WELL_FED) &&
+           sea::vitals_has_buff(&vit, 100),
+           "vitals: active buff grants its status bit alongside manual flags");
+
+    sea::vitals_update(&vit, 5.0f, 0.0f); /* Buff applies for 4s (+8 HP -> 98) then expires */
+    _check(is_close_f32(sea::vitals_get(&vit, (u32)vi_hp), 98.0f, 0.05f) &&
+           !sea::vitals_has_buff(&vit, 100) &&
+           !sea::vitals_has_flag(&vit, KIT_STAT_WELL_FED) &&
+           sea::vitals_has_flag(&vit, KIT_STAT_BLEEDING),
+           "vitals: expired buff clears its status bit while preserving manual flags");
+
+    /* ------------------------------------------------------------
+     * 4. kit/shelter.mosl — Chunk Deltas, Security & Hybrid Sleep
+     * ------------------------------------------------------------ */
+    _section("S4.4: SHELTER FORTIFICATION, CHUNK DELTAS & HYBRID SLEEP");
+
+    sea::chunk_delta_store_t ds;
+    sea::delta_store_init(&ds);
+
+    sea::fort_slot_t slots[4];
+    sea::fort_slot_init(&slots[0], 2, -1, 10, KIT_SLOT_WINDOW);
+    sea::fort_slot_init(&slots[1], 2, -1, 11, KIT_SLOT_WINDOW);
+    sea::fort_slot_init(&slots[2], 2, -1, 12, KIT_SLOT_DOOR);
+    sea::fort_slot_init(&slots[3], 2, -1, 13, KIT_SLOT_HALLWAY);
+
+    sea::shelter_eval_t ev_un;
+    u32 t_un = sea::shelter_eval_security(&slots[0], 4, false, &ev_un);
+    _check(t_un == KIT_SEC_UNSAFE && ev_un.open_entries == 3,
+           "shelter: completely unfortified building rates KIT_SEC_UNSAFE");
+
+    /* Board only 1 window + lock door -> still 1 open window => capped at RISKY */
+    sea::fort_slot_add_plank(&ds, &slots[0]);
+    sea::fort_slot_add_plank(&ds, &slots[0]);
+    sea::fort_slot_reinforce_door(&ds, &slots[2], true, 60.0f);
+    sea::shelter_eval_t ev_risk;
+    u32 t_risk = sea::shelter_eval_security(&slots[0], 4, false, &ev_risk);
+    _check(t_risk == KIT_SEC_RISKY && ev_risk.open_entries == 1,
+           "shelter: leaving one window unboarded caps security at KIT_SEC_RISKY");
+
+    /* Board both windows to 3 planks, but leave curtains open with indoor light leak */
+    sea::fort_slot_add_plank(&ds, &slots[0]);
+    sea::fort_slot_add_plank(&ds, &slots[1]);
+    sea::fort_slot_add_plank(&ds, &slots[1]);
+    sea::fort_slot_add_plank(&ds, &slots[1]);
+    sea::fort_slot_reinforce_door(&ds, &slots[2], true, 30.0f);
+    sea::shelter_eval_t ev_leak;
+    u32 t_leak = sea::shelter_eval_security(&slots[0], 4, true, &ev_leak);
+    _check(t_leak < KIT_SEC_FORTIFIED && ev_leak.uncurtained_windows == 2,
+           "shelter: light leak through uncurtained windows prevents FORTIFIED rating");
+
+    /* Close curtains + arm hallway alarm trap -> FORTIFIED */
+    sea::fort_slot_set_curtain(&ds, &slots[0], true);
+    sea::fort_slot_set_curtain(&ds, &slots[1], true);
+    sea::fort_slot_set_trap(&ds, &slots[3], KIT_TRAP_ALARM, true);
+    sea::shelter_eval_t ev_fort;
+    u32 t_fort = sea::shelter_eval_security(&slots[0], 4, true, &ev_fort);
+    _check(t_fort == KIT_SEC_FORTIFIED && ev_fort.score >= 85 && ev_fort.armed_alarms == 1,
+           "shelter: full boards + closed curtains + door brace + alarm reaches FORTIFIED");
+
+    /* Deterministic sleep resolver across tiers */
+    sea::sleep_result_t sr_a;
+    sea::sleep_result_t sr_b;
+    sea::shelter_resolve_sleep(998877, 3, 42, &ev_risk, &slots[0], 4, 0.55f, &sr_a);
+    sea::shelter_resolve_sleep(998877, 3, 42, &ev_risk, &slots[0], 4, 0.55f, &sr_b);
+    _check(sr_a.outcome == sr_b.outcome && is_close_f32(sr_a.wake_hour, sr_b.wake_hour, 0.001f),
+           "shelter: shelter_resolve_sleep is 100% deterministic for identical inputs");
+
+    u32 fort_peaceful = 0;
+    u32 risk_breaches = 0;
+    u32 risk_warned   = 0;
+    u32 unsafe_bad    = 0;
+    ev_risk.armed_alarms = 1;
+    for (u32 d = 1; d <= 64; d++)
+    {
+        sea::sleep_result_t rf;
+        sea::shelter_resolve_sleep(123456, d, 7, &ev_fort, &slots[0], 4, 0.40f, &rf);
+        if (rf.outcome == KIT_SLEEP_PEACEFUL && is_close_f32(rf.wake_hour, 6.0f, 0.01f))
+        {
+            fort_peaceful++;
+        }
+        sea::sleep_result_t rr;
+        sea::shelter_resolve_sleep(123456, d, 7, &ev_risk, &slots[0], 4, 0.60f, &rr);
+        if (rr.outcome == KIT_SLEEP_BREACH && rr.wake_hour >= 1.5f && rr.wake_hour <= 3.5f)
+        {
+            risk_breaches++;
+            if (rr.alarm_warned && rr.breach_slot_idx >= 0)
+            {
+                risk_warned++;
+            }
+        }
+        sea::sleep_result_t ru;
+        sea::shelter_resolve_sleep(123456, d, 7, &ev_un, &slots[0], 4, 0.65f, &ru);
+        if (ru.outcome == KIT_SLEEP_CAPTURED || ru.outcome == KIT_SLEEP_BREACH)
+        {
+            unsafe_bad++;
+        }
+    }
+    _check(fort_peaceful == 64 && risk_breaches > 10 && risk_warned == risk_breaches && unsafe_bad >= 55,
+           "shelter: FORTIFIED sleeps peacefully, RISKY triggers 2:30AM alarm breaches, UNSAFE is lethal");
+
+    /* Breach damage knocks planks down cleanly */
+    sea::fort_slot_damage(&ds, &slots[0], 45.0f);
+    _check(slots[0].planks == 2 && slots[0].hp < 60.0f,
+           "shelter: fort_slot_damage reduces HP and breaks planks cleanly");
+
+    /* ------------------------------------------------------------
+     * 5. kit/director.mosl — Weather, Spawns, Events & Cooldowns
+     * ------------------------------------------------------------ */
+    _section("S4.5: DIRECTOR WEATHER DECK, SPAWNS, EVENTS & COOLDOWNS");
+
+    sea::kit_director_t dir1;
+    sea::kit_director_t dir2;
+    sea::director_init(&dir1, 445566);
+    sea::director_init(&dir2, 445566);
+
+    sea::weather_def_t wd;
+    c::memset((u8 *)&wd, 0, sizeof(sea::weather_def_t));
+    wd.id = 1; sea::_copy_str_n(&wd.name[0], 24, "Clear");
+    wd.fog_mult = 1.0f; wd.vis_mult = 1.0f; wd.weight = 5.0f; wd.min_day = 1;
+    wd.min_dur_min = 30.0f; wd.max_dur_min = 60.0f;
+    sea::director_add_weather(&dir1, &wd);
+    sea::director_add_weather(&dir2, &wd);
+
+    c::memset((u8 *)&wd, 0, sizeof(sea::weather_def_t));
+    wd.id = 2; sea::_copy_str_n(&wd.name[0], 24, "Fog");
+    wd.fog_mult = 2.5f; wd.vis_mult = 0.35f; wd.weight = 3.0f; wd.min_day = 1;
+    wd.min_dur_min = 20.0f; wd.max_dur_min = 40.0f;
+    sea::director_add_weather(&dir1, &wd);
+    sea::director_add_weather(&dir2, &wd);
+
+    c::memset((u8 *)&wd, 0, sizeof(sea::weather_def_t));
+    wd.id = 3; sea::_copy_str_n(&wd.name[0], 24, "HazardNoon");
+    wd.fog_mult = 1.8f; wd.vis_mult = 0.5f; wd.radio_static_add = 0.8f;
+    wd.weight = 100.0f; wd.min_day = 2; wd.midday_only = 1; wd.is_hazard = 1;
+    wd.min_dur_min = 10.0f; wd.max_dur_min = 15.0f;
+    sea::director_add_weather(&dir1, &wd);
+    sea::director_add_weather(&dir2, &wd);
+
+    sea::spawn_rule_t sr;
+    /* Rule 10: Daytime Tier 1 anywhere */
+    c::memset((u8 *)&sr, 0, sizeof(sea::spawn_rule_t));
+    sr.id = 10; sr.tier = 1; sr.min_day = 1; sr.biome_mask = KIT_BIOME_MASK_ALL;
+    sr.min_dist = 0.0f; sr.weight = 10.0f; sr.cooldown_sec = 20.0f;
+    sea::director_add_spawn(&dir1, &sr);
+    sea::director_add_spawn(&dir2, &sr);
+
+    /* Rule 20: Night-only Tier 2 in biome 2 */
+    c::memset((u8 *)&sr, 0, sizeof(sea::spawn_rule_t));
+    sr.id = 20; sr.tier = 2; sr.min_day = 1; sr.biome_mask = ((u32)1 << 2);
+    sr.min_dist = 100.0f; sr.weight = 20.0f; sr.cooldown_sec = 30.0f; sr.night_only = 1;
+    sea::director_add_spawn(&dir1, &sr);
+    sea::director_add_spawn(&dir2, &sr);
+
+    /* Rule 30: Hazard-weather-only Tier 3 */
+    c::memset((u8 *)&sr, 0, sizeof(sea::spawn_rule_t));
+    sr.id = 30; sr.tier = 3; sr.min_day = 2; sr.biome_mask = KIT_BIOME_MASK_ALL;
+    sr.min_dist = 0.0f; sr.weight = 50.0f; sr.cooldown_sec = 10.0f; sr.hazard_weather_only = 1;
+    sea::director_add_spawn(&dir1, &sr);
+    sea::director_add_spawn(&dir2, &sr);
+
+    /* Event rule 50: Low-band only (max_filter_band = 0) */
+    sea::event_rule_t er;
+    c::memset((u8 *)&er, 0, sizeof(sea::event_rule_t));
+    er.id = 50; er.min_day = 1; er.biome_mask = KIT_BIOME_MASK_ALL;
+    er.max_filter_band = KIT_BAND_LOW; er.weight = 10.0f; er.cooldown_sec = 15.0f;
+    sea::director_add_event(&dir1, &er);
+    sea::director_add_event(&dir2, &er);
+
+    sea::clock_t clk;
+    sea::clock_init(&clk, 12.0f, 1.0f, 1, 5); /* Day 1 noon */
+    /* On Day 1 noon at dist=50, biome=0: only spawn 10 is eligible */
+    u32 sp1 = sea::director_roll_spawn(&dir1, &clk, 50.0f, 0, false);
+    u32 sp1_cd = sea::director_roll_spawn(&dir1, &clk, 50.0f, 0, false);
+    _check(sp1 == 10 && sp1_cd == 0,
+           "director: weighted spawn rolls eligible rule and enforces cooldown suppression");
+
+    /* Event 50 requires KIT_BAND_LOW */
+    u32 ev_hi = sea::director_roll_event(&dir1, &clk, 50.0f, 0, KIT_BAND_HIGH);
+    u32 ev_lo = sea::director_roll_event(&dir1, &clk, 50.0f, 0, KIT_BAND_LOW);
+    _check(ev_hi == 0 && ev_lo == 50,
+           "director: event rule respects max_filter_band gating cleanly");
+
+    /* Advance 25s -> cooldown expires; heat spikes threat and decays */
+    sea::director_add_heat(&dir1, 0.8f);
+    sea::director_update(&dir1, 0.1f, &clk);
+    f32 thr_hot = dir1.threat_level;
+    sea::director_update(&dir1, 25.0f, &clk);
+    f32 thr_cool = dir1.threat_level;
+    u32 sp1_after = sea::director_roll_spawn(&dir1, &clk, 50.0f, 0, false);
+    _check(thr_hot > thr_cool && sp1_after == 10,
+           "director: noise heat raises threat then decays, and cooldowns recover");
+
+    /* Day 2 noon weather roll picks weighted HazardNoon (weight 100); night blocks midday_only */
+    sea::clock_init(&clk, 2.0f, 1.0f, 2, 6); /* Day 2 02:00 AM */
+    dir2.weather_rem_min = 0.5f;
+    sea::director_update(&dir2, 1.0f, &clk);
+    sea::weather_def_t *w_night = sea::director_cur_weather(&dir2);
+    _check(w_night != (sea::weather_def_t *)(0) && w_night->id != 3,
+           "director: midday_only hazard weather never activates at 02:00 AM");
+
+    /* Night spawn in biome 2 at dist 150 unlocks Rule 20 */
+    u32 sp_night = sea::director_roll_spawn(&dir2, &clk, 150.0f, 2, false);
+    _check(sp_night == 10 || sp_night == 20,
+           "director: night + biome_mask + min_dist unlocks eligible Tier-2 spawn rule");
+
+    /* Manual hazard weather enables hazard_weather_only Rule 30 */
+    sea::clock_init(&clk, 12.0f, 1.0f, 2, 6);
+    sea::director_set_weather(&dir2, 3, 15.0f);
+    dir2.spawns[0].cooldown_rem = 10.0f;
+    u32 sp_haz = sea::director_roll_spawn(&dir2, &clk, 10.0f, 0, false);
+    _check(sp_haz == 30,
+           "director: active hazard weather unlocks hazard_weather_only Tier-3 spawn");
+
+    /* ------------------------------------------------------------
+     * 6. kit/radio.mosl — AM/FM Dial, Gating, Battery & Bearings
+     * ------------------------------------------------------------ */
+    _section("S4.6: RADIO AM/FM DIAL, TIME/FILTER GATING & BEARINGS");
+
+    sea::kit_radio_t rad;
+    sea::radio_init(&rad);
+
+    sea::radio_station_t st;
+    /* Station 1: FM 94.7 MHz global always-on */
+    c::memset((u8 *)&st, 0, sizeof(sea::radio_station_t));
+    st.id = 1; st.band = KIT_BAND_FM; st.active = 1;
+    st.freq_khz = 94700.0f; st.bandwidth_khz = 180.0f;
+    sea::_copy_str_n(&st.label[0], 32, "LocalFM");
+    sea::radio_add_station(&rad, &st);
+
+    /* Station 2: FM 101.3 MHz directional beacon at (0, 0, -500), range 1000m */
+    c::memset((u8 *)&st, 0, sizeof(sea::radio_station_t));
+    st.id = 2; st.band = KIT_BAND_FM; st.active = 1; st.has_bearing = 1;
+    st.freq_khz = 101300.0f; st.bandwidth_khz = 180.0f;
+    st.world_pos = vec3_f32(0.0f, 0.0f, -500.0f);
+    st.max_range = 1000.0f;
+    sea::_copy_str_n(&st.label[0], 32, "NorthBeacon");
+    sea::radio_add_station(&rad, &st);
+
+    /* Station 3: AM 1040 kHz secret night station (22:00..04:00, filter 0..34) */
+    c::memset((u8 *)&st, 0, sizeof(sea::radio_station_t));
+    st.id = 3; st.band = KIT_BAND_AM; st.active = 1;
+    st.freq_khz = 1040.0f; st.bandwidth_khz = 15.0f;
+    st.hour_min = 22; st.hour_max = 4;
+    st.min_filter_val = 0.0f; st.max_filter_val = 34.0f;
+    sea::_copy_str_n(&st.label[0], 32, "NightAM");
+    sea::radio_add_station(&rad, &st);
+
+    u8 fbuf[32];
+    sea::radio_fmt_freq(&rad, &fbuf[0], 32);
+    _check(c::strcmp(&fbuf[0], "FM 94.7 MHz") == 0,
+           "radio: radio_fmt_freq formats FM MHz cleanly");
+
+    sea::clock_init(&clk, 14.0f, 1.0f, 1, 5);
+    sea::radio_set_power(&rad, true);
+    sea::radio_update(&rad, 1.0f, &clk, vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(0.0f, 0.0f, -1.0f), 60.0f, 0.0f);
+    _check(rad.active_station_id == 1 && rad.signal_strength > 0.98f && rad.static_level < 0.05f,
+           "radio: exact FM frequency lock yields full signal and minimal static");
+
+    /* Detune far away -> drops to static; external env_static raises static */
+    sea::radio_tune(&rad, 2000.0f);
+    sea::radio_update(&rad, 1.0f, &clk, vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(0.0f, 0.0f, -1.0f), 60.0f, 0.0f);
+    _check(rad.active_station_id == 0 && rad.signal_strength == 0.0f && rad.static_level >= 0.99f,
+           "radio: detuning between stations yields pure static");
+
+    /* Directional bearing on FM 101.3: facing north (-Z) vs east (+X) vs south (+Z) */
+    sea::radio_set_freq(&rad, 101300.0f);
+    sea::radio_update(&rad, 0.5f, &clk, vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(0.0f, 0.0f, -1.0f), 60.0f, 0.0f);
+    f32 err_on   = rad.bearing_error_deg;
+    f32 rate_on  = rad.bearing_beep_rate;
+    sea::radio_update(&rad, 0.5f, &clk, vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 0.0f, 0.0f), 60.0f, 0.0f);
+    f32 err_90   = rad.bearing_error_deg;
+    f32 rate_90  = rad.bearing_beep_rate;
+    sea::radio_update(&rad, 0.5f, &clk, vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(0.0f, 0.0f, 1.0f), 60.0f, 0.0f);
+    f32 err_180  = rad.bearing_error_deg;
+    f32 rate_180 = rad.bearing_beep_rate;
+    _check(rad.active_station_id == 2 && err_on < 1.0f && is_close_f32(err_90, 90.0f, 1.5f) &&
+           err_180 > 178.0f && rate_on > rate_90 * 3.0f && rate_90 > rate_180,
+           "radio: directional bearing angle & ping rate peak sharply when facing beacon");
+
+    /* AM band + midnight-wrapping time window + low-filter gating */
+    sea::radio_set_band(&rad, KIT_BAND_AM);
+    sea::radio_fmt_freq(&rad, &fbuf[0], 32);
+    _check(c::strcmp(&fbuf[0], "AM 1040 kHz") == 0,
+           "radio: switching to AM band clamps cleanly and formats kHz");
+
+    sea::radio_update(&rad, 0.1f, &clk, vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(0.0f, 0.0f, -1.0f), 20.0f, 0.0f);
+    bool gated_day = (rad.active_station_id == 0);
+    sea::clock_init(&clk, 3.0f, 1.0f, 2, 6); /* 03:00 AM */
+    sea::radio_update(&rad, 0.1f, &clk, vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(0.0f, 0.0f, -1.0f), 60.0f, 0.0f);
+    bool gated_filter = (rad.active_station_id == 0);
+    sea::radio_update(&rad, 0.1f, &clk, vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(0.0f, 0.0f, -1.0f), 20.0f, 0.4f);
+    bool locked_3am = (rad.active_station_id == 3 && rad.static_level > 0.25f);
+    sea::clock_init(&clk, 23.0f, 1.0f, 2, 6); /* 23:00 PM wrap check */
+    sea::radio_update(&rad, 0.1f, &clk, vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(0.0f, 0.0f, -1.0f), 20.0f, 0.0f);
+    bool locked_23pm = (rad.active_station_id == 3);
+    _check(gated_day && gated_filter && locked_3am && locked_23pm,
+           "radio: AM station enforces midnight-wrapping hour window, filter range & env static");
+
+    /* Battery drain to 0 auto-powers off, refuses power-on until battery replaced */
+    rad.battery_pct = 0.5f;
+    rad.drain_per_sec = 1.0f;
+    sea::radio_update(&rad, 1.0f, &clk, vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(0.0f, 0.0f, -1.0f), 20.0f, 0.0f);
+    bool dead_off = (rad.power_on == 0 && !sea::radio_set_power(&rad, true));
+    sea::radio_replace_battery(&rad, 100.0f);
+    bool revived = sea::radio_set_power(&rad, true);
+    _check(dead_off && revived && is_close_f32(rad.battery_pct, 100.0f, 0.01f),
+           "radio: dead battery cuts power and blocks power-on until replaced");
+
+    /* ------------------------------------------------------------
+     * 7. Full save_doc_t Serialize/Deserialize Round-Trip & 0 Leaks
+     * ------------------------------------------------------------ */
+    _section("S4.7: FULL SAVE_DOC_T ROUND-TRIP & ZERO PMM LEAKS");
+
+    sea::save_doc_t doc_out;
+    sea::save_doc_t doc_in;
+    sea::save_init(&doc_out);
+    sea::save_init(&doc_in);
+
+    /* Pack all 5 kit subsystems into one canonical SEA_SAVE 1 document */
+    bool sv_ok = sea::kit_inv_save_blob(&inv, &doc_out)
+              && sea::vitals_save_blob(&vit, &doc_out)
+              && sea::save_capture_deltas(&doc_out, &ds)
+              && sea::director_save_blob(&dir2, &doc_out)
+              && sea::radio_save_blob(&rad, &doc_out);
+    _check(sv_ok, "save: all 5 kit subsystems serialize cleanly into save_doc_t");
+
+    u32 slen = 0;
+    u8 *stext = sea::save_serialize(&doc_out, &slen);
+    bool deser_ok = (stext != (u8 *)(0) && slen > 64 && sea::save_deserialize(&doc_in, stext, slen));
+    if (stext)
+    {
+        c::free(stext);
+    }
+    _check(deser_ok, "save: SEA_SAVE 1 text serialize/deserialize succeeds with all kit blobs + deltas");
+
+    /* Restore and verify exact parity across every kit module */
+    sea::kit_inv_t inv_rt;
+    sea::kit_inv_init(&inv_rt, KIT_INV_BASE_SLOTS);
+    bool ld_inv = sea::kit_inv_load_blob(&db, &inv_rt, &doc_in);
+    _check(ld_inv && inv_rt.grid[0].def_id == 2 && inv_rt.grid[0].cond_pct == 95 &&
+           sea::kit_inv_count_item(&inv_rt, 41) == 1,
+           "save: kit_inv_t round-trip preserves exact item instances and conditions");
+
+    sea::kit_vitals_t vit_rt;
+    sea::vitals_init(&vit_rt);
+    sea::vitals_register(&vit_rt, &vit.defs[0]);
+    sea::vitals_register(&vit_rt, &vit.defs[1]);
+    sea::vitals_register(&vit_rt, &vit.defs[2]);
+    bool ld_vit = sea::vitals_load_blob(&vit_rt, &doc_in);
+    _check(ld_vit && is_close_f32(sea::vitals_get(&vit_rt, 0), 98.0f, 0.05f) &&
+           sea::vitals_has_flag(&vit_rt, KIT_STAT_BLEEDING),
+           "save: kit_vitals_t round-trip preserves exact meter values and manual flags");
+
+    sea::chunk_delta_store_t ds_rt;
+    sea::delta_store_init(&ds_rt);
+    sea::save_restore_deltas(&doc_in, &ds_rt);
+    sea::fort_slot_t s0_rt;
+    sea::fort_slot_t s3_rt;
+    bool ld_s0 = sea::fort_slot_load(&ds_rt, 2, -1, 10, KIT_SLOT_WINDOW, &s0_rt);
+    bool ld_s3 = sea::fort_slot_load(&ds_rt, 2, -1, 13, KIT_SLOT_HALLWAY, &s3_rt);
+    _check(ld_s0 && ld_s3 && s0_rt.planks == 2 && s0_rt.curtain_closed == 1 &&
+           s3_rt.trap_kind == KIT_TRAP_ALARM && s3_rt.trap_armed == 1,
+           "save: shelter fort_slot_t round-trip via chunk_delta_store_t is 100% lossless");
+
+    sea::kit_director_t dir_rt;
+    sea::director_init(&dir_rt, 1);
+    for (u32 i = 0; i < dir2.weather_count; i++)
+    {
+        sea::director_add_weather(&dir_rt, &dir2.weathers[i]);
+    }
+    for (u32 i = 0; i < dir2.spawn_count; i++)
+    {
+        sea::director_add_spawn(&dir_rt, &dir2.spawns[i]);
+    }
+    bool ld_dir = sea::director_load_blob(&dir_rt, &doc_in);
+    _check(ld_dir && dir_rt.cur_weather_idx == dir2.cur_weather_idx &&
+           dir_rt.rng.state == dir2.rng.state,
+           "save: kit_director_t round-trip preserves RNG state and active weather");
+
+    sea::kit_radio_t rad_rt;
+    sea::radio_init(&rad_rt);
+    for (u32 i = 0; i < rad.station_count; i++)
+    {
+        sea::radio_add_station(&rad_rt, &rad.stations[i]);
+    }
+    bool ld_rad = sea::radio_load_blob(&rad_rt, &doc_in);
+    _check(ld_rad && rad_rt.band == KIT_BAND_AM &&
+           is_close_f32(rad_rt.freq_khz, 1040.0f, 0.1f) && rad_rt.power_on == 1,
+           "save: kit_radio_t round-trip preserves band, dial freq, battery & power");
+
+    /* Clean shutdown and verify 0 PMM page leaks */
+    sea::save_shutdown(&doc_out);
+    sea::save_shutdown(&doc_in);
+    sea::delta_store_shutdown(&ds);
+    sea::delta_store_shutdown(&ds_rt);
+
+    u64 pmm_end = c::pmm_free_pages();
+    _check(pmm_end == pmm_start,
+           "memory: zero PMM page leaks across all Slice 4 kit & save_doc_t operations");
+}
+
+_run_sea_kit_tests();
+_mod_end();

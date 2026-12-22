@@ -54,12 +54,19 @@ static canvas_t *_con_canvas;
 static canvas_t *_cur_canvas;
 static bool      _cur_drawn_once;
 
-/* WHPX page-flip invalidation: both VRAM pages mirror the same content.
-   Alternating Y_OFFSET forces QEMU update_basic_params() -> full_update=1. */
-static uint8_t  *_hw_fb_p1;        /* page 1 VRAM base, null if no dblbuf */
-static int       _flip_page;       /* which page to display next (0 or 1) */
-static bool      _dblbuf_inited;   /* one-time init flag */
-static bool      _whpx_detected;
+/* WHPX page-flip double-buffering: render only into the hidden back VRAM page
+   using page-age-2 dirty union (_prev_rects + per-page overlay rects), then
+   flip Y_OFFSET. Alternating Y_OFFSET forces QEMU update_basic_params() ->
+   full_update=1 while halving VRAM writes and eliminating tearing. */
+static uint8_t    *_hw_fb_p1;        /* page 1 VRAM base, null if no dblbuf */
+static int         _flip_page;       /* currently displayed page (0 or 1) */
+static bool        _dblbuf_inited;   /* one-time init flag */
+static bool        _whpx_detected;
+static comp_rect_t _prev_rects[COMP_MAX_DIRTY];
+static uint32_t    _prev_count;
+static bool        _page_inited[2];
+static comp_rect_t _page_ov[2][2];
+static uint32_t    _page_ov_cnt[2];
 
 static bool _detect_whpx(void)
 {
@@ -67,11 +74,123 @@ static bool _detect_whpx(void)
     __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1));
     if (!(ecx & (1u << 31)))
     {
-        return false;
+        /* Under QEMU WHPX with -cpu Skylake-Client (no Hyper-V CPUID flags),
+           CPUID.1:ECX[31] can be clear even while BGA virtual VGA is active.
+           Real bare-metal hardware never exposes PCI 1234:1111 double-buffered BGA. */
+        return bga_double_buffered();
     }
     __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0x40000000));
     /* "Microsoft Hv" */
-    return (ebx == 0x7263694Du && ecx == 0x666F736Fu && edx == 0x76482074u);
+    if (ebx == 0x7263694Du && ecx == 0x666F736Fu && edx == 0x76482074u)
+    {
+        return true;
+    }
+    /* Exclude QEMU TCG ("TCGTCGTCGTCG") and KVM ("KVMKVMKVM\0\0\0") so slow
+       software TCG avoids dual-page VRAM writes; enable on WHPX/other HV + BGA. */
+    bool is_tcg = (ebx == 0x54474354u && ecx == 0x43544743u && edx == 0x47435447u);
+    bool is_kvm = (ebx == 0x4B4D564Bu && ecx == 0x564B4D56u && edx == 0x0000004Du);
+    return bga_double_buffered() && !is_tcg && !is_kvm;
+}
+
+static void _merge_rect_into(comp_rect_t *arr, uint32_t *cnt,
+                             uint16_t x, uint16_t y, uint16_t w, uint16_t h)
+{
+    if (w == 0 || h == 0 || x >= _hw_width || y >= _hw_height)
+    {
+        return;
+    }
+    if ((uint32_t)x + w > _hw_width)
+    {
+        w = _hw_width - x;
+    }
+    if ((uint32_t)y + h > _hw_height)
+    {
+        h = _hw_height - y;
+    }
+
+    uint32_t x1 = x;
+    uint32_t y1 = y;
+    uint32_t x2 = (uint32_t)x + w;
+    uint32_t y2 = (uint32_t)y + h;
+
+    bool merged = true;
+    while (merged)
+    {
+        merged = false;
+        for (uint32_t i = 0; i < *cnt; i++)
+        {
+            uint32_t rx1 = arr[i].x;
+            uint32_t ry1 = arr[i].y;
+            uint32_t rx2 = rx1 + arr[i].w;
+            uint32_t ry2 = ry1 + arr[i].h;
+
+            if (x1 >= rx1 && y1 >= ry1 && x2 <= rx2 && y2 <= ry2)
+            {
+                return;
+            }
+
+            uint32_t ux1 = (x1 < rx1) ? x1 : rx1;
+            uint32_t uy1 = (y1 < ry1) ? y1 : ry1;
+            uint32_t ux2 = (x2 > rx2) ? x2 : rx2;
+            uint32_t uy2 = (y2 > ry2) ? y2 : ry2;
+
+            uint64_t u_area = (uint64_t)(ux2 - ux1) * (uint64_t)(uy2 - uy1);
+            uint64_t sum_area = (uint64_t)(x2 - x1) * (uint64_t)(y2 - y1) +
+                                (uint64_t)(rx2 - rx1) * (uint64_t)(ry2 - ry1);
+            if (u_area <= sum_area)
+            {
+                x1 = ux1;
+                y1 = uy1;
+                x2 = ux2;
+                y2 = uy2;
+                (*cnt)--;
+                arr[i] = arr[*cnt];
+                merged = true;
+                break;
+            }
+        }
+    }
+
+    if (*cnt < COMP_MAX_DIRTY)
+    {
+        arr[*cnt].x = (uint16_t)x1;
+        arr[*cnt].y = (uint16_t)y1;
+        arr[*cnt].w = (uint16_t)(x2 - x1);
+        arr[*cnt].h = (uint16_t)(y2 - y1);
+        (*cnt)++;
+        return;
+    }
+
+    for (uint32_t i = 0; i < COMP_MAX_DIRTY; i++)
+    {
+        uint32_t rx1 = arr[i].x;
+        uint32_t ry1 = arr[i].y;
+        uint32_t rx2 = rx1 + arr[i].w;
+        uint32_t ry2 = ry1 + arr[i].h;
+
+        if (rx1 < x1)
+        {
+            x1 = rx1;
+        }
+        if (ry1 < y1)
+        {
+            y1 = ry1;
+        }
+        if (rx2 > x2)
+        {
+            x2 = rx2;
+        }
+        if (ry2 > y2)
+        {
+            y2 = ry2;
+        }
+    }
+
+    arr[0].x = (uint16_t)x1;
+    arr[0].y = (uint16_t)y1;
+    arr[0].w = (uint16_t)(x2 - x1);
+    arr[0].h = (uint16_t)(y2 - y1);
+    *cnt = 1;
 }
 
 static inline void _vram_copy(void *dst, const void *src, size_t n)
@@ -86,18 +205,10 @@ static inline void _vram_copy(void *dst, const void *src, size_t n)
     }
 }
 
-static inline void _vram_copy_dual(size_t fb_off, const void *src, size_t n)
-{
-    _vram_copy(_hw_fb + fb_off, src, n);
-    if (_hw_fb_p1)
-    {
-        _vram_copy(_hw_fb_p1 + fb_off, src, n);
-    }
-}
-
-/* Blit a rectangle from src_base (byte stride src_pitch) to both VRAM pages,
-   optionally mirroring into _backbuf (used by the direct-blit fast path). */
-static void _vram_blit_rect(uint16_t dx, uint16_t dy, uint16_t dw, uint16_t dh,
+/* Blit a rectangle from src_base (byte stride src_pitch) into dst_fb,
+   optionally mirroring into _backbuf. */
+static void _vram_blit_rect(uint8_t *dst_fb,
+                            uint16_t dx, uint16_t dy, uint16_t dw, uint16_t dh,
                             const uint8_t *src_base, uint32_t src_pitch,
                             bool mirror_backbuf)
 {
@@ -107,7 +218,7 @@ static void _vram_blit_rect(uint16_t dx, uint16_t dy, uint16_t dw, uint16_t dh,
     if (dx == 0 && src_pitch == (uint32_t)_hw_pitch && row_bytes == (uint32_t)_hw_pitch)
     {
         size_t total_bytes = (size_t)dh * _hw_pitch;
-        _vram_copy_dual(fb_off, src_base, total_bytes);
+        _vram_copy(dst_fb + fb_off, src_base, total_bytes);
         if (mirror_backbuf)
         {
             memcpy(_backbuf + fb_off, src_base, total_bytes);
@@ -119,7 +230,7 @@ static void _vram_blit_rect(uint16_t dx, uint16_t dy, uint16_t dw, uint16_t dh,
     {
         const uint8_t *src = src_base + (size_t)row * src_pitch;
         size_t row_off = fb_off + (size_t)row * _hw_pitch;
-        _vram_copy_dual(row_off, src, row_bytes);
+        _vram_copy(dst_fb + row_off, src, row_bytes);
         if (mirror_backbuf)
         {
             memcpy(_backbuf + row_off, src, row_bytes);
@@ -241,12 +352,12 @@ void compositor_remove(canvas_t *c)
     cpu_restore_flags(flags);
 }
 
-static void _stamp_client_border(const canvas_t *c, uint32_t border_fg,
-                                 bool stamp_top,
-                                 uint16_t ix1, uint16_t iy1,
-                                 uint16_t ix2, uint16_t iy2)
+static void _stamp_client_border_buf(uint8_t *target, const canvas_t *c,
+                                     uint32_t border_fg, bool stamp_top,
+                                     uint16_t ix1, uint16_t iy1,
+                                     uint16_t ix2, uint16_t iy2)
 {
-    if (!c || c->w == 0 || c->h == 0)
+    if (!target || !c || c->w == 0 || c->h == 0)
     {
         return;
     }
@@ -258,7 +369,7 @@ static void _stamp_client_border(const canvas_t *c, uint32_t border_fg,
 
     if (stamp_top && ty >= iy1 && ty < iy2)
     {
-        uint32_t *dst = (uint32_t *)(_backbuf + ty * _hw_pitch);
+        uint32_t *dst = (uint32_t *)(target + (size_t)ty * _hw_pitch);
         for (uint16_t col = ix1; col < ix2; col++)
         {
             dst[col] = border_fg;
@@ -269,7 +380,7 @@ static void _stamp_client_border(const canvas_t *c, uint32_t border_fg,
     {
         for (uint16_t row = iy1; row < iy2; row++)
         {
-            uint32_t *dst = (uint32_t *)(_backbuf + row * _hw_pitch);
+            uint32_t *dst = (uint32_t *)(target + (size_t)row * _hw_pitch);
             dst[lx] = border_fg;
         }
     }
@@ -278,14 +389,14 @@ static void _stamp_client_border(const canvas_t *c, uint32_t border_fg,
     {
         for (uint16_t row = iy1; row < iy2; row++)
         {
-            uint32_t *dst = (uint32_t *)(_backbuf + row * _hw_pitch);
+            uint32_t *dst = (uint32_t *)(target + (size_t)row * _hw_pitch);
             dst[rx] = border_fg;
         }
     }
 
     if (by >= iy1 && by < iy2)
     {
-        uint32_t *dst = (uint32_t *)(_backbuf + by * _hw_pitch);
+        uint32_t *dst = (uint32_t *)(target + (size_t)by * _hw_pitch);
         for (uint16_t col = ix1; col < ix2; col++)
         {
             dst[col] = border_fg;
@@ -293,7 +404,15 @@ static void _stamp_client_border(const canvas_t *c, uint32_t border_fg,
     }
 }
 
-static void _composite_rect(uint16_t dx, uint16_t dy, uint16_t dw, uint16_t dh)
+static void _stamp_client_border(const canvas_t *c, uint32_t border_fg,
+                                 bool stamp_top,
+                                 uint16_t ix1, uint16_t iy1,
+                                 uint16_t ix2, uint16_t iy2)
+{
+    _stamp_client_border_buf(_backbuf, c, border_fg, stamp_top, ix1, iy1, ix2, iy2);
+}
+
+static void _composite_rect(uint8_t *dst_fb, uint16_t dx, uint16_t dy, uint16_t dw, uint16_t dh)
 {
     /* clip to screen */
     if (dx >= _hw_width || dy >= _hw_height)
@@ -318,10 +437,14 @@ static void _composite_rect(uint16_t dx, uint16_t dy, uint16_t dw, uint16_t dh)
                        (uint32_t)base->y + base->h >= (uint32_t)dy + dh);
 
     /* direct-blit fast path: if base fully covers dirty rect and no visible
-       canvas above base intersects it, skip the multi-layer painter loop */
+       canvas above base intersects it, skip the multi-layer painter loop.
+       If overlapping canvases sit strictly in a thin top strip (e.g. TopBar over
+       a fullscreen window), composite only that top strip and direct-blit the rest. */
     if (skip_clear)
     {
         bool direct_blit = true;
+        uint32_t ov_max_y2 = 0;
+        bool ov_top_only = true;
         for (canvas_t *c = base->next_comp; c; c = c->next_comp)
         {
             if (!c->visible)
@@ -332,8 +455,28 @@ static void _composite_rect(uint16_t dx, uint16_t dy, uint16_t dw, uint16_t dh)
                 c->y < dy + dh && c->y + c->h > dy)
             {
                 direct_blit = false;
-                break;
+                uint32_t cy2 = (uint32_t)c->y + (uint32_t)c->h;
+                if (cy2 > (uint32_t)dy + (uint32_t)dh)
+                {
+                    cy2 = (uint32_t)dy + (uint32_t)dh;
+                }
+                if (cy2 > ov_max_y2)
+                {
+                    ov_max_y2 = cy2;
+                }
+                if (cy2 - (uint32_t)dy > 64u)
+                {
+                    ov_top_only = false;
+                }
             }
+        }
+        if (!direct_blit && ov_top_only && ov_max_y2 > (uint32_t)dy && ov_max_y2 < (uint32_t)dy + (uint32_t)dh)
+        {
+            uint16_t top_h = (uint16_t)(ov_max_y2 - (uint32_t)dy);
+            _composite_rect(dst_fb, dx, dy, dw, top_h);
+            dy = (uint16_t)ov_max_y2;
+            dh = (uint16_t)(dh - top_h);
+            direct_blit = true;
         }
         if (direct_blit)
         {
@@ -343,23 +486,14 @@ static void _composite_rect(uint16_t dx, uint16_t dy, uint16_t dw, uint16_t dh)
             uint32_t base_border = 0;
             bool base_border_top = false;
 
-            if (!wm_get_client_border(base, &base_border, &base_border_top))
+            /* _backbuf is purely intra-call scratch for multi-layer compositing; skip the
+               redundant 3.7-8.3 MB mirror copy on direct single-layer blits and stamp any 1px
+               client border directly onto the destination VRAM page. */
+            _vram_blit_rect(dst_fb, dx, dy, dw, dh, src, (uint32_t)base->stride * sizeof(uint32_t), false);
+            if (wm_get_client_border(base, &base_border, &base_border_top))
             {
-                _vram_blit_rect(dx, dy, dw, dh, src, (uint32_t)base->stride * sizeof(uint32_t), true);
-            }
-            else
-            {
-                uint32_t row_bytes = (uint32_t)dw * sizeof(uint32_t);
-                for (uint16_t row = 0; row < dh; row++)
-                {
-                    uint32_t *srow = &base->buf[(size_t)(src_y + row) * base->stride + src_x];
-                    uint8_t  *dst_bb = _backbuf + (size_t)(dy + row) * _hw_pitch + (size_t)dx * sizeof(uint32_t);
-                    memcpy(dst_bb, srow, row_bytes);
-                }
-                _stamp_client_border(base, base_border, base_border_top,
-                                     dx, dy, (uint16_t)(dx + dw), (uint16_t)(dy + dh));
-                const uint8_t *bb = _backbuf + (size_t)dy * _hw_pitch + (size_t)dx * sizeof(uint32_t);
-                _vram_blit_rect(dx, dy, dw, dh, bb, _hw_pitch, false);
+                _stamp_client_border_buf(dst_fb, base, base_border, base_border_top,
+                                         dx, dy, (uint16_t)(dx + dw), (uint16_t)(dy + dh));
             }
             return;
         }
@@ -437,9 +571,9 @@ static void _composite_rect(uint16_t dx, uint16_t dy, uint16_t dw, uint16_t dh)
         }
     }
 
-    /* present: copy dirty region to hardware framebuffer (both VRAM pages) */
+    /* present: copy dirty region to active back VRAM page */
     const uint8_t *src = _backbuf + (size_t)dy * _hw_pitch + (size_t)dx * sizeof(uint32_t);
-    _vram_blit_rect(dx, dy, dw, dh, src, _hw_pitch, false);
+    _vram_blit_rect(dst_fb, dx, dy, dw, dh, src, _hw_pitch, false);
 }
 
 static void _ensure_dblbuf_init(void)
@@ -495,28 +629,76 @@ static void _compositor_present(void)
     }
 
     /* snapshot and reset dirty array under cli to avoid ISR race */
-    comp_rect_t snapshot[COMP_MAX_DIRTY];
-    uint32_t count;
+    comp_rect_t cur_snap[COMP_MAX_DIRTY];
+    uint32_t cur_count;
 
     uint64_t flags = cpu_save_cli();
-    count = _dirty_count;
-    if (count > 0)
+    cur_count = _dirty_count;
+    if (cur_count > 0)
     {
-        memcpy(snapshot, _dirty_rects, count * sizeof(comp_rect_t));
+        memcpy(cur_snap, _dirty_rects, cur_count * sizeof(comp_rect_t));
         _dirty_count = 0;
     }
     cpu_restore_flags(flags);
 
-    _comp_runs++;
-    _comp_rects += count;
+    /* select single destination VRAM page: hidden back page when double-buffered */
+    int dst_page = 0;
+    uint8_t *dst_fb = _hw_fb;
+    comp_rect_t work[COMP_MAX_DIRTY];
+    uint32_t work_count = 0;
 
-    for (uint32_t i = 0; i < count; i++)
+    if (_hw_fb_p1)
     {
-        _composite_rect(snapshot[i].x, snapshot[i].y,
-                        snapshot[i].w, snapshot[i].h);
+        dst_page = _flip_page ^ 1;
+        dst_fb   = dst_page ? _hw_fb_p1 : _hw_fb;
+        if (!_page_inited[dst_page])
+        {
+            work[0].x = 0;
+            work[0].y = 0;
+            work[0].w = _hw_width;
+            work[0].h = _hw_height;
+            work_count = 1;
+            _page_inited[dst_page] = true;
+        }
+        else
+        {
+            for (uint32_t i = 0; i < cur_count; i++)
+            {
+                _merge_rect_into(work, &work_count,
+                                 cur_snap[i].x, cur_snap[i].y,
+                                 cur_snap[i].w, cur_snap[i].h);
+            }
+            for (uint32_t i = 0; i < _prev_count; i++)
+            {
+                _merge_rect_into(work, &work_count,
+                                 _prev_rects[i].x, _prev_rects[i].y,
+                                 _prev_rects[i].w, _prev_rects[i].h);
+            }
+            for (uint32_t i = 0; i < _page_ov_cnt[dst_page]; i++)
+            {
+                _merge_rect_into(work, &work_count,
+                                 _page_ov[dst_page][i].x, _page_ov[dst_page][i].y,
+                                 _page_ov[dst_page][i].w, _page_ov[dst_page][i].h);
+            }
+        }
+        _page_ov_cnt[dst_page] = 0;
+    }
+    else if (cur_count > 0)
+    {
+        memcpy(work, cur_snap, cur_count * sizeof(comp_rect_t));
+        work_count = cur_count;
     }
 
-    /* caret overlay: draw caret block directly into hw_fb (both pages).
+    _comp_runs++;
+    _comp_rects += work_count;
+
+    for (uint32_t i = 0; i < work_count; i++)
+    {
+        _composite_rect(dst_fb, work[i].x, work[i].y,
+                        work[i].w, work[i].h);
+    }
+
+    /* caret overlay: draw caret block directly into dst_fb.
        The canvas and backbuf stay caret-free for clean compositing.
        Show console caret whenever Fool owns focus (not behind a modal or occluding window). */
     uint32_t cpx, cpy, cw, ch, ccolor;
@@ -531,39 +713,39 @@ static void _compositor_present(void)
     {
         for (uint32_t row = 0; row < ch && (cpy + row) < _hw_height; row++)
         {
-            uint32_t *dst = (uint32_t *)(_hw_fb + (cpy + row) * _hw_pitch);
+            uint32_t *dst = (uint32_t *)(dst_fb + (cpy + row) * _hw_pitch);
             for (uint32_t col = 0; col < cw && (cpx + col) < _hw_width; col++)
             {
                 dst[cpx + col] = ccolor;
             }
-            if (_hw_fb_p1)
-            {
-                uint32_t *dst_p1 = (uint32_t *)(_hw_fb_p1 + (cpy + row) * _hw_pitch);
-                for (uint32_t col = 0; col < cw && (cpx + col) < _hw_width; col++)
-                {
-                    dst_p1[cpx + col] = ccolor;
-                }
-            }
+        }
+        if (_hw_fb_p1 && _page_ov_cnt[dst_page] < 2)
+        {
+            _page_ov[dst_page][_page_ov_cnt[dst_page]].x = (uint16_t)cpx;
+            _page_ov[dst_page][_page_ov_cnt[dst_page]].y = (uint16_t)cpy;
+            _page_ov[dst_page][_page_ov_cnt[dst_page]].w = (uint16_t)cw;
+            _page_ov[dst_page][_page_ov_cnt[dst_page]].h = (uint16_t)ch;
+            _page_ov_cnt[dst_page]++;
         }
     }
 
-    /* cursor overlay: stamp 4x4 cursor directly into hw_fb (both pages)
-       so cursor motion never blocks direct_blit or forces window recompositing */
+    /* cursor overlay: stamp cursor directly into dst_fb so cursor motion never
+       blocks direct_blit or forces window recompositing */
     if (_cur_canvas && _cur_canvas->visible)
     {
-        bool draw_cursor = cur_moved || !_cur_drawn_once;
+        bool draw_cursor = (_hw_fb_p1 != (0)) || cur_moved || !_cur_drawn_once;
         if (!draw_cursor)
         {
             uint16_t cx1 = _cur_canvas->x;
             uint16_t cy1 = _cur_canvas->y;
             uint16_t cx2 = (uint16_t)(cx1 + _cur_canvas->w);
             uint16_t cy2 = (uint16_t)(cy1 + _cur_canvas->h);
-            for (uint32_t i = 0; i < count; i++)
+            for (uint32_t i = 0; i < work_count; i++)
             {
-                uint16_t sx1 = snapshot[i].x;
-                uint16_t sy1 = snapshot[i].y;
-                uint16_t sx2 = (uint16_t)(sx1 + snapshot[i].w);
-                uint16_t sy2 = (uint16_t)(sy1 + snapshot[i].h);
+                uint16_t sx1 = work[i].x;
+                uint16_t sy1 = work[i].y;
+                uint16_t sx2 = (uint16_t)(sx1 + work[i].w);
+                uint16_t sy2 = (uint16_t)(sy1 + work[i].h);
                 if (cx1 < sx2 && cx2 > sx1 && cy1 < sy2 && cy2 > sy1)
                 {
                     draw_cursor = true;
@@ -578,42 +760,48 @@ static void _compositor_present(void)
             for (uint16_t row = 0; row < _cur_canvas->h && (cy + row) < _hw_height; row++)
             {
                 uint32_t *src_row = &_cur_canvas->buf[row * _cur_canvas->stride];
-                uint32_t *dst = (uint32_t *)(_hw_fb + (cy + row) * _hw_pitch);
-                uint32_t *dst_p1 = _hw_fb_p1
-                    ? (uint32_t *)(_hw_fb_p1 + (cy + row) * _hw_pitch)
-                    : (0);
+                uint32_t *dst = (uint32_t *)(dst_fb + (cy + row) * _hw_pitch);
                 for (uint16_t col = 0; col < _cur_canvas->w && (cx + col) < _hw_width; col++)
                 {
                     uint32_t px = src_row[col];
                     if (!_cur_canvas->transparent || px != CANVAS_TRANSPARENT)
                     {
                         dst[cx + col] = px;
-                        if (dst_p1)
-                        {
-                            dst_p1[cx + col] = px;
-                        }
                     }
                 }
             }
             _cur_drawn_once = true;
+            if (_hw_fb_p1 && _page_ov_cnt[dst_page] < 2)
+            {
+                _page_ov[dst_page][_page_ov_cnt[dst_page]].x = cx;
+                _page_ov[dst_page][_page_ov_cnt[dst_page]].y = cy;
+                _page_ov[dst_page][_page_ov_cnt[dst_page]].w = _cur_canvas->w;
+                _page_ov[dst_page][_page_ov_cnt[dst_page]].h = _cur_canvas->h;
+                _page_ov_cnt[dst_page]++;
+            }
+        }
+    }
+
+    /* remember this frame's dirty rects so the opposite VRAM page catches up next flip */
+    if (_hw_fb_p1)
+    {
+        _prev_count = cur_count;
+        if (cur_count > 0)
+        {
+            memcpy(_prev_rects, cur_snap, cur_count * sizeof(comp_rect_t));
         }
     }
 
     /* flush write-combining buffers so VRAM writes are globally visible.
-       The framebuffer is mapped WC via MTRR. sfence drains the WC buffers
+       Both VRAM pages are mapped WC via MTRR/PAT. sfence drains the WC buffers
        without flushing the entire cache hierarchy (wbinvd causes a costly
-       VMEXIT under WHPX that stalls interrupt delivery). Under TCG this
-       is harmless since TCG has no real WC buffers. */
+       VMEXIT under WHPX that stalls interrupt delivery). */
     cpu_sfence();
 
-    /* WHPX display invalidation: flip Y_OFFSET between page 0 and page 1.
-       Both pages have identical content (mirrored in _composite_rect and caret
-       overlay above). The Y_OFFSET change makes QEMU's update_basic_params()
-       detect a start_addr difference, setting full_update=1 and forcing a
-       complete scanline redraw. Under TCG this is harmless. */
+    /* WHPX display invalidation + tear-free page flip */
     if (_hw_fb_p1)
     {
-        _flip_page ^= 1;
+        _flip_page = dst_page;
         bga_flip(_flip_page);
     }
 }
@@ -625,12 +813,11 @@ void compositor_run(void)
         return;
     }
 
-    /* poll xHCI event ring + update cursor under WHPX where PIT/IRQ delivery is unreliable */
-    if (_whpx_detected)
-    {
-        xhci_poll();
-        cursor_update();
-    }
+    /* Always drain any pending xHCI ring TRBs and sync cursor on compositor pass;
+       xhci_poll() is a single RAM cycle-bit check when idle, and keeps USB input
+       snappy whenever pin IRQs stall under WHPX or virtualization. */
+    xhci_poll();
+    cursor_update();
 
     _compositor_present();
 }
@@ -709,92 +896,7 @@ void compositor_mark_dirty(uint16_t x, uint16_t y, uint16_t w, uint16_t h)
     }
 
     uint64_t flags = cpu_save_cli();
-    uint32_t x1 = x;
-    uint32_t y1 = y;
-    uint32_t x2 = (uint32_t)x + w;
-    uint32_t y2 = (uint32_t)y + h;
-
-    bool merged = true;
-    while (merged)
-    {
-        merged = false;
-        for (uint32_t i = 0; i < _dirty_count; i++)
-        {
-            uint32_t rx1 = _dirty_rects[i].x;
-            uint32_t ry1 = _dirty_rects[i].y;
-            uint32_t rx2 = rx1 + _dirty_rects[i].w;
-            uint32_t ry2 = ry1 + _dirty_rects[i].h;
-
-            if (x1 >= rx1 && y1 >= ry1 && x2 <= rx2 && y2 <= ry2)
-            {
-                cpu_restore_flags(flags);
-                return;
-            }
-
-            uint32_t ux1 = (x1 < rx1) ? x1 : rx1;
-            uint32_t uy1 = (y1 < ry1) ? y1 : ry1;
-            uint32_t ux2 = (x2 > rx2) ? x2 : rx2;
-            uint32_t uy2 = (y2 > ry2) ? y2 : ry2;
-
-            uint64_t u_area = (uint64_t)(ux2 - ux1) * (uint64_t)(uy2 - uy1);
-            uint64_t sum_area = (uint64_t)(x2 - x1) * (uint64_t)(y2 - y1) +
-                                (uint64_t)(rx2 - rx1) * (uint64_t)(ry2 - ry1);
-            if (u_area <= sum_area)
-            {
-                x1 = ux1;
-                y1 = uy1;
-                x2 = ux2;
-                y2 = uy2;
-                _dirty_count--;
-                _dirty_rects[i] = _dirty_rects[_dirty_count];
-                merged = true;
-                break;
-            }
-        }
-    }
-
-    if (_dirty_count < COMP_MAX_DIRTY)
-    {
-        _dirty_rects[_dirty_count].x = (uint16_t)x1;
-        _dirty_rects[_dirty_count].y = (uint16_t)y1;
-        _dirty_rects[_dirty_count].w = (uint16_t)(x2 - x1);
-        _dirty_rects[_dirty_count].h = (uint16_t)(y2 - y1);
-        _dirty_count++;
-        cpu_restore_flags(flags);
-        return;
-    }
-
-    /* overflow: union all slots + merged rect into slot 0 */
-    for (uint32_t i = 0; i < COMP_MAX_DIRTY; i++)
-    {
-        uint32_t rx1 = _dirty_rects[i].x;
-        uint32_t ry1 = _dirty_rects[i].y;
-        uint32_t rx2 = rx1 + _dirty_rects[i].w;
-        uint32_t ry2 = ry1 + _dirty_rects[i].h;
-
-        if (rx1 < x1)
-        {
-            x1 = rx1;
-        }
-        if (ry1 < y1)
-        {
-            y1 = ry1;
-        }
-        if (rx2 > x2)
-        {
-            x2 = rx2;
-        }
-        if (ry2 > y2)
-        {
-            y2 = ry2;
-        }
-    }
-
-    _dirty_rects[0].x = (uint16_t)x1;
-    _dirty_rects[0].y = (uint16_t)y1;
-    _dirty_rects[0].w = (uint16_t)(x2 - x1);
-    _dirty_rects[0].h = (uint16_t)(y2 - y1);
-    _dirty_count = 1;
+    _merge_rect_into(_dirty_rects, &_dirty_count, x, y, w, h);
     cpu_restore_flags(flags);
 }
 

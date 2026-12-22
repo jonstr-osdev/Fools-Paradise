@@ -2783,11 +2783,27 @@ void prs_fun(compiler_ctx_t *cc)
         if (cc->token == TOK_ASSIGN)
         {
             lex(cc);
-            i64 dft_val = 0;
-            if (_prs_eval_const_i64(cc, &dft_val, true))
+            if (param_type->member_lst && param_type->ptr_stars_cnt == 0 && param_type->size > 0)
             {
-                param->dft_val = dft_val;
-                param->flags |= MLF_DFT_AVAILABLE;
+                void *dft_buf = calloc(1, (size_t)param_type->size);
+                if (dft_buf && _prs_const_expr_run(cc, param_type, dft_buf, (0)))
+                {
+                    param->dft_val = (i64)(uintptr_t)dft_buf;
+                    param->flags |= MLF_DFT_AVAILABLE | MLF_DFT_OWNED;
+                }
+                else
+                {
+                    free(dft_buf);
+                }
+            }
+            else
+            {
+                i64 dft_val = 0;
+                if (_prs_eval_const_i64(cc, &dft_val, true))
+                {
+                    param->dft_val = dft_val;
+                    param->flags |= MLF_DFT_AVAILABLE;
+                }
             }
         }
 
@@ -3374,10 +3390,15 @@ done_fun:
     cc->cur_fun = outer_fun;
     cc->sret_buf_offset = 0;
     ic_pop(cc);
+
+    if (has_body && exe && cc->error_cnt == 0)
+    {
+        lang_prog_fun_done(cc, reg_name, code_size);
+    }
 }
 
 /* Copy by-value struct arguments into a caller temp, skipping array decays. */
-static void _prs_copy_struct_arg(compiler_ctx_t *cc)
+void prs_copy_struct_arg(compiler_ctx_t *cc)
 {
     bool is_arr_decay = (cc->cur_arr_dim.cnt >= 1
                          && cc->cur_arr_dim_idx < cc->cur_arr_dim.cnt);
@@ -3495,7 +3516,7 @@ void prs_fun_call(compiler_ctx_t *cc)
 
         /* Struct by-value: copy to caller-owned temp so callee can't
            mutate the original. RAX = source address after expression. */
-        _prs_copy_struct_arg(cc);
+        prs_copy_struct_arg(cc);
 
         /* Implicit float conversion for typed params, and C varargs f32 -> f64 promotion */
         if (param && param->member_class
@@ -3560,11 +3581,18 @@ void prs_fun_call(compiler_ctx_t *cc)
                                   && param->member_class->ptr_stars_cnt == 0)
                                  ? (0) : param->member_class;
             ic_add(cc, IC_IMM_I64, param->dft_val, pcls);
+            if (!pcls && param->member_class)
+            {
+                cc->last_expr_class = param->member_class;
+                prs_copy_struct_arg(cc);
+            }
             ic_add(cc, IC_STORE_LOCAL, (i64)param->offset + inline_delta, pcls);
         }
         else
         {
             ic_add(cc, IC_IMM_I64, param->dft_val, (0));
+            cc->last_expr_class = param->member_class;
+            prs_copy_struct_arg(cc);
             ic_add(cc, IC_PUSH_ARG, (i64)arg_count, param->member_class);
             arg_count++;
         }
@@ -4089,9 +4117,9 @@ void prs_namespace(compiler_ctx_t *cc)
             }
             else
             {
-                if (cc->pre_exec)
+                if (hook_active(HOOK_LANG_PRE_EXEC))
                 {
-                    cc->pre_exec(cc, cc->pre_exec_data);
+                    hook_emit(HOOK_LANG_PRE_EXEC, cc);
                 }
                 typedef i64 (*jit_fn)(void);
                 ((jit_fn)code)();
@@ -4099,6 +4127,7 @@ void prs_namespace(compiler_ctx_t *cc)
                 {
                     lang_free_jit_code(cc, code);
                 }
+                lang_prog_stmt_done(cc, code_size);
             }
         }
         else if (cc->error_cnt > 0)
@@ -4111,6 +4140,10 @@ void prs_namespace(compiler_ctx_t *cc)
             {
                 lex(cc);
             }
+        }
+        else
+        {
+            lang_prog_maybe_yield(cc);
         }
     }
 

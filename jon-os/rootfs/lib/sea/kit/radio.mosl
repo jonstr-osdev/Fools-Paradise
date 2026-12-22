@@ -1,0 +1,490 @@
+/*************************************************************************************//*
+/
+/  Sea 3D Survival Kit — Analog AM/FM Radio Tuner & Directional Bearing Matcher
+/   - Data-driven radio_station_t registry (up to KIT_RADIO_MAX_STATIONS = 24)
+/   - AM (530..1700 kHz) and FM (88.1..107.9 MHz stored in kHz) smooth dial tuning
+/   - Time-of-day windows (including midnight wrap), filter-value gating, range falloff,
+/     battery drain, external environmental static injection, and directional bearing pings
+/   - Versioned binary round-trip persistence directly into sea::save_doc_t blobs
+/   - 100% genre-agnostic Layer 2 kit; zero game-specific strings or IDs
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_SEA_KIT_RADIO
+#define MOSL_SEA_KIT_RADIO
+
+#include "/lib/c/all.mosl"
+#include "/lib/math.mosl"
+#include "/lib/gfx/vec.mosl"
+#include "/lib/sea/sky.mosl"
+#include "/lib/sea/save_io.mosl"
+
+#define KIT_RADIO_MAX_STATIONS  24
+
+#define KIT_BAND_AM             0
+#define KIT_BAND_FM             1
+
+#define KIT_AM_MIN_KHZ          530.0f
+#define KIT_AM_MAX_KHZ          1700.0f
+#define KIT_FM_MIN_KHZ          88100.0f
+#define KIT_FM_MAX_KHZ          107900.0f
+
+#define KIT_RADIO_BLOB_MAGIC    0x4B524144
+#define KIT_RADIO_BLOB_VER      1
+
+namespace sea
+{
+
+struct radio_station_t
+{
+    u32        id;
+    u8         band;
+    u8         has_bearing;
+    u8         active;
+    u8         _pad;
+    f32        freq_khz;
+    f32        bandwidth_khz;
+    f32        min_filter_val;
+    f32        max_filter_val;
+    u32        hour_min;
+    u32        hour_max;
+    vec3_f32_t world_pos;
+    f32        max_range;
+    u32        tag;
+    u8         label[32];
+    u8         tts_text[224];
+};
+
+struct kit_radio_t
+{
+    radio_station_t stations[KIT_RADIO_MAX_STATIONS];
+    u32             station_count;
+    u8              power_on;
+    u8              band;
+    u16             _pad;
+    f32             battery_pct;
+    f32             drain_per_sec;
+    f32             freq_khz;
+    f32             env_static;
+    i32             active_station_idx;
+    u32             active_station_id;
+    f32             signal_strength;
+    f32             static_level;
+    f32             bearing_error_deg;
+    f32             bearing_beep_rate;
+};
+
+struct _kit_radio_save_t
+{
+    u32 magic;
+    u32 version;
+    u8  power_on;
+    u8  band;
+    u16 _pad;
+    f32 battery_pct;
+    f32 freq_khz;
+    u32 active_mask;
+};
+
+/* ---- Internal Helpers ---- */
+
+f32 _radio_clamp_freq(u8 band, f32 khz)
+{
+    if (band == KIT_BAND_AM)
+    {
+        return clamp_f32(khz, KIT_AM_MIN_KHZ, KIT_AM_MAX_KHZ);
+    }
+    return clamp_f32(khz, KIT_FM_MIN_KHZ, KIT_FM_MAX_KHZ);
+}
+
+bool _radio_hour_in_window(u32 hour, u32 hmin, u32 hmax)
+{
+    u32 h = hour % 24;
+    u32 a = hmin % 24;
+    u32 b = hmax % 24;
+    if (a <= b)
+    {
+        return (h >= a && h <= b);
+    }
+    return (h >= a || h <= b);
+}
+
+/* ---- Lifecycle & Station Registry ---- */
+
+//# Initialize a handheld radio tuner (defaults: FM 94.7 MHz, powered off, 100% battery).
+void radio_init(kit_radio_t *rad)
+{
+    if (!rad)
+    {
+        return;
+    }
+    c::memset((u8 *)rad, 0, sizeof(kit_radio_t));
+    rad->band               = KIT_BAND_FM;
+    rad->freq_khz           = 94700.0f;
+    rad->battery_pct        = 100.0f;
+    rad->drain_per_sec      = 0.08f;
+    rad->active_station_idx = -1;
+    rad->active_station_id  = 0;
+    rad->static_level       = 1.0f;
+}
+
+//# Register a radio station definition (up to KIT_RADIO_MAX_STATIONS = 24).
+bool radio_add_station(kit_radio_t *rad, radio_station_t *st)
+{
+    if (!rad || !st || st->id == 0 || rad->station_count >= KIT_RADIO_MAX_STATIONS)
+    {
+        return false;
+    }
+    radio_station_t clean = *st;
+    if (clean.bandwidth_khz <= 0.0f)
+    {
+        clean.bandwidth_khz = (clean.band == KIT_BAND_AM) ? 15.0f : 180.0f;
+    }
+    if (clean.max_filter_val <= clean.min_filter_val)
+    {
+        clean.max_filter_val = 100.0f;
+    }
+    if (clean.hour_min == 0 && clean.hour_max == 0)
+    {
+        clean.hour_max = 23;
+    }
+    if (clean.label[0] == 0)
+    {
+        _copy_str_n(&clean.label[0], 32, "Station");
+    }
+    clean.freq_khz = _radio_clamp_freq(clean.band, clean.freq_khz);
+    rad->stations[rad->station_count] = clean;
+    rad->station_count++;
+    return true;
+}
+
+//# Enable or disable a registered station by id (e.g. unlocking a tower beacon).
+bool radio_set_station_active(kit_radio_t *rad, u32 station_id, bool active)
+{
+    if (!rad || station_id == 0)
+    {
+        return false;
+    }
+    for (u32 i = 0; i < rad->station_count; i++)
+    {
+        if (rad->stations[i].id == station_id)
+        {
+            rad->stations[i].active = active ? 1 : 0;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* ---- Dial, Band & Power Controls ---- */
+
+//# Turn the radio on or off (refuses power-on if battery_pct <= 0).
+bool radio_set_power(kit_radio_t *rad, bool on)
+{
+    if (!rad)
+    {
+        return false;
+    }
+    if (on && rad->battery_pct <= 0.0f)
+    {
+        rad->power_on = 0;
+        return false;
+    }
+    rad->power_on = on ? 1 : 0;
+    if (!on)
+    {
+        rad->active_station_idx = -1;
+        rad->active_station_id  = 0;
+        rad->signal_strength    = 0.0f;
+        rad->static_level       = 0.0f;
+        rad->bearing_beep_rate  = 0.0f;
+    }
+    return true;
+}
+
+//# Switch between KIT_BAND_AM and KIT_BAND_FM, snapping frequency safely into band limits.
+void radio_set_band(kit_radio_t *rad, u8 band)
+{
+    if (!rad)
+    {
+        return;
+    }
+    u8 nb = (band == KIT_BAND_AM) ? KIT_BAND_AM : KIT_BAND_FM;
+    if (rad->band != nb)
+    {
+        rad->band = nb;
+        if (nb == KIT_BAND_AM)
+        {
+            rad->freq_khz = 1040.0f;
+        }
+        else
+        {
+            rad->freq_khz = 94700.0f;
+        }
+    }
+    rad->freq_khz = _radio_clamp_freq(rad->band, rad->freq_khz);
+}
+
+//# Offset the radio tuning dial by delta_khz within the active band bounds.
+void radio_tune(kit_radio_t *rad, f32 delta_khz)
+{
+    if (!rad)
+    {
+        return;
+    }
+    rad->freq_khz = _radio_clamp_freq(rad->band, rad->freq_khz + delta_khz);
+}
+
+//# Set the radio tuning dial to an exact kHz frequency within the active band bounds.
+void radio_set_freq(kit_radio_t *rad, f32 freq_khz)
+{
+    if (!rad)
+    {
+        return;
+    }
+    rad->freq_khz = _radio_clamp_freq(rad->band, freq_khz);
+}
+
+//# Replace or recharge the radio battery to charge_pct (default 100%).
+void radio_replace_battery(kit_radio_t *rad, f32 charge_pct = 100.0f)
+{
+    if (!rad)
+    {
+        return;
+    }
+    rad->battery_pct = clamp_f32(charge_pct, 0.0f, 100.0f);
+}
+
+//# Format the active band and frequency (e.g. "AM 1040 kHz" or "FM 94.7 MHz") into out_buf.
+void radio_fmt_freq(kit_radio_t *rad, u8 *out_buf, u32 cap)
+{
+    if (!rad || !out_buf || cap == 0)
+    {
+        return;
+    }
+    if (rad->band == KIT_BAND_AM)
+    {
+        u32 khz = (u32)(rad->freq_khz + 0.5f);
+        c::snprintf(out_buf, cap, "AM %u kHz", (u64)khz);
+    }
+    else
+    {
+        u32 tenths = (u32)(rad->freq_khz * 0.01f + 0.5f);
+        u32 whole  = tenths / 10;
+        u32 frac   = tenths % 10;
+        c::snprintf(out_buf, cap, "FM %u.%u MHz", (u64)whole, (u64)frac);
+    }
+}
+
+/* ---- Signal Lock, Static Mix & Directional Bearing Update ---- */
+
+//# Update battery drain, station signal lock, static mix, and directional bearing ping rate.
+void radio_update(kit_radio_t *rad, f32 dt_sec, clock_t *clk,
+                  vec3_f32_t listener_pos, vec3_f32_t listener_fwd,
+                  f32 filter_val = 50.0f, f32 env_static = 0.0f)
+{
+    if (!rad)
+    {
+        return;
+    }
+    rad->env_static = clamp_f32(env_static, 0.0f, 1.0f);
+
+    if (rad->power_on == 0 || rad->battery_pct <= 0.0f)
+    {
+        rad->power_on           = 0;
+        rad->active_station_idx = -1;
+        rad->active_station_id  = 0;
+        rad->signal_strength    = 0.0f;
+        rad->static_level       = 0.0f;
+        rad->bearing_error_deg  = 180.0f;
+        rad->bearing_beep_rate  = 0.0f;
+        return;
+    }
+
+    if (dt_sec > 0.0f && rad->drain_per_sec > 0.0f)
+    {
+        rad->battery_pct = clamp_f32(rad->battery_pct - rad->drain_per_sec * dt_sec, 0.0f, 100.0f);
+        if (rad->battery_pct <= 0.0f)
+        {
+            rad->power_on           = 0;
+            rad->active_station_idx = -1;
+            rad->active_station_id  = 0;
+            rad->signal_strength    = 0.0f;
+            rad->static_level       = 0.0f;
+            rad->bearing_beep_rate  = 0.0f;
+            return;
+        }
+    }
+
+    u32 hour = clk ? clock_hour(clk) : 12;
+    i32 best_idx = -1;
+    f32 best_sig = 0.0f;
+
+    for (u32 i = 0; i < rad->station_count; i++)
+    {
+        radio_station_t *st = &rad->stations[i];
+        if (st->active == 0 || st->band != rad->band)
+        {
+            continue;
+        }
+        if (filter_val < st->min_filter_val || filter_val > st->max_filter_val)
+        {
+            continue;
+        }
+        if (!_radio_hour_in_window(hour, st->hour_min, st->hour_max))
+        {
+            continue;
+        }
+
+        f32 df = abs_f32(rad->freq_khz - st->freq_khz);
+        f32 bw = (st->bandwidth_khz > 0.1f) ? st->bandwidth_khz : 15.0f;
+        if (df > bw * 3.0f)
+        {
+            continue;
+        }
+
+        f32 norm = df / bw;
+        f32 sig  = exp_f32(-0.5f * norm * norm);
+
+        if (st->max_range > 0.0f)
+        {
+            f32 dx = st->world_pos.x - listener_pos.x;
+            f32 dz = st->world_pos.z - listener_pos.z;
+            f32 dist = sqrt_f32(dx * dx + dz * dz);
+            if (dist >= st->max_range)
+            {
+                sig = 0.0f;
+            }
+            else
+            {
+                f32 atten = 1.0f - (dist / st->max_range);
+                sig = sig * atten;
+            }
+        }
+
+        if (sig > best_sig)
+        {
+            best_sig = sig;
+            best_idx = (i32)i;
+        }
+    }
+
+    if (best_idx >= 0 && best_sig >= 0.10f)
+    {
+        rad->active_station_idx = best_idx;
+        rad->active_station_id  = rad->stations[best_idx].id;
+        rad->signal_strength    = clamp_f32(best_sig, 0.0f, 1.0f);
+    }
+    else
+    {
+        rad->active_station_idx = -1;
+        rad->active_station_id  = 0;
+        rad->signal_strength    = 0.0f;
+    }
+
+    rad->static_level = clamp_f32((1.0f - rad->signal_strength) + rad->env_static * 0.75f,
+                                  0.0f, 1.0f);
+    rad->bearing_error_deg = 180.0f;
+    rad->bearing_beep_rate = 0.0f;
+
+    if (rad->active_station_idx >= 0 && rad->signal_strength >= 0.25f)
+    {
+        radio_station_t *st = &rad->stations[rad->active_station_idx];
+        if (st->has_bearing != 0)
+        {
+            f32 dx = st->world_pos.x - listener_pos.x;
+            f32 dz = st->world_pos.z - listener_pos.z;
+            f32 dlen = sqrt_f32(dx * dx + dz * dz);
+            f32 flen = sqrt_f32(listener_fwd.x * listener_fwd.x + listener_fwd.z * listener_fwd.z);
+            if (dlen > 0.01f && flen > 0.01f)
+            {
+                f32 dot = clamp_f32((dx * listener_fwd.x + dz * listener_fwd.z) / (dlen * flen),
+                                    -1.0f, 1.0f);
+                rad->bearing_error_deg = rad_to_deg_f32(acos_f32(dot));
+                f32 align  = clamp_f32((dot + 1.0f) * 0.5f, 0.0f, 1.0f);
+                f32 align2 = align * align;
+                f32 align4 = align2 * align2;
+                rad->bearing_beep_rate = (0.5f + 5.5f * align4) * rad->signal_strength;
+            }
+            else
+            {
+                rad->bearing_error_deg = 0.0f;
+                rad->bearing_beep_rate = 6.0f * rad->signal_strength;
+            }
+        }
+    }
+}
+
+//# Return pointer to the currently locked radio_station_t, or null if tuned to static.
+radio_station_t *radio_active_station(kit_radio_t *rad)
+{
+    if (!rad || rad->active_station_idx < 0 ||
+        rad->active_station_idx >= (i32)rad->station_count)
+    {
+        return (radio_station_t *)(0);
+    }
+    return &rad->stations[rad->active_station_idx];
+}
+
+/* ---- save_doc_t Binary Blob Round-Trip ---- */
+
+//# Serialize kit_radio_t dial, power, battery, and unlocked station mask into save_doc_t.
+bool radio_save_blob(kit_radio_t *rad, save_doc_t *doc, u8 *blob_name = "kit_radio")
+{
+    if (!rad || !doc || !blob_name || blob_name[0] == 0)
+    {
+        return false;
+    }
+    _kit_radio_save_t rec;
+    c::memset((u8 *)&rec, 0, sizeof(_kit_radio_save_t));
+    rec.magic       = KIT_RADIO_BLOB_MAGIC;
+    rec.version     = KIT_RADIO_BLOB_VER;
+    rec.power_on    = rad->power_on;
+    rec.band        = rad->band;
+    rec.battery_pct = rad->battery_pct;
+    rec.freq_khz    = rad->freq_khz;
+    u32 mask = 0;
+    for (u32 i = 0; i < rad->station_count && i < 24; i++)
+    {
+        if (rad->stations[i].active != 0)
+        {
+            mask = mask | ((u32)1 << i);
+        }
+    }
+    rec.active_mask = mask;
+    return save_set_blob(doc, blob_name, (u8 *)&rec, (u32)sizeof(_kit_radio_save_t));
+}
+
+//# Restore kit_radio_t state from save_doc_t (stations must be registered first).
+bool radio_load_blob(kit_radio_t *rad, save_doc_t *doc, u8 *blob_name = "kit_radio")
+{
+    if (!rad || !doc || !blob_name || blob_name[0] == 0)
+    {
+        return false;
+    }
+    u32 bsz = 0;
+    u8 *raw = save_get_blob(doc, blob_name, &bsz);
+    if (!raw || bsz != (u32)sizeof(_kit_radio_save_t))
+    {
+        return false;
+    }
+    _kit_radio_save_t rec;
+    c::memcpy((u8 *)&rec, raw, sizeof(_kit_radio_save_t));
+    if (rec.magic != KIT_RADIO_BLOB_MAGIC || rec.version != KIT_RADIO_BLOB_VER)
+    {
+        return false;
+    }
+    rad->band        = (rec.band == KIT_BAND_AM) ? KIT_BAND_AM : KIT_BAND_FM;
+    rad->battery_pct = clamp_f32(rec.battery_pct, 0.0f, 100.0f);
+    rad->freq_khz    = _radio_clamp_freq(rad->band, rec.freq_khz);
+    rad->power_on    = (rec.power_on != 0 && rad->battery_pct > 0.0f) ? 1 : 0;
+    for (u32 i = 0; i < rad->station_count && i < 24; i++)
+    {
+        rad->stations[i].active = ((rec.active_mask & ((u32)1 << i)) != 0) ? 1 : 0;
+    }
+    return true;
+}
+
+} // namespace sea
+
+#endif

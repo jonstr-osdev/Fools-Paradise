@@ -1,0 +1,487 @@
+// ================================================================
+// Sea 3D Engine Slice 2 Unit Tests — TTS, Dialogue, Cutscene, Sky & PSX Hooks
+//  - Formant TTS G2P phoneme rules (tags, digits, digraphs) & 3-voice synthesis
+//  - Offline aot_mixer_t + audio3d_t playback & slot recycling (zero leaks)
+//  - Zelda dialogue tag parsing ({name}/{p}/{s}/{r}/{y}/{c}), typewriter, choices & 3 skins
+//  - Hybrid cutscene director (STATIC, GLIDE Catmull-Rom, PLAYABLE goal handoff)
+//  - Sky sun_crack_amount & eclipse_factor rendering, PSX vertex snap grid
+//  - Runtime gpu_sh::update_palette_fx in-place palette & CRT updates
+//  - Compile-verifies /projects/sea/test_voice_cut.mosl & asserts 0 PMM leaks
+// ================================================================
+
+#include "/tests/unit/module/harness.mosl"
+#include "/lib/sea/sea.mosl"
+
+#define SEA_VOICE_CUT_NO_AUTORUN
+#include "/projects/sea/test_voice_cut.mosl"
+
+_mod_start("SEA SLICE 2 TTS, DIALOGUE, CUTSCENE & PSX HOOKS");
+
+u64 _s2_hash_u32(u32 *buf, u64 count, u32 *out_lit)
+{
+    u64 h   = 14695981039346656037;
+    u32 lit = 0;
+    for (u64 i = 0; i < count; i++)
+    {
+        u32 v = buf[i];
+        if (v != 0)
+        {
+            lit++;
+        }
+        h = (h ^ (u64)v) * 1099511628211;
+    }
+    if (out_lit)
+    {
+        *out_lit = lit;
+    }
+    return h;
+}
+
+void _run_sea_voice_cut_tests()
+{
+    /* ------------------------------------------------------------
+     * 1. Formant TTS G2P & 3-Voice Synthesis + Offline Mixer
+     * ------------------------------------------------------------ */
+    _section("S2: FORMANT TTS G2P & 3-VOICE SYNTHESIS");
+
+    u8 phs[SEA_TTS_MAX_PHONEMES];
+    u32 ph_n = sea::tts_text_to_phonemes("Good morning, Alex.{p} 94.7 FM!", &phs[0], SEA_TTS_MAX_PHONEMES);
+    _check(ph_n >= 24 && ph_n < SEA_TTS_MAX_PHONEMES, "tts: G2P produces phoneme stream for words, tags, and digits");
+
+    bool has_pause = false;
+    bool has_vowel = false;
+    for (u32 i = 0; i < ph_n; i++)
+    {
+        if (phs[i] == SEA_PH_PAU_L)
+        {
+            has_pause = true;
+        }
+        if (phs[i] >= SEA_PH_IY && phs[i] <= SEA_PH_ER)
+        {
+            has_vowel = true;
+        }
+    }
+    _check(has_pause, "tts: G2P converts {p} / punctuation into long pauses");
+    _check(has_vowel, "tts: G2P emits resonant vowel phonemes");
+
+    sea::tts_params_t tp_unc = sea::tts_params_default(SEA_TTS_VOICE_UNCANNY);
+    sea::tts_params_t tp_rad = sea::tts_params_default(SEA_TTS_VOICE_RADIO);
+    sea::tts_params_t tp_ali = sea::tts_params_default(SEA_TTS_VOICE_ALIEN);
+
+    aot_sound_t s_unc;
+    aot_sound_t s_rad;
+    aot_sound_t s_ali;
+    c::memset((u8 *)&s_unc, 0, sizeof(aot_sound_t));
+    c::memset((u8 *)&s_rad, 0, sizeof(aot_sound_t));
+    c::memset((u8 *)&s_ali, 0, sizeof(aot_sound_t));
+
+    bool ok_u = sea::tts_synth("Good morning, Alex.", &tp_unc, &s_unc);
+    bool ok_r = sea::tts_synth("Good morning, Alex.", &tp_rad, &s_rad);
+    bool ok_a = sea::tts_synth("Good morning, Alex.", &tp_ali, &s_ali);
+
+    _check(ok_u && s_unc.pcm != (i16 *)(0) && s_unc.rate == SEA_TTS_RATE_HZ && s_unc.channels == 1,
+           "tts: UNCANNY synthesizes 16 kHz mono PCM");
+    _check(ok_r && s_rad.pcm != (i16 *)(0) && s_rad.frames > 4000 && s_rad.frames <= SEA_TTS_MAX_SAMPLES,
+           "tts: RADIO synthesizes bounded PCM");
+    _check(ok_a && s_ali.pcm != (i16 *)(0) && s_ali.frames > 4000 && s_ali.frames <= SEA_TTS_MAX_SAMPLES,
+           "tts: ALIEN synthesizes bounded PCM");
+
+    i32 peak_u  = 0;
+    i32 peak_r  = 0;
+    i32 peak_a  = 0;
+    u32 diff_ur = 0;
+    u32 diff_ua = 0;
+    if (ok_u && ok_r && ok_a)
+    {
+        for (u32 i = 0; i < s_unc.frames; i++)
+        {
+            i32 v = (i32)s_unc.pcm[i];
+            if (v < 0)
+            {
+                v = -v;
+            }
+            if (v > peak_u)
+            {
+                peak_u = v;
+            }
+        }
+        for (u32 i = 0; i < s_rad.frames; i++)
+        {
+            i32 v = (i32)s_rad.pcm[i];
+            if (v < 0)
+            {
+                v = -v;
+            }
+            if (v > peak_r)
+            {
+                peak_r = v;
+            }
+        }
+        for (u32 i = 0; i < s_ali.frames; i++)
+        {
+            i32 v = (i32)s_ali.pcm[i];
+            if (v < 0)
+            {
+                v = -v;
+            }
+            if (v > peak_a)
+            {
+                peak_a = v;
+            }
+        }
+        u32 cmp_n = (s_unc.frames < s_rad.frames) ? s_unc.frames : s_rad.frames;
+        if (s_ali.frames < cmp_n)
+        {
+            cmp_n = s_ali.frames;
+        }
+        for (u32 i = 0; i < cmp_n; i++)
+        {
+            if (s_unc.pcm[i] != s_rad.pcm[i])
+            {
+                diff_ur++;
+            }
+            if (s_unc.pcm[i] != s_ali.pcm[i])
+            {
+                diff_ua++;
+            }
+        }
+    }
+    _check(peak_u > 800 && peak_r > 800 && peak_a > 800,
+           "tts: all 3 voice filters produce non-silent audio energy");
+    _check(diff_ur > 2000 && diff_ua > 2000,
+           "tts: RADIO and ALIEN voice DSPs produce distinct waveforms from UNCANNY");
+
+    aot_sound_free(&s_unc);
+    aot_sound_free(&s_rad);
+    aot_sound_free(&s_ali);
+
+    /* Offline mixer + 3D spatial TTS recycling check (QEMU safe with open_hw = false) */
+    aot_mixer_t mix;
+    bool mix_ok = mixer_init(&mix, AOT_MIXER_DEFAULT_RATE, AOT_MIXER_MAX_VOICES, false);
+    _check(mix_ok, "tts: offline aot_mixer_t initialized without HDA");
+
+    aot_sound_t owned_slot;
+    c::memset((u8 *)&owned_slot, 0, sizeof(aot_sound_t));
+    u64 vh1 = sea::tts_speak(&mix, "Hello there.", &tp_unc, 220, 0, &owned_slot);
+    _check(vh1 != 0 && mixer_voice_valid(&mix, vh1), "tts: tts_speak launches voice on offline mixer");
+
+    i16 mix_out[256 * 2];
+    c::memset((u8 *)&mix_out[0], 0, 256 * 4);
+    mixer_mix_block(&mix, &mix_out[0], 256);
+    i32 mix_peak = 0;
+    for (u32 i = 0; i < 512; i++)
+    {
+        i32 mv = (i32)mix_out[i];
+        if (mv < 0)
+        {
+            mv = -mv;
+        }
+        if (mv > mix_peak)
+        {
+            mix_peak = mv;
+        }
+    }
+    _check(mix_peak > 50, "tts: offline mixer mixes audible stereo frames from TTS voice");
+
+    /* Re-speaking into same owned_slot stops old voice & recycles buffer without leak/UAF */
+    u64 vh2 = sea::tts_speak(&mix, "Testing radio.", &tp_rad, 220, 0, &owned_slot);
+    _check(vh2 != 0 && !mixer_voice_valid(&mix, vh1) && mixer_voice_valid(&mix, vh2),
+           "tts: recycling owned_slot stops prior voice safely");
+
+    sea::audio3d_t a3d;
+    bool a3d_ok = sea::audio3d_init(&a3d, &mix, (asset_mgr_t *)(0), 16);
+    _check(a3d_ok, "tts: audio3d_t initialized");
+    u64 s3d = sea::tts_speak_3d(&a3d, "Over here.", &tp_ali, vec3_f32(4.0f, 1.5f, 0.0f), 2.0f, 30.0f, &owned_slot);
+    _check(s3d != 0, "tts: tts_speak_3d spawns positioned spatial voice");
+
+    sea::audio3d_shutdown(&a3d);
+    mixer_stop_all(&mix);
+    aot_sound_free(&owned_slot);
+    sea::tts_shutdown(&mix);
+
+    /* ------------------------------------------------------------
+     * 2. Zelda Dialogue Box Tags, Typewriter, Choices & 3 Skins
+     * ------------------------------------------------------------ */
+    _section("S2: ZELDA DIALOGUE PARSER, CHOICES & 3 SKINS");
+
+    sea::dialogue_t dlg;
+    sea::dialogue_init(&dlg);
+    sea::dialogue_show(&dlg, &mix, "Radio", "Hi {name}!{p} {r}{s}Run!{/s}{/c}", "Alex", &tp_rad);
+    sea::dialogue_add_choice(&dlg, "Look outside");
+    sea::dialogue_add_choice(&dlg, "Stay inside");
+    sea::dialogue_add_choice(&dlg, "Check radio");
+
+    _check(dlg.active, "dlg: dialogue becomes active on dialogue_show");
+    _check(c::strcmp(&dlg.rendered[0], "Hi Alex! Run!") == 0,
+           "dlg: expands {name} and strips inline control tags cleanly");
+    _check(dlg.char_pause_ms[7] == 450, "dlg: {p} attaches 450ms pause to preceding character");
+    _check(dlg.char_colors[0] == 0 && dlg.char_colors[9] == SEA_DLG_COL_RED,
+           "dlg: {r}...{/c} assigns color span accurately");
+    _check(dlg.char_shake[0] == 0 && dlg.char_shake[9] == 1 && dlg.char_shake[12] == 1,
+           "dlg: {s}...{/s} assigns per-character shake mask accurately");
+    _check(dlg.choice_count == 3, "dlg: 3 branching choices registered");
+
+    /* Advance typewriter into the {p} pause */
+    bool dis = sea::dialogue_update(&dlg, 0.30f, false, 0);
+    _check(!dis && dlg.shown_chars == 8 && dlg.pause_timer > 0.1f,
+           "dlg: typewriter halts at {p} pause timer");
+
+    /* First accept skips typewriter to full reveal without dismissing */
+    dis = sea::dialogue_update(&dlg, 0.016f, true, 0);
+    _check(!dis && dlg.active && dlg.shown_chars == dlg.total_chars,
+           "dlg: first accept reveals all text without dismissing");
+
+    /* Move choice cursor cyclically (0 -> 2 -> 0 -> 1) and confirm */
+    sea::dialogue_update(&dlg, 0.016f, false, -1);
+    _check(dlg.choice_sel == 2, "dlg: move_dir -1 wraps choice cursor to last item");
+    sea::dialogue_update(&dlg, 0.016f, false, 2);
+    _check(dlg.choice_sel == 1, "dlg: move_dir +2 wraps choice cursor to index 1");
+
+    /* Draw all 3 Zelda skins onto offscreen canvas and verify distinct output hashes */
+    canvas_t *cv = (canvas_t *)c::canvas_create(0, 0, 640, 360, 0);
+    _check(cv != (canvas_t *)(0) && cv->buf != (u32 *)(0), "dlg: offscreen canvas created");
+    if (cv && cv->buf)
+    {
+        u64 npix = (u64)cv->w * (u64)cv->h;
+        sea::ui_ctx_t ui;
+        sea::ui_begin(&ui, cv, 0, 0, 0, 0, false, false);
+
+        u32 lit_a = 0;
+        u32 lit_b = 0;
+        u32 lit_c = 0;
+
+        c::memset((u8 *)cv->buf, 0, npix * 4);
+        sea::dialogue_set_skin(&dlg, SEA_DLG_SKIN_PAPER);
+        sea::dialogue_draw(&dlg, &ui, 0, 0, 640, 360);
+        u64 hash_a = _s2_hash_u32(cv->buf, npix, &lit_a);
+
+        c::memset((u8 *)cv->buf, 0, npix * 4);
+        sea::dialogue_set_skin(&dlg, SEA_DLG_SKIN_NAVY);
+        sea::dialogue_draw(&dlg, &ui, 0, 0, 640, 360);
+        u64 hash_b = _s2_hash_u32(cv->buf, npix, &lit_b);
+
+        c::memset((u8 *)cv->buf, 0, npix * 4);
+        sea::dialogue_set_skin(&dlg, SEA_DLG_SKIN_INDEX);
+        sea::dialogue_draw(&dlg, &ui, 0, 0, 640, 360);
+        u64 hash_c = _s2_hash_u32(cv->buf, npix, &lit_c);
+
+        _check(lit_a > 5000 && lit_b > 5000 && lit_c > 5000 &&
+               hash_a != hash_b && hash_a != hash_c && hash_b != hash_c,
+               "dlg: all 3 Zelda box skins (Paper / Navy / Index) render distinctly");
+    }
+
+    dis = sea::dialogue_update(&dlg, 0.016f, true, 0);
+    _check(dis && !dlg.active && dlg.choice_result == 1,
+           "dlg: second accept dismisses dialogue and commits choice_result");
+
+    /* ------------------------------------------------------------
+     * 3. Hybrid Cutscene Director (STATIC -> GLIDE -> PLAYABLE)
+     * ------------------------------------------------------------ */
+    _section("S2: HYBRID CUTSCENE DIRECTOR");
+
+    sea::cutscene_t cut;
+    sea::cutscene_init(&cut);
+    sea::cutscene_add_static(&cut, 1.0f, vec3_f32(0.0f, 2.0f, 10.0f), 0.0f, 0.55f,
+                             "ACT 0", "Sky", "Watch the sun.", SEA_TTS_VOICE_UNCANNY, 0.75f, 0.0f, 48);
+    sea::cutscene_add_glide(&cut, 2.0f,
+                            vec3_f32(0.0f, 2.0f, 10.0f), 0.0f, 0.2f,
+                            vec3_f32(10.0f, 4.0f, 0.0f), 1.0f, -0.1f,
+                            "GLIDE", "", "", SEA_TTS_VOICE_UNCANNY, -1.0f, -1.0f, -1);
+    sea::cutscene_add_playable(&cut, 42, 0.0f, vec3_f32(10.0f, 1.7f, 0.0f), 1.0f, 0.0f,
+                               "EXPLORE", "", "", SEA_TTS_VOICE_UNCANNY, 1.0f, 0.6f, -1);
+
+    sea::sky_state_t sky;
+    sea::sky_init(&sky);
+    sea::clock_t clk;
+    sea::clock_init(&clk, 12.0f, 1.0f, 1, 5);
+    sea::sky_eval_clock(&sky, &clk);
+
+    sea::renderer_t r;
+    bool r_ok = sea::renderer_init(&r, 320, 180);
+    _check(r_ok, "cut: 320x180 test renderer initialized");
+
+    gfx_camera_f32_t cam;
+    gfx_camera_f32_init(&cam, vec3_f32(0.0f, 0.0f, 0.0f), 65.0f, 320.0f / 180.0f, 0.15f, 120.0f);
+
+    sea::cutscene_start(&cut);
+    bool act0 = sea::cutscene_update(&cut, 0.5f, &cam, &sky, &r, &dlg, &mix, "Alex");
+    _check(act0 && cut.cur_shot == 0, "cut: STATIC shot holds active");
+    _check(is_close_f32(sky.sun_crack_amount, 0.75f, 0.001f) && r.dither_spread == 48,
+           "cut: STATIC shot applies sun_crack and dither_spread overrides");
+    _check(dlg.active && c::strcmp(&cut.active_title[0], "ACT 0") == 0,
+           "cut: STATIC shot triggers dialogue & title caption");
+
+    /* Advance past STATIC into GLIDE midpoint */
+    sea::cutscene_update(&cut, 0.6f, &cam, &sky, &r, &dlg, &mix, "Alex");
+    _check(cut.cur_shot == 1, "cut: transitions from STATIC to GLIDE");
+    sea::cutscene_update(&cut, 1.0f, &cam, &sky, &r, &dlg, &mix, "Alex");
+    _check(cam.pos.x > 3.5f && cam.pos.x < 6.5f && cam.yaw > 0.35f && cam.yaw < 0.65f,
+           "cut: GLIDE interpolates position & yaw smoothly via Catmull-Rom / lerp_angle");
+
+    if (cv && cv->buf)
+    {
+        sea::cutscene_draw_overlay(&cut, cv);
+        _check(cv->buf[4] == 0xFF0A0A10, "cut: cutscene_draw_overlay renders cinematic letterbox bars");
+    }
+
+    /* Advance into PLAYABLE micro-beat */
+    sea::cutscene_update(&cut, 1.2f, &cam, &sky, &r, &dlg, &mix, "Alex");
+    sea::cutscene_update(&cut, 0.1f, &cam, &sky, &r, &dlg, &mix, "Alex");
+    _check(sea::cutscene_is_playable(&cut) && sea::cutscene_current_goal(&cut) == 42,
+           "cut: enters PLAYABLE micro-beat with goal_tag 42");
+
+    /* Player moves freely during playable shot; cutscene must NOT clobber camera */
+    cam.pos = vec3_f32(15.0f, 1.7f, -3.0f);
+    sea::cutscene_update(&cut, 0.5f, &cam, &sky, &r, &dlg, &mix, "Alex");
+    _check(cut.active && is_close_f32(cam.pos.x, 15.0f, 0.01f),
+           "cut: PLAYABLE shot preserves player camera control until goal completed");
+
+    sea::cutscene_complete_goal(&cut, 42);
+    bool act_end = sea::cutscene_update(&cut, 0.05f, &cam, &sky, &r, &dlg, &mix, "Alex");
+    _check(!act_end && !cut.active, "cut: cutscene_complete_goal finishes playable shot & ends cutscene");
+
+    /* ------------------------------------------------------------
+     * 4. Sky Crack/Eclipse, PSX Vertex Snap & update_palette_fx
+     * ------------------------------------------------------------ */
+    _section("S2: SKY CRACK/ECLIPSE, PSX SNAP & UPDATE_PALETTE_FX");
+
+    sea::sky_state_t sky_day;
+    sea::sky_state_t sky_ecl;
+    sea::sky_init(&sky_day);
+    sea::sky_init(&sky_ecl);
+    sky_ecl.eclipse_factor = 0.85f;
+    sea::sky_eval_clock(&sky_day, &clk);
+    sea::sky_eval_clock(&sky_ecl, &clk);
+    _check(sky_ecl.sun_strength < sky_day.sun_strength && sky_ecl.star_alpha > sky_day.star_alpha,
+           "sky: eclipse_factor dims sun_strength and brings out daytime stars");
+
+    /* Aim camera straight at sun_dir and verify sun_crack_amount changes solar disc pixels */
+    cam.pos     = vec3_f32(0.0f, 2.0f, 0.0f);
+    cam.forward = sky_day.sun_dir;
+    vec3_f32_t world_up = vec3_f32(0.0f, 1.0f, 0.0f);
+    vec3_f32_t right_v  = vec3_f32_normalize(vec3_f32_cross(cam.forward, world_up));
+    if (vec3_f32_length(right_v) < 0.01f)
+    {
+        right_v = vec3_f32(1.0f, 0.0f, 0.0f);
+    }
+    cam.right = right_v;
+    cam.up    = vec3_f32_normalize(vec3_f32_cross(cam.right, cam.forward));
+
+    u64 rpix = (u64)r.w * (u64)r.h;
+    sea::renderer_render_sky_dome(&r, &cam, &sky_day);
+    u64 h_sky_clean = _s2_hash_u32(r.color_buf, rpix, (u32 *)(0));
+
+    sky_day.sun_crack_amount = 0.90f;
+    sea::renderer_render_sky_dome(&r, &cam, &sky_day);
+    u64 h_sky_crack = _s2_hash_u32(r.color_buf, rpix, (u32 *)(0));
+    _check(h_sky_crack != h_sky_clean, "sky: sun_crack_amount visibly fractures the rendered solar disc");
+
+    /* PSX vertex snap test: verify queued triangle coordinates snap to exact multiples of 4.0f */
+    sea::mesh_t *cube = sea::mesh_cube();
+    gfx_camera_f32_init(&cam, vec3_f32(0.37f, 1.23f, 5.19f), 65.0f, (f32)r.w / (f32)r.h, 0.15f, 100.0f);
+    mat4_f32_t vp;
+    mat4_f32_t mdl;
+    gfx_camera_f32_get_vp(&cam, &vp);
+    mat4_f32_trs(&mdl, vec3_f32(0.13f, 0.27f, 0.0f), vec3_f32(0.3f, 0.7f, 0.2f), vec3_f32(1.4f, 1.4f, 1.4f));
+
+    sea::renderer_set_psx_snap(&r, 4.0f);
+    sea::renderer_begin(&r, 0xFF101824, 0xFF101824);
+    sea::renderer_submit_mesh(&r, cube, &mdl, &vp, cam.pos, (gfx::tex_t *)(0), 0xFFFFFFFF);
+    _check(r.tri_count > 0, "psx: cube submitted to rasterizer queue");
+    bool all_snapped = true;
+    for (u32 ti = 0; ti < r.tri_count; ti++)
+    {
+        sea::screen_tri_t *st = &r.tris[ti];
+        f32 qx0 = floor_f32(st->x0 * 0.25f + 0.5f) * 4.0f;
+        f32 qy0 = floor_f32(st->y0 * 0.25f + 0.5f) * 4.0f;
+        f32 qx1 = floor_f32(st->x1 * 0.25f + 0.5f) * 4.0f;
+        f32 qy1 = floor_f32(st->y1 * 0.25f + 0.5f) * 4.0f;
+        if (!is_close_f32(st->x0, qx0, 0.001f) || !is_close_f32(st->y0, qy0, 0.001f) ||
+            !is_close_f32(st->x1, qx1, 0.001f) || !is_close_f32(st->y1, qy1, 0.001f))
+        {
+            all_snapped = false;
+            break;
+        }
+    }
+    _check(all_snapped, "psx: psx_snap_grid = 4.0f snaps all projected screen vertices to 4px grid");
+    sea::renderer_set_psx_snap(&r, 0.0f);
+    sea::mesh_free(cube);
+
+    /* Runtime update_palette_fx test + showcase Style A/B/C palette loader check */
+    gfx::palette_t pal1;
+    gfx::palette_t pal2;
+    i32 sp1 = 0;
+    i32 bi1 = 0;
+    i32 sp2 = 0;
+    i32 bi2 = 0;
+    _vc_load_style_palette(&pal1, 0, false, &sp1, &bi1);
+    _vc_load_style_palette(&pal2, 2, true,  &sp2, &bi2);
+    _check(pal1.count == 16 && pal2.count == 16 && sp1 == 34 && sp2 == 63 && bi2 == -3,
+           "showcase: Style A/B/C 16-color Bayer palettes load cleanly");
+
+    i32 dyn_sh = gfx3d::register_post_palette_fx("TestDynPal", &pal1, sp1, bi1, false);
+    u32 cnt_after_reg = gpu_sh::count();
+    _check(dyn_sh >= 0, "gpu_sh: dynamic test palette shader registered");
+
+    bool upd1 = gfx3d::update_post_palette_fx(dyn_sh, &pal2, sp2, bi2, GPU_DITHER_F_CRT);
+    gpu_sh::shader_t *sh_ptr = gpu_sh::get(dyn_sh);
+    _check(upd1 && gpu_sh::count() == cnt_after_reg,
+           "gpu_sh: update_palette_fx mutates in place with zero shader-slot leaks");
+    _check(sh_ptr != (gpu_sh::shader_t *)(0) &&
+           sh_ptr->dft_dither.spread == sp2 &&
+           sh_ptr->dft_dither.threshold_bias == bi2 &&
+           sh_ptr->dft_dither.flags == GPU_DITHER_F_CRT,
+           "gpu_sh: update_palette_fx updates spread, bias, and CRT flag");
+
+    /* Verify live post-FX output changes between Style A and Style C + CRT */
+    gfx3d::ctx_t gctx;
+    gfx3d::ctx_init(&gctx);
+    for (u64 i = 0; i < rpix; i++)
+    {
+        r.color_buf[i] = 0xFF8899AA;
+    }
+    gfx3d::update_post_palette_fx(dyn_sh, &pal1, sp1, bi1, GPU_DITHER_F_NONE);
+    gfx3d::apply_post_to_canvas(&gctx, r.canvas, r.gpu_surf_id, dyn_sh, sp1, bi1);
+    u64 h_fx_a = _s2_hash_u32(r.color_buf, rpix, (u32 *)(0));
+
+    for (u64 i = 0; i < rpix; i++)
+    {
+        r.color_buf[i] = 0xFF8899AA;
+    }
+    gfx3d::update_post_palette_fx(dyn_sh, &pal2, sp2, bi2, GPU_DITHER_F_CRT);
+    gfx3d::apply_post_to_canvas(&gctx, r.canvas, r.gpu_surf_id, dyn_sh, sp2, bi2);
+    u64 h_fx_b = _s2_hash_u32(r.color_buf, rpix, (u32 *)(0));
+    _check(h_fx_a != h_fx_b, "gpu_sh: updated palette + CRT renders visibly distinct post-FX frame");
+
+    gfx3d::ctx_shutdown(&gctx);
+
+    /* ------------------------------------------------------------
+     * 5. Clean Shutdown & Zero PMM Page Leak Check
+     * ------------------------------------------------------------ */
+    _section("S2: CLEAN SHUTDOWN & ZERO PMM LEAKS");
+
+    if (cv)
+    {
+        c::canvas_destroy((u8 *)cv);
+    }
+    sea::dialogue_shutdown(&dlg, &mix);
+    mixer_shutdown(&mix);
+    sea::renderer_shutdown(&r);
+
+    /* Steady-state Cycle 2: full Slice 2 init -> TTS/dialogue/renderer -> shutdown must allocate 0 PMM pages */
+    u64 pmm_before = c::pmm_free_pages();
+    mixer_init(&mix, AOT_MIXER_DEFAULT_RATE, AOT_MIXER_MAX_VOICES, false);
+    sea::dialogue_init(&dlg);
+    sea::tts_params_t tp_chk = sea::tts_params_default(SEA_TTS_VOICE_UNCANNY);
+    sea::dialogue_show(&dlg, &mix, "Voice", "Steady state {name}.", "Alex", &tp_chk);
+    sea::renderer_init(&r, 320, 180);
+    sea::renderer_shutdown(&r);
+    sea::dialogue_shutdown(&dlg, &mix);
+    mixer_shutdown(&mix);
+
+    u64 pmm_after = c::pmm_free_pages();
+    _check_eq((i64)pmm_after, (i64)pmm_before, "s2: zero PMM page leaks across all Slice 2 systems");
+}
+
+_run_sea_voice_cut_tests();
+_mod_end();

@@ -1,0 +1,2569 @@
+/*************************************************************************************//*
+/
+/  PAPER PLAINS — Grounded Survival, Vitals, Dual-Edged Lucidity, Combat & Crafting
+/   - Built 100% on Layer 2 /lib/sea/kit/{items,vitals,radio}.mosl (zero duplicated logic)
+/   - 5-meter HUD (Health, Hunger, Thirst, Stamina, dual-edged Lucidity)
+/   - Grounded human equipment, condition %, firearm jams, ammo grade swaps,
+/     Pocket / Kitchen Stove / Garage Workbench recipes, and Road Flares
+/   - First-person viewmodel pass (renderer_begin_viewmodel_pass) + [I] Inventory UI
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_PP_SURVIVAL
+#define MOSL_PP_SURVIVAL
+
+#include "/lib/sea/sea.mosl"
+#include "/lib/sea/kit/items.mosl"
+#include "/lib/sea/kit/vitals.mosl"
+#include "/lib/sea/kit/radio.mosl"
+#include "/projects/paper_plains/manifest.mosl"
+#include "/projects/paper_plains/world.mosl"
+
+/* Vital indices */
+#define PP_VIT_HEALTH         0
+#define PP_VIT_HUNGER         1
+#define PP_VIT_THIRST         2
+#define PP_VIT_STAMINA        3
+#define PP_VIT_LUCIDITY       4
+
+/* Buff tags */
+#define PP_BUFF_WELL_FED      101
+#define PP_BUFF_WIRED         102
+
+/* Grounded human item IDs */
+#define PP_ITEM_KNIFE         1
+#define PP_ITEM_FLASHLIGHT    2
+#define PP_ITEM_RADIO         3
+#define PP_ITEM_MAP           4
+#define PP_ITEM_BAT           5
+#define PP_ITEM_CROWBAR       6
+#define PP_ITEM_PISTOL        7
+#define PP_ITEM_SHOTGUN       8
+#define PP_ITEM_FIRE_AXE      9
+#define PP_ITEM_AMMO_9MM      10
+#define PP_ITEM_AMMO_9MM_HV   11
+#define PP_ITEM_AMMO_BIRD     12
+#define PP_ITEM_AMMO_BUCK     13
+#define PP_ITEM_AMMO_SLUG     14
+#define PP_ITEM_FLARE         15
+#define PP_ITEM_BATTERY       16
+#define PP_ITEM_BANDAGE       17
+#define PP_ITEM_CAN_FOOD      18
+#define PP_ITEM_HOT_STEW      19
+#define PP_ITEM_WATER         20
+#define PP_ITEM_COFFEE        21
+#define PP_ITEM_CLOTH         22
+#define PP_ITEM_PLANKS        23
+#define PP_ITEM_NAILS         24
+#define PP_ITEM_GUN_OIL       25
+#define PP_ITEM_PARTS         26
+#define PP_ITEM_TINCAN_WIRE   27
+#define PP_ITEM_DUFFEL        28
+#define PP_ITEM_JACKET        29
+#define PP_ITEM_FLARE_GUN     30
+#define PP_ITEM_RIFLE         31
+#define PP_ITEM_AMMO_FLARE    32
+#define PP_ITEM_AMMO_RIFLE    33
+#define PP_ITEM_AMMO_RIFLE_HV 34
+#define PP_ITEM_HIKING_PACK   35
+#define PP_ITEM_WORK_VEST     36
+#define PP_ITEM_HEADLAMP      37
+#define PP_ITEM_PEBBLES       38
+#define PP_ITEM_RES_COIL      39
+#define PP_ITEM_RES_JAMMER    40
+
+/* Ammo caliber types */
+#define PP_CAL_9MM            1
+#define PP_CAL_12GA           2
+#define PP_CAL_FLARE          3
+#define PP_CAL_RIFLE          4
+
+/* Tiered Recipe IDs */
+#define PP_REC_BANDAGE        100
+#define PP_REC_OIL_GUN        101
+#define PP_REC_COOK_STEW      102
+#define PP_REC_BREW_COFFEE    103
+#define PP_REC_REBUILD_GUN    104
+#define PP_REC_TINCAN_TRAP    105
+#define PP_REC_TAPE_MELEE     106
+#define PP_REC_REINFORCE_VEST 107
+#define PP_REC_CRAFT_JAMMER   108
+
+namespace pp
+{
+
+struct pp_survival_t
+{
+    sea::item_db_t    db;
+    sea::kit_inv_t    inv;
+    sea::kit_vitals_t vitals;
+    sea::kit_radio_t  radio;
+    sea::rng_t        rng;
+
+    bool              flashlight_on;
+    f32               flashlight_bat;
+    u64               flashlight_light_h;
+    u64               muzzle_light_h;
+    f32               muzzle_flash_timer;
+    f32               flare_spark_accum;
+
+    f32               swing_anim;
+    f32               recoil_anim;
+    f32               equip_anim;
+    f32               reload_anim;
+    f32               shove_anim;
+    i32               last_hotbar_sel;
+    f32               walk_bob_phase;
+    f32               walk_bob_amp;
+    f32               sway_x;
+    f32               sway_y;
+    f32               land_dip;
+    f32               cam_kick_pitch;
+    f32               step_sfx_accum;
+    bool              was_on_ground;
+
+    f32               hit_marker_timer;
+    bool              hit_marker_kill;
+    f32               world_hit_timer;
+    f32               attack_cd;
+    f32               shove_cd;
+
+    bool              flare_active;
+    vec3_f32_t        flare_world_pos;
+    f32               flare_timer;
+    u64               flare_ent_h;
+    bool              last_shot_ap;
+    bool              pebble_thrown;
+    vec3_f32_t        last_pebble_pos;
+
+    u8                toast[96];
+    f32               toast_timer;
+    bool              drop_mode;
+    i32               inv_sel_slot;
+    u8                craft_status[96];
+    u32               craft_status_col;
+};
+
+/* ---- Database Registration ---- */
+
+void _pps_reg_item(sea::item_db_t *db, u32 id, u8 *name, u32 cat, u32 flags, u16 max_stk,
+                   u8 wear_slot, u8 pack_bonus, u8 ammo_type, u8 ammo_grade, u16 mag_cap,
+                   f32 dmg, f32 armor, f32 noise, f32 wear, u8 jam_th, f32 jam_max)
+{
+    sea::item_def_t d;
+    c::memset((u8 *)&d, 0, sizeof(sea::item_def_t));
+    d.id               = id;
+    sea::_copy_str_n(&d.name[0], 32, name);
+    d.category         = cat;
+    d.flags            = flags;
+    d.max_stack        = max_stk;
+    d.wear_slot        = wear_slot;
+    d.pack_bonus_slots = pack_bonus;
+    d.ammo_type        = ammo_type;
+    d.ammo_grade       = ammo_grade;
+    d.mag_cap          = mag_cap;
+    d.dmg              = dmg;
+    d.armor            = armor;
+    d.noise_rad        = noise;
+    d.wear_per_use     = wear;
+    d.jam_thresh_pct   = jam_th;
+    d.jam_max_prob     = jam_max;
+    sea::item_db_register(db, &d);
+}
+
+void _pps_init_db(sea::item_db_t *db)
+{
+    sea::item_db_init(db);
+
+    /* Starter tools, melee, and firearms */
+    _pps_reg_item(db, PP_ITEM_KNIFE,      "Pocketknife",     KIT_CAT_MELEE,      KIT_IFLAG_USES_COND, 1, 0, 0, 0, 0, 0, 14.0f, 0.0f, 3.0f,   1.0f, 0,  0.0f);
+    _pps_reg_item(db, PP_ITEM_FLASHLIGHT, "Keychain Light",  KIT_CAT_TOOL,       KIT_IFLAG_NEEDS_POWER | KIT_IFLAG_LIGHT_SRC, 1, 0, 0, 0, 0, 0, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0.0f);
+    _pps_reg_item(db, PP_ITEM_RADIO,      "Handheld Radio",  KIT_CAT_WEARABLE,   KIT_IFLAG_NEEDS_POWER, 1, KIT_WEAR_COMM, 0, 0, 0, 0, 0.0f, 0.0f, 4.0f, 0.0f, 0, 0.0f);
+    _pps_reg_item(db, PP_ITEM_MAP,        "Paper Map",       KIT_CAT_WEARABLE,   0, 1, KIT_WEAR_NAV, 0, 0, 0, 0, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0.0f);
+    _pps_reg_item(db, PP_ITEM_BAT,        "Aluminum Bat",    KIT_CAT_MELEE,      KIT_IFLAG_USES_COND, 1, 0, 0, 0, 0, 0, 26.0f, 0.0f, 8.0f,   2.0f, 0,  0.0f);
+    _pps_reg_item(db, PP_ITEM_CROWBAR,    "Heavy Crowbar",   KIT_CAT_MELEE,      KIT_IFLAG_USES_COND | KIT_IFLAG_PRY_TOOL, 1, 0, 0, 0, 0, 0, 32.0f, 0.0f, 9.0f, 1.0f, 0, 0.0f);
+    _pps_reg_item(db, PP_ITEM_PISTOL,     "9mm Pistol",      KIT_CAT_FIREARM,    KIT_IFLAG_USES_COND, 1, 0, 0, PP_CAL_9MM,  KIT_GRADE_STD,   12, 34.0f, 0.0f, 110.0f, 2.0f, 60, 0.42f);
+    _pps_reg_item(db, PP_ITEM_SHOTGUN,    "12ga Pump",       KIT_CAT_FIREARM,    KIT_IFLAG_USES_COND, 1, 0, 0, PP_CAL_12GA, KIT_GRADE_LIGHT, 6,  58.0f, 0.0f, 140.0f, 3.0f, 60, 0.48f);
+    _pps_reg_item(db, PP_ITEM_FIRE_AXE,   "Fire Axe",        KIT_CAT_MELEE,      KIT_IFLAG_USES_COND | KIT_IFLAG_PRY_TOOL, 1, 0, 0, 0, 0, 0, 44.0f, 0.0f, 11.0f, 2.0f, 0, 0.0f);
+    _pps_reg_item(db, PP_ITEM_FLARE_GUN,  "Flare Gun",       KIT_CAT_FIREARM,    KIT_IFLAG_USES_COND | KIT_IFLAG_LIGHT_SRC, 1, 0, 0, PP_CAL_FLARE, KIT_GRADE_STD, 1, 22.0f, 0.0f, 75.0f, 2.0f, 50, 0.25f);
+    _pps_reg_item(db, PP_ITEM_RIFLE,      "Bolt Rifle",      KIT_CAT_FIREARM,    KIT_IFLAG_USES_COND, 1, 0, 0, PP_CAL_RIFLE, KIT_GRADE_STD, 5, 72.0f, 0.0f, 150.0f, 2.0f, 60, 0.36f);
+
+    /* Scarce ammo grades */
+    _pps_reg_item(db, PP_ITEM_AMMO_9MM,      "9mm FMJ",        KIT_CAT_AMMO, KIT_IFLAG_STACKABLE, 36, 0, 0, PP_CAL_9MM,   KIT_GRADE_STD,   0, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0.0f);
+    _pps_reg_item(db, PP_ITEM_AMMO_9MM_HV,   "9mm HV (+P)",    KIT_CAT_AMMO, KIT_IFLAG_STACKABLE, 24, 0, 0, PP_CAL_9MM,   KIT_GRADE_HV,    0, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0.0f);
+    _pps_reg_item(db, PP_ITEM_AMMO_BIRD,     "12ga Birdshot",  KIT_CAT_AMMO, KIT_IFLAG_STACKABLE, 24, 0, 0, PP_CAL_12GA,  KIT_GRADE_LIGHT, 0, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0.0f);
+    _pps_reg_item(db, PP_ITEM_AMMO_BUCK,     "12ga Buckshot",  KIT_CAT_AMMO, KIT_IFLAG_STACKABLE, 18, 0, 0, PP_CAL_12GA,  KIT_GRADE_MED,   0, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0.0f);
+    _pps_reg_item(db, PP_ITEM_AMMO_SLUG,     "12ga Slugs",     KIT_CAT_AMMO, KIT_IFLAG_STACKABLE, 12, 0, 0, PP_CAL_12GA,  KIT_GRADE_HEAVY, 0, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0.0f);
+    _pps_reg_item(db, PP_ITEM_AMMO_FLARE,    "Signal Flares",  KIT_CAT_AMMO, KIT_IFLAG_STACKABLE, 6,  0, 0, PP_CAL_FLARE, KIT_GRADE_STD,   0, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0.0f);
+    _pps_reg_item(db, PP_ITEM_AMMO_RIFLE,    ".308 FMJ",       KIT_CAT_AMMO, KIT_IFLAG_STACKABLE, 20, 0, 0, PP_CAL_RIFLE, KIT_GRADE_STD,   0, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0.0f);
+    _pps_reg_item(db, PP_ITEM_AMMO_RIFLE_HV, ".308 HV AP",     KIT_CAT_AMMO, KIT_IFLAG_STACKABLE, 12, 0, 0, PP_CAL_RIFLE, KIT_GRADE_HV,    0, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0.0f);
+
+    /* Tools, consumables, materials & wearables */
+    _pps_reg_item(db, PP_ITEM_FLARE,       "Road Flare",      KIT_CAT_TOOL,       KIT_IFLAG_STACKABLE | KIT_IFLAG_LIGHT_SRC, 6, 0, 0, 0, 0, 0, 0.0f, 0.0f, 6.0f, 0.0f, 0, 0.0f);
+    _pps_reg_item(db, PP_ITEM_PEBBLES,     "Pebbles / Bolts", KIT_CAT_TOOL,       KIT_IFLAG_STACKABLE, 16, 0, 0, 0, 0, 0, 0.0f, 0.0f, 4.0f, 0.0f, 0, 0.0f);
+    _pps_reg_item(db, PP_ITEM_BATTERY,     "AA Battery",      KIT_CAT_MATERIAL,   KIT_IFLAG_STACKABLE, 8,  0, 0, 0, 0, 0, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0.0f);
+    _pps_reg_item(db, PP_ITEM_CLOTH,       "Cloth Scrap",     KIT_CAT_MATERIAL,   KIT_IFLAG_STACKABLE, 10, 0, 0, 0, 0, 0, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0.0f);
+    _pps_reg_item(db, PP_ITEM_PLANKS,      "Wood Planks",     KIT_CAT_MATERIAL,   KIT_IFLAG_STACKABLE, 12, 0, 0, 0, 0, 0, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0.0f);
+    _pps_reg_item(db, PP_ITEM_NAILS,       "Box of Nails",    KIT_CAT_MATERIAL,   KIT_IFLAG_STACKABLE, 20, 0, 0, 0, 0, 0, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0.0f);
+    _pps_reg_item(db, PP_ITEM_GUN_OIL,     "Gun Oil",         KIT_CAT_MATERIAL,   KIT_IFLAG_STACKABLE | KIT_IFLAG_REPAIR_MAT, 6, 0, 0, 0, 0, 0, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0.0f);
+    _pps_reg_item(db, PP_ITEM_PARTS,       "Weapon Parts",    KIT_CAT_MATERIAL,   KIT_IFLAG_STACKABLE | KIT_IFLAG_REPAIR_MAT, 8, 0, 0, 0, 0, 0, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0.0f);
+    _pps_reg_item(db, PP_ITEM_TINCAN_WIRE, "Tin-Can Alarm",   KIT_CAT_MATERIAL,   KIT_IFLAG_STACKABLE, 4,  0, 0, 0, 0, 0, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0.0f);
+    _pps_reg_item(db, PP_ITEM_RES_COIL,    "Res. Coil",       KIT_CAT_MATERIAL,   KIT_IFLAG_STACKABLE, 2,  0, 0, 0, 0, 0, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0.0f);
+    _pps_reg_item(db, PP_ITEM_RES_JAMMER,  "Res. Jammer",     KIT_CAT_TOOL,       0, 1, 0, 0, 0, 0, 0, 0.0f, 0.0f, 0.0f, 0.0f, 0, 0.0f);
+    _pps_reg_item(db, PP_ITEM_DUFFEL,      "Sports Duffel",   KIT_CAT_WEARABLE,   0, 1, KIT_WEAR_PACK,  6, 0, 0, 0, 0.0f, 0.0f,  0.0f, 0.0f, 0, 0.0f);
+    _pps_reg_item(db, PP_ITEM_HIKING_PACK, "Hiking Pack",     KIT_CAT_WEARABLE,   0, 1, KIT_WEAR_PACK, 12, 0, 0, 0, 0.0f, 0.0f,  0.0f, 0.0f, 0, 0.0f);
+    _pps_reg_item(db, PP_ITEM_JACKET,      "Varsity Jacket",  KIT_CAT_WEARABLE,   KIT_IFLAG_USES_COND, 1, KIT_WEAR_TORSO, 0, 0, 0, 0, 0.0f, 18.0f, 0.0f, 0.0f, 0, 0.0f);
+    _pps_reg_item(db, PP_ITEM_WORK_VEST,   "Reinforced Vest", KIT_CAT_WEARABLE,   KIT_IFLAG_USES_COND, 1, KIT_WEAR_TORSO, 0, 0, 0, 0, 0.0f, 34.0f, 0.0f, 0.0f, 0, 0.0f);
+    _pps_reg_item(db, PP_ITEM_HEADLAMP,    "Headlamp",        KIT_CAT_WEARABLE,   KIT_IFLAG_NEEDS_POWER | KIT_IFLAG_LIGHT_SRC, 1, KIT_WEAR_HEAD, 0, 0, 0, 0, 0.0f, 8.0f, 0.0f, 0.0f, 0, 0.0f);
+
+    /* Consumables with direct vital deltas & status cures */
+    sea::item_def_t cd;
+    c::memset((u8 *)&cd, 0, sizeof(sea::item_def_t));
+    cd.id = PP_ITEM_BANDAGE; sea::_copy_str_n(&cd.name[0], 32, "Cloth Bandage");
+    cd.category = KIT_CAT_CONSUMABLE; cd.flags = KIT_IFLAG_STACKABLE; cd.max_stack = 6;
+    cd.vital_delta[PP_VIT_HEALTH] = 16.0f; cd.cure_status_mask = KIT_STAT_BLEEDING;
+    sea::item_db_register(db, &cd);
+
+    c::memset((u8 *)&cd, 0, sizeof(sea::item_def_t));
+    cd.id = PP_ITEM_CAN_FOOD; sea::_copy_str_n(&cd.name[0], 32, "Canned Food");
+    cd.category = KIT_CAT_CONSUMABLE; cd.flags = KIT_IFLAG_STACKABLE | KIT_IFLAG_COOKABLE; cd.max_stack = 6;
+    cd.vital_delta[PP_VIT_HUNGER] = 24.0f;
+    sea::item_db_register(db, &cd);
+
+    c::memset((u8 *)&cd, 0, sizeof(sea::item_def_t));
+    cd.id = PP_ITEM_HOT_STEW; sea::_copy_str_n(&cd.name[0], 32, "Hot Stew");
+    cd.category = KIT_CAT_CONSUMABLE; cd.flags = KIT_IFLAG_STACKABLE; cd.max_stack = 4;
+    cd.vital_delta[PP_VIT_HUNGER] = 52.0f; cd.vital_delta[PP_VIT_LUCIDITY] = 12.0f;
+    cd.buff_tag = PP_BUFF_WELL_FED; cd.buff_dur_sec = 90.0f;
+    sea::item_db_register(db, &cd);
+
+    c::memset((u8 *)&cd, 0, sizeof(sea::item_def_t));
+    cd.id = PP_ITEM_WATER; sea::_copy_str_n(&cd.name[0], 32, "Bottled Water");
+    cd.category = KIT_CAT_CONSUMABLE; cd.flags = KIT_IFLAG_STACKABLE | KIT_IFLAG_COOKABLE; cd.max_stack = 6;
+    cd.vital_delta[PP_VIT_THIRST] = 36.0f;
+    sea::item_db_register(db, &cd);
+
+    c::memset((u8 *)&cd, 0, sizeof(sea::item_def_t));
+    cd.id = PP_ITEM_COFFEE; sea::_copy_str_n(&cd.name[0], 32, "Warm Coffee");
+    cd.category = KIT_CAT_CONSUMABLE; cd.flags = KIT_IFLAG_STACKABLE; cd.max_stack = 4;
+    cd.vital_delta[PP_VIT_THIRST] = 28.0f; cd.vital_delta[PP_VIT_STAMINA] = 35.0f;
+    cd.vital_delta[PP_VIT_LUCIDITY] = 8.0f;
+    cd.buff_tag = PP_BUFF_WIRED; cd.buff_dur_sec = 75.0f;
+    sea::item_db_register(db, &cd);
+
+    /* Tier 1 (Pocket) & Tier 2 (Stove / Workbench) Recipes */
+    sea::recipe_def_t r;
+    c::memset((u8 *)&r, 0, sizeof(sea::recipe_def_t));
+    r.id = PP_REC_BANDAGE; sea::_copy_str_n(&r.name[0], 32, "Wrap Bandage");
+    r.station_tier = KIT_STATION_POCKET;
+    r.inputs[0].def_id = PP_ITEM_CLOTH; r.inputs[0].count = 2; r.input_count = 1;
+    r.out_def_id = PP_ITEM_BANDAGE; r.out_count = 1;
+    sea::item_db_register_recipe(db, &r);
+
+    c::memset((u8 *)&r, 0, sizeof(sea::recipe_def_t));
+    r.id = PP_REC_OIL_GUN; sea::_copy_str_n(&r.name[0], 32, "Field-Oil Gun (>50%)");
+    r.station_tier = KIT_STATION_POCKET;
+    r.inputs[0].def_id = PP_ITEM_GUN_OIL; r.inputs[0].count = 1; r.input_count = 1;
+    r.target_category = KIT_CAT_FIREARM; r.min_cond_req = 50; r.max_cond_req = 89;
+    r.repair_cond_delta = 30; r.max_cond_out = 90;
+    sea::item_db_register_recipe(db, &r);
+
+    c::memset((u8 *)&r, 0, sizeof(sea::recipe_def_t));
+    r.id = PP_REC_TAPE_MELEE; sea::_copy_str_n(&r.name[0], 32, "Wrap Melee Grip");
+    r.station_tier = KIT_STATION_POCKET;
+    r.inputs[0].def_id = PP_ITEM_CLOTH; r.inputs[0].count = 1; r.input_count = 1;
+    r.target_category = KIT_CAT_MELEE; r.min_cond_req = 0; r.max_cond_req = 89;
+    r.repair_cond_delta = 25; r.max_cond_out = 95;
+    sea::item_db_register_recipe(db, &r);
+
+    c::memset((u8 *)&r, 0, sizeof(sea::recipe_def_t));
+    r.id = PP_REC_COOK_STEW; sea::_copy_str_n(&r.name[0], 32, "Cook Hot Stew");
+    r.station_tier = KIT_STATION_STOVE;
+    r.inputs[0].def_id = PP_ITEM_CAN_FOOD; r.inputs[0].count = 1; r.input_count = 1;
+    r.out_def_id = PP_ITEM_HOT_STEW; r.out_count = 1;
+    sea::item_db_register_recipe(db, &r);
+
+    c::memset((u8 *)&r, 0, sizeof(sea::recipe_def_t));
+    r.id = PP_REC_BREW_COFFEE; sea::_copy_str_n(&r.name[0], 32, "Brew Warm Coffee");
+    r.station_tier = KIT_STATION_STOVE;
+    r.inputs[0].def_id = PP_ITEM_WATER; r.inputs[0].count = 1; r.input_count = 1;
+    r.out_def_id = PP_ITEM_COFFEE; r.out_count = 1;
+    sea::item_db_register_recipe(db, &r);
+
+    c::memset((u8 *)&r, 0, sizeof(sea::recipe_def_t));
+    r.id = PP_REC_REBUILD_GUN; sea::_copy_str_n(&r.name[0], 32, "Rebuild Firearm (<50%)");
+    r.station_tier = KIT_STATION_BENCH;
+    r.inputs[0].def_id = PP_ITEM_GUN_OIL; r.inputs[0].count = 1;
+    r.inputs[1].def_id = PP_ITEM_PARTS;   r.inputs[1].count = 1;
+    r.input_count = 2;
+    r.target_category = KIT_CAT_FIREARM; r.min_cond_req = 0; r.max_cond_req = 49;
+    r.repair_cond_delta = 65; r.max_cond_out = 95;
+    sea::item_db_register_recipe(db, &r);
+
+    c::memset((u8 *)&r, 0, sizeof(sea::recipe_def_t));
+    r.id = PP_REC_TINCAN_TRAP; sea::_copy_str_n(&r.name[0], 32, "Rig Tin-Can Alarm");
+    r.station_tier = KIT_STATION_BENCH;
+    r.inputs[0].def_id = PP_ITEM_CLOTH; r.inputs[0].count = 1;
+    r.inputs[1].def_id = PP_ITEM_NAILS; r.inputs[1].count = 2;
+    r.input_count = 2;
+    r.out_def_id = PP_ITEM_TINCAN_WIRE; r.out_count = 1;
+    sea::item_db_register_recipe(db, &r);
+
+    c::memset((u8 *)&r, 0, sizeof(sea::recipe_def_t));
+    r.id = PP_REC_REINFORCE_VEST; sea::_copy_str_n(&r.name[0], 32, "Reinforce Work Vest");
+    r.station_tier = KIT_STATION_BENCH;
+    r.inputs[0].def_id = PP_ITEM_CLOTH; r.inputs[0].count = 2;
+    r.inputs[1].def_id = PP_ITEM_PARTS; r.inputs[1].count = 1;
+    r.input_count = 2;
+    r.out_def_id = PP_ITEM_WORK_VEST; r.out_count = 1;
+    sea::item_db_register_recipe(db, &r);
+
+    c::memset((u8 *)&r, 0, sizeof(sea::recipe_def_t));
+    r.id = PP_REC_CRAFT_JAMMER; sea::_copy_str_n(&r.name[0], 32, "Build Resonance Jammer");
+    r.station_tier = KIT_STATION_BENCH;
+    r.inputs[0].def_id = PP_ITEM_RES_COIL; r.inputs[0].count = 1;
+    r.inputs[1].def_id = PP_ITEM_PARTS;    r.inputs[1].count = 2;
+    r.inputs[2].def_id = PP_ITEM_BATTERY;  r.inputs[2].count = 1;
+    r.input_count = 3;
+    r.out_def_id = PP_ITEM_RES_JAMMER; r.out_count = 1;
+    sea::item_db_register_recipe(db, &r);
+}
+
+void _pps_init_vitals(sea::kit_vitals_t *v)
+{
+    sea::vitals_init(v);
+    sea::vital_def_t vd;
+
+    c::memset((u8 *)&vd, 0, sizeof(sea::vital_def_t));
+    vd.id = 1; sea::_copy_str_n(&vd.name[0], 24, "Health");
+    vd.min_val = 0.0f; vd.max_val = 100.0f; vd.default_val = 100.0f;
+    vd.low_thresh = 30.0f; vd.high_thresh = 80.0f; vd.zero_damage_vital = KIT_VITAL_NONE;
+    sea::vitals_register(v, &vd);
+
+    c::memset((u8 *)&vd, 0, sizeof(sea::vital_def_t));
+    vd.id = 2; sea::_copy_str_n(&vd.name[0], 24, "Hunger");
+    vd.min_val = 0.0f; vd.max_val = 100.0f; vd.default_val = 88.0f;
+    vd.drain_per_sec = 0.035f; vd.activity_mult = 0.030f;
+    vd.low_thresh = 25.0f; vd.high_thresh = 75.0f;
+    vd.zero_damage_vital = PP_VIT_HEALTH; vd.zero_damage_rate = 0.45f;
+    sea::vitals_register(v, &vd);
+
+    c::memset((u8 *)&vd, 0, sizeof(sea::vital_def_t));
+    vd.id = 3; sea::_copy_str_n(&vd.name[0], 24, "Thirst");
+    vd.min_val = 0.0f; vd.max_val = 100.0f; vd.default_val = 86.0f;
+    vd.drain_per_sec = 0.050f; vd.activity_mult = 0.045f;
+    vd.low_thresh = 25.0f; vd.high_thresh = 75.0f;
+    vd.zero_damage_vital = PP_VIT_HEALTH; vd.zero_damage_rate = 0.65f;
+    sea::vitals_register(v, &vd);
+
+    c::memset((u8 *)&vd, 0, sizeof(sea::vital_def_t));
+    vd.id = 4; sea::_copy_str_n(&vd.name[0], 24, "Stamina");
+    vd.min_val = 0.0f; vd.max_val = 100.0f; vd.default_val = 100.0f;
+    vd.drain_per_sec = -6.0f; vd.activity_mult = 14.0f;
+    vd.low_thresh = 20.0f; vd.high_thresh = 80.0f; vd.zero_damage_vital = KIT_VITAL_NONE;
+    sea::vitals_register(v, &vd);
+
+    c::memset((u8 *)&vd, 0, sizeof(sea::vital_def_t));
+    vd.id = 5; sea::_copy_str_n(&vd.name[0], 24, "Lucidity");
+    vd.min_val = 0.0f; vd.max_val = 100.0f; vd.default_val = 86.0f;
+    vd.drain_per_sec = 0.008f; vd.activity_mult = 0.0f;
+    vd.low_thresh = 35.0f; vd.high_thresh = 70.0f; vd.zero_damage_vital = KIT_VITAL_NONE;
+    sea::vitals_register(v, &vd);
+}
+
+void _pps_init_radio(sea::kit_radio_t *rad, pp_assets_t *pa)
+{
+    sea::radio_init(rad);
+    sea::radio_station_t st;
+    c::memset((u8 *)&st, 0, sizeof(sea::radio_station_t));
+    st.id = 1; st.band = KIT_BAND_FM; st.active = 1;
+    st.freq_khz = 94700.0f; st.bandwidth_khz = 180.0f;
+    sea::_copy_str_n(&st.label[0], 32, "FM 94.7 Local");
+    sea::_copy_str_n(&st.tts_text[0], 160, pa ? &pa->txt_radio947[0] : "Saturday outlook remains clear.");
+    sea::radio_add_station(rad, &st);
+
+    c::memset((u8 *)&st, 0, sizeof(sea::radio_station_t));
+    st.id = 2; st.band = KIT_BAND_AM; st.active = 1;
+    st.freq_khz = 1040.0f; st.bandwidth_khz = 15.0f;
+    st.hour_min = 2; st.hour_max = 4;
+    st.min_filter_val = 0.0f; st.max_filter_val = 35.0f;
+    sea::_copy_str_n(&st.label[0], 32, "AM 1040 Seam");
+    sea::_copy_str_n(&st.tts_text[0], 160, "Three AM. The red door stands in the wheat.");
+    sea::radio_add_station(rad, &st);
+}
+
+//# Show a short HUD notification message for 3.2 seconds.
+void survival_toast(pp_survival_t *sv, u8 *msg)
+{
+    if (!sv || !msg)
+    {
+        return;
+    }
+    sea::_copy_str_n(&sv->toast[0], 96, msg);
+    sv->toast_timer = 3.2f;
+}
+
+//# Initialize Paper Plains survival state with Saturday Morning starter supplies.
+void survival_init(pp_survival_t *sv, pp_assets_t *pa = (pp_assets_t *)(0), u64 seed = PP_WORLD_SEED)
+{
+    if (!sv)
+    {
+        return;
+    }
+    c::memset((u8 *)sv, 0, sizeof(pp_survival_t));
+    _pps_init_db(&sv->db);
+    _pps_init_vitals(&sv->vitals);
+    _pps_init_radio(&sv->radio, pa);
+    sea::kit_inv_init(&sv->inv, KIT_INV_BASE_SLOTS);
+    sea::rng_seed(&sv->rng, seed, 0x50505356);
+    sv->flashlight_bat = 100.0f;
+
+    /* Starter essentials: 6/8 slots used so player can immediately scavenge */
+    sea::kit_inv_add(&sv->db, &sv->inv, PP_ITEM_KNIFE,      1, 92, 100);
+    sea::kit_inv_add(&sv->db, &sv->inv, PP_ITEM_BAT,        1, 84, 100);
+    sea::kit_inv_add(&sv->db, &sv->inv, PP_ITEM_FLASHLIGHT, 1, 100, 100);
+    sea::kit_inv_add(&sv->db, &sv->inv, PP_ITEM_FLARE,      2, 100, 100);
+    sea::kit_inv_add(&sv->db, &sv->inv, PP_ITEM_BANDAGE,    1, 100, 100);
+    sea::kit_inv_add(&sv->db, &sv->inv, PP_ITEM_PLANKS,     4, 100, 100);
+
+    /* Worn starter radio & folded paper map */
+    sv->inv.worn[KIT_WEAR_COMM - 1].def_id    = PP_ITEM_RADIO;
+    sv->inv.worn[KIT_WEAR_COMM - 1].count     = 1;
+    sv->inv.worn[KIT_WEAR_COMM - 1].cond_pct  = 100;
+    sv->inv.worn[KIT_WEAR_COMM - 1].power_pct = 100;
+    sv->inv.worn[KIT_WEAR_NAV - 1].def_id     = PP_ITEM_MAP;
+    sv->inv.worn[KIT_WEAR_NAV - 1].count      = 1;
+    sv->inv.worn[KIT_WEAR_NAV - 1].cond_pct   = 100;
+
+    /* Bind hotbar 1..5 */
+    sea::kit_inv_set_hotbar(&sv->inv, 0, 0); /* 1: Pocketknife */
+    sea::kit_inv_set_hotbar(&sv->inv, 1, 1); /* 2: Aluminum Bat */
+    sea::kit_inv_set_hotbar(&sv->inv, 2, 2); /* 3: Flashlight */
+    sea::kit_inv_set_hotbar(&sv->inv, 3, 3); /* 4: Road Flare */
+    sea::kit_inv_set_hotbar(&sv->inv, 4, 4); /* 5: Bandage */
+    sv->inv.selected_hotbar = 1;
+    sv->last_hotbar_sel     = 1;
+    sv->was_on_ground       = true;
+    sv->inv_sel_slot        = 1;
+    sv->craft_status_col    = 0xFFD8E4F8;
+    sea::_copy_str_n(&sv->craft_status[0], 96, "Click a slot (left) to use/equip, or a GREEN card (right) to craft.");
+}
+
+//# Cleanly despawn any live survival entities (road flare, flashlight spot light, muzzle flash).
+void survival_shutdown(pp_survival_t *sv, sea::world_t *w)
+{
+    if (!sv || !w)
+    {
+        return;
+    }
+    if (sv->flare_ent_h != 0)
+    {
+        sea::despawn(w, sv->flare_ent_h);
+        sv->flare_ent_h = 0;
+    }
+    if (sv->flashlight_light_h != 0)
+    {
+        sea::despawn(w, sv->flashlight_light_h);
+        sv->flashlight_light_h = 0;
+    }
+    if (sv->muzzle_light_h != 0)
+    {
+        sea::despawn(w, sv->muzzle_light_h);
+        sv->muzzle_light_h = 0;
+    }
+}
+
+/* ---- Stations, Scavenging, Combat & Mood ---- */
+
+//# Return nearby crafting station tier (KIT_STATION_STOVE / BENCH / POCKET).
+u32 survival_nearby_station(pp_world_t *pw, vec3_f32_t gpos)
+{
+    if (!pw)
+    {
+        return KIT_STATION_POCKET;
+    }
+    if (vec3_f32_length(vec3_f32_sub(gpos, pw->stove_pos)) < 2.8f)
+    {
+        return KIT_STATION_STOVE;
+    }
+    if (vec3_f32_length(vec3_f32_sub(gpos, pw->bench_pos)) < 3.0f)
+    {
+        return KIT_STATION_BENCH;
+    }
+    return KIT_STATION_POCKET;
+}
+
+//# Discard the entire stack at backpack grid slot_idx to free space cleanly.
+bool survival_drop_slot(pp_survival_t *sv, u32 slot_idx)
+{
+    if (!sv || slot_idx >= sv->inv.active_slots)
+    {
+        return false;
+    }
+    sea::item_inst_t *inst = &sv->inv.grid[slot_idx];
+    if (inst->def_id == 0 || inst->count == 0)
+    {
+        return false;
+    }
+    sea::item_def_t *def = sea::item_db_find(&sv->db, inst->def_id);
+    u8 msg[64];
+    c::snprintf(&msg[0], 64, "Dropped %s", def ? &def->name[0] : "item");
+    sea::kit_inv_remove_slot(&sv->inv, slot_idx, (u32)inst->count);
+    survival_toast(sv, &msg[0]);
+    return true;
+}
+
+void _pps_try_loot_item(pp_survival_t *sv, pp_loot_spot_t *ls, u8 bit,
+                        u32 def_id, u32 qty, u8 cond, u16 power, bool *any_added, bool *all_ok)
+{
+    u8 mask = (u8)(1 << bit);
+    if ((ls->loot_mask & mask) != 0)
+    {
+        return;
+    }
+    u32 added = sea::kit_inv_add(&sv->db, &sv->inv, def_id, qty, cond, power);
+    if (added == qty)
+    {
+        ls->loot_mask = ls->loot_mask | mask;
+        if (any_added)
+        {
+            *any_added = true;
+        }
+        return;
+    }
+    if (added > 0)
+    {
+        sea::kit_inv_remove(&sv->inv, def_id, added);
+    }
+    if (all_ok)
+    {
+        *all_ok = false;
+    }
+}
+
+//# Scavenge a world loot container; checks crowbar requirement on locked trunks & protects unique items if pack is full.
+bool survival_loot_container(pp_survival_t *sv, pp_world_t *pw, u32 loot_idx)
+{
+    if (!sv || !pw || loot_idx >= pw->loot_count)
+    {
+        return false;
+    }
+    pp_loot_spot_t *ls = &pw->loots[loot_idx];
+    if (ls->active == 0 || ls->looted != 0)
+    {
+        return false;
+    }
+    if (ls->locked != 0)
+    {
+        if (sea::kit_inv_count_item(&sv->inv, PP_ITEM_CROWBAR) == 0 &&
+            sea::kit_inv_count_item(&sv->inv, PP_ITEM_FIRE_AXE) == 0)
+        {
+            survival_toast(sv, "Locked container -- needs Crowbar or Fire Axe.");
+            return false;
+        }
+    }
+
+    bool all_ok    = true;
+    bool any_added = false;
+    u8 *done_msg   = "Scavenged container.";
+
+    if (ls->kind == 0)
+    {
+        _pps_try_loot_item(sv, ls, 0, PP_ITEM_CAN_FOOD, 2, 100, 100, &any_added, &all_ok);
+        _pps_try_loot_item(sv, ls, 1, PP_ITEM_CLOTH,    3, 100, 100, &any_added, &all_ok);
+        if ((ls->loot_mask & 4) == 0)
+        {
+            if (sv->inv.worn[KIT_WEAR_TORSO - 1].def_id == 0)
+            {
+                sv->inv.worn[KIT_WEAR_TORSO - 1].def_id   = PP_ITEM_JACKET;
+                sv->inv.worn[KIT_WEAR_TORSO - 1].count    = 1;
+                sv->inv.worn[KIT_WEAR_TORSO - 1].cond_pct = 90;
+                ls->loot_mask = ls->loot_mask | 4;
+                any_added = true;
+            }
+            else
+            {
+                _pps_try_loot_item(sv, ls, 2, PP_ITEM_JACKET, 1, 90, 100, &any_added, &all_ok);
+            }
+        }
+        done_msg = "Scavenged Kitchen: Canned Food, Cloth & Varsity Jacket";
+    }
+    else if (ls->kind == 1)
+    {
+        _pps_try_loot_item(sv, ls, 0, PP_ITEM_CROWBAR, 1,  78, 100, &any_added, &all_ok);
+        _pps_try_loot_item(sv, ls, 1, PP_ITEM_GUN_OIL, 2, 100, 100, &any_added, &all_ok);
+        _pps_try_loot_item(sv, ls, 2, PP_ITEM_PARTS,   2, 100, 100, &any_added, &all_ok);
+        _pps_try_loot_item(sv, ls, 3, PP_ITEM_NAILS,   6, 100, 100, &any_added, &all_ok);
+        done_msg = "Scavenged Garage: Crowbar, Gun Oil, Parts & Nails";
+    }
+    else if (ls->kind == 2)
+    {
+        _pps_try_loot_item(sv, ls, 0, PP_ITEM_PISTOL,   1,  44, 100, &any_added, &all_ok);
+        _pps_try_loot_item(sv, ls, 1, PP_ITEM_AMMO_9MM, 12, 100, 100, &any_added, &all_ok);
+        _pps_try_loot_item(sv, ls, 2, PP_ITEM_BATTERY,  2, 100, 100, &any_added, &all_ok);
+        done_msg = "Pried Trunk: Worn 9mm Pistol (44%) + 9mm FMJ + AA";
+    }
+    else if (ls->kind == 3)
+    {
+        if ((ls->loot_mask & 1) == 0)
+        {
+            if (sv->inv.worn[KIT_WEAR_PACK - 1].def_id == 0)
+            {
+                sv->inv.worn[KIT_WEAR_PACK - 1].def_id   = PP_ITEM_DUFFEL;
+                sv->inv.worn[KIT_WEAR_PACK - 1].count    = 1;
+                sv->inv.worn[KIT_WEAR_PACK - 1].cond_pct = 100;
+                sea::_kit_recalc_slots(&sv->db, &sv->inv);
+                ls->loot_mask = ls->loot_mask | 1;
+                any_added = true;
+            }
+            else
+            {
+                _pps_try_loot_item(sv, ls, 0, PP_ITEM_DUFFEL, 1, 100, 100, &any_added, &all_ok);
+            }
+        }
+        _pps_try_loot_item(sv, ls, 1, PP_ITEM_SHOTGUN,   1,  48, 100, &any_added, &all_ok);
+        _pps_try_loot_item(sv, ls, 2, PP_ITEM_AMMO_BIRD, 8, 100, 100, &any_added, &all_ok);
+        _pps_try_loot_item(sv, ls, 3, PP_ITEM_AMMO_BUCK, 6, 100, 100, &any_added, &all_ok);
+        done_msg = "Overpass Cache: Sports Duffel (14 slots) + 12ga Pump (48%) + Shells!";
+    }
+    else if (ls->kind == 4)
+    {
+        _pps_try_loot_item(sv, ls, 0, PP_ITEM_FIRE_AXE,  1,  86, 100, &any_added, &all_ok);
+        _pps_try_loot_item(sv, ls, 1, PP_ITEM_AMMO_SLUG, 6, 100, 100, &any_added, &all_ok);
+        _pps_try_loot_item(sv, ls, 2, PP_ITEM_PEBBLES,   8, 100, 100, &any_added, &all_ok);
+        if ((ls->loot_mask & 8) == 0)
+        {
+            if (sv->inv.worn[KIT_WEAR_HEAD - 1].def_id == 0)
+            {
+                sv->inv.worn[KIT_WEAR_HEAD - 1].def_id    = PP_ITEM_HEADLAMP;
+                sv->inv.worn[KIT_WEAR_HEAD - 1].count     = 1;
+                sv->inv.worn[KIT_WEAR_HEAD - 1].cond_pct  = 100;
+                sv->inv.worn[KIT_WEAR_HEAD - 1].power_pct = 100;
+                sv->flashlight_bat = max_f32(sv->flashlight_bat, 100.0f);
+                ls->loot_mask = ls->loot_mask | 8;
+                any_added = true;
+            }
+            else
+            {
+                _pps_try_loot_item(sv, ls, 3, PP_ITEM_HEADLAMP, 1, 100, 100, &any_added, &all_ok);
+            }
+        }
+        done_msg = "Strip Mall Hardware: Fire Axe, 12ga Slugs, Pebbles & Headlamp!";
+    }
+    else if (ls->kind == 5)
+    {
+        _pps_try_loot_item(sv, ls, 0, PP_ITEM_FLARE_GUN,   1,  82, 100, &any_added, &all_ok);
+        _pps_try_loot_item(sv, ls, 1, PP_ITEM_AMMO_FLARE,  4, 100, 100, &any_added, &all_ok);
+        _pps_try_loot_item(sv, ls, 2, PP_ITEM_AMMO_9MM_HV, 10, 100, 100, &any_added, &all_ok);
+        _pps_try_loot_item(sv, ls, 3, PP_ITEM_COFFEE,      2, 100, 100, &any_added, &all_ok);
+        done_msg = "Radio Tower Locker: Flare Gun, Signal Flares, 9mm HV & Coffee!";
+    }
+    else if (ls->kind == 6)
+    {
+        /* Graduation Hall Security Locker -> Hiking Frame Pack (20 slots) + Bolt Rifle + HV + Vest */
+        if ((ls->loot_mask & 1) == 0)
+        {
+            sv->inv.worn[KIT_WEAR_PACK - 1].def_id   = PP_ITEM_HIKING_PACK;
+            sv->inv.worn[KIT_WEAR_PACK - 1].count    = 1;
+            sv->inv.worn[KIT_WEAR_PACK - 1].cond_pct = 100;
+            sv->inv.worn[KIT_WEAR_TORSO - 1].def_id   = PP_ITEM_WORK_VEST;
+            sv->inv.worn[KIT_WEAR_TORSO - 1].count    = 1;
+            sv->inv.worn[KIT_WEAR_TORSO - 1].cond_pct = 100;
+            sea::_kit_recalc_slots(&sv->db, &sv->inv);
+            ls->loot_mask = ls->loot_mask | 1;
+            any_added = true;
+        }
+        _pps_try_loot_item(sv, ls, 1, PP_ITEM_RIFLE,         1,  74, 100, &any_added, &all_ok);
+        _pps_try_loot_item(sv, ls, 2, PP_ITEM_AMMO_RIFLE,    8, 100, 100, &any_added, &all_ok);
+        _pps_try_loot_item(sv, ls, 3, PP_ITEM_AMMO_RIFLE_HV, 6, 100, 100, &any_added, &all_ok);
+        _pps_try_loot_item(sv, ls, 4, PP_ITEM_AMMO_SLUG,     4, 100, 100, &any_added, &all_ok);
+        pw->grad_hall_visited = true;
+        done_msg = "Grad Hall Locker: Hiking Pack (20 slots), Work Vest & Bolt Rifle!";
+    }
+    else
+    {
+        /* Observatory Resonance Vault -> Resonance Coil (to craft Resonance Jammer at Workbench!) */
+        _pps_try_loot_item(sv, ls, 0, PP_ITEM_RES_COIL,      1, 100, 100, &any_added, &all_ok);
+        _pps_try_loot_item(sv, ls, 1, PP_ITEM_AMMO_RIFLE_HV, 6, 100, 100, &any_added, &all_ok);
+        _pps_try_loot_item(sv, ls, 2, PP_ITEM_PARTS,         2, 100, 100, &any_added, &all_ok);
+        _pps_try_loot_item(sv, ls, 3, PP_ITEM_BATTERY,       2, 100, 100, &any_added, &all_ok);
+        pw->observatory_visited = true;
+        done_msg = "Observatory Vault: Recovered Resonance Coil! Craft Jammer at Workbench!";
+    }
+
+    if (all_ok)
+    {
+        ls->looted = 1;
+        sea::delta_store_set(&pw->cm.deltas, 0, 0, ls->id, PP_LOOT_DELTA_KEY, (i64)ls->loot_mask, 0.0f, 1);
+        survival_toast(sv, done_msg);
+        return true;
+    }
+    sea::delta_store_set(&pw->cm.deltas, 0, 0, ls->id, PP_LOOT_DELTA_KEY, (i64)ls->loot_mask, 0.0f, 0);
+    survival_toast(sv, any_added
+                       ? "Partial loot -- backpack full! Drop items in [I] for the rest."
+                       : "Backpack full! Open [I] and enable Drop Mode to free slots.");
+    return any_added;
+}
+
+//# Consume a grid item (healing/eating/drinking/curing bleeding/applying Well-Fed or Wired).
+bool survival_consume_slot(pp_survival_t *sv, u32 slot_idx)
+{
+    if (!sv || slot_idx >= sv->inv.active_slots)
+    {
+        return false;
+    }
+    sea::item_inst_t *inst = &sv->inv.grid[slot_idx];
+    if (inst->def_id == 0 || inst->count == 0)
+    {
+        return false;
+    }
+    sea::item_def_t *def = sea::item_db_find(&sv->db, inst->def_id);
+    if (!def || def->category != KIT_CAT_CONSUMABLE)
+    {
+        return false;
+    }
+
+    for (u32 vi = 0; vi < sv->vitals.def_count && vi < KIT_ITEM_VITAL_SLOTS; vi++)
+    {
+        if (def->vital_delta[vi] != 0.0f)
+        {
+            sea::vitals_add(&sv->vitals, vi, def->vital_delta[vi]);
+        }
+    }
+    if (def->cure_status_mask != 0)
+    {
+        sea::vitals_set_flag(&sv->vitals, def->cure_status_mask, false);
+    }
+    if (def->buff_tag == PP_BUFF_WELL_FED)
+    {
+        sea::vitals_add_buff(&sv->vitals, PP_BUFF_WELL_FED, PP_VIT_HEALTH, 0.35f,
+                             def->buff_dur_sec, KIT_STAT_WELL_FED);
+    }
+    else if (def->buff_tag == PP_BUFF_WIRED)
+    {
+        sea::vitals_add_buff(&sv->vitals, PP_BUFF_WIRED, PP_VIT_STAMINA, 4.5f,
+                             def->buff_dur_sec, KIT_STAT_WIRED);
+    }
+
+    u8 msg[64];
+    c::snprintf(&msg[0], 64, "Used %s", &def->name[0]);
+    survival_toast(sv, &msg[0]);
+    sea::kit_inv_remove_slot(&sv->inv, slot_idx, 1);
+    return true;
+}
+
+//# Return true if the player carries a handheld flashlight or wears a headlamp.
+bool survival_has_light_src(pp_survival_t *sv)
+{
+    if (!sv)
+    {
+        return false;
+    }
+    if (sv->inv.worn[KIT_WEAR_HEAD - 1].def_id == PP_ITEM_HEADLAMP)
+    {
+        return true;
+    }
+    return (sea::kit_inv_count_item(&sv->inv, PP_ITEM_FLASHLIGHT) > 0);
+}
+
+//# Toggle flashlight or headlamp on/off (drains battery when active; refuels with AA Battery if empty).
+bool survival_toggle_flashlight(pp_survival_t *sv)
+{
+    if (!sv)
+    {
+        return false;
+    }
+    if (!survival_has_light_src(sv))
+    {
+        sv->flashlight_on = false;
+        survival_toast(sv, "No flashlight or headlamp equipped.");
+        return false;
+    }
+    bool headlamp = (sv->inv.worn[KIT_WEAR_HEAD - 1].def_id == PP_ITEM_HEADLAMP);
+    f32 cur_bat = headlamp ? (f32)sv->inv.worn[KIT_WEAR_HEAD - 1].power_pct : sv->flashlight_bat;
+    if (!sv->flashlight_on && cur_bat <= 0.0f)
+    {
+        if (sea::kit_inv_remove(&sv->inv, PP_ITEM_BATTERY, 1) == 1)
+        {
+            sv->flashlight_bat = 100.0f;
+            if (headlamp)
+            {
+                sv->inv.worn[KIT_WEAR_HEAD - 1].power_pct = 100;
+            }
+            survival_toast(sv, headlamp ? "Swapped fresh AA Battery into headlamp." : "Swapped fresh AA Battery into flashlight.");
+        }
+        else
+        {
+            survival_toast(sv, headlamp ? "Headlamp battery dead (needs AA Battery)." : "Flashlight battery dead (needs AA Battery).");
+            return false;
+        }
+    }
+    else if (!sv->flashlight_on && headlamp)
+    {
+        sv->flashlight_bat = cur_bat;
+    }
+    sv->flashlight_on = !sv->flashlight_on;
+    return sv->flashlight_on;
+}
+
+//# Reload equipped firearm or clear a jam; pass cycle_grade=true to swap ammo grades.
+bool survival_reload_or_clear(pp_survival_t *sv, sea::audio3d_t *a3d, vec3_f32_t gpos, bool cycle_grade = false)
+{
+    if (!sv)
+    {
+        return false;
+    }
+    i32 shb = (sv->inv.selected_hotbar >= 0 && sv->inv.selected_hotbar < KIT_HOTBAR_SLOTS)
+            ? sv->inv.selected_hotbar : 0;
+    i32 slot = sv->inv.hotbar[shb];
+    if (slot < 0 || slot >= (i32)sv->inv.active_slots)
+    {
+        return false;
+    }
+    sea::item_inst_t *inst = &sv->inv.grid[slot];
+    if (inst->def_id == 0)
+    {
+        return false;
+    }
+    if (inst->jammed != 0)
+    {
+        sea::kit_firearm_clear_jam(inst);
+        if (a3d)
+        {
+            sea::audio3d_play_at_named(a3d, "sfx_gun_pump", gpos, 2.0f, 12.0f, 0.8f);
+        }
+        survival_toast(sv, "Cleared stovepipe jam!");
+        return true;
+    }
+
+    u32 loaded = 0;
+    if (cycle_grade)
+    {
+        u8 cands[3];
+        u32 ncand = 0;
+        if (inst->def_id == PP_ITEM_SHOTGUN)
+        {
+            if (inst->loaded_grade == KIT_GRADE_LIGHT)
+            {
+                cands[0] = KIT_GRADE_MED; cands[1] = KIT_GRADE_HEAVY; cands[2] = KIT_GRADE_LIGHT; ncand = 3;
+            }
+            else if (inst->loaded_grade == KIT_GRADE_MED)
+            {
+                cands[0] = KIT_GRADE_HEAVY; cands[1] = KIT_GRADE_LIGHT; cands[2] = KIT_GRADE_MED; ncand = 3;
+            }
+            else
+            {
+                cands[0] = KIT_GRADE_LIGHT; cands[1] = KIT_GRADE_MED; cands[2] = KIT_GRADE_HEAVY; ncand = 3;
+            }
+        }
+        else if (inst->def_id == PP_ITEM_PISTOL || inst->def_id == PP_ITEM_RIFLE)
+        {
+            if (inst->loaded_grade == KIT_GRADE_STD)
+            {
+                cands[0] = KIT_GRADE_HV; cands[1] = KIT_GRADE_STD; ncand = 2;
+            }
+            else
+            {
+                cands[0] = KIT_GRADE_STD; cands[1] = KIT_GRADE_HV; ncand = 2;
+            }
+        }
+        else
+        {
+            cands[0] = KIT_GRADE_ANY; ncand = 1;
+        }
+        for (u32 ci = 0; ci < ncand; ci++)
+        {
+            if (cands[ci] == inst->loaded_grade && inst->loaded_ammo > 0 && ncand > 1)
+            {
+                continue;
+            }
+            loaded = sea::kit_firearm_reload(&sv->db, &sv->inv, (u32)slot, cands[ci]);
+            if (loaded > 0)
+            {
+                break;
+            }
+        }
+        if (loaded == 0)
+        {
+            survival_toast(sv, "No alternate ammo grade in pack.");
+            return false;
+        }
+    }
+    else
+    {
+        loaded = sea::kit_firearm_reload(&sv->db, &sv->inv, (u32)slot, KIT_GRADE_ANY);
+    }
+    if (loaded > 0)
+    {
+        sv->reload_anim = 1.0f;
+        if (a3d)
+        {
+            sea::audio3d_play_at_named(a3d, "sfx_gun_pump", gpos, 2.0f, 14.0f, 0.8f);
+        }
+        u8 msg[64];
+        c::snprintf(&msg[0], 64, "Loaded %u rounds (%u/%u)",
+                    (u64)loaded, (u64)inst->loaded_ammo, (u64)sea::item_db_find(&sv->db, inst->def_id)->mag_cap);
+        survival_toast(sv, &msg[0]);
+        return true;
+    }
+    return false;
+}
+
+vec3_f32_t _pps_project_throw(pp_world_t *pw, sea::world_t *w, vec3_f32_t gpos,
+                              vec3_f32_t cam_fwd, f32 want_dist, f32 ground_lift)
+{
+    f32 flen = vec3_f32_length(cam_fwd);
+    vec3_f32_t dir = (flen > 0.001f) ? vec3_f32_mul_scalar(cam_fwd, 1.0f / flen) : vec3_f32(0.0f, 0.0f, -1.0f);
+    vec3_f32_t eye_g = vec3_f32(gpos.x, gpos.y + 1.45f, gpos.z);
+    f32 dist = want_dist;
+
+    if (pw && w)
+    {
+        vec3_f32_t eye_l = sea::chunks_global_to_local(&pw->cm, eye_g);
+        sea::ray_hit_t wh;
+        if (sea::raycast(&pw->pw, w, eye_l, dir, want_dist, SEA_LAYER_WORLD, false, &wh, 0))
+        {
+            dist = max_f32(0.45f, wh.dist - 0.25f);
+        }
+    }
+
+    vec3_f32_t p = vec3_f32(eye_g.x + dir.x * dist, eye_g.y + dir.y * dist, eye_g.z + dir.z * dist);
+    if (pw)
+    {
+        f32 land_y = sea::terrain_height_at(&pw->ter, p.x, p.z);
+        if (w)
+        {
+            vec3_f32_t top_l = sea::chunks_global_to_local(&pw->cm, vec3_f32(p.x, p.y + 0.30f, p.z));
+            sea::ray_hit_t gh;
+            if (sea::raycast(&pw->pw, w, top_l, vec3_f32(0.0f, -1.0f, 0.0f), 24.0f, SEA_LAYER_WORLD, false, &gh, 0) &&
+                gh.normal.y > 0.5f)
+            {
+                vec3_f32_t gh_g = sea::chunks_local_to_global(&pw->cm, gh.point);
+                if (gh_g.y > land_y)
+                {
+                    land_y = gh_g.y;
+                }
+            }
+        }
+        p.y = land_y + ground_lift;
+    }
+    else
+    {
+        p.y = gpos.y + ground_lift;
+    }
+    return p;
+}
+
+//# Execute primary action with equipped hotbar item (melee, firearm, flare, or consumable).
+//# Returns true if an offensive attack should be resolved against entities.
+void _pps_spawn_flare_ent(pp_survival_t *sv, sea::world_t *w, sea::chunk_mgr_t *cm,
+                          vec3_f32_t fpos, f32 dur_sec, f32 l_intensity, f32 l_range)
+{
+    if (!sv)
+    {
+        return;
+    }
+    sv->flare_active    = true;
+    sv->flare_world_pos = fpos;
+    sv->flare_timer     = dur_sec;
+    if (w)
+    {
+        if (sv->flare_ent_h != 0)
+        {
+            sea::despawn(w, sv->flare_ent_h);
+            sv->flare_ent_h = 0;
+        }
+        vec3_f32_t lpos = cm ? sea::chunks_global_to_local(cm, fpos) : fpos;
+        sv->flare_ent_h = sea::spawn_asset(w, assets_id(w->assets, "vm_flare"), 0,
+                                           lpos, vec3_f32(0.0f, 0.0f, 0.0f),
+                                           vec3_f32(0.8f, 0.8f, 0.8f), 0xFFFF3828);
+        if (sv->flare_ent_h != 0)
+        {
+            sea::entity_t *fe = sea::entity_get(w, sv->flare_ent_h);
+            sea::entity_set_light(fe, SEA_LIGHT_POINT, 0xFFFF4030, l_intensity, l_range);
+            sea::entity_set_emissive(fe, 1.0f, 0.24f, 0.12f, 8.0f);
+        }
+    }
+}
+
+bool survival_use_equipped(pp_survival_t *sv, sea::world_t *w, sea::chunk_mgr_t *cm,
+                           sea::audio3d_t *a3d, sea::event_bus_t *bus,
+                           vec3_f32_t gpos, vec3_f32_t cam_fwd, bool riding_bmx,
+                           f32 *out_dmg, f32 *out_range, bool *out_is_firearm,
+                           pp_world_t *pw = (pp_world_t *)(0))
+{
+    if (out_dmg)
+    {
+        *out_dmg = 0.0f;
+    }
+    if (out_range)
+    {
+        *out_range = 0.0f;
+    }
+    if (out_is_firearm)
+    {
+        *out_is_firearm = false;
+    }
+    if (!sv || sv->attack_cd > 0.0f)
+    {
+        return false;
+    }
+    i32 shb = (sv->inv.selected_hotbar >= 0 && sv->inv.selected_hotbar < KIT_HOTBAR_SLOTS)
+            ? sv->inv.selected_hotbar : 0;
+    i32 slot = sv->inv.hotbar[shb];
+    if (slot < 0 || slot >= (i32)sv->inv.active_slots)
+    {
+        return false;
+    }
+    sea::item_inst_t *inst = &sv->inv.grid[slot];
+    sea::item_def_t  *def  = sea::item_db_find(&sv->db, inst->def_id);
+    if (!def)
+    {
+        return false;
+    }
+
+    if (def->category == KIT_CAT_CONSUMABLE)
+    {
+        survival_consume_slot(sv, (u32)slot);
+        sv->attack_cd = 0.4f;
+        return false;
+    }
+    if (inst->def_id == PP_ITEM_FLASHLIGHT)
+    {
+        survival_toggle_flashlight(sv);
+        sv->attack_cd = 0.25f;
+        return false;
+    }
+    if (inst->def_id == PP_ITEM_PEBBLES)
+    {
+        sea::kit_inv_remove_slot(&sv->inv, (u32)slot, 1);
+        vec3_f32_t ppos = _pps_project_throw(pw, w, gpos, cam_fwd, 8.5f, 0.25f);
+        sv->pebble_thrown   = true;
+        sv->last_pebble_pos = ppos;
+        if (bus)
+        {
+            sea::events_emit_sound(bus, 0, ppos, 14.0f, 0.45f);
+        }
+        survival_toast(sv, "Tossed pebble ahead to probe anomaly / distract.");
+        sv->attack_cd = 0.4f;
+        return false;
+    }
+    if (inst->def_id == PP_ITEM_FLARE)
+    {
+        sea::kit_inv_remove_slot(&sv->inv, (u32)slot, 1);
+        vec3_f32_t fpos = _pps_project_throw(pw, w, gpos, cam_fwd, 5.0f, 0.22f);
+        _pps_spawn_flare_ent(sv, w, cm, fpos, 24.0f, 2.2f, 16.0f);
+        if (a3d)
+        {
+            sea::audio3d_play_at_named(a3d, "sfx_flare", fpos, 2.0f, 24.0f, 0.9f);
+        }
+        survival_toast(sv, "Lit Road Flare tossed!");
+        sv->attack_cd = 0.5f;
+        return false;
+    }
+    if (def->category == KIT_CAT_MELEE)
+    {
+        if (riding_bmx)
+        {
+            survival_toast(sv, "Press [E] to dismount BMX before swinging!");
+            return false;
+        }
+        if (sea::vitals_get(&sv->vitals, PP_VIT_STAMINA) < 10.0f)
+        {
+            survival_toast(sv, "Too exhausted to swing!");
+            return false;
+        }
+        sea::vitals_add(&sv->vitals, PP_VIT_STAMINA, -12.0f);
+        sea::kit_item_degrade(inst, (u32)def->wear_per_use);
+        sv->last_shot_ap = false;
+        sv->swing_anim   = 1.0f;
+        sv->attack_cd    = 0.46f;
+        if (a3d)
+        {
+            sea::audio3d_play_at_named(a3d, "sfx_bat", gpos, 2.0f, 14.0f, 0.85f);
+        }
+        if (bus)
+        {
+            sea::events_emit_sound(bus, 0, gpos, def->noise_rad, 0.6f);
+        }
+        f32 mdmg = def->dmg;
+        if (inst->cond_pct == 0)
+        {
+            mdmg = def->dmg * 0.35f;
+            survival_toast(sv, "Weapon dull (0%)! Wrap Melee Grip in [I].");
+        }
+        if (out_dmg)
+        {
+            *out_dmg = mdmg;
+        }
+        if (out_range)
+        {
+            *out_range = 3.3f;
+        }
+        return true;
+    }
+    if (def->category == KIT_CAT_FIREARM)
+    {
+        if (riding_bmx)
+        {
+            survival_toast(sv, "Press [E] to dismount BMX before firing!");
+            return false;
+        }
+        u32 frc = sea::kit_firearm_fire(&sv->db, inst, &sv->rng);
+        sv->attack_cd = (inst->def_id == PP_ITEM_SHOTGUN) ? 0.72f
+                      : ((inst->def_id == PP_ITEM_RIFLE) ? 0.90f : 0.30f);
+        if (frc == KIT_FIRE_JAMMED)
+        {
+            if (a3d)
+            {
+                sea::audio3d_play_at_named(a3d, "sfx_gun_jam", gpos, 2.0f, 10.0f, 0.9f);
+            }
+            survival_toast(sv, "WEAPON JAMMED! Press [R] to clear!");
+            return false;
+        }
+        if (frc == KIT_FIRE_EMPTY || frc == KIT_FIRE_BROKEN)
+        {
+            if (a3d)
+            {
+                sea::audio3d_play_at_named(a3d, "sfx_gun_jam", gpos, 2.0f, 10.0f, 0.7f);
+            }
+            survival_toast(sv, (frc == KIT_FIRE_BROKEN) ? "Firearm broken! Rebuild at Workbench." : "Click -- empty. Press [R] to reload.");
+            return false;
+        }
+        if (frc == KIT_FIRE_OK)
+        {
+            sv->recoil_anim        = 1.0f;
+            sv->muzzle_flash_timer = 0.08f;
+            sv->cam_kick_pitch     = sv->cam_kick_pitch + ((inst->def_id == PP_ITEM_SHOTGUN) ? 0.085f : 0.045f);
+            sv->last_shot_ap       = (inst->loaded_grade == KIT_GRADE_HEAVY || inst->loaded_grade == KIT_GRADE_HV);
+
+            /* Flare Gun spawns a high-intensity 3D flare ahead that scrambles Skimmers & panics Hounds */
+            if (inst->def_id == PP_ITEM_FLARE_GUN)
+            {
+                vec3_f32_t fpos = _pps_project_throw(pw, w, gpos, cam_fwd, 14.0f, 0.35f);
+                _pps_spawn_flare_ent(sv, w, cm, fpos, 20.0f, 3.0f, 24.0f);
+                if (a3d)
+                {
+                    sea::audio3d_play_at_named(a3d, "sfx_flare", fpos, 3.0f, 40.0f, 1.0f);
+                }
+                survival_toast(sv, "Signal flare launched! Beams scrambled!");
+            }
+            else if (a3d)
+            {
+                u8 *sn = (inst->def_id == PP_ITEM_SHOTGUN || inst->def_id == PP_ITEM_RIFLE)
+                       ? "sfx_gun_shotgun" : "sfx_gun_9mm";
+                sea::audio3d_play_at_named(a3d, sn, gpos, 4.0f, 95.0f, 1.0f);
+            }
+            if (bus)
+            {
+                sea::events_emit_sound(bus, 0, gpos, def->noise_rad, 1.0f);
+            }
+            f32 dmg = def->dmg;
+            if (inst->loaded_grade == KIT_GRADE_MED || inst->loaded_grade == KIT_GRADE_HV)
+            {
+                dmg = dmg * 1.25f;
+            }
+            else if (inst->loaded_grade == KIT_GRADE_HEAVY)
+            {
+                dmg = dmg * 1.55f;
+            }
+            if (out_dmg)
+            {
+                *out_dmg = dmg;
+            }
+            if (out_range)
+            {
+                *out_range = (inst->def_id == PP_ITEM_RIFLE) ? 95.0f
+                           : ((inst->def_id == PP_ITEM_SHOTGUN) ? 28.0f : 48.0f);
+            }
+            if (out_is_firearm)
+            {
+                *out_is_firearm = true;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+//# Compute live palette mood from Lucidity dual-edged band, clock time, and eclipse state.
+u32 survival_effective_mood(pp_survival_t *sv, sea::clock_t *clk, bool eclipse_active)
+{
+    if (sv && sea::vitals_band(&sv->vitals, PP_VIT_LUCIDITY) == KIT_BAND_LOW)
+    {
+        return PP_MOOD_XEROX;
+    }
+    if (eclipse_active)
+    {
+        return PP_MOOD_ECLIPSE;
+    }
+    if (clk)
+    {
+        u32 hr = sea::clock_hour(clk);
+        if (hr >= 21 || hr < 6)
+        {
+            return PP_MOOD_NIGHT;
+        }
+        if (hr >= 18)
+        {
+            return PP_MOOD_DUSK;
+        }
+    }
+    return PP_MOOD_MORNING;
+}
+
+//# Advance survival vitals, bleeding, flashlight drain, flare timer, and animations.
+void survival_update(pp_survival_t *sv, sea::world_t *w, sea::player_t *pl,
+                     sea::clock_t *clk, f32 dt)
+{
+    if (!sv || dt <= 0.0f)
+    {
+        return;
+    }
+    f32 act = 0.0f;
+    if (pl)
+    {
+        f32 spd = sqrt_f32(pl->vel.x * pl->vel.x + pl->vel.z * pl->vel.z);
+        if (pl->sprinting && spd > 1.5f)
+        {
+            act = 1.2f;
+        }
+        else if (spd > 1.0f)
+        {
+            act = 0.25f;
+        }
+    }
+    sea::vitals_update(&sv->vitals, dt, act);
+
+    if (sea::vitals_has_flag(&sv->vitals, KIT_STAT_BLEEDING))
+    {
+        sea::vitals_add(&sv->vitals, PP_VIT_HEALTH, -1.2f * dt);
+    }
+    f32 cur_stm  = sea::vitals_get(&sv->vitals, PP_VIT_STAMINA);
+    bool was_exh = sea::vitals_has_flag(&sv->vitals, KIT_STAT_EXHAUSTED);
+    bool exh     = was_exh ? (cur_stm < 22.0f) : (cur_stm < 8.0f);
+    sea::vitals_set_flag(&sv->vitals, KIT_STAT_EXHAUSTED, exh);
+
+    if (sv->flashlight_on)
+    {
+        if (!survival_has_light_src(sv))
+        {
+            sv->flashlight_on = false;
+        }
+        else
+        {
+            bool headlamp = (sv->inv.worn[KIT_WEAR_HEAD - 1].def_id == PP_ITEM_HEADLAMP);
+            sv->flashlight_bat = clamp_f32(sv->flashlight_bat - dt * 0.25f, 0.0f, 100.0f);
+            if (headlamp)
+            {
+                sv->inv.worn[KIT_WEAR_HEAD - 1].power_pct = (u16)clamp_f32(sv->flashlight_bat + 0.5f, 0.0f, 100.0f);
+            }
+            if (sv->flashlight_bat <= 0.0f)
+            {
+                sv->flashlight_on = false;
+                survival_toast(sv, headlamp ? "Headlamp died!" : "Flashlight died!");
+            }
+        }
+    }
+
+    if (sv->flare_active)
+    {
+        sv->flare_timer = sv->flare_timer - dt;
+        if (sv->flare_timer <= 0.0f)
+        {
+            sv->flare_active = false;
+            if (w && sv->flare_ent_h != 0)
+            {
+                sea::despawn(w, sv->flare_ent_h);
+                sv->flare_ent_h = 0;
+            }
+        }
+    }
+
+    if (sv->attack_cd > 0.0f)
+    {
+        sv->attack_cd = max_f32(0.0f, sv->attack_cd - dt);
+    }
+    if (sv->shove_cd > 0.0f)
+    {
+        sv->shove_cd = max_f32(0.0f, sv->shove_cd - dt);
+    }
+    if (sv->swing_anim > 0.0f)
+    {
+        sv->swing_anim = max_f32(0.0f, sv->swing_anim - dt * 3.1f);
+    }
+    if (sv->recoil_anim > 0.0f)
+    {
+        sv->recoil_anim = max_f32(0.0f, sv->recoil_anim - dt * 5.2f);
+    }
+    if (sv->equip_anim > 0.0f)
+    {
+        sv->equip_anim = max_f32(0.0f, sv->equip_anim - dt * 4.5f);
+    }
+    if (sv->reload_anim > 0.0f)
+    {
+        sv->reload_anim = max_f32(0.0f, sv->reload_anim - dt * 2.2f);
+    }
+    if (sv->shove_anim > 0.0f)
+    {
+        sv->shove_anim = max_f32(0.0f, sv->shove_anim - dt * 4.2f);
+    }
+    if (sv->hit_marker_timer > 0.0f)
+    {
+        sv->hit_marker_timer = max_f32(0.0f, sv->hit_marker_timer - dt);
+    }
+    if (sv->world_hit_timer > 0.0f)
+    {
+        sv->world_hit_timer = max_f32(0.0f, sv->world_hit_timer - dt);
+    }
+    if (sv->muzzle_flash_timer > 0.0f)
+    {
+        sv->muzzle_flash_timer = max_f32(0.0f, sv->muzzle_flash_timer - dt);
+    }
+    if (sv->toast_timer > 0.0f)
+    {
+        sv->toast_timer = max_f32(0.0f, sv->toast_timer - dt);
+    }
+
+    /* Trigger smooth weapon equip-raise whenever selected hotbar changes */
+    if (sv->inv.selected_hotbar != sv->last_hotbar_sel)
+    {
+        sv->last_hotbar_sel = sv->inv.selected_hotbar;
+        sv->equip_anim      = 1.0f;
+    }
+
+    /* Smooth first-person walk bob, landing dip, and sway decay */
+    if (pl)
+    {
+        f32 spd = sqrt_f32(pl->vel.x * pl->vel.x + pl->vel.z * pl->vel.z);
+        f32 target_amp = (pl->on_ground && spd > 0.35f) ? clamp_f32(spd / 7.5f, 0.0f, 1.35f) : 0.0f;
+        sv->walk_bob_amp = sv->walk_bob_amp + (target_amp - sv->walk_bob_amp) * clamp_f32(dt * 10.0f, 0.0f, 1.0f);
+        if (sv->walk_bob_amp > 0.01f)
+        {
+            f32 freq = pl->sprinting ? 11.2f : 7.8f;
+            sv->walk_bob_phase = sv->walk_bob_phase + dt * freq;
+            if (sv->walk_bob_phase > TAU_F32 * 4.0f)
+            {
+                sv->walk_bob_phase = sv->walk_bob_phase - TAU_F32 * 4.0f;
+            }
+        }
+        if (pl->on_ground && !sv->was_on_ground)
+        {
+            sv->land_dip = clamp_f32(sv->land_dip + 0.085f, 0.0f, 0.14f);
+        }
+        sv->was_on_ground = pl->on_ground;
+    }
+    sv->land_dip       = sv->land_dip * clamp_f32(1.0f - dt * 11.0f, 0.0f, 1.0f);
+    sv->sway_x         = sv->sway_x   * clamp_f32(1.0f - dt * 10.0f, 0.0f, 1.0f);
+    sv->sway_y         = sv->sway_y   * clamp_f32(1.0f - dt * 10.0f, 0.0f, 1.0f);
+    sv->cam_kick_pitch = sv->cam_kick_pitch * clamp_f32(1.0f - dt * 14.0f, 0.0f, 1.0f);
+}
+
+//# Synchronize real dynamic flashlight SEA_LIGHT_SPOT, gunshot muzzle flash, and flare ember particles.
+void survival_sync_lights(pp_survival_t *sv, sea::world_t *w, sea::chunk_mgr_t *cm,
+                          gfx_camera_f32_t *cam, sea::particle_sys_t *ps, f32 dt)
+{
+    if (!sv || !w || !cam)
+    {
+        return;
+    }
+    if (sv->flashlight_light_h == 0 || !sea::entity_valid(w, sv->flashlight_light_h))
+    {
+        sv->flashlight_light_h = sea::spawn_light(w, "PP_Flashlight", cam->pos,
+                                                  0xFFFFF2D4, 2.0f, 26.0f, SEA_LIGHT_SPOT);
+    }
+    sea::entity_t *fl = sea::entity_get(w, sv->flashlight_light_h);
+    if (fl)
+    {
+        bool headlamp = (sv->inv.worn[KIT_WEAR_HEAD - 1].def_id == PP_ITEM_HEADLAMP);
+        bool light_on = (sv->flashlight_on && survival_has_light_src(sv));
+        fl->pos             = vec3_f32_add(cam->pos, vec3_f32_mul_scalar(cam->forward, 0.15f));
+        fl->light_dir       = cam->forward;
+        fl->light_spot_deg  = headlamp ? 48.0f : 34.0f;
+        fl->light_radius    = headlamp ? 30.0f : 26.0f;
+        fl->light_intensity = light_on ? (headlamp ? 2.4f : 2.0f) : 0.0f;
+        fl->light_enabled   = light_on ? 1 : 0;
+        fl->visible         = light_on ? 1 : 0;
+    }
+
+    if (sv->muzzle_light_h == 0 || !sea::entity_valid(w, sv->muzzle_light_h))
+    {
+        sv->muzzle_light_h = sea::spawn_light(w, "PP_Muzzle", cam->pos,
+                                              0xFFFFC068, 3.6f, 14.0f, SEA_LIGHT_POINT);
+    }
+    sea::entity_t *ml = sea::entity_get(w, sv->muzzle_light_h);
+    if (ml)
+    {
+        bool mf_on = (sv->muzzle_flash_timer > 0.0f);
+        ml->pos            = vec3_f32_add(cam->pos, vec3_f32_mul_scalar(cam->forward, 0.75f));
+        ml->light_intensity = mf_on ? 3.8f : 0.0f;
+        ml->light_enabled  = mf_on ? 1 : 0;
+        ml->visible        = mf_on ? 1 : 0;
+    }
+
+    /* Emit live burning red-orange sparks from any active Road Flare */
+    if (sv->flare_active && ps && dt > 0.0f)
+    {
+        sv->flare_spark_accum = sv->flare_spark_accum + dt;
+        if (sv->flare_spark_accum >= 0.08f)
+        {
+            sv->flare_spark_accum = 0.0f;
+            vec3_f32_t flp = cm ? sea::chunks_global_to_local(cm, sv->flare_world_pos) : sv->flare_world_pos;
+            sea::particles_emit_burst(ps, &sv->rng, vec3_f32(flp.x, flp.y + 0.14f, flp.z), 2,
+                                      0.6f, 1.9f, vec3_f32(0.0f, 1.4f, 0.0f),
+                                      0.12f, 0.02f, 0.35f, 0.75f,
+                                      0xFFFF6840, 0xFF90241C, SEA_BLEND_ADDITIVE);
+        }
+    }
+}
+
+/* ---- Exact Camera-Basis Viewmodel Matrix & Grounded First-Person Player Rig ---- */
+
+void _pps_cam_basis(mat4_f32_t *out, gfx_camera_f32_t *cam)
+{
+    out->m[0]  =  cam->right.x;   out->m[1]  =  cam->right.y;   out->m[2]  =  cam->right.z;   out->m[3]  = 0.0f;
+    out->m[4]  =  cam->up.x;      out->m[5]  =  cam->up.y;      out->m[6]  =  cam->up.z;      out->m[7]  = 0.0f;
+    out->m[8]  = -cam->forward.x; out->m[9]  = -cam->forward.y; out->m[10] = -cam->forward.z; out->m[11] = 0.0f;
+    out->m[12] =  cam->pos.x;     out->m[13] =  cam->pos.y;     out->m[14] =  cam->pos.z;     out->m[15] = 1.0f;
+}
+
+void _pps_submit_cam_mesh(sea::renderer_t *r, asset_mgr_t *am, u64 mh,
+                          mat4_f32_t *cam_basis, mat4_f32_t *vp, vec3_f32_t cam_pos,
+                          vec3_f32_t lpos, vec3_f32_t lrot, vec3_f32_t lscl, u32 col = 0xFFFFFFFF)
+{
+    if (mh == 0)
+    {
+        return;
+    }
+    sea::mesh_t *m = assets_mesh(am, mh);
+    if (!m || m->tri_count == 0)
+    {
+        return;
+    }
+    mat4_f32_t local_m;
+    mat4_f32_t mdl;
+    mat4_f32_trs(&local_m, lpos, lrot, lscl);
+    mat4_f32_mul(&mdl, cam_basis, &local_m);
+    sea::renderer_submit_mesh(r, m, &mdl, vp, cam_pos, (gfx::tex_t *)(0), col);
+}
+
+//# Render the player's grounded first-person lower body (jeans, sneakers, jacket hem + shadow) in world space.
+void survival_render_player_body(pp_survival_t *sv, sea::renderer_t *r, asset_mgr_t *am,
+                                 pp_assets_t *pa, sea::player_t *pl, gfx_camera_f32_t *cam,
+                                 u32 gender = 0, bool riding_bmx = false)
+{
+    if (!sv || !r || !am || !pa || !pl || !cam)
+    {
+        return;
+    }
+    u64 torso_h = (gender == 1) ? pa->m_fp_torso_girl : pa->m_fp_torso_boy;
+    u64 leg_h   = (gender == 1) ? pa->m_fp_leg_girl   : pa->m_fp_leg_boy;
+    sea::mesh_t *m_torso = assets_mesh(am, torso_h);
+    sea::mesh_t *m_leg   = assets_mesh(am, leg_h);
+    if (!m_torso || !m_leg)
+    {
+        return;
+    }
+
+    mat4_f32_t vp;
+    gfx_camera_f32_get_vp(cam, &vp);
+
+    /* Align lower body smoothly with horizontal yaw, shifted slightly back (-0.11m) so camera never clips torso */
+    f32 sy = sin_f32(cam->yaw);
+    f32 cy = cos_f32(cam->yaw);
+    vec3_f32_t flat_fwd = vec3_f32(sy, 0.0f, -cy);
+    vec3_f32_t flat_rgt = vec3_f32(cy, 0.0f,  sy);
+    f32 hip_y = pl->feet_pos.y + (pl->crouching ? 0.56f : 0.84f);
+    vec3_f32_t hip_c = vec3_f32(pl->feet_pos.x - flat_fwd.x * 0.11f, hip_y, pl->feet_pos.z - flat_fwd.z * 0.11f);
+    f32 body_yaw = -cam->yaw;
+    f32 stride   = riding_bmx ? 0.35f : (sin_f32(sv->walk_bob_phase) * 0.52f * sv->walk_bob_amp);
+
+    mat4_f32_t mdl;
+    mat4_f32_trs(&mdl, hip_c, vec3_f32(0.0f, body_yaw, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f));
+    sea::renderer_submit_mesh(r, m_torso, &mdl, &vp, cam->pos, (gfx::tex_t *)(0), 0xFFFFFFFF);
+
+    vec3_f32_t hip_l = vec3_f32(hip_c.x - flat_rgt.x * 0.125f, hip_c.y, hip_c.z - flat_rgt.z * 0.125f);
+    mat4_f32_trs(&mdl, hip_l, vec3_f32(stride, body_yaw, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f));
+    sea::renderer_submit_mesh(r, m_leg, &mdl, &vp, cam->pos, (gfx::tex_t *)(0), 0xFFFFFFFF);
+
+    vec3_f32_t hip_r = vec3_f32(hip_c.x + flat_rgt.x * 0.125f, hip_c.y, hip_c.z + flat_rgt.z * 0.125f);
+    mat4_f32_trs(&mdl, hip_r, vec3_f32(-stride, body_yaw, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f));
+    sea::renderer_submit_mesh(r, m_leg, &mdl, &vp, cam->pos, (gfx::tex_t *)(0), 0xFFFFFFFF);
+
+    /* Grounded player contact shadow */
+    sea::renderer_submit_blob_shadow(r, &vp, cam->pos, pl->feet_pos, 0.42f, 0.42f, pl->feet_pos.y);
+}
+
+//# Render the full first-person player arms, hands, equipped tool/weapon, off-hand flashlight,
+//# or BMX handlebars in locked camera space (returns true if drawn & flushed).
+bool survival_render_viewmodel(pp_survival_t *sv, sea::renderer_t *r, asset_mgr_t *am,
+                               pp_assets_t *pa, gfx_camera_f32_t *cam, bool riding_bmx,
+                               u32 gender = 0)
+{
+    if (!sv || !r || !am || !pa || !cam)
+    {
+        return false;
+    }
+
+    u64 arm_r_h = (gender == 1) ? pa->m_fp_arm_r_girl : pa->m_fp_arm_r_boy;
+    u64 arm_l_h = (gender == 1) ? pa->m_fp_arm_l_girl : pa->m_fp_arm_l_boy;
+
+    sea::renderer_begin_viewmodel_pass(r);
+    mat4_f32_t vp;
+    gfx_camera_f32_get_vp(cam, &vp);
+    mat4_f32_t cam_basis;
+    _pps_cam_basis(&cam_basis, cam);
+
+    f32 bob_x = cos_f32(sv->walk_bob_phase) * 0.018f * sv->walk_bob_amp;
+    f32 bob_y = abs_f32(sin_f32(sv->walk_bob_phase)) * -0.022f * sv->walk_bob_amp - sv->land_dip * 0.45f;
+    f32 sx    = clamp_f32(sv->sway_x, -0.045f, 0.045f);
+    f32 sy    = clamp_f32(sv->sway_y, -0.035f, 0.035f);
+    f32 eq_y  = -sv->equip_anim * 0.24f - sv->reload_anim * 0.16f;
+
+    /* Case 1: Riding BMX -> both sleeved arms firmly gripping BMX handlebars! */
+    if (riding_bmx)
+    {
+        f32 lean = clamp_f32(sv->sway_x * 4.5f, -0.22f, 0.22f);
+        vec3_f32_t bpos = vec3_f32(bob_x * 0.5f, -0.30f + bob_y * 0.6f, -0.52f);
+        vec3_f32_t brot = vec3_f32(0.18f, lean * 0.8f, -lean);
+        _pps_submit_cam_mesh(r, am, pa->m_bmx_bars, &cam_basis, &vp, cam->pos, bpos, brot, vec3_f32(1.0f, 1.0f, 1.0f));
+        _pps_submit_cam_mesh(r, am, arm_l_h, &cam_basis, &vp, cam->pos,
+                             vec3_f32(bpos.x - 0.24f, bpos.y + 0.11f, bpos.z + 0.02f),
+                             vec3_f32(0.10f, 0.15f + lean * 0.4f, -0.10f), vec3_f32(1.0f, 1.0f, 1.0f));
+        _pps_submit_cam_mesh(r, am, arm_r_h, &cam_basis, &vp, cam->pos,
+                             vec3_f32(bpos.x + 0.24f, bpos.y + 0.11f, bpos.z + 0.02f),
+                             vec3_f32(0.10f, -0.15f + lean * 0.4f, 0.10f), vec3_f32(1.0f, 1.0f, 1.0f));
+        sea::renderer_flush(r, true);
+        return true;
+    }
+
+    i32 shb = (sv->inv.selected_hotbar >= 0 && sv->inv.selected_hotbar < KIT_HOTBAR_SLOTS)
+            ? sv->inv.selected_hotbar : 0;
+    sea::item_inst_t *inst = sea::kit_inv_get_hotbar_item(&sv->inv, (u32)shb);
+    u32 did = inst ? inst->def_id : 0;
+
+    /* Two-phase melee cleave curve: [1.0..0.72] windup back-right -> [0.72..0.28] sharp slash across -> [0.28..0.0] settle */
+    f32 sw_x = 0.0f;
+    f32 sw_y = 0.0f;
+    f32 sw_z = 0.0f;
+    f32 sw_rx = 0.0f;
+    f32 sw_ry = 0.0f;
+    f32 sw_rz = 0.0f;
+    if (sv->swing_anim > 0.0f)
+    {
+        f32 t = 1.0f - sv->swing_anim; /* 0 -> 1 */
+        if (t < 0.22f)
+        {
+            f32 u = t / 0.22f;
+            sw_x  =  0.10f * u;
+            sw_y  =  0.07f * u;
+            sw_z  =  0.06f * u;
+            sw_rx =  0.38f * u;
+            sw_ry = -0.35f * u;
+            sw_rz = -0.30f * u;
+        }
+        else if (t < 0.56f)
+        {
+            f32 u = (t - 0.22f) / 0.34f;
+            sw_x  =  0.10f - 0.36f * u;
+            sw_y  =  0.07f - 0.14f * u;
+            sw_z  =  0.06f - 0.20f * u;
+            sw_rx =  0.38f - 1.15f * u;
+            sw_ry = -0.35f + 1.25f * u;
+            sw_rz = -0.30f + 0.95f * u;
+        }
+        else
+        {
+            f32 u = (t - 0.56f) / 0.44f;
+            f32 rem = 1.0f - u;
+            sw_x  = -0.26f * rem;
+            sw_y  = -0.07f * rem;
+            sw_z  = -0.14f * rem;
+            sw_rx = -0.77f * rem;
+            sw_ry =  0.90f * rem;
+            sw_rz =  0.65f * rem;
+        }
+    }
+
+    /* Shove forward punch animation */
+    f32 shv_z = -sv->shove_anim * 0.22f;
+    f32 shv_y =  sv->shove_anim * 0.06f;
+
+    /* Per-weapon camera-space placement, scale, and exact weapon-local hand grip coordinates */
+    u64 vm_h = 0;
+    vec3_f32_t wpos         = vec3_f32(0.24f, -0.20f, -0.44f);
+    vec3_f32_t wrot         = vec3_f32(0.04f, -0.08f, 0.0f);
+    f32 wsc                 = 1.15f;
+    vec3_f32_t r_grip_local = vec3_f32(0.0f, -0.02f, 0.06f);
+    vec3_f32_t l_grip_local = vec3_f32(0.0f, -0.02f, 0.14f);
+    bool two_handed         = false;
+    bool stacked_grip       = false;
+
+    if (did == PP_ITEM_KNIFE)
+    {
+        vm_h = pa->m_vm_knife; wsc = 1.55f;
+        wpos = vec3_f32(0.23f, -0.19f, -0.38f);
+        wrot = vec3_f32(0.14f, 0.16f, -0.12f);
+        r_grip_local = vec3_f32(0.0f, -0.01f, 0.06f);
+    }
+    else if (did == PP_ITEM_BAT)
+    {
+        /* Upright shoulder-ready baseball bat stance (OBJ lies along Z: knob +0.405, barrel -0.405) */
+        vm_h = pa->m_vm_bat; wsc = 0.85f;
+        wpos = vec3_f32(0.30f, -0.08f, -0.52f);
+        wrot = vec3_f32(1.06f, -0.72f, 0.0f);
+        r_grip_local = vec3_f32(0.0f, 0.0f, 0.24f);
+        l_grip_local = vec3_f32(0.0f, 0.0f, 0.34f);
+        two_handed   = true;
+        stacked_grip = true;
+    }
+    else if (did == PP_ITEM_CROWBAR || did == PP_ITEM_FIRE_AXE)
+    {
+        vm_h = pa->m_vm_crowbar; wsc = 1.00f;
+        wpos = vec3_f32(0.28f, -0.06f, -0.44f);
+        wrot = vec3_f32(1.10f, -0.40f, 0.0f);
+        r_grip_local = vec3_f32(0.0f, 0.0f, 0.22f);
+    }
+    else if (did == PP_ITEM_FLASHLIGHT)
+    {
+        vm_h = pa->m_vm_flash; wsc = 1.25f;
+        wpos = vec3_f32(0.22f, -0.18f, -0.40f);
+        wrot = vec3_f32(0.02f, -0.06f, 0.0f);
+        r_grip_local = vec3_f32(0.0f, -0.01f, 0.05f);
+    }
+    else if (did == PP_ITEM_PISTOL || did == PP_ITEM_FLARE_GUN)
+    {
+        vm_h = pa->m_vm_pistol; wsc = 1.50f;
+        wpos = vec3_f32(0.21f, -0.16f, -0.42f);
+        wrot = vec3_f32(0.02f, -0.03f, 0.0f);
+        r_grip_local = vec3_f32(0.0f, -0.045f, 0.065f);
+    }
+    else if (did == PP_ITEM_SHOTGUN || did == PP_ITEM_RIFLE)
+    {
+        vm_h = pa->m_vm_shotgun; wsc = 1.02f;
+        wpos = vec3_f32(0.22f, -0.18f, -0.50f);
+        wrot = vec3_f32(0.02f, -0.04f, 0.0f);
+        r_grip_local = vec3_f32(0.0f, -0.05f, 0.22f);
+        l_grip_local = vec3_f32(0.0f, -0.04f, -0.12f);
+        two_handed   = true;
+    }
+    else if (did == PP_ITEM_FLARE)
+    {
+        vm_h = pa->m_vm_flare; wsc = 1.25f;
+        wpos = vec3_f32(0.25f, -0.12f, -0.40f);
+        wrot = vec3_f32(1.12f, -0.30f, 0.0f);
+        r_grip_local = vec3_f32(0.0f, 0.0f, 0.08f);
+    }
+
+    /* Combine bob, sway, equip raise, reload tilt, melee cleave, and firearm recoil kick */
+    f32 rec_z  = sv->recoil_anim * 0.09f;
+    f32 rec_rx = sv->recoil_anim * 0.28f;
+    vec3_f32_t fpos = vec3_f32(wpos.x + bob_x + sx + sw_x,
+                               wpos.y + bob_y + sy + eq_y + sw_y + shv_y,
+                               wpos.z + rec_z + sw_z + shv_z);
+    vec3_f32_t frot = vec3_f32(wrot.x + rec_rx + sw_rx - sv->reload_anim * 0.45f,
+                               wrot.y + sw_ry,
+                               wrot.z + sw_rz - sv->reload_anim * 0.35f);
+
+    mat4_f32_t w_local;
+    mat4_f32_trs(&w_local, fpos, frot, vec3_f32(wsc, wsc, wsc));
+
+    if (vm_h != 0)
+    {
+        _pps_submit_cam_mesh(r, am, vm_h, &cam_basis, &vp, cam->pos, fpos, frot, vec3_f32(wsc, wsc, wsc));
+        /* Transform exact weapon handle grip point through w_local so right hand stays welded to handle */
+        vec3_f32_t rhand_pos = mat4_f32_mul_point3(&w_local, r_grip_local);
+        f32 arm_rx = clamp_f32(frot.x * 0.26f, -0.35f, 0.36f);
+        f32 arm_ry = clamp_f32(frot.y * 0.40f, -0.45f, 0.45f);
+        f32 arm_rz = clamp_f32(frot.z * 0.35f, -0.35f, 0.35f);
+        _pps_submit_cam_mesh(r, am, arm_r_h, &cam_basis, &vp, cam->pos, rhand_pos,
+                             vec3_f32(arm_rx, arm_ry, arm_rz), vec3_f32(1.0f, 1.0f, 1.0f));
+    }
+    else
+    {
+        /* Bare hands (relaxed stance or shove) */
+        _pps_submit_cam_mesh(r, am, arm_r_h, &cam_basis, &vp, cam->pos,
+                             vec3_f32(0.24f + bob_x + sx, -0.25f + bob_y + sy + shv_y, -0.34f + shv_z),
+                             vec3_f32(0.18f, -0.18f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f));
+    }
+
+    /* Left arm: off-hand Flashlight (only if owned and no hands-free Headlamp worn), Radio, 2H grip, or bare */
+    bool has_headlamp = (sv->inv.worn[KIT_WEAR_HEAD - 1].def_id == PP_ITEM_HEADLAMP);
+    bool has_hand_fl  = (sea::kit_inv_count_item(&sv->inv, PP_ITEM_FLASHLIGHT) > 0);
+    if (sv->flashlight_on && !has_headlamp && has_hand_fl && did != PP_ITEM_FLASHLIGHT)
+    {
+        vec3_f32_t lfl_pos = vec3_f32(-0.22f - bob_x * 0.7f + sx * 0.8f,
+                                      -0.19f + bob_y * 0.8f + sy * 0.8f + shv_y,
+                                      -0.42f + shv_z);
+        _pps_submit_cam_mesh(r, am, pa->m_vm_flash, &cam_basis, &vp, cam->pos,
+                             lfl_pos, vec3_f32(0.02f, 0.08f, 0.0f), vec3_f32(1.18f, 1.18f, 1.18f));
+        _pps_submit_cam_mesh(r, am, arm_l_h, &cam_basis, &vp, cam->pos,
+                             vec3_f32(lfl_pos.x - 0.01f, lfl_pos.y - 0.03f, lfl_pos.z + 0.06f),
+                             vec3_f32(0.04f, 0.14f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f));
+    }
+    else if (sv->radio.power_on != 0 && !two_handed && pa->m_vm_radio != 0)
+    {
+        vec3_f32_t lrd_pos = vec3_f32(-0.23f - bob_x * 0.7f + sx * 0.8f,
+                                      -0.21f + bob_y * 0.8f + sy * 0.8f + shv_y,
+                                      -0.42f + shv_z);
+        _pps_submit_cam_mesh(r, am, pa->m_vm_radio, &cam_basis, &vp, cam->pos,
+                             lrd_pos, vec3_f32(0.18f, 0.24f, -0.06f), vec3_f32(1.15f, 1.15f, 1.15f));
+        _pps_submit_cam_mesh(r, am, arm_l_h, &cam_basis, &vp, cam->pos,
+                             vec3_f32(lrd_pos.x - 0.01f, lrd_pos.y - 0.04f, lrd_pos.z + 0.06f),
+                             vec3_f32(0.06f, 0.16f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f));
+    }
+    else if (two_handed && vm_h != 0)
+    {
+        /* Transform exact second-hand grip point through w_local so left hand stays welded to bat handle / shotgun forend */
+        vec3_f32_t lhand_pos = mat4_f32_mul_point3(&w_local, l_grip_local);
+        vec3_f32_t lhand_rot = stacked_grip
+                             ? vec3_f32(clamp_f32(frot.x * 0.20f, -0.25f, 0.28f),
+                                        clamp_f32(0.45f + sw_ry * 0.35f, -0.30f, 0.95f), 0.0f)
+                             : vec3_f32(clamp_f32(frot.x * 0.30f, -0.30f, 0.30f),
+                                        clamp_f32(frot.y * 0.40f + 0.32f, -0.30f, 0.80f), 0.0f);
+        _pps_submit_cam_mesh(r, am, arm_l_h, &cam_basis, &vp, cam->pos, lhand_pos,
+                             lhand_rot, vec3_f32(1.0f, 1.0f, 1.0f));
+    }
+    else if (vm_h == 0 || sv->shove_anim > 0.01f)
+    {
+        _pps_submit_cam_mesh(r, am, arm_l_h, &cam_basis, &vp, cam->pos,
+                             vec3_f32(-0.24f - bob_x + sx, -0.25f + bob_y + sy + shv_y, -0.34f + shv_z),
+                             vec3_f32(0.18f, 0.18f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f));
+    }
+
+    sea::renderer_flush(r, true);
+    return true;
+}
+
+/* ---- Minimalist 5-Vital HUD & Contextual Inventory/Crafting Overlay ---- */
+
+//# Draw a dynamic center-screen crosshair, hitmarker X, and struck-target HP whisper.
+void survival_draw_crosshair(pp_survival_t *sv, sea::ui_ctx_t *ui, i32 vp_w, i32 vp_h,
+                             bool has_interact, u8 *hit_name = (u8 *)(0),
+                             f32 hit_hp = 0.0f, f32 hit_max_hp = 0.0f, f32 hit_timer = 0.0f)
+{
+    if (!sv || !ui || !ui->cv || vp_w < 160 || vp_h < 120)
+    {
+        return;
+    }
+    i32 cx  = vp_w / 2;
+    i32 cy  = vp_h / 2;
+    i32 gap = 4 + (i32)(sv->walk_bob_amp * 2.5f + sv->recoil_anim * 7.0f + sv->swing_anim * 5.0f);
+    i32 len = 6;
+    u32 col = has_interact ? 0xFFFFDC70 : ((sv->world_hit_timer > 0.0f) ? 0xFFFFB068 : 0xFFF6F2E4);
+    u32 shd = 0xFF141822;
+
+    /* Crisp shadowed 4-tick reticle */
+    c::canvas_fill_rect((u8 *)ui->cv, (u32)(cx - gap - len - 1), (u32)(cy - 1), (u32)(len + 2), 3, shd);
+    c::canvas_fill_rect((u8 *)ui->cv, (u32)(cx + gap - 1),       (u32)(cy - 1), (u32)(len + 2), 3, shd);
+    c::canvas_fill_rect((u8 *)ui->cv, (u32)(cx - 1), (u32)(cy - gap - len - 1), 3, (u32)(len + 2), shd);
+    c::canvas_fill_rect((u8 *)ui->cv, (u32)(cx - 1), (u32)(cy + gap - 1),       3, (u32)(len + 2), shd);
+
+    c::canvas_fill_rect((u8 *)ui->cv, (u32)(cx - gap - len), (u32)cy, (u32)len, 1, col);
+    c::canvas_fill_rect((u8 *)ui->cv, (u32)(cx + gap + 1),   (u32)cy, (u32)len, 1, col);
+    c::canvas_fill_rect((u8 *)ui->cv, (u32)cx, (u32)(cy - gap - len), 1, (u32)len, col);
+    c::canvas_fill_rect((u8 *)ui->cv, (u32)cx, (u32)(cy + gap + 1),   1, (u32)len, col);
+
+    if (has_interact)
+    {
+        c::canvas_fill_rect((u8 *)ui->cv, (u32)(cx - 2), (u32)(cy - 2), 5, 5, 0xFFFFDC70);
+    }
+    else
+    {
+        c::canvas_fill_rect((u8 *)ui->cv, (u32)cx, (u32)cy, 2, 2, col);
+    }
+
+    /* Crisp diagonal X hitmarker flash on enemy/crate impact (red on kill, gold-white on hit) */
+    if (sv->hit_marker_timer > 0.0f)
+    {
+        u32 hcol = sv->hit_marker_kill ? 0xFFFF4038 : 0xFFFFE078;
+        for (i32 k = 4; k <= 10; k++)
+        {
+            c::canvas_fill_rect((u8 *)ui->cv, (u32)(cx - k), (u32)(cy - k), 2, 2, hcol);
+            c::canvas_fill_rect((u8 *)ui->cv, (u32)(cx + k - 1), (u32)(cy - k), 2, 2, hcol);
+            c::canvas_fill_rect((u8 *)ui->cv, (u32)(cx - k), (u32)(cy + k - 1), 2, 2, hcol);
+            c::canvas_fill_rect((u8 *)ui->cv, (u32)(cx + k - 1), (u32)(cy + k - 1), 2, 2, hcol);
+        }
+    }
+
+    /* Subtle enemy target HP whisper under crosshair right after hitting an enemy */
+    if (hit_timer > 0.0f && hit_name && hit_name[0] != 0 && hit_max_hp > 0.1f)
+    {
+        i32 bw = 136;
+        i32 bx = cx - bw / 2;
+        i32 by = cy + 20;
+        sea::ui_panel(ui, bx, by, bw, 24, 0xFF141822, 0xFF566478);
+        sea::ui_text_clip(ui->cv, bx + 6, by + 2, bw - 12, hit_name, 0xFFFFF6DC, 0xFF141822, ui->gw);
+        f32 frac = clamp_f32(hit_hp / hit_max_hp, 0.0f, 1.0f);
+        i32 fw = (i32)(frac * (f32)(bw - 12));
+        c::canvas_fill_rect((u8 *)ui->cv, (u32)(bx + 6), (u32)(by + 16), (u32)(bw - 12), 4, 0xFF342228);
+        if (fw > 0)
+        {
+            c::canvas_fill_rect((u8 *)ui->cv, (u32)(bx + 6), (u32)(by + 16), (u32)fw, 4, 0xFFDD4838);
+        }
+    }
+}
+
+//# Draw the 5-vital minimalist survival HUD, status alerts, and 5-slot hotbar.
+void survival_draw_hud(pp_survival_t *sv, sea::ui_ctx_t *ui, i32 vp_w, i32 vp_h,
+                       sea::clock_t *clk, bool riding_bmx, bool breach_active,
+                       bool interactive = true)
+{
+    if (!sv || !ui || !ui->cv || vp_w < 320 || vp_h < 200)
+    {
+        return;
+    }
+    i32 bx = 12;
+    i32 by = vp_h - 114;
+    i32 bw = 152;
+    i32 bh = 16;
+
+    sea::ui_progress_bar(ui, bx, by,      bw, bh, sea::vitals_get(&sv->vitals, PP_VIT_HEALTH)   * 0.01f, 0xFFCC4238, "HP");
+    sea::ui_progress_bar(ui, bx, by + 19, bw, bh, sea::vitals_get(&sv->vitals, PP_VIT_HUNGER)   * 0.01f, 0xFFD98B38, "HNG");
+    sea::ui_progress_bar(ui, bx, by + 38, bw, bh, sea::vitals_get(&sv->vitals, PP_VIT_THIRST)   * 0.01f, 0xFF3E98CC, "THR");
+    sea::ui_progress_bar(ui, bx, by + 57, bw, bh, sea::vitals_get(&sv->vitals, PP_VIT_STAMINA)  * 0.01f, 0xFF4CA864, "STM");
+    u32 lband = sea::vitals_band(&sv->vitals, PP_VIT_LUCIDITY);
+    u32 lcol  = (lband == KIT_BAND_LOW) ? 0xFFA854B8 : ((lband == KIT_BAND_NORMAL) ? 0xFF7B88CC : 0xFF66CCDD);
+    sea::ui_progress_bar(ui, bx, by + 76, bw, bh, sea::vitals_get(&sv->vitals, PP_VIT_LUCIDITY) * 0.01f, lcol,       "LUC");
+
+    /* Hotbar 1..5 centered at bottom (non-interactive when modal/dialogue is open so clicks pass through) */
+    sea::ui_ctx_t hud_ui = *ui;
+    if (!interactive)
+    {
+        hud_ui.lmb_pressed = false;
+        hud_ui.lmb_down    = false;
+    }
+    i32 sw = 92;
+    i32 sh = 40;
+    i32 hx0 = (vp_w - (sw * 5 + 16)) / 2;
+    i32 hy0 = vp_h - sh - 12;
+    for (u32 h = 0; h < KIT_HOTBAR_SLOTS; h++)
+    {
+        sea::item_inst_t *it = sea::kit_inv_get_hotbar_item(&sv->inv, h);
+        u8 lbl[24];
+        i32 cnt = 0;
+        if (it)
+        {
+            sea::item_def_t *d = sea::item_db_find(&sv->db, it->def_id);
+            if (d && d->category == KIT_CAT_FIREARM)
+            {
+                if (it->jammed != 0)
+                {
+                    c::snprintf(&lbl[0], 24, "%u:JAM %s", (u64)(h + 1), &d->name[0]);
+                }
+                else if (it->loaded_ammo == 0)
+                {
+                    c::snprintf(&lbl[0], 24, "%u:[0] %s", (u64)(h + 1), &d->name[0]);
+                }
+                else
+                {
+                    c::snprintf(&lbl[0], 24, "%u:%s", (u64)(h + 1), &d->name[0]);
+                }
+                cnt = (i32)it->loaded_ammo;
+            }
+            else
+            {
+                c::snprintf(&lbl[0], 24, "%u:%s", (u64)(h + 1), d ? &d->name[0] : "?");
+                cnt = (i32)it->count;
+            }
+        }
+        else
+        {
+            c::snprintf(&lbl[0], 24, "%u:---", (u64)(h + 1));
+        }
+        sea::ui_item_slot(&hud_ui, hx0 + (i32)h * (sw + 4), hy0, sw, sh, &lbl[0], cnt,
+                          (i32)h == sv->inv.selected_hotbar);
+    }
+
+    /* Top-left clock + status tags */
+    u8 cbuf[48];
+    if (clk)
+    {
+        sea::clock_fmt_time(clk, &cbuf[0], 48);
+    }
+    else
+    {
+        sea::_copy_str_n(&cbuf[0], 48, "Day 1 08:30");
+    }
+    sea::ui_panel(ui, 12, 10, 224, 24, 0xFF141822, 0xFF44526A);
+    sea::ui_text_clip(ui->cv, 18, 14, 212, &cbuf[0], 0xFFFFF6DC, 0xFF141822, ui->gw);
+
+    i32 sx = 12;
+    i32 sy = 38;
+    if (sea::vitals_has_flag(&sv->vitals, KIT_STAT_BLEEDING))
+    {
+        sea::ui_panel(ui, sx, sy, 82, 18, 0xFF992228, 0xFFFF7777);
+        sea::ui_text_clip(ui->cv, sx + 5, sy + 1, 74, "BLEEDING", 0xFFFFFFFF, 0xFF992228, ui->gw);
+        sx = sx + 86;
+    }
+    if (sea::vitals_has_flag(&sv->vitals, KIT_STAT_WELL_FED))
+    {
+        sea::ui_panel(ui, sx, sy, 78, 18, 0xFF287846, 0xFF88DDAA);
+        sea::ui_text_clip(ui->cv, sx + 5, sy + 1, 70, "WELL-FED", 0xFFFFFFFF, 0xFF287846, ui->gw);
+        sx = sx + 82;
+    }
+    if (sea::vitals_has_flag(&sv->vitals, KIT_STAT_WIRED))
+    {
+        sea::ui_panel(ui, sx, sy, 58, 18, 0xFF2B6899, 0xFF88CCFF);
+        sea::ui_text_clip(ui->cv, sx + 5, sy + 1, 50, "WIRED", 0xFFFFFFFF, 0xFF2B6899, ui->gw);
+        sx = sx + 62;
+    }
+    if (riding_bmx)
+    {
+        sea::ui_panel(ui, sx, sy, 108, 18, 0xFFA85628, 0xFFFFCC88);
+        sea::ui_text_clip(ui->cv, sx + 5, sy + 1, 100, "BMX [E] Off", 0xFFFFFFFF, 0xFFA85628, ui->gw);
+        sx = sx + 112;
+    }
+    if (sv->flashlight_on && sv->inv.worn[KIT_WEAR_HEAD - 1].def_id == PP_ITEM_HEADLAMP)
+    {
+        sea::ui_panel(ui, sx, sy, 80, 18, 0xFF3E6C7A, 0xFFAAE8FF);
+        sea::ui_text_clip(ui->cv, sx + 5, sy + 1, 72, "HEADLAMP", 0xFFFFFFFF, 0xFF3E6C7A, ui->gw);
+        sx = sx + 84;
+    }
+    if (breach_active)
+    {
+        sea::ui_panel(ui, sx, sy, 118, 18, 0xFFAA1C1C, 0xFFFFCC44);
+        sea::ui_text_clip(ui->cv, sx + 5, sy + 1, 110, "2:30AM BREACH", 0xFFFFEE66, 0xFFAA1C1C, ui->gw);
+    }
+
+    if (sv->toast_timer > 0.0f && sv->toast[0] != 0)
+    {
+        i32 tlen = (i32)c::strlen(&sv->toast[0]);
+        i32 tw   = tlen * ui->gw + 28;
+        if (tw < 280)
+        {
+            tw = 280;
+        }
+        if (tw > vp_w - 24)
+        {
+            tw = vp_w - 24;
+        }
+        i32 tx = (vp_w - tw) / 2;
+        sea::ui_panel(ui, tx, hy0 - 30, tw, 24, 0xFF181E2B, 0xFFE8C271);
+        sea::ui_text_clip(ui->cv, tx + 10, hy0 - 26, tw - 20, &sv->toast[0], 0xFFFFF6DC, 0xFF181E2B, ui->gw);
+    }
+}
+
+u8 *_pps_item_hint(u32 def_id)
+{
+    if (def_id == PP_ITEM_KNIFE)
+    {
+        return "14-dmg quiet blade (low wear).";
+    }
+    if (def_id == PP_ITEM_BAT)
+    {
+        return "26-dmg 2H bat. Equip [1-5] & LMB swing.";
+    }
+    if (def_id == PP_ITEM_CROWBAR)
+    {
+        return "32-dmg heavy pry melee. Opens trunks.";
+    }
+    if (def_id == PP_ITEM_FIRE_AXE)
+    {
+        return "44-dmg heavy axe. Cleaves armored foes.";
+    }
+    if (def_id == PP_ITEM_FLASHLIGHT)
+    {
+        return "Handheld light. Press [F] to toggle.";
+    }
+    if (def_id == PP_ITEM_PISTOL)
+    {
+        return "34-dmg 9mm sidearm. [R] Reload / Unjam.";
+    }
+    if (def_id == PP_ITEM_SHOTGUN)
+    {
+        return "58-dmg pump. [Shift+R] cycles shells.";
+    }
+    if (def_id == PP_ITEM_RIFLE)
+    {
+        return "72-dmg .308 rifle (AP pierces armor).";
+    }
+    if (def_id == PP_ITEM_FLARE_GUN)
+    {
+        return "Launches flare; scrambles Skimmers.";
+    }
+    if (def_id == PP_ITEM_FLARE)
+    {
+        return "Toss (LMB) to light dark & scare Hounds.";
+    }
+    if (def_id == PP_ITEM_PEBBLES)
+    {
+        return "Toss (LMB) to distract / test seams.";
+    }
+    if (def_id == PP_ITEM_BANDAGE)
+    {
+        return "Heals +16 HP and stops BLEEDING.";
+    }
+    if (def_id == PP_ITEM_CAN_FOOD)
+    {
+        return "+24 Hunger (or cook Hot Stew at Stove).";
+    }
+    if (def_id == PP_ITEM_HOT_STEW)
+    {
+        return "+52 Hunger, +12 Lucidity, WELL-FED 90s.";
+    }
+    if (def_id == PP_ITEM_WATER)
+    {
+        return "+36 Thirst (or brew Coffee at Stove).";
+    }
+    if (def_id == PP_ITEM_COFFEE)
+    {
+        return "+28 Thirst, +35 Stamina, WIRED 75s.";
+    }
+    if (def_id == PP_ITEM_CLOTH)
+    {
+        return "Craft: Bandage (x2) or Melee Grip (x1).";
+    }
+    if (def_id == PP_ITEM_PLANKS)
+    {
+        return "Press [E] at windows to nail boards.";
+    }
+    if (def_id == PP_ITEM_NAILS)
+    {
+        return "Craft: Tin-Can Alarm at Garage Bench.";
+    }
+    if (def_id == PP_ITEM_GUN_OIL)
+    {
+        return "Craft: Oil Gun (Pocket) / Rebuild.";
+    }
+    if (def_id == PP_ITEM_PARTS)
+    {
+        return "Craft: Rebuild Guns / Vest / Jammer.";
+    }
+    if (def_id == PP_ITEM_TINCAN_WIRE)
+    {
+        return "Press [E] at hall floor to arm alarm.";
+    }
+    if (def_id == PP_ITEM_BATTERY)
+    {
+        return "Recharge Radio [Q] or build Jammer.";
+    }
+    if (def_id == PP_ITEM_RES_COIL)
+    {
+        return "Observatory coil: build Res. Jammer.";
+    }
+    if (def_id == PP_ITEM_RES_JAMMER)
+    {
+        return "Use at Cracked-Sun Rift to sever Seam.";
+    }
+    if (def_id == PP_ITEM_DUFFEL)
+    {
+        return "Wearable Pack: +6 backpack slots.";
+    }
+    if (def_id == PP_ITEM_HIKING_PACK)
+    {
+        return "Wearable Pack: +12 backpack slots.";
+    }
+    if (def_id == PP_ITEM_JACKET)
+    {
+        return "Wearable Torso: +18% armor.";
+    }
+    if (def_id == PP_ITEM_WORK_VEST)
+    {
+        return "Wearable Torso: +34% heavy armor.";
+    }
+    if (def_id == PP_ITEM_HEADLAMP)
+    {
+        return "Wearable Head: hands-free [F] light.";
+    }
+    return "Scavenged survival supply or ammo.";
+}
+
+void _pps_set_craft_status(pp_survival_t *sv, u8 *msg, u32 col)
+{
+    sea::_copy_str_n(&sv->craft_status[0], 96, msg);
+    sv->craft_status_col = col;
+    survival_toast(sv, msg);
+}
+
+void _pps_append_str(u8 *dst, u32 cap, u8 *src)
+{
+    if (!dst || !src || cap == 0)
+    {
+        return;
+    }
+    u32 dlen = (u32)c::strlen(dst);
+    u32 i    = 0;
+    while (src[i] != 0 && dlen + 1 < cap)
+    {
+        dst[dlen++] = src[i++];
+    }
+    dst[dlen] = 0;
+}
+
+void _pps_inspect_recipe(pp_survival_t *sv, sea::recipe_def_t *rec, u32 station_tier, i32 tgt,
+                         u8 *out_req, u32 req_cap, u8 *out_why, u32 why_cap,
+                         bool *out_mats_ok, bool *out_station_ok)
+{
+    out_req[0] = 0;
+    out_why[0] = 0;
+    bool mats_ok    = true;
+    bool station_ok = (rec->station_tier == KIT_STATION_POCKET || rec->station_tier == station_tier);
+
+    for (u32 i = 0; i < rec->input_count; i++)
+    {
+        u32 have = sea::kit_inv_count_item(&sv->inv, rec->inputs[i].def_id);
+        u32 need = (u32)rec->inputs[i].count;
+        sea::item_def_t *id = sea::item_db_find(&sv->db, rec->inputs[i].def_id);
+        u8 part[48];
+        c::snprintf(&part[0], 48, "%s%s %u/%u",
+                    (i > 0) ? " + " : "", id ? &id->name[0] : "Item", (u64)have, (u64)need);
+        _pps_append_str(out_req, req_cap, &part[0]);
+        if (have < need)
+        {
+            mats_ok = false;
+            if (out_why[0] == 0)
+            {
+                c::snprintf(out_why, why_cap, "Missing %s (have %u, need %u).",
+                            id ? &id->name[0] : "item", (u64)have, (u64)need);
+            }
+        }
+    }
+
+    if (rec->target_category != 0)
+    {
+        u8 *cname = (rec->target_category == KIT_CAT_MELEE) ? "Melee" : "Gun";
+        u8 tpart[40];
+        if (rec->min_cond_req > 0)
+        {
+            c::snprintf(&tpart[0], 40, " + %s %u-%u%%", cname, (u64)rec->min_cond_req, (u64)rec->max_cond_req);
+        }
+        else
+        {
+            c::snprintf(&tpart[0], 40, " + %s <=%u%%", cname, (u64)rec->max_cond_req);
+        }
+        _pps_append_str(out_req, req_cap, &tpart[0]);
+
+        if (tgt < 0 || tgt >= (i32)sv->inv.active_slots || sv->inv.grid[tgt].def_id == 0)
+        {
+            mats_ok = false;
+            if (out_why[0] == 0)
+            {
+                c::snprintf(out_why, why_cap, "Need a %s in your backpack to repair.", cname);
+            }
+        }
+        else
+        {
+            u8 cp = sv->inv.grid[tgt].cond_pct;
+            if (cp < rec->min_cond_req || cp > rec->max_cond_req)
+            {
+                mats_ok = false;
+                if (out_why[0] == 0)
+                {
+                    if (cp > rec->max_cond_req)
+                    {
+                        c::snprintf(out_why, why_cap, "%s is already %u%% (must be <=%u%% to repair).",
+                                    cname, (u64)cp, (u64)rec->max_cond_req);
+                    }
+                    else
+                    {
+                        c::snprintf(out_why, why_cap, "%s is %u%% (too damaged -- use Workbench Rebuild!).",
+                                    cname, (u64)cp);
+                    }
+                }
+            }
+        }
+    }
+
+    if (!station_ok)
+    {
+        u8 *st_req = (rec->station_tier == KIT_STATION_STOVE) ? "Kitchen Stove" : "Garage Workbench";
+        c::snprintf(out_why, why_cap, "Walk next to %s & press [I] to %s.", st_req, &rec->name[0]);
+    }
+    else if (out_why[0] == 0 && mats_ok)
+    {
+        sea::_copy_str_n(out_why, why_cap, "Backpack full! Select an item on the left and DROP it first.");
+    }
+
+    *out_mats_ok    = mats_ok;
+    *out_station_ok = station_ok;
+}
+
+//# Draw interactive Backpack, Item Inspector, and Self-Explanatory Crafting Overlay ([I]).
+//# Returns true if the player clicked the [X] Close button.
+bool survival_draw_inv_ui(pp_survival_t *sv, sea::ui_ctx_t *ui, i32 vp_w, i32 vp_h, u32 station_tier)
+{
+    if (!sv || !ui || !ui->cv || vp_w < 640 || vp_h < 430)
+    {
+        return false;
+    }
+
+    bool roomy = (vp_w >= 860 && vp_h >= 510);
+    i32 pw = roomy ? 836 : (vp_w - 16);
+    i32 ph = roomy ? 500 : (vp_h - 16);
+    i32 px = (vp_w - pw) / 2;
+    i32 py = (vp_h - ph) / 2;
+    sea::ui_panel(ui, px, py, pw, ph, 0xFF151A24, 0xFFD8C9A2);
+
+    /* Top header + explicit [X] Close button */
+    u8 hdr[96];
+    u8 *stn = (station_tier == KIT_STATION_STOVE) ? "KITCHEN STOVE (Cooking Ready)"
+            : ((station_tier == KIT_STATION_BENCH) ? "GARAGE WORKBENCH (Build/Rebuild Ready)"
+            : "POCKET KIT (Stand by Stove/Bench for more)");
+    u32 st_col = (station_tier == KIT_STATION_POCKET) ? 0xFFE6DEC6 : 0xFF88F0AA;
+    c::snprintf(&hdr[0], 96, "BACKPACK (%u/%u)  |  %s",
+                (u64)sea::kit_inv_used_slots(&sv->inv), (u64)sea::kit_inv_capacity(&sv->inv), stn);
+    sea::ui_text_clip(ui->cv, px + 14, py + 11, pw - 118, &hdr[0], st_col, 0xFF151A24, ui->gw);
+
+    if (sea::ui_button(ui, px + pw - 96, py + 7, 84, 24, "[X] Close", false, SEA_UI_COL_DANGER))
+    {
+        return true;
+    }
+
+    u32 cap = sea::kit_inv_capacity(&sv->inv);
+    if (sv->inv_sel_slot < 0 || sv->inv_sel_slot >= (i32)cap)
+    {
+        sv->inv_sel_slot = 0;
+    }
+
+    /* Left column: Backpack Grid + Selected Item Inspector */
+    i32 lx    = px + 14;
+    i32 lw    = roomy ? 356 : ((pw - 38) / 2);
+    i32 slotw = (lw - 12) / 4;
+    i32 sloth = (cap > 16 || !roomy) ? 42 : 48;
+    i32 sstep = sloth + 4;
+
+    sea::ui_text_clip(ui->cv, lx, py + 36, lw, "1. CLICK A SLOT TO INSPECT / USE / EQUIP:", 0xFFB8C6DC, 0xFF151A24, ui->gw);
+    i32 gy0 = py + 54;
+
+    for (u32 i = 0; i < cap; i++)
+    {
+        i32 col = (i32)(i % 4);
+        i32 row = (i32)(i / 4);
+        i32 sx  = lx + col * (slotw + 4);
+        i32 sy  = gy0 + row * sstep;
+        sea::item_inst_t *it = &sv->inv.grid[i];
+        u8 lbl[24];
+        i32 cnt = 0;
+        if (it->def_id != 0)
+        {
+            sea::item_def_t *d = sea::item_db_find(&sv->db, it->def_id);
+            c::snprintf(&lbl[0], 24, "%s", d ? &d->name[0] : "?");
+            cnt = (i32)it->count;
+        }
+        else
+        {
+            sea::_copy_str_n(&lbl[0], 24, "---");
+        }
+
+        bool is_sel = ((i32)i == sv->inv_sel_slot);
+        if (sea::ui_item_slot(ui, sx, sy, slotw, sloth, &lbl[0], cnt, is_sel))
+        {
+            sv->inv_sel_slot = (i32)i;
+            if (it->def_id != 0)
+            {
+                sea::item_def_t *sd = sea::item_db_find(&sv->db, it->def_id);
+                if (sd)
+                {
+                    u8 smsg[96];
+                    c::snprintf(&smsg[0], 96, "Selected: %s -- %s", &sd->name[0], _pps_item_hint(sd->id));
+                    sea::_copy_str_n(&sv->craft_status[0], 96, &smsg[0]);
+                    sv->craft_status_col = 0xFFD8E4F8;
+                }
+            }
+        }
+
+        /* Condition / ammo micro-badge at top-left of slot */
+        if (it->def_id != 0)
+        {
+            sea::item_def_t *sd = sea::item_db_find(&sv->db, it->def_id);
+            if (sd && (sd->flags & KIT_IFLAG_USES_COND) != 0)
+            {
+                u8 csub[20];
+                if (sd->category == KIT_CAT_FIREARM)
+                {
+                    if (it->jammed != 0)
+                    {
+                        c::snprintf(&csub[0], 20, "%u%% JAM", (u64)it->cond_pct);
+                    }
+                    else
+                    {
+                        c::snprintf(&csub[0], 20, "%u%% [%u]", (u64)it->cond_pct, (u64)it->loaded_ammo);
+                    }
+                }
+                else
+                {
+                    c::snprintf(&csub[0], 20, "%u%%", (u64)it->cond_pct);
+                }
+                u32 ccol = (it->jammed != 0 || it->cond_pct < 30) ? 0xFFFF7868 : 0xFFAAD8FF;
+                sea::ui_text_clip(ui->cv, sx + 4, sy + 2, slotw - 18, &csub[0], ccol, SEA_UI_COL_INPUT, ui->gw);
+            }
+        }
+    }
+
+    /* Selected Item Inspector Card below backpack grid */
+    i32 iy = py + ph - 196;
+    i32 ih = 132;
+    sea::ui_panel(ui, lx, iy, lw, ih, 0xFF1E2534, 0xFF6B85A8);
+
+    sea::item_inst_t *sel_it  = &sv->inv.grid[sv->inv_sel_slot];
+    sea::item_def_t  *sel_def = (sel_it->def_id != 0) ? sea::item_db_find(&sv->db, sel_it->def_id) : (sea::item_def_t *)(0);
+    if (sel_def)
+    {
+        u8 ititle[64];
+        if ((sel_def->flags & KIT_IFLAG_USES_COND) != 0)
+        {
+            if (sel_def->category == KIT_CAT_FIREARM)
+            {
+                c::snprintf(&ititle[0], 64, "%s  (%u%% Cond, %u/%u Rds)",
+                            &sel_def->name[0], (u64)sel_it->cond_pct, (u64)sel_it->loaded_ammo, (u64)sel_def->mag_cap);
+            }
+            else
+            {
+                c::snprintf(&ititle[0], 64, "%s  (%u%% Condition)", &sel_def->name[0], (u64)sel_it->cond_pct);
+            }
+        }
+        else
+        {
+            c::snprintf(&ititle[0], 64, "%s  (Qty: %u)", &sel_def->name[0], (u64)sel_it->count);
+        }
+        sea::ui_text_clip(ui->cv, lx + 10, iy + 8, lw - 20, &ititle[0], 0xFFFFF4D2, 0xFF1E2534, ui->gw);
+        sea::ui_text_clip(ui->cv, lx + 10, iy + 28, lw - 20, _pps_item_hint(sel_def->id), 0xFFB8CCE4, 0xFF1E2534, ui->gw);
+
+        i32 shb = (sv->inv.selected_hotbar >= 0 && sv->inv.selected_hotbar < KIT_HOTBAR_SLOTS)
+                ? sv->inv.selected_hotbar : 0;
+        u8 act_lbl[40];
+        bool act_ok = true;
+        u32  act_col = SEA_UI_COL_OK;
+        if (sel_def->category == KIT_CAT_CONSUMABLE)
+        {
+            sea::_copy_str_n(&act_lbl[0], 40, "USE / CONSUME NOW");
+        }
+        else if (sel_def->wear_slot > 0)
+        {
+            sea::_copy_str_n(&act_lbl[0], 40, "WEAR / EQUIP GEAR");
+            act_col = SEA_UI_COL_ACT;
+        }
+        else if (sel_def->category == KIT_CAT_MELEE || sel_def->category == KIT_CAT_FIREARM ||
+                 sel_def->category == KIT_CAT_TOOL)
+        {
+            c::snprintf(&act_lbl[0], 40, "BIND TO HOTBAR [%d]", (i64)(shb + 1));
+            act_col = SEA_UI_COL_ACT;
+        }
+        else
+        {
+            sea::_copy_str_n(&act_lbl[0], 40, "CRAFTING / AMMO SUPPLY");
+            act_ok  = false;
+            act_col = SEA_UI_COL_BTN;
+        }
+
+        i32 act_w = lw - 128;
+        if (sea::ui_button(ui, lx + 10, iy + 56, act_w, 30, &act_lbl[0], act_ok, act_col))
+        {
+            if (sel_def->category == KIT_CAT_CONSUMABLE)
+            {
+                if (survival_consume_slot(sv, (u32)sv->inv_sel_slot))
+                {
+                    u8 cm[80];
+                    c::snprintf(&cm[0], 80, "Used %s.", &sel_def->name[0]);
+                    _pps_set_craft_status(sv, &cm[0], 0xFF88F0AA);
+                }
+            }
+            else if (sel_def->wear_slot > 0)
+            {
+                if (sea::kit_inv_wear_from_grid(&sv->db, &sv->inv, (u32)sv->inv_sel_slot))
+                {
+                    if (sel_def->id == PP_ITEM_HEADLAMP)
+                    {
+                        sv->flashlight_bat = max_f32(sv->flashlight_bat, (f32)sv->inv.worn[KIT_WEAR_HEAD - 1].power_pct);
+                    }
+                    u8 wm[80];
+                    c::snprintf(&wm[0], 80, "Equipped %s!", &sel_def->name[0]);
+                    _pps_set_craft_status(sv, &wm[0], 0xFF88F0AA);
+                }
+                else
+                {
+                    _pps_set_craft_status(sv, "Need 1 empty slot to swap worn gear.", 0xFFFFA870);
+                }
+            }
+            else if (act_ok)
+            {
+                sea::kit_inv_set_hotbar(&sv->inv, (u32)shb, sv->inv_sel_slot);
+                u8 hm[80];
+                c::snprintf(&hm[0], 80, "Bound %s to Hotbar [%d]!", &sel_def->name[0], (i64)(shb + 1));
+                _pps_set_craft_status(sv, &hm[0], 0xFF88E4FF);
+            }
+            else
+            {
+                _pps_set_craft_status(sv, "Use this ingredient in Crafting (right) or [E]/[R] in world.", 0xFFFFD878);
+            }
+        }
+
+        if (sea::ui_button(ui, lx + lw - 110, iy + 56, 100, 30, "DROP", false, SEA_UI_COL_DANGER))
+        {
+            u8 dm[80];
+            c::snprintf(&dm[0], 80, "Dropped %s.", &sel_def->name[0]);
+            survival_drop_slot(sv, (u32)sv->inv_sel_slot);
+            _pps_set_craft_status(sv, &dm[0], 0xFFFF9880);
+        }
+
+        /* Worn gear summary line */
+        sea::item_def_t *pk_d = (sv->inv.worn[KIT_WEAR_PACK - 1].def_id != 0)
+                              ? sea::item_db_find(&sv->db, sv->inv.worn[KIT_WEAR_PACK - 1].def_id) : (sea::item_def_t *)(0);
+        sea::item_def_t *tr_d = (sv->inv.worn[KIT_WEAR_TORSO - 1].def_id != 0)
+                              ? sea::item_db_find(&sv->db, sv->inv.worn[KIT_WEAR_TORSO - 1].def_id) : (sea::item_def_t *)(0);
+        sea::item_def_t *hd_d = (sv->inv.worn[KIT_WEAR_HEAD - 1].def_id != 0)
+                              ? sea::item_db_find(&sv->db, sv->inv.worn[KIT_WEAR_HEAD - 1].def_id) : (sea::item_def_t *)(0);
+        u8 worn_buf[80];
+        c::snprintf(&worn_buf[0], 80, "Worn: %s | %s | %s",
+                    pk_d ? &pk_d->name[0] : "Std Pack",
+                    tr_d ? &tr_d->name[0] : "No Armor",
+                    hd_d ? &hd_d->name[0] : "No Headlamp");
+        sea::ui_text_clip(ui->cv, lx + 10, iy + 98, lw - 20, &worn_buf[0], 0xFF98B0CC, 0xFF1E2534, ui->gw);
+    }
+    else
+    {
+        sea::ui_text_clip(ui->cv, lx + 10, iy + 12, lw - 20, "Empty Backpack Slot", 0xFF8C98AE, 0xFF1E2534, ui->gw);
+        sea::ui_text_clip(ui->cv, lx + 10, iy + 36, lw - 20, "Scavenge houses, cars, and crates ([E]) for supplies.", 0xFFA4B2C8, 0xFF1E2534, ui->gw);
+        sea::ui_text_clip(ui->cv, lx + 10, iy + 58, lw - 20, "Select any filled slot above to Use, Equip, or Drop.", 0xFFA4B2C8, 0xFF1E2534, ui->gw);
+    }
+
+    /* Station legend box at bottom-left */
+    i32 tip_y = py + ph - 56;
+    sea::ui_panel(ui, lx, tip_y, lw, 44, 0xFF19202D, 0xFF42506A);
+    sea::ui_text_clip(ui->cv, lx + 8, tip_y + 5, lw - 16, "GREEN = Craft now | AMBER = Move to Stove/Bench", 0xFFE8C271, 0xFF19202D, ui->gw);
+    sea::ui_text_clip(ui->cv, lx + 8, tip_y + 23, lw - 16, "Keys [1-5] pick hotbar slot; [I] or [Esc] closes.", 0xFFB0C0D8, 0xFF19202D, ui->gw);
+
+    /* Right column: Self-Explanatory 2-Line Crafting & Repair Cards */
+    i32 rx = lx + lw + 12;
+    i32 rw = (px + pw - 14) - rx;
+    sea::ui_text_clip(ui->cv, rx, py + 36, rw, "2. CRAFT & REPAIR (CLICK ANY CARD):", 0xFFE8C271, 0xFF151A24, ui->gw);
+
+    i32 ry     = py + 54;
+    i32 card_h = roomy ? 38 : 34;
+    i32 card_s = card_h + 3;
+
+    for (u32 ri = 0; ri < sv->db.recipe_count; ri++)
+    {
+        sea::recipe_def_t *rec = &sv->db.recipes[ri];
+        i32 tgt = -1;
+        if (rec->target_category != 0)
+        {
+            u8  best_cond = 101;
+            i32 any_slot  = -1;
+            for (u32 si = 0; si < cap; si++)
+            {
+                sea::item_inst_t *sit = &sv->inv.grid[si];
+                if (sit->def_id == 0)
+                {
+                    continue;
+                }
+                sea::item_def_t *sd = sea::item_db_find(&sv->db, sit->def_id);
+                if (sd && sd->category == rec->target_category)
+                {
+                    if (any_slot < 0)
+                    {
+                        any_slot = (i32)si;
+                    }
+                    if (sit->cond_pct >= rec->min_cond_req &&
+                        sit->cond_pct <= rec->max_cond_req &&
+                        sit->cond_pct < best_cond)
+                    {
+                        best_cond = sit->cond_pct;
+                        tgt       = (i32)si;
+                    }
+                }
+            }
+            if (tgt < 0)
+            {
+                tgt = any_slot;
+            }
+        }
+
+        u8 req_buf[80];
+        u8 why_buf[96];
+        bool mats_ok    = false;
+        bool station_ok = false;
+        _pps_inspect_recipe(sv, rec, station_tier, tgt, &req_buf[0], 80, &why_buf[0], 96, &mats_ok, &station_ok);
+        bool ok = sea::kit_can_craft(&sv->db, &sv->inv, rec->id, station_tier, tgt);
+
+        bool hov = sea::ui_pt_in(ui->mx, ui->my, rx, ry, rw, card_h);
+        u32 cbg  = ok ? (hov ? 0xFF286C48 : 0xFF1D4F36)
+                 : ((mats_ok && !station_ok) ? (hov ? 0xFF5D461E : 0xFF473618)
+                 : (hov ? 0xFF283042 : 0xFF1D2330));
+        u32 cbdr = ok ? 0xFF70EE9E : ((mats_ok && !station_ok) ? 0xFFF0C45C : 0xFF3E4A60);
+        u32 tcol = ok ? 0xFFFFFFFF : ((mats_ok && !station_ok) ? 0xFFFFE4A0 : 0xFFB8C2D4);
+        u32 rcol = ok ? 0xFF9CF8BC : (mats_ok ? 0xFFFFD87A : 0xFFE89890);
+
+        c::canvas_fill_rect((u8 *)ui->cv, (u32)rx, (u32)ry, (u32)rw, (u32)card_h, cbg);
+        c::canvas_rect((u8 *)ui->cv, (u32)rx, (u32)ry, (u32)rw, (u32)card_h, cbdr);
+
+        u8 *badge = ok ? "[CRAFT]"
+                  : ((rec->station_tier == KIT_STATION_STOVE) ? "[STOVE]"
+                  : ((rec->station_tier == KIT_STATION_BENCH) ? "[BENCH]" : "[NEED]"));
+        u8 line1[64];
+        c::snprintf(&line1[0], 64, "%s %s", badge, &rec->name[0]);
+        sea::ui_text_clip(ui->cv, rx + 8, ry + 3, rw - 16, &line1[0], tcol, cbg, ui->gw);
+
+        u8 line2[88];
+        c::snprintf(&line2[0], 88, "Req: %s", &req_buf[0]);
+        sea::ui_text_clip(ui->cv, rx + 8, ry + (roomy ? 20 : 18), rw - 16, &line2[0], rcol, cbg, ui->gw);
+
+        if (ui->lmb_pressed && !ui->consumed && sea::ui_pt_in(ui->click_x, ui->click_y, rx, ry, rw, card_h))
+        {
+            ui->consumed = true;
+            if (ok)
+            {
+                if (sea::kit_craft(&sv->db, &sv->inv, rec->id, station_tier, tgt))
+                {
+                    u8 cm[80];
+                    c::snprintf(&cm[0], 80, "Crafted: %s! (Check Backpack)", &rec->name[0]);
+                    _pps_set_craft_status(sv, &cm[0], 0xFF88F4AA);
+                }
+                else
+                {
+                    _pps_set_craft_status(sv, "Backpack full! Drop an item on the left first.", 0xFFFFA078);
+                }
+            }
+            else
+            {
+                _pps_set_craft_status(sv, &why_buf[0], 0xFFFFC870);
+            }
+        }
+        ry = ry + card_s;
+    }
+
+    /* Bottom-right explicit 2-line wrapped status / error explanation bar (zero silent dead clicks!) */
+    sea::ui_panel(ui, rx, tip_y, rw, 44, 0xFF19202D, 0xFF6B85A8);
+    u8 *st_msg = (sv->craft_status[0] != 0) ? &sv->craft_status[0] : "Click a GREEN recipe above to craft.";
+    u32 st_fg  = (sv->craft_status_col != 0) ? sv->craft_status_col : 0xFFFFE8A0;
+    i32 mcols  = (rw - 16) / ((ui->gw >= 6) ? ui->gw : 8);
+    if (mcols < 16)
+    {
+        mcols = 16;
+    }
+    i32 slen = (i32)c::strlen(st_msg);
+    if (slen <= mcols)
+    {
+        sea::ui_text_clip(ui->cv, rx + 8, tip_y + 14, rw - 16, st_msg, st_fg, 0xFF19202D, ui->gw);
+    }
+    else
+    {
+        i32 brk = mcols;
+        while (brk > 10 && st_msg[brk] != ' ')
+        {
+            brk--;
+        }
+        if (brk <= 10)
+        {
+            brk = mcols;
+        }
+        u8 l1[64];
+        i32 c1 = (brk < 63) ? brk : 63;
+        c::memcpy(&l1[0], st_msg, (u64)c1);
+        l1[c1] = 0;
+        u8 *l2 = &st_msg[brk];
+        while (*l2 == ' ')
+        {
+            l2++;
+        }
+        sea::ui_text_clip(ui->cv, rx + 8, tip_y + 5, rw - 16, &l1[0], st_fg, 0xFF19202D, ui->gw);
+        sea::ui_text_clip(ui->cv, rx + 8, tip_y + 23, rw - 16, l2, st_fg, 0xFF19202D, ui->gw);
+    }
+
+    return false;
+}
+
+} // namespace pp
+
+#endif

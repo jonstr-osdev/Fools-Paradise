@@ -8,6 +8,8 @@
 *//*************************************************************************************/
 
 #include "sys/plug.h"
+#include "sys/hook.h"
+#include "lang/lang.h"
 #include "include/export.h"
 #include "task/task.h"
 #include "arch/pit.h"
@@ -23,7 +25,6 @@
 #include "dbg.h"
 
 static plug_desc_t    _plug_slots[PLUG_MAX_SLOTS];
-static plug_loader_fn _plug_loader = (0);
 static yield_lock_t   _plug_lock = { 0 };
 
 /* ---- Helpers ---- */
@@ -356,11 +357,6 @@ void plug_init(void)
     dbg_printf("PLUG: registry ready (%u slots)\r\n", PLUG_MAX_SLOTS);
 }
 
-void plug_set_loader(plug_loader_fn fn)
-{
-    _plug_loader = fn;
-}
-
 void plug_detach_for_task(uint64_t task_id)
 {
     if (task_id <= 1u)
@@ -399,7 +395,6 @@ int32_t plug_register(const plug_desc_t *desc)
     }
 
     bool incoming_loaded = _vt_has_code(&desc->vt);
-    bool is_sea_hooks = (strcmp(name, "__sea_game_hooks") == 0);
     task_t *me = task_current();
     bool is_ephemeral = (me && me->id > 1u);
 
@@ -431,7 +426,7 @@ int32_t plug_register(const plug_desc_t *desc)
     if (was_used)
     {
         _plug_purge_if_stale_locked(slot);
-        if (!is_sea_hooks && (slot->flags & PLUG_SLOT_LOADED))
+        if (slot->flags & PLUG_SLOT_LOADED)
         {
             if (!incoming_loaded || (slot->owner_task_id == 0u && is_ephemeral))
             {
@@ -470,6 +465,10 @@ int32_t plug_register(const plug_desc_t *desc)
     }
 
     yield_lock_release(&_plug_lock);
+    if (hook_active(HOOK_PLUG_REGISTER))
+    {
+        hook_emit(HOOK_PLUG_REGISTER, slot);
+    }
     return target_idx;
 }
 
@@ -599,7 +598,6 @@ int32_t plug_ensure_loaded(plug_desc_t *desc)
     }
 
     char path[PLUG_PATH_MAX];
-    plug_loader_fn loader = (0);
 
     yield_lock_acquire(&_plug_lock);
     if (!_is_registry_slot(desc) || !(desc->flags & PLUG_SLOT_USED))
@@ -618,15 +616,19 @@ int32_t plug_ensure_loaded(plug_desc_t *desc)
         return 0;
     }
 
-    if (!desc->source_path[0] || !_plug_loader)
+    if (!desc->source_path[0])
     {
         yield_lock_release(&_plug_lock);
         return -1;
     }
 
     _copy_str(path, sizeof(path), desc->source_path);
-    loader = _plug_loader;
     yield_lock_release(&_plug_lock);
+
+    if (hook_active(HOOK_PLUG_LOAD_BEGIN))
+    {
+        hook_emit(HOOK_PLUG_LOAD_BEGIN, desc);
+    }
 
     task_t *me = task_current();
     uint8_t prev_loading = me ? me->plug_loading : 0;
@@ -634,10 +636,15 @@ int32_t plug_ensure_loaded(plug_desc_t *desc)
     {
         me->plug_loading = 1;
     }
-    int rc = loader(path);
+    int rc = lang_compile_file(path, LANG_CF_SILENT);
     if (me)
     {
         me->plug_loading = prev_loading;
+    }
+
+    if (hook_active(HOOK_PLUG_LOAD_END))
+    {
+        hook_emit(HOOK_PLUG_LOAD_END, desc);
     }
 
     if (rc != 0)

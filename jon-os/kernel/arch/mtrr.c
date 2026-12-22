@@ -8,6 +8,7 @@
 
 #include "arch/mtrr.h"
 #include "arch/asm.h"
+#include "include/export.h"
 #include "mm/pmm.h"
 #include "stdlib/string.h"
 #include "dbg.h"
@@ -103,22 +104,14 @@ void mtrr_init(void)
                _vcnt, _wc_supported, _pat_supported);
 }
 
-static bool _pat_set_fb_wc(uint64_t fb_start, uint64_t fb_end)
+static uint32_t _pat_update_range_locked(uint64_t *pml4, uint64_t r_start, uint64_t r_end,
+                                         uint64_t set_large, uint64_t set_4k, bool *oom)
 {
-    if (!_pat_supported || fb_start >= fb_end || fb_end > PMM_MAX_PHYS_BYTES)
-    {
-        return false;
-    }
-
-    uint64_t cr3;
-    __asm__ volatile("mov %0, cr3" : "=r"(cr3));
-    uint64_t *pml4 = (uint64_t *)(uintptr_t)(cr3 & ~0xFFFULL);
-    /* Program PAT entry 4 (PAT=1, PCD=0, PWT=0) to WC (0x01). */
-    uint64_t pat_wc = (cpu_rdmsr(IA32_PAT_MSR) & ~(0xFFULL << 32)) | (0x01ULL << 32);
-    uint64_t flags = cpu_save_cli();
     uint32_t updated = 0;
+    uint64_t clear_large = PT_PWT | PT_PCD | PT_PAT_LARGE;
+    uint64_t clear_4k    = PT_PWT | PT_PCD | PT_PAT_4K;
 
-    for (uint64_t gb_base = (fb_start & ~0x3FFFFFFFULL); gb_base < fb_end; gb_base += 0x40000000ULL)
+    for (uint64_t gb_base = (r_start & ~0x3FFFFFFFULL); gb_base < r_end; gb_base += 0x40000000ULL)
     {
         uint64_t pml4e = pml4[(gb_base >> 39) & 0x1FFULL];
         if (!(pml4e & PT_PRESENT))
@@ -137,8 +130,8 @@ static bool _pat_set_fb_wc(uint64_t fb_start, uint64_t fb_end)
             uint64_t *new_pd = _pt_alloc_zero();
             if (!new_pd)
             {
-                cpu_restore_flags(flags);
-                return false;
+                *oom = true;
+                return 0;
             }
             uint64_t perm = pdpte & (PT_PRESENT | PT_RW | PT_USER | PT_PWT | PT_PCD | PT_NX | PT_PAT_LARGE);
             for (uint64_t i = 0; i < 512; i++)
@@ -149,9 +142,9 @@ static bool _pat_set_fb_wc(uint64_t fb_start, uint64_t fb_end)
         }
 
         uint64_t *pd = (uint64_t *)(uintptr_t)(pdpt[pdpt_idx] & PT_ADDR_MASK);
-        uint64_t ov_start = (fb_start > gb_base) ? fb_start : gb_base;
+        uint64_t ov_start = (r_start > gb_base) ? r_start : gb_base;
         uint64_t gb_end = gb_base + 0x40000000ULL;
-        uint64_t ov_end = (fb_end < gb_end) ? fb_end : gb_end;
+        uint64_t ov_end = (r_end < gb_end) ? r_end : gb_end;
         uint64_t mb_lo = (ov_start - gb_base) >> 21;
         uint64_t mb_hi = ((ov_end - 1ULL) - gb_base) >> 21;
 
@@ -164,9 +157,9 @@ static bool _pat_set_fb_wc(uint64_t fb_start, uint64_t fb_end)
             }
             uint64_t mb_base = gb_base + (m << 21);
             uint64_t mb_end = mb_base + 0x200000ULL;
-            if ((pde & PT_PS) && mb_base >= fb_start && mb_end <= fb_end)
+            if ((pde & PT_PS) && mb_base >= r_start && mb_end <= r_end)
             {
-                pd[m] = (pde & ~(PT_PWT | PT_PCD)) | PT_PAT_LARGE;
+                pd[m] = (pde & ~clear_large) | set_large;
                 updated++;
                 continue;
             }
@@ -175,17 +168,17 @@ static bool _pat_set_fb_wc(uint64_t fb_start, uint64_t fb_end)
                 uint64_t *new_pt = _pt_alloc_zero();
                 if (!new_pt)
                 {
-                    cpu_restore_flags(flags);
-                    return false;
+                    *oom = true;
+                    return 0;
                 }
                 uint64_t perm = pde & (PT_PRESENT | PT_RW | PT_USER | PT_PWT | PT_PCD | PT_NX);
                 uint64_t old_pat = (pde & PT_PAT_LARGE) ? PT_PAT_4K : 0;
                 for (uint64_t k = 0; k < 512; k++)
                 {
                     uint64_t pg = mb_base + (k << 12);
-                    if (pg >= fb_start && pg < fb_end)
+                    if (pg >= r_start && pg < r_end)
                     {
-                        new_pt[k] = pg | (perm & ~(PT_PWT | PT_PCD)) | PT_PAT_4K;
+                        new_pt[k] = pg | (perm & ~(PT_PWT | PT_PCD)) | set_4k;
                         updated++;
                     }
                     else
@@ -204,14 +197,33 @@ static bool _pat_set_fb_wc(uint64_t fb_start, uint64_t fb_end)
             {
                 if (pt[k] & PT_PRESENT)
                 {
-                    pt[k] = (pt[k] & ~(PT_PWT | PT_PCD)) | PT_PAT_4K;
+                    pt[k] = (pt[k] & ~clear_4k) | set_4k;
                     updated++;
                 }
             }
         }
     }
 
-    if (updated == 0)
+    return updated;
+}
+
+static bool _pat_set_fb_wc(uint64_t fb_start, uint64_t fb_end)
+{
+    if (!_pat_supported || fb_start >= fb_end || fb_end > PMM_MAX_PHYS_BYTES)
+    {
+        return false;
+    }
+
+    uint64_t cr3;
+    __asm__ volatile("mov %0, cr3" : "=r"(cr3));
+    uint64_t *pml4 = (uint64_t *)(uintptr_t)(cr3 & ~0xFFFULL);
+    /* Program PAT entry 4 (PAT=1, PCD=0, PWT=0) to WC (0x01). */
+    uint64_t pat_wc = (cpu_rdmsr(IA32_PAT_MSR) & ~(0xFFULL << 32)) | (0x01ULL << 32);
+    uint64_t flags = cpu_save_cli();
+    bool oom = false;
+    uint32_t updated = _pat_update_range_locked(pml4, fb_start, fb_end,
+                                                PT_PAT_LARGE, PT_PAT_4K, &oom);
+    if (oom || updated == 0)
     {
         cpu_restore_flags(flags);
         return false;
@@ -232,6 +244,40 @@ static bool _pat_set_fb_wc(uint64_t fb_start, uint64_t fb_end)
     dbg_serial("\r\n");
     return true;
 }
+
+bool mtrr_set_uc(uint64_t phys_base, uint64_t size)
+{
+    if (phys_base == 0 || size == 0 || phys_base + size < phys_base)
+    {
+        return false;
+    }
+    uint64_t r_start = phys_base & ~0xFFFULL;
+    uint64_t r_end   = (phys_base + size + 0xFFFULL) & ~0xFFFULL;
+    if (r_start == 0 || r_end <= r_start || r_end > PMM_MAX_PHYS_BYTES)
+    {
+        return false;
+    }
+
+    uint64_t cr3;
+    __asm__ volatile("mov %0, cr3" : "=r"(cr3));
+    uint64_t *pml4 = (uint64_t *)(uintptr_t)(cr3 & ~0xFFFULL);
+    uint64_t flags = cpu_save_cli();
+    bool oom = false;
+    /* Architectural UC: PAT=0, PCD=1, PWT=1 (PAT index 3). */
+    uint32_t updated = _pat_update_range_locked(pml4, r_start, r_end,
+                                                PT_PCD | PT_PWT, PT_PCD | PT_PWT, &oom);
+    if (oom || updated == 0)
+    {
+        cpu_restore_flags(flags);
+        return false;
+    }
+
+    cpu_wbinvd();
+    __asm__ volatile("mov cr3, %0" :: "r"(cr3) : "memory");
+    cpu_restore_flags(flags);
+    return true;
+}
+MOSL_EXPORT_SIG(mtrr_set_uc, "bool mtrr_set_uc(u64 phys_base, u64 size)");
 
 static void _mtrr_program_slots(void)
 {

@@ -1,0 +1,476 @@
+/*************************************************************************************//*
+/
+/  Sea 3D Hybrid Cutscene Director (Hard Cuts + Catmull-Rom Glides + Playable Beats)
+/   - Reuses _gfx_catmull_rom() and _gfx_lerp_angle() from /lib/gfx/camera_path.mosl
+/     directly onto sea's gfx_camera_f32_t (zero spline duplication!)
+/   - Fixed-capacity shot array (SEA_CUT_MAX_SHOTS = 24), zero runtime heap allocation
+/   - Supports per-shot sky crack / eclipse overrides, Bayer dither spread overrides,
+/     title captions, automatic Formant TTS + Zelda dialogue triggers, and playable
+/     first-person micro-beats that advance cleanly via cutscene_complete_goal()
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_SEA_CUTSCENE
+#define MOSL_SEA_CUTSCENE
+
+#include "/lib/c/all.mosl"
+#include "/lib/math.mosl"
+#include "/lib/gfx/camera_path.mosl"
+#include "/lib/sea/sky.mosl"
+#include "/lib/sea/dialogue.mosl"
+
+#define SEA_CUT_MAX_SHOTS   24
+#define SEA_CUT_STATIC      0  /* hard cut to fixed pose */
+#define SEA_CUT_GLIDE       1  /* smooth Catmull-Rom / ease move from p0 -> p1 */
+#define SEA_CUT_PLAYABLE    2  /* hands FPS control to player until goal met or timeout */
+
+namespace sea
+{
+
+struct cut_shot_t
+{
+    u32        kind;
+    f32        duration;
+    vec3_f32_t p0;
+    f32        yaw0;
+    f32        pitch0;
+    vec3_f32_t p1;
+    f32        yaw1;
+    f32        pitch1;
+    f32        sun_crack;              /* < 0.0f = keep current */
+    f32        eclipse_factor;         /* < 0.0f = keep current */
+    i32        dither_spread_override; /* < 0 = keep current */
+    u8         title_text[64];
+    u8         speaker_name[32];
+    u8         tts_line[160];
+    u32        tts_voice;
+    u32        playable_goal_tag;
+};
+
+struct cutscene_t
+{
+    cut_shot_t shots[SEA_CUT_MAX_SHOTS];
+    u32        shot_count;
+    u32        cur_shot;
+    f32        shot_t;
+    bool       active;
+    bool       shot_entered;
+    bool       playable_goal_met;
+    u8         _pad;
+    u8         active_title[64];
+};
+
+/* ---- Lifecycle & Shot Authoring ---- */
+
+//# Initialize an empty cutscene director.
+void cutscene_init(cutscene_t *cut)
+{
+    if (!cut)
+    {
+        return;
+    }
+    c::memset((u8 *)cut, 0, sizeof(cutscene_t));
+}
+
+//# Clear all queued shots and stop playback.
+void cutscene_clear(cutscene_t *cut)
+{
+    cutscene_init(cut);
+}
+
+//# Append a custom cut_shot_t (up to SEA_CUT_MAX_SHOTS = 24).
+bool cutscene_add_shot(cutscene_t *cut, cut_shot_t *shot)
+{
+    if (!cut || !shot || cut->shot_count >= SEA_CUT_MAX_SHOTS)
+    {
+        return false;
+    }
+    cut->shots[cut->shot_count++] = *shot;
+    return true;
+}
+
+void _cut_copy_str(u8 *dst, u32 cap, u8 *src)
+{
+    c::memset(dst, 0, cap);
+    if (src && src[0] != 0)
+    {
+        c::strncpy(dst, src, cap - 1);
+    }
+}
+
+//# Append a static hard-cut camera shot.
+bool cutscene_add_static(cutscene_t *cut, f32 duration,
+                         vec3_f32_t pos, f32 yaw, f32 pitch,
+                         u8 *title = "", u8 *speaker = "", u8 *tts_line = "",
+                         u32 tts_voice = SEA_TTS_VOICE_UNCANNY,
+                         f32 sun_crack = -1.0f, f32 eclipse = -1.0f,
+                         i32 dither_spread = -1)
+{
+    if (!cut || cut->shot_count >= SEA_CUT_MAX_SHOTS)
+    {
+        return false;
+    }
+    cut_shot_t s;
+    c::memset((u8 *)&s, 0, sizeof(cut_shot_t));
+    s.kind                   = SEA_CUT_STATIC;
+    s.duration               = (duration > 0.05f) ? duration : 0.5f;
+    s.p0                     = pos;
+    s.yaw0                   = yaw;
+    s.pitch0                 = pitch;
+    s.p1                     = pos;
+    s.yaw1                   = yaw;
+    s.pitch1                 = pitch;
+    s.sun_crack              = sun_crack;
+    s.eclipse_factor         = eclipse;
+    s.dither_spread_override = dither_spread;
+    s.tts_voice              = tts_voice;
+    _cut_copy_str(&s.title_text[0], 64, title);
+    _cut_copy_str(&s.speaker_name[0], 32, speaker);
+    _cut_copy_str(&s.tts_line[0], 160, tts_line);
+    return cutscene_add_shot(cut, &s);
+}
+
+//# Append a smooth Catmull-Rom / shortest-arc glide shot from (p0, yaw0, pitch0) to (p1, yaw1, pitch1).
+bool cutscene_add_glide(cutscene_t *cut, f32 duration,
+                        vec3_f32_t p0, f32 yaw0, f32 pitch0,
+                        vec3_f32_t p1, f32 yaw1, f32 pitch1,
+                        u8 *title = "", u8 *speaker = "", u8 *tts_line = "",
+                        u32 tts_voice = SEA_TTS_VOICE_UNCANNY,
+                        f32 sun_crack = -1.0f, f32 eclipse = -1.0f,
+                        i32 dither_spread = -1)
+{
+    if (!cut || cut->shot_count >= SEA_CUT_MAX_SHOTS)
+    {
+        return false;
+    }
+    cut_shot_t s;
+    c::memset((u8 *)&s, 0, sizeof(cut_shot_t));
+    s.kind                   = SEA_CUT_GLIDE;
+    s.duration               = (duration > 0.05f) ? duration : 1.0f;
+    s.p0                     = p0;
+    s.yaw0                   = yaw0;
+    s.pitch0                 = pitch0;
+    s.p1                     = p1;
+    s.yaw1                   = yaw1;
+    s.pitch1                 = pitch1;
+    s.sun_crack              = sun_crack;
+    s.eclipse_factor         = eclipse;
+    s.dither_spread_override = dither_spread;
+    s.tts_voice              = tts_voice;
+    _cut_copy_str(&s.title_text[0], 64, title);
+    _cut_copy_str(&s.speaker_name[0], 32, speaker);
+    _cut_copy_str(&s.tts_line[0], 160, tts_line);
+    return cutscene_add_shot(cut, &s);
+}
+
+//# Append a playable micro-beat shot that hands FPS control to the player until cutscene_complete_goal().
+bool cutscene_add_playable(cutscene_t *cut, u32 goal_tag, f32 max_duration,
+                           vec3_f32_t start_pos, f32 yaw, f32 pitch,
+                           u8 *title = "", u8 *speaker = "", u8 *tts_line = "",
+                           u32 tts_voice = SEA_TTS_VOICE_UNCANNY,
+                           f32 sun_crack = -1.0f, f32 eclipse = -1.0f,
+                           i32 dither_spread = -1)
+{
+    if (!cut || cut->shot_count >= SEA_CUT_MAX_SHOTS)
+    {
+        return false;
+    }
+    cut_shot_t s;
+    c::memset((u8 *)&s, 0, sizeof(cut_shot_t));
+    s.kind                   = SEA_CUT_PLAYABLE;
+    s.duration               = max_duration; /* <= 0.0f means wait indefinitely for goal_tag */
+    s.p0                     = start_pos;
+    s.yaw0                   = yaw;
+    s.pitch0                 = pitch;
+    s.p1                     = start_pos;
+    s.yaw1                   = yaw;
+    s.pitch1                 = pitch;
+    s.sun_crack              = sun_crack;
+    s.eclipse_factor         = eclipse;
+    s.dither_spread_override = dither_spread;
+    s.tts_voice              = tts_voice;
+    s.playable_goal_tag      = goal_tag;
+    _cut_copy_str(&s.title_text[0], 64, title);
+    _cut_copy_str(&s.speaker_name[0], 32, speaker);
+    _cut_copy_str(&s.tts_line[0], 160, tts_line);
+    return cutscene_add_shot(cut, &s);
+}
+
+/* ---- Playback Control ---- */
+
+//# Start cutscene playback from shot 0.
+void cutscene_start(cutscene_t *cut)
+{
+    if (!cut || cut->shot_count == 0)
+    {
+        return;
+    }
+    cut->cur_shot          = 0;
+    cut->shot_t            = 0.0f;
+    cut->active            = true;
+    cut->shot_entered      = false;
+    cut->playable_goal_met = false;
+    cut->active_title[0]   = 0;
+}
+
+//# Stop cutscene playback immediately.
+void cutscene_stop(cutscene_t *cut)
+{
+    if (!cut)
+    {
+        return;
+    }
+    cut->active          = false;
+    cut->active_title[0] = 0;
+}
+
+//# Advance immediately to the next shot (or end playback after the final shot).
+void cutscene_skip_shot(cutscene_t *cut)
+{
+    if (!cut || !cut->active)
+    {
+        return;
+    }
+    cut->cur_shot++;
+    cut->shot_t            = 0.0f;
+    cut->shot_entered      = false;
+    cut->playable_goal_met = false;
+    if (cut->cur_shot >= cut->shot_count)
+    {
+        cut->active          = false;
+        cut->active_title[0] = 0;
+    }
+}
+
+//# Return true when the cutscene is active AND currently in a SEA_CUT_PLAYABLE micro-beat.
+bool cutscene_is_playable(cutscene_t *cut)
+{
+    if (!cut || !cut->active || cut->cur_shot >= cut->shot_count)
+    {
+        return false;
+    }
+    return (cut->shots[cut->cur_shot].kind == SEA_CUT_PLAYABLE);
+}
+
+//# Return the playable_goal_tag of the active playable shot (or 0 if not in a playable shot).
+u32 cutscene_current_goal(cutscene_t *cut)
+{
+    if (!cutscene_is_playable(cut))
+    {
+        return 0;
+    }
+    return cut->shots[cut->cur_shot].playable_goal_tag;
+}
+
+//# Signal that the player fulfilled a playable micro-beat goal_tag (0 matches any playable shot).
+void cutscene_complete_goal(cutscene_t *cut, u32 goal_tag)
+{
+    if (!cutscene_is_playable(cut))
+    {
+        return;
+    }
+    u32 cur_tag = cut->shots[cut->cur_shot].playable_goal_tag;
+    if (goal_tag == 0 || goal_tag == cur_tag)
+    {
+        cut->playable_goal_met = true;
+    }
+}
+
+/* ---- Per-Frame Update & Cinematic Overlay ---- */
+
+void _cut_apply_pose(gfx_camera_f32_t *cam, vec3_f32_t pos, f32 yaw, f32 pitch)
+{
+    if (!cam)
+    {
+        return;
+    }
+    cam->pos   = pos;
+    cam->yaw   = yaw;
+    cam->pitch = pitch;
+    gfx_camera_f32_update_vectors(cam);
+}
+
+//# Advance active cutscene by dt, driving cam (for STATIC/GLIDE), sky overrides, dither spread, and dialogue/TTS.
+//# Returns true while the cutscene remains active, false once complete.
+bool cutscene_update(cutscene_t *cut, f32 dt, gfx_camera_f32_t *cam,
+                     sky_state_t *sky = (sky_state_t *)(0),
+                     renderer_t *r = (renderer_t *)(0),
+                     dialogue_t *dlg = (dialogue_t *)(0),
+                     aot_mixer_t *mixer = (aot_mixer_t *)(0),
+                     u8 *player_name = "")
+{
+    if (!cut || !cut->active)
+    {
+        return false;
+    }
+    if (cut->cur_shot >= cut->shot_count)
+    {
+        cut->active = false;
+        return false;
+    }
+
+    cut_shot_t *sh = &cut->shots[cut->cur_shot];
+
+    /* One-shot entry triggers */
+    if (!cut->shot_entered)
+    {
+        cut->shot_entered      = true;
+        cut->shot_t            = 0.0f;
+        cut->playable_goal_met = false;
+        _cut_copy_str(&cut->active_title[0], 64, &sh->title_text[0]);
+
+        if (sky)
+        {
+            if (sh->sun_crack >= 0.0f)
+            {
+                sky->sun_crack_amount = clamp_f32(sh->sun_crack, 0.0f, 1.0f);
+            }
+            if (sh->eclipse_factor >= 0.0f)
+            {
+                sky->eclipse_factor = clamp_f32(sh->eclipse_factor, 0.0f, 1.0f);
+            }
+        }
+        if (r && sh->dither_spread_override >= 0)
+        {
+            r->dither_spread = sh->dither_spread_override;
+        }
+        if (sh->tts_line[0] != 0)
+        {
+            tts_params_t tp = tts_params_default(sh->tts_voice);
+            if (dlg)
+            {
+                dialogue_show(dlg, mixer, &sh->speaker_name[0], &sh->tts_line[0], player_name, &tp);
+            }
+            else if (mixer)
+            {
+                tts_speak(mixer, &sh->tts_line[0], &tp, 210, 0, (aot_sound_t *)(0));
+            }
+        }
+        if (sh->kind == SEA_CUT_PLAYABLE || sh->kind == SEA_CUT_STATIC)
+        {
+            _cut_apply_pose(cam, sh->p0, sh->yaw0, sh->pitch0);
+        }
+    }
+
+    if (dt > 0.0f)
+    {
+        cut->shot_t = cut->shot_t + dt;
+    }
+
+    /* Drive camera according to shot kind */
+    if (sh->kind == SEA_CUT_STATIC)
+    {
+        _cut_apply_pose(cam, sh->p0, sh->yaw0, sh->pitch0);
+        if (cut->shot_t >= sh->duration)
+        {
+            cutscene_skip_shot(cut);
+        }
+    }
+    else if (sh->kind == SEA_CUT_GLIDE)
+    {
+        f32 u = (sh->duration > 0.001f) ? clamp_f32(cut->shot_t / sh->duration, 0.0f, 1.0f) : 1.0f;
+        /* Smooth S-curve timing fed into canonical _gfx_catmull_rom & _gfx_lerp_angle */
+        f64 t = (f64)(u * u * (3.0f - 2.0f * u));
+
+        vec3_f32_t pre  = sh->p0;
+        vec3_f32_t post = sh->p1;
+        if (cut->cur_shot > 0 && cut->shots[cut->cur_shot - 1].kind == SEA_CUT_GLIDE)
+        {
+            vec3_f32_t gap0 = vec3_f32_sub(cut->shots[cut->cur_shot - 1].p1, sh->p0);
+            if (vec3_f32_length_sq(gap0) < 1.0f)
+            {
+                pre = cut->shots[cut->cur_shot - 1].p0;
+            }
+        }
+        if (cut->cur_shot + 1 < cut->shot_count && cut->shots[cut->cur_shot + 1].kind == SEA_CUT_GLIDE)
+        {
+            vec3_f32_t gap1 = vec3_f32_sub(cut->shots[cut->cur_shot + 1].p0, sh->p1);
+            if (vec3_f32_length_sq(gap1) < 1.0f)
+            {
+                post = cut->shots[cut->cur_shot + 1].p1;
+            }
+        }
+
+        vec3_f32_t pos;
+        pos.x = (f32)_gfx_catmull_rom((f64)pre.x, (f64)sh->p0.x, (f64)sh->p1.x, (f64)post.x, t);
+        pos.y = (f32)_gfx_catmull_rom((f64)pre.y, (f64)sh->p0.y, (f64)sh->p1.y, (f64)post.y, t);
+        pos.z = (f32)_gfx_catmull_rom((f64)pre.z, (f64)sh->p0.z, (f64)sh->p1.z, (f64)post.z, t);
+
+        f32 yaw   = (f32)_gfx_lerp_angle((f64)sh->yaw0,   (f64)sh->yaw1,   t);
+        f32 pitch = (f32)_gfx_lerp_angle((f64)sh->pitch0, (f64)sh->pitch1, t);
+        _cut_apply_pose(cam, pos, yaw, pitch);
+
+        if (cut->shot_t >= sh->duration)
+        {
+            cutscene_skip_shot(cut);
+        }
+    }
+    else if (sh->kind == SEA_CUT_PLAYABLE)
+    {
+        bool timed_out = (sh->duration > 0.0f && cut->shot_t >= sh->duration);
+        if (cut->playable_goal_met || timed_out)
+        {
+            cutscene_skip_shot(cut);
+        }
+    }
+
+    return cut->active;
+}
+
+//# Draw subtle cinematic letterbox bars (during non-playable shots) and optional title caption onto cv.
+void cutscene_draw_overlay(cutscene_t *cut, canvas_t *cv)
+{
+    if (!cut || !cut->active || !cv || cv->w < 160 || cv->h < 120)
+    {
+        return;
+    }
+
+    u32 gw = c::font_cell_w();
+    u32 gh = c::font_cell_h();
+    if (gw < 8)
+    {
+        gw = 8;
+    }
+    if (gh < 12)
+    {
+        gh = 16;
+    }
+
+    bool playable = cutscene_is_playable(cut);
+    if (!playable)
+    {
+        u32 bar_h = (u32)cv->h / 11;
+        if (bar_h < 22)
+        {
+            bar_h = 22;
+        }
+        if (bar_h > 56)
+        {
+            bar_h = 56;
+        }
+        c::canvas_fill_rect((u8 *)cv, 0, 0, (u32)cv->w, bar_h, 0xFF0A0A10);
+        c::canvas_fill_rect((u8 *)cv, 0, (u32)cv->h - bar_h, (u32)cv->w, bar_h, 0xFF0A0A10);
+    }
+
+    if (cut->active_title[0] != 0)
+    {
+        u32 tlen = (u32)c::strlen(&cut->active_title[0]);
+        u32 tw   = tlen * gw;
+        u32 tx   = ((u32)cv->w > tw + 16) ? (((u32)cv->w - tw) >> 1) : 8;
+        u32 ty   = playable ? (gh + 14) : 10;
+        if (playable)
+        {
+            c::canvas_fill_rect((u8 *)cv, (tx >= 8) ? (tx - 8) : 0, ty - 3, tw + 16, gh + 6, 0xFF141822);
+            c::canvas_rect((u8 *)cv, (tx >= 8) ? (tx - 8) : 0, ty - 3, tw + 16, gh + 6, 0xFFD9C9A0);
+            c::canvas_text_px((u8 *)cv, tx, ty, &cut->active_title[0], 0xFFFFF6DC, 0xFF141822);
+        }
+        else
+        {
+            c::canvas_text_px((u8 *)cv, tx, ty, &cut->active_title[0], 0xFFFFF6DC, 0xFF0A0A10);
+        }
+    }
+}
+
+} // namespace sea
+
+#endif

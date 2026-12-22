@@ -407,8 +407,13 @@ $KERN_C = @(
     "ui/ui_popup.c",
     "ui/ui_file_browser.c",
     "ui/ui_menubar.c",
+    "sys/hook.c",
     "sys/plug.c",
-    "dbg/debugger.c"
+    "dbg/debugger.c",
+    "codec/codec_zlib.c",
+    "codec/codec_img.c",
+    "codec/codec_audio.c",
+    "gfx/sw_pbr_span.c"
 )
 
 # --- helpers ---------------------------------------------------------------------
@@ -470,6 +475,25 @@ function Get-QemuAudioArgs {
         return @()
     }
     return @("-audiodev", "$audioBackend,id=snd0", "-device", "intel-hda", "-device", "hda-output,audiodev=snd0")
+}
+
+function Get-QemuDisplayArgs {
+    $disp = $env:JONOS_DISPLAY
+    if (-not $disp -and $IsWindowsHost) {
+        $disp = "sdl"
+    }
+    if (-not $disp) {
+        return @()
+    }
+    return @("-display", $disp)
+}
+
+function Get-QemuWhpxSmp {
+    if ($env:JONOS_SMP) {
+        return [string]([Math]::Max(1, [int]$env:JONOS_SMP))
+    }
+    $cores = [Math]::Min(6, [Math]::Max(2, [int]([Environment]::ProcessorCount / 2)))
+    return [string]$cores
 }
 
 function Invoke-Tool {
@@ -1137,7 +1161,7 @@ function Do-Build {
         {
             $compileFlags = $CFLAGS_STDIO
         }
-        if ($cFile -eq "stdlib/memcpy_sse2.c")
+        if ($cFile -eq "stdlib/memcpy_sse2.c" -or $cFile -like "codec/*" -or $cFile -like "gfx/*")
         {
             $compileFlags = $CFLAGS_SSE2
         }
@@ -1414,7 +1438,7 @@ function Do-Update {
         {
             $compileFlags = $CFLAGS_STDIO
         }
-        if ($cFile -eq "stdlib/memcpy_sse2.c")
+        if ($cFile -eq "stdlib/memcpy_sse2.c" -or $cFile -like "codec/*" -or $cFile -like "gfx/*")
         {
             $compileFlags = $CFLAGS_SSE2
         }
@@ -1527,7 +1551,7 @@ function Do-Run {
         "-device", "qemu-xhci,id=xhci",
         "-device", "usb-mouse,bus=xhci.0",
         "-device", "usb-kbd,bus=xhci.0"
-    ) + (Get-QemuAudioArgs)
+    ) + (Get-QemuDisplayArgs) + (Get-QemuAudioArgs)
 
     if ($LogToFile) {
         Ensure-LogDir
@@ -1806,7 +1830,7 @@ function Test-HostSubsystems {
 
     $binary = Join-Path $env:TEMP ("jonos-host-{0}.exe" -f [Guid]::NewGuid().ToString('N'))
     try {
-        foreach ($name in 'fpfs_storage', 'heap_growth') {
+        foreach ($name in 'fpfs_storage', 'heap_growth', 'codec') {
             $source = Join-Path $ROOT "tests/host/${name}_test.c"
             Invoke-Tool "clang(host $name)" $CC @(
                 "-std=c11", "-O0", "-Wall", "-Wextra", "-Werror", "-fno-builtin",
@@ -1933,15 +1957,15 @@ function Do-RunWhpx {
         "-drive", "format=raw,file=$diskPath,index=0,if=ide",
         "-vga", "std",
         "-m", "4G",
-        "-accel", "whpx",
-        "-cpu", "max",
-        "-smp", "2",
+        "-accel", "whpx,kernel-irqchip=off",
+        "-cpu", "Haswell",
+        "-smp", (Get-QemuWhpxSmp),
         "-no-reboot",
         "-no-shutdown",
         "-device", "qemu-xhci,id=xhci",
         "-device", "usb-mouse,bus=xhci.0",
         "-device", "usb-kbd,bus=xhci.0"
-    ) + (Get-QemuAudioArgs)
+    ) + (Get-QemuDisplayArgs) + (Get-QemuAudioArgs)
 
     if ($LogToFile) {
         Ensure-LogDir
@@ -2133,15 +2157,15 @@ function Do-RunGrubWhpx {
         "-drive", "format=raw,file=$diskImg,index=0,if=ide",
         "-vga", "std",
         "-m", "4G",
-        "-accel", "whpx",
-        "-cpu", "qemu64",
-        "-smp", "4",
+        "-accel", "whpx,kernel-irqchip=off",
+        "-cpu", "Haswell",
+        "-smp", (Get-QemuWhpxSmp),
         "-no-reboot",
         "-no-shutdown",
         "-device", "qemu-xhci,id=xhci",
         "-device", "usb-mouse,bus=xhci.0",
         "-device", "usb-kbd,bus=xhci.0"
-    ) + (Get-QemuAudioArgs)
+    ) + (Get-QemuDisplayArgs) + (Get-QemuAudioArgs)
 
     if ($LogToFile) {
         Ensure-LogDir

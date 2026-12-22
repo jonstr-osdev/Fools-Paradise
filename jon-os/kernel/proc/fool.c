@@ -13,6 +13,7 @@
 
 #include "proc/fool.h"
 #include "sys/plug.h"
+#include "sys/hook.h"
 #include "proc/paradise.h"
 #include "arch/asm.h"
 #include "task/task.h"
@@ -226,83 +227,11 @@ static char *fool_read_file(const char *tag, const char *path, u32 *out_size)
 }
 
 /* Load and compile a source file from FPFS into the current task's symbol table.
-   Returns 0 on success, -1 on error. Compiled symbols persist for future use. */
-static int load(const char *path)
+   Pass verbose=1 for live CLI compile progress. Returns 0 on success, -1 on error. */
+static int load(const char *path, int verbose)
 {
-    u32 sz = 0;
-    char *buf = fool_read_file("load", path, &sz);
-    if (!buf)
-    {
-        return -1;
-    }
-
-    dbg_printf("LOAD: compiling '%s' (%u bytes)\r\n", path, sz);
-
-    i32 rc = compiler_entry(task_current(), buf, (char *)path);
-    free(buf);
-
-    if (rc < 0)
-    {
-        cprintf(COL_RED, "load: FAILED '%s'\n", path);
-        return -1;
-    }
-
-    cprintf(COL_GREEN, "load: OK '%s'\n", path);
-    return 0;
-}
-
-/* Quiet plugin lazy-loader: compiles a plugin from FPFS without writing cprintf
-   text onto whichever GUI window canvas happens to be active. */
-static int plug_load_silent(const char *path)
-{
-    if (!path || !path[0])
-    {
-        dbg_printf("PLUG: load failed (empty path)\r\n");
-        return -1;
-    }
-
-    fpfs_dirent_t ent;
-    task_t *me = task_current();
-    uint32_t cwd_lba = me ? me->cwd_lba : 0;
-    uint32_t cwd_secs = me ? me->cwd_secs : 0;
-    if (fpfs_resolve_path(path, cwd_lba, cwd_secs, &ent) < 0)
-    {
-        dbg_printf("PLUG: '%s' not found\r\n", path);
-        return -1;
-    }
-    if ((ent.flags & FPFS_FLAG_DIR) || ent.size == 0)
-    {
-        dbg_printf("PLUG: bad file '%s' (size=%u)\r\n", path, ent.size);
-        return -1;
-    }
-
-    char *buf = malloc(ent.size + 1);
-    if (!buf)
-    {
-        dbg_printf("PLUG: OOM loading '%s'\r\n", path);
-        return -1;
-    }
-
-    if (fpfs_read(&ent, buf, ent.size) < 0)
-    {
-        free(buf);
-        dbg_printf("PLUG: read error '%s'\r\n", path);
-        return -1;
-    }
-
-    buf[ent.size] = '\0';
-    dbg_printf("PLUG: compiling '%s' (%u bytes)\r\n", path, ent.size);
-    i32 rc = compiler_entry(me, buf, (char *)path);
-    free(buf);
-
-    if (rc < 0)
-    {
-        dbg_printf("PLUG: FAILED '%s'\r\n", path);
-        return -1;
-    }
-
-    dbg_printf("PLUG: OK '%s'\r\n", path);
-    return 0;
+    u32 flags = LANG_CF_BANNER | (verbose ? LANG_CF_VERBOSE : 0u);
+    return (int)lang_compile_file(path, flags);
 }
 
 /* ---- MOSL-facing game loop primitives ---- */
@@ -1103,7 +1032,7 @@ MOSL_EXPORT_SIG(serial_hex64,       "(u64 v) -> U0");
 MOSL_EXPORT_SIG(tprintf,            "(str fmt, ...) -> U0");
 MOSL_EXPORT_SIG(sym_list,           "() -> U0");
 MOSL_EXPORT_SIG(forget,             "(str name) -> U0");
-MOSL_EXPORT_SIG(load,               "(str path) -> i32");
+MOSL_EXPORT_SIG(load,               "(str path, i32 verbose = 0) -> i32");
 MOSL_EXPORT_NAMED("run", fool_run,  "(str file, str args = \"\") -> U0");
 MOSL_EXPORT_SIG(fool_reset,         "() -> U0");
 MOSL_EXPORT_SIG(ev_poll,            "(ptr buf) -> i32");
@@ -1184,10 +1113,17 @@ static char _draft[FOOL_PMT_MAX];
 static size_t _draft_cursor;
 static size_t _pmt_view_start(size_t plen);
 static void _pmt_redraw(void);
-void fool_diag_bind(compiler_ctx_t *cc)
+static int32_t _fool_diag_hook(uint32_t hook_id, void *payload, void *ctx)
 {
+    (void)hook_id;
+    (void)ctx;
+    const lang_diag_ev_t *ev = (const lang_diag_ev_t *)payload;
+    compiler_ctx_t *cc = ev ? (compiler_ctx_t *)ev->cc : (0);
     if (cc && cc == _fool_cc && cc->filename && !strcmp(cc->filename, "<fool>") && _hist_serial)
-        con_bind_source(con_get_cy(), doc_position(_hist_serial, cc->line_num > 0 ? cc->line_num-1 : 0, 0, true));
+    {
+        con_bind_source(con_get_cy(), doc_position(_hist_serial, cc->line_num > 0 ? cc->line_num - 1 : 0, 0, true));
+    }
+    return HOOK_CONTINUE;
 }
 
 static size_t   _hist_count = 0;
@@ -3297,7 +3233,7 @@ void fool_entry(void)
        task_init() wired kernel_task.ht -> _root_ht, so Fool -> _root_ht
        and all children inherit everything via ht->parent. */
     u32 exp_cnt = hash_import_exports(task_current()->ht);
-    plug_set_loader(plug_load_silent);
+    hook_on_tagged(HOOK_LANG_DIAG, _fool_diag_hook, (0), HOOK_F_TASK_LOCAL, 0, "fool_diag_bind");
     dbg_serial("SYM:OK count=");
     dbg_hex32(exp_cnt);
     dbg_serial("\r\n");
@@ -3316,7 +3252,7 @@ void fool_entry(void)
         }
     }
 
-    load("init/00_sys_init.mosl");
+    load("init/00_sys_init.mosl", 0);
     _init_seq_checkpoint = task_current()->ht->next_seq;
 
     g_fool_00_init_completed = true;

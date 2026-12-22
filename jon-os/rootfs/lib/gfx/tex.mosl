@@ -68,7 +68,7 @@ void tex_free(tex_t *t)
     c::free((u8 *)t);
 }
 
-//# Convert an already-decoded gfx::bmp_image_t (0x00RRGGBB) into an opaque ARGB gfx::tex_t.
+//# Convert an already-decoded gfx::bmp_image_t into a gfx::tex_t (preserving alpha when present).
 tex_t *tex_from_bmp_image(bmp_image_t *img)
 {
     if (!img || !img->pixels || img->w == 0 || img->h == 0)
@@ -83,20 +83,27 @@ tex_t *tex_from_bmp_image(bmp_image_t *img)
     }
 
     u64 n = (u64)img->w * (u64)img->h;
-    for (u64 i = 0; i < n; i++)
+    if (img->has_alpha != 0)
     {
-        t->pixels[i] = 0xFF000000 | (img->pixels[i] & 0x00FFFFFF);
+        simd::copy_u32(t->pixels, img->pixels, n);
+    }
+    else
+    {
+        for (u64 i = 0; i < n; i++)
+        {
+            t->pixels[i] = 0xFF000000 | (img->pixels[i] & 0x00FFFFFF);
+        }
     }
 
     return t;
 }
 
-//# Load a 24/32-bit BMP image from FPFS into a gfx::tex_t.
+//# Load a BMP image (BI_RGB, BI_RLE8, BI_RLE4, BI_BITFIELDS) from FPFS into a gfx::tex_t.
 tex_t *tex_load_bmp(u8 *fpfs_path)
 {
     bmp_image_t img;
     bmp_init_empty(&img);
-    if (bmp_load_fpfs(fpfs_path, 1024, 1024, &img) != BMP_OK)
+    if (bmp_load_fpfs(fpfs_path, 0, 0, &img) != BMP_OK)
     {
         return (tex_t *)(0);
     }
@@ -323,6 +330,135 @@ tex_t *tex_grid(u32 w, u32 h, u32 bg_col, u32 line_col)
         }
     }
 
+    return t;
+}
+
+} // namespace gfx
+
+#include "/lib/gfx/tga.mosl"
+
+#define GFX_TEX_MAX_FILE_BYTES  67108864
+
+namespace gfx
+{
+
+//# Unified magic-dispatch image decoder into SSOT gfx::tex_t (0xAARRGGBB).
+//# Dispatches PNG, JPEG, BMP ("BM"), and TGA (validated header).
+tex_t *tex_load_mem(u8 *data, u32 len)
+{
+    if (!data || len < 2)
+    {
+        return (tex_t *)(0);
+    }
+
+    /* PNG signature: \x89PNG\r\n\x1A\n */
+    if (len >= 8 &&
+        data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47 &&
+        data[4] == 0x0D && data[5] == 0x0A && data[6] == 0x1A && data[7] == 0x0A)
+    {
+        u32 *px = (u32 *)(0);
+        u32 w = 0;
+        u32 h = 0;
+        if (c::codec_decode_png(data, len, &px, &w, &h) != CODEC_OK || !px)
+        {
+            return (tex_t *)(0);
+        }
+
+        tex_t *t = (tex_t *)c::malloc(sizeof(tex_t));
+        if (!t)
+        {
+            c::free((u8 *)px);
+            return (tex_t *)(0);
+        }
+
+        t->pixels = px;
+        t->w = w;
+        t->h = h;
+        return t;
+    }
+
+    /* JPEG signature: SOI marker \xFF\xD8 */
+    if (data[0] == 0xFF && data[1] == 0xD8)
+    {
+        u32 *px = (u32 *)(0);
+        u32 w = 0;
+        u32 h = 0;
+        if (c::codec_decode_jpg(data, len, &px, &w, &h) != CODEC_OK || !px)
+        {
+            return (tex_t *)(0);
+        }
+
+        tex_t *t = (tex_t *)c::malloc(sizeof(tex_t));
+        if (!t)
+        {
+            c::free((u8 *)px);
+            return (tex_t *)(0);
+        }
+
+        t->pixels = px;
+        t->w = w;
+        t->h = h;
+        return t;
+    }
+
+    /* BMP signature: "BM" */
+    if (data[0] == 'B' && data[1] == 'M')
+    {
+        bmp_image_t img;
+        bmp_init_empty(&img);
+        if (bmp_decode(data, len, 0, 0, &img) != BMP_OK)
+        {
+            return (tex_t *)(0);
+        }
+
+        tex_t *t = tex_from_bmp_image(&img);
+        bmp_free(&img);
+        return t;
+    }
+
+    /* TGA has no fixed magic prefix; validate strictly via tga_probe before decoding */
+    if (tga_probe(data, len))
+    {
+        return tga_decode_mem(data, len);
+    }
+
+    return (tex_t *)(0);
+}
+
+//# Load any supported image format from FPFS into SSOT gfx::tex_t (0xAARRGGBB).
+tex_t *tex_load_fpfs(u8 *path)
+{
+    if (!path || path[0] == 0)
+    {
+        return (tex_t *)(0);
+    }
+
+    fpfs_dirent_t ent;
+    if (c::fpfs_resolve_path(path, 0, 0, (u8 *)&ent) < 0)
+    {
+        return (tex_t *)(0);
+    }
+
+    if ((ent.flags & FPFS_FLAG_DIR) != 0 || ent.size == 0 || ent.size > GFX_TEX_MAX_FILE_BYTES)
+    {
+        return (tex_t *)(0);
+    }
+
+    u8 *raw = c::malloc((u64)ent.size);
+    if (!raw)
+    {
+        return (tex_t *)(0);
+    }
+
+    i32 nread = c::fpfs_read((u8 *)&ent, raw, ent.size);
+    if (nread <= 0)
+    {
+        c::free(raw);
+        return (tex_t *)(0);
+    }
+
+    tex_t *t = tex_load_mem(raw, (u32)nread);
+    c::free(raw);
     return t;
 }
 

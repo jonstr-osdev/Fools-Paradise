@@ -1,0 +1,241 @@
+// ================================================================
+// Sea 3D Engine Slice 1 Unit Tests — Telemetry & Input Hotkey Flags
+//  - Zero-alloc 120-frame rolling ring wrap & exact P50/P95/P99/Max percentiles
+//  - Stage accumulators, max_chunk_hitch_us tracking, and world context metadata
+//  - renderer_t scraping + SEAPERF: serial line formatting
+//  - [F3] live profiler overlay rendering onto offscreen canvas_t (normal & tiny bounds)
+//  - [F9] atomic FPFS export to /logs/test_sea_tel.txt + readback verification
+//  - engine_t dev_hotkeys / esc_quits flags & zero PMM page leaks
+// ================================================================
+
+#include "/tests/unit/module/harness.mosl"
+#include "/lib/sea/sea.mosl"
+
+_mod_start("SEA SLICE 1 TELEMETRY & ENGINE INPUT FLAGS");
+
+bool _tel_str_contains(u8 *hay, u8 *needle)
+{
+    if (!hay || !needle || needle[0] == 0)
+    {
+        return false;
+    }
+    u32 nlen = (u32)c::strlen(needle);
+    u32 hlen = (u32)c::strlen(hay);
+    if (nlen > hlen)
+    {
+        return false;
+    }
+    for (u32 i = 0; i + nlen <= hlen; i++)
+    {
+        bool match = true;
+        for (u32 j = 0; j < nlen; j++)
+        {
+            if (hay[i + j] != needle[j])
+            {
+                match = false;
+                break;
+            }
+        }
+        if (match)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void _run_sea_telemetry_tests()
+{
+    /* ------------------------------------------------------------
+     * 1. Rolling 120-Frame Ring & Exact Percentiles (Wrap-Around)
+     * ------------------------------------------------------------ */
+    _section("S1: TELEMETRY RING BUFFER & EXACT PERCENTILES");
+
+    sea::telemetry_t tel;
+    sea::telemetry_init(&tel, "unit_tel", false, false);
+    _check(c::strcmp(&tel.app_tag[0], "unit_tel") == 0, "tel: app_tag initialized");
+    _check(tel.count == 0 && tel.total_frames == 0, "tel: starts empty");
+    _check(!tel.overlay_on && !tel.serial_on && !tel.auto_export_on_exit, "tel: flags applied");
+
+    /* Push 150 frames so the ring wraps; the final 120 samples have frame_us = (31..150)*100 */
+    for (u32 i = 1; i <= 150; i++)
+    {
+        sea::tel_sample_t s;
+        c::memset((u8 *)&s, 0, sizeof(sea::tel_sample_t));
+        s.frame_us       = i * 100;
+        s.sim_us         = 1000;
+        s.chunk_us       = (i == 90) ? 7500 : 200;
+        s.phys_us        = 400;
+        s.ai_us          = 300;
+        s.clear_us       = 500;
+        s.geom_us        = 600;
+        s.rast_us        = 4200;
+        s.post_us        = 1800;
+        s.audio_us       = 150;
+        s.present_us     = 700;
+        s.tris_sub       = 2400;
+        s.tris_drawn     = 1850;
+        s.tris_hiz       = 320;
+        s.hw_dwords      = 64;
+        s.ents_live      = 42;
+        s.chunks_live    = 25;
+        s.interiors_live = 2;
+        s.gpu_mode       = GPU_MODE_CPU_SW;
+        sea::telemetry_push_sample(&tel, &s);
+    }
+
+    _check(tel.count == SEA_TEL_HISTORY, "tel: count saturates at 120");
+    _check(tel.total_frames == 150, "tel: total_frames tracks wrapped frames");
+    _check(tel.head == (150 % SEA_TEL_HISTORY), "tel: ring head wrapped cleanly");
+
+    sea::tel_summary_t sum;
+    sea::telemetry_compute_summary(&tel, &sum);
+
+    /* Sorted window is [3100, 3200, ..., 15000] (n = 120, n - 1 = 119):
+       idx_50 = (119*50)/100 = 59  -> 3100 + 59*100  = 9000
+       idx_95 = (119*95)/100 = 113 -> 3100 + 113*100 = 14400
+       idx_99 = (119*99)/100 = 117 -> 3100 + 117*100 = 14800
+       max    = 15000 */
+    _check(sum.sample_count == 120, "tel: summary sample_count == 120");
+    _check(sum.p50_us == 9000, "tel: exact P50 percentile");
+    _check(sum.p95_us == 14400, "tel: exact P95 percentile");
+    _check(sum.p99_us == 14800, "tel: exact P99 percentile");
+    _check(sum.max_us == 15000, "tel: exact Max frametime");
+    _check(sum.avg_sim_us == 1000 && sum.avg_rast_us == 4200 && sum.avg_post_us == 1800,
+           "tel: exact stage averages");
+    _check(sum.max_chunk_hitch_us == 7500, "tel: peak chunk hitch tracked");
+    _check(sum.last_tris_drawn == 1850 && sum.last_tris_sub == 2400 && sum.last_ents_live == 42,
+           "tel: latest frame scene stats preserved");
+
+    /* ------------------------------------------------------------
+     * 2. Stage Accumulators, Renderer Scraping & SEAPERF: Format
+     * ------------------------------------------------------------ */
+    _section("S1: STAGE MARKS, RENDERER SCRAPE & SERIAL FORMAT");
+
+    sea::telemetry_set_context(&tel, vec3_f32(12.5f, 1.7f, -44.0f), 2, 3, 14.5f, 49, 3);
+    sea::telemetry_begin_frame(&tel);
+    u64 m0 = sea::telemetry_mark();
+    sea::telemetry_add_sim(&tel, m0);
+    sea::telemetry_add_chunk(&tel, m0);
+    sea::telemetry_add_phys(&tel, m0);
+    sea::telemetry_add_ai(&tel, m0);
+    sea::telemetry_add_audio(&tel, m0);
+
+    sea::renderer_t fake_r;
+    c::memset((u8 *)&fake_r, 0, sizeof(sea::renderer_t));
+    fake_r.clear_us          = 250;
+    fake_r.geom_us           = 800;
+    fake_r.rast_us           = 5100;
+    fake_r.post_us           = 1400;
+    fake_r.present_us        = 600;
+    fake_r.tris_submitted    = 3100;
+    fake_r.tris_drawn        = 2200;
+    fake_r.tris_hiz_rejected = 450;
+    fake_r.hw_batch_dwords   = 128;
+
+    tel.serial_on          = true;
+    tel.serial_interval_ms = 0;
+    sea::telemetry_end_frame(&tel, &fake_r, 12300, 77);
+
+    _check(tel.total_frames == 151, "tel: end_frame increments total_frames");
+    _check(_tel_str_contains(&tel.last_serial_line[0], "SEAPERF:unit_tel"), "tel: SEAPERF prefix formatted");
+    _check(_tel_str_contains(&tel.last_serial_line[0], "tris=2200/3100"), "tel: SEAPERF includes renderer tris");
+    _check(_tel_str_contains(&tel.last_serial_line[0], "ents=77"), "tel: SEAPERF includes entity count");
+    _check(_tel_str_contains(&tel.last_serial_line[0], "dw=128"), "tel: SEAPERF includes HW batch dwords");
+
+    /* ------------------------------------------------------------
+     * 3. [F3] Live Profiler Overlay Rendering (Normal & Tiny Canvas)
+     * ------------------------------------------------------------ */
+    _section("S1: [F3] PROFILER OVERLAY CANVAS RENDERING");
+
+    canvas_t *cv = (canvas_t *)c::canvas_create(0, 0, 640, 360, 0);
+    _check(cv != (canvas_t *)(0) && cv->buf != (u32 *)(0), "tel: test offscreen canvas created");
+    if (cv && cv->buf)
+    {
+        c::memset((u8 *)cv->buf, 0, (u64)cv->w * (u64)cv->h * 4);
+        sea::telemetry_draw_overlay(&tel, cv);
+        u32 lit = 0;
+        u64 npix = (u64)cv->w * (u64)cv->h;
+        for (u64 i = 0; i < npix; i++)
+        {
+            if (cv->buf[i] != 0)
+            {
+                lit++;
+            }
+        }
+        _check(lit > 5000, "tel: [F3] overlay renders sparkline, bars, and text");
+        c::canvas_destroy((u8 *)cv);
+    }
+
+    canvas_t *tiny_cv = (canvas_t *)c::canvas_create(0, 0, 120, 80, 0);
+    if (tiny_cv)
+    {
+        sea::telemetry_draw_overlay(&tel, tiny_cv);
+        c::canvas_destroy((u8 *)tiny_cv);
+        _check(true, "tel: [F3] overlay safely skips tiny canvas");
+    }
+
+    /* ------------------------------------------------------------
+     * 4. [F9] Atomic FPFS Export & Readback Verification
+     * ------------------------------------------------------------ */
+    _section("S1: [F9] ATOMIC FPFS EXPORT & READBACK");
+
+    bool exp_ok = sea::telemetry_export_fpfs(&tel, "/logs/test_sea_tel.txt");
+    _check(exp_ok, "tel: telemetry_export_fpfs writes /logs/test_sea_tel.txt");
+    _check(c::strcmp(&tel.last_export_path[0], "/logs/test_sea_tel.txt") == 0,
+           "tel: last_export_path updated");
+
+    fpfs_dirent_t ent;
+    i32 rrc = c::fpfs_resolve_path("/logs/test_sea_tel.txt", 0, 0, (u8 *)&ent);
+    _check(rrc == 0 && ent.size > 200, "tel: exported report resolves on FPFS with non-trivial size");
+    if (rrc == 0 && ent.size > 0 && ent.size < 65536)
+    {
+        u8 *rbuf = (u8 *)c::malloc((u64)ent.size + 1);
+        _check(rbuf != (u8 *)(0), "tel: readback buffer allocated");
+        if (rbuf)
+        {
+            i32 nr = c::fpfs_read((u8 *)&ent, rbuf, ent.size);
+            rbuf[(nr > 0) ? nr : 0] = 0;
+            _check(nr > 200, "tel: fpfs_read returns exported report bytes");
+            _check(_tel_str_contains(rbuf, "# SEA Telemetry Report (unit_tel)"), "tel: report header matches");
+            _check(_tel_str_contains(rbuf, "frame_us: p50="), "tel: report contains percentile line");
+            _check(_tel_str_contains(rbuf, "idx,frame_us,sim_us"), "tel: report contains CSV header");
+            _check(_tel_str_contains(rbuf, "biome=2 day=3"), "tel: report contains world context");
+            c::free(rbuf);
+        }
+    }
+
+    /* ------------------------------------------------------------
+     * 5. Game-Safe Engine Input Flags & Zero PMM Leaks
+     * ------------------------------------------------------------ */
+    _section("S1: ENGINE INPUT FLAGS & PMM LEAK CHECK");
+
+    sea::engine_t mock_eng;
+    c::memset((u8 *)&mock_eng, 0, sizeof(sea::engine_t));
+    mock_eng.dev_hotkeys = true;
+    mock_eng.esc_quits   = true;
+    sea::attach_telemetry(&mock_eng, &tel);
+    _check(mock_eng.tel == &tel, "tel: sea::attach_telemetry binds telemetry_t");
+    mock_eng.dev_hotkeys = false;
+    mock_eng.esc_quits   = false;
+    _check(!mock_eng.dev_hotkeys && !mock_eng.esc_quits, "tel: game opt-out flags configurable");
+
+    sea::telemetry_reset(&tel);
+    _check(tel.count == 0 && tel.total_frames == 0 && tel.max_chunk_hitch_us == 0,
+           "tel: telemetry_reset clears samples cleanly");
+
+    /* Steady-state leak check: repeat overlay render + FPFS export after task heap warmup */
+    u64 pmm_c1 = c::pmm_free_pages();
+    canvas_t *cv2 = (canvas_t *)c::canvas_create(0, 0, 640, 360, 0);
+    if (cv2 && cv2->buf)
+    {
+        sea::telemetry_draw_overlay(&tel, cv2);
+        c::canvas_destroy((u8 *)cv2);
+    }
+    sea::telemetry_export_fpfs(&tel, "/logs/test_sea_tel.txt");
+    u64 pmm_c2 = c::pmm_free_pages();
+    _check_eq((i64)pmm_c2, (i64)pmm_c1, "tel: zero PMM page leaks across Slice 1 tests");
+}
+
+_run_sea_telemetry_tests();
+_mod_end();

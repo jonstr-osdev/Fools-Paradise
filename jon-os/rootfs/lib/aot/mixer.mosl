@@ -12,16 +12,23 @@
 #define MOSL_AOT_MIXER
 
 #include "/lib/c/all.mosl"
+#include "/lib/log.mosl"
 #include "/lib/aot/pool.mosl"
 
 #define AOT_MIXER_DEFAULT_RATE    48000
 #define AOT_MIXER_CHUNK_FRAMES    512
 #define AOT_MIXER_TARGET_FRAMES   2048
 #define AOT_MIXER_DMA_BUF_FRAMES  4096
-#define AOT_MIXER_MAX_VOICES      16
+#define AOT_MIXER_MAX_VOICES      32
 
 #define AOT_WAVE_TRI              0
 #define AOT_WAVE_SQUARE           1
+
+#define AOT_WAV_FMT_PCM           1
+#define AOT_WAV_FMT_IEEE_FLOAT    3
+#define AOT_WAV_FMT_EXTENSIBLE    0xFFFE
+#define AOT_WAV_MAX_CHANNELS      8
+#define AOT_WAV_MAX_PCM_BYTES     67108864
 
 struct aot_sound_t {
     i16 *pcm;
@@ -39,6 +46,7 @@ struct aot_voice_t {
     u64          step_fp;
     u32          gain_q8;
     i32          pan_q8;
+    u32          seq;
     u8           loop;
     u8           paused;
     u16          _pad;
@@ -48,6 +56,7 @@ struct aot_mixer_t {
     pool_t voices;
     u32    out_rate;
     u32    master_q8;
+    u32    play_seq;
     bool   hw_open;
     u8     _pad[3];
     i16    scratch[AOT_MIXER_CHUNK_FRAMES * 2];
@@ -63,6 +72,160 @@ u16 _aot_rd_u16(u8 *p)
 u32 _aot_rd_u32(u8 *p)
 {
     return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
+}
+
+u64 _aot_rd_u64(u8 *p)
+{
+    u64 lo = (u64)_aot_rd_u32(p);
+    u64 hi = (u64)_aot_rd_u32(p + 4);
+    return lo | (hi << 32);
+}
+
+/*
+ * Mental Model: IEEE-754 Float PCM -> Signed 16-bit Integer PCM
+ * -------------------------------------------------------------
+ * IEEE float WAV samples encode normalized amplitudes in [-1.0, +1.0].
+ * Before casting to i16, we inspect raw exponent bits to catch NaN (-> 0)
+ * and +/-Inf (-> -32768 / +32767) safely without undefined float->int casts,
+ * clamp finite values into [-1.0, +1.0], scale by 32767.0, and round to the
+ * nearest signed 16-bit integer.
+ */
+i16 _aot_f32_to_i16(u8 *p)
+{
+    u32 bits = _aot_rd_u32(p);
+    u32 exp = (bits >> 23) & 0xFF;
+    if (exp == 0xFF)
+    {
+        if ((bits & 0x007FFFFF) != 0)
+        {
+            return 0;
+        }
+        return ((bits & 0x80000000) != 0) ? (i16)(-32768) : (i16)32767;
+    }
+
+    f32 v = *(f32 *)&bits;
+    if (v > 1.0f)
+    {
+        v = 1.0f;
+    }
+    else if (v < -1.0f)
+    {
+        v = -1.0f;
+    }
+
+    f32 scaled = v * 32767.0f;
+    i32 s = (scaled >= 0.0f) ? (i32)(scaled + 0.5f) : (i32)(scaled - 0.5f);
+    if (s > 32767)
+    {
+        s = 32767;
+    }
+    else if (s < -32768)
+    {
+        s = -32768;
+    }
+    return (i16)s;
+}
+
+i16 _aot_f64_to_i16(u8 *p)
+{
+    u64 bits = _aot_rd_u64(p);
+    u64 exp = (bits >> 52) & 0x7FF;
+    if (exp == 0x7FF)
+    {
+        if ((bits & 0x000FFFFFFFFFFFFF) != 0)
+        {
+            return 0;
+        }
+        return ((bits >> 63) != 0) ? (i16)(-32768) : (i16)32767;
+    }
+
+    f64 v = 0.0;
+    c::memcpy((u8 *)&v, (u8 *)&bits, 8);
+    if (v > 1.0)
+    {
+        v = 1.0;
+    }
+    else if (v < -1.0)
+    {
+        v = -1.0;
+    }
+
+    f64 scaled = v * 32767.0;
+    i32 s = (scaled >= 0.0) ? (i32)(scaled + 0.5) : (i32)(scaled - 0.5);
+    if (s > 32767)
+    {
+        s = 32767;
+    }
+    else if (s < -32768)
+    {
+        s = -32768;
+    }
+    return (i16)s;
+}
+
+i16 _aot_wav_read_sample(u8 *p, u16 fmt_code, u16 bits)
+{
+    if (fmt_code == AOT_WAV_FMT_IEEE_FLOAT)
+    {
+        if (bits == 32)
+        {
+            return _aot_f32_to_i16(p);
+        }
+        return _aot_f64_to_i16(p);
+    }
+
+    if (bits == 8)
+    {
+        return (i16)(((i32)p[0] - 128) << 8);
+    }
+    if (bits == 16)
+    {
+        return (i16)_aot_rd_u16(p);
+    }
+    if (bits == 24)
+    {
+        /* Signed 24-bit LE arithmetic right-shift by 8 = upper two bytes */
+        return (i16)_aot_rd_u16(p + 1);
+    }
+    /* Signed 32-bit LE arithmetic right-shift by 16 = upper two bytes */
+    return (i16)_aot_rd_u16(p + 2);
+}
+
+/* Inspect WAVE_FORMAT_EXTENSIBLE 16-byte SubFormat GUID:
+ *   KSDATAFORMAT_SUBTYPE_PCM        = {00000001-0000-0010-8000-00AA00389B71}
+ *   KSDATAFORMAT_SUBTYPE_IEEE_FLOAT = {00000003-0000-0010-8000-00AA00389B71} */
+u16 _aot_wav_ext_subformat(u8 *guid)
+{
+    if (guid[4] != 0x00 || guid[5] != 0x00 || guid[6] != 0x10 || guid[7] != 0x00 ||
+        guid[8] != 0x80 || guid[9] != 0x00 || guid[10] != 0x00 || guid[11] != 0xAA ||
+        guid[12] != 0x00 || guid[13] != 0x38 || guid[14] != 0x9B || guid[15] != 0x71)
+    {
+        return 0;
+    }
+
+    u32 sub_tag = _aot_rd_u32(guid);
+    if (sub_tag == AOT_WAV_FMT_PCM)
+    {
+        return AOT_WAV_FMT_PCM;
+    }
+    if (sub_tag == AOT_WAV_FMT_IEEE_FLOAT)
+    {
+        return AOT_WAV_FMT_IEEE_FLOAT;
+    }
+    return 0;
+}
+
+i16 _aot_clamp_i16(i32 v)
+{
+    if (v > 32767)
+    {
+        return (i16)32767;
+    }
+    if (v < -32768)
+    {
+        return (i16)(-32768);
+    }
+    return (i16)v;
 }
 
 /* ---- Sound Decoding & Procedural SFX ---- */
@@ -120,33 +283,61 @@ bool aot_sound_parse_wav(u8 *data, u32 size, aot_sound_t *out)
         return false;
     }
 
-    u32 pos       = 12;
+    u64 pos       = 12;
+    u64 total_sz  = (u64)size;
     u16 fmt_code  = 0;
     u16 channels  = 0;
     u32 rate      = 0;
     u16 bits      = 0;
     bool has_fmt  = false;
+    bool fmt_bad  = false;
     u8  *pcm_ptr  = (u8 *)(0);
     u32 pcm_bytes = 0;
 
-    while (pos + 8 <= size)
+    while (pos + 8 <= total_sz)
     {
         u32 cid  = _aot_rd_u32(data + pos);
         u32 csz  = _aot_rd_u32(data + pos + 4);
-        u32 cpos = pos + 8;
+        u64 cpos = pos + 8;
 
-        if (cpos + csz > size)
+        if ((u64)csz > total_sz - cpos)
         {
-            break;
+            return false;
         }
 
         if (cid == 0x20746D66 && csz >= 16) /* "fmt " */
         {
-            fmt_code = _aot_rd_u16(data + cpos + 0);
-            channels = _aot_rd_u16(data + cpos + 2);
-            rate     = _aot_rd_u32(data + cpos + 4);
-            bits     = _aot_rd_u16(data + cpos + 14);
-            has_fmt  = true;
+            u16 raw_fmt = _aot_rd_u16(data + cpos + 0);
+            channels    = _aot_rd_u16(data + cpos + 2);
+            rate        = _aot_rd_u32(data + cpos + 4);
+            bits        = _aot_rd_u16(data + cpos + 14);
+
+            if (raw_fmt == AOT_WAV_FMT_EXTENSIBLE)
+            {
+                if (csz < 40)
+                {
+                    fmt_bad = true;
+                }
+                else
+                {
+                    u16 cb_size = _aot_rd_u16(data + cpos + 16);
+                    u16 sub_fmt = _aot_wav_ext_subformat(data + cpos + 24);
+                    if (cb_size < 22 || sub_fmt == 0)
+                    {
+                        fmt_bad = true;
+                    }
+                    else
+                    {
+                        fmt_code = sub_fmt;
+                        has_fmt  = true;
+                    }
+                }
+            }
+            else
+            {
+                fmt_code = raw_fmt;
+                has_fmt  = true;
+            }
         }
         else if (cid == 0x61746164) /* "data" */
         {
@@ -154,14 +345,19 @@ bool aot_sound_parse_wav(u8 *data, u32 size, aot_sound_t *out)
             pcm_bytes = csz;
         }
 
-        pos = cpos + csz + (csz & 1);
+        u64 next_pos = cpos + (u64)csz + ((u64)csz & 1);
+        if (next_pos <= pos)
+        {
+            return false;
+        }
+        pos = next_pos;
     }
 
-    if (!has_fmt || !pcm_ptr || pcm_bytes == 0 || fmt_code != 1)
+    if (fmt_bad || !has_fmt || !pcm_ptr || pcm_bytes == 0)
     {
         return false;
     }
-    if ((channels != 1 && channels != 2) || (bits != 8 && bits != 16))
+    if (channels < 1 || channels > AOT_WAV_MAX_CHANNELS)
     {
         return false;
     }
@@ -170,38 +366,239 @@ bool aot_sound_parse_wav(u8 *data, u32 size, aot_sound_t *out)
         return false;
     }
 
-    u32 bytes_per_frame = (u32)channels * ((u32)bits / 8);
-    u32 frames          = pcm_bytes / bytes_per_frame;
+    if (fmt_code == AOT_WAV_FMT_PCM)
+    {
+        if (bits != 8 && bits != 16 && bits != 24 && bits != 32)
+        {
+            return false;
+        }
+    }
+    else if (fmt_code == AOT_WAV_FMT_IEEE_FLOAT)
+    {
+        if (bits != 32 && bits != 64)
+        {
+            return false;
+        }
+    }
+    else
+    {
+        return false;
+    }
+
+    u32 bytes_per_sample = (u32)(bits / 8);
+    u32 bytes_per_frame  = (u32)channels * bytes_per_sample;
+    if (bytes_per_frame == 0)
+    {
+        return false;
+    }
+
+    u32 frames = pcm_bytes / bytes_per_frame;
     if (frames == 0)
     {
         return false;
     }
 
-    u64 out_samples = (u64)frames * (u64)channels;
-    i16 *pcm = (i16 *)c::malloc(out_samples * 2);
+    u16 out_channels = (channels == 1) ? 1 : 2;
+    u64 out_samples  = (u64)frames * (u64)out_channels;
+    u64 out_bytes    = out_samples * 2;
+    if (out_bytes == 0 || out_bytes > AOT_WAV_MAX_PCM_BYTES)
+    {
+        return false;
+    }
+
+    i16 *pcm = (i16 *)c::malloc(out_bytes);
     if (!pcm)
     {
         return false;
     }
 
-    if (bits == 16)
+    if (fmt_code == AOT_WAV_FMT_PCM && bits == 16 && channels <= 2)
     {
-        c::memcpy((u8 *)pcm, pcm_ptr, out_samples * 2);
+        c::memcpy((u8 *)pcm, pcm_ptr, out_bytes);
+    }
+    else if (channels <= 2)
+    {
+        u8 *src = pcm_ptr;
+        for (u64 i = 0; i < out_samples; i++)
+        {
+            pcm[i] = _aot_wav_read_sample(src, fmt_code, bits);
+            src += bytes_per_sample;
+        }
     }
     else
     {
-        for (u64 i = 0; i < out_samples; i++)
+        /* Downmix multi-channel (> 2ch) streams cleanly into interleaved stereo */
+        u8 *frame_ptr = pcm_ptr;
+        for (u32 f = 0; f < frames; f++)
         {
-            pcm[i] = (i16)(((i32)pcm_ptr[i] - 128) << 8);
+            i32 ch_s[AOT_WAV_MAX_CHANNELS];
+            for (u32 c_i = 0; c_i < (u32)channels; c_i++)
+            {
+                ch_s[c_i] = (i32)_aot_wav_read_sample(
+                    frame_ptr + ((u64)c_i * (u64)bytes_per_sample),
+                    fmt_code,
+                    bits);
+            }
+
+            i32 l = 0;
+            i32 r = 0;
+            if (channels == 6)
+            {
+                /* 5.1 surround: FL(0), FR(1), FC(2), LFE(3), BL(4), BR(5) */
+                i32 c_mix = (ch_s[2] * 181) >> 8;
+                l = (ch_s[0] + c_mix + ch_s[4]) >> 1;
+                r = (ch_s[1] + c_mix + ch_s[5]) >> 1;
+            }
+            else if (channels == 3)
+            {
+                /* 3ch: L(0), R(1), C(2) */
+                l = (ch_s[0] * 2 + ch_s[2]) / 3;
+                r = (ch_s[1] * 2 + ch_s[2]) / 3;
+            }
+            else
+            {
+                i32 sum_l = 0;
+                i32 sum_r = 0;
+                i32 cnt_l = 0;
+                i32 cnt_r = 0;
+                for (u32 c_i = 0; c_i < (u32)channels; c_i++)
+                {
+                    if ((c_i & 1) == 0)
+                    {
+                        sum_l += ch_s[c_i];
+                        cnt_l++;
+                    }
+                    else
+                    {
+                        sum_r += ch_s[c_i];
+                        cnt_r++;
+                    }
+                }
+                l = (cnt_l > 0) ? (sum_l / cnt_l) : 0;
+                r = (cnt_r > 0) ? (sum_r / cnt_r) : 0;
+            }
+
+            pcm[(u64)f * 2 + 0] = _aot_clamp_i16(l);
+            pcm[(u64)f * 2 + 1] = _aot_clamp_i16(r);
+            frame_ptr += bytes_per_frame;
         }
     }
 
     out->pcm      = pcm;
     out->frames   = frames;
     out->rate     = rate;
-    out->channels = channels;
+    out->channels = out_channels;
     out->_pad     = 0;
+    out->_pad2    = 0;
     return true;
+}
+
+//# Unified magic-dispatch audio decoder into SSOT aot_sound_t (interleaved i16 PCM).
+//# Dispatches RIFF WAVE, Ogg Vorbis I ("OggS"), and MPEG-1/2 Layer III ("ID3" or 0xFF 0xE0 sync).
+bool aot_sound_decode(u8 *data, u32 len, aot_sound_t *out)
+{
+    if (!data || !out || len < 4)
+    {
+        return false;
+    }
+
+    /* RIFF....WAVE container */
+    if (len >= 12 && _aot_rd_u32(data) == 0x46464952 && _aot_rd_u32(data + 8) == 0x45564157)
+    {
+        return aot_sound_parse_wav(data, len, out);
+    }
+
+    /* Ogg Vorbis I container ("OggS") */
+    if (len >= 27 && _aot_rd_u32(data) == 0x5367674F)
+    {
+        i16 *pcm    = (i16 *)(0);
+        u32  frames = 0;
+        u32  rate   = 0;
+        u16  ch     = 0;
+        if (c::codec_decode_ogg(data, len, &pcm, &frames, &rate, &ch) == CODEC_OK &&
+            pcm != (i16 *)(0) && frames > 0 && rate > 0 && (ch == 1 || ch == 2))
+        {
+            out->pcm      = pcm;
+            out->frames   = frames;
+            out->rate     = rate;
+            out->channels = ch;
+            out->_pad     = 0;
+            out->_pad2    = 0;
+            return true;
+        }
+        if (pcm != (i16 *)(0))
+        {
+            c::free((u8 *)pcm);
+        }
+        return false;
+    }
+
+    /* MPEG-1/2 Layer III ("ID3" tag or valid Layer III frame sync) */
+    bool is_id3 = (len >= 10 && data[0] == 'I' && data[1] == 'D' && data[2] == '3');
+    bool is_mp3 = (data[0] == 0xFF && (data[1] & 0xE0) == 0xE0 &&
+                   (data[1] & 0x18) != 0x08 && (data[1] & 0x06) == 0x02);
+    if (is_id3 || is_mp3)
+    {
+        i16 *pcm    = (i16 *)(0);
+        u32  frames = 0;
+        u32  rate   = 0;
+        u16  ch     = 0;
+        if (c::codec_decode_mp3(data, len, &pcm, &frames, &rate, &ch) == CODEC_OK &&
+            pcm != (i16 *)(0) && frames > 0 && rate > 0 && (ch == 1 || ch == 2))
+        {
+            out->pcm      = pcm;
+            out->frames   = frames;
+            out->rate     = rate;
+            out->channels = ch;
+            out->_pad     = 0;
+            out->_pad2    = 0;
+            return true;
+        }
+        if (pcm != (i16 *)(0))
+        {
+            c::free((u8 *)pcm);
+        }
+        return false;
+    }
+
+    return false;
+}
+
+//# Load and decode any supported audio file from FPFS into SSOT aot_sound_t.
+bool aot_sound_load_fpfs(u8 *path, aot_sound_t *out)
+{
+    if (!path || path[0] == 0 || !out)
+    {
+        return false;
+    }
+
+    fpfs_dirent_t ent;
+    if (c::fpfs_resolve_path(path, 0, 0, (u8 *)&ent) < 0)
+    {
+        return false;
+    }
+
+    if ((ent.flags & FPFS_FLAG_DIR) != 0 || ent.size == 0 || ent.size > AOT_WAV_MAX_PCM_BYTES)
+    {
+        return false;
+    }
+
+    u8 *raw = c::malloc((u64)ent.size);
+    if (!raw)
+    {
+        return false;
+    }
+
+    i32 nread = c::fpfs_read((u8 *)&ent, raw, ent.size);
+    if (nread <= 0)
+    {
+        c::free(raw);
+        return false;
+    }
+
+    bool ok = aot_sound_decode(raw, (u32)nread, out);
+    c::free(raw);
+    return ok;
 }
 
 //# Generate a short decaying synth SFX clip (wave_kind: AOT_WAVE_TRI or AOT_WAVE_SQUARE).
@@ -472,10 +869,35 @@ u64 mixer_play(aot_mixer_t *m, aot_sound_t *snd, u32 gain_q8 = 256,
     u64 vh = pool_alloc(&m->voices);
     if (vh == 0)
     {
+        /* Steal the oldest non-looping one-shot voice so looping ambience/BGM stays intact */
+        u64 victim   = 0;
+        u32 best_seq = 0xFFFFFFFF;
+        for (u32 i = 1; i < m->voices.top; i++)
+        {
+            if ((m->voices.gen[i] & 1) == 0)
+            {
+                continue;
+            }
+            aot_voice_t *cand = (aot_voice_t *)pool_at(&m->voices, i);
+            if (cand->loop == 0 && cand->seq <= best_seq)
+            {
+                best_seq = cand->seq;
+                victim   = ((u64)m->voices.gen[i] << 32) | (u64)i;
+            }
+        }
+        if (victim != 0)
+        {
+            pool_free(&m->voices, victim);
+            vh = pool_alloc(&m->voices);
+        }
+    }
+    if (vh == 0)
+    {
         return 0;
     }
 
     aot_voice_t *v = (aot_voice_t *)pool_get(&m->voices, vh);
+    m->play_seq++;
     v->snd     = snd;
     v->asset_h = asset_h;
     v->pos_fp  = 0;
@@ -486,6 +908,7 @@ u64 mixer_play(aot_mixer_t *m, aot_sound_t *snd, u32 gain_q8 = 256,
     }
     v->gain_q8 = gain_q8;
     v->pan_q8  = pan_q8;
+    v->seq     = m->play_seq;
     v->loop    = loop ? 1 : 0;
     v->paused  = 0;
     return vh;
@@ -553,7 +976,7 @@ bool mixer_voice_valid(aot_mixer_t *m, u64 voice_h)
 //# Live-update a playing voice's gain (256 = 1.0x).
 bool mixer_voice_set_gain(aot_mixer_t *m, u64 voice_h, u32 gain_q8)
 {
-    if (!m || voice_h == 0)
+    if (!m || !pool_valid(&m->voices, voice_h))
     {
         return false;
     }
@@ -569,7 +992,7 @@ bool mixer_voice_set_gain(aot_mixer_t *m, u64 voice_h, u32 gain_q8)
 //# Live-update a playing voice's stereo pan (-128 = full left, 0 = center, 128 = full right).
 bool mixer_voice_set_pan(aot_mixer_t *m, u64 voice_h, i32 pan_q8)
 {
-    if (!m || voice_h == 0)
+    if (!m || !pool_valid(&m->voices, voice_h))
     {
         return false;
     }
@@ -593,7 +1016,7 @@ bool mixer_voice_set_pan(aot_mixer_t *m, u64 voice_h, i32 pan_q8)
 //# Live-update a playing voice's pitch playback rate multiplier (clamped to [0.125, 4.0]).
 bool mixer_voice_set_pitch(aot_mixer_t *m, u64 voice_h, f32 pitch_scale)
 {
-    if (!m || voice_h == 0 || m->out_rate == 0)
+    if (!m || m->out_rate == 0 || !pool_valid(&m->voices, voice_h))
     {
         return false;
     }
@@ -623,7 +1046,7 @@ bool mixer_voice_set_pitch(aot_mixer_t *m, u64 voice_h, f32 pitch_scale)
 //# Live-update a playing voice's gain, pan, and pitch in a single handle lookup.
 bool mixer_voice_set_params(aot_mixer_t *m, u64 voice_h, u32 gain_q8, i32 pan_q8, f32 pitch_scale)
 {
-    if (!m || voice_h == 0 || m->out_rate == 0)
+    if (!m || m->out_rate == 0 || !pool_valid(&m->voices, voice_h))
     {
         return false;
     }
@@ -663,7 +1086,7 @@ bool mixer_voice_set_params(aot_mixer_t *m, u64 voice_h, u32 gain_q8, i32 pan_q8
 //# Pause or resume a playing voice without freeing its slot.
 bool mixer_voice_set_paused(aot_mixer_t *m, u64 voice_h, bool paused)
 {
-    if (!m || voice_h == 0)
+    if (!m || !pool_valid(&m->voices, voice_h))
     {
         return false;
     }
@@ -746,10 +1169,15 @@ void mixer_mix_block(aot_mixer_t *m, i16 *out_stereo, u32 nframes)
                 sl = (i32)snd->pcm[sidx];
                 sr = sl;
             }
-            else
+            else if (snd->channels == 2)
             {
                 sl = (i32)snd->pcm[sidx * 2];
                 sr = (i32)snd->pcm[sidx * 2 + 1];
+            }
+            else
+            {
+                finished = true;
+                break;
             }
 
             i32 ml = (i32)out_stereo[f * 2]     + ((sl * l_scale) >> 8);
@@ -786,8 +1214,43 @@ void mixer_mix_block(aot_mixer_t *m, i16 *out_stereo, u32 nframes)
 
 u32 mixer_pump(aot_mixer_t *m)
 {
-    if (!m || !m->hw_open)
+    if (!m)
     {
+        return 0;
+    }
+    if (!m->hw_open)
+    {
+        /* Reap completed non-looping voices cleanly when running without HDA hardware */
+        if (m->voices.slots && m->voices.count > 0)
+        {
+            u64 adv = (u64)AOT_MIXER_CHUNK_FRAMES;
+            for (u32 i = 1; i < m->voices.top; i++)
+            {
+                if ((m->voices.gen[i] & 1) == 0)
+                {
+                    continue;
+                }
+                aot_voice_t *v = (aot_voice_t *)pool_at(&m->voices, i);
+                if (v->paused != 0 || !v->snd || v->snd->frames == 0)
+                {
+                    continue;
+                }
+                u64 len_fp = (u64)v->snd->frames << 16;
+                v->pos_fp  = v->pos_fp + v->step_fp * adv;
+                if (v->pos_fp >= len_fp)
+                {
+                    if (v->loop != 0)
+                    {
+                        v->pos_fp = v->pos_fp % len_fp;
+                    }
+                    else
+                    {
+                        u64 vh = ((u64)m->voices.gen[i] << 32) | (u64)i;
+                        pool_free(&m->voices, vh);
+                    }
+                }
+            }
+        }
         return 0;
     }
 

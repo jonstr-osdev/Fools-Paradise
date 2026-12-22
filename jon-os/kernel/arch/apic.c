@@ -61,7 +61,9 @@
 static volatile uint32_t *apic_base;
 static uint32_t ticks_per_ms;
 static int apic_present = 0;
-static uint32_t apic_tick_count;          /* monotonic tick for preempt scheduling */
+static uint32_t apic_tick_count;          /* monotonic 10 ms tick for preempt scheduling */
+static uint32_t apic_period_ms = 10;      /* configured LAPIC periodic interval (ms) */
+static uint32_t apic_sub_ms;              /* accumulated ms toward 10 ms cadence */
 
 #define APIC_PREEMPT_TICKS  10            /* forced yield every 10 ticks (100 ms at 10 ms period) */
 
@@ -153,13 +155,22 @@ static void apic_timer_handler(registers_t *r)
 {
     (void) r;
 
-    pit_cpu_tick();
-    apic_tick_count++;
-    con_tick();
-    if (task_has_ready_other())
+    /* Wake TSC-timed sleepers at full LAPIC cadence (2 ms) so 60 FPS sleeps
+       stay exact even when WHPX suppresses legacy 8259A PIT IRQ 0. */
+    task_check_sleepers();
+
+    apic_sub_ms += apic_period_ms;
+    if (apic_sub_ms >= 10)
     {
-        g_jit_resched = 1;
-        task_set_jit_poll(1);
+        apic_sub_ms -= 10;
+        pit_cpu_tick();
+        apic_tick_count++;
+        con_tick();
+        if (task_has_ready_other())
+        {
+            g_jit_resched = 1;
+            task_set_jit_poll(1);
+        }
     }
 }
 
@@ -275,7 +286,10 @@ void apic_timer_start(uint32_t ms, int periodic)
         return;
     }
 
-    uint32_t count = ticks_per_ms * ms;
+    apic_period_ms = (ms > 0) ? ms : 1;
+    apic_sub_ms    = 0;
+
+    uint32_t count = ticks_per_ms * apic_period_ms;
     uint32_t lvt   = APIC_TIMER_VECTOR;
 
     if (periodic)

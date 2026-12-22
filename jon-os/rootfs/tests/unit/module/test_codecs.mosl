@@ -1,0 +1,1744 @@
+/*************************************************************************************//*
+/
+/  Image & Audio Codec Unit Tests (/tests/unit/module/test_codecs.mosl)
+/   - ABI checks: sizeof(gfx::tex_t) == 16, sizeof(aot_sound_t) == 24
+/   - BMP BI_BITFIELDS (32-bit BGRA V4, RGBA V5 top-down, BI_ALPHABITFIELDS, 16-bit RGB565,
+/     zero-mask safety), 32-bit BI_RGB alpha vs legacy XRGB, 1/16bpp BI_RGB
+/   - BMP BI_RLE8 & BI_RLE4 (encoded runs, EOL, absolute runs with word pad, delta escapes)
+/   - TGA (uncompressed & RLE 8/16/24/32-bit, top-down & bottom-up, alpha preservation)
+/   - Extended WAV (32/64-bit IEEE float with clamp/NaN, 24/32-bit PCM,
+/     WAVE_FORMAT_EXTENSIBLE float & PCM, >2ch stereo downmix, unified aot_sound_decode)
+/   - Kernel freestanding zlib (RFC 1950/1951 stored + fixed Huffman + RLE + Adler-32)
+/   - Kernel freestanding PNG (RGBA8 all 5 filters + multi-IDAT, PLTE + tRNS, Adam7 7x5)
+/   - Kernel freestanding JPEG (Baseline SOF0 + Progressive SOF2 bit-exact parity)
+/   - Kernel freestanding MP3 (MPEG-1 Layer III sine-tone + ID3v2 skip via aot_sound_decode)
+/   - Kernel freestanding Ogg Vorbis I (OggS + Floor 1 + Residue 1 via aot_sound_decode)
+/   - Unified Asset Manager (ASSET_SRC_MODEL/IMAGE/AUDIO, assets_load_image/audio)
+/   - Corrupt & truncated inputs across every decoder with exact zero-heap-leak verification
+/
+*//*************************************************************************************/
+
+#include "/tests/unit/module/harness.mosl"
+#include "/lib/gfx/tex.mosl"
+#include "/lib/aot/mixer.mosl"
+#include "/lib/aot/assets.mosl"
+
+_mod_start("CODECS");
+
+namespace test_codecs
+{
+
+void _wr_u16(u8 *buf, u32 off, u16 v)
+{
+    buf[off + 0] = (u8)(v & 0xFF);
+    buf[off + 1] = (u8)((v >> 8) & 0xFF);
+}
+
+void _wr_u32(u8 *buf, u32 off, u32 v)
+{
+    buf[off + 0] = (u8)((v >>  0) & 0xFF);
+    buf[off + 1] = (u8)((v >>  8) & 0xFF);
+    buf[off + 2] = (u8)((v >> 16) & 0xFF);
+    buf[off + 3] = (u8)((v >> 24) & 0xFF);
+}
+
+void _wr_f32(u8 *buf, u32 off, f32 v)
+{
+    u32 bits = *(u32 *)&v;
+    _wr_u32(buf, off, bits);
+}
+
+void _wr_f64(u8 *buf, u32 off, f64 v)
+{
+    c::memcpy(buf + off, (u8 *)&v, 8);
+}
+
+void _wr_wav_guid(u8 *buf, u32 off, u32 sub_tag)
+{
+    _wr_u32(buf, off + 0, sub_tag);
+    buf[off + 4]  = 0x00;
+    buf[off + 5]  = 0x00;
+    buf[off + 6]  = 0x10;
+    buf[off + 7]  = 0x00;
+    buf[off + 8]  = 0x80;
+    buf[off + 9]  = 0x00;
+    buf[off + 10] = 0x00;
+    buf[off + 11] = 0xAA;
+    buf[off + 12] = 0x00;
+    buf[off + 13] = 0x38;
+    buf[off + 14] = 0x9B;
+    buf[off + 15] = 0x71;
+}
+
+void _wr_pal_rgb(u8 *buf, u32 off, u8 r, u8 g, u8 b)
+{
+    buf[off + 0] = b;
+    buf[off + 1] = g;
+    buf[off + 2] = r;
+    buf[off + 3] = 0;
+}
+
+u32 _hex_nibble(u8 c)
+{
+    if (c >= '0' && c <= '9')
+    {
+        return (u32)(c - '0');
+    }
+    if (c >= 'A' && c <= 'F')
+    {
+        return (u32)(c - 'A' + 10);
+    }
+    if (c >= 'a' && c <= 'f')
+    {
+        return (u32)(c - 'a' + 10);
+    }
+    return 0;
+}
+
+void _hex_append(u8 *dst, u32 *pos, u8 *hex)
+{
+    u32 p = *pos;
+    u32 i = 0;
+    while (hex[i] != 0 && hex[i + 1] != 0)
+    {
+        u32 hi = _hex_nibble(hex[i]);
+        u32 lo = _hex_nibble(hex[i + 1]);
+        dst[p] = (u8)((hi << 4) | lo);
+        p++;
+        i += 2;
+    }
+    *pos = p;
+}
+
+bool _check_sine_pcm(i16 *pcm, u32 frames, u32 rate, u32 min_hz, u32 max_hz, i32 min_pk, i32 max_pk)
+{
+    if (!pcm || frames < 64)
+    {
+        return false;
+    }
+
+    i32 peak = 0;
+    i64 sum_abs = 0;
+    for (u32 f = 0; f < frames; f++)
+    {
+        i32 s = (i32)pcm[f];
+        i32 a = (s < 0) ? -s : s;
+        if (a > peak)
+        {
+            peak = a;
+        }
+        sum_abs += (i64)a;
+    }
+
+    if (peak < min_pk || peak > max_pk)
+    {
+        return false;
+    }
+    if ((sum_abs / (i64)frames) < 3000)
+    {
+        return false;
+    }
+
+    u32 i0 = frames >> 3;
+    u32 i1 = frames - i0;
+    if (i1 <= i0 + 8)
+    {
+        return false;
+    }
+
+    u32 zc = 0;
+    i32 prev = (i32)pcm[i0];
+    for (u32 f = i0 + 1; f < i1; f++)
+    {
+        i32 cur = (i32)pcm[f];
+        if (prev <= 0 && cur > 0)
+        {
+            zc++;
+        }
+        prev = cur;
+    }
+
+    u32 est_hz = (u32)(((u64)zc * (u64)rate) / (u64)(i1 - i0));
+    if (est_hz < min_hz || est_hz > max_hz)
+    {
+        return false;
+    }
+    return true;
+}
+
+void _test_abi_and_fpfs_loaders()
+{
+    _section("CODECS: ABI & FPFS UNIFIED LOADERS");
+
+    _check_eq((i64)sizeof(gfx::tex_t), 16, "codecs: sizeof(gfx::tex_t) == 16");
+    _check_eq((i64)sizeof(aot_sound_t), 24, "codecs: sizeof(aot_sound_t) == 24");
+
+    /* Warm heap with real FPFS image and audio assets */
+    gfx::tex_t *terry = gfx::tex_load_fpfs("/img/terry-a-davis.bmp");
+    _check(terry != (gfx::tex_t *)(0) && terry->pixels != (u32 *)(0),
+           "codecs: tex_load_fpfs(/img/terry-a-davis.bmp)");
+    if (terry)
+    {
+        _check_eq((i64)terry->w, 500, "codecs: terry w == 500");
+        _check_eq((i64)terry->h, 335, "codecs: terry h == 335");
+        _check_hex((i64)(terry->pixels[0] & 0xFF000000), 0xFF000000, "codecs: terry alpha == 0xFF");
+        gfx::tex_free(terry);
+    }
+
+    aot_sound_t snd;
+    c::memset((u8 *)&snd, 0, sizeof(aot_sound_t));
+    bool wok = aot_sound_load_fpfs("/audio/Hallelujah.wav", &snd);
+    _check(wok && snd.pcm != (i16 *)(0) && snd.frames > 0,
+           "codecs: aot_sound_load_fpfs(/audio/Hallelujah.wav)");
+    aot_sound_free(&snd);
+
+    /* Repeat FPFS load after warmup to assert exact zero heap leak */
+    u64 free_before = 0;
+    u64 blocks_before = 0;
+    u64 free_after = 0;
+    u64 blocks_after = 0;
+    c::heap_stats(&free_before, &blocks_before);
+
+    gfx::tex_t *terry2 = gfx::tex_load_fpfs("/img/terry-a-davis.bmp");
+    _check(terry2 != (gfx::tex_t *)(0), "codecs: second tex_load_fpfs succeeds");
+    gfx::tex_free(terry2);
+
+    c::heap_stats(&free_after, &blocks_after);
+    _check_eq((i64)free_after, (i64)free_before, "codecs: zero heap leak on tex_load_fpfs");
+}
+
+void _test_bmp_bitfields_and_alpha()
+{
+    _section("CODECS: BMP BI_BITFIELDS & ALPHA");
+
+    u8 buf[256];
+
+    /* 1. 32-bit BITMAPV4HEADER (108B) BI_BITFIELDS BGRA, 2x2 bottom-up */
+    c::memset(&buf[0], 0, 256);
+    buf[0] = 'B';
+    buf[1] = 'M';
+    _wr_u32(&buf[0], BMP_OFFS_FILE_SIZE, 138);
+    _wr_u32(&buf[0], BMP_OFFS_PIX_DATA, 122);
+    _wr_u32(&buf[0], BMP_OFFS_DIB_SIZE, 108);
+    _wr_u32(&buf[0], BMP_OFFS_WIDTH, 2);
+    _wr_u32(&buf[0], BMP_OFFS_HEIGHT, 2);
+    _wr_u16(&buf[0], BMP_OFFS_PLANES, 1);
+    _wr_u16(&buf[0], BMP_OFFS_BPP, 32);
+    _wr_u32(&buf[0], BMP_OFFS_COMPRESSION, BMP_BI_BITFIELDS);
+    _wr_u32(&buf[0], BMP_OFFS_IMG_SIZE, 16);
+    _wr_u32(&buf[0], BMP_OFFS_V4_RMASK, 0x00FF0000);
+    _wr_u32(&buf[0], BMP_OFFS_V4_GMASK, 0x0000FF00);
+    _wr_u32(&buf[0], BMP_OFFS_V4_BMASK, 0x000000FF);
+    _wr_u32(&buf[0], BMP_OFFS_V4_AMASK, 0xFF000000);
+    /* Bottom row (y=1) then top row (y=0) */
+    _wr_u32(&buf[0], 122 +  0, 0x80336699);
+    _wr_u32(&buf[0], 122 +  4, 0xFF112233);
+    _wr_u32(&buf[0], 122 +  8, 0x00AABBCC);
+    _wr_u32(&buf[0], 122 + 12, 0x40DDEEFF);
+
+    gfx::tex_t *t = gfx::tex_load_mem(&buf[0], 138);
+    _check(t != (gfx::tex_t *)(0), "bmp: V4 32-bit BI_BITFIELDS BGRA decoded");
+    if (t)
+    {
+        _check_eq((i64)t->w, 2, "bmp: V4 w == 2");
+        _check_eq((i64)t->h, 2, "bmp: V4 h == 2");
+        _check_hex((i64)t->pixels[0], 0x00AABBCC, "bmp: V4 BGRA px(0,0) alpha 0x00 exact");
+        _check_hex((i64)t->pixels[1], 0x40DDEEFF, "bmp: V4 BGRA px(1,0) alpha 0x40 exact");
+        _check_hex((i64)t->pixels[2], 0x80336699, "bmp: V4 BGRA px(0,1) alpha 0x80 exact");
+        _check_hex((i64)t->pixels[3], 0xFF112233, "bmp: V4 BGRA px(1,1) alpha 0xFF exact");
+        gfx::tex_free(t);
+    }
+
+    /* 2. 32-bit BITMAPV5HEADER (124B) BI_BITFIELDS RGBA, 2x2 top-down (height = -2) */
+    c::memset(&buf[0], 0, 256);
+    buf[0] = 'B';
+    buf[1] = 'M';
+    _wr_u32(&buf[0], BMP_OFFS_FILE_SIZE, 154);
+    _wr_u32(&buf[0], BMP_OFFS_PIX_DATA, 138);
+    _wr_u32(&buf[0], BMP_OFFS_DIB_SIZE, 124);
+    _wr_u32(&buf[0], BMP_OFFS_WIDTH, 2);
+    _wr_u32(&buf[0], BMP_OFFS_HEIGHT, (u32)(-2));
+    _wr_u16(&buf[0], BMP_OFFS_PLANES, 1);
+    _wr_u16(&buf[0], BMP_OFFS_BPP, 32);
+    _wr_u32(&buf[0], BMP_OFFS_COMPRESSION, BMP_BI_BITFIELDS);
+    _wr_u32(&buf[0], BMP_OFFS_IMG_SIZE, 16);
+    _wr_u32(&buf[0], BMP_OFFS_V4_RMASK, 0x000000FF);
+    _wr_u32(&buf[0], BMP_OFFS_V4_GMASK, 0x0000FF00);
+    _wr_u32(&buf[0], BMP_OFFS_V4_BMASK, 0x00FF0000);
+    _wr_u32(&buf[0], BMP_OFFS_V4_AMASK, 0xFF000000);
+    /* Top-down RGBA little-endian words (R in low byte, A in high byte) */
+    _wr_u32(&buf[0], 138 +  0, 0xA0332211);
+    _wr_u32(&buf[0], 138 +  4, 0x00CCBBAA);
+    _wr_u32(&buf[0], 138 +  8, 0x7F302010);
+    _wr_u32(&buf[0], 138 + 12, 0xFF030201);
+
+    t = gfx::tex_load_mem(&buf[0], 154);
+    _check(t != (gfx::tex_t *)(0), "bmp: V5 32-bit BI_BITFIELDS RGBA top-down decoded");
+    if (t)
+    {
+        _check_hex((i64)t->pixels[0], 0xA0112233, "bmp: V5 RGBA px(0,0) swizzle+alpha exact");
+        _check_hex((i64)t->pixels[1], 0x00AABBCC, "bmp: V5 RGBA px(1,0) zero alpha exact");
+        _check_hex((i64)t->pixels[2], 0x7F102030, "bmp: V5 RGBA px(0,1) mid alpha exact");
+        _check_hex((i64)t->pixels[3], 0xFF010203, "bmp: V5 RGBA px(1,1) full alpha exact");
+        gfx::tex_free(t);
+    }
+
+    /* 3. 32-bit BITMAPINFOHEADER (40B) BI_ALPHABITFIELDS (comp=6) custom ARGB mask */
+    c::memset(&buf[0], 0, 256);
+    buf[0] = 'B';
+    buf[1] = 'M';
+    _wr_u32(&buf[0], BMP_OFFS_FILE_SIZE, 74);
+    _wr_u32(&buf[0], BMP_OFFS_PIX_DATA, 70);
+    _wr_u32(&buf[0], BMP_OFFS_DIB_SIZE, 40);
+    _wr_u32(&buf[0], BMP_OFFS_WIDTH, 1);
+    _wr_u32(&buf[0], BMP_OFFS_HEIGHT, 1);
+    _wr_u16(&buf[0], BMP_OFFS_PLANES, 1);
+    _wr_u16(&buf[0], BMP_OFFS_BPP, 32);
+    _wr_u32(&buf[0], BMP_OFFS_COMPRESSION, BMP_BI_ALPHABITFIELDS);
+    _wr_u32(&buf[0], BMP_OFFS_V4_RMASK, 0x0000FF00);
+    _wr_u32(&buf[0], BMP_OFFS_V4_GMASK, 0x00FF0000);
+    _wr_u32(&buf[0], BMP_OFFS_V4_BMASK, 0xFF000000);
+    _wr_u32(&buf[0], BMP_OFFS_V4_AMASK, 0x000000FF);
+    _wr_u32(&buf[0], 70, 0x33221199);
+
+    t = gfx::tex_load_mem(&buf[0], 74);
+    _check(t != (gfx::tex_t *)(0), "bmp: 32-bit BI_ALPHABITFIELDS decoded");
+    if (t)
+    {
+        _check_hex((i64)t->pixels[0], 0x99112233, "bmp: BI_ALPHABITFIELDS custom shift exact");
+        gfx::tex_free(t);
+    }
+
+    /* 4. 16-bit BI_BITFIELDS RGB565 (2x2 top-down) + zero-mask safety */
+    c::memset(&buf[0], 0, 256);
+    buf[0] = 'B';
+    buf[1] = 'M';
+    _wr_u32(&buf[0], BMP_OFFS_FILE_SIZE, 74);
+    _wr_u32(&buf[0], BMP_OFFS_PIX_DATA, 66);
+    _wr_u32(&buf[0], BMP_OFFS_DIB_SIZE, 40);
+    _wr_u32(&buf[0], BMP_OFFS_WIDTH, 2);
+    _wr_u32(&buf[0], BMP_OFFS_HEIGHT, (u32)(-2));
+    _wr_u16(&buf[0], BMP_OFFS_PLANES, 1);
+    _wr_u16(&buf[0], BMP_OFFS_BPP, 16);
+    _wr_u32(&buf[0], BMP_OFFS_COMPRESSION, BMP_BI_BITFIELDS);
+    _wr_u32(&buf[0], BMP_OFFS_V4_RMASK, 0x0000F800);
+    _wr_u32(&buf[0], BMP_OFFS_V4_GMASK, 0x000007E0);
+    _wr_u32(&buf[0], BMP_OFFS_V4_BMASK, 0x0000001F);
+    _wr_u16(&buf[0], 66 + 0, 0xF800);
+    _wr_u16(&buf[0], 66 + 2, 0x07E0);
+    _wr_u16(&buf[0], 66 + 4, 0x001F);
+    _wr_u16(&buf[0], 66 + 6, 0xFFFF);
+
+    t = gfx::tex_load_mem(&buf[0], 74);
+    _check(t != (gfx::tex_t *)(0), "bmp: 16-bit BI_BITFIELDS RGB565 decoded");
+    if (t)
+    {
+        _check_hex((i64)t->pixels[0], 0xFFFF0000, "bmp: RGB565 red exact");
+        _check_hex((i64)t->pixels[1], 0xFF00FF00, "bmp: RGB565 green exact");
+        _check_hex((i64)t->pixels[2], 0xFF0000FF, "bmp: RGB565 blue exact");
+        _check_hex((i64)t->pixels[3], 0xFFFFFFFF, "bmp: RGB565 white exact");
+        gfx::tex_free(t);
+    }
+
+    /* Zero g_mask must not divide by zero */
+    _wr_u32(&buf[0], BMP_OFFS_V4_GMASK, 0);
+    t = gfx::tex_load_mem(&buf[0], 74);
+    _check(t != (gfx::tex_t *)(0), "bmp: 16-bit zero channel mask safe");
+    if (t)
+    {
+        _check_hex((i64)t->pixels[3], 0xFFFF00FF, "bmp: zero g_mask yields G=0 cleanly");
+        gfx::tex_free(t);
+    }
+
+    /* 5. 32-bit BI_RGB alpha preservation vs legacy XRGB fallback */
+    c::memset(&buf[0], 0, 256);
+    buf[0] = 'B';
+    buf[1] = 'M';
+    _wr_u32(&buf[0], BMP_OFFS_FILE_SIZE, 62);
+    _wr_u32(&buf[0], BMP_OFFS_PIX_DATA, 54);
+    _wr_u32(&buf[0], BMP_OFFS_DIB_SIZE, 40);
+    _wr_u32(&buf[0], BMP_OFFS_WIDTH, 2);
+    _wr_u32(&buf[0], BMP_OFFS_HEIGHT, 1);
+    _wr_u16(&buf[0], BMP_OFFS_PLANES, 1);
+    _wr_u16(&buf[0], BMP_OFFS_BPP, 32);
+    _wr_u32(&buf[0], BMP_OFFS_COMPRESSION, BMP_BI_RGB);
+    /* Mixed alpha (0x00 and 0x80) -> preserve exact alpha */
+    buf[54] = 0x10; buf[55] = 0x20; buf[56] = 0x30; buf[57] = 0x00;
+    buf[58] = 0x40; buf[59] = 0x50; buf[60] = 0x60; buf[61] = 0x80;
+
+    t = gfx::tex_load_mem(&buf[0], 62);
+    _check(t != (gfx::tex_t *)(0), "bmp: 32-bit BI_RGB with alpha decoded");
+    if (t)
+    {
+        _check_hex((i64)t->pixels[0], 0x00302010, "bmp: 32-bit BI_RGB px0 alpha 0x00 preserved");
+        _check_hex((i64)t->pixels[1], 0x80605040, "bmp: 32-bit BI_RGB px1 alpha 0x80 preserved");
+        gfx::tex_free(t);
+    }
+
+    /* All-zero alpha -> legacy XRGB fallback sets 0xFF */
+    buf[61] = 0x00;
+    t = gfx::tex_load_mem(&buf[0], 62);
+    _check(t != (gfx::tex_t *)(0), "bmp: 32-bit BI_RGB legacy XRGB decoded");
+    if (t)
+    {
+        _check_hex((i64)t->pixels[0], 0xFF302010, "bmp: legacy XRGB px0 alpha -> 0xFF");
+        _check_hex((i64)t->pixels[1], 0xFF605040, "bmp: legacy XRGB px1 alpha -> 0xFF");
+        gfx::tex_free(t);
+    }
+
+    /* 6. 1-bit BI_RGB (4x1) */
+    c::memset(&buf[0], 0, 256);
+    buf[0] = 'B';
+    buf[1] = 'M';
+    _wr_u32(&buf[0], BMP_OFFS_FILE_SIZE, 66);
+    _wr_u32(&buf[0], BMP_OFFS_PIX_DATA, 62);
+    _wr_u32(&buf[0], BMP_OFFS_DIB_SIZE, 40);
+    _wr_u32(&buf[0], BMP_OFFS_WIDTH, 4);
+    _wr_u32(&buf[0], BMP_OFFS_HEIGHT, 1);
+    _wr_u16(&buf[0], BMP_OFFS_PLANES, 1);
+    _wr_u16(&buf[0], BMP_OFFS_BPP, 1);
+    _wr_u32(&buf[0], BMP_OFFS_COMPRESSION, BMP_BI_RGB);
+    _wr_u32(&buf[0], BMP_OFFS_COLORS_USED, 2);
+    _wr_pal_rgb(&buf[0], 54, 0, 0, 0);
+    _wr_pal_rgb(&buf[0], 58, 255, 255, 255);
+    buf[62] = 0xA0; /* 1010_0000b */
+
+    t = gfx::tex_load_mem(&buf[0], 66);
+    _check(t != (gfx::tex_t *)(0), "bmp: 1-bit BI_RGB decoded");
+    if (t)
+    {
+        _check_hex((i64)t->pixels[0], 0xFFFFFFFF, "bmp: 1bpp bit7 == white");
+        _check_hex((i64)t->pixels[1], 0xFF000000, "bmp: 1bpp bit6 == black");
+        _check_hex((i64)t->pixels[2], 0xFFFFFFFF, "bmp: 1bpp bit5 == white");
+        _check_hex((i64)t->pixels[3], 0xFF000000, "bmp: 1bpp bit4 == black");
+        gfx::tex_free(t);
+    }
+}
+
+void _test_bmp_rle8_and_rle4()
+{
+    _section("CODECS: BMP BI_RLE8 & BI_RLE4");
+
+    u8 buf[256];
+
+    /* 1. BI_RLE8 (6x3 bottom-up): encoded runs, odd absolute run + pad, EOL, delta, EOF */
+    c::memset(&buf[0], 0, 256);
+    buf[0] = 'B';
+    buf[1] = 'M';
+    _wr_u32(&buf[0], BMP_OFFS_PIX_DATA, 70);
+    _wr_u32(&buf[0], BMP_OFFS_DIB_SIZE, 40);
+    _wr_u32(&buf[0], BMP_OFFS_WIDTH, 6);
+    _wr_u32(&buf[0], BMP_OFFS_HEIGHT, 3);
+    _wr_u16(&buf[0], BMP_OFFS_PLANES, 1);
+    _wr_u16(&buf[0], BMP_OFFS_BPP, 8);
+    _wr_u32(&buf[0], BMP_OFFS_COMPRESSION, BMP_BI_RLE8);
+    _wr_u32(&buf[0], BMP_OFFS_COLORS_USED, 4);
+    _wr_pal_rgb(&buf[0], 54,   0,   0,   0); /* 0: Black */
+    _wr_pal_rgb(&buf[0], 58, 255,   0,   0); /* 1: Red   */
+    _wr_pal_rgb(&buf[0], 62,   0, 255,   0); /* 2: Green */
+    _wr_pal_rgb(&buf[0], 66,   0,   0, 255); /* 3: Blue  */
+
+    u32 p = 70;
+    /* ry=0 (y=2): run 3x Red, absolute 3 [G, B, R] + pad 0, EOL */
+    buf[p++] = 3;    buf[p++] = 1;
+    buf[p++] = 0;    buf[p++] = 3;
+    buf[p++] = 2;    buf[p++] = 3;    buf[p++] = 1;    buf[p++] = 0;
+    buf[p++] = 0;    buf[p++] = 0;
+    /* ry=1 (y=1): delta (+2, +1) -> jumps to (x=2, ry=2 => y=0) */
+    buf[p++] = 0;    buf[p++] = 2;    buf[p++] = 2;    buf[p++] = 1;
+    /* ry=2 (y=0) at x=2: run 2x Green, run 2x Blue, EOF */
+    buf[p++] = 2;    buf[p++] = 2;
+    buf[p++] = 2;    buf[p++] = 3;
+    buf[p++] = 0;    buf[p++] = 1;
+    _wr_u32(&buf[0], BMP_OFFS_FILE_SIZE, p);
+
+    gfx::tex_t *t = gfx::tex_load_mem(&buf[0], p);
+    _check(t != (gfx::tex_t *)(0), "bmp: BI_RLE8 decoded");
+    if (t)
+    {
+        _check_eq((i64)t->w, 6, "bmp: RLE8 w == 6");
+        _check_eq((i64)t->h, 3, "bmp: RLE8 h == 3");
+        /* Row y=0: Black, Black, Green, Green, Blue, Blue */
+        _check_hex((i64)t->pixels[0], 0xFF000000, "bmp: RLE8 (0,0) delta-skipped black");
+        _check_hex((i64)t->pixels[2], 0xFF00FF00, "bmp: RLE8 (2,0) green");
+        _check_hex((i64)t->pixels[4], 0xFF0000FF, "bmp: RLE8 (4,0) blue");
+        /* Row y=1: all delta-skipped black */
+        _check_hex((i64)t->pixels[6], 0xFF000000, "bmp: RLE8 (0,1) skipped row black");
+        _check_hex((i64)t->pixels[11], 0xFF000000, "bmp: RLE8 (5,1) skipped row black");
+        /* Row y=2: Red, Red, Red, Green, Blue, Red */
+        _check_hex((i64)t->pixels[12], 0xFFFF0000, "bmp: RLE8 (0,2) run red");
+        _check_hex((i64)t->pixels[15], 0xFF00FF00, "bmp: RLE8 (3,2) abs green");
+        _check_hex((i64)t->pixels[16], 0xFF0000FF, "bmp: RLE8 (4,2) abs blue");
+        _check_hex((i64)t->pixels[17], 0xFFFF0000, "bmp: RLE8 (5,2) abs red");
+        gfx::tex_free(t);
+    }
+
+    /* 2. BI_RLE4 (6x3 bottom-up): alternating-nibble runs, absolute 5-pixel run + pad, delta */
+    c::memset(&buf[0], 0, 256);
+    buf[0] = 'B';
+    buf[1] = 'M';
+    _wr_u32(&buf[0], BMP_OFFS_PIX_DATA, 70);
+    _wr_u32(&buf[0], BMP_OFFS_DIB_SIZE, 40);
+    _wr_u32(&buf[0], BMP_OFFS_WIDTH, 6);
+    _wr_u32(&buf[0], BMP_OFFS_HEIGHT, 3);
+    _wr_u16(&buf[0], BMP_OFFS_PLANES, 1);
+    _wr_u16(&buf[0], BMP_OFFS_BPP, 4);
+    _wr_u32(&buf[0], BMP_OFFS_COMPRESSION, BMP_BI_RLE4);
+    _wr_u32(&buf[0], BMP_OFFS_COLORS_USED, 4);
+    _wr_pal_rgb(&buf[0], 54,   0,   0,   0); /* 0: Black */
+    _wr_pal_rgb(&buf[0], 58, 255,   0,   0); /* 1: Red   */
+    _wr_pal_rgb(&buf[0], 62,   0, 255,   0); /* 2: Green */
+    _wr_pal_rgb(&buf[0], 66,   0,   0, 255); /* 3: Blue  */
+
+    p = 70;
+    /* ry=0 (y=2): 4x alt(1,2) = R,G,R,G; 2x alt(3,1) = B,R; EOL */
+    buf[p++] = 4;    buf[p++] = 0x12;
+    buf[p++] = 2;    buf[p++] = 0x31;
+    buf[p++] = 0;    buf[p++] = 0;
+    /* ry=1 (y=1): abs 5 pixels [1,2,3,1,2] -> 3 bytes + 1 pad byte */
+    buf[p++] = 0;    buf[p++] = 5;
+    buf[p++] = 0x12; buf[p++] = 0x31; buf[p++] = 0x20; buf[p++] = 0x00;
+    /* delta (+0, +1) -> (x=5, ry=2 => y=0), 1x Blue, EOF */
+    buf[p++] = 0;    buf[p++] = 2;    buf[p++] = 0;    buf[p++] = 1;
+    buf[p++] = 1;    buf[p++] = 0x30;
+    buf[p++] = 0;    buf[p++] = 1;
+    _wr_u32(&buf[0], BMP_OFFS_FILE_SIZE, p);
+
+    t = gfx::tex_load_mem(&buf[0], p);
+    _check(t != (gfx::tex_t *)(0), "bmp: BI_RLE4 decoded");
+    if (t)
+    {
+        /* Row y=0: [Black x5, Blue] */
+        _check_hex((i64)t->pixels[0],  0xFF000000, "bmp: RLE4 (0,0) black");
+        _check_hex((i64)t->pixels[5],  0xFF0000FF, "bmp: RLE4 (5,0) delta blue");
+        /* Row y=1: [Red, Green, Blue, Red, Green, Black] */
+        _check_hex((i64)t->pixels[6],  0xFFFF0000, "bmp: RLE4 (0,1) abs red");
+        _check_hex((i64)t->pixels[7],  0xFF00FF00, "bmp: RLE4 (1,1) abs green");
+        _check_hex((i64)t->pixels[8],  0xFF0000FF, "bmp: RLE4 (2,1) abs blue");
+        _check_hex((i64)t->pixels[10], 0xFF00FF00, "bmp: RLE4 (4,1) abs 5th green");
+        _check_hex((i64)t->pixels[11], 0xFF000000, "bmp: RLE4 (5,1) untouched black");
+        /* Row y=2: [Red, Green, Red, Green, Blue, Red] */
+        _check_hex((i64)t->pixels[12], 0xFFFF0000, "bmp: RLE4 (0,2) alt hi red");
+        _check_hex((i64)t->pixels[13], 0xFF00FF00, "bmp: RLE4 (1,2) alt lo green");
+        _check_hex((i64)t->pixels[16], 0xFF0000FF, "bmp: RLE4 (4,2) blue");
+        _check_hex((i64)t->pixels[17], 0xFFFF0000, "bmp: RLE4 (5,2) red");
+        gfx::tex_free(t);
+    }
+}
+
+void _test_tga_codecs()
+{
+    _section("CODECS: TGA UNCOMPRESSED & RLE");
+
+    u8 buf[128];
+
+    /* 1. Uncompressed 32-bit TGA (type 2, 2x2, top-left origin, 8-bit alpha) */
+    c::memset(&buf[0], 0, 128);
+    buf[2] = TGA_TYPE_RAW_RGB;
+    _wr_u16(&buf[0], 12, 2);
+    _wr_u16(&buf[0], 14, 2);
+    buf[16] = 32;
+    buf[17] = 0x28; /* origin_top=1, alpha_bits=8 */
+    buf[18] = 0x11; buf[19] = 0x22; buf[20] = 0x33; buf[21] = 0x00;
+    buf[22] = 0x44; buf[23] = 0x55; buf[24] = 0x66; buf[25] = 0x55;
+    buf[26] = 0x77; buf[27] = 0x88; buf[28] = 0x99; buf[29] = 0xAA;
+    buf[30] = 0xBB; buf[31] = 0xCC; buf[32] = 0xDD; buf[33] = 0xFF;
+
+    _check(gfx::tga_probe(&buf[0], 34), "tga: probe accepts 32-bit raw top-down");
+    gfx::tex_t *t = gfx::tex_load_mem(&buf[0], 34);
+    _check(t != (gfx::tex_t *)(0), "tga: 32-bit raw top-down decoded via tex_load_mem");
+    if (t)
+    {
+        _check_hex((i64)t->pixels[0], 0x00332211, "tga: 32bpp px(0,0) alpha 0x00");
+        _check_hex((i64)t->pixels[1], 0x55665544, "tga: 32bpp px(1,0) alpha 0x55");
+        _check_hex((i64)t->pixels[2], 0xAA998877, "tga: 32bpp px(0,1) alpha 0xAA");
+        _check_hex((i64)t->pixels[3], 0xFFDDCCBB, "tga: 32bpp px(1,1) alpha 0xFF");
+        gfx::tex_free(t);
+    }
+
+    /* 2. Uncompressed 24-bit TGA (type 2, 2x2, bottom-left origin) */
+    c::memset(&buf[0], 0, 128);
+    buf[2] = TGA_TYPE_RAW_RGB;
+    _wr_u16(&buf[0], 12, 2);
+    _wr_u16(&buf[0], 14, 2);
+    buf[16] = 24;
+    buf[17] = 0x00; /* bottom-left */
+    /* File row 0 => image y=1 */
+    buf[18] = 0x10; buf[19] = 0x20; buf[20] = 0x30;
+    buf[21] = 0x40; buf[22] = 0x50; buf[23] = 0x60;
+    /* File row 1 => image y=0 */
+    buf[24] = 0x70; buf[25] = 0x80; buf[26] = 0x90;
+    buf[27] = 0xA0; buf[28] = 0xB0; buf[29] = 0xC0;
+
+    t = gfx::tex_load_mem(&buf[0], 30);
+    _check(t != (gfx::tex_t *)(0), "tga: 24-bit raw bottom-up decoded");
+    if (t)
+    {
+        _check_hex((i64)t->pixels[0], 0xFF908070, "tga: 24bpp bottom-up (0,0) flipped exact");
+        _check_hex((i64)t->pixels[1], 0xFFC0B0A0, "tga: 24bpp bottom-up (1,0) flipped exact");
+        _check_hex((i64)t->pixels[2], 0xFF302010, "tga: 24bpp bottom-up (0,1) flipped exact");
+        _check_hex((i64)t->pixels[3], 0xFF605040, "tga: 24bpp bottom-up (1,1) flipped exact");
+        gfx::tex_free(t);
+    }
+
+    /* 3. RLE 32-bit TGA (type 10, 3x2, bottom-up, packet crossing scanline) */
+    c::memset(&buf[0], 0, 128);
+    buf[2] = TGA_TYPE_RLE_RGB;
+    _wr_u16(&buf[0], 12, 3);
+    _wr_u16(&buf[0], 14, 2);
+    buf[16] = 32;
+    buf[17] = 0x08; /* bottom-left, 8 alpha bits */
+    u32 p = 18;
+    /* RLE run of 4 (0x83): fills y=1 (x=0,1,2) and y=0 (x=0) */
+    buf[p++] = 0x83;
+    buf[p++] = 0x10; buf[p++] = 0x20; buf[p++] = 0x30; buf[p++] = 0x80;
+    /* Raw run of 2 (0x01): fills y=0 (x=1,2) */
+    buf[p++] = 0x01;
+    buf[p++] = 0x01; buf[p++] = 0x02; buf[p++] = 0x03; buf[p++] = 0xFF;
+    buf[p++] = 0x04; buf[p++] = 0x05; buf[p++] = 0x06; buf[p++] = 0x00;
+
+    t = gfx::tex_load_mem(&buf[0], p);
+    _check(t != (gfx::tex_t *)(0), "tga: RLE 32-bit bottom-up decoded");
+    if (t)
+    {
+        _check_hex((i64)t->pixels[0], 0x80302010, "tga: RLE32 cross-row (0,0) exact");
+        _check_hex((i64)t->pixels[1], 0xFF030201, "tga: RLE32 raw (1,0) exact");
+        _check_hex((i64)t->pixels[2], 0x00060504, "tga: RLE32 raw (2,0) alpha 0 exact");
+        _check_hex((i64)t->pixels[3], 0x80302010, "tga: RLE32 (0,1) exact");
+        _check_hex((i64)t->pixels[5], 0x80302010, "tga: RLE32 (2,1) exact");
+        gfx::tex_free(t);
+    }
+
+    /* 4. RLE 24-bit TGA (type 10, 2x2, top-down) */
+    c::memset(&buf[0], 0, 128);
+    buf[2] = TGA_TYPE_RLE_RGB;
+    _wr_u16(&buf[0], 12, 2);
+    _wr_u16(&buf[0], 14, 2);
+    buf[16] = 24;
+    buf[17] = 0x20; /* top-left */
+    p = 18;
+    buf[p++] = 0x81; buf[p++] = 0x00; buf[p++] = 0x00; buf[p++] = 0xFF;
+    buf[p++] = 0x01; buf[p++] = 0x00; buf[p++] = 0xFF; buf[p++] = 0x00;
+    buf[p++] = 0xFF; buf[p++] = 0x00; buf[p++] = 0x00;
+
+    t = gfx::tex_load_mem(&buf[0], p);
+    _check(t != (gfx::tex_t *)(0), "tga: RLE 24-bit top-down decoded");
+    if (t)
+    {
+        _check_hex((i64)t->pixels[0], 0xFFFF0000, "tga: RLE24 (0,0) red");
+        _check_hex((i64)t->pixels[1], 0xFFFF0000, "tga: RLE24 (1,0) red");
+        _check_hex((i64)t->pixels[2], 0xFF00FF00, "tga: RLE24 (0,1) green");
+        _check_hex((i64)t->pixels[3], 0xFF0000FF, "tga: RLE24 (1,1) blue");
+        gfx::tex_free(t);
+    }
+
+    /* 5. RLE 8-bit grayscale TGA (type 11, 2x1) & 16-bit TGA (type 2, alpha_bits=1) */
+    c::memset(&buf[0], 0, 128);
+    buf[2] = TGA_TYPE_RLE_GRAY;
+    _wr_u16(&buf[0], 12, 2);
+    _wr_u16(&buf[0], 14, 1);
+    buf[16] = 8;
+    buf[17] = 0x20;
+    buf[18] = 0x81;
+    buf[19] = 0x42;
+
+    t = gfx::tex_load_mem(&buf[0], 20);
+    _check(t != (gfx::tex_t *)(0), "tga: RLE 8-bit grayscale decoded");
+    if (t)
+    {
+        _check_hex((i64)t->pixels[0], 0xFF424242, "tga: gray8 px0 exact");
+        _check_hex((i64)t->pixels[1], 0xFF424242, "tga: gray8 px1 exact");
+        gfx::tex_free(t);
+    }
+
+    c::memset(&buf[0], 0, 128);
+    buf[2] = TGA_TYPE_RAW_RGB;
+    _wr_u16(&buf[0], 12, 2);
+    _wr_u16(&buf[0], 14, 1);
+    buf[16] = 16;
+    buf[17] = 0x21; /* top-left, 1 alpha bit */
+    _wr_u16(&buf[0], 18, 0xFC00); /* A=1, R=31 */
+    _wr_u16(&buf[0], 20, 0x001F); /* A=0, B=31 */
+
+    t = gfx::tex_load_mem(&buf[0], 22);
+    _check(t != (gfx::tex_t *)(0), "tga: 16-bit A1R5G5B5 decoded");
+    if (t)
+    {
+        _check_hex((i64)t->pixels[0], 0xFFFF0000, "tga: 16bpp opaque red");
+        _check_hex((i64)t->pixels[1], 0x000000FF, "tga: 16bpp transparent blue");
+        gfx::tex_free(t);
+    }
+}
+
+void _test_wav_extended_codecs()
+{
+    _section("CODECS: EXTENDED WAV (IEEE FLOAT, 24/32 PCM, EXTENSIBLE)");
+
+    u8 buf[256];
+    aot_sound_t snd;
+
+    /* 1. 32-bit WAVE_FORMAT_IEEE_FLOAT stereo (4 frames = 8 floats = 32 bytes) */
+    c::memset(&buf[0], 0, 256);
+    _wr_u32(&buf[0],  0, 0x46464952); /* "RIFF" */
+    _wr_u32(&buf[0],  4, 36 + 32);
+    _wr_u32(&buf[0],  8, 0x45564157); /* "WAVE" */
+    _wr_u32(&buf[0], 12, 0x20746D66); /* "fmt " */
+    _wr_u32(&buf[0], 16, 16);
+    _wr_u16(&buf[0], 20, AOT_WAV_FMT_IEEE_FLOAT);
+    _wr_u16(&buf[0], 22, 2);          /* stereo */
+    _wr_u32(&buf[0], 24, 48000);
+    _wr_u32(&buf[0], 28, 48000 * 8);
+    _wr_u16(&buf[0], 32, 8);
+    _wr_u16(&buf[0], 34, 32);         /* 32-bit float */
+    _wr_u32(&buf[0], 36, 0x61746164); /* "data" */
+    _wr_u32(&buf[0], 40, 32);
+    _wr_f32(&buf[0], 44 +  0,  0.0f);
+    _wr_f32(&buf[0], 44 +  4,  1.0f);
+    _wr_f32(&buf[0], 44 +  8, -1.0f);
+    _wr_f32(&buf[0], 44 + 12,  0.5f);
+    _wr_f32(&buf[0], 44 + 16, -0.5f);
+    _wr_f32(&buf[0], 44 + 20,  1.5f);
+    _wr_f32(&buf[0], 44 + 24, -2.5f);
+    _wr_u32(&buf[0], 44 + 28, 0x7FC00000); /* quiet NaN -> 0 */
+
+    c::memset((u8 *)&snd, 0, sizeof(aot_sound_t));
+    bool ok = aot_sound_decode(&buf[0], 76, &snd);
+    _check(ok, "wav: 32-bit IEEE float decoded via aot_sound_decode");
+    if (ok)
+    {
+        _check_eq((i64)snd.frames, 4, "wav: f32 frames == 4");
+        _check_eq((i64)snd.channels, 2, "wav: f32 channels == 2");
+        _check_eq((i64)snd.rate, 48000, "wav: f32 rate == 48000");
+        _check_eq((i64)snd.pcm[0], 0,      "wav: f32 0.0 -> 0");
+        _check_eq((i64)snd.pcm[1], 32767,  "wav: f32 1.0 -> 32767");
+        _check_eq((i64)snd.pcm[2], -32767, "wav: f32 -1.0 -> -32767");
+        _check_eq((i64)snd.pcm[3], 16384,  "wav: f32 0.5 -> 16384");
+        _check_eq((i64)snd.pcm[4], -16384, "wav: f32 -0.5 -> -16384");
+        _check_eq((i64)snd.pcm[5], 32767,  "wav: f32 +1.5 clamped -> 32767");
+        _check_eq((i64)snd.pcm[6], -32767, "wav: f32 -2.5 clamped -> -32767");
+        _check_eq((i64)snd.pcm[7], 0,      "wav: f32 NaN -> 0");
+        aot_sound_free(&snd);
+    }
+
+    /* 2. 64-bit WAVE_FORMAT_IEEE_FLOAT mono (4 frames = 32 bytes) */
+    c::memset(&buf[0], 0, 256);
+    _wr_u32(&buf[0],  0, 0x46464952);
+    _wr_u32(&buf[0],  4, 36 + 32);
+    _wr_u32(&buf[0],  8, 0x45564157);
+    _wr_u32(&buf[0], 12, 0x20746D66);
+    _wr_u32(&buf[0], 16, 16);
+    _wr_u16(&buf[0], 20, AOT_WAV_FMT_IEEE_FLOAT);
+    _wr_u16(&buf[0], 22, 1);
+    _wr_u32(&buf[0], 24, 44100);
+    _wr_u32(&buf[0], 28, 44100 * 8);
+    _wr_u16(&buf[0], 32, 8);
+    _wr_u16(&buf[0], 34, 64);
+    _wr_u32(&buf[0], 36, 0x61746164);
+    _wr_u32(&buf[0], 40, 32);
+    _wr_f64(&buf[0], 44 +  0,  0.0);
+    _wr_f64(&buf[0], 44 +  8,  1.0);
+    _wr_f64(&buf[0], 44 + 16, -1.0);
+    _wr_f64(&buf[0], 44 + 24,  0.25);
+
+    c::memset((u8 *)&snd, 0, sizeof(aot_sound_t));
+    ok = aot_sound_decode(&buf[0], 76, &snd);
+    _check(ok, "wav: 64-bit IEEE float decoded");
+    if (ok)
+    {
+        _check_eq((i64)snd.frames, 4, "wav: f64 frames == 4");
+        _check_eq((i64)snd.pcm[0], 0,      "wav: f64 0.0 -> 0");
+        _check_eq((i64)snd.pcm[1], 32767,  "wav: f64 1.0 -> 32767");
+        _check_eq((i64)snd.pcm[2], -32767, "wav: f64 -1.0 -> -32767");
+        _check_eq((i64)snd.pcm[3], 8192,   "wav: f64 0.25 -> 8192");
+        aot_sound_free(&snd);
+    }
+
+    /* 3. 24-bit signed PCM mono (5 frames = 15 bytes) */
+    c::memset(&buf[0], 0, 256);
+    _wr_u32(&buf[0],  0, 0x46464952);
+    _wr_u32(&buf[0],  4, 36 + 15);
+    _wr_u32(&buf[0],  8, 0x45564157);
+    _wr_u32(&buf[0], 12, 0x20746D66);
+    _wr_u32(&buf[0], 16, 16);
+    _wr_u16(&buf[0], 20, AOT_WAV_FMT_PCM);
+    _wr_u16(&buf[0], 22, 1);
+    _wr_u32(&buf[0], 24, 48000);
+    _wr_u32(&buf[0], 28, 48000 * 3);
+    _wr_u16(&buf[0], 32, 3);
+    _wr_u16(&buf[0], 34, 24);
+    _wr_u32(&buf[0], 36, 0x61746164);
+    _wr_u32(&buf[0], 40, 15);
+    buf[44] = 0x00; buf[45] = 0x00; buf[46] = 0x00; /* 0      */
+    buf[47] = 0xFF; buf[48] = 0xFF; buf[49] = 0x7F; /* +32767 */
+    buf[50] = 0x00; buf[51] = 0x00; buf[52] = 0x80; /* -32768 */
+    buf[53] = 0x00; buf[54] = 0x00; buf[55] = 0x40; /* +16384 */
+    buf[56] = 0x00; buf[57] = 0x00; buf[58] = 0xC0; /* -16384 */
+
+    c::memset((u8 *)&snd, 0, sizeof(aot_sound_t));
+    ok = aot_sound_decode(&buf[0], 59, &snd);
+    _check(ok, "wav: 24-bit PCM decoded");
+    if (ok)
+    {
+        _check_eq((i64)snd.frames, 5, "wav: pcm24 frames == 5");
+        _check_eq((i64)snd.pcm[0], 0,      "wav: pcm24 0 -> 0");
+        _check_eq((i64)snd.pcm[1], 32767,  "wav: pcm24 max -> 32767");
+        _check_eq((i64)snd.pcm[2], -32768, "wav: pcm24 min -> -32768");
+        _check_eq((i64)snd.pcm[3], 16384,  "wav: pcm24 +half -> 16384");
+        _check_eq((i64)snd.pcm[4], -16384, "wav: pcm24 -half -> -16384");
+        aot_sound_free(&snd);
+    }
+
+    /* 4. 32-bit signed PCM mono (3 frames = 12 bytes) */
+    c::memset(&buf[0], 0, 256);
+    _wr_u32(&buf[0],  0, 0x46464952);
+    _wr_u32(&buf[0],  4, 36 + 12);
+    _wr_u32(&buf[0],  8, 0x45564157);
+    _wr_u32(&buf[0], 12, 0x20746D66);
+    _wr_u32(&buf[0], 16, 16);
+    _wr_u16(&buf[0], 20, AOT_WAV_FMT_PCM);
+    _wr_u16(&buf[0], 22, 1);
+    _wr_u32(&buf[0], 24, 48000);
+    _wr_u32(&buf[0], 28, 48000 * 4);
+    _wr_u16(&buf[0], 32, 4);
+    _wr_u16(&buf[0], 34, 32);
+    _wr_u32(&buf[0], 36, 0x61746164);
+    _wr_u32(&buf[0], 40, 12);
+    _wr_u32(&buf[0], 44, 0x7FFFFFFF);
+    _wr_u32(&buf[0], 48, 0x80000000);
+    _wr_u32(&buf[0], 52, 0x40000000);
+
+    c::memset((u8 *)&snd, 0, sizeof(aot_sound_t));
+    ok = aot_sound_decode(&buf[0], 56, &snd);
+    _check(ok, "wav: 32-bit PCM decoded");
+    if (ok)
+    {
+        _check_eq((i64)snd.pcm[0], 32767,  "wav: pcm32 max -> 32767");
+        _check_eq((i64)snd.pcm[1], -32768, "wav: pcm32 min -> -32768");
+        _check_eq((i64)snd.pcm[2], 16384,  "wav: pcm32 +half -> 16384");
+        aot_sound_free(&snd);
+    }
+
+    /* 5. WAVE_FORMAT_EXTENSIBLE 32-bit float, 4ch quad downmixed to stereo */
+    c::memset(&buf[0], 0, 256);
+    _wr_u32(&buf[0],  0, 0x46464952);
+    _wr_u32(&buf[0],  4, 60 + 32);
+    _wr_u32(&buf[0],  8, 0x45564157);
+    _wr_u32(&buf[0], 12, 0x20746D66); /* "fmt " */
+    _wr_u32(&buf[0], 16, 40);         /* WAVEFORMATEXTENSIBLE size */
+    _wr_u16(&buf[0], 20, AOT_WAV_FMT_EXTENSIBLE);
+    _wr_u16(&buf[0], 22, 4);          /* 4ch quad */
+    _wr_u32(&buf[0], 24, 48000);
+    _wr_u32(&buf[0], 28, 48000 * 16);
+    _wr_u16(&buf[0], 32, 16);
+    _wr_u16(&buf[0], 34, 32);
+    _wr_u16(&buf[0], 36, 22);         /* cbSize */
+    _wr_u16(&buf[0], 38, 32);         /* wValidBitsPerSample */
+    _wr_u32(&buf[0], 40, 0x33);       /* FL|FR|BL|BR */
+    _wr_wav_guid(&buf[0], 44, AOT_WAV_FMT_IEEE_FLOAT);
+    _wr_u32(&buf[0], 60, 0x61746164); /* "data" */
+    _wr_u32(&buf[0], 64, 32);         /* 2 frames * 4ch * 4B */
+    /* Frame 0: FL=1.0, FR=-1.0, RL=0.5, RR=-0.5 -> L=24575, R=-24575 */
+    _wr_f32(&buf[0], 68 +  0,  1.0f);
+    _wr_f32(&buf[0], 68 +  4, -1.0f);
+    _wr_f32(&buf[0], 68 +  8,  0.5f);
+    _wr_f32(&buf[0], 68 + 12, -0.5f);
+    /* Frame 1: FL=0.0, FR=0.5, RL=0.5, RR=0.5 -> L=8192, R=16384 */
+    _wr_f32(&buf[0], 68 + 16,  0.0f);
+    _wr_f32(&buf[0], 68 + 20,  0.5f);
+    _wr_f32(&buf[0], 68 + 24,  0.5f);
+    _wr_f32(&buf[0], 68 + 28,  0.5f);
+
+    c::memset((u8 *)&snd, 0, sizeof(aot_sound_t));
+    ok = aot_sound_decode(&buf[0], 100, &snd);
+    _check(ok, "wav: WAVE_FORMAT_EXTENSIBLE float 4ch decoded");
+    if (ok)
+    {
+        _check_eq((i64)snd.frames, 2, "wav: ext float frames == 2");
+        _check_eq((i64)snd.channels, 2, "wav: ext 4ch downmixed to stereo");
+        _check_eq((i64)snd.pcm[0], 24575,  "wav: ext 4ch f0 L == 24575");
+        _check_eq((i64)snd.pcm[1], -24575, "wav: ext 4ch f0 R == -24575");
+        _check_eq((i64)snd.pcm[2], 8192,   "wav: ext 4ch f1 L == 8192");
+        _check_eq((i64)snd.pcm[3], 16384,  "wav: ext 4ch f1 R == 16384");
+        aot_sound_free(&snd);
+    }
+
+    /* 6. WAVE_FORMAT_EXTENSIBLE 24-bit PCM stereo */
+    _wr_u16(&buf[0], 22, 2);
+    _wr_u16(&buf[0], 34, 24);
+    _wr_u16(&buf[0], 38, 24);
+    _wr_wav_guid(&buf[0], 44, AOT_WAV_FMT_PCM);
+    _wr_u32(&buf[0], 64, 6); /* 1 stereo frame = 6 bytes */
+    buf[68] = 0x00; buf[69] = 0x00; buf[70] = 0x40; /* L = +16384 */
+    buf[71] = 0x00; buf[72] = 0x00; buf[73] = 0xC0; /* R = -16384 */
+
+    c::memset((u8 *)&snd, 0, sizeof(aot_sound_t));
+    ok = aot_sound_decode(&buf[0], 74, &snd);
+    _check(ok, "wav: WAVE_FORMAT_EXTENSIBLE 24-bit PCM decoded");
+    if (ok)
+    {
+        _check_eq((i64)snd.frames, 1, "wav: ext pcm24 frames == 1");
+        _check_eq((i64)snd.pcm[0], 16384,  "wav: ext pcm24 L == 16384");
+        _check_eq((i64)snd.pcm[1], -16384, "wav: ext pcm24 R == -16384");
+        aot_sound_free(&snd);
+    }
+}
+
+void _test_zlib_codec()
+{
+    _section("CODECS: KERNEL ZLIB (RFC 1950/1951)");
+
+    /* 1. Stored block (51B -> 40B ASCII string) */
+    u8 zl_st[51];
+    zl_st[0] = 0x78; zl_st[1] = 0x01; zl_st[2] = 0x01; zl_st[3] = 0x28; zl_st[4] = 0x00; zl_st[5] = 0xD7; zl_st[6] = 0xFF; zl_st[7] = 0x4A; zl_st[8] = 0x6F; zl_st[9] = 0x6E; zl_st[10] = 0x4F; zl_st[11] = 0x53;
+    zl_st[12] = 0x20; zl_st[13] = 0x73; zl_st[14] = 0x74; zl_st[15] = 0x6F; zl_st[16] = 0x72; zl_st[17] = 0x65; zl_st[18] = 0x64; zl_st[19] = 0x20; zl_st[20] = 0x62; zl_st[21] = 0x6C; zl_st[22] = 0x6F; zl_st[23] = 0x63;
+    zl_st[24] = 0x6B; zl_st[25] = 0x20; zl_st[26] = 0x7A; zl_st[27] = 0x6C; zl_st[28] = 0x69; zl_st[29] = 0x62; zl_st[30] = 0x20; zl_st[31] = 0x74; zl_st[32] = 0x65; zl_st[33] = 0x73; zl_st[34] = 0x74; zl_st[35] = 0x20;
+    zl_st[36] = 0x30; zl_st[37] = 0x31; zl_st[38] = 0x32; zl_st[39] = 0x33; zl_st[40] = 0x34; zl_st[41] = 0x35; zl_st[42] = 0x36; zl_st[43] = 0x37; zl_st[44] = 0x38; zl_st[45] = 0x39; zl_st[46] = 0x21; zl_st[47] = 0x1E;
+    zl_st[48] = 0x14; zl_st[49] = 0x0C; zl_st[50] = 0xA5;
+
+    u8 out[512];
+    u32 out_len = 0;
+    i32 rc = c::codec_zlib_inflate(&zl_st[0], 51, &out[0], 512, &out_len);
+    _check_eq((i64)rc, (i64)CODEC_OK, "zlib: stored block rc == CODEC_OK");
+    _check_eq((i64)out_len, 40, "zlib: stored block out_len == 40");
+    _check(c::memcmp(&out[0], "JonOS stored block zlib test 0123456789!", 40) == 0,
+           "zlib: stored block bytes exact");
+
+    /* 2. Fixed Huffman + LZ77 overlapping RLE match (25B -> 423B) */
+    u8 zl_fx[25];
+    zl_fx[0] = 0x78; zl_fx[1] = 0x01; zl_fx[2] = 0x72; zl_fx[3] = 0x1C; zl_fx[4] = 0x05; zl_fx[5] = 0x80; zl_fx[6] = 0x11; zl_fx[7] = 0x1D; zl_fx[8] = 0x02; zl_fx[9] = 0x4E; zl_fx[10] = 0xCE; zl_fx[11] = 0x2E;
+    zl_fx[12] = 0xAE; zl_fx[13] = 0x6E; zl_fx[14] = 0xEE; zl_fx[15] = 0xF4; zl_fx[16] = 0x27; zl_fx[17] = 0x23; zl_fx[18] = 0x22; zl_fx[19] = 0xA3; zl_fx[20] = 0x00; zl_fx[21] = 0x5F; zl_fx[22] = 0x88; zl_fx[23] = 0x6D;
+    zl_fx[24] = 0x54;
+
+    out_len = 0;
+    rc = c::codec_zlib_inflate(&zl_fx[0], 25, &out[0], 512, &out_len);
+    _check_eq((i64)rc, (i64)CODEC_OK, "zlib: fixed Huffman RLE rc == CODEC_OK");
+    _check_eq((i64)out_len, 423, "zlib: fixed Huffman RLE out_len == 423");
+    _check(out[0] == 'A' && out[299] == 'A' && out[300] == 'B' && out[419] == 'G' &&
+           out[420] == 'X' && out[421] == 'Y' && out[422] == 'Z',
+           "zlib: fixed Huffman RLE payload exact");
+}
+
+void _test_png_codec()
+{
+    _section("CODECS: KERNEL PNG (RGBA, ALL 5 FILTERS, PLTE+tRNS, ADAM7)");
+
+    /* 1. 5x5 RGBA8 with ALL 5 filters (None/Sub/Up/Avg/Paeth) + 3 split IDAT + tEXt */
+    u8 png_rgba[187];
+    png_rgba[0] = 0x89; png_rgba[1] = 0x50; png_rgba[2] = 0x4E; png_rgba[3] = 0x47; png_rgba[4] = 0x0D; png_rgba[5] = 0x0A; png_rgba[6] = 0x1A; png_rgba[7] = 0x0A; png_rgba[8] = 0x00; png_rgba[9] = 0x00; png_rgba[10] = 0x00; png_rgba[11] = 0x0D;
+    png_rgba[12] = 0x49; png_rgba[13] = 0x48; png_rgba[14] = 0x44; png_rgba[15] = 0x52; png_rgba[16] = 0x00; png_rgba[17] = 0x00; png_rgba[18] = 0x00; png_rgba[19] = 0x05; png_rgba[20] = 0x00; png_rgba[21] = 0x00; png_rgba[22] = 0x00; png_rgba[23] = 0x05;
+    png_rgba[24] = 0x08; png_rgba[25] = 0x06; png_rgba[26] = 0x00; png_rgba[27] = 0x00; png_rgba[28] = 0x00; png_rgba[29] = 0x8D; png_rgba[30] = 0x6F; png_rgba[31] = 0x26; png_rgba[32] = 0xE5; png_rgba[33] = 0x00; png_rgba[34] = 0x00; png_rgba[35] = 0x00;
+    png_rgba[36] = 0x0D; png_rgba[37] = 0x74; png_rgba[38] = 0x45; png_rgba[39] = 0x58; png_rgba[40] = 0x74; png_rgba[41] = 0x43; png_rgba[42] = 0x6F; png_rgba[43] = 0x6D; png_rgba[44] = 0x6D; png_rgba[45] = 0x65; png_rgba[46] = 0x6E; png_rgba[47] = 0x74;
+    png_rgba[48] = 0x00; png_rgba[49] = 0x4A; png_rgba[50] = 0x6F; png_rgba[51] = 0x6E; png_rgba[52] = 0x4F; png_rgba[53] = 0x53; png_rgba[54] = 0xA0; png_rgba[55] = 0x01; png_rgba[56] = 0xED; png_rgba[57] = 0xAC; png_rgba[58] = 0x00; png_rgba[59] = 0x00;
+    png_rgba[60] = 0x00; png_rgba[61] = 0x1B; png_rgba[62] = 0x49; png_rgba[63] = 0x44; png_rgba[64] = 0x41; png_rgba[65] = 0x54; png_rgba[66] = 0x78; png_rgba[67] = 0xDA; png_rgba[68] = 0x63; png_rgba[69] = 0x10; png_rgba[70] = 0xD4; png_rgba[71] = 0xF8;
+    png_rgba[72] = 0xC5; png_rgba[73] = 0xE0; png_rgba[74] = 0x66; png_rgba[75] = 0x7D; png_rgba[76] = 0xDB; png_rgba[77] = 0xA1; png_rgba[78] = 0xDA; png_rgba[79] = 0x6F; png_rgba[80] = 0x4F; png_rgba[81] = 0xC3; png_rgba[82] = 0x86; png_rgba[83] = 0xC4;
+    png_rgba[84] = 0xB9; png_rgba[85] = 0x07; png_rgba[86] = 0x9E; png_rgba[87] = 0x96; png_rgba[88] = 0xD4; png_rgba[89] = 0xFD; png_rgba[90] = 0x67; png_rgba[91] = 0xD4; png_rgba[92] = 0x4B; png_rgba[93] = 0xA8; png_rgba[94] = 0x67; png_rgba[95] = 0xCA;
+    png_rgba[96] = 0xC1; png_rgba[97] = 0x00; png_rgba[98] = 0x00; png_rgba[99] = 0x00; png_rgba[100] = 0x1B; png_rgba[101] = 0x49; png_rgba[102] = 0x44; png_rgba[103] = 0x41; png_rgba[104] = 0x54; png_rgba[105] = 0x7D; png_rgba[106] = 0xEC; png_rgba[107] = 0x60;
+    png_rgba[108] = 0x2A; png_rgba[109] = 0xFC; png_rgba[110] = 0x10; png_rgba[111] = 0x86; png_rgba[112] = 0xED; png_rgba[113] = 0x81; png_rgba[114] = 0x98; png_rgba[115] = 0x91; png_rgba[116] = 0x49; png_rgba[117] = 0xD6; png_rgba[118] = 0xF6; png_rgba[119] = 0xA5;
+    png_rgba[120] = 0x03; png_rgba[121] = 0x14; png_rgba[122] = 0xDB; png_rgba[123] = 0x03; png_rgba[124] = 0x31; png_rgba[125] = 0x23; png_rgba[126] = 0x88; png_rgba[127] = 0xCD; png_rgba[128] = 0xEC; png_rgba[129] = 0xDC; png_rgba[130] = 0xE7; png_rgba[131] = 0xDF;
+    png_rgba[132] = 0xD6; png_rgba[133] = 0x3B; png_rgba[134] = 0x35; png_rgba[135] = 0x10; png_rgba[136] = 0x00; png_rgba[137] = 0x00; png_rgba[138] = 0x00; png_rgba[139] = 0x1B; png_rgba[140] = 0x49; png_rgba[141] = 0x44; png_rgba[142] = 0x41; png_rgba[143] = 0x54;
+    png_rgba[144] = 0xA0; png_rgba[145] = 0xA9; png_rgba[146] = 0xF1; png_rgba[147] = 0xD4; png_rgba[148] = 0x1E; png_rgba[149] = 0x88; png_rgba[150] = 0x19; png_rgba[151] = 0x35; png_rgba[152] = 0x57; png_rgba[153] = 0x3C; png_rgba[154] = 0x75; png_rgba[155] = 0x00;
+    png_rgba[156] = 0x61; png_rgba[157] = 0x16; png_rgba[158] = 0xB0; png_rgba[159] = 0x0A; png_rgba[160] = 0x61; png_rgba[161] = 0x88; png_rgba[162] = 0x0A; png_rgba[163] = 0x20; png_rgba[164] = 0x0D; png_rgba[165] = 0xC6; png_rgba[166] = 0x00; png_rgba[167] = 0x77;
+    png_rgba[168] = 0xC3; png_rgba[169] = 0x27; png_rgba[170] = 0x95; png_rgba[171] = 0x90; png_rgba[172] = 0xAB; png_rgba[173] = 0xD5; png_rgba[174] = 0xAA; png_rgba[175] = 0x00; png_rgba[176] = 0x00; png_rgba[177] = 0x00; png_rgba[178] = 0x00; png_rgba[179] = 0x49;
+    png_rgba[180] = 0x45; png_rgba[181] = 0x4E; png_rgba[182] = 0x44; png_rgba[183] = 0xAE; png_rgba[184] = 0x42; png_rgba[185] = 0x60; png_rgba[186] = 0x82;
+
+    gfx::tex_t *t = gfx::tex_load_mem(&png_rgba[0], 187);
+    _check(t != (gfx::tex_t *)(0) && t->pixels != (u32 *)(0),
+           "png: 5x5 RGBA8 all-5-filters multi-IDAT decoded via tex_load_mem");
+    if (t)
+    {
+        _check_eq((i64)t->w, 5, "png: rgba w == 5");
+        _check_eq((i64)t->h, 5, "png: rgba h == 5");
+        _check_hex((i64)t->pixels[0],  0x001128FA, "png: row0 None filter + alpha 0x00 exact");
+        _check_hex((i64)t->pixels[6],  0x806378C4, "png: row1 Sub filter + alpha 0x80 exact");
+        _check_hex((i64)t->pixels[12], 0xFFB5C88E, "png: row2 Up filter + alpha 0xFF exact");
+        _check_hex((i64)t->pixels[18], 0x40071858, "png: row3 Avg filter + alpha 0x40 exact");
+        _check_hex((i64)t->pixels[24], 0xC0596822, "png: row4 Paeth filter + alpha 0xC0 exact");
+        gfx::tex_free(t);
+    }
+
+    /* 2. 4x2 Palette8 + PLTE + partial tRNS + Paeth filter */
+    u8 png_pal[113];
+    png_pal[0] = 0x89; png_pal[1] = 0x50; png_pal[2] = 0x4E; png_pal[3] = 0x47; png_pal[4] = 0x0D; png_pal[5] = 0x0A; png_pal[6] = 0x1A; png_pal[7] = 0x0A; png_pal[8] = 0x00; png_pal[9] = 0x00; png_pal[10] = 0x00; png_pal[11] = 0x0D;
+    png_pal[12] = 0x49; png_pal[13] = 0x48; png_pal[14] = 0x44; png_pal[15] = 0x52; png_pal[16] = 0x00; png_pal[17] = 0x00; png_pal[18] = 0x00; png_pal[19] = 0x04; png_pal[20] = 0x00; png_pal[21] = 0x00; png_pal[22] = 0x00; png_pal[23] = 0x02;
+    png_pal[24] = 0x08; png_pal[25] = 0x03; png_pal[26] = 0x00; png_pal[27] = 0x00; png_pal[28] = 0x00; png_pal[29] = 0x48; png_pal[30] = 0x76; png_pal[31] = 0x8D; png_pal[32] = 0x51; png_pal[33] = 0x00; png_pal[34] = 0x00; png_pal[35] = 0x00;
+    png_pal[36] = 0x0C; png_pal[37] = 0x50; png_pal[38] = 0x4C; png_pal[39] = 0x54; png_pal[40] = 0x45; png_pal[41] = 0xFF; png_pal[42] = 0x00; png_pal[43] = 0x00; png_pal[44] = 0x00; png_pal[45] = 0xFF; png_pal[46] = 0x00; png_pal[47] = 0x00;
+    png_pal[48] = 0x00; png_pal[49] = 0xFF; png_pal[50] = 0xF0; png_pal[51] = 0xC8; png_pal[52] = 0x28; png_pal[53] = 0x78; png_pal[54] = 0xEC; png_pal[55] = 0xC0; png_pal[56] = 0x88; png_pal[57] = 0x00; png_pal[58] = 0x00; png_pal[59] = 0x00;
+    png_pal[60] = 0x02; png_pal[61] = 0x74; png_pal[62] = 0x52; png_pal[63] = 0x4E; png_pal[64] = 0x53; png_pal[65] = 0x00; png_pal[66] = 0x80; png_pal[67] = 0x9B; png_pal[68] = 0x2B; png_pal[69] = 0x4E; png_pal[70] = 0x18; png_pal[71] = 0x00;
+    png_pal[72] = 0x00; png_pal[73] = 0x00; png_pal[74] = 0x12; png_pal[75] = 0x49; png_pal[76] = 0x44; png_pal[77] = 0x41; png_pal[78] = 0x54; png_pal[79] = 0x78; png_pal[80] = 0xDA; png_pal[81] = 0x63; png_pal[82] = 0x60; png_pal[83] = 0x60;
+    png_pal[84] = 0x64; png_pal[85] = 0x62; png_pal[86] = 0x66; png_pal[87] = 0x61; png_pal[88] = 0xFE; png_pal[89] = 0xFF; png_pal[90] = 0xFF; png_pal[91] = 0x1F; png_pal[92] = 0x00; png_pal[93] = 0x06; png_pal[94] = 0x4B; png_pal[95] = 0x03;
+    png_pal[96] = 0x0A; png_pal[97] = 0x09; png_pal[98] = 0xBF; png_pal[99] = 0xEB; png_pal[100] = 0x24; png_pal[101] = 0x00; png_pal[102] = 0x00; png_pal[103] = 0x00; png_pal[104] = 0x00; png_pal[105] = 0x49; png_pal[106] = 0x45; png_pal[107] = 0x4E;
+    png_pal[108] = 0x44; png_pal[109] = 0xAE; png_pal[110] = 0x42; png_pal[111] = 0x60; png_pal[112] = 0x82;
+
+    t = gfx::tex_load_mem(&png_pal[0], 113);
+    _check(t != (gfx::tex_t *)(0) && t->pixels != (u32 *)(0),
+           "png: 4x2 Palette8 + PLTE + tRNS decoded via tex_load_mem");
+    if (t)
+    {
+        _check_eq((i64)t->w, 4, "png: pal w == 4");
+        _check_eq((i64)t->h, 2, "png: pal h == 2");
+        _check_hex((i64)t->pixels[0], 0x00FF0000, "png: pal px0 red alpha 0x00");
+        _check_hex((i64)t->pixels[1], 0x8000FF00, "png: pal px1 green alpha 0x80");
+        _check_hex((i64)t->pixels[2], 0xFF0000FF, "png: pal px2 blue default alpha 0xFF");
+        _check_hex((i64)t->pixels[3], 0xFFF0C828, "png: pal px3 gold default alpha 0xFF");
+        _check_hex((i64)t->pixels[4], 0xFFF0C828, "png: pal row1 Paeth px0 gold");
+        _check_hex((i64)t->pixels[7], 0x00FF0000, "png: pal row1 Paeth px3 red alpha 0x00");
+        gfx::tex_free(t);
+    }
+
+    /* 3. 7x5 Adam7 Interlaced RGBA8 (all 7 passes + all 5 filters) */
+    u8 png_a7[173];
+    png_a7[0] = 0x89; png_a7[1] = 0x50; png_a7[2] = 0x4E; png_a7[3] = 0x47; png_a7[4] = 0x0D; png_a7[5] = 0x0A; png_a7[6] = 0x1A; png_a7[7] = 0x0A; png_a7[8] = 0x00; png_a7[9] = 0x00; png_a7[10] = 0x00; png_a7[11] = 0x0D;
+    png_a7[12] = 0x49; png_a7[13] = 0x48; png_a7[14] = 0x44; png_a7[15] = 0x52; png_a7[16] = 0x00; png_a7[17] = 0x00; png_a7[18] = 0x00; png_a7[19] = 0x07; png_a7[20] = 0x00; png_a7[21] = 0x00; png_a7[22] = 0x00; png_a7[23] = 0x05;
+    png_a7[24] = 0x08; png_a7[25] = 0x06; png_a7[26] = 0x00; png_a7[27] = 0x00; png_a7[28] = 0x01; png_a7[29] = 0xFE; png_a7[30] = 0x9D; png_a7[31] = 0xC6; png_a7[32] = 0x4E; png_a7[33] = 0x00; png_a7[34] = 0x00; png_a7[35] = 0x00;
+    png_a7[36] = 0x74; png_a7[37] = 0x49; png_a7[38] = 0x44; png_a7[39] = 0x41; png_a7[40] = 0x54; png_a7[41] = 0x78; png_a7[42] = 0xDA; png_a7[43] = 0x63; png_a7[44] = 0xE0; png_a7[45] = 0x12; png_a7[46] = 0x31; png_a7[47] = 0xFA;
+    png_a7[48] = 0xCF; png_a7[49] = 0x38; png_a7[50] = 0x4D; png_a7[51] = 0x64; png_a7[52] = 0xDB; png_a7[53] = 0x7F; png_a7[54] = 0x26; png_a7[55] = 0xAE; png_a7[56] = 0x3B; png_a7[57] = 0xDB; png_a7[58] = 0xFE; png_a7[59] = 0x4F;
+    png_a7[60] = 0xBB; png_a7[61] = 0x63; png_a7[62] = 0xF4; png_a7[63] = 0x9F; png_a7[64] = 0x39; png_a7[65] = 0x40; png_a7[66] = 0xA4; png_a7[67] = 0xE4; png_a7[68] = 0xFF; png_a7[69] = 0x16; png_a7[70] = 0xAE; png_a7[71] = 0x7D;
+    png_a7[72] = 0x0D; png_a7[73] = 0x2C; png_a7[74] = 0x0C; png_a7[75] = 0x27; png_a7[76] = 0x5A; png_a7[77] = 0x18; png_a7[78] = 0x18; png_a7[79] = 0x18; png_a7[80] = 0x6A; png_a7[81] = 0x18; png_a7[82] = 0x58; png_a7[83] = 0xB8;
+    png_a7[84] = 0x2A; png_a7[85] = 0x4A; png_a7[86] = 0xFE; png_a7[87] = 0xBB; png_a7[88] = 0x31; png_a7[89] = 0xEC; png_a7[90] = 0x63; png_a7[91] = 0x70; png_a7[92] = 0x63; png_a7[93] = 0x38; png_a7[94] = 0xC6; png_a7[95] = 0x00;
+    png_a7[96] = 0xA2; png_a7[97] = 0x19; png_a7[98] = 0x74; png_a7[99] = 0x45; png_a7[100] = 0x82; png_a7[101] = 0x1B; png_a7[102] = 0x8A; png_a7[103] = 0x45; png_a7[104] = 0xA6; png_a7[105] = 0x36; png_a7[106] = 0xEC; png_a7[107] = 0x14;
+    png_a7[108] = 0xB9; png_a7[109] = 0xDE; png_a7[110] = 0xC0; png_a7[111] = 0xA8; png_a7[112] = 0x5B; png_a7[113] = 0x31; png_a7[114] = 0xB5; png_a7[115] = 0x01; png_a7[116] = 0x26; png_a7[117] = 0xCB; png_a7[118] = 0xC4; png_a7[119] = 0x90;
+    png_a7[120] = 0xE2; png_a7[121] = 0xC4; png_a7[122] = 0xC0; png_a7[123] = 0x90; png_a7[124] = 0x72; png_a7[125] = 0x0C; png_a7[126] = 0x88; png_a7[127] = 0xAD; png_a7[128] = 0x18; png_a7[129] = 0x18; png_a7[130] = 0xB9; png_a7[131] = 0xDC;
+    png_a7[132] = 0x82; png_a7[133] = 0x1B; png_a7[134] = 0x94; png_a7[135] = 0x19; png_a7[136] = 0xEE; png_a7[137] = 0xD7; png_a7[138] = 0x2B; png_a7[139] = 0x33; png_a7[140] = 0x24; png_a7[141] = 0x37; png_a7[142] = 0xA2; png_a7[143] = 0xD3;
+    png_a7[144] = 0x50; png_a7[145] = 0x95; png_a7[146] = 0x20; png_a7[147] = 0xBC; png_a7[148] = 0x0F; png_a7[149] = 0x8A; png_a7[150] = 0x11; png_a7[151] = 0x7C; png_a7[152] = 0x00; png_a7[153] = 0xF8; png_a7[154] = 0x23; png_a7[155] = 0x2D;
+    png_a7[156] = 0x6A; png_a7[157] = 0x64; png_a7[158] = 0x2B; png_a7[159] = 0x1C; png_a7[160] = 0xA3; png_a7[161] = 0x00; png_a7[162] = 0x00; png_a7[163] = 0x00; png_a7[164] = 0x00; png_a7[165] = 0x49; png_a7[166] = 0x45; png_a7[167] = 0x4E;
+    png_a7[168] = 0x44; png_a7[169] = 0xAE; png_a7[170] = 0x42; png_a7[171] = 0x60; png_a7[172] = 0x82;
+
+    t = gfx::tex_load_mem(&png_a7[0], 173);
+    _check(t != (gfx::tex_t *)(0) && t->pixels != (u32 *)(0),
+           "png: 7x5 Adam7 interlaced RGBA8 decoded via tex_load_mem");
+    if (t)
+    {
+        _check_eq((i64)t->w, 7, "png: adam7 w == 7");
+        _check_eq((i64)t->h, 5, "png: adam7 h == 5");
+        _check_hex((i64)t->pixels[0],  0xFF0A1432, "png: adam7 (0,0) pass 0 exact");
+        _check_hex((i64)t->pixels[4],  0xFF9614B6, "png: adam7 (4,0) pass 1 exact");
+        _check_hex((i64)t->pixels[17], 0x80737853, "png: adam7 (3,2) pass 5 exact");
+        _check_hex((i64)t->pixels[34], 0xFFDCDC74, "png: adam7 (6,4) pass 4 exact");
+        gfx::tex_free(t);
+    }
+}
+
+void _test_jpg_codec()
+{
+    _section("CODECS: KERNEL JPEG (BASELINE SOF0 + PROGRESSIVE SOF2)");
+
+    /* 1. Baseline SOF0 8x8 4-quadrant RGB JPEG */
+    u8 jpg_base[744];
+    jpg_base[0] = 0xFF; jpg_base[1] = 0xD8; jpg_base[2] = 0xFF; jpg_base[3] = 0xE0; jpg_base[4] = 0x00; jpg_base[5] = 0x10; jpg_base[6] = 0x4A; jpg_base[7] = 0x46; jpg_base[8] = 0x49; jpg_base[9] = 0x46; jpg_base[10] = 0x00; jpg_base[11] = 0x01;
+    jpg_base[12] = 0x01; jpg_base[13] = 0x00; jpg_base[14] = 0x00; jpg_base[15] = 0x01; jpg_base[16] = 0x00; jpg_base[17] = 0x01; jpg_base[18] = 0x00; jpg_base[19] = 0x00; jpg_base[20] = 0xFF; jpg_base[21] = 0xDB; jpg_base[22] = 0x00; jpg_base[23] = 0x43;
+    jpg_base[24] = 0x00; jpg_base[25] = 0x02; jpg_base[26] = 0x01; jpg_base[27] = 0x01; jpg_base[28] = 0x01; jpg_base[29] = 0x01; jpg_base[30] = 0x01; jpg_base[31] = 0x02; jpg_base[32] = 0x01; jpg_base[33] = 0x01; jpg_base[34] = 0x01; jpg_base[35] = 0x02;
+    jpg_base[36] = 0x02; jpg_base[37] = 0x02; jpg_base[38] = 0x02; jpg_base[39] = 0x02; jpg_base[40] = 0x04; jpg_base[41] = 0x03; jpg_base[42] = 0x02; jpg_base[43] = 0x02; jpg_base[44] = 0x02; jpg_base[45] = 0x02; jpg_base[46] = 0x05; jpg_base[47] = 0x04;
+    jpg_base[48] = 0x04; jpg_base[49] = 0x03; jpg_base[50] = 0x04; jpg_base[51] = 0x06; jpg_base[52] = 0x05; jpg_base[53] = 0x06; jpg_base[54] = 0x06; jpg_base[55] = 0x06; jpg_base[56] = 0x05; jpg_base[57] = 0x06; jpg_base[58] = 0x06; jpg_base[59] = 0x06;
+    jpg_base[60] = 0x07; jpg_base[61] = 0x09; jpg_base[62] = 0x08; jpg_base[63] = 0x06; jpg_base[64] = 0x07; jpg_base[65] = 0x09; jpg_base[66] = 0x07; jpg_base[67] = 0x06; jpg_base[68] = 0x06; jpg_base[69] = 0x08; jpg_base[70] = 0x0B; jpg_base[71] = 0x08;
+    jpg_base[72] = 0x09; jpg_base[73] = 0x0A; jpg_base[74] = 0x0A; jpg_base[75] = 0x0A; jpg_base[76] = 0x0A; jpg_base[77] = 0x0A; jpg_base[78] = 0x06; jpg_base[79] = 0x08; jpg_base[80] = 0x0B; jpg_base[81] = 0x0C; jpg_base[82] = 0x0B; jpg_base[83] = 0x0A;
+    jpg_base[84] = 0x0C; jpg_base[85] = 0x09; jpg_base[86] = 0x0A; jpg_base[87] = 0x0A; jpg_base[88] = 0x0A; jpg_base[89] = 0xFF; jpg_base[90] = 0xDB; jpg_base[91] = 0x00; jpg_base[92] = 0x43; jpg_base[93] = 0x01; jpg_base[94] = 0x02; jpg_base[95] = 0x02;
+    jpg_base[96] = 0x02; jpg_base[97] = 0x02; jpg_base[98] = 0x02; jpg_base[99] = 0x02; jpg_base[100] = 0x05; jpg_base[101] = 0x03; jpg_base[102] = 0x03; jpg_base[103] = 0x05; jpg_base[104] = 0x0A; jpg_base[105] = 0x07; jpg_base[106] = 0x06; jpg_base[107] = 0x07;
+    jpg_base[108] = 0x0A; jpg_base[109] = 0x0A; jpg_base[110] = 0x0A; jpg_base[111] = 0x0A; jpg_base[112] = 0x0A; jpg_base[113] = 0x0A; jpg_base[114] = 0x0A; jpg_base[115] = 0x0A; jpg_base[116] = 0x0A; jpg_base[117] = 0x0A; jpg_base[118] = 0x0A; jpg_base[119] = 0x0A;
+    jpg_base[120] = 0x0A; jpg_base[121] = 0x0A; jpg_base[122] = 0x0A; jpg_base[123] = 0x0A; jpg_base[124] = 0x0A; jpg_base[125] = 0x0A; jpg_base[126] = 0x0A; jpg_base[127] = 0x0A; jpg_base[128] = 0x0A; jpg_base[129] = 0x0A; jpg_base[130] = 0x0A; jpg_base[131] = 0x0A;
+    jpg_base[132] = 0x0A; jpg_base[133] = 0x0A; jpg_base[134] = 0x0A; jpg_base[135] = 0x0A; jpg_base[136] = 0x0A; jpg_base[137] = 0x0A; jpg_base[138] = 0x0A; jpg_base[139] = 0x0A; jpg_base[140] = 0x0A; jpg_base[141] = 0x0A; jpg_base[142] = 0x0A; jpg_base[143] = 0x0A;
+    jpg_base[144] = 0x0A; jpg_base[145] = 0x0A; jpg_base[146] = 0x0A; jpg_base[147] = 0x0A; jpg_base[148] = 0x0A; jpg_base[149] = 0x0A; jpg_base[150] = 0x0A; jpg_base[151] = 0x0A; jpg_base[152] = 0x0A; jpg_base[153] = 0x0A; jpg_base[154] = 0x0A; jpg_base[155] = 0x0A;
+    jpg_base[156] = 0x0A; jpg_base[157] = 0x0A; jpg_base[158] = 0xFF; jpg_base[159] = 0xC0; jpg_base[160] = 0x00; jpg_base[161] = 0x11; jpg_base[162] = 0x08; jpg_base[163] = 0x00; jpg_base[164] = 0x08; jpg_base[165] = 0x00; jpg_base[166] = 0x08; jpg_base[167] = 0x03;
+    jpg_base[168] = 0x01; jpg_base[169] = 0x11; jpg_base[170] = 0x00; jpg_base[171] = 0x02; jpg_base[172] = 0x11; jpg_base[173] = 0x01; jpg_base[174] = 0x03; jpg_base[175] = 0x11; jpg_base[176] = 0x01; jpg_base[177] = 0xFF; jpg_base[178] = 0xC4; jpg_base[179] = 0x00;
+    jpg_base[180] = 0x1F; jpg_base[181] = 0x00; jpg_base[182] = 0x00; jpg_base[183] = 0x01; jpg_base[184] = 0x05; jpg_base[185] = 0x01; jpg_base[186] = 0x01; jpg_base[187] = 0x01; jpg_base[188] = 0x01; jpg_base[189] = 0x01; jpg_base[190] = 0x01; jpg_base[191] = 0x00;
+    jpg_base[192] = 0x00; jpg_base[193] = 0x00; jpg_base[194] = 0x00; jpg_base[195] = 0x00; jpg_base[196] = 0x00; jpg_base[197] = 0x00; jpg_base[198] = 0x00; jpg_base[199] = 0x01; jpg_base[200] = 0x02; jpg_base[201] = 0x03; jpg_base[202] = 0x04; jpg_base[203] = 0x05;
+    jpg_base[204] = 0x06; jpg_base[205] = 0x07; jpg_base[206] = 0x08; jpg_base[207] = 0x09; jpg_base[208] = 0x0A; jpg_base[209] = 0x0B; jpg_base[210] = 0xFF; jpg_base[211] = 0xC4; jpg_base[212] = 0x00; jpg_base[213] = 0xB5; jpg_base[214] = 0x10; jpg_base[215] = 0x00;
+    jpg_base[216] = 0x02; jpg_base[217] = 0x01; jpg_base[218] = 0x03; jpg_base[219] = 0x03; jpg_base[220] = 0x02; jpg_base[221] = 0x04; jpg_base[222] = 0x03; jpg_base[223] = 0x05; jpg_base[224] = 0x05; jpg_base[225] = 0x04; jpg_base[226] = 0x04; jpg_base[227] = 0x00;
+    jpg_base[228] = 0x00; jpg_base[229] = 0x01; jpg_base[230] = 0x7D; jpg_base[231] = 0x01; jpg_base[232] = 0x02; jpg_base[233] = 0x03; jpg_base[234] = 0x00; jpg_base[235] = 0x04; jpg_base[236] = 0x11; jpg_base[237] = 0x05; jpg_base[238] = 0x12; jpg_base[239] = 0x21;
+    jpg_base[240] = 0x31; jpg_base[241] = 0x41; jpg_base[242] = 0x06; jpg_base[243] = 0x13; jpg_base[244] = 0x51; jpg_base[245] = 0x61; jpg_base[246] = 0x07; jpg_base[247] = 0x22; jpg_base[248] = 0x71; jpg_base[249] = 0x14; jpg_base[250] = 0x32; jpg_base[251] = 0x81;
+    jpg_base[252] = 0x91; jpg_base[253] = 0xA1; jpg_base[254] = 0x08; jpg_base[255] = 0x23; jpg_base[256] = 0x42; jpg_base[257] = 0xB1; jpg_base[258] = 0xC1; jpg_base[259] = 0x15; jpg_base[260] = 0x52; jpg_base[261] = 0xD1; jpg_base[262] = 0xF0; jpg_base[263] = 0x24;
+    jpg_base[264] = 0x33; jpg_base[265] = 0x62; jpg_base[266] = 0x72; jpg_base[267] = 0x82; jpg_base[268] = 0x09; jpg_base[269] = 0x0A; jpg_base[270] = 0x16; jpg_base[271] = 0x17; jpg_base[272] = 0x18; jpg_base[273] = 0x19; jpg_base[274] = 0x1A; jpg_base[275] = 0x25;
+    jpg_base[276] = 0x26; jpg_base[277] = 0x27; jpg_base[278] = 0x28; jpg_base[279] = 0x29; jpg_base[280] = 0x2A; jpg_base[281] = 0x34; jpg_base[282] = 0x35; jpg_base[283] = 0x36; jpg_base[284] = 0x37; jpg_base[285] = 0x38; jpg_base[286] = 0x39; jpg_base[287] = 0x3A;
+    jpg_base[288] = 0x43; jpg_base[289] = 0x44; jpg_base[290] = 0x45; jpg_base[291] = 0x46; jpg_base[292] = 0x47; jpg_base[293] = 0x48; jpg_base[294] = 0x49; jpg_base[295] = 0x4A; jpg_base[296] = 0x53; jpg_base[297] = 0x54; jpg_base[298] = 0x55; jpg_base[299] = 0x56;
+    jpg_base[300] = 0x57; jpg_base[301] = 0x58; jpg_base[302] = 0x59; jpg_base[303] = 0x5A; jpg_base[304] = 0x63; jpg_base[305] = 0x64; jpg_base[306] = 0x65; jpg_base[307] = 0x66; jpg_base[308] = 0x67; jpg_base[309] = 0x68; jpg_base[310] = 0x69; jpg_base[311] = 0x6A;
+    jpg_base[312] = 0x73; jpg_base[313] = 0x74; jpg_base[314] = 0x75; jpg_base[315] = 0x76; jpg_base[316] = 0x77; jpg_base[317] = 0x78; jpg_base[318] = 0x79; jpg_base[319] = 0x7A; jpg_base[320] = 0x83; jpg_base[321] = 0x84; jpg_base[322] = 0x85; jpg_base[323] = 0x86;
+    jpg_base[324] = 0x87; jpg_base[325] = 0x88; jpg_base[326] = 0x89; jpg_base[327] = 0x8A; jpg_base[328] = 0x92; jpg_base[329] = 0x93; jpg_base[330] = 0x94; jpg_base[331] = 0x95; jpg_base[332] = 0x96; jpg_base[333] = 0x97; jpg_base[334] = 0x98; jpg_base[335] = 0x99;
+    jpg_base[336] = 0x9A; jpg_base[337] = 0xA2; jpg_base[338] = 0xA3; jpg_base[339] = 0xA4; jpg_base[340] = 0xA5; jpg_base[341] = 0xA6; jpg_base[342] = 0xA7; jpg_base[343] = 0xA8; jpg_base[344] = 0xA9; jpg_base[345] = 0xAA; jpg_base[346] = 0xB2; jpg_base[347] = 0xB3;
+    jpg_base[348] = 0xB4; jpg_base[349] = 0xB5; jpg_base[350] = 0xB6; jpg_base[351] = 0xB7; jpg_base[352] = 0xB8; jpg_base[353] = 0xB9; jpg_base[354] = 0xBA; jpg_base[355] = 0xC2; jpg_base[356] = 0xC3; jpg_base[357] = 0xC4; jpg_base[358] = 0xC5; jpg_base[359] = 0xC6;
+    jpg_base[360] = 0xC7; jpg_base[361] = 0xC8; jpg_base[362] = 0xC9; jpg_base[363] = 0xCA; jpg_base[364] = 0xD2; jpg_base[365] = 0xD3; jpg_base[366] = 0xD4; jpg_base[367] = 0xD5; jpg_base[368] = 0xD6; jpg_base[369] = 0xD7; jpg_base[370] = 0xD8; jpg_base[371] = 0xD9;
+    jpg_base[372] = 0xDA; jpg_base[373] = 0xE1; jpg_base[374] = 0xE2; jpg_base[375] = 0xE3; jpg_base[376] = 0xE4; jpg_base[377] = 0xE5; jpg_base[378] = 0xE6; jpg_base[379] = 0xE7; jpg_base[380] = 0xE8; jpg_base[381] = 0xE9; jpg_base[382] = 0xEA; jpg_base[383] = 0xF1;
+    jpg_base[384] = 0xF2; jpg_base[385] = 0xF3; jpg_base[386] = 0xF4; jpg_base[387] = 0xF5; jpg_base[388] = 0xF6; jpg_base[389] = 0xF7; jpg_base[390] = 0xF8; jpg_base[391] = 0xF9; jpg_base[392] = 0xFA; jpg_base[393] = 0xFF; jpg_base[394] = 0xC4; jpg_base[395] = 0x00;
+    jpg_base[396] = 0x1F; jpg_base[397] = 0x01; jpg_base[398] = 0x00; jpg_base[399] = 0x03; jpg_base[400] = 0x01; jpg_base[401] = 0x01; jpg_base[402] = 0x01; jpg_base[403] = 0x01; jpg_base[404] = 0x01; jpg_base[405] = 0x01; jpg_base[406] = 0x01; jpg_base[407] = 0x01;
+    jpg_base[408] = 0x01; jpg_base[409] = 0x00; jpg_base[410] = 0x00; jpg_base[411] = 0x00; jpg_base[412] = 0x00; jpg_base[413] = 0x00; jpg_base[414] = 0x00; jpg_base[415] = 0x01; jpg_base[416] = 0x02; jpg_base[417] = 0x03; jpg_base[418] = 0x04; jpg_base[419] = 0x05;
+    jpg_base[420] = 0x06; jpg_base[421] = 0x07; jpg_base[422] = 0x08; jpg_base[423] = 0x09; jpg_base[424] = 0x0A; jpg_base[425] = 0x0B; jpg_base[426] = 0xFF; jpg_base[427] = 0xC4; jpg_base[428] = 0x00; jpg_base[429] = 0xB5; jpg_base[430] = 0x11; jpg_base[431] = 0x00;
+    jpg_base[432] = 0x02; jpg_base[433] = 0x01; jpg_base[434] = 0x02; jpg_base[435] = 0x04; jpg_base[436] = 0x04; jpg_base[437] = 0x03; jpg_base[438] = 0x04; jpg_base[439] = 0x07; jpg_base[440] = 0x05; jpg_base[441] = 0x04; jpg_base[442] = 0x04; jpg_base[443] = 0x00;
+    jpg_base[444] = 0x01; jpg_base[445] = 0x02; jpg_base[446] = 0x77; jpg_base[447] = 0x00; jpg_base[448] = 0x01; jpg_base[449] = 0x02; jpg_base[450] = 0x03; jpg_base[451] = 0x11; jpg_base[452] = 0x04; jpg_base[453] = 0x05; jpg_base[454] = 0x21; jpg_base[455] = 0x31;
+    jpg_base[456] = 0x06; jpg_base[457] = 0x12; jpg_base[458] = 0x41; jpg_base[459] = 0x51; jpg_base[460] = 0x07; jpg_base[461] = 0x61; jpg_base[462] = 0x71; jpg_base[463] = 0x13; jpg_base[464] = 0x22; jpg_base[465] = 0x32; jpg_base[466] = 0x81; jpg_base[467] = 0x08;
+    jpg_base[468] = 0x14; jpg_base[469] = 0x42; jpg_base[470] = 0x91; jpg_base[471] = 0xA1; jpg_base[472] = 0xB1; jpg_base[473] = 0xC1; jpg_base[474] = 0x09; jpg_base[475] = 0x23; jpg_base[476] = 0x33; jpg_base[477] = 0x52; jpg_base[478] = 0xF0; jpg_base[479] = 0x15;
+    jpg_base[480] = 0x62; jpg_base[481] = 0x72; jpg_base[482] = 0xD1; jpg_base[483] = 0x0A; jpg_base[484] = 0x16; jpg_base[485] = 0x24; jpg_base[486] = 0x34; jpg_base[487] = 0xE1; jpg_base[488] = 0x25; jpg_base[489] = 0xF1; jpg_base[490] = 0x17; jpg_base[491] = 0x18;
+    jpg_base[492] = 0x19; jpg_base[493] = 0x1A; jpg_base[494] = 0x26; jpg_base[495] = 0x27; jpg_base[496] = 0x28; jpg_base[497] = 0x29; jpg_base[498] = 0x2A; jpg_base[499] = 0x35; jpg_base[500] = 0x36; jpg_base[501] = 0x37; jpg_base[502] = 0x38; jpg_base[503] = 0x39;
+    jpg_base[504] = 0x3A; jpg_base[505] = 0x43; jpg_base[506] = 0x44; jpg_base[507] = 0x45; jpg_base[508] = 0x46; jpg_base[509] = 0x47; jpg_base[510] = 0x48; jpg_base[511] = 0x49; jpg_base[512] = 0x4A; jpg_base[513] = 0x53; jpg_base[514] = 0x54; jpg_base[515] = 0x55;
+    jpg_base[516] = 0x56; jpg_base[517] = 0x57; jpg_base[518] = 0x58; jpg_base[519] = 0x59; jpg_base[520] = 0x5A; jpg_base[521] = 0x63; jpg_base[522] = 0x64; jpg_base[523] = 0x65; jpg_base[524] = 0x66; jpg_base[525] = 0x67; jpg_base[526] = 0x68; jpg_base[527] = 0x69;
+    jpg_base[528] = 0x6A; jpg_base[529] = 0x73; jpg_base[530] = 0x74; jpg_base[531] = 0x75; jpg_base[532] = 0x76; jpg_base[533] = 0x77; jpg_base[534] = 0x78; jpg_base[535] = 0x79; jpg_base[536] = 0x7A; jpg_base[537] = 0x82; jpg_base[538] = 0x83; jpg_base[539] = 0x84;
+    jpg_base[540] = 0x85; jpg_base[541] = 0x86; jpg_base[542] = 0x87; jpg_base[543] = 0x88; jpg_base[544] = 0x89; jpg_base[545] = 0x8A; jpg_base[546] = 0x92; jpg_base[547] = 0x93; jpg_base[548] = 0x94; jpg_base[549] = 0x95; jpg_base[550] = 0x96; jpg_base[551] = 0x97;
+    jpg_base[552] = 0x98; jpg_base[553] = 0x99; jpg_base[554] = 0x9A; jpg_base[555] = 0xA2; jpg_base[556] = 0xA3; jpg_base[557] = 0xA4; jpg_base[558] = 0xA5; jpg_base[559] = 0xA6; jpg_base[560] = 0xA7; jpg_base[561] = 0xA8; jpg_base[562] = 0xA9; jpg_base[563] = 0xAA;
+    jpg_base[564] = 0xB2; jpg_base[565] = 0xB3; jpg_base[566] = 0xB4; jpg_base[567] = 0xB5; jpg_base[568] = 0xB6; jpg_base[569] = 0xB7; jpg_base[570] = 0xB8; jpg_base[571] = 0xB9; jpg_base[572] = 0xBA; jpg_base[573] = 0xC2; jpg_base[574] = 0xC3; jpg_base[575] = 0xC4;
+    jpg_base[576] = 0xC5; jpg_base[577] = 0xC6; jpg_base[578] = 0xC7; jpg_base[579] = 0xC8; jpg_base[580] = 0xC9; jpg_base[581] = 0xCA; jpg_base[582] = 0xD2; jpg_base[583] = 0xD3; jpg_base[584] = 0xD4; jpg_base[585] = 0xD5; jpg_base[586] = 0xD6; jpg_base[587] = 0xD7;
+    jpg_base[588] = 0xD8; jpg_base[589] = 0xD9; jpg_base[590] = 0xDA; jpg_base[591] = 0xE2; jpg_base[592] = 0xE3; jpg_base[593] = 0xE4; jpg_base[594] = 0xE5; jpg_base[595] = 0xE6; jpg_base[596] = 0xE7; jpg_base[597] = 0xE8; jpg_base[598] = 0xE9; jpg_base[599] = 0xEA;
+    jpg_base[600] = 0xF2; jpg_base[601] = 0xF3; jpg_base[602] = 0xF4; jpg_base[603] = 0xF5; jpg_base[604] = 0xF6; jpg_base[605] = 0xF7; jpg_base[606] = 0xF8; jpg_base[607] = 0xF9; jpg_base[608] = 0xFA; jpg_base[609] = 0xFF; jpg_base[610] = 0xDA; jpg_base[611] = 0x00;
+    jpg_base[612] = 0x0C; jpg_base[613] = 0x03; jpg_base[614] = 0x01; jpg_base[615] = 0x00; jpg_base[616] = 0x02; jpg_base[617] = 0x11; jpg_base[618] = 0x03; jpg_base[619] = 0x11; jpg_base[620] = 0x00; jpg_base[621] = 0x3F; jpg_base[622] = 0x00; jpg_base[623] = 0xB5;
+    jpg_base[624] = 0xFF; jpg_base[625] = 0x00; jpg_base[626] = 0x04; jpg_base[627] = 0x69; jpg_base[628] = 0xF8; jpg_base[629] = 0x33; jpg_base[630] = 0xFF; jpg_base[631] = 0x00; jpg_base[632] = 0x0D; jpg_base[633] = 0x85; jpg_base[634] = 0xFF; jpg_base[635] = 0x00;
+    jpg_base[636] = 0x0B; jpg_base[637] = 0x1F; jpg_base[638] = 0xFE; jpg_base[639] = 0x2A; jpg_base[640] = 0x4F; jpg_base[641] = 0xF8; jpg_base[642] = 0x47; jpg_base[643] = 0x7F; jpg_base[644] = 0xE1; jpg_base[645] = 0x1D; jpg_base[646] = 0xFE; jpg_base[647] = 0xC7;
+    jpg_base[648] = 0xFF; jpg_base[649] = 0x00; jpg_base[650] = 0x97; jpg_base[651] = 0x3F; jpg_base[652] = 0xB5; jpg_base[653] = 0xFD; jpg_base[654] = 0xA3; jpg_base[655] = 0xED; jpg_base[656] = 0x1F; jpg_base[657] = 0x6D; jpg_base[658] = 0xFF; jpg_base[659] = 0x00;
+    jpg_base[660] = 0x6E; jpg_base[661] = 0x3D; jpg_base[662] = 0x9B; jpg_base[663] = 0x7C; jpg_base[664] = 0x9F; jpg_base[665] = 0x7C; jpg_base[666] = 0xEE; jpg_base[667] = 0xED; jpg_base[668] = 0x8E; jpg_base[669] = 0x57; jpg_base[670] = 0x8E; jpg_base[671] = 0x7F;
+    jpg_base[672] = 0x45; jpg_base[673] = 0x9F; jpg_base[674] = 0xF8; jpg_base[675] = 0x87; jpg_base[676] = 0xDF; jpg_base[677] = 0xD9; jpg_base[678] = 0xFF; jpg_base[679] = 0x00; jpg_base[680] = 0xF0; jpg_base[681] = 0xAF; jpg_base[682] = 0xED; jpg_base[683] = 0xFD;
+    jpg_base[684] = 0xBF; jpg_base[685] = 0xB5; jpg_base[686] = 0xFF; jpg_base[687] = 0x00; jpg_base[688] = 0x98; jpg_base[689] = 0x7E; jpg_base[690] = 0x4E; jpg_base[691] = 0x5E; jpg_base[692] = 0x4F; jpg_base[693] = 0x65; jpg_base[694] = 0xFF; jpg_base[695] = 0x00;
+    jpg_base[696] = 0x4F; jpg_base[697] = 0xE7; jpg_base[698] = 0x7B; jpg_base[699] = 0xF3; jpg_base[700] = 0xF9; jpg_base[701] = 0x5A; jpg_base[702] = 0xDD; jpg_base[703] = 0x6F; jpg_base[704] = 0xA5; jpg_base[705] = 0xFD; jpg_base[706] = 0x23; jpg_base[707] = 0xB8;
+    jpg_base[708] = 0x8B; jpg_base[709] = 0xFE; jpg_base[710] = 0x26; jpg_base[711] = 0x9F; jpg_base[712] = 0xFB; jpg_base[713] = 0x2F; jpg_base[714] = 0xF7; jpg_base[715] = 0x5F; jpg_base[716] = 0xD9; jpg_base[717] = 0xDF; jpg_base[718] = 0xD9; jpg_base[719] = 0xDE;
+    jpg_base[720] = 0xDF; jpg_base[721] = 0xED; jpg_base[722] = 0x7D; jpg_base[723] = 0x63; jpg_base[724] = 0xDA; jpg_base[725] = 0x7D; jpg_base[726] = 0x63; jpg_base[727] = 0xD8; jpg_base[728] = 0xF9; jpg_base[729] = 0x50; jpg_base[730] = 0xE4; jpg_base[731] = 0xE4;
+    jpg_base[732] = 0xF6; jpg_base[733] = 0x1F; jpg_base[734] = 0xDE; jpg_base[735] = 0xE6; jpg_base[736] = 0xE6; jpg_base[737] = 0xFB; jpg_base[738] = 0x3C; jpg_base[739] = 0xBA; jpg_base[740] = 0xFF; jpg_base[741] = 0x00; jpg_base[742] = 0xFF; jpg_base[743] = 0xD9;
+
+    /* 2. Progressive SOF2 8x8 4-quadrant RGB JPEG (spectral + successive scans) */
+    u8 jpg_prog[620];
+    jpg_prog[0] = 0xFF; jpg_prog[1] = 0xD8; jpg_prog[2] = 0xFF; jpg_prog[3] = 0xE0; jpg_prog[4] = 0x00; jpg_prog[5] = 0x10; jpg_prog[6] = 0x4A; jpg_prog[7] = 0x46; jpg_prog[8] = 0x49; jpg_prog[9] = 0x46; jpg_prog[10] = 0x00; jpg_prog[11] = 0x01;
+    jpg_prog[12] = 0x01; jpg_prog[13] = 0x00; jpg_prog[14] = 0x00; jpg_prog[15] = 0x01; jpg_prog[16] = 0x00; jpg_prog[17] = 0x01; jpg_prog[18] = 0x00; jpg_prog[19] = 0x00; jpg_prog[20] = 0xFF; jpg_prog[21] = 0xDB; jpg_prog[22] = 0x00; jpg_prog[23] = 0x43;
+    jpg_prog[24] = 0x00; jpg_prog[25] = 0x02; jpg_prog[26] = 0x01; jpg_prog[27] = 0x01; jpg_prog[28] = 0x01; jpg_prog[29] = 0x01; jpg_prog[30] = 0x01; jpg_prog[31] = 0x02; jpg_prog[32] = 0x01; jpg_prog[33] = 0x01; jpg_prog[34] = 0x01; jpg_prog[35] = 0x02;
+    jpg_prog[36] = 0x02; jpg_prog[37] = 0x02; jpg_prog[38] = 0x02; jpg_prog[39] = 0x02; jpg_prog[40] = 0x04; jpg_prog[41] = 0x03; jpg_prog[42] = 0x02; jpg_prog[43] = 0x02; jpg_prog[44] = 0x02; jpg_prog[45] = 0x02; jpg_prog[46] = 0x05; jpg_prog[47] = 0x04;
+    jpg_prog[48] = 0x04; jpg_prog[49] = 0x03; jpg_prog[50] = 0x04; jpg_prog[51] = 0x06; jpg_prog[52] = 0x05; jpg_prog[53] = 0x06; jpg_prog[54] = 0x06; jpg_prog[55] = 0x06; jpg_prog[56] = 0x05; jpg_prog[57] = 0x06; jpg_prog[58] = 0x06; jpg_prog[59] = 0x06;
+    jpg_prog[60] = 0x07; jpg_prog[61] = 0x09; jpg_prog[62] = 0x08; jpg_prog[63] = 0x06; jpg_prog[64] = 0x07; jpg_prog[65] = 0x09; jpg_prog[66] = 0x07; jpg_prog[67] = 0x06; jpg_prog[68] = 0x06; jpg_prog[69] = 0x08; jpg_prog[70] = 0x0B; jpg_prog[71] = 0x08;
+    jpg_prog[72] = 0x09; jpg_prog[73] = 0x0A; jpg_prog[74] = 0x0A; jpg_prog[75] = 0x0A; jpg_prog[76] = 0x0A; jpg_prog[77] = 0x0A; jpg_prog[78] = 0x06; jpg_prog[79] = 0x08; jpg_prog[80] = 0x0B; jpg_prog[81] = 0x0C; jpg_prog[82] = 0x0B; jpg_prog[83] = 0x0A;
+    jpg_prog[84] = 0x0C; jpg_prog[85] = 0x09; jpg_prog[86] = 0x0A; jpg_prog[87] = 0x0A; jpg_prog[88] = 0x0A; jpg_prog[89] = 0xFF; jpg_prog[90] = 0xDB; jpg_prog[91] = 0x00; jpg_prog[92] = 0x43; jpg_prog[93] = 0x01; jpg_prog[94] = 0x02; jpg_prog[95] = 0x02;
+    jpg_prog[96] = 0x02; jpg_prog[97] = 0x02; jpg_prog[98] = 0x02; jpg_prog[99] = 0x02; jpg_prog[100] = 0x05; jpg_prog[101] = 0x03; jpg_prog[102] = 0x03; jpg_prog[103] = 0x05; jpg_prog[104] = 0x0A; jpg_prog[105] = 0x07; jpg_prog[106] = 0x06; jpg_prog[107] = 0x07;
+    jpg_prog[108] = 0x0A; jpg_prog[109] = 0x0A; jpg_prog[110] = 0x0A; jpg_prog[111] = 0x0A; jpg_prog[112] = 0x0A; jpg_prog[113] = 0x0A; jpg_prog[114] = 0x0A; jpg_prog[115] = 0x0A; jpg_prog[116] = 0x0A; jpg_prog[117] = 0x0A; jpg_prog[118] = 0x0A; jpg_prog[119] = 0x0A;
+    jpg_prog[120] = 0x0A; jpg_prog[121] = 0x0A; jpg_prog[122] = 0x0A; jpg_prog[123] = 0x0A; jpg_prog[124] = 0x0A; jpg_prog[125] = 0x0A; jpg_prog[126] = 0x0A; jpg_prog[127] = 0x0A; jpg_prog[128] = 0x0A; jpg_prog[129] = 0x0A; jpg_prog[130] = 0x0A; jpg_prog[131] = 0x0A;
+    jpg_prog[132] = 0x0A; jpg_prog[133] = 0x0A; jpg_prog[134] = 0x0A; jpg_prog[135] = 0x0A; jpg_prog[136] = 0x0A; jpg_prog[137] = 0x0A; jpg_prog[138] = 0x0A; jpg_prog[139] = 0x0A; jpg_prog[140] = 0x0A; jpg_prog[141] = 0x0A; jpg_prog[142] = 0x0A; jpg_prog[143] = 0x0A;
+    jpg_prog[144] = 0x0A; jpg_prog[145] = 0x0A; jpg_prog[146] = 0x0A; jpg_prog[147] = 0x0A; jpg_prog[148] = 0x0A; jpg_prog[149] = 0x0A; jpg_prog[150] = 0x0A; jpg_prog[151] = 0x0A; jpg_prog[152] = 0x0A; jpg_prog[153] = 0x0A; jpg_prog[154] = 0x0A; jpg_prog[155] = 0x0A;
+    jpg_prog[156] = 0x0A; jpg_prog[157] = 0x0A; jpg_prog[158] = 0xFF; jpg_prog[159] = 0xC2; jpg_prog[160] = 0x00; jpg_prog[161] = 0x11; jpg_prog[162] = 0x08; jpg_prog[163] = 0x00; jpg_prog[164] = 0x08; jpg_prog[165] = 0x00; jpg_prog[166] = 0x08; jpg_prog[167] = 0x03;
+    jpg_prog[168] = 0x01; jpg_prog[169] = 0x11; jpg_prog[170] = 0x00; jpg_prog[171] = 0x02; jpg_prog[172] = 0x11; jpg_prog[173] = 0x01; jpg_prog[174] = 0x03; jpg_prog[175] = 0x11; jpg_prog[176] = 0x01; jpg_prog[177] = 0xFF; jpg_prog[178] = 0xC4; jpg_prog[179] = 0x00;
+    jpg_prog[180] = 0x14; jpg_prog[181] = 0x00; jpg_prog[182] = 0x01; jpg_prog[183] = 0x00; jpg_prog[184] = 0x00; jpg_prog[185] = 0x00; jpg_prog[186] = 0x00; jpg_prog[187] = 0x00; jpg_prog[188] = 0x00; jpg_prog[189] = 0x00; jpg_prog[190] = 0x00; jpg_prog[191] = 0x00;
+    jpg_prog[192] = 0x00; jpg_prog[193] = 0x00; jpg_prog[194] = 0x00; jpg_prog[195] = 0x00; jpg_prog[196] = 0x00; jpg_prog[197] = 0x00; jpg_prog[198] = 0x03; jpg_prog[199] = 0xFF; jpg_prog[200] = 0xC4; jpg_prog[201] = 0x00; jpg_prog[202] = 0x14; jpg_prog[203] = 0x01;
+    jpg_prog[204] = 0x01; jpg_prog[205] = 0x00; jpg_prog[206] = 0x00; jpg_prog[207] = 0x00; jpg_prog[208] = 0x00; jpg_prog[209] = 0x00; jpg_prog[210] = 0x00; jpg_prog[211] = 0x00; jpg_prog[212] = 0x00; jpg_prog[213] = 0x00; jpg_prog[214] = 0x00; jpg_prog[215] = 0x00;
+    jpg_prog[216] = 0x00; jpg_prog[217] = 0x00; jpg_prog[218] = 0x00; jpg_prog[219] = 0x00; jpg_prog[220] = 0x01; jpg_prog[221] = 0xFF; jpg_prog[222] = 0xDA; jpg_prog[223] = 0x00; jpg_prog[224] = 0x0C; jpg_prog[225] = 0x03; jpg_prog[226] = 0x01; jpg_prog[227] = 0x00;
+    jpg_prog[228] = 0x02; jpg_prog[229] = 0x10; jpg_prog[230] = 0x03; jpg_prog[231] = 0x10; jpg_prog[232] = 0x00; jpg_prog[233] = 0x00; jpg_prog[234] = 0x01; jpg_prog[235] = 0x51; jpg_prog[236] = 0xFF; jpg_prog[237] = 0xC4; jpg_prog[238] = 0x00; jpg_prog[239] = 0x17;
+    jpg_prog[240] = 0x10; jpg_prog[241] = 0x00; jpg_prog[242] = 0x03; jpg_prog[243] = 0x01; jpg_prog[244] = 0x00; jpg_prog[245] = 0x00; jpg_prog[246] = 0x00; jpg_prog[247] = 0x00; jpg_prog[248] = 0x00; jpg_prog[249] = 0x00; jpg_prog[250] = 0x00; jpg_prog[251] = 0x00;
+    jpg_prog[252] = 0x00; jpg_prog[253] = 0x00; jpg_prog[254] = 0x00; jpg_prog[255] = 0x00; jpg_prog[256] = 0x00; jpg_prog[257] = 0x00; jpg_prog[258] = 0x05; jpg_prog[259] = 0x07; jpg_prog[260] = 0x16; jpg_prog[261] = 0xFF; jpg_prog[262] = 0xDA; jpg_prog[263] = 0x00;
+    jpg_prog[264] = 0x08; jpg_prog[265] = 0x01; jpg_prog[266] = 0x01; jpg_prog[267] = 0x00; jpg_prog[268] = 0x01; jpg_prog[269] = 0x05; jpg_prog[270] = 0x02; jpg_prog[271] = 0x8D; jpg_prog[272] = 0x26; jpg_prog[273] = 0xD8; jpg_prog[274] = 0x1F; jpg_prog[275] = 0xFF;
+    jpg_prog[276] = 0xC4; jpg_prog[277] = 0x00; jpg_prog[278] = 0x1F; jpg_prog[279] = 0x11; jpg_prog[280] = 0x00; jpg_prog[281] = 0x02; jpg_prog[282] = 0x01; jpg_prog[283] = 0x02; jpg_prog[284] = 0x07; jpg_prog[285] = 0x00; jpg_prog[286] = 0x00; jpg_prog[287] = 0x00;
+    jpg_prog[288] = 0x00; jpg_prog[289] = 0x00; jpg_prog[290] = 0x00; jpg_prog[291] = 0x00; jpg_prog[292] = 0x00; jpg_prog[293] = 0x00; jpg_prog[294] = 0x00; jpg_prog[295] = 0x00; jpg_prog[296] = 0x11; jpg_prog[297] = 0x12; jpg_prog[298] = 0x14; jpg_prog[299] = 0x13;
+    jpg_prog[300] = 0x41; jpg_prog[301] = 0x00; jpg_prog[302] = 0x05; jpg_prog[303] = 0x07; jpg_prog[304] = 0x17; jpg_prog[305] = 0x22; jpg_prog[306] = 0x61; jpg_prog[307] = 0x72; jpg_prog[308] = 0xFF; jpg_prog[309] = 0xDA; jpg_prog[310] = 0x00; jpg_prog[311] = 0x08;
+    jpg_prog[312] = 0x01; jpg_prog[313] = 0x03; jpg_prog[314] = 0x01; jpg_prog[315] = 0x01; jpg_prog[316] = 0x3F; jpg_prog[317] = 0x01; jpg_prog[318] = 0xD4; jpg_prog[319] = 0x7C; jpg_prog[320] = 0xC7; jpg_prog[321] = 0x74; jpg_prog[322] = 0xE2; jpg_prog[323] = 0xF1;
+    jpg_prog[324] = 0x8F; jpg_prog[325] = 0x1D; jpg_prog[326] = 0xEF; jpg_prog[327] = 0x51; jpg_prog[328] = 0xAA; jpg_prog[329] = 0x27; jpg_prog[330] = 0x80; jpg_prog[331] = 0x13; jpg_prog[332] = 0xB2; jpg_prog[333] = 0x6C; jpg_prog[334] = 0x31; jpg_prog[335] = 0xFF;
+    jpg_prog[336] = 0xC4; jpg_prog[337] = 0x00; jpg_prog[338] = 0x1F; jpg_prog[339] = 0x11; jpg_prog[340] = 0x00; jpg_prog[341] = 0x01; jpg_prog[342] = 0x01; jpg_prog[343] = 0x09; jpg_prog[344] = 0x01; jpg_prog[345] = 0x00; jpg_prog[346] = 0x00; jpg_prog[347] = 0x00;
+    jpg_prog[348] = 0x00; jpg_prog[349] = 0x00; jpg_prog[350] = 0x00; jpg_prog[351] = 0x00; jpg_prog[352] = 0x00; jpg_prog[353] = 0x00; jpg_prog[354] = 0x00; jpg_prog[355] = 0x00; jpg_prog[356] = 0x12; jpg_prog[357] = 0x11; jpg_prog[358] = 0x00; jpg_prog[359] = 0x01;
+    jpg_prog[360] = 0x06; jpg_prog[361] = 0x07; jpg_prog[362] = 0x14; jpg_prog[363] = 0x16; jpg_prog[364] = 0x24; jpg_prog[365] = 0x43; jpg_prog[366] = 0x51; jpg_prog[367] = 0x62; jpg_prog[368] = 0xFF; jpg_prog[369] = 0xDA; jpg_prog[370] = 0x00; jpg_prog[371] = 0x08;
+    jpg_prog[372] = 0x01; jpg_prog[373] = 0x02; jpg_prog[374] = 0x01; jpg_prog[375] = 0x01; jpg_prog[376] = 0x3F; jpg_prog[377] = 0x01; jpg_prog[378] = 0x8E; jpg_prog[379] = 0x65; jpg_prog[380] = 0x65; jpg_prog[381] = 0xBF; jpg_prog[382] = 0x4F; jpg_prog[383] = 0x96;
+    jpg_prog[384] = 0x66; jpg_prog[385] = 0x5A; jpg_prog[386] = 0xD1; jpg_prog[387] = 0x10; jpg_prog[388] = 0x7D; jpg_prog[389] = 0xBF; jpg_prog[390] = 0xAD; jpg_prog[391] = 0xFF; jpg_prog[392] = 0xC4; jpg_prog[393] = 0x00; jpg_prog[394] = 0x1C; jpg_prog[395] = 0x10;
+    jpg_prog[396] = 0x00; jpg_prog[397] = 0x01; jpg_prog[398] = 0x03; jpg_prog[399] = 0x05; jpg_prog[400] = 0x00; jpg_prog[401] = 0x00; jpg_prog[402] = 0x00; jpg_prog[403] = 0x00; jpg_prog[404] = 0x00; jpg_prog[405] = 0x00; jpg_prog[406] = 0x00; jpg_prog[407] = 0x00;
+    jpg_prog[408] = 0x00; jpg_prog[409] = 0x00; jpg_prog[410] = 0x00; jpg_prog[411] = 0x00; jpg_prog[412] = 0x12; jpg_prog[413] = 0x00; jpg_prog[414] = 0x05; jpg_prog[415] = 0x14; jpg_prog[416] = 0x13; jpg_prog[417] = 0x24; jpg_prog[418] = 0x42; jpg_prog[419] = 0x51;
+    jpg_prog[420] = 0x71; jpg_prog[421] = 0xFF; jpg_prog[422] = 0xDA; jpg_prog[423] = 0x00; jpg_prog[424] = 0x08; jpg_prog[425] = 0x01; jpg_prog[426] = 0x01; jpg_prog[427] = 0x00; jpg_prog[428] = 0x06; jpg_prog[429] = 0x3F; jpg_prog[430] = 0x02; jpg_prog[431] = 0x71;
+    jpg_prog[432] = 0xB9; jpg_prog[433] = 0x8F; jpg_prog[434] = 0x1E; jpg_prog[435] = 0x8E; jpg_prog[436] = 0x04; jpg_prog[437] = 0x44; jpg_prog[438] = 0x7C; jpg_prog[439] = 0xD2; jpg_prog[440] = 0xFF; jpg_prog[441] = 0xC4; jpg_prog[442] = 0x00; jpg_prog[443] = 0x18;
+    jpg_prog[444] = 0x10; jpg_prog[445] = 0x00; jpg_prog[446] = 0x02; jpg_prog[447] = 0x03; jpg_prog[448] = 0x00; jpg_prog[449] = 0x00; jpg_prog[450] = 0x00; jpg_prog[451] = 0x00; jpg_prog[452] = 0x00; jpg_prog[453] = 0x00; jpg_prog[454] = 0x00; jpg_prog[455] = 0x00;
+    jpg_prog[456] = 0x00; jpg_prog[457] = 0x00; jpg_prog[458] = 0x00; jpg_prog[459] = 0x00; jpg_prog[460] = 0x00; jpg_prog[461] = 0x00; jpg_prog[462] = 0x11; jpg_prog[463] = 0x51; jpg_prog[464] = 0xB1; jpg_prog[465] = 0xF0; jpg_prog[466] = 0xFF; jpg_prog[467] = 0xDA;
+    jpg_prog[468] = 0x00; jpg_prog[469] = 0x08; jpg_prog[470] = 0x01; jpg_prog[471] = 0x01; jpg_prog[472] = 0x00; jpg_prog[473] = 0x01; jpg_prog[474] = 0x3F; jpg_prog[475] = 0x21; jpg_prog[476] = 0xDE; jpg_prog[477] = 0xC8; jpg_prog[478] = 0x94; jpg_prog[479] = 0x57;
+    jpg_prog[480] = 0x3F; jpg_prog[481] = 0xFF; jpg_prog[482] = 0xDA; jpg_prog[483] = 0x00; jpg_prog[484] = 0x0C; jpg_prog[485] = 0x03; jpg_prog[486] = 0x01; jpg_prog[487] = 0x00; jpg_prog[488] = 0x02; jpg_prog[489] = 0x00; jpg_prog[490] = 0x03; jpg_prog[491] = 0x00;
+    jpg_prog[492] = 0x00; jpg_prog[493] = 0x00; jpg_prog[494] = 0x10; jpg_prog[495] = 0x7F; jpg_prog[496] = 0xFF; jpg_prog[497] = 0xC4; jpg_prog[498] = 0x00; jpg_prog[499] = 0x16; jpg_prog[500] = 0x11; jpg_prog[501] = 0x01; jpg_prog[502] = 0x01; jpg_prog[503] = 0x01;
+    jpg_prog[504] = 0x00; jpg_prog[505] = 0x00; jpg_prog[506] = 0x00; jpg_prog[507] = 0x00; jpg_prog[508] = 0x00; jpg_prog[509] = 0x00; jpg_prog[510] = 0x00; jpg_prog[511] = 0x00; jpg_prog[512] = 0x00; jpg_prog[513] = 0x00; jpg_prog[514] = 0x00; jpg_prog[515] = 0x00;
+    jpg_prog[516] = 0x00; jpg_prog[517] = 0xF0; jpg_prog[518] = 0x21; jpg_prog[519] = 0x51; jpg_prog[520] = 0xFF; jpg_prog[521] = 0xDA; jpg_prog[522] = 0x00; jpg_prog[523] = 0x08; jpg_prog[524] = 0x01; jpg_prog[525] = 0x03; jpg_prog[526] = 0x01; jpg_prog[527] = 0x01;
+    jpg_prog[528] = 0x3F; jpg_prog[529] = 0x10; jpg_prog[530] = 0x17; jpg_prog[531] = 0x83; jpg_prog[532] = 0x1E; jpg_prog[533] = 0x15; jpg_prog[534] = 0xFF; jpg_prog[535] = 0xC4; jpg_prog[536] = 0x00; jpg_prog[537] = 0x19; jpg_prog[538] = 0x11; jpg_prog[539] = 0x01;
+    jpg_prog[540] = 0x00; jpg_prog[541] = 0x02; jpg_prog[542] = 0x03; jpg_prog[543] = 0x00; jpg_prog[544] = 0x00; jpg_prog[545] = 0x00; jpg_prog[546] = 0x00; jpg_prog[547] = 0x00; jpg_prog[548] = 0x00; jpg_prog[549] = 0x00; jpg_prog[550] = 0x00; jpg_prog[551] = 0x00;
+    jpg_prog[552] = 0x00; jpg_prog[553] = 0x00; jpg_prog[554] = 0x00; jpg_prog[555] = 0x11; jpg_prog[556] = 0x21; jpg_prog[557] = 0x41; jpg_prog[558] = 0x61; jpg_prog[559] = 0x71; jpg_prog[560] = 0xF0; jpg_prog[561] = 0xFF; jpg_prog[562] = 0xDA; jpg_prog[563] = 0x00;
+    jpg_prog[564] = 0x08; jpg_prog[565] = 0x01; jpg_prog[566] = 0x02; jpg_prog[567] = 0x01; jpg_prog[568] = 0x01; jpg_prog[569] = 0x3F; jpg_prog[570] = 0x10; jpg_prog[571] = 0xEA; jpg_prog[572] = 0xF5; jpg_prog[573] = 0xE7; jpg_prog[574] = 0x75; jpg_prog[575] = 0x0B;
+    jpg_prog[576] = 0x63; jpg_prog[577] = 0xFF; jpg_prog[578] = 0xC4; jpg_prog[579] = 0x00; jpg_prog[580] = 0x18; jpg_prog[581] = 0x10; jpg_prog[582] = 0x00; jpg_prog[583] = 0x02; jpg_prog[584] = 0x03; jpg_prog[585] = 0x00; jpg_prog[586] = 0x00; jpg_prog[587] = 0x00;
+    jpg_prog[588] = 0x00; jpg_prog[589] = 0x00; jpg_prog[590] = 0x00; jpg_prog[591] = 0x00; jpg_prog[592] = 0x00; jpg_prog[593] = 0x00; jpg_prog[594] = 0x00; jpg_prog[595] = 0x00; jpg_prog[596] = 0x00; jpg_prog[597] = 0x00; jpg_prog[598] = 0x11; jpg_prog[599] = 0x21;
+    jpg_prog[600] = 0x51; jpg_prog[601] = 0xE1; jpg_prog[602] = 0xF0; jpg_prog[603] = 0xFF; jpg_prog[604] = 0xDA; jpg_prog[605] = 0x00; jpg_prog[606] = 0x08; jpg_prog[607] = 0x01; jpg_prog[608] = 0x01; jpg_prog[609] = 0x00; jpg_prog[610] = 0x01; jpg_prog[611] = 0x3F;
+    jpg_prog[612] = 0x10; jpg_prog[613] = 0xC2; jpg_prog[614] = 0x09; jpg_prog[615] = 0xBA; jpg_prog[616] = 0x18; jpg_prog[617] = 0x07; jpg_prog[618] = 0xFF; jpg_prog[619] = 0xD9;
+
+    gfx::tex_t *tb = gfx::tex_load_mem(&jpg_base[0], 744);
+    _check(tb != (gfx::tex_t *)(0) && tb->pixels != (u32 *)(0),
+           "jpg: Baseline SOF0 8x8 decoded via tex_load_mem");
+
+    gfx::tex_t *tp = gfx::tex_load_mem(&jpg_prog[0], 620);
+    _check(tp != (gfx::tex_t *)(0) && tp->pixels != (u32 *)(0),
+           "jpg: Progressive SOF2 8x8 decoded via tex_load_mem");
+
+    if (tb && tp)
+    {
+        _check_eq((i64)tb->w, 8, "jpg: baseline w == 8");
+        _check_eq((i64)tb->h, 8, "jpg: baseline h == 8");
+        _check_eq((i64)tp->w, 8, "jpg: progressive w == 8");
+        _check_eq((i64)tp->h, 8, "jpg: progressive h == 8");
+        _check_hex((i64)tb->pixels[9],  0xFFE21F1B, "jpg: baseline (1,1) red quadrant exact");
+        _check_hex((i64)tb->pixels[14], 0xFF21DC2B, "jpg: baseline (6,1) green quadrant exact");
+        _check_hex((i64)tb->pixels[49], 0xFF2427EE, "jpg: baseline (1,6) blue quadrant exact");
+        _check_hex((i64)tb->pixels[54], 0xFFE9E6D5, "jpg: baseline (6,6) white quadrant exact");
+        _check(c::memcmp((u8 *)tb->pixels, (u8 *)tp->pixels, 64 * 4) == 0,
+               "jpg: Progressive SOF2 matches Baseline SOF0 bit-for-bit");
+    }
+
+    if (tb)
+    {
+        gfx::tex_free(tb);
+    }
+    if (tp)
+    {
+        gfx::tex_free(tp);
+    }
+}
+
+void _test_mp3_and_ogg_codecs()
+{
+    _section("CODECS: KERNEL MP3 & OGG VORBIS (AOT_SOUND_DECODE)");
+
+    aot_sound_t snd;
+
+    /* 1. Valid MPEG-1 Layer III 44.1 kHz mono 440 Hz sine-tone (1670 B) */
+    u8 *mp3_buf = (u8 *)c::malloc(1670);
+    _check(mp3_buf != (u8 *)(0), "mp3: allocate fixture buffer");
+    if (mp3_buf)
+    {
+        u32 pos = 0;
+        _hex_append(mp3_buf, &pos, "FFFB50C00000000000000000000000000000000000496E666F0000000F000000");
+        _hex_append(mp3_buf, &pos, "0700000686003F3F3F3F3F3F3F3F3F3F3F3F3F3F5F5F5F5F5F5F5F5F5F5F5F5F");
+        _hex_append(mp3_buf, &pos, "5F5F7F7F7F7F7F7F7F7F7F7F7F7F7F7F9F9F9F9F9F9F9F9F9F9F9F9F9F9F9FBF");
+        _hex_append(mp3_buf, &pos, "BFBFBFBFBFBFBFBFBFBFBFBFBFDFDFDFDFDFDFDFDFDFDFDFDFDFDFFFFFFFFFFF");
+        _hex_append(mp3_buf, &pos, "FFFFFFFFFFFFFFFFFF000000004C61766336312E332E00000000000000000000");
+        _hex_append(mp3_buf, &pos, "00002405220000000000000686FB66C552000000000000000000000000000000");
+        _hex_append(mp3_buf, &pos, "00000000000000000000000000000000FFFB50C400000A70551815C780096F11");
+        _hex_append(mp3_buf, &pos, "ACF736F24233BA14D3AB335FAE4D3257301218DD93A3B65E8EB90C03434D5CE6");
+        _hex_append(mp3_buf, &pos, "374310D306C3250C0C340A070013112112200860E710F2164ECD334D0F43D0C4");
+        _hex_append(mp3_buf, &pos, "3158AC56323C78F1FBF7EFDFDC3C30000000003C3C3C3D208000035F68F87C3F");
+        _hex_append(mp3_buf, &pos, "1B0140000000768C89C9378C366B88DC0AA46964E235C8933606564F40547333");
+        _hex_append(mp3_buf, &pos, "08069B1C7C578717E2F018E791C64F8857FDE0B9A8E88E6243945FFE5CD57B43");
+        _hex_append(mp3_buf, &pos, "D9E11CC69762FFFFB7F7DDEEC55C3E0D7E59A2A315301F80D3302180D1307782");
+        _hex_append(mp3_buf, &pos, "FFFB52C40583C8D427141DF1000113052241DFF44829301701E2303CC29837D0");
+        _hex_append(mp3_buf, &pos, "7C1336260E8F31E604E530EC02A9306FC234307FC1F2308A41AA302E40A84926");
+        _hex_append(mp3_buf, &pos, "2E98321A0181AFFFFFFFFFFFFFFFFFFF4985A199934541A52A59C5552189FA40");
+        _hex_append(mp3_buf, &pos, "A9C0DDEE59BF5640D98A281761CCAFA9A9AB89A5CA51A5B18997E57985007200");
+        _hex_append(mp3_buf, &pos, "D9C3FF18A4B6E5FFFFD7FFFF57FFFFDDFFFF77FBBD6A321C963250C933353C35");
+        _hex_append(mp3_buf, &pos, "626530C5C75A3529B90E3507473030B5820F35BA28C9C61366AB0E095935819C");
+        _hex_append(mp3_buf, &pos, "04464D575A5B7F61CFFFFFFFFFFFFFFFFFFFFB52C41D83C7EC27160EFF824116");
+        _hex_append(mp3_buf, &pos, "856241DFF448FF47FFFD261A05065193E69827871BD1A628C0F907094F704702");
+        _hex_append(mp3_buf, &pos, "F0FA0629685B27353E06A42E4693AA269147865B16461281E838CEDFC8DD3D8E");
+        _hex_append(mp3_buf, &pos, "D9FFD9F67FFFFFFFFE9F47FFA7FFF6693218993244CC331143352E7230BD8785");
+        _hex_append(mp3_buf, &pos, "34F6FA4934D5075B30AD422035126CCB25436928CE1B4A35A98004494D67567A");
+        _hex_append(mp3_buf, &pos, "F087EFFFFDDFFFFFFFFFFFFFEF30F41F32A09434E52F390A70314CC77B387639");
+        _hex_append(mp3_buf, &pos, "213842C785315102C239C5EB351D77347956345E4B32BCB730881041F670FFC6");
+        _hex_append(mp3_buf, &pos, "292DFFFB52C43903C7A025160EFF82410F852241DFF4489C5FFFFD7FFFFFFFFF");
+        _hex_append(mp3_buf, &pos, "DDFFFF77FFD73214983230D132F54A34EA7F30B547AC34C13B7034A1478230A4");
+        _hex_append(mp3_buf, &pos, "0231347AA0CC44736DA60E253B35C1740C4E4D575A76F89BFFFFFFFFFFFFFFFF");
+        _hex_append(mp3_buf, &pos, "FFEEFFFFBCC52068CCD284D70530EA5AB4C60C20A0E74BF8F8E65A20E0C61F0C");
+        _hex_append(mp3_buf, &pos, "3CECE8B0D726C0D3F64CD32AB0CC0360C2905CB90C3DD87FE5F633B3F4FA7ECF");
+        _hex_append(mp3_buf, &pos, "FFFB7FFFFD3E9FFF4FFA7ECD2A305280C4301D806A3032C29D30F6447931ACCC");
+        _hex_append(mp3_buf, &pos, "713475F94735E201B1304A40AE302940BF301AFFFB52C45683C7D825160EFF82");
+        _hex_append(mp3_buf, &pos, "411E856201DFF4484057300E8039300B4196302CC0523013801C300280045411");
+        _hex_append(mp3_buf, &pos, "BB61C2CEE900000012B713D2580A00000000030810F931D0F0130670B033FA3D");
+        _hex_append(mp3_buf, &pos, "F306D11A31911643773193309C090358B1B4300D02F303B10930160293098002");
+        _hex_append(mp3_buf, &pos, "4B80E1090C0090100E9674D324141986E0260048C99CEBC6258232164A66AAAB");
+        _hex_append(mp3_buf, &pos, "0275B9630C004CA4517393D97CB0265D06C3F4F6E1C8C3C6EAB6B22869C277A3");
+        _hex_append(mp3_buf, &pos, "F0D43DCCF3EE186B3FE67F9D6A6CEB5A019F75E2A851E117DE2BD9001F36D1CE");
+        _hex_append(mp3_buf, &pos, "74F38CE4FFFB52C471000860271615F100225793A5773D9000D30F140066561B");
+        _hex_append(mp3_buf, &pos, "D8C715C061034AF8E5C837EA814A8500988120A0ADAB220802852C12918E2045");
+        _hex_append(mp3_buf, &pos, "5124453DA2EB9C892F1C98BB96D5A63ECADACDA595BF5AD6666AB7C1574151E1");
+        _hex_append(mp3_buf, &pos, "AACEF12A4C414D45332E313031202862657461203329AAAAAAAAAAAAAAAAAAAA");
+        _hex_append(mp3_buf, &pos, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+        _hex_append(mp3_buf, &pos, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+        _hex_append(mp3_buf, &pos, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFFFB52C46283CA7480F41D");
+        _hex_append(mp3_buf, &pos, "A6000000003480000004AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+        _hex_append(mp3_buf, &pos, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+        _hex_append(mp3_buf, &pos, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+        _hex_append(mp3_buf, &pos, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+        _hex_append(mp3_buf, &pos, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+        _hex_append(mp3_buf, &pos, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+        _hex_append(mp3_buf, &pos, "AAAAAAAAAAAA");
+        _check_eq((i64)pos, 1670, "mp3: fixture hex decoded exact length");
+
+        c::memset((u8 *)&snd, 0, sizeof(aot_sound_t));
+        bool ok = aot_sound_decode(mp3_buf, pos, &snd);
+        _check(ok && snd.pcm != (i16 *)(0), "mp3: decoded via aot_sound_decode");
+        if (ok)
+        {
+            _check_eq((i64)snd.rate, 44100, "mp3: rate == 44100");
+            _check_eq((i64)snd.channels, 1, "mp3: channels == 1");
+            _check_eq((i64)snd.frames, 6174, "mp3: frames == 6174");
+            _check(_check_sine_pcm(snd.pcm, snd.frames, snd.rate, 390, 490, 18000, 26000),
+                   "mp3: decoded 440 Hz sine energy, frequency, and peak valid");
+            aot_sound_free(&snd);
+        }
+
+        /* 2. Same MP3 wrapped with a 20-byte ID3v2.3 prefix tag */
+        u32 id3_len = pos + 20;
+        u8 *id3_buf = (u8 *)c::malloc((u64)id3_len);
+        _check(id3_buf != (u8 *)(0), "mp3: allocate ID3v2 wrapped buffer");
+        if (id3_buf)
+        {
+            c::memset(id3_buf, 0, 20);
+            id3_buf[0] = 'I';
+            id3_buf[1] = 'D';
+            id3_buf[2] = '3';
+            id3_buf[3] = 3;
+            id3_buf[9] = 10; /* 10-byte ID3v2 payload */
+            c::memcpy(id3_buf + 20, mp3_buf, (u64)pos);
+
+            c::memset((u8 *)&snd, 0, sizeof(aot_sound_t));
+            bool iok = aot_sound_decode(id3_buf, id3_len, &snd);
+            _check(iok && snd.pcm != (i16 *)(0), "mp3: ID3v2-prefixed MP3 decoded via aot_sound_decode");
+            if (iok)
+            {
+                _check_eq((i64)snd.rate, 44100, "mp3: ID3v2 rate == 44100");
+                _check_eq((i64)snd.channels, 1, "mp3: ID3v2 channels == 1");
+                _check_eq((i64)snd.frames, 6174, "mp3: ID3v2 frames == 6174");
+                _check(_check_sine_pcm(snd.pcm, snd.frames, snd.rate, 390, 490, 18000, 26000),
+                       "mp3: ID3v2 decoded 440 Hz waveform valid");
+                aot_sound_free(&snd);
+            }
+            c::free(id3_buf);
+        }
+        c::free(mp3_buf);
+    }
+
+    /* 3. Valid Ogg Vorbis I 44.1 kHz mono 440 Hz sine-tone (3648 B) */
+    u8 *ogg_buf = (u8 *)c::malloc(3648);
+    _check(ogg_buf != (u8 *)(0), "ogg: allocate fixture buffer");
+    if (ogg_buf)
+    {
+        u32 pos = 0;
+        _hex_append(ogg_buf, &pos, "4F676753000200000000000000001889380E00000000FE53C430011E01766F72");
+        _hex_append(ogg_buf, &pos, "626973000000000144AC00000000000060EA000000000000B8014F6767530000");
+        _hex_append(ogg_buf, &pos, "00000000000000001889380E01000000D058366D0D3EFFFFFFFFFFFFFFFFFFFF");
+        _hex_append(ogg_buf, &pos, "FFC903766F726269730C0000004C61766636312E312E313030010000001E0000");
+        _hex_append(ogg_buf, &pos, "00656E636F6465723D4C61766336312E332E313030206C6962766F7262697301");
+        _hex_append(ogg_buf, &pos, "05766F726269731F424356010000010018635429469952D24A89197394314699");
+        _hex_append(ogg_buf, &pos, "62924A89A5841642489D731453A939D79C6BACB9B52084101A5350290599528E");
+        _hex_append(ogg_buf, &pos, "526919639029059952104B492574123A279D63105B49C1D6986B8B41B61C840D");
+        _hex_append(ogg_buf, &pos, "9A524C29C494528A420819538C29C594524A420725740E3AE61C538E4A2841B8");
+        _hex_append(ogg_buf, &pos, "9C73ABB59696638BA974924AE724644C42482985924A07A5534E42483596D652");
+        _hex_append(ogg_buf, &pos, "291D7352526A41E820841042B620840D82D0905500000100C040101AB20A0050");
+        _hex_append(ogg_buf, &pos, "0000108AA1188A028486AC020032000004A0288EE2288E233992634916101AB2");
+        _hex_append(ogg_buf, &pos, "0A00000200100000C07014499114C9B1244BD22C4BD34451557DD5365555F675");
+        _hex_append(ogg_buf, &pos, "5DD7755DD77520346415000001004048A799A51A20C20C6418080D5905002000");
+        _hex_append(ogg_buf, &pos, "00004628C210034243560100000100006228398826B4E67C738E836639682AC5");
+        _hex_append(ogg_buf, &pos, "E6747022D5E6496E2AE6E69C73CE39279B73C638E79C738A7266316826B4E69C");
+        _hex_append(ogg_buf, &pos, "73128366296826B4E69C739EC4E6416BAAB4E69C73C639A783714618E79C739A");
+        _hex_append(ogg_buf, &pos, "B4E6416A36D6E69C7316B4A6396A2EC5E69C7322E5E6496D2ED5E69C73CE39E7");
+        _hex_append(ogg_buf, &pos, "9C73CE39E79C73AA17A773704E38E79C73A2F6E65A6E4217E79C733E19A77B73");
+        _hex_append(ogg_buf, &pos, "4238E79C73CE39E79C73CE39E79C7382D0905500001000004118368671A72048");
+        _hex_append(ogg_buf, &pos, "9FA38118458869C8A407DDA3C324680C720AA947A3A39152EA209454C649299D");
+        _hex_append(ogg_buf, &pos, "20346415000008000021841452482185145248218514528821861862C829A79C");
+        _hex_append(ogg_buf, &pos, "820A2AA9A4A28A32CA2CB3CC32CB2CB3CC32EBB0B3CE3AEC30C410430CADB412");
+        _hex_append(ogg_buf, &pos, "4B4DB5D55863ADB9E79C6B0ED25A69ADB5D64A29A594524A29080D5905008000");
+        _hex_append(ogg_buf, &pos, "0010081964904146218514528821A69C72CA29A8A00242435601008000000200");
+        _hex_append(ogg_buf, &pos, "00003CC97344477444477444477444477444C7733C47944449944449B44CCBD4");
+        _hex_append(ogg_buf, &pos, "4C4F1555D5955D5BD665DDF66D611776DDF775DFF775E3D78561599665599665");
+        _hex_append(ogg_buf, &pos, "5996655996655996655982D09055000008000080104208218514524821A51863");
+        _hex_append(ogg_buf, &pos, "CC31E7A0935042203464150000080020000000C0511CC57124477224C9922C49");
+        _hex_append(ogg_buf, &pos, "93344BB33CCDD33C4DF44451144DD35445577445DDB445D9944DD7744DD97455");
+        _hex_append(ogg_buf, &pos, "59B55D59B66DD9D66D5F966DDFF77DDFF77DDFF77DDFF77DDFF7751D080D5905");
+        _hex_append(ogg_buf, &pos, "00480000E8488EA4488AA4488EE338922401A121AB00001900000100288AA338");
+        _hex_append(ogg_buf, &pos, "8EE34892244996A4499EE559A2666AA6677AAAA802A121AB0000400000010000");
+        _hex_append(ogg_buf, &pos, "000000289AE229A6E229A2E239A2234AA2655AA2A66AAE289BB2EBBAAEEBBAAE");
+        _hex_append(ogg_buf, &pos, "EBBAAEEBBAAEEBBAAEEBBAAEEBBAAEEBBAAEEBBAAEEBBAAEEBBAAEEBBA2E101A");
+        _hex_append(ogg_buf, &pos, "B20A00900000D0911CC9911C49911449911CC90142435601003200000200700C");
+        _hex_append(ogg_buf, &pos, "C79014C9B12C4BD33CCDD33C4DF4444FF44C4F155DD105424356010080000002");
+        _hex_append(ogg_buf, &pos, "00000000003024C3522C4773344994544BB5544DB5544B15554F555555555555");
+        _hex_append(ogg_buf, &pos, "555555555555555555555555555555555555555555555555555555354DD3344D");
+        _hex_append(ogg_buf, &pos, "2034642500000400C0628DC1E520212525E5DE10C210939E312621B55E210491");
+        _hex_append(ogg_buf, &pos, "92DE310615839E32A20C72DE42E310831E080D59110044010000C620C71073C8");
+        _hex_append(ogg_buf, &pos, "3947A9931239E7A874941AE71CA58E526729C59862CD2895D852AC8D738E5247");
+        _hex_append(ogg_buf, &pos, "ADA394622C2D7694528DA9C6020000021C0000022C8442435604005100008431");
+        _hex_append(ogg_buf, &pos, "4829A414628C39A79C438C29E798738631E61C738E39E7A074522AE79C744E4A");
+        _hex_append(ogg_buf, &pos, "C418738E39A79C73523A2795734E4A27A100008000070080000BA1D090150140");
+        _hex_append(ogg_buf, &pos, "9C008041923C4FF2345194344F144553745D51345DD7F23CD5F44C53553DD154");
+        _hex_append(ogg_buf, &pos, "5553556DD9545559963CCF343DD35455CF3455D5545559365555964555D56DD3");
+        _hex_append(ogg_buf, &pos, "7575DB7455DD966DDBF75D5B167651556DDD545DDB3755D7F65DD9F67D59D675");
+        _hex_append(ogg_buf, &pos, "63F23C55F54CD3753DD37465D5756D5B755D5DF74C53964DD79565D3756DDB95");
+        _hex_append(ogg_buf, &pos, "655D7765D9F735D3745DD35565D9745DD9766557B75D59F67DD37585DF95655F");
+        _hex_append(ogg_buf, &pos, "57655918765DF7855BD795E5745DDD576557375659F67D5BD785E1D67561993C");
+        _hex_append(ogg_buf, &pos, "4F553DD3745DCF345D57755D5F575DD7D635D39465D3756DD9545D597665D9F7");
+        _hex_append(ogg_buf, &pos, "5D57D675CF3465D9745DDB365D57965D59F67D579675DD745D5F576559F85557");
+        _hex_append(ogg_buf, &pos, "F67559D795E1D66DE1375DD7F75559F685579675E1D67561B9755D183E55F57D");
+        _hex_append(ogg_buf, &pos, "537685E17465DFD785DF596E5D3896D1757D61956DE1586559397EE15896DDF7");
+        _hex_append(ogg_buf, &pos, "9565745D5F586DD918565916865FF89DE5F67DE378755D196EDDE7CCBAEF0CC7");
+        _hex_append(ogg_buf, &pos, "EFA4FBCAD3D56D63997DDD59665F778EE1183ABFF0E3A9AAAF9BAE2B0CA72C0B");
+        _hex_append(ogg_buf, &pos, "BFEDEBC6B3FBBEB28CAEEBFBAA2C0BBF2ADBC2B1EBBEF3FCBEB02CA3ECFAC26A");
+        _hex_append(ogg_buf, &pos, "CBC2B0DAB631DCBE6E2CBF701CCB6BEBCA31EBBE51B6757C5F780AC3F374755D");
+        _hex_append(ogg_buf, &pos, "79665DC7F67574E347387ECA000080010700800013CA40A1212B02803801008F");
+        _hex_append(ogg_buf, &pos, "2489A26459A2285996288AA6E8BAA268BAAEA469A6A9699E695A9A679AA669AA");
+        _hex_append(ogg_buf, &pos, "B2299AAE2C699A695A9E669A9AA799A6689AAE6B9AA6AC8AA629CBA66ACAB269");
+        _hex_append(ogg_buf, &pos, "9AB2ECBAB26DBBAE6CDBA269CAB2699AB26C9AA62CBBB2ABDBAEECEABAA459A6");
+        _hex_append(ogg_buf, &pos, "A9799E696A9E679AA66ACAB2699AAEAB799E6A7A9E68AA9E28AAAA6AAAAAADAA");
+        _hex_append(ogg_buf, &pos, "AA2C5B9E679A9AE8A9A6278AAA6AAAA6AD9AAA2ACBA6AADAB269AAB66CAAAA6D");
+        _hex_append(ogg_buf, &pos, "BBAAECFAB26DEBBA69AAB26DAAA62D9BAA6ADBAEECEAB22CDBBA2F699A696A9E");
+        _hex_append(ogg_buf, &pos, "679A9AE799A6699AB26C9AAA2B5B9EA79A9E28AAAAE689A66AAAAA2C9BA6AACA");
+        _hex_append(ogg_buf, &pos, "96E799AA278AAAEA899E6B9AAA2ACBA66ADAAA699AB66CAAAA2D9BA62ACBAE6D");
+        _hex_append(ogg_buf, &pos, "FBBEEBCAB26EAAAA6C9BAA6AEBA66ACAB26CCBBEEFCAAAEE8AA629CBA6AADAB2");
+        _hex_append(ogg_buf, &pos, "69AAB22DDBB2EFCBB2ACFBA269CAB269AAB26DAAAA2ECBB26D1BB36CFBBA689A");
+        _hex_append(ogg_buf, &pos, "B26DAAA62D9BAA2ADBB22DFBBA2CDBBAEFCAAE6FABAAACEBB22DFBBAEEFAAE70");
+        _hex_append(ogg_buf, &pos, "EBBA30BCB26CFBAAACFABA2BDBBA6FEB32DBF67D44D3946553356DDB54555976");
+        _hex_append(ogg_buf, &pos, "65D9F665DBF67DD1346D5B55555B364DD5B66559F67D59B66D61344DD9365555");
+        _hex_append(ogg_buf, &pos, "D64DD5B46D59966D61B665E17665D9B7655BF675D795755FD77DE3D765DDE6BA");
+        _hex_append(ogg_buf, &pos, "B2EDCBB2ADFBAAABFAB6EEFBC270EBAEF00A0000187000000830A10C141AB212");
+        _hex_append(ogg_buf, &pos, "00880200008C618C31088D52CE3907A151CA39E72064CE41082195CC39082194");
+        _hex_append(ogg_buf, &pos, "923907A1949432E72094925208A194945A0B219494526B0500001438000004D8");
+        _hex_append(ogg_buf, &pos, "A029B13840A1212B018054000083E35896E799A26ADAB263499E278AAAA9AAB6");
+        _hex_append(ogg_buf, &pos, "ED4896E789A269AAAA6D5B9E278AA6A9AAAEEBEB9AE789A269AAAAEBEABA689A");
+        _hex_append(ogg_buf, &pos, "A6A9AAAEEBBABA2E9AA2A9AAAAEBBAB2AE9BA6AAAAAE2BBBB2ECEBA6AAAAAAEB");
+        _hex_append(ogg_buf, &pos, "CAAE2CFBC2AABAAE2BCBB26DEBC2B0AAAEEBCAB26CDBB66FDCBAAEEBBEEFFBC2");
+        _hex_append(ogg_buf, &pos, "91ADEBBA2EFCC2310C470100E0090E00400536AC8E705234165868C84A002003");
+        _hex_append(ogg_buf, &pos, "008030062183104206218490524A21A59412000030E000001060421928346425");
+        _hex_append(ogg_buf, &pos, "0010030000100121831042082184104208218410420821841042E79C73CE39E7");
+        _hex_append(ogg_buf, &pos, "9C73CE0900D88F7000907A303131858586AC0400520100006394528A31E72044");
+        _hex_append(ogg_buf, &pos, "8C39C61874124A8A18738E3107A5A45439072184545ACBAD720E420829B5545B");
+        _hex_append(ogg_buf, &pos, "E69C94D6628C39C6CC392929C55673CEA194D462ACB9E69A3B29ADD59A6BCDB9");
+        _hex_append(ogg_buf, &pos, "96D66ACD35E75C732EADC59A6BCE35E7DC72CC35E79C73CE39C69C73CE39E79C");
+        _hex_append(ogg_buf, &pos, "730100380D0E00A00736AC8E705234165868C84A0020150080404629C69C730E");
+        _hex_append(ogg_buf, &pos, "3A841463CE390721844821C69C730E42081563CE39071D84102AC61C730E4208");
+        _hex_append(ogg_buf, &pos, "2164CE390721841042C89C830E3A082184D041072184104228A5731042082184");
+        _hex_append(ogg_buf, &pos, "124A08218410420821840E420821841042082184104208A19412420821845042");
+        _hex_append(ogg_buf, &pos, "282514000058E000001060C3EA08274563818586AC0400800000208725A89433");
+        _hex_append(ogg_buf, &pos, "619063D063439072D44C8310534E74A69893DA4CC514640E44279D44865A50B6");
+        _hex_append(ogg_buf, &pos, "97CC0200002008000830010406080ABE1002620C0040102233444261152C3028");
+        _hex_append(ogg_buf, &pos, "8306877900F00011211100242628D22E2EA0CB00177471D78110821084201607");
+        _hex_append(ogg_buf, &pos, "5040020E4EB8E189373CE10627E814953A080000000000030078000038288088");
+        _hex_append(ogg_buf, &pos, "88E62A2C2E30323436383A3C0200000000C005003E00008E0F2022A2B90A8B0B");
+        _hex_append(ogg_buf, &pos, "8C0C8D0D8E0E8F00000000000000000020202000000000001000000020204F67");
+        _hex_append(ogg_buf, &pos, "675300041E180000000000001889380E020000009E7EE220081F3B212222233B");
+        _hex_append(ogg_buf, &pos, "A26CD3E8F3DCE61F5D00CB0CDFCACBC746F3CD37DF7CF35555A5D3E9743A2D13");
+        _hex_append(ogg_buf, &pos, "7ADADE335729EB88CF897DA70A20710000A0420100000080F5990162FBF186D6");
+        _hex_append(ogg_buf, &pos, "E36B8ECF59F749188DF09D7968BB1434202650053409A6001DB000DEEADE5A77");
+        _hex_append(ogg_buf, &pos, "297D671A9CF833C14901000000000000000000DC17000040D7AA2600DEEADEAA");
+        _hex_append(ogg_buf, &pos, "77297D67C089BF139C14000000000000000000409F690000801BD6600A00DEEA");
+        _hex_append(ogg_buf, &pos, "DEAA77297D67019CF853C049010000000000000000003CBF0000C0F842500600");
+        _hex_append(ogg_buf, &pos, "DEEADE5A77297D67A9C1893F059C14000300000000000000806C930000A0FB2D");
+        _hex_append(ogg_buf, &pos, "4C00005ECADE87AE529E237EDDD8773238451DF0FBAF015016000000A0A264F5");
+        _hex_append(ogg_buf, &pos, "2D3DFB515D79C7F8CCB202121804302695704A630FFCF3970C9C000F74001E78");
+        _hex_append(ogg_buf, &pos, "9D37EEE19DC2AC3F70C2076F0FF4E43E8D311809E770C092244958282BA688E7");
+        _hex_append(ogg_buf, &pos, "A3071DCF799AF47CEDC9FBF79D9FD0686878B76BEF882E66797B7B7BF35856D7");
+        _hex_append(ogg_buf, &pos, "D7D7D7D7E1EDEDEDED4D585B5F5F5F575EDFDEDEDE3C96F5F5F5F562CEDBDBDB");
+        _hex_append(ogg_buf, &pos, "DB1B94EBEBEBEB0ACFDBDBDBA547AFAFAFAFDB9CB7B7B7B714585F5F5F5F87E7");
+        _hex_append(ogg_buf, &pos, "EDEDED4DA0D7D7D76DE0EDED2D05585F5FB7339CCBB71400D612A80136014002");
+        _check_eq((i64)pos, 3648, "ogg: fixture hex decoded exact length");
+
+        c::memset((u8 *)&snd, 0, sizeof(aot_sound_t));
+        bool ok = aot_sound_decode(ogg_buf, pos, &snd);
+        _check(ok && snd.pcm != (i16 *)(0), "ogg: decoded via aot_sound_decode");
+        if (ok)
+        {
+            _check_eq((i64)snd.rate, 44100, "ogg: rate == 44100");
+            _check_eq((i64)snd.channels, 1, "ogg: channels == 1");
+            _check_eq((i64)snd.frames, 6174, "ogg: frames == 6174");
+            _check(_check_sine_pcm(snd.pcm, snd.frames, snd.rate, 390, 490, 19000, 27000),
+                   "ogg: decoded 440 Hz sine energy, frequency, and peak valid");
+            aot_sound_free(&snd);
+        }
+        c::free(ogg_buf);
+    }
+}
+
+void _test_assets_unified_loaders()
+{
+    _section("CODECS: UNIFIED ASSETS IMAGE & AUDIO LOADERS");
+
+    _check_eq((i64)ASSET_SRC_MODEL, 6, "assets: ASSET_SRC_MODEL == 6");
+    _check_eq((i64)ASSET_SRC_IMAGE, 7, "assets: ASSET_SRC_IMAGE == 7");
+    _check_eq((i64)ASSET_SRC_AUDIO, 8, "assets: ASSET_SRC_AUDIO == 8");
+
+    asset_mgr_t am;
+    bool ok = assets_init(&am, 16, (aot_mixer_t *)(0));
+    _check(ok, "assets: assets_init succeeds");
+    if (!ok)
+    {
+        return;
+    }
+
+    u8 *sp = (u8 *)(0);
+
+    u64 h_img = assets_load_image(&am, "u_img", "/img/terry-a-davis.bmp");
+    _check(h_img != 0, "assets: assets_load_image loads FPFS image");
+    if (h_img != 0)
+    {
+        _check_eq((i64)assets_source(&am, h_img, &sp), (i64)ASSET_SRC_IMAGE,
+                  "assets: assets_load_image sets ASSET_SRC_IMAGE");
+        gfx::tex_t *tx = assets_tex(&am, h_img);
+        _check(tx != (gfx::tex_t *)(0) && tx->w == 500 && tx->h == 335,
+               "assets: assets_load_image dimensions exact");
+    }
+
+    u64 h_bmp = assets_load_bmp(&am, "l_bmp", "/img/terry-a-davis.bmp");
+    _check(h_bmp != 0, "assets: legacy assets_load_bmp still loads");
+    if (h_bmp != 0)
+    {
+        _check_eq((i64)assets_source(&am, h_bmp, &sp), (i64)ASSET_SRC_BMP,
+                  "assets: assets_load_bmp preserves ASSET_SRC_BMP");
+    }
+
+    u64 h_aud = assets_load_audio(&am, "u_aud", "/audio/Hallelujah.wav");
+    _check(h_aud != 0, "assets: assets_load_audio loads FPFS audio");
+    if (h_aud != 0)
+    {
+        _check_eq((i64)assets_source(&am, h_aud, &sp), (i64)ASSET_SRC_AUDIO,
+                  "assets: assets_load_audio sets ASSET_SRC_AUDIO");
+        aot_sound_t *asnd = assets_sound(&am, h_aud);
+        _check(asnd != (aot_sound_t *)(0) && asnd->pcm != (i16 *)(0) && asnd->frames > 0,
+               "assets: assets_load_audio PCM valid");
+    }
+
+    u64 h_wav = assets_load_wav(&am, "l_wav", "/audio/Hallelujah.wav");
+    _check(h_wav != 0, "assets: legacy assets_load_wav still loads");
+    if (h_wav != 0)
+    {
+        _check_eq((i64)assets_source(&am, h_wav, &sp), (i64)ASSET_SRC_WAV,
+                  "assets: assets_load_wav preserves ASSET_SRC_WAV");
+    }
+
+    assets_destroy(&am);
+}
+
+void _test_corrupt_inputs_zero_leaks()
+{
+    _section("CODECS: CORRUPT/TRUNCATED INPUTS & ZERO LEAKS");
+
+    u64 free_before = 0;
+    u64 blocks_before = 0;
+    u64 free_after = 0;
+    u64 blocks_after = 0;
+    c::heap_stats(&free_before, &blocks_before);
+
+    u8 bad[128];
+    aot_sound_t snd;
+
+    /* 1. Corrupt & truncated BMPs */
+    c::memset(&bad[0], 0, 128);
+    bad[0] = 'B';
+    bad[1] = 'M';
+    _check(gfx::tex_load_mem(&bad[0], 10) == (gfx::tex_t *)(0),
+           "corrupt: truncated BMP header rejected");
+
+    /* Truncated BI_BITFIELDS masks */
+    _wr_u32(&bad[0], BMP_OFFS_PIX_DATA, 66);
+    _wr_u32(&bad[0], BMP_OFFS_DIB_SIZE, 40);
+    _wr_u32(&bad[0], BMP_OFFS_WIDTH, 2);
+    _wr_u32(&bad[0], BMP_OFFS_HEIGHT, 2);
+    _wr_u16(&bad[0], BMP_OFFS_PLANES, 1);
+    _wr_u16(&bad[0], BMP_OFFS_BPP, 32);
+    _wr_u32(&bad[0], BMP_OFFS_COMPRESSION, BMP_BI_BITFIELDS);
+    _check(gfx::tex_load_mem(&bad[0], 60) == (gfx::tex_t *)(0),
+           "corrupt: truncated BI_BITFIELDS masks rejected");
+
+    /* Unsupported BMP compression */
+    _wr_u32(&bad[0], BMP_OFFS_COMPRESSION, 99);
+    _check(gfx::tex_load_mem(&bad[0], 100) == (gfx::tex_t *)(0),
+           "corrupt: unsupported BMP compression rejected");
+
+    /* RLE8 run overflowing width */
+    c::memset(&bad[0], 0, 128);
+    bad[0] = 'B';
+    bad[1] = 'M';
+    _wr_u32(&bad[0], BMP_OFFS_PIX_DATA, 62);
+    _wr_u32(&bad[0], BMP_OFFS_DIB_SIZE, 40);
+    _wr_u32(&bad[0], BMP_OFFS_WIDTH, 4);
+    _wr_u32(&bad[0], BMP_OFFS_HEIGHT, 2);
+    _wr_u16(&bad[0], BMP_OFFS_PLANES, 1);
+    _wr_u16(&bad[0], BMP_OFFS_BPP, 8);
+    _wr_u32(&bad[0], BMP_OFFS_COMPRESSION, BMP_BI_RLE8);
+    _wr_u32(&bad[0], BMP_OFFS_COLORS_USED, 2);
+    bad[62] = 10; bad[63] = 0; /* run of 10 exceeds width 4 */
+    bad[64] = 0;  bad[65] = 1;
+    _check(gfx::tex_load_mem(&bad[0], 66) == (gfx::tex_t *)(0),
+           "corrupt: RLE8 run past width rejected");
+
+    /* RLE8 missing EOF marker (truncated stream) */
+    bad[62] = 4;  bad[63] = 0;
+    _check(gfx::tex_load_mem(&bad[0], 64) == (gfx::tex_t *)(0),
+           "corrupt: RLE8 missing EOF rejected");
+
+    /* RLE8 delta escaping height */
+    bad[62] = 0;  bad[63] = 2; bad[64] = 0; bad[65] = 5;
+    bad[66] = 0;  bad[67] = 1;
+    _check(gfx::tex_load_mem(&bad[0], 68) == (gfx::tex_t *)(0),
+           "corrupt: RLE8 delta past height rejected");
+
+    /* RLE4 truncated absolute packet */
+    _wr_u16(&bad[0], BMP_OFFS_BPP, 4);
+    _wr_u32(&bad[0], BMP_OFFS_COMPRESSION, BMP_BI_RLE4);
+    bad[62] = 0;  bad[63] = 4; bad[64] = 0x11; /* needs 2 bytes, only 1 left */
+    _check(gfx::tex_load_mem(&bad[0], 65) == (gfx::tex_t *)(0),
+           "corrupt: RLE4 truncated absolute run rejected");
+
+    /* 2. Corrupt & truncated TGAs */
+    c::memset(&bad[0], 0, 128);
+    bad[2] = TGA_TYPE_RAW_RGB;
+    _wr_u16(&bad[0], 12, 4);
+    _wr_u16(&bad[0], 14, 4);
+    bad[16] = 32;
+    bad[17] = 0x28;
+    _check(gfx::tex_load_mem(&bad[0], 30) == (gfx::tex_t *)(0),
+           "corrupt: truncated uncompressed TGA rejected");
+
+    /* TGA RLE packet overflowing total pixel count */
+    bad[2] = TGA_TYPE_RLE_RGB;
+    _wr_u16(&bad[0], 12, 2);
+    _wr_u16(&bad[0], 14, 2);
+    bad[18] = 0x84; /* run of 5 pixels for a 4-pixel image */
+    _check(gfx::tex_load_mem(&bad[0], 23) == (gfx::tex_t *)(0),
+           "corrupt: TGA RLE packet overflow rejected");
+
+    /* TGA RLE truncated mid-run (rejected at probe) and truncated on 2nd packet (frees tex) */
+    bad[18] = 0x83; /* needs 4 bytes for 32bpp pixel, only 2 bytes available */
+    _check(gfx::tex_load_mem(&bad[0], 21) == (gfx::tex_t *)(0),
+           "corrupt: TGA RLE truncated first pixel rejected");
+
+    bad[18] = 0x00; /* pkt 1: 1 raw pixel (4 bytes at 19..22) */
+    bad[23] = 0x81; /* pkt 2: RLE run of 2, needs 4 bytes at 24..27, only 2 present */
+    _check(gfx::tex_load_mem(&bad[0], 26) == (gfx::tex_t *)(0),
+           "corrupt: TGA RLE truncated second packet rejected cleanly");
+
+    /* Random garbage rejected by tex_load_mem */
+    bad[0] = 0xDE; bad[1] = 0xAD; bad[2] = 0xBE; bad[3] = 0xEF;
+    _check(gfx::tex_load_mem(&bad[0], 32) == (gfx::tex_t *)(0),
+           "corrupt: random garbage rejected by tex_load_mem");
+
+    /* 3. Corrupt & truncated WAVs */
+    c::memset((u8 *)&snd, 0, sizeof(aot_sound_t));
+    _check(!aot_sound_decode(&bad[0], 10, &snd), "corrupt: short audio buffer rejected");
+
+    /* WAV with u32-wrapping chunk length 0xFFFFFFFC */
+    c::memset(&bad[0], 0, 128);
+    _wr_u32(&bad[0],  0, 0x46464952);
+    _wr_u32(&bad[0],  4, 100);
+    _wr_u32(&bad[0],  8, 0x45564157);
+    _wr_u32(&bad[0], 12, 0x20746D66);
+    _wr_u32(&bad[0], 16, 0xFFFFFFFC);
+    _check(!aot_sound_decode(&bad[0], 64, &snd),
+           "corrupt: WAV u32-wrap chunk size rejected");
+
+    /* WAV with truncated WAVE_FORMAT_EXTENSIBLE fmt chunk */
+    _wr_u32(&bad[0], 16, 16);
+    _wr_u16(&bad[0], 20, AOT_WAV_FMT_EXTENSIBLE);
+    _wr_u16(&bad[0], 22, 2);
+    _wr_u32(&bad[0], 24, 48000);
+    _wr_u16(&bad[0], 34, 32);
+    _wr_u32(&bad[0], 36, 0x61746164);
+    _wr_u32(&bad[0], 40, 16);
+    _check(!aot_sound_decode(&bad[0], 60, &snd),
+           "corrupt: truncated WAVE_FORMAT_EXTENSIBLE rejected");
+
+    /* WAV with bad SubFormat GUID */
+    c::memset(&bad[36], 0, 24);
+    _wr_u32(&bad[0], 16, 40);
+    _wr_u16(&bad[0], 36, 22);
+    _wr_wav_guid(&bad[0], 44, 0x00000099);
+    _wr_u32(&bad[0], 60, 0x61746164);
+    _wr_u32(&bad[0], 64, 16);
+    _check(!aot_sound_decode(&bad[0], 84, &snd),
+           "corrupt: bad WAVE_FORMAT_EXTENSIBLE SubFormat GUID rejected");
+
+    /* 4. Corrupt & truncated PNG, JPEG, and Zlib inputs */
+    u32 *cpx = (u32 *)(0);
+    u32 cw = 0;
+    u32 ch = 0;
+    u32 zout_len = 0;
+    u8 zout_buf[32];
+
+    /* Truncated PNG signature / IHDR */
+    c::memset(&bad[0], 0, 128);
+    bad[0] = 0x89; bad[1] = 0x50; bad[2] = 0x4E; bad[3] = 0x47;
+    bad[4] = 0x0D; bad[5] = 0x0A; bad[6] = 0x1A; bad[7] = 0x0A;
+    _check(gfx::tex_load_mem(&bad[0], 20) == (gfx::tex_t *)(0),
+           "corrupt: truncated PNG rejected via tex_load_mem");
+    _check_eq((i64)c::codec_decode_png(&bad[0], 64, &cpx, &cw, &ch), (i64)CODEC_ERR_CORRUPT,
+              "corrupt: zeroed PNG chunk returns CODEC_ERR_CORRUPT");
+    _check(cpx == (u32 *)(0), "corrupt: PNG leaves out_px null on error");
+
+    /* Truncated / unsupported JPEG */
+    c::memset(&bad[0], 0, 128);
+    bad[0] = 0xFF; bad[1] = 0xD8; bad[2] = 0xFF; bad[3] = 0xE0;
+    _check(gfx::tex_load_mem(&bad[0], 4) == (gfx::tex_t *)(0),
+           "corrupt: truncated JPEG rejected via tex_load_mem");
+    bad[0] = 0xFF; bad[1] = 0xD8; bad[2] = 0xFF; bad[3] = 0xC3;
+    bad[4] = 0x00; bad[5] = 0x0B; bad[6] = 0x08; bad[7] = 0x00;
+    bad[8] = 0x04; bad[9] = 0x00; bad[10] = 0x04; bad[11] = 0x01;
+    bad[12] = 0x01; bad[13] = 0x11; bad[14] = 0x00; bad[15] = 0xD9;
+    _check_eq((i64)c::codec_decode_jpg(&bad[0], 16, &cpx, &cw, &ch), (i64)CODEC_ERR_UNSUPPORTED,
+              "corrupt: SOF3 lossless JPEG returns CODEC_ERR_UNSUPPORTED");
+    _check(cpx == (u32 *)(0), "corrupt: JPEG leaves out_px null on error");
+
+    /* Corrupt & unsupported zlib */
+    bad[0] = 0x78; bad[1] = 0x00; bad[2] = 0x03; bad[3] = 0x00;
+    bad[4] = 0x00; bad[5] = 0x00; bad[6] = 0x00; bad[7] = 0x01;
+    _check_eq((i64)c::codec_zlib_inflate(&bad[0], 8, &zout_buf[0], 32, &zout_len), (i64)CODEC_ERR_CORRUPT,
+              "corrupt: bad zlib header check returns CODEC_ERR_CORRUPT");
+    bad[0] = 0x78; bad[1] = 0xBB;
+    _check_eq((i64)c::codec_zlib_inflate(&bad[0], 8, &zout_buf[0], 32, &zout_len), (i64)CODEC_ERR_UNSUPPORTED,
+              "corrupt: zlib FDICT=1 returns CODEC_ERR_UNSUPPORTED");
+
+    /* 5. Corrupt & truncated MP3 and Ogg Vorbis inputs */
+    i16 *apcm = (i16 *)(0);
+    u32 aframes = 0;
+    u32 arate = 0;
+    u16 ach = 0;
+
+    /* Garbage & truncated ID3v2 MP3 */
+    c::memset(&bad[0], 0, 128);
+    bad[0] = 'I'; bad[1] = 'D'; bad[2] = '3'; bad[3] = 3;
+    bad[6] = 0x00; bad[7] = 0x01; bad[8] = 0x00; bad[9] = 0x00;
+    c::memset((u8 *)&snd, 0, sizeof(aot_sound_t));
+    _check(!aot_sound_decode(&bad[0], 32, &snd), "corrupt: truncated ID3v2 MP3 rejected via aot_sound_decode");
+    _check(snd.pcm == (i16 *)(0), "corrupt: MP3 leaves snd.pcm null on error");
+    _check_eq((i64)c::codec_decode_mp3(&bad[0], 32, &apcm, &aframes, &arate, &ach), (i64)CODEC_ERR_CORRUPT,
+              "corrupt: truncated ID3v2 MP3 returns CODEC_ERR_CORRUPT");
+    _check(apcm == (i16 *)(0), "corrupt: codec_decode_mp3 leaves out_pcm null on error");
+
+    /* Truncated MP3 frame sync */
+    c::memset(&bad[0], 0, 128);
+    bad[0] = 0xFF; bad[1] = 0xFB; bad[2] = 0x90; bad[3] = 0x00;
+    _check(!aot_sound_decode(&bad[0], 16, &snd), "corrupt: truncated MP3 sync rejected via aot_sound_decode");
+    _check_eq((i64)c::codec_decode_mp3(&bad[0], 16, &apcm, &aframes, &arate, &ach), (i64)CODEC_ERR_CORRUPT,
+              "corrupt: truncated MP3 sync returns CODEC_ERR_CORRUPT");
+    _check(apcm == (i16 *)(0), "corrupt: truncated MP3 leaves out_pcm null");
+
+    /* Truncated & zeroed OggS page */
+    c::memset(&bad[0], 0, 128);
+    bad[0] = 'O'; bad[1] = 'g'; bad[2] = 'g'; bad[3] = 'S';
+    _check_eq((i64)c::codec_decode_ogg(&bad[0], 16, &apcm, &aframes, &arate, &ach), (i64)CODEC_ERR_INVALID,
+              "corrupt: short OggS header returns CODEC_ERR_INVALID");
+    _check(!aot_sound_decode(&bad[0], 64, &snd), "corrupt: zeroed OggS rejected via aot_sound_decode");
+    _check_eq((i64)c::codec_decode_ogg(&bad[0], 64, &apcm, &aframes, &arate, &ach), (i64)CODEC_ERR_CORRUPT,
+              "corrupt: bad OggS CRC/BOS returns CODEC_ERR_CORRUPT");
+    _check(apcm == (i16 *)(0), "corrupt: codec_decode_ogg leaves out_pcm null on error");
+
+    /* Non-existent FPFS paths */
+    _check(gfx::tex_load_fpfs("/no_such_codec_file.tga") == (gfx::tex_t *)(0),
+           "corrupt: nonexistent tex_load_fpfs returns null");
+    _check(!aot_sound_load_fpfs("/no_such_codec_file.wav", &snd),
+           "corrupt: nonexistent aot_sound_load_fpfs returns false");
+
+    c::heap_stats(&free_after, &blocks_after);
+    _check_eq((i64)free_after, (i64)free_before,
+              "codecs: zero heap leaks on corrupt/truncated inputs");
+}
+
+void run_all()
+{
+    _test_abi_and_fpfs_loaders();
+
+    u64 free_before = 0;
+    u64 blocks_before = 0;
+    u64 free_after = 0;
+    u64 blocks_after = 0;
+    u64 pmm_before = c::pmm_free_pages();
+    c::heap_stats(&free_before, &blocks_before);
+    u64 mem_before = pmm_before * 4096 + free_before;
+
+    _test_bmp_bitfields_and_alpha();
+    _test_bmp_rle8_and_rle4();
+    _test_tga_codecs();
+    _test_wav_extended_codecs();
+    _test_zlib_codec();
+    _test_png_codec();
+    _test_jpg_codec();
+    _test_mp3_and_ogg_codecs();
+    _test_assets_unified_loaders();
+
+    c::heap_stats(&free_after, &blocks_after);
+    u64 mem_after = c::pmm_free_pages() * 4096 + free_after;
+    _check_eq((i64)mem_after, (i64)mem_before,
+              "codecs: exact zero PMM + heap byte leaks across valid codec fixtures");
+    _check_eq(c::test_heap_check("codecs_valid"), 0,
+              "codecs: heap integrity valid after all codecs");
+
+    _test_corrupt_inputs_zero_leaks();
+}
+
+} // namespace test_codecs
+
+test_codecs::run_all();
+_mod_end();

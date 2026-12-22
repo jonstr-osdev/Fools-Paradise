@@ -1,8 +1,10 @@
 /*************************************************************************************//*
 /
-/  Sea 3D Scene Serialization & Atomic FPFS Persistence (Phase 1)
-/   - Human-readable SEA_SCENE v1 text format (zero JSON parser bloat)
-/   - Full round-trip for Sky, Env/Sun/Fog, Camera, Asset declarations, and Entities
+/  Sea 3D Scene Serialization & Atomic FPFS Persistence
+/   - Human-readable SEA_SCENE v1 text format (100% backward compatible, zero JSON bloat)
+/   - Full round-trip for Sky, Env/Sun/Fog, Camera, Pipeline, Assets, Entities, PBR & Skel
+/   - Additive optional directives emitted ONLY when non-default:
+/       PIPELINE, PBR, PBR_MAPS, SKEL, ASSET_IMG, ASSET_AUDIO, ASSET_MODEL
 /   - Also powers Play-mode in-memory snapshot/restore (F5) with zero leftover mutations
 /   - Atomic FPFS write via c::fpfs_save_path_if (never clears dirty on failure!)
 /
@@ -158,12 +160,194 @@ bool _parse_token(u8 **pp, u8 *out, u32 cap)
     return n > 0;
 }
 
-//# Serialize world + camera into a heap-allocated SEA_SCENE v1 text buffer (caller frees).
-u8 *scene_serialize(world_t *w, gfx_camera_f32_t *cam, u32 *out_len)
+bool _sio_streq_ci(u8 *a, u8 *b)
+{
+    if (!a || !b)
+    {
+        return false;
+    }
+    u32 i = 0;
+    while (a[i] != 0 && b[i] != 0)
+    {
+        u8 ca = a[i];
+        u8 cb = b[i];
+        if (ca >= 'A' && ca <= 'Z')
+        {
+            ca = (u8)(ca + 32);
+        }
+        if (cb >= 'A' && cb <= 'Z')
+        {
+            cb = (u8)(cb + 32);
+        }
+        if (ca != cb)
+        {
+            return false;
+        }
+        i++;
+    }
+    return (a[i] == 0 && b[i] == 0);
+}
+
+u32 _parse_u32_auto(u8 **pp)
+{
+    if (!pp || !*pp)
+    {
+        return 0;
+    }
+    u8 *p = std::skip_hspace(*pp);
+    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X'))
+    {
+        *pp = p;
+        return _parse_hex32(pp);
+    }
+    i64 v = std::parse_i64(&p);
+    *pp = p;
+    return (v > 0) ? (u32)v : 0;
+}
+
+u8 *_sio_preset_token(u32 preset_id)
+{
+    if (preset_id == SEA_PIPE_CLASSIC_LIT)
+    {
+        return "Classic-Lit";
+    }
+    if (preset_id == SEA_PIPE_SHADOWED)
+    {
+        return "Shadowed";
+    }
+    if (preset_id == SEA_PIPE_FULL_PBR)
+    {
+        return "Full-PBR";
+    }
+    return "PSX-Flat";
+}
+
+u32 _sio_parse_preset(u8 *tok)
+{
+    if (!tok || tok[0] == 0)
+    {
+        return SEA_PIPE_PSX_FLAT;
+    }
+    if (_sio_streq_ci(tok, "Classic-Lit") || _sio_streq_ci(tok, "classic") || c::strcmp(tok, "1") == 0)
+    {
+        return SEA_PIPE_CLASSIC_LIT;
+    }
+    if (_sio_streq_ci(tok, "Shadowed") || _sio_streq_ci(tok, "shadow") || c::strcmp(tok, "2") == 0)
+    {
+        return SEA_PIPE_SHADOWED;
+    }
+    if (_sio_streq_ci(tok, "Full-PBR") || _sio_streq_ci(tok, "pbr") || c::strcmp(tok, "3") == 0)
+    {
+        return SEA_PIPE_FULL_PBR;
+    }
+    return SEA_PIPE_PSX_FLAT;
+}
+
+u32 _sio_parse_tonemap(u8 *tok)
+{
+    if (!tok || tok[0] == 0)
+    {
+        return GFX3D_TONEMAP_NONE;
+    }
+    if (_sio_streq_ci(tok, "reinhard") || c::strcmp(tok, "1") == 0)
+    {
+        return GFX3D_TONEMAP_REINHARD;
+    }
+    if (_sio_streq_ci(tok, "aces") || c::strcmp(tok, "2") == 0)
+    {
+        return GFX3D_TONEMAP_ACES;
+    }
+    return GFX3D_TONEMAP_NONE;
+}
+
+bool _sio_pipeline_is_non_default(renderer_t *r)
+{
+    if (!r)
+    {
+        return false;
+    }
+    if (r->pipeline.preset_id != SEA_PIPE_PSX_FLAT)
+    {
+        return true;
+    }
+    if (r->pipeline.shadow_res != 0)
+    {
+        return true;
+    }
+    if (r->pipeline.sw_res_scale_pct != 0 && r->pipeline.sw_res_scale_pct != 100)
+    {
+        return true;
+    }
+    if (r->pipeline.tonemap_mode != GFX3D_TONEMAP_NONE)
+    {
+        return true;
+    }
+    if (abs_f32(r->pipeline.exposure - 1.0f) > 0.0005f)
+    {
+        return true;
+    }
+    return false;
+}
+
+bool _sio_entity_has_pbr(entity_t *e)
+{
+    if (!e)
+    {
+        return false;
+    }
+    if (abs_f32(e->metallic) > 0.0005f ||
+        abs_f32(e->ao_strength - 1.0f) > 0.0005f ||
+        abs_f32(e->normal_scale - 1.0f) > 0.0005f ||
+        abs_f32(e->emissive_r) > 0.0005f ||
+        abs_f32(e->emissive_g) > 0.0005f ||
+        abs_f32(e->emissive_b) > 0.0005f ||
+        abs_f32(e->emissive_strength) > 0.0005f ||
+        e->shade_mode != SEA_SHADE_PIXEL ||
+        e->mat_flags != 0)
+    {
+        return true;
+    }
+    return false;
+}
+
+bool _sio_entity_has_skel(entity_t *e)
+{
+    if (!e)
+    {
+        return false;
+    }
+    if (e->skel_clip_idx != 0 ||
+        abs_f32(e->skel_speed - 1.0f) > 0.0005f ||
+        e->skel_playing != 0 ||
+        e->skel_loop == 0)
+    {
+        return true;
+    }
+    return false;
+}
+
+u64 _sio_resolve_map_token(world_t *w, u8 *tok)
+{
+    if (!w || !w->assets || !tok || tok[0] == 0)
+    {
+        return 0;
+    }
+    if (c::strcmp(tok, "-") == 0 || c::strcmp(tok, "none") == 0)
+    {
+        return 0;
+    }
+    return assets_id(w->assets, tok);
+}
+
+//# Serialize world + camera (+ optional renderer pipeline) into a heap-allocated SEA_SCENE v1 text buffer (caller frees).
+u8 *scene_serialize(world_t *w, gfx_camera_f32_t *cam, u32 *out_len, renderer_t *r = (renderer_t *)(0))
 {
     if (!w)
     {
-        if (out_len) { *out_len = 0; }
+        if (out_len)
+        {
+            *out_len = 0;
+        }
         return (u8 *)(0);
     }
 
@@ -171,7 +355,10 @@ u8 *scene_serialize(world_t *w, gfx_camera_f32_t *cam, u32 *out_len)
     _sbuf_init(&sb, 4096);
     if (sb.oom)
     {
-        if (out_len) { *out_len = 0; }
+        if (out_len)
+        {
+            *out_len = 0;
+        }
         return (u8 *)(0);
     }
 
@@ -203,6 +390,21 @@ u8 *scene_serialize(world_t *w, gfx_camera_f32_t *cam, u32 *out_len)
         _sbuf_f32(&sb, cam->yaw);   _sbuf_append(&sb, " ");
         _sbuf_f32(&sb, cam->pitch); _sbuf_append(&sb, " ");
         _sbuf_f32(&sb, cam->fov_deg); _sbuf_append(&sb, "\n");
+    }
+
+    if (r && _sio_pipeline_is_non_default(r))
+    {
+        u8 pbuf[64];
+        u32 sw_pct = (r->pipeline.sw_res_scale_pct > 0) ? r->pipeline.sw_res_scale_pct : 100;
+        _sbuf_append(&sb, "PIPELINE ");
+        _sbuf_append(&sb, _sio_preset_token(r->pipeline.preset_id));
+        c::snprintf(&pbuf[0], 64, " %u %u %u ",
+                    (u64)r->pipeline.shadow_res,
+                    (u64)sw_pct,
+                    (u64)r->pipeline.tonemap_mode);
+        _sbuf_append(&sb, &pbuf[0]);
+        _sbuf_f32(&sb, (r->pipeline.exposure > 0.0f) ? r->pipeline.exposure : 1.0f);
+        _sbuf_append(&sb, "\n");
     }
 
     /* Emit file/doc-backed asset declarations so custom scenes reload without hardcoded lists */
@@ -241,6 +443,30 @@ u8 *scene_serialize(world_t *w, gfx_camera_f32_t *cam, u32 *out_len)
             {
                 _sbuf_append(&sb, "ASSET_WAV ");
                 _sbuf_sanitized(&sb, &a->name[0], "sfx");
+                _sbuf_append(&sb, " ");
+                _sbuf_append(&sb, &a->src_path[0]);
+                _sbuf_append(&sb, "\n");
+            }
+            else if (a->src_kind == ASSET_SRC_IMAGE)
+            {
+                _sbuf_append(&sb, "ASSET_IMG ");
+                _sbuf_sanitized(&sb, &a->name[0], "img");
+                _sbuf_append(&sb, " ");
+                _sbuf_append(&sb, &a->src_path[0]);
+                _sbuf_append(&sb, "\n");
+            }
+            else if (a->src_kind == ASSET_SRC_AUDIO)
+            {
+                _sbuf_append(&sb, "ASSET_AUDIO ");
+                _sbuf_sanitized(&sb, &a->name[0], "aud");
+                _sbuf_append(&sb, " ");
+                _sbuf_append(&sb, &a->src_path[0]);
+                _sbuf_append(&sb, "\n");
+            }
+            else if (a->src_kind == ASSET_SRC_MODEL)
+            {
+                _sbuf_append(&sb, "ASSET_MODEL ");
+                _sbuf_sanitized(&sb, &a->name[0], "mdl");
                 _sbuf_append(&sb, " ");
                 _sbuf_append(&sb, &a->src_path[0]);
                 _sbuf_append(&sb, "\n");
@@ -364,6 +590,50 @@ u8 *scene_serialize(world_t *w, gfx_camera_f32_t *cam, u32 *out_len)
             _sbuf_append(&sb, "\n");
         }
 
+        if (_sio_entity_has_pbr(e))
+        {
+            _sbuf_append(&sb, "  PBR ");
+            _sbuf_f32(&sb, e->metallic);          _sbuf_append(&sb, " ");
+            _sbuf_f32(&sb, e->ao_strength);       _sbuf_append(&sb, " ");
+            _sbuf_f32(&sb, e->normal_scale);      _sbuf_append(&sb, " ");
+            _sbuf_f32(&sb, e->emissive_r);        _sbuf_append(&sb, " ");
+            _sbuf_f32(&sb, e->emissive_g);        _sbuf_append(&sb, " ");
+            _sbuf_f32(&sb, e->emissive_b);        _sbuf_append(&sb, " ");
+            _sbuf_f32(&sb, e->emissive_strength); _sbuf_append(&sb, " ");
+            c::snprintf(&numbuf[0], 32, "%u %u", (u64)e->shade_mode, (u64)e->mat_flags);
+            _sbuf_append(&sb, &numbuf[0]);
+            _sbuf_append(&sb, "\n");
+        }
+
+        if (e->use_handles != 0 && w->assets &&
+            (e->tex_normal_h != 0 || e->tex_roughness_h != 0 ||
+             e->tex_metallic_h != 0 || e->tex_ao_h != 0 || e->tex_emissive_h != 0))
+        {
+            u8 *mn = (e->tex_normal_h    != 0) ? assets_name(w->assets, e->tex_normal_h)    : "";
+            u8 *mr = (e->tex_roughness_h != 0) ? assets_name(w->assets, e->tex_roughness_h) : "";
+            u8 *mm = (e->tex_metallic_h  != 0) ? assets_name(w->assets, e->tex_metallic_h)  : "";
+            u8 *ma = (e->tex_ao_h        != 0) ? assets_name(w->assets, e->tex_ao_h)        : "";
+            u8 *me = (e->tex_emissive_h  != 0) ? assets_name(w->assets, e->tex_emissive_h)  : "";
+            _sbuf_append(&sb, "  PBR_MAPS ");
+            _sbuf_sanitized(&sb, mn, "-"); _sbuf_append(&sb, " ");
+            _sbuf_sanitized(&sb, mr, "-"); _sbuf_append(&sb, " ");
+            _sbuf_sanitized(&sb, mm, "-"); _sbuf_append(&sb, " ");
+            _sbuf_sanitized(&sb, ma, "-"); _sbuf_append(&sb, " ");
+            _sbuf_sanitized(&sb, me, "-");
+            _sbuf_append(&sb, "\n");
+        }
+
+        if (_sio_entity_has_skel(e))
+        {
+            c::snprintf(&numbuf[0], 32, "%u ", (u64)e->skel_clip_idx);
+            _sbuf_append(&sb, "  SKEL ");
+            _sbuf_append(&sb, &numbuf[0]);
+            _sbuf_f32(&sb, e->skel_speed);
+            c::snprintf(&numbuf[0], 32, " %u %u", (u64)e->skel_playing, (u64)e->skel_loop);
+            _sbuf_append(&sb, &numbuf[0]);
+            _sbuf_append(&sb, "\n");
+        }
+
         for (u8 ki = 0; ki < e->kv_count && ki < SEA_ENT_MAX_KV; ki++)
         {
             if (e->kvs[ki].key[0] != 0 && e->kvs[ki].val[0] != 0)
@@ -393,8 +663,8 @@ u8 *scene_serialize(world_t *w, gfx_camera_f32_t *cam, u32 *out_len)
     return sb.data;
 }
 
-//# Deserialize a SEA_SCENE v1 text buffer into world (+ optional camera).
-bool scene_deserialize(world_t *w, gfx_camera_f32_t *cam, u8 *buf, u32 len)
+//# Deserialize a SEA_SCENE v1 text buffer into world (+ optional camera & renderer pipeline).
+bool scene_deserialize(world_t *w, gfx_camera_f32_t *cam, u8 *buf, u32 len, renderer_t *r = (renderer_t *)(0))
 {
     if (!w || !buf || len == 0)
     {
@@ -412,6 +682,7 @@ bool scene_deserialize(world_t *w, gfx_camera_f32_t *cam, u8 *buf, u32 len)
     world_clear(w);
     w->sync_env = 1;
 
+    bool saw_pipeline = false;
     bool in_ent = false;
     entity_t cur;
     c::memset((u8 *)&cur, 0, sizeof(entity_t));
@@ -478,6 +749,44 @@ bool scene_deserialize(world_t *w, gfx_camera_f32_t *cam, u8 *buf, u32 len)
             if (fov >= 20.0f && fov <= 120.0f) { cam->fov_deg = fov; }
             gfx_camera_f32_update_vectors(cam);
         }
+        else if (c::strcmp(&key[0], "PIPELINE") == 0 && r)
+        {
+            u8 ptok[32];
+            u8 ttok[32];
+            if (_parse_token(&lp, &ptok[0], 32))
+            {
+                u32 pid    = _sio_parse_preset(&ptok[0]);
+                i64 sh_res = std::parse_i64(&lp);
+                i64 sw_pct = std::parse_i64(&lp);
+                u32 tm_id  = (pid == SEA_PIPE_FULL_PBR) ? GFX3D_TONEMAP_ACES : GFX3D_TONEMAP_NONE;
+                if (_parse_token(&lp, &ttok[0], 32))
+                {
+                    tm_id = _sio_parse_tonemap(&ttok[0]);
+                }
+                u8 *ep = std::skip_hspace(lp);
+                f32 exp_v = (*ep != 0) ? std::parse_f32(&lp) : 1.0f;
+
+                renderer_set_pipeline_preset(r, pid);
+                if (sh_res >= 0 && sh_res <= 2048)
+                {
+                    r->pipeline.shadow_res = (u32)sh_res;
+                }
+                if (sw_pct >= 25 && sw_pct <= 100)
+                {
+                    r->pipeline.sw_res_scale_pct = (u32)sw_pct;
+                }
+                r->pipeline.tonemap_mode = tm_id;
+                r->pipeline.exposure     = clamp_f32(exp_v, 0.05f, 16.0f);
+                for (u32 pi = 0; pi < r->pipeline.pass_count && pi < GFX3D_MAX_PIPE_PASSES; pi++)
+                {
+                    if (r->pipeline.passes[pi].kind == GFX3D_PASS_TONEMAP)
+                    {
+                        r->pipeline.passes[pi].param0 = r->pipeline.exposure;
+                    }
+                }
+                saw_pipeline = true;
+            }
+        }
         else if (c::strcmp(&key[0], "ASSET_OBJ") == 0 && w->assets)
         {
             u8 aname[48];
@@ -511,6 +820,42 @@ bool scene_deserialize(world_t *w, gfx_camera_f32_t *cam, u8 *buf, u32 len)
                 if (assets_id(w->assets, &aname[0]) == 0)
                 {
                     assets_load_wav(w->assets, &aname[0], &apath[0]);
+                }
+            }
+        }
+        else if (c::strcmp(&key[0], "ASSET_IMG") == 0 && w->assets)
+        {
+            u8 aname[48];
+            u8 apath[128];
+            if (_parse_token(&lp, &aname[0], 48) && _parse_token(&lp, &apath[0], 128))
+            {
+                if (assets_id(w->assets, &aname[0]) == 0)
+                {
+                    assets_load_image(w->assets, &aname[0], &apath[0]);
+                }
+            }
+        }
+        else if (c::strcmp(&key[0], "ASSET_AUDIO") == 0 && w->assets)
+        {
+            u8 aname[48];
+            u8 apath[128];
+            if (_parse_token(&lp, &aname[0], 48) && _parse_token(&lp, &apath[0], 128))
+            {
+                if (assets_id(w->assets, &aname[0]) == 0)
+                {
+                    assets_load_audio(w->assets, &aname[0], &apath[0]);
+                }
+            }
+        }
+        else if (c::strcmp(&key[0], "ASSET_MODEL") == 0 && w->assets)
+        {
+            u8 aname[48];
+            u8 apath[128];
+            if (_parse_token(&lp, &aname[0], 48) && _parse_token(&lp, &apath[0], 128))
+            {
+                if (assets_id(w->assets, &aname[0]) == 0)
+                {
+                    assets_load_model(w->assets, &aname[0], &apath[0]);
                 }
             }
         }
@@ -720,6 +1065,60 @@ bool scene_deserialize(world_t *w, gfx_camera_f32_t *cam, u8 *buf, u32 len)
             {
                 _parse_token(&lp, &cur_parent_name[0], SEA_ENT_NAME_MAX);
             }
+            else if (c::strcmp(&key[0], "PBR") == 0)
+            {
+                f32 met   = std::parse_f32(&lp);
+                f32 ao    = std::parse_f32(&lp);
+                f32 nsc   = std::parse_f32(&lp);
+                f32 er    = std::parse_f32(&lp);
+                f32 eg    = std::parse_f32(&lp);
+                f32 eb    = std::parse_f32(&lp);
+                f32 estr  = std::parse_f32(&lp);
+                i64 sm_i  = std::parse_i64(&lp);
+                u32 mfl   = _parse_u32_auto(&lp);
+                u8  smode = (sm_i >= 0 && sm_i <= SEA_SHADE_PIXEL) ? (u8)sm_i : SEA_SHADE_PIXEL;
+
+                cur.metallic          = clamp_f32(met, 0.0f, 1.0f);
+                cur.ao_strength       = clamp_f32(ao, 0.0f, 1.0f);
+                cur.normal_scale      = clamp_f32(nsc, 0.0f, 4.0f);
+                cur.emissive_r        = (er > 0.0f) ? er : 0.0f;
+                cur.emissive_g        = (eg > 0.0f) ? eg : 0.0f;
+                cur.emissive_b        = (eb > 0.0f) ? eb : 0.0f;
+                cur.emissive_strength = (estr > 0.0f) ? estr : 0.0f;
+                cur.shade_mode        = smode;
+                cur.mat_flags         = (u8)(mfl & 0xFF);
+            }
+            else if (c::strcmp(&key[0], "PBR_MAPS") == 0)
+            {
+                u8 tn[48];
+                u8 tr[48];
+                u8 tm[48];
+                u8 ta[48];
+                u8 te[48];
+                tn[0] = 0; tr[0] = 0; tm[0] = 0; ta[0] = 0; te[0] = 0;
+                _parse_token(&lp, &tn[0], 48);
+                _parse_token(&lp, &tr[0], 48);
+                _parse_token(&lp, &tm[0], 48);
+                _parse_token(&lp, &ta[0], 48);
+                _parse_token(&lp, &te[0], 48);
+                cur.tex_normal_h    = _sio_resolve_map_token(w, &tn[0]);
+                cur.tex_roughness_h = _sio_resolve_map_token(w, &tr[0]);
+                cur.tex_metallic_h  = _sio_resolve_map_token(w, &tm[0]);
+                cur.tex_ao_h        = _sio_resolve_map_token(w, &ta[0]);
+                cur.tex_emissive_h  = _sio_resolve_map_token(w, &te[0]);
+            }
+            else if (c::strcmp(&key[0], "SKEL") == 0)
+            {
+                i64 ci   = std::parse_i64(&lp);
+                f32 spd  = std::parse_f32(&lp);
+                i64 play = std::parse_i64(&lp);
+                i64 lpf  = std::parse_i64(&lp);
+                cur.skel_clip_idx = (ci >= 0) ? (u32)ci : 0;
+                cur.skel_speed    = clamp_f32(spd, -10.0f, 10.0f);
+                cur.skel_playing  = (play != 0) ? 1 : 0;
+                cur.skel_loop     = (lpf != 0) ? 1 : 0;
+                cur.pose_slot     = SEA_POSE_SLOT_NONE;
+            }
             else if (c::strcmp(&key[0], "KV") == 0)
             {
                 u8 kbuf[SEA_KV_KEY_MAX];
@@ -764,12 +1163,17 @@ bool scene_deserialize(world_t *w, gfx_camera_f32_t *cam, u8 *buf, u32 len)
         c::free(pend_pname);
     }
 
+    if (r && !saw_pipeline && _sio_pipeline_is_non_default(r))
+    {
+        renderer_set_pipeline_preset(r, SEA_PIPE_PSX_FLAT);
+    }
+
     c::free(copy);
     return true;
 }
 
-//# Atomically save world + camera to an FPFS path (returns true ONLY if write succeeded!).
-bool scene_save_fpfs(world_t *w, gfx_camera_f32_t *cam, u8 *fpfs_path)
+//# Atomically save world + camera (+ optional pipeline) to an FPFS path (returns true ONLY if write succeeded!).
+bool scene_save_fpfs(world_t *w, gfx_camera_f32_t *cam, u8 *fpfs_path, renderer_t *r = (renderer_t *)(0))
 {
     if (!w || !fpfs_path || fpfs_path[0] != '/')
     {
@@ -777,10 +1181,13 @@ bool scene_save_fpfs(world_t *w, gfx_camera_f32_t *cam, u8 *fpfs_path)
     }
 
     u32 slen = 0;
-    u8 *data = scene_serialize(w, cam, &slen);
+    u8 *data = scene_serialize(w, cam, &slen, r);
     if (!data || slen == 0)
     {
-        if (data) { c::free(data); }
+        if (data)
+        {
+            c::free(data);
+        }
         return false;
     }
 
@@ -807,8 +1214,8 @@ bool scene_save_fpfs(world_t *w, gfx_camera_f32_t *cam, u8 *fpfs_path)
     return false;
 }
 
-//# Load a SEA_SCENE v1 file from FPFS into world (+ optional camera).
-bool scene_load_fpfs(world_t *w, gfx_camera_f32_t *cam, u8 *fpfs_path)
+//# Load a SEA_SCENE v1 file from FPFS into world (+ optional camera & renderer pipeline).
+bool scene_load_fpfs(world_t *w, gfx_camera_f32_t *cam, u8 *fpfs_path, renderer_t *r = (renderer_t *)(0))
 {
     if (!w || !fpfs_path || fpfs_path[0] == 0)
     {
@@ -839,7 +1246,7 @@ bool scene_load_fpfs(world_t *w, gfx_camera_f32_t *cam, u8 *fpfs_path)
     }
     buf[nread] = 0;
 
-    bool ok = scene_deserialize(w, cam, buf, (u32)nread);
+    bool ok = scene_deserialize(w, cam, buf, (u32)nread, r);
     c::free(buf);
     if (ok)
     {

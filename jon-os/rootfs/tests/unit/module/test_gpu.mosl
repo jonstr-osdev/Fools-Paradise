@@ -1,13 +1,16 @@
-// test_gpu.mosl -- Unit tests for /lib/gpu.mosl (Gen9 BCS packet encoding,
-//                  toggle/fallback lifecycle, surface map/fill/blit/clip, zero leaks)
+// test_gpu.mosl -- Unit tests for /lib/gpu.mosl + /lib/gpu/{eu,gen9_3d,shaders,pipeline}.mosl
+//                  Verifies Gen9 BCS & RCS0 3D packet encodings, 128-bit EU ISA emitter/validator,
+//                  coalescing GGTT allocator, Tile-Y depth math, extensible pass-chain & custom
+//                  dithering parity, live mode switching (SIM-3D / HD520-3D), and zero PMM leaks.
 #include "/tests/unit/module/harness.mosl"
 #include "/lib/gpu.mosl"
+#include "/lib/gpu/pipeline.mosl"
 #include "/widgets/gpu_toggle.mosl"
 _mod_start("GPU");
 
 void _test_gpu_packets()
 {
-    _section("GPU GEN9 64-BIT PACKET ENCODERS");
+    _section("GPU GEN9 BCS 64-BIT PACKET ENCODERS");
 
     u32 pkt[10];
 
@@ -55,14 +58,2347 @@ void _test_gpu_packets()
     _check_hex((i64)pkt[0], 0x13044003, "gpu: MI_FLUSH_DW DW0 with TLB bit 18");
 }
 
+void _test_gen9_3d_packets_and_tiley()
+{
+    _section("GPU GEN9 3D RCS0 PACKETS & TILE-Y ALIGNMENT");
+
+    // 1. Linear color RT 64B pitch alignment & mandatory Tile-Y depth alignment (128B x 32)
+    _check_eq((i64)gpu_3d::align_rt_stride_px(100), 112, "gpu3d: align_rt_stride_px(100) == 112 (64B)");
+    _check_eq((i64)gpu_3d::align_rt_stride_px(800), 800, "gpu3d: align_rt_stride_px(800) == 800");
+    _check_eq((i64)gpu_3d::depth_tiley_pitch(100), 512, "gpu3d: Tile-Y pitch(100) == 512B");
+    _check_eq((i64)gpu_3d::depth_tiley_height(100), 128, "gpu3d: Tile-Y height(100) == 128 rows");
+    _check_eq((i64)gpu_3d::depth_tiley_bytes(100, 100), 65536, "gpu3d: Tile-Y bytes(100x100) == 64 KiB");
+
+    u32 out[20];
+
+    // 2. PIPE_CONTROL (6 DWords, CS Stall + RT Flush + Depth Flush + Post-Sync Imm + GGTT)
+    u32 pc_flags = GEN9_PC_CS_STALL | GEN9_PC_RT_FLUSH | GEN9_PC_DEPTH_FLUSH
+                 | GEN9_PC_POST_SYNC_IMM | GEN9_PC_USE_GGTT;
+    u32 n_pc = gpu_3d::encode_pipe_control(&out[0], pc_flags, 0x0000000001009080, 77, 0);
+    _check_eq((i64)n_pc, 6, "gpu3d: PIPE_CONTROL length == 6 dwords");
+    _check_hex((i64)out[0], 0x7A000004, "gpu3d: PIPE_CONTROL DW0 opcode 0x7A000004");
+    _check_hex((i64)out[1], (i64)pc_flags, "gpu3d: PIPE_CONTROL DW1 flags");
+    _check_hex((i64)out[2], 0x01009080, "gpu3d: PIPE_CONTROL DW2 RCS HWSP GGTT addr");
+    _check_eq((i64)out[4], 77, "gpu3d: PIPE_CONTROL DW4 seqno immediate");
+
+    // 3. PIPELINE_SELECT = 3D (Gen9 masked bits [9:8] = 3, [1:0] = 0)
+    u32 n_psel = gpu_3d::encode_pipeline_select(&out[0], 0);
+    _check_eq((i64)n_psel, 1, "gpu3d: PIPELINE_SELECT length == 1");
+    _check_hex((i64)out[0], 0x69040300, "gpu3d: PIPELINE_SELECT 3D masked header");
+
+    // 4. STATE_BASE_ADDRESS (19 DWords, 0x61010011)
+    u32 n_sba = gpu_3d::encode_state_base_address(&out[0],
+                                                  0x02015000, 32,
+                                                  0x02035000,
+                                                  0x02015000, 32,
+                                                  0x02015000, 32,
+                                                  0x02005000, 16,
+                                                  GEN9_MOCS_IDX_WB);
+    _check_eq((i64)n_sba, 19, "gpu3d: STATE_BASE_ADDRESS length == 19 dwords");
+    _check_hex((i64)out[0], 0x61010011, "gpu3d: STATE_BASE_ADDRESS DW0 == 0x61010011");
+    _check_hex((i64)(out[4] & 0xFFFFF001), 0x02035001, "gpu3d: STATE_BASE_ADDRESS Surface Base + Modify");
+    _check_hex((i64)(out[10] & 0xFFFFF001), 0x02005001, "gpu3d: STATE_BASE_ADDRESS Inst Base + Modify");
+    _check_hex((i64)out[15], (16 << 12) | 1, "gpu3d: STATE_BASE_ADDRESS Inst Size 16 pages");
+
+    // 5. RENDER_SURFACE_STATE (16 DWords = 64B, B8G8R8A8_UNORM = 0x0C0, Linear, MOCS UC vs WB)
+    u32 n_rss = gpu_3d::encode_render_surface_state(&out[0], 0x02100000, 800, 600, 3200,
+                                                    GEN9_FMT_B8G8R8A8_UNORM, GEN9_TILE_NONE, GEN9_MOCS_IDX_WB);
+    _check_eq((i64)n_rss, 16, "gpu3d: RENDER_SURFACE_STATE length == 16 dwords");
+    _check_eq((i64)((out[0] >> 29) & 7), GEN9_SURFTYPE_2D, "gpu3d: RSS SURFTYPE_2D");
+    _check_hex((i64)((out[0] >> 18) & 0x1FF), 0x0C0, "gpu3d: RSS format B8G8R8A8_UNORM (0x0C0)");
+    _check_eq((i64)((out[0] >> 12) & 3), GEN9_TILE_NONE, "gpu3d: RSS Linear TILING_NONE");
+    _check_eq((i64)((out[1] >> 24) & 0x7F), (i64)gpu_3d::encode_mocs7(GEN9_MOCS_IDX_WB),
+              "gpu3d: RSS MOCS WB/LLC shifted << 1 (bit 0 MBZ)");
+    _check_eq((i64)(out[2] & 0x3FFF), 799, "gpu3d: RSS width-1 == 799");
+    _check_eq((i64)((out[2] >> 16) & 0x3FFF), 599, "gpu3d: RSS height-1 == 599");
+    _check_eq((i64)(out[3] & 0x3FFFF), 3199, "gpu3d: RSS pitch-1 == 3199");
+    _check_hex((i64)out[8], 0x02100000, "gpu3d: RSS GGTT base low32");
+
+    // Live VRAM surface must encode MOCS UC (0) at GGTT 0
+    gpu_3d::encode_render_surface_state(&out[0], 0, 1280, 720, 5120,
+                                        GEN9_FMT_B8G8R8A8_UNORM, GEN9_TILE_NONE, GEN9_MOCS_IDX_UC);
+    _check_eq((i64)((out[1] >> 24) & 0x7F), (i64)gpu_3d::encode_mocs7(GEN9_MOCS_IDX_UC),
+              "gpu3d: VRAM RSS uses MOCS UC (0)");
+    _check_hex((i64)out[8], 0, "gpu3d: VRAM RSS GGTT addr == 0");
+
+    // 6. 3DSTATE_DEPTH_BUFFER (Tile-Y pitch + MOCS<<1), 3DSTATE_VS (start_grf=2), 3DSTATE_SBE, 3DSTATE_PS, 3DPRIMITIVE
+    u32 n_dep = gpu_3d::encode_depth_buffer(&out[0], 0x03000000, 100, 100, true);
+    _check_eq((i64)n_dep, 8, "gpu3d: 3DSTATE_DEPTH_BUFFER length == 8 dwords");
+    _check_hex((i64)out[0], GEN9_3DSTATE_DEPTH_BUF, "gpu3d: 3DSTATE_DEPTH_BUFFER opcode 0x78050006");
+    _check_eq((i64)(out[1] & 0x3FFFF), 511, "gpu3d: Depth Tile-Y pitch-1 == 511");
+    _check_eq((i64)(out[6] & 0x7F), (i64)gpu_3d::encode_mocs7(GEN9_MOCS_IDX_WB),
+              "gpu3d: Depth DW6 MOCS == encode_mocs7(WB)");
+
+    u32 n_vs = gpu_3d::encode_3dstate_vs(&out[0], 0x100, 2, 2, true);
+    _check_eq((i64)n_vs, 9, "gpu3d: 3DSTATE_VS length == 9 dwords");
+    _check_hex((i64)out[0], GEN9_3DSTATE_VS, "gpu3d: 3DSTATE_VS opcode");
+    _check_hex((i64)out[1], 0x100, "gpu3d: 3DSTATE_VS kernel offset");
+    _check_hex((i64)(out[3] & 0x0F), 0, "gpu3d: 3DSTATE_VS DW3 reserved bits [3:0] clean (no grf_blocks)");
+    _check_eq((i64)((out[6] >> 20) & 0x1F), 2, "gpu3d: 3DSTATE_VS DW6 DispatchGRFStartReg == 2 (r0=hdr, r1=URB)");
+    _check_eq((i64)((out[6] >> 11) & 0x3F), 2, "gpu3d: 3DSTATE_VS DW6 URBEntryReadLength == 2");
+    _check((out[7] & (1 << 2)) != 0, "gpu3d: 3DSTATE_VS DW7 bit 2 SIMD8DispatchEnable set");
+    _check((out[7] & 1) != 0, "gpu3d: 3DSTATE_VS DW7 bit 0 FunctionEnable set");
+
+    u32 n_sbe = gpu_3d::encode_3dstate_sbe(&out[0], 2, 1);
+    _check_eq((i64)n_sbe, 6, "gpu3d: 3DSTATE_SBE length == 6 dwords");
+    _check_hex((i64)out[0], GEN9_3DSTATE_SBE, "gpu3d: 3DSTATE_SBE opcode");
+    _check_hex((i64)out[4], 0x0000000F, "gpu3d: 3DSTATE_SBE DW4 active XYZW for 2 attrs");
+
+    u32 n_ps = gpu_3d::encode_3dstate_ps(&out[0], 0x200, 4, 4, 3, 2, true);
+    _check_eq((i64)n_ps, 12, "gpu3d: 3DSTATE_PS length == 12 dwords");
+    _check_hex((i64)out[0], GEN9_3DSTATE_PS, "gpu3d: 3DSTATE_PS opcode");
+    _check_hex((i64)out[1], 0x200, "gpu3d: 3DSTATE_PS kernel offset");
+    _check_eq((i64)(out[6] & 1), 1, "gpu3d: 3DSTATE_PS SIMD8 enable bit 0");
+    _check_hex((i64)out[8], 0, "gpu3d: 3DSTATE_PS DW8 KernelStartPointer1 == 0");
+
+    u32 n_pr = gpu_3d::encode_3dprimitive(&out[0], 3, 0, 1);
+    _check_eq((i64)n_pr, 7, "gpu3d: 3DPRIMITIVE length == 7 dwords");
+    _check_hex((i64)out[0], GEN9_3DPRIMITIVE_CMD, "gpu3d: 3DPRIMITIVE opcode 0x7B000005");
+    _check_eq((i64)out[2], 3, "gpu3d: 3DPRIMITIVE vertex count == 3");
+}
+
+void _test_gen9_p07_packets_and_descriptors()
+{
+    _section("GPU GEN9 P07 PACKET FIXES, DESCRIPTORS & DEPTH CLEAR");
+
+    u32 out[24];
+
+    // 1. 3DSTATE_VS with explicit BindingTableEntryCount & SamplerCount + disabled variant
+    gpu_3d::encode_3dstate_vs(&out[0], 0x140, 7, 3, true, 2, 1, 2);
+    _check_eq((i64)((out[3] >> 27) & 0x07), 1, "p07: 3DSTATE_VS DW3 SamplerCount == 1");
+    _check_eq((i64)((out[3] >> 18) & 0xFF), 2, "p07: 3DSTATE_VS DW3 BindingTableEntryCount == 2");
+    _check_eq((i64)(out[3] & 0x0F), 0, "p07: 3DSTATE_VS DW3 low bits zero");
+    _check_eq((i64)(out[7] & 0x05), 0x05, "p07: 3DSTATE_VS DW7 SIMD8DispatchEnable | Enable");
+    _check_hex((i64)GEN9_MI_BATCH_START, 0x18800001, "p07: MI_BATCH_BUFFER_START bit 8 == 0 (GGTT privileged)");
+
+    gpu_3d::encode_3dstate_vs(&out[0], 0, 1, 1, false);
+    _check_eq((i64)(out[7] & 0x05), 0, "p07: disabled 3DSTATE_VS clears SIMD8 and Enable");
+
+    // 2. 3DSTATE_PS DW8 == 0, optional PushConstantEnable, DispatchGRFStartReg0 == 3
+    gpu_3d::encode_3dstate_ps(&out[0], 0x280, 6, 3, 11, 3, true, false);
+    _check_hex((i64)out[8], 0, "p07: 3DSTATE_PS DW8 == 0");
+    _check_eq((i64)((out[6] >> 11) & 1), 0, "p07: 3DSTATE_PS PushConstantEnable default 0");
+    _check_eq((i64)((out[7] >> 16) & 0x7F), 3, "p07: 3DSTATE_PS DW7 DispatchGRFStartReg0 == 3 (SIMD8-only)");
+    _check_eq((i64)((out[3] >> 18) & 0xFF), 11, "p07: 3DSTATE_PS DW3 BindingTableEntryCount == 11");
+    _check_eq((i64)((out[3] >> 27) & 0x07), 3, "p07: 3DSTATE_PS DW3 SamplerCount == 3");
+
+    gpu_3d::encode_3dstate_ps(&out[0], 0x280, 6, 3, 2, 1, true, true);
+    _check_eq((i64)((out[6] >> 11) & 1), 1, "p07: 3DSTATE_PS PushConstantEnable opt-in == 1");
+
+    // 3. 3DSTATE_SBE active component format + 3DSTATE_SBE_SWIZ (11 DWords, 0x78510009)
+    gpu_3d::encode_3dstate_sbe(&out[0], 4, 1);
+    _check_hex((i64)out[4], 0x000000FF, "p07: 3DSTATE_SBE DW4 XYZW for 4 active attrs");
+    _check_hex((i64)out[5], 0, "p07: 3DSTATE_SBE DW5 == 0 for <= 16 attrs");
+
+    u32 n_swiz = gpu_3d::encode_3dstate_sbe_swiz(&out[0], 4);
+    _check_eq((i64)n_swiz, 11, "p07: 3DSTATE_SBE_SWIZ length == 11 dwords");
+    _check_hex((i64)out[0], 0x78510009, "p07: 3DSTATE_SBE_SWIZ header == 0x78510009");
+    _check_hex((i64)out[1], (1 << 16) | 0, "p07: 3DSTATE_SBE_SWIZ DW1 maps attr 0 & 1");
+    _check_hex((i64)out[2], (3 << 16) | 2, "p07: 3DSTATE_SBE_SWIZ DW2 maps attr 2 & 3");
+    _check_hex((i64)out[10], 0, "p07: 3DSTATE_SBE_SWIZ DW10 == 0");
+
+    // 4. SAMPLER_STATE (CLAMP == 2, CLAMP_BORDER == 4, LINEAR Mag+Min) & Shadow Sampler (PCF LEQUAL)
+    u32 n_smp = gpu_3d::encode_sampler_state(&out[0], false, false);
+    _check_eq((i64)n_smp, 4, "p07: SAMPLER_STATE length == 4 dwords");
+    _check_eq((i64)((out[3] >> 6) & 7), GEN9_TEXCOORD_CLAMP, "p07: SAMPLER_STATE clamp TCX == 2 (NOT 1=MIRROR)");
+    _check_eq((i64)((out[3] >> 3) & 7), GEN9_TEXCOORD_CLAMP, "p07: SAMPLER_STATE clamp TCY == 2");
+    _check_eq((i64)(out[3] & 7), GEN9_TEXCOORD_CLAMP, "p07: SAMPLER_STATE clamp TCZ == 2");
+
+    gpu_3d::encode_sampler_state(&out[0], true, false, true, 0x80);
+    _check_hex((i64)out[0], (1 << 17) | (1 << 14), "p07: SAMPLER_STATE LINEAR Mag [19:17] & Min [16:14]");
+    _check_hex((i64)out[2], 0x80, "p07: SAMPLER_STATE border color offset == 0x80");
+    _check_eq((i64)((out[3] >> 6) & 7), GEN9_TEXCOORD_CLAMP_BORDER, "p07: SAMPLER_STATE CLAMP_BORDER == 4");
+
+    u32 n_shs = gpu_3d::encode_shadow_sampler_state(&out[0], 0xC0);
+    _check_eq((i64)n_shs, 4, "p07: shadow SAMPLER_STATE length == 4 dwords");
+    _check_hex((i64)out[0], (1 << 17) | (1 << 14), "p07: shadow sampler LINEAR Mag+Min for 2x2 PCF");
+    _check_eq((i64)((out[1] >> 1) & 7), GEN9_PREFILTER_LESS, "p07: shadow sampler PREFILTEROP_LESS (2 = ref<=texel)");
+    _check_hex((i64)out[2], 0xC0, "p07: shadow sampler border color ptr == 0xC0");
+    _check_hex((i64)out[3], (4 << 6) | (4 << 3) | 4, "p07: shadow sampler CLAMP_BORDER (4)");
+
+    // 5. SURFTYPE_BUFFER + R16G16B16A16_FLOAT (0x084) + R32_FLOAT Tile-Y (0x0D8)
+    u32 n_buf = gpu_3d::encode_buffer_surface_state(&out[0], 0x04100000, 300, 16,
+                                                    GEN9_FMT_R32G32B32A32_FLOAT, GEN9_MOCS_IDX_WB);
+    _check_eq((i64)n_buf, 16, "p07: SURFTYPE_BUFFER length == 16 dwords");
+    _check_eq((i64)((out[0] >> 29) & 7), GEN9_SURFTYPE_BUFFER, "p07: buffer RSS type == SURFTYPE_BUFFER (4)");
+    _check_hex((i64)((out[0] >> 18) & 0x1FF), GEN9_FMT_R32G32B32A32_FLOAT, "p07: buffer RSS format R32G32B32A32_FLOAT");
+    _check_eq((i64)((out[1] >> 24) & 0x7F), (i64)gpu_3d::encode_mocs7(GEN9_MOCS_IDX_WB),
+              "p07: buffer RSS MOCS == encode_mocs7(WB)");
+    _check_eq((i64)(out[2] & 0x7F), 299 & 0x7F, "p07: buffer RSS Width == (N-1)[6:0]");
+    _check_eq((i64)((out[2] >> 16) & 0x3FFF), 299 >> 7, "p07: buffer RSS Height == (N-1)[20:7]");
+    _check_eq((i64)(out[3] & 0x3FFFF), 15, "p07: buffer RSS Pitch-1 == 15");
+    _check_hex((i64)out[8], 0x04100000, "p07: buffer RSS GGTT addr");
+
+    gpu_3d::encode_render_surface_state(&out[0], 0x02500000, 640, 360, 5120,
+                                        GEN9_FMT_R16G16B16A16_FLOAT, GEN9_TILE_NONE, GEN9_MOCS_IDX_WB);
+    _check_hex((i64)((out[0] >> 18) & 0x1FF), 0x084, "p07: HDR RSS format R16G16B16A16_FLOAT == 0x084");
+
+    gpu_3d::encode_render_surface_state(&out[0], 0x02800000, 1024, 1024, 4096,
+                                        GEN9_FMT_R32_FLOAT, GEN9_TILE_Y, GEN9_MOCS_IDX_WB);
+    _check_hex((i64)((out[0] >> 18) & 0x1FF), 0x0D8, "p07: shadow RSS format R32_FLOAT == 0x0D8");
+    _check_eq((i64)((out[0] >> 12) & 3), GEN9_TILE_Y, "p07: shadow RSS Tile-Y == 3");
+
+    // 6. Vertex Fetch packets: hw_vtx_t (64B), hw_skin_vtx_t (80B), VB, VE, VF_INSTANCING
+    _check_eq((i64)sizeof(gpu_3d::hw_vtx_t), 64, "p07: sizeof(hw_vtx_t) == 64 bytes");
+    _check_eq((i64)sizeof(gpu_3d::hw_skin_vtx_t), 80, "p07: sizeof(hw_skin_vtx_t) == 80 bytes");
+
+    u32 n_vb = gpu_3d::encode_vertex_buffers(&out[0], 0, 0x0000000104000040, 4096, 64, GEN9_MOCS_IDX_WB);
+    _check_eq((i64)n_vb, 5, "p07: 3DSTATE_VERTEX_BUFFERS length == 5 dwords");
+    _check_hex((i64)out[0], 0x78080003, "p07: 3DSTATE_VERTEX_BUFFERS header == 0x78080003");
+    _check((out[1] & (1 << 14)) != 0, "p07: VB AddressModifyEnable bit 14 set");
+    _check_eq((i64)((out[1] >> 16) & 0x7F), (i64)gpu_3d::encode_mocs7(GEN9_MOCS_IDX_WB),
+              "p07: VB MOCS == encode_mocs7(WB)");
+    _check_eq((i64)(out[1] & 0xFFF), 64, "p07: VB pitch == 64");
+    _check_hex((i64)out[2], 0x04000040, "p07: VB addr lo32");
+    _check_hex((i64)out[3], 0x00000001, "p07: VB addr hi16");
+    _check_eq((i64)out[4], 4096, "p07: VB size == 4096");
+
+    u32 n_ver = gpu_3d::encode_vertex_elements_rigid(&out[0], 0);
+    _check_eq((i64)n_ver, 11, "p07: rigid VE packet length == 11 dwords (5 VEs)");
+    _check_hex((i64)out[0], 0x78090009, "p07: rigid VE header == 0x78090009");
+    _check((out[1] & (1 << 25)) != 0, "p07: rigid VE0 Valid bit 25 set");
+    _check_hex((i64)((out[1] >> 16) & 0x1FF), GEN9_FMT_R32G32B32_FLOAT, "p07: rigid VE0 pos format");
+    _check_eq((i64)(out[9] & 0xFFF), 48, "p07: rigid VE4 tangent offset == 48");
+
+    u32 n_ves = gpu_3d::encode_vertex_elements_skinned(&out[0], 0);
+    _check_eq((i64)n_ves, 15, "p07: skinned VE packet length == 15 dwords (7 VEs)");
+    _check_hex((i64)out[0], 0x7809000D, "p07: skinned VE header == 0x7809000D");
+    _check_hex((i64)((out[11] >> 16) & 0x1FF), GEN9_FMT_R8G8B8A8_UINT, "p07: skinned VE5 joints R8G8B8A8_UINT");
+    _check_eq((i64)(out[11] & 0xFFF), 64, "p07: skinned VE5 joints offset == 64");
+    _check_hex((i64)((out[13] >> 16) & 0x1FF), GEN9_FMT_R16G16B16A16_UNORM, "p07: skinned VE6 weights R16G16B16A16_UNORM");
+    _check_eq((i64)(out[13] & 0xFFF), 68, "p07: skinned VE6 weights offset == 68");
+
+    u32 n_vfi = gpu_3d::encode_vf_instancing(&out[0], 3, false, 0);
+    _check_eq((i64)n_vfi, 3, "p07: 3DSTATE_VF_INSTANCING length == 3 dwords");
+    _check_hex((i64)out[0], 0x784A0001, "p07: 3DSTATE_VF_INSTANCING header == 0x784A0001");
+    _check_eq((i64)out[1], 3, "p07: 3DSTATE_VF_INSTANCING VE index == 3, instancing off");
+
+    // 7. Dynamic State Descriptor Writers (SF_CLIP_VP, CC_VP, SCISSOR, BLEND, CC_STATE, BORDER)
+    u32 desc[16];
+    gpu_3d::write_sf_clip_viewport((u8 *)&desc[0], 800, 600);
+    f32 *df = (f32 *)&desc[0];
+    _check(df[0] == 400.0f && df[1] == -300.0f && df[2] == 0.5f, "p07: SF_CLIP_VP m00=400, m11=-300, m22=0.5");
+    _check(df[3] == 400.0f && df[4] == 300.0f && df[5] == 0.5f, "p07: SF_CLIP_VP m30=400, m31=300, m32=0.5");
+    _check(df[8] == -1.0f && df[9] == 1.0f && df[10] == -1.0f && df[11] == 1.0f, "p07: SF_CLIP_VP guardband [-1..1]");
+    _check(df[12] == 0.0f && df[13] == 799.0f && df[14] == 0.0f && df[15] == 599.0f, "p07: SF_CLIP_VP bounds [0..799,0..599]");
+
+    gpu_3d::write_cc_viewport((u8 *)&desc[0], 0.0f, 1.0f);
+    _check_hex((i64)desc[0], 0x00000000, "p07: CC_VIEWPORT min_depth == 0.0f");
+    _check_hex((i64)desc[1], 0x3F800000, "p07: CC_VIEWPORT max_depth == 1.0f");
+
+    gpu_3d::write_scissor_rect((u8 *)&desc[0], 10, 20, 799, 599);
+    _check_hex((i64)desc[0], (20 << 16) | 10, "p07: SCISSOR_RECT DW0 == (20,10)");
+    _check_hex((i64)desc[1], (599 << 16) | 799, "p07: SCISSOR_RECT DW1 == (599,799)");
+
+    gpu_3d::write_blend_state((u8 *)&desc[0], GEN9_BLEND_OPAQUE, 0);
+    _check_hex((i64)desc[1], 0, "p07: BLEND_STATE opaque DW1 == 0");
+
+    gpu_3d::write_blend_state((u8 *)&desc[0], GEN9_BLEND_ALPHA, 0);
+    _check((desc[1] & 0x80000000) != 0, "p07: BLEND_STATE alpha enable bit 31 set");
+    _check_eq((i64)((desc[1] >> 26) & 0x1F), GEN9_BLENDFACTOR_SRC_ALPHA, "p07: BLEND_STATE alpha src == SRC_ALPHA");
+    _check_eq((i64)((desc[1] >> 21) & 0x1F), GEN9_BLENDFACTOR_INV_SRC_ALPHA, "p07: BLEND_STATE alpha dst == INV_SRC_ALPHA");
+
+    gpu_3d::write_blend_state((u8 *)&desc[0], GEN9_BLEND_ADDITIVE, 0);
+    _check((desc[1] & 0x80000000) != 0, "p07: BLEND_STATE additive enable bit 31 set");
+    _check_eq((i64)((desc[1] >> 26) & 0x1F), GEN9_BLENDFACTOR_ONE, "p07: BLEND_STATE additive src == ONE");
+    _check_eq((i64)((desc[1] >> 21) & 0x1F), GEN9_BLENDFACTOR_ONE, "p07: BLEND_STATE additive dst == ONE");
+
+    gpu_3d::write_blend_state((u8 *)&desc[0], GEN9_BLEND_OPAQUE, 0x0F);
+    _check_hex((i64)(desc[1] & 0x0F), 0x0F, "p07: BLEND_STATE depth-only ColorWriteDisable == 0xF");
+
+    desc[0] = 0xDEADBEEF;
+    desc[5] = 0xCAFEBABE;
+    gpu_3d::write_color_calc_state((u8 *)&desc[0]);
+    _check(desc[0] == 0 && desc[5] == 0, "p07: COLOR_CALC_STATE zeroed cleanly");
+
+    gpu_3d::write_sampler_border_color((u8 *)&desc[0], 1.0f, 1.0f, 1.0f, 1.0f);
+    _check_hex((i64)desc[0], 0x3F800000, "p07: SAMPLER_BORDER_COLOR R == 1.0f");
+
+    // 8. Preamble bit-exact verification (PIPE_CONTROL ordering, RASTER cull, PS_EXTRA, PUSH_ALLOC, VF)
+    u32 bbuf[512];
+    gpu_3d::batch_t b;
+    gpu_3d::batch_init(&b, &bbuf[0], 512, 0x02045000);
+    gpu_3d::batch_emit_3d_preamble(&b, 0x02000000, 800, 600, 0x00, 0x40, 0x60, 0x80, 0xC0,
+                                   true, true, true, true, GEN9_CMP_LEQUAL, true, 2);
+    _check(b.overflow == 0 && b.count > 120, "p07: preamble emitted without overflow");
+
+    // First command MUST be PIPE_CONTROL CS stall before MI_LRI(L3CNTLREG)
+    _check_hex((i64)bbuf[0], GEN9_PIPE_CONTROL_CMD, "p07: preamble starts with PIPE_CONTROL before L3CNTLREG");
+    _check((bbuf[1] & GEN9_PC_CS_STALL) != 0, "p07: preamble L3 PIPE_CONTROL has CS_STALL");
+    _check_hex((i64)bbuf[6], GEN9_MI_LRI_1, "p07: preamble MI_LRI follows L3 PIPE_CONTROL");
+    _check_hex((i64)bbuf[7], GEN9_L3CNTLREG, "p07: preamble MI_LRI targets L3CNTLREG");
+    _check_hex((i64)bbuf[10], GEN9_PIPE_CONTROL_CMD, "p07: preamble PIPE_CONTROL precedes PIPELINE_SELECT");
+    _check_hex((i64)bbuf[16], GEN9_PIPELINE_SELECT_3D, "p07: preamble PIPELINE_SELECT = 3D follows CS stall");
+
+    // Scan preamble stream for key fixed-function packets
+    bool found_raster_back = false;
+    bool found_sf_vp       = false;
+    bool found_clip_xy     = false;
+    bool found_urb_hs2     = false;
+    bool found_ps_extra    = false;
+    bool found_ps_blend    = false;
+    bool found_vf          = false;
+    bool found_vf_sgvs     = false;
+    bool found_vf_topo     = false;
+    bool found_push_hs     = false;
+    bool found_push_ds     = false;
+    bool found_push_gs     = false;
+    for (u32 i = 0; i + 2 < b.count; i++)
+    {
+        if (bbuf[i] == GEN9_3DSTATE_RASTER)
+        {
+            found_raster_back = (((bbuf[i + 1] >> 16) & 3) == GEN9_CULL_BACK) &&
+                                ((bbuf[i + 1] & (1 << 21)) != 0) &&
+                                ((bbuf[i + 1] & (1 << 11)) != 0);
+        }
+        else if (bbuf[i] == GEN9_3DSTATE_SF)
+        {
+            found_sf_vp = (bbuf[i + 1] == ((u32)1 << 1));
+        }
+        else if (bbuf[i] == GEN9_3DSTATE_CLIP)
+        {
+            found_clip_xy = ((bbuf[i + 2] & ((u32)1 << 28)) != 0);
+        }
+        else if (bbuf[i] == GEN9_3DSTATE_URB_HS)
+        {
+            found_urb_hs2 = (((bbuf[i + 1] >> 25) & 0x7F) == 2);
+        }
+        else if (bbuf[i] == GEN9_3DSTATE_PS_EXTRA)
+        {
+            found_ps_extra = (bbuf[i + 1] == (((u32)1 << 31) | ((u32)1 << 8)));
+        }
+        else if (bbuf[i] == GEN9_3DSTATE_PS_BLEND)
+        {
+            found_ps_blend = (bbuf[i + 1] == ((u32)1 << 30));
+        }
+        else if (bbuf[i] == GEN9_3DSTATE_VF)
+        {
+            found_vf = (bbuf[i + 1] == 0);
+        }
+        else if (bbuf[i] == GEN9_3DSTATE_VF_SGVS)
+        {
+            found_vf_sgvs = (bbuf[i + 1] == 0);
+        }
+        else if (bbuf[i] == GEN9_3DSTATE_VF_TOPOLOGY)
+        {
+            found_vf_topo = (bbuf[i + 1] == GEN9_PRIM_TRILIST);
+        }
+        else if (bbuf[i] == GEN9_3DSTATE_PUSH_ALLOC_HS)
+        {
+            found_push_hs = (bbuf[i + 1] == 0);
+        }
+        else if (bbuf[i] == GEN9_3DSTATE_PUSH_ALLOC_DS)
+        {
+            found_push_ds = (bbuf[i + 1] == 0);
+        }
+        else if (bbuf[i] == GEN9_3DSTATE_PUSH_ALLOC_GS)
+        {
+            found_push_gs = (bbuf[i + 1] == 0);
+        }
+    }
+    _check(found_raster_back, "p07: 3DSTATE_RASTER sets CULLMODE_BACK + CCW + ScissorRectEnable (bit 11)");
+    _check(found_sf_vp, "p07: 3DSTATE_SF DW1 sets ViewportTransformEnable bit 1 (NOT bit 12)");
+    _check(found_clip_xy, "p07: 3DSTATE_CLIP DW2 sets ViewportXYClipTestEnable bit 28");
+    _check(found_urb_hs2, "p07: 3DSTATE_URB_HS StartAddress == 2 (avoids PushConst [0..2) overlap)");
+    _check(found_ps_extra, "p07: 3DSTATE_PS_EXTRA sets PixelShaderValid (31) | AttributeEnable (8)");
+    _check(found_ps_blend, "p07: 3DSTATE_PS_BLEND sets HasWriteableRT bit 30 (NOT bit 31)");
+    _check(found_vf && found_vf_sgvs && found_vf_topo, "p07: preamble emits 3DSTATE_VF, VF_SGVS, VF_TOPOLOGY(TRILIST=4)");
+    _check(found_push_hs && found_push_ds && found_push_gs, "p07: preamble zeroes 3DSTATE_PUSH_ALLOC_HS/DS/GS");
+
+    // Verify 3DSTATE_PS_EXTRA PixelShaderKillsPixel encoding for SEA_BLEND_CUTOUT
+    gpu_3d::encode_3dstate_ps_extra(&out[0], true, true);
+    _check_hex((i64)out[1], (i64)(((u32)1 << 31) | ((u32)1 << 8) | ((u32)1 << 2)),
+               "p07: 3DSTATE_PS_EXTRA sets PixelShaderKillsPixel (bit 2) for cutout");
+
+    // Verify cull_back=false encodes CULLMODE_NONE (1 << 16)
+    gpu_3d::batch_init(&b, &bbuf[0], 512, 0x02045000);
+    gpu_3d::batch_emit_3d_preamble(&b, 0x02000000, 800, 600, 0x00, 0x40, 0x60, 0x80, 0xC0,
+                                   false, false, false, false);
+    bool found_raster_none = false;
+    bool found_ps_no_attr  = false;
+    for (u32 i = 0; i + 1 < b.count; i++)
+    {
+        if (bbuf[i] == GEN9_3DSTATE_RASTER)
+        {
+            found_raster_none = (((bbuf[i + 1] >> 16) & 3) == GEN9_CULL_NONE);
+        }
+        else if (bbuf[i] == GEN9_3DSTATE_PS_EXTRA)
+        {
+            found_ps_no_attr = (bbuf[i + 1] == ((u32)1 << 31));
+        }
+    }
+    _check(found_raster_none, "p07: 3DSTATE_RASTER cull_none == 1<<16 (CULLMODE_NONE)");
+    _check(found_ps_no_attr, "p07: 3DSTATE_PS_EXTRA omits bit 8 when ps_attr_enable=false");
+
+    // 9. Hardware Tile-Y Depth Clear Pass encoding
+    gpu_3d::begin_frame_arenas();
+    gpu_3d::batch_init(&b, &bbuf[0], 512, 0x02045000);
+    bool dc_ok = gpu_3d::batch_emit_depth_clear_pass(&b, 0x02000000, 0x03000000, 320, 240, 0x00, 0x40, 1.0f);
+    _check(dc_ok && b.overflow == 0 && b.draw_calls == 1, "p07: batch_emit_depth_clear_pass succeeded (1 draw)");
+
+    bool dc_depth_always = false;
+    bool dc_no_rt_write  = false;
+    bool dc_has_vb       = false;
+    bool dc_has_prim3    = false;
+    for (u32 i = 0; i + 2 < b.count; i++)
+    {
+        if (bbuf[i] == GEN9_3DSTATE_WM_DEPTH)
+        {
+            u32 dw1 = bbuf[i + 1];
+            dc_depth_always = ((dw1 & 3) == 3) && (((dw1 >> 5) & 7) == GEN9_CMP_ALWAYS);
+        }
+        else if (bbuf[i] == GEN9_3DSTATE_PS_BLEND)
+        {
+            dc_no_rt_write = (bbuf[i + 1] == 0);
+        }
+        else if (bbuf[i] == GEN9_3DSTATE_VERTEX_BUFS)
+        {
+            dc_has_vb = ((bbuf[i + 1] & 0xFFF) == 16);
+        }
+        else if (bbuf[i] == GEN9_3DPRIMITIVE_CMD)
+        {
+            dc_has_prim3 = (bbuf[i + 2] == 3);
+        }
+    }
+    _check(dc_depth_always, "p07: depth clear pass sets DepthTest=1, DepthWrite=1, Func=ALWAYS(0)");
+    _check(dc_no_rt_write, "p07: depth clear pass sets PS_BLEND HasWriteableRT=0");
+    _check(dc_has_vb && dc_has_prim3, "p07: depth clear pass binds 16B clip VB and draws 3-vert triangle");
+    _check(b.count >= 6 && bbuf[b.count - 6] == GEN9_PIPE_CONTROL_CMD &&
+           (bbuf[b.count - 5] & (GEN9_PC_CS_STALL | GEN9_PC_DEPTH_FLUSH)) == (GEN9_PC_CS_STALL | GEN9_PC_DEPTH_FLUSH),
+           "p07: depth clear pass ends with PIPE_CONTROL (CS_STALL | DEPTH_FLUSH)");
+
+    gpu_3d::geo_arena_shutdown();
+}
+
+void _test_gen9_eu_isa_and_shaders()
+{
+    _section("GPU GEN9 128-BIT EU ISA EMITTER & VALIDATOR");
+
+    u32 buf[64];
+    gpu_eu::prog_t p;
+    gpu_eu::prog_init(&p, &buf[0], 16);
+
+    // Emit MOV, ADD, PLN, SEND_SAMPLER, SEND_RT_WRITE(EOT)
+    gpu_eu::mov(&p, EU_EXEC_8, gpu_eu::grf(8, EU_TYPE_F), gpu_eu::imm_f32(1.0f));
+    gpu_eu::add(&p, EU_EXEC_8, gpu_eu::grf(9, EU_TYPE_F), gpu_eu::grf(8, EU_TYPE_F), gpu_eu::grf(4, EU_TYPE_F));
+    gpu_eu::pln(&p, EU_EXEC_8, gpu_eu::grf(10, EU_TYPE_F), gpu_eu::grf(4, EU_TYPE_F), gpu_eu::grf(2, EU_TYPE_F));
+    gpu_eu::send_sampler_2d(&p, 16, 10, 2, 4, 1, 0);
+    gpu_eu::send_rt_write(&p, 16, 4, 0, true, true);
+
+    _check_eq((i64)p.insn_count, 5, "eu: emitted 5 128-bit instructions");
+    _check_eq((i64)gpu_eu::prog_bytes(&p), 80, "eu: program size == 80 bytes");
+    _check_eq((i64)(buf[0] & 0x7F), EU_OP_MOV, "eu: insn0 opcode == MOV (0x01)");
+    _check_eq((i64)((buf[0] >> 21) & 7), EU_EXEC_8, "eu: insn0 ExecSize == SIMD8");
+    _check_hex((i64)buf[3], 0x3F800000, "eu: insn0 imm_f32(1.0f) == 0x3F800000");
+    _check_eq((i64)(buf[4] & 0x7F), EU_OP_ADD, "eu: insn1 opcode == ADD (0x40)");
+    _check_eq((i64)(buf[8] & 0x7F), EU_OP_PLN, "eu: insn2 opcode == PLN (0x5A)");
+    _check_eq((i64)(buf[12] & 0x7F), EU_OP_SEND, "eu: insn3 opcode == SEND (0x31)");
+    _check_eq((i64)((buf[12] >> 24) & 0x0F), EU_SFID_SAMPLER, "eu: insn3 SFID == SAMPLER (2)");
+    _check_eq((i64)(buf[16] & 0x7F), EU_OP_SENDC, "eu: insn4 opcode == SENDC (0x32)");
+    _check_eq((i64)((buf[16] >> 24) & 0x0F), EU_SFID_DP_RENDER, "eu: insn4 SFID == DP_RENDER (5)");
+    _check((buf[19] & EU_SEND_EOT_BIT) != 0, "eu: insn4 EOT bit 127 set");
+    _check(gpu_eu::validate(&p), "eu: valid shader passes gpu_eu::validate()");
+
+    // Negative validator checks: missing EOT must fail
+    gpu_eu::prog_t bad;
+    gpu_eu::prog_init(&bad, &buf[0], 16);
+    gpu_eu::mov(&bad, EU_EXEC_8, gpu_eu::grf(4, EU_TYPE_F), gpu_eu::imm_f32(0.5f));
+    _check(!gpu_eu::validate(&bad), "eu: shader missing EOT rejected by validator");
+
+    // Out-of-range GRF (>= 128) must fail
+    gpu_eu::prog_init(&bad, &buf[0], 16);
+    gpu_eu::mov(&bad, EU_EXEC_8, gpu_eu::grf(130, EU_TYPE_F), gpu_eu::imm_f32(0.5f));
+    gpu_eu::send_rt_write(&bad, 16, 4, 0, true, true);
+    _check(!gpu_eu::validate(&bad), "eu: GRF >= 128 rejected by validator");
+
+    // Every built-in shader (3D + Post + Bayer + CRT) must compile & validate cleanly
+    gpu_sh::init();
+    gpu_sh::reset_hw_uploads();
+    for (i32 id = 0; id < 6; id++)
+    {
+        gpu_sh::shader_t *sh = gpu_sh::get(id);
+        _check(sh != (gpu_sh::shader_t *)(0) && gpu_sh::compile_and_upload(sh),
+               "eu: built-in shader compiled and passed EU validator");
+    }
+
+    // Verify __blob(...) precompiled EU shader registration path works cleanly
+    u32 raw_ps[4];
+    gpu_eu::prog_t bp;
+    gpu_eu::prog_init(&bp, &raw_ps[0], 1);
+    gpu_eu::send_rt_write(&bp, 16, 4, 0, true, true);
+    i32 blob_id = gpu_sh::register_blob_shader("Test-Blob", GPU_STAGE_POST,
+                                               (u8 *)(0), 0, (u8 *)&raw_ps[0], 16, (u8 *)(0));
+    _check(blob_id >= 0 && gpu_sh::compile_and_upload(gpu_sh::get(blob_id)),
+           "eu: precompiled binary blob shader registered & validated");
+
+    // P07 Extended EU ISA checks: pln_attr, frc, rndd, cmp, dp3, dp4, lrp, math2, mad_f32_rep, sampler_c/ld
+    u32 ebuf[128];
+    gpu_eu::prog_t ep;
+    gpu_eu::prog_init(&ep, &ebuf[0], 32);
+
+    // Dual-channel SBE pln_attr: channels 0..3 from base GRF 3 (bary=1) -> r3.0, r3.16, r4.0, r4.16 (<0;1,0>)
+    gpu_eu::pln_attr(&ep, 8,  3, 0, 1); // insn 0
+    gpu_eu::pln_attr(&ep, 9,  3, 1, 1); // insn 1
+    gpu_eu::pln_attr(&ep, 10, 3, 2, 1); // insn 2
+    gpu_eu::pln_attr(&ep, 11, 3, 3, 1); // insn 3
+    // New ALU ops
+    gpu_eu::frc(&ep, EU_EXEC_8, gpu_eu::grf(12, EU_TYPE_F), gpu_eu::grf(8, EU_TYPE_F));                                 // insn 4
+    gpu_eu::rndd(&ep, EU_EXEC_8, gpu_eu::grf(13, EU_TYPE_F), gpu_eu::grf(9, EU_TYPE_F));                                // insn 5
+    gpu_eu::cmp(&ep, EU_EXEC_8, gpu_eu::reg_null(EU_TYPE_F), gpu_eu::grf(8, EU_TYPE_F), gpu_eu::grf(9, EU_TYPE_F), EU_COND_L); // insn 6
+    gpu_eu::dp3(&ep, EU_EXEC_8, gpu_eu::grf(14, EU_TYPE_F), gpu_eu::grf(8, EU_TYPE_F), gpu_eu::grf(10, EU_TYPE_F));     // insn 7
+    gpu_eu::dp4(&ep, EU_EXEC_8, gpu_eu::grf(15, EU_TYPE_F), gpu_eu::grf(8, EU_TYPE_F), gpu_eu::grf(10, EU_TYPE_F));     // insn 8
+    gpu_eu::math2(&ep, EU_EXEC_8, EU_MATH_POW, gpu_eu::grf(16, EU_TYPE_F), gpu_eu::grf(8, EU_TYPE_F), gpu_eu::grf(9, EU_TYPE_F)); // insn 9
+    gpu_eu::lrp_f32(&ep, EU_EXEC_8, gpu_eu::grf(17, EU_TYPE_F), gpu_eu::grf(8, EU_TYPE_F), gpu_eu::grf(9, EU_TYPE_F), gpu_eu::grf(10, EU_TYPE_F)); // insn 10
+    gpu_eu::mad_f32_rep(&ep, EU_EXEC_8, gpu_eu::grf(18, EU_TYPE_F),
+                        gpu_eu::neg(gpu_eu::grf(8, EU_TYPE_F)), gpu_eu::grf(9, EU_TYPE_F), gpu_eu::grf(24, EU_TYPE_F, 12),
+                        false, false, true, true);                                                                      // insn 11
+    gpu_eu::send_sampler_c(&ep, 20, 12, 7, 2);                                                                          // insn 12
+    gpu_eu::send_sampler_ld(&ep, 28, 14, 1);                                                                            // insn 13
+    gpu_eu::send_const_oword(&ep, 32, 14, 2, 4);                                                                        // insn 14
+    gpu_eu::send_rt_write(&ep, 16, 4, 0, true, true);                                                                   // insn 15
+
+    _check(gpu_eu::validate(&ep), "eu p07: full extended ISA program passes expanded validator");
+
+    // Verify pln_attr subregister, register, & Align1 stride bit positions (bit 15 AddrMode=0, [24:16] strides)
+    _check_eq((i64)((ebuf[0 * 4 + 2] >> 5) & 0xFF), 3, "eu p07: pln_attr ch0 reg == r3");
+    _check_eq((i64)(ebuf[0 * 4 + 2] & 0x1F), 0, "eu p07: pln_attr ch0 subreg == 0");
+    _check_eq((i64)((ebuf[0 * 4 + 2] >> 15) & 0x3FF), 0, "eu p07: pln_attr ch0 AddrMode=0 & region == <0;1,0>");
+    _check_eq((i64)((ebuf[1 * 4 + 2] >> 5) & 0xFF), 3, "eu p07: pln_attr ch1 reg == r3");
+    _check_eq((i64)(ebuf[1 * 4 + 2] & 0x1F), 16, "eu p07: pln_attr ch1 subreg == 16");
+    _check_eq((i64)((ebuf[2 * 4 + 2] >> 5) & 0xFF), 4, "eu p07: pln_attr ch2 reg == r4");
+    _check_eq((i64)(ebuf[2 * 4 + 2] & 0x1F), 0, "eu p07: pln_attr ch2 subreg == 0");
+    _check_eq((i64)((ebuf[3 * 4 + 2] >> 5) & 0xFF), 4, "eu p07: pln_attr ch3 reg == r4");
+    _check_eq((i64)(ebuf[3 * 4 + 2] & 0x1F), 16, "eu p07: pln_attr ch3 subreg == 16");
+    // Verify Align1 Src0 <8;8,1> in frc (insn 4): bit 15 == 0 (Direct), hstride=1@16, width=3@18, vstride=4@21
+    _check_eq((i64)((ebuf[4 * 4 + 2] >> 15) & 1), 0, "eu p07: Align1 Src0 bit 15 AddrMode == 0 (Direct)");
+    _check_eq((i64)((ebuf[4 * 4 + 2] >> 16) & 3), EU_HSTRIDE_1, "eu p07: Align1 Src0 hstride at [17:16]");
+    _check_eq((i64)((ebuf[4 * 4 + 2] >> 18) & 7), EU_WIDTH_8, "eu p07: Align1 Src0 width at [20:18]");
+    _check_eq((i64)((ebuf[4 * 4 + 2] >> 21) & 15), EU_VSTRIDE_8, "eu p07: Align1 Src0 vstride at [24:21]");
+
+    // Verify opcodes for frc, rndd, cmp, dp3, dp4, math2(POW), lrp_f32
+    _check_eq((i64)(ebuf[4 * 4 + 0] & 0x7F), EU_OP_FRC, "eu p07: frc opcode == 0x43");
+    _check_eq((i64)(ebuf[5 * 4 + 0] & 0x7F), EU_OP_RNDD, "eu p07: rndd opcode == 0x45");
+    _check_eq((i64)(ebuf[6 * 4 + 0] & 0x7F), EU_OP_CMP, "eu p07: cmp opcode == 0x10");
+    _check_eq((i64)((ebuf[6 * 4 + 0] >> 24) & 0x0F), EU_COND_L, "eu p07: cmp cond_mod == EU_COND_L");
+    _check_eq((i64)(ebuf[7 * 4 + 0] & 0x7F), EU_OP_DP3, "eu p07: dp3 opcode == 0x56");
+    _check_eq((i64)(ebuf[8 * 4 + 0] & 0x7F), EU_OP_DP4, "eu p07: dp4 opcode == 0x54");
+    _check_eq((i64)(ebuf[9 * 4 + 0] & 0x7F), EU_OP_MATH, "eu p07: math2 opcode == 0x38");
+    _check_eq((i64)((ebuf[9 * 4 + 0] >> 24) & 0x0F), EU_MATH_POW, "eu p07: math2 fc == EU_MATH_POW (9)");
+    _check_eq((i64)(ebuf[10 * 4 + 0] & 0x7F), EU_OP_LRP, "eu p07: lrp_f32 opcode == 0x5C");
+    _check_eq((i64)((ebuf[10 * 4 + 1] >> 24) & 0xFF), 17, "eu p07: lrp_f32 Align16 dst_reg_nr in DW1[31:24] == 17");
+
+    // Verify mad_f32_rep Align16 exact bit positions (Sat, Src0Neg DW1[6], DstRegNr [63:56], Src2RepCtrl [106])
+    _check((ebuf[11 * 4 + 0] & 0x80000000) != 0, "eu p07: mad_f32_rep Saturate bit 31 set");
+    _check((ebuf[11 * 4 + 1] & (1 << 6)) != 0, "eu p07: mad_f32_rep Align16 Src0Neg in DW1 bit 6 (bit 38)");
+    _check_eq((i64)((ebuf[11 * 4 + 1] >> 24) & 0xFF), 18, "eu p07: mad_f32_rep dst_reg_nr == 18");
+    _check_eq((i64)((ebuf[11 * 4 + 2] >> 12) & 0xFF), 8, "eu p07: mad_f32_rep src0_reg_nr == 8");
+    _check_eq((i64)((ebuf[11 * 4 + 2] >> 22) & 0xFF), 0xE4, "eu p07: mad_f32_rep src1_swiz == 0xE4 at DW2[29:22]");
+    _check_eq((i64)((ebuf[11 * 4 + 3] >> 1) & 0xFF), 9, "eu p07: mad_f32_rep src1_reg_nr == 9");
+    _check((ebuf[11 * 4 + 3] & (1 << 10)) != 0, "eu p07: mad_f32_rep src2 RepCtrl bit 106 set");
+    _check_eq((i64)((ebuf[11 * 4 + 3] >> 19) & 0x07), 3, "eu p07: mad_f32_rep src2 subreg DW == 3 (12 bytes)");
+    _check_eq((i64)((ebuf[11 * 4 + 3] >> 22) & 0xFF), 24, "eu p07: mad_f32_rep src2_reg_nr == 24");
+
+    // Verify send_sampler_c (0x19 sample_c_lz), send_sampler_ld (0x1A ld_lz), send_const_oword (BlockSize=4)
+    u32 sc_desc = ebuf[12 * 4 + 3];
+    _check_eq((i64)(sc_desc & 0xFF), 7, "eu p07: send_sampler_c BTI == 7");
+    _check_eq((i64)((sc_desc >> 8) & 0x0F), 2, "eu p07: send_sampler_c sampler_idx == 2");
+    _check_hex((i64)((sc_desc >> 12) & 0x1F), 0x19, "eu p07: send_sampler_c msg_type == 0x19 (sample_c_lz)");
+    _check_eq((i64)((sc_desc >> 20) & 0x1F), 1, "eu p07: send_sampler_c rlen == 1");
+    _check_eq((i64)((sc_desc >> 25) & 0x0F), 3, "eu p07: send_sampler_c mlen == 3");
+
+    u32 ld_desc = ebuf[13 * 4 + 3];
+    _check_eq((i64)(ld_desc & 0xFF), 1, "eu p07: send_sampler_ld BTI == 1");
+    _check_hex((i64)((ld_desc >> 12) & 0x1F), 0x1A, "eu p07: send_sampler_ld msg_type == 0x1A (ld_lz)");
+    _check_eq((i64)((ld_desc >> 20) & 0x1F), 4, "eu p07: send_sampler_ld rlen == 4");
+    _check_eq((i64)((ld_desc >> 25) & 0x0F), 2, "eu p07: send_sampler_ld mlen == 2");
+
+    u32 cw_desc = ebuf[14 * 4 + 3];
+    _check_eq((i64)((cw_desc >> 8) & 0x07), 4, "eu p07: send_const_oword(4 GRFs) BlockSize == 4 (8 OWords)");
+
+    // Expanded negative validator checks
+    // 1. Src1 GRF >= 128 rejected
+    gpu_eu::prog_init(&bad, &ebuf[0], 16);
+    gpu_eu::add(&bad, EU_EXEC_8, gpu_eu::grf(8, EU_TYPE_F), gpu_eu::grf(4, EU_TYPE_F), gpu_eu::grf(128, EU_TYPE_F));
+    gpu_eu::send_rt_write(&bad, 8, 4, 0, true, true);
+    _check(!gpu_eu::validate(&bad), "eu p07: validator rejects Align1 Src1 GRF >= 128");
+
+    // 2. Align16 3-src bad src2 GRF >= 128 rejected
+    gpu_eu::prog_init(&bad, &ebuf[0], 16);
+    gpu_eu::mad_f32(&bad, EU_EXEC_8, gpu_eu::grf(8, EU_TYPE_F), gpu_eu::grf(4, EU_TYPE_F), gpu_eu::grf(5, EU_TYPE_F), gpu_eu::grf(129, EU_TYPE_F));
+    gpu_eu::send_rt_write(&bad, 8, 4, 0, true, true);
+    _check(!gpu_eu::validate(&bad), "eu p07: validator rejects Align16 3-src Src2 GRF >= 128");
+
+    // 3. Align16 3-src bad dst GRF >= 128 rejected
+    gpu_eu::prog_init(&bad, &ebuf[0], 16);
+    gpu_eu::lrp_f32(&bad, EU_EXEC_8, gpu_eu::grf(130, EU_TYPE_F), gpu_eu::grf(4, EU_TYPE_F), gpu_eu::grf(5, EU_TYPE_F), gpu_eu::grf(6, EU_TYPE_F));
+    gpu_eu::send_rt_write(&bad, 8, 4, 0, true, true);
+    _check(!gpu_eu::validate(&bad), "eu p07: validator rejects Align16 3-src Dst GRF >= 128");
+
+    // 4. SEND payload exceeding GRF 128 (src=126, mlen=4 -> 130 > 128) rejected
+    gpu_eu::prog_init(&bad, &ebuf[0], 16);
+    gpu_eu::send_rt_write(&bad, 126, 4, 0, true, true);
+    _check(!gpu_eu::validate(&bad), "eu p07: validator rejects SEND src_grf + mlen > 128");
+
+    // 5. SEND response exceeding GRF 128 (dst=126, rlen=4 -> 130 > 128) rejected
+    gpu_eu::prog_init(&bad, &ebuf[0], 16);
+    gpu_eu::send_sampler_2d(&bad, 126, 10, 2, 4, 1, 0);
+    gpu_eu::send_rt_write(&bad, 16, 4, 0, true, true);
+    _check(!gpu_eu::validate(&bad), "eu p07: validator rejects SEND dst_grf + rlen > 128");
+
+    // 6. Duplicate EOT rejected
+    gpu_eu::prog_init(&bad, &ebuf[0], 16);
+    gpu_eu::send_rt_write(&bad, 16, 4, 0, true, true);
+    gpu_eu::send_rt_write(&bad, 16, 4, 0, true, true);
+    _check(!gpu_eu::validate(&bad), "eu p07: validator rejects duplicate EOT SEND");
+}
+
+void _test_gen9_p07_geo_arena_and_vbo_cache()
+{
+    _section("GPU GEN9 P07 8 MiB GEOMETRY ARENA & STATIC VBO CACHE");
+
+    gpu::init();
+    gpu_3d::geo_arena_shutdown();
+    u64 pmm0   = c::pmm_free_pages();
+    u64 hfree0 = 0;
+    u64 hblk0  = 0;
+    c::heap_stats(&hfree0, &hblk0);
+    u64 mem0   = pmm0 * 4096 + hfree0;
+    u32 live0  = gpu::ggtt_live_pages();
+
+    _check(gpu_3d::geo_arena_init(), "geo: RAM-adaptive single-DMA arena initialized cleanly");
+    _check(gpu_3d::geo_is_inited(), "geo: geo_is_inited() true");
+    u32 geo_pg   = gpu_3d::geo_arena_pages();
+    u32 geo_stat = gpu_3d::geo_static_bytes();
+    u32 geo_half = gpu_3d::geo_dyn_half_bytes();
+    _check(geo_pg >= GEN9_GEO_ARENA_PAGES && geo_stat >= GEN9_GEO_STATIC_BYTES && geo_half >= GEN9_GEO_DYN_HALF_BYTES,
+           "geo: scaled arena pages/static/dyn_half meet or exceed 8 MiB floor");
+    _check_eq((i64)gpu::ggtt_live_pages(), (i64)(live0 + geo_pg),
+              "geo: mapped exact RAM-adaptive GGTT pages");
+    _check_eq((i64)gpu_3d::geo_static_free_span_count(), 1, "geo: static VBO cache starts as 1 coalesced span");
+
+    // 1. Static VBO allocation, payload integrity, and cache hit
+    gpu_3d::vbo_entry_t *e1 = gpu_3d::geo_vbo_alloc(0x100010, 1, 1024, 16, 64, false);
+    gpu_3d::vbo_entry_t *e2 = gpu_3d::geo_vbo_alloc(0x100020, 1, 2048, 32, 64, false);
+    _check(e1 != (gpu_3d::vbo_entry_t *)(0) && e2 != (gpu_3d::vbo_entry_t *)(0),
+           "geo: allocated static VBOs A and B");
+    _check(e1->cpu_ptr != (u8 *)(0) && e1->ggtt_addr >= gpu_3d::geo_ggtt_base(),
+           "geo: VBO A has valid CPU scratch pointer & GGTT address");
+    *(u32 *)e1->cpu_ptr = 0x5EA12345;
+
+    gpu_3d::vbo_entry_t *hit = gpu_3d::geo_vbo_lookup(0x100010, 1);
+    _check(hit == e1 && *(u32 *)hit->cpu_ptr == 0x5EA12345,
+           "geo: static VBO cache hit returns identical slot & preserves data");
+    _check_eq((i64)gpu_3d::geo_vbo_entry_count(), 2, "geo: 2 live VBO entries");
+    _check_eq((i64)gpu_3d::geo_static_live_bytes(), 3072, "geo: static live bytes == 3072");
+
+    // 2. Version-bump invalidation frees stale v1 and allocates v2 cleanly
+    gpu_3d::vbo_entry_t *e1_v2 = gpu_3d::geo_vbo_alloc(0x100010, 2, 1024, 16, 64, false);
+    _check(e1_v2 != (gpu_3d::vbo_entry_t *)(0) && e1_v2->mesh_version == 2,
+           "geo: version bump (v1->v2) allocated cleanly");
+    _check(gpu_3d::geo_vbo_lookup(0x100010, 1) == (gpu_3d::vbo_entry_t *)(0),
+           "geo: stale v1 no longer present after version bump");
+    _check_eq((i64)gpu_3d::geo_vbo_entry_count(), 2, "geo: entry count stays 2 after version bump");
+    _check_eq((i64)gpu_3d::geo_static_live_bytes(), 3072, "geo: live bytes unchanged after same-size version bump");
+
+    // 3. Explicit invalidation & 3-way span coalescing
+    gpu_3d::geo_vbo_invalidate(0x100010);
+    gpu_3d::geo_vbo_invalidate(0x100020);
+    _check_eq((i64)gpu_3d::geo_vbo_entry_count(), 0, "geo: all VBO entries invalidated");
+    _check_eq((i64)gpu_3d::geo_static_live_bytes(), 0, "geo: static live bytes == 0");
+    _check_eq((i64)gpu_3d::geo_static_free_span_count(), 1, "geo: coalesced back to 1 free span");
+
+    // 4. LRU eviction under full static cache pressure (3 x (static/3) fills 100%; touch A; 4th evicts B!)
+    u32 third_sz = geo_stat / 3;
+    gpu_3d::geo_begin_frame();
+    gpu_3d::vbo_entry_t *mA = gpu_3d::geo_vbo_alloc(0x200001, 1, third_sz, third_sz / 64, 64, false);
+    gpu_3d::geo_begin_frame();
+    gpu_3d::vbo_entry_t *mB = gpu_3d::geo_vbo_alloc(0x200002, 1, third_sz, third_sz / 64, 64, false);
+    gpu_3d::geo_begin_frame();
+    gpu_3d::vbo_entry_t *mC = gpu_3d::geo_vbo_alloc(0x200003, 1, third_sz, third_sz / 64, 64, false);
+    _check(mA != (gpu_3d::vbo_entry_t *)(0) && mB != (gpu_3d::vbo_entry_t *)(0) && mC != (gpu_3d::vbo_entry_t *)(0),
+           "geo: filled 100% static cache with 3 equal meshes");
+
+    // Touch mA in frame +1 so mB becomes the oldest (LRU) entry
+    gpu_3d::geo_begin_frame();
+    _check(gpu_3d::geo_vbo_lookup(0x200001, 1) == mA, "geo: touched mesh A to refresh LRU");
+
+    gpu_3d::vbo_entry_t *mD = gpu_3d::geo_vbo_alloc(0x200004, 1, third_sz, third_sz / 64, 64, false);
+    _check(mD != (gpu_3d::vbo_entry_t *)(0), "geo: 4th mesh succeeded via automatic LRU eviction");
+    _check(gpu_3d::geo_vbo_lookup(0x200002, 1) == (gpu_3d::vbo_entry_t *)(0),
+           "geo: oldest mesh B was evicted by LRU");
+    _check(gpu_3d::geo_vbo_lookup(0x200001, 1) != (gpu_3d::vbo_entry_t *)(0) &&
+           gpu_3d::geo_vbo_lookup(0x200003, 1) != (gpu_3d::vbo_entry_t *)(0),
+           "geo: recently used mesh A and mesh C survived LRU eviction");
+
+    // 5. Double-buffered 2 MiB per-frame dynamic ring (2 x 1 MiB halves)
+    u8 *d0_cpu = (u8 *)(0);
+    u64 d0_gg  = 0;
+    u32 half0  = gpu_3d::geo_dyn_half_index();
+    _check(gpu_3d::geo_dyn_alloc(256, 64, &d0_cpu, &d0_gg), "geo: dynamic ring alloc in half A");
+    _check(d0_cpu != (u8 *)(0) && (d0_gg & 63) == 0, "geo: dynamic alloc 64B-aligned");
+
+    gpu_3d::geo_begin_frame();
+    u8 *d1_cpu = (u8 *)(0);
+    u64 d1_gg  = 0;
+    u32 half1  = gpu_3d::geo_dyn_half_index();
+    _check(half1 == (half0 ^ 1), "geo: geo_begin_frame toggled double-buffered dynamic half");
+    _check(gpu_3d::geo_dyn_alloc(256, 64, &d1_cpu, &d1_gg), "geo: dynamic ring alloc in half B");
+    i64 diff = (d1_gg > d0_gg) ? (i64)(d1_gg - d0_gg) : (i64)(d0_gg - d1_gg);
+    _check_eq(diff, (i64)geo_half, "geo: double-buffered dynamic halves separated by exact dyn_half_bytes");
+    _check(!gpu_3d::geo_dyn_alloc(geo_half + 64, 64, &d1_cpu, &d1_gg),
+           "geo: dynamic alloc > dyn_half_bytes cleanly rejected");
+
+    // 6. Clean teardown with ZERO GGTT and ZERO PMM page leaks!
+    gpu_3d::geo_arena_shutdown();
+    _check(!gpu_3d::geo_is_inited(), "geo: geo_is_inited() false after shutdown");
+    u64 hfree1 = 0;
+    u64 hblk1  = 0;
+    c::heap_stats(&hfree1, &hblk1);
+    u64 mem1   = c::pmm_free_pages() * 4096 + hfree1;
+    _check_eq((i64)gpu::ggtt_live_pages(), (i64)live0, "geo: zero GGTT page leak on geo_arena_shutdown");
+    _check_eq((i64)mem1, (i64)mem0, "geo: zero PMM + heap byte leak on geo_arena_shutdown");
+}
+
+void _test_ggtt_coalescing()
+{
+    _section("GPU GGTT FREE-LIST ALLOCATOR & COALESCING");
+
+    gpu::init();
+    u32 live0  = gpu::ggtt_live_pages();
+    u32 spans0 = gpu::ggtt_free_span_count();
+
+    u32 a = gpu::ggtt_alloc_pages(16);
+    u32 b = gpu::ggtt_alloc_pages(32);
+    u32 c = gpu::ggtt_alloc_pages(8);
+
+    _check(a >= (GPU_GGTT_SURF_BASE >> 12), "ggtt: alloc A strictly >= 16 MiB (VRAM safe)");
+    _check_eq((i64)b, (i64)(a + 16), "ggtt: alloc B contiguous after A");
+    _check_eq((i64)c, (i64)(b + 32), "ggtt: alloc C contiguous after B");
+    _check_eq((i64)gpu::ggtt_live_pages(), (i64)(live0 + 56), "ggtt: live page count == +56");
+
+    // Free middle (creates hole), then left (coalesces), then right (full 3-way coalesce)
+    gpu::ggtt_free_pages(b, 32);
+    _check(gpu::ggtt_free_span_count() >= 2, "ggtt: freeing middle creates second free span");
+    gpu::ggtt_free_pages(a, 16);
+    gpu::ggtt_free_pages(c, 8);
+    _check_eq((i64)gpu::ggtt_live_pages(), (i64)live0, "ggtt: live pages restored after free");
+    _check_eq((i64)gpu::ggtt_free_span_count(), (i64)spans0, "ggtt: 3-way coalescing restored span count");
+
+    // Gate 2: Verify full dynamic GGTT aperture ceiling (~4078 MiB, >= 16 MiB VBE safe)
+    u32 cap_pg = gpu::ggtt_capacity_pages();
+    u64 lim_ad = gpu::ggtt_limit_addr();
+    _check(cap_pg >= 1040000 && lim_ad >= 0xFFE00000,
+           "ggtt: dynamic aperture unlocks ~4078 MiB (1M+ pages, VBE 0..16 MiB preserved)");
+
+    // Allocate a large 512 MiB (131072 pages) contiguous GGTT range & free cleanly
+    u32 big_pg = gpu::ggtt_alloc_pages(131072);
+    _check(big_pg >= (GPU_GGTT_SURF_BASE >> 12), "ggtt: 512 MiB contiguous GGTT span allocated above 16 MiB");
+    gpu::ggtt_free_pages(big_pg, 131072);
+    _check_eq((i64)gpu::ggtt_live_pages(), (i64)live0, "ggtt: 512 MiB span freed with zero leak");
+    _check_eq((i64)gpu::ggtt_free_span_count(), (i64)spans0, "ggtt: 512 MiB span coalesced cleanly");
+}
+
+void _test_gate2_banked_surf_state_and_tex_dedup()
+{
+    _section("GPU GATE 2 BANKED 64 KiB SURFACE STATE & TEX DESCRIPTOR DEDUP");
+
+    gpu::init();
+    u32 prev_mode = gpu::get_mode();
+    gpu::set_mode(GPU_MODE_SIM_3D);
+
+    u64 free0   = 0;
+    u64 blocks0 = 0;
+    c::heap_stats(&free0, &blocks0);
+    u64 mem0  = c::pmm_free_pages() * 4096 + free0;
+    u32 live0 = gpu::ggtt_live_pages();
+
+    gfx3d::ctx_t ctx;
+    _check(gfx3d::ctx_init(&ctx), "gate2: ctx_init ok");
+    gpu_3d::begin_frame_arenas();
+    gfx3d::_reserve_null_surface_bt();
+
+    // 1. Verify texture descriptor deduplication within active 64 KiB Surface State bank
+    u32 pix16[16 * 16];
+    for (u32 i = 0; i < 256; i++)
+    {
+        pix16[i] = 0xFF80A0C0;
+    }
+    gfx::tex_t tex;
+    tex.w      = 16;
+    tex.h      = 16;
+    tex.pixels = &pix16[0];
+
+    u32 ss1 = gfx3d::_alloc_or_reuse_tex_ss(&ctx, &tex, ctx.white_surf_id, 64);
+    u32 ss2 = gfx3d::_alloc_or_reuse_tex_ss(&ctx, &tex, ctx.white_surf_id, 64);
+    _check(ss1 != 0xFFFFFFFF && ss1 < GEN9_SURF_BANK_BYTES && ss1 == ss2,
+           "gate2: identical texture reuses cached 64B RENDER_SURFACE_STATE in active bank");
+
+    // 2. Drive > 64 KiB of Surface State allocations across bank rollover with PRM-safe 16-bit offsets
+    u32 sba_buf[256];
+    gpu_3d::batch_t b;
+    gpu_3d::batch_init(&b, &sba_buf[0], 256, 0x020E5000);
+
+    u32 bank0 = gpu_3d::surf_bank_index();
+    u32 max_off = 0;
+    bool all_valid = true;
+    for (u32 i = 0; i < 1200; i++)
+    {
+        if (gpu_3d::surf_remaining_bytes() < 128)
+        {
+            if (!gfx3d::_ensure_surf_headroom(&b, 0x02000000, 128, true))
+            {
+                all_valid = false;
+                break;
+            }
+        }
+        u8 *dummy = (u8 *)(0);
+        u32 off = gpu_3d::alloc_surface_state(64, 64, &dummy);
+        if (off == 0xFFFFFFFF || off >= GEN9_SURF_BANK_BYTES)
+        {
+            all_valid = false;
+            break;
+        }
+        if (off > max_off)
+        {
+            max_off = off;
+        }
+    }
+    _check(all_valid && gpu_3d::surf_bank_index() > bank0 && max_off < 0x10000,
+           "gate2: 1200 x 64B (> 76 KiB) rolled across banks while keeping all offsets < 64 KiB");
+
+    bool saw_sba_bank1 = false;
+    bool sba_dyn_preserved = false;
+    u64 want_bank1_ggtt = 0x02000000 + (u64)GEN9_OFF_SURF_STATE + (u64)GEN9_SURF_BANK_BYTES;
+    for (u32 i = 0; i + 10 < b.count; i++)
+    {
+        if (sba_buf[i] == GEN9_STATE_BASE_ADDR)
+        {
+            u32 s_lo = sba_buf[i + 4] & 0xFFFFF000;
+            if ((u64)s_lo == want_bank1_ggtt)
+            {
+                saw_sba_bank1 = true;
+                // Dynamic State Base (DW6) ModifyEnable bit 0 MUST stay 0 on surface-only bank rollover!
+                sba_dyn_preserved = ((sba_buf[i + 4] & 1) == 1) && ((sba_buf[i + 6] & 1) == 0);
+            }
+        }
+    }
+    _check(saw_sba_bank1, "gate2: bank rollover emitted STATE_BASE_ADDRESS updating Surface State Base to bank 1");
+    _check(sba_dyn_preserved, "gate2: bank rollover sets ModifyEnable ONLY on Surface Base (preserves Dynamic State)");
+
+    // Texture descriptor must cleanly re-allocate in the new bank (different bank_gen)
+    u32 ss3 = gfx3d::_alloc_or_reuse_tex_ss(&ctx, &tex, ctx.white_surf_id, 64);
+    _check(ss3 != 0xFFFFFFFF && ss3 < GEN9_SURF_BANK_BYTES,
+           "gate2: texture descriptor re-emitted cleanly in new Surface State bank");
+
+    // 3. Repeated init/execute/shutdown cycles across all 4 presets -> zero PMM/heap/GGTT leaks
+    gfx3d::ctx_shutdown(&ctx);
+    gpu::set_mode(prev_mode);
+
+    u64 free1   = 0;
+    u64 blocks1 = 0;
+    c::heap_stats(&free1, &blocks1);
+    u64 mem1 = c::pmm_free_pages() * 4096 + free1;
+    _check_eq((i64)gpu::ggtt_live_pages(), (i64)live0, "gate2: zero GGTT leak after banked surface test");
+    _check_eq((i64)mem1, (i64)mem0, "gate2: zero PMM + heap byte leak after banked surface test");
+}
+
+void _test_cpu_hook_marker(canvas_t *cv, u8 *user)
+{
+    u32 *called = (u32 *)user;
+    if (called)
+    {
+        *called = *called + 1;
+    }
+    if (cv && cv->buf)
+    {
+        cv->buf[0] = 0xFFCAFE42;
+    }
+}
+
+void _test_gfx3d_pass_chain_and_dithering()
+{
+    _section("GFX3D PASS CHAIN, SIM-3D DRY-RUN & CUSTOM DITHER PARITY");
+
+    gpu::init();
+
+    // Test SIM-3D mode cycling on QEMU (or HW mode cycling on T470)
+    u32 prev_mode = gpu::get_mode();
+    if (!gpu::is_hw_available())
+    {
+        _check_eq((i64)gpu::cycle_mode(), (i64)GPU_MODE_SIM_3D, "gpu: QEMU cycle_mode -> SIM-3D");
+        _check(gpu::is_sim_3d(), "gpu: is_sim_3d() true");
+        _check_eq((i64)c::strcmp(gpu::mode_name(), "SIM-3D"), 0, "gpu: mode_name() == SIM-3D");
+    }
+    else
+    {
+        gpu::set_mode(GPU_MODE_SIM_3D);
+    }
+
+    gfx3d::ctx_t ctx;
+    _check(gfx3d::ctx_init(&ctx), "gfx3d: ctx_init succeeded");
+
+    // Create non-multiple-of-16 targets (20x12 -> stride must align to 32 px = 128 B >= 64 B!)
+    gfx3d::target_t rt_scene;
+    gfx3d::target_t rt_post;
+    _check(gfx3d::target_create(&rt_scene, 20, 12, true), "gfx3d: target_create(20x12, depth=true)");
+    _check(gfx3d::target_create(&rt_post, 20, 12, false), "gfx3d: target_create(20x12, depth=false)");
+    _check((((u64)rt_scene.canvas->buf & 63) == 0) && (((u64)rt_post.canvas->buf & 63) == 0),
+           "gfx3d: target_create guarantees 64B base alignment for Gen9 linear SURFTYPE_2D");
+    _check_eq((i64)rt_scene.stride_px, 32, "gfx3d: linear RT stride aligned to 16px (64B) multiple");
+    _check_eq((i64)rt_scene.depth_pitch, 128, "gfx3d: Tile-Y depth pitch(20) == 128B");
+    _check_eq((i64)rt_scene.depth_h_pad, 32, "gfx3d: Tile-Y depth height(12) == 32 rows");
+
+    // Paint a gradient onto rt_scene
+    for (u32 y = 0; y < 12; y++)
+    {
+        for (u32 x = 0; x < 20; x++)
+        {
+            u32 r = (x * 255) / 19;
+            u32 g = (y * 255) / 11;
+            u32 b = 128;
+            rt_scene.canvas->buf[(u64)y * (u64)rt_scene.stride_px + (u64)x] = 0xFF000000 | (r << 16) | (g << 8) | b;
+        }
+    }
+
+    // Build a full pass chain: GEOMETRY -> POST (Bayer-Bryce) -> CPU_HOOK
+    gfx3d::draw_item_t dr;
+    dr.verts      = (gfx3d::vtx_t *)(0);
+    dr.vert_count = 36;
+    dr.mat        = gfx3d::mat_default(GPU_SH_3D_TEX_LIT);
+
+    u32 hook_called = 0;
+    gfx3d::pass_chain_t chain;
+    gfx3d::chain_begin(&chain);
+    gfx3d::chain_add_3d(&chain, &rt_scene, &dr, 1);
+    gfx3d::chain_add_post(&chain, &rt_post, &rt_scene, GPU_SH_POST_BAYER_BRYCE);
+    gfx3d::chain_add_cpu_hook(&chain, &rt_post, (u8 *)&_test_cpu_hook_marker, (u8 *)&hook_called);
+
+    _check(gfx3d::chain_execute(&ctx, &chain), "gfx3d: pass_chain execute succeeded in SIM-3D");
+    _check(ctx.last_batch_dwords > 40, "gfx3d: SIM-3D generated non-empty Gen9 RCS batch");
+    _check_eq((i64)ctx.last_draw_calls, 2, "gfx3d: SIM-3D recorded 2 draws (TRILIST + RECTLIST)");
+    _check(ctx.last_eu_insns > 10, "gfx3d: SIM-3D validated EU shader instruction count");
+    _check_eq((i64)ctx.last_post_passes, 1, "gfx3d: recorded 1 post pass");
+    _check_eq((i64)hook_called, 1, "gfx3d: synced CPU hook executed once");
+    _check_hex((i64)rt_post.canvas->buf[0], 0xFFCAFE42, "gfx3d: CPU hook wrote coherent pixel 0");
+
+    // Verify exact pixel-for-pixel parity of Bayer-Bryce pass vs gfx::palette_dither_fast()
+    gfx::palette_t ref_pal;
+    gfx::palette_init_bryce(&ref_pal);
+    bool parity_ok = true;
+    for (u32 y = 0; y < 12; y++)
+    {
+        for (u32 x = 0; x < 20; x++)
+        {
+            if (x == 0 && y == 0)
+            {
+                continue; // overwritten by CPU hook marker
+            }
+            u32 src_px = rt_scene.canvas->buf[(u64)y * (u64)rt_scene.stride_px + (u64)x];
+            u32 want   = 0xFF000000 | (gfx::palette_dither_fast(&ref_pal, x, y,
+                                                                (i32)((src_px >> 16) & 0xFF),
+                                                                (i32)((src_px >> 8)  & 0xFF),
+                                                                (i32)(src_px & 0xFF), 64, 0) & 0x00FFFFFF);
+            u32 got    = rt_post.canvas->buf[(u64)y * (u64)rt_post.stride_px + (u64)x];
+            if (got != want)
+            {
+                parity_ok = false;
+            }
+        }
+    }
+    _check(parity_ok, "gfx3d: Bayer-Bryce pass matches gfx::palette_dither_fast pixel-for-pixel");
+
+    // Register a custom 2-color palette dither pass and verify every output pixel is in palette
+    gfx::palette_t mono_pal;
+    gfx::palette_clear(&mono_pal);
+    gfx::palette_add(&mono_pal, 0x00101820);
+    gfx::palette_add(&mono_pal, 0x00E0F8D0);
+    i32 custom_id = gfx3d::register_post_palette_fx("Test-Mono", &mono_pal, 64, 0, false);
+    _check(custom_id >= 0, "gfx3d: registered custom 2-color palette dither pass");
+
+    gfx3d::chain_begin(&chain);
+    gfx3d::chain_add_post(&chain, &rt_post, &rt_scene, custom_id);
+    _check(gfx3d::chain_execute(&ctx, &chain), "gfx3d: custom Test-Mono pass executed");
+
+    bool mono_ok = true;
+    for (u32 y = 0; y < 12; y++)
+    {
+        for (u32 x = 0; x < 20; x++)
+        {
+            u32 got = rt_post.canvas->buf[(u64)y * (u64)rt_post.stride_px + (u64)x];
+            if (got != 0xFF101820 && got != 0xFFE0F8D0)
+            {
+                mono_ok = false;
+            }
+        }
+    }
+    _check(mono_ok, "gfx3d: custom Test-Mono pass outputs strictly 2-color palette pixels");
+
+    // Surface 0 (live VBE VRAM) must still be intact at GGTT offset 0
+    gpu::surface_t *vram = gpu::get_surface(GPU_SURF_VRAM);
+    _check(vram != (gpu::surface_t *)(0) && vram->is_vram == 1 && vram->ggtt_addr == 0,
+           "gfx3d: live VBE VRAM surface 0 preserved at GGTT 0");
+
+    gfx3d::target_destroy(&rt_post);
+    gfx3d::target_destroy(&rt_scene);
+    gfx3d::ctx_shutdown(&ctx);
+    gpu::set_mode(prev_mode);
+}
+
+void _test_gen9_p08_hw_bringup_sim3d()
+{
+    _section("GPU GEN9 P08 SOA EU SHADERS, VBO PACKING, PASSES & SIM-3D BRING-UP");
+
+    gpu::init();
+    u32 prev_mode = gpu::get_mode();
+    gpu::set_mode(GPU_MODE_SIM_3D);
+
+    // 1. Compile & validate all 11 built-in EU shaders with the 512-insn heap builder
+    gpu_sh::init();
+    gpu_3d::rcs_state_t *rcs = gpu_3d::get_rcs_state();
+    rcs->inst_cursor = 0;
+    gpu_sh::reset_hw_uploads();
+
+    for (i32 id = 0; id < GPU_SH_BUILTIN_COUNT; id++)
+    {
+        gpu_sh::shader_t *sh = gpu_sh::get(id);
+        _check(sh != (gpu_sh::shader_t *)(0) && gpu_sh::compile_and_upload(sh),
+               "p08: built-in EU shader compiled, validated & uploaded");
+    }
+
+    _check(rcs->inst_cursor > 0 && rcs->inst_cursor < GEN9_INST_HEAP_BYTES,
+           "p08: all 11 built-in EU shaders fit cleanly inside 64 KiB Instruction Heap");
+
+    gpu_sh::shader_t *sh_solid   = gpu_sh::get(GPU_SH_3D_SOLID);
+    gpu_sh::shader_t *sh_texlit  = gpu_sh::get(GPU_SH_3D_TEX_LIT);
+    gpu_sh::shader_t *sh_gouraud = gpu_sh::get(GPU_SH_3D_GOURAUD);
+    gpu_sh::shader_t *sh_classic = gpu_sh::get(GPU_SH_3D_CLASSIC_PIXEL);
+    gpu_sh::shader_t *sh_dclear  = gpu_sh::get(GPU_SH_DEPTH_CLEAR);
+    gpu_sh::shader_t *sh_clip    = gpu_sh::get(GPU_SH_CLIP_SOLID);
+    gpu_sh::shader_t *sh_sky     = gpu_sh::get(GPU_SH_3D_SKY);
+    gpu_sh::shader_t *sh_bryce   = gpu_sh::get(GPU_SH_POST_BAYER_BRYCE);
+    gpu_sh::shader_t *sh_warm    = gpu_sh::get(GPU_SH_POST_BAYER_WARM);
+    gpu_sh::shader_t *sh_crt     = gpu_sh::get(GPU_SH_POST_CRT_BAYER);
+
+    _check_eq((i64)sh_dclear->eu_ps_insns, 2, "p08: Depth-Clear PS is exactly 2 EU instructions");
+    _check(sh_solid->eu_vs_insns >= 60 && sh_solid->eu_vs_insns < GPU_EU_BUILD_CAP_INSNS,
+           "p08: Rigid SOA VS instruction count in expected range");
+    _check(sh_gouraud->eu_vs_insns >= 100 && sh_gouraud->eu_vs_insns < GPU_EU_BUILD_CAP_INSNS,
+           "p08: Gouraud Blinn-Phong VS instruction count in expected range");
+    _check(sh_classic->eu_ps_insns >= 100 && sh_classic->eu_ps_insns < GPU_EU_BUILD_CAP_INSNS,
+           "p08: Classic-Pixel Blinn-Phong PS instruction count in expected range");
+    _check(sh_sky->eu_ps_insns >= 45 && sh_sky->eu_ps_insns < GPU_EU_BUILD_CAP_INSNS,
+           "p08: Sky Dome PS instruction count in expected range");
+    _check(sh_bryce->eu_ps_insns >= 250 && sh_bryce->eu_ps_insns < GPU_EU_BUILD_CAP_INSNS,
+           "p08: Bayer palette-quantized PS uses 512-insn builder (>250 insns)");
+    _check(sh_crt->eu_ps_insns > sh_bryce->eu_ps_insns && sh_crt->eu_ps_insns < GPU_EU_BUILD_CAP_INSNS,
+           "p08: CRT+Bayer PS includes scanline/vignette + palette quantize");
+    _check_eq((i64)sh_solid->vs_inst_off, (i64)sh_texlit->vs_inst_off,
+              "p08: Instruction Heap deduplicates shared build_eu_vs_basic offset");
+    _check_eq((i64)sh_bryce->ps_inst_off, (i64)sh_warm->ps_inst_off,
+              "p08: Instruction Heap deduplicates shared build_eu_ps_post_dither_bayer offset");
+    _check_eq((i64)sh_dclear->vs_inst_off, (i64)sh_clip->vs_inst_off,
+              "p08: Instruction Heap deduplicates shared build_eu_vs_clip_passthrough offset");
+
+    // 2. Inspect raw emitted EU ISA of build_eu_vs_basic & build_eu_ps_post_dither_bayer
+    u32 *eu_buf = (u32 *)c::malloc((u64)GPU_EU_BUILD_CAP_INSNS * 16);
+    _check(eu_buf != (u32 *)(0), "p08: alloc EU inspection buffer");
+
+    gpu_eu::prog_t vp;
+    gpu_eu::prog_init(&vp, eu_buf, GPU_EU_BUILD_CAP_INSNS);
+    gpu_sh::build_eu_vs_basic(&vp);
+    _check(gpu_eu::validate(&vp), "p08: build_eu_vs_basic passes expanded EU validator");
+
+    u32 vs_const_reads = 0;
+    u32 vs_urb_writes  = 0;
+    bool vs_oword_off8 = false;
+    for (u32 i = 0; i < vp.insn_count; i++)
+    {
+        u32 dw0 = eu_buf[i * 4 + 0];
+        u32 dw3 = eu_buf[i * 4 + 3];
+        u32 op  = dw0 & 0x7F;
+        u32 sf  = (dw0 >> 24) & 0x0F;
+        if (op == EU_OP_SEND && sf == EU_SFID_DP_CONST)
+        {
+            vs_const_reads++;
+            _check_eq((i64)((dw3 >> 8) & 0x07), 4, "p08: VS DP_CONST OWord read uses PRM BlockSize=4 (8 OWords/4 GRFs)");
+        }
+        else if (op == EU_OP_SEND && sf == EU_SFID_URB)
+        {
+            vs_urb_writes++;
+        }
+        else if (op == EU_OP_MOV && dw3 == 8)
+        {
+            vs_oword_off8 = true;
+        }
+    }
+    _check_eq((i64)vs_const_reads, 3, "p08: VS basic issues 3 DP_CONST OWord reads (full 384B incl. fog)");
+    _check_eq((i64)vs_urb_writes, 3, "p08: VS basic issues 3 URB writes (Header+ClipPos, Attr0+1, Attr2+3 EOT)");
+    _check(vs_oword_off8, "p08: VS DP_CONST sets M0.2 to OWord offset 8 (128 >> 4)");
+    // Verify URB write copies r1 (URB return handles, NOT r0!) into r60
+    bool vs_copies_r1_to_r60 = false;
+    for (u32 i = 0; i < vp.insn_count; i++)
+    {
+        u32 dw0 = eu_buf[i * 4 + 0];
+        u32 dw1 = eu_buf[i * 4 + 1];
+        u32 dw2 = eu_buf[i * 4 + 2];
+        if ((dw0 & 0x7F) == EU_OP_MOV && ((dw1 >> 21) & 0xFF) == 60 && ((dw2 >> 5) & 0xFF) == 1)
+        {
+            vs_copies_r1_to_r60 = true;
+        }
+    }
+    _check(vs_copies_r1_to_r60, "p08: VS basic copies r1 (URB handles, NOT r0) into URB header r60");
+
+    gpu_eu::prog_t pp;
+    gpu_eu::prog_init(&pp, eu_buf, GPU_EU_BUILD_CAP_INSNS);
+    gpu_sh::build_eu_ps_post_dither_bayer(&pp);
+    _check(gpu_eu::validate(&pp), "p08: build_eu_ps_post_dither_bayer passes expanded EU validator");
+
+    u32 ps_plns         = 0;
+    u32 ps_samplers     = 0;
+    u32 ps_const_bti3   = 0;
+    u32 ps_cmps         = 0;
+    u32 ps_pred_movs    = 0;
+    u32 ps_rt_eots      = 0;
+    for (u32 i = 0; i < pp.insn_count; i++)
+    {
+        u32 dw0 = eu_buf[i * 4 + 0];
+        u32 dw3 = eu_buf[i * 4 + 3];
+        u32 op  = dw0 & 0x7F;
+        u32 sf  = (dw0 >> 24) & 0x0F;
+        if (op == EU_OP_PLN)
+        {
+            ps_plns++;
+        }
+        else if (op == EU_OP_SEND && sf == EU_SFID_SAMPLER)
+        {
+            ps_samplers++;
+            _check_eq((i64)((dw3 >> 20) & 0x1F), 4, "p08: Bayer PS headerless sampler rlen == 4");
+        }
+        else if (op == EU_OP_SEND && sf == EU_SFID_DP_CONST && (dw3 & 0xFF) == 3)
+        {
+            ps_const_bti3++;
+        }
+        else if (op == EU_OP_CMP)
+        {
+            ps_cmps++;
+        }
+        else if (op == EU_OP_MOV && ((dw0 >> 16) & 0x0F) == 1)
+        {
+            ps_pred_movs++;
+        }
+        else if (op == EU_OP_SENDC && sf == EU_SFID_DP_RENDER && (dw3 & EU_SEND_EOT_BIT) != 0)
+        {
+            ps_rt_eots++;
+        }
+    }
+    _check_eq((i64)ps_plns, 4, "p08: Bayer PS uses 4 dual-channel pln_attr instructions");
+    _check_eq((i64)ps_samplers, 2, "p08: Bayer PS samples scene (BTI 1) and Bayer map (BTI 2)");
+    _check_eq((i64)ps_const_bti3, 3, "p08: Bayer PS pulls 384B palette UBO from BTI 3 in 3 reads");
+    _check_eq((i64)ps_cmps, 15, "p08: Bayer PS compares across all 16 palette entries (15 CMPs)");
+    _check_eq((i64)ps_pred_movs, 60, "p08: Bayer PS updates best dist/RGB via 60 predicated (+f0.0) MOVs");
+    _check_eq((i64)ps_rt_eots, 1, "p08: Bayer PS terminates with 1 RT write EOT");
+    c::free((u8 *)eu_buf);
+
+    // 3. Verify pack_dither_ubo() packing accuracy
+    gpu_sh::dither_params_t dp;
+    c::memset((u8 *)&dp, 0, sizeof(gpu_sh::dither_params_t));
+    gfx::palette_clear(&dp.pal);
+    gfx::palette_add(&dp.pal, 0x00FF0000);
+    gfx::palette_add(&dp.pal, 0x000000FF);
+    dp.spread         = 64;
+    dp.threshold_bias = 0;
+
+    gpu_sh::ps_dither_ubo_t dubo;
+    gpu_sh::pack_dither_ubo(&dubo, &dp, true);
+    _check(dubo.bayer_params[0] > 0.1f && dubo.bayer_params[1] < -0.05f,
+           "p08: pack_dither_ubo computes signed Bayer scale & bias");
+    _check(dubo.bayer_params[3] == 1.0f, "p08: pack_dither_ubo records CRT flag");
+    _check(dubo.pal[0][0] > 0.99f && dubo.pal[0][2] < 0.01f, "p08: pack_dither_ubo slot 0 == red");
+    _check(dubo.pal[1][2] > 0.99f && dubo.pal[1][0] < 0.01f, "p08: pack_dither_ubo slot 1 == blue");
+    _check(dubo.pal[2][3] > 50.0f, "p08: pack_dither_ubo marks unused palette slots with sentinel luma");
+
+    // 4. End-to-end SIM-3D multi-material static VBO packing, PSX-Flat, Classic-Lit, Sky, Post-FX & Bring-Up Diag
+    if (!gpu::is_hw_available())
+    {
+        gpu_3d::geo_arena_shutdown();
+    }
+    u64 pmm0   = c::pmm_free_pages();
+    u64 hfree0 = 0;
+    u64 hblk0  = 0;
+    c::heap_stats(&hfree0, &hblk0);
+    u64 mem0   = pmm0 * 4096 + hfree0;
+    u32 live0  = gpu::ggtt_live_pages();
+
+    gfx3d::ctx_t ctx;
+    _check(gfx3d::ctx_init(&ctx), "p08: ctx_init succeeded in SIM-3D");
+
+    // Verify 64B base & 64B linear pitch alignment for Bayer (8x8 @ stride 16) & 1x1 white fallback tex
+    gpu::surface_t *bay_s   = gpu::get_surface(ctx.bayer_surf_id);
+    gpu::surface_t *white_s = gpu::get_surface(ctx.white_surf_id);
+    _check(bay_s != (gpu::surface_t *)(0) && bay_s->pitch_bytes == 64 && ((u64)ctx.bayer_rgba & 63) == 0,
+           "p08: 8x8 Bayer surface uses Gen9-legal 64B base & 64B linear pitch");
+    _check(white_s != (gpu::surface_t *)(0) && white_s->pitch_bytes == 64 && ((u64)ctx.white_rgba & 63) == 0,
+           "p08: 1x1 white fallback surface uses Gen9-legal 64B base & 64B linear pitch");
+
+    // Create a non-16-aligned 20x12 texture to verify 64B-base + 64B-pitch staging in cache_tex()
+    gfx::tex_t tex_odd;
+    tex_odd.w      = 20;
+    tex_odd.h      = 12;
+    tex_odd.pixels = (u32 *)c::malloc(20 * 12 * 4);
+    for (u32 i = 0; i < 20 * 12; i++)
+    {
+        tex_odd.pixels[i] = 0xFF80C0E0;
+    }
+    i32 odd_sid = gfx3d::cache_tex(&ctx, &tex_odd);
+    gpu::surface_t *odd_s = gpu::get_surface(odd_sid);
+    _check(odd_sid > 0 && odd_s != (gpu::surface_t *)(0) && odd_s->pitch_bytes == 128 &&
+           ((u64)odd_s->cpu_buf & 63) == 0,
+           "p08: cache_tex stages non-16-aligned 20x12 texture to 64B-aligned 128B Gen9 pitch");
+
+    // Create destination canvas (64x64)
+    canvas_t *cv = (canvas_t *)c::canvas_create(0, 0, 64, 64, 0);
+    i32 cv_sid   = gpu::map_buffer(cv->buf, 64, 64, 64);
+    _check(cv != (canvas_t *)(0) && cv_sid > 0, "p08: created & mapped 64x64 test canvas");
+
+    // Build a 4-triangle multi-material mesh (2 submeshes sharing one mesh_ptr, with smooth vn & tangents)
+    gfx3d::_raw_tri_t      tris[4];
+    gfx3d::_raw_tri_norm_t norms[4];
+    gfx3d::_raw_tri_tan_t  tans[4];
+    c::memset((u8 *)&tris[0], 0, sizeof(gfx3d::_raw_tri_t) * 4);
+    c::memset((u8 *)&norms[0], 0, sizeof(gfx3d::_raw_tri_norm_t) * 4);
+    c::memset((u8 *)&tans[0], 0, sizeof(gfx3d::_raw_tri_tan_t) * 4);
+    for (u32 ti = 0; ti < 4; ti++)
+    {
+        f32 z = -2.0f - (f32)ti * 0.25f;
+        tris[ti].p0x = -0.5f; tris[ti].p0y = -0.5f; tris[ti].p0z = z;
+        tris[ti].p1x =  0.5f; tris[ti].p1y = -0.5f; tris[ti].p1z = z;
+        tris[ti].p2x =  0.0f; tris[ti].p2y =  0.5f; tris[ti].p2z = z;
+        tris[ti].nx  =  0.0f; tris[ti].ny  =  0.0f; tris[ti].nz  = 1.0f;
+        tris[ti].u0  =  0.0f; tris[ti].v0  =  1.0f;
+        tris[ti].u1  =  1.0f; tris[ti].v1  =  1.0f;
+        tris[ti].u2  =  0.5f; tris[ti].v2  =  0.0f;
+        tris[ti].color = 0xFFFF8040;
+
+        norms[ti].n0x = 0.0f; norms[ti].n0y = 1.0f; norms[ti].n0z = 0.0f;
+        norms[ti].n1x = 0.0f; norms[ti].n1y = 0.0f; norms[ti].n1z = 1.0f;
+        norms[ti].n2x = 1.0f; norms[ti].n2y = 0.0f; norms[ti].n2z = 0.0f;
+
+        tans[ti].tx0 = 0.0f; tans[ti].ty0 = 0.0f; tans[ti].tz0 = 1.0f; tans[ti].tw0 = -1.0f;
+        tans[ti].tx1 = 0.0f; tans[ti].ty1 = 1.0f; tans[ti].tz1 = 0.0f; tans[ti].tw1 =  1.0f;
+        tans[ti].tx2 = 1.0f; tans[ti].ty2 = 0.0f; tans[ti].tz2 = 0.0f; tans[ti].tw2 =  1.0f;
+    }
+
+    gfx3d::draw_item_t draws[2];
+    c::memset((u8 *)&draws[0], 0, sizeof(gfx3d::draw_item_t) * 2);
+    u32 op_order[2];
+    op_order[0] = 0;
+    op_order[1] = 1;
+
+    u8 fake_mesh_anchor = 0;
+    for (u32 di = 0; di < 2; di++)
+    {
+        draws[di].mesh_ptr          = &fake_mesh_anchor;
+        draws[di].tris_ptr          = (u8 *)&tris[0];
+        draws[di].tri_norms_ptr     = (u8 *)&norms[0];
+        draws[di].tri_tans_ptr      = (u8 *)&tans[0];
+        draws[di].tri_start         = di * 2;
+        draws[di].tri_count         = 2;
+        draws[di].mesh_version      = 7;
+        draws[di].flags             = GFX3D_DRAW_F_HAS_VN | GFX3D_DRAW_F_HAS_TAN;
+        draws[di].albedo_col        = 0xFFFFFFFF;
+        draws[di].specular          = 0.5f;
+        draws[di].shininess         = 32.0f;
+        draws[di].alpha_255         = 255;
+        draws[di].world_mat[0]      = 1.0f;
+        draws[di].world_mat[5]      = 1.0f;
+        draws[di].world_mat[10]     = 1.0f;
+        draws[di].world_mat[15]     = 1.0f;
+        draws[di].normal_mat[0]     = 1.0f;
+        draws[di].normal_mat[5]     = 1.0f;
+        draws[di].normal_mat[10]    = 1.0f;
+        draws[di].normal_mat[15]    = 1.0f;
+    }
+    draws[0].tex_albedo = &tex_odd;
+    draws[0].shade_mode = 1; // Gouraud
+    draws[1].tex_albedo = (gfx::tex_t *)(0);
+    draws[1].shade_mode = 2; // Classic-Pixel
+
+    gfx3d::frame_packet_t fp;
+    c::memset((u8 *)&fp, 0, sizeof(gfx3d::frame_packet_t));
+    fp.w               = 64;
+    fp.h               = 64;
+    fp.dst_canvas      = cv;
+    fp.dst_gpu_surf_id = cv_sid;
+    fp.post_fx_id      = GPU_SH_POST_CRT_BAYER;
+    fp.dither_spread   = 64;
+    fp.dither_bias     = 0;
+    fp.vp_mat[0]       = 1.0f;
+    fp.vp_mat[5]       = 1.0f;
+    fp.vp_mat[10]      = 1.0f;
+    fp.vp_mat[15]      = 1.0f;
+    fp.proj_mat[0]     = 1.732f;
+    fp.proj_mat[5]     = 1.732f;
+    fp.sun_dir[0]      = 0.45f;
+    fp.sun_dir[1]      = 0.80f;
+    fp.sun_dir[2]      = 0.35f;
+    fp.sun_strength    = 0.85f;
+    fp.ambient         = 0.25f;
+    fp.sun_color       = 0xFFFFF0D8;
+    fp.sky_top         = 0xFF1A4B8C;
+    fp.sky_bot         = 0xFF8BBCE0;
+    fp.fog_enabled     = 1;
+    fp.fog_color       = 0xFF405060;
+    fp.fog_start       = 4.0f;
+    fp.fog_end         = 20.0f;
+    fp.light_count     = 1;
+    fp.lights[0].enabled   = 1;
+    fp.lights[0].type      = 1;
+    fp.lights[0].pos[1]    = 2.0f;
+    fp.lights[0].radius    = 10.0f;
+    fp.lights[0].intensity = 1.2f;
+    fp.lights[0].color     = 0xFFFFA040;
+    fp.draws           = &draws[0];
+    fp.draw_count      = 2;
+    fp.opaque_order    = &op_order[0];
+    fp.opaque_count    = 2;
+
+    // Build a Classic-Lit pipeline: CLEAR -> OPAQUE -> SKY -> POST_FX -> PRESENT
+    gfx3d::pipeline_desc_t pipe;
+    c::memset((u8 *)&pipe, 0, sizeof(gfx3d::pipeline_desc_t));
+    pipe.preset_id = SEA_PIPE_CLASSIC_LIT;
+    gfx3d::pass_desc_t pd;
+
+    c::memset((u8 *)&pd, 0, sizeof(gfx3d::pass_desc_t));
+    pd.kind        = GFX3D_PASS_CLEAR;
+    pd.enabled     = 1;
+    pd.dst_slot    = GFX3D_SLOT_LDR_A;
+    pd.src_slot_0  = GFX3D_SLOT_NONE;
+    pd.src_slot_1  = GFX3D_SLOT_NONE;
+    pd.clear_color = 0xFF102030;
+    gfx3d::pipeline_add_pass(&pipe, &pd);
+
+    c::memset((u8 *)&pd, 0, sizeof(gfx3d::pass_desc_t));
+    pd.kind       = GFX3D_PASS_OPAQUE;
+    pd.enabled    = 1;
+    pd.dst_slot   = GFX3D_SLOT_LDR_A;
+    pd.src_slot_0 = GFX3D_SLOT_NONE;
+    pd.src_slot_1 = GFX3D_SLOT_NONE;
+    pd.shade_tier = GFX3D_SHADE_CLASSIC_LIT;
+    pd.shader_id  = 0xFFFFFFFF;
+    pd.flags      = GFX3D_PF_DEPTH_TEST | GFX3D_PF_DEPTH_WRITE | GFX3D_PF_CULL_BACK;
+    gfx3d::pipeline_add_pass(&pipe, &pd);
+
+    c::memset((u8 *)&pd, 0, sizeof(gfx3d::pass_desc_t));
+    pd.kind       = GFX3D_PASS_SKY;
+    pd.enabled    = 1;
+    pd.dst_slot   = GFX3D_SLOT_LDR_A;
+    pd.src_slot_0 = GFX3D_SLOT_NONE;
+    pd.src_slot_1 = GFX3D_SLOT_NONE;
+    pd.shader_id  = 0xFFFFFFFF;
+    gfx3d::pipeline_add_pass(&pipe, &pd);
+
+    c::memset((u8 *)&pd, 0, sizeof(gfx3d::pass_desc_t));
+    pd.kind       = GFX3D_PASS_POST_FX;
+    pd.enabled    = 1;
+    pd.dst_slot   = GFX3D_SLOT_LDR_A;
+    pd.src_slot_0 = GFX3D_SLOT_LDR_A;
+    pd.src_slot_1 = GFX3D_SLOT_NONE;
+    pd.shader_id  = 0xFFFFFFFF;
+    gfx3d::pipeline_add_pass(&pipe, &pd);
+
+    c::memset((u8 *)&pd, 0, sizeof(gfx3d::pass_desc_t));
+    pd.kind       = GFX3D_PASS_PRESENT;
+    pd.enabled    = 1;
+    pd.dst_slot   = GFX3D_SLOT_SWAPCHAIN;
+    pd.src_slot_0 = GFX3D_SLOT_LDR_A;
+    pd.src_slot_1 = GFX3D_SLOT_NONE;
+    gfx3d::pipeline_add_pass(&pipe, &pd);
+
+    _check(gfx3d::execute_pipeline(&ctx, &pipe, &fp, (gfx3d::sw_ops_t *)(0)),
+           "p08: execute_pipeline Classic-Lit + Sky + CRT-Bayer succeeded in SIM-3D");
+    _check(ctx.last_batch_valid == 1 && ctx.last_batch_dwords > 200,
+           "p08: SIM-3D batch valid with full state & draw packets");
+    _check_eq((i64)ctx.last_draw_calls, 5,
+              "p08: recorded 5 draws (depth clear + 2 submeshes + sky + CRT-Bayer post)");
+    _check_eq((i64)ctx.last_post_passes, 1, "p08: recorded 1 post pass");
+
+    // Verify Static VBO Cache packed BOTH submeshes ONCE into a single 12-vertex 64B hw_vtx_t entry
+    gpu_3d::vbo_entry_t *vbo = gpu_3d::geo_vbo_lookup((u64)&fake_mesh_anchor, 7);
+    _check(vbo != (gpu_3d::vbo_entry_t *)(0) &&
+           vbo->vert_count == 12 &&
+           vbo->vtx_stride == 64 &&
+           gpu_3d::geo_vbo_entry_count() == 1,
+           "p08: multi-material mesh packed ONCE into 64B hw_vtx_t static VBO cache");
+    if (vbo && vbo->cpu_ptr)
+    {
+        gpu_3d::hw_vtx_t *hv = (gpu_3d::hw_vtx_t *)vbo->cpu_ptr;
+        _check(hv[0].px == -0.5f && hv[0].ny == 1.0f && hv[0].v == 1.0f && hv[0].tw == -1.0f,
+               "p08: packed hw_vtx_t[0] preserves pos, smooth vn, UV, and tangent sign");
+        _check(hv[6].pz == -2.5f && hv[7].nz == 1.0f && hv[8].nx == 1.0f,
+               "p08: packed hw_vtx_t[6..8] preserves submesh 1 vertices & smooth normals");
+    }
+
+    // Scan emitted scratch batch for real Gen9 hardware commands
+    u32 cnt_vb_64    = 0;
+    u32 cnt_vb_48    = 0;
+    u32 cnt_vb_16    = 0;
+    u32 cnt_ve_rigid = 0;
+    u32 cnt_ve_clip  = 0;
+    u32 cnt_vfi      = 0;
+    u32 cnt_bt_vs    = 0;
+    u32 cnt_bt_ps    = 0;
+    u32 cnt_smp_ps   = 0;
+    u32 cnt_sbe_swiz = 0;
+    bool saw_sub0    = false;
+    bool saw_sub1    = false;
+    bool bad_ptr     = false;
+
+    for (u32 i = 0; i + 2 < ctx.last_batch_dwords; i++)
+    {
+        u32 dw = ctx.scratch_batch[i];
+        if (dw == GEN9_3DSTATE_VERTEX_BUFS)
+        {
+            u32 pitch = ctx.scratch_batch[i + 1] & 0xFFF;
+            if (pitch == 64)
+            {
+                cnt_vb_64++;
+            }
+            else if (pitch == 48)
+            {
+                cnt_vb_48++;
+            }
+            else if (pitch == 16)
+            {
+                cnt_vb_16++;
+            }
+        }
+        else if (dw == (GEN9_3DSTATE_VERTEX_ELEMS | 9))
+        {
+            cnt_ve_rigid++;
+        }
+        else if (dw == (GEN9_3DSTATE_VERTEX_ELEMS | 5))
+        {
+            cnt_ve_clip++;
+        }
+        else if (dw == GEN9_3DSTATE_VF_INSTANCING)
+        {
+            cnt_vfi++;
+        }
+        else if (dw == GEN9_3DSTATE_BT_VS)
+        {
+            cnt_bt_vs++;
+            if ((ctx.scratch_batch[i + 1] & 0x1F) != 0)
+            {
+                bad_ptr = true;
+            }
+        }
+        else if (dw == GEN9_3DSTATE_BT_PS)
+        {
+            cnt_bt_ps++;
+            if ((ctx.scratch_batch[i + 1] & 0x1F) != 0)
+            {
+                bad_ptr = true;
+            }
+        }
+        else if (dw == GEN9_3DSTATE_SAMPLER_PS)
+        {
+            cnt_smp_ps++;
+            if ((ctx.scratch_batch[i + 1] & 0x1F) != 0)
+            {
+                bad_ptr = true;
+            }
+        }
+        else if (dw == GEN9_3DSTATE_SBE_SWIZ)
+        {
+            cnt_sbe_swiz++;
+        }
+        else if (dw == GEN9_3DPRIMITIVE_CMD && i + 3 < ctx.last_batch_dwords)
+        {
+            u32 vcnt   = ctx.scratch_batch[i + 2];
+            u32 vstart = ctx.scratch_batch[i + 3];
+            if (vcnt == 6 && vstart == 0)
+            {
+                saw_sub0 = true;
+            }
+            if (vcnt == 6 && vstart == 6)
+            {
+                saw_sub1 = true;
+            }
+        }
+    }
+
+    _check(cnt_vb_64 == 1 && cnt_vb_48 == 2 && cnt_vb_16 == 1,
+           "p08: batch binds 64B static VBO (once), 48B clip VBs (sky+post), 16B depth-clear VB");
+    _check(cnt_ve_rigid == 1 && cnt_ve_clip == 2,
+           "p08: batch emits 5-VE rigid and 3-VE clip 3DSTATE_VERTEX_ELEMENTS");
+    _check(cnt_vfi >= 12, "p08: batch emits 3DSTATE_VF_INSTANCING for every VE");
+    _check(cnt_bt_vs == 2 && cnt_bt_ps >= 5 && cnt_smp_ps >= 3 && cnt_sbe_swiz >= 5,
+           "p08: batch emits BT_VS, BT_PS, SAMPLER_PS, and SBE_SWIZ across all passes");
+    _check(!bad_ptr, "p08: all BTI and sampler pointers strictly 32B-aligned");
+    _check(saw_sub0 && saw_sub1,
+           "p08: 3DPRIMITIVE draws submesh 0 (6 verts @ 0) and submesh 1 (6 verts @ 6)");
+
+    // Also validate PSX-Flat pass tier with Bayer-Bryce post-FX
+    pipe.preset_id           = SEA_PIPE_PSX_FLAT;
+    pipe.passes[1].shade_tier = GFX3D_SHADE_PSX_FLAT;
+    fp.post_fx_id            = GPU_SH_POST_BAYER_BRYCE;
+    _check(gfx3d::execute_pipeline(&ctx, &pipe, &fp, (gfx3d::sw_ops_t *)(0)) &&
+           ctx.last_batch_valid == 1 &&
+           ctx.last_draw_calls == 5,
+           "p08: execute_pipeline PSX-Flat + Bayer-Bryce succeeded with cached VBO hit");
+
+    // 5. Verify Gate M1 self-diagnostic passes cleanly in SIM-3D
+    _check(gfx3d::hw_run_bringup_diag(&ctx),
+           "p08: hw_run_bringup_diag (quad + depth clear + RGB triangle) succeeded in SIM-3D");
+
+    // 6. Clean teardown with ZERO GGTT, ZERO PMM, and ZERO heap leaks
+    gpu::unmap(cv_sid);
+    c::canvas_destroy((u8 *)cv);
+    c::free((u8 *)tex_odd.pixels);
+    gfx3d::ctx_shutdown(&ctx);
+    gpu::set_mode(prev_mode);
+
+    if (!gpu::is_hw_available())
+    {
+        u64 hfree1 = 0;
+        u64 hblk1  = 0;
+        c::heap_stats(&hfree1, &hblk1);
+        u64 mem1   = c::pmm_free_pages() * 4096 + hfree1;
+        _check(!gpu_3d::geo_is_inited(), "p08: ctx_shutdown released 8 MiB SIM-3D geo arena");
+        _check_eq((i64)gpu::ggtt_live_pages(), (i64)live0, "p08: zero GGTT page leaks");
+        _check_eq((i64)mem1, (i64)mem0, "p08: zero PMM + heap byte leaks");
+    }
+    _check(c::test_heap_check("p08_end") == 0, "p08: zero heap leaks across EU shaders, VBO cache, and SIM-3D");
+}
+
+void _test_gen9_p11_pbr_hdr_bloom_sim3d()
+{
+    _section("GPU GEN9 P11 PBR METALLIC-ROUGHNESS, LINEAR HDR, BLOOM & ACES TONEMAP SIM-3D");
+
+    gpu::init();
+    u32 prev_mode = gpu::get_mode();
+    gpu::set_mode(GPU_MODE_SIM_3D);
+
+    // 1. Compile & validate all built-in EU shaders (P08 + P11 PBR / Bloom / ACES + P12+ Shadow/GI/Skin)
+    gpu_sh::init();
+    _check((i64)GPU_SH_BUILTIN_COUNT >= 17, "p11: GPU_SH_BUILTIN_COUNT >= 17");
+    gpu_3d::rcs_state_t *rcs = gpu_3d::get_rcs_state();
+    rcs->inst_cursor = 0;
+    gpu_sh::reset_hw_uploads();
+
+    for (i32 id = 0; id < GPU_SH_BUILTIN_COUNT; id++)
+    {
+        gpu_sh::shader_t *sh = gpu_sh::get(id);
+        _check(sh != (gpu_sh::shader_t *)(0) && gpu_sh::compile_and_upload(sh),
+               "p11: built-in EU shader compiled, validated & uploaded");
+    }
+
+    // All 16 built-in shaders must fit inside 64 KiB Instruction Heap with > 20 KiB headroom for P12-P14
+    _check(rcs->inst_cursor > 0 && rcs->inst_cursor <= (GEN9_INST_HEAP_BYTES - 20480),
+           "p11: all 16 built-in EU shaders fit in 64 KiB Instruction Heap with > 20 KiB headroom");
+
+    gpu_sh::shader_t *sh_pbr  = gpu_sh::get(GPU_SH_3D_PBR_METALLIC);
+    gpu_sh::shader_t *sh_bpre = gpu_sh::get(GPU_SH_POST_BLOOM_PREFILTER);
+    gpu_sh::shader_t *sh_bh   = gpu_sh::get(GPU_SH_POST_BLOOM_BLUR_H);
+    gpu_sh::shader_t *sh_bv   = gpu_sh::get(GPU_SH_POST_BLOOM_BLUR_V);
+    gpu_sh::shader_t *sh_tm   = gpu_sh::get(GPU_SH_POST_TONEMAP_ACES);
+
+    _check(sh_pbr != (gpu_sh::shader_t *)(0) && sh_pbr->sbe_attr_count == 5 && sh_pbr->tex_slots == 9,
+           "p11: GPU_SH_3D_PBR_METALLIC descriptor has 5 SBE attrs & 9 tex slots");
+    _check(sh_pbr->eu_vs_insns >= 80 && sh_pbr->eu_vs_insns < GPU_EU_BUILD_CAP_INSNS,
+           "p11: PBR SOA VS instruction count in expected range");
+    _check(sh_pbr->eu_ps_insns >= 400 && sh_pbr->eu_ps_insns < GPU_EU_BUILD_CAP_INSNS,
+           "p11: PBR GGX TBN PS instruction count fits comfortably inside build cap");
+    _check(sh_bpre != (gpu_sh::shader_t *)(0) && sh_bpre->eu_ps_insns >= 35 && sh_bpre->eu_ps_insns < 160,
+           "p11: Bloom Prefilter PS instruction count in expected range");
+    _check(sh_bh != (gpu_sh::shader_t *)(0) && sh_bv != (gpu_sh::shader_t *)(0) &&
+           sh_bh->eu_ps_insns == sh_bv->eu_ps_insns && sh_bh->eu_ps_insns >= 30 && sh_bh->eu_ps_insns < 120,
+           "p11: Bloom Blur H and Blur V PS share symmetric 5-tap Gaussian instruction count");
+    _check(sh_tm != (gpu_sh::shader_t *)(0) && sh_tm->eu_ps_insns >= 60 && sh_tm->eu_ps_insns < 220,
+           "p11: ACES Tonemap + sRGB PS instruction count in expected range");
+
+    // Verify internal HDR Bloom/Tonemap shaders are excluded from user [P] Post-FX cycle
+    i32 post_ids[32];
+    u32 post_cnt = gfx3d::list_post_shaders(&post_ids[0], 32);
+    bool post_clean = true;
+    bool has_bryce  = false;
+    bool has_crt    = false;
+    for (u32 pi = 0; pi < post_cnt; pi++)
+    {
+        i32 pid = post_ids[pi];
+        if (pid == GPU_SH_POST_COPY ||
+            pid == GPU_SH_POST_BLOOM_PREFILTER ||
+            pid == GPU_SH_POST_BLOOM_BLUR_H ||
+            pid == GPU_SH_POST_BLOOM_BLUR_V ||
+            pid == GPU_SH_POST_TONEMAP_ACES)
+        {
+            post_clean = false;
+        }
+        if (pid == GPU_SH_POST_BAYER_BRYCE)
+        {
+            has_bryce = true;
+        }
+        if (pid == GPU_SH_POST_CRT_BAYER)
+        {
+            has_crt = true;
+        }
+    }
+    _check(post_clean && has_bryce && has_crt,
+           "p11: list_post_shaders excludes internal HDR passes while preserving user Post-FX");
+
+    // 2. Inspect raw emitted EU ISA of all 6 new P11 shader builders
+    u32 *eu_buf = (u32 *)c::malloc((u64)GPU_EU_BUILD_CAP_INSNS * 16);
+    _check(eu_buf != (u32 *)(0), "p11: alloc EU inspection buffer");
+
+    // 2a. build_eu_vs_pbr: 2 DP_CONST reads, 4 URB writes (OWords 0..6), 1 EOT
+    gpu_eu::prog_t pr;
+    gpu_eu::prog_init(&pr, eu_buf, GPU_EU_BUILD_CAP_INSNS);
+    gpu_sh::build_eu_vs_pbr(&pr);
+    _check(gpu_eu::validate(&pr), "p11: build_eu_vs_pbr passes expanded EU validator");
+    u32 pbr_vs_consts = 0;
+    u32 pbr_vs_urbs   = 0;
+    u32 pbr_vs_eots   = 0;
+    for (u32 i = 0; i < pr.insn_count; i++)
+    {
+        u32 dw0 = eu_buf[i * 4 + 0];
+        u32 dw3 = eu_buf[i * 4 + 3];
+        u32 op  = dw0 & 0x7F;
+        u32 sf  = (dw0 >> 24) & 0x0F;
+        if (op == EU_OP_SEND && sf == EU_SFID_DP_CONST && (dw3 & 0xFF) == 0)
+        {
+            pbr_vs_consts++;
+        }
+        else if (op == EU_OP_SEND && sf == EU_SFID_URB)
+        {
+            pbr_vs_urbs++;
+            if ((dw3 & EU_SEND_EOT_BIT) != 0)
+            {
+                pbr_vs_eots++;
+            }
+        }
+    }
+    _check_eq((i64)pbr_vs_consts, 2, "p11: PBR VS issues 2 DP_CONST OWord reads from BTI 0");
+    _check_eq((i64)pbr_vs_urbs, 4, "p11: PBR VS issues 4 URB writes (OWords 0..6 for 5 SBE attrs)");
+    _check_eq((i64)pbr_vs_eots, 1, "p11: PBR VS terminates with exactly 1 URB EOT");
+
+    // 2b. build_eu_ps_pbr_metallic: 6 sampler sends (BTI 1..6), 3 DP_CONST BTI 10 reads, 1 RT EOT
+    gpu_eu::prog_init(&pr, eu_buf, GPU_EU_BUILD_CAP_INSNS);
+    gpu_sh::build_eu_ps_pbr_metallic(&pr);
+    _check(gpu_eu::validate(&pr), "p11: build_eu_ps_pbr_metallic passes expanded EU validator");
+    u32 pbr_ps_plns     = 0;
+    u32 pbr_ps_bti_mask = 0;
+    u32 pbr_ps_smps     = 0;
+    u32 pbr_ps_ubo10    = 0;
+    u32 pbr_ps_rt_eots  = 0;
+    for (u32 i = 0; i < pr.insn_count; i++)
+    {
+        u32 dw0 = eu_buf[i * 4 + 0];
+        u32 dw3 = eu_buf[i * 4 + 3];
+        u32 op  = dw0 & 0x7F;
+        u32 sf  = (dw0 >> 24) & 0x0F;
+        if (op == EU_OP_PLN)
+        {
+            pbr_ps_plns++;
+        }
+        else if (op == EU_OP_SEND && sf == EU_SFID_SAMPLER)
+        {
+            pbr_ps_smps++;
+            u32 bti = dw3 & 0xFF;
+            if (bti < 16)
+            {
+                pbr_ps_bti_mask = pbr_ps_bti_mask | ((u32)1 << bti);
+            }
+        }
+        else if (op == EU_OP_SEND && sf == EU_SFID_DP_CONST && (dw3 & 0xFF) == 10)
+        {
+            pbr_ps_ubo10++;
+        }
+        else if (op == EU_OP_SENDC && sf == EU_SFID_DP_RENDER && (dw3 & EU_SEND_EOT_BIT) != 0)
+        {
+            pbr_ps_rt_eots++;
+        }
+    }
+    _check_eq((i64)pbr_ps_plns, 16, "p11: PBR PS interpolates 16 SBE channels (UV, BaseTint, N, WorldPos, T, TanW)");
+    _check((i64)pbr_ps_smps >= 7, "p11: PBR PS issues >= 7 texture/shadow sampler sends (BTI 1..7+)");
+    _check_hex((i64)(pbr_ps_bti_mask & 0x00FE), 0x00FE, "p11: PBR PS samples BTI slots 1..7 (materials + shadow)");
+    _check((i64)pbr_ps_ubo10 >= 3, "p11: PBR PS pulls ps_pbr_ubo_t from BTI 10 in >= 3 DP_CONST reads");
+    _check_eq((i64)pbr_ps_rt_eots, 1, "p11: PBR PS terminates with 1 RT write EOT");
+
+    // 2c. Bloom Prefilter: 4 bilinear taps (BTI 1) + 1 UBO read (BTI 2) + 1 RT EOT
+    gpu_eu::prog_init(&pr, eu_buf, GPU_EU_BUILD_CAP_INSNS);
+    gpu_sh::build_eu_ps_bloom_prefilter(&pr);
+    _check(gpu_eu::validate(&pr), "p11: build_eu_ps_bloom_prefilter passes expanded EU validator");
+    u32 bp_smps = 0;
+    u32 bp_ubo2 = 0;
+    u32 bp_eots = 0;
+    for (u32 i = 0; i < pr.insn_count; i++)
+    {
+        u32 dw0 = eu_buf[i * 4 + 0];
+        u32 dw3 = eu_buf[i * 4 + 3];
+        u32 op  = dw0 & 0x7F;
+        u32 sf  = (dw0 >> 24) & 0x0F;
+        if (op == EU_OP_SEND && sf == EU_SFID_SAMPLER && (dw3 & 0xFF) == 1)
+        {
+            bp_smps++;
+        }
+        else if (op == EU_OP_SEND && sf == EU_SFID_DP_CONST && (dw3 & 0xFF) == 2)
+        {
+            bp_ubo2++;
+        }
+        else if (op == EU_OP_SENDC && sf == EU_SFID_DP_RENDER && (dw3 & EU_SEND_EOT_BIT) != 0)
+        {
+            bp_eots++;
+        }
+    }
+    _check_eq((i64)bp_smps, 4, "p11: Bloom Prefilter PS executes 4 bilinear taps on BTI 1");
+    _check_eq((i64)bp_ubo2, 1, "p11: Bloom Prefilter PS pulls 64B UBO from BTI 2");
+    _check_eq((i64)bp_eots, 1, "p11: Bloom Prefilter PS terminates with 1 RT EOT");
+
+    // 2d. Bloom Blur H & Blur V: 5 bilinear-merged Gaussian taps (BTI 1) + 1 UBO read (BTI 2)
+    gpu_eu::prog_init(&pr, eu_buf, GPU_EU_BUILD_CAP_INSNS);
+    gpu_sh::build_eu_ps_bloom_blur_h(&pr);
+    _check(gpu_eu::validate(&pr), "p11: build_eu_ps_bloom_blur_h passes expanded EU validator");
+    u32 bh_smps = 0;
+    u32 bh_ubo2 = 0;
+    for (u32 i = 0; i < pr.insn_count; i++)
+    {
+        u32 dw0 = eu_buf[i * 4 + 0];
+        u32 dw3 = eu_buf[i * 4 + 3];
+        u32 op  = dw0 & 0x7F;
+        u32 sf  = (dw0 >> 24) & 0x0F;
+        if (op == EU_OP_SEND && sf == EU_SFID_SAMPLER && (dw3 & 0xFF) == 1)
+        {
+            bh_smps++;
+        }
+        else if (op == EU_OP_SEND && sf == EU_SFID_DP_CONST && (dw3 & 0xFF) == 2)
+        {
+            bh_ubo2++;
+        }
+    }
+    _check_eq((i64)bh_smps, 5, "p11: Bloom Blur H executes 5 bilinear taps on BTI 1");
+    _check_eq((i64)bh_ubo2, 1, "p11: Bloom Blur H pulls Gaussian UBO from BTI 2");
+
+    gpu_eu::prog_init(&pr, eu_buf, GPU_EU_BUILD_CAP_INSNS);
+    gpu_sh::build_eu_ps_bloom_blur_v(&pr);
+    _check(gpu_eu::validate(&pr), "p11: build_eu_ps_bloom_blur_v passes expanded EU validator");
+    u32 bv_smps = 0;
+    for (u32 i = 0; i < pr.insn_count; i++)
+    {
+        u32 dw0 = eu_buf[i * 4 + 0];
+        u32 dw3 = eu_buf[i * 4 + 3];
+        if ((dw0 & 0x7F) == EU_OP_SEND && ((dw0 >> 24) & 0x0F) == EU_SFID_SAMPLER && (dw3 & 0xFF) == 1)
+        {
+            bv_smps++;
+        }
+    }
+    _check_eq((i64)bv_smps, 5, "p11: Bloom Blur V executes 5 bilinear taps on BTI 1");
+
+    // 2e. ACES Tonemap + sRGB PS: HDR BTI 1 + Bloom BTI 2 + UBO BTI 3 + SQRT/INV/CMP + RT EOT
+    gpu_eu::prog_init(&pr, eu_buf, GPU_EU_BUILD_CAP_INSNS);
+    gpu_sh::build_eu_ps_tonemap_aces(&pr);
+    _check(gpu_eu::validate(&pr), "p11: build_eu_ps_tonemap_aces passes expanded EU validator");
+    u32 tm_bti1  = 0;
+    u32 tm_bti2  = 0;
+    u32 tm_ubo3  = 0;
+    u32 tm_maths = 0;
+    u32 tm_cmps  = 0;
+    u32 tm_eots  = 0;
+    for (u32 i = 0; i < pr.insn_count; i++)
+    {
+        u32 dw0 = eu_buf[i * 4 + 0];
+        u32 dw3 = eu_buf[i * 4 + 3];
+        u32 op  = dw0 & 0x7F;
+        u32 sf  = (dw0 >> 24) & 0x0F;
+        if (op == EU_OP_SEND && sf == EU_SFID_SAMPLER)
+        {
+            if ((dw3 & 0xFF) == 1)
+            {
+                tm_bti1++;
+            }
+            else if ((dw3 & 0xFF) == 2)
+            {
+                tm_bti2++;
+            }
+        }
+        else if (op == EU_OP_SEND && sf == EU_SFID_DP_CONST && (dw3 & 0xFF) == 3)
+        {
+            tm_ubo3++;
+        }
+        else if (op == EU_OP_MATH)
+        {
+            tm_maths++;
+        }
+        else if (op == EU_OP_CMP)
+        {
+            tm_cmps++;
+        }
+        else if (op == EU_OP_SENDC && sf == EU_SFID_DP_RENDER && (dw3 & EU_SEND_EOT_BIT) != 0)
+        {
+            tm_eots++;
+        }
+    }
+    _check(tm_bti1 == 1 && tm_bti2 == 1 && tm_ubo3 == 1,
+           "p11: ACES Tonemap PS binds HDR (BTI 1), Bloom (BTI 2), and UBO (BTI 3)");
+    _check(tm_maths >= 15 && tm_cmps >= 3 && tm_eots == 1,
+           "p11: ACES Tonemap PS emits Reinhard/ACES INV + 3-sqrt sRGB + IEC linear toe + 1 EOT");
+    c::free((u8 *)eu_buf);
+
+    // 3. Context fallback textures, non-NULL BTI 0..10 verification, and full SEA_PIPE_FULL_PBR SIM-3D run
+    if (!gpu::is_hw_available())
+    {
+        gpu_3d::geo_arena_shutdown();
+    }
+    u64 pmm0   = c::pmm_free_pages();
+    u64 hfree0 = 0;
+    u64 hblk0  = 0;
+    c::heap_stats(&hfree0, &hblk0);
+    u64 mem0   = pmm0 * 4096 + hfree0;
+    u32 live0  = gpu::ggtt_live_pages();
+
+    gfx3d::ctx_t ctx;
+    _check(gfx3d::ctx_init(&ctx), "p11: ctx_init succeeded in SIM-3D");
+
+    gpu::surface_t *fn_s  = gpu::get_surface(ctx.flat_normal_surf_id);
+    gpu::surface_t *blk_s = gpu::get_surface(ctx.black_surf_id);
+    _check(ctx.flat_normal_surf_id > 0 && fn_s != (gpu::surface_t *)(0) && fn_s->pitch_bytes == 64 &&
+           ctx.flat_normal_rgba[0] == 0xFF8080FF,
+           "p11: permanent 1x1 flat-normal fallback (0xFF8080FF, 64B pitch) resident");
+    _check(ctx.black_surf_id > 0 && blk_s != (gpu::surface_t *)(0) && blk_s->pitch_bytes == 64 &&
+           ctx.black_rgba[0] == 0xFF000000,
+           "p11: permanent 1x1 black fallback (0xFF000000, 64B pitch) resident");
+
+    // Allocate 6 synthetic 16x16 PBR maps (albedo, normal, ORM/roughness, metallic, AO, emissive)
+    gfx::tex_t t_alb; gfx::tex_t t_nrm; gfx::tex_t t_rgh;
+    gfx::tex_t t_met; gfx::tex_t t_ao;  gfx::tex_t t_emi;
+    t_alb.w = 16; t_alb.h = 16; t_alb.pixels = (u32 *)c::malloc(16 * 16 * 4);
+    t_nrm.w = 16; t_nrm.h = 16; t_nrm.pixels = (u32 *)c::malloc(16 * 16 * 4);
+    t_rgh.w = 16; t_rgh.h = 16; t_rgh.pixels = (u32 *)c::malloc(16 * 16 * 4);
+    t_met.w = 16; t_met.h = 16; t_met.pixels = (u32 *)c::malloc(16 * 16 * 4);
+    t_ao.w  = 16; t_ao.h  = 16; t_ao.pixels  = (u32 *)c::malloc(16 * 16 * 4);
+    t_emi.w = 16; t_emi.h = 16; t_emi.pixels = (u32 *)c::malloc(16 * 16 * 4);
+    for (u32 i = 0; i < 16 * 16; i++)
+    {
+        t_alb.pixels[i] = 0xFFD06040;
+        t_nrm.pixels[i] = 0xFF8090F8;
+        t_rgh.pixels[i] = 0xFFFF80FF;
+        t_met.pixels[i] = 0xFFFFFFFF;
+        t_ao.pixels[i]  = 0xFFE0E0E0;
+        t_emi.pixels[i] = 0xFFFF4010;
+    }
+
+    // Create 64x64 destination canvas + 3-triangle mesh with smooth normals & tangents
+    canvas_t *cv = (canvas_t *)c::canvas_create(0, 0, 64, 64, 0);
+    i32 cv_sid   = gpu::map_buffer(cv->buf, 64, 64, 64);
+    _check(cv != (canvas_t *)(0) && cv_sid > 0, "p11: created & mapped 64x64 test canvas");
+
+    gfx3d::_raw_tri_t      tris[3];
+    gfx3d::_raw_tri_norm_t norms[3];
+    gfx3d::_raw_tri_tan_t  tans[3];
+    c::memset((u8 *)&tris[0], 0, sizeof(gfx3d::_raw_tri_t) * 3);
+    c::memset((u8 *)&norms[0], 0, sizeof(gfx3d::_raw_tri_norm_t) * 3);
+    c::memset((u8 *)&tans[0], 0, sizeof(gfx3d::_raw_tri_tan_t) * 3);
+    for (u32 ti = 0; ti < 3; ti++)
+    {
+        f32 z = -2.0f - (f32)ti * 0.5f;
+        tris[ti].p0x = -0.6f; tris[ti].p0y = -0.6f; tris[ti].p0z = z;
+        tris[ti].p1x =  0.6f; tris[ti].p1y = -0.6f; tris[ti].p1z = z;
+        tris[ti].p2x =  0.0f; tris[ti].p2y =  0.6f; tris[ti].p2z = z;
+        tris[ti].nx  =  0.0f; tris[ti].ny  =  0.0f; tris[ti].nz  = 1.0f;
+        tris[ti].u0  =  0.0f; tris[ti].v0  =  1.0f;
+        tris[ti].u1  =  1.0f; tris[ti].v1  =  1.0f;
+        tris[ti].u2  =  0.5f; tris[ti].v2  =  0.0f;
+        tris[ti].color = 0xFFFFFFFF;
+
+        norms[ti].n0z = 1.0f; norms[ti].n1z = 1.0f; norms[ti].n2z = 1.0f;
+        tans[ti].tx0  = 1.0f; tans[ti].tw0  = 1.0f;
+        tans[ti].tx1  = 1.0f; tans[ti].tw1  = 1.0f;
+        tans[ti].tx2  = 1.0f; tans[ti].tw2  = 1.0f;
+    }
+
+    // Draw 0: Full 6-map PBR material | Draw 1: Completely sparse unmapped PBR | Draw 2: Transparent ORM PBR
+    gfx3d::draw_item_t draws[3];
+    c::memset((u8 *)&draws[0], 0, sizeof(gfx3d::draw_item_t) * 3);
+    u8 pbr_mesh_anchor = 0;
+    for (u32 di = 0; di < 3; di++)
+    {
+        draws[di].mesh_ptr      = &pbr_mesh_anchor;
+        draws[di].tris_ptr      = (u8 *)&tris[0];
+        draws[di].tri_norms_ptr = (u8 *)&norms[0];
+        draws[di].tri_tans_ptr  = (u8 *)&tans[0];
+        draws[di].tri_start     = di;
+        draws[di].tri_count     = 1;
+        draws[di].mesh_version  = 11;
+        draws[di].flags         = GFX3D_DRAW_F_CAST_SHADOW | GFX3D_DRAW_F_RECV_SHADOW |
+                                  GFX3D_DRAW_F_HAS_VN | GFX3D_DRAW_F_HAS_TAN;
+        draws[di].albedo_col    = 0xFFE0C0A0;
+        draws[di].roughness     = 0.35f;
+        draws[di].ao_strength   = 1.0f;
+        draws[di].normal_scale  = 1.0f;
+        draws[di].alpha_255     = 255;
+        draws[di].world_mat[0]  = 1.0f;
+        draws[di].world_mat[5]  = 1.0f;
+        draws[di].world_mat[10] = 1.0f;
+        draws[di].world_mat[15] = 1.0f;
+        draws[di].normal_mat[0] = 1.0f;
+        draws[di].normal_mat[5] = 1.0f;
+        draws[di].normal_mat[10] = 1.0f;
+        draws[di].normal_mat[15] = 1.0f;
+    }
+    // Draw 0: full 6 PBR maps (metallic=0 should auto-promote to 1.0 because tex_metallic is bound!)
+    draws[0].metallic      = 0.0f;
+    draws[0].tex_albedo    = &t_alb;
+    draws[0].tex_normal    = &t_nrm;
+    draws[0].tex_roughness = &t_rgh;
+    draws[0].tex_metallic  = &t_met;
+    draws[0].tex_ao        = &t_ao;
+    draws[0].tex_emissive  = &t_emi;
+
+    // Draw 1: sparse / unmapped PBR material (all 6 texture pointers NULL; mirrored world_mat det < 0)
+    draws[1].metallic      = 0.0f;
+    draws[1].world_mat[0]  = -1.0f;
+
+    // Draw 2: transparent packed-ORM PBR material (no separate tex_ao -> BTI 5 must share BTI 3!)
+    draws[2].flags         = GFX3D_DRAW_F_HAS_VN | GFX3D_DRAW_F_HAS_TAN |
+                             GFX3D_DRAW_F_TRANSPARENT | GFX3D_DRAW_F_PACKED_ORM;
+    draws[2].blend_mode    = 2;
+    draws[2].alpha_255     = 160;
+    draws[2].tex_roughness = &t_rgh;
+
+    u32 op_order[2];
+    op_order[0] = 0;
+    op_order[1] = 1;
+    u32 tr_order[1];
+    tr_order[0] = 2;
+
+    gfx3d::frame_packet_t fp;
+    c::memset((u8 *)&fp, 0, sizeof(gfx3d::frame_packet_t));
+    fp.w               = 64;
+    fp.h               = 64;
+    fp.dst_canvas      = cv;
+    fp.dst_gpu_surf_id = cv_sid;
+    fp.post_fx_id      = GPU_SH_POST_BAYER_BRYCE;
+    fp.dither_spread   = 64;
+    fp.vp_mat[0]       = 1.0f;
+    fp.vp_mat[5]       = 1.0f;
+    fp.vp_mat[10]      = 1.0f;
+    fp.vp_mat[15]      = 1.0f;
+    fp.proj_mat[0]     = 1.732f;
+    fp.proj_mat[5]     = 1.732f;
+    fp.sun_dir[0]      = 0.45f;
+    fp.sun_dir[1]      = 0.80f;
+    fp.sun_dir[2]      = 0.35f;
+    fp.sun_strength    = 1.2f;
+    fp.ambient         = 0.25f;
+    fp.sun_color       = 0xFFFFF0D8;
+    fp.sky_top         = 0xFF1A4B8C;
+    fp.sky_bot         = 0xFF8BBCE0;
+    fp.sky_nadir       = 0xFF283038;
+    fp.fog_enabled     = 1;
+    fp.fog_color       = 0xFF405060;
+    fp.fog_start       = 4.0f;
+    fp.fog_end         = 24.0f;
+    fp.light_count     = 6;
+    for (u32 li = 0; li < 6; li++)
+    {
+        fp.lights[li].enabled   = 1;
+        fp.lights[li].type      = 1;
+        fp.lights[li].pos[0]    = (f32)li * 0.5f;
+        fp.lights[li].pos[1]    = 2.0f;
+        fp.lights[li].radius    = 10.0f;
+        fp.lights[li].intensity = 0.5f + (f32)li * 0.6f;
+        fp.lights[li].color     = 0xFFFFB060;
+    }
+    fp.draws        = &draws[0];
+    fp.draw_count   = 3;
+    fp.opaque_order = &op_order[0];
+    fp.opaque_count = 2;
+    fp.trans_order  = &tr_order[0];
+    fp.trans_count  = 1;
+
+    // 4. Directly validate _fill_ps_pbr_ubo() & _build_pbr_ps_binding_table() (zero NULL BTI!)
+    gpu_sh::ps_pbr_ubo_t pubo_full;
+    gpu_sh::ps_pbr_ubo_t pubo_sparse;
+    gfx3d::_fill_ps_pbr_ubo(&pubo_full, &fp, &draws[0], (gfx3d::pass_desc_t *)(0));
+    gfx3d::_fill_ps_pbr_ubo(&pubo_sparse, &fp, &draws[1], (gfx3d::pass_desc_t *)(0));
+    _check(pubo_full.mat_pbr[0] > 0.99f && pubo_full.mat_pbr[3] > 0.99f && pubo_full.emissive_cut[0] > 0.99f,
+           "p11: _fill_ps_pbr_ubo promotes mapped metallic & emissive and sets normal_scale");
+    _check(pubo_sparse.mat_pbr[3] == 0.0f && pubo_sparse.mat_flags_v[2] < -0.5f,
+           "p11: _fill_ps_pbr_ubo zeroes normal_scale when unmapped & records negative det3 tan_det_sign");
+    _check(pubo_full.pt0_rad_type[3] == 1.0f && pubo_full.pt3_rad_type[3] == 1.0f &&
+           pubo_full.pt0_rad_type[0] > pubo_full.pt3_rad_type[0],
+           "p11: _fill_ps_pbr_ubo selects & ranks top-4 strongest active point lights");
+    _check(pubo_full.sun_rad_sh[0] > 3.0f, "p11: _fill_ps_pbr_ubo scales linear sun radiance by PI");
+
+    gpu_3d::begin_frame_arenas();
+    gfx3d::_reserve_null_surface_bt();
+    u32 bt_full[11];
+    u32 bt_sparse[11];
+    u32 bt_orm[11];
+    _check(gfx3d::_build_pbr_ps_binding_table(&ctx, &fp, &draws[0], (gfx3d::pass_desc_t *)(0),
+                                              128, 192, 256, 320, &bt_full[0]),
+           "p11: _build_pbr_ps_binding_table succeeded for full 6-map PBR draw");
+    _check(gfx3d::_build_pbr_ps_binding_table(&ctx, &fp, &draws[1], (gfx3d::pass_desc_t *)(0),
+                                              128, 192, 256, 320, &bt_sparse[0]),
+           "p11: _build_pbr_ps_binding_table succeeded for sparse unmapped PBR draw");
+    _check(gfx3d::_build_pbr_ps_binding_table(&ctx, &fp, &draws[2], (gfx3d::pass_desc_t *)(0),
+                                              128, 192, 256, 320, &bt_orm[0]),
+           "p11: _build_pbr_ps_binding_table succeeded for packed-ORM PBR draw");
+
+    bool bti_all_valid = true;
+    for (u32 bi = 0; bi < 11; bi++)
+    {
+        if (bt_full[bi] == 0 || bt_full[bi] == 64 || bt_full[bi] == 0xFFFFFFFF || (bt_full[bi] & 63) != 0)
+        {
+            bti_all_valid = false;
+        }
+        if (bt_sparse[bi] == 0 || bt_sparse[bi] == 64 || bt_sparse[bi] == 0xFFFFFFFF || (bt_sparse[bi] & 63) != 0)
+        {
+            bti_all_valid = false;
+        }
+    }
+    _check(bti_all_valid, "p11: ZERO NULL BTI slots across BTI 0..10 for both full & sparse PBR materials");
+    _check(bt_sparse[1] == 192 && bt_sparse[2] == 256 && bt_sparse[6] == 320 && bt_sparse[7] == 192 &&
+           bt_sparse[8] == 320 && bt_sparse[9] == 320,
+           "p11: sparse PBR binds 1x1 white/flat-normal/black fallbacks into every unmapped BTI slot");
+    _check(bt_full[1] != 192 && bt_full[2] != 256 && bt_full[3] != 192 && bt_full[6] != 320,
+           "p11: full 6-map PBR binds real cached texture surfaces into BTI 1..6");
+    _check(bt_orm[5] == bt_orm[3] && bt_orm[3] != 192,
+           "p11: PACKED_ORM draw without separate AO map shares ORM surface across BTI 3 and BTI 5");
+
+    // 5. Execute full 12-pass SEA_PIPE_FULL_PBR pipeline in SIM-3D
+    gfx3d::pipeline_desc_t pipe;
+    c::memset((u8 *)&pipe, 0, sizeof(gfx3d::pipeline_desc_t));
+    pipe.preset_id    = SEA_PIPE_FULL_PBR;
+    pipe.shadow_res   = 256;
+    pipe.tonemap_mode = GFX3D_TONEMAP_ACES;
+    pipe.exposure     = 1.0f;
+
+    gfx3d::pass_desc_t pd;
+
+    c::memset((u8 *)&pd, 0, sizeof(gfx3d::pass_desc_t));
+    pd.kind        = GFX3D_PASS_CLEAR;
+    pd.enabled     = 1;
+    pd.dst_slot    = GFX3D_SLOT_HDR_COLOR;
+    pd.src_slot_0  = GFX3D_SLOT_NONE;
+    pd.src_slot_1  = GFX3D_SLOT_NONE;
+    pd.clear_color = 0xFF0E1420;
+    gfx3d::pipeline_add_pass(&pipe, &pd);
+
+    c::memset((u8 *)&pd, 0, sizeof(gfx3d::pass_desc_t));
+    pd.kind       = GFX3D_PASS_SHADOW;
+    pd.enabled    = 1;
+    pd.dst_slot   = GFX3D_SLOT_SHADOW;
+    pd.src_slot_0 = GFX3D_SLOT_NONE;
+    pd.src_slot_1 = GFX3D_SLOT_NONE;
+    pd.shader_id  = 0xFFFFFFFF;
+    pd.flags      = GFX3D_PF_DEPTH_TEST | GFX3D_PF_DEPTH_WRITE;
+    pd.param2     = 256.0f;
+    gfx3d::pipeline_add_pass(&pipe, &pd);
+
+    c::memset((u8 *)&pd, 0, sizeof(gfx3d::pass_desc_t));
+    pd.kind       = GFX3D_PASS_GI_UPDATE;
+    pd.enabled    = 1;
+    pd.dst_slot   = GFX3D_SLOT_NONE;
+    pd.src_slot_0 = GFX3D_SLOT_NONE;
+    pd.src_slot_1 = GFX3D_SLOT_NONE;
+    pd.shader_id  = 0xFFFFFFFF;
+    gfx3d::pipeline_add_pass(&pipe, &pd);
+
+    c::memset((u8 *)&pd, 0, sizeof(gfx3d::pass_desc_t));
+    pd.kind       = GFX3D_PASS_OPAQUE;
+    pd.enabled    = 1;
+    pd.dst_slot   = GFX3D_SLOT_HDR_COLOR;
+    pd.src_slot_0 = GFX3D_SLOT_SHADOW;
+    pd.src_slot_1 = GFX3D_SLOT_NONE;
+    pd.shade_tier = GFX3D_SHADE_PBR_METALLIC;
+    pd.shader_id  = 0xFFFFFFFF;
+    pd.flags      = GFX3D_PF_DEPTH_TEST | GFX3D_PF_DEPTH_WRITE | GFX3D_PF_CULL_BACK |
+                    GFX3D_PF_SHADOWS | GFX3D_PF_GI | GFX3D_PF_FOG;
+    gfx3d::pipeline_add_pass(&pipe, &pd);
+
+    c::memset((u8 *)&pd, 0, sizeof(gfx3d::pass_desc_t));
+    pd.kind       = GFX3D_PASS_SKY;
+    pd.enabled    = 1;
+    pd.dst_slot   = GFX3D_SLOT_HDR_COLOR;
+    pd.src_slot_0 = GFX3D_SLOT_NONE;
+    pd.src_slot_1 = GFX3D_SLOT_NONE;
+    pd.shader_id  = 0xFFFFFFFF;
+    pd.flags      = GFX3D_PF_DEPTH_TEST;
+    gfx3d::pipeline_add_pass(&pipe, &pd);
+
+    c::memset((u8 *)&pd, 0, sizeof(gfx3d::pass_desc_t));
+    pd.kind       = GFX3D_PASS_TRANSPARENT;
+    pd.enabled    = 1;
+    pd.dst_slot   = GFX3D_SLOT_HDR_COLOR;
+    pd.src_slot_0 = GFX3D_SLOT_SHADOW;
+    pd.src_slot_1 = GFX3D_SLOT_NONE;
+    pd.shade_tier = GFX3D_SHADE_PBR_METALLIC;
+    pd.shader_id  = 0xFFFFFFFF;
+    pd.flags      = GFX3D_PF_DEPTH_TEST | GFX3D_PF_BLEND | GFX3D_PF_FOG;
+    gfx3d::pipeline_add_pass(&pipe, &pd);
+
+    c::memset((u8 *)&pd, 0, sizeof(gfx3d::pass_desc_t));
+    pd.kind       = GFX3D_PASS_BLOOM_PREFILTER;
+    pd.enabled    = 1;
+    pd.dst_slot   = GFX3D_SLOT_BLOOM_A;
+    pd.src_slot_0 = GFX3D_SLOT_HDR_COLOR;
+    pd.src_slot_1 = GFX3D_SLOT_NONE;
+    pd.shader_id  = 0xFFFFFFFF;
+    pd.param0     = 1.0f;
+    pd.param2     = 0.5f;
+    gfx3d::pipeline_add_pass(&pipe, &pd);
+
+    c::memset((u8 *)&pd, 0, sizeof(gfx3d::pass_desc_t));
+    pd.kind       = GFX3D_PASS_BLOOM_BLUR_H;
+    pd.enabled    = 1;
+    pd.dst_slot   = GFX3D_SLOT_BLOOM_B;
+    pd.src_slot_0 = GFX3D_SLOT_BLOOM_A;
+    pd.src_slot_1 = GFX3D_SLOT_NONE;
+    pd.shader_id  = 0xFFFFFFFF;
+    gfx3d::pipeline_add_pass(&pipe, &pd);
+
+    c::memset((u8 *)&pd, 0, sizeof(gfx3d::pass_desc_t));
+    pd.kind       = GFX3D_PASS_BLOOM_BLUR_V;
+    pd.enabled    = 1;
+    pd.dst_slot   = GFX3D_SLOT_BLOOM_A;
+    pd.src_slot_0 = GFX3D_SLOT_BLOOM_B;
+    pd.src_slot_1 = GFX3D_SLOT_NONE;
+    pd.shader_id  = 0xFFFFFFFF;
+    gfx3d::pipeline_add_pass(&pipe, &pd);
+
+    c::memset((u8 *)&pd, 0, sizeof(gfx3d::pass_desc_t));
+    pd.kind       = GFX3D_PASS_TONEMAP;
+    pd.enabled    = 1;
+    pd.dst_slot   = GFX3D_SLOT_LDR_A;
+    pd.src_slot_0 = GFX3D_SLOT_HDR_COLOR;
+    pd.src_slot_1 = GFX3D_SLOT_BLOOM_A;
+    pd.shader_id  = 0xFFFFFFFF;
+    pd.param0     = 1.0f;
+    pd.param1     = 0.35f;
+    gfx3d::pipeline_add_pass(&pipe, &pd);
+
+    c::memset((u8 *)&pd, 0, sizeof(gfx3d::pass_desc_t));
+    pd.kind       = GFX3D_PASS_POST_FX;
+    pd.enabled    = 1;
+    pd.dst_slot   = GFX3D_SLOT_LDR_A;
+    pd.src_slot_0 = GFX3D_SLOT_LDR_A;
+    pd.src_slot_1 = GFX3D_SLOT_NONE;
+    pd.shader_id  = 0xFFFFFFFF;
+    gfx3d::pipeline_add_pass(&pipe, &pd);
+
+    c::memset((u8 *)&pd, 0, sizeof(gfx3d::pass_desc_t));
+    pd.kind       = GFX3D_PASS_PRESENT;
+    pd.enabled    = 1;
+    pd.dst_slot   = GFX3D_SLOT_SWAPCHAIN;
+    pd.src_slot_0 = GFX3D_SLOT_LDR_A;
+    pd.src_slot_1 = GFX3D_SLOT_NONE;
+    gfx3d::pipeline_add_pass(&pipe, &pd);
+
+    _check(gfx3d::execute_pipeline(&ctx, &pipe, &fp, (gfx3d::sw_ops_t *)(0)),
+           "p11: execute_pipeline SEA_PIPE_FULL_PBR (12 passes) succeeded in SIM-3D");
+    _check_eq((i64)ctx.last_passes_executed, 12, "p11: executed all 12 passes of SEA_PIPE_FULL_PBR");
+    _check(ctx.last_batch_valid == 1 && ctx.last_batch_dwords > 600,
+           "p11: SEA_PIPE_FULL_PBR generated valid multi-pass Gen9 RCS0 batch");
+    _check_eq((i64)ctx.last_draw_calls, 14,
+              "p11: recorded 14 draws (HDR clr+dep clr+sh clr+2 sh+2 op PBR+sky+1 tr PBR+prefilt+blurH+blurV+tm+post)");
+
+    // Verify lazy R16G16B16A16_FLOAT (0x084) allocation & exact surface state encoding
+    gfx3d::target_t *hdr_rt = &ctx.rt_slots[GFX3D_SLOT_HDR_COLOR];
+    gfx3d::target_t *ba_rt  = &ctx.rt_slots[GFX3D_SLOT_BLOOM_A];
+    gfx3d::target_t *bb_rt  = &ctx.rt_slots[GFX3D_SLOT_BLOOM_B];
+    _check(hdr_rt->allocated == 1 && hdr_rt->fmt == GFX3D_FMT_RGBA16F &&
+           hdr_rt->w == 64 && hdr_rt->h == 64 && hdr_rt->raw_pitch_bytes == 512,
+           "p11: HDR_COLOR allocated as 64x64 RGBA16F (512B 64B-aligned pitch)");
+    _check(ba_rt->allocated == 1 && ba_rt->fmt == GFX3D_FMT_RGBA16F &&
+           ba_rt->w == 16 && ba_rt->h == 16 && ba_rt->raw_pitch_bytes == 128,
+           "p11: BLOOM_A allocated as quarter-res 16x16 RGBA16F (128B pitch)");
+    _check(bb_rt->allocated == 1 && bb_rt->fmt == GFX3D_FMT_RGBA16F &&
+           bb_rt->w == 16 && bb_rt->h == 16 && bb_rt->raw_pitch_bytes == 128,
+           "p11: BLOOM_B allocated as quarter-res 16x16 RGBA16F (128B pitch)");
+
+    u32 ss_hdr[16];
+    u32 ss_blm[16];
+    gfx3d::_encode_target_rt_surface(&ss_hdr[0], hdr_rt);
+    gfx3d::_encode_target_rt_surface(&ss_blm[0], ba_rt);
+    _check_hex((i64)((ss_hdr[0] >> 18) & 0x1FF), GEN9_FMT_R16G16B16A16_FLOAT,
+               "p11: HDR_COLOR surface state encodes GEN9_FMT_R16G16B16A16_FLOAT (0x084)");
+    _check_hex((i64)((ss_blm[0] >> 18) & 0x1FF), GEN9_FMT_R16G16B16A16_FLOAT,
+               "p11: BLOOM_A surface state encodes GEN9_FMT_R16G16B16A16_FLOAT (0x084)");
+
+    // Scan emitted scratch batch for PBR SBE=5, PS BTI=11, all 5 new PS kernels & PIPE_CONTROL barriers
+    u32 cnt_sbe5        = 0;
+    u32 cnt_ps_pbr11    = 0;
+    u32 cnt_pc_hdr_bar  = 0;
+    bool saw_ps_pbr     = false;
+    bool saw_ps_bpre    = false;
+    bool saw_ps_bh      = false;
+    bool saw_ps_bv      = false;
+    bool saw_ps_tm      = false;
+    bool bad_align      = false;
+    u32 want_pc_mask    = GEN9_PC_CS_STALL | GEN9_PC_RT_FLUSH | GEN9_PC_TEX_INVAL;
+
+    for (u32 i = 0; i + 3 < ctx.last_batch_dwords; i++)
+    {
+        u32 dw = ctx.scratch_batch[i];
+        if (dw == GEN9_3DSTATE_SBE)
+        {
+            u32 nattrs = (ctx.scratch_batch[i + 1] >> 22) & 0x3F;
+            if (nattrs == 5)
+            {
+                cnt_sbe5++;
+            }
+        }
+        else if (dw == GEN9_3DSTATE_PS)
+        {
+            u32 ksp  = ctx.scratch_batch[i + 1];
+            u32 btic = (ctx.scratch_batch[i + 3] >> 18) & 0xFF;
+            u32 smpc = (ctx.scratch_batch[i + 3] >> 27) & 0x07;
+            if (btic == 11 && smpc == 1)
+            {
+                cnt_ps_pbr11++;
+            }
+            if (ksp == sh_pbr->ps_inst_off)
+            {
+                saw_ps_pbr = true;
+            }
+            if (ksp == sh_bpre->ps_inst_off)
+            {
+                saw_ps_bpre = true;
+            }
+            if (ksp == sh_bh->ps_inst_off)
+            {
+                saw_ps_bh = true;
+            }
+            if (ksp == sh_bv->ps_inst_off)
+            {
+                saw_ps_bv = true;
+            }
+            if (ksp == sh_tm->ps_inst_off)
+            {
+                saw_ps_tm = true;
+            }
+        }
+        else if (dw == GEN9_PIPE_CONTROL_CMD)
+        {
+            u32 flags = ctx.scratch_batch[i + 1];
+            if ((flags & want_pc_mask) == want_pc_mask)
+            {
+                cnt_pc_hdr_bar++;
+            }
+        }
+        else if (dw == GEN9_3DSTATE_BT_VS || dw == GEN9_3DSTATE_BT_PS || dw == GEN9_3DSTATE_SAMPLER_PS)
+        {
+            if ((ctx.scratch_batch[i + 1] & 0x1F) != 0)
+            {
+                bad_align = true;
+            }
+        }
+    }
+
+    _check(cnt_sbe5 >= 3, "p11: batch emits 3DSTATE_SBE with 5 attrs for all 3 PBR draws");
+    _check(cnt_ps_pbr11 >= 3, "p11: batch emits 3DSTATE_PS with 11 BTI entries & sampler count 1 for PBR draws");
+    _check(saw_ps_pbr && saw_ps_bpre && saw_ps_bh && saw_ps_bv && saw_ps_tm,
+           "p11: batch dispatches all 5 new EU PS kernels (PBR, Prefilter, BlurH, BlurV, ACES Tonemap)");
+    _check(cnt_pc_hdr_bar >= 5,
+           "p11: batch emits PIPE_CONTROL (CS_STALL|RT_FLUSH|TEX_INVAL) barriers across HDR/Bloom/Tonemap/Post");
+    _check(!bad_align, "p11: all PBR/HDR BTI and Sampler pointers strictly 32B-aligned");
+
+    // 6. Test bloom-disabled guard, Reinhard/None tonemap modes & repeated pipeline switching
+    gfx3d::pipeline_set_pass_enabled(&pipe, GFX3D_PASS_BLOOM_PREFILTER, false);
+    gfx3d::pipeline_set_pass_enabled(&pipe, GFX3D_PASS_BLOOM_BLUR_H, false);
+    gfx3d::pipeline_set_pass_enabled(&pipe, GFX3D_PASS_BLOOM_BLUR_V, false);
+    pipe.tonemap_mode = GFX3D_TONEMAP_REINHARD;
+    _check(gfx3d::execute_pipeline(&ctx, &pipe, &fp, (gfx3d::sw_ops_t *)(0)) &&
+           ctx.last_batch_valid == 1 && ctx.last_draw_calls == 11,
+           "p11: bloom-disabled guard + Reinhard tonemap succeeded cleanly (11 draws)");
+
+    pipe.tonemap_mode = GFX3D_TONEMAP_NONE;
+    _check(gfx3d::execute_pipeline(&ctx, &pipe, &fp, (gfx3d::sw_ops_t *)(0)) &&
+           ctx.last_batch_valid == 1,
+           "p11: Tonemap NONE mode succeeded cleanly");
+
+    // Repeated pipeline switches (SEA_PIPE_FULL_PBR <-> SEA_PIPE_PSX_FLAT) with slot release
+    gfx3d::pipeline_desc_t psx_pipe;
+    c::memset((u8 *)&psx_pipe, 0, sizeof(gfx3d::pipeline_desc_t));
+    psx_pipe.preset_id = SEA_PIPE_PSX_FLAT;
+    c::memset((u8 *)&pd, 0, sizeof(gfx3d::pass_desc_t));
+    pd.kind = GFX3D_PASS_CLEAR; pd.enabled = 1; pd.dst_slot = GFX3D_SLOT_LDR_A;
+    pd.src_slot_0 = GFX3D_SLOT_NONE; pd.src_slot_1 = GFX3D_SLOT_NONE; pd.clear_color = 0xFF101820;
+    gfx3d::pipeline_add_pass(&psx_pipe, &pd);
+    c::memset((u8 *)&pd, 0, sizeof(gfx3d::pass_desc_t));
+    pd.kind = GFX3D_PASS_OPAQUE; pd.enabled = 1; pd.dst_slot = GFX3D_SLOT_LDR_A;
+    pd.src_slot_0 = GFX3D_SLOT_NONE; pd.src_slot_1 = GFX3D_SLOT_NONE;
+    pd.shade_tier = GFX3D_SHADE_PSX_FLAT; pd.shader_id = 0xFFFFFFFF;
+    pd.flags = GFX3D_PF_DEPTH_TEST | GFX3D_PF_DEPTH_WRITE | GFX3D_PF_CULL_BACK;
+    gfx3d::pipeline_add_pass(&psx_pipe, &pd);
+    c::memset((u8 *)&pd, 0, sizeof(gfx3d::pass_desc_t));
+    pd.kind = GFX3D_PASS_PRESENT; pd.enabled = 1; pd.dst_slot = GFX3D_SLOT_SWAPCHAIN;
+    pd.src_slot_0 = GFX3D_SLOT_LDR_A; pd.src_slot_1 = GFX3D_SLOT_NONE;
+    gfx3d::pipeline_add_pass(&psx_pipe, &pd);
+
+    gfx3d::pipeline_set_pass_enabled(&pipe, GFX3D_PASS_BLOOM_PREFILTER, true);
+    gfx3d::pipeline_set_pass_enabled(&pipe, GFX3D_PASS_BLOOM_BLUR_H, true);
+    gfx3d::pipeline_set_pass_enabled(&pipe, GFX3D_PASS_BLOOM_BLUR_V, true);
+    pipe.tonemap_mode = GFX3D_TONEMAP_ACES;
+
+    bool switch_ok = true;
+    for (u32 cyc = 0; cyc < 3; cyc++)
+    {
+        gfx3d::release_slots(&ctx);
+        if (!gfx3d::execute_pipeline(&ctx, &psx_pipe, &fp, (gfx3d::sw_ops_t *)(0)) || ctx.last_batch_valid == 0)
+        {
+            switch_ok = false;
+        }
+        if (ctx.rt_slots[GFX3D_SLOT_HDR_COLOR].allocated != 0 || ctx.rt_slots[GFX3D_SLOT_BLOOM_A].allocated != 0)
+        {
+            switch_ok = false;
+        }
+        gfx3d::release_slots(&ctx);
+        if (!gfx3d::execute_pipeline(&ctx, &pipe, &fp, (gfx3d::sw_ops_t *)(0)) || ctx.last_batch_valid == 0)
+        {
+            switch_ok = false;
+        }
+        if (ctx.rt_slots[GFX3D_SLOT_HDR_COLOR].allocated == 0 || ctx.rt_slots[GFX3D_SLOT_BLOOM_A].allocated == 0)
+        {
+            switch_ok = false;
+        }
+    }
+    _check(switch_ok, "p11: repeated PSX_FLAT <-> FULL_PBR switching lazily allocates/releases HDR & Bloom slots cleanly");
+
+    // 7. Clean teardown with ZERO GGTT, ZERO PMM, and ZERO heap leaks
+    gpu::unmap(cv_sid);
+    c::canvas_destroy((u8 *)cv);
+    c::free((u8 *)t_alb.pixels);
+    c::free((u8 *)t_nrm.pixels);
+    c::free((u8 *)t_rgh.pixels);
+    c::free((u8 *)t_met.pixels);
+    c::free((u8 *)t_ao.pixels);
+    c::free((u8 *)t_emi.pixels);
+    gfx3d::ctx_shutdown(&ctx);
+    gpu::set_mode(prev_mode);
+
+    if (!gpu::is_hw_available())
+    {
+        u64 hfree1 = 0;
+        u64 hblk1  = 0;
+        c::heap_stats(&hfree1, &hblk1);
+        u64 mem1   = c::pmm_free_pages() * 4096 + hfree1;
+        _check(!gpu_3d::geo_is_inited(), "p11: ctx_shutdown released 8 MiB SIM-3D geo arena");
+        _check_eq((i64)gpu::ggtt_live_pages(), (i64)live0, "p11: zero GGTT page leaks");
+        _check_eq((i64)mem1, (i64)mem0, "p11: zero PMM + heap byte leaks");
+    }
+    _check(c::test_heap_check("p11_end") == 0, "p11: zero heap leaks across PBR/HDR/Bloom/Tonemap SIM-3D");
+}
+
 void _test_gpu_lifecycle_and_ops()
 {
-    _section("GPU LIFECYCLE, TOGGLE & 2D OPS");
+    _section("GPU LIFECYCLE, TOGGLE, 2D OPS & ZERO PMM LEAKS");
 
     gpu::shutdown();
     u64 free_before = c::pmm_free_pages();
 
     i32 hw = gpu::init();
+    gpu_3d::rcs_init();
     if (!gpu::is_hw_available())
     {
         // Standard QEMU / non-Gen9 software fallback path
@@ -110,15 +2446,18 @@ void _test_gpu_lifecycle_and_ops()
         for (u32 x = 0; x < stride; x++)
         {
             u32 want = (x < w) ? 0xFF112233 : 0xDEADBEEF;
-            if (b1[y * stride + x] != want) { ok_clear = false; }
+            if (b1[y * stride + x] != want)
+            {
+                ok_clear = false;
+            }
         }
     }
     _check(ok_clear, "gpu: clear fills [0..w) and preserves stride padding");
 
     // 2. Clipped fill_rect (negative start + right/bottom clipping + out-of-bounds)
-    gpu::fill_rect(s1, -4, -3, 10, 8, 0xFFAABBCC);      // clips to [0..6) x [0..5)
-    gpu::fill_rect(s1, 28, 20, 10, 10, 0xFF445566);     // clips to [28..32) x [20..24)
-    gpu::fill_rect(s1, 200, 200, 10, 10, 0xFFFFFFFF);   // completely out-of-bounds
+    gpu::fill_rect(s1, -4, -3, 10, 8, 0xFFAABBCC);
+    gpu::fill_rect(s1, 28, 20, 10, 10, 0xFF445566);
+    gpu::fill_rect(s1, 200, 200, 10, 10, 0xFFFFFFFF);
     gpu::sync();
     _check_hex((i64)b1[0 * stride + 0],  0xFFAABBCC, "gpu: fill_rect top-left clip interior");
     _check_hex((i64)b1[4 * stride + 5],  0xFFAABBCC, "gpu: fill_rect top-left clip corner");
@@ -130,7 +2469,7 @@ void _test_gpu_lifecycle_and_ops()
     // 3. Blit s1 -> s2 with clipping
     gpu::clear(s2, 0xFF000000);
     gpu::blit(s2, 5, 4, s1, 0, 0, 10, 8);
-    gpu::blit(s2, -2, -2, s1, 0, 0, 4, 4); // clips to dst (0,0) <- src (2,2), 2x2
+    gpu::blit(s2, -2, -2, s1, 0, 0, 4, 4);
     gpu::sync();
     _check_hex((i64)b2[4 * stride + 5],  0xFFAABBCC, "gpu: blit s1->s2 interior");
     _check_hex((i64)b2[8 * stride + 10], 0xFFAABBCC, "gpu: blit s1->s2 corner (5+5,4+4)");
@@ -153,7 +2492,10 @@ void _test_gpu_lifecycle_and_ops()
         for (u32 x = 0; x < 8; x++)
         {
             u32 want = 0xFF000000 | ((y + 1) << 16) | x;
-            if (b2[(y + 2) * stride + x] != want) { ok_ovl = false; }
+            if (b2[(y + 2) * stride + x] != want)
+            {
+                ok_ovl = false;
+            }
         }
     }
     _check(ok_ovl, "gpu: self-overlap blit (dy > sy) preserves rows");
@@ -163,12 +2505,12 @@ void _test_gpu_lifecycle_and_ops()
     c::free((u8 *)b1);
     c::free((u8 *)b2);
 
-    // Shutdown must release any DMA pages cleanly
+    // Shutdown must release all BCS + RCS DMA slabs cleanly with zero PMM leaks
     gpu::shutdown();
     u64 free_after = c::pmm_free_pages();
-    _check_eq((i64)free_after, (i64)free_before, "gpu: zero PMM page leak across init/shutdown");
+    _check_eq((i64)free_after, (i64)free_before, "gpu: zero PMM page leak across BCS+RCS init/shutdown");
 
-    // Verify pci_bar_size returns sane 32/64-bit sizes (guards against ~u32 -> 0xFFFFFFFF........ bug)
+    // Verify pci_bar_size returns sane 32/64-bit sizes
     pci_device_t *bga_dev = c::pci_find_vid_did(0x1234, 0x1111);
     if (bga_dev)
     {
@@ -176,6 +2518,27 @@ void _test_gpu_lifecycle_and_ops()
         _check(bga_sz >= 0x00800000 && bga_sz <= 0x10000000 && (bga_sz & (bga_sz - 1)) == 0,
                "gpu: pci_bar_size(BGA BAR0) is valid power-of-2 without upper-32b sign garbage");
     }
+
+    // Verify >4 GiB physical address mapping preserves high bits in GGTT range (T460 8 GB RAM)
+    u32 hi_pg = 0;
+    u32 hi_cnt = 0;
+    u64 hi_gaddr = gpu::ggtt_map_phys(0x0000000180001000, 8192, &hi_pg, &hi_cnt);
+    _check(hi_gaddr >= GPU_GGTT_SURF_BASE && hi_cnt == 2,
+           "gpu: ggtt_map_phys maps >4 GiB physical RAM cleanly above 16 MiB VBE guard");
+    gpu::ggtt_unmap_range(hi_pg, hi_cnt);
+
+    // Verify spotlight cone packing for type == 3 vs omni type == 1
+    gfx3d::frame_light_t slt;
+    c::memset((u8 *)&slt, 0, sizeof(gfx3d::frame_light_t));
+    slt.type     = 3;
+    slt.dir[2]   = -1.0f;
+    slt.spot_cos = 0.75f;
+    f32 sc4[4];
+    gfx3d::_pack_spot_cone(&slt, &sc4[0]);
+    _check(sc4[2] > 3.99f && sc4[3] < -2.99f, "gpu: _pack_spot_cone pre-scales spotlight cone accurately");
+    slt.type = 1;
+    gfx3d::_pack_spot_cone(&slt, &sc4[0]);
+    _check(sc4[0] == 0.0f && sc4[3] == 1.0f, "gpu: _pack_spot_cone returns (0,0,0,1) for omni point lights");
 
     // Verify TopBar GPU toggle widget compiled, installed, and removes cleanly
     _check(topbar::remove(&gpu_widget::widget) == 0, "gpu: TopBar widget compiled, installed, and removed cleanly");
@@ -185,6 +2548,15 @@ void _test_gpu_lifecycle_and_ops()
 }
 
 _test_gpu_packets();
+_test_gen9_3d_packets_and_tiley();
+_test_gen9_p07_packets_and_descriptors();
+_test_gen9_eu_isa_and_shaders();
+_test_gen9_p07_geo_arena_and_vbo_cache();
+_test_ggtt_coalescing();
+_test_gate2_banked_surf_state_and_tex_dedup();
+_test_gfx3d_pass_chain_and_dithering();
+_test_gen9_p08_hw_bringup_sim3d();
+_test_gen9_p11_pbr_hdr_bloom_sim3d();
 _test_gpu_lifecycle_and_ops();
 
 _mod_end();

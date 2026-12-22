@@ -1,0 +1,1263 @@
+/*************************************************************************************//*
+/
+/  Sea 3D Shared Skeletal Animation IR & CPU Linear Blend Skinning (namespace sea)
+/
+/  Plain-English Mental Model (ADR-05 / P14):
+/
+/    1. Bind Pose vs Inverse-Bind Matrix (skin_mat = world_joint * inv_bind):
+/       Every skinned vertex is stored in the mesh's rest ("bind") pose. Each joint j
+/       carries an inverse-bind matrix inv_bind[j] = inverse(world_bind_joint[j]) that
+/       maps a vertex from mesh bind space into joint j's local frame. During animation,
+/       we compute each joint's animated world_mats[j] in mesh-local space and form:
+/
+/           skin_mats[j] = world_mats[j] * inv_bind[j]
+/
+/       When every joint sits at its exact bind pose, world_mats[j] == world_bind_joint[j],
+/       so skin_mats[j] == Identity and every vertex remains unchanged.
+/
+/    2. Hierarchical Parent-to-Child Propagation:
+/       Each joint stores a parent index (-1 for root joints). Local TRS keyframes
+/       (position, quaternion rotation, scale) build local_mats[j] via mat4_f32_trs_quat().
+/       Ancestors are resolved before children (safely handling non-topological joint
+/       orderings and guarding cycles) via:
+/
+/           world_mats[j] = (parent >= 0) ? world_mats[parent] * local_mats[j] : local_mats[j]
+/
+/    3. 4-Weight Linear Blend Skinning (LBS):
+/       Each vertex references up to 4 joints j[0..3] (clamped strictly to [0..joint_count-1])
+/       with normalized 16-bit UNORM weights w[0..3] (w_f = w[k] / 65535.0, summing to 1.0):
+/
+/           M_skin = w0*skin_mats[j0] + w1*skin_mats[j1] + w2*skin_mats[j2] + w3*skin_mats[j3]
+/           p'     = M_skin * p
+/           n'     = normalize(M_skin_3x3 * n)
+/           t'.xyz = normalize(M_skin_3x3 * t.xyz),  t'.w = t.w   (bitangent handedness preserved)
+/
+/    4. Dual-Backend Parity (CPU-SW SMP vs Intel Gen9 HD 520 SIMD8 VS):
+/       Both backends consume the EXACT same sea::pose_t::skin_mats[0..joint_count-1]
+/       evaluated ONCE per visible skinned entity per frame in sea::render_prepare_frame:
+/         - CPU-SW: sea::skel_skin_tris_cpu() deforms bind-pose triangles into reusable
+/           scratch buffers on renderer_t (zero per-frame malloc/free, SMP-parallel for
+/           >= 128 triangles with bit-identical ST vs SMP output).
+/         - HD 520 Gen9 GPU: SIMD8 Vertex Shaders pack 8 vertices per EU thread, where
+/           each lane may reference DIFFERENT bone indices. Uniform SFID_DP_CONST OWord
+/           reads cannot perform per-lane indirect indexing, so pipeline.mosl packs
+/           skin_mats[0..127] into a 4x128 R32G32B32A32_FLOAT 2D texture (texel (row, j)
+/           holds affine row 0..2 of skin_mats[j]) at VS BTI 1, and _eu_vs_skin_lbs()
+/           gathers per-lane bone rows via SFID_SAMPLER ld_lz (msg_type = 0x1D).
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_SEA_SKEL
+#define MOSL_SEA_SKEL
+
+#include "/lib/c/all.mosl"
+#include "/lib/math.mosl"
+#include "/lib/gfx/vec.mosl"
+#include "/lib/gfx/mat4.mosl"
+#include "/lib/gfx/quat.mosl"
+#include "/lib/sea/mesh.mosl"
+
+#define SEA_MAX_JOINTS          128
+#define SEA_JOINT_NAME_MAX      32
+#define SEA_CLIP_NAME_MAX       48
+#define SEA_POSE_SLOT_NONE      0xFFFFFFFF
+
+#define SEA_ANIM_PATH_POS       0
+#define SEA_ANIM_PATH_ROT       1
+#define SEA_ANIM_PATH_SCALE     2
+
+/* Blueprint aliases for P15 (.glb) & P16 (.fbx) importers */
+#define SEA_ANIM_TARGET_POS     0
+#define SEA_ANIM_TARGET_ROT     1
+#define SEA_ANIM_TARGET_SCL     2
+
+#define SEA_ANIM_INTERP_STEP    0
+#define SEA_ANIM_INTERP_LINEAR  1
+
+#define SEA_SKEL_SMP_MAX_CPUS   16
+
+namespace sea
+{
+
+struct joint_t {
+    u8         name[SEA_JOINT_NAME_MAX];
+    i16        parent;              /* -1 for root joint */
+    u16        _pad;
+    vec3_f32_t bind_pos;
+    quat_f32_t bind_rot;
+    vec3_f32_t bind_scale;
+    mat4_f32_t inv_bind;            /* inverse bind-pose matrix (column-major) */
+};
+
+struct skeleton_t {
+    joint_t *joints;
+    u32      joint_count;           /* 1 .. SEA_MAX_JOINTS (128) */
+    u32      _pad;
+};
+
+struct anim_channel_t {
+    u16  joint_idx;
+    u8   target;                    /* SEA_ANIM_PATH_POS / ROT / SCALE */
+    u8   interp;                    /* SEA_ANIM_INTERP_STEP / LINEAR */
+    u32  key_count;
+    f32 *times;                     /* ascending keyframe timestamps (seconds) */
+    f32 *values;                    /* 3 floats/key (POS/SCALE) or 4 floats/key (ROT xyzw) */
+};
+
+struct anim_clip_t {
+    u8              name[SEA_CLIP_NAME_MAX];
+    f32             duration;
+    u32             channel_count;
+    anim_channel_t *channels;
+};
+
+/* ABI-PINNED PREFIX: lib/gpu/pipeline.mosl mirrors joint_count (@0), dirty_seq (@4),
+ * and skin_mats[SEA_MAX_JOINTS] (@8) via gfx3d::_raw_pose_t without including skel.mosl. */
+struct pose_t {
+    u32        joint_count;
+    u32        dirty_seq;
+    mat4_f32_t skin_mats[SEA_MAX_JOINTS];   /* world_mats[j] * inv_bind[j] */
+    mat4_f32_t world_mats[SEA_MAX_JOINTS];  /* hierarchical joint-to-mesh-local */
+    mat4_f32_t local_mats[SEA_MAX_JOINTS];  /* animated local TRS */
+};
+
+/* ---- Internal String & Affine Matrix Helpers ---- */
+
+void _skel_copy_str(u8 *dst, u32 cap, u8 *src)
+{
+    if (!dst || cap == 0)
+    {
+        return;
+    }
+    c::memset(dst, 0, cap);
+    if (src && src[0] != 0)
+    {
+        c::strncpy(dst, src, cap - 1);
+    }
+}
+
+/* Invert an affine 4x4 column-major matrix (bottom row [0, 0, 0, 1]) into out.
+ * Falls back to identity if the upper-left 3x3 determinant is near-singular. */
+bool _skel_invert_affine(mat4_f32_t *out, mat4_f32_t *src)
+{
+    if (!out)
+    {
+        return false;
+    }
+    mat4_f32_identity(out);
+    if (!src)
+    {
+        return false;
+    }
+
+    f32 a00 = src->m[0]; f32 a01 = src->m[4]; f32 a02 = src->m[8];
+    f32 a10 = src->m[1]; f32 a11 = src->m[5]; f32 a12 = src->m[9];
+    f32 a20 = src->m[2]; f32 a21 = src->m[6]; f32 a22 = src->m[10];
+
+    f32 c00 =  (a11 * a22 - a12 * a21);
+    f32 c01 = -(a10 * a22 - a12 * a20);
+    f32 c02 =  (a10 * a21 - a11 * a20);
+
+    f32 c10 = -(a01 * a22 - a02 * a21);
+    f32 c11 =  (a00 * a22 - a02 * a20);
+    f32 c12 = -(a00 * a21 - a01 * a20);
+
+    f32 c20 =  (a01 * a12 - a02 * a11);
+    f32 c21 = -(a00 * a12 - a02 * a10);
+    f32 c22 =  (a00 * a11 - a01 * a10);
+
+    f32 det = a00 * c00 + a01 * c01 + a02 * c02;
+    if (abs_f32(det) <= 1.0e-8f)
+    {
+        return false;
+    }
+
+    f32 inv_det = 1.0f / det;
+    /* Upper-left 3x3 inverse = adjugate(A) / det = transpose(cofactor(A)) / det */
+    f32 r00 = c00 * inv_det; f32 r01 = c10 * inv_det; f32 r02 = c20 * inv_det;
+    f32 r10 = c01 * inv_det; f32 r11 = c11 * inv_det; f32 r12 = c21 * inv_det;
+    f32 r20 = c02 * inv_det; f32 r21 = c12 * inv_det; f32 r22 = c22 * inv_det;
+
+    f32 tx = src->m[12];
+    f32 ty = src->m[13];
+    f32 tz = src->m[14];
+
+    out->m[0]  = r00; out->m[4]  = r01; out->m[8]  = r02;
+    out->m[1]  = r10; out->m[5]  = r11; out->m[9]  = r12;
+    out->m[2]  = r20; out->m[6]  = r21; out->m[10] = r22;
+    out->m[3]  = 0.0f; out->m[7] = 0.0f; out->m[11] = 0.0f;
+    out->m[12] = -(r00 * tx + r01 * ty + r02 * tz);
+    out->m[13] = -(r10 * tx + r11 * ty + r12 * tz);
+    out->m[14] = -(r20 * tx + r21 * ty + r22 * tz);
+    out->m[15] = 1.0f;
+    return true;
+}
+
+/* ---- Skeleton, Clip & Pose Lifecycle Constructors / Destructors / Deep Cloners ---- */
+
+//# Allocate a skeleton_t with joint_count joints initialized to identity bind pose & parent = -1.
+skeleton_t *skel_new(u32 joint_count)
+{
+    if (joint_count == 0 || joint_count > SEA_MAX_JOINTS)
+    {
+        return (skeleton_t *)(0);
+    }
+
+    skeleton_t *sk = (skeleton_t *)c::calloc(1, sizeof(skeleton_t));
+    if (!sk)
+    {
+        return (skeleton_t *)(0);
+    }
+
+    sk->joints = (joint_t *)c::calloc((u64)joint_count, sizeof(joint_t));
+    if (!sk->joints)
+    {
+        c::free((u8 *)sk);
+        return (skeleton_t *)(0);
+    }
+
+    sk->joint_count = joint_count;
+    for (u32 i = 0; i < joint_count; i++)
+    {
+        joint_t *j = &sk->joints[i];
+        j->parent     = -1;
+        j->bind_pos   = vec3_f32(0.0f, 0.0f, 0.0f);
+        j->bind_rot   = quat_f32_identity();
+        j->bind_scale = vec3_f32(1.0f, 1.0f, 1.0f);
+        mat4_f32_identity(&j->inv_bind);
+        c::snprintf(&j->name[0], SEA_JOINT_NAME_MAX, "joint_%u", (u64)i);
+    }
+    return sk;
+}
+
+//# Free a heap-allocated skeleton_t and its joint array.
+void skel_free(skeleton_t *sk)
+{
+    if (!sk)
+    {
+        return;
+    }
+    if (sk->joints != (joint_t *)(0))
+    {
+        c::free((u8 *)sk->joints);
+        sk->joints = (joint_t *)(0);
+    }
+    sk->joint_count = 0;
+    c::free((u8 *)sk);
+}
+
+//# Deep-clone a skeleton_t (returns NULL on NULL input or OOM).
+skeleton_t *skel_clone(skeleton_t *src)
+{
+    if (!src || src->joint_count == 0 || src->joint_count > SEA_MAX_JOINTS || !src->joints)
+    {
+        return (skeleton_t *)(0);
+    }
+
+    skeleton_t *dst = (skeleton_t *)c::calloc(1, sizeof(skeleton_t));
+    if (!dst)
+    {
+        return (skeleton_t *)(0);
+    }
+
+    u64 bytes = (u64)src->joint_count * sizeof(joint_t);
+    dst->joints = (joint_t *)c::malloc(bytes);
+    if (!dst->joints)
+    {
+        c::free((u8 *)dst);
+        return (skeleton_t *)(0);
+    }
+
+    c::memcpy((u8 *)dst->joints, (u8 *)src->joints, bytes);
+    dst->joint_count = src->joint_count;
+    return dst;
+}
+
+//# Compute each joint's inv_bind matrix directly from its hierarchical bind_pos/bind_rot/bind_scale.
+void skel_compute_inv_bind(skeleton_t *sk)
+{
+    if (!sk || !sk->joints || sk->joint_count == 0)
+    {
+        return;
+    }
+    u32 jc = (sk->joint_count <= SEA_MAX_JOINTS) ? sk->joint_count : SEA_MAX_JOINTS;
+
+    mat4_f32_t *locals = (mat4_f32_t *)c::malloc((u64)jc * sizeof(mat4_f32_t));
+    mat4_f32_t *worlds = (mat4_f32_t *)c::malloc((u64)jc * sizeof(mat4_f32_t));
+    if (!locals || !worlds)
+    {
+        if (locals)
+        {
+            c::free((u8 *)locals);
+        }
+        if (worlds)
+        {
+            c::free((u8 *)worlds);
+        }
+        return;
+    }
+
+    for (u32 i = 0; i < jc; i++)
+    {
+        joint_t *j = &sk->joints[i];
+        mat4_f32_trs_quat(&locals[i], j->bind_pos, j->bind_rot, j->bind_scale);
+    }
+
+    u8 state[SEA_MAX_JOINTS];
+    u8 chain[SEA_MAX_JOINTS];
+    c::memset(&state[0], 0, SEA_MAX_JOINTS);
+
+    for (u32 i = 0; i < jc; i++)
+    {
+        if (state[i] == 2)
+        {
+            continue;
+        }
+        u32 depth = 0;
+        i32 cur   = (i32)i;
+        while (cur >= 0 && cur < (i32)jc && state[cur] == 0 && depth < jc)
+        {
+            state[cur]     = 1;
+            chain[depth++] = (u8)cur;
+            cur = (i32)sk->joints[cur].parent;
+        }
+        while (depth > 0)
+        {
+            u32 idx = (u32)chain[--depth];
+            i32 par = (i32)sk->joints[idx].parent;
+            if (par >= 0 && par < (i32)jc && state[par] == 2)
+            {
+                mat4_f32_mul(&worlds[idx], &worlds[par], &locals[idx]);
+            }
+            else
+            {
+                worlds[idx] = locals[idx];
+            }
+            state[idx] = 2;
+        }
+    }
+
+    for (u32 i = 0; i < jc; i++)
+    {
+        _skel_invert_affine(&sk->joints[i].inv_bind, &worlds[i]);
+    }
+
+    c::free((u8 *)locals);
+    c::free((u8 *)worlds);
+}
+
+//# Allocate keyframe times & values arrays on one anim_channel_t.
+bool anim_channel_alloc(anim_channel_t *ch, u16 joint_idx, u8 target, u8 interp, u32 key_count)
+{
+    if (!ch || key_count == 0)
+    {
+        return false;
+    }
+
+    u32 stride = (target == SEA_ANIM_PATH_ROT) ? 4 : 3;
+    f32 *t_buf = (f32 *)c::calloc((u64)key_count, 4);
+    f32 *v_buf = (f32 *)c::calloc((u64)key_count * (u64)stride, 4);
+    if (!t_buf || !v_buf)
+    {
+        if (t_buf)
+        {
+            c::free((u8 *)t_buf);
+        }
+        if (v_buf)
+        {
+            c::free((u8 *)v_buf);
+        }
+        return false;
+    }
+
+    ch->joint_idx = joint_idx;
+    ch->target    = target;
+    ch->interp    = interp;
+    ch->key_count = key_count;
+    ch->times     = t_buf;
+    ch->values    = v_buf;
+    return true;
+}
+
+//# Initialize one anim_clip_t and allocate its channel array.
+bool anim_clip_init(anim_clip_t *clip, u8 *name, f32 duration, u32 channel_count)
+{
+    if (!clip)
+    {
+        return false;
+    }
+    c::memset((u8 *)clip, 0, sizeof(anim_clip_t));
+    _skel_copy_str(&clip->name[0], SEA_CLIP_NAME_MAX, name ? name : "clip");
+    clip->duration      = (duration > 0.0f) ? duration : 0.0f;
+    clip->channel_count = 0;
+    clip->channels      = (anim_channel_t *)(0);
+
+    if (channel_count > 0)
+    {
+        clip->channels = (anim_channel_t *)c::calloc((u64)channel_count, sizeof(anim_channel_t));
+        if (!clip->channels)
+        {
+            return false;
+        }
+        clip->channel_count = channel_count;
+    }
+    return true;
+}
+
+//# Release all heap payloads owned by a single anim_clip_t (without freeing the struct itself).
+void anim_clip_clear(anim_clip_t *clip)
+{
+    if (!clip)
+    {
+        return;
+    }
+    if (clip->channels != (anim_channel_t *)(0))
+    {
+        for (u32 i = 0; i < clip->channel_count; i++)
+        {
+            anim_channel_t *ch = &clip->channels[i];
+            if (ch->times != (f32 *)(0))
+            {
+                c::free((u8 *)ch->times);
+                ch->times = (f32 *)(0);
+            }
+            if (ch->values != (f32 *)(0))
+            {
+                c::free((u8 *)ch->values);
+                ch->values = (f32 *)(0);
+            }
+            ch->key_count = 0;
+        }
+        c::free((u8 *)clip->channels);
+        clip->channels = (anim_channel_t *)(0);
+    }
+    clip->channel_count = 0;
+    clip->duration      = 0.0f;
+}
+
+//# Free a heap-allocated array of clip_count anim_clip_t records and all nested channel buffers.
+void anim_clip_free(anim_clip_t *clips, u32 clip_count)
+{
+    if (!clips)
+    {
+        return;
+    }
+    for (u32 i = 0; i < clip_count; i++)
+    {
+        anim_clip_clear(&clips[i]);
+    }
+    c::free((u8 *)clips);
+}
+
+//# Deep-clone an array of clip_count anim_clip_t records (with full OOM rollback).
+anim_clip_t *anim_clip_clone(anim_clip_t *src, u32 clip_count)
+{
+    if (!src || clip_count == 0)
+    {
+        return (anim_clip_t *)(0);
+    }
+
+    anim_clip_t *dst = (anim_clip_t *)c::calloc((u64)clip_count, sizeof(anim_clip_t));
+    if (!dst)
+    {
+        return (anim_clip_t *)(0);
+    }
+
+    for (u32 ci = 0; ci < clip_count; ci++)
+    {
+        anim_clip_t *sc = &src[ci];
+        anim_clip_t *dc = &dst[ci];
+        if (!anim_clip_init(dc, &sc->name[0], sc->duration, sc->channel_count))
+        {
+            anim_clip_free(dst, clip_count);
+            return (anim_clip_t *)(0);
+        }
+        for (u32 chi = 0; chi < sc->channel_count; chi++)
+        {
+            anim_channel_t *sch = &sc->channels[chi];
+            anim_channel_t *dch = &dc->channels[chi];
+            if (sch->key_count == 0 || !sch->times || !sch->values)
+            {
+                continue;
+            }
+            if (!anim_channel_alloc(dch, sch->joint_idx, sch->target, sch->interp, sch->key_count))
+            {
+                anim_clip_free(dst, clip_count);
+                return (anim_clip_t *)(0);
+            }
+            u32 stride = (sch->target == SEA_ANIM_PATH_ROT) ? 4 : 3;
+            c::memcpy((u8 *)dch->times,  (u8 *)sch->times,  (u64)sch->key_count * 4);
+            c::memcpy((u8 *)dch->values, (u8 *)sch->values, (u64)sch->key_count * (u64)stride * 4);
+        }
+    }
+    return dst;
+}
+
+//# Allocate a heap-owned pose_t initialized to identity matrices.
+pose_t *pose_new()
+{
+    pose_t *p = (pose_t *)c::calloc(1, sizeof(pose_t));
+    if (!p)
+    {
+        return (pose_t *)(0);
+    }
+    p->joint_count = 0;
+    p->dirty_seq   = 1;
+    mat4_f32_identity(&p->skin_mats[0]);
+    mat4_f32_identity(&p->world_mats[0]);
+    mat4_f32_identity(&p->local_mats[0]);
+    return p;
+}
+
+//# Free a heap-owned pose_t.
+void pose_free(pose_t *p)
+{
+    if (!p)
+    {
+        return;
+    }
+    c::free((u8 *)p);
+}
+
+/* ---- mesh_ext_t Lifecycle Callbacks & Attachment Helpers ---- */
+
+void _mesh_skel_free_cb(u8 *ext_raw)
+{
+    mesh_ext_t *e = (mesh_ext_t *)ext_raw;
+    if (!e)
+    {
+        return;
+    }
+    if (e->skeleton != (u8 *)(0))
+    {
+        skel_free((skeleton_t *)e->skeleton);
+        e->skeleton = (u8 *)(0);
+    }
+    if (e->clips != (u8 *)(0))
+    {
+        anim_clip_free((anim_clip_t *)e->clips, e->clip_count);
+        e->clips = (u8 *)(0);
+    }
+    e->clip_count = 0;
+}
+
+void _mesh_skel_clone_cb(u8 *dst_ext_raw, u8 *src_ext_raw)
+{
+    mesh_ext_t *dst = (mesh_ext_t *)dst_ext_raw;
+    mesh_ext_t *src = (mesh_ext_t *)src_ext_raw;
+    if (!dst || !src)
+    {
+        return;
+    }
+
+    dst->skeleton      = (u8 *)(0);
+    dst->clips         = (u8 *)(0);
+    dst->clip_count    = 0;
+    dst->skel_free_fn  = (u8 *)&_mesh_skel_free_cb;
+    dst->skel_clone_fn = (u8 *)&_mesh_skel_clone_cb;
+
+    if (src->skeleton != (u8 *)(0))
+    {
+        skeleton_t *cloned_sk = skel_clone((skeleton_t *)src->skeleton);
+        dst->skeleton = (u8 *)cloned_sk;
+    }
+    if (src->clips != (u8 *)(0) && src->clip_count > 0)
+    {
+        anim_clip_t *cloned_cl = anim_clip_clone((anim_clip_t *)src->clips, src->clip_count);
+        if (cloned_cl != (anim_clip_t *)(0))
+        {
+            dst->clips      = (u8 *)cloned_cl;
+            dst->clip_count = src->clip_count;
+        }
+    }
+}
+
+//# Attach ownership of a heap skeleton_t onto m->ext and wire mesh_free / mesh_copy_into hooks.
+bool mesh_attach_skeleton(mesh_t *m, skeleton_t *sk)
+{
+    if (!m)
+    {
+        return false;
+    }
+    mesh_ext_t *e = mesh_ensure_ext(m);
+    if (!e)
+    {
+        return false;
+    }
+    if (e->skeleton != (u8 *)(0) && e->skeleton != (u8 *)sk)
+    {
+        skel_free((skeleton_t *)e->skeleton);
+    }
+    e->skeleton      = (u8 *)sk;
+    e->skel_free_fn  = (u8 *)&_mesh_skel_free_cb;
+    e->skel_clone_fn = (u8 *)&_mesh_skel_clone_cb;
+    mesh_bump_version(m);
+    return true;
+}
+
+//# Attach ownership of a heap anim_clip_t array onto m->ext and wire mesh_free / mesh_copy_into hooks.
+bool mesh_attach_clips(mesh_t *m, anim_clip_t *clips, u32 clip_count)
+{
+    if (!m)
+    {
+        return false;
+    }
+    mesh_ext_t *e = mesh_ensure_ext(m);
+    if (!e)
+    {
+        return false;
+    }
+    if (e->clips != (u8 *)(0) && e->clips != (u8 *)clips)
+    {
+        anim_clip_free((anim_clip_t *)e->clips, e->clip_count);
+    }
+    e->clips         = (u8 *)clips;
+    e->clip_count    = (clips != (anim_clip_t *)(0)) ? clip_count : 0;
+    e->skel_free_fn  = (u8 *)&_mesh_skel_free_cb;
+    e->skel_clone_fn = (u8 *)&_mesh_skel_clone_cb;
+    return true;
+}
+
+//# Return typed skeleton_t * attached to m (or NULL if rigid).
+skeleton_t *mesh_get_skeleton(mesh_t *m)
+{
+    if (!m || !m->ext || !m->ext->skeleton)
+    {
+        return (skeleton_t *)(0);
+    }
+    return (skeleton_t *)m->ext->skeleton;
+}
+
+//# Return typed anim_clip_t * at clip_idx on m (or NULL if absent/out of range).
+anim_clip_t *mesh_get_clip(mesh_t *m, u32 clip_idx)
+{
+    if (!m || !m->ext || !m->ext->clips || clip_idx >= m->ext->clip_count)
+    {
+        return (anim_clip_t *)(0);
+    }
+    anim_clip_t *arr = (anim_clip_t *)m->ext->clips;
+    return &arr[clip_idx];
+}
+
+//# Ensure m->ext->tri_skin is allocated for m->tri_cap triangles (initialized to joint 0, weight 65535).
+tri_skin_t *mesh_ensure_skin(mesh_t *m)
+{
+    if (!m)
+    {
+        return (tri_skin_t *)(0);
+    }
+    mesh_ext_t *e = mesh_ensure_ext(m);
+    if (!e)
+    {
+        return (tri_skin_t *)(0);
+    }
+    if (e->tri_skin != (tri_skin_t *)(0))
+    {
+        return e->tri_skin;
+    }
+    u32 cap = (m->tri_cap > 0) ? m->tri_cap : ((m->tri_count > 0) ? m->tri_count : 16);
+    tri_skin_t *ts = (tri_skin_t *)c::calloc((u64)cap, sizeof(tri_skin_t));
+    if (!ts)
+    {
+        return (tri_skin_t *)(0);
+    }
+    for (u32 i = 0; i < cap; i++)
+    {
+        ts[i].s0.w[0] = 65535;
+        ts[i].s1.w[0] = 65535;
+        ts[i].s2.w[0] = 65535;
+    }
+    e->tri_skin = ts;
+    mesh_bump_version(m);
+    return ts;
+}
+
+//# Clamp all 4 joint indices strictly to [0..joint_count-1] and normalize u16 weights to sum 65535.
+void vert_skin_normalize(vert_skin_t *vs, u32 joint_count)
+{
+    if (!vs)
+    {
+        return;
+    }
+    u32 max_j = (joint_count > 0 && joint_count <= SEA_MAX_JOINTS) ? joint_count : 1;
+
+    u32 sum = 0;
+    u32 max_idx = 0;
+    u32 max_w   = 0;
+    for (u32 k = 0; k < 4; k++)
+    {
+        if ((u32)vs->j[k] >= max_j)
+        {
+            vs->j[k] = 0;
+        }
+        u32 wk = (u32)vs->w[k];
+        sum += wk;
+        if (wk >= max_w)
+        {
+            max_w   = wk;
+            max_idx = k;
+        }
+    }
+
+    if (sum == 0)
+    {
+        vs->j[0] = 0; vs->j[1] = 0; vs->j[2] = 0; vs->j[3] = 0;
+        vs->w[0] = 65535; vs->w[1] = 0; vs->w[2] = 0; vs->w[3] = 0;
+        return;
+    }
+    if (sum == 65535)
+    {
+        return;
+    }
+
+    u32 new_sum = 0;
+    for (u32 k = 0; k < 4; k++)
+    {
+        u32 nw = (u32)(((u64)vs->w[k] * 65535 + (u64)(sum >> 1)) / (u64)sum);
+        if (nw > 65535)
+        {
+            nw = 65535;
+        }
+        vs->w[k] = (u16)nw;
+        new_sum += nw;
+    }
+    if (new_sum < 65535)
+    {
+        vs->w[max_idx] = (u16)((u32)vs->w[max_idx] + (65535 - new_sum));
+    }
+    else if (new_sum > 65535)
+    {
+        u32 excess = new_sum - 65535;
+        if ((u32)vs->w[max_idx] >= excess)
+        {
+            vs->w[max_idx] = (u16)((u32)vs->w[max_idx] - excess);
+        }
+    }
+}
+
+/* ---- Hierarchical Keyframe Pose Evaluation ---- */
+
+void _skel_sample_channel(anim_channel_t *ch, f32 t,
+                          vec3_f32_t *io_pos, quat_f32_t *io_rot, vec3_f32_t *io_scl)
+{
+    if (!ch || ch->key_count == 0 || !ch->times || !ch->values)
+    {
+        return;
+    }
+
+    u32 n   = ch->key_count;
+    u32 k0  = 0;
+    u32 k1  = 0;
+    f32 alp = 0.0f;
+
+    if (n == 1 || t <= ch->times[0])
+    {
+        k0  = 0;
+        k1  = 0;
+        alp = 0.0f;
+    }
+    else if (t >= ch->times[n - 1])
+    {
+        k0  = n - 1;
+        k1  = n - 1;
+        alp = 0.0f;
+    }
+    else
+    {
+        u32 lo = 0;
+        u32 hi = n - 1;
+        while (hi - lo > 1)
+        {
+            u32 mid = (lo + hi) >> 1;
+            if (ch->times[mid] <= t)
+            {
+                lo = mid;
+            }
+            else
+            {
+                hi = mid;
+            }
+        }
+        k0 = lo;
+        k1 = hi;
+        if (ch->interp == SEA_ANIM_INTERP_STEP)
+        {
+            k1  = k0;
+            alp = 0.0f;
+        }
+        else
+        {
+            f32 dt = ch->times[k1] - ch->times[k0];
+            alp    = (dt > 1.0e-6f) ? clamp_f32((t - ch->times[k0]) / dt, 0.0f, 1.0f) : 0.0f;
+        }
+    }
+
+    if (ch->target == SEA_ANIM_PATH_POS)
+    {
+        f32 *a = &ch->values[k0 * 3];
+        f32 *b = &ch->values[k1 * 3];
+        vec3_f32_t va = vec3_f32(a[0], a[1], a[2]);
+        vec3_f32_t vb = vec3_f32(b[0], b[1], b[2]);
+        *io_pos = (k0 == k1) ? va : vec3_f32_lerp(va, vb, alp);
+    }
+    else if (ch->target == SEA_ANIM_PATH_SCALE)
+    {
+        f32 *a = &ch->values[k0 * 3];
+        f32 *b = &ch->values[k1 * 3];
+        vec3_f32_t va = vec3_f32(a[0], a[1], a[2]);
+        vec3_f32_t vb = vec3_f32(b[0], b[1], b[2]);
+        *io_scl = (k0 == k1) ? va : vec3_f32_lerp(va, vb, alp);
+    }
+    else if (ch->target == SEA_ANIM_PATH_ROT)
+    {
+        f32 *a = &ch->values[k0 * 4];
+        f32 *b = &ch->values[k1 * 4];
+        quat_f32_t qa = quat_f32_norm(quat_f32(a[0], a[1], a[2], a[3]));
+        quat_f32_t qb = quat_f32_norm(quat_f32(b[0], b[1], b[2], b[3]));
+        *io_rot = (k0 == k1) ? qa : quat_f32_slerp(qa, qb, alp);
+    }
+}
+
+//# Evaluate an animation clip (or bind pose when clip == NULL) into out_pose->local/world/skin_mats.
+void skel_eval_clip(skeleton_t *sk, anim_clip_t *clip, f32 time_sec, bool loop, pose_t *out_pose)
+{
+    if (!sk || !sk->joints || !out_pose || sk->joint_count == 0)
+    {
+        return;
+    }
+
+    u32 jc = (sk->joint_count <= SEA_MAX_JOINTS) ? sk->joint_count : SEA_MAX_JOINTS;
+
+    vec3_f32_t jpos[SEA_MAX_JOINTS];
+    quat_f32_t jrot[SEA_MAX_JOINTS];
+    vec3_f32_t jscl[SEA_MAX_JOINTS];
+
+    for (u32 j = 0; j < jc; j++)
+    {
+        jpos[j] = sk->joints[j].bind_pos;
+        jrot[j] = sk->joints[j].bind_rot;
+        jscl[j] = sk->joints[j].bind_scale;
+    }
+
+    if (clip != (anim_clip_t *)(0) && clip->channels != (anim_channel_t *)(0) && clip->channel_count > 0)
+    {
+        f32 t = time_sec;
+        if (clip->duration > 1.0e-6f)
+        {
+            if (loop)
+            {
+                f32 cyc = floor_f32(t / clip->duration);
+                t = t - cyc * clip->duration;
+                if (t < 0.0f)
+                {
+                    t = t + clip->duration;
+                }
+            }
+            else
+            {
+                t = clamp_f32(t, 0.0f, clip->duration);
+            }
+        }
+        else
+        {
+            t = 0.0f;
+        }
+
+        for (u32 ci = 0; ci < clip->channel_count; ci++)
+        {
+            anim_channel_t *ch = &clip->channels[ci];
+            if ((u32)ch->joint_idx >= jc)
+            {
+                continue;
+            }
+            u32 ji = (u32)ch->joint_idx;
+            _skel_sample_channel(ch, t, &jpos[ji], &jrot[ji], &jscl[ji]);
+        }
+    }
+
+    for (u32 j = 0; j < jc; j++)
+    {
+        mat4_f32_trs_quat(&out_pose->local_mats[j], jpos[j], jrot[j], jscl[j]);
+    }
+
+    /* Non-recursive O(N) parent-before-child resolution (safe for arbitrary joint order & cycles) */
+    u8 state[SEA_MAX_JOINTS];
+    u8 chain[SEA_MAX_JOINTS];
+    c::memset(&state[0], 0, SEA_MAX_JOINTS);
+
+    for (u32 j = 0; j < jc; j++)
+    {
+        if (state[j] == 2)
+        {
+            continue;
+        }
+        u32 depth = 0;
+        i32 cur   = (i32)j;
+        while (cur >= 0 && cur < (i32)jc && state[cur] == 0 && depth < jc)
+        {
+            state[cur]     = 1;
+            chain[depth++] = (u8)cur;
+            cur = (i32)sk->joints[cur].parent;
+        }
+        while (depth > 0)
+        {
+            u32 idx = (u32)chain[--depth];
+            i32 par = (i32)sk->joints[idx].parent;
+            if (par >= 0 && par < (i32)jc && state[par] == 2)
+            {
+                mat4_f32_mul(&out_pose->world_mats[idx], &out_pose->world_mats[par], &out_pose->local_mats[idx]);
+            }
+            else
+            {
+                out_pose->world_mats[idx] = out_pose->local_mats[idx];
+            }
+            state[idx] = 2;
+        }
+    }
+
+    for (u32 j = 0; j < jc; j++)
+    {
+        mat4_f32_mul(&out_pose->skin_mats[j], &out_pose->world_mats[j], &sk->joints[j].inv_bind);
+    }
+
+    out_pose->joint_count = jc;
+    out_pose->dirty_seq++;
+    if (out_pose->dirty_seq == 0)
+    {
+        out_pose->dirty_seq = 1;
+    }
+}
+
+//# Evaluate skeleton bind pose into out_pose (skin_mats == Identity when inv_bind matches bind pose).
+void skel_eval_bind_pose(skeleton_t *sk, pose_t *out_pose)
+{
+    skel_eval_clip(sk, (anim_clip_t *)(0), 0.0f, false, out_pose);
+}
+
+/* ---- CPU-SW 4-Bone Linear Blend Skinning (Zero-Alloc Scratch + SMP Parallel) ---- */
+
+struct _skel_skin_job_t {
+    tri_t      *src_tris;
+    tri_norm_t *src_norms;
+    tri_tan_t  *src_tans;
+    tri_skin_t *src_skin;
+    pose_t     *pose;
+    tri_t      *out_tris;
+    tri_norm_t *out_norms;
+    tri_tan_t  *out_tans;
+    u32         src_base;
+    u32         i_start;
+    u32         i_end;
+    u32         joint_count;
+};
+
+/* Skin one vertex (position + optional smooth normal + optional tangent XYZ, preserving tw).
+ * Stack usage is tiny (< 160 bytes) so SMP AP workers stay well under 2 KiB stack. */
+void _skel_skin_vertex(mat4_f32_t *skin_mats, u32 jc, vert_skin_t *vs,
+                       vec3_f32_t in_p, vec3_f32_t *out_p,
+                       bool do_norm, vec3_f32_t in_n, vec3_f32_t *out_n,
+                       bool do_tan, f32 in_tx, f32 in_ty, f32 in_tz,
+                       f32 *out_tx, f32 *out_ty, f32 *out_tz)
+{
+    u32 j0 = (u32)vs->j[0]; if (j0 >= jc) { j0 = 0; }
+    u32 j1 = (u32)vs->j[1]; if (j1 >= jc) { j1 = 0; }
+    u32 j2 = (u32)vs->j[2]; if (j2 >= jc) { j2 = 0; }
+    u32 j3 = (u32)vs->j[3]; if (j3 >= jc) { j3 = 0; }
+
+    u32 w0u = (u32)vs->w[0];
+    u32 w1u = (u32)vs->w[1];
+    u32 w2u = (u32)vs->w[2];
+    u32 w3u = (u32)vs->w[3];
+    u32 wsum = w0u + w1u + w2u + w3u;
+
+    f32 b00; f32 b01; f32 b02; f32 b03;
+    f32 b10; f32 b11; f32 b12; f32 b13;
+    f32 b20; f32 b21; f32 b22; f32 b23;
+
+    if (wsum == 0 || (w1u == 0 && w2u == 0 && w3u == 0))
+    {
+        /* Fast single-bone rigid path (zero blend multiplies) */
+        f32 *m0 = &skin_mats[j0].m[0];
+        b00 = m0[0]; b01 = m0[4]; b02 = m0[8];  b03 = m0[12];
+        b10 = m0[1]; b11 = m0[5]; b12 = m0[9];  b13 = m0[13];
+        b20 = m0[2]; b21 = m0[6]; b22 = m0[10]; b23 = m0[14];
+    }
+    else
+    {
+        f32 inv_s = 1.0f / (f32)wsum;
+        f32 w0    = (f32)w0u * inv_s;
+        f32 *m0   = &skin_mats[j0].m[0];
+        b00 = m0[0] * w0; b01 = m0[4] * w0; b02 = m0[8]  * w0; b03 = m0[12] * w0;
+        b10 = m0[1] * w0; b11 = m0[5] * w0; b12 = m0[9]  * w0; b13 = m0[13] * w0;
+        b20 = m0[2] * w0; b21 = m0[6] * w0; b22 = m0[10] * w0; b23 = m0[14] * w0;
+
+        if (w1u != 0)
+        {
+            f32 w1  = (f32)w1u * inv_s;
+            f32 *m1 = &skin_mats[j1].m[0];
+            b00 += m1[0] * w1; b01 += m1[4] * w1; b02 += m1[8]  * w1; b03 += m1[12] * w1;
+            b10 += m1[1] * w1; b11 += m1[5] * w1; b12 += m1[9]  * w1; b13 += m1[13] * w1;
+            b20 += m1[2] * w1; b21 += m1[6] * w1; b22 += m1[10] * w1; b23 += m1[14] * w1;
+        }
+        if (w2u != 0)
+        {
+            f32 w2  = (f32)w2u * inv_s;
+            f32 *m2 = &skin_mats[j2].m[0];
+            b00 += m2[0] * w2; b01 += m2[4] * w2; b02 += m2[8]  * w2; b03 += m2[12] * w2;
+            b10 += m2[1] * w2; b11 += m2[5] * w2; b12 += m2[9]  * w2; b13 += m2[13] * w2;
+            b20 += m2[2] * w2; b21 += m2[6] * w2; b22 += m2[10] * w2; b23 += m2[14] * w2;
+        }
+        if (w3u != 0)
+        {
+            f32 w3  = (f32)w3u * inv_s;
+            f32 *m3 = &skin_mats[j3].m[0];
+            b00 += m3[0] * w3; b01 += m3[4] * w3; b02 += m3[8]  * w3; b03 += m3[12] * w3;
+            b10 += m3[1] * w3; b11 += m3[5] * w3; b12 += m3[9]  * w3; b13 += m3[13] * w3;
+            b20 += m3[2] * w3; b21 += m3[6] * w3; b22 += m3[10] * w3; b23 += m3[14] * w3;
+        }
+    }
+
+    out_p->x = b00 * in_p.x + b01 * in_p.y + b02 * in_p.z + b03;
+    out_p->y = b10 * in_p.x + b11 * in_p.y + b12 * in_p.z + b13;
+    out_p->z = b20 * in_p.x + b21 * in_p.y + b22 * in_p.z + b23;
+
+    if (do_norm)
+    {
+        f32 nx = b00 * in_n.x + b01 * in_n.y + b02 * in_n.z;
+        f32 ny = b10 * in_n.x + b11 * in_n.y + b12 * in_n.z;
+        f32 nz = b20 * in_n.x + b21 * in_n.y + b22 * in_n.z;
+        f32 ls = nx * nx + ny * ny + nz * nz;
+        if (ls > 1.0e-12f)
+        {
+            f32 inv_l = 1.0f / sqrt_f32(ls);
+            out_n->x = nx * inv_l;
+            out_n->y = ny * inv_l;
+            out_n->z = nz * inv_l;
+        }
+        else
+        {
+            *out_n = in_n;
+        }
+    }
+
+    if (do_tan)
+    {
+        f32 tx = b00 * in_tx + b01 * in_ty + b02 * in_tz;
+        f32 ty = b10 * in_tx + b11 * in_ty + b12 * in_tz;
+        f32 tz = b20 * in_tx + b21 * in_ty + b22 * in_tz;
+        f32 ls = tx * tx + ty * ty + tz * tz;
+        if (ls > 1.0e-12f)
+        {
+            f32 inv_l = 1.0f / sqrt_f32(ls);
+            *out_tx = tx * inv_l;
+            *out_ty = ty * inv_l;
+            *out_tz = tz * inv_l;
+        }
+        else
+        {
+            *out_tx = in_tx;
+            *out_ty = in_ty;
+            *out_tz = in_tz;
+        }
+    }
+}
+
+u64 _skel_skin_worker(u8 *raw)
+{
+    _skel_skin_job_t *job = (_skel_skin_job_t *)raw;
+    mat4_f32_t *smats = &job->pose->skin_mats[0];
+    u32 jc            = job->joint_count;
+    bool do_norm      = (job->src_norms != (tri_norm_t *)(0) && job->out_norms != (tri_norm_t *)(0));
+    bool do_tan       = (job->src_tans  != (tri_tan_t *)(0)  && job->out_tans  != (tri_tan_t *)(0));
+
+    vec3_f32_t z_n = vec3_f32(0.0f, 1.0f, 0.0f);
+    vec3_f32_t dummy_n;
+    f32 dummy_tx = 0.0f;
+    f32 dummy_ty = 0.0f;
+    f32 dummy_tz = 0.0f;
+
+    for (u32 i = job->i_start; i < job->i_end; i++)
+    {
+        u32 si         = job->src_base + i;
+        tri_t      *st = &job->src_tris[si];
+        tri_t      *dt = &job->out_tris[i];
+        tri_skin_t *sk = &job->src_skin[si];
+
+        tri_norm_t *sn = do_norm ? &job->src_norms[si] : (tri_norm_t *)(0);
+        tri_norm_t *dn = do_norm ? &job->out_norms[i]  : (tri_norm_t *)(0);
+        tri_tan_t  *ta = do_tan  ? &job->src_tans[si]  : (tri_tan_t *)(0);
+        tri_tan_t  *da = do_tan  ? &job->out_tans[i]   : (tri_tan_t *)(0);
+
+        _skel_skin_vertex(smats, jc, &sk->s0,
+                          st->p0, &dt->p0,
+                          do_norm, do_norm ? sn->n0 : z_n, do_norm ? &dn->n0 : &dummy_n,
+                          do_tan,  do_tan ? ta->tx0 : 1.0f, do_tan ? ta->ty0 : 0.0f, do_tan ? ta->tz0 : 0.0f,
+                          do_tan ? &da->tx0 : &dummy_tx, do_tan ? &da->ty0 : &dummy_ty, do_tan ? &da->tz0 : &dummy_tz);
+
+        _skel_skin_vertex(smats, jc, &sk->s1,
+                          st->p1, &dt->p1,
+                          do_norm, do_norm ? sn->n1 : z_n, do_norm ? &dn->n1 : &dummy_n,
+                          do_tan,  do_tan ? ta->tx1 : 1.0f, do_tan ? ta->ty1 : 0.0f, do_tan ? ta->tz1 : 0.0f,
+                          do_tan ? &da->tx1 : &dummy_tx, do_tan ? &da->ty1 : &dummy_ty, do_tan ? &da->tz1 : &dummy_tz);
+
+        _skel_skin_vertex(smats, jc, &sk->s2,
+                          st->p2, &dt->p2,
+                          do_norm, do_norm ? sn->n2 : z_n, do_norm ? &dn->n2 : &dummy_n,
+                          do_tan,  do_tan ? ta->tx2 : 1.0f, do_tan ? ta->ty2 : 0.0f, do_tan ? ta->tz2 : 0.0f,
+                          do_tan ? &da->tx2 : &dummy_tx, do_tan ? &da->ty2 : &dummy_ty, do_tan ? &da->tz2 : &dummy_tz);
+
+        dt->uv0   = st->uv0;
+        dt->uv1   = st->uv1;
+        dt->uv2   = st->uv2;
+        dt->color = st->color;
+
+        /* Recompute geometric face normal from deformed triangle vertices */
+        vec3_f32_t e1 = vec3_f32_sub(dt->p1, dt->p0);
+        vec3_f32_t e2 = vec3_f32_sub(dt->p2, dt->p0);
+        vec3_f32_t fn = vec3_f32_cross(e1, e2);
+        f32 fn_lsq    = fn.x * fn.x + fn.y * fn.y + fn.z * fn.z;
+        if (fn_lsq > 1.0e-12f)
+        {
+            f32 inv_fn = 1.0f / sqrt_f32(fn_lsq);
+            dt->n = vec3_f32(fn.x * inv_fn, fn.y * inv_fn, fn.z * inv_fn);
+        }
+        else
+        {
+            dt->n = st->n;
+        }
+
+        if (do_tan)
+        {
+            /* Strictly preserve bitangent handedness sign tw */
+            da->tw0 = ta->tw0;
+            da->tw1 = ta->tw1;
+            da->tw2 = ta->tw2;
+        }
+    }
+    return (u64)(job->i_end - job->i_start);
+}
+
+//# Skin a contiguous triangle slice [tri_start, tri_start + tri_count) into caller-owned scratch
+//# buffers using 4-bone normalized LBS (SMP parallel for >= 128 tris with bit-identical ST parity).
+void skel_skin_tris_cpu(tri_t *src_tris, tri_norm_t *src_norms, tri_tan_t *src_tans,
+                        tri_skin_t *src_skin, pose_t *pose,
+                        u32 tri_start, u32 tri_count,
+                        tri_t *out_tris, tri_norm_t *out_norms, tri_tan_t *out_tans,
+                        bool use_smp = true)
+{
+    if (!src_tris || !src_skin || !pose || !out_tris || tri_count == 0 || pose->joint_count == 0)
+    {
+        return;
+    }
+
+    u32 jc = (pose->joint_count <= SEA_MAX_JOINTS) ? pose->joint_count : SEA_MAX_JOINTS;
+
+    u32 n_cpus = 1;
+    if (use_smp && tri_count >= 128)
+    {
+        n_cpus = c::smp_online_cpus();
+        if (n_cpus < 1)
+        {
+            n_cpus = 1;
+        }
+        if (n_cpus > SEA_SKEL_SMP_MAX_CPUS)
+        {
+            n_cpus = SEA_SKEL_SMP_MAX_CPUS;
+        }
+        if (tri_count < n_cpus * 32)
+        {
+            n_cpus = 1;
+        }
+    }
+
+    if (n_cpus == 1)
+    {
+        _skel_skin_job_t j0;
+        j0.src_tris    = src_tris;
+        j0.src_norms   = src_norms;
+        j0.src_tans    = src_tans;
+        j0.src_skin    = src_skin;
+        j0.pose        = pose;
+        j0.out_tris    = out_tris;
+        j0.out_norms   = out_norms;
+        j0.out_tans    = out_tans;
+        j0.src_base    = tri_start;
+        j0.i_start     = 0;
+        j0.i_end       = tri_count;
+        j0.joint_count = jc;
+        _skel_skin_worker((u8 *)&j0);
+        return;
+    }
+
+    _skel_skin_job_t jobs[SEA_SKEL_SMP_MAX_CPUS];
+    u8 *handles[SEA_SKEL_SMP_MAX_CPUS];
+
+    for (u32 ci = 0; ci < n_cpus; ci++)
+    {
+        u32 s0 = (ci * tri_count) / n_cpus;
+        u32 s1 = ((ci + 1) * tri_count) / n_cpus;
+        jobs[ci].src_tris    = src_tris;
+        jobs[ci].src_norms   = src_norms;
+        jobs[ci].src_tans    = src_tans;
+        jobs[ci].src_skin    = src_skin;
+        jobs[ci].pose        = pose;
+        jobs[ci].out_tris    = out_tris;
+        jobs[ci].out_norms   = out_norms;
+        jobs[ci].out_tans    = out_tans;
+        jobs[ci].src_base    = tri_start;
+        jobs[ci].i_start     = s0;
+        jobs[ci].i_end       = s1;
+        jobs[ci].joint_count = jc;
+        handles[ci]          = (u8 *)(0);
+    }
+
+    for (u32 ci = 1; ci < n_cpus; ci++)
+    {
+        if (jobs[ci].i_start < jobs[ci].i_end)
+        {
+            handles[ci] = c::job_submit((u8)ci, (u8 *)&_skel_skin_worker, (u8 *)&jobs[ci]);
+        }
+    }
+
+    if (jobs[0].i_start < jobs[0].i_end)
+    {
+        _skel_skin_worker((u8 *)&jobs[0]);
+    }
+
+    for (u32 ci = 1; ci < n_cpus; ci++)
+    {
+        if (handles[ci] != (u8 *)(0))
+        {
+            c::job_wait(handles[ci]);
+        }
+    }
+}
+
+//# Skin a mesh_t (or slice [tri_start, tri_start + tri_count)) into caller-owned scratch buffers.
+void skel_skin_mesh_cpu(mesh_t *src, pose_t *pose,
+                        tri_t *out_tris, tri_norm_t *out_norms, tri_tan_t *out_tans,
+                        u32 tri_start = 0, u32 tri_count = 0, bool use_smp = true)
+{
+    if (!src || !src->tris || !src->ext || !src->ext->tri_skin || !pose || !out_tris)
+    {
+        return;
+    }
+    if (tri_start >= src->tri_count)
+    {
+        return;
+    }
+    u32 cnt = (tri_count == 0) ? (src->tri_count - tri_start) : tri_count;
+    if (tri_start + cnt > src->tri_count)
+    {
+        cnt = src->tri_count - tri_start;
+    }
+    skel_skin_tris_cpu(src->tris, src->ext->tri_norms, src->ext->tri_tans,
+                       src->ext->tri_skin, pose,
+                       tri_start, cnt,
+                       out_tris, out_norms, out_tans,
+                       use_smp);
+}
+
+} // namespace sea
+
+#endif

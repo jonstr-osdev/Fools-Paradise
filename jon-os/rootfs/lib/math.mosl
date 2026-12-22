@@ -1211,4 +1211,167 @@ f32 wrap_f32(f32 value, f32 low, f32 high)
     return low + fmod_f32(fmod_f32(value - low, range) + range, range);
 }
 
+/* -- Fast f32 exponential, logarithm, power & sRGB/linear LUTs ---------- *
+ * Mental model:                                                            *
+ *  - exp2_f32 splits x = floor(x) + frac; 2^floor(x) is written straight   *
+ *    into the IEEE-754 exponent bits while 2^frac uses a degree-5 minimax  *
+ *    polynomial on [0, 1).                                                 *
+ *  - log2_f32 extracts the IEEE-754 exponent e and normalizes mantissa m   *
+ *    into [1, 2), approximating log2(m) with a minimax polynomial.         *
+ *  - sRGB transfer LUTs (IEC 61966-2-1): lighting addition is physically   *
+ *    valid only in linear space; 256-entry sRGB8->linear and 4096-entry    *
+ *    linear->sRGB8 LUTs give exact gamma conversion in a single L1 load.   *
+ * ----------------------------------------------------------------------- */
+
+f32 exp2_f32(f32 x)
+{
+    if (x <= -126.0f)
+    {
+        return 0.0f;
+    }
+    if (x >= 127.0f)
+    {
+        return 1.7014118e38f;
+    }
+
+    f32 fl = floor_f32(x);
+    i32 n  = (i32)fl;
+    f32 f  = x - fl;
+
+    /* 2^f on [0, 1) via degree-5 polynomial (max rel error < 1.5e-6) */
+    f32 p = 0.0018775767f;
+    p = p * f + 0.0089893397f;
+    p = p * f + 0.055826318f;
+    p = p * f + 0.240153617f;
+    p = p * f + 0.693153073f;
+    p = p * f + 1.0f;
+
+    u32 bits = (u32)(n + 127) << 23;
+    f32 pow2 = *(f32 *)&bits;
+    return pow2 * p;
+}
+
+f32 exp_f32(f32 x)
+{
+    return exp2_f32(x * 1.44269504f);
+}
+
+f32 log2_f32(f32 x)
+{
+    if (x <= 0.0f)
+    {
+        return -F32_MAX;
+    }
+
+    u32 bits = *(u32 *)&x;
+    i32 exp_i = (i32)((bits >> 23) & 0xFF) - 127;
+    u32 mbits = (bits & 0x007FFFFF) | 0x3F800000;
+    f32 m = *(f32 *)&mbits;
+
+    /* Transform m in [1, 2) to t = (m - 1) / (m + 1) in [0, 1/3) for fast convergence */
+    f32 t  = (m - 1.0f) / (m + 1.0f);
+    f32 t2 = t * t;
+    f32 p  = 0.14285714f;
+    p = p * t2 + 0.20000000f;
+    p = p * t2 + 0.33333333f;
+    p = p * t2 + 1.0f;
+    f32 ln_m = 2.0f * t * p;
+    return (f32)exp_i + ln_m * 1.44269504f;
+}
+
+f32 pow_f32(f32 base, f32 exp)
+{
+    if (exp == 0.0f)
+    {
+        return 1.0f;
+    }
+    if (base <= 0.0f)
+    {
+        return 0.0f;
+    }
+    return exp2_f32(exp * log2_f32(base));
+}
+
+u8  _math_srgb_lut_ready = 0;
+f32 _math_srgb8_to_lin[256];
+u8  _math_lin_to_srgb8[4096];
+
+void math_init_srgb_luts()
+{
+    if (_math_srgb_lut_ready != 0)
+    {
+        return;
+    }
+
+    for (u32 i = 0; i < 256; i++)
+    {
+        f64 s = (f64)i / 255.0;
+        if (s <= 0.04045)
+        {
+            _math_srgb8_to_lin[i] = (f32)(s / 12.92);
+        }
+        else
+        {
+            _math_srgb8_to_lin[i] = (f32)powf_f((s + 0.055) / 1.055, 2.4);
+        }
+    }
+
+    for (u32 i = 0; i < 4096; i++)
+    {
+        f64 l = (f64)i / 4095.0;
+        f64 s = 0.0;
+        if (l <= 0.0031308)
+        {
+            s = l * 12.92;
+        }
+        else
+        {
+            s = 1.055 * powf_f(l, 1.0 / 2.4) - 0.055;
+        }
+        i32 q = (i32)(s * 255.0 + 0.5);
+        if (q < 0)
+        {
+            q = 0;
+        }
+        if (q > 255)
+        {
+            q = 255;
+        }
+        _math_lin_to_srgb8[i] = (u8)q;
+    }
+
+    _math_srgb_lut_ready = 1;
+}
+
+inline f32 srgb8_to_lin_f32(u32 c8)
+{
+    if (_math_srgb_lut_ready == 0)
+    {
+        math_init_srgb_luts();
+    }
+    return _math_srgb8_to_lin[c8 & 0xFF];
+}
+
+inline u8 lin_to_srgb8_f32(f32 x)
+{
+    if (_math_srgb_lut_ready == 0)
+    {
+        math_init_srgb_luts();
+    }
+    if (x <= 0.0f)
+    {
+        return 0;
+    }
+    if (x >= 1.0f)
+    {
+        return 255;
+    }
+    u32 idx = (u32)(x * 4095.0f + 0.5f);
+    if (idx > 4095)
+    {
+        idx = 4095;
+    }
+    return _math_lin_to_srgb8[idx];
+}
+
 #endif

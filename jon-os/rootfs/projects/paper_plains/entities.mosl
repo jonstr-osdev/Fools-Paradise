@@ -1,0 +1,1963 @@
+/*************************************************************************************//*
+/
+/  PAPER PLAINS — Slice 5 Bestiary (Pip, Paper-Hound, Flat-Walker) & Cigar Ship
+/   - Fixed-capacity zero-alloc actor pool (PP_MAX_ACTORS = 20)
+/   - Day-1 First Contact Cigar Ship silent flyover across the cracked sun (+ dither shimmer)
+/   - Signature creature quirks:
+/       * Pip: Flashlight weeping-angel freeze + jagged 12-fps stop-motion bursts
+/       * Paper-Hound: Bleeding scent tracking + Road Flare panic flee
+/       * Flat-Walker: Edge-on stealth approach -> face-on cardboard CRACK + TTS <Name> call
+/   - Subscribes to sea::event_bus_t SEA_EV_SOUND for genuine stealth & gunshot pulling
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_PP_ENTITIES
+#define MOSL_PP_ENTITIES
+
+#include "/lib/sea/sea.mosl"
+#include "/lib/sea/kit/director.mosl"
+#include "/projects/paper_plains/manifest.mosl"
+#include "/projects/paper_plains/world.mosl"
+#include "/projects/paper_plains/survival.mosl"
+#include "/projects/paper_plains/shelter.mosl"
+
+#define PP_MAX_ACTORS         20
+
+#define PP_ENT_NONE           0
+#define PP_ENT_PIP            1
+#define PP_ENT_HOUND          2
+#define PP_ENT_FLAT_WALKER    3
+#define PP_ENT_PEBBLE         4
+#define PP_ENT_LAMP           5
+#define PP_ENT_HUMMER         6
+#define PP_ENT_OPHANIM        7
+#define PP_ENT_SEAM_WEAVER    8
+#define PP_ENT_CURATOR        9
+
+#define PP_WEATHER_CLEAR      1
+#define PP_WEATHER_SQUALL     2
+#define PP_WEATHER_FOG        3
+#define PP_WEATHER_DRIZZLE    4
+#define PP_WEATHER_ECLIPSE    5
+
+#define PP_AI_IDLE            0
+#define PP_AI_STALK           1
+#define PP_AI_CHASE           2
+#define PP_AI_FLEE            3
+#define PP_AI_FROZEN          4
+#define PP_AI_BREACH          5
+
+namespace pp
+{
+
+struct pp_actor_t
+{
+    u8         active;
+    u8         kind;
+    u8         state;
+    u8         face_snapped;
+    u8         armored;
+    u8         _pad[3];
+    u32        variant;
+    u64        ent_h;
+    vec3_f32_t world_pos;
+    f32        yaw;
+    f32        hp;
+    f32        max_hp;
+    f32        step_accum;
+    f32        lock_timer;
+    f32        attack_cd;
+    f32        stagger_timer;
+    f32        hit_flash_timer;
+    vec3_f32_t knock_vel;
+    f32        alert_timer;
+    vec3_f32_t alert_pos;
+    i32        breach_slot_idx;
+    /* Pre-allocated A* waypoint cache (zero per-query heap churn via /lib/sea/nav.mosl) */
+    vec3_f32_t path_pts[8];
+    u8         path_len;
+    u8         path_idx;
+    u8         _nav_pad[2];
+    f32        repath_timer;
+};
+
+struct pp_cigar_ship_t
+{
+    bool       active;
+    bool       first_contact_done;
+    u64        ent_h;
+    vec3_f32_t world_pos;
+    vec3_f32_t vel;
+    f32        timer;
+    f32        shimmer_strength;
+};
+
+struct pp_skimmer_t
+{
+    bool       active;
+    bool       abducted;
+    u64        ent_h;
+    vec3_f32_t world_pos;
+    vec3_f32_t target_pos;
+    f32        timer;
+    f32        beam_lock_sec;
+    f32        scrambled_timer;
+    f32        shimmer_strength;
+    u32        escapes;
+};
+
+struct pp_glass_bell_t
+{
+    bool       active;
+    u64        ent_h;
+    vec3_f32_t world_pos;
+    f32        timer;
+    f32        levitation_strength;
+    bool       deployed_curator;
+};
+
+struct pp_entities_t
+{
+    pp_actor_t          actors[PP_MAX_ACTORS];
+    u32                 live_count;
+    pp_cigar_ship_t     cigar;
+    pp_skimmer_t        skimmer;
+    pp_glass_bell_t     bell;
+    sea::kit_director_t dir;
+    u32                 sound_sub_id;
+    u32                 kills;
+    u32                 flat_snaps;
+    u32                 siren_pings;
+    u32                 seen_bestiary_mask;
+    f32                 strobe_stun_timer;
+    f32                 ophanim_gaze_strength;
+    bool                vacuum_silence;
+    bool                curator_captured;
+    f32                 spawn_accum;
+    bool                skimmer_call_pending;
+    vec3_f32_t          skimmer_call_pos;
+    bool                pending_tts_call;
+    u8                  pending_tts_text[96];
+    bool                day1_encounters_seeded;
+    u8                  last_hit_name[24];
+    f32                 last_hit_hp;
+    f32                 last_hit_max_hp;
+    f32                 last_hit_timer;
+    bool                last_hit_killed;
+};
+
+/* ---- Sound Stimulus Callback (MOSL Safe) ---- */
+
+void _ppe_on_sound(u8 *ctx_ptr, sea::game_event_t *ev)
+{
+    pp_entities_t *pe = (pp_entities_t *)ctx_ptr;
+    if (!pe || !ev || ev->type != SEA_EV_SOUND)
+    {
+        return;
+    }
+    if (ev->radius >= 60.0f)
+    {
+        sea::director_add_heat(&pe->dir, 0.35f);
+    }
+    if (ev->radius >= 90.0f && !pe->skimmer.active)
+    {
+        pe->skimmer_call_pending = true;
+        pe->skimmer_call_pos     = ev->pos;
+    }
+    f32 r2 = ev->radius * ev->radius;
+    for (u32 i = 0; i < PP_MAX_ACTORS; i++)
+    {
+        pp_actor_t *a = &pe->actors[i];
+        if (a->active == 0)
+        {
+            continue;
+        }
+        f32 dx = ev->pos.x - a->world_pos.x;
+        f32 dz = ev->pos.z - a->world_pos.z;
+        if (dx * dx + dz * dz <= r2)
+        {
+            a->alert_pos   = ev->pos;
+            a->alert_timer = 14.0f;
+            if (a->state == PP_AI_IDLE)
+            {
+                a->state = PP_AI_STALK;
+            }
+        }
+    }
+}
+
+/* ---- Lifecycle & Spawning ---- */
+
+//# Initialize bestiary pool, Cigar Ship state, director rules, and SEA_EV_SOUND listener.
+void entities_init(pp_entities_t *pe, sea::event_bus_t *bus, u64 seed = PP_WORLD_SEED)
+{
+    if (!pe)
+    {
+        return;
+    }
+    c::memset((u8 *)pe, 0, sizeof(pp_entities_t));
+    sea::director_init(&pe->dir, seed);
+
+    /* Register full 5-State Surreal Weather Deck on kit_director_t */
+    sea::weather_def_t wd;
+    c::memset((u8 *)&wd, 0, sizeof(sea::weather_def_t));
+    wd.id = PP_WEATHER_CLEAR; sea::_copy_str_n(&wd.name[0], 24, "Clear Dream-Saturday");
+    wd.fog_mult = 1.0f; wd.vis_mult = 1.0f; wd.weight = 6.0f; wd.min_day = 1;
+    wd.min_dur_min = 90.0f; wd.max_dur_min = 180.0f;
+    sea::director_add_weather(&pe->dir, &wd);
+
+    c::memset((u8 *)&wd, 0, sizeof(sea::weather_def_t));
+    wd.id = PP_WEATHER_SQUALL; sea::_copy_str_n(&wd.name[0], 24, "Paper-Squall");
+    wd.fog_mult = 1.25f; wd.vis_mult = 0.72f; wd.sound_mask = 0.55f; wd.weight = 2.6f; wd.min_day = 1;
+    wd.min_dur_min = 35.0f; wd.max_dur_min = 70.0f;
+    sea::director_add_weather(&pe->dir, &wd);
+
+    c::memset((u8 *)&wd, 0, sizeof(sea::weather_def_t));
+    wd.id = PP_WEATHER_FOG; sea::_copy_str_n(&wd.name[0], 24, "Liminal Fog");
+    wd.fog_mult = 2.4f; wd.vis_mult = 0.35f; wd.sound_mask = 0.25f; wd.weight = 2.2f; wd.min_day = 1;
+    wd.min_dur_min = 45.0f; wd.max_dur_min = 90.0f;
+    sea::director_add_weather(&pe->dir, &wd);
+
+    c::memset((u8 *)&wd, 0, sizeof(sea::weather_def_t));
+    wd.id = PP_WEATHER_DRIZZLE; sea::_copy_str_n(&wd.name[0], 24, "Static-Drizzle");
+    wd.fog_mult = 1.4f; wd.vis_mult = 0.65f; wd.sound_mask = 0.35f; wd.weight = 2.0f; wd.min_day = 1;
+    wd.min_dur_min = 40.0f; wd.max_dur_min = 85.0f;
+    sea::director_add_weather(&pe->dir, &wd);
+
+    c::memset((u8 *)&wd, 0, sizeof(sea::weather_def_t));
+    wd.id = PP_WEATHER_ECLIPSE; sea::_copy_str_n(&wd.name[0], 24, "Cracked-Sun Eclipse");
+    wd.fog_mult = 1.6f; wd.vis_mult = 0.45f; wd.sound_mask = 0.10f; wd.radio_static_add = 0.85f;
+    wd.weight = 0.85f; wd.min_day = 2; wd.is_hazard = 1; wd.midday_only = 1;
+    wd.min_dur_min = 12.0f; wd.max_dur_min = 24.0f;
+    sea::director_add_weather(&pe->dir, &wd);
+
+    /* Register Tier 1 & Tier 2 Bestiary spawn rules */
+    sea::spawn_rule_t sr;
+    c::memset((u8 *)&sr, 0, sizeof(sea::spawn_rule_t));
+    sr.id = PP_ENT_PIP; sr.tier = 1; sr.min_day = 1; sr.biome_mask = KIT_BIOME_MASK_ALL;
+    sr.min_dist = 20.0f; sr.weight = 8.0f; sr.cooldown_sec = 22.0f;
+    sea::director_add_spawn(&pe->dir, &sr);
+
+    c::memset((u8 *)&sr, 0, sizeof(sea::spawn_rule_t));
+    sr.id = PP_ENT_HOUND; sr.tier = 1; sr.min_day = 1; sr.biome_mask = KIT_BIOME_MASK_ALL;
+    sr.min_dist = 35.0f; sr.weight = 6.0f; sr.cooldown_sec = 28.0f;
+    sea::director_add_spawn(&pe->dir, &sr);
+
+    c::memset((u8 *)&sr, 0, sizeof(sea::spawn_rule_t));
+    sr.id = PP_ENT_PEBBLE; sr.tier = 1; sr.min_day = 1; sr.biome_mask = KIT_BIOME_MASK_ALL;
+    sr.min_dist = 45.0f; sr.weight = 5.0f; sr.cooldown_sec = 34.0f;
+    sea::director_add_spawn(&pe->dir, &sr);
+
+    c::memset((u8 *)&sr, 0, sizeof(sea::spawn_rule_t));
+    sr.id = PP_ENT_FLAT_WALKER; sr.tier = 2; sr.min_day = 1; sr.biome_mask = KIT_BIOME_MASK_ALL;
+    sr.min_dist = 25.0f; sr.weight = 4.0f; sr.cooldown_sec = 40.0f; sr.night_only = 1;
+    sea::director_add_spawn(&pe->dir, &sr);
+
+    c::memset((u8 *)&sr, 0, sizeof(sea::spawn_rule_t));
+    sr.id = PP_ENT_LAMP; sr.tier = 2; sr.min_day = 1; sr.biome_mask = KIT_BIOME_MASK_ALL;
+    sr.min_dist = 60.0f; sr.weight = 3.5f; sr.cooldown_sec = 48.0f; sr.night_only = 1;
+    sea::director_add_spawn(&pe->dir, &sr);
+
+    c::memset((u8 *)&sr, 0, sizeof(sea::spawn_rule_t));
+    sr.id = PP_ENT_HUMMER; sr.tier = 2; sr.min_day = 2; sr.biome_mask = KIT_BIOME_MASK_ALL;
+    sr.min_dist = 90.0f; sr.weight = 2.8f; sr.cooldown_sec = 60.0f; sr.night_only = 1;
+    sea::director_add_spawn(&pe->dir, &sr);
+
+    /* Tier-3 Cosmic Horrors (Outer Ring / Anomaly Flats / Eclipse) */
+    c::memset((u8 *)&sr, 0, sizeof(sea::spawn_rule_t));
+    sr.id = PP_ENT_OPHANIM; sr.tier = 3; sr.min_day = 3; sr.biome_mask = KIT_BIOME_MASK_ALL;
+    sr.min_dist = 500.0f; sr.weight = 2.0f; sr.cooldown_sec = 75.0f;
+    sea::director_add_spawn(&pe->dir, &sr);
+
+    c::memset((u8 *)&sr, 0, sizeof(sea::spawn_rule_t));
+    sr.id = PP_ENT_SEAM_WEAVER; sr.tier = 3; sr.min_day = 3; sr.biome_mask = KIT_BIOME_MASK_ALL;
+    sr.min_dist = 650.0f; sr.weight = 1.8f; sr.cooldown_sec = 80.0f; sr.night_only = 1;
+    sea::director_add_spawn(&pe->dir, &sr);
+
+    c::memset((u8 *)&sr, 0, sizeof(sea::spawn_rule_t));
+    sr.id = PP_ENT_CURATOR; sr.tier = 3; sr.min_day = 4; sr.biome_mask = KIT_BIOME_MASK_ALL;
+    sr.min_dist = 400.0f; sr.weight = 1.4f; sr.cooldown_sec = 110.0f;
+    sea::director_add_spawn(&pe->dir, &sr);
+
+    if (bus)
+    {
+        pe->sound_sub_id = sea::events_subscribe(bus, SEA_EV_SOUND, (u8 *)&_ppe_on_sound, (u8 *)pe);
+    }
+}
+
+//# Despawn all active actors & sky ships cleanly while keeping event bus subscriptions intact.
+void entities_clear_actors(pp_entities_t *pe, sea::world_t *w)
+{
+    if (!pe)
+    {
+        return;
+    }
+    if (w)
+    {
+        for (u32 i = 0; i < PP_MAX_ACTORS; i++)
+        {
+            if (pe->actors[i].active != 0 && pe->actors[i].ent_h != 0)
+            {
+                sea::despawn(w, pe->actors[i].ent_h);
+            }
+            pe->actors[i].active = 0;
+            pe->actors[i].ent_h  = 0;
+        }
+        if (pe->cigar.ent_h != 0)
+        {
+            sea::despawn(w, pe->cigar.ent_h);
+            pe->cigar.ent_h = 0;
+        }
+        if (pe->skimmer.ent_h != 0)
+        {
+            sea::despawn(w, pe->skimmer.ent_h);
+            pe->skimmer.ent_h = 0;
+        }
+        if (pe->bell.ent_h != 0)
+        {
+            sea::despawn(w, pe->bell.ent_h);
+            pe->bell.ent_h = 0;
+        }
+    }
+    pe->live_count                 = 0;
+    pe->cigar.active               = false;
+    pe->cigar.timer                = 0.0f;
+    pe->cigar.shimmer_strength     = 0.0f;
+    pe->skimmer.active             = false;
+    pe->skimmer.abducted           = false;
+    pe->skimmer.timer              = 0.0f;
+    pe->skimmer.beam_lock_sec      = 0.0f;
+    pe->skimmer.scrambled_timer    = 0.0f;
+    pe->skimmer.shimmer_strength   = 0.0f;
+    pe->bell.active                = false;
+    pe->bell.timer                 = 0.0f;
+    pe->bell.levitation_strength   = 0.0f;
+    pe->bell.deployed_curator      = false;
+    pe->curator_captured           = false;
+    pe->skimmer_call_pending       = false;
+    pe->strobe_stun_timer          = 0.0f;
+    pe->ophanim_gaze_strength      = 0.0f;
+    pe->vacuum_silence             = false;
+    pe->pending_tts_call           = false;
+    pe->pending_tts_text[0]        = 0;
+    pe->last_hit_timer             = 0.0f;
+    pe->last_hit_killed            = false;
+    pe->last_hit_name[0]           = 0;
+}
+
+//# Despawn all active actors and Cigar Ship cleanly and unsubscribe event listener.
+void entities_shutdown(pp_entities_t *pe, sea::world_t *w, sea::event_bus_t *bus)
+{
+    if (!pe)
+    {
+        return;
+    }
+    if (bus && pe->sound_sub_id != 0)
+    {
+        sea::events_unsubscribe(bus, pe->sound_sub_id);
+        pe->sound_sub_id = 0;
+    }
+    entities_clear_actors(pe, w);
+}
+
+//# Force a specific weather state ID (PP_WEATHER_CLEAR..ECLIPSE) on the director.
+bool entities_set_weather(pp_entities_t *pe, u32 weather_id, f32 dur_min = 30.0f)
+{
+    if (!pe)
+    {
+        return false;
+    }
+    for (u32 i = 0; i < pe->dir.weather_count; i++)
+    {
+        if (pe->dir.weathers[i].id == weather_id)
+        {
+            pe->dir.cur_weather_idx = i;
+            pe->dir.weather_rem_min = dur_min;
+            return true;
+        }
+    }
+    return false;
+}
+
+//# Return true when the active weather is a Cracked-Sun Eclipse.
+bool entities_is_eclipse(pp_entities_t *pe)
+{
+    if (!pe)
+    {
+        return false;
+    }
+    sea::weather_def_t *wd = sea::director_cur_weather(&pe->dir);
+    return (wd != (sea::weather_def_t *)(0) && wd->id == PP_WEATHER_ECLIPSE);
+}
+
+//# Return active weather fog multiplier (1.0 Clear .. 2.4 Liminal Fog).
+f32 entities_weather_fog_mult(pp_entities_t *pe)
+{
+    if (!pe)
+    {
+        return 1.0f;
+    }
+    sea::weather_def_t *wd = sea::director_cur_weather(&pe->dir);
+    return (wd && wd->fog_mult > 0.1f) ? wd->fog_mult : 1.0f;
+}
+
+//# Spawn a Slice 5 bestiary creature (PP_ENT_PIP / HOUND / FLAT_WALKER) at world_pos.
+i32 entities_spawn(pp_entities_t *pe, sea::world_t *w, pp_world_t *pw,
+                   pp_assets_t *pa, pp_settings_t *cfg, u8 kind, vec3_f32_t world_pos,
+                   bool is_breach = false, i32 breach_slot_idx = -1)
+{
+    if (!pe || !w || !pw || !pa || kind == PP_ENT_NONE)
+    {
+        return -1;
+    }
+    i32 slot = -1;
+    for (u32 i = 0; i < PP_MAX_ACTORS; i++)
+    {
+        if (pe->actors[i].active == 0)
+        {
+            slot = (i32)i;
+            break;
+        }
+    }
+    if (slot < 0)
+    {
+        return -1;
+    }
+
+    pp_actor_t *a = &pe->actors[slot];
+    c::memset((u8 *)a, 0, sizeof(pp_actor_t));
+    a->active          = 1;
+    a->kind            = kind;
+    a->state           = is_breach ? PP_AI_BREACH : PP_AI_STALK;
+    a->variant         = (u32)slot;
+    a->world_pos       = world_pos;
+    a->world_pos.y     = sea::terrain_height_at(&pw->ter, world_pos.x, world_pos.z);
+    a->breach_slot_idx = breach_slot_idx;
+
+    u64 mh  = pa->m_ent_pip;
+    u64 th  = 0;
+    f32 sc  = 1.0f;
+    f32 yof = 0.0f;
+    u32 col = 0xFFFFFFFF;
+    bool cutout = false;
+
+    if (kind == PP_ENT_PIP)
+    {
+        a->hp = 28.0f; a->max_hp = 28.0f;
+        mh = pa->m_ent_pip; yof = 0.0f; sc = 0.90f;
+    }
+    else if (kind == PP_ENT_HOUND)
+    {
+        a->hp = 42.0f; a->max_hp = 42.0f;
+        mh = pa->m_ent_hound; th = pa->t_cardboard; yof = 0.0f; sc = 1.0f;
+    }
+    else if (kind == PP_ENT_FLAT_WALKER)
+    {
+        a->hp = 68.0f; a->max_hp = 68.0f;
+        mh = pa->m_ent_flat;
+        th = manifest_fw_tex(pa, cfg, a->variant);
+        yof = 0.0f; sc = 1.15f; cutout = true;
+    }
+    else if (kind == PP_ENT_PEBBLE)
+    {
+        a->hp = 22.0f; a->max_hp = 22.0f;
+        mh = pa->m_ent_pebble; yof = 1.45f; sc = 0.75f; col = 0xFFFFFFFF;
+    }
+    else if (kind == PP_ENT_LAMP)
+    {
+        a->hp = 75.0f; a->max_hp = 75.0f;
+        mh = pa->m_ent_lamp; yof = 0.0f; sc = 1.1f; col = 0xFFFFFFFF;
+    }
+    else if (kind == PP_ENT_HUMMER)
+    {
+        a->hp = 140.0f; a->max_hp = 140.0f; a->armored = 1;
+        mh = pa->m_ent_hummer; yof = 0.0f; sc = 1.25f; col = 0xFFFFFFFF;
+    }
+    else if (kind == PP_ENT_OPHANIM)
+    {
+        a->hp = 180.0f; a->max_hp = 180.0f; a->armored = 1;
+        mh = pa->m_ent_ophanim; yof = 1.65f; sc = 1.45f; col = 0xFFFFFFFF;
+    }
+    else if (kind == PP_ENT_SEAM_WEAVER)
+    {
+        a->hp = 150.0f; a->max_hp = 150.0f;
+        mh = pa->m_ent_curator; yof = 0.0f; sc = 1.55f; col = 0xFF3E324C;
+    }
+    else if (kind == PP_ENT_CURATOR)
+    {
+        a->hp = 220.0f; a->max_hp = 220.0f; a->armored = 1;
+        mh = pa->m_ent_curator; yof = 0.0f; sc = 1.35f; col = 0xFFFFFFFF;
+    }
+
+    if (kind >= 1 && kind <= 9)
+    {
+        pe->seen_bestiary_mask = pe->seen_bestiary_mask | (1 << kind);
+    }
+
+    vec3_f32_t lp = sea::chunks_global_to_local(&pw->cm, vec3_f32(a->world_pos.x, a->world_pos.y + yof, a->world_pos.z));
+    a->ent_h = sea::spawn_asset(w, mh, th, lp, vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(sc, sc, sc), col);
+    if (a->ent_h != 0)
+    {
+        sea::entity_t *ae = sea::entity_get(w, a->ent_h);
+        ae->flags = ae->flags | SEA_ENT_CAST_SHADOW;
+        if (cutout)
+        {
+            sea::entity_set_blend(ae, SEA_BLEND_CUTOUT, 255);
+        }
+        if (kind == PP_ENT_HOUND)
+        {
+            sea::entity_set_skel_anim(ae, is_breach ? 1 : 0, 1.0f, true, true);
+        }
+        else if (kind == PP_ENT_FLAT_WALKER)
+        {
+            sea::entity_set_skel_anim(ae, is_breach ? 1 : 0, 1.0f, true, true);
+        }
+        else if (kind == PP_ENT_PEBBLE)
+        {
+            sea::entity_set_emissive(ae, 0.95f, 0.32f, 0.25f, 3.8f);
+        }
+        else if (kind == PP_ENT_LAMP)
+        {
+            sea::entity_set_emissive(ae, 1.0f, 0.82f, 0.42f, 4.5f);
+        }
+        else if (kind == PP_ENT_HUMMER)
+        {
+            sea::entity_set_pbr(ae, 0.65f, 0.35f, 1.0f, 1.0f);
+        }
+        else if (kind == PP_ENT_OPHANIM)
+        {
+            sea::entity_set_emissive(ae, 1.0f, 0.92f, 0.65f, 6.0f);
+        }
+    }
+    a->repath_timer = (f32)(slot % 4) * 0.11f;
+    pe->live_count++;
+    return slot;
+}
+
+//# Launch the Day-1 silent Cigar Ship First Contact flyover across the cracked sun.
+bool entities_trigger_cigar_flyover(pp_entities_t *pe, sea::world_t *w, pp_world_t *pw,
+                                    pp_assets_t *pa, sea::audio3d_t *a3d, vec3_f32_t player_gpos)
+{
+    if (!pe || !w || !pw || !pa || pe->cigar.active)
+    {
+        return false;
+    }
+    pe->cigar.active             = true;
+    pe->cigar.first_contact_done = true;
+    pe->seen_bestiary_mask       = pe->seen_bestiary_mask | (1 << 10);
+    pe->cigar.world_pos          = vec3_f32(player_gpos.x - 140.0f, player_gpos.y + 52.0f, player_gpos.z - 85.0f);
+    pe->cigar.vel                = vec3_f32(11.5f, 0.0f, 2.2f);
+    pe->cigar.timer              = 28.0f;
+    pe->cigar.shimmer_strength   = 0.8f;
+
+    vec3_f32_t lp = sea::chunks_global_to_local(&pw->cm, pe->cigar.world_pos);
+    pe->cigar.ent_h = sea::spawn_asset(w, pa->m_ship_cigar, 0, lp,
+                                       vec3_f32(0.0f, 0.18f, 0.0f),
+                                       vec3_f32(6.5f, 6.5f, 6.5f), 0xFFD8DEE6);
+    if (pe->cigar.ent_h != 0)
+    {
+        sea::entity_t *ce = sea::entity_get(w, pe->cigar.ent_h);
+        ce->flags = ce->flags | SEA_ENT_CAST_SHADOW;
+        sea::entity_set_pbr(ce, 0.85f, 0.22f, 1.0f, 1.0f);
+    }
+    if (a3d)
+    {
+        sea::audio3d_play_at_named(a3d, "sfx_cigar_hum", pe->cigar.world_pos, 18.0f, 220.0f, 0.75f);
+    }
+    return true;
+}
+
+//# Deploy a Triangle-Skimmer overhead searchlight sweeper toward target_gpos.
+bool entities_trigger_skimmer(pp_entities_t *pe, sea::world_t *w, pp_world_t *pw,
+                              pp_assets_t *pa, sea::audio3d_t *a3d, vec3_f32_t target_gpos)
+{
+    if (!pe || !w || !pw || !pa || pe->skimmer.active)
+    {
+        return false;
+    }
+    pe->skimmer.active           = true;
+    pe->skimmer.abducted         = false;
+    pe->seen_bestiary_mask       = pe->seen_bestiary_mask | (1 << 11);
+    pe->skimmer.target_pos       = target_gpos;
+    pe->skimmer.world_pos        = vec3_f32(target_gpos.x, target_gpos.y + 18.0f, target_gpos.z);
+    pe->skimmer.timer            = 26.0f;
+    pe->skimmer.beam_lock_sec    = 0.0f;
+    pe->skimmer.scrambled_timer  = 0.0f;
+    pe->skimmer.shimmer_strength = 0.4f;
+
+    vec3_f32_t lp = sea::chunks_global_to_local(&pw->cm, pe->skimmer.world_pos);
+    pe->skimmer.ent_h = sea::spawn_asset(w, pa->m_ship_skimmer, 0, lp,
+                                         vec3_f32(0.0f, 0.0f, 0.0f),
+                                         vec3_f32(3.6f, 3.6f, 3.6f), 0xFF283044);
+    if (pe->skimmer.ent_h != 0)
+    {
+        sea::entity_t *se = sea::entity_get(w, pe->skimmer.ent_h);
+        se->flags = se->flags | SEA_ENT_CAST_SHADOW;
+        sea::entity_set_light(se, SEA_LIGHT_POINT, 0xFFB8F8FF, 3.2f, 32.0f);
+        sea::entity_set_emissive(se, 0.42f, 0.92f, 1.0f, 5.5f);
+    }
+    if (a3d)
+    {
+        sea::audio3d_play_at_named(a3d, "sfx_skimmer_beam", pe->skimmer.world_pos, 8.0f, 140.0f, 0.85f);
+    }
+    return true;
+}
+
+//# Deploy a hovering Glass Bell / Monolith Eclipse Harvester that deploys The Curator.
+bool entities_trigger_glass_bell(pp_entities_t *pe, sea::world_t *w, pp_world_t *pw,
+                                 pp_assets_t *pa, sea::audio3d_t *a3d, vec3_f32_t center_gpos)
+{
+    if (!pe || !w || !pw || !pa || pe->bell.active)
+    {
+        return false;
+    }
+    pe->bell.active              = true;
+    pe->bell.world_pos           = vec3_f32(center_gpos.x, center_gpos.y + 28.0f, center_gpos.z);
+    pe->bell.timer               = 36.0f;
+    pe->bell.levitation_strength = 0.85f;
+    pe->bell.deployed_curator    = false;
+    pe->seen_bestiary_mask       = pe->seen_bestiary_mask | (1 << 12);
+
+    vec3_f32_t lp = sea::chunks_global_to_local(&pw->cm, pe->bell.world_pos);
+    pe->bell.ent_h = sea::spawn_asset(w, pa->m_ship_cigar, 0, lp,
+                                      vec3_f32(0.0f, 0.0f, HALF_PI_F32),
+                                      vec3_f32(5.2f, 5.2f, 5.2f), 0xFF3E3458);
+    if (pe->bell.ent_h != 0)
+    {
+        sea::entity_t *be = sea::entity_get(w, pe->bell.ent_h);
+        be->flags = be->flags | SEA_ENT_CAST_SHADOW;
+        sea::entity_set_emissive(be, 0.72f, 0.52f, 1.0f, 4.8f);
+    }
+    if (a3d)
+    {
+        sea::audio3d_play_at_named(a3d, "sfx_cigar_hum", pe->bell.world_pos, 16.0f, 240.0f, 0.9f);
+    }
+    return true;
+}
+
+//# Spawn a 2:30 AM night breach stalker wave outside the weakest shelter entry slot.
+void entities_spawn_breach_wave(pp_entities_t *pe, sea::world_t *w, pp_world_t *pw,
+                                pp_assets_t *pa, pp_settings_t *cfg, pp_shelter_t *sh)
+{
+    if (!pe || !sh)
+    {
+        return;
+    }
+    i32 si = (sh->breach_slot_idx >= 0 && sh->breach_slot_idx < PP_SHELTER_SLOTS) ? sh->breach_slot_idx : 0;
+    vec3_f32_t sp = sh->slot_pos[si];
+    entities_spawn(pe, w, pw, pa, cfg, PP_ENT_FLAT_WALKER, vec3_f32(sp.x - 2.0f, sp.y, sp.z + 3.5f), true, si);
+    entities_spawn(pe, w, pw, pa, cfg, PP_ENT_HOUND,       vec3_f32(sp.x + 2.5f, sp.y, sp.z + 4.5f), true, si);
+}
+
+/* ---- Per-Kind Hitbox Specs & Exact Ray-vs-Capsule Intersection ---- */
+
+u8 *_ppe_kind_name(u8 kind)
+{
+    if (kind == PP_ENT_PIP)
+    {
+        return "Pip";
+    }
+    if (kind == PP_ENT_HOUND)
+    {
+        return "Paper-Hound";
+    }
+    if (kind == PP_ENT_FLAT_WALKER)
+    {
+        return "Flat-Walker";
+    }
+    if (kind == PP_ENT_PEBBLE)
+    {
+        return "Scout-Pebble";
+    }
+    if (kind == PP_ENT_LAMP)
+    {
+        return "Lamp-Watcher";
+    }
+    if (kind == PP_ENT_HUMMER)
+    {
+        return "Hummer";
+    }
+    if (kind == PP_ENT_OPHANIM)
+    {
+        return "Ophanim-9";
+    }
+    if (kind == PP_ENT_SEAM_WEAVER)
+    {
+        return "Seam-Weaver";
+    }
+    if (kind == PP_ENT_CURATOR)
+    {
+        return "The Curator";
+    }
+    return "Entity";
+}
+
+void _ppe_kind_hitbox(u8 kind, f32 *out_ymin, f32 *out_ymax, f32 *out_rad, u32 *out_fx0, u32 *out_fx1)
+{
+    f32 ymin = 0.0f;
+    f32 ymax = 1.65f;
+    f32 rad  = 0.55f;
+    u32 c0   = 0xFFFFF2D0;
+    u32 c1   = 0xFFD0A878;
+
+    if (kind == PP_ENT_PIP)
+    {
+        ymin = 0.0f;  ymax = 0.92f; rad = 0.48f; c0 = 0xFFFFE680; c1 = 0xFFD86840;
+    }
+    else if (kind == PP_ENT_HOUND)
+    {
+        ymin = 0.0f;  ymax = 0.98f; rad = 0.62f; c0 = 0xFFFFF6DC; c1 = 0xFFD4C29A;
+    }
+    else if (kind == PP_ENT_FLAT_WALKER)
+    {
+        ymin = 0.0f;  ymax = 2.10f; rad = 0.58f; c0 = 0xFFFFF4DC; c1 = 0xFFC8B898;
+    }
+    else if (kind == PP_ENT_PEBBLE)
+    {
+        ymin = 1.00f; ymax = 2.00f; rad = 0.50f; c0 = 0xFFB8F8FF; c1 = 0xFF5698B8;
+    }
+    else if (kind == PP_ENT_LAMP)
+    {
+        ymin = 0.0f;  ymax = 2.80f; rad = 0.56f; c0 = 0xFFFFEA88; c1 = 0xFFD89844;
+    }
+    else if (kind == PP_ENT_HUMMER)
+    {
+        ymin = 0.0f;  ymax = 2.20f; rad = 0.84f; c0 = 0xFFFFC866; c1 = 0xFF8894A4;
+    }
+    else if (kind == PP_ENT_OPHANIM)
+    {
+        ymin = 0.65f; ymax = 2.85f; rad = 1.05f; c0 = 0xFFFFF0A0; c1 = 0xFFE86050;
+    }
+    else if (kind == PP_ENT_SEAM_WEAVER)
+    {
+        ymin = 0.0f;  ymax = 3.60f; rad = 0.78f; c0 = 0xFFCC88FF; c1 = 0xFF4A2866;
+    }
+    else if (kind == PP_ENT_CURATOR)
+    {
+        ymin = 0.0f;  ymax = 2.55f; rad = 0.74f; c0 = 0xFFD8E8FF; c1 = 0xFF4A5A78;
+    }
+    *out_ymin = ymin;
+    *out_ymax = ymax;
+    *out_rad  = rad;
+    *out_fx0  = c0;
+    *out_fx1  = c1;
+}
+
+bool _ppe_ray_vs_actor_capsule(vec3_f32_t orig, vec3_f32_t dir, f32 max_range,
+                               vec3_f32_t base_pos, f32 ymin, f32 ymax, f32 rad,
+                               f32 *out_t, vec3_f32_t *out_pt)
+{
+    f32 y0      = base_pos.y + ymin;
+    f32 seg_len = ymax - ymin;
+    if (seg_len < 0.05f)
+    {
+        seg_len = 0.05f;
+    }
+    f32 wx    = orig.x - base_pos.x;
+    f32 wy    = orig.y - y0;
+    f32 wz    = orig.z - base_pos.z;
+    f32 b     = dir.y;
+    f32 d     = dir.x * wx + dir.y * wy + dir.z * wz;
+    f32 e     = wy;
+    f32 denom = 1.0f - b * b;
+
+    f32 tc = 0.0f;
+    f32 sc = 0.0f;
+    if (denom > 0.0001f)
+    {
+        tc = (b * e - d) / denom;
+        sc = (e - b * d) / denom;
+    }
+    else
+    {
+        sc = clamp_f32(e, 0.0f, seg_len);
+        tc = clamp_f32(-d + b * sc, 0.0f, max_range);
+    }
+
+    sc = clamp_f32(sc, 0.0f, seg_len);
+    tc = clamp_f32(-d + b * sc, 0.0f, max_range);
+    sc = clamp_f32(e + b * tc, 0.0f, seg_len);
+    if (tc < 0.0f || tc > max_range)
+    {
+        return false;
+    }
+
+    vec3_f32_t rp = vec3_f32(orig.x + dir.x * tc, orig.y + dir.y * tc, orig.z + dir.z * tc);
+    f32 dx = rp.x - base_pos.x;
+    f32 dy = rp.y - (y0 + sc);
+    f32 dz = rp.z - base_pos.z;
+    if (dx * dx + dy * dy + dz * dz > rad * rad)
+    {
+        return false;
+    }
+    f32 hit_t = max_f32(0.01f, tc - rad * 0.45f);
+    *out_t  = hit_t;
+    *out_pt = vec3_f32(orig.x + dir.x * hit_t, orig.y + dir.y * hit_t, orig.z + dir.z * hit_t);
+    return true;
+}
+
+/* ---- Player Combat & Shove Resolution ---- */
+
+//# Resolve player melee/firearm attack or [V] Shove-Stagger against actors, crates, and world geometry.
+u32 entities_apply_player_attack(pp_entities_t *pe, sea::world_t *w, pp_survival_t *sv,
+                                 vec3_f32_t cam_gpos, vec3_f32_t cam_fwd,
+                                 f32 dmg, f32 range, bool is_shove,
+                                 pp_world_t *pw = (pp_world_t *)(0),
+                                 sea::audio3d_t *a3d = (sea::audio3d_t *)(0),
+                                 sea::particle_sys_t *ps = (sea::particle_sys_t *)(0),
+                                 bool is_firearm = false)
+{
+    if (!pe || !w || range <= 0.1f)
+    {
+        return 0;
+    }
+
+    /* 1. Raycast against solid world geometry / smashable crates first so walls block hits */
+    bool world_hit_ok = false;
+    sea::ray_hit_t wh;
+    f32 max_t = range;
+    if (pw && !is_shove)
+    {
+        vec3_f32_t cam_local = sea::chunks_global_to_local(&pw->cm, cam_gpos);
+        if (sea::raycast(&pw->pw, w, cam_local, cam_fwd, range, SEA_LAYER_WORLD, false, &wh, 0))
+        {
+            world_hit_ok = true;
+            max_t        = wh.dist;
+        }
+    }
+
+    /* 2. Test all live actors: wide cone for [V] shove, closest single-target capsule hit for melee/firearms */
+    u32 hits = 0;
+    f32 pad_rad = is_shove ? 0.55f : (is_firearm ? 0.16f : 0.36f);
+
+    i32 best_idx = -1;
+    f32 best_t   = 1.0e9f;
+    vec3_f32_t best_gpt = vec3_f32(0.0f, 0.0f, 0.0f);
+    u32 best_fx0 = 0xFFFFF2D0;
+    u32 best_fx1 = 0xFFD0A878;
+
+    for (u32 i = 0; i < PP_MAX_ACTORS; i++)
+    {
+        pp_actor_t *a = &pe->actors[i];
+        if (a->active == 0)
+        {
+            continue;
+        }
+
+        f32 ymin = 0.0f;
+        f32 ymax = 1.65f;
+        f32 rad  = 0.55f;
+        u32 fx0  = 0xFFFFF2D0;
+        u32 fx1  = 0xFFD0A878;
+        _ppe_kind_hitbox(a->kind, &ymin, &ymax, &rad, &fx0, &fx1);
+
+        f32 hit_t = 0.0f;
+        vec3_f32_t hit_gpt = a->world_pos;
+
+        if (is_shove)
+        {
+            /* Boss Curator and static Lamp-Watcher cannot be shoved/stunlocked */
+            if (a->kind == PP_ENT_CURATOR || a->kind == PP_ENT_LAMP)
+            {
+                continue;
+            }
+            vec3_f32_t mid_g = vec3_f32(a->world_pos.x, a->world_pos.y + (ymin + ymax) * 0.5f, a->world_pos.z);
+            vec3_f32_t to_a  = vec3_f32_sub(mid_g, cam_gpos);
+            f32 dist = vec3_f32_length(to_a);
+            if (dist <= range)
+            {
+                f32 dot = (dist >= 0.05f) ? vec3_f32_dot(vec3_f32_mul_scalar(to_a, 1.0f / dist), cam_fwd) : 1.0f;
+                bool los_ok = true;
+                if (pw && dist >= 0.15f)
+                {
+                    vec3_f32_t cam_l = sea::chunks_global_to_local(&pw->cm, cam_gpos);
+                    vec3_f32_t mid_l = sea::chunks_global_to_local(&pw->cm, mid_g);
+                    los_ok = sea::nav_has_los(&pw->pw, w, cam_l, mid_l, SEA_LAYER_WORLD, 0);
+                }
+                if (dot >= 0.45f && los_ok)
+                {
+                    hits++;
+                    f32 kdx  = a->world_pos.x - cam_gpos.x;
+                    f32 kdz  = a->world_pos.z - cam_gpos.z;
+                    f32 klen = sqrt_f32(kdx * kdx + kdz * kdz);
+                    f32 knx  = (klen > 0.01f) ? (kdx / klen) : cam_fwd.x;
+                    f32 knz  = (klen > 0.01f) ? (kdz / klen) : cam_fwd.z;
+                    a->stagger_timer   = 1.6f;
+                    a->hit_flash_timer = 0.12f;
+                    a->knock_vel       = vec3_f32(knx * 6.5f, 0.0f, knz * 6.5f);
+                    if (a3d)
+                    {
+                        sea::audio3d_play_at_named(a3d, "sfx_plank", mid_g, 2.0f, 16.0f, 0.85f);
+                    }
+                }
+            }
+        }
+        else
+        {
+            f32 cap_max = min_f32(range, max_t);
+            if (_ppe_ray_vs_actor_capsule(cam_gpos, cam_fwd, cap_max,
+                                          a->world_pos, ymin, ymax, rad + pad_rad, &hit_t, &hit_gpt))
+            {
+                bool los_ok = true;
+                if (pw)
+                {
+                    if (world_hit_ok && hit_t > max_t + 0.01f)
+                    {
+                        los_ok = false;
+                    }
+                    else
+                    {
+                        vec3_f32_t cam_l = sea::chunks_global_to_local(&pw->cm, cam_gpos);
+                        vec3_f32_t hit_l = sea::chunks_global_to_local(&pw->cm, hit_gpt);
+                        los_ok = sea::nav_has_los(&pw->pw, w, cam_l, hit_l, SEA_LAYER_WORLD, 0);
+                    }
+                }
+                if (los_ok && hit_t < best_t)
+                {
+                    best_t   = hit_t;
+                    best_idx = (i32)i;
+                    best_gpt = hit_gpt;
+                    best_fx0 = fx0;
+                    best_fx1 = fx1;
+                }
+            }
+            else if (!is_firearm)
+            {
+                /* Horizontal melee cleave arc fallback for fast/low enemies (walls still strictly block via LOS) */
+                vec3_f32_t mid_g = vec3_f32(a->world_pos.x, a->world_pos.y + (ymin + ymax) * 0.5f, a->world_pos.z);
+                vec3_f32_t to_a  = vec3_f32_sub(mid_g, cam_gpos);
+                f32 dist = vec3_f32_length(to_a);
+                if (dist <= cap_max && abs_f32(mid_g.y - cam_gpos.y) < 1.9f)
+                {
+                    f32 dot = (dist >= 0.05f) ? vec3_f32_dot(vec3_f32_mul_scalar(to_a, 1.0f / dist), cam_fwd) : 1.0f;
+                    if (dot >= 0.72f)
+                    {
+                        bool los_ok = true;
+                        if (pw && dist >= 0.15f)
+                        {
+                            vec3_f32_t cam_l = sea::chunks_global_to_local(&pw->cm, cam_gpos);
+                            vec3_f32_t mid_l = sea::chunks_global_to_local(&pw->cm, mid_g);
+                            los_ok = sea::nav_has_los(&pw->pw, w, cam_l, mid_l, SEA_LAYER_WORLD, 0);
+                        }
+                        if (los_ok && dist < best_t)
+                        {
+                            best_t   = dist;
+                            best_idx = (i32)i;
+                            best_gpt = mid_g;
+                            best_fx0 = fx0;
+                            best_fx1 = fx1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (!is_shove && best_idx >= 0)
+    {
+        pp_actor_t *a = &pe->actors[best_idx];
+        hits = 1;
+        f32 kdx  = a->world_pos.x - cam_gpos.x;
+        f32 kdz  = a->world_pos.z - cam_gpos.z;
+        f32 klen = sqrt_f32(kdx * kdx + kdz * kdz);
+        f32 knx  = (klen > 0.01f) ? (kdx / klen) : cam_fwd.x;
+        f32 knz  = (klen > 0.01f) ? (kdz / klen) : cam_fwd.z;
+
+        f32 eff_dmg = dmg;
+        if (a->armored != 0)
+        {
+            bool ap = (sv && sv->last_shot_ap);
+            eff_dmg = ap ? (dmg * 1.35f) : (dmg * 0.35f);
+        }
+        a->hp              = a->hp - eff_dmg;
+        a->hit_flash_timer = 0.16f;
+        a->stagger_timer   = (a->kind == PP_ENT_CURATOR)
+                           ? ((sv && sv->last_shot_ap) ? 2.6f : 0.0f)
+                           : ((a->kind == PP_ENT_LAMP) ? 0.0f : 0.45f);
+        f32 kspd           = (a->kind == PP_ENT_LAMP) ? 0.0f : (is_firearm ? 4.2f : 7.5f);
+        a->knock_vel       = vec3_f32(knx * kspd, 0.0f, knz * kspd);
+
+        /* Emit tactile impact particles right at the struck point in local render space */
+        if (ps)
+        {
+            vec3_f32_t lpt = pw ? sea::chunks_global_to_local(&pw->cm, best_gpt) : best_gpt;
+            u32 pcnt = (a->hp <= 0.0f) ? 22 : 12;
+            sea::particles_emit_burst(ps, &pe->dir.rng, lpt, pcnt,
+                                      1.6f, 5.2f, vec3_f32(0.0f, -9.8f, 0.0f),
+                                      0.11f, 0.02f, 0.22f, 0.55f,
+                                      best_fx0, best_fx1, SEA_BLEND_ALPHA);
+        }
+        if (a3d)
+        {
+            u8 *hsfx = (a->armored != 0) ? "sfx_tincan"
+                     : ((a->kind == PP_ENT_HOUND || a->kind == PP_ENT_FLAT_WALKER) ? "sfx_card_crack" : "sfx_plank");
+            sea::audio3d_play_at_named(a3d, hsfx, best_gpt, 2.0f, 22.0f, 0.95f);
+        }
+
+        bool killed = (a->hp <= 0.0f);
+        sea::_copy_str_n(&pe->last_hit_name[0], 24, _ppe_kind_name(a->kind));
+        pe->last_hit_hp     = max_f32(0.0f, a->hp);
+        pe->last_hit_max_hp = a->max_hp;
+        pe->last_hit_timer  = 1.85f;
+        pe->last_hit_killed = killed;
+
+        if (sv)
+        {
+            sv->hit_marker_timer = 0.24f;
+            sv->hit_marker_kill  = killed;
+        }
+
+        if (killed)
+        {
+            if (a->ent_h != 0)
+            {
+                sea::despawn(w, a->ent_h);
+                a->ent_h = 0;
+            }
+            u8 killed_kind = a->kind;
+            a->active = 0;
+            if (pe->live_count > 0)
+            {
+                pe->live_count--;
+            }
+            pe->kills++;
+            if (sv)
+            {
+                if (killed_kind == PP_ENT_PIP || killed_kind == PP_ENT_PEBBLE)
+                {
+                    u32 got = sea::kit_inv_add(&sv->db, &sv->inv, PP_ITEM_BATTERY, 1, 100, 100);
+                    survival_toast(sv, (got > 0)
+                                       ? ((killed_kind == PP_ENT_PEBBLE)
+                                          ? "Shattered Scout-Pebble! +1 AA Battery."
+                                          : "Shattered Pip! +1 AA Battery.")
+                                       : "Shattered entity (pack full -- AA Battery lost).");
+                }
+                else if (killed_kind == PP_ENT_HOUND)
+                {
+                    u32 got = sea::kit_inv_add(&sv->db, &sv->inv, PP_ITEM_CLOTH, 1, 100, 100);
+                    survival_toast(sv, (got > 0)
+                                       ? "Paper-Hound folded into drifting flyers (+1 Cloth)."
+                                       : "Paper-Hound folded (pack full).");
+                }
+                else
+                {
+                    u32 got = sea::kit_inv_add(&sv->db, &sv->inv, PP_ITEM_PARTS, 1, 100, 100);
+                    survival_toast(sv, (got > 0)
+                                       ? ((killed_kind == PP_ENT_HUMMER)
+                                          ? "Hummer CRT shattered! +1 Weapon Parts."
+                                          : "Entity collapsed! +1 Weapon Parts.")
+                                       : "Entity collapsed (pack full -- Parts lost).");
+                }
+            }
+        }
+    }
+
+    /* 3. If no creature was hit, resolve tactile hit against smashable crates & solid world surfaces! */
+    if (hits == 0 && world_hit_ok && pw)
+    {
+        /* Protect unique crate Bottled Water if pack has zero room before final shatter blow */
+        bool block_water_break = false;
+        if (sv)
+        {
+            for (u32 ci = 0; ci < pw->crate_count; ci++)
+            {
+                pp_crate_t *cr = &pw->crates[ci];
+                if (cr->active != 0 && cr->broken == 0 && cr->ent_h == wh.ent_h &&
+                    cr->drop_kind == 2 && (cr->hp - dmg) <= 0.0f)
+                {
+                    bool can_fit_w = (sea::kit_inv_used_slots(&sv->inv) < sea::kit_inv_capacity(&sv->inv));
+                    if (!can_fit_w)
+                    {
+                        for (u32 gi = 0; gi < sv->inv.active_slots; gi++)
+                        {
+                            if (sv->inv.grid[gi].def_id == PP_ITEM_WATER && sv->inv.grid[gi].count < 6)
+                            {
+                                can_fit_w = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!can_fit_w)
+                    {
+                        block_water_break = true;
+                        survival_toast(sv, "Pack full! Free a slot in [I] to collect Water from this crate.");
+                    }
+                    break;
+                }
+            }
+        }
+
+        bool crate_broken = false;
+        i32 cidx = block_water_break ? -1 : world_hit_crate(pw, w, wh.ent_h, dmg, &crate_broken);
+        vec3_f32_t fx_pos = vec3_f32_add(wh.point, vec3_f32_mul_scalar(wh.normal, 0.06f));
+        vec3_f32_t fx_gpos = sea::chunks_local_to_global(&pw->cm, fx_pos);
+
+        if (cidx >= 0)
+        {
+            if (ps)
+            {
+                u32 splinters = crate_broken ? 24 : 10;
+                sea::particles_emit_burst(ps, &pe->dir.rng, fx_pos, splinters,
+                                          1.8f, 5.6f, vec3_f32(0.0f, -11.0f, 0.0f),
+                                          0.13f, 0.03f, 0.24f, 0.62f,
+                                          0xFFD8A86A, 0xFF8C643A, SEA_BLEND_ALPHA);
+            }
+            if (a3d)
+            {
+                sea::audio3d_play_at_named(a3d, crate_broken ? "sfx_card_crack" : "sfx_plank",
+                                           fx_gpos, 2.0f, 20.0f, 0.95f);
+            }
+            if (sv)
+            {
+                sv->hit_marker_timer = 0.20f;
+                sv->hit_marker_kill  = crate_broken;
+                if (crate_broken)
+                {
+                    u8 dk = pw->crates[cidx].drop_kind;
+                    if (dk == 0)
+                    {
+                        u32 a0 = sea::kit_inv_add(&sv->db, &sv->inv, PP_ITEM_PLANKS, 2, 100, 100);
+                        survival_toast(sv, (a0 > 0) ? "Smashed supply crate! +2 Wood Planks"
+                                                    : "Smashed crate (pack full -- Planks lost!)");
+                    }
+                    else if (dk == 1)
+                    {
+                        u32 a0 = sea::kit_inv_add(&sv->db, &sv->inv, PP_ITEM_CLOTH, 2, 100, 100);
+                        u32 a1 = sea::kit_inv_add(&sv->db, &sv->inv, PP_ITEM_NAILS, 3, 100, 100);
+                        survival_toast(sv, (a0 > 0 && a1 > 0) ? "Smashed supply crate! +2 Cloth, +3 Nails"
+                                           : ((a0 > 0 || a1 > 0) ? "Smashed crate (partial fit -- pack nearly full)"
+                                                                 : "Smashed crate (pack full!)"));
+                    }
+                    else
+                    {
+                        u32 a1 = sea::kit_inv_add(&sv->db, &sv->inv, PP_ITEM_WATER,   1, 100, 100);
+                        u32 a0 = sea::kit_inv_add(&sv->db, &sv->inv, PP_ITEM_PEBBLES, 4, 100, 100);
+                        survival_toast(sv, (a0 > 0 && a1 > 0) ? "Smashed supply crate! +1 Water, +4 Pebbles"
+                                           : ((a1 > 0) ? "Smashed crate! +1 Bottled Water (pack full for Pebbles)"
+                                                       : "Smashed crate (pack full!)"));
+                    }
+                }
+            }
+            hits = 1;
+        }
+        else
+        {
+            /* Solid world surface impact (wall, car, fence, tree, door, road): sparks + thud! */
+            if (ps)
+            {
+                u32 sc0 = is_firearm ? 0xFFFFE890 : 0xFFE8DCC4;
+                u32 sc1 = is_firearm ? 0xFFFF7830 : 0xFF9A9282;
+                sea::particles_emit_burst(ps, &pe->dir.rng, fx_pos, is_firearm ? 10 : 7,
+                                          1.2f, 4.0f, vec3_f32(0.0f, -9.5f, 0.0f),
+                                          0.09f, 0.02f, 0.16f, 0.42f,
+                                          sc0, sc1, is_firearm ? SEA_BLEND_ADDITIVE : SEA_BLEND_ALPHA);
+            }
+            if (a3d)
+            {
+                sea::audio3d_play_at_named(a3d, is_firearm ? "sfx_tincan" : "sfx_plank",
+                                           fx_gpos, 1.5f, 18.0f, 0.72f);
+            }
+            if (sv)
+            {
+                sv->world_hit_timer = 0.15f;
+                sv->cam_kick_pitch  = sv->cam_kick_pitch + (is_firearm ? 0.035f : 0.025f);
+            }
+        }
+    }
+    return hits;
+}
+
+/* ---- Obstacle-Aware Nav Steering & Collider Slide Helpers (Zero Per-Query Heap Churn) ---- */
+
+bool _ppe_pos_clear(pp_world_t *pw, sea::world_t *w, vec3_f32_t gpos, f32 rad)
+{
+    if (!pw || !w)
+    {
+        return true;
+    }
+    vec3_f32_t lp = sea::chunks_global_to_local(&pw->cm, gpos);
+    aabb_f32_t box;
+    box.min = vec3_f32(lp.x - rad, lp.y + 0.48f, lp.z - rad);
+    box.max = vec3_f32(lp.x + rad, lp.y + 1.55f, lp.z + rad);
+    u32 hit_slot = 0;
+    return (sea::phys_query_aabb_slots(&pw->pw, w, &box, SEA_LAYER_WORLD, false, 0, &hit_slot, 1) == 0);
+}
+
+void _ppe_move_slide(pp_world_t *pw, sea::world_t *w, vec3_f32_t *pos, f32 step_x, f32 step_z, f32 rad = 0.34f)
+{
+    if (!pos || (abs_f32(step_x) < 1.0e-5f && abs_f32(step_z) < 1.0e-5f))
+    {
+        return;
+    }
+    vec3_f32_t cand = vec3_f32(pos->x + step_x, pos->y, pos->z + step_z);
+    if (_ppe_pos_clear(pw, w, cand, rad))
+    {
+        pos->x = cand.x;
+        pos->z = cand.z;
+        return;
+    }
+    vec3_f32_t cx = vec3_f32(pos->x + step_x, pos->y, pos->z);
+    if (abs_f32(step_x) >= 1.0e-5f && _ppe_pos_clear(pw, w, cx, rad))
+    {
+        pos->x = cx.x;
+        return;
+    }
+    vec3_f32_t cz = vec3_f32(pos->x, pos->y, pos->z + step_z);
+    if (abs_f32(step_z) >= 1.0e-5f && _ppe_pos_clear(pw, w, cz, rad))
+    {
+        pos->z = cz.z;
+    }
+}
+
+bool _ppe_steer_nav(pp_actor_t *a, pp_world_t *pw, vec3_f32_t goal_gpos, f32 dt,
+                    f32 *out_dx, f32 *out_dz)
+{
+    if (!a || !pw || !pw->nav_ready || pw->nav_rebuilding || !pw->nav.cells)
+    {
+        return false;
+    }
+    a->repath_timer = a->repath_timer - dt;
+    if (a->repath_timer <= 0.0f || a->path_len == 0 || a->path_idx >= a->path_len)
+    {
+        a->repath_timer = 0.45f;
+        vec3_f32_t s_loc = sea::chunks_global_to_local(&pw->cm, a->world_pos);
+        vec3_f32_t g_loc = sea::chunks_global_to_local(&pw->cm, goal_gpos);
+        vec3_f32_t wps[8];
+        u32 cnt = sea::nav_find_path(&pw->nav, s_loc, g_loc, &wps[0], 8, 512, true);
+        if (cnt > 0)
+        {
+            for (u32 k = 0; k < cnt && k < 8; k++)
+            {
+                a->path_pts[k] = sea::chunks_local_to_global(&pw->cm, wps[k]);
+            }
+            a->path_len = (u8)cnt;
+            a->path_idx = (cnt > 1) ? 1 : 0;
+        }
+        else
+        {
+            a->path_len = 0;
+            a->path_idx = 0;
+            return false;
+        }
+    }
+
+    while (a->path_idx < a->path_len)
+    {
+        f32 wx = a->path_pts[a->path_idx].x - a->world_pos.x;
+        f32 wz = a->path_pts[a->path_idx].z - a->world_pos.z;
+        f32 d2 = wx * wx + wz * wz;
+        if (d2 < 0.56f && a->path_idx + 1 < a->path_len)
+        {
+            a->path_idx++;
+            continue;
+        }
+        if (d2 > 0.0004f)
+        {
+            f32 inv = 1.0f / sqrt_f32(d2);
+            *out_dx = wx * inv;
+            *out_dz = wz * inv;
+            return true;
+        }
+        break;
+    }
+    return false;
+}
+
+/* ---- Per-Frame Bestiary & Cigar Ship Tick ---- */
+
+//# Update Cigar Ship flyover, First Contact trigger, director spawns, and all creature quirks.
+void entities_update(pp_entities_t *pe, sea::world_t *w, pp_world_t *pw,
+                     pp_assets_t *pa, pp_settings_t *cfg, pp_survival_t *sv,
+                     pp_shelter_t *sh, sea::clock_t *clk, sea::audio3d_t *a3d,
+                     vec3_f32_t player_gpos, vec3_f32_t cam_fwd, f32 dt)
+{
+    if (!pe || !w || !pw || !sv || dt <= 0.0f)
+    {
+        return;
+    }
+
+    sea::director_update(&pe->dir, dt, clk);
+
+    /* 1. Day-1 Neighborhood Awakening: stepping outside seeds a cul-de-sac Pip + street Paper-Hound,
+          and walking past the cul-de-sac (> 26m) launches the silent Cigar Ship flyover! */
+    f32 hdx = player_gpos.x - pw->house_origin.x;
+    f32 hdz = player_gpos.z - pw->house_origin.z;
+    f32 dist_home = sqrt_f32(hdx * hdx + hdz * hdz);
+    if (!pe->day1_encounters_seeded && dist_home > 11.5f && dist_home < 32.0f)
+    {
+        pe->day1_encounters_seeded = true;
+        entities_spawn(pe, w, pw, pa, cfg, PP_ENT_PIP,   vec3_f32(-6.5f, 0.0f, 26.0f), false, -1);
+        entities_spawn(pe, w, pw, pa, cfg, PP_ENT_HOUND, vec3_f32(34.0f, 0.0f, 27.0f), false, -1);
+        if (a3d)
+        {
+            sea::audio3d_play_at_named(a3d, "sfx_pip", vec3_f32(-6.5f, player_gpos.y, 26.0f), 4.0f, 45.0f, 0.75f);
+        }
+    }
+    if (!pe->cigar.first_contact_done && dist_home > 26.0f)
+    {
+        if (entities_trigger_cigar_flyover(pe, w, pw, pa, a3d, player_gpos))
+        {
+            survival_toast(sv, "Look up... a silent silver craft crosses the cracked sun.");
+        }
+    }
+
+    if (pe->last_hit_timer > 0.0f)
+    {
+        pe->last_hit_timer = max_f32(0.0f, pe->last_hit_timer - dt);
+    }
+
+    /* Update active Cigar Ship */
+    if (pe->cigar.active)
+    {
+        pe->cigar.world_pos.x = pe->cigar.world_pos.x + pe->cigar.vel.x * dt;
+        pe->cigar.world_pos.z = pe->cigar.world_pos.z + pe->cigar.vel.z * dt;
+        pe->cigar.timer       = pe->cigar.timer - dt;
+        f32 cdx = pe->cigar.world_pos.x - player_gpos.x;
+        f32 cdz = pe->cigar.world_pos.z - player_gpos.z;
+        f32 cdist = sqrt_f32(cdx * cdx + cdz * cdz);
+        pe->cigar.shimmer_strength = clamp_f32(1.0f - cdist / 160.0f, 0.0f, 1.0f);
+        if (pe->cigar.ent_h != 0 && sea::entity_valid(w, pe->cigar.ent_h))
+        {
+            sea::entity_t *ce = sea::entity_get(w, pe->cigar.ent_h);
+            if (ce)
+            {
+                ce->pos = sea::chunks_global_to_local(&pw->cm, pe->cigar.world_pos);
+            }
+        }
+        if (pe->cigar.timer <= 0.0f)
+        {
+            if (pe->cigar.ent_h != 0)
+            {
+                sea::despawn(w, pe->cigar.ent_h);
+                pe->cigar.ent_h = 0;
+            }
+            pe->cigar.active           = false;
+            pe->cigar.shimmer_strength = 0.0f;
+        }
+    }
+
+    if (pe->strobe_stun_timer > 0.0f)
+    {
+        pe->strobe_stun_timer = max_f32(0.0f, pe->strobe_stun_timer - dt);
+    }
+    pe->ophanim_gaze_strength = 0.0f;
+    pe->vacuum_silence        = false;
+
+    /* Cracked-Sun Eclipse automatically summons hovering Glass Bell harvester */
+    if (entities_is_eclipse(pe) && !pe->bell.active && dist_home > 40.0f)
+    {
+        if (entities_trigger_glass_bell(pe, w, pw, pa, a3d, vec3_f32(player_gpos.x + 28.0f, player_gpos.y, player_gpos.z - 28.0f)))
+        {
+            survival_toast(sv, "ECLIPSE HARVESTER: Glass Bell descending overhead!");
+        }
+    }
+    if (pe->bell.active)
+    {
+        pe->bell.timer = pe->bell.timer - dt;
+        if (!pe->bell.deployed_curator && pe->bell.timer < 30.0f)
+        {
+            pe->bell.deployed_curator = true;
+            entities_spawn(pe, w, pw, pa, cfg, PP_ENT_CURATOR,
+                           vec3_f32(pe->bell.world_pos.x, player_gpos.y, pe->bell.world_pos.z));
+            pe->pending_tts_call = true;
+            sea::_copy_str_n(&pe->pending_tts_text[0], 96,
+                             "Good evening, {name}. Please remain still for cataloguing.");
+        }
+        if (pe->bell.timer <= 0.0f)
+        {
+            if (pe->bell.ent_h != 0)
+            {
+                sea::despawn(w, pe->bell.ent_h);
+                pe->bell.ent_h = 0;
+            }
+            pe->bell.active              = false;
+            pe->bell.levitation_strength = 0.0f;
+        }
+    }
+
+    /* Deploy Triangle-Skimmer if gunshot or Scout-Pebble siren vectored one in */
+    if (pe->skimmer_call_pending && !pe->skimmer.active)
+    {
+        pe->skimmer_call_pending = false;
+        if (entities_trigger_skimmer(pe, w, pw, pa, a3d, pe->skimmer_call_pos))
+        {
+            survival_toast(sv, "OVERHEAD: Triangle-Skimmer sweeping! Find cover or toss a Flare!");
+        }
+    }
+
+    /* Update active Triangle-Skimmer & Escapable 6-Second Tractor-Beam Pull */
+    if (pe->skimmer.active)
+    {
+        pe->skimmer.timer = pe->skimmer.timer - dt;
+        if (pe->skimmer.scrambled_timer > 0.0f)
+        {
+            pe->skimmer.scrambled_timer = max_f32(0.0f, pe->skimmer.scrambled_timer - dt);
+            pe->skimmer.beam_lock_sec   = 0.0f;
+            pe->skimmer.shimmer_strength = 0.15f;
+        }
+        else
+        {
+            f32 sdx = player_gpos.x - pe->skimmer.world_pos.x;
+            f32 sdz = player_gpos.z - pe->skimmer.world_pos.z;
+            f32 sdist = sqrt_f32(sdx * sdx + sdz * sdz);
+            if (sdist > 0.5f)
+            {
+                pe->skimmer.world_pos.x = pe->skimmer.world_pos.x + (sdx / sdist) * 5.2f * dt;
+                pe->skimmer.world_pos.z = pe->skimmer.world_pos.z + (sdz / sdist) * 5.2f * dt;
+            }
+            pe->skimmer.world_pos.y = player_gpos.y + 18.0f;
+
+            bool under_cover = world_is_under_sky_cover(pw, player_gpos);
+            bool flare_jam   = false;
+            if (sv->flare_active)
+            {
+                f32 fdx = player_gpos.x - sv->flare_world_pos.x;
+                f32 fdz = player_gpos.z - sv->flare_world_pos.z;
+                if (fdx * fdx + fdz * fdz < 484.0f)
+                {
+                    flare_jam = true;
+                }
+            }
+
+            if (flare_jam)
+            {
+                if (pe->skimmer.beam_lock_sec > 0.0f)
+                {
+                    pe->skimmer.escapes++;
+                }
+                pe->skimmer.beam_lock_sec   = 0.0f;
+                pe->skimmer.scrambled_timer = 8.0f;
+                survival_toast(sv, "Flare scrambled the Triangle-Skimmer beam!");
+            }
+            else if (under_cover)
+            {
+                if (pe->skimmer.beam_lock_sec > 0.0f)
+                {
+                    pe->skimmer.escapes++;
+                    survival_toast(sv, "Ducked under cover -- Tractor Beam broken!");
+                }
+                pe->skimmer.beam_lock_sec    = 0.0f;
+                pe->skimmer.shimmer_strength = 0.2f;
+            }
+            else if (sdist < 10.5f)
+            {
+                pe->skimmer.beam_lock_sec    = pe->skimmer.beam_lock_sec + dt;
+                pe->skimmer.shimmer_strength = clamp_f32(0.35f + pe->skimmer.beam_lock_sec * 0.14f, 0.0f, 1.0f);
+                if (pe->skimmer.beam_lock_sec >= 6.0f)
+                {
+                    pe->skimmer.abducted = true;
+                }
+            }
+            else
+            {
+                pe->skimmer.beam_lock_sec    = max_f32(0.0f, pe->skimmer.beam_lock_sec - dt * 1.5f);
+                pe->skimmer.shimmer_strength = 0.25f;
+            }
+        }
+
+        if (pe->skimmer.ent_h != 0 && sea::entity_valid(w, pe->skimmer.ent_h))
+        {
+            sea::entity_t *se = sea::entity_get(w, pe->skimmer.ent_h);
+            if (se)
+            {
+                se->pos = sea::chunks_global_to_local(&pw->cm, pe->skimmer.world_pos);
+            }
+        }
+        if (pe->skimmer.timer <= 0.0f && pe->skimmer.beam_lock_sec <= 0.0f)
+        {
+            if (pe->skimmer.ent_h != 0)
+            {
+                sea::despawn(w, pe->skimmer.ent_h);
+                pe->skimmer.ent_h = 0;
+            }
+            pe->skimmer.active           = false;
+            pe->skimmer.shimmer_strength = 0.0f;
+        }
+    }
+
+    /* 2. Periodic open-world director spawns once outside origin house yard */
+    if (dist_home > 38.0f && pe->live_count < 4)
+    {
+        pe->spawn_accum = pe->spawn_accum + dt;
+        if (pe->spawn_accum >= 10.0f)
+        {
+            pe->spawn_accum = 0.0f;
+            u32 bid = sea::biomes_sample_id(&pw->bw, player_gpos.x, player_gpos.z);
+            u32 rid = sea::director_roll_spawn(&pe->dir, clk, dist_home, bid, false);
+            if (rid != 0)
+            {
+                f32 ang = sea::rng_range_f32(&pe->dir.rng, 0.0f, TAU_F32);
+                vec3_f32_t sp = vec3_f32(player_gpos.x + cos_f32(ang) * 26.0f,
+                                         0.0f,
+                                         player_gpos.z + sin_f32(ang) * 26.0f);
+                entities_spawn(pe, w, pw, pa, cfg, (u8)rid, sp, false, -1);
+            }
+        }
+    }
+
+    /* 3. Tick active creatures with unique Slice 5 gimmicks */
+    bool bleeding = sea::vitals_has_flag(&sv->vitals, KIT_STAT_BLEEDING);
+    bool any_breach_alive = false;
+
+    for (u32 i = 0; i < PP_MAX_ACTORS; i++)
+    {
+        pp_actor_t *a = &pe->actors[i];
+        if (a->active == 0)
+        {
+            continue;
+        }
+        if (a->state == PP_AI_BREACH || a->breach_slot_idx >= 0)
+        {
+            any_breach_alive = true;
+        }
+        if (a->attack_cd > 0.0f)
+        {
+            a->attack_cd = max_f32(0.0f, a->attack_cd - dt);
+        }
+        if (a->stagger_timer > 0.0f)
+        {
+            a->stagger_timer = max_f32(0.0f, a->stagger_timer - dt);
+        }
+        if (a->hit_flash_timer > 0.0f)
+        {
+            a->hit_flash_timer = max_f32(0.0f, a->hit_flash_timer - dt);
+        }
+        if (abs_f32(a->knock_vel.x) > 0.05f || abs_f32(a->knock_vel.z) > 0.05f)
+        {
+            _ppe_move_slide(pw, w, &a->world_pos, a->knock_vel.x * dt, a->knock_vel.z * dt);
+            f32 damp = clamp_f32(1.0f - dt * 10.0f, 0.0f, 1.0f);
+            a->knock_vel.x = a->knock_vel.x * damp;
+            a->knock_vel.z = a->knock_vel.z * damp;
+        }
+        if (a->alert_timer > 0.0f)
+        {
+            a->alert_timer = max_f32(0.0f, a->alert_timer - dt);
+        }
+
+        f32 dx   = player_gpos.x - a->world_pos.x;
+        f32 dz   = player_gpos.z - a->world_pos.z;
+        f32 dist = sqrt_f32(dx * dx + dz * dz);
+        f32 dy_p = abs_f32(player_gpos.y - a->world_pos.y);
+
+        /* Despawn far-away non-breach actors (>120m) so open-world director pool never stagnates */
+        if (a->state != PP_AI_BREACH && dist > 120.0f)
+        {
+            if (a->ent_h != 0)
+            {
+                sea::despawn(w, a->ent_h);
+                a->ent_h = 0;
+            }
+            a->active = 0;
+            if (pe->live_count > 0)
+            {
+                pe->live_count--;
+            }
+            continue;
+        }
+
+        f32 invd = (dist > 0.01f) ? (1.0f / dist) : 1.0f;
+
+        /* Pitch-safe 3D normalized gaze / flashlight cone dot + world LOS check */
+        f32 aim_y = (a->kind == PP_ENT_OPHANIM) ? 1.75f : ((a->kind == PP_ENT_PEBBLE) ? 1.45f : 0.90f);
+        vec3_f32_t eye_g = vec3_f32(player_gpos.x, player_gpos.y + 1.55f, player_gpos.z);
+        vec3_f32_t mid_g = vec3_f32(a->world_pos.x, a->world_pos.y + aim_y, a->world_pos.z);
+        vec3_f32_t to_a3 = vec3_f32_sub(mid_g, eye_g);
+        f32 dist3 = vec3_f32_length(to_a3);
+        f32 to_actor_dot = (dist3 > 0.01f)
+                         ? vec3_f32_dot(vec3_f32_mul_scalar(to_a3, 1.0f / dist3), cam_fwd)
+                         : 1.0f;
+        bool has_world_los = false;
+        if (dist < 36.0f)
+        {
+            vec3_f32_t eye_l = sea::chunks_global_to_local(&pw->cm, eye_g);
+            vec3_f32_t mid_l = sea::chunks_global_to_local(&pw->cm, mid_g);
+            has_world_los = sea::nav_has_los(&pw->pw, w, eye_l, mid_l, SEA_LAYER_WORLD, 0);
+        }
+        bool light_active = (sv->flashlight_on && survival_has_light_src(sv));
+        bool in_beam = (light_active && dist < 22.0f && to_actor_dot > 0.85f && has_world_los);
+
+        f32 move_spd = 0.0f;
+        f32 dir_x    = dx * invd;
+        f32 dir_z    = dz * invd;
+
+        /* Compute breach exterior attack goal (1.25m outside entry wall normal) or pebble alert target */
+        vec3_f32_t move_goal = player_gpos;
+        bool use_custom_goal = false;
+        if (a->state == PP_AI_BREACH && sh && a->breach_slot_idx >= 0 && a->breach_slot_idx < PP_SHELTER_SLOTS)
+        {
+            i32 bsi = a->breach_slot_idx;
+            if (bsi == PP_SHL_HALL_TRAP)
+            {
+                bsi = PP_SHL_FRONT_DOOR;
+            }
+            vec3_f32_t sp = sh->slot_pos[bsi];
+            if (bsi == PP_SHL_WIN_KITCHEN)
+            {
+                move_goal = vec3_f32(sp.x - 1.25f, sp.y, sp.z);
+            }
+            else
+            {
+                move_goal = vec3_f32(sp.x, sp.y, sp.z + 1.25f);
+            }
+            use_custom_goal = true;
+        }
+        else if (a->alert_timer > 0.0f && !(dist < 10.0f && has_world_los))
+        {
+            f32 adx = a->alert_pos.x - a->world_pos.x;
+            f32 adz = a->alert_pos.z - a->world_pos.z;
+            if (adx * adx + adz * adz < 2.25f)
+            {
+                a->alert_timer = 0.0f;
+            }
+            else
+            {
+                move_goal       = a->alert_pos;
+                use_custom_goal = true;
+            }
+        }
+        if (use_custom_goal)
+        {
+            f32 gdx = move_goal.x - a->world_pos.x;
+            f32 gdz = move_goal.z - a->world_pos.z;
+            f32 gd  = sqrt_f32(gdx * gdx + gdz * gdz);
+            if (gd > 0.05f)
+            {
+                dir_x = gdx / gd;
+                dir_z = gdz / gd;
+            }
+        }
+
+        /* Obstacle-aware A* path steering for ground stalkers around walls, fences, and parked cars */
+        bool is_ground_nav = (a->kind == PP_ENT_PIP || a->kind == PP_ENT_HOUND ||
+                              a->kind == PP_ENT_FLAT_WALKER || a->kind == PP_ENT_HUMMER ||
+                              a->kind == PP_ENT_CURATOR || a->kind == PP_ENT_SEAM_WEAVER);
+        if (is_ground_nav && a->stagger_timer <= 0.0f && a->state != PP_AI_FLEE &&
+            (use_custom_goal || dist > 2.2f))
+        {
+            f32 ndx = dir_x;
+            f32 ndz = dir_z;
+            if (_ppe_steer_nav(a, pw, move_goal, dt, &ndx, &ndz))
+            {
+                dir_x = ndx;
+                dir_z = ndz;
+            }
+        }
+
+        if (a->stagger_timer > 0.0f)
+        {
+            move_spd = 0.0f;
+        }
+        else if (a->kind == PP_ENT_PIP)
+        {
+            /* Pip: freezes dead motionless under flashlight; 12-fps stepped bursts when unlit */
+            if (in_beam)
+            {
+                a->state = PP_AI_FROZEN;
+                move_spd = 0.0f;
+            }
+            else
+            {
+                a->state      = (dist < 28.0f || a->alert_timer > 0.0f) ? PP_AI_CHASE : PP_AI_STALK;
+                a->step_accum = a->step_accum + dt;
+                if (a->step_accum >= 0.083f)
+                {
+                    a->step_accum = 0.0f;
+                    if (dist > 0.85f || use_custom_goal)
+                    {
+                        _ppe_move_slide(pw, w, &a->world_pos, dir_x * 0.42f, dir_z * 0.42f);
+                    }
+                    a->yaw = atan2_f32(dir_x, dir_z);
+                }
+            }
+        }
+        else if (a->kind == PP_ENT_HOUND)
+        {
+            /* Paper-Hound: panics from lit Road Flare; smells BLEEDING from 40m */
+            bool flare_panic = false;
+            if (sv->flare_active)
+            {
+                f32 fdx = a->world_pos.x - sv->flare_world_pos.x;
+                f32 fdz = a->world_pos.z - sv->flare_world_pos.z;
+                if (fdx * fdx + fdz * fdz < 256.0f)
+                {
+                    flare_panic = true;
+                    f32 fl = sqrt_f32(fdx * fdx + fdz * fdz);
+                    dir_x  = (fl > 0.01f) ? (fdx / fl) : 1.0f;
+                    dir_z  = (fl > 0.01f) ? (fdz / fl) : 0.0f;
+                }
+            }
+            if (flare_panic)
+            {
+                a->state = PP_AI_FLEE;
+                move_spd = 6.2f;
+            }
+            else if (dist < (bleeding ? 40.0f : 24.0f) || a->alert_timer > 0.0f || a->state == PP_AI_BREACH)
+            {
+                if (a->state != PP_AI_BREACH)
+                {
+                    a->state = PP_AI_CHASE;
+                }
+                move_spd = 4.6f;
+                a->step_accum = a->step_accum + dt;
+                if (dist < 24.0f && a->step_accum >= 0.95f && a3d)
+                {
+                    a->step_accum = 0.0f;
+                    sea::audio3d_play_at_named(a3d, "sfx_hound", a->world_pos, 2.0f, 26.0f, 0.65f);
+                }
+            }
+            a->yaw = atan2_f32(dir_x, dir_z);
+        }
+        else if (a->kind == PP_ENT_FLAT_WALKER)
+        {
+            /* Flat-Walker: stays razor-thin edge-on while stalking afar, snaps face-on < 9m! */
+            f32 face_yaw = atan2_f32(dir_x, dir_z);
+            if (dist < 9.0f)
+            {
+                if (a->face_snapped == 0)
+                {
+                    a->face_snapped = 1;
+                    pe->flat_snaps++;
+                    if (a3d)
+                    {
+                        sea::audio3d_play_at_named(a3d, "sfx_card_crack", a->world_pos, 2.0f, 25.0f, 0.95f);
+                    }
+                    pe->pending_tts_call = true;
+                    sea::_copy_str_n(&pe->pending_tts_text[0], 96, "Nice weather, {name}. Open the latch.");
+                }
+                a->yaw   = face_yaw;
+                move_spd = 3.1f;
+            }
+            else
+            {
+                a->face_snapped = 0;
+                a->yaw   = face_yaw + HALF_PI_F32; /* razor-thin edge-on stealth! */
+                move_spd = (dist < 32.0f || a->alert_timer > 0.0f || a->state == PP_AI_BREACH) ? 2.4f : 0.8f;
+            }
+        }
+        else if (a->kind == PP_ENT_PEBBLE)
+        {
+            /* Scout-Pebble: tracks player for 4.0s in unobstructed open sight, then fires Siren Ping! */
+            bool has_los = (dist < 34.0f && !world_is_under_sky_cover(pw, player_gpos) && has_world_los);
+            if (has_los)
+            {
+                a->state      = PP_AI_CHASE;
+                a->lock_timer = a->lock_timer + dt;
+                a->yaw        = atan2_f32(dir_x, dir_z);
+                move_spd      = (dist > 11.0f) ? 3.2f : 0.0f;
+                if (a->lock_timer >= 4.0f)
+                {
+                    a->lock_timer            = 0.0f;
+                    pe->siren_pings++;
+                    pe->skimmer_call_pending = true;
+                    pe->skimmer_call_pos     = player_gpos;
+                    if (a3d)
+                    {
+                        sea::audio3d_play_at_named(a3d, "sfx_radio_ping", a->world_pos, 4.0f, 90.0f, 1.0f);
+                    }
+                    survival_toast(sv, "SIREN PING! Scout-Pebble locked you -- Skimmer inbound!");
+                }
+            }
+            else
+            {
+                a->lock_timer = max_f32(0.0f, a->lock_timer - dt * 2.0f);
+                a->state      = PP_AI_STALK;
+                move_spd      = 0.0f;
+            }
+        }
+        else if (a->kind == PP_ENT_LAMP)
+        {
+            /* Lamp-Watcher: stands motionless like a streetlight until victim enters 5.5m strobe with LOS! */
+            a->yaw   = atan2_f32(dir_x, dir_z);
+            move_spd = 0.0f;
+            if (dist < 5.5f && dy_p < 2.5f && to_actor_dot > -0.25f && has_world_los && a->attack_cd <= 0.0f)
+            {
+                pe->strobe_stun_timer = 1.8f;
+                sea::vitals_add(&sv->vitals, PP_VIT_LUCIDITY, -12.0f);
+                a->attack_cd = 5.5f;
+                survival_toast(sv, "BLINDING STROBE! That was NOT a real streetlamp!");
+            }
+        }
+        else if (a->kind == PP_ENT_HUMMER)
+        {
+            /* Hummer: slow armored appliance brute that smashes shelter boards & shrugs off light fire */
+            a->yaw = atan2_f32(dir_x, dir_z);
+            if (dist < 36.0f || a->alert_timer > 0.0f || a->state == PP_AI_BREACH)
+            {
+                if (a->state != PP_AI_BREACH)
+                {
+                    a->state = PP_AI_CHASE;
+                }
+                move_spd = 1.95f;
+            }
+        }
+        else if (a->kind == PP_ENT_OPHANIM)
+        {
+            /* Ophanim-9: counter-rotating nested rings; direct eye contact shreds Lucidity unless blinded by Flare! */
+            a->yaw   = a->yaw + dt * 2.4f;
+            move_spd = (dist > 8.0f && dist < 44.0f) ? 2.2f : 0.0f;
+            bool flare_blind = (sv->flare_active &&
+                                vec3_f32_length(vec3_f32_sub(a->world_pos, sv->flare_world_pos)) < 16.0f);
+            if (!flare_blind && dist < 28.0f && to_actor_dot > 0.78f && has_world_los)
+            {
+                pe->ophanim_gaze_strength = max_f32(pe->ophanim_gaze_strength, clamp_f32(1.0f - dist / 28.0f, 0.25f, 1.0f));
+                sea::vitals_add(&sv->vitals, PP_VIT_LUCIDITY, -16.0f * dt);
+            }
+        }
+        else if (a->kind == PP_ENT_SEAM_WEAVER)
+        {
+            /* Seam-Weaver: drops all ambient audio to dead vacuum silence & blinks through fog */
+            a->yaw = atan2_f32(dir_x, dir_z);
+            if (dist < 26.0f)
+            {
+                pe->vacuum_silence = true;
+            }
+            move_spd = (dist < 38.0f) ? 2.7f : 0.6f;
+        }
+        else if (a->kind == PP_ENT_CURATOR)
+        {
+            /* The Curator: walks relentlessly slightly faster than exhausted pace to catalogue <Name> intact! */
+            a->yaw = atan2_f32(dir_x, dir_z);
+            a->state = PP_AI_CHASE;
+            move_spd = 3.6f;
+            if (dist < 1.95f && dy_p < 2.1f && has_world_los && a->stagger_timer <= 0.0f)
+            {
+                pe->curator_captured = true;
+            }
+        }
+
+        if (move_spd > 0.0f)
+        {
+            if (a->kind == PP_ENT_PEBBLE || a->kind == PP_ENT_OPHANIM)
+            {
+                a->world_pos.x = a->world_pos.x + dir_x * move_spd * dt;
+                a->world_pos.z = a->world_pos.z + dir_z * move_spd * dt;
+            }
+            else if (dist > 0.85f || a->state == PP_AI_FLEE || use_custom_goal)
+            {
+                _ppe_move_slide(pw, w, &a->world_pos, dir_x * move_spd * dt, dir_z * move_spd * dt);
+            }
+        }
+        a->world_pos.y = sea::terrain_height_at(&pw->ter, a->world_pos.x, a->world_pos.z);
+
+        /* Breach pounding on shelter slot (only when physically at the slot & not staggered) */
+        if (a->state == PP_AI_BREACH && sh && a->stagger_timer <= 0.0f &&
+            a->breach_slot_idx >= 0 && a->breach_slot_idx < PP_SHELTER_SLOTS)
+        {
+            i32 bsi = (a->breach_slot_idx == PP_SHL_HALL_TRAP) ? PP_SHL_FRONT_DOOR : a->breach_slot_idx;
+            vec3_f32_t sp = sh->slot_pos[bsi];
+            f32 sdx = sp.x - a->world_pos.x;
+            f32 sdz = sp.z - a->world_pos.z;
+            if ((sdx * sdx + sdz * sdz) < 9.0f && a->attack_cd <= 0.0f)
+            {
+                if (sh->slots[bsi].hp > 0.0f)
+                {
+                    f32 bdmg = (a->kind == PP_ENT_HUMMER) ? 26.0f : 12.0f;
+                    sea::fort_slot_damage(&pw->cm.deltas, &sh->slots[bsi], bdmg);
+                    shelter_sync_visuals(sh, pw, w, pa);
+                    a->attack_cd = 2.0f;
+                }
+                /* Once door breaks (hp<=0) or window planks shatter (planks==0), storm inside! */
+                if (sh->slots[bsi].kind == KIT_SLOT_DOOR && sh->slots[bsi].hp <= 0.0f)
+                {
+                    if (!pw->front_door_open)
+                    {
+                        world_toggle_front_door(pw, w, a3d);
+                        survival_toast(sv, "CRACK! The front door gave way!");
+                    }
+                    a->state = PP_AI_CHASE;
+                }
+                else if (sh->slots[bsi].kind == KIT_SLOT_WINDOW && sh->slots[bsi].planks == 0)
+                {
+                    a->state = PP_AI_CHASE;
+                }
+            }
+        }
+        if (dist < 1.9f && dy_p < 2.1f && has_world_los && a->attack_cd <= 0.0f && a->stagger_timer <= 0.0f &&
+            a->state != PP_AI_FROZEN && a->state != PP_AI_FLEE &&
+            a->kind != PP_ENT_PEBBLE && a->kind != PP_ENT_LAMP && a->kind != PP_ENT_CURATOR)
+        {
+            f32 armor = sea::kit_inv_total_armor(&sv->db, &sv->inv);
+            f32 raw_d = (a->kind == PP_ENT_HUMMER) ? 24.0f
+                      : ((a->kind == PP_ENT_FLAT_WALKER) ? 18.0f
+                      : ((a->kind == PP_ENT_HOUND) ? 14.0f : 9.0f));
+            f32 net_d = max_f32(3.0f, raw_d - armor * 0.35f);
+            sea::vitals_add(&sv->vitals, PP_VIT_HEALTH, -net_d);
+            sea::vitals_add(&sv->vitals, PP_VIT_LUCIDITY, -5.0f);
+            if (a->kind == PP_ENT_HOUND)
+            {
+                sea::vitals_set_flag(&sv->vitals, KIT_STAT_BLEEDING, true);
+            }
+            a->attack_cd = 1.4f;
+        }
+
+        /* Sync visual entity transform */
+        if (a->ent_h != 0 && sea::entity_valid(w, a->ent_h))
+        {
+            sea::entity_t *e = sea::entity_get(w, a->ent_h);
+            if (e)
+            {
+                f32 yof = (a->kind == PP_ENT_OPHANIM) ? 1.65f
+                        : ((a->kind == PP_ENT_PEBBLE) ? 1.45f : 0.0f);
+                e->pos   = sea::chunks_global_to_local(&pw->cm, vec3_f32(a->world_pos.x, a->world_pos.y + yof, a->world_pos.z));
+                e->rot.y = a->yaw;
+                u32 base_col = (a->kind == PP_ENT_SEAM_WEAVER) ? 0xFF3E324C : 0xFFFFFFFF;
+                e->color = (a->hit_flash_timer > 0.0f) ? 0xFFFF6858 : base_col;
+                if (a->kind == PP_ENT_OPHANIM)
+                {
+                    e->rot.x = a->yaw * 0.7f;
+                }
+                else
+                {
+                    e->rot.x = (a->stagger_timer > 0.0f) ? (-0.26f * clamp_f32(a->stagger_timer * 2.0f, 0.0f, 1.0f)) : 0.0f;
+                }
+
+                /* Drive real 4-bone skeletal animation clips dynamically from AI state */
+                if (a->kind == PP_ENT_HOUND)
+                {
+                    u32 want_clip = (a->state == PP_AI_CHASE || a->state == PP_AI_BREACH || a->state == PP_AI_FLEE) ? 1 : 0;
+                    f32 want_spd  = (a->stagger_timer > 0.0f) ? 0.25f : ((move_spd > 0.1f) ? 1.15f : 0.55f);
+                    sea::entity_set_skel_anim(e, want_clip, want_spd, a->state != PP_AI_FROZEN, true);
+                }
+                else if (a->kind == PP_ENT_FLAT_WALKER)
+                {
+                    u32 want_clip = (a->face_snapped != 0 || a->state == PP_AI_BREACH) ? 1 : 0;
+                    f32 want_spd  = (a->stagger_timer > 0.0f) ? 0.30f : ((move_spd > 0.1f) ? 1.05f : 0.70f);
+                    sea::entity_set_skel_anim(e, want_clip, want_spd, a->state != PP_AI_FROZEN, true);
+                }
+            }
+        }
+    }
+
+    if (sh && sh->breach_active)
+    {
+        sh->breach_timer = sh->breach_timer - dt;
+        if (!any_breach_alive || sh->breach_timer <= 0.0f)
+        {
+            /* Cleanly despawn any retreating breach wave actors so live_count never leaks/caps spawns */
+            for (u32 bi = 0; bi < PP_MAX_ACTORS; bi++)
+            {
+                pp_actor_t *ba = &pe->actors[bi];
+                if (ba->active != 0 && (ba->state == PP_AI_BREACH || ba->breach_slot_idx >= 0))
+                {
+                    if (ba->ent_h != 0)
+                    {
+                        sea::despawn(w, ba->ent_h);
+                        ba->ent_h = 0;
+                    }
+                    ba->active = 0;
+                    if (pe->live_count > 0)
+                    {
+                        pe->live_count--;
+                    }
+                }
+            }
+            sh->breach_active = false;
+            sh->breaches_survived++;
+            survival_toast(sv, "Survived the 2:30 AM breach!");
+        }
+    }
+}
+
+} // namespace pp
+
+#endif

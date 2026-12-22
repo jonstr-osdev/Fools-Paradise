@@ -1,0 +1,374 @@
+/*************************************************************************************//*
+/
+/  GFX Truevision TGA Image Codec Library
+/   - Pure-MOSL decoder producing SSOT gfx::tex_t (0xAARRGGBB, top-down row-major)
+/   - Supports types 2 (uncompressed true-color 16/24/32bpp), 3 (uncompressed gray 8bpp),
+/     10 (RLE true-color 16/24/32bpp), and 11 (RLE gray 8bpp)
+/   - Honors origin flags (top-left vs bottom-left, left-to-right vs right-to-left)
+/     and preserves 8-bit alpha on 32bpp (and 1-bit alpha on 16bpp when declared)
+/
+*//*************************************************************************************/
+
+/*
+ * Mental Model: TGA Header, Origin Bits & RLE Packet Framing
+ * ----------------------------------------------------------
+ * 1. 18-byte header (little-endian):
+ *      [0]     id_len          length of optional image ID block after header
+ *      [1]     color_map_type  0 = none, 1 = color map present (skipped for types 2/3/10/11)
+ *      [2]     image_type      2 = raw RGB, 3 = raw gray, 10 = RLE RGB, 11 = RLE gray
+ *      [5..6]  cmap_len        color map entries; [7] cmap_bits (bits per entry)
+ *      [12..13] width, [14..15] height (1..4096)
+ *      [16]    pixel_depth     16/24/32 for true-color, 8 for grayscale
+ *      [17]    descriptor:
+ *                bits [3:0] = alpha_bits (0 or 8 for 32bpp; 0 or 1 for 16bpp)
+ *                bit  4 (0x10) = origin_right (1 = right-to-left X flip)
+ *                bit  5 (0x20) = origin_top   (1 = top-left Y=0 first; 0 = bottom-left)
+ *                bits [7:6] = reserved (must be 0)
+ *
+ * 2. RLE packets (types 10 and 11):
+ *    Each packet begins with a 1-byte header h:
+ *      - count = (h & 0x7F) + 1 (1..128 pixels).
+ *      - (h & 0x80) != 0: RLE run -- 1 pixel follows, repeated count times.
+ *      - (h & 0x80) == 0: Raw run -- count literal pixels follow.
+ *    Every packet is strictly bounds-checked against both input length and w * h.
+ */
+
+#ifndef MOSL_GFX_TEX
+#include "/lib/gfx/tex.mosl"
+#endif
+
+#ifndef MOSL_GFX_TGA
+#define MOSL_GFX_TGA
+
+#define TGA_HDR_SIZE        18
+#define TGA_ABS_MAX_DIM     4096
+
+#define TGA_TYPE_RAW_RGB    2
+#define TGA_TYPE_RAW_GRAY   3
+#define TGA_TYPE_RLE_RGB    10
+#define TGA_TYPE_RLE_GRAY   11
+
+namespace gfx
+{
+
+u16 _tga_read_u16_le(u8 *data, u64 offs)
+{
+    return (u16)((u32)data[offs + 0] | ((u32)data[offs + 1] << 8));
+}
+
+u32 _tga_decode_pixel(u8 *p, u8 bpp, u8 alpha_bits)
+{
+    if (bpp == 32)
+    {
+        u32 b = (u32)p[0];
+        u32 g = (u32)p[1];
+        u32 r = (u32)p[2];
+        u32 a = (u32)p[3];
+        return (a << 24) | (r << 16) | (g << 8) | b;
+    }
+    if (bpp == 24)
+    {
+        u32 b = (u32)p[0];
+        u32 g = (u32)p[1];
+        u32 r = (u32)p[2];
+        return 0xFF000000 | (r << 16) | (g << 8) | b;
+    }
+    if (bpp == 16)
+    {
+        u32 raw = (u32)p[0] | ((u32)p[1] << 8);
+        u32 b5 = raw & 0x1F;
+        u32 g5 = (raw >> 5) & 0x1F;
+        u32 r5 = (raw >> 10) & 0x1F;
+        u32 r = (r5 * 255 + 15) / 31;
+        u32 g = (g5 * 255 + 15) / 31;
+        u32 b = (b5 * 255 + 15) / 31;
+        u32 a = 255;
+        if (alpha_bits == 1)
+        {
+            a = ((raw & 0x8000) != 0) ? 255 : 0;
+        }
+        return (a << 24) | (r << 16) | (g << 8) | b;
+    }
+
+    /* 8-bit grayscale */
+    u32 v = (u32)p[0];
+    return 0xFF000000 | (v << 16) | (v << 8) | v;
+}
+
+//# Validate whether data[0..len) carries a supported TGA header and minimum payload.
+bool tga_probe(u8 *data, u32 len)
+{
+    if (!data || len < TGA_HDR_SIZE)
+    {
+        return false;
+    }
+
+    u8  id_len     = data[0];
+    u8  cmap_type  = data[1];
+    u8  img_type   = data[2];
+    u16 cmap_len   = _tga_read_u16_le(data, 5);
+    u8  cmap_bits  = data[7];
+    u16 w          = _tga_read_u16_le(data, 12);
+    u16 h          = _tga_read_u16_le(data, 14);
+    u8  bpp        = data[16];
+    u8  descriptor = data[17];
+
+    if (cmap_type > 1)
+    {
+        return false;
+    }
+    if (cmap_type == 0 && cmap_len != 0)
+    {
+        return false;
+    }
+    if (cmap_type == 1)
+    {
+        if (cmap_bits != 15 && cmap_bits != 16 && cmap_bits != 24 && cmap_bits != 32)
+        {
+            return false;
+        }
+    }
+
+    if (img_type == TGA_TYPE_RAW_RGB || img_type == TGA_TYPE_RLE_RGB)
+    {
+        if (bpp != 16 && bpp != 24 && bpp != 32)
+        {
+            return false;
+        }
+    }
+    else if (img_type == TGA_TYPE_RAW_GRAY || img_type == TGA_TYPE_RLE_GRAY)
+    {
+        if (bpp != 8)
+        {
+            return false;
+        }
+    }
+    else
+    {
+        return false;
+    }
+
+    if (w == 0 || h == 0 || w > TGA_ABS_MAX_DIM || h > TGA_ABS_MAX_DIM)
+    {
+        return false;
+    }
+
+    if ((descriptor & 0xC0) != 0)
+    {
+        return false;
+    }
+
+    u8 alpha_bits = descriptor & 0x0F;
+    if (bpp == 8 || bpp == 24)
+    {
+        if (alpha_bits != 0)
+        {
+            return false;
+        }
+    }
+    else if (bpp == 16)
+    {
+        if (alpha_bits > 1)
+        {
+            return false;
+        }
+    }
+    else if (bpp == 32)
+    {
+        if (alpha_bits != 0 && alpha_bits != 8)
+        {
+            return false;
+        }
+    }
+
+    u64 cmap_bytes = 0;
+    if (cmap_type == 1)
+    {
+        cmap_bytes = (u64)cmap_len * (u64)((cmap_bits + 7) / 8);
+    }
+
+    u64 data_offs = (u64)TGA_HDR_SIZE + (u64)id_len + cmap_bytes;
+    if (data_offs >= (u64)len)
+    {
+        return false;
+    }
+
+    u64 bpp_bytes = (u64)(bpp / 8);
+    if (img_type == TGA_TYPE_RAW_RGB || img_type == TGA_TYPE_RAW_GRAY)
+    {
+        u64 needed = (u64)w * (u64)h * bpp_bytes;
+        if (data_offs + needed > (u64)len)
+        {
+            return false;
+        }
+    }
+    else
+    {
+        /* RLE requires at least one packet header byte + one pixel */
+        if (data_offs + 1 + bpp_bytes > (u64)len)
+        {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+//# Decode an uncompressed or RLE Truevision TGA buffer into SSOT gfx::tex_t (0xAARRGGBB).
+tex_t *tga_decode_mem(u8 *data, u32 len)
+{
+    if (!tga_probe(data, len))
+    {
+        return (tex_t *)(0);
+    }
+
+    u8  id_len       = data[0];
+    u8  cmap_type    = data[1];
+    u8  img_type     = data[2];
+    u16 cmap_len     = _tga_read_u16_le(data, 5);
+    u8  cmap_bits    = data[7];
+    u32 w            = (u32)_tga_read_u16_le(data, 12);
+    u32 h            = (u32)_tga_read_u16_le(data, 14);
+    u8  bpp          = data[16];
+    u8  descriptor   = data[17];
+    u8  alpha_bits   = descriptor & 0x0F;
+    bool origin_right = (descriptor & 0x10) != 0;
+    bool origin_top   = (descriptor & 0x20) != 0;
+
+    u64 cmap_bytes = 0;
+    if (cmap_type == 1)
+    {
+        cmap_bytes = (u64)cmap_len * (u64)((cmap_bits + 7) / 8);
+    }
+    u64 pos = (u64)TGA_HDR_SIZE + (u64)id_len + cmap_bytes;
+    u64 end = (u64)len;
+    u64 bpp_bytes = (u64)(bpp / 8);
+
+    tex_t *t = tex_new(w, h);
+    if (!t)
+    {
+        return (tex_t *)(0);
+    }
+
+    u64 total_pixels = (u64)w * (u64)h;
+    bool is_rle = (img_type == TGA_TYPE_RLE_RGB || img_type == TGA_TYPE_RLE_GRAY);
+
+    if (!is_rle)
+    {
+        for (u32 sy = 0; sy < h; sy++)
+        {
+            u32 dy = origin_top ? sy : (h - 1 - sy);
+            u32 *dst_row = t->pixels + ((u64)dy * (u64)w);
+            for (u32 sx = 0; sx < w; sx++)
+            {
+                u32 dx = origin_right ? (w - 1 - sx) : sx;
+                dst_row[dx] = _tga_decode_pixel(data + pos, bpp, alpha_bits);
+                pos += bpp_bytes;
+            }
+        }
+    }
+    else
+    {
+        u64 written = 0;
+        u32 sx = 0;
+        u32 sy = 0;
+
+        while (written < total_pixels)
+        {
+            if (pos >= end)
+            {
+                tex_free(t);
+                return (tex_t *)(0);
+            }
+
+            u8 pkt = data[pos];
+            pos++;
+            u32 count = (u32)(pkt & 0x7F) + 1;
+            if (written + (u64)count > total_pixels)
+            {
+                tex_free(t);
+                return (tex_t *)(0);
+            }
+
+            if ((pkt & 0x80) != 0)
+            {
+                /* RLE run packet: 1 pixel repeated count times */
+                if (pos + bpp_bytes > end)
+                {
+                    tex_free(t);
+                    return (tex_t *)(0);
+                }
+                u32 argb = _tga_decode_pixel(data + pos, bpp, alpha_bits);
+                pos += bpp_bytes;
+
+                for (u32 i = 0; i < count; i++)
+                {
+                    u32 dx = origin_right ? (w - 1 - sx) : sx;
+                    u32 dy = origin_top ? sy : (h - 1 - sy);
+                    t->pixels[(u64)dy * (u64)w + (u64)dx] = argb;
+                    sx++;
+                    if (sx == w)
+                    {
+                        sx = 0;
+                        sy++;
+                    }
+                }
+            }
+            else
+            {
+                /* Raw literal packet: count consecutive pixels */
+                u64 need = (u64)count * bpp_bytes;
+                if (pos + need > end)
+                {
+                    tex_free(t);
+                    return (tex_t *)(0);
+                }
+
+                for (u32 i = 0; i < count; i++)
+                {
+                    u32 argb = _tga_decode_pixel(data + pos, bpp, alpha_bits);
+                    pos += bpp_bytes;
+                    u32 dx = origin_right ? (w - 1 - sx) : sx;
+                    u32 dy = origin_top ? sy : (h - 1 - sy);
+                    t->pixels[(u64)dy * (u64)w + (u64)dx] = argb;
+                    sx++;
+                    if (sx == w)
+                    {
+                        sx = 0;
+                        sy++;
+                    }
+                }
+            }
+
+            written += (u64)count;
+        }
+    }
+
+    /* For 32bpp TGA with descriptor alpha_bits == 0, preserve alpha when any
+     * non-zero alpha byte exists; otherwise treat as legacy XRGB (opaque 0xFF). */
+    if (bpp == 32 && alpha_bits == 0)
+    {
+        bool any_alpha = false;
+        for (u64 i = 0; i < total_pixels; i++)
+        {
+            if ((t->pixels[i] & 0xFF000000) != 0)
+            {
+                any_alpha = true;
+                break;
+            }
+        }
+        if (!any_alpha)
+        {
+            for (u64 i = 0; i < total_pixels; i++)
+            {
+                t->pixels[i] = t->pixels[i] | 0xFF000000;
+            }
+        }
+    }
+
+    return t;
+}
+
+} // namespace gfx
+
+#endif

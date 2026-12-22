@@ -12,7 +12,7 @@
 #define MOSL_SEA_RUNTIME
 
 #include "/lib/sea/player.mosl"
-#include "/lib/plug.mosl"
+#include "/lib/hook.mosl"
 
 namespace sea
 {
@@ -243,52 +243,10 @@ game_hooks_t default_walker_hooks()
     return h;
 }
 
-/* ---- Global Hot-Load Game Hook Registration (Cross-Task via Kernel Plug Registry) ---- */
+/* ---- Global Hot-Load Game Hook Registration (Cross-Task via Kernel Hook Bus) ---- */
 
 game_hooks_t _registered_hooks;
 bool         _has_registered_hooks = false;
-
-void _rt_encode_ptr(u8 *dst, u32 cap, u8 *ptr)
-{
-    if (!dst || cap < 19)
-    {
-        if (dst && cap > 0)
-        {
-            dst[0] = 0;
-        }
-        return;
-    }
-    u64 v = (u64)ptr;
-    u8 *hex = "0123456789ABCDEF";
-    dst[0] = '0';
-    dst[1] = 'x';
-    for (i32 i = 0; i < 16; i++)
-    {
-        u32 nib = (u32)((v >> (u32)((15 - i) * 4)) & 0xF);
-        dst[2 + i] = hex[nib];
-    }
-    dst[18] = 0;
-}
-
-u8 *_rt_decode_ptr(u8 *src)
-{
-    if (!src || src[0] != '0' || src[1] != 'x')
-    {
-        return (u8 *)(0);
-    }
-    u64 v = 0;
-    for (i32 i = 0; i < 16; i++)
-    {
-        u8 ch = src[2 + i];
-        u64 d = 0;
-        if (ch >= '0' && ch <= '9')      { d = (u64)(ch - '0'); }
-        else if (ch >= 'a' && ch <= 'f') { d = (u64)(ch - 'a' + 10); }
-        else if (ch >= 'A' && ch <= 'F') { d = (u64)(ch - 'A' + 10); }
-        else { return (u8 *)(0); }
-        v = (v << 4) | d;
-    }
-    return (u8 *)v;
-}
 
 bool _runtime_hooks_alive(runtime_t *rt)
 {
@@ -303,50 +261,50 @@ bool _runtime_hooks_alive(runtime_t *rt)
     return c::task_is_alive((u32)rt->hook_owner_task);
 }
 
-//# Register custom game hooks (callable from external MOSL scripts loaded via load_game_script).
-void register_game_hooks(game_hooks_t *hooks)
-{
-    if (!hooks)
-    {
-        c::memset((u8 *)&_registered_hooks, 0, sizeof(game_hooks_t));
-        _has_registered_hooks = false;
-        c::plug_unregister("__sea_game_hooks");
-        return;
-    }
-    _registered_hooks     = *hooks;
-    _has_registered_hooks = true;
-
-    /* Publish hooks + input bridge into kernel plug registry so run() child tasks (e.g. Sea Editor) see them.
-       Never store data pointers in vt.invoke; encode user_ctx safely in ext_list instead. */
-    plug_desc_t d;
-    plug::desc_init(&d, "__sea_game_hooks", "Sea Active Game Hooks", "", "", PLUG_ROLE_NONE, 0, 0, 0, 0);
-    _rt_encode_ptr(&d.ext_list[0], PLUG_EXT_MAX, hooks->user_ctx);
-    d.vt.open          = hooks->on_init;
-    d.vt.event         = hooks->on_update;
-    d.vt.tick          = hooks->on_fixed_update;
-    d.vt.render        = hooks->on_hud;
-    d.vt.close         = hooks->on_shutdown;
-    d.vt.invoke        = (u8 *)(0);
-    d.vt.process_audio = (u8 *)&input::begin_frame;
-    d.vt.cmd           = (u8 *)&input::handle;
-    c::plug_register(&d);
-}
-
 //# Clear any registered custom game hooks (reverts Editor PLAY mode to default_walker_hooks).
 void clear_registered_hooks()
 {
     c::memset((u8 *)&_registered_hooks, 0, sizeof(game_hooks_t));
     _has_registered_hooks = false;
-    c::plug_unregister("__sea_game_hooks");
+    c::hook_clear_id(HOOK_SEA_INIT);
+    c::hook_clear_id(HOOK_SEA_UPDATE);
+    c::hook_clear_id(HOOK_SEA_FIXED_UPDATE);
+    c::hook_clear_id(HOOK_SEA_HUD);
+    c::hook_clear_id(HOOK_SEA_SHUTDOWN);
+    c::hook_clear_id(HOOK_SEA_INPUT_BEGIN);
+    c::hook_clear_id(HOOK_SEA_INPUT_EVENT);
+}
+
+//# Register custom game hooks (callable from external MOSL scripts loaded via load_game_script).
+void register_game_hooks(game_hooks_t *hooks)
+{
+    clear_registered_hooks();
+    if (!hooks)
+    {
+        return;
+    }
+    _registered_hooks     = *hooks;
+    _has_registered_hooks = true;
+
+    /* Publish hooks + input bridge into kernel hook bus so run() child tasks (e.g. Sea Editor) see them. */
+    u8 *uctx = hooks->user_ctx;
+    if (hooks->on_init)         { c::hook_on(HOOK_SEA_INIT,         hooks->on_init,         uctx, HOOK_F_SINGLETON, 0); }
+    if (hooks->on_update)       { c::hook_on(HOOK_SEA_UPDATE,       hooks->on_update,       uctx, HOOK_F_SINGLETON, 0); }
+    if (hooks->on_fixed_update) { c::hook_on(HOOK_SEA_FIXED_UPDATE, hooks->on_fixed_update, uctx, HOOK_F_SINGLETON, 0); }
+    if (hooks->on_hud)          { c::hook_on(HOOK_SEA_HUD,          hooks->on_hud,          uctx, HOOK_F_SINGLETON, 0); }
+    if (hooks->on_shutdown)     { c::hook_on(HOOK_SEA_SHUTDOWN,     hooks->on_shutdown,     uctx, HOOK_F_SINGLETON, 0); }
+    c::hook_on(HOOK_SEA_INPUT_BEGIN, (u8 *)&input::begin_frame, (u8 *)(0), HOOK_F_SINGLETON, 0);
+    c::hook_on(HOOK_SEA_INPUT_EVENT, (u8 *)&input::handle,      (u8 *)(0), HOOK_F_SINGLETON, 0);
 }
 
 //# Forward per-frame input begin to a cross-task hot-loaded game script (no-op if same JIT context).
 void runtime_forward_input_begin()
 {
-    plug_desc_t *d = c::plug_find("__sea_game_hooks");
-    if (d && d->vt.process_audio && d->vt.process_audio != (u8 *)&input::begin_frame)
+    hook_info_t hi;
+    if (c::hook_find_first(HOOK_SEA_INPUT_BEGIN, &hi) != 0 &&
+        hi.fn_addr != 0 && hi.fn_addr != (u64)&input::begin_frame)
     {
-        u8 *fn = d->vt.process_audio;
+        u8 *fn = (u8 *)hi.fn_addr;
         fn();
     }
 }
@@ -355,28 +313,30 @@ void runtime_forward_input_begin()
 void runtime_forward_input_event(event_t *ev)
 {
     if (!ev) { return; }
-    plug_desc_t *d = c::plug_find("__sea_game_hooks");
-    if (d && d->vt.cmd && d->vt.cmd != (u8 *)&input::handle)
+    hook_info_t hi;
+    if (c::hook_find_first(HOOK_SEA_INPUT_EVENT, &hi) != 0 &&
+        hi.fn_addr != 0 && hi.fn_addr != (u64)&input::handle)
     {
-        u8 *fn = d->vt.cmd;
+        u8 *fn = (u8 *)hi.fn_addr;
         fn(ev);
     }
 }
 
-//# Return registered custom game hooks if present (local or cross-task via plug registry), else default_walker_hooks().
+//# Return registered custom game hooks if present (local or cross-task via hook bus), else default_walker_hooks().
 game_hooks_t get_active_hooks()
 {
-    plug_desc_t *d = c::plug_find("__sea_game_hooks");
-    if (d && (d->vt.open || d->vt.event || d->vt.tick || d->vt.render))
+    game_hooks_t h;
+    c::memset((u8 *)&h, 0, sizeof(game_hooks_t));
+    hook_info_t hi;
+    bool found = false;
+
+    if (c::hook_find_first(HOOK_SEA_INIT, &hi) != 0)         { h.on_init         = (u8 *)hi.fn_addr; h.user_ctx = (u8 *)hi.ctx_addr; found = true; }
+    if (c::hook_find_first(HOOK_SEA_UPDATE, &hi) != 0)       { h.on_update       = (u8 *)hi.fn_addr; h.user_ctx = (u8 *)hi.ctx_addr; found = true; }
+    if (c::hook_find_first(HOOK_SEA_FIXED_UPDATE, &hi) != 0) { h.on_fixed_update = (u8 *)hi.fn_addr; h.user_ctx = (u8 *)hi.ctx_addr; found = true; }
+    if (c::hook_find_first(HOOK_SEA_HUD, &hi) != 0)          { h.on_hud          = (u8 *)hi.fn_addr; h.user_ctx = (u8 *)hi.ctx_addr; found = true; }
+    if (c::hook_find_first(HOOK_SEA_SHUTDOWN, &hi) != 0)     { h.on_shutdown     = (u8 *)hi.fn_addr; h.user_ctx = (u8 *)hi.ctx_addr; found = true; }
+    if (found)
     {
-        game_hooks_t h;
-        c::memset((u8 *)&h, 0, sizeof(game_hooks_t));
-        h.on_init         = d->vt.open;
-        h.on_update       = d->vt.event;
-        h.on_fixed_update = d->vt.tick;
-        h.on_hud          = d->vt.render;
-        h.on_shutdown     = d->vt.close;
-        h.user_ctx        = _rt_decode_ptr(&d->ext_list[0]);
         return h;
     }
     if (_has_registered_hooks)
@@ -394,27 +354,8 @@ bool load_game_script(u8 *fpfs_path)
         return false;
     }
 
-    fpfs_dirent_t ent;
-    if (c::fpfs_resolve_path(fpfs_path, 0, 0, (u8 *)&ent) < 0 || (ent.flags & FPFS_FLAG_DIR) != 0)
-    {
-        return false;
-    }
-
-    /* Clear local hook cache, register an unloaded stub pointing at fpfs_path, and call
-       plug_ensure_loaded() so the kernel loader compiles & re-registers the script synchronously. */
-    c::memset((u8 *)&_registered_hooks, 0, sizeof(game_hooks_t));
-    _has_registered_hooks = false;
-
-    plug_desc_t stub;
-    plug::desc_init(&stub, "__sea_game_hooks", "Sea Active Game Hooks", ".mosl", fpfs_path, PLUG_ROLE_NONE, 0, 0, 0, 0);
-    c::plug_register(&stub);
-
-    plug_desc_t *slot = c::plug_find("__sea_game_hooks");
-    if (!slot)
-    {
-        return false;
-    }
-    return (c::plug_ensure_loaded(slot) == 0);
+    clear_registered_hooks();
+    return (c::lang_compile_file(fpfs_path, LANG_CF_SILENT) == 0);
 }
 
 /* ---- Shared Runtime Lifecycle ---- */
@@ -465,10 +406,14 @@ bool runtime_init(runtime_t *rt, world_t *world, phys_world_t *phys,
     else
     {
         rt->hooks = get_active_hooks();
-        plug_desc_t *hd = c::plug_find("__sea_game_hooks");
-        if (hd && (hd->vt.open || hd->vt.event || hd->vt.tick || hd->vt.render))
+        hook_info_t hi;
+        if (c::hook_find_first(HOOK_SEA_INIT, &hi) != 0 ||
+            c::hook_find_first(HOOK_SEA_UPDATE, &hi) != 0 ||
+            c::hook_find_first(HOOK_SEA_FIXED_UPDATE, &hi) != 0 ||
+            c::hook_find_first(HOOK_SEA_HUD, &hi) != 0 ||
+            c::hook_find_first(HOOK_SEA_SHUTDOWN, &hi) != 0)
         {
-            rt->hook_owner_task = (u64)hd->owner_task_id;
+            rt->hook_owner_task = (u64)hi.owner_task_id;
         }
         else
         {

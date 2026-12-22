@@ -509,7 +509,10 @@ def suite_d_multitask_wm(args, syms=None):
               "w1=%.1fs img=%.1fs" % (t_w1 or -1, t_img1 or -1))
         time.sleep(0.4)
 
-        # Step 2: launch GameBoy (win id=2, size 640x576 at 192,70) alongside tiger.bmp
+        # Step 2: load GameBoy module and launch (win id=2, size 640x576 at 192,70) alongside tiger.bmp
+        m.send_line('load("/projects/gb_emu/gb.mosl"); c::dbg_log("SUITE_D:GB_LOADED\\r\\n");')
+        t_gb_load = m.wait_for("SUITE_D:GB_LOADED", 60)
+        check("suite_d: GameBoy module loaded cleanly", t_gb_load is not None, "%.1fs" % (t_gb_load or -1))
         img_ld_before = m.dbgtext().count("IMG_LD: render complete")
         m.send_line('gameboy::play("/roms/tetris.gb");')
         t_gb_task = _wait_regex(m, r"TASK:CREATE[^\r\n]*'GameBoy'", 30)

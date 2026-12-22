@@ -148,6 +148,7 @@ static u32 _publish_heap(const char *name, u32 kind, u32 a, u32 b,
         e->sea_mesh = *sm;
         e->sea_mesh.tris = (doc_sea_tri_t *)copy;
         e->sea_mesh.tri_cap = sm->tri_count;
+        e->sea_mesh.ext = (0);
     }
     else if (kind == DOC_SOUND && snd)
     {

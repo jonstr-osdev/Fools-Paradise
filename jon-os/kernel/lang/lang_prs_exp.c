@@ -1595,7 +1595,9 @@ static void _prs_primary_and_prefix(compiler_ctx_t *cc)
                     while (p)
                     {
                         ic_add(cc, IC_IMM_I64, p->dft_val, (0));
-                        ic_add(cc, IC_PUSH_ARG, (i64)argc, (0));
+                        cc->last_expr_class = p->member_class;
+                        prs_copy_struct_arg(cc);
+                        ic_add(cc, IC_PUSH_ARG, (i64)argc, p->member_class);
                         argc++;
                         p = p->next;
                     }
@@ -2031,14 +2033,36 @@ void *lex_expression_to_bin(compiler_ctx_t *cc, i64 *out_size)
 {
     ic_push(cc);
     ic_init(cc);
+    member_lst_t *saved_locals = cc->local_vars;
+    i64 saved_frame_min = cc->frame_min_offset;
+    cc->frame_min_offset = 0;
+
+    ic_add(cc, IC_ENTER, 0, (0));
+    ic_node_t *enter_node = cc->ic_head.prev;
+
     bool saved_no_inline = cc->no_inline;
     cc->no_inline = true;
     prs_expression(cc, PREC_ASSIGN);
     cc->no_inline = saved_no_inline;
     ic_add(cc, IC_RETURN_VAL2, 0, cc->last_expr_class);
-    ic_add(cc, IC_RET, 0, (0));
+    ic_add(cc, IC_LEAVE, 0, (0));
+
+    i64 frame_size = (-cc->frame_min_offset + 15) & ~15;
+    enter_node->ic_data = frame_size;
 
     void *code = prs_compile_const_ic(cc, out_size, false);
+
+    while (cc->local_vars && cc->local_vars != saved_locals)
+    {
+        member_lst_t *nx = cc->local_vars->next;
+        if (cc->local_vars->str)
+        {
+            free(cc->local_vars->str);
+        }
+        free(cc->local_vars);
+        cc->local_vars = nx;
+    }
+    cc->frame_min_offset = saved_frame_min;
     ic_pop(cc);
     return code;
 }

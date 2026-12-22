@@ -1096,6 +1096,759 @@ void _test_sea_phase0_fixes()
     _check(h_lit_cube != 0, "p0: cleanup complete");
 }
 
+void _test_p01_math_quat_mesh_ssot()
+{
+    /* 1. ABI sizes pinned with kernel/proc/document.h */
+    _check_eq((i64)sizeof(sea::tri_t),  76, "p01: sizeof(sea::tri_t) == 76");
+    _check_eq((i64)sizeof(sea::mesh_t), 48, "p01: sizeof(sea::mesh_t) == 48");
+    _check_eq((i64)sizeof(gfx::tex_t),  16, "p01: sizeof(gfx::tex_t) == 16");
+    _check_eq((i64)sizeof(aot_sound_t), 24, "p01: sizeof(aot_sound_t) == 24");
+
+    /* 2. Fast f32 exp/log2/pow & sRGB/linear LUT round-trip */
+    _check(_sea_near(exp2_f32(3.0f), 8.0f, 0.001f),           "p01: exp2_f32(3) == 8");
+    _check(_sea_near(exp_f32(1.0f), 2.71828f, 0.002f),        "p01: exp_f32(1) == e");
+    _check(_sea_near(log2_f32(16.0f), 4.0f, 0.001f),          "p01: log2_f32(16) == 4");
+    _check(_sea_near(pow_f32(3.0f, 2.5f), 15.58845f, 0.02f),  "p01: pow_f32(3, 2.5) == 15.588");
+    _check(_sea_near(srgb8_to_lin_f32(0), 0.0f, 0.0001f) &&
+           _sea_near(srgb8_to_lin_f32(255), 1.0f, 0.0001f) &&
+           _sea_near(srgb8_to_lin_f32(188), 0.5028f, 0.005f), "p01: srgb8_to_lin_f32 IEC curve");
+    bool srgb_rt = true;
+    for (u32 c8 = 0; c8 < 256; c8++)
+    {
+        u8 back = lin_to_srgb8_f32(srgb8_to_lin_f32(c8));
+        i32 d = (i32)back - (i32)c8;
+        if (d < -1 || d > 1) { srgb_rt = false; break; }
+    }
+    _check(srgb_rt, "p01: sRGB8 -> linear -> sRGB8 round-trips within +-1 across 0..255");
+
+    /* 3. quat_f32_t slerp, shortest arc, matrix conversion & TRS */
+    quat_f32_t q0 = quat_f32_identity();
+    quat_f32_t q1 = quat_f32_from_axis_angle(vec3_f32(0.0f, 1.0f, 0.0f), HALF_PI_F32);
+    quat_f32_t qm = quat_f32_slerp(q0, quat_f32_negate(q1), 0.5f); /* negative dot -> shortest arc! */
+    vec3_f32_t vr = quat_f32_rotate_vec3(qm, vec3_f32(1.0f, 0.0f, 0.0f));
+    _check(_sea_near(vr.x, 0.7071f, 0.01f) && _sea_near(vr.z, -0.7071f, 0.01f),
+           "p01: quat_f32_slerp shortest-arc 45 deg Y rotation");
+    mat4_f32_t mtrs;
+    mat4_f32_trs_quat(&mtrs, vec3_f32(10.0f, 2.0f, -3.0f), q1, vec3_f32(2.0f, 2.0f, 2.0f));
+    vec4_f32_t pt = mat4_f32_mul_point(&mtrs, vec3_f32(1.0f, 0.0f, 0.0f));
+    _check(_sea_near(pt.x, 10.0f, 0.01f) && _sea_near(pt.y, 2.0f, 0.01f) && _sea_near(pt.z, -5.0f, 0.01f),
+           "p01: mat4_f32_trs_quat transforms point accurately");
+
+    /* 4. Smooth vertex normals (crease split on cube vs smooth on sphere) & tangents */
+    sea::mesh_t *mc = sea::mesh_cube();
+    _check(mc != (sea::mesh_t *)(0) && mc->ext == (sea::mesh_ext_t *)(0), "p01: simple cube keeps ext == (0)");
+    _check(sea::mesh_compute_smooth_normals(mc, 60.0f) && mc->ext != (sea::mesh_ext_t *)(0) &&
+           mc->ext->tri_norms != (sea::tri_norm_t *)(0), "p01: cube smooth normals allocated");
+    /* 90-degree cube corners exceed 60-degree crease threshold -> stay flat (equal to face normal) */
+    _check(_sea_near(vec3_f32_dot(mc->ext->tri_norms[0].n0, mc->tris[0].n), 1.0f, 0.001f),
+           "p01: cube 90-deg edges stay crisp under 60-deg crease threshold");
+
+    sea::mesh_t *ms = sea::mesh_sphere(12, 8);
+    _check(sea::mesh_compute_smooth_normals(ms, 70.0f) && sea::mesh_compute_tangents(ms),
+           "p01: sphere smooth normals + MikkTSpace tangents generated");
+    /* Check tangent orthogonal to normal and handedness +-1 */
+    vec3_f32_t sn0 = ms->ext->tri_norms[12].n0;
+    sea::tri_tan_t *tt = &ms->ext->tri_tans[12];
+    vec3_f32_t st0 = vec3_f32(tt->tx0, tt->ty0, tt->tz0);
+    _check(abs_f32(vec3_f32_dot(sn0, st0)) < 0.01f &&
+           (_sea_near(tt->tw0, 1.0f, 0.001f) || _sea_near(tt->tw0, -1.0f, 0.001f)),
+           "p01: tangent orthogonal to smooth normal with unit handedness w");
+
+    /* 5. mesh_copy_into, mesh_move_into, and assets_destroy SSOT lifecycle */
+    sea::mesh_t *mc2 = sea::mesh_new(4);
+    _check(sea::mesh_copy_into(mc2, ms) && mc2->tri_count == ms->tri_count &&
+           mc2->ext != (sea::mesh_ext_t *)(0) && mc2->ext != ms->ext &&
+           mc2->ext->tri_norms != (sea::tri_norm_t *)(0) && mc2->ext->tri_tans != (sea::tri_tan_t *)(0),
+           "p01: mesh_copy_into deep-copies tris + ext buffers");
+    asset_mgr_t am;
+    assets_init(&am, 8, (aot_mixer_t *)(0));
+    u64 hm = assets_push_mesh(&am, "smooth_sphere", mc2);
+    _check(hm != 0 && assets_mesh(&am, hm)->ext != (sea::mesh_ext_t *)(0),
+           "p01: assets_push_mesh preserves mesh_ext_t via mesh_move_into");
+    assets_destroy(&am);
+    sea::mesh_free(mc);
+    sea::mesh_free(ms);
+    _check(c::test_heap_check("p01_end") == 0, "p01: heap intact after ext lifecycle");
+}
+
+void _test_p02_material_mtl_and_smooth_obj()
+{
+    _section("P02: CANONICAL MATERIAL_T, WAVEFRONT .MTL, SMOOTH VN & MULTI-MAT OBJ");
+
+    /* 1. Relative path resolution & traversal / overflow safety */
+    u8 pbuf[64];
+    u8 dirbuf[64];
+    sea::_mtl_dir_of_path("/projects/sea/assets/cottage.obj", &dirbuf[0], 64);
+    _check(c::strcmp(&dirbuf[0], "/projects/sea/assets") == 0,
+           "p02: _mtl_dir_of_path extracts parent directory");
+    _check(sea::_mtl_resolve_path(&dirbuf[0], "cottage_obj.mtl", &pbuf[0], 64) &&
+           c::strcmp(&pbuf[0], "/projects/sea/assets/cottage_obj.mtl") == 0,
+           "p02: _mtl_resolve_path resolves sibling file");
+    _check(sea::_mtl_resolve_path(&dirbuf[0], "../tex\\wall.bmp", &pbuf[0], 64) &&
+           c::strcmp(&pbuf[0], "/projects/sea/tex/wall.bmp") == 0,
+           "p02: _mtl_resolve_path normalizes .. and Windows backslash");
+    _check(!sea::_mtl_resolve_path("/models", "../../evil.bmp", &pbuf[0], 64) && pbuf[0] == 0,
+           "p02: _mtl_resolve_path rejects path traversal above root");
+    _check(!sea::_mtl_resolve_path("/models", "C:\\evil.bmp", &pbuf[0], 64),
+           "p02: _mtl_resolve_path rejects drive prefix");
+    _check(!sea::_mtl_resolve_path("/models", "very_long_texture_name.bmp", &pbuf[0], 8) && pbuf[0] == 0,
+           "p02: _mtl_resolve_path rejects output buffer overflow");
+
+    /* 2. In-memory Wavefront .mtl parsing (multiple newmtl blocks + PBR & Classic fields) */
+    u8 mtl_src[512];
+    mtl_src[0] = 0;
+    std::m_strcat(&mtl_src[0], "# Test PBR + Classic MTL\nnewmtl gold_metal\nKd 1.0 0.8 0.2\nKs 0.9 0.9 0.9\nNs 250.0\nPr 0.18\nPm 0.95\nd 1.0\n\n");
+    std::m_strcat(&mtl_src[0], "newmtl frosted_glass\nKd 0.5 0.75 1.0\nNs 16.0\nTr 0.6\n\n");
+    std::m_strcat(&mtl_src[0], "newmtl neon_sign\nKd 1.0 1.0 1.0\nKe 2.5 0.5 0.1\nd 0.8\nillum 0\n");
+
+    sea::material_t *mats = (sea::material_t *)(0);
+    u32 mat_cnt = 0;
+    _check(sea::mtl_parse_mem(&mtl_src[0], (u32)c::strlen(&mtl_src[0]), "/", (u8 *)(0), &mats, &mat_cnt),
+           "p02: mtl_parse_mem succeeded");
+    _check_eq((i64)mat_cnt, 3, "p02: parsed 3 newmtl blocks");
+    _check(c::strcmp(&mats[0].name[0], "gold_metal") == 0, "p02: mats[0] name == gold_metal");
+    _check_hex((i64)mats[0].albedo_col, 0xFFFFCC33, "p02: gold_metal Kd == 0xFFFFCC33");
+    _check(_sea_near(mats[0].specular, 0.9f, 0.01f) &&
+           _sea_near(mats[0].shininess, 250.0f, 0.1f) &&
+           _sea_near(mats[0].roughness, 0.18f, 0.005f) &&
+           _sea_near(mats[0].metallic, 0.95f, 0.005f),
+           "p02: gold_metal Ks/Ns/Pr/Pm parsed accurately (Pr overrides Ns)");
+    _check_eq((i64)mats[0].blend_mode, SEA_BLEND_OPAQUE, "p02: gold_metal stays opaque");
+
+    _check(c::strcmp(&mats[1].name[0], "frosted_glass") == 0, "p02: mats[1] name == frosted_glass");
+    _check(_sea_near(mats[1].roughness, 0.3333f, 0.01f),
+           "p02: frosted_glass derived roughness sqrt(2/(Ns+2)) when Pr absent");
+    _check_eq((i64)mats[1].alpha_255, 102, "p02: frosted_glass Tr 0.6 -> alpha_255 == 102");
+    _check_eq((i64)mats[1].blend_mode, SEA_BLEND_ALPHA, "p02: frosted_glass promoted to SEA_BLEND_ALPHA");
+
+    _check(c::strcmp(&mats[2].name[0], "neon_sign") == 0, "p02: mats[2] name == neon_sign");
+    _check(_sea_near(mats[2].emissive_rgb.x, 2.5f, 0.01f) &&
+           _sea_near(mats[2].emissive_rgb.y, 0.5f, 0.01f) &&
+           _sea_near(mats[2].emissive_rgb.z, 0.1f, 0.01f) &&
+           _sea_near(mats[2].emissive_strength, 1.0f, 0.01f),
+           "p02: neon_sign HDR Ke parsed with emissive_strength == 1.0");
+    _check((mats[2].flags & SEA_MAT_F_UNLIT) != 0 && mats[2].alpha_255 == 204,
+           "p02: neon_sign illum 0 -> UNLIT and d 0.8 -> alpha_255 == 204");
+    c::free((u8 *)mats);
+
+    /* Empty / comment-only .mtl returns false cleanly without leaking */
+    sea::material_t *empty_mats = (sea::material_t *)(0);
+    u32 empty_cnt = 99;
+    _check(!sea::mtl_parse_mem("# only comments\n\n", 17, "/", (u8 *)(0), &empty_mats, &empty_cnt) &&
+           empty_mats == (sea::material_t *)(0) && empty_cnt == 0,
+           "p02: empty/comment-only .mtl fails gracefully with zero allocation");
+
+    /* 3. Multi-material .obj with vn smooth normals, negative relative indices, quads, interleaved usemtl, missing mtllib */
+    u8 obj_multi[768];
+    obj_multi[0] = 0;
+    std::m_strcat(&obj_multi[0], "mtllib /no_such_dir/missing_p02.mtl\n");
+    std::m_strcat(&obj_multi[0], "v 0.0 0.0 0.0\nv 1.0 0.0 0.0\nv 1.0 1.0 0.0\nv 0.0 1.0 0.0\nv 2.0 0.0 0.0\nv 2.0 1.0 0.0\n");
+    std::m_strcat(&obj_multi[0], "vt 0.0 0.0\nvt 1.0 0.0\nvt 1.0 1.0\nvt 0.0 1.0\n");
+    std::m_strcat(&obj_multi[0], "vn 0.0 0.6 0.8\nvn 0.6 0.0 0.8\nvn 0.0 1.0 0.0\nvn 0.0 0.0 1.0\n");
+    std::m_strcat(&obj_multi[0], "usemtl mat_a\nf 1/1/1 2/2/2 3/3/3 4/4/4\nusemtl mat_b\nf -5//-2 -2//-1 -1//-4\n");
+    std::m_strcat(&obj_multi[0], "usemtl mat_a\nf 2/1/2 5/2/4 6/3/1\nf 999/1/1 0/1/1 -999/1/1\n");
+
+    sea::mesh_t *mm = sea::mesh_load_obj_mem(&obj_multi[0], (u32)c::strlen(&obj_multi[0]));
+    _check(mm != (sea::mesh_t *)(0), "p02: multi-material OBJ loaded despite missing mtllib");
+    _check_eq((i64)mm->tri_count, 4, "p02: quad(2) + neg-idx tri(1) + interleaved tri(1) == 4 valid tris");
+    _check(mm->ext != (sea::mesh_ext_t *)(0) &&
+           mm->ext->tri_norms != (sea::tri_norm_t *)(0) &&
+           mm->ext->submeshes != (sea::submesh_t *)(0) &&
+           mm->ext->materials != (sea::material_t *)(0),
+           "p02: mesh_ext_t populated tri_norms, submeshes, and typed materials");
+    _check_eq((i64)mm->ext->material_count, 2, "p02: 2 distinct usemtl materials created");
+    _check_eq((i64)mm->ext->submesh_count, 2, "p02: interleaved usemtl grouped into 2 contiguous submeshes");
+    _check_eq((i64)mm->ext->submeshes[0].tri_start, 0, "p02: submesh[0] starts at 0");
+    _check_eq((i64)mm->ext->submeshes[0].tri_count, 3, "p02: submesh[0] (mat_a) grouped 3 contiguous tris");
+    _check_eq((i64)mm->ext->submeshes[1].tri_start, 3, "p02: submesh[1] starts at 3");
+    _check_eq((i64)mm->ext->submeshes[1].tri_count, 1, "p02: submesh[1] (mat_b) has 1 tri");
+
+    /* Verify smooth vn normals survived stable material-group reordering */
+    _check(_sea_near(mm->ext->tri_norms[0].n0.y, 0.6f, 0.005f) &&
+           _sea_near(mm->ext->tri_norms[0].n0.z, 0.8f, 0.005f) &&
+           _sea_near(mm->ext->tri_norms[0].n1.x, 0.6f, 0.005f) &&
+           _sea_near(mm->ext->tri_norms[0].n2.y, 1.0f, 0.005f),
+           "p02: quad first tri smooth vn normals exact");
+    _check(_sea_near(mm->ext->tri_norms[2].n0.x, 0.6f, 0.005f) &&
+           _sea_near(mm->ext->tri_norms[2].n1.z, 1.0f, 0.005f) &&
+           _sea_near(mm->ext->tri_norms[2].n2.y, 0.6f, 0.005f),
+           "p02: grouped 3rd mat_a tri preserved smooth vn normals");
+    /* mat_b tri used -2 -> vn[2]=(0,1,0), -1 -> vn[3]=(0,0,1), -4 -> vn[0]=(0,0.6,0.8) */
+    _check(_sea_near(mm->ext->tri_norms[3].n0.y, 1.0f, 0.005f) &&
+           _sea_near(mm->ext->tri_norms[3].n1.z, 1.0f, 0.005f) &&
+           _sea_near(mm->ext->tri_norms[3].n2.y, 0.6f, 0.005f),
+           "p02: mat_b v//vn negative relative normal indices resolved accurately");
+
+    /* Deep copy preserves typed materials & submeshes */
+    sea::mesh_t *mm_copy = sea::mesh_new(2);
+    _check(sea::mesh_copy_into(mm_copy, mm) &&
+           mm_copy->ext != (sea::mesh_ext_t *)(0) &&
+           mm_copy->ext->material_count == 2 &&
+           mm_copy->ext->submesh_count == 2 &&
+           c::strcmp(&mm_copy->ext->materials[1].name[0], "mat_b") == 0,
+           "p02: mesh_copy_into clones typed materials and submeshes cleanly");
+    sea::mesh_free(mm_copy);
+    sea::mesh_free(mm);
+
+    /* 4. End-to-end FPFS mesh_load_obj_ex with sibling .mtl, relative map_Kd/map_Bump -bm, and auto tangents */
+    u8 tiny_bmp[70];
+    c::memset(&tiny_bmp[0], 0, 70);
+    tiny_bmp[0]  = 'B';
+    tiny_bmp[1]  = 'M';
+    tiny_bmp[2]  = 70;
+    tiny_bmp[10] = 54;
+    tiny_bmp[14] = 40;
+    tiny_bmp[18] = 2;
+    tiny_bmp[22] = 2;
+    tiny_bmp[26] = 1;
+    tiny_bmp[28] = 24;
+    tiny_bmp[34] = 16;
+    for (u32 row = 0; row < 2; row++)
+    {
+        u32 off = 54 + row * 8;
+        tiny_bmp[off + 0] = 255;
+        tiny_bmp[off + 1] = 128;
+        tiny_bmp[off + 2] = 128;
+        tiny_bmp[off + 3] = 255;
+        tiny_bmp[off + 4] = 128;
+        tiny_bmp[off + 5] = 128;
+    }
+
+    u8 fpfs_mtl[256];
+    fpfs_mtl[0] = 0;
+    std::m_strcat(&fpfs_mtl[0], "newmtl brick_pbr\nKd 0.8 0.4 0.2\nPr 0.25\nPm 0.5\n");
+    std::m_strcat(&fpfs_mtl[0], "map_Kd _p02_test.bmp\nmap_Bump -bm 0.65 _p02_test.bmp\n");
+
+    u8 fpfs_obj[256];
+    fpfs_obj[0] = 0;
+    std::m_strcat(&fpfs_obj[0], "mtllib _p02_test.mtl\nv 0.0 0.0 0.0\nv 1.0 0.0 0.0\nv 0.0 1.0 0.0\n");
+    std::m_strcat(&fpfs_obj[0], "vt 0.0 0.0\nvt 1.0 0.0\nvt 0.0 1.0\nvn 0.0 0.0 1.0\nusemtl brick_pbr\nf 1/1/1 2/2/1 3/3/1\n");
+
+    i32 prev_ro = c::fpfs_is_read_only();
+    c::fpfs_set_read_only(0);
+    u32 mgen = c::fpfs_mount_generation();
+    i32 rc_b = c::fpfs_save_path_if("/_p02_test.bmp", &tiny_bmp[0], 70, mgen, 0);
+    i32 rc_m = c::fpfs_save_path_if("/_p02_test.mtl", &fpfs_mtl[0], (u32)c::strlen(&fpfs_mtl[0]), mgen, 0);
+    i32 rc_o = c::fpfs_save_path_if("/_p02_test.obj", &fpfs_obj[0], (u32)c::strlen(&fpfs_obj[0]), mgen, 0);
+    _check(rc_b == 0 && rc_m == 0 && rc_o == 0, "p02: saved temp FPFS .bmp, .mtl, and .obj test files");
+
+    asset_mgr_t am_mtl;
+    _check(assets_init(&am_mtl, 16, (aot_mixer_t *)(0)), "p02: assets_init for mtl texture loading");
+    sea::mesh_t *m_fpfs = sea::mesh_load_obj_ex("/_p02_test.obj", (u8 *)&am_mtl);
+    _check(m_fpfs != (sea::mesh_t *)(0) && m_fpfs->ext != (sea::mesh_ext_t *)(0) &&
+           m_fpfs->ext->material_count == 1 && m_fpfs->ext->submesh_count == 1,
+           "p02: mesh_load_obj_ex loaded sibling .mtl from FPFS");
+    _check(c::strcmp(&m_fpfs->ext->materials[0].name[0], "brick_pbr") == 0 &&
+           _sea_near(m_fpfs->ext->materials[0].roughness, 0.25f, 0.005f) &&
+           _sea_near(m_fpfs->ext->materials[0].metallic, 0.5f, 0.005f) &&
+           _sea_near(m_fpfs->ext->materials[0].normal_scale, 0.65f, 0.005f),
+           "p02: mesh_load_obj_ex populated Pr, Pm, and -bm normal_scale");
+    _check(m_fpfs->ext->materials[0].tex_albedo_h != 0 &&
+           m_fpfs->ext->materials[0].tex_normal_h != 0 &&
+           m_fpfs->ext->materials[0].tex_albedo_h == m_fpfs->ext->materials[0].tex_normal_h &&
+           assets_tex(&am_mtl, m_fpfs->ext->materials[0].tex_albedo_h)->w == 2,
+           "p02: map_Kd and map_Bump resolved relative BMP and deduplicated in asset_mgr_t");
+    _check(m_fpfs->ext->tri_tans != (sea::tri_tan_t *)(0),
+           "p02: mesh_load_obj_ex auto-computed tangents when tex_normal_h != 0");
+    sea::mesh_free(m_fpfs);
+    assets_destroy(&am_mtl);
+
+    fpfs_dirent_t rdir;
+    if (c::fpfs_resolve_path("/", 0, 0, (u8 *)&rdir) == 0)
+    {
+        c::fpfs_delete(rdir.start_lba, rdir.size / 512, "_p02_test.obj");
+        c::fpfs_delete(rdir.start_lba, rdir.size / 512, "_p02_test.mtl");
+        c::fpfs_delete(rdir.start_lba, rdir.size / 512, "_p02_test.bmp");
+    }
+    c::fpfs_set_read_only(prev_ro);
+
+    /* 5. Starter cottage.obj and lamp.obj zero-regression check */
+    sea::mesh_t *m_cot = sea::mesh_load_obj("/projects/sea/assets/cottage.obj");
+    sea::mesh_t *m_lmp = sea::mesh_load_obj("/projects/sea/assets/lamp.obj");
+    _check(m_cot != (sea::mesh_t *)(0) && m_cot->tri_count > 100 &&
+           m_cot->ext != (sea::mesh_ext_t *)(0) && m_cot->ext->tri_norms != (sea::tri_norm_t *)(0) &&
+           m_cot->ext->submesh_count >= 1,
+           "p02: cottage.obj loaded with vn smooth normals and graceful missing .mtl fallback");
+    _check(m_lmp != (sea::mesh_t *)(0) && m_lmp->tri_count > 100 &&
+           m_lmp->ext != (sea::mesh_ext_t *)(0) && m_lmp->ext->submesh_count >= 1,
+           "p02: lamp.obj loaded with multi-material submeshes and graceful missing .mtl fallback");
+    sea::mesh_free(m_cot);
+    sea::mesh_free(m_lmp);
+
+    /* 6. Entity POD value-copy safety and material_from_entity / material_merge_override precedence */
+    sea::world_t pw;
+    _check(sea::world_init(&pw, 8), "p02: world_init for entity POD test");
+    u64 eh_def = sea::spawn_asset(&pw, 1, 0,
+                                  vec3_f32(0.0f, 0.0f, 0.0f),
+                                  vec3_f32(0.0f, 0.0f, 0.0f),
+                                  vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+    sea::entity_t *e_def = sea::entity_get(&pw, eh_def);
+    sea::entity_t e_copy = *e_def;
+    _check(c::memcmp((u8 *)e_def, (u8 *)&e_copy, sizeof(sea::entity_t)) == 0,
+           "p02: entity_t POD value copy is bit-exact");
+
+    sea::material_t base_m;
+    sea::material_init_default(&base_m);
+    base_m.albedo_col        = 0xFF80C0FF;
+    base_m.metallic          = 0.85f;
+    base_m.roughness         = 0.22f;
+    base_m.ao_strength       = 0.6f;
+    base_m.normal_scale      = 1.5f;
+    base_m.emissive_rgb      = vec3_f32(0.2f, 0.4f, 0.8f);
+    base_m.emissive_strength = 2.0f;
+    base_m.tex_albedo_h      = 101;
+    base_m.tex_normal_h      = 102;
+
+    /* Default entity must preserve 100% of base submesh material */
+    sea::material_t merged_def;
+    sea::material_merge_override(&base_m, e_def, &merged_def);
+    _check_hex((i64)merged_def.albedo_col, 0xFF80C0FF, "p02: default entity preserves base albedo_col");
+    _check(_sea_near(merged_def.metallic, 0.85f, 0.001f) &&
+           _sea_near(merged_def.roughness, 0.22f, 0.001f) &&
+           _sea_near(merged_def.normal_scale, 1.5f, 0.001f) &&
+           _sea_near(merged_def.emissive_strength, 2.0f, 0.001f) &&
+           merged_def.tex_albedo_h == 101 && merged_def.tex_normal_h == 102,
+           "p02: default entity preserves base metallic/roughness/normal_scale/emissive/maps");
+
+    /* Customized entity overrides base cleanly */
+    sea::entity_t e_ovr = *e_def;
+    e_ovr.color     = 0xFFFF0000;
+    e_ovr.tex_h     = 201;
+    e_ovr.alpha_255 = 128;
+    sea::entity_set_pbr(&e_ovr, 0.35f, 0.45f, 0.5f, 2.0f, SEA_SHADE_GOURAUD, SEA_MAT_F_DOUBLE_SIDED);
+    sea::entity_set_emissive(&e_ovr, 3.0f, 1.0f, 0.0f, 4.0f);
+    sea::entity_set_pbr_maps(&e_ovr, 202, 203, 0, 205, 0);
+
+    sea::material_t merged_ovr;
+    sea::material_merge_override(&base_m, &e_ovr, &merged_ovr);
+    _check_hex((i64)merged_ovr.albedo_col, 0xFF800000, "p02: entity tint modulates base albedo_col");
+    _check(_sea_near(merged_ovr.metallic, 0.35f, 0.001f) &&
+           _sea_near(merged_ovr.roughness, 0.45f, 0.001f) &&
+           _sea_near(merged_ovr.ao_strength, 0.5f, 0.001f) &&
+           _sea_near(merged_ovr.normal_scale, 2.0f, 0.001f) &&
+           _sea_near(merged_ovr.emissive_rgb.x, 3.0f, 0.001f) &&
+           _sea_near(merged_ovr.emissive_strength, 4.0f, 0.001f),
+           "p02: custom entity overrides PBR scalars and emissive");
+    _check(merged_ovr.tex_albedo_h == 201 && merged_ovr.tex_normal_h == 202 &&
+           merged_ovr.tex_roughness_h == 203 && merged_ovr.tex_ao_h == 205 &&
+           merged_ovr.shade_mode == SEA_SHADE_GOURAUD &&
+           (merged_ovr.flags & SEA_MAT_F_DOUBLE_SIDED) != 0 &&
+           merged_ovr.blend_mode == SEA_BLEND_ALPHA && merged_ovr.alpha_255 == 128,
+           "p02: custom entity overrides texture handles, shade_mode, flags, and alpha blend");
+
+    /* material_from_entity bridges legacy scalar emission when PBR emissive is zero */
+    sea::entity_t e_leg = *e_def;
+    e_leg.color    = 0xFFFF8000;
+    e_leg.emission = 0.75f;
+    sea::material_t m_leg;
+    sea::material_from_entity(&e_leg, &m_leg);
+    _check(_sea_near(m_leg.emissive_rgb.x, 1.0f, 0.01f) &&
+           _sea_near(m_leg.emissive_rgb.y, 0.502f, 0.01f) &&
+           _sea_near(m_leg.emissive_strength, 0.75f, 0.005f),
+           "p02: material_from_entity bridges legacy scalar emission cleanly");
+
+    sea::world_shutdown(&pw);
+    _check(c::test_heap_check("p02_end") == 0, "p02: zero heap leaks after material/OBJ lifecycle");
+}
+
+void _test_p06_declarative_pipeline_ir()
+{
+    _section("P06: DECLARATIVE PIPELINE IR, FRAME PREP & DUAL-BACKEND DISPATCH");
+
+    /* 1. All 4 built-in preset pipelines initialize valid pass graphs with exact slot wiring */
+    gfx3d::pipeline_desc_t p_psx;
+    gfx3d::pipeline_desc_t p_cls;
+    gfx3d::pipeline_desc_t p_shd;
+    gfx3d::pipeline_desc_t p_pbr;
+
+    sea::pipeline_init_psx_flat(&p_psx);
+    sea::pipeline_init_classic_lit(&p_cls);
+    sea::pipeline_init_shadowed(&p_shd);
+    sea::pipeline_init_full_pbr(&p_pbr);
+
+    _check(gfx3d::pipeline_validate(&p_psx) &&
+           p_psx.preset_id == SEA_PIPE_PSX_FLAT &&
+           p_psx.pass_count == 5 &&
+           c::strcmp(&p_psx.name[0], "PSX-Flat") == 0 &&
+           !gfx3d::pipeline_uses_slot(&p_psx, GFX3D_SLOT_HDR_COLOR) &&
+           !gfx3d::pipeline_uses_slot(&p_psx, GFX3D_SLOT_SHADOW) &&
+           !gfx3d::pipeline_uses_slot(&p_psx, GFX3D_SLOT_BLOOM_A),
+           "p06: PSX-Flat preset valid with 5 passes and zero HDR/shadow/bloom slots");
+
+    _check(gfx3d::pipeline_validate(&p_cls) &&
+           p_cls.preset_id == SEA_PIPE_CLASSIC_LIT &&
+           p_cls.pass_count == 6 &&
+           c::strcmp(&p_cls.name[0], "Classic-Lit") == 0 &&
+           gfx3d::pipeline_has_enabled_pass(&p_cls, GFX3D_PASS_SKY) &&
+           !gfx3d::pipeline_has_enabled_pass(&p_cls, GFX3D_PASS_SHADOW),
+           "p06: Classic-Lit preset valid with 6 passes and SKY without SHADOW");
+
+    _check(gfx3d::pipeline_validate(&p_shd) &&
+           p_shd.preset_id == SEA_PIPE_SHADOWED &&
+           p_shd.pass_count == 7 &&
+           c::strcmp(&p_shd.name[0], "Shadowed") == 0 &&
+           gfx3d::pipeline_has_enabled_pass(&p_shd, GFX3D_PASS_SHADOW) &&
+           gfx3d::pipeline_uses_slot(&p_shd, GFX3D_SLOT_SHADOW) &&
+           !gfx3d::pipeline_uses_slot(&p_shd, GFX3D_SLOT_HDR_COLOR),
+           "p06: Shadowed preset valid with 7 passes and SHADOW slot wired");
+
+    _check(gfx3d::pipeline_validate(&p_pbr) &&
+           p_pbr.preset_id == SEA_PIPE_FULL_PBR &&
+           p_pbr.pass_count == 12 &&
+           p_pbr.tonemap_mode == GFX3D_TONEMAP_ACES &&
+           c::strcmp(&p_pbr.name[0], "Full-PBR") == 0 &&
+           gfx3d::pipeline_has_enabled_pass(&p_pbr, GFX3D_PASS_SHADOW) &&
+           gfx3d::pipeline_has_enabled_pass(&p_pbr, GFX3D_PASS_GI_UPDATE) &&
+           gfx3d::pipeline_has_enabled_pass(&p_pbr, GFX3D_PASS_BLOOM_PREFILTER) &&
+           gfx3d::pipeline_has_enabled_pass(&p_pbr, GFX3D_PASS_TONEMAP) &&
+           gfx3d::pipeline_uses_slot(&p_pbr, GFX3D_SLOT_HDR_COLOR) &&
+           gfx3d::pipeline_uses_slot(&p_pbr, GFX3D_SLOT_BLOOM_A) &&
+           gfx3d::pipeline_uses_slot(&p_pbr, GFX3D_SLOT_BLOOM_B),
+           "p06: Full-PBR preset valid with all 12 passes and HDR/Shadow/Bloom/ACES wiring");
+
+    /* Validation rejects malformed pass graphs */
+    gfx3d::pipeline_desc_t p_bad = p_psx;
+    p_bad.pass_count = 0;
+    _check(!gfx3d::pipeline_validate(&p_bad), "p06: pipeline_validate rejects empty pipeline");
+    p_bad = p_psx;
+    p_bad.passes[0].dst_slot = 99;
+    _check(!gfx3d::pipeline_validate(&p_bad), "p06: pipeline_validate rejects out-of-range slot");
+
+    /* 2. Renderer defaults to PSX-Flat, zero extra allocs, exact legacy pixel output, and cycling */
+    u32 prev_gpu_mode = gpu::get_mode();
+    gpu::set_mode(GPU_MODE_CPU_SW);
+
+    sea::renderer_t r;
+    _check(sea::renderer_init(&r, 96, 64), "p06: renderer_init 96x64");
+    _check(r.pipeline.preset_id == SEA_PIPE_PSX_FLAT &&
+           c::strcmp(sea::renderer_pipeline_name(&r), "PSX-Flat") == 0 &&
+           r.sw_ops.on_clear != (u8 *)(0) &&
+           r.sw_ops.on_opaque != (u8 *)(0) &&
+           r.sw_ops.on_transparent != (u8 *)(0) &&
+           r.sw_ops.on_post_fx != (u8 *)(0),
+           "p06: renderer_init defaults to PSX-Flat with sw_ops wired");
+
+    _check_eq((i64)sea::renderer_cycle_pipeline(&r), SEA_PIPE_CLASSIC_LIT, "p06: cycle PSX-Flat -> Classic-Lit");
+    _check_eq((i64)sea::renderer_cycle_pipeline(&r), SEA_PIPE_SHADOWED,    "p06: cycle Classic-Lit -> Shadowed");
+    _check_eq((i64)sea::renderer_cycle_pipeline(&r), SEA_PIPE_FULL_PBR,    "p06: cycle Shadowed -> Full-PBR");
+    _check_eq((i64)sea::renderer_cycle_pipeline(&r), SEA_PIPE_PSX_FLAT,    "p06: cycle Full-PBR -> PSX-Flat");
+
+    /* Verify legacy immediate-mode path matches PSX-Flat unified render_world pixel-for-pixel */
+    sea::mesh_t *m_cube = sea::mesh_cube();
+    sea::world_t w;
+    _check(sea::world_init(&w, 32), "p06: world_init");
+    w.sync_env     = 1;
+    w.sky_top      = gfx_rgb(16, 24, 48);
+    w.sky_bot      = gfx_rgb(16, 24, 48);
+    w.sun_dir      = vec3_f32_normalize(vec3_f32(0.4f, 0.8f, 0.4f));
+    w.sun_strength = 0.85f;
+    w.ambient      = 0.25f;
+    w.fog_enabled  = 0;
+
+    u64 h_box = sea::spawn(&w, m_cube, (gfx::tex_t *)(0),
+                           vec3_f32(0.0f, 0.0f, -3.5f),
+                           vec3_f32(0.2f, 0.5f, 0.0f),
+                           vec3_f32(1.6f, 1.6f, 1.6f),
+                           0xFFE06040);
+    sea::entity_get(&w, h_box)->flags = sea::entity_get(&w, h_box)->flags | SEA_ENT_CAST_SHADOW;
+
+    gfx_camera_f32_t cam;
+    gfx_camera_f32_init(&cam, vec3_f32(0.0f, 0.5f, 1.5f), 60.0f, 96.0f / 64.0f, 0.15f, 100.0f);
+
+    r.use_simd = true;
+    r.use_smp  = false;
+    r.use_gpu  = false;
+    sea::render_world(&r, &w, &cam);
+
+    _check(r.gfx_ctx == (gfx3d::ctx_t *)(0) &&
+           r.sw_hdr_buf == (f32 *)(0) &&
+           r.sw_hdr_depth == (f32 *)(0) &&
+           r.sw_shadow_buf == (f32 *)(0) &&
+           r.sw_bloom_a == (f32 *)(0) &&
+           r.sw_bloom_b == (f32 *)(0) &&
+           r.hw_batch_dwords == 0,
+           "p06: PSX-Flat in CPU-SW allocates zero ctx/HDR/shadow/bloom memory");
+
+    u64 npix = 96 * 64;
+    u32 *psx_ref = (u32 *)c::malloc(npix * 4);
+    c::memcpy((u8 *)psx_ref, (u8 *)r.color_buf, npix * 4);
+
+    /* Compare against direct immediate-mode renderer_begin + submit + flush */
+    sea::world_sync_env_and_lights_at(&w, &r, cam.pos);
+    sea::world_update_transforms(&w);
+    sea::entity_t *eb = sea::entity_get(&w, h_box);
+    mat4_f32_t vp;
+    gfx_camera_f32_get_vp(&cam, &vp);
+    aabb_f32_t wb;
+    aabb_f32_transform(&wb, &m_cube->bounds, &eb->world_mat);
+    sea::renderer_begin(&r, w.sky_top, w.sky_bot);
+    sea::renderer_submit_mesh_ext(&r, m_cube, &eb->world_mat, &vp, cam.pos, (gfx::tex_t *)(0),
+                                  eb->color, eb->specular, eb->shininess, eb->emission,
+                                  eb->blend_mode, eb->alpha_255, false);
+    sea::renderer_submit_blob_shadow(&r, &vp, cam.pos,
+                                     vec3_f32((wb.min.x + wb.max.x) * 0.5f, wb.min.y, (wb.min.z + wb.max.z) * 0.5f),
+                                     (wb.max.x - wb.min.x) * 0.45f, (wb.max.z - wb.min.z) * 0.45f, w.ground_y);
+    sea::renderer_flush(&r);
+    _check(c::memcmp((u8 *)psx_ref, (u8 *)r.color_buf, npix * 4) == 0,
+           "p06: PSX-Flat render_world matches legacy immediate submit pixel-for-pixel");
+    c::free((u8 *)psx_ref);
+
+    /* 3. Custom game pipeline editing: disable pass, reorder pass, add custom post-FX pass */
+    gfx3d::pipeline_desc_t p_cust = p_psx;
+    p_cust.preset_id = SEA_PIPE_CUSTOM;
+    sea::_pipe_set_name(&p_cust, "Custom-Test");
+    gfx3d::pipeline_set_pass_enabled(&p_cust, GFX3D_PASS_OPAQUE, false);
+    _check(sea::renderer_set_pipeline(&r, &p_cust), "p06: installed custom pipeline with OPAQUE disabled");
+    sea::render_world(&r, &w, &cam);
+    _check_eq((i64)r.tris_drawn, 0, "p06: disabling GFX3D_PASS_OPAQUE skips opaque rasterization cleanly");
+
+    gfx3d::pipeline_set_pass_enabled(&p_cust, GFX3D_PASS_OPAQUE, true);
+    _check(gfx3d::pipeline_move_pass(&p_cust, 2, 1) &&
+           p_cust.passes[1].kind == GFX3D_PASS_TRANSPARENT &&
+           p_cust.passes[2].kind == GFX3D_PASS_OPAQUE &&
+           gfx3d::pipeline_move_pass(&p_cust, 2, 1) &&
+           p_cust.passes[1].kind == GFX3D_PASS_OPAQUE,
+           "p06: pipeline_move_pass reorders passes cleanly");
+
+    /* Add explicit custom post-FX pass onto pipeline with r.post_fx_id == -1 */
+    gfx3d::pass_desc_t extra_fx;
+    c::memset((u8 *)&extra_fx, 0, sizeof(gfx3d::pass_desc_t));
+    extra_fx.kind       = GFX3D_PASS_POST_FX;
+    extra_fx.enabled    = 1;
+    extra_fx.dst_slot   = GFX3D_SLOT_LDR_B;
+    extra_fx.src_slot_0 = GFX3D_SLOT_LDR_A;
+    extra_fx.src_slot_1 = GFX3D_SLOT_NONE;
+    extra_fx.shade_tier = GFX3D_SHADE_PSX_FLAT;
+    extra_fx.shader_id  = (u32)GPU_SH_POST_BAYER_BRYCE;
+    _check(gfx3d::pipeline_add_pass(&p_cust, &extra_fx) == 5 && gfx3d::pipeline_validate(&p_cust),
+           "p06: appended custom explicit post-FX pass to custom pipeline");
+
+    sea::renderer_set_pipeline_preset(&r, SEA_PIPE_PSX_FLAT);
+    r.post_fx_id = -1;
+    sea::render_world(&r, &w, &cam);
+    u32 *no_fx_buf = (u32 *)c::malloc(npix * 4);
+    c::memcpy((u8 *)no_fx_buf, (u8 *)r.color_buf, npix * 4);
+
+    sea::renderer_set_pipeline(&r, &p_cust);
+    sea::render_world(&r, &w, &cam);
+    _check(c::memcmp((u8 *)no_fx_buf, (u8 *)r.color_buf, npix * 4) != 0,
+           "p06: custom explicit post-FX pass visibly altered rendered frame");
+    c::free((u8 *)no_fx_buf);
+
+    /* 4. render_prepare_frame splits multi-material OBJ submeshes + computes 3x3 normal matrix */
+    u8 obj_split[512];
+    obj_split[0] = 0;
+    std::m_strcat(&obj_split[0], "v -1.0 -1.0 0.0\nv 0.0 -1.0 0.0\nv 0.0 1.0 0.0\nv -1.0 1.0 0.0\n");
+    std::m_strcat(&obj_split[0], "v 1.0 -1.0 0.0\nv 1.0 1.0 0.0\n");
+    std::m_strcat(&obj_split[0], "vn 0.0 0.0 1.0\n");
+    std::m_strcat(&obj_split[0], "usemtl left_opaque\nf 1//1 2//1 3//1 4//1\n");
+    std::m_strcat(&obj_split[0], "usemtl right_glass\nf 2//1 5//1 6//1 3//1\n");
+
+    sea::mesh_t *m_multi = sea::mesh_load_obj_mem(&obj_split[0], (u32)c::strlen(&obj_split[0]));
+    _check(m_multi != (sea::mesh_t *)(0) &&
+           m_multi->ext != (sea::mesh_ext_t *)(0) &&
+           m_multi->ext->submesh_count == 2 &&
+           m_multi->ext->material_count == 2,
+           "p06: multi-material OBJ loaded with 2 submeshes");
+
+    m_multi->ext->materials[0].albedo_col = 0xFFE02020;
+    m_multi->ext->materials[0].blend_mode = SEA_BLEND_OPAQUE;
+    m_multi->ext->materials[1].albedo_col = 0x802040F0;
+    m_multi->ext->materials[1].blend_mode = SEA_BLEND_ALPHA;
+    m_multi->ext->materials[1].alpha_255  = 160;
+
+    sea::world_clear(&w);
+    w.sky_top      = 0xFF080C18;
+    w.sky_bot      = 0xFF080C18;
+    w.sun_dir      = vec3_f32(0.0f, 0.0f, 1.0f);
+    w.sun_strength = 0.8f;
+    w.ambient      = 0.25f;
+    w.fog_enabled  = 0;
+
+    /* Non-uniform scale (2, 4, 1) tests 3x3 inverse-transpose normal_mat = diag(0.5, 0.25, 1.0) */
+    u64 h_multi = sea::spawn(&w, m_multi, (gfx::tex_t *)(0),
+                             vec3_f32(0.0f, 0.0f, -3.5f),
+                             vec3_f32(0.0f, 0.0f, 0.0f),
+                             vec3_f32(2.0f, 4.0f, 1.0f),
+                             0xFFFFFFFF);
+    sea::entity_get(&w, h_multi)->flags = sea::entity_get(&w, h_multi)->flags | SEA_ENT_CAST_SHADOW;
+    /* Offscreen behind-camera entity must be frustum-culled by render_prepare_frame */
+    sea::spawn(&w, m_cube, (gfx::tex_t *)(0),
+               vec3_f32(0.0f, 0.0f, 20.0f),
+               vec3_f32(0.0f, 0.0f, 0.0f),
+               vec3_f32(1.0f, 1.0f, 1.0f),
+               0xFFFFFFFF);
+
+    sea::renderer_set_pipeline_preset(&r, SEA_PIPE_PSX_FLAT);
+    gfx_camera_f32_init(&cam, vec3_f32(0.0f, 0.0f, 0.0f), 60.0f, 96.0f / 64.0f, 0.15f, 100.0f);
+    _check(sea::render_prepare_frame(&r, &w, &cam), "p06: render_prepare_frame succeeded");
+    _check_eq((i64)r.frame_pkt.draw_count,      2, "p06: render_prepare_frame split multi-material OBJ into 2 draw_item_t");
+    _check_eq((i64)r.frame_pkt.opaque_count,    1, "p06: submesh 0 classified as opaque");
+    _check_eq((i64)r.frame_pkt.trans_count,     1, "p06: submesh 1 classified as transparent");
+    _check_eq((i64)r.frame_pkt.entities_culled, 1, "p06: render_prepare_frame frustum-culled behind-camera entity");
+
+    gfx3d::draw_item_t *d0 = &r.frame_pkt.draws[0];
+    gfx3d::draw_item_t *d1 = &r.frame_pkt.draws[1];
+    _check(d0->tri_start == 0 && d0->tri_count == 2 &&
+           d1->tri_start == 2 && d1->tri_count == 2 &&
+           d0->albedo_col == 0xFFE02020 &&
+           d1->albedo_col == 0x802040F0 &&
+           d0->blend_mode == SEA_BLEND_OPAQUE &&
+           d1->blend_mode == SEA_BLEND_ALPHA &&
+           (d0->flags & GFX3D_DRAW_F_HAS_VN) != 0,
+           "p06: submesh draw_item_t slices preserve tri_start, tri_count, materials, and HAS_VN");
+    _check(_sea_near(d0->normal_mat[0], 0.5f, 0.002f) &&
+           _sea_near(d0->normal_mat[5], 0.25f, 0.002f) &&
+           _sea_near(d0->normal_mat[10], 1.0f, 0.002f),
+           "p06: normal_mat computes exact 3x3 inverse-transpose for non-uniform scale (2,4,1)");
+
+    _check(sea::renderer_execute_frame(&r), "p06: renderer_execute_frame drew multi-material OBJ");
+    u32 px_left  = r.color_buf[32 * 96 + 34];
+    u32 px_right = r.color_buf[32 * 96 + 62];
+    _check(((px_left >> 16) & 0xFF) > 120 && (px_right & 0xFF) > 100,
+           "p06: left submesh rendered red and right submesh rendered translucent blue");
+
+    /* 5. Lazy SW extended target allocation & automatic release on switch to PSX-Flat */
+    _check(sea::renderer_ensure_sw_hdr(&r, 96, 64) &&
+           sea::renderer_ensure_sw_shadow(&r, 128) &&
+           sea::renderer_ensure_sw_bloom(&r, 24, 16) &&
+           r.sw_hdr_buf != (f32 *)(0) &&
+           r.sw_shadow_buf != (f32 *)(0) &&
+           r.sw_bloom_a != (f32 *)(0) &&
+           r.sw_bloom_b != (f32 *)(0),
+           "p06: lazy SW HDR/shadow/bloom buffers allocated on demand");
+    sea::renderer_set_pipeline_preset(&r, SEA_PIPE_PSX_FLAT);
+    _check(r.sw_hdr_buf == (f32 *)(0) &&
+           r.sw_shadow_buf == (f32 *)(0) &&
+           r.sw_bloom_a == (f32 *)(0) &&
+           r.sw_bloom_b == (f32 *)(0),
+           "p06: switching back to PSX-Flat automatically frees unused HDR/shadow/bloom buffers");
+
+    /* 6. GPU_MODE_SIM_3D pass-graph validation across PSX-Flat, Shadowed, Full-PBR + resize/destroy leak checks */
+    gpu::set_mode(GPU_MODE_SIM_3D);
+    r.post_fx_id = -1;
+    sea::renderer_set_pipeline_preset(&r, SEA_PIPE_PSX_FLAT);
+    sea::render_world(&r, &w, &cam);
+    _check(r.gfx_ctx != (gfx3d::ctx_t *)(0) &&
+           r.gfx_ctx->last_batch_valid == 1 &&
+           r.hw_batch_dwords > 30 &&
+           r.hw_draw_calls >= 2 &&
+           r.gfx_ctx->rt_slots[GFX3D_SLOT_HDR_COLOR].allocated == 0 &&
+           r.gfx_ctx->rt_slots[GFX3D_SLOT_SHADOW].allocated == 0 &&
+           r.gfx_ctx->rt_slots[GFX3D_SLOT_BLOOM_A].allocated == 0,
+           "p06: SIM-3D validates PSX-Flat pass graph with zero HDR/shadow/bloom GPU slots");
+
+    sea::renderer_set_pipeline_preset(&r, SEA_PIPE_SHADOWED);
+    sea::render_world(&r, &w, &cam);
+    _check(r.frame_pkt.shadow_valid == 1 &&
+           r.frame_pkt.shadow_res == 512 &&
+           r.gfx_ctx->last_batch_valid == 1 &&
+           r.gfx_ctx->rt_slots[GFX3D_SLOT_SHADOW].allocated == 1 &&
+           r.gfx_ctx->rt_slots[GFX3D_SLOT_HDR_COLOR].allocated == 0 &&
+           r.hw_batch_dwords > 40,
+           "p06: SIM-3D Shadowed preset computes snapped light_vp and validates SHADOW pass");
+
+    sea::renderer_set_pipeline_preset(&r, SEA_PIPE_FULL_PBR);
+    r.post_fx_id = GPU_SH_POST_BAYER_BRYCE;
+    sea::render_world(&r, &w, &cam);
+    _check(r.gfx_ctx->last_batch_valid == 1 &&
+           r.gfx_ctx->rt_slots[GFX3D_SLOT_HDR_COLOR].allocated == 1 &&
+           r.gfx_ctx->rt_slots[GFX3D_SLOT_SHADOW].allocated == 1 &&
+           r.gfx_ctx->rt_slots[GFX3D_SLOT_BLOOM_A].allocated == 1 &&
+           r.gfx_ctx->rt_slots[GFX3D_SLOT_BLOOM_B].allocated == 1 &&
+           r.gfx_ctx->last_post_passes == 1 &&
+           r.hw_batch_dwords > 100 &&
+           r.tris_drawn > 0,
+           "p06: SIM-3D Full-PBR validates all 12 passes including HDR/Shadow/Bloom/Tonemap/Post-FX");
+
+    /* Switching back to PSX-Flat releases GPU extended slots cleanly */
+    r.post_fx_id = -1;
+    sea::renderer_set_pipeline_preset(&r, SEA_PIPE_PSX_FLAT);
+    _check(r.gfx_ctx->rt_slots[GFX3D_SLOT_HDR_COLOR].allocated == 0 &&
+           r.gfx_ctx->rt_slots[GFX3D_SLOT_SHADOW].allocated == 0 &&
+           r.gfx_ctx->rt_slots[GFX3D_SLOT_BLOOM_A].allocated == 0 &&
+           r.gfx_ctx->rt_slots[GFX3D_SLOT_BLOOM_B].allocated == 0,
+           "p06: switching back to PSX-Flat releases unused GPU rt_slots");
+
+    /* Resize & destroy under SIM-3D + Full-PBR must leak zero heap or PMM pages */
+    sea::renderer_set_pipeline_preset(&r, SEA_PIPE_FULL_PBR);
+    sea::render_world(&r, &w, &cam);
+    _check(sea::renderer_resize(&r, 128, 80) &&
+           r.pipeline.preset_id == SEA_PIPE_FULL_PBR &&
+           r.sw_hdr_buf == (f32 *)(0) &&
+           r.gfx_ctx == (gfx3d::ctx_t *)(0),
+           "p06: renderer_resize releases old targets/ctx cleanly while preserving active pipeline");
+    sea::render_world(&r, &w, &cam);
+    _check(r.gfx_ctx != (gfx3d::ctx_t *)(0) && r.gfx_ctx->last_batch_valid == 1,
+           "p06: Full-PBR re-allocates slots cleanly after resize");
+
+    /* 7. Audit #9/#33 regressions: render_world_sky in SIM-3D (PSX-Flat & Full-PBR), SEA_BLEND_CUTOUT,
+     *    renderer_resize tri/depth reset, and chunks_rebase_origin child world_mat invalidation */
+    sea::sky_state_t sky_t;
+    sea::sky_init(&sky_t);
+    sky_t.sun_crack_amount = 0.85f;
+    sea::clock_t clk_t;
+    sea::clock_init(&clk_t, 9.0f, 1.0f, 1, 5);
+    sea::sky_eval_clock(&sky_t, &clk_t);
+
+    sea::renderer_set_pipeline_preset(&r, SEA_PIPE_PSX_FLAT);
+    sea::render_world_sky(&r, &w, &cam, &sky_t, true);
+    bool sim_sky_psx = (r.gfx_ctx != (gfx3d::ctx_t *)(0) && r.gfx_ctx->last_batch_valid == 1 && r.hw_batch_dwords > 30);
+
+    sea::renderer_set_pipeline_preset(&r, SEA_PIPE_FULL_PBR);
+    sea::render_world_sky(&r, &w, &cam, &sky_t, true);
+    bool sim_sky_pbr = (r.gfx_ctx != (gfx3d::ctx_t *)(0) && r.gfx_ctx->last_batch_valid == 1 && r.hw_batch_dwords > 100);
+    _check(sim_sky_psx && sim_sky_pbr,
+           "audit: render_world_sky validates cleanly in SIM-3D on both PSX-Flat and Full-PBR");
+
+    /* Cutout alpha-test texture in SIM-3D shadow & PBR passes */
+    gfx::tex_t *t_cut = gfx::tex_checker(16, 16, 4, 0xFF40D060, 0x00000000);
+    u64 h_cut = sea::spawn(&w, m_cube, t_cut, vec3_f32(0.0f, 0.0f, -3.0f),
+                           vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+    sea::entity_set_blend(sea::entity_get(&w, h_cut), SEA_BLEND_CUTOUT, 255);
+    sea::entity_get(&w, h_cut)->flags = sea::entity_get(&w, h_cut)->flags | SEA_ENT_CAST_SHADOW;
+    sea::render_world(&r, &w, &cam);
+    _check(r.gfx_ctx != (gfx3d::ctx_t *)(0) && r.gfx_ctx->last_batch_valid == 1,
+           "audit: SEA_BLEND_CUTOUT validates in SIM-3D shadow & PBR passes");
+    sea::despawn(&w, h_cut);
+    gfx::tex_free(t_cut);
+
+    /* Resize clears queued immediate tri_count and initializes depth/Hi-Z cleanly */
+    r.tri_count = 7;
+    bool rsz_ok = sea::renderer_resize(&r, 96, 64);
+    _check(rsz_ok && r.tri_count == 0 && r.blend_count == 0 &&
+           r.depth_buf != (f32 *)(0) && r.depth_buf[0] == 0.0f,
+           "audit: renderer_resize clears queued tri_count/blend_count and zeroes depth buffer");
+
+    /* chunks_rebase_origin invalidates parent/child cached world_mat cleanly */
+    sea::chunk_mgr_t cm_t;
+    sea::chunks_init(&cm_t, 32.0f, 1, 2);
+    u64 h_par = sea::spawn(&w, m_cube, (gfx::tex_t *)(0), vec3_f32(300.0f, 0.0f, 0.0f),
+                           vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+    u64 h_chd = sea::spawn(&w, m_cube, (gfx::tex_t *)(0), vec3_f32(2.0f, 0.0f, 0.0f),
+                           vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+    sea::entity_set_parent(&w, h_chd, h_par);
+    sea::world_update_transforms(&w);
+    f32 chd_x_before = sea::entity_get(&w, h_chd)->world_mat.m[12];
+    sea::player_t pl_t;
+    sea::player_init(&pl_t, vec3_f32(300.0f, 0.0f, 0.0f));
+    bool reb_ok = sea::chunks_rebase_origin(&cm_t, &w, &cam, &pl_t, 256.0f);
+    f32 chd_x_after = sea::entity_get(&w, h_chd)->world_mat.m[12];
+    /* floor(300 / 32) * 32 = 288 -> rebased child world_mat.m[12] = 302 - 288 = 14.0 */
+    _check(reb_ok && _sea_near(chd_x_before, 302.0f, 0.1f) && _sea_near(chd_x_after, 14.0f, 0.1f),
+           "audit: chunks_rebase_origin invalidates & recomputes child entity world_mat");
+    sea::chunks_shutdown(&cm_t, &w);
+    sea::despawn(&w, h_chd);
+    sea::despawn(&w, h_par);
+
+    gpu::set_mode(prev_gpu_mode);
+    sea::world_shutdown(&w);
+    sea::renderer_shutdown(&r);
+    sea::mesh_free(m_multi);
+    sea::mesh_free(m_cube);
+    _check(c::test_heap_check("p06_end") == 0, "p06: zero heap leaks across pipeline switching, SIM-3D, resize, and shutdown");
+}
+
 _test_unified_std_math_gfx();
 _test_gfx_tex_canvas_and_sea_meshes();
 _test_sea_raster_frustum_simd_smp();
@@ -1103,6 +1856,9 @@ _test_aot_pool_and_sea_handles();
 _test_aot_assets_mixer_and_sea_integration();
 _test_sea_editor_phases_1_to_4();
 _test_sea_phase0_fixes();
+_test_p01_math_quat_mesh_ssot();
+_test_p02_material_mtl_and_smooth_obj();
+_test_p06_declarative_pipeline_ir();
 
 simd::set_mode(SIMD_MODE_AUTO);
 _mod_end();

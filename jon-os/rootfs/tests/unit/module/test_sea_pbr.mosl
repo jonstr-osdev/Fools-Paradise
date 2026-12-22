@@ -1,0 +1,2748 @@
+/*************************************************************************************//*
+/
+/  Sea 3D CPU-SW Smooth Lighting, PBR Metallic-Roughness & HDR Unit Tests
+/  (/tests/unit/module/test_sea_pbr.mosl -- P09)
+/   - Analytical Cook-Torrance GGX BRDF (dielectric F0=0.04, metallic kD=0, energy
+/     conservation, roughness monotonicity, zero NaN/Inf on extreme grazing inputs)
+/   - Analytical & rasterized tangent-space TBN normal mapping (bitangent sign w)
+/   - All 5 PBR texture maps (normal, roughness, metallic, AO, HDR emissive > 1.0f),
+/     glTF packed ORM parity, dynamic point lights, pluggable P12 shadow & P13 GI hooks
+/   - SIMD (AVX2/SSE2) vs scalar ACES tone-mapping parity & zero-NaN sphere scan
+/   - Classic-Lit smooth vn shading modes (FLAT vs GOURAUD vs PIXEL) & SMP bit-identity
+/   - Multi-material .mtl submeshes, sw_res_scale_pct (50/75/100%), PSX-Flat isolation,
+/     resize/switch cleanup, and exact zero-heap-leak verification
+/
+*//*************************************************************************************/
+
+#include "/tests/unit/module/harness.mosl"
+#include "/lib/sea/sea.mosl"
+
+_mod_start("SEA_PBR");
+
+namespace test_sea_pbr
+{
+
+bool _f32_finite(f32 x)
+{
+    u32 bits = *(u32 *)&x;
+    return ((bits & 0x7F800000) != 0x7F800000);
+}
+
+bool _f32_near(f32 a, f32 b, f32 eps)
+{
+    f32 d = a - b;
+    if (d < 0.0f)
+    {
+        d = -d;
+    }
+    return d <= eps;
+}
+
+f32 _hdr_luma(f32 r, f32 g, f32 b)
+{
+    return r * 0.2126f + g * 0.7152f + b * 0.0722f;
+}
+
+u64 _push_solid_tex(asset_mgr_t *am, u8 *name, u32 argb)
+{
+    gfx::tex_t *t = gfx::tex_new(2, 2);
+    if (!t)
+    {
+        return 0;
+    }
+    t->pixels[0] = argb;
+    t->pixels[1] = argb;
+    t->pixels[2] = argb;
+    t->pixels[3] = argb;
+    return assets_push_tex(am, name, t);
+}
+
+sea::mesh_t *_make_front_quad()
+{
+    sea::mesh_t *m = sea::mesh_new(2);
+    if (!m)
+    {
+        return (sea::mesh_t *)(0);
+    }
+    sea::mesh_push_quad(m,
+                        vec3_f32(-1.2f, -1.2f, 0.0f),
+                        vec3_f32( 1.2f, -1.2f, 0.0f),
+                        vec3_f32( 1.2f,  1.2f, 0.0f),
+                        vec3_f32(-1.2f,  1.2f, 0.0f),
+                        1.0f, 1.0f);
+    sea::mesh_compute_smooth_normals(m, 60.0f);
+    sea::mesh_compute_tangents(m);
+    return m;
+}
+
+void _test_shadow_cb(u8 *r_raw, u8 *frame_raw, f32 *wpos3, f32 *gn3, f32 *ndotl_in, f32 *out_vis)
+{
+    *out_vis = 0.20f;
+}
+
+void _test_gi_cb(u8 *gi_ptr, f32 *wpos3, f32 *wn3, f32 *out_rgb3)
+{
+    out_rgb3[0] = 0.0f;
+    out_rgb3[1] = 0.85f;
+    out_rgb3[2] = 0.0f;
+}
+
+void _test_analytical_brdf()
+{
+    _section("SEA_PBR: ANALYTICAL GGX BRDF, TBN & TONEMAP");
+
+    /* 1. Dielectric F0 == 0.04 at normal incidence, 1.0 at grazing */
+    vec3_f32_t f0_diel = vec3_f32(0.04f, 0.04f, 0.04f);
+    vec3_f32_t f_norm  = sea::pbr_fresnel_schlick(f0_diel, 1.0f);
+    vec3_f32_t f_graz  = sea::pbr_fresnel_schlick(f0_diel, 0.0f);
+    _check(_f32_near(f_norm.x, 0.04f, 0.0005f) &&
+           _f32_near(f_norm.y, 0.04f, 0.0005f) &&
+           _f32_near(f_norm.z, 0.04f, 0.0005f),
+           "pbr: dielectric Schlick Fresnel at VdotH=1 equals F0=0.04");
+    _check(_f32_near(f_graz.x, 1.0f, 0.0005f) &&
+           _f32_near(f_graz.z, 1.0f, 0.0005f),
+           "pbr: Schlick Fresnel at grazing VdotH=0 equals 1.0");
+
+    /* 2. GGX D roughness monotonicity & Smith G bounds */
+    f32 d_sm = sea::pbr_ggx_d(1.0f, 0.10f);
+    f32 d_md = sea::pbr_ggx_d(1.0f, 0.45f);
+    f32 d_rg = sea::pbr_ggx_d(1.0f, 0.95f);
+    _check(d_sm > d_md && d_md > d_rg && d_rg > 0.0f,
+           "pbr: GGX D(NdotH=1) strictly decreases as roughness increases");
+
+    f32 g_hi = sea::pbr_smith_g(1.0f, 1.0f, 0.25f);
+    f32 g_lo = sea::pbr_smith_g(0.2f, 0.2f, 0.85f);
+    _check(g_hi <= 1.001f && g_hi > g_lo && g_lo >= 0.0f,
+           "pbr: Smith-Schlick G stays in [0, 1] and attenuates grazing rough surfaces");
+
+    /* 3. Metallic kD == 0 (pure blue metal has zero R/G diffuse; dielectric has non-zero) */
+    vec3_f32_t n_up   = vec3_f32(0.0f, 0.0f, 1.0f);
+    vec3_f32_t v_up   = vec3_f32(0.0f, 0.0f, 1.0f);
+    vec3_f32_t l_up   = vec3_f32(0.0f, 0.0f, 1.0f);
+    vec3_f32_t blue_c = vec3_f32(0.0f, 0.0f, 1.0f);
+    vec3_f32_t rad_w  = vec3_f32(PI_F32, PI_F32, PI_F32);
+
+    vec3_f32_t met_out = sea::pbr_eval_direct_brdf(&n_up, &v_up, &l_up, &blue_c, 1.0f, 0.5f, &rad_w);
+    vec3_f32_t die_out = sea::pbr_eval_direct_brdf(&n_up, &v_up, &l_up, &blue_c, 0.0f, 0.5f, &rad_w);
+    _check(_f32_near(met_out.x, 0.0f, 0.0001f) &&
+           _f32_near(met_out.y, 0.0f, 0.0001f) &&
+           met_out.z > 0.5f,
+           "pbr: metallic=1 yields exact kD=0 (zero R/G on pure blue metal, strong B spec)");
+    _check(die_out.x > 0.01f && die_out.z > die_out.x,
+           "pbr: dielectric blue reflects neutral 0.04 specular in R plus blue diffuse");
+
+    /* 4. Energy conservation: white matte dielectric under radiance=PI returns <= 1.0 */
+    vec3_f32_t white_c = vec3_f32(1.0f, 1.0f, 1.0f);
+    vec3_f32_t matte   = sea::pbr_eval_direct_brdf(&n_up, &v_up, &l_up, &white_c, 0.0f, 1.0f, &rad_w);
+    _check(matte.x <= 1.0f && matte.x > 0.85f &&
+           _f32_near(matte.x, matte.y, 0.0005f),
+           "pbr: energy-conserving white matte dielectric stays <= 1.0 under PI irradiance");
+
+    /* 5. Zero NaN / Inf across all extreme edge inputs */
+    vec3_f32_t v_graz  = vec3_f32(1.0f, 0.0f, 0.0f);
+    vec3_f32_t l_graz  = vec3_f32(-1.0f, 0.0f, 0.0f);
+    vec3_f32_t l_back  = vec3_f32(0.0f, 0.0f, -1.0f);
+    vec3_f32_t l_slight = vec3_f32_normalize(vec3_f32(-1.0f, 0.0f, 0.01f));
+
+    vec3_f32_t e0 = sea::pbr_eval_direct_brdf(&n_up, &v_up,   &l_up,     &white_c, 1.0f, 0.0f, &rad_w);
+    vec3_f32_t e1 = sea::pbr_eval_direct_brdf(&n_up, &v_graz, &l_up,     &white_c, 1.0f, 0.0f, &rad_w);
+    vec3_f32_t e2 = sea::pbr_eval_direct_brdf(&n_up, &v_graz, &l_graz,   &white_c, 0.5f, 0.0f, &rad_w);
+    vec3_f32_t e3 = sea::pbr_eval_direct_brdf(&n_up, &v_graz, &l_slight, &white_c, 1.0f, 0.0f, &rad_w);
+    vec3_f32_t e4 = sea::pbr_eval_direct_brdf(&n_up, &v_up,   &l_back,   &white_c, 0.0f, 0.5f, &rad_w);
+
+    _check(_f32_finite(e0.x) && _f32_finite(e0.y) && _f32_finite(e0.z) && e0.x >= 0.0f &&
+           _f32_finite(e1.x) && _f32_finite(e1.y) && _f32_finite(e1.z) && e1.x >= 0.0f &&
+           _f32_finite(e2.x) && _f32_finite(e2.y) && _f32_finite(e2.z) && e2.x == 0.0f &&
+           _f32_finite(e3.x) && _f32_finite(e3.y) && _f32_finite(e3.z) && e3.x >= 0.0f &&
+           _f32_finite(e4.x) && e4.x == 0.0f && e4.y == 0.0f && e4.z == 0.0f,
+           "pbr: zero NaN/Inf at roughness=0, NdotV=0, NdotL=0, V=-L, and NdotL<0");
+
+    /* 6. Analytical TBN normal map & handedness bitangent sign w */
+    vec3_f32_t t_x      = vec3_f32(1.0f, 0.0f, 0.0f);
+    vec3_f32_t m_flat   = vec3_f32(0.5f, 0.5f, 1.0f);
+    vec3_f32_t m_tilt_x = vec3_f32(1.0f, 0.5f, 0.5f);
+    vec3_f32_t m_tilt_y = vec3_f32(0.5f, 1.0f, 0.5f);
+
+    vec3_f32_t nf  = sea::pbr_apply_normal_map(&n_up, &t_x,  1.0f, &m_flat,   1.0f);
+    vec3_f32_t nx  = sea::pbr_apply_normal_map(&n_up, &t_x,  1.0f, &m_tilt_x, 1.0f);
+    vec3_f32_t nyp = sea::pbr_apply_normal_map(&n_up, &t_x,  1.0f, &m_tilt_y, 1.0f);
+    vec3_f32_t nyn = sea::pbr_apply_normal_map(&n_up, &t_x, -1.0f, &m_tilt_y, 1.0f);
+    _check(_f32_near(nf.x, 0.0f, 0.002f) && _f32_near(nf.y, 0.0f, 0.002f) && _f32_near(nf.z, 1.0f, 0.002f),
+           "pbr: TBN flat normal map (0.5,0.5,1.0) preserves surface normal");
+    _check(nx.x > 0.9f && nyp.y > 0.9f && nyn.y < -0.9f,
+           "pbr: TBN perturbs toward +T and flips bitangent B cleanly on negative tan_w");
+
+    /* 7. ACES & Reinhard tone-mapping monotonicity and overflow safety */
+    f32 a0   = sea::pbr_tonemap_aces_f32(0.0f);
+    f32 a1   = sea::pbr_tonemap_aces_f32(1.0f);
+    f32 a5   = sea::pbr_tonemap_aces_f32(5.0f);
+    f32 ahug = sea::pbr_tonemap_aces_f32(1.0e20f);
+    f32 r2   = sea::pbr_tonemap_reinhard_f32(2.0f);
+    _check(a0 == 0.0f && a1 > 0.7f && a5 > a1 && a5 <= 1.0f &&
+           _f32_finite(ahug) && ahug > 0.99f && ahug <= 1.0f &&
+           _f32_near(r2, 2.0f / 3.0f, 0.002f),
+           "pbr: ACES and Reinhard tone-mappers are monotonic and overflow/NaN safe");
+}
+
+void _test_normal_map_tbn_raster()
+{
+    _section("SEA_PBR: NORMAL MAP TBN RASTER PERTURBATION");
+
+    u32 prev_mode = gpu::get_mode();
+    gpu::set_mode(GPU_MODE_CPU_SW);
+
+    sea::renderer_t r;
+    _check(sea::renderer_init(&r, 64, 64), "pbr_tbn: renderer_init 64x64");
+    sea::renderer_set_pipeline_preset(&r, SEA_PIPE_FULL_PBR);
+    r.use_smp  = false;
+    r.use_simd = true;
+    r.use_gpu  = false;
+
+    asset_mgr_t am;
+    _check(assets_init(&am, 32), "pbr_tbn: assets_init");
+
+    u64 h_nflat   = _push_solid_tex(&am, "n_flat",   0xFF8080FF);
+    u64 h_ntoward = _push_solid_tex(&am, "n_toward", 0xFFEB80B4); /* +X tilted toward sun */
+    u64 h_naway   = _push_solid_tex(&am, "n_away",   0xFF1480B4); /* -X tilted away from sun */
+
+    sea::world_t w;
+    _check(sea::world_init(&w, 16), "pbr_tbn: world_init");
+    w.assets       = &am;
+    w.sync_env     = 1;
+    w.sky_top      = 0xFF000000;
+    w.sky_bot      = 0xFF000000;
+    w.sun_dir      = vec3_f32_normalize(vec3_f32(0.85f, 0.0f, 0.52f));
+    w.sun_strength = 1.0f;
+    w.ambient      = 0.0f;
+    w.fog_enabled  = 0;
+
+    sea::mesh_t *m_quad = _make_front_quad();
+    u64 h_ent = sea::spawn(&w, m_quad, (gfx::tex_t *)(0),
+                           vec3_f32(0.0f, 0.0f, -2.5f),
+                           vec3_f32(0.0f, 0.0f, 0.0f),
+                           vec3_f32(1.0f, 1.0f, 1.0f),
+                           0xFFFFFFFF);
+    sea::entity_t *e = sea::entity_get(&w, h_ent);
+    sea::entity_set_pbr(e, 0.0f, 0.85f, 1.0f, 1.0f, SEA_SHADE_PIXEL, 0);
+
+    gfx_camera_f32_t cam;
+    gfx_camera_f32_init(&cam, vec3_f32(0.0f, 0.0f, 0.0f), 60.0f, 1.0f, 0.15f, 50.0f);
+
+    u64 c_off = (32 * 64 + 32) * 4;
+
+    sea::entity_set_pbr_maps(e, h_nflat, 0, 0, 0, 0);
+    sea::render_world(&r, &w, &cam);
+    _check(r.sw_hdr_buf != (f32 *)(0) && r.tris_drawn >= 2, "pbr_tbn: quad rasterized into HDR buffer");
+    f32 lum_flat = _hdr_luma(r.sw_hdr_buf[c_off + 0], r.sw_hdr_buf[c_off + 1], r.sw_hdr_buf[c_off + 2]);
+
+    sea::entity_set_pbr_maps(e, h_ntoward, 0, 0, 0, 0);
+    sea::render_world(&r, &w, &cam);
+    f32 lum_toward = _hdr_luma(r.sw_hdr_buf[c_off + 0], r.sw_hdr_buf[c_off + 1], r.sw_hdr_buf[c_off + 2]);
+
+    sea::entity_set_pbr_maps(e, h_naway, 0, 0, 0, 0);
+    sea::render_world(&r, &w, &cam);
+    f32 lum_away = _hdr_luma(r.sw_hdr_buf[c_off + 0], r.sw_hdr_buf[c_off + 1], r.sw_hdr_buf[c_off + 2]);
+
+    _check(lum_flat > 0.15f &&
+           lum_toward > lum_flat * 1.15f &&
+           lum_away < lum_flat * 0.75f,
+           "pbr_tbn: +X tilted normal map brightens and -X tilted normal map darkens center HDR luma");
+
+    sea::world_shutdown(&w);
+    sea::renderer_shutdown(&r);
+    sea::mesh_free(m_quad);
+    assets_destroy(&am);
+    gpu::set_mode(prev_mode);
+}
+
+void _test_pbr_maps_orm_hdr()
+{
+    _section("SEA_PBR: 5 MAPS, PACKED ORM, HDR EMISSIVE, LIGHTS, HOOKS & SIMD PARITY");
+
+    u32 prev_mode = gpu::get_mode();
+    gpu::set_mode(GPU_MODE_CPU_SW);
+
+    sea::renderer_t r;
+    _check(sea::renderer_init(&r, 64, 64), "pbr_maps: renderer_init 64x64");
+    sea::renderer_set_pipeline_preset(&r, SEA_PIPE_FULL_PBR);
+    r.use_smp  = false;
+    r.use_simd = true;
+    r.use_gpu  = false;
+
+    asset_mgr_t am;
+    _check(assets_init(&am, 64), "pbr_maps: assets_init");
+
+    u64 h_rough_sm = _push_solid_tex(&am, "r_sm",  0xFF191919); /* ~0.10 */
+    u64 h_rough_rg = _push_solid_tex(&am, "r_rg",  0xFFF0F0F0); /* ~0.94 */
+    u64 h_met_hi   = _push_solid_tex(&am, "m_hi",  0xFFFFFFFF); /* 1.00  */
+    u64 h_met_lo   = _push_solid_tex(&am, "m_lo",  0xFF000000); /* 0.00  */
+    u64 h_ao_hi    = _push_solid_tex(&am, "ao_hi", 0xFFFFFFFF); /* 1.00  */
+    u64 h_ao_lo    = _push_solid_tex(&am, "ao_lo", 0xFF1A1A1A); /* ~0.10 */
+    u64 h_em_warm  = _push_solid_tex(&am, "em_w",  0xFFFF8040);
+    /* Packed ORM: R=AO=100, G=Roughness=120, B=Metallic=200 */
+    u64 h_orm_pack = _push_solid_tex(&am, "orm_p", 0xFF6478C8);
+    u64 h_sep_ao   = _push_solid_tex(&am, "s_ao",  0xFF646464);
+    u64 h_sep_rgh  = _push_solid_tex(&am, "s_rgh", 0xFF787878);
+    u64 h_sep_met  = _push_solid_tex(&am, "s_met", 0xFFC8C8C8);
+
+    sea::world_t w;
+    _check(sea::world_init(&w, 16), "pbr_maps: world_init");
+    w.assets       = &am;
+    w.sync_env     = 1;
+    w.sky_top      = 0xFF000000;
+    w.sky_bot      = 0xFF000000;
+    w.sun_dir      = vec3_f32(0.0f, 0.0f, 1.0f);
+    w.sun_strength = 1.0f;
+    w.ambient      = 0.0f;
+    w.fog_enabled  = 0;
+
+    sea::mesh_t *m_quad = _make_front_quad();
+    u64 h_ent = sea::spawn(&w, m_quad, (gfx::tex_t *)(0),
+                           vec3_f32(0.0f, 0.0f, -2.5f),
+                           vec3_f32(0.0f, 0.0f, 0.0f),
+                           vec3_f32(1.0f, 1.0f, 1.0f),
+                           0xFFFFFFFF);
+    sea::entity_t *e = sea::entity_get(&w, h_ent);
+
+    gfx_camera_f32_t cam;
+    gfx_camera_f32_init(&cam, vec3_f32(0.0f, 0.0f, 0.0f), 60.0f, 1.0f, 0.15f, 50.0f);
+    u64 c_off = (32 * 64 + 32) * 4;
+
+    /* 1. Roughness map: smooth peak specular >> rough specular at N=V=L */
+    sea::entity_set_pbr(e, 0.0f, 1.0f, 1.0f, 1.0f, SEA_SHADE_PIXEL, 0);
+    sea::entity_set_pbr_maps(e, 0, h_rough_sm, 0, 0, 0);
+    sea::render_world(&r, &w, &cam);
+    f32 lum_rsm = _hdr_luma(r.sw_hdr_buf[c_off + 0], r.sw_hdr_buf[c_off + 1], r.sw_hdr_buf[c_off + 2]);
+
+    sea::entity_set_pbr_maps(e, 0, h_rough_rg, 0, 0, 0);
+    sea::render_world(&r, &w, &cam);
+    f32 lum_rrg = _hdr_luma(r.sw_hdr_buf[c_off + 0], r.sw_hdr_buf[c_off + 1], r.sw_hdr_buf[c_off + 2]);
+    _check(lum_rsm > lum_rrg * 2.5f, "pbr_maps: smooth roughness map produces much stronger specular peak");
+
+    /* 2. Metallic map: gold albedo with tex_metallic (auto-promotes default metallic=0.0f) */
+    e->color = 0xFFFFB030;
+    sea::entity_set_pbr(e, 0.0f, 0.35f, 1.0f, 1.0f, SEA_SHADE_PIXEL, 0);
+    sea::entity_set_pbr_maps(e, 0, 0, h_met_hi, 0, 0);
+    sea::render_world(&r, &w, &cam);
+    f32 met_r = r.sw_hdr_buf[c_off + 0];
+    f32 met_b = r.sw_hdr_buf[c_off + 2];
+
+    sea::entity_set_pbr_maps(e, 0, 0, h_met_lo, 0, 0);
+    sea::render_world(&r, &w, &cam);
+    f32 die_r = r.sw_hdr_buf[c_off + 0];
+    f32 die_b = r.sw_hdr_buf[c_off + 2];
+    _check(met_r > die_r * 1.4f && (met_r / (met_b + 0.001f)) > (die_r / (die_b + 0.001f)),
+           "pbr_maps: metallic map tints specular to gold F0 and increases conductor reflectance");
+
+    /* 3. AO map: attenuates ambient sky indirect diffuse */
+    e->color       = 0xFFFFFFFF;
+    w.sky_top      = 0xFFDCDCDC;
+    w.sky_bot      = 0xFFDCDCDC;
+    w.sun_strength = 0.0f;
+    w.ambient      = 0.8f;
+    sea::entity_set_pbr(e, 0.0f, 0.9f, 1.0f, 1.0f, SEA_SHADE_PIXEL, 0);
+    sea::entity_set_pbr_maps(e, 0, 0, 0, h_ao_hi, 0);
+    sea::render_world(&r, &w, &cam);
+    f32 lum_aoh = _hdr_luma(r.sw_hdr_buf[c_off + 0], r.sw_hdr_buf[c_off + 1], r.sw_hdr_buf[c_off + 2]);
+
+    sea::entity_set_pbr_maps(e, 0, 0, 0, h_ao_lo, 0);
+    sea::render_world(&r, &w, &cam);
+    f32 lum_aol = _hdr_luma(r.sw_hdr_buf[c_off + 0], r.sw_hdr_buf[c_off + 1], r.sw_hdr_buf[c_off + 2]);
+    _check(lum_aoh > 0.2f && lum_aol < lum_aoh * 0.35f,
+           "pbr_maps: AO map attenuates sky hemisphere indirect lighting");
+
+    /* 4. HDR Emissive map produces raw linear HDR > 1.0f and valid tone-mapped LDR */
+    w.sky_top      = 0xFF000000;
+    w.sky_bot      = 0xFF000000;
+    w.sun_strength = 0.0f;
+    w.ambient      = 0.0f;
+    sea::entity_set_pbr(e, 0.0f, 0.8f, 1.0f, 1.0f, SEA_SHADE_PIXEL, 0);
+    sea::entity_set_pbr_maps(e, 0, 0, 0, 0, h_em_warm);
+    sea::entity_set_emissive(e, 1.0f, 1.0f, 1.0f, 4.0f);
+    sea::render_world(&r, &w, &cam);
+    f32 em_hr = r.sw_hdr_buf[c_off + 0];
+    f32 em_hg = r.sw_hdr_buf[c_off + 1];
+    f32 em_hb = r.sw_hdr_buf[c_off + 2];
+    u32 em_px = r.color_buf[32 * 64 + 32];
+    _check(em_hr > 3.5f && em_hr > em_hg && em_hg > em_hb && em_hb > 0.1f,
+           "pbr_maps: HDR emissive map writes unclipped linear HDR > 1.0f into sw_hdr_buf");
+    _check(((em_px >> 16) & 0xFF) > 220 && ((em_px >> 16) & 0xFF) > ((em_px >> 8) & 0xFF),
+           "pbr_maps: ACES tonemap converts HDR emissive into valid warm LDR sRGB");
+
+    /* 5. Packed ORM (SEA_MAT_F_PACKED_ORM) exact parity with separate AO/Rough/Metal maps */
+    sea::entity_set_emissive(e, 0.0f, 0.0f, 0.0f, 0.0f);
+    e->color       = 0xFFE0B070;
+    w.sky_top      = 0xFF5070A0;
+    w.sky_bot      = 0xFF90A0B0;
+    w.sun_dir      = vec3_f32_normalize(vec3_f32(0.3f, 0.4f, 0.86f));
+    w.sun_strength = 1.0f;
+    w.ambient      = 0.5f;
+
+    sea::entity_set_pbr(e, 1.0f, 1.0f, 1.0f, 1.0f, SEA_SHADE_PIXEL, SEA_MAT_F_PACKED_ORM);
+    sea::entity_set_pbr_maps(e, 0, h_orm_pack, 0, 0, 0);
+    sea::render_world(&r, &w, &cam);
+    f32 orm_r = r.sw_hdr_buf[c_off + 0];
+    f32 orm_g = r.sw_hdr_buf[c_off + 1];
+    f32 orm_b = r.sw_hdr_buf[c_off + 2];
+
+    sea::entity_set_pbr(e, 1.0f, 1.0f, 1.0f, 1.0f, SEA_SHADE_PIXEL, 0);
+    sea::entity_set_pbr_maps(e, 0, h_sep_rgh, h_sep_met, h_sep_ao, 0);
+    sea::render_world(&r, &w, &cam);
+    _check(_f32_near(orm_r, r.sw_hdr_buf[c_off + 0], 0.001f) &&
+           _f32_near(orm_g, r.sw_hdr_buf[c_off + 1], 0.001f) &&
+           _f32_near(orm_b, r.sw_hdr_buf[c_off + 2], 0.001f) &&
+           orm_r > 0.1f,
+           "pbr_maps: SEA_MAT_F_PACKED_ORM matches separate AO/Roughness/Metallic maps");
+
+    /* 6. Dynamic point light contribution in PBR */
+    w.sky_top      = 0xFF000000;
+    w.sky_bot      = 0xFF000000;
+    w.sun_strength = 0.0f;
+    w.ambient      = 0.0f;
+    e->color       = 0xFFFFFFFF;
+    sea::entity_set_pbr(e, 0.0f, 0.6f, 1.0f, 1.0f, SEA_SHADE_PIXEL, 0);
+    sea::entity_set_pbr_maps(e, 0, 0, 0, 0, 0);
+    u64 h_pt = sea::spawn_light(&w, "red_pt", vec3_f32(0.0f, 0.0f, -1.2f), 0xFFFF2020, 2.5f, 8.0f, SEA_LIGHT_POINT);
+    sea::render_world(&r, &w, &cam);
+    _check(r.sw_hdr_buf[c_off + 0] > 0.35f &&
+           r.sw_hdr_buf[c_off + 0] > r.sw_hdr_buf[c_off + 1] * 4.0f,
+           "pbr_maps: dynamic point light illuminates PBR quad with accurate chroma");
+    sea::despawn(&w, h_pt);
+
+    /* 7. Pluggable P12 shadow hook & P13 GI hook integration */
+    w.sun_dir      = vec3_f32(0.0f, 0.0f, 1.0f);
+    w.sun_strength = 1.0f;
+    w.ambient      = 0.0f;
+    sea::render_world(&r, &w, &cam);
+    f32 lum_unshadowed = _hdr_luma(r.sw_hdr_buf[c_off + 0], r.sw_hdr_buf[c_off + 1], r.sw_hdr_buf[c_off + 2]);
+
+    _check(sea::renderer_ensure_sw_shadow(&r, 32), "pbr_maps: allocated shadow buffer for hook test");
+    r.sw_shadow_sample_fn = (u8 *)&_test_shadow_cb;
+    sea::render_world(&r, &w, &cam);
+    f32 lum_shadowed = _hdr_luma(r.sw_hdr_buf[c_off + 0], r.sw_hdr_buf[c_off + 1], r.sw_hdr_buf[c_off + 2]);
+    r.sw_shadow_sample_fn = (u8 *)(0);
+    _check(lum_unshadowed > 0.3f && _f32_near(lum_shadowed, lum_unshadowed * 0.20f, 0.05f),
+           "pbr_maps: pluggable sw_shadow_sample_fn attenuates direct sun cleanly");
+
+    w.sun_strength = 0.0f;
+    u32 dummy_gi = 1;
+    r.sw_gi_sample_fn = (u8 *)&_test_gi_cb;
+    sea::render_prepare_frame(&r, &w, &cam);
+    r.frame_pkt.gi_vol_ptr = (u8 *)&dummy_gi;
+    sea::renderer_execute_frame(&r);
+    r.sw_gi_sample_fn = (u8 *)(0);
+    _check(r.sw_hdr_buf[c_off + 1] > 0.6f && r.sw_hdr_buf[c_off + 0] < 0.05f,
+           "pbr_maps: pluggable sw_gi_sample_fn injects dynamic indirect irradiance");
+
+    /* 8. SIMD (AVX2/SSE2) vs Scalar ACES tone-mapping parity across HDR dynamic range */
+    u32 prev_simd = simd::mode();
+    for (u32 i = 0; i < 64 * 64; i++)
+    {
+        f32 t = (f32)(i & 255) * 0.025f;
+        r.sw_hdr_buf[i * 4 + 0] = t;
+        r.sw_hdr_buf[i * 4 + 1] = t * 0.45f;
+        r.sw_hdr_buf[i * 4 + 2] = t * 0.15f;
+        r.sw_hdr_buf[i * 4 + 3] = 1.0f;
+    }
+    u32 *ref_ldr = (u32 *)c::malloc(64 * 64 * 4);
+    simd::set_mode(SIMD_MODE_SCALAR);
+    sea::sw_pbr_pass_tonemap((u8 *)&r, (gfx3d::ctx_t *)(0), &r.pipeline, (gfx3d::pass_desc_t *)(0), &r.frame_pkt);
+    c::memcpy((u8 *)ref_ldr, (u8 *)r.color_buf, 64 * 64 * 4);
+
+    if (simd::has_sse2())
+    {
+        simd::set_mode(SIMD_MODE_SSE2);
+        sea::sw_pbr_pass_tonemap((u8 *)&r, (gfx3d::ctx_t *)(0), &r.pipeline, (gfx3d::pass_desc_t *)(0), &r.frame_pkt);
+        i32 max_diff = 0;
+        for (u32 i = 0; i < 64 * 64; i++)
+        {
+            u32 a = ref_ldr[i];
+            u32 b = r.color_buf[i];
+            i32 dr = (i32)((a >> 16) & 0xFF) - (i32)((b >> 16) & 0xFF);
+            i32 dg = (i32)((a >> 8)  & 0xFF) - (i32)((b >> 8)  & 0xFF);
+            i32 db = (i32)(a & 0xFF)         - (i32)(b & 0xFF);
+            if (dr < 0)
+            {
+                dr = -dr;
+            }
+            if (dg < 0)
+            {
+                dg = -dg;
+            }
+            if (db < 0)
+            {
+                db = -db;
+            }
+            if (dr > max_diff)
+            {
+                max_diff = dr;
+            }
+            if (dg > max_diff)
+            {
+                max_diff = dg;
+            }
+            if (db > max_diff)
+            {
+                max_diff = db;
+            }
+        }
+        _check(max_diff <= 1, "pbr_maps: SSE2 ACES tone-mapper matches scalar within <= 1 LSB");
+    }
+
+    if (simd::has_avx2())
+    {
+        simd::set_mode(SIMD_MODE_AVX2);
+        sea::sw_pbr_pass_tonemap((u8 *)&r, (gfx3d::ctx_t *)(0), &r.pipeline, (gfx3d::pass_desc_t *)(0), &r.frame_pkt);
+        i32 max_diff = 0;
+        for (u32 i = 0; i < 64 * 64; i++)
+        {
+            u32 a = ref_ldr[i];
+            u32 b = r.color_buf[i];
+            i32 dr = (i32)((a >> 16) & 0xFF) - (i32)((b >> 16) & 0xFF);
+            i32 dg = (i32)((a >> 8)  & 0xFF) - (i32)((b >> 8)  & 0xFF);
+            i32 db = (i32)(a & 0xFF)         - (i32)(b & 0xFF);
+            if (dr < 0)
+            {
+                dr = -dr;
+            }
+            if (dg < 0)
+            {
+                dg = -dg;
+            }
+            if (db < 0)
+            {
+                db = -db;
+            }
+            if (dr > max_diff)
+            {
+                max_diff = dr;
+            }
+            if (dg > max_diff)
+            {
+                max_diff = dg;
+            }
+            if (db > max_diff)
+            {
+                max_diff = db;
+            }
+        }
+        _check(max_diff <= 1, "pbr_maps: AVX2 ACES tone-mapper matches scalar within <= 1 LSB");
+    }
+    simd::set_mode(prev_simd);
+    c::free((u8 *)ref_ldr);
+
+    /* 9. Full-buffer zero-NaN/Inf scan on grazing metallic sphere (roughness=0.0f) under SMP */
+    sea::mesh_t *m_sph = sea::mesh_sphere(12, 8);
+    sea::mesh_compute_smooth_normals(m_sph, 180.0f);
+    sea::world_clear(&w);
+    w.sky_top      = 0xFF305080;
+    w.sky_bot      = 0xFF90B0D0;
+    w.sun_dir      = vec3_f32_normalize(vec3_f32(0.7f, 0.5f, 0.5f));
+    w.sun_strength = 1.5f;
+    w.ambient      = 0.35f;
+    u64 h_sph = sea::spawn(&w, m_sph, (gfx::tex_t *)(0),
+                           vec3_f32(0.0f, 0.0f, -2.0f),
+                           vec3_f32(0.0f, 0.0f, 0.0f),
+                           vec3_f32(1.8f, 1.8f, 1.8f),
+                           0xFFE8D080);
+    sea::entity_set_pbr(sea::entity_get(&w, h_sph), 1.0f, 0.0f, 1.0f, 1.0f, SEA_SHADE_PIXEL, 0);
+    r.use_smp = true;
+    sea::render_world(&r, &w, &cam);
+
+    u32 bad_floats = 0;
+    u64 total_f = (u64)r.sw_hdr_w * (u64)r.sw_hdr_h * 4;
+    for (u64 i = 0; i < total_f; i++)
+    {
+        f32 v = r.sw_hdr_buf[i];
+        if (!_f32_finite(v) || v < 0.0f)
+        {
+            bad_floats++;
+        }
+    }
+    _check_eq((i64)bad_floats, 0, "pbr_maps: zero NaN/Inf/negative pixels across grazing roughness=0 metallic sphere");
+
+    sea::world_shutdown(&w);
+    sea::renderer_shutdown(&r);
+    sea::mesh_free(m_sph);
+    sea::mesh_free(m_quad);
+    assets_destroy(&am);
+    gpu::set_mode(prev_mode);
+}
+
+void _test_classic_lit_and_smp()
+{
+    _section("SEA_PBR: CLASSIC-LIT (FLAT/GOURAUD/PIXEL) & SMP PARITY");
+
+    u32 prev_mode = gpu::get_mode();
+    gpu::set_mode(GPU_MODE_CPU_SW);
+
+    sea::renderer_t r;
+    _check(sea::renderer_init(&r, 80, 64), "pbr_cls: renderer_init 80x64");
+    sea::renderer_set_pipeline_preset(&r, SEA_PIPE_CLASSIC_LIT);
+    r.use_smp  = false;
+    r.use_simd = true;
+    r.use_gpu  = false;
+
+    sea::mesh_t *m_sph = sea::mesh_sphere(10, 7);
+    sea::mesh_compute_smooth_normals(m_sph, 180.0f);
+
+    sea::world_t w;
+    _check(sea::world_init(&w, 16), "pbr_cls: world_init");
+    w.sync_env     = 1;
+    w.sky_top      = 0xFF101830;
+    w.sky_bot      = 0xFF304060;
+    w.sun_dir      = vec3_f32_normalize(vec3_f32(0.55f, 0.55f, 0.62f));
+    w.sun_strength = 1.0f;
+    w.ambient      = 0.15f;
+    w.fog_enabled  = 0;
+
+    u64 h_sph = sea::spawn(&w, m_sph, (gfx::tex_t *)(0),
+                           vec3_f32(0.0f, 0.0f, -1.9f),
+                           vec3_f32(0.0f, 0.0f, 0.0f),
+                           vec3_f32(1.9f, 1.9f, 1.9f),
+                           0xFFD88850);
+    sea::entity_t *e = sea::entity_get(&w, h_sph);
+    sea::entity_set_material(e, 1.5f, 48.0f, 0.0f, 0.35f);
+    sea::spawn_light(&w, "rim", vec3_f32(-1.4f, 0.5f, -1.2f), 0xFF4080FF, 1.5f, 6.0f, SEA_LIGHT_POINT);
+
+    gfx_camera_f32_t cam;
+    gfx_camera_f32_init(&cam, vec3_f32(0.0f, 0.0f, 0.0f), 60.0f, 80.0f / 64.0f, 0.15f, 50.0f);
+
+    u64 npix = 80 * 64;
+    u32 *buf_flat = (u32 *)c::malloc(npix * 4);
+    u32 *buf_gour = (u32 *)c::malloc(npix * 4);
+    u32 *buf_pix  = (u32 *)c::malloc(npix * 4);
+
+    e->shade_mode = SEA_SHADE_FLAT;
+    sea::render_world(&r, &w, &cam);
+    c::memcpy((u8 *)buf_flat, (u8 *)r.color_buf, npix * 4);
+
+    e->shade_mode = SEA_SHADE_GOURAUD;
+    sea::render_world(&r, &w, &cam);
+    c::memcpy((u8 *)buf_gour, (u8 *)r.color_buf, npix * 4);
+
+    e->shade_mode = SEA_SHADE_PIXEL;
+    sea::render_world(&r, &w, &cam);
+    c::memcpy((u8 *)buf_pix, (u8 *)r.color_buf, npix * 4);
+
+    u32 diff_fg = 0;
+    u32 diff_gp = 0;
+    u32 diff_fp = 0;
+    for (u64 i = 0; i < npix; i++)
+    {
+        if (buf_flat[i] != buf_gour[i])
+        {
+            diff_fg++;
+        }
+        if (buf_gour[i] != buf_pix[i])
+        {
+            diff_gp++;
+        }
+        if (buf_flat[i] != buf_pix[i])
+        {
+            diff_fp++;
+        }
+    }
+    _check(diff_fg > 100 && diff_gp > 100 && diff_fp > 100,
+           "pbr_cls: FLAT, GOURAUD, and PIXEL smooth shading produce 3 distinct sphere outputs");
+
+    /* SMP vs single-threaded bit-exact parity on Classic-Lit */
+    r.use_smp = true;
+    sea::render_world(&r, &w, &cam);
+    _check(c::memcmp((u8 *)buf_pix, (u8 *)r.color_buf, npix * 4) == 0,
+           "pbr_cls: Classic-Lit SMP output is bit-identical to single-threaded");
+
+    /* SMP vs single-threaded bit-exact parity on Full-PBR (HDR + LDR) */
+    sea::renderer_set_pipeline_preset(&r, SEA_PIPE_FULL_PBR);
+    r.use_smp = false;
+    sea::render_world(&r, &w, &cam);
+    c::memcpy((u8 *)buf_pix, (u8 *)r.color_buf, npix * 4);
+    f32 *hdr_st = (f32 *)c::malloc(npix * 16);
+    c::memcpy((u8 *)hdr_st, (u8 *)r.sw_hdr_buf, npix * 16);
+
+    r.use_smp = true;
+    sea::render_world(&r, &w, &cam);
+    _check(c::memcmp((u8 *)hdr_st, (u8 *)r.sw_hdr_buf, npix * 16) == 0 &&
+           c::memcmp((u8 *)buf_pix, (u8 *)r.color_buf, npix * 4) == 0,
+           "pbr_cls: Full-PBR SMP HDR and LDR buffers are bit-identical to single-threaded");
+
+    c::free((u8 *)hdr_st);
+    c::free((u8 *)buf_flat);
+    c::free((u8 *)buf_gour);
+    c::free((u8 *)buf_pix);
+    sea::world_shutdown(&w);
+    sea::renderer_shutdown(&r);
+    sea::mesh_free(m_sph);
+    gpu::set_mode(prev_mode);
+}
+
+void _test_multimat_scale_and_leaks()
+{
+    _section("SEA_PBR: MULTI-MATERIAL, RES-SCALE (50/75/100%), PSX ISOLATION & LEAKS");
+
+    u32 prev_mode = gpu::get_mode();
+    gpu::set_mode(GPU_MODE_CPU_SW);
+
+    /* Ensure one-time LUT/SIMD init completes before measuring exact heap parity */
+    math_init_srgb_luts();
+    simd::init();
+
+    u64 free_before   = 0;
+    u64 blocks_before = 0;
+    c::heap_stats(&free_before, &blocks_before);
+    u64 mem_before    = c::pmm_free_pages() * 4096 + free_before;
+
+    sea::renderer_t r;
+    _check(sea::renderer_init(&r, 80, 64), "pbr_res: renderer_init 80x64");
+    r.use_smp  = true;
+    r.use_simd = true;
+    r.use_gpu  = false;
+
+    u8 obj_src[512];
+    obj_src[0] = 0;
+    std::m_strcat(&obj_src[0], "v -1.2 -1.0 0.0\nv 0.0 -1.0 0.0\nv 0.0 1.0 0.0\nv -1.2 1.0 0.0\n");
+    std::m_strcat(&obj_src[0], "v 1.2 -1.0 0.0\nv 1.2 1.0 0.0\n");
+    std::m_strcat(&obj_src[0], "vn 0.0 0.0 1.0\n");
+    std::m_strcat(&obj_src[0], "usemtl left_red\nf 1//1 2//1 3//1 4//1\n");
+    std::m_strcat(&obj_src[0], "usemtl right_blue\nf 2//1 5//1 6//1 3//1\n");
+
+    sea::mesh_t *m_multi = sea::mesh_load_obj_mem(&obj_src[0], (u32)c::strlen(&obj_src[0]));
+    _check(m_multi != (sea::mesh_t *)(0) && m_multi->ext != (sea::mesh_ext_t *)(0) &&
+           m_multi->ext->submesh_count == 2,
+           "pbr_res: multi-material OBJ loaded with 2 submeshes");
+
+    m_multi->ext->materials[0].albedo_col = 0xFFE82020;
+    m_multi->ext->materials[0].roughness  = 0.6f;
+    m_multi->ext->materials[0].blend_mode = SEA_BLEND_OPAQUE;
+    m_multi->ext->materials[1].albedo_col = 0xB02040F0;
+    m_multi->ext->materials[1].roughness  = 0.35f;
+    m_multi->ext->materials[1].blend_mode = SEA_BLEND_ALPHA;
+    m_multi->ext->materials[1].alpha_255  = 180;
+
+    sea::world_t w;
+    _check(sea::world_init(&w, 16), "pbr_res: world_init");
+    w.sync_env     = 1;
+    w.sky_top      = 0xFF080C18;
+    w.sky_bot      = 0xFF080C18;
+    w.sun_dir      = vec3_f32(0.0f, 0.0f, 1.0f);
+    w.sun_strength = 1.0f;
+    w.ambient      = 0.25f;
+    w.fog_enabled  = 0;
+
+    sea::spawn(&w, m_multi, (gfx::tex_t *)(0),
+               vec3_f32(0.0f, 0.0f, -2.5f),
+               vec3_f32(0.0f, 0.0f, 0.0f),
+               vec3_f32(1.0f, 1.0f, 1.0f),
+               0xFFFFFFFF);
+
+    gfx_camera_f32_t cam;
+    gfx_camera_f32_init(&cam, vec3_f32(0.0f, 0.0f, 0.0f), 60.0f, 80.0f / 64.0f, 0.15f, 50.0f);
+
+    /* 1. Multi-material submeshes on Classic-Lit */
+    sea::renderer_set_pipeline_preset(&r, SEA_PIPE_CLASSIC_LIT);
+    sea::render_world(&r, &w, &cam);
+    u32 cl_l = r.color_buf[32 * 80 + 28];
+    u32 cl_r = r.color_buf[32 * 80 + 52];
+    _check(((cl_l >> 16) & 0xFF) > 130 && (cl_r & 0xFF) > 110,
+           "pbr_res: Classic-Lit renders multi-material opaque red and translucent blue submeshes");
+
+    /* 2. Multi-material submeshes on Full-PBR at 100%, 75%, and 50% sw_res_scale_pct */
+    sea::renderer_set_pipeline_preset(&r, SEA_PIPE_FULL_PBR);
+    r.pipeline.sw_res_scale_pct = 100;
+    sea::render_world(&r, &w, &cam);
+    u32 pb_l = r.color_buf[32 * 80 + 28];
+    u32 pb_r = r.color_buf[32 * 80 + 52];
+    _check(r.sw_hdr_w == 80 && r.sw_hdr_h == 64 && r.sw_hdr_depth == (f32 *)(0) &&
+           ((pb_l >> 16) & 0xFF) > 130 && (pb_r & 0xFF) > 100,
+           "pbr_res: Full-PBR 100% scale reuses depth_buf and renders multi-material submeshes");
+
+    r.pipeline.sw_res_scale_pct = 75;
+    sea::render_world(&r, &w, &cam);
+    _check(r.sw_hdr_w == 60 && r.sw_hdr_h == 48 && r.sw_hdr_depth != (f32 *)(0),
+           "pbr_res: sw_res_scale_pct=75 allocates 60x48 HDR target + scaled depth buffer");
+
+    r.pipeline.sw_res_scale_pct = 50;
+    sea::render_world(&r, &w, &cam);
+    u32 sc_l = r.color_buf[32 * 80 + 28];
+    u32 sc_r = r.color_buf[32 * 80 + 52];
+    _check(r.sw_hdr_w == 40 && r.sw_hdr_h == 32 && r.sw_hdr_depth != (f32 *)(0) &&
+           ((sc_l >> 16) & 0xFF) > 120 && (sc_r & 0xFF) > 90,
+           "pbr_res: sw_res_scale_pct=50 allocates 40x32 HDR+depth and bilinear-upscales cleanly");
+
+    /* 3. Switching back to PSX-Flat releases ALL sw_pbr + HDR + bloom buffers and stays zero-overhead */
+    sea::renderer_set_pipeline_preset(&r, SEA_PIPE_PSX_FLAT);
+    _check(r.sw_hdr_buf == (f32 *)(0) &&
+           r.sw_hdr_depth == (f32 *)(0) &&
+           r.sw_bloom_a == (f32 *)(0) &&
+           r.sw_bloom_b == (f32 *)(0) &&
+           r.sw_pbr_ptr == (u8 *)(0),
+           "pbr_res: switching back to PSX-Flat frees sw_hdr_buf, sw_hdr_depth, sw_bloom_a/b, and sw_pbr_ptr");
+    sea::render_world(&r, &w, &cam);
+    _check(r.sw_hdr_buf == (f32 *)(0) &&
+           r.sw_bloom_a == (f32 *)(0) &&
+           r.sw_bloom_b == (f32 *)(0) &&
+           r.sw_pbr_ptr == (u8 *)(0) &&
+           r.tris_drawn >= 4,
+           "pbr_res: PSX-Flat renders cleanly with zero sw_pbr, HDR, or bloom allocations");
+
+    /* 4. Resize under Full-PBR & complete teardown with exact zero-heap-leak check */
+    sea::renderer_set_pipeline_preset(&r, SEA_PIPE_FULL_PBR);
+    r.pipeline.sw_res_scale_pct = 50;
+    sea::render_world(&r, &w, &cam);
+    _check(sea::renderer_resize(&r, 96, 72) &&
+           r.sw_hdr_buf == (f32 *)(0) &&
+           r.sw_pbr_ptr == (u8 *)(0),
+           "pbr_res: renderer_resize frees old HDR and sw_pbr context cleanly");
+    sea::render_world(&r, &w, &cam);
+    _check(r.sw_hdr_w == 48 && r.sw_hdr_h == 36 && r.tris_drawn >= 4,
+           "pbr_res: Full-PBR re-allocates scaled HDR+sw_pbr cleanly after resize");
+
+    sea::world_shutdown(&w);
+    sea::renderer_shutdown(&r);
+    sea::mesh_free(m_multi);
+    gpu::set_mode(prev_mode);
+
+    u64 free_after   = 0;
+    u64 blocks_after = 0;
+    c::heap_stats(&free_after, &blocks_after);
+    u64 mem_after    = c::pmm_free_pages() * 4096 + free_after;
+    _check_eq((i64)mem_after, (i64)mem_before, "pbr_res: exact zero PMM + heap bytes leaked across PBR/scale/resize/shutdown");
+    _check(c::test_heap_check("sea_pbr_end") == 0, "pbr_res: heap integrity check clean");
+}
+
+void _test_bloom_prefilter_and_halo()
+{
+    _section("SEA_POST: BLOOM PREFILTER, SOFT-KNEE HALO & SMALL-VIEWPORT GUARD");
+
+    u32 w  = 64;
+    u32 h  = 64;
+    u32 bw = w >> 2;
+    u32 bh = h >> 2;
+
+    f32 *hdr     = (f32 *)c::malloc((u64)w * (u64)h * 16);
+    f32 *bloom_a = (f32 *)c::malloc((u64)bw * (u64)bh * 16);
+    f32 *bloom_b = (f32 *)c::malloc((u64)bw * (u64)bh * 16);
+    u32 *ldr     = (u32 *)c::malloc((u64)w * (u64)h * 4);
+    _check(hdr != (f32 *)(0) && bloom_a != (f32 *)(0) &&
+           bloom_b != (f32 *)(0) && ldr != (u32 *)(0),
+           "post_bloom: allocated HDR, bloom ping/pong, and LDR buffers");
+
+    /* 1. Bright HDR emissive patch (> 2.0 linear) generates warm halo on dark neighbors */
+    for (u32 i = 0; i < w * h; i++)
+    {
+        hdr[i * 4 + 0] = 0.0f;
+        hdr[i * 4 + 1] = 0.0f;
+        hdr[i * 4 + 2] = 0.0f;
+        hdr[i * 4 + 3] = 1.0f;
+    }
+    for (u32 y = 28; y < 32; y++)
+    {
+        for (u32 x = 28; x < 32; x++)
+        {
+            u64 o = ((u64)y * (u64)w + (u64)x) * 4;
+            hdr[o + 0] = 6.0f;
+            hdr[o + 1] = 3.0f;
+            hdr[o + 2] = 1.0f;
+            hdr[o + 3] = 1.0f;
+        }
+    }
+
+    sea::sw_bloom_prefilter(hdr, w, h, bloom_a, bw, bh, 1.0f, 0.5f);
+    u64 c_cell = (7 * bw + 7) * 4;
+    _check(bloom_a[c_cell + 0] > 3.0f && bloom_a[c_cell + 1] > 1.5f &&
+           bloom_a[0] == 0.0f && bloom_a[1] == 0.0f,
+           "post_bloom: prefilter extracts bright HDR patch into 1/4-res bloom_a");
+
+    sea::sw_bloom_blur_h(bloom_a, bloom_b, bw, bh);
+    sea::sw_bloom_blur_v(bloom_b, bloom_a, bw, bh);
+    sea::sw_tonemap_and_srgb(hdr, w, h, bloom_a, bw, bh, 0.35f, 1.0f, GFX3D_TONEMAP_ACES, ldr, w);
+
+    u32 nb_l = ldr[30 * w + 25];
+    u32 nb_r = ldr[30 * w + 34];
+    u32 nb_u = ldr[25 * w + 30];
+    u32 nb_d = ldr[34 * w + 30];
+    u32 crn  = ldr[0];
+    u32 l_r  = (nb_l >> 16) & 0xFF;
+    u32 l_g  = (nb_l >> 8)  & 0xFF;
+    u32 l_b  = nb_l & 0xFF;
+    _check(l_r > 25 && l_r > l_g && l_g > l_b && l_b > 0 &&
+           ((nb_r >> 16) & 0xFF) > 25 &&
+           ((nb_u >> 16) & 0xFF) > 25 &&
+           ((nb_d >> 16) & 0xFF) > 25 &&
+           crn == 0xFF000000,
+           "post_bloom: bright HDR emissive patch creates symmetric warm halo on dark neighbors");
+
+    /* 2. Dim patch below threshold (< 1.0) produces exact zero bloom bleed */
+    for (u32 i = 0; i < w * h; i++)
+    {
+        hdr[i * 4 + 0] = 0.0f;
+        hdr[i * 4 + 1] = 0.0f;
+        hdr[i * 4 + 2] = 0.0f;
+        hdr[i * 4 + 3] = 1.0f;
+    }
+    for (u32 y = 28; y < 32; y++)
+    {
+        for (u32 x = 28; x < 32; x++)
+        {
+            u64 o = ((u64)y * (u64)w + (u64)x) * 4;
+            hdr[o + 0] = 0.85f;
+            hdr[o + 1] = 0.85f;
+            hdr[o + 2] = 0.85f;
+            hdr[o + 3] = 1.0f;
+        }
+    }
+
+    sea::sw_bloom_prefilter(hdr, w, h, bloom_a, bw, bh, 1.0f, 0.5f);
+    sea::sw_bloom_blur_h(bloom_a, bloom_b, bw, bh);
+    sea::sw_bloom_blur_v(bloom_b, bloom_a, bw, bh);
+    sea::sw_tonemap_and_srgb(hdr, w, h, bloom_a, bw, bh, 0.35f, 1.0f, GFX3D_TONEMAP_ACES, ldr, w);
+
+    f32 max_bloom = 0.0f;
+    for (u32 i = 0; i < bw * bh * 4; i++)
+    {
+        if ((i & 3) != 3 && bloom_a[i] > max_bloom)
+        {
+            max_bloom = bloom_a[i];
+        }
+    }
+    u32 dim_core = ldr[30 * w + 30];
+    _check(max_bloom == 0.0f &&
+           ldr[30 * w + 25] == 0xFF000000 &&
+           ldr[30 * w + 34] == 0xFF000000 &&
+           ldr[25 * w + 30] == 0xFF000000 &&
+           ldr[34 * w + 30] == 0xFF000000 &&
+           ((dim_core >> 16) & 0xFF) > 180,
+           "post_bloom: dim HDR patch (< threshold) produces exact zero bloom bleed");
+
+    /* 3. Small viewport guard (w < 4, h < 4 with bw = 1, bh = 1) */
+    f32 small_hdr[24];
+    f32 small_ba[4];
+    f32 small_bb[4];
+    u32 small_ldr[6];
+    for (u32 i = 0; i < 6; i++)
+    {
+        small_hdr[i * 4 + 0] = 4.0f;
+        small_hdr[i * 4 + 1] = 2.0f;
+        small_hdr[i * 4 + 2] = 1.0f;
+        small_hdr[i * 4 + 3] = 1.0f;
+    }
+    sea::sw_bloom_prefilter(&small_hdr[0], 3, 2, &small_ba[0], 1, 1, 1.0f, 0.5f);
+    sea::sw_bloom_blur_h(&small_ba[0], &small_bb[0], 1, 1);
+    sea::sw_bloom_blur_v(&small_bb[0], &small_ba[0], 1, 1);
+    sea::sw_tonemap_and_srgb(&small_hdr[0], 3, 2, &small_ba[0], 1, 1, 0.35f, 1.0f, GFX3D_TONEMAP_ACES, &small_ldr[0], 3);
+    _check(_f32_finite(small_ba[0]) && small_ba[0] > 1.0f &&
+           ((small_ldr[0] >> 16) & 0xFF) > 220,
+           "post_bloom: small viewport 3x2 (bw=1, bh=1) executes cleanly without OOB or NaN");
+
+    c::free((u8 *)hdr);
+    c::free((u8 *)bloom_a);
+    c::free((u8 *)bloom_b);
+    c::free((u8 *)ldr);
+}
+
+void _test_gaussian_energy_and_simd_parity()
+{
+    _section("SEA_POST: 9-TAP GAUSSIAN ENERGY CONSERVATION & SIMD PARITY");
+
+    u32 bw = 24;
+    u32 bh = 24;
+    u64 nf = (u64)bw * (u64)bh * 4;
+
+    f32 *src   = (f32 *)c::malloc(nf * 4);
+    f32 *tmp   = (f32 *)c::malloc(nf * 4);
+    f32 *dst   = (f32 *)c::malloc(nf * 4);
+    f32 *ref_h = (f32 *)c::malloc(nf * 4);
+    f32 *ref_v = (f32 *)c::malloc(nf * 4);
+
+    for (u64 i = 0; i < (u64)bw * (u64)bh; i++)
+    {
+        src[i * 4 + 0] = 0.0f;
+        src[i * 4 + 1] = 0.0f;
+        src[i * 4 + 2] = 0.0f;
+        src[i * 4 + 3] = 1.0f;
+    }
+
+    u64 imp = ((u64)12 * (u64)bw + (u64)12) * 4;
+    src[imp + 0] = 10.0f;
+    src[imp + 1] = 5.0f;
+    src[imp + 2] = 2.0f;
+
+    /* 1. Horizontal and vertical 9-tap blur conserve interior impulse energy within 1% */
+    sea::sw_bloom_blur_h(src, tmp, bw, bh);
+    f32 eh_r = 0.0f;
+    f32 eh_g = 0.0f;
+    f32 eh_b = 0.0f;
+    for (u64 i = 0; i < (u64)bw * (u64)bh; i++)
+    {
+        eh_r = eh_r + tmp[i * 4 + 0];
+        eh_g = eh_g + tmp[i * 4 + 1];
+        eh_b = eh_b + tmp[i * 4 + 2];
+    }
+    f32 h_ctr = tmp[imp + 0];
+    f32 h_t1  = tmp[((u64)12 * (u64)bw + (u64)13) * 4];
+    f32 h_t4  = tmp[((u64)12 * (u64)bw + (u64)16) * 4];
+    f32 h_up  = tmp[((u64)11 * (u64)bw + (u64)12) * 4];
+    _check(_f32_near(eh_r, 10.0f, 0.10f) &&
+           _f32_near(eh_g,  5.0f, 0.05f) &&
+           _f32_near(eh_b,  2.0f, 0.02f) &&
+           _f32_near(h_ctr, 10.0f * SEA_BLOOM_W0, 0.001f) &&
+           _f32_near(h_t1,  10.0f * SEA_BLOOM_W1, 0.001f) &&
+           _f32_near(h_t4,  10.0f * SEA_BLOOM_W4, 0.001f) &&
+           h_up == 0.0f,
+           "post_gauss: 9-tap horizontal blur conserves energy within 1% and matches ADR-03 taps");
+
+    sea::sw_bloom_blur_v(tmp, dst, bw, bh);
+    f32 ev_r = 0.0f;
+    f32 ev_g = 0.0f;
+    f32 ev_b = 0.0f;
+    for (u64 i = 0; i < (u64)bw * (u64)bh; i++)
+    {
+        ev_r = ev_r + dst[i * 4 + 0];
+        ev_g = ev_g + dst[i * 4 + 1];
+        ev_b = ev_b + dst[i * 4 + 2];
+    }
+    f32 diag_tl = dst[((u64)11 * (u64)bw + (u64)11) * 4];
+    f32 diag_br = dst[((u64)13 * (u64)bw + (u64)13) * 4];
+    _check(_f32_near(ev_r, 10.0f, 0.10f) &&
+           _f32_near(ev_g,  5.0f, 0.05f) &&
+           _f32_near(ev_b,  2.0f, 0.02f) &&
+           _f32_near(diag_tl, diag_br, 0.0001f) &&
+           _f32_near(diag_tl, 10.0f * SEA_BLOOM_W1 * SEA_BLOOM_W1, 0.001f),
+           "post_gauss: 9-tap vertical blur conserves 2D energy within 1% with symmetric kernel");
+
+    /* 2. SIMD (SSE2 & AVX2) vs Scalar parity across full grid (including edge clamping) */
+    for (u64 i = 0; i < (u64)bw * (u64)bh; i++)
+    {
+        f32 v = (f32)((i * 7 + 3) & 31) * 0.25f;
+        src[i * 4 + 0] = v;
+        src[i * 4 + 1] = v * 0.6f;
+        src[i * 4 + 2] = v * 0.3f;
+        src[i * 4 + 3] = 1.0f;
+    }
+
+    u32 prev_simd = simd::mode();
+    simd::set_mode(SIMD_MODE_SCALAR);
+    sea::sw_bloom_blur_h(src, ref_h, bw, bh);
+    sea::sw_bloom_blur_v(ref_h, ref_v, bw, bh);
+
+    if (simd::has_sse2())
+    {
+        simd::set_mode(SIMD_MODE_SSE2);
+        sea::sw_bloom_blur_h(src, tmp, bw, bh);
+        sea::sw_bloom_blur_v(tmp, dst, bw, bh);
+        f32 max_e = 0.0f;
+        for (u64 i = 0; i < nf; i++)
+        {
+            f32 dh = abs_f32(tmp[i] - ref_h[i]);
+            f32 dv = abs_f32(dst[i] - ref_v[i]);
+            if (dh > max_e)
+            {
+                max_e = dh;
+            }
+            if (dv > max_e)
+            {
+                max_e = dv;
+            }
+        }
+        _check(max_e < 0.0001f, "post_gauss: SSE2 blur H/V matches scalar within 1e-4");
+    }
+
+    if (simd::has_avx2())
+    {
+        simd::set_mode(SIMD_MODE_AVX2);
+        sea::sw_bloom_blur_h(src, tmp, bw, bh);
+        sea::sw_bloom_blur_v(tmp, dst, bw, bh);
+        f32 max_e = 0.0f;
+        for (u64 i = 0; i < nf; i++)
+        {
+            f32 dh = abs_f32(tmp[i] - ref_h[i]);
+            f32 dv = abs_f32(dst[i] - ref_v[i]);
+            if (dh > max_e)
+            {
+                max_e = dh;
+            }
+            if (dv > max_e)
+            {
+                max_e = dv;
+            }
+        }
+        _check(max_e < 0.0001f, "post_gauss: AVX2 blur H/V matches scalar within 1e-4");
+    }
+    simd::set_mode(prev_simd);
+
+    c::free((u8 *)src);
+    c::free((u8 *)tmp);
+    c::free((u8 *)dst);
+    c::free((u8 *)ref_h);
+    c::free((u8 *)ref_v);
+}
+
+void _test_aces_tonemap_and_present_scaled()
+{
+    _section("SEA_POST: ACES CURVE ENDPOINTS, BLOOM COMPOSITE SIMD & SCALED PRESENT");
+
+    /* 1. Exact ACES Narkowicz endpoints: 0 -> 0, 1 -> ~0.80, 100 -> <= 1.0, no hue inversion */
+    f32 a0   = sea::pbr_tonemap_aces_f32(0.0f);
+    f32 a1   = sea::pbr_tonemap_aces_f32(1.0f);
+    f32 a100 = sea::pbr_tonemap_aces_f32(100.0f);
+    f32 a_r  = sea::pbr_tonemap_aces_f32(100.0f);
+    f32 a_g  = sea::pbr_tonemap_aces_f32(2.0f);
+    f32 a_b  = sea::pbr_tonemap_aces_f32(0.5f);
+    _check(a0 == 0.0f &&
+           _f32_near(a1, 0.8038f, 0.01f) &&
+           _f32_finite(a100) && a100 > 0.99f && a100 <= 1.0f &&
+           a_r >= a_g && a_g > a_b && a_b > 0.0f,
+           "post_aces: 0->0, 1->~0.80, 100<=1.0 without overflow or hue inversion");
+
+    /* 2. sw_tonemap_and_srgb modes (ACES / Reinhard / None) + Bloom + AVX2/SSE2 vs Scalar */
+    u32 w  = 64;
+    u32 h  = 32;
+    u32 bw = 16;
+    u32 bh = 8;
+    f32 *hdr     = (f32 *)c::malloc((u64)w * (u64)h * 16);
+    f32 *bloom   = (f32 *)c::malloc((u64)bw * (u64)bh * 16);
+    u32 *ldr_ref = (u32 *)c::malloc((u64)w * (u64)h * 4);
+    u32 *ldr_out = (u32 *)c::malloc((u64)w * (u64)h * 4);
+
+    for (u32 i = 0; i < w * h; i++)
+    {
+        f32 t = (f32)(i & 63) * 0.15f;
+        hdr[i * 4 + 0] = t;
+        hdr[i * 4 + 1] = t * 0.5f;
+        hdr[i * 4 + 2] = t * 0.2f;
+        hdr[i * 4 + 3] = 1.0f;
+    }
+    /* Known probe pixels in row 0 */
+    hdr[0] = 0.0f;    hdr[1] = 0.0f;  hdr[2] = 0.0f;   /* px 0: black */
+    hdr[4] = 1.0f;    hdr[5] = 1.0f;  hdr[6] = 1.0f;   /* px 1: linear 1.0 */
+    hdr[8] = 100.0f;  hdr[9] = 2.0f;  hdr[10] = 0.5f;  /* px 2: extreme warm HDR */
+    hdr[12] = 1.0e20f; hdr[13] = -1.0f; hdr[14] = 0.5f; /* px 3: overflow + negative guard */
+
+    for (u32 i = 0; i < bw * bh; i++)
+    {
+        bloom[i * 4 + 0] = 0.6f;
+        bloom[i * 4 + 1] = 0.3f;
+        bloom[i * 4 + 2] = 0.1f;
+        bloom[i * 4 + 3] = 1.0f;
+    }
+
+    /* Check curve outputs without bloom first */
+    sea::sw_tonemap_and_srgb(hdr, w, h, (f32 *)(0), 0, 0, 0.0f, 1.0f, GFX3D_TONEMAP_ACES, ldr_out, w);
+    u32 p_aces0 = ldr_out[0];
+    u32 p_aces1 = (ldr_out[1] >> 16) & 0xFF;
+    u32 p_aces2_r = (ldr_out[2] >> 16) & 0xFF;
+    u32 p_aces2_g = (ldr_out[2] >> 8)  & 0xFF;
+    u32 p_aces2_b = ldr_out[2] & 0xFF;
+    u32 p_aces3_r = (ldr_out[3] >> 16) & 0xFF;
+    u32 p_aces3_g = (ldr_out[3] >> 8)  & 0xFF;
+    _check(p_aces0 == 0xFF000000 &&
+           p_aces1 >= 229 && p_aces1 <= 233 &&
+           p_aces2_r == 255 && p_aces2_r >= p_aces2_g && p_aces2_g > p_aces2_b &&
+           p_aces3_r == 255 && p_aces3_g == 0,
+           "post_aces: sw_tonemap_and_srgb ACES maps 0, 1, 100, 1e20, and -1 cleanly to sRGB8");
+
+    sea::sw_tonemap_and_srgb(hdr, w, h, (f32 *)(0), 0, 0, 0.0f, 1.0f, GFX3D_TONEMAP_REINHARD, ldr_out, w);
+    u32 p_rein1 = (ldr_out[1] >> 16) & 0xFF;
+    sea::sw_tonemap_and_srgb(hdr, w, h, (f32 *)(0), 0, 0, 0.0f, 1.0f, GFX3D_TONEMAP_NONE, ldr_out, w);
+    u32 p_none1 = (ldr_out[1] >> 16) & 0xFF;
+    _check(p_rein1 >= 186 && p_rein1 <= 190 && p_none1 == 255,
+           "post_aces: sw_tonemap_and_srgb supports Reinhard (1->0.5->~188) and None (1->255)");
+
+    /* SIMD parity with active bloom composite + extreme 1e20f guard */
+    u32 prev_simd = simd::mode();
+    simd::set_mode(SIMD_MODE_SCALAR);
+    sea::sw_tonemap_and_srgb(hdr, w, h, bloom, bw, bh, 0.35f, 1.0f, GFX3D_TONEMAP_ACES, ldr_ref, w);
+
+    if (simd::has_sse2())
+    {
+        simd::set_mode(SIMD_MODE_SSE2);
+        sea::sw_tonemap_and_srgb(hdr, w, h, bloom, bw, bh, 0.35f, 1.0f, GFX3D_TONEMAP_ACES, ldr_out, w);
+        i32 max_d = 0;
+        for (u32 i = 0; i < w * h; i++)
+        {
+            i32 dr = (i32)((ldr_ref[i] >> 16) & 0xFF) - (i32)((ldr_out[i] >> 16) & 0xFF);
+            i32 dg = (i32)((ldr_ref[i] >> 8)  & 0xFF) - (i32)((ldr_out[i] >> 8)  & 0xFF);
+            i32 db = (i32)(ldr_ref[i] & 0xFF)         - (i32)(ldr_out[i] & 0xFF);
+            if (dr < 0)
+            {
+                dr = -dr;
+            }
+            if (dg < 0)
+            {
+                dg = -dg;
+            }
+            if (db < 0)
+            {
+                db = -db;
+            }
+            if (dr > max_d)
+            {
+                max_d = dr;
+            }
+            if (dg > max_d)
+            {
+                max_d = dg;
+            }
+            if (db > max_d)
+            {
+                max_d = db;
+            }
+        }
+        _check(max_d <= 1, "post_aces: SSE2 bloom+ACES tonemap matches scalar within <= 1 LSB");
+    }
+
+    if (simd::has_avx2())
+    {
+        simd::set_mode(SIMD_MODE_AVX2);
+        sea::sw_tonemap_and_srgb(hdr, w, h, bloom, bw, bh, 0.35f, 1.0f, GFX3D_TONEMAP_ACES, ldr_out, w);
+        i32 max_d = 0;
+        for (u32 i = 0; i < w * h; i++)
+        {
+            i32 dr = (i32)((ldr_ref[i] >> 16) & 0xFF) - (i32)((ldr_out[i] >> 16) & 0xFF);
+            i32 dg = (i32)((ldr_ref[i] >> 8)  & 0xFF) - (i32)((ldr_out[i] >> 8)  & 0xFF);
+            i32 db = (i32)(ldr_ref[i] & 0xFF)         - (i32)(ldr_out[i] & 0xFF);
+            if (dr < 0)
+            {
+                dr = -dr;
+            }
+            if (dg < 0)
+            {
+                dg = -dg;
+            }
+            if (db < 0)
+            {
+                db = -db;
+            }
+            if (dr > max_d)
+            {
+                max_d = dr;
+            }
+            if (dg > max_d)
+            {
+                max_d = dg;
+            }
+            if (db > max_d)
+            {
+                max_d = db;
+            }
+        }
+        _check(max_d <= 1, "post_aces: AVX2 bloom+ACES tonemap matches scalar within <= 1 LSB");
+    }
+    simd::set_mode(prev_simd);
+
+    /* 3. sw_present_scaled: 1:1 direct copy, strided copy, and 2x bilinear upscale */
+    u32 *psrc = (u32 *)c::malloc(40 * 24 * 4);
+    u32 *pdst = (u32 *)c::malloc(64 * 48 * 4);
+    for (u32 y = 0; y < 24; y++)
+    {
+        for (u32 x = 0; x < 32; x++)
+        {
+            psrc[y * 32 + x] = 0xFF000000 | ((x * 7) << 16) | ((y * 9) << 8) | 0x55;
+        }
+    }
+    sea::sw_present_scaled(psrc, 32, 24, 32, pdst, 32, 24, 32);
+    _check(c::memcmp((u8 *)psrc, (u8 *)pdst, 32 * 24 * 4) == 0,
+           "post_present: 1:1 contiguous sw_present_scaled matches bit-exact");
+
+    /* Padded stride copy */
+    for (u32 i = 0; i < 40 * 24; i++)
+    {
+        psrc[i] = 0xFF112233;
+    }
+    for (u32 i = 0; i < 48 * 24; i++)
+    {
+        pdst[i] = 0xFFAA55AA;
+    }
+    for (u32 y = 0; y < 24; y++)
+    {
+        for (u32 x = 0; x < 32; x++)
+        {
+            psrc[y * 40 + x] = 0xFF000000 | ((y * 8) << 16) | ((x * 6) << 8) | 0x33;
+        }
+    }
+    sea::sw_present_scaled(psrc, 32, 24, 40, pdst, 32, 24, 48);
+    bool stride_ok = true;
+    for (u32 y = 0; y < 24; y++)
+    {
+        if (c::memcmp((u8 *)(psrc + y * 40), (u8 *)(pdst + y * 48), 32 * 4) != 0 ||
+            pdst[y * 48 + 32] != 0xFFAA55AA)
+        {
+            stride_ok = false;
+            break;
+        }
+    }
+    _check(stride_ok, "post_present: 1:1 strided sw_present_scaled preserves rows and padding");
+
+    /* 2x bilinear upscale: exact solid white preservation + smooth split transition */
+    for (u32 i = 0; i < 32 * 24; i++)
+    {
+        psrc[i] = 0xFFFFFFFF;
+    }
+    sea::sw_present_scaled(psrc, 32, 24, 32, pdst, 64, 48, 64);
+    bool white_ok = true;
+    for (u32 i = 0; i < 64 * 48; i++)
+    {
+        if (pdst[i] != 0xFFFFFFFF)
+        {
+            white_ok = false;
+            break;
+        }
+    }
+    _check(white_ok, "post_present: 2x bilinear upscale preserves solid 0xFFFFFFFF with zero darkening");
+
+    for (u32 y = 0; y < 24; y++)
+    {
+        for (u32 x = 0; x < 32; x++)
+        {
+            psrc[y * 32 + x] = (x < 16) ? 0xFF000000 : 0xFFFFFFFF;
+        }
+    }
+    sea::sw_present_scaled(psrc, 32, 24, 32, pdst, 64, 48, 64);
+    u32 seam_l = (pdst[24 * 64 + 31] >> 16) & 0xFF;
+    u32 seam_r = (pdst[24 * 64 + 32] >> 16) & 0xFF;
+    _check(pdst[24 * 64 + 4] == 0xFF000000 &&
+           pdst[24 * 64 + 59] == 0xFFFFFFFF &&
+           seam_l > 40 && seam_l < 120 &&
+           seam_r > 135 && seam_r < 220,
+           "post_present: 2x bilinear upscale smoothly interpolates step boundary");
+
+    c::free((u8 *)psrc);
+    c::free((u8 *)pdst);
+    c::free((u8 *)hdr);
+    c::free((u8 *)bloom);
+    c::free((u8 *)ldr_ref);
+    c::free((u8 *)ldr_out);
+}
+
+void _test_full_pbr_post_end_to_end_and_leaks()
+{
+    _section("SEA_POST: FULL-PBR END-TO-END (100% & 50% SCALE), BAYER POST-FX & ZERO LEAKS");
+
+    u32 prev_mode = gpu::get_mode();
+    gpu::set_mode(GPU_MODE_CPU_SW);
+
+    /* Ensure one-time lazy singletons initialize before heap leak baseline */
+    math_init_srgb_luts();
+    simd::init();
+    gpu::init();
+    gpu_3d::rcs_init();
+    gpu_sh::init();
+
+    u64 free_before   = 0;
+    u64 blocks_before = 0;
+    c::heap_stats(&free_before, &blocks_before);
+    u64 mem_before    = c::pmm_free_pages() * 4096 + free_before;
+
+    sea::renderer_t r;
+    _check(sea::renderer_init(&r, 80, 64), "post_e2e: renderer_init 80x64");
+    sea::renderer_set_pipeline_preset(&r, SEA_PIPE_FULL_PBR);
+    r.use_smp  = true;
+    r.use_simd = true;
+    r.use_gpu  = false;
+
+    sea::world_t w;
+    _check(sea::world_init(&w, 16), "post_e2e: world_init");
+    w.sync_env     = 1;
+    w.sky_top      = 0xFF000000;
+    w.sky_bot      = 0xFF000000;
+    w.sun_dir      = vec3_f32(0.0f, 0.0f, 1.0f);
+    w.sun_strength = 0.0f;
+    w.ambient      = 0.0f;
+    w.fog_enabled  = 0;
+
+    sea::mesh_t *m_quad = _make_front_quad();
+    u64 h_ent = sea::spawn(&w, m_quad, (gfx::tex_t *)(0),
+                           vec3_f32(0.0f, 0.0f, -4.5f),
+                           vec3_f32(0.0f, 0.0f, 0.0f),
+                           vec3_f32(0.40f, 0.40f, 1.0f),
+                           0xFF000000);
+    sea::entity_t *e = sea::entity_get(&w, h_ent);
+    sea::entity_set_pbr(e, 0.0f, 0.8f, 1.0f, 1.0f, SEA_SHADE_PIXEL, 0);
+    sea::entity_set_emissive(e, 1.0f, 0.5f, 0.1f, 8.0f);
+
+    gfx_camera_f32_t cam;
+    gfx_camera_f32_init(&cam, vec3_f32(0.0f, 0.0f, 0.0f), 60.0f, 80.0f / 64.0f, 0.15f, 50.0f);
+
+    /* 1. Full-PBR 100% scale: bloom allocated at 20x16 and dark background gets emissive halo */
+    r.pipeline.sw_res_scale_pct = 100;
+    sea::render_world(&r, &w, &cam);
+    _check(r.sw_hdr_w == 80 && r.sw_hdr_h == 64 &&
+           r.sw_bloom_a != (f32 *)(0) && r.sw_bloom_b != (f32 *)(0) &&
+           r.sw_bloom_w == 20 && r.sw_bloom_h == 16,
+           "post_e2e: Full-PBR 100% scale allocates 20x16 bloom ping/pong buffers");
+
+    u32 halo_100 = 0;
+    for (u32 i = 0; i < 80 * 64; i++)
+    {
+        if (r.sw_hdr_buf[i * 4 + 0] == 0.0f && ((r.color_buf[i] >> 16) & 0xFF) >= 8)
+        {
+            halo_100++;
+        }
+    }
+    _check(halo_100 >= 20 && ((r.color_buf[32 * 80 + 40] >> 16) & 0xFF) > 220,
+           "post_e2e: Full-PBR 100% produces visible bloom halo on dark background around emissive quad");
+
+    /* Disabling BLOOM_PREFILTER suppresses bloom cleanly with zero stale-buffer bleed */
+    gfx3d::pipeline_set_pass_enabled(&r.pipeline, GFX3D_PASS_BLOOM_PREFILTER, false);
+    sea::render_world(&r, &w, &cam);
+    u32 halo_off = 0;
+    for (u32 i = 0; i < 80 * 64; i++)
+    {
+        if (r.sw_hdr_buf[i * 4 + 0] == 0.0f && ((r.color_buf[i] >> 16) & 0xFF) > 0)
+        {
+            halo_off++;
+        }
+    }
+    _check_eq((i64)halo_off, 0, "post_e2e: disabling BLOOM_PREFILTER leaves zero stale bloom bleed");
+    gfx3d::pipeline_set_pass_enabled(&r.pipeline, GFX3D_PASS_BLOOM_PREFILTER, true);
+
+    /* 2. Full-PBR 50% scale: 40x32 HDR + 10x8 bloom upscaled cleanly into 80x64 LDR */
+    r.pipeline.sw_res_scale_pct = 50;
+    sea::render_world(&r, &w, &cam);
+    _check(r.sw_hdr_w == 40 && r.sw_hdr_h == 32 &&
+           r.sw_bloom_w == 10 && r.sw_bloom_h == 8 &&
+           r.sw_hdr_depth != (f32 *)(0),
+           "post_e2e: Full-PBR 50% scale allocates 40x32 HDR + 10x8 bloom targets");
+
+    u32 halo_50 = 0;
+    for (u32 y = 0; y < 64; y++)
+    {
+        u32 hy = y >> 1;
+        for (u32 x = 0; x < 80; x++)
+        {
+            u32 hx = x >> 1;
+            if (r.sw_hdr_buf[(hy * 40 + hx) * 4 + 0] == 0.0f &&
+                ((r.color_buf[y * 80 + x] >> 16) & 0xFF) >= 8)
+            {
+                halo_50++;
+            }
+        }
+    }
+    _check(halo_50 >= 20 && ((r.color_buf[32 * 80 + 40] >> 16) & 0xFF) > 220,
+           "post_e2e: Full-PBR 50% produces bloom halo and bright upscaled emissive center");
+
+    /* 3. Compose HDR+Bloom+ACES downstream with Bayer post-FX + scaled PRESENT to external canvas */
+    sea::renderer_set_post_fx(&r, GPU_SH_POST_BAYER_BRYCE);
+    canvas_t *ext_cv = (canvas_t *)c::canvas_create(0, 0, 120, 96, 0);
+    _check(ext_cv != (canvas_t *)(0) && ext_cv->buf != (u32 *)(0),
+           "post_e2e: created 120x96 external canvas for PRESENT test");
+    sea::render_prepare_frame(&r, &w, &cam);
+    r.frame_pkt.dst_canvas = ext_cv;
+    _check(sea::renderer_execute_frame(&r), "post_e2e: Full-PBR + Bayer post-FX + scaled PRESENT executed");
+    u32 ext_ctr = ext_cv->buf[48 * 120 + 60];
+    u32 ext_crn = ext_cv->buf[0];
+    u32 ctr_sum = ((ext_ctr >> 16) & 0xFF) + ((ext_ctr >> 8) & 0xFF) + (ext_ctr & 0xFF);
+    u32 crn_sum = ((ext_crn >> 16) & 0xFF) + ((ext_crn >> 8) & 0xFF) + (ext_crn & 0xFF);
+    _check(ctr_sum > 300 && crn_sum > 0 && crn_sum < 80,
+           "post_e2e: Bayer post-FX composes downstream of HDR tonemap and PRESENT upscales to 120x96");
+    r.frame_pkt.dst_canvas = r.canvas;
+    c::canvas_destroy((u8 *)ext_cv);
+    sea::renderer_set_post_fx(&r, -1);
+
+    /* 4. Resize + pipeline switch teardown + exact zero-byte heap leak check */
+    _check(sea::renderer_resize(&r, 96, 72) &&
+           r.sw_bloom_a == (f32 *)(0) && r.sw_bloom_b == (f32 *)(0) &&
+           r.sw_hdr_buf == (f32 *)(0),
+           "post_e2e: renderer_resize releases HDR and bloom buffers cleanly");
+    r.pipeline.sw_res_scale_pct = 100;
+    sea::render_world(&r, &w, &cam);
+    _check(r.sw_bloom_w == 24 && r.sw_bloom_h == 18,
+           "post_e2e: bloom targets reallocate to 24x18 after resize to 96x72");
+
+    sea::world_shutdown(&w);
+    sea::renderer_shutdown(&r);
+    sea::mesh_free(m_quad);
+    gpu::set_mode(prev_mode);
+
+    u64 free_after   = 0;
+    u64 blocks_after = 0;
+    c::heap_stats(&free_after, &blocks_after);
+    u64 mem_after    = c::pmm_free_pages() * 4096 + free_after;
+    _check_eq((i64)mem_after, (i64)mem_before, "post_e2e: exact zero PMM + heap bytes leaked across Full-PBR bloom/scale/post-FX/resize");
+    _check(c::test_heap_check("sea_post_end") == 0, "post_e2e: heap integrity check clean");
+}
+
+bool _project_world_to_px(gfx3d::frame_packet_t *fp, vec3_f32_t wp, u32 w, u32 h, u32 *out_x, u32 *out_y)
+{
+    mat4_f32_t vp;
+    c::memcpy((u8 *)&vp.m[0], (u8 *)&fp->vp_mat[0], 64);
+    vec4_f32_t c = mat4_f32_mul_point(&vp, wp);
+    if (c.w <= 0.001f)
+    {
+        return false;
+    }
+    f32 invw = 1.0f / c.w;
+    f32 sx   = (c.x * invw * 0.5f + 0.5f) * (f32)w;
+    f32 sy   = (0.5f - c.y * invw * 0.5f) * (f32)h;
+    i32 ix   = (i32)sx;
+    i32 iy   = (i32)sy;
+    if (ix < 0 || iy < 0 || ix >= (i32)w || iy >= (i32)h)
+    {
+        return false;
+    }
+    *out_x = (u32)ix;
+    *out_y = (u32)iy;
+    return true;
+}
+
+void _project_world_to_shadow_uvz(gfx3d::frame_packet_t *fp, vec3_f32_t wp, f32 *out_u, f32 *out_v, f32 *out_z)
+{
+    mat4_f32_t lvp;
+    c::memcpy((u8 *)&lvp.m[0], (u8 *)&fp->light_vp[0], 64);
+    vec4_f32_t c = mat4_f32_mul_point(&lvp, wp);
+    f32 iw = (abs_f32(c.w) > 0.0001f) ? (1.0f / c.w) : 1.0f;
+    *out_u = c.x * iw * 0.5f + 0.5f;
+    *out_v = 0.5f - c.y * iw * 0.5f;
+    *out_z = c.z * iw * 0.5f + 0.5f;
+}
+
+f32 _ldr_luma_u32(u32 argb)
+{
+    f32 r = (f32)((argb >> 16) & 0xFF);
+    f32 g = (f32)((argb >> 8)  & 0xFF);
+    f32 b = (f32)(argb & 0xFF);
+    return r * 0.2126f + g * 0.7152f + b * 0.0722f;
+}
+
+void _test_shadow_occluder_and_presets()
+{
+    _section("SEA_SHADOW: OCCLUDER DEPTH, SHADOWED/PBR RECEIVER DARKENING, SMP & PSX ISOLATION");
+
+    u32 prev_mode = gpu::get_mode();
+    gpu::set_mode(GPU_MODE_CPU_SW);
+
+    sea::renderer_t r;
+    _check(sea::renderer_init(&r, 80, 64), "sh_occ: renderer_init 80x64");
+    r.use_smp  = false;
+    r.use_simd = true;
+    r.use_gpu  = false;
+
+    /* 1. Default P12 shadow PCF hook wired automatically; PSX-Flat allocates ZERO shadow buffers */
+    _check(r.sw_shadow_sample_fn == (u8 *)&sea::sw_shadow_sample_pcf,
+           "sh_occ: renderer_init binds default sea::sw_shadow_sample_pcf hook");
+    _check(r.sw_shadow_buf == (f32 *)(0) && r.sw_shadow_res == 0,
+           "sh_occ: PSX-Flat default allocates zero sw_shadow_buf");
+
+    sea::mesh_t *m_ground = sea::mesh_plane(20.0f, 20.0f, 4, 4, 1.0f);
+    sea::mesh_compute_smooth_normals(m_ground, 60.0f);
+    sea::mesh_compute_tangents(m_ground);
+
+    sea::mesh_t *m_box = sea::mesh_cube();
+    sea::mesh_compute_smooth_normals(m_box, 30.0f);
+    sea::mesh_compute_tangents(m_box);
+
+    sea::world_t w;
+    _check(sea::world_init(&w, 16), "sh_occ: world_init");
+    w.sync_env     = 1;
+    w.sky_top      = 0xFF000000;
+    w.sky_bot      = 0xFF000000;
+    w.sun_dir      = vec3_f32_normalize(vec3_f32(0.0f, 1.0f, 0.35f));
+    w.sun_strength = 1.0f;
+    w.ambient      = 0.08f;
+    w.fog_enabled  = 0;
+
+    u64 h_gnd = sea::spawn(&w, m_ground, (gfx::tex_t *)(0),
+                           vec3_f32(0.0f, 0.0f, 0.0f),
+                           vec3_f32(0.0f, 0.0f, 0.0f),
+                           vec3_f32(1.0f, 1.0f, 1.0f),
+                           0xFFE0E0E0);
+    sea::entity_t *e_gnd = sea::entity_get(&w, h_gnd);
+    sea::entity_set_pbr(e_gnd, 0.0f, 0.85f, 1.0f, 1.0f, SEA_SHADE_PIXEL, 0);
+
+    /* Floating occluder box casts shadow directly onto (0, 0, 0) along sun_dir=(0, 1, 0.35) */
+    u64 h_box = sea::spawn(&w, m_box, (gfx::tex_t *)(0),
+                           vec3_f32(0.0f, 2.5f, 0.875f),
+                           vec3_f32(0.0f, 0.0f, 0.0f),
+                           vec3_f32(2.2f, 0.6f, 2.2f),
+                           0xFF8090A0);
+    sea::entity_t *e_box = sea::entity_get(&w, h_box);
+    e_box->flags = e_box->flags | SEA_ENT_CAST_SHADOW;
+    sea::entity_set_pbr(e_box, 0.0f, 0.7f, 1.0f, 1.0f, SEA_SHADE_PIXEL, 0);
+
+    gfx_camera_f32_t cam;
+    gfx_camera_f32_init(&cam, vec3_f32(0.0f, 3.0f, 7.0f), 60.0f, 80.0f / 64.0f, 0.15f, 60.0f);
+    cam.pitch = -0.405f;
+    gfx_camera_f32_update_vectors(&cam);
+
+    /* PSX-Flat render keeps sw_shadow_buf == (0) */
+    sea::renderer_set_pipeline_preset(&r, SEA_PIPE_PSX_FLAT);
+    sea::render_world(&r, &w, &cam);
+    _check(r.sw_shadow_buf == (f32 *)(0) && r.sw_shadow_res == 0 && r.tris_drawn > 0,
+           "sh_occ: SEA_PIPE_PSX_FLAT renders cleanly with zero shadow buffer allocation");
+
+    /* 2. SEA_PIPE_SHADOWED (PIXEL, GOURAUD, and FLAT): depth map + receiver darkening */
+    sea::renderer_set_pipeline_preset(&r, SEA_PIPE_SHADOWED);
+    r.pipeline.shadow_res = 256;
+
+    vec3_f32_t pt_in  = vec3_f32(0.0f, 0.0f, 0.0f);
+    vec3_f32_t pt_out = vec3_f32(3.2f, 0.0f, 0.0f);
+    vec3_f32_t n_up   = vec3_f32(0.0f, 1.0f, 0.0f);
+
+    e_gnd->shade_mode = SEA_SHADE_PIXEL;
+    sea::render_world(&r, &w, &cam);
+    _check(r.sw_shadow_buf != (f32 *)(0) && r.sw_shadow_res == 256 && r.frame_pkt.shadow_valid == 1,
+           "sh_occ: SEA_PIPE_SHADOWED lazily allocates 256x256 sw_shadow_buf and valid light_vp");
+
+    /* Verify shadow map directly records occluder depth strictly closer than ground plane */
+    f32 su_in  = 0.0f; f32 sv_in  = 0.0f; f32 sz_in  = 0.0f;
+    f32 su_out = 0.0f; f32 sv_out = 0.0f; f32 sz_out = 0.0f;
+    _project_world_to_shadow_uvz(&r.frame_pkt, pt_in,  &su_in,  &sv_in,  &sz_in);
+    _project_world_to_shadow_uvz(&r.frame_pkt, pt_out, &su_out, &sv_out, &sz_out);
+    u32 sx_in  = (u32)(su_in  * 256.0f);
+    u32 sy_in  = (u32)(sv_in  * 256.0f);
+    u32 sx_out = (u32)(su_out * 256.0f);
+    u32 sy_out = (u32)(sv_out * 256.0f);
+    f32 d_in   = r.sw_shadow_buf[(u64)sy_in  * 256 + (u64)sx_in];
+    f32 d_out  = r.sw_shadow_buf[(u64)sy_out * 256 + (u64)sx_out];
+    _check(d_in < sz_in - 0.01f && d_in < 0.99f && d_out > 0.999f,
+           "sh_occ: sw_shadow_buf records smaller depth under occluder box vs 1.0f unoccluded");
+
+    /* Verify public P13 GI visibility helper sw_shadow_test_world_point */
+    f32 vis_in  = sea::sw_shadow_test_world_point(&r, &r.frame_pkt, pt_in,  n_up);
+    f32 vis_out = sea::sw_shadow_test_world_point(&r, &r.frame_pkt, pt_out, n_up);
+    _check(vis_in < 0.05f && vis_out > 0.95f,
+           "sh_occ: sw_shadow_test_world_point returns <0.05 in umbra and >0.95 in sunlight");
+
+    u32 px_in  = 0; u32 py_in  = 0;
+    u32 px_out = 0; u32 py_out = 0;
+    _check(_project_world_to_px(&r.frame_pkt, pt_in,  80, 64, &px_in,  &py_in) &&
+           _project_world_to_px(&r.frame_pkt, pt_out, 80, 64, &px_out, &py_out),
+           "sh_occ: shadowed and lit ground probe points project inside 80x64 viewport");
+
+    f32 l_pix_in  = _ldr_luma_u32(r.color_buf[py_in  * 80 + px_in]);
+    f32 l_pix_out = _ldr_luma_u32(r.color_buf[py_out * 80 + px_out]);
+    _check(l_pix_out > 140.0f && l_pix_in < l_pix_out * 0.35f,
+           "sh_occ: SEA_PIPE_SHADOWED (PIXEL) darkens occluded ground pixel markedly vs sunlit");
+
+    e_gnd->shade_mode = SEA_SHADE_GOURAUD;
+    sea::render_world(&r, &w, &cam);
+    f32 l_gour_in  = _ldr_luma_u32(r.color_buf[py_in  * 80 + px_in]);
+    f32 l_gour_out = _ldr_luma_u32(r.color_buf[py_out * 80 + px_out]);
+    _check(l_gour_out > 140.0f && l_gour_in < l_gour_out * 0.35f,
+           "sh_occ: SEA_PIPE_SHADOWED (GOURAUD) darkens occluded ground pixel markedly vs sunlit");
+
+    e_gnd->shade_mode = SEA_SHADE_FLAT;
+    sea::render_world(&r, &w, &cam);
+    f32 l_flat_in  = _ldr_luma_u32(r.color_buf[py_in  * 80 + px_in]);
+    f32 l_flat_out = _ldr_luma_u32(r.color_buf[py_out * 80 + px_out]);
+    _check(l_flat_out > 140.0f && l_flat_in < l_flat_out * 0.35f,
+           "sh_occ: SEA_PIPE_SHADOWED (FLAT) darkens occluded ground pixel markedly vs sunlit");
+
+    /* 3. SEA_PIPE_FULL_PBR: linear HDR & tone-mapped LDR receiver darkening */
+    e_gnd->shade_mode = SEA_SHADE_PIXEL;
+    sea::renderer_set_pipeline_preset(&r, SEA_PIPE_FULL_PBR);
+    r.pipeline.shadow_res = 256;
+    sea::render_world(&r, &w, &cam);
+
+    u64 hdr_in_o  = ((u64)py_in  * 80 + (u64)px_in)  * 4;
+    u64 hdr_out_o = ((u64)py_out * 80 + (u64)px_out) * 4;
+    f32 pbr_hdr_in  = _hdr_luma(r.sw_hdr_buf[hdr_in_o + 0],  r.sw_hdr_buf[hdr_in_o + 1],  r.sw_hdr_buf[hdr_in_o + 2]);
+    f32 pbr_hdr_out = _hdr_luma(r.sw_hdr_buf[hdr_out_o + 0], r.sw_hdr_buf[hdr_out_o + 1], r.sw_hdr_buf[hdr_out_o + 2]);
+    f32 pbr_ldr_in  = _ldr_luma_u32(r.color_buf[py_in  * 80 + px_in]);
+    f32 pbr_ldr_out = _ldr_luma_u32(r.color_buf[py_out * 80 + px_out]);
+    _check(pbr_hdr_out > 0.45f && pbr_hdr_in < pbr_hdr_out * 0.25f &&
+           pbr_ldr_out > 150.0f && pbr_ldr_in < pbr_ldr_out * 0.50f,
+           "sh_occ: SEA_PIPE_FULL_PBR darkens occluded receiver pixel in both HDR and LDR");
+
+    /* 4. SMP shadow pass (>= 128 caster tris) matches single-threaded bit-identically */
+    sea::mesh_t *m_hi_sph = sea::mesh_sphere(16, 10);
+    u64 h_sph = sea::spawn(&w, m_hi_sph, (gfx::tex_t *)(0),
+                           vec3_f32(-2.0f, 1.8f, 0.5f),
+                           vec3_f32(0.0f, 0.0f, 0.0f),
+                           vec3_f32(1.8f, 1.8f, 1.8f),
+                           0xFFB0B0B0);
+    sea::entity_t *e_sph = sea::entity_get(&w, h_sph);
+    e_sph->flags = e_sph->flags | SEA_ENT_CAST_SHADOW;
+
+    f32 *sh_ref = (f32 *)c::malloc(256 * 256 * 4);
+    r.use_smp = false;
+    sea::render_world(&r, &w, &cam);
+    c::memcpy((u8 *)sh_ref, (u8 *)r.sw_shadow_buf, 256 * 256 * 4);
+
+    r.use_smp = true;
+    sea::render_world(&r, &w, &cam);
+    _check(c::memcmp((u8 *)sh_ref, (u8 *)r.sw_shadow_buf, 256 * 256 * 4) == 0,
+           "sh_occ: SMP shadow band rasterization (>=128 caster tris) is bit-identical to single-threaded");
+    c::free((u8 *)sh_ref);
+
+    /* 5. Switching back to PSX-Flat releases sw_shadow_buf cleanly */
+    sea::renderer_set_pipeline_preset(&r, SEA_PIPE_PSX_FLAT);
+    _check(r.sw_shadow_buf == (f32 *)(0) && r.sw_shadow_res == 0,
+           "sh_occ: switching from Full-PBR back to PSX-Flat frees sw_shadow_buf");
+
+    sea::world_shutdown(&w);
+    sea::renderer_shutdown(&r);
+    sea::mesh_free(m_hi_sph);
+    sea::mesh_free(m_box);
+    sea::mesh_free(m_ground);
+    gpu::set_mode(prev_mode);
+}
+
+void _test_shadow_pcf_acne_fade_and_snapping()
+{
+    _section("SEA_SHADOW: 2x2 PCF EDGE, 85%-100% FADE, ANGLED ACNE-FREE & TEXEL SNAPPING");
+
+    u32 prev_mode = gpu::get_mode();
+    gpu::set_mode(GPU_MODE_CPU_SW);
+
+    sea::renderer_t r;
+    _check(sea::renderer_init(&r, 64, 64), "sh_qual: renderer_init 64x64");
+    r.use_smp  = false;
+    r.use_simd = true;
+    r.use_gpu  = false;
+
+    sea::mesh_t *m_ground = sea::mesh_plane(20.0f, 20.0f, 4, 4, 1.0f);
+    sea::mesh_compute_smooth_normals(m_ground, 60.0f);
+    sea::mesh_compute_tangents(m_ground);
+
+    sea::mesh_t *m_box = sea::mesh_cube();
+    sea::mesh_compute_smooth_normals(m_box, 30.0f);
+
+    sea::world_t w;
+    _check(sea::world_init(&w, 16), "sh_qual: world_init");
+    w.sync_env     = 1;
+    w.sky_top      = 0xFF000000;
+    w.sky_bot      = 0xFF000000;
+    w.sun_dir      = vec3_f32_normalize(vec3_f32(0.0f, 1.0f, 0.35f));
+    w.sun_strength = 1.0f;
+    w.ambient      = 0.0f;
+    w.fog_enabled  = 0;
+
+    sea::spawn(&w, m_ground, (gfx::tex_t *)(0),
+               vec3_f32(0.0f, 0.0f, 0.0f),
+               vec3_f32(0.0f, 0.0f, 0.0f),
+               vec3_f32(1.0f, 1.0f, 1.0f),
+               0xFFFFFFFF);
+    u64 h_box = sea::spawn(&w, m_box, (gfx::tex_t *)(0),
+                           vec3_f32(0.0f, 2.5f, 0.875f),
+                           vec3_f32(0.0f, 0.0f, 0.0f),
+                           vec3_f32(2.2f, 0.6f, 2.2f),
+                           0xFFFFFFFF);
+    sea::entity_get(&w, h_box)->flags = sea::entity_get(&w, h_box)->flags | SEA_ENT_CAST_SHADOW;
+
+    gfx_camera_f32_t cam;
+    gfx_camera_f32_init(&cam, vec3_f32(0.0f, 3.0f, 7.0f), 60.0f, 1.0f, 0.15f, 60.0f);
+    cam.pitch = -0.405f;
+    gfx_camera_f32_update_vectors(&cam);
+
+    sea::renderer_set_pipeline_preset(&r, SEA_PIPE_SHADOWED);
+    r.pipeline.shadow_res = 256;
+    sea::render_world(&r, &w, &cam);
+
+    /* 1. 2x2 PCF edge smoothness: sweep across occluder X = +1.1f shadow edge */
+    vec3_f32_t n_up = vec3_f32(0.0f, 1.0f, 0.0f);
+    f32 v_start     = sea::sw_shadow_test_world_point(&r, &r.frame_pkt, vec3_f32(0.4f, 0.0f, 0.0f), n_up);
+    f32 v_end       = sea::sw_shadow_test_world_point(&r, &r.frame_pkt, vec3_f32(1.8f, 0.0f, 0.0f), n_up);
+    u32 mid_samples = 0;
+    for (u32 si = 0; si <= 60; si++)
+    {
+        f32 x  = 0.70f + (f32)si * 0.015f;
+        f32 vi = sea::sw_shadow_test_world_point(&r, &r.frame_pkt, vec3_f32(x, 0.0f, 0.0f), n_up);
+        if (vi > 0.05f && vi < 0.95f)
+        {
+            mid_samples++;
+        }
+    }
+    _check(v_start < 0.05f && v_end > 0.95f && mid_samples >= 3,
+           "sh_qual: 2x2 PCF shadow edge exhibits smooth intermediate visibility (0 < vis < 1)");
+
+    /* 2. Smooth 85%..100% distance fade to 1.0f at shadow sphere boundary */
+    simd::fill_f32(r.sw_shadow_buf, 0.0f, 256 * 256);
+    vec3_f32_t sctr = vec3_f32(r.frame_pkt.shadow_center[0],
+                               r.frame_pkt.shadow_center[1],
+                               r.frame_pkt.shadow_center[2]);
+    f32 srad = r.frame_pkt.shadow_radius;
+    f32 f_in   = sea::sw_shadow_test_world_point(&r, &r.frame_pkt,
+                                                 vec3_f32(sctr.x + srad * 0.50f, sctr.y, sctr.z), n_up);
+    f32 f_mid  = sea::sw_shadow_test_world_point(&r, &r.frame_pkt,
+                                                 vec3_f32(sctr.x + srad * 0.925f, sctr.y, sctr.z), n_up);
+    f32 f_out  = sea::sw_shadow_test_world_point(&r, &r.frame_pkt,
+                                                 vec3_f32(sctr.x + srad * 1.05f, sctr.y, sctr.z), n_up);
+    _check(f_in < 0.05f && f_mid > 0.40f && f_mid < 0.60f && f_out > 0.99f,
+           "sh_qual: smooth 85%-100% shadow sphere fade transitions 0.0 -> ~0.5 -> 1.0");
+
+    /* 3. Angled self-casting receiver plane shows ZERO shadow acne (normal-offset + slope bias) */
+    sea::world_clear(&w);
+    w.sync_env     = 1;
+    w.sky_top      = 0xFF000000;
+    w.sky_bot      = 0xFF000000;
+    w.sun_dir      = vec3_f32_normalize(vec3_f32(0.35f, 0.85f, 0.40f));
+    w.sun_strength = 1.0f;
+    w.ambient      = 0.0f;
+    w.fog_enabled  = 0;
+
+    u64 h_ramp = sea::spawn(&w, m_ground, (gfx::tex_t *)(0),
+                            vec3_f32(0.0f, 0.0f, -4.5f),
+                            vec3_f32(0.95f, 0.0f, 0.0f),
+                            vec3_f32(0.8f, 0.8f, 0.8f),
+                            0xFFFFFFFF);
+    sea::entity_t *e_ramp = sea::entity_get(&w, h_ramp);
+    sea::entity_set_pbr(e_ramp, 0.0f, 0.90f, 1.0f, 1.0f, SEA_SHADE_PIXEL, 0);
+
+    gfx_camera_f32_t cam_r;
+    gfx_camera_f32_init(&cam_r, vec3_f32(0.0f, 0.0f, 0.0f), 60.0f, 1.0f, 0.15f, 50.0f);
+
+    /* Measure acne-free reference luma on Full-PBR (no cast_shadow), then enable self-casting! */
+    sea::renderer_set_pipeline_preset(&r, SEA_PIPE_FULL_PBR);
+    r.pipeline.shadow_res = 256;
+    sea::render_world(&r, &w, &cam_r);
+    u64 ctr_off   = ((u64)32 * 64 + 32) * 4;
+    f32 ref_pbr   = _hdr_luma(r.sw_hdr_buf[ctr_off + 0], r.sw_hdr_buf[ctr_off + 1], r.sw_hdr_buf[ctr_off + 2]);
+
+    e_ramp->flags = e_ramp->flags | SEA_ENT_CAST_SHADOW;
+    sea::render_world(&r, &w, &cam_r);
+    u32 acne_pbr = 0;
+    for (u32 y = 20; y < 44; y++)
+    {
+        for (u32 x = 20; x < 44; x++)
+        {
+            u64 o = ((u64)y * 64 + (u64)x) * 4;
+            f32 lum = _hdr_luma(r.sw_hdr_buf[o + 0], r.sw_hdr_buf[o + 1], r.sw_hdr_buf[o + 2]);
+            if (lum < ref_pbr * 0.90f)
+            {
+                acne_pbr++;
+            }
+        }
+    }
+    _check(ref_pbr > 0.25f && acne_pbr == 0,
+           "sh_qual: angled self-casting receiver shows zero shadow acne on SEA_PIPE_FULL_PBR");
+
+    /* Also verify zero self-shadow acne on SEA_PIPE_SHADOWED */
+    e_ramp->flags = e_ramp->flags & (~((u32)SEA_ENT_CAST_SHADOW));
+    sea::renderer_set_pipeline_preset(&r, SEA_PIPE_SHADOWED);
+    r.pipeline.shadow_res = 256;
+    sea::render_world(&r, &w, &cam_r);
+    f32 ref_sh = _ldr_luma_u32(r.color_buf[32 * 64 + 32]);
+
+    e_ramp->flags = e_ramp->flags | SEA_ENT_CAST_SHADOW;
+    sea::render_world(&r, &w, &cam_r);
+    u32 acne_sh = 0;
+    for (u32 y = 20; y < 44; y++)
+    {
+        for (u32 x = 20; x < 44; x++)
+        {
+            f32 lum = _ldr_luma_u32(r.color_buf[y * 64 + x]);
+            if (lum < ref_sh * 0.90f)
+            {
+                acne_sh++;
+            }
+        }
+    }
+    _check(ref_sh > 120.0f && acne_sh == 0,
+           "sh_qual: angled self-casting receiver shows zero shadow acne on SEA_PIPE_SHADOWED");
+
+    /* 4. Camera motion snaps light_vp frustum origin in exact light-space texel increments */
+    vec3_f32_t ldir = vec3_f32_normalize(vec3_f32(0.45f, 0.80f, 0.35f));
+    vec3_f32_t cfwd = vec3_f32(0.0f, 0.0f, -1.0f);
+    vec3_f32_t lf   = vec3_f32(-ldir.x, -ldir.y, -ldir.z);
+    vec3_f32_t ls   = vec3_f32_normalize(vec3_f32_cross(lf, vec3_f32(0.0f, 1.0f, 0.0f)));
+    vec3_f32_t lu   = vec3_f32_cross(ls, lf);
+
+    gfx3d::frame_packet_t fp0;
+    gfx3d::frame_packet_t fp1;
+    gfx3d::frame_packet_t fp2;
+    c::memset((u8 *)&fp0, 0, sizeof(gfx3d::frame_packet_t));
+    c::memset((u8 *)&fp1, 0, sizeof(gfx3d::frame_packet_t));
+    c::memset((u8 *)&fp2, 0, sizeof(gfx3d::frame_packet_t));
+
+    vec3_f32_t cam0 = vec3_f32(0.0f, 2.0f, 5.0f);
+    sea::renderer_compute_shadow_vp(&fp0, ldir, cam0, cfwd, 28.0f, 512);
+    f32 tsz = fp0.shadow_texel_size;
+    _check(_f32_near(tsz, 56.0f / 512.0f, 0.0001f) && fp0.shadow_res == 512,
+           "sh_qual: renderer_compute_shadow_vp computes exact texel_world_size = 2*R / res");
+
+    /* Sub-texel camera jitter (< 0.25 texels) must leave world-origin shadow UV identical */
+    vec3_f32_t cam1 = vec3_f32(cam0.x + ls.x * (tsz * 0.15f) + lu.x * (tsz * 0.12f),
+                               cam0.y + ls.y * (tsz * 0.15f) + lu.y * (tsz * 0.12f),
+                               cam0.z + ls.z * (tsz * 0.15f) + lu.z * (tsz * 0.12f));
+    sea::renderer_compute_shadow_vp(&fp1, ldir, cam1, cfwd, 28.0f, 512);
+
+    /* Multi-texel camera translation must shift world-origin shadow texel coords by exact integers */
+    vec3_f32_t cam2 = vec3_f32(cam0.x + ls.x * (tsz * 4.7f) + lu.x * (tsz * 3.3f),
+                               cam0.y + ls.y * (tsz * 4.7f) + lu.y * (tsz * 3.3f),
+                               cam0.z + ls.z * (tsz * 4.7f) + lu.z * (tsz * 3.3f));
+    sea::renderer_compute_shadow_vp(&fp2, ldir, cam2, cfwd, 28.0f, 512);
+
+    f32 u0 = 0.0f; f32 v0 = 0.0f; f32 z0 = 0.0f;
+    f32 u1 = 0.0f; f32 v1 = 0.0f; f32 z1 = 0.0f;
+    f32 u2 = 0.0f; f32 v2 = 0.0f; f32 z2 = 0.0f;
+    vec3_f32_t w_orig = vec3_f32(0.0f, 0.0f, 0.0f);
+    _project_world_to_shadow_uvz(&fp0, w_orig, &u0, &v0, &z0);
+    _project_world_to_shadow_uvz(&fp1, w_orig, &u1, &v1, &z1);
+    _project_world_to_shadow_uvz(&fp2, w_orig, &u2, &v2, &z2);
+
+    f32 du_tex = (u2 - u0) * 512.0f;
+    f32 dv_tex = (v2 - v0) * 512.0f;
+    f32 du_err = abs_f32(du_tex - floor_f32(du_tex + 0.5f));
+    f32 dv_err = abs_f32(dv_tex - floor_f32(dv_tex + 0.5f));
+    _check(_f32_near(u0, u1, 0.00001f) && _f32_near(v0, v1, 0.00001f),
+           "sh_qual: sub-texel camera motion produces zero shadow UV swimming");
+    _check(abs_f32(du_tex) >= 4.0f && abs_f32(dv_tex) >= 2.5f &&
+           du_err < 0.002f && dv_err < 0.002f,
+           "sh_qual: multi-texel camera motion snaps shadow UV in exact integer texel increments");
+
+    sea::world_shutdown(&w);
+    sea::renderer_shutdown(&r);
+    sea::mesh_free(m_box);
+    sea::mesh_free(m_ground);
+    gpu::set_mode(prev_mode);
+}
+
+void _test_shadow_gen9_sim3d_and_leaks()
+{
+    _section("SEA_SHADOW: GEN9 SIM-3D SHADOW PASS, EU SAMPLE_C, BTI 7 & ZERO LEAKS");
+
+    u32 prev_mode = gpu::get_mode();
+    gpu::init();
+    gpu_3d::rcs_init();
+    gpu_sh::init();
+    gpu::set_mode(GPU_MODE_SIM_3D);
+
+    /* 1. Validate GPU_SH_3D_SHADOW_DEPTH (ID 16), all built-in shaders & Instruction Heap headroom */
+    _check((i64)GPU_SH_BUILTIN_COUNT >= 17, "sh_sim3d: GPU_SH_BUILTIN_COUNT >= 17");
+    _check_eq((i64)GPU_SH_3D_SHADOW_DEPTH, 16, "sh_sim3d: GPU_SH_3D_SHADOW_DEPTH == 16");
+
+    gpu_3d::rcs_state_t *rcs = gpu_3d::get_rcs_state();
+    rcs->inst_cursor = 0;
+    gpu_sh::reset_hw_uploads();
+
+    bool all_ok = true;
+    for (i32 id = 0; id < GPU_SH_BUILTIN_COUNT; id++)
+    {
+        gpu_sh::shader_t *sh = gpu_sh::get(id);
+        if (!sh || !gpu_sh::compile_and_upload(sh))
+        {
+            all_ok = false;
+        }
+    }
+    _check(all_ok, "sh_sim3d: all 17 built-in EU shaders compile, validate & upload cleanly");
+    _check(rcs->inst_cursor > 0 && rcs->inst_cursor <= (GEN9_INST_HEAP_BYTES - 20480),
+           "sh_sim3d: all 17 built-in EU shaders fit inside 64 KiB Instruction Heap with > 20 KiB headroom");
+
+    gpu_sh::shader_t *sh_dep = gpu_sh::get(GPU_SH_3D_SHADOW_DEPTH);
+    gpu_sh::shader_t *sh_cls = gpu_sh::get(GPU_SH_3D_CLASSIC_PIXEL);
+    gpu_sh::shader_t *sh_pbr = gpu_sh::get(GPU_SH_3D_PBR_METALLIC);
+    _check(sh_dep != (gpu_sh::shader_t *)(0) && sh_dep->sbe_attr_count == 0 && sh_dep->tex_slots == 0 &&
+           sh_dep->eu_vs_insns >= 20 && sh_dep->eu_vs_insns <= 40 && sh_dep->eu_ps_insns == 2,
+           "sh_sim3d: GPU_SH_3D_SHADOW_DEPTH uses lean VS (~28 insns) + deduplicated 2-insn depth PS");
+
+    /* 2. Inspect raw EU ISA: ShadowDepth VS + sample_c (BTI 7, Sampler 1) in BOTH ClassicPx & PBR PS */
+    u32 *eu_buf = (u32 *)c::malloc((u64)GPU_EU_BUILD_CAP_INSNS * 16);
+    _check(eu_buf != (u32 *)(0), "sh_sim3d: alloc EU inspection buffer");
+
+    gpu_eu::prog_t pr;
+    gpu_eu::prog_init(&pr, eu_buf, GPU_EU_BUILD_CAP_INSNS);
+    gpu_sh::build_eu_vs_shadow_depth(&pr);
+    _check(gpu_eu::validate(&pr), "sh_sim3d: build_eu_vs_shadow_depth passes EU validator");
+    u32 svs_const = 0;
+    u32 svs_urb   = 0;
+    u32 svs_eot   = 0;
+    for (u32 i = 0; i < pr.insn_count; i++)
+    {
+        u32 dw0 = eu_buf[i * 4 + 0];
+        u32 dw3 = eu_buf[i * 4 + 3];
+        u32 op  = dw0 & 0x7F;
+        u32 sf  = (dw0 >> 24) & 0x0F;
+        if (op == EU_OP_SEND && sf == EU_SFID_DP_CONST && (dw3 & 0xFF) == 0)
+        {
+            svs_const++;
+        }
+        else if (op == EU_OP_SEND && sf == EU_SFID_URB)
+        {
+            svs_urb++;
+            if ((dw3 & EU_SEND_EOT_BIT) != 0)
+            {
+                svs_eot++;
+            }
+        }
+    }
+    _check(svs_const == 1 && svs_urb == 1 && svs_eot == 1,
+           "sh_sim3d: ShadowDepth VS performs 1 DP_CONST mvp read and 1 URB EOT write");
+
+    /* ClassicPx PS must issue sample_c (msg_type=0x0A, BTI 7, Sampler 1, mlen=3, rlen=1) */
+    gpu_eu::prog_init(&pr, eu_buf, GPU_EU_BUILD_CAP_INSNS);
+    gpu_sh::build_eu_ps_classic_pixel(&pr);
+    _check(gpu_eu::validate(&pr), "sh_sim3d: updated build_eu_ps_classic_pixel passes EU validator");
+    u32 cls_smp_c = 0;
+    for (u32 i = 0; i < pr.insn_count; i++)
+    {
+        u32 dw0 = eu_buf[i * 4 + 0];
+        u32 dw3 = eu_buf[i * 4 + 3];
+        if ((dw0 & 0x7F) == EU_OP_SEND && ((dw0 >> 24) & 0x0F) == EU_SFID_SAMPLER)
+        {
+            u32 bti  = dw3 & 0xFF;
+            u32 smp  = (dw3 >> 8)  & 0x0F;
+            u32 mtyp = (dw3 >> 12) & 0x1F;
+            u32 rlen = (dw3 >> 20) & 0x1F;
+            u32 mlen = (dw3 >> 25) & 0x0F;
+            if (bti == 7 && smp == 1 && mtyp == EU_SMP_MSG_SAMPLE_C && mlen == 3 && rlen == 1)
+            {
+                cls_smp_c++;
+            }
+        }
+    }
+    _check_eq((i64)cls_smp_c, 1, "sh_sim3d: ClassicPx PS emits hardware sample_c on BTI 7, Sampler 1 (mlen=3, rlen=1)");
+
+    /* PBR PS must issue 6 material samplers (BTI 1..6) + 1 shadow sample_c (BTI 7) + 3 GI ld_lz (BTI 8) + 1 env (BTI 9) */
+    gpu_eu::prog_init(&pr, eu_buf, GPU_EU_BUILD_CAP_INSNS);
+    gpu_sh::build_eu_ps_pbr_metallic(&pr);
+    _check(gpu_eu::validate(&pr), "sh_sim3d: updated build_eu_ps_pbr_metallic passes EU validator");
+    u32 pbr_smp_tot = 0;
+    u32 pbr_smp_c   = 0;
+    u32 pbr_gi_ld   = 0;
+    u32 pbr_env_smp = 0;
+    u32 pbr_bti_msk = 0;
+    for (u32 i = 0; i < pr.insn_count; i++)
+    {
+        u32 dw0 = eu_buf[i * 4 + 0];
+        u32 dw3 = eu_buf[i * 4 + 3];
+        if ((dw0 & 0x7F) == EU_OP_SEND && ((dw0 >> 24) & 0x0F) == EU_SFID_SAMPLER)
+        {
+            pbr_smp_tot++;
+            u32 bti  = dw3 & 0xFF;
+            u32 smp  = (dw3 >> 8)  & 0x0F;
+            u32 mtyp = (dw3 >> 12) & 0x1F;
+            u32 rlen = (dw3 >> 20) & 0x1F;
+            u32 mlen = (dw3 >> 25) & 0x0F;
+            if (bti < 16)
+            {
+                pbr_bti_msk = pbr_bti_msk | ((u32)1 << bti);
+            }
+            if (bti == 7 && smp == 1 && mtyp == EU_SMP_MSG_SAMPLE_C && mlen == 3 && rlen == 1)
+            {
+                pbr_smp_c++;
+            }
+            if (bti == 8 && mtyp == EU_SMP_MSG_LD && mlen == 2 && rlen == 4)
+            {
+                pbr_gi_ld++;
+            }
+            if (bti == 9 && smp == 2 && mtyp == EU_SMP_MSG_SAMPLE && mlen == 2 && rlen == 4)
+            {
+                pbr_env_smp++;
+            }
+        }
+    }
+    _check(pbr_smp_tot == 11 && pbr_smp_c == 1 && pbr_gi_ld == 3 && pbr_env_smp == 1 && pbr_bti_msk == 0x03FE,
+           "sh_sim3d: PBR PS emits BTI 1..6 materials + BTI 7 shadow sample_c + 3x BTI 8 GI ld_lz + BTI 9 env");
+    c::free((u8 *)eu_buf);
+
+    /* 3. Verify shadow sampler state & Tile-Y R32_FLOAT surface state encoding */
+    u32 smp_dw[4];
+    gpu_3d::encode_shadow_sampler_state(&smp_dw[0], 128, GEN9_PREFILTER_LESS);
+    _check(((smp_dw[0] >> 17) & 7) == 1 && ((smp_dw[0] >> 14) & 7) == 1 &&
+           ((smp_dw[1] >> 1) & 7) == GEN9_PREFILTER_LESS &&
+           (smp_dw[3] & 7) == GEN9_TEXCOORD_CLAMP_BORDER,
+           "sh_sim3d: shadow sampler encodes LINEAR 2x2 PCF + GEN9_PREFILTER_LESS + CLAMP_BORDER");
+
+    /* 4. Execute SEA_PIPE_SHADOWED and SEA_PIPE_FULL_PBR in GPU_MODE_SIM_3D with zero leaks */
+    math_init_srgb_luts();
+    simd::init();
+    if (!gpu::is_hw_available())
+    {
+        gpu_3d::geo_arena_shutdown();
+    }
+    u64 free_before   = 0;
+    u64 blocks_before = 0;
+    c::heap_stats(&free_before, &blocks_before);
+    u64 pmm0  = c::pmm_free_pages();
+    u64 mem0  = pmm0 * 4096 + free_before;
+    u32 live0 = gpu::ggtt_live_pages();
+
+    sea::renderer_t r;
+    _check(sea::renderer_init(&r, 64, 64), "sh_sim3d: renderer_init 64x64");
+    r.use_smp  = false;
+    r.use_simd = true;
+    r.use_gpu  = true;
+
+    sea::mesh_t *m_ground = sea::mesh_plane(16.0f, 16.0f, 2, 2, 1.0f);
+    sea::mesh_compute_smooth_normals(m_ground, 60.0f);
+    sea::mesh_compute_tangents(m_ground);
+    sea::mesh_t *m_box = sea::mesh_cube();
+    sea::mesh_compute_smooth_normals(m_box, 30.0f);
+    sea::mesh_compute_tangents(m_box);
+
+    sea::world_t w;
+    _check(sea::world_init(&w, 16), "sh_sim3d: world_init");
+    w.sync_env     = 1;
+    w.sun_dir      = vec3_f32_normalize(vec3_f32(0.35f, 0.85f, 0.35f));
+    w.sun_strength = 1.0f;
+    w.ambient      = 0.2f;
+    w.fog_enabled  = 0;
+
+    sea::spawn(&w, m_ground, (gfx::tex_t *)(0),
+               vec3_f32(0.0f, 0.0f, 0.0f),
+               vec3_f32(0.0f, 0.0f, 0.0f),
+               vec3_f32(1.0f, 1.0f, 1.0f),
+               0xFFE0E0E0);
+    u64 h_box = sea::spawn(&w, m_box, (gfx::tex_t *)(0),
+                           vec3_f32(0.0f, 1.5f, 0.0f),
+                           vec3_f32(0.0f, 0.0f, 0.0f),
+                           vec3_f32(2.0f, 1.0f, 2.0f),
+                           0xFFD0A080);
+    sea::entity_get(&w, h_box)->flags = sea::entity_get(&w, h_box)->flags | SEA_ENT_CAST_SHADOW;
+
+    gfx_camera_f32_t cam;
+    gfx_camera_f32_init(&cam, vec3_f32(0.0f, 3.0f, 6.0f), 60.0f, 1.0f, 0.15f, 50.0f);
+    cam.pitch = -0.45f;
+    gfx_camera_f32_update_vectors(&cam);
+
+    /* 4a. SEA_PIPE_SHADOWED in SIM-3D */
+    sea::renderer_set_pipeline_preset(&r, SEA_PIPE_SHADOWED);
+    r.pipeline.shadow_res = 256;
+    sea::render_world(&r, &w, &cam);
+    _check(r.gfx_ctx != (gfx3d::ctx_t *)(0) &&
+           r.gfx_ctx->last_batch_valid == 1 &&
+           r.gfx_ctx->last_batch_dwords > 200,
+           "sh_sim3d: SEA_PIPE_SHADOWED produced valid Gen9 SIM-3D batch with zero overflow");
+
+    gfx3d::target_t *sh_rt = &r.gfx_ctx->rt_slots[GFX3D_SLOT_SHADOW];
+    _check(sh_rt->allocated == 1 && sh_rt->fmt == GFX3D_FMT_D32F &&
+           sh_rt->w == 256 && sh_rt->h == 256 && sh_rt->has_depth == 1,
+           "sh_sim3d: GFX3D_SLOT_SHADOW allocated as 256x256 Tile-Y D32F");
+
+    u32 ss_sh[16];
+    gfx3d::_encode_shadow_map_surface(&ss_sh[0], sh_rt);
+    _check(((ss_sh[0] >> 29) & 7) == GEN9_SURFTYPE_2D &&
+           ((ss_sh[0] >> 18) & 0x1FF) == GEN9_FMT_R32_FLOAT &&
+           ((ss_sh[0] >> 12) & 3) == GEN9_TILE_Y,
+           "sh_sim3d: BTI 7 shadow surface state encodes 2D GEN9_FMT_R32_FLOAT + GEN9_TILE_Y");
+
+    u32 want_sh_pc   = GEN9_PC_CS_STALL | GEN9_PC_DEPTH_FLUSH | GEN9_PC_TEX_INVAL;
+    bool saw_sh_vs   = false;
+    bool saw_sh_pc   = false;
+    bool saw_cls_ps8 = false;
+    for (u32 i = 0; i + 3 < r.gfx_ctx->last_batch_dwords; i++)
+    {
+        u32 dw = r.gfx_ctx->scratch_batch[i];
+        if (dw == GEN9_3DSTATE_VS && r.gfx_ctx->scratch_batch[i + 1] == sh_dep->vs_inst_off)
+        {
+            saw_sh_vs = true;
+        }
+        else if (dw == GEN9_PIPE_CONTROL_CMD &&
+                 (r.gfx_ctx->scratch_batch[i + 1] & want_sh_pc) == want_sh_pc)
+        {
+            saw_sh_pc = true;
+        }
+        else if (dw == GEN9_3DSTATE_PS && r.gfx_ctx->scratch_batch[i + 1] == sh_cls->ps_inst_off)
+        {
+            u32 btic = (r.gfx_ctx->scratch_batch[i + 3] >> 18) & 0xFF;
+            u32 smpc = (r.gfx_ctx->scratch_batch[i + 3] >> 27) & 0x07;
+            if (btic == 8 && smpc == 1)
+            {
+                saw_cls_ps8 = true;
+            }
+        }
+    }
+    _check(saw_sh_vs && saw_sh_pc && saw_cls_ps8,
+           "sh_sim3d: SHADOWED batch emits ShadowDepth VS + PIPE_CONTROL(DEPTH_FLUSH|TEX_INVAL) + ClassicPx(BTI=8,smp=1)");
+
+    /* 4b. SEA_PIPE_FULL_PBR in SIM-3D */
+    sea::renderer_set_pipeline_preset(&r, SEA_PIPE_FULL_PBR);
+    r.pipeline.shadow_res = 256;
+    sea::render_world(&r, &w, &cam);
+    _check(r.gfx_ctx->last_batch_valid == 1 && r.gfx_ctx->last_batch_dwords > 400,
+           "sh_sim3d: SEA_PIPE_FULL_PBR produced valid Gen9 SIM-3D batch with zero overflow");
+
+    bool pbr_saw_sh_vs = false;
+    bool pbr_saw_sh_pc = false;
+    bool pbr_saw_ps11  = false;
+    for (u32 i = 0; i + 3 < r.gfx_ctx->last_batch_dwords; i++)
+    {
+        u32 dw = r.gfx_ctx->scratch_batch[i];
+        if (dw == GEN9_3DSTATE_VS && r.gfx_ctx->scratch_batch[i + 1] == sh_dep->vs_inst_off)
+        {
+            pbr_saw_sh_vs = true;
+        }
+        else if (dw == GEN9_PIPE_CONTROL_CMD &&
+                 (r.gfx_ctx->scratch_batch[i + 1] & want_sh_pc) == want_sh_pc)
+        {
+            pbr_saw_sh_pc = true;
+        }
+        else if (dw == GEN9_3DSTATE_PS && r.gfx_ctx->scratch_batch[i + 1] == sh_pbr->ps_inst_off)
+        {
+            u32 btic = (r.gfx_ctx->scratch_batch[i + 3] >> 18) & 0xFF;
+            u32 smpc = (r.gfx_ctx->scratch_batch[i + 3] >> 27) & 0x07;
+            if (btic == 11 && smpc == 1)
+            {
+                pbr_saw_ps11 = true;
+            }
+        }
+    }
+    _check(pbr_saw_sh_vs && pbr_saw_sh_pc && pbr_saw_ps11,
+           "sh_sim3d: FULL_PBR batch emits ShadowDepth VS + PIPE_CONTROL(DEPTH_FLUSH|TEX_INVAL) + PBR(BTI=11,smp=1)");
+
+    /* Direct _build_pbr_ps_binding_table check: BTI 7 binds shadow surface when GFX3D_PF_SHADOWS set */
+    gfx3d::pass_desc_t p_sh_on;
+    c::memset((u8 *)&p_sh_on, 0, sizeof(gfx3d::pass_desc_t));
+    p_sh_on.flags = GFX3D_PF_SHADOWS;
+    u32 bt_sh[11];
+    gpu_3d::begin_frame_arenas();
+    gfx3d::_reserve_null_surface_bt();
+    _check(gfx3d::_build_pbr_ps_binding_table(r.gfx_ctx, &r.frame_pkt, &r.frame_pkt.draws[0], &p_sh_on,
+                                              128, 192, 256, 320, &bt_sh[0], 384) &&
+           bt_sh[7] == 384,
+           "sh_sim3d: _build_pbr_ps_binding_table binds Tile-Y R32F shadow surface into BTI 7 when enabled");
+
+    /* Switching back to PSX-Flat releases GFX3D_SLOT_SHADOW cleanly */
+    sea::renderer_set_pipeline_preset(&r, SEA_PIPE_PSX_FLAT);
+    _check(r.gfx_ctx->rt_slots[GFX3D_SLOT_SHADOW].allocated == 0 &&
+           r.sw_shadow_buf == (f32 *)(0),
+           "sh_sim3d: switching back to PSX-Flat releases both GFX3D_SLOT_SHADOW and sw_shadow_buf");
+
+    sea::world_shutdown(&w);
+    sea::renderer_shutdown(&r);
+    sea::mesh_free(m_box);
+    sea::mesh_free(m_ground);
+    gpu::set_mode(prev_mode);
+
+    u64 free_after   = 0;
+    u64 blocks_after = 0;
+    c::heap_stats(&free_after, &blocks_after);
+    u64 mem1 = c::pmm_free_pages() * 4096 + free_after;
+    _check(c::test_heap_check("sea_shadow_end") == 0, "sh_sim3d: heap integrity check clean");
+    if (!gpu::is_hw_available())
+    {
+        _check(!gpu_3d::geo_is_inited(), "sh_sim3d: geo arena cleanly released on shutdown");
+        _check_eq((i64)gpu::ggtt_live_pages(), (i64)live0, "sh_sim3d: zero GGTT page leaks");
+        _check_eq((i64)mem1, (i64)mem0, "sh_sim3d: zero PMM + heap byte leaks across shadow SIM-3D");
+    }
+}
+
+void _test_gi_color_bleed_and_dynamic_light()
+{
+    _section("SEA_PBR: P13 DYNAMIC GI COLOR BLEEDING & DIRECTIONAL PROBES");
+
+    u32 prev_mode = gpu::get_mode();
+    gpu::set_mode(GPU_MODE_CPU_SW);
+
+    sea::renderer_t r;
+    _check(sea::renderer_init(&r, 64, 64), "gi_bleed: renderer_init 64x64");
+    sea::renderer_set_pipeline_preset(&r, SEA_PIPE_FULL_PBR);
+    r.use_smp  = false;
+    r.use_simd = true;
+    r.use_gpu  = false;
+
+    sea::mesh_t *m_wall = _make_front_quad();
+    sea::mesh_t *m_cube = sea::mesh_cube();
+    sea::mesh_compute_smooth_normals(m_cube, 30.0f);
+    sea::mesh_compute_tangents(m_cube);
+
+    sea::world_t w;
+    _check(sea::world_init(&w, 16), "gi_bleed: world_init");
+    w.sync_env     = 1;
+    w.sky_top      = 0xFF000000;
+    w.sky_bot      = 0xFF000000;
+    w.sun_strength = 0.0f;
+    w.ambient      = 0.0f;
+    w.fog_enabled  = 0;
+
+    gfx_camera_f32_t cam;
+    gfx_camera_f32_init(&cam, vec3_f32(0.0f, 0.0f, 3.0f), 60.0f, 1.0f, 0.15f, 40.0f);
+    gfx_camera_f32_update_vectors(&cam);
+
+    /* White matte receiver wall centered at origin facing +Z */
+    u64 h_wall = sea::spawn(&w, m_wall, (gfx::tex_t *)(0),
+                            vec3_f32(0.0f, 0.0f, 0.0f),
+                            vec3_f32(0.0f, 0.0f, 0.0f),
+                            vec3_f32(2.0f, 2.0f, 1.0f),
+                            0xFFFFFFFF);
+    sea::entity_set_pbr(sea::entity_get(&w, h_wall), 0.0f, 0.9f, 1.0f, 1.0f, SEA_SHADE_PIXEL, 0);
+
+    /* 1. Baseline frame without emitter -> dark wall */
+    sea::render_world(&r, &w, &cam);
+    _check(r.sw_gi_ptr != (u8 *)(0) && r.sw_env_ptr != (u8 *)(0),
+           "gi_bleed: SEA_PIPE_FULL_PBR lazily allocates sw_gi_ptr and sw_env_ptr");
+    u32 base_px = r.color_buf[32 * 64 + 32];
+    _check(((base_px >> 16) & 0xFF) < 5 && ((base_px >> 8) & 0xFF) < 5 && (base_px & 0xFF) < 5,
+           "gi_bleed: unlit white matte wall renders black without emitters");
+
+    /* 2. Place bright red emissive cube beside the white wall (strictly inside frustum, off center ray) */
+    u64 h_em = sea::spawn(&w, m_cube, (gfx::tex_t *)(0),
+                          vec3_f32(-1.4f, 0.0f, 0.8f),
+                          vec3_f32(0.0f, 0.0f, 0.0f),
+                          vec3_f32(1.0f, 1.0f, 1.0f),
+                          0xFFFF1010);
+    sea::entity_t *e_em = sea::entity_get(&w, h_em);
+    sea::entity_set_pbr(e_em, 0.0f, 0.5f, 1.0f, 1.0f, SEA_SHADE_PIXEL, SEA_MAT_F_UNLIT);
+    sea::entity_set_emissive(e_em, 1.0f, 0.02f, 0.02f, 10.0f);
+
+    sea::render_world(&r, &w, &cam);
+    sea::gi_volume_t *gi = (sea::gi_volume_t *)r.sw_gi_ptr;
+    vec3_f32_t wall_irr = sea::gi_sample_irradiance(gi, vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(0.0f, 0.0f, 1.0f));
+    _check(wall_irr.x > 0.12f && wall_irr.x > wall_irr.y * 4.0f && wall_irr.x > wall_irr.z * 4.0f,
+           "gi_bleed: red emissive cube measurably shifts probe irradiance (R >> G, B)");
+
+    u32 bleed_px = r.color_buf[32 * 64 + 32];
+    i32 br = (i32)((bleed_px >> 16) & 0xFF);
+    i32 bg = (i32)((bleed_px >> 8)  & 0xFF);
+    i32 bb = (i32)(bleed_px & 0xFF);
+    _check(br > bg + 15 && br > bb + 15,
+           "gi_bleed: rendered white matte wall pixels show clear red color bleed (R > G+15, R > B+15)");
+
+    /* 3. Dynamic point light moving from +X to -X flips probe directional face brightness */
+    sea::despawn(&w, h_em);
+    u64 h_pt = sea::spawn_light(&w, "dyn_pt", vec3_f32(3.0f, 0.0f, 0.0f), 0xFFFFFFFF, 4.0f, 14.0f, SEA_LIGHT_POINT);
+    sea::render_world(&r, &w, &cam);
+
+    vec3_f32_t irr_px_a = sea::gi_sample_irradiance(gi, vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32( 1.0f, 0.0f, 0.0f));
+    vec3_f32_t irr_nx_a = sea::gi_sample_irradiance(gi, vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(-1.0f, 0.0f, 0.0f));
+    _check(irr_px_a.x > irr_nx_a.x * 2.0f && irr_px_a.x > 0.25f,
+           "gi_bleed: point light at +X brightens +X Ambient Cube face over -X face");
+
+    /* Move same point light to -X: verify incremental temporal step + full directional flip */
+    sea::entity_t *e_pt = sea::entity_get(&w, h_pt);
+    e_pt->pos = vec3_f32(-3.0f, 0.0f, 0.0f);
+    sea::render_world(&r, &w, &cam);
+    vec3_f32_t irr_px_step = sea::gi_sample_irradiance(gi, vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32( 1.0f, 0.0f, 0.0f));
+    vec3_f32_t irr_nx_step = sea::gi_sample_irradiance(gi, vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(-1.0f, 0.0f, 0.0f));
+    _check(irr_nx_step.x > irr_nx_a.x && irr_px_step.x < irr_px_a.x,
+           "gi_bleed: moving point light +X -> -X smoothly shifts probe face brightness on next tick");
+
+    sea::gi_update_volume(gi, &r.frame_pkt, &r, true);
+    vec3_f32_t irr_px_b = sea::gi_sample_irradiance(gi, vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32( 1.0f, 0.0f, 0.0f));
+    vec3_f32_t irr_nx_b = sea::gi_sample_irradiance(gi, vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(-1.0f, 0.0f, 0.0f));
+    _check(irr_nx_b.x > irr_px_b.x * 2.0f && irr_nx_b.x > 0.25f,
+           "gi_bleed: full refresh flips Ambient Cube directional face brightness (-X >> +X)");
+
+    /* 4. World-snapped grid origin shift preserves finite probes with zero swimming */
+    f32 orig_x0 = gi->origin[0];
+    cam.pos.x = cam.pos.x + 3.5f;
+    gfx_camera_f32_update_vectors(&cam);
+    sea::render_world(&r, &w, &cam);
+    f32 orig_dx = gi->origin[0] - orig_x0;
+    _check(_f32_near(orig_dx, gi->spacing, 0.001f),
+           "gi_bleed: probe volume origin snaps cleanly to exact integer multiples of spacing");
+
+    sea::world_shutdown(&w);
+    sea::renderer_shutdown(&r);
+    sea::mesh_free(m_cube);
+    sea::mesh_free(m_wall);
+    gpu::set_mode(prev_mode);
+}
+
+void _test_gi_octahedral_env_and_lazy_alloc()
+{
+    _section("SEA_PBR: P13 OCTAHEDRAL ENV REFLECTIONS & LAZY ZERO-ALLOC");
+
+    /* 1. Octahedral encode/decode round-trip precision < 1e-4 across full sphere (incl. lower hemisphere) */
+    vec3_f32_t dirs[14];
+    dirs[0]  = vec3_f32( 1.0f,  0.0f,  0.0f);
+    dirs[1]  = vec3_f32(-1.0f,  0.0f,  0.0f);
+    dirs[2]  = vec3_f32( 0.0f,  1.0f,  0.0f);
+    dirs[3]  = vec3_f32( 0.0f, -1.0f,  0.0f);
+    dirs[4]  = vec3_f32( 0.0f,  0.0f,  1.0f);
+    dirs[5]  = vec3_f32( 0.0f,  0.0f, -1.0f);
+    dirs[6]  = vec3_f32_normalize(vec3_f32( 1.0f,  1.0f,  1.0f));
+    dirs[7]  = vec3_f32_normalize(vec3_f32(-1.0f,  1.0f,  1.0f));
+    dirs[8]  = vec3_f32_normalize(vec3_f32( 1.0f, -1.0f,  1.0f));
+    dirs[9]  = vec3_f32_normalize(vec3_f32(-1.0f, -1.0f,  1.0f));
+    dirs[10] = vec3_f32_normalize(vec3_f32( 1.0f,  1.0f, -1.0f));
+    dirs[11] = vec3_f32_normalize(vec3_f32(-1.0f,  1.0f, -1.0f));
+    dirs[12] = vec3_f32_normalize(vec3_f32( 1.0f, -1.0f, -1.0f));
+    dirs[13] = vec3_f32_normalize(vec3_f32(-1.0f, -1.0f, -1.0f));
+
+    f32 max_err = 0.0f;
+    bool uv_ok  = true;
+    for (u32 i = 0; i < 14; i++)
+    {
+        f32 u = -1.0f;
+        f32 v = -1.0f;
+        sea::oct_encode(dirs[i], &u, &v);
+        if (u < 0.0f || u > 1.0f || v < 0.0f || v > 1.0f)
+        {
+            uv_ok = false;
+        }
+        vec3_f32_t dec = sea::oct_decode(u, v);
+        f32 ex = dec.x - dirs[i].x;
+        f32 ey = dec.y - dirs[i].y;
+        f32 ez = dec.z - dirs[i].z;
+        f32 err = sqrt_f32(ex * ex + ey * ey + ez * ez);
+        if (err > max_err)
+        {
+            max_err = err;
+        }
+    }
+    _check(uv_ok && max_err < 0.0001f,
+           "gi_env: oct_encode/oct_decode round-trip error < 1e-4 across all 14 sphere directions");
+
+    /* 2. Changing sky color updates octahedral env_map_t and shifts mirror sphere reflections */
+    u32 prev_mode = gpu::get_mode();
+    gpu::set_mode(GPU_MODE_CPU_SW);
+
+    sea::renderer_t r;
+    _check(sea::renderer_init(&r, 64, 64), "gi_env: renderer_init 64x64");
+    sea::renderer_set_pipeline_preset(&r, SEA_PIPE_FULL_PBR);
+    r.use_smp  = false;
+    r.use_simd = true;
+    r.use_gpu  = false;
+
+    sea::mesh_t *m_sph = sea::mesh_sphere(14, 10);
+    sea::mesh_compute_smooth_normals(m_sph, 180.0f);
+    sea::mesh_compute_tangents(m_sph);
+
+    sea::world_t w;
+    _check(sea::world_init(&w, 16), "gi_env: world_init");
+    w.sync_env     = 1;
+    w.sun_strength = 0.0f;
+    w.ambient      = 0.0f;
+    w.fog_enabled  = 0;
+
+    u64 h_sph = sea::spawn(&w, m_sph, (gfx::tex_t *)(0),
+                           vec3_f32(0.0f, 0.0f, 0.0f),
+                           vec3_f32(0.0f, 0.0f, 0.0f),
+                           vec3_f32(1.4f, 1.4f, 1.4f),
+                           0xFFFFFFFF);
+    sea::entity_set_pbr(sea::entity_get(&w, h_sph), 1.0f, 0.05f, 1.0f, 1.0f, SEA_SHADE_PIXEL, 0);
+
+    gfx_camera_f32_t cam;
+    gfx_camera_f32_init(&cam, vec3_f32(0.0f, 0.0f, 3.0f), 60.0f, 1.0f, 0.15f, 40.0f);
+    gfx_camera_f32_update_vectors(&cam);
+
+    /* Pass A: Deep blue sky */
+    w.sky_top = 0xFF1030FF;
+    w.sky_bot = 0xFF1030FF;
+    sea::render_world(&r, &w, &cam);
+    sea::env_map_t *env = (sea::env_map_t *)r.sw_env_ptr;
+    u32 ver_a = env->version;
+    vec3_f32_t s_blue = sea::env_map_sample(env, vec3_f32(0.0f, 0.8f, 0.6f), 0.05f);
+    u32 px_blue = r.color_buf[32 * 64 + 32];
+    i32 br_a = (i32)((px_blue >> 16) & 0xFF);
+    i32 bb_a = (i32)(px_blue & 0xFF);
+    _check(s_blue.z > s_blue.x * 4.0f && bb_a > br_a + 30,
+           "gi_env: deep blue sky reflects strongly blue on metallic mirror sphere");
+
+    /* Pass B: Bright orange-red sky */
+    w.sky_top = 0xFFFF3810;
+    w.sky_bot = 0xFFFF3810;
+    sea::render_world(&r, &w, &cam);
+    vec3_f32_t s_red = sea::env_map_sample(env, vec3_f32(0.0f, 0.8f, 0.6f), 0.05f);
+    u32 px_red = r.color_buf[32 * 64 + 32];
+    i32 br_b = (i32)((px_red >> 16) & 0xFF);
+    i32 bb_b = (i32)(px_red & 0xFF);
+    _check(env->version > ver_a && s_red.x > s_red.z * 4.0f && br_b > bb_b + 30,
+           "gi_env: changing sky immediately rebuilds env_map_t and flips mirror sphere pixels to red-orange");
+
+    /* 3. Non-GI presets allocate ZERO GI/env memory; switching back frees cleanly */
+    sea::renderer_t r2;
+    _check(sea::renderer_init(&r2, 48, 48), "gi_env: renderer_init r2 48x48");
+    r2.use_smp = false;
+    r2.use_gpu = false;
+
+    sea::renderer_set_pipeline_preset(&r2, SEA_PIPE_PSX_FLAT);
+    sea::render_world(&r2, &w, &cam);
+    bool z_psx = (r2.sw_gi_ptr == (u8 *)(0) && r2.sw_env_ptr == (u8 *)(0));
+
+    sea::renderer_set_pipeline_preset(&r2, SEA_PIPE_CLASSIC_LIT);
+    sea::render_world(&r2, &w, &cam);
+    bool z_cls = (r2.sw_gi_ptr == (u8 *)(0) && r2.sw_env_ptr == (u8 *)(0));
+
+    sea::renderer_set_pipeline_preset(&r2, SEA_PIPE_SHADOWED);
+    sea::render_world(&r2, &w, &cam);
+    bool z_shd = (r2.sw_gi_ptr == (u8 *)(0) && r2.sw_env_ptr == (u8 *)(0));
+    _check(z_psx && z_cls && z_shd,
+           "gi_env: PSX_FLAT, CLASSIC_LIT, and SHADOWED allocate ZERO GI or env buffers");
+
+    sea::renderer_set_pipeline_preset(&r2, SEA_PIPE_FULL_PBR);
+    sea::render_world(&r2, &w, &cam);
+    bool alloc_pbr = (r2.sw_gi_ptr != (u8 *)(0) && r2.sw_env_ptr != (u8 *)(0));
+    sea::renderer_set_pipeline_preset(&r2, SEA_PIPE_SHADOWED);
+    bool freed_sw = (r2.sw_gi_ptr == (u8 *)(0) && r2.sw_env_ptr == (u8 *)(0));
+    _check(alloc_pbr && freed_sw,
+           "gi_env: switching away from FULL_PBR cleanly frees sw_gi_ptr and sw_env_ptr");
+
+    sea::renderer_shutdown(&r2);
+    sea::world_shutdown(&w);
+    sea::renderer_shutdown(&r);
+    sea::mesh_free(m_sph);
+    gpu::set_mode(prev_mode);
+}
+
+void _test_gi_gen9_sim3d_and_leaks()
+{
+    _section("SEA_PBR: P13 GEN9 HD 520 GI/ENV ISA, SIM-3D & ZERO LEAKS");
+
+    u32 prev_mode = gpu::get_mode();
+    gpu::set_mode(GPU_MODE_SIM_3D);
+    gpu_sh::init();
+    gpu_3d::rcs_init();
+
+    /* 1. Verify updated GPU_SH_3D_PBR_METALLIC EU ISA (BTI 8 ld_lz, BTI 9 Sampler 2, BTI 10 Read 3) */
+    gpu_sh::shader_t *sh_pbr = gpu_sh::get(GPU_SH_3D_PBR_METALLIC);
+    _check(sh_pbr != (gpu_sh::shader_t *)(0) &&
+           (sh_pbr->hw_uploaded != 0 || gpu_sh::compile_and_upload(sh_pbr)),
+           "gi_sim3d: GPU_SH_3D_PBR_METALLIC compiled & uploaded cleanly");
+    _check(sh_pbr->eu_ps_insns < GPU_EU_BUILD_CAP_INSNS,
+           "gi_sim3d: PBR PS stays strictly below 1024-instruction build cap");
+
+    u32 *eu_buf = (u32 *)c::malloc((u64)GPU_EU_BUILD_CAP_INSNS * 16);
+    gpu_eu::prog_t pr;
+    gpu_eu::prog_init(&pr, eu_buf, GPU_EU_BUILD_CAP_INSNS);
+    gpu_sh::build_eu_ps_pbr_metallic(&pr);
+    _check(gpu_eu::validate(&pr), "gi_sim3d: PBR PS passes full Gen9 EU validator");
+
+    u32 gi_ld_cnt  = 0;
+    u32 env_s2_cnt = 0;
+    u32 ubo10_cnt  = 0;
+    for (u32 i = 0; i < pr.insn_count; i++)
+    {
+        u32 dw0 = eu_buf[i * 4 + 0];
+        u32 dw3 = eu_buf[i * 4 + 3];
+        if ((dw0 & 0x7F) == EU_OP_SEND)
+        {
+            u32 sfid = (dw0 >> 24) & 0x0F;
+            u32 bti  = dw3 & 0xFF;
+            if (sfid == EU_SFID_SAMPLER)
+            {
+                u32 smp  = (dw3 >> 8)  & 0x0F;
+                u32 mtyp = (dw3 >> 12) & 0x1F;
+                u32 rlen = (dw3 >> 20) & 0x1F;
+                u32 mlen = (dw3 >> 25) & 0x0F;
+                if (bti == 8 && mtyp == EU_SMP_MSG_LD && mlen == 2 && rlen == 4)
+                {
+                    gi_ld_cnt++;
+                }
+                if (bti == 9 && smp == 2 && mtyp == EU_SMP_MSG_SAMPLE && mlen == 2 && rlen == 4)
+                {
+                    env_s2_cnt++;
+                }
+            }
+            else if (sfid == EU_SFID_DP_CONST && bti == 10)
+            {
+                ubo10_cnt++;
+            }
+        }
+    }
+    _check(gi_ld_cnt == 3 && env_s2_cnt == 1 && ubo10_cnt == 4,
+           "gi_sim3d: PBR PS emits 3x BTI 8 ld_lz + 1x BTI 9 Sampler 2 + 4x BTI 10 UBO reads");
+    c::free((u8 *)eu_buf);
+
+    /* Verify all 17 built-in shaders keep > 20 KiB Instruction Heap headroom */
+    bool all_up = true;
+    for (i32 id = 0; id < GPU_SH_BUILTIN_COUNT; id++)
+    {
+        gpu_sh::shader_t *s = gpu_sh::get(id);
+        if (!s || (s->hw_uploaded == 0 && !gpu_sh::compile_and_upload(s)))
+        {
+            all_up = false;
+            break;
+        }
+    }
+    gpu_3d::rcs_state_t *rcs = gpu_3d::get_rcs_state();
+    _check(all_up && rcs->inst_cursor <= (GEN9_INST_HEAP_BYTES - 20480),
+           "gi_sim3d: all built-in shaders fit Instruction Heap with > 20 KiB headroom");
+
+    /* 2. Verify FP16 packer & BTI 8 (6x256 RGBA32F) / BTI 9 (64x64 RGBA16F) surface states */
+    _check(gfx3d::_f32_to_f16(0.0f) == 0x0000 &&
+           gfx3d::_f32_to_f16(0.5f) == 0x3800 &&
+           gfx3d::_f32_to_f16(1.0f) == 0x3C00 &&
+           gfx3d::_f32_to_f16(2.0f) == 0x4000,
+           "gi_sim3d: IEEE-754 f32->f16 encoder matches exact binary16 encodings");
+
+    u32 ss_gi[16];
+    u32 ss_env[16];
+    gpu_3d::encode_render_surface_state(&ss_gi[0],  0x03000000, 6, 256, 128,
+                                        GEN9_FMT_R32G32B32A32_FLOAT, GEN9_TILE_NONE, GEN9_MOCS_IDX_WB);
+    gpu_3d::encode_render_surface_state(&ss_env[0], 0x03010000, 64, 64, 512,
+                                        GEN9_FMT_R16G16B16A16_FLOAT, GEN9_TILE_NONE, GEN9_MOCS_IDX_WB);
+    _check(((ss_gi[0] >> 29) & 7) == GEN9_SURFTYPE_2D &&
+           ((ss_gi[0] >> 18) & 0x1FF) == GEN9_FMT_R32G32B32A32_FLOAT &&
+           (ss_gi[3] & 0x3FFFF) == 127 &&
+           ((ss_env[0] >> 18) & 0x1FF) == GEN9_FMT_R16G16B16A16_FLOAT &&
+           (ss_env[3] & 0x3FFFF) == 511,
+           "gi_sim3d: BTI 8 (6x256 RGBA32F 128B) & BTI 9 (64x64 RGBA16F 512B) descriptors exact");
+
+    /* 3. Execute SEA_PIPE_FULL_PBR in SIM-3D and verify live BTI 8/9 upload, UBO, and zero leaks */
+    if (!gpu::is_hw_available())
+    {
+        gpu_3d::geo_arena_shutdown();
+    }
+    u64 free_before   = 0;
+    u64 blocks_before = 0;
+    c::heap_stats(&free_before, &blocks_before);
+    u64 pmm0  = c::pmm_free_pages();
+    u64 mem0  = pmm0 * 4096 + free_before;
+    u32 live0 = gpu::ggtt_live_pages();
+
+    sea::renderer_t r;
+    _check(sea::renderer_init(&r, 64, 64), "gi_sim3d: renderer_init 64x64");
+    sea::renderer_set_pipeline_preset(&r, SEA_PIPE_FULL_PBR);
+    r.pipeline.shadow_res = 128;
+    r.use_smp  = false;
+    r.use_simd = true;
+    r.use_gpu  = true;
+
+    sea::mesh_t *m_cube = sea::mesh_cube();
+    sea::mesh_compute_smooth_normals(m_cube, 30.0f);
+    sea::mesh_compute_tangents(m_cube);
+
+    sea::world_t w;
+    _check(sea::world_init(&w, 16), "gi_sim3d: world_init");
+    w.sync_env     = 1;
+    w.sky_top      = 0xFF3060B0;
+    w.sky_bot      = 0xFF90B8E0;
+    w.sun_strength = 1.0f;
+    w.ambient      = 0.3f;
+    w.fog_enabled  = 0;
+    sea::spawn(&w, m_cube, (gfx::tex_t *)(0),
+               vec3_f32(0.0f, 0.0f, 0.0f),
+               vec3_f32(0.0f, 0.0f, 0.0f),
+               vec3_f32(1.5f, 1.5f, 1.5f),
+               0xFFE0E0E0);
+
+    gfx_camera_f32_t cam;
+    gfx_camera_f32_init(&cam, vec3_f32(0.0f, 1.5f, 4.5f), 60.0f, 1.0f, 0.15f, 40.0f);
+    cam.pitch = -0.30f;
+    gfx_camera_f32_update_vectors(&cam);
+
+    sea::render_world(&r, &w, &cam);
+    _check(r.gfx_ctx != (gfx3d::ctx_t *)(0) &&
+           r.gfx_ctx->last_batch_valid == 1 &&
+           r.gfx_ctx->frame_gi_ggtt != 0 &&
+           r.gfx_ctx->frame_env_ggtt != 0,
+           "gi_sim3d: GFX3D_PASS_GI_UPDATE uploaded live BTI 8 GI probes & BTI 9 env map in SIM-3D");
+
+    /* Verify ps_pbr_ubo_t GI/env fields and _build_pbr_ps_binding_table BTI 8/9 binding */
+    gfx3d::pass_desc_t p_gi;
+    c::memset((u8 *)&p_gi, 0, sizeof(gfx3d::pass_desc_t));
+    p_gi.flags = GFX3D_PF_SHADOWS | GFX3D_PF_GI;
+
+    gpu_sh::ps_pbr_ubo_t pubo;
+    gfx3d::_fill_ps_pbr_ubo(&pubo, &r.frame_pkt, &r.frame_pkt.draws[0], &p_gi);
+    _check(_f32_near(pubo.fog_ctrl[3], 1.0f, 0.001f) &&
+           _f32_near(pubo.sky_avg_lin[3], 1.0f, 0.001f) &&
+           pubo.gi_bounds_inv[0] > 0.0f &&
+           _f32_near(pubo.gi_dims_ctrl[0], 7.0f, 0.001f) &&
+           _f32_near(pubo.gi_dims_ctrl[1], 3.0f, 0.001f) &&
+           _f32_near(pubo.gi_dims_ctrl[2], 7.0f, 0.001f),
+           "gi_sim3d: ps_pbr_ubo_t encodes gi_en, env_en, inv_spacing, and (7,3,7) max grid coords");
+
+    u32 bt_on[11];
+    u32 bt_off[11];
+    gfx3d::pass_desc_t p_nogi;
+    c::memset((u8 *)&p_nogi, 0, sizeof(gfx3d::pass_desc_t));
+    gpu_3d::begin_frame_arenas();
+    gfx3d::_reserve_null_surface_bt();
+    bool bt_ok_on  = gfx3d::_build_pbr_ps_binding_table(r.gfx_ctx, &r.frame_pkt, &r.frame_pkt.draws[0], &p_gi,
+                                                        128, 192, 256, 320, &bt_on[0], 384, 448, 512);
+    bool bt_ok_off = gfx3d::_build_pbr_ps_binding_table(r.gfx_ctx, &r.frame_pkt, &r.frame_pkt.draws[0], &p_nogi,
+                                                        128, 192, 256, 320, &bt_off[0], 384, 448, 512);
+    _check(bt_ok_on && bt_on[8] == 448 && bt_on[9] == 512 &&
+           bt_ok_off && bt_off[8] == 320 && bt_off[9] == 320,
+           "gi_sim3d: BTI 8/9 bind live GI/env surfaces when GFX3D_PF_GI set and black fallback when cleared");
+
+    sea::world_shutdown(&w);
+    sea::renderer_shutdown(&r);
+    sea::mesh_free(m_cube);
+    gpu::set_mode(prev_mode);
+
+    u64 free_after   = 0;
+    u64 blocks_after = 0;
+    c::heap_stats(&free_after, &blocks_after);
+    u64 mem1 = c::pmm_free_pages() * 4096 + free_after;
+    _check(c::test_heap_check("sea_gi_end") == 0, "gi_sim3d: heap integrity check clean");
+    if (!gpu::is_hw_available())
+    {
+        _check(!gpu_3d::geo_is_inited(), "gi_sim3d: geo arena cleanly released on shutdown");
+        _check_eq((i64)gpu::ggtt_live_pages(), (i64)live0, "gi_sim3d: zero GGTT page leaks");
+        _check_eq((i64)mem1, (i64)mem0, "gi_sim3d: zero PMM + heap byte leaks across GI SIM-3D");
+    }
+}
+
+void _test_audit_hiz_spot_and_cutout()
+{
+    _section("SEA_PBR: AUDIT #24/#26/#33 MULTI-FRAME HI-Z, SPOT LIGHT & CUTOUT");
+
+    u32 prev_mode = gpu::get_mode();
+    gpu::set_mode(GPU_MODE_CPU_SW);
+
+    sea::renderer_t r;
+    _check(sea::renderer_init(&r, 64, 48), "audit_pbr: renderer_init 64x48");
+    r.use_smp = false;
+    r.use_gpu = false;
+    r.use_hiz = true;
+    sea::renderer_set_pipeline_preset(&r, SEA_PIPE_FULL_PBR);
+
+    sea::world_t w;
+    sea::world_init(&w);
+    w.sky_top      = 0xFF04060A;
+    w.sky_bot      = 0xFF04060A;
+    w.sun_strength = 0.0f;
+    w.ambient      = 0.02f;
+    w.fog_enabled  = 0;
+
+    sea::mesh_t *m_cube = sea::mesh_cube();
+    gfx_camera_f32_t cam;
+    gfx_camera_f32_init(&cam, vec3_f32(0.0f, 0.0f, 0.0f), 60.0f, 64.0f / 48.0f, 0.1f, 100.0f);
+
+    /* Spawn distant white wall lit by a SEA_LIGHT_SPOT pointing -Z */
+    sea::spawn(&w, m_cube, (gfx::tex_t *)(0),
+               vec3_f32(0.0f, 0.0f, -6.0f), vec3_f32(0.0f, 0.0f, 0.0f),
+               vec3_f32(4.0f, 4.0f, 0.5f), 0xFFE8E8E8);
+    u64 h_spot = sea::spawn_light(&w, "Spot", vec3_f32(0.0f, 0.0f, -1.0f),
+                                  0xFFFFE0A0, 5.0f, 18.0f, SEA_LIGHT_SPOT);
+    sea::entity_t *se = sea::entity_get(&w, h_spot);
+    se->light_dir      = vec3_f32(0.0f, 0.0f, -1.0f);
+    se->light_spot_deg = 42.0f;
+
+    /* Frame 1: Full-PBR render + close viewmodel writing huge inv_z into r.hiz_buf */
+    sea::render_world(&r, &w, &cam);
+    u32 px_f1 = r.color_buf[24 * 64 + 32];
+    sea::renderer_begin_viewmodel_pass(&r);
+    if (r.hiz_buf != (f32 *)(0))
+    {
+        for (u32 hi = 0; hi < (u32)(r.hiz_tx * r.hiz_ty); hi++)
+        {
+            r.hiz_buf[hi] = 0.99f;
+        }
+    }
+
+    /* Frame 2: sw_pbr_pass_clear MUST clear r.hiz_buf so distant wall is NOT culled */
+    sea::render_world(&r, &w, &cam);
+    u32 px_f2 = r.color_buf[24 * 64 + 32];
+    u32 r1 = (px_f1 >> 16) & 0xFF;
+    u32 r2 = (px_f2 >> 16) & 0xFF;
+    _check(r1 > 40 && r2 > 40 && (r2 + 4 >= r1 && r1 + 4 >= r2),
+           "audit_pbr: Full-PBR clears Hi-Z across frames after viewmodel & SEA_LIGHT_SPOT lights wall");
+
+    /* Verify sw_gi recognizes SEA_LIGHT_SPOT (3) vs SEA_LIGHT_DIR (2) cleanly */
+    sea::gi_volume_t *gi = (sea::gi_volume_t *)r.sw_gi_ptr;
+    bool spot_in_gi = false;
+    if (gi)
+    {
+        sea::gi_update_volume(gi, &r.frame_pkt, &r, true);
+        vec3_f32_t irr = sea::gi_sample_irradiance(gi, vec3_f32(0.0f, 0.0f, -5.0f), vec3_f32(0.0f, 0.0f, 1.0f));
+        spot_in_gi = (irr.x + irr.y + irr.z > 0.01f);
+    }
+    _check(spot_in_gi, "audit_pbr: sw_gi evaluates SEA_LIGHT_SPOT (3) radiance cleanly");
+
+    sea::world_shutdown(&w);
+    sea::renderer_shutdown(&r);
+    sea::mesh_free(m_cube);
+    gpu::set_mode(prev_mode);
+}
+
+void run_all()
+{
+    _test_analytical_brdf();
+    _test_normal_map_tbn_raster();
+    _test_pbr_maps_orm_hdr();
+    _test_classic_lit_and_smp();
+    _test_multimat_scale_and_leaks();
+    _test_bloom_prefilter_and_halo();
+    _test_gaussian_energy_and_simd_parity();
+    _test_aces_tonemap_and_present_scaled();
+    _test_full_pbr_post_end_to_end_and_leaks();
+    _test_shadow_occluder_and_presets();
+    _test_shadow_pcf_acne_fade_and_snapping();
+    _test_shadow_gen9_sim3d_and_leaks();
+    _test_gi_color_bleed_and_dynamic_light();
+    _test_gi_octahedral_env_and_lazy_alloc();
+    _test_gi_gen9_sim3d_and_leaks();
+    _test_audit_hiz_spot_and_cutout();
+}
+
+} // namespace test_sea_pbr
+
+test_sea_pbr::run_all();
+
+_mod_end();

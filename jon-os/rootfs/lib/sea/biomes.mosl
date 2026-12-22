@@ -1,0 +1,880 @@
+/*************************************************************************************//*
+/
+/  Sea 3D Infinite Biome Generator, Macro Road Grid & 35m Seamless Interior Streamer
+/   - Data-driven biome registry (up to SEA_BIOME_MAX = 16) resolved deterministically
+/     via (temperature, moisture, weirdness) + distance-from-origin ramp + origin mask
+/   - Continuous macro highway/road grid with smooth shoulder blending & zero chunk seams
+/   - Integrates directly with sea/procgen.mosl, sea/terrain.mosl, and sea/chunks.mosl
+/   - Rebase-aware heightfield physics hook (stays synced across endless origin rebases)
+/   - Fixed-capacity 35m/44m hysteresis seamless interior prop streamer (0 heap churn)
+/   - 100% genre-agnostic Layer 1 engine module; zero game-specific lore or IDs
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_SEA_BIOMES
+#define MOSL_SEA_BIOMES
+
+#include "/lib/c/all.mosl"
+#include "/lib/math.mosl"
+#include "/lib/gfx/color.mosl"
+#include "/lib/sea/procgen.mosl"
+#include "/lib/sea/terrain.mosl"
+#include "/lib/sea/chunks.mosl"
+
+#define SEA_BIOME_MAX           16
+#define SEA_INTERIOR_MAX        64
+#define SEA_INTERIOR_MAX_PROPS  32
+
+namespace sea
+{
+
+struct biome_def_t
+{
+    u32 id;
+    u8  name[32];
+    f32 height_scale;
+    f32 height_bias;
+    f32 roughness;
+    f32 temp_min;
+    f32 temp_max;
+    f32 moist_min;
+    f32 moist_max;
+    f32 weird_min;
+    f32 weird_max;
+    f32 min_origin_dist;
+    u32 ground_col_a;
+    u32 ground_col_b;
+    u32 fog_col;
+    f32 fog_start;
+    f32 fog_end;
+    f32 prop_density;
+    f32 poi_chance;
+    u32 palette_preset_id;
+};
+
+struct biome_sample_t
+{
+    u32 primary_id;
+    u32 secondary_id;
+    f32 blend_t;          /* 0.0 = pure primary, up to 0.5 at boundary */
+    f32 temperature;      /* 0..1 */
+    f32 moisture;         /* 0..1 */
+    f32 weirdness;        /* 0..1 */
+    f32 dist_from_origin; /* meters */
+};
+
+struct interior_vol_t
+{
+    u8         active;
+    u8         loaded;        /* 1 when interior props are currently spawned */
+    u16        building_kind;
+    i32        cx;
+    i32        cz;
+    u32        local_id;
+    vec3_f32_t center;        /* global world coords (immutable across origin rebases) */
+    vec3_f32_t half_extents;
+    f32        yaw;
+    u64        prop_ents[SEA_INTERIOR_MAX_PROPS];
+    u32        prop_count;
+};
+
+struct biome_world_t
+{
+    u64            seed;
+    biome_def_t    defs[SEA_BIOME_MAX];
+    u32            def_count;
+    u32            origin_biome_id;
+    f32            origin_safe_radius;   /* default 96.0f */
+    f32            weird_dist_scale;     /* default 600.0f */
+    f32            climate_freq;         /* default 0.0022f */
+    f32            highway_spacing;      /* default 192.0f */
+    f32            highway_half_w;       /* default 5.5f */
+    f32            highway_blend_w;      /* default 7.0f */
+    f32            highway_base_y;       /* default 0.5f */
+    f32            interior_load_dist;   /* default 35.0f */
+    f32            interior_unload_dist; /* default 44.0f (hysteresis!) */
+    u32            interiors_loaded;
+    u32            interiors_registered;
+    interior_vol_t interiors[SEA_INTERIOR_MAX];
+    u8            *on_spawn_interior_fn; /* void fn(u8 *ctx, sea::interior_spawn_arg_t *a) */
+    u8            *on_spawn_chunk_fn;    /* void fn(u8 *ctx, sea::biome_chunk_arg_t *a) */
+    u8            *cb_ctx;
+    terrain_t     *bound_terrain;
+    chunk_mgr_t   *bound_chunks;
+    u64            terrain_tex_h;
+};
+
+struct interior_spawn_arg_t
+{
+    biome_world_t  *bw;
+    world_t        *world;
+    interior_vol_t *vol;
+    vec3_f32_t      local_center;
+    u64             seed;
+};
+
+struct biome_chunk_arg_t
+{
+    biome_world_t *bw;
+    chunk_mgr_t   *mgr;
+    chunk_slot_t  *slot;
+    terrain_t     *terrain;
+    world_t       *world;
+    i32            cx;
+    i32            cz;
+    u32            biome_id;
+    u64            chunk_seed;
+};
+
+/* ---- Lifecycle & Registry ---- */
+
+//# Initialize a deterministic biome world with default highway & 35m/44m interior LOD settings.
+void biomes_init(biome_world_t *bw, u64 seed)
+{
+    if (!bw)
+    {
+        return;
+    }
+    c::memset((u8 *)bw, 0, sizeof(biome_world_t));
+    bw->seed                 = (seed != 0) ? seed : 0x5EA1B10E12345678;
+    bw->origin_biome_id      = 0;
+    bw->origin_safe_radius   = 96.0f;
+    bw->weird_dist_scale     = 600.0f;
+    bw->climate_freq         = 0.0022f;
+    bw->highway_spacing      = 192.0f;
+    bw->highway_half_w       = 5.5f;
+    bw->highway_blend_w      = 7.0f;
+    bw->highway_base_y       = 0.5f;
+    bw->interior_load_dist   = 35.0f;
+    bw->interior_unload_dist = 44.0f;
+}
+
+//# Build a clean default biome_def_t ready for registration.
+biome_def_t biome_def_default(u32 id, u8 *name)
+{
+    biome_def_t d;
+    c::memset((u8 *)&d, 0, sizeof(biome_def_t));
+    d.id           = id;
+    if (name && name[0] != 0)
+    {
+        c::strncpy(&d.name[0], name, 31);
+    }
+    d.height_scale = 4.0f;
+    d.height_bias  = 0.5f;
+    d.roughness    = 1.0f;
+    d.temp_min     = 0.0f;
+    d.temp_max     = 1.0f;
+    d.moist_min    = 0.0f;
+    d.moist_max    = 1.0f;
+    d.weird_min    = 0.0f;
+    d.weird_max    = 1.0f;
+    d.ground_col_a = gfx_rgb(138, 174, 118);
+    d.ground_col_b = gfx_rgb(186, 202, 146);
+    d.fog_col      = gfx_rgb(168, 204, 230);
+    d.fog_start    = 28.0f;
+    d.fog_end      = 96.0f;
+    d.prop_density = 0.5f;
+    d.poi_chance   = 0.25f;
+    return d;
+}
+
+//# Register a biome_def_t (up to SEA_BIOME_MAX = 16); first biome becomes default origin biome.
+bool biomes_register(biome_world_t *bw, biome_def_t *def)
+{
+    if (!bw || !def || bw->def_count >= SEA_BIOME_MAX)
+    {
+        return false;
+    }
+    if (bw->def_count == 0)
+    {
+        bw->origin_biome_id = def->id;
+    }
+    bw->defs[bw->def_count++] = *def;
+    return true;
+}
+
+//# Look up a registered biome_def_t by its logical id, or NULL if absent.
+biome_def_t *biomes_get_def(biome_world_t *bw, u32 biome_id)
+{
+    if (!bw)
+    {
+        return (biome_def_t *)(0);
+    }
+    for (u32 i = 0; i < bw->def_count; i++)
+    {
+        if (bw->defs[i].id == biome_id)
+        {
+            return &bw->defs[i];
+        }
+    }
+    if (bw->def_count > 0)
+    {
+        return &bw->defs[0];
+    }
+    return (biome_def_t *)(0);
+}
+
+//# Bind optional chunk-populate and interior-populate callbacks + shared user context.
+void biomes_set_callbacks(biome_world_t *bw, u8 *on_spawn_chunk_fn, u8 *on_spawn_interior_fn, u8 *cb_ctx)
+{
+    if (!bw)
+    {
+        return;
+    }
+    bw->on_spawn_chunk_fn    = on_spawn_chunk_fn;
+    bw->on_spawn_interior_fn = on_spawn_interior_fn;
+    bw->cb_ctx               = cb_ctx;
+}
+
+/* ---- Deterministic Climate, Biome & Road Sampling ---- */
+
+f32 _biome_axis_dist(f32 v, f32 lo, f32 hi)
+{
+    if (v < lo)
+    {
+        return lo - v;
+    }
+    if (v > hi)
+    {
+        return v - hi;
+    }
+    return 0.0f;
+}
+
+//# Sample full deterministic biome state (primary/secondary IDs, blend factor, climate, weirdness) at global (wx, wz).
+void biomes_sample(biome_world_t *bw, f32 wx, f32 wz, biome_sample_t *out)
+{
+    if (!out)
+    {
+        return;
+    }
+    c::memset((u8 *)out, 0, sizeof(biome_sample_t));
+    if (!bw || bw->def_count == 0)
+    {
+        return;
+    }
+
+    f32 freq = (bw->climate_freq > 0.00005f) ? bw->climate_freq : 0.0022f;
+    f32 dist = sqrt_f32(wx * wx + wz * wz);
+
+    f32 temp  = clamp_f32(fbm_2d(bw->seed ^ 0x1111222233334444, wx * freq, wz * freq, 3) * 0.5f + 0.5f, 0.0f, 1.0f);
+    f32 moist = clamp_f32(fbm_2d(bw->seed ^ 0x5555666677778888, wx * freq + 17.3f, wz * freq - 11.7f, 3) * 0.5f + 0.5f, 0.0f, 1.0f);
+    f32 wbase = clamp_f32(fbm_2d(bw->seed ^ 0x9999AAAABBBBCCCC, wx * (freq * 1.4f), wz * (freq * 1.4f), 2) * 0.5f + 0.5f, 0.0f, 1.0f);
+
+    f32 wscale = (bw->weird_dist_scale > 32.0f) ? bw->weird_dist_scale : 600.0f;
+    f32 weird  = clamp_f32(wbase * 0.62f + (dist / wscale) * 0.55f, 0.0f, 1.0f);
+
+    out->temperature      = temp;
+    out->moisture         = moist;
+    out->weirdness        = weird;
+    out->dist_from_origin = dist;
+
+    /* Find best and 2nd-best biome outside origin mask */
+    u32 best_idx   = 0;
+    u32 second_idx = 0;
+    f32 best_d     = 1.0e9f;
+    f32 second_d   = 1.0e9f;
+
+    for (u32 i = 0; i < bw->def_count; i++)
+    {
+        biome_def_t *bd = &bw->defs[i];
+        if (dist < bd->min_origin_dist)
+        {
+            continue;
+        }
+        f32 dt = _biome_axis_dist(temp,  bd->temp_min,  bd->temp_max);
+        f32 dm = _biome_axis_dist(moist, bd->moist_min, bd->moist_max);
+        f32 dw = _biome_axis_dist(weird, bd->weird_min, bd->weird_max);
+
+        /* Box distance + subtle center-pull so overlapping ranges resolve smoothly */
+        f32 ct = (bd->temp_min  + bd->temp_max)  * 0.5f - temp;
+        f32 cm = (bd->moist_min + bd->moist_max) * 0.5f - moist;
+        f32 cw = (bd->weird_min + bd->weird_max) * 0.5f - weird;
+
+        f32 score = (dt * dt + dm * dm + dw * dw) + (ct * ct + cm * cm + cw * cw) * 0.12f;
+        if (score < best_d)
+        {
+            second_d   = best_d;
+            second_idx = best_idx;
+            best_d     = score;
+            best_idx   = i;
+        }
+        else if (score < second_d)
+        {
+            second_d   = score;
+            second_idx = i;
+        }
+    }
+
+    u32 p_id = bw->defs[best_idx].id;
+    u32 s_id = bw->defs[second_idx].id;
+    f32 bt   = 0.0f;
+
+    if (second_idx != best_idx && second_d < 1.0e8f)
+    {
+        f32 margin = sqrt_f32(second_d) - sqrt_f32(best_d);
+        if (margin < 0.14f)
+        {
+            bt = clamp_f32((0.14f - margin) / 0.28f, 0.0f, 0.5f);
+        }
+    }
+
+    /* Origin Safe Radius Mask: guarantees predictable calm starting zone around (0, 0) */
+    if (bw->origin_safe_radius > 1.0f)
+    {
+        f32 safe_r  = bw->origin_safe_radius;
+        f32 blend_r = safe_r * 0.28f;
+        if (blend_r < 8.0f)
+        {
+            blend_r = 8.0f;
+        }
+        if (dist <= safe_r - blend_r)
+        {
+            p_id = bw->origin_biome_id;
+            s_id = bw->origin_biome_id;
+            bt   = 0.0f;
+        }
+        else if (dist < safe_r + blend_r)
+        {
+            f32 u = clamp_f32((dist - (safe_r - blend_r)) / (2.0f * blend_r), 0.0f, 1.0f);
+            f32 sm = u * u * (3.0f - 2.0f * u);
+            if (sm < 0.5f)
+            {
+                s_id = p_id;
+                p_id = bw->origin_biome_id;
+                bt   = sm;
+            }
+            else
+            {
+                s_id = bw->origin_biome_id;
+                bt   = 1.0f - sm;
+            }
+        }
+    }
+
+    out->primary_id   = p_id;
+    out->secondary_id = s_id;
+    out->blend_t      = bt;
+}
+
+//# Sample deterministic primary biome ID at global world (wx, wz).
+u32 biomes_sample_id(biome_world_t *bw, f32 wx, f32 wz)
+{
+    biome_sample_t bs;
+    biomes_sample(bw, wx, wz, &bs);
+    return bs.primary_id;
+}
+
+f32 _biome_grid_line_dist(f32 coord, f32 spacing)
+{
+    f32 cell = floor_f32(coord / spacing + 0.5f);
+    return abs_f32(coord - cell * spacing);
+}
+
+//# Evaluate continuous macro highway/road mask in [0..1] (1.0 = flat asphalt roadbed) and target road_y.
+f32 biomes_road_mask(biome_world_t *bw, f32 wx, f32 wz, f32 *out_road_y = (f32 *)(0))
+{
+    if (!bw || bw->highway_spacing <= 1.0f || bw->highway_half_w <= 0.0f)
+    {
+        if (out_road_y)
+        {
+            *out_road_y = 0.0f;
+        }
+        return 0.0f;
+    }
+
+    /* Gentle highway meander damped cleanly to 0 around origin so starter roads align straight */
+    f32 dist   = sqrt_f32(wx * wx + wz * wz);
+    f32 m_damp = clamp_f32((dist - 72.0f) / 64.0f, 0.0f, 1.0f);
+    f32 mx     = wx + sin_f32(wz * 0.0045f) * 14.0f * m_damp;
+    f32 mz     = wz + cos_f32(wx * 0.0045f) * 14.0f * m_damp;
+
+    f32 dx = _biome_grid_line_dist(mx, bw->highway_spacing);
+    f32 dz = _biome_grid_line_dist(mz, bw->highway_spacing);
+    f32 d  = (dx < dz) ? dx : dz;
+
+    if (out_road_y)
+    {
+        *out_road_y = bw->highway_base_y + (sin_f32(wx * 0.0055f) + cos_f32(wz * 0.0055f)) * 0.45f * m_damp;
+    }
+
+    if (d <= bw->highway_half_w)
+    {
+        return 1.0f;
+    }
+    f32 bw_s = (bw->highway_blend_w > 0.1f) ? bw->highway_blend_w : 6.0f;
+    if (d < bw->highway_half_w + bw_s)
+    {
+        f32 u = clamp_f32((d - bw->highway_half_w) / bw_s, 0.0f, 1.0f);
+        return 1.0f - (u * u * (3.0f - 2.0f * u));
+    }
+    return 0.0f;
+}
+
+/* ---- Terrain Flattening Callback & Biome-Tinted Chunk Mesh Builder ---- */
+
+void _biomes_terrain_flatten_cb(u8 *ctx_raw, terrain_flatten_query_t *fq)
+{
+    biome_world_t *bw = (biome_world_t *)ctx_raw;
+    if (!bw || !fq || bw->def_count == 0)
+    {
+        return;
+    }
+
+    biome_sample_t bs;
+    biomes_sample(bw, fq->x, fq->z, &bs);
+    biome_def_t *b0 = biomes_get_def(bw, bs.primary_id);
+    biome_def_t *b1 = biomes_get_def(bw, bs.secondary_id);
+    if (!b0)
+    {
+        return;
+    }
+
+    f32 t_scale = (bw->bound_terrain && bw->bound_terrain->scale > 0.0001f) ? bw->bound_terrain->scale : 0.02f;
+    f32 n_base  = fbm_2d(bw->seed ^ 0x3333444455556666, fq->x * t_scale, fq->z * t_scale, 3);
+    f32 n_ridge = ridged_fbm_2d(bw->seed ^ 0x777788889999AAAA, fq->x * (t_scale * 0.7f), fq->z * (t_scale * 0.7f), 2);
+
+    f32 h0 = b0->height_bias + (n_base * 0.75f + (n_ridge - 0.35f) * 0.45f * b0->roughness) * b0->height_scale;
+    f32 h  = h0;
+    if (b1 && b1 != b0 && bs.blend_t > 0.001f)
+    {
+        f32 h1 = b1->height_bias + (n_base * 0.75f + (n_ridge - 0.35f) * 0.45f * b1->roughness) * b1->height_scale;
+        h = h0 + (h1 - h0) * bs.blend_t;
+    }
+
+    /* Smoothly flatten along macro highway grid (continuous across all chunk edges!) */
+    f32 road_y = bw->highway_base_y;
+    f32 road_m = biomes_road_mask(bw, fq->x, fq->z, &road_y);
+    if (road_m > 0.001f)
+    {
+        h = h + (road_y - h) * road_m;
+    }
+
+    fq->out_h      = h;
+    fq->out_weight = 1.0f;
+}
+
+//# Install biome elevation & macro highway flattening cleanly onto terrain_t.
+void biomes_bind_terrain(biome_world_t *bw, terrain_t *t)
+{
+    if (!bw || !t)
+    {
+        return;
+    }
+    bw->bound_terrain = t;
+    terrain_set_flatten_callback(t, (u8 *)&_biomes_terrain_flatten_cb, (u8 *)bw);
+}
+
+void _biomes_phys_height_cb(u8 *ctx_raw, height_query_t *q)
+{
+    biome_world_t *bw = (biome_world_t *)ctx_raw;
+    if (!bw || !bw->bound_terrain || !q)
+    {
+        return;
+    }
+    f32 ox = bw->bound_chunks ? bw->bound_chunks->origin_offset.x : 0.0f;
+    f32 oz = bw->bound_chunks ? bw->bound_chunks->origin_offset.z : 0.0f;
+    f32 gx = q->x + ox;
+    f32 gz = q->z + oz;
+    q->out_y      = terrain_height_at(bw->bound_terrain, gx, gz);
+    q->out_normal = terrain_normal_at(bw->bound_terrain, gx, gz, 0.35f);
+    q->hit        = 1;
+}
+
+//# Bind rebase-aware heightfield physics so grounded walking stays aligned across endless origin rebases.
+void biomes_bind_physics(biome_world_t *bw, terrain_t *t, chunk_mgr_t *cm, phys_world_t *pw)
+{
+    if (!bw || !t || !pw)
+    {
+        return;
+    }
+    bw->bound_terrain = t;
+    bw->bound_chunks  = cm;
+    phys_set_heightfield(pw, (u8 *)&_biomes_phys_height_cb, (u8 *)bw);
+}
+
+//# Build a seam-free biome- and road-tinted heightfield chunk mesh for chunk (cx, cz).
+mesh_t *biomes_build_chunk_mesh(biome_world_t *bw, terrain_t *t, i32 cx, i32 cz, f32 uv_scale = 0.25f)
+{
+    if (!bw || !t)
+    {
+        return (mesh_t *)(0);
+    }
+
+    i32 n    = t->grid_res;
+    f32 step = t->chunk_size / (f32)n;
+    f32 wx0  = (f32)cx * t->chunk_size;
+    f32 wz0  = (f32)cz * t->chunk_size;
+
+    mesh_t *m = mesh_new((u32)(n * n * 2));
+    if (!m)
+    {
+        return (mesh_t *)(0);
+    }
+
+    i32 row_w = n + 1;
+    f32 *heights = (f32 *)c::malloc((u64)(row_w * row_w) * 4);
+    if (!heights)
+    {
+        mesh_free(m);
+        return (mesh_t *)(0);
+    }
+
+    for (i32 gz = 0; gz <= n; gz++)
+    {
+        f32 wz = wz0 + (f32)gz * step;
+        for (i32 gx = 0; gx <= n; gx++)
+        {
+            f32 wx = wx0 + (f32)gx * step;
+            heights[gz * row_w + gx] = terrain_height_at(t, wx, wz);
+        }
+    }
+
+    u32 road_asph   = gfx_rgb(76, 80, 88);
+    u32 road_stripe = gfx_rgb(228, 198, 96);
+
+    for (i32 gz = 0; gz < n; gz++)
+    {
+        f32 lz0 = (f32)gz * step;
+        f32 lz1 = lz0 + step;
+        f32 v0  = (f32)gz * uv_scale;
+        f32 v1  = (f32)(gz + 1) * uv_scale;
+        f32 cwz = wz0 + lz0 + step * 0.5f;
+
+        for (i32 gx = 0; gx < n; gx++)
+        {
+            f32 lx0 = (f32)gx * step;
+            f32 lx1 = lx0 + step;
+            f32 u0  = (f32)gx * uv_scale;
+            f32 u1  = (f32)(gx + 1) * uv_scale;
+            f32 cwx = wx0 + lx0 + step * 0.5f;
+
+            f32 h00 = heights[gz * row_w + gx];
+            f32 h10 = heights[gz * row_w + (gx + 1)];
+            f32 h01 = heights[(gz + 1) * row_w + gx];
+            f32 h11 = heights[(gz + 1) * row_w + (gx + 1)];
+
+            vec3_f32_t p00 = vec3_f32(lx0, h00, lz0);
+            vec3_f32_t p10 = vec3_f32(lx1, h10, lz0);
+            vec3_f32_t p01 = vec3_f32(lx0, h01, lz1);
+            vec3_f32_t p11 = vec3_f32(lx1, h11, lz1);
+
+            biome_sample_t bs;
+            biomes_sample(bw, cwx, cwz, &bs);
+            biome_def_t *b0 = biomes_get_def(bw, bs.primary_id);
+            biome_def_t *b1 = biomes_get_def(bw, bs.secondary_id);
+
+            u32 col = gfx_rgb(168, 188, 146);
+            if (b0)
+            {
+                f32 grain = value_noise_2d(bw->seed ^ 0xCAFEBABE12345678, cwx * 0.11f, cwz * 0.11f);
+                u32 c0 = gfx_color_lerp_256(b0->ground_col_a, b0->ground_col_b, (u32)(grain * 256.0f));
+                col = c0;
+                if (b1 && b1 != b0 && bs.blend_t > 0.01f)
+                {
+                    u32 c1 = gfx_color_lerp_256(b1->ground_col_a, b1->ground_col_b, (u32)(grain * 256.0f));
+                    col = gfx_color_lerp_256(c0, c1, (u32)(bs.blend_t * 256.0f));
+                }
+            }
+
+            /* Tint asphalt roadbed & subtle center-line stripe cleanly */
+            f32 rm = biomes_road_mask(bw, cwx, cwz, (f32 *)(0));
+            if (rm > 0.65f)
+            {
+                f32 dist   = sqrt_f32(cwx * cwx + cwz * cwz);
+                f32 m_damp = clamp_f32((dist - 72.0f) / 64.0f, 0.0f, 1.0f);
+                f32 dx = _biome_grid_line_dist(cwx + sin_f32(cwz * 0.0045f) * 14.0f * m_damp, bw->highway_spacing);
+                f32 dz = _biome_grid_line_dist(cwz + cos_f32(cwx * 0.0045f) * 14.0f * m_damp, bw->highway_spacing);
+                bool center_dash = ((dx < 0.75f && (((i32)floor_f32(cwz * 0.18f) & 1) == 0)) ||
+                                    (dz < 0.75f && (((i32)floor_f32(cwx * 0.18f) & 1) == 0)));
+                col = center_dash ? road_stripe : road_asph;
+            }
+            else if (rm > 0.15f)
+            {
+                u32 t256 = (u32)(clamp_f32((rm - 0.15f) / 0.50f, 0.0f, 1.0f) * 200.0f);
+                col = gfx_color_lerp_256(col, road_asph, t256);
+            }
+
+            mesh_push_tri_col(m, p01, p11, p10, vec2_f32(u0, v1), vec2_f32(u1, v1), vec2_f32(u1, v0), col);
+            mesh_push_tri_col(m, p01, p10, p00, vec2_f32(u0, v1), vec2_f32(u1, v0), vec2_f32(u0, v0), col);
+        }
+    }
+
+    c::free((u8 *)heights);
+    return m;
+}
+
+/* ---- 35m / 44m Hysteresis Seamless Interior Volume Streamer ---- */
+
+//# Register a seamless interior volume for chunk (cx, cz); returns slot pointer or NULL if full.
+interior_vol_t *biomes_register_interior(biome_world_t *bw, i32 cx, i32 cz, u32 local_id,
+                                         u16 building_kind, vec3_f32_t global_center,
+                                         vec3_f32_t half_extents, f32 yaw = 0.0f)
+{
+    if (!bw)
+    {
+        return (interior_vol_t *)(0);
+    }
+
+    /* Idempotent check for existing (cx, cz, local_id) */
+    interior_vol_t *free_sl = (interior_vol_t *)(0);
+    for (u32 i = 0; i < SEA_INTERIOR_MAX; i++)
+    {
+        interior_vol_t *iv = &bw->interiors[i];
+        if (iv->active != 0)
+        {
+            if (iv->cx == cx && iv->cz == cz && iv->local_id == local_id)
+            {
+                return iv;
+            }
+        }
+        else if (!free_sl)
+        {
+            free_sl = iv;
+        }
+    }
+
+    if (!free_sl)
+    {
+        return (interior_vol_t *)(0);
+    }
+
+    c::memset((u8 *)free_sl, 0, sizeof(interior_vol_t));
+    free_sl->active        = 1;
+    free_sl->loaded        = 0;
+    free_sl->building_kind = building_kind;
+    free_sl->cx            = cx;
+    free_sl->cz            = cz;
+    free_sl->local_id      = local_id;
+    free_sl->center        = global_center;
+    free_sl->half_extents  = half_extents;
+    free_sl->yaw           = yaw;
+    bw->interiors_registered++;
+    return free_sl;
+}
+
+//# Track an interior prop entity handle inside vol's fixed-capacity array (zero malloc!).
+bool interior_track_prop(interior_vol_t *vol, u64 ent_h)
+{
+    if (!vol || ent_h == 0 || vol->prop_count >= SEA_INTERIOR_MAX_PROPS)
+    {
+        return false;
+    }
+    vol->prop_ents[vol->prop_count++] = ent_h;
+    return true;
+}
+
+//# Despawn all currently loaded interior prop entities for one interior volume.
+void biomes_despawn_interior_props(biome_world_t *bw, world_t *w, interior_vol_t *vol)
+{
+    if (!bw || !vol)
+    {
+        return;
+    }
+    if (w)
+    {
+        for (u32 i = 0; i < vol->prop_count && i < SEA_INTERIOR_MAX_PROPS; i++)
+        {
+            if (vol->prop_ents[i] != 0)
+            {
+                despawn(w, vol->prop_ents[i]);
+                vol->prop_ents[i] = 0;
+            }
+        }
+    }
+    vol->prop_count = 0;
+    if (vol->loaded != 0)
+    {
+        vol->loaded = 0;
+        if (bw->interiors_loaded > 0)
+        {
+            bw->interiors_loaded--;
+        }
+    }
+}
+
+//# Unload & remove all interior volumes belonging to chunk (cx, cz) (zero entity/slot leaks).
+void biomes_unload_chunk_interiors(biome_world_t *bw, world_t *w, i32 cx, i32 cz)
+{
+    if (!bw)
+    {
+        return;
+    }
+    for (u32 i = 0; i < SEA_INTERIOR_MAX; i++)
+    {
+        interior_vol_t *iv = &bw->interiors[i];
+        if (iv->active != 0 && iv->cx == cx && iv->cz == cz)
+        {
+            biomes_despawn_interior_props(bw, w, iv);
+            iv->active = 0;
+            if (bw->interiors_registered > 0)
+            {
+                bw->interiors_registered--;
+            }
+        }
+    }
+}
+
+//# Update distance-culled seamless interior props (< load_dist loads, > unload_dist unloads with hysteresis).
+//# Pass player_global_pos in global coords and origin_offset from chunk_mgr_t (default 0).
+//# Returns live count of currently loaded interiors.
+u32 biomes_update_interiors(biome_world_t *bw, world_t *w, vec3_f32_t player_global_pos,
+                            vec3_f32_t origin_offset = vec3_f32(0.0f, 0.0f, 0.0f))
+{
+    if (!bw || !w)
+    {
+        return 0;
+    }
+
+    f32 load_d   = (bw->interior_load_dist > 1.0f) ? bw->interior_load_dist : 35.0f;
+    f32 unload_d = (bw->interior_unload_dist > load_d + 1.0f) ? bw->interior_unload_dist : (load_d + 9.0f);
+    f32 load_sq  = load_d * load_d;
+    f32 unl_sq   = unload_d * unload_d;
+
+    for (u32 i = 0; i < SEA_INTERIOR_MAX; i++)
+    {
+        interior_vol_t *iv = &bw->interiors[i];
+        if (iv->active == 0)
+        {
+            continue;
+        }
+
+        f32 dx  = player_global_pos.x - iv->center.x;
+        f32 dz  = player_global_pos.z - iv->center.z;
+        f32 dsq = dx * dx + dz * dz;
+
+        if (iv->loaded == 0 && dsq <= load_sq)
+        {
+            iv->loaded     = 1;
+            iv->prop_count = 0;
+            bw->interiors_loaded++;
+
+            if (bw->on_spawn_interior_fn)
+            {
+                interior_spawn_arg_t arg;
+                arg.bw           = bw;
+                arg.world        = w;
+                arg.vol          = iv;
+                arg.local_center = vec3_f32_sub(iv->center, origin_offset);
+                arg.seed         = hash_coord(bw->seed, iv->cx, iv->cz, (u64)iv->local_id ^ 0x1A2B3C4D);
+                u8 *fn           = bw->on_spawn_interior_fn;
+                (*fn)(bw->cb_ctx, &arg);
+            }
+        }
+        else if (iv->loaded != 0 && dsq >= unl_sq)
+        {
+            biomes_despawn_interior_props(bw, w, iv);
+        }
+    }
+
+    return bw->interiors_loaded;
+}
+
+//# Despawn all loaded interior props and reset all registered interior volumes cleanly.
+void biomes_shutdown(biome_world_t *bw, world_t *w = (world_t *)(0))
+{
+    if (!bw)
+    {
+        return;
+    }
+    for (u32 i = 0; i < SEA_INTERIOR_MAX; i++)
+    {
+        interior_vol_t *iv = &bw->interiors[i];
+        if (iv->active != 0)
+        {
+            biomes_despawn_interior_props(bw, w, iv);
+            iv->active = 0;
+        }
+    }
+    bw->interiors_loaded     = 0;
+    bw->interiors_registered = 0;
+}
+
+/* ---- Automatic Chunk Manager Integration ---- */
+
+void _biomes_chunk_on_load(u8 *ctx_raw, chunk_event_t *ev)
+{
+    biome_world_t *bw = (biome_world_t *)ctx_raw;
+    if (!bw || !ev || !ev->world || !ev->slot || !ev->mgr)
+    {
+        return;
+    }
+
+    u32 bid = biomes_sample_id(bw,
+                               ((f32)ev->cx + 0.5f) * ev->mgr->chunk_size,
+                               ((f32)ev->cz + 0.5f) * ev->mgr->chunk_size);
+
+    /* Build seam-free biome-tinted terrain mesh & attach to chunk slot for auto-cleanup */
+    if (bw->bound_terrain && ev->world->assets)
+    {
+        mesh_t *tm = biomes_build_chunk_mesh(bw, bw->bound_terrain, ev->cx, ev->cz, 0.25f);
+        if (tm)
+        {
+            u8 mname[48];
+            c::snprintf(&mname[0], 48, "bchunk_%d_%d", (i64)ev->cx, (i64)ev->cz);
+            u64 mh = assets_push_mesh(ev->world->assets, &mname[0], tm);
+            if (mh != 0)
+            {
+                ev->slot->mesh_h = mh;
+                vec3_f32_t gpos = vec3_f32((f32)ev->cx * ev->mgr->chunk_size, 0.0f, (f32)ev->cz * ev->mgr->chunk_size);
+                vec3_f32_t lpos = chunks_global_to_local(ev->mgr, gpos);
+                u64 eh = spawn_asset(ev->world, mh, bw->terrain_tex_h,
+                                     lpos, vec3_f32(0.0f, 0.0f, 0.0f),
+                                     vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+                entity_t *te = entity_get(ev->world, eh);
+                if (te)
+                {
+                    te->specular = 0.0f;
+                }
+                ev->slot->terrain_ent_h = eh;
+            }
+            else
+            {
+                mesh_free(tm);
+            }
+        }
+    }
+
+    if (bw->on_spawn_chunk_fn)
+    {
+        biome_chunk_arg_t carg;
+        carg.bw         = bw;
+        carg.mgr        = ev->mgr;
+        carg.slot       = ev->slot;
+        carg.terrain    = bw->bound_terrain;
+        carg.world      = ev->world;
+        carg.cx         = ev->cx;
+        carg.cz         = ev->cz;
+        carg.biome_id   = bid;
+        carg.chunk_seed = hash_coord(bw->seed, ev->cx, ev->cz, 0x7F4A7C15);
+        u8 *fn          = bw->on_spawn_chunk_fn;
+        (*fn)(bw->cb_ctx, &carg);
+    }
+}
+
+void _biomes_chunk_on_unload(u8 *ctx_raw, chunk_event_t *ev)
+{
+    biome_world_t *bw = (biome_world_t *)ctx_raw;
+    if (!bw || !ev)
+    {
+        return;
+    }
+    biomes_unload_chunk_interiors(bw, ev->world, ev->cx, ev->cz);
+}
+
+//# Bind biome_world_t directly onto chunk_mgr_t (auto builds biome terrain & auto unloads chunk interiors).
+void biomes_bind_chunks(biome_world_t *bw, chunk_mgr_t *cm, terrain_t *t, u64 terrain_tex_h = 0)
+{
+    if (!bw || !cm)
+    {
+        return;
+    }
+    bw->bound_chunks  = cm;
+    bw->bound_terrain = t;
+    bw->terrain_tex_h = terrain_tex_h;
+    chunks_set_callbacks(cm, (u8 *)&_biomes_chunk_on_load, (u8 *)&_biomes_chunk_on_unload, (u8 *)bw);
+}
+
+} // namespace sea
+
+#endif

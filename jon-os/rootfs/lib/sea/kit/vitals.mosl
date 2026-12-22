@@ -1,0 +1,448 @@
+/*************************************************************************************//*
+/
+/  Sea 3D Survival Kit — Generic Vitals, Dual-Edged Bands, Timed Buffs & Status Flags
+/   - Data-driven vital_def_t registry (up to KIT_VITAL_MAX = 8 named meters)
+/   - Passive drain/regen, activity scaling, and zero-threshold cascade drain
+/   - Dual-edged threshold query vitals_band() -> LOW / NORMAL / HIGH
+/   - Up to KIT_BUFF_MAX = 8 timed rate modifiers + persistent & buff-driven status flags
+/   - Versioned binary round-trip persistence directly into sea::save_doc_t blobs
+/   - 100% genre-agnostic Layer 2 kit; zero game-specific strings or IDs
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_SEA_KIT_VITALS
+#define MOSL_SEA_KIT_VITALS
+
+#include "/lib/c/all.mosl"
+#include "/lib/math.mosl"
+#include "/lib/sea/save_io.mosl"
+
+#define KIT_VITAL_MAX         8
+#define KIT_BUFF_MAX          8
+#define KIT_VITAL_NONE        255
+
+#define KIT_BAND_LOW          0
+#define KIT_BAND_NORMAL       1
+#define KIT_BAND_HIGH         2
+
+#define KIT_STAT_BLEEDING     0x0001
+#define KIT_STAT_EXHAUSTED    0x0002
+#define KIT_STAT_WIRED        0x0004
+#define KIT_STAT_WELL_FED     0x0008
+#define KIT_STAT_HYPOTHERMIC  0x0010
+#define KIT_STAT_POISONED     0x0020
+#define KIT_STAT_STAGGERED    0x0040
+#define KIT_STAT_USER_BASE    0x0100
+
+#define KIT_VIT_BLOB_MAGIC    0x4B564954
+#define KIT_VIT_BLOB_VER      1
+
+namespace sea
+{
+
+struct vital_def_t
+{
+    u32 id;
+    u8  name[24];
+    f32 min_val;
+    f32 max_val;
+    f32 default_val;
+    f32 drain_per_sec;
+    f32 activity_mult;
+    f32 low_thresh;
+    f32 high_thresh;
+    u32 zero_damage_vital;
+    f32 zero_damage_rate;
+};
+
+struct kit_buff_t
+{
+    u8  active;
+    u8  vital_idx;
+    u16 _pad;
+    u32 tag;
+    u32 status_bit;
+    f32 rate_delta;
+    f32 remaining_sec;
+};
+
+struct kit_vitals_t
+{
+    vital_def_t defs[KIT_VITAL_MAX];
+    u32         def_count;
+    f32         values[KIT_VITAL_MAX];
+    kit_buff_t  buffs[KIT_BUFF_MAX];
+    u32         manual_flags;
+    u32         status_flags;
+};
+
+struct _kit_vitals_save_t
+{
+    u32        magic;
+    u32        version;
+    u32        def_count;
+    u32        manual_flags;
+    u32        status_flags;
+    f32        values[KIT_VITAL_MAX];
+    kit_buff_t buffs[KIT_BUFF_MAX];
+};
+
+/* ---- Internal Helpers ---- */
+
+void _kit_vitals_sync_flags(kit_vitals_t *v)
+{
+    u32 flags = v->manual_flags;
+    for (u32 i = 0; i < KIT_BUFF_MAX; i++)
+    {
+        if (v->buffs[i].active != 0 && v->buffs[i].remaining_sec > 0.0f)
+        {
+            flags = flags | v->buffs[i].status_bit;
+        }
+    }
+    v->status_flags = flags;
+}
+
+/* ---- Lifecycle & Registry ---- */
+
+//# Initialize an empty vitals container.
+void vitals_init(kit_vitals_t *v)
+{
+    if (!v)
+    {
+        return;
+    }
+    c::memset((u8 *)v, 0, sizeof(kit_vitals_t));
+}
+
+//# Register a vital meter definition; returns its index (0..7) or -1 if full.
+i32 vitals_register(kit_vitals_t *v, vital_def_t *def)
+{
+    if (!v || !def || v->def_count >= KIT_VITAL_MAX)
+    {
+        return -1;
+    }
+    vital_def_t clean = *def;
+    if (clean.max_val <= clean.min_val)
+    {
+        clean.max_val = clean.min_val + 100.0f;
+    }
+    if (clean.name[0] == 0)
+    {
+        _copy_str_n(&clean.name[0], 24, "Vital");
+    }
+    clean.default_val = clamp_f32(clean.default_val, clean.min_val, clean.max_val);
+
+    u32 idx = v->def_count;
+    v->defs[idx]   = clean;
+    v->values[idx] = clean.default_val;
+    v->def_count++;
+    return (i32)idx;
+}
+
+//# Reset all registered vitals to their default values and clear buffs/flags.
+void vitals_reset_defaults(kit_vitals_t *v)
+{
+    if (!v)
+    {
+        return;
+    }
+    for (u32 i = 0; i < v->def_count; i++)
+    {
+        v->values[i] = v->defs[i].default_val;
+    }
+    c::memset((u8 *)&v->buffs[0], 0, sizeof(kit_buff_t) * KIT_BUFF_MAX);
+    v->manual_flags = 0;
+    v->status_flags = 0;
+}
+
+/* ---- Meter Access & Dual-Edged Band Queries ---- */
+
+//# Get current value of vital idx (0.0f if out of range).
+f32 vitals_get(kit_vitals_t *v, u32 idx)
+{
+    if (!v || idx >= v->def_count)
+    {
+        return 0.0f;
+    }
+    return v->values[idx];
+}
+
+//# Set vital idx clamped to its [min_val, max_val] bounds.
+void vitals_set(kit_vitals_t *v, u32 idx, f32 val)
+{
+    if (!v || idx >= v->def_count)
+    {
+        return;
+    }
+    v->values[idx] = clamp_f32(val, v->defs[idx].min_val, v->defs[idx].max_val);
+}
+
+//# Add delta to vital idx clamped to its [min_val, max_val] bounds.
+void vitals_add(kit_vitals_t *v, u32 idx, f32 delta)
+{
+    if (!v || idx >= v->def_count)
+    {
+        return;
+    }
+    vitals_set(v, idx, v->values[idx] + delta);
+}
+
+//# Query dual-edged threshold band: KIT_BAND_LOW (< low), KIT_BAND_HIGH (>= high), else NORMAL.
+u32 vitals_band(kit_vitals_t *v, u32 idx)
+{
+    if (!v || idx >= v->def_count)
+    {
+        return KIT_BAND_NORMAL;
+    }
+    f32 cur = v->values[idx];
+    if (cur < v->defs[idx].low_thresh)
+    {
+        return KIT_BAND_LOW;
+    }
+    if (cur >= v->defs[idx].high_thresh)
+    {
+        return KIT_BAND_HIGH;
+    }
+    return KIT_BAND_NORMAL;
+}
+
+/* ---- Timed Buffs & Status Flags ---- */
+
+//# Add or refresh a timed buff/debuff affecting vital_idx; returns true on success.
+bool vitals_add_buff(kit_vitals_t *v, u32 tag, u32 vital_idx, f32 rate_delta,
+                     f32 duration_sec, u32 status_bit = 0)
+{
+    if (!v || duration_sec <= 0.0f)
+    {
+        return false;
+    }
+    if (vital_idx >= v->def_count && vital_idx != KIT_VITAL_NONE)
+    {
+        return false;
+    }
+
+    /* Refresh matching (tag, vital_idx) slot first */
+    i32 free_slot = -1;
+    for (u32 i = 0; i < KIT_BUFF_MAX; i++)
+    {
+        if (v->buffs[i].active != 0 && v->buffs[i].tag == tag &&
+            v->buffs[i].vital_idx == (u8)vital_idx)
+        {
+            v->buffs[i].rate_delta    = rate_delta;
+            v->buffs[i].remaining_sec = duration_sec;
+            v->buffs[i].status_bit    = status_bit;
+            _kit_vitals_sync_flags(v);
+            return true;
+        }
+        if (v->buffs[i].active == 0 && free_slot < 0)
+        {
+            free_slot = (i32)i;
+        }
+    }
+
+    if (free_slot < 0)
+    {
+        return false;
+    }
+    kit_buff_t *b = &v->buffs[free_slot];
+    b->active        = 1;
+    b->vital_idx     = (u8)vital_idx;
+    b->tag           = tag;
+    b->status_bit    = status_bit;
+    b->rate_delta    = rate_delta;
+    b->remaining_sec = duration_sec;
+    _kit_vitals_sync_flags(v);
+    return true;
+}
+
+//# Remove all active buffs matching tag.
+void vitals_remove_buff_tag(kit_vitals_t *v, u32 tag)
+{
+    if (!v)
+    {
+        return;
+    }
+    for (u32 i = 0; i < KIT_BUFF_MAX; i++)
+    {
+        if (v->buffs[i].active != 0 && v->buffs[i].tag == tag)
+        {
+            c::memset((u8 *)&v->buffs[i], 0, sizeof(kit_buff_t));
+        }
+    }
+    _kit_vitals_sync_flags(v);
+}
+
+//# Return true if any active buff matches tag.
+bool vitals_has_buff(kit_vitals_t *v, u32 tag)
+{
+    if (!v)
+    {
+        return false;
+    }
+    for (u32 i = 0; i < KIT_BUFF_MAX; i++)
+    {
+        if (v->buffs[i].active != 0 && v->buffs[i].tag == tag)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+//# Set or clear a persistent manual status flag bit (e.g. KIT_STAT_BLEEDING).
+void vitals_set_flag(kit_vitals_t *v, u32 flag_bit, bool on)
+{
+    if (!v)
+    {
+        return;
+    }
+    if (on)
+    {
+        v->manual_flags = v->manual_flags | flag_bit;
+    }
+    else
+    {
+        v->manual_flags = v->manual_flags & ~flag_bit;
+    }
+    _kit_vitals_sync_flags(v);
+}
+
+//# Return true if flag_bit is active (either manually set or granted by an active buff).
+bool vitals_has_flag(kit_vitals_t *v, u32 flag_bit)
+{
+    if (!v)
+    {
+        return false;
+    }
+    return ((v->status_flags & flag_bit) != 0);
+}
+
+/* ---- Simulation Tick ---- */
+
+//# Advance all vitals, zero-threshold cascades, and timed buffs by dt_sec.
+void vitals_update(kit_vitals_t *v, f32 dt_sec, f32 activity_scale = 1.0f)
+{
+    if (!v || dt_sec <= 0.0f)
+    {
+        return;
+    }
+    if (activity_scale < 0.0f)
+    {
+        activity_scale = 0.0f;
+    }
+
+    /* 1. Passive & activity drain/regen */
+    for (u32 i = 0; i < v->def_count; i++)
+    {
+        vital_def_t *d = &v->defs[i];
+        f32 drain = d->drain_per_sec + d->activity_mult * activity_scale;
+        if (drain != 0.0f)
+        {
+            v->values[i] = clamp_f32(v->values[i] - drain * dt_sec, d->min_val, d->max_val);
+        }
+    }
+
+    /* 2. Zero-threshold cascade drain (e.g. starvation/dehydration damaging primary vital) */
+    for (u32 i = 0; i < v->def_count; i++)
+    {
+        vital_def_t *d = &v->defs[i];
+        if (d->zero_damage_vital < v->def_count && d->zero_damage_rate > 0.0f)
+        {
+            if (v->values[i] <= d->min_val + EPSILON_F32)
+            {
+                u32 tv = d->zero_damage_vital;
+                v->values[tv] = clamp_f32(v->values[tv] - d->zero_damage_rate * dt_sec,
+                                          v->defs[tv].min_val, v->defs[tv].max_val);
+            }
+        }
+    }
+
+    /* 3. Timed buff/debuff ticks and clean expiration */
+    for (u32 i = 0; i < KIT_BUFF_MAX; i++)
+    {
+        kit_buff_t *b = &v->buffs[i];
+        if (b->active == 0)
+        {
+            continue;
+        }
+        f32 step = (dt_sec < b->remaining_sec) ? dt_sec : b->remaining_sec;
+        if (b->vital_idx < v->def_count && b->rate_delta != 0.0f)
+        {
+            u32 vi = (u32)b->vital_idx;
+            v->values[vi] = clamp_f32(v->values[vi] + b->rate_delta * step,
+                                      v->defs[vi].min_val, v->defs[vi].max_val);
+        }
+        b->remaining_sec = b->remaining_sec - dt_sec;
+        if (b->remaining_sec <= 0.0f)
+        {
+            c::memset((u8 *)b, 0, sizeof(kit_buff_t));
+        }
+    }
+
+    _kit_vitals_sync_flags(v);
+}
+
+/* ---- save_doc_t Binary Blob Round-Trip ---- */
+
+//# Serialize kit_vitals_t runtime state (values, buffs, flags) into sea::save_doc_t.
+bool vitals_save_blob(kit_vitals_t *v, save_doc_t *doc, u8 *blob_name = "kit_vitals")
+{
+    if (!v || !doc || !blob_name || blob_name[0] == 0)
+    {
+        return false;
+    }
+    _kit_vitals_save_t rec;
+    c::memset((u8 *)&rec, 0, sizeof(_kit_vitals_save_t));
+    rec.magic        = KIT_VIT_BLOB_MAGIC;
+    rec.version      = KIT_VIT_BLOB_VER;
+    rec.def_count    = v->def_count;
+    rec.manual_flags = v->manual_flags;
+    rec.status_flags = v->status_flags;
+    for (u32 i = 0; i < KIT_VITAL_MAX; i++)
+    {
+        rec.values[i] = v->values[i];
+    }
+    for (u32 i = 0; i < KIT_BUFF_MAX; i++)
+    {
+        rec.buffs[i] = v->buffs[i];
+    }
+    return save_set_blob(doc, blob_name, (u8 *)&rec, (u32)sizeof(_kit_vitals_save_t));
+}
+
+//# Restore kit_vitals_t runtime state from sea::save_doc_t (defs must be registered first).
+bool vitals_load_blob(kit_vitals_t *v, save_doc_t *doc, u8 *blob_name = "kit_vitals")
+{
+    if (!v || !doc || !blob_name || blob_name[0] == 0)
+    {
+        return false;
+    }
+    u32 bsz = 0;
+    u8 *raw = save_get_blob(doc, blob_name, &bsz);
+    if (!raw || bsz != (u32)sizeof(_kit_vitals_save_t))
+    {
+        return false;
+    }
+    _kit_vitals_save_t rec;
+    c::memcpy((u8 *)&rec, raw, sizeof(_kit_vitals_save_t));
+    if (rec.magic != KIT_VIT_BLOB_MAGIC || rec.version != KIT_VIT_BLOB_VER)
+    {
+        return false;
+    }
+
+    u32 cnt = (rec.def_count < v->def_count) ? rec.def_count : v->def_count;
+    for (u32 i = 0; i < cnt; i++)
+    {
+        vitals_set(v, i, rec.values[i]);
+    }
+    for (u32 i = 0; i < KIT_BUFF_MAX; i++)
+    {
+        v->buffs[i] = rec.buffs[i];
+    }
+    v->manual_flags = rec.manual_flags;
+    _kit_vitals_sync_flags(v);
+    return true;
+}
+
+} // namespace sea
+
+#endif

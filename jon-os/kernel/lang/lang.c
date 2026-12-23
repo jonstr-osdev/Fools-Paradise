@@ -23,6 +23,7 @@
 /* Root hash table -- types + keywords, allocated from kernel boot heap.
    Per-task tables chain to this via parent pointer. */
 static hash_table_t *_root_ht = (0);
+static hash_table_t *_base_ht = (0);
 
 /* JIT abort -- setjmp/longjmp target for Ctrl+Shift+C in non-debug paths */
 jmp_buf_t    g_jit_abort_buf;
@@ -482,7 +483,7 @@ void lang_init(void)
     {
         return;
     }
-    _root_ht = hash_table_new(256, (0));
+    _root_ht = hash_table_new(1024, (0));
     type_init(_root_ht);
     keyword_init(_root_ht);
 }
@@ -490,6 +491,35 @@ void lang_init(void)
 hash_table_t *lang_get_root_ht(void)
 {
     return _root_ht;
+}
+
+void lang_set_base_ht(hash_table_t *ht)
+{
+    _base_ht = ht;
+}
+
+hash_table_t *lang_get_base_ht(void)
+{
+    if (_base_ht)
+    {
+        return _base_ht;
+    }
+    task_t *fool = task_find(1u);
+    if (fool && fool->ht)
+    {
+        return fool->ht;
+    }
+    return _root_ht;
+}
+
+hash_table_t *lang_get_task_ht(void)
+{
+    task_t *t = task_current();
+    if (t && t->ht)
+    {
+        return t->ht;
+    }
+    return lang_get_base_ht();
 }
 
 /* ==================================================================== */
@@ -592,6 +622,297 @@ compiler_ctx_t *compiler_ctx_new_for_task(void *target_task, char *source,
 compiler_ctx_t *compiler_ctx_new(char *source, u32 flags, char *filename)
 {
     return compiler_ctx_new_for_task(task_current(), source, flags, filename);
+}
+
+/* ==================================================================== */
+/* Unloadable JIT Module Arena (jit_module_t)                           */
+/* ==================================================================== */
+
+#define JIT_MODULE_INIT_CODE_SIZE  (256u * 1024u)
+
+struct jit_module {
+    heap_t               heap;
+    code_heap_t          code_heap;
+    hash_table_t        *ht;
+    retired_code_node_t *retired_code;
+    struct jit_module   *next;
+    struct jit_module   *prev;
+    uint32_t             owner_task_id;
+    uint32_t             flags;
+    char                 name[64];
+    char                 last_err[256];
+};
+
+static jit_module_t *_g_jit_mod_head = (0);
+static yield_lock_t  _g_jit_mod_lock = { 0 };
+
+compiler_ctx_t *compiler_ctx_new_for_module(jit_module_t *mod, char *source,
+                                            u32 flags, char *filename)
+{
+    if (!mod || !mod->ht)
+    {
+        return (0);
+    }
+
+    compiler_ctx_t *cc = (compiler_ctx_t *)calloc(1, sizeof(compiler_ctx_t));
+    if (!cc)
+    {
+        return (0);
+    }
+
+    if (source && (u8)source[0] == 0xEF && (u8)source[1] == 0xBB
+        && (u8)source[2] == 0xBF)
+    {
+        source += 3;
+    }
+
+    cc->flags = flags;
+    cc->target_task = task_current();
+    cc->target_module = mod;
+    cc->global_syms = mod->ht;
+
+    cc->ic_head.next = &cc->ic_head;
+    cc->ic_head.prev = &cc->ic_head;
+
+    cc->src = source;
+    cc->pos = source;
+    cc->src_len = source ? (u32)strlen(source) : 0u;
+    cc->filename = filename ? filename : (mod->name[0] ? mod->name : "<module>");
+    cc->line_num = 1;
+    cc->code_heap = &mod->code_heap;
+
+    return cc;
+}
+
+static jit_module_t *_jit_module_create_impl(const char *name, hash_table_t *parent_ht,
+                                             uint32_t owner_task_id)
+{
+    task_t *root = task_get_root();
+    heap_t *kheap = root ? task_get_heap(root) : (0);
+    if (!kheap)
+    {
+        return (0);
+    }
+
+    jit_module_t *mod = (jit_module_t *)heap_alloc(kheap, sizeof(jit_module_t));
+    if (!mod)
+    {
+        return (0);
+    }
+    memset(mod, 0, sizeof(jit_module_t));
+
+    if (name && name[0])
+    {
+        _prog_copy_str(mod->name, sizeof(mod->name), name);
+    }
+    else
+    {
+        _prog_copy_str(mod->name, sizeof(mod->name), "jit_mod");
+    }
+    mod->owner_task_id = owner_task_id;
+
+    heap_init(&mod->heap);
+
+    if (code_heap_init_in_heap(&mod->code_heap, &mod->heap, JIT_MODULE_INIT_CODE_SIZE) != 0)
+    {
+        heap_destroy(&mod->heap);
+        heap_free(kheap, mod);
+        return (0);
+    }
+
+    u64 nbuckets = 256ULL;
+    hash_entry_t **bkts = (hash_entry_t **)heap_alloc(
+        &mod->heap, (size_t)(nbuckets * sizeof(hash_entry_t *)));
+    hash_table_t *ht = (hash_table_t *)heap_alloc(&mod->heap, sizeof(hash_table_t));
+    if (!bkts || !ht)
+    {
+        heap_destroy(&mod->heap);
+        heap_free(kheap, mod);
+        return (0);
+    }
+
+    memset(bkts, 0, (size_t)(nbuckets * sizeof(hash_entry_t *)));
+    memset(ht, 0, sizeof(hash_table_t));
+    ht->buckets = bkts;
+    ht->mask = nbuckets - 1ULL;
+    ht->next_seq = 1u;
+    ht->parent = parent_ht ? parent_ht : lang_get_base_ht();
+    ht->owner_heap = &mod->heap;
+    ht->flags = HTF_RESIZABLE;
+    mod->ht = ht;
+
+    yield_lock_acquire(&_g_jit_mod_lock);
+    mod->next = _g_jit_mod_head;
+    if (_g_jit_mod_head)
+    {
+        _g_jit_mod_head->prev = mod;
+    }
+    _g_jit_mod_head = mod;
+    yield_lock_release(&_g_jit_mod_lock);
+
+    return mod;
+}
+
+jit_module_t *jit_module_create(const char *name, hash_table_t *parent_ht)
+{
+    task_t *me = task_current();
+    uint32_t owner = (me && me->id > 1u) ? me->id : 0u;
+    return _jit_module_create_impl(name, parent_ht, owner);
+}
+
+jit_module_t *jit_module_create_kernel(const char *name, hash_table_t *parent_ht)
+{
+    return _jit_module_create_impl(name, parent_ht, 0u);
+}
+
+void jit_module_retire_code(jit_module_t *mod, void *retired_node)
+{
+    if (!mod || !retired_node)
+    {
+        return;
+    }
+    retired_code_node_t *rc = (retired_code_node_t *)retired_node;
+    rc->next = mod->retired_code;
+    mod->retired_code = rc;
+}
+
+static int32_t _jit_mod_diag_cb(uint32_t hook_id, void *payload, void *ctx)
+{
+    (void)hook_id;
+    lang_diag_ev_t *ev = (lang_diag_ev_t *)payload;
+    jit_module_t *mod = (jit_module_t *)ctx;
+    if (!ev || !mod || ev->is_warn || mod->last_err[0] != '\0')
+    {
+        return HOOK_CONTINUE;
+    }
+    snprintf(mod->last_err, sizeof(mod->last_err), "%s:%u: %s",
+             ev->filename ? ev->filename : "<mod>",
+             ev->line_num,
+             ev->message ? ev->message : "error");
+    return HOOK_CONTINUE;
+}
+
+void *jit_module_find_fn(jit_module_t *mod, const char *name)
+{
+    if (!mod || !mod->ht || !name || !name[0])
+    {
+        return (0);
+    }
+    hash_fun_t *hf = (hash_fun_t *)hash_find_local(name, mod->ht, HTT_FUN);
+    return hf ? hf->exe_addr : (0);
+}
+
+void *jit_module_find_var(jit_module_t *mod, const char *name)
+{
+    if (!mod || !mod->ht || !name || !name[0])
+    {
+        return (0);
+    }
+    hash_glbl_var_t *hv = (hash_glbl_var_t *)hash_find_local(name, mod->ht, HTT_GLBL_VAR);
+    return hv ? hv->data_addr : (0);
+}
+
+hash_table_t *jit_module_get_ht(jit_module_t *mod)
+{
+    return mod ? mod->ht : (0);
+}
+
+const char *jit_module_last_error(jit_module_t *mod)
+{
+    return mod ? mod->last_err : "";
+}
+
+void jit_module_destroy(jit_module_t *mod)
+{
+    if (!mod)
+    {
+        return;
+    }
+
+    yield_lock_acquire(&_g_jit_mod_lock);
+    if (mod->prev)
+    {
+        mod->prev->next = mod->next;
+    }
+    else if (_g_jit_mod_head == mod)
+    {
+        _g_jit_mod_head = mod->next;
+    }
+    if (mod->next)
+    {
+        mod->next->prev = mod->prev;
+    }
+    mod->next = (0);
+    mod->prev = (0);
+    yield_lock_release(&_g_jit_mod_lock);
+
+    heap_destroy(&mod->heap);
+
+    task_t *root = task_get_root();
+    heap_t *kheap = root ? task_get_heap(root) : (0);
+    if (kheap)
+    {
+        heap_free(kheap, mod);
+    }
+}
+
+void jit_module_detach_for_task(uint32_t task_id)
+{
+    if (task_id <= 1u)
+    {
+        return;
+    }
+
+    for (;;)
+    {
+        jit_module_t *victim = (0);
+        yield_lock_acquire(&_g_jit_mod_lock);
+        for (jit_module_t *m = _g_jit_mod_head; m; m = m->next)
+        {
+            if (m->owner_task_id == task_id)
+            {
+                victim = m;
+                break;
+            }
+        }
+        yield_lock_release(&_g_jit_mod_lock);
+
+        if (!victim)
+        {
+            break;
+        }
+        jit_module_destroy(victim);
+    }
+}
+
+i64 jit_call0(void *fn)
+{
+    typedef i64 (*fn0_t)(void);
+    return fn ? ((fn0_t)fn)() : 0;
+}
+
+i64 jit_call1(void *fn, u64 a0)
+{
+    typedef i64 (*fn1_t)(u64);
+    return fn ? ((fn1_t)fn)(a0) : 0;
+}
+
+i64 jit_call2(void *fn, u64 a0, u64 a1)
+{
+    typedef i64 (*fn2_t)(u64, u64);
+    return fn ? ((fn2_t)fn)(a0, a1) : 0;
+}
+
+i64 jit_call3(void *fn, u64 a0, u64 a1, u64 a2)
+{
+    typedef i64 (*fn3_t)(u64, u64, u64);
+    return fn ? ((fn3_t)fn)(a0, a1, a2) : 0;
+}
+
+i64 jit_call4(void *fn, u64 a0, u64 a1, u64 a2, u64 a3)
+{
+    typedef i64 (*fn4_t)(u64, u64, u64, u64);
+    return fn ? ((fn4_t)fn)(a0, a1, a2, a3) : 0;
 }
 
 void compiler_ctx_reset(compiler_ctx_t *cc)
@@ -1534,9 +1855,194 @@ i32 lang_compile_file(const char *path, u32 cf_flags)
     return 0;
 }
 
+i32 jit_module_compile_buf(jit_module_t *mod, const char *src,
+                           const char *filename, u32 cc_flags)
+{
+    if (!mod || !src)
+    {
+        return -1;
+    }
+
+    task_t *me = task_current();
+    if (!me)
+    {
+        return -1;
+    }
+
+    mod->last_err[0] = '\0';
+    uint32_t diag_h = hook_on_tagged(HOOK_LANG_DIAG, _jit_mod_diag_cb, mod,
+                                     HOOK_F_TASK_LOCAL, 0, "jit_mod_diag");
+
+    heap_t *prev_override = me->alloc_override;
+    me->alloc_override = &mod->heap;
+
+    compiler_ctx_t *cc = compiler_ctx_new_for_module(
+        mod, (char *)src, cc_flags,
+        (char *)(filename ? filename : mod->name));
+    if (!cc)
+    {
+        me->alloc_override = prev_override;
+        if (diag_h)
+        {
+            hook_off(diag_h);
+        }
+        _prog_copy_str(mod->last_err, sizeof(mod->last_err), "out of memory");
+        return -1;
+    }
+
+    cc->abort_on_error = true;
+    bool aborted = _run_with_jit_abort(_call_exec_cmd_line, cc, (0));
+
+    if (aborted && cc->prog_active)
+    {
+        _lang_prog_end(cc, (0), true);
+    }
+
+    i32 rc = (aborted || cc->total_error_cnt > 0 || cc->error_cnt > 0) ? -1 : 0;
+    compiler_ctx_del(cc);
+
+    me->alloc_override = prev_override;
+    if (diag_h)
+    {
+        hook_off(diag_h);
+    }
+    return rc;
+}
+
+i32 jit_module_compile_file(jit_module_t *mod, const char *path, u32 cf_flags)
+{
+    if (!mod || !path || !path[0])
+    {
+        return -1;
+    }
+
+    fpfs_dirent_t ent;
+    task_t *me = task_current();
+    uint32_t cwd_lba = me ? me->cwd_lba : 0u;
+    uint32_t cwd_secs = me ? me->cwd_secs : 0u;
+
+    mod->last_err[0] = '\0';
+
+    if (fpfs_resolve_path(path, cwd_lba, cwd_secs, &ent) < 0)
+    {
+        snprintf(mod->last_err, sizeof(mod->last_err), "file not found: %s", path);
+        return -1;
+    }
+    if ((ent.flags & FPFS_FLAG_DIR) || ent.size == 0u)
+    {
+        snprintf(mod->last_err, sizeof(mod->last_err), "invalid file: %s", path);
+        return -1;
+    }
+
+    char *buf = (char *)malloc(ent.size + 1u);
+    if (!buf)
+    {
+        _prog_copy_str(mod->last_err, sizeof(mod->last_err), "out of memory");
+        return -1;
+    }
+    if (fpfs_read(&ent, buf, ent.size) < 0)
+    {
+        free(buf);
+        snprintf(mod->last_err, sizeof(mod->last_err), "read error: %s", path);
+        return -1;
+    }
+    buf[ent.size] = '\0';
+
+    bool verbose = (cf_flags & LANG_CF_VERBOSE) != 0u;
+    lang_cli_prog_state_t cli_st;
+    uint32_t verbose_handle = 0u;
+    if (verbose)
+    {
+        memset(&cli_st, 0, sizeof(cli_st));
+        verbose_handle = hook_on_tagged(HOOK_LANG_PROGRESS, _lang_cli_verbose_cb,
+                                        &cli_st, HOOK_F_TASK_LOCAL, 0, "jit_mod_verbose");
+    }
+
+    i32 rc = jit_module_compile_buf(mod, buf, path, CCF_LIVE);
+
+    if (verbose_handle != 0u)
+    {
+        hook_off(verbose_handle);
+    }
+    free(buf);
+    return rc;
+}
+
+i32 jit_module_hotpatch(jit_module_t *mod, const char *slice,
+                        const char *filename, u32 start_line)
+{
+    if (!mod || !slice || !slice[0])
+    {
+        return -1;
+    }
+
+    task_t *me = task_current();
+    if (!me)
+    {
+        return -1;
+    }
+
+    mod->last_err[0] = '\0';
+    uint32_t diag_h = hook_on_tagged(HOOK_LANG_DIAG, _jit_mod_diag_cb, mod,
+                                     HOOK_F_TASK_LOCAL, 0, "jit_mod_hp_diag");
+
+    heap_t *prev_override = me->alloc_override;
+    me->alloc_override = &mod->heap;
+
+    compiler_ctx_t *cc = compiler_ctx_new_for_module(
+        mod, (char *)slice, CCF_LIVE | CCF_HOTPATCH,
+        (char *)(filename ? filename : mod->name));
+    if (!cc)
+    {
+        me->alloc_override = prev_override;
+        if (diag_h)
+        {
+            hook_off(diag_h);
+        }
+        _prog_copy_str(mod->last_err, sizeof(mod->last_err), "out of memory");
+        return -1;
+    }
+
+    cc->line_num = (start_line > 0u) ? start_line : 1u;
+    cc->abort_on_error = true;
+    exec_cmd_line(cc);
+
+    bool had_err = (cc->total_error_cnt > 0 || cc->error_cnt > 0);
+    bool ok = (!had_err && cc->hotpatched_fun != (0));
+    if (!ok && !had_err && mod->last_err[0] == '\0')
+    {
+        _prog_copy_str(mod->last_err, sizeof(mod->last_err),
+                       "function not found in active module");
+    }
+
+    compiler_ctx_del(cc);
+    me->alloc_override = prev_override;
+    if (diag_h)
+    {
+        hook_off(diag_h);
+    }
+    return ok ? 0 : -1;
+}
+
 MOSL_EXPORT_SIG(lang_compile_file,      "(str path, u32 flags = 0) -> i32");
 MOSL_EXPORT_SIG(lang_get_progress,      "(ptr out) -> i32");
 MOSL_EXPORT_SIG(lang_get_last_progress, "(ptr out) -> i32");
+MOSL_EXPORT_SIG(lang_get_base_ht,       "() -> ptr");
+MOSL_EXPORT_SIG(lang_get_task_ht,       "() -> ptr");
+MOSL_EXPORT_SIG(jit_module_create,      "(str name, ptr parent_ht) -> ptr");
+MOSL_EXPORT_SIG(jit_module_compile_file,"(ptr mod, str path, u32 cf_flags = 0) -> i32");
+MOSL_EXPORT_SIG(jit_module_compile_buf, "(ptr mod, str src, str filename, u32 cc_flags = 0) -> i32");
+MOSL_EXPORT_SIG(jit_module_hotpatch,    "(ptr mod, str slice, str filename, u32 start_line = 1) -> i32");
+MOSL_EXPORT_SIG(jit_module_find_fn,     "(ptr mod, str name) -> ptr");
+MOSL_EXPORT_SIG(jit_module_find_var,    "(ptr mod, str name) -> ptr");
+MOSL_EXPORT_SIG(jit_module_get_ht,      "(ptr mod) -> ptr");
+MOSL_EXPORT_SIG(jit_module_last_error,  "(ptr mod) -> str");
+MOSL_EXPORT_SIG(jit_module_destroy,     "(ptr mod) -> U0");
+MOSL_EXPORT_SIG(jit_call0,              "(ptr fn) -> i64");
+MOSL_EXPORT_SIG(jit_call1,              "(ptr fn, u64 a0) -> i64");
+MOSL_EXPORT_SIG(jit_call2,              "(ptr fn, u64 a0, u64 a1) -> i64");
+MOSL_EXPORT_SIG(jit_call3,              "(ptr fn, u64 a0, u64 a1, u64 a2) -> i64");
+MOSL_EXPORT_SIG(jit_call4,              "(ptr fn, u64 a0, u64 a1, u64 a2, u64 a3) -> i64");
 
 /* ==================================================================== */
 /* lang_forget -- remove a named symbol from current task's table       */

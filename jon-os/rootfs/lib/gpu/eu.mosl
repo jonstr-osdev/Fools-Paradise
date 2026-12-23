@@ -62,6 +62,7 @@
 #define EU_EXEC_4       2
 #define EU_EXEC_8       3
 #define EU_EXEC_16      4
+#define EU_EXEC_32      5
 
 // Horizontal Stride Encodings
 #define EU_HSTRIDE_0    0
@@ -326,7 +327,9 @@ void emit_alu2(prog_t *p, u8 opcode, u8 exec_size, reg_t dst, reg_t src0, reg_t 
 
     if (src0.file == EU_FILE_IMM)
     {
-        // 1-source instruction with 32-bit immediate in DW3
+        // 1-source instruction with 32-bit immediate in DW3.
+        // Mesa brw_set_src0(): src1_reg_file = ARF (0), src1_reg_hw_type = src0_reg_hw_type.
+        dw2 = ((u32)(src0.type & 0x0F)) << 27;
         dw3 = src0.imm32;
     }
     else
@@ -412,8 +415,8 @@ void pln(prog_t *p, u8 exec_size, reg_t dst, reg_t plane_src, reg_t bary_src)
 //#     chan 1 (Y/G): r(attr_base_grf + 0).16<0;1,0>:f  (byte subreg 16)
 //#     chan 2 (Z/B): r(attr_base_grf + 1).0<0;1,0>:f   (byte subreg 0)
 //#     chan 3 (W/A): r(attr_base_grf + 1).16<0;1,0>:f  (byte subreg 16)
-//#   bary_grf holds perspective barycentric deltas (r1=u, r2=v for SIMD8-only PS with 1-GRF header).
-void pln_attr(prog_t *p, u8 dst_grf, u8 attr_base_grf, u8 chan_0_to_3, u8 bary_grf = 1)
+//#   bary_grf holds perspective barycentric deltas (r2=u, r3=v for SIMD8-only PS with 2-GRF header r0..r1).
+void pln_attr(prog_t *p, u8 dst_grf, u8 attr_base_grf, u8 chan_0_to_3, u8 bary_grf = 2)
 {
     u8 ch     = chan_0_to_3 & 3;
     u8 reg_nr = (u8)(attr_base_grf + (ch >> 1));
@@ -512,6 +515,17 @@ void emit_alu3_f32(prog_t *p, u8 opcode, u8 exec_size,
                    bool rep0 = false, bool rep1 = false, bool rep2 = false,
                    bool saturate = false)
 {
+    // Skylake PRM Vol 7: Align16 3-source instructions ONLY accept GRF operands (never IMM/ARF).
+    if (dst.file != EU_FILE_GRF || src0.file != EU_FILE_GRF ||
+        src1.file != EU_FILE_GRF || src2.file != EU_FILE_GRF)
+    {
+        if (p)
+        {
+            p->overflow = 1;
+        }
+        return;
+    }
+
     bool r0 = rep0 || (src0.vstride == EU_VSTRIDE_0 && src0.width == EU_WIDTH_1 && src0.hstride == EU_HSTRIDE_0);
     bool r1 = rep1 || (src1.vstride == EU_VSTRIDE_0 && src1.width == EU_WIDTH_1 && src1.hstride == EU_HSTRIDE_0);
     bool r2 = rep2 || (src2.vstride == EU_VSTRIDE_0 && src2.width == EU_WIDTH_1 && src2.hstride == EU_HSTRIDE_0);
@@ -712,16 +726,31 @@ void send_sampler_ld(prog_t *p, u8 dst_grf, u8 src_grf, u8 bti,
 }
 
 //# Emit Gen9 Data Port Constant Cache OWord block read (SFID_DP_CONST = 9).
+//# Matches ExecSize to OWord block DWord count per Skylake PRM / Mesa brw_oword_block_read:
+//#   1 GRF (2 OWords =  8 DW) -> EU_EXEC_8
+//#   2 GRF (4 OWords = 16 DW) -> EU_EXEC_16
+//#   4 GRF (8 OWords = 32 DW) -> EU_EXEC_32
 void send_const_oword(prog_t *p, u8 dst_grf, u8 hdr_grf, u8 bti, u8 resp_grfs)
 {
     // Gen9 OWord Block Read: MsgType=0 (bits 17:14), BlockSize [10:8]: 2=2 OW(1 GRF), 3=4 OW(2 GRF), 4=8 OW(4 GRF)
-    u32 blk = (resp_grfs >= 4) ? 4 : ((resp_grfs >= 2) ? 3 : 2);
+    u32 blk = 2;
+    u8  es  = EU_EXEC_8;
+    if (resp_grfs >= 4)
+    {
+        blk = 4;
+        es  = EU_EXEC_32;
+    }
+    else if (resp_grfs >= 2)
+    {
+        blk = 3;
+        es  = EU_EXEC_16;
+    }
     u32 desc = ((u32)(bti & 0xFF))
              | (blk << 8)
              | (1 << 19)                         // Header present
              | (((u32)(resp_grfs & 0x1F)) << 20)
              | (1 << 25);                        // mlen = 1 GRF header
-    emit_send(p, false, EU_EXEC_8, EU_SFID_DP_CONST,
+    emit_send(p, false, es, EU_SFID_DP_CONST,
               grf(dst_grf, EU_TYPE_UD), grf(hdr_grf, EU_TYPE_UD), desc, true);
 }
 

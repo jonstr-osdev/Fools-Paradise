@@ -35,16 +35,25 @@
 #define PLUG_ROLE_WIDGET    7u  /* TopBar / HUD widget                           */
 #define PLUG_ROLE_STUDIO    8u  /* Composite multi-asset host (Asset Studio)     */
 
-/* ---- Asset Kinds (aligned 1:1 with /lib/aot/assets.mosl) ---- */
+/* ---- Asset Kinds (aligned 1:1 with /lib/aot/assets.mosl + Stage 2-5 studios) ---- */
 
-#define PLUG_ASSET_NONE     0u
-#define PLUG_ASSET_TEX      1u  /* gfx::tex_t *        */
-#define PLUG_ASSET_SPRITE   2u  /* gfx::sprite_t *     */
-#define PLUG_ASSET_MESH     3u  /* sea::mesh_t *       */
-#define PLUG_ASSET_SOUND    4u  /* aot_sound_t *       */
-#define PLUG_ASSET_TEXT     5u  /* u8 *                */
-#define PLUG_ASSET_PATH     6u  /* FPFS path char *    */
-#define PLUG_ASSET_ASSETS   7u  /* asset_mgr_t *       */
+#define PLUG_ASSET_NONE      0u
+#define PLUG_ASSET_TEX       1u  /* gfx::tex_t *             */
+#define PLUG_ASSET_SPRITE    2u  /* gfx::sprite_t *          */
+#define PLUG_ASSET_MESH      3u  /* sea::mesh_t *            */
+#define PLUG_ASSET_SOUND     4u  /* aot_sound_t *            */
+#define PLUG_ASSET_TEXT      5u  /* u8 *                     */
+#define PLUG_ASSET_PATH      6u  /* FPFS path char *         */
+#define PLUG_ASSET_ASSETS    7u  /* asset_mgr_t *            */
+#define PLUG_ASSET_WORLD     8u  /* sea::world_t *           */
+#define PLUG_ASSET_TERRAIN   9u  /* sea::terrain_t *         */
+#define PLUG_ASSET_BUILDING  10u /* sea::building_recipe_t * */
+#define PLUG_ASSET_PALETTE   11u /* palette_set_t *          */
+#define PLUG_ASSET_KIT_DB    12u /* kit_db_t *               */
+#define PLUG_ASSET_NARRATIVE 13u /* narrative_db_t *         */
+#define PLUG_ASSET_CUTSCENE  14u /* sea::cutscene_t *        */
+#define PLUG_ASSET_SCENE     15u /* sea::scene_t *           */
+#define PLUG_ASSET_PROJECT   16u /* sea::project_t *         */
 
 #define PLUG_KIND_BIT(k)    (1u << (k))
 
@@ -72,6 +81,7 @@
 #define PLUG_CAP_HEADLESS   (1u << 3)
 #define PLUG_CAP_AUDIO      (1u << 4)
 #define PLUG_CAP_LIVE_EDIT  (1u << 5)
+#define PLUG_CAP_PANEL      (1u << 6)
 
 /* ---- Event / Tick Return Flags ---- */
 
@@ -89,18 +99,27 @@
 
 /* ---- Standard Commands (vt.cmd) ---- */
 
-#define PLUG_CMD_UNDO        1u
-#define PLUG_CMD_REDO        2u
-#define PLUG_CMD_SAVE        3u
-#define PLUG_CMD_NOTE_ON     4u  /* arg = plug_note_t *  */
-#define PLUG_CMD_NOTE_OFF    5u  /* arg = plug_note_t *  */
-#define PLUG_CMD_PARAM_COUNT 6u  /* returns count        */
-#define PLUG_CMD_PARAM_INFO  7u  /* arg = plug_param_t * */
-#define PLUG_CMD_GET_PARAM   8u  /* arg = plug_param_t * */
-#define PLUG_CMD_SET_PARAM   9u  /* arg = plug_param_t * */
-#define PLUG_CMD_BAKE        10u /* arg = plug_bake_t *  */
-#define PLUG_CMD_GET_TITLE   11u /* arg = char[64]       */
-#define PLUG_CMD_IS_DIRTY    12u /* returns 1 if dirty   */
+#define PLUG_CMD_UNDO          1u
+#define PLUG_CMD_REDO          2u
+#define PLUG_CMD_SAVE          3u
+#define PLUG_CMD_NOTE_ON       4u  /* arg = plug_note_t *      */
+#define PLUG_CMD_NOTE_OFF      5u  /* arg = plug_note_t *      */
+#define PLUG_CMD_PARAM_COUNT   6u  /* returns count            */
+#define PLUG_CMD_PARAM_INFO    7u  /* arg = plug_param_t *     */
+#define PLUG_CMD_GET_PARAM     8u  /* arg = plug_param_t *     */
+#define PLUG_CMD_SET_PARAM     9u  /* arg = plug_param_t *     */
+#define PLUG_CMD_BAKE          10u /* arg = plug_bake_t *      */
+#define PLUG_CMD_GET_TITLE     11u /* arg = char[64]           */
+#define PLUG_CMD_IS_DIRTY      12u /* returns 1 if dirty       */
+#define PLUG_CMD_RESIZE        13u /* arg = u32[2] { w, h }    */
+#define PLUG_CMD_SAVE_STATE    14u /* arg = u8 * / ctx         */
+#define PLUG_CMD_LOAD_STATE    15u /* arg = u8 * / ctx         */
+#define PLUG_CMD_RELOAD_DATA   16u /* reload from disk / ctx   */
+#define PLUG_CMD_GET_SELECTION 17u /* arg = ptr out            */
+#define PLUG_CMD_SET_SELECTION 18u /* arg = ptr in             */
+#define PLUG_CMD_GOTO_LINE     19u /* arg = u32 * (1-based)    */
+#define PLUG_CMD_OPEN_PATH     20u /* arg = const char *path   */
+#define PLUG_CMD_HOTPATCH      21u /* arg = jit_module_t *     */
 
 /* ---- Typed Config Extension 4CC Magics ---- */
 
@@ -109,6 +128,8 @@
 #define PLUG_EXT_MODEL      0x4C444D50u /* 'PMDL' */
 #define PLUG_EXT_WAV        0x56415750u /* 'PWAV' */
 #define PLUG_EXT_SYNTH      0x4E595350u /* 'PSYN' */
+#define PLUG_EXT_SEA_CTX    0x58434553u /* 'SECX' */
+#define PLUG_EXT_CODE_CTX   0x58434443u /* 'CDCX' */
 
 /* ---- Shared C / MOSL ABI Structs ---- */
 
@@ -197,6 +218,14 @@ typedef struct plug_bake {
 } plug_bake_t;
 _Static_assert(sizeof(plug_bake_t) == 32, "plug_bake_t ABI");
 
+typedef struct plug_code_ctx {
+    void    *jit_mod;      /* jit_module_t * (autocomplete + Ctrl+Enter hotpatch) */
+    void    *ht_override;  /* optional hash_table_t * if jit_mod == NULL */
+    uint32_t initial_line; /* 1-based line to jump to on open (0 = top) */
+    uint32_t flags;        /* bit 0: read-only */
+} plug_code_ctx_t;
+_Static_assert(sizeof(plug_code_ctx_t) == 24, "plug_code_ctx_t ABI");
+
 /* ---- Kernel API ---- */
 
 void         plug_init(void);
@@ -205,9 +234,14 @@ int32_t      plug_register(const plug_desc_t *desc);
 int32_t      plug_unregister(const char *name);
 plug_desc_t *plug_find(const char *name);
 plug_desc_t *plug_find_for(uint32_t role, uint32_t asset_kind, const char *ext);
+uint32_t     plug_enum_for(uint32_t role, uint32_t asset_kind, const char *ext,
+                           plug_desc_t **out, uint32_t cap);
 uint32_t     plug_count(void);
 plug_desc_t *plug_get(uint32_t index);
 int32_t      plug_ensure_loaded(plug_desc_t *desc);
+int32_t      plug_reload(const char *name);
+uint32_t     plug_active_refs(const char *name);
+int32_t      plug_discover_dir(const char *dir_path);
 int32_t      plug_is_standalone(const char *source_path);
 int32_t      plug_arg_str(const char *args, const char *key, char *out, uint32_t out_cap);
 int32_t      plug_invoke_by_name(const char *name, void *target, uint32_t kind,

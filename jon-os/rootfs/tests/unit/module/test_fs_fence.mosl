@@ -68,6 +68,81 @@ void test_fs_fence()
                "fence: nested directory cleanup");
     }
 
+    // Batched >64-sector fpfs_read() + directory sector cache invalidation
+    u32 big_sz = 41237; /* 80 full sectors (>64-sector batch) + 277B remainder */
+    u8 *wbuf = c::malloc(big_sz);
+    u8 *rbuf = c::malloc(big_sz);
+    _check(wbuf != (u8 *)(0) && rbuf != (u8 *)(0), "fs_batch: buffers allocated");
+    if (wbuf != (u8 *)(0) && rbuf != (u8 *)(0))
+    {
+        for (u32 i = 0; i < big_sz; i++)
+        {
+            wbuf[i] = (u8)((i * 37 + (i >> 8) * 13 + 7) & 0xFF);
+            rbuf[i] = 0;
+        }
+        i32 bmk = c::fpfs_mkdir(root_lba, root_secs, "batch_dir");
+        _check(bmk == 0, "fs_batch: mkdir batch_dir");
+        if (bmk == 0)
+        {
+            u8 bdir[128];
+            u8 fent[128];
+            _check(c::fpfs_find(root_lba, root_secs, "batch_dir", &bdir[0]) == 0,
+                   "fs_batch: find batch_dir");
+            u32 blba = *((u32 *)&bdir[20]);
+            u32 bsec = *((u32 *)&bdir[24]) / 512;
+
+            // Warm dir cache before creating file, then verify cache invalidates
+            _check(c::fpfs_find(blba, bsec, "big.bin", &fent[0]) == 1,
+                   "fs_batch: absent before create (warms cache)");
+            _check(c::fpfs_create(blba, bsec, "big.bin", wbuf, big_sz) == 0,
+                   "fs_batch: create 41237B file");
+            _check(c::fpfs_find(blba, bsec, "big.bin", &fent[0]) == 0,
+                   "fs_batch: visible immediately after create (cache invalidated)");
+
+            i32 nread = c::fpfs_read(&fent[0], rbuf, big_sz);
+            _check(nread == (i32)big_sz, "fs_batch: batched fpfs_read exact byte count");
+            bool match = true;
+            for (u32 i = 0; i < big_sz; i++)
+            {
+                if (rbuf[i] != wbuf[i])
+                {
+                    match = false;
+                    break;
+                }
+            }
+            _check(match, "fs_batch: batched fpfs_read all 41237 bytes exact match");
+
+            // Rename & verify directory cache reflects rename immediately
+            _check(c::fpfs_rename(blba, bsec, "big.bin", "big2.bin") == 0,
+                   "fs_batch: rename big.bin -> big2.bin");
+            _check(c::fpfs_find(blba, bsec, "big.bin", &fent[0]) == 1,
+                   "fs_batch: old name gone after rename");
+            _check(c::fpfs_find(blba, bsec, "big2.bin", &fent[0]) == 0,
+                   "fs_batch: new name found after rename");
+
+            // Verify fpfs_readdir sees ".." and "big2.bin"
+            u8 dents[512];
+            i32 cnt = c::fpfs_readdir(blba, bsec, &dents[0], 4);
+            _check(cnt == 2, "fs_batch: readdir returns 2 entries");
+
+            // Delete & verify cache reflects delete immediately
+            _check(c::fpfs_delete(blba, bsec, "big2.bin") == 0,
+                   "fs_batch: delete big2.bin");
+            _check(c::fpfs_find(blba, bsec, "big2.bin", &fent[0]) == 1,
+                   "fs_batch: deleted file gone from cached dir");
+            _check(c::fpfs_delete(root_lba, root_secs, "batch_dir") == 0,
+                   "fs_batch: cleanup batch_dir");
+        }
+    }
+    if (wbuf != (u8 *)(0))
+    {
+        c::free(wbuf);
+    }
+    if (rbuf != (u8 *)(0))
+    {
+        c::free(rbuf);
+    }
+
     // raw hardware writes are opt-in: the switch exists and can be turned off
     c::unsafe_raw_io(0);
     _check(true, "fence: unsafe_raw_io(0) callable");

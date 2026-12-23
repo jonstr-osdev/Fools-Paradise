@@ -1,0 +1,790 @@
+/*************************************************************************************//*
+/
+/  PlayStation 1 (PSX) Convolution Reverb Audio FX Plugin (/tools/fx_psx_reverb.mosl)
+/   - PLUG_ROLE_AUDIO_FX: works live on buses/standalone AND offline in wav_editor/bake
+/   - Partitioned FFT Convolution (/lib/audio/conv_reverb.mosl) using authentic Sony
+/     PlayStation 1 SPU Reverb impulse responses (/audio/ir/psx_*.wav)
+/   - Supports loading ANY custom .wav/.mp3/.ogg impulse response from FPFS ("Load IR")
+/   - 6 live parameters: Preset (0..4), WetMix, DryLevel, ToneLP, PreDelayMs, TailTrim
+/   - Built-in [Ping] chime & [Speech Test] live audition triggers + IR/Scope visualizers
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_FX_PSX_REVERB_PLUG
+#define MOSL_FX_PSX_REVERB_PLUG
+
+#include "/lib/plug.mosl"
+#include "/lib/math.mosl"
+#include "/lib/aot/mixer.mosl"
+#include "/lib/audio/conv_reverb.mosl"
+#include "/lib/tts/klatt_liminal.mosl"
+
+#define FX_PSX_PARAM_CNT  6
+
+namespace fx_psx_reverb
+{
+
+struct inst_t
+{
+    u32             sample_rate;
+    aot_sound_t    *target_snd;
+    u32             target_kind;
+    plug_host_t    *host;
+    u32             cfg_flags;
+
+    /* Live FX parameters */
+    f32             p_preset;    /* 0..4 (PSX_IR_*) */
+    f32             p_wet;       /* 0.00..1.00 */
+    f32             p_dry;       /* 0.00..1.00 */
+    f32             p_tone;      /* 0.10..1.00 */
+    f32             p_predelay;  /* 0.0..80.0 ms */
+    f32             p_tail;      /* 0.25..1.00 */
+
+    /* Custom IR path (empty = built-in PSX preset) */
+    bool            custom_ir;
+    u8              ir_path[192];
+
+    /* Partitioned stereo convolution engine + loaded IR spectrum */
+    conv::ir_t      ir;
+    conv::engine_t *eng;
+    bool            ir_dirty;
+    f32             loaded_tail;
+
+    /* Live standalone audition sources: melodic ping chime + dry Klatt speech */
+    bool            ping_active;
+    u32             ping_pos;
+    u32             ping_len;
+    aot_sound_t     aud_speech;
+    f32             aud_pos;
+    bool            aud_playing;
+    u32             tail_keepalive;
+
+    /* UI state */
+    i32             drag_param;
+    i16             scope[256];
+    u8              status[80];
+};
+
+void _clamp_params(inst_t *s)
+{
+    if (!s) { return; }
+    s->p_preset   = clamp_f32(s->p_preset,   0.0f, (f32)(PSX_IR_PRESET_COUNT - 1));
+    s->p_wet      = clamp_f32(s->p_wet,      0.0f, 1.0f);
+    s->p_dry      = clamp_f32(s->p_dry,      0.0f, 1.0f);
+    s->p_tone     = clamp_f32(s->p_tone,     0.10f, 1.0f);
+    s->p_predelay = clamp_f32(s->p_predelay, 0.0f, 80.0f);
+    s->p_tail     = clamp_f32(s->p_tail,     0.25f, 1.0f);
+}
+
+void _sync_engine_params(inst_t *s)
+{
+    if (!s || !s->eng) { return; }
+    s->eng->wet_mix     = s->p_wet;
+    s->eng->dry_level   = s->p_dry;
+    s->eng->tone_lp     = s->p_tone;
+    s->eng->predelay_ms = s->p_predelay;
+}
+
+bool _rebuild_ir(inst_t *s, u32 rate)
+{
+    if (!s) { return false; }
+    if (rate < 8000 || rate > 96000) { rate = 48000; }
+
+    if (!s->eng)
+    {
+        s->eng = (conv::engine_t *)c::malloc(sizeof(conv::engine_t));
+        if (!s->eng) { return false; }
+        c::memset((u8 *)s->eng, 0, sizeof(conv::engine_t));
+    }
+
+    if (s->eng->ext_rate != rate || s->eng->fdl_cap == 0)
+    {
+        if (!conv::engine_init(s->eng, rate, CONV_MAX_PARTS, true))
+        {
+            return false;
+        }
+    }
+
+    u32 work_rate = s->eng->work_rate;
+    u32 pid       = (u32)clamp_i((i64)floor_f32(s->p_preset + 0.5f), 0, PSX_IR_PRESET_COUNT - 1);
+    bool ok       = false;
+
+    if (s->custom_ir && s->ir_path[0] != 0)
+    {
+        ok = conv::ir_load_fpfs(&s->ir, &s->ir_path[0], work_rate, CONV_MAX_PARTS, true, s->p_tail, false);
+        if (!ok)
+        {
+            s->custom_ir = false;
+            c::strncpy(&s->status[0], "Custom IR load failed; fallback to PSX Hall", 79);
+        }
+    }
+    if (!ok)
+    {
+        ok = conv::ir_load_psx_preset(&s->ir, pid, work_rate, CONV_MAX_PARTS, true, s->p_tail, false);
+    }
+
+    if (ok)
+    {
+        conv::engine_set_ir(s->eng, &s->ir);
+        conv::engine_reset(s->eng);
+        _sync_engine_params(s);
+        s->sample_rate = rate;
+        s->loaded_tail = s->p_tail;
+        s->ir_dirty    = false;
+        u32 ms = (s->ir.rate > 0) ? (u32)(((u64)s->ir.ir_frames * 1000) / (u64)s->ir.rate) : 0;
+        c::snprintf(&s->status[0], 80, "IR: %s (%ums, %u parts @ %uHz)",
+                    &s->ir.label[0], (u64)ms, (u64)s->ir.num_parts, (u64)s->ir.rate);
+    }
+    return ok;
+}
+
+void _trigger_ping(inst_t *s)
+{
+    if (!s) { return; }
+    s->ping_active    = true;
+    s->ping_pos       = 0;
+    s->ping_len       = (s->sample_rate > 0) ? (s->sample_rate / 10) : 4800; /* 100 ms chime */
+    s->tail_keepalive = (s->sample_rate > 0) ? (s->sample_rate * 3) : 144000;
+}
+
+void _trigger_speech_test(inst_t *s)
+{
+    if (!s) { return; }
+    s->aud_playing = false;
+    s->aud_pos     = 0.0f;
+    aot_sound_free(&s->aud_speech);
+
+    /* Synthesize DRY Klatt speech so the user hears the live stereo PSX Reverb plugin directly! */
+    tts::klatt_params_t kp = tts::klatt_params_default(TTS_VOICE_LIMINAL_BOY);
+    kp.reverb_mix = 0.0f;
+    kp.warmth     = 0.45f;
+    if (tts::klatt_synth("Good morning. Why is the whole house so quiet?", &kp, &s->aud_speech))
+    {
+        s->aud_playing    = true;
+        s->tail_keepalive = (s->sample_rate > 0) ? (s->sample_rate * 3) : 144000;
+        c::strncpy(&s->status[0], "Auditioning dry Klatt speech through live PSX Convolution Reverb", 79);
+    }
+}
+
+/* Offline render: process an aot_sound_t through this PSX reverb, appending full stereo reverb tail! */
+bool _bake_sound_inplace(inst_t *s, aot_sound_t *snd)
+{
+    if (!s || !snd || !snd->pcm || snd->frames == 0 || (s->cfg_flags & PLUG_F_READONLY) != 0)
+    {
+        return false;
+    }
+
+    u32 rate = (snd->rate >= 8000 && snd->rate <= 96000) ? snd->rate : 48000;
+    if (!_rebuild_ir(s, rate))
+    {
+        return false;
+    }
+
+    u32 tail_f = s->eng->half_rate
+        ? (s->ir.ir_frames * 2 + CONV_BLK * 2)
+        : (s->ir.ir_frames + CONV_BLK);
+    if (tail_f > rate * 3) { tail_f = rate * 3; }
+
+    u32 in_frames  = snd->frames;
+    u32 out_frames = in_frames + tail_f;
+    u16 in_ch      = (snd->channels == 2) ? 2 : 1;
+    u16 out_ch     = 2; /* Always preserve lush stereo PSX reverb field */
+
+    i16 *out_pcm = (i16 *)c::malloc((u64)out_frames * (u64)out_ch * 2);
+    if (!out_pcm)
+    {
+        return false;
+    }
+
+    for (u32 f = 0; f < out_frames; f++)
+    {
+        if (f < in_frames)
+        {
+            if (in_ch == 2)
+            {
+                out_pcm[(u64)f * 2 + 0] = snd->pcm[(u64)f * 2 + 0];
+                out_pcm[(u64)f * 2 + 1] = snd->pcm[(u64)f * 2 + 1];
+            }
+            else
+            {
+                i16 v = snd->pcm[f];
+                out_pcm[(u64)f * 2 + 0] = v;
+                out_pcm[(u64)f * 2 + 1] = v;
+            }
+        }
+        else
+        {
+            out_pcm[(u64)f * 2 + 0] = 0;
+            out_pcm[(u64)f * 2 + 1] = 0;
+        }
+    }
+
+    conv::engine_reset(s->eng);
+    _sync_engine_params(s);
+
+    u32 pos = 0;
+    while (pos < out_frames)
+    {
+        u32 n = out_frames - pos;
+        if (n > 512) { n = 512; }
+        conv::engine_process_stereo_i16(s->eng, out_pcm + (u64)pos * 2, n);
+        pos += n;
+    }
+
+    aot_sound_free(snd);
+    snd->pcm      = out_pcm;
+    snd->frames   = out_frames;
+    snd->rate     = rate;
+    snd->channels = out_ch;
+    snd->_pad     = 0;
+    snd->_pad2    = 0;
+
+    c::plug_host_change(s->host);
+    return true;
+}
+
+void _set_p(inst_t *s, u32 id, f32 v)
+{
+    if (!s) { return; }
+    if (id == 0)
+    {
+        f32 np = (f32)clamp_i((i64)floor_f32(v + 0.5f), 0, PSX_IR_PRESET_COUNT - 1);
+        if (s->custom_ir || abs_f32(np - s->p_preset) > 0.1f)
+        {
+            s->p_preset  = np;
+            s->custom_ir = false;
+            s->ir_dirty  = true;
+        }
+    }
+    else if (id == 1) { s->p_wet      = clamp_f32(v, 0.0f, 1.0f); }
+    else if (id == 2) { s->p_dry      = clamp_f32(v, 0.0f, 1.0f); }
+    else if (id == 3) { s->p_tone     = clamp_f32(v, 0.10f, 1.0f); }
+    else if (id == 4) { s->p_predelay = clamp_f32(v, 0.0f, 80.0f); }
+    else if (id == 5)
+    {
+        f32 nt = clamp_f32(v, 0.25f, 1.0f);
+        s->p_tail = nt;
+        if (abs_f32(nt - s->loaded_tail) > 0.03f)
+        {
+            s->ir_dirty = true;
+        }
+    }
+    _clamp_params(s);
+    _sync_engine_params(s);
+}
+
+/* ---- Plugin VTable ---- */
+
+u8 *pl_open(u8 *target, u32 kind, plug_host_t *host, plug_cfg_t *cfg)
+{
+    inst_t *s = (inst_t *)c::malloc(sizeof(inst_t));
+    if (!s) { return (u8 *)(0); }
+    c::memset((u8 *)s, 0, sizeof(inst_t));
+
+    s->sample_rate = 48000;
+    s->target_kind = kind;
+    if (kind == PLUG_ASSET_SOUND && target) { s->target_snd = (aot_sound_t *)target; }
+    s->host        = host;
+    s->cfg_flags   = cfg ? cfg->flags : 0;
+    s->drag_param  = -1;
+
+    s->p_preset    = (f32)PSX_IR_HALL;
+    s->p_wet       = 0.48f;
+    s->p_dry       = 0.90f;
+    s->p_tone      = 0.68f;
+    s->p_predelay  = 0.0f;
+    s->p_tail      = 1.0f;
+    s->ir_dirty    = true;
+
+    if (cfg && cfg->args)
+    {
+        u8 irbuf[192];
+        if (plug::arg_str(cfg->args, "ir", &irbuf[0], 192))
+        {
+            c::strncpy(&s->ir_path[0], &irbuf[0], 191);
+            s->custom_ir = true;
+        }
+        s->p_preset   = plug::arg_f32(cfg->args, "preset",   s->p_preset);
+        s->p_wet      = plug::arg_f32(cfg->args, "wet",      s->p_wet);
+        s->p_dry      = plug::arg_f32(cfg->args, "dry",      s->p_dry);
+        s->p_tone     = plug::arg_f32(cfg->args, "tone",     s->p_tone);
+        s->p_predelay = plug::arg_f32(cfg->args, "predelay", s->p_predelay);
+        s->p_tail     = plug::arg_f32(cfg->args, "tail",     s->p_tail);
+    }
+    _clamp_params(s);
+
+    if (s->target_snd && s->target_snd->rate >= 8000 && s->target_snd->rate <= 96000)
+    {
+        s->sample_rate = s->target_snd->rate;
+    }
+
+    _rebuild_ir(s, s->sample_rate);
+    return (u8 *)s;
+}
+
+void pl_close(u8 *inst)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s) { return; }
+    aot_sound_free(&s->aud_speech);
+    if (s->eng)
+    {
+        conv::engine_free(s->eng);
+        c::free((u8 *)s->eng);
+        s->eng = (conv::engine_t *)(0);
+    }
+    conv::ir_free(&s->ir);
+    c::free((u8 *)s);
+}
+
+i32 pl_invoke(u8 *target, u32 kind, plug_host_t *host, plug_cfg_t *cfg, u8 *out)
+{
+    u8 *inst = pl_open(target, kind, host, cfg);
+    if (!inst) { return -1; }
+    inst_t *s = (inst_t *)inst;
+    i32 rc = -1;
+
+    if (kind == PLUG_ASSET_SOUND && target)
+    {
+        rc = _bake_sound_inplace(s, (aot_sound_t *)target) ? 1 : -1;
+    }
+    else if (out)
+    {
+        rc = _bake_sound_inplace(s, (aot_sound_t *)out) ? 1 : -1;
+    }
+
+    pl_close(inst);
+    return rc;
+}
+
+u32 pl_audio(u8 *inst, i16 *io_lr, u32 frames, u32 rate)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s || !io_lr || frames == 0) { return 0; }
+    if (rate < 8000 || rate > 96000) { rate = 48000; }
+
+    if (s->ir_dirty || !s->eng || s->eng->ext_rate != rate)
+    {
+        if (!_rebuild_ir(s, rate))
+        {
+            return 0;
+        }
+    }
+    _sync_engine_params(s);
+
+    /* Mix any standalone audition trigger (Ping chime or dry Klatt speech) into input */
+    if (s->ping_active)
+    {
+        f32 inv_sr = 1.0f / (f32)rate;
+        for (u32 i = 0; i < frames; i++)
+        {
+            if (s->ping_pos >= s->ping_len)
+            {
+                s->ping_active = false;
+                break;
+            }
+            f32 t   = (f32)s->ping_pos * inv_sr;
+            f32 env = exp_f32(-t * 36.0f);
+            f32 wav = (sin_f32(t * TAU_F32 * 523.25f) * 0.55f +
+                       sin_f32(t * TAU_F32 * 783.99f) * 0.30f +
+                       sin_f32(t * TAU_F32 * 1046.5f) * 0.15f) * env;
+            i32 add = (i32)(wav * 20000.0f);
+            i32 l   = (i32)io_lr[i * 2 + 0] + add;
+            i32 r   = (i32)io_lr[i * 2 + 1] + add;
+            io_lr[i * 2 + 0] = (i16)clamp_i((i64)l, -32768, 32767);
+            io_lr[i * 2 + 1] = (i16)clamp_i((i64)r, -32768, 32767);
+            s->ping_pos++;
+        }
+    }
+
+    if (s->aud_playing && s->aud_speech.pcm && s->aud_speech.frames > 0)
+    {
+        f32 step = (f32)s->aud_speech.rate / (f32)rate;
+        u32 maxf = s->aud_speech.frames;
+        for (u32 i = 0; i < frames; i++)
+        {
+            u32 idx = (u32)s->aud_pos;
+            if (idx >= maxf)
+            {
+                s->aud_playing = false;
+                break;
+            }
+            f32 frac = s->aud_pos - (f32)idx;
+            i32 s0   = (i32)s->aud_speech.pcm[idx];
+            i32 s1   = (idx + 1 < maxf) ? (i32)s->aud_speech.pcm[idx + 1] : s0;
+            i32 val  = s0 + (i32)((f32)(s1 - s0) * frac);
+            i32 l    = (i32)io_lr[i * 2 + 0] + val;
+            i32 r    = (i32)io_lr[i * 2 + 1] + val;
+            io_lr[i * 2 + 0] = (i16)clamp_i((i64)l, -32768, 32767);
+            io_lr[i * 2 + 1] = (i16)clamp_i((i64)r, -32768, 32767);
+            s->aud_pos = s->aud_pos + step;
+        }
+    }
+
+    conv::engine_process_stereo_i16(s->eng, io_lr, frames);
+
+    if (s->tail_keepalive > frames)
+    {
+        s->tail_keepalive -= frames;
+    }
+    else
+    {
+        s->tail_keepalive = 0;
+    }
+
+    for (u32 i = 0; i < 256 && i < frames; i++)
+    {
+        s->scope[i] = (i16)(((i32)io_lr[i * 2 + 0] + (i32)io_lr[i * 2 + 1]) >> 1);
+    }
+    return frames;
+}
+
+i32 pl_cmd(u8 *inst, u32 op, u8 *arg)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s) { return -1; }
+
+    if (op == PLUG_CMD_PARAM_COUNT)
+    {
+        return FX_PSX_PARAM_CNT;
+    }
+    if (op == PLUG_CMD_PARAM_INFO && arg)
+    {
+        plug_param_t *p = (plug_param_t *)arg;
+        u32 id = p->id;
+        c::memset((u8 *)p, 0, sizeof(plug_param_t));
+        p->id = id;
+        if (id == 0)
+        {
+            c::strncpy(&p->name[0], "Preset", 23);
+            p->min_val = 0.0f; p->max_val = (f32)(PSX_IR_PRESET_COUNT - 1); p->step = 1.0f; p->value = s->p_preset;
+        }
+        else if (id == 1)
+        {
+            c::strncpy(&p->name[0], "WetMix", 23);
+            p->min_val = 0.0f; p->max_val = 1.0f; p->step = 0.02f; p->value = s->p_wet;
+        }
+        else if (id == 2)
+        {
+            c::strncpy(&p->name[0], "DryLevel", 23);
+            p->min_val = 0.0f; p->max_val = 1.0f; p->step = 0.02f; p->value = s->p_dry;
+        }
+        else if (id == 3)
+        {
+            c::strncpy(&p->name[0], "ToneLP", 23);
+            p->min_val = 0.10f; p->max_val = 1.0f; p->step = 0.02f; p->value = s->p_tone;
+        }
+        else if (id == 4)
+        {
+            c::strncpy(&p->name[0], "PreDelayMs", 23);
+            p->min_val = 0.0f; p->max_val = 80.0f; p->step = 2.0f; p->value = s->p_predelay;
+        }
+        else if (id == 5)
+        {
+            c::strncpy(&p->name[0], "TailTrim", 23);
+            p->min_val = 0.25f; p->max_val = 1.0f; p->step = 0.05f; p->value = s->p_tail;
+        }
+        else
+        {
+            return -1;
+        }
+        return 0;
+    }
+    if (op == PLUG_CMD_GET_PARAM && arg)
+    {
+        plug_param_t *p = (plug_param_t *)arg;
+        if (p->id == 0)      { p->value = s->p_preset; }
+        else if (p->id == 1) { p->value = s->p_wet; }
+        else if (p->id == 2) { p->value = s->p_dry; }
+        else if (p->id == 3) { p->value = s->p_tone; }
+        else if (p->id == 4) { p->value = s->p_predelay; }
+        else if (p->id == 5) { p->value = s->p_tail; }
+        else                 { return -1; }
+        return 0;
+    }
+    if (op == PLUG_CMD_SET_PARAM && arg)
+    {
+        plug_param_t *p = (plug_param_t *)arg;
+        if (p->id >= FX_PSX_PARAM_CNT) { return -1; }
+        _set_p(s, p->id, p->value);
+        return 0;
+    }
+    if (op == PLUG_CMD_BAKE && arg)
+    {
+        plug_bake_t *bk = (plug_bake_t *)arg;
+        if (bk->dst_kind == PLUG_ASSET_SOUND && bk->dst)
+        {
+            return _bake_sound_inplace(s, (aot_sound_t *)bk->dst) ? 1 : -1;
+        }
+        return -1;
+    }
+    if (op == PLUG_CMD_NOTE_ON)
+    {
+        _trigger_ping(s);
+        return 1;
+    }
+    if (op == PLUG_CMD_NOTE_OFF)
+    {
+        s->ping_active = false;
+        s->aud_playing = false;
+        if (s->eng) { conv::engine_reset(s->eng); }
+        return 0;
+    }
+    return -1;
+}
+
+void _set_param_from_x(inst_t *s, i32 pid, i32 mx)
+{
+    f32 frac = clamp_f32((f32)(mx - 122) / 236.0f, 0.0f, 1.0f);
+    plug_param_t info;
+    info.id = (u32)pid;
+    if (pl_cmd((u8 *)s, PLUG_CMD_PARAM_INFO, (u8 *)&info) == 0)
+    {
+        f32 val = info.min_val + frac * (info.max_val - info.min_val);
+        _set_p(s, (u32)pid, val);
+    }
+}
+
+u32 pl_event(u8 *inst, event_t *ev)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s || !ev) { return PLUG_EV_NONE; }
+
+    if (ev->type == EV_FOCUS_LOST)
+    {
+        s->drag_param = -1;
+        return PLUG_EV_NONE;
+    }
+
+    if (ev->type == EV_KEY_PRESS)
+    {
+        u8 sc = ev->payload.keys.scancode;
+        if (sc == SC_SPACE)
+        {
+            _trigger_ping(s);
+            return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+        }
+        if (sc == SC_ENTER)
+        {
+            _trigger_speech_test(s);
+            return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+        }
+    }
+    else if (ev->type == EV_MOUSE_BUTTON)
+    {
+        i32 mx = (i32)ev->payload.mouse_buttons.x;
+        i32 my = (i32)ev->payload.mouse_buttons.y;
+        if (!ev->payload.mouse_buttons.pressed)
+        {
+            if (s->drag_param == 5 && s->ir_dirty)
+            {
+                _rebuild_ir(s, s->sample_rate);
+            }
+            s->drag_param = -1;
+            return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+        }
+        if (ev->payload.mouse_buttons.button != 0)
+        {
+            return PLUG_EV_NONE;
+        }
+
+        /* Action row: Ping, Speech Test, Load Custom IR .wav, Clear Tail */
+        if (plug::pt_in(mx, my, 16, 40, 118, 26))
+        {
+            _trigger_ping(s);
+            return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+        }
+        if (plug::pt_in(mx, my, 142, 40, 134, 26))
+        {
+            _trigger_speech_test(s);
+            return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+        }
+        if (plug::pt_in(mx, my, 284, 40, 148, 26))
+        {
+            u8 path[192];
+            if (plug::browse(&path[0], "mode=open;title=Load PSX/Custom IR (.wav/.mp3/.ogg);dir=/audio/ir"))
+            {
+                c::strncpy(&s->ir_path[0], &path[0], 191);
+                s->custom_ir = true;
+                s->ir_dirty  = true;
+                _rebuild_ir(s, s->sample_rate);
+                c::plug_host_change(s->host);
+            }
+            return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED;
+        }
+        if (plug::pt_in(mx, my, 440, 40, 108, 26))
+        {
+            s->ping_active = false;
+            s->aud_playing = false;
+            s->tail_keepalive = 0;
+            if (s->eng) { conv::engine_reset(s->eng); }
+            return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+        }
+        if (s->target_snd && plug::pt_in(mx, my, 556, 40, 140, 26))
+        {
+            _bake_sound_inplace(s, s->target_snd);
+            return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED;
+        }
+
+        /* 5 Built-in PSX SPU Preset Pills */
+        for (u32 pi = 0; pi < PSX_IR_PRESET_COUNT; pi++)
+        {
+            i32 px = 16 + (i32)pi * 138;
+            if (plug::pt_in(mx, my, px, 76, 132, 26))
+            {
+                _set_p(s, 0, (f32)pi);
+                _rebuild_ir(s, s->sample_rate);
+                c::plug_host_change(s->host);
+                return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED;
+            }
+        }
+
+        /* 5 Sliders: WetMix(1), DryLevel(2), ToneLP(3), PreDelayMs(4), TailTrim(5) */
+        for (u32 si = 1; si < FX_PSX_PARAM_CNT; si++)
+        {
+            i32 sy = 118 + (i32)(si - 1) * 34;
+            if (plug::pt_in(mx, my, 122, sy, 236, 22))
+            {
+                s->drag_param = (i32)si;
+                _set_param_from_x(s, (i32)si, mx);
+                c::plug_host_change(s->host);
+                return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED;
+            }
+        }
+    }
+    else if (ev->type == EV_MOUSE_MOVE && s->drag_param >= 0)
+    {
+        _set_param_from_x(s, s->drag_param, ev->payload.mouse_move.x_abs);
+        c::plug_host_change(s->host);
+        return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED;
+    }
+
+    return PLUG_EV_NONE;
+}
+
+u32 pl_tick(u8 *inst, u64 dt_us)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s) { return PLUG_EV_NONE; }
+    return (s->ping_active || s->aud_playing || s->tail_keepalive > 0) ? PLUG_EV_DIRTY : PLUG_EV_NONE;
+}
+
+void _draw_wave_box(canvas_t *sub, i32 x, i32 y, i32 w, i32 h, i16 *data, u32 col, u8 *title)
+{
+    if (w < 40 || h < 28) { return; }
+    c::canvas_fill_rect((u8 *)sub, (u32)x, (u32)y, (u32)w, (u32)h, 0xFF0A0E16);
+    c::canvas_rect((u8 *)sub, (u32)x, (u32)y, (u32)w, (u32)h, 0xFF3E5270);
+    i32 my = y + h / 2;
+    c::canvas_hline((u8 *)sub, (u32)(x + 1), (u32)my, (u32)(w - 2), 0xFF1F2B3D);
+    c::canvas_text_px((u8 *)sub, (u32)(x + 6), (u32)(y + 4), title, 0xFF7FA4CC, 0xFF0A0E16);
+
+    i32 half = h / 2 - 6;
+    if (half < 4) { half = 4; }
+    for (i32 ix = 2; ix < w - 2; ix++)
+    {
+        u32 si = (u32)(((u64)(ix - 2) * 256) / (u64)(w - 4));
+        if (si >= 256) { si = 255; }
+        i32 amp = ((i32)data[si] * half) / 32768;
+        i32 py  = my - amp;
+        i32 y0  = (py < my) ? py : my;
+        i32 y1  = (py > my) ? py : my;
+        if (y1 <= y0) { y1 = y0 + 1; }
+        c::canvas_vline((u8 *)sub, (u32)(x + ix), (u32)y0, (u32)(y1 - y0), col);
+    }
+}
+
+void pl_render(u8 *inst, canvas_t *sub)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s || !sub || !sub->buf) { return; }
+
+    c::canvas_fill_rect((u8 *)sub, 0, 0, sub->w, sub->h, 0xFF121620);
+    c::canvas_text_px((u8 *)sub, 16, 12, "PSX SPU CONVOLUTION REVERB FX (PARTITIONED FFT)", 0xFF7CD4FF, 0xFF121620);
+
+    plug::draw_btn(sub, 16,  40, 118, 26, "Ping [Space]", s->ping_active, false);
+    plug::draw_btn(sub, 142, 40, 134, 26, "Speech [Ent]", s->aud_playing, false);
+    plug::draw_btn(sub, 284, 40, 148, 26, "Load IR .wav", s->custom_ir,   false);
+    plug::draw_btn(sub, 440, 40, 108, 26, "Clear Tail",   false,          false);
+    if (s->target_snd)
+    {
+        plug::draw_btn(sub, 556, 40, 140, 26, "Bake -> Sound", false, false);
+    }
+
+    /* 5 PSX SPU Hardware IR Preset Pills */
+    u32 cur_p = (u32)clamp_i((i64)floor_f32(s->p_preset + 0.5f), 0, PSX_IR_PRESET_COUNT - 1);
+    for (u32 pi = 0; pi < PSX_IR_PRESET_COUNT; pi++)
+    {
+        i32 px = 16 + (i32)pi * 138;
+        if (px + 132 >= (i32)sub->w) { break; }
+        plug::draw_btn(sub, px, 76, 132, 26, conv::psx_preset_name(pi), (!s->custom_ir && cur_p == pi), false);
+    }
+
+    /* 5 Live DSP Parameter Sliders */
+    u32 scol[5];
+    scol[0] = 0xFF4AD2FF;
+    scol[1] = 0xFF66E299;
+    scol[2] = 0xFFF0B45A;
+    scol[3] = 0xFFC28AFF;
+    scol[4] = 0xFFFF7A90;
+
+    for (u32 si = 1; si < FX_PSX_PARAM_CNT; si++)
+    {
+        plug_param_t info;
+        info.id = si;
+        pl_cmd((u8 *)s, PLUG_CMD_PARAM_INFO, (u8 *)&info);
+        i32 sy = 118 + (i32)(si - 1) * 34;
+        u8 lbl[32];
+        if (si == 4)
+        {
+            c::snprintf(&lbl[0], 32, "PreDly:%dms", (i64)floor_f32(info.value + 0.5f));
+        }
+        else
+        {
+            c::snprintf(&lbl[0], 32, "%s:%d%%", &info.name[0], (i64)floor_f32(info.value * 100.0f + 0.5f));
+        }
+        c::canvas_text_px((u8 *)sub, 16, (u32)(sy + 4), &lbl[0], 0xFFD4E0F0, 0xFF121620);
+        f32 frac = (info.value - info.min_val) / (info.max_val - info.min_val);
+        plug::draw_slider(sub, 122, sy, 236, 22, frac, scol[si - 1]);
+    }
+
+    /* Right column: Loaded Impulse Response Envelope + Live Stereo Scope */
+    i32 vx = 376;
+    i32 vw = (i32)sub->w - 392;
+    if (vw > 80 && (i32)sub->h > 290)
+    {
+        _draw_wave_box(sub, vx, 118, vw, 78, &s->ir.preview[0], 0xFF5CE1E6, "PSX IMPULSE RESPONSE");
+        _draw_wave_box(sub, vx, 206, vw, 78, &s->scope[0],      0xFFF2C874, "LIVE WET/DRY OUTPUT");
+    }
+
+    if (sub->h >= 24)
+    {
+        c::canvas_text_px((u8 *)sub, 16, (u32)(sub->h - 22), &s->status[0], 0xFF8FA8C8, 0xFF121620);
+    }
+}
+
+plug_desc_t desc;
+
+void _init_desc()
+{
+    plug::desc_init(&desc, "fx_psx_reverb", "PSX Convolution Reverb",
+                    ".wav", "/tools/fx_psx_reverb.mosl",
+                    PLUG_ROLE_AUDIO_FX,
+                    plug::kind_bit(PLUG_ASSET_SOUND) | plug::kind_bit(PLUG_ASSET_PATH),
+                    PLUG_CAP_WINDOW | PLUG_CAP_MODAL | PLUG_CAP_INLINE | PLUG_CAP_PANEL | PLUG_CAP_HEADLESS | PLUG_CAP_AUDIO | PLUG_CAP_LIVE_EDIT,
+                    720, 340);
+    desc.vt.open          = (u8 *)&pl_open;
+    desc.vt.close         = (u8 *)&pl_close;
+    desc.vt.invoke        = (u8 *)&pl_invoke;
+    desc.vt.event         = (u8 *)&pl_event;
+    desc.vt.tick          = (u8 *)&pl_tick;
+    desc.vt.render        = (u8 *)&pl_render;
+    desc.vt.process_audio = (u8 *)&pl_audio;
+    desc.vt.cmd           = (u8 *)&pl_cmd;
+}
+
+} // namespace fx_psx_reverb
+
+fx_psx_reverb::_init_desc();
+plug::entry(&fx_psx_reverb::desc);
+
+#endif

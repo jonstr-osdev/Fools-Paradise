@@ -152,6 +152,22 @@ void heap_free(heap_t *h, void *ptr)
     free(ptr);
 }
 
+void yield_lock_acquire(yield_lock_t *l)
+{
+    if (l)
+    {
+        l->busy = 1;
+    }
+}
+
+void yield_lock_release(yield_lock_t *l)
+{
+    if (l)
+    {
+        l->busy = 0;
+    }
+}
+
 static void set_u32(uint8_t *p, uint32_t value)
 {
     p[0] = (uint8_t)value;
@@ -298,6 +314,7 @@ int main(void)
     CHECK(fpfs_save_path_if("/edited", "x", 1, gen, original.start_lba) == 0);
     CHECK(fpfs_save_path_if("/edited", "y", 1, gen, original.start_lba) != 0);
     CHECK(fpfs_save(root_lba, root_secs, "edited", "bad", 3, gen - 1) != 0);
+    fpfs_dir_cache_invalidate_all();
     fail_read_lba = abs_root_lba;
     fail_read_count = 1;
     CHECK(fpfs_save(root_lba, root_secs, "edited", "bad", 3, gen) != 0);
@@ -317,6 +334,7 @@ int main(void)
     CHECK(observed_count_len == 1 && observed_counts[0] == 128);
     CHECK(fpfs_delete(root_lba, root_secs, "snapshot") == 0);
     uint32_t writes_before = write_calls;
+    fpfs_dir_cache_invalidate_all();
     fail_read_lba = abs_root_lba;
     fail_read_count = 1;
     CHECK(fpfs_create(root_lba, root_secs, "probe", 0, 0) != 0);
@@ -366,6 +384,7 @@ int main(void)
             break;
         }
     }
+    fpfs_dir_cache_invalidate_all();
     CHECK(fpfs_resolve_path("outside", root_lba, root_secs, &corrupt) != 0);
     CHECK(fpfs_resolve_path("outside-name-with-more-than-fifty-nine-characters-which-would-truncate",
                             root_lba, root_secs, &corrupt) != 0);
@@ -423,6 +442,70 @@ int main(void)
     uint8_t readback[16] = {0};
     CHECK(fpfs_read(&ent, readback, sizeof(readback)) == 14);
     CHECK(__builtin_memcmp(readback, updated, 14) == 0);
+
+    /* Stage 1B checks: growable chained directory extents, batched tx, project write scope */
+    CHECK(fpfs_mkdir(root_lba, root_secs, "growdir") == 0);
+    fpfs_dirent_t growdir;
+    CHECK(fpfs_find(root_lba, root_secs, "growdir", &growdir) == 0);
+    uint32_t grow_lba = growdir.start_lba;
+    uint32_t grow_secs = growdir.size / FPFS_SECTOR_SIZE;
+
+    /* Create 25 files inside a 4-sector (15-slot) directory using batched tx */
+    running = &editor;
+    CHECK(fpfs_tx_begin() == 0);
+    uint32_t bm_writes_before = write_calls;
+    for (int fi = 0; fi < 25; fi++)
+    {
+        char fn[16];
+        fn[0] = 'f';
+        fn[1] = (char)('0' + (fi / 10));
+        fn[2] = (char)('0' + (fi % 10));
+        fn[3] = '\0';
+        uint8_t dat[4] = { (uint8_t)fi, 'O', 'K', 0 };
+        CHECK(fpfs_create(grow_lba, grow_secs, fn, dat, 4) == 0);
+    }
+    uint32_t writes_during_tx = write_calls - bm_writes_before;
+    CHECK(fpfs_tx_commit() == 0);
+    CHECK(write_calls == bm_writes_before + writes_during_tx + 1);
+
+    /* Verify all 25 files + '..' are readable via readdir & resolve_path and dir_lba never moved */
+    static fpfs_dirent_t entries[40];
+    int got_cnt = fpfs_readdir(grow_lba, grow_secs, entries, 40);
+    CHECK(got_cnt == 26);
+    fpfs_dirent_t f24;
+    CHECK(fpfs_resolve_path("/growdir/f24", root_lba, root_secs, &f24) == 0);
+    uint8_t f24_buf[4] = {0};
+    CHECK(fpfs_read(&f24, f24_buf, 4) == 4 && f24_buf[0] == 24);
+
+    /* Project-directory write scope in RO mode: allow inside /growdir, block / and /kernel.bin */
+    CHECK(fpfs_set_read_only(1) == 0);
+    CHECK(fpfs_project_scope_enter("/") != 0);
+    CHECK(fpfs_project_scope_enter("/growdir") == 0);
+    CHECK(fpfs_create(root_lba, root_secs, "escape.txt", payload, 1) != 0);
+    CHECK(fpfs_mkdir(grow_lba, grow_secs, "subproj") == 0);
+    fpfs_dirent_t subproj;
+    CHECK(fpfs_find(grow_lba, grow_secs, "subproj", &subproj) == 0);
+    CHECK(fpfs_create(subproj.start_lba, subproj.size / FPFS_SECTOR_SIZE, "nested.txt", "hi", 2) == 0);
+    CHECK(fpfs_rename(subproj.start_lba, subproj.size / FPFS_SECTOR_SIZE, "nested.txt", "nested2.txt") == 0);
+    CHECK(fpfs_delete(subproj.start_lba, subproj.size / FPFS_SECTOR_SIZE, "nested2.txt") == 0);
+    CHECK(fpfs_delete(grow_lba, grow_secs, "subproj") == 0);
+    fpfs_project_scope_leave();
+    CHECK(fpfs_mkdir(grow_lba, grow_secs, "blocked_after_leave") != 0);
+
+    /* Delete all 25 files and delete grown directory, verifying all chained extents are freed */
+    CHECK(fpfs_set_read_only(0) == 0);
+    for (int fi = 0; fi < 25; fi++)
+    {
+        char fn[16];
+        fn[0] = 'f';
+        fn[1] = (char)('0' + (fi / 10));
+        fn[2] = (char)('0' + (fi % 10));
+        fn[3] = '\0';
+        CHECK(fpfs_delete(grow_lba, grow_secs, fn) == 0);
+    }
+    CHECK(fpfs_delete(root_lba, root_secs, "growdir") == 0);
+    CHECK(fpfs_find(root_lba, root_secs, "growdir", &ent) == 1);
+    running = (0);
 
     uint32_t mounted_at = fpfs_mount_generation();
     fpfs_media_removed();

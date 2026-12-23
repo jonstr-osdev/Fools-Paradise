@@ -1,0 +1,1188 @@
+/*************************************************************************************//*
+/
+/  JonOS Partitioned FFT Convolution Reverb Engine (/lib/audio/conv_reverb.mosl)
+/   - Uniformly Partitioned Overlap-Add (UPOLA) radix-2 FFT convolution (N=1024, B=512)
+/   - Two-real-in-one-complex stereo FFT packing (2 FFTs total per 512-frame stereo block!)
+/   - Dedicated fast mono path for 16 kHz Klatt-80 TTS speech convolution
+/   - Authentic PlayStation 1 (PSX) SPU impulse response presets (/audio/ir/psx_*.wav)
+/     plus arbitrary custom .wav/.mp3/.ogg IR loading via SSOT aot_sound_load_fpfs()
+/   - PlayStation 1 half-rate architecture for >28 kHz streams (48 kHz dry + 24 kHz wet)
+/   - RMS energy-normalized wet gain, pre-delay ring, tone LP damping & 0 PMM leak design
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_AUDIO_CONV_REVERB
+#define MOSL_AUDIO_CONV_REVERB
+
+#include "/lib/c/all.mosl"
+#include "/lib/math.mosl"
+#include "/lib/aot/mixer.mosl"
+
+#define CONV_BLK              512
+#define CONV_FFT              1024
+#define CONV_LOG2             10
+#define CONV_BINS             513
+#define CONV_MAX_PARTS        128
+#define CONV_TTS_MAX_PARTS    48
+#define CONV_PREDELAY_MAX     2048
+
+/* Built-in PlayStation 1 (PSX) SPU Reverb IR Presets */
+#define PSX_IR_HALL           0
+#define PSX_IR_SPACE_ECHO     1
+#define PSX_IR_STUDIO_LARGE   2
+#define PSX_IR_ROOM           3
+#define PSX_IR_HALF_ECHO      4
+#define PSX_IR_PRESET_COUNT   5
+
+namespace conv
+{
+
+/* Precomputed radix-2 Cooley-Tukey FFT tables (initialized once, 0 heap allocs) */
+bool _fft_ready = false;
+u16  _fft_bitrev[CONV_FFT];
+f32  _fft_cos[CONV_BLK];
+f32  _fft_sin[CONV_BLK];
+
+void _fft_init_tables()
+{
+    if (_fft_ready)
+    {
+        return;
+    }
+    for (u32 i = 0; i < CONV_FFT; i++)
+    {
+        u32 x = i;
+        u32 r = 0;
+        for (u32 b = 0; b < CONV_LOG2; b++)
+        {
+            r = (r << 1) | (x & 1);
+            x = x >> 1;
+        }
+        _fft_bitrev[i] = (u16)r;
+    }
+    for (u32 i = 0; i < CONV_BLK; i++)
+    {
+        f32 ang = TAU_F32 * (f32)i / (f32)CONV_FFT;
+        _fft_cos[i] = cos_f32(ang);
+        _fft_sin[i] = sin_f32(ang);
+    }
+    _fft_ready = true;
+}
+
+/* In-place 1024-point radix-2 Cooley-Tukey complex FFT (inverse=true scales by 1/1024). */
+void _fft_1024(f32 *re, f32 *im, bool inverse)
+{
+    if (!_fft_ready)
+    {
+        _fft_init_tables();
+    }
+
+    for (u32 i = 0; i < CONV_FFT; i++)
+    {
+        u32 j = (u32)_fft_bitrev[i];
+        if (i < j)
+        {
+            f32 tr = re[i]; re[i] = re[j]; re[j] = tr;
+            f32 ti = im[i]; im[i] = im[j]; im[j] = ti;
+        }
+    }
+
+    u32 half = 1;
+    u32 step = CONV_BLK;
+    for (u32 stage = 0; stage < CONV_LOG2; stage++)
+    {
+        u32 len = half << 1;
+        for (u32 base = 0; base < CONV_FFT; base += len)
+        {
+            u32 tw = 0;
+            for (u32 k = 0; k < half; k++)
+            {
+                u32 i0 = base + k;
+                u32 i1 = i0 + half;
+                f32 wr = _fft_cos[tw];
+                f32 wi = inverse ? _fft_sin[tw] : -_fft_sin[tw];
+                f32 xr = re[i1];
+                f32 xi = im[i1];
+                f32 tr = xr * wr - xi * wi;
+                f32 ti = xr * wi + xi * wr;
+                f32 ur = re[i0];
+                f32 ui = im[i0];
+                re[i0] = ur + tr;
+                im[i0] = ui + ti;
+                re[i1] = ur - tr;
+                im[i1] = ui - ti;
+                tw += step;
+            }
+        }
+        half = len;
+        step = step >> 1;
+    }
+
+    if (inverse)
+    {
+        f32 inv_n = 1.0f / (f32)CONV_FFT;
+        for (u32 i = 0; i < CONV_FFT; i++)
+        {
+            re[i] = re[i] * inv_n;
+            im[i] = im[i] * inv_n;
+        }
+    }
+}
+
+/* ---- Built-in PSX SPU IR Preset Catalog ---- */
+
+//# Return human-readable display label for a PSX_IR_* preset ID.
+u8 *psx_preset_name(u32 id)
+{
+    u32 k = id % PSX_IR_PRESET_COUNT;
+    if (k == PSX_IR_SPACE_ECHO)   { return "PSX Space Echo"; }
+    if (k == PSX_IR_STUDIO_LARGE) { return "PSX Studio Large"; }
+    if (k == PSX_IR_ROOM)         { return "PSX Room"; }
+    if (k == PSX_IR_HALF_ECHO)    { return "PSX Half Echo"; }
+    return "PSX Hall";
+}
+
+//# Return FPFS path to the authentic PSX SPU impulse response .wav for a PSX_IR_* preset ID.
+u8 *psx_preset_path(u32 id)
+{
+    u32 k = id % PSX_IR_PRESET_COUNT;
+    if (k == PSX_IR_SPACE_ECHO)   { return "/audio/ir/psx_space_echo.wav"; }
+    if (k == PSX_IR_STUDIO_LARGE) { return "/audio/ir/psx_studio_large.wav"; }
+    if (k == PSX_IR_ROOM)         { return "/audio/ir/psx_room.wav"; }
+    if (k == PSX_IR_HALF_ECHO)    { return "/audio/ir/psx_half_echo.wav"; }
+    return "/audio/ir/psx_hall.wav";
+}
+
+/* ---- Partitioned Impulse Response Spectrum ---- */
+
+struct ir_t
+{
+    u32  rate;
+    u32  num_parts;
+    u32  cap_parts;
+    u32  ir_frames;
+    bool stereo;
+    bool valid;
+    f32  norm_gain;
+    f32 *hl_re;
+    f32 *hl_im;
+    f32 *hr_re;
+    f32 *hr_im;
+    i16  preview[256];
+    u8   label[64];
+};
+
+//# Free all FFT partition buffers owned by an ir_t.
+void ir_free(ir_t *ir)
+{
+    if (!ir)
+    {
+        return;
+    }
+    if (ir->hl_re) { c::free((u8 *)ir->hl_re); }
+    if (ir->hl_im) { c::free((u8 *)ir->hl_im); }
+    if (ir->hr_re) { c::free((u8 *)ir->hr_re); }
+    if (ir->hr_im) { c::free((u8 *)ir->hr_im); }
+    c::memset((u8 *)ir, 0, sizeof(ir_t));
+}
+
+bool _ir_ensure_cap(ir_t *ir, u32 parts, bool stereo)
+{
+    if (!ir || parts == 0)
+    {
+        return false;
+    }
+    if (ir->cap_parts >= parts && ir->hl_re && ir->hl_im &&
+        (!stereo || (ir->hr_re && ir->hr_im)))
+    {
+        return true;
+    }
+
+    ir_free(ir);
+    u64 bytes = (u64)parts * (u64)CONV_BINS * 4;
+    ir->hl_re = (f32 *)c::malloc(bytes);
+    ir->hl_im = (f32 *)c::malloc(bytes);
+    if (!ir->hl_re || !ir->hl_im)
+    {
+        ir_free(ir);
+        return false;
+    }
+    if (stereo)
+    {
+        ir->hr_re = (f32 *)c::malloc(bytes);
+        ir->hr_im = (f32 *)c::malloc(bytes);
+        if (!ir->hr_re || !ir->hr_im)
+        {
+            ir_free(ir);
+            return false;
+        }
+    }
+    ir->cap_parts = parts;
+    ir->stereo    = stereo;
+    return true;
+}
+
+/* Sample a channel from interleaved i16 PCM with linear interpolation & optional 3-tap box AA. */
+f32 _sample_pcm_ch(i16 *pcm, u32 frames, u16 ch, u32 ch_idx, f32 pos, bool downsample)
+{
+    f32 inv = 1.0f / 32768.0f;
+    if (pos < 0.0f) { pos = 0.0f; }
+    u32 i0 = (u32)pos;
+    if (i0 >= frames) { return 0.0f; }
+    u32 i1 = (i0 + 1 < frames) ? (i0 + 1) : (frames - 1);
+    f32 fr = pos - (f32)i0;
+
+    u32 c_i = (ch >= 2 && ch_idx == 1) ? 1 : 0;
+    f32 s0  = (f32)pcm[(u64)i0 * (u64)ch + (u64)c_i] * inv;
+    f32 s1  = (f32)pcm[(u64)i1 * (u64)ch + (u64)c_i] * inv;
+    f32 v   = s0 + (s1 - s0) * fr;
+
+    if (downsample && i0 > 0 && i0 + 1 < frames)
+    {
+        f32 sp = (f32)pcm[(u64)(i0 - 1) * (u64)ch + (u64)c_i] * inv;
+        v = sp * 0.25f + v * 0.50f + s1 * 0.25f;
+    }
+    return v;
+}
+
+//# Build FFT-partitioned IR from raw i16 PCM, resampled to target_rate with RMS energy normalization.
+bool ir_load_pcm(ir_t *ir, i16 *pcm, u32 src_frames, u32 src_rate, u16 src_ch,
+                 u32 target_rate, u32 max_parts, bool want_stereo, f32 tail_trim,
+                 u8 *label_opt, bool keep_cap = false)
+{
+    if (!ir || !pcm || src_frames == 0 || src_rate < 4000 || target_rate < 8000)
+    {
+        return false;
+    }
+    if (max_parts == 0 || max_parts > CONV_MAX_PARTS)
+    {
+        max_parts = CONV_MAX_PARTS;
+    }
+    tail_trim = clamp_f32(tail_trim, 0.15f, 1.0f);
+
+    u32 resamp_frames = (u32)(((u64)src_frames * (u64)target_rate) / (u64)src_rate);
+    if (resamp_frames < 16)
+    {
+        resamp_frames = 16;
+    }
+    u32 eff_frames = (u32)((f32)resamp_frames * tail_trim + 0.5f);
+    u32 cap_frames = max_parts * CONV_BLK;
+    bool trimmed   = (tail_trim < 0.99f || eff_frames > cap_frames);
+    if (eff_frames > cap_frames)
+    {
+        eff_frames = cap_frames;
+    }
+    if (eff_frames < 32)
+    {
+        eff_frames = 32;
+    }
+
+    u32 num_parts = (eff_frames + CONV_BLK - 1) / CONV_BLK;
+    if (num_parts == 0) { num_parts = 1; }
+    if (num_parts > max_parts) { num_parts = max_parts; }
+
+    u32 alloc_parts = keep_cap ? max_parts : num_parts;
+    if (!_ir_ensure_cap(ir, alloc_parts, want_stereo))
+    {
+        return false;
+    }
+
+    /* Allocate temporary scratch buffers for FFT partitioning (freed before returning) */
+    f32 *fft_re = (f32 *)c::malloc((u64)CONV_FFT * 4);
+    f32 *fft_im = (f32 *)c::malloc((u64)CONV_FFT * 4);
+    if (!fft_re || !fft_im)
+    {
+        if (fft_re) { c::free((u8 *)fft_re); }
+        if (fft_im) { c::free((u8 *)fft_im); }
+        return false;
+    }
+
+    f32  ratio     = (f32)src_rate / (f32)target_rate;
+    bool down      = (target_rate < src_rate);
+    u32  fade_len  = trimmed ? (target_rate / 14) : 0;
+    if (fade_len > eff_frames / 3) { fade_len = eff_frames / 3; }
+
+    /* Pass 1: measure L2 energy for RMS unity wet normalization + capture 256-sample waveform preview */
+    f32 e_sum = 0.0f;
+    f32 peak  = 0.0f;
+    c::memset((u8 *)&ir->preview[0], 0, 256 * 2);
+    for (u32 i = 0; i < eff_frames; i++)
+    {
+        f32 sp = (f32)i * ratio;
+        f32 wl = 1.0f;
+        if (fade_len > 0 && i + fade_len >= eff_frames)
+        {
+            u32 k = i + fade_len - eff_frames;
+            wl = 0.5f * (1.0f + cos_f32(PI_F32 * (f32)(k + 1) / (f32)fade_len));
+        }
+
+        f32 sl = _sample_pcm_ch(pcm, src_frames, src_ch, 0, sp, down) * wl;
+        f32 sr = (src_ch >= 2) ? (_sample_pcm_ch(pcm, src_frames, src_ch, 1, sp, down) * wl) : sl;
+        f32 m  = want_stereo ? ((sl + sr) * 0.5f) : ((sl + sr) * 0.70710678f);
+
+        if (want_stereo)
+        {
+            e_sum = e_sum + 0.5f * (sl * sl + sr * sr);
+        }
+        else
+        {
+            e_sum = e_sum + m * m;
+        }
+        f32 am = abs_f32(m);
+        if (am > peak) { peak = am; }
+
+        u32 pi = (u32)(((u64)i * 256) / (u64)eff_frames);
+        if (pi < 256)
+        {
+            i32 pv = (i32)(clamp_f32(m, -1.0f, 1.0f) * 32000.0f);
+            if (abs_i((i64)pv) > abs_i((i64)ir->preview[pi]))
+            {
+                ir->preview[pi] = (i16)pv;
+            }
+        }
+    }
+
+    f32 norm = (e_sum > 1e-6f) ? (1.0f / sqrt_f32(e_sum)) : 1.0f;
+    /* Cap excessive boost on near-silent IRs */
+    if (norm > 12.0f) { norm = 12.0f; }
+
+    /* Normalize preview amplitude cleanly for crisp UI visualization */
+    if (peak > 0.001f)
+    {
+        f32 pscale = 0.92f / peak;
+        for (u32 i = 0; i < 256; i++)
+        {
+            i32 v = (i32)((f32)ir->preview[i] * pscale);
+            if (v > 32767)  { v = 32767; }
+            if (v < -32768) { v = -32768; }
+            ir->preview[i] = (i16)v;
+        }
+    }
+
+    /* Pass 2: transform each 512-sample partition into zero-padded 1024-pt FFT spectrum */
+    for (u32 p = 0; p < num_parts; p++)
+    {
+        c::memset((u8 *)fft_re, 0, (u64)CONV_FFT * 4);
+        c::memset((u8 *)fft_im, 0, (u64)CONV_FFT * 4);
+
+        u32 base = p * CONV_BLK;
+        for (u32 k = 0; k < CONV_BLK; k++)
+        {
+            u32 idx = base + k;
+            if (idx >= eff_frames)
+            {
+                break;
+            }
+            f32 sp = (f32)idx * ratio;
+            f32 wl = 1.0f;
+            if (fade_len > 0 && idx + fade_len >= eff_frames)
+            {
+                u32 fk = idx + fade_len - eff_frames;
+                wl = 0.5f * (1.0f + cos_f32(PI_F32 * (f32)(fk + 1) / (f32)fade_len));
+            }
+            f32 sl = _sample_pcm_ch(pcm, src_frames, src_ch, 0, sp, down) * wl * norm;
+            f32 sr = (src_ch >= 2) ? (_sample_pcm_ch(pcm, src_frames, src_ch, 1, sp, down) * wl * norm) : sl;
+
+            if (want_stereo)
+            {
+                fft_re[k] = sl;
+                fft_im[k] = sr;
+            }
+            else
+            {
+                fft_re[k] = (sl + sr) * 0.70710678f;
+                fft_im[k] = 0.0f;
+            }
+        }
+
+        _fft_1024(fft_re, fft_im, false);
+
+        u64 off = (u64)p * (u64)CONV_BINS;
+        if (want_stereo)
+        {
+            /* Unpack two-real-in-one-complex FFT -> Hl[0..512] and Hr[0..512] */
+            for (u32 b = 0; b < CONV_BINS; b++)
+            {
+                u32 bm = (CONV_FFT - b) & (CONV_FFT - 1);
+                f32 zr  = fft_re[b];
+                f32 zi  = fft_im[b];
+                f32 zmr = fft_re[bm];
+                f32 zmi = fft_im[bm];
+                ir->hl_re[off + b] = 0.5f * (zr + zmr);
+                ir->hl_im[off + b] = 0.5f * (zi - zmi);
+                ir->hr_re[off + b] = 0.5f * (zi + zmi);
+                ir->hr_im[off + b] = 0.5f * (zmr - zr);
+            }
+        }
+        else
+        {
+            for (u32 b = 0; b < CONV_BINS; b++)
+            {
+                ir->hl_re[off + b] = fft_re[b];
+                ir->hl_im[off + b] = fft_im[b];
+            }
+        }
+    }
+
+    c::free((u8 *)fft_re);
+    c::free((u8 *)fft_im);
+
+    ir->rate      = target_rate;
+    ir->num_parts = num_parts;
+    ir->ir_frames = eff_frames;
+    ir->stereo    = want_stereo;
+    ir->norm_gain = norm;
+    ir->valid     = true;
+    c::memset(&ir->label[0], 0, 64);
+    if (label_opt && label_opt[0] != 0)
+    {
+        c::strncpy(&ir->label[0], label_opt, 63);
+    }
+    return true;
+}
+
+/* Procedural fallback PSX-style stereo IR if an FPFS .wav file is unavailable. */
+bool ir_synth_fallback(ir_t *ir, u32 preset_id, u32 target_rate, u32 max_parts,
+                       bool want_stereo, f32 tail_trim, bool keep_cap = false)
+{
+    f32 sec = 1.6f;
+    if (preset_id == PSX_IR_SPACE_ECHO)   { sec = 2.2f; }
+    else if (preset_id == PSX_IR_ROOM)    { sec = 0.85f; }
+    else if (preset_id == PSX_IR_HALF_ECHO) { sec = 1.35f; }
+
+    u32 n = (u32)((f32)target_rate * sec);
+    if (n > max_parts * CONV_BLK) { n = max_parts * CONV_BLK; }
+    if (n < 512) { n = 512; }
+
+    i16 *buf = (i16 *)c::malloc((u64)n * 4);
+    if (!buf) { return false; }
+
+    u32 lfsr = 0x51A7F00D ^ (preset_id * 2654435761);
+    f32 lp_l = 0.0f;
+    f32 lp_r = 0.0f;
+    f32 damp = (preset_id == PSX_IR_SPACE_ECHO) ? 0.34f : 0.44f;
+    f32 inv_n = 1.0f / (f32)n;
+    u32 onset = target_rate / 32;
+
+    for (u32 i = 0; i < n; i++)
+    {
+        u32 bit = lfsr & 1;
+        lfsr = (lfsr >> 1) ^ (bit ? 0xB4BCD35C : 0);
+        f32 nl = ((f32)((i32)(lfsr & 0xFFFF) - 32768)) * (1.0f / 32768.0f);
+        bit = lfsr & 1;
+        lfsr = (lfsr >> 1) ^ (bit ? 0xB4BCD35C : 0);
+        f32 nr = ((f32)((i32)(lfsr & 0xFFFF) - 32768)) * (1.0f / 32768.0f);
+
+        f32 t   = (f32)i * inv_n;
+        f32 env = (i < onset) ? 0.0f : exp_f32(-6.2f * t);
+        if (i == onset) { nl = 0.9f; nr = -0.8f; }
+        lp_l = lp_l + (nl * env - lp_l) * damp;
+        lp_r = lp_r + (nr * env - lp_r) * damp;
+
+        buf[(u64)i * 2 + 0] = (i16)(clamp_f32(lp_l * 1.4f, -0.95f, 0.95f) * 30000.0f);
+        buf[(u64)i * 2 + 1] = (i16)(clamp_f32(lp_r * 1.4f, -0.95f, 0.95f) * 30000.0f);
+    }
+
+    bool ok = ir_load_pcm(ir, buf, n, target_rate, 2, target_rate, max_parts,
+                          want_stereo, tail_trim, psx_preset_name(preset_id), keep_cap);
+    c::free((u8 *)buf);
+    return ok;
+}
+
+//# Load any custom .wav/.mp3/.ogg IR from FPFS into FFT partitions (0 leaks).
+bool ir_load_fpfs(ir_t *ir, u8 *path, u32 target_rate, u32 max_parts,
+                  bool want_stereo, f32 tail_trim, bool keep_cap = false)
+{
+    if (!ir || !path || path[0] == 0)
+    {
+        return false;
+    }
+    aot_sound_t snd;
+    c::memset((u8 *)&snd, 0, sizeof(aot_sound_t));
+    if (!aot_sound_load_fpfs(path, &snd))
+    {
+        return false;
+    }
+    bool ok = ir_load_pcm(ir, snd.pcm, snd.frames, snd.rate, snd.channels,
+                          target_rate, max_parts, want_stereo, tail_trim, path, keep_cap);
+    aot_sound_free(&snd);
+    return ok;
+}
+
+//# Load one of the 5 built-in PSX SPU IR presets from /audio/ir/psx_*.wav (with procedural fallback).
+bool ir_load_psx_preset(ir_t *ir, u32 preset_id, u32 target_rate, u32 max_parts,
+                        bool want_stereo, f32 tail_trim, bool keep_cap = false)
+{
+    u32 pid = preset_id % PSX_IR_PRESET_COUNT;
+    if (ir_load_fpfs(ir, psx_preset_path(pid), target_rate, max_parts, want_stereo, tail_trim, keep_cap))
+    {
+        c::memset(&ir->label[0], 0, 64);
+        c::strncpy(&ir->label[0], psx_preset_name(pid), 63);
+        return true;
+    }
+    return ir_synth_fallback(ir, pid, target_rate, max_parts, want_stereo, tail_trim, keep_cap);
+}
+
+/* ---- Single-Slot Fixed-Capacity Shared Cache for 16 kHz Mono TTS (0 PMM Leaks) ---- */
+
+ir_t _tts_ir_cache;
+u32  _tts_ir_cached_preset = 0xFFFFFFFF;
+bool _tts_ir_cache_ready   = false;
+
+//# Return a cached 16 kHz mono PSX IR spectrum (reuses fixed buffer in-place -> 0 PMM leaks).
+ir_t *tts_get_psx_ir(u32 preset_id)
+{
+    u32 pid = preset_id % PSX_IR_PRESET_COUNT;
+    if (_tts_ir_cache_ready && _tts_ir_cached_preset == pid && _tts_ir_cache.valid)
+    {
+        return &_tts_ir_cache;
+    }
+
+    /* Trim slightly for musical speech tail (0.84s Room .. 1.35s Space Echo) */
+    f32 trim = 0.56f;
+    if (pid == PSX_IR_ROOM)            { trim = 1.00f; }
+    else if (pid == PSX_IR_HALL)       { trim = 0.54f; }
+    else if (pid == PSX_IR_SPACE_ECHO) { trim = 0.50f; }
+    else if (pid == PSX_IR_HALF_ECHO)  { trim = 0.72f; }
+
+    if (ir_load_psx_preset(&_tts_ir_cache, pid, 16000, CONV_TTS_MAX_PARTS, false, trim, true))
+    {
+        _tts_ir_cached_preset = pid;
+        _tts_ir_cache_ready   = true;
+        return &_tts_ir_cache;
+    }
+    return (ir_t *)(0);
+}
+
+/* ---- Partitioned Real-Time Convolution Engine (Mono & Stereo) ---- */
+
+struct engine_t
+{
+    ir_t *ir;
+    bool  stereo;
+    bool  half_rate;
+    u32   ext_rate;
+    u32   work_rate;
+    u32   fdl_cap;
+    u32   fdl_head;
+
+    /* Frequency-domain delay line (circular history of input block FFTs) */
+    f32  *fdl_l_re;
+    f32  *fdl_l_im;
+    f32  *fdl_r_re;
+    f32  *fdl_r_im;
+
+    /* Overlap-add + block staging buffers */
+    f32   ola_l[CONV_BLK];
+    f32   ola_r[CONV_BLK];
+    f32   in_l[CONV_BLK];
+    f32   in_r[CONV_BLK];
+    f32   out_l[CONV_BLK];
+    f32   out_r[CONV_BLK];
+    u32   in_fill;
+    u32   out_rd;
+    u32   out_avail;
+
+    /* Heap-resident FFT/accumulator scratch (zero stack pressure!) */
+    f32   fft_re[CONV_FFT];
+    f32   fft_im[CONV_FFT];
+    f32   acc_l_re[CONV_BINS];
+    f32   acc_l_im[CONV_BINS];
+    f32   acc_r_re[CONV_BINS];
+    f32   acc_r_im[CONV_BINS];
+
+    /* Pre-delay ring buffer (up to 85 ms @ 24 kHz) */
+    f32   pd_l[CONV_PREDELAY_MAX];
+    f32   pd_r[CONV_PREDELAY_MAX];
+    u32   pd_pos;
+
+    /* Half-rate 2x decimate / interpolate & tone lowpass / DC blocker state */
+    f32   dec_prev_l;
+    f32   dec_prev_r;
+    f32   dec_mid_l;
+    f32   dec_mid_r;
+    u32   dec_phase;
+    f32   up_prev_l;
+    f32   up_prev_r;
+    f32   up_cur_l;
+    f32   up_cur_r;
+    u32   up_phase;
+
+    f32   lp_l;
+    f32   lp_r;
+    f32   dc_xl;
+    f32   dc_yl;
+    f32   dc_xr;
+    f32   dc_yr;
+
+    /* Live user controls */
+    f32   wet_mix;     /* 0.0..1.0 */
+    f32   dry_level;   /* 0.0..1.0 */
+    f32   tone_lp;     /* 0.05..1.0 (1.0 = bright/open, 0.35 = dark warm PS1) */
+    f32   predelay_ms; /* 0..80 ms */
+};
+
+//# Free all internal buffers of an engine_t (does not free borrowed ir_t).
+void engine_free(engine_t *e)
+{
+    if (!e)
+    {
+        return;
+    }
+    if (e->fdl_l_re) { c::free((u8 *)e->fdl_l_re); }
+    if (e->fdl_l_im) { c::free((u8 *)e->fdl_l_im); }
+    if (e->fdl_r_re) { c::free((u8 *)e->fdl_r_re); }
+    if (e->fdl_r_im) { c::free((u8 *)e->fdl_r_im); }
+    c::memset((u8 *)e, 0, sizeof(engine_t));
+}
+
+//# Clear reverb tail / delay buffers cleanly without freeing memory.
+void engine_reset(engine_t *e)
+{
+    if (!e)
+    {
+        return;
+    }
+    u64 fdl_bytes = (u64)e->fdl_cap * (u64)CONV_BINS * 4;
+    if (e->fdl_l_re) { c::memset((u8 *)e->fdl_l_re, 0, fdl_bytes); }
+    if (e->fdl_l_im) { c::memset((u8 *)e->fdl_l_im, 0, fdl_bytes); }
+    if (e->fdl_r_re) { c::memset((u8 *)e->fdl_r_re, 0, fdl_bytes); }
+    if (e->fdl_r_im) { c::memset((u8 *)e->fdl_r_im, 0, fdl_bytes); }
+    c::memset((u8 *)&e->ola_l[0], 0, (u64)CONV_BLK * 4);
+    c::memset((u8 *)&e->ola_r[0], 0, (u64)CONV_BLK * 4);
+    c::memset((u8 *)&e->in_l[0],  0, (u64)CONV_BLK * 4);
+    c::memset((u8 *)&e->in_r[0],  0, (u64)CONV_BLK * 4);
+    c::memset((u8 *)&e->out_l[0], 0, (u64)CONV_BLK * 4);
+    c::memset((u8 *)&e->out_r[0], 0, (u64)CONV_BLK * 4);
+    c::memset((u8 *)&e->pd_l[0],  0, (u64)CONV_PREDELAY_MAX * 4);
+    c::memset((u8 *)&e->pd_r[0],  0, (u64)CONV_PREDELAY_MAX * 4);
+    e->fdl_head   = 0;
+    e->in_fill    = 0;
+    e->out_rd     = 0;
+    e->out_avail  = 0;
+    e->pd_pos     = 0;
+    e->dec_prev_l = 0.0f; e->dec_prev_r = 0.0f;
+    e->dec_mid_l  = 0.0f; e->dec_mid_r  = 0.0f;
+    e->dec_phase  = 0;
+    e->up_prev_l  = 0.0f; e->up_prev_r  = 0.0f;
+    e->up_cur_l   = 0.0f; e->up_cur_r   = 0.0f;
+    e->up_phase   = 0;
+    e->lp_l       = 0.0f; e->lp_r       = 0.0f;
+    e->dc_xl      = 0.0f; e->dc_yl      = 0.0f;
+    e->dc_xr      = 0.0f; e->dc_yr      = 0.0f;
+}
+
+//# Initialize an engine_t for mono or stereo convolution with fixed FDL capacity.
+bool engine_init(engine_t *e, u32 ext_rate, u32 max_parts, bool stereo)
+{
+    if (!e || ext_rate < 8000 || max_parts == 0)
+    {
+        return false;
+    }
+    if (max_parts > CONV_MAX_PARTS) { max_parts = CONV_MAX_PARTS; }
+
+    engine_free(e);
+    _fft_init_tables();
+
+    u64 fdl_bytes = (u64)max_parts * (u64)CONV_BINS * 4;
+    e->fdl_l_re = (f32 *)c::malloc(fdl_bytes);
+    e->fdl_l_im = (f32 *)c::malloc(fdl_bytes);
+    if (!e->fdl_l_re || !e->fdl_l_im)
+    {
+        engine_free(e);
+        return false;
+    }
+    if (stereo)
+    {
+        e->fdl_r_re = (f32 *)c::malloc(fdl_bytes);
+        e->fdl_r_im = (f32 *)c::malloc(fdl_bytes);
+        if (!e->fdl_r_re || !e->fdl_r_im)
+        {
+            engine_free(e);
+            return false;
+        }
+    }
+
+    e->stereo      = stereo;
+    e->ext_rate    = ext_rate;
+    e->half_rate   = (ext_rate > 28000);
+    e->work_rate   = e->half_rate ? (ext_rate >> 1) : ext_rate;
+    e->fdl_cap     = max_parts;
+    e->wet_mix     = 0.45f;
+    e->dry_level   = 1.0f;
+    e->tone_lp     = 0.68f;
+    e->predelay_ms = 0.0f;
+
+    engine_reset(e);
+    return true;
+}
+
+//# Attach an ir_t to the convolution engine.
+void engine_set_ir(engine_t *e, ir_t *ir)
+{
+    if (!e)
+    {
+        return;
+    }
+    e->ir = ir;
+}
+
+/* Runtime-dispatched SIMD complex MAC over all 513 FFT bins (8-wide AVX2 / 4-wide SSE2 / scalar). */
+u8 _simd_probe = 0;
+u8 _simd_lvl   = 0; /* 0=scalar, 1=SSE2, 2=AVX2 */
+
+void _cmac_513(f32 *ar, f32 *ai, f32 *xr, f32 *xi, f32 *hr, f32 *hi)
+{
+    if (_simd_probe == 0)
+    {
+        if (c::cpu_has_avx2() != 0)      { _simd_lvl = 2; }
+        else if (c::cpu_has_sse2() != 0) { _simd_lvl = 1; }
+        else                             { _simd_lvl = 0; }
+        _simd_probe = 1;
+    }
+
+    if (_simd_lvl == 2)
+    {
+        u64 p_ar = (u64)ar;
+        u64 p_ai = (u64)ai;
+        u64 p_xr = (u64)xr;
+        u64 p_xi = (u64)xi;
+        u64 p_hr = (u64)hr;
+        u64 p_hi = (u64)hi;
+        asm {
+            mov rdi, [p_ar]
+            mov r8,  [p_ai]
+            mov rax, [p_xr]
+            mov rcx, [p_xi]
+            mov rdx, [p_hr]
+            mov rsi, [p_hi]
+            mov r9,  64
+        cmac_avx2_loop:
+            vmovups ymm0, [rax]
+            vmovups ymm1, [rcx]
+            vmovups ymm2, [rdx]
+            vmovups ymm3, [rsi]
+
+            vmulps  ymm4, ymm0, ymm2
+            vmulps  ymm5, ymm1, ymm3
+            vsubps  ymm4, ymm4, ymm5
+            vmovups ymm6, [rdi]
+            vaddps  ymm6, ymm6, ymm4
+            vmovups [rdi], ymm6
+
+            vmulps  ymm0, ymm0, ymm3
+            vmulps  ymm1, ymm1, ymm2
+            vaddps  ymm0, ymm0, ymm1
+            vmovups ymm7, [r8]
+            vaddps  ymm7, ymm7, ymm0
+            vmovups [r8], ymm7
+
+            add rdi, 32
+            add r8,  32
+            add rax, 32
+            add rcx, 32
+            add rdx, 32
+            add rsi, 32
+            sub r9,  1
+            jnz cmac_avx2_loop
+            vzeroupper
+        }
+        f32 a = xr[512]; f32 c = xi[512];
+        f32 d = hr[512]; f32 f = hi[512];
+        ar[512] = ar[512] + (a * d - c * f);
+        ai[512] = ai[512] + (a * f + c * d);
+        return;
+    }
+
+    if (_simd_lvl == 1)
+    {
+        u64 p_ar = (u64)ar;
+        u64 p_ai = (u64)ai;
+        u64 p_xr = (u64)xr;
+        u64 p_xi = (u64)xi;
+        u64 p_hr = (u64)hr;
+        u64 p_hi = (u64)hi;
+        asm {
+            mov rdi, [p_ar]
+            mov r8,  [p_ai]
+            mov rax, [p_xr]
+            mov rcx, [p_xi]
+            mov rdx, [p_hr]
+            mov rsi, [p_hi]
+            mov r9,  128
+        cmac_sse2_loop:
+            movups xmm0, [rax]
+            movups xmm1, [rcx]
+            movups xmm2, [rdx]
+            movups xmm3, [rsi]
+
+            movups xmm4, [rax]
+            mulps  xmm4, xmm2
+            movups xmm5, [rcx]
+            mulps  xmm5, xmm3
+            subps  xmm4, xmm5
+            movups xmm6, [rdi]
+            addps  xmm6, xmm4
+            movups [rdi], xmm6
+
+            mulps  xmm0, xmm3
+            mulps  xmm1, xmm2
+            addps  xmm0, xmm1
+            movups xmm7, [r8]
+            addps  xmm7, xmm0
+            movups [r8], xmm7
+
+            add rdi, 16
+            add r8,  16
+            add rax, 16
+            add rcx, 16
+            add rdx, 16
+            add rsi, 16
+            sub r9,  1
+            jnz cmac_sse2_loop
+        }
+        f32 a = xr[512]; f32 c = xi[512];
+        f32 d = hr[512]; f32 f = hi[512];
+        ar[512] = ar[512] + (a * d - c * f);
+        ai[512] = ai[512] + (a * f + c * d);
+        return;
+    }
+
+    for (u32 b = 0; b < CONV_BINS; b++)
+    {
+        f32 a = xr[b]; f32 c = xi[b];
+        f32 d = hr[b]; f32 f = hi[b];
+        ar[b] = ar[b] + (a * d - c * f);
+        ai[b] = ai[b] + (a * f + c * d);
+    }
+}
+
+/* Execute one 512-sample partitioned FFT convolution block from e->in_l/r into e->out_l/r. */
+void _engine_convolve_block(engine_t *e)
+{
+    ir_t *ir = e->ir;
+    if (!ir || !ir->valid || ir->num_parts == 0)
+    {
+        c::memset((u8 *)&e->out_l[0], 0, (u64)CONV_BLK * 4);
+        if (e->stereo)
+        {
+            c::memset((u8 *)&e->out_r[0], 0, (u64)CONV_BLK * 4);
+        }
+        return;
+    }
+
+    u32 parts = ir->num_parts;
+    if (parts > e->fdl_cap) { parts = e->fdl_cap; }
+
+    /* Zero-pad 512-sample block to 1024-pt complex FFT */
+    c::memcpy((u8 *)&e->fft_re[0], (u8 *)&e->in_l[0], (u64)CONV_BLK * 4);
+    c::memset((u8 *)&e->fft_re[CONV_BLK], 0, (u64)CONV_BLK * 4);
+    if (e->stereo)
+    {
+        c::memcpy((u8 *)&e->fft_im[0], (u8 *)&e->in_r[0], (u64)CONV_BLK * 4);
+        c::memset((u8 *)&e->fft_im[CONV_BLK], 0, (u64)CONV_BLK * 4);
+    }
+    else
+    {
+        c::memset((u8 *)&e->fft_im[0], 0, (u64)CONV_FFT * 4);
+    }
+
+    _fft_1024(&e->fft_re[0], &e->fft_im[0], false);
+
+    /* Store current block spectrum into circular FDL slot at e->fdl_head */
+    u64 h_off = (u64)e->fdl_head * (u64)CONV_BINS;
+    if (e->stereo)
+    {
+        for (u32 b = 0; b < CONV_BINS; b++)
+        {
+            u32 bm  = (CONV_FFT - b) & (CONV_FFT - 1);
+            f32 zr  = e->fft_re[b];
+            f32 zi  = e->fft_im[b];
+            f32 zmr = e->fft_re[bm];
+            f32 zmi = e->fft_im[bm];
+            e->fdl_l_re[h_off + b] = 0.5f * (zr + zmr);
+            e->fdl_l_im[h_off + b] = 0.5f * (zi - zmi);
+            e->fdl_r_re[h_off + b] = 0.5f * (zi + zmi);
+            e->fdl_r_im[h_off + b] = 0.5f * (zmr - zr);
+        }
+    }
+    else
+    {
+        for (u32 b = 0; b < CONV_BINS; b++)
+        {
+            e->fdl_l_re[h_off + b] = e->fft_re[b];
+            e->fdl_l_im[h_off + b] = e->fft_im[b];
+        }
+    }
+
+    /* Complex frequency-domain MAC across all IR partitions */
+    c::memset((u8 *)&e->acc_l_re[0], 0, (u64)CONV_BINS * 4);
+    c::memset((u8 *)&e->acc_l_im[0], 0, (u64)CONV_BINS * 4);
+    if (e->stereo)
+    {
+        c::memset((u8 *)&e->acc_r_re[0], 0, (u64)CONV_BINS * 4);
+        c::memset((u8 *)&e->acc_r_im[0], 0, (u64)CONV_BINS * 4);
+    }
+
+    u32 slot = e->fdl_head;
+    for (u32 p = 0; p < parts; p++)
+    {
+        u64 x_off  = (u64)slot * (u64)CONV_BINS;
+        u64 ir_off = (u64)p * (u64)CONV_BINS;
+
+        f32 *xlr = e->fdl_l_re + x_off;
+        f32 *xli = e->fdl_l_im + x_off;
+        f32 *hlr = ir->hl_re   + ir_off;
+        f32 *hli = ir->hl_im   + ir_off;
+
+        _cmac_513(&e->acc_l_re[0], &e->acc_l_im[0], xlr, xli, hlr, hli);
+
+        if (e->stereo)
+        {
+            f32 *xrr = e->fdl_r_re + x_off;
+            f32 *xri = e->fdl_r_im + x_off;
+            if (ir->stereo && ir->hr_re && ir->hr_im)
+            {
+                _cmac_513(&e->acc_r_re[0], &e->acc_r_im[0], xrr, xri, ir->hr_re + ir_off, ir->hr_im + ir_off);
+            }
+            else
+            {
+                _cmac_513(&e->acc_r_re[0], &e->acc_r_im[0], xrr, xri, hlr, hli);
+            }
+        }
+
+        slot = (slot == 0) ? (e->fdl_cap - 1) : (slot - 1);
+    }
+
+    /* Pack Hermitian conjugate spectra back into 1024-pt complex IFFT */
+    if (e->stereo)
+    {
+        e->fft_re[0]   = e->acc_l_re[0];
+        e->fft_im[0]   = e->acc_r_re[0];
+        e->fft_re[512] = e->acc_l_re[512];
+        e->fft_im[512] = e->acc_r_re[512];
+        for (u32 b = 1; b < 512; b++)
+        {
+            f32 lr = e->acc_l_re[b]; f32 li = e->acc_l_im[b];
+            f32 rr = e->acc_r_re[b]; f32 ri = e->acc_r_im[b];
+            e->fft_re[b]            = lr - ri;
+            e->fft_im[b]            = li + rr;
+            e->fft_re[CONV_FFT - b] = lr + ri;
+            e->fft_im[CONV_FFT - b] = rr - li;
+        }
+    }
+    else
+    {
+        e->fft_re[0]   = e->acc_l_re[0];
+        e->fft_im[0]   = 0.0f;
+        e->fft_re[512] = e->acc_l_re[512];
+        e->fft_im[512] = 0.0f;
+        for (u32 b = 1; b < 512; b++)
+        {
+            e->fft_re[b]            = e->acc_l_re[b];
+            e->fft_im[b]            = e->acc_l_im[b];
+            e->fft_re[CONV_FFT - b] = e->acc_l_re[b];
+            e->fft_im[CONV_FFT - b] = -e->acc_l_im[b];
+        }
+    }
+
+    _fft_1024(&e->fft_re[0], &e->fft_im[0], true);
+
+    /* Overlap-Add + Wet Tone LP damping + DC blocker */
+    f32 lp_a = clamp_f32(e->tone_lp, 0.08f, 1.0f);
+    for (u32 i = 0; i < CONV_BLK; i++)
+    {
+        f32 wl = e->fft_re[i] + e->ola_l[i];
+        e->ola_l[i] = e->fft_re[CONV_BLK + i];
+        e->lp_l     = e->lp_l + (wl - e->lp_l) * lp_a;
+        f32 dcl     = 0.994f * (e->dc_yl + e->lp_l - e->dc_xl);
+        e->dc_xl    = e->lp_l;
+        e->dc_yl    = dcl;
+        e->out_l[i] = dcl;
+
+        if (e->stereo)
+        {
+            f32 wr = e->fft_im[i] + e->ola_r[i];
+            e->ola_r[i] = e->fft_im[CONV_BLK + i];
+            e->lp_r     = e->lp_r + (wr - e->lp_r) * lp_a;
+            f32 dcr     = 0.994f * (e->dc_yr + e->lp_r - e->dc_xr);
+            e->dc_xr    = e->lp_r;
+            e->dc_yr    = dcr;
+            e->out_r[i] = dcr;
+        }
+    }
+
+    e->fdl_head = e->fdl_head + 1;
+    if (e->fdl_head >= e->fdl_cap)
+    {
+        e->fdl_head = 0;
+    }
+}
+
+//# Fast zero-latency 512-sample mono float block processor (ideal for 16 kHz Klatt-80 TTS).
+void engine_process_mono_block512(engine_t *e, f32 *in_512, f32 *out_512, f32 dry_gain, f32 wet_gain)
+{
+    if (!e || !in_512 || !out_512)
+    {
+        return;
+    }
+    if (!e->ir || !e->ir->valid || wet_gain <= 0.001f)
+    {
+        for (u32 i = 0; i < CONV_BLK; i++)
+        {
+            out_512[i] = in_512[i] * dry_gain;
+        }
+        return;
+    }
+
+    c::memcpy((u8 *)&e->in_l[0], (u8 *)in_512, (u64)CONV_BLK * 4);
+    _engine_convolve_block(e);
+
+    for (u32 i = 0; i < CONV_BLK; i++)
+    {
+        out_512[i] = in_512[i] * dry_gain + e->out_l[i] * wet_gain;
+    }
+}
+
+/* Push one stereo working-rate sample into the block engine and pop one wet stereo sample. */
+void _engine_step_work_stereo(engine_t *e, f32 in_l, f32 in_r, f32 *out_wl, f32 *out_wr)
+{
+    u32 pd_samps = (u32)(clamp_f32(e->predelay_ms, 0.0f, 80.0f) * 0.001f * (f32)e->work_rate);
+    if (pd_samps >= CONV_PREDELAY_MAX) { pd_samps = CONV_PREDELAY_MAX - 1; }
+
+    f32 src_l = in_l;
+    f32 src_r = in_r;
+    if (pd_samps > 0)
+    {
+        u32 rd = (e->pd_pos + CONV_PREDELAY_MAX - pd_samps) & (CONV_PREDELAY_MAX - 1);
+        src_l = e->pd_l[rd];
+        src_r = e->pd_r[rd];
+        e->pd_l[e->pd_pos] = in_l;
+        e->pd_r[e->pd_pos] = in_r;
+        e->pd_pos = (e->pd_pos + 1) & (CONV_PREDELAY_MAX - 1);
+    }
+
+    e->in_l[e->in_fill] = src_l;
+    e->in_r[e->in_fill] = src_r;
+    e->in_fill++;
+
+    if (e->in_fill >= CONV_BLK)
+    {
+        _engine_convolve_block(e);
+        e->in_fill   = 0;
+        e->out_rd    = 0;
+        e->out_avail = CONV_BLK;
+    }
+
+    if (e->out_avail > 0)
+    {
+        *out_wl = e->out_l[e->out_rd];
+        *out_wr = e->out_r[e->out_rd];
+        e->out_rd++;
+        e->out_avail--;
+    }
+    else
+    {
+        *out_wl = 0.0f;
+        *out_wr = 0.0f;
+    }
+}
+
+//# Process interleaved stereo i16 PCM in-place (arbitrary block size; auto half-rate > 28 kHz).
+void engine_process_stereo_i16(engine_t *e, i16 *io_lr, u32 frames)
+{
+    if (!e || !io_lr || frames == 0)
+    {
+        return;
+    }
+
+    f32 dry = clamp_f32(e->dry_level, 0.0f, 1.5f);
+    f32 wet = clamp_f32(e->wet_mix,   0.0f, 1.5f);
+    f32 inv = 1.0f / 32768.0f;
+
+    if (!e->ir || !e->ir->valid || wet <= 0.001f)
+    {
+        if (abs_f32(dry - 1.0f) < 0.002f)
+        {
+            return;
+        }
+        for (u32 i = 0; i < frames * 2; i++)
+        {
+            f32 v = (f32)io_lr[i] * dry;
+            io_lr[i] = (i16)clamp_i((i64)v, -32768, 32767);
+        }
+        return;
+    }
+
+    if (!e->half_rate)
+    {
+        /* Fast direct-rate path (e.g. 16 kHz / 22.05 kHz / 24 kHz) */
+        for (u32 i = 0; i < frames; i++)
+        {
+            f32 dl = (f32)io_lr[i * 2 + 0] * inv;
+            f32 dr = (f32)io_lr[i * 2 + 1] * inv;
+            f32 wl = 0.0f;
+            f32 wr = 0.0f;
+            _engine_step_work_stereo(e, dl, dr, &wl, &wr);
+
+            f32 ol = dl * dry + wl * wet;
+            f32 or_v = dr * dry + wr * wet;
+            /* Gentle tape soft limiter prevents digital clipping on dense reverb peaks */
+            ol   = ol   / (1.0f + 0.16f * abs_f32(ol));
+            or_v = or_v / (1.0f + 0.16f * abs_f32(or_v));
+            io_lr[i * 2 + 0] = (i16)(clamp_f32(ol,   -0.98f, 0.98f) * 32767.0f);
+            io_lr[i * 2 + 1] = (i16)(clamp_f32(or_v, -0.98f, 0.98f) * 32767.0f);
+        }
+    }
+    else
+    {
+        /* PlayStation 1 half-rate architecture: full-rate dry + 2x decimated wet convolution */
+        for (u32 i = 0; i < frames; i++)
+        {
+            f32 dl = (f32)io_lr[i * 2 + 0] * inv;
+            f32 dr = (f32)io_lr[i * 2 + 1] * inv;
+            f32 wl = 0.0f;
+            f32 wr = 0.0f;
+
+            if (e->dec_phase == 0)
+            {
+                e->dec_mid_l = dl;
+                e->dec_mid_r = dr;
+                e->dec_phase = 1;
+                /* Interpolated midpoint from half-rate wet stream */
+                wl = 0.5f * (e->up_prev_l + e->up_cur_l);
+                wr = 0.5f * (e->up_prev_r + e->up_cur_r);
+            }
+            else
+            {
+                /* 3-tap [0.25, 0.5, 0.25] anti-aliasing decimation into work_rate */
+                f32 aa_l = 0.25f * e->dec_prev_l + 0.50f * e->dec_mid_l + 0.25f * dl;
+                f32 aa_r = 0.25f * e->dec_prev_r + 0.50f * e->dec_mid_r + 0.25f * dr;
+                e->dec_prev_l = dl;
+                e->dec_prev_r = dr;
+                e->dec_phase  = 0;
+
+                f32 next_l = 0.0f;
+                f32 next_r = 0.0f;
+                _engine_step_work_stereo(e, aa_l, aa_r, &next_l, &next_r);
+                e->up_prev_l = e->up_cur_l;
+                e->up_prev_r = e->up_cur_r;
+                e->up_cur_l  = next_l;
+                e->up_cur_r  = next_r;
+                wl = e->up_prev_l;
+                wr = e->up_prev_r;
+            }
+
+            f32 ol   = dl * dry + wl * wet;
+            f32 or_v = dr * dry + wr * wet;
+            ol   = ol   / (1.0f + 0.16f * abs_f32(ol));
+            or_v = or_v / (1.0f + 0.16f * abs_f32(or_v));
+            io_lr[i * 2 + 0] = (i16)(clamp_f32(ol,   -0.98f, 0.98f) * 32767.0f);
+            io_lr[i * 2 + 1] = (i16)(clamp_f32(or_v, -0.98f, 0.98f) * 32767.0f);
+        }
+    }
+}
+
+} // namespace conv
+
+#endif

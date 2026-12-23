@@ -40,6 +40,7 @@ typedef struct include_stk   include_stk_t;
 typedef struct code_misc     code_misc_t;
 typedef struct ic_ctx_stk    ic_ctx_stk_t;
 typedef struct array_dim     array_dim_t;
+typedef struct jit_module    jit_module_t;
 
 /* ==== Token enum ==== */
 
@@ -574,13 +575,17 @@ struct member_lst {
 
 /* ==== Hash table ==== */
 
+#define HTF_RESIZABLE   0x0001u
+
 struct hash_table {
     hash_entry_t **buckets;
     hash_entry_t  *retired;     /* still referenced by existing JIT code */
     u64            mask;        /* bucket_count - 1 (power of 2) */
     u32            count;
     u32            next_seq;
-    hash_table_t  *parent;     /* parent table for lookup chain (NULL = root) */
+    hash_table_t  *parent;      /* parent table for lookup chain (NULL = root) */
+    void          *owner_heap;  /* optional heap_t * owning buckets for safe rehash */
+    u32            flags;       /* HTF_* flags (stack-staged tables leave 0) */
 };
 
 /* ==== Compiler context ==== */
@@ -705,6 +710,7 @@ struct compiler_ctx {
     debug_info_t   *top_level_dbg;
     u32             last_end_line;
     void           *target_task;
+    jit_module_t   *target_module;
     hash_fun_t     *hotpatched_fun;
     u64             hotpatched_old_addr;
     u32             hotpatched_old_size;
@@ -740,6 +746,9 @@ extern void *g_jit_abort_task;
 /* Core */
 void             lang_init(void);
 hash_table_t    *lang_get_root_ht(void);
+void             lang_set_base_ht(hash_table_t *ht);
+hash_table_t    *lang_get_base_ht(void);
+hash_table_t    *lang_get_task_ht(void);
 i32              compiler_entry(void *task, char *source, char *filename);
 i32              lang_compile_file(const char *path, u32 cf_flags);
 i32              lang_get_progress(lang_progress_t *out);
@@ -751,6 +760,26 @@ void             lang_prog_stmt_done(compiler_ctx_t *cc, i64 code_size);
 void             lang_prog_maybe_yield(compiler_ctx_t *cc);
 compiler_ctx_t  *compiler_ctx_new(char *source, u32 flags, char *filename);
 compiler_ctx_t  *compiler_ctx_new_for_task(void *target_task, char *source, u32 flags, char *filename);
+compiler_ctx_t  *compiler_ctx_new_for_module(jit_module_t *mod, char *source, u32 flags, char *filename);
+
+/* Unloadable JIT Module Arena (game scripts + plugins) */
+jit_module_t    *jit_module_create(const char *name, hash_table_t *parent_ht);
+jit_module_t    *jit_module_create_kernel(const char *name, hash_table_t *parent_ht);
+i32              jit_module_compile_file(jit_module_t *mod, const char *path, u32 cf_flags);
+i32              jit_module_compile_buf(jit_module_t *mod, const char *src, const char *filename, u32 cc_flags);
+i32              jit_module_hotpatch(jit_module_t *mod, const char *slice, const char *filename, u32 start_line);
+void            *jit_module_find_fn(jit_module_t *mod, const char *name);
+void            *jit_module_find_var(jit_module_t *mod, const char *name);
+hash_table_t    *jit_module_get_ht(jit_module_t *mod);
+const char      *jit_module_last_error(jit_module_t *mod);
+void             jit_module_retire_code(jit_module_t *mod, void *retired_node);
+void             jit_module_destroy(jit_module_t *mod);
+void             jit_module_detach_for_task(uint32_t task_id);
+i64              jit_call0(void *fn);
+i64              jit_call1(void *fn, u64 a0);
+i64              jit_call2(void *fn, u64 a0, u64 a1);
+i64              jit_call3(void *fn, u64 a0, u64 a1, u64 a2);
+i64              jit_call4(void *fn, u64 a0, u64 a1, u64 a2, u64 a3);
 void             compiler_ctx_reset(compiler_ctx_t *cc);
 void             compiler_ctx_del(compiler_ctx_t *cc);
 void             lang_free_jit_code(compiler_ctx_t *cc, void *code);

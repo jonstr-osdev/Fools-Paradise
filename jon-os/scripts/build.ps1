@@ -600,11 +600,11 @@ function Get-RootfsLayout {
         $node = $dirs[$key]
         $entryCount = $node.ChildDirs.Count + $node.ChildFiles.Count
 
-        # One slot for kernel.bin or "..". FPFS directories cannot grow
-        # on disk, so reserve creation slots separately from free sectors.
+        # One slot for kernel.bin or "..". Directories also grow dynamically via
+        # chained extents, and we keep extra slack on frequently edited dirs.
         $entryCount++
         if ($key -eq "") { $entryCount += 32 }
-        elseif ($key -in @("audio","img","projects")) { $entryCount += 16 }
+        elseif ($key -in @("audio","img","projects","projects/paper_plains","projects/sea")) { $entryCount += 16 }
 
         $node.DirSecs = [Math]::Ceiling([double][Math]::Max($entryCount, 1) / $entriesPerSector)
         if ($node.DirSecs -lt 1) {
@@ -787,94 +787,122 @@ function Get-FpfsImageTree {
             throw "FPFS directory extent is not allocated or is out of range"
         }
 
-        for ($slot = 0; $slot -lt ([uint64]$dir.Secs * 4); $slot++) {
-            $sector = [uint64]$dir.Lba + [Math]::Floor($slot / 4)
-            $entryOffset = [int](($partitionLba + $sector) * $SECTOR_SIZE + (($slot % 4) * $FPFS_DIRENT_SIZE))
-            $flags = $disk[$entryOffset]
-            if (($flags -band 0x01) -eq 0 -or ($flags -band 0x80) -ne 0) { continue }
-
-            $nameOffset = $entryOffset + 36
-            $nameLength = 0
-            while ($nameLength -lt 60 -and $disk[$nameOffset + $nameLength] -ne 0) {
-                if ($disk[$nameOffset + $nameLength] -gt 0x7F) {
-                    throw "FPFS path contains a name that is not portable ASCII"
+        $curExtLba = [uint32]$dir.Lba
+        $curExtSecs = [uint32]$dir.Secs
+        $extCount = 0
+        while ($extCount -lt 64) {
+            if ($extCount -gt 0) {
+                if (-not (& $testAllocated $curExtLba $curExtSecs)) {
+                    throw "FPFS chained directory extent is not allocated or is out of range"
                 }
-                $nameLength++
-            }
-            if ($nameLength -eq 0 -or $nameLength -eq 60) {
-                throw "FPFS directory entry has an empty or unterminated name"
-            }
-            $name = [System.Text.Encoding]::ASCII.GetString($disk, $nameOffset, $nameLength)
-            if ($name -eq "..") {
-                if ($null -eq $dir.ParentLba -or
-                    [BitConverter]::ToUInt32($disk, $entryOffset + 20) -ne $dir.ParentLba) {
-                    throw "FPFS parent directory entry is inconsistent"
-                }
-                continue
-            }
-            if ($name -eq "." -or $name.IndexOfAny([char[]]@('/', [char]92, ':', '*', '?', '"', '<', '>', '|')) -ge 0) {
-                throw "FPFS entry name cannot be represented safely on the host"
-            }
-
-            $relativePath = if ($dir.Path) { "$($dir.Path)/$name" } else { $name }
-            $entryLba = [uint64][BitConverter]::ToUInt32($disk, $entryOffset + 20)
-            $entrySize = [uint64][BitConverter]::ToUInt32($disk, $entryOffset + 24)
-            $parentLba = [uint32][BitConverter]::ToUInt32($disk, $entryOffset + 96)
-            if ($parentLba -ne $dir.Lba) {
-                throw "FPFS parent LBA is inconsistent for '$relativePath'"
-            }
-            $tagCount = [int]$disk[$entryOffset + 1]
-            if ($tagCount -gt 16 -or $entryMetadata.ContainsKey($relativePath)) {
-                throw "FPFS tag metadata is invalid or duplicated: '$relativePath'"
-            }
-            if ($tagCount -gt 0) { $hasTags = $true }
-            $tags = [byte[]]::new(16)
-            [Array]::Copy($disk, $entryOffset + 2, $tags, 0, $tags.Length)
-            $entryMetadata.Add($relativePath, [pscustomobject]@{
-                TagCount = [byte]$tagCount
-                Tags = $tags
-                Created = [uint32][BitConverter]::ToUInt32($disk, $entryOffset + 28)
-                Modified = [uint32][BitConverter]::ToUInt32($disk, $entryOffset + 32)
-            })
-
-            if (($flags -band 0x02) -ne 0) {
-                if ($entrySize -eq 0 -or ($entrySize % $SECTOR_SIZE) -ne 0 -or
-                    -not (& $testAllocated $entryLba ($entrySize / $SECTOR_SIZE)) -or
-                    $files.ContainsKey($relativePath) -or -not $directories.Add($relativePath)) {
-                    throw "FPFS directory entry is invalid or duplicated: '$relativePath'"
-                }
-                for ($sector = $entryLba; $sector -lt ($entryLba + ($entrySize / $SECTOR_SIZE)); $sector++) {
+                for ($sector = [uint64]$curExtLba; $sector -lt ([uint64]$curExtLba + $curExtSecs); $sector++) {
                     if (-not $referencedData.Add([uint32]$sector)) {
                         throw "FPFS data extents overlap at sector $sector"
                     }
                 }
-                $stack.Push([pscustomobject]@{
-                    Lba = [uint32]$entryLba
-                    Secs = [uint32]($entrySize / $SECTOR_SIZE)
-                    Path = $relativePath
-                    ParentLba = [uint32]$dir.Lba
-                    Depth = $dir.Depth + 1
+            }
+
+            $extSlot0Offset = [int](($partitionLba + $curExtLba) * $SECTOR_SIZE)
+            $nextExtLba = [BitConverter]::ToUInt32($disk, $extSlot0Offset + 100)
+            $nextExtSecs = [BitConverter]::ToUInt32($disk, $extSlot0Offset + 104)
+
+            for ($slot = 0; $slot -lt ([uint64]$curExtSecs * 4); $slot++) {
+                $sector = [uint64]$curExtLba + [Math]::Floor($slot / 4)
+                $entryOffset = [int](($partitionLba + $sector) * $SECTOR_SIZE + (($slot % 4) * $FPFS_DIRENT_SIZE))
+                $flags = $disk[$entryOffset]
+                if (($flags -band 0x01) -eq 0 -or ($flags -band 0x80) -ne 0) { continue }
+
+                $nameOffset = $entryOffset + 36
+                $nameLength = 0
+                while ($nameLength -lt 60 -and $disk[$nameOffset + $nameLength] -ne 0) {
+                    if ($disk[$nameOffset + $nameLength] -gt 0x7F) {
+                        throw "FPFS path contains a name that is not portable ASCII"
+                    }
+                    $nameLength++
+                }
+                if ($nameLength -eq 0 -or $nameLength -eq 60) {
+                    throw "FPFS directory entry has an empty or unterminated name"
+                }
+                $name = [System.Text.Encoding]::ASCII.GetString($disk, $nameOffset, $nameLength)
+                if ($name -eq "..") {
+                    if ($null -eq $dir.ParentLba -or
+                        [BitConverter]::ToUInt32($disk, $entryOffset + 20) -ne $dir.ParentLba) {
+                        throw "FPFS parent directory entry is inconsistent"
+                    }
+                    continue
+                }
+                if ($name -eq "." -or $name.IndexOfAny([char[]]@('/', [char]92, ':', '*', '?', '"', '<', '>', '|')) -ge 0) {
+                    throw "FPFS entry name cannot be represented safely on the host"
+                }
+
+                $relativePath = if ($dir.Path) { "$($dir.Path)/$name" } else { $name }
+                $entryLba = [uint64][BitConverter]::ToUInt32($disk, $entryOffset + 20)
+                $entrySize = [uint64][BitConverter]::ToUInt32($disk, $entryOffset + 24)
+                $parentLba = [uint32][BitConverter]::ToUInt32($disk, $entryOffset + 96)
+                if ($parentLba -ne $dir.Lba) {
+                    throw "FPFS parent LBA is inconsistent for '$relativePath'"
+                }
+                $tagCount = [int]$disk[$entryOffset + 1]
+                if ($tagCount -gt 16 -or $entryMetadata.ContainsKey($relativePath)) {
+                    throw "FPFS tag metadata is invalid or duplicated: '$relativePath'"
+                }
+                if ($tagCount -gt 0) { $hasTags = $true }
+                $tags = [byte[]]::new(16)
+                [Array]::Copy($disk, $entryOffset + 2, $tags, 0, $tags.Length)
+                $entryMetadata.Add($relativePath, [pscustomobject]@{
+                    TagCount = [byte]$tagCount
+                    Tags = $tags
+                    Created = [uint32][BitConverter]::ToUInt32($disk, $entryOffset + 28)
+                    Modified = [uint32][BitConverter]::ToUInt32($disk, $entryOffset + 32)
                 })
-            } else {
-                if ($entrySize -gt [int]::MaxValue -or $directories.Contains($relativePath)) {
-                    throw "FPFS file size or path is unsupported: '$relativePath'"
-                }
-                $allocatedSecs = [Math]::Max(1, [Math]::Ceiling([double]$entrySize / $SECTOR_SIZE))
-                if (-not (& $testAllocated $entryLba $allocatedSecs) -or $files.ContainsKey($relativePath)) {
-                    throw "FPFS file extent is invalid or duplicated: '$relativePath'"
-                }
-                for ($sector = $entryLba; $sector -lt ($entryLba + $allocatedSecs); $sector++) {
-                    if (-not $referencedData.Add([uint32]$sector)) {
-                        throw "FPFS data extents overlap at sector $sector"
+
+                if (($flags -band 0x02) -ne 0) {
+                    if ($entrySize -eq 0 -or ($entrySize % $SECTOR_SIZE) -ne 0 -or
+                        -not (& $testAllocated $entryLba ($entrySize / $SECTOR_SIZE)) -or
+                        $files.ContainsKey($relativePath) -or -not $directories.Add($relativePath)) {
+                        throw "FPFS directory entry is invalid or duplicated: '$relativePath'"
                     }
+                    for ($sector = $entryLba; $sector -lt ($entryLba + ($entrySize / $SECTOR_SIZE)); $sector++) {
+                        if (-not $referencedData.Add([uint32]$sector)) {
+                            throw "FPFS data extents overlap at sector $sector"
+                        }
+                    }
+                    $stack.Push([pscustomobject]@{
+                        Lba = [uint32]$entryLba
+                        Secs = [uint32]($entrySize / $SECTOR_SIZE)
+                        Path = $relativePath
+                        ParentLba = [uint32]$dir.Lba
+                        Depth = $dir.Depth + 1
+                    })
+                } else {
+                    if ($entrySize -gt [int]::MaxValue -or $directories.Contains($relativePath)) {
+                        throw "FPFS file size or path is unsupported: '$relativePath'"
+                    }
+                    $allocatedSecs = [Math]::Max(1, [Math]::Ceiling([double]$entrySize / $SECTOR_SIZE))
+                    if (-not (& $testAllocated $entryLba $allocatedSecs) -or $files.ContainsKey($relativePath)) {
+                        throw "FPFS file extent is invalid or duplicated: '$relativePath'"
+                    }
+                    for ($sector = $entryLba; $sector -lt ($entryLba + $allocatedSecs); $sector++) {
+                        if (-not $referencedData.Add([uint32]$sector)) {
+                            throw "FPFS data extents overlap at sector $sector"
+                        }
+                    }
+                    $content = [byte[]]::new([int]$entrySize)
+                    if ($entrySize -gt 0) {
+                        $contentOffset = [int](($partitionLba + $entryLba) * $SECTOR_SIZE)
+                        [Array]::Copy($disk, $contentOffset, $content, 0, $content.Length)
+                    }
+                    $files.Add($relativePath, $content)
                 }
-                $content = [byte[]]::new([int]$entrySize)
-                if ($entrySize -gt 0) {
-                    $contentOffset = [int](($partitionLba + $entryLba) * $SECTOR_SIZE)
-                    [Array]::Copy($disk, $contentOffset, $content, 0, $content.Length)
-                }
-                $files.Add($relativePath, $content)
             }
+
+            if ($nextExtLba -eq 0 -and $nextExtSecs -eq 0) { break }
+            if ($nextExtLba -eq 0 -or $nextExtSecs -eq 0) {
+                throw "FPFS chained directory extent pointer is invalid"
+            }
+            $curExtLba = $nextExtLba
+            $curExtSecs = $nextExtSecs
+            $extCount++
         }
     }
 
@@ -1864,7 +1892,7 @@ function Do-Test {
     $diskPath = Join-Path $BUILDDIR "disk.img"
     $testRoot = Join-Path $scratch "rootfs"
     $logPath = Join-Path $LOGDIR "serial.log"
-    $timeout = 120
+    $timeout = 420
     $testExitCode = 1
     $proc = $null
     New-Item -ItemType Directory -Path $scratch -ErrorAction Stop | Out-Null

@@ -32,6 +32,7 @@ struct pp_shelter_t
 {
     sea::fort_slot_t    slots[PP_SHELTER_SLOTS];
     vec3_f32_t          slot_pos[PP_SHELTER_SLOTS];
+    u64                 slot_ents[PP_SHELTER_SLOTS];
     u64                 plank_ents[2];
     u64                 plank_ents_hi[2][2];
     u64                 curtain_ents[2];
@@ -156,7 +157,27 @@ void shelter_sync_visuals(pp_shelter_t *sh, pp_world_t *pw, sea::world_t *w, pp_
     }
 }
 
-//# Initialize the Origin House fortification slots from persistent chunk_delta_store_t.
+void _ppsh_sync_fort_comp(pp_shelter_t *sh, sea::world_t *w, u32 idx)
+{
+    if (!sh || !w || idx >= PP_SHELTER_SLOTS || sh->slot_ents[idx] == 0)
+    {
+        return;
+    }
+    sea::fort_comp_t *fc = sea::world_get_fort(w, sh->slot_ents[idx]);
+    if (fc)
+    {
+        fc->slot_kind      = sh->slots[idx].kind;
+        fc->planks         = sh->slots[idx].planks;
+        fc->curtain_closed = sh->slots[idx].curtain_closed;
+        fc->trap_kind      = sh->slots[idx].trap_kind;
+        fc->locked         = sh->slots[idx].locked;
+        fc->trap_armed     = sh->slots[idx].trap_armed;
+        fc->hp             = sh->slots[idx].hp;
+        fc->shelter_id     = 1;
+    }
+}
+
+//# Initialize the Origin House fortification slots from JSON preset + persistent chunk_delta_store_t.
 void shelter_init(pp_shelter_t *sh, pp_world_t *pw, sea::world_t *w, pp_assets_t *pa)
 {
     if (!sh || !pw)
@@ -172,10 +193,60 @@ void shelter_init(pp_shelter_t *sh, pp_world_t *pw, sea::world_t *w, pp_assets_t
     sh->slot_pos[PP_SHL_FRONT_DOOR]  = vec3_f32(ho.x - 0.40f, ho.y + 1.35f, ho.z + 4.00f);
     sh->slot_pos[PP_SHL_HALL_TRAP]   = vec3_f32(ho.x - 0.20f, ho.y + 0.30f, ho.z + 2.60f);
 
-    sea::fort_slot_load(&pw->cm.deltas, 0, 0, 200, KIT_SLOT_WINDOW,  &sh->slots[PP_SHL_WIN_FRONT]);
-    sea::fort_slot_load(&pw->cm.deltas, 0, 0, 201, KIT_SLOT_WINDOW,  &sh->slots[PP_SHL_WIN_KITCHEN]);
-    sea::fort_slot_load(&pw->cm.deltas, 0, 0, 202, KIT_SLOT_DOOR,    &sh->slots[PP_SHL_FRONT_DOOR]);
-    sea::fort_slot_load(&pw->cm.deltas, 0, 0, 203, KIT_SLOT_HALLWAY, &sh->slots[PP_SHL_HALL_TRAP]);
+    u8 spath[160];
+    u8 *src = resolve_vfs_path("/projects/paper_plains/data/shelter.json", &spath[0], 160);
+    sea::shelter_preset_t preset;
+    sea::shelter_preset_init(&preset, 1, "Origin House");
+    bool loaded_json = sea::shelter_defs_load_json_fpfs(&preset, src) && (preset.slot_count >= PP_SHELTER_SLOTS);
+
+    if (loaded_json)
+    {
+        for (u32 i = 0; i < PP_SHELTER_SLOTS; i++)
+        {
+            sea::fort_slot_t *ps = &preset.slots[i];
+            sea::fort_slot_load(&pw->cm.deltas, ps->cx, ps->cz, ps->local_id, ps->kind, &sh->slots[i]);
+        }
+    }
+    else
+    {
+        sea::fort_slot_load(&pw->cm.deltas, 0, 0, 200, KIT_SLOT_WINDOW,  &sh->slots[PP_SHL_WIN_FRONT]);
+        sea::fort_slot_load(&pw->cm.deltas, 0, 0, 201, KIT_SLOT_WINDOW,  &sh->slots[PP_SHL_WIN_KITCHEN]);
+        sea::fort_slot_load(&pw->cm.deltas, 0, 0, 202, KIT_SLOT_DOOR,    &sh->slots[PP_SHL_FRONT_DOOR]);
+        sea::fort_slot_load(&pw->cm.deltas, 0, 0, 203, KIT_SLOT_HALLWAY, &sh->slots[PP_SHL_HALL_TRAP]);
+    }
+
+    if (w)
+    {
+        for (u32 i = 0; i < PP_SHELTER_SLOTS; i++)
+        {
+            vec3_f32_t lp = sea::chunks_global_to_local(&pw->cm, sh->slot_pos[i]);
+            u64 eh = sea::spawn_asset(w, 0, 0, lp, vec3_f32(0.0f, 0.0f, 0.0f),
+                                      vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+            if (eh != 0)
+            {
+                sea::entity_t *e = sea::entity_get(w, eh);
+                if (e)
+                {
+                    e->visible = 0;
+                    e->flags   = e->flags | SEA_ENT_TRANSIENT;
+                }
+                sea::fort_comp_t *fc = sea::world_attach_fort(w, eh);
+                if (fc)
+                {
+                    fc->shelter_id = preset.id;
+                }
+                sea::interact_comp_t *ic = sea::world_attach_interact(w, eh);
+                if (ic)
+                {
+                    ic->kind   = SEA_INT_CUSTOM;
+                    ic->radius = 2.6f;
+                    sea::_copy_str_n(&ic->action_id[0], 32, "fortify");
+                }
+                sh->slot_ents[i] = eh;
+                _ppsh_sync_fort_comp(sh, w, i);
+            }
+        }
+    }
 
     sea::shelter_eval_security(&sh->slots[0], PP_SHELTER_SLOTS, false, &sh->last_eval);
     if (w && pa)
@@ -184,7 +255,7 @@ void shelter_init(pp_shelter_t *sh, pp_world_t *pw, sea::world_t *w, pp_assets_t
     }
 }
 
-//# Despawn live 3D plank, curtain, and tripwire visual entities cleanly.
+//# Despawn live 3D plank, curtain, tripwire, and component anchor entities cleanly.
 void shelter_shutdown(pp_shelter_t *sh, sea::world_t *w)
 {
     if (!sh)
@@ -193,6 +264,14 @@ void shelter_shutdown(pp_shelter_t *sh, sea::world_t *w)
     }
     if (w)
     {
+        for (u32 i = 0; i < PP_SHELTER_SLOTS; i++)
+        {
+            if (sh->slot_ents[i] != 0)
+            {
+                sea::despawn(w, sh->slot_ents[i]);
+                sh->slot_ents[i] = 0;
+            }
+        }
         for (u32 i = 0; i < 2; i++)
         {
             if (sh->plank_ents[i] != 0)
@@ -390,6 +469,7 @@ bool shelter_fortify_slot(pp_shelter_t *sh, pp_world_t *pw, pp_survival_t *sv,
 
     if (changed)
     {
+        _ppsh_sync_fort_comp(sh, w, slot_idx);
         sea::shelter_eval_security(&sh->slots[0], PP_SHELTER_SLOTS, sv->flashlight_on, &sh->last_eval);
         if (w && pa)
         {
@@ -412,6 +492,7 @@ void shelter_on_door_opened(pp_shelter_t *sh, pp_world_t *pw, bool light_on)
         ds->locked = 0;
         ds->hp     = 0.0f;
         sea::fort_slot_save(&pw->cm.deltas, ds);
+        _ppsh_sync_fort_comp(sh, pw->world_ref, PP_SHL_FRONT_DOOR);
         sea::shelter_eval_security(&sh->slots[0], PP_SHELTER_SLOTS, light_on, &sh->last_eval);
     }
 }

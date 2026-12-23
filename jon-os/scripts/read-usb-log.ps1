@@ -19,7 +19,9 @@ param(
 
     [string]$OutPath = "",
 
-    [int]$TailLines = 120
+    [int]$TailLines = 120,
+
+    [switch]$AllLogs
 )
 
 $ErrorActionPreference = "Stop"
@@ -121,87 +123,115 @@ try {
     $labelLen = if ($labelNul -ge 0) { $labelNul } else { 32 }
     $volLabel = [System.Text.Encoding]::ASCII.GetString($labelBytes, 0, $labelLen)
 
-    $parts = @($LogPath.Replace('\', '/').Trim('/') -split '/' | Where-Object { $_ -ne "" })
-    if ($parts.Count -eq 0) {
-        throw "Invalid LogPath '$LogPath'."
+    $targets = if ($AllLogs) {
+        @(
+            @{ Path = "/logs/klog.log";        Out = (Join-Path $RootDir "logs\hw_klog.log");        Required = $true  },
+            @{ Path = "/logs/sea_perf_0.txt";  Out = (Join-Path $RootDir "logs\hw_sea_perf_0.txt");  Required = $false },
+            @{ Path = "/logs/pp_playtest.txt"; Out = (Join-Path $RootDir "logs\hw_pp_playtest.txt"); Required = $false }
+        )
+    } else {
+        @(
+            @{ Path = $LogPath; Out = $OutPath; Required = $true }
+        )
     }
 
-    $targetEntry = $null
-    for ($pi = 0; $pi -lt $parts.Count; $pi++) {
-        $seg = $parts[$pi]
-        $isLast = ($pi -eq ($parts.Count - 1))
-        $dirBytes = Read-DiskSectors -Stream $fs -StartLba ($partLba + $curLba) -Count ([int]$curSecs)
-        $totalSlots = [int]($dirBytes.Length / $DIRENT_SIZE)
-        $found = $null
+    $rootLba = $curLba
+    $rootSecs = $curSecs
 
-        for ($slot = 0; $slot -lt $totalSlots; $slot++) {
-            $base = $slot * $DIRENT_SIZE
-            $flags = $dirBytes[$base]
-            if (($flags -band 0x01) -eq 0 -or ($flags -band 0x80) -ne 0) { continue }
-            $nameSlice = New-Object byte[] 60
-            [Array]::Copy($dirBytes, $base + 36, $nameSlice, 0, 60)
-            $nulIdx = [Array]::IndexOf($nameSlice, [byte]0)
-            $nameLen = if ($nulIdx -ge 0) { $nulIdx } else { 60 }
-            $name = [System.Text.Encoding]::ASCII.GetString($nameSlice, 0, $nameLen)
-            if ($name -ceq $seg) {
-                $startLba = [uint64][BitConverter]::ToUInt32($dirBytes, $base + 20)
-                $size = [uint32][BitConverter]::ToUInt32($dirBytes, $base + 24)
-                $isDir = ($flags -band 0x02) -ne 0
-                $found = @{ Flags = $flags; IsDir = $isDir; StartLba = $startLba; Size = $size; Name = $name }
+    foreach ($t in $targets) {
+        $tPath = $t.Path
+        $tOut  = $t.Out
+        $curLba = $rootLba
+        $curSecs = $rootSecs
+        $parts = @($tPath.Replace('\', '/').Trim('/') -split '/' | Where-Object { $_ -ne "" })
+        if ($parts.Count -eq 0) {
+            throw "Invalid LogPath '$tPath'."
+        }
+
+        $targetEntry = $null
+        $missing = $false
+        for ($pi = 0; $pi -lt $parts.Count; $pi++) {
+            $seg = $parts[$pi]
+            $isLast = ($pi -eq ($parts.Count - 1))
+            $dirBytes = Read-DiskSectors -Stream $fs -StartLba ($partLba + $curLba) -Count ([int]$curSecs)
+            $totalSlots = [int]($dirBytes.Length / $DIRENT_SIZE)
+            $found = $null
+
+            for ($slot = 0; $slot -lt $totalSlots; $slot++) {
+                $base = $slot * $DIRENT_SIZE
+                $flags = $dirBytes[$base]
+                if (($flags -band 0x01) -eq 0 -or ($flags -band 0x80) -ne 0) { continue }
+                $nameSlice = New-Object byte[] 60
+                [Array]::Copy($dirBytes, $base + 36, $nameSlice, 0, 60)
+                $nulIdx = [Array]::IndexOf($nameSlice, [byte]0)
+                $nameLen = if ($nulIdx -ge 0) { $nulIdx } else { 60 }
+                $name = [System.Text.Encoding]::ASCII.GetString($nameSlice, 0, $nameLen)
+                if ($name -ceq $seg) {
+                    $startLba = [uint64][BitConverter]::ToUInt32($dirBytes, $base + 20)
+                    $size = [uint32][BitConverter]::ToUInt32($dirBytes, $base + 24)
+                    $isDir = ($flags -band 0x02) -ne 0
+                    $found = @{ Flags = $flags; IsDir = $isDir; StartLba = $startLba; Size = $size; Name = $name }
+                    break
+                }
+            }
+
+            if (-not $found) {
+                if ($t.Required) {
+                    throw "FPFS path '$tPath' not found (missing segment '$seg')."
+                }
+                Write-Host "[SKIP] Disk $DiskNumber ($volLabel): optional $tPath not present yet." -ForegroundColor Yellow
+                $missing = $true
                 break
             }
-        }
 
-        if (-not $found) {
-            throw "FPFS path '$LogPath' not found (missing segment '$seg')."
-        }
-
-        if ($isLast) {
-            if ($found.IsDir) {
-                throw "FPFS path '$LogPath' is a directory."
+            if ($isLast) {
+                if ($found.IsDir) {
+                    throw "FPFS path '$tPath' is a directory."
+                }
+                $targetEntry = $found
+            } else {
+                if (-not $found.IsDir) {
+                    throw "FPFS path component '$seg' in '$tPath' is not a directory."
+                }
+                if ($found.Size -eq 0 -or ($found.Size % $SECTOR_SIZE) -ne 0) {
+                    throw "Corrupt FPFS directory '$seg' (size=$($found.Size))."
+                }
+                $curLba = $found.StartLba
+                $curSecs = [uint32]($found.Size / $SECTOR_SIZE)
             }
-            $targetEntry = $found
-        } else {
-            if (-not $found.IsDir) {
-                throw "FPFS path component '$seg' in '$LogPath' is not a directory."
-            }
-            if ($found.Size -eq 0 -or ($found.Size % $SECTOR_SIZE) -ne 0) {
-                throw "Corrupt FPFS directory '$seg' (size=$($found.Size))."
-            }
-            $curLba = $found.StartLba
-            $curSecs = [uint32]($found.Size / $SECTOR_SIZE)
         }
-    }
+        if ($missing) { continue }
 
-    $fileSecs = if ($targetEntry.Size -eq 0) { 0 } else { [int][Math]::Ceiling($targetEntry.Size / $SECTOR_SIZE) }
-    $rawData = Read-DiskSectors -Stream $fs -StartLba ($partLba + $targetEntry.StartLba) -Count $fileSecs
-    $fileLen = [Math]::Min([int64]$targetEntry.Size, [int64]$rawData.Length)
+        $fileSecs = if ($targetEntry.Size -eq 0) { 0 } else { [int][Math]::Ceiling($targetEntry.Size / $SECTOR_SIZE) }
+        $rawData = Read-DiskSectors -Stream $fs -StartLba ($partLba + $targetEntry.StartLba) -Count $fileSecs
+        $fileLen = [Math]::Min([int64]$targetEntry.Size, [int64]$rawData.Length)
 
-    $sbOut = New-Object System.Text.StringBuilder
-    for ($i = 0; $i -lt $fileLen; $i++) {
-        $b = $rawData[$i]
-        if ($b -eq 0) { continue }
-        if ($b -eq 10 -or $b -eq 13 -or $b -eq 9 -or ($b -ge 32 -and $b -lt 127)) {
-            $null = $sbOut.Append([char]$b)
+        $sbOut = New-Object System.Text.StringBuilder
+        for ($i = 0; $i -lt $fileLen; $i++) {
+            $b = $rawData[$i]
+            if ($b -eq 0) { continue }
+            if ($b -eq 10 -or $b -eq 13 -or $b -eq 9 -or ($b -ge 32 -and $b -lt 127)) {
+                $null = $sbOut.Append([char]$b)
+            }
         }
-    }
 
-    $logText = $sbOut.ToString()
-    $outDir = Split-Path -Parent $OutPath
-    if ($outDir -and -not (Test-Path -LiteralPath $outDir)) {
-        [void][System.IO.Directory]::CreateDirectory($outDir)
-    }
-    [System.IO.File]::WriteAllText($OutPath, $logText, [System.Text.Encoding]::ASCII)
+        $logText = $sbOut.ToString()
+        $outDir = Split-Path -Parent $tOut
+        if ($outDir -and -not (Test-Path -LiteralPath $outDir)) {
+            [void][System.IO.Directory]::CreateDirectory($outDir)
+        }
+        [System.IO.File]::WriteAllText($tOut, $logText, [System.Text.Encoding]::ASCII)
 
-    Write-Host "[OK] Disk $DiskNumber ($volLabel): $LogPath size=$($targetEntry.Size)B, extracted $($logText.Length) chars -> $OutPath" -ForegroundColor Green
-    if ($logText.Length -eq 0) {
-        Write-Host "[INFO] $LogPath is currently empty (all zero bytes)." -ForegroundColor Yellow
-    } elseif ($TailLines -gt 0) {
-        $lines = @($logText -split "`r?`n")
-        $startIdx = [Math]::Max(0, $lines.Count - $TailLines)
-        Write-Host "`n--- $LogPath (last $($lines.Count - $startIdx) lines) ---" -ForegroundColor Cyan
-        for ($li = $startIdx; $li -lt $lines.Count; $li++) {
-            Write-Host $lines[$li]
+        Write-Host "[OK] Disk $DiskNumber ($volLabel): $tPath size=$($targetEntry.Size)B, extracted $($logText.Length) chars -> $tOut" -ForegroundColor Green
+        if ($logText.Length -eq 0) {
+            Write-Host "[INFO] $tPath is currently empty (all zero bytes)." -ForegroundColor Yellow
+        } elseif ($TailLines -gt 0) {
+            $lines = @($logText -split "`r?`n")
+            $startIdx = [Math]::Max(0, $lines.Count - $TailLines)
+            Write-Host "`n--- $tPath (last $($lines.Count - $startIdx) lines) ---" -ForegroundColor Cyan
+            for ($li = $startIdx; $li -lt $lines.Count; $li++) {
+                Write-Host $lines[$li]
+            }
         }
     }
 } finally {

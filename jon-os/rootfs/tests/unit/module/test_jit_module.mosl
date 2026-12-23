@@ -1,0 +1,104 @@
+// ================================================================
+// TEST: Stage 1A -- jit_module_t Arena & Resizable hash_table_t
+// ================================================================
+
+namespace test_jit_mod
+{
+
+void run()
+{
+    _mod_start("jit_module");
+
+    // 1. Create module parented to base_ht, compile code with banner + #ifndef guard on line 12
+    u8 *mod1 = c::jit_module_create("test_mod_a", c::lang_get_base_ht());
+    _check(mod1 != (u8 *)(0), "jit_module_create returns non-null");
+
+    u8 *src1 = "// line 1\n// line 2\n// line 3\n// line 4\n// line 5\n// line 6\n// line 7\n// line 8\n// line 9\n// line 10\n#ifndef MOSL_TMP_GUARD\n#define MOSL_TMP_GUARD\ni64 jm_val = 41;\ni64 jm_add(i64 a, i64 b)\n{\n    return a + b + jm_val;\n}\n#endif\n";
+
+    i32 rc1 = c::jit_module_compile_buf(mod1, src1, "tmp_a.mosl", 8); // CCF_LIVE
+    _check(rc1 == 0, "jit_module_compile_buf compiles cleanly");
+
+    u8 *fn = c::jit_module_find_fn(mod1, "jm_add");
+    _check(fn != (u8 *)(0), "jit_module_find_fn locates jm_add");
+    _check(c::jit_call2(fn, 1, 2) == 44, "jit_call2(jm_add, 1, 2) == 44");
+
+    i64 *gvar = (i64 *)c::jit_module_find_var(mod1, "jm_val");
+    _check(gvar != (i64 *)(0) && *gvar == 41, "jit_module_find_var locates jm_val == 41");
+    if (gvar)
+    {
+        *gvar = 100;
+    }
+    _check(c::jit_call2(fn, 3, 4) == 107, "mutated global reflected by JIT code");
+
+    // 2. Live hot-patch function inside jit_module_t (trampoline redirects old fn pointer!)
+    u8 *patch = "i64 jm_add(i64 a, i64 b)\n{\n    return (a * 10) + b + jm_val;\n}\n";
+    i32 hprc = c::jit_module_hotpatch(mod1, patch, "tmp_a.mosl", 14);
+    _check(hprc == 0, "jit_module_hotpatch succeeds");
+    _check(c::jit_call2(fn, 3, 4) == 134, "old fn ptr trampolines to hot-patched code");
+
+    // Reject bad syntax without breaking existing function
+    i32 badhp = c::jit_module_hotpatch(mod1, "i64 jm_add(i64 a, i64 b) { @@@ }", "tmp_a.mosl", 14);
+    _check(badhp < 0, "jit_module_hotpatch rejects syntax error");
+    _check(c::jit_call2(fn, 3, 4) == 134, "failed hot-patch leaves live code intact");
+
+    // 3. Stress resizable hash_table_t (> 320 symbols forces 256 -> 512 -> 1024 rehash!)
+    u8 *big_src = (u8 *)c::malloc(16384);
+    if (big_src)
+    {
+        u32 pos = 0;
+        for (i32 i = 0; i < 320; i++)
+        {
+            i32 n = c::snprintf(big_src + pos, 16384 - pos, "i64 _rh_v_%d = %d;\n", i, i * 3);
+            if (n > 0)
+            {
+                pos = pos + (u32)n;
+            }
+        }
+        i32 rcb = c::jit_module_compile_buf(mod1, big_src, "rehash.mosl", 0);
+        _check(rcb == 0, "resizable hash_table_t handles 320+ globals (rehash 256->512->1024)");
+        i64 *v0   = (i64 *)c::jit_module_find_var(mod1, "_rh_v_0");
+        i64 *v199 = (i64 *)c::jit_module_find_var(mod1, "_rh_v_199");
+        i64 *v319 = (i64 *)c::jit_module_find_var(mod1, "_rh_v_319");
+        _check(v0 != (i64 *)(0) && *v0 == 0 &&
+               v199 != (i64 *)(0) && *v199 == 597 &&
+               v319 != (i64 *)(0) && *v319 == 957,
+               "all entries intact after dynamic hash rehash");
+        c::free(big_src);
+    }
+
+    c::jit_module_destroy(mod1);
+
+    // 4. Clean recompile cycle & PMM leak check: destroy + recreate 4x
+    u64 pmm_before = c::pmm_free_pages();
+    bool recompile_ok = true;
+    for (i32 iter = 0; iter < 4; iter++)
+    {
+        u8 *m = c::jit_module_create("recomp_mod", c::lang_get_base_ht());
+        if (!m)
+        {
+            recompile_ok = false;
+            break;
+        }
+        if (c::jit_module_compile_buf(m, src1, "tmp_a.mosl", 8) != 0)
+        {
+            recompile_ok = false;
+            c::jit_module_destroy(m);
+            break;
+        }
+        u8 *f = c::jit_module_find_fn(m, "jm_add");
+        if (!f || c::jit_call2(f, 5, 6) != 52)
+        {
+            recompile_ok = false;
+        }
+        c::jit_module_destroy(m);
+    }
+    u64 pmm_after = c::pmm_free_pages();
+    _check(recompile_ok, "4x create->compile(#ifndef)->call->destroy cycles succeed cleanly");
+    _check(pmm_before == pmm_after, "jit_module_destroy leaks 0 PMM pages");
+
+    _mod_end();
+}
+
+} // namespace test_jit_mod
+
+test_jit_mod::run();

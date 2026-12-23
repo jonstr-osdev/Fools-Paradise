@@ -14,9 +14,9 @@
 //     in SOA layout (1 GRF = 8 vertices of 1 scalar float). Pulls vs_ubo_t from VS BTI 0
 //     via SFID_DP_CONST OWord Block Read. Outputs VUE OWord 0 (zeroed 16B Vertex Header),
 //     OWord 1 (ClipPos XYZW), and OWord 2..6 (Attr 0..4: Color, UV, WorldNorm, WorldPos, WorldTan).
-//   - PS SIMD8-only SBE (DispatchGRFStartReg0 = 3, no PositionXYOffset/SourceDepth/SourceW):
-//     r0 = thread header, r1..r2 = perspective pixel barycentrics (bary_grf = 1),
-//     r3..r(3+2*N-1) = dual-channel SBE plane equations read via gpu_eu::pln_attr(..., 1).
+//   - PS SIMD8-only SBE (DispatchGRFStartReg0 = 4, no PositionXYOffset/SourceDepth/SourceW):
+//     r0..r1 = 2-GRF thread header (proven on T470 HD 520 silicon), r2..r3 = perspective pixel barycentrics (bary_grf = 2),
+//     r4..r(4+2*N-1) = dual-channel SBE plane equations read via gpu_eu::pln_attr(..., 2).
 //   - Every build_eu_* function begins with a register-map comment documenting all inputs,
 //     BTI slots, and outputs so every emitted 128-bit EU instruction is hand-traceable.
 
@@ -26,7 +26,7 @@
 #include "/lib/gpu/eu.mosl"
 #include "/lib/gpu/gen9_3d.mosl"
 
-#define GPU_MAX_SHADERS         32
+#define GPU_MAX_SHADERS         64
 #define GPU_SHADER_NAME_MAX     32
 #define GPU_POST_SMP_MAX        16
 #define GPU_EU_BUILD_CAP_INSNS       1024
@@ -87,7 +87,7 @@ struct dither_params_t
 //   Read 0 (off   0, 4 GRFs -> r40..r43): mvp[16], model[16]
 //   Read 1 (off 128, 4 GRFs -> r44..r47): normal_mat[16], tint_rgba[4], sun_dir_str[4], cam_amb[4], mat_light[4]
 //   Read 2 (off 256, 4 GRFs -> r48..r51): pt0_pos_invrad[4], pt0_col_int[4], sun_col_pad[4], emissive_rgb[4],
-//                                         fog_col_start[4], fog_ctrl[4], pt0_spot[4], _pad[4]
+//                                         fog_col_start[4], fog_ctrl[4], pt0_spot[4], uv_xform[4]
 struct vs_ubo_t
 {
     f32 mvp[16];            // bytes   0..63  (r40..r41, column-major VP * Model)
@@ -104,7 +104,7 @@ struct vs_ubo_t
     f32 fog_col_start[4];   // bytes 320..335 (r50.0..12:  fog_r, fog_g, fog_b, fog_start)
     f32 fog_ctrl[4];        // bytes 336..351 (r50.16..28: fog_inv_range, fog_enabled, fog_in_vs, 0)
     f32 pt0_spot[4];        // bytes 352..367 (r51.0..12:  -dx*inv_span, -dy*inv_span, -dz*inv_span, bias or 1.0)
-    f32 _pad[4];            // bytes 368..383 (r51.16..28: zero pad to 384B)
+    f32 uv_xform[4];        // bytes 368..383 (r51.16..28: scale_u, scale_v, off_u, off_v)
 };
 
 // Pull Constant Buffer: PSX-Flat / Gouraud TexLit Fog & Cutout Uniforms (PS BTI 2, 32 bytes = 1 GRF -> r40)
@@ -378,29 +378,49 @@ void pack_dither_ubo(ps_dither_ubo_t *out, dither_params_t *dp, bool crt_en)
 
 // Emit Gen9 Constant Cache OWord Block Read (SFID_DP_CONST=9, MsgType=0, M0.2 = OWord offset = byte_off >> 4).
 // Initializes message header from r0 (matching Mesa brw_oword_block_read) and writes M0.2 explicitly.
-// PRM BlockSize bits [10:8]: 2 = 2 OWords (1 GRF/32B), 3 = 4 OWords (2 GRFs/64B), 4 = 8 OWords (4 GRFs/128B).
+// CRITICAL Skylake PRM rule: SEND ExecSize MUST match the OWord block DWord count so NoMask enables all
+// destination GRFs! (EU_EXEC_8 only writes 1 GRF / 8 DW, leaving r(dst+1..3) untouched garbage!)
+// Splits 4-GRF (128B) pulls cleanly into two Mesa-exact 2-GRF (EU_EXEC_16, 4 OWords) sends.
 void _eu_const_oword_read(gpu_eu::prog_t *p, u8 dst_grf, u8 hdr_grf, u8 bti, u8 resp_grfs, u32 byte_off = 0)
 {
     gpu_eu::mov(p, EU_EXEC_8, gpu_eu::grf(hdr_grf, EU_TYPE_UD), gpu_eu::grf(0, EU_TYPE_UD), true);
+
+    if (resp_grfs >= 4)
+    {
+        // Two 2-GRF (4 OWord = 16 DWord, EU_EXEC_16) reads: [byte_off..+63] -> dst_grf..+1, [+64..+127] -> dst_grf+2..+3
+        u32 desc2 = ((u32)(bti & 0xFF))
+                  | ((u32)3 << 8)
+                  | (1 << 19)
+                  | ((u32)2 << 20)
+                  | (1 << 25);
+
+        gpu_eu::mov(p, EU_EXEC_1, gpu_eu::grf(hdr_grf, EU_TYPE_UD, 8),
+                    gpu_eu::imm_u32(byte_off >> 4), true);
+        gpu_eu::emit_send(p, false, EU_EXEC_16, EU_SFID_DP_CONST,
+                          gpu_eu::grf(dst_grf, EU_TYPE_UD),
+                          gpu_eu::grf(hdr_grf, EU_TYPE_UD), desc2, true);
+
+        gpu_eu::mov(p, EU_EXEC_1, gpu_eu::grf(hdr_grf, EU_TYPE_UD, 8),
+                    gpu_eu::imm_u32((byte_off + 64) >> 4), true);
+        gpu_eu::emit_send(p, false, EU_EXEC_16, EU_SFID_DP_CONST,
+                          gpu_eu::grf((u8)(dst_grf + 2), EU_TYPE_UD),
+                          gpu_eu::grf(hdr_grf, EU_TYPE_UD), desc2, true);
+        return;
+    }
+
     gpu_eu::mov(p, EU_EXEC_1, gpu_eu::grf(hdr_grf, EU_TYPE_UD, 8),
                 gpu_eu::imm_u32(byte_off >> 4), true);
 
-    u32 blk = 2;
-    if (resp_grfs >= 4)
-    {
-        blk = 4;
-    }
-    else if (resp_grfs >= 2)
-    {
-        blk = 3;
-    }
+    u32 blk = (resp_grfs >= 2) ? 3 : 2;
+    u8  es  = (resp_grfs >= 2) ? EU_EXEC_16 : EU_EXEC_8;
+    u8  rl  = (resp_grfs >= 2) ? 2 : 1;
 
     u32 desc = ((u32)(bti & 0xFF))
              | (blk << 8)
              | (1 << 19)
-             | (((u32)(resp_grfs & 0x1F)) << 20)
+             | (((u32)(rl & 0x1F)) << 20)
              | (1 << 25);
-    gpu_eu::emit_send(p, false, EU_EXEC_8, EU_SFID_DP_CONST,
+    gpu_eu::emit_send(p, false, es, EU_SFID_DP_CONST,
                       gpu_eu::grf(dst_grf, EU_TYPE_UD),
                       gpu_eu::grf(hdr_grf, EU_TYPE_UD), desc, true);
 }
@@ -1134,8 +1154,14 @@ void build_eu_vs_basic(gpu_eu::prog_t *p)
                     gpu_eu::grf(55, EU_TYPE_F), gpu_eu::grf_scalar(50, EU_TYPE_F, 8),
                     gpu_eu::grf(63, EU_TYPE_F), true);
 
-    gpu_eu::mov(p, EU_EXEC_8, gpu_eu::grf(65, EU_TYPE_F), gpu_eu::grf(10, EU_TYPE_F));
-    gpu_eu::mov(p, EU_EXEC_8, gpu_eu::grf(66, EU_TYPE_F), gpu_eu::grf(11, EU_TYPE_F));
+    gpu_eu::mul(p, EU_EXEC_8, gpu_eu::grf(65, EU_TYPE_F),
+                gpu_eu::grf(10, EU_TYPE_F), gpu_eu::grf_scalar(51, EU_TYPE_F, 16));
+    gpu_eu::add(p, EU_EXEC_8, gpu_eu::grf(65, EU_TYPE_F),
+                gpu_eu::grf(65, EU_TYPE_F), gpu_eu::grf_scalar(51, EU_TYPE_F, 24));
+    gpu_eu::mul(p, EU_EXEC_8, gpu_eu::grf(66, EU_TYPE_F),
+                gpu_eu::grf(11, EU_TYPE_F), gpu_eu::grf_scalar(51, EU_TYPE_F, 20));
+    gpu_eu::add(p, EU_EXEC_8, gpu_eu::grf(66, EU_TYPE_F),
+                gpu_eu::grf(66, EU_TYPE_F), gpu_eu::grf_scalar(51, EU_TYPE_F, 28));
     gpu_eu::mov(p, EU_EXEC_8, gpu_eu::grf(67, EU_TYPE_F), gpu_eu::grf(32, EU_TYPE_F));
     gpu_eu::mov(p, EU_EXEC_8, gpu_eu::grf(68, EU_TYPE_F), gpu_eu::grf(13, EU_TYPE_F));
     gpu_eu::send_urb_write(p, 60, 9, 2, false);
@@ -1351,8 +1377,14 @@ void build_eu_vs_gouraud(gpu_eu::prog_t *p)
     gpu_eu::mov(p, EU_EXEC_8, gpu_eu::grf(62, EU_TYPE_F), gpu_eu::grf(37, EU_TYPE_F));
     gpu_eu::mov(p, EU_EXEC_8, gpu_eu::grf(63, EU_TYPE_F), gpu_eu::grf(38, EU_TYPE_F));
     gpu_eu::mov(p, EU_EXEC_8, gpu_eu::grf(64, EU_TYPE_F), gpu_eu::grf(39, EU_TYPE_F));
-    gpu_eu::mov(p, EU_EXEC_8, gpu_eu::grf(65, EU_TYPE_F), gpu_eu::grf(10, EU_TYPE_F));
-    gpu_eu::mov(p, EU_EXEC_8, gpu_eu::grf(66, EU_TYPE_F), gpu_eu::grf(11, EU_TYPE_F));
+    gpu_eu::mul(p, EU_EXEC_8, gpu_eu::grf(65, EU_TYPE_F),
+                gpu_eu::grf(10, EU_TYPE_F), gpu_eu::grf_scalar(51, EU_TYPE_F, 16));
+    gpu_eu::add(p, EU_EXEC_8, gpu_eu::grf(65, EU_TYPE_F),
+                gpu_eu::grf(65, EU_TYPE_F), gpu_eu::grf_scalar(51, EU_TYPE_F, 24));
+    gpu_eu::mul(p, EU_EXEC_8, gpu_eu::grf(66, EU_TYPE_F),
+                gpu_eu::grf(11, EU_TYPE_F), gpu_eu::grf_scalar(51, EU_TYPE_F, 20));
+    gpu_eu::add(p, EU_EXEC_8, gpu_eu::grf(66, EU_TYPE_F),
+                gpu_eu::grf(66, EU_TYPE_F), gpu_eu::grf_scalar(51, EU_TYPE_F, 28));
     gpu_eu::mov(p, EU_EXEC_8, gpu_eu::grf(67, EU_TYPE_F), gpu_eu::grf(32, EU_TYPE_F));
     gpu_eu::mov(p, EU_EXEC_8, gpu_eu::grf(68, EU_TYPE_F), gpu_eu::grf(13, EU_TYPE_F));
     gpu_eu::send_urb_write(p, 60, 9, 2, true);
@@ -1377,19 +1409,19 @@ void build_eu_ps_depth_clear(gpu_eu::prog_t *p)
 
 // =========================================================================
 // build_eu_ps_solid -- SIMD8 Solid / Vertex-Color Interpolated Pixel Shader
-//   Inputs (SIMD8-only DispatchGRFStartReg0 = 3):
-//     r1..r2 = perspective pixel barycentric deltas (u, v)
-//     r3..r4 = SBE Attr 0 dual-channel planes: ColorRGBA (r3.0=R, r3.16=G, r4.0=B, r4.16=A)
+//   Inputs (SIMD8-only DispatchGRFStartReg0 = 4):
+//     r2..r3 = perspective pixel barycentric deltas (u, v)
+//     r4..r5 = SBE Attr 0 dual-channel planes: ColorRGBA (r4.0=R, r4.16=G, r5.0=B, r5.16=A)
 //     PS BTI 0 = Render Target 0 (B8G8R8A8_UNORM or R16G16B16A16_FLOAT)
 //   Outputs:
 //     RT0 RGBA from r16..r19 [EOT]
 // =========================================================================
 void build_eu_ps_solid(gpu_eu::prog_t *p)
 {
-    gpu_eu::pln_attr(p, 16, 3, 0, 1);
-    gpu_eu::pln_attr(p, 17, 3, 1, 1);
-    gpu_eu::pln_attr(p, 18, 3, 2, 1);
-    gpu_eu::pln_attr(p, 19, 3, 3, 1);
+    gpu_eu::pln_attr(p, 16, 4, 0, 2);
+    gpu_eu::pln_attr(p, 17, 4, 1, 2);
+    gpu_eu::pln_attr(p, 18, 4, 2, 2);
+    gpu_eu::pln_attr(p, 19, 4, 3, 2);
     gpu_eu::send_rt_write(p, 16, 4, 0, true, true);
 }
 
@@ -1397,10 +1429,10 @@ void build_eu_ps_solid(gpu_eu::prog_t *p)
 // build_eu_ps_tex_lit -- SIMD8 Textured + Lit Vertex-Color + Fog + Cutout Pixel Shader
 //   Used by PSX-Flat (with build_eu_vs_basic), Gouraud (with build_eu_vs_gouraud),
 //   and cutout shadow-caster passes (BTI 0 = SURFTYPE_NULL, BTI 1 = Albedo, BTI 2 = Cutout UBO).
-//   Inputs (SIMD8-only DispatchGRFStartReg0 = 3):
-//     r1..r2 = perspective pixel barycentric deltas (u, v)
-//     r3..r4 = SBE Attr 0 dual-channel planes: LitColorRGBA
-//     r5..r6 = SBE Attr 1 dual-channel planes: UV + fog_t (u, v, fog_t)
+//   Inputs (SIMD8-only DispatchGRFStartReg0 = 4):
+//     r2..r3 = perspective pixel barycentric deltas (u, v)
+//     r4..r5 = SBE Attr 0 dual-channel planes: LitColorRGBA
+//     r6..r7 = SBE Attr 1 dual-channel planes: UV + fog_t (u, v, fog_t)
 //     PS BTI 0 = Render Target 0 (or SURFTYPE_NULL for cutout shadow pass)
 //     PS BTI 1 = Albedo Texture (B8G8R8A8_UNORM, or 1x1 white tex when untextured)
 //     PS BTI 2 = ps_tex_fog_ubo_t (32B = r40: fog_r, fog_g, fog_b, fog_en, cutout_thresh; or NULL)
@@ -1410,15 +1442,15 @@ void build_eu_ps_solid(gpu_eu::prog_t *p)
 // =========================================================================
 void build_eu_ps_tex_lit(gpu_eu::prog_t *p)
 {
-    gpu_eu::pln_attr(p, 12, 5, 0, 1);
-    gpu_eu::pln_attr(p, 13, 5, 1, 1);
-    gpu_eu::pln_attr(p, 24, 5, 2, 1);
+    gpu_eu::pln_attr(p, 12, 6, 0, 2);
+    gpu_eu::pln_attr(p, 13, 6, 1, 2);
+    gpu_eu::pln_attr(p, 24, 6, 2, 2);
     gpu_eu::send_sampler_2d(p, 16, 12, 2, 4, 1, 0);
 
-    gpu_eu::pln_attr(p, 20, 3, 0, 1);
-    gpu_eu::pln_attr(p, 21, 3, 1, 1);
-    gpu_eu::pln_attr(p, 22, 3, 2, 1);
-    gpu_eu::pln_attr(p, 23, 3, 3, 1);
+    gpu_eu::pln_attr(p, 20, 4, 0, 2);
+    gpu_eu::pln_attr(p, 21, 4, 1, 2);
+    gpu_eu::pln_attr(p, 22, 4, 2, 2);
+    gpu_eu::pln_attr(p, 23, 4, 3, 2);
 
     gpu_eu::mul(p, EU_EXEC_8, gpu_eu::grf(16, EU_TYPE_F), gpu_eu::grf(16, EU_TYPE_F), gpu_eu::grf(20, EU_TYPE_F), true);
     gpu_eu::mul(p, EU_EXEC_8, gpu_eu::grf(17, EU_TYPE_F), gpu_eu::grf(17, EU_TYPE_F), gpu_eu::grf(21, EU_TYPE_F), true);
@@ -1445,12 +1477,12 @@ void build_eu_ps_tex_lit(gpu_eu::prog_t *p)
 
 // =========================================================================
 // build_eu_ps_classic_pixel -- SIMD8 Per-Pixel Smooth-vn Blinn-Phong + Hardware 2x2 PCF Shadow PS
-//   Inputs (SIMD8-only DispatchGRFStartReg0 = 3):
-//     r1..r2   = perspective pixel barycentric deltas (u, v)
-//     r3..r4   = SBE Attr 0: BaseColorRGBA (unlit vertex color * material Kd tint)
-//     r5..r6   = SBE Attr 1: UV (u, v)
-//     r7..r8   = SBE Attr 2: WorldNormal (smooth interpolated vn)
-//     r9..r10  = SBE Attr 3: WorldPos (interpolated world XYZ)
+//   Inputs (SIMD8-only DispatchGRFStartReg0 = 4):
+//     r2..r3   = perspective pixel barycentric deltas (u, v)
+//     r4..r5   = SBE Attr 0: BaseColorRGBA (unlit vertex color * material Kd tint)
+//     r6..r7   = SBE Attr 1: UV (u, v)
+//     r8..r9   = SBE Attr 2: WorldNormal (smooth interpolated vn)
+//     r10..r11 = SBE Attr 3: WorldPos (interpolated world XYZ)
 //     PS BTI 0 = Render Target 0
 //     PS BTI 1 = Albedo Texture (or 1x1 white tex)
 //     PS BTI 2 = ps_classic_ubo_t (288B = r40..r48: sun, cam, mat, emissive, 2 pt/spot lights, fog, shadow+light_vp)
@@ -1463,27 +1495,27 @@ void build_eu_ps_tex_lit(gpu_eu::prog_t *p)
 void build_eu_ps_classic_pixel(gpu_eu::prog_t *p)
 {
     // 1. Interpolate UV (r12..r13) and sample albedo texture (BTI 1, sampler 0 -> r16..r19)
-    gpu_eu::pln_attr(p, 12, 5, 0, 1);
-    gpu_eu::pln_attr(p, 13, 5, 1, 1);
+    gpu_eu::pln_attr(p, 12, 6, 0, 2);
+    gpu_eu::pln_attr(p, 13, 6, 1, 2);
     gpu_eu::send_sampler_2d(p, 16, 12, 2, 4, 1, 0);
 
     // 2. Interpolate BaseColorRGBA (r20..r23) and modulate albedo -> r16..r19
-    gpu_eu::pln_attr(p, 20, 3, 0, 1);
-    gpu_eu::pln_attr(p, 21, 3, 1, 1);
-    gpu_eu::pln_attr(p, 22, 3, 2, 1);
-    gpu_eu::pln_attr(p, 23, 3, 3, 1);
+    gpu_eu::pln_attr(p, 20, 4, 0, 2);
+    gpu_eu::pln_attr(p, 21, 4, 1, 2);
+    gpu_eu::pln_attr(p, 22, 4, 2, 2);
+    gpu_eu::pln_attr(p, 23, 4, 3, 2);
     gpu_eu::mul(p, EU_EXEC_8, gpu_eu::grf(16, EU_TYPE_F), gpu_eu::grf(16, EU_TYPE_F), gpu_eu::grf(20, EU_TYPE_F));
     gpu_eu::mul(p, EU_EXEC_8, gpu_eu::grf(17, EU_TYPE_F), gpu_eu::grf(17, EU_TYPE_F), gpu_eu::grf(21, EU_TYPE_F));
     gpu_eu::mul(p, EU_EXEC_8, gpu_eu::grf(18, EU_TYPE_F), gpu_eu::grf(18, EU_TYPE_F), gpu_eu::grf(22, EU_TYPE_F));
     gpu_eu::mul(p, EU_EXEC_8, gpu_eu::grf(19, EU_TYPE_F), gpu_eu::grf(19, EU_TYPE_F), gpu_eu::grf(23, EU_TYPE_F), true);
 
     // 3. Interpolate & re-normalize smooth WorldNormal (r24..r26) and interpolate WorldPos (r27..r29)
-    gpu_eu::pln_attr(p, 24, 7, 0, 1);
-    gpu_eu::pln_attr(p, 25, 7, 1, 1);
-    gpu_eu::pln_attr(p, 26, 7, 2, 1);
-    gpu_eu::pln_attr(p, 27, 9, 0, 1);
-    gpu_eu::pln_attr(p, 28, 9, 1, 1);
-    gpu_eu::pln_attr(p, 29, 9, 2, 1);
+    gpu_eu::pln_attr(p, 24, 8,  0, 2);
+    gpu_eu::pln_attr(p, 25, 8,  1, 2);
+    gpu_eu::pln_attr(p, 26, 8,  2, 2);
+    gpu_eu::pln_attr(p, 27, 10, 0, 2);
+    gpu_eu::pln_attr(p, 28, 10, 1, 2);
+    gpu_eu::pln_attr(p, 29, 10, 2, 2);
     _eu_normalize3(p, 24, 25, 26, 34, 35);
 
     // 4. Pull ps_classic_ubo_t (288 bytes = 9 GRFs -> r40..r48, incl. shadow & spot params) from PS BTI 2
@@ -1676,9 +1708,9 @@ void build_eu_ps_classic_pixel(gpu_eu::prog_t *p)
 
 // =========================================================================
 // build_eu_ps_sky -- SIMD8 Procedural Sky Gradient + Cracked Sun / Eclipse Pixel Shader
-//   Inputs (SIMD8-only DispatchGRFStartReg0 = 3):
-//     r1..r2   = perspective pixel barycentric deltas (u, v)
-//     r3..r4   = SBE Attr 0: Fullscreen UV (u in [0..1], v in [0..1])
+//   Inputs (SIMD8-only DispatchGRFStartReg0 = 4):
+//     r2..r3   = perspective pixel barycentric deltas (u, v)
+//     r4..r5   = SBE Attr 0: Fullscreen UV (u in [0..1], v in [0..1])
 //     PS BTI 0 = Render Target 0
 //     PS BTI 2 = ps_sky_ubo_t (128B = r40..r43: sky colors, sun_crack, eclipse, sun, cam basis)
 //   Outputs:
@@ -1687,8 +1719,8 @@ void build_eu_ps_classic_pixel(gpu_eu::prog_t *p)
 void build_eu_ps_sky(gpu_eu::prog_t *p)
 {
     // 1. Interpolate fullscreen UV -> r12..r13, pull ps_sky_ubo_t -> r40..r43
-    gpu_eu::pln_attr(p, 12, 3, 0, 1);
-    gpu_eu::pln_attr(p, 13, 3, 1, 1);
+    gpu_eu::pln_attr(p, 12, 4, 0, 2);
+    gpu_eu::pln_attr(p, 13, 4, 1, 2);
     _eu_const_oword_read(p, 40, 14, 2, 4, 0);
 
     // 2. ndc_x = (u * 2 - 1) * aspect * tan_half_fov, ndc_y = (1 - v * 2) * tan_half_fov
@@ -1777,8 +1809,8 @@ void build_eu_ps_sky(gpu_eu::prog_t *p)
     gpu_eu::add(p, EU_EXEC_8, gpu_eu::grf(32, EU_TYPE_F),
                 gpu_eu::grf(21, EU_TYPE_F), gpu_eu::neg(gpu_eu::grf_scalar(41, EU_TYPE_F, 20)));
     gpu_eu::mul(p, EU_EXEC_8, gpu_eu::grf(31, EU_TYPE_F), gpu_eu::grf(31, EU_TYPE_F), gpu_eu::imm_f32(0.85f));
-    gpu_eu::mad_f32(p, EU_EXEC_8, gpu_eu::grf(31, EU_TYPE_F),
-                    gpu_eu::grf(31, EU_TYPE_F), gpu_eu::neg(gpu_eu::grf(32, EU_TYPE_F)), gpu_eu::imm_f32(0.52f));
+    gpu_eu::mul(p, EU_EXEC_8, gpu_eu::grf(32, EU_TYPE_F), gpu_eu::neg(gpu_eu::grf(32, EU_TYPE_F)), gpu_eu::imm_f32(0.52f));
+    gpu_eu::add(p, EU_EXEC_8, gpu_eu::grf(31, EU_TYPE_F), gpu_eu::grf(31, EU_TYPE_F), gpu_eu::grf(32, EU_TYPE_F));
     gpu_eu::mov(p, EU_EXEC_8, gpu_eu::grf(31, EU_TYPE_F), gpu_eu::abs_reg(gpu_eu::grf(31, EU_TYPE_F)));
     gpu_eu::mul(p, EU_EXEC_8, gpu_eu::grf(32, EU_TYPE_F),
                 gpu_eu::grf_scalar(40, EU_TYPE_F, 12), gpu_eu::imm_f32(0.010f));
@@ -1825,15 +1857,15 @@ void build_eu_ps_sky(gpu_eu::prog_t *p)
                     gpu_eu::grf(18, EU_TYPE_F), gpu_eu::grf(28, EU_TYPE_F),
                     gpu_eu::grf_scalar(42, EU_TYPE_F, 8));
 
-    // Crimson eclipse corona tint around the halo
+    // Crimson eclipse corona tint around the halo (GRF-only Align1 mul+add; never IMM in Align16 MAD!)
     gpu_eu::mul(p, EU_EXEC_8, gpu_eu::grf(34, EU_TYPE_F),
                 gpu_eu::grf(29, EU_TYPE_F), gpu_eu::grf_scalar(40, EU_TYPE_F, 28));
-    gpu_eu::mad_f32(p, EU_EXEC_8, gpu_eu::grf(16, EU_TYPE_F),
-                    gpu_eu::grf(16, EU_TYPE_F), gpu_eu::grf(34, EU_TYPE_F), gpu_eu::imm_f32(1.40f));
-    gpu_eu::mad_f32(p, EU_EXEC_8, gpu_eu::grf(17, EU_TYPE_F),
-                    gpu_eu::grf(17, EU_TYPE_F), gpu_eu::grf(34, EU_TYPE_F), gpu_eu::imm_f32(0.28f));
-    gpu_eu::mad_f32(p, EU_EXEC_8, gpu_eu::grf(18, EU_TYPE_F),
-                    gpu_eu::grf(18, EU_TYPE_F), gpu_eu::grf(34, EU_TYPE_F), gpu_eu::imm_f32(0.20f));
+    gpu_eu::mul(p, EU_EXEC_8, gpu_eu::grf(35, EU_TYPE_F), gpu_eu::grf(34, EU_TYPE_F), gpu_eu::imm_f32(1.40f));
+    gpu_eu::add(p, EU_EXEC_8, gpu_eu::grf(16, EU_TYPE_F), gpu_eu::grf(16, EU_TYPE_F), gpu_eu::grf(35, EU_TYPE_F));
+    gpu_eu::mul(p, EU_EXEC_8, gpu_eu::grf(35, EU_TYPE_F), gpu_eu::grf(34, EU_TYPE_F), gpu_eu::imm_f32(0.28f));
+    gpu_eu::add(p, EU_EXEC_8, gpu_eu::grf(17, EU_TYPE_F), gpu_eu::grf(17, EU_TYPE_F), gpu_eu::grf(35, EU_TYPE_F));
+    gpu_eu::mul(p, EU_EXEC_8, gpu_eu::grf(35, EU_TYPE_F), gpu_eu::grf(34, EU_TYPE_F), gpu_eu::imm_f32(0.20f));
+    gpu_eu::add(p, EU_EXEC_8, gpu_eu::grf(18, EU_TYPE_F), gpu_eu::grf(18, EU_TYPE_F), gpu_eu::grf(35, EU_TYPE_F));
 
     gpu_eu::mov(p, EU_EXEC_8, gpu_eu::grf(19, EU_TYPE_F), gpu_eu::imm_f32(1.0f));
     gpu_eu::send_rt_write(p, 16, 4, 0, true, true);
@@ -1841,9 +1873,9 @@ void build_eu_ps_sky(gpu_eu::prog_t *p)
 
 // =========================================================================
 // build_eu_ps_post_copy -- SIMD8 Fullscreen Texture Copy Pixel Shader
-//   Inputs (SIMD8-only DispatchGRFStartReg0 = 3):
-//     r1..r2   = perspective pixel barycentric deltas (u, v)
-//     r3..r4   = SBE Attr 0 dual-channel planes: UV (r3.0=U, r3.16=V)
+//   Inputs (SIMD8-only DispatchGRFStartReg0 = 4):
+//     r2..r3   = perspective pixel barycentric deltas (u, v)
+//     r4..r5   = SBE Attr 0 dual-channel planes: UV (r4.0=U, r4.16=V)
 //     PS BTI 0 = Output Render Target 0
 //     PS BTI 1 = Source Scene Texture (Sampler 0)
 //   Outputs:
@@ -1851,8 +1883,8 @@ void build_eu_ps_sky(gpu_eu::prog_t *p)
 // =========================================================================
 void build_eu_ps_post_copy(gpu_eu::prog_t *p)
 {
-    gpu_eu::pln_attr(p, 12, 3, 0, 1);
-    gpu_eu::pln_attr(p, 13, 3, 1, 1);
+    gpu_eu::pln_attr(p, 12, 4, 0, 2);
+    gpu_eu::pln_attr(p, 13, 4, 1, 2);
     gpu_eu::send_sampler_2d(p, 16, 12, 2, 4, 1, 0);
     gpu_eu::send_rt_write(p, 16, 4, 0, true, true);
 }
@@ -1861,10 +1893,10 @@ void build_eu_ps_post_copy(gpu_eu::prog_t *p)
 // build_eu_ps_post_dither_bayer -- SIMD8 8x8 Bayer Ordered Palette-Quantized Post PS
 //   Matches CPU gfx::palette_dither_fast() with full 16-entry perceptual RGB+luma
 //   nearest-color quantization from constant palette buffer BTI 3.
-//   Inputs (SIMD8-only DispatchGRFStartReg0 = 3):
-//     r1..r2   = perspective pixel barycentric deltas (u, v)
-//     r3..r4   = SBE Attr 0: Scene UV (u, v)
-//     r5..r6   = SBE Attr 1: Bayer UV + Screen XY (bu, bv, sx, sy)
+//   Inputs (SIMD8-only DispatchGRFStartReg0 = 4):
+//     r2..r3   = perspective pixel barycentric deltas (u, v)
+//     r4..r5   = SBE Attr 0: Scene UV (u, v)
+//     r6..r7   = SBE Attr 1: Bayer UV + Screen XY (bu, bv, sx, sy)
 //     PS BTI 0 = Output Render Target 0
 //     PS BTI 1 = Scene Color Texture (Sampler 0: point/clamp)
 //     PS BTI 2 = 8x8 Bayer Threshold Map Texture (Sampler 1: point/wrap)
@@ -1875,10 +1907,10 @@ void build_eu_ps_post_copy(gpu_eu::prog_t *p)
 void build_eu_ps_post_dither_bayer(gpu_eu::prog_t *p)
 {
     // 1. Interpolate Scene UV (r12..r13) and tiled Bayer UV (r14..r15) via pln_attr
-    gpu_eu::pln_attr(p, 12, 3, 0, 1);
-    gpu_eu::pln_attr(p, 13, 3, 1, 1);
-    gpu_eu::pln_attr(p, 14, 5, 0, 1);
-    gpu_eu::pln_attr(p, 15, 5, 1, 1);
+    gpu_eu::pln_attr(p, 12, 4, 0, 2);
+    gpu_eu::pln_attr(p, 13, 4, 1, 2);
+    gpu_eu::pln_attr(p, 14, 6, 0, 2);
+    gpu_eu::pln_attr(p, 15, 6, 1, 2);
 
     // 2. Sample scene color (BTI 1, sampler 0 -> r16..r19) and Bayer map (BTI 2, sampler 1 -> r20..r23)
     gpu_eu::send_sampler_2d(p, 16, 12, 2, 4, 1, 0);
@@ -1933,11 +1965,11 @@ void build_eu_ps_post_dither_bayer(gpu_eu::prog_t *p)
 void build_eu_ps_post_crt_bayer(gpu_eu::prog_t *p)
 {
     // 1. Interpolate Scene UV (r12..r13), Bayer UV (r14..r15), and Screen Y (r27)
-    gpu_eu::pln_attr(p, 12, 3, 0, 1);
-    gpu_eu::pln_attr(p, 13, 3, 1, 1);
-    gpu_eu::pln_attr(p, 14, 5, 0, 1);
-    gpu_eu::pln_attr(p, 15, 5, 1, 1);
-    gpu_eu::pln_attr(p, 27, 5, 3, 1);
+    gpu_eu::pln_attr(p, 12, 4, 0, 2);
+    gpu_eu::pln_attr(p, 13, 4, 1, 2);
+    gpu_eu::pln_attr(p, 14, 6, 0, 2);
+    gpu_eu::pln_attr(p, 15, 6, 1, 2);
+    gpu_eu::pln_attr(p, 27, 6, 3, 2);
 
     // 2. Sample scene color (r16..r19) and Bayer map (r20..r23, R channel in r20)
     gpu_eu::send_sampler_2d(p, 16, 12, 2, 4, 1, 0);
@@ -2025,9 +2057,10 @@ void build_eu_ps_post_crt_bayer(gpu_eu::prog_t *p)
 // =========================================================================
 void build_eu_vs_pbr(gpu_eu::prog_t *p)
 {
-    // 1. Pull vs_ubo_t (256 bytes = 8 GRFs -> r40..r47) from VS BTI 0 using header r22
+    // 1. Pull vs_ubo_t (r40..r47 + r51 uv_xform at byte off 352) from VS BTI 0 using header r22
     _eu_const_oword_read(p, 40, 22, 0, 4, 0);
     _eu_const_oword_read(p, 44, 22, 0, 4, 128);
+    _eu_const_oword_read(p, 51, 22, 0, 1, 352);
 
     // 2. URB Write 1 (off 0, mlen=9): r60=r1 URB hdr, r61..r64=0 (Vertex Header), r65..r68=ClipPos
     gpu_eu::mov(p, EU_EXEC_8, gpu_eu::grf(60, EU_TYPE_UD), gpu_eu::grf(1, EU_TYPE_UD), true);
@@ -2051,8 +2084,14 @@ void build_eu_vs_pbr(gpu_eu::prog_t *p)
                 gpu_eu::grf(63, EU_TYPE_F), gpu_eu::grf_scalar(46, EU_TYPE_F, 8));
     gpu_eu::mul(p, EU_EXEC_8, gpu_eu::grf(64, EU_TYPE_F),
                 gpu_eu::grf(17, EU_TYPE_F), gpu_eu::grf_scalar(46, EU_TYPE_F, 12), true);
-    gpu_eu::mov(p, EU_EXEC_8, gpu_eu::grf(65, EU_TYPE_F), gpu_eu::grf(10, EU_TYPE_F));
-    gpu_eu::mov(p, EU_EXEC_8, gpu_eu::grf(66, EU_TYPE_F), gpu_eu::grf(11, EU_TYPE_F));
+    gpu_eu::mul(p, EU_EXEC_8, gpu_eu::grf(65, EU_TYPE_F),
+                gpu_eu::grf(10, EU_TYPE_F), gpu_eu::grf_scalar(51, EU_TYPE_F, 16));
+    gpu_eu::add(p, EU_EXEC_8, gpu_eu::grf(65, EU_TYPE_F),
+                gpu_eu::grf(65, EU_TYPE_F), gpu_eu::grf_scalar(51, EU_TYPE_F, 24));
+    gpu_eu::mul(p, EU_EXEC_8, gpu_eu::grf(66, EU_TYPE_F),
+                gpu_eu::grf(11, EU_TYPE_F), gpu_eu::grf_scalar(51, EU_TYPE_F, 20));
+    gpu_eu::add(p, EU_EXEC_8, gpu_eu::grf(66, EU_TYPE_F),
+                gpu_eu::grf(66, EU_TYPE_F), gpu_eu::grf_scalar(51, EU_TYPE_F, 28));
     gpu_eu::mov(p, EU_EXEC_8, gpu_eu::grf(67, EU_TYPE_F), gpu_eu::grf(21, EU_TYPE_F));
     gpu_eu::mov(p, EU_EXEC_8, gpu_eu::grf(68, EU_TYPE_F), gpu_eu::imm_f32(1.0f));
     gpu_eu::send_urb_write(p, 60, 9, 2, false);
@@ -2267,8 +2306,8 @@ void build_eu_vs_skinned_pbr(gpu_eu::prog_t *p)
 void build_eu_ps_pbr_metallic(gpu_eu::prog_t *p)
 {
     // 1. Interpolate UV (r14..r15) and sample all 6 PBR material maps via Sampler 0
-    gpu_eu::pln_attr(p, 14, 5, 0, 1);
-    gpu_eu::pln_attr(p, 15, 5, 1, 1);
+    gpu_eu::pln_attr(p, 14, 6, 0, 2);
+    gpu_eu::pln_attr(p, 15, 6, 1, 2);
     gpu_eu::send_sampler_2d(p, 16, 14, 2, 4, 1, 0); // BTI 1: Albedo
     gpu_eu::send_sampler_2d(p, 20, 14, 2, 4, 2, 0); // BTI 2: Normal
     gpu_eu::send_sampler_2d(p, 24, 14, 2, 4, 3, 0); // BTI 3: Roughness / ORM
@@ -2284,10 +2323,10 @@ void build_eu_ps_pbr_metallic(gpu_eu::prog_t *p)
 
     // 3. Linear base_color = srgb_to_lin(albedo_tex) * LinearBaseTint (Attr 0 -> r92..r95)
     _eu_srgb_to_lin_rgb(p, 16, 17, 18, 96);
-    gpu_eu::pln_attr(p, 92, 3, 0, 1);
-    gpu_eu::pln_attr(p, 93, 3, 1, 1);
-    gpu_eu::pln_attr(p, 94, 3, 2, 1);
-    gpu_eu::pln_attr(p, 95, 3, 3, 1);
+    gpu_eu::pln_attr(p, 92, 4, 0, 2);
+    gpu_eu::pln_attr(p, 93, 4, 1, 2);
+    gpu_eu::pln_attr(p, 94, 4, 2, 2);
+    gpu_eu::pln_attr(p, 95, 4, 3, 2);
     gpu_eu::mul(p, EU_EXEC_8, gpu_eu::grf(16, EU_TYPE_F), gpu_eu::grf(16, EU_TYPE_F), gpu_eu::grf(92, EU_TYPE_F));
     gpu_eu::mul(p, EU_EXEC_8, gpu_eu::grf(17, EU_TYPE_F), gpu_eu::grf(17, EU_TYPE_F), gpu_eu::grf(93, EU_TYPE_F));
     gpu_eu::mul(p, EU_EXEC_8, gpu_eu::grf(18, EU_TYPE_F), gpu_eu::grf(18, EU_TYPE_F), gpu_eu::grf(94, EU_TYPE_F));
@@ -2325,16 +2364,16 @@ void build_eu_ps_pbr_metallic(gpu_eu::prog_t *p)
                     gpu_eu::grf(32, EU_TYPE_F), gpu_eu::grf(92, EU_TYPE_F), true);
 
     // 6. Interpolate WorldNormal (r56..r58), WorldPos (r59..r61), WorldTangent (r92..r94), TanW (r95)
-    gpu_eu::pln_attr(p, 56, 7,  0, 1);
-    gpu_eu::pln_attr(p, 57, 7,  1, 1);
-    gpu_eu::pln_attr(p, 58, 7,  2, 1);
-    gpu_eu::pln_attr(p, 59, 9,  0, 1);
-    gpu_eu::pln_attr(p, 60, 9,  1, 1);
-    gpu_eu::pln_attr(p, 61, 9,  2, 1);
-    gpu_eu::pln_attr(p, 92, 11, 0, 1);
-    gpu_eu::pln_attr(p, 93, 11, 1, 1);
-    gpu_eu::pln_attr(p, 94, 11, 2, 1);
-    gpu_eu::pln_attr(p, 95, 5,  2, 1);
+    gpu_eu::pln_attr(p, 56, 8,  0, 2);
+    gpu_eu::pln_attr(p, 57, 8,  1, 2);
+    gpu_eu::pln_attr(p, 58, 8,  2, 2);
+    gpu_eu::pln_attr(p, 59, 10, 0, 2);
+    gpu_eu::pln_attr(p, 60, 10, 1, 2);
+    gpu_eu::pln_attr(p, 61, 10, 2, 2);
+    gpu_eu::pln_attr(p, 92, 12, 0, 2);
+    gpu_eu::pln_attr(p, 93, 12, 1, 2);
+    gpu_eu::pln_attr(p, 94, 12, 2, 2);
+    gpu_eu::pln_attr(p, 95, 6,  2, 2);
 
     // 7. Tangent-Space Normal Mapping (Gram-Schmidt TBN + tan_w handedness + normal_scale)
     _eu_normalize3(p, 56, 57, 58, 96, 97);
@@ -2844,8 +2883,8 @@ void build_eu_ps_pbr_metallic(gpu_eu::prog_t *p)
 void build_eu_ps_bloom_prefilter(gpu_eu::prog_t *p)
 {
     // 1. Interpolate fullscreen UV (r12..r13) and pull 64B UBO from BTI 2 -> r40..r41
-    gpu_eu::pln_attr(p, 12, 3, 0, 1);
-    gpu_eu::pln_attr(p, 13, 3, 1, 1);
+    gpu_eu::pln_attr(p, 12, 4, 0, 2);
+    gpu_eu::pln_attr(p, 13, 4, 1, 2);
     _eu_const_oword_read(p, 40, 14, 2, 2, 0);
 
     // 2. 4 bilinear taps at (u +- dx, v +- dy) -> exact 4x4 box average in r16..r18
@@ -2947,8 +2986,8 @@ void _build_eu_ps_bloom_blur_axis(gpu_eu::prog_t *p, bool vertical)
     u8 other_dst  = vertical ? 14 : 15;
 
     // 1. Interpolate fullscreen UV (r12..r13) and pull 64B UBO from BTI 2 -> r40..r41
-    gpu_eu::pln_attr(p, 12, 3, 0, 1);
-    gpu_eu::pln_attr(p, 13, 3, 1, 1);
+    gpu_eu::pln_attr(p, 12, 4, 0, 2);
+    gpu_eu::pln_attr(p, 13, 4, 1, 2);
     _eu_const_oword_read(p, 40, 14, 2, 2, 0);
 
     // 2. Center tap (0.0) * w0 (r40.8) -> r16..r18
@@ -3057,8 +3096,8 @@ void build_eu_ps_bloom_blur_v(gpu_eu::prog_t *p)
 void build_eu_ps_tonemap_aces(gpu_eu::prog_t *p)
 {
     // 1. Interpolate fullscreen UV (r12..r13), sample HDR (BTI 1) & Bloom (BTI 2), pull UBO (BTI 3)
-    gpu_eu::pln_attr(p, 12, 3, 0, 1);
-    gpu_eu::pln_attr(p, 13, 3, 1, 1);
+    gpu_eu::pln_attr(p, 12, 4, 0, 2);
+    gpu_eu::pln_attr(p, 13, 4, 1, 2);
     gpu_eu::send_sampler_2d(p, 16, 12, 2, 4, 1, 0);
     gpu_eu::send_sampler_2d(p, 20, 12, 2, 4, 2, 0);
     _eu_const_oword_read(p, 40, 14, 3, 2, 0);
@@ -3551,7 +3590,7 @@ void init()
     s0->vs_grf_blocks   = 4;
     s0->vs_urb_read_len = 3;
     s0->ps_grf_blocks   = 2;
-    s0->ps_start_grf    = 3;
+    s0->ps_start_grf    = 4;
     s0->sbe_attr_count  = 1;
     s0->tex_slots       = 0;
     s0->build_vs_fn     = (u8 *)&build_eu_vs_basic;
@@ -3565,7 +3604,7 @@ void init()
     s1->vs_grf_blocks   = 4;
     s1->vs_urb_read_len = 3;
     s1->ps_grf_blocks   = 3;
-    s1->ps_start_grf    = 3;
+    s1->ps_start_grf    = 4;
     s1->sbe_attr_count  = 2;
     s1->tex_slots       = 1;
     s1->build_vs_fn     = (u8 *)&build_eu_vs_basic;
@@ -3577,7 +3616,7 @@ void init()
     s2->stage           = GPU_STAGE_POST;
     _copy_sh_name(&s2->name[0], "Post-Copy");
     s2->ps_grf_blocks   = 2;
-    s2->ps_start_grf    = 3;
+    s2->ps_start_grf    = 4;
     s2->sbe_attr_count  = 1;
     s2->tex_slots       = 1;
     s2->build_ps_fn     = (u8 *)&build_eu_ps_post_copy;
@@ -3589,7 +3628,7 @@ void init()
     s3->stage           = GPU_STAGE_POST;
     _copy_sh_name(&s3->name[0], "Bayer-Bryce");
     s3->ps_grf_blocks   = 4;
-    s3->ps_start_grf    = 3;
+    s3->ps_start_grf    = 4;
     s3->sbe_attr_count  = 2;
     s3->tex_slots       = 2;
     s3->build_ps_fn     = (u8 *)&build_eu_ps_post_dither_bayer;
@@ -3605,7 +3644,7 @@ void init()
     s4->stage           = GPU_STAGE_POST;
     _copy_sh_name(&s4->name[0], "Bayer-Warm");
     s4->ps_grf_blocks   = 4;
-    s4->ps_start_grf    = 3;
+    s4->ps_start_grf    = 4;
     s4->sbe_attr_count  = 2;
     s4->tex_slots       = 2;
     s4->build_ps_fn     = (u8 *)&build_eu_ps_post_dither_bayer;
@@ -3621,7 +3660,7 @@ void init()
     s5->stage           = GPU_STAGE_POST;
     _copy_sh_name(&s5->name[0], "CRT+Bayer");
     s5->ps_grf_blocks   = 4;
-    s5->ps_start_grf    = 3;
+    s5->ps_start_grf    = 4;
     s5->sbe_attr_count  = 2;
     s5->tex_slots       = 2;
     s5->build_ps_fn     = (u8 *)&build_eu_ps_post_crt_bayer;
@@ -3639,7 +3678,7 @@ void init()
     s6->vs_grf_blocks   = 6;
     s6->vs_urb_read_len = 3;
     s6->ps_grf_blocks   = 3;
-    s6->ps_start_grf    = 3;
+    s6->ps_start_grf    = 4;
     s6->sbe_attr_count  = 2;
     s6->tex_slots       = 1;
     s6->build_vs_fn     = (u8 *)&build_eu_vs_gouraud;
@@ -3653,7 +3692,7 @@ void init()
     s7->vs_grf_blocks   = 4;
     s7->vs_urb_read_len = 3;
     s7->ps_grf_blocks   = 5;
-    s7->ps_start_grf    = 3;
+    s7->ps_start_grf    = 4;
     s7->sbe_attr_count  = 4;
     s7->tex_slots       = 2;
     s7->build_vs_fn     = (u8 *)&build_eu_vs_basic;
@@ -3667,7 +3706,7 @@ void init()
     s8->vs_grf_blocks   = 2;
     s8->vs_urb_read_len = 1;
     s8->ps_grf_blocks   = 2;
-    s8->ps_start_grf    = 3;
+    s8->ps_start_grf    = 4;
     s8->sbe_attr_count  = 0;
     s8->tex_slots       = 0;
     s8->build_vs_fn     = (u8 *)&build_eu_vs_clip_passthrough;
@@ -3681,7 +3720,7 @@ void init()
     s9->vs_grf_blocks   = 2;
     s9->vs_urb_read_len = 2;
     s9->ps_grf_blocks   = 2;
-    s9->ps_start_grf    = 3;
+    s9->ps_start_grf    = 4;
     s9->sbe_attr_count  = 1;
     s9->tex_slots       = 0;
     s9->build_vs_fn     = (u8 *)&build_eu_vs_clip_passthrough;
@@ -3695,7 +3734,7 @@ void init()
     s10->vs_grf_blocks   = 2;
     s10->vs_urb_read_len = 2;
     s10->ps_grf_blocks   = 4;
-    s10->ps_start_grf    = 3;
+    s10->ps_start_grf    = 4;
     s10->sbe_attr_count  = 1;
     s10->tex_slots       = 0;
     s10->build_vs_fn     = (u8 *)&build_eu_vs_clip_passthrough;
@@ -3709,7 +3748,7 @@ void init()
     s11->vs_grf_blocks   = 5;
     s11->vs_urb_read_len = 3;
     s11->ps_grf_blocks   = 7;
-    s11->ps_start_grf    = 3;
+    s11->ps_start_grf    = 4;
     s11->sbe_attr_count  = 5;
     s11->tex_slots       = 9;
     s11->build_vs_fn     = (u8 *)&build_eu_vs_pbr;
@@ -3721,7 +3760,7 @@ void init()
     s12->stage           = GPU_STAGE_POST;
     _copy_sh_name(&s12->name[0], "Bloom-Prefilt");
     s12->ps_grf_blocks   = 3;
-    s12->ps_start_grf    = 3;
+    s12->ps_start_grf    = 4;
     s12->sbe_attr_count  = 1;
     s12->tex_slots       = 1;
     s12->build_ps_fn     = (u8 *)&build_eu_ps_bloom_prefilter;
@@ -3733,7 +3772,7 @@ void init()
     s13->stage           = GPU_STAGE_POST;
     _copy_sh_name(&s13->name[0], "Bloom-BlurH");
     s13->ps_grf_blocks   = 3;
-    s13->ps_start_grf    = 3;
+    s13->ps_start_grf    = 4;
     s13->sbe_attr_count  = 1;
     s13->tex_slots       = 1;
     s13->build_ps_fn     = (u8 *)&build_eu_ps_bloom_blur_h;
@@ -3745,7 +3784,7 @@ void init()
     s14->stage           = GPU_STAGE_POST;
     _copy_sh_name(&s14->name[0], "Bloom-BlurV");
     s14->ps_grf_blocks   = 3;
-    s14->ps_start_grf    = 3;
+    s14->ps_start_grf    = 4;
     s14->sbe_attr_count  = 1;
     s14->tex_slots       = 1;
     s14->build_ps_fn     = (u8 *)&build_eu_ps_bloom_blur_v;
@@ -3757,7 +3796,7 @@ void init()
     s15->stage           = GPU_STAGE_POST;
     _copy_sh_name(&s15->name[0], "Tonemap-ACES");
     s15->ps_grf_blocks   = 3;
-    s15->ps_start_grf    = 3;
+    s15->ps_start_grf    = 4;
     s15->sbe_attr_count  = 1;
     s15->tex_slots       = 2;
     s15->build_ps_fn     = (u8 *)&build_eu_ps_tonemap_aces;
@@ -3771,7 +3810,7 @@ void init()
     s16->vs_grf_blocks   = 5;
     s16->vs_urb_read_len = 3;
     s16->ps_grf_blocks   = 2;
-    s16->ps_start_grf    = 3;
+    s16->ps_start_grf    = 4;
     s16->sbe_attr_count  = 0;
     s16->tex_slots       = 0;
     s16->build_vs_fn     = (u8 *)&build_eu_vs_shadow_depth;
@@ -3785,7 +3824,7 @@ void init()
     s17->vs_grf_blocks   = 5;
     s17->vs_urb_read_len = 4;
     s17->ps_grf_blocks   = 2;
-    s17->ps_start_grf    = 3;
+    s17->ps_start_grf    = 4;
     s17->sbe_attr_count  = 0;
     s17->tex_slots       = 0;
     s17->build_vs_fn     = (u8 *)&build_eu_vs_skinned_shadow;
@@ -3799,7 +3838,7 @@ void init()
     s18->vs_grf_blocks   = 5;
     s18->vs_urb_read_len = 4;
     s18->ps_grf_blocks   = 3;
-    s18->ps_start_grf    = 3;
+    s18->ps_start_grf    = 4;
     s18->sbe_attr_count  = 2;
     s18->tex_slots       = 1;
     s18->build_vs_fn     = (u8 *)&build_eu_vs_skinned_basic;
@@ -3813,7 +3852,7 @@ void init()
     s19->vs_grf_blocks   = 5;
     s19->vs_urb_read_len = 4;
     s19->ps_grf_blocks   = 7;
-    s19->ps_start_grf    = 3;
+    s19->ps_start_grf    = 4;
     s19->sbe_attr_count  = 5;
     s19->tex_slots       = 9;
     s19->build_vs_fn     = (u8 *)&build_eu_vs_skinned_pbr;
@@ -3880,7 +3919,22 @@ i32 register_post_shader(u8 *name, u8 *build_eu_ps_fn, u8 *sw_post_fn, u32 tex_s
         return -1;
     }
     i32 existing = find(name);
-    i32 id = (existing >= 0) ? existing : (i32)_shader_count;
+    i32 id = existing;
+    if (id < 0)
+    {
+        for (i32 s = GPU_SH_BUILTIN_COUNT; s < (i32)_shader_count && s < GPU_MAX_SHADERS; s++)
+        {
+            if (_shaders[s].in_use == 0)
+            {
+                id = s;
+                break;
+            }
+        }
+        if (id < 0)
+        {
+            id = (i32)_shader_count;
+        }
+    }
     if (id >= GPU_MAX_SHADERS)
     {
         return -1;
@@ -3892,15 +3946,15 @@ i32 register_post_shader(u8 *name, u8 *build_eu_ps_fn, u8 *sw_post_fn, u32 tex_s
     sh->stage          = GPU_STAGE_POST;
     _copy_sh_name(&sh->name[0], name);
     sh->ps_grf_blocks  = 4;
-    sh->ps_start_grf   = 3;
+    sh->ps_start_grf   = 4;
     sh->sbe_attr_count = (tex_slots >= 2) ? 2 : 1;
     sh->tex_slots      = tex_slots;
     sh->build_ps_fn    = (build_eu_ps_fn != (u8 *)(0)) ? build_eu_ps_fn : (u8 *)&build_eu_ps_post_copy;
     sh->sw_post_fn     = (sw_post_fn != (u8 *)(0)) ? sw_post_fn : (u8 *)&sw_post_copy;
 
-    if (existing < 0)
+    if (id >= (i32)_shader_count)
     {
-        _shader_count++;
+        _shader_count = (u32)(id + 1);
     }
     return id;
 }
@@ -3975,7 +4029,22 @@ i32 register_blob_shader(u8 *name, u32 stage, u8 *vs_blob, u32 vs_bytes,
     }
 
     i32 existing = find(name);
-    i32 id = (existing >= 0) ? existing : (i32)_shader_count;
+    i32 id = existing;
+    if (id < 0)
+    {
+        for (i32 s = GPU_SH_BUILTIN_COUNT; s < (i32)_shader_count && s < GPU_MAX_SHADERS; s++)
+        {
+            if (_shaders[s].in_use == 0)
+            {
+                id = s;
+                break;
+            }
+        }
+        if (id < 0)
+        {
+            id = (i32)_shader_count;
+        }
+    }
     if (id >= GPU_MAX_SHADERS)
     {
         return -1;
@@ -3989,7 +4058,7 @@ i32 register_blob_shader(u8 *name, u32 stage, u8 *vs_blob, u32 vs_bytes,
     sh->vs_grf_blocks   = 2;
     sh->vs_urb_read_len = 2;
     sh->ps_grf_blocks   = 4;
-    sh->ps_start_grf    = 3;
+    sh->ps_start_grf    = 4;
     sh->sbe_attr_count  = 2;
     sh->tex_slots       = 1;
     sh->eu_vs_blob      = vs_blob;
@@ -3998,11 +4067,26 @@ i32 register_blob_shader(u8 *name, u32 stage, u8 *vs_blob, u32 vs_bytes,
     sh->eu_ps_bytes     = ps_bytes;
     sh->sw_post_fn      = (sw_post_fn != (u8 *)(0)) ? sw_post_fn : (u8 *)&sw_post_copy;
 
-    if (existing < 0)
+    if (id >= (i32)_shader_count)
     {
-        _shader_count++;
+        _shader_count = (u32)(id + 1);
     }
     return id;
+}
+
+//# Unregister a custom shader slot (>= GPU_SH_BUILTIN_COUNT) so plugin/script reloads never leak slots.
+bool unregister_shader(i32 id)
+{
+    if (id < GPU_SH_BUILTIN_COUNT || id >= GPU_MAX_SHADERS)
+    {
+        return false;
+    }
+    if (_shaders[id].in_use == 0)
+    {
+        return false;
+    }
+    c::memset((u8 *)&_shaders[id], 0, sizeof(shader_t));
+    return true;
 }
 
 //# Bridge a /lib/plug.mosl PLUG_ROLE_FILTER plugin (target = gfx::tex_t*) into the post-FX list.

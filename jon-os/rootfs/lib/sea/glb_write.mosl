@@ -1,0 +1,725 @@
+/*************************************************************************************//*
+/
+/  Sea 3D Native Stored-DEFLATE PNG & GLB 2.0 Binary Writer (/lib/sea/glb_write.mosl)
+/   - Zero external dependencies: IEEE CRC-32, RFC 1950 Adler-32, stored DEFLATE (BTYPE=0)
+/   - Writes valid RGBA PNGs (from gfx::tex_t or raw RGBA byte buffers)
+/   - Writes spec-compliant glTF 2.0 binary (.glb) from sea::mesh_t + optional gfx::tex_t
+/     readable cleanly by both JonOS sea::mesh_load_glb() and desktop glTF viewers
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_SEA_GLB_WRITE
+#define MOSL_SEA_GLB_WRITE
+
+#include "/lib/json.mosl"
+#include "/lib/gfx/tex.mosl"
+#include "/lib/sea/mesh.mosl"
+
+namespace sea
+{
+
+u32 _glb_crc32_tab[256];
+bool _glb_crc32_ready = false;
+
+void _glb_init_crc32()
+{
+    if (_glb_crc32_ready)
+    {
+        return;
+    }
+    for (u32 n = 0; n < 256; n++)
+    {
+        u32 c = n;
+        for (u32 k = 0; k < 8; k++)
+        {
+            if ((c & 1) != 0)
+            {
+                c = 0xEDB88320 ^ (c >> 1);
+            }
+            else
+            {
+                c = c >> 1;
+            }
+        }
+        _glb_crc32_tab[n] = c;
+    }
+    _glb_crc32_ready = true;
+}
+
+u32 _glb_crc32(u8 *data, u32 len)
+{
+    _glb_init_crc32();
+    u32 c = 0xFFFFFFFF;
+    for (u32 i = 0; i < len; i++)
+    {
+        c = _glb_crc32_tab[(c ^ (u32)data[i]) & 0xFF] ^ (c >> 8);
+    }
+    return c ^ 0xFFFFFFFF;
+}
+
+u32 _glb_adler32(u8 *data, u32 len)
+{
+    u32 s1 = 1;
+    u32 s2 = 0;
+    for (u32 i = 0; i < len; i++)
+    {
+        s1 = (s1 + (u32)data[i]) % 65521;
+        s2 = (s2 + s1) % 65521;
+    }
+    return (s2 << 16) | s1;
+}
+
+void _glb_put_be32(u8 *p, u32 v)
+{
+    p[0] = (u8)((v >> 24) & 0xFF);
+    p[1] = (u8)((v >> 16) & 0xFF);
+    p[2] = (u8)((v >> 8)  & 0xFF);
+    p[3] = (u8)(v & 0xFF);
+}
+
+void _glb_put_le32(u8 *p, u32 v)
+{
+    p[0] = (u8)(v & 0xFF);
+    p[1] = (u8)((v >> 8)  & 0xFF);
+    p[2] = (u8)((v >> 16) & 0xFF);
+    p[3] = (u8)((v >> 24) & 0xFF);
+}
+
+void _glb_put_le16(u8 *p, u16 v)
+{
+    p[0] = (u8)(v & 0xFF);
+    p[1] = (u8)((v >> 8) & 0xFF);
+}
+
+void _glb_put_f32(u8 *p, f32 v)
+{
+    u32 bits = *(u32 *)&v;
+    _glb_put_le32(p, bits);
+}
+
+struct _glb_buf_t
+{
+    u8  *data;
+    u32  len;
+    u32  cap;
+    bool oom;
+};
+
+bool _gbuf_init(_glb_buf_t *b, u32 cap)
+{
+    c::memset((u8 *)b, 0, sizeof(_glb_buf_t));
+    if (cap < 256)
+    {
+        cap = 256;
+    }
+    b->data = (u8 *)c::malloc((u64)cap);
+    if (!b->data)
+    {
+        b->oom = true;
+        return false;
+    }
+    b->cap = cap;
+    return true;
+}
+
+bool _gbuf_grow(_glb_buf_t *b, u32 add)
+{
+    if (b->oom)
+    {
+        return false;
+    }
+    if (b->len + add <= b->cap)
+    {
+        return true;
+    }
+    u32 ncap = (b->cap > 0) ? (b->cap * 2) : 1024;
+    while (ncap < b->len + add)
+    {
+        ncap = ncap * 2;
+    }
+    u8 *nb = (u8 *)c::realloc(b->data, (u64)ncap);
+    if (!nb)
+    {
+        b->oom = true;
+        return false;
+    }
+    b->data = nb;
+    b->cap  = ncap;
+    return true;
+}
+
+void _gbuf_push_bytes(_glb_buf_t *b, u8 *src, u32 n)
+{
+    if (n == 0 || !_gbuf_grow(b, n))
+    {
+        return;
+    }
+    c::memcpy(b->data + b->len, src, (u64)n);
+    b->len = b->len + n;
+}
+
+void _gbuf_push_u8(_glb_buf_t *b, u8 v)
+{
+    if (!_gbuf_grow(b, 1))
+    {
+        return;
+    }
+    b->data[b->len++] = v;
+}
+
+void _gbuf_push_be32(_glb_buf_t *b, u32 v)
+{
+    u8 tmp[4];
+    _glb_put_be32(&tmp[0], v);
+    _gbuf_push_bytes(b, &tmp[0], 4);
+}
+
+void _gbuf_push_le32(_glb_buf_t *b, u32 v)
+{
+    u8 tmp[4];
+    _glb_put_le32(&tmp[0], v);
+    _gbuf_push_bytes(b, &tmp[0], 4);
+}
+
+void _png_push_chunk(_glb_buf_t *out, u8 *tag4, u8 *payload, u32 plen)
+{
+    _gbuf_push_be32(out, plen);
+    u32 start = out->len;
+    _gbuf_push_bytes(out, tag4, 4);
+    if (plen > 0 && payload)
+    {
+        _gbuf_push_bytes(out, payload, plen);
+    }
+    u32 crc = out->oom ? 0 : _glb_crc32(out->data + start, 4 + plen);
+    _gbuf_push_be32(out, crc);
+}
+
+//# Encode a gfx::tex_t (0xAARRGGBB pixels) into a valid stored-DEFLATE (BTYPE=0) RGBA PNG buffer.
+//# Returns heap-allocated PNG bytes (caller frees) and sets *out_len.
+u8 *png_encode_tex(gfx::tex_t *tex, u32 *out_len)
+{
+    if (out_len)
+    {
+        *out_len = 0;
+    }
+    if (!tex || !tex->pixels || tex->w == 0 || tex->h == 0 || tex->w > 2048 || tex->h > 2048)
+    {
+        return (u8 *)(0);
+    }
+
+    u32 w = tex->w;
+    u32 h = tex->h;
+    u32 row_bytes = 1 + w * 4;
+    u32 raw_len   = row_bytes * h;
+    u8 *raw = (u8 *)c::malloc((u64)raw_len);
+    if (!raw)
+    {
+        return (u8 *)(0);
+    }
+
+    for (u32 y = 0; y < h; y++)
+    {
+        u8 *dst = raw + (u64)y * row_bytes;
+        dst[0] = 0; /* PNG filter type 0 (None) */
+        u32 *src_row = tex->pixels + (u64)y * w;
+        for (u32 x = 0; x < w; x++)
+        {
+            u32 px = src_row[x];
+            dst[1 + x * 4 + 0] = (u8)((px >> 16) & 0xFF);
+            dst[1 + x * 4 + 1] = (u8)((px >> 8)  & 0xFF);
+            dst[1 + x * 4 + 2] = (u8)(px & 0xFF);
+            dst[1 + x * 4 + 3] = (u8)((px >> 24) & 0xFF);
+        }
+    }
+
+    /* Zlib stream wrapping stored DEFLATE (BTYPE=0) blocks of up to 65535 bytes each */
+    u32 nblocks  = (raw_len + 65534) / 65535;
+    if (nblocks == 0)
+    {
+        nblocks = 1;
+    }
+    u32 zlib_cap = 2 + raw_len + nblocks * 5 + 4;
+    _glb_buf_t zbuf;
+    if (!_gbuf_init(&zbuf, zlib_cap))
+    {
+        c::free(raw);
+        return (u8 *)(0);
+    }
+    /* Zlib header: CMF=0x78 (deflate, 32K window), FLG=0x01 (check bits valid, no dict) */
+    _gbuf_push_u8(&zbuf, 0x78);
+    _gbuf_push_u8(&zbuf, 0x01);
+
+    u32 off = 0;
+    while (off < raw_len)
+    {
+        u32 chunk = raw_len - off;
+        if (chunk > 65535)
+        {
+            chunk = 65535;
+        }
+        u8 bfinal = (off + chunk >= raw_len) ? 1 : 0;
+        _gbuf_push_u8(&zbuf, bfinal); /* BFINAL=0/1, BTYPE=00 (stored) */
+        u16 l16  = (u16)chunk;
+        u16 nl16 = (u16)(~l16);
+        u8 hdr[4];
+        _glb_put_le16(&hdr[0], l16);
+        _glb_put_le16(&hdr[2], nl16);
+        _gbuf_push_bytes(&zbuf, &hdr[0], 4);
+        _gbuf_push_bytes(&zbuf, raw + off, chunk);
+        off = off + chunk;
+    }
+    u32 adl = _glb_adler32(raw, raw_len);
+    _gbuf_push_be32(&zbuf, adl);
+    c::free(raw);
+
+    if (zbuf.oom)
+    {
+        if (zbuf.data) { c::free(zbuf.data); }
+        return (u8 *)(0);
+    }
+
+    _glb_buf_t png;
+    if (!_gbuf_init(&png, zbuf.len + 128))
+    {
+        c::free(zbuf.data);
+        return (u8 *)(0);
+    }
+
+    u8 sig[8];
+    sig[0] = 0x89; sig[1] = 0x50; sig[2] = 0x4E; sig[3] = 0x47;
+    sig[4] = 0x0D; sig[5] = 0x0A; sig[6] = 0x1A; sig[7] = 0x0A;
+    _gbuf_push_bytes(&png, &sig[0], 8);
+
+    u8 ihdr[13];
+    _glb_put_be32(&ihdr[0], w);
+    _glb_put_be32(&ihdr[4], h);
+    ihdr[8]  = 8; /* bit depth */
+    ihdr[9]  = 6; /* RGBA */
+    ihdr[10] = 0; /* deflate */
+    ihdr[11] = 0; /* adaptive filter */
+    ihdr[12] = 0; /* non-interlaced */
+    _png_push_chunk(&png, "IHDR", &ihdr[0], 13);
+    _png_push_chunk(&png, "IDAT", zbuf.data, zbuf.len);
+    _png_push_chunk(&png, "IEND", (u8 *)(0), 0);
+    c::free(zbuf.data);
+
+    if (png.oom)
+    {
+        if (png.data) { c::free(png.data); }
+        return (u8 *)(0);
+    }
+    if (out_len)
+    {
+        *out_len = png.len;
+    }
+    return png.data;
+}
+
+//# Atomically save a gfx::tex_t as a valid RGBA PNG file to FPFS.
+bool png_save_fpfs(u8 *fpfs_path, gfx::tex_t *tex)
+{
+    if (!fpfs_path || fpfs_path[0] != '/' || !tex)
+    {
+        return false;
+    }
+    u32 plen = 0;
+    u8 *pdata = png_encode_tex(tex, &plen);
+    if (!pdata || plen == 0)
+    {
+        if (pdata) { c::free(pdata); }
+        return false;
+    }
+    u32 gen = c::fpfs_mount_generation();
+    u32 expected_lba = 0;
+    fpfs_dirent_t old;
+    if (c::fpfs_resolve_path(fpfs_path, 0, 0, (u8 *)&old) == 0)
+    {
+        if ((old.flags & FPFS_FLAG_DIR) != 0)
+        {
+            c::free(pdata);
+            return false;
+        }
+        expected_lba = old.start_lba;
+    }
+    i32 rc = c::fpfs_save_path_if(fpfs_path, pdata, plen, gen, expected_lba);
+    c::free(pdata);
+    return (rc == 0);
+}
+
+//# Encode a sea::mesh_t (+ optional gfx::tex_t) into a spec-compliant glTF 2.0 binary (.glb) buffer.
+//# Returns heap-allocated GLB bytes (caller frees) and sets *out_len.
+u8 *glb_encode_mesh(mesh_t *mesh, gfx::tex_t *tex, u8 *name, u32 *out_len)
+{
+    if (out_len)
+    {
+        *out_len = 0;
+    }
+    if (!mesh || !mesh->tris || mesh->tri_count == 0)
+    {
+        return (u8 *)(0);
+    }
+
+    u32 vcount = mesh->tri_count * 3;
+    bool use_u16 = (vcount <= 65535);
+    u32 pos_bytes  = vcount * 12;
+    u32 nrm_bytes  = vcount * 12;
+    u32 uv_bytes   = vcount * 8;
+    u32 idx_bytes  = vcount * (use_u16 ? 2 : 4);
+    u32 idx_pad    = (4 - (idx_bytes & 3)) & 3;
+
+    u32 png_len = 0;
+    u8 *png_data = (u8 *)(0);
+    if (tex && tex->pixels && tex->w > 0 && tex->h > 0)
+    {
+        png_data = png_encode_tex(tex, &png_len);
+    }
+    u32 png_pad = (png_len > 0) ? ((4 - (png_len & 3)) & 3) : 0;
+
+    u32 off_pos = 0;
+    u32 off_nrm = off_pos + pos_bytes;
+    u32 off_uv  = off_nrm + nrm_bytes;
+    u32 off_idx = off_uv  + uv_bytes;
+    u32 off_png = off_idx + idx_bytes + idx_pad;
+    u32 bin_len = off_png + png_len + png_pad;
+
+    u8 *bin = (u8 *)c::calloc(1, (u64)bin_len);
+    if (!bin)
+    {
+        if (png_data) { c::free(png_data); }
+        return (u8 *)(0);
+    }
+
+    f32 min_v[3];
+    f32 max_v[3];
+    min_v[0] =  1.0e20f; min_v[1] =  1.0e20f; min_v[2] =  1.0e20f;
+    max_v[0] = -1.0e20f; max_v[1] = -1.0e20f; max_v[2] = -1.0e20f;
+
+    u32 vi = 0;
+    for (u32 ti = 0; ti < mesh->tri_count; ti++)
+    {
+        tri_t *t = &mesh->tris[ti];
+        vec3_f32_t pts[3];
+        vec2_f32_t uvs[3];
+        pts[0] = t->p0; pts[1] = t->p1; pts[2] = t->p2;
+        uvs[0] = t->uv0; uvs[1] = t->uv1; uvs[2] = t->uv2;
+
+        for (u32 k = 0; k < 3; k++)
+        {
+            vec3_f32_t p = pts[k];
+            if (p.x < min_v[0]) { min_v[0] = p.x; }
+            if (p.y < min_v[1]) { min_v[1] = p.y; }
+            if (p.z < min_v[2]) { min_v[2] = p.z; }
+            if (p.x > max_v[0]) { max_v[0] = p.x; }
+            if (p.y > max_v[1]) { max_v[1] = p.y; }
+            if (p.z > max_v[2]) { max_v[2] = p.z; }
+
+            u8 *pp = bin + off_pos + (u64)vi * 12;
+            _glb_put_f32(pp + 0, p.x);
+            _glb_put_f32(pp + 4, p.y);
+            _glb_put_f32(pp + 8, p.z);
+
+            u8 *np = bin + off_nrm + (u64)vi * 12;
+            _glb_put_f32(np + 0, t->n.x);
+            _glb_put_f32(np + 4, t->n.y);
+            _glb_put_f32(np + 8, t->n.z);
+
+            u8 *up = bin + off_uv + (u64)vi * 8;
+            _glb_put_f32(up + 0, uvs[k].x);
+            _glb_put_f32(up + 4, uvs[k].y);
+
+            if (use_u16)
+            {
+                _glb_put_le16(bin + off_idx + (u64)vi * 2, (u16)vi);
+            }
+            else
+            {
+                _glb_put_le32(bin + off_idx + (u64)vi * 4, vi);
+            }
+            vi++;
+        }
+    }
+
+    if (png_data && png_len > 0)
+    {
+        c::memcpy(bin + off_png, png_data, (u64)png_len);
+        c::free(png_data);
+        png_data = (u8 *)(0);
+    }
+
+    /* Build strict glTF 2.0 JSON chunk via /lib/json.mosl */
+    json::writer_t jw;
+    if (!json::w_init(&jw, 2048, false))
+    {
+        c::free(bin);
+        return (u8 *)(0);
+    }
+
+    u8 *mesh_name = (name && name[0] != 0) ? name : "SeaMesh";
+    json::w_obj_begin(&jw);
+    json::w_key(&jw, "asset");
+    json::w_obj_begin(&jw);
+    json::w_kv_str(&jw, "version", "2.0");
+    json::w_kv_str(&jw, "generator", "JonOS SEA GLB Writer");
+    json::w_obj_end(&jw);
+
+    json::w_kv_u64(&jw, "scene", 0);
+    json::w_key(&jw, "scenes");
+    json::w_arr_begin(&jw);
+    json::w_obj_begin(&jw);
+    json::w_key(&jw, "nodes");
+    json::w_arr_begin(&jw);
+    json::w_u64(&jw, 0);
+    json::w_arr_end(&jw);
+    json::w_obj_end(&jw);
+    json::w_arr_end(&jw);
+
+    json::w_key(&jw, "nodes");
+    json::w_arr_begin(&jw);
+    json::w_obj_begin(&jw);
+    json::w_kv_str(&jw, "name", mesh_name);
+    json::w_kv_u64(&jw, "mesh", 0);
+    json::w_obj_end(&jw);
+    json::w_arr_end(&jw);
+
+    json::w_key(&jw, "meshes");
+    json::w_arr_begin(&jw);
+    json::w_obj_begin(&jw);
+    json::w_kv_str(&jw, "name", mesh_name);
+    json::w_key(&jw, "primitives");
+    json::w_arr_begin(&jw);
+    json::w_obj_begin(&jw);
+    json::w_kv_u64(&jw, "mode", 4);
+    json::w_kv_u64(&jw, "indices", 3);
+    json::w_kv_u64(&jw, "material", 0);
+    json::w_key(&jw, "attributes");
+    json::w_obj_begin(&jw);
+    json::w_kv_u64(&jw, "POSITION", 0);
+    json::w_kv_u64(&jw, "NORMAL", 1);
+    json::w_kv_u64(&jw, "TEXCOORD_0", 2);
+    json::w_obj_end(&jw);
+    json::w_obj_end(&jw);
+    json::w_arr_end(&jw);
+    json::w_obj_end(&jw);
+    json::w_arr_end(&jw);
+
+    json::w_key(&jw, "buffers");
+    json::w_arr_begin(&jw);
+    json::w_obj_begin(&jw);
+    json::w_kv_u64(&jw, "byteLength", (u64)bin_len);
+    json::w_obj_end(&jw);
+    json::w_arr_end(&jw);
+
+    json::w_key(&jw, "bufferViews");
+    json::w_arr_begin(&jw);
+    /* 0: POSITION */
+    json::w_obj_begin(&jw);
+    json::w_kv_u64(&jw, "buffer", 0);
+    json::w_kv_u64(&jw, "byteOffset", (u64)off_pos);
+    json::w_kv_u64(&jw, "byteLength", (u64)pos_bytes);
+    json::w_kv_u64(&jw, "target", 34962);
+    json::w_obj_end(&jw);
+    /* 1: NORMAL */
+    json::w_obj_begin(&jw);
+    json::w_kv_u64(&jw, "buffer", 0);
+    json::w_kv_u64(&jw, "byteOffset", (u64)off_nrm);
+    json::w_kv_u64(&jw, "byteLength", (u64)nrm_bytes);
+    json::w_kv_u64(&jw, "target", 34962);
+    json::w_obj_end(&jw);
+    /* 2: TEXCOORD_0 */
+    json::w_obj_begin(&jw);
+    json::w_kv_u64(&jw, "buffer", 0);
+    json::w_kv_u64(&jw, "byteOffset", (u64)off_uv);
+    json::w_kv_u64(&jw, "byteLength", (u64)uv_bytes);
+    json::w_kv_u64(&jw, "target", 34962);
+    json::w_obj_end(&jw);
+    /* 3: INDICES */
+    json::w_obj_begin(&jw);
+    json::w_kv_u64(&jw, "buffer", 0);
+    json::w_kv_u64(&jw, "byteOffset", (u64)off_idx);
+    json::w_kv_u64(&jw, "byteLength", (u64)idx_bytes);
+    json::w_kv_u64(&jw, "target", 34963);
+    json::w_obj_end(&jw);
+    /* 4: optional PNG image */
+    if (png_len > 0)
+    {
+        json::w_obj_begin(&jw);
+        json::w_kv_u64(&jw, "buffer", 0);
+        json::w_kv_u64(&jw, "byteOffset", (u64)off_png);
+        json::w_kv_u64(&jw, "byteLength", (u64)png_len);
+        json::w_obj_end(&jw);
+    }
+    json::w_arr_end(&jw);
+
+    json::w_key(&jw, "accessors");
+    json::w_arr_begin(&jw);
+    /* 0: POSITION */
+    json::w_obj_begin(&jw);
+    json::w_kv_str(&jw, "type", "VEC3");
+    json::w_kv_u64(&jw, "bufferView", 0);
+    json::w_kv_u64(&jw, "componentType", 5126);
+    json::w_kv_u64(&jw, "count", (u64)vcount);
+    json::w_kv_f32_arr(&jw, "min", &min_v[0], 3);
+    json::w_kv_f32_arr(&jw, "max", &max_v[0], 3);
+    json::w_obj_end(&jw);
+    /* 1: NORMAL */
+    json::w_obj_begin(&jw);
+    json::w_kv_str(&jw, "type", "VEC3");
+    json::w_kv_u64(&jw, "bufferView", 1);
+    json::w_kv_u64(&jw, "componentType", 5126);
+    json::w_kv_u64(&jw, "count", (u64)vcount);
+    json::w_obj_end(&jw);
+    /* 2: TEXCOORD_0 */
+    json::w_obj_begin(&jw);
+    json::w_kv_str(&jw, "type", "VEC2");
+    json::w_kv_u64(&jw, "bufferView", 2);
+    json::w_kv_u64(&jw, "componentType", 5126);
+    json::w_kv_u64(&jw, "count", (u64)vcount);
+    json::w_obj_end(&jw);
+    /* 3: INDICES */
+    json::w_obj_begin(&jw);
+    json::w_kv_str(&jw, "type", "SCALAR");
+    json::w_kv_u64(&jw, "bufferView", 3);
+    json::w_kv_u64(&jw, "componentType", use_u16 ? 5123 : 5125);
+    json::w_kv_u64(&jw, "count", (u64)vcount);
+    json::w_obj_end(&jw);
+    json::w_arr_end(&jw);
+
+    if (png_len > 0)
+    {
+        json::w_key(&jw, "images");
+        json::w_arr_begin(&jw);
+        json::w_obj_begin(&jw);
+        json::w_kv_u64(&jw, "bufferView", 4);
+        json::w_kv_str(&jw, "mimeType", "image/png");
+        json::w_obj_end(&jw);
+        json::w_arr_end(&jw);
+
+        json::w_key(&jw, "samplers");
+        json::w_arr_begin(&jw);
+        json::w_obj_begin(&jw);
+        json::w_kv_u64(&jw, "minFilter", 9728);
+        json::w_kv_u64(&jw, "magFilter", 9728);
+        json::w_kv_u64(&jw, "wrapS", 33071);
+        json::w_kv_u64(&jw, "wrapT", 33071);
+        json::w_obj_end(&jw);
+        json::w_arr_end(&jw);
+
+        json::w_key(&jw, "textures");
+        json::w_arr_begin(&jw);
+        json::w_obj_begin(&jw);
+        json::w_kv_u64(&jw, "sampler", 0);
+        json::w_kv_u64(&jw, "source", 0);
+        json::w_obj_end(&jw);
+        json::w_arr_end(&jw);
+    }
+
+    json::w_key(&jw, "materials");
+    json::w_arr_begin(&jw);
+    json::w_obj_begin(&jw);
+    json::w_kv_bool(&jw, "doubleSided", true);
+    json::w_key(&jw, "pbrMetallicRoughness");
+    json::w_obj_begin(&jw);
+    f32 bcf[4];
+    bcf[0] = 1.0f; bcf[1] = 1.0f; bcf[2] = 1.0f; bcf[3] = 1.0f;
+    json::w_kv_f32_arr(&jw, "baseColorFactor", &bcf[0], 4);
+    if (png_len > 0)
+    {
+        json::w_key(&jw, "baseColorTexture");
+        json::w_obj_begin(&jw);
+        json::w_kv_u64(&jw, "index", 0);
+        json::w_obj_end(&jw);
+    }
+    json::w_kv_f32(&jw, "roughnessFactor", 0.88f);
+    json::w_kv_f32(&jw, "metallicFactor", 0.0f);
+    json::w_obj_end(&jw);
+    json::w_obj_end(&jw);
+    json::w_arr_end(&jw);
+    json::w_obj_end(&jw);
+
+    if (jw.oom || !jw.buf)
+    {
+        json::w_free(&jw);
+        c::free(bin);
+        return (u8 *)(0);
+    }
+
+    u32 json_len = jw.len;
+    u32 json_pad = (4 - (json_len & 3)) & 3;
+    u32 json_chunk_len = json_len + json_pad;
+    u32 total_len = 12 + 8 + json_chunk_len + 8 + bin_len;
+
+    u8 *glb = (u8 *)c::malloc((u64)total_len);
+    if (!glb)
+    {
+        json::w_free(&jw);
+        c::free(bin);
+        return (u8 *)(0);
+    }
+
+    /* 12-byte GLB header */
+    glb[0] = 'g'; glb[1] = 'l'; glb[2] = 'T'; glb[3] = 'F';
+    _glb_put_le32(glb + 4, 2);
+    _glb_put_le32(glb + 8, total_len);
+
+    /* JSON chunk */
+    u32 p = 12;
+    _glb_put_le32(glb + p, json_chunk_len);
+    glb[p + 4] = 'J'; glb[p + 5] = 'S'; glb[p + 6] = 'O'; glb[p + 7] = 'N';
+    p = p + 8;
+    c::memcpy(glb + p, jw.buf, (u64)json_len);
+    p = p + json_len;
+    for (u32 k = 0; k < json_pad; k++)
+    {
+        glb[p++] = ' ';
+    }
+
+    /* BIN chunk */
+    _glb_put_le32(glb + p, bin_len);
+    glb[p + 4] = 'B'; glb[p + 5] = 'I'; glb[p + 6] = 'N'; glb[p + 7] = 0;
+    p = p + 8;
+    c::memcpy(glb + p, bin, (u64)bin_len);
+
+    json::w_free(&jw);
+    c::free(bin);
+
+    if (out_len)
+    {
+        *out_len = total_len;
+    }
+    return glb;
+}
+
+//# Atomically write a sea::mesh_t (+ optional gfx::tex_t) as a glTF 2.0 .glb file to FPFS.
+bool glb_write_fpfs(u8 *fpfs_path, mesh_t *mesh, gfx::tex_t *tex = (gfx::tex_t *)(0), u8 *name = "SeaMesh")
+{
+    if (!fpfs_path || fpfs_path[0] != '/' || !mesh)
+    {
+        return false;
+    }
+    u32 glen = 0;
+    u8 *gdata = glb_encode_mesh(mesh, tex, name, &glen);
+    if (!gdata || glen == 0)
+    {
+        if (gdata) { c::free(gdata); }
+        return false;
+    }
+    u32 gen = c::fpfs_mount_generation();
+    u32 expected_lba = 0;
+    fpfs_dirent_t old;
+    if (c::fpfs_resolve_path(fpfs_path, 0, 0, (u8 *)&old) == 0)
+    {
+        if ((old.flags & FPFS_FLAG_DIR) != 0)
+        {
+            c::free(gdata);
+            return false;
+        }
+        expected_lba = old.start_lba;
+    }
+    i32 rc = c::fpfs_save_path_if(fpfs_path, gdata, glen, gen, expected_lba);
+    c::free(gdata);
+    return (rc == 0);
+}
+
+} // namespace sea
+
+#endif

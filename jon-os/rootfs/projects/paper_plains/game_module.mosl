@@ -1,0 +1,567 @@
+/*************************************************************************************//*
+/
+/  PAPER PLAINS — Hot-Reloadable SEA Engine Game Module (v2 sea_game_module_t)
+/   - Loaded inside SEA Editor's unloadable jit_module_t arena (clean F5 PIE + Recompile)
+/   - Drives live Paper Plains simulation directly from canonical project data:
+/       * project://data/{items,vitals,director,radio}.json + project://assets/palettes.json
+/       * Sparse components (VolumeComponent, SurfaceTag, InteractableComponent, AnchorComponent)
+/       * Sandboxed PIE virtual mounts (save:// -> /tmp/pie_saves, log:// -> /tmp/pie_logs)
+/   - Note: Intentionally omits outer #ifndef guard so jit_module_t Recompile always reloads!
+/
+*//*************************************************************************************/
+
+#include "/lib/sea/sea.mosl"
+#include "/lib/json.mosl"
+#include "/lib/sea/kit/items.mosl"
+#include "/lib/sea/kit/vitals.mosl"
+#include "/lib/sea/kit/director.mosl"
+#include "/lib/sea/kit/radio.mosl"
+
+namespace pp_mod
+{
+
+struct pp_pie_state_t
+{
+    sea::item_db_t      db;
+    sea::kit_inv_t      inv;
+    sea::kit_vitals_t   vitals;
+    sea::kit_director_t dir;
+    sea::kit_radio_t    radio;
+    sea::clock_t        local_clk;
+    bool                items_loaded;
+    bool                vitals_loaded;
+    bool                dir_loaded;
+    bool                radio_loaded;
+    bool                in_interior;
+    bool                under_sky_cover;
+    bool                in_safe_zone;
+    u32                 surface_kind;
+    u32                 station_tier;
+    u32                 interacts_done;
+    u32                 fixed_steps;
+    u32                 update_frames;
+    bool                pie_save_written;
+    bool                pie_log_written;
+    u8                  last_save_path[160];
+    u8                  last_log_path[160];
+    u8                  nearest_prompt[64];
+    u8                  toast[80];
+    f32                 toast_timer;
+};
+
+u32 _ed_load_count   = 0;
+u32 _ed_unload_count = 0;
+u32 _ed_item_count   = 0;
+u32 _ed_radio_count  = 0;
+
+void _write_pie_sandbox_save(sea::runtime_t *rt, pp_pie_state_t *st)
+{
+    if (!rt || !st)
+    {
+        return;
+    }
+    sea::runtime_resolve_path(rt, "save://paper_plains_run.sav", &st->last_save_path[0], 160);
+    sea::save_doc_t doc;
+    sea::save_init(&doc);
+    doc.world_seed   = 19980614;
+    doc.player_pos   = rt->player.feet_pos;
+    doc.player_yaw   = rt->cam ? rt->cam->yaw : 0.0f;
+    doc.player_pitch = rt->cam ? rt->cam->pitch : 0.0f;
+    if (rt->clock_ptr)
+    {
+        doc.clock = *((sea::clock_t *)rt->clock_ptr);
+    }
+    else
+    {
+        doc.clock = st->local_clk;
+    }
+    sea::save_set_kv(&doc, "pp_pie", "1");
+    sea::save_set_i64(&doc, "pp_steps", (i64)st->fixed_steps);
+    sea::kit_inv_save_blob(&st->inv, &doc);
+    sea::vitals_save_blob(&st->vitals, &doc);
+    sea::director_save_blob(&st->dir, &doc);
+    sea::radio_save_blob(&st->radio, &doc);
+    st->pie_save_written = sea::save_write_fpfs(&doc, &st->last_save_path[0]);
+    sea::save_shutdown(&doc);
+}
+
+void _write_pie_sandbox_log(sea::runtime_t *rt, pp_pie_state_t *st)
+{
+    if (!rt || !st)
+    {
+        return;
+    }
+    sea::runtime_resolve_path(rt, "log://pp_playtest.txt", &st->last_log_path[0], 160);
+    u8 buf[256];
+    c::snprintf(&buf[0], 256,
+                "# Paper Plains PIE Sandbox Telemetry\nsandbox=%u\nitems=%u\nvitals=%u\nsteps=%u\n",
+                (u64)(rt->mounts.sandbox_writes ? 1 : 0),
+                (u64)st->db.def_count,
+                (u64)st->vitals.def_count,
+                (u64)st->fixed_steps);
+    u32 len = (u32)c::strlen(&buf[0]);
+    u32 gen = c::fpfs_mount_generation();
+    u32 elba = 0;
+    fpfs_dirent_t old;
+    if (c::fpfs_resolve_path(&st->last_log_path[0], 0, 0, (u8 *)&old) == 0 && (old.flags & FPFS_FLAG_DIR) == 0)
+    {
+        elba = old.start_lba;
+    }
+    st->pie_log_written = (c::fpfs_save_path_if(&st->last_log_path[0], &buf[0], len, gen, elba) == 0);
+}
+
+void on_editor_load(sea::runtime_t *rt)
+{
+    _ed_load_count++;
+    _ed_item_count  = 0;
+    _ed_radio_count = 0;
+    if (!rt)
+    {
+        return;
+    }
+    u8 pbuf[160];
+    sea::item_db_t *tmp_db = (sea::item_db_t *)c::calloc(1, sizeof(sea::item_db_t));
+    if (tmp_db)
+    {
+        sea::runtime_resolve_path(rt, "project://data/items.json", &pbuf[0], 160);
+        if (sea::item_db_load_json_fpfs(tmp_db, &pbuf[0]))
+        {
+            _ed_item_count = tmp_db->def_count;
+        }
+        c::free((u8 *)tmp_db);
+    }
+    sea::kit_radio_t *tmp_r = (sea::kit_radio_t *)c::calloc(1, sizeof(sea::kit_radio_t));
+    if (tmp_r)
+    {
+        sea::runtime_resolve_path(rt, "project://data/radio.json", &pbuf[0], 160);
+        if (sea::radio_stations_load_json_fpfs(tmp_r, &pbuf[0]))
+        {
+            _ed_radio_count = tmp_r->station_count;
+        }
+        c::free((u8 *)tmp_r);
+    }
+}
+
+void on_editor_unload(sea::runtime_t *rt)
+{
+    _ed_unload_count++;
+    if (rt && rt->user_ctx)
+    {
+        c::free(rt->user_ctx);
+        rt->user_ctx = (u8 *)(0);
+    }
+}
+
+void on_editor_draw_overlay(sea::runtime_t *rt, canvas_t *cv)
+{
+    if (!rt || !cv || cv->w < 180 || cv->h < 60)
+    {
+        return;
+    }
+    u8 badge[96];
+    c::snprintf(&badge[0], 96, "PP Module v2 | Items:%u Radio:%u Loads:%u",
+                (u64)_ed_item_count, (u64)_ed_radio_count, (u64)_ed_load_count);
+    i32 bx = rt->vp_x + 8;
+    i32 by = rt->vp_y + rt->vp_h - 24;
+    if (by < rt->vp_y + 4)
+    {
+        by = rt->vp_y + 4;
+    }
+    i32 bw = (i32)c::strlen(&badge[0]) * 8 + 14;
+    if (bw > rt->vp_w - 16)
+    {
+        bw = rt->vp_w - 16;
+    }
+    if (bw > 32 && by + 18 <= (i32)cv->h)
+    {
+        c::canvas_fill_rect((u8 *)cv, (u32)bx, (u32)by, (u32)bw, 18, 0xFF161D2A);
+        c::canvas_rect((u8 *)cv, (u32)bx, (u32)by, (u32)bw, 18, 0xFFE8C271);
+        sea::ui_text_clip(cv, bx + 6, by + 2, bw - 12, &badge[0], 0xFFFFF4D2, 0xFF161D2A, 8);
+    }
+}
+
+void on_play_init(sea::runtime_t *rt)
+{
+    if (!rt)
+    {
+        return;
+    }
+    if (rt->user_ctx)
+    {
+        c::free(rt->user_ctx);
+        rt->user_ctx = (u8 *)(0);
+    }
+    pp_pie_state_t *st = (pp_pie_state_t *)c::calloc(1, sizeof(pp_pie_state_t));
+    if (!st)
+    {
+        return;
+    }
+    rt->user_ctx = (u8 *)st;
+
+    u8 pbuf[160];
+    sea::runtime_resolve_path(rt, "project://data/items.json", &pbuf[0], 160);
+    st->items_loaded = sea::item_db_load_json_fpfs(&st->db, &pbuf[0]);
+    if (!st->items_loaded)
+    {
+        sea::item_db_init(&st->db);
+    }
+
+    sea::runtime_resolve_path(rt, "project://data/vitals.json", &pbuf[0], 160);
+    st->vitals_loaded = sea::vitals_defs_load_json_fpfs(&st->vitals, &pbuf[0]);
+    if (!st->vitals_loaded)
+    {
+        sea::vitals_init(&st->vitals);
+    }
+
+    sea::director_init(&st->dir, 19980614);
+    sea::runtime_resolve_path(rt, "project://data/director.json", &pbuf[0], 160);
+    st->dir_loaded = sea::director_defs_load_json_fpfs(&st->dir, &pbuf[0]);
+
+    sea::runtime_resolve_path(rt, "project://data/radio.json", &pbuf[0], 160);
+    st->radio_loaded = sea::radio_stations_load_json_fpfs(&st->radio, &pbuf[0]);
+    if (!st->radio_loaded)
+    {
+        sea::radio_init(&st->radio);
+    }
+
+    sea::kit_inv_init(&st->inv, 12);
+    sea::clock_init(&st->local_clk, 8.5f, 0.55f, 1, 5);
+
+    /* Spawn player at authored AnchorComponent ("spawn") if present, else camera feet */
+    vec3_f32_t spawn_pos = vec3_f32(16.0f, 1.0f, 16.0f);
+    f32 spawn_yaw = 0.0f;
+    if (rt->world && sea::world_find_anchor(rt->world, "spawn", (u8 *)(0), &spawn_pos, &spawn_yaw) != 0)
+    {
+        if (rt->cam)
+        {
+            rt->cam->yaw = spawn_yaw * (PI_F32 / 180.0f);
+        }
+    }
+    else if (rt->cam)
+    {
+        spawn_pos = vec3_f32(rt->cam->pos.x, rt->cam->pos.y - 1.58f, rt->cam->pos.z);
+    }
+
+    if (rt->phys && rt->world)
+    {
+        if (rt->terrain_ptr && rt->biomes_ptr && rt->chunks_ptr)
+        {
+            sea::biomes_bind_physics((sea::biome_world_t *)rt->biomes_ptr,
+                                     (sea::terrain_t *)rt->terrain_ptr,
+                                     (sea::chunk_mgr_t *)rt->chunks_ptr,
+                                     rt->phys);
+            if (rt->water_ptr)
+            {
+                sea::water_bind_physics((sea::water_sys_t *)rt->water_ptr,
+                                        (sea::terrain_t *)rt->terrain_ptr,
+                                        (sea::biome_world_t *)rt->biomes_ptr,
+                                        (sea::chunk_mgr_t *)rt->chunks_ptr,
+                                        rt->phys);
+            }
+        }
+        sea::phys_sync_world(rt->phys, rt->world);
+        f32 gy = 0.0f;
+        if (sea::phys_sample_ground(rt->phys, rt->world, spawn_pos.x, spawn_pos.z, &gy))
+        {
+            if (spawn_pos.y < gy)
+            {
+                spawn_pos.y = gy;
+            }
+        }
+    }
+
+    sea::player_init(&rt->player, spawn_pos);
+    if (rt->cam)
+    {
+        sea::player_sync_camera(&rt->player, rt->cam);
+    }
+    sea::_copy_str_n(&st->toast[0], 80, "Paper Plains PIE active (sandboxed saves & logs)");
+    st->toast_timer = 3.0f;
+
+    /* Exercise sandboxed PIE save:// and log:// mounts immediately on PIE init */
+    _write_pie_sandbox_save(rt, st);
+    _write_pie_sandbox_log(rt, st);
+}
+
+void on_play_fixed_update(sea::runtime_t *rt)
+{
+    if (!rt || !rt->user_ctx)
+    {
+        return;
+    }
+    pp_pie_state_t *st = (pp_pie_state_t *)rt->user_ctx;
+    st->fixed_steps++;
+
+    if (rt->world && rt->phys && rt->cam)
+    {
+        sea::physics_step(rt->phys, rt->world, rt->fixed_dt);
+        sea::player_input_t pinp;
+        c::memset((u8 *)&pinp, 0, sizeof(sea::player_input_t));
+        pinp.yaw = rt->cam->yaw;
+        if (sea::rt_key_down(rt, SC_W)) { pinp.move_fwd   = pinp.move_fwd + 1.0f; }
+        if (sea::rt_key_down(rt, SC_S)) { pinp.move_fwd   = pinp.move_fwd - 1.0f; }
+        if (sea::rt_key_down(rt, SC_D)) { pinp.move_right = pinp.move_right + 1.0f; }
+        if (sea::rt_key_down(rt, SC_A)) { pinp.move_right = pinp.move_right - 1.0f; }
+        pinp.jump   = sea::rt_key_pressed(rt, SC_SPACE);
+        pinp.sprint = sea::rt_key_down(rt, SC_LSHIFT) || sea::rt_key_down(rt, SC_RSHIFT);
+        pinp.crouch = sea::rt_key_down(rt, SC_LCTRL);
+        sea::player_move(&rt->player, rt->phys, rt->world, &pinp, rt->fixed_dt);
+        sea::player_sync_camera(&rt->player, rt->cam);
+    }
+
+    /* Query live authored sparse components at player position */
+    if (rt->world)
+    {
+        vec3_f32_t p = rt->player.feet_pos;
+        st->in_interior     = sea::world_query_volume(rt->world, p, SEA_VOL_INTERIOR,
+                                                      (u64 *)(0), (sea::vol_comp_t **)(0), false);
+        st->under_sky_cover = sea::world_query_volume(rt->world, p, SEA_VOL_SKY_COVER,
+                                                      (u64 *)(0), (sea::vol_comp_t **)(0), false);
+        st->in_safe_zone    = sea::world_query_volume(rt->world, p, SEA_VOL_SAFE_ZONE,
+                                                      (u64 *)(0), (sea::vol_comp_t **)(0), false);
+        st->surface_kind    = sea::world_query_surface(rt->world, p, SEA_SURF_GRASS);
+
+        st->station_tier = KIT_STATION_POCKET;
+        u64 sh = sea::world_find_nearest_interactable(rt->world, p, 3.0f, SEA_INT_STATION);
+        if (sh != 0)
+        {
+            sea::interact_comp_t *sic = sea::world_get_interact(rt->world, sh);
+            if (sic)
+            {
+                st->station_tier = sic->station_tier;
+            }
+        }
+
+        st->nearest_prompt[0] = 0;
+        u64 ih = sea::world_find_nearest_interactable(rt->world, p, 3.2f, 0);
+        if (ih != 0)
+        {
+            sea::interact_comp_t *ic = sea::world_get_interact(rt->world, ih);
+            if (ic && ic->prompt[0] != 0)
+            {
+                c::snprintf(&st->nearest_prompt[0], 64, "[E] %s", &ic->prompt[0]);
+            }
+            if (sea::rt_key_pressed(rt, SC_E))
+            {
+                st->interacts_done++;
+                if (ic && ic->kind == SEA_INT_DOOR)
+                {
+                    sea::door_comp_t *dc = sea::world_get_door(rt->world, ih);
+                    if (dc)
+                    {
+                        dc->is_open = (dc->is_open == 0) ? 1 : 0;
+                    }
+                }
+                sea::_copy_str_n(&st->toast[0], 80, (ic && ic->prompt[0] != 0) ? &ic->prompt[0] : "Interacted");
+                st->toast_timer = 2.0f;
+            }
+        }
+    }
+
+    sea::clock_t *clk = rt->clock_ptr ? (sea::clock_t *)rt->clock_ptr : &st->local_clk;
+    sea::clock_advance(clk, rt->fixed_dt);
+    f32 act_lvl = rt->player.sprinting ? 1.0f : 0.0f;
+    sea::vitals_update(&st->vitals, rt->fixed_dt, act_lvl);
+    sea::director_update(&st->dir, rt->fixed_dt, clk, 0, 0.0f, 0);
+    if (rt->cam)
+    {
+        sea::radio_update(&st->radio, rt->fixed_dt, clk, rt->player.feet_pos, rt->cam->forward,
+                          sea::vitals_get(&st->vitals, 4), 0.0f);
+    }
+
+    if (sea::rt_key_pressed(rt, SC_F6))
+    {
+        _write_pie_sandbox_save(rt, st);
+        _write_pie_sandbox_log(rt, st);
+        sea::_copy_str_n(&st->toast[0], 80, "Saved PIE snapshot to sandboxed save://");
+        st->toast_timer = 2.2f;
+    }
+}
+
+void on_play_update(sea::runtime_t *rt)
+{
+    if (!rt || !rt->user_ctx)
+    {
+        return;
+    }
+    pp_pie_state_t *st = (pp_pie_state_t *)rt->user_ctx;
+    st->update_frames++;
+    if (st->toast_timer > 0.0f)
+    {
+        st->toast_timer = max_f32(0.0f, st->toast_timer - rt->dt);
+    }
+    if (rt->water_ptr && rt->world)
+    {
+        sea::water_update_time((sea::water_sys_t *)rt->water_ptr, rt->world, rt->dt);
+    }
+    if (rt->sky_ptr && rt->clock_ptr)
+    {
+        sea::sky_eval_clock((sea::sky_state_t *)rt->sky_ptr, (sea::clock_t *)rt->clock_ptr);
+    }
+}
+
+void on_play_render(sea::runtime_t *rt)
+{
+    if (!rt)
+    {
+        return;
+    }
+    if (rt->water_ptr && rt->terrain_ptr && rt->cam && rt->r && rt->chunks_ptr && rt->biomes_ptr && rt->world)
+    {
+        sea::water_apply_underwater_fog((sea::water_sys_t *)rt->water_ptr,
+                                        (sea::terrain_t *)rt->terrain_ptr,
+                                        rt->cam, rt->r,
+                                        (sea::chunk_mgr_t *)rt->chunks_ptr,
+                                        (sea::biome_world_t *)rt->biomes_ptr,
+                                        rt->world);
+    }
+}
+
+void on_play_hud(sea::runtime_t *rt)
+{
+    if (!rt || !rt->user_ctx || !rt->cv || rt->vp_w < 160 || rt->vp_h < 100)
+    {
+        return;
+    }
+    pp_pie_state_t *st = (pp_pie_state_t *)rt->user_ctx;
+    canvas_t *cv = rt->cv;
+    i32 x0 = rt->vp_x;
+    i32 y0 = rt->vp_y;
+    i32 vw = rt->vp_w;
+    i32 vh = rt->vp_h;
+
+    /* Top-left PIE sandbox badge + game clock */
+    sea::clock_t *clk = rt->clock_ptr ? (sea::clock_t *)rt->clock_ptr : &st->local_clk;
+    u8 cbuf[48];
+    sea::clock_fmt_time(clk, &cbuf[0], 48);
+    u8 hdr[80];
+    c::snprintf(&hdr[0], 80, "PIE | %s | %s", &cbuf[0],
+                st->in_interior ? "INDOORS" : "OUTDOORS");
+    i32 hw = (i32)c::strlen(&hdr[0]) * 8 + 14;
+    if (hw > vw - 16)
+    {
+        hw = vw - 16;
+    }
+    c::canvas_fill_rect((u8 *)cv, (u32)(x0 + 8), (u32)(y0 + 8), (u32)hw, 20, 0xFF141822);
+    c::canvas_rect((u8 *)cv, (u32)(x0 + 8), (u32)(y0 + 8), (u32)hw, 20, 0xFF5CE08C);
+    sea::ui_text_clip(cv, x0 + 14, y0 + 11, hw - 12, &hdr[0], 0xFFFFF6DC, 0xFF141822, 8);
+
+    /* Bottom-left compact 5-vital bars */
+    i32 bw = (vw > 300) ? 140 : (vw / 2);
+    i32 bx = x0 + 8;
+    i32 by = y0 + vh - 96;
+    if (by > y0 + 36)
+    {
+        u32 cols[5];
+        u8 *lbls[5];
+        cols[0] = 0xFFCC4238; lbls[0] = "HP";
+        cols[1] = 0xFFD98B38; lbls[1] = "HNG";
+        cols[2] = 0xFF3E98CC; lbls[2] = "THR";
+        cols[3] = 0xFF4CA864; lbls[3] = "STM";
+        cols[4] = 0xFF7B88CC; lbls[4] = "LUC";
+        for (u32 vi = 0; vi < 5 && vi < st->vitals.def_count; vi++)
+        {
+            f32 frac = clamp_f32(sea::vitals_get(&st->vitals, vi) * 0.01f, 0.0f, 1.0f);
+            i32 ry = by + (i32)vi * 17;
+            c::canvas_fill_rect((u8 *)cv, (u32)bx, (u32)ry, (u32)bw, 14, 0xFF151B26);
+            i32 fw = (i32)((f32)(bw - 2) * frac);
+            if (fw > 0)
+            {
+                c::canvas_fill_rect((u8 *)cv, (u32)(bx + 1), (u32)(ry + 1), (u32)fw, 12, cols[vi]);
+            }
+            c::canvas_rect((u8 *)cv, (u32)bx, (u32)ry, (u32)bw, 14, 0xFF3A4962);
+            sea::ui_text_clip(cv, bx + 4, ry + 1, bw - 8, lbls[vi], 0xFFFFFFFF, cols[vi], 8);
+        }
+    }
+
+    if (st->nearest_prompt[0] != 0)
+    {
+        i32 pw = (i32)c::strlen(&st->nearest_prompt[0]) * 8 + 16;
+        if (pw > vw - 16) { pw = vw - 16; }
+        i32 px = x0 + (vw - pw) / 2;
+        i32 py = y0 + vh - 48;
+        c::canvas_fill_rect((u8 *)cv, (u32)px, (u32)py, (u32)pw, 20, 0xFF141822);
+        c::canvas_rect((u8 *)cv, (u32)px, (u32)py, (u32)pw, 20, 0xFFE8C271);
+        sea::ui_text_clip(cv, px + 8, py + 3, pw - 16, &st->nearest_prompt[0], 0xFFFFF6DC, 0xFF141822, 8);
+    }
+    if (st->toast_timer > 0.0f && st->toast[0] != 0)
+    {
+        i32 tw = (i32)c::strlen(&st->toast[0]) * 8 + 16;
+        if (tw > vw - 16) { tw = vw - 16; }
+        i32 tx = x0 + (vw - tw) / 2;
+        i32 ty = y0 + vh - 24;
+        c::canvas_fill_rect((u8 *)cv, (u32)tx, (u32)ty, (u32)tw, 18, 0xFF181E2B);
+        c::canvas_rect((u8 *)cv, (u32)tx, (u32)ty, (u32)tw, 18, 0xFF70EE9E);
+        sea::ui_text_clip(cv, tx + 8, ty + 2, tw - 16, &st->toast[0], 0xFFFFFFFF, 0xFF181E2B, 8);
+    }
+}
+
+void on_debug_panel(sea::runtime_t *rt, canvas_t *cv, i32 x, i32 y, i32 w, i32 h)
+{
+    if (!rt || !cv || w < 80 || h < 48)
+    {
+        return;
+    }
+    c::canvas_fill_rect((u8 *)cv, (u32)x, (u32)y, (u32)w, (u32)h, 0xFF121720);
+    c::canvas_rect((u8 *)cv, (u32)x, (u32)y, (u32)w, (u32)h, 0xFF3E5068);
+    i32 ly = y + 6;
+    sea::ui_text_clip(cv, x + 8, ly, w - 16, "PAPER PLAINS TELEMETRY", 0xFFFFE488, 0xFF121720, 8);
+    ly = ly + 18;
+    u8 ln[96];
+    pp_pie_state_t *st = (pp_pie_state_t *)rt->user_ctx;
+    if (st)
+    {
+        c::snprintf(&ln[0], 96, "Pos:(%d,%d,%d) Surf:%u Stn:%u",
+                    (i64)rt->player.feet_pos.x, (i64)rt->player.feet_pos.y, (i64)rt->player.feet_pos.z,
+                    (u64)st->surface_kind, (u64)st->station_tier);
+        sea::ui_text_clip(cv, x + 8, ly, w - 16, &ln[0], 0xFFDCE6F4, 0xFF121720, 8);
+        ly = ly + 16;
+        c::snprintf(&ln[0], 96, "Items:%u Vitals:%u Radio:%u Steps:%u",
+                    (u64)st->db.def_count, (u64)st->vitals.def_count,
+                    (u64)st->radio.station_count, (u64)st->fixed_steps);
+        sea::ui_text_clip(cv, x + 8, ly, w - 16, &ln[0], 0xFF9CE8B0, 0xFF121720, 8);
+        ly = ly + 16;
+        c::snprintf(&ln[0], 96, "Save:%s", &st->last_save_path[0]);
+        sea::ui_text_clip(cv, x + 8, ly, w - 16, &ln[0], 0xFFAAD8FF, 0xFF121720, 8);
+    }
+    else
+    {
+        c::snprintf(&ln[0], 96, "Edit Mode | Items:%u Radio:%u",
+                    (u64)_ed_item_count, (u64)_ed_radio_count);
+        sea::ui_text_clip(cv, x + 8, ly, w - 16, &ln[0], 0xFFB8CCE4, 0xFF121720, 8);
+    }
+}
+
+void on_play_shutdown(sea::runtime_t *rt)
+{
+    if (!rt || !rt->user_ctx)
+    {
+        return;
+    }
+    c::free(rt->user_ctx);
+    rt->user_ctx = (u8 *)(0);
+}
+
+sea::sea_game_module_t _mod_desc;
+
+void register_self()
+{
+    c::memset((u8 *)&_mod_desc, 0, sizeof(sea::sea_game_module_t));
+    _mod_desc.version = SEA_GAME_MOD_VER;
+    sea::_copy_str_n(&_mod_desc.name[0], 48, "Paper Plains");
+    _mod_desc.on_editor_load         = (u8 *)&on_editor_load;
+    _mod_desc.on_editor_unload       = (u8 *)&on_editor_unload;
+    _mod_desc.on_editor_draw_overlay = (u8 *)&on_editor_draw_overlay;
+    _mod_desc.on_play_init           = (u8 *)&on_play_init;
+    _mod_desc.on_play_fixed_update   = (u8 *)&on_play_fixed_update;
+    _mod_desc.on_play_update         = (u8 *)&on_play_update;
+    _mod_desc.on_play_render         = (u8 *)&on_play_render;
+    _mod_desc.on_play_hud            = (u8 *)&on_play_hud;
+    _mod_desc.on_play_shutdown       = (u8 *)&on_play_shutdown;
+    _mod_desc.on_debug_panel         = (u8 *)&on_debug_panel;
+    sea::register_game_module(&_mod_desc);
+}
+
+} // namespace pp_mod
+
+pp_mod::register_self();

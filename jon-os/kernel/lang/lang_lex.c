@@ -917,11 +917,11 @@ static void _lex_preproc(compiler_ctx_t *cc)
         _skip_ws(cc);
         char name[256];
         _pp_read_ident(cc, name, sizeof(name));
-        /* Top-level file include guards in child tasks (e.g. Paradise F4/F5 on a
-           preloaded library) should only check the child's own local table so
-           editing and running the file itself actually compiles it. */
+        /* Top-level file include guards in child tasks or jit_module_t (e.g.
+           Paradise F4/F5 or plugin reload) only check the local table so
+           banner comments before #ifndef do not cause silent skips. */
         bool defined;
-        if (!cc->include_stk && !cc->pmt_fn && cc->line_num <= 5 &&
+        if (!cc->include_stk && !cc->pmt_fn && cc->line_num <= 32 &&
             cc->global_syms && cc->global_syms->parent)
         {
             defined = hash_find_local(name, cc->global_syms, 0xFFFFFFFF) != (0);

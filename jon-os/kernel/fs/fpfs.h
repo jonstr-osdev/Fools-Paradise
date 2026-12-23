@@ -94,7 +94,12 @@ _Static_assert(sizeof(fpfs_tag_t) == 32, "tag entry must be 32 bytes");
 /* flags */
 #define FPFS_FLAG_VALID         0x01
 #define FPFS_FLAG_DIR           0x02
+#define FPFS_FLAG_EXT_HDR       0x40
 #define FPFS_FLAG_DELETED       0x80
+
+/* Chained directory growth */
+#define FPFS_DIR_EXT_SECS       4
+#define FPFS_MAX_DIR_EXTENTS    64
 
 typedef struct __attribute__((packed)) {
     uint8_t   flags;                        /*   0: FPFS_FLAG_* */
@@ -125,7 +130,11 @@ typedef struct {
     uint32_t      part_lba;                     /* absolute disk LBA of partition */
     int           mounted;                      /* 1 if mounted */
     int           read_only;                    /* writes require an explicit rw */
-    int           journal_pending;               /* unresolved metadata transaction */
+    int           journal_pending;              /* unresolved metadata transaction */
+    int           tx_depth;                     /* nested fpfs_tx_begin depth */
+    int           tx_bitmap_dirty;              /* deferred bitmap flush pending */
+    int           tx_used_scope;                /* tx touched project-scoped dir */
+    struct task  *tx_owner;                     /* task owning active tx */
 } fpfs_state_t;
 
 
@@ -150,6 +159,10 @@ int  fpfs_init(void);                           /* mount partition at LBA 33 */
 int  fpfs_select_storage(int index);            /* select and mount, rolling back on failure */
 int  fpfs_set_read_only(int read_only);
 int  fpfs_is_read_only(void);
+int  fpfs_tx_begin(void);
+int  fpfs_tx_commit(void);
+int  fpfs_project_scope_enter(const char *dir_path);
+void fpfs_project_scope_leave(void);
 
 /* file operations */
 int  fpfs_readdir(uint32_t dir_lba, uint32_t dir_secs, fpfs_dirent_t *out, int max_entries);

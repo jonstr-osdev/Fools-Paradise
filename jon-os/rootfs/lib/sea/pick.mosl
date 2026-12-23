@@ -266,9 +266,32 @@ bool viewport_ray(gfx_camera_f32_t *cam, i32 vx, i32 vy, i32 vw, i32 vh, ray_f32
     return true;
 }
 
-//# Pick the closest visible entity under viewport-local pixel (vx, vy) using exact ray-triangle + light billboard tests.
+/* ---- Parent-Aware Model Matrix & World Position Helpers ---- */
+
+void _pick_entity_model_mat(world_t *w, entity_t *e, mat4_f32_t *out_m)
+{
+    if (e->parent_h != 0 && e->world_mat_valid == 2)
+    {
+        *out_m = e->world_mat;
+        return;
+    }
+    mat4_f32_trs(out_m, e->pos, e->rot, e->scale);
+}
+
+vec3_f32_t _pick_entity_world_pos(world_t *w, entity_t *e)
+{
+    if (e->parent_h != 0 && e->world_mat_valid == 2)
+    {
+        return vec3_f32(e->world_mat.m[12], e->world_mat.m[13], e->world_mat.m[14]);
+    }
+    return e->pos;
+}
+
+//# Pick the closest visible entity under viewport-local pixel (vx, vy) using parent-aware world matrices,
+//# exact ray-triangle + light/volume billboard tests, and optional layer/transient filtering.
 bool pick_entity(world_t *w, gfx_camera_f32_t *cam,
-                 i32 vx, i32 vy, i32 vw, i32 vh, pick_hit_t *out_hit)
+                 i32 vx, i32 vy, i32 vw, i32 vh, pick_hit_t *out_hit,
+                 u32 layer_mask = 0xFFFFFFFF, bool skip_transient = true)
 {
     if (!w || !cam || !out_hit)
     {
@@ -279,6 +302,8 @@ bool pick_entity(world_t *w, gfx_camera_f32_t *cam,
     out_hit->t     = 1.0e9f;
     out_hit->pos   = vec3_f32(0.0f, 0.0f, 0.0f);
     out_hit->kind  = SEA_PICK_NONE;
+
+    world_update_transforms(w);
 
     ray_f32_t ray;
     if (!viewport_ray(cam, vx, vy, vw, vh, &ray))
@@ -302,10 +327,19 @@ bool pick_entity(world_t *w, gfx_camera_f32_t *cam,
         {
             continue;
         }
+        if (skip_transient && (e->flags & SEA_ENT_TRANSIENT) != 0)
+        {
+            continue;
+        }
+        if (e->layer_mask != 0 && (e->layer_mask & layer_mask) == 0)
+        {
+            continue;
+        }
 
         u64 eh = ((u64)w->ents.gen[i] << 32) | (u64)i;
+        vec3_f32_t wpos = _pick_entity_world_pos(w, e);
 
-        /* 1. Light / meshless billboard sphere hit-test */
+        /* 1. Light / meshless / anchor / volume billboard sphere hit-test */
         bool is_light = ((e->flags & SEA_ENT_HAS_LIGHT) != 0 && e->light_type != SEA_LIGHT_NONE);
         mesh_t *mesh = e->mesh;
         if (e->use_handles != 0 && w->assets != (asset_mgr_t *)(0))
@@ -315,12 +349,12 @@ bool pick_entity(world_t *w, gfx_camera_f32_t *cam,
 
         if (is_light || !mesh || mesh->tri_count == 0)
         {
-            f32 cam_d = vec3_f32_length(vec3_f32_sub(e->pos, cam->pos));
+            f32 cam_d = vec3_f32_length(vec3_f32_sub(wpos, cam->pos));
             f32 rad   = clamp_f32(cam_d * 0.045f, 0.35f, 1.4f);
             f32 lt    = 0.0f;
-            if (ray_sphere_f32(&ray, e->pos, rad, &lt))
+            if (ray_sphere_f32(&ray, wpos, rad, &lt))
             {
-                /* Tiny priority bias so clicking a light icon wins over walls directly behind it */
+                /* Tiny priority bias so clicking a light/anchor icon wins over walls directly behind it */
                 f32 score = (lt > 0.25f) ? (lt - 0.15f) : lt;
                 if (score < best_t)
                 {
@@ -336,9 +370,9 @@ bool pick_entity(world_t *w, gfx_camera_f32_t *cam,
             continue;
         }
 
-        /* 2. Broadphase world AABB rejection */
+        /* 2. Broadphase parent-aware world AABB rejection */
         mat4_f32_t model;
-        mat4_f32_trs(&model, e->pos, e->rot, e->scale);
+        _pick_entity_model_mat(w, e, &model);
 
         aabb_f32_t wbox;
         aabb_f32_transform(&wbox, &mesh->bounds, &model);
@@ -461,6 +495,8 @@ void draw_light_icons(canvas_t *cv, world_t *w, mat4_f32_t *vp,
         return;
     }
 
+    world_update_transforms(w);
+
     for (u32 i = 1; i < w->ents.top; i++)
     {
         if ((w->ents.gen[i] & 1) == 0)
@@ -473,8 +509,9 @@ void draw_light_icons(canvas_t *cv, world_t *w, mat4_f32_t *vp,
             continue;
         }
 
+        vec3_f32_t wpos = _pick_entity_world_pos(w, e);
         i32 sx = 0; i32 sy = 0; f32 pw = 0.0f;
-        if (!project_point(e->pos, vp, vp_x, vp_y, vp_w, vp_h, &sx, &sy, &pw))
+        if (!project_point(wpos, vp, vp_x, vp_y, vp_w, vp_h, &sx, &sy, &pw))
         {
             continue;
         }
@@ -520,6 +557,7 @@ void draw_selection_obb(canvas_t *cv, world_t *w, u64 sel_h, mat4_f32_t *vp,
         return;
     }
 
+    world_update_transforms(w);
     entity_t *e = entity_get(w, sel_h);
     aabb_f32_t lbox;
     mesh_t *mesh = e->mesh;
@@ -539,7 +577,7 @@ void draw_selection_obb(canvas_t *cv, world_t *w, u64 sel_h, mat4_f32_t *vp,
     }
 
     mat4_f32_t model;
-    mat4_f32_trs(&model, e->pos, e->rot, e->scale);
+    _pick_entity_model_mat(w, e, &model);
 
     vec3_f32_t corners[8];
     for (i32 ci = 0; ci < 8; ci++)
@@ -651,6 +689,72 @@ void draw_debug_overlays(canvas_t *cv, world_t *w, mat4_f32_t *vp,
                 vec3_f32_t p1 = vec3_f32(e->pos.x + cos_f32(a1) * rad, e->pos.y, e->pos.z + sin_f32(a1) * rad);
                 draw_3d_line(cv, p0, p1, vp, vp_x, vp_y, vp_w, vp_h, lcol, false);
             }
+        }
+    }
+}
+
+//# Draw wireframe overlays for VolumeComponent boxes/spheres and AnchorComponent pins.
+void draw_component_overlays(canvas_t *cv, world_t *w, mat4_f32_t *vp,
+                             i32 vp_x, i32 vp_y, i32 vp_w, i32 vp_h)
+{
+    if (!cv || !w || !vp)
+    {
+        return;
+    }
+    world_update_transforms(w);
+
+    for (u32 i = 1; i < w->ents.top; i++)
+    {
+        if ((w->ents.gen[i] & 1) == 0)
+        {
+            continue;
+        }
+        entity_t *e = (entity_t *)pool_at(&w->ents, i);
+        if (e->comp_mask == 0)
+        {
+            continue;
+        }
+        vec3_f32_t wpos = _pick_entity_world_pos(w, e);
+
+        if ((e->comp_mask & ((u32)1 << SEA_COMP_VOLUME)) != 0)
+        {
+            vol_comp_t *vc = (vol_comp_t *)_world_get_comp_ent(w, e, SEA_COMP_VOLUME);
+            if (vc)
+            {
+                u32 vcol = 0xFF4499FF;
+                if ((vc->kind_mask & SEA_VOL_PROCGEN_EXCLUDE) != 0) { vcol = 0xFFFF5555; }
+                else if ((vc->kind_mask & SEA_VOL_SAFE_ZONE) != 0)  { vcol = 0xFF44FF88; }
+                else if ((vc->kind_mask & SEA_VOL_TRIGGER) != 0)    { vcol = 0xFFFFAA33; }
+                else if ((vc->kind_mask & SEA_VOL_SKY_COVER) != 0)  { vcol = 0xFF55EEFF; }
+
+                if (vc->shape == SEA_VOL_SHAPE_SPHERE || vc->shape == SEA_VOL_SHAPE_CYLINDER)
+                {
+                    f32 rad = vc->radius;
+                    for (i32 s = 0; s < 16; s++)
+                    {
+                        f32 a0 = ((f32)s / 16.0f) * TAU_F32;
+                        f32 a1 = ((f32)(s + 1) / 16.0f) * TAU_F32;
+                        draw_3d_line(cv,
+                            vec3_f32(wpos.x + cos_f32(a0) * rad, wpos.y, wpos.z + sin_f32(a0) * rad),
+                            vec3_f32(wpos.x + cos_f32(a1) * rad, wpos.y, wpos.z + sin_f32(a1) * rad),
+                            vp, vp_x, vp_y, vp_w, vp_h, vcol, false);
+                    }
+                }
+                else
+                {
+                    aabb_f32_t vb;
+                    vb.min = vec3_f32_sub(wpos, vc->half_extents);
+                    vb.max = vec3_f32_add(wpos, vc->half_extents);
+                    draw_world_aabb(cv, &vb, vp, vp_x, vp_y, vp_w, vp_h, vcol);
+                }
+            }
+        }
+
+        if ((e->comp_mask & ((u32)1 << SEA_COMP_ANCHOR)) != 0)
+        {
+            draw_3d_line(cv, vec3_f32(wpos.x - 0.5f, wpos.y, wpos.z), vec3_f32(wpos.x + 0.5f, wpos.y, wpos.z), vp, vp_x, vp_y, vp_w, vp_h, 0xFFFF66FF, true);
+            draw_3d_line(cv, vec3_f32(wpos.x, wpos.y, wpos.z - 0.5f), vec3_f32(wpos.x, wpos.y, wpos.z + 0.5f), vp, vp_x, vp_y, vp_w, vp_h, 0xFFFF66FF, true);
+            draw_3d_line(cv, wpos, vec3_f32(wpos.x, wpos.y + 1.4f, wpos.z), vp, vp_x, vp_y, vp_w, vp_h, 0xFFFF66FF, true);
         }
     }
 }

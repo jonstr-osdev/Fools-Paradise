@@ -1,8 +1,9 @@
 //////////////////////////////////////
 //
-// Array Of Things Allocatior; Reusable for SEA 
+// Array Of Things Allocator; Reusable for SEA
 //      JON-STR
 //      - 12-21-2026
+//      - Paged 256-slot chunked blocks: 100% pointer-stable across growth!
 //
 //////////////////////////////////////
 
@@ -11,58 +12,127 @@
 
 #include "/lib/c/all.mosl"
 
-#define POOL_MAX_USABLE_CAP 65536
+#define POOL_MAX_USABLE_CAP 65535
+#define POOL_CHUNK_SLOTS    256
+#define POOL_CHUNK_SHIFT    8
+#define POOL_CHUNK_MASK     255
+#define POOL_MAX_CHUNKS     256
 
 struct pool_t {
-    u8 *slots;
+    u8  *slots;        /* chunk 0 base (slot 0 nil sentinel + truthiness compat) */
     u32 *gen;
-    u32 stride;
-    u32 cap;
-    u32 top;
-    u32 free_head;
-    u32 count;
-    u8  growable;
-    u8  _pad[3];
+    u32  stride;
+    u32  cap;          /* logical total slot capacity (usable_cap + 1) */
+    u32  top;
+    u32  free_head;
+    u32  count;
+    u8   growable;
+    u8   _pad[3];
+    u8 **chunks;       /* pointer-stable chunk array (each chunk = 256 * stride bytes) */
+    u32  chunk_count;
+    u32  chunk_cap;
 };
 
-//# Initialize a generational object pool (slot 0 is reserved as nil sentinel).
+bool _pool_ensure_chunks(pool_t *p, u32 need_chunks)
+{
+    if (!p || need_chunks > POOL_MAX_CHUNKS)
+    {
+        return false;
+    }
+    if (need_chunks <= p->chunk_count)
+    {
+        return true;
+    }
+
+    if (need_chunks > p->chunk_cap)
+    {
+        u32 ncap = (p->chunk_cap > 0) ? (p->chunk_cap * 2) : 8;
+        while (ncap < need_chunks)
+        {
+            ncap = ncap * 2;
+        }
+        if (ncap > POOL_MAX_CHUNKS)
+        {
+            ncap = POOL_MAX_CHUNKS;
+        }
+        u8 **narr = (u8 **)c::realloc((u8 *)p->chunks, (u64)ncap * 8);
+        if (!narr)
+        {
+            return false;
+        }
+        c::memset((u8 *)(narr + p->chunk_cap), 0, (u64)(ncap - p->chunk_cap) * 8);
+        p->chunks    = narr;
+        p->chunk_cap = ncap;
+    }
+
+    u64 chunk_bytes = (u64)POOL_CHUNK_SLOTS * (u64)p->stride;
+    while (p->chunk_count < need_chunks)
+    {
+        u8 *blk = c::calloc(1, chunk_bytes);
+        if (!blk)
+        {
+            return false;
+        }
+        p->chunks[p->chunk_count] = blk;
+        p->chunk_count++;
+    }
+    p->slots = p->chunks[0];
+    return true;
+}
+
+//# Initialize a pointer-stable generational object pool (slot 0 is reserved as nil sentinel).
 bool pool_init(pool_t *p, u32 elem_size, u32 usable_cap)
 {
     if (!p || elem_size == 0 || usable_cap == 0)
     {
         return false;
     }
-
-    u32 stride     = (elem_size + 7) & 0xFFFFFFF8;
-    u64 total      = (u64)usable_cap + 1;
-    u64 slot_bytes = (u64)stride * total;
-
-    u8  *slots_mem = c::calloc(1, slot_bytes);
-    u32 *gen_mem   = (u32 *)c::calloc(total, 4);
-    if (!slots_mem || !gen_mem)
+    if (usable_cap > POOL_MAX_USABLE_CAP)
     {
-        if (slots_mem)
-        {
-            c::free(slots_mem);
-        }
-        if (gen_mem)
-        {
-            c::free((u8 *)gen_mem);
-        }
+        usable_cap = POOL_MAX_USABLE_CAP;
+    }
+
+    c::memset((u8 *)p, 0, sizeof(pool_t));
+
+    u32 stride      = (elem_size + 7) & 0xFFFFFFF8;
+    u64 total       = (u64)usable_cap + 1;
+    u32 need_chunks = (u32)((total + (u64)(POOL_CHUNK_SLOTS - 1)) >> POOL_CHUNK_SHIFT);
+    if (need_chunks == 0)
+    {
+        need_chunks = 1;
+    }
+
+    u32 *gen_mem = (u32 *)c::calloc(total, 4);
+    if (!gen_mem)
+    {
         return false;
     }
 
-    p->slots     = slots_mem;
-    p->gen       = gen_mem;
-    p->stride    = stride;
+    p->stride = stride;
+    p->gen    = gen_mem;
+    if (!_pool_ensure_chunks(p, need_chunks))
+    {
+        for (u32 i = 0; i < p->chunk_count; i++)
+        {
+            if (p->chunks[i])
+            {
+                c::free(p->chunks[i]);
+            }
+        }
+        if (p->chunks)
+        {
+            c::free((u8 *)p->chunks);
+        }
+        c::free((u8 *)gen_mem);
+        c::memset((u8 *)p, 0, sizeof(pool_t));
+        return false;
+    }
+
     p->cap       = (u32)total;
     p->top       = 1;
     p->free_head = 0;
     p->count     = 0;
     p->growable  = 0;
-    p->_pad[0]   = 0;
-    p->_pad[1]   = 0;
-    p->_pad[2]   = 0;
     return true;
 }
 
@@ -76,10 +146,10 @@ void pool_set_growable(pool_t *p, bool enabled)
     p->growable = enabled ? 1 : 0;
 }
 
-//# Grow pool capacity to at least new_usable_cap without invalidating live handles or slot 0.
+//# Grow pool capacity to at least new_usable_cap without moving ANY existing slot pointers!
 bool pool_reserve(pool_t *p, u32 new_usable_cap)
 {
-    if (!p || !p->slots || !p->gen)
+    if (!p || !p->slots || !p->chunks || !p->gen)
     {
         return false;
     }
@@ -94,25 +164,19 @@ bool pool_reserve(pool_t *p, u32 new_usable_cap)
         return true;
     }
 
-    u64 old_total      = (u64)p->cap;
-    u64 old_slot_bytes = old_total * (u64)p->stride;
-    u64 new_slot_bytes = new_total * (u64)p->stride;
-
-    u8 *new_slots = (u8 *)c::realloc(p->slots, new_slot_bytes);
-    if (!new_slots)
+    u32 need_chunks = (u32)((new_total + (u64)(POOL_CHUNK_SLOTS - 1)) >> POOL_CHUNK_SHIFT);
+    if (!_pool_ensure_chunks(p, need_chunks))
     {
         return false;
     }
-    p->slots = new_slots;
 
-    u32 *new_gen = (u32 *)c::realloc((u8 *)p->gen, new_total * 4);
+    u64 old_total = (u64)p->cap;
+    u32 *new_gen  = (u32 *)c::realloc((u8 *)p->gen, new_total * 4);
     if (!new_gen)
     {
         return false;
     }
     p->gen = new_gen;
-
-    c::memset(p->slots + old_slot_bytes, 0, new_slot_bytes - old_slot_bytes);
     c::memset((u8 *)(p->gen + old_total), 0, (new_total - old_total) * 4);
     p->cap = (u32)new_total;
     return true;
@@ -125,9 +189,16 @@ void pool_destroy(pool_t *p)
     {
         return;
     }
-    if (p->slots)
+    if (p->chunks)
     {
-        c::free(p->slots);
+        for (u32 i = 0; i < p->chunk_count; i++)
+        {
+            if (p->chunks[i])
+            {
+                c::free(p->chunks[i]);
+            }
+        }
+        c::free((u8 *)p->chunks);
     }
     if (p->gen)
     {
@@ -136,10 +207,17 @@ void pool_destroy(pool_t *p)
     c::memset((u8 *)p, 0, sizeof(pool_t));
 }
 
-//# Allocate a zeroed slot (recycles free gaps first; grows if growable != 0).
+u8 *pool_at(pool_t *p, u32 idx)
+{
+    u32 ci = idx >> POOL_CHUNK_SHIFT;
+    u32 si = idx & POOL_CHUNK_MASK;
+    return p->chunks[ci] + (u64)si * (u64)p->stride;
+}
+
+//# Allocate a zeroed slot (recycles free gaps first; grows pointer-stably if growable != 0).
 u64 pool_alloc(pool_t *p)
 {
-    if (!p || !p->slots || !p->gen)
+    if (!p || !p->slots || !p->chunks || !p->gen)
     {
         return 0;
     }
@@ -150,7 +228,7 @@ u64 pool_alloc(pool_t *p)
     if (p->free_head != 0)
     {
         idx          = p->free_head;
-        slot         = p->slots + (u64)idx * (u64)p->stride;
+        slot         = pool_at(p, idx);
         u32 *link    = (u32 *)slot;
         p->free_head = *link;
     }
@@ -162,7 +240,7 @@ u64 pool_alloc(pool_t *p)
             {
                 return 0;
             }
-            u32 old_usable = (p->cap > 1) ? (p->cap - 1) : 16;
+            u32 old_usable  = (p->cap > 1) ? (p->cap - 1) : 16;
             u32 next_usable = old_usable * 2;
             if (next_usable < old_usable || next_usable > POOL_MAX_USABLE_CAP)
             {
@@ -174,7 +252,7 @@ u64 pool_alloc(pool_t *p)
             }
         }
         idx  = p->top++;
-        slot = p->slots + (u64)idx * (u64)p->stride;
+        slot = pool_at(p, idx);
     }
 
     c::memset(slot, 0, (u64)p->stride);
@@ -195,7 +273,7 @@ bool pool_free(pool_t *p, u64 h)
     }
 
     p->gen[idx]  = g + 1; /* odd -> even (dead) */
-    u32 *link    = (u32 *)(p->slots + (u64)idx * (u64)p->stride);
+    u32 *link    = (u32 *)pool_at(p, idx);
     *link        = p->free_head;
     p->free_head = idx;
     p->count--;
@@ -220,12 +298,7 @@ u8 *pool_get(pool_t *p, u64 h)
         return p->slots; /* slot 0 fallback */
     }
     u32 idx = (u32)(h & 0xFFFFFFFF);
-    return p->slots + (u64)idx * (u64)p->stride;
-}
-
-u8 *pool_at(pool_t *p, u32 idx)
-{
-    return p->slots + (u64)idx * (u64)p->stride;
+    return pool_at(p, idx);
 }
 
 #endif

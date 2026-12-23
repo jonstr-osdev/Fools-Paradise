@@ -15,6 +15,7 @@
 #define MOSL_PP_ENTITIES
 
 #include "/lib/sea/sea.mosl"
+#include "/lib/json.mosl"
 #include "/lib/sea/kit/director.mosl"
 #include "/projects/paper_plains/manifest.mosl"
 #include "/projects/paper_plains/world.mosl"
@@ -66,6 +67,10 @@ struct pp_actor_t
     f32        max_hp;
     f32        step_accum;
     f32        sfx_accum;
+    f32        foot_dist;
+    f32        foot_cd;
+    u8         foot_alt;
+    u8         _foot_pad[3];
     f32        lock_timer;
     f32        attack_cd;
     f32        stagger_timer;
@@ -117,9 +122,29 @@ struct pp_glass_bell_t
     bool       deployed_curator;
 };
 
+struct pp_bestiary_stat_t
+{
+    f32 max_hp;
+    f32 speed;
+    f32 sight_range;
+    f32 hear_range;
+    f32 damage;
+    u8  armored;
+    u8  _pad[3];
+    i32 idle_clip;
+    i32 walk_clip;
+    i32 run_clip;
+    i32 attack_clip;
+    i32 hit_clip;
+    i32 death_clip;
+    u8  rig_profile[32];
+};
+
 struct pp_entities_t
 {
     pp_actor_t          actors[PP_MAX_ACTORS];
+    pp_bestiary_stat_t  bestiary[10];
+    bool                bestiary_loaded;
     u32                 live_count;
     pp_cigar_ship_t     cigar;
     pp_skimmer_t        skimmer;
@@ -136,6 +161,8 @@ struct pp_entities_t
     bool                prev_vacuum_silence;
     bool                curator_captured;
     f32                 spawn_accum;
+    f32                 enemy_step_cd;
+    u32                 enemy_steps_played;
     bool                skimmer_call_pending;
     vec3_f32_t          skimmer_call_pos;
     bool                pending_tts_call;
@@ -190,7 +217,71 @@ void _ppe_on_sound(u8 *ctx_ptr, sea::game_event_t *ev)
 
 /* ---- Lifecycle & Spawning ---- */
 
-//# Initialize bestiary pool, Cigar Ship state, director rules, and SEA_EV_SOUND listener.
+bool _ppe_load_bestiary_json(pp_entities_t *pe)
+{
+    if (!pe)
+    {
+        return false;
+    }
+    u8 bpath[160];
+    u8 *src = resolve_vfs_path("/projects/paper_plains/data/bestiary.json", &bpath[0], 160);
+    fpfs_dirent_t ent;
+    if (c::fpfs_resolve_path(src, 0, 0, (u8 *)&ent) < 0 || (ent.flags & FPFS_FLAG_DIR) != 0 || ent.size == 0)
+    {
+        return false;
+    }
+    u8 *buf = (u8 *)c::malloc((u64)ent.size + 1);
+    if (!buf)
+    {
+        return false;
+    }
+    i32 n = c::fpfs_read((u8 *)&ent, buf, ent.size);
+    if (n <= 0)
+    {
+        c::free(buf);
+        return false;
+    }
+    buf[n] = 0;
+
+    json::doc_t doc;
+    if (!json::parse(&doc, buf, (u32)n))
+    {
+        c::free(buf);
+        return false;
+    }
+    i32 arr = json::obj_get(&doc, doc.root, "creatures");
+    u32 cnt = json::arr_len(&doc, arr);
+    bool any = false;
+    for (u32 i = 0; i < cnt; i++)
+    {
+        i32 o  = json::arr_get(&doc, arr, i);
+        u32 id = json::as_u32(&doc, json::obj_get(&doc, o, "id"), 0);
+        if (id >= 1 && id <= 9)
+        {
+            pp_bestiary_stat_t *bs = &pe->bestiary[id];
+            bs->max_hp      = json::as_f32(&doc, json::obj_get(&doc, o, "max_hp"), 30.0f);
+            bs->speed       = json::as_f32(&doc, json::obj_get(&doc, o, "speed"), 4.0f);
+            bs->sight_range = json::as_f32(&doc, json::obj_get(&doc, o, "sight_range"), 28.0f);
+            bs->hear_range  = json::as_f32(&doc, json::obj_get(&doc, o, "hear_range"), 32.0f);
+            bs->damage      = json::as_f32(&doc, json::obj_get(&doc, o, "damage"), 12.0f);
+            bs->armored     = json::as_bool(&doc, json::obj_get(&doc, o, "armored"), false) ? 1 : 0;
+            bs->idle_clip   = json::as_i32(&doc, json::obj_get(&doc, o, "idle_clip"), -1);
+            bs->walk_clip   = json::as_i32(&doc, json::obj_get(&doc, o, "walk_clip"), -1);
+            bs->run_clip    = json::as_i32(&doc, json::obj_get(&doc, o, "run_clip"), -1);
+            bs->attack_clip = json::as_i32(&doc, json::obj_get(&doc, o, "attack_clip"), -1);
+            bs->hit_clip    = json::as_i32(&doc, json::obj_get(&doc, o, "hit_clip"), -1);
+            bs->death_clip  = json::as_i32(&doc, json::obj_get(&doc, o, "death_clip"), -1);
+            json::copy_str(&doc, json::obj_get(&doc, o, "rig_profile"), &bs->rig_profile[0], 32, "");
+            any = true;
+        }
+    }
+    json::free(&doc);
+    c::free(buf);
+    pe->bestiary_loaded = any;
+    return any;
+}
+
+//# Initialize bestiary pool, Cigar Ship state, director rules (JSON-driven), and SEA_EV_SOUND listener.
 void entities_init(pp_entities_t *pe, sea::event_bus_t *bus, u64 seed = PP_WORLD_SEED)
 {
     if (!pe)
@@ -199,8 +290,16 @@ void entities_init(pp_entities_t *pe, sea::event_bus_t *bus, u64 seed = PP_WORLD
     }
     c::memset((u8 *)pe, 0, sizeof(pp_entities_t));
     sea::director_init(&pe->dir, seed);
+    _ppe_load_bestiary_json(pe);
 
-    /* Register full 5-State Surreal Weather Deck on kit_director_t */
+    u8 dpath[160];
+    u8 *dsrc = resolve_vfs_path("/projects/paper_plains/data/director.json", &dpath[0], 160);
+    bool loaded_dir = sea::director_defs_load_json_fpfs(&pe->dir, dsrc) &&
+                      pe->dir.weather_count > 0 && pe->dir.spawn_count > 0;
+    if (!loaded_dir)
+    {
+        sea::director_init(&pe->dir, seed);
+        /* Register full 5-State Surreal Weather Deck on kit_director_t */
     sea::weather_def_t wd;
     c::memset((u8 *)&wd, 0, sizeof(sea::weather_def_t));
     wd.id = PP_WEATHER_CLEAR; sea::_copy_str_n(&wd.name[0], 24, "Clear Dream-Saturday");
@@ -280,6 +379,7 @@ void entities_init(pp_entities_t *pe, sea::event_bus_t *bus, u64 seed = PP_WORLD
     sr.id = PP_ENT_CURATOR; sr.tier = 3; sr.min_day = 4; sr.biome_mask = KIT_BIOME_MASK_ALL;
     sr.min_dist = 400.0f; sr.weight = 1.4f; sr.cooldown_sec = 110.0f;
     sea::director_add_spawn(&pe->dir, &sr);
+    }
 
     if (bus)
     {
@@ -346,6 +446,7 @@ void entities_clear_actors(pp_entities_t *pe, sea::world_t *w)
     pe->last_hit_timer             = 0.0f;
     pe->last_hit_killed            = false;
     pe->last_hit_name[0]           = 0;
+    pe->enemy_step_cd              = 0.0f;
 }
 
 //# Despawn all active actors and Cigar Ship cleanly and unsubscribe event listener.
@@ -421,6 +522,8 @@ pp_ent_rig_t *_ppe_rig_for_kind(pp_assets_t *pa, u8 kind)
     return (pp_ent_rig_t *)(0);
 }
 
+u8 *_ppe_kind_name(u8 kind);
+
 //# Spawn any bestiary creature (PP_ENT_PIP..CURATOR) using its rigged V2 .glb mesh & clips.
 i32 entities_spawn(pp_entities_t *pe, sea::world_t *w, pp_world_t *pw,
                    pp_assets_t *pa, pp_settings_t *cfg, u8 kind, vec3_f32_t world_pos,
@@ -480,8 +583,17 @@ i32 entities_spawn(pp_entities_t *pe, sea::world_t *w, pp_world_t *pw,
     {
         a->hp = 68.0f; a->max_hp = 68.0f;
         mh = (rig && rig->mesh_h != 0) ? rig->mesh_h : pa->m_ent_flat;
-        th = manifest_fw_tex(pa, cfg, a->variant);
-        yof = 0.0f; sc = 1.05f; cutout = true;
+        if (pa->rig_flat_is_v3 && rig && mh == rig->mesh_h)
+        {
+            th = 0;
+            cutout = false;
+        }
+        else
+        {
+            th = manifest_fw_tex(pa, cfg, a->variant);
+            cutout = true;
+        }
+        yof = 0.0f; sc = 1.05f;
     }
     else if (kind == PP_ENT_PEBBLE)
     {
@@ -520,6 +632,13 @@ i32 entities_spawn(pp_entities_t *pe, sea::world_t *w, pp_world_t *pw,
         yof = 0.0f; sc = 1.15f; col = 0xFFFFFFFF;
     }
 
+    if (pe->bestiary_loaded && kind >= 1 && kind <= 9 && pe->bestiary[kind].max_hp > 0.0f)
+    {
+        a->hp      = pe->bestiary[kind].max_hp;
+        a->max_hp  = pe->bestiary[kind].max_hp;
+        a->armored = pe->bestiary[kind].armored;
+    }
+
     if (kind >= 1 && kind <= 9)
     {
         pe->seen_bestiary_mask = pe->seen_bestiary_mask | (1 << kind);
@@ -541,6 +660,25 @@ i32 entities_spawn(pp_entities_t *pe, sea::world_t *w, pp_world_t *pw,
                        : ((rig->clip_stalk >= 0) ? rig->clip_stalk
                        : ((rig->clip_idle >= 0) ? rig->clip_idle : 0));
             sea::entity_play_skel_clip(ae, (u32)sc_idx, 1.0f, true, 0.0f);
+            sea::rig_profile_comp_t *rp = sea::world_attach_rig(w, a->ent_h);
+            if (rp)
+            {
+                if (pe->bestiary_loaded && kind >= 1 && kind <= 9 && pe->bestiary[kind].rig_profile[0] != 0)
+                {
+                    sea::_copy_str_n(&rp->profile_name[0], 32, &pe->bestiary[kind].rig_profile[0]);
+                }
+                else
+                {
+                    sea::_copy_str_n(&rp->profile_name[0], 32, _ppe_kind_name(kind));
+                }
+                rp->idle_clip   = rig->clip_idle;
+                rp->walk_clip   = rig->clip_stalk;
+                rp->run_clip    = (rig->clip_stalk >= 0) ? rig->clip_stalk : rig->clip_idle;
+                rp->attack_clip = rig->clip_attack;
+                rp->hit_clip    = -1;
+                rp->death_clip  = -1;
+                rp->speed_scale = 1.0f;
+            }
         }
         if (kind == PP_ENT_PEBBLE)
         {
@@ -575,20 +713,25 @@ bool entities_trigger_cigar_flyover(pp_entities_t *pe, sea::world_t *w, pp_world
     pe->cigar.active             = true;
     pe->cigar.first_contact_done = true;
     pe->seen_bestiary_mask       = pe->seen_bestiary_mask | (1 << 10);
-    pe->cigar.world_pos          = vec3_f32(player_gpos.x - 140.0f, player_gpos.y + 52.0f, player_gpos.z - 85.0f);
-    pe->cigar.vel                = vec3_f32(11.5f, 0.0f, 2.2f);
-    pe->cigar.timer              = 28.0f;
+    pe->cigar.world_pos          = vec3_f32(player_gpos.x - 90.0f, player_gpos.y + 34.0f, player_gpos.z - 52.0f);
+    pe->cigar.vel                = vec3_f32(8.8f, 0.0f, 1.5f);
+    pe->cigar.timer              = 34.0f;
     pe->cigar.shimmer_strength   = 0.8f;
 
     vec3_f32_t lp = sea::chunks_global_to_local(&pw->cm, pe->cigar.world_pos);
-    pe->cigar.ent_h = sea::spawn_asset(w, pa->m_ship_cigar, 0, lp,
+    bool use_v3_cig = (pa->m_v3_ship_cigar != 0 && pa->m_v3_ship_cigar != pa->m_ship_cigar);
+    u64 cig_mh      = use_v3_cig ? pa->m_v3_ship_cigar : pa->m_ship_cigar;
+    f32 cig_sc      = use_v3_cig ? 3.2f : 8.5f;
+    pe->cigar.ent_h = sea::spawn_asset(w, cig_mh, 0, lp,
                                        vec3_f32(0.0f, 0.18f, 0.0f),
-                                       vec3_f32(6.5f, 6.5f, 6.5f), 0xFFD8DEE6);
+                                       vec3_f32(cig_sc, cig_sc, cig_sc), 0xFFD8DEE6);
     if (pe->cigar.ent_h != 0)
     {
         sea::entity_t *ce = sea::entity_get(w, pe->cigar.ent_h);
-        ce->flags = ce->flags | SEA_ENT_CAST_SHADOW;
-        sea::entity_set_pbr(ce, 0.85f, 0.22f, 1.0f, 1.0f);
+        ce->flags     = ce->flags | SEA_ENT_CAST_SHADOW;
+        ce->mat_flags = ce->mat_flags | SEA_MAT_F_NO_FOG;
+        sea::entity_set_pbr(ce, 0.80f, 0.28f, 1.0f, 1.0f, SEA_SHADE_PIXEL, ce->mat_flags);
+        sea::entity_set_emissive(ce, 0.72f, 0.80f, 0.90f, 0.55f);
     }
     if (a3d)
     {
@@ -616,13 +759,17 @@ bool entities_trigger_skimmer(pp_entities_t *pe, sea::world_t *w, pp_world_t *pw
     pe->skimmer.shimmer_strength = 0.4f;
 
     vec3_f32_t lp = sea::chunks_global_to_local(&pw->cm, pe->skimmer.world_pos);
-    pe->skimmer.ent_h = sea::spawn_asset(w, pa->m_ship_skimmer, 0, lp,
+    bool use_v3_sk = (pa->m_v3_ship_skimmer != 0 && pa->m_v3_ship_skimmer != pa->m_ship_skimmer);
+    u64 sk_mh      = use_v3_sk ? pa->m_v3_ship_skimmer : pa->m_ship_skimmer;
+    f32 sk_sc      = use_v3_sk ? 1.55f : 3.6f;
+    pe->skimmer.ent_h = sea::spawn_asset(w, sk_mh, 0, lp,
                                          vec3_f32(0.0f, 0.0f, 0.0f),
-                                         vec3_f32(3.6f, 3.6f, 3.6f), 0xFF283044);
+                                         vec3_f32(sk_sc, sk_sc, sk_sc), use_v3_sk ? 0xFFFFFFFF : 0xFF283044);
     if (pe->skimmer.ent_h != 0)
     {
         sea::entity_t *se = sea::entity_get(w, pe->skimmer.ent_h);
-        se->flags = se->flags | SEA_ENT_CAST_SHADOW;
+        se->flags     = se->flags | SEA_ENT_CAST_SHADOW;
+        se->mat_flags = se->mat_flags | SEA_MAT_F_NO_FOG;
         sea::entity_set_light(se, SEA_LIGHT_POINT, 0xFFB8F8FF, 3.2f, 32.0f);
         sea::entity_set_emissive(se, 0.42f, 0.92f, 1.0f, 5.5f);
     }
@@ -657,7 +804,8 @@ bool entities_trigger_glass_bell(pp_entities_t *pe, sea::world_t *w, pp_world_t 
     if (pe->bell.ent_h != 0)
     {
         sea::entity_t *be = sea::entity_get(w, pe->bell.ent_h);
-        be->flags = be->flags | SEA_ENT_CAST_SHADOW;
+        be->flags     = be->flags | SEA_ENT_CAST_SHADOW;
+        be->mat_flags = be->mat_flags | SEA_MAT_F_NO_FOG;
         sea::entity_set_emissive(be, 0.72f, 0.52f, 1.0f, 4.8f);
         if (use_v2 && pa->rig_glass_bell.clip_idle >= 0)
         {
@@ -1305,6 +1453,166 @@ bool _ppe_steer_nav(pp_actor_t *a, pp_world_t *pw, vec3_f32_t goal_gpos, f32 dt,
     return false;
 }
 
+/* ---- Per-Archetype Distance-Paced Enemy Footsteps ---- */
+
+void _ppe_update_actor_footsteps(pp_entities_t *pe, pp_actor_t *a, vec3_f32_t prev_pos,
+                                 f32 dist_to_player, sea::audio3d_t *a3d, f32 dt)
+{
+    if (!pe || !a || dt <= 0.0f)
+    {
+        return;
+    }
+    if (a->kind == PP_ENT_LAMP || a->kind == PP_ENT_OPHANIM)
+    {
+        return;
+    }
+    if (a->state == PP_AI_FROZEN || a->stagger_timer > 0.0f)
+    {
+        /* Pip freezes dead silent under flashlight; staggered creatures pause stepping */
+        a->foot_dist = 0.0f;
+        return;
+    }
+
+    f32 dx = a->world_pos.x - prev_pos.x;
+    f32 dz = a->world_pos.z - prev_pos.z;
+    f32 ds = sqrt_f32(dx * dx + dz * dz);
+    if (ds > 3.0f)
+    {
+        a->foot_dist = 0.0f;
+        return;
+    }
+    if (ds < 0.004f)
+    {
+        a->foot_dist = a->foot_dist * clamp_f32(1.0f - dt * 3.0f, 0.0f, 1.0f);
+        return;
+    }
+
+    f32  stride   = 1.65f;
+    f32  min_cd   = 0.48f;
+    f32  min_d    = 2.0f;
+    f32  max_d    = 24.0f;
+    f32  vol      = 0.50f;
+    f32  p_lo     = 0.94f;
+    f32  p_hi     = 1.06f;
+    u8  *snd_a    = (u8 *)(0);
+    u8  *snd_b    = (u8 *)(0);
+    bool priority = false;
+
+    if (a->kind == PP_ENT_PIP)
+    {
+        stride = 1.35f;
+        min_cd = 0.44f;
+        min_d  = 2.0f;
+        max_d  = 22.0f;
+        vol    = 0.48f;
+        p_lo   = 0.94f;
+        p_hi   = 1.08f;
+        snd_a  = "sfx_step_pip_a";
+        snd_b  = "sfx_step_pip_b";
+    }
+    else if (a->kind == PP_ENT_HOUND)
+    {
+        stride = 1.55f;
+        min_cd = 0.36f;
+        min_d  = 2.0f;
+        max_d  = 26.0f;
+        vol    = (a->state == PP_AI_STALK) ? 0.34f : 0.56f;
+        p_lo   = 0.92f;
+        p_hi   = 1.10f;
+        snd_a  = "sfx_step_hound_a";
+        snd_b  = "sfx_step_hound_b";
+    }
+    else if (a->kind == PP_ENT_FLAT_WALKER)
+    {
+        stride = 1.75f;
+        min_cd = 0.52f;
+        min_d  = 2.0f;
+        max_d  = 22.0f;
+        vol    = (a->face_snapped != 0) ? 0.54f : 0.24f;
+        p_lo   = 0.93f;
+        p_hi   = 1.06f;
+        snd_a  = "sfx_step_flat_a";
+        snd_b  = "sfx_step_flat_b";
+    }
+    else if (a->kind == PP_ENT_CURATOR)
+    {
+        stride   = 1.65f;
+        min_cd   = 0.50f;
+        min_d    = 3.0f;
+        max_d    = 34.0f;
+        vol      = 0.76f;
+        p_lo     = 0.96f;
+        p_hi     = 1.04f;
+        snd_a    = "sfx_step_curator_a";
+        snd_b    = "sfx_step_curator_b";
+        priority = true;
+    }
+    else if (a->kind == PP_ENT_HUMMER)
+    {
+        stride   = 1.50f;
+        min_cd   = 0.64f;
+        min_d    = 3.5f;
+        max_d    = 36.0f;
+        vol      = 0.80f;
+        p_lo     = 0.94f;
+        p_hi     = 1.03f;
+        snd_a    = "sfx_step_hummer_a";
+        snd_b    = "sfx_step_hummer_b";
+        priority = true;
+    }
+    else if (a->kind == PP_ENT_PEBBLE)
+    {
+        stride = 1.95f;
+        min_cd = 0.58f;
+        min_d  = 2.0f;
+        max_d  = 22.0f;
+        vol    = 0.36f;
+        p_lo   = 0.90f;
+        p_hi   = 1.12f;
+        snd_a  = "sfx_step_pebble";
+        snd_b  = "sfx_step_pebble";
+    }
+    else if (a->kind == PP_ENT_SEAM_WEAVER)
+    {
+        stride = 2.20f;
+        min_cd = 0.78f;
+        min_d  = 1.8f;
+        max_d  = 15.0f;
+        vol    = 0.24f;
+        p_lo   = 0.94f;
+        p_hi   = 1.04f;
+        snd_a  = "sfx_step_seam";
+        snd_b  = "sfx_step_seam";
+    }
+    else
+    {
+        return;
+    }
+
+    if (dist_to_player >= max_d)
+    {
+        a->foot_dist = min_f32(a->foot_dist + ds, stride * 0.6f);
+        return;
+    }
+
+    a->foot_dist = a->foot_dist + ds;
+    if (a->foot_dist >= stride && a->foot_cd <= 0.0f && (priority || pe->enemy_step_cd <= 0.0f))
+    {
+        a->foot_dist      = 0.0f;
+        a->foot_cd        = min_cd;
+        a->foot_alt       = a->foot_alt ^ 1;
+        pe->enemy_step_cd = 0.09f;
+        pe->enemy_steps_played++;
+
+        if (a3d && snd_a)
+        {
+            u8 *sname = (a->foot_alt == 0) ? snd_a : snd_b;
+            f32 pitch = sea::rng_range_f32(&pe->dir.rng, p_lo, p_hi);
+            sea::audio3d_play_at_named(a3d, sname, a->world_pos, min_d, max_d, vol, pitch);
+        }
+    }
+}
+
 /* ---- Per-Frame Bestiary & Cigar Ship Tick ---- */
 
 //# Update Cigar Ship flyover, First Contact trigger, director spawns, and all creature quirks.
@@ -1319,6 +1627,10 @@ void entities_update(pp_entities_t *pe, sea::world_t *w, pp_world_t *pw,
     }
 
     sea::director_update(&pe->dir, dt, clk);
+    if (pe->enemy_step_cd > 0.0f)
+    {
+        pe->enemy_step_cd = max_f32(0.0f, pe->enemy_step_cd - dt);
+    }
 
     /* 1. Day-1 Neighborhood Awakening: stepping outside seeds a cul-de-sac Pip + street Paper-Hound,
           and walking past the cul-de-sac (> 26m) launches the silent Cigar Ship flyover! */
@@ -1335,11 +1647,11 @@ void entities_update(pp_entities_t *pe, sea::world_t *w, pp_world_t *pw,
             sea::audio3d_play_at_named(a3d, "sfx_pip", vec3_f32(-6.5f, player_gpos.y, 26.0f), 4.0f, 45.0f, 0.75f);
         }
     }
-    if (!pe->cigar.first_contact_done && dist_home > 26.0f)
+    if (!pe->cigar.first_contact_done && dist_home > 13.0f && !world_is_under_sky_cover(pw, player_gpos))
     {
         if (entities_trigger_cigar_flyover(pe, w, pw, pa, a3d, player_gpos))
         {
-            survival_toast(sv, "Look up... a silent silver craft crosses the cracked sun.");
+            survival_toast(sv, "LOOK UP! A silent silver craft is gliding across the cracked sun!");
         }
     }
 
@@ -1560,6 +1872,10 @@ void entities_update(pp_entities_t *pe, sea::world_t *w, pp_world_t *pw,
         {
             a->attack_cd = max_f32(0.0f, a->attack_cd - dt);
         }
+        if (a->foot_cd > 0.0f)
+        {
+            a->foot_cd = max_f32(0.0f, a->foot_cd - dt);
+        }
         if (a->stagger_timer > 0.0f)
         {
             a->stagger_timer = max_f32(0.0f, a->stagger_timer - dt);
@@ -1689,6 +2005,7 @@ void entities_update(pp_entities_t *pe, sea::world_t *w, pp_world_t *pw,
             }
         }
 
+        vec3_f32_t prev_actor_pos = a->world_pos;
         if (a->stagger_timer > 0.0f)
         {
             move_spd = 0.0f;
@@ -1744,12 +2061,6 @@ void entities_update(pp_entities_t *pe, sea::world_t *w, pp_world_t *pw,
                     a->state = PP_AI_CHASE;
                 }
                 move_spd = 4.6f;
-                a->step_accum = a->step_accum + dt;
-                if (dist < 24.0f && a->step_accum >= 0.95f && a3d)
-                {
-                    a->step_accum = 0.0f;
-                    sea::audio3d_play_at_named(a3d, "sfx_hound", a->world_pos, 2.0f, 26.0f, 0.65f);
-                }
             }
             a->yaw = atan2_f32(dir_x, dir_z);
         }
@@ -1838,7 +2149,7 @@ void entities_update(pp_entities_t *pe, sea::world_t *w, pp_world_t *pw,
             /* Hummer: slow armored appliance brute that smashes shelter boards & shrugs off light fire */
             a->yaw = atan2_f32(dir_x, dir_z);
             a->sfx_accum = a->sfx_accum + dt;
-            if (dist < 36.0f && a->sfx_accum >= 2.6f && a3d)
+            if (dist < 36.0f && a->sfx_accum >= 3.65f && a3d)
             {
                 a->sfx_accum = 0.0f;
                 sea::audio3d_play_at_named(a3d, "sfx_hummer_rumble_loop", a->world_pos, 3.5f, 36.0f, 0.72f);
@@ -1858,7 +2169,7 @@ void entities_update(pp_entities_t *pe, sea::world_t *w, pp_world_t *pw,
             a->yaw   = a->yaw + dt * 2.4f;
             move_spd = (dist > 8.0f && dist < 44.0f) ? 2.2f : 0.0f;
             a->sfx_accum = a->sfx_accum + dt;
-            if (dist < 38.0f && a->sfx_accum >= 2.8f && a3d)
+            if (dist < 38.0f && a->sfx_accum >= 4.15f && a3d)
             {
                 a->sfx_accum = 0.0f;
                 sea::audio3d_play_at_named(a3d, "sfx_ophanim_chime_loop", a->world_pos, 4.0f, 40.0f, 0.68f);
@@ -1887,12 +2198,6 @@ void entities_update(pp_entities_t *pe, sea::world_t *w, pp_world_t *pw,
             a->yaw = atan2_f32(dir_x, dir_z);
             a->state = PP_AI_CHASE;
             move_spd = 3.6f;
-            a->sfx_accum = a->sfx_accum + dt;
-            if (dist < 32.0f && a->sfx_accum >= 1.25f && a3d)
-            {
-                a->sfx_accum = 0.0f;
-                sea::audio3d_play_at_named(a3d, "sfx_curator_footsteps", a->world_pos, 3.0f, 34.0f, 0.85f);
-            }
             if (dist < 1.95f && dy_p < 2.1f && has_world_los && a->stagger_timer <= 0.0f)
             {
                 pe->curator_captured = true;
@@ -1912,6 +2217,7 @@ void entities_update(pp_entities_t *pe, sea::world_t *w, pp_world_t *pw,
             }
         }
         a->world_pos.y = sea::terrain_height_at(&pw->ter, a->world_pos.x, a->world_pos.z);
+        _ppe_update_actor_footsteps(pe, a, prev_actor_pos, dist, a3d, dt);
 
         /* Field deployable interactions: Broken-Glass Traps lacerate intruders; Sawhorses block & get pounded! */
         if (is_ground_nav && pw)
@@ -2040,15 +2346,34 @@ void entities_update(pp_entities_t *pe, sea::world_t *w, pp_world_t *pw,
             f32 armor = sea::kit_inv_total_armor(&sv->db, &sv->inv);
             f32 raw_d = (a->kind == PP_ENT_HUMMER) ? 24.0f
                       : ((a->kind == PP_ENT_FLAT_WALKER) ? 18.0f
-                      : ((a->kind == PP_ENT_HOUND) ? 14.0f : 9.0f));
+                      : ((a->kind == PP_ENT_HOUND) ? 14.0f : 8.0f));
             f32 net_d = max_f32(3.0f, raw_d - armor * 0.35f);
-            sea::vitals_add(&sv->vitals, PP_VIT_HEALTH, -net_d);
-            sea::vitals_add(&sv->vitals, PP_VIT_LUCIDITY, -5.0f);
+            survival_apply_damage(sv, net_d, PP_DMG_SRC_ENEMY, _ppe_kind_name(a->kind),
+                                  true, a->world_pos, a3d, player_gpos, clk, false);
+            sv->cam_kick_pitch = clamp_f32(sv->cam_kick_pitch + 0.032f, 0.0f, 0.14f);
+            f32 luc_hit = (a->kind == PP_ENT_PIP) ? -3.0f : -5.0f;
+            sea::vitals_add(&sv->vitals, PP_VIT_LUCIDITY, luc_hit);
+            if (a->kind == PP_ENT_PIP)
+            {
+                if (a3d)
+                {
+                    sea::audio3d_play_at_named(a3d, "sfx_pip", a->world_pos, 2.0f, 18.0f, 0.92f);
+                }
+                if (dist > 0.05f)
+                {
+                    /* Recoil bounce back so Pip doesn't glue inside the player's knees and spam ticks */
+                    f32 bx = (a->world_pos.x - player_gpos.x) / dist;
+                    f32 bz = (a->world_pos.z - player_gpos.z) / dist;
+                    a->world_pos.x = a->world_pos.x + bx * 0.65f;
+                    a->world_pos.z = a->world_pos.z + bz * 0.65f;
+                }
+            }
             if (a->kind == PP_ENT_HOUND)
             {
                 sea::vitals_set_flag(&sv->vitals, KIT_STAT_BLEEDING, true);
+                survival_toast(sv, "Paper-Hound clawed you -- BLEEDING! Press [5] Bandage!");
             }
-            a->attack_cd = 1.4f;
+            a->attack_cd = (a->kind == PP_ENT_PIP) ? 1.85f : 1.45f;
         }
 
         /* Sync visual entity transform */
@@ -2084,8 +2409,9 @@ void entities_update(pp_entities_t *pe, sea::world_t *w, pp_world_t *pw,
                     {
                         if (a->state == PP_AI_FROZEN)
                         {
-                            want_clip = (erig->clip_idle >= 0) ? erig->clip_idle : 0;
-                            want_spd  = 0.02f;
+                            want_clip = (erig->clip_freeze >= 0) ? erig->clip_freeze
+                                      : ((erig->clip_idle >= 0) ? erig->clip_idle : 0);
+                            want_spd  = 0.04f;
                         }
                         else if (a->attack_cd > 0.9f && erig->clip_attack >= 0)
                         {
@@ -2100,7 +2426,17 @@ void entities_update(pp_entities_t *pe, sea::world_t *w, pp_world_t *pw,
                     }
                     else if (a->kind == PP_ENT_HOUND)
                     {
-                        if (a->attack_cd > 0.9f && erig->clip_attack >= 0)
+                        if (a->state == PP_AI_FLEE && erig->clip_flee >= 0)
+                        {
+                            want_clip = erig->clip_flee;
+                            want_spd  = 1.35f;
+                        }
+                        else if (a->state == PP_AI_BREACH && erig->clip_breach >= 0)
+                        {
+                            want_clip = erig->clip_breach;
+                            want_spd  = 1.15f;
+                        }
+                        else if (a->attack_cd > 0.9f && erig->clip_attack >= 0)
                         {
                             want_clip = erig->clip_attack;
                             want_spd  = 1.25f;

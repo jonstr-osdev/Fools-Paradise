@@ -16,17 +16,27 @@
 
 #include "/lib/c/all.mosl"
 #include "/lib/math.mosl"
+#include "/lib/json.mosl"
 #include "/lib/sea/procgen.mosl"
 #include "/lib/sea/save_io.mosl"
 
 #define KIT_ITEM_MAX_DEFS     128
 #define KIT_RECIPE_MAX_DEFS   64
 #define KIT_RECIPE_MAX_IN     4
+#define KIT_LOOT_MAX_TABLES   32
+#define KIT_LOOT_MAX_ENTRIES  16
 #define KIT_INV_BASE_SLOTS    8
 #define KIT_INV_MAX_SLOTS     20
 #define KIT_WORN_SLOTS        5
 #define KIT_HOTBAR_SLOTS      5
+#define KIT_EQUIP_SLOTS       4
 #define KIT_ITEM_VITAL_SLOTS  8
+
+#define KIT_EQUIP_NONE        0
+#define KIT_EQUIP_MELEE       1
+#define KIT_EQUIP_SIDEARM     2
+#define KIT_EQUIP_PRIMARY     3
+#define KIT_EQUIP_UTILITY     4
 
 #define KIT_CAT_NONE          0
 #define KIT_CAT_TOOL          1
@@ -72,7 +82,8 @@
 #define KIT_FIRE_INVALID      4
 
 #define KIT_INV_BLOB_MAGIC    0x4B494E56
-#define KIT_INV_BLOB_VER      1
+#define KIT_INV_BLOB_VER      2
+#define KIT_INV_BLOB_VER_V1   1
 
 namespace sea
 {
@@ -94,7 +105,8 @@ struct item_def_t
     f32 noise_rad;
     f32 wear_per_use;
     u8  jam_thresh_pct;
-    u8  _pad0[3];
+    u8  equip_slot;     /* 0=none, 1=MELEE, 2=SIDEARM, 3=PRIMARY, 4=UTILITY */
+    u8  _pad0[2];
     f32 jam_max_prob;
     f32 vital_delta[KIT_ITEM_VITAL_SLOTS];
     u32 buff_tag;
@@ -139,12 +151,35 @@ struct recipe_def_t
     u8          _pad;
 };
 
+struct loot_entry_t
+{
+    u32 def_id;
+    u16 min_count;
+    u16 max_count;
+    f32 weight;
+    u8  min_cond;
+    u8  max_cond;
+    u16 _pad;
+};
+
+struct loot_table_t
+{
+    u32          id;
+    u8           name[32];
+    u32          min_rolls;
+    u32          max_rolls;
+    loot_entry_t entries[KIT_LOOT_MAX_ENTRIES];
+    u32          entry_count;
+};
+
 struct item_db_t
 {
     item_def_t   defs[KIT_ITEM_MAX_DEFS];
     u32          def_count;
     recipe_def_t recipes[KIT_RECIPE_MAX_DEFS];
     u32          recipe_count;
+    loot_table_t loot_tables[KIT_LOOT_MAX_TABLES];
+    u32          loot_table_count;
 };
 
 struct kit_inv_t
@@ -155,6 +190,8 @@ struct kit_inv_t
     item_inst_t worn[KIT_WORN_SLOTS];
     i32         hotbar[KIT_HOTBAR_SLOTS];
     i32         selected_hotbar;
+    item_inst_t equip[KIT_EQUIP_SLOTS];
+    i32         selected_equip; /* -1 = Empty Hands, 0..3 = Melee/Sidearm/Primary/Utility */
 };
 
 struct _kit_inv_blob_hdr_t
@@ -363,6 +400,7 @@ void kit_inv_init(kit_inv_t *inv, u32 base_slots = KIT_INV_BASE_SLOTS)
     inv->base_slots      = base_slots;
     inv->active_slots    = base_slots;
     inv->selected_hotbar = 0;
+    inv->selected_equip  = -1;
     for (u32 i = 0; i < KIT_HOTBAR_SLOTS; i++)
     {
         inv->hotbar[i] = -1;
@@ -410,6 +448,31 @@ u32 kit_inv_count_item(kit_inv_t *inv, u32 def_id)
         if (inv->grid[i].def_id == def_id)
         {
             total = total + (u32)inv->grid[i].count;
+        }
+    }
+    return total;
+}
+
+//# Count total units of def_id across backpack grid, dedicated active equip slots, and worn gear.
+u32 kit_inv_count_all(kit_inv_t *inv, u32 def_id)
+{
+    if (!inv || def_id == 0)
+    {
+        return 0;
+    }
+    u32 total = kit_inv_count_item(inv, def_id);
+    for (u32 i = 0; i < KIT_EQUIP_SLOTS; i++)
+    {
+        if (inv->equip[i].def_id == def_id)
+        {
+            total = total + (u32)inv->equip[i].count;
+        }
+    }
+    for (u32 i = 0; i < KIT_WORN_SLOTS; i++)
+    {
+        if (inv->worn[i].def_id == def_id)
+        {
+            total = total + (u32)inv->worn[i].count;
         }
     }
     return total;
@@ -758,6 +821,289 @@ item_inst_t *kit_inv_get_hotbar_item(kit_inv_t *inv, u32 hb_idx)
     return &inv->grid[slot];
 }
 
+/* ---- Dedicated Active Loadout Equip Slots (0 Backpack Space!) ---- */
+
+//# Resolve default 0-based active equip slot index (0=Melee, 1=Sidearm, 2=Primary, 3=Utility, -1=none).
+i32 kit_item_equip_idx(item_def_t *def)
+{
+    if (!def)
+    {
+        return -1;
+    }
+    if (def->equip_slot >= 1 && def->equip_slot <= KIT_EQUIP_SLOTS)
+    {
+        return (i32)(def->equip_slot - 1);
+    }
+    if (def->category == KIT_CAT_MELEE)
+    {
+        return 0;
+    }
+    if (def->category == KIT_CAT_FIREARM)
+    {
+        return 1;
+    }
+    if (def->category == KIT_CAT_TOOL && def->wear_slot == 0)
+    {
+        return 3;
+    }
+    return -1;
+}
+
+//# Move item from backpack grid[slot_idx] into its dedicated active Equip slot (taking 0 backpack slots).
+bool kit_inv_equip_from_grid(item_db_t *db, kit_inv_t *inv, u32 slot_idx, i32 force_eq_idx = -1)
+{
+    if (!db || !inv || slot_idx >= inv->active_slots)
+    {
+        return false;
+    }
+    item_inst_t cand = inv->grid[slot_idx];
+    if (cand.def_id == 0 || cand.count == 0)
+    {
+        return false;
+    }
+    item_def_t *def = item_db_find(db, cand.def_id);
+    if (!def)
+    {
+        return false;
+    }
+    i32 eq_idx = (force_eq_idx >= 0 && force_eq_idx < KIT_EQUIP_SLOTS)
+               ? force_eq_idx : kit_item_equip_idx(def);
+    if (eq_idx < 0 || eq_idx >= KIT_EQUIP_SLOTS)
+    {
+        return false;
+    }
+
+    item_inst_t prev = inv->equip[eq_idx];
+    /* Merge identical stackable utility items straight into the equip slot */
+    if (prev.def_id == cand.def_id && def->max_stack > 1 && prev.cond_pct == cand.cond_pct)
+    {
+        u32 space = (u32)def->max_stack - (u32)prev.count;
+        if (space > 0)
+        {
+            u32 take = ((u32)cand.count < space) ? (u32)cand.count : space;
+            inv->equip[eq_idx].count = (u16)((u32)prev.count + take);
+            kit_inv_remove_slot(inv, slot_idx, take);
+            inv->selected_equip = eq_idx;
+            return true;
+        }
+    }
+
+    inv->equip[eq_idx] = cand;
+    inv->grid[slot_idx] = prev;
+    if (prev.def_id == 0)
+    {
+        for (u32 h = 0; h < KIT_HOTBAR_SLOTS; h++)
+        {
+            if (inv->hotbar[h] == (i32)slot_idx)
+            {
+                inv->hotbar[h] = -1;
+            }
+        }
+    }
+    inv->selected_equip = eq_idx;
+    return true;
+}
+
+//# Move an active Equip slot (0..3) back into the backpack grid if space permits.
+bool kit_inv_unequip_to_grid(item_db_t *db, kit_inv_t *inv, u32 eq_idx)
+{
+    if (!db || !inv || eq_idx >= KIT_EQUIP_SLOTS)
+    {
+        return false;
+    }
+    item_inst_t cur = inv->equip[eq_idx];
+    if (cur.def_id == 0 || cur.count == 0)
+    {
+        return false;
+    }
+    /* Prefer merging into an existing stack if stackable */
+    item_def_t *def = item_db_find(db, cur.def_id);
+    if (def && def->max_stack > 1)
+    {
+        for (u32 i = 0; i < inv->active_slots; i++)
+        {
+            item_inst_t *g = &inv->grid[i];
+            if (g->def_id == cur.def_id && g->cond_pct == cur.cond_pct &&
+                (u32)g->count + (u32)cur.count <= (u32)def->max_stack)
+            {
+                g->count = (u16)((u32)g->count + (u32)cur.count);
+                c::memset((u8 *)&inv->equip[eq_idx], 0, sizeof(item_inst_t));
+                if (inv->selected_equip == (i32)eq_idx)
+                {
+                    inv->selected_equip = -1;
+                }
+                return true;
+            }
+        }
+    }
+    for (u32 i = 0; i < inv->active_slots; i++)
+    {
+        if (inv->grid[i].def_id == 0 || inv->grid[i].count == 0)
+        {
+            inv->grid[i] = cur;
+            c::memset((u8 *)&inv->equip[eq_idx], 0, sizeof(item_inst_t));
+            if (inv->selected_equip == (i32)eq_idx)
+            {
+                inv->selected_equip = -1;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+//# Auto-equip a picked-up item directly into an EMPTY worn or active Equip slot (0 backpack space!).
+//# Returns true if placed directly into worn/equip (else caller should add to backpack grid).
+bool kit_inv_equip_direct(item_db_t *db, kit_inv_t *inv, u32 def_id, u32 count,
+                          u8 cond_pct = 100, u16 power_pct = 100, bool auto_select = true)
+{
+    if (!db || !inv || def_id == 0 || count == 0)
+    {
+        return false;
+    }
+    item_def_t *def = item_db_find(db, def_id);
+    if (!def)
+    {
+        return false;
+    }
+    if (cond_pct > 100)  { cond_pct = 100; }
+    if (power_pct > 100) { power_pct = 100; }
+
+    /* 1. Empty worn gear slot (Light / Pack / Torso / Comm / Nav) */
+    if (def->wear_slot >= 1 && def->wear_slot <= KIT_WORN_SLOTS && count == 1)
+    {
+        u32 widx = (u32)(def->wear_slot - 1);
+        if (inv->worn[widx].def_id == 0)
+        {
+            c::memset((u8 *)&inv->worn[widx], 0, sizeof(item_inst_t));
+            inv->worn[widx].def_id    = def_id;
+            inv->worn[widx].count     = 1;
+            inv->worn[widx].cond_pct  = cond_pct;
+            inv->worn[widx].power_pct = power_pct;
+            _kit_recalc_slots(db, inv);
+            return true;
+        }
+    }
+
+    /* 2. Empty active weapon / utility loadout slot (or stack merge into Utility) */
+    i32 eq_idx = kit_item_equip_idx(def);
+    if (eq_idx >= 0 && eq_idx < KIT_EQUIP_SLOTS)
+    {
+        item_inst_t *es = &inv->equip[eq_idx];
+        u32 max_stk = (def->max_stack > 0) ? (u32)def->max_stack : 1;
+        if (es->def_id == 0 && count <= max_stk)
+        {
+            c::memset((u8 *)es, 0, sizeof(item_inst_t));
+            es->def_id       = def_id;
+            es->count        = (u16)count;
+            es->cond_pct     = cond_pct;
+            es->loaded_grade = def->ammo_grade;
+            es->power_pct    = power_pct;
+            if (auto_select && inv->selected_equip < 0)
+            {
+                inv->selected_equip = eq_idx;
+            }
+            return true;
+        }
+        if (es->def_id == def_id && max_stk > 1 && es->cond_pct == cond_pct &&
+            (u32)es->count + count <= max_stk)
+        {
+            es->count = (u16)((u32)es->count + count);
+            return true;
+        }
+    }
+    return false;
+}
+
+//# Return pointer to dedicated Equip slot eq_idx (0..3), or null if empty/invalid.
+item_inst_t *kit_inv_get_equipped(kit_inv_t *inv, i32 eq_idx)
+{
+    if (!inv || eq_idx < 0 || eq_idx >= KIT_EQUIP_SLOTS)
+    {
+        return (item_inst_t *)(0);
+    }
+    if (inv->equip[eq_idx].def_id == 0 || inv->equip[eq_idx].count == 0)
+    {
+        return (item_inst_t *)(0);
+    }
+    return &inv->equip[eq_idx];
+}
+
+//# Return currently held item pointer (null when selected_equip == -1 Empty Hands).
+item_inst_t *kit_inv_active_item(kit_inv_t *inv)
+{
+    if (!inv || inv->selected_equip < 0 || inv->selected_equip >= KIT_EQUIP_SLOTS)
+    {
+        return (item_inst_t *)(0);
+    }
+    return kit_inv_get_equipped(inv, inv->selected_equip);
+}
+
+//# Remove count units from a dedicated Equip slot (0..3); resets selected_equip to Hands if emptied.
+bool kit_inv_remove_equip(kit_inv_t *inv, u32 eq_idx, u32 count)
+{
+    if (!inv || eq_idx >= KIT_EQUIP_SLOTS || count == 0)
+    {
+        return false;
+    }
+    item_inst_t *s = &inv->equip[eq_idx];
+    if (s->def_id == 0 || (u32)s->count < count)
+    {
+        return false;
+    }
+    s->count = (u16)((u32)s->count - count);
+    if (s->count == 0)
+    {
+        c::memset((u8 *)s, 0, sizeof(item_inst_t));
+        if (inv->selected_equip == (i32)eq_idx)
+        {
+            inv->selected_equip = -1;
+        }
+    }
+    return true;
+}
+
+//# Cycle selected_equip smoothly across Empty Hands (-1) and all occupied Equip slots (0..3).
+i32 kit_inv_cycle_equip(kit_inv_t *inv, i32 dir = 1)
+{
+    if (!inv)
+    {
+        return -1;
+    }
+    i32 opts[KIT_EQUIP_SLOTS + 1];
+    i32 ocnt = 0;
+    opts[ocnt++] = -1; /* Hands always selectable */
+    for (i32 i = 0; i < KIT_EQUIP_SLOTS; i++)
+    {
+        if (inv->equip[i].def_id != 0 && inv->equip[i].count > 0)
+        {
+            opts[ocnt++] = i;
+        }
+    }
+    if (ocnt <= 1)
+    {
+        inv->selected_equip = -1;
+        return -1;
+    }
+    i32 cur_pos = 0;
+    for (i32 k = 0; k < ocnt; k++)
+    {
+        if (opts[k] == inv->selected_equip)
+        {
+            cur_pos = k;
+            break;
+        }
+    }
+    i32 step = (dir < 0) ? -1 : 1;
+    i32 nxt  = (cur_pos + step) % ocnt;
+    if (nxt < 0)
+    {
+        nxt = nxt + ocnt;
+    }
+    inv->selected_equip = opts[nxt];
+    return inv->selected_equip;
+}
+
 /* ---- Condition, Firearms, Ammo Grades & Jams ---- */
 
 //# Compute jam probability in [0.0, 1.0] from condition % and the item's jam curve.
@@ -873,17 +1219,11 @@ bool kit_firearm_clear_jam(item_inst_t *inst)
     return true;
 }
 
-//# Reload firearm at weapon_slot from grid; swaps ammo grade cleanly if preferred_grade differs.
-//# Pass preferred_grade = KIT_GRADE_ANY (255) to top up with current or first matching ammo.
-u32 kit_firearm_reload(item_db_t *db, kit_inv_t *inv, u32 weapon_slot,
-                       u8 preferred_grade = KIT_GRADE_ANY)
+//# Reload any firearm instance (equipped or in grid) from backpack ammo; swaps grade cleanly if requested.
+u32 kit_firearm_reload_inst(item_db_t *db, kit_inv_t *inv, item_inst_t *wpn,
+                            u8 preferred_grade = KIT_GRADE_ANY)
 {
-    if (!db || !inv || weapon_slot >= inv->active_slots)
-    {
-        return 0;
-    }
-    item_inst_t *wpn = &inv->grid[weapon_slot];
-    if (wpn->def_id == 0)
+    if (!db || !inv || !wpn || wpn->def_id == 0)
     {
         return 0;
     }
@@ -922,7 +1262,6 @@ u32 kit_firearm_reload(item_db_t *db, kit_inv_t *inv, u32 weapon_slot,
         return 0;
     }
 
-    /* Verify inventory actually has at least 1 round of want_grade before unloading */
     if (preferred_grade == KIT_GRADE_ANY && wpn->loaded_ammo >= wdef->mag_cap)
     {
         return 0;
@@ -941,7 +1280,6 @@ u32 kit_firearm_reload(item_db_t *db, kit_inv_t *inv, u32 weapon_slot,
             }
         }
     }
-    /* When KIT_GRADE_ANY had 0 reserve in loaded_grade, fall back to any available matching caliber grade */
     if (avail_def_id == 0 && preferred_grade == KIT_GRADE_ANY)
     {
         for (u32 i = 0; i < inv->active_slots; i++)
@@ -963,7 +1301,6 @@ u32 kit_firearm_reload(item_db_t *db, kit_inv_t *inv, u32 weapon_slot,
         return 0;
     }
 
-    /* If switching grades, unload existing chambered/magazine rounds back into grid */
     if (wpn->loaded_ammo > 0 && wpn->loaded_grade != want_grade)
     {
         u32 old_ammo_def = 0;
@@ -982,7 +1319,6 @@ u32 kit_firearm_reload(item_db_t *db, kit_inv_t *inv, u32 weapon_slot,
             u32 returned = kit_inv_add(db, inv, old_ammo_def, (u32)wpn->loaded_ammo, 100, 100);
             if (returned < (u32)wpn->loaded_ammo)
             {
-                /* Not enough room to return old rounds; roll back partial add */
                 if (returned > 0)
                 {
                     kit_inv_remove(inv, old_ammo_def, returned);
@@ -1007,6 +1343,18 @@ u32 kit_firearm_reload(item_db_t *db, kit_inv_t *inv, u32 weapon_slot,
         wpn->loaded_grade = want_grade;
     }
     return taken;
+}
+
+//# Reload firearm at weapon_slot from grid; swaps ammo grade cleanly if preferred_grade differs.
+//# Pass preferred_grade = KIT_GRADE_ANY (255) to top up with current or first matching ammo.
+u32 kit_firearm_reload(item_db_t *db, kit_inv_t *inv, u32 weapon_slot,
+                       u8 preferred_grade = KIT_GRADE_ANY)
+{
+    if (!db || !inv || weapon_slot >= inv->active_slots)
+    {
+        return 0;
+    }
+    return kit_firearm_reload_inst(db, inv, &inv->grid[weapon_slot], preferred_grade);
 }
 
 /* ---- Tiered Crafting & In-Place Repair Recipes ---- */
@@ -1037,14 +1385,22 @@ bool kit_can_craft(item_db_t *db, kit_inv_t *inv, u32 recipe_id,
         }
     }
 
-    /* Repair / maintenance recipe targeting an existing grid item */
+    /* Repair / maintenance recipe targeting an existing grid item (0..active_slots-1) or equip slot (-2..-5) */
     if (rec->target_def_id != 0 || rec->target_category != KIT_CAT_NONE)
     {
-        if (target_slot < 0 || target_slot >= (i32)inv->active_slots)
+        item_inst_t *tgt = (item_inst_t *)(0);
+        if (target_slot >= 0 && target_slot < (i32)inv->active_slots)
+        {
+            tgt = &inv->grid[target_slot];
+        }
+        else if (target_slot <= -2 && target_slot >= -(1 + KIT_EQUIP_SLOTS))
+        {
+            tgt = &inv->equip[-(target_slot + 2)];
+        }
+        if (!tgt)
         {
             return false;
         }
-        item_inst_t *tgt = &inv->grid[target_slot];
         if (tgt->def_id == 0 || tgt->count == 0)
         {
             return false;
@@ -1107,7 +1463,7 @@ bool kit_craft(item_db_t *db, kit_inv_t *inv, u32 recipe_id,
 
     if (rec->target_def_id != 0 || rec->target_category != KIT_CAT_NONE)
     {
-        item_inst_t *tgt = &inv->grid[target_slot];
+        item_inst_t *tgt = (target_slot >= 0) ? &inv->grid[target_slot] : &inv->equip[-(target_slot + 2)];
         kit_item_repair(tgt, (u32)rec->repair_cond_delta, (u32)rec->max_cond_out);
         tgt->jammed = 0;
         return true;
@@ -1158,18 +1514,31 @@ bool kit_inv_load_blob(item_db_t *db, kit_inv_t *inv, save_doc_t *doc, u8 *blob_
     u8 *raw = save_get_blob(doc, blob_name, &bsz);
     u32 hdr_sz = (u32)sizeof(_kit_inv_blob_hdr_t);
     u32 pay_sz = (u32)sizeof(kit_inv_t);
-    if (!raw || bsz != hdr_sz + pay_sz)
+    u32 v1_sz  = pay_sz - ((u32)sizeof(item_inst_t) * KIT_EQUIP_SLOTS + 4);
+    if (!raw || bsz < hdr_sz + v1_sz)
     {
         return false;
     }
     _kit_inv_blob_hdr_t hdr;
     c::memcpy((u8 *)&hdr, raw, (u64)hdr_sz);
-    if (hdr.magic != KIT_INV_BLOB_MAGIC || hdr.version != KIT_INV_BLOB_VER ||
-        hdr.payload_size != pay_sz)
+    if (hdr.magic != KIT_INV_BLOB_MAGIC)
     {
         return false;
     }
-    c::memcpy((u8 *)inv, raw + hdr_sz, (u64)pay_sz);
+    if (hdr.version == KIT_INV_BLOB_VER && hdr.payload_size == pay_sz && bsz == hdr_sz + pay_sz)
+    {
+        c::memcpy((u8 *)inv, raw + hdr_sz, (u64)pay_sz);
+    }
+    else if (hdr.version == KIT_INV_BLOB_VER_V1 && hdr.payload_size == v1_sz && bsz == hdr_sz + v1_sz)
+    {
+        c::memset((u8 *)inv, 0, (u64)pay_sz);
+        c::memcpy((u8 *)inv, raw + hdr_sz, (u64)v1_sz);
+        inv->selected_equip = -1;
+    }
+    else
+    {
+        return false;
+    }
     if (inv->base_slots == 0 || inv->base_slots > KIT_INV_MAX_SLOTS)
     {
         inv->base_slots = KIT_INV_BASE_SLOTS;
@@ -1177,6 +1546,10 @@ bool kit_inv_load_blob(item_db_t *db, kit_inv_t *inv, save_doc_t *doc, u8 *blob_
     if (inv->selected_hotbar < 0 || inv->selected_hotbar >= KIT_HOTBAR_SLOTS)
     {
         inv->selected_hotbar = 0;
+    }
+    if (inv->selected_equip < -1 || inv->selected_equip >= KIT_EQUIP_SLOTS)
+    {
+        inv->selected_equip = -1;
     }
     for (u32 h = 0; h < KIT_HOTBAR_SLOTS; h++)
     {
@@ -1187,6 +1560,416 @@ bool kit_inv_load_blob(item_db_t *db, kit_inv_t *inv, save_doc_t *doc, u8 *blob_
     }
     _kit_recalc_slots(db, inv);
     return true;
+}
+
+/* ---- Data-Driven Loot Tables ---- */
+
+//# Register or overwrite a loot_table_t by id; returns true on success.
+bool item_db_register_loot_table(item_db_t *db, loot_table_t *lt)
+{
+    if (!db || !lt || lt->id == 0)
+    {
+        return false;
+    }
+    loot_table_t clean = *lt;
+    if (clean.entry_count > KIT_LOOT_MAX_ENTRIES)
+    {
+        clean.entry_count = KIT_LOOT_MAX_ENTRIES;
+    }
+    if (clean.min_rolls == 0)
+    {
+        clean.min_rolls = 1;
+    }
+    if (clean.max_rolls < clean.min_rolls)
+    {
+        clean.max_rolls = clean.min_rolls;
+    }
+    if (clean.name[0] == 0)
+    {
+        _copy_str_n(&clean.name[0], 32, "Loot");
+    }
+    for (u32 i = 0; i < db->loot_table_count; i++)
+    {
+        if (db->loot_tables[i].id == clean.id)
+        {
+            db->loot_tables[i] = clean;
+            return true;
+        }
+    }
+    if (db->loot_table_count >= KIT_LOOT_MAX_TABLES)
+    {
+        return false;
+    }
+    db->loot_tables[db->loot_table_count++] = clean;
+    return true;
+}
+
+//# Find a registered loot_table_t by id, or null if absent.
+loot_table_t *item_db_find_loot_table(item_db_t *db, u32 table_id)
+{
+    if (!db || table_id == 0)
+    {
+        return (loot_table_t *)(0);
+    }
+    for (u32 i = 0; i < db->loot_table_count; i++)
+    {
+        if (db->loot_tables[i].id == table_id)
+        {
+            return &db->loot_tables[i];
+        }
+    }
+    return (loot_table_t *)(0);
+}
+
+//# Find a registered loot_table_t by name, or null if absent.
+loot_table_t *item_db_find_loot_table_by_name(item_db_t *db, u8 *name)
+{
+    if (!db || !name || name[0] == 0)
+    {
+        return (loot_table_t *)(0);
+    }
+    for (u32 i = 0; i < db->loot_table_count; i++)
+    {
+        if (c::strcmp(&db->loot_tables[i].name[0], name) == 0)
+        {
+            return &db->loot_tables[i];
+        }
+    }
+    return (loot_table_t *)(0);
+}
+
+//# Roll one weighted entry from loot table table_id using deterministic rng_t.
+bool item_db_roll_loot(item_db_t *db, u32 table_id, rng_t *rng,
+                       u32 *out_def_id, u32 *out_count, u8 *out_cond)
+{
+    loot_table_t *lt = item_db_find_loot_table(db, table_id);
+    if (!lt || lt->entry_count == 0 || !rng)
+    {
+        return false;
+    }
+    f32 wsum = 0.0f;
+    for (u32 i = 0; i < lt->entry_count; i++)
+    {
+        if (lt->entries[i].weight > 0.0f)
+        {
+            wsum = wsum + lt->entries[i].weight;
+        }
+    }
+    if (wsum <= 0.0f)
+    {
+        return false;
+    }
+    f32 pick = rng_f32(rng) * wsum;
+    f32 acc  = 0.0f;
+    u32 chosen = 0;
+    for (u32 i = 0; i < lt->entry_count; i++)
+    {
+        if (lt->entries[i].weight <= 0.0f)
+        {
+            continue;
+        }
+        acc = acc + lt->entries[i].weight;
+        chosen = i;
+        if (pick <= acc)
+        {
+            break;
+        }
+    }
+    loot_entry_t *e = &lt->entries[chosen];
+    u32 mn = (e->min_count > 0) ? (u32)e->min_count : 1;
+    u32 mx = (e->max_count >= mn) ? (u32)e->max_count : mn;
+    u32 cnt = (mx > mn) ? (mn + (rng_u32(rng) % (mx - mn + 1))) : mn;
+    u32 cmn = (e->min_cond > 0) ? (u32)e->min_cond : 100;
+    u32 cmx = (e->max_cond >= cmn) ? (u32)e->max_cond : cmn;
+    if (cmx > 100) { cmx = 100; }
+    if (cmn > cmx) { cmn = cmx; }
+    u32 cnd = (cmx > cmn) ? (cmn + (rng_u32(rng) % (cmx - cmn + 1))) : cmn;
+    if (out_def_id) { *out_def_id = e->def_id; }
+    if (out_count)  { *out_count  = cnt; }
+    if (out_cond)   { *out_cond   = (u8)cnd; }
+    return true;
+}
+
+/* ---- Canonical JSON Load / Save ---- */
+
+//# Serialize all items, recipes, and loot tables in item_db_t into json::writer_t.
+bool item_db_serialize_json(item_db_t *db, json::writer_t *w)
+{
+    if (!db || !w)
+    {
+        return false;
+    }
+    json::w_obj_begin(w);
+    json::w_kv_u64(w, "version", 1);
+
+    json::w_key(w, "items");
+    json::w_arr_begin(w);
+    for (u32 i = 0; i < db->def_count; i++)
+    {
+        item_def_t *d = &db->defs[i];
+        json::w_obj_begin(w);
+        json::w_kv_u64(w, "id", (u64)d->id);
+        json::w_kv_str(w, "name", &d->name[0]);
+        json::w_kv_u64(w, "category", (u64)d->category);
+        json::w_kv_u64(w, "flags", (u64)d->flags);
+        json::w_kv_u64(w, "max_stack", (u64)d->max_stack);
+        json::w_kv_u64(w, "wear_slot", (u64)d->wear_slot);
+        json::w_kv_u64(w, "pack_bonus_slots", (u64)d->pack_bonus_slots);
+        json::w_kv_u64(w, "ammo_type", (u64)d->ammo_type);
+        json::w_kv_u64(w, "ammo_grade", (u64)d->ammo_grade);
+        json::w_kv_u64(w, "mag_cap", (u64)d->mag_cap);
+        json::w_kv_f32(w, "dmg", d->dmg);
+        json::w_kv_f32(w, "armor", d->armor);
+        json::w_kv_f32(w, "noise_rad", d->noise_rad);
+        json::w_kv_f32(w, "wear_per_use", d->wear_per_use);
+        json::w_kv_u64(w, "jam_thresh_pct", (u64)d->jam_thresh_pct);
+        json::w_kv_u64(w, "equip_slot", (u64)d->equip_slot);
+        json::w_kv_f32(w, "jam_max_prob", d->jam_max_prob);
+        json::w_kv_f32_arr(w, "vital_delta", &d->vital_delta[0], KIT_ITEM_VITAL_SLOTS);
+        json::w_kv_u64(w, "buff_tag", (u64)d->buff_tag);
+        json::w_kv_f32(w, "buff_dur_sec", d->buff_dur_sec);
+        json::w_kv_u64(w, "cure_status_mask", (u64)d->cure_status_mask);
+        json::w_obj_end(w);
+    }
+    json::w_arr_end(w);
+
+    json::w_key(w, "recipes");
+    json::w_arr_begin(w);
+    for (u32 i = 0; i < db->recipe_count; i++)
+    {
+        recipe_def_t *r = &db->recipes[i];
+        json::w_obj_begin(w);
+        json::w_kv_u64(w, "id", (u64)r->id);
+        json::w_kv_str(w, "name", &r->name[0]);
+        json::w_kv_u64(w, "station_tier", (u64)r->station_tier);
+        json::w_key(w, "inputs");
+        json::w_arr_begin(w);
+        for (u32 j = 0; j < r->input_count && j < KIT_RECIPE_MAX_IN; j++)
+        {
+            json::w_obj_begin(w);
+            json::w_kv_u64(w, "def_id", (u64)r->inputs[j].def_id);
+            json::w_kv_u64(w, "count", (u64)r->inputs[j].count);
+            json::w_obj_end(w);
+        }
+        json::w_arr_end(w);
+        json::w_kv_u64(w, "target_def_id", (u64)r->target_def_id);
+        json::w_kv_u64(w, "target_category", (u64)r->target_category);
+        json::w_kv_u64(w, "min_cond_req", (u64)r->min_cond_req);
+        json::w_kv_u64(w, "max_cond_req", (u64)r->max_cond_req);
+        json::w_kv_u64(w, "repair_cond_delta", (u64)r->repair_cond_delta);
+        json::w_kv_u64(w, "max_cond_out", (u64)r->max_cond_out);
+        json::w_kv_u64(w, "out_def_id", (u64)r->out_def_id);
+        json::w_kv_u64(w, "out_count", (u64)r->out_count);
+        json::w_kv_u64(w, "out_cond_pct", (u64)r->out_cond_pct);
+        json::w_obj_end(w);
+    }
+    json::w_arr_end(w);
+
+    json::w_key(w, "loot_tables");
+    json::w_arr_begin(w);
+    for (u32 i = 0; i < db->loot_table_count; i++)
+    {
+        loot_table_t *lt = &db->loot_tables[i];
+        json::w_obj_begin(w);
+        json::w_kv_u64(w, "id", (u64)lt->id);
+        json::w_kv_str(w, "name", &lt->name[0]);
+        json::w_kv_u64(w, "min_rolls", (u64)lt->min_rolls);
+        json::w_kv_u64(w, "max_rolls", (u64)lt->max_rolls);
+        json::w_key(w, "entries");
+        json::w_arr_begin(w);
+        for (u32 j = 0; j < lt->entry_count && j < KIT_LOOT_MAX_ENTRIES; j++)
+        {
+            loot_entry_t *e = &lt->entries[j];
+            json::w_obj_begin(w);
+            json::w_kv_u64(w, "def_id", (u64)e->def_id);
+            json::w_kv_u64(w, "min_count", (u64)e->min_count);
+            json::w_kv_u64(w, "max_count", (u64)e->max_count);
+            json::w_kv_f32(w, "weight", e->weight);
+            json::w_kv_u64(w, "min_cond", (u64)e->min_cond);
+            json::w_kv_u64(w, "max_cond", (u64)e->max_cond);
+            json::w_obj_end(w);
+        }
+        json::w_arr_end(w);
+        json::w_obj_end(w);
+    }
+    json::w_arr_end(w);
+
+    json::w_obj_end(w);
+    return !w->oom;
+}
+
+//# Save item_db_t as pretty JSON atomically to FPFS.
+bool item_db_save_json_fpfs(item_db_t *db, u8 *fpfs_path)
+{
+    json::writer_t w;
+    if (!json::w_init(&w, 8192, true))
+    {
+        return false;
+    }
+    bool ok = item_db_serialize_json(db, &w) && json::w_save_fpfs(&w, fpfs_path);
+    json::w_free(&w);
+    return ok;
+}
+
+//# Deserialize items, recipes, and loot tables from JSON text into item_db_t.
+bool item_db_deserialize_json(item_db_t *db, u8 *text, u32 len)
+{
+    if (!db || !text || len < 2)
+    {
+        return false;
+    }
+    json::doc_t doc;
+    if (!json::parse(&doc, text, len))
+    {
+        return false;
+    }
+    i32 root = doc.root;
+    if (root < 0 || doc.nodes[root].type != JSON_OBJECT)
+    {
+        json::free(&doc);
+        return false;
+    }
+
+    item_db_init(db);
+
+    i32 nitems = json::obj_get(&doc, root, "items");
+    u32 icnt = json::arr_len(&doc, nitems);
+    for (u32 i = 0; i < icnt; i++)
+    {
+        i32 o = json::arr_get(&doc, nitems, i);
+        item_def_t d;
+        c::memset((u8 *)&d, 0, sizeof(item_def_t));
+        d.id               = json::as_u32(&doc, json::obj_get(&doc, o, "id"), 0);
+        json::copy_str(&doc, json::obj_get(&doc, o, "name"), &d.name[0], 32, "Item");
+        d.category         = json::as_u32(&doc, json::obj_get(&doc, o, "category"), 0);
+        d.flags            = json::as_u32(&doc, json::obj_get(&doc, o, "flags"), 0);
+        d.max_stack        = (u16)json::as_u32(&doc, json::obj_get(&doc, o, "max_stack"), 1);
+        d.wear_slot        = (u8)json::as_u32(&doc, json::obj_get(&doc, o, "wear_slot"), 0);
+        d.pack_bonus_slots = (u8)json::as_u32(&doc, json::obj_get(&doc, o, "pack_bonus_slots"), 0);
+        d.ammo_type        = (u8)json::as_u32(&doc, json::obj_get(&doc, o, "ammo_type"), 0);
+        d.ammo_grade       = (u8)json::as_u32(&doc, json::obj_get(&doc, o, "ammo_grade"), 0);
+        d.mag_cap          = (u16)json::as_u32(&doc, json::obj_get(&doc, o, "mag_cap"), 0);
+        d.dmg              = json::as_f32(&doc, json::obj_get(&doc, o, "dmg"), 0.0f);
+        d.armor            = json::as_f32(&doc, json::obj_get(&doc, o, "armor"), 0.0f);
+        d.noise_rad        = json::as_f32(&doc, json::obj_get(&doc, o, "noise_rad"), 0.0f);
+        d.wear_per_use     = json::as_f32(&doc, json::obj_get(&doc, o, "wear_per_use"), 0.0f);
+        d.jam_thresh_pct   = (u8)json::as_u32(&doc, json::obj_get(&doc, o, "jam_thresh_pct"), 0);
+        d.equip_slot       = (u8)json::as_u32(&doc, json::obj_get(&doc, o, "equip_slot"), 0);
+        d.jam_max_prob     = json::as_f32(&doc, json::obj_get(&doc, o, "jam_max_prob"), 0.0f);
+        i32 nvd            = json::obj_get(&doc, o, "vital_delta");
+        if (nvd >= 0)
+        {
+            u32 vlen = json::arr_len(&doc, nvd);
+            if (vlen > KIT_ITEM_VITAL_SLOTS) { vlen = KIT_ITEM_VITAL_SLOTS; }
+            if (vlen > 0)
+            {
+                json::read_f32_arr(&doc, nvd, &d.vital_delta[0], vlen);
+            }
+        }
+        d.buff_tag         = json::as_u32(&doc, json::obj_get(&doc, o, "buff_tag"), 0);
+        d.buff_dur_sec     = json::as_f32(&doc, json::obj_get(&doc, o, "buff_dur_sec"), 0.0f);
+        d.cure_status_mask = json::as_u32(&doc, json::obj_get(&doc, o, "cure_status_mask"), 0);
+        if (d.id != 0)
+        {
+            item_db_register(db, &d);
+        }
+    }
+
+    i32 nrecs = json::obj_get(&doc, root, "recipes");
+    u32 rcnt = json::arr_len(&doc, nrecs);
+    for (u32 i = 0; i < rcnt; i++)
+    {
+        i32 o = json::arr_get(&doc, nrecs, i);
+        recipe_def_t r;
+        c::memset((u8 *)&r, 0, sizeof(recipe_def_t));
+        r.id                = json::as_u32(&doc, json::obj_get(&doc, o, "id"), 0);
+        json::copy_str(&doc, json::obj_get(&doc, o, "name"), &r.name[0], 32, "Recipe");
+        r.station_tier      = json::as_u32(&doc, json::obj_get(&doc, o, "station_tier"), 0);
+        i32 nin             = json::obj_get(&doc, o, "inputs");
+        u32 inc             = json::arr_len(&doc, nin);
+        for (u32 j = 0; j < inc && j < KIT_RECIPE_MAX_IN; j++)
+        {
+            i32 io = json::arr_get(&doc, nin, j);
+            r.inputs[r.input_count].def_id = json::as_u32(&doc, json::obj_get(&doc, io, "def_id"), 0);
+            r.inputs[r.input_count].count  = (u16)json::as_u32(&doc, json::obj_get(&doc, io, "count"), 1);
+            r.input_count++;
+        }
+        r.target_def_id     = json::as_u32(&doc, json::obj_get(&doc, o, "target_def_id"), 0);
+        r.target_category   = json::as_u32(&doc, json::obj_get(&doc, o, "target_category"), 0);
+        r.min_cond_req      = (u8)json::as_u32(&doc, json::obj_get(&doc, o, "min_cond_req"), 0);
+        r.max_cond_req      = (u8)json::as_u32(&doc, json::obj_get(&doc, o, "max_cond_req"), 100);
+        r.repair_cond_delta = (u8)json::as_u32(&doc, json::obj_get(&doc, o, "repair_cond_delta"), 0);
+        r.max_cond_out      = (u8)json::as_u32(&doc, json::obj_get(&doc, o, "max_cond_out"), 100);
+        r.out_def_id        = json::as_u32(&doc, json::obj_get(&doc, o, "out_def_id"), 0);
+        r.out_count         = (u16)json::as_u32(&doc, json::obj_get(&doc, o, "out_count"), 1);
+        r.out_cond_pct      = (u8)json::as_u32(&doc, json::obj_get(&doc, o, "out_cond_pct"), 100);
+        if (r.id != 0)
+        {
+            item_db_register_recipe(db, &r);
+        }
+    }
+
+    i32 nlt = json::obj_get(&doc, root, "loot_tables");
+    u32 lcnt = json::arr_len(&doc, nlt);
+    for (u32 i = 0; i < lcnt; i++)
+    {
+        i32 o = json::arr_get(&doc, nlt, i);
+        loot_table_t lt;
+        c::memset((u8 *)&lt, 0, sizeof(loot_table_t));
+        lt.id        = json::as_u32(&doc, json::obj_get(&doc, o, "id"), 0);
+        json::copy_str(&doc, json::obj_get(&doc, o, "name"), &lt.name[0], 32, "Loot");
+        lt.min_rolls = json::as_u32(&doc, json::obj_get(&doc, o, "min_rolls"), 1);
+        lt.max_rolls = json::as_u32(&doc, json::obj_get(&doc, o, "max_rolls"), 1);
+        i32 nent = json::obj_get(&doc, o, "entries");
+        u32 ecnt = json::arr_len(&doc, nent);
+        for (u32 j = 0; j < ecnt && j < KIT_LOOT_MAX_ENTRIES; j++)
+        {
+            i32 eo = json::arr_get(&doc, nent, j);
+            loot_entry_t *e = &lt.entries[lt.entry_count++];
+            e->def_id    = json::as_u32(&doc, json::obj_get(&doc, eo, "def_id"), 0);
+            e->min_count = (u16)json::as_u32(&doc, json::obj_get(&doc, eo, "min_count"), 1);
+            e->max_count = (u16)json::as_u32(&doc, json::obj_get(&doc, eo, "max_count"), 1);
+            e->weight    = json::as_f32(&doc, json::obj_get(&doc, eo, "weight"), 1.0f);
+            e->min_cond  = (u8)json::as_u32(&doc, json::obj_get(&doc, eo, "min_cond"), 100);
+            e->max_cond  = (u8)json::as_u32(&doc, json::obj_get(&doc, eo, "max_cond"), 100);
+        }
+        if (lt.id != 0)
+        {
+            item_db_register_loot_table(db, &lt);
+        }
+    }
+
+    json::free(&doc);
+    return true;
+}
+
+//# Load item_db_t from a JSON file on FPFS.
+bool item_db_load_json_fpfs(item_db_t *db, u8 *fpfs_path)
+{
+    if (!db || !fpfs_path || fpfs_path[0] == 0)
+    {
+        return false;
+    }
+    fpfs_dirent_t ent;
+    if (c::fpfs_resolve_path(fpfs_path, 0, 0, (u8 *)&ent) < 0 || (ent.flags & FPFS_FLAG_DIR) != 0 || ent.size == 0)
+    {
+        return false;
+    }
+    u8 *buf = (u8 *)c::malloc((u64)ent.size + 1);
+    if (!buf)
+    {
+        return false;
+    }
+    i32 n = c::fpfs_read((u8 *)&ent, buf, ent.size);
+    if (n <= 0)
+    {
+        c::free(buf);
+        return false;
+    }
+    buf[n] = 0;
+    bool ok = item_db_deserialize_json(db, buf, (u32)n);
+    c::free(buf);
+    return ok;
 }
 
 } // namespace sea

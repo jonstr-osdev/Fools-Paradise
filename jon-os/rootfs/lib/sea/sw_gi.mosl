@@ -447,11 +447,23 @@ u64 _gi_probe_worker(u8 *arg)
     base_r[4] = br; base_g[4] = bg; base_b[4] = bb;
     base_r[5] = br; base_g[5] = bg; base_b[5] = bb;
 
+    u32 slice_phase = gi->frame_tick & 3;
     for (u32 idx = job->start_idx; idx < job->end_idx; idx++)
     {
         u32 gx = idx & 7;
         u32 gy = (idx >> 3) & 3;
         u32 gz = (idx >> 5) & 7;
+
+        /* Amortize outer steady-state probes across 4 frames while updating the central
+         * 2x2x2 camera core and any newly shifted cells every frame (zero local GI lag). */
+        if (job->full_refresh == 0 && gi->cell_valid[idx] != 0)
+        {
+            bool in_core = (gx >= 3 && gx <= 4 && gy >= 1 && gy <= 2 && gz >= 3 && gz <= 4);
+            if (!in_core && (idx & 3) != slice_phase)
+            {
+                continue;
+            }
+        }
 
         f32 px = ox + (f32)gx * sp;
         f32 py = oy + (f32)gy * sp;
@@ -710,15 +722,28 @@ void gi_update_volume(gi_volume_t *gi, gfx3d::frame_packet_t *frame,
         gi->bounce_gain = 1.0f;
     }
 
-    // Detect abrupt lighting/scene-topology cuts (sky/ambient change or entity/light spawn/despawn)
-    // so stale history never ghosts across cuts, while smooth light/camera motion blends at 0.35f.
+    // Detect abrupt global sky/ambient or dark<->lit scene cuts ONLY (never hash exact
+    // frustum draw/emissive/light counts, which otherwise wipe temporal GI history when turning!).
+    u64 has_em = 0;
+    if (frame->draws != (gfx3d::draw_item_t *)(0))
+    {
+        for (u32 di = 0; di < frame->draw_count; di++)
+        {
+            if (frame->draws[di].emissive_strength > 0.01f)
+            {
+                has_em = 1;
+                break;
+            }
+        }
+    }
+    u64 has_lt = (frame->light_count > 0) ? 1 : 0;
     u64 cut_h = 14695981039346656037;
     cut_h = (cut_h ^ (u64)frame->sky_top)     * 1099511628211;
     cut_h = (cut_h ^ (u64)frame->sky_bot)     * 1099511628211;
     cut_h = (cut_h ^ (u64)frame->sky_nadir)   * 1099511628211;
-    cut_h = (cut_h ^ (u64)frame->light_count) * 1099511628211;
-    cut_h = (cut_h ^ (u64)frame->draw_count)  * 1099511628211;
-    i32 amb_q = (i32)floor_f32(frame->ambient * 256.0f + 0.5f);
+    cut_h = (cut_h ^ has_lt)                  * 1099511628211;
+    cut_h = (cut_h ^ has_em)                  * 1099511628211;
+    i32 amb_q = (i32)floor_f32(frame->ambient * 32.0f + 0.5f);
     cut_h = (cut_h ^ (u64)(u32)amb_q)         * 1099511628211;
     bool effective_full = full_refresh || (gi->initialized == 0) || (gi->scene_cut_hash != cut_h);
     gi->scene_cut_hash  = cut_h;

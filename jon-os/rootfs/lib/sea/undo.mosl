@@ -17,17 +17,25 @@
 #define SEA_UNDO_EDIT   1
 #define SEA_UNDO_CREATE 2
 #define SEA_UNDO_DELETE 3
+#define SEA_UNDO_CUSTOM 4
 
 namespace sea
 {
 
 struct undo_entry_t {
     u32      kind;
-    u32      _pad;
+    u32      tx_id;
     u64      ent_h;
     entity_t before;
     entity_t after;
     u8       label[32];
+    /* Non-entity custom undo payload (terrain brush, water, building, palette, data) */
+    u8      *before_blob;
+    u8      *after_blob;
+    u32      blob_size;
+    u32      _cpad;
+    u8      *apply_fn;    /* void fn(u8 *ctx, u8 *blob, u32 size) */
+    u8      *custom_ctx;
 };
 
 struct undo_stack_t {
@@ -36,7 +44,29 @@ struct undo_stack_t {
     u32           count;
     u32           cursor;
     i32           saved_cursor;
+    u32           next_tx_id;
+    u32           active_tx_id;
+    u8            active_tx_label[32];
 };
+
+void _undo_free_entry_blobs(undo_entry_t *e)
+{
+    if (!e)
+    {
+        return;
+    }
+    if (e->before_blob)
+    {
+        c::free(e->before_blob);
+        e->before_blob = (u8 *)(0);
+    }
+    if (e->after_blob)
+    {
+        c::free(e->after_blob);
+        e->after_blob = (u8 *)(0);
+    }
+    e->blob_size = 0;
+}
 
 bool undo_init(undo_stack_t *u, u32 cap = SEA_UNDO_MAX)
 {
@@ -54,6 +84,8 @@ bool undo_init(undo_stack_t *u, u32 cap = SEA_UNDO_MAX)
     u->count        = 0;
     u->cursor       = 0;
     u->saved_cursor = 0;
+    u->next_tx_id   = 1;
+    u->active_tx_id = 0;
     return true;
 }
 
@@ -65,6 +97,10 @@ void undo_destroy(undo_stack_t *u)
     }
     if (u->entries)
     {
+        for (u32 i = 0; i < u->count; i++)
+        {
+            _undo_free_entry_blobs(&u->entries[i]);
+        }
         c::free((u8 *)u->entries);
     }
     c::memset((u8 *)u, 0, sizeof(undo_stack_t));
@@ -76,9 +112,39 @@ void undo_clear(undo_stack_t *u)
     {
         return;
     }
+    if (u->entries)
+    {
+        for (u32 i = 0; i < u->count; i++)
+        {
+            _undo_free_entry_blobs(&u->entries[i]);
+        }
+    }
     u->count        = 0;
     u->cursor       = 0;
     u->saved_cursor = 0;
+    u->active_tx_id = 0;
+}
+
+//# Begin grouping subsequent undo pushes into a single atomic Ctrl+Z / Ctrl+Y transaction.
+void undo_begin_tx(undo_stack_t *u, u8 *label = "Transaction")
+{
+    if (!u)
+    {
+        return;
+    }
+    if (u->next_tx_id == 0) { u->next_tx_id = 1; }
+    u->active_tx_id = u->next_tx_id++;
+    _copy_str_n(&u->active_tx_label[0], 32, label ? label : "Transaction");
+}
+
+//# End the active compound undo transaction.
+void undo_end_tx(undo_stack_t *u)
+{
+    if (u)
+    {
+        u->active_tx_id       = 0;
+        u->active_tx_label[0] = 0;
+    }
 }
 
 void undo_mark_saved(undo_stack_t *u)
@@ -108,7 +174,7 @@ bool undo_can_redo(undo_stack_t *u)
     return (u && u->entries && u->cursor < u->count);
 }
 
-void _undo_remap_handle(undo_stack_t *u, u64 old_h, u64 new_h)
+void _undo_remap_handle(undo_stack_t *u, world_t *w, u64 old_h, u64 new_h)
 {
     if (!u || !u->entries || old_h == 0 || old_h == new_h)
     {
@@ -120,6 +186,63 @@ void _undo_remap_handle(undo_stack_t *u, u64 old_h, u64 new_h)
         {
             u->entries[i].ent_h = new_h;
         }
+        if (u->entries[i].before.parent_h == old_h)
+        {
+            u->entries[i].before.parent_h = new_h;
+        }
+        if (u->entries[i].after.parent_h == old_h)
+        {
+            u->entries[i].after.parent_h = new_h;
+        }
+    }
+    if (w && w->ents.slots)
+    {
+        for (u32 i = 1; i < w->ents.top; i++)
+        {
+            if ((w->ents.gen[i] & 1) == 0) { continue; }
+            entity_t *e = (entity_t *)pool_at(&w->ents, i);
+            if (e->parent_h == old_h)
+            {
+                e->parent_h        = new_h;
+                e->world_mat_valid = 0;
+            }
+        }
+    }
+}
+
+void _undo_apply_entity_snapshot(world_t *w, entity_t *dst, entity_t *snap, bool is_recreate)
+{
+    if (!w || !dst || !snap)
+    {
+        return;
+    }
+    if (is_recreate)
+    {
+        *dst                 = *snap;
+        dst->pose_slot       = SEA_POSE_SLOT_NONE;
+        dst->world_mat_valid = 0;
+        dst->comp_mask       = 0;
+        for (u32 k = 0; k < SEA_COMP_KIND_COUNT; k++)
+        {
+            dst->comp_h[k] = 0;
+        }
+        return;
+    }
+    /* Preserve live pose_slot and sparse component handles when restoring a property/transform edit */
+    u32 keep_pose = dst->pose_slot;
+    u32 keep_cmask = dst->comp_mask;
+    u64 keep_ch[SEA_COMP_KIND_COUNT];
+    for (u32 k = 0; k < SEA_COMP_KIND_COUNT; k++)
+    {
+        keep_ch[k] = dst->comp_h[k];
+    }
+    *dst                 = *snap;
+    dst->pose_slot       = keep_pose;
+    dst->comp_mask       = keep_cmask;
+    dst->world_mat_valid = 0;
+    for (u32 k = 0; k < SEA_COMP_KIND_COUNT; k++)
+    {
+        dst->comp_h[k] = keep_ch[k];
     }
 }
 
@@ -130,7 +253,11 @@ undo_entry_t *_undo_alloc_slot(undo_stack_t *u)
         return (undo_entry_t *)(0);
     }
 
-    /* Discard redo tail above cursor */
+    /* Discard redo tail above cursor (freeing any custom heap blobs) */
+    for (u32 i = u->cursor; i < u->count; i++)
+    {
+        _undo_free_entry_blobs(&u->entries[i]);
+    }
     if ((i32)u->cursor < u->saved_cursor)
     {
         u->saved_cursor = -1;
@@ -140,6 +267,7 @@ undo_entry_t *_undo_alloc_slot(undo_stack_t *u)
     /* If full, drop oldest entry cleanly without leaking memory */
     if (u->count >= u->cap)
     {
+        _undo_free_entry_blobs(&u->entries[0]);
         c::memmove((u8 *)&u->entries[0], (u8 *)&u->entries[1], (u64)(u->cap - 1) * sizeof(undo_entry_t));
         u->count  = u->cap - 1;
         u->cursor = u->count;
@@ -151,6 +279,7 @@ undo_entry_t *_undo_alloc_slot(undo_stack_t *u)
 
     undo_entry_t *slot = &u->entries[u->cursor];
     c::memset((u8 *)slot, 0, sizeof(undo_entry_t));
+    slot->tx_id = u->active_tx_id;
     u->cursor++;
     u->count = u->cursor;
     return slot;
@@ -217,6 +346,46 @@ bool undo_push_delete(undo_stack_t *u, u64 ent_h, entity_t *deleted, u8 *label)
     return true;
 }
 
+//# Record a non-entity undoable edit (terrain brush, water, pad, building, palette, JSON table).
+bool undo_push_custom(undo_stack_t *u, u8 *before_blob, u8 *after_blob, u32 blob_size,
+                      u8 *apply_fn, u8 *ctx, u8 *label = "Custom Edit")
+{
+    if (!u || !before_blob || !after_blob || blob_size == 0 || !apply_fn)
+    {
+        return false;
+    }
+    if (c::memcmp(before_blob, after_blob, (u64)blob_size) == 0)
+    {
+        return false;
+    }
+    u8 *bc = (u8 *)c::malloc((u64)blob_size);
+    u8 *ac = (u8 *)c::malloc((u64)blob_size);
+    if (!bc || !ac)
+    {
+        if (bc) { c::free(bc); }
+        if (ac) { c::free(ac); }
+        return false;
+    }
+    c::memcpy(bc, before_blob, (u64)blob_size);
+    c::memcpy(ac, after_blob, (u64)blob_size);
+
+    undo_entry_t *e = _undo_alloc_slot(u);
+    if (!e)
+    {
+        c::free(bc);
+        c::free(ac);
+        return false;
+    }
+    e->kind        = SEA_UNDO_CUSTOM;
+    e->before_blob = bc;
+    e->after_blob  = ac;
+    e->blob_size   = blob_size;
+    e->apply_fn    = apply_fn;
+    e->custom_ctx  = ctx;
+    _copy_str_n(&e->label[0], 32, label ? label : "Custom Edit");
+    return true;
+}
+
 /* ---- High-Level Synchronous CRUD Commands ---- */
 
 //# Spawn an entity from template and push undoable CREATE entry.
@@ -276,7 +445,7 @@ bool cmd_delete_entity(undo_stack_t *u, world_t *w, u64 ent_h)
 
 /* ---- Undo / Redo Execution ---- */
 
-//# Undo the last command; updates *sel_h and writes action label into out_label (optional).
+//# Undo the last command (or full compound transaction sharing tx_id); updates *sel_h.
 bool undo_undo(undo_stack_t *u, world_t *w, u64 *sel_h, u8 *out_label = (u8 *)(0), u32 lbl_cap = 0)
 {
     if (!undo_can_undo(u) || !w)
@@ -284,47 +453,72 @@ bool undo_undo(undo_stack_t *u, world_t *w, u64 *sel_h, u8 *out_label = (u8 *)(0
         return false;
     }
 
-    u->cursor--;
-    undo_entry_t *e = &u->entries[u->cursor];
-    if (out_label && lbl_cap > 0)
-    {
-        _copy_str_n(out_label, lbl_cap, &e->label[0]);
-    }
+    u32 group_tx = u->entries[u->cursor - 1].tx_id;
+    bool first = true;
 
-    if (e->kind == SEA_UNDO_EDIT)
+    while (u->cursor > 0)
     {
-        if (entity_valid(w, e->ent_h))
+        undo_entry_t *e = &u->entries[u->cursor - 1];
+        if (!first && (group_tx == 0 || e->tx_id != group_tx))
         {
-            *entity_get(w, e->ent_h) = e->before;
-            if (sel_h) { *sel_h = e->ent_h; }
+            break;
         }
-    }
-    else if (e->kind == SEA_UNDO_CREATE)
-    {
-        if (entity_valid(w, e->ent_h))
+        first = false;
+        u->cursor--;
+
+        if (out_label && lbl_cap > 0)
         {
-            despawn(w, e->ent_h);
+            _copy_str_n(out_label, lbl_cap, &e->label[0]);
         }
-        if (sel_h && *sel_h == e->ent_h)
+
+        if (e->kind == SEA_UNDO_EDIT)
         {
-            *sel_h = 0;
+            if (entity_valid(w, e->ent_h))
+            {
+                _undo_apply_entity_snapshot(w, entity_get(w, e->ent_h), &e->before, false);
+                if (sel_h) { *sel_h = e->ent_h; }
+            }
         }
-    }
-    else if (e->kind == SEA_UNDO_DELETE)
-    {
-        u64 old_h = e->ent_h;
-        u64 nh    = pool_alloc(&w->ents);
-        if (nh != 0)
+        else if (e->kind == SEA_UNDO_CREATE)
         {
-            *entity_get(w, nh) = e->before;
-            _undo_remap_handle(u, old_h, nh);
-            if (sel_h) { *sel_h = nh; }
+            if (entity_valid(w, e->ent_h))
+            {
+                despawn(w, e->ent_h);
+            }
+            if (sel_h && *sel_h == e->ent_h)
+            {
+                *sel_h = 0;
+            }
+        }
+        else if (e->kind == SEA_UNDO_DELETE)
+        {
+            u64 old_h = e->ent_h;
+            u64 nh    = pool_alloc(&w->ents);
+            if (nh != 0)
+            {
+                _undo_apply_entity_snapshot(w, entity_get(w, nh), &e->before, true);
+                _undo_remap_handle(u, w, old_h, nh);
+                if (sel_h) { *sel_h = nh; }
+            }
+        }
+        else if (e->kind == SEA_UNDO_CUSTOM)
+        {
+            if (e->apply_fn && e->before_blob && e->blob_size > 0)
+            {
+                u8 *fn = e->apply_fn;
+                fn(e->custom_ctx, e->before_blob, e->blob_size);
+            }
+        }
+
+        if (group_tx == 0)
+        {
+            break;
         }
     }
     return true;
 }
 
-//# Redo the next command; updates *sel_h and writes action label into out_label (optional).
+//# Redo the next command (or full compound transaction sharing tx_id); updates *sel_h.
 bool undo_redo(undo_stack_t *u, world_t *w, u64 *sel_h, u8 *out_label = (u8 *)(0), u32 lbl_cap = 0)
 {
     if (!undo_can_redo(u) || !w)
@@ -332,41 +526,66 @@ bool undo_redo(undo_stack_t *u, world_t *w, u64 *sel_h, u8 *out_label = (u8 *)(0
         return false;
     }
 
-    undo_entry_t *e = &u->entries[u->cursor];
-    u->cursor++;
-    if (out_label && lbl_cap > 0)
-    {
-        _copy_str_n(out_label, lbl_cap, &e->label[0]);
-    }
+    u32 group_tx = u->entries[u->cursor].tx_id;
+    bool first = true;
 
-    if (e->kind == SEA_UNDO_EDIT)
+    while (u->cursor < u->count)
     {
-        if (entity_valid(w, e->ent_h))
+        undo_entry_t *e = &u->entries[u->cursor];
+        if (!first && (group_tx == 0 || e->tx_id != group_tx))
         {
-            *entity_get(w, e->ent_h) = e->after;
-            if (sel_h) { *sel_h = e->ent_h; }
+            break;
         }
-    }
-    else if (e->kind == SEA_UNDO_CREATE)
-    {
-        u64 old_h = e->ent_h;
-        u64 nh    = pool_alloc(&w->ents);
-        if (nh != 0)
+        first = false;
+        u->cursor++;
+
+        if (out_label && lbl_cap > 0)
         {
-            *entity_get(w, nh) = e->after;
-            _undo_remap_handle(u, old_h, nh);
-            if (sel_h) { *sel_h = nh; }
+            _copy_str_n(out_label, lbl_cap, &e->label[0]);
         }
-    }
-    else if (e->kind == SEA_UNDO_DELETE)
-    {
-        if (entity_valid(w, e->ent_h))
+
+        if (e->kind == SEA_UNDO_EDIT)
         {
-            despawn(w, e->ent_h);
+            if (entity_valid(w, e->ent_h))
+            {
+                _undo_apply_entity_snapshot(w, entity_get(w, e->ent_h), &e->after, false);
+                if (sel_h) { *sel_h = e->ent_h; }
+            }
         }
-        if (sel_h && *sel_h == e->ent_h)
+        else if (e->kind == SEA_UNDO_CREATE)
         {
-            *sel_h = 0;
+            u64 old_h = e->ent_h;
+            u64 nh    = pool_alloc(&w->ents);
+            if (nh != 0)
+            {
+                _undo_apply_entity_snapshot(w, entity_get(w, nh), &e->after, true);
+                _undo_remap_handle(u, w, old_h, nh);
+                if (sel_h) { *sel_h = nh; }
+            }
+        }
+        else if (e->kind == SEA_UNDO_DELETE)
+        {
+            if (entity_valid(w, e->ent_h))
+            {
+                despawn(w, e->ent_h);
+            }
+            if (sel_h && *sel_h == e->ent_h)
+            {
+                *sel_h = 0;
+            }
+        }
+        else if (e->kind == SEA_UNDO_CUSTOM)
+        {
+            if (e->apply_fn && e->after_blob && e->blob_size > 0)
+            {
+                u8 *fn = e->apply_fn;
+                fn(e->custom_ctx, e->after_blob, e->blob_size);
+            }
+        }
+
+        if (group_tx == 0)
+        {
+            break;
         }
     }
     return true;

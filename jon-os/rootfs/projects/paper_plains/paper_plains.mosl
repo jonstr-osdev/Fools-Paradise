@@ -23,6 +23,9 @@
 #include "/projects/paper_plains/anomalies.mosl"
 #include "/projects/paper_plains/story.mosl"
 #include "/projects/paper_plains/music.mosl"
+#include "/projects/paper_plains/heuristics.mosl"
+#include "/projects/paper_plains/debug_ui.mosl"
+#include "/projects/paper_plains/juniper_district.mosl"
 
 namespace pp
 {
@@ -50,14 +53,27 @@ struct pp_app_t
     pp_story_t       story;
     pp_journal_t     journal;
     pp_music_t       music;
+    pp_heur_t        heur;
+    pp_juniper_t     juniper;
     bool             sun_crack_sfx_fired;
     f32              wind_sfx_accum;
+    f32              amb_oneshot_accum;
     f32              heartbeat_accum;
     f32              whisper_accum;
     f32              house_dread_accum;
     u32              house_dread_idx;
+    u32              amb_biome_id;
+    u32              amb_alt_toggle;
     u64              footstep_sfx_h;
     u64              wind_sfx_h;
+
+    /* Music Dream-Wear event scar edge trackers */
+    u32              mus_last_day;
+    u32              mus_last_clues;
+    bool             mus_scar_fc;
+    bool             mus_scar_3am;
+    bool             mus_scar_breach;
+    bool             mus_scar_far;
 
     gfx::palette_t   cur_pal;
     i32              sh_palette_id;
@@ -74,6 +90,7 @@ struct pp_app_t
     bool             journal_open;
     bool             inv_open;
     bool             map_open;
+    bool             debug_open;
     bool             quit_requested;
     bool             modal_bg_valid;
     bool             world_pristine;
@@ -111,14 +128,18 @@ void app_apply_visuals(pp_app_t *app, u32 mood)
     app->eng.r.textured      = app->cfg.textured;
     sea::renderer_set_post_fx(&app->eng.r, app->cfg.dither_on ? app->sh_palette_id : -1);
 
+    app->eng.r.small_cull_dist = 46.0f;
+
     /* Apply unified 4-tier render pipeline preset cleanly (only reallocates targets on tier change) */
     if (app->eng.r.pipeline.preset_id != app->cfg.render_tier)
     {
         sea::renderer_set_pipeline_preset(&app->eng.r, app->cfg.render_tier);
         if (app->cfg.render_tier == SEA_PIPE_FULL_PBR)
         {
-            /* Keep pastel PSX x Lucid-Blocks walls crisp (no cream whitewash) while blooming true HDR emissives */
-            app->eng.r.pipeline.exposure = 0.78f;
+            /* Keep pastel PSX x Lucid-Blocks walls crisp (no cream whitewash) while blooming true HDR emissives.
+             * Use 75% HDR scale for CPU-SW fallback (1.78x faster); native HD 520 3D renders at full 100%. */
+            app->eng.r.pipeline.exposure         = 0.78f;
+            app->eng.r.pipeline.sw_res_scale_pct = 75;
             for (u32 pi = 0; pi < app->eng.r.pipeline.pass_count && pi < GFX3D_MAX_PIPE_PASSES; pi++)
             {
                 gfx3d::pass_desc_t *pd = &app->eng.r.pipeline.passes[pi];
@@ -174,6 +195,7 @@ void _pp_enter_ending(pp_app_t *app, u32 ending_id)
     }
     app->inv_open              = false;
     app->map_open              = false;
+    app->debug_open            = false;
     app->pause_open            = false;
     app->settings_open         = false;
     app->journal_open          = false;
@@ -183,6 +205,8 @@ void _pp_enter_ending(pp_app_t *app, u32 ending_id)
     sea::set_mouse_look(&app->eng, false);
     story_trigger_ending(&app->story, ending_id, &app->clk, &app->dlg, &app->eng.mixer, &app->journal,
                          app->ents.seen_bestiary_mask, app->anom.poems_found_mask);
+    heuristics_export_fpfs(&app->heur, &app->eng.r, &app->tel, &app->cfg, &app->story,
+                           &app->surv, &app->ents, &app->anom, &app->clk);
 }
 
 void _pp_resolve_rift_if_done(pp_app_t *app)
@@ -204,6 +228,7 @@ void _pp_resolve_rift_if_done(pp_app_t *app)
     {
         app->inv_open           = false;
         app->map_open           = false;
+        app->debug_open         = false;
         app->pause_open         = false;
         app->settings_open      = false;
         app->journal_open       = false;
@@ -239,6 +264,352 @@ void app_sync_audio_mode(pp_app_t *app, bool force = false)
     {
         music_stop_all(&app->music, &app->eng.mixer);
     }
+    if (vacuum && app->wind_sfx_h != 0)
+    {
+        sea::audio3d_stop(&app->a3d, app->wind_sfx_h);
+        app->wind_sfx_h = 0;
+    }
+}
+
+void _pp_music_sync_trackers(pp_app_t *app)
+{
+    if (!app)
+    {
+        return;
+    }
+    app->mus_last_day    = (app->clk.day > 0) ? app->clk.day : 1;
+    app->mus_last_clues  = app->anom.clues_found;
+    app->mus_scar_fc     = app->ents.cigar.first_contact_done;
+    app->mus_scar_3am    = app->anom.secret_3am_tuned;
+    app->mus_scar_breach = app->shelter.breach_active;
+    app->mus_scar_far    = (app->story.max_dist_m >= 350.0f);
+}
+
+void _pp_music_sync_from_story(pp_app_t *app)
+{
+    if (!app)
+    {
+        return;
+    }
+    music_reset_run(&app->music, &app->eng.mixer);
+    app->music.play_sec    = max_f32(0.0f, app->story.music_play_sec);
+    app->music.event_scars = clamp_f32(app->story.music_event_scars, 0.0f, 0.45f);
+    _pp_music_sync_trackers(app);
+}
+
+//# Map biome ID to its proximity ambience loop bed name & period (V4 beds + plains wind).
+u8 *biome_ambience_loop_name(u32 bid, bool alt, f32 *out_period = (f32 *)(0))
+{
+    f32 per = 6.2f;
+    u8 *nm  = "sfx_wind_plains";
+    if (bid == PP_BIOME_PINES)
+    {
+        nm  = "sfx_pine_wind_loop";
+        per = 3.4f;
+    }
+    else if (bid == PP_BIOME_CREEK)
+    {
+        nm  = "sfx_creek_water_loop";
+        per = 2.9f;
+    }
+    else if (bid == PP_BIOME_ANOMALY_FLATS)
+    {
+        nm  = alt ? "sfx_paper_vortex_loop" : "sfx_monolith_hum_loop";
+        per = alt ? 2.7f : 3.4f;
+    }
+    else if (bid == PP_BIOME_STRIP_MALL)
+    {
+        nm  = "sfx_fluorescent_buzz_loop";
+        per = 2.4f;
+    }
+    if (out_period)
+    {
+        *out_period = per;
+    }
+    return nm;
+}
+
+//# Map biome ID to its periodic atmospheric one-shot SFX name (or NULL when none).
+u8 *biome_oneshot_name(u32 bid)
+{
+    if (bid == PP_BIOME_CREEK)
+    {
+        return "sfx_dock_creak";
+    }
+    if (bid == PP_BIOME_PLAINS)
+    {
+        return "sfx_windmill_creak";
+    }
+    if (bid == PP_BIOME_HIGHWAY)
+    {
+        return "sfx_highway_gust";
+    }
+    return (u8 *)(0);
+}
+
+//# Step proximity V4 biome ambience loops & atmospheric one-shots respecting vacuum silence & indoor cover.
+void app_update_biome_ambience(pp_app_t *app, vec3_f32_t gpos, f32 dt)
+{
+    if (!app)
+    {
+        return;
+    }
+    if (app->ents.vacuum_silence)
+    {
+        if (app->wind_sfx_h != 0)
+        {
+            sea::audio3d_stop(&app->a3d, app->wind_sfx_h);
+            app->wind_sfx_h = 0;
+        }
+        return;
+    }
+
+    u32  bid     = sea::biomes_sample_id(&app->world.bw, gpos.x, gpos.z);
+    bool covered = world_is_under_sky_cover(&app->world, gpos);
+    f32  period  = 6.2f;
+    u8  *lname   = biome_ambience_loop_name(bid, (app->amb_alt_toggle & 1) != 0, &period);
+
+    if (app->amb_biome_id != (bid + 1))
+    {
+        app->amb_biome_id   = bid + 1;
+        app->wind_sfx_accum = period - 0.25f;
+        if (app->wind_sfx_h != 0)
+        {
+            sea::audio3d_stop(&app->a3d, app->wind_sfx_h);
+            app->wind_sfx_h = 0;
+        }
+    }
+
+    app->wind_sfx_accum = app->wind_sfx_accum + dt;
+    if (app->wind_sfx_accum >= period)
+    {
+        app->wind_sfx_accum = 0.0f;
+        if (bid == PP_BIOME_ANOMALY_FLATS)
+        {
+            app->amb_alt_toggle++;
+            lname = biome_ambience_loop_name(bid, (app->amb_alt_toggle & 1) != 0, &period);
+        }
+        if (app->wind_sfx_h != 0)
+        {
+            sea::audio3d_stop(&app->a3d, app->wind_sfx_h);
+        }
+        f32 gain = 0.16f;
+        if (covered)
+        {
+            gain = (bid == PP_BIOME_STRIP_MALL) ? 0.14f : 0.05f;
+        }
+        else if (bid == PP_BIOME_CREEK)
+        {
+            gain = 0.20f;
+        }
+        else if (bid == PP_BIOME_ANOMALY_FLATS)
+        {
+            gain = 0.18f;
+        }
+        app->wind_sfx_h = sea::audio3d_play_at_named(&app->a3d, lname, gpos, 4.0f, 40.0f, gain);
+    }
+
+    /* Periodic atmospheric V4 biome one-shots (dock creak, windmill creak, highway gust) */
+    if (!covered)
+    {
+        u8 *oname = biome_oneshot_name(bid);
+        if (oname != (u8 *)(0))
+        {
+            app->amb_oneshot_accum = app->amb_oneshot_accum + dt;
+            if (app->amb_oneshot_accum >= 15.5f)
+            {
+                app->amb_oneshot_accum = 0.0f;
+                f32 side = ((app->amb_alt_toggle & 1) == 0) ? 7.0f : -7.0f;
+                app->amb_alt_toggle++;
+                vec3_f32_t opos = vec3_f32(gpos.x + side, gpos.y + 1.5f, gpos.z + 5.0f);
+                sea::audio3d_play_at_named(&app->a3d, oname, opos, 3.0f, 36.0f, 0.34f);
+            }
+        }
+    }
+}
+
+/* ---- Surface-Aware Distance-Paced Player Footsteps ---- */
+
+//# Classify walkable ground surface at gpos: 0 = indoor wood, 1 = pavement/concrete, 2 = grass/dirt, 3 = water.
+//# Queries authored SurfaceTag components first, then dynamic interiors & biome fallback.
+u32 player_surface_kind(pp_world_t *pw, vec3_f32_t gpos)
+{
+    if (!pw)
+    {
+        return 2;
+    }
+    /* Shallow/deep fluid check takes priority when feet dip into creek water */
+    sea::water_sample_t wsamp;
+    if (sea::water_sample_at(&pw->water, &pw->ter, gpos.x, gpos.z, &wsamp, &pw->bw) &&
+        (wsamp.surface_y - gpos.y) >= 0.08f)
+    {
+        return 3;
+    }
+    /* Query authored SurfaceTag sidecars in sea::world_t (replaces hardcoded rect checks!) */
+    if (pw->world_ref != (sea::world_t *)(0))
+    {
+        vec3_f32_t lpos = sea::chunks_global_to_local(&pw->cm, gpos);
+        u32 sk = sea::world_query_surface(pw->world_ref, lpos, 99);
+        if (sk != 99)
+        {
+            if (sk == SEA_SURF_WOOD)  { return 0; }
+            if (sk == SEA_SURF_PAVE)  { return 1; }
+            if (sk == SEA_SURF_GRASS) { return 2; }
+            if (sk == SEA_SURF_WATER) { return 3; }
+            return 1;
+        }
+    }
+    /* Dynamic streamed neighbor houses & procedural pp4 buildings */
+    if (world_is_inside_house(pw, gpos))
+    {
+        return 0;
+    }
+    u32 bid = sea::biomes_sample_id(&pw->bw, gpos.x, gpos.z);
+    if (bid == PP_BIOME_HIGHWAY || bid == PP_BIOME_STRIP_MALL)
+    {
+        return 1;
+    }
+    return 2;
+}
+
+//# Advance calm distance-paced player footsteps (left/right A/B, surface/water-aware, splash bursts).
+bool update_player_footsteps(pp_world_t *pw, pp_survival_t *sv, sea::player_t *pl,
+                             sea::audio3d_t *a3d, vec3_f32_t prev_gpos, vec3_f32_t cur_gpos,
+                             bool prev_on_ground, f32 dt, u64 *out_sfx_h = (u64 *)(0),
+                             sea::particle_sys_t *ps = (sea::particle_sys_t *)(0))
+{
+    if (!pw || !sv || !pl || dt <= 0.0f)
+    {
+        return false;
+    }
+    if (sv->step_sfx_cd > 0.0f)
+    {
+        sv->step_sfx_cd = max_f32(0.0f, sv->step_sfx_cd - dt);
+    }
+    if (pw->bmx.riding)
+    {
+        sv->step_sfx_accum = 0.0f;
+        sv->step_air_time  = 0.0f;
+        return false;
+    }
+    if (!pl->on_ground && !pl->swimming)
+    {
+        sv->step_air_time  = min_f32(sv->step_air_time + dt, 5.0f);
+        sv->step_sfx_accum = sv->step_sfx_accum * clamp_f32(1.0f - dt * 5.0f, 0.0f, 1.0f);
+        return false;
+    }
+    if (!prev_on_ground && (pl->on_ground || pl->in_water))
+    {
+        f32 air = sv->step_air_time;
+        sv->step_air_time = 0.0f;
+        if (air >= 0.22f)
+        {
+            f32 lpitch = sea::rng_range_f32(&sv->rng, 0.94f, 1.05f);
+            f32 lvol   = clamp_f32(0.24f + air * 0.14f, 0.24f, 0.42f);
+            u64 lh     = 0;
+            u8 *lsfx   = pl->in_water ? "sfx_step_water_a" : "sfx_step_land";
+            if (a3d)
+            {
+                lh = sea::audio3d_play_at_named(a3d, lsfx, cur_gpos, 1.0f, 12.0f, lvol, lpitch);
+            }
+            if (pl->in_water && ps)
+            {
+                vec3_f32_t sp_l = vec3_f32(pl->feet_pos.x, pl->water_surface_y, pl->feet_pos.z);
+                sea::water_emit_splash(ps, &sv->rng, sp_l, clamp_f32(0.85f + air * 0.85f, 0.85f, 2.0f));
+            }
+            if (out_sfx_h)
+            {
+                *out_sfx_h = lh;
+            }
+            sv->step_sfx_accum = 0.0f;
+            sv->step_sfx_cd    = 0.36f;
+            return true;
+        }
+    }
+    else
+    {
+        sv->step_air_time = 0.0f;
+    }
+
+    f32 dx = cur_gpos.x - prev_gpos.x;
+    f32 dz = cur_gpos.z - prev_gpos.z;
+    f32 ds = sqrt_f32(dx * dx + dz * dz);
+    if (ds > 3.0f)
+    {
+        /* Ignore teleports / origin resets */
+        sv->step_sfx_accum = 0.0f;
+        return false;
+    }
+    if (ds < 0.005f)
+    {
+        /* Decay smoothly when stopped or pushing into a wall -- never hair-trigger on taps */
+        sv->step_sfx_accum = sv->step_sfx_accum * clamp_f32(1.0f - dt * 4.5f, 0.0f, 1.0f);
+        return false;
+    }
+
+    f32 stride = 2.35f;
+    f32 min_cd = 0.40f;
+    f32 vol    = 0.19f;
+    if (pl->crouching)
+    {
+        stride = 2.60f;
+        min_cd = 0.50f;
+        vol    = 0.11f;
+    }
+    else if (pl->sprinting)
+    {
+        stride = 2.75f;
+        min_cd = 0.28f;
+        vol    = 0.27f;
+    }
+    if (pl->in_water)
+    {
+        stride = pl->swimming ? 2.15f : 2.10f;
+        min_cd = 0.38f;
+        vol    = pl->sprinting ? 0.30f : 0.22f;
+    }
+
+    sv->step_sfx_accum = sv->step_sfx_accum + ds;
+    if (sv->step_sfx_accum >= stride && sv->step_sfx_cd <= 0.0f)
+    {
+        sv->step_sfx_accum = 0.0f;
+        sv->step_sfx_cd    = min_cd;
+        sv->step_alt       = sv->step_alt ^ 1;
+
+        u32 surf = pl->in_water ? 3 : player_surface_kind(pw, cur_gpos);
+        u8 *sname = (sv->step_alt == 0) ? "sfx_step_grass_a" : "sfx_step_grass_b";
+        if (surf == 0)
+        {
+            sname = (sv->step_alt == 0) ? "sfx_step_wood_a" : "sfx_step_wood_b";
+        }
+        else if (surf == 1)
+        {
+            sname = (sv->step_alt == 0) ? "sfx_step_pave_a" : "sfx_step_pave_b";
+        }
+        else if (surf == 3)
+        {
+            sname = (sv->step_alt == 0) ? "sfx_step_water_a" : "sfx_step_water_b";
+        }
+
+        f32 pitch = sea::rng_range_f32(&sv->rng, 0.95f, 1.05f);
+        u64 sh    = 0;
+        if (a3d)
+        {
+            sh = sea::audio3d_play_at_named(a3d, sname, cur_gpos, 1.0f, 10.0f, vol, pitch);
+        }
+        if (surf == 3 && ps)
+        {
+            f32 sy_w = pl->in_water ? pl->water_surface_y : pl->feet_pos.y;
+            vec3_f32_t sp_l = vec3_f32(pl->feet_pos.x, sy_w, pl->feet_pos.z);
+            sea::water_emit_splash(ps, &sv->rng, sp_l, pl->sprinting ? 1.05f : 0.62f);
+        }
+        if (out_sfx_h)
+        {
+            *out_sfx_h = sh;
+        }
+        return true;
+    }
+    return false;
 }
 
 /* ---- Keyboard Name Input Helper (Title Screen) ---- */
@@ -306,9 +677,13 @@ void _pp_poll_name_keys(u8 *name_buf, u32 max_len)
 #define PP_TGT_DOOR       13
 #define PP_TGT_SLEEP_BAG  14
 #define PP_TGT_NOTE       15
+#define PP_TGT_LOOT_EMPTY 16
+#define PP_TGT_SCRAP      17
+#define PP_TGT_PICKUP     18
+#define PP_TGT_PP4_LOOT   19
 
 bool _pp_score_candidate(vec3_f32_t eye, vec3_f32_t fwd, vec3_f32_t pos, f32 max_dist,
-                         f32 *best_score)
+                         f32 *best_score, f32 score_bias = 0.0f)
 {
     vec3_f32_t d = vec3_f32_sub(pos, eye);
     f32 dist = vec3_f32_length(d);
@@ -321,7 +696,7 @@ bool _pp_score_candidate(vec3_f32_t eye, vec3_f32_t fwd, vec3_f32_t pos, f32 max
     {
         return false;
     }
-    f32 score = dist - dot * 1.65f;
+    f32 score = dist - dot * 1.65f + score_bias;
     if (score < *best_score)
     {
         *best_score = score;
@@ -345,6 +720,29 @@ u32 _pp_pick_interact_target(pp_app_t *app, vec3_f32_t gpos, i32 *out_idx, u8 *o
 
     if (sea::cutscene_is_playable(&app->cut))
     {
+        /* Allow picking up the Keychain Light right off the bedroom nightstand during Beat 3! */
+        f32 b_sc = 9999.0f;
+        i32 b_pi = -1;
+        for (u32 pi = 0; pi < app->world.pickup_count && pi < PP_MAX_PICKUPS; pi++)
+        {
+            pp_pickup_t *pk = &app->world.pickups[pi];
+            if (pk->active != 0 && pk->taken == 0)
+            {
+                if (_pp_score_candidate(eye, fwd, pk->world_pos, 2.8f, &b_sc, -0.35f))
+                {
+                    b_pi = (i32)pi;
+                }
+            }
+        }
+        if (b_pi >= 0)
+        {
+            if (out_idx) { *out_idx = b_pi; }
+            if (out_buf && cap > 0)
+            {
+                c::snprintf(out_buf, cap, "[E] Pick Up %s", &app->world.pickups[b_pi].label[0]);
+            }
+            return PP_TGT_PICKUP;
+        }
         if (vec3_f32_length(vec3_f32_sub(eye, app->world.bedroom_door_pos)) < 3.2f)
         {
             if (out_buf && cap > 0)
@@ -382,7 +780,10 @@ u32 _pp_pick_interact_target(pp_app_t *app, vec3_f32_t gpos, i32 *out_idx, u8 *o
     {
         best_kind = PP_TGT_BED;
     }
-    if (_pp_score_candidate(eye, fwd, app->world.fridge_pos, 2.5f, &best_score))
+    if (_pp_score_candidate(eye, fwd, app->world.fridge_pos,
+                            app->story.fridge_read ? 2.8f : 3.5f,
+                            &best_score,
+                            app->story.fridge_read ? 0.0f : -1.55f))
     {
         best_kind = PP_TGT_FRIDGE;
     }
@@ -509,6 +910,63 @@ u32 _pp_pick_interact_target(pp_app_t *app, vec3_f32_t gpos, i32 *out_idx, u8 *o
         }
     }
 
+    /* Procedural neighbor house lore scraps */
+    for (u32 si = 0; si < PP_MAX_HOUSE_SCRAPS; si++)
+    {
+        pp_house_scrap_t *sc = &app->world.scraps[si];
+        if (sc->active != 0)
+        {
+            vec3_f32_t sp = vec3_f32(sc->world_pos.x, sc->world_pos.y + 0.16f, sc->world_pos.z);
+            if (_pp_score_candidate(eye, fwd, sp, 2.75f, &best_score))
+            {
+                best_kind = PP_TGT_SCRAP;
+                best_idx  = (i32)si;
+            }
+        }
+    }
+
+    /* Physical 3D world pickups (slight priority bias so small items on counters/tables are easy to grab!) */
+    for (u32 pi = 0; pi < app->world.pickup_count && pi < PP_MAX_PICKUPS; pi++)
+    {
+        pp_pickup_t *pk = &app->world.pickups[pi];
+        if (pk->active != 0 && pk->taken == 0)
+        {
+            if (_pp_score_candidate(eye, fwd, pk->world_pos, 2.85f, &best_score, -0.35f))
+            {
+                best_kind = PP_TGT_PICKUP;
+                best_idx  = (i32)pi;
+            }
+        }
+    }
+
+    /* East Juniper County (pp4) interactive loot spots */
+    i32 pp4_pk = juniper_pick_loot(&app->juniper, &app->world, &app->eng.world,
+                                   &app->eng.cam, eye, fwd, &best_score);
+    if (pp4_pk >= 0)
+    {
+        best_kind = PP_TGT_PP4_LOOT;
+        best_idx  = pp4_pk;
+    }
+
+    /* Lowest-priority fallback: clearly tell player when aiming at an already-searched container */
+    if (best_kind == PP_TGT_NONE)
+    {
+        for (u32 i = 0; i < app->world.loot_count; i++)
+        {
+            if (app->world.loots[i].active != 0 && app->world.loots[i].looted != 0)
+            {
+                vec3_f32_t lp = vec3_f32(app->world.loots[i].world_pos.x,
+                                         app->world.loots[i].world_pos.y + 0.55f,
+                                         app->world.loots[i].world_pos.z);
+                if (_pp_score_candidate(eye, fwd, lp, 2.6f, &best_score))
+                {
+                    best_kind = PP_TGT_LOOT_EMPTY;
+                    best_idx  = (i32)i;
+                }
+            }
+        }
+    }
+
     if (out_idx)
     {
         *out_idx = best_idx;
@@ -603,6 +1061,22 @@ u32 _pp_pick_interact_target(pp_app_t *app, vec3_f32_t gpos, i32 *out_idx, u8 *o
         {
             c::snprintf(out_buf, cap, "[E] Read Note: %s", &app->assets.note_titles[best_idx][0]);
         }
+        else if (best_kind == PP_TGT_SCRAP && best_idx >= 0 && best_idx < PP_MAX_HOUSE_SCRAPS)
+        {
+            c::snprintf(out_buf, cap, "[E] Read %s", &app->world.scraps[best_idx].title[0]);
+        }
+        else if (best_kind == PP_TGT_PICKUP && best_idx >= 0 && best_idx < PP_MAX_PICKUPS)
+        {
+            c::snprintf(out_buf, cap, "[E] Pick Up %s", &app->world.pickups[best_idx].label[0]);
+        }
+        else if (best_kind == PP_TGT_PP4_LOOT && best_idx >= 0)
+        {
+            juniper_format_loot_prompt(&app->juniper, &app->world, &app->surv, best_idx, out_buf, cap);
+        }
+        else if (best_kind == PP_TGT_LOOT_EMPTY && best_idx >= 0)
+        {
+            c::snprintf(out_buf, cap, "%s (Already Searched)", &app->world.loots[best_idx].label[0]);
+        }
     }
     return best_kind;
 }
@@ -694,6 +1168,7 @@ void _pp_handle_interact(pp_app_t *app, vec3_f32_t gpos, bool blinds_key)
     if (kind == PP_TGT_BED_DOOR)
     {
         world_open_bedroom_door(&app->world, &app->eng.world, &app->a3d);
+        _pph_latch(&app->heur.t_bedroom_door, app->heur.run_sec);
         survival_toast(&app->surv, "Opened bedroom door.");
         return;
     }
@@ -720,14 +1195,20 @@ void _pp_handle_interact(pp_app_t *app, vec3_f32_t gpos, bool blinds_key)
         }
         if (out == KIT_SLEEP_PEACEFUL)
         {
+            _pph_latch(&app->heur.t_first_sleep, app->heur.run_sec);
             if (journal_record_progress(&app->journal, app->clk.day, app->story.max_dist_m,
                                         app->ents.seen_bestiary_mask, app->anom.poems_found_mask))
             {
                 survival_toast(&app->surv, "7 DAYS SURVIVED! PAPER-THIN PERMADEATH MODE UNLOCKED!");
             }
             journal_save_fpfs(&app->journal);
+            juniper_flush_doors(&app->juniper, &app->world, &app->eng.world);
+            app->story.music_play_sec    = app->music.play_sec;
+            app->story.music_event_scars = app->music.event_scars;
             story_save_fpfs(&app->story, &app->world, &app->surv, &app->ents, &app->clk,
                             gpos, app->eng.cam.yaw, app->eng.cam.pitch, PP_RUN_SAVE_PATH, &app->anom);
+            heuristics_export_fpfs(&app->heur, &app->eng.r, &app->tel, &app->cfg, &app->story,
+                                   &app->surv, &app->ents, &app->anom, &app->clk);
         }
         else if (out == KIT_SLEEP_BREACH)
         {
@@ -748,8 +1229,15 @@ void _pp_handle_interact(pp_app_t *app, vec3_f32_t gpos, bool blinds_key)
 
     if (kind == PP_TGT_FRIDGE)
     {
+        bool first_read = !app->story.fridge_read;
         app->story.fridge_read = true;
         sea::audio3d_play_at_named(&app->a3d, "sfx_paper", gpos, 1.5f, 12.0f, 0.85f);
+        if (first_read)
+        {
+            sea::vitals_add(&app->surv.vitals, PP_VIT_LUCIDITY, 6.0f);
+            sea::audio3d_play_at_named(&app->a3d, "sfx_item_pickup", gpos, 1.5f, 12.0f, 0.85f);
+            survival_toast(&app->surv, "Read Mom's note (+6 Lucidity)! Grab gear inside, then head out!");
+        }
         music_trigger_stinger(&app->music, &app->eng.mixer, &app->eng.assets, false);
         sea::tts_params_t tp = story_tts_params(&app->story, SEA_TTS_VOICE_UNCANNY);
         sea::dialogue_show(&app->dlg, &app->eng.mixer, "FRIDGE NOTE",
@@ -787,7 +1275,7 @@ void _pp_handle_interact(pp_app_t *app, vec3_f32_t gpos, bool blinds_key)
         sea::set_mouse_look(&app->eng, false);
         sea::tts_params_t tp = sea::tts_params_default(SEA_TTS_VOICE_ALIEN);
         sea::dialogue_show(&app->dlg, &app->eng.mixer, "THE CRACKED-SUN RIFT",
-                           "The aperture trembles above the monoliths, {name}. Choose how Saturday ends:",
+                           "The sky splits open right above the stones, {name}.{p} It's loud like a giant zipper. Pick how Saturday ends:",
                            &app->story.player_name[0], &tp);
         sea::dialogue_add_choice(&app->dlg, "Fire Resonance Jammer (Sever Seam)");
         sea::dialogue_add_choice(&app->dlg, "Shatter the Tether (Wake Up)");
@@ -797,8 +1285,19 @@ void _pp_handle_interact(pp_app_t *app, vec3_f32_t gpos, bool blinds_key)
 
     if (kind == PP_TGT_LOOT && tidx >= 0)
     {
+        bool was_dyn = (app->world.loots[tidx].is_dynamic != 0);
         if (survival_loot_container(&app->surv, &app->world, (u32)tidx))
         {
+            _pph_latch(&app->heur.t_first_loot, app->heur.run_sec);
+            if (was_dyn)
+            {
+                app->heur.neighbor_loots_opened++;
+                _pph_latch(&app->heur.t_first_neighbor_loot, app->heur.run_sec);
+            }
+            else
+            {
+                app->heur.fixed_loots_opened++;
+            }
             u8 lkind = app->world.loots[tidx].kind;
             u8 *lsfx = (lkind == 13) ? "sfx_safe_clunk"
                      : ((lkind == 2 || lkind == 12) ? "sfx_trunk_pop" : "sfx_drawer_open");
@@ -810,12 +1309,13 @@ void _pp_handle_interact(pp_app_t *app, vec3_f32_t gpos, bool blinds_key)
 
     if (kind == PP_TGT_DOOR && tidx >= 2 && tidx < PP_MAX_DOORS)
     {
-        bool has_pry = (sea::kit_inv_count_item(&app->surv.inv, PP_ITEM_CROWBAR) > 0 ||
-                        sea::kit_inv_count_item(&app->surv.inv, PP_ITEM_FIRE_AXE) > 0);
+        bool has_pry = (sea::kit_inv_count_all(&app->surv.inv, PP_ITEM_CROWBAR) > 0 ||
+                        sea::kit_inv_count_all(&app->surv.inv, PP_ITEM_FIRE_AXE) > 0);
         bool pried = false;
         i32 rc = world_toggle_door(&app->world, &app->eng.world, tidx, &app->a3d, has_pry, &app->bus, &pried);
         if (rc < 0)
         {
+            app->heur.locked_door_rattles++;
             survival_toast(&app->surv, "Locked exterior door -- pry open with Crowbar or Fire Axe!");
         }
         else if (pried)
@@ -842,14 +1342,20 @@ void _pp_handle_interact(pp_app_t *app, vec3_f32_t gpos, bool blinds_key)
         }
         if (out == KIT_SLEEP_PEACEFUL)
         {
+            _pph_latch(&app->heur.t_first_sleep, app->heur.run_sec);
             if (journal_record_progress(&app->journal, app->clk.day, app->story.max_dist_m,
                                         app->ents.seen_bestiary_mask, app->anom.poems_found_mask))
             {
                 survival_toast(&app->surv, "7 DAYS SURVIVED! PAPER-THIN PERMADEATH MODE UNLOCKED!");
             }
             journal_save_fpfs(&app->journal);
+            juniper_flush_doors(&app->juniper, &app->world, &app->eng.world);
+            app->story.music_play_sec    = app->music.play_sec;
+            app->story.music_event_scars = app->music.event_scars;
             story_save_fpfs(&app->story, &app->world, &app->surv, &app->ents, &app->clk,
                             gpos, app->eng.cam.yaw, app->eng.cam.pitch, PP_RUN_SAVE_PATH, &app->anom);
+            heuristics_export_fpfs(&app->heur, &app->eng.r, &app->tel, &app->cfg, &app->story,
+                                   &app->surv, &app->ents, &app->anom, &app->clk);
         }
         else if (out == KIT_SLEEP_BREACH)
         {
@@ -866,12 +1372,74 @@ void _pp_handle_interact(pp_app_t *app, vec3_f32_t gpos, bool blinds_key)
 
     if (kind == PP_TGT_NOTE && tidx >= 0 && tidx < PP_V2_NOTE_COUNT)
     {
+        bool first_n = (app->world.notes[tidx].read == 0);
         app->world.notes[tidx].read = 1;
         app->world.notes_read_mask  = app->world.notes_read_mask | ((u32)1 << tidx);
         sea::audio3d_play_at_named(&app->a3d, "sfx_paper", gpos, 1.5f, 12.0f, 0.85f);
-        sea::tts_params_t tp = story_tts_params(&app->story, SEA_TTS_VOICE_UNCANNY);
+        if (first_n)
+        {
+            sea::vitals_add(&app->surv.vitals, PP_VIT_LUCIDITY, 6.0f);
+        }
+        sea::tts_params_t tp = story_tts_params(&app->story, SEA_TTS_VOICE_LIMINAL_BOY);
         sea::dialogue_show(&app->dlg, &app->eng.mixer, &app->assets.note_titles[tidx][0],
                            &app->assets.txt_notes[tidx][0], &app->story.player_name[0], &tp);
+        return;
+    }
+
+    if (kind == PP_TGT_SCRAP && tidx >= 0 && tidx < PP_MAX_HOUSE_SCRAPS)
+    {
+        pp_house_scrap_t *sc = &app->world.scraps[tidx];
+        sc->read = 1;
+        u8 stitle[48];
+        u8 sbody[SEA_DLG_MAX_TEXT];
+        u32 shash = sc->scrap_hash;
+        if (sc->house_id == PP_SCRAP_CREEK_POEM_ID)
+        {
+            sea::_copy_str_n(&stitle[0], 48, "CREEK CABIN POEM");
+            sea::_copy_str_n(&sbody[0], SEA_DLG_MAX_TEXT, &app->assets.txt_poem[0]);
+        }
+        else
+        {
+            shash = lore_gen_for_house(sc->chunk_cx, sc->chunk_cz, sc->house_id,
+                                       &stitle[0], 48, &sbody[0], SEA_DLG_MAX_TEXT,
+                                       &app->story.player_name[0]);
+        }
+        bool is_new = journal_record_scrap(&app->journal, shash);
+        if (is_new)
+        {
+            journal_save_fpfs(&app->journal);
+            sea::vitals_add(&app->surv.vitals, PP_VIT_LUCIDITY, 6.0f);
+            u8 tmsg[72];
+            c::snprintf(&tmsg[0], 72, "Logged Neighborhood Scrap #%u in Journal (+6 Lucidity)!",
+                        (u64)app->journal.scraps_found);
+            survival_toast(&app->surv, &tmsg[0]);
+        }
+        sea::audio3d_play_at_named(&app->a3d, "sfx_paper", gpos, 1.5f, 12.0f, 0.85f);
+        sea::tts_params_t tp = story_tts_params(&app->story, SEA_TTS_VOICE_LIMINAL_BOY);
+        sea::dialogue_show(&app->dlg, &app->eng.mixer, &stitle[0], &sbody[0],
+                           &app->story.player_name[0], &tp);
+        return;
+    }
+
+    if (kind == PP_TGT_PICKUP && tidx >= 0 && tidx < PP_MAX_PICKUPS)
+    {
+        if (survival_grab_pickup(&app->surv, &app->world, &app->eng.world, (u32)tidx, &app->a3d))
+        {
+            _pph_latch(&app->heur.t_first_loot, app->heur.run_sec);
+            app->heur.fixed_loots_opened++;
+        }
+        return;
+    }
+
+    if (kind == PP_TGT_PP4_LOOT && tidx >= 0)
+    {
+        if (juniper_take_loot(&app->juniper, &app->world, &app->eng.world,
+                              &app->surv, &app->a3d, gpos, tidx) != 0)
+        {
+            _pph_latch(&app->heur.t_first_loot, app->heur.run_sec);
+            app->heur.neighbor_loots_opened++;
+            _pph_latch(&app->heur.t_first_neighbor_loot, app->heur.run_sec);
+        }
         return;
     }
 
@@ -908,9 +1476,23 @@ void _pp_handle_interact(pp_app_t *app, vec3_f32_t gpos, bool blinds_key)
 
     if (kind == PP_TGT_STOVE || kind == PP_TGT_BENCH)
     {
-        app->inv_open = true;
-        app->map_open = false;
+        app->inv_open         = true;
+        app->map_open         = false;
+        app->surv.inv_tab     = 1;
+        app->surv.craft_cat   = (kind == PP_TGT_STOVE) ? 2 : 3;
+        app->surv.craft_page  = 0;
         sea::set_mouse_look(&app->eng, false);
+        return;
+    }
+
+    if (kind == PP_TGT_LOOT_EMPTY)
+    {
+        app->heur.searched_empty_e++;
+        return;
+    }
+    if (kind == PP_TGT_NONE)
+    {
+        app->heur.out_of_reach_e++;
     }
 }
 
@@ -920,22 +1502,36 @@ void _pp_draw_goal_whisper(pp_app_t *app, sea::ui_ctx_t *ui, i32 vp_w, i32 vp_h)
     {
         return;
     }
-    u8 *goal = "Scavenge Overpass (N) or tune Radio [Q]";
+    bool any_looted = false;
+    for (u32 li = 0; li < app->world.loot_count; li++)
+    {
+        if (app->world.loots[li].active != 0 && app->world.loots[li].looted != 0)
+        {
+            any_looted = true;
+            break;
+        }
+    }
+    vec3_f32_t gpos_g = sea::chunks_local_to_global(&app->world.cm, app->pl.feet_pos);
+    f32 hdx = gpos_g.x - app->world.house_origin.x;
+    f32 hdz = gpos_g.z - app->world.house_origin.z;
+    f32 dist_home = sqrt_f32(hdx * hdx + hdz * hdz);
+
+    u8 *goal = "Scavenge houses, Overpass (N) or tune Radio [Q]";
     if (app->shelter.breach_active)
     {
         goal = "BREACH: Hold the house until dawn!";
     }
     else if (!app->story.fridge_read)
     {
-        goal = "Check Mom's sticky note on the fridge";
+        goal = "Check Mom's yellow sticky note on the Fridge [E]";
     }
-    else if (app->world.loots[0].looted == 0 && app->world.loots[1].looted == 0)
+    else if (!any_looted && !app->world.front_door_open && app->heur.t_front_door_exit < 0 && dist_home < 9.0f)
     {
-        goal = "Scavenge Kitchen Pantry & Garage Tool Chest";
+        goal = "Grab Kitchen/Garage supplies [E], or step outside";
     }
     else if (!app->ents.cigar.first_contact_done)
     {
-        goal = "Open Front Door & step onto the street";
+        goal = "Step out onto the street & look up at the sky";
     }
     else
     {
@@ -946,112 +1542,130 @@ void _pp_draw_goal_whisper(pp_app_t *app, sea::ui_ctx_t *ui, i32 vp_w, i32 vp_h)
         }
     }
 
-    i32 gw = 368;
-    i32 gx = vp_w - gw - 12;
-    sea::ui_panel(ui, gx, 10, gw, 24, 0xFF141822, 0xFF44526A);
-    sea::ui_text_clip(ui->cv, gx + 8, 14, gw - 16, goal, 0xFFE8D8A8, 0xFF141822, ui->gw);
+    i32 fgw  = (ui->gw >= 8) ? ui->gw : 8;
+    i32 fgh  = (ui->gh >= 12) ? ui->gh : 16;
+    i32 gw   = (i32)clamp_i((i64)((i32)c::strlen(goal) * fgw + 24), 260, vp_w / 2 - 16);
+    i32 gh_b = fgh + 10;
+    i32 gx   = vp_w - gw - 12;
+    sea::ui_panel(ui, gx, 10, gw, gh_b, 0xFF141822, 0xFF44526A);
+    sea::ui_text_clip(ui->cv, gx + 10, 15, gw - 20, goal, 0xFFE8D8A8, 0xFF141822, fgw);
 
-    /* Subtle compact bottom-right control legend */
-    i32 cw = 332;
-    sea::ui_panel(ui, vp_w - cw - 12, vp_h - 30, cw, 20, 0xFF141822, 0xFF344054);
-    sea::ui_text_clip(ui->cv, vp_w - cw - 6, vp_h - 28, cw - 10,
-                      "[LMB]Hit [E]Use [F]Light [I]Pack [M]Map", 0xFFB8C4D4, 0xFF141822, ui->gw);
+    /* Subtle compact bottom-right streamlined control legend */
+    u8 *ltxt = "[LMB]Use [Q/Whl]Swap [E]Grab [B]Lock [F]Light [I]Gear [M]Map";
+    i32 cw   = (i32)c::strlen(ltxt) * fgw + 18;
+    i32 ch_b = fgh + 8;
+    if (vp_w - cw - 24 > (vp_w / 2) + 270)
+    {
+        sea::ui_panel(ui, vp_w - cw - 12, vp_h - ch_b - 10, cw, ch_b, 0xFF141822, 0xFF344054);
+        sea::ui_text_clip(ui->cv, vp_w - cw - 4, vp_h - ch_b - 6, cw - 12, ltxt, 0xFFB8C4D4, 0xFF141822, fgw);
+    }
 }
 
 /* ---- Title Screen, Pause & Live Feel Settings Menus ---- */
 
 void _pp_draw_settings_panel(pp_app_t *app, sea::ui_ctx_t *ui, i32 vp_w, i32 vp_h)
 {
-    i32 pw = 560;
-    i32 ph = 458;
+    i32 gw    = (ui->gw >= 8) ? ui->gw : 8;
+    i32 gh    = (ui->gh >= 12) ? ui->gh : 16;
+    i32 btn_h = gh + 14;
+    i32 rstep = btn_h + 8;
+    i32 pw    = (i32)clamp_i((i64)(gw * 64 + 64), 580, vp_w - 24);
+    i32 ph    = gh + 28 + rstep * 7 + 16;
+    if (ph > vp_h - 20)
+    {
+        ph = vp_h - 20;
+    }
     i32 px = (vp_w - pw) / 2;
     i32 py = (vp_h - ph) / 2;
+    i32 col_w = (pw - 44) / 2;
+    i32 rx_col = px + 16 + col_w + 12;
     sea::ui_panel(ui, px, py, pw, ph, 0xFF161B26, 0xFFE8C271);
-    sea::ui_text_clip(ui->cv, px + 16, py + 12, pw - 32, "FEEL & STYLE SETTINGS (LIVE)", 0xFFFFF6DC, 0xFF161B26, ui->gw);
+    sea::ui_text_clip(ui->cv, px + 16, py + 12, pw - 32, "FEEL & STYLE SETTINGS (LIVE)", 0xFFFFF6DC, 0xFF161B26, gw);
 
-    i32 ry = py + 44;
+    i32 ry = py + gh + 24;
     bool dirty = false;
     u8 buf[64];
 
     c::snprintf(&buf[0], 64, "Palette: %s", style_name(app->cfg.palette_family));
-    if (sea::ui_button(ui, px + 16, ry, 256, 30, &buf[0], false))
+    if (sea::ui_button(ui, px + 16, ry, col_w, btn_h, &buf[0], false))
     {
         app->cfg.palette_family = (app->cfg.palette_family + 1) % PP_STYLE_COUNT;
         dirty = true;
     }
     c::snprintf(&buf[0], 64, "Bayer Dither: %s", app->cfg.dither_on ? "ON" : "OFF");
-    if (sea::ui_button(ui, px + 286, ry, 256, 30, &buf[0], app->cfg.dither_on, SEA_UI_COL_OK))
+    if (sea::ui_button(ui, rx_col, ry, col_w, btn_h, &buf[0], app->cfg.dither_on, SEA_UI_COL_OK))
     {
         app->cfg.dither_on = !app->cfg.dither_on;
         dirty = true;
     }
-    ry = ry + 38;
+    ry = ry + rstep;
 
+    i32 half_w = (col_w - 8) / 2;
     c::snprintf(&buf[0], 64, "Spread: %d [-4]", (i64)app->cfg.dither_spread_off);
-    if (sea::ui_button(ui, px + 16, ry, 124, 30, &buf[0], false))
+    if (sea::ui_button(ui, px + 16, ry, half_w, btn_h, &buf[0], false))
     {
         app->cfg.dither_spread_off = (i32)clamp_i((i64)app->cfg.dither_spread_off - 4, -24, 24);
         dirty = true;
     }
-    if (sea::ui_button(ui, px + 148, ry, 124, 30, "Spread [+4]", false))
+    if (sea::ui_button(ui, px + 16 + half_w + 8, ry, half_w, btn_h, "Spread [+4]", false))
     {
         app->cfg.dither_spread_off = (i32)clamp_i((i64)app->cfg.dither_spread_off + 4, -24, 24);
         dirty = true;
     }
     c::snprintf(&buf[0], 64, "CRT Scanlines: %s", app->cfg.crt_on ? "ON" : "OFF");
-    if (sea::ui_button(ui, px + 286, ry, 256, 30, &buf[0], app->cfg.crt_on, SEA_UI_COL_OK))
+    if (sea::ui_button(ui, rx_col, ry, col_w, btn_h, &buf[0], app->cfg.crt_on, SEA_UI_COL_OK))
     {
         app->cfg.crt_on = !app->cfg.crt_on;
         dirty = true;
     }
-    ry = ry + 38;
+    ry = ry + rstep;
 
     u8 *sn = (app->cfg.psx_snap_mode == 1) ? "Subtle (2px)"
            : ((app->cfg.psx_snap_mode == 2) ? "Heavy (4px)" : "Off");
     c::snprintf(&buf[0], 64, "PSX Snap: %s", sn);
-    if (sea::ui_button(ui, px + 16, ry, 256, 30, &buf[0], false))
+    if (sea::ui_button(ui, px + 16, ry, col_w, btn_h, &buf[0], false))
     {
         app->cfg.psx_snap_mode = (app->cfg.psx_snap_mode + 1) % 3;
         dirty = true;
     }
     c::snprintf(&buf[0], 64, "Surfaces: %s", app->cfg.textured ? "Textured" : "Flat (#c)");
-    if (sea::ui_button(ui, px + 286, ry, 256, 30, &buf[0], app->cfg.textured, SEA_UI_COL_ACT))
+    if (sea::ui_button(ui, rx_col, ry, col_w, btn_h, &buf[0], app->cfg.textured, SEA_UI_COL_ACT))
     {
         app->cfg.textured = !app->cfg.textured;
         dirty = true;
     }
-    ry = ry + 38;
+    ry = ry + rstep;
 
     c::snprintf(&buf[0], 64, "Skin: %s", sea::dialogue_skin_name(app->cfg.dialogue_skin));
-    if (sea::ui_button(ui, px + 16, ry, 256, 30, &buf[0], false))
+    if (sea::ui_button(ui, px + 16, ry, col_w, btn_h, &buf[0], false))
     {
         app->cfg.dialogue_skin = (app->cfg.dialogue_skin + 1) % SEA_DLG_SKIN_COUNT;
         dirty = true;
     }
     c::snprintf(&buf[0], 64, "Walker: %s", fw_style_name(app->cfg.flat_walker_style));
-    if (sea::ui_button(ui, px + 286, ry, 256, 30, &buf[0], false))
+    if (sea::ui_button(ui, rx_col, ry, col_w, btn_h, &buf[0], false))
     {
         app->cfg.flat_walker_style = (app->cfg.flat_walker_style + 1) % 4;
         dirty = true;
     }
-    ry = ry + 38;
+    ry = ry + rstep;
 
     c::snprintf(&buf[0], 64, "Audio: %s", audio_mode_name(app->cfg.audio_mode));
-    if (sea::ui_button(ui, px + 16, ry, 256, 30, &buf[0], false))
+    if (sea::ui_button(ui, px + 16, ry, col_w, btn_h, &buf[0], false))
     {
         app->cfg.audio_mode = (app->cfg.audio_mode + 1) % PP_AUDIO_COUNT;
         app_sync_audio_mode(app, true);
     }
     c::snprintf(&buf[0], 64, "Formant TTS: %s", app->cfg.tts_on ? "ON" : "OFF");
-    if (sea::ui_button(ui, px + 286, ry, 256, 30, &buf[0], app->cfg.tts_on, SEA_UI_COL_OK))
+    if (sea::ui_button(ui, rx_col, ry, col_w, btn_h, &buf[0], app->cfg.tts_on, SEA_UI_COL_OK))
     {
         app->cfg.tts_on = !app->cfg.tts_on;
         dirty = true;
     }
-    ry = ry + 38;
+    ry = ry + rstep;
 
     c::snprintf(&buf[0], 64, "Tier [F5]: %s", render_tier_name(app->cfg.render_tier));
-    if (sea::ui_button(ui, px + 16, ry, 256, 30, &buf[0], app->cfg.render_tier != SEA_PIPE_PSX_FLAT, SEA_UI_COL_ACT))
+    if (sea::ui_button(ui, px + 16, ry, col_w, btn_h, &buf[0], app->cfg.render_tier != SEA_PIPE_PSX_FLAT, SEA_UI_COL_ACT))
     {
         app->cfg.render_tier = (app->cfg.render_tier + 1) % 4;
         dirty = true;
@@ -1062,15 +1676,15 @@ void _pp_draw_settings_panel(pp_app_t *app, sea::ui_ctx_t *ui, i32 vp_w, i32 vp_
         gmode = "HD520-3D (SW)";
     }
     c::snprintf(&buf[0], 64, "GPU [F6]: %s", gmode);
-    if (sea::ui_button(ui, px + 286, ry, 256, 30, &buf[0], gpu::is_3d_active() || gpu::is_sim_3d(), SEA_UI_COL_ACT))
+    if (sea::ui_button(ui, rx_col, ry, col_w, btn_h, &buf[0], gpu::is_3d_active() || gpu::is_sim_3d(), SEA_UI_COL_ACT))
     {
         gpu::cycle_mode();
         app->eng.r.use_gpu  = gpu::is_enabled();
         app->modal_bg_valid = false;
     }
-    ry = ry + 38;
+    ry = ry + rstep;
 
-    if (sea::ui_button(ui, px + 16, ry, 526, 32, "SAVE & CLOSE SETTINGS", true, SEA_UI_COL_OK))
+    if (sea::ui_button(ui, px + 16, ry, pw - 32, btn_h + 2, "SAVE & CLOSE SETTINGS", true, SEA_UI_COL_OK))
     {
         settings_save_fpfs(&app->cfg);
         app->settings_open = false;
@@ -1163,28 +1777,39 @@ void _pp_draw_title_ui(pp_app_t *app, sea::ui_ctx_t *ui, i32 vp_w, i32 vp_h)
 
     _pp_poll_name_keys(&app->story.player_name[0], 17);
 
-    i32 pw = 520;
-    i32 ph = 376;
+    i32 gw    = (ui->gw >= 8) ? ui->gw : 8;
+    i32 gh    = (ui->gh >= 12) ? ui->gh : 16;
+    i32 btn_h = gh + 16;
+    i32 rstep = btn_h + 10;
+    i32 pw    = (i32)clamp_i((i64)(gw * 56 + 64), 540, vp_w - 24);
+    i32 ph    = gh * 2 + 44 + rstep * 6 + 18;
+    if (ph > vp_h - 20) { ph = vp_h - 20; }
     i32 px = (vp_w - pw) / 2;
     i32 py = (vp_h - ph) / 2;
+    i32 in_w = pw - 40;
+    i32 m3_w = (in_w - 20) / 3;
+    i32 h2_w = (in_w - 14) / 2;
 
     sea::ui_panel(ui, px, py, pw, ph, 0xFFF4ECDA, 0xFF22283D);
-    sea::ui_text_clip(ui->cv, px + 20, py + 16, pw - 40, "PAPER PLAINS  --  COMPLETE EDITION", 0xFF22283D, 0xFFF4ECDA, ui->gw);
-    sea::ui_text_clip(ui->cv, px + 20, py + 38, pw - 40, "Just turned 18. Everyone is gone. Saturday continues.", 0xFF685E50, 0xFFF4ECDA, ui->gw);
+    i32 cy = py + 16;
+    sea::ui_text_clip(ui->cv, px + 20, cy, in_w, "PAPER PLAINS  --  COMPLETE EDITION", 0xFF22283D, 0xFFF4ECDA, gw);
+    cy = cy + gh + 6;
+    sea::ui_text_clip(ui->cv, px + 20, cy, in_w, "Just turned 18. Everyone is gone. Saturday continues.", 0xFF685E50, 0xFFF4ECDA, gw);
+    cy = cy + gh + 14;
 
     /* Mode selector (Story / Survival / 7-Day Unlockable Paper-Thin Permadeath) */
-    if (sea::ui_button(ui, px + 20, py + 72, 152, 32, "STORY MODE",
+    if (sea::ui_button(ui, px + 20, cy, m3_w, btn_h, "STORY MODE",
                        app->story.game_mode == PP_MODE_STORY, SEA_UI_COL_ACT))
     {
         app->story.game_mode = PP_MODE_STORY;
     }
-    if (sea::ui_button(ui, px + 182, py + 72, 152, 32, "SURVIVAL",
+    if (sea::ui_button(ui, px + 20 + m3_w + 10, cy, m3_w, btn_h, "SURVIVAL",
                        app->story.game_mode == PP_MODE_SURVIVAL, SEA_UI_COL_DANGER))
     {
         app->story.game_mode = PP_MODE_SURVIVAL;
     }
     u8 *pt_lbl = app->journal.paper_thin_unlocked ? "PAPER-THIN" : "LOCKED (7d)";
-    if (sea::ui_button(ui, px + 344, py + 72, 156, 32, pt_lbl,
+    if (sea::ui_button(ui, px + 20 + (m3_w + 10) * 2, cy, in_w - (m3_w + 10) * 2, btn_h, pt_lbl,
                        app->story.game_mode == PP_MODE_PAPER_THIN, SEA_UI_COL_DANGER))
     {
         if (app->journal.paper_thin_unlocked)
@@ -1196,27 +1821,30 @@ void _pp_draw_title_ui(pp_app_t *app, sea::ui_ctx_t *ui, i32 vp_w, i32 vp_h)
             survival_toast(&app->surv, "Survive 7 full days in any run to unlock Paper-Thin Permadeath!");
         }
     }
+    cy = cy + rstep;
 
     /* Name entry prompt */
     u8 nbuf[48];
     c::snprintf(&nbuf[0], 48, "Name (Type A-Z): %s_", &app->story.player_name[0]);
-    sea::ui_panel(ui, px + 20, py + 116, 480, 32, 0xFFFFFFFF, 0xFF45526B);
-    sea::ui_text_clip(ui->cv, px + 28, py + 123, 464, &nbuf[0], 0xFF22283D, 0xFFFFFFFF, ui->gw);
+    sea::ui_panel(ui, px + 20, cy, in_w, btn_h, 0xFFFFFFFF, 0xFF45526B);
+    sea::ui_text_clip(ui->cv, px + 28, cy + (btn_h - gh) / 2, in_w - 16, &nbuf[0], 0xFF22283D, 0xFFFFFFFF, gw);
+    cy = cy + rstep;
 
     /* Boy / Girl selector */
-    if (sea::ui_button(ui, px + 20, py + 160, 232, 30, "BOY",
+    if (sea::ui_button(ui, px + 20, cy, h2_w, btn_h, "BOY",
                        app->story.gender == PP_GENDER_BOY, SEA_UI_COL_ACT))
     {
         app->story.gender = PP_GENDER_BOY;
     }
-    if (sea::ui_button(ui, px + 268, py + 160, 232, 30, "GIRL",
+    if (sea::ui_button(ui, px + 20 + h2_w + 14, cy, in_w - h2_w - 14, btn_h, "GIRL",
                        app->story.gender == PP_GENDER_GIRL, SEA_UI_COL_ACT))
     {
         app->story.gender = PP_GENDER_GIRL;
     }
+    cy = cy + rstep;
 
     /* Start / Continue / Settings / Journal ([Enter] also starts immediately!) */
-    if (sea::ui_button(ui, px + 20, py + 204, 480, 36, "START NEW SATURDAY (6-BEAT OPENING) [Enter]", true, SEA_UI_COL_OK) ||
+    if (sea::ui_button(ui, px + 20, cy, in_w, btn_h + 4, "START NEW SATURDAY (6-BEAT OPENING) [Enter]", true, SEA_UI_COL_OK) ||
         input::pressed(SC_ENTER))
     {
         if (app->story.player_name[0] == 0)
@@ -1234,6 +1862,7 @@ void _pp_draw_title_ui(pp_app_t *app, sea::ui_ctx_t *ui, i32 vp_w, i32 vp_h)
         if (!app->world_pristine || app->story.gender != (u32)app->world.gender)
         {
             _pp_draw_loading_splash(app->eng.cv, "Preparing a fresh Saturday morning...", 40);
+            juniper_shutdown(&app->juniper, &app->world, &app->eng.world);
             survival_shutdown(&app->surv, &app->eng.world);
             anomalies_shutdown(&app->anom, &app->eng.world);
             shelter_shutdown(&app->shelter, &app->eng.world);
@@ -1241,6 +1870,8 @@ void _pp_draw_title_ui(pp_app_t *app, sea::ui_ctx_t *ui, i32 vp_w, i32 vp_h)
             world_shutdown(&app->world, &app->eng.world);
 
             world_init(&app->world, &app->eng.world, &app->assets, (u8)app->story.gender, false);
+            juniper_init(&app->juniper);
+            juniper_update(&app->juniper, &app->world, &app->eng.world, &app->eng.assets, app->world.house_origin, 0);
             survival_init(&app->surv, &app->assets, PP_WORLD_SEED);
             anomalies_register_radio_stations(&app->surv.radio, &app->world, &app->assets);
             shelter_init(&app->shelter, &app->world, &app->eng.world, &app->assets);
@@ -1251,16 +1882,22 @@ void _pp_draw_title_ui(pp_app_t *app, sea::ui_ctx_t *ui, i32 vp_w, i32 vp_h)
         manifest_apply_fp_sleeves(&app->eng.assets, &app->assets, app->story.gender);
         sea::particles_clear(&app->particles);
         sea::audio3d_stop_all(&app->a3d);
-        music_stop_all(&app->music, &app->eng.mixer);
+        music_reset_run(&app->music, &app->eng.mixer);
         app->surv.toast_timer    = 0.0f;
         app->sun_crack_sfx_fired = false;
         app->modal_bg_valid      = false;
         story_start_new_run(&app->story, &app->cut, &app->world, &app->pl, &app->clk, &app->sky);
+        _pp_music_sync_trackers(app);
+        heuristics_reset_run(&app->heur);
         app_sync_audio_mode(app, true);
     }
-    if (sea::ui_button(ui, px + 20, py + 248, 232, 32, "CONTINUE SLEEP SAVE", false))
+    cy = cy + rstep + 4;
+
+    if (sea::ui_button(ui, px + 20, cy, h2_w, btn_h, "CONTINUE SLEEP SAVE", false))
     {
         _pp_draw_loading_splash(app->eng.cv, "Restoring saved Dawn run...", 50);
+        juniper_shutdown(&app->juniper, &app->world, &app->eng.world);
+        juniper_init(&app->juniper);
         if (story_load_fpfs(&app->story, &app->world, &app->surv, &app->shelter,
                             &app->ents, &app->eng.world, &app->assets, &app->clk,
                             &app->pl, &app->eng.cam, PP_RUN_SAVE_PATH, &app->anom, true))
@@ -1268,12 +1905,16 @@ void _pp_draw_title_ui(pp_app_t *app, sea::ui_ctx_t *ui, i32 vp_w, i32 vp_h)
             sea::dialogue_dismiss(&app->dlg, &app->eng.mixer);
             sea::audio3d_stop_all(&app->a3d);
             sea::particles_clear(&app->particles);
-            music_stop_all(&app->music, &app->eng.mixer);
+            _pp_music_sync_from_story(app);
             app->world_pristine       = false;
             manifest_apply_fp_sleeves(&app->eng.assets, &app->assets, app->story.gender);
             app->story.has_sleep_save = true;
             app->surv.toast_timer     = 0.0f;
             app->modal_bg_valid       = false;
+            {
+                vec3_f32_t load_g = sea::chunks_local_to_global(&app->world.cm, app->pl.feet_pos);
+                juniper_update(&app->juniper, &app->world, &app->eng.world, &app->eng.assets, load_g, 25);
+            }
             sea::set_mouse_look(&app->eng, true);
             app_sync_audio_mode(app, true);
         }
@@ -1283,17 +1924,19 @@ void _pp_draw_title_ui(pp_app_t *app, sea::ui_ctx_t *ui, i32 vp_w, i32 vp_h)
             survival_toast(&app->surv, "No saved Dawn run found yet.");
         }
     }
-    if (sea::ui_button(ui, px + 268, py + 248, 232, 32, "FEEL & STYLE SETTINGS", false))
+    if (sea::ui_button(ui, px + 20 + h2_w + 14, cy, in_w - h2_w - 14, btn_h, "FEEL & STYLE SETTINGS", false))
     {
         app->settings_open = true;
     }
+    cy = cy + rstep;
+
     u8 jbtn[48];
     c::snprintf(&jbtn[0], 48, "REMEMBRANCE JOURNAL (%u/6)", (u64)journal_endings_count(&app->journal));
-    if (sea::ui_button(ui, px + 20, py + 288, 232, 32, &jbtn[0], false, SEA_UI_COL_ACT))
+    if (sea::ui_button(ui, px + 20, cy, h2_w, btn_h, &jbtn[0], false, SEA_UI_COL_ACT))
     {
         app->journal_open = true;
     }
-    if (sea::ui_button(ui, px + 268, py + 288, 232, 32, "QUIT TO SHELL", false, SEA_UI_COL_DANGER))
+    if (sea::ui_button(ui, px + 20 + h2_w + 14, cy, in_w - h2_w - 14, btn_h, "QUIT TO SHELL", false, SEA_UI_COL_DANGER))
     {
         app->quit_requested = true;
     }
@@ -1315,14 +1958,21 @@ void _pp_draw_pause_ui(pp_app_t *app, sea::ui_ctx_t *ui, i32 vp_w, i32 vp_h)
         return;
     }
 
-    i32 pw = 340;
-    i32 ph = 282;
+    i32 gw    = (ui->gw >= 8) ? ui->gw : 8;
+    i32 gh    = (ui->gh >= 12) ? ui->gh : 16;
+    i32 btn_h = gh + 16;
+    i32 rstep = btn_h + 10;
+    i32 pw    = (i32)clamp_i((i64)(gw * 34 + 64), 360, vp_w - 24);
+    i32 ph    = gh + 32 + rstep * 6 + 14;
+    if (ph > vp_h - 20) { ph = vp_h - 20; }
     i32 px = (vp_w - pw) / 2;
     i32 py = (vp_h - ph) / 2;
+    i32 bw = pw - 48;
     sea::ui_panel(ui, px, py, pw, ph, 0xFF161B26, 0xFFE8C271);
-    sea::ui_text_clip(ui->cv, px + 20, py + 14, pw - 40, "PAUSED  --  PAPER PLAINS", 0xFFFFF6DC, 0xFF161B26, ui->gw);
+    sea::ui_text_clip(ui->cv, px + 20, py + 14, pw - 40, "PAUSED  --  PAPER PLAINS", 0xFFFFF6DC, 0xFF161B26, gw);
 
-    if (sea::ui_button(ui, px + 24, py + 48, 292, 34, "RESUME [Esc]", true, SEA_UI_COL_OK))
+    i32 cy = py + gh + 28;
+    if (sea::ui_button(ui, px + 24, cy, bw, btn_h, "RESUME [Esc]", true, SEA_UI_COL_OK))
     {
         app->pause_open = false;
         bool cdlg = (app->dlg.active && app->dlg.choice_count > 0);
@@ -1331,16 +1981,26 @@ void _pp_draw_pause_ui(pp_app_t *app, sea::ui_ctx_t *ui, i32 vp_w, i32 vp_h)
                           (app->story.phase == PP_PHASE_CUTSCENE && sea::cutscene_is_playable(&app->cut)));
         sea::set_mouse_look(&app->eng, want_lock);
     }
-    if (sea::ui_button(ui, px + 24, py + 90, 292, 34, "FEEL & STYLE SETTINGS", false))
+    cy = cy + rstep;
+    if (sea::ui_button(ui, px + 24, cy, bw, btn_h, "FEEL & STYLE SETTINGS", false))
     {
         app->settings_open = true;
     }
-    if (sea::ui_button(ui, px + 24, py + 132, 292, 34, "REMEMBRANCE JOURNAL", false, SEA_UI_COL_ACT))
+    cy = cy + rstep;
+    if (sea::ui_button(ui, px + 24, cy, bw, btn_h, "REMEMBRANCE JOURNAL", false, SEA_UI_COL_ACT))
     {
         app->journal_open = true;
     }
+    cy = cy + rstep;
+    if (sea::ui_button(ui, px + 24, cy, bw, btn_h, "DEV DEBUG TOOLS [F10]", false, SEA_UI_COL_ACT))
+    {
+        app->pause_open = false;
+        app->debug_open = true;
+        sea::set_mouse_look(&app->eng, false);
+    }
+    cy = cy + rstep;
     bool can_save = (app->story.phase == PP_PHASE_PLAY);
-    if (sea::ui_button(ui, px + 24, py + 174, 292, 34,
+    if (sea::ui_button(ui, px + 24, cy, bw, btn_h,
                        can_save ? "SAVE & QUIT SNAPSHOT" : "SAVE (PLAY PHASE ONLY)",
                        false, can_save ? SEA_UI_COL_ACT : SEA_UI_COL_BTN) && can_save)
     {
@@ -1348,12 +2008,16 @@ void _pp_draw_pause_ui(pp_app_t *app, sea::ui_ctx_t *ui, i32 vp_w, i32 vp_h)
         journal_record_progress(&app->journal, app->clk.day, app->story.max_dist_m,
                                 app->ents.seen_bestiary_mask, app->anom.poems_found_mask);
         journal_save_fpfs(&app->journal);
+        juniper_flush_doors(&app->juniper, &app->world, &app->eng.world);
+        app->story.music_play_sec    = app->music.play_sec;
+        app->story.music_event_scars = app->music.event_scars;
         story_save_fpfs(&app->story, &app->world, &app->surv, &app->ents, &app->clk,
                         gpos, app->eng.cam.yaw, app->eng.cam.pitch, PP_RUN_SAVE_PATH, &app->anom);
         settings_save_fpfs(&app->cfg);
         app->quit_requested = true;
     }
-    if (sea::ui_button(ui, px + 24, py + 216, 292, 34, "QUIT WITHOUT SAVING", false, SEA_UI_COL_DANGER))
+    cy = cy + rstep;
+    if (sea::ui_button(ui, px + 24, cy, bw, btn_h, "QUIT WITHOUT SAVING", false, SEA_UI_COL_DANGER))
     {
         app->quit_requested = true;
     }
@@ -1389,11 +2053,12 @@ void _pp_handle_escape(pp_app_t *app, bool choice_dlg)
         {
             app->journal_open = false;
         }
-        else if (app->inv_open || app->map_open || app->anom.radio_ui_open)
+        else if (app->inv_open || app->map_open || app->anom.radio_ui_open || app->debug_open)
         {
             app->inv_open           = false;
             app->map_open           = false;
             app->anom.radio_ui_open = false;
+            app->debug_open         = false;
             sea::set_mouse_look(&app->eng, !choice_dlg);
         }
         else if (app->dlg.active && app->dlg.choice_count == 0 && !app->pause_open)
@@ -1463,6 +2128,8 @@ void paper_plains_run()
     _pp_draw_loading_splash(app->eng.cv, "Building cul-de-sac & neighborhood chunks...", 82);
 
     world_init(&app->world, &app->eng.world, &app->assets, (u8)app->story.gender, false);
+    juniper_init(&app->juniper);
+    juniper_update(&app->juniper, &app->world, &app->eng.world, &app->eng.assets, app->world.house_origin, 0);
     app->world_pristine = true;
     survival_init(&app->surv, &app->assets, PP_WORLD_SEED);
     anomalies_register_radio_stations(&app->surv.radio, &app->world, &app->assets);
@@ -1473,6 +2140,7 @@ void paper_plains_run()
     _pp_draw_loading_splash(app->eng.cv, "Ready.", 100);
 
     sea::clock_init(&app->clk, 8.5f, 0.55f, 1, 5);
+    _pp_music_sync_trackers(app);
     sea::sky_init(&app->sky);
     app->sky.sun_crack_amount = 0.88f;
     sea::sky_eval_clock(&app->sky, &app->clk);
@@ -1486,6 +2154,7 @@ void paper_plains_run()
     /* Re-anchor frame clock & telemetry after startup I/O so Frame 1 is not polluted by load time */
     glib::frame_init(&app->eng.frame, app->eng.win, 60);
     sea::telemetry_reset(&app->tel);
+    heuristics_init(&app->heur);
 
     f32 title_ang = 0.0f;
 
@@ -1541,7 +2210,7 @@ void paper_plains_run()
         bool choice_dlg = (app->dlg.active && app->dlg.choice_count > 0);
         bool modal = (app->story.phase == PP_PHASE_TITLE || app->story.phase == PP_PHASE_ENDING ||
                       app->pause_open || app->inv_open || app->map_open || app->anom.radio_ui_open ||
-                      choice_dlg);
+                      app->debug_open || choice_dlg);
         bool space_used      = false;
         bool lmb_used_by_dlg = false;
 
@@ -1570,6 +2239,21 @@ void paper_plains_run()
             u8 gmsg[64];
             c::snprintf(&gmsg[0], 64, "GPU Backend: %s", gpu::mode_name());
             survival_toast(&app->surv, &gmsg[0]);
+        }
+        if (input::pressed(SC_F8))
+        {
+            bool hok = heuristics_export_fpfs(&app->heur, &app->eng.r, &app->tel, &app->cfg, &app->story,
+                                              &app->surv, &app->ents, &app->anom, &app->clk);
+            survival_toast(&app->surv, hok ? "Saved /logs/pp_playtest.txt" : "Failed to save /logs/pp_playtest.txt");
+        }
+        if (input::pressed(SC_F10) && app->story.phase != PP_PHASE_TITLE && app->story.phase != PP_PHASE_ENDING)
+        {
+            app->debug_open         = !app->debug_open;
+            app->inv_open           = false;
+            app->map_open           = false;
+            app->anom.radio_ui_open = false;
+            app->pause_open         = false;
+            sea::set_mouse_look(&app->eng, !app->debug_open && !choice_dlg);
         }
 
         /* Esc closes sub-modals on Title or toggles Pause / closes overlays in-game */
@@ -1641,8 +2325,14 @@ void paper_plains_run()
                     sea::set_mouse_look(&app->eng, true);
                 }
                 bool m_ok = app->eng.mouse_locked && !app->eng.skip_mouse_frame;
-                f32 dy = m_ok ? clamp_f32((f32)input::mouse_dx() * 0.0035f, -0.45f, 0.45f) : 0.0f;
-                f32 dp = m_ok ? clamp_f32(-(f32)input::mouse_dy() * 0.0035f, -0.45f, 0.45f) : 0.0f;
+                i64 rdx_c = m_ok ? input::mouse_dx() : 0;
+                i64 rdy_c = m_ok ? input::mouse_dy() : 0;
+                if (m_ok)
+                {
+                    heuristics_sample_mouse(&app->heur, rdx_c, rdy_c);
+                }
+                f32 dy = m_ok ? clamp_f32((f32)rdx_c * 0.0035f, -0.45f, 0.45f) : 0.0f;
+                f32 dp = m_ok ? clamp_f32(-(f32)rdy_c * 0.0035f, -0.45f, 0.45f) : 0.0f;
                 if (input::down(SC_LEFT))
                 {
                     dy = dy - 2.0f * dt;
@@ -1701,31 +2391,28 @@ void paper_plains_run()
                 {
                     pinp.jump = false;
                 }
+                vec3_f32_t prev_gpos_b3 = sea::chunks_local_to_global(&app->world.cm, app->pl.feet_pos);
+                bool prev_gnd_b3        = app->pl.on_ground;
                 sea::player_move(&app->pl, &app->world.pw, &app->eng.world, &pinp, dt);
                 survival_update(&app->surv, &app->eng.world, &app->pl, &app->clk, dt);
                 sea::player_sync_camera(&app->pl, &app->eng.cam);
                 app->eng.cam.pos.y = app->eng.cam.pos.y + sin_f32(app->surv.walk_bob_phase * 2.0f) * 0.025f * app->surv.walk_bob_amp - app->surv.land_dip;
                 vec3_f32_t gpos = sea::chunks_local_to_global(&app->world.cm, app->pl.feet_pos);
-                if (input::pressed(SC_1))
+                update_player_footsteps(&app->world, &app->surv, &app->pl, &app->a3d,
+                                        prev_gpos_b3, gpos, prev_gnd_b3, dt, &app->footstep_sfx_h, &app->particles);
+                if (input::pressed(SC_F))
                 {
-                    app->surv.inv.selected_hotbar = 0;
+                    survival_toggle_flashlight(&app->surv);
                 }
-                if (input::pressed(SC_2))
+                i64 wh_b3 = input::wheel();
+                if (input::pressed(SC_Q) || wh_b3 != 0)
                 {
-                    app->surv.inv.selected_hotbar = 1;
+                    sea::kit_inv_cycle_equip(&app->surv.inv, (wh_b3 < 0) ? -1 : 1);
                 }
-                if (input::pressed(SC_3))
-                {
-                    app->surv.inv.selected_hotbar = 2;
-                }
-                if (input::pressed(SC_4))
-                {
-                    app->surv.inv.selected_hotbar = 3;
-                }
-                if (input::pressed(SC_5))
-                {
-                    app->surv.inv.selected_hotbar = 4;
-                }
+                if (input::pressed(SC_1) && app->surv.inv.equip[0].def_id != 0) { app->surv.inv.selected_equip = (app->surv.inv.selected_equip == 0) ? -1 : 0; }
+                if (input::pressed(SC_2) && app->surv.inv.equip[1].def_id != 0) { app->surv.inv.selected_equip = (app->surv.inv.selected_equip == 1) ? -1 : 1; }
+                if (input::pressed(SC_3) && app->surv.inv.equip[2].def_id != 0) { app->surv.inv.selected_equip = (app->surv.inv.selected_equip == 2) ? -1 : 2; }
+                if (input::pressed(SC_4) && app->surv.inv.equip[3].def_id != 0) { app->surv.inv.selected_equip = (app->surv.inv.selected_equip == 3) ? -1 : 3; }
                 if (input::mouse_pressed(0) && app->eng.mouse_locked && !app->dlg.active && !lmb_used_by_dlg)
                 {
                     f32 admg = 0.0f;
@@ -1735,14 +2422,22 @@ void paper_plains_run()
                                           &app->a3d, &app->bus, gpos, app->eng.cam.forward,
                                           false, &admg, &arng, &is_gun, &app->world);
                 }
-                if (input::pressed(SC_E) &&
-                    vec3_f32_length(vec3_f32_sub(vec3_f32(gpos.x, gpos.y + app->pl.eye_height, gpos.z),
-                                                 app->world.bedroom_door_pos)) < 3.2f)
+                if (input::pressed(SC_E))
                 {
-                    world_open_bedroom_door(&app->world, &app->eng.world, &app->a3d);
-                    sea::dialogue_dismiss(&app->dlg, &app->eng.mixer);
-                    sea::set_mouse_look(&app->eng, false);
-                    sea::cutscene_complete_goal(&app->cut, PP_GOAL_BEDROOM_DOOR);
+                    i32 b3_idx = -1;
+                    u32 b3_k = _pp_pick_interact_target(app, gpos, &b3_idx, (u8 *)(0), 0);
+                    if (b3_k == PP_TGT_PICKUP && b3_idx >= 0)
+                    {
+                        survival_grab_pickup(&app->surv, &app->world, &app->eng.world, (u32)b3_idx, &app->a3d);
+                    }
+                    else if (b3_k == PP_TGT_BED_DOOR)
+                    {
+                        world_open_bedroom_door(&app->world, &app->eng.world, &app->a3d);
+                        _pph_latch(&app->heur.t_bedroom_door, app->heur.run_sec);
+                        sea::dialogue_dismiss(&app->dlg, &app->eng.mixer);
+                        sea::set_mouse_look(&app->eng, false);
+                        sea::cutscene_complete_goal(&app->cut, PP_GOAL_BEDROOM_DOOR);
+                    }
                 }
             }
             else if (app->eng.mouse_look)
@@ -1764,7 +2459,7 @@ void paper_plains_run()
         }
         else if (app->story.phase == PP_PHASE_PLAY && !app->pause_open)
         {
-            if (!choice_dlg && input::pressed(SC_I))
+            if (!choice_dlg && !app->debug_open && input::pressed(SC_I))
             {
                 if (app->dlg.active && app->dlg.choice_count == 0)
                 {
@@ -1775,7 +2470,32 @@ void paper_plains_run()
                 app->anom.radio_ui_open = false;
                 sea::set_mouse_look(&app->eng, !app->inv_open);
             }
-            if (!choice_dlg && input::pressed(SC_M))
+            if (app->inv_open)
+            {
+                if (input::pressed(SC_TAB))
+                {
+                    app->surv.inv_tab = (app->surv.inv_tab + 1) % 3;
+                }
+                if (input::pressed(SC_1)) { app->surv.inv_tab = 0; }
+                if (input::pressed(SC_2)) { app->surv.inv_tab = 1; }
+                if (input::pressed(SC_3))
+                {
+                    app->surv.inv_tab = 2;
+                    if (app->surv.radio.power_on == 0)
+                    {
+                        sea::radio_set_power(&app->surv.radio, true);
+                    }
+                }
+                if (app->surv.inv_tab == 2)
+                {
+                    f32 rstep = (app->surv.radio.band == KIT_BAND_AM) ? 10.0f : 200.0f;
+                    i64 wh = input::wheel();
+                    if (wh != 0) { sea::radio_tune(&app->surv.radio, (wh > 0) ? rstep : -rstep); }
+                    if (input::pressed(SC_LBRACKET)) { sea::radio_tune(&app->surv.radio, -rstep); }
+                    if (input::pressed(SC_RBRACKET)) { sea::radio_tune(&app->surv.radio, rstep); }
+                }
+            }
+            if (!choice_dlg && !app->debug_open && input::pressed(SC_M))
             {
                 if (app->dlg.active && app->dlg.choice_count == 0)
                 {
@@ -1785,25 +2505,6 @@ void paper_plains_run()
                 app->inv_open           = false;
                 app->anom.radio_ui_open = false;
                 sea::set_mouse_look(&app->eng, !app->map_open);
-            }
-            if (!choice_dlg && input::pressed(SC_Q))
-            {
-                if (app->dlg.active && app->dlg.choice_count == 0)
-                {
-                    sea::dialogue_dismiss(&app->dlg, &app->eng.mixer);
-                }
-                app->anom.radio_ui_open = !app->anom.radio_ui_open;
-                app->inv_open = false;
-                app->map_open = false;
-                if (app->anom.radio_ui_open && app->surv.radio.power_on == 0)
-                {
-                    sea::radio_set_power(&app->surv.radio, true);
-                }
-                if (app->anom.radio_ui_open)
-                {
-                    app->surv.fp_anim.pending_act = 1;
-                }
-                sea::set_mouse_look(&app->eng, !app->anom.radio_ui_open);
             }
             if (app->anom.radio_ui_open)
             {
@@ -1823,37 +2524,66 @@ void paper_plains_run()
                 }
             }
 
-            if (!app->inv_open && !app->map_open && !app->anom.radio_ui_open && !choice_dlg)
+            if (!app->inv_open && !app->map_open && !app->anom.radio_ui_open && !app->debug_open && !choice_dlg)
             {
                 if (input::pressed(SC_F))
                 {
                     survival_toggle_flashlight(&app->surv);
                 }
-                if (input::pressed(SC_1))
+                /* Instant Quick Hot-Swap: [Q] or Mouse Wheel cycles Hands <-> Melee <-> Sidearm <-> Primary <-> Utility */
+                i64 wh_sw = input::wheel();
+                if (input::pressed(SC_Q) || wh_sw != 0)
                 {
-                    app->surv.inv.selected_hotbar = 0;
+                    sea::kit_inv_cycle_equip(&app->surv.inv, (wh_sw < 0) ? -1 : 1);
                 }
-                if (input::pressed(SC_2))
+                if (input::pressed(SC_1) && app->surv.inv.equip[0].def_id != 0)
                 {
-                    app->surv.inv.selected_hotbar = 1;
+                    app->surv.inv.selected_equip = (app->surv.inv.selected_equip == 0) ? -1 : 0;
                 }
-                if (input::pressed(SC_3))
+                if (input::pressed(SC_2) && app->surv.inv.equip[1].def_id != 0)
                 {
-                    app->surv.inv.selected_hotbar = 2;
+                    app->surv.inv.selected_equip = (app->surv.inv.selected_equip == 1) ? -1 : 1;
                 }
-                if (input::pressed(SC_4))
+                if (input::pressed(SC_3) && app->surv.inv.equip[2].def_id != 0)
                 {
-                    app->surv.inv.selected_hotbar = 3;
+                    app->surv.inv.selected_equip = (app->surv.inv.selected_equip == 2) ? -1 : 2;
+                }
+                if (input::pressed(SC_4) && app->surv.inv.equip[3].def_id != 0)
+                {
+                    app->surv.inv.selected_equip = (app->surv.inv.selected_equip == 3) ? -1 : 3;
                 }
                 if (input::pressed(SC_5))
                 {
-                    app->surv.inv.selected_hotbar = 4;
+                    /* Quick-wrap Cloth Bandage from Utility slot or Backpack */
+                    if (app->surv.inv.equip[3].def_id == PP_ITEM_BANDAGE)
+                    {
+                        survival_consume_inst(&app->surv, &app->surv.inv.equip[3], true, 3, &app->a3d,
+                                              sea::chunks_local_to_global(&app->world.cm, app->pl.feet_pos));
+                    }
+                    else
+                    {
+                        for (u32 bi = 0; bi < app->surv.inv.active_slots; bi++)
+                        {
+                            if (app->surv.inv.grid[bi].def_id == PP_ITEM_BANDAGE)
+                            {
+                                survival_consume_slot(&app->surv, bi, &app->a3d,
+                                                      sea::chunks_local_to_global(&app->world.cm, app->pl.feet_pos));
+                                break;
+                            }
+                        }
+                    }
                 }
 
                 u64 phys_t0 = sea::telemetry_mark();
                 bool m_ok = app->eng.mouse_locked && !app->eng.skip_mouse_frame;
-                f32 dy = m_ok ? clamp_f32((f32)input::mouse_dx() * 0.0035f, -0.45f, 0.45f) : 0.0f;
-                f32 dp = m_ok ? clamp_f32(-(f32)input::mouse_dy() * 0.0035f, -0.45f, 0.45f) : 0.0f;
+                i64 rdx_p = m_ok ? input::mouse_dx() : 0;
+                i64 rdy_p = m_ok ? input::mouse_dy() : 0;
+                if (m_ok)
+                {
+                    heuristics_sample_mouse(&app->heur, rdx_p, rdy_p);
+                }
+                f32 dy = m_ok ? clamp_f32((f32)rdx_p * 0.0035f, -0.45f, 0.45f) : 0.0f;
+                f32 dp = m_ok ? clamp_f32(-(f32)rdy_p * 0.0035f, -0.45f, 0.45f) : 0.0f;
                 if (input::down(SC_LEFT))
                 {
                     dy = dy - 2.0f * dt;
@@ -1924,6 +2654,8 @@ void paper_plains_run()
                 }
                 f32 move_dt = (app->ents.strobe_stun_timer > 0.0f) ? (dt * 0.25f)
                             : ((app->ents.skimmer.beam_lock_sec > 0.2f) ? (dt * 0.55f) : dt);
+                vec3_f32_t prev_gpos = sea::chunks_local_to_global(&app->world.cm, app->pl.feet_pos);
+                bool prev_on_ground  = app->pl.on_ground;
                 sea::player_move(&app->pl, &app->world.pw, &app->eng.world, &pinp, move_dt);
                 sea::player_sync_camera(&app->pl, &app->eng.cam);
                 f32 headbob_y = sin_f32(app->surv.walk_bob_phase * 2.0f) * 0.028f * app->surv.walk_bob_amp - app->surv.land_dip;
@@ -1931,24 +2663,8 @@ void paper_plains_run()
                 sea::telemetry_add_phys(&app->tel, phys_t0);
 
                 vec3_f32_t gpos = sea::chunks_local_to_global(&app->world.cm, app->pl.feet_pos);
-                /* Quiet tactile footsteps while walking or sprinting on foot */
-                if (app->pl.on_ground && !app->world.bmx.riding && app->surv.walk_bob_amp > 0.18f)
-                {
-                    app->surv.step_sfx_accum = app->surv.step_sfx_accum + dt * (app->pl.sprinting ? 2.8f : 1.95f);
-                    if (app->surv.step_sfx_accum >= 1.0f)
-                    {
-                        app->surv.step_sfx_accum = 0.0f;
-                        if (app->footstep_sfx_h != 0)
-                        {
-                            sea::audio3d_stop(&app->a3d, app->footstep_sfx_h);
-                        }
-                        app->footstep_sfx_h = sea::audio3d_play_at_named(&app->a3d, "sfx_paper", gpos, 1.0f, 10.0f, 0.22f);
-                    }
-                }
-                else
-                {
-                    app->surv.step_sfx_accum = 0.75f;
-                }
+                update_player_footsteps(&app->world, &app->surv, &app->pl, &app->a3d,
+                                        prev_gpos, gpos, prev_on_ground, dt, &app->footstep_sfx_h, &app->particles);
                 f32 dist0 = sqrt_f32(gpos.x * gpos.x + gpos.z * gpos.z);
                 if (dist0 > app->story.max_dist_m)
                 {
@@ -1970,7 +2686,7 @@ void paper_plains_run()
                 }
                 if (input::pressed(SC_V) && app->surv.shove_cd <= 0.0f && !app->dlg.active)
                 {
-                    if (sea::vitals_get(&app->surv.vitals, PP_VIT_STAMINA) < 10.0f)
+                    if (sea::vitals_get(&app->surv.vitals, PP_VIT_STAMINA) < 8.0f)
                     {
                         survival_toast(&app->surv, "Too exhausted to shove!");
                     }
@@ -1979,7 +2695,7 @@ void paper_plains_run()
                         app->surv.shove_cd            = 0.7f;
                         app->surv.shove_anim          = 1.0f;
                         app->surv.fp_anim.pending_act = 3;
-                        sea::vitals_add(&app->surv.vitals, PP_VIT_STAMINA, -10.0f);
+                        sea::vitals_add(&app->surv.vitals, PP_VIT_STAMINA, -8.0f);
                         entities_apply_player_attack(&app->ents, &app->eng.world, &app->surv,
                                                      sea::chunks_local_to_global(&app->world.cm, app->eng.cam.pos),
                                                      app->eng.cam.forward, 0.0f, 3.0f, true,
@@ -1994,9 +2710,7 @@ void paper_plains_run()
                 bool trig_heavy = false;
                 if (input::mouse_pressed(1) && app->eng.mouse_locked && !app->dlg.active && !app->world.bmx.riding)
                 {
-                    i32 shb_r = (app->surv.inv.selected_hotbar >= 0 && app->surv.inv.selected_hotbar < KIT_HOTBAR_SLOTS)
-                              ? app->surv.inv.selected_hotbar : 0;
-                    sea::item_inst_t *hit_r = sea::kit_inv_get_hotbar_item(&app->surv.inv, (u32)shb_r);
+                    sea::item_inst_t *hit_r = sea::kit_inv_active_item(&app->surv.inv);
                     sea::item_def_t  *hdf_r = hit_r ? sea::item_db_find(&app->surv.db, hit_r->def_id) : (sea::item_def_t *)(0);
                     if (hdf_r && hdf_r->category == KIT_CAT_MELEE)
                     {
@@ -2015,6 +2729,7 @@ void paper_plains_run()
                     {
                         if (is_gun)
                         {
+                            app->heur.gun_shots++;
                             vec3_f32_t mp = app->surv.last_muzzle_valid
                                           ? app->surv.last_muzzle_pos
                                           : vec3_f32_add(vec3_f32_add(app->eng.cam.pos, vec3_f32_mul_scalar(app->eng.cam.forward, 0.65f)),
@@ -2025,34 +2740,55 @@ void paper_plains_run()
                                                       0.12f, 0.02f, 0.08f, 0.22f,
                                                       0xFFFFF0A0, 0xFFFF6828, SEA_BLEND_ADDITIVE);
                         }
-                        entities_apply_player_attack(&app->ents, &app->eng.world, &app->surv,
-                                                     sea::chunks_local_to_global(&app->world.cm, app->eng.cam.pos),
-                                                     app->eng.cam.forward, admg, arng, false,
-                                                     &app->world, &app->a3d, &app->particles, is_gun);
+                        else if (admg > 0.0f)
+                        {
+                            app->heur.melee_swings++;
+                        }
+                        u32 crates_pre = 0;
+                        for (u32 ci = 0; ci < app->world.crate_count; ci++)
+                        {
+                            if (app->world.crates[ci].active == 0) { crates_pre++; }
+                        }
+                        u32 ahits = entities_apply_player_attack(&app->ents, &app->eng.world, &app->surv,
+                                                                 sea::chunks_local_to_global(&app->world.cm, app->eng.cam.pos),
+                                                                 app->eng.cam.forward, admg, arng, false,
+                                                                 &app->world, &app->a3d, &app->particles, is_gun);
+                        u32 crates_post = 0;
+                        for (u32 ci = 0; ci < app->world.crate_count; ci++)
+                        {
+                            if (app->world.crates[ci].active == 0) { crates_post++; }
+                        }
+                        if (crates_post > crates_pre)
+                        {
+                            app->heur.crates_smashed = app->heur.crates_smashed + (crates_post - crates_pre);
+                        }
+                        if (ahits > 0)
+                        {
+                            app->heur.hits_landed = app->heur.hits_landed + ahits;
+                            _pph_latch(&app->heur.t_first_hit_landed, app->heur.run_sec);
+                        }
+                        else if (admg > 0.0f)
+                        {
+                            app->heur.misses++;
+                        }
                     }
                 }
 
                 u64 chk_t0 = sea::telemetry_mark();
+                bool was_bmx_riding = app->world.bmx.riding;
                 world_update(&app->world, &app->eng.world, &app->eng.cam, &app->pl, &app->bus, dt, &app->a3d);
+                if (was_bmx_riding && !app->world.bmx.riding && app->pl.water_depth > 0.45f)
+                {
+                    survival_toast(&app->surv, "Water too deep for BMX -- dismounted!");
+                }
+                juniper_update(&app->juniper, &app->world, &app->eng.world, &app->eng.assets, gpos);
                 sea::telemetry_add_chunk(&app->tel, chk_t0);
 
-                /* Subtle outdoor Paper Plains wind bed vs eerie indoor night house & low-Lucidity horror audio */
+                /* Proximity V4 biome ambience beds + one-shots & eerie indoor night house / low-Lucidity horror audio */
+                app_update_biome_ambience(app, gpos, dt);
                 if (!app->ents.vacuum_silence)
                 {
-                    if (!world_is_under_sky_cover(&app->world, gpos))
-                    {
-                        app->wind_sfx_accum = app->wind_sfx_accum + dt;
-                        if (app->wind_sfx_accum >= 6.5f)
-                        {
-                            app->wind_sfx_accum = 0.0f;
-                            if (app->wind_sfx_h != 0)
-                            {
-                                sea::audio3d_stop(&app->a3d, app->wind_sfx_h);
-                            }
-                            app->wind_sfx_h = sea::audio3d_play_at_named(&app->a3d, "sfx_wind_plains", gpos, 4.0f, 40.0f, 0.14f);
-                        }
-                    }
-                    else
+                    if (world_is_under_sky_cover(&app->world, gpos))
                     {
                         u32 dhr = sea::clock_hour(&app->clk);
                         if (dhr >= 20 || dhr < 5)
@@ -2112,7 +2848,11 @@ void paper_plains_run()
                 }
 
                 sea::clock_advance(&app->clk, dt);
-                survival_update(&app->surv, &app->eng.world, &app->pl, &app->clk, dt);
+                u32 hr_lit = sea::clock_hour(&app->clk);
+                bool in_lit = world_is_inside_house(&app->world, gpos) && !app->shelter.breach_active &&
+                              (app->surv.flashlight_on || (hr_lit >= 6 && hr_lit < 20) ||
+                               vec3_f32_length(vec3_f32_sub(gpos, app->world.house_origin)) < 12.0f);
+                survival_update(&app->surv, &app->eng.world, &app->pl, &app->clk, dt, &app->a3d, gpos, in_lit);
                 sea::particles_update(&app->particles, dt);
             }
             else if (app->surv.toast_timer > 0.0f)
@@ -2159,6 +2899,17 @@ void paper_plains_run()
         f32 fmult = entities_weather_fog_mult(&app->ents);
         app->eng.world.fog_end = clamp_f32((72.0f * app->cfg.fog_scale) / fmult, 18.0f, 130.0f);
         sea::sky_eval_clock(&app->sky, &app->clk);
+        /* Atmospheric interior contrast: subtly dim outdoor sun/ambient indoors so lamps & flashlight pop! */
+        if (app->story.phase == PP_PHASE_PLAY ||
+            (app->story.phase == PP_PHASE_CUTSCENE && sea::cutscene_is_playable(&app->cut)))
+        {
+            vec3_f32_t ind_g = sea::chunks_local_to_global(&app->world.cm, app->pl.feet_pos);
+            if (world_is_inside_house(&app->world, ind_g))
+            {
+                app->sky.ambient      = app->sky.ambient * 0.70f;
+                app->sky.sun_strength = app->sky.sun_strength * 0.72f;
+            }
+        }
         u32 mood     = survival_effective_mood(&app->surv, &app->clk, eclipse);
         i32 want_spr = _pp_compute_target_spread(app, mood);
         if (mood != app->last_mood || want_spr != app->last_applied_spr)
@@ -2167,6 +2918,60 @@ void paper_plains_run()
         }
         app_sync_audio_mode(app, false);
         bool threat_near = (app->ents.live_count > 0 || app->ents.skimmer.active || app->ents.bell.active);
+        bool mus_intro_lock = (app->story.phase != PP_PHASE_PLAY);
+        vec3_f32_t mus_gpos = sea::chunks_local_to_global(&app->world.cm, app->pl.feet_pos);
+        bool mus_indoors    = (app->story.phase == PP_PHASE_PLAY) && world_is_inside_house(&app->world, mus_gpos);
+        u32  mus_hr         = sea::clock_hour(&app->clk);
+        bool mus_lit        = mus_indoors && !app->shelter.breach_active &&
+                              (app->surv.flashlight_on || (mus_hr >= 6 && mus_hr < 20) ||
+                               vec3_f32_length(vec3_f32_sub(mus_gpos, app->world.house_origin)) < 12.0f);
+        f32  mus_dist_home  = (app->story.phase == PP_PHASE_PLAY)
+                            ? vec3_f32_length(vec3_f32_sub(mus_gpos, app->world.house_origin))
+                            : 0.0f;
+        f32  mus_luc        = sea::vitals_get(&app->surv.vitals, PP_VIT_LUCIDITY);
+
+        /* Event-driven Dream Wear scars (active only during live gameplay) */
+        if (app->story.phase == PP_PHASE_PLAY && !app->pause_open)
+        {
+            if (app->ents.cigar.first_contact_done && !app->mus_scar_fc)
+            {
+                app->mus_scar_fc = true;
+                music_add_scar(&app->music, 0.04f);
+            }
+            if (app->clk.day > app->mus_last_day)
+            {
+                music_add_scar(&app->music, 0.06f * (f32)(app->clk.day - app->mus_last_day));
+                app->mus_last_day = app->clk.day;
+            }
+            if (app->anom.clues_found > app->mus_last_clues)
+            {
+                music_add_scar(&app->music, 0.04f * (f32)(app->anom.clues_found - app->mus_last_clues));
+                app->mus_last_clues = app->anom.clues_found;
+            }
+            if (app->anom.secret_3am_tuned && !app->mus_scar_3am)
+            {
+                app->mus_scar_3am = true;
+                music_add_scar(&app->music, 0.07f);
+            }
+            if (app->shelter.breach_active && !app->mus_scar_breach)
+            {
+                app->mus_scar_breach = true;
+                music_add_scar(&app->music, 0.06f);
+            }
+            else if (!app->shelter.breach_active)
+            {
+                app->mus_scar_breach = false;
+            }
+            if (app->story.max_dist_m >= 350.0f && !app->mus_scar_far)
+            {
+                app->mus_scar_far = true;
+                music_add_scar(&app->music, 0.04f);
+            }
+        }
+
+        music_set_context(&app->music, mus_intro_lock, mus_luc, mus_dist_home,
+                          app->clk.day, mus_indoors, mus_lit, (fmult > 1.35f),
+                          eclipse, app->amb_biome_id);
         music_update(&app->music, &app->eng.mixer, &app->eng.assets,
                      app->cfg.audio_mode, mood, app->shelter.breach_active,
                      app->ents.vacuum_silence, threat_near, dt);
@@ -2197,7 +3002,7 @@ void paper_plains_run()
         /* 3. Render 3D World + First-Person Viewmodel (single post-FX pass) + UI Overlays */
         bool static_modal = (app->pause_open || app->settings_open || app->journal_open ||
                              app->inv_open || app->map_open || app->anom.radio_ui_open ||
-                             app->story.phase == PP_PHASE_ENDING);
+                             app->debug_open || app->story.phase == PP_PHASE_ENDING);
         bool render_3d = (!static_modal || !app->modal_bg_valid);
 
         if (render_3d)
@@ -2210,6 +3015,8 @@ void paper_plains_run()
                 survival_sync_lights(&app->surv, &app->eng.world, &app->world.cm,
                                      &app->eng.cam, &app->particles, dt);
             }
+            sea::water_apply_underwater_fog(&app->world.water, &app->world.ter, &app->eng.cam,
+                                            &app->eng.r, &app->world.cm, &app->world.bw, &app->eng.world);
             sea::render_world_sky(&app->eng.r, &app->eng.world, &app->eng.cam, &app->sky, !fp_active);
             if (fp_active)
             {
@@ -2252,10 +3059,13 @@ void paper_plains_run()
                 _pp_draw_title_ui(app, &ui, vw, vh);
                 if (app->surv.toast_timer > 0.0f && app->surv.toast[0] != 0)
                 {
-                    i32 tw = 440;
-                    i32 tx = (vw - tw) / 2;
-                    sea::ui_panel(&ui, tx, vh - 54, tw, 26, 0xFF181E2B, 0xFFE8C271);
-                    sea::ui_text_clip(app->eng.cv, tx + 10, vh - 49, tw - 20, &app->surv.toast[0], 0xFFFFF6DC, 0xFF181E2B, ui.gw);
+                    i32 tlen = (i32)c::strlen(&app->surv.toast[0]);
+                    i32 tw   = (i32)clamp_i((i64)(tlen * ui.gw + 28), 300, vw - 24);
+                    i32 th   = ui.gh + 10;
+                    i32 tx   = (vw - tw) / 2;
+                    i32 ty   = vh - th - 20;
+                    sea::ui_panel(&ui, tx, ty, tw, th, 0xFF181E2B, 0xFFE8C271);
+                    sea::ui_text_clip(app->eng.cv, tx + 12, ty + 5, tw - 24, &app->surv.toast[0], 0xFFFFF6DC, 0xFF181E2B, ui.gw);
                 }
             }
             else if (app->story.phase == PP_PHASE_CUTSCENE)
@@ -2268,46 +3078,48 @@ void paper_plains_run()
                     survival_draw_crosshair(&app->surv, &ui, vw, vh, pr[0] != 0);
                     if (pr[0] != 0)
                     {
-                        sea::ui_panel(&ui, (vw - 360) / 2, vh - 120, 360, 24, 0xFF141822, 0xFFE8C271);
-                        sea::ui_text_clip(app->eng.cv, (vw - 360) / 2 + 10, vh - 116, 340, &pr[0], 0xFFFFF6DC, 0xFF141822, ui.gw);
+                        i32 prh = ui.gh + 10;
+                        i32 prw = (i32)clamp_i((i64)((i32)c::strlen(&pr[0]) * ui.gw + 28), 320, vw - 24);
+                        i32 pry = vh - (ui.gh * 2 + 12) - prh - 36;
+                        sea::ui_panel(&ui, (vw - prw) / 2, pry, prw, prh, 0xFF141822, 0xFFE8C271);
+                        sea::ui_text_clip(app->eng.cv, (vw - prw) / 2 + 12, pry + 5, prw - 24, &pr[0], 0xFFFFF6DC, 0xFF141822, ui.gw);
                     }
                 }
                 if (app->surv.toast_timer > 0.0f && app->surv.toast[0] != 0)
                 {
                     i32 tlen = (i32)c::strlen(&app->surv.toast[0]);
-                    i32 tw   = tlen * ui.gw + 28;
-                    if (tw < 280)
-                    {
-                        tw = 280;
-                    }
-                    if (tw > vw - 24)
-                    {
-                        tw = vw - 24;
-                    }
-                    i32 tx = (vw - tw) / 2;
-                    sea::ui_panel(&ui, tx, vh - 86, tw, 24, 0xFF181E2B, 0xFFE8C271);
-                    sea::ui_text_clip(app->eng.cv, tx + 10, vh - 82, tw - 20, &app->surv.toast[0], 0xFFFFF6DC, 0xFF181E2B, ui.gw);
+                    i32 tw   = (i32)clamp_i((i64)(tlen * ui.gw + 28), 280, vw - 24);
+                    i32 th   = ui.gh + 10;
+                    i32 tx   = (vw - tw) / 2;
+                    i32 ty   = vh - th - 56;
+                    sea::ui_panel(&ui, tx, ty, tw, th, 0xFF181E2B, 0xFFE8C271);
+                    sea::ui_text_clip(app->eng.cv, tx + 12, ty + 5, tw - 24, &app->surv.toast[0], 0xFFFFF6DC, 0xFF181E2B, ui.gw);
                 }
             }
             else if (app->story.phase == PP_PHASE_PLAY)
             {
                 survival_draw_hud(&app->surv, &ui, vw, vh, &app->clk,
                                   app->world.bmx.riding, app->shelter.breach_active,
-                                  !modal && !app->dlg.active, &app->eng.assets, &app->assets);
+                                  !modal && !app->dlg.active, &app->eng.assets, &app->assets,
+                                  &app->eng.cam, gpos_now);
                 if (!modal)
                 {
                     _pp_draw_goal_whisper(app, &ui, vw, vh);
                 }
                 if (app->ents.skimmer.active && app->ents.skimmer.beam_lock_sec > 0.05f)
                 {
-                    i32 bx = (vw - 320) / 2;
-                    sea::ui_panel(&ui, bx, 62, 320, 34, 0xFF1A1024, 0xFF81E6E6);
                     u8 bmsg[64];
                     c::snprintf(&bmsg[0], 64, "TRACTOR BEAM! COVER/FLARE (%d/6s)",
                                 (i64)app->ents.skimmer.beam_lock_sec);
-                    sea::ui_text_clip(app->eng.cv, bx + 10, 66, 300, &bmsg[0], 0xFFB8F8FF, 0xFF1A1024, ui.gw);
-                    i32 bw = (i32)clamp_f32((app->ents.skimmer.beam_lock_sec / 6.0f) * 300.0f, 0.0f, 300.0f);
-                    c::canvas_fill_rect((u8 *)app->eng.cv, (u32)(bx + 10), 84, (u32)bw, 6, 0xFF81E6E6);
+                    i32 bpw = (i32)clamp_i((i64)(36 * ui.gw + 24), 320, vw - 24);
+                    i32 bph = ui.gh + 20;
+                    i32 bx  = (vw - bpw) / 2;
+                    i32 by  = ui.gh * 2 + 28;
+                    sea::ui_panel(&ui, bx, by, bpw, bph, 0xFF1A1024, 0xFF81E6E6);
+                    sea::ui_text_clip(app->eng.cv, bx + 10, by + 4, bpw - 20, &bmsg[0], 0xFFB8F8FF, 0xFF1A1024, ui.gw);
+                    i32 bar_max = bpw - 20;
+                    i32 bw = (i32)clamp_f32((app->ents.skimmer.beam_lock_sec / 6.0f) * (f32)bar_max, 0.0f, (f32)bar_max);
+                    c::canvas_fill_rect((u8 *)app->eng.cv, (u32)(bx + 10), (u32)(by + ui.gh + 8), (u32)bw, 6, 0xFF81E6E6);
                 }
                 if (!modal && !app->dlg.active)
                 {
@@ -2318,17 +3130,11 @@ void paper_plains_run()
                                             app->ents.last_hit_max_hp, app->ents.last_hit_timer);
                     if (pr[0] != 0)
                     {
-                        i32 prw = (i32)c::strlen(&pr[0]) * ui.gw + 28;
-                        if (prw < 300)
-                        {
-                            prw = 300;
-                        }
-                        if (prw > vw - 24)
-                        {
-                            prw = vw - 24;
-                        }
-                        sea::ui_panel(&ui, (vw - prw) / 2, vh - 126, prw, 24, 0xFF141822, 0xFFE8C271);
-                        sea::ui_text_clip(app->eng.cv, (vw - prw) / 2 + 10, vh - 122, prw - 20, &pr[0], 0xFFFFF6DC, 0xFF141822, ui.gw);
+                        i32 prh = ui.gh + 10;
+                        i32 prw = (i32)clamp_i((i64)((i32)c::strlen(&pr[0]) * ui.gw + 28), 300, vw - 24);
+                        i32 pry = vh - (ui.gh * 2 + 12) - prh * 2 - 28;
+                        sea::ui_panel(&ui, (vw - prw) / 2, pry, prw, prh, 0xFF141822, 0xFFE8C271);
+                        sea::ui_text_clip(app->eng.cv, (vw - prw) / 2 + 12, pry + 5, prw - 24, &pr[0], 0xFFFFF6DC, 0xFF141822, ui.gw);
                     }
                 }
                 if (app->inv_open)
@@ -2338,6 +3144,24 @@ void paper_plains_run()
                     {
                         app->inv_open = false;
                         sea::set_mouse_look(&app->eng, true);
+                    }
+                    else if (app->surv.inv_tab == 2)
+                    {
+                        i32 rx_r = 0;
+                        i32 ry_r = 0;
+                        i32 rw_r = 0;
+                        i32 rh_r = 0;
+                        survival_inv_radio_rect(vw, vh, &ui, &rx_r, &ry_r, &rw_r, &rh_r);
+                        bool listen_tab = anomalies_draw_radio_content(&app->anom, &app->surv, &ui,
+                                                                       rx_r, ry_r, rw_r, rh_r, &app->clk, false);
+                        if (listen_tab && app->surv.radio.active_station_idx >= 0 &&
+                            app->surv.radio.active_station_idx < (i32)app->surv.radio.station_count)
+                        {
+                            sea::radio_station_t *rst = &app->surv.radio.stations[app->surv.radio.active_station_idx];
+                            sea::tts_params_t tp = story_tts_params(&app->story, SEA_TTS_VOICE_RADIO);
+                            sea::dialogue_show(&app->dlg, &app->eng.mixer, &rst->label[0],
+                                               &rst->tts_text[0], &app->story.player_name[0], &tp);
+                        }
                     }
                 }
                 if (app->map_open)
@@ -2363,10 +3187,12 @@ void paper_plains_run()
             }
             else if (app->story.phase == PP_PHASE_ENDING)
             {
-                i32 act = story_draw_ending_ui(&app->story, &app->ents, &ui, vw, vh);
+                i32 act = story_draw_ending_ui(&app->story, &app->ents, &ui, vw, vh, &app->surv);
                 if (act == 1)
                 {
                     _pp_draw_loading_splash(app->eng.cv, "Reloading last Dawn save...", 50);
+                    juniper_shutdown(&app->juniper, &app->world, &app->eng.world);
+                    juniper_init(&app->juniper);
                     if (story_load_fpfs(&app->story, &app->world, &app->surv, &app->shelter,
                                         &app->ents, &app->eng.world, &app->assets, &app->clk,
                                         &app->pl, &app->eng.cam, PP_RUN_SAVE_PATH, &app->anom, true))
@@ -2374,9 +3200,13 @@ void paper_plains_run()
                         sea::dialogue_dismiss(&app->dlg, &app->eng.mixer);
                         sea::audio3d_stop_all(&app->a3d);
                         sea::particles_clear(&app->particles);
-                        music_stop_all(&app->music, &app->eng.mixer);
+                        _pp_music_sync_from_story(app);
                         app->surv.toast_timer = 0.0f;
                         app->modal_bg_valid   = false;
+                        {
+                            vec3_f32_t load_g = sea::chunks_local_to_global(&app->world.cm, app->pl.feet_pos);
+                            juniper_update(&app->juniper, &app->world, &app->eng.world, &app->eng.assets, load_g, 25);
+                        }
                         sea::set_mouse_look(&app->eng, true);
                         app_sync_audio_mode(app, true);
                     }
@@ -2390,7 +3220,7 @@ void paper_plains_run()
                 {
                     sea::dialogue_dismiss(&app->dlg, &app->eng.mixer);
                     sea::audio3d_stop_all(&app->a3d);
-                    music_stop_all(&app->music, &app->eng.mixer);
+                    music_reset_run(&app->music, &app->eng.mixer);
                     entities_clear_actors(&app->ents, &app->eng.world);
                     entities_set_weather(&app->ents, PP_WEATHER_CLEAR, 120.0f);
                     sea::particles_clear(&app->particles);
@@ -2399,6 +3229,7 @@ void paper_plains_run()
                     app->surv.toast_timer       = 0.0f;
                     app->inv_open               = false;
                     app->map_open               = false;
+                    app->debug_open             = false;
                     app->pause_open             = false;
                     app->settings_open          = false;
                     app->journal_open           = false;
@@ -2406,6 +3237,7 @@ void paper_plains_run()
                     app->story.phase            = PP_PHASE_TITLE;
                     app->modal_bg_valid         = false;
                     sea::clock_init(&app->clk, 8.5f, 0.55f, 1, 5);
+                    _pp_music_sync_trackers(app);
                     sea::sky_eval_clock(&app->sky, &app->clk);
                     app_apply_visuals(app, PP_MOOD_MORNING);
                     app_sync_audio_mode(app, true);
@@ -2417,13 +3249,43 @@ void paper_plains_run()
             {
                 _pp_draw_pause_ui(app, &ui, vw, vh);
             }
+            if (app->debug_open && !app->pause_open)
+            {
+                bool dbg_vis_dirty = false;
+                bool dbg_aud_dirty = false;
+                if (debug_draw_panel(&ui, vw, vh, &app->world, &app->surv, &app->shelter,
+                                     &app->ents, &app->anom, &app->story, &app->heur, &app->tel,
+                                     &app->eng.world, &app->assets, &app->cfg, &app->clk,
+                                     &app->pl, &app->eng.cam, &app->a3d, &app->eng.r,
+                                     &dbg_vis_dirty, &dbg_aud_dirty, &app->music))
+                {
+                    app->debug_open = false;
+                    sea::set_mouse_look(&app->eng, !choice_dlg);
+                }
+                {
+                    vec3_f32_t dbg_g = sea::chunks_local_to_global(&app->world.cm, app->pl.feet_pos);
+                    juniper_update(&app->juniper, &app->world, &app->eng.world, &app->eng.assets, dbg_g, 25);
+                }
+                if (dbg_vis_dirty)
+                {
+                    app_apply_visuals(app, app->last_mood);
+                }
+                if (dbg_aud_dirty)
+                {
+                    app_sync_audio_mode(app, true);
+                }
+            }
             if (app->dlg.active && !app->pause_open)
             {
-                i32 dlg_vh = (app->story.phase == PP_PHASE_PLAY) ? (vh - 64) : vh;
+                i32 dlg_vh = (app->story.phase == PP_PHASE_PLAY) ? (vh - (ui.gh * 2 + 24)) : vh;
                 sea::dialogue_draw(&app->dlg, &ui, 0, 0, vw, dlg_vh, &app->eng.mixer);
                 _pp_resolve_rift_if_done(app);
             }
             sea::finish_frame(&app->eng, false);
+            heuristics_sample_frame(&app->heur, &app->tel, app->cfg.render_tier,
+                                    (u32)vw, (u32)vh, (u32)ui.gw, (u32)ui.gh, dt,
+                                    &app->story, &app->world, &app->surv, &app->ents,
+                                    &app->pl, &app->eng.cam, modal);
         }
         else
         {
@@ -2433,7 +3295,12 @@ void paper_plains_run()
         }
     }
 
+    /* Export final playtest heuristics snapshot to FPFS before shutting down subsystems */
+    heuristics_export_fpfs(&app->heur, &app->eng.r, &app->tel, &app->cfg, &app->story,
+                           &app->surv, &app->ents, &app->anom, &app->clk);
+
     /* Clean leak-free shutdown */
+    juniper_shutdown(&app->juniper, &app->world, &app->eng.world);
     music_shutdown(&app->music, &app->eng.mixer);
     survival_shutdown(&app->surv, &app->eng.world);
     anomalies_shutdown(&app->anom, &app->eng.world);

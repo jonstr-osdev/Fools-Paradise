@@ -1,0 +1,679 @@
+/*************************************************************************************//*
+/
+/  Sea Narrative, Radio & Live Klatt-80 TTS Studio Plugin (/tools/narrative_studio.mosl)
+/   - Reusable JonOS plug (PLUG_ROLE_STUDIO, PANEL | WINDOW | MODAL | AUDIO | LIVE_EDIT)
+/   - Edits Dialogue Banks (Dialogues, Notes, Lore Pools) via sea::dialogue_bank_t JSON
+/   - Edits AM/FM Radio Stations via sea::kit_radio_t JSON (+ Cam->Pos world bearing)
+/   - Live Klatt-80 TTS auditioning streamed cleanly over Stage 1 multi-client HDA bus
+/     via process_audio (zero HDA stop/reopen lockout!)
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_NARRATIVE_STUDIO_PLUG
+#define MOSL_NARRATIVE_STUDIO_PLUG
+
+#include "/lib/plug.mosl"
+#include "/lib/json.mosl"
+#include "/lib/sea/sea.mosl"
+#include "/lib/sea/dock.mosl"
+#include "/lib/sea/dialogue.mosl"
+#include "/lib/sea/kit/radio.mosl"
+#include "/lib/tts/klatt_liminal.mosl"
+
+namespace narrative_studio
+{
+
+struct inst_t
+{
+    plug_host_t         *host;
+    sea::sea_plug_ctx_t *sea_ctx;
+
+    sea::dialogue_bank_t dlg_bank;
+    sea::kit_radio_t     radio;
+
+    i32                  tab;          /* 0=Dialogues/Notes/Lore, 1=AM/FM Radio */
+    i32                  kind_filter;  /* -1=All, 0=Dlg, 1=Note, 2=Lore */
+    i32                  sel_dlg;
+    i32                  sel_rad;
+
+    /* Live Klatt-80 TTS audition state (streams via process_audio) */
+    aot_sound_t          tts_snd;
+    f32                  play_pos;
+    bool                 playing;
+    u32                  sample_rate;
+    u32                  last_audition_frames;
+
+    bool                 dirty_dlg;
+    bool                 dirty_rad;
+    u8                   path_dlg[SEA_SCENE_PATH_MAX];
+    u8                   path_rad[SEA_SCENE_PATH_MAX];
+
+    sea::ui_ctx_t        ui;
+    sea::ui_state_t      ui_state;
+    i32                  mx;
+    i32                  my;
+    i32                  click_x;
+    i32                  click_y;
+    i32                  wheel;
+    bool                 lmb_down;
+    bool                 lmb_pressed;
+    bool                 lmb_released;
+    u8                   typed[16];
+    u32                  typed_count;
+    bool                 key_enter;
+    bool                 key_esc;
+    bool                 key_bs;
+    u8                   status[112];
+};
+
+u8 *_kind_name(u32 k)
+{
+    if (k == SEA_DLG_KIND_NOTE) { return "Note"; }
+    if (k == SEA_DLG_KIND_LORE) { return "Lore"; }
+    return "Dialogue";
+}
+
+void _mark_dirty(inst_t *s, bool is_radio)
+{
+    if (!s) { return; }
+    if (is_radio) { s->dirty_rad = true; }
+    else          { s->dirty_dlg = true; }
+    if (s->sea_ctx && s->sea_ctx->on_dirty_fn)
+    {
+        u8 *fn = s->sea_ctx->on_dirty_fn;
+        fn(s->sea_ctx->editor_ptr, (u32)4); /* ED_DIRTY_PROJECT */
+    }
+    c::plug_host_change(s->host);
+}
+
+bool audition_text(inst_t *s, u8 *text, u32 voice_id)
+{
+    if (!s || !text || text[0] == 0)
+    {
+        return false;
+    }
+    s->playing  = false;
+    s->play_pos = 0.0f;
+    aot_sound_free(&s->tts_snd);
+
+    tts::klatt_params_t kp = tts::klatt_params_default(voice_id % TTS_VOICE_COUNT);
+    if (!tts::klatt_synth(text, &kp, &s->tts_snd) || s->tts_snd.frames == 0)
+    {
+        c::strncpy(&s->status[0], "Klatt TTS synthesis failed", 111);
+        return false;
+    }
+    s->last_audition_frames = s->tts_snd.frames;
+    s->playing = true;
+    u32 ms = (s->tts_snd.frames * 1000) / ((s->tts_snd.rate > 0) ? s->tts_snd.rate : TTS_RATE_HZ);
+    c::snprintf(&s->status[0], 112, "Klatt TTS [%s] speaking (%u ms)",
+                tts::klatt_voice_name(kp.voice_mode), (u64)ms);
+    return true;
+}
+
+bool audition_selected(inst_t *s)
+{
+    if (!s) { return false; }
+    if (s->tab == 1)
+    {
+        if (s->sel_rad >= 0 && s->sel_rad < (i32)s->radio.station_count)
+        {
+            return audition_text(s, &s->radio.stations[s->sel_rad].tts_text[0], TTS_VOICE_RADIO);
+        }
+        return false;
+    }
+    if (s->sel_dlg >= 0 && s->sel_dlg < (i32)s->dlg_bank.count)
+    {
+        sea::dialogue_entry_t *e = &s->dlg_bank.entries[s->sel_dlg];
+        return audition_text(s, &e->text[0], e->tts_voice);
+    }
+    return false;
+}
+
+void _seed_defaults(inst_t *s)
+{
+    sea::dialogue_bank_init(&s->dlg_bank);
+    sea::dialogue_entry_t e;
+    c::memset((u8 *)&e, 0, sizeof(sea::dialogue_entry_t));
+    e.id = 1; e.kind = SEA_DLG_KIND_NOTE; e.tts_voice = TTS_VOICE_LIMINAL_BOY; e.skin = SEA_DLG_SKIN_PAPER;
+    c::strncpy(&e.key[0], "fridge_note", 31);
+    c::strncpy(&e.speaker[0], "Mom", 31);
+    c::strncpy(&e.title[0], "Kitchen Fridge Note", 47);
+    c::strncpy(&e.text[0], "Went to pancake breakfast. Check the garage bench before noon.", SEA_DLG_MAX_TEXT - 1);
+    sea::dialogue_bank_add(&s->dlg_bank, &e);
+
+    sea::radio_init(&s->radio);
+    sea::radio_station_t st;
+    c::memset((u8 *)&st, 0, sizeof(sea::radio_station_t));
+    st.id = 1; st.band = KIT_BAND_FM; st.active = 1;
+    st.freq_khz = 94700.0f; st.bandwidth_khz = 180.0f;
+    c::strncpy(&st.label[0], "FM 94.7 Local", 31);
+    c::strncpy(&st.tts_text[0], "Saturday outlook remains clear. Keep your blinds closed after seven.", 223);
+    sea::radio_add_station(&s->radio, &st);
+}
+
+void _load_from_project(inst_t *s)
+{
+    if (!s || !s->sea_ctx || !s->sea_ctx->project)
+    {
+        return;
+    }
+    sea::project_t *pj = (sea::project_t *)s->sea_ctx->project;
+    u32 loaded = 0;
+
+    u8 *pd = sea::project_find_data_path(pj, "narrative");
+    if (pd && pd[0] != 0)
+    {
+        c::strncpy(&s->path_dlg[0], pd, SEA_SCENE_PATH_MAX - 1);
+        if (sea::dialogue_bank_load_json_fpfs(&s->dlg_bank, pd)) { loaded++; }
+    }
+    else if (pj->project_dir[0] != 0)
+    {
+        c::snprintf(&s->path_dlg[0], SEA_SCENE_PATH_MAX, "%s/data/narrative.json", &pj->project_dir[0]);
+    }
+
+    u8 *pr = sea::project_find_data_path(pj, "radio");
+    if (pr && pr[0] != 0)
+    {
+        c::strncpy(&s->path_rad[0], pr, SEA_SCENE_PATH_MAX - 1);
+        if (sea::radio_stations_load_json_fpfs(&s->radio, pr)) { loaded++; }
+    }
+    else if (pj->project_dir[0] != 0)
+    {
+        c::snprintf(&s->path_rad[0], SEA_SCENE_PATH_MAX, "%s/data/radio.json", &pj->project_dir[0]);
+    }
+
+    if (loaded > 0)
+    {
+        c::snprintf(&s->status[0], 112, "Loaded %u narrative/radio table(s)", (u64)loaded);
+    }
+}
+
+bool _open_json_path(inst_t *s, u8 *path)
+{
+    if (!s || !path || path[0] == 0)
+    {
+        return false;
+    }
+    fpfs_dirent_t ent;
+    if (c::fpfs_resolve_path(path, 0, 0, (u8 *)&ent) < 0 ||
+        (ent.flags & FPFS_FLAG_DIR) != 0 || ent.size == 0)
+    {
+        return false;
+    }
+    u8 *buf = (u8 *)c::malloc((u64)ent.size + 1);
+    if (!buf) { return false; }
+    i32 n = c::fpfs_read((u8 *)&ent, buf, ent.size);
+    if (n <= 0) { c::free(buf); return false; }
+    buf[n] = 0;
+
+    json::doc_t doc;
+    bool ok = false;
+    if (json::parse(&doc, buf, (u32)n) && doc.root >= 0 && doc.nodes[doc.root].type == JSON_OBJECT)
+    {
+        if (json::obj_get(&doc, doc.root, "stations") >= 0)
+        {
+            ok = sea::radio_stations_deserialize_json(&s->radio, buf, (u32)n);
+            if (ok) { c::strncpy(&s->path_rad[0], path, SEA_SCENE_PATH_MAX - 1); s->tab = 1; s->sel_rad = 0; s->dirty_rad = false; }
+        }
+        else if (json::obj_get(&doc, doc.root, "entries") >= 0)
+        {
+            ok = sea::dialogue_bank_deserialize_json(&s->dlg_bank, buf, (u32)n);
+            if (ok) { c::strncpy(&s->path_dlg[0], path, SEA_SCENE_PATH_MAX - 1); s->tab = 0; s->sel_dlg = 0; s->dirty_dlg = false; }
+        }
+        json::free(&doc);
+    }
+    c::free(buf);
+    if (ok) { c::snprintf(&s->status[0], 112, "Opened %s", path); }
+    return ok;
+}
+
+bool _save_all(inst_t *s, u8 *path_override = (u8 *)(0))
+{
+    if (!s) { return false; }
+    if (path_override && path_override[0] != 0)
+    {
+        bool ok = false;
+        if (s->tab == 1)
+        {
+            ok = sea::radio_stations_save_json_fpfs(&s->radio, path_override);
+            if (ok) { c::strncpy(&s->path_rad[0], path_override, SEA_SCENE_PATH_MAX - 1); s->dirty_rad = false; }
+        }
+        else
+        {
+            ok = sea::dialogue_bank_save_json_fpfs(&s->dlg_bank, path_override);
+            if (ok) { c::strncpy(&s->path_dlg[0], path_override, SEA_SCENE_PATH_MAX - 1); s->dirty_dlg = false; }
+        }
+        if (ok) { c::snprintf(&s->status[0], 112, "Saved %s", path_override); }
+        return ok;
+    }
+
+    bool force_cur = (!s->dirty_dlg && !s->dirty_rad);
+    bool ok = true;
+    u32 saved = 0;
+    if (s->dirty_dlg || (force_cur && s->tab == 0))
+    {
+        u8 *p = (s->path_dlg[0] != 0) ? &s->path_dlg[0] : "/tmp/narrative.json";
+        if (sea::dialogue_bank_save_json_fpfs(&s->dlg_bank, p)) { s->dirty_dlg = false; saved++; } else { ok = false; }
+    }
+    if (s->dirty_rad || (force_cur && s->tab == 1))
+    {
+        u8 *p = (s->path_rad[0] != 0) ? &s->path_rad[0] : "/tmp/radio.json";
+        if (sea::radio_stations_save_json_fpfs(&s->radio, p)) { s->dirty_rad = false; saved++; } else { ok = false; }
+    }
+    c::snprintf(&s->status[0], 112, ok ? "Saved %u narrative/radio file(s)" : "Save error", (u64)saved);
+    return ok;
+}
+
+/* ---- Plugin VTable ---- */
+
+u8 *pl_open(u8 *target, u32 kind, plug_host_t *host, plug_cfg_t *cfg)
+{
+    inst_t *s = (inst_t *)c::calloc(1, sizeof(inst_t));
+    if (!s) { return (u8 *)(0); }
+    s->host        = host;
+    s->kind_filter = -1;
+    s->sample_rate = 48000;
+    sea::ui_state_init(&s->ui_state);
+    _seed_defaults(s);
+
+    if (cfg && cfg->ext_magic == PLUG_EXT_SEA_CTX && cfg->ext != (u8 *)(0))
+    {
+        s->sea_ctx = (sea::sea_plug_ctx_t *)cfg->ext;
+    }
+    else if (kind == PLUG_ASSET_NARRATIVE && target != (u8 *)(0))
+    {
+        s->sea_ctx = (sea::sea_plug_ctx_t *)target;
+    }
+    _load_from_project(s);
+
+    if (kind == PLUG_ASSET_PATH && target && target[0] != 0)
+    {
+        _open_json_path(s, target);
+    }
+    if (s->status[0] == 0)
+    {
+        c::strncpy(&s->status[0], "Narrative, Radio & Klatt TTS Studio ready", 111);
+    }
+    return (u8 *)s;
+}
+
+void pl_close(u8 *inst)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s) { return; }
+    aot_sound_free(&s->tts_snd);
+    sea::dialogue_bank_shutdown(&s->dlg_bank);
+    c::free((u8 *)s);
+}
+
+u32 pl_audio(u8 *inst, i16 *io_lr, u32 frames, u32 rate)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s || !io_lr || frames == 0) { return 0; }
+    if (rate < 8000 || rate > 96000) { rate = 48000; }
+    s->sample_rate = rate;
+
+    if (!s->playing || !s->tts_snd.pcm || s->tts_snd.frames == 0)
+    {
+        return 0;
+    }
+    f32 step = (f32)s->tts_snd.rate / (f32)rate;
+    u32 maxf = s->tts_snd.frames;
+    for (u32 i = 0; i < frames; i++)
+    {
+        u32 idx = (u32)s->play_pos;
+        if (idx >= maxf)
+        {
+            s->playing = false;
+            break;
+        }
+        f32 frac = s->play_pos - (f32)idx;
+        i32 s0   = (i32)s->tts_snd.pcm[idx];
+        i32 s1   = (idx + 1 < maxf) ? (i32)s->tts_snd.pcm[idx + 1] : s0;
+        i32 val  = s0 + (i32)((f32)(s1 - s0) * frac);
+        io_lr[i * 2 + 0] = (i16)val;
+        io_lr[i * 2 + 1] = (i16)val;
+        s->play_pos = s->play_pos + step;
+    }
+    return frames;
+}
+
+u32 pl_tick(u8 *inst, u64 dt_us)
+{
+    inst_t *s = (inst_t *)inst;
+    return (s && s->playing) ? PLUG_EV_DIRTY : PLUG_EV_NONE;
+}
+
+u32 pl_event(u8 *inst, event_t *ev)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s || !ev) { return PLUG_EV_NONE; }
+    if (ev->type == EV_MOUSE_MOVE)
+    {
+        s->mx = (i32)ev->payload.mouse_move.x_abs;
+        s->my = (i32)ev->payload.mouse_move.y_abs;
+        return PLUG_EV_DIRTY;
+    }
+    if (ev->type == EV_MOUSE_BUTTON)
+    {
+        s->mx = (i32)ev->payload.mouse_buttons.x;
+        s->my = (i32)ev->payload.mouse_buttons.y;
+        if (ev->payload.mouse_buttons.button == 0)
+        {
+            if (ev->payload.mouse_buttons.pressed != 0)
+            {
+                s->lmb_down    = true;
+                s->lmb_pressed = true;
+                s->click_x     = s->mx;
+                s->click_y     = s->my;
+            }
+            else
+            {
+                s->lmb_down     = false;
+                s->lmb_released = true;
+            }
+            return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+        }
+    }
+    if (ev->type == EV_MOUSE_SCROLL)
+    {
+        s->wheel = s->wheel + (i32)ev->payload.mouse_scroll.delta;
+        return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+    }
+    if (ev->type == EV_KEY_PRESS)
+    {
+        u32 sc = (u32)ev->payload.keys.scancode;
+        u8  ch = ev->payload.keys.ascii;
+        if (sc == SC_ENTER)     { s->key_enter = true; return PLUG_EV_CONSUMED | PLUG_EV_DIRTY; }
+        if (sc == SC_ESCAPE)    { s->key_esc   = true; return PLUG_EV_CONSUMED | PLUG_EV_DIRTY; }
+        if (sc == SC_BACKSPACE) { s->key_bs    = true; return PLUG_EV_CONSUMED | PLUG_EV_DIRTY; }
+        if (ch >= 32 && ch <= 126 && s->typed_count < 16)
+        {
+            s->typed[s->typed_count++] = ch;
+            return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+        }
+    }
+    return PLUG_EV_NONE;
+}
+
+void pl_render(u8 *inst, canvas_t *sub)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s || !sub || !sub->buf) { return; }
+    i32 cw = (i32)sub->w;
+    i32 ch = (i32)sub->h;
+
+    sea::ui_begin(&s->ui, sub, s->mx, s->my, s->click_x, s->click_y, s->lmb_down, s->lmb_pressed);
+    sea::ui_begin_ext(&s->ui, &s->ui_state, s->wheel, s->lmb_released, false, false, false,
+                      &s->typed[0], s->typed_count, s->key_enter, s->key_esc, s->key_bs);
+
+    i32 gw  = s->ui.gw;
+    i32 gh  = s->ui.gh;
+    i32 rh  = gh + 6;
+    i32 pad = 6;
+
+    c::canvas_fill_rect((u8 *)sub, 0, 0, (u32)cw, (u32)ch, SEA_UI_COL_PANEL);
+
+    u8 *tlbls[2];
+    tlbls[0] = "Dialogues / Notes / Lore";
+    tlbls[1] = "AM / FM Radio";
+    i32 tw = cw - 200;
+    if (tw > 340) { tw = 340; }
+    if (tw < 150) { tw = 150; }
+    s->tab = sea::ui_tabs(&s->ui, pad, pad, tw, rh, &tlbls[0], 2, s->tab);
+
+    if (sea::ui_button(&s->ui, cw - pad - 134, pad, 74, rh, s->playing ? "StopTTS" : "Speak", s->playing, SEA_UI_COL_ACT))
+    {
+        if (s->playing) { s->playing = false; }
+        else            { audition_selected(s); }
+    }
+    bool dirty = s->dirty_dlg || s->dirty_rad;
+    if (sea::ui_button(&s->ui, cw - pad - 54, pad, 54, rh, dirty ? "Save*" : "Save", dirty, SEA_UI_COL_OK))
+    {
+        _save_all(s);
+    }
+
+    i32 top_y  = pad + rh + 6;
+    i32 body_h = ch - top_y - gh - 10;
+    if (body_h < 40) { body_h = 40; }
+    i32 lw = (cw > 460) ? 195 : (cw / 3);
+    if (lw < 110) { lw = 110; }
+    i32 rx = pad * 2 + lw;
+    i32 rw = cw - rx - pad;
+    if (rw < 120) { rw = 120; }
+
+    sea::ui_panel(&s->ui, pad, top_y, lw, body_h, SEA_UI_COL_INPUT, SEA_UI_COL_BORDER);
+    i32 ly = top_y + 4;
+    i32 bw2 = (lw - 12) / 2;
+
+    if (s->tab == 0)
+    {
+        /* DIALOGUE / NOTE / LORE BANK */
+        if (sea::ui_button(&s->ui, pad + 4, ly, bw2, rh - 2, "+Entry", false, SEA_UI_COL_OK))
+        {
+            sea::dialogue_entry_t e;
+            c::memset((u8 *)&e, 0, sizeof(sea::dialogue_entry_t));
+            e.id = s->dlg_bank.count + 1;
+            e.kind = (s->kind_filter >= 0) ? (u32)s->kind_filter : SEA_DLG_KIND_DIALOGUE;
+            e.tts_voice = TTS_VOICE_LIMINAL_BOY;
+            c::snprintf(&e.key[0], 32, "entry_%u", (u64)e.id);
+            c::strncpy(&e.speaker[0], "Voice", 31);
+            c::strncpy(&e.title[0], "Untitled Note", 47);
+            c::strncpy(&e.text[0], "New dialogue line.", SEA_DLG_MAX_TEXT - 1);
+            if (sea::dialogue_bank_add(&s->dlg_bank, &e))
+            {
+                s->sel_dlg = (i32)s->dlg_bank.count - 1;
+                _mark_dirty(s, false);
+            }
+        }
+        if (sea::ui_button(&s->ui, pad + 8 + bw2, ly, bw2, rh - 2, "Del", false, SEA_UI_COL_DANGER) &&
+            s->sel_dlg >= 0 && s->sel_dlg < (i32)s->dlg_bank.count)
+        {
+            for (u32 i = (u32)s->sel_dlg; i + 1 < s->dlg_bank.count; i++)
+            {
+                s->dlg_bank.entries[i] = s->dlg_bank.entries[i + 1];
+            }
+            s->dlg_bank.count--;
+            if (s->sel_dlg >= (i32)s->dlg_bank.count && s->sel_dlg > 0) { s->sel_dlg--; }
+            _mark_dirty(s, false);
+        }
+        ly += rh + 2;
+
+        for (u32 i = 0; i < s->dlg_bank.count && ly + rh <= top_y + body_h - 4; i++)
+        {
+            sea::dialogue_entry_t *e = &s->dlg_bank.entries[i];
+            if (s->kind_filter >= 0 && (i32)e->kind != s->kind_filter) { continue; }
+            u8 rlbl[44];
+            u8 *show = (e->key[0] != 0) ? &e->key[0] : &e->title[0];
+            c::snprintf(&rlbl[0], 44, "[%c] %s", (i64)_kind_name(e->kind)[0], show);
+            if (sea::ui_button(&s->ui, pad + 4, ly, lw - 8, rh - 2, &rlbl[0], (i32)i == s->sel_dlg))
+            {
+                s->sel_dlg = (i32)i;
+            }
+            ly += rh;
+        }
+
+        if (s->sel_dlg >= 0 && s->sel_dlg < (i32)s->dlg_bank.count)
+        {
+            sea::dialogue_entry_t *e = &s->dlg_bank.entries[s->sel_dlg];
+            i32 iy = top_y;
+            if (sea::ui_text_input(&s->ui, 0x7101, rx, iy, rw / 2 - 2, rh, &e->key[0], 32)) { _mark_dirty(s, false); }
+            if (sea::ui_text_input(&s->ui, 0x7102, rx + rw / 2 + 2, iy, rw / 2 - 2, rh, &e->speaker[0], 32)) { _mark_dirty(s, false); }
+            iy += rh + 4;
+            if (sea::ui_text_input(&s->ui, 0x7103, rx, iy, rw, rh, &e->title[0], 48)) { _mark_dirty(s, false); }
+            iy += rh + 4;
+
+            i32 bw3 = (rw - 4) / 3;
+            u8 klbl[24]; c::snprintf(&klbl[0], 24, "Kind:%s", _kind_name(e->kind));
+            if (sea::ui_button(&s->ui, rx, iy, bw3, rh, &klbl[0], false))
+            {
+                e->kind = (e->kind + 1) % 3;
+                _mark_dirty(s, false);
+            }
+            u8 vlbl[32]; c::snprintf(&vlbl[0], 32, "V:%s", tts::klatt_voice_name(e->tts_voice % TTS_VOICE_COUNT));
+            if (sea::ui_button(&s->ui, rx + bw3 + 2, iy, bw3, rh, &vlbl[0], false))
+            {
+                e->tts_voice = (e->tts_voice + 1) % TTS_VOICE_COUNT;
+                _mark_dirty(s, false);
+            }
+            u8 slbl[24]; c::snprintf(&slbl[0], 24, "Skin:%u", (u64)e->skin);
+            if (sea::ui_button(&s->ui, rx + bw3 * 2 + 4, iy, bw3, rh, &slbl[0], false))
+            {
+                e->skin = (e->skin + 1) % SEA_DLG_SKIN_COUNT;
+                _mark_dirty(s, false);
+            }
+            iy += rh + 4;
+
+            if (sea::ui_text_input(&s->ui, 0x7104, rx, iy, rw, rh, &e->text[0], SEA_DLG_MAX_TEXT)) { _mark_dirty(s, false); }
+            iy += rh + 4;
+            if (sea::ui_button(&s->ui, rx, iy, 110, rh, "Audition TTS", s->playing, SEA_UI_COL_ACT))
+            {
+                audition_text(s, &e->text[0], e->tts_voice);
+            }
+        }
+    }
+    else
+    {
+        /* AM / FM RADIO STATIONS */
+        if (sea::ui_button(&s->ui, pad + 4, ly, bw2, rh - 2, "+Stat", false, SEA_UI_COL_OK) &&
+            s->radio.station_count < KIT_RADIO_MAX_STATIONS)
+        {
+            sea::radio_station_t st;
+            c::memset((u8 *)&st, 0, sizeof(sea::radio_station_t));
+            st.id = s->radio.station_count + 1;
+            st.band = KIT_BAND_FM; st.active = 1; st.freq_khz = 98500.0f; st.bandwidth_khz = 180.0f;
+            st.hour_min = 0; st.hour_max = 23; st.max_filter_val = 100.0f;
+            c::snprintf(&st.label[0], 32, "FM Station %u", (u64)st.id);
+            c::strncpy(&st.tts_text[0], "Testing emergency broadcast.", 223);
+            if (sea::radio_add_station(&s->radio, &st))
+            {
+                s->sel_rad = (i32)s->radio.station_count - 1;
+                _mark_dirty(s, true);
+            }
+        }
+        if (sea::ui_button(&s->ui, pad + 8 + bw2, ly, bw2, rh - 2, "Del", false, SEA_UI_COL_DANGER) &&
+            s->sel_rad >= 0 && s->sel_rad < (i32)s->radio.station_count)
+        {
+            for (u32 i = (u32)s->sel_rad; i + 1 < s->radio.station_count; i++)
+            {
+                s->radio.stations[i] = s->radio.stations[i + 1];
+            }
+            s->radio.station_count--;
+            if (s->sel_rad >= (i32)s->radio.station_count && s->sel_rad > 0) { s->sel_rad--; }
+            _mark_dirty(s, true);
+        }
+        ly += rh + 2;
+
+        for (u32 i = 0; i < s->radio.station_count && ly + rh <= top_y + body_h - 4; i++)
+        {
+            if (sea::ui_button(&s->ui, pad + 4, ly, lw - 8, rh - 2, &s->radio.stations[i].label[0], (i32)i == s->sel_rad))
+            {
+                s->sel_rad = (i32)i;
+            }
+            ly += rh;
+        }
+
+        if (s->sel_rad >= 0 && s->sel_rad < (i32)s->radio.station_count)
+        {
+            sea::radio_station_t *st = &s->radio.stations[s->sel_rad];
+            i32 iy = top_y;
+            if (sea::ui_text_input(&s->ui, 0x7201, rx, iy, rw, rh, &st->label[0], 32)) { _mark_dirty(s, true); }
+            iy += rh + 4;
+
+            i32 bw3 = (rw - 4) / 3;
+            if (sea::ui_button(&s->ui, rx, iy, bw3, rh, (st->band == KIT_BAND_AM) ? "Band:AM" : "Band:FM", true))
+            {
+                st->band = (st->band == KIT_BAND_AM) ? KIT_BAND_FM : KIT_BAND_AM;
+                st->freq_khz = (st->band == KIT_BAND_AM) ? 1040.0f : 94700.0f;
+                _mark_dirty(s, true);
+            }
+            f32 fmin = (st->band == KIT_BAND_AM) ? KIT_AM_MIN_KHZ : KIT_FM_MIN_KHZ;
+            f32 fmax = (st->band == KIT_BAND_AM) ? KIT_AM_MAX_KHZ : KIT_FM_MAX_KHZ;
+            f32 fstep = (st->band == KIT_BAND_AM) ? 5.0f : 100.0f;
+            if (sea::ui_float_drag(&s->ui, 0x7202, rx + bw3 + 2, iy, bw3 * 2 + 2, rh, "kHz", &st->freq_khz, fstep, fmin, fmax, 0))
+            {
+                _mark_dirty(s, true);
+            }
+            iy += rh + 4;
+
+            f32 h0 = (f32)st->hour_min; f32 h1 = (f32)st->hour_max;
+            if (sea::ui_float_drag(&s->ui, 0x7203, rx, iy, bw3, rh, "Hr0", &h0, 0.2f, 0.0f, 23.0f, 0)) { st->hour_min = (u32)(h0 + 0.5f); _mark_dirty(s, true); }
+            if (sea::ui_float_drag(&s->ui, 0x7204, rx + bw3 + 2, iy, bw3, rh, "Hr1", &h1, 0.2f, 0.0f, 23.0f, 0)) { st->hour_max = (u32)(h1 + 0.5f); _mark_dirty(s, true); }
+            if (sea::ui_button(&s->ui, rx + bw3 * 2 + 4, iy, bw3, rh, "Cam->Pos", false) && s->sea_ctx && s->sea_ctx->cam)
+            {
+                gfx_camera_f32_t *cam = (gfx_camera_f32_t *)s->sea_ctx->cam;
+                st->world_pos = cam->pos;
+                st->has_bearing = 1;
+                _mark_dirty(s, true);
+            }
+            iy += rh + 4;
+
+            if (sea::ui_text_input(&s->ui, 0x7205, rx, iy, rw, rh, &st->tts_text[0], 224)) { _mark_dirty(s, true); }
+            iy += rh + 4;
+            if (sea::ui_button(&s->ui, rx, iy, 128, rh, "Audition Radio", s->playing, SEA_UI_COL_ACT))
+            {
+                audition_text(s, &st->tts_text[0], TTS_VOICE_RADIO);
+            }
+        }
+    }
+
+    if (ch > gh + 8)
+    {
+        sea::ui_text_clip(sub, pad, ch - gh - 4, cw - pad * 2, &s->status[0], SEA_UI_COL_TEXT_DIM, SEA_UI_COL_PANEL, gw);
+    }
+
+    s->lmb_pressed  = false;
+    s->lmb_released = false;
+    s->wheel        = 0;
+    s->typed_count  = 0;
+    s->key_enter    = false;
+    s->key_esc      = false;
+    s->key_bs       = false;
+}
+
+i32 pl_cmd(u8 *inst, u32 op, u8 *arg)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s) { return -1; }
+    if (op == PLUG_CMD_RESIZE)   { return 0; }
+    if (op == PLUG_CMD_IS_DIRTY) { return (s->dirty_dlg || s->dirty_rad) ? 1 : 0; }
+    if (op == PLUG_CMD_SAVE)     { return _save_all(s, arg) ? 0 : -1; }
+    if (op == PLUG_CMD_OPEN_PATH && arg && arg[0] != 0)
+    {
+        return _open_json_path(s, arg) ? 0 : -1;
+    }
+    if (op == PLUG_CMD_RELOAD_DATA)
+    {
+        _load_from_project(s);
+        return 0;
+    }
+    if (op == PLUG_CMD_NOTE_ON)  { return audition_selected(s) ? 1 : -1; }
+    if (op == PLUG_CMD_NOTE_OFF) { s->playing = false; return 0; }
+    return -1;
+}
+
+plug_desc_t desc;
+
+void _init_desc()
+{
+    plug::desc_init(&desc, "narrative_studio", "Narrative / Radio / TTS Studio",
+                    ".json", "/tools/narrative_studio.mosl",
+                    PLUG_ROLE_STUDIO,
+                    plug::kind_bit(PLUG_ASSET_NARRATIVE) | plug::kind_bit(PLUG_ASSET_PATH),
+                    PLUG_CAP_WINDOW | PLUG_CAP_MODAL | PLUG_CAP_PANEL | PLUG_CAP_AUDIO | PLUG_CAP_LIVE_EDIT,
+                    1060, 680);
+    desc.vt.open          = (u8 *)&pl_open;
+    desc.vt.close         = (u8 *)&pl_close;
+    desc.vt.event         = (u8 *)&pl_event;
+    desc.vt.tick          = (u8 *)&pl_tick;
+    desc.vt.render        = (u8 *)&pl_render;
+    desc.vt.process_audio = (u8 *)&pl_audio;
+    desc.vt.cmd           = (u8 *)&pl_cmd;
+}
+
+} // namespace narrative_studio
+
+narrative_studio::_init_desc();
+plug::entry(&narrative_studio::desc);
+
+#endif

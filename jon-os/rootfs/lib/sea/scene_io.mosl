@@ -89,6 +89,48 @@ void _sbuf_hex32(_sbuf_t *sb, u32 v)
     _sbuf_append(sb, &tmp[0]);
 }
 
+void _sio_hex64(_sbuf_t *sb, u64 v)
+{
+    u8 tmp[24];
+    u8 *hex = "0123456789ABCDEF";
+    tmp[0] = '0';
+    tmp[1] = 'x';
+    for (i32 i = 0; i < 16; i++)
+    {
+        u32 nib = (u32)((v >> (u32)((15 - i) * 4)) & 0xF);
+        tmp[2 + i] = hex[nib];
+    }
+    tmp[18] = 0;
+    _sbuf_append(sb, &tmp[0]);
+}
+
+u64 _sio_parse_hex64(u8 **pp)
+{
+    if (!pp || !*pp)
+    {
+        return 0;
+    }
+    u8 *p = std::skip_hspace(*pp);
+    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X'))
+    {
+        p += 2;
+    }
+    u64 val = 0;
+    while (*p != 0)
+    {
+        u8 ch = *p;
+        u64 d = 0;
+        if (ch >= '0' && ch <= '9')      { d = (u64)(ch - '0'); }
+        else if (ch >= 'a' && ch <= 'f') { d = (u64)(ch - 'a' + 10); }
+        else if (ch >= 'A' && ch <= 'F') { d = (u64)(ch - 'A' + 10); }
+        else { break; }
+        val = (val << 4) | d;
+        p++;
+    }
+    *pp = p;
+    return val;
+}
+
 void _sbuf_sanitized(_sbuf_t *sb, u8 *s, u8 *fallback)
 {
     if (!s || s[0] == 0)
@@ -362,7 +404,7 @@ u8 *scene_serialize(world_t *w, gfx_camera_f32_t *cam, u32 *out_len, renderer_t 
         return (u8 *)(0);
     }
 
-    _sbuf_append(&sb, "SEA_SCENE 1\n");
+    _sbuf_append(&sb, "SEA_SCENE 2\n");
 
     _sbuf_append(&sb, "SKY ");
     _sbuf_hex32(&sb, w->sky_top);
@@ -407,6 +449,17 @@ u8 *scene_serialize(world_t *w, gfx_camera_f32_t *cam, u32 *out_len, renderer_t 
         _sbuf_append(&sb, "\n");
     }
 
+    if (r && (r->dither_spread != 0 || r->dither_bias != 0 ||
+              r->psx_snap_grid > 0.0001f || r->post_fx_id >= 0))
+    {
+        u8 pbuf2[64];
+        c::snprintf(&pbuf2[0], 64, "PIPE_EXT %d %d ", (i64)r->dither_spread, (i64)r->dither_bias);
+        _sbuf_append(&sb, &pbuf2[0]);
+        _sbuf_f32(&sb, r->psx_snap_grid);
+        c::snprintf(&pbuf2[0], 64, " %d\n", (i64)r->post_fx_id);
+        _sbuf_append(&sb, &pbuf2[0]);
+    }
+
     /* Emit file/doc-backed asset declarations so custom scenes reload without hardcoded lists */
     if (w->assets && w->assets->pool.slots)
     {
@@ -449,8 +502,31 @@ u8 *scene_serialize(world_t *w, gfx_camera_f32_t *cam, u32 *out_len, renderer_t 
             }
             else if (a->src_kind == ASSET_SRC_IMAGE)
             {
-                _sbuf_append(&sb, "ASSET_IMG ");
-                _sbuf_sanitized(&sb, &a->name[0], "img");
+                if ((a->flags & ASSET_FLAG_ALPHA_KEY) != 0)
+                {
+                    _sbuf_append(&sb, "ASSET_IMG_KEY ");
+                    _sbuf_sanitized(&sb, &a->name[0], "img");
+                    _sbuf_append(&sb, " ");
+                    _sbuf_append(&sb, &a->src_path[0]);
+                    _sbuf_append(&sb, " ");
+                    _sbuf_hex32(&sb, a->alpha_key_rgb);
+                    u8 tbuf[16];
+                    c::snprintf(&tbuf[0], 16, " %u\n", (u64)a->alpha_key_tol);
+                    _sbuf_append(&sb, &tbuf[0]);
+                }
+                else
+                {
+                    _sbuf_append(&sb, "ASSET_IMG ");
+                    _sbuf_sanitized(&sb, &a->name[0], "img");
+                    _sbuf_append(&sb, " ");
+                    _sbuf_append(&sb, &a->src_path[0]);
+                    _sbuf_append(&sb, "\n");
+                }
+            }
+            else if (a->src_kind == ASSET_SRC_TEXT)
+            {
+                _sbuf_append(&sb, "ASSET_TEXT ");
+                _sbuf_sanitized(&sb, &a->name[0], "txt");
                 _sbuf_append(&sb, " ");
                 _sbuf_append(&sb, &a->src_path[0]);
                 _sbuf_append(&sb, "\n");
@@ -488,8 +564,25 @@ u8 *scene_serialize(world_t *w, gfx_camera_f32_t *cam, u32 *out_len, renderer_t 
             continue;
         }
         entity_t *e = (entity_t *)pool_at(&w->ents, i);
+        if ((e->flags & SEA_ENT_TRANSIENT) != 0)
+        {
+            continue;
+        }
 
         _sbuf_append(&sb, "ENT\n");
+
+        if (e->guid != 0)
+        {
+            _sbuf_append(&sb, "  GUID ");
+            _sio_hex64(&sb, e->guid);
+            _sbuf_append(&sb, "\n");
+        }
+        if (e->layer_mask != 0 && e->layer_mask != 0xFFFFFFFF)
+        {
+            _sbuf_append(&sb, "  LAYER ");
+            _sbuf_hex32(&sb, e->layer_mask);
+            _sbuf_append(&sb, "\n");
+        }
 
         _sbuf_append(&sb, "  NAME ");
         _sbuf_sanitized(&sb, &e->name[0], "Entity");
@@ -566,6 +659,26 @@ u8 *scene_serialize(world_t *w, gfx_camera_f32_t *cam, u32 *out_len, renderer_t 
         _sbuf_f32(&sb, e->drag); _sbuf_append(&sb, " ");
         _sbuf_f32(&sb, e->restitution); _sbuf_append(&sb, "\n");
 
+        if (abs_f32(e->col_offset.x) > 0.0001f ||
+            abs_f32(e->col_offset.y) > 0.0001f ||
+            abs_f32(e->col_offset.z) > 0.0001f)
+        {
+            _sbuf_append(&sb, "  COL_OFF ");
+            _sbuf_f32(&sb, e->col_offset.x); _sbuf_append(&sb, " ");
+            _sbuf_f32(&sb, e->col_offset.y); _sbuf_append(&sb, " ");
+            _sbuf_f32(&sb, e->col_offset.z); _sbuf_append(&sb, "\n");
+        }
+
+        if (abs_f32(e->uv_off_u) > 0.0001f || abs_f32(e->uv_off_v) > 0.0001f ||
+            abs_f32(e->uv_scale_u - 1.0f) > 0.0001f || abs_f32(e->uv_scale_v - 1.0f) > 0.0001f)
+        {
+            _sbuf_append(&sb, "  UV ");
+            _sbuf_f32(&sb, e->uv_off_u); _sbuf_append(&sb, " ");
+            _sbuf_f32(&sb, e->uv_off_v); _sbuf_append(&sb, " ");
+            _sbuf_f32(&sb, (e->uv_scale_u != 0.0f) ? e->uv_scale_u : 1.0f); _sbuf_append(&sb, " ");
+            _sbuf_f32(&sb, (e->uv_scale_v != 0.0f) ? e->uv_scale_v : 1.0f); _sbuf_append(&sb, "\n");
+        }
+
         if (e->blend_mode != SEA_BLEND_OPAQUE || e->alpha_255 != 255)
         {
             c::snprintf(&numbuf[0], 32, "%u %u", (u64)e->blend_mode, (u64)e->alpha_255);
@@ -585,6 +698,12 @@ u8 *scene_serialize(world_t *w, gfx_camera_f32_t *cam, u32 *out_len, renderer_t 
         if (e->parent_h != 0 && entity_valid(w, e->parent_h))
         {
             entity_t *pe = entity_get(w, e->parent_h);
+            if (pe->guid != 0)
+            {
+                _sbuf_append(&sb, "  PARENT_GUID ");
+                _sio_hex64(&sb, pe->guid);
+                _sbuf_append(&sb, "\n");
+            }
             _sbuf_append(&sb, "  PARENT ");
             _sbuf_sanitized(&sb, &pe->name[0], "none");
             _sbuf_append(&sb, "\n");
@@ -646,6 +765,148 @@ u8 *scene_serialize(world_t *w, gfx_camera_f32_t *cam, u32 *out_len, renderer_t 
             }
         }
 
+        /* Sparse pooled component sidecars */
+        if (e->comp_mask != 0)
+        {
+            vol_comp_t *vc = (vol_comp_t *)_world_get_comp_ent(w, e, SEA_COMP_VOLUME);
+            if (vc)
+            {
+                _sbuf_append(&sb, "  COMP_VOL ");
+                _sbuf_hex32(&sb, vc->kind_mask); _sbuf_append(&sb, " ");
+                c::snprintf(&numbuf[0], 32, "%u ", (u64)vc->shape);
+                _sbuf_append(&sb, &numbuf[0]);
+                _sbuf_f32(&sb, vc->half_extents.x); _sbuf_append(&sb, " ");
+                _sbuf_f32(&sb, vc->half_extents.y); _sbuf_append(&sb, " ");
+                _sbuf_f32(&sb, vc->half_extents.z); _sbuf_append(&sb, " ");
+                _sbuf_f32(&sb, vc->radius); _sbuf_append(&sb, " ");
+                c::snprintf(&numbuf[0], 32, "%d ", (i64)vc->priority);
+                _sbuf_append(&sb, &numbuf[0]);
+                _sbuf_hex32(&sb, vc->tag_u32); _sbuf_append(&sb, " ");
+                _sbuf_f32(&sb, vc->param_f0); _sbuf_append(&sb, " ");
+                _sbuf_f32(&sb, vc->param_f1); _sbuf_append(&sb, " ");
+                _sbuf_sanitized(&sb, &vc->tag[0], "-");
+                _sbuf_append(&sb, "\n");
+            }
+            surface_comp_t *sc = (surface_comp_t *)_world_get_comp_ent(w, e, SEA_COMP_SURFACE);
+            if (sc)
+            {
+                _sbuf_append(&sb, "  COMP_SURF ");
+                c::snprintf(&numbuf[0], 32, "%u %d ", (u64)sc->surface_kind, (i64)sc->priority);
+                _sbuf_append(&sb, &numbuf[0]);
+                _sbuf_f32(&sb, sc->half_extents.x); _sbuf_append(&sb, " ");
+                _sbuf_f32(&sb, sc->half_extents.y); _sbuf_append(&sb, " ");
+                _sbuf_f32(&sb, sc->half_extents.z); _sbuf_append(&sb, " ");
+                _sbuf_f32(&sb, sc->friction); _sbuf_append(&sb, " ");
+                _sbuf_sanitized(&sb, &sc->footstep_group[0], "-");
+                _sbuf_append(&sb, "\n");
+            }
+            interact_comp_t *ic = (interact_comp_t *)_world_get_comp_ent(w, e, SEA_COMP_INTERACT);
+            if (ic)
+            {
+                _sbuf_append(&sb, "  COMP_INTERACT ");
+                c::snprintf(&numbuf[0], 32, "%u %u ", (u64)ic->kind, (u64)ic->station_tier);
+                _sbuf_append(&sb, &numbuf[0]);
+                _sbuf_hex32(&sb, ic->flags); _sbuf_append(&sb, " ");
+                c::snprintf(&numbuf[0], 32, "%u %u ", (u64)ic->one_shot, (u64)ic->used);
+                _sbuf_append(&sb, &numbuf[0]);
+                _sbuf_f32(&sb, ic->radius); _sbuf_append(&sb, " ");
+                _sio_hex64(&sb, ic->target_guid); _sbuf_append(&sb, " ");
+                _sbuf_sanitized(&sb, &ic->action_id[0], "-"); _sbuf_append(&sb, " ");
+                _sbuf_sanitized(&sb, &ic->loot_table[0], "-"); _sbuf_append(&sb, " ");
+                _sbuf_append(&sb, (ic->prompt[0] != 0) ? &ic->prompt[0] : "-");
+                _sbuf_append(&sb, "\n");
+            }
+            door_comp_t *dc = (door_comp_t *)_world_get_comp_ent(w, e, SEA_COMP_DOOR);
+            if (dc)
+            {
+                _sbuf_append(&sb, "  COMP_DOOR ");
+                c::snprintf(&numbuf[0], 32, "%u %u %u ", (u64)dc->hinge_axis, (u64)dc->is_open, (u64)dc->locked);
+                _sbuf_append(&sb, &numbuf[0]);
+                _sbuf_f32(&sb, dc->closed_yaw); _sbuf_append(&sb, " ");
+                _sbuf_f32(&sb, dc->open_angle_deg); _sbuf_append(&sb, " ");
+                _sbuf_f32(&sb, dc->cur_angle_deg); _sbuf_append(&sb, " ");
+                _sbuf_f32(&sb, dc->speed); _sbuf_append(&sb, " ");
+                c::snprintf(&numbuf[0], 32, "%u ", (u64)dc->key_item_id);
+                _sbuf_append(&sb, &numbuf[0]);
+                _sbuf_f32(&sb, dc->barricade_hp); _sbuf_append(&sb, " ");
+                _sio_hex64(&sb, dc->linked_vol_guid);
+                _sbuf_append(&sb, "\n");
+            }
+            fort_comp_t *fc = (fort_comp_t *)_world_get_comp_ent(w, e, SEA_COMP_FORT);
+            if (fc)
+            {
+                _sbuf_append(&sb, "  COMP_FORT ");
+                c::snprintf(&numbuf[0], 32, "%u %u %u %u %u %u ",
+                            (u64)fc->slot_kind, (u64)fc->planks, (u64)fc->curtain_closed,
+                            (u64)fc->trap_kind, (u64)fc->locked, (u64)fc->trap_armed);
+                _sbuf_append(&sb, &numbuf[0]);
+                _sbuf_f32(&sb, fc->hp); _sbuf_append(&sb, " ");
+                c::snprintf(&numbuf[0], 32, "%u", (u64)fc->shelter_id);
+                _sbuf_append(&sb, &numbuf[0]);
+                _sbuf_append(&sb, "\n");
+            }
+            audio_comp_t *ac = (audio_comp_t *)_world_get_comp_ent(w, e, SEA_COMP_AUDIO);
+            if (ac)
+            {
+                _sbuf_append(&sb, "  COMP_AUDIO ");
+                _sbuf_f32(&sb, ac->volume); _sbuf_append(&sb, " ");
+                _sbuf_f32(&sb, ac->min_dist); _sbuf_append(&sb, " ");
+                _sbuf_f32(&sb, ac->max_dist); _sbuf_append(&sb, " ");
+                c::snprintf(&numbuf[0], 32, "%u %u %u ", (u64)ac->loop, (u64)ac->spatial, (u64)ac->autoplay);
+                _sbuf_append(&sb, &numbuf[0]);
+                _sbuf_sanitized(&sb, &ac->asset_name[0], "-");
+                _sbuf_append(&sb, "\n");
+            }
+            particle_comp_t *pc = (particle_comp_t *)_world_get_comp_ent(w, e, SEA_COMP_PARTICLE);
+            if (pc)
+            {
+                _sbuf_append(&sb, "  COMP_PARTICLE ");
+                c::snprintf(&numbuf[0], 32, "%u %u ", (u64)pc->preset_kind, (u64)pc->enabled);
+                _sbuf_append(&sb, &numbuf[0]);
+                _sbuf_f32(&sb, pc->rate); _sbuf_append(&sb, " ");
+                _sbuf_f32(&sb, pc->lifetime); _sbuf_append(&sb, " ");
+                _sbuf_f32(&sb, pc->speed); _sbuf_append(&sb, " ");
+                _sbuf_f32(&sb, pc->spread); _sbuf_append(&sb, " ");
+                _sbuf_f32(&sb, pc->size); _sbuf_append(&sb, " ");
+                _sbuf_hex32(&sb, pc->color0); _sbuf_append(&sb, " ");
+                _sbuf_hex32(&sb, pc->color1);
+                _sbuf_append(&sb, "\n");
+            }
+            anchor_comp_t *anc = (anchor_comp_t *)_world_get_comp_ent(w, e, SEA_COMP_ANCHOR);
+            if (anc)
+            {
+                _sbuf_append(&sb, "  COMP_ANCHOR ");
+                _sbuf_f32(&sb, anc->yaw_deg); _sbuf_append(&sb, " ");
+                _sbuf_f32(&sb, anc->radius); _sbuf_append(&sb, " ");
+                _sbuf_sanitized(&sb, &anc->anchor_kind[0], "spawn"); _sbuf_append(&sb, " ");
+                _sbuf_sanitized(&sb, &anc->tag[0], "-");
+                _sbuf_append(&sb, "\n");
+            }
+            prefab_ref_comp_t *pr = (prefab_ref_comp_t *)_world_get_comp_ent(w, e, SEA_COMP_PREFAB);
+            if (pr)
+            {
+                _sbuf_append(&sb, "  COMP_PREFAB ");
+                _sbuf_hex32(&sb, pr->override_mask); _sbuf_append(&sb, " ");
+                _sbuf_sanitized(&sb, &pr->prefab_name[0], "-"); _sbuf_append(&sb, " ");
+                _sbuf_append(&sb, (pr->prefab_path[0] != 0) ? &pr->prefab_path[0] : "-");
+                _sbuf_append(&sb, "\n");
+            }
+            rig_profile_comp_t *rg = (rig_profile_comp_t *)_world_get_comp_ent(w, e, SEA_COMP_RIG);
+            if (rg)
+            {
+                _sbuf_append(&sb, "  COMP_RIG ");
+                c::snprintf(&numbuf[0], 32, "%d %d %d ", (i64)rg->idle_clip, (i64)rg->walk_clip, (i64)rg->run_clip);
+                _sbuf_append(&sb, &numbuf[0]);
+                c::snprintf(&numbuf[0], 32, "%d %d %d ", (i64)rg->attack_clip, (i64)rg->hit_clip, (i64)rg->death_clip);
+                _sbuf_append(&sb, &numbuf[0]);
+                c::snprintf(&numbuf[0], 32, "%u ", (u64)rg->root_motion);
+                _sbuf_append(&sb, &numbuf[0]);
+                _sbuf_f32(&sb, rg->speed_scale); _sbuf_append(&sb, " ");
+                _sbuf_sanitized(&sb, &rg->profile_name[0], "default");
+                _sbuf_append(&sb, "\n");
+            }
+        }
+
         _sbuf_append(&sb, "END\n");
     }
 
@@ -663,9 +924,86 @@ u8 *scene_serialize(world_t *w, gfx_camera_f32_t *cam, u32 *out_len, renderer_t 
     return sb.data;
 }
 
-//# Deserialize a SEA_SCENE v1 text buffer into world (+ optional camera & renderer pipeline).
-bool scene_deserialize(world_t *w, gfx_camera_f32_t *cam, u8 *buf, u32 len, renderer_t *r = (renderer_t *)(0))
+struct _sio_staged_comps_t {
+    u32                mask;
+    vol_comp_t         vol;
+    surface_comp_t     surf;
+    interact_comp_t    interact;
+    door_comp_t        door;
+    fort_comp_t        fort;
+    audio_comp_t       audio;
+    particle_comp_t    particle;
+    anchor_comp_t      anchor;
+    prefab_ref_comp_t  prefab;
+    rig_profile_comp_t rig;
+};
+
+void _sio_attach_staged_comps(world_t *w, u64 eh, _sio_staged_comps_t *sc)
 {
+    if (!w || eh == 0 || !sc || sc->mask == 0)
+    {
+        return;
+    }
+    if ((sc->mask & ((u32)1 << SEA_COMP_VOLUME)) != 0)
+    {
+        vol_comp_t *dst = world_attach_volume(w, eh);
+        if (dst) { *dst = sc->vol; }
+    }
+    if ((sc->mask & ((u32)1 << SEA_COMP_SURFACE)) != 0)
+    {
+        surface_comp_t *dst = world_attach_surface(w, eh);
+        if (dst) { *dst = sc->surf; }
+    }
+    if ((sc->mask & ((u32)1 << SEA_COMP_INTERACT)) != 0)
+    {
+        interact_comp_t *dst = world_attach_interact(w, eh);
+        if (dst) { *dst = sc->interact; }
+    }
+    if ((sc->mask & ((u32)1 << SEA_COMP_DOOR)) != 0)
+    {
+        door_comp_t *dst = world_attach_door(w, eh);
+        if (dst) { *dst = sc->door; }
+    }
+    if ((sc->mask & ((u32)1 << SEA_COMP_FORT)) != 0)
+    {
+        fort_comp_t *dst = world_attach_fort(w, eh);
+        if (dst) { *dst = sc->fort; }
+    }
+    if ((sc->mask & ((u32)1 << SEA_COMP_AUDIO)) != 0)
+    {
+        audio_comp_t *dst = world_attach_audio(w, eh);
+        if (dst) { *dst = sc->audio; }
+    }
+    if ((sc->mask & ((u32)1 << SEA_COMP_PARTICLE)) != 0)
+    {
+        particle_comp_t *dst = world_attach_particle(w, eh);
+        if (dst) { *dst = sc->particle; }
+    }
+    if ((sc->mask & ((u32)1 << SEA_COMP_ANCHOR)) != 0)
+    {
+        anchor_comp_t *dst = world_attach_anchor(w, eh);
+        if (dst) { *dst = sc->anchor; }
+    }
+    if ((sc->mask & ((u32)1 << SEA_COMP_PREFAB)) != 0)
+    {
+        prefab_ref_comp_t *dst = world_attach_prefab(w, eh);
+        if (dst) { *dst = sc->prefab; }
+    }
+    if ((sc->mask & ((u32)1 << SEA_COMP_RIG)) != 0)
+    {
+        rig_profile_comp_t *dst = world_attach_rig(w, eh);
+        if (dst) { *dst = sc->rig; }
+    }
+}
+
+bool _scene_deserialize_core(world_t *w, gfx_camera_f32_t *cam, u8 *buf, u32 len,
+                             renderer_t *r, bool additive, vec3_f32_t offset,
+                             bool mark_transient, u64 *out_handles, u32 max_out, u32 *out_count)
+{
+    if (out_count)
+    {
+        *out_count = 0;
+    }
     if (!w || !buf || len == 0)
     {
         return false;
@@ -679,20 +1017,27 @@ bool scene_deserialize(world_t *w, gfx_camera_f32_t *cam, u8 *buf, u32 len, rend
     c::memcpy(copy, buf, (u64)len);
     copy[len] = 0;
 
-    world_clear(w);
-    w->sync_env = 1;
+    if (!additive)
+    {
+        world_clear(w);
+        w->sync_env = 1;
+    }
 
     bool saw_pipeline = false;
     bool in_ent = false;
     entity_t cur;
     c::memset((u8 *)&cur, 0, sizeof(entity_t));
+    _sio_staged_comps_t *staged = (_sio_staged_comps_t *)c::calloc(1, sizeof(_sio_staged_comps_t));
     u8 cur_parent_name[SEA_ENT_NAME_MAX];
     cur_parent_name[0] = 0;
+    u64 cur_parent_guid = 0;
 
     u32 pend_cap = 32;
     u32 pend_cnt = 0;
     u64 *pend_child = (u64 *)c::calloc((u64)pend_cap, 8);
+    u64 *pend_pguid = (u64 *)c::calloc((u64)pend_cap, 8);
     u8  *pend_pname = (u8 *)c::calloc((u64)pend_cap, SEA_ENT_NAME_MAX);
+    u32 spawned_cnt = 0;
 
     u8 *p = copy;
     while (*p != 0)
@@ -720,12 +1065,12 @@ bool scene_deserialize(world_t *w, gfx_camera_f32_t *cam, u8 *buf, u32 len, rend
             continue;
         }
 
-        if (c::strcmp(&key[0], "SKY") == 0)
+        if (c::strcmp(&key[0], "SKY") == 0 && !additive)
         {
             w->sky_top = _parse_hex32(&lp);
             w->sky_bot = _parse_hex32(&lp);
         }
-        else if (c::strcmp(&key[0], "ENV") == 0)
+        else if (c::strcmp(&key[0], "ENV") == 0 && !additive)
         {
             f32 sx = std::parse_f32(&lp);
             f32 sy = std::parse_f32(&lp);
@@ -738,7 +1083,7 @@ bool scene_deserialize(world_t *w, gfx_camera_f32_t *cam, u8 *buf, u32 len, rend
             w->fog_start    = std::parse_f32(&lp);
             w->fog_end      = std::parse_f32(&lp);
         }
-        else if (c::strcmp(&key[0], "CAM") == 0 && cam)
+        else if (c::strcmp(&key[0], "CAM") == 0 && cam && !additive)
         {
             cam->pos.x   = std::parse_f32(&lp);
             cam->pos.y   = std::parse_f32(&lp);
@@ -749,7 +1094,7 @@ bool scene_deserialize(world_t *w, gfx_camera_f32_t *cam, u8 *buf, u32 len, rend
             if (fov >= 20.0f && fov <= 120.0f) { cam->fov_deg = fov; }
             gfx_camera_f32_update_vectors(cam);
         }
-        else if (c::strcmp(&key[0], "PIPELINE") == 0 && r)
+        else if (c::strcmp(&key[0], "PIPELINE") == 0 && r && !additive)
         {
             u8 ptok[32];
             u8 ttok[32];
@@ -785,6 +1130,18 @@ bool scene_deserialize(world_t *w, gfx_camera_f32_t *cam, u8 *buf, u32 len, rend
                     }
                 }
                 saw_pipeline = true;
+            }
+        }
+        else if (c::strcmp(&key[0], "PIPE_EXT") == 0 && r && !additive)
+        {
+            r->dither_spread = (i32)std::parse_i64(&lp);
+            r->dither_bias   = (i32)std::parse_i64(&lp);
+            f32 snap         = std::parse_f32(&lp);
+            r->psx_snap_grid = (snap > 0.0f) ? snap : 0.0f;
+            u8 *ep           = std::skip_hspace(lp);
+            if (*ep != 0)
+            {
+                r->post_fx_id = (i32)std::parse_i64(&lp);
             }
         }
         else if (c::strcmp(&key[0], "ASSET_OBJ") == 0 && w->assets)
@@ -835,6 +1192,33 @@ bool scene_deserialize(world_t *w, gfx_camera_f32_t *cam, u8 *buf, u32 len, rend
                 }
             }
         }
+        else if (c::strcmp(&key[0], "ASSET_IMG_KEY") == 0 && w->assets)
+        {
+            u8 aname[48];
+            u8 apath[128];
+            if (_parse_token(&lp, &aname[0], 48) && _parse_token(&lp, &apath[0], 128))
+            {
+                u32 krgb = _parse_hex32(&lp);
+                u32 ktol = (u32)std::parse_i64(&lp);
+                if (ktol == 0) { ktol = 18; }
+                if (assets_id(w->assets, &aname[0]) == 0)
+                {
+                    assets_load_image_ex(w->assets, &aname[0], &apath[0], true, krgb, ktol);
+                }
+            }
+        }
+        else if (c::strcmp(&key[0], "ASSET_TEXT") == 0 && w->assets)
+        {
+            u8 aname[48];
+            u8 apath[128];
+            if (_parse_token(&lp, &aname[0], 48) && _parse_token(&lp, &apath[0], 128))
+            {
+                if (assets_id(w->assets, &aname[0]) == 0)
+                {
+                    assets_load_text(w->assets, &aname[0], &apath[0]);
+                }
+            }
+        }
         else if (c::strcmp(&key[0], "ASSET_AUDIO") == 0 && w->assets)
         {
             u8 aname[48];
@@ -878,25 +1262,52 @@ bool scene_deserialize(world_t *w, gfx_camera_f32_t *cam, u8 *buf, u32 len, rend
             cur.scale       = vec3_f32(1.0f, 1.0f, 1.0f);
             cur.color       = 0xFFFFFFFF;
             cur_parent_name[0] = 0;
-            in_ent          = true;
+            cur_parent_guid    = 0;
+            if (staged)
+            {
+                c::memset((u8 *)staged, 0, sizeof(_sio_staged_comps_t));
+            }
+            in_ent = true;
         }
         else if (c::strcmp(&key[0], "END") == 0 && in_ent)
         {
             u64 eh = pool_alloc(&w->ents);
             if (eh != 0)
             {
+                if (cur_parent_guid == 0 && cur_parent_name[0] == 0)
+                {
+                    cur.pos = vec3_f32_add(cur.pos, offset);
+                }
+                if (mark_transient)
+                {
+                    cur.flags = cur.flags | SEA_ENT_TRANSIENT;
+                }
                 entity_t *dst = (entity_t *)pool_get(&w->ents, eh);
                 *dst = cur;
-                if (cur_parent_name[0] != 0 && c::strcmp(&cur_parent_name[0], "none") != 0 && pend_child && pend_pname)
+                if (staged && staged->mask != 0)
+                {
+                    _sio_attach_staged_comps(w, eh, staged);
+                }
+                if (out_handles && spawned_cnt < max_out)
+                {
+                    out_handles[spawned_cnt] = eh;
+                }
+                spawned_cnt++;
+
+                if ((cur_parent_guid != 0 ||
+                    (cur_parent_name[0] != 0 && c::strcmp(&cur_parent_name[0], "none") != 0)) &&
+                    pend_child && pend_pguid && pend_pname)
                 {
                     if (pend_cnt >= pend_cap)
                     {
                         u32 ncap = pend_cap * 2;
                         u64 *nc = (u64 *)c::realloc((u8 *)pend_child, (u64)ncap * 8);
+                        u64 *ng = (u64 *)c::realloc((u8 *)pend_pguid, (u64)ncap * 8);
                         u8  *np = (u8 *)c::realloc(pend_pname, (u64)ncap * SEA_ENT_NAME_MAX);
-                        if (nc && np)
+                        if (nc && ng && np)
                         {
                             pend_child = nc;
+                            pend_pguid = ng;
                             pend_pname = np;
                             pend_cap   = ncap;
                         }
@@ -904,17 +1315,36 @@ bool scene_deserialize(world_t *w, gfx_camera_f32_t *cam, u8 *buf, u32 len, rend
                     if (pend_cnt < pend_cap)
                     {
                         pend_child[pend_cnt] = eh;
+                        pend_pguid[pend_cnt] = cur_parent_guid;
                         _copy_str_n(pend_pname + (u64)pend_cnt * SEA_ENT_NAME_MAX, SEA_ENT_NAME_MAX, &cur_parent_name[0]);
                         pend_cnt++;
                     }
                 }
             }
             cur_parent_name[0] = 0;
+            cur_parent_guid    = 0;
             in_ent = false;
         }
         else if (in_ent)
         {
-            if (c::strcmp(&key[0], "NAME") == 0)
+            if (c::strcmp(&key[0], "GUID") == 0)
+            {
+                u64 g = _sio_parse_hex64(&lp);
+                if (g != 0)
+                {
+                    cur.guid = g;
+                    u64 lo = g & 0x00FFFFFFFFFFFFFF;
+                    if ((g >> 52) == 0x5EA && lo > w->next_guid)
+                    {
+                        w->next_guid = lo;
+                    }
+                }
+            }
+            else if (c::strcmp(&key[0], "LAYER") == 0)
+            {
+                cur.layer_mask = _parse_hex32(&lp);
+            }
+            else if (c::strcmp(&key[0], "NAME") == 0)
             {
                 u8 tok[SEA_ENT_NAME_MAX];
                 if (_parse_token(&lp, &tok[0], SEA_ENT_NAME_MAX))
@@ -1042,24 +1472,37 @@ bool scene_deserialize(world_t *w, gfx_camera_f32_t *cam, u8 *buf, u32 len, rend
                 cur.drag        = clamp_f32(dr, 0.0f, 20.0f);
                 cur.restitution = clamp_f32(rs, 0.0f, 0.98f);
             }
+            else if (c::strcmp(&key[0], "COL_OFF") == 0)
+            {
+                cur.col_offset.x = std::parse_f32(&lp);
+                cur.col_offset.y = std::parse_f32(&lp);
+                cur.col_offset.z = std::parse_f32(&lp);
+            }
+            else if (c::strcmp(&key[0], "UV") == 0)
+            {
+                cur.uv_off_u   = std::parse_f32(&lp);
+                cur.uv_off_v   = std::parse_f32(&lp);
+                f32 su         = std::parse_f32(&lp);
+                f32 sv         = std::parse_f32(&lp);
+                cur.uv_scale_u = (abs_f32(su) > 0.0001f) ? su : 1.0f;
+                cur.uv_scale_v = (abs_f32(sv) > 0.0001f) ? sv : 1.0f;
+            }
             else if (c::strcmp(&key[0], "BLEND") == 0)
             {
                 u8 bm = (u8)std::parse_i64(&lp);
                 i64 av = std::parse_i64(&lp);
-                if (av < 0)
-                {
-                    av = 0;
-                }
-                if (av > 255)
-                {
-                    av = 255;
-                }
+                if (av < 0) { av = 0; }
+                if (av > 255) { av = 255; }
                 cur.blend_mode = bm;
                 cur.alpha_255  = (u8)av;
             }
             else if (c::strcmp(&key[0], "LIMB") == 0)
             {
                 cur.limb_role = (u8)std::parse_i64(&lp);
+            }
+            else if (c::strcmp(&key[0], "PARENT_GUID") == 0)
+            {
+                cur_parent_guid = _sio_parse_hex64(&lp);
             }
             else if (c::strcmp(&key[0], "PARENT") == 0)
             {
@@ -1129,47 +1572,289 @@ bool scene_deserialize(world_t *w, gfx_camera_f32_t *cam, u8 *buf, u32 len, rend
                     entity_kv_set(&cur, &kbuf[0], &vbuf[0]);
                 }
             }
-        }
-    }
-
-    /* Resolve deferred parent links by name */
-    if (pend_child && pend_pname)
-    {
-        for (u32 pi = 0; pi < pend_cnt; pi++)
-        {
-            u8 *pname = pend_pname + (u64)pi * SEA_ENT_NAME_MAX;
-            for (u32 j = 1; j < w->ents.top; j++)
+            else if (staged && c::strcmp(&key[0], "COMP_VOL") == 0)
             {
-                if ((w->ents.gen[j] & 1) == 0)
+                vol_comp_t *vc = &staged->vol;
+                c::memset((u8 *)vc, 0, sizeof(vol_comp_t));
+                vc->kind_mask      = _parse_hex32(&lp);
+                vc->shape          = (u8)std::parse_i64(&lp);
+                vc->half_extents.x = std::parse_f32(&lp);
+                vc->half_extents.y = std::parse_f32(&lp);
+                vc->half_extents.z = std::parse_f32(&lp);
+                vc->radius         = std::parse_f32(&lp);
+                vc->priority       = (i32)std::parse_i64(&lp);
+                vc->tag_u32        = _parse_hex32(&lp);
+                vc->param_f0       = std::parse_f32(&lp);
+                vc->param_f1       = std::parse_f32(&lp);
+                u8 tbuf[32];
+                if (_parse_token(&lp, &tbuf[0], 32) && c::strcmp(&tbuf[0], "-") != 0)
                 {
-                    continue;
+                    _copy_str_n(&vc->tag[0], 32, &tbuf[0]);
                 }
-                entity_t *cand = (entity_t *)pool_at(&w->ents, j);
-                if (c::strcmp(&cand->name[0], pname) == 0)
+                staged->mask = staged->mask | ((u32)1 << SEA_COMP_VOLUME);
+            }
+            else if (staged && c::strcmp(&key[0], "COMP_SURF") == 0)
+            {
+                surface_comp_t *sc = &staged->surf;
+                c::memset((u8 *)sc, 0, sizeof(surface_comp_t));
+                sc->surface_kind   = (u32)std::parse_i64(&lp);
+                sc->priority       = (i32)std::parse_i64(&lp);
+                sc->half_extents.x = std::parse_f32(&lp);
+                sc->half_extents.y = std::parse_f32(&lp);
+                sc->half_extents.z = std::parse_f32(&lp);
+                sc->friction       = std::parse_f32(&lp);
+                u8 fbuf[24];
+                if (_parse_token(&lp, &fbuf[0], 24) && c::strcmp(&fbuf[0], "-") != 0)
                 {
-                    u64 ph = ((u64)w->ents.gen[j] << 32) | (u64)j;
-                    entity_set_parent(w, pend_child[pi], ph);
-                    break;
+                    _copy_str_n(&sc->footstep_group[0], 24, &fbuf[0]);
                 }
+                staged->mask = staged->mask | ((u32)1 << SEA_COMP_SURFACE);
+            }
+            else if (staged && c::strcmp(&key[0], "COMP_INTERACT") == 0)
+            {
+                interact_comp_t *ic = &staged->interact;
+                c::memset((u8 *)ic, 0, sizeof(interact_comp_t));
+                ic->kind         = (u32)std::parse_i64(&lp);
+                ic->station_tier = (u32)std::parse_i64(&lp);
+                ic->flags        = _parse_hex32(&lp);
+                ic->one_shot     = (u8)std::parse_i64(&lp);
+                ic->used         = (u8)std::parse_i64(&lp);
+                ic->radius       = std::parse_f32(&lp);
+                ic->target_guid  = _sio_parse_hex64(&lp);
+                u8 abuf[32];
+                u8 lbuf[32];
+                if (_parse_token(&lp, &abuf[0], 32) && c::strcmp(&abuf[0], "-") != 0)
+                {
+                    _copy_str_n(&ic->action_id[0], 32, &abuf[0]);
+                }
+                if (_parse_token(&lp, &lbuf[0], 32) && c::strcmp(&lbuf[0], "-") != 0)
+                {
+                    _copy_str_n(&ic->loot_table[0], 32, &lbuf[0]);
+                }
+                u8 *pr = std::skip_hspace(lp);
+                if (*pr != 0 && c::strcmp(pr, "-") != 0)
+                {
+                    _copy_str_n(&ic->prompt[0], 48, pr);
+                }
+                staged->mask = staged->mask | ((u32)1 << SEA_COMP_INTERACT);
+            }
+            else if (staged && c::strcmp(&key[0], "COMP_DOOR") == 0)
+            {
+                door_comp_t *dc = &staged->door;
+                c::memset((u8 *)dc, 0, sizeof(door_comp_t));
+                dc->hinge_axis      = (u8)std::parse_i64(&lp);
+                dc->is_open         = (u8)std::parse_i64(&lp);
+                dc->locked          = (u8)std::parse_i64(&lp);
+                dc->closed_yaw      = std::parse_f32(&lp);
+                dc->open_angle_deg  = std::parse_f32(&lp);
+                dc->cur_angle_deg   = std::parse_f32(&lp);
+                dc->speed           = std::parse_f32(&lp);
+                dc->key_item_id     = (u32)std::parse_i64(&lp);
+                dc->barricade_hp    = std::parse_f32(&lp);
+                dc->linked_vol_guid = _sio_parse_hex64(&lp);
+                staged->mask = staged->mask | ((u32)1 << SEA_COMP_DOOR);
+            }
+            else if (staged && c::strcmp(&key[0], "COMP_FORT") == 0)
+            {
+                fort_comp_t *fc = &staged->fort;
+                c::memset((u8 *)fc, 0, sizeof(fort_comp_t));
+                fc->slot_kind      = (u8)std::parse_i64(&lp);
+                fc->planks         = (u8)std::parse_i64(&lp);
+                fc->curtain_closed = (u8)std::parse_i64(&lp);
+                fc->trap_kind      = (u8)std::parse_i64(&lp);
+                fc->locked         = (u8)std::parse_i64(&lp);
+                fc->trap_armed     = (u8)std::parse_i64(&lp);
+                fc->hp             = std::parse_f32(&lp);
+                fc->shelter_id     = (u32)std::parse_i64(&lp);
+                staged->mask = staged->mask | ((u32)1 << SEA_COMP_FORT);
+            }
+            else if (staged && c::strcmp(&key[0], "COMP_AUDIO") == 0)
+            {
+                audio_comp_t *ac = &staged->audio;
+                c::memset((u8 *)ac, 0, sizeof(audio_comp_t));
+                ac->volume   = std::parse_f32(&lp);
+                ac->min_dist = std::parse_f32(&lp);
+                ac->max_dist = std::parse_f32(&lp);
+                ac->loop     = (u8)std::parse_i64(&lp);
+                ac->spatial  = (u8)std::parse_i64(&lp);
+                ac->autoplay = (u8)std::parse_i64(&lp);
+                u8 abuf[48];
+                if (_parse_token(&lp, &abuf[0], 48) && c::strcmp(&abuf[0], "-") != 0)
+                {
+                    _copy_str_n(&ac->asset_name[0], 48, &abuf[0]);
+                }
+                staged->mask = staged->mask | ((u32)1 << SEA_COMP_AUDIO);
+            }
+            else if (staged && c::strcmp(&key[0], "COMP_PARTICLE") == 0)
+            {
+                particle_comp_t *pc = &staged->particle;
+                c::memset((u8 *)pc, 0, sizeof(particle_comp_t));
+                pc->preset_kind = (u32)std::parse_i64(&lp);
+                pc->enabled     = (u8)std::parse_i64(&lp);
+                pc->rate        = std::parse_f32(&lp);
+                pc->lifetime    = std::parse_f32(&lp);
+                pc->speed       = std::parse_f32(&lp);
+                pc->spread      = std::parse_f32(&lp);
+                pc->size        = std::parse_f32(&lp);
+                pc->color0      = _parse_hex32(&lp);
+                pc->color1      = _parse_hex32(&lp);
+                staged->mask = staged->mask | ((u32)1 << SEA_COMP_PARTICLE);
+            }
+            else if (staged && c::strcmp(&key[0], "COMP_ANCHOR") == 0)
+            {
+                anchor_comp_t *anc = &staged->anchor;
+                c::memset((u8 *)anc, 0, sizeof(anchor_comp_t));
+                anc->yaw_deg = std::parse_f32(&lp);
+                anc->radius  = std::parse_f32(&lp);
+                u8 kbuf[24];
+                u8 tbuf[32];
+                if (_parse_token(&lp, &kbuf[0], 24) && c::strcmp(&kbuf[0], "-") != 0)
+                {
+                    _copy_str_n(&anc->anchor_kind[0], 24, &kbuf[0]);
+                }
+                if (_parse_token(&lp, &tbuf[0], 32) && c::strcmp(&tbuf[0], "-") != 0)
+                {
+                    _copy_str_n(&anc->tag[0], 32, &tbuf[0]);
+                }
+                staged->mask = staged->mask | ((u32)1 << SEA_COMP_ANCHOR);
+            }
+            else if (staged && c::strcmp(&key[0], "COMP_PREFAB") == 0)
+            {
+                prefab_ref_comp_t *pr = &staged->prefab;
+                c::memset((u8 *)pr, 0, sizeof(prefab_ref_comp_t));
+                pr->override_mask = _parse_hex32(&lp);
+                u8 nbuf[48];
+                u8 pbuf[128];
+                if (_parse_token(&lp, &nbuf[0], 48) && c::strcmp(&nbuf[0], "-") != 0)
+                {
+                    _copy_str_n(&pr->prefab_name[0], 48, &nbuf[0]);
+                }
+                if (_parse_token(&lp, &pbuf[0], 128) && c::strcmp(&pbuf[0], "-") != 0)
+                {
+                    _copy_str_n(&pr->prefab_path[0], 128, &pbuf[0]);
+                }
+                staged->mask = staged->mask | ((u32)1 << SEA_COMP_PREFAB);
+            }
+            else if (staged && c::strcmp(&key[0], "COMP_RIG") == 0)
+            {
+                rig_profile_comp_t *rg = &staged->rig;
+                c::memset((u8 *)rg, 0, sizeof(rig_profile_comp_t));
+                rg->idle_clip   = (i32)std::parse_i64(&lp);
+                rg->walk_clip   = (i32)std::parse_i64(&lp);
+                rg->run_clip    = (i32)std::parse_i64(&lp);
+                rg->attack_clip = (i32)std::parse_i64(&lp);
+                rg->hit_clip    = (i32)std::parse_i64(&lp);
+                rg->death_clip  = (i32)std::parse_i64(&lp);
+                rg->root_motion = (u8)std::parse_i64(&lp);
+                rg->speed_scale = std::parse_f32(&lp);
+                u8 nbuf[32];
+                if (_parse_token(&lp, &nbuf[0], 32) && c::strcmp(&nbuf[0], "-") != 0)
+                {
+                    _copy_str_n(&rg->profile_name[0], 32, &nbuf[0]);
+                }
+                staged->mask = staged->mask | ((u32)1 << SEA_COMP_RIG);
             }
         }
     }
-    if (pend_child)
-    {
-        c::free((u8 *)pend_child);
-    }
-    if (pend_pname)
-    {
-        c::free(pend_pname);
-    }
 
-    if (r && !saw_pipeline && _sio_pipeline_is_non_default(r))
+    /* Resolve deferred parent links: GUID first (collision-proof), then fallback to v1 name */
+    if (pend_child && pend_pguid && pend_pname)
+    {
+        for (u32 pi = 0; pi < pend_cnt; pi++)
+        {
+            u64 ph = 0;
+            if (pend_pguid[pi] != 0)
+            {
+                ph = world_find_by_guid(w, pend_pguid[pi]);
+            }
+            if (ph == 0)
+            {
+                u8 *pname = pend_pname + (u64)pi * SEA_ENT_NAME_MAX;
+                if (pname[0] != 0 && c::strcmp(pname, "none") != 0)
+                {
+                    for (u32 j = 1; j < w->ents.top; j++)
+                    {
+                        if ((w->ents.gen[j] & 1) == 0)
+                        {
+                            continue;
+                        }
+                        entity_t *cand = (entity_t *)pool_at(&w->ents, j);
+                        if (c::strcmp(&cand->name[0], pname) == 0)
+                        {
+                            ph = ((u64)w->ents.gen[j] << 32) | (u64)j;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (ph != 0)
+            {
+                entity_set_parent(w, pend_child[pi], ph);
+            }
+        }
+    }
+    if (staged)     { c::free((u8 *)staged); }
+    if (pend_child) { c::free((u8 *)pend_child); }
+    if (pend_pguid) { c::free((u8 *)pend_pguid); }
+    if (pend_pname) { c::free(pend_pname); }
+
+    if (!additive && r && !saw_pipeline && _sio_pipeline_is_non_default(r))
     {
         renderer_set_pipeline_preset(r, SEA_PIPE_PSX_FLAT);
     }
 
+    if (out_count)
+    {
+        *out_count = spawned_cnt;
+    }
     c::free(copy);
     return true;
+}
+
+//# Deserialize a SEA_SCENE v1/v2 buffer into world (+ optional camera & renderer pipeline).
+bool scene_deserialize(world_t *w, gfx_camera_f32_t *cam, u8 *buf, u32 len, renderer_t *r = (renderer_t *)(0))
+{
+    return _scene_deserialize_core(w, cam, buf, len, r, false,
+                                   vec3_f32(0.0f, 0.0f, 0.0f), false,
+                                   (u64 *)(0), 0, (u32 *)(0));
+}
+
+//# Additively load a .scene overlay into world at offset (without clearing world); returns spawned count.
+u32 scene_load_overlay_fpfs(world_t *w, u8 *fpfs_path, vec3_f32_t offset,
+                            bool mark_transient = false,
+                            u64 *out_handles = (u64 *)(0), u32 max_out = 0)
+{
+    if (!w || !fpfs_path || fpfs_path[0] == 0)
+    {
+        return 0;
+    }
+    fpfs_dirent_t ent;
+    if (c::fpfs_resolve_path(fpfs_path, 0, 0, (u8 *)&ent) < 0)
+    {
+        return 0;
+    }
+    if ((ent.flags & FPFS_FLAG_DIR) != 0 || ent.size == 0 || ent.size > 8388608)
+    {
+        return 0;
+    }
+    u8 *buf = (u8 *)c::malloc((u64)ent.size + 1);
+    if (!buf)
+    {
+        return 0;
+    }
+    i32 nread = c::fpfs_read((u8 *)&ent, buf, ent.size);
+    if (nread <= 0)
+    {
+        c::free(buf);
+        return 0;
+    }
+    buf[nread] = 0;
+    u32 cnt = 0;
+    _scene_deserialize_core(w, (gfx_camera_f32_t *)(0), buf, (u32)nread,
+                            (renderer_t *)(0), true, offset, mark_transient,
+                            out_handles, max_out, &cnt);
+    c::free(buf);
+    return cnt;
 }
 
 //# Atomically save world + camera (+ optional pipeline) to an FPFS path (returns true ONLY if write succeeded!).

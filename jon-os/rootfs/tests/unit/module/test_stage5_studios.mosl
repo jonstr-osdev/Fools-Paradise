@@ -1,0 +1,321 @@
+// ================================================================
+// TEST: Stage 5 -- Reusable Gameplay Kit & Bestiary Studio,
+//       Narrative/Radio/Klatt-TTS Studio, Cutscene Timeline Studio,
+//       and Docked code_editor + Compiler Console + Debug Panel
+// ================================================================
+
+#ifndef SEA_EDITOR_NO_AUTORUN
+#define SEA_EDITOR_NO_AUTORUN
+#endif
+#include "/projects/sea/editor.mosl"
+#include "/lib/sea/kit/items.mosl"
+#include "/lib/sea/kit/vitals.mosl"
+#include "/lib/sea/kit/director.mosl"
+#include "/lib/sea/kit/shelter.mosl"
+#include "/lib/sea/kit/radio.mosl"
+#include "/lib/sea/dialogue.mosl"
+#include "/lib/sea/cutscene.mosl"
+
+namespace test_stage5_st
+{
+
+void _send_click(sea::dock_pane_t *p, i32 x, i32 y)
+{
+    if (!p || !p->desc || !p->inst) { return; }
+    event_t ev;
+    c::memset((u8 *)&ev, 0, sizeof(event_t));
+    ev.type = EV_MOUSE_BUTTON;
+    ev.payload.mouse_buttons.button  = 0;
+    ev.payload.mouse_buttons.pressed = 1;
+    ev.payload.mouse_buttons.x       = (u16)x;
+    ev.payload.mouse_buttons.y       = (u16)y;
+    c::plug_call_event(p->desc, p->inst, &ev);
+}
+
+void _send_release(sea::dock_pane_t *p, i32 x, i32 y)
+{
+    if (!p || !p->desc || !p->inst) { return; }
+    event_t ev;
+    c::memset((u8 *)&ev, 0, sizeof(event_t));
+    ev.type = EV_MOUSE_BUTTON;
+    ev.payload.mouse_buttons.button  = 0;
+    ev.payload.mouse_buttons.pressed = 0;
+    ev.payload.mouse_buttons.x       = (u16)x;
+    ev.payload.mouse_buttons.y       = (u16)y;
+    c::plug_call_event(p->desc, p->inst, &ev);
+}
+
+bool _write_text_fpfs(u8 *path, u8 *txt)
+{
+    return plug::write_fpfs(path, txt, (u32)c::strlen(txt));
+}
+
+void run()
+{
+    _mod_start("stage5_studios");
+
+    c::fpfs_set_read_only(0);
+    u8 *sb = c::fpfs_get_super();
+    u32 root_lba  = *(u32 *)(sb + 32);
+    u32 root_secs = *(u32 *)(sb + 36);
+    c::fpfs_mkdir(root_lba, root_secs, "tmp_s5");
+
+    canvas_t cv;
+    u32 *fb = (u32 *)c::calloc(640 * 320, 4);
+    _check(fb != (u32 *)(0), "alloc 640x320 studio render canvas");
+    if (!fb)
+    {
+        _mod_end();
+        return;
+    }
+    c::memset((u8 *)&cv, 0, sizeof(canvas_t));
+    cv.buf    = fb;
+    cv.w      = 640;
+    cv.h      = 320;
+    cv.stride = 640;
+
+    sea_ed::editor_t *ed = (sea_ed::editor_t *)c::calloc(1, sizeof(sea_ed::editor_t));
+    _check(ed != (sea_ed::editor_t *)(0) && sea_ed::init_headless(ed, ""),
+           "headless SEA Editor workbench initializes cleanly");
+    if (!ed)
+    {
+        c::free((u8 *)fb);
+        _mod_end();
+        return;
+    }
+    ed->cv = &cv;
+
+    // --------------------------------------------------------
+    // 1. kit_studio Plug (Items, Recipes, Loot, Vitals, Director, Shelter, Bestiary + Rig->Sel)
+    // --------------------------------------------------------
+    bool opened_kit = sea_ed::open_studio_plug(ed, "kit_studio", (u8 *)&ed->plug_ctx, PLUG_ASSET_KIT_DB, "Kit");
+    i32 pi_kit = sea::dock_find_plug(&ed->dock, "kit_studio");
+    _check(opened_kit && pi_kit >= 0, "kit_studio lazy-loads & docks inside SEA Editor");
+
+    if (pi_kit >= 0)
+    {
+        sea::dock_pane_t *pk = &ed->dock.panes[pi_kit];
+        i32 wh[2]; wh[0] = 640; wh[1] = 320;
+        _check(c::plug_call_cmd(pk->desc, pk->inst, PLUG_CMD_RESIZE, (u8 *)&wh[0]) == 0,
+               "kit_studio handles PLUG_CMD_RESIZE");
+
+        // Render tab 0 (Items) and save items.json
+        c::plug_call_render(pk->desc, pk->inst, &cv);
+        _check(c::plug_call_cmd(pk->desc, pk->inst, PLUG_CMD_SAVE, "/tmp_s5/items.json") == 0,
+               "kit_studio saves items/recipes/loot JSON via PLUG_CMD_SAVE");
+
+        sea::item_db_t *rt_db = (sea::item_db_t *)c::calloc(1, sizeof(sea::item_db_t));
+        _check(rt_db != (sea::item_db_t *)(0) &&
+               sea::item_db_load_json_fpfs(rt_db, "/tmp_s5/items.json") &&
+               rt_db->def_count >= 3 && rt_db->recipe_count >= 1 && rt_db->loot_table_count >= 1,
+               "items.json reloads with items, recipes, and loot tables intact");
+        if (rt_db) { c::free((u8 *)rt_db); }
+
+        // Switch to tab 5 (Bestiary: last tab of 6 in [6..426] -> x ~= 390, y = 16)
+        _send_click(pk, 390, 16);
+        c::plug_call_render(pk->desc, pk->inst, &cv);
+        _send_release(pk, 390, 16);
+        c::plug_call_render(pk->desc, pk->inst, &cv);
+
+        // Save bestiary.json from Bestiary tab
+        _check(c::plug_call_cmd(pk->desc, pk->inst, PLUG_CMD_SAVE, "/tmp_s5/bestiary.json") == 0,
+               "kit_studio saves bestiary.json from Bestiary tab");
+
+        // Click [Rig->Sel] button on Bestiary tab (left pane x=6, lw=185, bw2=86 -> Rig->Sel at x=6+8+86=100, y=38)
+        _check(sea::entity_valid(&ed->world, ed->selected_h), "editor has valid selected entity");
+        _send_click(pk, 120, 44);
+        c::plug_call_render(pk->desc, pk->inst, &cv);
+        _send_release(pk, 120, 44);
+        c::plug_call_render(pk->desc, pk->inst, &cv);
+
+        sea::rig_profile_comp_t *rc = sea::world_get_rig(&ed->world, ed->selected_h);
+        _check(rc != (sea::rig_profile_comp_t *)(0) &&
+               c::strcmp(&rc->profile_name[0], "biped_stalker") == 0 &&
+               rc->attack_clip == 2,
+               "kit_studio [Rig->Sel] attaches Bestiary RigProfile onto selected SEA entity");
+
+        // Reopen items.json via PLUG_CMD_OPEN_PATH (auto-detects schema & loads!)
+        _check(c::plug_call_cmd(pk->desc, pk->inst, PLUG_CMD_OPEN_PATH, "/tmp_s5/items.json") == 0,
+               "kit_studio PLUG_CMD_OPEN_PATH auto-detects and loads items.json");
+        _check(c::plug_call_cmd(pk->desc, pk->inst, PLUG_CMD_OPEN_PATH, "/tmp_s5/bestiary.json") == 0,
+               "kit_studio PLUG_CMD_OPEN_PATH auto-detects and loads bestiary.json");
+    }
+
+    // --------------------------------------------------------
+    // 2. narrative_studio Plug (Dialogues/Notes/Lore + AM/FM Radio + Live Klatt-80 TTS Audio)
+    // --------------------------------------------------------
+    bool opened_narr = sea_ed::open_studio_plug(ed, "narrative_studio", (u8 *)&ed->plug_ctx, PLUG_ASSET_NARRATIVE, "Narr");
+    i32 pi_narr = sea::dock_find_plug(&ed->dock, "narrative_studio");
+    _check(opened_narr && pi_narr >= 0, "narrative_studio lazy-loads & docks inside SEA Editor");
+
+    if (pi_narr >= 0)
+    {
+        sea::dock_pane_t *pn = &ed->dock.panes[pi_narr];
+        c::plug_call_render(pn->desc, pn->inst, &cv);
+
+        // Save dialogues/notes JSON & verify round-trip
+        _check(c::plug_call_cmd(pn->desc, pn->inst, PLUG_CMD_SAVE, "/tmp_s5/narrative.json") == 0,
+               "narrative_studio saves dialogue/note/lore bank JSON");
+        sea::dialogue_bank_t rt_dlg;
+        sea::dialogue_bank_init(&rt_dlg);
+        _check(sea::dialogue_bank_load_json_fpfs(&rt_dlg, "/tmp_s5/narrative.json") &&
+               rt_dlg.count >= 1 && c::strcmp(&rt_dlg.entries[0].key[0], "fridge_note") == 0,
+               "narrative.json round-trips cleanly via dialogue_bank_load_json_fpfs");
+        sea::dialogue_bank_shutdown(&rt_dlg);
+
+        // Trigger live Klatt-80 TTS audition via PLUG_CMD_NOTE_ON and pull stereo PCM via process_audio
+        i32 speak_rc = c::plug_call_cmd(pn->desc, pn->inst, PLUG_CMD_NOTE_ON, (u8 *)(0));
+        _check(speak_rc == 1, "narrative_studio synthesizes live Klatt-80 TTS audition");
+
+        i16 pcm[512 * 2];
+        c::memset((u8 *)&pcm[0], 0, 512 * 4);
+        u32 got_f = c::plug_call_audio(pn->desc, pn->inst, &pcm[0], 512, 48000);
+        bool has_sig = false;
+        for (u32 bi = 0; bi < 8 && !has_sig; bi++)
+        {
+            if (bi > 0)
+            {
+                c::memset((u8 *)&pcm[0], 0, 512 * 4);
+                got_f = c::plug_call_audio(pn->desc, pn->inst, &pcm[0], 512, 48000);
+            }
+            for (u32 si = 0; si < 512 * 2; si++)
+            {
+                if (pcm[si] > 24 || pcm[si] < -24) { has_sig = true; break; }
+            }
+        }
+        _check(got_f == 512 && has_sig, "narrative_studio process_audio emits live non-zero Klatt-80 stereo PCM");
+        c::plug_call_cmd(pn->desc, pn->inst, PLUG_CMD_NOTE_OFF, (u8 *)(0));
+
+        // Switch to AM/FM Radio tab (tab 1 in [6..346] -> x = 250, y = 16), save radio.json & verify
+        _send_click(pn, 250, 16);
+        c::plug_call_render(pn->desc, pn->inst, &cv);
+        _send_release(pn, 250, 16);
+        c::plug_call_render(pn->desc, pn->inst, &cv);
+
+        _check(c::plug_call_cmd(pn->desc, pn->inst, PLUG_CMD_SAVE, "/tmp_s5/radio.json") == 0,
+               "narrative_studio saves AM/FM radio stations JSON");
+        sea::kit_radio_t *rt_rad = (sea::kit_radio_t *)c::calloc(1, sizeof(sea::kit_radio_t));
+        _check(rt_rad != (sea::kit_radio_t *)(0) &&
+               sea::radio_stations_load_json_fpfs(rt_rad, "/tmp_s5/radio.json") &&
+               rt_rad->station_count >= 1 && rt_rad->stations[0].freq_khz > 94000.0f,
+               "radio.json round-trips cleanly via radio_stations_load_json_fpfs");
+        if (rt_rad) { c::free((u8 *)rt_rad); }
+        _check(c::plug_call_cmd(pn->desc, pn->inst, PLUG_CMD_OPEN_PATH, "/tmp_s5/narrative.json") == 0 &&
+               c::plug_call_cmd(pn->desc, pn->inst, PLUG_CMD_OPEN_PATH, "/tmp_s5/radio.json") == 0,
+               "narrative_studio PLUG_CMD_OPEN_PATH auto-detects narrative & radio JSON");
+    }
+
+    // --------------------------------------------------------
+    // 3. cutscene_studio Plug (Camera Capture, Timeline Scrub, JSON Round-Trip)
+    // --------------------------------------------------------
+    bool opened_cut = sea_ed::open_studio_plug(ed, "cutscene_studio", (u8 *)&ed->plug_ctx, PLUG_ASSET_CUTSCENE, "Cutscene");
+    i32 pi_cut = sea::dock_find_plug(&ed->dock, "cutscene_studio");
+    _check(opened_cut && pi_cut >= 0, "cutscene_studio lazy-loads & docks inside SEA Editor");
+
+    if (pi_cut >= 0)
+    {
+        sea::dock_pane_t *pc = &ed->dock.panes[pi_cut];
+        c::plug_call_render(pc->desc, pc->inst, &cv);
+
+        // Move Editor camera & click [CapP0] button (x = 6+66+66+52+60 = 250, w=70 -> click 280, y=16)
+        ed->cam.pos   = vec3_f32(15.0f, 5.5f, -9.0f);
+        ed->cam.yaw   = 0.42f;
+        ed->cam.pitch = -0.15f;
+        gfx_camera_f32_update_vectors(&ed->cam);
+
+        _send_click(pc, 280, 16);
+        c::plug_call_render(pc->desc, pc->inst, &cv);
+        _send_release(pc, 280, 16);
+        c::plug_call_render(pc->desc, pc->inst, &cv);
+
+        _check(c::plug_call_cmd(pc->desc, pc->inst, PLUG_CMD_IS_DIRTY, (u8 *)(0)) == 1,
+               "cutscene_studio [CapP0] marks cutscene dirty");
+
+        // Scrub timeline into Shot 2 (Glide from -6 -> +6): click near right side of timeline bar (x=480, y=42)
+        ed->cam.pos = vec3_f32(0.0f, 0.0f, 0.0f);
+        _send_click(pc, 480, 42);
+        c::plug_call_render(pc->desc, pc->inst, &cv);
+        _send_release(pc, 480, 42);
+        c::plug_call_render(pc->desc, pc->inst, &cv);
+        _check(ed->cam.pos.z > 9.0f && ed->cam.pos.z < 15.0f,
+               "cutscene_studio timeline scrub drives live SEA Editor camera along glide shot");
+
+        // Save cutscene JSON & verify captured P0=(15, 5.5, -9) persisted!
+        _check(c::plug_call_cmd(pc->desc, pc->inst, PLUG_CMD_SAVE, "/tmp_s5/cut.json") == 0,
+               "cutscene_studio saves cutscene JSON via PLUG_CMD_SAVE");
+        sea::cutscene_t *rt_cut = (sea::cutscene_t *)c::calloc(1, sizeof(sea::cutscene_t));
+        _check(rt_cut != (sea::cutscene_t *)(0) &&
+               sea::cutscene_load_json_fpfs(rt_cut, "/tmp_s5/cut.json") &&
+               rt_cut->shot_count == 2 &&
+               abs_f32(rt_cut->shots[0].p0.x - 15.0f) < 0.05f &&
+               abs_f32(rt_cut->shots[0].p0.y - 5.5f)  < 0.05f &&
+               abs_f32(rt_cut->shots[0].p0.z + 9.0f)  < 0.05f,
+               "cut.json round-trips captured viewport camera pose with exact fidelity");
+        if (rt_cut) { c::free((u8 *)rt_cut); }
+    }
+
+    // --------------------------------------------------------
+    // 4. Docked "code_editor" + Compiler Console HOOK_LANG_DIAG + Jump-to-Line + Clean Recompile
+    // --------------------------------------------------------
+    u8 bad_src[160];
+    bad_src[0] = 0;
+    std::m_strcat(&bad_src[0], "namespace st5_bad {\n");
+    std::m_strcat(&bad_src[0], "u32 ok_v = 1;\n");
+    std::m_strcat(&bad_src[0], "u32 broken_v = ;\n");
+    std::m_strcat(&bad_src[0], "}\n");
+    _check(_write_text_fpfs("/tmp_s5/bad.mosl", &bad_src[0]), "write broken MOSL script to FPFS");
+
+    sea::_copy_str_n(&ed->proj.game_script[0], SEA_SCENE_PATH_MAX, "/tmp_s5/bad.mosl");
+    bool rc_bad = sea_ed::action_recompile(ed);
+    _check(!rc_bad && ed->diag_errors >= 1 && ed->diag_count >= 1 && ed->diags[0].line >= 2,
+           "Compiler Console captures HOOK_LANG_DIAG error and line number on failed build");
+
+    bool opened_code = sea_ed::open_code_file(ed, &ed->diags[0].file[0], ed->diags[0].line);
+    i32 pi_code = sea::dock_find_plug(&ed->dock, "code_editor");
+    _check(opened_code && pi_code >= 0,
+           "open_code_file docks unified Paradise code_editor plug and jumps to error line");
+
+    if (pi_code >= 0)
+    {
+        sea::dock_pane_t *pcode = &ed->dock.panes[pi_code];
+        c::plug_call_render(pcode->desc, pcode->inst, &cv);
+    }
+
+    // Fix the script and verify clean jit_module_t recompile clears diag_errors!
+    u8 good_src[512];
+    good_src[0] = 0;
+    std::m_strcat(&good_src[0], "void _s5_upd(sea::runtime_t *rt, f32 dt)\n{\n    if (rt) { rt->elapsed = rt->elapsed + dt; }\n}\n");
+    std::m_strcat(&good_src[0], "sea::sea_game_module_t _s5_mod;\n");
+    std::m_strcat(&good_src[0], "c::memset((u8 *)&_s5_mod, 0, sizeof(sea::sea_game_module_t));\n");
+    std::m_strcat(&good_src[0], "c::strncpy(&_s5_mod.name[0], \"s5_fixed_game\", 47);\n");
+    std::m_strcat(&good_src[0], "_s5_mod.on_play_update = (u8 *)&_s5_upd;\n");
+    std::m_strcat(&good_src[0], "sea::register_game_module(&_s5_mod);\n");
+    _check(_write_text_fpfs("/tmp_s5/bad.mosl", &good_src[0]), "overwrite fixed MOSL script");
+    bool rc_good = sea_ed::action_recompile(ed);
+    _check(rc_good && ed->diag_errors == 0 && ed->game_mod.loaded,
+           "clean jit_module_t recompile succeeds with zero errors after fix");
+
+    // Clean up temporary files & shut down headless Editor cleanly
+    sea_ed::shutdown(ed);
+    c::free((u8 *)ed);
+    c::free((u8 *)fb);
+
+    fpfs_dirent_t td;
+    if (c::fpfs_resolve_path("/tmp_s5", 0, 0, (u8 *)&td) >= 0)
+    {
+        u32 tsecs = (td.size >= 512) ? (td.size / 512) : 1;
+        c::fpfs_delete(td.start_lba, tsecs, "items.json");
+        c::fpfs_delete(td.start_lba, tsecs, "bestiary.json");
+        c::fpfs_delete(td.start_lba, tsecs, "narrative.json");
+        c::fpfs_delete(td.start_lba, tsecs, "radio.json");
+        c::fpfs_delete(td.start_lba, tsecs, "cut.json");
+        c::fpfs_delete(td.start_lba, tsecs, "bad.mosl");
+        c::fpfs_delete(root_lba, root_secs, "tmp_s5");
+    }
+
+    _mod_end();
+}
+
+} // namespace test_stage5_st
+
+test_stage5_st::run();

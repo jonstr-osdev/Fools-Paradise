@@ -1,0 +1,911 @@
+/*************************************************************************************//*
+/
+/  PAPER PLAINS — Automated Playtest Heuristics Recorder & FPFS Exporter
+/   - Zero per-frame heap allocations (fixed-size pp_heur_t embedded in pp_app_t)
+/   - Fixed 64-bin per-tier frametime histograms (exact P50/P95 over arbitrary session length)
+/   - Tracks GPU/HD520 readiness, per-tier performance, top-5 frame spikes, progression
+/     funnel & stall bottlenecks, friction counters, vitals/stamina/combat/death ledger,
+/     world loot & sky ship visibility, and mouse/trackpad smoothness
+/   - Auto-exports structured key-value text report to /logs/pp_playtest.txt on clean quit,
+/     death/ending, Dawn save checkpoint, or hotkey [F8] (recoverable via read-usb-log.ps1)
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_PP_HEURISTICS
+#define MOSL_PP_HEURISTICS
+
+#include "/lib/c/all.mosl"
+#include "/lib/math.mosl"
+#include "/lib/gpu.mosl"
+#include "/lib/sea/telemetry.mosl"
+#include "/projects/paper_plains/manifest.mosl"
+#include "/projects/paper_plains/world.mosl"
+#include "/projects/paper_plains/survival.mosl"
+#include "/projects/paper_plains/entities.mosl"
+#include "/projects/paper_plains/anomalies.mosl"
+#include "/projects/paper_plains/story.mosl"
+
+#define PP_HEUR_LOG_PATH      "/logs/pp_playtest.txt"
+#define PP_HEUR_TIERS         4
+#define PP_HEUR_HIST_BINS     64
+#define PP_HEUR_MAX_SPIKES    5
+#define PP_HEUR_EXPORT_CAP    16384
+
+namespace pp
+{
+
+struct pp_heur_tier_t
+{
+    u32 frames;
+    u32 max_frame_us;
+    u64 sum_frame_us;
+    u64 sum_geom_us;
+    u64 sum_rast_us;
+    u64 sum_post_us;
+    u64 sum_sim_us;
+    u64 sum_tris;
+    u64 sum_ents;
+    u32 ms_hist[PP_HEUR_HIST_BINS]; /* 1 ms bins: 0..62 ms, bin 63 = >=63 ms */
+};
+
+struct pp_heur_spike_t
+{
+    u32 sec_x10;
+    u32 frame_us;
+    u32 tier;
+    u8  cause[24];
+};
+
+struct pp_heur_t
+{
+    u64             pmm_start_pages;
+    f32             session_sec;
+    f32             run_sec;
+    u64             total_frames;
+    u32             last_vp_w;
+    u32             last_vp_h;
+    u32             last_gw;
+    u32             last_gh;
+
+    pp_heur_tier_t  tiers[PP_HEUR_TIERS];
+    pp_heur_spike_t spikes[PP_HEUR_MAX_SPIKES];
+    u32             spike_count;
+
+    /* Progression funnel timestamps in tenths of a second from run start (-1 = unreached) */
+    i32             t_cold_open_done;
+    i32             t_bedroom_door;
+    i32             t_fridge_note_read;
+    i32             t_first_loot;
+    i32             t_front_door_exit;
+    i32             t_first_ship_seen;
+    i32             t_first_neighbor_loot;
+    i32             t_first_craft;
+    i32             t_first_hit_landed;
+    i32             t_first_sleep;
+
+    /* Objective stall tracker */
+    u32             cur_goal_id;
+    f32             cur_goal_sec;
+    f32             longest_stall_sec;
+    u32             longest_stall_goal;
+
+    /* Player friction counters */
+    u32             pack_full_rejects;
+    u32             locked_door_rattles;
+    u32             craft_missing_ing;
+    u32             out_of_reach_e;
+    u32             searched_empty_e;
+
+    /* Vitals & combat telemetry */
+    f32             play_sec;
+    f32             sprint_sec;
+    f32             exhausted_sec;
+    f32             min_hp;
+    f32             min_hunger;
+    f32             min_thirst;
+    f32             min_stamina;
+    f32             min_lucidity;
+    f32             sum_hp_dt;
+    f32             sum_hunger_dt;
+    f32             sum_thirst_dt;
+    f32             sum_stamina_dt;
+    f32             sum_lucidity_dt;
+    u32             melee_swings;
+    u32             gun_shots;
+    u32             hits_landed;
+    u32             misses;
+    u32             crates_smashed;
+
+    /* World loot, exploration & sky ship visibility */
+    u32             fixed_loots_opened;
+    u32             neighbor_loots_opened;
+    u32             neighbor_houses_entered;
+    i32             last_interior_slot;
+    u32             cigar_spawns;
+    u32             skimmer_spawns;
+    u32             bell_spawns;
+    bool            prev_cigar_active;
+    bool            prev_skimmer_active;
+    bool            prev_bell_active;
+    f32             cigar_visible_sec;
+    f32             skimmer_visible_sec;
+
+    /* Mouse & ThinkPad trackpad smoothness metrics */
+    u32             mouse_frames;
+    u32             mouse_zero_frames;
+    u32             mouse_nonzero_frames;
+    u32             mouse_big_jump_frames;
+    u64             sum_mouse_mag;
+    u32             max_mouse_mag;
+};
+
+/* ---- Internal Formatting & Analysis Helpers ---- */
+
+void _pph_append(u8 *dst, u32 *pos, u32 cap, u8 *src)
+{
+    if (!dst || !pos || !src || *pos + 1 >= cap)
+    {
+        return;
+    }
+    u32 p = *pos;
+    u32 i = 0;
+    while (src[i] != 0 && p + 1 < cap)
+    {
+        dst[p++] = src[i++];
+    }
+    dst[p] = 0;
+    *pos = p;
+}
+
+u8 *_pph_goal_name(u32 gid)
+{
+    if (gid == 1)
+    {
+        return "cold_open";
+    }
+    if (gid == 2)
+    {
+        return "read_fridge_note";
+    }
+    if (gid == 3)
+    {
+        return "exit_front_door";
+    }
+    if (gid == 4)
+    {
+        return "first_contact_ship";
+    }
+    if (gid == 5)
+    {
+        return "first_scavenge";
+    }
+    if (gid == 6)
+    {
+        return "roam_and_survive";
+    }
+    return "title";
+}
+
+u32 _pph_hist_percentile_ms(u32 *hist, u32 total, u32 pct)
+{
+    if (!hist || total == 0)
+    {
+        return 0;
+    }
+    u64 target = ((u64)(total - 1) * (u64)pct) / 100;
+    u64 acc    = 0;
+    for (u32 b = 0; b < PP_HEUR_HIST_BINS; b++)
+    {
+        acc = acc + (u64)hist[b];
+        if (acc > target)
+        {
+            return b;
+        }
+    }
+    return PP_HEUR_HIST_BINS - 1;
+}
+
+void _pph_record_spike(pp_heur_t *h, u32 frame_us, u32 tier, u8 *cause)
+{
+    if (!h || frame_us < 20000)
+    {
+        return;
+    }
+    u32 sec_x10 = (u32)(h->session_sec * 10.0f);
+    if (h->spike_count < PP_HEUR_MAX_SPIKES)
+    {
+        u32 idx = h->spike_count++;
+        h->spikes[idx].sec_x10  = sec_x10;
+        h->spikes[idx].frame_us = frame_us;
+        h->spikes[idx].tier     = tier;
+        sea::_copy_str_n(&h->spikes[idx].cause[0], 24, cause);
+        return;
+    }
+    /* Replace smallest recorded spike if new spike is strictly worse */
+    u32 min_i = 0;
+    for (u32 i = 1; i < PP_HEUR_MAX_SPIKES; i++)
+    {
+        if (h->spikes[i].frame_us < h->spikes[min_i].frame_us)
+        {
+            min_i = i;
+        }
+    }
+    if (frame_us > h->spikes[min_i].frame_us)
+    {
+        h->spikes[min_i].sec_x10  = sec_x10;
+        h->spikes[min_i].frame_us = frame_us;
+        h->spikes[min_i].tier     = tier;
+        sea::_copy_str_n(&h->spikes[min_i].cause[0], 24, cause);
+    }
+}
+
+void _pph_latch(i32 *slot, f32 run_sec)
+{
+    if (slot && *slot < 0)
+    {
+        *slot = (i32)(run_sec * 10.0f + 0.5f);
+    }
+}
+
+/* ---- Public Lifecycle & Sampling API ---- */
+
+//# Initialize playtest heuristics recorder (zero heap allocations).
+void heuristics_init(pp_heur_t *h)
+{
+    if (!h)
+    {
+        return;
+    }
+    c::memset((u8 *)h, 0, sizeof(pp_heur_t));
+    h->pmm_start_pages       = c::pmm_free_pages();
+    h->t_cold_open_done      = -1;
+    h->t_bedroom_door        = -1;
+    h->t_fridge_note_read    = -1;
+    h->t_first_loot          = -1;
+    h->t_front_door_exit     = -1;
+    h->t_first_ship_seen     = -1;
+    h->t_first_neighbor_loot = -1;
+    h->t_first_craft         = -1;
+    h->t_first_hit_landed    = -1;
+    h->t_first_sleep         = -1;
+    h->min_hp                = 100.0f;
+    h->min_hunger            = 100.0f;
+    h->min_thirst            = 100.0f;
+    h->min_stamina           = 100.0f;
+    h->min_lucidity          = 100.0f;
+    h->last_interior_slot    = -1;
+}
+
+//# Reset run-specific funnel and combat counters when starting a fresh New Game.
+void heuristics_reset_run(pp_heur_t *h)
+{
+    if (!h)
+    {
+        return;
+    }
+    h->run_sec               = 0.0f;
+    h->t_cold_open_done      = -1;
+    h->t_bedroom_door        = -1;
+    h->t_fridge_note_read    = -1;
+    h->t_first_loot          = -1;
+    h->t_front_door_exit     = -1;
+    h->t_first_ship_seen     = -1;
+    h->t_first_neighbor_loot = -1;
+    h->t_first_craft         = -1;
+    h->t_first_hit_landed    = -1;
+    h->t_first_sleep         = -1;
+    h->cur_goal_id           = 0;
+    h->cur_goal_sec          = 0.0f;
+    h->longest_stall_sec     = 0.0f;
+    h->longest_stall_goal    = 0;
+    h->play_sec              = 0.0f;
+    h->sprint_sec            = 0.0f;
+    h->exhausted_sec         = 0.0f;
+    h->min_hp                = 100.0f;
+    h->min_hunger            = 100.0f;
+    h->min_thirst            = 100.0f;
+    h->min_stamina           = 100.0f;
+    h->min_lucidity          = 100.0f;
+    h->sum_hp_dt             = 0.0f;
+    h->sum_hunger_dt         = 0.0f;
+    h->sum_thirst_dt         = 0.0f;
+    h->sum_stamina_dt        = 0.0f;
+    h->sum_lucidity_dt       = 0.0f;
+    h->melee_swings          = 0;
+    h->gun_shots             = 0;
+    h->hits_landed           = 0;
+    h->misses                = 0;
+    h->crates_smashed        = 0;
+    h->fixed_loots_opened    = 0;
+    h->neighbor_loots_opened = 0;
+    h->neighbor_houses_entered = 0;
+    h->last_interior_slot    = -1;
+    h->cigar_spawns          = 0;
+    h->skimmer_spawns        = 0;
+    h->bell_spawns           = 0;
+    h->prev_cigar_active     = false;
+    h->prev_skimmer_active   = false;
+    h->prev_bell_active      = false;
+    h->cigar_visible_sec     = 0.0f;
+    h->skimmer_visible_sec   = 0.0f;
+}
+
+//# Record a raw mouse-look frame delta for trackpad/mouse smoothness analysis.
+void heuristics_sample_mouse(pp_heur_t *h, i64 raw_dx, i64 raw_dy)
+{
+    if (!h)
+    {
+        return;
+    }
+    i64 ax = (raw_dx < 0) ? -raw_dx : raw_dx;
+    i64 ay = (raw_dy < 0) ? -raw_dy : raw_dy;
+    u32 mag = (u32)(ax + ay);
+    h->mouse_frames++;
+    if (mag == 0)
+    {
+        h->mouse_zero_frames++;
+    }
+    else
+    {
+        h->mouse_nonzero_frames++;
+        h->sum_mouse_mag = h->sum_mouse_mag + (u64)mag;
+        if (mag > h->max_mouse_mag)
+        {
+            h->max_mouse_mag = mag;
+        }
+        if (mag >= 30)
+        {
+            h->mouse_big_jump_frames++;
+        }
+    }
+}
+
+//# Record one completed frame's performance, progression funnel, vitals, and sky visibility.
+void heuristics_sample_frame(pp_heur_t *h, sea::telemetry_t *tel, u32 render_tier,
+                             u32 vp_w, u32 vp_h, u32 gw, u32 gh, f32 dt,
+                             pp_story_t *st, pp_world_t *pw, pp_survival_t *sv,
+                             pp_entities_t *pe, sea::player_t *pl,
+                             gfx_camera_f32_t *cam, bool modal_open)
+{
+    if (!h)
+    {
+        return;
+    }
+    h->session_sec  = h->session_sec + dt;
+    h->total_frames++;
+    h->last_vp_w    = vp_w;
+    h->last_vp_h    = vp_h;
+    h->last_gw      = gw;
+    h->last_gh      = gh;
+
+    /* 1. Per-tier frametime & spike capture from Layer 1 telemetry ring */
+    if (tel && tel->count > 0)
+    {
+        u32 lidx = (tel->head + SEA_TEL_HISTORY - 1) % SEA_TEL_HISTORY;
+        sea::tel_sample_t *s = &tel->ring[lidx];
+        u32 ti = (render_tier < PP_HEUR_TIERS) ? render_tier : 0;
+        pp_heur_tier_t *tb = &h->tiers[ti];
+        tb->frames++;
+        tb->sum_frame_us = tb->sum_frame_us + (u64)s->frame_us;
+        tb->sum_geom_us  = tb->sum_geom_us  + (u64)s->geom_us;
+        tb->sum_rast_us  = tb->sum_rast_us  + (u64)s->rast_us;
+        tb->sum_post_us  = tb->sum_post_us  + (u64)s->post_us;
+        tb->sum_sim_us   = tb->sum_sim_us   + (u64)s->sim_us;
+        tb->sum_tris     = tb->sum_tris     + (u64)s->tris_drawn;
+        tb->sum_ents     = tb->sum_ents     + (u64)s->ents_live;
+        if (s->frame_us > tb->max_frame_us)
+        {
+            tb->max_frame_us = s->frame_us;
+        }
+        u32 bin = s->frame_us / 1000;
+        if (bin >= PP_HEUR_HIST_BINS)
+        {
+            bin = PP_HEUR_HIST_BINS - 1;
+        }
+        tb->ms_hist[bin]++;
+
+        if (s->frame_us >= 25000)
+        {
+            u8 *cause = "frame";
+            if (s->chunk_us >= 4000)
+            {
+                cause = "chunk_nav";
+            }
+            else if (s->ai_us >= 4000)
+            {
+                cause = "ai";
+            }
+            else if (s->geom_us >= s->rast_us && s->geom_us >= 4000)
+            {
+                cause = "geom";
+            }
+            else if (s->rast_us >= 4000)
+            {
+                cause = "rast";
+            }
+            else if (s->post_us >= 4000)
+            {
+                cause = "post";
+            }
+            else if (s->audio_us >= 2000)
+            {
+                cause = "audio";
+            }
+            _pph_record_spike(h, s->frame_us, ti, cause);
+        }
+    }
+
+    if (!st || (st->phase != PP_PHASE_CUTSCENE && st->phase != PP_PHASE_PLAY))
+    {
+        return;
+    }
+    h->run_sec = h->run_sec + dt;
+
+    /* 2. Progression funnel & goal stall tracking */
+    if (st->phase == PP_PHASE_PLAY)
+    {
+        _pph_latch(&h->t_cold_open_done, h->run_sec);
+    }
+    if (st->fridge_read)
+    {
+        _pph_latch(&h->t_fridge_note_read, h->run_sec);
+    }
+    bool exited_house = (h->t_front_door_exit >= 0) || (pw && pw->front_door_open);
+    if (!exited_house && pw && pl)
+    {
+        vec3_f32_t gp_h = sea::chunks_local_to_global(&pw->cm, pl->feet_pos);
+        f32 edx = gp_h.x - pw->house_origin.x;
+        f32 edz = gp_h.z - pw->house_origin.z;
+        if (!world_is_inside_house(pw, gp_h) && (edx * edx + edz * edz) > 81.0f)
+        {
+            exited_house = true;
+        }
+    }
+    if (exited_house)
+    {
+        _pph_latch(&h->t_front_door_exit, h->run_sec);
+    }
+    if (sv && sv->stat_crafts_done > 0)
+    {
+        _pph_latch(&h->t_first_craft, h->run_sec);
+    }
+    if (sv)
+    {
+        h->craft_missing_ing = sv->stat_craft_missing;
+        h->pack_full_rejects = sv->stat_pack_full;
+    }
+
+    u32 gid = 1;
+    if (st->phase == PP_PHASE_PLAY && pw && pe)
+    {
+        if (!st->fridge_read)
+        {
+            gid = 2;
+        }
+        else if (!exited_house && !pe->cigar.first_contact_done)
+        {
+            gid = 3;
+        }
+        else if (!pe->cigar.first_contact_done)
+        {
+            gid = 4;
+        }
+        else if (h->fixed_loots_opened + h->neighbor_loots_opened == 0)
+        {
+            gid = 5;
+        }
+        else
+        {
+            gid = 6;
+        }
+    }
+    if (gid != h->cur_goal_id)
+    {
+        h->cur_goal_id  = gid;
+        h->cur_goal_sec = 0.0f;
+    }
+    else if (!modal_open)
+    {
+        h->cur_goal_sec = h->cur_goal_sec + dt;
+        if (h->cur_goal_sec > h->longest_stall_sec && gid >= 2 && gid <= 5)
+        {
+            h->longest_stall_sec  = h->cur_goal_sec;
+            h->longest_stall_goal = gid;
+        }
+    }
+
+    /* 3. Active gameplay vitals, neighbor interiors & sky visibility */
+    if (st->phase == PP_PHASE_PLAY && !modal_open && sv && pl && pw && pe && cam)
+    {
+        h->play_sec = h->play_sec + dt;
+        if (pl->sprinting)
+        {
+            h->sprint_sec = h->sprint_sec + dt;
+        }
+        if (sea::vitals_has_flag(&sv->vitals, KIT_STAT_EXHAUSTED))
+        {
+            h->exhausted_sec = h->exhausted_sec + dt;
+        }
+
+        f32 hp  = sea::vitals_get(&sv->vitals, PP_VIT_HEALTH);
+        f32 hng = sea::vitals_get(&sv->vitals, PP_VIT_HUNGER);
+        f32 thr = sea::vitals_get(&sv->vitals, PP_VIT_THIRST);
+        f32 stm = sea::vitals_get(&sv->vitals, PP_VIT_STAMINA);
+        f32 luc = sea::vitals_get(&sv->vitals, PP_VIT_LUCIDITY);
+
+        if (hp < h->min_hp)
+        {
+            h->min_hp = hp;
+        }
+        if (hng < h->min_hunger)
+        {
+            h->min_hunger = hng;
+        }
+        if (thr < h->min_thirst)
+        {
+            h->min_thirst = thr;
+        }
+        if (stm < h->min_stamina)
+        {
+            h->min_stamina = stm;
+        }
+        if (luc < h->min_lucidity)
+        {
+            h->min_lucidity = luc;
+        }
+
+        h->sum_hp_dt       = h->sum_hp_dt       + hp  * dt;
+        h->sum_hunger_dt   = h->sum_hunger_dt   + hng * dt;
+        h->sum_thirst_dt   = h->sum_thirst_dt   + thr * dt;
+        h->sum_stamina_dt  = h->sum_stamina_dt  + stm * dt;
+        h->sum_lucidity_dt = h->sum_lucidity_dt + luc * dt;
+
+        /* Track procedural neighbor house entries (both legacy bw.interiors and pp4 proc_plots) */
+        vec3_f32_t gpos = sea::chunks_local_to_global(&pw->cm, pl->feet_pos);
+        i32 cur_int = -1;
+        for (u32 vi = 0; vi < SEA_INTERIOR_MAX; vi++)
+        {
+            sea::interior_vol_t *iv = &pw->bw.interiors[vi];
+            if (iv->active != 0 && iv->building_kind != 1)
+            {
+                if (abs_f32(gpos.x - iv->center.x) <= iv->half_extents.x &&
+                    abs_f32(gpos.z - iv->center.z) <= iv->half_extents.z)
+                {
+                    cur_int = (i32)vi;
+                    break;
+                }
+            }
+        }
+        if (cur_int < 0)
+        {
+            for (u32 pi = 0; pi < PP_MAX_PROC_PLOTS; pi++)
+            {
+                pp_proc_plot_t *pp = &pw->proc_plots[pi];
+                if (pp->active != 0)
+                {
+                    f32 s  = (pp->q == 2) ? -1.0f : 1.0f;
+                    f32 lx = (gpos.x - pp->origin.x) * s;
+                    f32 lz = (gpos.z - pp->origin.z) * s;
+                    if (lx >= 0.0f && lx <= 14.0f && lz >= 0.0f && lz <= 10.0f)
+                    {
+                        cur_int = 1000 + (i32)pi;
+                        break;
+                    }
+                }
+            }
+        }
+        if (cur_int >= 0 && cur_int != h->last_interior_slot)
+        {
+            h->neighbor_houses_entered++;
+        }
+        h->last_interior_slot = cur_int;
+
+        /* Track sky ship spawns and in-frustum visibility seconds */
+        if (pe->cigar.active && !h->prev_cigar_active)
+        {
+            h->cigar_spawns++;
+        }
+        if (pe->skimmer.active && !h->prev_skimmer_active)
+        {
+            h->skimmer_spawns++;
+        }
+        if (pe->bell.active && !h->prev_bell_active)
+        {
+            h->bell_spawns++;
+        }
+        h->prev_cigar_active   = pe->cigar.active;
+        h->prev_skimmer_active = pe->skimmer.active;
+        h->prev_bell_active    = pe->bell.active;
+
+        bool outdoors = !world_is_under_sky_cover(pw, gpos);
+        vec3_f32_t cam_g = sea::chunks_local_to_global(&pw->cm, cam->pos);
+        if (pe->cigar.active && outdoors)
+        {
+            vec3_f32_t to_c = vec3_f32_sub(pe->cigar.world_pos, cam_g);
+            f32 dist_c = vec3_f32_length(to_c);
+            if (dist_c > 1.0f && dist_c < 295.0f)
+            {
+                f32 dot = vec3_f32_dot(vec3_f32_mul_scalar(to_c, 1.0f / dist_c), cam->forward);
+                if (dot >= 0.45f)
+                {
+                    h->cigar_visible_sec = h->cigar_visible_sec + dt;
+                    _pph_latch(&h->t_first_ship_seen, h->run_sec);
+                }
+            }
+        }
+        if (pe->skimmer.active && outdoors)
+        {
+            vec3_f32_t to_s = vec3_f32_sub(pe->skimmer.world_pos, cam_g);
+            f32 dist_s = vec3_f32_length(to_s);
+            if (dist_s > 1.0f && dist_s < 295.0f)
+            {
+                f32 dot = vec3_f32_dot(vec3_f32_mul_scalar(to_s, 1.0f / dist_s), cam->forward);
+                if (dot >= 0.45f)
+                {
+                    h->skimmer_visible_sec = h->skimmer_visible_sec + dt;
+                }
+            }
+        }
+    }
+}
+
+//# Export structured playtest heuristics report to FPFS (/logs/pp_playtest.txt). Zero PMM leaks.
+bool heuristics_export_fpfs(pp_heur_t *h, sea::renderer_t *r, sea::telemetry_t *tel,
+                            pp_settings_t *cfg, pp_story_t *st, pp_survival_t *sv,
+                            pp_entities_t *pe, pp_anomalies_t *an, sea::clock_t *clk,
+                            u8 *override_path = (u8 *)(0))
+{
+    if (!h)
+    {
+        return false;
+    }
+    u8 *raw_path = override_path ? override_path : PP_HEUR_LOG_PATH;
+    u8 rpath[160];
+    u8 *path = resolve_vfs_path(raw_path, &rpath[0], 160);
+    u8 *buf  = (u8 *)c::malloc(PP_HEUR_EXPORT_CAP);
+    if (!buf)
+    {
+        return false;
+    }
+    buf[0]  = 0;
+    u32 pos = 0;
+    u8 ln[256];
+
+    u64 pmm_cur   = c::pmm_free_pages();
+    i64 pmm_delta = (i64)pmm_cur - (i64)h->pmm_start_pages;
+    u64 rcs_resets = 0;
+    if (tel)
+    {
+        sea::tel_summary_t ts;
+        sea::telemetry_compute_summary(tel, &ts);
+        rcs_resets = ts.rcs_resets;
+    }
+    u32 hw_3d_ready = (r && r->gfx_ctx != (gfx3d::ctx_t *)(0)) ? (u32)r->gfx_ctx->hw_3d_raster_ready : 0;
+
+    /* 1. [SYSTEM_GPU] */
+    _pph_append(buf, &pos, PP_HEUR_EXPORT_CAP, "# PAPER PLAINS Automated Playtest Heuristics Report\n[SYSTEM_GPU]\n");
+    c::snprintf(&ln[0], 256,
+                "backend=%s hw_avail=%u hw_3d_active=%u hw_3d_raster_ready=%u diag_ran=%u diag_ok=%u rcs_resets=%llu\n",
+                gpu::mode_name(),
+                (u64)(gpu::is_hw_available() ? 1 : 0),
+                (u64)(gpu::is_3d_active() ? 1 : 0),
+                (u64)hw_3d_ready,
+                (u64)gfx3d::_hw_diag_ran,
+                (u64)gfx3d::_hw_diag_ok,
+                rcs_resets);
+    _pph_append(buf, &pos, PP_HEUR_EXPORT_CAP, &ln[0]);
+
+    u32 sess_x10 = (u32)(h->session_sec * 10.0f);
+    c::snprintf(&ln[0], 256,
+                "viewport=%ux%u font_cell=%ux%u render_tier=%s palette=%u session_sec=%u.%u total_frames=%llu\n",
+                (u64)h->last_vp_w, (u64)h->last_vp_h, (u64)h->last_gw, (u64)h->last_gh,
+                cfg ? render_tier_name(cfg->render_tier) : "?",
+                (u64)(cfg ? cfg->palette_family : 0),
+                (u64)(sess_x10 / 10), (u64)(sess_x10 % 10), h->total_frames);
+    _pph_append(buf, &pos, PP_HEUR_EXPORT_CAP, &ln[0]);
+
+    u8 *mstr = "STORY";
+    if (st)
+    {
+        mstr = (st->game_mode == PP_MODE_PAPER_THIN) ? "PAPER-THIN"
+             : ((st->game_mode == PP_MODE_SURVIVAL) ? "SURVIVAL" : "STORY");
+    }
+    c::snprintf(&ln[0], 256,
+                "pmm_start=%llu pmm_cur=%llu pmm_delta=%lld mode=%s player=%s day=%u clock=%02u:%02u\n",
+                h->pmm_start_pages, pmm_cur, pmm_delta, mstr,
+                (st && st->player_name[0] != 0) ? &st->player_name[0] : "Alex",
+                (u64)(clk ? clk->day : 1),
+                (u64)(clk ? sea::clock_hour(clk) : 8),
+                (u64)(clk ? sea::clock_minute(clk) : 30));
+    _pph_append(buf, &pos, PP_HEUR_EXPORT_CAP, &ln[0]);
+
+    /* 2. [PERF_TIERS] & [FRAME_SPIKES] */
+    _pph_append(buf, &pos, PP_HEUR_EXPORT_CAP, "\n[PERF_TIERS]\n");
+    for (u32 ti = 0; ti < PP_HEUR_TIERS; ti++)
+    {
+        pp_heur_tier_t *tb = &h->tiers[ti];
+        if (tb->frames == 0)
+        {
+            c::snprintf(&ln[0], 256, "tier_%u(%s): frames=0\n", (u64)ti, render_tier_name(ti));
+            _pph_append(buf, &pos, PP_HEUR_EXPORT_CAP, &ln[0]);
+            continue;
+        }
+        u32 avg_f = (u32)(tb->sum_frame_us / (u64)tb->frames);
+        u32 avg_g = (u32)(tb->sum_geom_us  / (u64)tb->frames);
+        u32 avg_r = (u32)(tb->sum_rast_us  / (u64)tb->frames);
+        u32 avg_p = (u32)(tb->sum_post_us  / (u64)tb->frames);
+        u32 avg_s = (u32)(tb->sum_sim_us   / (u64)tb->frames);
+        u32 avg_t = (u32)(tb->sum_tris     / (u64)tb->frames);
+        u32 avg_e = (u32)(tb->sum_ents     / (u64)tb->frames);
+        u32 p50   = _pph_hist_percentile_ms(&tb->ms_hist[0], tb->frames, 50);
+        u32 p95   = _pph_hist_percentile_ms(&tb->ms_hist[0], tb->frames, 95);
+        c::snprintf(&ln[0], 256,
+                    "tier_%u(%s): frames=%u avg_ms=%u.%u p50_ms=%u p95_ms=%u max_ms=%u.%u geom=%u.%u rast=%u.%u post=%u.%u sim=%u.%u tris=%u ents=%u\n",
+                    (u64)ti, render_tier_name(ti), (u64)tb->frames,
+                    (u64)(avg_f / 1000), (u64)((avg_f % 1000) / 100),
+                    (u64)p50, (u64)p95,
+                    (u64)(tb->max_frame_us / 1000), (u64)((tb->max_frame_us % 1000) / 100),
+                    (u64)(avg_g / 1000), (u64)((avg_g % 1000) / 100),
+                    (u64)(avg_r / 1000), (u64)((avg_r % 1000) / 100),
+                    (u64)(avg_p / 1000), (u64)((avg_p % 1000) / 100),
+                    (u64)(avg_s / 1000), (u64)((avg_s % 1000) / 100),
+                    (u64)avg_t, (u64)avg_e);
+        _pph_append(buf, &pos, PP_HEUR_EXPORT_CAP, &ln[0]);
+    }
+    _pph_append(buf, &pos, PP_HEUR_EXPORT_CAP, "[FRAME_SPIKES]\n");
+    for (u32 si = 0; si < h->spike_count && si < PP_HEUR_MAX_SPIKES; si++)
+    {
+        pp_heur_spike_t *sp = &h->spikes[si];
+        c::snprintf(&ln[0], 256, "spike_%u: t=%u.%us frame_ms=%u.%u tier=%s cause=%s\n",
+                    (u64)si, (u64)(sp->sec_x10 / 10), (u64)(sp->sec_x10 % 10),
+                    (u64)(sp->frame_us / 1000), (u64)((sp->frame_us % 1000) / 100),
+                    render_tier_name(sp->tier), &sp->cause[0]);
+        _pph_append(buf, &pos, PP_HEUR_EXPORT_CAP, &ln[0]);
+    }
+
+    /* 3. [PROGRESSION_FUNNEL] */
+    _pph_append(buf, &pos, PP_HEUR_EXPORT_CAP, "\n[PROGRESSION_FUNNEL]\n");
+    c::snprintf(&ln[0], 256,
+                "t_cold_open_x10=%d t_bedroom_door_x10=%d t_fridge_note_x10=%d t_first_loot_x10=%d t_front_door_x10=%d\n",
+                (i64)h->t_cold_open_done, (i64)h->t_bedroom_door, (i64)h->t_fridge_note_read,
+                (i64)h->t_first_loot, (i64)h->t_front_door_exit);
+    _pph_append(buf, &pos, PP_HEUR_EXPORT_CAP, &ln[0]);
+    c::snprintf(&ln[0], 256,
+                "t_first_ship_x10=%d t_neighbor_loot_x10=%d t_first_craft_x10=%d t_first_hit_x10=%d t_first_sleep_x10=%d\n",
+                (i64)h->t_first_ship_seen, (i64)h->t_first_neighbor_loot, (i64)h->t_first_craft,
+                (i64)h->t_first_hit_landed, (i64)h->t_first_sleep);
+    _pph_append(buf, &pos, PP_HEUR_EXPORT_CAP, &ln[0]);
+    u32 stall_x10 = (u32)(h->longest_stall_sec * 10.0f);
+    c::snprintf(&ln[0], 256,
+                "longest_stall_sec=%u.%u longest_stall_goal=%s\n",
+                (u64)(stall_x10 / 10), (u64)(stall_x10 % 10), _pph_goal_name(h->longest_stall_goal));
+    _pph_append(buf, &pos, PP_HEUR_EXPORT_CAP, &ln[0]);
+    c::snprintf(&ln[0], 256,
+                "friction: pack_full=%u locked_rattles=%u craft_missing=%u out_of_reach_e=%u searched_empty_e=%u\n",
+                (u64)h->pack_full_rejects, (u64)h->locked_door_rattles, (u64)h->craft_missing_ing,
+                (u64)h->out_of_reach_e, (u64)h->searched_empty_e);
+    _pph_append(buf, &pos, PP_HEUR_EXPORT_CAP, &ln[0]);
+
+    /* 4. [VITALS_COMBAT_DEATH] */
+    _pph_append(buf, &pos, PP_HEUR_EXPORT_CAP, "\n[VITALS_COMBAT_DEATH]\n");
+    f32 psec = (h->play_sec > 0.05f) ? h->play_sec : 1.0f;
+    u32 play_x10   = (u32)(h->play_sec * 10.0f);
+    u32 spr_pct    = (u32)clamp_f32((h->sprint_sec / psec) * 100.0f, 0.0f, 100.0f);
+    u32 exh_pct    = (u32)clamp_f32((h->exhausted_sec / psec) * 100.0f, 0.0f, 100.0f);
+    u32 avg_hp     = (u32)(h->sum_hp_dt / psec);
+    u32 avg_stm    = (u32)(h->sum_stamina_dt / psec);
+    c::snprintf(&ln[0], 256,
+                "play_sec=%u.%u sprint_pct=%u exhausted_pct=%u min_hp=%u avg_hp=%u min_hng=%u min_thr=%u min_stm=%u avg_stm=%u min_luc=%u\n",
+                (u64)(play_x10 / 10), (u64)(play_x10 % 10), (u64)spr_pct, (u64)exh_pct,
+                (u64)h->min_hp, (u64)avg_hp, (u64)h->min_hunger, (u64)h->min_thirst,
+                (u64)h->min_stamina, (u64)avg_stm, (u64)h->min_lucidity);
+    _pph_append(buf, &pos, PP_HEUR_EXPORT_CAP, &ln[0]);
+    c::snprintf(&ln[0], 256,
+                "combat: melee_swings=%u gun_shots=%u hits_landed=%u misses=%u kills=%u crates_smashed=%u\n",
+                (u64)h->melee_swings, (u64)h->gun_shots, (u64)h->hits_landed, (u64)h->misses,
+                (u64)(pe ? pe->kills : 0), (u64)h->crates_smashed);
+    _pph_append(buf, &pos, PP_HEUR_EXPORT_CAP, &ln[0]);
+    if (sv)
+    {
+        c::snprintf(&ln[0], 256,
+                    "dmg_by_src: enemy=%u bleed=%u hunger=%u thirst=%u anomaly=%u fatal_cause=%s\n",
+                    (u64)(sv->dmg_by_src[PP_DMG_SRC_ENEMY] + 0.5f),
+                    (u64)(sv->dmg_by_src[PP_DMG_SRC_BLEED] + 0.5f),
+                    (u64)(sv->dmg_by_src[PP_DMG_SRC_HUNGER] + 0.5f),
+                    (u64)(sv->dmg_by_src[PP_DMG_SRC_THIRST] + 0.5f),
+                    (u64)(sv->dmg_by_src[PP_DMG_SRC_ANOMALY] + 0.5f),
+                    (sv->last_dmg_cause[0] != 0) ? &sv->last_dmg_cause[0] : "none");
+        _pph_append(buf, &pos, PP_HEUR_EXPORT_CAP, &ln[0]);
+        for (u32 k = 0; k < sv->dmg_log_count && k < PP_DMG_LOG_CAP; k++)
+        {
+            pp_dmg_log_t *dl = &sv->dmg_log[k];
+            c::snprintf(&ln[0], 256, "dmg_hit_%u: Day%u %02u:%02u %s -%d\n",
+                        (u64)k, (u64)dl->day, (u64)dl->hour, (u64)dl->minute,
+                        &dl->label[0], (i64)(dl->amount + 0.5f));
+            _pph_append(buf, &pos, PP_HEUR_EXPORT_CAP, &ln[0]);
+        }
+    }
+
+    /* 5. [LOOT_WORLD_SKY] */
+    _pph_append(buf, &pos, PP_HEUR_EXPORT_CAP, "\n[LOOT_WORLD_SKY]\n");
+    u32 cvis_x10 = (u32)(h->cigar_visible_sec * 10.0f);
+    u32 svis_x10 = (u32)(h->skimmer_visible_sec * 10.0f);
+    u32 pcnt = 0;
+    u32 bcnt = 0;
+    if (an)
+    {
+        for (u32 i = 0; i < 8; i++)
+        {
+            if ((an->poems_found_mask & (1 << i)) != 0)
+            {
+                pcnt++;
+            }
+        }
+    }
+    if (pe)
+    {
+        for (u32 i = 0; i < 16; i++)
+        {
+            if ((pe->seen_bestiary_mask & (1 << i)) != 0)
+            {
+                bcnt++;
+            }
+        }
+    }
+    c::snprintf(&ln[0], 256,
+                "fixed_loots=%u neighbor_loots=%u neighbor_houses_entered=%u max_dist_m=%d poems=%u clues=%u bestiary=%u\n",
+                (u64)h->fixed_loots_opened, (u64)h->neighbor_loots_opened, (u64)h->neighbor_houses_entered,
+                (i64)(st ? st->max_dist_m : 0.0f), (u64)pcnt, (u64)(an ? an->clues_found : 0), (u64)bcnt);
+    _pph_append(buf, &pos, PP_HEUR_EXPORT_CAP, &ln[0]);
+    c::snprintf(&ln[0], 256,
+                "cigar_spawns=%u cigar_visible_sec=%u.%u skimmer_spawns=%u skimmer_visible_sec=%u.%u bell_spawns=%u\n",
+                (u64)h->cigar_spawns, (u64)(cvis_x10 / 10), (u64)(cvis_x10 % 10),
+                (u64)h->skimmer_spawns, (u64)(svis_x10 / 10), (u64)(svis_x10 % 10),
+                (u64)h->bell_spawns);
+    _pph_append(buf, &pos, PP_HEUR_EXPORT_CAP, &ln[0]);
+
+    /* 6. [INPUT_SMOOTHNESS] */
+    _pph_append(buf, &pos, PP_HEUR_EXPORT_CAP, "\n[INPUT_SMOOTHNESS]\n");
+    u32 zero_pct = (h->mouse_frames > 0) ? ((h->mouse_zero_frames * 100) / h->mouse_frames) : 0;
+    u32 avg_mag_x10 = (h->mouse_nonzero_frames > 0)
+                    ? (u32)((h->sum_mouse_mag * 10) / (u64)h->mouse_nonzero_frames) : 0;
+    u32 smooth_pct = (h->mouse_nonzero_frames > 0)
+                   ? (((h->mouse_nonzero_frames - h->mouse_big_jump_frames) * 100) / h->mouse_nonzero_frames) : 100;
+    c::snprintf(&ln[0], 256,
+                "mouse_frames=%u nonzero=%u zero_pct=%u avg_delta=%u.%u max_delta=%u big_jumps=%u smooth_pct=%u\n",
+                (u64)h->mouse_frames, (u64)h->mouse_nonzero_frames, (u64)zero_pct,
+                (u64)(avg_mag_x10 / 10), (u64)(avg_mag_x10 % 10),
+                (u64)h->max_mouse_mag, (u64)h->mouse_big_jump_frames, (u64)smooth_pct);
+    _pph_append(buf, &pos, PP_HEUR_EXPORT_CAP, &ln[0]);
+
+    u32 gen          = c::fpfs_mount_generation();
+    u32 expected_lba = 0;
+    fpfs_dirent_t old;
+    if (c::fpfs_resolve_path(path, 0, 0, (u8 *)&old) == 0)
+    {
+        if ((old.flags & FPFS_FLAG_DIR) != 0)
+        {
+            c::free(buf);
+            return false;
+        }
+        expected_lba = old.start_lba;
+    }
+    u64 wt0 = sea::telemetry_mark();
+    i32 rc  = c::fpfs_save_path_if(path, buf, pos, gen, expected_lba);
+    u64 wt1 = sea::telemetry_mark();
+    u64 wus = (wt1 >= wt0) ? (wt1 - wt0) : 0;
+    c::free(buf);
+    if (rc == 0)
+    {
+        u64 wms_x10 = (wus + 50) / 100;
+        c::snprintf(&ln[0], 256, "PPHEUR:EXPORT %s (%u B, write=%u.%u ms)\n",
+                    path, (u64)pos, wms_x10 / 10, wms_x10 % 10);
+        c::dbg_log(&ln[0]);
+        return true;
+    }
+    return false;
+}
+
+} // namespace pp
+
+#endif

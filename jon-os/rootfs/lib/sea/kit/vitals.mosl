@@ -15,6 +15,7 @@
 
 #include "/lib/c/all.mosl"
 #include "/lib/math.mosl"
+#include "/lib/json.mosl"
 #include "/lib/sea/save_io.mosl"
 
 #define KIT_VITAL_MAX         8
@@ -441,6 +442,126 @@ bool vitals_load_blob(kit_vitals_t *v, save_doc_t *doc, u8 *blob_name = "kit_vit
     v->manual_flags = rec.manual_flags;
     _kit_vitals_sync_flags(v);
     return true;
+}
+
+/* ---- Canonical JSON Load / Save ---- */
+
+//# Serialize kit_vitals_t meter definitions into json::writer_t.
+bool vitals_defs_serialize_json(kit_vitals_t *v, json::writer_t *w)
+{
+    if (!v || !w)
+    {
+        return false;
+    }
+    json::w_obj_begin(w);
+    json::w_kv_u64(w, "version", 1);
+    json::w_key(w, "vitals");
+    json::w_arr_begin(w);
+    for (u32 i = 0; i < v->def_count; i++)
+    {
+        vital_def_t *d = &v->defs[i];
+        json::w_obj_begin(w);
+        json::w_kv_u64(w, "id", (u64)d->id);
+        json::w_kv_str(w, "name", &d->name[0]);
+        json::w_kv_f32(w, "min_val", d->min_val);
+        json::w_kv_f32(w, "max_val", d->max_val);
+        json::w_kv_f32(w, "default_val", d->default_val);
+        json::w_kv_f32(w, "drain_per_sec", d->drain_per_sec);
+        json::w_kv_f32(w, "activity_mult", d->activity_mult);
+        json::w_kv_f32(w, "low_thresh", d->low_thresh);
+        json::w_kv_f32(w, "high_thresh", d->high_thresh);
+        json::w_kv_u64(w, "zero_damage_vital", (u64)d->zero_damage_vital);
+        json::w_kv_f32(w, "zero_damage_rate", d->zero_damage_rate);
+        json::w_obj_end(w);
+    }
+    json::w_arr_end(w);
+    json::w_obj_end(w);
+    return !w->oom;
+}
+
+//# Atomically save vitals definitions to FPFS as JSON.
+bool vitals_defs_save_json_fpfs(kit_vitals_t *v, u8 *fpfs_path)
+{
+    json::writer_t w;
+    if (!json::w_init(&w, 2048, true))
+    {
+        return false;
+    }
+    bool ok = vitals_defs_serialize_json(v, &w) && json::w_save_fpfs(&w, fpfs_path);
+    json::w_free(&w);
+    return ok;
+}
+
+//# Load vitals definitions from JSON text into kit_vitals_t.
+bool vitals_defs_deserialize_json(kit_vitals_t *v, u8 *text, u32 len)
+{
+    if (!v || !text || len < 2)
+    {
+        return false;
+    }
+    json::doc_t doc;
+    if (!json::parse(&doc, text, len))
+    {
+        return false;
+    }
+    i32 root = doc.root;
+    if (root < 0 || doc.nodes[root].type != JSON_OBJECT)
+    {
+        json::free(&doc);
+        return false;
+    }
+    vitals_init(v);
+    i32 nv = json::obj_get(&doc, root, "vitals");
+    u32 cnt = json::arr_len(&doc, nv);
+    for (u32 i = 0; i < cnt && i < KIT_VITAL_MAX; i++)
+    {
+        i32 o = json::arr_get(&doc, nv, i);
+        vital_def_t d;
+        c::memset((u8 *)&d, 0, sizeof(vital_def_t));
+        d.id                = json::as_u32(&doc, json::obj_get(&doc, o, "id"), i + 1);
+        json::copy_str(&doc, json::obj_get(&doc, o, "name"), &d.name[0], 24, "Vital");
+        d.min_val           = json::as_f32(&doc, json::obj_get(&doc, o, "min_val"), 0.0f);
+        d.max_val           = json::as_f32(&doc, json::obj_get(&doc, o, "max_val"), 100.0f);
+        d.default_val       = json::as_f32(&doc, json::obj_get(&doc, o, "default_val"), 100.0f);
+        d.drain_per_sec     = json::as_f32(&doc, json::obj_get(&doc, o, "drain_per_sec"), 0.0f);
+        d.activity_mult     = json::as_f32(&doc, json::obj_get(&doc, o, "activity_mult"), 0.0f);
+        d.low_thresh        = json::as_f32(&doc, json::obj_get(&doc, o, "low_thresh"), 25.0f);
+        d.high_thresh       = json::as_f32(&doc, json::obj_get(&doc, o, "high_thresh"), 75.0f);
+        d.zero_damage_vital = json::as_u32(&doc, json::obj_get(&doc, o, "zero_damage_vital"), KIT_VITAL_NONE);
+        d.zero_damage_rate  = json::as_f32(&doc, json::obj_get(&doc, o, "zero_damage_rate"), 0.0f);
+        vitals_register(v, &d);
+    }
+    json::free(&doc);
+    return true;
+}
+
+//# Load vitals definitions from a JSON file on FPFS.
+bool vitals_defs_load_json_fpfs(kit_vitals_t *v, u8 *fpfs_path)
+{
+    if (!v || !fpfs_path || fpfs_path[0] == 0)
+    {
+        return false;
+    }
+    fpfs_dirent_t ent;
+    if (c::fpfs_resolve_path(fpfs_path, 0, 0, (u8 *)&ent) < 0 || (ent.flags & FPFS_FLAG_DIR) != 0 || ent.size == 0)
+    {
+        return false;
+    }
+    u8 *buf = (u8 *)c::malloc((u64)ent.size + 1);
+    if (!buf)
+    {
+        return false;
+    }
+    i32 n = c::fpfs_read((u8 *)&ent, buf, ent.size);
+    if (n <= 0)
+    {
+        c::free(buf);
+        return false;
+    }
+    buf[n] = 0;
+    bool ok = vitals_defs_deserialize_json(v, buf, (u32)n);
+    c::free(buf);
+    return ok;
 }
 
 } // namespace sea

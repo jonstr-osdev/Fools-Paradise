@@ -15,6 +15,7 @@
  */
 
 #include "mm/code_heap.h"
+#include "mm/heap.h"
 #include "stdlib/stdlib.h"
 #include "stdlib/string.h"
 #include "panic.h"
@@ -86,6 +87,27 @@ int code_heap_init_buf(code_heap_t *h, void *buf, uint32_t size)
     return _init_common(h, buf, size);
 }
 
+int code_heap_init_in_heap(code_heap_t *h, void *backing_heap, uint32_t size)
+{
+    if (!h || !backing_heap || size == 0)
+    {
+        return -1;
+    }
+    void *buf = heap_alloc((heap_t *)backing_heap, size);
+    if (!buf)
+    {
+        return -1;
+    }
+    memset(buf, 0, size);
+    if (_init_common(h, buf, size) != 0)
+    {
+        heap_free((heap_t *)backing_heap, buf);
+        return -1;
+    }
+    h->backing_heap = backing_heap;
+    return 0;
+}
+
 /* ---- hash bin helpers ---- */
 
 static inline uint32_t _bin_index(uint32_t block_size)
@@ -103,7 +125,9 @@ static int _add_page(code_heap_t *h, uint32_t min_size)
         pgsz = ALIGN_UP(min_size, CODE_HEAP_ALIGNMENT);
     }
 
-    void *buf = malloc(pgsz);
+    void *buf = h->backing_heap
+              ? heap_alloc((heap_t *)h->backing_heap, pgsz)
+              : malloc(pgsz);
     if (!buf)
     {
         return -1;

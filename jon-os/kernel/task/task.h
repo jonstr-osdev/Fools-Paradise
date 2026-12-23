@@ -155,8 +155,13 @@ typedef struct task {
     uint64_t             crash_rip;
     uint8_t              crash_vec;
     uint32_t             save_mount; /* temporary FPFS write privilege for one save */
+    uint32_t             project_scope_mount;    /* FPFS project write scope mount gen */
+    uint32_t             project_scope_dir_lba;  /* FPFS project subtree root LBA */
+    uint32_t             project_scope_dir_secs; /* FPFS project subtree root sectors */
     char                 run_path[128]; /* active run() script path for plug_is_standalone */
     uint8_t              plug_loading;  /* 1 while plug_ensure_loaded() compiles a plugin */
+    uint8_t              plug_reloading;/* 1 while plug_reload() recompiles a plugin */
+    void                *plug_loading_mod; /* active jit_module_t during plugin load */
 } task_t;
 _Static_assert(__builtin_offsetof(task_t, rsp) == 0, "task_t.rsp must be at offset 0 for context_switch");
 _Static_assert(__builtin_offsetof(task_t, fpu_state) == 8, "task_t.fpu_state must be at offset 8 for context_switch");

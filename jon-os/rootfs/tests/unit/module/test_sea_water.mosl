@@ -1,0 +1,657 @@
+/*************************************************************************************//*
+/
+/  Sea 3D Layer 1 Fluid & Water System Unit Tests (/tests/unit/module/test_sea_water.mosl)
+/   - ABI & UBO invariants (tri_t=76B, mesh_t=48B, vs_ubo_t=384B, EU VS shader validation)
+/   - Global/biome water table + local bounded fluid volume sampling & precedence
+/   - Chunk water mesh clipping (0 tris on dry chunks, >0 on submerged, UV seam continuity,
+/     shallow foam vs deep channel alpha/color gradient) + wet-shore biome terrain tinting
+/   - Shoreline-damped wave ripple animation (shore vertices pinned, channel ripples + version++)
+/   - UV scroll/scale + per-triangle alpha parity on CPU-SW (PSX-Flat & Full-PBR) and SIM-3D
+/   - Player dry / wading drag / current drift / swimming buoyancy, underwater camera fog,
+/     and pool_t splash particle bursts
+/   - Strict 0 PMM + 0 heap leaks across 3 repeated init -> stream -> animate -> shutdown cycles
+/
+*//*************************************************************************************/
+
+#include "/tests/unit/module/harness.mosl"
+#include "/lib/sea/sea.mosl"
+
+_mod_start("SEA_WATER");
+
+namespace test_sea_water
+{
+
+struct _wt_chunk_ctx_t
+{
+    sea::water_sys_t   *ws;
+    sea::terrain_t     *ter;
+    sea::biome_world_t *bw;
+    u32                 water_chunks_spawned;
+};
+
+void _wt_on_spawn_chunk(u8 *ctx_raw, sea::biome_chunk_arg_t *arg)
+{
+    _wt_chunk_ctx_t *ctx = (_wt_chunk_ctx_t *)ctx_raw;
+    if (!ctx || !arg || !arg->world || !arg->slot)
+    {
+        return;
+    }
+    u64 wh = sea::water_spawn_chunk(ctx->ws, arg->world, arg->mgr, arg->slot, ctx->ter,
+                                    arg->cx, arg->cz, 8, 0.25f, true, ctx->bw);
+    if (wh != 0)
+    {
+        ctx->water_chunks_spawned++;
+    }
+}
+
+void _wt_slope_flatten(u8 *ctx_raw, sea::terrain_flatten_query_t *q)
+{
+    /* Sloping creek channel: dry (+2.0m) for x < 4, dips smoothly to -1.6m at x >= 24 */
+    f32 t = clamp_f32((q->x - 4.0f) / 20.0f, 0.0f, 1.0f);
+    q->out_h      = 2.0f - t * 3.6f;
+    q->out_weight = 1.0f;
+}
+
+void _wt_deep_basin_flatten(u8 *ctx_raw, sea::terrain_flatten_query_t *q)
+{
+    /* Flat -2.6m basin for swimming buoyancy tests */
+    q->out_h      = -2.6f;
+    q->out_weight = 1.0f;
+}
+
+void _wt_wade_flat_flatten(u8 *ctx_raw, sea::terrain_flatten_query_t *q)
+{
+    /* Flat -0.50m wade flat (depth = 0.50m when table_y = 0.0f) */
+    q->out_h      = -0.50f;
+    q->out_weight = 1.0f;
+}
+
+gfx::tex_t *_make_split_rb_tex()
+{
+    /* Left half [0..15] = bright red, Right half [16..31] = bright blue */
+    gfx::tex_t *t = gfx::tex_new(32, 32);
+    if (!t)
+    {
+        return (gfx::tex_t *)(0);
+    }
+    for (u32 y = 0; y < 32; y++)
+    {
+        for (u32 x = 0; x < 32; x++)
+        {
+            t->pixels[y * 32 + x] = (x < 16) ? 0xFFF02828 : 0xFF2848F0;
+        }
+    }
+    return t;
+}
+
+sea::mesh_t *_make_uv_quad(u32 tri_col, f32 u0, f32 u1)
+{
+    sea::mesh_t *m = sea::mesh_new(2);
+    if (!m)
+    {
+        return (sea::mesh_t *)(0);
+    }
+    vec3_f32_t p0 = vec3_f32(-1.5f, -1.5f, 0.0f);
+    vec3_f32_t p1 = vec3_f32( 1.5f, -1.5f, 0.0f);
+    vec3_f32_t p2 = vec3_f32( 1.5f,  1.5f, 0.0f);
+    vec3_f32_t p3 = vec3_f32(-1.5f,  1.5f, 0.0f);
+    sea::mesh_push_tri_col(m, p0, p1, p2,
+                           vec2_f32(u0, 0.0f), vec2_f32(u1, 0.0f), vec2_f32(u1, 1.0f), tri_col);
+    sea::mesh_push_tri_col(m, p0, p2, p3,
+                           vec2_f32(u0, 0.0f), vec2_f32(u1, 1.0f), vec2_f32(u0, 1.0f), tri_col);
+    sea::mesh_compute_smooth_normals(m, 60.0f);
+    sea::mesh_compute_tangents(m);
+    return m;
+}
+
+void _test_abi_and_eu_shaders()
+{
+    _section("WATER 1: ABI INVARIANTS & GEN9 EU UV_XFORM SHADERS");
+
+    _check_eq((i64)sizeof(sea::tri_t), 76, "water: sea::tri_t ABI pinned at 76 bytes");
+    _check_eq((i64)sizeof(sea::mesh_t), 48, "water: sea::mesh_t ABI pinned at 48 bytes");
+    _check_eq((i64)sizeof(gpu_sh::vs_ubo_t), 384, "water: gpu_sh::vs_ubo_t pinned at 384 bytes");
+
+    u32 *ebuf = (u32 *)c::malloc(2048 * 4);
+    _check(ebuf != (u32 *)(0), "water: allocated EU shader scratch buffer");
+
+    gpu_eu::prog_t p;
+
+    gpu_eu::prog_init(&p, ebuf, 512);
+    gpu_sh::build_eu_vs_basic(&p);
+    _check(p.overflow == 0 && gpu_eu::validate(&p), "water: build_eu_vs_basic (with uv_xform) validates cleanly");
+
+    gpu_eu::prog_init(&p, ebuf, 512);
+    gpu_sh::build_eu_vs_gouraud(&p);
+    _check(p.overflow == 0 && gpu_eu::validate(&p), "water: build_eu_vs_gouraud (with uv_xform) validates cleanly");
+
+    gpu_eu::prog_init(&p, ebuf, 512);
+    gpu_sh::build_eu_vs_pbr(&p);
+    _check(p.overflow == 0 && gpu_eu::validate(&p), "water: build_eu_vs_pbr (with r51 uv_xform pull) validates cleanly");
+
+    gpu_eu::prog_init(&p, ebuf, 512);
+    gpu_sh::build_eu_vs_skinned_basic(&p);
+    _check(p.overflow == 0 && gpu_eu::validate(&p), "water: build_eu_vs_skinned_basic validates cleanly");
+
+    gpu_eu::prog_init(&p, ebuf, 512);
+    gpu_sh::build_eu_vs_skinned_pbr(&p);
+    _check(p.overflow == 0 && gpu_eu::validate(&p), "water: build_eu_vs_skinned_pbr validates cleanly");
+
+    c::free((u8 *)ebuf);
+}
+
+void _test_sampling_and_volumes()
+{
+    _section("WATER 2: GLOBAL TABLE + LOCAL VOLUME SAMPLING & PRECEDENCE");
+
+    sea::terrain_t ter;
+    sea::terrain_init(&ter, 4242, 32.0f, 8, 0.02f, 2.0f, 0.0f, 2);
+    sea::terrain_set_flatten_callback(&ter, (u8 *)&_wt_slope_flatten, (u8 *)(0));
+
+    sea::water_sys_t ws;
+    sea::water_init(&ws);
+
+    sea::water_sample_t s;
+    _check(!sea::water_sample_at(&ws, &ter, 24.0f, 8.0f, &s) && !s.has_water,
+           "water: disabled table returns has_water == false");
+
+    /* Enable global table at y = 0.0f */
+    sea::water_set_table(&ws, true, 0.0f, 0, SEA_FLUID_CREEK, 0);
+    _check(!sea::water_sample_at(&ws, &ter, 2.0f, 8.0f, &s),
+           "water: dry bank (terrain +2.0m > table 0.0m) returns false");
+    _check(sea::water_sample_at(&ws, &ter, 24.0f, 8.0f, &s) && s.has_water &&
+           s.vol_idx == -1 && s.fluid_kind == SEA_FLUID_CREEK &&
+           is_close_f32(s.surface_y, 0.0f, 0.001f) &&
+           is_close_f32(s.depth, 1.6f, 0.02f),
+           "water: submerged channel returns exact depth (1.6m) & SEA_FLUID_CREEK");
+
+    /* Local volume overlapping at higher surface_y = 2.5f takes precedence even on high ground */
+    sea::water_vol_t vol = sea::water_vol_default(SEA_FLUID_ANOMALY);
+    vol.min_x     = -4.0f;
+    vol.max_x     = 10.0f;
+    vol.min_z     = 0.0f;
+    vol.max_z     = 16.0f;
+    vol.surface_y = 2.5f;
+    vol.bottom_y  = -3.0f;
+    vol.flow_x    = 1.25f;
+    i32 vi = sea::water_add_volume(&ws, &vol);
+    _check(vi == 0 && ws.volume_count == 1, "water: water_add_volume registers slot 0 cleanly");
+
+    _check(sea::water_sample_at(&ws, &ter, 2.0f, 8.0f, &s) && s.has_water &&
+           s.vol_idx == 0 && s.fluid_kind == SEA_FLUID_ANOMALY &&
+           is_close_f32(s.surface_y, 2.5f, 0.001f) &&
+           is_close_f32(s.depth, 0.5f, 0.02f) &&
+           is_close_f32(s.flow_x, 1.25f, 0.001f),
+           "water: local volume overrides global table & computes depth above terrain (+2.0m -> 0.5m)");
+
+    _check(sea::water_remove_volume(&ws, vi) && ws.volume_count == 0,
+           "water: water_remove_volume clears volume cleanly");
+    _check(!sea::water_sample_at(&ws, &ter, 2.0f, 8.0f, &s),
+           "water: removing volume restores dry bank immediately");
+
+    sea::water_shutdown(&ws);
+    sea::terrain_shutdown(&ter);
+}
+
+void _test_chunk_mesh_waves_and_wet_shore()
+{
+    _section("WATER 3: CHUNK CLIPPING, SEAMLESS UVS, DEPTH ALPHA, WAVES & WET SHORE");
+
+    sea::terrain_t ter_dry;
+    sea::terrain_init(&ter_dry, 1001, 32.0f, 8, 0.02f, 0.5f, 5.0f, 2);
+
+    sea::water_sys_t ws;
+    sea::water_init(&ws);
+    sea::water_set_table(&ws, true, 0.0f, 0, SEA_FLUID_CREEK, 0);
+
+    sea::mesh_t *mdry = sea::water_build_chunk_mesh(&ws, &ter_dry, 0, 0, 8, 0.25f);
+    _check(mdry == (sea::mesh_t *)(0),
+           "water: completely dry chunk returns NULL (0 tris, 0 mesh allocs)");
+
+    /* Sloping channel spanning chunks (0,0) [0..32] and (1,0) [32..64] */
+    sea::terrain_t ter;
+    sea::terrain_init(&ter, 2002, 32.0f, 8, 0.02f, 2.0f, 0.0f, 2);
+    sea::terrain_set_flatten_callback(&ter, (u8 *)&_wt_slope_flatten, (u8 *)(0));
+
+    sea::mesh_t *m0 = sea::water_build_chunk_mesh(&ws, &ter, 0, 0, 8, 0.25f);
+    sea::mesh_t *m1 = sea::water_build_chunk_mesh(&ws, &ter, 1, 0, 8, 0.25f);
+    _check(m0 != (sea::mesh_t *)(0) && m0->tri_count > 0 && m0->tri_count < 128 && m0->ext != (sea::mesh_ext_t *)(0),
+           "water: partial-submerged chunk clips dry cells (0 < tris < 128) & allocates mesh_ext_t");
+    _check(m1 != (sea::mesh_t *)(0) && m1->tri_count == 128,
+           "water: fully submerged chunk (1,0) emits full 8x8x2 = 128 tris");
+
+    /* Check depth-graded alpha: shallow edge alpha < deep channel alpha */
+    u32 min_a = 255;
+    u32 max_a = 0;
+    f32 max_u_c0 = -1.0f;
+    for (u32 i = 0; i < m0->tri_count; i++)
+    {
+        u32 a = (m0->tris[i].color >> 24) & 0xFF;
+        if (a < min_a)
+        {
+            min_a = a;
+        }
+        if (a > max_a)
+        {
+            max_a = a;
+        }
+        if (m0->tris[i].uv0.x > max_u_c0)
+        {
+            max_u_c0 = m0->tris[i].uv0.x;
+        }
+        if (m0->tris[i].uv1.x > max_u_c0)
+        {
+            max_u_c0 = m0->tris[i].uv1.x;
+        }
+        if (m0->tris[i].uv2.x > max_u_c0)
+        {
+            max_u_c0 = m0->tris[i].uv2.x;
+        }
+    }
+    f32 min_u_c1 = 1.0e9f;
+    for (u32 i = 0; i < m1->tri_count; i++)
+    {
+        if (m1->tris[i].uv0.x < min_u_c1)
+        {
+            min_u_c1 = m1->tris[i].uv0.x;
+        }
+        if (m1->tris[i].uv1.x < min_u_c1)
+        {
+            min_u_c1 = m1->tris[i].uv1.x;
+        }
+        if (m1->tris[i].uv2.x < min_u_c1)
+        {
+            min_u_c1 = m1->tris[i].uv2.x;
+        }
+    }
+    _check(min_a <= 136 && max_a >= 200 && max_a > min_a + 50,
+           "water: depth-graded alpha ramps smoothly from shallow shore to deep channel");
+    _check(is_close_f32(max_u_c0, 8.0f, 0.001f) && is_close_f32(min_u_c1, 8.0f, 0.001f),
+           "water: world-space UVs tile seamlessly across chunk (0,0) -> (1,0) boundary (u == 8.0)");
+
+    /* Shoreline-damped wave animation */
+    u32 ver0 = m0->ext->version;
+    sea::water_animate_mesh(m0, 0.0f, 0.0f, 0.0f, 1.35f, 0.05f, 1.8f);
+    bool shore_pinned = true;
+    f32  deep_max_dy  = 0.0f;
+    for (u32 i = 0; i < m0->tri_count; i++)
+    {
+        sea::tri_t *tr = &m0->tris[i];
+        u32 a = (tr->color >> 24) & 0xFF;
+        f32 d0 = abs_f32(tr->p0.y);
+        f32 d1 = abs_f32(tr->p1.y);
+        f32 d2 = abs_f32(tr->p2.y);
+        f32 dm = max_f32(d0, max_f32(d1, d2));
+        if (a <= 134)
+        {
+            if (dm > 0.0001f)
+            {
+                shore_pinned = false;
+            }
+        }
+        else if (a >= 190 && dm > deep_max_dy)
+        {
+            deep_max_dy = dm;
+        }
+    }
+    _check(shore_pinned && deep_max_dy > 0.005f && m0->ext->version == ver0 + 1,
+           "water: shoreline-damped waves keep shore pinned (dy==0), ripple deep cells & bump version");
+
+    /* Wet-shore terrain tinting in biomes_build_chunk_mesh */
+    sea::biome_world_t bw;
+    sea::biomes_init(&bw, 777);
+    sea::biome_def_t bd = sea::biome_def_default(0, "CreekTest");
+    bd.ground_col_a = gfx_rgb(190, 210, 150);
+    bd.ground_col_b = gfx_rgb(190, 210, 150);
+    sea::biomes_register(&bw, &bd);
+    sea::mesh_t *tb_dry = sea::biomes_build_chunk_mesh(&bw, &ter, 1, 0, 0.25f);
+    sea::biomes_set_water_tint(&bw, true, 0.0f, gfx_rgb(48, 44, 34), gfx_rgb(76, 70, 56), 0, 0.35f);
+    sea::mesh_t *tb_wet = sea::biomes_build_chunk_mesh(&bw, &ter, 1, 0, 0.25f);
+    /* Sample off-road creekbed cell (gx=4, gz=4 -> cwz=18m, clear of the z=0 macro highway) */
+    u32 ti_bed = (4 * 8 + 4) * 2;
+    u32 r_dry = (tb_dry->tris[ti_bed].color >> 16) & 0xFF;
+    u32 r_wet = (tb_wet->tris[ti_bed].color >> 16) & 0xFF;
+    _check(r_wet + 40 < r_dry,
+           "water: biomes_set_water_tint darkens submerged riverbed cells toward wet mud");
+
+    sea::mesh_free(tb_dry);
+    sea::mesh_free(tb_wet);
+    sea::mesh_free(m0);
+    sea::mesh_free(m1);
+    sea::biomes_shutdown(&bw);
+    sea::water_shutdown(&ws);
+    sea::terrain_shutdown(&ter);
+    sea::terrain_shutdown(&ter_dry);
+}
+
+void _test_uv_scroll_and_alpha_backends()
+{
+    _section("WATER 4: UV SCROLL & PER-TRI ALPHA PARITY (PSX-FLAT, FULL-PBR, SIM-3D)");
+
+    sea::renderer_t r;
+    _check(sea::renderer_init(&r, 64, 64), "water: initialized 64x64 test renderer");
+    r.backface_cull = false;
+    r.fog_enabled   = false;
+    r.sun_dir       = vec3_f32(0.0f, 0.0f, 1.0f);
+    r.sun_strength  = 0.6f;
+    r.ambient       = 0.5f;
+
+    asset_mgr_t am;
+    assets_init(&am);
+    sea::world_t w;
+    sea::world_init(&w, 32);
+    w.assets      = &am;
+    w.fog_enabled = 0;
+    w.sky_top     = 0xFF104010;
+    w.sky_bot     = 0xFF104010;
+
+    gfx::tex_t *rb_tex = _make_split_rb_tex();
+    u64 th_rb = assets_push_tex(&am, "split_rb", rb_tex);
+    u64 mh_q  = assets_push_mesh(&am, "uv_quad", _make_uv_quad(0xFFFFFFFF, 0.10f, 0.35f));
+
+    u64 eh = sea::spawn_asset(&w, mh_q, th_rb,
+                              vec3_f32(0.0f, 0.0f, 0.0f),
+                              vec3_f32(0.0f, 0.0f, 0.0f),
+                              vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+    sea::entity_t *e = sea::entity_get(&w, eh);
+    e->mat_flags = SEA_MAT_F_UNLIT | SEA_MAT_F_DOUBLE_SIDED;
+
+    gfx_camera_f32_t cam;
+    gfx_camera_f32_init(&cam, vec3_f32(0.0f, 0.0f, 3.0f), 60.0f, 1.0f, 0.1f, 50.0f);
+
+    /* 1. CPU-SW PSX-Flat UV scroll check: off_u=0 -> red half, off_u=0.5 -> blue half */
+    sea::renderer_set_pipeline_preset(&r, SEA_PIPE_PSX_FLAT);
+    sea::entity_set_uv_xform(e, 0.0f, 0.0f, 1.0f, 1.0f);
+    sea::render_world(&r, &w, &cam);
+    u32 px_psx_r = r.color_buf[32 * 64 + 32];
+    sea::entity_set_uv_xform(e, 0.50f, 0.0f, 1.0f, 1.0f);
+    sea::render_world(&r, &w, &cam);
+    u32 px_psx_b = r.color_buf[32 * 64 + 32];
+    _check(((px_psx_r >> 16) & 0xFF) > ((px_psx_r & 0xFF) + 80) &&
+           (px_psx_b & 0xFF) > (((px_psx_b >> 16) & 0xFF) + 80),
+           "water: CPU-SW PSX-Flat UV scroll shifts center pixel from red half to blue half");
+
+    /* 2. CPU-SW Full-PBR UV scroll check */
+    sea::renderer_set_pipeline_preset(&r, SEA_PIPE_FULL_PBR);
+    r.pipeline.sw_res_scale_pct = 100;
+    sea::entity_set_uv_xform(e, 0.0f, 0.0f, 1.0f, 1.0f);
+    sea::render_world(&r, &w, &cam);
+    u32 px_pbr_r = r.color_buf[32 * 64 + 32];
+    sea::entity_set_uv_xform(e, 0.50f, 0.0f, 1.0f, 1.0f);
+    sea::render_world(&r, &w, &cam);
+    u32 px_pbr_b = r.color_buf[32 * 64 + 32];
+    _check(((px_pbr_r >> 16) & 0xFF) > ((px_pbr_r & 0xFF) + 60) &&
+           (px_pbr_b & 0xFF) > (((px_pbr_b >> 16) & 0xFF) + 60),
+           "water: CPU-SW Full-PBR UV scroll shifts center pixel from red half to blue half");
+
+    /* 3. Per-triangle alpha modulation (0x48 vs 0xF0 over dark-green clear backdrop) on PSX-Flat & Full-PBR */
+    u64 mh_lo = assets_push_mesh(&am, "alpha_lo", _make_uv_quad(0x48FFFFFF, 0.10f, 0.35f));
+    u64 mh_hi = assets_push_mesh(&am, "alpha_hi", _make_uv_quad(0xF0FFFFFF, 0.10f, 0.35f));
+    e->blend_mode = SEA_BLEND_ALPHA;
+    e->alpha_255  = 255;
+    e->tex_h      = 0;
+    e->color      = 0xFF2040F0;
+
+    sea::renderer_set_pipeline_preset(&r, SEA_PIPE_PSX_FLAT);
+    e->mesh_h = mh_lo;
+    sea::render_world(&r, &w, &cam);
+    u32 psx_lo_b = r.color_buf[32 * 64 + 32] & 0xFF;
+    e->mesh_h = mh_hi;
+    sea::render_world(&r, &w, &cam);
+    u32 psx_hi_b = r.color_buf[32 * 64 + 32] & 0xFF;
+    _check(psx_hi_b > psx_lo_b + 55,
+           "water: CPU-SW PSX-Flat modulates SEA_BLEND_ALPHA by per-triangle tri.color alpha byte");
+
+    sea::renderer_set_pipeline_preset(&r, SEA_PIPE_FULL_PBR);
+    r.pipeline.sw_res_scale_pct = 100;
+    e->mesh_h = mh_lo;
+    sea::render_world(&r, &w, &cam);
+    u32 pbr_lo_b = r.color_buf[32 * 64 + 32] & 0xFF;
+    e->mesh_h = mh_hi;
+    sea::render_world(&r, &w, &cam);
+    u32 pbr_hi_b = r.color_buf[32 * 64 + 32] & 0xFF;
+    _check(pbr_hi_b > pbr_lo_b + 40,
+           "water: CPU-SW Full-PBR modulates SEA_BLEND_ALPHA by per-triangle tri.color alpha byte");
+
+    /* 4. SIM-3D vs_ubo_t.uv_xform packing & batch execution check */
+    e->mesh_h = mh_q;
+    e->tex_h  = th_rb;
+    sea::entity_set_uv_xform(e, 0.35f, 0.25f, 2.0f, 3.0f);
+    sea::render_prepare_frame(&r, &w, &cam);
+    _check(r.frame_pkt.draw_count >= 1, "water: render_prepare_frame compiled draw_item_t");
+    gpu_sh::vs_ubo_t ubo;
+    gfx3d::_fill_vs_ubo(&ubo, &r.frame_pkt, &r.frame_pkt.draws[0], false, (f32 *)(0), false, false);
+    _check(is_close_f32(ubo.uv_xform[0], 2.0f, 0.001f) &&
+           is_close_f32(ubo.uv_xform[1], 3.0f, 0.001f) &&
+           is_close_f32(ubo.uv_xform[2], 0.35f, 0.001f) &&
+           is_close_f32(ubo.uv_xform[3], 0.25f, 0.001f),
+           "water: SIM-3D/HW _fill_vs_ubo packs exact uv_xform (scale_u=2, scale_v=3, off_u=0.35, off_v=0.25)");
+
+    u32 prev_mode = gpu::get_mode();
+    gpu::set_mode(GPU_MODE_SIM_3D);
+    canvas_t *cv = (canvas_t *)c::canvas_create(0, 0, 64, 64, 0);
+    i32 cv_sid   = gpu::map_buffer(cv->buf, 64, 64, 64);
+    gfx3d::ctx_t gctx;
+    gfx3d::ctx_init(&gctx);
+    r.frame_pkt.w               = 64;
+    r.frame_pkt.h               = 64;
+    r.frame_pkt.dst_canvas      = cv;
+    r.frame_pkt.dst_gpu_surf_id = cv_sid;
+    _check(gfx3d::execute_pipeline(&gctx, &r.pipeline, &r.frame_pkt, (gfx3d::sw_ops_t *)(0)) &&
+           gctx.last_batch_valid == 1 && gctx.last_draw_calls > 0,
+           "water: SIM-3D executes translucent UV-scrolled water draw cleanly on Gen9 batch");
+    gfx3d::ctx_shutdown(&gctx);
+    gpu::unmap(cv_sid);
+    c::canvas_destroy((u8 *)cv);
+    gpu::set_mode(prev_mode);
+
+    sea::world_shutdown(&w);
+    assets_destroy(&am);
+    sea::renderer_shutdown(&r);
+}
+
+void _test_fluid_physics_fog_and_splashes()
+{
+    _section("WATER 5: WADING DRAG, SWIMMING BUOYANCY, UNDERWATER FOG & SPLASHES");
+
+    sea::world_t w;
+    sea::world_init(&w, 16);
+    sea::phys_world_t pw;
+    sea::phys_init(&pw, 8.0f);
+
+    sea::terrain_t ter;
+    sea::terrain_init(&ter, 555, 32.0f, 8, 0.02f, 1.0f, 0.0f, 2);
+    sea::terrain_set_flatten_callback(&ter, (u8 *)&_wt_wade_flat_flatten, (u8 *)(0));
+
+    sea::biome_world_t bw;
+    sea::biomes_init(&bw, 555);
+    sea::biomes_bind_physics(&bw, &ter, (sea::chunk_mgr_t *)(0), &pw);
+
+    sea::water_sys_t ws;
+    sea::water_init(&ws);
+    sea::water_bind_physics(&ws, &ter, &bw, (sea::chunk_mgr_t *)(0), &pw);
+
+    /* A. Dry run baseline (table disabled) */
+    sea::player_t pl_dry;
+    sea::player_init(&pl_dry, vec3_f32(0.0f, -0.50f, 0.0f));
+    pl_dry.on_ground = true;
+    sea::player_input_t inp;
+    c::memset((u8 *)&inp, 0, sizeof(sea::player_input_t));
+    inp.move_fwd = 1.0f;
+    for (u32 f = 0; f < 20; f++)
+    {
+        sea::player_move(&pl_dry, &pw, &w, &inp, 0.02f);
+    }
+    f32 dry_spd = abs_f32(pl_dry.vel.z);
+    _check(!pl_dry.in_water && !pl_dry.swimming && dry_spd > 4.5f,
+           "water: dry ground leaves player_move speed 100% unchanged");
+
+    /* B. Wading run (depth = 0.50m, current flow_x = +1.0 m/s) */
+    sea::water_set_table(&ws, true, 0.0f, 0, SEA_FLUID_CREEK, 0);
+    ws.table_flow_x = 1.0f;
+    ws.table_flow_z = 0.0f;
+
+    sea::player_t pl_wade;
+    sea::player_init(&pl_wade, vec3_f32(0.0f, -0.50f, 0.0f));
+    pl_wade.on_ground = true;
+    for (u32 f = 0; f < 20; f++)
+    {
+        sea::player_move(&pl_wade, &pw, &w, &inp, 0.02f);
+    }
+    f32 wade_spd = abs_f32(pl_wade.vel.z);
+    _check(pl_wade.in_water && !pl_wade.swimming && wade_spd < dry_spd * 0.88f && pl_wade.feet_pos.x > 0.05f,
+           "water: wading applies smooth speed drag and gentle +X current drift");
+
+    /* C. Deep swimming & upward buoyancy (basin at -2.6m, surface at 0.0m -> float target ~ -1.15m) */
+    sea::terrain_set_flatten_callback(&ter, (u8 *)&_wt_deep_basin_flatten, (u8 *)(0));
+    sea::player_t pl_swim;
+    sea::player_init(&pl_swim, vec3_f32(0.0f, -2.20f, 0.0f));
+    c::memset((u8 *)&inp, 0, sizeof(sea::player_input_t));
+    for (u32 f = 0; f < 45; f++)
+    {
+        sea::player_move(&pl_swim, &pw, &w, &inp, 0.02f);
+    }
+    _check(pl_swim.in_water && pl_swim.swimming && pl_swim.feet_pos.y > -1.55f && pl_swim.feet_pos.y < -0.75f,
+           "water: swimming buoyancy lifts submerged player smoothly toward surface_y - 1.15m");
+
+    /* Holding Space swims upward without levitating above water */
+    inp.jump = true;
+    f32 y_pre_up = pl_swim.feet_pos.y;
+    for (u32 f = 0; f < 30; f++)
+    {
+        sea::player_move(&pl_swim, &pw, &w, &inp, 0.02f);
+    }
+    _check(pl_swim.feet_pos.y > y_pre_up + 0.10f && pl_swim.feet_pos.y < 0.05f,
+           "water: holding Space swims upward toward surface without levitating out of water");
+
+    /* Holding Crouch dives downward */
+    inp.jump   = false;
+    inp.crouch = true;
+    f32 y_pre_dn = pl_swim.feet_pos.y;
+    for (u32 f = 0; f < 25; f++)
+    {
+        sea::player_move(&pl_swim, &pw, &w, &inp, 0.02f);
+    }
+    _check(pl_swim.feet_pos.y < y_pre_dn - 0.35f,
+           "water: holding Crouch dives smoothly underwater");
+
+    /* D. Underwater camera fog override & exact restore */
+    sea::renderer_t r;
+    sea::renderer_init(&r, 32, 32);
+    r.fog_enabled = true;
+    r.fog_color   = 0xFFAABBCC;
+    r.fog_start   = 24.0f;
+    r.fog_end     = 88.0f;
+
+    gfx_camera_f32_t cam;
+    gfx_camera_f32_init(&cam, vec3_f32(0.0f, -0.60f, 0.0f), 60.0f, 1.0f, 0.1f, 50.0f);
+    bool sub1 = sea::water_apply_underwater_fog(&ws, &ter, &cam, &r);
+    _check(sub1 && r.fog_color == ws.table_fog_col && r.fog_end == ws.table_fog_end,
+           "water: water_apply_underwater_fog overrides renderer fog when cam.y < surface_y");
+
+    cam.pos.y = 1.20f;
+    bool sub2 = sea::water_apply_underwater_fog(&ws, &ter, &cam, &r);
+    _check(!sub2 && r.fog_color == 0xFFAABBCC && is_close_f32(r.fog_end, 88.0f, 0.01f),
+           "water: water_apply_underwater_fog restores exact previous fog on surfacing");
+
+    /* E. Pool-backed splash particles */
+    sea::particle_sys_t ps;
+    sea::particles_init(&ps, 64);
+    sea::rng_t rng;
+    sea::rng_seed(&rng, 98765);
+    u32 emitted = sea::water_emit_splash(&ps, &rng, vec3_f32(0.0f, 0.0f, 0.0f), 1.0f);
+    _check(emitted >= 6 && ps.pool.count == emitted,
+           "water: water_emit_splash emits water droplets & foam ripples into particle_sys_t");
+    sea::particles_shutdown(&ps);
+
+    sea::renderer_shutdown(&r);
+    sea::water_shutdown(&ws);
+    sea::biomes_shutdown(&bw);
+    sea::terrain_shutdown(&ter);
+    sea::phys_shutdown(&pw);
+    sea::world_shutdown(&w);
+}
+
+void _test_zero_pmm_and_heap_leaks()
+{
+    _section("WATER 6: STRICT ZERO PMM + HEAP LEAKS ACROSS STREAMING CYCLES");
+
+    u64 pmm0 = c::pmm_free_pages();
+    u64 hf0  = 0;
+    u64 hb0  = 0;
+    c::heap_stats(&hf0, &hb0);
+    u64 mem0 = pmm0 * 4096 + hf0;
+
+    u32 total_water_chunks = 0;
+    for (u32 cyc = 0; cyc < 3; cyc++)
+    {
+        asset_mgr_t am;
+        assets_init(&am);
+
+        sea::world_t w;
+        sea::world_init(&w, 128);
+        w.assets = &am;
+
+        sea::terrain_t ter;
+        sea::terrain_init(&ter, 9001 + cyc, 32.0f, 8, 0.02f, 2.0f, 0.0f, 2);
+        sea::terrain_set_flatten_callback(&ter, (u8 *)&_wt_slope_flatten, (u8 *)(0));
+
+        sea::biome_world_t bw;
+        sea::biomes_init(&bw, 9001 + cyc);
+        sea::biome_def_t bd = sea::biome_def_default(0, "StreamCreek");
+        sea::biomes_register(&bw, &bd);
+        sea::biomes_set_water_tint(&bw, true, 0.0f, gfx_rgb(56, 54, 42), gfx_rgb(76, 72, 58), 0, 0.35f);
+
+        sea::water_sys_t ws;
+        sea::water_init(&ws);
+        sea::water_set_table(&ws, true, 0.0f, 0, SEA_FLUID_CREEK, 0);
+
+        _wt_chunk_ctx_t cctx;
+        cctx.ws  = &ws;
+        cctx.ter = &ter;
+        cctx.bw  = &bw;
+        cctx.water_chunks_spawned = 0;
+        sea::biomes_set_callbacks(&bw, (u8 *)&_wt_on_spawn_chunk, (u8 *)(0), (u8 *)&cctx);
+
+        sea::chunk_mgr_t cm;
+        sea::chunks_init(&cm, 32.0f, 1, 9);
+        sea::biomes_bind_chunks(&bw, &cm, &ter, 0);
+
+        /* Stream 3x3 ring around x=16 (mix of dry & submerged chunks), scroll UVs & ripple waves */
+        sea::chunks_update(&cm, &w, vec3_f32(16.0f, 0.0f, 16.0f));
+        sea::water_update_time(&ws, &w, 0.06f);
+        sea::water_update_time(&ws, &w, 0.06f);
+        /* Move far enough to unload & reload chunks (exercises chunk_despawn_entities water cleanup) */
+        sea::chunks_update(&cm, &w, vec3_f32(80.0f, 0.0f, 16.0f));
+        sea::water_update_time(&ws, &w, 0.06f);
+
+        total_water_chunks = total_water_chunks + cctx.water_chunks_spawned;
+
+        sea::water_shutdown(&ws);
+        sea::biomes_shutdown(&bw, &w);
+        sea::chunks_shutdown(&cm, &w);
+        sea::terrain_shutdown(&ter);
+        sea::world_shutdown(&w);
+        assets_destroy(&am);
+    }
+
+    _check(total_water_chunks >= 9, "water: streamed and unloaded >= 9 live water chunks across 3 cycles");
+
+    u64 pmm1 = c::pmm_free_pages();
+    u64 hf1  = 0;
+    u64 hb1  = 0;
+    c::heap_stats(&hf1, &hb1);
+    u64 mem1 = pmm1 * 4096 + hf1;
+    _check_eq((i64)mem1, (i64)mem0, "water: strict 0 PMM + heap byte leaks across 3 full streaming cycles");
+    _check(c::test_heap_check("sea_water_cycles") == 0, "water: kernel test_heap_check reports 0 leaked blocks");
+}
+
+} // namespace test_sea_water
+
+test_sea_water::_test_abi_and_eu_shaders();
+test_sea_water::_test_sampling_and_volumes();
+test_sea_water::_test_chunk_mesh_waves_and_wet_shore();
+test_sea_water::_test_uv_scroll_and_alpha_backends();
+test_sea_water::_test_fluid_physics_fog_and_splashes();
+test_sea_water::_test_zero_pmm_and_heap_leaks();
+_mod_end();

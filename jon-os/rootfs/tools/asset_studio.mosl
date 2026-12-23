@@ -34,13 +34,15 @@ struct inst_t {
     u64          sel_id;
     u32          sel_kind;
     bool         use_synth_for_snd;
+    u32          plug_choice_idx;
     u32          next_seq;
 
     /* Currently mounted child plugin */
     plug_desc_t *child_desc;
     u8          *child_inst;
     plug_host_t  child_host;
-    bool         audio_on;
+    bool         child_captured;
+    i32          audio_h;
     i16         *audio_buf;
 
     /* Font-relative layout metrics & rail scroll */
@@ -172,17 +174,18 @@ i32 _ch_invoke(u8 *ctx, u8 *name, u8 *target, u32 kind, plug_cfg_t *cfg, u8 *out
 
 void _unmount_child(inst_t *s)
 {
-    if (s->audio_on)
+    if (s->audio_h > 0)
     {
-        c::hda_stream_stop();
-        s->audio_on = false;
+        c::hda_client_close(s->audio_h);
+        s->audio_h = 0;
     }
     if (s->child_desc && s->child_inst)
     {
         c::plug_call_close(s->child_desc, s->child_inst);
     }
-    s->child_desc = (plug_desc_t *)(0);
-    s->child_inst = (u8 *)(0);
+    s->child_desc     = (plug_desc_t *)(0);
+    s->child_inst     = (u8 *)(0);
+    s->child_captured = false;
 }
 
 bool _mount_for_asset(inst_t *s, u64 id)
@@ -210,30 +213,55 @@ bool _mount_for_asset(inst_t *s, u64 id)
 
     if (a->kind == ASSET_MESH)
     {
-        d = c::plug_find_for(PLUG_ROLE_EDIT, PLUG_ASSET_MESH, (u8 *)(0));
         target = (u8 *)&a->mesh;
         tkind  = PLUG_ASSET_MESH;
     }
     else if (a->kind == ASSET_TEX)
     {
-        d = c::plug_find_for(PLUG_ROLE_EDIT, PLUG_ASSET_TEX, (u8 *)(0));
         target = (u8 *)&a->tex;
         tkind  = PLUG_ASSET_TEX;
     }
     else if (a->kind == ASSET_SPRITE)
     {
-        d = c::plug_find_for(PLUG_ROLE_EDIT, PLUG_ASSET_SPRITE, (u8 *)(0));
         target = (u8 *)&a->sprite;
         tkind  = PLUG_ASSET_SPRITE;
     }
     else if (a->kind == ASSET_SOUND)
     {
         _stop_sound_if_needed(s, id);
+        target = (u8 *)&a->sound;
+        tkind  = PLUG_ASSET_SOUND;
+    }
+
+    /* Discover ALL registered plugins supporting this asset kind via plug_enum_for! */
+    plug_desc_t *cands[16];
+    u32 cand_n = 0;
+    if (tkind != PLUG_ASSET_NONE)
+    {
+        plug_desc_t *raw[16];
+        u32 rn = c::plug_enum_for(0, tkind, (u8 *)(0), &raw[0], 16);
+        for (u32 i = 0; i < rn && cand_n < 16; i++)
+        {
+            if (raw[i] && c::strcmp(&raw[i]->name[0], "asset_studio") != 0 &&
+                raw[i]->role != PLUG_ROLE_PICK)
+            {
+                cands[cand_n++] = raw[i];
+            }
+        }
+    }
+    if (cand_n > 0)
+    {
+        d = cands[s->plug_choice_idx % cand_n];
+    }
+    else if (a->kind == ASSET_SOUND)
+    {
         d = s->use_synth_for_snd
             ? c::plug_find_for(PLUG_ROLE_SYNTH, PLUG_ASSET_SOUND, (u8 *)(0))
             : c::plug_find_for(PLUG_ROLE_EDIT,  PLUG_ASSET_SOUND, (u8 *)(0));
-        target = (u8 *)&a->sound;
-        tkind  = PLUG_ASSET_SOUND;
+    }
+    else if (tkind != PLUG_ASSET_NONE)
+    {
+        d = c::plug_find_for(PLUG_ROLE_EDIT, tkind, (u8 *)(0));
     }
 
     if (!d || c::plug_ensure_loaded(d) != 0)
@@ -256,10 +284,13 @@ bool _mount_for_asset(inst_t *s, u64 id)
 
     if ((d->caps & PLUG_CAP_AUDIO) != 0 && d->vt.process_audio != (u8 *)(0))
     {
-        if (!s->audio_buf) { s->audio_buf = (i16 *)c::malloc(512 * 4); }
-        if (s->audio_buf && c::hda_stream_open(48000, 16, 2, 4096) == 0)
+        if (!s->audio_buf)
         {
-            s->audio_on = true;
+            s->audio_buf = (i16 *)c::malloc(512 * 4);
+        }
+        if (s->audio_buf)
+        {
+            s->audio_h = c::hda_client_open(48000, 16, 2, 4096);
         }
     }
 
@@ -510,14 +541,14 @@ u32 pl_tick(u8 *inst, u64 dt_us)
     if (s->child_desc && s->child_inst && s->audio_buf &&
         (s->child_desc->caps & PLUG_CAP_AUDIO) != 0 && s->child_desc->vt.process_audio != (u8 *)(0))
     {
-        if (s->audio_on)
+        if (s->audio_h > 0)
         {
-            i32 q = c::hda_stream_queued_frames();
+            i32 q = c::hda_client_queued_frames(s->audio_h);
             if (q >= 0 && q < 2048)
             {
                 c::memset((u8 *)s->audio_buf, 0, 512 * 4);
                 c::plug_call_audio(s->child_desc, s->child_inst, s->audio_buf, 512, 48000);
-                c::hda_stream_write((u8 *)s->audio_buf, 512 * 4);
+                c::hda_client_write(s->audio_h, (u8 *)s->audio_buf, 512 * 4);
             }
         }
         else
@@ -700,8 +731,9 @@ u32 pl_event(u8 *inst, event_t *ev)
                 return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
             }
             bx += bw_imp + pad;
-            if (s->sel_kind == ASSET_SOUND && plug::pt_in(mx, my, bx, by, bw_syn, bh))
+            if (s->sel_id != 0 && plug::pt_in(mx, my, bx, by, bw_syn, bh))
             {
+                s->plug_choice_idx++;
                 s->use_synth_for_snd = !s->use_synth_for_snd;
                 _mount_for_asset(s, s->sel_id);
                 return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
@@ -770,18 +802,20 @@ u32 pl_event(u8 *inst, event_t *ev)
         }
     }
 
-    /* Forward translated events to embedded child plugin */
+    /* Forward translated events to embedded child plugin (with drag-outside-subrect capture!) */
     if (s->child_desc && s->child_inst)
     {
         bool forward = true;
         if (ev->type == EV_FOCUS_LOST)
         {
+            s->child_captured = false;
             forward = true;
         }
         else if (ev->type == EV_MOUSE_BUTTON)
         {
             if (!ev->payload.mouse_buttons.pressed)
             {
+                s->child_captured = false;
                 forward = true;
             }
             else
@@ -790,11 +824,16 @@ u32 pl_event(u8 *inst, event_t *ev)
                 i32 my = (i32)ev->payload.mouse_buttons.y;
                 forward = (s->sub_w > 0 && s->sub_h > 0 &&
                            plug::pt_in(mx, my, s->sub_x, s->sub_y, s->sub_w, s->sub_h));
+                if (forward)
+                {
+                    s->child_captured = true;
+                }
             }
         }
         else if (ev->type == EV_MOUSE_MOVE)
         {
-            forward = (s->sub_w > 0 && s->sub_h > 0 &&
+            forward = s->child_captured ||
+                      (s->sub_w > 0 && s->sub_h > 0 &&
                        plug::pt_in(s->mx, s->my, s->sub_x, s->sub_y, s->sub_w, s->sub_h));
         }
         else if (ev->type == EV_MOUSE_SCROLL)
@@ -867,9 +906,9 @@ void pl_render(u8 *inst, canvas_t *sub)
     plug::draw_btn(sub, bx, by, bw_tex,  bh, "+Tex",   false, false); bx += bw_tex  + pad;
     plug::draw_btn(sub, bx, by, bw_snd,  bh, "+Snd",   false, false); bx += bw_snd  + pad;
     plug::draw_btn(sub, bx, by, bw_imp,  bh, "Import", false, false); bx += bw_imp  + pad;
-    if (s->sel_kind == ASSET_SOUND)
+    if (s->sel_id != 0)
     {
-        plug::draw_btn(sub, bx, by, bw_syn, bh, s->use_synth_for_snd ? "Wav View" : "GB Synth", s->use_synth_for_snd, false);
+        plug::draw_btn(sub, bx, by, bw_syn, bh, "NextPlug", false, false);
         bx += bw_syn + pad;
     }
     if (cw > bx + gw * 12)
@@ -1021,6 +1060,33 @@ void pl_render(u8 *inst, canvas_t *sub)
     }
 }
 
+i32 pl_cmd(u8 *inst, u32 op, u8 *arg)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s)
+    {
+        return -1;
+    }
+    if (op == PLUG_CMD_RESIZE && arg)
+    {
+        i32 *wh = (i32 *)arg;
+        _compute_layout(s, wh[0], wh[1]);
+        if (s->child_desc && s->child_inst && s->child_desc->vt.cmd != (u8 *)(0))
+        {
+            i32 cwh[2];
+            cwh[0] = s->sub_w;
+            cwh[1] = s->sub_h;
+            c::plug_call_cmd(s->child_desc, s->child_inst, PLUG_CMD_RESIZE, (u8 *)&cwh[0]);
+        }
+        return 0;
+    }
+    if (s->child_desc && s->child_inst && s->child_desc->vt.cmd != (u8 *)(0))
+    {
+        return c::plug_call_cmd(s->child_desc, s->child_inst, op, arg);
+    }
+    return -1;
+}
+
 plug_desc_t desc;
 
 void _init_desc()
@@ -1030,13 +1096,14 @@ void _init_desc()
                     PLUG_ROLE_STUDIO,
                     plug::kind_bit(PLUG_ASSET_ASSETS) | plug::kind_bit(PLUG_ASSET_MESH) |
                     plug::kind_bit(PLUG_ASSET_TEX) | plug::kind_bit(PLUG_ASSET_SOUND),
-                    PLUG_CAP_WINDOW | PLUG_CAP_MODAL | PLUG_CAP_LIVE_EDIT,
+                    PLUG_CAP_WINDOW | PLUG_CAP_MODAL | PLUG_CAP_PANEL | PLUG_CAP_LIVE_EDIT,
                     1160, 720);
     desc.vt.open   = (u8 *)&pl_open;
     desc.vt.close  = (u8 *)&pl_close;
     desc.vt.event  = (u8 *)&pl_event;
     desc.vt.tick   = (u8 *)&pl_tick;
     desc.vt.render = (u8 *)&pl_render;
+    desc.vt.cmd    = (u8 *)&pl_cmd;
 }
 
 } // namespace asset_studio

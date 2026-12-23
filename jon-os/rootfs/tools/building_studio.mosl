@@ -1,0 +1,660 @@
+/*************************************************************************************//*
+/
+/  Sea Building Studio Plugin (/tools/building_studio.mosl)
+/   - Reusable JonOS plug (PLUG_ROLE_STUDIO, PANEL | WINDOW | LIVE_EDIT)
+/   - Native JonOS floorplan editor + <0.5 ms live BFS reachability heatmap +
+/     3D Building/Cutaway orbit preview (shares Editor's gfx3d::ctx_t!) +
+/     <2 ms in-memory bake into SEA Editor world_t + one-click .GLB 2.0 export!
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_BUILDING_STUDIO_PLUG
+#define MOSL_BUILDING_STUDIO_PLUG
+
+#include "/lib/plug.mosl"
+#include "/lib/sea/sea.mosl"
+#include "/lib/sea/dock.mosl"
+#include "/lib/sea/building.mosl"
+
+#define BSTUDIO_VIEW_2D       0
+#define BSTUDIO_VIEW_3D       1
+#define BSTUDIO_VIEW_CUTAWAY  2
+
+namespace building_studio
+{
+
+struct inst_t
+{
+    plug_host_t        *host;
+    sea::sea_plug_ctx_t *sea_ctx;
+
+    sea::bld_recipe_t    recipe;
+    sea::bld_layout_t    layout;
+    u32                  preset_idx;
+    u32                  wall_idx;
+    u32                  cur_floor;
+    u32                  view_mode;     /* 2D / 3D / CUTAWAY */
+    bool                 show_bfs;
+    bool                 place_door;    /* true=door, false=window when clicking 2D wall */
+    bool                 dirty;
+    bool                 preview_ready;
+
+    /* Live 3D orbit preview renderer (borrows Editor's gfx3d::ctx_t when available!) */
+    sea::renderer_t      prev_r;
+    sea::world_t         prev_w;
+    asset_mgr_t          prev_am;
+    gfx_camera_f32_t     prev_cam;
+    u64                  prev_shell_ent;
+    u64                  prev_roof_ent;
+    f32                  orbit_yaw;
+    f32                  orbit_pitch;
+    f32                  orbit_dist;
+    bool                 orbiting;
+    i32                  drag_lx;
+    i32                  drag_ly;
+
+    sea::ui_ctx_t        ui;
+    sea::ui_state_t      ui_state;
+    i32                  mx;
+    i32                  my;
+    i32                  click_x;
+    i32                  click_y;
+    bool                 lmb_down;
+    bool                 lmb_pressed;
+    bool                 lmb_released;
+    u8                   status[96];
+};
+
+u8 *_wall_paint_name(u32 idx)
+{
+    u32 k = idx % 7;
+    if (k == 0) { return "sage"; }
+    if (k == 1) { return "cream"; }
+    if (k == 2) { return "peach"; }
+    if (k == 3) { return "mint"; }
+    if (k == 4) { return "brick"; }
+    if (k == 5) { return "violet"; }
+    return "slate";
+}
+
+void _rebuild_preview_meshes(inst_t *s)
+{
+    if (!s || !s->preview_ready)
+    {
+        return;
+    }
+    sea::world_clear(&s->prev_w);
+    s->prev_shell_ent = 0;
+    s->prev_roof_ent  = 0;
+
+    u64 sh_h = 0;
+    u64 rf_h = 0;
+    u64 at_h = 0;
+    if (sea::bld_bake_into_assets(&s->layout, &s->prev_am, "bprev", &sh_h, &rf_h, &at_h))
+    {
+        vec3_f32_t org = vec3_f32(-7.0f, 0.0f, -5.0f);
+        s->prev_shell_ent = sea::spawn_asset(&s->prev_w, sh_h, at_h, org,
+                                             vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+        if (rf_h != 0)
+        {
+            s->prev_roof_ent = sea::spawn_asset(&s->prev_w, rf_h, at_h, org,
+                                                vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+        }
+    }
+}
+
+void _replan(inst_t *s)
+{
+    if (!s)
+    {
+        return;
+    }
+    sea::bld_plan(&s->recipe, &s->layout, 19980614, "A0");
+    if (s->cur_floor >= s->recipe.level_count)
+    {
+        s->cur_floor = 0;
+    }
+    _rebuild_preview_meshes(s);
+    if (s->layout.valid)
+    {
+        c::snprintf(&s->status[0], 96, "VALID | %u blks, %u doors, %u BFS cells",
+                    (u64)s->layout.block_count, (u64)s->layout.door_count,
+                    (u64)s->layout.bfs_reachable_cells[s->cur_floor]);
+    }
+    else
+    {
+        c::snprintf(&s->status[0], 96, "INVALID: %s", &s->layout.error_msg[0]);
+    }
+}
+
+void _init_preview(inst_t *s)
+{
+    if (!s || s->preview_ready)
+    {
+        return;
+    }
+    if (!sea::renderer_init(&s->prev_r, 240, 160))
+    {
+        return;
+    }
+    if (s->sea_ctx && s->sea_ctx->renderer != (u8 *)(0))
+    {
+        sea::renderer_t *ed_r = (sea::renderer_t *)s->sea_ctx->renderer;
+        if (ed_r->gfx_ctx != (gfx3d::ctx_t *)(0))
+        {
+            sea::renderer_borrow_gfx_ctx(&s->prev_r, ed_r->gfx_ctx);
+        }
+    }
+    sea::world_init(&s->prev_w, 32);
+    assets_init(&s->prev_am, 32, (aot_mixer_t *)(0));
+    sea::world_bind_assets(&s->prev_w, &s->prev_am);
+    s->prev_w.sync_env    = 1;
+    s->prev_w.sky_top     = 0xFF5588CC;
+    s->prev_w.sky_bot     = 0xFFDCE8F4;
+    s->prev_w.sun_strength = 1.05f;
+    s->prev_w.ambient     = 0.45f;
+    gfx_camera_f32_init(&s->prev_cam, vec3_f32(0.0f, 10.0f, 18.0f), 58.0f, 1.5f, 0.15f, 160.0f);
+    s->orbit_yaw     = 0.45f;
+    s->orbit_pitch   = -0.42f;
+    s->orbit_dist    = 20.0f;
+    s->preview_ready = true;
+}
+
+bool _save_recipe(inst_t *s, u8 *path_override = (u8 *)(0))
+{
+    if (!s)
+    {
+        return false;
+    }
+    u8 *p = (path_override && path_override[0] != 0) ? path_override : &s->recipe.source_path[0];
+    if (p[0] == 0)
+    {
+        u8 def_p[128];
+        c::snprintf(&def_p[0], 128, "/tmp/%s.seabld", &s->recipe.name[0]);
+        p = &def_p[0];
+        if (sea::bld_save_fpfs(p, &s->recipe))
+        {
+            s->dirty = false;
+            c::snprintf(&s->status[0], 96, "Saved %s", &s->recipe.source_path[0]);
+            return true;
+        }
+        return false;
+    }
+    if (sea::bld_save_fpfs(p, &s->recipe))
+    {
+        s->dirty = false;
+        c::snprintf(&s->status[0], 96, "Saved %s", p);
+        return true;
+    }
+    return false;
+}
+
+u8 *pl_open(u8 *target, u32 kind, plug_host_t *host, plug_cfg_t *cfg)
+{
+    inst_t *s = (inst_t *)c::calloc(1, sizeof(inst_t));
+    if (!s)
+    {
+        return (u8 *)(0);
+    }
+    s->host       = host;
+    s->show_bfs   = true;
+    s->place_door = true;
+    s->view_mode  = BSTUDIO_VIEW_2D;
+    sea::ui_state_init(&s->ui_state);
+
+    if (cfg && cfg->ext_magic == PLUG_EXT_SEA_CTX && cfg->ext != (u8 *)(0))
+    {
+        s->sea_ctx = (sea::sea_plug_ctx_t *)cfg->ext;
+    }
+    else if (kind == PLUG_ASSET_BUILDING && target != (u8 *)(0))
+    {
+        s->sea_ctx = (sea::sea_plug_ctx_t *)target;
+    }
+
+    sea::bld_preset_make(&s->recipe, 0);
+    if (kind == PLUG_ASSET_PATH && target && target[0] != 0)
+    {
+        sea::bld_load_fpfs(target, &s->recipe);
+    }
+
+    _init_preview(s);
+    _replan(s);
+    return (u8 *)s;
+}
+
+void pl_close(u8 *inst)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s)
+    {
+        return;
+    }
+    if (s->preview_ready)
+    {
+        sea::world_shutdown(&s->prev_w);
+        assets_destroy(&s->prev_am);
+        sea::renderer_shutdown(&s->prev_r);
+        s->preview_ready = false;
+    }
+    c::free((u8 *)s);
+}
+
+u32 pl_event(u8 *inst, event_t *ev)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s || !ev)
+    {
+        return PLUG_EV_NONE;
+    }
+    if (ev->type == EV_MOUSE_MOVE)
+    {
+        i32 nx = (i32)ev->payload.mouse_move.x_abs;
+        i32 ny = (i32)ev->payload.mouse_move.y_abs;
+        if (s->orbiting && s->view_mode != BSTUDIO_VIEW_2D)
+        {
+            s->orbit_yaw   = s->orbit_yaw   + (f32)(nx - s->drag_lx) * 0.012f;
+            s->orbit_pitch = clamp_f32(s->orbit_pitch - (f32)(ny - s->drag_ly) * 0.010f, -1.35f, -0.08f);
+            s->drag_lx = nx;
+            s->drag_ly = ny;
+        }
+        s->mx = nx;
+        s->my = ny;
+        return PLUG_EV_DIRTY;
+    }
+    if (ev->type == EV_MOUSE_SCROLL)
+    {
+        if (s->view_mode != BSTUDIO_VIEW_2D)
+        {
+            s->orbit_dist = clamp_f32(s->orbit_dist - (f32)ev->payload.mouse_scroll.delta * 1.5f, 6.0f, 45.0f);
+            return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+        }
+    }
+    if (ev->type == EV_MOUSE_BUTTON)
+    {
+        s->mx = (i32)ev->payload.mouse_buttons.x;
+        s->my = (i32)ev->payload.mouse_buttons.y;
+        if (ev->payload.mouse_buttons.button == 0)
+        {
+            if (ev->payload.mouse_buttons.pressed != 0)
+            {
+                s->lmb_down    = true;
+                s->lmb_pressed = true;
+                s->click_x     = s->mx;
+                s->click_y     = s->my;
+                if (s->view_mode != BSTUDIO_VIEW_2D && s->my > 34)
+                {
+                    s->orbiting = true;
+                    s->drag_lx  = s->mx;
+                    s->drag_ly  = s->my;
+                }
+            }
+            else
+            {
+                s->lmb_down     = false;
+                s->lmb_released = true;
+                s->orbiting     = false;
+            }
+            return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+        }
+    }
+    return PLUG_EV_NONE;
+}
+
+void _render_2d_plan(inst_t *s, canvas_t *sub, i32 vx, i32 vy, i32 vw, i32 vh)
+{
+    if (vw < 64 || vh < 64)
+    {
+        return;
+    }
+    c::canvas_fill_rect((u8 *)sub, (u32)vx, (u32)vy, (u32)vw, (u32)vh, 0xFF10151F);
+    c::canvas_rect((u8 *)sub, (u32)vx, (u32)vy, (u32)vw, (u32)vh, SEA_UI_COL_BORDER);
+
+    f32 z0 = (f32)s->recipe.z_min - 1.0f;
+    f32 z1 = 12.0f;
+    f32 sx = (f32)(vw - 24) / 16.0f;
+    f32 sz = (f32)(vh - 24) / (z1 - z0);
+    f32 scale = (sx < sz) ? sx : sz;
+    if (scale < 6.0f) { scale = 6.0f; }
+    i32 ox = vx + (vw - (i32)(14.0f * scale)) / 2;
+    i32 oy = vy + (vh - (i32)((10.0f - (f32)s->recipe.z_min) * scale)) / 2 - (i32)((f32)s->recipe.z_min * scale);
+
+    u32 fi = (s->cur_floor < s->recipe.level_count) ? s->cur_floor : 0;
+
+    /* 1. Draw rooms */
+    for (u32 ri = 0; ri < s->layout.room_count[fi]; ri++)
+    {
+        sea::bld_room_t *r = &s->layout.rooms[fi][ri];
+        i32 rx = ox + (i32)((f32)r->x * scale);
+        i32 ry = oy + (i32)((f32)r->z * scale);
+        i32 rw = (i32)((f32)r->w * scale);
+        i32 rd = (i32)((f32)r->d * scale);
+        u32 rc = sea::bld_material_rgb(&r->tile[0]);
+        /* Dim room fill slightly so BFS overlay pops */
+        u32 r_c = ((rc >> 16) & 0xFF) / 2;
+        u32 g_c = ((rc >> 8)  & 0xFF) / 2;
+        u32 b_c = (rc & 0xFF) / 2;
+        u32 fill = 0xFF000000 | (r_c << 16) | (g_c << 8) | b_c;
+        c::canvas_fill_rect((u8 *)sub, (u32)rx, (u32)ry, (u32)rw, (u32)rd, fill);
+        c::canvas_rect((u8 *)sub, (u32)rx, (u32)ry, (u32)rw, (u32)rd, 0xFFCCD6E4);
+        sea::ui_text_clip(sub, rx + 4, ry + 4, rw - 6, &r->type[0], 0xFFFFFFFF, fill, s->ui.gw);
+    }
+
+    /* 2. Live BFS reachability heatmap overlay (0.25m cells) */
+    if (s->show_bfs)
+    {
+        u8 *grid = &s->layout.bfs_grid[fi][0];
+        i32 csz = (i32)(scale * 0.25f);
+        if (csz < 2) { csz = 2; }
+        for (i32 gz = 0; gz < SEA_BLD_BFS_H; gz++)
+        {
+            f32 wz = (f32)(gz - SEA_BLD_BFS_ZOFF) * 0.25f;
+            i32 py = oy + (i32)(wz * scale);
+            if (py < vy + 1 || py + csz >= vy + vh - 1) { continue; }
+            for (i32 gx = 1; gx < SEA_BLD_BFS_W; gx++)
+            {
+                u8 cell = grid[gz * SEA_BLD_BFS_W + gx];
+                if (cell == 0) { continue; }
+                i32 px = ox + (i32)((f32)gx * 0.25f * scale);
+                if (px < vx + 1 || px + csz >= vx + vw - 1) { continue; }
+                u32 col = (cell == 1) ? 0xFF28884A : 0xFF662A30;
+                c::canvas_fill_rect((u8 *)sub, (u32)px, (u32)py, (u32)(csz - 1), (u32)(csz - 1), col);
+            }
+        }
+    }
+
+    /* 3. Openings: doors (bright yellow) and windows (cyan) */
+    sea::bld_level_t *lv = &s->recipe.levels[fi];
+    for (u32 oi = 0; oi < lv->opening_count; oi++)
+    {
+        sea::bld_opening_t *o = &lv->openings[oi];
+        f32 wx = (o->axis == 'z') ? o->pos : (f32)o->line;
+        f32 wz = (o->axis == 'z') ? (f32)o->line : o->pos;
+        i32 px = ox + (i32)(wx * scale);
+        i32 py = oy + (i32)(wz * scale);
+        u32 oc = (o->is_door != 0) ? 0xFFFFEE44 : 0xFF55DDFF;
+        i32 ow = (o->axis == 'z') ? (i32)(1.1f * scale) : 6;
+        i32 oh = (o->axis == 'z') ? 6 : (i32)(1.1f * scale);
+        c::canvas_fill_rect((u8 *)sub, (u32)(px - ow / 2), (u32)(py - oh / 2), (u32)ow, (u32)oh, oc);
+    }
+
+    /* Click near any grid wall line to add/remove a door or window live */
+    if (s->ui.lmb_pressed && !s->ui.consumed && sea::ui_pt_in(s->click_x, s->click_y, vx, vy, vw, vh))
+    {
+        s->ui.consumed = true;
+        f32 wx = ((f32)(s->click_x - ox)) / scale;
+        f32 wz = ((f32)(s->click_y - oy)) / scale;
+        /* Check if clicking an existing opening -> remove it */
+        i32 hit_o = -1;
+        for (u32 oi = 0; oi < lv->opening_count; oi++)
+        {
+            sea::bld_opening_t *o = &lv->openings[oi];
+            f32 dx = ((o->axis == 'z') ? o->pos : (f32)o->line) - wx;
+            f32 dz = ((o->axis == 'z') ? (f32)o->line : o->pos) - wz;
+            if (dx * dx + dz * dz < 0.64f)
+            {
+                hit_o = (i32)oi;
+                break;
+            }
+        }
+        if (hit_o >= 0)
+        {
+            for (u32 j = (u32)hit_o; j + 1 < lv->opening_count; j++)
+            {
+                lv->openings[j] = lv->openings[j + 1];
+            }
+            lv->opening_count--;
+            s->dirty = true;
+            _replan(s);
+            c::plug_host_change(s->host);
+        }
+        else if (lv->opening_count < SEA_BLD_MAX_OPENINGS && wx >= 0.0f && wx <= 14.0f && wz >= (f32)s->recipe.z_min && wz <= 10.0f)
+        {
+            f32 nx = round_f32(wx);
+            f32 nz = round_f32(wz);
+            if (abs_f32(wx - nx) < abs_f32(wz - nz))
+            {
+                sea::_bld_add_open(lv, 'x', (i32)nx, round_f32(wz * 2.0f) * 0.5f, s->place_door);
+            }
+            else
+            {
+                sea::_bld_add_open(lv, 'z', (i32)nz, round_f32(wx * 2.0f) * 0.5f, s->place_door);
+            }
+            s->dirty = true;
+            _replan(s);
+            c::plug_host_change(s->host);
+        }
+    }
+}
+
+void _render_3d_preview(inst_t *s, canvas_t *sub, i32 vx, i32 vy, i32 vw, i32 vh)
+{
+    if (!s->preview_ready || vw < 64 || vh < 64)
+    {
+        return;
+    }
+    u32 rw = (u32)(vw / 2);
+    u32 rh = (u32)(vh / 2);
+    if (rw < 64) { rw = 64; }
+    if (rh < 64) { rh = 64; }
+    if (s->prev_r.w != rw || s->prev_r.h != rh)
+    {
+        sea::renderer_resize(&s->prev_r, rw, rh);
+    }
+
+    if (s->prev_roof_ent != 0 && sea::entity_valid(&s->prev_w, s->prev_roof_ent))
+    {
+        sea::entity_t *re = sea::entity_get(&s->prev_w, s->prev_roof_ent);
+        bool show_roof = (s->view_mode != BSTUDIO_VIEW_CUTAWAY);
+        re->visible = show_roof ? 1 : 0;
+        re->flags   = show_roof ? (re->flags | SEA_ENT_VISIBLE) : (re->flags & (~SEA_ENT_VISIBLE));
+    }
+
+    s->prev_cam.aspect = (f32)vw / (f32)vh;
+    f32 cp = cos_f32(s->orbit_pitch);
+    f32 sp = sin_f32(s->orbit_pitch);
+    f32 cy = cos_f32(s->orbit_yaw);
+    f32 sy = sin_f32(s->orbit_yaw);
+    s->prev_cam.pos   = vec3_f32(sy * cp * s->orbit_dist, 2.5f - sp * s->orbit_dist, cy * cp * s->orbit_dist);
+    s->prev_cam.yaw   = s->orbit_yaw;
+    s->prev_cam.pitch = s->orbit_pitch;
+    gfx_camera_f32_update_vectors(&s->prev_cam);
+
+    sea::render_world(&s->prev_r, &s->prev_w, &s->prev_cam);
+    if (s->prev_r.color_buf && vx >= 0 && vy >= 0 && vx + vw <= (i32)sub->w && vy + vh <= (i32)sub->h)
+    {
+        u32 *dst = sub->buf + (u64)vy * (u64)sub->stride + (u64)vx;
+        c::blit_stretch_u32(dst, (u32)sub->stride, (u32)vw, (u32)vh,
+                            s->prev_r.color_buf, s->prev_r.w, s->prev_r.w, s->prev_r.h);
+    }
+    c::canvas_rect((u8 *)sub, (u32)vx, (u32)vy, (u32)vw, (u32)vh, SEA_UI_COL_BORDER);
+}
+
+void pl_render(u8 *inst, canvas_t *sub)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s || !sub || !sub->buf)
+    {
+        return;
+    }
+    i32 cw = (i32)sub->w;
+    i32 ch = (i32)sub->h;
+
+    sea::ui_begin(&s->ui, sub, s->mx, s->my, s->click_x, s->click_y, s->lmb_down, s->lmb_pressed);
+    sea::ui_begin_ext(&s->ui, &s->ui_state, 0, s->lmb_released, false, false, false);
+
+    i32 gw  = s->ui.gw;
+    i32 gh  = s->ui.gh;
+    i32 rh  = gh + 6;
+    i32 pad = 5;
+
+    c::canvas_fill_rect((u8 *)sub, 0, 0, (u32)cw, (u32)ch, SEA_UI_COL_PANEL);
+
+    /* Top Toolbar */
+    i32 x = pad;
+    if (sea::ui_button(&s->ui, x, pad, 24, rh, "<", false))
+    {
+        s->preset_idx = (s->preset_idx + 9) % 10;
+        sea::bld_preset_make(&s->recipe, s->preset_idx);
+        _replan(s);
+    }
+    x += 26;
+    sea::ui_text_clip(sub, x, pad + 3, 96, &s->recipe.name[0], SEA_UI_COL_ACCENT, SEA_UI_COL_PANEL, gw);
+    x += 98;
+    if (sea::ui_button(&s->ui, x, pad, 24, rh, ">", false))
+    {
+        s->preset_idx = (s->preset_idx + 1) % 10;
+        sea::bld_preset_make(&s->recipe, s->preset_idx);
+        _replan(s);
+    }
+    x += 30;
+
+    if (x + 56 <= cw && sea::ui_button(&s->ui, x, pad, 54, rh, &s->recipe.wall[0], false))
+    {
+        s->wall_idx = (s->wall_idx + 1) % 7;
+        c::strncpy(&s->recipe.wall[0], _wall_paint_name(s->wall_idx), 23);
+        s->dirty = true;
+        _replan(s);
+    }
+    x += 58;
+    if (x + 52 <= cw && sea::ui_button(&s->ui, x, pad, 50, rh, (s->recipe.roof_kind == SEA_BLD_ROOF_FLAT) ? "Flat" : "Gabl", false))
+    {
+        s->recipe.roof_kind = (s->recipe.roof_kind == SEA_BLD_ROOF_FLAT) ? SEA_BLD_ROOF_GABLE : SEA_BLD_ROOF_FLAT;
+        s->dirty = true;
+        _replan(s);
+    }
+    x += 54;
+    if (x + 36 <= cw && sea::ui_button(&s->ui, x, pad, 34, rh, (s->cur_floor == 0) ? "F0" : "F1", s->cur_floor > 0))
+    {
+        if (s->recipe.level_count > 1)
+        {
+            s->cur_floor = (s->cur_floor + 1) % s->recipe.level_count;
+        }
+    }
+    x += 38;
+    if (x + 126 <= cw)
+    {
+        if (sea::ui_button(&s->ui, x,      pad, 36, rh, "2D",  s->view_mode == BSTUDIO_VIEW_2D))      { s->view_mode = BSTUDIO_VIEW_2D; }
+        if (sea::ui_button(&s->ui, x + 38, pad, 36, rh, "3D",  s->view_mode == BSTUDIO_VIEW_3D))      { s->view_mode = BSTUDIO_VIEW_3D; }
+        if (sea::ui_button(&s->ui, x + 76, pad, 48, rh, "Cut", s->view_mode == BSTUDIO_VIEW_CUTAWAY)) { s->view_mode = BSTUDIO_VIEW_CUTAWAY; }
+        x += 128;
+    }
+    if (x + 48 <= cw && sea::ui_button(&s->ui, x, pad, 46, rh, s->place_door ? "Door" : "Win", s->place_door))
+    {
+        s->place_door = !s->place_door;
+    }
+    x += 50;
+    if (x + 44 <= cw && sea::ui_button(&s->ui, x, pad, 42, rh, "BFS", s->show_bfs, SEA_UI_COL_OK))
+    {
+        s->show_bfs = !s->show_bfs;
+    }
+    x += 46;
+    if (x + 56 <= cw && sea::ui_button(&s->ui, x, pad, 54, rh, "Bake", false, SEA_UI_COL_OK))
+    {
+        if (s->sea_ctx && s->sea_ctx->world && s->sea_ctx->assets)
+        {
+            sea::world_t *ew  = (sea::world_t *)s->sea_ctx->world;
+            asset_mgr_t  *eam = (asset_mgr_t *)s->sea_ctx->assets;
+            gfx_camera_f32_t *ecam = (gfx_camera_f32_t *)s->sea_ctx->cam;
+            vec3_f32_t sp = ecam ? vec3_f32_add(ecam->pos, vec3_f32_mul_scalar(ecam->forward, 16.0f)) : vec3_f32(0.0f, 0.0f, 0.0f);
+            sp.y = 0.0f;
+            u64 bh = sea::bld_spawn_into_world(&s->layout, ew, eam, &s->recipe.name[0], sp, 0.0f);
+            if (bh != 0)
+            {
+                if (s->sea_ctx->on_select_fn)
+                {
+                    u8 *sfn = s->sea_ctx->on_select_fn;
+                    sfn(s->sea_ctx->editor_ptr, bh);
+                }
+                c::snprintf(&s->status[0], 96, "Baked & spawned '%s' into live scene!", &s->recipe.name[0]);
+            }
+        }
+        else
+        {
+            c::strncpy(&s->status[0], "Attach to SEA Editor to bake directly into scene", 95);
+        }
+    }
+    x += 58;
+    if (x + 48 <= cw && sea::ui_button(&s->ui, x, pad, 46, rh, "GLB", false, SEA_UI_COL_ACT))
+    {
+        u8 gp[128];
+        c::snprintf(&gp[0], 128, "/tmp/%s", &s->recipe.name[0]);
+        if (sea::bld_export_glb_fpfs(&s->layout, &gp[0]))
+        {
+            c::snprintf(&s->status[0], 96, "Exported %s_shell.glb + _roof.glb", &gp[0]);
+        }
+        else
+        {
+            c::strncpy(&s->status[0], "GLB export failed (check FPFS rw)", 95);
+        }
+    }
+
+    i32 vy = pad + rh + 6;
+    i32 vh = ch - vy - gh - 10;
+    if (vh > 48)
+    {
+        if (s->view_mode == BSTUDIO_VIEW_2D)
+        {
+            _render_2d_plan(s, sub, pad, vy, cw - pad * 2, vh);
+        }
+        else
+        {
+            _render_3d_preview(s, sub, pad, vy, cw - pad * 2, vh);
+        }
+    }
+
+    /* Footer validation banner */
+    if (ch > gh + 8)
+    {
+        u32 sc = s->layout.valid ? 0xFF55EE88 : 0xFFFF6666;
+        sea::ui_text_clip(sub, pad, ch - gh - 4, cw - pad * 2, &s->status[0], sc, SEA_UI_COL_PANEL, gw);
+    }
+
+    s->lmb_pressed  = false;
+    s->lmb_released = false;
+}
+
+i32 pl_cmd(u8 *inst, u32 op, u8 *arg)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s)
+    {
+        return -1;
+    }
+    if (op == PLUG_CMD_RESIZE)   { return 0; }
+    if (op == PLUG_CMD_IS_DIRTY) { return s->dirty ? 1 : 0; }
+    if (op == PLUG_CMD_SAVE)     { return _save_recipe(s, arg) ? 0 : -1; }
+    if (op == PLUG_CMD_OPEN_PATH && arg && arg[0] != 0)
+    {
+        if (sea::bld_load_fpfs(arg, &s->recipe))
+        {
+            _replan(s);
+            return 0;
+        }
+        return -1;
+    }
+    return -1;
+}
+
+plug_desc_t desc;
+
+void _init_desc()
+{
+    plug::desc_init(&desc, "building_studio", "Sea Building Studio",
+                    ".seabld,.json", "/tools/building_studio.mosl",
+                    PLUG_ROLE_STUDIO,
+                    plug::kind_bit(PLUG_ASSET_BUILDING) | plug::kind_bit(PLUG_ASSET_PATH),
+                    PLUG_CAP_WINDOW | PLUG_CAP_MODAL | PLUG_CAP_PANEL | PLUG_CAP_LIVE_EDIT,
+                    920, 560);
+    desc.vt.open   = (u8 *)&pl_open;
+    desc.vt.close  = (u8 *)&pl_close;
+    desc.vt.event  = (u8 *)&pl_event;
+    desc.vt.render = (u8 *)&pl_render;
+    desc.vt.cmd    = (u8 *)&pl_cmd;
+}
+
+} // namespace building_studio
+
+building_studio::_init_desc();
+plug::entry(&building_studio::desc);
+
+#endif

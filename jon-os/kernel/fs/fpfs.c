@@ -16,6 +16,52 @@
 
 #define FPFS_MAX_RECURSE_DEPTH  16  /* bound recursive directory/tag scans */
 #define FPFS_MOVE_JOURNAL_MAGIC 0x4D4F5645U
+#define FPFS_IO_BATCH_SECS      64U /* 32 KiB per storage request (matches USB MSC DMA) */
+#define FPFS_DIR_CACHE_SLOTS    128U /* 64 KiB static BSS read-only dir sector LRU cache */
+#define FPFS_DIR_PREFETCH_SECS  32U  /* 16 KiB static BSS prefetch buffer for dir reads */
+
+typedef struct {
+    uint32_t valid;
+    uint32_t gen;
+    uint32_t lba;
+    uint64_t stamp;
+    uint8_t  data[FPFS_SECTOR_SIZE];
+} fpfs_dir_cache_slot_t;
+
+static fpfs_dir_cache_slot_t g_dir_cache[FPFS_DIR_CACHE_SLOTS];
+static uint64_t              g_dir_cache_clock = 0;
+static volatile uint32_t     g_dir_cache_wseq  = 0;
+static yield_lock_t          g_dir_cache_lock;
+static uint8_t               g_dir_batch_buf[FPFS_DIR_PREFETCH_SECS * FPFS_SECTOR_SIZE];
+static yield_lock_t          g_dir_batch_lock;
+
+static void fpfs_dir_cache_invalidate_all(void)
+{
+    yield_lock_acquire(&g_dir_cache_lock);
+    g_dir_cache_wseq++;
+    for (uint32_t i = 0; i < FPFS_DIR_CACHE_SLOTS; i++)
+    {
+        g_dir_cache[i].valid = 0;
+    }
+    yield_lock_release(&g_dir_cache_lock);
+}
+
+static void fpfs_dir_cache_invalidate_range(uint32_t abs_start, uint32_t count)
+{
+    uint64_t end = (uint64_t)abs_start + count;
+    yield_lock_acquire(&g_dir_cache_lock);
+    g_dir_cache_wseq++;
+    for (uint32_t i = 0; i < FPFS_DIR_CACHE_SLOTS; i++)
+    {
+        if (g_dir_cache[i].valid &&
+            g_dir_cache[i].lba >= abs_start &&
+            (uint64_t)g_dir_cache[i].lba < end)
+        {
+            g_dir_cache[i].valid = 0;
+        }
+    }
+    yield_lock_release(&g_dir_cache_lock);
+}
 
 typedef struct __attribute__((packed)) {
     uint32_t magic;
@@ -44,6 +90,7 @@ static inline int stor_read(uint32_t lba, uint8_t count, void *buf)
 
 static inline int stor_write(uint32_t lba, uint8_t count, const void *buf)
 {
+    fpfs_dir_cache_invalidate_range(lba, count ? (uint32_t)count : 256U);
     return storage_write_sectors(lba, count, buf);   /* fenced to the mounted partition */
 }
 
@@ -70,6 +117,13 @@ void fpfs_writer_leave(int *outer)
 
 void fpfs_writer_abandon(task_t *owner)
 {
+    if (owner && g_fs.tx_owner == owner)
+    {
+        g_fs.tx_depth = 0;
+        g_fs.tx_bitmap_dirty = 0;
+        g_fs.tx_used_scope = 0;
+        g_fs.tx_owner = (0);
+    }
     if (owner && __atomic_compare_exchange_n(&writer, &owner, (0), 0,
                                              __ATOMIC_RELEASE, __ATOMIC_RELAXED))
     {
@@ -97,7 +151,12 @@ void fpfs_media_removed(void)
     g_fs.mounted = 0;
     fpfs_sync_read_only(1);
     g_fs.journal_pending = 0;
+    g_fs.tx_depth = 0;
+    g_fs.tx_bitmap_dirty = 0;
+    g_fs.tx_used_scope = 0;
+    g_fs.tx_owner = (0);
     mount_generation++;
+    fpfs_dir_cache_invalidate_all();
 }
 static heap_t *g_bitmap_heap;
 
@@ -228,6 +287,120 @@ static inline uint32_t abs_lba(uint32_t rel)
     return g_fs.part_lba + rel;
 }
 
+static int fpfs_dir_cache_lookup(uint32_t gen, uint32_t abs_target, void *out)
+{
+    yield_lock_acquire(&g_dir_cache_lock);
+    for (uint32_t i = 0; i < FPFS_DIR_CACHE_SLOTS; i++)
+    {
+        if (g_dir_cache[i].valid &&
+            g_dir_cache[i].gen == gen &&
+            g_dir_cache[i].lba == abs_target)
+        {
+            g_dir_cache[i].stamp = ++g_dir_cache_clock;
+            memcpy(out, g_dir_cache[i].data, FPFS_SECTOR_SIZE);
+            yield_lock_release(&g_dir_cache_lock);
+            return 1;
+        }
+    }
+    yield_lock_release(&g_dir_cache_lock);
+    return 0;
+}
+
+static void fpfs_dir_cache_insert(uint32_t gen, uint32_t wseq_before,
+                                  uint32_t abs_start, uint32_t count,
+                                  const uint8_t *buf)
+{
+    yield_lock_acquire(&g_dir_cache_lock);
+    if (!g_fs.mounted || mount_generation != gen || g_dir_cache_wseq != wseq_before)
+    {
+        yield_lock_release(&g_dir_cache_lock);
+        return;
+    }
+
+    for (uint32_t k = 0; k < count; k++)
+    {
+        uint32_t target_lba = abs_start + k;
+        uint32_t victim     = 0;
+        int      found      = -1;
+        uint64_t best_stamp = 0xFFFFFFFFFFFFFFFFULL;
+
+        for (uint32_t i = 0; i < FPFS_DIR_CACHE_SLOTS; i++)
+        {
+            if (g_dir_cache[i].valid &&
+                g_dir_cache[i].gen == gen &&
+                g_dir_cache[i].lba == target_lba)
+            {
+                found = (int)i;
+                break;
+            }
+            if (!g_dir_cache[i].valid)
+            {
+                victim = i;
+                best_stamp = 0;
+            }
+            else if (best_stamp > 0 && g_dir_cache[i].stamp < best_stamp)
+            {
+                best_stamp = g_dir_cache[i].stamp;
+                victim = i;
+            }
+        }
+
+        uint32_t idx = (found >= 0) ? (uint32_t)found : victim;
+        g_dir_cache[idx].valid = 1;
+        g_dir_cache[idx].gen   = gen;
+        g_dir_cache[idx].lba   = target_lba;
+        g_dir_cache[idx].stamp = ++g_dir_cache_clock;
+        memcpy(g_dir_cache[idx].data, buf + k * FPFS_SECTOR_SIZE, FPFS_SECTOR_SIZE);
+    }
+
+    yield_lock_release(&g_dir_cache_lock);
+}
+
+/* Read one sector of a directory region through the read-only LRU cache,
+ * batch-prefetching contiguous directory sectors on a miss. */
+static int fpfs_dir_read_sector(uint32_t dir_lba, uint32_t dir_secs,
+                                uint32_t sec_idx, void *out)
+{
+    if (!out || sec_idx >= dir_secs)
+    {
+        return -1;
+    }
+
+    uint32_t gen        = mount_generation;
+    uint32_t abs_target = abs_lba(dir_lba + sec_idx);
+    if (fpfs_dir_cache_lookup(gen, abs_target, out))
+    {
+        return 0;
+    }
+
+    uint32_t wseq  = g_dir_cache_wseq;
+    uint32_t chunk = dir_secs - sec_idx;
+    if (chunk > FPFS_DIR_PREFETCH_SECS)
+    {
+        chunk = FPFS_DIR_PREFETCH_SECS;
+    }
+
+    if (chunk <= 1U)
+    {
+        if (stor_read(abs_target, 1, out))
+        {
+            return -1;
+        }
+        fpfs_dir_cache_insert(gen, wseq, abs_target, 1U, (const uint8_t *)out);
+        return 0;
+    }
+
+    yield_lock_acquire(&g_dir_batch_lock);
+    int rc = stor_read(abs_target, (uint8_t)chunk, g_dir_batch_buf);
+    if (rc == 0)
+    {
+        memcpy(out, g_dir_batch_buf, FPFS_SECTOR_SIZE);
+        fpfs_dir_cache_insert(gen, wseq, abs_target, chunk, g_dir_batch_buf);
+    }
+    yield_lock_release(&g_dir_batch_lock);
+    return rc ? -1 : 0;
+}
+
 /* A writable directory must be an allocated directory reachable from root. */
 static inline int dir_region_ok(uint32_t dir_lba, uint32_t dir_secs)
 {
@@ -350,8 +523,175 @@ static int fpfs_rw_bitmap(int write)
 
 static int flush_bitmap(void)
 {
+    if (g_fs.tx_depth > 0 && g_fs.tx_owner == task_current())
+    {
+        g_fs.tx_bitmap_dirty = 1;
+        return 0;
+    }
     return fpfs_rw_bitmap(1);
 }
+
+/* ────────── chained directory extent helpers ────────── */
+
+static inline uint32_t fpfs_rd_le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] |
+           ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
+static inline void fpfs_wr_le32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xFFU);
+    p[1] = (uint8_t)((v >> 8) & 0xFFU);
+    p[2] = (uint8_t)((v >> 16) & 0xFFU);
+    p[3] = (uint8_t)((v >> 24) & 0xFFU);
+}
+
+/* Read next chained extent link from slot 0 reserved2[0..7] of an extent.
+ * Returns: 1 = valid next extent, 0 = end of chain, -1 = I/O or corrupt link. */
+static int fpfs_dir_next_extent(uint32_t cur_lba, uint32_t cur_secs,
+                                uint32_t *next_lba_out, uint32_t *next_secs_out)
+{
+    uint8_t sec0[FPFS_SECTOR_SIZE];
+    if (fpfs_dir_read_sector(cur_lba, cur_secs, 0, sec0))
+    {
+        return -1;
+    }
+    const fpfs_dirent_t *slot0 = (const fpfs_dirent_t *)sec0;
+    uint32_t nl = fpfs_rd_le32(&slot0->reserved2[0]);
+    uint32_t ns = fpfs_rd_le32(&slot0->reserved2[4]);
+    if (nl == 0U && ns == 0U)
+    {
+        *next_lba_out = 0U;
+        *next_secs_out = 0U;
+        return 0;
+    }
+    if (nl == 0U || ns == 0U || ns > 64U || !allocated_data_region(nl, ns))
+    {
+        return -1;
+    }
+    *next_lba_out = nl;
+    *next_secs_out = ns;
+    return 1;
+}
+
+static uint64_t fpfs_dir_total_slots(uint32_t dir_lba, uint32_t dir_secs)
+{
+    uint64_t total = 0;
+    uint32_t cur_lba = dir_lba;
+    uint32_t cur_secs = dir_secs;
+    for (uint32_t ext_n = 0; ext_n < FPFS_MAX_DIR_EXTENTS; ext_n++)
+    {
+        total += (uint64_t)cur_secs * FPFS_DIRENTS_PER_SEC;
+        uint32_t nl = 0, ns = 0;
+        int rc = fpfs_dir_next_extent(cur_lba, cur_secs, &nl, &ns);
+        if (rc <= 0)
+        {
+            break;
+        }
+        cur_lba = nl;
+        cur_secs = ns;
+    }
+    return total;
+}
+
+/* ────────── project-directory write scope helpers ────────── */
+
+typedef struct {
+    task_t   *task;
+    uint32_t  prev_save_mount;
+    int       active;
+} fpfs_scope_guard_t;
+
+static void fpfs_scope_guard_leave(fpfs_scope_guard_t *g)
+{
+    if (g && g->active && g->task)
+    {
+        g->task->save_mount = g->prev_save_mount;
+        g->active = 0;
+    }
+}
+
+static int fpfs_dir_in_project_scope(uint32_t dir_lba, uint32_t dir_secs)
+{
+    task_t *t = task_current();
+    if (!t || !g_fs.mounted || g_fs.journal_pending)
+    {
+        return 0;
+    }
+    if (!t->project_scope_mount || t->project_scope_mount != mount_generation)
+    {
+        return 0;
+    }
+    if (t->project_scope_dir_lba == g_fs.super.root_dir_lba ||
+        t->project_scope_dir_secs == 0U)
+    {
+        return 0;
+    }
+    if (dir_lba == t->project_scope_dir_lba &&
+        dir_secs == t->project_scope_dir_secs)
+    {
+        return 1;
+    }
+    uint32_t ancestors[FPFS_MAX_RECURSE_DEPTH];
+    return directory_tree_contains(t->project_scope_dir_lba,
+                                   t->project_scope_dir_secs,
+                                   dir_lba, dir_secs, 0, ancestors);
+}
+
+static fpfs_scope_guard_t fpfs_scope_guard_enter(uint32_t dir_lba, uint32_t dir_secs)
+{
+    fpfs_scope_guard_t g;
+    g.task = task_current();
+    g.prev_save_mount = 0;
+    g.active = 0;
+
+    if (g_fs.read_only && g.task && !g.task->save_mount &&
+        fpfs_dir_in_project_scope(dir_lba, dir_secs))
+    {
+        g.prev_save_mount = g.task->save_mount;
+        g.task->save_mount = mount_generation;
+        g.active = 1;
+        if (g_fs.tx_depth > 0 && g_fs.tx_owner == g.task)
+        {
+            g_fs.tx_used_scope = 1;
+        }
+    }
+    return g;
+}
+
+static fpfs_scope_guard_t fpfs_scope_guard_enter2(uint32_t dir_a_lba, uint32_t dir_a_secs,
+                                                  uint32_t dir_b_lba, uint32_t dir_b_secs)
+{
+    fpfs_scope_guard_t g;
+    g.task = task_current();
+    g.prev_save_mount = 0;
+    g.active = 0;
+
+    if (g_fs.read_only && g.task && !g.task->save_mount &&
+        fpfs_dir_in_project_scope(dir_a_lba, dir_a_secs) &&
+        fpfs_dir_in_project_scope(dir_b_lba, dir_b_secs))
+    {
+        g.prev_save_mount = g.task->save_mount;
+        g.task->save_mount = mount_generation;
+        g.active = 1;
+        if (g_fs.tx_depth > 0 && g_fs.tx_owner == g.task)
+        {
+            g_fs.tx_used_scope = 1;
+        }
+    }
+    return g;
+}
+
+#define FPFS_PROJECT_SCOPE(dlba, dsecs) \
+    fpfs_scope_guard_t fpfs_pscope __attribute__((cleanup(fpfs_scope_guard_leave))) = \
+        fpfs_scope_guard_enter((dlba), (dsecs))
+
+#define FPFS_PROJECT_SCOPE2(a_lba, a_secs, b_lba, b_secs) \
+    fpfs_scope_guard_t fpfs_pscope __attribute__((cleanup(fpfs_scope_guard_leave))) = \
+        fpfs_scope_guard_enter2((a_lba), (a_secs), (b_lba), (b_secs))
 
 /* ────────── bitmap operations ────────── */
 
@@ -383,56 +723,70 @@ static int directory_tree_contains(uint32_t dir_lba, uint32_t dir_secs,
     ancestors[depth] = dir_lba;
 
     uint8_t sec_buf[FPFS_SECTOR_SIZE];
+    uint32_t cur_lba = dir_lba;
+    uint32_t cur_secs = dir_secs;
 
-    for (uint32_t s = 0; s < dir_secs; s++)
+    for (uint32_t ext_n = 0; ext_n < FPFS_MAX_DIR_EXTENTS; ext_n++)
     {
-        if (stor_read(abs_lba(dir_lba + s), 1, sec_buf))
+        for (uint32_t s = 0; s < cur_secs; s++)
         {
-            return 0;
-        }
-
-        fpfs_dirent_t *ents = (fpfs_dirent_t *)sec_buf;
-        for (int i = 0; i < FPFS_DIRENTS_PER_SEC; i++)
-        {
-            fpfs_dirent_t *ent = &ents[i];
-            if (!dirent_is_live(ent) ||
-                !(ent->flags & FPFS_FLAG_DIR) ||
-                (ent->name[0] == '.' && ent->name[1] == '.' && ent->name[2] == '\0') ||
-                !dir_size_valid(ent->size))
+            if (fpfs_dir_read_sector(cur_lba, cur_secs, s, sec_buf))
             {
-                continue;
+                return 0;
             }
 
-            uint32_t child_secs = ent->size / FPFS_SECTOR_SIZE;
-            if (!allocated_data_region(ent->start_lba, child_secs))
+            fpfs_dirent_t *ents = (fpfs_dirent_t *)sec_buf;
+            for (int i = 0; i < FPFS_DIRENTS_PER_SEC; i++)
             {
-                continue;
-            }
-
-            if (ent->start_lba == target_lba && child_secs == target_secs)
-            {
-                return 1;
-            }
-            int cycle = 0;
-            for (int a = 0; a <= depth; a++)
-            {
-                if (ancestors[a] == ent->start_lba)
+                fpfs_dirent_t *ent = &ents[i];
+                if (!dirent_is_live(ent) ||
+                    !(ent->flags & FPFS_FLAG_DIR) ||
+                    (ent->name[0] == '.' && ent->name[1] == '.' && ent->name[2] == '\0') ||
+                    !dir_size_valid(ent->size))
                 {
-                    cycle = 1;
-                    break;
+                    continue;
+                }
+
+                uint32_t child_secs = ent->size / FPFS_SECTOR_SIZE;
+                if (!allocated_data_region(ent->start_lba, child_secs))
+                {
+                    continue;
+                }
+
+                if (ent->start_lba == target_lba && child_secs == target_secs)
+                {
+                    return 1;
+                }
+                int cycle = 0;
+                for (int a = 0; a <= depth; a++)
+                {
+                    if (ancestors[a] == ent->start_lba)
+                    {
+                        cycle = 1;
+                        break;
+                    }
+                }
+                if (cycle)
+                {
+                    continue;
+                }
+                if (directory_tree_contains(ent->start_lba, child_secs,
+                                            target_lba, target_secs, depth + 1,
+                                            ancestors))
+                {
+                    return 1;
                 }
             }
-            if (cycle)
-            {
-                continue;
-            }
-            if (directory_tree_contains(ent->start_lba, child_secs,
-                                        target_lba, target_secs, depth + 1,
-                                        ancestors))
-            {
-                return 1;
-            }
         }
+
+        uint32_t nl = 0, ns = 0;
+        int nrc = fpfs_dir_next_extent(cur_lba, cur_secs, &nl, &ns);
+        if (nrc <= 0)
+        {
+            break;
+        }
+        cur_lba = nl;
+        cur_secs = ns;
     }
     return 0;
 }
@@ -514,29 +868,52 @@ typedef enum {
     FPFS_SCAN_NON_DOT       /* any live entry other than "." and ".." */
 } fpfs_scan_mode_t;
 
-/* Slot read/write: 0 = ok, -1 = invalid slot or read error, -2 = write error. */
+/* Slot read/write across chained directory extents:
+ * 0 = ok, -1 = invalid slot or read error, -2 = write error. */
 static int fpfs_dirent_slot_io(uint32_t dir_lba, uint32_t dir_secs,
                                uint32_t slot, fpfs_dirent_t *ent, int write)
 {
-    if (!ent || slot >= (uint64_t)dir_secs * FPFS_DIRENTS_PER_SEC)
+    if (!ent)
     {
         return -1;
     }
-    uint8_t sector[FPFS_SECTOR_SIZE];
-    uint32_t sector_index = slot / FPFS_DIRENTS_PER_SEC;
-    uint32_t entry_index  = slot % FPFS_DIRENTS_PER_SEC;
-    if (stor_read(abs_lba(dir_lba + sector_index), 1, sector))
+
+    uint32_t cur_lba = dir_lba;
+    uint32_t cur_secs = dir_secs;
+    uint32_t rem_slot = slot;
+
+    for (uint32_t ext_n = 0; ext_n < FPFS_MAX_DIR_EXTENTS; ext_n++)
     {
-        return -1;
+        uint64_t ext_slots = (uint64_t)cur_secs * FPFS_DIRENTS_PER_SEC;
+        if ((uint64_t)rem_slot < ext_slots)
+        {
+            uint8_t sector[FPFS_SECTOR_SIZE];
+            uint32_t sector_index = rem_slot / FPFS_DIRENTS_PER_SEC;
+            uint32_t entry_index  = rem_slot % FPFS_DIRENTS_PER_SEC;
+            if (fpfs_dir_read_sector(cur_lba, cur_secs, sector_index, sector))
+            {
+                return -1;
+            }
+            fpfs_dirent_t *entries = (fpfs_dirent_t *)sector;
+            if (write)
+            {
+                entries[entry_index] = *ent;
+                return stor_write(abs_lba(cur_lba + sector_index), 1, sector) ? -2 : 0;
+            }
+            *ent = entries[entry_index];
+            return 0;
+        }
+        rem_slot -= (uint32_t)ext_slots;
+        uint32_t nl = 0, ns = 0;
+        int nrc = fpfs_dir_next_extent(cur_lba, cur_secs, &nl, &ns);
+        if (nrc <= 0)
+        {
+            return -1;
+        }
+        cur_lba = nl;
+        cur_secs = ns;
     }
-    fpfs_dirent_t *entries = (fpfs_dirent_t *)sector;
-    if (write)
-    {
-        entries[entry_index] = *ent;
-        return stor_write(abs_lba(dir_lba + sector_index), 1, sector) ? -2 : 0;
-    }
-    *ent = entries[entry_index];
-    return 0;
+    return -1;
 }
 
 static int fpfs_read_dirent_slot(uint32_t dir_lba, uint32_t dir_secs,
@@ -551,7 +928,7 @@ static int fpfs_write_dirent_slot(uint32_t dir_lba, uint32_t dir_secs,
     return fpfs_dirent_slot_io(dir_lba, dir_secs, slot, (fpfs_dirent_t *)ent, 1);
 }
 
-/* Scan a directory for the first slot matching 'mode'.
+/* Scan a directory (walking all chained extents) for the first slot matching 'mode'.
  * Returns: 0 = found, 1 = not found, -1 = bad args or I/O error. */
 static int fpfs_scan_dir_slot(uint32_t dir_lba, uint32_t dir_secs,
                               fpfs_scan_mode_t mode, const char *name,
@@ -562,44 +939,64 @@ static int fpfs_scan_dir_slot(uint32_t dir_lba, uint32_t dir_secs,
         return -1;
     }
     uint8_t sector[FPFS_SECTOR_SIZE];
-    for (uint32_t s = 0; s < dir_secs; s++)
+    uint32_t cur_lba = dir_lba;
+    uint32_t cur_secs = dir_secs;
+    uint32_t base_slot = 0;
+
+    for (uint32_t ext_n = 0; ext_n < FPFS_MAX_DIR_EXTENTS; ext_n++)
     {
-        if (stor_read(abs_lba(dir_lba + s), 1, sector))
+        for (uint32_t s = 0; s < cur_secs; s++)
+        {
+            if (fpfs_dir_read_sector(cur_lba, cur_secs, s, sector))
+            {
+                return -1;
+            }
+            fpfs_dirent_t *entries = (fpfs_dirent_t *)sector;
+            for (uint32_t i = 0; i < FPFS_DIRENTS_PER_SEC; i++)
+            {
+                int live = dirent_is_live(&entries[i]);
+                int match = 0;
+                if (mode == FPFS_SCAN_FREE)
+                {
+                    match = !live && !(entries[i].flags & FPFS_FLAG_EXT_HDR);
+                }
+                else if (mode == FPFS_SCAN_BY_NAME)
+                {
+                    match = live && strcmp(entries[i].name, name) == 0;
+                }
+                else
+                {
+                    match = live && strcmp(entries[i].name, ".") != 0 &&
+                            strcmp(entries[i].name, "..") != 0;
+                }
+
+                if (match)
+                {
+                    if (ent_out)
+                    {
+                        *ent_out = entries[i];
+                    }
+                    if (slot_out)
+                    {
+                        *slot_out = base_slot + s * FPFS_DIRENTS_PER_SEC + i;
+                    }
+                    return 0;
+                }
+            }
+        }
+        base_slot += cur_secs * FPFS_DIRENTS_PER_SEC;
+        uint32_t nl = 0, ns = 0;
+        int nrc = fpfs_dir_next_extent(cur_lba, cur_secs, &nl, &ns);
+        if (nrc < 0)
         {
             return -1;
         }
-        fpfs_dirent_t *entries = (fpfs_dirent_t *)sector;
-        for (uint32_t i = 0; i < FPFS_DIRENTS_PER_SEC; i++)
+        if (nrc == 0)
         {
-            int live = dirent_is_live(&entries[i]);
-            int match = 0;
-            if (mode == FPFS_SCAN_FREE)
-            {
-                match = !live;
-            }
-            else if (mode == FPFS_SCAN_BY_NAME)
-            {
-                match = live && strcmp(entries[i].name, name) == 0;
-            }
-            else
-            {
-                match = live && strcmp(entries[i].name, ".") != 0 &&
-                        strcmp(entries[i].name, "..") != 0;
-            }
-
-            if (match)
-            {
-                if (ent_out)
-                {
-                    *ent_out = entries[i];
-                }
-                if (slot_out)
-                {
-                    *slot_out = s * FPFS_DIRENTS_PER_SEC + i;
-                }
-                return 0;
-            }
+            break;
         }
+        cur_lba = nl;
+        cur_secs = ns;
     }
     return 1;
 }
@@ -643,8 +1040,8 @@ static int fpfs_recover_move_journal(void)
     if (journal.is_dir > 1 ||
         !dir_region_ok(journal.src_dir_lba, journal.src_dir_secs) ||
         !dir_region_ok(journal.dst_dir_lba, journal.dst_dir_secs) ||
-        journal.src_slot >= (uint64_t)journal.src_dir_secs * FPFS_DIRENTS_PER_SEC ||
-        journal.dst_slot >= (uint64_t)journal.dst_dir_secs * FPFS_DIRENTS_PER_SEC)
+        journal.src_slot >= fpfs_dir_total_slots(journal.src_dir_lba, journal.src_dir_secs) ||
+        journal.dst_slot >= fpfs_dir_total_slots(journal.dst_dir_lba, journal.dst_dir_secs))
     {
         g_fs.journal_pending = 1;
         return -1;
@@ -792,6 +1189,7 @@ int fpfs_init(void)
     g_fs.part_lba = FPFS_PARTITION_LBA;
     g_fs.mounted  = 0;
     g_fs.journal_pending = 0;
+    fpfs_dir_cache_invalidate_all();
     storage_set_write_window(0, 0);     /* disarm until the superblock validates */
     fpfs_sync_read_only(1);
 
@@ -853,6 +1251,7 @@ int fpfs_init(void)
     }
 
     mount_generation++;
+    fpfs_dir_cache_invalidate_all();
     g_fs.mounted = 1;
     storage_set_write_window(g_fs.part_lba, partition_sectors);
     fpfs_sync_read_only(1);
@@ -907,6 +1306,7 @@ int fpfs_select_storage(int index)
         }
         g_fs = *saved;
         g_bitmap_heap = old_bitmap_heap;
+        fpfs_dir_cache_invalidate_all();
         if (previous == index && mount_generation != saved_generation)
         {
             fpfs_media_removed();
@@ -960,9 +1360,111 @@ int fpfs_is_read_only(void)
     return !g_fs.mounted || g_fs.read_only;
 }
 
+int fpfs_tx_begin(void)
+{
+    if (!g_fs.mounted)
+    {
+        return -1;
+    }
+    task_t *me = task_current();
+    if (g_fs.tx_depth > 0 && g_fs.tx_owner != me)
+    {
+        return -1;
+    }
+    if (g_fs.tx_depth == 0)
+    {
+        g_fs.tx_owner = me;
+        g_fs.tx_bitmap_dirty = 0;
+        g_fs.tx_used_scope = 0;
+    }
+    g_fs.tx_depth++;
+    return 0;
+}
+
+int fpfs_tx_commit(void)
+{
+    if (!g_fs.mounted || g_fs.tx_depth <= 0 || g_fs.tx_owner != task_current())
+    {
+        return -1;
+    }
+    g_fs.tx_depth--;
+    if (g_fs.tx_depth > 0)
+    {
+        return 0;
+    }
+
+    int dirty = g_fs.tx_bitmap_dirty;
+    int used_scope = g_fs.tx_used_scope;
+    g_fs.tx_bitmap_dirty = 0;
+    g_fs.tx_used_scope = 0;
+    g_fs.tx_owner = (0);
+
+    if (!dirty)
+    {
+        return 0;
+    }
+
+    FPFS_WRITE_SCOPE();
+    task_t *me = task_current();
+    uint32_t prev_save = me ? me->save_mount : 0U;
+    int temp_scope = 0;
+    if (g_fs.read_only && used_scope && me && !me->save_mount &&
+        me->project_scope_mount == mount_generation && !g_fs.journal_pending)
+    {
+        me->save_mount = mount_generation;
+        temp_scope = 1;
+    }
+
+    int rc = fpfs_rw_bitmap(1);
+    if (temp_scope && me)
+    {
+        me->save_mount = prev_save;
+    }
+    return rc;
+}
+
+int fpfs_project_scope_enter(const char *dir_path)
+{
+    task_t *me = task_current();
+    if (!me || !g_fs.mounted || !dir_path || dir_path[0] != '/')
+    {
+        return -1;
+    }
+    fpfs_dirent_t ent;
+    if (fpfs_resolve_path(dir_path, 0, 0, &ent) != 0)
+    {
+        return -1;
+    }
+    if (!(ent.flags & FPFS_FLAG_DIR) || !dir_size_valid(ent.size))
+    {
+        return -1;
+    }
+    /* Never grant project write scope to root "/" or kernel.bin's directory. */
+    if (ent.start_lba == g_fs.super.root_dir_lba)
+    {
+        return -1;
+    }
+    me->project_scope_mount = mount_generation;
+    me->project_scope_dir_lba = ent.start_lba;
+    me->project_scope_dir_secs = ent.size / FPFS_SECTOR_SIZE;
+    return 0;
+}
+
+void fpfs_project_scope_leave(void)
+{
+    task_t *me = task_current();
+    if (!me)
+    {
+        return;
+    }
+    me->project_scope_mount = 0U;
+    me->project_scope_dir_lba = 0U;
+    me->project_scope_dir_secs = 0U;
+}
+
 /* ────────── directory operations ────────── */
 
-/* read all valid entries from a directory region. returns count found */
+/* read all valid entries from a directory region (walking all chained extents). */
 int fpfs_readdir(uint32_t dir_lba, uint32_t dir_secs, fpfs_dirent_t *out, int max_entries)
 {
     if (!dir_region_ok(dir_lba, dir_secs) || !out || max_entries < 0)
@@ -972,22 +1474,40 @@ int fpfs_readdir(uint32_t dir_lba, uint32_t dir_secs, fpfs_dirent_t *out, int ma
 
     uint8_t sec_buf[FPFS_SECTOR_SIZE];
     int found = 0;
+    uint32_t cur_lba = dir_lba;
+    uint32_t cur_secs = dir_secs;
 
-    for (uint32_t s = 0; s < dir_secs && found < max_entries; s++) 
+    for (uint32_t ext_n = 0; ext_n < FPFS_MAX_DIR_EXTENTS && found < max_entries; ext_n++)
     {
-        if (stor_read(abs_lba(dir_lba + s), 1, sec_buf))
+        for (uint32_t s = 0; s < cur_secs && found < max_entries; s++)
+        {
+            if (fpfs_dir_read_sector(cur_lba, cur_secs, s, sec_buf))
+            {
+                return -1;
+            }
+
+            fpfs_dirent_t *ents = (fpfs_dirent_t *)sec_buf;
+            for (int i = 0; i < FPFS_DIRENTS_PER_SEC && found < max_entries; i++)
+            {
+                if (dirent_is_live(&ents[i]))
+                {
+                    out[found++] = ents[i];
+                }
+            }
+        }
+
+        uint32_t nl = 0, ns = 0;
+        int nrc = fpfs_dir_next_extent(cur_lba, cur_secs, &nl, &ns);
+        if (nrc < 0)
         {
             return -1;
         }
-
-        fpfs_dirent_t *ents = (fpfs_dirent_t *)sec_buf;
-        for (int i = 0; i < FPFS_DIRENTS_PER_SEC && found < max_entries; i++)
+        if (nrc == 0)
         {
-            if (dirent_is_live(&ents[i]))
-            {
-                out[found++] = ents[i];
-            }
+            break;
         }
+        cur_lba = nl;
+        cur_secs = ns;
     }
     return found;
 }
@@ -1033,15 +1553,22 @@ int fpfs_read(const fpfs_dirent_t *ent, void *buf, uint32_t max_bytes)
     uint32_t remainder  = to_read % FPFS_SECTOR_SIZE;
     uint8_t *dst = (uint8_t *)buf;
 
-    /* read full sectors */
-    for (uint32_t s = 0; s < full_secs; s++) 
+    /* read full sectors in contiguous 64-sector (32 KiB) batches */
+    uint32_t s = 0;
+    while (s < full_secs)
     {
-        if (stor_read(abs_lba(ent->start_lba + s), 1, dst))
+        uint32_t chunk = full_secs - s;
+        if (chunk > FPFS_IO_BATCH_SECS)
+        {
+            chunk = FPFS_IO_BATCH_SECS;
+        }
+        if (stor_read(abs_lba(ent->start_lba + s), (uint8_t)chunk, dst))
         {
             return -1;
         }
 
-        dst += FPFS_SECTOR_SIZE;
+        dst += chunk * FPFS_SECTOR_SIZE;
+        s   += chunk;
     }
 
     /* read partial last sector */
@@ -1061,13 +1588,114 @@ int fpfs_read(const fpfs_dirent_t *ent, void *buf, uint32_t max_bytes)
 
 /* ────────── file create ────────── */
 
-/* add a dirent to the first free slot in a directory */
+/* Append a new chained directory extent without moving dir_lba.
+ * Returns 0 and sets *out_slot to the first free slot in the new extent. */
+static int fpfs_dir_grow(uint32_t dir_lba, uint32_t dir_secs, uint32_t *out_slot)
+{
+    if (!out_slot)
+    {
+        return -1;
+    }
+
+    uint32_t tail_lba = dir_lba;
+    uint32_t tail_secs = dir_secs;
+    uint32_t total_slots = 0;
+    uint32_t ext_n = 0;
+
+    for (;;)
+    {
+        total_slots += tail_secs * FPFS_DIRENTS_PER_SEC;
+        uint32_t nl = 0, ns = 0;
+        int nrc = fpfs_dir_next_extent(tail_lba, tail_secs, &nl, &ns);
+        if (nrc < 0)
+        {
+            return -1;
+        }
+        if (nrc == 0)
+        {
+            break;
+        }
+        ext_n++;
+        if (ext_n + 1U >= FPFS_MAX_DIR_EXTENTS)
+        {
+            return -1;
+        }
+        tail_lba = nl;
+        tail_secs = ns;
+    }
+
+    uint32_t new_secs = FPFS_DIR_EXT_SECS;
+    uint32_t new_lba = bm_alloc_contig(new_secs);
+    if (!new_lba)
+    {
+        return -1;
+    }
+
+    uint8_t sec_buf[FPFS_SECTOR_SIZE];
+    memset(sec_buf, 0, sizeof(sec_buf));
+    for (uint32_t s = 0; s < new_secs; s++)
+    {
+        if (s == 0)
+        {
+            fpfs_dirent_t *hdr = (fpfs_dirent_t *)sec_buf;
+            hdr->flags = FPFS_FLAG_EXT_HDR;
+            hdr->parent_lba = dir_lba;
+        }
+        else if (s == 1)
+        {
+            memset(sec_buf, 0, sizeof(fpfs_dirent_t));
+        }
+        if (stor_write(abs_lba(new_lba + s), 1, sec_buf))
+        {
+            bm_free(new_lba, new_secs);
+            return -1;
+        }
+    }
+
+    if (flush_bitmap())
+    {
+        bm_free(new_lba, new_secs);
+        flush_bitmap();
+        return -1;
+    }
+
+    uint8_t tail_sec0[FPFS_SECTOR_SIZE];
+    if (fpfs_dir_read_sector(tail_lba, tail_secs, 0, tail_sec0))
+    {
+        bm_free(new_lba, new_secs);
+        flush_bitmap();
+        return -1;
+    }
+
+    fpfs_dirent_t *tail_slot0 = (fpfs_dirent_t *)tail_sec0;
+    fpfs_wr_le32(&tail_slot0->reserved2[0], new_lba);
+    fpfs_wr_le32(&tail_slot0->reserved2[4], new_secs);
+
+    if (stor_write(abs_lba(tail_lba), 1, tail_sec0))
+    {
+        return -1;
+    }
+
+    /* Slot 0 of the newly linked extent holds FPFS_FLAG_EXT_HDR; slot 1 is free. */
+    *out_slot = total_slots + 1U;
+    return 0;
+}
+
+/* add a dirent to the first free slot in a directory (growing chain if full) */
 static int dir_add_entry(uint32_t dir_lba, uint32_t dir_secs, const fpfs_dirent_t *ent)
 {
     uint32_t slot = 0;
-    if (fpfs_find_free_slot(dir_lba, dir_secs, &slot) != 0)
+    int rc = fpfs_find_free_slot(dir_lba, dir_secs, &slot);
+    if (rc < 0)
     {
         return -1;
+    }
+    if (rc == 1)
+    {
+        if (fpfs_dir_grow(dir_lba, dir_secs, &slot) != 0)
+        {
+            return -1;
+        }
     }
     return fpfs_write_dirent_slot(dir_lba, dir_secs, slot, ent);
 }
@@ -1157,6 +1785,7 @@ int fpfs_create(uint32_t dir_lba, uint32_t dir_secs, const char *name, const voi
     {
         return -1;
     }
+    FPFS_PROJECT_SCOPE(dir_lba, dir_secs);
 
     /* check duplicate */
     if (fpfs_scan_dir_slot(dir_lba, dir_secs, FPFS_SCAN_BY_NAME, name, NULL, NULL) != 1)
@@ -1275,6 +1904,7 @@ int fpfs_mkdir(uint32_t dir_lba, uint32_t dir_secs, const char *name)
     {
         return -1;
     }
+    FPFS_PROJECT_SCOPE(dir_lba, dir_secs);
 
     if (fpfs_scan_dir_slot(dir_lba, dir_secs, FPFS_SCAN_BY_NAME, name, NULL, NULL) != 1)
     {
@@ -1449,45 +2079,59 @@ static int scan_by_tag(uint32_t dir_lba, uint32_t dir_secs, uint8_t tid, fpfs_di
     }
 
     uint8_t sec_buf[FPFS_SECTOR_SIZE];
+    uint32_t cur_lba = dir_lba;
+    uint32_t cur_secs = dir_secs;
 
-    for (uint32_t s = 0; s < dir_secs && found < max; s++) 
+    for (uint32_t ext_n = 0; ext_n < FPFS_MAX_DIR_EXTENTS && found < max; ext_n++)
     {
-        if (stor_read(abs_lba(dir_lba + s), 1, sec_buf))
+        for (uint32_t s = 0; s < cur_secs && found < max; s++)
         {
-            return found;
-        }
-
-        fpfs_dirent_t *ents = (fpfs_dirent_t *)sec_buf;
-        for (int i = 0; i < FPFS_DIRENTS_PER_SEC && found < max; i++)
-        {
-            if (!dirent_is_live(&ents[i]) ||
-                strcmp(ents[i].name, ".") == 0 ||
-                strcmp(ents[i].name, "..") == 0)
+            if (fpfs_dir_read_sector(cur_lba, cur_secs, s, sec_buf))
             {
-                continue;
+                return found;
             }
 
-            /* check tags */
-            for (int t = 0; t < ents[i].tag_count; t++)
+            fpfs_dirent_t *ents = (fpfs_dirent_t *)sec_buf;
+            for (int i = 0; i < FPFS_DIRENTS_PER_SEC && found < max; i++)
             {
-                if (ents[i].tags[t] == tid)
+                if (!dirent_is_live(&ents[i]) ||
+                    strcmp(ents[i].name, ".") == 0 ||
+                    strcmp(ents[i].name, "..") == 0)
                 {
-                    out[found++] = ents[i];
-                    break;
+                    continue;
+                }
+
+                /* check tags */
+                for (int t = 0; t < ents[i].tag_count; t++)
+                {
+                    if (ents[i].tags[t] == tid)
+                    {
+                        out[found++] = ents[i];
+                        break;
+                    }
+                }
+
+                /* recurse into subdirectories */
+                if ((ents[i].flags & FPFS_FLAG_DIR) && found < max &&
+                    dir_size_valid(ents[i].size))
+                {
+                    uint32_t sub_secs = ents[i].size / FPFS_SECTOR_SIZE;
+                    if (allocated_data_region(ents[i].start_lba, sub_secs))
+                    {
+                        found = scan_by_tag(ents[i].start_lba, sub_secs, tid, out, max, found, depth + 1);
+                    }
                 }
             }
-
-            /* recurse into subdirectories */
-            if ((ents[i].flags & FPFS_FLAG_DIR) && found < max &&
-                dir_size_valid(ents[i].size))
-            {
-                uint32_t sub_secs = ents[i].size / FPFS_SECTOR_SIZE;
-                if (allocated_data_region(ents[i].start_lba, sub_secs))
-                {
-                    found = scan_by_tag(ents[i].start_lba, sub_secs, tid, out, max, found, depth + 1);
-                }
-            }
         }
+
+        uint32_t nl = 0, ns = 0;
+        int nrc = fpfs_dir_next_extent(cur_lba, cur_secs, &nl, &ns);
+        if (nrc <= 0)
+        {
+            break;
+        }
+        cur_lba = nl;
+        cur_secs = ns;
     }
     return found;
 }
@@ -1723,6 +2367,7 @@ int fpfs_delete(uint32_t dir_lba, uint32_t dir_secs, const char *name)
     {
         return -1;
     }
+    FPFS_PROJECT_SCOPE(dir_lba, dir_secs);
 
     fpfs_dirent_t ent;
     uint32_t slot = 0;
@@ -1738,11 +2383,43 @@ int fpfs_delete(uint32_t dir_lba, uint32_t dir_secs, const char *name)
         return -1;
     }
 
+    uint32_t ext_lbas[FPFS_MAX_DIR_EXTENTS];
+    uint32_t ext_secs_arr[FPFS_MAX_DIR_EXTENTS];
+    uint32_t ext_cnt = 1U;
+    ext_lbas[0] = ent.start_lba;
+    ext_secs_arr[0] = nsecs;
+
     /* Refuse deleting non-empty directories to prevent orphaned files. */
-    if ((ent.flags & FPFS_FLAG_DIR) &&
-        fpfs_scan_dir_slot(ent.start_lba, nsecs, FPFS_SCAN_NON_DOT, NULL, NULL, NULL) != 1)
+    if (ent.flags & FPFS_FLAG_DIR)
     {
-        return -1;
+        if (fpfs_scan_dir_slot(ent.start_lba, nsecs, FPFS_SCAN_NON_DOT, NULL, NULL, NULL) != 1)
+        {
+            return -1;
+        }
+        uint32_t cl = ent.start_lba;
+        uint32_t cs = nsecs;
+        while (ext_cnt < FPFS_MAX_DIR_EXTENTS)
+        {
+            uint32_t nl = 0, ns = 0;
+            int nrc = fpfs_dir_next_extent(cl, cs, &nl, &ns);
+            if (nrc < 0)
+            {
+                return -1;
+            }
+            if (nrc == 0)
+            {
+                break;
+            }
+            if (kernel_extent(nl, ns))
+            {
+                return -1;
+            }
+            ext_lbas[ext_cnt] = nl;
+            ext_secs_arr[ext_cnt] = ns;
+            ext_cnt++;
+            cl = nl;
+            cs = ns;
+        }
     }
 
     /* mark deleted */
@@ -1753,7 +2430,10 @@ int fpfs_delete(uint32_t dir_lba, uint32_t dir_secs, const char *name)
         return -1;
     }
 
-    bm_free(ent.start_lba, nsecs);
+    for (uint32_t e = 0; e < ext_cnt; e++)
+    {
+        bm_free(ext_lbas[e], ext_secs_arr[e]);
+    }
     return flush_bitmap();
 }
 
@@ -1768,6 +2448,7 @@ int fpfs_rename(uint32_t dir_lba, uint32_t dir_secs, const char *old_name, const
     {
         return -1;
     }
+    FPFS_PROJECT_SCOPE(dir_lba, dir_secs);
 
     /* check new_name doesn't already exist */
     if (fpfs_scan_dir_slot(dir_lba, dir_secs, FPFS_SCAN_BY_NAME, new_name, NULL, NULL) != 1)
@@ -1799,6 +2480,7 @@ int fpfs_move(uint32_t src_dir_lba, uint32_t src_dir_secs,
     {
         return -1;
     }
+    FPFS_PROJECT_SCOPE2(src_dir_lba, src_dir_secs, dst_dir_lba, dst_dir_secs);
     if (src_dir_lba == dst_dir_lba && src_dir_secs == dst_dir_secs)
     {
         return fpfs_scan_dir_slot(src_dir_lba, src_dir_secs, FPFS_SCAN_BY_NAME,
@@ -1818,8 +2500,16 @@ int fpfs_move(uint32_t src_dir_lba, uint32_t src_dir_secs,
 
     /* check target dir doesn't already have this name */
     if (fpfs_scan_dir_slot(dst_dir_lba, dst_dir_secs, FPFS_SCAN_BY_NAME,
-                           name, NULL, NULL) != 1 ||
-        fpfs_find_free_slot(dst_dir_lba, dst_dir_secs, &dst_slot) != 0)
+                           name, NULL, NULL) != 1)
+    {
+        return -1;
+    }
+    int free_rc = fpfs_find_free_slot(dst_dir_lba, dst_dir_secs, &dst_slot);
+    if (free_rc < 0)
+    {
+        return -1;
+    }
+    if (free_rc == 1 && fpfs_dir_grow(dst_dir_lba, dst_dir_secs, &dst_slot) != 0)
     {
         return -1;
     }
@@ -1936,6 +2626,7 @@ int fpfs_write(uint32_t dir_lba, uint32_t dir_secs, const char *name,
     {
         return -1;
     }
+    FPFS_PROJECT_SCOPE(dir_lba, dir_secs);
 
     fpfs_dirent_t existing;
     uint32_t slot = 0;

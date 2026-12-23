@@ -15,6 +15,7 @@
 
 #include "/lib/c/all.mosl"
 #include "/lib/math.mosl"
+#include "/lib/json.mosl"
 #include "/lib/gfx/vec.mosl"
 #include "/lib/sea/sky.mosl"
 #include "/lib/sea/save_io.mosl"
@@ -483,6 +484,149 @@ bool radio_load_blob(kit_radio_t *rad, save_doc_t *doc, u8 *blob_name = "kit_rad
         rad->stations[i].active = ((rec.active_mask & ((u32)1 << i)) != 0) ? 1 : 0;
     }
     return true;
+}
+
+/* ---- Canonical JSON Load / Save ---- */
+
+//# Serialize radio configuration and all registered stations into json::writer_t.
+bool radio_stations_serialize_json(kit_radio_t *rad, json::writer_t *w)
+{
+    if (!rad || !w)
+    {
+        return false;
+    }
+    json::w_obj_begin(w);
+    json::w_kv_u64(w, "version", 1);
+    json::w_kv_u64(w, "default_band", (u64)rad->band);
+    json::w_kv_f32(w, "default_freq_khz", rad->freq_khz);
+    json::w_kv_f32(w, "drain_per_sec", rad->drain_per_sec);
+
+    json::w_key(w, "stations");
+    json::w_arr_begin(w);
+    for (u32 i = 0; i < rad->station_count; i++)
+    {
+        radio_station_t *st = &rad->stations[i];
+        json::w_obj_begin(w);
+        json::w_kv_u64(w, "id", (u64)st->id);
+        json::w_kv_u64(w, "band", (u64)st->band);
+        json::w_kv_bool(w, "has_bearing", st->has_bearing != 0);
+        json::w_kv_bool(w, "active", st->active != 0);
+        json::w_kv_f32(w, "freq_khz", st->freq_khz);
+        json::w_kv_f32(w, "bandwidth_khz", st->bandwidth_khz);
+        json::w_kv_f32(w, "min_filter_val", st->min_filter_val);
+        json::w_kv_f32(w, "max_filter_val", st->max_filter_val);
+        json::w_kv_u64(w, "hour_min", (u64)st->hour_min);
+        json::w_kv_u64(w, "hour_max", (u64)st->hour_max);
+        json::w_kv_vec3(w, "world_pos", st->world_pos.x, st->world_pos.y, st->world_pos.z);
+        json::w_kv_f32(w, "max_range", st->max_range);
+        json::w_kv_u64(w, "tag", (u64)st->tag);
+        json::w_kv_str(w, "label", &st->label[0]);
+        json::w_kv_str(w, "tts_text", &st->tts_text[0]);
+        json::w_obj_end(w);
+    }
+    json::w_arr_end(w);
+    json::w_obj_end(w);
+    return !w->oom;
+}
+
+//# Atomically save radio stations to FPFS as JSON.
+bool radio_stations_save_json_fpfs(kit_radio_t *rad, u8 *fpfs_path)
+{
+    json::writer_t w;
+    if (!json::w_init(&w, 4096, true))
+    {
+        return false;
+    }
+    bool ok = radio_stations_serialize_json(rad, &w) && json::w_save_fpfs(&w, fpfs_path);
+    json::w_free(&w);
+    return ok;
+}
+
+//# Load radio stations from JSON text into kit_radio_t.
+bool radio_stations_deserialize_json(kit_radio_t *rad, u8 *text, u32 len)
+{
+    if (!rad || !text || len < 2)
+    {
+        return false;
+    }
+    json::doc_t doc;
+    if (!json::parse(&doc, text, len))
+    {
+        return false;
+    }
+    i32 root = doc.root;
+    if (root < 0 || doc.nodes[root].type != JSON_OBJECT)
+    {
+        json::free(&doc);
+        return false;
+    }
+
+    radio_init(rad);
+    rad->band          = (u8)json::as_u32(&doc, json::obj_get(&doc, root, "default_band"), KIT_BAND_FM);
+    rad->freq_khz      = _radio_clamp_freq(rad->band, json::as_f32(&doc, json::obj_get(&doc, root, "default_freq_khz"), 94700.0f));
+    rad->drain_per_sec = json::as_f32(&doc, json::obj_get(&doc, root, "drain_per_sec"), 0.08f);
+
+    i32 ns = json::obj_get(&doc, root, "stations");
+    u32 scnt = json::arr_len(&doc, ns);
+    for (u32 i = 0; i < scnt && i < KIT_RADIO_MAX_STATIONS; i++)
+    {
+        i32 o = json::arr_get(&doc, ns, i);
+        radio_station_t st;
+        c::memset((u8 *)&st, 0, sizeof(radio_station_t));
+        st.id             = json::as_u32(&doc, json::obj_get(&doc, o, "id"), i + 1);
+        st.band           = (u8)json::as_u32(&doc, json::obj_get(&doc, o, "band"), KIT_BAND_FM);
+        st.has_bearing    = json::as_bool(&doc, json::obj_get(&doc, o, "has_bearing"), false) ? 1 : 0;
+        st.active         = json::as_bool(&doc, json::obj_get(&doc, o, "active"), true) ? 1 : 0;
+        st.freq_khz       = json::as_f32(&doc, json::obj_get(&doc, o, "freq_khz"), 94700.0f);
+        st.bandwidth_khz  = json::as_f32(&doc, json::obj_get(&doc, o, "bandwidth_khz"), 0.0f);
+        st.min_filter_val = json::as_f32(&doc, json::obj_get(&doc, o, "min_filter_val"), 0.0f);
+        st.max_filter_val = json::as_f32(&doc, json::obj_get(&doc, o, "max_filter_val"), 100.0f);
+        st.hour_min       = json::as_u32(&doc, json::obj_get(&doc, o, "hour_min"), 0);
+        st.hour_max       = json::as_u32(&doc, json::obj_get(&doc, o, "hour_max"), 23);
+        f32 pv[3];
+        pv[0] = 0.0f; pv[1] = 0.0f; pv[2] = 0.0f;
+        if (json::read_f32_arr(&doc, json::obj_get(&doc, o, "world_pos"), &pv[0], 3))
+        {
+            st.world_pos = vec3_f32(pv[0], pv[1], pv[2]);
+        }
+        st.max_range = json::as_f32(&doc, json::obj_get(&doc, o, "max_range"), 0.0f);
+        st.tag       = json::as_u32(&doc, json::obj_get(&doc, o, "tag"), 0);
+        json::copy_str(&doc, json::obj_get(&doc, o, "label"), &st.label[0], 32, "Station");
+        json::copy_str(&doc, json::obj_get(&doc, o, "tts_text"), &st.tts_text[0], 224, "");
+        radio_add_station(rad, &st);
+    }
+
+    json::free(&doc);
+    return true;
+}
+
+//# Load radio stations from a JSON file on FPFS.
+bool radio_stations_load_json_fpfs(kit_radio_t *rad, u8 *fpfs_path)
+{
+    if (!rad || !fpfs_path || fpfs_path[0] == 0)
+    {
+        return false;
+    }
+    fpfs_dirent_t ent;
+    if (c::fpfs_resolve_path(fpfs_path, 0, 0, (u8 *)&ent) < 0 || (ent.flags & FPFS_FLAG_DIR) != 0 || ent.size == 0)
+    {
+        return false;
+    }
+    u8 *buf = (u8 *)c::malloc((u64)ent.size + 1);
+    if (!buf)
+    {
+        return false;
+    }
+    i32 n = c::fpfs_read((u8 *)&ent, buf, ent.size);
+    if (n <= 0)
+    {
+        c::free(buf);
+        return false;
+    }
+    buf[n] = 0;
+    bool ok = radio_stations_deserialize_json(rad, buf, (u32)n);
+    c::free(buf);
+    return ok;
 }
 
 } // namespace sea

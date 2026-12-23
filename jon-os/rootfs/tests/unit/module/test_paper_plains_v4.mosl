@@ -1,0 +1,320 @@
+/*************************************************************************************//*
+/
+/  PAPER PLAINS -- V4 Biome Pack Integration Verification Suite
+/   - Verifies all 68 V4 runtime assets (48 GLBs, 12 PNGs, 8 WAVs) load cleanly while
+/     preserving every V1, V2, V3 & footstep count
+/   - Verifies all 10 baked V4 pp4 biome buildings (templates 24..33) load facades,
+/     stream passes 1..5 cleanly, enforce Crowbar lock on all 5 locked doors,
+/     hold boat_shed slipway open at spawn, spawn creek_cabin poem scrap, and grant
+/     overhead sky-beam cover
+/   - Verifies walkable pier deck, arched footbridge center clearance, nested 5-step
+/     ziggurat risers, open-under cantilever arch, and cutout double-sided cards
+/   - Verifies V4 biome ambience loop & one-shot mappings
+/   - Enforces strict 0 PMM + heap byte leaks across full lifecycle
+/
+*//*************************************************************************************/
+
+#include "/tests/unit/module/harness.mosl"
+#define PP_NO_AUTORUN
+#include "/projects/paper_plains/paper_plains.mosl"
+
+_mod_start("PP_V4_BIOMES");
+
+namespace test_pp_v4
+{
+
+void run_all()
+{
+    u64 free0   = 0;
+    u64 blocks0 = 0;
+    c::heap_stats(&free0, &blocks0);
+    u64 pmm0 = c::pmm_free_pages();
+    u64 mem0 = pmm0 * 4096 + free0;
+
+    /* 1. V4 Manifest Verification (all 48 GLBs, 12 PNGs, 8 WAVs; V1/V2/V3 preserved) */
+    _section("PP-V4.1: V4 MANIFEST ASSETS (48 GLB, 12 PNG, 8 WAV)");
+    asset_mgr_t am;
+    _check(assets_init(&am, 512, (aot_mixer_t *)(0)), "v4: assets_init succeeds");
+
+    pp::pp_assets_t pa;
+    pp::manifest_load(&am, &pa, true);
+    _check_eq((i64)pa.v4_meshes_loaded,      48, "v4: all 48 V4 biome .glb meshes loaded");
+    _check_eq((i64)pa.v4_tex_loaded,         12, "v4: all 12 V4 biome .png textures loaded");
+    _check_eq((i64)pa.v4_audio_loaded,        8, "v4: all 8 V4 biome .wav audio clips loaded");
+    _check_eq((i64)pa.meshes_loaded,         34, "v4: V1 .obj mesh count preserved (34)");
+    _check_eq((i64)pa.v2_meshes_loaded,      71, "v4: V2 .glb mesh count preserved (71 + 5 V3 upgrades)");
+    _check_eq((i64)pa.v3_meshes_loaded,      36, "v4: V3 .glb mesh count preserved (36)");
+    _check_eq((i64)pa.footstep_audio_loaded, 21, "v4: footstep audio count preserved (21)");
+    _check(pa.m_v4_creek_pier_module != pa.m_cube &&
+           pa.m_v4_creek_footbridge != pa.m_cube &&
+           pa.m_v4_plateau_ziggurat_slab != pa.m_cube &&
+           pa.m_v4_ranger_lookout_tower != pa.m_cube &&
+           pa.m_v4_plains_windmill != pa.m_lm_water_tower &&
+           pa.m_v4_hwy_gantry_sign != pa.m_hwy_sign &&
+           pa.m_v4_bus_stop_shelter != pa.m_cube &&
+           pa.m_v4_backyard_swingset != pa.m_cube,
+           "v4: representative props across all 7 biomes loaded real GLBs (no fallback)");
+
+    /* 2. All 10 Baked V4 pp4 Biome Buildings (templates 24..33) */
+    _section("PP-V4.2: ALL 10 BAKED V4 PP4 BUILDINGS, LOCKS & STREAMING");
+    sea::world_t w;
+    sea::world_init(&w);
+    sea::world_bind_assets(&w, &am);
+
+    pp::pp_world_t *pw = (pp::pp_world_t *)c::calloc(1, sizeof(pp::pp_world_t));
+    pp::world_init(pw, &w, &pa, PP_GENDER_GIRL, false);
+
+    pp::pp_juniper_t *jd = (pp::pp_juniper_t *)c::calloc(1, sizeof(pp::pp_juniper_t));
+    pp::juniper_init(jd);
+    _check(pp::juniper_ensure_records(jd, pw) && PP4_STREET_LOTS == 24 && PP4_LOTS == 34,
+           "v4_pp4: extended records.bin loads cleanly with 24 street + 10 V4 biome templates");
+
+    u32 facades_ok    = 0;
+    u32 streamed_ok   = 0;
+    u32 sky_cover_ok  = 0;
+    u32 locked_ok     = 0;
+    bool slipway_open = false;
+
+    for (u32 tpl = PP4_TPL_HUNTER_CABIN; tpl <= PP4_TPL_LAUNDROMAT; tpl++)
+    {
+        if (pp::pp4_facade(&am, tpl) != 0)
+        {
+            facades_ok++;
+        }
+
+        /* Pin a procedural test plot at Origin chunk (0, 0) safely away from Origin House */
+        vec3_f32_t torig = vec3_f32(-48.0f, 1.0f, -48.0f);
+        vec3_f32_t tctr  = vec3_f32(torig.x + 7.0f, torig.y + 0.5f, torig.z + 5.0f);
+        i32 pslot = pp::_ppw_register_proc_plot(pw, 0, 0, (u8)tpl, 0, PP_BIOME_PINES, torig);
+        bool up_ok = (pslot >= 0) && pp::juniper_update(jd, pw, &w, &am, tctr, 20);
+        if (up_ok && jd->proc[pslot].active != 0 && jd->proc[pslot].pass_done >= 5)
+        {
+            streamed_ok++;
+        }
+        if (pp::world_is_inside_house(pw, tctr) && pp::world_is_under_sky_cover(pw, tctr))
+        {
+            sky_cover_ok++;
+        }
+
+        /* Check Crowbar lock enforcement on the 5 locked V4 templates */
+        bool expect_lock = (tpl == PP4_TPL_HUNTER_CABIN || tpl == PP4_TPL_BOAT_SHED ||
+                            tpl == PP4_TPL_MONOLITH_PAVILION || tpl == PP4_TPL_HIGHWAY_GAS_STATION ||
+                            tpl == PP4_TPL_HARDWARE_STORE);
+        if (expect_lock && pslot >= 0)
+        {
+            bool found_pry = false;
+            pp::pp4_lot_t *ll = &jd->proc[pslot].lot;
+            for (u32 di = 2; di < PP_MAX_DOORS; di++)
+            {
+                if (pw->doors[di].active != 0 && pw->doors[di].chunk_cx == ll->cx &&
+                    pw->doors[di].chunk_cz == ll->cz && pw->doors[di].lock_kind == PP_DOOR_LOCK_PRY)
+                {
+                    bool pried = false;
+                    i32 bare = pp::world_toggle_door(pw, &w, (i32)di, (sea::audio3d_t *)(0), false, (sea::event_bus_t *)(0), &pried);
+                    i32 crow = pp::world_toggle_door(pw, &w, (i32)di, (sea::audio3d_t *)(0), true,  (sea::event_bus_t *)(0), &pried);
+                    if (bare == -1 && crow == 1 && pried)
+                    {
+                        found_pry = true;
+                    }
+                    break;
+                }
+            }
+            if (found_pry)
+            {
+                locked_ok++;
+            }
+        }
+
+        /* Check boat_shed slipway entry door spawns held open */
+        if (tpl == PP4_TPL_BOAT_SHED && pslot >= 0)
+        {
+            pp::pp4_lot_t *ll = &jd->proc[pslot].lot;
+            for (u32 di = 2; di < PP_MAX_DOORS; di++)
+            {
+                if (pw->doors[di].active != 0 && pw->doors[di].chunk_cx == ll->cx &&
+                    pw->doors[di].chunk_cz == ll->cz && pw->doors[di].kind == PP_DOOR_KIND_ENTRY &&
+                    pw->doors[di].open == 1)
+                {
+                    slipway_open = true;
+                    break;
+                }
+            }
+        }
+
+        /* Release test plot cleanly before cycling to next template */
+        if (pslot >= 0)
+        {
+            pp::_ppj_despawn_proc_inst(jd, pw, &w, (u32)pslot);
+            pw->proc_plots[pslot].active = 0;
+        }
+    }
+    _check_eq((i64)facades_ok,   10, "v4_pp4: all 10 V4 building street facade GLBs load cleanly");
+    _check_eq((i64)streamed_ok,  10, "v4_pp4: all 10 V4 buildings stream full 5 passes cleanly");
+    _check_eq((i64)sky_cover_ok, 10, "v4_pp4: all 10 V4 buildings register interior & sky-beam cover");
+    _check_eq((i64)locked_ok,     5, "v4_pp4: all 5 locked backroom doors block bare hands & pry with Crowbar");
+    _check(slipway_open, "v4_pp4: boat_shed slipway entrance spawns held open");
+
+    /* Verify creek_cabin lore_anchor spawns readable Creek Cabin Poem scrap */
+    sea::chunk_slot_t scrap_slot;
+    c::memset((u8 *)&scrap_slot, 0, sizeof(sea::chunk_slot_t));
+    sea::biome_chunk_arg_t carg;
+    c::memset((u8 *)&carg, 0, sizeof(sea::biome_chunk_arg_t));
+    carg.world = &w;
+    carg.mgr   = &pw->cm;
+    carg.slot  = &scrap_slot;
+    carg.cx    = 77;
+    carg.cz    = 77;
+    carg.biome_id = PP_BIOME_CREEK;
+    pp::_ppw_stamp_proc_building(&carg, pw, PP_BIOME_CREEK, PP_TPL_CREEK_CABIN, 0, 2480.0f, 2480.0f, vec3_f32(0.0f, 0.0f, 0.0f));
+    bool poem_found = false;
+    for (u32 si = 0; si < PP_MAX_HOUSE_SCRAPS; si++)
+    {
+        if (pw->scraps[si].active != 0 && pw->scraps[si].house_id == PP_SCRAP_CREEK_POEM_ID &&
+            pw->scraps[si].ent_h != 0)
+        {
+            poem_found = true;
+            break;
+        }
+    }
+    _check(poem_found, "v4_pp4: creek_cabin registers readable PP_SCRAP_CREEK_POEM_ID lore scrap");
+    for (u32 ei = 0; ei < scrap_slot.ent_count; ei++)
+    {
+        if (scrap_slot.ents[ei] != 0 && sea::entity_valid(&w, scrap_slot.ents[ei]))
+        {
+            sea::despawn(&w, scrap_slot.ents[ei]);
+        }
+    }
+    if (scrap_slot.ents)
+    {
+        c::free((u8 *)scrap_slot.ents);
+    }
+
+    /* 3. Walkable Piers, Bridges, Stepped Ziggurats, Open Arches & Cutout Cards */
+    _section("PP-V4.3: WALKABLE PIERS, BRIDGES, ZIGGURATS, ARCHES & CUTOUTS");
+    sea::chunk_slot_t col_slot;
+    c::memset((u8 *)&col_slot, 0, sizeof(sea::chunk_slot_t));
+
+    /* Pier deck at Y = PP_CREEK_WATER_Y - 0.65 + 1.009 = +0.109 m */
+    pp::_ppw_spawn_creek_pier_run(&w, &col_slot, &pa, vec3_f32(0.0f, 0.0f, 0.0f), 100.0f, 100.0f, 3);
+    /* Arched footbridge with clear center lane */
+    pp::_ppw_spawn_creek_footbridge(&w, &col_slot, &pa, &pw->ter, vec3_f32(0.0f, 0.0f, 0.0f), 140.0f, 100.0f);
+    /* 5-tier stepped walkable ziggurat */
+    pp::_ppw_spawn_ziggurat(&w, &col_slot, &pa, vec3_f32(180.0f, 0.0f, 100.0f));
+    /* Open-under cantilever arch */
+    pp::_ppw_spawn_open_frame(&w, &col_slot, pa.m_v4_pillar_cantilever_arch,
+                              vec3_f32(220.0f, 0.0f, 100.0f),
+                              3.05f, 1.80f, 1.35f, 8.6f, 8.2f, 7.5f, 1.2f, 2.0f, false);
+    /* Non-blocking cutout + double-sided lily & paper vortex cards */
+    u64 lily_h = pp::_ppw_visual_prop(&w, &col_slot, pa.m_v4_marsh_lily_cluster,
+                                      vec3_f32(100.0f, PP_CREEK_WATER_Y + 0.02f, 106.0f),
+                                      vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF, true);
+    u64 vort_h = pp::_ppw_visual_prop(&w, &col_slot, pa.m_v4_paper_vortex_card,
+                                      vec3_f32(220.0f, 0.1f, 106.0f),
+                                      vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF, true);
+    sea::phys_sync_world(&pw->pw, &w);
+
+    sea::ray_hit_t rh;
+    bool pier_hit = sea::raycast(&pw->pw, &w, vec3_f32(100.0f, 2.0f, 100.0f), vec3_f32(0.0f, -1.0f, 0.0f),
+                                 4.0f, SEA_LAYER_WORLD, false, &rh, 0);
+    bool pier_y_ok = pier_hit && abs_f32(rh.point.y - (PP_CREEK_WATER_Y - 0.65f + 1.009f)) < 0.05f;
+    sea::overlap_hit_t oh;
+    bool bridge_lane_clear = (sea::sphere_overlap(&pw->pw, &w, vec3_f32(140.0f, 1.6f, 100.0f), 0.35f,
+                                                  SEA_LAYER_WORLD, false, &oh, 1, 0) == 0);
+    bool zig_outer = sea::raycast(&pw->pw, &w, vec3_f32(183.7f, 3.0f, 100.0f), vec3_f32(0.0f, -1.0f, 0.0f),
+                                  4.0f, SEA_LAYER_WORLD, false, &rh, 0);
+    f32  zig_y0    = zig_outer ? rh.point.y : -1.0f;
+    bool zig_top   = sea::raycast(&pw->pw, &w, vec3_f32(180.0f, 3.0f, 100.0f), vec3_f32(0.0f, -1.0f, 0.0f),
+                                  4.0f, SEA_LAYER_WORLD, false, &rh, 0);
+    f32  zig_y4    = zig_top ? rh.point.y : -1.0f;
+    bool arch_open = (sea::sphere_overlap(&pw->pw, &w, vec3_f32(220.0f, 1.5f, 100.0f), 0.50f,
+                                          SEA_LAYER_WORLD, false, &oh, 1, 0) == 0);
+    sea::entity_t *le = sea::entity_get(&w, lily_h);
+    sea::entity_t *ve = sea::entity_get(&w, vort_h);
+    bool cutouts_ok = (le != (sea::entity_t *)(0) && le->blend_mode == SEA_BLEND_CUTOUT &&
+                       (le->mat_flags & SEA_MAT_F_DOUBLE_SIDED) != 0 && le->col_shape == SEA_COL_NONE &&
+                       ve != (sea::entity_t *)(0) && ve->blend_mode == SEA_BLEND_CUTOUT &&
+                       (ve->mat_flags & SEA_MAT_F_DOUBLE_SIDED) != 0 && ve->col_shape == SEA_COL_NONE);
+
+    _check(pier_y_ok, "v4_col: creek_pier_module walkable deck collider matches local Y=1.009");
+    _check(bridge_lane_clear, "v4_col: creek_footbridge keeps center lane clear for walking");
+    _check(zig_outer && zig_top && zig_y0 > 0.30f && zig_y0 < 0.42f && zig_y4 > 1.72f && zig_y4 < 1.88f,
+           "v4_col: plateau_ziggurat_slab uses 5 nested 0.35 m walkable risers (0.35 m outer -> 1.80 m cap)");
+    _check(arch_open, "v4_col: pillar_cantilever_arch stays open underneath between posts");
+    _check(cutouts_ok, "v4_col: marsh_lily_cluster & paper_vortex_card are non-blocking cutout double-sided");
+
+    for (u32 ei = 0; ei < col_slot.ent_count; ei++)
+    {
+        if (col_slot.ents[ei] != 0 && sea::entity_valid(&w, col_slot.ents[ei]))
+        {
+            sea::despawn(&w, col_slot.ents[ei]);
+        }
+    }
+    if (col_slot.ents)
+    {
+        c::free((u8 *)col_slot.ents);
+    }
+
+    /* 4. V4 Biome Ambience Loop & One-Shot Resolution */
+    _section("PP-V4.4: BIOME AMBIENCE LOOPS & ONE-SHOTS");
+    u8 *l_pine = pp::biome_ambience_loop_name(PP_BIOME_PINES, false);
+    u8 *l_crk  = pp::biome_ambience_loop_name(PP_BIOME_CREEK, false);
+    u8 *l_mon  = pp::biome_ambience_loop_name(PP_BIOME_ANOMALY_FLATS, false);
+    u8 *l_vor  = pp::biome_ambience_loop_name(PP_BIOME_ANOMALY_FLATS, true);
+    u8 *l_mall = pp::biome_ambience_loop_name(PP_BIOME_STRIP_MALL, false);
+    u8 *o_crk  = pp::biome_oneshot_name(PP_BIOME_CREEK);
+    u8 *o_pln  = pp::biome_oneshot_name(PP_BIOME_PLAINS);
+    u8 *o_hwy  = pp::biome_oneshot_name(PP_BIOME_HIGHWAY);
+    _check(c::strcmp(l_pine, "sfx_pine_wind_loop") == 0 && assets_id(&am, l_pine) != 0 &&
+           c::strcmp(l_crk,  "sfx_creek_water_loop") == 0 && assets_id(&am, l_crk) != 0 &&
+           c::strcmp(l_mon,  "sfx_monolith_hum_loop") == 0 && assets_id(&am, l_mon) != 0 &&
+           c::strcmp(l_vor,  "sfx_paper_vortex_loop") == 0 && assets_id(&am, l_vor) != 0 &&
+           c::strcmp(l_mall, "sfx_fluorescent_buzz_loop") == 0 && assets_id(&am, l_mall) != 0 &&
+           c::strcmp(o_crk,  "sfx_dock_creak") == 0 && assets_id(&am, o_crk) != 0 &&
+           c::strcmp(o_pln,  "sfx_windmill_creak") == 0 && assets_id(&am, o_pln) != 0 &&
+           c::strcmp(o_hwy,  "sfx_highway_gust") == 0 && assets_id(&am, o_hwy) != 0,
+           "v4_sfx: all 5 V4 biome ambience loops & 3 atmospheric one-shots resolve to loaded assets");
+
+    /* 5. Multi-Biome Streaming Sweep + Strict Zero PMM & Heap Leak Proof */
+    _section("PP-V4.5: MULTI-BIOME STREAMING & ZERO LEAKS");
+    vec3_f32_t probes[5];
+    probes[0] = vec3_f32(368.0f, 1.0f, 171.0f);     /* Strip Mall */
+    probes[1] = vec3_f32(0.0f, 1.0f, -240.0f);      /* Jammed Highway */
+    probes[2] = vec3_f32(-640.0f, 1.0f, 480.0f);    /* Outer biome sweep A */
+    probes[3] = vec3_f32(720.0f, 1.0f, -520.0f);    /* Outer biome sweep B */
+    probes[4] = vec3_f32(-2420.0f, 1.0f, -2960.0f); /* Cracked-Sun Rift / Anomaly Flats */
+    for (u32 pi = 0; pi < 5; pi++)
+    {
+        vec3_f32_t loc = sea::chunks_global_to_local(&pw->cm, probes[pi]);
+        for (i32 st = 0; st < 8; st++)
+        {
+            sea::chunks_update(&pw->cm, &w, loc);
+        }
+        pp::juniper_update(jd, pw, &w, &am, probes[pi], 8);
+    }
+    _check(pw->chunks_built >= 12, "v4_stream: multi-biome chunk sweep streams cleanly without error");
+
+    pp::juniper_shutdown(jd, pw, &w);
+    c::free((u8 *)jd);
+    pp::world_shutdown(pw, &w);
+    c::free((u8 *)pw);
+    sea::world_shutdown(&w);
+    assets_destroy(&am);
+
+    u64 free1   = 0;
+    u64 blocks1 = 0;
+    c::heap_stats(&free1, &blocks1);
+    u64 pmm1 = c::pmm_free_pages();
+    u64 mem1 = pmm1 * 4096 + free1;
+    u8 mline[128];
+    c::snprintf(&mline[0], 128, "V4_MEM: pmm0=%u pmm1=%u free0=%u free1=%u delta_bytes=%d\r\n",
+                pmm0, pmm1, free0, free1, (i64)(mem0 - mem1));
+    c::dbg_log(&mline[0]);
+    _check(c::test_heap_check("pp_v4_biomes") == 0, "v4_mem: heap integrity clean");
+    _check_eq((i64)mem1, (i64)mem0, "v4_mem: exact zero PMM + heap byte leaks across full V4 lifecycle");
+}
+
+} // namespace test_pp_v4
+
+test_pp_v4::run_all();
+
+_mod_end();

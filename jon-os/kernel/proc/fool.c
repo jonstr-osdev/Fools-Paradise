@@ -3233,6 +3233,7 @@ void fool_entry(void)
        task_init() wired kernel_task.ht -> _root_ht, so Fool -> _root_ht
        and all children inherit everything via ht->parent. */
     u32 exp_cnt = hash_import_exports(task_current()->ht);
+    lang_set_base_ht(task_current()->ht);
     hook_on_tagged(HOOK_LANG_DIAG, _fool_diag_hook, (0), HOOK_F_TASK_LOCAL, 0, "fool_diag_bind");
     dbg_serial("SYM:OK count=");
     dbg_hex32(exp_cnt);

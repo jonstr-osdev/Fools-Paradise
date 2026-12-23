@@ -15,6 +15,8 @@
 #include "arch/pit.h"
 #include "drivers/hda.h"
 #include "drivers/keyboard.h"
+#include "fs/fpfs.h"
+#include "proc/paradise.h"
 #include "video/win_api.h"
 #include "video/wm.h"
 #include "video/canvas.h"
@@ -24,8 +26,14 @@
 #include "stdlib/stdio.h"
 #include "dbg.h"
 
-static plug_desc_t    _plug_slots[PLUG_MAX_SLOTS];
-static yield_lock_t   _plug_lock = { 0 };
+typedef struct {
+    jit_module_t *mod;
+    uint32_t      active_refs;
+} plug_slot_meta_t;
+
+static plug_desc_t      _plug_slots[PLUG_MAX_SLOTS];
+static plug_slot_meta_t _plug_meta[PLUG_MAX_SLOTS];
+static yield_lock_t     _plug_lock = { 0 };
 
 /* ---- Helpers ---- */
 
@@ -67,10 +75,25 @@ static bool _is_registry_slot(const plug_desc_t *desc)
     return ptr >= base && ptr < end && ((ptr - base) % sizeof(plug_desc_t)) == 0;
 }
 
+static int32_t _slot_index_of(const plug_desc_t *desc)
+{
+    if (!_is_registry_slot(desc))
+    {
+        return -1;
+    }
+    return (int32_t)(desc - &_plug_slots[0]);
+}
+
 static void _plug_purge_if_stale_locked(plug_desc_t *d)
 {
     if (!d || !(d->flags & PLUG_SLOT_USED))
     {
+        return;
+    }
+    int32_t idx = _slot_index_of(d);
+    if (idx >= 0 && _plug_meta[idx].mod != (0))
+    {
+        /* Module-backed plugins survive ephemeral caller exits. */
         return;
     }
     if ((d->flags & PLUG_SLOT_LOADED) &&
@@ -292,6 +315,7 @@ static void _register_lazy_stub(const char *name, const char *label,
 void plug_init(void)
 {
     memset(_plug_slots, 0, sizeof(_plug_slots));
+    memset(_plug_meta, 0, sizeof(_plug_meta));
 
     /* Built-in kernel file browser plugin */
     {
@@ -310,49 +334,118 @@ void plug_init(void)
         plug_register(&d);
     }
 
+    /* Built-in Paradise C text/code editor plugin */
+    paradise_register_code_editor_plug();
+
     /* Lazy-loadable MOSL tool & synth plugins (0ms boot cost; compiled on first use) */
     _register_lazy_stub("sprite_editor", "Sprite / Texture Editor",
-                        ".bmp,.spr", "/tools/tex_editor.mosl",
+                        ".bmp,.png,.jpg,.jpeg,.tga,.spr", "/tools/tex_editor.mosl",
                         PLUG_ROLE_EDIT,
                         PLUG_KIND_BIT(PLUG_ASSET_TEX) | PLUG_KIND_BIT(PLUG_ASSET_SPRITE) | PLUG_KIND_BIT(PLUG_ASSET_PATH),
-                        PLUG_CAP_WINDOW | PLUG_CAP_MODAL | PLUG_CAP_INLINE | PLUG_CAP_LIVE_EDIT,
+                        PLUG_CAP_WINDOW | PLUG_CAP_MODAL | PLUG_CAP_INLINE | PLUG_CAP_PANEL | PLUG_CAP_LIVE_EDIT,
                         820, 620);
 
     _register_lazy_stub("model_editor", "Voxel + PS1 Model Editor",
-                        ".obj,.vox", "/tools/model_editor.mosl",
+                        ".obj,.glb,.fbx,.vox", "/tools/model_editor.mosl",
                         PLUG_ROLE_EDIT,
                         PLUG_KIND_BIT(PLUG_ASSET_MESH) | PLUG_KIND_BIT(PLUG_ASSET_PATH),
-                        PLUG_CAP_WINDOW | PLUG_CAP_MODAL | PLUG_CAP_INLINE | PLUG_CAP_LIVE_EDIT,
+                        PLUG_CAP_WINDOW | PLUG_CAP_MODAL | PLUG_CAP_INLINE | PLUG_CAP_PANEL | PLUG_CAP_LIVE_EDIT,
                         960, 660);
 
     _register_lazy_stub("wav_editor", "WAV Audio Editor",
-                        ".wav", "/tools/wav_editor.mosl",
+                        ".wav,.mp3,.ogg", "/tools/wav_editor.mosl",
                         PLUG_ROLE_EDIT,
                         PLUG_KIND_BIT(PLUG_ASSET_SOUND) | PLUG_KIND_BIT(PLUG_ASSET_PATH),
-                        PLUG_CAP_WINDOW | PLUG_CAP_MODAL | PLUG_CAP_INLINE | PLUG_CAP_LIVE_EDIT,
+                        PLUG_CAP_WINDOW | PLUG_CAP_MODAL | PLUG_CAP_INLINE | PLUG_CAP_PANEL | PLUG_CAP_AUDIO | PLUG_CAP_LIVE_EDIT,
                         860, 500);
 
     _register_lazy_stub("gb_synth", "Game Boy Synth",
                         ".gbp", "/tools/gb_synth_plug.mosl",
                         PLUG_ROLE_SYNTH,
                         PLUG_KIND_BIT(PLUG_ASSET_SOUND),
-                        PLUG_CAP_WINDOW | PLUG_CAP_MODAL | PLUG_CAP_INLINE | PLUG_CAP_AUDIO | PLUG_CAP_LIVE_EDIT,
+                        PLUG_CAP_WINDOW | PLUG_CAP_MODAL | PLUG_CAP_INLINE | PLUG_CAP_PANEL | PLUG_CAP_AUDIO | PLUG_CAP_LIVE_EDIT,
                         720, 400);
 
     _register_lazy_stub("fx_bitcrush", "Bitcrusher FX",
                         "", "/tools/fx_bitcrush.mosl",
                         PLUG_ROLE_AUDIO_FX,
                         PLUG_KIND_BIT(PLUG_ASSET_SOUND),
-                        PLUG_CAP_WINDOW | PLUG_CAP_INLINE | PLUG_CAP_AUDIO | PLUG_CAP_LIVE_EDIT,
+                        PLUG_CAP_WINDOW | PLUG_CAP_INLINE | PLUG_CAP_PANEL | PLUG_CAP_AUDIO | PLUG_CAP_LIVE_EDIT,
                         420, 200);
 
     _register_lazy_stub("asset_studio", "Sea Asset Studio",
-                        ".obj,.bmp,.wav,.spr", "/tools/asset_studio.mosl",
+                        ".obj,.glb,.fbx,.bmp,.png,.jpg,.tga,.wav,.mp3,.ogg,.spr", "/tools/asset_studio.mosl",
                         PLUG_ROLE_STUDIO,
                         PLUG_KIND_BIT(PLUG_ASSET_ASSETS) | PLUG_KIND_BIT(PLUG_ASSET_MESH) |
                         PLUG_KIND_BIT(PLUG_ASSET_TEX) | PLUG_KIND_BIT(PLUG_ASSET_SOUND),
-                        PLUG_CAP_WINDOW | PLUG_CAP_MODAL | PLUG_CAP_LIVE_EDIT,
+                        PLUG_CAP_WINDOW | PLUG_CAP_MODAL | PLUG_CAP_PANEL | PLUG_CAP_LIVE_EDIT,
                         1160, 720);
+
+    _register_lazy_stub("fx_psx_reverb", "PSX Convolution Reverb",
+                        ".wav,.mp3,.ogg", "/tools/fx_psx_reverb.mosl",
+                        PLUG_ROLE_AUDIO_FX,
+                        PLUG_KIND_BIT(PLUG_ASSET_SOUND) | PLUG_KIND_BIT(PLUG_ASSET_PATH),
+                        PLUG_CAP_WINDOW | PLUG_CAP_MODAL | PLUG_CAP_INLINE | PLUG_CAP_PANEL |
+                        PLUG_CAP_HEADLESS | PLUG_CAP_AUDIO | PLUG_CAP_LIVE_EDIT,
+                        720, 340);
+
+    _register_lazy_stub("klatt_tts", "Liminal Klatt-80 TTS",
+                        ".wav,.txt", "/tools/tts_plug.mosl",
+                        PLUG_ROLE_SYNTH,
+                        PLUG_KIND_BIT(PLUG_ASSET_SOUND) | PLUG_KIND_BIT(PLUG_ASSET_PATH),
+                        PLUG_CAP_WINDOW | PLUG_CAP_MODAL | PLUG_CAP_PANEL | PLUG_CAP_HEADLESS |
+                        PLUG_CAP_AUDIO | PLUG_CAP_LIVE_EDIT,
+                        760, 410);
+
+    /* Stage 3-5 SEA Studio Plugs (lazy stubs; 0ms boot cost) */
+    _register_lazy_stub("world_studio", "World / Terrain / Water Studio",
+                        ".seaworld", "/tools/world_studio.mosl",
+                        PLUG_ROLE_STUDIO,
+                        PLUG_KIND_BIT(PLUG_ASSET_WORLD) | PLUG_KIND_BIT(PLUG_ASSET_TERRAIN) | PLUG_KIND_BIT(PLUG_ASSET_PATH),
+                        PLUG_CAP_WINDOW | PLUG_CAP_MODAL | PLUG_CAP_PANEL | PLUG_CAP_LIVE_EDIT,
+                        1120, 700);
+
+    _register_lazy_stub("building_studio", "Building Floorplan & GLB Studio",
+                        ".seabld", "/tools/building_studio.mosl",
+                        PLUG_ROLE_STUDIO,
+                        PLUG_KIND_BIT(PLUG_ASSET_BUILDING) | PLUG_KIND_BIT(PLUG_ASSET_MESH) | PLUG_KIND_BIT(PLUG_ASSET_PATH),
+                        PLUG_CAP_WINDOW | PLUG_CAP_MODAL | PLUG_CAP_PANEL | PLUG_CAP_LIVE_EDIT,
+                        1140, 720);
+
+    _register_lazy_stub("palette_fx_studio", "Palette & Post-FX Studio",
+                        ".json", "/tools/palette_fx_studio.mosl",
+                        PLUG_ROLE_EDIT,
+                        PLUG_KIND_BIT(PLUG_ASSET_PALETTE) | PLUG_KIND_BIT(PLUG_ASSET_PATH),
+                        PLUG_CAP_WINDOW | PLUG_CAP_MODAL | PLUG_CAP_PANEL | PLUG_CAP_LIVE_EDIT,
+                        920, 620);
+
+    _register_lazy_stub("kit_studio", "Gameplay Kit & Bestiary Studio",
+                        ".json", "/tools/kit_studio.mosl",
+                        PLUG_ROLE_STUDIO,
+                        PLUG_KIND_BIT(PLUG_ASSET_KIT_DB) | PLUG_KIND_BIT(PLUG_ASSET_PATH),
+                        PLUG_CAP_WINDOW | PLUG_CAP_MODAL | PLUG_CAP_PANEL | PLUG_CAP_LIVE_EDIT,
+                        1080, 680);
+
+    _register_lazy_stub("narrative_studio", "Narrative / Radio / TTS Studio",
+                        ".json", "/tools/narrative_studio.mosl",
+                        PLUG_ROLE_STUDIO,
+                        PLUG_KIND_BIT(PLUG_ASSET_NARRATIVE) | PLUG_KIND_BIT(PLUG_ASSET_PATH),
+                        PLUG_CAP_WINDOW | PLUG_CAP_MODAL | PLUG_CAP_PANEL | PLUG_CAP_AUDIO | PLUG_CAP_LIVE_EDIT,
+                        1060, 680);
+
+    _register_lazy_stub("cutscene_studio", "Cutscene Timeline Studio",
+                        ".json", "/tools/cutscene_studio.mosl",
+                        PLUG_ROLE_EDIT,
+                        PLUG_KIND_BIT(PLUG_ASSET_CUTSCENE) | PLUG_KIND_BIT(PLUG_ASSET_PATH),
+                        PLUG_CAP_WINDOW | PLUG_CAP_MODAL | PLUG_CAP_PANEL | PLUG_CAP_LIVE_EDIT,
+                        1060, 620);
+
+    _register_lazy_stub("sea_editor", "SEA Game Workbench",
+                        ".seaproj,.scene", "/projects/sea/editor.mosl",
+                        PLUG_ROLE_STUDIO,
+                        PLUG_KIND_BIT(PLUG_ASSET_PROJECT) | PLUG_KIND_BIT(PLUG_ASSET_SCENE) | PLUG_KIND_BIT(PLUG_ASSET_PATH),
+                        PLUG_CAP_WINDOW | PLUG_CAP_LIVE_EDIT,
+                        1280, 760);
 
     dbg_printf("PLUG: registry ready (%u slots)\r\n", PLUG_MAX_SLOTS);
 }
@@ -369,6 +462,7 @@ void plug_detach_for_task(uint64_t task_id)
     {
         plug_desc_t *d = &_plug_slots[i];
         if ((d->flags & PLUG_SLOT_USED) &&
+            _plug_meta[i].mod == (0) &&
             d->owner_task_id != 0u &&
             (uint64_t)d->owner_task_id == task_id)
         {
@@ -396,7 +490,9 @@ int32_t plug_register(const plug_desc_t *desc)
 
     bool incoming_loaded = _vt_has_code(&desc->vt);
     task_t *me = task_current();
-    bool is_ephemeral = (me && me->id > 1u);
+    jit_module_t *loading_mod = me ? (jit_module_t *)me->plug_loading_mod : (0);
+    bool is_reloading = (me && me->plug_reloading != 0u);
+    bool is_ephemeral = (me && me->id > 1u && loading_mod == (0));
 
     yield_lock_acquire(&_plug_lock);
 
@@ -423,10 +519,11 @@ int32_t plug_register(const plug_desc_t *desc)
 
     plug_desc_t *slot = &_plug_slots[target_idx];
     uint8_t was_used = (slot->flags & PLUG_SLOT_USED) != 0;
+    uint32_t prev_version = was_used ? slot->version : 0u;
     if (was_used)
     {
         _plug_purge_if_stale_locked(slot);
-        if (slot->flags & PLUG_SLOT_LOADED)
+        if ((slot->flags & PLUG_SLOT_LOADED) && !is_reloading)
         {
             if (!incoming_loaded || (slot->owner_task_id == 0u && is_ephemeral))
             {
@@ -452,12 +549,24 @@ int32_t plug_register(const plug_desc_t *desc)
     {
         _copy_str(slot->source_path, sizeof(slot->source_path), prev_path);
     }
+    if (is_reloading && prev_version >= slot->version)
+    {
+        slot->version = prev_version + 1u;
+    }
 
     bool loaded = _vt_has_code(&slot->vt);
     slot->flags = PLUG_SLOT_USED | (loaded ? PLUG_SLOT_LOADED : 0u);
     if (loaded)
     {
-        slot->owner_task_id = is_ephemeral ? me->id : 0u;
+        if (loading_mod != (0))
+        {
+            slot->owner_task_id = 0u;
+            _plug_meta[target_idx].mod = loading_mod;
+        }
+        else
+        {
+            slot->owner_task_id = is_ephemeral ? me->id : 0u;
+        }
     }
     else
     {
@@ -479,14 +588,26 @@ int32_t plug_unregister(const char *name)
         return -1;
     }
 
+    jit_module_t *mod_to_free = (0);
     yield_lock_acquire(&_plug_lock);
     for (int32_t i = 0; i < PLUG_MAX_SLOTS; i++)
     {
         if ((_plug_slots[i].flags & PLUG_SLOT_USED) &&
             strcmp(_plug_slots[i].name, name) == 0)
         {
+            if (_plug_meta[i].active_refs > 0u)
+            {
+                yield_lock_release(&_plug_lock);
+                return -2;
+            }
+            mod_to_free = _plug_meta[i].mod;
             memset(&_plug_slots[i], 0, sizeof(plug_desc_t));
+            memset(&_plug_meta[i], 0, sizeof(plug_slot_meta_t));
             yield_lock_release(&_plug_lock);
+            if (mod_to_free)
+            {
+                jit_module_destroy(mod_to_free);
+            }
             return 0;
         }
     }
@@ -519,11 +640,23 @@ plug_desc_t *plug_find(const char *name)
 
 plug_desc_t *plug_find_for(uint32_t role, uint32_t asset_kind, const char *ext)
 {
+    plug_desc_t *found = (0);
+    if (plug_enum_for(role, asset_kind, ext, &found, 1u) > 0u)
+    {
+        return found;
+    }
+    return (0);
+}
+
+uint32_t plug_enum_for(uint32_t role, uint32_t asset_kind, const char *ext,
+                       plug_desc_t **out, uint32_t cap)
+{
     if (asset_kind >= 32u)
     {
-        return (0);
+        return 0u;
     }
     uint32_t kbit = (asset_kind > 0u) ? PLUG_KIND_BIT(asset_kind) : 0u;
+    uint32_t count = 0u;
 
     yield_lock_acquire(&_plug_lock);
     for (int32_t i = 0; i < PLUG_MAX_SLOTS; i++)
@@ -546,11 +679,14 @@ plug_desc_t *plug_find_for(uint32_t role, uint32_t asset_kind, const char *ext)
         {
             continue;
         }
-        yield_lock_release(&_plug_lock);
-        return d;
+        if (out && count < cap)
+        {
+            out[count] = d;
+        }
+        count++;
     }
     yield_lock_release(&_plug_lock);
-    return (0);
+    return count;
 }
 
 uint32_t plug_count(void)
@@ -598,16 +734,16 @@ int32_t plug_ensure_loaded(plug_desc_t *desc)
     }
 
     char path[PLUG_PATH_MAX];
+    char name[PLUG_NAME_MAX];
 
     yield_lock_acquire(&_plug_lock);
-    if (!_is_registry_slot(desc) || !(desc->flags & PLUG_SLOT_USED))
+    int32_t idx = _slot_index_of(desc);
+    if (idx < 0 || !(desc->flags & PLUG_SLOT_USED))
     {
         yield_lock_release(&_plug_lock);
         return -1;
     }
 
-    /* If the task that compiled this MOSL plugin has exited, its JIT code heap
-       was freed -- clear the stale vtable and cleanly reload on the caller. */
     _plug_purge_if_stale_locked(desc);
 
     if ((desc->flags & PLUG_SLOT_LOADED) && _vt_has_code(&desc->vt))
@@ -623,6 +759,7 @@ int32_t plug_ensure_loaded(plug_desc_t *desc)
     }
 
     _copy_str(path, sizeof(path), desc->source_path);
+    _copy_str(name, sizeof(name), desc->name);
     yield_lock_release(&_plug_lock);
 
     if (hook_active(HOOK_PLUG_LOAD_BEGIN))
@@ -630,16 +767,27 @@ int32_t plug_ensure_loaded(plug_desc_t *desc)
         hook_emit(HOOK_PLUG_LOAD_BEGIN, desc);
     }
 
+    jit_module_t *mod = jit_module_create_kernel(name, lang_get_base_ht());
+    if (!mod)
+    {
+        return -1;
+    }
+
     task_t *me = task_current();
-    uint8_t prev_loading = me ? me->plug_loading : 0;
+    uint8_t prev_loading = me ? me->plug_loading : 0u;
+    void *prev_mod = me ? me->plug_loading_mod : (0);
     if (me)
     {
-        me->plug_loading = 1;
+        me->plug_loading = 1u;
+        me->plug_loading_mod = mod;
     }
-    int rc = lang_compile_file(path, LANG_CF_SILENT);
+
+    int rc = jit_module_compile_file(mod, path, LANG_CF_SILENT);
+
     if (me)
     {
         me->plug_loading = prev_loading;
+        me->plug_loading_mod = prev_mod;
     }
 
     if (hook_active(HOOK_PLUG_LOAD_END))
@@ -647,18 +795,314 @@ int32_t plug_ensure_loaded(plug_desc_t *desc)
         hook_emit(HOOK_PLUG_LOAD_END, desc);
     }
 
-    if (rc != 0)
+    bool attached = false;
+    bool ok = false;
+    yield_lock_acquire(&_plug_lock);
+    attached = (_plug_meta[idx].mod == mod);
+    _plug_purge_if_stale_locked(desc);
+    ok = (rc == 0) &&
+         (desc->flags & PLUG_SLOT_USED) &&
+         (desc->flags & PLUG_SLOT_LOADED) &&
+         _vt_has_code(&desc->vt);
+    if (!ok && attached)
+    {
+        _plug_meta[idx].mod = (0);
+        memset(&desc->vt, 0, sizeof(desc->vt));
+        desc->flags &= ~PLUG_SLOT_LOADED;
+        attached = false;
+    }
+    yield_lock_release(&_plug_lock);
+
+    if (!attached)
+    {
+        jit_module_destroy(mod);
+    }
+    return ok ? 0 : -1;
+}
+
+int32_t plug_reload(const char *name)
+{
+    if (!name || !name[0])
     {
         return -1;
     }
 
+    char path[PLUG_PATH_MAX];
+    int32_t idx = -1;
+    jit_module_t *old_mod = (0);
+    plug_desc_t saved_desc;
+
     yield_lock_acquire(&_plug_lock);
-    _plug_purge_if_stale_locked(desc);
-    bool ok = (desc->flags & PLUG_SLOT_USED) &&
-              (desc->flags & PLUG_SLOT_LOADED) &&
-              _vt_has_code(&desc->vt);
+    for (int32_t i = 0; i < PLUG_MAX_SLOTS; i++)
+    {
+        if ((_plug_slots[i].flags & PLUG_SLOT_USED) &&
+            strcmp(_plug_slots[i].name, name) == 0)
+        {
+            idx = i;
+            break;
+        }
+    }
+    if (idx < 0 || !_plug_slots[idx].source_path[0])
+    {
+        yield_lock_release(&_plug_lock);
+        return -1;
+    }
+    if (_plug_meta[idx].active_refs > 0u)
+    {
+        yield_lock_release(&_plug_lock);
+        return -2;
+    }
+    _copy_str(path, sizeof(path), _plug_slots[idx].source_path);
+    old_mod = _plug_meta[idx].mod;
+    saved_desc = _plug_slots[idx];
     yield_lock_release(&_plug_lock);
-    return ok ? 0 : -1;
+
+    jit_module_t *new_mod = jit_module_create_kernel(name, lang_get_base_ht());
+    if (!new_mod)
+    {
+        return -1;
+    }
+
+    task_t *me = task_current();
+    uint8_t prev_loading = me ? me->plug_loading : 0u;
+    uint8_t prev_reloading = me ? me->plug_reloading : 0u;
+    void *prev_mod = me ? me->plug_loading_mod : (0);
+    if (me)
+    {
+        me->plug_loading = 1u;
+        me->plug_reloading = 1u;
+        me->plug_loading_mod = new_mod;
+    }
+
+    int rc = jit_module_compile_file(new_mod, path, LANG_CF_SILENT);
+
+    if (me)
+    {
+        me->plug_loading = prev_loading;
+        me->plug_reloading = prev_reloading;
+        me->plug_loading_mod = prev_mod;
+    }
+
+    bool ok = false;
+    yield_lock_acquire(&_plug_lock);
+    if (rc == 0 && _plug_meta[idx].mod == new_mod && _vt_has_code(&_plug_slots[idx].vt))
+    {
+        ok = true;
+    }
+    else
+    {
+        _plug_slots[idx] = saved_desc;
+        _plug_meta[idx].mod = old_mod;
+    }
+    yield_lock_release(&_plug_lock);
+
+    if (!ok)
+    {
+        jit_module_destroy(new_mod);
+        return -1;
+    }
+
+    if (old_mod && old_mod != new_mod)
+    {
+        jit_module_destroy(old_mod);
+    }
+    return 0;
+}
+
+uint32_t plug_active_refs(const char *name)
+{
+    if (!name || !name[0])
+    {
+        return 0u;
+    }
+
+    yield_lock_acquire(&_plug_lock);
+    for (int32_t i = 0; i < PLUG_MAX_SLOTS; i++)
+    {
+        if ((_plug_slots[i].flags & PLUG_SLOT_USED) &&
+            strcmp(_plug_slots[i].name, name) == 0)
+        {
+            uint32_t r = _plug_meta[i].active_refs;
+            yield_lock_release(&_plug_lock);
+            return r;
+        }
+    }
+    yield_lock_release(&_plug_lock);
+    return 0u;
+}
+
+static uint32_t _parse_u32_simple(const char *s)
+{
+    uint32_t v = 0u;
+    if (!s)
+    {
+        return 0u;
+    }
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X'))
+    {
+        s += 2;
+        while (*s)
+        {
+            char c = *s++;
+            uint32_t d;
+            if (c >= '0' && c <= '9')
+            {
+                d = (uint32_t)(c - '0');
+            }
+            else if (c >= 'a' && c <= 'f')
+            {
+                d = (uint32_t)(10 + (c - 'a'));
+            }
+            else if (c >= 'A' && c <= 'F')
+            {
+                d = (uint32_t)(10 + (c - 'A'));
+            }
+            else
+            {
+                break;
+            }
+            v = (v << 4) | d;
+        }
+        return v;
+    }
+    while (*s >= '0' && *s <= '9')
+    {
+        v = v * 10u + (uint32_t)(*s - '0');
+        s++;
+    }
+    return v;
+}
+
+/* Scan an FPFS directory for *.plug key=value manifest files and register lazy stubs. */
+int32_t plug_discover_dir(const char *dir_path)
+{
+    if (!dir_path || !dir_path[0])
+    {
+        return -1;
+    }
+    fpfs_dirent_t dir_ent;
+    if (fpfs_resolve_path(dir_path, 0, 0, &dir_ent) != 0 ||
+        !(dir_ent.flags & FPFS_FLAG_DIR))
+    {
+        return -1;
+    }
+
+    uint32_t dir_secs = dir_ent.size / FPFS_SECTOR_SIZE;
+    fpfs_dirent_t *ents = (fpfs_dirent_t *)malloc(sizeof(fpfs_dirent_t) * 64u);
+    if (!ents)
+    {
+        return -1;
+    }
+
+    int count = fpfs_readdir(dir_ent.start_lba, dir_secs, ents, 64);
+    int32_t added = 0;
+
+    for (int i = 0; i < count; i++)
+    {
+        if (ents[i].flags & FPFS_FLAG_DIR)
+        {
+            continue;
+        }
+        size_t nlen = strlen(ents[i].name);
+        if (nlen <= 5 || strcmp(ents[i].name + nlen - 5, ".plug") != 0)
+        {
+            continue;
+        }
+        if (ents[i].size == 0 || ents[i].size > 4096u)
+        {
+            continue;
+        }
+
+        char buf[4097];
+        int nr = fpfs_read(&ents[i], buf, ents[i].size);
+        if (nr <= 0)
+        {
+            continue;
+        }
+        buf[nr] = '\0';
+
+        plug_desc_t d;
+        memset(&d, 0, sizeof(d));
+        d.version = 1;
+        d.pref_w = 800;
+        d.pref_h = 560;
+
+        char *p = buf;
+        while (*p)
+        {
+            char *line = p;
+            while (*p && *p != '\n' && *p != '\r')
+            {
+                p++;
+            }
+            while (*p == '\n' || *p == '\r')
+            {
+                *p++ = '\0';
+            }
+            if (line[0] == '\0' || line[0] == '#' || line[0] == ';')
+            {
+                continue;
+            }
+            char *eq = line;
+            while (*eq && *eq != '=')
+            {
+                eq++;
+            }
+            if (*eq != '=')
+            {
+                continue;
+            }
+            *eq = '\0';
+            const char *val = eq + 1;
+            if (strcmp(line, "name") == 0)
+            {
+                _copy_str(d.name, sizeof(d.name), val);
+            }
+            else if (strcmp(line, "label") == 0)
+            {
+                _copy_str(d.label, sizeof(d.label), val);
+            }
+            else if (strcmp(line, "ext") == 0)
+            {
+                _copy_str(d.ext_list, sizeof(d.ext_list), val);
+            }
+            else if (strcmp(line, "source") == 0)
+            {
+                _copy_str(d.source_path, sizeof(d.source_path), val);
+            }
+            else if (strcmp(line, "role") == 0)
+            {
+                d.role = _parse_u32_simple(val);
+            }
+            else if (strcmp(line, "kinds") == 0)
+            {
+                d.asset_kinds = _parse_u32_simple(val);
+            }
+            else if (strcmp(line, "caps") == 0)
+            {
+                d.caps = _parse_u32_simple(val);
+            }
+            else if (strcmp(line, "w") == 0)
+            {
+                d.pref_w = (uint16_t)_parse_u32_simple(val);
+            }
+            else if (strcmp(line, "h") == 0)
+            {
+                d.pref_h = (uint16_t)_parse_u32_simple(val);
+            }
+        }
+
+        if (d.name[0] && d.source_path[0])
+        {
+            if (plug_register(&d) >= 0)
+            {
+                added++;
+            }
+        }
+    }
+
+    free(ents);
+    return added;
 }
 
 int32_t plug_is_standalone(const char *source_path)
@@ -786,7 +1230,7 @@ int32_t plug_run_modal_c(plug_desc_t *desc, void *target, uint32_t kind,
     }
     local_cfg.mode = PLUG_MODE_MODAL;
 
-    void *inst = desc->vt.open(target, kind, &host, &local_cfg);
+    void *inst = plug_call_open(desc, target, kind, &host, &local_cfg);
     if (!inst)
     {
         win_modal_result(modal, 0);
@@ -797,14 +1241,11 @@ int32_t plug_run_modal_c(plug_desc_t *desc, void *target, uint32_t kind,
         return -1;
     }
 
-    bool audio_on = false;
+    int32_t audio_h = 0;
     int16_t audio_buf[512 * 2];
     if ((desc->caps & PLUG_CAP_AUDIO) && desc->vt.process_audio)
     {
-        if (hda_stream_open(48000, 16, 2, 4096) == 0)
-        {
-            audio_on = true;
-        }
+        audio_h = hda_client_open(48000, 16, 2, 4096);
     }
 
     uint64_t last_us = pit_timestamp_us();
@@ -907,14 +1348,21 @@ int32_t plug_run_modal_c(plug_desc_t *desc, void *target, uint32_t kind,
             }
         }
 
-        if (audio_on && !st.closed)
+        if (audio_h > 0 && !st.closed)
         {
-            int32_t q = hda_stream_queued_frames();
-            if (q >= 0 && q < 2048)
+            for (int burst = 0; burst < 4; burst++)
             {
+                int32_t q = hda_client_queued_frames(audio_h);
+                if (q < 0 || q >= 2048)
+                {
+                    break;
+                }
                 memset(audio_buf, 0, sizeof(audio_buf));
                 desc->vt.process_audio(inst, audio_buf, 512, 48000);
-                hda_stream_write((uint8_t *)audio_buf, (uint32_t)sizeof(audio_buf));
+                if (hda_client_write(audio_h, (uint8_t *)audio_buf, (uint32_t)sizeof(audio_buf)) <= 0)
+                {
+                    break;
+                }
             }
         }
 
@@ -927,21 +1375,18 @@ int32_t plug_run_modal_c(plug_desc_t *desc, void *target, uint32_t kind,
 
         if (!st.closed)
         {
-            task_sleep_us(audio_on ? 4000 : 10000);
+            task_sleep_us((audio_h > 0) ? 4000 : 10000);
         }
     }
 
-    if (audio_on)
+    if (audio_h > 0)
     {
-        hda_stream_stop();
+        hda_client_close(audio_h);
     }
-    if (desc->vt.close)
-    {
-        desc->vt.close(inst);
-    }
+    plug_call_close(desc, inst);
     if (modal)
     {
-        win_modal_result(modal, st.committed ? 1 : 0);
+        win_modal_result(modal, (st.committed || st.modified) ? 1 : 0);
     }
     else
     {
@@ -951,7 +1396,7 @@ int32_t plug_run_modal_c(plug_desc_t *desc, void *target, uint32_t kind,
     {
         win_focus(parent);
     }
-    return st.committed ? 1 : 0;
+    return (st.committed || st.modified) ? 1 : 0;
 }
 
 /* ---- Typed C/MOSL vtable & host trampolines ---- */
@@ -971,7 +1416,22 @@ void *plug_call_open(plug_desc_t *desc, void *target, uint32_t kind,
             return (0);
         }
     }
-    return desc->vt.open ? desc->vt.open(target, kind, host, cfg) : (0);
+    if (!desc->vt.open)
+    {
+        return (0);
+    }
+    void *inst = desc->vt.open(target, kind, host, cfg);
+    if (inst)
+    {
+        int32_t idx = _slot_index_of(desc);
+        if (idx >= 0)
+        {
+            yield_lock_acquire(&_plug_lock);
+            _plug_meta[idx].active_refs++;
+            yield_lock_release(&_plug_lock);
+        }
+    }
+    return inst;
 }
 
 void plug_call_close(plug_desc_t *desc, void *inst)
@@ -979,6 +1439,16 @@ void plug_call_close(plug_desc_t *desc, void *inst)
     if (desc && desc->vt.close && inst)
     {
         desc->vt.close(inst);
+        int32_t idx = _slot_index_of(desc);
+        if (idx >= 0)
+        {
+            yield_lock_acquire(&_plug_lock);
+            if (_plug_meta[idx].active_refs > 0u)
+            {
+                _plug_meta[idx].active_refs--;
+            }
+            yield_lock_release(&_plug_lock);
+        }
     }
 }
 
@@ -1078,9 +1548,13 @@ MOSL_EXPORT_SIG(plug_register,       "(ptr desc) -> i32");
 MOSL_EXPORT_SIG(plug_unregister,     "(str name) -> i32");
 MOSL_EXPORT_SIG(plug_find,           "(str name) -> ptr");
 MOSL_EXPORT_SIG(plug_find_for,       "(u32 role, u32 asset_kind, str ext) -> ptr");
+MOSL_EXPORT_SIG(plug_enum_for,       "(u32 role, u32 asset_kind, str ext, ptr out, u32 cap) -> u32");
 MOSL_EXPORT_SIG(plug_count,          "() -> u32");
 MOSL_EXPORT_SIG(plug_get,            "(u32 index) -> ptr");
 MOSL_EXPORT_SIG(plug_ensure_loaded,  "(ptr desc) -> i32");
+MOSL_EXPORT_SIG(plug_reload,         "(str name) -> i32");
+MOSL_EXPORT_SIG(plug_active_refs,    "(str name) -> u32");
+MOSL_EXPORT_SIG(plug_discover_dir,   "(str dir_path) -> i32");
 MOSL_EXPORT_SIG(plug_is_standalone,  "(str source_path) -> i32");
 MOSL_EXPORT_SIG(plug_arg_str,        "(str args, str key, ptr out, u32 out_cap) -> i32");
 MOSL_EXPORT_SIG(plug_invoke_by_name, "(str name, ptr target, u32 kind, ptr host, ptr cfg, ptr out) -> i32");

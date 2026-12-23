@@ -1,0 +1,140 @@
+/*************************************************************************************//*
+/
+/  GFX Texture Live GPU-Invalidation Versioning & Chroma-Key Helper (/lib/gfx/tex_ver.mosl)
+/   - Side-table version tracking preserving 16-byte gfx::tex_t / doc_tex_t ABI
+/   - Kept separate from /lib/gfx/tex.mosl so boot-time img_ld.mosl stays lean & golden-exact
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_GFX_TEX_VER
+#define MOSL_GFX_TEX_VER
+
+#include "/lib/gfx/tex.mosl"
+
+#define GFX_TEX_VER_CAP   512
+#define GFX_TEX_VER_MASK  511
+
+namespace gfx
+{
+
+u64 _tex_ver_keys[GFX_TEX_VER_CAP];
+u32 _tex_ver_vals[GFX_TEX_VER_CAP];
+u32 _tex_ver_clock = 1;
+
+u32 _tex_ver_slot(u64 k)
+{
+    u64 h = (k >> 4) ^ (k >> 17) ^ (k * 0x9E3779B97F4A7C15);
+    return (u32)(h & GFX_TEX_VER_MASK);
+}
+
+//# Query monotonic GPU-invalidation version for a tex_t (1 if untouched).
+u32 tex_version(tex_t *t)
+{
+    if (!t)
+    {
+        return 0;
+    }
+    u64 k = (u64)t;
+    u32 s = _tex_ver_slot(k);
+    for (u32 step = 0; step < 32; step++)
+    {
+        u32 idx = (s + step) & GFX_TEX_VER_MASK;
+        if (_tex_ver_keys[idx] == k)
+        {
+            return _tex_ver_vals[idx];
+        }
+        if (_tex_ver_keys[idx] == 0)
+        {
+            return 1;
+        }
+    }
+    return 1;
+}
+
+//# Bump texture version after in-place pixel mutation or hot-reload so GPU caches re-upload.
+u32 tex_bump_version(tex_t *t)
+{
+    if (!t)
+    {
+        return 0;
+    }
+    _tex_ver_clock++;
+    if (_tex_ver_clock == 0)
+    {
+        _tex_ver_clock = 2;
+    }
+    u64 k = (u64)t;
+    u32 s = _tex_ver_slot(k);
+    u32 victim = s;
+    for (u32 step = 0; step < 32; step++)
+    {
+        u32 idx = (s + step) & GFX_TEX_VER_MASK;
+        if (_tex_ver_keys[idx] == k || _tex_ver_keys[idx] == 0)
+        {
+            _tex_ver_keys[idx] = k;
+            _tex_ver_vals[idx] = _tex_ver_clock;
+            return _tex_ver_clock;
+        }
+    }
+    _tex_ver_keys[victim] = k;
+    _tex_ver_vals[victim] = _tex_ver_clock;
+    return _tex_ver_clock;
+}
+
+//# Forget version entry when a texture is freed/unloaded.
+void tex_forget_version(tex_t *t)
+{
+    if (!t)
+    {
+        return;
+    }
+    u64 k = (u64)t;
+    u32 s = _tex_ver_slot(k);
+    for (u32 step = 0; step < 32; step++)
+    {
+        u32 idx = (s + step) & GFX_TEX_VER_MASK;
+        if (_tex_ver_keys[idx] == k)
+        {
+            _tex_ver_keys[idx] = 0;
+            _tex_ver_vals[idx] = 0;
+            return;
+        }
+        if (_tex_ver_keys[idx] == 0)
+        {
+            return;
+        }
+    }
+}
+
+//# Apply RGB chroma-key transparency (e.g. 0xFF00FF magenta) in place and bump GPU version.
+void tex_apply_alpha_key(tex_t *t, u32 key_rgb, u32 tol = 18)
+{
+    if (!t || !t->pixels || t->w == 0 || t->h == 0)
+    {
+        return;
+    }
+    i32 kr = (i32)((key_rgb >> 16) & 0xFF);
+    i32 kg = (i32)((key_rgb >> 8)  & 0xFF);
+    i32 kb = (i32)(key_rgb & 0xFF);
+    i32 itol = (i32)tol;
+    u64 n = (u64)t->w * (u64)t->h;
+    for (u64 i = 0; i < n; i++)
+    {
+        u32 px = t->pixels[i];
+        i32 r = (i32)((px >> 16) & 0xFF);
+        i32 g = (i32)((px >> 8)  & 0xFF);
+        i32 b = (i32)(px & 0xFF);
+        i32 dr = (r > kr) ? (r - kr) : (kr - r);
+        i32 dg = (g > kg) ? (g - kg) : (kg - g);
+        i32 db = (b > kb) ? (b - kb) : (kb - b);
+        if (dr <= itol && dg <= itol && db <= itol)
+        {
+            t->pixels[i] = 0x00000000;
+        }
+    }
+    tex_bump_version(t);
+}
+
+} // namespace gfx
+
+#endif

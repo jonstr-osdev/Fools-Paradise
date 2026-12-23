@@ -1,0 +1,1671 @@
+/*************************************************************************************//*
+/
+/  JonOS Canonical JSON DOM Parser & Pretty-Printer (/lib/json.mosl)
+/   - Strict iterative RFC 8259 JSON parser (bounded depth <= 32, zero recursion overflow)
+/   - Extracted from /lib/sea/model_io.mosl as the OS-wide single source of truth
+/   - Clean growable pretty-printer (json::writer_t) with proper UTF-8/JSON escaping
+/   - Atomic FPFS helpers (json::load_fpfs, json::w_save_fpfs)
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_JSON
+#define MOSL_JSON
+
+#include "/lib/c/all.mosl"
+#include "/lib/std.mosl"
+
+#define JSON_MAX_DEPTH  32
+#define JSON_MAX_NODES  65536
+#define JSON_NONE_OFF   0xFFFFFFFF
+
+#define JSON_NULL       0
+#define JSON_BOOL       1
+#define JSON_NUMBER     2
+#define JSON_STRING     3
+#define JSON_ARRAY      4
+#define JSON_OBJECT     5
+
+namespace json
+{
+
+/* ========================================================================= *
+ * 1. DOM Representation & Strict Iterative Parser                           *
+ * ========================================================================= */
+
+struct node_t
+{
+    u32 type;
+    u32 child_count;
+    i32 first_child;
+    i32 last_child;
+    i32 next_sibling;
+    u32 key_off;
+    u32 str_off;
+    u32 str_len;
+    f64 num_val;
+    i64 int_val;
+};
+
+struct doc_t
+{
+    node_t *nodes;
+    u32     node_count;
+    u32     node_cap;
+    u8     *str_buf;
+    u32     str_len;
+    u32     str_cap;
+    i32     root;
+    u32     _pad;
+};
+
+//# Free all memory owned by a json::doc_t cleanly.
+void free(doc_t *doc)
+{
+    if (!doc)
+    {
+        return;
+    }
+    if (doc->nodes != (node_t *)(0))
+    {
+        c::free((u8 *)doc->nodes);
+        doc->nodes = (node_t *)(0);
+    }
+    if (doc->str_buf != (u8 *)(0))
+    {
+        c::free(doc->str_buf);
+        doc->str_buf = (u8 *)(0);
+    }
+    doc->node_count = 0;
+    doc->node_cap   = 0;
+    doc->str_len    = 0;
+    doc->str_cap    = 0;
+    doc->root       = -1;
+}
+
+bool _init(doc_t *doc)
+{
+    c::memset((u8 *)doc, 0, sizeof(doc_t));
+    doc->root     = -1;
+    doc->node_cap = 256;
+    doc->str_cap  = 1024;
+    doc->nodes    = (node_t *)c::malloc((u64)doc->node_cap * sizeof(node_t));
+    doc->str_buf  = (u8 *)c::malloc((u64)doc->str_cap);
+    if (!doc->nodes || !doc->str_buf)
+    {
+        free(doc);
+        return false;
+    }
+    return true;
+}
+
+i32 _alloc_node(doc_t *doc, u32 type, u32 key_off)
+{
+    if (doc->node_count >= JSON_MAX_NODES)
+    {
+        return -1;
+    }
+    if (doc->node_count >= doc->node_cap)
+    {
+        u32 ncap = doc->node_cap * 2;
+        if (ncap > JSON_MAX_NODES)
+        {
+            ncap = JSON_MAX_NODES;
+        }
+        node_t *nn = (node_t *)c::realloc((u8 *)doc->nodes, (u64)ncap * sizeof(node_t));
+        if (!nn)
+        {
+            return -1;
+        }
+        doc->nodes    = nn;
+        doc->node_cap = ncap;
+    }
+
+    i32 idx = (i32)doc->node_count;
+    doc->node_count++;
+    node_t *n = &doc->nodes[idx];
+    n->type         = type;
+    n->child_count  = 0;
+    n->first_child  = -1;
+    n->last_child   = -1;
+    n->next_sibling = -1;
+    n->key_off      = key_off;
+    n->str_off      = JSON_NONE_OFF;
+    n->str_len      = 0;
+    n->num_val      = 0.0;
+    n->int_val      = 0;
+    return idx;
+}
+
+void _link_child(doc_t *doc, i32 parent_idx, i32 child_idx)
+{
+    if (parent_idx < 0)
+    {
+        doc->root = child_idx;
+        return;
+    }
+    node_t *par = &doc->nodes[parent_idx];
+    if (par->first_child < 0)
+    {
+        par->first_child = child_idx;
+        par->last_child  = child_idx;
+    }
+    else
+    {
+        doc->nodes[par->last_child].next_sibling = child_idx;
+        par->last_child = child_idx;
+    }
+    par->child_count++;
+}
+
+bool _str_push_byte(doc_t *doc, u8 ch)
+{
+    if (doc->str_len + 1 > doc->str_cap)
+    {
+        if (doc->str_cap >= 16777216)
+        {
+            return false;
+        }
+        u32 ncap = doc->str_cap * 2;
+        u8 *nb   = (u8 *)c::realloc(doc->str_buf, (u64)ncap);
+        if (!nb)
+        {
+            return false;
+        }
+        doc->str_buf = nb;
+        doc->str_cap = ncap;
+    }
+    doc->str_buf[doc->str_len++] = ch;
+    return true;
+}
+
+bool _str_push_utf8(doc_t *doc, u32 cp)
+{
+    if (cp == 0)
+    {
+        return _str_push_byte(doc, '?');
+    }
+    if (cp < 0x80)
+    {
+        return _str_push_byte(doc, (u8)cp);
+    }
+    if (cp < 0x800)
+    {
+        if (!_str_push_byte(doc, (u8)(0xC0 | (cp >> 6))))
+        {
+            return false;
+        }
+        return _str_push_byte(doc, (u8)(0x80 | (cp & 0x3F)));
+    }
+    if (!_str_push_byte(doc, (u8)(0xE0 | (cp >> 12))))
+    {
+        return false;
+    }
+    if (!_str_push_byte(doc, (u8)(0x80 | ((cp >> 6) & 0x3F))))
+    {
+        return false;
+    }
+    return _str_push_byte(doc, (u8)(0x80 | (cp & 0x3F)));
+}
+
+void _skip_ws(u8 *src, u32 len, u32 *io_pos)
+{
+    u32 p = *io_pos;
+    while (p < len)
+    {
+        u8 ch = src[p];
+        if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r')
+        {
+            p++;
+        }
+        else
+        {
+            break;
+        }
+    }
+    *io_pos = p;
+}
+
+i32 _hex_digit(u8 ch)
+{
+    if (ch >= '0' && ch <= '9')
+    {
+        return (i32)(ch - '0');
+    }
+    if (ch >= 'a' && ch <= 'f')
+    {
+        return (i32)(ch - 'a' + 10);
+    }
+    if (ch >= 'A' && ch <= 'F')
+    {
+        return (i32)(ch - 'A' + 10);
+    }
+    return -1;
+}
+
+bool _parse_string(doc_t *doc, u8 *src, u32 len, u32 *io_pos, u32 *out_off, u32 *out_len)
+{
+    u32 p = *io_pos;
+    if (p >= len || src[p] != '"')
+    {
+        return false;
+    }
+    p++;
+
+    u32 start_off = doc->str_len;
+    while (p < len)
+    {
+        u8 ch = src[p++];
+        if (ch == '"')
+        {
+            u32 slen = doc->str_len - start_off;
+            if (!_str_push_byte(doc, 0))
+            {
+                return false;
+            }
+            *io_pos  = p;
+            *out_off = start_off;
+            if (out_len)
+            {
+                *out_len = slen;
+            }
+            return true;
+        }
+        if (ch < 0x20)
+        {
+            return false;
+        }
+        if (ch == '\\')
+        {
+            if (p >= len)
+            {
+                return false;
+            }
+            u8 esc = src[p++];
+            if (esc == '"' || esc == '\\' || esc == '/')
+            {
+                if (!_str_push_byte(doc, esc))
+                {
+                    return false;
+                }
+            }
+            else if (esc == 'b')
+            {
+                if (!_str_push_byte(doc, 0x08))
+                {
+                    return false;
+                }
+            }
+            else if (esc == 'f')
+            {
+                if (!_str_push_byte(doc, 0x0C))
+                {
+                    return false;
+                }
+            }
+            else if (esc == 'n')
+            {
+                if (!_str_push_byte(doc, '\n'))
+                {
+                    return false;
+                }
+            }
+            else if (esc == 'r')
+            {
+                if (!_str_push_byte(doc, '\r'))
+                {
+                    return false;
+                }
+            }
+            else if (esc == 't')
+            {
+                if (!_str_push_byte(doc, '\t'))
+                {
+                    return false;
+                }
+            }
+            else if (esc == 'u')
+            {
+                if (p + 4 > len)
+                {
+                    return false;
+                }
+                i32 d0 = _hex_digit(src[p + 0]);
+                i32 d1 = _hex_digit(src[p + 1]);
+                i32 d2 = _hex_digit(src[p + 2]);
+                i32 d3 = _hex_digit(src[p + 3]);
+                if (d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0)
+                {
+                    return false;
+                }
+                u32 cp = ((u32)d0 << 12) | ((u32)d1 << 8) | ((u32)d2 << 4) | (u32)d3;
+                p += 4;
+                if (!_str_push_utf8(doc, cp))
+                {
+                    return false;
+                }
+            }
+            else
+            {
+                return false;
+            }
+        }
+        else
+        {
+            if (!_str_push_byte(doc, ch))
+            {
+                return false;
+            }
+        }
+    }
+
+    return false;
+}
+
+bool _parse_number(u8 *src, u32 len, u32 *io_pos, f64 *out_f64, i64 *out_i64)
+{
+    u32 p = *io_pos;
+    if (p >= len)
+    {
+        return false;
+    }
+
+    bool neg = false;
+    if (src[p] == '-')
+    {
+        neg = true;
+        p++;
+        if (p >= len)
+        {
+            return false;
+        }
+    }
+
+    if (src[p] < '0' || src[p] > '9')
+    {
+        return false;
+    }
+
+    u64 uval = 0;
+    f64 fval = 0.0;
+    bool int_overflow = false;
+    bool is_float     = false;
+
+    if (src[p] == '0')
+    {
+        p++;
+        if (p < len && src[p] >= '0' && src[p] <= '9')
+        {
+            return false;
+        }
+    }
+    else
+    {
+        while (p < len && src[p] >= '0' && src[p] <= '9')
+        {
+            u32 d = (u32)(src[p] - '0');
+            if (!int_overflow)
+            {
+                if (uval > 900000000000000000)
+                {
+                    int_overflow = true;
+                }
+                else
+                {
+                    uval = uval * 10 + (u64)d;
+                }
+            }
+            fval = fval * 10.0 + (f64)d;
+            p++;
+        }
+    }
+
+    if (p < len && src[p] == '.')
+    {
+        is_float = true;
+        p++;
+        if (p >= len || src[p] < '0' || src[p] > '9')
+        {
+            return false;
+        }
+        f64 scale = 0.1;
+        while (p < len && src[p] >= '0' && src[p] <= '9')
+        {
+            u32 d = (u32)(src[p] - '0');
+            if (scale > 1.0e-18)
+            {
+                fval  = fval + (f64)d * scale;
+                scale = scale * 0.1;
+            }
+            p++;
+        }
+    }
+
+    if (p < len && (src[p] == 'e' || src[p] == 'E'))
+    {
+        is_float = true;
+        p++;
+        bool eneg = false;
+        if (p < len && (src[p] == '+' || src[p] == '-'))
+        {
+            if (src[p] == '-')
+            {
+                eneg = true;
+            }
+            p++;
+        }
+        if (p >= len || src[p] < '0' || src[p] > '9')
+        {
+            return false;
+        }
+        u32 exp = 0;
+        while (p < len && src[p] >= '0' && src[p] <= '9')
+        {
+            if (exp < 1000)
+            {
+                exp = exp * 10 + (u32)(src[p] - '0');
+            }
+            p++;
+        }
+
+        if (exp > 308)
+        {
+            if (eneg)
+            {
+                fval = 0.0;
+            }
+            else
+            {
+                return false;
+            }
+        }
+        else if (exp > 0)
+        {
+            f64 base = 10.0;
+            f64 p10  = 1.0;
+            u32 ee   = exp;
+            while (ee > 0)
+            {
+                if ((ee & 1) != 0)
+                {
+                    p10 = p10 * base;
+                }
+                ee = ee >> 1;
+                if (ee > 0)
+                {
+                    base = base * base;
+                }
+            }
+            if (eneg)
+            {
+                fval = fval / p10;
+            }
+            else
+            {
+                fval = fval * p10;
+            }
+        }
+    }
+
+    if (neg)
+    {
+        fval = -fval;
+    }
+    *out_f64 = fval;
+    if (!is_float && !int_overflow)
+    {
+        *out_i64 = neg ? -(i64)uval : (i64)uval;
+    }
+    else
+    {
+        *out_i64 = (i64)fval;
+    }
+    *io_pos = p;
+    return true;
+}
+
+//# Parse strict RFC 8259 JSON iteratively (enforces nesting depth <= JSON_MAX_DEPTH = 32).
+bool parse(doc_t *doc, u8 *src, u32 len)
+{
+    if (!doc || !src || len == 0)
+    {
+        return false;
+    }
+    if (!_init(doc))
+    {
+        return false;
+    }
+
+    /* Skip UTF-8 BOM if present */
+    u32 pos = 0;
+    if (len >= 3 && src[0] == 0xEF && src[1] == 0xBB && src[2] == 0xBF)
+    {
+        pos = 3;
+    }
+
+    /* Parser states: 0 = EXPECT_VALUE, 1 = EXPECT_KEY, 2 = AFTER_VALUE */
+    i32 stack[JSON_MAX_DEPTH];
+    u32 sp          = 0;
+    u32 state       = 0;
+    u32 pending_key = JSON_NONE_OFF;
+
+    while (true)
+    {
+        _skip_ws(src, len, &pos);
+
+        if (state == 0)
+        {
+            if (pos >= len)
+            {
+                free(doc);
+                return false;
+            }
+            i32 parent = (sp > 0) ? stack[sp - 1] : -1;
+            u8 ch      = src[pos];
+
+            if (ch == '{')
+            {
+                if (sp >= JSON_MAX_DEPTH)
+                {
+                    free(doc);
+                    return false;
+                }
+                i32 nid = _alloc_node(doc, JSON_OBJECT, pending_key);
+                pending_key = JSON_NONE_OFF;
+                if (nid < 0)
+                {
+                    free(doc);
+                    return false;
+                }
+                _link_child(doc, parent, nid);
+                pos++;
+                _skip_ws(src, len, &pos);
+                if (pos < len && src[pos] == '}')
+                {
+                    pos++;
+                    state = 2;
+                }
+                else
+                {
+                    stack[sp++] = nid;
+                    state = 1;
+                }
+            }
+            else if (ch == '[')
+            {
+                if (sp >= JSON_MAX_DEPTH)
+                {
+                    free(doc);
+                    return false;
+                }
+                i32 nid = _alloc_node(doc, JSON_ARRAY, pending_key);
+                pending_key = JSON_NONE_OFF;
+                if (nid < 0)
+                {
+                    free(doc);
+                    return false;
+                }
+                _link_child(doc, parent, nid);
+                pos++;
+                _skip_ws(src, len, &pos);
+                if (pos < len && src[pos] == ']')
+                {
+                    pos++;
+                    state = 2;
+                }
+                else
+                {
+                    stack[sp++] = nid;
+                    state = 0;
+                }
+            }
+            else if (ch == '"')
+            {
+                u32 soff = 0;
+                u32 slen = 0;
+                if (!_parse_string(doc, src, len, &pos, &soff, &slen))
+                {
+                    free(doc);
+                    return false;
+                }
+                i32 nid = _alloc_node(doc, JSON_STRING, pending_key);
+                pending_key = JSON_NONE_OFF;
+                if (nid < 0)
+                {
+                    free(doc);
+                    return false;
+                }
+                doc->nodes[nid].str_off = soff;
+                doc->nodes[nid].str_len = slen;
+                _link_child(doc, parent, nid);
+                state = 2;
+            }
+            else if (ch == '-' || (ch >= '0' && ch <= '9'))
+            {
+                f64 fv = 0.0;
+                i64 iv = 0;
+                if (!_parse_number(src, len, &pos, &fv, &iv))
+                {
+                    free(doc);
+                    return false;
+                }
+                i32 nid = _alloc_node(doc, JSON_NUMBER, pending_key);
+                pending_key = JSON_NONE_OFF;
+                if (nid < 0)
+                {
+                    free(doc);
+                    return false;
+                }
+                doc->nodes[nid].num_val = fv;
+                doc->nodes[nid].int_val = iv;
+                _link_child(doc, parent, nid);
+                state = 2;
+            }
+            else if (ch == 't')
+            {
+                if (pos + 4 > len || c::memcmp(src + pos, "true", 4) != 0)
+                {
+                    free(doc);
+                    return false;
+                }
+                pos += 4;
+                i32 nid = _alloc_node(doc, JSON_BOOL, pending_key);
+                pending_key = JSON_NONE_OFF;
+                if (nid < 0)
+                {
+                    free(doc);
+                    return false;
+                }
+                doc->nodes[nid].int_val = 1;
+                doc->nodes[nid].num_val = 1.0;
+                _link_child(doc, parent, nid);
+                state = 2;
+            }
+            else if (ch == 'f')
+            {
+                if (pos + 5 > len || c::memcmp(src + pos, "false", 5) != 0)
+                {
+                    free(doc);
+                    return false;
+                }
+                pos += 5;
+                i32 nid = _alloc_node(doc, JSON_BOOL, pending_key);
+                pending_key = JSON_NONE_OFF;
+                if (nid < 0)
+                {
+                    free(doc);
+                    return false;
+                }
+                doc->nodes[nid].int_val = 0;
+                doc->nodes[nid].num_val = 0.0;
+                _link_child(doc, parent, nid);
+                state = 2;
+            }
+            else if (ch == 'n')
+            {
+                if (pos + 4 > len || c::memcmp(src + pos, "null", 4) != 0)
+                {
+                    free(doc);
+                    return false;
+                }
+                pos += 4;
+                i32 nid = _alloc_node(doc, JSON_NULL, pending_key);
+                pending_key = JSON_NONE_OFF;
+                if (nid < 0)
+                {
+                    free(doc);
+                    return false;
+                }
+                _link_child(doc, parent, nid);
+                state = 2;
+            }
+            else
+            {
+                free(doc);
+                return false;
+            }
+        }
+        else if (state == 1)
+        {
+            u32 koff = 0;
+            u32 klen = 0;
+            if (!_parse_string(doc, src, len, &pos, &koff, &klen))
+            {
+                free(doc);
+                return false;
+            }
+            _skip_ws(src, len, &pos);
+            if (pos >= len || src[pos] != ':')
+            {
+                free(doc);
+                return false;
+            }
+            pos++;
+            pending_key = koff;
+            state       = 0;
+        }
+        else
+        {
+            if (sp == 0)
+            {
+                break;
+            }
+            if (pos >= len)
+            {
+                free(doc);
+                return false;
+            }
+            i32 top_idx = stack[sp - 1];
+            u32 top_ty  = doc->nodes[top_idx].type;
+            u8 ch       = src[pos];
+
+            if (top_ty == JSON_ARRAY)
+            {
+                if (ch == ',')
+                {
+                    pos++;
+                    state = 0;
+                }
+                else if (ch == ']')
+                {
+                    pos++;
+                    sp--;
+                    state = 2;
+                }
+                else
+                {
+                    free(doc);
+                    return false;
+                }
+            }
+            else
+            {
+                if (ch == ',')
+                {
+                    pos++;
+                    state = 1;
+                }
+                else if (ch == '}')
+                {
+                    pos++;
+                    sp--;
+                    state = 2;
+                }
+                else
+                {
+                    free(doc);
+                    return false;
+                }
+            }
+        }
+    }
+
+    while (pos < len)
+    {
+        u8 ch = src[pos];
+        if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == 0)
+        {
+            pos++;
+        }
+        else
+        {
+            free(doc);
+            return false;
+        }
+    }
+
+    return (doc->root >= 0);
+}
+
+/* ========================================================================= *
+ * 2. DOM Navigation & Typed Accessors                                       *
+ * ========================================================================= */
+
+i32 obj_get(doc_t *doc, i32 obj_idx, u8 *key)
+{
+    if (!doc || obj_idx < 0 || (u32)obj_idx >= doc->node_count || !key)
+    {
+        return -1;
+    }
+    node_t *obj = &doc->nodes[obj_idx];
+    if (obj->type != JSON_OBJECT)
+    {
+        return -1;
+    }
+    i32 cur = obj->first_child;
+    while (cur >= 0)
+    {
+        node_t *cn = &doc->nodes[cur];
+        if (cn->key_off != JSON_NONE_OFF &&
+            c::strcmp(doc->str_buf + cn->key_off, key) == 0)
+        {
+            return cur;
+        }
+        cur = cn->next_sibling;
+    }
+    return -1;
+}
+
+u32 obj_count(doc_t *doc, i32 obj_idx)
+{
+    if (!doc || obj_idx < 0 || (u32)obj_idx >= doc->node_count)
+    {
+        return 0;
+    }
+    if (doc->nodes[obj_idx].type != JSON_OBJECT)
+    {
+        return 0;
+    }
+    return doc->nodes[obj_idx].child_count;
+}
+
+i32 first_child(doc_t *doc, i32 idx)
+{
+    if (!doc || idx < 0 || (u32)idx >= doc->node_count)
+    {
+        return -1;
+    }
+    return doc->nodes[idx].first_child;
+}
+
+i32 next_sibling(doc_t *doc, i32 idx)
+{
+    if (!doc || idx < 0 || (u32)idx >= doc->node_count)
+    {
+        return -1;
+    }
+    return doc->nodes[idx].next_sibling;
+}
+
+u8 *node_key(doc_t *doc, i32 idx)
+{
+    if (!doc || idx < 0 || (u32)idx >= doc->node_count)
+    {
+        return (u8 *)(0);
+    }
+    if (doc->nodes[idx].key_off == JSON_NONE_OFF)
+    {
+        return (u8 *)(0);
+    }
+    return doc->str_buf + doc->nodes[idx].key_off;
+}
+
+u32 arr_len(doc_t *doc, i32 arr_idx)
+{
+    if (!doc || arr_idx < 0 || (u32)arr_idx >= doc->node_count)
+    {
+        return 0;
+    }
+    if (doc->nodes[arr_idx].type != JSON_ARRAY)
+    {
+        return 0;
+    }
+    return doc->nodes[arr_idx].child_count;
+}
+
+i32 arr_get(doc_t *doc, i32 arr_idx, u32 index)
+{
+    if (!doc || arr_idx < 0 || (u32)arr_idx >= doc->node_count)
+    {
+        return -1;
+    }
+    node_t *arr = &doc->nodes[arr_idx];
+    if (arr->type != JSON_ARRAY || index >= arr->child_count)
+    {
+        return -1;
+    }
+    i32 cur = arr->first_child;
+    u32 i   = 0;
+    while (cur >= 0 && i < index)
+    {
+        cur = doc->nodes[cur].next_sibling;
+        i++;
+    }
+    return cur;
+}
+
+f64 as_f64(doc_t *doc, i32 idx, f64 def_val = 0.0)
+{
+    if (!doc || idx < 0 || (u32)idx >= doc->node_count)
+    {
+        return def_val;
+    }
+    if (doc->nodes[idx].type != JSON_NUMBER)
+    {
+        return def_val;
+    }
+    return doc->nodes[idx].num_val;
+}
+
+f32 as_f32(doc_t *doc, i32 idx, f32 def_val = 0.0f)
+{
+    return (f32)as_f64(doc, idx, (f64)def_val);
+}
+
+i64 as_i64(doc_t *doc, i32 idx, i64 def_val = 0)
+{
+    if (!doc || idx < 0 || (u32)idx >= doc->node_count)
+    {
+        return def_val;
+    }
+    if (doc->nodes[idx].type != JSON_NUMBER)
+    {
+        return def_val;
+    }
+    return doc->nodes[idx].int_val;
+}
+
+i32 as_i32(doc_t *doc, i32 idx, i32 def_val = 0)
+{
+    i64 v = as_i64(doc, idx, (i64)def_val);
+    if (v < -2147483648 || v > 2147483647)
+    {
+        return def_val;
+    }
+    return (i32)v;
+}
+
+u32 as_u32(doc_t *doc, i32 idx, u32 def_val = 0)
+{
+    if (!doc || idx < 0 || (u32)idx >= doc->node_count)
+    {
+        return def_val;
+    }
+    if (doc->nodes[idx].type == JSON_NUMBER)
+    {
+        i64 v = doc->nodes[idx].int_val;
+        return (v >= 0) ? (u32)v : def_val;
+    }
+    if (doc->nodes[idx].type == JSON_STRING && doc->nodes[idx].str_off != JSON_NONE_OFF)
+    {
+        u8 *s = doc->str_buf + doc->nodes[idx].str_off;
+        if (s[0] == '#')
+        {
+            s++;
+        }
+        else if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X'))
+        {
+            s += 2;
+        }
+        u32 val = 0;
+        u32 digits = 0;
+        while (*s != 0)
+        {
+            i32 d = _hex_digit(*s);
+            if (d < 0)
+            {
+                break;
+            }
+            val = (val << 4) | (u32)d;
+            digits++;
+            s++;
+        }
+        if (digits == 6)
+        {
+            val = val | 0xFF000000;
+        }
+        return (digits > 0) ? val : def_val;
+    }
+    return def_val;
+}
+
+u64 as_u64(doc_t *doc, i32 idx, u64 def_val = 0)
+{
+    if (!doc || idx < 0 || (u32)idx >= doc->node_count)
+    {
+        return def_val;
+    }
+    if (doc->nodes[idx].type == JSON_NUMBER)
+    {
+        i64 v = doc->nodes[idx].int_val;
+        return (v >= 0) ? (u64)v : def_val;
+    }
+    if (doc->nodes[idx].type == JSON_STRING && doc->nodes[idx].str_off != JSON_NONE_OFF)
+    {
+        u8 *s = doc->str_buf + doc->nodes[idx].str_off;
+        if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X'))
+        {
+            s += 2;
+            u64 val = 0;
+            u32 digits = 0;
+            while (*s != 0)
+            {
+                i32 d = _hex_digit(*s);
+                if (d < 0)
+                {
+                    break;
+                }
+                val = (val << 4) | (u64)d;
+                digits++;
+                s++;
+            }
+            return (digits > 0) ? val : def_val;
+        }
+        u64 dec = 0;
+        u32 digits = 0;
+        while (*s >= '0' && *s <= '9')
+        {
+            dec = dec * 10 + (u64)(*s - '0');
+            digits++;
+            s++;
+        }
+        return (digits > 0) ? dec : def_val;
+    }
+    return def_val;
+}
+
+bool as_bool(doc_t *doc, i32 idx, bool def_val = false)
+{
+    if (!doc || idx < 0 || (u32)idx >= doc->node_count)
+    {
+        return def_val;
+    }
+    if (doc->nodes[idx].type == JSON_BOOL)
+    {
+        return (doc->nodes[idx].int_val != 0);
+    }
+    if (doc->nodes[idx].type == JSON_NUMBER)
+    {
+        return (doc->nodes[idx].int_val != 0);
+    }
+    return def_val;
+}
+
+u8 *as_str(doc_t *doc, i32 idx, u8 *def_val = (u8 *)(0))
+{
+    if (!doc || idx < 0 || (u32)idx >= doc->node_count)
+    {
+        return def_val;
+    }
+    node_t *n = &doc->nodes[idx];
+    if (n->type != JSON_STRING || n->str_off == JSON_NONE_OFF)
+    {
+        return def_val;
+    }
+    return doc->str_buf + n->str_off;
+}
+
+bool str_eq(doc_t *doc, i32 idx, u8 *s)
+{
+    u8 *v = as_str(doc, idx);
+    if (!v || !s)
+    {
+        return false;
+    }
+    return (c::strcmp(v, s) == 0);
+}
+
+bool read_f32_arr(doc_t *doc, i32 arr_idx, f32 *out, u32 count)
+{
+    if (!doc || !out || arr_idx < 0 || (u32)arr_idx >= doc->node_count)
+    {
+        return false;
+    }
+    node_t *arr = &doc->nodes[arr_idx];
+    if (arr->type != JSON_ARRAY || arr->child_count < count)
+    {
+        return false;
+    }
+    i32 cur = arr->first_child;
+    for (u32 i = 0; i < count; i++)
+    {
+        if (cur < 0 || doc->nodes[cur].type != JSON_NUMBER)
+        {
+            return false;
+        }
+        out[i] = (f32)doc->nodes[cur].num_val;
+        cur    = doc->nodes[cur].next_sibling;
+    }
+    return true;
+}
+
+void copy_str(doc_t *doc, i32 idx, u8 *dst, u32 cap, u8 *fallback = "")
+{
+    if (!dst || cap == 0)
+    {
+        return;
+    }
+    u8 *s = as_str(doc, idx, fallback);
+    if (!s)
+    {
+        dst[0] = 0;
+        return;
+    }
+    u32 i = 0;
+    while (i + 1 < cap && s[i] != 0)
+    {
+        dst[i] = s[i];
+        i++;
+    }
+    dst[i] = 0;
+}
+
+//# Load and parse a JSON file directly from FPFS into doc.
+bool load_fpfs(doc_t *doc, u8 *fpfs_path, u32 max_bytes = 8388608)
+{
+    if (!doc || !fpfs_path || fpfs_path[0] == 0)
+    {
+        return false;
+    }
+    fpfs_dirent_t ent;
+    if (c::fpfs_resolve_path(fpfs_path, 0, 0, (u8 *)&ent) < 0)
+    {
+        return false;
+    }
+    if ((ent.flags & FPFS_FLAG_DIR) != 0 || ent.size == 0 || ent.size > max_bytes)
+    {
+        return false;
+    }
+    u8 *buf = (u8 *)c::malloc((u64)ent.size + 1);
+    if (!buf)
+    {
+        return false;
+    }
+    i32 nread = c::fpfs_read((u8 *)&ent, buf, ent.size);
+    if (nread <= 0)
+    {
+        c::free(buf);
+        return false;
+    }
+    buf[nread] = 0;
+    bool ok = parse(doc, buf, (u32)nread);
+    c::free(buf);
+    return ok;
+}
+
+/* ========================================================================= *
+ * 3. Growable Pretty-Printing JSON Writer (json::writer_t)                  *
+ * ========================================================================= */
+
+struct writer_t
+{
+    u8   *buf;
+    u32   len;
+    u32   cap;
+    u32   depth;
+    bool  oom;
+    bool  pretty;
+    bool  expect_val;
+    u8    _pad;
+    u8    need_comma[JSON_MAX_DEPTH];
+    u8    is_obj[JSON_MAX_DEPTH];
+};
+
+bool w_init(writer_t *w, u32 init_cap = 4096, bool pretty = true)
+{
+    if (!w)
+    {
+        return false;
+    }
+    c::memset((u8 *)w, 0, sizeof(writer_t));
+    if (init_cap < 256)
+    {
+        init_cap = 256;
+    }
+    w->buf = (u8 *)c::malloc((u64)init_cap);
+    if (!w->buf)
+    {
+        w->oom = true;
+        return false;
+    }
+    w->buf[0] = 0;
+    w->cap    = init_cap;
+    w->pretty = pretty;
+    return true;
+}
+
+void w_free(writer_t *w)
+{
+    if (!w)
+    {
+        return;
+    }
+    if (w->buf)
+    {
+        c::free(w->buf);
+    }
+    c::memset((u8 *)w, 0, sizeof(writer_t));
+}
+
+void _w_reserve(writer_t *w, u32 extra)
+{
+    if (!w || w->oom)
+    {
+        return;
+    }
+    u32 need = w->len + extra + 1;
+    if (need <= w->cap)
+    {
+        return;
+    }
+    u32 ncap = (w->cap > 0) ? (w->cap * 2) : 4096;
+    while (ncap < need)
+    {
+        ncap = ncap * 2;
+    }
+    u8 *nb = (u8 *)c::realloc(w->buf, (u64)ncap);
+    if (!nb)
+    {
+        w->oom = true;
+        return;
+    }
+    w->buf = nb;
+    w->cap = ncap;
+}
+
+void _w_raw(writer_t *w, u8 *s, u32 n)
+{
+    if (!w || w->oom || !s || n == 0)
+    {
+        return;
+    }
+    _w_reserve(w, n);
+    if (w->oom)
+    {
+        return;
+    }
+    c::memcpy(w->buf + w->len, s, (u64)n);
+    w->len = w->len + n;
+    w->buf[w->len] = 0;
+}
+
+void _w_ch(writer_t *w, u8 ch)
+{
+    if (!w || w->oom)
+    {
+        return;
+    }
+    _w_reserve(w, 1);
+    if (w->oom)
+    {
+        return;
+    }
+    w->buf[w->len++] = ch;
+    w->buf[w->len]   = 0;
+}
+
+void _w_cstr(writer_t *w, u8 *s)
+{
+    if (!s)
+    {
+        return;
+    }
+    _w_raw(w, s, (u32)c::strlen(s));
+}
+
+void _w_indent(writer_t *w)
+{
+    if (!w || !w->pretty)
+    {
+        return;
+    }
+    _w_ch(w, '\n');
+    u32 spaces = w->depth * 2;
+    _w_reserve(w, spaces);
+    if (w->oom)
+    {
+        return;
+    }
+    for (u32 i = 0; i < spaces; i++)
+    {
+        w->buf[w->len++] = ' ';
+    }
+    w->buf[w->len] = 0;
+}
+
+void _w_before_elem(writer_t *w)
+{
+    if (!w || w->oom)
+    {
+        return;
+    }
+    if (w->expect_val)
+    {
+        w->expect_val = false;
+        return;
+    }
+    if (w->depth > 0)
+    {
+        u32 d = w->depth - 1;
+        if (w->need_comma[d] != 0)
+        {
+            _w_ch(w, ',');
+        }
+        w->need_comma[d] = 1;
+        _w_indent(w);
+    }
+}
+
+void _w_escaped_str(writer_t *w, u8 *s)
+{
+    _w_ch(w, '"');
+    if (s)
+    {
+        u8 *hex = "0123456789abcdef";
+        u32 i = 0;
+        while (s[i] != 0 && !w->oom)
+        {
+            u8 ch = s[i++];
+            if (ch == '"')
+            {
+                _w_raw(w, "\\\"", 2);
+            }
+            else if (ch == '\\')
+            {
+                _w_raw(w, "\\\\", 2);
+            }
+            else if (ch == '\n')
+            {
+                _w_raw(w, "\\n", 2);
+            }
+            else if (ch == '\r')
+            {
+                _w_raw(w, "\\r", 2);
+            }
+            else if (ch == '\t')
+            {
+                _w_raw(w, "\\t", 2);
+            }
+            else if (ch == 0x08)
+            {
+                _w_raw(w, "\\b", 2);
+            }
+            else if (ch == 0x0C)
+            {
+                _w_raw(w, "\\f", 2);
+            }
+            else if (ch < 0x20)
+            {
+                u8 ubuf[6];
+                ubuf[0] = '\\';
+                ubuf[1] = 'u';
+                ubuf[2] = '0';
+                ubuf[3] = '0';
+                ubuf[4] = hex[(ch >> 4) & 0xF];
+                ubuf[5] = hex[ch & 0xF];
+                _w_raw(w, &ubuf[0], 6);
+            }
+            else
+            {
+                _w_ch(w, ch);
+            }
+        }
+    }
+    _w_ch(w, '"');
+}
+
+void w_key(writer_t *w, u8 *key)
+{
+    if (!w || w->oom || w->depth == 0)
+    {
+        return;
+    }
+    u32 d = w->depth - 1;
+    if (w->need_comma[d] != 0)
+    {
+        _w_ch(w, ',');
+    }
+    w->need_comma[d] = 1;
+    _w_indent(w);
+    _w_escaped_str(w, key ? key : "");
+    _w_raw(w, w->pretty ? ": " : ":", w->pretty ? 2 : 1);
+    w->expect_val = true;
+}
+
+void w_obj_begin(writer_t *w)
+{
+    if (!w || w->oom || w->depth >= JSON_MAX_DEPTH)
+    {
+        return;
+    }
+    _w_before_elem(w);
+    _w_ch(w, '{');
+    w->need_comma[w->depth] = 0;
+    w->is_obj[w->depth]     = 1;
+    w->depth++;
+}
+
+void w_obj_end(writer_t *w)
+{
+    if (!w || w->oom || w->depth == 0)
+    {
+        return;
+    }
+    w->depth--;
+    if (w->need_comma[w->depth] != 0)
+    {
+        _w_indent(w);
+    }
+    _w_ch(w, '}');
+}
+
+void w_arr_begin(writer_t *w)
+{
+    if (!w || w->oom || w->depth >= JSON_MAX_DEPTH)
+    {
+        return;
+    }
+    _w_before_elem(w);
+    _w_ch(w, '[');
+    w->need_comma[w->depth] = 0;
+    w->is_obj[w->depth]     = 0;
+    w->depth++;
+}
+
+void w_arr_end(writer_t *w)
+{
+    if (!w || w->oom || w->depth == 0)
+    {
+        return;
+    }
+    w->depth--;
+    if (w->need_comma[w->depth] != 0)
+    {
+        _w_indent(w);
+    }
+    _w_ch(w, ']');
+}
+
+void w_str(writer_t *w, u8 *s)
+{
+    _w_before_elem(w);
+    _w_escaped_str(w, s ? s : "");
+}
+
+void w_i64(writer_t *w, i64 v)
+{
+    _w_before_elem(w);
+    u8 buf[32];
+    std::itoa(v, &buf[0], 10);
+    _w_cstr(w, &buf[0]);
+}
+
+void w_u64(writer_t *w, u64 v)
+{
+    _w_before_elem(w);
+    u8 buf[32];
+    c::snprintf(&buf[0], 32, "%u", v);
+    _w_cstr(w, &buf[0]);
+}
+
+void w_hex32(writer_t *w, u32 v)
+{
+    _w_before_elem(w);
+    u8 *hex = "0123456789ABCDEF";
+    u8 buf[16];
+    buf[0] = '"';
+    buf[1] = '0';
+    buf[2] = 'x';
+    for (i32 i = 0; i < 8; i++)
+    {
+        buf[3 + i] = hex[(v >> (u32)((7 - i) * 4)) & 0xF];
+    }
+    buf[11] = '"';
+    buf[12] = 0;
+    _w_raw(w, &buf[0], 12);
+}
+
+void w_hex64(writer_t *w, u64 v)
+{
+    _w_before_elem(w);
+    u8 *hex = "0123456789ABCDEF";
+    u8 buf[24];
+    buf[0] = '"';
+    buf[1] = '0';
+    buf[2] = 'x';
+    for (i32 i = 0; i < 16; i++)
+    {
+        buf[3 + i] = hex[(u32)((v >> (u32)((15 - i) * 4)) & 0xF)];
+    }
+    buf[19] = '"';
+    buf[20] = 0;
+    _w_raw(w, &buf[0], 20);
+}
+
+void w_f64(writer_t *w, f64 v, i32 prec = 4)
+{
+    _w_before_elem(w);
+    if (v != v) /* NaN guard */
+    {
+        _w_raw(w, "0", 1);
+        return;
+    }
+    if (prec < 0) { prec = 0; }
+    if (prec > 6) { prec = 6; }
+
+    u8 buf[48];
+    u32 pos = 0;
+    if (v < 0.0)
+    {
+        buf[pos++] = '-';
+        v = -v;
+    }
+    f64 mul = 1.0;
+    for (i32 i = 0; i < prec; i++)
+    {
+        mul = mul * 10.0;
+    }
+    u64 scaled = (u64)(v * mul + 0.5);
+    u64 ipart  = scaled / (u64)mul;
+    u64 fpart  = scaled % (u64)mul;
+
+    u8 ibuf[24];
+    std::itoa((i64)ipart, &ibuf[0], 10);
+    u32 il = (u32)c::strlen(&ibuf[0]);
+    c::memcpy(&buf[pos], &ibuf[0], (u64)il);
+    pos = pos + il;
+
+    if (prec > 0 && fpart > 0)
+    {
+        buf[pos++] = '.';
+        u8 fbuf[8];
+        u64 tmp = fpart;
+        for (i32 i = prec - 1; i >= 0; i--)
+        {
+            fbuf[i] = (u8)('0' + (tmp % 10));
+            tmp = tmp / 10;
+        }
+        i32 end = prec;
+        while (end > 1 && fbuf[end - 1] == '0')
+        {
+            end--;
+        }
+        for (i32 i = 0; i < end; i++)
+        {
+            buf[pos++] = fbuf[i];
+        }
+    }
+    buf[pos] = 0;
+    _w_raw(w, &buf[0], pos);
+}
+
+void w_f32(writer_t *w, f32 v, i32 prec = 4)
+{
+    w_f64(w, (f64)v, prec);
+}
+
+void w_bool(writer_t *w, bool v)
+{
+    _w_before_elem(w);
+    if (v)
+    {
+        _w_raw(w, "true", 4);
+    }
+    else
+    {
+        _w_raw(w, "false", 5);
+    }
+}
+
+void w_null(writer_t *w)
+{
+    _w_before_elem(w);
+    _w_raw(w, "null", 4);
+}
+
+/* ---- Keyed Convenience Helpers ---- */
+
+void w_kv_str(writer_t *w, u8 *k, u8 *v)       { w_key(w, k); w_str(w, v); }
+void w_kv_i64(writer_t *w, u8 *k, i64 v)       { w_key(w, k); w_i64(w, v); }
+void w_kv_u64(writer_t *w, u8 *k, u64 v)       { w_key(w, k); w_u64(w, v); }
+void w_kv_f32(writer_t *w, u8 *k, f32 v)       { w_key(w, k); w_f32(w, v, 4); }
+void w_kv_f64(writer_t *w, u8 *k, f64 v)       { w_key(w, k); w_f64(w, v, 5); }
+void w_kv_bool(writer_t *w, u8 *k, bool v)     { w_key(w, k); w_bool(w, v); }
+void w_kv_hex32(writer_t *w, u8 *k, u32 v)     { w_key(w, k); w_hex32(w, v); }
+void w_kv_hex64(writer_t *w, u8 *k, u64 v)     { w_key(w, k); w_hex64(w, v); }
+
+void w_kv_f32_arr(writer_t *w, u8 *k, f32 *vals, u32 count)
+{
+    w_key(w, k);
+    bool prev_p = w->pretty;
+    w->pretty = false;
+    w_arr_begin(w);
+    for (u32 i = 0; i < count; i++)
+    {
+        w_f32(w, vals[i], 4);
+    }
+    w_arr_end(w);
+    w->pretty = prev_p;
+}
+
+void w_kv_vec3(writer_t *w, u8 *k, f32 x, f32 y, f32 z)
+{
+    f32 v[3];
+    v[0] = x;
+    v[1] = y;
+    v[2] = z;
+    w_kv_f32_arr(w, k, &v[0], 3);
+}
+
+//# Atomically save a json::writer_t buffer to an FPFS path via fpfs_save_path_if.
+bool w_save_fpfs(writer_t *w, u8 *fpfs_path)
+{
+    if (!w || w->oom || !w->buf || !fpfs_path || fpfs_path[0] != '/')
+    {
+        return false;
+    }
+    if (w->pretty && (w->len == 0 || w->buf[w->len - 1] != '\n'))
+    {
+        _w_ch(w, '\n');
+    }
+    if (w->oom)
+    {
+        return false;
+    }
+
+    u32 gen = c::fpfs_mount_generation();
+    u32 expected_lba = 0;
+    fpfs_dirent_t old;
+    if (c::fpfs_resolve_path(fpfs_path, 0, 0, (u8 *)&old) == 0)
+    {
+        if ((old.flags & FPFS_FLAG_DIR) != 0)
+        {
+            return false;
+        }
+        expected_lba = old.start_lba;
+    }
+    return (c::fpfs_save_path_if(fpfs_path, w->buf, w->len, gen, expected_lba) == 0);
+}
+
+} // namespace json
+
+#endif

@@ -1,0 +1,1296 @@
+/*************************************************************************************//*
+/
+/  JonOS Soft Liminal 5-Formant Klatt-80 Speech Synthesizer (/lib/tts/klatt_liminal.mosl)
+/   - Smooth Rosenberg/LF glottal pulse with warm spectral tilt (zero sawtooth buzz)
+/   - 5-formant cascade vocal tract (F1..F5) + nasal pole/zero antiresonance (M/N/NG)
+/   - Parallel fricative/plosive VOT burst tract with locus coarticulation & diphthongs
+/   - Natural phrase prosody (stress arch, declination, continuation & question rise)
+/   - Optional Liminal Tape-Room warmth (3.8 kHz rolloff + subtle short room slapback)
+/   - 5 voice profiles: Uncanny, Warm Radio, Alien, Liminal Soft Boy, Liminal Soft Girl
+/   - Time-sliced incremental synthesis + zero heap/PMM leaks (recycled PCM buffer)
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_TTS_KLATT_LIMINAL
+#define MOSL_TTS_KLATT_LIMINAL
+
+#include "/lib/c/all.mosl"
+#include "/lib/math.mosl"
+#include "/lib/aot/mixer.mosl"
+#include "/lib/audio/conv_reverb.mosl"
+#include "/lib/tts/lexicon.mosl"
+
+#define TTS_RATE_HZ            16000
+#define TTS_MAX_PHONEMES       640
+#define TTS_MAX_SEC            30
+#define TTS_MAX_SAMPLES        (TTS_RATE_HZ * TTS_MAX_SEC)
+#define TTS_ROOM_RING_LEN      1536
+
+/* Voice Profiles (0..2 preserve SEA_TTS_VOICE_* IDs exactly; 3..4 add Liminal Soft profiles) */
+#define TTS_VOICE_UNCANNY      0
+#define TTS_VOICE_RADIO        1
+#define TTS_VOICE_ALIEN        2
+#define TTS_VOICE_LIMINAL_BOY  3
+#define TTS_VOICE_LIMINAL_GIRL 4
+#define TTS_VOICE_COUNT        5
+
+namespace tts
+{
+
+struct klatt_params_t
+{
+    u32 voice_mode;    /* TTS_VOICE_* */
+    f32 base_pitch;    /* Hz (e.g. 124 boy, 188 girl, 102 alien) */
+    f32 speed;         /* 0.65f..1.55f (1.0f default) */
+    f32 breath_mix;    /* 0.0f..0.40f (aspiration / radio static) */
+    f32 warmth;        /* 0.0f..1.0f (tape rolloff + warmth damping) */
+    f32 ring_hz;       /* shimmer/ring-mod frequency for TTS_VOICE_ALIEN */
+    f32 tract_scale;   /* 0.85f..1.25f vocal-tract formant scaling (0 = auto from pitch) */
+    u32 reverb_preset; /* PSX_IR_* preset ID for convolution reverb */
+    f32 reverb_mix;    /* 0.0f..1.0f PSX convolution reverb wet blend (0 = dry) */
+};
+
+struct _klatt_res_t
+{
+    f32 y1;
+    f32 y2;
+    f32 a;
+    f32 b;
+    f32 c;
+};
+
+struct _klatt_zero_t
+{
+    f32 x1;
+    f32 x2;
+    f32 a;
+    f32 b;
+    f32 c;
+};
+
+struct _klatt_ph_spec_t
+{
+    f32 f1;
+    f32 f2;
+    f32 f3;
+    f32 f1_end;     /* diphthong glide target (equals f1 for monophthongs) */
+    f32 f2_end;
+    f32 f3_end;
+    f32 bw1;
+    f32 bw2;
+    f32 bw3;
+    f32 dur_ms;
+    f32 voiced;
+    f32 asp;        /* aspiration noise fed into cascade tract (H, VOT) */
+    f32 fric;       /* parallel fricative/burst noise level */
+    f32 fric_fc1;   /* parallel primary band */
+    f32 fric_bw1;
+    f32 fric_fc2;   /* parallel secondary shelf */
+    f32 nasal_zero; /* >0 enables nasal pole/zero antiresonance */
+    u8  cls;        /* 0=pause, 1=vowel, 2=sonorant, 3=nasal, 4=fric, 5=stop, 6=affric */
+    u8  _pad[3];
+};
+
+struct klatt_stream_t
+{
+    bool           active;
+    bool           done;
+    klatt_params_t cfg;
+    f32            pitch_hz;
+    f32            speed;
+    f32            breath_mix;
+    f32            warmth;
+    f32            ring_hz;
+    f32            tract_scale;
+    bool           is_question;
+
+    u8             phs[TTS_MAX_PHONEMES];
+    u8             stress[TTS_MAX_PHONEMES];
+    u32            ph_frames[TTS_MAX_PHONEMES];
+    u32            ph_count;
+    u32            speech_frames;
+    u32            total_frames;
+    u32            cur_p;
+    u32            cur_s;
+    u32            synth_idx;
+    u32            out_idx;
+    u32            reverb_preset;
+    f32            reverb_mix;
+
+    /* 5-formant cascade + nasal pole/zero + dual parallel fricative resonators */
+    _klatt_res_t   r1;
+    _klatt_res_t   r2;
+    _klatt_res_t   r3;
+    _klatt_res_t   r4;
+    _klatt_res_t   r5;
+    _klatt_res_t   rnp;
+    _klatt_zero_t  rnz;
+    _klatt_res_t   rf1;
+    _klatt_res_t   rf2;
+
+    /* Smoothly interpolated acoustic parameters */
+    f32            cur_f1;
+    f32            cur_f2;
+    f32            cur_f3;
+    f32            cur_bw1;
+    f32            cur_bw2;
+    f32            cur_bw3;
+    f32            cur_v;
+    f32            cur_asp;
+    f32            cur_fric;
+    f32            cur_nasal;
+    f32            cur_nz_f;
+    f32            cur_f0_mul;
+
+    /* Cached resonator frequencies to skip redundant cos/exp calls */
+    f32            last_f1;
+    f32            last_f2;
+    f32            last_f3;
+    f32            last_bw1;
+    f32            last_bw2;
+    f32            last_bw3;
+    f32            last_nz;
+
+    /* Glottal oscillator, spectral tilt, radiation, radio/alien & liminal tape-room state */
+    f32            glot_ph;
+    f32            glot_ph2;
+    f32            ring_ph;
+    f32            tilt_lp;
+    f32            rad_prev;
+    f32            hp_prev_x;
+    f32            hp_prev_y;
+    f32            lp_prev;
+    f32            tape_lp;
+    f32            dc_x;
+    f32            dc_y;
+    u32            lfsr;
+
+    f32            room_ring[TTS_ROOM_RING_LEN];
+    u32            room_pos;
+
+    /* Partitioned FFT PSX Convolution Reverb state (reused across begin calls, freed in free) */
+    conv::engine_t *conv_eng;
+    f32            rev_in[CONV_BLK];
+    u32            rev_fill;
+
+    /* Recycled PCM output buffer */
+    i16           *pcm;
+    u32            pcm_cap;
+};
+
+/* ---- Default Voice Presets ---- */
+
+//# Return human-readable name for a TTS_VOICE_* profile ID.
+u8 *klatt_voice_name(u32 voice_mode)
+{
+    if (voice_mode == TTS_VOICE_RADIO)        { return "Warm Radio"; }
+    if (voice_mode == TTS_VOICE_ALIEN)        { return "Alien Resonance"; }
+    if (voice_mode == TTS_VOICE_LIMINAL_BOY)  { return "Liminal Soft (Boy)"; }
+    if (voice_mode == TTS_VOICE_LIMINAL_GIRL) { return "Liminal Soft (Girl)"; }
+    return "Uncanny Neighbor";
+}
+
+//# Build default Klatt-80 parameters for any TTS_VOICE_* profile.
+klatt_params_t klatt_params_default(u32 voice_mode = TTS_VOICE_LIMINAL_BOY)
+{
+    klatt_params_t p;
+    c::memset((u8 *)&p, 0, sizeof(klatt_params_t));
+    p.voice_mode = voice_mode;
+
+    if (voice_mode == TTS_VOICE_RADIO)
+    {
+        p.base_pitch    = 130.0f;
+        p.speed         = 1.02f;
+        p.breath_mix    = 0.14f;
+        p.warmth        = 0.42f;
+        p.ring_hz       = 0.0f;
+        p.tract_scale   = 1.00f;
+        p.reverb_preset = PSX_IR_ROOM;
+        p.reverb_mix    = 0.22f;
+    }
+    else if (voice_mode == TTS_VOICE_ALIEN)
+    {
+        p.base_pitch    = 102.0f;
+        p.speed         = 0.88f;
+        p.breath_mix    = 0.08f;
+        p.warmth        = 0.74f;
+        p.ring_hz       = 44.0f;
+        p.tract_scale   = 0.94f;
+        p.reverb_preset = PSX_IR_SPACE_ECHO;
+        p.reverb_mix    = 0.58f;
+    }
+    else if (voice_mode == TTS_VOICE_LIMINAL_GIRL)
+    {
+        p.base_pitch    = 188.0f;
+        p.speed         = 0.98f;
+        p.breath_mix    = 0.08f;
+        p.warmth        = 0.62f;
+        p.ring_hz       = 0.0f;
+        p.tract_scale   = 1.13f;
+        p.reverb_preset = PSX_IR_HALL;
+        p.reverb_mix    = 0.44f;
+    }
+    else if (voice_mode == TTS_VOICE_LIMINAL_BOY)
+    {
+        p.base_pitch    = 124.0f;
+        p.speed         = 0.98f;
+        p.breath_mix    = 0.07f;
+        p.warmth        = 0.62f;
+        p.ring_hz       = 0.0f;
+        p.tract_scale   = 1.00f;
+        p.reverb_preset = PSX_IR_HALL;
+        p.reverb_mix    = 0.44f;
+    }
+    else
+    {
+        p.voice_mode    = TTS_VOICE_UNCANNY;
+        p.base_pitch    = 132.0f;
+        p.speed         = 0.96f;
+        p.breath_mix    = 0.07f;
+        p.warmth        = 0.66f;
+        p.ring_hz       = 0.0f;
+        p.tract_scale   = 0.0f; /* auto-derived from base_pitch */
+        p.reverb_preset = PSX_IR_HALL;
+        p.reverb_mix    = 0.48f;
+    }
+    return p;
+}
+
+/* ---- Klatt-80 Resonator & Antiresonator Primitives ---- */
+
+void _k_res_reset(_klatt_res_t *r)
+{
+    r->y1 = 0.0f;
+    r->y2 = 0.0f;
+    r->a  = 1.0f;
+    r->b  = 0.0f;
+    r->c  = 0.0f;
+}
+
+void _k_res_tune(_klatt_res_t *r, f32 freq_hz, f32 bw_hz, f32 fs)
+{
+    f32 f   = clamp_f32(freq_hz, 80.0f, fs * 0.45f);
+    f32 b   = clamp_f32(bw_hz, 40.0f, 2400.0f);
+    f32 rad = exp_f32(-PI_F32 * b / fs);
+    r->c    = -(rad * rad);
+    r->b    = 2.0f * rad * cos_f32(TAU_F32 * f / fs);
+    r->a    = 1.0f - r->b - r->c;
+}
+
+inline f32 _k_res_step(_klatt_res_t *r, f32 x)
+{
+    f32 y = r->a * x + r->b * r->y1 + r->c * r->y2;
+    r->y2 = r->y1;
+    r->y1 = y;
+    return y;
+}
+
+void _k_zero_reset(_klatt_zero_t *z)
+{
+    z->x1 = 0.0f;
+    z->x2 = 0.0f;
+    z->a  = 1.0f;
+    z->b  = 0.0f;
+    z->c  = 0.0f;
+}
+
+void _k_zero_tune(_klatt_zero_t *z, f32 freq_hz, f32 bw_hz, f32 fs)
+{
+    f32 f   = clamp_f32(freq_hz, 200.0f, fs * 0.44f);
+    f32 b   = clamp_f32(bw_hz, 60.0f, 1200.0f);
+    f32 rad = exp_f32(-PI_F32 * b / fs);
+    f32 c   = -(rad * rad);
+    f32 b0  = 2.0f * rad * cos_f32(TAU_F32 * f / fs);
+    f32 a0  = 1.0f - b0 - c;
+    if (abs_f32(a0) < 0.02f)
+    {
+        a0 = 0.02f;
+    }
+    f32 inv_a = 1.0f / a0;
+    z->a = inv_a;
+    z->b = -b0 * inv_a;
+    z->c = -c * inv_a;
+}
+
+inline f32 _k_zero_step(_klatt_zero_t *z, f32 x)
+{
+    f32 y = z->a * x + z->b * z->x1 + z->c * z->x2;
+    z->x2 = z->x1;
+    z->x1 = x;
+    return y;
+}
+
+/* ---- Acoustic Phoneme Table (General American Formants, Diphthongs & Loci) ---- */
+
+void _klatt_ph_spec(u8 ph, _klatt_ph_spec_t *s)
+{
+    s->f1         = 500.0f;
+    s->f2         = 1480.0f;
+    s->f3         = 2480.0f;
+    s->f1_end     = 500.0f;
+    s->f2_end     = 1480.0f;
+    s->f3_end     = 2480.0f;
+    s->bw1        = 65.0f;
+    s->bw2        = 95.0f;
+    s->bw3        = 135.0f;
+    s->dur_ms     = 76.0f;
+    s->voiced     = 0.0f;
+    s->asp        = 0.0f;
+    s->fric       = 0.0f;
+    s->fric_fc1   = 3600.0f;
+    s->fric_bw1   = 650.0f;
+    s->fric_fc2   = 5200.0f;
+    s->nasal_zero = 0.0f;
+    s->cls        = 0;
+
+    if (ph == TTS_PH_SIL)   { s->dur_ms = 22.0f;  return; }
+    if (ph == TTS_PH_PAU_S) { s->dur_ms = 28.0f;  return; }
+    if (ph == TTS_PH_PAU_M) { s->dur_ms = 140.0f; return; }
+    if (ph == TTS_PH_PAU_L) { s->dur_ms = 250.0f; return; }
+
+    /* Monophthong Vowels (cls = 1) */
+    if (ph == TTS_PH_IY)
+    {
+        s->f1 = 285.0f; s->f2 = 2280.0f; s->f3 = 2960.0f;
+        s->bw1 = 55.0f; s->bw2 = 90.0f;  s->bw3 = 140.0f;
+        s->dur_ms = 96.0f; s->voiced = 1.0f; s->cls = 1;
+    }
+    else if (ph == TTS_PH_IH)
+    {
+        s->f1 = 410.0f; s->f2 = 1960.0f; s->f3 = 2580.0f;
+        s->bw1 = 60.0f; s->bw2 = 95.0f;  s->bw3 = 135.0f;
+        s->dur_ms = 76.0f; s->voiced = 0.96f; s->cls = 1;
+    }
+    else if (ph == TTS_PH_EH)
+    {
+        s->f1 = 550.0f; s->f2 = 1790.0f; s->f3 = 2500.0f;
+        s->bw1 = 65.0f; s->bw2 = 95.0f;  s->bw3 = 135.0f;
+        s->dur_ms = 86.0f; s->voiced = 1.0f; s->cls = 1;
+    }
+    else if (ph == TTS_PH_AE)
+    {
+        s->f1 = 685.0f; s->f2 = 1690.0f; s->f3 = 2460.0f;
+        s->bw1 = 75.0f; s->bw2 = 105.0f; s->bw3 = 140.0f;
+        s->dur_ms = 98.0f; s->voiced = 1.0f; s->cls = 1;
+    }
+    else if (ph == TTS_PH_AA)
+    {
+        s->f1 = 720.0f; s->f2 = 1120.0f; s->f3 = 2520.0f;
+        s->bw1 = 80.0f; s->bw2 = 95.0f;  s->bw3 = 140.0f;
+        s->dur_ms = 98.0f; s->voiced = 1.0f; s->cls = 1;
+    }
+    else if (ph == TTS_PH_AO)
+    {
+        s->f1 = 580.0f; s->f2 = 880.0f;  s->f3 = 2500.0f;
+        s->bw1 = 75.0f; s->bw2 = 85.0f;  s->bw3 = 140.0f;
+        s->dur_ms = 96.0f; s->voiced = 1.0f; s->cls = 1;
+    }
+    else if (ph == TTS_PH_UH)
+    {
+        s->f1 = 445.0f; s->f2 = 1040.0f; s->f3 = 2380.0f;
+        s->bw1 = 65.0f; s->bw2 = 90.0f;  s->bw3 = 135.0f;
+        s->dur_ms = 78.0f; s->voiced = 0.96f; s->cls = 1;
+    }
+    else if (ph == TTS_PH_UW)
+    {
+        s->f1 = 315.0f; s->f2 = 870.0f;  s->f3 = 2260.0f;
+        s->bw1 = 60.0f; s->bw2 = 85.0f;  s->bw3 = 130.0f;
+        s->dur_ms = 98.0f; s->voiced = 1.0f; s->cls = 1;
+    }
+    else if (ph == TTS_PH_AH)
+    {
+        s->f1 = 560.0f; s->f2 = 1280.0f; s->f3 = 2440.0f;
+        s->bw1 = 75.0f; s->bw2 = 100.0f; s->bw3 = 140.0f;
+        s->dur_ms = 72.0f; s->voiced = 0.92f; s->cls = 1;
+    }
+    else if (ph == TTS_PH_ER)
+    {
+        s->f1 = 480.0f; s->f2 = 1350.0f; s->f3 = 1680.0f;
+        s->bw1 = 65.0f; s->bw2 = 95.0f;  s->bw3 = 115.0f;
+        s->dur_ms = 92.0f; s->voiced = 0.96f; s->cls = 1;
+    }
+    /* True Gliding Diphthongs (cls = 1) */
+    else if (ph == TTS_PH_EY)
+    {
+        s->f1 = 520.0f; s->f2 = 1850.0f; s->f3 = 2540.0f;
+        s->f1_end = 310.0f; s->f2_end = 2260.0f; s->f3_end = 2900.0f;
+        s->dur_ms = 128.0f; s->voiced = 1.0f; s->cls = 1;
+        return;
+    }
+    else if (ph == TTS_PH_AY)
+    {
+        s->f1 = 710.0f; s->f2 = 1180.0f; s->f3 = 2500.0f;
+        s->f1_end = 320.0f; s->f2_end = 2220.0f; s->f3_end = 2850.0f;
+        s->dur_ms = 136.0f; s->voiced = 1.0f; s->cls = 1;
+        return;
+    }
+    else if (ph == TTS_PH_OW)
+    {
+        s->f1 = 530.0f; s->f2 = 920.0f;  s->f3 = 2450.0f;
+        s->f1_end = 330.0f; s->f2_end = 780.0f;  s->f3_end = 2280.0f;
+        s->dur_ms = 128.0f; s->voiced = 1.0f; s->cls = 1;
+        return;
+    }
+    else if (ph == TTS_PH_AW)
+    {
+        s->f1 = 710.0f; s->f2 = 1240.0f; s->f3 = 2480.0f;
+        s->f1_end = 350.0f; s->f2_end = 820.0f;  s->f3_end = 2280.0f;
+        s->dur_ms = 136.0f; s->voiced = 1.0f; s->cls = 1;
+        return;
+    }
+    else if (ph == TTS_PH_OY)
+    {
+        s->f1 = 540.0f; s->f2 = 860.0f;  s->f3 = 2480.0f;
+        s->f1_end = 320.0f; s->f2_end = 2200.0f; s->f3_end = 2850.0f;
+        s->dur_ms = 136.0f; s->voiced = 1.0f; s->cls = 1;
+        return;
+    }
+    /* Nasals with Pole/Zero Antiresonance (cls = 3) */
+    else if (ph == TTS_PH_M)
+    {
+        s->f1 = 270.0f; s->f2 = 1050.0f; s->f3 = 2200.0f;
+        s->bw1 = 90.0f; s->bw2 = 180.0f; s->bw3 = 220.0f;
+        s->dur_ms = 66.0f; s->voiced = 0.72f; s->nasal_zero = 1100.0f; s->cls = 3;
+    }
+    else if (ph == TTS_PH_N)
+    {
+        s->f1 = 270.0f; s->f2 = 1720.0f; s->f3 = 2620.0f;
+        s->bw1 = 90.0f; s->bw2 = 180.0f; s->bw3 = 220.0f;
+        s->dur_ms = 62.0f; s->voiced = 0.72f; s->nasal_zero = 1650.0f; s->cls = 3;
+    }
+    else if (ph == TTS_PH_NG)
+    {
+        s->f1 = 270.0f; s->f2 = 2150.0f; s->f3 = 2750.0f;
+        s->bw1 = 95.0f; s->bw2 = 195.0f; s->bw3 = 230.0f;
+        s->dur_ms = 72.0f; s->voiced = 0.70f; s->nasal_zero = 2150.0f; s->cls = 3;
+    }
+    /* Liquids & Glides (cls = 2) */
+    else if (ph == TTS_PH_L)
+    {
+        s->f1 = 350.0f; s->f2 = 1020.0f; s->f3 = 2650.0f;
+        s->bw1 = 75.0f; s->bw2 = 110.0f; s->bw3 = 160.0f;
+        s->dur_ms = 64.0f; s->voiced = 0.84f; s->cls = 2;
+    }
+    else if (ph == TTS_PH_R)
+    {
+        s->f1 = 410.0f; s->f2 = 1280.0f; s->f3 = 1580.0f;
+        s->bw1 = 75.0f; s->bw2 = 105.0f; s->bw3 = 120.0f;
+        s->dur_ms = 64.0f; s->voiced = 0.84f; s->cls = 2;
+    }
+    else if (ph == TTS_PH_W)
+    {
+        s->f1 = 300.0f; s->f2 = 640.0f;  s->f3 = 2220.0f;
+        s->bw1 = 70.0f; s->bw2 = 95.0f;  s->bw3 = 150.0f;
+        s->dur_ms = 60.0f; s->voiced = 0.85f; s->cls = 2;
+    }
+    else if (ph == TTS_PH_Y)
+    {
+        s->f1 = 285.0f; s->f2 = 2240.0f; s->f3 = 2940.0f;
+        s->bw1 = 65.0f; s->bw2 = 95.0f;  s->bw3 = 150.0f;
+        s->dur_ms = 58.0f; s->voiced = 0.85f; s->cls = 2;
+    }
+    /* Fricatives (cls = 4) */
+    else if (ph == TTS_PH_S)
+    {
+        s->f1 = 310.0f; s->f2 = 1720.0f; s->f3 = 2680.0f;
+        s->dur_ms = 84.0f; s->fric = 0.72f; s->fric_fc1 = 4800.0f; s->fric_bw1 = 720.0f; s->fric_fc2 = 6200.0f; s->cls = 4;
+    }
+    else if (ph == TTS_PH_Z)
+    {
+        s->f1 = 310.0f; s->f2 = 1720.0f; s->f3 = 2680.0f;
+        s->dur_ms = 72.0f; s->voiced = 0.56f; s->fric = 0.50f; s->fric_fc1 = 4600.0f; s->fric_bw1 = 750.0f; s->fric_fc2 = 6000.0f; s->cls = 4;
+    }
+    else if (ph == TTS_PH_SH)
+    {
+        s->f1 = 320.0f; s->f2 = 1960.0f; s->f3 = 2650.0f;
+        s->dur_ms = 86.0f; s->fric = 0.70f; s->fric_fc1 = 2550.0f; s->fric_bw1 = 520.0f; s->fric_fc2 = 3600.0f; s->cls = 4;
+    }
+    else if (ph == TTS_PH_ZH)
+    {
+        s->f1 = 320.0f; s->f2 = 1960.0f; s->f3 = 2650.0f;
+        s->dur_ms = 72.0f; s->voiced = 0.58f; s->fric = 0.48f; s->fric_fc1 = 2500.0f; s->fric_bw1 = 540.0f; s->fric_fc2 = 3450.0f; s->cls = 4;
+    }
+    else if (ph == TTS_PH_F)
+    {
+        s->f1 = 330.0f; s->f2 = 1280.0f; s->f3 = 2450.0f;
+        s->dur_ms = 76.0f; s->fric = 0.42f; s->fric_fc1 = 2900.0f; s->fric_bw1 = 980.0f; s->fric_fc2 = 5400.0f; s->cls = 4;
+    }
+    else if (ph == TTS_PH_V)
+    {
+        s->f1 = 330.0f; s->f2 = 1280.0f; s->f3 = 2450.0f;
+        s->dur_ms = 64.0f; s->voiced = 0.62f; s->fric = 0.28f; s->fric_fc1 = 2800.0f; s->fric_bw1 = 950.0f; s->fric_fc2 = 5100.0f; s->cls = 4;
+    }
+    else if (ph == TTS_PH_TH)
+    {
+        s->f1 = 330.0f; s->f2 = 1560.0f; s->f3 = 2560.0f;
+        s->dur_ms = 74.0f; s->fric = 0.40f; s->fric_fc1 = 3400.0f; s->fric_bw1 = 1050.0f; s->fric_fc2 = 5800.0f; s->cls = 4;
+    }
+    else if (ph == TTS_PH_DH)
+    {
+        s->f1 = 330.0f; s->f2 = 1560.0f; s->f3 = 2560.0f;
+        s->dur_ms = 56.0f; s->voiced = 0.66f; s->fric = 0.24f; s->fric_fc1 = 3200.0f; s->fric_bw1 = 980.0f; s->fric_fc2 = 5200.0f; s->cls = 4;
+    }
+    else if (ph == TTS_PH_HH)
+    {
+        /* Glottal fricative: pure cascade aspiration shaped by the following vowel! */
+        s->f1 = 520.0f; s->f2 = 1500.0f; s->f3 = 2480.0f;
+        s->dur_ms = 62.0f; s->asp = 0.56f; s->cls = 4;
+    }
+    /* Plosives (cls = 5) & Affricates (cls = 6) */
+    else if (ph == TTS_PH_P)
+    {
+        s->f1 = 260.0f; s->f2 = 900.0f;  s->f3 = 2120.0f;
+        s->dur_ms = 76.0f; s->asp = 0.46f; s->fric = 0.52f; s->fric_fc1 = 1150.0f; s->fric_bw1 = 520.0f; s->fric_fc2 = 2400.0f; s->cls = 5;
+    }
+    else if (ph == TTS_PH_B)
+    {
+        s->f1 = 260.0f; s->f2 = 900.0f;  s->f3 = 2120.0f;
+        s->dur_ms = 60.0f; s->voiced = 0.62f; s->fric = 0.30f; s->fric_fc1 = 1100.0f; s->fric_bw1 = 500.0f; s->fric_fc2 = 2200.0f; s->cls = 5;
+    }
+    else if (ph == TTS_PH_T)
+    {
+        s->f1 = 280.0f; s->f2 = 1800.0f; s->f3 = 2720.0f;
+        s->dur_ms = 76.0f; s->asp = 0.48f; s->fric = 0.66f; s->fric_fc1 = 3850.0f; s->fric_bw1 = 780.0f; s->fric_fc2 = 5600.0f; s->cls = 5;
+    }
+    else if (ph == TTS_PH_D)
+    {
+        s->f1 = 280.0f; s->f2 = 1800.0f; s->f3 = 2720.0f;
+        s->dur_ms = 58.0f; s->voiced = 0.64f; s->fric = 0.36f; s->fric_fc1 = 3500.0f; s->fric_bw1 = 760.0f; s->fric_fc2 = 5000.0f; s->cls = 5;
+    }
+    else if (ph == TTS_PH_K)
+    {
+        s->f1 = 280.0f; s->f2 = 2050.0f; s->f3 = 2500.0f;
+        s->dur_ms = 78.0f; s->asp = 0.48f; s->fric = 0.60f; s->fric_fc1 = 2200.0f; s->fric_bw1 = 620.0f; s->fric_fc2 = 3400.0f; s->cls = 5;
+    }
+    else if (ph == TTS_PH_G)
+    {
+        s->f1 = 280.0f; s->f2 = 2000.0f; s->f3 = 2480.0f;
+        s->dur_ms = 60.0f; s->voiced = 0.64f; s->fric = 0.34f; s->fric_fc1 = 2050.0f; s->fric_bw1 = 600.0f; s->fric_fc2 = 3100.0f; s->cls = 5;
+    }
+    else if (ph == TTS_PH_CH)
+    {
+        s->f1 = 300.0f; s->f2 = 1980.0f; s->f3 = 2680.0f;
+        s->dur_ms = 92.0f; s->asp = 0.25f; s->fric = 0.72f; s->fric_fc1 = 2750.0f; s->fric_bw1 = 580.0f; s->fric_fc2 = 4100.0f; s->cls = 6;
+    }
+    else if (ph == TTS_PH_JH)
+    {
+        s->f1 = 300.0f; s->f2 = 1980.0f; s->f3 = 2680.0f;
+        s->dur_ms = 82.0f; s->voiced = 0.58f; s->fric = 0.48f; s->fric_fc1 = 2600.0f; s->fric_bw1 = 580.0f; s->fric_fc2 = 3800.0f; s->cls = 6;
+    }
+
+    s->f1_end = s->f1;
+    s->f2_end = s->f2;
+    s->f3_end = s->f3;
+}
+
+/* ---- Incremental Klatt-80 Lifecycle & Synthesis ---- */
+
+//# Free any PCM & convolution buffers owned by a klatt_stream_t (guaranteed 0 PMM/heap leaks).
+void klatt_stream_free(klatt_stream_t *st)
+{
+    if (!st)
+    {
+        return;
+    }
+    if (st->conv_eng)
+    {
+        conv::engine_free(st->conv_eng);
+        c::free((u8 *)st->conv_eng);
+        st->conv_eng = (conv::engine_t *)(0);
+    }
+    if (st->pcm)
+    {
+        c::free((u8 *)st->pcm);
+        st->pcm = (i16 *)(0);
+    }
+    st->pcm_cap       = 0;
+    st->active        = false;
+    st->done          = false;
+    st->synth_idx     = 0;
+    st->out_idx       = 0;
+    st->speech_frames = 0;
+    st->total_frames  = 0;
+    st->rev_fill      = 0;
+}
+
+//# Prepare incremental 5-formant Klatt-80 synthesis (lexicon + prosody timing; reuses st->pcm & conv_eng).
+bool klatt_stream_begin(klatt_stream_t *st, u8 *text, klatt_params_t *params)
+{
+    if (!st || !text)
+    {
+        return false;
+    }
+
+    i16            *old_pcm  = st->pcm;
+    u32             old_cap  = st->pcm_cap;
+    conv::engine_t *old_conv = st->conv_eng;
+    c::memset((u8 *)st, 0, sizeof(klatt_stream_t));
+    st->pcm      = old_pcm;
+    st->pcm_cap  = old_cap;
+    st->conv_eng = old_conv;
+
+    klatt_params_t cfg = params ? *params : klatt_params_default(TTS_VOICE_LIMINAL_BOY);
+    st->cfg           = cfg;
+    st->pitch_hz      = clamp_f32(cfg.base_pitch, 60.0f, 340.0f);
+    st->speed         = clamp_f32(cfg.speed, 0.60f, 1.75f);
+    st->breath_mix    = clamp_f32(cfg.breath_mix, 0.0f, 0.45f);
+    st->warmth        = clamp_f32(cfg.warmth, 0.0f, 1.0f);
+    st->ring_hz       = clamp_f32(cfg.ring_hz, 0.0f, 360.0f);
+    st->reverb_preset = cfg.reverb_preset % PSX_IR_PRESET_COUNT;
+    st->reverb_mix    = clamp_f32(cfg.reverb_mix, 0.0f, 1.0f);
+
+    if (cfg.tract_scale >= 0.80f && cfg.tract_scale <= 1.30f)
+    {
+        st->tract_scale = cfg.tract_scale;
+    }
+    else
+    {
+        /* Auto female/youth vocal-tract formant scaling for higher base pitch */
+        f32 t = clamp_f32((st->pitch_hz - 138.0f) / 62.0f, 0.0f, 1.0f);
+        st->tract_scale = 1.00f + t * 0.13f;
+    }
+
+    st->ph_count = text_to_tokens(text, &st->phs[0], &st->stress[0], TTS_MAX_PHONEMES);
+    if (st->ph_count == 0)
+    {
+        return false;
+    }
+
+    u32 tlen = (u32)c::strlen(text);
+    while (tlen > 0 && (text[tlen - 1] == ' ' || text[tlen - 1] == '\n' || text[tlen - 1] == '\r'))
+    {
+        tlen--;
+    }
+    st->is_question = (tlen > 0 && text[tlen - 1] == '?');
+
+    /* Pre-calculate exact sample frames per phoneme (with stress & pre-pausal lengthening) */
+    f32 fs = (f32)TTS_RATE_HZ;
+    u32 total_frames = 0;
+    for (u32 p = 0; p < st->ph_count; p++)
+    {
+        _klatt_ph_spec_t sp;
+        _klatt_ph_spec(st->phs[p], &sp);
+        f32 dur = sp.dur_ms;
+        if (sp.cls == 1 && st->stress[p] == TTS_STRESS_PRIMARY)
+        {
+            dur = dur * 1.16f;
+        }
+        if (sp.cls == 1 && p + 1 < st->ph_count &&
+            (st->phs[p + 1] == TTS_PH_PAU_M || st->phs[p + 1] == TTS_PH_PAU_L))
+        {
+            dur = dur * 1.18f;
+        }
+        u32 nf = (u32)((dur / st->speed) * (fs * 0.001f));
+        if (nf < 48)
+        {
+            nf = 48;
+        }
+        if (total_frames + nf > TTS_MAX_SAMPLES)
+        {
+            nf = TTS_MAX_SAMPLES - total_frames;
+        }
+        st->ph_frames[p] = nf;
+        total_frames += nf;
+        if (total_frames >= TTS_MAX_SAMPLES)
+        {
+            st->ph_count = p + 1;
+            break;
+        }
+    }
+
+    st->speech_frames = (total_frames > 0) ? total_frames : 1;
+
+    /* Prepare PSX Convolution Reverb tail so decay rings out smoothly without ever cutting off */
+    u32 tail = 0;
+    if (st->reverb_mix > 0.005f)
+    {
+        conv::ir_t *ir = conv::tts_get_psx_ir(st->reverb_preset);
+        if (ir && ir->valid && ir->ir_frames > 0)
+        {
+            if (!st->conv_eng)
+            {
+                st->conv_eng = (conv::engine_t *)c::malloc(sizeof(conv::engine_t));
+                if (st->conv_eng)
+                {
+                    c::memset((u8 *)st->conv_eng, 0, sizeof(conv::engine_t));
+                    if (!conv::engine_init(st->conv_eng, TTS_RATE_HZ, CONV_TTS_MAX_PARTS, false))
+                    {
+                        c::free((u8 *)st->conv_eng);
+                        st->conv_eng = (conv::engine_t *)(0);
+                    }
+                }
+            }
+            if (st->conv_eng)
+            {
+                conv::engine_set_ir(st->conv_eng, ir);
+                conv::engine_reset(st->conv_eng);
+                bool is_rad = (st->cfg.voice_mode == TTS_VOICE_RADIO);
+                st->conv_eng->tone_lp = is_rad ? 0.56f : (0.48f + (1.0f - st->warmth) * 0.24f);
+                tail = ir->ir_frames;
+                if (tail > TTS_RATE_HZ * 2) { tail = TTS_RATE_HZ * 2; }
+                if (total_frames + tail > TTS_MAX_SAMPLES)
+                {
+                    tail = (TTS_MAX_SAMPLES > total_frames) ? (TTS_MAX_SAMPLES - total_frames) : 0;
+                }
+            }
+        }
+    }
+    else if (st->conv_eng)
+    {
+        conv::engine_set_ir(st->conv_eng, (conv::ir_t *)(0));
+    }
+
+    if (tail == 0 && st->warmth > 0.05f && total_frames + 1440 <= TTS_MAX_SAMPLES)
+    {
+        tail = 1440;
+    }
+    if (tail > 0 && st->ph_count < TTS_MAX_PHONEMES)
+    {
+        st->phs[st->ph_count]       = TTS_PH_SIL;
+        st->stress[st->ph_count]    = TTS_STRESS_NONE;
+        st->ph_frames[st->ph_count] = tail;
+        st->ph_count++;
+        total_frames += tail;
+    }
+
+    if (total_frames == 0)
+    {
+        return false;
+    }
+
+    if (!st->pcm || st->pcm_cap < total_frames)
+    {
+        if (st->pcm)
+        {
+            c::free((u8 *)st->pcm);
+            st->pcm     = (i16 *)(0);
+            st->pcm_cap = 0;
+        }
+        st->pcm = (i16 *)c::malloc((u64)total_frames * 2);
+        if (!st->pcm)
+        {
+            return false;
+        }
+        st->pcm_cap = total_frames;
+    }
+
+    st->total_frames = total_frames;
+
+    _k_res_reset(&st->r1);
+    _k_res_reset(&st->r2);
+    _k_res_reset(&st->r3);
+    _k_res_reset(&st->r4);
+    _k_res_reset(&st->r5);
+    _k_res_reset(&st->rnp);
+    _k_zero_reset(&st->rnz);
+    _k_res_reset(&st->rf1);
+    _k_res_reset(&st->rf2);
+
+    /* Fixed upper vocal tract formants F4, F5 and Nasal Pole FNP */
+    _k_res_tune(&st->r4,  3350.0f * st->tract_scale, 230.0f, fs);
+    _k_res_tune(&st->r5,  4280.0f * st->tract_scale, 320.0f, fs);
+    _k_res_tune(&st->rnp,  270.0f,                    90.0f, fs);
+    _k_zero_tune(&st->rnz, 1400.0f,                  140.0f, fs);
+
+    st->cur_f1     = 500.0f * st->tract_scale;
+    st->cur_f2     = 1480.0f * st->tract_scale;
+    st->cur_f3     = 2480.0f * st->tract_scale;
+    st->cur_bw1    = 70.0f;
+    st->cur_bw2    = 100.0f;
+    st->cur_bw3    = 140.0f;
+    st->cur_f0_mul = 1.0f;
+    st->last_f1    = -1.0f;
+    st->last_f2    = -1.0f;
+    st->last_f3    = -1.0f;
+    st->last_bw1   = -1.0f;
+    st->last_bw2   = -1.0f;
+    st->last_bw3   = -1.0f;
+    st->last_nz    = -1.0f;
+    st->lfsr       = 0xACE1BEEF;
+    st->active     = true;
+    st->done       = false;
+    return true;
+}
+
+/* Flush st->rev_in[0..rev_fill-1] through PSX Convolution Reverb + soft limiter into st->pcm. */
+void _klatt_flush_rev_block(klatt_stream_t *st)
+{
+    u32 n = st->rev_fill;
+    if (n == 0 || !st->pcm)
+    {
+        st->rev_fill = 0;
+        return;
+    }
+    for (u32 k = n; k < CONV_BLK; k++)
+    {
+        st->rev_in[k] = 0.0f;
+    }
+
+    f32 out_blk[CONV_BLK];
+    bool use_psx = (st->conv_eng != (conv::engine_t *)(0) &&
+                    st->conv_eng->ir != (conv::ir_t *)(0) &&
+                    st->reverb_mix > 0.005f);
+    if (use_psx)
+    {
+        f32 dry_g = 1.0f - st->reverb_mix * 0.28f;
+        f32 wet_g = st->reverb_mix * 1.15f;
+        conv::engine_process_mono_block512(st->conv_eng, &st->rev_in[0], &out_blk[0], dry_g, wet_g);
+    }
+    else
+    {
+        for (u32 k = 0; k < n; k++)
+        {
+            out_blk[k] = st->rev_in[k];
+        }
+    }
+
+    for (u32 k = 0; k < n && st->out_idx < st->total_frames; k++)
+    {
+        f32 env = 1.0f;
+        if (st->out_idx < 128)
+        {
+            env = (f32)st->out_idx * (1.0f / 128.0f);
+        }
+        else if (st->out_idx + 512 > st->total_frames)
+        {
+            env = (f32)(st->total_frames - st->out_idx) * (1.0f / 512.0f);
+        }
+
+        f32 x   = out_blk[k] * env * 1.65f;
+        f32 ax  = (x < 0.0f) ? -x : x;
+        f32 lim = x / (1.0f + 0.38f * ax);
+        i32 s16 = (i32)(clamp_f32(lim, -0.96f, 0.96f) * 28000.0f);
+        st->pcm[st->out_idx++] = (i16)s16;
+    }
+    st->rev_fill = 0;
+}
+
+//# Synthesize up to max_samples of an active klatt_stream_t; returns true once complete.
+bool klatt_stream_step(klatt_stream_t *st, u32 max_samples)
+{
+    if (!st || !st->pcm || !st->active)
+    {
+        return (st && st->done);
+    }
+
+    f32  fs           = (f32)TTS_RATE_HZ;
+    f32  inv_fs       = 1.0f / fs;
+    f32  inv_speech   = 1.0f / (f32)((st->speech_frames > 0) ? st->speech_frames : st->total_frames);
+    f32  wn_scale     = 1.0f / 32768.0f;
+    f32  ring_step    = st->ring_hz * inv_fs;
+    f32  ts           = st->tract_scale;
+    bool is_uncanny   = (st->cfg.voice_mode == TTS_VOICE_UNCANNY);
+    bool is_radio     = (st->cfg.voice_mode == TTS_VOICE_RADIO);
+    bool is_alien     = (st->cfg.voice_mode == TTS_VOICE_ALIEN);
+    bool use_psx      = (st->conv_eng != (conv::engine_t *)(0) &&
+                         st->conv_eng->ir != (conv::ir_t *)(0) &&
+                         st->reverb_mix > 0.005f);
+
+    /* Spectral tilt & warm tape rolloff soften harsh upper-mid buzz */
+    f32 tilt_a   = is_radio ? 0.50f : (0.28f + (1.0f - st->warmth) * 0.14f);
+    f32 tape_a   = is_radio ? 0.40f : (0.44f + (1.0f - st->warmth) * 0.30f);
+    f32 room_wet = (is_radio || use_psx) ? 0.0f : (st->warmth * (is_alien ? 0.22f : 0.13f));
+
+    u32 budget   = (max_samples > 0) ? max_samples : st->total_frames;
+    u32 done_now = 0;
+
+    while (st->cur_p < st->ph_count && st->synth_idx < st->total_frames && done_now < budget)
+    {
+        u32 p  = st->cur_p;
+        u32 nf = st->ph_frames[p];
+        if (nf == 0)
+        {
+            st->cur_p++;
+            st->cur_s = 0;
+            continue;
+        }
+
+        u8 ph = st->phs[p];
+        _klatt_ph_spec_t sp;
+        _klatt_ph_spec(ph, &sp);
+
+        /* Look ahead to next phoneme for HH vowel-shaping & stop locus coarticulation */
+        _klatt_ph_spec_t sp_next;
+        bool has_next_v = false;
+        if (p + 1 < st->ph_count)
+        {
+            _klatt_ph_spec(st->phs[p + 1], &sp_next);
+            if (sp_next.cls == 1 || sp_next.cls == 2)
+            {
+                has_next_v = true;
+            }
+        }
+        if (ph == TTS_PH_HH && has_next_v)
+        {
+            sp.f1 = sp_next.f1;
+            sp.f2 = sp_next.f2;
+            sp.f3 = sp_next.f3;
+            sp.f1_end = sp_next.f1;
+            sp.f2_end = sp_next.f2;
+            sp.f3_end = sp_next.f3;
+        }
+
+        if (st->cur_s == 0 && sp.fric > 0.01f)
+        {
+            _k_res_tune(&st->rf1, sp.fric_fc1, sp.fric_bw1, fs);
+            _k_res_tune(&st->rf2, sp.fric_fc2, sp.fric_bw1 * 1.25f, fs);
+        }
+
+        bool is_stressed = (st->stress[p] == TTS_STRESS_PRIMARY);
+        bool pre_comma   = (p + 1 < st->ph_count && st->phs[p + 1] == TTS_PH_PAU_M);
+        f32  inv_nf      = 1.0f / (f32)nf;
+        u32  s           = st->cur_s;
+
+        while (s < nf && st->synth_idx < st->total_frames && done_now < budget)
+        {
+            f32 local_t = (f32)s * inv_nf;
+
+            /* Update formant trajectories & resonator poles every 32 samples (2 ms) */
+            if ((s & 31) == 0)
+            {
+                /* Diphthong trajectory + consonant-to-vowel locus glide */
+                f32 g_t = clamp_f32((local_t - 0.18f) * 1.45f, 0.0f, 1.0f);
+                f32 tgt_f1 = (sp.f1 + (sp.f1_end - sp.f1) * g_t) * ts;
+                f32 tgt_f2 = (sp.f2 + (sp.f2_end - sp.f2) * g_t) * ts;
+                f32 tgt_f3 = (sp.f3 + (sp.f3_end - sp.f3) * g_t) * ts;
+
+                /* Anticipatory locus pull toward following vowel on stops/sonorants */
+                if (has_next_v && (sp.cls == 5 || sp.cls == 6 || sp.cls == 2) && local_t > 0.55f)
+                {
+                    f32 lt = (local_t - 0.55f) * 1.65f;
+                    if (lt > 0.72f) { lt = 0.72f; }
+                    tgt_f1 = tgt_f1 + (sp_next.f1 * ts - tgt_f1) * lt;
+                    tgt_f2 = tgt_f2 + (sp_next.f2 * ts - tgt_f2) * lt;
+                    tgt_f3 = tgt_f3 + (sp_next.f3 * ts - tgt_f3) * lt;
+                }
+
+                f32 coart = (sp.cls == 1) ? 0.34f : 0.44f;
+                st->cur_f1  = st->cur_f1  + (tgt_f1 - st->cur_f1)  * coart;
+                st->cur_f2  = st->cur_f2  + (tgt_f2 - st->cur_f2)  * coart;
+                st->cur_f3  = st->cur_f3  + (tgt_f3 - st->cur_f3)  * coart;
+                st->cur_bw1 = st->cur_bw1 + (sp.bw1 - st->cur_bw1) * 0.40f;
+                st->cur_bw2 = st->cur_bw2 + (sp.bw2 - st->cur_bw2) * 0.40f;
+                st->cur_bw3 = st->cur_bw3 + (sp.bw3 - st->cur_bw3) * 0.40f;
+
+                if (abs_f32(st->cur_f1 - st->last_f1) > 1.5f || abs_f32(st->cur_bw1 - st->last_bw1) > 2.0f)
+                {
+                    _k_res_tune(&st->r1, st->cur_f1, st->cur_bw1, fs);
+                    st->last_f1  = st->cur_f1;
+                    st->last_bw1 = st->cur_bw1;
+                }
+                if (abs_f32(st->cur_f2 - st->last_f2) > 2.0f || abs_f32(st->cur_bw2 - st->last_bw2) > 2.0f)
+                {
+                    _k_res_tune(&st->r2, st->cur_f2, st->cur_bw2, fs);
+                    st->last_f2  = st->cur_f2;
+                    st->last_bw2 = st->cur_bw2;
+                }
+                if (abs_f32(st->cur_f3 - st->last_f3) > 3.0f || abs_f32(st->cur_bw3 - st->last_bw3) > 3.0f)
+                {
+                    _k_res_tune(&st->r3, st->cur_f3, st->cur_bw3, fs);
+                    st->last_f3  = st->cur_f3;
+                    st->last_bw3 = st->cur_bw3;
+                }
+
+                if (sp.nasal_zero > 100.0f && abs_f32(sp.nasal_zero - st->last_nz) > 5.0f)
+                {
+                    _k_zero_tune(&st->rnz, sp.nasal_zero * ts, 160.0f, fs);
+                    st->last_nz = sp.nasal_zero;
+                }
+
+                /* Smooth phrase-level & syllable-level F0 intonation contour (scaled to spoken words, not tail) */
+                f32 sent_t = clamp_f32((f32)st->synth_idx * inv_speech, 0.0f, 1.0f);
+                f32 arch   = 1.0f + 0.04f * sin_f32(sent_t * PI_F32) - (is_uncanny ? 0.04f : 0.13f) * sent_t;
+                if (is_stressed && sp.cls == 1)
+                {
+                    f32 lift = is_uncanny ? 0.05f : 0.11f;
+                    arch = arch + lift * sin_f32(local_t * PI_F32);
+                }
+                if (pre_comma && local_t > 0.55f)
+                {
+                    arch = arch + (local_t - 0.55f) * 0.14f;
+                }
+                if (st->is_question && sent_t > 0.74f)
+                {
+                    f32 qlift = is_uncanny ? 0.14f : 0.24f;
+                    arch = arch + ((sent_t - 0.74f) / 0.26f) * qlift;
+                }
+                st->cur_f0_mul = st->cur_f0_mul + (arch - st->cur_f0_mul) * 0.28f;
+            }
+
+            /* Stop-consonant closure -> burst -> VOT aspiration envelope */
+            f32 v_tgt    = sp.voiced;
+            f32 asp_tgt  = sp.asp;
+            f32 fric_tgt = sp.fric;
+            f32 nas_tgt  = (sp.cls == 3) ? 1.0f : 0.0f;
+
+            if (sp.cls == 5)
+            {
+                if (local_t < 0.42f)
+                {
+                    v_tgt    = (sp.voiced > 0.1f) ? 0.18f : 0.0f; /* voicebar on B/D/G */
+                    asp_tgt  = 0.0f;
+                    fric_tgt = 0.0f;
+                }
+                else if (local_t < 0.58f)
+                {
+                    v_tgt    = (sp.voiced > 0.1f) ? 0.45f : 0.0f;
+                    asp_tgt  = sp.asp * 0.90f;
+                    fric_tgt = sp.fric * 1.45f; /* sharp release burst */
+                }
+                else
+                {
+                    v_tgt    = (sp.voiced > 0.1f) ? 0.85f : 0.0f;
+                    asp_tgt  = sp.asp * 0.85f; /* VOT aspiration into following vowel */
+                    fric_tgt = sp.fric * 0.22f;
+                }
+            }
+            else if (sp.cls == 6)
+            {
+                if (local_t < 0.30f)
+                {
+                    v_tgt    = (sp.voiced > 0.1f) ? 0.16f : 0.0f;
+                    asp_tgt  = 0.0f;
+                    fric_tgt = 0.0f;
+                }
+                else
+                {
+                    fric_tgt = sp.fric * 1.15f;
+                }
+            }
+
+            st->cur_v     = st->cur_v     + (v_tgt    - st->cur_v)     * 0.09f;
+            st->cur_asp   = st->cur_asp   + (asp_tgt  - st->cur_asp)   * 0.14f;
+            st->cur_fric  = st->cur_fric  + (fric_tgt - st->cur_fric)  * 0.14f;
+            st->cur_nasal = st->cur_nasal + (nas_tgt  - st->cur_nasal) * 0.10f;
+
+            /* 32-bit Galois LFSR white noise in [-1, 1] */
+            u32 lsb = st->lfsr & 1;
+            st->lfsr = st->lfsr >> 1;
+            if (lsb != 0)
+            {
+                st->lfsr = st->lfsr ^ 0xB4BCD35C;
+            }
+            f32 wn = ((f32)((i32)(st->lfsr & 0xFFFF) - 32768)) * wn_scale;
+
+            /* Glottal F0 phase with gentle 0.3% organic shimmer */
+            f32 f0_hz   = st->pitch_hz * st->cur_f0_mul * (1.0f + wn * 0.0025f);
+            f32 f0_step = f0_hz * inv_fs;
+            st->glot_ph = st->glot_ph + f0_step;
+            if (st->glot_ph >= 1.0f)
+            {
+                st->glot_ph = st->glot_ph - 1.0f;
+            }
+
+            /* Smooth Rosenberg-C glottal derivative pulse (OQ=0.56, smooth return=0.14) */
+            f32 glot = 0.0f;
+            f32 open_mod = 0.25f;
+            if (st->glot_ph < 0.56f)
+            {
+                f32 u = st->glot_ph * (1.0f / 0.56f);
+                /* Derivative of 0.5*(1 - cos(pi*u)) -> sin(pi*u), smooth soft bell */
+                glot = sin_f32(u * PI_F32) * 0.95f;
+                open_mod = 0.25f + 0.75f * glot;
+            }
+            else if (st->glot_ph < 0.70f)
+            {
+                f32 u = (st->glot_ph - 0.56f) * (1.0f / 0.14f);
+                /* Smooth return-phase negative excursion (soft, zero hard step) */
+                glot = -0.82f * sin_f32(u * PI_F32);
+                open_mod = 0.35f;
+            }
+
+            /* Alien voice layers a subtle dreamy sub-fifth harmonic */
+            if (is_alien)
+            {
+                st->glot_ph2 = st->glot_ph2 + f0_step * 0.667f;
+                if (st->glot_ph2 >= 1.0f)
+                {
+                    st->glot_ph2 = st->glot_ph2 - 1.0f;
+                }
+                f32 sub = sin_f32(st->glot_ph2 * TAU_F32) * 0.52f;
+                glot = glot * 0.76f + sub * 0.24f;
+            }
+
+            /* Spectral tilt low-pass removes harsh buzz while preserving clear formants */
+            st->tilt_lp = st->tilt_lp + (glot - st->tilt_lp) * tilt_a;
+            f32 voiced_src = st->tilt_lp * st->cur_v;
+
+            /* Pitch-synchronous soft breathiness + consonant VOT/H aspiration */
+            f32 asp_src = wn * (st->cur_asp * 0.52f + st->breath_mix * 0.16f * st->cur_v * open_mod);
+            f32 casc_in = voiced_src + asp_src;
+
+            /* 5-Formant Cascade Vocal Tract: F5 -> F4 -> F3 -> F2 -> F1 */
+            f32 vc = _k_res_step(&st->r5, casc_in);
+            vc     = _k_res_step(&st->r4, vc);
+            vc     = _k_res_step(&st->r3, vc);
+            vc     = _k_res_step(&st->r2, vc);
+            vc     = _k_res_step(&st->r1, vc);
+
+            /* Nasal antiresonance branch (blended cleanly for M / N / NG) */
+            if (st->cur_nasal > 0.01f)
+            {
+                f32 nz = _k_zero_step(&st->rnz, vc * 0.35f);
+                f32 np = _k_res_step(&st->rnp, voiced_src * 0.85f);
+                f32 nm = nz * 0.45f + np * 0.95f;
+                vc     = vc * (1.0f - st->cur_nasal) + nm * st->cur_nasal;
+            }
+
+            /* Soft lip radiation differentiation (reduces harsh metallic high-mid edge) */
+            f32 oral = vc - 0.72f * st->rad_prev;
+            st->rad_prev = vc;
+
+            /* Parallel Fricative & Plosive Burst Tract */
+            f32 fric_out = 0.0f;
+            if (st->cur_fric > 0.005f)
+            {
+                f32 fn1 = _k_res_step(&st->rf1, wn * st->cur_fric);
+                f32 fn2 = _k_res_step(&st->rf2, wn * st->cur_fric * 0.55f);
+                fric_out = (fn1 * 0.72f + fn2 * 0.34f);
+            }
+
+            f32 sig = oral * 1.18f + fric_out * 0.34f;
+
+            /* Voice Profile DSP Coloration */
+            if (is_radio)
+            {
+                f32 hp = 0.87f * (st->hp_prev_y + sig - st->hp_prev_x);
+                st->hp_prev_x = sig;
+                st->hp_prev_y = hp;
+                st->lp_prev   = st->lp_prev + (hp - st->lp_prev) * 0.52f;
+                f32 drv       = clamp_f32(st->lp_prev * 1.55f, -1.0f, 1.0f);
+                f32 soft      = drv - (drv * drv * drv) * 0.24f;
+                f32 stat      = wn * (st->breath_mix * 0.18f);
+                if ((st->lfsr & 0x7FF) == 0)
+                {
+                    stat = stat + wn * 0.28f;
+                }
+                sig = soft * 0.92f + stat;
+            }
+            else if (is_alien)
+            {
+                st->ring_ph = st->ring_ph + ring_step;
+                if (st->ring_ph >= 1.0f)
+                {
+                    st->ring_ph = st->ring_ph - 1.0f;
+                }
+                /* Subtle 28% shimmer depth keeps alien speech eerie AND intelligible */
+                f32 mod = 0.72f + 0.28f * sin_f32(st->ring_ph * TAU_F32);
+                sig = sig * mod;
+            }
+
+            /* Optional Soft Liminal Tape-Room Filter (warm 3.8 kHz rolloff + short slapback) */
+            st->tape_lp = st->tape_lp + (sig - st->tape_lp) * tape_a;
+            sig = st->tape_lp;
+
+            if (room_wet > 0.005f)
+            {
+                u32 p1 = (st->room_pos + TTS_ROOM_RING_LEN - 752) % TTS_ROOM_RING_LEN;
+                u32 p2 = (st->room_pos + TTS_ROOM_RING_LEN - 1328) % TTS_ROOM_RING_LEN;
+                f32 echo = st->room_ring[p1] * 0.65f + st->room_ring[p2] * 0.35f;
+                st->room_ring[st->room_pos] = sig + echo * 0.16f;
+                st->room_pos = (st->room_pos + 1) % TTS_ROOM_RING_LEN;
+                sig = sig + echo * room_wet;
+            }
+
+            /* Clean DC blocker + block-aligned PSX Convolution Reverb & soft tape limiter */
+            f32 dc = 0.992f * (st->dc_y + sig - st->dc_x);
+            st->dc_x = sig;
+            st->dc_y = dc;
+            sig = dc;
+
+            st->rev_in[st->rev_fill++] = sig;
+            st->synth_idx++;
+            if (st->rev_fill >= CONV_BLK)
+            {
+                _klatt_flush_rev_block(st);
+            }
+            s++;
+            done_now++;
+        }
+
+        if (s >= nf)
+        {
+            st->cur_p++;
+            st->cur_s = 0;
+        }
+        else
+        {
+            st->cur_s = s;
+        }
+    }
+
+    if (st->cur_p >= st->ph_count || st->synth_idx >= st->total_frames)
+    {
+        if (st->rev_fill > 0)
+        {
+            _klatt_flush_rev_block(st);
+        }
+        st->active = false;
+        st->done   = true;
+        return true;
+    }
+    return false;
+}
+
+//# Synthesize ASCII English text into a mono 16 kHz i16 PCM aot_sound_t (caller frees with aot_sound_free).
+bool klatt_synth(u8 *text, klatt_params_t *params, aot_sound_t *out_snd)
+{
+    if (!text || !out_snd)
+    {
+        return false;
+    }
+    klatt_stream_t *st = (klatt_stream_t *)c::malloc(sizeof(klatt_stream_t));
+    if (!st)
+    {
+        return false;
+    }
+    c::memset((u8 *)st, 0, sizeof(klatt_stream_t));
+    if (!klatt_stream_begin(st, text, params))
+    {
+        klatt_stream_free(st);
+        c::free((u8 *)st);
+        return false;
+    }
+    klatt_stream_step(st, st->total_frames);
+    bool ok = aot_sound_from_pcm(st->pcm, st->out_idx, TTS_RATE_HZ, 1, out_snd);
+    klatt_stream_free(st);
+    c::free((u8 *)st);
+    return ok;
+}
+
+//# Encode a mono 16-bit PCM buffer into a standard RIFF WAVE file buffer (caller frees with c::free).
+u8 *klatt_encode_wav(i16 *pcm, u32 frames, u32 rate_hz, u32 *out_bytes)
+{
+    if (out_bytes) { *out_bytes = 0; }
+    if (!pcm || frames == 0 || rate_hz < 8000) { return (u8 *)(0); }
+
+    u32 data_sz  = frames * 2;
+    u32 total_sz = 44 + data_sz;
+    u8 *buf = (u8 *)c::malloc((u64)total_sz);
+    if (!buf) { return (u8 *)(0); }
+
+    u32 byte_rate = rate_hz * 2;
+    u32 riff_sz   = total_sz - 8;
+
+    buf[0] = 'R'; buf[1] = 'I'; buf[2] = 'F'; buf[3] = 'F';
+    *(u32 *)(buf + 4)  = riff_sz;
+    buf[8] = 'W'; buf[9] = 'A'; buf[10] = 'V'; buf[11] = 'E';
+    buf[12] = 'f'; buf[13] = 'm'; buf[14] = 't'; buf[15] = ' ';
+    *(u32 *)(buf + 16) = 16;
+    *(u16 *)(buf + 20) = 1;           /* PCM */
+    *(u16 *)(buf + 22) = 1;           /* Mono */
+    *(u32 *)(buf + 24) = rate_hz;
+    *(u32 *)(buf + 28) = byte_rate;
+    *(u16 *)(buf + 32) = 2;           /* BlockAlign */
+    *(u16 *)(buf + 34) = 16;          /* BitsPerSample */
+    buf[36] = 'd'; buf[37] = 'a'; buf[38] = 't'; buf[39] = 'a';
+    *(u32 *)(buf + 40) = data_sz;
+    c::memcpy(buf + 44, (u8 *)pcm, (u64)data_sz);
+
+    if (out_bytes) { *out_bytes = total_sz; }
+    return buf;
+}
+
+} // namespace tts
+
+#endif

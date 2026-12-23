@@ -13,6 +13,7 @@
 #include "../arch/pit.h"
 #include "../arch/asm.h"
 #include "../mm/pmm.h"
+#include "../task/task.h"
 #include "../stdlib/string.h"
 #include "../dbg.h"
 
@@ -497,6 +498,11 @@ static void _hda_advance_hw(void)
     {
         return;
     }
+    if (lpib < prev && (prev - lpib) < 256U)
+    {
+        /* Guard against transient Intel HDA LPIB read jitter on real hardware */
+        return;
+    }
 
     u32 delta;
     if (lpib > prev)
@@ -516,6 +522,223 @@ static void _hda_advance_hw(void)
 
     hda.stream_hw_pos += (u64)delta;
     hda.stream_last_lpib = lpib;
+}
+
+static void _hda_bus_mix_frames_locked(i16 *out_lr, u32 nframes)
+{
+    if (!out_lr || nframes == 0U)
+    {
+        return;
+    }
+
+    for (u32 f = 0U; f < nframes; f++)
+    {
+        i32 acc_l = 0;
+        i32 acc_r = 0;
+
+        for (u32 ci = 0U; ci < HDA_MAX_CLIENTS; ci++)
+        {
+            hda_client_t *c = &hda.clients[ci];
+            if (!c->active || !c->ring_pcm)
+            {
+                continue;
+            }
+            u64 src_idx = c->read_fp >> 16;
+            if (src_idx >= c->write_frames)
+            {
+                continue;
+            }
+            u32 i0 = (u32)(src_idx & (HDA_CLIENT_RING_FRAMES - 1U));
+            i32 sl = 0;
+            i32 sr = 0;
+
+            if (c->step_fp == 0x10000ULL && (c->read_fp & 0xFFFFU) == 0U)
+            {
+                sl = (i32)c->ring_pcm[i0 * 2U];
+                sr = (i32)c->ring_pcm[i0 * 2U + 1U];
+            }
+            else
+            {
+                u64 next_idx = (src_idx + 1ULL < c->write_frames) ? (src_idx + 1ULL) : src_idx;
+                u32 i1 = (u32)(next_idx & (HDA_CLIENT_RING_FRAMES - 1U));
+                i64 frac = (i64)(c->read_fp & 0xFFFFU);
+
+                i32 l0 = (i32)c->ring_pcm[i0 * 2U];
+                i32 r0 = (i32)c->ring_pcm[i0 * 2U + 1U];
+                i32 l1 = (i32)c->ring_pcm[i1 * 2U];
+                i32 r1 = (i32)c->ring_pcm[i1 * 2U + 1U];
+
+                sl = l0 + (i32)(((i64)(l1 - l0) * frac) >> 16);
+                sr = r0 + (i32)(((i64)(r1 - r0) * frac) >> 16);
+            }
+
+            acc_l += (sl * (i32)c->gain_q8) >> 8;
+            acc_r += (sr * (i32)c->gain_q8) >> 8;
+
+            c->read_fp += c->step_fp;
+            if ((c->read_fp >> 16) > c->write_frames)
+            {
+                c->read_fp = c->write_frames << 16;
+            }
+        }
+
+        if (acc_l > 32767)
+        {
+            acc_l = 32767;
+        }
+        else if (acc_l < -32768)
+        {
+            acc_l = -32768;
+        }
+        if (acc_r > 32767)
+        {
+            acc_r = 32767;
+        }
+        else if (acc_r < -32768)
+        {
+            acc_r = -32768;
+        }
+
+        out_lr[f * 2U] = (i16)acc_l;
+        out_lr[f * 2U + 1U] = (i16)acc_r;
+    }
+}
+
+/* Pull mixed stereo frames from all active clients into the HDA DMA ring.
+ * Must be called with hda.bus_lock held and local interrupts disabled. */
+static void _hda_bus_mix_pump_locked(bool from_irq)
+{
+    if (!hda.streaming || !hda.stream_buf ||
+        hda.stream_buf_size == 0U || hda.stream_frame_size != 4U)
+    {
+        return;
+    }
+
+    _hda_advance_hw();
+
+    u32 buf_size = hda.stream_buf_size;
+    u32 guard_bytes = HDA_BUS_UNDERRUN_GUARD * 4U;
+    u32 recover_bytes = HDA_BUS_RECOVERY_LEAD * 4U;
+
+    i64 queued = (i64)(hda.stream_sw_pos - hda.stream_hw_pos);
+    if (queued < (i64)guard_bytes)
+    {
+        /* True DMA underrun only: snap sw_pos safely ahead of HDA FIFO prefetch. */
+        hda.stream_sw_pos = hda.stream_hw_pos + (u64)recover_bytes;
+        queued = (i64)recover_bytes;
+    }
+
+    u32 min_ready_out = 0xFFFFFFFFU;
+    u32 max_ready_out = 0U;
+    u32 ready_clients = 0U;
+    for (u32 ci = 0U; ci < HDA_MAX_CLIENTS; ci++)
+    {
+        hda_client_t *c = &hda.clients[ci];
+        if (!c->active || !c->ring_pcm || c->step_fp == 0ULL)
+        {
+            continue;
+        }
+        u64 end_fp = c->write_frames << 16;
+        if (!from_irq && c->step_fp != 0x10000ULL && c->write_frames > 0ULL)
+        {
+            /* Keep 1 lookahead sample for continuous linear interpolation across write bursts */
+            end_fp = (c->write_frames - 1ULL) << 16;
+        }
+        if (c->read_fp >= end_fp)
+        {
+            continue;
+        }
+        u64 rem_fp = end_fp - c->read_fp;
+        u32 out_f = (u32)(rem_fp / c->step_fp);
+        if (out_f == 0U)
+        {
+            if (from_irq)
+            {
+                out_f = 1U;
+            }
+            else
+            {
+                continue;
+            }
+        }
+        ready_clients++;
+        if (out_f < min_ready_out)
+        {
+            min_ready_out = out_f;
+        }
+        if (out_f > max_ready_out)
+        {
+            max_ready_out = out_f;
+        }
+    }
+
+    u32 target_frames = (max_ready_out > 0U) ? HDA_BUS_TARGET_LEAD : HDA_BUS_SILENCE_FLOOR;
+    u32 target_bytes = target_frames * 4U;
+    if (target_bytes > buf_size - 4U)
+    {
+        target_bytes = buf_size - 4U;
+    }
+    if ((u64)queued >= (u64)target_bytes)
+    {
+        return;
+    }
+
+    u32 need_bytes = target_bytes - (u32)queued;
+    u32 need_frames = need_bytes / 4U;
+    if (need_frames == 0U)
+    {
+        return;
+    }
+
+    if (!from_irq)
+    {
+        /* Task-context write/query: never pad silence past a client's current burst,
+         * and when multiple clients are open wait for siblings while DMA has safe cushion. */
+        if (max_ready_out == 0U)
+        {
+            return;
+        }
+        if (ready_clients < hda.active_clients && queued >= (i64)recover_bytes)
+        {
+            return;
+        }
+        if (need_frames > min_ready_out)
+        {
+            need_frames = min_ready_out;
+        }
+    }
+    else if (max_ready_out > 0U && min_ready_out < need_frames)
+    {
+        /* IRQ context: if DMA still has >= silence floor cushion, avoid splitting a client chunk. */
+        u32 q_frames = (u32)((u64)queued / 4U);
+        if (q_frames + min_ready_out >= HDA_BUS_SILENCE_FLOOR)
+        {
+            need_frames = min_ready_out;
+        }
+    }
+
+    i16 mix_tmp[256 * 2];
+    while (need_frames > 0U)
+    {
+        u32 chunk = (need_frames > 256U) ? 256U : need_frames;
+        _hda_bus_mix_frames_locked(mix_tmp, chunk);
+
+        u32 bytes = chunk * 4U;
+        u32 wr = (u32)(hda.stream_sw_pos % (u64)buf_size);
+        u32 first = buf_size - wr;
+        if (first > bytes)
+        {
+            first = bytes;
+        }
+        memcpy(hda.stream_buf + wr, (const u8 *)mix_tmp, first);
+        if (bytes > first)
+        {
+            memcpy(hda.stream_buf, ((const u8 *)mix_tmp) + first, bytes - first);
+        }
+
+        hda.stream_sw_pos += (u64)bytes;
+        need_frames -= chunk;
+    }
 }
 
 static void hda_irq_handler(registers_t *r)
@@ -541,11 +764,13 @@ static void hda_irq_handler(registers_t *r)
 
         if (sd_sts & HDA_SDSTS_BCIS)
         {
+            uint64_t flags;
+            SPINLOCK_LOCK(&hda.bus_lock, flags);
             if (hda.streaming)
             {
-                /* streaming mode: advance monotonic HW cursor & IRQ counter */
+                /* streaming mode: advance monotonic HW cursor & pump software audio bus */
                 hda.stream_irq_count++;
-                _hda_advance_hw();
+                _hda_bus_mix_pump_locked(true);
             }
             else
             {
@@ -555,6 +780,7 @@ static void hda_irq_handler(registers_t *r)
                 hda_sd_write32(hda.out_stream_idx, HDA_SD_CTL, ctl);
                 hda.playing = false;
             }
+            SPINLOCK_UNLOCK(&hda.bus_lock, flags);
         }
     }
 }
@@ -608,7 +834,8 @@ static void hda_sd_reset_and_start(u8 *buf, u32 total_size, u16 hda_format,
     hda_configure_codec(hda_format);
 
     /* enable stream interrupt and start DMA atomically */
-    uint64_t flags = cpu_save_cli();
+    uint64_t flags;
+    SPINLOCK_LOCK(&hda.bus_lock, flags);
     u32 intctl = hda_read32(HDA_REG_INTCTL);
     intctl |= HDA_INTCTL_SIE(idx) | HDA_INTCTL_GIE;
     hda_write32(HDA_REG_INTCTL, intctl);
@@ -620,7 +847,7 @@ static void hda_sd_reset_and_start(u8 *buf, u32 total_size, u16 hda_format,
     ctl = HDA_SDCTL_RUN | HDA_SDCTL_IOCE |
           ((u32)stream_id << HDA_SDCTL_STRM_SHIFT);
     hda_sd_write32(idx, HDA_SD_CTL, ctl);
-    cpu_restore_flags(flags);
+    SPINLOCK_UNLOCK(&hda.bus_lock, flags);
 }
 
 static void hda_start_stream(u8 *pcm_data, u32 pcm_size, u16 hda_format)
@@ -756,6 +983,11 @@ i32 hda_play_wav(u8 *wav_data, u32 wav_size)
         return -2;
     }
 
+    if (hda.streaming && hda.active_clients > 0U)
+    {
+        return -4;
+    }
+
     if (hda.playing)
     {
         hda_stop();
@@ -827,41 +1059,43 @@ u8 hda_get_mute(void)
 }
 
 /* ================================================================
- * Streaming API -- ping-pong DMA with 2 BDL entries
+ * Multi-Client Software Audio Bus + Backward-Compatible Streaming API
  * ================================================================ */
 
-i32 hda_stream_open(u32 sample_rate, u16 bits, u16 channels, u32 buf_frames)
+static i32 _hda_hw_bus_start(void)
 {
     if (!hda.initialized)
     {
-        dbg_printf("HDA STREAM: not initialized\r\n");
         return -1;
     }
-
-    if (hda.playing || hda.streaming)
+    if (hda.streaming)
     {
-        dbg_printf("HDA STREAM: already active\r\n");
-        return -2;
+        return 0;
     }
 
-    u32 frame_size = (u32)channels * ((u32)bits / 8);
-    u32 half_size = buf_frames * frame_size;
-    u32 total_size = half_size * 2;
-    u32 pages = (total_size + 4095) / 4096;
+    if (hda.playing)
+    {
+        hda_stop();
+    }
+
+    u32 frame_size = 4U; /* 16-bit stereo */
+    u32 total_size = HDA_BUS_DMA_FRAMES * frame_size;
+    u32 half_size = total_size / 2U;
+    u32 pages = (total_size + 4095U) / 4096U;
 
     u8 *buf = hda.stream_dma_buf;
     if (!buf || hda.stream_dma_pages < pages)
     {
-        if (buf && hda.stream_dma_pages > 0)
+        if (buf && hda.stream_dma_pages > 0U)
         {
             pmm_free_bulk(buf, hda.stream_dma_pages);
             hda.stream_dma_buf = (0);
-            hda.stream_dma_pages = 0;
+            hda.stream_dma_pages = 0U;
         }
         buf = (u8 *)hda_dma_alloc(pages);
         if (!buf)
         {
-            dbg_printf("HDA STREAM: buffer alloc failed (%d pages)\r\n", pages);
+            dbg_printf("HDA BUS: DMA alloc failed (%u pages)\r\n", pages);
             return -3;
         }
         hda.stream_dma_buf = buf;
@@ -870,115 +1104,43 @@ i32 hda_stream_open(u32 sample_rate, u16 bits, u16 channels, u32 buf_frames)
 
     memset(buf, 0, total_size);
 
+    uint64_t flags;
+    SPINLOCK_LOCK(&hda.bus_lock, flags);
+    if (hda.streaming)
+    {
+        SPINLOCK_UNLOCK(&hda.bus_lock, flags);
+        return 0;
+    }
     hda.stream_buf = buf;
     hda.stream_buf_size = total_size;
     hda.stream_half_size = half_size;
     hda.stream_frame_size = frame_size;
-    hda.stream_last_lpib = 0;
-    hda.stream_hw_pos = 0;
-    hda.stream_sw_pos = (u64)half_size; /* start writing at buffer midpoint -- DMA starts at 0 */
-    hda.stream_irq_count = 0;
-    hda.stream_rate = sample_rate;
+    hda.stream_last_lpib = 0U;
+    hda.stream_hw_pos = 0ULL;
+    hda.stream_sw_pos = (u64)(512U * frame_size);
+    hda.stream_irq_count = 0U;
+    hda.stream_rate = HDA_BUS_RATE;
+    SPINLOCK_UNLOCK(&hda.bus_lock, flags);
 
-    u16 hda_fmt = hda_compute_format(sample_rate, bits, channels);
-    hda_sd_reset_and_start(buf, total_size, hda_fmt, 2, true);
+    u16 hda_fmt = hda_compute_format(HDA_BUS_RATE, 16, 2);
+    hda_sd_reset_and_start(buf, total_size, hda_fmt, (u16)HDA_BUS_BDL_ENTRIES, true);
 
-    dbg_printf("HDA STREAM: opened %dHz %dbit %dch, half=%d bytes, fmt=0x%x\r\n",
-               sample_rate, bits, channels, half_size, hda_fmt);
+    dbg_printf("HDA BUS: started %uHz 16bit 2ch ring=%u bytes bdl=%u\r\n",
+               HDA_BUS_RATE, total_size, HDA_BUS_BDL_ENTRIES);
     return 0;
 }
 
-i32 hda_stream_write(u8 *data, u32 size)
+static void _hda_hw_bus_stop(void)
 {
-    if (!hda.streaming || !data ||
-        hda.stream_frame_size == 0 || hda.stream_buf_size == 0)
+    uint64_t flags;
+    SPINLOCK_LOCK(&hda.bus_lock, flags);
+    if (!hda.streaming || hda.active_clients > 0U)
     {
-        return -1;
-    }
-
-    uint64_t flags = cpu_save_cli();
-    _hda_advance_hw();
-
-    u32 buf_size = hda.stream_buf_size;
-    u32 frame_size = hda.stream_frame_size;
-    i64 queued = (i64)(hda.stream_sw_pos - hda.stream_hw_pos);
-
-    if (queued <= 0)
-    {
-        /* exact underrun: re-anchor ahead of LPIB beyond DMA prefetch FIFO */
-        u32 lead = frame_size * 256;
-        if (lead > hda.stream_half_size)
-        {
-            lead = hda.stream_half_size;
-        }
-        hda.stream_sw_pos = hda.stream_hw_pos + (u64)lead;
-        queued = (i64)lead;
-    }
-
-    u32 max_queued = buf_size - frame_size;
-    if ((u64)queued >= (u64)max_queued)
-    {
-        cpu_restore_flags(flags);
-        return 0;
-    }
-
-    u32 avail = max_queued - (u32)queued;
-    u32 to_write = (size < avail) ? size : avail;
-    to_write -= (to_write % frame_size);
-    if (to_write == 0)
-    {
-        cpu_restore_flags(flags);
-        return 0;
-    }
-
-    u32 wr = (u32)(hda.stream_sw_pos % (u64)buf_size);
-    u32 first_chunk = buf_size - wr;
-    if (first_chunk > to_write)
-    {
-        first_chunk = to_write;
-    }
-
-    memcpy(hda.stream_buf + wr, data, first_chunk);
-    if (to_write > first_chunk)
-    {
-        memcpy(hda.stream_buf, data + first_chunk, to_write - first_chunk);
-    }
-
-    hda.stream_sw_pos += (u64)to_write;
-    cpu_restore_flags(flags);
-
-    return (i32)to_write;
-}
-
-i32 hda_stream_queued_frames(void)
-{
-    if (!hda.streaming || hda.stream_frame_size == 0 || hda.stream_buf_size == 0)
-    {
-        return -1;
-    }
-
-    uint64_t flags = cpu_save_cli();
-    _hda_advance_hw();
-    i64 queued = (i64)(hda.stream_sw_pos - hda.stream_hw_pos);
-    cpu_restore_flags(flags);
-
-    if (queued <= 0)
-    {
-        return 0;
-    }
-    return (i32)((u64)queued / (u64)hda.stream_frame_size);
-}
-
-void hda_stream_stop(void)
-{
-    if (!hda.streaming)
-    {
+        SPINLOCK_UNLOCK(&hda.bus_lock, flags);
         return;
     }
 
     u8 idx = hda.out_stream_idx;
-    uint64_t flags = cpu_save_cli();
-
     u32 ctl = hda_sd_read32(idx, HDA_SD_CTL) & 0x00FFFFFF;
     ctl &= ~HDA_SDCTL_RUN;
     hda_sd_write32(idx, HDA_SD_CTL, ctl);
@@ -986,12 +1148,344 @@ void hda_stream_stop(void)
     hda.streaming = false;
     hda.playing = false;
     hda.stream_buf = (0);
-    hda.stream_buf_size = 0;
-    hda.stream_half_size = 0;
-    hda.stream_last_lpib = 0;
-    hda.stream_hw_pos = 0;
-    hda.stream_sw_pos = 0;
-    cpu_restore_flags(flags);
+    hda.stream_buf_size = 0U;
+    hda.stream_half_size = 0U;
+    hda.stream_last_lpib = 0U;
+    hda.stream_hw_pos = 0ULL;
+    hda.stream_sw_pos = 0ULL;
+    SPINLOCK_UNLOCK(&hda.bus_lock, flags);
 
-    dbg_printf("HDA STREAM: stopped\r\n");
+    dbg_printf("HDA BUS: stopped\r\n");
+}
+
+static i32 _hda_client_open_impl(u32 sample_rate, u16 bits, u16 channels,
+                                 u32 buf_frames, bool is_legacy)
+{
+    (void)buf_frames;
+    if (!hda.initialized)
+    {
+        return -1;
+    }
+    if (bits != 16 || (channels != 1 && channels != 2) ||
+        sample_rate < 4000U || sample_rate > 192000U)
+    {
+        return -4;
+    }
+
+    task_t *me = task_current();
+    u32 tid = me ? (u32)me->id : 0U;
+
+    /* If reopening a legacy stream on the same task, cleanly replace the prior one. */
+    if (is_legacy)
+    {
+        for (u32 i = 0U; i < HDA_MAX_CLIENTS; i++)
+        {
+            if (hda.clients[i].active && hda.clients[i].is_legacy &&
+                hda.clients[i].owner_task_id == tid)
+            {
+                hda_client_close((i32)(i + 1U));
+                break;
+            }
+        }
+    }
+
+    u32 ring_bytes = HDA_CLIENT_RING_FRAMES * 4U;
+    u32 ring_pages = (ring_bytes + 4095U) / 4096U;
+    i16 *ring_pcm = (i16 *)hda_dma_alloc(ring_pages);
+    if (!ring_pcm)
+    {
+        return -3;
+    }
+
+    i32 slot = -1;
+    uint64_t flags;
+    SPINLOCK_LOCK(&hda.bus_lock, flags);
+    for (u32 i = 0U; i < HDA_MAX_CLIENTS; i++)
+    {
+        if (!hda.clients[i].active)
+        {
+            slot = (i32)i;
+            hda_client_t *c = &hda.clients[i];
+            memset(c, 0, sizeof(*c));
+            c->active = true;
+            c->is_legacy = is_legacy;
+            c->owner_task_id = tid;
+            c->sample_rate = sample_rate;
+            c->bits = bits;
+            c->channels = channels;
+            c->frame_size = (u32)channels * 2U;
+            c->gain_q8 = 256U;
+            c->ring_pcm = ring_pcm;
+            c->ring_pages = ring_pages;
+            c->read_fp = 0ULL;
+            c->write_frames = 0ULL;
+            c->step_fp = ((u64)sample_rate << 16) / (u64)HDA_BUS_RATE;
+            if (c->step_fp == 0ULL)
+            {
+                c->step_fp = 1ULL;
+            }
+            hda.active_clients++;
+            break;
+        }
+    }
+    SPINLOCK_UNLOCK(&hda.bus_lock, flags);
+
+    if (slot < 0)
+    {
+        pmm_free_bulk(ring_pcm, ring_pages);
+        return -2;
+    }
+
+    if (!hda.streaming)
+    {
+        if (_hda_hw_bus_start() != 0)
+        {
+            hda_client_close(slot + 1);
+            return -3;
+        }
+    }
+
+    return slot + 1;
+}
+
+i32 hda_client_open(u32 sample_rate, u16 bits, u16 channels, u32 buf_frames)
+{
+    return _hda_client_open_impl(sample_rate, bits, channels, buf_frames, false);
+}
+
+i32 hda_client_write(i32 handle, const u8 *data, u32 size)
+{
+    if (handle <= 0 || handle > HDA_MAX_CLIENTS || !data || size == 0U)
+    {
+        return -1;
+    }
+
+    hda_client_t *c = &hda.clients[handle - 1];
+    uint64_t flags;
+    SPINLOCK_LOCK(&hda.bus_lock, flags);
+    if (!c->active || !c->ring_pcm || c->frame_size == 0U)
+    {
+        SPINLOCK_UNLOCK(&hda.bus_lock, flags);
+        return -1;
+    }
+
+    u64 rd_frames = c->read_fp >> 16;
+    u64 buffered = (c->write_frames > rd_frames) ? (c->write_frames - rd_frames) : 0ULL;
+    u32 max_buf = HDA_CLIENT_RING_FRAMES - 1U;
+    if (buffered >= (u64)max_buf)
+    {
+        _hda_bus_mix_pump_locked(false);
+        SPINLOCK_UNLOCK(&hda.bus_lock, flags);
+        return 0;
+    }
+
+    u32 avail = max_buf - (u32)buffered;
+    u32 in_frames = size / c->frame_size;
+    u32 to_write = (in_frames < avail) ? in_frames : avail;
+    const i16 *src = (const i16 *)data;
+
+    if (c->channels == 2)
+    {
+        for (u32 f = 0U; f < to_write; f++)
+        {
+            u32 dst_i = (u32)((c->write_frames + (u64)f) & (HDA_CLIENT_RING_FRAMES - 1U));
+            c->ring_pcm[dst_i * 2U] = src[f * 2U];
+            c->ring_pcm[dst_i * 2U + 1U] = src[f * 2U + 1U];
+        }
+    }
+    else
+    {
+        for (u32 f = 0U; f < to_write; f++)
+        {
+            u32 dst_i = (u32)((c->write_frames + (u64)f) & (HDA_CLIENT_RING_FRAMES - 1U));
+            i16 s = src[f];
+            c->ring_pcm[dst_i * 2U] = s;
+            c->ring_pcm[dst_i * 2U + 1U] = s;
+        }
+    }
+
+    c->write_frames += (u64)to_write;
+    _hda_bus_mix_pump_locked(false);
+    u32 written_bytes = to_write * c->frame_size;
+    SPINLOCK_UNLOCK(&hda.bus_lock, flags);
+
+    return (i32)written_bytes;
+}
+
+i32 hda_client_queued_frames(i32 handle)
+{
+    if (handle <= 0 || handle > HDA_MAX_CLIENTS)
+    {
+        return -1;
+    }
+
+    hda_client_t *c = &hda.clients[handle - 1];
+    uint64_t flags;
+    SPINLOCK_LOCK(&hda.bus_lock, flags);
+    if (!c->active)
+    {
+        SPINLOCK_UNLOCK(&hda.bus_lock, flags);
+        return -1;
+    }
+
+    _hda_bus_mix_pump_locked(false);
+    u64 rd_frames = c->read_fp >> 16;
+    u64 buffered = (c->write_frames > rd_frames) ? (c->write_frames - rd_frames) : 0ULL;
+    SPINLOCK_UNLOCK(&hda.bus_lock, flags);
+
+    return (i32)buffered;
+}
+
+i32 hda_client_set_gain(i32 handle, u32 gain_q8)
+{
+    if (handle <= 0 || handle > HDA_MAX_CLIENTS)
+    {
+        return -1;
+    }
+    if (gain_q8 > 512U)
+    {
+        gain_q8 = 512U;
+    }
+
+    uint64_t flags;
+    SPINLOCK_LOCK(&hda.bus_lock, flags);
+    hda_client_t *c = &hda.clients[handle - 1];
+    if (!c->active)
+    {
+        SPINLOCK_UNLOCK(&hda.bus_lock, flags);
+        return -1;
+    }
+    c->gain_q8 = gain_q8;
+    SPINLOCK_UNLOCK(&hda.bus_lock, flags);
+    return 0;
+}
+
+void hda_client_close(i32 handle)
+{
+    if (handle <= 0 || handle > HDA_MAX_CLIENTS)
+    {
+        return;
+    }
+
+    i16 *free_pcm = (0);
+    u32 free_pages = 0U;
+    bool stop_hw = false;
+
+    uint64_t flags;
+    SPINLOCK_LOCK(&hda.bus_lock, flags);
+    hda_client_t *c = &hda.clients[handle - 1];
+    if (c->active)
+    {
+        free_pcm = c->ring_pcm;
+        free_pages = c->ring_pages;
+        memset(c, 0, sizeof(*c));
+        if (hda.active_clients > 0U)
+        {
+            hda.active_clients--;
+        }
+        if (hda.active_clients == 0U && hda.streaming)
+        {
+            stop_hw = true;
+        }
+    }
+    SPINLOCK_UNLOCK(&hda.bus_lock, flags);
+
+    if (stop_hw)
+    {
+        _hda_hw_bus_stop();
+    }
+    if (free_pcm && free_pages > 0U)
+    {
+        pmm_free_bulk(free_pcm, free_pages);
+    }
+}
+
+u32 hda_bus_active_clients(void)
+{
+    return hda.active_clients;
+}
+
+u32 hda_bus_mix_block(i16 *out_lr, u32 frames)
+{
+    if (!out_lr || frames == 0U)
+    {
+        return 0U;
+    }
+    uint64_t flags;
+    SPINLOCK_LOCK(&hda.bus_lock, flags);
+    _hda_bus_mix_frames_locked(out_lr, frames);
+    SPINLOCK_UNLOCK(&hda.bus_lock, flags);
+    return frames;
+}
+
+void hda_detach_for_task(uint32_t task_id)
+{
+    if (task_id <= 1U)
+    {
+        return;
+    }
+
+    for (u32 i = 0U; i < HDA_MAX_CLIENTS; i++)
+    {
+        if (hda.clients[i].active && hda.clients[i].owner_task_id == task_id)
+        {
+            hda_client_close((i32)(i + 1U));
+        }
+    }
+}
+
+static i32 _hda_find_legacy_client(void)
+{
+    task_t *me = task_current();
+    u32 tid = me ? (u32)me->id : 0U;
+    for (u32 i = 0U; i < HDA_MAX_CLIENTS; i++)
+    {
+        if (hda.clients[i].active && hda.clients[i].is_legacy &&
+            hda.clients[i].owner_task_id == tid)
+        {
+            return (i32)(i + 1U);
+        }
+    }
+    return -1;
+}
+
+i32 hda_stream_open(u32 sample_rate, u16 bits, u16 channels, u32 buf_frames)
+{
+    i32 h = _hda_client_open_impl(sample_rate, bits, channels, buf_frames, true);
+    if (h > 0)
+    {
+        dbg_printf("HDA STREAM: opened %uHz %ubit %uch buf=%u frames\r\n",
+                   sample_rate, bits, channels, buf_frames);
+        return 0;
+    }
+    return h;
+}
+
+i32 hda_stream_write(u8 *data, u32 size)
+{
+    i32 h = _hda_find_legacy_client();
+    if (h <= 0)
+    {
+        return -1;
+    }
+    return hda_client_write(h, data, size);
+}
+
+i32 hda_stream_queued_frames(void)
+{
+    i32 h = _hda_find_legacy_client();
+    if (h <= 0)
+    {
+        return -1;
+    }
+    return hda_client_queued_frames(h);
+}
+
+void hda_stream_stop(void)
+{
+    i32 h = _hda_find_legacy_client();
+    if (h > 0)
+    {
+        hda_client_close(h);
+    }
 }

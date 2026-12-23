@@ -1,0 +1,109 @@
+// ================================================================
+// TEST: Stage 1B -- Growable Chained FPFS Dirs, Batched Tx & Scope
+// ================================================================
+
+namespace test_fpfs_grow
+{
+
+void run()
+{
+    _mod_start("fpfs_grow");
+
+    c::fpfs_set_read_only(0);
+    u8 *sb = c::fpfs_get_super();
+    _check(sb != (u8 *)(0), "fpfs_get_super valid");
+    u32 root_lba  = *(u32 *)(sb + 32);
+    u32 root_secs = *(u32 *)(sb + 36);
+
+    // Create fresh test directory
+    i32 mk = c::fpfs_mkdir(root_lba, root_secs, "_s1_grow");
+    _check(mk == 0, "fpfs_mkdir /_s1_grow succeeds");
+
+    u8 dir_ent[128];
+    _check(c::fpfs_find(root_lba, root_secs, "_s1_grow", &dir_ent[0]) == 0, "find /_s1_grow");
+    u32 dir_lba  = *(u32 *)(&dir_ent[20]);
+    u32 dir_secs = *(u32 *)(&dir_ent[24]) / 512;
+
+    // 1. Batched transaction creating 24 files in a 4-sector (15-slot) directory -> chains extent!
+    _check(c::fpfs_tx_begin() == 0, "fpfs_tx_begin succeeds");
+    bool created_all = true;
+    for (i32 i = 0; i < 24; i++)
+    {
+        u8 nm[24];
+        c::snprintf(&nm[0], 24, "item_%02d.txt", i);
+        u8 body[16];
+        c::snprintf(&body[0], 16, "val=%02d", i);
+        if (c::fpfs_create(dir_lba, dir_secs, &nm[0], &body[0], 6) != 0)
+        {
+            created_all = false;
+            break;
+        }
+    }
+    _check(created_all, "created 24 files across chained directory extents");
+    _check(c::fpfs_tx_commit() == 0, "fpfs_tx_commit succeeds");
+
+    // 2. Verify readdir and resolve_path read all entries across extents
+    u8 *listing = (u8 *)c::malloc(32 * 128);
+    i32 nread = listing ? c::fpfs_readdir(dir_lba, dir_secs, listing, 32) : -1;
+    _check(nread == 25, "fpfs_readdir returns 24 files + '..' == 25");
+    if (listing)
+    {
+        c::free(listing);
+    }
+
+    u8 f23[128];
+    _check(c::fpfs_resolve_path("/_s1_grow/item_23.txt", 0, 0, &f23[0]) == 0,
+           "resolve_path finds file in chained extent");
+    u8 rbuf[16];
+    c::memset(&rbuf[0], 0, 16);
+    _check(c::fpfs_read(&f23[0], &rbuf[0], 15) == 6 && c::strcmp(&rbuf[0], "val=23") == 0,
+           "readback from chained extent matches");
+
+    // 3. Project-directory write scope while global FPFS is read-only
+    c::fpfs_set_read_only(1);
+    _check(c::fpfs_project_scope_enter("/") != 0, "project scope rejects root '/'");
+    _check(c::fpfs_project_scope_enter("/_s1_grow") == 0, "project scope accepts /_s1_grow");
+    _check(c::fpfs_create(root_lba, root_secs, "_escape.txt", "no", 2) != 0,
+           "project scope blocks writes to /");
+    _check(c::fpfs_mkdir(dir_lba, dir_secs, "nested") == 0,
+           "project scope allows mkdir inside project dir while RO");
+
+    u8 sub_ent[128];
+    _check(c::fpfs_find(dir_lba, dir_secs, "nested", &sub_ent[0]) == 0, "find nested dir");
+    u32 sub_lba  = *(u32 *)(&sub_ent[20]);
+    u32 sub_secs = *(u32 *)(&sub_ent[24]) / 512;
+    _check(c::fpfs_create(sub_lba, sub_secs, "a.json", "{}", 2) == 0,
+           "project scope allows create in nested subdir");
+    _check(c::fpfs_rename(sub_lba, sub_secs, "a.json", "b.json") == 0,
+           "project scope allows rename in nested subdir");
+    _check(c::fpfs_delete(sub_lba, sub_secs, "b.json") == 0,
+           "project scope allows delete in nested subdir");
+    _check(c::fpfs_delete(dir_lba, dir_secs, "nested") == 0,
+           "project scope allows deleting empty nested subdir");
+
+    c::fpfs_project_scope_leave();
+    _check(c::fpfs_mkdir(dir_lba, dir_secs, "blocked_after") != 0,
+           "writes blocked again after fpfs_project_scope_leave");
+
+    // 4. Clean up all 24 files & remove grown dir (restoring RW for remaining suite)
+    c::fpfs_set_read_only(0);
+    bool del_ok = true;
+    for (i32 i = 0; i < 24; i++)
+    {
+        u8 nm[24];
+        c::snprintf(&nm[0], 24, "item_%02d.txt", i);
+        if (c::fpfs_delete(dir_lba, dir_secs, &nm[0]) != 0)
+        {
+            del_ok = false;
+        }
+    }
+    _check(del_ok, "deleted all 24 files across chained extents");
+    _check(c::fpfs_delete(root_lba, root_secs, "_s1_grow") == 0,
+           "deleted empty grown directory and freed chained extents");
+
+    _mod_end();
+}
+
+} // namespace test_fpfs_grow
+
+test_fpfs_grow::run();

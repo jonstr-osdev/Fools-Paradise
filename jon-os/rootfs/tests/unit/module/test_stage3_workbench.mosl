@@ -1,0 +1,439 @@
+// ================================================================
+// TEST: Stage 3 -- Workbench UI, Dock Tree + Plug Host, Parent-Aware
+//       Pick/Gizmo, Compound/Custom Undo, and SEA Editor Workbench
+// ================================================================
+
+#define SEA_EDITOR_NO_AUTORUN
+#include "/projects/sea/editor.mosl"
+
+namespace test_stage3_wb
+{
+
+struct _custom_blob_t
+{
+    i32 val;
+    f32 scale;
+};
+
+void _apply_custom_blob(u8 *ctx, u8 *blob, u32 sz)
+{
+    if (!ctx || !blob || sz < (u32)sizeof(_custom_blob_t))
+    {
+        return;
+    }
+    _custom_blob_t *dst = (_custom_blob_t *)ctx;
+    _custom_blob_t *src = (_custom_blob_t *)blob;
+    *dst = *src;
+}
+
+void run()
+{
+    _mod_start("stage3_workbench");
+
+    c::fpfs_set_read_only(0);
+
+    // Offscreen test canvas (640x360)
+    canvas_t cv;
+    u32 *fb = (u32 *)c::calloc(640 * 360, 4);
+    _check(fb != (u32 *)(0), "alloc offscreen test canvas");
+    if (!fb)
+    {
+        _mod_end();
+        return;
+    }
+    c::memset((u8 *)&cv, 0, sizeof(canvas_t));
+    cv.buf    = fb;
+    cv.w      = 640;
+    cv.h      = 360;
+    cv.stride = 640;
+
+    // --------------------------------------------------------
+    // 1. Upgraded ui.mosl widgets (drag capture, text input, scroll, tree, splitter, menu)
+    // --------------------------------------------------------
+    sea::ui_ctx_t ui;
+    sea::ui_state_t ust;
+    sea::ui_state_init(&ust);
+
+    // 1a. Float drag continues even when mouse drags far outside widget rect
+    f32 fval = 10.0f;
+    sea::ui_begin(&ui, &cv, 40, 20, 40, 20, true, true);
+    sea::ui_begin_ext(&ui, &ust, 0, false, false, false, false);
+    sea::ui_float_drag(&ui, 1001, 10, 10, 80, 20, "X", &fval, 0.5f, -100.0f, 100.0f);
+    _check(ust.active_id == 1001, "ui_float_drag captures active_id on press");
+
+    sea::ui_begin(&ui, &cv, 240, 250, 40, 20, true, false);
+    sea::ui_begin_ext(&ui, &ust, 0, false, false, false, false);
+    bool fchg = sea::ui_float_drag(&ui, 1001, 10, 10, 80, 20, "X", &fval, 0.5f, -100.0f, 100.0f);
+    _check(fchg && fval > 10.5f, "ui_float_drag keeps dragging outside widget bounds");
+
+    sea::ui_begin(&ui, &cv, 240, 250, 40, 20, false, false);
+    sea::ui_begin_ext(&ui, &ust, 0, true, false, false, false);
+    _check(ust.active_id == 0, "ui_begin_ext clears active_id on mouse release");
+
+    // 1b. Text input focus, typing, backspace, Enter commit
+    u8 tbuf[32];
+    c::strncpy(&tbuf[0], "Hi", 31);
+    sea::ui_begin(&ui, &cv, 30, 50, 30, 50, true, true);
+    sea::ui_begin_ext(&ui, &ust, 0, false, false, false, false);
+    sea::ui_text_input(&ui, 1002, 10, 40, 120, 20, &tbuf[0], 32);
+    _check(ust.focus_id == 1002, "ui_text_input acquires focus_id");
+
+    u8 typed[4];
+    typed[0] = '!';
+    typed[1] = '2';
+    sea::ui_begin(&ui, &cv, 30, 50, 30, 50, false, false);
+    sea::ui_begin_ext(&ui, &ust, 0, false, false, false, false, &typed[0], 2, false, false, false);
+    sea::ui_text_input(&ui, 1002, 10, 40, 120, 20, &tbuf[0], 32);
+    _check(c::strcmp(&tbuf[0], "Hi!2") == 0, "ui_text_input appends typed ASCII");
+
+    sea::ui_begin(&ui, &cv, 30, 50, 30, 50, false, false);
+    sea::ui_begin_ext(&ui, &ust, 0, false, false, false, false, (u8 *)(0), 0, false, false, true);
+    bool bschg = sea::ui_text_input(&ui, 1002, 10, 40, 120, 20, &tbuf[0], 32);
+    bool tcom = false;
+    sea::ui_begin(&ui, &cv, 30, 50, 30, 50, false, false);
+    sea::ui_begin_ext(&ui, &ust, 0, false, false, false, false, (u8 *)(0), 0, true, false, false);
+    sea::ui_text_input(&ui, 1002, 10, 40, 120, 20, &tbuf[0], 32, false, &tcom);
+    _check(bschg && tcom && c::strcmp(&tbuf[0], "Hi!") == 0 && ust.focus_id == 0,
+           "ui_text_input handles backspace and Enter commit");
+
+    // 1c. Scroll region clipped sub-canvas + tree node + splitter + context menu
+    i32 scr_y = 0;
+    sea::ui_scroll_region_t sr;
+    sea::ui_begin(&ui, &cv, 60, 120, 60, 120, false, false);
+    sea::ui_begin_ext(&ui, &ust, -2, false, false, false, false);
+    bool srok = sea::ui_scroll_begin(&ui, &sr, 10, 80, 180, 100, 400, &scr_y);
+    _check(srok && scr_y > 0 && ui.cv == &sr.sub_cv, "ui_scroll_begin clips sub-canvas and scrolls wheel");
+    bool sel_n = false;
+    sea::ui_tree_node(&ui, 4, 4, 160, 20, "RootNode", 0, false, false, true, &sel_n);
+    sea::ui_scroll_end(&ui, &sr);
+    _check(ui.cv == &cv, "ui_scroll_end restores parent canvas");
+
+    i32 sp_pos = 200;
+    sea::ui_begin(&ui, &cv, 201, 100, 201, 100, true, true);
+    sea::ui_begin_ext(&ui, &ust, 0, false, false, false, false);
+    sea::ui_splitter(&ui, 2002, 200, 0, 6, 300, true, &sp_pos, 80, 500);
+    sea::ui_begin(&ui, &cv, 260, 100, 201, 100, true, false);
+    sea::ui_begin_ext(&ui, &ust, 0, false, false, false, false);
+    bool sp_chg = sea::ui_splitter(&ui, 2002, 200, 0, 6, 300, true, &sp_pos, 80, 500);
+    _check(sp_chg && sp_pos == 259, "ui_splitter drags cleanly and clamps position");
+
+    u8 *mitems[2];
+    mitems[0] = "Cut";
+    mitems[1] = "Paste";
+    sea::ui_begin(&ui, &cv, 120, 128, 120, 128, true, true);
+    sea::ui_begin_ext(&ui, &ust, 0, false, false, false, false);
+    sea::ui_context_menu_open(&ui, 3001, 100, 100);
+    i32 picked_m = sea::ui_popup_menu(&ui, ust.ctx_menu_x, ust.ctx_menu_y, 120, &mitems[0], 2, &ust.ctx_menu_open);
+    _check(picked_m == 1 && !ust.ctx_menu_open, "ui_popup_menu picks item and closes");
+
+    // --------------------------------------------------------
+    // 2. dock.mosl binary split tree + live built-in "code_editor" plug hosting
+    // --------------------------------------------------------
+    sea::dock_t dk;
+    _check(sea::dock_init(&dk), "dock_init creates root leaf");
+    i32 leaf_a = -1;
+    i32 leaf_b = sea::dock_split_leaf(&dk, dk.root, true, 0.45f, &leaf_a);
+    _check(leaf_a >= 0 && leaf_b >= 0 && dk.nodes[dk.root].kind == SEA_DOCK_SPLIT_H,
+           "dock_split_leaf creates horizontal split");
+
+    i32 bp = sea::dock_add_builtin(&dk, leaf_a, 1, "Console", false);
+    _check(bp >= 0, "dock_add_builtin attaches pane");
+
+    u32 refs_before = c::plug_active_refs("code_editor");
+    plug_cfg_t ccfg;
+    plug::cfg_init(&ccfg, PLUG_MODE_PANEL, PLUG_F_ALLOW_RESIZE, (u8 *)(0));
+    i32 cp = sea::dock_open_plug(&dk, leaf_b, "code_editor", (u8 *)(0), PLUG_ASSET_NONE, &ccfg, "Code", true);
+    _check(cp >= 0 && sea::dock_find_plug(&dk, "code_editor") == cp,
+           "dock_open_plug docks built-in C code_editor plug");
+    _check(c::plug_active_refs("code_editor") == refs_before + 1,
+           "dock_open_plug increments plugin active_refs");
+
+    sea::dock_layout(&dk, 0, 0, 640, 360);
+    _check(dk.panes[cp].w > 100 && dk.panes[cp].h > 100 && dk.panes[cp].last_w == dk.panes[cp].w,
+           "dock_layout sizes pane and dispatches PLUG_CMD_RESIZE");
+
+    // Pointer press inside code_editor captures drag even when move leaves subrect
+    event_t mev;
+    c::memset((u8 *)&mev, 0, sizeof(event_t));
+    mev.type = EV_MOUSE_BUTTON;
+    mev.payload.mouse_buttons.x = (u16)(dk.panes[cp].x + 20);
+    mev.payload.mouse_buttons.y = (u16)(dk.panes[cp].y + 20);
+    mev.payload.mouse_buttons.button = 0;
+    mev.payload.mouse_buttons.pressed = 1;
+    _check(sea::dock_dispatch_event(&dk, &mev) && dk.captured_pane == cp && dk.focused_pane == cp,
+           "dock_dispatch_event focuses and captures pointer on press");
+
+    c::memset((u8 *)&mev, 0, sizeof(event_t));
+    mev.type = EV_MOUSE_MOVE;
+    mev.payload.mouse_move.x_abs = 2;
+    mev.payload.mouse_move.y_abs = 2;
+    _check(sea::dock_dispatch_event(&dk, &mev) && dk.captured_pane == cp,
+           "dock_dispatch_event routes outside-subrect drag to captured pane");
+
+    c::memset((u8 *)&mev, 0, sizeof(event_t));
+    mev.type = EV_MOUSE_BUTTON;
+    mev.payload.mouse_buttons.x = 2;
+    mev.payload.mouse_buttons.y = 2;
+    mev.payload.mouse_buttons.button = 0;
+    mev.payload.mouse_buttons.pressed = 0;
+    sea::dock_dispatch_event(&dk, &mev);
+    _check(dk.captured_pane == -1, "dock_dispatch_event releases capture on button up");
+
+    // Focused keyboard input routes to code_editor
+    event_t kev;
+    c::memset((u8 *)&kev, 0, sizeof(event_t));
+    kev.type = EV_KEY_PRESS;
+    kev.payload.keys.scancode = SC_A;
+    kev.payload.keys.ascii    = 'a';
+    _check(sea::dock_dispatch_event(&dk, &kev), "dock_dispatch_event routes key press to focused plug");
+
+    // Clipped sub-canvas render succeeds without crash
+    sea::ui_begin(&ui, &cv, 10, 10, 10, 10, false, false);
+    sea::ui_begin_ext(&ui, &ust, 0, false, false, false, false);
+    sea::dock_render_and_handle(&dk, &ui);
+    sea::dock_tick(&dk, 16667);
+
+    sea::dock_shutdown(&dk);
+    _check(c::plug_active_refs("code_editor") == refs_before,
+           "dock_shutdown closes plug cleanly and restores active_refs");
+
+    // --------------------------------------------------------
+    // 3. Parent-aware pick.mosl + gizmo.mosl + compound/custom undo.mosl
+    // --------------------------------------------------------
+    asset_mgr_t am;
+    assets_init(&am, 32, (aot_mixer_t *)(0));
+    sea::world_t w;
+    sea::world_init(&w, 64);
+    sea::world_bind_assets(&w, &am);
+    u64 mh = assets_push_mesh(&am, "cube", sea::mesh_cube(1.0f));
+
+    gfx_camera_f32_t cam;
+    gfx_camera_f32_init(&cam, vec3_f32(10.0f, 0.0f, 10.0f), 60.0f, 1.5f, 0.1f, 200.0f);
+    gfx_camera_f32_update_vectors(&cam);
+
+    u64 par_h = sea::spawn_asset(&w, 0, 0, vec3_f32(10.0f, 0.0f, 0.0f),
+                                 vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+    u64 ch_h  = sea::spawn_asset(&w, mh, 0, vec3_f32(0.0f, 0.0f, 0.0f),
+                                 vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(2.0f, 2.0f, 2.0f), 0xFFFFFFFF);
+    sea::entity_set_parent(&w, ch_h, par_h);
+
+    u64 tr_h  = sea::spawn_asset(&w, mh, 0, vec3_f32(10.0f, 0.0f, 4.0f),
+                                 vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(2.0f, 2.0f, 2.0f), 0xFFFFFFFF);
+    sea::entity_get(&w, tr_h)->flags = sea::entity_get(&w, tr_h)->flags | SEA_ENT_TRANSIENT;
+
+    sea::pick_hit_t ph;
+    bool hit_skip = sea::pick_entity(&w, &cam, 300, 200, 600, 400, &ph, 0xFFFFFFFF, true);
+    _check(hit_skip && ph.ent_h == ch_h,
+           "pick_entity hits parented child via world_mat and skips SEA_ENT_TRANSIENT");
+
+    bool hit_inc = sea::pick_entity(&w, &cam, 300, 200, 600, 400, &ph, 0xFFFFFFFF, false);
+    _check(hit_inc && ph.ent_h == tr_h,
+           "pick_entity hits transient entity when skip_transient=false");
+
+    // Component overlay drawing smoke test
+    sea::vol_comp_t *vc = sea::world_attach_volume(&w, par_h);
+    vc->kind_mask = SEA_VOL_INTERIOR;
+    vc->half_extents = vec3_f32(3.0f, 2.0f, 3.0f);
+    mat4_f32_t vp;
+    gfx_camera_f32_get_vp(&cam, &vp);
+    sea::draw_component_overlays(&cv, &w, &vp, 0, 0, 640, 360);
+
+    // Gizmo parent-aware origin, multi-select centroid, and ground snap
+    vec3_f32_t cwp = sea::gizmo_entity_world_pos(&w, ch_h);
+    _check(abs_f32(cwp.x - 10.0f) < 0.01f, "gizmo_entity_world_pos resolves parented world position");
+
+    u64 msel[2];
+    msel[0] = ch_h;
+    msel[1] = tr_h;
+    vec3_f32_t ctr = sea::gizmo_multi_centroid(&w, &msel[0], 2);
+    _check(abs_f32(ctr.x - 10.0f) < 0.01f && abs_f32(ctr.z - 2.0f) < 0.01f,
+           "gizmo_multi_centroid computes exact world midpoint");
+
+    sea::entity_get(&w, ch_h)->pos.y = 12.0f;
+    w.ground_y = 0.0f;
+    sea::gizmo_snap_to_ground(&w, (sea::phys_world_t *)(0), ch_h);
+    _check(abs_f32(sea::entity_get(&w, ch_h)->pos.y - 1.0f) < 0.05f,
+           "gizmo_snap_to_ground places mesh bottom flush on ground_y");
+
+    // Undo compound transaction, parent remap, component preservation, and custom blob
+    sea::undo_stack_t u;
+    sea::undo_init(&u, 64);
+
+    sea::entity_t b1 = *sea::entity_get(&w, ch_h);
+    sea::entity_t b2 = *sea::entity_get(&w, tr_h);
+    sea::entity_get(&w, ch_h)->pos.x = 5.0f;
+    sea::entity_get(&w, tr_h)->pos.x = 15.0f;
+    sea::undo_begin_tx(&u, "MultiMove");
+    sea::undo_push_edit(&u, ch_h, &b1, sea::entity_get(&w, ch_h), "Move1");
+    sea::undo_push_edit(&u, tr_h, &b2, sea::entity_get(&w, tr_h), "Move2");
+    sea::undo_end_tx(&u);
+
+    u64 sel_out = 0;
+    u8 ulbl[32];
+    _check(sea::undo_undo(&u, &w, &sel_out, &ulbl[0], 32), "compound undo succeeds");
+    _check(abs_f32(sea::entity_get(&w, ch_h)->pos.x) < 0.01f &&
+           abs_f32(sea::entity_get(&w, tr_h)->pos.x - 10.0f) < 0.01f,
+           "compound undo reverts both entities in one Ctrl+Z");
+    _check(sea::undo_redo(&u, &w, &sel_out, &ulbl[0], 32), "compound redo succeeds");
+    _check(abs_f32(sea::entity_get(&w, ch_h)->pos.x - 5.0f) < 0.01f &&
+           abs_f32(sea::entity_get(&w, tr_h)->pos.x - 15.0f) < 0.01f,
+           "compound redo reapplies both entities in one Ctrl+Y");
+
+    // Edit undo preserves live sparse VolumeComponent on par_h
+    sea::entity_t pb = *sea::entity_get(&w, par_h);
+    sea::entity_get(&w, par_h)->pos.y = 3.0f;
+    sea::undo_push_edit(&u, par_h, &pb, sea::entity_get(&w, par_h), "ParMove");
+    sea::undo_undo(&u, &w, &sel_out, &ulbl[0], 32);
+    _check(sea::world_get_volume(&w, par_h) != (sea::vol_comp_t *)(0) &&
+           sea::world_get_volume(&w, par_h)->kind_mask == SEA_VOL_INTERIOR,
+           "undo edit preserves live sparse component handles");
+
+    // Deleting parent and undoing remaps child->parent_h cleanly
+    _check(sea::cmd_delete_entity(&u, &w, par_h), "cmd_delete_entity removes parent");
+    _check(sea::undo_undo(&u, &w, &sel_out, &ulbl[0], 32) && sel_out != 0, "undo recreates deleted parent");
+    _check(sea::entity_get(&w, ch_h)->parent_h == sel_out,
+           "undo parent recreate remaps live child parent_h");
+
+    // Custom non-entity blob undo/redo
+    _custom_blob_t live_b;
+    live_b.val   = 42;
+    live_b.scale = 1.5f;
+    _custom_blob_t cb_bef = live_b;
+    live_b.val   = 99;
+    live_b.scale = 3.25f;
+    _custom_blob_t cb_aft = live_b;
+    sea::undo_push_custom(&u, (u8 *)&cb_bef, (u8 *)&cb_aft, (u32)sizeof(_custom_blob_t),
+                          (u8 *)&_apply_custom_blob, (u8 *)&live_b, "TerrainBrush");
+    sea::undo_undo(&u, &w, &sel_out, &ulbl[0], 32);
+    _check(live_b.val == 42 && abs_f32(live_b.scale - 1.5f) < 0.01f,
+           "SEA_UNDO_CUSTOM undo restores non-entity blob");
+    sea::undo_redo(&u, &w, &sel_out, &ulbl[0], 32);
+    _check(live_b.val == 99 && abs_f32(live_b.scale - 3.25f) < 0.01f,
+           "SEA_UNDO_CUSTOM redo reapplies non-entity blob");
+
+    sea::undo_destroy(&u);
+    sea::world_shutdown(&w);
+    assets_destroy(&am);
+
+    // --------------------------------------------------------
+    // 4. SEA Editor Headless Workbench: Project + OpenWorld + Recompile + Atomic Save + Sandboxed PIE
+    // --------------------------------------------------------
+    u8 *sb = c::fpfs_get_super();
+    u32 root_lba  = *(u32 *)(sb + 32);
+    u32 root_secs = *(u32 *)(sb + 36);
+    c::fpfs_mkdir(root_lba, root_secs, "tmp_s3");
+
+    // Write minimal test game module script, .seaworld, .scene, and .seaproj v2
+    u8 gsrc[512];
+    gsrc[0] = 0;
+    std::m_strcat(&gsrc[0], "void _s3_init(sea::runtime_t *rt)\n{\n    if (rt) { rt->elapsed = 1.0f; }\n}\n");
+    std::m_strcat(&gsrc[0], "sea::sea_game_module_t _s3_mod;\n");
+    std::m_strcat(&gsrc[0], "c::memset((u8 *)&_s3_mod, 0, sizeof(sea::sea_game_module_t));\n");
+    std::m_strcat(&gsrc[0], "c::strncpy(&_s3_mod.name[0], \"s3_test_game\", 47);\n");
+    std::m_strcat(&gsrc[0], "_s3_mod.on_play_init = (u8 *)&_s3_init;\n");
+    std::m_strcat(&gsrc[0], "sea::register_game_module(&_s3_mod);\n");
+    _check(plug::write_fpfs("/tmp_s3/game.mosl", &gsrc[0], (u32)c::strlen(&gsrc[0])),
+           "write temp game module script");
+
+    sea::world_config_t twcfg;
+    sea::terrain_t tter;
+    sea::biome_world_t tbw;
+    sea::water_sys_t tws;
+    sea::chunk_mgr_t tcm;
+    sea::world_config_init(&twcfg, "S3World");
+    sea::terrain_init(&tter, 777, 32.0f, 6, 0.02f, 2.0f, 0.0f, 2);
+    sea::biomes_init(&tbw, 777);
+    sea::water_init(&tws, true, -0.4f);
+    sea::chunks_init(&tcm, 32.0f, 1, 4);
+    _check(sea::seaworld_save_fpfs("/tmp_s3/world.seaworld", &twcfg, &tter, &tbw, &tws, &tcm),
+           "save temp .seaworld");
+    sea::chunks_shutdown(&tcm, (sea::world_t *)(0));
+    sea::terrain_shutdown(&tter);
+    sea::biomes_shutdown(&tbw);
+
+    sea::project_t tp;
+    sea::project_init(&tp, "Stage3Proj");
+    tp.version = 2;
+    sea::project_add_scene(&tp, "/tmp_s3/main.scene");
+    c::strncpy(&tp.world_path[0], "/tmp_s3/world.seaworld", SEA_SCENE_PATH_MAX - 1);
+    c::strncpy(&tp.game_script[0], "/tmp_s3/game.mosl", SEA_SCENE_PATH_MAX - 1);
+    sea::project_add_bookmark(&tp, "Origin", vec3_f32(0.0f, 4.0f, 8.0f), 0.0f, -0.2f);
+    _check(sea::project_save_fpfs(&tp, "/tmp_s3/test.seaproj"), "save temp .seaproj v2");
+    sea::project_shutdown(&tp);
+
+    sea_ed::editor_t *ed = (sea_ed::editor_t *)c::calloc(1, sizeof(sea_ed::editor_t));
+    _check(ed != (sea_ed::editor_t *)(0) && sea_ed::init_headless(ed, "/tmp_s3/test.seaproj"),
+           "sea_ed::init_headless loads .seaproj + .seaworld + jit_module");
+    if (ed)
+    {
+        _check(ed->has_seaworld && ed->chunks_ready && ed->chunks.active_count > 0,
+               "editor streams live open-world chunks from .seaworld");
+        _check(ed->game_mod.loaded && ed->game_mod.jit_mod != (u8 *)(0) && ed->game_mod.has_v2_module,
+               "editor compiles project script into unloadable jit_module_t");
+
+        // Clean repeated recompile with zero errors
+        _check(sea_ed::action_recompile(ed) && ed->diag_errors == 0 && ed->game_mod.loaded,
+               "action_recompile cleanly destroys and reloads jit_module_t");
+
+        // Spawn an authored entity, add bookmark, save atomically via fpfs_tx + project scope
+        sea_ed::action_spawn_mesh(ed, "mesh_cube", "tex_cyber", "AuthoredCube", 1.5f);
+        sea_ed::action_add_bookmark(ed);
+        c::strncpy(&ed->world.scene_path[0], "/tmp_s3/main.scene", SEA_SCENE_PATH_MAX - 1);
+        _check(sea_ed::action_save(ed) && !ed->seaworld_dirty && !ed->proj_dirty,
+               "action_save writes scene+world+proj atomically via fpfs_tx");
+
+        // Enter sandboxed PIE mode -> verify save:// redirects to /tmp/pie_saves
+        sea_ed::set_mode(ed, SEA_ED_MODE_PLAY);
+        _check(ed->mode == SEA_ED_MODE_PLAY && ed->play_rt.initialized && ed->play_rt.mounts.sandbox_writes,
+               "F5 PIE starts with sandbox_writes=true");
+        u8 res_sav[128];
+        sea::runtime_resolve_path(&ed->play_rt, "/saves/paper_plains_run.sav", &res_sav[0], 128);
+        _check(c::strcmp(&res_sav[0], "/tmp/pie_saves/paper_plains_run.sav") == 0,
+               "PIE redirects /saves/ into isolated /tmp/pie_saves/");
+        sea::runtime_step(&ed->play_rt, 0.016f);
+        sea_ed::set_mode(ed, SEA_ED_MODE_EDIT);
+        _check(ed->mode == SEA_ED_MODE_EDIT && !ed->play_rt.initialized,
+               "Exiting PIE shuts down runtime and restores EDIT mode");
+
+        // Verify saved .scene does NOT contain transient ed_tchunk_* terrain entities
+        sea::world_t check_w;
+        sea::world_init(&check_w, 64);
+        sea::world_bind_assets(&check_w, &ed->assets);
+        _check(sea::scene_load_fpfs(&check_w, (gfx_camera_f32_t *)(0), "/tmp_s3/main.scene"),
+               "saved .scene reloads cleanly");
+        bool saw_chunk = false;
+        bool saw_cube  = false;
+        for (u32 i = 1; i < check_w.ents.top; i++)
+        {
+            if ((check_w.ents.gen[i] & 1) == 0) { continue; }
+            sea::entity_t *ce = (sea::entity_t *)pool_at(&check_w.ents, i);
+            if (c::strncmp(&ce->name[0], "ed_tchunk_", 10) == 0) { saw_chunk = true; }
+            if (c::strncmp(&ce->name[0], "AuthoredCube", 12) == 0) { saw_cube = true; }
+        }
+        _check(saw_cube && !saw_chunk,
+               "saved .scene keeps authored entities and skips SEA_ENT_TRANSIENT terrain chunks");
+        sea::world_shutdown(&check_w);
+
+        sea_ed::shutdown(ed);
+        c::free((u8 *)ed);
+    }
+
+    // Cleanup temp files
+    fpfs_dirent_t td;
+    if (c::fpfs_resolve_path("/tmp_s3", 0, 0, (u8 *)&td) == 0)
+    {
+        u32 td_secs = (td.size >= 512) ? (td.size / 512) : 1;
+        c::fpfs_delete(td.start_lba, td_secs, "game.mosl");
+        c::fpfs_delete(td.start_lba, td_secs, "world.seaworld");
+        c::fpfs_delete(td.start_lba, td_secs, "test.seaproj");
+        c::fpfs_delete(td.start_lba, td_secs, "main.scene");
+        c::fpfs_delete(root_lba, root_secs, "tmp_s3");
+    }
+
+    c::free((u8 *)fb);
+    _mod_end();
+}
+
+} // namespace test_stage3_wb
+
+test_stage3_wb::run();

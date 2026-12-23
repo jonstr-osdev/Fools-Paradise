@@ -1,0 +1,520 @@
+/*************************************************************************************//*
+/
+/  Sea Palette & Look-Dev FX Studio Plugin (/tools/palette_fx_studio.mosl)
+/   - Reusable JonOS plug (PLUG_ROLE_STUDIO, PANEL | WINDOW | LIVE_EDIT)
+/   - Loads, edits, and saves palettes.json (A/B/C schemes x 5 moods, 16 swatches each,
+/     Bayer dither spread & bias) via /lib/json.mosl
+/   - Live Look-Dev controls wired directly to SEA Editor renderer_t (Pipeline preset,
+/     Tonemap, Exposure, Post-FX, PSX snap/dither)
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_PALETTE_FX_STUDIO_PLUG
+#define MOSL_PALETTE_FX_STUDIO_PLUG
+
+#include "/lib/plug.mosl"
+#include "/lib/json.mosl"
+#include "/lib/sea/sea.mosl"
+#include "/lib/sea/dock.mosl"
+
+#define PAL_SCHEMES_MAX 3
+#define PAL_MOODS_MAX   5
+
+namespace palette_fx_studio
+{
+
+struct mood_pal_t
+{
+    u32 colors[16];
+    f32 spread;
+    f32 bias;
+};
+
+struct scheme_pal_t
+{
+    u8         key[8];
+    u8         label[48];
+    mood_pal_t moods[PAL_MOODS_MAX];
+};
+
+struct inst_t
+{
+    plug_host_t        *host;
+    sea::sea_plug_ctx_t *sea_ctx;
+    sea::renderer_t    *r;
+
+    scheme_pal_t        schemes[PAL_SCHEMES_MAX];
+    i32                 sel_scheme;
+    i32                 sel_mood;
+    i32                 sel_swatch;
+
+    sea::ui_ctx_t       ui;
+    sea::ui_state_t     ui_state;
+    i32                 mx;
+    i32                 my;
+    i32                 click_x;
+    i32                 click_y;
+    bool                lmb_down;
+    bool                lmb_pressed;
+    bool                lmb_released;
+    bool                dirty;
+    u8                  file_path[SEA_SCENE_PATH_MAX];
+    u8                  status[96];
+};
+
+u8 *_mood_name(i32 idx)
+{
+    if (idx == 0) { return "morning"; }
+    if (idx == 1) { return "dusk"; }
+    if (idx == 2) { return "night"; }
+    if (idx == 3) { return "eclipse"; }
+    return "xerox_low_lucidity";
+}
+
+u8 *_mood_short(i32 idx)
+{
+    if (idx == 0) { return "Morn"; }
+    if (idx == 1) { return "Dusk"; }
+    if (idx == 2) { return "Nite"; }
+    if (idx == 3) { return "Eclp"; }
+    return "Xrox";
+}
+
+u32 _parse_hex_rgb(u8 *s)
+{
+    if (!s) { return 0xFF888888; }
+    if (*s == '#') { s++; }
+    u32 v = 0;
+    for (i32 i = 0; i < 6 && s[i] != 0; i++)
+    {
+        u8 c = s[i];
+        u32 d = 0;
+        if (c >= '0' && c <= '9')      { d = (u32)(c - '0'); }
+        else if (c >= 'a' && c <= 'f') { d = (u32)(c - 'a' + 10); }
+        else if (c >= 'A' && c <= 'F') { d = (u32)(c - 'A' + 10); }
+        v = (v << 4) | d;
+    }
+    return 0xFF000000 | v;
+}
+
+void _seed_defaults(inst_t *s)
+{
+    u8 *keys[3];
+    keys[0] = "A"; keys[1] = "B"; keys[2] = "C";
+    u8 *lbls[3];
+    lbls[0] = "Crisp Lucid-Paper";
+    lbls[1] = "Sun-Bleached PSX VHS";
+    lbls[2] = "High-Contrast Uncanny Storybook";
+
+    u32 def16[16];
+    def16[0]  = 0xFF22283D; def16[1]  = 0xFF45526B; def16[2]  = 0xFF688099; def16[3]  = 0xFF9BAEAC;
+    def16[4]  = 0xFFD8DBBC; def16[5]  = 0xFFFFF6DC; def16[6]  = 0xFFFFFDF1; def16[7]  = 0xFF81D0E6;
+    def16[8]  = 0xFFBFE9E9; def16[9]  = 0xFF4D897A; def16[10] = 0xFF85BDA0; def16[11] = 0xFFBFD18B;
+    def16[12] = 0xFFE8C271; def16[13] = 0xFFFFDF98; def16[14] = 0xFFDE654D; def16[15] = 0xFFA87552;
+
+    for (i32 si = 0; si < PAL_SCHEMES_MAX; si++)
+    {
+        c::strncpy(&s->schemes[si].key[0], keys[si], 7);
+        c::strncpy(&s->schemes[si].label[0], lbls[si], 47);
+        for (i32 mi = 0; mi < PAL_MOODS_MAX; mi++)
+        {
+            for (i32 ci = 0; ci < 16; ci++)
+            {
+                s->schemes[si].moods[mi].colors[ci] = def16[ci];
+            }
+            s->schemes[si].moods[mi].spread = 34.0f + (f32)si * 22.0f + (f32)mi * 4.0f;
+            s->schemes[si].moods[mi].bias   = (si == 1) ? 3.0f : 0.0f;
+        }
+    }
+}
+
+bool _load_palettes_fpfs(inst_t *s, u8 *fpfs_path)
+{
+    if (!s || !fpfs_path || fpfs_path[0] == 0)
+    {
+        return false;
+    }
+    fpfs_dirent_t ent;
+    if (c::fpfs_resolve_path(fpfs_path, 0, 0, (u8 *)&ent) < 0 ||
+        (ent.flags & FPFS_FLAG_DIR) != 0 || ent.size == 0 || ent.size > 1048576)
+    {
+        return false;
+    }
+    u8 *buf = (u8 *)c::malloc((u64)ent.size + 1);
+    if (!buf)
+    {
+        return false;
+    }
+    i32 nr = c::fpfs_read((u8 *)&ent, buf, ent.size);
+    if (nr <= 0)
+    {
+        c::free(buf);
+        return false;
+    }
+    buf[nr] = 0;
+
+    json::doc_t doc;
+    bool ok = false;
+    if (json::parse(&doc, buf, (u32)nr) && doc.root >= 0 && doc.nodes[doc.root].type == JSON_OBJECT)
+    {
+        for (i32 si = 0; si < PAL_SCHEMES_MAX; si++)
+        {
+            i32 so = json::obj_get(&doc, doc.root, &s->schemes[si].key[0]);
+            if (so < 0 || doc.nodes[so].type != JSON_OBJECT) { continue; }
+            u8 *lb = json::as_str(&doc, json::obj_get(&doc, so, "label"), (u8 *)(0));
+            if (lb && lb[0] != 0)
+            {
+                c::strncpy(&s->schemes[si].label[0], lb, 47);
+            }
+            i32 mo_root = json::obj_get(&doc, so, "moods");
+            if (mo_root < 0 || doc.nodes[mo_root].type != JSON_OBJECT) { continue; }
+            for (i32 mi = 0; mi < PAL_MOODS_MAX; mi++)
+            {
+                i32 mo = json::obj_get(&doc, mo_root, _mood_name(mi));
+                if (mo < 0 || doc.nodes[mo].type != JSON_OBJECT) { continue; }
+                mood_pal_t *mp = &s->schemes[si].moods[mi];
+                mp->spread = json::as_f32(&doc, json::obj_get(&doc, mo, "spread"), mp->spread);
+                mp->bias   = json::as_f32(&doc, json::obj_get(&doc, mo, "bias"),   mp->bias);
+                i32 cols   = json::obj_get(&doc, mo, "colors");
+                if (cols >= 0 && doc.nodes[cols].type == JSON_ARRAY)
+                {
+                    u32 cn = json::arr_len(&doc, cols);
+                    for (u32 ci = 0; ci < cn && ci < 16; ci++)
+                    {
+                        u8 *hs = json::as_str(&doc, json::arr_get(&doc, cols, ci), "#888888");
+                        mp->colors[ci] = _parse_hex_rgb(hs);
+                    }
+                }
+            }
+            ok = true;
+        }
+        json::free(&doc);
+    }
+    c::free(buf);
+    if (ok)
+    {
+        c::strncpy(&s->file_path[0], fpfs_path, SEA_SCENE_PATH_MAX - 1);
+        c::snprintf(&s->status[0], 96, "Loaded %s", fpfs_path);
+    }
+    return ok;
+}
+
+bool _save_palettes_fpfs(inst_t *s, u8 *path_override = (u8 *)(0))
+{
+    if (!s)
+    {
+        return false;
+    }
+    u8 *p = (path_override && path_override[0] != 0) ? path_override : &s->file_path[0];
+    if (p[0] == 0)
+    {
+        p = "/tmp/palettes.json";
+    }
+    json::writer_t w;
+    if (!json::w_init(&w, 8192, true))
+    {
+        return false;
+    }
+    json::w_obj_begin(&w);
+    for (i32 si = 0; si < PAL_SCHEMES_MAX; si++)
+    {
+        scheme_pal_t *sc = &s->schemes[si];
+        json::w_key(&w, &sc->key[0]);
+        json::w_obj_begin(&w);
+        json::w_kv_str(&w, "label", &sc->label[0]);
+        json::w_key(&w, "moods");
+        json::w_obj_begin(&w);
+        for (i32 mi = 0; mi < PAL_MOODS_MAX; mi++)
+        {
+            mood_pal_t *mp = &sc->moods[mi];
+            json::w_key(&w, _mood_name(mi));
+            json::w_obj_begin(&w);
+            json::w_key(&w, "colors");
+            json::w_arr_begin(&w);
+            for (i32 ci = 0; ci < 16; ci++)
+            {
+                u8 hx[12];
+                u32 rgb = mp->colors[ci] & 0x00FFFFFF;
+                c::snprintf(&hx[0], 12, "#%06X", (u64)rgb);
+                json::w_str(&w, &hx[0]);
+            }
+            json::w_arr_end(&w);
+            json::w_kv_i64(&w, "spread", (i64)((i32)(mp->spread + 0.5f)));
+            json::w_kv_i64(&w, "bias",   (i64)((i32)(mp->bias + 0.5f)));
+            json::w_obj_end(&w);
+        }
+        json::w_obj_end(&w);
+        json::w_obj_end(&w);
+    }
+    json::w_obj_end(&w);
+
+    bool ok = json::w_save_fpfs(&w, p);
+    json::w_free(&w);
+    if (ok)
+    {
+        c::strncpy(&s->file_path[0], p, SEA_SCENE_PATH_MAX - 1);
+        s->dirty = false;
+        c::snprintf(&s->status[0], 96, "Saved %s", p);
+    }
+    return ok;
+}
+
+void _mark_dirty(inst_t *s)
+{
+    s->dirty = true;
+    if (s->sea_ctx && s->sea_ctx->on_dirty_fn)
+    {
+        u8 *fn = s->sea_ctx->on_dirty_fn;
+        fn(s->sea_ctx->editor_ptr, (u32)8); /* ED_DIRTY_ENV */
+    }
+    c::plug_host_change(s->host);
+}
+
+u8 *pl_open(u8 *target, u32 kind, plug_host_t *host, plug_cfg_t *cfg)
+{
+    inst_t *s = (inst_t *)c::calloc(1, sizeof(inst_t));
+    if (!s)
+    {
+        return (u8 *)(0);
+    }
+    s->host = host;
+    sea::ui_state_init(&s->ui_state);
+    _seed_defaults(s);
+
+    if (cfg && cfg->ext_magic == PLUG_EXT_SEA_CTX && cfg->ext != (u8 *)(0))
+    {
+        s->sea_ctx = (sea::sea_plug_ctx_t *)cfg->ext;
+    }
+    else if (kind == PLUG_ASSET_PALETTE && target != (u8 *)(0))
+    {
+        s->sea_ctx = (sea::sea_plug_ctx_t *)target;
+    }
+    if (s->sea_ctx)
+    {
+        s->r = (sea::renderer_t *)s->sea_ctx->renderer;
+        sea::project_t *pj = (sea::project_t *)s->sea_ctx->project;
+        if (pj && pj->palettes_path[0] != 0)
+        {
+            _load_palettes_fpfs(s, &pj->palettes_path[0]);
+        }
+    }
+    if (kind == PLUG_ASSET_PATH && target && target[0] != 0)
+    {
+        _load_palettes_fpfs(s, target);
+    }
+    if (s->status[0] == 0)
+    {
+        c::strncpy(&s->status[0], "Palette & Look-Dev FX Studio ready", 95);
+    }
+    return (u8 *)s;
+}
+
+void pl_close(u8 *inst)
+{
+    if (inst)
+    {
+        c::free(inst);
+    }
+}
+
+u32 pl_event(u8 *inst, event_t *ev)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s || !ev)
+    {
+        return PLUG_EV_NONE;
+    }
+    if (ev->type == EV_MOUSE_MOVE)
+    {
+        s->mx = (i32)ev->payload.mouse_move.x_abs;
+        s->my = (i32)ev->payload.mouse_move.y_abs;
+        return PLUG_EV_DIRTY;
+    }
+    if (ev->type == EV_MOUSE_BUTTON)
+    {
+        s->mx = (i32)ev->payload.mouse_buttons.x;
+        s->my = (i32)ev->payload.mouse_buttons.y;
+        if (ev->payload.mouse_buttons.button == 0)
+        {
+            if (ev->payload.mouse_buttons.pressed != 0)
+            {
+                s->lmb_down    = true;
+                s->lmb_pressed = true;
+                s->click_x     = s->mx;
+                s->click_y     = s->my;
+            }
+            else
+            {
+                s->lmb_down     = false;
+                s->lmb_released = true;
+            }
+            return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+        }
+    }
+    return PLUG_EV_NONE;
+}
+
+void pl_render(u8 *inst, canvas_t *sub)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s || !sub || !sub->buf)
+    {
+        return;
+    }
+    i32 cw = (i32)sub->w;
+    i32 ch = (i32)sub->h;
+
+    sea::ui_begin(&s->ui, sub, s->mx, s->my, s->click_x, s->click_y, s->lmb_down, s->lmb_pressed);
+    sea::ui_begin_ext(&s->ui, &s->ui_state, 0, s->lmb_released, false, false, false);
+
+    i32 gw  = s->ui.gw;
+    i32 gh  = s->ui.gh;
+    i32 rh  = gh + 6;
+    i32 pad = 6;
+
+    c::canvas_fill_rect((u8 *)sub, 0, 0, (u32)cw, (u32)ch, SEA_UI_COL_PANEL);
+
+    /* Scheme tabs + Mood tabs + Save */
+    i32 x = pad;
+    u8 *slbls[3];
+    slbls[0] = "A"; slbls[1] = "B"; slbls[2] = "C";
+    s->sel_scheme = sea::ui_tabs(&s->ui, x, pad, 108, rh, &slbls[0], 3, s->sel_scheme);
+    x += 114;
+
+    u8 *mlbls[5];
+    for (i32 i = 0; i < 5; i++) { mlbls[i] = _mood_short(i); }
+    i32 mw = (cw - x - 66 > 180) ? 240 : (cw - x - 66);
+    if (mw > 100)
+    {
+        s->sel_mood = sea::ui_tabs(&s->ui, x, pad, mw, rh, &mlbls[0], 5, s->sel_mood);
+        x += mw + 6;
+    }
+    if (x + 54 <= cw && sea::ui_button(&s->ui, x, pad, 52, rh, "Save", s->dirty, SEA_UI_COL_OK))
+    {
+        _save_palettes_fpfs(s);
+    }
+
+    mood_pal_t *mp = &s->schemes[s->sel_scheme].moods[s->sel_mood];
+    i32 y = pad + rh + 8;
+    i32 col_w = (cw > 460) ? ((cw - pad * 3) / 2) : (cw - pad * 2);
+
+    /* Left column: 16 Swatches (2x8) + RGB picker for selected swatch + Bayer Spread/Bias */
+    i32 sw = (col_w - 14) / 8;
+    if (sw < 14) { sw = 14; }
+    if (sw > 28) { sw = 28; }
+    for (i32 ci = 0; ci < 16; ci++)
+    {
+        i32 sx = pad + (ci % 8) * (sw + 2);
+        i32 sy = y + (ci / 8) * (sw + 2);
+        c::canvas_fill_rect((u8 *)sub, (u32)sx, (u32)sy, (u32)sw, (u32)sw, mp->colors[ci]);
+        c::canvas_rect((u8 *)sub, (u32)sx, (u32)sy, (u32)sw, (u32)sw,
+                       (ci == s->sel_swatch) ? 0xFFFFFF00 : SEA_UI_COL_BORDER);
+        if (s->ui.lmb_pressed && !s->ui.consumed && sea::ui_pt_in(s->click_x, s->click_y, sx, sy, sw, sw))
+        {
+            s->ui.consumed = true;
+            s->sel_swatch  = ci;
+        }
+    }
+    i32 ly = y + (sw + 2) * 2 + 6;
+    u8 slbl[24];
+    c::snprintf(&slbl[0], 24, "Color #%d", (i64)s->sel_swatch);
+    if (sea::ui_color_rgb(&s->ui, pad, ly, col_w, rh, &slbl[0], &mp->colors[s->sel_swatch]))
+    {
+        _mark_dirty(s);
+    }
+    ly += rh * 2 + 4;
+    if (sea::ui_float_drag(&s->ui, 0x5101, pad, ly, col_w, rh, "Spread", &mp->spread, 0.5f, 0.0f, 128.0f, 0))
+    {
+        _mark_dirty(s);
+    }
+    ly += rh + 4;
+    if (sea::ui_float_drag(&s->ui, 0x5102, pad, ly, col_w, rh, "Bias", &mp->bias, 0.25f, -32.0f, 32.0f, 0))
+    {
+        _mark_dirty(s);
+    }
+
+    /* Right column: Live SEA Renderer Look-Dev & Post-FX Controls */
+    if (cw > 460 && s->r)
+    {
+        i32 rx = pad * 2 + col_w;
+        i32 ry = y;
+        sea::ui_text_clip(sub, rx, ry + 2, col_w, "-- Live Renderer Look-Dev --", SEA_UI_COL_ACCENT, SEA_UI_COL_PANEL, gw);
+        ry += rh + 2;
+
+        i32 bw4 = (col_w - 6) / 4;
+        if (sea::ui_button(&s->ui, rx,               ry, bw4, rh, "PSX",  s->r->pipeline.preset_id == SEA_PIPE_PSX_FLAT))    { sea::renderer_set_pipeline_preset(s->r, SEA_PIPE_PSX_FLAT); _mark_dirty(s); }
+        if (sea::ui_button(&s->ui, rx + bw4 + 2,     ry, bw4, rh, "Lit",  s->r->pipeline.preset_id == SEA_PIPE_CLASSIC_LIT)) { sea::renderer_set_pipeline_preset(s->r, SEA_PIPE_CLASSIC_LIT); _mark_dirty(s); }
+        if (sea::ui_button(&s->ui, rx + bw4 * 2 + 4, ry, bw4, rh, "Shd",  s->r->pipeline.preset_id == SEA_PIPE_SHADOWED))    { sea::renderer_set_pipeline_preset(s->r, SEA_PIPE_SHADOWED); _mark_dirty(s); }
+        if (sea::ui_button(&s->ui, rx + bw4 * 3 + 6, ry, bw4, rh, "PBR",  s->r->pipeline.preset_id == SEA_PIPE_FULL_PBR))    { sea::renderer_set_pipeline_preset(s->r, SEA_PIPE_FULL_PBR); _mark_dirty(s); }
+        ry += rh + 4;
+
+        if (sea::ui_float_drag(&s->ui, 0x5201, rx, ry, col_w, rh, "Exposure", &s->r->pipeline.exposure, 0.02f, 0.1f, 8.0f, 2))
+        {
+            _mark_dirty(s);
+        }
+        ry += rh + 4;
+
+        i32 bw3 = (col_w - 4) / 3;
+        if (sea::ui_button(&s->ui, rx,               ry, bw3, rh, "TM:Off", s->r->pipeline.tonemap_mode == GFX3D_TONEMAP_NONE))     { s->r->pipeline.tonemap_mode = GFX3D_TONEMAP_NONE; _mark_dirty(s); }
+        if (sea::ui_button(&s->ui, rx + bw3 + 2,     ry, bw3, rh, "Reinh",  s->r->pipeline.tonemap_mode == GFX3D_TONEMAP_REINHARD)) { s->r->pipeline.tonemap_mode = GFX3D_TONEMAP_REINHARD; _mark_dirty(s); }
+        if (sea::ui_button(&s->ui, rx + bw3 * 2 + 4, ry, bw3, rh, "ACES",   s->r->pipeline.tonemap_mode == GFX3D_TONEMAP_ACES))     { s->r->pipeline.tonemap_mode = GFX3D_TONEMAP_ACES; _mark_dirty(s); }
+        ry += rh + 4;
+
+        u8 fx_lbl[48];
+        c::snprintf(&fx_lbl[0], 48, "Post-FX: %s", sea::renderer_post_fx_name(s->r));
+        if (sea::ui_button(&s->ui, rx, ry, col_w, rh, &fx_lbl[0], s->r->post_fx_id >= 0, SEA_UI_COL_ACT))
+        {
+            sea::renderer_cycle_post_fx(s->r);
+            _mark_dirty(s);
+        }
+    }
+
+    if (ch > gh + 8)
+    {
+        sea::ui_text_clip(sub, pad, ch - gh - 4, cw - pad * 2, &s->status[0], SEA_UI_COL_TEXT_DIM, SEA_UI_COL_PANEL, gw);
+    }
+
+    s->lmb_pressed  = false;
+    s->lmb_released = false;
+}
+
+i32 pl_cmd(u8 *inst, u32 op, u8 *arg)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s)
+    {
+        return -1;
+    }
+    if (op == PLUG_CMD_RESIZE)   { return 0; }
+    if (op == PLUG_CMD_IS_DIRTY) { return s->dirty ? 1 : 0; }
+    if (op == PLUG_CMD_SAVE)     { return _save_palettes_fpfs(s, arg) ? 0 : -1; }
+    if (op == PLUG_CMD_OPEN_PATH && arg && arg[0] != 0)
+    {
+        return _load_palettes_fpfs(s, arg) ? 0 : -1;
+    }
+    return -1;
+}
+
+plug_desc_t desc;
+
+void _init_desc()
+{
+    plug::desc_init(&desc, "palette_fx_studio", "Palette & FX Studio",
+                    ".json", "/tools/palette_fx_studio.mosl",
+                    PLUG_ROLE_STUDIO,
+                    plug::kind_bit(PLUG_ASSET_PALETTE) | plug::kind_bit(PLUG_ASSET_PATH),
+                    PLUG_CAP_WINDOW | PLUG_CAP_MODAL | PLUG_CAP_PANEL | PLUG_CAP_LIVE_EDIT,
+                    820, 420);
+    desc.vt.open   = (u8 *)&pl_open;
+    desc.vt.close  = (u8 *)&pl_close;
+    desc.vt.event  = (u8 *)&pl_event;
+    desc.vt.render = (u8 *)&pl_render;
+    desc.vt.cmd    = (u8 *)&pl_cmd;
+}
+
+} // namespace palette_fx_studio
+
+palette_fx_studio::_init_desc();
+plug::entry(&palette_fx_studio::desc);
+
+#endif

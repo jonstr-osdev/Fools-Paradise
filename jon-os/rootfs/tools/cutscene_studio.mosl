@@ -1,0 +1,554 @@
+/*************************************************************************************//*
+/
+/  Sea Cutscene Timeline & Camera Keyframe Studio Plugin (/tools/cutscene_studio.mosl)
+/   - Reusable JonOS plug (PLUG_ROLE_EDIT, PANEL | WINDOW | MODAL | LIVE_EDIT)
+/   - Visual proportional shot timeline (STATIC, GLIDE, PLAYABLE_BEAT) with live scrub
+/   - Captures live SEA Editor camera (pos, yaw, pitch) directly into shot p0 / p1
+/   - Live previews Catmull-Rom glides, sky crack/eclipse & Bayer dither cues in viewport
+/   - Full JSON load/save round-trip via sea::cutscene_load_json_fpfs / save_json_fpfs
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_CUTSCENE_STUDIO_PLUG
+#define MOSL_CUTSCENE_STUDIO_PLUG
+
+#include "/lib/plug.mosl"
+#include "/lib/json.mosl"
+#include "/lib/sea/sea.mosl"
+#include "/lib/sea/dock.mosl"
+#include "/lib/sea/cutscene.mosl"
+
+namespace cutscene_studio
+{
+
+struct inst_t
+{
+    plug_host_t         *host;
+    sea::sea_plug_ctx_t *sea_ctx;
+
+    sea::cutscene_t      cut;
+    u8                   cut_name[48];
+    u8                   file_path[SEA_SCENE_PATH_MAX];
+    i32                  sel_shot;
+    f32                  playhead_sec;
+    bool                 playing;
+    bool                 dirty;
+
+    sea::ui_ctx_t        ui;
+    sea::ui_state_t      ui_state;
+    i32                  mx;
+    i32                  my;
+    i32                  click_x;
+    i32                  click_y;
+    bool                 lmb_down;
+    bool                 lmb_pressed;
+    bool                 lmb_released;
+    u8                   typed[16];
+    u32                  typed_count;
+    bool                 key_enter;
+    bool                 key_esc;
+    bool                 key_bs;
+    u8                   status[112];
+};
+
+u8 *_kind_name(u32 k)
+{
+    if (k == SEA_CUT_GLIDE)    { return "Glide"; }
+    if (k == SEA_CUT_PLAYABLE) { return "PlayBeat"; }
+    return "Static";
+}
+
+f32 _total_duration(inst_t *s)
+{
+    if (!s || s->cut.shot_count == 0) { return 0.0f; }
+    f32 tot = 0.0f;
+    for (u32 i = 0; i < s->cut.shot_count; i++)
+    {
+        f32 d = s->cut.shots[i].duration;
+        if (d < 0.25f) { d = 1.0f; }
+        tot = tot + d;
+    }
+    return tot;
+}
+
+void _mark_dirty(inst_t *s)
+{
+    if (!s) { return; }
+    s->dirty = true;
+    if (s->sea_ctx && s->sea_ctx->on_dirty_fn)
+    {
+        u8 *fn = s->sea_ctx->on_dirty_fn;
+        fn(s->sea_ctx->editor_ptr, (u32)4); /* ED_DIRTY_PROJECT */
+    }
+    c::plug_host_change(s->host);
+}
+
+//# Scrub timeline to absolute time t_sec and apply camera, sky & dither cues to live SEA Editor!
+bool scrub_to(inst_t *s, f32 t_sec)
+{
+    if (!s || s->cut.shot_count == 0)
+    {
+        return false;
+    }
+    f32 tot = _total_duration(s);
+    if (tot <= 0.001f) { return false; }
+    s->playhead_sec = clamp_f32(t_sec, 0.0f, tot);
+
+    f32 acc = 0.0f;
+    u32 idx = s->cut.shot_count - 1;
+    f32 local_t = 0.0f;
+    for (u32 i = 0; i < s->cut.shot_count; i++)
+    {
+        f32 d = s->cut.shots[i].duration;
+        if (d < 0.25f) { d = 1.0f; }
+        if (s->playhead_sec <= acc + d || i + 1 == s->cut.shot_count)
+        {
+            idx = i;
+            local_t = clamp_f32(s->playhead_sec - acc, 0.0f, d);
+            break;
+        }
+        acc = acc + d;
+    }
+    s->sel_shot = (i32)idx;
+    sea::cut_shot_t *sh = &s->cut.shots[idx];
+
+    if (s->sea_ctx)
+    {
+        if (s->sea_ctx->cam)
+        {
+            gfx_camera_f32_t *cam = (gfx_camera_f32_t *)s->sea_ctx->cam;
+            f32 dur = (sh->duration > 0.05f) ? sh->duration : 1.0f;
+            f32 u   = clamp_f32(local_t / dur, 0.0f, 1.0f);
+            f32 sm  = u * u * (3.0f - 2.0f * u);
+            if (sh->kind == SEA_CUT_GLIDE)
+            {
+                cam->pos.x = sh->p0.x + (sh->p1.x - sh->p0.x) * sm;
+                cam->pos.y = sh->p0.y + (sh->p1.y - sh->p0.y) * sm;
+                cam->pos.z = sh->p0.z + (sh->p1.z - sh->p0.z) * sm;
+                cam->yaw   = (f32)_gfx_lerp_angle((f64)sh->yaw0,   (f64)sh->yaw1,   (f64)sm);
+                cam->pitch = (f32)_gfx_lerp_angle((f64)sh->pitch0, (f64)sh->pitch1, (f64)sm);
+            }
+            else
+            {
+                cam->pos   = sh->p0;
+                cam->yaw   = sh->yaw0;
+                cam->pitch = sh->pitch0;
+            }
+            gfx_camera_f32_update_vectors(cam);
+        }
+        if (s->sea_ctx->sky)
+        {
+            sea::sky_state_t *sky = (sea::sky_state_t *)s->sea_ctx->sky;
+            if (sh->sun_crack >= 0.0f)      { sky->sun_crack_amount = clamp_f32(sh->sun_crack, 0.0f, 1.0f); }
+            if (sh->eclipse_factor >= 0.0f) { sky->eclipse_factor   = clamp_f32(sh->eclipse_factor, 0.0f, 1.0f); }
+        }
+        if (s->sea_ctx->renderer && sh->dither_spread_override >= 0)
+        {
+            sea::renderer_t *r = (sea::renderer_t *)s->sea_ctx->renderer;
+            r->dither_spread = sh->dither_spread_override;
+        }
+    }
+    return true;
+}
+
+//# Capture live SEA Editor camera pose into selected shot's start (p0) or end (p1) keyframe.
+bool capture_cam(inst_t *s, bool end_pose)
+{
+    if (!s || !s->sea_ctx || !s->sea_ctx->cam)
+    {
+        return false;
+    }
+    if (s->sel_shot < 0 || s->sel_shot >= (i32)s->cut.shot_count)
+    {
+        return false;
+    }
+    gfx_camera_f32_t *cam = (gfx_camera_f32_t *)s->sea_ctx->cam;
+    sea::cut_shot_t *sh = &s->cut.shots[s->sel_shot];
+    if (end_pose)
+    {
+        sh->p1     = cam->pos;
+        sh->yaw1   = cam->yaw;
+        sh->pitch1 = cam->pitch;
+        c::snprintf(&s->status[0], 112, "Captured End Cam -> Shot #%d", (i64)(s->sel_shot + 1));
+    }
+    else
+    {
+        sh->p0     = cam->pos;
+        sh->yaw0   = cam->yaw;
+        sh->pitch0 = cam->pitch;
+        if (sh->kind == SEA_CUT_STATIC)
+        {
+            sh->p1     = cam->pos;
+            sh->yaw1   = cam->yaw;
+            sh->pitch1 = cam->pitch;
+        }
+        c::snprintf(&s->status[0], 112, "Captured Start Cam -> Shot #%d", (i64)(s->sel_shot + 1));
+    }
+    _mark_dirty(s);
+    return true;
+}
+
+void _seed_default(inst_t *s)
+{
+    sea::cutscene_init(&s->cut);
+    c::strncpy(&s->cut_name[0], "OpeningCutscene", 47);
+    sea::cutscene_add_static(&s->cut, 3.0f, vec3_f32(0.0f, 3.5f, 12.0f), 0.0f, -0.15f, "OPENING", "", "");
+    sea::cutscene_add_glide(&s->cut, 4.0f,
+                            vec3_f32(-6.0f, 2.5f, 14.0f), 0.35f, -0.10f,
+                            vec3_f32( 6.0f, 4.5f, 10.0f), -0.35f, -0.22f,
+                            "ESTABLISHING", "Radio", "Good morning.");
+}
+
+bool _load_fpfs(inst_t *s, u8 *path)
+{
+    if (!s || !path || path[0] == 0) { return false; }
+    if (!sea::cutscene_load_json_fpfs(&s->cut, path)) { return false; }
+    c::strncpy(&s->file_path[0], path, SEA_SCENE_PATH_MAX - 1);
+    s->sel_shot     = 0;
+    s->playhead_sec = 0.0f;
+    s->playing      = false;
+    s->dirty        = false;
+    c::snprintf(&s->status[0], 112, "Loaded %u shots from %s", (u64)s->cut.shot_count, path);
+    return true;
+}
+
+bool _save_fpfs(inst_t *s, u8 *path_override = (u8 *)(0))
+{
+    if (!s) { return false; }
+    u8 *p = (path_override && path_override[0] != 0) ? path_override : &s->file_path[0];
+    if (p[0] == 0) { p = "/tmp/cutscene.json"; }
+    bool ok = sea::cutscene_save_json_fpfs(&s->cut, p, &s->cut_name[0]);
+    if (ok)
+    {
+        c::strncpy(&s->file_path[0], p, SEA_SCENE_PATH_MAX - 1);
+        s->dirty = false;
+        c::snprintf(&s->status[0], 112, "Saved %u shots -> %s", (u64)s->cut.shot_count, p);
+    }
+    return ok;
+}
+
+/* ---- Plugin VTable ---- */
+
+u8 *pl_open(u8 *target, u32 kind, plug_host_t *host, plug_cfg_t *cfg)
+{
+    inst_t *s = (inst_t *)c::calloc(1, sizeof(inst_t));
+    if (!s) { return (u8 *)(0); }
+    s->host = host;
+    sea::ui_state_init(&s->ui_state);
+    _seed_default(s);
+
+    if (cfg && cfg->ext_magic == PLUG_EXT_SEA_CTX && cfg->ext != (u8 *)(0))
+    {
+        s->sea_ctx = (sea::sea_plug_ctx_t *)cfg->ext;
+    }
+    else if (kind == PLUG_ASSET_CUTSCENE && target != (u8 *)(0))
+    {
+        s->sea_ctx = (sea::sea_plug_ctx_t *)target;
+    }
+    if (s->sea_ctx && s->sea_ctx->project)
+    {
+        sea::project_t *pj = (sea::project_t *)s->sea_ctx->project;
+        u8 *pc = sea::project_find_data_path(pj, "cutscenes");
+        if (pc && pc[0] != 0)
+        {
+            c::strncpy(&s->file_path[0], pc, SEA_SCENE_PATH_MAX - 1);
+            _load_fpfs(s, pc);
+        }
+        else if (pj->project_dir[0] != 0)
+        {
+            c::snprintf(&s->file_path[0], SEA_SCENE_PATH_MAX, "%s/data/cutscenes.json", &pj->project_dir[0]);
+        }
+    }
+    if (kind == PLUG_ASSET_PATH && target && target[0] != 0)
+    {
+        _load_fpfs(s, target);
+    }
+    if (s->status[0] == 0)
+    {
+        c::strncpy(&s->status[0], "Cutscene Timeline Studio ready", 111);
+    }
+    return (u8 *)s;
+}
+
+void pl_close(u8 *inst)
+{
+    if (inst) { c::free(inst); }
+}
+
+u32 pl_tick(u8 *inst, u64 dt_us)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s || !s->playing || s->cut.shot_count == 0)
+    {
+        return PLUG_EV_NONE;
+    }
+    f32 dt  = (f32)dt_us * 0.000001f;
+    f32 tot = _total_duration(s);
+    f32 nt  = s->playhead_sec + dt;
+    if (nt >= tot)
+    {
+        nt = tot;
+        s->playing = false;
+    }
+    scrub_to(s, nt);
+    return PLUG_EV_DIRTY;
+}
+
+u32 pl_event(u8 *inst, event_t *ev)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s || !ev) { return PLUG_EV_NONE; }
+    if (ev->type == EV_MOUSE_MOVE)
+    {
+        s->mx = (i32)ev->payload.mouse_move.x_abs;
+        s->my = (i32)ev->payload.mouse_move.y_abs;
+        return PLUG_EV_DIRTY;
+    }
+    if (ev->type == EV_MOUSE_BUTTON)
+    {
+        s->mx = (i32)ev->payload.mouse_buttons.x;
+        s->my = (i32)ev->payload.mouse_buttons.y;
+        if (ev->payload.mouse_buttons.button == 0)
+        {
+            if (ev->payload.mouse_buttons.pressed != 0)
+            {
+                s->lmb_down    = true;
+                s->lmb_pressed = true;
+                s->click_x     = s->mx;
+                s->click_y     = s->my;
+            }
+            else
+            {
+                s->lmb_down     = false;
+                s->lmb_released = true;
+            }
+            return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+        }
+    }
+    if (ev->type == EV_KEY_PRESS)
+    {
+        u32 sc = (u32)ev->payload.keys.scancode;
+        u8  ch = ev->payload.keys.ascii;
+        if (sc == SC_ENTER)     { s->key_enter = true; return PLUG_EV_CONSUMED | PLUG_EV_DIRTY; }
+        if (sc == SC_ESCAPE)    { s->key_esc   = true; return PLUG_EV_CONSUMED | PLUG_EV_DIRTY; }
+        if (sc == SC_BACKSPACE) { s->key_bs    = true; return PLUG_EV_CONSUMED | PLUG_EV_DIRTY; }
+        if (ch >= 32 && ch <= 126 && s->typed_count < 16)
+        {
+            s->typed[s->typed_count++] = ch;
+            return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+        }
+    }
+    return PLUG_EV_NONE;
+}
+
+void pl_render(u8 *inst, canvas_t *sub)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s || !sub || !sub->buf) { return; }
+    i32 cw = (i32)sub->w;
+    i32 ch = (i32)sub->h;
+
+    sea::ui_begin(&s->ui, sub, s->mx, s->my, s->click_x, s->click_y, s->lmb_down, s->lmb_pressed);
+    sea::ui_begin_ext(&s->ui, &s->ui_state, 0, s->lmb_released, false, false, false,
+                      &s->typed[0], s->typed_count, s->key_enter, s->key_esc, s->key_bs);
+
+    i32 gw  = s->ui.gw;
+    i32 gh  = s->ui.gh;
+    i32 rh  = gh + 6;
+    i32 pad = 6;
+
+    c::canvas_fill_rect((u8 *)sub, 0, 0, (u32)cw, (u32)ch, SEA_UI_COL_PANEL);
+
+    /* Top action toolbar */
+    i32 x = pad;
+    if (sea::ui_button(&s->ui, x, pad, 62, rh, "+Stat", false, SEA_UI_COL_OK) && s->cut.shot_count < SEA_CUT_MAX_SHOTS)
+    {
+        vec3_f32_t cp = (s->sea_ctx && s->sea_ctx->cam) ? ((gfx_camera_f32_t *)s->sea_ctx->cam)->pos : vec3_f32(0.0f, 3.0f, 8.0f);
+        f32 cy = (s->sea_ctx && s->sea_ctx->cam) ? ((gfx_camera_f32_t *)s->sea_ctx->cam)->yaw : 0.0f;
+        f32 cpi = (s->sea_ctx && s->sea_ctx->cam) ? ((gfx_camera_f32_t *)s->sea_ctx->cam)->pitch : 0.0f;
+        sea::cutscene_add_static(&s->cut, 3.0f, cp, cy, cpi);
+        s->sel_shot = (i32)s->cut.shot_count - 1;
+        _mark_dirty(s);
+    }
+    x += 66;
+    if (sea::ui_button(&s->ui, x, pad, 62, rh, "+Glid", false, SEA_UI_COL_OK) && s->cut.shot_count < SEA_CUT_MAX_SHOTS)
+    {
+        vec3_f32_t cp = (s->sea_ctx && s->sea_ctx->cam) ? ((gfx_camera_f32_t *)s->sea_ctx->cam)->pos : vec3_f32(0.0f, 3.0f, 8.0f);
+        sea::cutscene_add_glide(&s->cut, 4.0f, cp, 0.0f, 0.0f, vec3_f32(cp.x + 4.0f, cp.y, cp.z), 0.0f, 0.0f);
+        s->sel_shot = (i32)s->cut.shot_count - 1;
+        _mark_dirty(s);
+    }
+    x += 66;
+    if (sea::ui_button(&s->ui, x, pad, 46, rh, "Del", false, SEA_UI_COL_DANGER) &&
+        s->sel_shot >= 0 && s->sel_shot < (i32)s->cut.shot_count)
+    {
+        for (u32 i = (u32)s->sel_shot; i + 1 < s->cut.shot_count; i++)
+        {
+            s->cut.shots[i] = s->cut.shots[i + 1];
+        }
+        s->cut.shot_count--;
+        if (s->sel_shot >= (i32)s->cut.shot_count && s->sel_shot > 0) { s->sel_shot--; }
+        _mark_dirty(s);
+    }
+    x += 52;
+    if (sea::ui_button(&s->ui, x, pad, 56, rh, s->playing ? "Stop" : "Play", s->playing, SEA_UI_COL_ACT))
+    {
+        s->playing = !s->playing;
+        if (s->playing && s->playhead_sec >= _total_duration(s) - 0.05f) { s->playhead_sec = 0.0f; }
+    }
+    x += 60;
+    if (x + 150 < cw - 60)
+    {
+        if (sea::ui_button(&s->ui, x, pad, 70, rh, "CapP0", false)) { capture_cam(s, false); }
+        x += 74;
+        if (sea::ui_button(&s->ui, x, pad, 70, rh, "CapP1", false)) { capture_cam(s, true); }
+    }
+    if (sea::ui_button(&s->ui, cw - pad - 54, pad, 54, rh, s->dirty ? "Save*" : "Save", s->dirty, SEA_UI_COL_OK))
+    {
+        _save_fpfs(s);
+    }
+
+    /* Visual Proportional Shot Timeline Bar */
+    i32 ty = pad + rh + 6;
+    i32 tw = cw - pad * 2;
+    i32 th = rh + 8;
+    c::canvas_fill_rect((u8 *)sub, (u32)pad, (u32)ty, (u32)tw, (u32)th, SEA_UI_COL_INPUT);
+    c::canvas_rect((u8 *)sub, (u32)pad, (u32)ty, (u32)tw, (u32)th, SEA_UI_COL_BORDER);
+
+    f32 tot = _total_duration(s);
+    if (tot > 0.01f && tw > 20)
+    {
+        f32 acc = 0.0f;
+        for (u32 i = 0; i < s->cut.shot_count; i++)
+        {
+            sea::cut_shot_t *sh = &s->cut.shots[i];
+            f32 d = (sh->duration >= 0.25f) ? sh->duration : 1.0f;
+            i32 bx0 = pad + (i32)((acc / tot) * (f32)tw);
+            i32 bx1 = pad + (i32)(((acc + d) / tot) * (f32)tw);
+            i32 bw  = (bx1 > bx0 + 2) ? (bx1 - bx0 - 1) : 2;
+            u32 col = (sh->kind == SEA_CUT_GLIDE) ? 0xFF2B6F78 : ((sh->kind == SEA_CUT_PLAYABLE) ? 0xFF886B22 : 0xFF335280);
+            if ((i32)i == s->sel_shot) { col = SEA_UI_COL_ACT; }
+            c::canvas_fill_rect((u8 *)sub, (u32)bx0, (u32)(ty + 2), (u32)bw, (u32)(th - 4), col);
+            u8 slbl[24];
+            c::snprintf(&slbl[0], 24, "#%u %s", (u64)(i + 1), _kind_name(sh->kind));
+            sea::ui_text_clip(sub, bx0 + 3, ty + (th - gh) / 2, bw - 4, &slbl[0], 0xFFFFFFFF, col, gw);
+            acc = acc + d;
+        }
+
+        /* Timeline scrub interaction */
+        if ((s->ui.lmb_pressed || (s->ui.lmb_down && s->ui_state.active_id == 0x8100)) &&
+            sea::ui_pt_in(s->mx, s->my, pad, ty, tw, th))
+        {
+            s->ui_state.active_id = 0x8100;
+            s->ui.consumed = true;
+            f32 frac = clamp_f32((f32)(s->mx - pad) / (f32)tw, 0.0f, 1.0f);
+            s->playing = false;
+            scrub_to(s, frac * tot);
+        }
+
+        /* Playhead marker */
+        i32 px = pad + (i32)(clamp_f32(s->playhead_sec / tot, 0.0f, 1.0f) * (f32)(tw - 2));
+        c::canvas_fill_rect((u8 *)sub, (u32)px, (u32)ty, 2, (u32)th, 0xFFFFFF44);
+    }
+
+    /* Shot Inspector Split */
+    i32 iy = ty + th + 8;
+    if (s->sel_shot >= 0 && s->sel_shot < (i32)s->cut.shot_count && iy + rh < ch - gh - 8)
+    {
+        sea::cut_shot_t *sh = &s->cut.shots[s->sel_shot];
+        i32 half_w = (cw - pad * 3) / 2;
+        i32 rx = pad * 2 + half_w;
+
+        /* Left: Kind, Duration, P0/P1 */
+        i32 ly = iy;
+        u8 klbl[24]; c::snprintf(&klbl[0], 24, "Kind: %s", _kind_name(sh->kind));
+        if (sea::ui_button(&s->ui, pad, ly, half_w / 2 - 2, rh, &klbl[0], false))
+        {
+            sh->kind = (sh->kind + 1) % 3;
+            _mark_dirty(s);
+        }
+        if (sea::ui_float_drag(&s->ui, 0x8201, pad + half_w / 2 + 2, ly, half_w / 2 - 2, rh, "Dur", &sh->duration, 0.1f, 0.25f, 120.0f, 1)) { _mark_dirty(s); }
+        ly += rh + 4;
+
+        i32 w3 = (half_w - 4) / 3;
+        if (sea::ui_float_drag(&s->ui, 0x8202, pad,            ly, w3, rh, "X0", &sh->p0.x, 0.25f, -50000.0f, 50000.0f, 1)) { _mark_dirty(s); }
+        if (sea::ui_float_drag(&s->ui, 0x8203, pad + w3 + 2,   ly, w3, rh, "Y0", &sh->p0.y, 0.25f, -500.0f,   5000.0f,  1)) { _mark_dirty(s); }
+        if (sea::ui_float_drag(&s->ui, 0x8204, pad + w3*2 + 4, ly, w3, rh, "Z0", &sh->p0.z, 0.25f, -50000.0f, 50000.0f, 1)) { _mark_dirty(s); }
+        ly += rh + 4;
+
+        if (sea::ui_float_drag(&s->ui, 0x8205, pad,            ly, w3, rh, "X1", &sh->p1.x, 0.25f, -50000.0f, 50000.0f, 1)) { _mark_dirty(s); }
+        if (sea::ui_float_drag(&s->ui, 0x8206, pad + w3 + 2,   ly, w3, rh, "Y1", &sh->p1.y, 0.25f, -500.0f,   5000.0f,  1)) { _mark_dirty(s); }
+        if (sea::ui_float_drag(&s->ui, 0x8207, pad + w3*2 + 4, ly, w3, rh, "Z1", &sh->p1.z, 0.25f, -50000.0f, 50000.0f, 1)) { _mark_dirty(s); }
+
+        /* Right: Sky/Dither Cues + Title / Speaker / TTS Cue */
+        i32 ry = iy;
+        if (sea::ui_float_drag(&s->ui, 0x8211, rx, ry, w3, rh, "Crk", &sh->sun_crack, 0.02f, -1.0f, 1.0f, 2)) { _mark_dirty(s); }
+        if (sea::ui_float_drag(&s->ui, 0x8212, rx + w3 + 2, ry, w3, rh, "Ecl", &sh->eclipse_factor, 0.02f, -1.0f, 1.0f, 2)) { _mark_dirty(s); }
+        f32 dth = (f32)sh->dither_spread_override;
+        if (sea::ui_float_drag(&s->ui, 0x8213, rx + w3 * 2 + 4, ry, w3, rh, "Dth", &dth, 0.5f, -1.0f, 120.0f, 0))
+        {
+            sh->dither_spread_override = (i32)floor_f32(dth + 0.5f);
+            _mark_dirty(s);
+        }
+        ry += rh + 4;
+        if (sea::ui_text_input(&s->ui, 0x8214, rx, ry, half_w / 2 - 2, rh, &sh->title_text[0], 64)) { _mark_dirty(s); }
+        if (sea::ui_text_input(&s->ui, 0x8215, rx + half_w / 2 + 2, ry, half_w / 2 - 2, rh, &sh->speaker_name[0], 32)) { _mark_dirty(s); }
+        ry += rh + 4;
+        if (sea::ui_text_input(&s->ui, 0x8216, rx, ry, half_w, rh, &sh->tts_line[0], SEA_DLG_MAX_TEXT)) { _mark_dirty(s); }
+    }
+
+    if (ch > gh + 8)
+    {
+        sea::ui_text_clip(sub, pad, ch - gh - 4, cw - pad * 2, &s->status[0], SEA_UI_COL_TEXT_DIM, SEA_UI_COL_PANEL, gw);
+    }
+
+    s->lmb_pressed  = false;
+    s->lmb_released = false;
+    s->typed_count  = 0;
+    s->key_enter    = false;
+    s->key_esc      = false;
+    s->key_bs       = false;
+}
+
+i32 pl_cmd(u8 *inst, u32 op, u8 *arg)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s) { return -1; }
+    if (op == PLUG_CMD_RESIZE)   { return 0; }
+    if (op == PLUG_CMD_IS_DIRTY) { return s->dirty ? 1 : 0; }
+    if (op == PLUG_CMD_SAVE)     { return _save_fpfs(s, arg) ? 0 : -1; }
+    if (op == PLUG_CMD_OPEN_PATH && arg && arg[0] != 0)
+    {
+        return _load_fpfs(s, arg) ? 0 : -1;
+    }
+    if (op == PLUG_CMD_RELOAD_DATA && s->file_path[0] != 0)
+    {
+        return _load_fpfs(s, &s->file_path[0]) ? 0 : -1;
+    }
+    return -1;
+}
+
+plug_desc_t desc;
+
+void _init_desc()
+{
+    plug::desc_init(&desc, "cutscene_studio", "Cutscene Timeline Studio",
+                    ".json", "/tools/cutscene_studio.mosl",
+                    PLUG_ROLE_EDIT,
+                    plug::kind_bit(PLUG_ASSET_CUTSCENE) | plug::kind_bit(PLUG_ASSET_PATH),
+                    PLUG_CAP_WINDOW | PLUG_CAP_MODAL | PLUG_CAP_PANEL | PLUG_CAP_LIVE_EDIT,
+                    1060, 620);
+    desc.vt.open   = (u8 *)&pl_open;
+    desc.vt.close  = (u8 *)&pl_close;
+    desc.vt.event  = (u8 *)&pl_event;
+    desc.vt.tick   = (u8 *)&pl_tick;
+    desc.vt.render = (u8 *)&pl_render;
+    desc.vt.cmd    = (u8 *)&pl_cmd;
+}
+
+} // namespace cutscene_studio
+
+cutscene_studio::_init_desc();
+plug::entry(&cutscene_studio::desc);
+
+#endif

@@ -127,6 +127,7 @@ void doc_scroll_ensure_visible(doc_buffer_t *buf, u32 visible_rows);
 /* ---- entry point ---- */
 
 void paradise_entry(void);
+void paradise_register_code_editor_plug(void);
 
 
 

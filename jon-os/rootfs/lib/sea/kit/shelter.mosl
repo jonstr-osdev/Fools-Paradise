@@ -15,6 +15,7 @@
 
 #include "/lib/c/all.mosl"
 #include "/lib/math.mosl"
+#include "/lib/json.mosl"
 #include "/lib/sea/procgen.mosl"
 #include "/lib/sea/chunks.mosl"
 
@@ -489,6 +490,153 @@ u32 shelter_resolve_sleep(u64 world_seed, u32 day, u32 shelter_id, shelter_eval_
         *out_res = res;
     }
     return res.outcome;
+}
+
+/* ---- Data-Driven Shelter Presets & Canonical JSON Load / Save ---- */
+
+#define KIT_SHELTER_MAX_PRESET_SLOTS 16
+
+struct shelter_preset_t
+{
+    u32         id;
+    u8          name[32];
+    fort_slot_t slots[KIT_SHELTER_MAX_PRESET_SLOTS];
+    u32         slot_count;
+};
+
+void shelter_preset_init(shelter_preset_t *p, u32 id = 1, u8 *name = "Shelter")
+{
+    if (!p)
+    {
+        return;
+    }
+    c::memset((u8 *)p, 0, sizeof(shelter_preset_t));
+    p->id = id;
+    if (name && name[0] != 0)
+    {
+        c::strncpy(&p->name[0], name, 31);
+    }
+}
+
+//# Serialize a shelter_preset_t (slot definitions & default fortification states) into json::writer_t.
+bool shelter_defs_serialize_json(shelter_preset_t *p, json::writer_t *w)
+{
+    if (!p || !w)
+    {
+        return false;
+    }
+    json::w_obj_begin(w);
+    json::w_kv_u64(w, "version", 1);
+    json::w_kv_u64(w, "id", (u64)p->id);
+    json::w_kv_str(w, "name", &p->name[0]);
+    json::w_key(w, "slots");
+    json::w_arr_begin(w);
+    for (u32 i = 0; i < p->slot_count && i < KIT_SHELTER_MAX_PRESET_SLOTS; i++)
+    {
+        fort_slot_t *s = &p->slots[i];
+        json::w_obj_begin(w);
+        json::w_kv_i64(w, "cx", (i64)s->cx);
+        json::w_kv_i64(w, "cz", (i64)s->cz);
+        json::w_kv_u64(w, "local_id", (u64)s->local_id);
+        json::w_kv_u64(w, "kind", (u64)s->kind);
+        json::w_kv_u64(w, "planks", (u64)s->planks);
+        json::w_kv_bool(w, "curtain_closed", s->curtain_closed != 0);
+        json::w_kv_u64(w, "trap_kind", (u64)s->trap_kind);
+        json::w_kv_bool(w, "locked", s->locked != 0);
+        json::w_kv_bool(w, "trap_armed", s->trap_armed != 0);
+        json::w_kv_f32(w, "hp", s->hp);
+        json::w_obj_end(w);
+    }
+    json::w_arr_end(w);
+    json::w_obj_end(w);
+    return !w->oom;
+}
+
+//# Atomically save a shelter_preset_t to FPFS as JSON.
+bool shelter_defs_save_json_fpfs(shelter_preset_t *p, u8 *fpfs_path)
+{
+    json::writer_t w;
+    if (!json::w_init(&w, 2048, true))
+    {
+        return false;
+    }
+    bool ok = shelter_defs_serialize_json(p, &w) && json::w_save_fpfs(&w, fpfs_path);
+    json::w_free(&w);
+    return ok;
+}
+
+//# Load a shelter_preset_t from JSON text.
+bool shelter_defs_deserialize_json(shelter_preset_t *p, u8 *text, u32 len)
+{
+    if (!p || !text || len < 2)
+    {
+        return false;
+    }
+    json::doc_t doc;
+    if (!json::parse(&doc, text, len))
+    {
+        return false;
+    }
+    i32 root = doc.root;
+    if (root < 0 || doc.nodes[root].type != JSON_OBJECT)
+    {
+        json::free(&doc);
+        return false;
+    }
+    shelter_preset_init(p,
+        json::as_u32(&doc, json::obj_get(&doc, root, "id"), 1),
+        "Shelter");
+    json::copy_str(&doc, json::obj_get(&doc, root, "name"), &p->name[0], 32, "Shelter");
+
+    i32 ns = json::obj_get(&doc, root, "slots");
+    u32 cnt = json::arr_len(&doc, ns);
+    for (u32 i = 0; i < cnt && i < KIT_SHELTER_MAX_PRESET_SLOTS; i++)
+    {
+        i32 o = json::arr_get(&doc, ns, i);
+        fort_slot_t *s = &p->slots[p->slot_count++];
+        c::memset((u8 *)s, 0, sizeof(fort_slot_t));
+        s->cx             = json::as_i32(&doc, json::obj_get(&doc, o, "cx"), 0);
+        s->cz             = json::as_i32(&doc, json::obj_get(&doc, o, "cz"), 0);
+        s->local_id       = json::as_u32(&doc, json::obj_get(&doc, o, "local_id"), i + 1);
+        s->kind           = (u8)json::as_u32(&doc, json::obj_get(&doc, o, "kind"), KIT_SLOT_WINDOW);
+        s->planks         = (u8)json::as_u32(&doc, json::obj_get(&doc, o, "planks"), 0);
+        s->curtain_closed = json::as_bool(&doc, json::obj_get(&doc, o, "curtain_closed"), false) ? 1 : 0;
+        s->trap_kind      = (u8)json::as_u32(&doc, json::obj_get(&doc, o, "trap_kind"), KIT_TRAP_NONE);
+        s->locked         = json::as_bool(&doc, json::obj_get(&doc, o, "locked"), false) ? 1 : 0;
+        s->trap_armed     = json::as_bool(&doc, json::obj_get(&doc, o, "trap_armed"), false) ? 1 : 0;
+        s->hp             = json::as_f32(&doc, json::obj_get(&doc, o, "hp"), 0.0f);
+    }
+    json::free(&doc);
+    return true;
+}
+
+//# Load a shelter_preset_t from a JSON file on FPFS.
+bool shelter_defs_load_json_fpfs(shelter_preset_t *p, u8 *fpfs_path)
+{
+    if (!p || !fpfs_path || fpfs_path[0] == 0)
+    {
+        return false;
+    }
+    fpfs_dirent_t ent;
+    if (c::fpfs_resolve_path(fpfs_path, 0, 0, (u8 *)&ent) < 0 || (ent.flags & FPFS_FLAG_DIR) != 0 || ent.size == 0)
+    {
+        return false;
+    }
+    u8 *buf = (u8 *)c::malloc((u64)ent.size + 1);
+    if (!buf)
+    {
+        return false;
+    }
+    i32 n = c::fpfs_read((u8 *)&ent, buf, ent.size);
+    if (n <= 0)
+    {
+        c::free(buf);
+        return false;
+    }
+    buf[n] = 0;
+    bool ok = shelter_defs_deserialize_json(p, buf, (u32)n);
+    c::free(buf);
+    return ok;
 }
 
 } // namespace sea

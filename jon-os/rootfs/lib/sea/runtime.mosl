@@ -14,10 +14,14 @@
 #include "/lib/sea/player.mosl"
 #include "/lib/hook.mosl"
 
+#define HOOK_SEA_MODULE         55
+#define SEA_GAME_MOD_VER        2
+
 namespace sea
 {
 
-struct game_hooks_t {
+struct game_hooks_t
+{
     u8 *on_init;          // void fn(sea::runtime_t *rt)
     u8 *on_update;        // void fn(sea::runtime_t *rt)
     u8 *on_fixed_update;  // void fn(sea::runtime_t *rt)
@@ -26,7 +30,64 @@ struct game_hooks_t {
     u8 *user_ctx;
 };
 
-struct runtime_t {
+struct sea_game_module_t
+{
+    u32 version;
+    u32 flags;
+    u8  name[48];
+    u8 *on_editor_load;         // void fn(sea::runtime_t *rt)
+    u8 *on_editor_unload;       // void fn(sea::runtime_t *rt)
+    u8 *on_editor_draw_overlay; // void fn(sea::runtime_t *rt, canvas_t *cv)
+    u8 *on_play_init;           // void fn(sea::runtime_t *rt)
+    u8 *on_play_fixed_update;   // void fn(sea::runtime_t *rt)
+    u8 *on_play_update;         // void fn(sea::runtime_t *rt)
+    u8 *on_play_render;         // void fn(sea::runtime_t *rt)
+    u8 *on_play_hud;            // void fn(sea::runtime_t *rt)
+    u8 *on_play_shutdown;       // void fn(sea::runtime_t *rt)
+    u8 *on_debug_panel;         // void fn(sea::runtime_t *rt, canvas_t *cv, i32 x, i32 y, i32 w, i32 h)
+    u8 *user_ctx;
+};
+
+struct sea_input_frame_t
+{
+    u8   keys_down[128];
+    u8   keys_pressed[128];
+    u8   keys_released[128];
+    i32  mouse_x;
+    i32  mouse_y;
+    i32  mouse_dx;
+    i32  mouse_dy;
+    i32  mouse_wheel;
+    u8   mouse_down;
+    u8   mouse_pressed;
+    u8   mouse_released;
+    u8   mods;
+    bool active;
+    u8   _pad[3];
+};
+
+struct sea_vfs_mounts_t
+{
+    u8   project_root[128];
+    u8   save_root[128];
+    u8   log_root[128];
+    bool sandbox_writes;
+    u8   _pad[3];
+};
+
+struct loaded_game_module_t
+{
+    u8                *jit_mod;
+    u8                 path[128];
+    sea_game_module_t  mod;
+    game_hooks_t       hooks;
+    bool               loaded;
+    bool               has_v2_module;
+    u8                 _pad[2];
+};
+
+struct runtime_t
+{
     world_t          *world;
     phys_world_t     *phys;
     asset_mgr_t      *assets;
@@ -56,6 +117,21 @@ struct runtime_t {
     phys_world_t      owned_phys;
     game_hooks_t      hooks;
     u8               *user_ctx;
+    /* Stage 2F v2 module, forwarded input, virtual mounts & optional subsystem pointers */
+    sea_game_module_t module;
+    bool              has_module;
+    u8                _pad_m[3];
+    sea_input_frame_t input;
+    sea_vfs_mounts_t  mounts;
+    u8               *jit_mod;
+    u8               *project_ptr;
+    u8               *world_cfg_ptr;
+    u8               *terrain_ptr;
+    u8               *biomes_ptr;
+    u8               *water_ptr;
+    u8               *chunks_ptr;
+    u8               *sky_ptr;
+    u8               *clock_ptr;
 };
 
 /* ---- Built-In Default Grounded FPS Walker Hooks ---- */
@@ -243,10 +319,230 @@ game_hooks_t default_walker_hooks()
     return h;
 }
 
-/* ---- Global Hot-Load Game Hook Registration (Cross-Task via Kernel Hook Bus) ---- */
+/* ---- Virtual Filesystem Mounts (project://, save://, log://) ---- */
 
-game_hooks_t _registered_hooks;
-bool         _has_registered_hooks = false;
+void _rt_copy_dir(u8 *dst, u32 cap, u8 *src)
+{
+    c::memset(dst, 0, cap);
+    if (!src || src[0] == 0)
+    {
+        return;
+    }
+    u32 len = (u32)c::strlen(src);
+    if (len >= cap - 1)
+    {
+        len = cap - 2;
+    }
+    c::memcpy(dst, src, (u64)len);
+    while (len > 1 && dst[len - 1] == '/')
+    {
+        len--;
+    }
+    dst[len] = 0;
+}
+
+//# Configure default VFS mounts (PIE mode isolates save:// and log:// into /tmp/pie_*).
+void runtime_mounts_default(sea_vfs_mounts_t *m, u8 *project_root = "/", bool in_editor = false)
+{
+    if (!m)
+    {
+        return;
+    }
+    c::memset((u8 *)m, 0, sizeof(sea_vfs_mounts_t));
+    _rt_copy_dir(&m->project_root[0], 128, (project_root && project_root[0] != 0) ? project_root : "/");
+    if (in_editor)
+    {
+        _rt_copy_dir(&m->save_root[0], 128, "/tmp/pie_saves");
+        _rt_copy_dir(&m->log_root[0], 128, "/tmp/pie_logs");
+        m->sandbox_writes = true;
+    }
+    else
+    {
+        _rt_copy_dir(&m->save_root[0], 128, "/saves");
+        _rt_copy_dir(&m->log_root[0], 128, "/logs");
+        m->sandbox_writes = false;
+    }
+}
+
+//# Override VFS mounts on an active runtime_t.
+void runtime_set_mounts(runtime_t *rt, u8 *project_root, u8 *save_root, u8 *log_root, bool sandbox_writes)
+{
+    if (!rt)
+    {
+        return;
+    }
+    if (project_root && project_root[0] != 0)
+    {
+        _rt_copy_dir(&rt->mounts.project_root[0], 128, project_root);
+    }
+    if (save_root && save_root[0] != 0)
+    {
+        _rt_copy_dir(&rt->mounts.save_root[0], 128, save_root);
+    }
+    if (log_root && log_root[0] != 0)
+    {
+        _rt_copy_dir(&rt->mounts.log_root[0], 128, log_root);
+    }
+    rt->mounts.sandbox_writes = sandbox_writes;
+}
+
+void _rt_join_mount(u8 *base, u8 *rel, u8 *out, u32 cap)
+{
+    while (*rel == '/')
+    {
+        rel++;
+    }
+    if (base[0] == '/' && base[1] == 0)
+    {
+        c::snprintf(out, cap, "/%s", rel);
+    }
+    else
+    {
+        c::snprintf(out, cap, "%s/%s", base, rel);
+    }
+}
+
+//# Resolve a virtual path ("project://...", "save://...", "log://...") or literal FPFS path into out.
+//# When mounts.sandbox_writes is true (PIE), /saves/... and /logs/... are also redirected into sandbox roots.
+bool runtime_resolve_path(runtime_t *rt, u8 *vpath, u8 *out, u32 cap)
+{
+    if (!vpath || !out || cap < 2)
+    {
+        return false;
+    }
+    out[0] = 0;
+
+    sea_vfs_mounts_t def_m;
+    sea_vfs_mounts_t *m = &def_m;
+    if (rt && rt->mounts.project_root[0] != 0)
+    {
+        m = &rt->mounts;
+    }
+    else
+    {
+        runtime_mounts_default(&def_m, "/", (rt != (runtime_t *)(0) && rt->in_editor));
+    }
+
+    if (c::strncmp(vpath, "project://", 10) == 0)
+    {
+        _rt_join_mount(&m->project_root[0], vpath + 10, out, cap);
+        return true;
+    }
+    if (c::strncmp(vpath, "save://", 7) == 0)
+    {
+        _rt_join_mount(&m->save_root[0], vpath + 7, out, cap);
+        return true;
+    }
+    if (c::strncmp(vpath, "log://", 6) == 0)
+    {
+        _rt_join_mount(&m->log_root[0], vpath + 6, out, cap);
+        return true;
+    }
+    if (m->sandbox_writes)
+    {
+        if (c::strncmp(vpath, "/saves/", 7) == 0)
+        {
+            _rt_join_mount(&m->save_root[0], vpath + 7, out, cap);
+            return true;
+        }
+        if (c::strncmp(vpath, "/logs/", 6) == 0)
+        {
+            _rt_join_mount(&m->log_root[0], vpath + 6, out, cap);
+            return true;
+        }
+    }
+
+    c::strncpy(out, vpath, cap - 1);
+    out[cap - 1] = 0;
+    return true;
+}
+
+/* ---- Forwarded Input Frame Helpers ---- */
+
+//# Snapshot global input:: state into rt->input so modules can read input uniformly in PIE & standalone.
+void runtime_capture_input(runtime_t *rt)
+{
+    if (!rt)
+    {
+        return;
+    }
+    sea_input_frame_t *inf = &rt->input;
+    for (u32 sc = 0; sc < 128; sc++)
+    {
+        inf->keys_down[sc]     = input::down((u8)sc) ? 1 : 0;
+        inf->keys_pressed[sc]  = input::pressed((u8)sc) ? 1 : 0;
+        inf->keys_released[sc] = input::released((u8)sc) ? 1 : 0;
+    }
+    inf->mouse_x  = (i32)input::mouse_x();
+    inf->mouse_y  = (i32)input::mouse_y();
+    inf->mouse_dx = (i32)input::mouse_dx();
+    inf->mouse_dy = (i32)input::mouse_dy();
+    inf->mouse_wheel = (i32)input::wheel();
+    u8 prev_md = inf->mouse_down;
+    u8 md = 0;
+    u8 mp = 0;
+    for (u32 b = 0; b < 3; b++)
+    {
+        if (input::mouse_down((u8)b))    { md = (u8)(md | (1 << b)); }
+        if (input::mouse_pressed((u8)b)) { mp = (u8)(mp | (1 << b)); }
+    }
+    inf->mouse_down     = md;
+    inf->mouse_pressed  = mp;
+    inf->mouse_released = (u8)(prev_md & (~md));
+    inf->active         = true;
+}
+
+//# Supply an explicit forwarded input frame (e.g. from SEA Editor PIE viewport).
+void runtime_set_input_frame(runtime_t *rt, sea_input_frame_t *in_frame)
+{
+    if (!rt)
+    {
+        return;
+    }
+    if (in_frame)
+    {
+        rt->input        = *in_frame;
+        rt->input.active = true;
+    }
+    else
+    {
+        c::memset((u8 *)&rt->input, 0, sizeof(sea_input_frame_t));
+    }
+}
+
+bool rt_key_down(runtime_t *rt, u8 sc)
+{
+    if (rt && rt->input.active && sc < 128)
+    {
+        return (rt->input.keys_down[sc] != 0);
+    }
+    return input::down(sc);
+}
+
+bool rt_key_pressed(runtime_t *rt, u8 sc)
+{
+    if (rt && rt->input.active && sc < 128)
+    {
+        return (rt->input.keys_pressed[sc] != 0);
+    }
+    return input::pressed(sc);
+}
+
+bool rt_key_released(runtime_t *rt, u8 sc)
+{
+    if (rt && rt->input.active && sc < 128)
+    {
+        return (rt->input.keys_released[sc] != 0);
+    }
+    return input::released(sc);
+}
+
+/* ---- Global Hot-Load Game Hook & Module Registration ---- */
+
+game_hooks_t      _registered_hooks;
+bool              _has_registered_hooks  = false;
+sea_game_module_t _registered_module;
+bool              _has_registered_module = false;
 
 bool _runtime_hooks_alive(runtime_t *rt)
 {
@@ -261,11 +557,13 @@ bool _runtime_hooks_alive(runtime_t *rt)
     return c::task_is_alive((u32)rt->hook_owner_task);
 }
 
-//# Clear any registered custom game hooks (reverts Editor PLAY mode to default_walker_hooks).
+//# Clear any registered custom game hooks and v2 module (reverts Editor PLAY mode to default_walker_hooks).
 void clear_registered_hooks()
 {
     c::memset((u8 *)&_registered_hooks, 0, sizeof(game_hooks_t));
-    _has_registered_hooks = false;
+    c::memset((u8 *)&_registered_module, 0, sizeof(sea_game_module_t));
+    _has_registered_hooks  = false;
+    _has_registered_module = false;
     c::hook_clear_id(HOOK_SEA_INIT);
     c::hook_clear_id(HOOK_SEA_UPDATE);
     c::hook_clear_id(HOOK_SEA_FIXED_UPDATE);
@@ -273,6 +571,7 @@ void clear_registered_hooks()
     c::hook_clear_id(HOOK_SEA_SHUTDOWN);
     c::hook_clear_id(HOOK_SEA_INPUT_BEGIN);
     c::hook_clear_id(HOOK_SEA_INPUT_EVENT);
+    c::hook_clear_id(HOOK_SEA_MODULE);
 }
 
 //# Register custom game hooks (callable from external MOSL scripts loaded via load_game_script).
@@ -295,6 +594,53 @@ void register_game_hooks(game_hooks_t *hooks)
     if (hooks->on_shutdown)     { c::hook_on(HOOK_SEA_SHUTDOWN,     hooks->on_shutdown,     uctx, HOOK_F_SINGLETON, 0); }
     c::hook_on(HOOK_SEA_INPUT_BEGIN, (u8 *)&input::begin_frame, (u8 *)(0), HOOK_F_SINGLETON, 0);
     c::hook_on(HOOK_SEA_INPUT_EVENT, (u8 *)&input::handle,      (u8 *)(0), HOOK_F_SINGLETON, 0);
+}
+
+//# Register a full v2 sea_game_module_t (also bridges on_play_* into legacy game_hooks_t automatically).
+void register_game_module(sea_game_module_t *mod)
+{
+    if (!mod)
+    {
+        clear_registered_hooks();
+        return;
+    }
+    game_hooks_t h;
+    c::memset((u8 *)&h, 0, sizeof(game_hooks_t));
+    h.on_init         = mod->on_play_init;
+    h.on_fixed_update = mod->on_play_fixed_update;
+    h.on_update       = mod->on_play_update;
+    h.on_hud          = mod->on_play_hud;
+    h.on_shutdown     = mod->on_play_shutdown;
+    h.user_ctx        = mod->user_ctx;
+    register_game_hooks(&h);
+
+    _registered_module     = *mod;
+    _registered_module.version = SEA_GAME_MOD_VER;
+    _has_registered_module = true;
+    c::hook_on(HOOK_SEA_MODULE, (u8 *)&_registered_module, mod->user_ctx, HOOK_F_SINGLETON, 0);
+}
+
+//# Retrieve the active v2 sea_game_module_t if registered (local or via HOOK_SEA_MODULE).
+bool get_active_module(sea_game_module_t *out_mod)
+{
+    if (!out_mod)
+    {
+        return false;
+    }
+    c::memset((u8 *)out_mod, 0, sizeof(sea_game_module_t));
+    hook_info_t hi;
+    if (c::hook_find_first(HOOK_SEA_MODULE, &hi) != 0 && hi.fn_addr != 0)
+    {
+        sea_game_module_t *src = (sea_game_module_t *)hi.fn_addr;
+        *out_mod = *src;
+        return true;
+    }
+    if (_has_registered_module)
+    {
+        *out_mod = _registered_module;
+        return true;
+    }
+    return false;
 }
 
 //# Forward per-frame input begin to a cross-task hot-loaded game script (no-op if same JIT context).
@@ -358,14 +704,106 @@ bool load_game_script(u8 *fpfs_path)
     return (c::lang_compile_file(fpfs_path, LANG_CF_SILENT) == 0);
 }
 
+//# Unload a jit_module_t-backed game module cleanly (reclaims 100% of JIT code, globals, strings, and hash nodes).
+void unload_game_module(loaded_game_module_t *lm, runtime_t *editor_rt = (runtime_t *)(0))
+{
+    if (!lm)
+    {
+        return;
+    }
+    if (lm->loaded && lm->has_v2_module && lm->mod.on_editor_unload && editor_rt)
+    {
+        u8 *fn = lm->mod.on_editor_unload;
+        fn(editor_rt);
+    }
+    clear_registered_hooks();
+    if (lm->jit_mod)
+    {
+        c::jit_module_destroy(lm->jit_mod);
+        lm->jit_mod = (u8 *)(0);
+    }
+    c::memset((u8 *)lm, 0, sizeof(loaded_game_module_t));
+}
+
+//# Compile and load a MOSL gameplay module into a dedicated unloadable kernel jit_module_t arena.
+//# Repeated calls cleanly destroy any previous arena first (zero leaks, no #ifndef reload no-ops).
+bool load_game_module(u8 *fpfs_path, loaded_game_module_t *out_lm,
+                      u8 *mod_name = "sea_game_mod", runtime_t *editor_rt = (runtime_t *)(0))
+{
+    if (!fpfs_path || fpfs_path[0] == 0 || !out_lm)
+    {
+        return false;
+    }
+    if (out_lm->jit_mod || out_lm->loaded)
+    {
+        unload_game_module(out_lm, editor_rt);
+    }
+    c::memset((u8 *)out_lm, 0, sizeof(loaded_game_module_t));
+
+    u8 *parent_ht = c::lang_get_task_ht();
+    if (!parent_ht)
+    {
+        parent_ht = c::lang_get_root_ht();
+    }
+    u8 *jm = c::jit_module_create((mod_name && mod_name[0] != 0) ? mod_name : "sea_game_mod", parent_ht);
+    if (!jm)
+    {
+        return false;
+    }
+
+    clear_registered_hooks();
+    i32 rc = c::jit_module_compile_file(jm, fpfs_path, LANG_CF_SILENT);
+    if (rc != 0)
+    {
+        c::jit_module_destroy(jm);
+        return false;
+    }
+
+    out_lm->jit_mod = jm;
+    c::strncpy(&out_lm->path[0], fpfs_path, 127);
+    out_lm->loaded = true;
+    out_lm->has_v2_module = get_active_module(&out_lm->mod);
+    out_lm->hooks = get_active_hooks();
+
+    if (out_lm->has_v2_module && out_lm->mod.on_editor_load && editor_rt)
+    {
+        editor_rt->jit_mod    = jm;
+        editor_rt->module     = out_lm->mod;
+        editor_rt->has_module = true;
+        editor_rt->user_ctx   = out_lm->mod.user_ctx;
+        u8 *fn = out_lm->mod.on_editor_load;
+        fn(editor_rt);
+    }
+    return true;
+}
+
 /* ---- Shared Runtime Lifecycle ---- */
+
+//# Invoke the registered on_init hook on an already-prepared runtime_t (paired with defer_init=true).
+void runtime_finish_init(runtime_t *rt)
+{
+    if (!rt || !rt->initialized)
+    {
+        return;
+    }
+    if (rt->phys && rt->world)
+    {
+        phys_sync_world(rt->phys, rt->world);
+    }
+    u8 *init_fn = rt->hooks.on_init;
+    if (init_fn && _runtime_hooks_alive(rt))
+    {
+        init_fn(rt);
+    }
+}
 
 //# Initialize a runtime_t over host world/assets/mixer/renderer/camera with fixed-timestep accumulator.
 bool runtime_init(runtime_t *rt, world_t *world, phys_world_t *phys,
                   asset_mgr_t *assets, aot_mixer_t *mixer,
                   renderer_t *r, gfx_camera_f32_t *cam,
                   game_hooks_t *hooks = (game_hooks_t *)(0),
-                  f32 fixed_dt = 0.0166667f, bool in_editor = false)
+                  f32 fixed_dt = 0.0166667f, bool in_editor = false,
+                  bool defer_init = false)
 {
     if (!rt || !world || !cam)
     {
@@ -382,6 +820,7 @@ bool runtime_init(runtime_t *rt, world_t *world, phys_world_t *phys,
     rt->max_substeps = 4;
     rt->in_editor    = in_editor;
     rt->running      = true;
+    runtime_mounts_default(&rt->mounts, "/", in_editor);
 
     if (phys)
     {
@@ -420,15 +859,17 @@ bool runtime_init(runtime_t *rt, world_t *world, phys_world_t *phys,
             rt->hook_owner_task = 0;
         }
     }
+    rt->has_module  = get_active_module(&rt->module);
+    if (rt->has_module && !hooks && rt->module.user_ctx && !rt->hooks.user_ctx)
+    {
+        rt->hooks.user_ctx = rt->module.user_ctx;
+    }
     rt->user_ctx    = rt->hooks.user_ctx;
     rt->initialized = true;
 
-    phys_sync_world(rt->phys, rt->world);
-
-    u8 *init_fn = rt->hooks.on_init;
-    if (init_fn && _runtime_hooks_alive(rt))
+    if (!defer_init)
     {
-        init_fn(rt);
+        runtime_finish_init(rt);
     }
     return true;
 }
@@ -482,6 +923,48 @@ void runtime_step(runtime_t *rt, f32 dt)
         upd_fn(rt);
     }
     rt->frames++;
+}
+
+//# Invoke the active v2 module's on_play_render hook if registered.
+void runtime_draw_render(runtime_t *rt)
+{
+    if (!rt || !rt->initialized || !rt->has_module)
+    {
+        return;
+    }
+    u8 *rfn = rt->module.on_play_render;
+    if (rfn && _runtime_hooks_alive(rt))
+    {
+        rfn(rt);
+    }
+}
+
+//# Invoke the active v2 module's on_editor_draw_overlay hook if registered.
+void runtime_draw_editor_overlay(runtime_t *rt, canvas_t *cv)
+{
+    if (!rt || !cv || !rt->has_module)
+    {
+        return;
+    }
+    u8 *ofn = rt->module.on_editor_draw_overlay;
+    if (ofn && _runtime_hooks_alive(rt))
+    {
+        ofn(rt, cv);
+    }
+}
+
+//# Invoke the active v2 module's on_debug_panel hook if registered.
+void runtime_draw_debug_panel(runtime_t *rt, canvas_t *cv, i32 x, i32 y, i32 w, i32 h)
+{
+    if (!rt || !cv || !rt->has_module)
+    {
+        return;
+    }
+    u8 *dfn = rt->module.on_debug_panel;
+    if (dfn && _runtime_hooks_alive(rt))
+    {
+        dfn(rt, cv, x, y, w, h);
+    }
 }
 
 //# Invoke the active game's on_hud hook clipped to viewport rect (vp_x, vp_y, vp_w, vp_h).

@@ -1,0 +1,703 @@
+/*************************************************************************************//*
+/
+/  PAPER PLAINS — Juniper County Building SDK (pp4) Production Runtime Adapter
+/   - Loads matched index.mosl + records.bin pair; supports optional world_offset
+/   - Gate 5 kit_inv_t reconciled: equipped Crowbar (kit_inv_count_all) unlocks storage,
+/     auto-equips into empty Equip/Worn slots (0 pack space) with transactional backpack fallback
+/   - Preserves partial-take delta key PP4_TAKEN (0x5034544B) and door state persistence
+/   - Explicit door-slot matching (active, cx, cz, door_id), delta flush on lot release,
+/     stair/interior occupancy guards, and town-version + seed namespaced FPFS saves
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_PP4_BUILDINGS
+#define MOSL_PP4_BUILDINGS
+
+#include "/projects/paper_plains/survival.mosl"
+#include "/lib/sea/save_io.mosl"
+#include "/lib/sea/building.mosl"
+
+#define PP4_TAKEN            0x5034544B
+#define PP4_DYNAMIC_DOOR_CAP 22
+
+namespace pp
+{
+
+struct pp4_record_t
+{
+    u32 kind;
+    u32 id;
+    u32 model_id;
+    u32 q;
+    u32 item0;
+    u32 item1;
+    u32 flags;
+    u32 support;
+    f32 x;
+    f32 y;
+    f32 z;
+    f32 w;
+    f32 h;
+    f32 d;
+    f32 spare0;
+    f32 spare1;
+};
+
+struct pp4_lot_t
+{
+    u32        first;
+    u32        count;
+    i32        cx;
+    i32        cz;
+    u32        q;
+    f32        z_min;
+    u32        has_stairs;
+    u32        door_count;
+    vec3_f32_t origin;
+};
+
+#include "/projects/paper_plains/pp4/index.mosl"
+
+struct pp4_t
+{
+    pp4_record_t *records;
+    u32           record_count;
+    u32           _rc_pad;
+    pp4_lot_t     lots[PP4_LOTS];
+    u64           models[PP4_MODELS];
+    u64          *live;
+    vec3_f32_t    world_offset;
+};
+
+//# Load and validate Juniper County records.bin dynamically (derives record_count from file size).
+bool pp4_init(pp4_t *t, vec3_f32_t world_offset = vec3_f32(0.0f, 0.0f, 0.0f))
+{
+    if (!t || sizeof(pp4_record_t) != 64)
+    {
+        return false;
+    }
+    c::memset((u8 *)t, 0, sizeof(pp4_t));
+    t->world_offset = world_offset;
+    fpfs_dirent_t ent;
+    if (c::fpfs_resolve_path("/projects/paper_plains/pp4/records.bin", 0, 0, (u8 *)&ent) < 0)
+    {
+        return false;
+    }
+    if (ent.size < 64 || (ent.size % 64) != 0 || (ent.flags & FPFS_FLAG_DIR) != 0)
+    {
+        return false;
+    }
+    u32 rcnt = ent.size / 64;
+    u8 *raw = (u8 *)c::malloc(ent.size);
+    if (!raw)
+    {
+        return false;
+    }
+    if (c::fpfs_read((u8 *)&ent, raw, ent.size) != (i32)ent.size)
+    {
+        c::free(raw);
+        return false;
+    }
+    u64 *live_arr = (u64 *)c::calloc((u64)rcnt, 8);
+    if (!live_arr)
+    {
+        c::free(raw);
+        return false;
+    }
+    pp4_lot_index(&t->lots[0]);
+    i32 off_cx = (i32)floor_f32(world_offset.x / 32.0f);
+    i32 off_cz = (i32)floor_f32(world_offset.z / 32.0f);
+    for (u32 li = 0; li < PP4_LOTS; li++)
+    {
+        if (t->lots[li].first + t->lots[li].count > rcnt)
+        {
+            c::free((u8 *)live_arr);
+            c::free(raw);
+            return false;
+        }
+        if (li < PP4_STREET_LOTS)
+        {
+            t->lots[li].origin = vec3_f32_add(t->lots[li].origin, world_offset);
+            t->lots[li].cx     = t->lots[li].cx + off_cx;
+            t->lots[li].cz     = t->lots[li].cz + off_cz;
+        }
+    }
+    t->records      = (pp4_record_t *)raw;
+    t->record_count = rcnt;
+    t->live         = live_arr;
+    for (u32 i = 0; i < rcnt; i++)
+    {
+        pp4_record_t *r = &t->records[i];
+        if (r->model_id >= PP4_MODELS || r->kind < 1 || r->kind > 5 || r->q > 3)
+        {
+            c::free((u8 *)live_arr);
+            c::free(raw);
+            t->records      = (pp4_record_t *)(0);
+            t->live         = (u64 *)(0);
+            t->record_count = 0;
+            return false;
+        }
+    }
+    return true;
+}
+
+//# Bake and spawn a native .seabld recipe directly into sea::world_t (in-memory <2 ms, no external baker!).
+u64 pp4_spawn_seabld_building(sea::world_t *w, asset_mgr_t *am, u8 *seabld_path,
+                              vec3_f32_t origin, f32 yaw = 0.0f)
+{
+    if (!w || !am || !seabld_path || seabld_path[0] == 0)
+    {
+        return 0;
+    }
+    sea::bld_recipe_t *rec = (sea::bld_recipe_t *)c::calloc(1, sizeof(sea::bld_recipe_t));
+    sea::bld_layout_t *lay = (sea::bld_layout_t *)c::calloc(1, sizeof(sea::bld_layout_t));
+    if (!rec || !lay)
+    {
+        if (rec) { c::free((u8 *)rec); }
+        if (lay) { c::free((u8 *)lay); }
+        return 0;
+    }
+    u64 root_h = 0;
+    if (sea::bld_load_fpfs(seabld_path, rec) && sea::bld_plan(rec, lay, "SEABLD", 19980614))
+    {
+        root_h = sea::bld_spawn_into_world(w, am, lay, origin, yaw);
+    }
+    c::free((u8 *)lay);
+    c::free((u8 *)rec);
+    return root_h;
+}
+
+//# Transform a lot-local record position into global world coordinates.
+vec3_f32_t pp4_global(pp4_lot_t *l, pp4_record_t *r)
+{
+    f32 s = (l->q == 2) ? -1.0f : 1.0f;
+    return vec3_f32(l->origin.x + s * r->x, l->origin.y + r->y, l->origin.z + s * r->z);
+}
+
+//# Compute the global XZ center of a lot footprint (including deep layouts with z_min < 0).
+vec3_f32_t pp4_lot_center(pp4_lot_t *l)
+{
+    f32 s    = (l->q == 2) ? -1.0f : 1.0f;
+    f32 zmid = (l->z_min + 10.0f) * 0.5f;
+    return vec3_f32(l->origin.x + s * 7.0f, l->origin.y, l->origin.z + s * zmid);
+}
+
+//# Read the persisted partial-take bitmask for (cx, cz, id) under key PP4_TAKEN (0x5034544B).
+u32 pp4_mask(pp_world_t *pw, pp4_lot_t *l, u32 id)
+{
+    sea::chunk_delta_t delta;
+    if (!sea::delta_store_get(&pw->cm.deltas, l->cx, l->cz, id, PP4_TAKEN, &delta))
+    {
+        return 0;
+    }
+    return (u32)delta.val_i;
+}
+
+//# Return true if the player has a Crowbar (or Fire Axe) anywhere in Equip slots or Backpack grid.
+bool pp4_has_crowbar(pp_survival_t *sv)
+{
+    if (!sv)
+    {
+        return false;
+    }
+    return (sea::kit_inv_count_all(&sv->inv, PP_ITEM_CROWBAR) > 0);
+}
+
+//# Find the live dynamic door slot matching (active, cx, cz, door_id) strictly in slots 2..PP_MAX_DOORS-1.
+i32 pp4_find_door_slot(pp_world_t *pw, pp4_lot_t *l, u32 door_id)
+{
+    if (!pw || !l)
+    {
+        return -1;
+    }
+    for (i32 di = 2; di < PP_MAX_DOORS; di++)
+    {
+        pp_door_t *d = &pw->doors[di];
+        if (d->active != 0 && d->chunk_cx == l->cx && d->chunk_cz == l->cz && d->door_id == door_id)
+        {
+            return di;
+        }
+    }
+    return -1;
+}
+
+//# Count currently active dynamic doors (slots 2..PP_MAX_DOORS-1, respecting 2 reserved Origin House slots).
+u32 pp4_count_active_doors(pp_world_t *pw)
+{
+    if (!pw)
+    {
+        return 0;
+    }
+    u32 cnt = 0;
+    for (i32 di = 2; di < PP_MAX_DOORS; di++)
+    {
+        if (pw->doors[di].active != 0)
+        {
+            cnt++;
+        }
+    }
+    return cnt;
+}
+
+//# Return true when global position gpos is inside lot `l`'s interior envelope or porch footprint.
+bool pp4_lot_is_occupied_ex(pp4_lot_t *l, vec3_f32_t gpos)
+{
+    if (!l)
+    {
+        return false;
+    }
+    f32 s  = (l->q == 2) ? -1.0f : 1.0f;
+    f32 lx = (gpos.x - l->origin.x) * s;
+    f32 lz = (gpos.z - l->origin.z) * s;
+    return (lx >= -0.75f && lx <= 14.75f && lz >= (l->z_min - 0.75f) && lz <= 10.75f);
+}
+
+//# Return true when global position gpos is inside a lot's interior envelope or porch footprint.
+bool pp4_lot_is_occupied(pp4_t *t, u32 lot, vec3_f32_t gpos)
+{
+    if (!t || lot >= PP4_LOTS)
+    {
+        return false;
+    }
+    return pp4_lot_is_occupied_ex(&t->lots[lot], gpos);
+}
+
+//# Return true when the player is occupying lot `l`'s staircase or upper floor (must never unload colliders!).
+bool pp4_player_on_stairs_ex(pp4_lot_t *l, vec3_f32_t gpos)
+{
+    if (!l || l->has_stairs == 0)
+    {
+        return false;
+    }
+    f32 s  = (l->q == 2) ? -1.0f : 1.0f;
+    f32 lx = (gpos.x - l->origin.x) * s;
+    f32 lz = (gpos.z - l->origin.z) * s;
+    if (lx < -1.0f || lx > 15.0f || lz < (l->z_min - 1.0f) || lz > 11.5f)
+    {
+        return false;
+    }
+    if ((gpos.y - l->origin.y) > 0.22f)
+    {
+        return true;
+    }
+    return (lx >= 9.6f && lx <= 13.8f && lz >= 0.8f && lz <= 7.8f);
+}
+
+//# Return true when the player is occupying a two-storey lot's staircase or upper floor (must never unload colliders!).
+bool pp4_player_on_stairs(pp4_t *t, u32 lot, vec3_f32_t gpos)
+{
+    if (!t || lot >= PP4_LOTS)
+    {
+        return false;
+    }
+    return pp4_player_on_stairs_ex(&t->lots[lot], gpos);
+}
+
+//# Explicitly save open/damage/lock/plank deltas for every live door of `l`; optionally release their door slots.
+void pp4_flush_lot_doors_ex(pp4_t *t, pp_world_t *pw, sea::world_t *w, pp4_lot_t *l, bool release_slots)
+{
+    if (!t || !t->records || !pw || !l)
+    {
+        return;
+    }
+    for (u32 i = l->first; i < l->first + l->count; i++)
+    {
+        pp4_record_t *r = &t->records[i];
+        if (r->kind != 4)
+        {
+            continue;
+        }
+        i32 di = pp4_find_door_slot(pw, l, r->id);
+        if (di < 0)
+        {
+            continue;
+        }
+        pp_door_t *d = &pw->doors[di];
+        _ppw_save_door_delta(pw, d);
+        if (release_slots)
+        {
+            if (w && d->lock_ent_h != 0 && sea::entity_valid(w, d->lock_ent_h))
+            {
+                sea::despawn(w, d->lock_ent_h);
+            }
+            if (w && d->plank_ent_h != 0 && sea::entity_valid(w, d->plank_ent_h))
+            {
+                sea::despawn(w, d->plank_ent_h);
+            }
+            d->lock_ent_h  = 0;
+            d->plank_ent_h = 0;
+            d->ent_h       = 0;
+            d->active      = 0;
+        }
+    }
+}
+
+//# Explicitly save open/damage/lock/plank deltas for every live door of lot; optionally release their door slots.
+void pp4_flush_lot_doors(pp4_t *t, pp_world_t *pw, sea::world_t *w, u32 lot, bool release_slots)
+{
+    if (!t || lot >= PP4_LOTS)
+    {
+        return;
+    }
+    pp4_flush_lot_doors_ex(t, pw, w, &t->lots[lot], release_slots);
+}
+
+//# Safely release an explicit lot descriptor `l`'s entity pool & door slots after flushing door deltas.
+void pp4_release_lot_ex(pp4_t *t, pp_world_t *pw, sea::world_t *w, sea::chunk_slot_t *slot,
+                        pp4_lot_t *l, u64 *live_arr, u32 live_cap)
+{
+    if (!t || !t->records || !pw || !w || !slot || !l)
+    {
+        return;
+    }
+    pp4_flush_lot_doors_ex(t, pw, w, l, true);
+    if (live_arr)
+    {
+        u32 n = (l->count < live_cap) ? l->count : live_cap;
+        for (u32 j = 0; j < n; j++)
+        {
+            live_arr[j] = 0;
+        }
+    }
+    sea::chunk_despawn_entities(slot, w);
+    slot->active = 0;
+}
+
+//# Safely release one lot's owned entity slot & door slots after flushing door deltas (sibling lots untouched!).
+void pp4_release_lot(pp4_t *t, pp_world_t *pw, sea::world_t *w, sea::chunk_slot_t *slot, u32 lot)
+{
+    if (!t || lot >= PP4_LOTS)
+    {
+        return;
+    }
+    pp4_lot_t *l = &t->lots[lot];
+    pp4_release_lot_ex(t, pw, w, slot, l, &t->live[l->first], l->count);
+}
+
+//# Transactionally take item `which` (0 or 1) from loot record `index` in explicit lot `l`. Returns item ID or 0.
+u32 pp4_take_ex(pp4_t *t, pp_world_t *pw, sea::world_t *w, pp_survival_t *sv,
+                pp4_lot_t *l, u64 *live_arr, u32 live_cap, u32 index, u32 which)
+{
+    if (!t || !t->records || !pw || !sv || !w || !l || index >= l->count || which > 1)
+    {
+        return 0;
+    }
+    u32 i = l->first + index;
+    pp4_record_t *r = &t->records[i];
+    if (r->kind != 5)
+    {
+        return 0;
+    }
+    if (r->flags != 0 && !pp4_has_crowbar(sv))
+    {
+        return 0;
+    }
+    u32 mask = pp4_mask(pw, l, r->id);
+    u32 bit  = 1 << which;
+    u32 item = (which == 0) ? r->item0 : r->item1;
+    if (item == 0 || (mask & bit) != 0)
+    {
+        return 0;
+    }
+
+    sea::kit_inv_t next;
+    c::memcpy((u8 *)&next, (u8 *)&sv->inv, sizeof(sea::kit_inv_t));
+    bool added = sea::kit_inv_equip_direct(&sv->db, &next, item, 1, 100, 100, true);
+    if (!added)
+    {
+        added = (sea::kit_inv_add(&sv->db, &next, item, 1, 100, 100) == 1);
+    }
+    if (!added)
+    {
+        sv->stat_pack_full++;
+        return 0;
+    }
+    u32 new_mask = mask | bit;
+    if (!sea::delta_store_set(&pw->cm.deltas, l->cx, l->cz, r->id, PP4_TAKEN, (i64)new_mask, 0.0f, 1))
+    {
+        return 0;
+    }
+    c::memcpy((u8 *)&sv->inv, (u8 *)&next, sizeof(sea::kit_inv_t));
+    if (item == PP_ITEM_FLASHLIGHT || item == PP_ITEM_HEADLAMP)
+    {
+        sv->flashlight_bat = max_f32(sv->flashlight_bat, 100.0f);
+    }
+    u32 full_mask = (r->item1 != 0) ? 3 : 1;
+    if ((new_mask & full_mask) == full_mask && live_arr && index < live_cap)
+    {
+        if (live_arr[index] != 0 && sea::entity_valid(w, live_arr[index]))
+        {
+            sea::despawn(w, live_arr[index]);
+        }
+        live_arr[index] = 0;
+    }
+    return item;
+}
+
+//# Transactionally take item `which` (0 or 1) from loot record `index` in `lot`. Returns granted item ID or 0.
+u32 pp4_take(pp4_t *t, pp_world_t *pw, sea::world_t *w, pp_survival_t *sv, u32 lot, u32 index, u32 which)
+{
+    if (!t || lot >= PP4_LOTS)
+    {
+        return 0;
+    }
+    pp4_lot_t *l = &t->lots[lot];
+    return pp4_take_ex(t, pw, w, sv, l, &t->live[l->first], l->count, index, which);
+}
+
+//# Spawn one pass (1=shell/roof, 2=colliders, 3=furniture, 4=doors, 5=drops) for explicit lot `l` into `slot`.
+//# When max_disk_loads > 0, yields cleanly (*out_more = true) after loading that many uncached GLBs from disk.
+bool pp4_spawn_pass_ex(pp4_t *t, pp_world_t *pw, sea::world_t *w, asset_mgr_t *am,
+                       sea::chunk_slot_t *slot, pp4_lot_t *l, u64 *live_arr, u32 live_cap, u32 pass,
+                       u32 max_disk_loads = 0, bool *out_more = (bool *)(0))
+{
+    if (out_more)
+    {
+        *out_more = false;
+    }
+    if (!t || !t->records || !pw || !w || !am || !slot || !l || !live_arr || pass < 1 || pass > 5)
+    {
+        return false;
+    }
+    if (slot->cx != l->cx || slot->cz != l->cz)
+    {
+        return false;
+    }
+    u32 disk_loads = 0;
+    u32 count = (l->count < live_cap) ? l->count : live_cap;
+    for (u32 j = 0; j < count; j++)
+    {
+        u32 i = l->first + j;
+        pp4_record_t *r = &t->records[i];
+        if (r->kind != pass)
+        {
+            continue;
+        }
+        if (live_arr[j] != 0 && sea::entity_valid(w, live_arr[j]))
+        {
+            continue;
+        }
+        live_arr[j] = 0;
+        if (pass == 5)
+        {
+            u32 full_mask = (r->item1 != 0) ? 3 : 1;
+            if (r->model_id == 0 || (pp4_mask(pw, l, r->id) & full_mask) == full_mask)
+            {
+                continue;
+            }
+        }
+        vec3_f32_t g   = pp4_global(l, r);
+        vec3_f32_t p   = sea::chunks_global_to_local(&pw->cm, g);
+        f32        yaw = (f32)((l->q + r->q) & 3) * HALF_PI_F32;
+        u64        eh  = 0;
+        if (pass == 4)
+        {
+            vec3_f32_t hinge = g;
+            f32 dir = (l->q == 2) ? -1.0f : 1.0f;
+            if (r->q == 0)
+            {
+                hinge.x = hinge.x - 0.575f * dir;
+            }
+            else
+            {
+                hinge.z = hinge.z + 0.575f * dir;
+            }
+            g.y = g.y + 1.05f;
+            u8   kind      = ((r->flags & 1) != 0) ? PP_DOOR_KIND_ENTRY : PP_DOOR_KIND_INTERIOR;
+            u8   lock      = ((r->flags & 2) != 0) ? PP_DOOR_LOCK_PRY   : PP_DOOR_LOCK_NONE;
+            bool open_init = ((r->flags & 4) != 0);
+            i32 di = _ppw_register_door(pw, w, slot, -1, l->cx, l->cz, r->id, kind,
+                                        hinge, g, yaw, 1.48f, vec3_f32(1.04f, 0.98f, 1.0f),
+                                        lock, false, open_init);
+            if (di < 0 || pw->doors[di].ent_h == 0)
+            {
+                return false;
+            }
+            live_arr[j] = pw->doors[di].ent_h;
+            continue;
+        }
+        if (pass == 2)
+        {
+            eh = sea::spawn(w, 0, 0, p, vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+        }
+        else
+        {
+            u32 m = r->model_id;
+            if (!t->models[m])
+            {
+                u8 mname[24];
+                c::snprintf(&mname[0], 24, "pp4_%u", (u64)m);
+                t->models[m] = assets_id(am, &mname[0]);
+                if (!t->models[m])
+                {
+                    if (max_disk_loads > 0 && disk_loads >= max_disk_loads)
+                    {
+                        if (out_more)
+                        {
+                            *out_more = true;
+                        }
+                        return true;
+                    }
+                    t->models[m] = pp4_load_model(am, m);
+                    disk_loads++;
+                }
+            }
+            if (!t->models[m])
+            {
+                return false;
+            }
+            eh = sea::spawn_asset(w, t->models[m], 0, p, vec3_f32(0.0f, yaw, 0.0f),
+                                  vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+        }
+        if (!eh)
+        {
+            return false;
+        }
+        if (!sea::chunk_track_entity(slot, eh))
+        {
+            sea::despawn(w, eh);
+            return false;
+        }
+        live_arr[j] = eh;
+        sea::entity_t *e = sea::entity_get(w, eh);
+        if (e && (pass == 2 || pass == 3))
+        {
+            bool swap = (r->q & 1) != 0;
+            f32  ex   = swap ? r->d : r->w;
+            f32  ez   = swap ? r->w : r->d;
+            sea::entity_set_collider(e, SEA_COL_AABB, vec3_f32(ex * 0.5f, r->h * 0.5f, ez * 0.5f));
+            if (pass == 3)
+            {
+                e->col_offset = vec3_f32(0.0f, r->h * 0.5f, 0.0f);
+            }
+        }
+    }
+    return true;
+}
+
+//# Spawn one pass (1=shell/roof, 2=colliders, 3=furniture, 4=doors, 5=drops) for `lot` into `slot`.
+bool pp4_spawn_pass(pp4_t *t, pp_world_t *pw, sea::world_t *w, asset_mgr_t *am,
+                    sea::chunk_slot_t *slot, u32 lot, u32 pass,
+                    u32 max_disk_loads = 0, bool *out_more = (bool *)(0))
+{
+    if (!t || lot >= PP4_LOTS)
+    {
+        return false;
+    }
+    pp4_lot_t *l = &t->lots[lot];
+    return pp4_spawn_pass_ex(t, pw, w, am, slot, l, &t->live[l->first], l->count, pass, max_disk_loads, out_more);
+}
+
+//# Build the version-and-seed-namespaced FPFS save path for Juniper County guest sessions.
+void pp4_save_path(u8 *out_buf, u32 cap)
+{
+    if (!out_buf || cap == 0)
+    {
+        return;
+    }
+    c::snprintf(out_buf, (u64)cap, "/saves/pp4_v%u_%u.sav", (u64)PP4_VERSION, (u64)PP4_SEED);
+}
+
+//# Persist Juniper County inventory, player pose, door states, and partial-take deltas (0x5034544B) to FPFS.
+bool pp4_save_fpfs(pp4_t *t, pp_world_t *pw, pp_survival_t *sv, sea::world_t *w,
+                   vec3_f32_t gpos, f32 yaw, f32 pitch, u8 *path = (u8 *)(0))
+{
+    if (!t || !pw || !sv)
+    {
+        return false;
+    }
+    for (u32 li = 0; li < PP4_STREET_LOTS; li++)
+    {
+        pp4_flush_lot_doors(t, pw, w, li, false);
+    }
+    u8 def_path[64];
+    if (!path || path[0] == 0)
+    {
+        pp4_save_path(&def_path[0], 64);
+        path = &def_path[0];
+    }
+    sea::save_doc_t doc;
+    sea::save_init(&doc);
+    doc.world_seed   = PP4_SEED;
+    doc.player_pos   = gpos;
+    doc.player_yaw   = yaw;
+    doc.player_pitch = pitch;
+    sea::save_set_i64(&doc, "pp4_ver",  (i64)PP4_VERSION);
+    sea::save_set_i64(&doc, "pp4_seed", (i64)PP4_SEED);
+    bool ok = sea::kit_inv_save_blob(&sv->inv, &doc)
+           && sea::save_capture_deltas(&doc, &pw->cm.deltas)
+           && sea::save_write_fpfs(&doc, path);
+    sea::save_shutdown(&doc);
+    return ok;
+}
+
+//# Restore Juniper County inventory, player pose, door states, and partial-take deltas if version & seed match.
+bool pp4_load_fpfs(pp4_t *t, pp_world_t *pw, pp_survival_t *sv,
+                   sea::player_t *pl, gfx_camera_f32_t *cam, u8 *path = (u8 *)(0))
+{
+    if (!t || !pw || !sv)
+    {
+        return false;
+    }
+    u8 def_path[64];
+    if (!path || path[0] == 0)
+    {
+        pp4_save_path(&def_path[0], 64);
+        path = &def_path[0];
+    }
+    sea::save_doc_t doc;
+    sea::save_init(&doc);
+    bool ok = sea::save_read_fpfs(&doc, path);
+    if (ok)
+    {
+        i64 ver  = sea::save_get_i64(&doc, "pp4_ver",  0);
+        i64 seed = sea::save_get_i64(&doc, "pp4_seed", 0);
+        if (ver != (i64)PP4_VERSION || seed != (i64)PP4_SEED)
+        {
+            ok = false;
+        }
+    }
+    if (ok)
+    {
+        ok = sea::kit_inv_load_blob(&sv->db, &sv->inv, &doc)
+          && sea::save_restore_deltas(&doc, &pw->cm.deltas);
+    }
+    if (ok && pl)
+    {
+        vec3_f32_t loc = sea::chunks_global_to_local(&pw->cm, doc.player_pos);
+        sea::player_init(pl, loc);
+        pl->vel = vec3_f32(0.0f, 0.0f, 0.0f);
+        if (cam)
+        {
+            cam->yaw   = doc.player_yaw;
+            cam->pitch = doc.player_pitch;
+            sea::player_sync_camera(pl, cam);
+        }
+    }
+    sea::save_shutdown(&doc);
+    return ok;
+}
+
+//# Release heap memory owned by pp4_t (call after all chunk slots have been despawned).
+void pp4_shutdown(pp4_t *t)
+{
+    if (!t)
+    {
+        return;
+    }
+    if (t->records)
+    {
+        c::free((u8 *)t->records);
+        t->records = (pp4_record_t *)(0);
+    }
+    if (t->live)
+    {
+        c::free((u8 *)t->live);
+        t->live = (u64 *)(0);
+    }
+    t->record_count = 0;
+}
+
+} // namespace pp
+
+#endif

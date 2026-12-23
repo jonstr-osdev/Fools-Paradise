@@ -23,6 +23,11 @@
 #define SEA_AXIS_X          1
 #define SEA_AXIS_Y          2
 #define SEA_AXIS_Z          3
+#define SEA_AXIS_XY         4
+#define SEA_AXIS_XZ         5
+#define SEA_AXIS_YZ         6
+
+#define SEA_GIZMO_MAX_MULTI 32
 
 namespace sea
 {
@@ -33,6 +38,9 @@ struct gizmo_t {
     u8         active_axis;
     bool       dragging;
     bool       snap_enabled;
+    bool       local_space;
+    bool       ground_snap;
+    u8         _gpad;
     f32        snap_move;
     f32        snap_rot_deg;
     f32        snap_scale;
@@ -44,11 +52,22 @@ struct gizmo_t {
     vec3_f32_t drag_plane_n;
     vec3_f32_t drag_basis_u;
     vec3_f32_t drag_basis_v;
+    vec3_f32_t drag_start_hit;
     f32        drag_start_scalar;
     f32        drag_gizmo_len;
     i32        drag_start_mx;
     bool       drag_rot_fallback;
     bool       drag_changed;
+    bool       drag_has_parent;
+    u8         _gpad2;
+    mat4_f32_t drag_inv_parent;
+    vec3_f32_t local_axes[3];
+
+    /* Multi-select centroid drag state */
+    u64        multi_h[SEA_GIZMO_MAX_MULTI];
+    entity_t   multi_start[SEA_GIZMO_MAX_MULTI];
+    vec3_f32_t multi_world_start[SEA_GIZMO_MAX_MULTI];
+    u32        multi_count;
 };
 
 void gizmo_init(gizmo_t *g)
@@ -60,17 +79,96 @@ void gizmo_init(gizmo_t *g)
     c::memset((u8 *)g, 0, sizeof(gizmo_t));
     g->mode         = SEA_GIZMO_TRANSLATE;
     g->snap_enabled = false;
+    g->local_space  = false;
+    g->ground_snap  = false;
     g->snap_move    = 0.5f;
     g->snap_rot_deg = 15.0f;
     g->snap_scale   = 0.25f;
+    g->local_axes[0] = vec3_f32(1.0f, 0.0f, 0.0f);
+    g->local_axes[1] = vec3_f32(0.0f, 1.0f, 0.0f);
+    g->local_axes[2] = vec3_f32(0.0f, 0.0f, 1.0f);
 }
 
-vec3_f32_t _gizmo_axis_vec(u8 axis)
+//# Compute parent-aware world position for an entity handle.
+vec3_f32_t gizmo_entity_world_pos(world_t *w, u64 eh)
 {
+    if (!w || !entity_valid(w, eh))
+    {
+        return vec3_f32(0.0f, 0.0f, 0.0f);
+    }
+    world_update_transforms(w);
+    entity_t *e = entity_get(w, eh);
+    return _pick_entity_world_pos(w, e);
+}
+
+//# Compute shared world centroid across a multi-selection handle array.
+vec3_f32_t gizmo_multi_centroid(world_t *w, u64 *handles, u32 count)
+{
+    if (!w || !handles || count == 0)
+    {
+        return vec3_f32(0.0f, 0.0f, 0.0f);
+    }
+    world_update_transforms(w);
+    vec3_f32_t sum = vec3_f32(0.0f, 0.0f, 0.0f);
+    u32 valid = 0;
+    for (u32 i = 0; i < count; i++)
+    {
+        if (entity_valid(w, handles[i]))
+        {
+            sum = vec3_f32_add(sum, _pick_entity_world_pos(w, entity_get(w, handles[i])));
+            valid++;
+        }
+    }
+    if (valid == 0)
+    {
+        return vec3_f32(0.0f, 0.0f, 0.0f);
+    }
+    return vec3_f32_mul_scalar(sum, 1.0f / (f32)valid);
+}
+
+//# Sync gizmo local_axes[0..2] from an entity's world orientation when g->local_space is enabled.
+void gizmo_sync_basis(gizmo_t *g, world_t *w, u64 eh)
+{
+    if (!g)
+    {
+        return;
+    }
+    g->local_axes[0] = vec3_f32(1.0f, 0.0f, 0.0f);
+    g->local_axes[1] = vec3_f32(0.0f, 1.0f, 0.0f);
+    g->local_axes[2] = vec3_f32(0.0f, 0.0f, 1.0f);
+    if (!g->local_space || !w || !entity_valid(w, eh))
+    {
+        return;
+    }
+    world_update_transforms(w);
+    entity_t *e = entity_get(w, eh);
+    mat4_f32_t m;
+    _pick_entity_model_mat(w, e, &m);
+    vec3_f32_t ax = vec3_f32(m.m[0], m.m[1], m.m[2]);
+    vec3_f32_t ay = vec3_f32(m.m[4], m.m[5], m.m[6]);
+    vec3_f32_t az = vec3_f32(m.m[8], m.m[9], m.m[10]);
+    if (vec3_f32_length(ax) > EPSILON_F32) { g->local_axes[0] = vec3_f32_normalize(ax); }
+    if (vec3_f32_length(ay) > EPSILON_F32) { g->local_axes[1] = vec3_f32_normalize(ay); }
+    if (vec3_f32_length(az) > EPSILON_F32) { g->local_axes[2] = vec3_f32_normalize(az); }
+}
+
+vec3_f32_t _gizmo_axis_vec_for(gizmo_t *g, u8 axis)
+{
+    if (g && g->local_space)
+    {
+        if (axis == SEA_AXIS_X) { return g->local_axes[0]; }
+        if (axis == SEA_AXIS_Y) { return g->local_axes[1]; }
+        if (axis == SEA_AXIS_Z) { return g->local_axes[2]; }
+    }
     if (axis == SEA_AXIS_X) { return vec3_f32(1.0f, 0.0f, 0.0f); }
     if (axis == SEA_AXIS_Y) { return vec3_f32(0.0f, 1.0f, 0.0f); }
     if (axis == SEA_AXIS_Z) { return vec3_f32(0.0f, 0.0f, 1.0f); }
     return vec3_f32(0.0f, 0.0f, 0.0f);
+}
+
+vec3_f32_t _gizmo_axis_vec(u8 axis)
+{
+    return _gizmo_axis_vec_for((gizmo_t *)(0), axis);
 }
 
 u32 _gizmo_axis_color(gizmo_t *g, u8 axis)
@@ -83,9 +181,12 @@ u32 _gizmo_axis_color(gizmo_t *g, u8 axis)
     {
         return 0xFFFFEE44;
     }
-    if (axis == SEA_AXIS_X) { return 0xFFFF3838; } /* X = Red   */
-    if (axis == SEA_AXIS_Y) { return 0xFF38EE58; } /* Y = Green */
-    return 0xFF4488FF;                             /* Z = Blue  */
+    if (axis == SEA_AXIS_X)  { return 0xFFFF3838; } /* X = Red   */
+    if (axis == SEA_AXIS_Y)  { return 0xFF38EE58; } /* Y = Green */
+    if (axis == SEA_AXIS_Z)  { return 0xFF4488FF; } /* Z = Blue  */
+    if (axis == SEA_AXIS_XY) { return 0xFF4488FF; } /* XY plane  */
+    if (axis == SEA_AXIS_XZ) { return 0xFF38EE58; } /* XZ plane  */
+    return 0xFFFF3838;                              /* YZ plane  */
 }
 
 f32 _gizmo_world_len(vec3_f32_t origin, gfx_camera_f32_t *cam)
@@ -200,7 +301,7 @@ u8 gizmo_hit_test(gizmo_t *g, vec3_f32_t origin, gfx_camera_f32_t *cam,
 
     for (u8 ax = 1; ax <= 3; ax++)
     {
-        vec3_f32_t adir = _gizmo_axis_vec(ax);
+        vec3_f32_t adir = _gizmo_axis_vec_for(g, ax);
         vec3_f32_t tip  = vec3_f32_add(origin, vec3_f32_mul_scalar(adir, glen));
         i32 x0 = 0; i32 y0 = 0; i32 x1 = 0; i32 y1 = 0;
         if (!project_segment(origin, tip, &vp, vp_x, vp_y, vp_w, vp_h, &x0, &y0, &x1, &y1))
@@ -214,10 +315,43 @@ u8 gizmo_hit_test(gizmo_t *g, vec3_f32_t origin, gfx_camera_f32_t *cam,
             best_axis = ax;
         }
     }
+
+    /* Dual-axis planar handles (XY, XZ, YZ) in Translate mode */
+    if (g->mode == SEA_GIZMO_TRANSLATE && best_axis == SEA_AXIS_NONE)
+    {
+        f32 po = glen * 0.32f;
+        vec3_f32_t axx = _gizmo_axis_vec_for(g, SEA_AXIS_X);
+        vec3_f32_t axy = _gizmo_axis_vec_for(g, SEA_AXIS_Y);
+        vec3_f32_t axz = _gizmo_axis_vec_for(g, SEA_AXIS_Z);
+        vec3_f32_t p_ctr[3];
+        p_ctr[0] = vec3_f32_add(origin, vec3_f32_mul_scalar(vec3_f32_add(axx, axy), po));
+        p_ctr[1] = vec3_f32_add(origin, vec3_f32_mul_scalar(vec3_f32_add(axx, axz), po));
+        p_ctr[2] = vec3_f32_add(origin, vec3_f32_mul_scalar(vec3_f32_add(axy, axz), po));
+        u8 pids[3];
+        pids[0] = SEA_AXIS_XY;
+        pids[1] = SEA_AXIS_XZ;
+        pids[2] = SEA_AXIS_YZ;
+        f32 pbest = 12.0f;
+        for (i32 pi = 0; pi < 3; pi++)
+        {
+            i32 sx = 0; i32 sy = 0;
+            if (project_point(p_ctr[pi], &vp, vp_x, vp_y, vp_w, vp_h, &sx, &sy, (f32 *)(0)))
+            {
+                f32 dx = (f32)(mx - sx);
+                f32 dy = (f32)(my - sy);
+                f32 dd = sqrt_f32(dx * dx + dy * dy);
+                if (dd < pbest)
+                {
+                    pbest     = dd;
+                    best_axis = pids[pi];
+                }
+            }
+        }
+    }
     return best_axis;
 }
 
-//# Begin dragging the hit axis on ent_h (canvas coords mx, my inside viewport vp_x..vp_h).
+//# Begin dragging the hit axis on ent_h (parent-aware + local/world + planar handles).
 bool gizmo_begin_drag(gizmo_t *g, world_t *w, u64 ent_h, u8 axis, gfx_camera_f32_t *cam,
                       i32 mx, i32 my, i32 vp_x, i32 vp_y, i32 vp_w, i32 vp_h)
 {
@@ -226,6 +360,7 @@ bool gizmo_begin_drag(gizmo_t *g, world_t *w, u64 ent_h, u8 axis, gfx_camera_f32
         return false;
     }
 
+    world_update_transforms(w);
     entity_t *e = entity_get(w, ent_h);
     if ((e->flags & SEA_ENT_LOCKED) != 0)
     {
@@ -238,17 +373,48 @@ bool gizmo_begin_drag(gizmo_t *g, world_t *w, u64 ent_h, u8 axis, gfx_camera_f32
         return false;
     }
 
-    vec3_f32_t adir = _gizmo_axis_vec(axis);
+    gizmo_sync_basis(g, w, ent_h);
+    vec3_f32_t wpos = _pick_entity_world_pos(w, e);
+
     g->dragging          = true;
     g->active_axis       = axis;
     g->drag_ent_h        = ent_h;
     g->drag_start_ent    = *e;
-    g->drag_origin       = e->pos;
-    g->drag_axis_dir     = adir;
-    g->drag_gizmo_len    = _gizmo_world_len(e->pos, cam);
+    g->drag_origin       = wpos;
+    g->drag_gizmo_len    = _gizmo_world_len(wpos, cam);
     g->drag_start_mx     = mx;
     g->drag_changed      = false;
     g->drag_rot_fallback = false;
+    g->multi_count       = 0;
+    g->drag_has_parent   = false;
+    if (e->parent_h != 0 && entity_valid(w, e->parent_h))
+    {
+        mat4_f32_t pm;
+        _pick_entity_model_mat(w, entity_get(w, e->parent_h), &pm);
+        if (mat4_f32_inverse(&g->drag_inv_parent, &pm))
+        {
+            g->drag_has_parent = true;
+        }
+    }
+
+    /* Planar Translate (XY, XZ, YZ) */
+    if (g->mode == SEA_GIZMO_TRANSLATE && axis >= SEA_AXIS_XY && axis <= SEA_AXIS_YZ)
+    {
+        u8 n_ax = (axis == SEA_AXIS_XY) ? SEA_AXIS_Z : ((axis == SEA_AXIS_XZ) ? SEA_AXIS_Y : SEA_AXIS_X);
+        g->drag_plane_n = _gizmo_axis_vec_for(g, n_ax);
+        vec3_f32_t hp;
+        if (!_ray_plane_hit(&ray, g->drag_origin, g->drag_plane_n, &hp))
+        {
+            g->dragging    = false;
+            g->active_axis = SEA_AXIS_NONE;
+            return false;
+        }
+        g->drag_start_hit = hp;
+        return true;
+    }
+
+    vec3_f32_t adir  = _gizmo_axis_vec_for(g, axis);
+    g->drag_axis_dir = adir;
 
     if (g->mode == SEA_GIZMO_ROTATE)
     {
@@ -293,7 +459,73 @@ bool gizmo_begin_drag(gizmo_t *g, world_t *w, u64 ent_h, u8 axis, gfx_camera_f32
     return true;
 }
 
-//# Update entity transform smoothly while dragging along active gizmo axis.
+//# Begin dragging multiple selected entities simultaneously around their shared centroid.
+bool gizmo_begin_drag_multi(gizmo_t *g, world_t *w, u64 *handles, u32 count, u8 axis,
+                            gfx_camera_f32_t *cam, i32 mx, i32 my,
+                            i32 vp_x, i32 vp_y, i32 vp_w, i32 vp_h)
+{
+    if (!g || !w || !handles || count == 0 || !cam || axis == SEA_AXIS_NONE)
+    {
+        return false;
+    }
+    if (count == 1)
+    {
+        return gizmo_begin_drag(g, w, handles[0], axis, cam, mx, my, vp_x, vp_y, vp_w, vp_h);
+    }
+    if (!gizmo_begin_drag(g, w, handles[0], axis, cam, mx, my, vp_x, vp_y, vp_w, vp_h))
+    {
+        return false;
+    }
+    world_update_transforms(w);
+    vec3_f32_t ctr = gizmo_multi_centroid(w, handles, count);
+    g->drag_origin    = ctr;
+    g->drag_gizmo_len = _gizmo_world_len(ctr, cam);
+    g->multi_count    = 0;
+    for (u32 i = 0; i < count && g->multi_count < SEA_GIZMO_MAX_MULTI; i++)
+    {
+        if (entity_valid(w, handles[i]))
+        {
+            entity_t *e = entity_get(w, handles[i]);
+            if ((e->flags & SEA_ENT_LOCKED) == 0)
+            {
+                u32 k = g->multi_count++;
+                g->multi_h[k]           = handles[i];
+                g->multi_start[k]       = *e;
+                g->multi_world_start[k] = _pick_entity_world_pos(w, e);
+            }
+        }
+    }
+    ray_f32_t ray;
+    vec3_f32_t hp;
+    if (viewport_ray(cam, mx - vp_x, my - vp_y, vp_w, vp_h, &ray) &&
+        _ray_plane_hit(&ray, g->drag_origin, g->drag_plane_n, &hp))
+    {
+        g->drag_start_hit    = hp;
+        g->drag_start_scalar = vec3_f32_dot(vec3_f32_sub(hp, g->drag_origin), g->drag_axis_dir);
+    }
+    return (g->multi_count > 0);
+}
+
+void _gizmo_apply_world_delta(world_t *w, entity_t *e, entity_t *start_e, vec3_f32_t wdelta)
+{
+    if (e->parent_h != 0 && entity_valid(w, e->parent_h))
+    {
+        mat4_f32_t pm;
+        mat4_f32_t inv_p;
+        _pick_entity_model_mat(w, entity_get(w, e->parent_h), &pm);
+        if (mat4_f32_inverse(&inv_p, &pm))
+        {
+            vec3_f32_t ldelta = mat4_f32_mul_dir(&inv_p, wdelta);
+            e->pos = vec3_f32_add(start_e->pos, ldelta);
+            e->world_mat_valid = 0;
+            return;
+        }
+    }
+    e->pos = vec3_f32_add(start_e->pos, wdelta);
+    e->world_mat_valid = 0;
+}
+
+//# Update entity (or multi-selection) transform smoothly while dragging along active gizmo axis/plane.
 void gizmo_update_drag(gizmo_t *g, world_t *w, gfx_camera_f32_t *cam,
                        i32 mx, i32 my, i32 vp_x, i32 vp_y, i32 vp_w, i32 vp_h, bool snap_mod)
 {
@@ -335,22 +567,21 @@ void gizmo_update_drag(gizmo_t *g, world_t *w, gfx_camera_f32_t *cam,
             dangle = _snap_val(dangle, step_rad);
         }
 
-        e->rot = g->drag_start_ent.rot;
-        if (g->active_axis == SEA_AXIS_X)
+        u32 ncnt = (g->multi_count > 1) ? g->multi_count : 1;
+        for (u32 mi = 0; mi < ncnt; mi++)
         {
-            e->rot.x = e->rot.x + dangle;
-        }
-        else if (g->active_axis == SEA_AXIS_Y)
-        {
-            e->rot.y = e->rot.y + dangle;
-        }
-        else if (g->active_axis == SEA_AXIS_Z)
-        {
-            e->rot.z = e->rot.z + dangle;
-        }
-        if ((e->flags & SEA_ENT_HAS_LIGHT) != 0)
-        {
-            entity_sync_light_dir_from_rot(e);
+            entity_t *te = (g->multi_count > 1) ? entity_get(w, g->multi_h[mi]) : e;
+            entity_t *se = (g->multi_count > 1) ? &g->multi_start[mi] : &g->drag_start_ent;
+            if (!te) { continue; }
+            te->rot = se->rot;
+            if (g->active_axis == SEA_AXIS_X)      { te->rot.x = te->rot.x + dangle; }
+            else if (g->active_axis == SEA_AXIS_Y) { te->rot.y = te->rot.y + dangle; }
+            else if (g->active_axis == SEA_AXIS_Z) { te->rot.z = te->rot.z + dangle; }
+            te->world_mat_valid = 0;
+            if ((te->flags & SEA_ENT_HAS_LIGHT) != 0)
+            {
+                entity_sync_light_dir_from_rot(te);
+            }
         }
         if (abs_f32(dangle) > 0.0005f)
         {
@@ -367,50 +598,137 @@ void gizmo_update_drag(gizmo_t *g, world_t *w, gfx_camera_f32_t *cam,
         return;
     }
 
+    /* Planar Translate (XY, XZ, YZ) */
+    if (g->mode == SEA_GIZMO_TRANSLATE && g->active_axis >= SEA_AXIS_XY && g->active_axis <= SEA_AXIS_YZ)
+    {
+        vec3_f32_t wd = vec3_f32_sub(hp, g->drag_start_hit);
+        if (do_snap)
+        {
+            wd.x = _snap_val(wd.x, g->snap_move);
+            wd.y = _snap_val(wd.y, g->snap_move);
+            wd.z = _snap_val(wd.z, g->snap_move);
+        }
+        if (g->multi_count > 1)
+        {
+            for (u32 mi = 0; mi < g->multi_count; mi++)
+            {
+                entity_t *te = entity_get(w, g->multi_h[mi]);
+                if (te) { _gizmo_apply_world_delta(w, te, &g->multi_start[mi], wd); }
+            }
+        }
+        else
+        {
+            _gizmo_apply_world_delta(w, e, &g->drag_start_ent, wd);
+        }
+        if (vec3_f32_length_sq(wd) > 0.000001f) { g->drag_changed = true; }
+        return;
+    }
+
     f32 cur_s = vec3_f32_dot(vec3_f32_sub(hp, g->drag_origin), g->drag_axis_dir);
     f32 delta = cur_s - g->drag_start_scalar;
 
     if (g->mode == SEA_GIZMO_TRANSLATE)
     {
-        e->pos = g->drag_start_ent.pos;
-        if (g->active_axis == SEA_AXIS_X)
+        f32 d_eff = do_snap ? _snap_val(delta, g->snap_move) : delta;
+        vec3_f32_t wd = vec3_f32_mul_scalar(g->drag_axis_dir, d_eff);
+        if (g->multi_count > 1)
         {
-            e->pos.x = do_snap ? _snap_val(e->pos.x + delta, g->snap_move) : (e->pos.x + delta);
+            for (u32 mi = 0; mi < g->multi_count; mi++)
+            {
+                entity_t *te = entity_get(w, g->multi_h[mi]);
+                if (te) { _gizmo_apply_world_delta(w, te, &g->multi_start[mi], wd); }
+            }
         }
-        else if (g->active_axis == SEA_AXIS_Y)
+        else if (!g->local_space && !g->drag_has_parent)
         {
-            e->pos.y = do_snap ? _snap_val(e->pos.y + delta, g->snap_move) : (e->pos.y + delta);
+            e->pos = g->drag_start_ent.pos;
+            if (g->active_axis == SEA_AXIS_X)      { e->pos.x = do_snap ? _snap_val(e->pos.x + delta, g->snap_move) : (e->pos.x + delta); }
+            else if (g->active_axis == SEA_AXIS_Y) { e->pos.y = do_snap ? _snap_val(e->pos.y + delta, g->snap_move) : (e->pos.y + delta); }
+            else if (g->active_axis == SEA_AXIS_Z) { e->pos.z = do_snap ? _snap_val(e->pos.z + delta, g->snap_move) : (e->pos.z + delta); }
+            e->world_mat_valid = 0;
         }
-        else if (g->active_axis == SEA_AXIS_Z)
+        else
         {
-            e->pos.z = do_snap ? _snap_val(e->pos.z + delta, g->snap_move) : (e->pos.z + delta);
+            _gizmo_apply_world_delta(w, e, &g->drag_start_ent, wd);
         }
         if (abs_f32(delta) > 0.0005f) { g->drag_changed = true; }
     }
     else if (g->mode == SEA_GIZMO_SCALE)
     {
         f32 ds = (g->drag_gizmo_len > 0.05f) ? (delta / g->drag_gizmo_len) : delta;
-        e->scale = g->drag_start_ent.scale;
-        if (g->active_axis == SEA_AXIS_X)
+        u32 ncnt = (g->multi_count > 1) ? g->multi_count : 1;
+        for (u32 mi = 0; mi < ncnt; mi++)
         {
-            f32 ns = e->scale.x + ds;
-            if (do_snap) { ns = _snap_val(ns, g->snap_scale); }
-            e->scale.x = clamp_f32(ns, 0.01f, 200.0f);
-        }
-        else if (g->active_axis == SEA_AXIS_Y)
-        {
-            f32 ns = e->scale.y + ds;
-            if (do_snap) { ns = _snap_val(ns, g->snap_scale); }
-            e->scale.y = clamp_f32(ns, 0.01f, 200.0f);
-        }
-        else if (g->active_axis == SEA_AXIS_Z)
-        {
-            f32 ns = e->scale.z + ds;
-            if (do_snap) { ns = _snap_val(ns, g->snap_scale); }
-            e->scale.z = clamp_f32(ns, 0.01f, 200.0f);
+            entity_t *te = (g->multi_count > 1) ? entity_get(w, g->multi_h[mi]) : e;
+            entity_t *se = (g->multi_count > 1) ? &g->multi_start[mi] : &g->drag_start_ent;
+            if (!te) { continue; }
+            te->scale = se->scale;
+            if (g->active_axis == SEA_AXIS_X)
+            {
+                f32 ns = te->scale.x + ds;
+                if (do_snap) { ns = _snap_val(ns, g->snap_scale); }
+                te->scale.x = clamp_f32(ns, 0.01f, 200.0f);
+            }
+            else if (g->active_axis == SEA_AXIS_Y)
+            {
+                f32 ns = te->scale.y + ds;
+                if (do_snap) { ns = _snap_val(ns, g->snap_scale); }
+                te->scale.y = clamp_f32(ns, 0.01f, 200.0f);
+            }
+            else if (g->active_axis == SEA_AXIS_Z)
+            {
+                f32 ns = te->scale.z + ds;
+                if (do_snap) { ns = _snap_val(ns, g->snap_scale); }
+                te->scale.z = clamp_f32(ns, 0.01f, 200.0f);
+            }
+            te->world_mat_valid = 0;
         }
         if (abs_f32(ds) > 0.0005f) { g->drag_changed = true; }
     }
+}
+
+//# Drop an entity vertically onto the terrain or collider surface directly below it.
+bool gizmo_snap_to_ground(world_t *w, phys_world_t *pw, u64 eh)
+{
+    if (!w || !entity_valid(w, eh))
+    {
+        return false;
+    }
+    world_update_transforms(w);
+    entity_t *e = entity_get(w, eh);
+    vec3_f32_t wpos = _pick_entity_world_pos(w, e);
+    f32 target_y = w->ground_y;
+    bool got = false;
+
+    if (pw)
+    {
+        ray_hit_t rh;
+        if (raycast(pw, w, vec3_f32(wpos.x, wpos.y + 40.0f, wpos.z), vec3_f32(0.0f, -1.0f, 0.0f),
+                    200.0f, SEA_LAYER_WORLD | SEA_LAYER_PROP, false, &rh, eh))
+        {
+            target_y = rh.point.y;
+            got = true;
+        }
+        else if (phys_sample_ground(pw, w, wpos.x, wpos.z, &target_y))
+        {
+            got = true;
+        }
+    }
+    if (!got)
+    {
+        target_y = w->ground_y;
+    }
+
+    f32 bottom_off = 0.0f;
+    aabb_f32_t wb;
+    if (entity_world_aabb(w, e, &wb))
+    {
+        bottom_off = wpos.y - wb.min.y;
+    }
+    f32 dy = (target_y + bottom_off) - wpos.y;
+    entity_t snap = *e;
+    _gizmo_apply_world_delta(w, e, &snap, vec3_f32(0.0f, dy, 0.0f));
+    return true;
 }
 
 //# End active drag; returns true if the entity actually changed (caller commits to undo_stack_t).
@@ -475,7 +793,7 @@ void gizmo_render(gizmo_t *g, canvas_t *cv, vec3_f32_t origin, gfx_camera_f32_t 
     {
         for (u8 ax = 1; ax <= 3; ax++)
         {
-            vec3_f32_t adir = _gizmo_axis_vec(ax);
+            vec3_f32_t adir = _gizmo_axis_vec_for(g, ax);
             vec3_f32_t tip  = vec3_f32_add(origin, vec3_f32_mul_scalar(adir, glen));
             u32 col = _gizmo_axis_color(g, ax);
 
@@ -511,6 +829,35 @@ void gizmo_render(gizmo_t *g, canvas_t *cv, vec3_f32_t origin, gfx_camera_f32_t 
                 }
             }
         }
+
+        /* Dual-axis planar corner squares in Translate mode */
+        if (g->mode == SEA_GIZMO_TRANSLATE)
+        {
+            f32 s0 = glen * 0.20f;
+            f32 s1 = glen * 0.42f;
+            vec3_f32_t axx = _gizmo_axis_vec_for(g, SEA_AXIS_X);
+            vec3_f32_t axy = _gizmo_axis_vec_for(g, SEA_AXIS_Y);
+            vec3_f32_t axz = _gizmo_axis_vec_for(g, SEA_AXIS_Z);
+            vec3_f32_t pa[3];
+            vec3_f32_t pb[3];
+            pa[0] = axx; pb[0] = axy;
+            pa[1] = axx; pb[1] = axz;
+            pa[2] = axy; pb[2] = axz;
+            u8 pids[3];
+            pids[0] = SEA_AXIS_XY; pids[1] = SEA_AXIS_XZ; pids[2] = SEA_AXIS_YZ;
+            for (i32 pi = 0; pi < 3; pi++)
+            {
+                u32 pc = _gizmo_axis_color(g, pids[pi]);
+                vec3_f32_t c00 = vec3_f32_add(origin, vec3_f32_add(vec3_f32_mul_scalar(pa[pi], s0), vec3_f32_mul_scalar(pb[pi], s0)));
+                vec3_f32_t c10 = vec3_f32_add(origin, vec3_f32_add(vec3_f32_mul_scalar(pa[pi], s1), vec3_f32_mul_scalar(pb[pi], s0)));
+                vec3_f32_t c11 = vec3_f32_add(origin, vec3_f32_add(vec3_f32_mul_scalar(pa[pi], s1), vec3_f32_mul_scalar(pb[pi], s1)));
+                vec3_f32_t c01 = vec3_f32_add(origin, vec3_f32_add(vec3_f32_mul_scalar(pa[pi], s0), vec3_f32_mul_scalar(pb[pi], s1)));
+                draw_3d_line(cv, c00, c10, &vp, vp_x, vp_y, vp_w, vp_h, pc, false);
+                draw_3d_line(cv, c10, c11, &vp, vp_x, vp_y, vp_w, vp_h, pc, false);
+                draw_3d_line(cv, c11, c01, &vp, vp_x, vp_y, vp_w, vp_h, pc, false);
+                draw_3d_line(cv, c01, c00, &vp, vp_x, vp_y, vp_w, vp_h, pc, false);
+            }
+        }
     }
 
     /* Center pivot marker */
@@ -521,6 +868,61 @@ void gizmo_render(gizmo_t *g, canvas_t *cv, vec3_f32_t origin, gfx_camera_f32_t 
         {
             gfx_fill_circle(cv, (i64)ox, (i64)oy, 4, 0xFFFFFFFF);
             gfx_draw_circle(cv, (i64)ox, (i64)oy, 4, 0xFF101420);
+        }
+    }
+}
+
+//# Render a circular terrain pad gizmo (inner flat ring + outer blend ring).
+void gizmo_render_pad(canvas_t *cv, f32 cx, f32 cy, f32 cz, f32 radius, f32 blend_w,
+                      mat4_f32_t *vp, i32 vp_x, i32 vp_y, i32 vp_w, i32 vp_h, bool selected = false)
+{
+    if (!cv || !vp || radius <= 0.1f)
+    {
+        return;
+    }
+    u32 c_in  = selected ? 0xFFFFFF44 : 0xFF55EEAA;
+    u32 c_out = selected ? 0xFFAAFF66 : 0xFF337766;
+    for (i32 s = 0; s < 24; s++)
+    {
+        f32 a0 = ((f32)s / 24.0f) * TAU_F32;
+        f32 a1 = ((f32)(s + 1) / 24.0f) * TAU_F32;
+        draw_3d_line(cv,
+            vec3_f32(cx + cos_f32(a0) * radius, cy + 0.08f, cz + sin_f32(a0) * radius),
+            vec3_f32(cx + cos_f32(a1) * radius, cy + 0.08f, cz + sin_f32(a1) * radius),
+            vp, vp_x, vp_y, vp_w, vp_h, c_in, selected);
+        if (blend_w > 0.1f)
+        {
+            f32 ro = radius + blend_w;
+            draw_3d_line(cv,
+                vec3_f32(cx + cos_f32(a0) * ro, cy + 0.04f, cz + sin_f32(a0) * ro),
+                vec3_f32(cx + cos_f32(a1) * ro, cy + 0.04f, cz + sin_f32(a1) * ro),
+                vp, vp_x, vp_y, vp_w, vp_h, c_out, false);
+        }
+    }
+}
+
+//# Render a 3D road/creek spline polyline + control point markers in the viewport.
+void gizmo_render_spline(canvas_t *cv, vec3_f32_t *pts, u32 count, u32 color,
+                         mat4_f32_t *vp, i32 vp_x, i32 vp_y, i32 vp_w, i32 vp_h, i32 sel_pt = -1)
+{
+    if (!cv || !pts || count == 0 || !vp)
+    {
+        return;
+    }
+    for (u32 i = 0; i + 1 < count; i++)
+    {
+        draw_3d_line(cv, pts[i], pts[i + 1], vp, vp_x, vp_y, vp_w, vp_h, color, true);
+    }
+    for (u32 i = 0; i < count; i++)
+    {
+        i32 sx = 0; i32 sy = 0;
+        if (project_point(pts[i], vp, vp_x, vp_y, vp_w, vp_h, &sx, &sy, (f32 *)(0)))
+        {
+            if (sx >= vp_x + 4 && sx < vp_x + vp_w - 4 && sy >= vp_y + 4 && sy < vp_y + vp_h - 4)
+            {
+                gfx_fill_circle(cv, (i64)sx, (i64)sy, ((i32)i == sel_pt) ? 5 : 3,
+                                ((i32)i == sel_pt) ? 0xFFFFFF44 : color);
+            }
         }
     }
 }

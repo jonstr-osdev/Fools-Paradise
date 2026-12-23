@@ -246,6 +246,14 @@ MOSL_EXPORT(hda_stream_open);
 MOSL_EXPORT(hda_stream_write);
 MOSL_EXPORT(hda_stream_stop);
 MOSL_EXPORT(hda_stream_queued_frames);
+MOSL_EXPORT_SIG(hda_client_open,          "(u32 sample_rate, u16 bits, u16 channels, u32 buf_frames) -> i32");
+MOSL_EXPORT_SIG(hda_client_write,         "(i32 handle, ptr data, u32 size) -> i32");
+MOSL_EXPORT_SIG(hda_client_queued_frames, "(i32 handle) -> i32");
+MOSL_EXPORT_SIG(hda_client_set_gain,      "(i32 handle, u32 gain_q8) -> i32");
+MOSL_EXPORT_SIG(hda_client_close,         "(i32 handle) -> U0");
+MOSL_EXPORT_SIG(hda_bus_active_clients,   "() -> u32");
+MOSL_EXPORT_SIG(hda_bus_mix_block,        "(ptr out_lr, u32 frames) -> u32");
+MOSL_EXPORT_SIG(hda_detach_for_task,      "(u32 task_id) -> U0");
 
 /* ======================================================================
    drivers/pci + port I/O
@@ -474,6 +482,10 @@ MOSL_EXPORT(fpfs_init);
 MOSL_EXPORT(fpfs_set_read_only);
 MOSL_EXPORT(fpfs_is_read_only);
 MOSL_EXPORT(fpfs_mount_generation);
+MOSL_EXPORT(fpfs_tx_begin);
+MOSL_EXPORT(fpfs_tx_commit);
+MOSL_EXPORT(fpfs_project_scope_enter);
+MOSL_EXPORT(fpfs_project_scope_leave);
 MOSL_EXPORT(fpfs_readdir);
 MOSL_EXPORT(fpfs_find);
 MOSL_EXPORT(fpfs_read);
@@ -485,7 +497,9 @@ MOSL_EXPORT(fpfs_write_at);
 MOSL_EXPORT(fpfs_mkdir);
 MOSL_EXPORT(fpfs_delete);
 MOSL_EXPORT(fpfs_rename);
+MOSL_EXPORT(fpfs_move);
 MOSL_EXPORT(fpfs_resolve_path);
+MOSL_EXPORT(fpfs_resolve_parent);
 MOSL_EXPORT(fpfs_get_super);
 
 /* ======================================================================

@@ -15,6 +15,7 @@
 
 #include "/lib/c/all.mosl"
 #include "/lib/math.mosl"
+#include "/lib/json.mosl"
 #include "/lib/sea/procgen.mosl"
 #include "/lib/sea/sky.mosl"
 #include "/lib/sea/save_io.mosl"
@@ -610,6 +611,219 @@ bool director_load_blob(kit_director_t *d, save_doc_t *doc, u8 *blob_name = "kit
         d->events[i].cooldown_rem = rec.event_cd[i];
     }
     return true;
+}
+
+/* ---- Canonical JSON Load / Save ---- */
+
+//# Serialize kit_director_t weather states, spawn rules, and event rules into json::writer_t.
+bool director_defs_serialize_json(kit_director_t *d, json::writer_t *w)
+{
+    if (!d || !w)
+    {
+        return false;
+    }
+    json::w_obj_begin(w);
+    json::w_kv_u64(w, "version", 1);
+    json::w_kv_hex64(w, "world_seed", d->world_seed);
+
+    json::w_key(w, "weathers");
+    json::w_arr_begin(w);
+    for (u32 i = 0; i < d->weather_count; i++)
+    {
+        weather_def_t *wd = &d->weathers[i];
+        json::w_obj_begin(w);
+        json::w_kv_u64(w, "id", (u64)wd->id);
+        json::w_kv_str(w, "name", &wd->name[0]);
+        json::w_kv_f32(w, "fog_mult", wd->fog_mult);
+        json::w_kv_f32(w, "vis_mult", wd->vis_mult);
+        json::w_kv_f32(w, "sound_mask", wd->sound_mask);
+        json::w_kv_f32(w, "radio_static_add", wd->radio_static_add);
+        json::w_kv_f32(w, "stamina_regen_mult", wd->stamina_regen_mult);
+        json::w_kv_u64(w, "palette_id", (u64)wd->palette_id);
+        json::w_kv_f32(w, "weight", wd->weight);
+        json::w_kv_u64(w, "min_day", (u64)wd->min_day);
+        json::w_kv_bool(w, "midday_only", wd->midday_only != 0);
+        json::w_kv_bool(w, "is_hazard", wd->is_hazard != 0);
+        json::w_kv_f32(w, "min_dur_min", wd->min_dur_min);
+        json::w_kv_f32(w, "max_dur_min", wd->max_dur_min);
+        json::w_obj_end(w);
+    }
+    json::w_arr_end(w);
+
+    json::w_key(w, "spawns");
+    json::w_arr_begin(w);
+    for (u32 i = 0; i < d->spawn_count; i++)
+    {
+        spawn_rule_t *r = &d->spawns[i];
+        json::w_obj_begin(w);
+        json::w_kv_u64(w, "id", (u64)r->id);
+        json::w_kv_u64(w, "tier", (u64)r->tier);
+        json::w_kv_u64(w, "min_day", (u64)r->min_day);
+        json::w_kv_hex32(w, "biome_mask", r->biome_mask);
+        json::w_kv_f32(w, "min_dist", r->min_dist);
+        json::w_kv_f32(w, "weight", r->weight);
+        json::w_kv_f32(w, "cooldown_sec", r->cooldown_sec);
+        json::w_kv_bool(w, "night_only", r->night_only != 0);
+        json::w_kv_bool(w, "hazard_weather_only", r->hazard_weather_only != 0);
+        json::w_obj_end(w);
+    }
+    json::w_arr_end(w);
+
+    json::w_key(w, "events");
+    json::w_arr_begin(w);
+    for (u32 i = 0; i < d->event_count; i++)
+    {
+        event_rule_t *r = &d->events[i];
+        json::w_obj_begin(w);
+        json::w_kv_u64(w, "id", (u64)r->id);
+        json::w_kv_u64(w, "min_day", (u64)r->min_day);
+        json::w_kv_hex32(w, "biome_mask", r->biome_mask);
+        json::w_kv_u64(w, "max_filter_band", (u64)r->max_filter_band);
+        json::w_kv_bool(w, "night_only", r->night_only != 0);
+        json::w_kv_f32(w, "min_dist", r->min_dist);
+        json::w_kv_f32(w, "weight", r->weight);
+        json::w_kv_f32(w, "cooldown_sec", r->cooldown_sec);
+        json::w_obj_end(w);
+    }
+    json::w_arr_end(w);
+
+    json::w_obj_end(w);
+    return !w->oom;
+}
+
+//# Atomically save director definitions to FPFS as JSON.
+bool director_defs_save_json_fpfs(kit_director_t *d, u8 *fpfs_path)
+{
+    json::writer_t w;
+    if (!json::w_init(&w, 4096, true))
+    {
+        return false;
+    }
+    bool ok = director_defs_serialize_json(d, &w) && json::w_save_fpfs(&w, fpfs_path);
+    json::w_free(&w);
+    return ok;
+}
+
+//# Load director definitions (weathers, spawns, events) from JSON text.
+bool director_defs_deserialize_json(kit_director_t *d, u8 *text, u32 len)
+{
+    if (!d || !text || len < 2)
+    {
+        return false;
+    }
+    json::doc_t doc;
+    if (!json::parse(&doc, text, len))
+    {
+        return false;
+    }
+    i32 root = doc.root;
+    if (root < 0 || doc.nodes[root].type != JSON_OBJECT)
+    {
+        json::free(&doc);
+        return false;
+    }
+
+    u64 seed = json::as_u64(&doc, json::obj_get(&doc, root, "world_seed"), d->world_seed);
+    director_init(d, seed);
+
+    i32 nw = json::obj_get(&doc, root, "weathers");
+    u32 wcnt = json::arr_len(&doc, nw);
+    for (u32 i = 0; i < wcnt && i < KIT_WEATHER_MAX; i++)
+    {
+        i32 o = json::arr_get(&doc, nw, i);
+        weather_def_t wd;
+        c::memset((u8 *)&wd, 0, sizeof(weather_def_t));
+        wd.id                 = json::as_u32(&doc, json::obj_get(&doc, o, "id"), i + 1);
+        json::copy_str(&doc, json::obj_get(&doc, o, "name"), &wd.name[0], 24, "Weather");
+        wd.fog_mult           = json::as_f32(&doc, json::obj_get(&doc, o, "fog_mult"), 1.0f);
+        wd.vis_mult           = json::as_f32(&doc, json::obj_get(&doc, o, "vis_mult"), 1.0f);
+        wd.sound_mask         = json::as_f32(&doc, json::obj_get(&doc, o, "sound_mask"), 0.0f);
+        wd.radio_static_add   = json::as_f32(&doc, json::obj_get(&doc, o, "radio_static_add"), 0.0f);
+        wd.stamina_regen_mult = json::as_f32(&doc, json::obj_get(&doc, o, "stamina_regen_mult"), 1.0f);
+        wd.palette_id         = json::as_u32(&doc, json::obj_get(&doc, o, "palette_id"), 0);
+        wd.weight             = json::as_f32(&doc, json::obj_get(&doc, o, "weight"), 1.0f);
+        wd.min_day            = json::as_u32(&doc, json::obj_get(&doc, o, "min_day"), 1);
+        wd.midday_only        = json::as_bool(&doc, json::obj_get(&doc, o, "midday_only"), false) ? 1 : 0;
+        wd.is_hazard          = json::as_bool(&doc, json::obj_get(&doc, o, "is_hazard"), false) ? 1 : 0;
+        wd.min_dur_min        = json::as_f32(&doc, json::obj_get(&doc, o, "min_dur_min"), 60.0f);
+        wd.max_dur_min        = json::as_f32(&doc, json::obj_get(&doc, o, "max_dur_min"), 120.0f);
+        director_add_weather(d, &wd);
+    }
+
+    i32 ns = json::obj_get(&doc, root, "spawns");
+    u32 scnt = json::arr_len(&doc, ns);
+    for (u32 i = 0; i < scnt && i < KIT_SPAWN_RULE_MAX; i++)
+    {
+        i32 o = json::arr_get(&doc, ns, i);
+        spawn_rule_t r;
+        c::memset((u8 *)&r, 0, sizeof(spawn_rule_t));
+        r.id                  = json::as_u32(&doc, json::obj_get(&doc, o, "id"), 0);
+        r.tier                = json::as_u32(&doc, json::obj_get(&doc, o, "tier"), 1);
+        r.min_day             = json::as_u32(&doc, json::obj_get(&doc, o, "min_day"), 1);
+        r.biome_mask          = json::as_u32(&doc, json::obj_get(&doc, o, "biome_mask"), KIT_BIOME_MASK_ALL);
+        r.min_dist            = json::as_f32(&doc, json::obj_get(&doc, o, "min_dist"), 0.0f);
+        r.weight              = json::as_f32(&doc, json::obj_get(&doc, o, "weight"), 1.0f);
+        r.cooldown_sec        = json::as_f32(&doc, json::obj_get(&doc, o, "cooldown_sec"), 30.0f);
+        r.night_only          = json::as_bool(&doc, json::obj_get(&doc, o, "night_only"), false) ? 1 : 0;
+        r.hazard_weather_only = json::as_bool(&doc, json::obj_get(&doc, o, "hazard_weather_only"), false) ? 1 : 0;
+        if (r.id != 0)
+        {
+            director_add_spawn(d, &r);
+        }
+    }
+
+    i32 ne = json::obj_get(&doc, root, "events");
+    u32 ecnt = json::arr_len(&doc, ne);
+    for (u32 i = 0; i < ecnt && i < KIT_EVENT_RULE_MAX; i++)
+    {
+        i32 o = json::arr_get(&doc, ne, i);
+        event_rule_t r;
+        c::memset((u8 *)&r, 0, sizeof(event_rule_t));
+        r.id              = json::as_u32(&doc, json::obj_get(&doc, o, "id"), 0);
+        r.min_day         = json::as_u32(&doc, json::obj_get(&doc, o, "min_day"), 1);
+        r.biome_mask      = json::as_u32(&doc, json::obj_get(&doc, o, "biome_mask"), KIT_BIOME_MASK_ALL);
+        r.max_filter_band = (u8)json::as_u32(&doc, json::obj_get(&doc, o, "max_filter_band"), 2);
+        r.night_only      = json::as_bool(&doc, json::obj_get(&doc, o, "night_only"), false) ? 1 : 0;
+        r.min_dist        = json::as_f32(&doc, json::obj_get(&doc, o, "min_dist"), 0.0f);
+        r.weight          = json::as_f32(&doc, json::obj_get(&doc, o, "weight"), 1.0f);
+        r.cooldown_sec    = json::as_f32(&doc, json::obj_get(&doc, o, "cooldown_sec"), 60.0f);
+        if (r.id != 0)
+        {
+            director_add_event(d, &r);
+        }
+    }
+
+    json::free(&doc);
+    return true;
+}
+
+//# Load director definitions from a JSON file on FPFS.
+bool director_defs_load_json_fpfs(kit_director_t *d, u8 *fpfs_path)
+{
+    if (!d || !fpfs_path || fpfs_path[0] == 0)
+    {
+        return false;
+    }
+    fpfs_dirent_t ent;
+    if (c::fpfs_resolve_path(fpfs_path, 0, 0, (u8 *)&ent) < 0 || (ent.flags & FPFS_FLAG_DIR) != 0 || ent.size == 0)
+    {
+        return false;
+    }
+    u8 *buf = (u8 *)c::malloc((u64)ent.size + 1);
+    if (!buf)
+    {
+        return false;
+    }
+    i32 n = c::fpfs_read((u8 *)&ent, buf, ent.size);
+    if (n <= 0)
+    {
+        c::free(buf);
+        return false;
+    }
+    buf[n] = 0;
+    bool ok = director_defs_deserialize_json(d, buf, (u32)n);
+    c::free(buf);
+    return ok;
 }
 
 } // namespace sea

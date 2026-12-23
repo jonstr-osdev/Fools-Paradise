@@ -1,0 +1,1233 @@
+/*************************************************************************************//*
+/
+/  Sea 3D Layer 1 Fluid & Water System (sea::water)
+/   - Canonical, genre-agnostic fluid & water simulation/rendering layer for JonOS Sea 3D
+/   - Works identically across CPU-SW (PSX-Flat, Classic-Lit, Shadowed, Full-PBR + GI)
+/     and Intel Gen9 HD 520 RCS0/EU + SIM-3D backends with ZERO ABI changes
+/
+/  Mental Model:
+/   1. Single Source of Truth (water_sys_t):
+/      - Combines an optional global/biome water table (table_enabled, table_y,
+/        table_biome_mask) with up to SEA_WATER_MAX_VOLUMES (32) bounded local fluid
+/        volumes (water_vol_t: global XZ AABB, surface_y, bottom_y, current flow,
+/        shallow/deep/foam/fog colors, wave params, UV scroll speed, roughness, opacity).
+/      - Local volumes take precedence over the global water table when overlapping.
+/      - O(1) water_sample_at() feeds rendering, terrain wet-shore tinting, rebase-aware
+/        player wading/swimming physics, underwater camera fog, and splash particles.
+/   2. Clipped Chunk Water Meshes & Depth-Graded Vertex Alpha:
+/      - water_build_chunk_mesh() evaluates terrain heights across a (grid_res x grid_res)
+/        grid and emits triangles ONLY for cells where at least one corner dips below
+/        surface_y + 0.08m. Completely dry chunks return NULL (0 tris, 0 heap cost!).
+/      - Continuous world-space UVs (wx * uv_scale, wz * uv_scale) tile seamlessly across
+/        chunk boundaries with zero seams.
+/      - Each triangle packs depth-graded tint + opacity into tri.color (0xAARRGGBB):
+/        crisp shore foam where depth < 0.14m, smooth shallow-to-deep color and alpha
+/        ramp (opacity_min -> opacity_max) into deeper channels.
+/   3. Live Animation (Zero-Overhead UV Scroll + Shoreline-Damped Ripples):
+/      - water_update_time() scrolls entity uv_off_u/v every frame via entity_set_uv_xform
+/        (GPU VS UBO uv_xform[4] + CPU-SW submission UV transform -> zero VBO re-upload!).
+/      - water_animate_mesh() applies lightweight, zero-alloc in-place sine ripples to
+/        water mesh vertices, smoothly damped to 0 at shoreline triangles so edges stay
+/        pinned tightly against mud banks.
+/   4. Rebase-Aware Physics, Underwater Fog & Splashes:
+/      - water_bind_physics() hooks phys_set_water_query() so player_move() handles dry
+/        (0% change), wading (drag + current), and swimming (buoyancy + dive/surface).
+/      - water_apply_underwater_fog() overrides renderer_t fog cleanly while cam->pos.y
+/        is below surface_y and restores exact world fog upon surfacing.
+/      - water_emit_splash() spawns pool_t-backed water droplets and foam ripples.
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_SEA_WATER
+#define MOSL_SEA_WATER
+
+#include "/lib/c/all.mosl"
+#include "/lib/math.mosl"
+#include "/lib/gfx/color.mosl"
+#include "/lib/sea/particles.mosl"
+#include "/lib/sea/biomes.mosl"
+
+#define SEA_WATER_MAX_VOLUMES   32
+#define SEA_WATER_MAX_TRACKED   64
+
+#define SEA_FLUID_WATER         0
+#define SEA_FLUID_CREEK         1
+#define SEA_FLUID_SWAMP         2
+#define SEA_FLUID_ANOMALY       3
+
+namespace sea
+{
+
+struct water_vol_t
+{
+    u8  active;
+    u8  fluid_kind;
+    u8  opacity_min;
+    u8  opacity_max;
+    f32 min_x;
+    f32 min_z;
+    f32 max_x;
+    f32 max_z;
+    f32 surface_y;
+    f32 bottom_y;
+    f32 flow_x;
+    f32 flow_z;
+    u32 shallow_col;
+    u32 deep_col;
+    u32 foam_col;
+    u32 fog_col;
+    f32 fog_start;
+    f32 fog_end;
+    f32 wave_amp;
+    f32 wave_freq;
+    f32 uv_scroll_u;
+    f32 uv_scroll_v;
+    f32 roughness;
+    f32 specular;
+    f32 drag;
+    f32 buoyancy;
+    u64 tex_h;
+};
+
+struct water_sample_t
+{
+    bool has_water;
+    u8   fluid_kind;
+    u8   _spad[2];
+    i32  vol_idx;
+    f32  surface_y;
+    f32  bed_y;
+    f32  depth;
+    f32  flow_x;
+    f32  flow_z;
+    f32  drag;
+    f32  buoyancy;
+    u32  fog_col;
+    f32  fog_start;
+    f32  fog_end;
+};
+
+struct water_tracked_t
+{
+    u8  active;
+    u8  animate_waves;
+    u8  _tpad[2];
+    i32 cx;
+    i32 cz;
+    i32 vol_idx;
+    u64 ent_h;
+    u64 mesh_h;
+    f32 base_y;
+    f32 wx0;
+    f32 wz0;
+    f32 uv_scroll_u;
+    f32 uv_scroll_v;
+    f32 wave_amp;
+    f32 wave_freq;
+};
+
+struct water_fog_saved_t
+{
+    u8  saved;
+    u8  prev_enabled;
+    u8  _fpad[2];
+    u32 prev_color;
+    f32 prev_start;
+    f32 prev_end;
+};
+
+struct water_sys_t
+{
+    u8                table_enabled;
+    u8                table_fluid_kind;
+    u8                table_opacity_min;
+    u8                table_opacity_max;
+    u32               table_biome_mask;
+    f32               table_y;
+    f32               table_flow_x;
+    f32               table_flow_z;
+    u32               table_shallow_col;
+    u32               table_deep_col;
+    u32               table_foam_col;
+    u32               table_fog_col;
+    f32               table_fog_start;
+    f32               table_fog_end;
+    f32               table_wave_amp;
+    f32               table_wave_freq;
+    f32               table_uv_scroll_u;
+    f32               table_uv_scroll_v;
+    f32               table_roughness;
+    f32               table_specular;
+    f32               table_drag;
+    f32               table_buoyancy;
+    u64               table_tex_h;
+    water_vol_t       volumes[SEA_WATER_MAX_VOLUMES];
+    u32               volume_count;
+    water_tracked_t   tracked[SEA_WATER_MAX_TRACKED];
+    f32               time_s;
+    f32               wave_accum_s;
+    terrain_t        *bound_terrain;
+    biome_world_t    *bound_biomes;
+    chunk_mgr_t      *bound_chunks;
+    water_fog_saved_t fog_state;
+};
+
+/* ---- Lifecycle & Configuration ---- */
+
+//# Build a clean default water_vol_t preset for a fluid kind (WATER / CREEK / SWAMP / ANOMALY).
+water_vol_t water_vol_default(u8 fluid_kind = SEA_FLUID_WATER)
+{
+    water_vol_t v;
+    c::memset((u8 *)&v, 0, sizeof(water_vol_t));
+    v.active      = 1;
+    v.fluid_kind  = fluid_kind;
+    v.opacity_min = 124;
+    v.opacity_max = 224;
+    v.surface_y   = 0.0f;
+    v.bottom_y    = -4.0f;
+    v.flow_x      = 0.35f;
+    v.flow_z      = 0.15f;
+    v.shallow_col = gfx_rgb(104, 152, 166);
+    v.deep_col    = gfx_rgb(38, 72, 94);
+    v.foam_col    = gfx_rgb(206, 224, 232);
+    v.fog_col     = gfx_rgb(34, 66, 82);
+    v.fog_start   = 0.5f;
+    v.fog_end     = 14.0f;
+    v.wave_amp    = 0.025f;
+    v.wave_freq   = 1.65f;
+    v.uv_scroll_u = 0.075f;
+    v.uv_scroll_v = 0.040f;
+    v.roughness   = 0.14f;
+    v.specular    = 0.65f;
+    v.drag        = 0.42f;
+    v.buoyancy    = 1.0f;
+
+    if (fluid_kind == SEA_FLUID_CREEK)
+    {
+        v.shallow_col = gfx_rgb(98, 134, 128);
+        v.deep_col    = gfx_rgb(44, 68, 70);
+        v.foam_col    = gfx_rgb(198, 214, 206);
+        v.fog_col     = gfx_rgb(38, 58, 56);
+        v.fog_end     = 11.0f;
+        v.flow_x      = 0.45f;
+        v.flow_z      = 0.22f;
+        v.uv_scroll_u = 0.085f;
+        v.uv_scroll_v = 0.045f;
+    }
+    else if (fluid_kind == SEA_FLUID_SWAMP)
+    {
+        v.opacity_min = 148;
+        v.opacity_max = 238;
+        v.shallow_col = gfx_rgb(82, 102, 74);
+        v.deep_col    = gfx_rgb(38, 50, 36);
+        v.foam_col    = gfx_rgb(154, 168, 138);
+        v.fog_col     = gfx_rgb(34, 44, 30);
+        v.fog_end     = 8.0f;
+        v.flow_x      = 0.10f;
+        v.flow_z      = 0.05f;
+        v.wave_amp    = 0.015f;
+        v.uv_scroll_u = 0.025f;
+        v.uv_scroll_v = 0.015f;
+        v.roughness   = 0.24f;
+        v.drag        = 0.48f;
+    }
+    else if (fluid_kind == SEA_FLUID_ANOMALY)
+    {
+        v.opacity_min = 132;
+        v.opacity_max = 230;
+        v.shallow_col = gfx_rgb(138, 118, 184);
+        v.deep_col    = gfx_rgb(56, 42, 92);
+        v.foam_col    = gfx_rgb(220, 208, 246);
+        v.fog_col     = gfx_rgb(54, 38, 86);
+        v.fog_end     = 12.0f;
+        v.wave_amp    = 0.035f;
+        v.wave_freq   = 2.1f;
+        v.uv_scroll_u = 0.06f;
+        v.uv_scroll_v = -0.05f;
+        v.roughness   = 0.12f;
+        v.specular    = 0.80f;
+    }
+    return v;
+}
+
+//# Initialize a Layer 1 fluid system with clean creek/water table defaults (table disabled until configured).
+void water_init(water_sys_t *ws)
+{
+    if (!ws)
+    {
+        return;
+    }
+    c::memset((u8 *)ws, 0, sizeof(water_sys_t));
+    water_vol_t def = water_vol_default(SEA_FLUID_WATER);
+    ws->table_enabled     = 0;
+    ws->table_fluid_kind  = def.fluid_kind;
+    ws->table_opacity_min = def.opacity_min;
+    ws->table_opacity_max = def.opacity_max;
+    ws->table_biome_mask  = 0;
+    ws->table_y           = 0.0f;
+    ws->table_flow_x      = def.flow_x;
+    ws->table_flow_z      = def.flow_z;
+    ws->table_shallow_col = def.shallow_col;
+    ws->table_deep_col    = def.deep_col;
+    ws->table_foam_col    = def.foam_col;
+    ws->table_fog_col     = def.fog_col;
+    ws->table_fog_start   = def.fog_start;
+    ws->table_fog_end     = def.fog_end;
+    ws->table_wave_amp    = def.wave_amp;
+    ws->table_wave_freq   = def.wave_freq;
+    ws->table_uv_scroll_u = def.uv_scroll_u;
+    ws->table_uv_scroll_v = def.uv_scroll_v;
+    ws->table_roughness   = def.roughness;
+    ws->table_specular    = def.specular;
+    ws->table_drag        = def.drag;
+    ws->table_buoyancy    = def.buoyancy;
+    ws->table_tex_h       = 0;
+}
+
+//# Reset fluid system volumes, tracked entity slots, and fog state cleanly (0 heap owned).
+void water_shutdown(water_sys_t *ws)
+{
+    if (!ws)
+    {
+        return;
+    }
+    c::memset((u8 *)ws, 0, sizeof(water_sys_t));
+}
+
+//# Configure the global or biome-filtered water table (biome_mask == 0 applies to all biomes).
+void water_set_table(water_sys_t *ws, bool enabled, f32 surface_y,
+                     u32 biome_mask = 0, u8 fluid_kind = SEA_FLUID_WATER, u64 tex_h = 0)
+{
+    if (!ws)
+    {
+        return;
+    }
+    water_vol_t def = water_vol_default(fluid_kind);
+    ws->table_enabled     = enabled ? 1 : 0;
+    ws->table_y           = surface_y;
+    ws->table_biome_mask  = biome_mask;
+    ws->table_fluid_kind  = fluid_kind;
+    ws->table_opacity_min = def.opacity_min;
+    ws->table_opacity_max = def.opacity_max;
+    ws->table_flow_x      = def.flow_x;
+    ws->table_flow_z      = def.flow_z;
+    ws->table_shallow_col = def.shallow_col;
+    ws->table_deep_col    = def.deep_col;
+    ws->table_foam_col    = def.foam_col;
+    ws->table_fog_col     = def.fog_col;
+    ws->table_fog_start   = def.fog_start;
+    ws->table_fog_end     = def.fog_end;
+    ws->table_wave_amp    = def.wave_amp;
+    ws->table_wave_freq   = def.wave_freq;
+    ws->table_uv_scroll_u = def.uv_scroll_u;
+    ws->table_uv_scroll_v = def.uv_scroll_v;
+    ws->table_roughness   = def.roughness;
+    ws->table_specular    = def.specular;
+    ws->table_drag        = def.drag;
+    ws->table_buoyancy    = def.buoyancy;
+    ws->table_tex_h       = tex_h;
+}
+
+//# Add a bounded local fluid volume (global XZ AABB); returns slot index [0..31] or -1 if full.
+i32 water_add_volume(water_sys_t *ws, water_vol_t *vol)
+{
+    if (!ws || !vol)
+    {
+        return -1;
+    }
+    for (i32 i = 0; i < SEA_WATER_MAX_VOLUMES; i++)
+    {
+        if (ws->volumes[i].active == 0)
+        {
+            ws->volumes[i]        = *vol;
+            ws->volumes[i].active = 1;
+            if (ws->volumes[i].min_x > ws->volumes[i].max_x)
+            {
+                f32 t = ws->volumes[i].min_x;
+                ws->volumes[i].min_x = ws->volumes[i].max_x;
+                ws->volumes[i].max_x = t;
+            }
+            if (ws->volumes[i].min_z > ws->volumes[i].max_z)
+            {
+                f32 t = ws->volumes[i].min_z;
+                ws->volumes[i].min_z = ws->volumes[i].max_z;
+                ws->volumes[i].max_z = t;
+            }
+            if (ws->volumes[i].opacity_min < 16)
+            {
+                ws->volumes[i].opacity_min = 124;
+            }
+            if (ws->volumes[i].opacity_max < ws->volumes[i].opacity_min)
+            {
+                ws->volumes[i].opacity_max = 224;
+            }
+            ws->volume_count++;
+            return i;
+        }
+    }
+    return -1;
+}
+
+//# Remove a previously added local fluid volume cleanly.
+bool water_remove_volume(water_sys_t *ws, i32 idx)
+{
+    if (!ws || idx < 0 || idx >= SEA_WATER_MAX_VOLUMES || ws->volumes[idx].active == 0)
+    {
+        return false;
+    }
+    ws->volumes[idx].active = 0;
+    if (ws->volume_count > 0)
+    {
+        ws->volume_count--;
+    }
+    return true;
+}
+
+/* ---- O(1) Single-Source Fluid Query ---- */
+
+bool _water_table_matches_biome(water_sys_t *ws, biome_world_t *bw, f32 wx, f32 wz)
+{
+    if (!ws || ws->table_enabled == 0)
+    {
+        return false;
+    }
+    if (ws->table_biome_mask == 0 || !bw)
+    {
+        return true;
+    }
+    biome_sample_t bs;
+    biomes_sample(bw, wx, wz, &bs);
+    u32 pbit = (u32)1 << (bs.primary_id & 31);
+    if ((ws->table_biome_mask & pbit) != 0)
+    {
+        return true;
+    }
+    if (bs.blend_t > 0.12f)
+    {
+        u32 sbit = (u32)1 << (bs.secondary_id & 31);
+        if ((ws->table_biome_mask & sbit) != 0)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+//# Sample fluid presence, surface elevation, riverbed depth, current, and fog at global (wx, wz).
+//# Local fluid volumes take precedence over the global/biome water table.
+bool water_sample_at(water_sys_t *ws, terrain_t *ter, f32 wx, f32 wz,
+                     water_sample_t *out, biome_world_t *bw = (biome_world_t *)(0))
+{
+    if (out)
+    {
+        c::memset((u8 *)out, 0, sizeof(water_sample_t));
+        out->vol_idx = -1;
+    }
+    if (!ws)
+    {
+        return false;
+    }
+
+    biome_world_t *use_bw = bw ? bw : ws->bound_biomes;
+    terrain_t     *use_tr = ter ? ter : ws->bound_terrain;
+
+    /* 1. Check bounded local fluid volumes first (highest matching surface_y wins) */
+    i32 best_vol = -1;
+    f32 best_sy  = -1.0e9f;
+    if (ws->volume_count > 0)
+    {
+        for (i32 i = 0; i < SEA_WATER_MAX_VOLUMES; i++)
+        {
+            water_vol_t *v = &ws->volumes[i];
+            if (v->active == 0)
+            {
+                continue;
+            }
+            if (wx >= v->min_x && wx <= v->max_x && wz >= v->min_z && wz <= v->max_z)
+            {
+                if (best_vol < 0 || v->surface_y > best_sy)
+                {
+                    best_vol = i;
+                    best_sy  = v->surface_y;
+                }
+            }
+        }
+    }
+
+    if (best_vol >= 0)
+    {
+        water_vol_t *v = &ws->volumes[best_vol];
+        f32 bed_y = v->bottom_y;
+        if (use_tr)
+        {
+            f32 th = terrain_height_at(use_tr, wx, wz);
+            if (th > bed_y)
+            {
+                bed_y = th;
+            }
+        }
+        f32 depth = v->surface_y - bed_y;
+        if (depth <= 0.0f)
+        {
+            return false;
+        }
+        if (out)
+        {
+            out->has_water  = true;
+            out->fluid_kind = v->fluid_kind;
+            out->vol_idx    = best_vol;
+            out->surface_y  = v->surface_y;
+            out->bed_y      = bed_y;
+            out->depth      = depth;
+            out->flow_x     = v->flow_x;
+            out->flow_z     = v->flow_z;
+            out->drag       = v->drag;
+            out->buoyancy   = v->buoyancy;
+            out->fog_col    = v->fog_col;
+            out->fog_start  = v->fog_start;
+            out->fog_end    = v->fog_end;
+        }
+        return true;
+    }
+
+    /* 2. Fall back to global / biome-filtered water table */
+    if (!_water_table_matches_biome(ws, use_bw, wx, wz))
+    {
+        return false;
+    }
+
+    f32 bed_y = use_tr ? terrain_height_at(use_tr, wx, wz) : (ws->table_y - 1.0f);
+    f32 depth = ws->table_y - bed_y;
+    if (depth <= 0.0f)
+    {
+        return false;
+    }
+
+    if (out)
+    {
+        out->has_water  = true;
+        out->fluid_kind = ws->table_fluid_kind;
+        out->vol_idx    = -1;
+        out->surface_y  = ws->table_y;
+        out->bed_y      = bed_y;
+        out->depth      = depth;
+        out->flow_x     = ws->table_flow_x;
+        out->flow_z     = ws->table_flow_z;
+        out->drag       = ws->table_drag;
+        out->buoyancy   = ws->table_buoyancy;
+        out->fog_col    = ws->table_fog_col;
+        out->fog_start  = ws->table_fog_start;
+        out->fog_end    = ws->table_fog_end;
+    }
+    return true;
+}
+
+/* ---- Clipped Chunk Water Mesh Builder & Shoreline-Damped Wave Animator ---- */
+
+u32 _water_depth_color(f32 avg_depth, u32 shallow_col, u32 deep_col, u32 foam_col,
+                       u8 op_min, u8 op_max)
+{
+    f32 d = (avg_depth > 0.0f) ? avg_depth : 0.0f;
+    u32 rgb = shallow_col;
+    u32 a8  = (u32)op_min;
+
+    if (d < 0.14f)
+    {
+        f32 ft = 1.0f - clamp_f32(d / 0.14f, 0.0f, 1.0f);
+        rgb = gfx_color_lerp_256(shallow_col, foam_col, (u32)(ft * 200.0f));
+        a8  = (u32)op_min;
+    }
+    else
+    {
+        f32 dt = clamp_f32((d - 0.14f) / 1.15f, 0.0f, 1.0f);
+        rgb = gfx_color_lerp_256(shallow_col, deep_col, (u32)(dt * 256.0f));
+        a8  = (u32)((f32)op_min + (f32)(op_max - op_min) * dt + 0.5f);
+    }
+
+    if (a8 < 16)
+    {
+        a8 = 16;
+    }
+    if (a8 > 255)
+    {
+        a8 = 255;
+    }
+    return (a8 << 24) | (rgb & 0x00FFFFFF);
+}
+
+//# Build a clipped, continuous-UV, depth-graded water mesh for chunk (cx, cz).
+//# Emits triangles ONLY for cells where at least one corner dips below surface_y + 0.08m.
+//# Returns NULL on completely dry chunks (zero wasted memory or draw calls!).
+mesh_t *water_build_chunk_mesh(water_sys_t *ws, terrain_t *ter, i32 cx, i32 cz,
+                               i32 grid_res = 8, f32 uv_scale = 0.25f,
+                               biome_world_t *bw = (biome_world_t *)(0))
+{
+    if (!ws || !ter)
+    {
+        return (mesh_t *)(0);
+    }
+    if (grid_res < 1)
+    {
+        grid_res = 8;
+    }
+    if (grid_res > 32)
+    {
+        grid_res = 32;
+    }
+
+    biome_world_t *use_bw = bw ? bw : ws->bound_biomes;
+    f32 csz  = ter->chunk_size;
+    f32 step = csz / (f32)grid_res;
+    f32 wx0  = (f32)cx * csz;
+    f32 wz0  = (f32)cz * csz;
+
+    /* Fast skip if table is disabled and no local volume overlaps this chunk AABB */
+    bool any_local = false;
+    if (ws->volume_count > 0)
+    {
+        f32 wx1 = wx0 + csz;
+        f32 wz1 = wz0 + csz;
+        for (i32 vi = 0; vi < SEA_WATER_MAX_VOLUMES; vi++)
+        {
+            water_vol_t *v = &ws->volumes[vi];
+            if (v->active != 0 &&
+                v->max_x >= wx0 && v->min_x <= wx1 &&
+                v->max_z >= wz0 && v->min_z <= wz1)
+            {
+                any_local = true;
+                break;
+            }
+        }
+    }
+    if (ws->table_enabled == 0 && !any_local)
+    {
+        return (mesh_t *)(0);
+    }
+
+    i32 row_w = grid_res + 1;
+    f32 *heights = (f32 *)c::malloc((u64)(row_w * row_w) * 4);
+    if (!heights)
+    {
+        return (mesh_t *)(0);
+    }
+
+    for (i32 gz = 0; gz <= grid_res; gz++)
+    {
+        f32 wz = wz0 + (f32)gz * step;
+        for (i32 gx = 0; gx <= grid_res; gx++)
+        {
+            f32 wx = wx0 + (f32)gx * step;
+            heights[gz * row_w + gx] = terrain_height_at(ter, wx, wz);
+        }
+    }
+
+    /* Pass 1: count submerged cells so completely dry chunks allocate ZERO mesh memory */
+    u32 wet_cells = 0;
+    for (i32 gz = 0; gz < grid_res; gz++)
+    {
+        f32 cwz = wz0 + ((f32)gz + 0.5f) * step;
+        for (i32 gx = 0; gx < grid_res; gx++)
+        {
+            f32 cwx = wx0 + ((f32)gx + 0.5f) * step;
+
+            f32 surf_y = ws->table_y;
+            bool cell_active = false;
+            if (any_local)
+            {
+                for (i32 vi = 0; vi < SEA_WATER_MAX_VOLUMES; vi++)
+                {
+                    water_vol_t *v = &ws->volumes[vi];
+                    if (v->active != 0 && cwx >= v->min_x && cwx <= v->max_x &&
+                        cwz >= v->min_z && cwz <= v->max_z)
+                    {
+                        if (!cell_active || v->surface_y > surf_y)
+                        {
+                            surf_y      = v->surface_y;
+                            cell_active = true;
+                        }
+                    }
+                }
+            }
+            if (!cell_active && _water_table_matches_biome(ws, use_bw, cwx, cwz))
+            {
+                surf_y      = ws->table_y;
+                cell_active = true;
+            }
+            if (!cell_active)
+            {
+                continue;
+            }
+
+            f32 h00 = heights[gz * row_w + gx];
+            f32 h10 = heights[gz * row_w + (gx + 1)];
+            f32 h01 = heights[(gz + 1) * row_w + gx];
+            f32 h11 = heights[(gz + 1) * row_w + (gx + 1)];
+            f32 hmin = min_f32(min_f32(h00, h10), min_f32(h01, h11));
+            if (hmin < surf_y + 0.08f)
+            {
+                wet_cells++;
+            }
+        }
+    }
+
+    if (wet_cells == 0)
+    {
+        c::free((u8 *)heights);
+        return (mesh_t *)(0);
+    }
+
+    mesh_t *m = mesh_new(wet_cells * 2);
+    if (!m)
+    {
+        c::free((u8 *)heights);
+        return (mesh_t *)(0);
+    }
+
+    /* Pass 2: emit continuous-UV, depth-graded triangles for submerged cells */
+    for (i32 gz = 0; gz < grid_res; gz++)
+    {
+        f32 lz0 = (f32)gz * step;
+        f32 lz1 = lz0 + step;
+        f32 cwz = wz0 + lz0 + step * 0.5f;
+        f32 v0  = (wz0 + lz0) * uv_scale;
+        f32 v1  = (wz0 + lz1) * uv_scale;
+
+        for (i32 gx = 0; gx < grid_res; gx++)
+        {
+            f32 lx0 = (f32)gx * step;
+            f32 lx1 = lx0 + step;
+            f32 cwx = wx0 + lx0 + step * 0.5f;
+            f32 u0  = (wx0 + lx0) * uv_scale;
+            f32 u1  = (wx0 + lx1) * uv_scale;
+
+            f32 surf_y      = ws->table_y;
+            u32 shallow_col = ws->table_shallow_col;
+            u32 deep_col    = ws->table_deep_col;
+            u32 foam_col    = ws->table_foam_col;
+            u8  op_min      = ws->table_opacity_min;
+            u8  op_max      = ws->table_opacity_max;
+            bool cell_active = false;
+
+            if (any_local)
+            {
+                i32 best_vi = -1;
+                for (i32 vi = 0; vi < SEA_WATER_MAX_VOLUMES; vi++)
+                {
+                    water_vol_t *v = &ws->volumes[vi];
+                    if (v->active != 0 && cwx >= v->min_x && cwx <= v->max_x &&
+                        cwz >= v->min_z && cwz <= v->max_z)
+                    {
+                        if (best_vi < 0 || v->surface_y > surf_y)
+                        {
+                            best_vi = vi;
+                            surf_y  = v->surface_y;
+                        }
+                    }
+                }
+                if (best_vi >= 0)
+                {
+                    water_vol_t *v = &ws->volumes[best_vi];
+                    shallow_col = v->shallow_col;
+                    deep_col    = v->deep_col;
+                    foam_col    = v->foam_col;
+                    op_min      = v->opacity_min;
+                    op_max      = v->opacity_max;
+                    cell_active = true;
+                }
+            }
+            if (!cell_active && _water_table_matches_biome(ws, use_bw, cwx, cwz))
+            {
+                cell_active = true;
+            }
+            if (!cell_active)
+            {
+                continue;
+            }
+
+            f32 h00 = heights[gz * row_w + gx];
+            f32 h10 = heights[gz * row_w + (gx + 1)];
+            f32 h01 = heights[(gz + 1) * row_w + gx];
+            f32 h11 = heights[(gz + 1) * row_w + (gx + 1)];
+            f32 hmin = min_f32(min_f32(h00, h10), min_f32(h01, h11));
+            if (hmin >= surf_y + 0.08f)
+            {
+                continue;
+            }
+
+            vec3_f32_t p00 = vec3_f32(lx0, surf_y, lz0);
+            vec3_f32_t p10 = vec3_f32(lx1, surf_y, lz0);
+            vec3_f32_t p01 = vec3_f32(lx0, surf_y, lz1);
+            vec3_f32_t p11 = vec3_f32(lx1, surf_y, lz1);
+
+            /* Depth-graded per-triangle 0xAARRGGBB color (foam near bank, deep tint in channel) */
+            f32 d_a = max_f32(0.0f, surf_y - (h01 + h11 + h10) * 0.3333333f);
+            f32 d_b = max_f32(0.0f, surf_y - (h01 + h10 + h00) * 0.3333333f);
+            u32 col_a = _water_depth_color(d_a, shallow_col, deep_col, foam_col, op_min, op_max);
+            u32 col_b = _water_depth_color(d_b, shallow_col, deep_col, foam_col, op_min, op_max);
+
+            mesh_push_tri_col(m, p01, p11, p10, vec2_f32(u0, v1), vec2_f32(u1, v1), vec2_f32(u1, v0), col_a);
+            mesh_push_tri_col(m, p01, p10, p00, vec2_f32(u0, v1), vec2_f32(u1, v0), vec2_f32(u0, v0), col_b);
+        }
+    }
+
+    c::free((u8 *)heights);
+    mesh_ensure_ext(m);
+    return m;
+}
+
+//# Apply lightweight, zero-alloc shoreline-damped sine ripples in-place to a chunk water mesh.
+//# Triangles with low shoreline alpha (<= shallow_thresh) stay pinned to base_y so edges never tear.
+void water_animate_mesh(mesh_t *m, f32 base_y, f32 wx0, f32 wz0, f32 time_s, f32 amp, f32 freq)
+{
+    if (!m || !m->tris || m->tri_count == 0 || amp <= 0.0001f)
+    {
+        return;
+    }
+
+    f32 k1 = freq * 0.55f;
+    f32 k2 = freq * 0.38f;
+    f32 ph1 = time_s * freq * 1.4f;
+    f32 ph2 = time_s * freq * 0.95f;
+    bool modified = false;
+
+    for (u32 i = 0; i < m->tri_count; i++)
+    {
+        tri_t *tr = &m->tris[i];
+        u32 a8 = (tr->color >> 24) & 0xFF;
+        f32 damp = clamp_f32(((f32)a8 - 134.0f) / 64.0f, 0.0f, 1.0f);
+        if (damp <= 0.001f)
+        {
+            tr->p0.y = base_y;
+            tr->p1.y = base_y;
+            tr->p2.y = base_y;
+            continue;
+        }
+
+        f32 aeff = amp * damp;
+
+        f32 x0 = wx0 + tr->p0.x; f32 z0 = wz0 + tr->p0.z;
+        f32 x1 = wx0 + tr->p1.x; f32 z1 = wz0 + tr->p1.z;
+        f32 x2 = wx0 + tr->p2.x; f32 z2 = wz0 + tr->p2.z;
+
+        f32 w0 = (sin_f32(x0 * k1 + ph1) * 0.6f + cos_f32(z0 * k2 - ph2) * 0.4f) * aeff;
+        f32 w1 = (sin_f32(x1 * k1 + ph1) * 0.6f + cos_f32(z1 * k2 - ph2) * 0.4f) * aeff;
+        f32 w2 = (sin_f32(x2 * k1 + ph1) * 0.6f + cos_f32(z2 * k2 - ph2) * 0.4f) * aeff;
+
+        tr->p0.y = base_y + w0;
+        tr->p1.y = base_y + w1;
+        tr->p2.y = base_y + w2;
+
+        vec3_f32_t e1 = vec3_f32_sub(tr->p1, tr->p0);
+        vec3_f32_t e2 = vec3_f32_sub(tr->p2, tr->p0);
+        vec3_f32_t n  = vec3_f32_cross(e1, e2);
+        f32 nlen = vec3_f32_length(n);
+        if (nlen > EPSILON_F32)
+        {
+            tr->n = vec3_f32_mul_scalar(n, 1.0f / nlen);
+        }
+        modified = true;
+    }
+
+    if (modified)
+    {
+        mesh_bump_version(m);
+        m->bounds.min.y = base_y - amp;
+        m->bounds.max.y = base_y + amp;
+    }
+}
+
+//# Track an existing water entity + mesh inside water_sys_t for automatic live UV scroll and wave updates.
+bool water_track_entity(water_sys_t *ws, i32 cx, i32 cz, u64 ent_h, u64 mesh_h,
+                        f32 base_y, f32 wx0, f32 wz0,
+                        f32 uv_scroll_u, f32 uv_scroll_v,
+                        f32 wave_amp = 0.025f, f32 wave_freq = 1.65f,
+                        bool animate_waves = true, i32 vol_idx = -1)
+{
+    if (!ws || ent_h == 0)
+    {
+        return false;
+    }
+    i32 slot = -1;
+    for (i32 i = 0; i < SEA_WATER_MAX_TRACKED; i++)
+    {
+        if (ws->tracked[i].active != 0 &&
+            (ws->tracked[i].ent_h == ent_h ||
+             (vol_idx < 0 && ws->tracked[i].vol_idx < 0 &&
+              ws->tracked[i].cx == cx && ws->tracked[i].cz == cz)))
+        {
+            slot = i;
+            break;
+        }
+        if (ws->tracked[i].active == 0 && slot < 0)
+        {
+            slot = i;
+        }
+    }
+    if (slot < 0)
+    {
+        return false;
+    }
+    water_tracked_t *tr = &ws->tracked[slot];
+    tr->active        = 1;
+    tr->animate_waves = animate_waves ? 1 : 0;
+    tr->cx            = cx;
+    tr->cz            = cz;
+    tr->vol_idx       = vol_idx;
+    tr->ent_h         = ent_h;
+    tr->mesh_h        = mesh_h;
+    tr->base_y        = base_y;
+    tr->wx0           = wx0;
+    tr->wz0           = wz0;
+    tr->uv_scroll_u   = uv_scroll_u;
+    tr->uv_scroll_v   = uv_scroll_v;
+    tr->wave_amp      = wave_amp;
+    tr->wave_freq     = wave_freq;
+    return true;
+}
+
+//# Build, register, spawn, and track a chunk water mesh onto chunk_slot_t (auto-freed on chunk unload!).
+//# Returns spawned water entity handle or 0 when chunk (cx, cz) has zero submerged cells.
+u64 water_spawn_chunk(water_sys_t *ws, world_t *w, chunk_mgr_t *cm, chunk_slot_t *slot,
+                      terrain_t *ter, i32 cx, i32 cz,
+                      i32 grid_res = 8, f32 uv_scale = 0.25f,
+                      bool animate_waves = true, biome_world_t *bw = (biome_world_t *)(0))
+{
+    if (!ws || !w || !w->assets || !cm || !slot || !ter)
+    {
+        return 0;
+    }
+
+    mesh_t *wm = water_build_chunk_mesh(ws, ter, cx, cz, grid_res, uv_scale, bw);
+    if (!wm)
+    {
+        return 0;
+    }
+
+    u8 mname[48];
+    c::snprintf(&mname[0], 48, "wchunk_%d_%d", (i64)cx, (i64)cz);
+    u64 mh = assets_push_mesh(w->assets, &mname[0], wm);
+    if (mh == 0)
+    {
+        mesh_free(wm);
+        return 0;
+    }
+
+    f32 wx0 = (f32)cx * ter->chunk_size;
+    f32 wz0 = (f32)cz * ter->chunk_size;
+    f32 wx1 = wx0 + ter->chunk_size;
+    f32 wz1 = wz0 + ter->chunk_size;
+
+    u64 use_tex    = ws->table_tex_h;
+    f32 use_base_y = ws->table_y;
+    f32 use_su     = ws->table_uv_scroll_u;
+    f32 use_sv     = ws->table_uv_scroll_v;
+    f32 use_wamp   = ws->table_wave_amp;
+    f32 use_wfreq  = ws->table_wave_freq;
+    f32 use_rough  = ws->table_roughness;
+    f32 use_spec   = ws->table_specular;
+    i32 use_vidx   = -1;
+
+    if (ws->table_enabled == 0 && ws->volume_count > 0)
+    {
+        for (i32 vi = 0; vi < SEA_WATER_MAX_VOLUMES; vi++)
+        {
+            water_vol_t *v = &ws->volumes[vi];
+            if (v->active != 0 && v->max_x >= wx0 && v->min_x <= wx1 &&
+                v->max_z >= wz0 && v->min_z <= wz1)
+            {
+                use_tex    = v->tex_h;
+                use_base_y = v->surface_y;
+                use_su     = v->uv_scroll_u;
+                use_sv     = v->uv_scroll_v;
+                use_wamp   = v->wave_amp;
+                use_wfreq  = v->wave_freq;
+                use_rough  = v->roughness;
+                use_spec   = v->specular;
+                use_vidx   = vi;
+                break;
+            }
+        }
+    }
+
+    vec3_f32_t gpos = vec3_f32(wx0, 0.0f, wz0);
+    vec3_f32_t lpos = chunks_global_to_local(cm, gpos);
+
+    u64 eh = spawn_asset(w, mh, use_tex,
+                         lpos, vec3_f32(0.0f, 0.0f, 0.0f),
+                         vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+    if (eh == 0)
+    {
+        assets_unload(w->assets, mh);
+        return 0;
+    }
+
+    entity_t *we = entity_get(w, eh);
+    if (we)
+    {
+        we->blend_mode = SEA_BLEND_ALPHA;
+        we->alpha_255  = 255;
+        we->mat_flags  = we->mat_flags | SEA_MAT_F_DOUBLE_SIDED;
+        we->roughness  = use_rough;
+        we->specular   = use_spec;
+        we->shininess  = 48.0f;
+        we->metallic   = 0.05f;
+        we->flags      = we->flags & (~SEA_ENT_CAST_SHADOW);
+    }
+
+    slot->water_ent_h  = eh;
+    slot->water_mesh_h = mh;
+
+    water_track_entity(ws, cx, cz, eh, mh, use_base_y, wx0, wz0,
+                       use_su, use_sv, use_wamp, use_wfreq,
+                       animate_waves, use_vidx);
+    return eh;
+}
+
+//# Untrack any water entities associated with chunk (cx, cz).
+void water_untrack_chunk(water_sys_t *ws, i32 cx, i32 cz)
+{
+    if (!ws)
+    {
+        return;
+    }
+    for (i32 i = 0; i < SEA_WATER_MAX_TRACKED; i++)
+    {
+        if (ws->tracked[i].active != 0 && ws->tracked[i].cx == cx && ws->tracked[i].cz == cz)
+        {
+            ws->tracked[i].active = 0;
+        }
+    }
+}
+
+//# Selectively rebuild the water mesh & tracked entity for a single loaded chunk slot (live editor edits!).
+u64 water_rebuild_chunk(water_sys_t *ws, world_t *w, chunk_mgr_t *cm,
+                        chunk_slot_t *slot, terrain_t *ter,
+                        i32 grid_res = 8, f32 uv_scale = 0.25f,
+                        bool animate_waves = true, biome_world_t *bw = (biome_world_t *)(0))
+{
+    if (!ws || !w || !cm || !slot || !ter || slot->active == 0)
+    {
+        return 0;
+    }
+    water_untrack_chunk(ws, slot->cx, slot->cz);
+    if (slot->water_ent_h != 0)
+    {
+        despawn(w, slot->water_ent_h);
+        slot->water_ent_h = 0;
+    }
+    if (slot->water_mesh_h != 0 && w->assets)
+    {
+        assets_unload(w->assets, slot->water_mesh_h);
+        slot->water_mesh_h = 0;
+    }
+    return water_spawn_chunk(ws, w, cm, slot, ter, slot->cx, slot->cz,
+                             grid_res, uv_scale, animate_waves, bw);
+}
+
+//# Advance fluid time, scroll UVs on tracked water entities, and optionally tick gentle wave ripples.
+void water_update_time(water_sys_t *ws, world_t *w, f32 dt)
+{
+    if (!ws || !w || dt <= 0.0f)
+    {
+        return;
+    }
+    ws->time_s       = ws->time_s + dt;
+    ws->wave_accum_s = ws->wave_accum_s + dt;
+    bool tick_waves  = (ws->wave_accum_s >= 0.05f);
+    if (tick_waves)
+    {
+        ws->wave_accum_s = 0.0f;
+    }
+
+    for (i32 i = 0; i < SEA_WATER_MAX_TRACKED; i++)
+    {
+        water_tracked_t *tr = &ws->tracked[i];
+        if (tr->active == 0)
+        {
+            continue;
+        }
+        entity_t *e = entity_get(w, tr->ent_h);
+        if (!e)
+        {
+            tr->active = 0;
+            continue;
+        }
+
+        f32 uo = ws->time_s * tr->uv_scroll_u;
+        f32 vo = ws->time_s * tr->uv_scroll_v;
+        uo = uo - floor_f32(uo);
+        vo = vo - floor_f32(vo);
+        entity_set_uv_xform(e, uo, vo, 1.0f, 1.0f);
+
+        if (tick_waves && tr->animate_waves != 0 && tr->wave_amp > 0.0005f)
+        {
+            mesh_t *m = e->mesh;
+            if (e->use_handles != 0 && w->assets && tr->mesh_h != 0)
+            {
+                m = assets_mesh(w->assets, tr->mesh_h);
+            }
+            if (m)
+            {
+                water_animate_mesh(m, tr->base_y, tr->wx0, tr->wz0,
+                                   ws->time_s, tr->wave_amp, tr->wave_freq);
+            }
+        }
+    }
+}
+
+/* ---- Rebase-Aware Fluid Physics Bridge ---- */
+
+void _water_phys_query_cb(u8 *ctx_raw, water_query_t *q)
+{
+    water_sys_t *ws = (water_sys_t *)ctx_raw;
+    if (!ws || !q)
+    {
+        return;
+    }
+    f32 ox = ws->bound_chunks ? ws->bound_chunks->origin_offset.x : 0.0f;
+    f32 oz = ws->bound_chunks ? ws->bound_chunks->origin_offset.z : 0.0f;
+    water_sample_t samp;
+    if (water_sample_at(ws, ws->bound_terrain, q->x + ox, q->z + oz, &samp, ws->bound_biomes))
+    {
+        q->has_water      = 1;
+        q->out_fluid_kind = samp.fluid_kind;
+        q->out_surface_y  = samp.surface_y;
+        q->out_bed_y      = samp.bed_y;
+        q->out_flow_x     = samp.flow_x;
+        q->out_flow_z     = samp.flow_z;
+        q->out_drag       = samp.drag;
+        q->out_buoyancy   = samp.buoyancy;
+        q->out_fog_col    = samp.fog_col;
+        q->out_fog_end    = samp.fog_end;
+    }
+}
+
+//# Bind rebase-aware water_sys_t queries onto sea::phys_world_t (mirroring biomes_bind_physics).
+void water_bind_physics(water_sys_t *ws, terrain_t *ter, biome_world_t *bw,
+                        chunk_mgr_t *cm, phys_world_t *pw)
+{
+    if (!ws || !pw)
+    {
+        return;
+    }
+    ws->bound_terrain = ter;
+    ws->bound_biomes  = bw;
+    ws->bound_chunks  = cm;
+    phys_set_water_query(pw, (u8 *)&_water_phys_query_cb, (u8 *)ws);
+}
+
+/* ---- Underwater Camera Fog & Splash Particles ---- */
+
+//# Override renderer (and optional world) fog with murky underwater fluid fog whenever
+//# cam->pos.y < surface_y, and restore exact previous fog cleanly upon surfacing. Returns true when submerged.
+bool water_apply_underwater_fog(water_sys_t *ws, terrain_t *ter,
+                                gfx_camera_f32_t *cam, renderer_t *r,
+                                chunk_mgr_t *cm = (chunk_mgr_t *)(0),
+                                biome_world_t *bw = (biome_world_t *)(0),
+                                world_t *w = (world_t *)(0))
+{
+    if (!ws || !cam || !r)
+    {
+        return false;
+    }
+    chunk_mgr_t *use_cm = cm ? cm : ws->bound_chunks;
+    vec3_f32_t gpos = use_cm ? chunks_local_to_global(use_cm, cam->pos) : cam->pos;
+
+    water_sample_t samp;
+    if (water_sample_at(ws, ter, gpos.x, gpos.z, &samp, bw) && gpos.y < samp.surface_y)
+    {
+        if (ws->fog_state.saved == 0)
+        {
+            ws->fog_state.saved        = 1;
+            ws->fog_state.prev_enabled = w ? w->fog_enabled : (r->fog_enabled ? 1 : 0);
+            ws->fog_state.prev_color   = w ? w->fog_color   : r->fog_color;
+            ws->fog_state.prev_start   = w ? w->fog_start   : r->fog_start;
+            ws->fog_state.prev_end     = w ? w->fog_end     : r->fog_end;
+        }
+        r->fog_enabled = true;
+        r->fog_color   = samp.fog_col;
+        r->fog_start   = samp.fog_start;
+        r->fog_end     = samp.fog_end;
+        if (w)
+        {
+            w->fog_enabled = 1;
+            w->fog_color   = samp.fog_col;
+            w->fog_start   = samp.fog_start;
+            w->fog_end     = samp.fog_end;
+        }
+        return true;
+    }
+
+    if (ws->fog_state.saved != 0)
+    {
+        r->fog_enabled       = (ws->fog_state.prev_enabled != 0);
+        r->fog_color         = ws->fog_state.prev_color;
+        r->fog_start         = ws->fog_state.prev_start;
+        r->fog_end           = ws->fog_state.prev_end;
+        if (w)
+        {
+            w->fog_enabled = ws->fog_state.prev_enabled;
+            w->fog_color   = ws->fog_state.prev_color;
+            w->fog_start   = ws->fog_state.prev_start;
+            w->fog_end     = ws->fog_state.prev_end;
+        }
+        ws->fog_state.saved  = 0;
+    }
+    return false;
+}
+
+//# Emit pool_t-backed water splash droplets and expanding foam ripples at surface_pos.
+u32 water_emit_splash(particle_sys_t *ps, rng_t *rng, vec3_f32_t surface_pos, f32 strength = 1.0f)
+{
+    if (!ps || !rng)
+    {
+        return 0;
+    }
+    f32 s = clamp_f32(strength, 0.25f, 2.5f);
+    u32 droplets = (u32)(4.0f + s * 3.0f);
+    if (droplets > 12)
+    {
+        droplets = 12;
+    }
+
+    u32 emitted = 0;
+    vec3_f32_t origin = vec3_f32(surface_pos.x, surface_pos.y + 0.04f, surface_pos.z);
+
+    /* Upward water spray droplets under gravity */
+    for (u32 i = 0; i < droplets; i++)
+    {
+        f32 az   = rng_f32(rng) * TAU_F32;
+        f32 hspd = rng_range_f32(rng, 0.5f, 1.8f) * s;
+        f32 vspd = rng_range_f32(rng, 1.4f, 3.2f) * s;
+        f32 life = rng_range_f32(rng, 0.28f, 0.55f);
+        vec3_f32_t vel = vec3_f32(cos_f32(az) * hspd, vspd, sin_f32(az) * hspd);
+        if (particles_emit(ps, origin, vel, vec3_f32(0.0f, -9.8f, 0.0f),
+                           0.05f * s, 0.02f, life,
+                           gfx_rgb(214, 232, 238), gfx_rgb(138, 174, 184),
+                           SEA_BLEND_ALPHA, 210, 0) != 0)
+        {
+            emitted++;
+        }
+    }
+
+    /* Expanding surface foam mist puffs */
+    for (u32 i = 0; i < 2; i++)
+    {
+        f32 az   = rng_f32(rng) * TAU_F32;
+        f32 hspd = rng_range_f32(rng, 0.15f, 0.45f) * s;
+        vec3_f32_t vel = vec3_f32(cos_f32(az) * hspd, 0.18f, sin_f32(az) * hspd);
+        if (particles_emit(ps, origin, vel, vec3_f32(0.0f, -0.2f, 0.0f),
+                           0.16f * s, 0.48f * s, 0.45f,
+                           gfx_rgb(220, 236, 240), gfx_rgb(156, 184, 192),
+                           SEA_BLEND_ALPHA, 165, 0) != 0)
+        {
+            emitted++;
+        }
+    }
+
+    return emitted;
+}
+
+} // namespace sea
+
+#endif

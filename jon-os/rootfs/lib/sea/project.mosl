@@ -1,8 +1,9 @@
 /*************************************************************************************//*
 /
-/  Sea 3D Project Manifest (.seaproj), Prefab Registry & Procgen Preview Registry
-/   - Human-readable SEA_PROJECT 1 format (reuses scene_io _sbuf / _parse helpers)
-/   - Multi-scene manifest, asset table, game script path, and data-driven Prefab library
+/  Sea 3D Project Manifest (.seaproj v1/v2 JSON), Prefab Registry & Procgen Preview Registry
+/   - Growable JSON .seaproj v2 (unlimited assets w/ import alpha-key metadata, world_path,
+/     palettes_path, overlays, buildings, data tables, scripts, bookmarks, JSON .prefabs)
+/   - 100% backward compatible with legacy SEA_PROJECT 1 text manifests & existing APIs
 /   - Generic Procgen Preview callback registry for Editor live seed/Generate/Clear tooling
 /
 *//*************************************************************************************/
@@ -10,11 +11,11 @@
 #ifndef MOSL_SEA_PROJECT
 #define MOSL_SEA_PROJECT
 
+#include "/lib/json.mosl"
 #include "/lib/sea/scene_io.mosl"
 #include "/lib/sea/procgen.mosl"
 
-#define SEA_PROJ_MAX_SCENES   16
-#define SEA_PROJ_MAX_ASSETS   64
+#define SEA_PROJ_MAX_SCENES   32
 #define SEA_PROJ_MAX_PROCGENS 16
 
 namespace sea
@@ -22,9 +23,30 @@ namespace sea
 
 struct project_asset_t {
     u32 kind;
-    u32 _pad;
+    u32 alpha_key_rgb;
+    u8  alpha_key;
+    u8  alpha_key_tol;
+    u16 _pad;
     u8  name[48];
     u8  path[128];
+};
+
+struct project_entry_t {
+    u8  name[48];
+    u8  path[SEA_SCENE_PATH_MAX];
+    u8  kind[24];
+    i32 cx;
+    i32 cz;
+    f32 exclude_x;
+    f32 exclude_z;
+    f32 exclude_radius;
+};
+
+struct project_bookmark_t {
+    u8         name[32];
+    vec3_f32_t pos;
+    f32        yaw;
+    f32        pitch;
 };
 
 struct prefab_t {
@@ -35,17 +57,38 @@ struct prefab_t {
 };
 
 struct project_t {
-    u8              name[48];
-    u8              project_path[SEA_SCENE_PATH_MAX];
-    u8              game_script[SEA_SCENE_PATH_MAX];
-    u8              scenes[SEA_PROJ_MAX_SCENES][SEA_SCENE_PATH_MAX];
-    u32             scene_count;
-    u32             active_scene;
-    project_asset_t assets[SEA_PROJ_MAX_ASSETS];
-    u32             asset_count;
-    prefab_t       *prefabs;
-    u32             prefab_count;
-    u32             prefab_cap;
+    u32                 version;
+    u32                 _vpad;
+    u8                  name[48];
+    u8                  project_path[SEA_SCENE_PATH_MAX];
+    u8                  project_dir[SEA_SCENE_PATH_MAX];
+    u8                  game_script[SEA_SCENE_PATH_MAX];
+    u8                  world_path[SEA_SCENE_PATH_MAX];
+    u8                  palettes_path[SEA_SCENE_PATH_MAX];
+    u8                  scenes[SEA_PROJ_MAX_SCENES][SEA_SCENE_PATH_MAX];
+    u32                 scene_count;
+    u32                 active_scene;
+    project_asset_t    *assets;
+    u32                 asset_count;
+    u32                 asset_cap;
+    prefab_t           *prefabs;
+    u32                 prefab_count;
+    u32                 prefab_cap;
+    project_entry_t    *overlays;
+    u32                 overlay_count;
+    u32                 overlay_cap;
+    project_entry_t    *buildings;
+    u32                 building_count;
+    u32                 building_cap;
+    project_entry_t    *data_files;
+    u32                 data_count;
+    u32                 data_cap;
+    project_entry_t    *scripts;
+    u32                 script_count;
+    u32                 script_cap;
+    project_bookmark_t *bookmarks;
+    u32                 bookmark_count;
+    u32                 bookmark_cap;
 };
 
 struct procgen_preview_ctx_t {
@@ -63,6 +106,88 @@ struct procgen_entry_t {
     u8 *ctx;
 };
 
+/* ---- Internal Dynamic List Helpers ---- */
+
+void _proj_update_dir_from_path(project_t *p, u8 *path)
+{
+    if (!p || !path || path[0] == 0)
+    {
+        return;
+    }
+    _copy_str_n(&p->project_dir[0], SEA_SCENE_PATH_MAX, path);
+    i32 last_slash = -1;
+    for (i32 i = 0; p->project_dir[i] != 0; i++)
+    {
+        if (p->project_dir[i] == '/')
+        {
+            last_slash = i;
+        }
+    }
+    if (last_slash > 0)
+    {
+        p->project_dir[last_slash] = 0;
+    }
+    else if (last_slash == 0)
+    {
+        p->project_dir[1] = 0;
+    }
+}
+
+bool _proj_push_entry(project_entry_t **arr, u32 *cnt, u32 *cap, project_entry_t *item)
+{
+    if (!arr || !cnt || !cap || !item || item->path[0] == 0)
+    {
+        return false;
+    }
+    for (u32 i = 0; i < *cnt; i++)
+    {
+        if (c::strcmp(&((*arr)[i].path[0]), &item->path[0]) == 0)
+        {
+            (*arr)[i] = *item;
+            return true;
+        }
+    }
+    if (*cnt >= *cap)
+    {
+        u32 ncap = (*cap > 0) ? (*cap * 2) : 16;
+        project_entry_t *na = (project_entry_t *)c::realloc((u8 *)(*arr), (u64)ncap * sizeof(project_entry_t));
+        if (!na)
+        {
+            return false;
+        }
+        *arr = na;
+        *cap = ncap;
+    }
+    (*arr)[*cnt] = *item;
+    *cnt = *cnt + 1;
+    return true;
+}
+
+u8 *_proj_kind_to_str(u32 sk)
+{
+    if (sk == ASSET_SRC_MODEL) { return "model"; }
+    if (sk == ASSET_SRC_IMAGE) { return "image"; }
+    if (sk == ASSET_SRC_AUDIO) { return "audio"; }
+    if (sk == ASSET_SRC_TEXT)  { return "text"; }
+    if (sk == ASSET_SRC_OBJ)   { return "obj"; }
+    if (sk == ASSET_SRC_BMP)   { return "bmp"; }
+    if (sk == ASSET_SRC_WAV)   { return "wav"; }
+    return "doc";
+}
+
+u32 _proj_str_to_kind(u8 *s)
+{
+    if (!s || s[0] == 0) { return ASSET_SRC_DOC; }
+    if (_sio_streq_ci(s, "model") || _sio_streq_ci(s, "glb") || _sio_streq_ci(s, "fbx")) { return ASSET_SRC_MODEL; }
+    if (_sio_streq_ci(s, "image") || _sio_streq_ci(s, "img") || _sio_streq_ci(s, "tex")) { return ASSET_SRC_IMAGE; }
+    if (_sio_streq_ci(s, "audio") || _sio_streq_ci(s, "sfx") || _sio_streq_ci(s, "bgm")) { return ASSET_SRC_AUDIO; }
+    if (_sio_streq_ci(s, "text")  || _sio_streq_ci(s, "json")) { return ASSET_SRC_TEXT; }
+    if (_sio_streq_ci(s, "obj"))   { return ASSET_SRC_OBJ; }
+    if (_sio_streq_ci(s, "bmp"))   { return ASSET_SRC_BMP; }
+    if (_sio_streq_ci(s, "wav"))   { return ASSET_SRC_WAV; }
+    return ASSET_SRC_DOC;
+}
+
 /* ---- Project & Prefab Registry API ---- */
 
 //# Initialize an empty Sea project manifest.
@@ -73,6 +198,7 @@ bool project_init(project_t *p, u8 *name = "UntitledProject")
         return false;
     }
     c::memset((u8 *)p, 0, sizeof(project_t));
+    p->version = 1;
     _copy_str_n(&p->name[0], 48, name ? name : "UntitledProject");
     return true;
 }
@@ -84,10 +210,13 @@ void project_shutdown(project_t *p)
     {
         return;
     }
-    if (p->prefabs)
-    {
-        c::free((u8 *)p->prefabs);
-    }
+    if (p->assets)     { c::free((u8 *)p->assets); }
+    if (p->prefabs)    { c::free((u8 *)p->prefabs); }
+    if (p->overlays)   { c::free((u8 *)p->overlays); }
+    if (p->buildings)  { c::free((u8 *)p->buildings); }
+    if (p->data_files) { c::free((u8 *)p->data_files); }
+    if (p->scripts)    { c::free((u8 *)p->scripts); }
+    if (p->bookmarks)  { c::free((u8 *)p->bookmarks); }
     c::memset((u8 *)p, 0, sizeof(project_t));
 }
 
@@ -115,8 +244,9 @@ i32 project_add_scene(project_t *p, u8 *scene_path)
     return (i32)idx;
 }
 
-//# Register an asset declaration (ASSET_SRC_OBJ/BMP/WAV/DOC/MODEL/IMAGE/AUDIO) in the project manifest.
-bool project_add_asset(project_t *p, u32 src_kind, u8 *name, u8 *path)
+//# Register an asset declaration with optional RGB chroma-key import metadata (unlimited capacity!).
+bool project_add_asset_ex(project_t *p, u32 src_kind, u8 *name, u8 *path,
+                          bool alpha_key, u32 key_rgb = 0xFF00FF, u32 tol = 18)
 {
     if (!p || !name || name[0] == 0)
     {
@@ -126,27 +256,156 @@ bool project_add_asset(project_t *p, u32 src_kind, u8 *name, u8 *path)
     {
         if (c::strcmp(&p->assets[i].name[0], name) == 0)
         {
-            p->assets[i].kind = src_kind;
+            p->assets[i].kind          = src_kind;
+            p->assets[i].alpha_key     = alpha_key ? 1 : 0;
+            p->assets[i].alpha_key_rgb = key_rgb & 0x00FFFFFF;
+            p->assets[i].alpha_key_tol = (u8)((tol > 255) ? 255 : tol);
             _copy_str_n(&p->assets[i].path[0], 128, path ? path : "");
             return true;
         }
     }
-    if (p->asset_count >= SEA_PROJ_MAX_ASSETS)
+    if (p->asset_count >= p->asset_cap)
     {
-        return false;
+        u32 ncap = (p->asset_cap > 0) ? (p->asset_cap * 2) : 64;
+        project_asset_t *na = (project_asset_t *)c::realloc((u8 *)p->assets, (u64)ncap * sizeof(project_asset_t));
+        if (!na)
+        {
+            return false;
+        }
+        p->assets    = na;
+        p->asset_cap = ncap;
     }
     project_asset_t *a = &p->assets[p->asset_count];
-    a->kind = src_kind;
+    c::memset((u8 *)a, 0, sizeof(project_asset_t));
+    a->kind          = src_kind;
+    a->alpha_key     = alpha_key ? 1 : 0;
+    a->alpha_key_rgb = key_rgb & 0x00FFFFFF;
+    a->alpha_key_tol = (u8)((tol > 255) ? 255 : tol);
     _copy_str_n(&a->name[0], 48, name);
     _copy_str_n(&a->path[0], 128, path ? path : "");
     p->asset_count++;
     return true;
 }
 
-//# Load all declared project assets into an asset_mgr_t (skips already-loaded names).
+//# Register an asset declaration (ASSET_SRC_OBJ/BMP/WAV/DOC/MODEL/IMAGE/AUDIO/TEXT) in the project manifest.
+bool project_add_asset(project_t *p, u32 src_kind, u8 *name, u8 *path)
+{
+    return project_add_asset_ex(p, src_kind, name, path, false, 0, 0);
+}
+
+//# Register an open-world overlay .scene entry (with optional chunk pinning and procgen exclusion).
+bool project_add_overlay(project_t *p, u8 *name, u8 *path, i32 cx = 0, i32 cz = 0,
+                         f32 excl_x = 0.0f, f32 excl_z = 0.0f, f32 excl_rad = 0.0f)
+{
+    if (!p || !path || path[0] == 0) { return false; }
+    project_entry_t e;
+    c::memset((u8 *)&e, 0, sizeof(project_entry_t));
+    _copy_str_n(&e.name[0], 48, (name && name[0] != 0) ? name : path);
+    _copy_str_n(&e.path[0], SEA_SCENE_PATH_MAX, path);
+    _copy_str_n(&e.kind[0], 24, "overlay");
+    e.cx             = cx;
+    e.cz             = cz;
+    e.exclude_x      = excl_x;
+    e.exclude_z      = excl_z;
+    e.exclude_radius = excl_rad;
+    return _proj_push_entry(&p->overlays, &p->overlay_count, &p->overlay_cap, &e);
+}
+
+//# Register a native .seabld building recipe entry in the project manifest.
+bool project_add_building(project_t *p, u8 *name, u8 *path)
+{
+    if (!p || !path || path[0] == 0) { return false; }
+    project_entry_t e;
+    c::memset((u8 *)&e, 0, sizeof(project_entry_t));
+    _copy_str_n(&e.name[0], 48, (name && name[0] != 0) ? name : path);
+    _copy_str_n(&e.path[0], SEA_SCENE_PATH_MAX, path);
+    _copy_str_n(&e.kind[0], 24, "building");
+    return _proj_push_entry(&p->buildings, &p->building_count, &p->building_cap, &e);
+}
+
+//# Register a structured JSON data table (items, recipes, loot, vitals, director, radio, lore, cutscenes).
+bool project_add_data_file(project_t *p, u8 *kind, u8 *name, u8 *path)
+{
+    if (!p || !path || path[0] == 0) { return false; }
+    project_entry_t e;
+    c::memset((u8 *)&e, 0, sizeof(project_entry_t));
+    _copy_str_n(&e.name[0], 48, (name && name[0] != 0) ? name : path);
+    _copy_str_n(&e.path[0], SEA_SCENE_PATH_MAX, path);
+    _copy_str_n(&e.kind[0], 24, (kind && kind[0] != 0) ? kind : "data");
+    return _proj_push_entry(&p->data_files, &p->data_count, &p->data_cap, &e);
+}
+
+//# Register an additional MOSL script file in the project workspace explorer.
+bool project_add_script(project_t *p, u8 *name, u8 *path)
+{
+    if (!p || !path || path[0] == 0) { return false; }
+    project_entry_t e;
+    c::memset((u8 *)&e, 0, sizeof(project_entry_t));
+    _copy_str_n(&e.name[0], 48, (name && name[0] != 0) ? name : path);
+    _copy_str_n(&e.path[0], SEA_SCENE_PATH_MAX, path);
+    _copy_str_n(&e.kind[0], 24, "script");
+    return _proj_push_entry(&p->scripts, &p->script_count, &p->script_cap, &e);
+}
+
+//# Look up a data file path by logical kind (e.g. "items", "radio", "director"); returns "" if absent.
+u8 *project_find_data_path(project_t *p, u8 *kind)
+{
+    if (!p || !kind || kind[0] == 0 || !p->data_files)
+    {
+        return "";
+    }
+    for (u32 i = 0; i < p->data_count; i++)
+    {
+        if (c::strcmp(&p->data_files[i].kind[0], kind) == 0 ||
+            c::strcmp(&p->data_files[i].name[0], kind) == 0)
+        {
+            return &p->data_files[i].path[0];
+        }
+    }
+    return "";
+}
+
+//# Add or update a named 3D viewport teleport bookmark.
+bool project_add_bookmark(project_t *p, u8 *name, vec3_f32_t pos, f32 yaw = 0.0f, f32 pitch = 0.0f)
+{
+    if (!p || !name || name[0] == 0)
+    {
+        return false;
+    }
+    for (u32 i = 0; i < p->bookmark_count; i++)
+    {
+        if (c::strcmp(&p->bookmarks[i].name[0], name) == 0)
+        {
+            p->bookmarks[i].pos   = pos;
+            p->bookmarks[i].yaw   = yaw;
+            p->bookmarks[i].pitch = pitch;
+            return true;
+        }
+    }
+    if (p->bookmark_count >= p->bookmark_cap)
+    {
+        u32 ncap = (p->bookmark_cap > 0) ? (p->bookmark_cap * 2) : 16;
+        project_bookmark_t *nb = (project_bookmark_t *)c::realloc((u8 *)p->bookmarks, (u64)ncap * sizeof(project_bookmark_t));
+        if (!nb)
+        {
+            return false;
+        }
+        p->bookmarks    = nb;
+        p->bookmark_cap = ncap;
+    }
+    project_bookmark_t *bm = &p->bookmarks[p->bookmark_count++];
+    c::memset((u8 *)bm, 0, sizeof(project_bookmark_t));
+    _copy_str_n(&bm->name[0], 32, name);
+    bm->pos   = pos;
+    bm->yaw   = yaw;
+    bm->pitch = pitch;
+    return true;
+}
+
+//# Load all declared project assets into an asset_mgr_t (skips already-loaded names; honors alpha_key).
 u32 project_load_assets(project_t *p, asset_mgr_t *am)
 {
-    if (!p || !am)
+    if (!p || !am || !p->assets)
     {
         return 0;
     }
@@ -165,7 +424,9 @@ u32 project_load_assets(project_t *p, asset_mgr_t *am)
         }
         else if (a->kind == ASSET_SRC_BMP)
         {
-            h = assets_load_bmp(am, &a->name[0], &a->path[0]);
+            h = assets_load_image_ex(am, &a->name[0], &a->path[0],
+                                     a->alpha_key != 0, a->alpha_key_rgb, (u32)a->alpha_key_tol);
+            if (h != 0) { _assets_set_source(am, h, ASSET_SRC_BMP, &a->path[0]); }
         }
         else if (a->kind == ASSET_SRC_WAV)
         {
@@ -177,11 +438,16 @@ u32 project_load_assets(project_t *p, asset_mgr_t *am)
         }
         else if (a->kind == ASSET_SRC_IMAGE)
         {
-            h = assets_load_image(am, &a->name[0], &a->path[0]);
+            h = assets_load_image_ex(am, &a->name[0], &a->path[0],
+                                     a->alpha_key != 0, a->alpha_key_rgb, (u32)a->alpha_key_tol);
         }
         else if (a->kind == ASSET_SRC_AUDIO)
         {
             h = assets_load_audio(am, &a->name[0], &a->path[0]);
+        }
+        else if (a->kind == ASSET_SRC_TEXT)
+        {
+            h = assets_load_text(am, &a->name[0], &a->path[0]);
         }
         else if (a->kind == ASSET_SRC_DOC)
         {
@@ -274,6 +540,13 @@ u64 project_spawn_prefab(project_t *p, world_t *w, u8 *prefab_name, vec3_f32_t p
     e->rot         = rot;
     e->parent_h    = 0;
     e->pose_slot   = SEA_POSE_SLOT_NONE;
+    e->guid        = world_next_guid(w);
+    e->layer_mask  = (e->layer_mask != 0) ? e->layer_mask : 0xFFFFFFFF;
+    e->comp_mask   = 0;
+    for (u32 ci = 0; ci < SEA_COMP_KIND_COUNT; ci++)
+    {
+        e->comp_h[ci] = 0;
+    }
     if (w->assets)
     {
         e->mesh_h = (pf->mesh_name[0] != 0 && c::strcmp(&pf->mesh_name[0], "none") != 0)
@@ -283,31 +556,357 @@ u64 project_spawn_prefab(project_t *p, world_t *w, u8 *prefab_name, vec3_f32_t p
     }
     u32 ser = ++w->next_serial;
     c::snprintf(&e->name[0], SEA_ENT_NAME_MAX, "%s_%u", &pf->name[0], (u64)ser);
+
+    prefab_ref_comp_t *pr = world_attach_prefab(w, h);
+    if (pr)
+    {
+        _copy_str_n(&pr->prefab_name[0], 48, &pf->name[0]);
+    }
     return h;
 }
 
-/* ---- .seaproj Serialization & Atomic FPFS Persistence ---- */
+/* ---- .seaproj v2 JSON Serialization & Deserialization ---- */
 
-//# Serialize a project_t manifest into a heap-allocated SEA_PROJECT 1 text buffer (caller frees).
+//# Serialize a project_t manifest into a heap-allocated pretty JSON (.seaproj v2) buffer (caller frees).
+u8 *project_serialize_json(project_t *p, u32 *out_len)
+{
+    if (out_len) { *out_len = 0; }
+    if (!p) { return (u8 *)(0); }
+
+    json::writer_t w;
+    if (!json::w_init(&w, 8192, true))
+    {
+        return (u8 *)(0);
+    }
+
+    json::w_obj_begin(&w);
+    json::w_kv_u64(&w, "version", 2);
+    json::w_kv_str(&w, "name", &p->name[0]);
+    if (p->game_script[0] != 0)   { json::w_kv_str(&w, "game_script", &p->game_script[0]); }
+    if (p->world_path[0] != 0)    { json::w_kv_str(&w, "world_path", &p->world_path[0]); }
+    if (p->palettes_path[0] != 0) { json::w_kv_str(&w, "palettes_path", &p->palettes_path[0]); }
+
+    json::w_key(&w, "scenes");
+    json::w_arr_begin(&w);
+    for (u32 i = 0; i < p->scene_count; i++)
+    {
+        json::w_str(&w, &p->scenes[i][0]);
+    }
+    json::w_arr_end(&w);
+
+    json::w_key(&w, "assets");
+    json::w_arr_begin(&w);
+    for (u32 i = 0; i < p->asset_count; i++)
+    {
+        project_asset_t *a = &p->assets[i];
+        json::w_obj_begin(&w);
+        json::w_kv_str(&w, "kind", _proj_kind_to_str(a->kind));
+        json::w_kv_str(&w, "name", &a->name[0]);
+        json::w_kv_str(&w, "path", &a->path[0]);
+        if (a->alpha_key != 0)
+        {
+            json::w_kv_bool(&w, "alpha_key", true);
+            json::w_kv_hex32(&w, "alpha_key_rgb", a->alpha_key_rgb);
+            json::w_kv_u64(&w, "alpha_key_tol", (u64)a->alpha_key_tol);
+        }
+        json::w_obj_end(&w);
+    }
+    json::w_arr_end(&w);
+
+    if (p->overlay_count > 0 && p->overlays)
+    {
+        json::w_key(&w, "overlays");
+        json::w_arr_begin(&w);
+        for (u32 i = 0; i < p->overlay_count; i++)
+        {
+            project_entry_t *e = &p->overlays[i];
+            json::w_obj_begin(&w);
+            json::w_kv_str(&w, "name", &e->name[0]);
+            json::w_kv_str(&w, "path", &e->path[0]);
+            json::w_kv_i64(&w, "cx", (i64)e->cx);
+            json::w_kv_i64(&w, "cz", (i64)e->cz);
+            json::w_kv_f32(&w, "exclude_x", e->exclude_x);
+            json::w_kv_f32(&w, "exclude_z", e->exclude_z);
+            json::w_kv_f32(&w, "exclude_radius", e->exclude_radius);
+            json::w_obj_end(&w);
+        }
+        json::w_arr_end(&w);
+    }
+
+    if (p->building_count > 0 && p->buildings)
+    {
+        json::w_key(&w, "buildings");
+        json::w_arr_begin(&w);
+        for (u32 i = 0; i < p->building_count; i++)
+        {
+            json::w_obj_begin(&w);
+            json::w_kv_str(&w, "name", &p->buildings[i].name[0]);
+            json::w_kv_str(&w, "path", &p->buildings[i].path[0]);
+            json::w_obj_end(&w);
+        }
+        json::w_arr_end(&w);
+    }
+
+    if (p->data_count > 0 && p->data_files)
+    {
+        json::w_key(&w, "data_files");
+        json::w_arr_begin(&w);
+        for (u32 i = 0; i < p->data_count; i++)
+        {
+            json::w_obj_begin(&w);
+            json::w_kv_str(&w, "kind", &p->data_files[i].kind[0]);
+            json::w_kv_str(&w, "name", &p->data_files[i].name[0]);
+            json::w_kv_str(&w, "path", &p->data_files[i].path[0]);
+            json::w_obj_end(&w);
+        }
+        json::w_arr_end(&w);
+    }
+
+    if (p->script_count > 0 && p->scripts)
+    {
+        json::w_key(&w, "scripts");
+        json::w_arr_begin(&w);
+        for (u32 i = 0; i < p->script_count; i++)
+        {
+            json::w_obj_begin(&w);
+            json::w_kv_str(&w, "name", &p->scripts[i].name[0]);
+            json::w_kv_str(&w, "path", &p->scripts[i].path[0]);
+            json::w_obj_end(&w);
+        }
+        json::w_arr_end(&w);
+    }
+
+    if (p->bookmark_count > 0 && p->bookmarks)
+    {
+        json::w_key(&w, "bookmarks");
+        json::w_arr_begin(&w);
+        for (u32 i = 0; i < p->bookmark_count; i++)
+        {
+            project_bookmark_t *bm = &p->bookmarks[i];
+            json::w_obj_begin(&w);
+            json::w_kv_str(&w, "name", &bm->name[0]);
+            json::w_kv_vec3(&w, "pos", bm->pos.x, bm->pos.y, bm->pos.z);
+            json::w_kv_f32(&w, "yaw", bm->yaw);
+            json::w_kv_f32(&w, "pitch", bm->pitch);
+            json::w_obj_end(&w);
+        }
+        json::w_arr_end(&w);
+    }
+
+    if (p->prefab_count > 0 && p->prefabs)
+    {
+        json::w_key(&w, "prefabs");
+        json::w_arr_begin(&w);
+        for (u32 i = 0; i < p->prefab_count; i++)
+        {
+            prefab_t *pf = &p->prefabs[i];
+            entity_t *e  = &pf->tmpl;
+            json::w_obj_begin(&w);
+            json::w_kv_str(&w, "name", &pf->name[0]);
+            json::w_kv_str(&w, "archetype", &e->archetype[0]);
+            json::w_kv_str(&w, "mesh", &pf->mesh_name[0]);
+            json::w_kv_str(&w, "tex", &pf->tex_name[0]);
+            json::w_kv_vec3(&w, "scale", e->scale.x, e->scale.y, e->scale.z);
+            json::w_kv_hex32(&w, "color", e->color);
+            json::w_kv_hex32(&w, "flags", e->flags);
+            json::w_kv_u64(&w, "col_shape", (u64)e->col_shape);
+            json::w_kv_bool(&w, "is_trigger", e->is_trigger != 0);
+            json::w_kv_bool(&w, "is_dynamic", e->is_dynamic != 0);
+            json::w_kv_vec3(&w, "col_extents", e->col_extents.x, e->col_extents.y, e->col_extents.z);
+            json::w_kv_f32(&w, "mass", e->mass);
+            json::w_obj_end(&w);
+        }
+        json::w_arr_end(&w);
+    }
+
+    json::w_obj_end(&w);
+    if (w.oom)
+    {
+        json::w_free(&w);
+        return (u8 *)(0);
+    }
+    u8 *res = w.buf;
+    if (out_len)
+    {
+        *out_len = w.len;
+    }
+    return res;
+}
+
+bool project_deserialize_json(project_t *p, u8 *buf, u32 len)
+{
+    if (!p || !buf || len == 0)
+    {
+        return false;
+    }
+    json::doc_t doc;
+    if (!json::parse(&doc, buf, len) || doc.root < 0)
+    {
+        return false;
+    }
+
+    project_shutdown(p);
+    project_init(p, "Project");
+    p->version = json::as_u32(&doc, json::obj_get(&doc, doc.root, "version"), 2);
+
+    i32 r = doc.root;
+    json::copy_str(&doc, json::obj_get(&doc, r, "name"), &p->name[0], 48, "Project");
+    json::copy_str(&doc, json::obj_get(&doc, r, "game_script"), &p->game_script[0], SEA_SCENE_PATH_MAX, "");
+    json::copy_str(&doc, json::obj_get(&doc, r, "world_path"), &p->world_path[0], SEA_SCENE_PATH_MAX, "");
+    json::copy_str(&doc, json::obj_get(&doc, r, "palettes_path"), &p->palettes_path[0], SEA_SCENE_PATH_MAX, "");
+
+    i32 nsc = json::obj_get(&doc, r, "scenes");
+    u32 scnt = json::arr_len(&doc, nsc);
+    for (u32 i = 0; i < scnt; i++)
+    {
+        u8 *sp = json::as_str(&doc, json::arr_get(&doc, nsc, i));
+        if (sp && sp[0] != 0)
+        {
+            project_add_scene(p, sp);
+        }
+    }
+
+    i32 nas = json::obj_get(&doc, r, "assets");
+    u32 acnt = json::arr_len(&doc, nas);
+    for (u32 i = 0; i < acnt; i++)
+    {
+        i32 o = json::arr_get(&doc, nas, i);
+        u8 *ks = json::as_str(&doc, json::obj_get(&doc, o, "kind"), "image");
+        u8 *nm = json::as_str(&doc, json::obj_get(&doc, o, "name"), "");
+        u8 *pt = json::as_str(&doc, json::obj_get(&doc, o, "path"), "");
+        bool ak = json::as_bool(&doc, json::obj_get(&doc, o, "alpha_key"), false);
+        u32 kr  = json::as_u32(&doc, json::obj_get(&doc, o, "alpha_key_rgb"), 0xFF00FF);
+        u32 kt  = json::as_u32(&doc, json::obj_get(&doc, o, "alpha_key_tol"), 18);
+        if (nm && nm[0] != 0)
+        {
+            project_add_asset_ex(p, _proj_str_to_kind(ks), nm, pt, ak, kr, kt);
+        }
+    }
+
+    i32 nov = json::obj_get(&doc, r, "overlays");
+    u32 ocnt = json::arr_len(&doc, nov);
+    for (u32 i = 0; i < ocnt; i++)
+    {
+        i32 o = json::arr_get(&doc, nov, i);
+        project_add_overlay(p,
+            json::as_str(&doc, json::obj_get(&doc, o, "name"), ""),
+            json::as_str(&doc, json::obj_get(&doc, o, "path"), ""),
+            json::as_i32(&doc, json::obj_get(&doc, o, "cx"), 0),
+            json::as_i32(&doc, json::obj_get(&doc, o, "cz"), 0),
+            json::as_f32(&doc, json::obj_get(&doc, o, "exclude_x"), 0.0f),
+            json::as_f32(&doc, json::obj_get(&doc, o, "exclude_z"), 0.0f),
+            json::as_f32(&doc, json::obj_get(&doc, o, "exclude_radius"), 0.0f));
+    }
+
+    i32 nbld = json::obj_get(&doc, r, "buildings");
+    u32 bcnt = json::arr_len(&doc, nbld);
+    for (u32 i = 0; i < bcnt; i++)
+    {
+        i32 o = json::arr_get(&doc, nbld, i);
+        project_add_building(p,
+            json::as_str(&doc, json::obj_get(&doc, o, "name"), ""),
+            json::as_str(&doc, json::obj_get(&doc, o, "path"), ""));
+    }
+
+    i32 ndat = json::obj_get(&doc, r, "data_files");
+    u32 dcnt = json::arr_len(&doc, ndat);
+    for (u32 i = 0; i < dcnt; i++)
+    {
+        i32 o = json::arr_get(&doc, ndat, i);
+        project_add_data_file(p,
+            json::as_str(&doc, json::obj_get(&doc, o, "kind"), "data"),
+            json::as_str(&doc, json::obj_get(&doc, o, "name"), ""),
+            json::as_str(&doc, json::obj_get(&doc, o, "path"), ""));
+    }
+
+    i32 nscr = json::obj_get(&doc, r, "scripts");
+    u32 skcnt = json::arr_len(&doc, nscr);
+    for (u32 i = 0; i < skcnt; i++)
+    {
+        i32 o = json::arr_get(&doc, nscr, i);
+        project_add_script(p,
+            json::as_str(&doc, json::obj_get(&doc, o, "name"), ""),
+            json::as_str(&doc, json::obj_get(&doc, o, "path"), ""));
+    }
+
+    i32 nbm = json::obj_get(&doc, r, "bookmarks");
+    u32 bmc = json::arr_len(&doc, nbm);
+    for (u32 i = 0; i < bmc; i++)
+    {
+        i32 o = json::arr_get(&doc, nbm, i);
+        f32 pv[3];
+        pv[0] = 0.0f; pv[1] = 2.0f; pv[2] = 0.0f;
+        json::read_f32_arr(&doc, json::obj_get(&doc, o, "pos"), &pv[0], 3);
+        project_add_bookmark(p,
+            json::as_str(&doc, json::obj_get(&doc, o, "name"), "Spot"),
+            vec3_f32(pv[0], pv[1], pv[2]),
+            json::as_f32(&doc, json::obj_get(&doc, o, "yaw"), 0.0f),
+            json::as_f32(&doc, json::obj_get(&doc, o, "pitch"), 0.0f));
+    }
+
+    i32 npf = json::obj_get(&doc, r, "prefabs");
+    u32 pfc = json::arr_len(&doc, npf);
+    for (u32 i = 0; i < pfc; i++)
+    {
+        i32 o = json::arr_get(&doc, npf, i);
+        u8 *pnm = json::as_str(&doc, json::obj_get(&doc, o, "name"), "");
+        u8 *msh = json::as_str(&doc, json::obj_get(&doc, o, "mesh"), "none");
+        u8 *tex = json::as_str(&doc, json::obj_get(&doc, o, "tex"), "none");
+        if (pnm && pnm[0] != 0)
+        {
+            entity_t tmpl;
+            c::memset((u8 *)&tmpl, 0, sizeof(entity_t));
+            _entity_init_defaults((world_t *)(0), &tmpl, pnm);
+            u8 *arch = json::as_str(&doc, json::obj_get(&doc, o, "archetype"), "");
+            if (arch && arch[0] != 0) { entity_set_archetype(&tmpl, arch); }
+            f32 sv[3]; sv[0] = 1.0f; sv[1] = 1.0f; sv[2] = 1.0f;
+            if (json::read_f32_arr(&doc, json::obj_get(&doc, o, "scale"), &sv[0], 3))
+            {
+                tmpl.scale = vec3_f32(sv[0], sv[1], sv[2]);
+            }
+            tmpl.color      = json::as_u32(&doc, json::obj_get(&doc, o, "color"), 0xFFFFFFFF);
+            tmpl.flags      = json::as_u32(&doc, json::obj_get(&doc, o, "flags"), SEA_ENT_VISIBLE | SEA_ENT_COLLIDABLE);
+            tmpl.visible    = ((tmpl.flags & SEA_ENT_VISIBLE) != 0) ? 1 : 0;
+            tmpl.col_shape  = (u8)json::as_u32(&doc, json::obj_get(&doc, o, "col_shape"), SEA_COL_AABB);
+            tmpl.is_trigger = json::as_bool(&doc, json::obj_get(&doc, o, "is_trigger"), false) ? 1 : 0;
+            tmpl.is_dynamic = json::as_bool(&doc, json::obj_get(&doc, o, "is_dynamic"), false) ? 1 : 0;
+            f32 ce[3]; ce[0] = 0.0f; ce[1] = 0.0f; ce[2] = 0.0f;
+            if (json::read_f32_arr(&doc, json::obj_get(&doc, o, "col_extents"), &ce[0], 3))
+            {
+                tmpl.col_extents = vec3_f32(ce[0], ce[1], ce[2]);
+            }
+            tmpl.mass = json::as_f32(&doc, json::obj_get(&doc, o, "mass"), 1.0f);
+            project_register_prefab(p, pnm, msh, tex, &tmpl);
+        }
+    }
+
+    json::free(&doc);
+    return true;
+}
+
+/* ---- .seaproj v1/v2 Unified Serialization & Atomic FPFS Persistence ---- */
+
+//# Serialize project_t (v2 JSON if version >= 2 or v2 fields present; else legacy SEA_PROJECT 1 text).
 u8 *project_serialize(project_t *p, u32 *out_len)
 {
     if (!p)
     {
-        if (out_len)
-        {
-            *out_len = 0;
-        }
+        if (out_len) { *out_len = 0; }
         return (u8 *)(0);
+    }
+
+    if (p->version >= 2 || p->world_path[0] != 0 || p->palettes_path[0] != 0 ||
+        p->overlay_count > 0 || p->building_count > 0 || p->data_count > 0 ||
+        p->script_count > 0 || p->bookmark_count > 0)
+    {
+        return project_serialize_json(p, out_len);
     }
 
     _sbuf_t sb;
     _sbuf_init(&sb, 4096);
     if (sb.oom)
     {
-        if (out_len)
-        {
-            *out_len = 0;
-        }
+        if (out_len) { *out_len = 0; }
         return (u8 *)(0);
     }
 
@@ -333,34 +932,14 @@ u8 *project_serialize(project_t *p, u32 *out_len)
     for (u32 i = 0; i < p->asset_count; i++)
     {
         project_asset_t *a = &p->assets[i];
-        if (a->kind == ASSET_SRC_OBJ)
-        {
-            _sbuf_append(&sb, "ASSET_OBJ ");
-        }
-        else if (a->kind == ASSET_SRC_BMP)
-        {
-            _sbuf_append(&sb, "ASSET_BMP ");
-        }
-        else if (a->kind == ASSET_SRC_WAV)
-        {
-            _sbuf_append(&sb, "ASSET_WAV ");
-        }
-        else if (a->kind == ASSET_SRC_IMAGE)
-        {
-            _sbuf_append(&sb, "ASSET IMAGE ");
-        }
-        else if (a->kind == ASSET_SRC_AUDIO)
-        {
-            _sbuf_append(&sb, "ASSET AUDIO ");
-        }
-        else if (a->kind == ASSET_SRC_MODEL)
-        {
-            _sbuf_append(&sb, "ASSET MODEL ");
-        }
-        else
-        {
-            _sbuf_append(&sb, "ASSET_DOC ");
-        }
+        if (a->kind == ASSET_SRC_OBJ)        { _sbuf_append(&sb, "ASSET_OBJ "); }
+        else if (a->kind == ASSET_SRC_BMP)   { _sbuf_append(&sb, "ASSET_BMP "); }
+        else if (a->kind == ASSET_SRC_WAV)   { _sbuf_append(&sb, "ASSET_WAV "); }
+        else if (a->kind == ASSET_SRC_IMAGE) { _sbuf_append(&sb, "ASSET IMAGE "); }
+        else if (a->kind == ASSET_SRC_AUDIO) { _sbuf_append(&sb, "ASSET AUDIO "); }
+        else if (a->kind == ASSET_SRC_MODEL) { _sbuf_append(&sb, "ASSET MODEL "); }
+        else if (a->kind == ASSET_SRC_TEXT)  { _sbuf_append(&sb, "ASSET TEXT "); }
+        else                                 { _sbuf_append(&sb, "ASSET_DOC "); }
         _sbuf_sanitized(&sb, &a->name[0], "asset");
         if (a->path[0] != 0)
         {
@@ -430,29 +1009,34 @@ u8 *project_serialize(project_t *p, u32 *out_len)
 
     if (sb.oom)
     {
-        if (sb.data)
-        {
-            c::free(sb.data);
-        }
-        if (out_len)
-        {
-            *out_len = 0;
-        }
+        if (sb.data) { c::free(sb.data); }
+        if (out_len) { *out_len = 0; }
         return (u8 *)(0);
     }
-    if (out_len)
-    {
-        *out_len = sb.len;
-    }
+    if (out_len) { *out_len = sb.len; }
     return sb.data;
 }
 
-//# Deserialize a SEA_PROJECT 1 manifest buffer into p.
+//# Auto-detecting .seaproj v1 (text) / v2 (JSON) deserializer.
 bool project_deserialize(project_t *p, u8 *buf, u32 len)
 {
     if (!p || !buf || len == 0)
     {
         return false;
+    }
+
+    u32 first = 0;
+    if (len >= 3 && buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF)
+    {
+        first = 3;
+    }
+    while (first < len && (buf[first] == ' ' || buf[first] == '\t' || buf[first] == '\r' || buf[first] == '\n'))
+    {
+        first++;
+    }
+    if (first < len && buf[first] == '{')
+    {
+        return project_deserialize_json(p, buf, len);
     }
 
     u8 *copy = (u8 *)c::malloc((u64)len + 1);
@@ -503,26 +1087,17 @@ bool project_deserialize(project_t *p, u8 *buf, u32 len)
             if (c::strcmp(&key[0], "NAME") == 0)
             {
                 u8 tok[48];
-                if (_parse_token(&lp, &tok[0], 48))
-                {
-                    _copy_str_n(&p->name[0], 48, &tok[0]);
-                }
+                if (_parse_token(&lp, &tok[0], 48)) { _copy_str_n(&p->name[0], 48, &tok[0]); }
             }
             else if (c::strcmp(&key[0], "SCRIPT") == 0)
             {
                 u8 tok[SEA_SCENE_PATH_MAX];
-                if (_parse_token(&lp, &tok[0], SEA_SCENE_PATH_MAX))
-                {
-                    _copy_str_n(&p->game_script[0], SEA_SCENE_PATH_MAX, &tok[0]);
-                }
+                if (_parse_token(&lp, &tok[0], SEA_SCENE_PATH_MAX)) { _copy_str_n(&p->game_script[0], SEA_SCENE_PATH_MAX, &tok[0]); }
             }
             else if (c::strcmp(&key[0], "SCENE") == 0)
             {
                 u8 tok[SEA_SCENE_PATH_MAX];
-                if (_parse_token(&lp, &tok[0], SEA_SCENE_PATH_MAX))
-                {
-                    project_add_scene(p, &tok[0]);
-                }
+                if (_parse_token(&lp, &tok[0], SEA_SCENE_PATH_MAX)) { project_add_scene(p, &tok[0]); }
             }
             else if (c::strcmp(&key[0], "ASSET") == 0)
             {
@@ -533,32 +1108,7 @@ bool project_deserialize(project_t *p, u8 *buf, u32 len)
                 if (_parse_token(&lp, &ttok[0], 24) && _parse_token(&lp, &aname[0], 48))
                 {
                     _parse_token(&lp, &apath[0], 128);
-                    u32 sk = ASSET_SRC_DOC;
-                    if (_sio_streq_ci(&ttok[0], "IMAGE") || _sio_streq_ci(&ttok[0], "IMG"))
-                    {
-                        sk = ASSET_SRC_IMAGE;
-                    }
-                    else if (_sio_streq_ci(&ttok[0], "AUDIO"))
-                    {
-                        sk = ASSET_SRC_AUDIO;
-                    }
-                    else if (_sio_streq_ci(&ttok[0], "MODEL"))
-                    {
-                        sk = ASSET_SRC_MODEL;
-                    }
-                    else if (_sio_streq_ci(&ttok[0], "OBJ"))
-                    {
-                        sk = ASSET_SRC_OBJ;
-                    }
-                    else if (_sio_streq_ci(&ttok[0], "BMP"))
-                    {
-                        sk = ASSET_SRC_BMP;
-                    }
-                    else if (_sio_streq_ci(&ttok[0], "WAV"))
-                    {
-                        sk = ASSET_SRC_WAV;
-                    }
-                    project_add_asset(p, sk, &aname[0], &apath[0]);
+                    project_add_asset(p, _proj_str_to_kind(&ttok[0]), &aname[0], &apath[0]);
                 }
             }
             else if (c::strcmp(&key[0], "ASSET_OBJ") == 0 ||
@@ -567,33 +1117,17 @@ bool project_deserialize(project_t *p, u8 *buf, u32 len)
                      c::strcmp(&key[0], "ASSET_IMG") == 0 ||
                      c::strcmp(&key[0], "ASSET_AUDIO") == 0 ||
                      c::strcmp(&key[0], "ASSET_MODEL") == 0 ||
+                     c::strcmp(&key[0], "ASSET_TEXT") == 0 ||
                      c::strcmp(&key[0], "ASSET_DOC") == 0)
             {
                 u32 sk = ASSET_SRC_DOC;
-                if (c::strcmp(&key[0], "ASSET_OBJ") == 0)
-                {
-                    sk = ASSET_SRC_OBJ;
-                }
-                else if (c::strcmp(&key[0], "ASSET_BMP") == 0)
-                {
-                    sk = ASSET_SRC_BMP;
-                }
-                else if (c::strcmp(&key[0], "ASSET_WAV") == 0)
-                {
-                    sk = ASSET_SRC_WAV;
-                }
-                else if (c::strcmp(&key[0], "ASSET_IMG") == 0)
-                {
-                    sk = ASSET_SRC_IMAGE;
-                }
-                else if (c::strcmp(&key[0], "ASSET_AUDIO") == 0)
-                {
-                    sk = ASSET_SRC_AUDIO;
-                }
-                else if (c::strcmp(&key[0], "ASSET_MODEL") == 0)
-                {
-                    sk = ASSET_SRC_MODEL;
-                }
+                if (c::strcmp(&key[0], "ASSET_OBJ") == 0)        { sk = ASSET_SRC_OBJ; }
+                else if (c::strcmp(&key[0], "ASSET_BMP") == 0)   { sk = ASSET_SRC_BMP; }
+                else if (c::strcmp(&key[0], "ASSET_WAV") == 0)   { sk = ASSET_SRC_WAV; }
+                else if (c::strcmp(&key[0], "ASSET_IMG") == 0)   { sk = ASSET_SRC_IMAGE; }
+                else if (c::strcmp(&key[0], "ASSET_AUDIO") == 0) { sk = ASSET_SRC_AUDIO; }
+                else if (c::strcmp(&key[0], "ASSET_MODEL") == 0) { sk = ASSET_SRC_MODEL; }
+                else if (c::strcmp(&key[0], "ASSET_TEXT") == 0)  { sk = ASSET_SRC_TEXT; }
                 u8 aname[48];
                 u8 apath[128];
                 apath[0] = 0;
@@ -629,29 +1163,17 @@ bool project_deserialize(project_t *p, u8 *buf, u32 len)
             else if (c::strcmp(&key[0], "ARCH") == 0)
             {
                 u8 tok[SEA_ENT_NAME_MAX];
-                if (_parse_token(&lp, &tok[0], SEA_ENT_NAME_MAX))
-                {
-                    entity_set_archetype(&cur, &tok[0]);
-                }
+                if (_parse_token(&lp, &tok[0], SEA_ENT_NAME_MAX)) { entity_set_archetype(&cur, &tok[0]); }
             }
-            else if (c::strcmp(&key[0], "MESH") == 0)
-            {
-                _parse_token(&lp, &pf_mesh[0], 48);
-            }
-            else if (c::strcmp(&key[0], "TEX") == 0)
-            {
-                _parse_token(&lp, &pf_tex[0], 48);
-            }
+            else if (c::strcmp(&key[0], "MESH") == 0) { _parse_token(&lp, &pf_mesh[0], 48); }
+            else if (c::strcmp(&key[0], "TEX") == 0)  { _parse_token(&lp, &pf_tex[0], 48); }
             else if (c::strcmp(&key[0], "SCL") == 0)
             {
                 cur.scale.x = clamp_f32(std::parse_f32(&lp), 0.01f, 200.0f);
                 cur.scale.y = clamp_f32(std::parse_f32(&lp), 0.01f, 200.0f);
                 cur.scale.z = clamp_f32(std::parse_f32(&lp), 0.01f, 200.0f);
             }
-            else if (c::strcmp(&key[0], "COL") == 0)
-            {
-                cur.color = _parse_hex32(&lp) | 0xFF000000;
-            }
+            else if (c::strcmp(&key[0], "COL") == 0)   { cur.color = _parse_hex32(&lp) | 0xFF000000; }
             else if (c::strcmp(&key[0], "FLAGS") == 0)
             {
                 cur.flags   = _parse_hex32(&lp);
@@ -691,7 +1213,7 @@ bool project_deserialize(project_t *p, u8 *buf, u32 len)
     return true;
 }
 
-//# Atomically save a .seaproj manifest to FPFS.
+//# Atomically save a .seaproj manifest (v1 or v2 JSON) to FPFS.
 bool project_save_fpfs(project_t *p, u8 *fpfs_path)
 {
     if (!p || !fpfs_path || fpfs_path[0] != '/')
@@ -702,10 +1224,7 @@ bool project_save_fpfs(project_t *p, u8 *fpfs_path)
     u8 *data = project_serialize(p, &slen);
     if (!data || slen == 0)
     {
-        if (data)
-        {
-            c::free(data);
-        }
+        if (data) { c::free(data); }
         return false;
     }
 
@@ -727,12 +1246,13 @@ bool project_save_fpfs(project_t *p, u8 *fpfs_path)
     if (rc == 0)
     {
         _copy_str_n(&p->project_path[0], SEA_SCENE_PATH_MAX, fpfs_path);
+        _proj_update_dir_from_path(p, fpfs_path);
         return true;
     }
     return false;
 }
 
-//# Load a .seaproj manifest from FPFS.
+//# Load a .seaproj manifest (v1 text or v2 JSON) from FPFS.
 bool project_load_fpfs(project_t *p, u8 *fpfs_path)
 {
     if (!p || !fpfs_path || fpfs_path[0] == 0)
@@ -744,7 +1264,7 @@ bool project_load_fpfs(project_t *p, u8 *fpfs_path)
     {
         return false;
     }
-    if ((ent.flags & FPFS_FLAG_DIR) != 0 || ent.size == 0 || ent.size > 1048576)
+    if ((ent.flags & FPFS_FLAG_DIR) != 0 || ent.size == 0 || ent.size > 4194304)
     {
         return false;
     }
@@ -765,6 +1285,7 @@ bool project_load_fpfs(project_t *p, u8 *fpfs_path)
     if (ok)
     {
         _copy_str_n(&p->project_path[0], SEA_SCENE_PATH_MAX, fpfs_path);
+        _proj_update_dir_from_path(p, fpfs_path);
     }
     return ok;
 }

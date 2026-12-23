@@ -192,6 +192,33 @@ typedef struct {
     u16 hda_format;     /* pre-computed HDA stream format register value     */
 } wav_info_t;
 
+/* ---- Multi-client software audio bus ---- */
+#define HDA_MAX_CLIENTS         16
+#define HDA_BUS_RATE            48000U
+#define HDA_BUS_DMA_FRAMES      4096U
+#define HDA_BUS_BDL_ENTRIES     8U      /* 512 frames = 10.67 ms per IOC IRQ */
+#define HDA_BUS_TARGET_LEAD     1536U   /* 32.0 ms DMA cushion (3x IRQ cadence) */
+#define HDA_BUS_SILENCE_FLOOR   1024U   /* 21.3 ms silence floor when all clients idle */
+#define HDA_BUS_UNDERRUN_GUARD  64U     /* 1.33 ms true HDA FIFO underrun guard */
+#define HDA_BUS_RECOVERY_LEAD   256U    /* 5.33 ms recovery jump only on true underrun */
+#define HDA_CLIENT_RING_FRAMES  8192U
+
+typedef struct {
+    bool     active;
+    bool     is_legacy;
+    u32      owner_task_id;
+    u32      sample_rate;
+    u16      bits;
+    u16      channels;
+    u32      frame_size;
+    u32      gain_q8;
+    i16     *ring_pcm;        /* HDA_CLIENT_RING_FRAMES stereo S16LE frames */
+    u32      ring_pages;      /* PMM page count for ring_pcm */
+    u64      read_fp;         /* 16.16 fixed-point source frame cursor */
+    u64      write_frames;    /* monotonic source frames written */
+    u64      step_fp;         /* ((u64)sample_rate << 16) / HDA_BUS_RATE */
+} hda_client_t;
+
 /* ---- controller state ---- */
 typedef struct {
     u64             mmio_base;      /* BAR0 virtual (identity-mapped) addr   */
@@ -219,6 +246,10 @@ typedef struct {
     u8              volume_pct;     /* cached master volume (0..100)         */
     bool            muted;          /* cached master mute flag               */
     u8              amp_steps;      /* codec output amp NumSteps (<= 0x7F)   */
+    /* multi-client software audio bus */
+    volatile u8     bus_lock;       /* cross-CPU IRQ-safe spinlock for bus + DMA state */
+    u32             active_clients;
+    hda_client_t    clients[HDA_MAX_CLIENTS];
 } hda_controller_t;
 
 /* ---- public API ---- */
@@ -231,10 +262,19 @@ u8   hda_get_volume(void);
 void hda_set_mute(u8 muted);
 u8   hda_get_mute(void);
 
-/* streaming API */
+/* streaming API (legacy per-task default stream + multi-client handle API) */
 i32  hda_stream_open(u32 sample_rate, u16 bits, u16 channels, u32 buf_frames);
 i32  hda_stream_write(u8 *data, u32 size);
 i32  hda_stream_queued_frames(void);
 void hda_stream_stop(void);
+
+i32  hda_client_open(u32 sample_rate, u16 bits, u16 channels, u32 buf_frames);
+i32  hda_client_write(i32 handle, const u8 *data, u32 size);
+i32  hda_client_queued_frames(i32 handle);
+i32  hda_client_set_gain(i32 handle, u32 gain_q8);
+void hda_client_close(i32 handle);
+u32  hda_bus_active_clients(void);
+u32  hda_bus_mix_block(i16 *out_lr, u32 frames);
+void hda_detach_for_task(uint32_t task_id);
 
 #endif /* HDA_H */

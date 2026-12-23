@@ -1,0 +1,282 @@
+/*************************************************************************************//*
+/
+/  PAPER PLAINS — Juniper County (pp4) Proximity Streamer & Active-Door Scheduler
+/   - Per-lot entity pools (never despawns sibling lots sharing a 32m chunk)
+/   - Budgets active detail loads against PP4_DYNAMIC_DOOR_CAP (22 live slots,
+/     strictly respecting the 2 reserved Origin House door slots)
+/   - Retains neighboring lots across 32m chunk edges within hysteresis
+/   - Flushes door open/damage/lock/plank deltas before releasing any lot
+/   - Protects occupied interiors & 2-storey staircases from collider unload
+/   - Bounds per-frame spawn work (configurable max_passes per frame)
+/
+*//*************************************************************************************/
+
+#define PP4_LOAD_DIST_SQ      400.0f /* 20.0 m load radius */
+#define PP4_RETAIN_DIST_SQ    676.0f /* 26.0 m hysteresis & cross-chunk retention */
+#define PP4_FAR_DIST_SQ      5625.0f /* 75.0 m distant facade visibility */
+
+struct pp4_demo_t
+{
+    sea::engine_t     eng;
+    pp4_t             t;
+    pp_world_t        pw;
+    pp_assets_t       pa;
+    pp_survival_t     sv;
+    sea::player_t     pl;
+    sea::chunk_slot_t slots[PP4_STREET_LOTS];
+    u64               far_h[PP4_STREET_LOTS];
+    f32               distances[PP4_STREET_LOTS];
+    u8                pass_done[PP4_STREET_LOTS];
+    u32               lot;
+    u32               active;
+    u32               live_doors;
+    u32               max_passes_per_frame;
+};
+
+//# Spawn the continuous Juniper County street, preload all models, and spawn distant facade proxies.
+bool pp4_setup_street(pp4_demo_t *a)
+{
+    sea::engine_t *e = &a->eng;
+    u64 street = assets_load_model(&e->assets, "street", "/projects/paper_plains/pp4/mesh/street.glb");
+    vec3_f32_t zero = vec3_f32(0.0f, 0.0f, 0.0f);
+    vec3_f32_t one  = vec3_f32(1.0f, 1.0f, 1.0f);
+    if (!street || !sea::spawn_asset(&e->world, street, 0, a->t.world_offset, zero, one, 0xFFFFFFFF))
+    {
+        return false;
+    }
+    /* Decode all East Juniper street static models before movement so streaming incurs zero file reads */
+    for (u32 j = 1; j < PP4_STREET_MODELS; j++)
+    {
+        a->t.models[j] = pp4_load_model(&e->assets, j);
+        if (!a->t.models[j])
+        {
+            return false;
+        }
+    }
+    for (u32 i = 0; i < PP4_STREET_LOTS; i++)
+    {
+        pp4_lot_t *l = &a->t.lots[i];
+        a->slots[i].cx = l->cx;
+        a->slots[i].cz = l->cz;
+        a->pass_done[i] = 0;
+        u64 model = pp4_facade(&e->assets, i);
+        if (!model)
+        {
+            return false;
+        }
+        a->far_h[i] = sea::spawn_asset(&e->world, model, 0, l->origin,
+                                       vec3_f32(0.0f, (f32)l->q * HALF_PI_F32, 0.0f), one, 0xFFFFFFFF);
+        if (!a->far_h[i])
+        {
+            return false;
+        }
+    }
+    a->max_passes_per_frame = 2;
+    sea::player_init(&a->pl, vec3_f32_add(vec3_f32(-60.0f, 0.03f, -28.5f), a->t.world_offset));
+    e->cam.yaw   = 0.0f;
+    e->cam.pitch = 0.0f;
+    return true;
+}
+
+//# Evict the farthest non-occupied, non-stair-occupied active lot to free door slots cleanly.
+bool _pp4_evict_farthest_lot(pp4_demo_t *a, vec3_f32_t gpos, u32 skip_lot)
+{
+    i32 best_ev = -1;
+    f32 max_d   = -1.0f;
+    for (u32 i = 0; i < PP4_STREET_LOTS; i++)
+    {
+        if (i == skip_lot || (a->slots[i].active == 0 && a->pass_done[i] == 0))
+        {
+            continue;
+        }
+        if (pp4_lot_is_occupied(&a->t, i, gpos) || pp4_player_on_stairs(&a->t, i, gpos))
+        {
+            continue;
+        }
+        if (a->distances[i] > max_d)
+        {
+            max_d   = a->distances[i];
+            best_ev = (i32)i;
+        }
+    }
+    if (best_ev < 0)
+    {
+        return false;
+    }
+    pp4_release_lot(&a->t, &a->pw, &a->eng.world, &a->slots[best_ev], (u32)best_ev);
+    a->pass_done[best_ev] = 0;
+    return true;
+}
+
+//# Step proximity streaming with door-slot budgeting, cross-chunk retention, stair guard, and bounded spawn work.
+bool pp4_stream_step(pp4_demo_t *a, u32 max_passes)
+{
+    sea::world_t *w    = &a->eng.world;
+    vec3_f32_t    gpos = sea::chunks_local_to_global(&a->pw.cm, a->pl.feet_pos);
+    f32           nearest = 10000000.0f;
+    bool          changed = false;
+    bool          phys_dirty = false;
+
+    /* 1. Compute distances & find nearest lot */
+    for (u32 i = 0; i < PP4_STREET_LOTS; i++)
+    {
+        vec3_f32_t ctr = pp4_lot_center(&a->t.lots[i]);
+        f32 dx = gpos.x - ctr.x;
+        f32 dz = gpos.z - ctr.z;
+        f32 d2 = dx * dx + dz * dz;
+        a->distances[i] = d2;
+        if (d2 < nearest)
+        {
+            nearest = d2;
+            a->lot  = i;
+        }
+    }
+
+    /* 2. Release departed lots beyond hysteresis, NEVER unloading an occupied interior or staircase */
+    for (u32 i = 0; i < PP4_STREET_LOTS; i++)
+    {
+        if (a->slots[i].active == 0 && a->pass_done[i] == 0)
+        {
+            continue;
+        }
+        if (pp4_lot_is_occupied(&a->t, i, gpos) || pp4_player_on_stairs(&a->t, i, gpos))
+        {
+            continue;
+        }
+        /* Retain nearest cross-32m-chunk neighbor within PP4_RETAIN_DIST_SQ */
+        bool cross_edge = (a->t.lots[i].cx != a->t.lots[a->lot].cx ||
+                           a->t.lots[i].cz != a->t.lots[a->lot].cz);
+        f32 rel_lim = cross_edge ? PP4_RETAIN_DIST_SQ : (PP4_RETAIN_DIST_SQ - 100.0f);
+        if (a->distances[i] > rel_lim)
+        {
+            pp4_release_lot(&a->t, &a->pw, w, &a->slots[i], i);
+            a->pass_done[i] = 0;
+            changed    = true;
+            phys_dirty = true;
+        }
+    }
+
+    /* 3. Bounded nearest-first incremental pass spawning respecting PP4_DYNAMIC_DOOR_CAP (22 slots) */
+    u32 budget = (max_passes > 0) ? max_passes : 1;
+    while (budget > 0)
+    {
+        i32 pick_lot = -1;
+        f32 best_d   = PP4_LOAD_DIST_SQ;
+        for (u32 i = 0; i < PP4_STREET_LOTS; i++)
+        {
+            if (a->pass_done[i] >= 5)
+            {
+                continue;
+            }
+            bool want = (a->distances[i] < PP4_LOAD_DIST_SQ) ||
+                        (a->pass_done[i] > 0 && a->distances[i] < PP4_RETAIN_DIST_SQ) ||
+                        pp4_lot_is_occupied(&a->t, i, gpos);
+            if (!want)
+            {
+                continue;
+            }
+            f32 score = a->distances[i];
+            if (a->pass_done[i] > 0)
+            {
+                score = score * 0.5f; /* finish in-progress lot promptly */
+            }
+            if (pick_lot < 0 || score < best_d)
+            {
+                best_d   = score;
+                pick_lot = (i32)i;
+            }
+        }
+        if (pick_lot < 0)
+        {
+            break;
+        }
+        u32 next_pass = (u32)a->pass_done[pick_lot] + 1;
+        if (next_pass == 4)
+        {
+            /* Ensure real live door-slot headroom before registering this lot's doors */
+            u32 need = a->t.lots[pick_lot].door_count;
+            while (pp4_count_active_doors(&a->pw) + need > PP4_DYNAMIC_DOOR_CAP)
+            {
+                if (!_pp4_evict_farthest_lot(a, gpos, (u32)pick_lot))
+                {
+                    break;
+                }
+                changed    = true;
+                phys_dirty = true;
+            }
+            if (pp4_count_active_doors(&a->pw) + need > PP4_DYNAMIC_DOOR_CAP)
+            {
+                break;
+            }
+        }
+        if (!pp4_spawn_pass(&a->t, &a->pw, w, &a->eng.assets, &a->slots[pick_lot], (u32)pick_lot, next_pass))
+        {
+            return false;
+        }
+        a->pass_done[pick_lot] = (u8)next_pass;
+        if (next_pass == 2 || next_pass == 3 || next_pass == 4)
+        {
+            phys_dirty = true;
+        }
+        if (next_pass >= 5)
+        {
+            a->slots[pick_lot].active = 1;
+            changed = true;
+        }
+        budget--;
+    }
+
+    /* 4. Update active counts, live door count & distant facade proxy visibility */
+    a->active     = 0;
+    a->live_doors = pp4_count_active_doors(&a->pw);
+    for (u32 i = 0; i < PP4_STREET_LOTS; i++)
+    {
+        bool ready_lot = (a->slots[i].active != 0 && a->pass_done[i] >= 5);
+        if (ready_lot)
+        {
+            a->active++;
+        }
+        sea::entity_t *proxy = sea::entity_get(w, a->far_h[i]);
+        if (proxy)
+        {
+            proxy->visible = (!ready_lot && a->distances[i] < PP4_FAR_DIST_SQ) ? 1 : 0;
+        }
+    }
+
+    if (phys_dirty)
+    {
+        sea::phys_clear(&a->pw.pw);
+        sea::phys_sync_world(&a->pw.pw, w);
+    }
+    if (changed)
+    {
+        u8 log[96];
+        c::snprintf(&log[0], 96, "STREET groups=%u doors=%u/%u nearest=%u\n",
+                    (u64)a->active, (u64)a->live_doors, (u64)PP4_DYNAMIC_DOOR_CAP, (u64)a->lot);
+        c::dbg_log(&log[0]);
+    }
+    return true;
+}
+
+//# Default streamer step (bounded per-frame spawn work; pass large budget via pp4_stream_step for instant sync).
+bool pp4_stream(pp4_demo_t *a)
+{
+    u32 mp = (a->max_passes_per_frame > 0) ? a->max_passes_per_frame : 2;
+    return pp4_stream_step(a, mp);
+}
+
+//# Cleanly flush and release all 24 Juniper County lot entity pools and backing arrays (0 leaks).
+void pp4_release_street(pp4_demo_t *a)
+{
+    for (u32 i = 0; i < PP4_STREET_LOTS; i++)
+    {
+        pp4_release_lot(&a->t, &a->pw, &a->eng.world, &a->slots[i], i);
+        a->pass_done[i] = 0;
+        if (a->slots[i].ents)
+        {
+            c::free((u8 *)a->slots[i].ents);
+            a->slots[i].ents    = (u64 *)(0);
+            a->slots[i].ent_cap = 0;
+        }
+    }
+}

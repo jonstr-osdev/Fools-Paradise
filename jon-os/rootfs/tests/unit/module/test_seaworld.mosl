@@ -1,0 +1,445 @@
+// ================================================================
+// TEST: Stage 2D-2F -- Sparse Components, .scene v2, .seaproj v2,
+//       .seaworld, Dirty Chunks/Water, Incremental Physics,
+//       Runtime v2/Mounts/jit_module, Kit/Cutscene/Dialogue JSON,
+//       and GUID Deltas
+// ================================================================
+
+#include "/lib/sea/sea.mosl"
+#include "/lib/sea/kit/items.mosl"
+#include "/lib/sea/kit/vitals.mosl"
+#include "/lib/sea/kit/director.mosl"
+#include "/lib/sea/kit/radio.mosl"
+#include "/lib/sea/kit/shelter.mosl"
+
+namespace test_seaworld
+{
+
+void run()
+{
+    _mod_start("seaworld_stage2");
+
+    c::fpfs_set_read_only(0);
+    u8 *sb = c::fpfs_get_super();
+    u32 root_lba  = *(u32 *)(sb + 32);
+    u32 root_secs = *(u32 *)(sb + 36);
+
+    // 1. Sparse components, GUIDs, SEA_ENT_TRANSIENT, spatial queries, & .scene v2 round-trip
+    asset_mgr_t am;
+    assets_init(&am, 64, (aot_mixer_t *)(0));
+    sea::world_t w;
+    sea::world_init(&w, 64);
+    sea::world_bind_assets(&w, &am);
+    gfx_camera_f32_t cam;
+    gfx_camera_f32_init(&cam, vec3_f32(0.0f, 4.0f, 10.0f), 65.0f, 1.5f, 0.1f, 200.0f);
+
+    u64 mh = assets_push_mesh(&am, "cube", sea::mesh_cube(1.0f));
+    u64 parent_h = sea::spawn_asset(&w, mh, 0, vec3_f32(10.0f, 0.0f, 20.0f),
+                                    vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+    sea::entity_t *pe = sea::entity_get(&w, parent_h);
+    c::strncpy(&pe->name[0], "house_root", 31);
+    pe->layer_mask = 0x05;
+    pe->col_offset = vec3_f32(0.0f, 1.25f, 0.0f);
+    sea::entity_set_uv_xform(pe, 0.25f, 0.5f, 2.0f, 3.0f);
+    u64 parent_guid = pe->guid;
+    _check(parent_guid != 0 && sea::world_find_by_guid(&w, parent_guid) == parent_h,
+           "entity gets stable 64-bit GUID and world_find_by_guid resolves it");
+
+    // Attach Volume, Surface, Interact, Door, Fort, Audio, Particle, Anchor, Prefab, Rig components
+    sea::vol_comp_t *vc = sea::world_attach_volume(&w, parent_h);
+    vc->kind_mask    = SEA_VOL_INTERIOR | SEA_VOL_PROCGEN_EXCLUDE;
+    vc->shape        = SEA_VOL_SHAPE_BOX;
+    vc->half_extents = vec3_f32(5.0f, 4.0f, 5.0f);
+    vc->priority     = 10;
+    c::strncpy(&vc->tag[0], "home_int", 23);
+
+    sea::surface_comp_t *sc = sea::world_attach_surface(&w, parent_h);
+    sc->surface_kind = SEA_SURF_WOOD;
+    sc->half_extents = vec3_f32(5.0f, 2.0f, 5.0f);
+    sc->priority     = 5;
+
+    sea::interact_comp_t *ic = sea::world_attach_interact(&w, parent_h);
+    ic->kind        = SEA_INT_LOOT;
+    ic->radius      = 3.0f;
+    ic->target_guid = 42;
+    c::strncpy(&ic->prompt[0], "Search Cabinet", 47);
+    c::strncpy(&ic->loot_table[0], "kitchen_basic", 31);
+
+    sea::door_comp_t *dc = sea::world_attach_door(&w, parent_h);
+    dc->closed_yaw     = 0.0f;
+    dc->open_angle_deg = 90.0f;
+    dc->locked         = 1;
+
+    sea::fort_comp_t *fc = sea::world_attach_fort(&w, parent_h);
+    fc->slot_kind = 1;
+    fc->planks    = 2;
+    fc->hp        = 66.0f;
+
+    sea::audio_comp_t *ac = sea::world_attach_audio(&w, parent_h);
+    c::strncpy(&ac->asset_name[0], "hum_fridge", 47);
+    ac->max_dist = 12.0f;
+    ac->volume   = 0.8f;
+    ac->loop     = 1;
+
+    sea::particle_comp_t *pc = sea::world_attach_particle(&w, parent_h);
+    pc->rate     = 6.0f;
+    pc->lifetime = 1.5f;
+    pc->color0   = 0xFFCCCCCC;
+    pc->color1   = 0x00444444;
+
+    sea::anchor_comp_t *anc = sea::world_attach_anchor(&w, parent_h);
+    c::strncpy(&anc->anchor_kind[0], "player_spawn", 23);
+    c::strncpy(&anc->tag[0], "bed_spawn", 31);
+    anc->yaw_deg = 45.0f;
+
+    sea::prefab_ref_comp_t *prc = sea::world_attach_prefab(&w, parent_h);
+    c::strncpy(&prc->prefab_name[0], "house", 47);
+    c::strncpy(&prc->prefab_path[0], "/projects/paper_plains/prefabs/house.prefab", 127);
+    prc->override_mask = 0x05;
+
+    sea::rig_profile_comp_t *rpc = sea::world_attach_rig(&w, parent_h);
+    c::strncpy(&rpc->profile_name[0], "humanoid", 31);
+    rpc->idle_clip = 0;
+    rpc->walk_clip = 1;
+    rpc->run_clip  = 2;
+    rpc->speed_scale = 1.2f;
+
+    // Spatial queries
+    _check(sea::world_query_volume(&w, vec3_f32(11.0f, 1.0f, 21.0f), SEA_VOL_INTERIOR),
+           "world_query_volume detects point inside INTERIOR volume");
+    _check(sea::world_point_procgen_excluded(&w, 12.0f, 19.0f) &&
+           !sea::world_point_procgen_excluded(&w, 50.0f, 50.0f),
+           "world_point_procgen_excluded checks PROCGEN_EXCLUDE accurately");
+    _check(sea::world_query_surface(&w, vec3_f32(10.0f, 0.5f, 20.0f), SEA_SURF_GRASS) == SEA_SURF_WOOD,
+           "world_query_surface returns WOOD surface tag");
+    _check(sea::world_find_nearest_interactable(&w, vec3_f32(11.0f, 0.0f, 20.0f), 4.0f) == parent_h,
+           "world_find_nearest_interactable finds tagged entity");
+    _check(sea::world_find_anchor(&w, "player_spawn", "bed_spawn") == parent_h,
+           "world_find_anchor finds spawn anchor by kind+tag");
+
+    // Parented child + transient entity (transient MUST be skipped on serialize!)
+    u64 child_h = sea::spawn_asset(&w, mh, 0, vec3_f32(2.0f, 1.0f, 0.0f),
+                                   vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFF88CCFF);
+    sea::entity_set_parent(&w, child_h, parent_h);
+    u64 trans_h = sea::spawn_asset(&w, mh, 0, vec3_f32(0.0f, 5.0f, 0.0f),
+                                   vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFF0000);
+    sea::entity_get(&w, trans_h)->flags = sea::entity_get(&w, trans_h)->flags | SEA_ENT_TRANSIENT;
+
+    // Incremental physics test: parent movement & mesh_bump_version auto-resync without phys_clear!
+    sea::phys_world_t pw;
+    sea::phys_init(&pw, 4.0f);
+    sea::entity_set_collider(sea::entity_get(&w, child_h), SEA_COL_AABB, vec3_f32(0.0f, 0.0f, 0.0f), false, SEA_LAYER_WORLD, SEA_LAYER_ALL);
+    sea::world_update_transforms(&w);
+    sea::phys_sync_world(&pw, &w);
+    // Move parent +10 on X -> child world X moves from 12 to 22!
+    sea::entity_get(&w, parent_h)->pos.x = 20.0f;
+    sea::world_update_transforms(&w);
+    sea::phys_sync_world(&pw, &w);
+    sea::ray_hit_t hit;
+    bool hit_moved = sea::raycast(&pw, &w, vec3_f32(22.0f, 5.0f, 20.0f), vec3_f32(0.0f, -1.0f, 0.0f), 10.0f, SEA_LAYER_ALL, true, &hit);
+    _check(hit_moved && hit.ent_h == child_h,
+           "incremental phys_sync_world tracks moved parent transform without phys_clear");
+    sea::entity_get(&w, parent_h)->pos.x = 10.0f;
+    sea::phys_shutdown(&pw);
+
+    // .scene v2 serialize -> deserialize into fresh world
+    u32 slen = 0;
+    u8 *stxt = sea::scene_serialize(&w, &cam, &slen);
+    _check(stxt != (u8 *)(0) && slen > 50, "scene_serialize v2 succeeds");
+
+    sea::world_t w2;
+    sea::world_init(&w2, 64);
+    sea::world_bind_assets(&w2, &am);
+    _check(sea::scene_deserialize(&w2, &cam, stxt, slen), "scene_deserialize v2 succeeds");
+    c::free(stxt);
+    _check(w2.ents.count == 2, "scene v2 skipped SEA_ENT_TRANSIENT (2 persisted entities)");
+    u64 p2_h = sea::world_find_by_guid(&w2, parent_guid);
+    _check(p2_h != 0, "scene v2 preserved exact 64-bit GUID");
+    sea::entity_t *pe2 = sea::entity_get(&w2, p2_h);
+    _check(pe2->layer_mask == 0x05 && pe2->uv_scale_u > 1.99f && pe2->col_offset.y > 1.24f,
+           "scene v2 preserved LAYER, UV, and COL_OFF");
+    sea::vol_comp_t *vc2 = sea::world_get_volume(&w2, p2_h);
+    sea::door_comp_t *dc2 = sea::world_get_door(&w2, p2_h);
+    sea::rig_profile_comp_t *rpc2 = sea::world_get_rig(&w2, p2_h);
+    _check(vc2 != (sea::vol_comp_t *)(0) && vc2->priority == 10 && c::strcmp(&vc2->tag[0], "home_int") == 0,
+           "scene v2 round-tripped VolumeComponent");
+    _check(dc2 != (sea::door_comp_t *)(0) && dc2->locked == 1 && dc2->open_angle_deg > 89.0f,
+           "scene v2 round-tripped DoorComponent");
+    _check(rpc2 != (sea::rig_profile_comp_t *)(0) && rpc2->run_clip == 2 && c::strcmp(&rpc2->profile_name[0], "humanoid") == 0,
+           "scene v2 round-tripped RigProfile");
+    // Verify child re-linked to parent via PARENT_GUID
+    u64 c2_parent = 0;
+    for (u32 i = 1; i < w2.ents.top; i++)
+    {
+        if ((w2.ents.gen[i] & 1) != 0)
+        {
+            sea::entity_t *ce = (sea::entity_t *)pool_at(&w2.ents, i);
+            if (ce->guid != parent_guid)
+            {
+                c2_parent = ce->parent_h;
+            }
+        }
+    }
+    _check(c2_parent == p2_h, "scene v2 resolved PARENT_GUID hierarchy cleanly");
+
+    sea::world_shutdown(&w2);
+    sea::world_shutdown(&w);
+
+    // 2. .seaproj v2 JSON round-trip
+    sea::project_t prj;
+    sea::project_init(&prj, "Paper Plains");
+    prj.version = 2;
+    c::strncpy(&prj.world_path[0], "/projects/paper_plains/world.seaworld", 127);
+    c::strncpy(&prj.palettes_path[0], "/projects/paper_plains/assets/palettes.json", 127);
+    sea::project_add_overlay(&prj, "origin", "/projects/paper_plains/overlays/origin.scene", 0, 0);
+    sea::project_add_building(&prj, "home", "/projects/paper_plains/buildings/home.seabld");
+    sea::project_add_data_file(&prj, "items", "items", "/projects/paper_plains/data/items.json");
+    sea::project_add_script(&prj, "main", "/projects/paper_plains/paper_plains.mosl");
+    sea::project_add_bookmark(&prj, "Home", vec3_f32(1.0f, 2.0f, 3.0f), 0.5f, -0.2f);
+    sea::project_add_asset_ex(&prj, ASSET_SRC_IMAGE, "bush", "/projects/paper_plains/assets/bush.png", true, 0x00FF00FF, 16);
+    u32 plen = 0;
+    u8 *ptxt = sea::project_serialize(&prj, &plen);
+    _check(ptxt != (u8 *)(0) && ptxt[0] == '{', "project v2 serializes as JSON");
+    sea::project_t prj2;
+    sea::project_init(&prj2);
+    _check(sea::project_deserialize(&prj2, ptxt, plen), "project v2 JSON deserializes cleanly");
+    c::free(ptxt);
+    _check(prj2.version == 2 && prj2.overlay_count == 1 && prj2.building_count == 1 &&
+           prj2.data_count == 1 && prj2.script_count == 1 && prj2.bookmark_count == 1 &&
+           prj2.asset_count == 1 && prj2.assets[0].alpha_key != 0 &&
+           c::strcmp(&prj2.world_path[0], "/projects/paper_plains/world.seaworld") == 0,
+           "project v2 preserved world, overlays, buildings, data, scripts, bookmarks & alpha-key");
+    sea::project_shutdown(&prj2);
+    sea::project_shutdown(&prj);
+
+    // 3. .seaworld JSON + Terrain rect pads/splines/deltas + Chunks dirty + Water selective rebuild
+    sea::world_config_t wcfg;
+    sea::world_config_init(&wcfg, "TestPlains");
+    sea::terrain_t ter;
+    sea::terrain_init(&ter, 0x1337, 32.0f, 8, 0.02f, 4.0f, 0.0f, 3);
+    sea::terrain_add_pad(&ter, 0.0f, 0.0f, 8.0f, 4.0f, 2.0f);
+    sea::terrain_add_rect_pad(&ter, 40.0f, 0.0f, 6.0f, 4.0f, 0.5f, 2.0f, 3.5f, SEA_TERRAIN_MODE_FLATTEN);
+    i32 sp_i = sea::terrain_add_spline(&ter, "creek_0", SEA_TERRAIN_SPLINE_CREEK, SEA_TERRAIN_MODE_CARVE, 4.0f, 3.0f, -2.5f);
+    sea::terrain_spline_add_pt(&ter, sp_i, -16.0f, 16.0f, 0.0f, 0.0f);
+    sea::terrain_spline_add_pt(&ter, sp_i, 16.0f, 16.0f, 0.0f, 0.0f);
+    sea::terrain_brush_paint(&ter, 4.0f, 4.0f, 4.0f, 1.5f);
+    f32 h_pad = sea::terrain_height_at(&ter, 0.0f, 0.0f);
+    f32 h_crk = sea::terrain_height_at(&ter, 0.0f, 16.0f);
+    _check(h_pad > 1.8f && h_crk < 0.0f, "terrain pads, splines, and brush deltas affect height_at");
+
+    sea::biome_world_t bw;
+    sea::biomes_init(&bw, 0xBEEF);
+    sea::biome_def_t bd = sea::biome_def_default(0, "Plains");
+    sea::biomes_register(&bw, &bd);
+    sea::water_sys_t ws;
+    sea::water_init(&ws);
+    sea::water_set_table(&ws, true, -0.5f, 0, SEA_FLUID_CREEK, 0);
+    sea::water_vol_t wv = sea::water_vol_default(SEA_FLUID_WATER);
+    wv.min_x = 10.0f; wv.max_x = 20.0f; wv.min_z = 10.0f; wv.max_z = 20.0f; wv.surface_y = 0.5f;
+    sea::water_add_volume(&ws, &wv);
+    sea::chunk_mgr_t cm;
+    sea::chunks_init(&cm, 32.0f, 1, 4);
+    sea::chunks_register_overlay(&cm, 0, 0, "/projects/paper_plains/overlays/origin.scene", 0.0f, 0.0f, 20.0f);
+    sea::clock_t clk;
+    sea::clock_init(&clk, 10.5f, 2.0f, 3, 4);
+
+    _check(sea::seaworld_save_fpfs("/_s2_world.seaworld", &wcfg, &ter, &bw, &ws, &cm, &clk),
+           "seaworld_save_fpfs writes JSON manifest");
+
+    sea::world_config_t wcfg2;
+    sea::terrain_t ter2;
+    sea::terrain_init(&ter2, 1, 32.0f, 8, 0.02f, 4.0f, 0.0f, 2);
+    sea::biome_world_t bw2;
+    sea::biomes_init(&bw2, 1);
+    sea::water_sys_t ws2;
+    sea::water_init(&ws2);
+    sea::chunk_mgr_t cm2;
+    sea::chunks_init(&cm2, 32.0f, 1, 4);
+    sea::clock_t clk2;
+    sea::clock_init(&clk2, 0.0f, 1.0f, 1, 0);
+    _check(sea::seaworld_load_fpfs("/_s2_world.seaworld", &wcfg2, &ter2, &bw2, &ws2, &cm2, &clk2),
+           "seaworld_load_fpfs reads back manifest");
+    _check(ter2.seed == 0x1337 && ter2.pad_count == 1 && ter2.rect_pad_count == 1 &&
+           ter2.spline_count == 1 && ter2.delta_chunk_count >= 1 &&
+           ws2.table_enabled == 1 && ws2.volume_count == 1 &&
+           cm2.overlay_count == 1 && clk2.day == 3 && sea::clock_hour(&clk2) == 10,
+           "seaworld round-trip preserved terrain, splines, deltas, water, overlays, and clock");
+    c::fpfs_delete(root_lba, root_secs, "_s2_world.seaworld");
+
+    // Verify dirty chunk & water_rebuild_chunk
+    sea::world_t ww;
+    sea::world_init(&ww, 64);
+    sea::world_bind_assets(&ww, &am);
+    sea::chunks_update(&cm, &ww, vec3_f32(0.0f, 0.0f, 0.0f));
+    sea::chunk_slot_t *s0 = sea::chunks_find(&cm, 0, 0);
+    _check(s0 != (sea::chunk_slot_t *)(0), "chunk (0,0) loaded");
+    u64 weh1 = sea::water_spawn_chunk(&ws, &ww, &cm, s0, &ter, 0, 0, 8, 0.25f, true, &bw);
+    u64 weh2 = sea::water_rebuild_chunk(&ws, &ww, &cm, s0, &ter, 8, 0.25f, true, &bw);
+    _check(weh1 != 0 && weh2 != 0 && weh2 != weh1, "water_rebuild_chunk replaces chunk water cleanly");
+    sea::chunks_mark_dirty(&cm, 0, 0);
+    _check(s0->dirty != 0, "chunks_mark_dirty marks slot dirty");
+    sea::chunks_shutdown(&cm, &ww);
+    sea::chunks_shutdown(&cm2, (sea::world_t *)(0));
+    sea::terrain_shutdown(&ter);
+    sea::terrain_shutdown(&ter2);
+    sea::water_shutdown(&ws);
+    sea::water_shutdown(&ws2);
+    sea::world_shutdown(&ww);
+
+    // 4. Runtime v2 virtual mounts (PIE sandboxing) & jit_module_t game script load/unload
+    sea::runtime_t rt;
+    c::memset((u8 *)&rt, 0, sizeof(sea::runtime_t));
+    sea::runtime_mounts_default(&rt.mounts, "/projects/paper_plains", true);
+    u8 pbuf[128];
+    sea::runtime_resolve_path(&rt, "project://world.seaworld", &pbuf[0], 128);
+    _check(c::strcmp(&pbuf[0], "/projects/paper_plains/world.seaworld") == 0, "project:// resolves");
+    sea::runtime_resolve_path(&rt, "save://paper_plains_run.sav", &pbuf[0], 128);
+    _check(c::strcmp(&pbuf[0], "/tmp/pie_saves/paper_plains_run.sav") == 0, "PIE save:// sandboxed");
+    sea::runtime_resolve_path(&rt, "/saves/paper_plains_run.sav", &pbuf[0], 128);
+    _check(c::strcmp(&pbuf[0], "/tmp/pie_saves/paper_plains_run.sav") == 0, "PIE redirects /saves/ to sandbox");
+
+    u8 *script_src = "void _s2_on_init(sea::runtime_t *r) { }\nsea::sea_game_module_t _m;\n_m.on_play_init = (u8 *)&_s2_on_init;\nsea::register_game_module(&_m);\n";
+    c::fpfs_create(root_lba, root_secs, "_s2_gmod.mosl", script_src, (u32)c::strlen(script_src));
+    sea::loaded_game_module_t lm;
+    c::memset((u8 *)&lm, 0, sizeof(sea::loaded_game_module_t));
+    _check(sea::load_game_module("/_s2_gmod.mosl", &lm, "s2_gmod"), "load_game_module compiles into jit_module_t");
+    _check(lm.loaded && lm.has_v2_module && lm.mod.on_play_init != (u8 *)(0),
+           "load_game_module captured sea_game_module_t callbacks");
+    // Reload cleanly a second time to verify destroy + recreate without leaks or redef errors
+    _check(sea::load_game_module("/_s2_gmod.mosl", &lm, "s2_gmod"), "reload load_game_module succeeds cleanly");
+    sea::unload_game_module(&lm);
+    _check(!lm.loaded && lm.jit_mod == (u8 *)(0), "unload_game_module destroys jit_module_t cleanly");
+    c::fpfs_delete(root_lba, root_secs, "_s2_gmod.mosl");
+
+    // 5. Layer 2 kit/*, cutscene, dialogue_bank JSON round-trips & save_io GDELTA
+    sea::item_db_t idb;
+    sea::item_db_init(&idb);
+    sea::item_def_t id1;
+    c::memset((u8 *)&id1, 0, sizeof(sea::item_def_t));
+    id1.id = 10; c::strncpy(&id1.name[0], "Beans", 31); id1.category = KIT_CAT_CONSUMABLE; id1.max_stack = 4; id1.vital_delta[1] = 35.0f;
+    sea::item_db_register(&idb, &id1);
+    sea::loot_table_t lt;
+    c::memset((u8 *)&lt, 0, sizeof(sea::loot_table_t));
+    lt.id = 1; c::strncpy(&lt.name[0], "pantry", 31); lt.min_rolls = 1; lt.max_rolls = 2; lt.entry_count = 1;
+    lt.entries[0].def_id = 10; lt.entries[0].min_count = 1; lt.entries[0].max_count = 2; lt.entries[0].weight = 1.0f; lt.entries[0].min_cond = 80; lt.entries[0].max_cond = 100;
+    sea::item_db_register_loot_table(&idb, &lt);
+    json::writer_t jw;
+    json::w_init(&jw, 2048, true);
+    _check(sea::item_db_serialize_json(&idb, &jw), "item_db_serialize_json succeeds");
+    sea::item_db_t idb2;
+    _check(sea::item_db_deserialize_json(&idb2, jw.buf, jw.len) &&
+           idb2.def_count == 1 && idb2.loot_table_count == 1 && idb2.defs[0].vital_delta[1] > 34.0f,
+           "item_db JSON round-trip preserved items & loot tables");
+    sea::rng_t lrng;
+    sea::rng_seed(&lrng, 123, 456);
+    u32 r_did = 0; u32 r_cnt = 0; u8 r_cnd = 0;
+    _check(sea::item_db_roll_loot(&idb2, 1, &lrng, &r_did, &r_cnt, &r_cnd) && r_did == 10 && r_cnt >= 1 && r_cnd >= 80,
+           "item_db_roll_loot rolls valid item from JSON-loaded table");
+    json::w_free(&jw);
+
+    sea::kit_vitals_t vit;
+    sea::vitals_init(&vit);
+    sea::vital_def_t vd;
+    c::memset((u8 *)&vd, 0, sizeof(sea::vital_def_t));
+    vd.id = 1; c::strncpy(&vd.name[0], "Health", 23); vd.max_val = 100.0f; vd.default_val = 90.0f;
+    sea::vitals_register(&vit, &vd);
+    json::w_init(&jw, 1024, true);
+    sea::vitals_defs_serialize_json(&vit, &jw);
+    sea::kit_vitals_t vit2;
+    _check(sea::vitals_defs_deserialize_json(&vit2, jw.buf, jw.len) && vit2.def_count == 1 && vit2.values[0] > 89.0f,
+           "vitals JSON round-trip succeeds");
+    json::w_free(&jw);
+
+    sea::kit_director_t dir;
+    sea::director_init(&dir, 0x999);
+    sea::weather_def_t wdf;
+    c::memset((u8 *)&wdf, 0, sizeof(sea::weather_def_t));
+    wdf.id = 1; c::strncpy(&wdf.name[0], "Overcast", 23); wdf.fog_mult = 1.4f; wdf.weight = 2.0f;
+    sea::director_add_weather(&dir, &wdf);
+    json::w_init(&jw, 1024, true);
+    sea::director_defs_serialize_json(&dir, &jw);
+    sea::kit_director_t dir2;
+    _check(sea::director_defs_deserialize_json(&dir2, jw.buf, jw.len) && dir2.weather_count == 1 && dir2.weathers[0].fog_mult > 1.39f,
+           "director JSON round-trip succeeds");
+    json::w_free(&jw);
+
+    sea::kit_radio_t rad;
+    sea::radio_init(&rad);
+    sea::radio_station_t rst;
+    c::memset((u8 *)&rst, 0, sizeof(sea::radio_station_t));
+    rst.id = 5; rst.band = KIT_BAND_FM; rst.freq_khz = 98500.0f; rst.active = 1;
+    c::strncpy(&rst.label[0], "WJNP", 31); c::strncpy(&rst.tts_text[0], "Stay indoors.", 223);
+    sea::radio_add_station(&rad, &rst);
+    json::w_init(&jw, 1024, true);
+    sea::radio_stations_serialize_json(&rad, &jw);
+    sea::kit_radio_t rad2;
+    _check(sea::radio_stations_deserialize_json(&rad2, jw.buf, jw.len) && rad2.station_count == 1 &&
+           c::strcmp(&rad2.stations[0].label[0], "WJNP") == 0,
+           "radio JSON round-trip succeeds");
+    json::w_free(&jw);
+
+    sea::shelter_preset_t shp;
+    sea::shelter_preset_init(&shp, 2, "HomeBase");
+    sea::fort_slot_init(&shp.slots[0], 0, 0, 1, KIT_SLOT_WINDOW);
+    shp.slots[0].planks = 2; shp.slot_count = 1;
+    json::w_init(&jw, 1024, true);
+    sea::shelter_defs_serialize_json(&shp, &jw);
+    sea::shelter_preset_t shp2;
+    _check(sea::shelter_defs_deserialize_json(&shp2, jw.buf, jw.len) && shp2.slot_count == 1 && shp2.slots[0].planks == 2,
+           "shelter JSON round-trip succeeds");
+    json::w_free(&jw);
+
+    sea::cutscene_t cut;
+    sea::cutscene_init(&cut);
+    sea::cutscene_add_static(&cut, 2.5f, vec3_f32(1.0f, 2.0f, 3.0f), 0.4f, -0.1f, "Opening", "Radio", "Test line");
+    json::w_init(&jw, 1024, true);
+    sea::cutscene_serialize_json(&cut, &jw, "Intro");
+    sea::cutscene_t cut2;
+    _check(sea::cutscene_deserialize_json(&cut2, jw.buf, jw.len) && cut2.shot_count == 1 &&
+           c::strcmp(&cut2.shots[0].title_text[0], "Opening") == 0,
+           "cutscene JSON round-trip succeeds");
+    json::w_free(&jw);
+
+    sea::dialogue_bank_t dbk;
+    sea::dialogue_bank_init(&dbk);
+    sea::dialogue_entry_t de;
+    c::memset((u8 *)&de, 0, sizeof(sea::dialogue_entry_t));
+    de.id = 1; de.kind = SEA_DLG_KIND_NOTE; c::strncpy(&de.key[0], "fridge_note", 31);
+    c::strncpy(&de.text[0], "Gone to Juniper.", SEA_DLG_MAX_TEXT - 1);
+    sea::dialogue_bank_add(&dbk, &de);
+    json::w_init(&jw, 1024, true);
+    sea::dialogue_bank_serialize_json(&dbk, &jw);
+    sea::dialogue_bank_t dbk2;
+    sea::dialogue_bank_init(&dbk2);
+    _check(sea::dialogue_bank_deserialize_json(&dbk2, jw.buf, jw.len) && dbk2.count == 1 &&
+           sea::dialogue_bank_find_key(&dbk2, "fridge_note") != (sea::dialogue_entry_t *)(0),
+           "dialogue_bank JSON round-trip succeeds");
+    json::w_free(&jw);
+    sea::dialogue_bank_shutdown(&dbk2);
+    sea::dialogue_bank_shutdown(&dbk);
+
+    // save_io GDELTA round-trip
+    sea::save_doc_t sdoc;
+    sea::save_init(&sdoc);
+    _check(sea::save_set_guid_delta(&sdoc, 0x5EA0000000001234, 0x4C4F4F54, 1, 0.5f, 0x03),
+           "save_set_guid_delta stores entry");
+    u32 sav_len = 0;
+    u8 *sav_txt = sea::save_serialize(&sdoc, &sav_len);
+    sea::save_doc_t sdoc2;
+    sea::save_init(&sdoc2);
+    _check(sea::save_deserialize(&sdoc2, sav_txt, sav_len), "save_deserialize parses GDELTA");
+    c::free(sav_txt);
+    sea::guid_delta_t gd_out;
+    _check(sea::save_get_guid_delta(&sdoc2, 0x5EA0000000001234, 0x4C4F4F54, &gd_out) &&
+           gd_out.val_i == 1 && gd_out.flags == 0x03,
+           "save_get_guid_delta retrieves exact persisted GUID delta");
+    sea::save_shutdown(&sdoc2);
+    sea::save_shutdown(&sdoc);
+
+    assets_destroy(&am);
+    _mod_end();
+}
+
+} // namespace test_seaworld
+
+test_seaworld::run();

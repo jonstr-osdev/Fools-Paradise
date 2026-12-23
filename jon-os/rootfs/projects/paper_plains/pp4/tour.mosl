@@ -1,0 +1,424 @@
+/*************************************************************************************//*
+/
+/  PAPER PLAINS — Juniper County (pp4) Isolated Street Guest Scene
+/   - Full 24-lot continuous street with proximity streaming & door-slot budgeting
+/   - Gate 5 Unified Paper-Doll Equip + Backpack UI ([I]) + keyboard Up/Down/X discard
+/   - Version + seed namespaced disk persistence ([F9] Save, auto-load on relaunch)
+/   - T470 hardware telemetry logging (mode, hw_3d_raster_ready, hw_rendered_pixels,
+/     per-tier frame timings, entity/collider/door counts; [F5] & [F6] strictly independent)
+/
+*//*************************************************************************************/
+
+#define PP_NO_AUTORUN
+#include "/projects/paper_plains/paper_plains.mosl"
+#include "/projects/paper_plains/pp4/buildings.mosl"
+
+namespace pp
+{
+
+#include "/projects/paper_plains/pp4/stream.mosl"
+
+//# Pick closest valid pp4 interactable (door or loot spot) within reticle cone and line-of-sight.
+i32 pp4_pick_target(pp4_demo_t *a, u32 *out_lot, f32 *out_dist_sq)
+{
+    sea::engine_t *e = &a->eng;
+    vec3_f32_t     gpos = sea::chunks_local_to_global(&a->pw.cm, a->pl.feet_pos);
+    f32            best = 4.5f;
+    i32            found = -1;
+    u32            found_lot = a->lot;
+
+    for (u32 li = 0; li < PP4_STREET_LOTS; li++)
+    {
+        if (a->slots[li].active == 0 || a->pass_done[li] < 5 || a->distances[li] > PP4_RETAIN_DIST_SQ)
+        {
+            continue;
+        }
+        pp4_lot_t *l = &a->t.lots[li];
+        for (u32 j = 0; j < l->count; j++)
+        {
+            pp4_record_t *r = &a->t.records[l->first + j];
+            if (r->kind < 4)
+            {
+                continue;
+            }
+            if (r->kind == 5)
+            {
+                u32 want = (r->item1 != 0) ? 3 : 1;
+                if ((pp4_mask(&a->pw, l, r->id) & want) == want)
+                {
+                    continue;
+                }
+            }
+            vec3_f32_t target = pp4_global(l, r);
+            f32 x    = target.x - gpos.x;
+            f32 z    = target.z - gpos.z;
+            f32 y    = target.y - gpos.y;
+            f32 dist = x * x + z * z;
+            if (dist < best && y >= -0.35f && y < 1.85f &&
+                (x * sin_f32(e->cam.yaw) - z * cos_f32(e->cam.yaw)) > 0.2f)
+            {
+                if (r->kind == 5)
+                {
+                    if (r->support >= l->count)
+                    {
+                        continue;
+                    }
+                    vec3_f32_t dir = vec3_f32(x, target.y + 0.04f - e->cam.pos.y, z);
+                    sea::ray_hit_t ray;
+                    u64 support = a->t.live[l->first + r->support];
+                    if (sea::raycast(&a->pw.pw, &e->world, e->cam.pos, dir,
+                                     vec3_f32_length(dir), SEA_LAYER_WORLD, false, &ray, support))
+                    {
+                        continue;
+                    }
+                }
+                found     = (i32)j;
+                found_lot = li;
+                best      = dist;
+            }
+        }
+    }
+    if (out_lot)
+    {
+        *out_lot = found_lot;
+    }
+    if (out_dist_sq)
+    {
+        *out_dist_sq = best;
+    }
+    return found;
+}
+
+//# Query prompt or execute [E] interact / [B] fortify on the focused Juniper County door or loot spot.
+void pp4_interact(pp4_demo_t *a, u8 *msg, bool use, bool fortify = false)
+{
+    sea::engine_t *e = &a->eng;
+    u32 lot_idx = a->lot;
+    f32 best    = 4.5f;
+    i32 found   = pp4_pick_target(a, &lot_idx, &best);
+    if (found < 0)
+    {
+        return;
+    }
+    pp4_lot_t    *l   = &a->t.lots[lot_idx];
+    pp4_record_t *hit = &a->t.records[l->first + (u32)found];
+    if (hit->kind == 4)
+    {
+        i32 di = pp4_find_door_slot(&a->pw, l, hit->id);
+        if (di < 0)
+        {
+            return;
+        }
+        pp_door_t *d = &a->pw.doors[di];
+        if (!use && !fortify)
+        {
+            c::snprintf(msg, 128, d->open != 0
+                        ? "[E] Close door   [B] Shut & Lock"
+                        : "[E] Open door    [B] Lock/Plank (HP %u)", (u64)d->hp);
+            return;
+        }
+        if (fortify)
+        {
+            bool add_p = (d->planks < 3 && sea::kit_inv_remove(&a->sv.inv, PP_ITEM_PLANKS, 1) == 1);
+            u8   lk    = (d->lock_kind == PP_DOOR_LOCK_NONE) ? PP_DOOR_LOCK_DEADBOLT : d->lock_kind;
+            world_fortify_door(&a->pw, &e->world, di, lk, add_p, (sea::audio3d_t *)(0));
+            c::snprintf(msg, 128, "Fortified door (HP %u, Planks %u/3)", (u64)d->hp, (u64)d->planks);
+            c::dbg_log("DOOR_FORTIFIED");
+            return;
+        }
+        if (d->open != 0 && best < 0.65f)
+        {
+            c::snprintf(msg, 128, "Step clear of the door");
+            return;
+        }
+        world_toggle_door(&a->pw, &e->world, di, (sea::audio3d_t *)(0));
+        sea::entity_t *de = sea::entity_get(&e->world, d->ent_h);
+        if (de)
+        {
+            d->angle  = d->base_yaw + (d->open != 0 ? d->open_delta : 0.0f);
+            de->rot.y = d->angle;
+            sea::phys_sync_entity(&a->pw.pw, &e->world, d->ent_h);
+        }
+        c::dbg_log("DOOR_USED");
+    }
+    else
+    {
+        if (!use)
+        {
+            u32 mask = pp4_mask(&a->pw, l, hit->id);
+            u32 id   = ((mask & 1) != 0) ? hit->item1 : hit->item0;
+            sea::item_def_t *label = sea::item_db_find(&a->sv.db, id);
+            if (hit->flags != 0 && !pp4_has_crowbar(&a->sv))
+            {
+                c::snprintf(msg, 128, "Locked storage -- equip or carry a Crowbar");
+            }
+            else if (label)
+            {
+                c::snprintf(msg, 128, "[E] Take %s", &label->name[0]);
+            }
+            return;
+        }
+        u32 item = pp4_take(&a->t, &a->pw, &e->world, &a->sv, lot_idx, (u32)found,
+                            pp4_mask(&a->pw, l, hit->id) & 1);
+        if (item != 0)
+        {
+            sea::item_def_t *def = sea::item_db_find(&a->sv.db, item);
+            c::snprintf(msg, 128, "Picked up %s", def ? &def->name[0] : "item");
+            c::dbg_log("TOOK_ITEM");
+        }
+        else
+        {
+            c::snprintf(msg, 128, "Locked or pack full (Equip & Grid full)");
+        }
+    }
+}
+
+//# Log ThinkPad T470 / GPU hardware telemetry snapshot for Juniper County independently of [F5]/[F6].
+void pp4_log_telemetry(pp4_demo_t *a, u32 tier, u64 *tier_frames, u64 *tier_us,
+                       u64 pmm_start, u8 *tag = "LIVE")
+{
+    sea::engine_t *e = &a->eng;
+    u32 hw_ready  = (e->r.gfx_ctx) ? (u32)e->r.gfx_ctx->hw_3d_raster_ready : 0;
+    u64 hw_pixels = (e->r.gfx_ctx) ? e->r.gfx_ctx->hw_rendered_pixels : 0;
+    u64 pmm_cur   = c::pmm_free_pages();
+    i64 pmm_d     = (i64)pmm_cur - (i64)pmm_start;
+    u64 avg_us    = (tier_frames[tier] > 0) ? (tier_us[tier] / tier_frames[tier]) : 0;
+    u8  buf[256];
+    c::snprintf(&buf[0], 256,
+                "PP4_TELEM[%s] gpu=%s 3d=%u ready=%u hw_px=%u tier=%u avg_ms=%u.%u ents=%u cols=%u doors=%u/%u pmm_d=%d\n",
+                tag, gpu::mode_name(), (u64)(gpu::is_3d_active() ? 1 : 0),
+                (u64)hw_ready, hw_pixels, (u64)tier,
+                avg_us / 1000, (avg_us % 1000) / 100,
+                (u64)e->world.ents.count, (u64)a->pw.pw.active_colliders,
+                (u64)a->live_doors, (u64)PP4_DYNAMIC_DOOR_CAP, pmm_d);
+    c::dbg_log(&buf[0]);
+}
+
+#ifdef PP4_ROUTE
+#include "/projects/paper_plains/pp4/route.mosl"
+#endif
+
+void pp4_demo()
+{
+    u64 pmm_start = c::pmm_free_pages();
+    pp4_demo_t *a = (pp4_demo_t *)c::calloc(1, sizeof(pp4_demo_t));
+    if (!a)
+    {
+        return;
+    }
+    sea::engine_t *e = &a->eng;
+    if (!pp4_init(&a->t) || !sea::init(e, "Paper Plains / Juniper County", 960, 640, 2, 60))
+    {
+        pp4_shutdown(&a->t);
+        c::free((u8 *)a);
+        return;
+    }
+    e->dev_hotkeys = false;
+    e->esc_quits   = true;
+    sea::set_mouse_look(e, true);
+    e->world.sky_top      = gfx_rgb(113, 179, 211);
+    e->world.sky_bot      = gfx_rgb(252, 225, 165);
+    e->world.ambient      = 0.74f;
+    e->world.sun_strength = 0.54f;
+    e->world.sync_env     = 1;
+    a->pa.m_door_entry       = assets_load_model(&e->assets, "pp4entry", "/projects/paper_plains/assets/mesh_v2/door_suburban_entry.glb");
+    a->pa.m_door_interior_v2 = assets_load_model(&e->assets, "pp4inner", "/projects/paper_plains/assets/mesh_v2/door_interior_wood.glb");
+    a->pw.assets = &a->pa;
+    sea::phys_init(&a->pw.pw, 8.0f);
+    survival_init(&a->sv);
+    sea::kit_inv_init(&a->sv.inv, 12);
+    a->sv.inv.selected_equip = -1;
+
+    u32 tier = 0;
+    u64 tier_frames[4];
+    u64 tier_us[4];
+    c::memset((u8 *)&tier_frames[0], 0, sizeof(tier_frames));
+    c::memset((u8 *)&tier_us[0], 0, sizeof(tier_us));
+
+    u8 msg[128];
+    msg[0] = 0;
+    bool ready = pp4_setup_street(a);
+    if (ready)
+    {
+        pp4_load_fpfs(&a->t, &a->pw, &a->sv, &a->pl, &e->cam);
+        ready = pp4_stream_step(a, 25);
+    }
+    bool bag      = false;
+    u32  selected = 0;
+    f32  timer    = 0.0f;
+    f32  tel_acc  = 0.0f;
+    sea::ui_ctx_t ui;
+
+    if (ready)
+    {
+        pp4_log_telemetry(a, tier, &tier_frames[0], &tier_us[0], pmm_start, "INIT");
+        c::dbg_log("STREET_READY\n");
+    }
+#ifdef PP4_ROUTE
+    if (ready)
+    {
+        pp4_route(a);
+    }
+    ready = false;
+#endif
+    while (ready && sea::begin_frame(e))
+    {
+        u64 ft0 = sea::telemetry_mark();
+        if (input::pressed(SC_I))
+        {
+            bag = !bag;
+            sea::set_mouse_look(e, !bag);
+        }
+        if (bag)
+        {
+            if (input::pressed(SC_DOWN))
+            {
+                selected = (selected + 1) % 12;
+                a->sv.inv_sel_kind = 0;
+                a->sv.inv_sel_slot = (i32)selected;
+            }
+            if (input::pressed(SC_UP))
+            {
+                selected = (selected + 11) % 12;
+                a->sv.inv_sel_kind = 0;
+                a->sv.inv_sel_slot = (i32)selected;
+            }
+            if (input::pressed(SC_X))
+            {
+                sea::kit_inv_remove_slot(&a->sv.inv, selected, 1);
+            }
+        }
+        /* [F5] Render Tier & [F6] GPU Mode are strictly independent */
+        if (input::pressed(SC_F6))
+        {
+            gpu::cycle_mode();
+            e->r.use_gpu = gpu::is_enabled();
+            pp4_log_telemetry(a, tier, &tier_frames[0], &tier_us[0], pmm_start, "F6");
+        }
+        if (input::pressed(SC_F5))
+        {
+            tier = (tier + 1) % 4;
+            sea::renderer_set_pipeline_preset(&e->r, tier);
+            pp4_log_telemetry(a, tier, &tier_frames[0], &tier_us[0], pmm_start, "F5");
+        }
+        if (input::pressed(SC_F9))
+        {
+            vec3_f32_t sg = sea::chunks_local_to_global(&a->pw.cm, a->pl.feet_pos);
+            bool sok = pp4_save_fpfs(&a->t, &a->pw, &a->sv, &e->world, sg, e->cam.yaw, e->cam.pitch);
+            c::snprintf(&msg[0], 128, sok ? "Saved Juniper County session (v%u seed %u)" : "Save failed",
+                        (u64)PP4_VERSION, (u64)PP4_SEED);
+            timer = 2.0f;
+        }
+
+        f32 dt = clamp_f32(e->dt, 0.001f, 0.05f);
+        if (!bag)
+        {
+            f32 dx = (e->mouse_locked && !e->skip_mouse_frame) ? (f32)input::mouse_dx() * 0.0035f : 0.0f;
+            f32 dy = (e->mouse_locked && !e->skip_mouse_frame) ? -(f32)input::mouse_dy() * 0.0035f : 0.0f;
+            if (input::down(SC_LEFT))
+            {
+                dx = dx - dt * 2.0f;
+            }
+            if (input::down(SC_RIGHT))
+            {
+                dx = dx + dt * 2.0f;
+            }
+            if (input::down(SC_UP))
+            {
+                dy = dy + dt * 1.4f;
+            }
+            if (input::down(SC_DOWN))
+            {
+                dy = dy - dt * 1.4f;
+            }
+            gfx_camera_f32_rotate(&e->cam, dx, dy);
+            sea::player_input_t pin;
+            sea::player_input_from_keys(&pin, e->cam.yaw);
+            sea::player_move(&a->pl, &a->pw.pw, &e->world, &pin, dt);
+            sea::player_sync_camera(&a->pl, &e->cam);
+        }
+        if (input::pressed(SC_F8))
+        {
+            u8 dbg[100];
+            c::snprintf(&dbg[0], 100, "POS %d %d %u\n",
+                        (i64)(a->pl.feet_pos.x * 100.0f), (i64)(a->pl.feet_pos.z * 100.0f), (u64)a->lot);
+            c::dbg_log(&dbg[0]);
+            pp4_log_telemetry(a, tier, &tier_frames[0], &tier_us[0], pmm_start, "F8");
+        }
+        ready = pp4_stream(a);
+        if (!ready)
+        {
+            break;
+        }
+        timer = timer - dt;
+        if (!bag && input::pressed(SC_E))
+        {
+            msg[0] = 0;
+            pp4_interact(a, &msg[0], true, false);
+            timer = 1.6f;
+        }
+        if (!bag && input::pressed(SC_B))
+        {
+            msg[0] = 0;
+            pp4_interact(a, &msg[0], false, true);
+            timer = 1.6f;
+        }
+        if (timer <= 0.0f || msg[0] == 0)
+        {
+            c::snprintf(&msg[0], 128, "WASD move  Tab mouse  [E]Use  [B]Lock  [I]Gear  [F5]Tier  [F6]GPU  [F9]Save");
+            pp4_interact(a, &msg[0], false, false);
+        }
+
+        sea::render_world(&e->r, &e->world, &e->cam);
+        if (sea::blit_to_canvas(e))
+        {
+            i32 vw = (i32)e->cv->w;
+            i32 vh = (i32)e->cv->h;
+            i32 mx = (i32)input::mouse_x() - (i32)e->cv->x;
+            i32 my = (i32)input::mouse_y() - (i32)e->cv->y;
+            sea::ui_begin(&ui, e->cv, mx, my, mx, my, input::mouse_down(0), input::mouse_pressed(0));
+            sea::ui_text_clip(e->cv, 8, 8, vw - 16, &msg[0], 0xFFFFF0CE, 0xFF20283D, 8);
+            u8 txt[128];
+            c::snprintf(&txt[0], 128, "%c%u  grp=%u  doors=%u/%u  tier=%s  gpu=%s",
+                        (u64)(65 + a->lot / 6), (u64)(a->lot % 6),
+                        (u64)a->active, (u64)a->live_doors, (u64)PP4_DYNAMIC_DOOR_CAP,
+                        render_tier_name(tier), gpu::mode_name());
+            sea::ui_text_clip(e->cv, 8, 27, vw - 16, &txt[0], 0xFFACE4CD, 0xFF20283D, 8);
+            if (bag)
+            {
+                if (survival_draw_inv_ui(&a->sv, &ui, vw, vh, KIT_STATION_POCKET, &e->assets, &a->pa))
+                {
+                    bag = false;
+                    sea::set_mouse_look(e, true);
+                }
+            }
+            sea::finish_frame(e, false);
+        }
+        u64 ft1 = sea::telemetry_mark();
+        u64 fus = (ft1 >= ft0) ? (ft1 - ft0) : 0;
+        tier_frames[tier]++;
+        tier_us[tier] = tier_us[tier] + fus;
+        tel_acc = tel_acc + dt;
+        if (tel_acc >= 3.0f)
+        {
+            tel_acc = 0.0f;
+            pp4_log_telemetry(a, tier, &tier_frames[0], &tier_us[0], pmm_start, "TICK");
+        }
+    }
+    if (!ready)
+    {
+        c::dbg_log("STREET_STOP");
+    }
+    pp4_log_telemetry(a, tier, &tier_frames[0], &tier_us[0], pmm_start, "EXIT");
+    pp4_release_street(a);
+    sea::delta_store_shutdown(&a->pw.cm.deltas);
+    sea::phys_shutdown(&a->pw.pw);
+    survival_shutdown(&a->sv, &e->world);
+    pp4_shutdown(&a->t);
+    sea::shutdown(e);
+    c::free((u8 *)a);
+}
+
+} // namespace pp
+
+pp::pp4_demo();

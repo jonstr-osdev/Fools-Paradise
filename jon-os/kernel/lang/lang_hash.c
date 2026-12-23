@@ -9,6 +9,7 @@
 #include "lang/lang.h"
 #include "include/export.h"
 #include "task/task.h"
+#include "mm/heap.h"
 #include "stdlib/stdlib.h"
 #include "stdlib/string.h"
 #include "stdlib/stdio.h"
@@ -41,6 +42,10 @@ hash_table_t *hash_table_new(u64 bucket_count, hash_table_t *parent)
     ht->next_seq = 1;
     ht->mask = bucket_count - 1;
     ht->parent = parent;
+    if (bucket_count >= 2 && (bucket_count & (bucket_count - 1)) == 0)
+    {
+        ht->flags = HTF_RESIZABLE;
+    }
     ht->buckets = (hash_entry_t **)malloc(bucket_count * sizeof(hash_entry_t *));
     if (!ht->buckets)
     {
@@ -86,15 +91,83 @@ void hash_table_del(hash_table_t *ht)
     free(ht);
 }
 
+/* ==== Dynamic Rehash (preserves entry pointers & chain shadowing order) ==== */
+
+static void _hash_rehash(hash_table_t *ht)
+{
+    if (!ht || !ht->buckets || !(ht->flags & HTF_RESIZABLE) || ht->mask == 0ULL)
+    {
+        return;
+    }
+
+    u64 old_cap = ht->mask + 1;
+    if (old_cap >= 65536ULL)
+    {
+        return;
+    }
+
+    u64 new_cap = old_cap * 2ULL;
+    u64 new_mask = new_cap - 1ULL;
+    size_t bytes = (size_t)(new_cap * sizeof(hash_entry_t *));
+
+    hash_entry_t **new_buckets = ht->owner_heap
+        ? (hash_entry_t **)heap_alloc((heap_t *)ht->owner_heap, bytes)
+        : (hash_entry_t **)malloc(bytes);
+    if (!new_buckets)
+    {
+        return;
+    }
+    memset(new_buckets, 0, bytes);
+
+    for (u64 i = 0; i < old_cap; i++)
+    {
+        hash_entry_t *e = ht->buckets[i];
+        while (e)
+        {
+            hash_entry_t *next = e->next;
+            e->next = (0);
+            u64 nidx = hash_str(e->str) & new_mask;
+            hash_entry_t **tail = &new_buckets[nidx];
+            while (*tail)
+            {
+                tail = &(*tail)->next;
+            }
+            *tail = e;
+            e = next;
+        }
+    }
+
+    hash_entry_t **old_buckets = ht->buckets;
+    ht->buckets = new_buckets;
+    ht->mask = new_mask;
+
+    if (ht->owner_heap)
+    {
+        heap_free((heap_t *)ht->owner_heap, old_buckets);
+    }
+    else
+    {
+        free(old_buckets);
+    }
+}
+
 /* ==== Insert ==== */
 
 void hash_add(void *entry, hash_table_t *ht)
 {
     hash_entry_t *e = (hash_entry_t *)entry;
-    if (!e || !e->str || !ht)
+    if (!e || !e->str || !ht || !ht->buckets)
     {
         return;
     }
+
+    /* Auto-resize when load factor exceeds 0.75 (only heap-backed resizable tables) */
+    if ((ht->flags & HTF_RESIZABLE) && ht->mask > 0ULL &&
+        ((u64)(ht->count + 1) * 4ULL) > ((ht->mask + 1ULL) * 3ULL))
+    {
+        _hash_rehash(ht);
+    }
+
     u64 idx = hash_str(e->str) & ht->mask;
     e->next = ht->buckets[idx];
     e->seq = ht->next_seq++;

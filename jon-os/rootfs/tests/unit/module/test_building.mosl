@@ -1,0 +1,293 @@
+// ================================================================
+// TEST: Stage 4 -- Native PNG/GLB Writer, Building SDK (.seabld,
+//       Planner, <0.5ms BFS Validator, Atlas/Mesh Baker), and
+//       Stage 4 World/Building/Palette/Asset Studio Plugs
+// ================================================================
+
+#include "/lib/sea/sea.mosl"
+#include "/lib/sea/dock.mosl"
+#include "/lib/sea/building.mosl"
+
+namespace test_stage4_bld
+{
+
+f32 _tp_x = 0.0f;
+f32 _tp_y = 0.0f;
+f32 _tp_z = 0.0f;
+bool _tp_called = false;
+
+void _on_tp(u8 *ep, f32 x, f32 y, f32 z)
+{
+    _tp_x = x;
+    _tp_y = y;
+    _tp_z = z;
+    _tp_called = true;
+}
+
+void run()
+{
+    _mod_start("stage4_building_studios");
+
+    c::fpfs_set_read_only(0);
+    u8 *sb = c::fpfs_get_super();
+    u32 root_lba  = *(u32 *)(sb + 32);
+    u32 root_secs = *(u32 *)(sb + 36);
+    c::fpfs_mkdir(root_lba, root_secs, "tmp_s4");
+
+    // --------------------------------------------------------
+    // 1. Stored-DEFLATE PNG & GLB 2.0 Writer Round-Trip
+    // --------------------------------------------------------
+    gfx::tex_t *t = gfx::tex_new(16, 16);
+    _check(t != (gfx::tex_t *)(0) && t->pixels != (u32 *)(0), "alloc 16x16 test texture");
+    if (t && t->pixels)
+    {
+        for (u32 i = 0; i < 256; i++)
+        {
+            t->pixels[i] = ((i & 1) == 0) ? 0xFFCC4422 : 0xFF2288EE;
+        }
+    }
+    _check(sea::png_save_fpfs("/tmp_s4/test.png", t), "png_save_fpfs writes valid RGBA PNG");
+
+    asset_mgr_t am;
+    assets_init(&am, 64, (aot_mixer_t *)(0));
+    u64 png_h = assets_load_image(&am, "rt_png", "/tmp_s4/test.png");
+    gfx::tex_t *rt_tex = (png_h != 0) ? assets_tex(&am, png_h) : (gfx::tex_t *)(0);
+    _check(rt_tex != (gfx::tex_t *)(0) && rt_tex->w == 16 && rt_tex->h == 16 &&
+           rt_tex->pixels[0] == 0xFFCC4422 && rt_tex->pixels[1] == 0xFF2288EE,
+           "stored-DEFLATE PNG decodes back with exact pixel parity");
+
+    sea::mesh_t *cube = sea::mesh_cube(1.0f);
+    _check(sea::glb_write_fpfs("/tmp_s4/cube.glb", cube, t, "TestCube"),
+           "glb_write_fpfs writes glTF 2.0 binary GLB");
+    sea::mesh_t *rt_cube = sea::mesh_load_glb("/tmp_s4/cube.glb");
+    _check(rt_cube != (sea::mesh_t *)(0) && rt_cube->tri_count == 12,
+           "GLB 2.0 file reloads cleanly via sea::mesh_load_glb with 12 triangles");
+    if (rt_cube) { sea::mesh_free(rt_cube); }
+    sea::mesh_free(cube);
+    gfx::tex_free(t);
+
+    // --------------------------------------------------------
+    // 2. Native Building SDK: All 10 Presets, BFS Validation, .seabld JSON, Bake, World Spawn, GLB
+    // --------------------------------------------------------
+    sea::bld_recipe_t *rec = (sea::bld_recipe_t *)c::calloc(1, sizeof(sea::bld_recipe_t));
+    sea::bld_layout_t *lay = (sea::bld_layout_t *)c::calloc(1, sizeof(sea::bld_layout_t));
+    _check(rec != (sea::bld_recipe_t *)(0) && lay != (sea::bld_layout_t *)(0),
+           "alloc building recipe & layout");
+
+    u32 valid_presets = 0;
+    for (u32 pi = 0; pi < 10; pi++)
+    {
+        sea::bld_preset_make(rec, pi);
+        if (sea::bld_plan(rec, lay, 19980614, "A0") && lay->valid &&
+            lay->block_count > 10 && lay->bfs_reachable_cells[0] > 50)
+        {
+            valid_presets++;
+        }
+    }
+    _check(valid_presets == 10, "all 10 building presets plan & pass 0.25m BFS reachability");
+
+    // 2-story colonial BFS covers floor 1 landing as well
+    sea::bld_preset_make(rec, 2);
+    sea::bld_plan(rec, lay, 19980614, "A0");
+    _check(lay->has_stairs && lay->bfs_reachable_cells[1] > 40,
+           "2-story colonial validates both ground and upper floor BFS");
+
+    // Removing bath door on ranch MUST be caught by BFS validator!
+    sea::bld_preset_make(rec, 0);
+    // Remove opening index 3 (x=8, pos=3.0 door into bath)
+    if (rec->levels[0].opening_count > 3)
+    {
+        for (u32 j = 3; j + 1 < rec->levels[0].opening_count; j++)
+        {
+            rec->levels[0].openings[j] = rec->levels[0].openings[j + 1];
+        }
+        rec->levels[0].opening_count--;
+    }
+    sea::bld_plan(rec, lay, 19980614, "A0");
+    _check(!lay->valid && lay->error_msg[0] != 0,
+           "BFS validator catches unreachable sealed room");
+
+    // .seabld JSON save/load round-trip
+    sea::bld_preset_make(rec, 0);
+    _check(sea::bld_save_fpfs("/tmp_s4/ranch.seabld", rec), "bld_save_fpfs writes .seabld JSON");
+    sea::bld_recipe_t *rec2 = (sea::bld_recipe_t *)c::calloc(1, sizeof(sea::bld_recipe_t));
+    _check(sea::bld_load_fpfs("/tmp_s4/ranch.seabld", rec2) &&
+           c::strcmp(&rec2->name[0], "ranch") == 0 &&
+           rec2->levels[0].room_count == 5 &&
+           rec2->levels[0].opening_count == 11,
+           "bld_load_fpfs round-trips .seabld rooms/doors/windows cleanly");
+    c::free((u8 *)rec2);
+
+    // In-memory bake into asset_mgr_t + world spawn with sparse components
+    sea::bld_plan(rec, lay, 19980614, "A0");
+    sea::world_t w;
+    sea::world_init(&w, 64);
+    sea::world_bind_assets(&w, &am);
+    u64 b_root = sea::bld_spawn_into_world(lay, &w, &am, "ranch_home", vec3_f32(20.0f, 0.0f, 20.0f), 0.0f);
+    _check(b_root != 0 && sea::entity_valid(&w, b_root), "bld_spawn_into_world spawns building root");
+    sea::vol_comp_t *bvc = sea::world_get_volume(&w, b_root);
+    sea::surface_comp_t *bsc = sea::world_get_surface(&w, b_root);
+    _check(bvc != (sea::vol_comp_t *)(0) &&
+           (bvc->kind_mask & (SEA_VOL_INTERIOR | SEA_VOL_SKY_COVER | SEA_VOL_PROCGEN_EXCLUDE)) != 0 &&
+           bsc != (sea::surface_comp_t *)(0) && bsc->surface_kind == SEA_SURF_WOOD,
+           "spawned building attaches Interior/SkyCover/ProcgenExclude Volume + Wood SurfaceTag");
+    _check(assets_id(&am, "ranch_home_shell") != 0 && assets_id(&am, "ranch_home_atlas") != 0,
+           "bld_bake_into_assets registers shell mesh & 128x128 procedural atlas");
+
+    // One-click GLB export of planned building
+    _check(sea::bld_export_glb_fpfs(lay, "/tmp_s4/ranch_exp"), "bld_export_glb_fpfs exports shell+roof GLBs");
+    sea::mesh_t *exp_sh = sea::mesh_load_glb("/tmp_s4/ranch_exp_shell.glb");
+    _check(exp_sh != (sea::mesh_t *)(0) && exp_sh->tri_count > 100,
+           "exported building shell GLB loads back cleanly via sea::mesh_load_glb");
+    if (exp_sh) { sea::mesh_free(exp_sh); }
+
+    c::free((u8 *)rec);
+    c::free((u8 *)lay);
+
+    // --------------------------------------------------------
+    // 3. Stage 4 Reusable Studio Plugs via Kernel Plug Registry + Dock Host
+    // --------------------------------------------------------
+    canvas_t cv;
+    u32 *fb = (u32 *)c::calloc(800 * 480, 4);
+    c::memset((u8 *)&cv, 0, sizeof(canvas_t));
+    cv.buf = fb; cv.w = 800; cv.h = 480; cv.stride = 800;
+
+    sea::renderer_t r;
+    sea::renderer_init(&r, 160, 120);
+    gfx_camera_f32_t cam;
+    gfx_camera_f32_init(&cam, vec3_f32(0.0f, 5.0f, 12.0f), 65.0f, 1.5f, 0.1f, 200.0f);
+    sea::world_config_t wcfg;
+    sea::terrain_t ter;
+    sea::biome_world_t bw;
+    sea::water_sys_t ws;
+    sea::clock_t clk;
+    sea::sky_state_t sky;
+    sea::world_config_init(&wcfg, "S4World");
+    sea::terrain_init(&ter, 42, 32.0f, 8, 0.02f, 3.0f, 0.0f, 2);
+    sea::biomes_init(&bw, 42);
+    sea::water_init(&ws, true, -0.3f);
+    sea::clock_init(&clk, 9.0f, 1.0f, 1, 5);
+    c::memset((u8 *)&sky, 0, sizeof(sea::sky_state_t));
+
+    sea::sea_plug_ctx_t pctx;
+    c::memset((u8 *)&pctx, 0, sizeof(sea::sea_plug_ctx_t));
+    pctx.version        = 1;
+    pctx.world          = (u8 *)&w;
+    pctx.assets         = (u8 *)&am;
+    pctx.renderer       = (u8 *)&r;
+    pctx.cam            = (u8 *)&cam;
+    pctx.world_cfg      = (u8 *)&wcfg;
+    pctx.terrain        = (u8 *)&ter;
+    pctx.biomes         = (u8 *)&bw;
+    pctx.water          = (u8 *)&ws;
+    pctx.clock          = (u8 *)&clk;
+    pctx.sky            = (u8 *)&sky;
+    pctx.on_teleport_fn = (u8 *)&_on_tp;
+
+    sea::dock_t dk;
+    sea::dock_init(&dk);
+    sea::ui_ctx_t ui;
+    sea::ui_state_t ust;
+    sea::ui_state_init(&ust);
+
+    plug_cfg_t pcfg;
+    plug::cfg_init(&pcfg, PLUG_MODE_PANEL, PLUG_F_ALLOW_RESIZE, "embed=1");
+    pcfg.ext_magic = PLUG_EXT_SEA_CTX;
+    pcfg.ext       = (u8 *)&pctx;
+
+    // 3a. world_studio plug: open, render, save .seaworld, close cleanly
+    u32 ws_refs0 = c::plug_active_refs("world_studio");
+    i32 wp = sea::dock_open_plug(&dk, dk.root, "world_studio", (u8 *)&pctx, PLUG_ASSET_WORLD, &pcfg, "World", true);
+    _check(wp >= 0 && c::plug_active_refs("world_studio") == ws_refs0 + 1,
+           "world_studio plug loads via jit_module and docks cleanly");
+    sea::dock_layout(&dk, 0, 0, 800, 480);
+    sea::ui_begin(&ui, &cv, 10, 10, 10, 10, false, false);
+    sea::ui_begin_ext(&ui, &ust, 0, false, false, false, false);
+    sea::dock_render_and_handle(&dk, &ui);
+    if (wp >= 0)
+    {
+        i32 svrc = c::plug_call_cmd(dk.panes[wp].desc, dk.panes[wp].inst, PLUG_CMD_SAVE, "/tmp_s4/ws_out.seaworld");
+        _check(svrc == 0, "world_studio PLUG_CMD_SAVE writes .seaworld");
+        sea::dock_close_pane(&dk, wp);
+    }
+    _check(c::plug_active_refs("world_studio") == ws_refs0, "world_studio closes cleanly with zero ref leak");
+
+    // 3b. building_studio plug: open, render 2D, save .seabld, close cleanly
+    u32 bs_refs0 = c::plug_active_refs("building_studio");
+    i32 bp = sea::dock_open_plug(&dk, dk.root, "building_studio", (u8 *)&pctx, PLUG_ASSET_BUILDING, &pcfg, "Building", true);
+    _check(bp >= 0 && c::plug_active_refs("building_studio") == bs_refs0 + 1,
+           "building_studio plug loads via jit_module and docks cleanly");
+    sea::dock_layout(&dk, 0, 0, 800, 480);
+    sea::ui_begin(&ui, &cv, 10, 10, 10, 10, false, false);
+    sea::ui_begin_ext(&ui, &ust, 0, false, false, false, false);
+    sea::dock_render_and_handle(&dk, &ui);
+    if (bp >= 0)
+    {
+        i32 svrc = c::plug_call_cmd(dk.panes[bp].desc, dk.panes[bp].inst, PLUG_CMD_SAVE, "/tmp_s4/bs_out.seabld");
+        _check(svrc == 0, "building_studio PLUG_CMD_SAVE writes .seabld");
+        sea::dock_close_pane(&dk, bp);
+    }
+    _check(c::plug_active_refs("building_studio") == bs_refs0, "building_studio closes cleanly with zero ref leak");
+
+    // 3c. palette_fx_studio plug: open, render, save palettes.json, reload it, close cleanly
+    u32 ps_refs0 = c::plug_active_refs("palette_fx_studio");
+    i32 pp = sea::dock_open_plug(&dk, dk.root, "palette_fx_studio", (u8 *)&pctx, PLUG_ASSET_PALETTE, &pcfg, "Palette", true);
+    _check(pp >= 0 && c::plug_active_refs("palette_fx_studio") == ps_refs0 + 1,
+           "palette_fx_studio plug loads via jit_module and docks cleanly");
+    sea::dock_layout(&dk, 0, 0, 800, 480);
+    sea::ui_begin(&ui, &cv, 10, 10, 10, 10, false, false);
+    sea::ui_begin_ext(&ui, &ust, 0, false, false, false, false);
+    sea::dock_render_and_handle(&dk, &ui);
+    if (pp >= 0)
+    {
+        i32 svrc = c::plug_call_cmd(dk.panes[pp].desc, dk.panes[pp].inst, PLUG_CMD_SAVE, "/tmp_s4/pal_out.json");
+        i32 ldrc = c::plug_call_cmd(dk.panes[pp].desc, dk.panes[pp].inst, PLUG_CMD_OPEN_PATH, "/tmp_s4/pal_out.json");
+        _check(svrc == 0 && ldrc == 0, "palette_fx_studio saves and reloads palettes.json cleanly");
+        sea::dock_close_pane(&dk, pp);
+    }
+    _check(c::plug_active_refs("palette_fx_studio") == ps_refs0, "palette_fx_studio closes cleanly with zero ref leak");
+
+    // 3d. Upgraded sprite_editor (tex_editor) live GPU version bump & asset_studio panel mode
+    u32 as_refs0 = c::plug_active_refs("asset_studio");
+    i32 ap = sea::dock_open_plug(&dk, dk.root, "asset_studio", (u8 *)&am, PLUG_ASSET_ASSETS, &pcfg, "Assets", true);
+    _check(ap >= 0, "upgraded asset_studio docks in PLUG_MODE_PANEL cleanly");
+    if (ap >= 0)
+    {
+        sea::dock_layout(&dk, 0, 0, 800, 480);
+        sea::ui_begin(&ui, &cv, 10, 10, 10, 10, false, false);
+        sea::ui_begin_ext(&ui, &ust, 0, false, false, false, false);
+        sea::dock_render_and_handle(&dk, &ui);
+        sea::dock_close_pane(&dk, ap);
+    }
+    _check(c::plug_active_refs("asset_studio") == as_refs0, "asset_studio closes cleanly with zero ref leak");
+
+    sea::dock_shutdown(&dk);
+    sea::terrain_shutdown(&ter);
+    sea::biomes_shutdown(&bw);
+    sea::world_shutdown(&w);
+    sea::renderer_shutdown(&r);
+    assets_destroy(&am);
+    c::free((u8 *)fb);
+
+    // Cleanup temp files
+    fpfs_dirent_t td;
+    if (c::fpfs_resolve_path("/tmp_s4", 0, 0, (u8 *)&td) == 0)
+    {
+        u32 td_secs = (td.size >= 512) ? (td.size / 512) : 1;
+        c::fpfs_delete(td.start_lba, td_secs, "test.png");
+        c::fpfs_delete(td.start_lba, td_secs, "cube.glb");
+        c::fpfs_delete(td.start_lba, td_secs, "ranch.seabld");
+        c::fpfs_delete(td.start_lba, td_secs, "ranch_exp_shell.glb");
+        c::fpfs_delete(td.start_lba, td_secs, "ranch_exp_roof.glb");
+        c::fpfs_delete(td.start_lba, td_secs, "ws_out.seaworld");
+        c::fpfs_delete(td.start_lba, td_secs, "bs_out.seabld");
+        c::fpfs_delete(td.start_lba, td_secs, "pal_out.json");
+        c::fpfs_delete(root_lba, root_secs, "tmp_s4");
+    }
+
+    _mod_end();
+}
+
+} // namespace test_stage4_bld
+
+test_stage4_bld::run();

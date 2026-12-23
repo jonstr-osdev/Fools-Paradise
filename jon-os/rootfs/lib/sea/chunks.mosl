@@ -21,12 +21,27 @@ struct chunk_slot_t {
     i32  cx;
     i32  cz;
     u8   active;
-    u8   _pad[3];
+    u8   dirty;
+    u8   _pad[2];
     u64  terrain_ent_h;
     u64  mesh_h;
+    u64  water_ent_h;
+    u64  water_mesh_h;
     u64 *ents;
     u32  ent_count;
     u32  ent_cap;
+};
+
+struct chunk_overlay_t {
+    i32 cx;
+    i32 cz;
+    f32 exclude_x;
+    f32 exclude_z;
+    f32 exclude_radius;
+    u8  active;
+    u8  has_exclude;
+    u8  _opad[2];
+    u8  path[SEA_SCENE_PATH_MAX];
 };
 
 struct chunk_delta_t {
@@ -60,6 +75,9 @@ struct chunk_mgr_t {
     u8                 *on_unload_fn;
     u8                 *cb_ctx;
     chunk_delta_store_t deltas;
+    chunk_overlay_t    *overlays;
+    u32                 overlay_count;
+    u32                 overlay_cap;
 };
 
 struct chunk_event_t {
@@ -240,10 +258,20 @@ void chunk_despawn_entities(chunk_slot_t *slot, world_t *w)
         {
             assets_unload(w->assets, slot->mesh_h);
         }
+        if (slot->water_ent_h != 0)
+        {
+            despawn(w, slot->water_ent_h);
+        }
+        if (slot->water_mesh_h != 0 && w->assets)
+        {
+            assets_unload(w->assets, slot->water_mesh_h);
+        }
     }
     slot->ent_count     = 0;
     slot->terrain_ent_h = 0;
     slot->mesh_h        = 0;
+    slot->water_ent_h   = 0;
+    slot->water_mesh_h  = 0;
 }
 
 /* ---- Endless Chunk Ring Manager ---- */
@@ -335,7 +363,185 @@ void chunks_shutdown(chunk_mgr_t *cm, world_t *w = (world_t *)(0))
         c::free((u8 *)cm->slots);
     }
     delta_store_shutdown(&cm->deltas);
+    if (cm->overlays)
+    {
+        c::free((u8 *)cm->overlays);
+    }
     c::memset((u8 *)cm, 0, sizeof(chunk_mgr_t));
+}
+
+//# Find an active chunk_slot_t for (cx, cz), or null if not currently loaded.
+chunk_slot_t *chunks_find(chunk_mgr_t *cm, i32 cx, i32 cz)
+{
+    if (!cm || !cm->slots)
+    {
+        return (chunk_slot_t *)(0);
+    }
+    for (u32 i = 0; i < cm->slot_cap; i++)
+    {
+        if (cm->slots[i].active != 0 && cm->slots[i].cx == cx && cm->slots[i].cz == cz)
+        {
+            return &cm->slots[i];
+        }
+    }
+    return (chunk_slot_t *)(0);
+}
+
+//# Mark an active chunk (cx, cz) dirty so chunks_rebuild_dirty() reloads its terrain/water/props.
+bool chunks_mark_dirty(chunk_mgr_t *cm, i32 cx, i32 cz)
+{
+    chunk_slot_t *s = chunks_find(cm, cx, cz);
+    if (!s)
+    {
+        return false;
+    }
+    s->dirty = 1;
+    return true;
+}
+
+//# Mark all active chunks intersecting world circle (wx, wz, radius) dirty.
+u32 chunks_mark_dirty_radius(chunk_mgr_t *cm, f32 wx, f32 wz, f32 radius)
+{
+    if (!cm || !cm->slots || cm->chunk_size <= 0.0f)
+    {
+        return 0;
+    }
+    f32 inv_sz = 1.0f / cm->chunk_size;
+    i32 cx0 = _pg_floor_i32((wx - radius) * inv_sz);
+    i32 cx1 = _pg_floor_i32((wx + radius) * inv_sz);
+    i32 cz0 = _pg_floor_i32((wz - radius) * inv_sz);
+    i32 cz1 = _pg_floor_i32((wz + radius) * inv_sz);
+    u32 marked = 0;
+    for (i32 cz = cz0; cz <= cz1; cz++)
+    {
+        for (i32 cx = cx0; cx <= cx1; cx++)
+        {
+            if (chunks_mark_dirty(cm, cx, cz))
+            {
+                marked++;
+            }
+        }
+    }
+    return marked;
+}
+
+//# Mark every currently active chunk dirty (e.g. after editing global terrain seed/amplitude/water table).
+u32 chunks_mark_all_dirty(chunk_mgr_t *cm)
+{
+    if (!cm || !cm->slots)
+    {
+        return 0;
+    }
+    u32 marked = 0;
+    for (u32 i = 0; i < cm->slot_cap; i++)
+    {
+        if (cm->slots[i].active != 0)
+        {
+            cm->slots[i].dirty = 1;
+            marked++;
+        }
+    }
+    return marked;
+}
+
+//# Rebuild dirty active chunks cleanly via on_unload -> despawn -> on_load (up to max_rebuilds per frame).
+u32 chunks_rebuild_dirty(chunk_mgr_t *cm, world_t *w, u32 max_rebuilds = 4)
+{
+    if (!cm || !cm->slots)
+    {
+        return 0;
+    }
+    u32 rebuilt = 0;
+    for (u32 i = 0; i < cm->slot_cap && rebuilt < max_rebuilds; i++)
+    {
+        chunk_slot_t *s = &cm->slots[i];
+        if (s->active == 0 || s->dirty == 0)
+        {
+            continue;
+        }
+        s->dirty = 0;
+        if (cm->on_unload_fn)
+        {
+            chunk_event_t ev;
+            ev.mgr   = cm;
+            ev.slot  = s;
+            ev.world = w;
+            ev.cx    = s->cx;
+            ev.cz    = s->cz;
+            u8 *ufn  = cm->on_unload_fn;
+            ufn(cm->cb_ctx, &ev);
+        }
+        chunk_despawn_entities(s, w);
+        if (cm->on_load_fn)
+        {
+            chunk_event_t ev;
+            ev.mgr   = cm;
+            ev.slot  = s;
+            ev.world = w;
+            ev.cx    = s->cx;
+            ev.cz    = s->cz;
+            u8 *lfn  = cm->on_load_fn;
+            lfn(cm->cb_ctx, &ev);
+        }
+        rebuilt++;
+    }
+    return rebuilt;
+}
+
+//# Register a chunk-indexed .scene overlay path (with optional automatic procgen exclusion radius).
+bool chunks_register_overlay(chunk_mgr_t *cm, i32 cx, i32 cz, u8 *scene_path,
+                             f32 exclude_x = 0.0f, f32 exclude_z = 0.0f, f32 exclude_radius = 0.0f)
+{
+    if (!cm || !scene_path || scene_path[0] == 0)
+    {
+        return false;
+    }
+    if (cm->overlay_count >= cm->overlay_cap)
+    {
+        u32 ncap = (cm->overlay_cap > 0) ? (cm->overlay_cap * 2) : 16;
+        chunk_overlay_t *no = (chunk_overlay_t *)c::realloc((u8 *)cm->overlays, (u64)ncap * sizeof(chunk_overlay_t));
+        if (!no)
+        {
+            return false;
+        }
+        cm->overlays    = no;
+        cm->overlay_cap = ncap;
+    }
+    chunk_overlay_t *ov = &cm->overlays[cm->overlay_count++];
+    c::memset((u8 *)ov, 0, sizeof(chunk_overlay_t));
+    ov->cx             = cx;
+    ov->cz             = cz;
+    ov->exclude_x      = exclude_x;
+    ov->exclude_z      = exclude_z;
+    ov->exclude_radius = exclude_radius;
+    ov->active         = 1;
+    ov->has_exclude    = (exclude_radius > 0.05f) ? 1 : 0;
+    c::strncpy(&ov->path[0], scene_path, SEA_SCENE_PATH_MAX - 1);
+    return true;
+}
+
+//# Check whether world (wx, wz) falls inside any registered chunk overlay's procgen exclusion radius.
+bool chunks_is_overlay_excluded(chunk_mgr_t *cm, f32 wx, f32 wz)
+{
+    if (!cm || !cm->overlays)
+    {
+        return false;
+    }
+    for (u32 i = 0; i < cm->overlay_count; i++)
+    {
+        chunk_overlay_t *ov = &cm->overlays[i];
+        if (ov->active == 0 || ov->has_exclude == 0)
+        {
+            continue;
+        }
+        f32 dx = wx - ov->exclude_x;
+        f32 dz = wz - ov->exclude_z;
+        if (dx * dx + dz * dz <= ov->exclude_radius * ov->exclude_radius)
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 //# Convert a local (rebased) scene position into true global world coordinates.
@@ -356,23 +562,6 @@ vec3_f32_t chunks_global_to_local(chunk_mgr_t *cm, vec3_f32_t global_pos)
         return global_pos;
     }
     return vec3_f32_sub(global_pos, cm->origin_offset);
-}
-
-//# Find an active chunk_slot_t for (cx, cz), or null if not currently loaded.
-chunk_slot_t *chunks_find(chunk_mgr_t *cm, i32 cx, i32 cz)
-{
-    if (!cm || !cm->slots)
-    {
-        return (chunk_slot_t *)(0);
-    }
-    for (u32 i = 0; i < cm->slot_cap; i++)
-    {
-        if (cm->slots[i].active != 0 && cm->slots[i].cx == cx && cm->slots[i].cz == cz)
-        {
-            return &cm->slots[i];
-        }
-    }
-    return (chunk_slot_t *)(0);
 }
 
 //# Stream chunks around focus_pos (scene-local coords): unloads out-of-ring chunks and loads missing ones.
@@ -471,6 +660,7 @@ u32 chunks_update(chunk_mgr_t *cm, world_t *w, vec3_f32_t focus_local_pos)
                 free_s->cx            = cx;
                 free_s->cz            = cz;
                 free_s->active        = 1;
+                free_s->dirty         = 0;
                 free_s->terrain_ent_h = 0;
                 free_s->mesh_h        = 0;
                 free_s->ent_count     = 0;

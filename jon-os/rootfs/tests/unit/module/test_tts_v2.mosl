@@ -1,0 +1,525 @@
+// ================================================================
+// Gate 3 Unit Tests — Liminal Klatt-80 TTS Engine, Lexicon & Plugin
+//  - Verifies ~520-word exception lexicon, diphthongs, contractions,
+//    suffix stripping, numbers (18, 94.7, 2:30) & NRL G2P rules
+//  - Verifies 5-formant cascade+parallel Klatt-80 DSP, nasal zeros,
+//    stop bursts, prosody, zero NaN/clipping & 5 distinct voice modes
+//  - Verifies incremental tts_stream_t parity with synchronous synth
+//  - Verifies /tools/tts_plug.mosl registration, commands & WAV bake
+//  - Asserts strict 0 PMM page leaks (pmm_free_pages before == after)
+// ================================================================
+
+#include "/tests/unit/module/harness.mosl"
+#include "/lib/sea/tts.mosl"
+#include "/lib/sea/cutscene.mosl"
+#include "/tools/tts_plug.mosl"
+#include "/tools/fx_psx_reverb.mosl"
+
+_mod_start("LIMINAL KLATT-80 TTS V2, PSX CONVOLUTION REVERB & PLUGINS");
+
+bool _ttsv2_has_ph(u8 *phs, u32 n, u8 target)
+{
+    for (u32 i = 0; i < n; i++)
+    {
+        if (phs[i] == target)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void _run_tts_v2_tests()
+{
+    /* ------------------------------------------------------------
+     * 1. Exception Lexicon, Diphthongs, Numbers & Stress Frontend
+     * ------------------------------------------------------------ */
+    _section("TTS V2: LEXICON, DIPHTHONGS, NUMBERS & STRESS");
+
+    u8 phs[TTS_MAX_PHONEMES];
+    u8 sts[TTS_MAX_PHONEMES];
+
+    /* Silent-letter & irregular English + Paper Plains exception words */
+    u32 n1 = tts::text_to_tokens("through night quiet Saturday flashlight", &phs[0], &sts[0], TTS_MAX_PHONEMES);
+    _check(n1 >= 18 && _ttsv2_has_ph(&phs[0], n1, TTS_PH_TH) && _ttsv2_has_ph(&phs[0], n1, TTS_PH_UW) &&
+           _ttsv2_has_ph(&phs[0], n1, TTS_PH_AY) && _ttsv2_has_ph(&phs[0], n1, TTS_PH_EY),
+           "lex: irregular words emit accurate phonemes & true diphthongs (AY/EY)");
+
+    u32 stress_cnt = 0;
+    for (u32 i = 0; i < n1; i++)
+    {
+        if (sts[i] == TTS_STRESS_PRIMARY)
+        {
+            stress_cnt++;
+        }
+    }
+    _check(stress_cnt >= 5, "lex: assigns primary stress across all 5 content words");
+
+    /* Verify specific tricky words hit the lexicon accurately */
+    u32 nw = 0;
+    bool hit_fridge = tts::lexicon_lookup("fridge", 6, &phs[0], &sts[0], &nw, TTS_MAX_PHONEMES);
+    _check(hit_fridge && nw == 4 && phs[0] == TTS_PH_F && phs[1] == TTS_PH_R && phs[2] == TTS_PH_IH && phs[3] == TTS_PH_JH,
+           "lex: 'fridge' -> F R IH JH");
+
+    nw = 0;
+    bool hit_nbr = tts::lexicon_lookup("neighbors", 9, &phs[0], &sts[0], &nw, TTS_MAX_PHONEMES);
+    _check(hit_nbr && nw == 5 && phs[0] == TTS_PH_N && phs[1] == TTS_PH_EY && phs[2] == TTS_PH_B && phs[4] == TTS_PH_Z,
+           "lex: 'neighbors' -> N EY B ER Z");
+
+    nw = 0;
+    bool hit_knife = tts::lexicon_lookup("knife", 5, &phs[0], &sts[0], &nw, TTS_MAX_PHONEMES);
+    _check(hit_knife && nw == 3 && phs[0] == TTS_PH_N && phs[1] == TTS_PH_AY && phs[2] == TTS_PH_F,
+           "lex: 'knife' drops silent k -> N AY F");
+
+    /* Contractions, suffix stripping, numbers & clock times */
+    u32 n_num = tts::text_to_tokens("18 at 2:30 on 94.7 FM, don't stop!", &phs[0], &sts[0], TTS_MAX_PHONEMES);
+    _check(n_num >= 24 && _ttsv2_has_ph(&phs[0], n_num, TTS_PH_OY) && _ttsv2_has_ph(&phs[0], n_num, TTS_PH_OW),
+           "lex: speaks 18, 2:30, 94.7 ('point' OY), FM & contractions cleanly");
+
+    /* Unknown word fallback still uses silent kn-/wr- & true diphthongs */
+    u32 n_unk = tts::text_to_tokens("knighthood wristwatch", &phs[0], &sts[0], TTS_MAX_PHONEMES);
+    _check(n_unk >= 10 && phs[0] == TTS_PH_N && _ttsv2_has_ph(&phs[0], n_unk, TTS_PH_AY) && _ttsv2_has_ph(&phs[0], n_unk, TTS_PH_CH),
+           "lex: NRL G2P fallback handles unseen words with silent letters & clusters");
+
+    /* ------------------------------------------------------------
+     * 2. 5-Formant Cascade+Parallel Klatt-80 Synthesis & 5 Profiles
+     * ------------------------------------------------------------ */
+    _section("TTS V2: 5-FORMANT CASCADE+PARALLEL KLATT-80 & 5 PROFILES");
+
+    u8 *sample_line = "Last night was crazy. Why is the whole house so quiet?";
+    aot_sound_t snds[TTS_VOICE_COUNT];
+    c::memset((u8 *)&snds[0], 0, sizeof(aot_sound_t) * TTS_VOICE_COUNT);
+
+    bool all_ok    = true;
+    bool no_clip   = true;
+    bool all_loud  = true;
+    for (u32 v = 0; v < TTS_VOICE_COUNT; v++)
+    {
+        tts::klatt_params_t kp = tts::klatt_params_default(v);
+        bool ok = tts::klatt_synth(sample_line, &kp, &snds[v]);
+        if (!ok || !snds[v].pcm || snds[v].frames < 8000 || snds[v].rate != TTS_RATE_HZ)
+        {
+            all_ok = false;
+            continue;
+        }
+        i32 peak = 0;
+        u32 sat  = 0;
+        for (u32 i = 0; i < snds[v].frames; i++)
+        {
+            i32 val = (i32)snds[v].pcm[i];
+            if (val < 0) { val = -val; }
+            if (val > peak) { peak = val; }
+            if (val >= 32700) { sat++; }
+        }
+        if (peak < 1500) { all_loud = false; }
+        if (sat > 0)     { no_clip  = false; }
+    }
+
+    _check(all_ok, "klatt: all 5 voice profiles synthesize valid 16 kHz mono PCM");
+    _check(all_loud, "klatt: all 5 voice profiles produce strong audible speech energy");
+    _check(no_clip, "klatt: soft tape limiter prevents digital clipping across all 5 voices");
+
+    /* Verify Boy vs Girl vs Radio vs Alien waveforms are genuinely distinct */
+    u32 diff_bg = 0;
+    u32 diff_br = 0;
+    u32 diff_ba = 0;
+    if (all_ok)
+    {
+        u32 cmp = snds[TTS_VOICE_LIMINAL_BOY].frames;
+        if (snds[TTS_VOICE_LIMINAL_GIRL].frames < cmp) { cmp = snds[TTS_VOICE_LIMINAL_GIRL].frames; }
+        if (snds[TTS_VOICE_RADIO].frames < cmp)        { cmp = snds[TTS_VOICE_RADIO].frames; }
+        if (snds[TTS_VOICE_ALIEN].frames < cmp)        { cmp = snds[TTS_VOICE_ALIEN].frames; }
+        for (u32 i = 0; i < cmp; i++)
+        {
+            i16 b = snds[TTS_VOICE_LIMINAL_BOY].pcm[i];
+            if (b != snds[TTS_VOICE_LIMINAL_GIRL].pcm[i]) { diff_bg++; }
+            if (b != snds[TTS_VOICE_RADIO].pcm[i])        { diff_br++; }
+            if (b != snds[TTS_VOICE_ALIEN].pcm[i])        { diff_ba++; }
+        }
+    }
+    _check(diff_bg > 5000 && diff_br > 5000 && diff_ba > 5000,
+           "klatt: Boy, Girl, Warm Radio, and Alien produce distinct waveforms");
+
+    /* Verify incremental sea::tts_stream_t produces bit-exact output to sync sea::tts_synth */
+    sea::tts_params_t sp = sea::tts_params_default(SEA_TTS_VOICE_LIMINAL_BOY);
+    aot_sound_t s_sync;
+    c::memset((u8 *)&s_sync, 0, sizeof(aot_sound_t));
+    bool ok_sync = sea::tts_synth("Good morning, Mom.", &sp, &s_sync);
+
+    sea::tts_stream_t strm;
+    c::memset((u8 *)&strm, 0, sizeof(sea::tts_stream_t));
+    bool ok_beg = sea::tts_stream_begin(&strm, "Good morning, Mom.", &sp);
+    u32 steps = 0;
+    while (ok_beg && !strm.done && steps < 100)
+    {
+        sea::tts_stream_step(&strm, 1024);
+        steps++;
+    }
+    bool exact_parity = ok_sync && ok_beg && strm.done && (strm.out_idx == s_sync.frames);
+    if (exact_parity)
+    {
+        for (u32 i = 0; i < s_sync.frames; i++)
+        {
+            if (strm.pcm[i] != s_sync.pcm[i])
+            {
+                exact_parity = false;
+                break;
+            }
+        }
+    }
+    _check(exact_parity && steps >= 2,
+           "klatt: incremental time-sliced sea::tts_stream_t matches sea::tts_synth bit-for-bit");
+
+    sea::tts_stream_free(&strm);
+    aot_sound_free(&s_sync);
+    for (u32 v = 0; v < TTS_VOICE_COUNT; v++)
+    {
+        aot_sound_free(&snds[v]);
+    }
+
+    /* ------------------------------------------------------------
+     * 2b. Long-Line Non-Truncation (Beat 3 >7s Speech + Cutscene Buffer)
+     * ------------------------------------------------------------ */
+    _section("TTS V2: LONG SPEECH NON-TRUNCATION & CUTSCENE BUFFER");
+
+    u8 *long_beat3 = "Last night was crazy. We threw our graduation caps at the gym rafters, ran through the sprinklers... Wait. Why is the whole house dead quiet on a Saturday morning? {p}Even the fridge sounds wrong.";
+    tts::klatt_params_t kp_long = tts::klatt_params_default(TTS_VOICE_LIMINAL_BOY);
+    aot_sound_t s_long;
+    c::memset((u8 *)&s_long, 0, sizeof(aot_sound_t));
+    bool ok_long = tts::klatt_synth(long_beat3, &kp_long, &s_long);
+    i32 end_peak = 0;
+    if (ok_long && s_long.pcm && s_long.frames > TTS_RATE_HZ * 9)
+    {
+        /* Verify spoken words past the old 7.0s cutoff still carry strong speech energy */
+        u32 check_start = TTS_RATE_HZ * 7;
+        u32 check_end   = s_long.frames - (TTS_RATE_HZ / 2);
+        for (u32 i = check_start; i < check_end; i++)
+        {
+            i32 v = (i32)s_long.pcm[i];
+            if (v < 0) { v = -v; }
+            if (v > end_peak) { end_peak = v; }
+        }
+    }
+    _check(ok_long && s_long.frames > TTS_RATE_HZ * 9 && end_peak > 800,
+           "tts: 195-char Beat 3 line synthesizes past old 7s cap to completion");
+    aot_sound_free(&s_long);
+
+    sea::cutscene_t cut_len_chk;
+    sea::cutscene_init(&cut_len_chk);
+    sea::cutscene_add_static(&cut_len_chk, 4.0f, vec3_f32(0.0f, 1.5f, 0.0f), 0.0f, 0.0f,
+                             "BEAT 3", "Alex", long_beat3, SEA_TTS_VOICE_LIMINAL_BOY);
+    _check(c::strcmp(&cut_len_chk.shots[0].tts_line[0], long_beat3) == 0,
+           "cutscene: cut_shot_t.tts_line preserves full 195-char line without 160B truncation");
+
+    /* Verify Dry vs PSX-Reverb speech tail & energy */
+    tts::klatt_params_t kp_dry = tts::klatt_params_default(TTS_VOICE_LIMINAL_BOY);
+    kp_dry.reverb_mix = 0.0f;
+    tts::klatt_params_t kp_wet = tts::klatt_params_default(TTS_VOICE_LIMINAL_BOY);
+    kp_wet.reverb_preset = PSX_IR_HALL;
+    kp_wet.reverb_mix    = 0.48f;
+    aot_sound_t s_dry;
+    aot_sound_t s_wet;
+    c::memset((u8 *)&s_dry, 0, sizeof(aot_sound_t));
+    c::memset((u8 *)&s_wet, 0, sizeof(aot_sound_t));
+    bool ok_dw = tts::klatt_synth("Good morning.", &kp_dry, &s_dry) &&
+                 tts::klatt_synth("Good morning.", &kp_wet, &s_wet);
+    i32 tail_peak = 0;
+    if (ok_dw && s_wet.frames > s_dry.frames + 8000)
+    {
+        for (u32 i = s_dry.frames; i < s_dry.frames + 6000; i++)
+        {
+            i32 v = (i32)s_wet.pcm[i];
+            if (v < 0) { v = -v; }
+            if (v > tail_peak) { tail_peak = v; }
+        }
+    }
+    _check(ok_dw && s_wet.frames > s_dry.frames + 8000 && tail_peak > 120,
+           "tts: PSX convolution reverb appends audible decaying tail beyond dry speech");
+    aot_sound_free(&s_dry);
+    aot_sound_free(&s_wet);
+
+    /* ------------------------------------------------------------
+     * 3. /lib/plug.mosl Speech Plugin Registration, Audio & Bake
+     * ------------------------------------------------------------ */
+    _section("TTS V2: /lib/plug.mosl PLUGIN REGISTRATION & BAKE");
+
+    plug_desc_t *pd = plug::find("klatt_tts");
+    _check(pd != (plug_desc_t *)(0), "plug: 'klatt_tts' registered cleanly in kernel plugin registry");
+    if (pd)
+    {
+        _check(pd->role == PLUG_ROLE_SYNTH &&
+               (pd->caps & (PLUG_CAP_AUDIO | PLUG_CAP_HEADLESS | PLUG_CAP_WINDOW)) ==
+               (PLUG_CAP_AUDIO | PLUG_CAP_HEADLESS | PLUG_CAP_WINDOW),
+               "plug: descriptor exposes PLUG_ROLE_SYNTH + AUDIO|HEADLESS|WINDOW caps");
+
+        plug_cfg_t cfg;
+        plug::cfg_init(&cfg, PLUG_MODE_HEADLESS, 0, "voice=4;pitch=190;text=Hello world");
+        u8 *inst = c::plug_call_open(pd, (u8 *)(0), PLUG_ASSET_NONE, (plug_host_t *)(0), &cfg);
+        _check(inst != (u8 *)(0), "plug: pl_open succeeds with Plan-9 args");
+
+        if (inst)
+        {
+            i32 pcnt = c::plug_call_cmd(pd, inst, PLUG_CMD_PARAM_COUNT, (u8 *)(0));
+            _check_eq((i64)pcnt, TTS_PLUG_PARAM_CNT, "plug: reports 7 live synth+reverb parameters");
+
+            plug_param_t pm;
+            pm.id = 1;
+            _check(c::plug_call_cmd(pd, inst, PLUG_CMD_GET_PARAM, (u8 *)&pm) == 0 &&
+                   is_close_f32(pm.value, 190.0f, 0.5f),
+                   "plug: GET_PARAM returns parsed pitch=190 Hz");
+
+            _check(c::plug_call_cmd(pd, inst, PLUG_CMD_NOTE_ON, (u8 *)(0)) == 1,
+                   "plug: NOTE_ON triggers live speech synthesis");
+
+            i16 stereo_buf[512 * 2];
+            c::memset((u8 *)&stereo_buf[0], 0, 512 * 4);
+            u32 rendered = c::plug_call_audio(pd, inst, &stereo_buf[0], 512, 48000);
+            i32 st_peak = 0;
+            for (u32 i = 0; i < 1024; i++)
+            {
+                i32 v = (i32)stereo_buf[i];
+                if (v < 0) { v = -v; }
+                if (v > st_peak) { st_peak = v; }
+            }
+            _check(rendered == 512 && st_peak > 400,
+                   "plug: process_audio streams upsampled 48 kHz stereo PCM");
+
+            aot_sound_t baked;
+            c::memset((u8 *)&baked, 0, sizeof(aot_sound_t));
+            plug_bake_t bk;
+            c::memset((u8 *)&bk, 0, sizeof(plug_bake_t));
+            bk.dst      = (u8 *)&baked;
+            bk.dst_kind = PLUG_ASSET_SOUND;
+            i32 brc = c::plug_call_cmd(pd, inst, PLUG_CMD_BAKE, (u8 *)&bk);
+            _check(brc == 1 && baked.pcm != (i16 *)(0) && baked.frames > 2000,
+                   "plug: PLUG_CMD_BAKE exports clean aot_sound_t PCM");
+
+            u32 wav_sz = 0;
+            u8 *wav = tts::klatt_encode_wav(baked.pcm, baked.frames, baked.rate, &wav_sz);
+            _check(wav != (u8 *)(0) && wav_sz == 44 + baked.frames * 2 &&
+                   wav[0] == 'R' && wav[1] == 'I' && wav[2] == 'F' && wav[3] == 'F' &&
+                   wav[8] == 'W' && wav[9] == 'A' && wav[10] == 'V' && wav[11] == 'E',
+                   "plug: klatt_encode_wav produces valid RIFF WAVE header + PCM payload");
+            if (wav) { c::free(wav); }
+            aot_sound_free(&baked);
+            c::plug_call_close(pd, inst);
+        }
+    }
+
+    /* ------------------------------------------------------------
+     * 3b. PSX SPU IR WAVs, Partitioned FFT Convolution & fx_psx_reverb Plugin
+     * ------------------------------------------------------------ */
+    _section("TTS V2: PSX CONVOLUTION REVERB ENGINE & PLUGIN");
+
+    bool all_psx_irs = true;
+    for (u32 pi = 0; pi < PSX_IR_PRESET_COUNT; pi++)
+    {
+        conv::ir_t test_ir;
+        c::memset((u8 *)&test_ir, 0, sizeof(conv::ir_t));
+        bool ok_ir = conv::ir_load_fpfs(&test_ir, conv::psx_preset_path(pi), 16000, 32, true, 0.5f, false);
+        if (!ok_ir || !test_ir.valid || test_ir.num_parts < 10 || !test_ir.stereo)
+        {
+            all_psx_irs = false;
+        }
+        conv::ir_free(&test_ir);
+    }
+    _check(all_psx_irs, "psx_ir: all 5 authentic PSX SPU impulse response .wav files load from FPFS");
+
+    /* Unit-impulse partitioned FFT convolution test: verify wet tail & true stereo decorrelation */
+    conv::ir_t hall_ir;
+    c::memset((u8 *)&hall_ir, 0, sizeof(conv::ir_t));
+    bool ok_hall = conv::ir_load_psx_preset(&hall_ir, PSX_IR_HALL, 22050, CONV_MAX_PARTS, true, 1.0f, false);
+    conv::engine_t *ce = (conv::engine_t *)c::malloc(sizeof(conv::engine_t));
+    bool ok_ce = ok_hall && ce != (conv::engine_t *)(0);
+    if (ok_ce)
+    {
+        c::memset((u8 *)ce, 0, sizeof(conv::engine_t));
+        ok_ce = conv::engine_init(ce, 22050, CONV_MAX_PARTS, true);
+    }
+    i32 imp_tail_pk  = 0;
+    u32 stereo_diffs = 0;
+    if (ok_ce)
+    {
+        conv::engine_set_ir(ce, &hall_ir);
+        ce->wet_mix     = 1.0f;
+        ce->dry_level   = 0.0f;
+        ce->tone_lp     = 1.0f;
+        ce->predelay_ms = 0.0f;
+
+        i16 blk[512 * 2];
+        for (u32 b = 0; b < 24; b++)
+        {
+            c::memset((u8 *)&blk[0], 0, 512 * 4);
+            if (b == 0)
+            {
+                blk[0] = 24000;
+                blk[1] = 24000;
+            }
+            conv::engine_process_stereo_i16(ce, &blk[0], 512);
+            if (b >= 3)
+            {
+                for (u32 i = 0; i < 512; i++)
+                {
+                    i32 lv = (i32)blk[i * 2 + 0];
+                    i32 rv = (i32)blk[i * 2 + 1];
+                    i32 al = (lv < 0) ? -lv : lv;
+                    if (al > imp_tail_pk) { imp_tail_pk = al; }
+                    if (lv != rv) { stereo_diffs++; }
+                }
+            }
+        }
+        conv::engine_free(ce);
+    }
+    if (ce) { c::free((u8 *)ce); }
+    conv::ir_free(&hall_ir);
+    _check(ok_ce && imp_tail_pk > 300 && stereo_diffs > 2000,
+           "conv: unit impulse generates genuine stereo-decorrelated PSX Hall reverb tail");
+
+    /* Verify fx_psx_reverb plugin registration, params, live audio & offline bake */
+    plug_desc_t *rvd = plug::find("fx_psx_reverb");
+    _check(rvd != (plug_desc_t *)(0) && rvd->role == PLUG_ROLE_AUDIO_FX,
+           "plug: 'fx_psx_reverb' registered cleanly as PLUG_ROLE_AUDIO_FX");
+    if (rvd)
+    {
+        plug_cfg_t rcfg;
+        plug::cfg_init(&rcfg, PLUG_MODE_HEADLESS, 0, "preset=1;wet=0.60;dry=0.80;predelay=12");
+        u8 *rinst = c::plug_call_open(rvd, (u8 *)(0), PLUG_ASSET_SOUND, (plug_host_t *)(0), &rcfg);
+        _check(rinst != (u8 *)(0), "fx_psx_reverb: pl_open succeeds with Plan-9 args");
+        if (rinst)
+        {
+            i32 rpcnt = c::plug_call_cmd(rvd, rinst, PLUG_CMD_PARAM_COUNT, (u8 *)(0));
+            _check_eq((i64)rpcnt, FX_PSX_PARAM_CNT, "fx_psx_reverb: exposes 6 live reverb parameters");
+
+            plug_param_t rpm;
+            rpm.id = 1;
+            _check(c::plug_call_cmd(rvd, rinst, PLUG_CMD_GET_PARAM, (u8 *)&rpm) == 0 &&
+                   is_close_f32(rpm.value, 0.60f, 0.01f),
+                   "fx_psx_reverb: GET_PARAM returns parsed wet=0.60");
+
+            _check(c::plug_call_cmd(rvd, rinst, PLUG_CMD_NOTE_ON, (u8 *)(0)) == 1,
+                   "fx_psx_reverb: NOTE_ON triggers live chime audition");
+
+            i16 rbuf[512 * 2];
+            i32 rpk = 0;
+            u32 rsd = 0;
+            /* Space Echo onset (82ms) + 12ms predelay + 21ms block = ~115ms -> check blocks 12..23 (128..256ms) */
+            for (u32 b = 0; b < 24; b++)
+            {
+                c::memset((u8 *)&rbuf[0], 0, 512 * 4);
+                c::plug_call_audio(rvd, rinst, &rbuf[0], 512, 48000);
+                if (b >= 12)
+                {
+                    for (u32 i = 0; i < 512; i++)
+                    {
+                        i32 lv = (i32)rbuf[i * 2 + 0];
+                        i32 rv = (i32)rbuf[i * 2 + 1];
+                        i32 al = (lv < 0) ? -lv : lv;
+                        if (al > rpk) { rpk = al; }
+                        if (lv != rv) { rsd++; }
+                    }
+                }
+            }
+            _check(rpk > 200 && rsd > 500,
+                   "fx_psx_reverb: 48 kHz live process_audio produces stereo reverberant output");
+
+            /* Bake reverb onto dry mono speech sound and verify stereo output + tail */
+            aot_sound_t bake_s;
+            c::memset((u8 *)&bake_s, 0, sizeof(aot_sound_t));
+            tts::klatt_params_t kp_b = tts::klatt_params_default(TTS_VOICE_LIMINAL_BOY);
+            kp_b.reverb_mix = 0.0f;
+            tts::klatt_synth("Echo test.", &kp_b, &bake_s);
+            u32 dry_f = bake_s.frames;
+
+            plug_bake_t rbk;
+            c::memset((u8 *)&rbk, 0, sizeof(plug_bake_t));
+            rbk.dst      = (u8 *)&bake_s;
+            rbk.dst_kind = PLUG_ASSET_SOUND;
+            i32 rbrc = c::plug_call_cmd(rvd, rinst, PLUG_CMD_BAKE, (u8 *)&rbk);
+            _check(rbrc == 1 && bake_s.channels == 2 && bake_s.frames > dry_f + 8000,
+                   "fx_psx_reverb: PLUG_CMD_BAKE renders stereo PSX reverb with full decay tail");
+            aot_sound_free(&bake_s);
+            c::plug_call_close(rvd, rinst);
+        }
+
+        /* Custom .wav IR path loading via Plan-9 args */
+        plug_cfg_t ccfg;
+        plug::cfg_init(&ccfg, PLUG_MODE_HEADLESS, 0, "ir=/audio/ir/psx_room.wav;wet=0.50");
+        u8 *cinst = c::plug_call_open(rvd, (u8 *)(0), PLUG_ASSET_SOUND, (plug_host_t *)(0), &ccfg);
+        fx_psx_reverb::inst_t *cis = (fx_psx_reverb::inst_t *)cinst;
+        _check(cinst != (u8 *)(0) && cis->custom_ir && cis->ir.valid && cis->ir.num_parts >= 10,
+               "fx_psx_reverb: loads arbitrary custom .wav IR from FPFS via ir= arg");
+        if (cinst) { c::plug_call_close(rvd, cinst); }
+    }
+
+    /* Verify mixer_mix_block linear interpolation eliminates 16 kHz -> 48 kHz staircase aliasing */
+    {
+        aot_mixer_t lmix;
+        mixer_init(&lmix, 48000, 8, false);
+        i16 ramp[8];
+        for (u32 i = 0; i < 8; i++) { ramp[i] = (i16)(i * 3000); }
+        aot_sound_t rsnd;
+        c::memset((u8 *)&rsnd, 0, sizeof(aot_sound_t));
+        aot_sound_from_pcm(&ramp[0], 8, 16000, 1, &rsnd);
+        mixer_play(&lmix, &rsnd, 256, 0, false, 0);
+        i16 mout[12 * 2];
+        c::memset((u8 *)&mout[0], 0, 12 * 4);
+        mixer_mix_block(&lmix, &mout[0], 12);
+        /* 16 kHz -> 48 kHz (step=1/3): f=0 -> 0, f=1 -> ~1000, f=2 -> ~2000, f=3 -> ~3000 */
+        _check(mout[0] == 0 && mout[2] > 800 && mout[2] < 1200 &&
+               mout[4] > 1800 && mout[4] < 2200 && mout[6] > 2800 && mout[6] < 3200,
+               "mixer: 16.16 linear interpolation smoothly upsamples 16 kHz TTS to 48 kHz");
+        mixer_shutdown(&lmix);
+        aot_sound_free(&rsnd);
+    }
+
+    /* ------------------------------------------------------------
+     * 4. Steady-State Zero PMM Leak Proof
+     * ------------------------------------------------------------ */
+    _section("TTS V2: STEADY-STATE ZERO PMM PAGE LEAKS");
+
+    /* Warm heap pools once across TTS + PSX Reverb, then verify cycle 2 leaks 0 PMM pages */
+    aot_sound_t warm_s;
+    c::memset((u8 *)&warm_s, 0, sizeof(aot_sound_t));
+    tts::klatt_params_t kp_w = tts::klatt_params_default(TTS_VOICE_ALIEN);
+    tts::klatt_synth("Warming heap and space echo.", &kp_w, &warm_s);
+    aot_sound_free(&warm_s);
+
+    u64 pmm_before = c::pmm_free_pages();
+    for (u32 iter = 0; iter < 2; iter++)
+    {
+        aot_sound_t tmp;
+        c::memset((u8 *)&tmp, 0, sizeof(aot_sound_t));
+        tts::klatt_params_t kp = tts::klatt_params_default((iter == 0) ? TTS_VOICE_UNCANNY : TTS_VOICE_RADIO);
+        tts::klatt_synth("Saturday morning 94.7 FM.", &kp, &tmp);
+        aot_sound_free(&tmp);
+
+        sea::tts_stream_t ts;
+        c::memset((u8 *)&ts, 0, sizeof(sea::tts_stream_t));
+        sea::tts_params_t sp2 = sea::tts_params_default(SEA_TTS_VOICE_LIMINAL_BOY);
+        sea::tts_stream_begin(&ts, "Check the door.", &sp2);
+        while (ts.active)
+        {
+            sea::tts_stream_step(&ts, 4096);
+        }
+        sea::tts_stream_free(&ts);
+    }
+    if (rvd)
+    {
+        plug_cfg_t lcfg;
+        plug::cfg_init(&lcfg, PLUG_MODE_HEADLESS, 0, "preset=0;wet=0.5");
+        u8 *li = c::plug_call_open(rvd, (u8 *)(0), PLUG_ASSET_SOUND, (plug_host_t *)(0), &lcfg);
+        if (li)
+        {
+            i16 lbuf[512 * 2];
+            c::memset((u8 *)&lbuf[0], 0, 512 * 4);
+            lbuf[0] = 16000; lbuf[1] = 16000;
+            c::plug_call_audio(rvd, li, &lbuf[0], 512, 48000);
+            c::plug_call_close(rvd, li);
+        }
+    }
+    u64 pmm_after = c::pmm_free_pages();
+    _check_eq((i64)pmm_after, (i64)pmm_before, "tts_v2: zero PMM page leaks across repeated synth, stream & PSX reverb cycles");
+}
+
+_run_tts_v2_tests();
+_mod_end();

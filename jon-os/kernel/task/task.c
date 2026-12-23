@@ -26,6 +26,7 @@
 #include "arch/io.h"
 #include "mm/pmm.h"
 #include "drivers/keyboard.h"
+#include "drivers/hda.h"
 #include "dbg/debugger.h"
 #include "dbg.h"
 #include "../sys/plug.h"
@@ -237,9 +238,11 @@ static void _teardown_task_resources(task_t *t)
     /* (3) remove any software timers owned by this task */
     timer_remove_for_task(t->id);
 
-    /* (3b) detach any plugin vtables & hook callbacks owned by this task before freeing JIT heap */
+    /* (3b) detach any plugin vtables, hooks, audio bus clients & task-owned JIT modules */
     plug_detach_for_task(t->id);
     hook_detach_for_task(t->id);
+    hda_detach_for_task(t->id);
+    jit_module_detach_for_task(t->id);
 
     /* clear topbar event target if this task owned it */
     if (event_get_topbar_task() == t)
@@ -483,6 +486,7 @@ int task_create_with_path(const char *name, void (*entry)(void), const char *pat
     {
         goto fail;
     }
+    t->code_heap.backing_heap = &t->heap;
 
     /* allocate stack from the child's own heap */
     uint32_t stack_size = TASK_STACK_SIZE;
@@ -511,6 +515,8 @@ int task_create_with_path(const char *name, void (*entry)(void), const char *pat
         ht->mask = nbuckets - 1;
         ht->next_seq = 1;
         ht->parent = current->ht;
+        ht->owner_heap = &t->heap;
+        ht->flags = HTF_RESIZABLE;
         t->ht = ht;
     }
 

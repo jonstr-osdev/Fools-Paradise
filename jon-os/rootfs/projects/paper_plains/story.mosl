@@ -60,6 +60,9 @@ struct pp_journal_t
     u32  bestiary_mask;      /* bits 1..12 -> 9 creatures + 3 sky fleet */
     u32  poems_mask;         /* bits 0..3  -> 4 raw confessional poems */
     bool paper_thin_unlocked;/* unlocked permanently when best_days_survived >= 7 */
+    u32  scraps_found;       /* total unique procedural house lore scraps discovered */
+    u32  scraps_ring_cnt;    /* cached unique hashes (up to 32) for clean dedup */
+    u32  scraps_hashes[32];
 };
 
 struct pp_story_t
@@ -71,6 +74,8 @@ struct pp_story_t
     u32  ending_id;
     u32  days_survived;
     f32  max_dist_m;
+    f32  music_play_sec;
+    f32  music_event_scars;
     bool fridge_read;
     bool beat6_shown;
     bool has_sleep_save;
@@ -164,6 +169,27 @@ void journal_record_ending(pp_journal_t *j, u32 ending_id)
     j->endings_mask = j->endings_mask | (1 << (ending_id - 1));
 }
 
+//# Record a unique discovered procedural house lore scrap hash into the Remembrance Journal.
+bool journal_record_scrap(pp_journal_t *j, u32 scrap_hash)
+{
+    if (!j || scrap_hash == 0)
+    {
+        return false;
+    }
+    u32 lim = (j->scraps_ring_cnt < 32) ? j->scraps_ring_cnt : 32;
+    for (u32 i = 0; i < lim; i++)
+    {
+        if (j->scraps_hashes[i] == scrap_hash)
+        {
+            return false;
+        }
+    }
+    j->scraps_hashes[j->scraps_ring_cnt % 32] = scrap_hash;
+    j->scraps_ring_cnt++;
+    j->scraps_found++;
+    return true;
+}
+
 //# Serialize Remembrance Journal into a sea::save_doc_t KV store.
 void journal_write_doc(pp_journal_t *j, sea::save_doc_t *doc)
 {
@@ -177,6 +203,9 @@ void journal_write_doc(pp_journal_t *j, sea::save_doc_t *doc)
     sea::save_set_i64(doc, "ppj_best", (i64)j->bestiary_mask);
     sea::save_set_i64(doc, "ppj_poem", (i64)j->poems_mask);
     sea::save_set_i64(doc, "ppj_thin", j->paper_thin_unlocked ? 1 : 0);
+    sea::save_set_i64(doc, "ppj_scrp", (i64)j->scraps_found);
+    sea::save_set_i64(doc, "ppj_scnt", (i64)j->scraps_ring_cnt);
+    sea::save_set_blob(doc, "ppj_shsh", (u8 *)&j->scraps_hashes[0], 32 * 4);
 }
 
 //# Deserialize Remembrance Journal out of a sea::save_doc_t KV store.
@@ -192,33 +221,47 @@ void journal_read_doc(pp_journal_t *j, sea::save_doc_t *doc)
     j->bestiary_mask       = (u32)sea::save_get_i64(doc, "ppj_best", 0);
     j->poems_mask          = (u32)sea::save_get_i64(doc, "ppj_poem", 0);
     j->paper_thin_unlocked = (sea::save_get_i64(doc, "ppj_thin", 0) != 0) || (j->best_days_survived >= 7);
+    i64 sf                 = sea::save_get_i64(doc, "ppj_scrp", 0);
+    j->scraps_found        = (sf > 0) ? (u32)sf : 0;
+    i64 sc                 = sea::save_get_i64(doc, "ppj_scnt", 0);
+    j->scraps_ring_cnt     = (sc > 0) ? (u32)sc : 0;
+    u32 hsz = 0;
+    u8 *hb  = sea::save_get_blob(doc, "ppj_shsh", &hsz);
+    if (hb && hsz == 32 * 4)
+    {
+        c::memcpy((u8 *)&j->scraps_hashes[0], hb, 32 * 4);
+    }
 }
 
-//# Persist Remembrance Journal atomically to FPFS.
+//# Persist Remembrance Journal atomically to FPFS (sandboxed in PIE).
 bool journal_save_fpfs(pp_journal_t *j, u8 *path = PP_JOURNAL_PATH)
 {
     if (!j)
     {
         return false;
     }
+    u8 rpath[160];
+    u8 *dst = resolve_vfs_path(path ? path : PP_JOURNAL_PATH, &rpath[0], 160);
     sea::save_doc_t doc;
     sea::save_init(&doc);
     journal_write_doc(j, &doc);
-    bool ok = sea::save_write_fpfs(&doc, path);
+    bool ok = sea::save_write_fpfs(&doc, dst);
     sea::save_shutdown(&doc);
     return ok;
 }
 
-//# Load Remembrance Journal from FPFS if present.
+//# Load Remembrance Journal from FPFS if present (sandboxed in PIE).
 bool journal_load_fpfs(pp_journal_t *j, u8 *path = PP_JOURNAL_PATH)
 {
     if (!j)
     {
         return false;
     }
+    u8 rpath[160];
+    u8 *src = resolve_vfs_path(path ? path : PP_JOURNAL_PATH, &rpath[0], 160);
     sea::save_doc_t doc;
     sea::save_init(&doc);
-    bool ok = sea::save_read_fpfs(&doc, path);
+    bool ok = sea::save_read_fpfs(&doc, src);
     if (ok)
     {
         journal_read_doc(j, &doc);
@@ -243,15 +286,17 @@ void story_init(pp_story_t *st)
     sea::_copy_str_n(&st->player_name[0], 17, "ALEX");
 }
 
-//# Build default TTS parameters tuned subtly for Boy/Girl monologue vs Radio/Alien voices.
-sea::tts_params_t story_tts_params(pp_story_t *st, u32 voice_mode = SEA_TTS_VOICE_UNCANNY)
+//# Build default TTS parameters tuned with the soft Liminal Boy/Girl voices vs Warm Radio/Alien.
+sea::tts_params_t story_tts_params(pp_story_t *st, u32 voice_mode = SEA_TTS_VOICE_LIMINAL_BOY)
 {
-    sea::tts_params_t tp = sea::tts_params_default(voice_mode);
-    if (st && voice_mode == SEA_TTS_VOICE_UNCANNY)
+    if (st && (voice_mode == SEA_TTS_VOICE_UNCANNY ||
+               voice_mode == SEA_TTS_VOICE_LIMINAL_BOY ||
+               voice_mode == SEA_TTS_VOICE_LIMINAL_GIRL))
     {
-        tp.base_pitch = (st->gender == PP_GENDER_GIRL) ? 172.0f : 118.0f;
+        u32 vm = (st->gender == PP_GENDER_GIRL) ? SEA_TTS_VOICE_LIMINAL_GIRL : SEA_TTS_VOICE_LIMINAL_BOY;
+        return sea::tts_params_default(vm);
     }
-    return tp;
+    return sea::tts_params_default(voice_mode);
 }
 
 //# Build the full 6-Beat Hybrid Cold Open onto cut (Beats 1-5 in cutscene_t, Beat 6 hands off to play).
@@ -272,6 +317,30 @@ void story_build_cold_open(sea::cutscene_t *cut, pp_world_t *pw, pp_story_t *st,
                   : vec3_f32_normalize(vec3_f32(0.713f, 0.595f, 0.371f));
     f32 sun_yaw   = atan2_f32(sd.x, -sd.z);
     f32 sun_pitch = asin_f32(clamp_f32(sd.y, -0.92f, 0.92f));
+    u32 beat3_voice = (st->gender == PP_GENDER_GIRL) ? SEA_TTS_VOICE_LIMINAL_GIRL : SEA_TTS_VOICE_LIMINAL_BOY;
+
+    /* Load canonical /projects/paper_plains/data/cutscenes.json when present & patch live sun/gender/elevation */
+    u8 cpath[160];
+    u8 *csrc = resolve_vfs_path("/projects/paper_plains/data/cutscenes.json", &cpath[0], 160);
+    if (sea::cutscene_load_json_fpfs(cut, csrc) && cut->shot_count >= 5)
+    {
+        f32 dy = ho.y - 0.65f;
+        for (u32 si = 0; si < cut->shot_count; si++)
+        {
+            cut->shots[si].p0.y = cut->shots[si].p0.y + dy;
+            cut->shots[si].p1.y = cut->shots[si].p1.y + dy;
+        }
+        cut->shots[0].yaw0   = sun_yaw;
+        cut->shots[0].yaw1   = sun_yaw;
+        cut->shots[0].pitch0 = sun_pitch;
+        cut->shots[0].pitch1 = sun_pitch;
+        cut->shots[2].p0     = vec3_f32(pw->bedroom_pos.x, pw->bedroom_pos.y + 1.58f, pw->bedroom_pos.z);
+        cut->shots[2].p1     = cut->shots[2].p0;
+        cut->shots[2].tts_voice = beat3_voice;
+        cut->shots[3].tts_voice = beat3_voice;
+        sea::_copy_str_n(&cut->shots[2].speaker_name[0], 32, &st->player_name[0]);
+        return;
+    }
 
     /* Beat 1: The Cracked Sun (STATIC sky frame dead-on solar disc + hairline crack + coarse Bayer glitch) */
     sea::cutscene_add_static(cut, 3.8f,
@@ -293,23 +362,23 @@ void story_build_cold_open(sea::cutscene_t *cut, pp_world_t *pw, pp_story_t *st,
                                1.38f, -0.06f,
                                "UPSTAIRS BEDROOM -- Walk to the bedroom door [E]",
                                &st->player_name[0],
-                               "Saturday... graduated last night. Why is the whole house so quiet?",
-                               SEA_TTS_VOICE_UNCANNY, 0.88f, 0.0f, -1);
+                               "Last night was crazy. We threw our caps so high one got stuck in the gym rafters and nobody cared because we're basically adults now.{p} Only... why is the whole house dead quiet on a Saturday morning?",
+                               beat3_voice, 0.88f, 0.0f, -1);
 
     /* Beat 4: Paper Across the Street (clean curb-level glide past drifting flyers, cars & Origin House) */
     sea::cutscene_add_glide(cut, 3.6f,
                             vec3_f32(ho.x - 14.0f, ho.y + 1.15f, ho.z + 16.5f),  0.84f, 0.04f,
                             vec3_f32(ho.x + 2.0f,  ho.y + 1.25f, ho.z + 18.5f), -0.18f, 0.06f,
                             "", "", "",
-                            SEA_TTS_VOICE_UNCANNY, 0.88f, 0.0f, -1);
+                            beat3_voice, 0.88f, 0.0f, -1);
 
     /* Beat 5: Bird's-Eye Neighborhood Crane Shot (sweeping over loaded cul-de-sac, houses, cars & trees) */
     sea::cutscene_add_glide(cut, 4.8f,
                             vec3_f32(ho.x - 16.0f, ho.y + 15.0f, ho.z + 28.0f),  0.52f, -0.44f,
                             vec3_f32(ho.x + 12.0f, ho.y + 18.0f, ho.z + 24.0f), -0.44f, -0.48f,
                             "PAPER PLAINS", "94.7 FM",
-                            "Good morning, {name}.",
-                            SEA_TTS_VOICE_UNCANNY, 0.88f, 0.0f, 44);
+                            "Good morning, {name}.{p} Welcome to the first day of forever. Don't forget your keys.",
+                            SEA_TTS_VOICE_RADIO, 0.88f, 0.0f, 44);
 }
 
 //# Begin the 6-Beat Cold Open and place the player in the upstairs bedroom ready for Beat 3.
@@ -322,9 +391,11 @@ void story_start_new_run(pp_story_t *st, sea::cutscene_t *cut, pp_world_t *pw,
     }
     st->phase            = PP_PHASE_CUTSCENE;
     st->ending_id        = PP_END_NONE;
-    st->days_survived    = 1;
-    st->max_dist_m       = 0.0f;
-    st->fridge_read      = false;
+    st->days_survived     = 1;
+    st->max_dist_m        = 0.0f;
+    st->music_play_sec    = 0.0f;
+    st->music_event_scars = 0.0f;
+    st->fridge_read       = false;
     st->beat6_shown      = false;
     st->has_sleep_save   = false;
     st->rift_dialog_open = false;
@@ -367,9 +438,9 @@ void story_enter_beat6_play(pp_story_t *st, pp_world_t *pw, sea::player_t *pl,
     }
     if (dlg)
     {
-        sea::tts_params_t tp = story_tts_params(st, SEA_TTS_VOICE_UNCANNY);
+        sea::tts_params_t tp = story_tts_params(st, SEA_TTS_VOICE_LIMINAL_BOY);
         sea::dialogue_show(dlg, mixer, &st->player_name[0],
-                           "Hello?{p} ...Still Saturday. Nobody is downstairs. Better check the fridge note and step outside.",
+                           "Mom? Dad? Hello?{p} Did everybody seriously go to pancake breakfast without me on graduation weekend? There's a yellow note on the fridge... and the street looks way too bright.",
                            &st->player_name[0], &tp);
     }
 }
@@ -401,7 +472,9 @@ void story_trigger_ending(pp_story_t *st, u32 ending_id, sea::clock_t *clk,
         if (ending_id == PP_END_DEATH || ending_id == PP_END_ABDUCTION)
         {
             st->has_sleep_save = false;
-            sea::save_delete_fpfs(PP_RUN_SAVE_PATH);
+            u8 dpath[160];
+            u8 *delp = resolve_vfs_path(PP_RUN_SAVE_PATH, &dpath[0], 160);
+            sea::save_delete_fpfs(delp);
         }
     }
 
@@ -411,41 +484,41 @@ void story_trigger_ending(pp_story_t *st, u32 ending_id, sea::clock_t *clk,
         if (ending_id == PP_END_ABDUCTION)
         {
             sea::dialogue_show(dlg, mixer, "ARCHIVE",
-                               "Specimen catalogued intact.{p} Welcome to your spotless room, {name}.",
+                               "Specimen catalogued without creases.{p} Your bedroom is spotless and the window opens onto pure white, {name}.",
                                &st->player_name[0], &tp);
         }
         else if (ending_id == PP_END_NORMAL)
         {
-            tp = story_tts_params(st, SEA_TTS_VOICE_UNCANNY);
+            tp = story_tts_params(st, SEA_TTS_VOICE_LIMINAL_BOY);
             sea::dialogue_show(dlg, mixer, "SATURDAY MORNING",
-                               "Pancakes are on the counter, {name}.{p} Every shadow leans east. Every calendar says Saturday.",
+                               "Hot pancakes are stacked on the counter and everyone's laughing downstairs.{p} Nobody notices the shadows leaning east or the calendar stuck on Saturday, {name}.",
                                &st->player_name[0], &tp);
         }
         else if (ending_id == PP_END_WAKING)
         {
-            tp = story_tts_params(st, SEA_TTS_VOICE_UNCANNY);
+            tp = story_tts_params(st, SEA_TTS_VOICE_LIMINAL_BOY);
             sea::dialogue_show(dlg, mixer, "COLD MORNING",
-                               "The hills fold into thin paper.{p} Cold rain taps real glass. You are finally past eighteen, {name}.",
+                               "The whole sunlit cul-de-sac folds flat like notebook paper.{p} Cold rain taps real glass and your alarm says Monday -- you finally made it past eighteen, {name}.",
                                &st->player_name[0], &tp);
         }
         else if (ending_id == PP_END_SEVER_SEAM)
         {
-            tp = story_tts_params(st, SEA_TTS_VOICE_UNCANNY);
+            tp = story_tts_params(st, SEA_TTS_VOICE_LIMINAL_BOY);
             sea::dialogue_show(dlg, mixer, "OPEN ROAD",
-                               "The Resonance Jammer splits the silver armada sideways.{p} The crack seals over dawn, and distant highway horns return.",
+                               "The Resonance Jammer tears the silver fleet sideways out of the sky!{p} The porcelain crack seals over real clouds, and far away a highway horn finally honks back.",
                                &st->player_name[0], &tp);
         }
         else if (ending_id == PP_END_LAST_PAPER)
         {
-            tp = story_tts_params(st, SEA_TTS_VOICE_UNCANNY);
+            tp = story_tts_params(st, SEA_TTS_VOICE_LIMINAL_BOY);
             sea::dialogue_show(dlg, mixer, "THE LAST PAPER",
-                               "You step through the red wooden door.{p} An empty summer highway stretches forever, quiet on your own terms, {name}.",
+                               "You step through the red wooden door and leave the loud town behind.{p} An empty summer road rolls on forever -- quiet, bright, and completely yours, {name}.",
                                &st->player_name[0], &tp);
         }
         else
         {
             sea::dialogue_show(dlg, mixer, "ARCHIVE",
-                               "Entry incomplete.{p} Discarding {name}.",
+                               "Paper torn at the fold.{p} Discarding draft: {name}.",
                                &st->player_name[0], &tp);
         }
     }
@@ -463,7 +536,7 @@ u32 story_resolve_rift_choice(pp_story_t *st, pp_survival_t *sv, pp_anomalies_t 
     u32 pmask = an ? an->poems_found_mask : 0;
     if (choice_idx == 0)
     {
-        if (sea::kit_inv_count_item(&sv->inv, PP_ITEM_RES_JAMMER) >= 1)
+        if (sea::kit_inv_count_all(&sv->inv, PP_ITEM_RES_JAMMER) >= 1)
         {
             story_trigger_ending(st, PP_END_SEVER_SEAM, clk, dlg, mix, j, bestiary_mask, pmask);
             return PP_END_SEVER_SEAM;
@@ -518,6 +591,8 @@ bool story_write_run_doc(pp_story_t *st, pp_world_t *pw, pp_survival_t *sv,
     sea::save_set_i64(doc, "pp_fc",     pe->cigar.first_contact_done ? 1 : 0);
     sea::save_set_i64(doc, "pp_kills",  (i64)pe->kills);
     sea::save_set_f32(doc, "pp_maxd",   st->max_dist_m);
+    sea::save_set_f32(doc, "pp_mus_sec",  st->music_play_sec);
+    sea::save_set_f32(doc, "pp_mus_scar", st->music_event_scars);
     sea::save_set_f32(doc, "pp_fl_bat", sv->flashlight_bat);
     sea::save_set_i64(doc, "pp_fl_on",  sv->flashlight_on ? 1 : 0);
     sea::save_set_i64(doc, "pp_d1seed", pe->day1_encounters_seeded ? 1 : 0);
@@ -542,6 +617,34 @@ bool story_write_run_doc(pp_story_t *st, pp_world_t *pw, pp_survival_t *sv,
     sea::save_set_i64(doc, "pp_notes_m", (i64)pw->notes_read_mask);
     sea::save_set_blob(doc, "pp_map_fog", &pw->map_fog[0], PP_MAP_GRID_SZ * PP_MAP_GRID_SZ);
     world_save_deployables(pw, doc);
+    if (pw->world_ref != (sea::world_t *)(0))
+    {
+        for (u32 di = 0; di < PP_MAX_DOORS; di++)
+        {
+            pp_door_t *d = &pw->doors[di];
+            if (d->active != 0 && d->ent_h != 0 && sea::entity_valid(pw->world_ref, d->ent_h))
+            {
+                sea::entity_t *de = sea::entity_get(pw->world_ref, d->ent_h);
+                if (de && de->guid != 0)
+                {
+                    i64 packed = (i64)((u32)d->open | ((u32)d->lock_kind << 4) | ((u32)d->planks << 8));
+                    sea::save_set_guid_delta(doc, de->guid, PP_DOOR_DELTA_KEY, packed, d->hp, 1);
+                }
+            }
+        }
+        for (u32 li = 0; li < pw->loot_count; li++)
+        {
+            pp_loot_spot_t *ls = &pw->loots[li];
+            if (ls->active != 0 && ls->ent_h != 0 && sea::entity_valid(pw->world_ref, ls->ent_h))
+            {
+                sea::entity_t *le = sea::entity_get(pw->world_ref, ls->ent_h);
+                if (le && le->guid != 0)
+                {
+                    sea::save_set_guid_delta(doc, le->guid, PP_LOOT_DELTA_KEY, (i64)ls->loot_mask, 0.0f, ls->looted);
+                }
+            }
+        }
+    }
     if (an)
     {
         anomalies_save_doc(an, doc);
@@ -609,6 +712,8 @@ bool story_read_run_doc(pp_story_t *st, pp_world_t *pw, pp_survival_t *sv,
     pe->day1_encounters_seeded   = (sea::save_get_i64(doc, "pp_d1seed", pe->cigar.first_contact_done ? 1 : 0) != 0);
     pe->seen_bestiary_mask       = (u32)sea::save_get_i64(doc, "pp_bestm", (i64)pe->seen_bestiary_mask);
     st->max_dist_m               = max_f32(0.0f, sea::save_get_f32(doc, "pp_maxd", 0.0f));
+    st->music_play_sec           = max_f32(0.0f, sea::save_get_f32(doc, "pp_mus_sec", 0.0f));
+    st->music_event_scars        = clamp_f32(sea::save_get_f32(doc, "pp_mus_scar", 0.0f), 0.0f, 0.45f);
     st->phase                    = PP_PHASE_PLAY;
     st->ending_id                = PP_END_NONE;
     st->beat6_shown              = true;
@@ -657,6 +762,40 @@ bool story_read_run_doc(pp_story_t *st, pp_world_t *pw, pp_survival_t *sv,
 
     entities_clear_actors(pe, w);
     world_apply_saved_deltas(pw, w);
+    if (w)
+    {
+        sea::guid_delta_t gd;
+        for (u32 di = 0; di < PP_MAX_DOORS; di++)
+        {
+            pp_door_t *d = &pw->doors[di];
+            if (d->active != 0 && d->ent_h != 0 && sea::entity_valid(w, d->ent_h))
+            {
+                sea::entity_t *de = sea::entity_get(w, d->ent_h);
+                if (de && de->guid != 0 && sea::save_get_guid_delta(doc, de->guid, PP_DOOR_DELTA_KEY, &gd) && gd.flags != 0)
+                {
+                    u32 p        = (u32)gd.val_i;
+                    d->open      = (u8)(p & 0x0F);
+                    d->lock_kind = (u8)((p >> 4) & 0x0F);
+                    d->planks    = (u8)((p >> 8) & 0x0F);
+                    d->hp        = gd.val_f;
+                    _ppw_sync_door_comp(w, d);
+                }
+            }
+        }
+        for (u32 li = 0; li < pw->loot_count; li++)
+        {
+            pp_loot_spot_t *ls = &pw->loots[li];
+            if (ls->active != 0 && ls->ent_h != 0 && sea::entity_valid(w, ls->ent_h))
+            {
+                sea::entity_t *le = sea::entity_get(w, ls->ent_h);
+                if (le && le->guid != 0 && sea::save_get_guid_delta(doc, le->guid, PP_LOOT_DELTA_KEY, &gd))
+                {
+                    ls->looted    = (gd.flags != 0) ? 1 : 0;
+                    ls->loot_mask = (u8)(gd.val_i & 0xFF);
+                }
+            }
+        }
+    }
     world_load_deployables(pw, w, doc);
     if (an)
     {
@@ -701,18 +840,20 @@ bool story_read_run_doc(pp_story_t *st, pp_world_t *pw, pp_survival_t *sv,
     return true;
 }
 
-//# Atomically save the current run to FPFS (called after peaceful Dawn sleep or Save & Quit).
+//# Atomically save the current run to FPFS (sandboxed in PIE).
 bool story_save_fpfs(pp_story_t *st, pp_world_t *pw, pp_survival_t *sv,
                      pp_entities_t *pe, sea::clock_t *clk,
                      vec3_f32_t player_gpos, f32 yaw, f32 pitch, u8 *path = PP_RUN_SAVE_PATH,
                      pp_anomalies_t *an = (pp_anomalies_t *)(0))
 {
+    u8 rpath[160];
+    u8 *dst = resolve_vfs_path(path ? path : PP_RUN_SAVE_PATH, &rpath[0], 160);
     sea::save_doc_t doc;
     sea::save_init(&doc);
     bool ok = story_write_run_doc(st, pw, sv, pe, clk, player_gpos, yaw, pitch, &doc, an);
     if (ok)
     {
-        ok = sea::save_write_fpfs(&doc, path);
+        ok = sea::save_write_fpfs(&doc, dst);
     }
     sea::save_shutdown(&doc);
     if (ok && st)
@@ -722,7 +863,7 @@ bool story_save_fpfs(pp_story_t *st, pp_world_t *pw, pp_survival_t *sv,
     return ok;
 }
 
-//# Load a saved run from FPFS; returns true on success.
+//# Load a saved run from FPFS (sandboxed in PIE); returns true on success.
 bool story_load_fpfs(pp_story_t *st, pp_world_t *pw, pp_survival_t *sv,
                      pp_shelter_t *sh, pp_entities_t *pe, sea::world_t *w,
                      pp_assets_t *pa, sea::clock_t *clk,
@@ -730,9 +871,11 @@ bool story_load_fpfs(pp_story_t *st, pp_world_t *pw, pp_survival_t *sv,
                      pp_anomalies_t *an = (pp_anomalies_t *)(0),
                      bool incremental_nav = false)
 {
+    u8 rpath[160];
+    u8 *src = resolve_vfs_path(path ? path : PP_RUN_SAVE_PATH, &rpath[0], 160);
     sea::save_doc_t doc;
     sea::save_init(&doc);
-    bool ok = sea::save_read_fpfs(&doc, path);
+    bool ok = sea::save_read_fpfs(&doc, src);
     if (ok)
     {
         ok = story_read_run_doc(st, pw, sv, sh, pe, w, pa, clk, pl, cam, &doc, an, incremental_nav);
@@ -741,19 +884,26 @@ bool story_load_fpfs(pp_story_t *st, pp_world_t *pw, pp_survival_t *sv,
     return ok;
 }
 
-//# Draw Postcard Epitaph screen for all 6 Endings; returns 1=Reload Save, 2=New Run, 0=Wait.
-i32 story_draw_ending_ui(pp_story_t *st, pp_entities_t *pe, sea::ui_ctx_t *ui, i32 vp_w, i32 vp_h)
+//# Draw Postcard Epitaph screen for all 6 Endings (with Cause of Death & recent damage log); returns 1=Reload Save, 2=New Run, 0=Wait.
+i32 story_draw_ending_ui(pp_story_t *st, pp_entities_t *pe, sea::ui_ctx_t *ui, i32 vp_w, i32 vp_h,
+                         pp_survival_t *sv = (pp_survival_t *)(0))
 {
     if (!st || !ui || !ui->cv)
     {
         return 0;
     }
-    i32 pw = 560;
-    i32 ph = 300;
-    i32 px = (vp_w - pw) / 2;
-    i32 py = (vp_h - ph) / 2 - 20;
-
     u32 eid  = st->ending_id;
+    bool show_death_log = (eid == PP_END_DEATH && sv != (pp_survival_t *)(0));
+    i32 gw    = (ui->gw >= 8) ? ui->gw : 8;
+    i32 gh    = (ui->gh >= 12) ? ui->gh : 16;
+    i32 row_h = gh + 6;
+    i32 pw    = (i32)clamp_i((i64)(gw * 76 + 64), 600, vp_w - 32);
+    if (pw > vp_w - 24) { pw = vp_w - 24; }
+    i32 ph = show_death_log ? (row_h * 14 + 88) : (row_h * 9 + 84);
+    if (ph > vp_h - 24) { ph = vp_h - 24; }
+    i32 px = (vp_w - pw) / 2;
+    i32 py = (vp_h - ph) / 2;
+
     bool lit = (eid == PP_END_ABDUCTION || eid == PP_END_NORMAL || eid == PP_END_SEVER_SEAM || eid == PP_END_LAST_PAPER);
     u32 bg   = lit ? 0xFFF4EFE0 : 0xFF1A1822;
     u32 bdr  = (eid == PP_END_SEVER_SEAM) ? 0xFF3A9468
@@ -798,42 +948,102 @@ i32 story_draw_ending_ui(pp_story_t *st, pp_entities_t *pe, sea::ui_ctx_t *ui, i
     }
 
     sea::ui_panel(ui, px, py, pw, ph, bg, bdr);
-    sea::ui_text_clip(ui->cv, px + 18, py + 18, pw - 36, title, bdr, bg, ui->gw);
-    sea::ui_text_clip(ui->cv, px + 18, py + 48, pw - 36, sub1, fg, bg, ui->gw);
-    sea::ui_text_clip(ui->cv, px + 18, py + 68, pw - 36, sub2, fg, bg, ui->gw);
+    i32 cy = py + 16;
+    sea::ui_text_clip(ui->cv, px + 18, cy, pw - 36, title, bdr, bg, ui->gw); cy = cy + row_h + 4;
+    sea::ui_text_clip(ui->cv, px + 18, cy, pw - 36, sub1, fg, bg, ui->gw);   cy = cy + row_h;
+    sea::ui_text_clip(ui->cv, px + 18, cy, pw - 36, sub2, fg, bg, ui->gw);   cy = cy + row_h + 8;
 
     u8 *mstr = (st->game_mode == PP_MODE_PAPER_THIN) ? "PAPER-THIN"
              : ((st->game_mode == PP_MODE_SURVIVAL) ? "SURVIVAL" : "STORY");
     u8 stat1[96];
     c::snprintf(&stat1[0], 96, "Graduate: %s  |  Mode: %s  |  Days Survived: %u",
                 &st->player_name[0], mstr, (u64)st->days_survived);
-    sea::ui_text_clip(ui->cv, px + 18, py + 104, pw - 36, &stat1[0], fg, bg, ui->gw);
+    sea::ui_text_clip(ui->cv, px + 18, cy, pw - 36, &stat1[0], fg, bg, ui->gw); cy = cy + row_h;
 
     u8 stat2[96];
     c::snprintf(&stat2[0], 96, "Furthest Distance: %d m  |  Entities Defeated: %u",
                 (i64)st->max_dist_m, (u64)(pe ? pe->kills : 0));
-    sea::ui_text_clip(ui->cv, px + 18, py + 132, pw - 36, &stat2[0], fg, bg, ui->gw);
+    sea::ui_text_clip(ui->cv, px + 18, cy, pw - 36, &stat2[0], fg, bg, ui->gw); cy = cy + row_h + 6;
+
+    if (show_death_log)
+    {
+        u8 *cause = (sv->last_dmg_cause[0] != 0) ? &sv->last_dmg_cause[0] : "Unknown Trauma";
+        u8 *tip   = "Tip: Keep Bandages [5], Water & Food stocked in [I] before roaming.";
+        if (sv->last_dmg_kind == PP_DMG_SRC_BLEED)
+        {
+            tip = "Tip: Press [5] Cloth Bandage immediately whenever BLEEDING appears.";
+        }
+        else if (sv->last_dmg_kind == PP_DMG_SRC_THIRST)
+        {
+            tip = "Tip: Drink Bottled Water or Coffee in [I] before Thirst hits 0.";
+        }
+        else if (sv->last_dmg_kind == PP_DMG_SRC_HUNGER)
+        {
+            tip = "Tip: Eat Canned Food or cook Hot Stew at the Kitchen Stove.";
+        }
+        else if (sv->last_dmg_kind == PP_DMG_SRC_ANOMALY)
+        {
+            tip = "Tip: Toss a Pebble [LMB] to discharge Paper-Vortexes safely for 10s.";
+        }
+        else if (sv->last_dmg_kind == PP_DMG_SRC_ENEMY)
+        {
+            tip = "Tip: Shove [V], freeze Pips with [F], scare Hounds with Road Flares [4].";
+        }
+
+        i32 box_h = row_h * 5 + 14;
+        sea::ui_panel(ui, px + 16, cy, pw - 32, box_h, 0xFF281820, 0xFFCC4438);
+        i32 ly = cy + 8;
+        u8 cbuf[96];
+        c::snprintf(&cbuf[0], 96, "CAUSE OF DEATH: %s", cause);
+        sea::ui_text_clip(ui->cv, px + 26, ly, pw - 52, &cbuf[0], 0xFFFF8880, 0xFF281820, ui->gw);
+        ly = ly + row_h;
+
+        u32 show_n = (sv->dmg_log_count > 3) ? 3 : sv->dmg_log_count;
+        u32 start_i = (sv->dmg_log_count > show_n) ? (sv->dmg_log_count - show_n) : 0;
+        for (u32 k = 0; k < show_n; k++)
+        {
+            pp_dmg_log_t *dl = &sv->dmg_log[start_i + k];
+            u8 lbuf[96];
+            c::snprintf(&lbuf[0], 96, "  Day %u %02u:%02u  -  %s (-%d HP)",
+                        (u64)dl->day, (u64)dl->hour, (u64)dl->minute,
+                        &dl->label[0], (i64)(dl->amount + 0.5f));
+            sea::ui_text_clip(ui->cv, px + 26, ly, pw - 52, &lbuf[0], 0xFFF2DDD6, 0xFF281820, ui->gw);
+            ly = ly + row_h;
+        }
+        sea::ui_text_clip(ui->cv, px + 26, cy + box_h - row_h - 4, pw - 52, tip, 0xFFFFE29A, 0xFF281820, ui->gw);
+        cy = cy + box_h + 8;
+    }
 
     if (st->game_mode == PP_MODE_PAPER_THIN)
     {
         bool died = (eid == PP_END_DEATH || eid == PP_END_ABDUCTION);
-        sea::ui_text_clip(ui->cv, px + 18, py + 164, pw - 36,
+        sea::ui_text_clip(ui->cv, px + 18, cy, pw - 36,
                           died ? "PAPER-THIN TRUE PERMADEATH: Run slot permanently sealed."
                                : "PAPER-THIN MODE COMPLETED! Your legend is etched in the Journal.",
                           died ? 0xFFCC4438 : 0xFF2D8855, bg, ui->gw);
     }
 
+    i32 bh = ui->gh + 18;
+    i32 by = py + ph - bh - 16;
+    i32 bw = (pw - 64) / 2;
     if (st->game_mode == PP_MODE_STORY && st->has_sleep_save &&
         (eid == PP_END_DEATH || eid == PP_END_ABDUCTION))
     {
-        if (sea::ui_button(ui, px + 34, py + 224, 224, 38, "RELOAD LAST DAWN SAVE", true, SEA_UI_COL_OK))
+        if (sea::ui_button(ui, px + 20, by, bw, bh, "RELOAD LAST DAWN SAVE", true, SEA_UI_COL_OK))
         {
             return 1;
         }
+        if (sea::ui_button(ui, px + 44 + bw, by, bw, bh, "RETURN TO TITLE", false, SEA_UI_COL_ACT))
+        {
+            return 2;
+        }
     }
-    if (sea::ui_button(ui, px + 296, py + 224, 224, 38, "RETURN TO TITLE", false, SEA_UI_COL_ACT))
+    else
     {
-        return 2;
+        if (sea::ui_button(ui, px + (pw - bw) / 2, by, bw, bh, "RETURN TO TITLE", true, SEA_UI_COL_ACT))
+        {
+            return 2;
+        }
     }
     return 0;
 }
@@ -845,26 +1055,41 @@ bool story_draw_journal_ui(pp_journal_t *j, pp_anomalies_t *an, sea::ui_ctx_t *u
     {
         return true;
     }
-    i32 pw = 560;
-    i32 ph = 390;
+    i32 gw    = (ui->gw >= 8) ? ui->gw : 8;
+    i32 gh    = (ui->gh >= 12) ? ui->gh : 16;
+    i32 row_h = gh + 6;
+    i32 btn_h = gh + 14;
+    i32 pw    = (i32)clamp_i((i64)(gw * 58 + 48), 560, vp_w - 24);
+    i32 ph    = row_h * 15 + btn_h + 44;
+    if (ph > vp_h - 20) { ph = vp_h - 20; }
     i32 px = (vp_w - pw) / 2;
     i32 py = (vp_h - ph) / 2;
 
     sea::ui_panel(ui, px, py, pw, ph, 0xFFF3E9D2, 0xFF3E352A);
-    sea::ui_text_clip(ui->cv, px + 18, py + 14, pw - 36,
+    i32 cy = py + 14;
+    sea::ui_text_clip(ui->cv, px + 18, cy, pw - 36,
                       "REMEMBRANCE JOURNAL  (Persisted Across All Runs)",
-                      0xFF22283D, 0xFFF3E9D2, ui->gw);
+                      0xFF22283D, 0xFFF3E9D2, gw);
+    cy = cy + row_h + 4;
 
     u8 sbuf[96];
     c::snprintf(&sbuf[0], 96, "Endings: %u / 6   |   Best Days: %u   |   Bestiary: %u / 12",
                 (u64)journal_endings_count(j), (u64)j->best_days_survived, (u64)journal_bestiary_count(j));
-    sea::ui_text_clip(ui->cv, px + 18, py + 44, pw - 36, &sbuf[0], 0xFF45526B, 0xFFF3E9D2, ui->gw);
+    sea::ui_text_clip(ui->cv, px + 18, cy, pw - 36, &sbuf[0], 0xFF45526B, 0xFFF3E9D2, gw);
+    cy = cy + row_h;
+
+    u8 scbuf[96];
+    c::snprintf(&scbuf[0], 96, "Found %u Neighborhood Scraps  |  Best Distance: %dm",
+                (u64)j->scraps_found, (i64)floor_f32(j->best_dist_m + 0.5f));
+    sea::ui_text_clip(ui->cv, px + 18, cy, pw - 36, &scbuf[0], 0xFF5A4A38, 0xFFF3E9D2, gw);
+    cy = cy + row_h;
 
     u8 pbuf[96];
     c::snprintf(&pbuf[0], 96, "Paper-Thin Mode (7-Day Permadeath): %s",
                 j->paper_thin_unlocked ? "UNLOCKED!" : "LOCKED (Survive 7 Days)");
-    sea::ui_text_clip(ui->cv, px + 18, py + 70, pw - 36, &pbuf[0],
-                      j->paper_thin_unlocked ? 0xFF2D8855 : 0xFFAA4438, 0xFFF3E9D2, ui->gw);
+    sea::ui_text_clip(ui->cv, px + 18, cy, pw - 36, &pbuf[0],
+                      j->paper_thin_unlocked ? 0xFF2D8855 : 0xFFAA4438, 0xFFF3E9D2, gw);
+    cy = cy + row_h + 6;
 
     u8 *enames[6];
     enames[0] = "1. Death (Cold Ground)";
@@ -878,23 +1103,28 @@ bool story_draw_journal_ui(pp_journal_t *j, pp_anomalies_t *an, sea::ui_ctx_t *u
         bool unl = ((j->endings_mask & (1 << i)) != 0);
         u8 line[80];
         c::snprintf(&line[0], 80, "[%s] %s", unl ? "X" : " ", enames[i]);
-        sea::ui_text_clip(ui->cv, px + 22, py + 104 + (i32)i * 22, pw - 44, &line[0],
-                          unl ? 0xFF22283D : 0xFF8E8472, 0xFFF3E9D2, ui->gw);
+        sea::ui_text_clip(ui->cv, px + 22, cy, pw - 44, &line[0],
+                          unl ? 0xFF22283D : 0xFF8E8472, 0xFFF3E9D2, gw);
+        cy = cy + row_h;
     }
 
-    sea::ui_text_clip(ui->cv, px + 18, py + 244, pw - 36, "Recovered Raw Confessional Fragments:",
-                      0xFF22283D, 0xFFF3E9D2, ui->gw);
+    cy = cy + 6;
+    sea::ui_text_clip(ui->cv, px + 18, cy, pw - 36, "Recovered Raw Confessional Fragments:",
+                      0xFF22283D, 0xFFF3E9D2, gw);
+    cy = cy + row_h;
     for (u32 pi = 0; pi < PP_MAX_POEMS; pi++)
     {
         bool got = ((j->poems_mask & (1 << pi)) != 0);
         u8 pline[80];
         u8 *ptitle = (an && got) ? &an->poem_titles[pi][0] : "??? (Unrecovered Fragment)";
         c::snprintf(&pline[0], 80, "[%s] %s", got ? "*" : " ", ptitle);
-        sea::ui_text_clip(ui->cv, px + 22, py + 266 + (i32)pi * 20, pw - 44, &pline[0],
-                          got ? 0xFF4A3224 : 0xFF8E8472, 0xFFF3E9D2, ui->gw);
+        sea::ui_text_clip(ui->cv, px + 22, cy, pw - 44, &pline[0],
+                          got ? 0xFF4A3224 : 0xFF8E8472, 0xFFF3E9D2, gw);
+        cy = cy + row_h;
     }
 
-    return sea::ui_button(ui, px + pw - 140, py + ph - 42, 120, 30, "CLOSE", true, SEA_UI_COL_ACT);
+    i32 cw = gw * 8 + 44;
+    return sea::ui_button(ui, px + pw - cw - 18, py + ph - btn_h - 14, cw, btn_h, "CLOSE", true, SEA_UI_COL_ACT);
 }
 
 } // namespace pp

@@ -4,27 +4,14 @@
 // gpu.mosl -- Intel Gen9 (Skylake/Kaby Lake, e.g. T470 HD 520 8086:1916)
 //             Core GPU Substrate & 2D Blitter (BCS) Driver in 100% pure MOSL.
 //
-// Core tenets & safety guarantees:
-//   - NEVER touches display modesetting (pipes, DPLL, transcoders, eDP).
-//     BIOS VBE linear framebuffer stays live at GGTT offset 0 -> direct CPU
-//     VRAM writes ALWAYS continue to work whether GPU accel is ON or OFF.
-//   - Instant runtime mode switching: CPU-SW <-> HD520-BCS <-> HD520-3D (and
-//     SIM-3D dry-run validation mode on QEMU without Intel Gen9 hardware).
-//   - Dual Forcewake domains (Blitter + Render) with clean idle drop.
-//   - Render-only hang recovery (GEN6_GDRST bit 1 GRDOM_RENDER only; never
-//     touches full-GT reset or display reset).
-//   - Reusable coalescing GGTT page allocator strictly >= 16 MiB.
-//   - Shared singleton state anchored via /lib/plug.mosl ("__gpu_core") so
-//     TopBar widgets and apps stay in sync with zero C kernel changes.
-//   - Zero PMM leaks on shutdown or task kill (slab DMA + hw_quiesce).
 
 #include "/lib/c/all.mosl"
 #include "/lib/gfx/canvas.mosl"
 #include "/lib/plug.mosl"
 
 #define GPU_SURF_VRAM          0
-#define GPU_MAX_SURFACES       256
-#define GPU_MAX_GGTT_SPANS     256
+#define GPU_MAX_SURFACES       1024
+#define GPU_MAX_GGTT_SPANS     1024
 
 // Runtime backend modes
 #define GPU_MODE_CPU_SW        0
@@ -100,6 +87,8 @@ struct surface_t
     u8  in_use;
     u8  is_vram;
     u16 _pad0;
+    u32 owner_tid;
+    u32 _pad1;
     u32 *cpu_buf;
     u32 w;
     u32 h;
@@ -1633,6 +1622,7 @@ i32 map_buffer(u32 *buf, u32 w, u32 h, u32 stride_px)
 
     s->surfs[slot].in_use         = 1;
     s->surfs[slot].is_vram        = 0;
+    s->surfs[slot].owner_tid      = c::task_self_id();
     s->surfs[slot].cpu_buf        = buf;
     s->surfs[slot].w              = w;
     s->surfs[slot].h              = h;
@@ -1683,6 +1673,30 @@ void unmap(i32 surf_id)
     }
     ggtt_unmap_range(s->surfs[surf_id].ggtt_page_base, s->surfs[surf_id].ggtt_page_cnt);
     c::memset((u8 *)&s->surfs[surf_id], 0, sizeof(surface_t));
+}
+
+//# Reclaim all GPU surfaces mapped by a specific task ID (prevents slot leaks across reloads/exits).
+u32 release_task_surfaces(u32 tid)
+{
+    if (tid == 0)
+    {
+        return 0;
+    }
+    shared_t *s = _shared();
+    if (s->g.inited == 0)
+    {
+        return 0;
+    }
+    u32 freed = 0;
+    for (i32 i = 1; i < GPU_MAX_SURFACES; i++)
+    {
+        if (s->surfs[i].in_use != 0 && s->surfs[i].owner_tid == tid)
+        {
+            unmap(i);
+            freed++;
+        }
+    }
+    return freed;
 }
 
 // ---- Hardware-Accelerated 2D Ops (With Transparent CPU Fallback) ----

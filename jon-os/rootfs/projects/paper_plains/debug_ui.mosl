@@ -1,0 +1,631 @@
+/*************************************************************************************//*
+/
+/  PAPER PLAINS — In-Game Dev Debug Panel ([F10] or Pause -> DEV DEBUG TOOLS)
+/   - 1-click grants for all weapons, gear, ammo, armor, packs & survival kits
+/   - Player vitals refill, God Mode toggle, Unlock All Recipes, time jumps
+/   - Landmark teleports (Street, Overpass, Radio Tower, Strip Mall, Grad Hall, Obs/Rift)
+/   - Live event/entity spawners (Cigar Ship, Skimmer, Pip, Hound, Flat-Walker, 2:30 Breach)
+/   - Engine & GPU diagnostics (Render Tier, GPU Backend, Live DIAG_3D_DEPTH, FPFS log save)
+/   - 100% pure MOSL, zero per-frame allocations, unit-testable headless action dispatcher
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_PP_DEBUG_UI
+#define MOSL_PP_DEBUG_UI
+
+#include "/lib/sea/sea.mosl"
+#include "/lib/gpu.mosl"
+#include "/lib/gpu/pipeline.mosl"
+#include "/projects/paper_plains/manifest.mosl"
+#include "/projects/paper_plains/world.mosl"
+#include "/projects/paper_plains/survival.mosl"
+#include "/projects/paper_plains/shelter.mosl"
+#include "/projects/paper_plains/entities.mosl"
+#include "/projects/paper_plains/anomalies.mosl"
+#include "/projects/paper_plains/story.mosl"
+#include "/projects/paper_plains/music.mosl"
+#include "/projects/paper_plains/heuristics.mosl"
+
+#define PP_DBG_ACT_NONE          0
+#define PP_DBG_GIVE_STARTER      1
+#define PP_DBG_GIVE_MELEE        2
+#define PP_DBG_GIVE_PISTOL       3
+#define PP_DBG_GIVE_SHOTGUN      4
+#define PP_DBG_GIVE_RIFLE        5
+#define PP_DBG_GIVE_FLARE_GUN    6
+#define PP_DBG_GIVE_GEAR         7
+#define PP_DBG_GIVE_KIT          8
+#define PP_DBG_REFILL_VITALS     9
+#define PP_DBG_TOGGLE_GOD        10
+#define PP_DBG_TOGGLE_RECIPES    11
+#define PP_DBG_TIME_PLUS_2H      12
+#define PP_DBG_TIME_DUSK         13
+#define PP_DBG_TIME_DAWN         14
+#define PP_DBG_TIME_3AM          15
+#define PP_DBG_TP_STREET         16
+#define PP_DBG_TP_OVERPASS       17
+#define PP_DBG_TP_TOWER          18
+#define PP_DBG_TP_MALL           19
+#define PP_DBG_TP_SCHOOL         20
+#define PP_DBG_TP_OBS            21
+#define PP_DBG_TP_RIFT           22
+#define PP_DBG_EVT_CIGAR         23
+#define PP_DBG_EVT_SKIMMER       24
+#define PP_DBG_EVT_PIP           25
+#define PP_DBG_EVT_HOUND         26
+#define PP_DBG_EVT_FLAT          27
+#define PP_DBG_EVT_BREACH        28
+#define PP_DBG_ENG_DIAG3D        29
+#define PP_DBG_TP_JUNIPER        30
+
+namespace pp
+{
+
+void _ppd_grant(pp_survival_t *sv, u32 def_id, u32 qty, u8 cond = 100, bool force_equip = false)
+{
+    if (!sv || def_id == 0 || qty == 0)
+    {
+        return;
+    }
+    sea::item_def_t *def = sea::item_db_find(&sv->db, def_id);
+    if (!def)
+    {
+        return;
+    }
+    if (force_equip && def->wear_slot >= 1 && def->wear_slot <= KIT_WORN_SLOTS)
+    {
+        u32 wi = (u32)(def->wear_slot - 1);
+        c::memset((u8 *)&sv->inv.worn[wi], 0, sizeof(sea::item_inst_t));
+        sv->inv.worn[wi].def_id    = def_id;
+        sv->inv.worn[wi].count     = 1;
+        sv->inv.worn[wi].cond_pct  = cond;
+        sv->inv.worn[wi].power_pct = 100;
+        sea::_kit_recalc_slots(&sv->db, &sv->inv);
+        if (def_id == PP_ITEM_HEADLAMP || def_id == PP_ITEM_FLASHLIGHT)
+        {
+            sv->flashlight_bat = 100.0f;
+        }
+        return;
+    }
+    if (force_equip)
+    {
+        i32 eqi = sea::kit_item_equip_idx(def);
+        if (eqi >= 0 && eqi < KIT_EQUIP_SLOTS)
+        {
+            c::memset((u8 *)&sv->inv.equip[eqi], 0, sizeof(sea::item_inst_t));
+            sv->inv.equip[eqi].def_id       = def_id;
+            sv->inv.equip[eqi].count        = (u16)qty;
+            sv->inv.equip[eqi].cond_pct     = cond;
+            sv->inv.equip[eqi].loaded_ammo  = (u8)def->mag_cap;
+            sv->inv.equip[eqi].loaded_grade = def->ammo_grade;
+            sv->inv.equip[eqi].power_pct    = 100;
+            sv->inv.selected_equip          = eqi;
+            return;
+        }
+    }
+    if (!sea::kit_inv_equip_direct(&sv->db, &sv->inv, def_id, qty, cond, 100, true))
+    {
+        sea::kit_inv_add(&sv->db, &sv->inv, def_id, qty, cond, 100);
+    }
+}
+
+void _ppd_teleport(pp_world_t *pw, sea::world_t *w, sea::player_t *pl,
+                   gfx_camera_f32_t *cam, vec3_f32_t target_gpos)
+{
+    if (!pw || !w || !pl)
+    {
+        return;
+    }
+    if (pw->bmx.riding)
+    {
+        pw->bmx.riding   = false;
+        pl->walk_speed   = 5.2f;
+        pl->sprint_speed = 8.6f;
+        pl->crouch_speed = 2.6f;
+    }
+    vec3_f32_t loc = sea::chunks_global_to_local(&pw->cm, target_gpos);
+    pl->feet_pos = loc;
+    pl->vel      = vec3_f32(0.0f, 0.0f, 0.0f);
+    if (cam)
+    {
+        sea::player_sync_camera(pl, cam);
+        sea::chunks_rebase_origin(&pw->cm, w, cam, pl, 128.0f);
+    }
+    for (i32 i = 0; i < 16; i++)
+    {
+        sea::chunks_update(&pw->cm, w, pl->feet_pos);
+    }
+    vec3_f32_t gnow = sea::chunks_local_to_global(&pw->cm, pl->feet_pos);
+    sea::biomes_update_interiors(&pw->bw, w, gnow, pw->cm.origin_offset);
+    sea::phys_sync_world(&pw->pw, w);
+    pw->nav_dirty = true;
+}
+
+//# Execute a single Dev Debug Panel action (also callable headlessly from unit tests).
+bool debug_exec_action(u32 act, pp_world_t *pw, pp_survival_t *sv, pp_shelter_t *sh,
+                       pp_entities_t *pe, sea::world_t *w, pp_assets_t *pa,
+                       pp_settings_t *cfg, sea::clock_t *clk, sea::player_t *pl,
+                       gfx_camera_f32_t *cam, sea::audio3d_t *a3d,
+                       sea::renderer_t *r = (sea::renderer_t *)(0))
+{
+    if (!sv || act == PP_DBG_ACT_NONE)
+    {
+        return false;
+    }
+    vec3_f32_t gpos = (pw && pl) ? sea::chunks_local_to_global(&pw->cm, pl->feet_pos)
+                    : (pw ? pw->house_origin : vec3_f32(0.0f, 0.0f, 0.0f));
+
+    if (act == PP_DBG_GIVE_STARTER)
+    {
+        _ppd_grant(sv, PP_ITEM_FLASHLIGHT, 1, 100, true);
+        _ppd_grant(sv, PP_ITEM_BAT,        1, 100, true);
+        _ppd_grant(sv, PP_ITEM_KNIFE,      1, 100, false);
+        _ppd_grant(sv, PP_ITEM_FLARE,      4, 100, true);
+        survival_toast(sv, "DEBUG: Equipped Bat, Keychain Light, Flares + Knife!");
+        return true;
+    }
+    if (act == PP_DBG_GIVE_MELEE)
+    {
+        _ppd_grant(sv, PP_ITEM_CROWBAR,  1, 100, false);
+        _ppd_grant(sv, PP_ITEM_FIRE_AXE, 1, 100, true);
+        survival_toast(sv, "DEBUG: Granted Fire Axe (Equipped) + Heavy Crowbar!");
+        return true;
+    }
+    if (act == PP_DBG_GIVE_PISTOL)
+    {
+        _ppd_grant(sv, PP_ITEM_PISTOL,      1,  100, true);
+        _ppd_grant(sv, PP_ITEM_AMMO_9MM,    36, 100, false);
+        _ppd_grant(sv, PP_ITEM_AMMO_9MM_HV, 12, 100, false);
+        survival_toast(sv, "DEBUG: Equipped Loaded 9mm Pistol + 48 9mm Rounds!");
+        return true;
+    }
+    if (act == PP_DBG_GIVE_SHOTGUN)
+    {
+        _ppd_grant(sv, PP_ITEM_SHOTGUN,   1,  100, true);
+        _ppd_grant(sv, PP_ITEM_AMMO_BUCK, 18, 100, false);
+        _ppd_grant(sv, PP_ITEM_AMMO_SLUG, 12, 100, false);
+        survival_toast(sv, "DEBUG: Equipped Loaded 12ga Pump + Buckshot & Slugs!");
+        return true;
+    }
+    if (act == PP_DBG_GIVE_RIFLE)
+    {
+        _ppd_grant(sv, PP_ITEM_RIFLE,         1,  100, true);
+        _ppd_grant(sv, PP_ITEM_AMMO_RIFLE,    15, 100, false);
+        _ppd_grant(sv, PP_ITEM_AMMO_RIFLE_HV, 10, 100, false);
+        survival_toast(sv, "DEBUG: Equipped Loaded Bolt Rifle + .308 FMJ & HV AP!");
+        return true;
+    }
+    if (act == PP_DBG_GIVE_FLARE_GUN)
+    {
+        _ppd_grant(sv, PP_ITEM_FLARE_GUN,  1, 100, true);
+        _ppd_grant(sv, PP_ITEM_AMMO_FLARE, 6, 100, false);
+        survival_toast(sv, "DEBUG: Equipped Loaded Flare Gun + 6 Signal Flares!");
+        return true;
+    }
+    if (act == PP_DBG_GIVE_GEAR)
+    {
+        _ppd_grant(sv, PP_ITEM_HIKING_PACK, 1, 100, true);
+        _ppd_grant(sv, PP_ITEM_WORK_VEST,   1, 100, true);
+        _ppd_grant(sv, PP_ITEM_HEADLAMP,    1, 100, true);
+        survival_toast(sv, "DEBUG: Equipped Hiking Pack (20 slots), Work Vest & Headlamp!");
+        return true;
+    }
+    if (act == PP_DBG_GIVE_KIT)
+    {
+        _ppd_grant(sv, PP_ITEM_HOT_STEW, 2, 100, false);
+        _ppd_grant(sv, PP_ITEM_WATER,    4, 100, false);
+        _ppd_grant(sv, PP_ITEM_BANDAGE,  4, 100, false);
+        _ppd_grant(sv, PP_ITEM_PLANKS,   8, 100, false);
+        _ppd_grant(sv, PP_ITEM_PADLOCK,  2, 100, false);
+        _ppd_grant(sv, PP_ITEM_BATTERY,  4, 100, false);
+        survival_toast(sv, "DEBUG: Added Full Survival Kit (Stew/Water/Meds/Planks/Padlocks/AA)!");
+        return true;
+    }
+    if (act == PP_DBG_REFILL_VITALS)
+    {
+        sea::vitals_set(&sv->vitals, PP_VIT_HEALTH,   100.0f);
+        sea::vitals_set(&sv->vitals, PP_VIT_HUNGER,   100.0f);
+        sea::vitals_set(&sv->vitals, PP_VIT_THIRST,   100.0f);
+        sea::vitals_set(&sv->vitals, PP_VIT_STAMINA,  100.0f);
+        sea::vitals_set(&sv->vitals, PP_VIT_LUCIDITY, 100.0f);
+        sea::vitals_set_flag(&sv->vitals, KIT_STAT_BLEEDING | KIT_STAT_EXHAUSTED, false);
+        sv->flashlight_bat = 100.0f;
+        sv->radio.battery_pct = 100.0f;
+        survival_toast(sv, "DEBUG: Refilled all Vitals, Lucidity, Flashlight & Radio to 100%!");
+        return true;
+    }
+    if (act == PP_DBG_TOGGLE_GOD)
+    {
+        sv->god_mode = !sv->god_mode;
+        survival_toast(sv, sv->god_mode ? "DEBUG: GOD MODE ENABLED (invulnerable)." : "DEBUG: God Mode disabled.");
+        return true;
+    }
+    if (act == PP_DBG_TOGGLE_RECIPES)
+    {
+        sv->unlock_all_recipes = !sv->unlock_all_recipes;
+        survival_toast(sv, sv->unlock_all_recipes
+                           ? "DEBUG: All Stove/Bench Recipes Unlocked Anywhere!"
+                           : "DEBUG: Normal station requirements restored.");
+        return true;
+    }
+    if (act == PP_DBG_TIME_PLUS_2H && clk)
+    {
+        clk->minutes = clk->minutes + 120.0f;
+        while (clk->minutes >= 1440.0f)
+        {
+            clk->minutes = clk->minutes - 1440.0f;
+            clk->day++;
+        }
+        survival_toast(sv, "DEBUG: Advanced clock +2 hours.");
+        return true;
+    }
+    if (act == PP_DBG_TIME_DUSK && clk)
+    {
+        clk->minutes = 18.5f * 60.0f;
+        survival_toast(sv, "DEBUG: Jumped clock to Sodium Dusk (18:30).");
+        return true;
+    }
+    if (act == PP_DBG_TIME_DAWN && clk)
+    {
+        clk->minutes = 6.5f * 60.0f;
+        clk->day++;
+        survival_toast(sv, "DEBUG: Jumped clock to Dawn (06:30 next day).");
+        return true;
+    }
+    if (act == PP_DBG_TIME_3AM && clk)
+    {
+        clk->minutes = 2.75f * 60.0f;
+        sea::vitals_set(&sv->vitals, PP_VIT_LUCIDITY, 28.0f);
+        survival_toast(sv, "DEBUG: Set 02:45 AM & 28% Lucidity (AM 1040 active!).");
+        return true;
+    }
+
+    /* Landmark teleports */
+    if (act == PP_DBG_TP_STREET && pw)
+    {
+        f32 sy = _ppw_culdesac_surface_y(pw, pw->house_origin.x, pw->house_origin.z + 11.0f);
+        _ppd_teleport(pw, w, pl, cam, vec3_f32(pw->house_origin.x, sy + 0.10f, pw->house_origin.z + 11.0f));
+        survival_toast(sv, "DEBUG: Teleported to Cul-de-Sac Street.");
+        return true;
+    }
+    if (act == PP_DBG_TP_OVERPASS && pw)
+    {
+        _ppd_teleport(pw, w, pl, cam, vec3_f32(0.0f, pw->overpass_pos.y + 0.2f, PP_HIGHWAY_OVERPASS_Z + 8.0f));
+        survival_toast(sv, "DEBUG: Teleported to Highway Overpass.");
+        return true;
+    }
+    if (act == PP_DBG_TP_TOWER && pw)
+    {
+        f32 ty = _ppw_shack_y(&pw->ter);
+        _ppd_teleport(pw, w, pl, cam, vec3_f32(PP_RADIO_TOWER_X + 5.0f, ty + 0.5f, PP_RADIO_TOWER_Z + 7.5f));
+        survival_toast(sv, "DEBUG: Teleported to Hilltop Radio Tower.");
+        return true;
+    }
+    if (act == PP_DBG_TP_MALL && pw)
+    {
+        _ppd_teleport(pw, w, pl, cam, vec3_f32(PP_STRIP_MALL_X, pw->strip_mall_pos.y + 0.2f, PP_STRIP_MALL_Z + 5.5f));
+        survival_toast(sv, "DEBUG: Teleported to Sun-Bleached Strip Mall.");
+        return true;
+    }
+    if (act == PP_DBG_TP_SCHOOL && pw)
+    {
+        _ppd_teleport(pw, w, pl, cam, vec3_f32(PP_GRAD_HALL_X, pw->grad_hall_pos.y + 0.5f, PP_GRAD_HALL_Z + 9.0f));
+        survival_toast(sv, "DEBUG: Teleported to High School Graduation Hall.");
+        return true;
+    }
+    if (act == PP_DBG_TP_OBS && pw)
+    {
+        _ppd_teleport(pw, w, pl, cam, vec3_f32(PP_OBSERVATORY_X, pw->observatory_pos.y + 0.3f, PP_OBSERVATORY_Z + 11.5f));
+        survival_toast(sv, "DEBUG: Teleported to Observatory Quarry.");
+        return true;
+    }
+    if (act == PP_DBG_TP_RIFT && pw)
+    {
+        _ppd_teleport(pw, w, pl, cam, vec3_f32(PP_RIFT_X, pw->rift_pos.y + 0.3f, PP_RIFT_Z + 9.0f));
+        survival_toast(sv, "DEBUG: Teleported to Cracked-Sun Rift.");
+        return true;
+    }
+    if (act == PP_DBG_TP_JUNIPER && pw)
+    {
+        f32 jy = world_juniper_surface_y(pw);
+        _ppd_teleport(pw, w, pl, cam, vec3_f32(PP_JUNIPER_X - 60.0f, jy + 0.12f, PP_JUNIPER_Z - 28.5f));
+        if (cam)
+        {
+            cam->yaw   = 0.0f;
+            cam->pitch = 0.0f;
+            sea::player_sync_camera(pl, cam);
+        }
+        survival_toast(sv, "DEBUG: Teleported to East Juniper County (24-Lot Street).");
+        return true;
+    }
+
+    /* World events & creature spawners */
+    if (act == PP_DBG_EVT_CIGAR && pe && w && pw && pa)
+    {
+        if (pe->cigar.active && pe->cigar.ent_h != 0)
+        {
+            sea::despawn(w, pe->cigar.ent_h);
+            pe->cigar.ent_h  = 0;
+            pe->cigar.active = false;
+        }
+        entities_trigger_cigar_flyover(pe, w, pw, pa, a3d, gpos);
+        survival_toast(sv, "DEBUG: Launched Cigar Ship overhead flyover!");
+        return true;
+    }
+    if (act == PP_DBG_EVT_SKIMMER && pe && w && pw && pa)
+    {
+        if (pe->skimmer.active && pe->skimmer.ent_h != 0)
+        {
+            sea::despawn(w, pe->skimmer.ent_h);
+            pe->skimmer.ent_h  = 0;
+            pe->skimmer.active = false;
+        }
+        entities_trigger_skimmer(pe, w, pw, pa, a3d, gpos);
+        survival_toast(sv, "DEBUG: Deployed Triangle-Skimmer overhead!");
+        return true;
+    }
+    if ((act == PP_DBG_EVT_PIP || act == PP_DBG_EVT_HOUND || act == PP_DBG_EVT_FLAT) && pe && w && pw && pa)
+    {
+        vec3_f32_t fwd = cam ? cam->forward : vec3_f32(0.0f, 0.0f, -1.0f);
+        vec3_f32_t sp  = vec3_f32(gpos.x + fwd.x * 11.0f, gpos.y, gpos.z + fwd.z * 11.0f);
+        u8 k = (act == PP_DBG_EVT_PIP) ? PP_ENT_PIP
+             : ((act == PP_DBG_EVT_HOUND) ? PP_ENT_HOUND : PP_ENT_FLAT_WALKER);
+        i32 si = entities_spawn(pe, w, pw, pa, cfg, k, sp);
+        survival_toast(sv, (si >= 0) ? "DEBUG: Spawned creature 11m ahead!" : "DEBUG: Actor pool full (20/20).");
+        return (si >= 0);
+    }
+    if (act == PP_DBG_EVT_BREACH && pe && sh && w && pw && pa)
+    {
+        sh->breach_active   = true;
+        sh->breach_slot_idx = PP_SHL_FRONT_DOOR;
+        sh->breach_timer    = 45.0f;
+        if (clk)
+        {
+            clk->minutes = 2.5f * 60.0f;
+        }
+        entities_spawn_breach_wave(pe, w, pw, pa, cfg, sh, a3d);
+        survival_toast(sv, "DEBUG: Triggered 2:30 AM House Breach wave!");
+        return true;
+    }
+    if (act == PP_DBG_ENG_DIAG3D)
+    {
+        if (!gpu::is_hw_available())
+        {
+            survival_toast(sv, "DIAG_3D_DEPTH: Software QEMU (no Intel Gen9 HD 520 hardware).");
+            return true;
+        }
+        if (r && r->gfx_ctx)
+        {
+            bool dok = gfx3d::hw_run_bringup_diag(r->gfx_ctx);
+            survival_toast(sv, dok ? "DIAG_3D_DEPTH: PASS! HD 520 3D depth + MVP verified!"
+                                   : "DIAG_3D_DEPTH: FAIL -- see /logs/klog.log for pixels.");
+            return true;
+        }
+        survival_toast(sv, "DIAG_3D_DEPTH: Switch GPU Backend [F6] to HD520-3D first.");
+        return true;
+    }
+    return false;
+}
+
+//# Render the [F10] In-Game Dev Debug Panel overlay; returns true if [X] Close clicked.
+bool debug_draw_panel(sea::ui_ctx_t *ui, i32 vp_w, i32 vp_h,
+                      pp_world_t *pw, pp_survival_t *sv, pp_shelter_t *sh,
+                      pp_entities_t *pe, pp_anomalies_t *an, pp_story_t *st,
+                      pp_heur_t *hr, sea::telemetry_t *tel, sea::world_t *w,
+                      pp_assets_t *pa, pp_settings_t *cfg, sea::clock_t *clk,
+                      sea::player_t *pl, gfx_camera_f32_t *cam, sea::audio3d_t *a3d,
+                      sea::renderer_t *r, bool *out_visuals_dirty, bool *out_audio_dirty,
+                      pp_music_t *mu = (pp_music_t *)(0))
+{
+    if (!ui || !ui->cv || !sv || vp_w < 540 || vp_h < 380)
+    {
+        return false;
+    }
+    i32 gw    = (ui->gw >= 8) ? ui->gw : 8;
+    i32 gh    = (ui->gh >= 12) ? ui->gh : 16;
+    i32 btn_h = gh + 10;
+    i32 rstep = btn_h + 5;
+
+    i32 pw_b = (i32)clamp_i((i64)(vp_w * 94 / 100), 620, 1780);
+    if (pw_b > vp_w - 16) { pw_b = vp_w - 16; }
+    i32 ph_b = (i32)clamp_i((i64)(vp_h * 90 / 100), 440, 920);
+    if (ph_b > vp_h - 16) { ph_b = vp_h - 16; }
+    i32 px = (vp_w - pw_b) / 2;
+    i32 py = (vp_h - ph_b) / 2;
+
+    sea::ui_panel(ui, px, py, pw_b, ph_b, 0xFF131822, 0xFFFFAE52);
+    i32 close_w = gw * 10 + 18;
+    sea::ui_text_clip(ui->cv, px + 14, py + 10, pw_b - close_w - 32,
+                      "DEV DEBUG PANEL [F10]  --  Instant Grants, Teleports, Events & HD 520 Diag",
+                      0xFFFFD88A, 0xFF131822, gw);
+    if (sea::ui_button(ui, px + pw_b - close_w - 12, py + 6, close_w, btn_h, "[X] Close", false, SEA_UI_COL_DANGER))
+    {
+        return true;
+    }
+
+    i32 cols = (pw_b >= 920) ? 4 : 2;
+    i32 col_gap = 10;
+    i32 col_w = (pw_b - 28 - (cols - 1) * col_gap) / cols;
+    i32 y0 = py + btn_h + 16;
+
+    u32 act = PP_DBG_ACT_NONE;
+
+    /* Column 0: Weapons & Gear Grants */
+    i32 c0x = px + 14;
+    i32 cy  = y0;
+    sea::ui_text_clip(ui->cv, c0x, cy, col_w, "WEAPONS & GEAR:", 0xFF88E4FF, 0xFF131822, gw);
+    cy = cy + gh + 6;
+    if (sea::ui_button(ui, c0x, cy, col_w, btn_h, "Give Bat + Knife + Light", false))          { act = PP_DBG_GIVE_STARTER; }
+    cy = cy + rstep;
+    if (sea::ui_button(ui, c0x, cy, col_w, btn_h, "Give Crowbar + Fire Axe", false))           { act = PP_DBG_GIVE_MELEE; }
+    cy = cy + rstep;
+    if (sea::ui_button(ui, c0x, cy, col_w, btn_h, "Give 9mm Pistol + Ammo", false))            { act = PP_DBG_GIVE_PISTOL; }
+    cy = cy + rstep;
+    if (sea::ui_button(ui, c0x, cy, col_w, btn_h, "Give 12ga Pump + Shells", false))           { act = PP_DBG_GIVE_SHOTGUN; }
+    cy = cy + rstep;
+    if (sea::ui_button(ui, c0x, cy, col_w, btn_h, "Give Bolt Rifle + .308 AP", false))         { act = PP_DBG_GIVE_RIFLE; }
+    cy = cy + rstep;
+    if (sea::ui_button(ui, c0x, cy, col_w, btn_h, "Give Flare Gun + Flares", false))           { act = PP_DBG_GIVE_FLARE_GUN; }
+    cy = cy + rstep;
+    if (sea::ui_button(ui, c0x, cy, col_w, btn_h, "Give Pack + Vest + Headlamp", false, SEA_UI_COL_ACT)) { act = PP_DBG_GIVE_GEAR; }
+    cy = cy + rstep;
+    if (sea::ui_button(ui, c0x, cy, col_w, btn_h, "Full Survival Kit", false, SEA_UI_COL_OK))  { act = PP_DBG_GIVE_KIT; }
+
+    /* Column 1: Player State & Clock */
+    i32 c1x = px + 14 + (col_w + col_gap);
+    cy = y0;
+    sea::ui_text_clip(ui->cv, c1x, cy, col_w, "PLAYER & TIME:", 0xFF9CF4B8, 0xFF131822, gw);
+    cy = cy + gh + 6;
+    if (sea::ui_button(ui, c1x, cy, col_w, btn_h, "Refill HP/Stm/Hng/Thr/Luc", false, SEA_UI_COL_OK)) { act = PP_DBG_REFILL_VITALS; }
+    cy = cy + rstep;
+    if (sea::ui_button(ui, c1x, cy, col_w, btn_h, sv->god_mode ? "God Mode: ON" : "God Mode: OFF",
+                       sv->god_mode, SEA_UI_COL_OK)) { act = PP_DBG_TOGGLE_GOD; }
+    cy = cy + rstep;
+    if (sea::ui_button(ui, c1x, cy, col_w, btn_h, sv->unlock_all_recipes ? "Unlock Recipes: ON" : "Unlock Recipes: OFF",
+                       sv->unlock_all_recipes, SEA_UI_COL_ACT)) { act = PP_DBG_TOGGLE_RECIPES; }
+    cy = cy + rstep;
+    if (sea::ui_button(ui, c1x, cy, col_w, btn_h, "Advance Clock +2 Hours", false)) { act = PP_DBG_TIME_PLUS_2H; }
+    cy = cy + rstep;
+    if (sea::ui_button(ui, c1x, cy, col_w, btn_h, "Jump to Dusk (18:30)", false))   { act = PP_DBG_TIME_DUSK; }
+    cy = cy + rstep;
+    if (sea::ui_button(ui, c1x, cy, col_w, btn_h, "Jump to Dawn (06:30)", false))   { act = PP_DBG_TIME_DAWN; }
+    cy = cy + rstep;
+    if (sea::ui_button(ui, c1x, cy, col_w, btn_h, "Set 2:45 AM (AM 1040)", false))  { act = PP_DBG_TIME_3AM; }
+
+    /* Column 2: Teleports & World Events */
+    i32 c2x = (cols == 4) ? (px + 14 + (col_w + col_gap) * 2) : c0x;
+    i32 c2y = (cols == 4) ? y0 : (y0 + gh + 10 + rstep * 8 + 8);
+    cy = c2y;
+    sea::ui_text_clip(ui->cv, c2x, cy, col_w, "TELEPORTS:", 0xFFFFD88A, 0xFF131822, gw);
+    cy = cy + gh + 6;
+    i32 hw = (col_w - 6) / 2;
+    if (sea::ui_button(ui, c2x,          cy, hw, btn_h, "TP: Street", false))     { act = PP_DBG_TP_STREET; }
+    if (sea::ui_button(ui, c2x + hw + 6, cy, hw, btn_h, "TP: Overpass", false))   { act = PP_DBG_TP_OVERPASS; }
+    cy = cy + rstep;
+    if (sea::ui_button(ui, c2x,          cy, hw, btn_h, "TP: Tower", false))      { act = PP_DBG_TP_TOWER; }
+    if (sea::ui_button(ui, c2x + hw + 6, cy, hw, btn_h, "TP: Mall", false))       { act = PP_DBG_TP_MALL; }
+    cy = cy + rstep;
+    if (sea::ui_button(ui, c2x,          cy, hw, btn_h, "TP: School", false))     { act = PP_DBG_TP_SCHOOL; }
+    if (sea::ui_button(ui, c2x + hw + 6, cy, hw, btn_h, "TP: Obs", false))        { act = PP_DBG_TP_OBS; }
+    cy = cy + rstep;
+    if (sea::ui_button(ui, c2x,          cy, hw, btn_h, "TP: Rift", false, SEA_UI_COL_ACT))
+    {
+        act = PP_DBG_TP_RIFT;
+    }
+    if (sea::ui_button(ui, c2x + hw + 6, cy, hw, btn_h, "TP: Juniper", false, SEA_UI_COL_OK))
+    {
+        act = PP_DBG_TP_JUNIPER;
+    }
+    cy = cy + rstep;
+    if (sea::ui_button(ui, c2x,          cy, hw, btn_h, "Cigar Ship", false))     { act = PP_DBG_EVT_CIGAR; }
+    if (sea::ui_button(ui, c2x + hw + 6, cy, hw, btn_h, "Skimmer", false))        { act = PP_DBG_EVT_SKIMMER; }
+    cy = cy + rstep;
+    if (sea::ui_button(ui, c2x,          cy, hw, btn_h, "Spawn Pip", false))      { act = PP_DBG_EVT_PIP; }
+    if (sea::ui_button(ui, c2x + hw + 6, cy, hw, btn_h, "Spawn Hound", false))    { act = PP_DBG_EVT_HOUND; }
+    cy = cy + rstep;
+    if (sea::ui_button(ui, c2x,          cy, hw, btn_h, "Flat-Walker", false))    { act = PP_DBG_EVT_FLAT; }
+    if (sea::ui_button(ui, c2x + hw + 6, cy, hw, btn_h, "2:30 Breach", false, SEA_UI_COL_DANGER)) { act = PP_DBG_EVT_BREACH; }
+
+    /* Column 3: Engine, GPU & Playtest Export */
+    i32 c3x = (cols == 4) ? (px + 14 + (col_w + col_gap) * 3) : c1x;
+    cy = c2y;
+    sea::ui_text_clip(ui->cv, c3x, cy, col_w, "ENGINE & GPU:", 0xFFD4B2FF, 0xFF131822, gw);
+    cy = cy + gh + 6;
+    u8 tlbl[56];
+    c::snprintf(&tlbl[0], 56, "Tier: %s", cfg ? render_tier_name(cfg->render_tier) : "?");
+    if (sea::ui_button(ui, c3x, cy, col_w, btn_h, &tlbl[0], false, SEA_UI_COL_ACT) && cfg)
+    {
+        cfg->render_tier = (cfg->render_tier + 1) % 4;
+        if (out_visuals_dirty) { *out_visuals_dirty = true; }
+    }
+    cy = cy + rstep;
+    u8 glbl[56];
+    c::snprintf(&glbl[0], 56, "GPU: %s", gpu::mode_name());
+    if (sea::ui_button(ui, c3x, cy, col_w, btn_h, &glbl[0], gpu::is_3d_active() || gpu::is_sim_3d(), SEA_UI_COL_ACT))
+    {
+        gpu::cycle_mode();
+        if (r) { r->use_gpu = gpu::is_enabled(); }
+        if (out_visuals_dirty) { *out_visuals_dirty = true; }
+    }
+    cy = cy + rstep;
+    if (sea::ui_button(ui, c3x, cy, col_w, btn_h, "Run Live DIAG_3D_DEPTH", false, SEA_UI_COL_OK))
+    {
+        act = PP_DBG_ENG_DIAG3D;
+    }
+    cy = cy + rstep;
+    if (sea::ui_button(ui, c3x, cy, col_w, btn_h, "Save /logs/pp_playtest.txt", false, SEA_UI_COL_ACT))
+    {
+        if (hr && tel && cfg && st && pe)
+        {
+            bool hok = heuristics_export_fpfs(hr, r, tel, cfg, st, sv, pe, an, clk);
+            survival_toast(sv, hok ? "DEBUG: Saved /logs/pp_playtest.txt" : "DEBUG: Failed to save playtest log");
+        }
+    }
+    if (mu)
+    {
+        cy = cy + rstep;
+        u8 mlbl[56];
+        i64 wpct = (i64)(music_get_wear(mu) * 100.0f + 0.5f);
+        if (mu->wear_override < 0.0f)
+        {
+            c::snprintf(&mlbl[0], 56, "Music Wear: Auto (%d%%)", wpct);
+        }
+        else
+        {
+            c::snprintf(&mlbl[0], 56, "Music Wear: DBG (%d%%)", wpct);
+        }
+        if (sea::ui_button(ui, c3x, cy, col_w, btn_h, &mlbl[0], mu->wear_override >= 0.0f, SEA_UI_COL_ACT))
+        {
+            f32 nw = music_debug_cycle_wear(mu);
+            u8 tmb[72];
+            if (nw < 0.0f)
+            {
+                c::snprintf(&tmb[0], 72, "DEBUG: Music Dream Wear -> Auto progression.");
+            }
+            else
+            {
+                c::snprintf(&tmb[0], 72, "DEBUG: Music Dream Wear forced to %d%%.", (i64)(nw * 100.0f + 0.5f));
+            }
+            survival_toast(sv, &tmb[0]);
+        }
+    }
+
+    if (act != PP_DBG_ACT_NONE)
+    {
+        debug_exec_action(act, pw, sv, sh, pe, w, pa, cfg, clk, pl, cam, a3d, r);
+        if (act == PP_DBG_EVT_BREACH && out_audio_dirty)
+        {
+            *out_audio_dirty = true;
+        }
+    }
+
+    /* Bottom live diagnostics status bar */
+    i32 st_h = gh * 2 + 12;
+    i32 st_y = py + ph_b - st_h - 10;
+    sea::ui_panel(ui, px + 14, st_y, pw_b - 28, st_h, 0xFF1A2230, 0xFF566B8A);
+    vec3_f32_t gnow = (pw && pl) ? sea::chunks_local_to_global(&pw->cm, pl->feet_pos) : vec3_f32(0.0f, 0.0f, 0.0f);
+    u32 r3d = (r && r->gfx_ctx) ? (u32)r->gfx_ctx->hw_3d_raster_ready : 0;
+    u8 info[160];
+    if (mu)
+    {
+        c::snprintf(&info[0], 160, "Pos=(%d,%d,%d)  GPU=%s  PMM=%u  Actors=%u  Mus=%s/%s W=%d%%",
+                    (i64)gnow.x, (i64)gnow.y, (i64)gnow.z, gpu::mode_name(),
+                    (u64)c::pmm_free_pages(), (u64)(pe ? pe->live_count : 0),
+                    music_phrase_name(mu->phrase_kind), music_reverb_name(mu->last_rev_kind),
+                    (i64)(music_get_wear(mu) * 100.0f + 0.5f));
+    }
+    else
+    {
+        c::snprintf(&info[0], 160, "Pos=(%d,%d,%d)  GPU=%s  hw3d_ready=%u  PMM_free=%u  LiveActors=%u",
+                    (i64)gnow.x, (i64)gnow.y, (i64)gnow.z, gpu::mode_name(), (u64)r3d,
+                    (u64)c::pmm_free_pages(), (u64)(pe ? pe->live_count : 0));
+    }
+    sea::ui_text_clip(ui->cv, px + 24, st_y + 4, pw_b - 48, &info[0], 0xFFB8D4F2, 0xFF1A2230, gw);
+    u8 *tmsg = (sv->toast_timer > 0.0f && sv->toast[0] != 0) ? &sv->toast[0] : "Press [F10] or [Esc] to return to game.";
+    sea::ui_text_clip(ui->cv, px + 24, st_y + 6 + gh, pw_b - 48, tmsg, 0xFFFFE690, 0xFF1A2230, gw);
+    return false;
+}
+
+} // namespace pp
+
+#endif

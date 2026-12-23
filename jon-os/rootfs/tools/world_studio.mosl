@@ -1,0 +1,657 @@
+/*************************************************************************************//*
+/
+/  Sea World Studio Plugin (/tools/world_studio.mosl)
+/   - Reusable JonOS plug (PLUG_ROLE_STUDIO, PANEL | WINDOW | LIVE_EDIT)
+/   - Live editor for .seaworld open worlds: Terrain, Pads, Splines, Sculpt Brush,
+/     Biomes, Water Table & Local Fluid Volumes, Sky/Clock, and 2D Teleport Minimap
+/   - Attaches live to SEA Editor via PLUG_EXT_SEA_CTX OR runs standalone!
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_WORLD_STUDIO_PLUG
+#define MOSL_WORLD_STUDIO_PLUG
+
+#include "/lib/plug.mosl"
+#include "/lib/sea/sea.mosl"
+#include "/lib/sea/dock.mosl"
+
+#define WSTUDIO_TAB_TERRAIN  0
+#define WSTUDIO_TAB_BIOMES   1
+#define WSTUDIO_TAB_WATER    2
+#define WSTUDIO_TAB_SKY      3
+#define WSTUDIO_TAB_MAP      4
+
+namespace world_studio
+{
+
+struct inst_t
+{
+    plug_host_t        *host;
+    sea::sea_plug_ctx_t *sea_ctx;
+    bool                owns_world;
+    u8                  _pad0[3];
+
+    sea::world_config_t  own_cfg;
+    sea::terrain_t       own_ter;
+    sea::biome_world_t   own_bw;
+    sea::water_sys_t     own_ws;
+    sea::clock_t         own_clk;
+    sea::sky_state_t     own_sky;
+
+    sea::world_config_t *cfg;
+    sea::terrain_t      *ter;
+    sea::biome_world_t  *bw;
+    sea::water_sys_t    *ws;
+    sea::chunk_mgr_t    *cm;
+    sea::clock_t        *clk;
+    sea::sky_state_t    *sky;
+    sea::world_t        *world;
+    gfx_camera_f32_t    *cam;
+
+    sea::ui_ctx_t        ui;
+    sea::ui_state_t      ui_state;
+    i32                  tab;
+    i32                  sel_biome;
+    i32                  sel_vol;
+    f32                  brush_radius;
+    f32                  brush_strength;
+    f32                  map_span;
+
+    i32                  mx;
+    i32                  my;
+    i32                  click_x;
+    i32                  click_y;
+    bool                 lmb_down;
+    bool                 lmb_pressed;
+    bool                 lmb_released;
+    bool                 dirty;
+    i32                  last_w;
+    i32                  last_h;
+    u8                   file_path[SEA_SCENE_PATH_MAX];
+    u8                   status[96];
+};
+
+void _notify_dirty(inst_t *s, bool rebuild_chunks = true)
+{
+    if (!s)
+    {
+        return;
+    }
+    s->dirty = true;
+    if (rebuild_chunks && s->cm)
+    {
+        sea::chunks_mark_all_dirty(s->cm);
+    }
+    if (s->sea_ctx && s->sea_ctx->on_dirty_fn)
+    {
+        u8 *fn = s->sea_ctx->on_dirty_fn;
+        fn(s->sea_ctx->editor_ptr, (u32)2); /* ED_DIRTY_WORLD */
+    }
+    c::plug_host_change(s->host);
+}
+
+void _bind_ptrs(inst_t *s)
+{
+    if (!s)
+    {
+        return;
+    }
+    if (s->sea_ctx && s->sea_ctx->terrain != (u8 *)(0))
+    {
+        s->owns_world = false;
+        s->cfg   = (sea::world_config_t *)s->sea_ctx->world_cfg;
+        s->ter   = (sea::terrain_t *)s->sea_ctx->terrain;
+        s->bw    = (sea::biome_world_t *)s->sea_ctx->biomes;
+        s->ws    = (sea::water_sys_t *)s->sea_ctx->water;
+        s->cm    = (sea::chunk_mgr_t *)s->sea_ctx->chunks;
+        s->clk   = (sea::clock_t *)s->sea_ctx->clock;
+        s->sky   = (sea::sky_state_t *)s->sea_ctx->sky;
+        s->world = (sea::world_t *)s->sea_ctx->world;
+        s->cam   = (gfx_camera_f32_t *)s->sea_ctx->cam;
+        if (s->cfg && s->cfg->world_path[0] != 0)
+        {
+            c::strncpy(&s->file_path[0], &s->cfg->world_path[0], SEA_SCENE_PATH_MAX - 1);
+        }
+    }
+    else
+    {
+        s->owns_world = true;
+        s->cfg   = &s->own_cfg;
+        s->ter   = &s->own_ter;
+        s->bw    = &s->own_bw;
+        s->ws    = &s->own_ws;
+        s->cm    = (sea::chunk_mgr_t *)(0);
+        s->clk   = &s->own_clk;
+        s->sky   = &s->own_sky;
+        s->world = s->sea_ctx ? (sea::world_t *)s->sea_ctx->world : (sea::world_t *)(0);
+        s->cam   = s->sea_ctx ? (gfx_camera_f32_t *)s->sea_ctx->cam : (gfx_camera_f32_t *)(0);
+    }
+}
+
+void _sync_sky(inst_t *s)
+{
+    if (!s || !s->clk || !s->sky)
+    {
+        return;
+    }
+    sea::sky_eval_clock(s->sky, s->clk);
+    if (s->world)
+    {
+        sea::sky_apply_to_world(s->sky, s->world);
+    }
+    _notify_dirty(s, false);
+}
+
+bool _save_world(inst_t *s, u8 *path_override = (u8 *)(0))
+{
+    if (!s || !s->ter || !s->bw || !s->ws)
+    {
+        return false;
+    }
+    u8 *p = (path_override && path_override[0] != 0) ? path_override : &s->file_path[0];
+    if (p[0] == 0 && s->cfg && s->cfg->world_path[0] != 0)
+    {
+        p = &s->cfg->world_path[0];
+    }
+    if (p[0] == 0)
+    {
+        p = "/tmp/world_studio.seaworld";
+    }
+    if (sea::seaworld_save_fpfs(p, s->cfg, s->ter, s->bw, s->ws, s->cm, s->clk))
+    {
+        c::strncpy(&s->file_path[0], p, SEA_SCENE_PATH_MAX - 1);
+        s->dirty = false;
+        c::snprintf(&s->status[0], 96, "Saved %s", p);
+        return true;
+    }
+    c::strncpy(&s->status[0], "Save failed", 95);
+    return false;
+}
+
+u8 *pl_open(u8 *target, u32 kind, plug_host_t *host, plug_cfg_t *cfg)
+{
+    inst_t *s = (inst_t *)c::calloc(1, sizeof(inst_t));
+    if (!s)
+    {
+        return (u8 *)(0);
+    }
+    s->host           = host;
+    s->brush_radius   = 8.0f;
+    s->brush_strength = 0.75f;
+    s->map_span       = 192.0f;
+    sea::ui_state_init(&s->ui_state);
+
+    sea::world_config_init(&s->own_cfg, "StandaloneWorld");
+    sea::terrain_init(&s->own_ter, 1337, 32.0f, 12, 0.02f, 4.0f, 0.0f, 3);
+    sea::biomes_init(&s->own_bw, 1337);
+    sea::water_init(&s->own_ws, true, -0.45f);
+    sea::clock_init(&s->own_clk, 9.0f, 1.0f, 1, 5);
+    c::memset((u8 *)&s->own_sky, 0, sizeof(sea::sky_state_t));
+
+    if (cfg && cfg->ext_magic == PLUG_EXT_SEA_CTX && cfg->ext != (u8 *)(0))
+    {
+        s->sea_ctx = (sea::sea_plug_ctx_t *)cfg->ext;
+    }
+    else if (kind == PLUG_ASSET_WORLD && target != (u8 *)(0))
+    {
+        s->sea_ctx = (sea::sea_plug_ctx_t *)target;
+    }
+    _bind_ptrs(s);
+
+    if (kind == PLUG_ASSET_PATH && target && target[0] != 0)
+    {
+        if (sea::seaworld_load_fpfs(target, s->cfg, s->ter, s->bw, s->ws, s->cm, s->clk))
+        {
+            c::strncpy(&s->file_path[0], target, SEA_SCENE_PATH_MAX - 1);
+            c::snprintf(&s->status[0], 96, "Loaded %s", target);
+        }
+    }
+    else
+    {
+        c::snprintf(&s->status[0], 96, "World Studio ready (%s)",
+                    s->owns_world ? "standalone" : "live SEA Editor");
+    }
+    return (u8 *)s;
+}
+
+void pl_close(u8 *inst)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s)
+    {
+        return;
+    }
+    sea::terrain_shutdown(&s->own_ter);
+    sea::biomes_shutdown(&s->own_bw);
+    c::free((u8 *)s);
+}
+
+u32 pl_event(u8 *inst, event_t *ev)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s || !ev)
+    {
+        return PLUG_EV_NONE;
+    }
+    if (ev->type == EV_MOUSE_MOVE)
+    {
+        s->mx = (i32)ev->payload.mouse_move.x_abs;
+        s->my = (i32)ev->payload.mouse_move.y_abs;
+        return PLUG_EV_DIRTY;
+    }
+    if (ev->type == EV_MOUSE_BUTTON)
+    {
+        s->mx = (i32)ev->payload.mouse_buttons.x;
+        s->my = (i32)ev->payload.mouse_buttons.y;
+        if (ev->payload.mouse_buttons.button == 0)
+        {
+            if (ev->payload.mouse_buttons.pressed != 0)
+            {
+                s->lmb_down    = true;
+                s->lmb_pressed = true;
+                s->click_x     = s->mx;
+                s->click_y     = s->my;
+            }
+            else
+            {
+                s->lmb_down     = false;
+                s->lmb_released = true;
+            }
+            return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+        }
+    }
+    return PLUG_EV_NONE;
+}
+
+void _render_minimap(inst_t *s, canvas_t *sub, i32 x, i32 y, i32 w, i32 h)
+{
+    if (w < 64 || h < 64 || !s->ter)
+    {
+        return;
+    }
+    i32 side = (w < h) ? w : h;
+    f32 cx = s->cam ? s->cam->pos.x : 0.0f;
+    f32 cz = s->cam ? s->cam->pos.z : 0.0f;
+    f32 span = s->map_span;
+    i32 step = (side >= 160) ? 4 : 6;
+
+    for (i32 py = 0; py < side; py += step)
+    {
+        f32 wz = cz + (((f32)py / (f32)side) - 0.5f) * span * 2.0f;
+        for (i32 px = 0; px < side; px += step)
+        {
+            f32 wx = cx + (((f32)px / (f32)side) - 0.5f) * span * 2.0f;
+            f32 hy = sea::terrain_height_at(s->ter, wx, wz);
+            u32 col = 0xFF3E6A44;
+            if (s->ws && s->ws->table_enabled != 0 && hy < s->ws->table_y)
+            {
+                col = 0xFF285C8A;
+            }
+            else
+            {
+                f32 t = clamp_f32((hy + 4.0f) / 16.0f, 0.0f, 1.0f);
+                u32 g = (u32)(72.0f + t * 130.0f);
+                u32 r = (u32)(48.0f + t * 110.0f);
+                u32 b = (u32)(44.0f + t * 70.0f);
+                col = 0xFF000000 | (r << 16) | (g << 8) | b;
+            }
+            i32 rw = (px + step <= side) ? step : (side - px);
+            i32 rh = (py + step <= side) ? step : (side - py);
+            c::canvas_fill_rect((u8 *)sub, (u32)(x + px), (u32)(y + py), (u32)rw, (u32)rh, col);
+        }
+    }
+
+    /* Draw pads as amber squares and camera reticle at center */
+    for (u32 pi = 0; pi < s->ter->pad_count; pi++)
+    {
+        f32 u = ((s->ter->pads[pi].cx - cx) / (span * 2.0f) + 0.5f) * (f32)side;
+        f32 v = ((s->ter->pads[pi].cz - cz) / (span * 2.0f) + 0.5f) * (f32)side;
+        i32 px = x + (i32)u;
+        i32 py = y + (i32)v;
+        if (px >= x + 2 && px < x + side - 3 && py >= y + 2 && py < y + side - 3)
+        {
+            c::canvas_fill_rect((u8 *)sub, (u32)(px - 2), (u32)(py - 2), 5, 5, 0xFFFFCC44);
+        }
+    }
+    i32 midx = x + side / 2;
+    i32 midy = y + side / 2;
+    c::canvas_hline((u8 *)sub, (u32)(midx - 5), (u32)midy, 11, 0xFFFF4444);
+    c::canvas_vline((u8 *)sub, (u32)midx, (u32)(midy - 5), 11, 0xFFFF4444);
+    c::canvas_rect((u8 *)sub, (u32)x, (u32)y, (u32)side, (u32)side, SEA_UI_COL_ACCENT);
+
+    /* Click anywhere on minimap to teleport camera directly! */
+    if (s->ui.lmb_pressed && !s->ui.consumed && sea::ui_pt_in(s->click_x, s->click_y, x, y, side, side))
+    {
+        s->ui.consumed = true;
+        f32 tx = cx + (((f32)(s->click_x - x) / (f32)side) - 0.5f) * span * 2.0f;
+        f32 tz = cz + (((f32)(s->click_y - y) / (f32)side) - 0.5f) * span * 2.0f;
+        f32 ty = sea::terrain_height_at(s->ter, tx, tz) + 3.5f;
+        if (s->sea_ctx && s->sea_ctx->on_teleport_fn)
+        {
+            u8 *tfn = s->sea_ctx->on_teleport_fn;
+            tfn(s->sea_ctx->editor_ptr, tx, ty, tz);
+        }
+        else if (s->cam)
+        {
+            s->cam->pos = vec3_f32(tx, ty, tz);
+        }
+        c::snprintf(&s->status[0], 96, "Teleported -> (%.1f, %.1f, %.1f)", (f64)tx, (f64)ty, (f64)tz);
+    }
+}
+
+void pl_render(u8 *inst, canvas_t *sub)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s || !sub || !sub->buf)
+    {
+        return;
+    }
+    _bind_ptrs(s);
+
+    i32 cw = (i32)sub->w;
+    i32 ch = (i32)sub->h;
+    s->last_w = cw;
+    s->last_h = ch;
+
+    sea::ui_begin(&s->ui, sub, s->mx, s->my, s->click_x, s->click_y, s->lmb_down, s->lmb_pressed);
+    sea::ui_begin_ext(&s->ui, &s->ui_state, 0, s->lmb_released, false, false, false);
+
+    i32 gw  = s->ui.gw;
+    i32 gh  = s->ui.gh;
+    i32 rh  = gh + 6;
+    i32 pad = 6;
+
+    c::canvas_fill_rect((u8 *)sub, 0, 0, (u32)cw, (u32)ch, SEA_UI_COL_PANEL);
+
+    /* Top bar tabs + Save/Rebuild */
+    u8 *tabs[5];
+    tabs[0] = "Terrain"; tabs[1] = "Biomes"; tabs[2] = "Water"; tabs[3] = "Sky"; tabs[4] = "Map";
+    i32 tab_w = (cw > 460) ? 330 : (cw - 120);
+    if (tab_w < 160) { tab_w = 160; }
+    s->tab = sea::ui_tabs(&s->ui, pad, pad, tab_w, rh, &tabs[0], 5, s->tab);
+
+    i32 rbx = pad + tab_w + 8;
+    if (rbx + 116 <= cw)
+    {
+        if (sea::ui_button(&s->ui, rbx, pad, 54, rh, "Save", s->dirty, SEA_UI_COL_OK))
+        {
+            _save_world(s);
+        }
+        if (sea::ui_button(&s->ui, rbx + 58, pad, 64, rh, "Rebld", false, SEA_UI_COL_ACT))
+        {
+            _notify_dirty(s, true);
+            c::strncpy(&s->status[0], "Marked all chunks dirty for live rebuild", 95);
+        }
+    }
+
+    i32 y = pad + rh + 8;
+    i32 body_w = cw - pad * 2;
+    i32 col_w  = (body_w > 440) ? ((body_w - 12) / 2) : body_w;
+    f32 cam_x  = s->cam ? s->cam->pos.x : 0.0f;
+    f32 cam_z  = s->cam ? s->cam->pos.z : 0.0f;
+
+    if (s->tab == WSTUDIO_TAB_TERRAIN && s->ter)
+    {
+        i32 ly = y;
+        if (sea::ui_float_drag(&s->ui, 0x4001, pad, ly, col_w, rh, "Amplitude", &s->ter->amplitude, 0.05f, 0.0f, 48.0f))
+        {
+            _notify_dirty(s, true);
+        }
+        ly += rh + 4;
+        if (sea::ui_float_drag(&s->ui, 0x4002, pad, ly, col_w, rh, "Base Y", &s->ter->base_y, 0.05f, -32.0f, 32.0f))
+        {
+            _notify_dirty(s, true);
+        }
+        ly += rh + 4;
+        if (sea::ui_float_drag(&s->ui, 0x4003, pad, ly, col_w, rh, "Freq Scale", &s->ter->scale, 0.0005f, 0.001f, 0.15f, 4))
+        {
+            _notify_dirty(s, true);
+        }
+        ly += rh + 4;
+        if (sea::ui_button(&s->ui, pad, ly, col_w / 2 - 2, rh, "Seed -", false))
+        {
+            s->ter->seed = s->ter->seed - 1;
+            _notify_dirty(s, true);
+        }
+        if (sea::ui_button(&s->ui, pad + col_w / 2 + 2, ly, col_w / 2 - 2, rh, "Seed +", false))
+        {
+            s->ter->seed = s->ter->seed + 1;
+            _notify_dirty(s, true);
+        }
+        ly += rh + 6;
+
+        /* Right column (or below if narrow): Pads, Splines, and Height Sculpt Brush */
+        i32 rx = (body_w > 440) ? (pad + col_w + 12) : pad;
+        i32 ry = (body_w > 440) ? y : ly;
+        u8 info[96];
+        c::snprintf(&info[0], 96, "Pads:%u Rects:%u Splines:%u Deltas:%u",
+                    (u64)s->ter->pad_count, (u64)s->ter->rect_pad_count,
+                    (u64)s->ter->spline_count, (u64)s->ter->delta_chunk_count);
+        sea::ui_text_clip(sub, rx, ry + 2, col_w, &info[0], SEA_UI_COL_ACCENT, SEA_UI_COL_PANEL, gw);
+        ry += rh + 2;
+
+        i32 bw3 = (col_w - 8) / 3;
+        if (sea::ui_button(&s->ui, rx, ry, bw3, rh, "+Pad", false, SEA_UI_COL_ACT))
+        {
+            f32 ty = sea::terrain_height_at(s->ter, cam_x, cam_z);
+            sea::terrain_add_pad(s->ter, cam_x, cam_z, 10.0f, 4.0f, ty);
+            _notify_dirty(s, true);
+            c::strncpy(&s->status[0], "Added circular flatten pad at camera XZ", 95);
+        }
+        if (sea::ui_button(&s->ui, rx + bw3 + 4, ry, bw3, rh, "+Rect", false, SEA_UI_COL_ACT))
+        {
+            f32 ty = sea::terrain_height_at(s->ter, cam_x, cam_z);
+            sea::terrain_add_rect_pad(s->ter, cam_x, cam_z, 8.0f, 6.0f, 0.0f, 3.0f, ty, 0);
+            _notify_dirty(s, true);
+            c::strncpy(&s->status[0], "Added rotated rect pad at camera XZ", 95);
+        }
+        if (sea::ui_button(&s->ui, rx + (bw3 + 4) * 2, ry, bw3, rh, "+Road", false, SEA_UI_COL_ACT))
+        {
+            i32 sp_i = sea::terrain_add_spline(s->ter, "Road", 0, 0, 4.5f, 3.0f, 0.0f);
+            if (sp_i >= 0)
+            {
+                sea::terrain_spline_add_pt(s->ter, (u32)sp_i, cam_x - 16.0f, cam_z, 0.0f, 4.5f);
+                sea::terrain_spline_add_pt(s->ter, (u32)sp_i, cam_x + 16.0f, cam_z, 0.0f, 4.5f);
+                _notify_dirty(s, true);
+                c::strncpy(&s->status[0], "Added road spline across camera XZ", 95);
+            }
+        }
+        ry += rh + 4;
+
+        /* Sculpt height brush at camera XZ */
+        if (sea::ui_button(&s->ui, rx, ry, bw3, rh, "Raise", false, SEA_UI_COL_OK))
+        {
+            sea::terrain_brush_paint(s->ter, cam_x, cam_z, s->brush_radius, s->brush_strength);
+            _notify_dirty(s, true);
+            c::strncpy(&s->status[0], "Sculpted +height delta at camera XZ", 95);
+        }
+        if (sea::ui_button(&s->ui, rx + bw3 + 4, ry, bw3, rh, "Lower", false, SEA_UI_COL_DANGER))
+        {
+            sea::terrain_brush_paint(s->ter, cam_x, cam_z, s->brush_radius, -s->brush_strength);
+            _notify_dirty(s, true);
+            c::strncpy(&s->status[0], "Sculpted -height delta at camera XZ", 95);
+        }
+        if (sea::ui_button(&s->ui, rx + (bw3 + 4) * 2, ry, bw3, rh, "ClrPad", false))
+        {
+            s->ter->pad_count      = 0;
+            s->ter->rect_pad_count = 0;
+            _notify_dirty(s, true);
+        }
+    }
+    else if (s->tab == WSTUDIO_TAB_BIOMES && s->bw)
+    {
+        i32 ly = y;
+        if (sea::ui_float_drag(&s->ui, 0x4101, pad, ly, col_w, rh, "Hwy Space", &s->bw->highway_spacing, 1.0f, 40.0f, 600.0f, 1))
+        {
+            _notify_dirty(s, true);
+        }
+        ly += rh + 4;
+        if (sea::ui_float_drag(&s->ui, 0x4102, pad, ly, col_w, rh, "Hwy HalfW", &s->bw->highway_half_w, 0.1f, 0.0f, 16.0f, 2))
+        {
+            _notify_dirty(s, true);
+        }
+        ly += rh + 4;
+        u8 binfo[64];
+        c::snprintf(&binfo[0], 64, "Biomes defined: %u (sel=%d)", (u64)s->bw->def_count, (i64)s->sel_biome);
+        sea::ui_text_clip(sub, pad, ly + 2, col_w, &binfo[0], SEA_UI_COL_ACCENT, SEA_UI_COL_PANEL, gw);
+        ly += rh + 2;
+        if (s->bw->def_count > 0)
+        {
+            if (s->sel_biome < 0 || s->sel_biome >= (i32)s->bw->def_count) { s->sel_biome = 0; }
+            sea::biome_def_t *bd = &s->bw->defs[s->sel_biome];
+            if (sea::ui_button(&s->ui, pad, ly, 36, rh, "<", false))
+            {
+                s->sel_biome = (s->sel_biome + (i32)s->bw->def_count - 1) % (i32)s->bw->def_count;
+            }
+            sea::ui_text_clip(sub, pad + 42, ly + 3, col_w - 84, &bd->name[0], 0xFFFFFFFF, SEA_UI_COL_PANEL, gw);
+            if (sea::ui_button(&s->ui, pad + col_w - 36, ly, 36, rh, ">", false))
+            {
+                s->sel_biome = (s->sel_biome + 1) % (i32)s->bw->def_count;
+            }
+            ly += rh + 4;
+            if (sea::ui_float_drag(&s->ui, 0x4103, pad, ly, col_w, rh, "HeightBias", &bd->height_bias, 0.05f, -16.0f, 24.0f))
+            {
+                _notify_dirty(s, true);
+            }
+            ly += rh + 4;
+            if (sea::ui_float_drag(&s->ui, 0x4104, pad, ly, col_w, rh, "HeightScl", &bd->height_scale, 0.05f, 0.0f, 24.0f))
+            {
+                _notify_dirty(s, true);
+            }
+        }
+    }
+    else if (s->tab == WSTUDIO_TAB_WATER && s->ws)
+    {
+        i32 ly = y;
+        if (sea::ui_checkbox(&s->ui, pad, ly, col_w, rh, "Global Water Table Enabled", s->ws->table_enabled != 0, SEA_UI_COL_PANEL))
+        {
+            s->ws->table_enabled = (s->ws->table_enabled != 0) ? 0 : 1;
+            _notify_dirty(s, true);
+        }
+        ly += rh + 4;
+        if (sea::ui_float_drag(&s->ui, 0x4201, pad, ly, col_w, rh, "Table Y", &s->ws->table_y, 0.05f, -32.0f, 32.0f))
+        {
+            _notify_dirty(s, true);
+        }
+        ly += rh + 4;
+        if (sea::ui_float_drag(&s->ui, 0x4202, pad, ly, col_w, rh, "Wave Amp", &s->ws->table_wave_amp, 0.005f, 0.0f, 0.8f, 3))
+        {
+            _notify_dirty(s, true);
+        }
+        ly += rh + 4;
+        if (sea::ui_float_drag(&s->ui, 0x4203, pad, ly, col_w, rh, "Scroll U", &s->ws->table_uv_scroll_u, 0.01f, -2.0f, 2.0f, 2))
+        {
+            _notify_dirty(s, true);
+        }
+
+        i32 rx = (body_w > 440) ? (pad + col_w + 12) : pad;
+        i32 ry = (body_w > 440) ? y : (ly + rh + 6);
+        u8 vinf[64];
+        c::snprintf(&vinf[0], 64, "Local Water Volumes: %u", (u64)s->ws->volume_count);
+        sea::ui_text_clip(sub, rx, ry + 2, col_w, &vinf[0], SEA_UI_COL_ACCENT, SEA_UI_COL_PANEL, gw);
+        ry += rh + 2;
+        if (sea::ui_button(&s->ui, rx, ry, col_w / 2 - 2, rh, "+Pond Here", false, SEA_UI_COL_ACT))
+        {
+            sea::water_vol_t v;
+            sea::water_vol_default(&v, cam_x - 12.0f, cam_z - 12.0f, cam_x + 12.0f, cam_z + 12.0f,
+                                   s->ter ? (sea::terrain_height_at(s->ter, cam_x, cam_z) - 0.1f) : -0.2f);
+            sea::water_add_volume(s->ws, &v);
+            _notify_dirty(s, true);
+            c::strncpy(&s->status[0], "Added local pond volume at camera XZ", 95);
+        }
+        if (sea::ui_button(&s->ui, rx + col_w / 2 + 2, ry, col_w / 2 - 2, rh, "Clr Vols", false, SEA_UI_COL_DANGER))
+        {
+            for (u32 vi = 0; vi < SEA_WATER_MAX_VOLUMES; vi++)
+            {
+                s->ws->volumes[vi].active = 0;
+            }
+            s->ws->volume_count = 0;
+            _notify_dirty(s, true);
+        }
+    }
+    else if (s->tab == WSTUDIO_TAB_SKY && s->clk)
+    {
+        i32 ly = y;
+        f32 hr = s->clk->minutes / 60.0f;
+        if (sea::ui_float_drag(&s->ui, 0x4301, pad, ly, col_w, rh, "Hour", &hr, 0.05f, 0.0f, 23.95f, 2))
+        {
+            s->clk->minutes = hr * 60.0f;
+            if (s->cfg) { s->cfg->start_hour = hr; }
+            _sync_sky(s);
+        }
+        ly += rh + 4;
+        if (sea::ui_float_drag(&s->ui, 0x4302, pad, ly, col_w, rh, "TimeScl", &s->clk->time_scale, 0.05f, 0.0f, 20.0f, 2))
+        {
+            if (s->cfg) { s->cfg->time_scale = s->clk->time_scale; }
+            _notify_dirty(s, false);
+        }
+        ly += rh + 4;
+        if (s->cfg)
+        {
+            if (sea::ui_float_drag(&s->ui, 0x4303, pad, ly, col_w, rh, "SunCrack", &s->cfg->sun_crack, 0.01f, 0.0f, 1.0f, 2))
+            {
+                _notify_dirty(s, false);
+            }
+            ly += rh + 4;
+            if (sea::ui_float_drag(&s->ui, 0x4304, pad, ly, col_w, rh, "Eclipse", &s->cfg->eclipse_factor, 0.01f, 0.0f, 1.0f, 2))
+            {
+                _notify_dirty(s, false);
+            }
+        }
+    }
+    else if (s->tab == WSTUDIO_TAB_MAP)
+    {
+        i32 mh = ch - y - rh - 10;
+        if (mh > 64)
+        {
+            _render_minimap(s, sub, pad, y, body_w, mh);
+        }
+    }
+
+    /* Footer status line */
+    if (ch > rh + 8)
+    {
+        sea::ui_text_clip(sub, pad, ch - gh - 4, cw - pad * 2, &s->status[0], SEA_UI_COL_TEXT_DIM, SEA_UI_COL_PANEL, gw);
+    }
+
+    s->lmb_pressed  = false;
+    s->lmb_released = false;
+}
+
+i32 pl_cmd(u8 *inst, u32 op, u8 *arg)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s)
+    {
+        return -1;
+    }
+    if (op == PLUG_CMD_RESIZE)      { return 0; }
+    if (op == PLUG_CMD_IS_DIRTY)    { return s->dirty ? 1 : 0; }
+    if (op == PLUG_CMD_RELOAD_DATA) { _bind_ptrs(s); return 0; }
+    if (op == PLUG_CMD_SAVE)        { return _save_world(s, arg) ? 0 : -1; }
+    return -1;
+}
+
+plug_desc_t desc;
+
+void _init_desc()
+{
+    plug::desc_init(&desc, "world_studio", "Sea World Studio",
+                    ".seaworld", "/tools/world_studio.mosl",
+                    PLUG_ROLE_STUDIO,
+                    plug::kind_bit(PLUG_ASSET_WORLD) | plug::kind_bit(PLUG_ASSET_TERRAIN) | plug::kind_bit(PLUG_ASSET_PATH),
+                    PLUG_CAP_WINDOW | PLUG_CAP_MODAL | PLUG_CAP_PANEL | PLUG_CAP_LIVE_EDIT,
+                    820, 480);
+    desc.vt.open   = (u8 *)&pl_open;
+    desc.vt.close  = (u8 *)&pl_close;
+    desc.vt.event  = (u8 *)&pl_event;
+    desc.vt.render = (u8 *)&pl_render;
+    desc.vt.cmd    = (u8 *)&pl_cmd;
+}
+
+} // namespace world_studio
+
+world_studio::_init_desc();
+plug::entry(&world_studio::desc);
+
+#endif

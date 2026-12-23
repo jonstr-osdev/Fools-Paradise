@@ -26,6 +26,52 @@ struct terrain_pad_t {
     f32 target_y;
 };
 
+#define SEA_TERRAIN_MODE_FLATTEN  0
+#define SEA_TERRAIN_MODE_CARVE    1
+#define SEA_TERRAIN_MODE_RAISE    2
+
+#define SEA_TERRAIN_SPLINE_ROAD   0
+#define SEA_TERRAIN_SPLINE_CREEK  1
+#define SEA_TERRAIN_SPLINE_RIDGE  2
+
+struct terrain_rect_pad_t {
+    f32 cx;
+    f32 cz;
+    f32 hx;
+    f32 hz;
+    f32 yaw;
+    f32 blend_w;
+    f32 target_y;
+    u32 mode;      /* SEA_TERRAIN_MODE_* */
+};
+
+struct terrain_spline_pt_t {
+    f32 x;
+    f32 z;
+    f32 y;
+    f32 width;
+};
+
+struct terrain_spline_t {
+    u32                  kind;       /* SEA_TERRAIN_SPLINE_* */
+    u32                  mode;       /* SEA_TERRAIN_MODE_* */
+    f32                  width;      /* default half-width if pt.width <= 0 */
+    f32                  blend_w;
+    f32                  depth_or_y; /* carve depth (CARVE) or target elevation (FLATTEN) */
+    u32                  pt_count;
+    u32                  pt_cap;
+    terrain_spline_pt_t *pts;
+    u8                   name[32];
+};
+
+struct terrain_delta_chunk_t {
+    i32  cx;
+    i32  cz;
+    i32  res;
+    u32  _pad;
+    f32 *deltas;   /* (res+1)*(res+1) grid of additive height offsets */
+};
+
 struct terrain_flatten_query_t {
     f32 x;
     f32 z;
@@ -35,18 +81,27 @@ struct terrain_flatten_query_t {
 };
 
 struct terrain_t {
-    u64            seed;
-    f32            chunk_size;
-    i32            grid_res;
-    f32            scale;
-    f32            amplitude;
-    f32            base_y;
-    i32            octaves;
-    terrain_pad_t *pads;
-    u32            pad_count;
-    u32            pad_cap;
-    u8            *flatten_fn;
-    u8            *flatten_ctx;
+    u64                    seed;
+    f32                    chunk_size;
+    i32                    grid_res;
+    f32                    scale;
+    f32                    amplitude;
+    f32                    base_y;
+    i32                    octaves;
+    terrain_pad_t         *pads;
+    u32                    pad_count;
+    u32                    pad_cap;
+    terrain_rect_pad_t    *rect_pads;
+    u32                    rect_pad_count;
+    u32                    rect_pad_cap;
+    terrain_spline_t      *splines;
+    u32                    spline_count;
+    u32                    spline_cap;
+    terrain_delta_chunk_t *delta_chunks;
+    u32                    delta_chunk_count;
+    u32                    delta_chunk_cap;
+    u8                    *flatten_fn;
+    u8                    *flatten_ctx;
 };
 
 //# Initialize a procedural heightfield terrain configuration.
@@ -68,7 +123,7 @@ bool terrain_init(terrain_t *t, u64 seed, f32 chunk_size = 32.0f, i32 grid_res =
     return true;
 }
 
-//# Free any heap-allocated flattening pads on a terrain_t.
+//# Free any heap-allocated pads, splines, and sparse height-delta grids on a terrain_t.
 void terrain_shutdown(terrain_t *t)
 {
     if (!t)
@@ -78,6 +133,32 @@ void terrain_shutdown(terrain_t *t)
     if (t->pads)
     {
         c::free((u8 *)t->pads);
+    }
+    if (t->rect_pads)
+    {
+        c::free((u8 *)t->rect_pads);
+    }
+    if (t->splines)
+    {
+        for (u32 i = 0; i < t->spline_count; i++)
+        {
+            if (t->splines[i].pts)
+            {
+                c::free((u8 *)t->splines[i].pts);
+            }
+        }
+        c::free((u8 *)t->splines);
+    }
+    if (t->delta_chunks)
+    {
+        for (u32 i = 0; i < t->delta_chunk_count; i++)
+        {
+            if (t->delta_chunks[i].deltas)
+            {
+                c::free((u8 *)t->delta_chunks[i].deltas);
+            }
+        }
+        c::free((u8 *)t->delta_chunks);
     }
     c::memset((u8 *)t, 0, sizeof(terrain_t));
 }
@@ -121,13 +202,260 @@ bool terrain_add_pad(terrain_t *t, f32 cx, f32 cz, f32 radius, f32 blend_w, f32 
     return true;
 }
 
-//# Remove all registered flattening pads cleanly.
+//# Remove all registered circular & rectangular flattening pads cleanly.
 void terrain_clear_pads(terrain_t *t)
 {
     if (t)
     {
-        t->pad_count = 0;
+        t->pad_count      = 0;
+        t->rect_pad_count = 0;
     }
+}
+
+//# Register a rotated rectangular building/lot pad at (cx, cz) with half-extents (hx, hz) and yaw (radians).
+bool terrain_add_rect_pad(terrain_t *t, f32 cx, f32 cz, f32 hx, f32 hz,
+                          f32 yaw, f32 blend_w, f32 target_y, u32 mode = SEA_TERRAIN_MODE_FLATTEN)
+{
+    if (!t || hx <= 0.0f || hz <= 0.0f)
+    {
+        return false;
+    }
+    if (t->rect_pad_count >= t->rect_pad_cap)
+    {
+        u32 ncap = (t->rect_pad_cap > 0) ? (t->rect_pad_cap * 2) : 16;
+        terrain_rect_pad_t *np = (terrain_rect_pad_t *)c::realloc((u8 *)t->rect_pads, (u64)ncap * sizeof(terrain_rect_pad_t));
+        if (!np)
+        {
+            return false;
+        }
+        t->rect_pads    = np;
+        t->rect_pad_cap = ncap;
+    }
+    terrain_rect_pad_t *rp = &t->rect_pads[t->rect_pad_count];
+    rp->cx       = cx;
+    rp->cz       = cz;
+    rp->hx       = hx;
+    rp->hz       = hz;
+    rp->yaw      = yaw;
+    rp->blend_w  = (blend_w > 0.01f) ? blend_w : 0.01f;
+    rp->target_y = target_y;
+    rp->mode     = mode;
+    t->rect_pad_count++;
+    return true;
+}
+
+//# Add a new piecewise road/creek/ridge spline and return its index (or -1 on OOM).
+i32 terrain_add_spline(terrain_t *t, u8 *name, u32 kind, u32 mode,
+                       f32 width, f32 blend_w, f32 depth_or_y)
+{
+    if (!t)
+    {
+        return -1;
+    }
+    if (t->spline_count >= t->spline_cap)
+    {
+        u32 ncap = (t->spline_cap > 0) ? (t->spline_cap * 2) : 8;
+        terrain_spline_t *ns = (terrain_spline_t *)c::realloc((u8 *)t->splines, (u64)ncap * sizeof(terrain_spline_t));
+        if (!ns)
+        {
+            return -1;
+        }
+        t->splines    = ns;
+        t->spline_cap = ncap;
+    }
+    u32 idx = t->spline_count++;
+    terrain_spline_t *sp = &t->splines[idx];
+    c::memset((u8 *)sp, 0, sizeof(terrain_spline_t));
+    sp->kind       = kind;
+    sp->mode       = mode;
+    sp->width      = (width > 0.25f) ? width : 2.0f;
+    sp->blend_w    = (blend_w > 0.05f) ? blend_w : 2.0f;
+    sp->depth_or_y = depth_or_y;
+    if (name && name[0] != 0)
+    {
+        c::strncpy(&sp->name[0], name, 31);
+    }
+    return (i32)idx;
+}
+
+//# Append a control point (x, z, y, optional width) to spline idx.
+bool terrain_spline_add_pt(terrain_t *t, i32 spline_idx, f32 x, f32 z, f32 y = 0.0f, f32 width = 0.0f)
+{
+    if (!t || spline_idx < 0 || (u32)spline_idx >= t->spline_count)
+    {
+        return false;
+    }
+    terrain_spline_t *sp = &t->splines[spline_idx];
+    if (sp->pt_count >= sp->pt_cap)
+    {
+        u32 ncap = (sp->pt_cap > 0) ? (sp->pt_cap * 2) : 16;
+        terrain_spline_pt_t *np = (terrain_spline_pt_t *)c::realloc((u8 *)sp->pts, (u64)ncap * sizeof(terrain_spline_pt_t));
+        if (!np)
+        {
+            return false;
+        }
+        sp->pts    = np;
+        sp->pt_cap = ncap;
+    }
+    terrain_spline_pt_t *pt = &sp->pts[sp->pt_count++];
+    pt->x     = x;
+    pt->z     = z;
+    pt->y     = y;
+    pt->width = width;
+    return true;
+}
+
+//# Clear all splines cleanly.
+void terrain_clear_splines(terrain_t *t)
+{
+    if (!t || !t->splines)
+    {
+        return;
+    }
+    for (u32 i = 0; i < t->spline_count; i++)
+    {
+        if (t->splines[i].pts)
+        {
+            c::free((u8 *)t->splines[i].pts);
+            t->splines[i].pts      = (terrain_spline_pt_t *)(0);
+            t->splines[i].pt_count = 0;
+            t->splines[i].pt_cap   = 0;
+        }
+    }
+    t->spline_count = 0;
+}
+
+terrain_delta_chunk_t *_terrain_find_delta_chunk(terrain_t *t, i32 cx, i32 cz, bool create)
+{
+    if (!t)
+    {
+        return (terrain_delta_chunk_t *)(0);
+    }
+    for (u32 i = 0; i < t->delta_chunk_count; i++)
+    {
+        if (t->delta_chunks[i].cx == cx && t->delta_chunks[i].cz == cz)
+        {
+            return &t->delta_chunks[i];
+        }
+    }
+    if (!create)
+    {
+        return (terrain_delta_chunk_t *)(0);
+    }
+    if (t->delta_chunk_count >= t->delta_chunk_cap)
+    {
+        u32 ncap = (t->delta_chunk_cap > 0) ? (t->delta_chunk_cap * 2) : 16;
+        terrain_delta_chunk_t *nd = (terrain_delta_chunk_t *)c::realloc((u8 *)t->delta_chunks, (u64)ncap * sizeof(terrain_delta_chunk_t));
+        if (!nd)
+        {
+            return (terrain_delta_chunk_t *)(0);
+        }
+        t->delta_chunks    = nd;
+        t->delta_chunk_cap = ncap;
+    }
+    i32 res = (t->grid_res >= 2 && t->grid_res <= 64) ? t->grid_res : 16;
+    u32 nverts = (u32)((res + 1) * (res + 1));
+    f32 *grid = (f32 *)c::calloc((u64)nverts, 4);
+    if (!grid)
+    {
+        return (terrain_delta_chunk_t *)(0);
+    }
+    terrain_delta_chunk_t *dc = &t->delta_chunks[t->delta_chunk_count++];
+    dc->cx     = cx;
+    dc->cz     = cz;
+    dc->res    = res;
+    dc->deltas = grid;
+    return dc;
+}
+
+//# Sample bilinear sparse sculpted height delta at world (x, z).
+f32 terrain_sample_delta(terrain_t *t, f32 x, f32 z)
+{
+    if (!t || t->delta_chunk_count == 0 || t->chunk_size <= 0.0f)
+    {
+        return 0.0f;
+    }
+    f32 inv_sz = 1.0f / t->chunk_size;
+    i32 cx = _pg_floor_i32(x * inv_sz);
+    i32 cz = _pg_floor_i32(z * inv_sz);
+    terrain_delta_chunk_t *dc = _terrain_find_delta_chunk(t, cx, cz, false);
+    if (!dc || !dc->deltas || dc->res < 1)
+    {
+        return 0.0f;
+    }
+    f32 lx = (x - (f32)cx * t->chunk_size) * inv_sz * (f32)dc->res;
+    f32 lz = (z - (f32)cz * t->chunk_size) * inv_sz * (f32)dc->res;
+    i32 gx = (i32)floor_f32(lx);
+    i32 gz = (i32)floor_f32(lz);
+    f32 fx = lx - (f32)gx;
+    f32 fz = lz - (f32)gz;
+    if (gx < 0) { gx = 0; fx = 0.0f; }
+    if (gz < 0) { gz = 0; fz = 0.0f; }
+    if (gx >= dc->res) { gx = dc->res - 1; fx = 1.0f; }
+    if (gz >= dc->res) { gz = dc->res - 1; fz = 1.0f; }
+    i32 rw = dc->res + 1;
+    f32 d00 = dc->deltas[gz * rw + gx];
+    f32 d10 = dc->deltas[gz * rw + (gx + 1)];
+    f32 d01 = dc->deltas[(gz + 1) * rw + gx];
+    f32 d11 = dc->deltas[(gz + 1) * rw + (gx + 1)];
+    f32 a = d00 + (d10 - d00) * fx;
+    f32 b = d01 + (d11 - d01) * fx;
+    return a + (b - a) * fz;
+}
+
+//# Paint a smooth falloff sculpt stroke into sparse per-chunk height deltas around world (wx, wz).
+bool terrain_brush_paint(terrain_t *t, f32 wx, f32 wz, f32 radius, f32 delta_y)
+{
+    if (!t || radius <= 0.1f || t->chunk_size <= 0.0f)
+    {
+        return false;
+    }
+    f32 inv_sz = 1.0f / t->chunk_size;
+    i32 cx0 = _pg_floor_i32((wx - radius) * inv_sz);
+    i32 cx1 = _pg_floor_i32((wx + radius) * inv_sz);
+    i32 cz0 = _pg_floor_i32((wz - radius) * inv_sz);
+    i32 cz1 = _pg_floor_i32((wz + radius) * inv_sz);
+    f32 r2  = radius * radius;
+    bool touched = false;
+
+    for (i32 cz = cz0; cz <= cz1; cz++)
+    {
+        for (i32 cx = cx0; cx <= cx1; cx++)
+        {
+            terrain_delta_chunk_t *dc = _terrain_find_delta_chunk(t, cx, cz, true);
+            if (!dc || !dc->deltas)
+            {
+                continue;
+            }
+            i32 n   = dc->res;
+            i32 rw  = n + 1;
+            f32 stp = t->chunk_size / (f32)n;
+            f32 bx  = (f32)cx * t->chunk_size;
+            f32 bz  = (f32)cz * t->chunk_size;
+            for (i32 gz = 0; gz <= n; gz++)
+            {
+                f32 dz = (bz + (f32)gz * stp) - wz;
+                if (dz * dz >= r2)
+                {
+                    continue;
+                }
+                for (i32 gx = 0; gx <= n; gx++)
+                {
+                    f32 dx = (bx + (f32)gx * stp) - wx;
+                    f32 d2 = dx * dx + dz * dz;
+                    if (d2 >= r2)
+                    {
+                        continue;
+                    }
+                    f32 u = 1.0f - sqrt_f32(d2) / radius;
+                    f32 w = u * u * (3.0f - 2.0f * u);
+                    dc->deltas[gz * rw + gx] = dc->deltas[gz * rw + gx] + delta_y * w;
+                    touched = true;
+                }
+            }
+        }
+    }
+    return touched;
 }
 
 //# Sample deterministic terrain elevation at world (x, z), including pads & custom flatten callback.
@@ -165,6 +493,121 @@ f32 terrain_height_at(terrain_t *t, f32 x, f32 z)
         }
     }
 
+    /* Apply registered rotated rectangular pads (buildings, cul-de-sacs, parking lots) */
+    for (u32 i = 0; i < t->rect_pad_count; i++)
+    {
+        terrain_rect_pad_t *rp = &t->rect_pads[i];
+        f32 dx = x - rp->cx;
+        f32 dz = z - rp->cz;
+        f32 max_r = rp->hx + rp->hz + rp->blend_w;
+        if (abs_f32(dx) > max_r || abs_f32(dz) > max_r)
+        {
+            continue;
+        }
+        f32 lx = dx;
+        f32 lz = dz;
+        if (abs_f32(rp->yaw) > 0.0005f)
+        {
+            f32 cy = cos_f32(-rp->yaw);
+            f32 sy = sin_f32(-rp->yaw);
+            lx = dx * cy - dz * sy;
+            lz = dx * sy + dz * cy;
+        }
+        f32 ox = abs_f32(lx) - rp->hx;
+        f32 oz = abs_f32(lz) - rp->hz;
+        f32 ex = (ox > 0.0f) ? ox : 0.0f;
+        f32 ez = (oz > 0.0f) ? oz : 0.0f;
+        f32 d  = sqrt_f32(ex * ex + ez * ez);
+        if (d >= rp->blend_w)
+        {
+            continue;
+        }
+        f32 w = 1.0f;
+        if (d > 0.0f)
+        {
+            f32 u = clamp_f32(d / rp->blend_w, 0.0f, 1.0f);
+            w = 1.0f - (u * u * (3.0f - 2.0f * u));
+        }
+        if (rp->mode == SEA_TERRAIN_MODE_CARVE)
+        {
+            h = h - abs_f32(rp->target_y) * w;
+        }
+        else if (rp->mode == SEA_TERRAIN_MODE_RAISE)
+        {
+            h = h + abs_f32(rp->target_y) * w;
+        }
+        else
+        {
+            h = h + (rp->target_y - h) * w;
+        }
+    }
+
+    /* Apply piecewise road/creek/ridge splines */
+    for (u32 si = 0; si < t->spline_count; si++)
+    {
+        terrain_spline_t *sp = &t->splines[si];
+        if (!sp->pts || sp->pt_count < 2)
+        {
+            continue;
+        }
+        f32 best_d2   = 1.0e18f;
+        f32 best_y    = sp->depth_or_y;
+        f32 best_half = sp->width;
+        for (u32 pi = 0; pi + 1 < sp->pt_count; pi++)
+        {
+            terrain_spline_pt_t *a = &sp->pts[pi];
+            terrain_spline_pt_t *b = &sp->pts[pi + 1];
+            f32 abx = b->x - a->x;
+            f32 abz = b->z - a->z;
+            f32 ab2 = abx * abx + abz * abz;
+            f32 seg_t = 0.0f;
+            if (ab2 > 1.0e-6f)
+            {
+                seg_t = clamp_f32(((x - a->x) * abx + (z - a->z) * abz) / ab2, 0.0f, 1.0f);
+            }
+            f32 px = a->x + abx * seg_t;
+            f32 pz = a->z + abz * seg_t;
+            f32 ddx = x - px;
+            f32 ddz = z - pz;
+            f32 d2  = ddx * ddx + ddz * ddz;
+            if (d2 < best_d2)
+            {
+                best_d2   = d2;
+                best_y    = a->y + (b->y - a->y) * seg_t;
+                f32 wa    = (a->width > 0.0f) ? a->width : sp->width;
+                f32 wb    = (b->width > 0.0f) ? b->width : sp->width;
+                best_half = wa + (wb - wa) * seg_t;
+            }
+        }
+        f32 outer = best_half + sp->blend_w;
+        if (best_d2 >= outer * outer)
+        {
+            continue;
+        }
+        f32 d = sqrt_f32(best_d2);
+        f32 w = 1.0f;
+        if (d > best_half)
+        {
+            f32 u = clamp_f32((d - best_half) / sp->blend_w, 0.0f, 1.0f);
+            w = 1.0f - (u * u * (3.0f - 2.0f * u));
+        }
+        if (sp->mode == SEA_TERRAIN_MODE_CARVE)
+        {
+            f32 depth = (abs_f32(best_y) > 0.001f) ? abs_f32(best_y) : abs_f32(sp->depth_or_y);
+            h = h - depth * w;
+        }
+        else if (sp->mode == SEA_TERRAIN_MODE_RAISE)
+        {
+            f32 raise = (abs_f32(best_y) > 0.001f) ? abs_f32(best_y) : abs_f32(sp->depth_or_y);
+            h = h + raise * w;
+        }
+        else
+        {
+            f32 ty = (sp->kind == SEA_TERRAIN_SPLINE_ROAD && abs_f32(best_y) > 0.0001f) ? best_y : sp->depth_or_y;
+            h = h + (ty - h) * w;
+        }
+    }
+
     /* Apply optional custom road/lot flattening callback */
     if (t->flatten_fn)
     {
@@ -181,6 +624,12 @@ f32 terrain_height_at(terrain_t *t, f32 x, f32 z)
         {
             h = h + (fq.out_h - h) * w;
         }
+    }
+
+    /* Apply sparse sculpted height-delta grids */
+    if (t->delta_chunk_count > 0)
+    {
+        h = h + terrain_sample_delta(t, x, z);
     }
 
     return h;

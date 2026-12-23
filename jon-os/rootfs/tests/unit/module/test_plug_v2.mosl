@@ -1,0 +1,148 @@
+// ================================================================
+// TEST: Stage 1D/1E -- plug v2 (jit_module_t, reload, enum_for,
+//                      manifest discovery) & Built-in C code_editor
+// ================================================================
+
+#include "/lib/plug.mosl"
+
+namespace test_plug_v2
+{
+
+void run()
+{
+    _mod_start("plug_v2");
+
+    // 1. ABI parity checks
+    _check(sizeof(plug_desc_t)     == 384, "plug_desc_t ABI remains 384 bytes");
+    _check(sizeof(plug_code_ctx_t) == 24,  "plug_code_ctx_t ABI == 24 bytes");
+
+    // 2. Built-in code_editor registered & updated lazy stubs have full extensions
+    plug_desc_t *ced = c::plug_find("code_editor");
+    _check(ced != (plug_desc_t *)(0) && ced->vt.open != (u8 *)(0),
+           "built-in C code_editor plug registered with vtable");
+
+    plug_desc_t *m_glb = c::plug_find_for(PLUG_ROLE_EDIT, PLUG_ASSET_MESH, ".glb");
+    _check(m_glb != (plug_desc_t *)(0) && c::strcmp(&m_glb->name[0], "model_editor") == 0,
+           "lazy stub model_editor matches .glb before compile");
+
+    plug_desc_t *t_png = c::plug_find_for(PLUG_ROLE_EDIT, PLUG_ASSET_TEX, ".png");
+    _check(t_png != (plug_desc_t *)(0) && c::strcmp(&t_png->name[0], "sprite_editor") == 0,
+           "lazy stub sprite_editor matches .png before compile");
+
+    // 3. plug_enum_for returns multiple editors/FX for audio
+    plug_desc_t *hits[8];
+    u32 n_fx = c::plug_enum_for(PLUG_ROLE_AUDIO_FX, PLUG_ASSET_SOUND, (u8 *)(0), &hits[0], 8);
+    _check(n_fx >= 2, "plug_enum_for lists >= 2 AUDIO_FX plugins (bitcrush + psx_reverb)");
+
+    // 4. Open code_editor against a text buffer bound to a live jit_module_t,
+    //    type an edit, undo/redo, goto line, render to canvas, and Ctrl+Enter hot-patch!
+    u8 *mod = c::jit_module_create("ced_hp_mod", c::lang_get_base_ht());
+    _check(mod != (u8 *)(0), "created jit_module_t for code_editor hotpatch test");
+
+    u8 *init_code = "i64 ced_fn(i64 x)\n{\n    return x + 10;\n}\n";
+    _check(c::jit_module_compile_buf(mod, init_code, "ced_test.mosl", 8) == 0,
+           "compiled initial ced_fn into jit_module_t");
+    u8 *fn_ptr = c::jit_module_find_fn(mod, "ced_fn");
+    _check(fn_ptr != (u8 *)(0) && c::jit_call1(fn_ptr, 5) == 15,
+           "ced_fn(5) == 15 before code_editor hot-patch");
+
+    plug_code_ctx_t cctx;
+    c::memset((u8 *)&cctx, 0, sizeof(plug_code_ctx_t));
+    cctx.jit_mod = mod;
+    cctx.initial_line = 3;
+
+    plug_cfg_t cfg;
+    plug::cfg_init(&cfg, PLUG_MODE_PANEL, 0, (u8 *)(0));
+    cfg.ext_magic = PLUG_EXT_CODE_CTX;
+    cfg.ext = (u8 *)&cctx;
+
+    u8 *patched_code = "i64 ced_fn(i64 x)\n{\n    return x + 99;\n}\n";
+
+    u8 *inst = c::plug_call_open(ced, patched_code, PLUG_ASSET_TEXT, (plug_host_t *)(0), &cfg);
+    _check(inst != (u8 *)(0), "code_editor opened PLUG_ASSET_TEXT with PLUG_EXT_CODE_CTX");
+    _check(c::plug_active_refs("code_editor") >= 1, "active_refs incremented on open");
+
+    // Render into offscreen canvas
+    canvas_t *cv = (canvas_t *)c::canvas_create(0, 0, 640, 320, 0);
+    c::plug_call_render(ced, inst, cv);
+    _check(c::canvas_read_pixel((u8 *)cv, 10, 10) != 0, "code_editor rendered into canvas");
+
+    // Hot-patch via PLUG_CMD_HOTPATCH (line 3 is inside ced_fn)
+    _check(c::plug_call_cmd(ced, inst, PLUG_CMD_HOTPATCH, (u8 *)(0)) == 0,
+           "code_editor PLUG_CMD_HOTPATCH succeeds");
+    _check(c::jit_call1(fn_ptr, 5) == 104,
+           "code_editor hot-patched live jit_module_t function (ced_fn(5) == 104)");
+
+    // Type a character via event and verify dirty + undo
+    event_t kev;
+    c::memset((u8 *)&kev, 0, sizeof(event_t));
+    kev.type = EV_KEY_PRESS;
+    kev.payload.keys.scancode = 0x1E;
+    kev.payload.keys.ascii = ' ';
+    u32 er = c::plug_call_event(ced, inst, &kev);
+    _check((er & PLUG_EV_MODIFIED) != 0 && c::plug_call_cmd(ced, inst, PLUG_CMD_IS_DIRTY, (u8 *)(0)) == 1,
+           "code_editor handles keyboard edit and reports dirty");
+    _check(c::plug_call_cmd(ced, inst, PLUG_CMD_UNDO, (u8 *)(0)) == 1,
+           "code_editor PLUG_CMD_UNDO succeeds");
+
+    u32 target_line = 1;
+    _check(c::plug_call_cmd(ced, inst, PLUG_CMD_GOTO_LINE, (u8 *)&target_line) == 0,
+           "code_editor PLUG_CMD_GOTO_LINE succeeds");
+
+    c::plug_call_close(ced, inst);
+    _check(c::plug_active_refs("code_editor") == 0, "active_refs returns to 0 on close");
+    c::canvas_destroy((u8 *)cv);
+    c::jit_module_destroy(mod);
+
+    // 5. Dynamic plug manifest discovery + jit_module_t lazy load + plug_reload lifecycle
+    c::fpfs_set_read_only(0);
+    u8 *sb = c::fpfs_get_super();
+    u32 root_lba  = *(u32 *)(sb + 32);
+    u32 root_secs = *(u32 *)(sb + 36);
+    c::fpfs_mkdir(root_lba, root_secs, "_s1_pdir");
+    u8 pdir[128];
+    if (c::fpfs_find(root_lba, root_secs, "_s1_pdir", &pdir[0]) == 0)
+    {
+        u32 dlba  = *(u32 *)(&pdir[20]);
+        u32 dsecs = *(u32 *)(&pdir[24]) / 512;
+
+        u8 psrc1[512];
+        u8 psrc2[512];
+        u8 *p_head = "#include \"/lib/plug.mosl\"\nnamespace _s1_dyn {\ni32 inv(u8 *t, u32 k, plug_host_t *h, plug_cfg_t *c, u8 *o) { return %d; }\n";
+        u8 *p_tail = "void reg() { plug_desc_t d; plug::desc_init(&d, \"_s1_dyn\", \"Dyn\", \".dyn\", \"/_s1_pdir/dyn.mosl\", 4, 0, 8, 0, 0); d.vt.invoke = (u8 *)&inv; c::plug_register(&d); }\n}\n_s1_dyn::reg();\n";
+        i32 n1 = c::snprintf(&psrc1[0], 256, p_head, 111);
+        c::snprintf(&psrc1[n1], 512 - n1, "%s", p_tail);
+        i32 n2 = c::snprintf(&psrc2[0], 256, p_head, 222);
+        c::snprintf(&psrc2[n2], 512 - n2, "%s", p_tail);
+
+        u8 *manifest = "name=_s1_dyn\nlabel=Dynamic Test Plug\next=.dyn\nsource=/_s1_pdir/dyn.mosl\nrole=4\nkinds=0\ncaps=8\n";
+
+        c::fpfs_create(dlba, dsecs, "dyn.mosl", &psrc1[0], (u32)c::strlen(&psrc1[0]));
+        c::fpfs_create(dlba, dsecs, "dyn.plug", manifest, (u32)c::strlen(manifest));
+
+        _check(c::plug_discover_dir("/_s1_pdir") == 1, "plug_discover_dir discovers .plug manifest");
+        plug_desc_t *dd = c::plug_find("_s1_dyn");
+        _check(dd != (plug_desc_t *)(0), "discovered plugin registered as lazy stub");
+
+        i32 r1 = c::plug_invoke_by_name("_s1_dyn", (u8 *)(0), 0, (plug_host_t *)(0), (plug_cfg_t *)(0), (u8 *)(0));
+        _check(r1 == 111, "lazy-loaded plugin compiles in isolated jit_module_t and returns 111");
+
+        // Overwrite source with v2 and call plug_reload!
+        c::fpfs_write(dlba, dsecs, "dyn.mosl", &psrc2[0], (u32)c::strlen(&psrc2[0]));
+        _check(c::plug_reload("_s1_dyn") == 0, "plug_reload cleanly swaps jit_module_t");
+        i32 r2 = c::plug_invoke_by_name("_s1_dyn", (u8 *)(0), 0, (plug_host_t *)(0), (plug_cfg_t *)(0), (u8 *)(0));
+        _check(r2 == 222, "reloaded plugin returns updated v2 value 222");
+
+        _check(c::plug_unregister("_s1_dyn") == 0, "plug_unregister destroys jit_module_t cleanly");
+
+        c::fpfs_delete(dlba, dsecs, "dyn.mosl");
+        c::fpfs_delete(dlba, dsecs, "dyn.plug");
+        c::fpfs_delete(root_lba, root_secs, "_s1_pdir");
+    }
+
+    _mod_end();
+}
+
+} // namespace test_plug_v2
+
+test_plug_v2::run();

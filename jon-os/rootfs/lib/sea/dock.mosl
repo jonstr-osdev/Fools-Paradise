@@ -1,0 +1,967 @@
+/*************************************************************************************//*
+/
+/  Sea 3D Reusable Workbench Dock Tree & Embedded Plugin Host (/lib/sea/dock.mosl)
+/   - Binary split-tree layout (horizontal/vertical resizable splits + tabbed leaves)
+/   - Reusable plug_pane_t hosting ANY JonOS /lib/plug.mosl studio plugin inside a tab:
+/       * Clipped sub-canvas rendering via kernel c::canvas_subview_clipped
+/       * Drag-outside-subrect pointer capture (slider/gizmo drags stay rock-solid!)
+/       * Focus-tracked keyboard routing + automatic PLUG_CMD_RESIZE notifications
+/       * Shared multi-client HDA audio pump for docked PLUG_CAP_AUDIO studios
+/       * Pop-out to standalone window via plug::run_window()
+/   - Canonical sea_plug_ctx_t (PLUG_EXT_SEA_CTX) shared by ALL Stage 4 & 5 Studio Plugs
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_SEA_DOCK
+#define MOSL_SEA_DOCK
+
+#include "/lib/plug.mosl"
+#include "/lib/sea/ui.mosl"
+
+#define SEA_DOCK_MAX_NODES   32
+#define SEA_DOCK_MAX_TABS    16
+#define SEA_DOCK_MAX_PANES   24
+
+#define SEA_DOCK_EMPTY       0
+#define SEA_DOCK_LEAF        1
+#define SEA_DOCK_SPLIT_H     2  /* left | right */
+#define SEA_DOCK_SPLIT_V     3  /* top  / bottom */
+
+#define SEA_PANE_BUILTIN     0  /* host-rendered built-in panel (viewport, outliner, inspector, console) */
+#define SEA_PANE_PLUG        1  /* live /lib/plug.mosl instance hosted inside a clipped sub-canvas */
+
+namespace sea
+{
+
+/* ---- Canonical Shared Context Passed to Docked Studio Plugs via PLUG_EXT_SEA_CTX ---- */
+
+struct sea_plug_ctx_t
+{
+    u32  version;
+    u32  flags;
+    u8  *world;            /* sea::world_t* */
+    u8  *assets;           /* asset_mgr_t* */
+    u8  *renderer;         /* sea::renderer_t* (provides shared gfx3d::ctx_t!) */
+    u8  *cam;              /* gfx_camera_f32_t* */
+    u8  *mixer;            /* aot_mixer_t* */
+    u8  *undo;             /* sea::undo_stack_t* */
+    u8  *project;          /* sea::project_t* */
+    u8  *world_cfg;        /* sea::world_config_t* */
+    u8  *terrain;          /* sea::terrain_t* */
+    u8  *biomes;           /* sea::biome_world_t* */
+    u8  *water;            /* sea::water_sys_t* */
+    u8  *chunks;           /* sea::chunk_mgr_t* */
+    u8  *clock;            /* sea::clock_t* */
+    u8  *sky;              /* sea::sky_state_t* */
+    u8  *play_rt;          /* sea::runtime_t* */
+    u64 *selected_h;       /* &ed->selected_h */
+    u8  *active_jit_mod;   /* current game jit_module_t* */
+    u8  *editor_ptr;       /* opaque host pointer */
+    u8  *on_dirty_fn;      /* void fn(u8 *editor_ptr, u32 domain_mask) */
+    u8  *on_select_fn;     /* void fn(u8 *editor_ptr, u64 ent_h) */
+    u8  *on_teleport_fn;   /* void fn(u8 *editor_ptr, f32 x, f32 y, f32 z) */
+    u8  *on_open_code_fn;  /* void fn(u8 *editor_ptr, u8 *path, u32 line) */
+};
+
+/* ---- Hosted Pane State ---- */
+
+struct dock_pane_t
+{
+    bool         used;
+    u8           kind;             /* SEA_PANE_BUILTIN / SEA_PANE_PLUG */
+    bool         closable;
+    bool         dirty;
+    bool         modified;
+    bool         pointer_captured;
+    u8           cap_buttons;
+    u8           _pad0;
+    u32          id;
+    u32          builtin_id;
+    u8           title[48];
+    u8           plug_name[PLUG_NAME_MAX];
+    plug_desc_t *desc;
+    u8          *inst;
+    plug_host_t  host;
+    u8          *target_ptr;
+    u32          target_kind;
+    i32          last_w;
+    i32          last_h;
+    i32          x;
+    i32          y;
+    i32          w;
+    i32          h;
+    i32          audio_h;
+    i16         *audio_buf;
+    u8          *owner_dock;
+};
+
+struct dock_node_t
+{
+    u8   kind;                         /* SEA_DOCK_EMPTY / LEAF / SPLIT_H / SPLIT_V */
+    u8   _pad0[3];
+    i32  parent;
+    i32  child_a;                      /* left or top */
+    i32  child_b;                      /* right or bottom */
+    f32  ratio;                        /* 0.1..0.9 split fraction */
+    i32  tabs[SEA_DOCK_MAX_TABS];      /* pane indices in dock->panes[] */
+    i32  tab_count;
+    i32  active_tab;
+    i32  x;
+    i32  y;
+    i32  w;
+    i32  h;
+};
+
+struct dock_t
+{
+    dock_node_t nodes[SEA_DOCK_MAX_NODES];
+    dock_pane_t panes[SEA_DOCK_MAX_PANES];
+    i32         root;
+    i32         focused_pane;          /* index into panes[], or -1 */
+    i32         captured_pane;         /* index into panes[] holding mouse drag capture, or -1 */
+    i32         dragging_split;        /* node index currently dragging splitter, or -1 */
+    u32         next_pane_id;
+    i32         tab_bar_h;
+    i32         split_thick;
+    bool        any_plug_modified;
+    u8          _pad0[3];
+};
+
+/* ---- Host Callback Shims for Embedded plug_pane_t ---- */
+
+void _dock_ph_dirty(u8 *ctx)
+{
+    dock_pane_t *p = (dock_pane_t *)ctx;
+    if (p)
+    {
+        p->dirty = true;
+    }
+}
+
+void _dock_ph_change(u8 *ctx)
+{
+    dock_pane_t *p = (dock_pane_t *)ctx;
+    if (p)
+    {
+        p->modified = true;
+        p->dirty    = true;
+        dock_t *dk  = (dock_t *)p->owner_dock;
+        if (dk)
+        {
+            dk->any_plug_modified = true;
+        }
+    }
+}
+
+void _dock_ph_commit(u8 *ctx)
+{
+    dock_pane_t *p = (dock_pane_t *)ctx;
+    if (p)
+    {
+        p->modified = true;
+        p->dirty    = true;
+    }
+}
+
+void _dock_ph_close(u8 *ctx)
+{
+    dock_pane_t *p = (dock_pane_t *)ctx;
+    if (p)
+    {
+        p->dirty = true;
+    }
+}
+
+i32 _dock_ph_invoke(u8 *ctx, u8 *name, u8 *target, u32 kind, plug_cfg_t *cfg, u8 *out)
+{
+    return c::plug_invoke_by_name(name, target, kind, (plug_host_t *)(0), cfg, out);
+}
+
+/* ---- Dock Tree Initialization & Node Allocation ---- */
+
+i32 _dock_alloc_node(dock_t *dk, u8 kind)
+{
+    if (!dk)
+    {
+        return -1;
+    }
+    for (i32 i = 0; i < SEA_DOCK_MAX_NODES; i++)
+    {
+        if (dk->nodes[i].kind == SEA_DOCK_EMPTY)
+        {
+            c::memset((u8 *)&dk->nodes[i], 0, sizeof(dock_node_t));
+            dk->nodes[i].kind    = kind;
+            dk->nodes[i].parent  = -1;
+            dk->nodes[i].child_a = -1;
+            dk->nodes[i].child_b = -1;
+            dk->nodes[i].ratio   = 0.5f;
+            return i;
+        }
+    }
+    return -1;
+}
+
+//# Initialize a workbench dock tree with a single root leaf node.
+bool dock_init(dock_t *dk)
+{
+    if (!dk)
+    {
+        return false;
+    }
+    c::memset((u8 *)dk, 0, sizeof(dock_t));
+    dk->focused_pane   = -1;
+    dk->captured_pane  = -1;
+    dk->dragging_split = -1;
+    dk->next_pane_id   = 1;
+    i32 gh = (i32)c::font_cell_h();
+    if (gh < 12) { gh = 16; }
+    dk->tab_bar_h      = gh + 6;
+    dk->split_thick    = 4;
+    dk->root           = _dock_alloc_node(dk, SEA_DOCK_LEAF);
+    return (dk->root >= 0);
+}
+
+//# Close a hosted plugin pane cleanly (releases HDA client, calls plug_call_close).
+void dock_close_pane(dock_t *dk, i32 pane_idx)
+{
+    if (!dk || pane_idx < 0 || pane_idx >= SEA_DOCK_MAX_PANES || !dk->panes[pane_idx].used)
+    {
+        return;
+    }
+    dock_pane_t *p = &dk->panes[pane_idx];
+    if (p->audio_h > 0)
+    {
+        c::hda_client_close(p->audio_h);
+        p->audio_h = 0;
+    }
+    if (p->audio_buf)
+    {
+        c::free((u8 *)p->audio_buf);
+        p->audio_buf = (i16 *)(0);
+    }
+    if (p->kind == SEA_PANE_PLUG && p->desc && p->inst)
+    {
+        c::plug_call_close(p->desc, p->inst);
+        p->inst = (u8 *)(0);
+    }
+    if (dk->focused_pane == pane_idx)  { dk->focused_pane  = -1; }
+    if (dk->captured_pane == pane_idx) { dk->captured_pane = -1; }
+
+    /* Remove pane index from any leaf tab list */
+    for (i32 ni = 0; ni < SEA_DOCK_MAX_NODES; ni++)
+    {
+        dock_node_t *n = &dk->nodes[ni];
+        if (n->kind != SEA_DOCK_LEAF)
+        {
+            continue;
+        }
+        for (i32 ti = 0; ti < n->tab_count; ti++)
+        {
+            if (n->tabs[ti] == pane_idx)
+            {
+                for (i32 j = ti; j + 1 < n->tab_count; j++)
+                {
+                    n->tabs[j] = n->tabs[j + 1];
+                }
+                n->tab_count--;
+                if (n->active_tab >= n->tab_count && n->tab_count > 0)
+                {
+                    n->active_tab = n->tab_count - 1;
+                }
+                if (n->tab_count == 0)
+                {
+                    n->active_tab = 0;
+                }
+                break;
+            }
+        }
+    }
+
+    c::memset((u8 *)p, 0, sizeof(dock_pane_t));
+}
+
+//# Close all docked panes and destroy the dock tree cleanly.
+void dock_shutdown(dock_t *dk)
+{
+    if (!dk)
+    {
+        return;
+    }
+    for (i32 i = 0; i < SEA_DOCK_MAX_PANES; i++)
+    {
+        if (dk->panes[i].used)
+        {
+            dock_close_pane(dk, i);
+        }
+    }
+    c::memset((u8 *)dk, 0, sizeof(dock_t));
+    dk->root           = -1;
+    dk->focused_pane   = -1;
+    dk->captured_pane  = -1;
+    dk->dragging_split = -1;
+}
+
+//# Split a leaf node into two leaves (horizontal left|right or vertical top/bottom).
+//# Existing tabs move into child_a; returns child_b leaf index (or -1 on failure).
+i32 dock_split_leaf(dock_t *dk, i32 leaf_idx, bool horizontal, f32 ratio = 0.5f, i32 *out_child_a = (i32 *)(0))
+{
+    if (!dk || leaf_idx < 0 || leaf_idx >= SEA_DOCK_MAX_NODES || dk->nodes[leaf_idx].kind != SEA_DOCK_LEAF)
+    {
+        return -1;
+    }
+    i32 na = _dock_alloc_node(dk, SEA_DOCK_LEAF);
+    i32 nb = _dock_alloc_node(dk, SEA_DOCK_LEAF);
+    if (na < 0 || nb < 0)
+    {
+        if (na >= 0) { dk->nodes[na].kind = SEA_DOCK_EMPTY; }
+        if (nb >= 0) { dk->nodes[nb].kind = SEA_DOCK_EMPTY; }
+        return -1;
+    }
+
+    dock_node_t *orig = &dk->nodes[leaf_idx];
+    dock_node_t *ca   = &dk->nodes[na];
+    dock_node_t *cb   = &dk->nodes[nb];
+
+    for (i32 i = 0; i < orig->tab_count; i++)
+    {
+        ca->tabs[i] = orig->tabs[i];
+    }
+    ca->tab_count  = orig->tab_count;
+    ca->active_tab = orig->active_tab;
+    ca->parent     = leaf_idx;
+    cb->parent     = leaf_idx;
+
+    orig->kind       = horizontal ? SEA_DOCK_SPLIT_H : SEA_DOCK_SPLIT_V;
+    orig->child_a    = na;
+    orig->child_b    = nb;
+    orig->ratio      = clamp_f32(ratio, 0.1f, 0.9f);
+    orig->tab_count  = 0;
+    orig->active_tab = 0;
+
+    if (out_child_a)
+    {
+        *out_child_a = na;
+    }
+    return nb;
+}
+
+i32 _dock_alloc_pane(dock_t *dk)
+{
+    for (i32 i = 0; i < SEA_DOCK_MAX_PANES; i++)
+    {
+        if (!dk->panes[i].used)
+        {
+            c::memset((u8 *)&dk->panes[i], 0, sizeof(dock_pane_t));
+            dk->panes[i].used       = true;
+            dk->panes[i].id         = dk->next_pane_id++;
+            dk->panes[i].owner_dock = (u8 *)dk;
+            return i;
+        }
+    }
+    return -1;
+}
+
+bool _dock_attach_pane_to_leaf(dock_t *dk, i32 leaf_idx, i32 pane_idx, bool activate = true)
+{
+    if (!dk || leaf_idx < 0 || leaf_idx >= SEA_DOCK_MAX_NODES || dk->nodes[leaf_idx].kind != SEA_DOCK_LEAF)
+    {
+        return false;
+    }
+    dock_node_t *n = &dk->nodes[leaf_idx];
+    if (n->tab_count >= SEA_DOCK_MAX_TABS)
+    {
+        return false;
+    }
+    n->tabs[n->tab_count] = pane_idx;
+    if (activate)
+    {
+        n->active_tab = n->tab_count;
+    }
+    n->tab_count++;
+    return true;
+}
+
+//# Add a host-rendered built-in pane (e.g. Viewport, Outliner, Inspector, Console) to leaf_idx.
+i32 dock_add_builtin(dock_t *dk, i32 leaf_idx, u32 builtin_id, u8 *title, bool closable = false)
+{
+    i32 pi = _dock_alloc_pane(dk);
+    if (pi < 0)
+    {
+        return -1;
+    }
+    dock_pane_t *p = &dk->panes[pi];
+    p->kind       = SEA_PANE_BUILTIN;
+    p->builtin_id = builtin_id;
+    p->closable   = closable;
+    if (title && title[0] != 0)
+    {
+        c::strncpy(&p->title[0], title, 47);
+    }
+    if (!_dock_attach_pane_to_leaf(dk, leaf_idx, pi, true))
+    {
+        p->used = false;
+        return -1;
+    }
+    return pi;
+}
+
+//# Open and dock ANY registered JonOS /lib/plug.mosl plugin into leaf_idx (returns pane index or -1).
+i32 dock_open_plug(dock_t *dk, i32 leaf_idx, u8 *plug_name,
+                   u8 *target, u32 asset_kind, plug_cfg_t *cfg_in = (plug_cfg_t *)(0),
+                   u8 *title_override = (u8 *)(0), bool closable = true)
+{
+    if (!dk || !plug_name || plug_name[0] == 0)
+    {
+        return -1;
+    }
+    plug_desc_t *desc = c::plug_find(plug_name);
+    if (!desc || c::plug_ensure_loaded(desc) != 0)
+    {
+        return -1;
+    }
+    if (desc->vt.open == (u8 *)(0) || desc->vt.render == (u8 *)(0))
+    {
+        return -1;
+    }
+
+    i32 pi = _dock_alloc_pane(dk);
+    if (pi < 0)
+    {
+        return -1;
+    }
+    dock_pane_t *p = &dk->panes[pi];
+    p->kind        = SEA_PANE_PLUG;
+    p->closable    = closable;
+    p->desc        = desc;
+    p->target_ptr  = target;
+    p->target_kind = asset_kind;
+    p->dirty       = true;
+    c::strncpy(&p->plug_name[0], plug_name, PLUG_NAME_MAX - 1);
+    u8 *ttl = (title_override && title_override[0] != 0)
+              ? title_override
+              : ((desc->label[0] != 0) ? &desc->label[0] : &desc->name[0]);
+    c::strncpy(&p->title[0], ttl, 47);
+
+    plug::make_host(&p->host, (u8 *)p,
+                    (u8 *)&_dock_ph_dirty, (u8 *)&_dock_ph_change,
+                    (u8 *)&_dock_ph_commit, (u8 *)&_dock_ph_close,
+                    (u8 *)&_dock_ph_invoke);
+
+    plug_cfg_t cfg;
+    if (cfg_in)
+    {
+        c::memcpy((u8 *)&cfg, (u8 *)cfg_in, sizeof(plug_cfg_t));
+    }
+    else
+    {
+        plug::cfg_init(&cfg, PLUG_MODE_PANEL, PLUG_F_ALLOW_RESIZE, (u8 *)(0));
+    }
+    if (cfg.mode == PLUG_MODE_WINDOW)
+    {
+        cfg.mode = PLUG_MODE_PANEL;
+    }
+
+    u8 *inst = c::plug_call_open(desc, target, asset_kind, &p->host, &cfg);
+    if (!inst)
+    {
+        p->used = false;
+        return -1;
+    }
+    p->inst = inst;
+
+    /* Optional shared multi-client HDA audio bus for docked audio studios */
+    if ((desc->caps & PLUG_CAP_AUDIO) != 0 && desc->vt.process_audio != (u8 *)(0))
+    {
+        p->audio_buf = (i16 *)c::malloc(512 * 2 * 2);
+        if (p->audio_buf)
+        {
+            p->audio_h = c::hda_client_open(48000, 16, 2, 4096);
+        }
+    }
+
+    if (!_dock_attach_pane_to_leaf(dk, leaf_idx, pi, true))
+    {
+        dock_close_pane(dk, pi);
+        return -1;
+    }
+    dk->focused_pane = pi;
+    return pi;
+}
+
+//# Find an already-docked plugin pane by plugin name (returns pane index or -1).
+i32 dock_find_plug(dock_t *dk, u8 *plug_name)
+{
+    if (!dk || !plug_name || plug_name[0] == 0)
+    {
+        return -1;
+    }
+    for (i32 i = 0; i < SEA_DOCK_MAX_PANES; i++)
+    {
+        if (dk->panes[i].used && dk->panes[i].kind == SEA_PANE_PLUG &&
+            c::strcmp(&dk->panes[i].plug_name[0], plug_name) == 0)
+        {
+            return i;
+        }
+    }
+    return -1;
+}
+
+//# Activate and focus a pane inside whichever leaf holds it.
+bool dock_focus_pane(dock_t *dk, i32 pane_idx)
+{
+    if (!dk || pane_idx < 0 || pane_idx >= SEA_DOCK_MAX_PANES || !dk->panes[pane_idx].used)
+    {
+        return false;
+    }
+    for (i32 ni = 0; ni < SEA_DOCK_MAX_NODES; ni++)
+    {
+        dock_node_t *n = &dk->nodes[ni];
+        if (n->kind != SEA_DOCK_LEAF)
+        {
+            continue;
+        }
+        for (i32 ti = 0; ti < n->tab_count; ti++)
+        {
+            if (n->tabs[ti] == pane_idx)
+            {
+                n->active_tab    = ti;
+                dk->focused_pane = pane_idx;
+                dk->panes[pane_idx].dirty = true;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* ---- Layout Solver (Iterative Tree Pass) ---- */
+
+void _dock_layout_node(dock_t *dk, i32 idx, i32 x, i32 y, i32 w, i32 h)
+{
+    if (!dk || idx < 0 || idx >= SEA_DOCK_MAX_NODES)
+    {
+        return;
+    }
+    dock_node_t *n = &dk->nodes[idx];
+    if (n->kind == SEA_DOCK_EMPTY)
+    {
+        return;
+    }
+    n->x = x;
+    n->y = y;
+    n->w = (w > 0) ? w : 0;
+    n->h = (h > 0) ? h : 0;
+
+    if (n->kind == SEA_DOCK_LEAF)
+    {
+        i32 th = (n->tab_count > 1 || (n->tab_count == 1 && dk->panes[n->tabs[0]].kind == SEA_PANE_PLUG))
+                 ? dk->tab_bar_h : 0;
+        i32 cy = y + th;
+        i32 ch = (h > th) ? (h - th) : 0;
+        for (i32 ti = 0; ti < n->tab_count; ti++)
+        {
+            i32 pi = n->tabs[ti];
+            if (pi >= 0 && pi < SEA_DOCK_MAX_PANES && dk->panes[pi].used)
+            {
+                dock_pane_t *p = &dk->panes[pi];
+                p->x = x;
+                p->y = cy;
+                p->w = n->w;
+                p->h = ch;
+                if (p->kind == SEA_PANE_PLUG && p->desc && p->inst &&
+                    (p->last_w != p->w || p->last_h != p->h) && p->w > 0 && p->h > 0)
+                {
+                    p->last_w = p->w;
+                    p->last_h = p->h;
+                    i32 wh[2];
+                    wh[0] = p->w;
+                    wh[1] = p->h;
+                    c::plug_call_cmd(p->desc, p->inst, PLUG_CMD_RESIZE, (u8 *)&wh[0]);
+                    p->dirty = true;
+                }
+            }
+        }
+        return;
+    }
+
+    i32 st = dk->split_thick;
+    if (n->kind == SEA_DOCK_SPLIT_H)
+    {
+        i32 avail = (w > st) ? (w - st) : 0;
+        i32 wa    = (i32)((f32)avail * n->ratio);
+        if (wa < 48 && avail > 96) { wa = 48; }
+        if (wa > avail - 48 && avail > 96) { wa = avail - 48; }
+        i32 wb    = avail - wa;
+        _dock_layout_node(dk, n->child_a, x, y, wa, h);
+        _dock_layout_node(dk, n->child_b, x + wa + st, y, wb, h);
+    }
+    else if (n->kind == SEA_DOCK_SPLIT_V)
+    {
+        i32 avail = (h > st) ? (h - st) : 0;
+        i32 ha    = (i32)((f32)avail * n->ratio);
+        if (ha < 48 && avail > 96) { ha = 48; }
+        if (ha > avail - 48 && avail > 96) { ha = avail - 48; }
+        i32 hb    = avail - ha;
+        _dock_layout_node(dk, n->child_a, x, y, w, ha);
+        _dock_layout_node(dk, n->child_b, x, y + ha + st, w, hb);
+    }
+}
+
+//# Recompute all dock leaf rects inside (x, y, w, h) and fire PLUG_CMD_RESIZE on size changes.
+void dock_layout(dock_t *dk, i32 x, i32 y, i32 w, i32 h)
+{
+    if (!dk || dk->root < 0)
+    {
+        return;
+    }
+    _dock_layout_node(dk, dk->root, x, y, w, h);
+}
+
+/* ---- Event Routing with Drag-Outside-Subrect Capture & Focus ---- */
+
+i32 _dock_hit_active_plug_pane(dock_t *dk, i32 mx, i32 my)
+{
+    for (i32 ni = 0; ni < SEA_DOCK_MAX_NODES; ni++)
+    {
+        dock_node_t *n = &dk->nodes[ni];
+        if (n->kind != SEA_DOCK_LEAF || n->tab_count <= 0)
+        {
+            continue;
+        }
+        i32 pi = n->tabs[n->active_tab];
+        if (pi < 0 || pi >= SEA_DOCK_MAX_PANES || !dk->panes[pi].used)
+        {
+            continue;
+        }
+        dock_pane_t *p = &dk->panes[pi];
+        if (p->kind == SEA_PANE_PLUG && ui_pt_in(mx, my, p->x, p->y, p->w, p->h))
+        {
+            return pi;
+        }
+    }
+    return -1;
+}
+
+//# Route a canvas-local event_t to splitters, focused/captured docked plugin panes.
+//# Returns true if a docked plugin or dock splitter consumed the event.
+bool dock_dispatch_event(dock_t *dk, event_t *ev)
+{
+    if (!dk || !ev)
+    {
+        return false;
+    }
+
+    /* 1. Active pointer-captured plugin drag: ALWAYS deliver move/button-up even outside subrect! */
+    if (dk->captured_pane >= 0 && dk->captured_pane < SEA_DOCK_MAX_PANES &&
+        dk->panes[dk->captured_pane].used)
+    {
+        dock_pane_t *p = &dk->panes[dk->captured_pane];
+        if (ev->type == EV_MOUSE_MOVE || ev->type == EV_MOUSE_BUTTON || ev->type == EV_MOUSE_SCROLL)
+        {
+            event_t tev;
+            plug::translate_event(&tev, ev, p->x, p->y);
+            u32 r = c::plug_call_event(p->desc, p->inst, &tev);
+            if ((r & PLUG_EV_DIRTY) != 0)    { p->dirty = true; }
+            if ((r & PLUG_EV_MODIFIED) != 0) { p->modified = true; p->dirty = true; dk->any_plug_modified = true; }
+            if (ev->type == EV_MOUSE_BUTTON && ev->payload.mouse_buttons.pressed == 0)
+            {
+                u8 bit = (u8)(1 << (ev->payload.mouse_buttons.button & 7));
+                p->cap_buttons = (u8)(p->cap_buttons & (~bit));
+                if (p->cap_buttons == 0)
+                {
+                    p->pointer_captured = false;
+                    dk->captured_pane   = -1;
+                }
+            }
+            return true;
+        }
+    }
+
+    /* 2. Mouse events inside an active docked plugin pane */
+    if (ev->type == EV_MOUSE_BUTTON || ev->type == EV_MOUSE_MOVE || ev->type == EV_MOUSE_SCROLL)
+    {
+        i32 mx = 0;
+        i32 my = 0;
+        if (ev->type == EV_MOUSE_BUTTON)
+        {
+            mx = (i32)ev->payload.mouse_buttons.x;
+            my = (i32)ev->payload.mouse_buttons.y;
+        }
+        else if (ev->type == EV_MOUSE_MOVE)
+        {
+            mx = (i32)ev->payload.mouse_move.x_abs;
+            my = (i32)ev->payload.mouse_move.y_abs;
+        }
+        else
+        {
+            /* Scroll targets focused plug pane if active */
+            if (dk->focused_pane >= 0 && dk->focused_pane < SEA_DOCK_MAX_PANES &&
+                dk->panes[dk->focused_pane].used && dk->panes[dk->focused_pane].kind == SEA_PANE_PLUG)
+            {
+                dock_pane_t *fp = &dk->panes[dk->focused_pane];
+                u32 r = c::plug_call_event(fp->desc, fp->inst, ev);
+                if ((r & PLUG_EV_DIRTY) != 0)    { fp->dirty = true; }
+                if ((r & PLUG_EV_MODIFIED) != 0) { fp->modified = true; fp->dirty = true; dk->any_plug_modified = true; }
+                return ((r & PLUG_EV_CONSUMED) != 0);
+            }
+            return false;
+        }
+
+        i32 hit_p = _dock_hit_active_plug_pane(dk, mx, my);
+        if (hit_p >= 0)
+        {
+            dock_pane_t *p = &dk->panes[hit_p];
+            if (ev->type == EV_MOUSE_BUTTON && ev->payload.mouse_buttons.pressed != 0)
+            {
+                dk->focused_pane    = hit_p;
+                dk->captured_pane   = hit_p;
+                p->pointer_captured = true;
+                p->cap_buttons      = (u8)(p->cap_buttons | (1 << (ev->payload.mouse_buttons.button & 7)));
+            }
+            event_t tev;
+            plug::translate_event(&tev, ev, p->x, p->y);
+            u32 r = c::plug_call_event(p->desc, p->inst, &tev);
+            if ((r & PLUG_EV_DIRTY) != 0)    { p->dirty = true; }
+            if ((r & PLUG_EV_MODIFIED) != 0) { p->modified = true; p->dirty = true; dk->any_plug_modified = true; }
+            return (ev->type == EV_MOUSE_BUTTON) || ((r & PLUG_EV_CONSUMED) != 0);
+        }
+        else if (ev->type == EV_MOUSE_BUTTON && ev->payload.mouse_buttons.pressed != 0)
+        {
+            /* Click landed outside any plugin pane -> unfocus plugin so viewport/editor gets keys */
+            if (dk->focused_pane >= 0 && dk->focused_pane < SEA_DOCK_MAX_PANES &&
+                dk->panes[dk->focused_pane].kind == SEA_PANE_PLUG)
+            {
+                dk->focused_pane = -1;
+            }
+        }
+        return false;
+    }
+
+    /* 3. Keyboard events route exclusively to focused docked plugin pane */
+    if ((ev->type == EV_KEY_PRESS || ev->type == EV_KEY_RELEASE) &&
+        dk->focused_pane >= 0 && dk->focused_pane < SEA_DOCK_MAX_PANES &&
+        dk->panes[dk->focused_pane].used && dk->panes[dk->focused_pane].kind == SEA_PANE_PLUG)
+    {
+        dock_pane_t *p = &dk->panes[dk->focused_pane];
+        u32 r = c::plug_call_event(p->desc, p->inst, ev);
+        if ((r & PLUG_EV_DIRTY) != 0)    { p->dirty = true; }
+        if ((r & PLUG_EV_MODIFIED) != 0) { p->modified = true; p->dirty = true; dk->any_plug_modified = true; }
+        return ((r & PLUG_EV_CONSUMED) != 0);
+    }
+
+    return false;
+}
+
+//# Tick all active docked plugin panes and pump audio for any PLUG_CAP_AUDIO panes.
+void dock_tick(dock_t *dk, u64 dt_us)
+{
+    if (!dk)
+    {
+        return;
+    }
+    for (i32 i = 0; i < SEA_DOCK_MAX_PANES; i++)
+    {
+        dock_pane_t *p = &dk->panes[i];
+        if (!p->used || p->kind != SEA_PANE_PLUG || !p->desc || !p->inst)
+        {
+            continue;
+        }
+        if (p->desc->vt.tick != (u8 *)(0))
+        {
+            u32 tr = c::plug_call_tick(p->desc, p->inst, dt_us);
+            if ((tr & PLUG_EV_DIRTY) != 0)    { p->dirty = true; }
+            if ((tr & PLUG_EV_MODIFIED) != 0) { p->modified = true; p->dirty = true; dk->any_plug_modified = true; }
+        }
+        if (p->audio_buf && p->audio_h > 0 && p->desc->vt.process_audio != (u8 *)(0))
+        {
+            for (u32 burst = 0; burst < 2; burst++)
+            {
+                i32 q = c::hda_client_queued_frames(p->audio_h);
+                if (q < 0 || q >= 2048)
+                {
+                    break;
+                }
+                c::memset((u8 *)p->audio_buf, 0, 512 * 4);
+                c::plug_call_audio(p->desc, p->inst, p->audio_buf, 512, 48000);
+                if (c::hda_client_write(p->audio_h, (u8 *)p->audio_buf, 512 * 4) <= 0)
+                {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+//# Broadcast PLUG_CMD_SAVE to every modified docked plugin pane; returns number of saved panes.
+u32 dock_save_all_plugs(dock_t *dk)
+{
+    if (!dk)
+    {
+        return 0;
+    }
+    u32 saved = 0;
+    for (i32 i = 0; i < SEA_DOCK_MAX_PANES; i++)
+    {
+        dock_pane_t *p = &dk->panes[i];
+        if (p->used && p->kind == SEA_PANE_PLUG && p->desc && p->inst && p->desc->vt.cmd != (u8 *)(0))
+        {
+            bool is_dirty = p->modified || (c::plug_call_cmd(p->desc, p->inst, PLUG_CMD_IS_DIRTY, (u8 *)(0)) > 0);
+            if (is_dirty && c::plug_call_cmd(p->desc, p->inst, PLUG_CMD_SAVE, (u8 *)(0)) == 0)
+            {
+                p->modified = false;
+                saved++;
+            }
+        }
+    }
+    dk->any_plug_modified = false;
+    return saved;
+}
+
+//# Broadcast PLUG_CMD_RELOAD_DATA to all docked plugin panes (e.g. after project/world reload).
+void dock_broadcast_cmd(dock_t *dk, u32 op, u8 *arg = (u8 *)(0))
+{
+    if (!dk)
+    {
+        return;
+    }
+    for (i32 i = 0; i < SEA_DOCK_MAX_PANES; i++)
+    {
+        dock_pane_t *p = &dk->panes[i];
+        if (p->used && p->kind == SEA_PANE_PLUG && p->desc && p->inst && p->desc->vt.cmd != (u8 *)(0))
+        {
+            c::plug_call_cmd(p->desc, p->inst, op, arg);
+            p->dirty = true;
+        }
+    }
+}
+
+//# Render dock splitters, leaf tab bars (handling tab clicks & [x] close), and active docked plugin sub-canvases.
+void dock_render_and_handle(dock_t *dk, ui_ctx_t *ui)
+{
+    if (!dk || !ui || !ui->cv)
+    {
+        return;
+    }
+    canvas_t *cv = ui->cv;
+
+    /* 1. Draw & handle splitters */
+    for (i32 ni = 0; ni < SEA_DOCK_MAX_NODES; ni++)
+    {
+        dock_node_t *n = &dk->nodes[ni];
+        if (n->kind != SEA_DOCK_SPLIT_H && n->kind != SEA_DOCK_SPLIT_V)
+        {
+            continue;
+        }
+        i32 st = dk->split_thick;
+        if (n->kind == SEA_DOCK_SPLIT_H && n->w > st)
+        {
+            i32 avail = n->w - st;
+            i32 pos   = (i32)((f32)avail * n->ratio);
+            i32 sx    = n->x + pos;
+            if (ui_splitter(ui, 0xD0C00000 + (u32)ni, sx, n->y, st, n->h, true, &pos, 48, avail - 48))
+            {
+                n->ratio = clamp_f32((f32)pos / (f32)avail, 0.1f, 0.9f);
+            }
+        }
+        else if (n->kind == SEA_DOCK_SPLIT_V && n->h > st)
+        {
+            i32 avail = n->h - st;
+            i32 pos   = (i32)((f32)avail * n->ratio);
+            i32 sy    = n->y + pos;
+            if (ui_splitter(ui, 0xD0C00000 + (u32)ni, n->x, sy, n->w, st, false, &pos, 48, avail - 48))
+            {
+                n->ratio = clamp_f32((f32)pos / (f32)avail, 0.1f, 0.9f);
+            }
+        }
+    }
+
+    /* 2. Draw leaf tab bars & active docked plugin panes clipped strictly to their content rect */
+    for (i32 ni = 0; ni < SEA_DOCK_MAX_NODES; ni++)
+    {
+        dock_node_t *n = &dk->nodes[ni];
+        if (n->kind != SEA_DOCK_LEAF || n->tab_count <= 0 || n->w <= 4 || n->h <= 4)
+        {
+            continue;
+        }
+        bool show_tabs = (n->tab_count > 1 || (n->tab_count == 1 && dk->panes[n->tabs[0]].kind == SEA_PANE_PLUG));
+        if (show_tabs)
+        {
+            c::canvas_fill_rect((u8 *)cv, (u32)n->x, (u32)n->y, (u32)n->w, (u32)dk->tab_bar_h, SEA_UI_COL_HEADER);
+            c::canvas_hline((u8 *)cv, (u32)n->x, (u32)(n->y + dk->tab_bar_h - 1), (u32)n->w, SEA_UI_COL_BORDER);
+            i32 tx = n->x + 2;
+            for (i32 ti = 0; ti < n->tab_count; ti++)
+            {
+                i32 pi = n->tabs[ti];
+                if (pi < 0 || pi >= SEA_DOCK_MAX_PANES || !dk->panes[pi].used)
+                {
+                    continue;
+                }
+                dock_pane_t *p = &dk->panes[pi];
+                bool is_act = (ti == n->active_tab);
+                bool is_foc = (pi == dk->focused_pane);
+                u8 tlbl[56];
+                c::snprintf(&tlbl[0], 56, "%s%s", &p->title[0], p->modified ? "*" : "");
+                i32 tw = ((i32)c::strlen(&tlbl[0]) + 2) * ui->gw + (p->closable ? (ui->gw + 8) : 0);
+                if (tx + tw > n->x + n->w - 2)
+                {
+                    tw = (n->x + n->w - 2) - tx;
+                }
+                if (tw < 24)
+                {
+                    break;
+                }
+                u32 tbg = is_act ? (is_foc ? SEA_UI_COL_ACT : SEA_UI_COL_SEL) : SEA_UI_COL_BTN;
+                c::canvas_fill_rect((u8 *)cv, (u32)tx, (u32)(n->y + 1), (u32)tw, (u32)(dk->tab_bar_h - 2), tbg);
+                c::canvas_rect((u8 *)cv, (u32)tx, (u32)(n->y + 1), (u32)tw, (u32)(dk->tab_bar_h - 2), SEA_UI_COL_BORDER);
+                i32 close_w = p->closable ? (ui->gw + 6) : 0;
+                ui_text_clip(cv, tx + 4, n->y + (dk->tab_bar_h - ui->gh) / 2, tw - close_w - 6,
+                             &tlbl[0], is_act ? 0xFFFFFFFF : SEA_UI_COL_TEXT_DIM, tbg, ui->gw);
+
+                if (p->closable && tw > close_w + 8)
+                {
+                    i32 cx = tx + tw - close_w;
+                    ui_text_clip(cv, cx + 2, n->y + (dk->tab_bar_h - ui->gh) / 2, close_w, "x", 0xFFFF8888, tbg, ui->gw);
+                    if (ui->lmb_pressed && !ui->consumed &&
+                        ui_pt_in(ui->click_x, ui->click_y, cx, n->y + 1, close_w, dk->tab_bar_h - 2))
+                    {
+                        ui->consumed = true;
+                        dock_close_pane(dk, pi);
+                        break;
+                    }
+                }
+                if (ui->lmb_pressed && !ui->consumed &&
+                    ui_pt_in(ui->click_x, ui->click_y, tx, n->y + 1, tw - close_w, dk->tab_bar_h - 2))
+                {
+                    ui->consumed     = true;
+                    n->active_tab    = ti;
+                    dk->focused_pane = pi;
+                    p->dirty         = true;
+                }
+                tx = tx + tw + 2;
+            }
+        }
+
+        if (n->tab_count > 0 && n->active_tab >= 0 && n->active_tab < n->tab_count)
+        {
+            i32 pi = n->tabs[n->active_tab];
+            dock_pane_t *p = &dk->panes[pi];
+            if (p->used && p->kind == SEA_PANE_PLUG && p->desc && p->inst && p->w > 8 && p->h > 8)
+            {
+                canvas_t sub;
+                i32 ox = 0;
+                i32 oy = 0;
+                if (c::canvas_subview_clipped((u8 *)&sub, (u8 *)cv,
+                                              p->x, p->y, p->w, p->h,
+                                              0, 0, (i32)cv->w, (i32)cv->h, &ox, &oy))
+                {
+                    c::plug_call_render(p->desc, p->inst, &sub);
+                    p->dirty = false;
+                }
+            }
+        }
+    }
+}
+
+} // namespace sea
+
+#endif

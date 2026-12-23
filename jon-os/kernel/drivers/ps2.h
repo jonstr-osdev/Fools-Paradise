@@ -29,6 +29,7 @@
 
 #define MOUSE_CMD_SET_SCALING_1_1   0xE6
 #define MOUSE_CMD_SET_RESOLUTION    0xE8
+#define MOUSE_CMD_STATUS_REQUEST    0xE9
 #define MOUSE_CMD_GET_DEVICE_ID     0xF2
 #define MOUSE_CMD_SET_SAMPLE_RATE   0xF3
 #define MOUSE_CMD_ENABLE_REPORTING  0xF4
@@ -38,6 +39,41 @@
 
 #define MOUSE_RESP_ACK              0xFA
 #define MOUSE_RESP_BAT_OK           0xAA
+
+/* ---- Synaptics PS/2 touchpad protocol ---- */
+
+#define SYN_QUE_IDENTIFY            0x00
+#define SYN_QUE_MODES               0x01
+#define SYN_QUE_CAPABILITIES        0x02
+#define SYN_QUE_MODEL               0x03
+#define SYN_QUE_RESOLUTION          0x08
+#define SYN_QUE_EXT_CAPAB           0x09
+#define SYN_QUE_EXT_CAPAB_0C        0x0C
+#define SYN_QUE_EXT_MAX_COORDS      0x0D
+#define SYN_QUE_EXT_MIN_COORDS      0x0F
+#define SYN_QUE_MEXT_CAPAB_10       0x10
+
+#define SYN_PS_SET_MODE2            0x14
+#define SYN_PS_CLIENT_CMD           0x28
+
+#define SYN_BIT_ABSOLUTE_MODE       0x80
+#define SYN_BIT_HIGH_RATE           0x40
+#define SYN_BIT_DISABLE_GESTURE     0x04
+#define SYN_BIT_W_MODE              0x01
+
+#define SYN_ID_MAGIC                0x47
+#define SYN_MODEL_NEWABS_BIT        (1u << 7)
+#define SYN_CAP_EXTENDED_BIT        (1u << 23)
+#define SYN_CAP_MIDDLE_BTN_BIT      (1u << 18)
+#define SYN_CAP_PASS_THROUGH_BIT    (1u << 7)
+#define SYN_CAP_MULTIFINGER_BIT     (1u << 1)
+#define SYN_CAP_PALMDETECT_BIT      (1u << 0)
+#define SYN_CAP_CLICKPAD_BIT        (1u << 20)
+#define SYN_CAP_ADV_GESTURE_BIT     (1u << 19)
+#define SYN_CAP_MAX_DIM_BIT         (1u << 17)
+#define SYN_CAP_MIN_DIM_BIT         (1u << 13)
+#define SYN_CAP_IMAGE_SENSOR_BIT    (1u << 11)
+#define SYN_CAP_EXT_BTN_STICK_BIT   (1u << 16)
 
 /* ---- PS/2 mouse protocol bits ---- */
 

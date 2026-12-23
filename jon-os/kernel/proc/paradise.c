@@ -12488,3 +12488,1254 @@ bool doc_append(doc_buffer_t *buf, const char *line)
 {
     return doc_insert_line_at(0, buf, buf->line_count - 1, line);
 }
+
+/* ==================================================================== */
+/* Built-In C Plug: "code_editor" (reuses Paradise's doc_buffer_t core) */
+/* ==================================================================== */
+
+typedef struct {
+    doc_buffer_t *buf;
+    plug_host_t   host;
+    bool          has_host;
+    jit_module_t *jit_mod;
+    hash_table_t *ac_ht;
+    bool          read_only;
+    bool          mouse_dragging;
+    u8            find_active;      /* 0=off, 1=find, 2=replace */
+    u8            find_focus;       /* 0=find, 1=replace */
+    char          find_text[FIND_MAX_LEN];
+    u32           find_text_len;
+    char          replace_text[FIND_MAX_LEN];
+    u32           replace_text_len;
+    u32           find_match_row;
+    u32           find_match_col;
+    bool          find_has_match;
+    u8            ac_active;
+    u8            ac_count;
+    u8            ac_selected;
+    u8            ac_plen;
+    u32           ac_row;
+    u32           ac_col;
+    hash_entry_t *ac_matches[32];
+    char          status_msg[128];
+    u32           last_w;
+    u32           last_h;
+} code_ed_inst_t;
+
+static void _ced_load_text(doc_buffer_t *buf, const char *text)
+{
+    if (!buf || !text)
+    {
+        return;
+    }
+    for (u32 i = 0; i < buf->line_count; i++)
+    {
+        ed_line_destroy(buf->lines[i]);
+    }
+    buf->line_count = 0;
+
+    const char *p = text;
+    for (;;)
+    {
+        const char *start = p;
+        while (*p && *p != '\n' && *p != '\r')
+        {
+            p++;
+        }
+        u32 len = (u32)(p - start);
+        _doc_ensure_lines_cap(buf, buf->line_count + 1);
+        ed_line_t *ln = ed_line_create(len + 16);
+        if (ln)
+        {
+            if (len > 0)
+            {
+                memcpy(ln->text, start, len);
+                ln->len = len;
+            }
+            ln->text[len] = '\0';
+            buf->lines[buf->line_count++] = ln;
+        }
+        if (*p == '\r' && p[1] == '\n')
+        {
+            p += 2;
+        }
+        else if (*p == '\n' || *p == '\r')
+        {
+            p++;
+        }
+        else
+        {
+            break;
+        }
+    }
+
+    if (buf->line_count == 0)
+    {
+        _doc_append_blank_line(buf);
+    }
+    buf->cursor_row = 0;
+    buf->cursor_col = 0;
+    buf->scroll_top = 0;
+    buf->modified = 0;
+    buf->sel_active = 0;
+}
+
+static u32 _ced_vis_rows(const code_ed_inst_t *ed, u32 canvas_h)
+{
+    u32 ch = FONT_CELL_H ? FONT_CELL_H : 16;
+    u32 total = canvas_h / ch;
+    u32 reserve = 1u + (ed->find_active ? 1u : 0u);
+    if (total <= reserve)
+    {
+        return 1u;
+    }
+    return total - reserve;
+}
+
+static void _ced_goto_line(code_ed_inst_t *ed, u32 line_1based)
+{
+    if (!ed || !ed->buf || ed->buf->line_count == 0)
+    {
+        return;
+    }
+    u32 target = (line_1based > 0u) ? (line_1based - 1u) : 0u;
+    if (target >= ed->buf->line_count)
+    {
+        target = ed->buf->line_count - 1u;
+    }
+    ed->buf->cursor_row = target;
+    ed->buf->cursor_col = 0u;
+    ed->buf->sel_active = 0;
+    u32 vr = _ced_vis_rows(ed, ed->last_h ? ed->last_h : 400u);
+    if (target >= vr / 2u)
+    {
+        ed->buf->scroll_top = target - vr / 2u;
+    }
+    else
+    {
+        ed->buf->scroll_top = 0u;
+    }
+}
+
+static bool _ced_find_next(code_ed_inst_t *ed, bool from_next_col)
+{
+    if (!ed || !ed->buf || ed->find_text_len == 0)
+    {
+        if (ed)
+        {
+            ed->find_has_match = false;
+        }
+        return false;
+    }
+    doc_buffer_t *buf = ed->buf;
+    u32 start_r = buf->cursor_row;
+    u32 start_c = buf->cursor_col + (from_next_col ? 1u : 0u);
+
+    for (u32 pass = 0; pass < 2; pass++)
+    {
+        u32 r0 = (pass == 0) ? start_r : 0u;
+        u32 r1 = (pass == 0) ? buf->line_count : (start_r + 1u);
+        if (r1 > buf->line_count)
+        {
+            r1 = buf->line_count;
+        }
+        for (u32 r = r0; r < r1; r++)
+        {
+            ed_line_t *ln = buf->lines[r];
+            u32 c0 = (pass == 0 && r == start_r) ? start_c : 0u;
+            if (c0 + ed->find_text_len <= ln->len)
+            {
+                i32 hit = _str_find_ci(ln->text, ln->len, ed->find_text, ed->find_text_len, c0);
+                if (hit >= 0)
+                {
+                    ed->find_match_row = r;
+                    ed->find_match_col = (u32)hit;
+                    ed->find_has_match = true;
+                    buf->cursor_row = r;
+                    buf->cursor_col = (u32)hit;
+                    doc_scroll_ensure_visible(buf, _ced_vis_rows(ed, ed->last_h ? ed->last_h : 400u));
+                    return true;
+                }
+            }
+        }
+    }
+    ed->find_has_match = false;
+    snprintf(ed->status_msg, sizeof(ed->status_msg), "Not found: %s", ed->find_text);
+    return false;
+}
+
+static void _ced_ac_trigger(code_ed_inst_t *ed)
+{
+    if (!ed || !ed->buf || ed->read_only)
+    {
+        return;
+    }
+    doc_buffer_t *buf = ed->buf;
+    ed_line_t *ln = buf->lines[buf->cursor_row];
+    u32 end = (buf->cursor_col <= ln->len) ? buf->cursor_col : ln->len;
+    u32 start = end;
+    while (start > 0 && _is_ident_char(ln->text[start - 1]))
+    {
+        start--;
+    }
+    if (start == end)
+    {
+        return;
+    }
+
+    char prefix[64];
+    u32 plen = end - start;
+    if (plen >= sizeof(prefix))
+    {
+        plen = sizeof(prefix) - 1;
+    }
+    memcpy(prefix, &ln->text[start], plen);
+    prefix[plen] = '\0';
+
+    hash_table_t *ht = ed->jit_mod ? jit_module_get_ht(ed->jit_mod) : (0);
+    if (!ht)
+    {
+        ht = ed->ac_ht ? ed->ac_ht : lang_get_task_ht();
+    }
+    if (!ht)
+    {
+        return;
+    }
+
+    hash_entry_t *matches[32];
+    int n = hash_prefix_match(ht, prefix, matches, 32);
+    if (n <= 0)
+    {
+        return;
+    }
+    if (n == 1)
+    {
+        const char *rep = matches[0]->str;
+        u32 rlen = (u32)strlen(rep);
+        if (end > start)
+        {
+            _undo_record(buf, UNDO_DELETE_TEXT, buf->cursor_row, start,
+                         buf->cursor_row, end, &ln->text[start], end - start);
+            _undo_delete_raw(buf, buf->cursor_row, start, end - start);
+        }
+        _undo_record(buf, UNDO_INSERT_TEXT, buf->cursor_row, start,
+                     buf->cursor_row, start, rep, rlen);
+        _undo_insert_raw(buf, buf->cursor_row, start, rep, rlen);
+        buf->cursor_col = start + rlen;
+        buf->modified = 1;
+        return;
+    }
+
+    ed->ac_active = 1;
+    ed->ac_count = (u8)n;
+    ed->ac_selected = 0;
+    ed->ac_row = buf->cursor_row;
+    ed->ac_col = start;
+    ed->ac_plen = (u8)plen;
+    for (int i = 0; i < n; i++)
+    {
+        ed->ac_matches[i] = matches[i];
+    }
+}
+
+static void _ced_ac_commit(code_ed_inst_t *ed)
+{
+    if (!ed || !ed->ac_active || ed->ac_selected >= ed->ac_count)
+    {
+        return;
+    }
+    doc_buffer_t *buf = ed->buf;
+    ed_line_t *ln = buf->lines[ed->ac_row];
+    const char *rep = ed->ac_matches[ed->ac_selected]->str;
+    u32 rlen = (u32)strlen(rep);
+    if (ed->ac_plen > 0 && ed->ac_col + ed->ac_plen <= ln->len)
+    {
+        _undo_record(buf, UNDO_DELETE_TEXT, ed->ac_row, ed->ac_col,
+                     buf->cursor_row, buf->cursor_col, &ln->text[ed->ac_col], ed->ac_plen);
+        _undo_delete_raw(buf, ed->ac_row, ed->ac_col, ed->ac_plen);
+    }
+    _undo_record(buf, UNDO_INSERT_TEXT, ed->ac_row, ed->ac_col,
+                 ed->ac_row, ed->ac_col, rep, rlen);
+    _undo_insert_raw(buf, ed->ac_row, ed->ac_col, rep, rlen);
+    buf->cursor_row = ed->ac_row;
+    buf->cursor_col = ed->ac_col + rlen;
+    buf->modified = 1;
+    ed->ac_active = 0;
+}
+
+static i32 _ced_save(code_ed_inst_t *ed)
+{
+    if (!ed || !ed->buf || !ed->buf->filename[0])
+    {
+        if (ed)
+        {
+            snprintf(ed->status_msg, sizeof(ed->status_msg), "No file path bound");
+        }
+        return -1;
+    }
+    char target_path[256];
+    strncpy(target_path, ed->buf->filename, sizeof(target_path) - 1);
+    target_path[sizeof(target_path) - 1] = '\0';
+    u32 exp_mount = ed->buf->mount_id ? ed->buf->mount_id : fpfs_mount_generation();
+    u32 exp_lba = ed->buf->file_lba;
+    if (exp_lba == 0u)
+    {
+        ed->buf->filename[0] = '\0';
+    }
+    int rc = doc_save_fpfs(ed->buf, target_path, exp_mount, exp_lba);
+    if (rc == 0)
+    {
+        snprintf(ed->status_msg, sizeof(ed->status_msg), "Saved %s", ed->buf->filename);
+        if (ed->has_host)
+        {
+            plug_host_change(&ed->host);
+        }
+        return 0;
+    }
+    if (!ed->buf->filename[0])
+    {
+        strncpy(ed->buf->filename, target_path, sizeof(ed->buf->filename) - 1);
+        ed->buf->filename[sizeof(ed->buf->filename) - 1] = '\0';
+    }
+    snprintf(ed->status_msg, sizeof(ed->status_msg), "Save failed (%d)", rc);
+    return -1;
+}
+
+static i32 _ced_hotpatch(code_ed_inst_t *ed, jit_module_t *mod_override)
+{
+    if (!ed || !ed->buf || ed->buf->line_count == 0)
+    {
+        return -1;
+    }
+    jit_module_t *mod = mod_override ? mod_override : ed->jit_mod;
+    if (!mod)
+    {
+        snprintf(ed->status_msg, sizeof(ed->status_msg),
+                 "Hot-patch: no active jit_module bound");
+        return -1;
+    }
+
+    u32 fn_start_row = 0;
+    u32 fn_end_row = 0;
+    u32 fn_end_col = 0;
+    bool in_ns = false;
+    char ns_name[NAMESPACE_MAX_LEN];
+    u32 ns_open_row = 0;
+    u32 ns_open_col = 0;
+
+    if (!_hotpatch_find_item(ed->buf, ed->buf->cursor_row,
+                             &fn_start_row, &fn_end_row, &fn_end_col,
+                             &in_ns, ns_name, sizeof(ns_name),
+                             &ns_open_row, &ns_open_col))
+    {
+        snprintf(ed->status_msg, sizeof(ed->status_msg),
+                 "Hot-patch: cursor not inside a function");
+        return -1;
+    }
+
+    char *slice = _hotpatch_build_slice(ed->buf, fn_start_row, fn_end_row, fn_end_col,
+                                        in_ns, ns_name, ns_open_row, ns_open_col);
+    if (!slice)
+    {
+        snprintf(ed->status_msg, sizeof(ed->status_msg), "Hot-patch: out of memory");
+        return -1;
+    }
+
+    u32 start_line = in_ns ? fn_start_row : (fn_start_row + 1u);
+    const char *fname = ed->buf->filename[0] ? ed->buf->filename : "<code_editor>";
+    i32 rc = jit_module_hotpatch(mod, slice, fname, start_line);
+    free(slice);
+
+    if (rc == 0)
+    {
+        snprintf(ed->status_msg, sizeof(ed->status_msg), "Hot-patched OK (line %u)", start_line);
+        if (ed->has_host)
+        {
+            plug_host_change(&ed->host);
+        }
+        return 0;
+    }
+
+    const char *err = jit_module_last_error(mod);
+    snprintf(ed->status_msg, sizeof(ed->status_msg), "Hot-patch err: %s",
+             (err && err[0]) ? err : "compile failed");
+    return -1;
+}
+
+static void *_code_ed_open(void *target, uint32_t kind, plug_host_t *host, const plug_cfg_t *cfg)
+{
+    code_ed_inst_t *ed = (code_ed_inst_t *)calloc(1, sizeof(code_ed_inst_t));
+    if (!ed)
+    {
+        return (0);
+    }
+    ed->buf = doc_buffer_create();
+    if (!ed->buf)
+    {
+        free(ed);
+        return (0);
+    }
+
+    if (host)
+    {
+        ed->host = *host;
+        ed->has_host = true;
+    }
+    if (cfg && (cfg->flags & PLUG_F_READONLY))
+    {
+        ed->read_only = true;
+    }
+
+    u32 initial_line = 0;
+    if (cfg && cfg->ext_magic == PLUG_EXT_CODE_CTX && cfg->ext)
+    {
+        const plug_code_ctx_t *ctx = (const plug_code_ctx_t *)cfg->ext;
+        ed->jit_mod = (jit_module_t *)ctx->jit_mod;
+        ed->ac_ht = (hash_table_t *)ctx->ht_override;
+        initial_line = ctx->initial_line;
+        if (ctx->flags & 1u)
+        {
+            ed->read_only = true;
+        }
+    }
+    if (cfg && cfg->args)
+    {
+        char vbuf[32];
+        if (plug_arg_str(cfg->args, "line", vbuf, sizeof(vbuf)))
+        {
+            u32 ln = 0;
+            for (u32 i = 0; vbuf[i] >= '0' && vbuf[i] <= '9'; i++)
+            {
+                ln = ln * 10u + (u32)(vbuf[i] - '0');
+            }
+            if (ln > 0u)
+            {
+                initial_line = ln;
+            }
+        }
+        if (plug_arg_str(cfg->args, "readonly", vbuf, sizeof(vbuf)) && vbuf[0] == '1')
+        {
+            ed->read_only = true;
+        }
+    }
+
+    if (kind == PLUG_ASSET_PATH && target && ((const char *)target)[0])
+    {
+        const char *path = (const char *)target;
+        if (!doc_load_fpfs(ed->buf, path))
+        {
+            strncpy(ed->buf->filename, path, sizeof(ed->buf->filename) - 1);
+            ed->buf->filename[sizeof(ed->buf->filename) - 1] = '\0';
+            snprintf(ed->status_msg, sizeof(ed->status_msg), "New file: %s", path);
+        }
+    }
+    else if (kind == PLUG_ASSET_TEXT && target)
+    {
+        _ced_load_text(ed->buf, (const char *)target);
+    }
+
+    if (initial_line > 0u)
+    {
+        _ced_goto_line(ed, initial_line);
+    }
+
+    return ed;
+}
+
+static void _code_ed_close(void *inst)
+{
+    code_ed_inst_t *ed = (code_ed_inst_t *)inst;
+    if (!ed)
+    {
+        return;
+    }
+    if (ed->buf)
+    {
+        doc_buffer_destroy(ed->buf);
+        ed->buf = (0);
+    }
+    free(ed);
+}
+
+static void _code_ed_render(void *inst, canvas_t *sub)
+{
+    code_ed_inst_t *ed = (code_ed_inst_t *)inst;
+    if (!ed || !ed->buf || !sub)
+    {
+        return;
+    }
+    ed->last_w = sub->w;
+    ed->last_h = sub->h;
+
+    doc_buffer_t *buf = ed->buf;
+    u32 ch = FONT_CELL_H ? FONT_CELL_H : 16;
+    u32 cw = FONT_CELL_W ? FONT_CELL_W : 8;
+    u32 total_rows = (u32)(sub->h / ch);
+    u32 vis_cols = (u32)(sub->w / cw);
+    if (total_rows == 0 || vis_cols == 0)
+    {
+        return;
+    }
+    u32 vis_rows = _ced_vis_rows(ed, sub->h);
+    u32 text_cols = (vis_cols > GUTTER_COLS) ? (vis_cols - GUTTER_COLS) : 0u;
+
+    canvas_clear(sub, 0xFF14171F);
+
+    u32 sel_sr = 0, sel_sc = 0, sel_er = 0, sel_ec = 0;
+    if (buf->sel_active)
+    {
+        doc_sel_get_range(buf, &sel_sr, &sel_sc, &sel_er, &sel_ec);
+    }
+
+    for (u32 rel = 0; rel < vis_rows; rel++)
+    {
+        u32 doc_row = buf->scroll_top + rel;
+        if (doc_row >= buf->line_count)
+        {
+            break;
+        }
+        ed_line_t *ln = buf->lines[doc_row];
+        _gutter_draw_num(sub, rel, 0, doc_row + 1u, 0xFF606A80, 0xFF14171F);
+
+        u8 fg_stack[512];
+        u8 *fg_buf = (ln->len > sizeof(fg_stack)) ? (u8 *)malloc(ln->len) : fg_stack;
+        if (fg_buf)
+        {
+            _editor_highlight_line(ln, fg_buf);
+        }
+
+        for (u32 col = 0; col < text_cols && col < ln->len; col++)
+        {
+            color_t fg = _fg_to_rgb(fg_buf ? fg_buf[col] : SYN_DEFAULT);
+            color_t bg = 0xFF14171F;
+            bool in_sel = false;
+            if (buf->sel_active)
+            {
+                if (doc_row > sel_sr && doc_row < sel_er)
+                {
+                    in_sel = true;
+                }
+                else if (doc_row == sel_sr && doc_row == sel_er)
+                {
+                    in_sel = (col >= sel_sc && col < sel_ec);
+                }
+                else if (doc_row == sel_sr)
+                {
+                    in_sel = (col >= sel_sc);
+                }
+                else if (doc_row == sel_er)
+                {
+                    in_sel = (col < sel_ec);
+                }
+            }
+            bool is_match = (ed->find_active && ed->find_has_match &&
+                             doc_row == ed->find_match_row &&
+                             col >= ed->find_match_col &&
+                             col < ed->find_match_col + ed->find_text_len);
+            if (in_sel)
+            {
+                canvas_glyph(sub, col + GUTTER_COLS, rel, (u8)ln->text[col], 0xFFFFFFFF, 0xFF2B4C7E);
+            }
+            else if (is_match)
+            {
+                canvas_glyph(sub, col + GUTTER_COLS, rel, (u8)ln->text[col], 0xFF111111, 0xFFFFAA33);
+            }
+            else
+            {
+                canvas_glyph(sub, col + GUTTER_COLS, rel, (u8)ln->text[col], fg, bg);
+            }
+        }
+        if (fg_buf && fg_buf != fg_stack)
+        {
+            free(fg_buf);
+        }
+
+        if (doc_row == buf->cursor_row && buf->cursor_col < text_cols)
+        {
+            u8 cur_ch = (buf->cursor_col < ln->len) ? (u8)ln->text[buf->cursor_col] : (u8)' ';
+            canvas_glyph(sub, buf->cursor_col + GUTTER_COLS, rel, cur_ch, COL_BLACK, COL_WHITE);
+        }
+    }
+
+    /* Autocomplete popup overlay */
+    if (ed->ac_active && ed->ac_count > 0 && ed->ac_row >= buf->scroll_top &&
+        ed->ac_row < buf->scroll_top + vis_rows)
+    {
+        u32 show = (ed->ac_count > 8) ? 8u : (u32)ed->ac_count;
+        u32 px_row = (ed->ac_row - buf->scroll_top) + 1u;
+        if (px_row + show > vis_rows && (ed->ac_row - buf->scroll_top) >= show)
+        {
+            px_row = (ed->ac_row - buf->scroll_top) - show;
+        }
+        u32 px_col = ed->ac_col + GUTTER_COLS;
+        if (px_col + 28u > vis_cols && vis_cols > 28u)
+        {
+            px_col = vis_cols - 28u;
+        }
+        for (u32 i = 0; i < show && px_row + i < vis_rows; i++)
+        {
+            color_t abg = (i == ed->ac_selected) ? 0xFF2E5C9A : 0xFF222836;
+            color_t afg = (i == ed->ac_selected) ? 0xFFFFFFFF : 0xFFD0D8E8;
+            const char *nm = ed->ac_matches[i]->str ? ed->ac_matches[i]->str : "";
+            for (u32 c = 0; c < 28u && px_col + c < vis_cols; c++)
+            {
+                u8 g = (c < strlen(nm)) ? (u8)nm[c] : (u8)' ';
+                canvas_glyph(sub, px_col + c, px_row + i, g, afg, abg);
+            }
+        }
+    }
+
+    /* Find/replace bar */
+    if (ed->find_active && total_rows >= 2u)
+    {
+        u32 frow = total_rows - 2u;
+        color_t fbg = 0xFF242B3D;
+        for (u32 c = 0; c < vis_cols; c++)
+        {
+            canvas_glyph(sub, c, frow, ' ', 0xFFD8E0EE, fbg);
+        }
+        u32 col = 1u;
+        _bar_emit(sub, &col, vis_cols, frow,
+                  (ed->find_focus == 0) ? "[Find]: " : " Find : ",
+                  0xFF88CCFF, fbg);
+        _bar_emit(sub, &col, vis_cols, frow, ed->find_text, 0xFFFFFFFF, fbg);
+        if (ed->find_active == 2)
+        {
+            col += 2u;
+            _bar_emit(sub, &col, vis_cols, frow,
+                      (ed->find_focus == 1) ? "[Repl]: " : " Repl : ",
+                      0xFFFFCC66, fbg);
+            _bar_emit(sub, &col, vis_cols, frow, ed->replace_text, 0xFFFFFFFF, fbg);
+        }
+    }
+
+    /* Status bar */
+    u32 bar_row = total_rows - 1u;
+    color_t bar_bg = 0xFF1E2332;
+    color_t bar_fg = 0xFFCCD4E0;
+    color_t acc_fg = 0xFF88BBFF;
+    for (u32 c = 0; c < vis_cols; c++)
+    {
+        canvas_glyph(sub, c, bar_row, ' ', bar_fg, bar_bg);
+    }
+    u32 col = 1u;
+    const char *fname = buf->filename[0] ? buf->filename : "[buffer]";
+    _bar_emit(sub, &col, vis_cols, bar_row, fname, bar_fg, bar_bg);
+    if (buf->modified && col + 2u < vis_cols)
+    {
+        _bar_emit(sub, &col, vis_cols, bar_row, " *", 0xFFFF8888, bar_bg);
+    }
+    col += 2u;
+    char pos_str[32];
+    snprintf(pos_str, sizeof(pos_str), "Ln %u, Col %u",
+             buf->cursor_row + 1u, buf->cursor_col + 1u);
+    _bar_emit(sub, &col, vis_cols, bar_row, pos_str, acc_fg, bar_bg);
+    col += 2u;
+    const char *msg = ed->status_msg[0]
+                    ? ed->status_msg
+                    : (ed->jit_mod ? "^S Save | ^Enter HotPatch | ^Space AC | ^F Find"
+                                   : "^S Save | ^Space AC | ^F Find");
+    _bar_emit(sub, &col, vis_cols, bar_row, msg,
+              ed->status_msg[0] ? 0xFF88EEAA : 0xFF7A859C, bar_bg);
+}
+
+static uint32_t _code_ed_event(void *inst, event_t *ev)
+{
+    code_ed_inst_t *ed = (code_ed_inst_t *)inst;
+    if (!ed || !ed->buf || !ev)
+    {
+        return PLUG_EV_NONE;
+    }
+
+    doc_buffer_t *buf = ed->buf;
+    u32 vis_rows = _ced_vis_rows(ed, ed->last_h ? ed->last_h : 400u);
+
+    if (ev->type == EV_MOUSE_SCROLL)
+    {
+        i32 dy = (i32)ev->mouse_scroll.delta;
+        if (dy > 0)
+        {
+            buf->scroll_top = (buf->scroll_top >= 3u) ? (buf->scroll_top - 3u) : 0u;
+        }
+        else if (dy < 0 && buf->line_count > 1u)
+        {
+            buf->scroll_top += 3u;
+            if (buf->scroll_top >= buf->line_count)
+            {
+                buf->scroll_top = buf->line_count - 1u;
+            }
+        }
+        return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+    }
+
+    if (ev->type == EV_MOUSE_BUTTON)
+    {
+        u32 cw = FONT_CELL_W ? FONT_CELL_W : 8;
+        u32 ch = FONT_CELL_H ? FONT_CELL_H : 16;
+        if (ev->mouse_button.pressed && ev->mouse_button.button == 0)
+        {
+            i32 mx = (i32)ev->mouse_button.x;
+            i32 my = (i32)ev->mouse_button.y;
+            if (mx >= 0 && my >= 0)
+            {
+                u32 gr = (u32)my / ch;
+                u32 gc = (u32)mx / cw;
+                if (gr < vis_rows)
+                {
+                    u32 row = buf->scroll_top + gr;
+                    if (row >= buf->line_count)
+                    {
+                        row = buf->line_count - 1u;
+                    }
+                    u32 col = (gc > GUTTER_COLS) ? (gc - GUTTER_COLS) : 0u;
+                    if (col > buf->lines[row]->len)
+                    {
+                        col = buf->lines[row]->len;
+                    }
+                    doc_sel_clear(buf);
+                    buf->cursor_row = row;
+                    buf->cursor_col = col;
+                    doc_sel_start(buf);
+                    ed->mouse_dragging = true;
+                    ed->ac_active = 0;
+                    return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+                }
+            }
+        }
+        else if (!ev->mouse_button.pressed && ed->mouse_dragging)
+        {
+            ed->mouse_dragging = false;
+            if (buf->sel_anchor_row == buf->cursor_row &&
+                buf->sel_anchor_col == buf->cursor_col)
+            {
+                doc_sel_clear(buf);
+            }
+            return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+        }
+        return PLUG_EV_NONE;
+    }
+
+    if (ev->type == EV_MOUSE_MOVE && ed->mouse_dragging)
+    {
+        u32 cw = FONT_CELL_W ? FONT_CELL_W : 8;
+        u32 ch = FONT_CELL_H ? FONT_CELL_H : 16;
+        i32 mx = ev->mouse_move.x;
+        i32 my = ev->mouse_move.y;
+        if (mx < 0)
+        {
+            mx = 0;
+        }
+        if (my < 0)
+        {
+            my = 0;
+        }
+        u32 gr = (u32)my / ch;
+        u32 gc = (u32)mx / cw;
+        u32 row = buf->scroll_top + gr;
+        if (row >= buf->line_count)
+        {
+            row = buf->line_count - 1u;
+        }
+        u32 col = (gc > GUTTER_COLS) ? (gc - GUTTER_COLS) : 0u;
+        if (col > buf->lines[row]->len)
+        {
+            col = buf->lines[row]->len;
+        }
+        buf->cursor_row = row;
+        buf->cursor_col = col;
+        return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+    }
+
+    if (ev->type != EV_KEY_PRESS)
+    {
+        return PLUG_EV_NONE;
+    }
+
+    u8 sc = ev->key.scancode;
+    u8 mods = ev->key.modifiers;
+    char ch = ev->key.ascii;
+    if (sc == SC_LSHIFT || sc == SC_RSHIFT || sc == SC_LCTRL ||
+        sc == SC_LALT || sc == SC_CAPSLOCK)
+    {
+        return PLUG_EV_NONE;
+    }
+
+    ed->status_msg[0] = '\0';
+
+    if (sc == SC_ESCAPE)
+    {
+        if (ed->ac_active)
+        {
+            ed->ac_active = 0;
+            return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+        }
+        if (ed->find_active)
+        {
+            ed->find_active = 0;
+            return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+        }
+        return PLUG_EV_NONE;
+    }
+
+    /* Autocomplete popup navigation */
+    if (ed->ac_active)
+    {
+        if (sc == SC_UP_ARROW)
+        {
+            if (ed->ac_selected > 0)
+            {
+                ed->ac_selected--;
+            }
+            return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+        }
+        if (sc == SC_DOWN_ARROW)
+        {
+            if (ed->ac_selected + 1 < ed->ac_count)
+            {
+                ed->ac_selected++;
+            }
+            return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+        }
+        if (sc == SC_ENTER || sc == SC_TAB)
+        {
+            _ced_ac_commit(ed);
+            if (ed->has_host)
+            {
+                plug_host_change(&ed->host);
+            }
+            return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED;
+        }
+        ed->ac_active = 0;
+    }
+
+    /* Find/replace bar input */
+    if (ed->find_active && !(mods & MOD_CTRL))
+    {
+        if (sc == SC_TAB && ed->find_active == 2)
+        {
+            ed->find_focus = ed->find_focus ? 0 : 1;
+            return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+        }
+        if (sc == SC_ENTER)
+        {
+            if (ed->find_active == 2 && ed->find_focus == 1 && !ed->read_only && ed->find_has_match)
+            {
+                ed_line_t *ln = buf->lines[ed->find_match_row];
+                if (ed->find_match_col + ed->find_text_len <= ln->len)
+                {
+                    _undo_record(buf, UNDO_DELETE_TEXT, ed->find_match_row, ed->find_match_col,
+                                 buf->cursor_row, buf->cursor_col,
+                                 &ln->text[ed->find_match_col], ed->find_text_len);
+                    _undo_delete_raw(buf, ed->find_match_row, ed->find_match_col, ed->find_text_len);
+                    _undo_record(buf, UNDO_INSERT_TEXT, ed->find_match_row, ed->find_match_col,
+                                 ed->find_match_row, ed->find_match_col,
+                                 ed->replace_text, ed->replace_text_len);
+                    _undo_insert_raw(buf, ed->find_match_row, ed->find_match_col,
+                                     ed->replace_text, ed->replace_text_len);
+                    buf->cursor_col = ed->find_match_col + ed->replace_text_len;
+                    buf->modified = 1;
+                    _ced_find_next(ed, false);
+                    return PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED;
+                }
+            }
+            _ced_find_next(ed, true);
+            return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+        }
+        char *dst = (ed->find_focus == 0) ? ed->find_text : ed->replace_text;
+        u32 *dlen = (ed->find_focus == 0) ? &ed->find_text_len : &ed->replace_text_len;
+        if (sc == SC_BACKSPACE)
+        {
+            if (*dlen > 0)
+            {
+                (*dlen)--;
+                dst[*dlen] = '\0';
+                if (ed->find_focus == 0)
+                {
+                    _ced_find_next(ed, false);
+                }
+            }
+            return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+        }
+        if (ch >= 32 && ch < 127 && *dlen + 1 < FIND_MAX_LEN)
+        {
+            dst[*dlen] = ch;
+            (*dlen)++;
+            dst[*dlen] = '\0';
+            if (ed->find_focus == 0)
+            {
+                _ced_find_next(ed, false);
+            }
+            return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+        }
+    }
+
+    bool modified = false;
+
+    if (mods & MOD_CTRL)
+    {
+        if (sc == SC_HOME)
+        {
+            doc_sel_clear(buf);
+            doc_cursor_ctrl_home(buf);
+        }
+        else if (sc == SC_END)
+        {
+            doc_sel_clear(buf);
+            doc_cursor_ctrl_end(buf);
+        }
+        else if (sc == SC_ENTER)
+        {
+            _ced_hotpatch(ed, (0));
+        }
+        else if (sc == 0x39) /* Ctrl+Space */
+        {
+            _ced_ac_trigger(ed);
+        }
+        else if (sc == 0x1E) /* Ctrl+A */
+        {
+            buf->sel_active = 1;
+            buf->sel_anchor_row = 0;
+            buf->sel_anchor_col = 0;
+            buf->cursor_row = buf->line_count - 1u;
+            buf->cursor_col = buf->lines[buf->cursor_row]->len;
+        }
+        else if (sc == 0x1F) /* Ctrl+S */
+        {
+            _ced_save(ed);
+        }
+        else if (sc == 0x21) /* Ctrl+F */
+        {
+            ed->find_active = 1;
+            ed->find_focus = 0;
+        }
+        else if (sc == 0x23) /* Ctrl+H */
+        {
+            ed->find_active = 2;
+            ed->find_focus = 0;
+        }
+        else if (sc == 0x2E) /* Ctrl+C */
+        {
+            _clipboard_copy(buf);
+        }
+        else if (sc == 0x2D && !ed->read_only) /* Ctrl+X */
+        {
+            if (buf->sel_active)
+            {
+                _clipboard_copy(buf);
+                _delete_sel_with_undo((0), buf);
+                modified = true;
+            }
+        }
+        else if (sc == 0x2F && !ed->read_only) /* Ctrl+V */
+        {
+            if (buf->sel_active)
+            {
+                _delete_sel_with_undo((0), buf);
+            }
+            if (g_clipboard_buf && g_clipboard_len > 0)
+            {
+                _undo_record(buf, UNDO_INSERT_TEXT, buf->cursor_row, buf->cursor_col,
+                             buf->cursor_row, buf->cursor_col, g_clipboard_buf, g_clipboard_len);
+                _clipboard_paste(buf);
+                modified = true;
+            }
+        }
+        else if (sc == 0x2C && !ed->read_only) /* Ctrl+Z */
+        {
+            undo_entry_t *ue = undo_pop(&buf->undo);
+            if (ue)
+            {
+                doc_sel_clear(buf);
+                _undo_apply(buf, ue, true);
+                modified = true;
+            }
+        }
+        else if (sc == 0x15 && !ed->read_only) /* Ctrl+Y */
+        {
+            undo_entry_t *ue = undo_pop_redo(&buf->undo);
+            if (ue)
+            {
+                doc_sel_clear(buf);
+                _undo_apply(buf, ue, false);
+                modified = true;
+            }
+        }
+        else
+        {
+            return PLUG_EV_NONE;
+        }
+    }
+    else if (sc == SC_F3 && ed->find_text_len > 0)
+    {
+        _ced_find_next(ed, true);
+    }
+    else if (sc == SC_UP_ARROW || sc == SC_DOWN_ARROW ||
+             sc == SC_LEFT_ARROW || sc == SC_RIGHT_ARROW ||
+             sc == SC_HOME || sc == SC_END ||
+             sc == SC_PGUP || sc == SC_PGDN)
+    {
+        if (mods & MOD_SHIFT)
+        {
+            if (!buf->sel_active)
+            {
+                doc_sel_start(buf);
+            }
+        }
+        else
+        {
+            doc_sel_clear(buf);
+        }
+        if (sc == SC_UP_ARROW)
+        {
+            doc_cursor_up(buf);
+        }
+        else if (sc == SC_DOWN_ARROW)
+        {
+            doc_cursor_down(buf);
+        }
+        else if (sc == SC_LEFT_ARROW)
+        {
+            doc_cursor_left(buf);
+        }
+        else if (sc == SC_RIGHT_ARROW)
+        {
+            doc_cursor_right(buf);
+        }
+        else if (sc == SC_HOME)
+        {
+            doc_cursor_home(buf);
+        }
+        else if (sc == SC_END)
+        {
+            doc_cursor_end(buf);
+        }
+        else if (sc == SC_PGUP)
+        {
+            doc_cursor_page_up(buf, vis_rows);
+        }
+        else if (sc == SC_PGDN)
+        {
+            doc_cursor_page_down(buf, vis_rows);
+        }
+    }
+    else if (!ed->read_only && sc == SC_ENTER)
+    {
+        if (buf->sel_active)
+        {
+            _delete_sel_with_undo((0), buf);
+        }
+        _undo_record(buf, UNDO_SPLIT_LINE, buf->cursor_row, buf->cursor_col,
+                     buf->cursor_row, buf->cursor_col, (0), 0);
+        doc_split_line(buf);
+        modified = true;
+    }
+    else if (!ed->read_only && sc == SC_BACKSPACE)
+    {
+        if (buf->sel_active)
+        {
+            _delete_sel_with_undo((0), buf);
+            modified = true;
+        }
+        else if (buf->cursor_col > 0)
+        {
+            char del_c = buf->lines[buf->cursor_row]->text[buf->cursor_col - 1];
+            _undo_record(buf, UNDO_DELETE_CHAR, buf->cursor_row, buf->cursor_col - 1,
+                         buf->cursor_row, buf->cursor_col, &del_c, 1);
+            doc_backspace(buf);
+            modified = true;
+        }
+        else if (buf->cursor_row > 0)
+        {
+            u32 prev_len = buf->lines[buf->cursor_row - 1]->len;
+            _undo_record(buf, UNDO_JOIN_LINE, buf->cursor_row - 1, prev_len,
+                         buf->cursor_row, buf->cursor_col, (0), 0);
+            doc_backspace(buf);
+            modified = true;
+        }
+    }
+    else if (!ed->read_only && sc == SC_DELETE)
+    {
+        if (buf->sel_active)
+        {
+            _delete_sel_with_undo((0), buf);
+            modified = true;
+        }
+        else
+        {
+            ed_line_t *ln = buf->lines[buf->cursor_row];
+            if (buf->cursor_col < ln->len)
+            {
+                char del_c = ln->text[buf->cursor_col];
+                _undo_record(buf, UNDO_DELETE_CHAR, buf->cursor_row, buf->cursor_col,
+                             buf->cursor_row, buf->cursor_col, &del_c, 1);
+                doc_delete(buf);
+                modified = true;
+            }
+            else if (buf->cursor_row + 1 < buf->line_count)
+            {
+                _undo_record(buf, UNDO_JOIN_LINE, buf->cursor_row, buf->cursor_col,
+                             buf->cursor_row, buf->cursor_col, (0), 0);
+                doc_delete(buf);
+                modified = true;
+            }
+        }
+    }
+    else if (!ed->read_only && sc == SC_TAB)
+    {
+        if (buf->sel_active)
+        {
+            _delete_sel_with_undo((0), buf);
+        }
+        _undo_record(buf, UNDO_INSERT_TEXT, buf->cursor_row, buf->cursor_col,
+                     buf->cursor_row, buf->cursor_col, "    ", 4);
+        doc_tab(buf, SYN_DEFAULT);
+        modified = true;
+    }
+    else if (!ed->read_only && ch >= 32 && ch < 127)
+    {
+        if (buf->sel_active)
+        {
+            _delete_sel_with_undo((0), buf);
+        }
+        _undo_record(buf, UNDO_INSERT_CHAR, buf->cursor_row, buf->cursor_col,
+                     buf->cursor_row, buf->cursor_col, &ch, 1);
+        doc_insert_char(buf, ch, SYN_DEFAULT);
+        modified = true;
+    }
+    else
+    {
+        return PLUG_EV_NONE;
+    }
+
+    doc_scroll_ensure_visible(buf, vis_rows);
+
+    uint32_t ret = PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+    if (modified)
+    {
+        ret |= PLUG_EV_MODIFIED;
+        if (ed->has_host)
+        {
+            plug_host_change(&ed->host);
+        }
+    }
+    return ret;
+}
+
+static int32_t _code_ed_cmd(void *inst, uint32_t op, void *arg)
+{
+    code_ed_inst_t *ed = (code_ed_inst_t *)inst;
+    if (!ed || !ed->buf)
+    {
+        return -1;
+    }
+
+    if (op == PLUG_CMD_UNDO && !ed->read_only)
+    {
+        undo_entry_t *ue = undo_pop(&ed->buf->undo);
+        if (!ue)
+        {
+            return 0;
+        }
+        doc_sel_clear(ed->buf);
+        _undo_apply(ed->buf, ue, true);
+        return 1;
+    }
+    if (op == PLUG_CMD_REDO && !ed->read_only)
+    {
+        undo_entry_t *ue = undo_pop_redo(&ed->buf->undo);
+        if (!ue)
+        {
+            return 0;
+        }
+        doc_sel_clear(ed->buf);
+        _undo_apply(ed->buf, ue, false);
+        return 1;
+    }
+    if (op == PLUG_CMD_SAVE)
+    {
+        return _ced_save(ed);
+    }
+    if (op == PLUG_CMD_IS_DIRTY)
+    {
+        return ed->buf->modified ? 1 : 0;
+    }
+    if (op == PLUG_CMD_GET_TITLE && arg)
+    {
+        const char *fn = ed->buf->filename[0] ? ed->buf->filename : "Code Editor";
+        snprintf((char *)arg, 64, "%s%s", fn, ed->buf->modified ? " *" : "");
+        return 0;
+    }
+    if (op == PLUG_CMD_RESIZE && arg)
+    {
+        u32 *wh = (u32 *)arg;
+        ed->last_w = wh[0];
+        ed->last_h = wh[1];
+        return 0;
+    }
+    if (op == PLUG_CMD_GOTO_LINE && arg)
+    {
+        u32 line_1 = *(u32 *)arg;
+        _ced_goto_line(ed, line_1);
+        if (ed->has_host)
+        {
+            plug_host_dirty(&ed->host);
+        }
+        return 0;
+    }
+    if (op == PLUG_CMD_OPEN_PATH && arg)
+    {
+        const char *path = (const char *)arg;
+        if (!doc_load_fpfs(ed->buf, path))
+        {
+            _ced_load_text(ed->buf, "");
+            strncpy(ed->buf->filename, path, sizeof(ed->buf->filename) - 1);
+            ed->buf->filename[sizeof(ed->buf->filename) - 1] = '\0';
+        }
+        ed->status_msg[0] = '\0';
+        if (ed->has_host)
+        {
+            plug_host_dirty(&ed->host);
+        }
+        return 0;
+    }
+    if (op == PLUG_CMD_RELOAD_DATA)
+    {
+        if (ed->buf->filename[0])
+        {
+            return doc_load_fpfs(ed->buf, ed->buf->filename) ? 0 : -1;
+        }
+        return -1;
+    }
+    if (op == PLUG_CMD_HOTPATCH)
+    {
+        if (arg)
+        {
+            ed->jit_mod = (jit_module_t *)arg;
+        }
+        return _ced_hotpatch(ed, ed->jit_mod);
+    }
+    return -1;
+}
+
+void paradise_register_code_editor_plug(void)
+{
+    plug_desc_t d;
+    memset(&d, 0, sizeof(d));
+    strncpy(d.name, "code_editor", sizeof(d.name) - 1);
+    strncpy(d.label, "MOSL Code Editor", sizeof(d.label) - 1);
+    strncpy(d.ext_list, ".mosl,.txt,.json,.seaproj,.seaworld,.scene,.prefab,.seabld",
+            sizeof(d.ext_list) - 1);
+    d.role = PLUG_ROLE_EDIT;
+    d.asset_kinds = PLUG_KIND_BIT(PLUG_ASSET_TEXT) | PLUG_KIND_BIT(PLUG_ASSET_PATH);
+    d.caps = PLUG_CAP_INLINE | PLUG_CAP_PANEL | PLUG_CAP_WINDOW |
+             PLUG_CAP_MODAL | PLUG_CAP_LIVE_EDIT;
+    d.version = 1;
+    d.pref_w = 880;
+    d.pref_h = 600;
+    d.vt.open = _code_ed_open;
+    d.vt.close = _code_ed_close;
+    d.vt.event = _code_ed_event;
+    d.vt.render = _code_ed_render;
+    d.vt.cmd = _code_ed_cmd;
+    plug_register(&d);
+}

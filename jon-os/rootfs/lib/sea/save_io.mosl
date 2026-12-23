@@ -33,6 +33,16 @@ struct save_blob_t {
     u32 _pad;
 };
 
+struct guid_delta_t
+{
+    u64 guid;
+    u32 key;
+    u32 flags;
+    i64 val_i;
+    f32 val_f;
+    u32 _pad;
+};
+
 struct save_doc_t {
     u32                 version;
     u32                 _pad;
@@ -50,6 +60,9 @@ struct save_doc_t {
     u32                 blob_count;
     u32                 blob_cap;
     chunk_delta_store_t deltas;
+    guid_delta_t       *gdeltas;
+    u32                 gdelta_count;
+    u32                 gdelta_cap;
 };
 
 /* ---- Internal 64-bit & Blob Hex Helpers ---- */
@@ -159,8 +172,9 @@ void save_clear(save_doc_t *doc)
             doc->blobs[i].size = 0;
         }
     }
-    doc->kv_count   = 0;
-    doc->blob_count = 0;
+    doc->kv_count     = 0;
+    doc->blob_count   = 0;
+    doc->gdelta_count = 0;
     delta_store_clear(&doc->deltas);
     doc->active_scene[0] = 0;
 }
@@ -180,6 +194,10 @@ void save_shutdown(save_doc_t *doc)
     if (doc->blobs)
     {
         c::free((u8 *)doc->blobs);
+    }
+    if (doc->gdeltas)
+    {
+        c::free((u8 *)doc->gdeltas);
     }
     delta_store_shutdown(&doc->deltas);
     c::memset((u8 *)doc, 0, sizeof(save_doc_t));
@@ -369,6 +387,90 @@ u8 *save_get_blob(save_doc_t *doc, u8 *name, u32 *out_size)
     return (u8 *)(0);
 }
 
+/* ---- Stable Entity-GUID Keyed World Deltas ---- */
+
+//# Set or update a persistent delta keyed by stable 64-bit entity GUID + 32-bit state key.
+bool save_set_guid_delta(save_doc_t *doc, u64 guid, u32 key,
+                         i64 val_i, f32 val_f = 0.0f, u32 flags = 0)
+{
+    if (!doc || guid == 0)
+    {
+        return false;
+    }
+    for (u32 i = 0; i < doc->gdelta_count; i++)
+    {
+        if (doc->gdeltas[i].guid == guid && doc->gdeltas[i].key == key)
+        {
+            doc->gdeltas[i].val_i = val_i;
+            doc->gdeltas[i].val_f = val_f;
+            doc->gdeltas[i].flags = flags;
+            return true;
+        }
+    }
+    if (doc->gdelta_count >= doc->gdelta_cap)
+    {
+        u32 ncap = (doc->gdelta_cap > 0) ? (doc->gdelta_cap * 2) : 32;
+        guid_delta_t *ng = (guid_delta_t *)c::realloc((u8 *)doc->gdeltas, (u64)ncap * sizeof(guid_delta_t));
+        if (!ng)
+        {
+            return false;
+        }
+        doc->gdeltas    = ng;
+        doc->gdelta_cap = ncap;
+    }
+    guid_delta_t *g = &doc->gdeltas[doc->gdelta_count++];
+    g->guid  = guid;
+    g->key   = key;
+    g->flags = flags;
+    g->val_i = val_i;
+    g->val_f = val_f;
+    g->_pad  = 0;
+    return true;
+}
+
+//# Look up a GUID-keyed delta; returns true if found and writes it to out.
+bool save_get_guid_delta(save_doc_t *doc, u64 guid, u32 key, guid_delta_t *out)
+{
+    if (!doc || guid == 0 || !doc->gdeltas)
+    {
+        return false;
+    }
+    for (u32 i = 0; i < doc->gdelta_count; i++)
+    {
+        if (doc->gdeltas[i].guid == guid && doc->gdeltas[i].key == key)
+        {
+            if (out)
+            {
+                *out = doc->gdeltas[i];
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+//# Remove a GUID-keyed delta if present.
+bool save_remove_guid_delta(save_doc_t *doc, u64 guid, u32 key)
+{
+    if (!doc || guid == 0 || !doc->gdeltas)
+    {
+        return false;
+    }
+    for (u32 i = 0; i < doc->gdelta_count; i++)
+    {
+        if (doc->gdeltas[i].guid == guid && doc->gdeltas[i].key == key)
+        {
+            doc->gdelta_count--;
+            if (i < doc->gdelta_count)
+            {
+                doc->gdeltas[i] = doc->gdeltas[doc->gdelta_count];
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
 /* ---- Chunk Delta Capture / Restore ---- */
 
 //# Copy all chunk mutations from a live chunk_delta_store_t into the save document.
@@ -552,6 +654,23 @@ u8 *save_serialize(save_doc_t *doc, u32 *out_len)
         _sbuf_f32(&sb, d->val_f);
         _sbuf_append(&sb, " ");
         _sbuf_hex32(&sb, d->flags);
+        _sbuf_append(&sb, "\n");
+    }
+
+    for (u32 i = 0; i < doc->gdelta_count; i++)
+    {
+        guid_delta_t *g = &doc->gdeltas[i];
+        _sbuf_append(&sb, "GDELTA ");
+        _sbuf_hex64(&sb, g->guid);
+        _sbuf_append(&sb, " ");
+        _sbuf_hex32(&sb, g->key);
+        _sbuf_append(&sb, " ");
+        std::itoa(g->val_i, &ibuf[0], 10);
+        _sbuf_append(&sb, &ibuf[0]);
+        _sbuf_append(&sb, " ");
+        _sbuf_f32(&sb, g->val_f);
+        _sbuf_append(&sb, " ");
+        _sbuf_hex32(&sb, g->flags);
         _sbuf_append(&sb, "\n");
     }
 
@@ -751,6 +870,15 @@ bool save_deserialize(save_doc_t *doc, u8 *text, u32 len)
             f32 vf  = std::parse_f32(&cur);
             u32 flg = _parse_hex32(&cur);
             delta_store_set(&doc->deltas, cx, cz, lid, key, vi, vf, flg);
+        }
+        else if (c::strcmp(&tag[0], "GDELTA") == 0)
+        {
+            u64 guid = _parse_hex64(&cur);
+            u32 key  = _parse_hex32(&cur);
+            i64 vi   = std::parse_i64(&cur);
+            f32 vf   = std::parse_f32(&cur);
+            u32 flg  = _parse_hex32(&cur);
+            save_set_guid_delta(doc, guid, key, vi, vf, flg);
         }
     }
 

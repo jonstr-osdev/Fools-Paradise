@@ -1,0 +1,1175 @@
+/*************************************************************************************//*
+/
+/  JonOS English Pronunciation & Lexicon Frontend (/lib/tts/lexicon.mosl)
+/   - ~520-word high-frequency English + Paper Plains exception dictionary (zero heap)
+/   - Contractions, plural/past/gerund/adverb suffix decomposition (~2,000+ word forms)
+/   - Natural English numbers (18, 94.7, 1040, 2:30, 8:30), acronyms (FM/AM/CRT/BMX/VHS)
+/   - NRL-style context-sensitive English G2P fallback with true diphthongs & stress
+/   - 100% pure MOSL, zero dynamic allocations, compatible with SEA_PH_* phoneme IDs
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_TTS_LEXICON
+#define MOSL_TTS_LEXICON
+
+#include "/lib/c/all.mosl"
+
+/* ---- Phoneme Inventory (0..37 match SEA_PH_* 1:1; 38..42 add true diphthongs) ---- */
+
+#define TTS_PH_SIL    0
+#define TTS_PH_PAU_S  1   /* word boundary micro-gap */
+#define TTS_PH_PAU_M  2   /* comma / clause pause */
+#define TTS_PH_PAU_L  3   /* sentence / {p} pause */
+
+#define TTS_PH_IY     4   /* ee: see, keep, quiet */
+#define TTS_PH_IH     5   /* ih: sit, window, fridge */
+#define TTS_PH_EH     6   /* eh: bed, dead, red */
+#define TTS_PH_AE     7   /* ae: cat, saturday, crack */
+#define TTS_PH_AA     8   /* aa: father, hot, clock */
+#define TTS_PH_AO     9   /* ao: thought, morning, door */
+#define TTS_PH_UH     10  /* uh: book, good, wood */
+#define TTS_PH_UW     11  /* oo: blue, school, through */
+#define TTS_PH_AH     12  /* uh: cup, sun, schwa */
+#define TTS_PH_ER     13  /* er: bird, paper, water */
+
+#define TTS_PH_M      14
+#define TTS_PH_N      15
+#define TTS_PH_NG     16
+#define TTS_PH_L      17
+#define TTS_PH_R      18
+#define TTS_PH_W      19
+#define TTS_PH_Y      20
+
+#define TTS_PH_S      21
+#define TTS_PH_Z      22
+#define TTS_PH_SH     23
+#define TTS_PH_ZH     24
+#define TTS_PH_F      25
+#define TTS_PH_V      26
+#define TTS_PH_TH     27
+#define TTS_PH_DH     28
+#define TTS_PH_HH     29
+
+#define TTS_PH_P      30
+#define TTS_PH_B      31
+#define TTS_PH_T      32
+#define TTS_PH_D      33
+#define TTS_PH_K      34
+#define TTS_PH_G      35
+#define TTS_PH_CH     36
+#define TTS_PH_JH     37
+
+#define TTS_PH_EY     38  /* ay: day, crazy, radio */
+#define TTS_PH_AY     39  /* ai: sky, night, light */
+#define TTS_PH_OW     40  /* oa: home, toast, window */
+#define TTS_PH_AW     41  /* ou: house, out, downstairs */
+#define TTS_PH_OY     42  /* oi: boy, noise, voice */
+#define TTS_PH_COUNT  43
+
+#define TTS_STRESS_NONE    0
+#define TTS_STRESS_PRIMARY 1
+#define TTS_STRESS_CLAUSE  2
+
+namespace tts
+{
+
+/* ---- Character & Token Helpers ---- */
+
+u8 _lex_lower(u8 ch)
+{
+    if (ch >= 'A' && ch <= 'Z')
+    {
+        return (u8)(ch + 32);
+    }
+    return ch;
+}
+
+bool _lex_is_alpha(u8 ch)
+{
+    u8 lo = _lex_lower(ch);
+    return (lo >= 'a' && lo <= 'z');
+}
+
+bool _lex_is_digit(u8 ch)
+{
+    return (ch >= '0' && ch <= '9');
+}
+
+bool _lex_is_vowel_ch(u8 ch)
+{
+    u8 lo = _lex_lower(ch);
+    return (lo == 'a' || lo == 'e' || lo == 'i' || lo == 'o' || lo == 'u' || lo == 'y');
+}
+
+bool _lex_is_vowel_ph(u8 ph)
+{
+    return (ph >= TTS_PH_IY && ph <= TTS_PH_ER) || (ph >= TTS_PH_EY && ph <= TTS_PH_OY);
+}
+
+bool _lex_is_voiceless_ph(u8 ph)
+{
+    return (ph == TTS_PH_P || ph == TTS_PH_T || ph == TTS_PH_K ||
+            ph == TTS_PH_F || ph == TTS_PH_TH || ph == TTS_PH_S ||
+            ph == TTS_PH_SH || ph == TTS_PH_CH);
+}
+
+bool _lex_is_sibilant_ph(u8 ph)
+{
+    return (ph == TTS_PH_S || ph == TTS_PH_Z || ph == TTS_PH_SH ||
+            ph == TTS_PH_ZH || ph == TTS_PH_CH || ph == TTS_PH_JH);
+}
+
+void _lex_push(u8 *out_ph, u8 *out_st, u32 *n, u32 cap, u8 ph, u8 st = TTS_STRESS_NONE)
+{
+    if (*n < cap)
+    {
+        out_ph[*n] = ph;
+        if (out_st)
+        {
+            out_st[*n] = st;
+        }
+        *n = *n + 1;
+    }
+}
+
+u8 _lex_parse_ph_code(u8 a, u8 b)
+{
+    if (a == 'I' && b == 'Y') { return TTS_PH_IY; }
+    if (a == 'I' && b == 'H') { return TTS_PH_IH; }
+    if (a == 'E' && b == 'H') { return TTS_PH_EH; }
+    if (a == 'A' && b == 'E') { return TTS_PH_AE; }
+    if (a == 'A' && b == 'A') { return TTS_PH_AA; }
+    if (a == 'A' && b == 'O') { return TTS_PH_AO; }
+    if (a == 'U' && b == 'H') { return TTS_PH_UH; }
+    if (a == 'U' && b == 'W') { return TTS_PH_UW; }
+    if (a == 'A' && b == 'H') { return TTS_PH_AH; }
+    if (a == 'E' && b == 'R') { return TTS_PH_ER; }
+    if (a == 'E' && b == 'Y') { return TTS_PH_EY; }
+    if (a == 'A' && b == 'Y') { return TTS_PH_AY; }
+    if (a == 'O' && b == 'W') { return TTS_PH_OW; }
+    if (a == 'A' && b == 'W') { return TTS_PH_AW; }
+    if (a == 'O' && b == 'Y') { return TTS_PH_OY; }
+
+    if (a == 'N' && b == 'G') { return TTS_PH_NG; }
+    if (a == 'S' && b == 'H') { return TTS_PH_SH; }
+    if (a == 'Z' && b == 'H') { return TTS_PH_ZH; }
+    if (a == 'T' && b == 'H') { return TTS_PH_TH; }
+    if (a == 'D' && b == 'H') { return TTS_PH_DH; }
+    if (a == 'H' && b == 'H') { return TTS_PH_HH; }
+    if (a == 'C' && b == 'H') { return TTS_PH_CH; }
+    if (a == 'J' && b == 'H') { return TTS_PH_JH; }
+
+    if (b == 0)
+    {
+        if (a == 'M') { return TTS_PH_M; }
+        if (a == 'N') { return TTS_PH_N; }
+        if (a == 'L') { return TTS_PH_L; }
+        if (a == 'R') { return TTS_PH_R; }
+        if (a == 'W') { return TTS_PH_W; }
+        if (a == 'Y') { return TTS_PH_Y; }
+        if (a == 'S') { return TTS_PH_S; }
+        if (a == 'Z') { return TTS_PH_Z; }
+        if (a == 'F') { return TTS_PH_F; }
+        if (a == 'V') { return TTS_PH_V; }
+        if (a == 'P') { return TTS_PH_P; }
+        if (a == 'B') { return TTS_PH_B; }
+        if (a == 'T') { return TTS_PH_T; }
+        if (a == 'D') { return TTS_PH_D; }
+        if (a == 'K') { return TTS_PH_K; }
+        if (a == 'G') { return TTS_PH_G; }
+    }
+    return 255;
+}
+
+void _lex_emit_str(u8 *spec, u8 *out_ph, u8 *out_st, u32 *n, u32 cap)
+{
+    u32 i = 0;
+    while (spec[i] != 0 && spec[i] != '|' && *n < cap)
+    {
+        while (spec[i] == ' ')
+        {
+            i++;
+        }
+        if (spec[i] == 0 || spec[i] == '|')
+        {
+            break;
+        }
+        u8 a = spec[i++];
+        u8 b = 0;
+        u8 st = TTS_STRESS_NONE;
+        if (spec[i] >= 'A' && spec[i] <= 'Z')
+        {
+            b = spec[i++];
+        }
+        if (spec[i] == '1')
+        {
+            st = TTS_STRESS_PRIMARY;
+            i++;
+        }
+        u8 ph = _lex_parse_ph_code(a, b);
+        if (ph < TTS_PH_COUNT)
+        {
+            _lex_push(out_ph, out_st, n, cap, ph, st);
+        }
+    }
+}
+
+bool _lex_scan_chunk(u8 *w, u32 wlen, u8 *chunk, u8 *out_ph, u8 *out_st, u32 *n, u32 cap)
+{
+    u32 i = 0;
+    while (chunk[i] != 0)
+    {
+        u32 k0 = i;
+        while (chunk[i] != 0 && chunk[i] != '=' && chunk[i] != '|')
+        {
+            i++;
+        }
+        u32 klen = i - k0;
+        if (chunk[i] != '=')
+        {
+            while (chunk[i] != 0 && chunk[i] != '|') { i++; }
+            if (chunk[i] == '|') { i++; }
+            continue;
+        }
+        i++; /* skip '=' */
+        if (klen == wlen)
+        {
+            bool eq = true;
+            for (u32 k = 0; k < wlen; k++)
+            {
+                if (chunk[k0 + k] != w[k])
+                {
+                    eq = false;
+                    break;
+                }
+            }
+            if (eq)
+            {
+                _lex_emit_str(&chunk[i], out_ph, out_st, n, cap);
+                return true;
+            }
+        }
+        while (chunk[i] != 0 && chunk[i] != '|') { i++; }
+        if (chunk[i] == '|') { i++; }
+    }
+    return false;
+}
+
+/* ---- ~520-Word High-Frequency English & Paper Plains Exception Dictionary ---- */
+/* Every string literal is kept strictly < 220 bytes (CUR_STR_BUF_SIZE = 256).    */
+
+bool _lex_lookup_a_c(u8 c0, u8 *w, u32 wlen, u8 *op, u8 *os, u32 *n, u32 cap)
+{
+    if (c0 == 'a')
+    {
+        if (_lex_scan_chunk(w, wlen, "a=AH|about=AH B AW1 T|above=AH B AH1 V|across=AH K R AO1 S|adult=AH D AH1 L T|after=AE1 F T ER|again=AH G EH1 N|air=EH1 R|alarm=AH L AA1 R M", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "alex=AE1 L EH K S|alien=EY1 L IY AH N|all=AO1 L|alone=AH L OW1 N|already=AO L R EH1 D IY|also=AO1 L S OW|aluminum=AH L UW1 M AH N AH M", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "always=AO1 L W EY Z|am=AE1 M|ammo=AE1 M OW|an=AH N|and=AE N D|another=AH N AH1 DH ER|answer=AE1 N S ER|any=EH1 N IY|anybody=EH1 N IY B AA D IY", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "anymore=EH N IY M AO1 R|anyone=EH1 N IY W AH N|anything=EH1 N IY TH IH NG|archive=AA1 R K AY V|are=AA1 R|aren't=AA1 R N T|around=ER AW1 N D|as=AE Z|ask=AE1 S K|at=AE T|away=AH W EY1|axe=AE1 K S", op, os, n, cap)) { return true; }
+        return false;
+    }
+    if (c0 == 'b')
+    {
+        if (_lex_scan_chunk(w, wlen, "back=B AE1 K|backpack=B AE1 K P AE K|bad=B AE1 D|bag=B AE1 G|bandage=B AE1 N D IH JH|barricade=B EH1 R IH K EY D|baseball=B EY1 S B AO L", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "basically=B EY1 S IH K L IY|bat=B AE1 T|bathroom=B AE1 TH R UW M|battery=B AE1 T ER IY|be=B IY1|because=B IH K AO1 Z|bed=B EH1 D|bedroom=B EH1 D R UW M", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "been=B IH1 N|before=B IH F AO1 R|behind=B IH HH AY1 N D|bell=B EH1 L|best=B EH1 S T|better=B EH1 T ER|between=B IH T W IY1 N|big=B IH1 G|bike=B AY1 K", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "black=B L AE1 K|bleed=B L IY1 D|blinds=B L AY1 N D Z|blood=B L AH1 D|blue=B L UW1|bmx=B IY1 EH M EH K S|board=B AO1 R D|bolt=B OW1 L T|book=B UH1 K", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "both=B OW1 TH|bottle=B AA1 T AH L|box=B AA1 K S|boy=B OY1|breach=B R IY1 CH|break=B R EY1 K|breathe=B R IY1 DH|bright=B R AY1 T|bring=B R IH1 NG", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "broken=B R OW1 K AH N|build=B IH1 L D|busy=B IH1 Z IY|but=B AH T|buy=B AY1|by=B AY1", op, os, n, cap)) { return true; }
+        return false;
+    }
+    if (c0 == 'c')
+    {
+        if (_lex_scan_chunk(w, wlen, "cabin=K AE1 B IH N|cabinet=K AE1 B AH N AH T|calendar=K AE1 L AH N D ER|call=K AO1 L|came=K EY1 M|can=K AE1 N|can't=K AE1 N T|car=K AA1 R", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "cardboard=K AA1 R D B AO R D|care=K EH1 R|cassette=K AH S EH1 T|catch=K AE1 CH|ceiling=S IY1 L IH NG|change=CH EY1 N JH|channel=CH AE1 N AH L", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "check=CH EH1 K|cigar=S IH G AA1 R|city=S IH1 T IY|class=K L AE1 S|clean=K L IY1 N|clear=K L IH1 R|clock=K L AA1 K|close=K L OW1 Z|closed=K L OW1 Z D", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "closet=K L AA1 Z AH T|cloth=K L AO1 TH|cloud=K L AW1 D|coffee=K AO1 F IY|coil=K OY1 L|cold=K OW1 L D|color=K AH1 L ER|come=K AH1 M|coming=K AH1 M IH NG", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "congrats=K AH N G R AE1 T S|cool=K UW1 L|corner=K AO1 R N ER|could=K UH1 D|couldn't=K UH1 D N T|count=K AW1 N T|counter=K AW1 N T ER|country=K AH1 N T R IY", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "crack=K R AE1 K|cracked=K R AE1 K T|craft=K R AE1 F T|crate=K R EY1 T|crazy=K R EY1 Z IY|creek=K R IY1 K|crowbar=K R OW1 B AA R|crt=S IY1 AA R T IY|curator=K Y UH R EY1 T ER|curtain=K ER1 T AH N", op, os, n, cap)) { return true; }
+        return false;
+    }
+    return false;
+}
+
+bool _lex_lookup_d_g(u8 c0, u8 *w, u32 wlen, u8 *op, u8 *os, u32 *n, u32 cap)
+{
+    if (c0 == 'd')
+    {
+        if (_lex_scan_chunk(w, wlen, "dad=D AE1 D|dark=D AA1 R K|dawn=D AO1 N|day=D EY1|dead=D EH1 D|deep=D IY1 P|desk=D EH1 S K|dial=D AY1 AH L|diary=D AY1 ER IY|did=D IH1 D|didn't=D IH1 D N T", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "different=D IH1 F R AH N T|dinner=D IH1 N ER|diploma=D IH P L OW1 M AH|do=D UW1|does=D AH1 Z|doesn't=D AH1 Z N T|dog=D AO1 G|doing=D UW1 IH NG|don't=D OW1 N T", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "done=D AH1 N|door=D AO1 R|doorway=D AO1 R W EY|down=D AW1 N|downstairs=D AW1 N S T EH R Z|drawer=D R AO1 R|dream=D R IY1 M|dreamy=D R IY1 M IY|drink=D R IH1 NG K", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "drive=D R AY1 V|driveway=D R AY1 V W EY|drop=D R AA1 P|drove=D R OW1 V|dry=D R AY1|duffel=D AH1 F AH L|dusk=D AH1 S K", op, os, n, cap)) { return true; }
+        return false;
+    }
+    if (c0 == 'e')
+    {
+        if (_lex_scan_chunk(w, wlen, "each=IY1 CH|early=ER1 L IY|earth=ER1 TH|east=IY1 S T|easy=IY1 Z IY|eat=IY1 T|echo=EH1 K OW|eclipse=IH K L IH1 P S|edge=EH1 JH|eight=EY1 T|eighteen=EY1 T IY1 N", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "eighty=EY1 T IY|either=IY1 DH ER|eleven=IH L EH1 V AH N|else=EH1 L S|empty=EH1 M P T IY|end=EH1 N D|enough=IH N AH1 F|entry=EH1 N T R IY|equip=IH K W IH1 P", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "even=IY1 V AH N|evening=IY1 V N IH NG|ever=EH1 V ER|every=EH1 V R IY|everybody=EH1 V R IY B AA D IY|everyone=EH1 V R IY W AH N|everything=EH1 V R IY TH IH NG", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "everywhere=EH1 V R IY W EH R|exit=EH1 G Z IH T|eye=AY1|eyes=AY1 Z", op, os, n, cap)) { return true; }
+        return false;
+    }
+    if (c0 == 'f')
+    {
+        if (_lex_scan_chunk(w, wlen, "face=F EY1 S|fall=F AO1 L|family=F AE1 M AH L IY|far=F AA1 R|fast=F AE1 S T|feel=F IY1 L|felt=F EH1 L T|fence=F EH1 N S|field=F IY1 L D|fifteen=F IH F T IY1 N", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "fifty=F IH1 F T IY|figure=F IH1 G Y ER|find=F AY1 N D|fine=F AY1 N|fire=F AY1 ER|first=F ER1 S T|five=F AY1 V|fix=F IH1 K S|flare=F L EH1 R|flash=F L AE1 SH", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "flashlight=F L AE1 SH L AY T|flat=F L AE1 T|floor=F L AO1 R|fly=F L AY1|fm=EH1 F EH1 M|fog=F AO1 G|fold=F OW1 L D|folded=F OW1 L D AH D|follow=F AA1 L OW", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "food=F UW1 D|foot=F UH1 T|for=F AO1 R|forever=F ER EH1 V ER|forget=F ER G EH1 T|forty=F AO1 R T IY|found=F AW1 N D|four=F AO1 R|fourteen=F AO R T IY1 N", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "foyer=F OY1 ER|freak=F R IY1 K|free=F R IY1|frequency=F R IY1 K W AH N S IY|friday=F R AY1 D EY|fridge=F R IH1 JH|friend=F R EH1 N D|from=F R AH1 M|front=F R AH1 N T|full=F UH1 L|funny=F AH1 N IY", op, os, n, cap)) { return true; }
+        return false;
+    }
+    if (c0 == 'g')
+    {
+        if (_lex_scan_chunk(w, wlen, "game=G EY1 M|garage=G ER AA1 ZH|garden=G AA1 R D AH N|gas=G AE1 S|gate=G EY1 T|gear=G IH1 R|get=G EH1 T|ghost=G OW1 S T|girl=G ER1 L|give=G IH1 V", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "glass=G L AE1 S|glow=G L OW1|go=G OW1|going=G OW1 IH NG|gone=G AO1 N|good=G UH1 D|got=G AA1 T|gown=G AW1 N|grab=G R AE1 B|graduate=G R AE1 JH UW AH T", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "graduated=G R AE1 JH UW EY T AH D|graduation=G R AE JH UW EY1 SH AH N|grass=G R AE1 S|great=G R EY1 T|green=G R IY1 N|ground=G R AW1 N D|grown=G R OW1 N|guess=G EH1 S|gun=G AH1 N|gym=JH IH1 M", op, os, n, cap)) { return true; }
+        return false;
+    }
+    return false;
+}
+
+bool _lex_lookup_h_l(u8 c0, u8 *w, u32 wlen, u8 *op, u8 *os, u32 *n, u32 cap)
+{
+    if (c0 == 'h')
+    {
+        if (_lex_scan_chunk(w, wlen, "had=HH AE1 D|hadn't=HH AE1 D N T|half=HH AE1 F|hall=HH AO1 L|hallway=HH AO1 L W EY|hand=HH AE1 N D|hands=HH AE1 N D Z|handwriting=HH AE1 N D R AY T IH NG", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "happen=HH AE1 P AH N|happy=HH AE1 P IY|hard=HH AA1 R D|has=HH AE1 Z|hat=HH AE1 T|have=HH AE1 V|haven't=HH AE1 V N T|he=HH IY1|he's=HH IY1 Z|head=HH EH1 D", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "headlamp=HH EH1 D L AE M P|hear=HH IH1 R|heard=HH ER1 D|heart=HH AA1 R T|heavy=HH EH1 V IY|hello=HH EH L OW1|help=HH EH1 L P|her=HH ER1|here=HH IH1 R|here's=HH IH1 R Z", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "hey=HH EY1|hide=HH AY1 D|high=HH AY1|highway=HH AY1 W EY|hiking=HH AY1 K IH NG|hill=HH IH1 L|him=HH IH1 M|his=HH IH1 Z|hit=HH IH1 T|hold=HH OW1 L D|hole=HH OW1 L", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "home=HH OW1 M|honey=HH AH1 N IY|hope=HH OW1 P|horn=HH AO1 R N|hot=HH AA1 T|hound=HH AW1 N D|hour=AW1 ER|house=HH AW1 S|how=HH AW1|hum=HH AH1 M|hummer=HH AH1 M ER|hundred=HH AH1 N D R AH D|hurt=HH ER1 T", op, os, n, cap)) { return true; }
+        return false;
+    }
+    if (c0 == 'i')
+    {
+        if (_lex_scan_chunk(w, wlen, "i=AY1|i'd=AY1 D|i'll=AY1 L|i'm=AY1 M|i've=AY1 V|id=AY1 D IY1|idea=AY D IY1 AH|if=IH F|imagine=IH M AE1 JH AH N|in=IH N|ink=IH1 NG K|inside=IH N S AY1 D", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "instead=IH N S T EH1 D|into=IH1 N T UW|is=IH Z|isn't=IH1 Z N T|it=IH T|it's=IH1 T S|item=AY1 T AH M|its=IH T S", op, os, n, cap)) { return true; }
+        return false;
+    }
+    if (c0 == 'j')
+    {
+        if (_lex_scan_chunk(w, wlen, "jacket=JH AE1 K AH T|jam=JH AE1 M|jammer=JH AE1 M ER|jar=JH AA1 R|journal=JH ER1 N AH L|july=JH UW L AY1|jump=JH AH1 M P|june=JH UW1 N|just=JH AH1 S T", op, os, n, cap)) { return true; }
+        return false;
+    }
+    if (c0 == 'k')
+    {
+        if (_lex_scan_chunk(w, wlen, "keep=K IY1 P|key=K IY1|keychain=K IY1 CH EY N|kid=K IH1 D|kill=K IH1 L|kind=K AY1 N D|kitchen=K IH1 CH AH N|knew=N UW1|knife=N AY1 F|knock=N AA1 K|know=N OW1|known=N OW1 N", op, os, n, cap)) { return true; }
+        return false;
+    }
+    if (c0 == 'l')
+    {
+        if (_lex_scan_chunk(w, wlen, "lamp=L AE1 M P|landline=L AE1 N D L AY N|lane=L EY1 N|last=L AE1 S T|late=L EY1 T|laugh=L AE1 F|lawn=L AO1 N|lean=L IY1 N|leave=L IY1 V|left=L EH1 F T|let=L EH1 T|let's=L EH1 T S", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "letter=L EH1 T ER|life=L AY1 F|light=L AY1 T|like=L AY1 K|liminal=L IH1 M AH N AH L|line=L AY1 N|listen=L IH1 S AH N|little=L IH1 T AH L|live=L IH1 V|living=L IH1 V IH NG", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "load=L OW1 D|local=L OW1 K AH L|lock=L AA1 K|locked=L AA1 K T|locker=L AA1 K ER|long=L AO1 NG|look=L UH1 K|looking=L UH1 K IH NG", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "loop=L UW1 P|loot=L UW1 T|lose=L UW1 Z|lost=L AO1 S T|loud=L AW1 D|love=L AH1 V|low=L OW1|lucid=L UW1 S AH D|lucidity=L UW S IH1 D AH T IY", op, os, n, cap)) { return true; }
+        return false;
+    }
+    return false;
+}
+
+bool _lex_lookup_m_p(u8 c0, u8 *w, u32 wlen, u8 *op, u8 *os, u32 *n, u32 cap)
+{
+    if (c0 == 'm')
+    {
+        if (_lex_scan_chunk(w, wlen, "machine=M AH SH IY1 N|made=M EY1 D|mailbox=M EY1 L B AA K S|make=M EY1 K|mall=M AO1 L|man=M AE1 N|many=M EH1 N IY|map=M AE1 P|matter=M AE1 T ER|may=M EY1|maybe=M EY1 B IY", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "me=M IY1|mean=M IY1 N|medkit=M EH1 D K IH T|memory=M EH1 M ER IY|message=M EH1 S AH JH|metal=M EH1 T AH L|midday=M IH1 D D EY|middle=M IH1 D AH L|midnight=M IH1 D N AY T|might=M AY1 T", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "milk=M IH1 L K|mind=M AY1 N D|minute=M IH1 N AH T|mirage=M ER AA1 ZH|mirror=M IH1 R ER|miss=M IH1 S|missing=M IH1 S IH NG|mom=M AA1 M|moment=M OW1 M AH N T|monday=M AH1 N D EY", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "moon=M UW1 N|more=M AO1 R|morning=M AO1 R N IH NG|most=M OW1 S T|mother=M AH1 DH ER|move=M UW1 V|moving=M UW1 V IH NG|much=M AH1 CH|music=M Y UW1 Z IH K|must=M AH1 S T|my=M AY1|myself=M AY S EH1 L F", op, os, n, cap)) { return true; }
+        return false;
+    }
+    if (c0 == 'n')
+    {
+        if (_lex_scan_chunk(w, wlen, "name=N EY1 M|near=N IH1 R|need=N IY1 D|neighbor=N EY1 B ER|neighborhood=N EY1 B ER HH UH D|neighbors=N EY1 B ER Z|never=N EH1 V ER|new=N UW1|next=N EH1 K S T|nice=N AY1 S", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "night=N AY1 T|nightstand=N AY1 T S T AE N D|nine=N AY1 N|nineteen=N AY N T IY1 N|ninety=N AY1 N T IY|no=N OW1|nobody=N OW1 B AA D IY|nobody's=N OW1 B AA D IY Z|noise=N OY1 Z", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "none=N AH1 N|noon=N UW1 N|normal=N AO1 R M AH L|north=N AO1 R TH|not=N AA1 T|note=N OW1 T|notebook=N OW1 T B UH K|nothing=N AH1 TH IH NG|notice=N OW1 T AH S|now=N AW1|number=N AH1 M B ER", op, os, n, cap)) { return true; }
+        return false;
+    }
+    if (c0 == 'o')
+    {
+        if (_lex_scan_chunk(w, wlen, "o'clock=AH K L AA1 K|observatory=AH B Z ER1 V AH T AO R IY|odd=AA1 D|of=AH V|off=AO1 F|often=AO1 F AH N|oh=OW1|ok=OW1 K EY1|okay=OW K EY1|old=OW1 L D|on=AA1 N|once=W AH1 N S", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "one=W AH1 N|only=OW1 N L IY|open=OW1 P AH N|or=AO1 R|orange=AO1 R AH N JH|other=AH1 DH ER|our=AW1 ER|out=AW1 T|outlook=AW1 T L UH K|outside=AW T S AY1 D|over=OW1 V ER|overpass=OW1 V ER P AE S|own=OW1 N", op, os, n, cap)) { return true; }
+        return false;
+    }
+    if (c0 == 'p')
+    {
+        if (_lex_scan_chunk(w, wlen, "pack=P AE1 K|padlock=P AE1 D L AA K|page=P EY1 JH|paint=P EY1 N T|pancakes=P AE1 N K EY K S|pantry=P AE1 N T R IY|paper=P EY1 P ER|park=P AA1 R K|part=P AA1 R T|party=P AA1 R T IY", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "pass=P AE1 S|past=P AE1 S T|payphone=P EY1 F OW N|pebble=P EH1 B AH L|people=P IY1 P AH L|person=P ER1 S AH N|phone=F OW1 N|photo=F OW1 T OW|pick=P IH1 K|pickup=P IH1 K AH P", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "picture=P IH1 K CH ER|piece=P IY1 S|pine=P AY1 N|pip=P IH1 P|pistol=P IH1 S T AH L|place=P L EY1 S|plains=P L EY1 N Z|plank=P L AE1 NG K|plastic=P L AE1 S T IH K|plate=P L EY1 T", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "play=P L EY1|please=P L IY1 Z|pocket=P AA1 K AH T|pocketknife=P AA1 K AH T N AY F|poem=P OW1 AH M|point=P OY1 N T|polaroid=P OW1 L ER OY D|porcelain=P AO1 R S AH L AH N|porch=P AO1 R CH|power=P AW1 ER", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "preserve=P R IH Z ER1 V|pretend=P R IH T EH1 N D|pretty=P R IH1 T IY|promise=P R AA1 M AH S|proud=P R AW1 D|pull=P UH1 L|push=P UH1 SH|put=P UH1 T", op, os, n, cap)) { return true; }
+        return false;
+    }
+    return false;
+}
+
+bool _lex_lookup_q_t(u8 c0, u8 *w, u32 wlen, u8 *op, u8 *os, u32 *n, u32 cap)
+{
+    if (c0 == 'q')
+    {
+        if (_lex_scan_chunk(w, wlen, "quarter=K W AO1 R T ER|question=K W EH1 S CH AH N|quick=K W IH1 K|quiet=K W AY1 AH T|quietly=K W AY1 AH T L IY|quite=K W AY1 T", op, os, n, cap)) { return true; }
+        return false;
+    }
+    if (c0 == 'r')
+    {
+        if (_lex_scan_chunk(w, wlen, "radio=R EY1 D IY OW|rafters=R AE1 F T ER Z|rain=R EY1 N|ran=R AE1 N|reach=R IY1 CH|read=R IY1 D|ready=R EH1 D IY|real=R IY1 L|reality=R IY AE1 L AH T IY|really=R IH1 L IY", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "receipt=R IH S IY1 T|record=R EH1 K ER D|red=R EH1 D|reel=R IY1 L|relay=R IY1 L EY|reload=R IY L OW1 D|remember=R IH M EH1 M B ER|repair=R IH P EH1 R|resonance=R EH1 Z AH N AH N S|rest=R EH1 S T", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "return=R IH T ER1 N|rifle=R AY1 F AH L|rift=R IH1 F T|right=R AY1 T|ring=R IH1 NG|ringing=R IH1 NG IH NG|road=R OW1 D|roof=R UW1 F|room=R UW1 M|round=R AW1 N D|run=R AH1 N|running=R AH1 N IH NG", op, os, n, cap)) { return true; }
+        return false;
+    }
+    if (c0 == 's')
+    {
+        if (_lex_scan_chunk(w, wlen, "safe=S EY1 F|said=S EH1 D|sale=S EY1 L|same=S EY1 M|saturday=S AE1 T ER D EY|save=S EY1 V|saw=S AO1|say=S EY1|says=S EH1 Z|scared=S K EH1 R D|scary=S K EH1 R IY|school=S K UW1 L", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "scrap=S K R AE1 P|screen=S K R IY1 N|seam=S IY1 M|search=S ER1 CH|second=S EH1 K AH N D|secret=S IY1 K R AH T|see=S IY1|seem=S IY1 M|seen=S IY1 N|seven=S EH1 V AH N|seventeen=S EH V AH N T IY1 N|seventy=S EH1 V AH N T IY", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "shadow=SH AE1 D OW|shake=SH EY1 K|she=SH IY1|she's=SH IY1 Z|shelf=SH EH1 L F|shelter=SH EH1 L T ER|ship=SH IH1 P|shoe=SH UW1|shoot=SH UW1 T|shotgun=SH AA1 T G AH N|should=SH UH1 D|shouldn't=SH UH1 D N T", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "show=SH OW1|shut=SH AH1 T|side=S AY1 D|sidewalk=S AY1 D W AO K|sideways=S AY1 D W EY Z|sign=S AY1 N|signal=S IH1 G N AH L|signed=S AY1 N D|silence=S AY1 L AH N S|silent=S AY1 L AH N T|silver=S IH1 L V ER", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "since=S IH1 N S|sink=S IH1 NG K|sister=S IH1 S T ER|sit=S IH1 T|six=S IH1 K S|sixteen=S IH K S T IY1 N|sixty=S IH1 K S T IY|skimmer=S K IH1 M ER|sky=S K AY1|sleep=S L IY1 P|sleeping=S L IY1 P IH NG", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "slow=S L OW1|small=S M AO1 L|smell=S M EH1 L|smile=S M AY1 L|smiling=S M AY1 L IH NG|smoke=S M OW1 K|so=S OW1|sofa=S OW1 F AH|soft=S AO1 F T|some=S AH1 M|somebody=S AH1 M B AA D IY", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "someone=S AH1 M W AH N|someone's=S AH1 M W AH N Z|something=S AH1 M TH IH NG|sometimes=S AH1 M T AY M Z|somewhere=S AH1 M W EH R|song=S AO1 NG|soon=S UW1 N|sorry=S AA1 R IY|sound=S AW1 N D|south=S AW1 TH", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "space=S P EY1 S|speak=S P IY1 K|specimen=S P EH1 S AH M AH N|spotless=S P AA1 T L AH S|sprinkler=S P R IH1 NG K L ER|stairs=S T EH1 R Z|stamina=S T AE1 M AH N AH|stand=S T AE1 N D|star=S T AA1 R|start=S T AA1 R T", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "static=S T AE1 T IH K|station=S T EY1 SH AH N|stay=S T EY1|step=S T EH1 P|stew=S T UW1|sticky=S T IH1 K IY|still=S T IH1 L|stop=S T AA1 P|stopped=S T AA1 P T|store=S T AO1 R|story=S T AO1 R IY|stove=S T OW1 V", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "strange=S T R EY1 N JH|street=S T R IY1 T|strip=S T R IH1 P|strong=S T R AO1 NG|stuck=S T AH1 K|stuff=S T AH1 F|suburb=S AH1 B ER B|summer=S AH1 M ER", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "sun=S AH1 N|sunday=S AH1 N D EY|sunlight=S AH1 N L AY T|sunny=S AH1 N IY|sure=SH UH1 R|survive=S ER V AY1 V|sweet=S W IY1 T|swing=S W IH1 NG", op, os, n, cap)) { return true; }
+        return false;
+    }
+    if (c0 == 't')
+    {
+        if (_lex_scan_chunk(w, wlen, "table=T EY1 B AH L|take=T EY1 K|talk=T AO1 K|tall=T AO1 L|tape=T EY1 P|tell=T EH1 L|ten=T EH1 N|tenancy=T EH1 N AH N S IY|test=T EH1 S T|tether=T EH1 DH ER|than=DH AE N|thank=TH AE1 NG K", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "that=DH AE1 T|that's=DH AE1 T S|the=DH AH|their=DH EH1 R|them=DH EH1 M|then=DH EH1 N|there=DH EH1 R|there's=DH EH1 R Z|these=DH IY1 Z|they=DH EY1|they're=DH EH1 R|thin=TH IH1 N|thing=TH IH1 NG|think=TH IH1 NG K", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "thirteen=TH ER T IY1 N|thirty=TH ER1 T IY|this=DH IH1 S|those=DH OW1 Z|though=DH OW1|thought=TH AO1 T|thousand=TH AW1 Z AH N D|three=TH R IY1|threw=TH R UW1|through=TH R UW1|throw=TH R OW1|thursday=TH ER1 Z D EY", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "time=T AY1 M|tin=T IH1 N|tired=T AY1 ER D|to=T UW|toast=T OW1 S T|today=T AH D EY1|together=T AH G EH1 DH ER|toilet=T OY1 L AH T|told=T OW1 L D|tomorrow=T AH M AA1 R OW|tonight=T AH N AY1 T|too=T UW1|took=T UH1 K", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "tool=T UW1 L|top=T AA1 P|touch=T AH1 CH|toward=T AO1 R D|tower=T AW1 ER|town=T AW1 N|toy=T OY1|track=T R AE1 K|tree=T R IY1|triangle=T R AY1 AE NG G AH L|trip=T R IH1 P|truck=T R AH1 K|true=T R UW1|try=T R AY1", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "tuesday=T UW1 Z D EY|tune=T UW1 N|turn=T ER1 N|tv=T IY1 V IY1|twelve=T W EH1 L V|twenty=T W EH1 N T IY|twice=T W AY1 S|two=T UW1", op, os, n, cap)) { return true; }
+        return false;
+    }
+    return false;
+}
+
+bool _lex_lookup_u_z(u8 c0, u8 *w, u32 wlen, u8 *op, u8 *os, u32 *n, u32 cap)
+{
+    if (c0 == 'u')
+    {
+        if (_lex_scan_chunk(w, wlen, "uncanny=AH N K AE1 N IY|under=AH1 N D ER|understand=AH N D ER S T AE1 N D|until=AH N T IH1 L|up=AH1 P|upstairs=AH1 P S T EH R Z|us=AH1 S|use=Y UW1 Z|used=Y UW1 Z D", op, os, n, cap)) { return true; }
+        return false;
+    }
+    if (c0 == 'v')
+    {
+        if (_lex_scan_chunk(w, wlen, "vanity=V AE1 N AH T IY|very=V EH1 R IY|vest=V EH1 S T|vhs=V IY1 EY CH EH S|violet=V AY1 AH L AH T|voice=V OY1 S|voicemail=V OY1 S M EY L|void=V OY1 D|vortex=V AO1 R T EH K S", op, os, n, cap)) { return true; }
+        return false;
+    }
+    if (c0 == 'w')
+    {
+        if (_lex_scan_chunk(w, wlen, "wait=W EY1 T|wake=W EY1 K|waking=W EY1 K IH NG|walk=W AO1 K|walker=W AO1 K ER|wall=W AO1 L|want=W AA1 N T|warm=W AO1 R M|warning=W AO1 R N IH NG|was=W AA1 Z|wasn't=W AA1 Z N T|watch=W AA1 CH", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "watcher=W AA1 CH ER|water=W AO1 T ER|wave=W EY1 V|way=W EY1|we=W IY1|we'll=W IY1 L|we're=W IH1 R|we've=W IY1 V|weapon=W EH1 P AH N|wear=W EH1 R|weather=W EH1 DH ER|wednesday=W EH1 N Z D EY", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "week=W IY1 K|weekend=W IY1 K EH N D|weird=W IH1 R D|weirdly=W IH1 R D L IY|welcome=W EH1 L K AH M|well=W EH1 L|went=W EH1 N T|were=W ER1|west=W EH1 S T|what=W AH1 T|what's=W AH1 T S|wheat=W IY1 T", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "wheel=W IY1 L|when=W EH1 N|where=W EH1 R|where's=W EH1 R Z|which=W IH1 CH|while=W AY1 L|whisper=W IH1 S P ER|white=W AY1 T|who=HH UW1|who's=HH UW1 Z|whole=HH OW1 L|why=W AY1|wide=W AY1 D", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "will=W IH1 L|wind=W IH1 N D|window=W IH1 N D OW|windshield=W IH1 N D SH IY L D|with=W IH1 DH|without=W IH DH AW1 T|woke=W OW1 K|woman=W UH1 M AH N|won't=W OW1 N T|wonder=W AH1 N D ER|wood=W UH1 D", op, os, n, cap)) { return true; }
+        if (_lex_scan_chunk(w, wlen, "wooden=W UH1 D AH N|word=W ER1 D|workbench=W ER1 K B EH N CH|work=W ER1 K|world=W ER1 L D|would=W UH1 D|wouldn't=W UH1 D N T|wrap=R AE1 P|write=R AY1 T|wrong=R AO1 NG|wrote=R OW1 T", op, os, n, cap)) { return true; }
+        return false;
+    }
+    if (c0 == 'y')
+    {
+        if (_lex_scan_chunk(w, wlen, "yard=Y AA1 R D|yeah=Y AE1|year=Y IH1 R|yearbook=Y IH1 R B UH K|yellow=Y EH1 L OW|yes=Y EH1 S|yesterday=Y EH1 S T ER D EY|yet=Y EH1 T|you=Y UW1|you'd=Y UW1 D|you'll=Y UW1 L|you're=Y UH1 R|you've=Y UW1 V|young=Y AH1 NG|your=Y AO1 R", op, os, n, cap)) { return true; }
+        return false;
+    }
+    if (c0 == 'z')
+    {
+        if (_lex_scan_chunk(w, wlen, "zero=Z IH1 R OW|zone=Z OW1 N", op, os, n, cap)) { return true; }
+        return false;
+    }
+    return false;
+}
+
+//# Look up a single lowercase ASCII word in the built-in ~520-word English exception lexicon.
+bool lexicon_lookup(u8 *word, u32 wlen, u8 *out_ph, u8 *out_st, u32 *n, u32 cap)
+{
+    if (!word || wlen == 0)
+    {
+        return false;
+    }
+    u8 c0 = word[0];
+    if (c0 >= 'a' && c0 <= 'c') { return _lex_lookup_a_c(c0, word, wlen, out_ph, out_st, n, cap); }
+    if (c0 >= 'd' && c0 <= 'g') { return _lex_lookup_d_g(c0, word, wlen, out_ph, out_st, n, cap); }
+    if (c0 >= 'h' && c0 <= 'l') { return _lex_lookup_h_l(c0, word, wlen, out_ph, out_st, n, cap); }
+    if (c0 >= 'm' && c0 <= 'p') { return _lex_lookup_m_p(c0, word, wlen, out_ph, out_st, n, cap); }
+    if (c0 >= 'q' && c0 <= 't') { return _lex_lookup_q_t(c0, word, wlen, out_ph, out_st, n, cap); }
+    if (c0 >= 'u' && c0 <= 'z') { return _lex_lookup_u_z(c0, word, wlen, out_ph, out_st, n, cap); }
+    return false;
+}
+
+/* ---- Natural English Number Pronunciation (0..9999, Clock 2:30, Decimals 94.7) ---- */
+
+void _lex_emit_small_num(u32 val, u8 *op, u8 *os, u32 *n, u32 cap)
+{
+    if (val == 0)      { _lex_emit_str("Z IH1 R OW", op, os, n, cap); return; }
+    if (val == 1)      { _lex_emit_str("W AH1 N", op, os, n, cap); return; }
+    if (val == 2)      { _lex_emit_str("T UW1", op, os, n, cap); return; }
+    if (val == 3)      { _lex_emit_str("TH R IY1", op, os, n, cap); return; }
+    if (val == 4)      { _lex_emit_str("F AO1 R", op, os, n, cap); return; }
+    if (val == 5)      { _lex_emit_str("F AY1 V", op, os, n, cap); return; }
+    if (val == 6)      { _lex_emit_str("S IH1 K S", op, os, n, cap); return; }
+    if (val == 7)      { _lex_emit_str("S EH1 V AH N", op, os, n, cap); return; }
+    if (val == 8)      { _lex_emit_str("EY1 T", op, os, n, cap); return; }
+    if (val == 9)      { _lex_emit_str("N AY1 N", op, os, n, cap); return; }
+    if (val == 10)     { _lex_emit_str("T EH1 N", op, os, n, cap); return; }
+    if (val == 11)     { _lex_emit_str("IH L EH1 V AH N", op, os, n, cap); return; }
+    if (val == 12)     { _lex_emit_str("T W EH1 L V", op, os, n, cap); return; }
+    if (val == 13)     { _lex_emit_str("TH ER T IY1 N", op, os, n, cap); return; }
+    if (val == 14)     { _lex_emit_str("F AO R T IY1 N", op, os, n, cap); return; }
+    if (val == 15)     { _lex_emit_str("F IH F T IY1 N", op, os, n, cap); return; }
+    if (val == 16)     { _lex_emit_str("S IH K S T IY1 N", op, os, n, cap); return; }
+    if (val == 17)     { _lex_emit_str("S EH V AH N T IY1 N", op, os, n, cap); return; }
+    if (val == 18)     { _lex_emit_str("EY T IY1 N", op, os, n, cap); return; }
+    if (val == 19)     { _lex_emit_str("N AY N T IY1 N", op, os, n, cap); return; }
+
+    u32 tens = val / 10;
+    u32 ones = val % 10;
+    if (tens == 2)      { _lex_emit_str("T W EH1 N T IY", op, os, n, cap); }
+    else if (tens == 3) { _lex_emit_str("TH ER1 T IY", op, os, n, cap); }
+    else if (tens == 4) { _lex_emit_str("F AO1 R T IY", op, os, n, cap); }
+    else if (tens == 5) { _lex_emit_str("F IH1 F T IY", op, os, n, cap); }
+    else if (tens == 6) { _lex_emit_str("S IH1 K S T IY", op, os, n, cap); }
+    else if (tens == 7) { _lex_emit_str("S EH1 V AH N T IY", op, os, n, cap); }
+    else if (tens == 8) { _lex_emit_str("EY1 T IY", op, os, n, cap); }
+    else if (tens == 9) { _lex_emit_str("N AY1 N T IY", op, os, n, cap); }
+    if (ones > 0)
+    {
+        _lex_push(op, os, n, cap, TTS_PH_PAU_S);
+        _lex_emit_small_num(ones, op, os, n, cap);
+    }
+}
+
+void _lex_emit_number(u32 val, u32 digits, u8 *op, u8 *os, u32 *n, u32 cap)
+{
+    if (digits == 4 && val >= 1000 && val <= 2099)
+    {
+        /* Years / AM frequencies: 1040 -> "ten forty", 1998 -> "nineteen ninety eight" */
+        u32 hi = val / 100;
+        u32 lo = val % 100;
+        _lex_emit_small_num(hi, op, os, n, cap);
+        _lex_push(op, os, n, cap, TTS_PH_PAU_S);
+        if (lo == 0)
+        {
+            _lex_emit_str("HH AH1 N D R AH D", op, os, n, cap);
+        }
+        else if (lo < 10)
+        {
+            _lex_emit_str("OW", op, os, n, cap);
+            _lex_push(op, os, n, cap, TTS_PH_PAU_S);
+            _lex_emit_small_num(lo, op, os, n, cap);
+        }
+        else
+        {
+            _lex_emit_small_num(lo, op, os, n, cap);
+        }
+        return;
+    }
+    if (val < 100)
+    {
+        _lex_emit_small_num(val, op, os, n, cap);
+        return;
+    }
+    if (val < 1000)
+    {
+        _lex_emit_small_num(val / 100, op, os, n, cap);
+        _lex_push(op, os, n, cap, TTS_PH_PAU_S);
+        _lex_emit_str("HH AH1 N D R AH D", op, os, n, cap);
+        u32 rem = val % 100;
+        if (rem > 0)
+        {
+            _lex_push(op, os, n, cap, TTS_PH_PAU_S);
+            _lex_emit_small_num(rem, op, os, n, cap);
+        }
+        return;
+    }
+    u32 th = val / 1000;
+    u32 r3 = val % 1000;
+    _lex_emit_small_num(th % 100, op, os, n, cap);
+    _lex_push(op, os, n, cap, TTS_PH_PAU_S);
+    _lex_emit_str("TH AW1 Z AH N D", op, os, n, cap);
+    if (r3 > 0)
+    {
+        _lex_push(op, os, n, cap, TTS_PH_PAU_S);
+        _lex_emit_number(r3, 3, op, os, n, cap);
+    }
+}
+
+/* ---- NRL-Style Context-Sensitive English Letter-to-Sound Fallback ---- */
+
+void _lex_g2p_word(u8 *w, u32 wlen, u8 *op, u8 *os, u32 *n, u32 cap)
+{
+    u32 start_n = *n;
+    u32 i = 0;
+
+    while (i < wlen && *n < cap)
+    {
+        u8 c0 = w[i];
+        u8 c1 = (i + 1 < wlen) ? w[i + 1] : 0;
+        u8 c2 = (i + 2 < wlen) ? w[i + 2] : 0;
+        u8 c3 = (i + 3 < wlen) ? w[i + 3] : 0;
+        u8 prev = (i > 0) ? w[i - 1] : 0;
+
+        /* Word-initial silent letters: kn-, wr-, gn-, ps- */
+        if (i == 0 && c0 == 'k' && c1 == 'n')
+        {
+            _lex_push(op, os, n, cap, TTS_PH_N);
+            i += 2;
+            continue;
+        }
+        if (i == 0 && c0 == 'w' && c1 == 'r')
+        {
+            _lex_push(op, os, n, cap, TTS_PH_R);
+            i += 2;
+            continue;
+        }
+        if (i == 0 && c0 == 'g' && c1 == 'n')
+        {
+            _lex_push(op, os, n, cap, TTS_PH_N);
+            i += 2;
+            continue;
+        }
+
+        /* Word-final -mb (climb, comb, thumb) */
+        if (c0 == 'm' && c1 == 'b' && i + 2 == wlen)
+        {
+            _lex_push(op, os, n, cap, TTS_PH_M);
+            i += 2;
+            continue;
+        }
+
+        /* 4-letter English clusters & suffixes */
+        if ((c0 == 't' || c0 == 's') && c1 == 'i' && c2 == 'o' && c3 == 'n')
+        {
+            u8 fric = (c0 == 's' && _lex_is_vowel_ch(prev)) ? TTS_PH_ZH : TTS_PH_SH;
+            _lex_push(op, os, n, cap, fric);
+            _lex_push(op, os, n, cap, TTS_PH_AH);
+            _lex_push(op, os, n, cap, TTS_PH_N);
+            i += 4;
+            continue;
+        }
+        if (c0 == 't' && c1 == 'u' && c2 == 'r' && c3 == 'e' && i + 4 == wlen)
+        {
+            _lex_push(op, os, n, cap, TTS_PH_CH);
+            _lex_push(op, os, n, cap, TTS_PH_ER);
+            i += 4;
+            continue;
+        }
+        if (c0 == 'o' && c1 == 'u' && c2 == 'g' && c3 == 'h')
+        {
+            _lex_push(op, os, n, cap, (i + 4 < wlen && w[i + 4] == 't') ? TTS_PH_AO : TTS_PH_OW);
+            i += 4;
+            continue;
+        }
+        if (c0 == 'a' && c1 == 'u' && c2 == 'g' && c3 == 'h')
+        {
+            _lex_push(op, os, n, cap, TTS_PH_AO);
+            i += 4;
+            continue;
+        }
+        if (c0 == 'm' && c1 == 'e' && c2 == 'n' && c3 == 't' && i + 4 == wlen)
+        {
+            _lex_push(op, os, n, cap, TTS_PH_M);
+            _lex_push(op, os, n, cap, TTS_PH_AH);
+            _lex_push(op, os, n, cap, TTS_PH_N);
+            _lex_push(op, os, n, cap, TTS_PH_T);
+            i += 4;
+            continue;
+        }
+        if (c0 == 'n' && c1 == 'e' && c2 == 's' && c3 == 's' && i + 4 == wlen)
+        {
+            _lex_push(op, os, n, cap, TTS_PH_N);
+            _lex_push(op, os, n, cap, TTS_PH_AH);
+            _lex_push(op, os, n, cap, TTS_PH_S);
+            i += 4;
+            continue;
+        }
+        if ((c0 == 'a' || c0 == 'i') && c1 == 'b' && c2 == 'l' && c3 == 'e' && i + 4 == wlen && i >= 2)
+        {
+            _lex_push(op, os, n, cap, TTS_PH_AH);
+            _lex_push(op, os, n, cap, TTS_PH_B);
+            _lex_push(op, os, n, cap, TTS_PH_AH);
+            _lex_push(op, os, n, cap, TTS_PH_L);
+            i += 4;
+            continue;
+        }
+
+        /* 3-letter clusters */
+        if (c0 == 'i' && c1 == 'g' && c2 == 'h')
+        {
+            _lex_push(op, os, n, cap, TTS_PH_AY);
+            i += 3;
+            continue;
+        }
+        if (c0 == 'i' && c1 == 'n' && c2 == 'g' && i + 3 == wlen && i >= 2)
+        {
+            _lex_push(op, os, n, cap, TTS_PH_IH);
+            _lex_push(op, os, n, cap, TTS_PH_NG);
+            i += 3;
+            continue;
+        }
+        if (c0 == 'o' && c1 == 'u' && c2 == 's' && i + 3 == wlen && i >= 2)
+        {
+            _lex_push(op, os, n, cap, TTS_PH_AH);
+            _lex_push(op, os, n, cap, TTS_PH_S);
+            i += 3;
+            continue;
+        }
+        if (c0 == 'f' && c1 == 'u' && c2 == 'l' && i + 3 == wlen && i >= 2)
+        {
+            _lex_push(op, os, n, cap, TTS_PH_F);
+            _lex_push(op, os, n, cap, TTS_PH_AH);
+            _lex_push(op, os, n, cap, TTS_PH_L);
+            i += 3;
+            continue;
+        }
+        if (c0 == 't' && c1 == 'c' && c2 == 'h')
+        {
+            _lex_push(op, os, n, cap, TTS_PH_CH);
+            i += 3;
+            continue;
+        }
+        if (c0 == 'd' && c1 == 'g' && c2 == 'e')
+        {
+            _lex_push(op, os, n, cap, TTS_PH_JH);
+            i += 3;
+            continue;
+        }
+        if (c0 == 'a' && c1 == 'i' && c2 == 'r')
+        {
+            _lex_push(op, os, n, cap, TTS_PH_EH);
+            _lex_push(op, os, n, cap, TTS_PH_R);
+            i += 3;
+            continue;
+        }
+        if (c0 == 'e' && c1 == 'a' && c2 == 'r')
+        {
+            _lex_push(op, os, n, cap, TTS_PH_IH);
+            _lex_push(op, os, n, cap, TTS_PH_R);
+            i += 3;
+            continue;
+        }
+        if (c0 == 'o' && c1 == 'r' && c2 == 'e' && i + 3 == wlen)
+        {
+            _lex_push(op, os, n, cap, TTS_PH_AO);
+            _lex_push(op, os, n, cap, TTS_PH_R);
+            i += 3;
+            continue;
+        }
+
+        /* 2-letter consonant digraphs */
+        if (c0 == 'c' && c1 == 'h') { _lex_push(op, os, n, cap, TTS_PH_CH); i += 2; continue; }
+        if (c0 == 's' && c1 == 'h') { _lex_push(op, os, n, cap, TTS_PH_SH); i += 2; continue; }
+        if (c0 == 'p' && c1 == 'h') { _lex_push(op, os, n, cap, TTS_PH_F);  i += 2; continue; }
+        if (c0 == 'w' && c1 == 'h') { _lex_push(op, os, n, cap, (c2 == 'o') ? TTS_PH_HH : TTS_PH_W); i += 2; continue; }
+        if (c0 == 'n' && c1 == 'g') { _lex_push(op, os, n, cap, TTS_PH_NG); i += 2; continue; }
+        if (c0 == 'n' && c1 == 'k') { _lex_push(op, os, n, cap, TTS_PH_NG); _lex_push(op, os, n, cap, TTS_PH_K); i += 2; continue; }
+        if (c0 == 'c' && c1 == 'k') { _lex_push(op, os, n, cap, TTS_PH_K);  i += 2; continue; }
+        if (c0 == 'q' && c1 == 'u') { _lex_push(op, os, n, cap, TTS_PH_K);  _lex_push(op, os, n, cap, TTS_PH_W); i += 2; continue; }
+        if (c0 == 't' && c1 == 'h')
+        {
+            bool voiced = (i == 0 && (c2 == 'e' || c2 == 'a' || c2 == 'i' || c2 == 'o')) ||
+                          (i > 0 && _lex_is_vowel_ch(prev) && _lex_is_vowel_ch(c2));
+            _lex_push(op, os, n, cap, voiced ? TTS_PH_DH : TTS_PH_TH);
+            i += 2;
+            continue;
+        }
+
+        /* 2-letter vowel digraphs & true diphthongs */
+        if (c0 == 'e' && (c1 == 'e' || c1 == 'a'))
+        {
+            _lex_push(op, os, n, cap, (c1 == 'a' && (c2 == 'd' || c2 == 't' || c2 == 'l') && c3 == 0) ? TTS_PH_EH : TTS_PH_IY);
+            i += 2;
+            continue;
+        }
+        if (c0 == 'o' && c1 == 'o')
+        {
+            _lex_push(op, os, n, cap, (c2 == 'd' || c2 == 'k' || c2 == 't') ? TTS_PH_UH : TTS_PH_UW);
+            i += 2;
+            continue;
+        }
+        if (c0 == 'o' && c1 == 'u') { _lex_push(op, os, n, cap, TTS_PH_AW); i += 2; continue; }
+        if (c0 == 'o' && c1 == 'w') { _lex_push(op, os, n, cap, (i + 2 == wlen || c2 == 'n' || c2 == 's') ? TTS_PH_OW : TTS_PH_AW); i += 2; continue; }
+        if (c0 == 'a' && (c1 == 'i' || c1 == 'y')) { _lex_push(op, os, n, cap, TTS_PH_EY); i += 2; continue; }
+        if (c0 == 'o' && (c1 == 'i' || c1 == 'y')) { _lex_push(op, os, n, cap, TTS_PH_OY); i += 2; continue; }
+        if (c0 == 'o' && c1 == 'a') { _lex_push(op, os, n, cap, TTS_PH_OW); i += 2; continue; }
+        if (c0 == 'a' && (c1 == 'u' || c1 == 'w')) { _lex_push(op, os, n, cap, TTS_PH_AO); i += 2; continue; }
+        if (c0 == 'e' && (c1 == 'w' || c1 == 'u')) { _lex_push(op, os, n, cap, TTS_PH_UW); i += 2; continue; }
+        if (c0 == 'i' && c1 == 'e') { _lex_push(op, os, n, cap, (i + 2 == wlen) ? TTS_PH_AY : TTS_PH_IY); i += 2; continue; }
+        if (c0 == 'e' && c1 == 'i') { _lex_push(op, os, n, cap, TTS_PH_EY); i += 2; continue; }
+        if ((c0 == 'e' || c0 == 'i' || c0 == 'u') && c1 == 'r') { _lex_push(op, os, n, cap, TTS_PH_ER); i += 2; continue; }
+        if (c0 == 'a' && c1 == 'r') { _lex_push(op, os, n, cap, TTS_PH_AA); _lex_push(op, os, n, cap, TTS_PH_R); i += 2; continue; }
+        if (c0 == 'o' && c1 == 'r') { _lex_push(op, os, n, cap, TTS_PH_AO); _lex_push(op, os, n, cap, TTS_PH_R); i += 2; continue; }
+
+        /* Word-final -le after consonant (table, bottle, pebble, little) */
+        if (c0 == 'l' && c1 == 'e' && i + 2 == wlen && i >= 1 && !_lex_is_vowel_ch(prev))
+        {
+            _lex_push(op, os, n, cap, TTS_PH_AH);
+            _lex_push(op, os, n, cap, TTS_PH_L);
+            i += 2;
+            continue;
+        }
+
+        /* Collapse double consonants */
+        if (c0 == c1 && !_lex_is_vowel_ch(c0))
+        {
+            i++;
+            continue;
+        }
+
+        bool magic_e = (_lex_is_vowel_ch(c0) && c1 != 0 && !_lex_is_vowel_ch(c1) &&
+                        c2 == 'e' && (i + 3 == wlen || c3 == 's' || c3 == 'd'));
+
+        /* Single letters */
+        if (c0 == 'a')
+        {
+            if (magic_e)                           { _lex_push(op, os, n, cap, TTS_PH_EY); }
+            else if (c1 == 'l' && (c2 == 'l' || c2 == 'k' || c2 == 't')) { _lex_push(op, os, n, cap, TTS_PH_AO); }
+            else                                   { _lex_push(op, os, n, cap, TTS_PH_AE); }
+        }
+        else if (c0 == 'e')
+        {
+            if (i + 1 == wlen && i >= 2 && !_lex_is_vowel_ch(prev))
+            {
+                i++;
+                continue; /* silent final -e */
+            }
+            _lex_push(op, os, n, cap, (magic_e || i + 1 == wlen) ? TTS_PH_IY : TTS_PH_EH);
+        }
+        else if (c0 == 'i')
+        {
+            if (magic_e || i + 1 == wlen || (c1 == 'n' && c2 == 'd' && i + 3 == wlen))
+            {
+                _lex_push(op, os, n, cap, TTS_PH_AY);
+            }
+            else
+            {
+                _lex_push(op, os, n, cap, TTS_PH_IH);
+            }
+        }
+        else if (c0 == 'o')
+        {
+            if (magic_e || i + 1 == wlen || (c1 == 'l' && c2 == 'd' && i + 3 == wlen))
+            {
+                _lex_push(op, os, n, cap, TTS_PH_OW);
+            }
+            else
+            {
+                _lex_push(op, os, n, cap, TTS_PH_AA);
+            }
+        }
+        else if (c0 == 'u')
+        {
+            _lex_push(op, os, n, cap, magic_e ? TTS_PH_UW : TTS_PH_AH);
+        }
+        else if (c0 == 'y')
+        {
+            if (i == 0)                       { _lex_push(op, os, n, cap, TTS_PH_Y); }
+            else if (i + 1 == wlen && wlen <= 3) { _lex_push(op, os, n, cap, TTS_PH_AY); }
+            else if (i + 1 == wlen)           { _lex_push(op, os, n, cap, TTS_PH_IY); }
+            else                              { _lex_push(op, os, n, cap, TTS_PH_IH); }
+        }
+        else if (c0 == 'b') { _lex_push(op, os, n, cap, TTS_PH_B); }
+        else if (c0 == 'c') { _lex_push(op, os, n, cap, (c1 == 'e' || c1 == 'i' || c1 == 'y') ? TTS_PH_S : TTS_PH_K); }
+        else if (c0 == 'd') { _lex_push(op, os, n, cap, TTS_PH_D); }
+        else if (c0 == 'f') { _lex_push(op, os, n, cap, TTS_PH_F); }
+        else if (c0 == 'g') { _lex_push(op, os, n, cap, (c1 == 'e' || c1 == 'i' || c1 == 'y') ? TTS_PH_JH : TTS_PH_G); }
+        else if (c0 == 'h') { _lex_push(op, os, n, cap, TTS_PH_HH); }
+        else if (c0 == 'j') { _lex_push(op, os, n, cap, TTS_PH_JH); }
+        else if (c0 == 'k') { _lex_push(op, os, n, cap, TTS_PH_K); }
+        else if (c0 == 'l') { _lex_push(op, os, n, cap, TTS_PH_L); }
+        else if (c0 == 'm') { _lex_push(op, os, n, cap, TTS_PH_M); }
+        else if (c0 == 'n') { _lex_push(op, os, n, cap, TTS_PH_N); }
+        else if (c0 == 'p') { _lex_push(op, os, n, cap, TTS_PH_P); }
+        else if (c0 == 'q') { _lex_push(op, os, n, cap, TTS_PH_K); }
+        else if (c0 == 'r') { _lex_push(op, os, n, cap, TTS_PH_R); }
+        else if (c0 == 's')
+        {
+            bool z_end = (i + 1 == wlen && i > 0 && (*n > start_n) &&
+                          !_lex_is_voiceless_ph(op[*n - 1]) && !_lex_is_sibilant_ph(op[*n - 1]));
+            _lex_push(op, os, n, cap, z_end ? TTS_PH_Z : TTS_PH_S);
+        }
+        else if (c0 == 't') { _lex_push(op, os, n, cap, TTS_PH_T); }
+        else if (c0 == 'v') { _lex_push(op, os, n, cap, TTS_PH_V); }
+        else if (c0 == 'w') { _lex_push(op, os, n, cap, TTS_PH_W); }
+        else if (c0 == 'x') { _lex_push(op, os, n, cap, TTS_PH_K); _lex_push(op, os, n, cap, TTS_PH_S); }
+        else if (c0 == 'z') { _lex_push(op, os, n, cap, TTS_PH_Z); }
+
+        i++;
+    }
+
+    /* Assign primary stress to first syllable vowel if none marked yet */
+    if (os)
+    {
+        for (u32 k = start_n; k < *n; k++)
+        {
+            if (_lex_is_vowel_ph(op[k]))
+            {
+                os[k] = TTS_STRESS_PRIMARY;
+                break;
+            }
+        }
+    }
+}
+
+void _lex_emit_word(u8 *w, u32 wlen, u8 *op, u8 *os, u32 *n, u32 cap)
+{
+    if (wlen == 0)
+    {
+        return;
+    }
+
+    /* 1. Direct lexicon hit */
+    if (lexicon_lookup(w, wlen, op, os, n, cap))
+    {
+        return;
+    }
+
+    /* 2. Strip possessive 's */
+    if (wlen >= 3 && w[wlen - 2] == '\'' && w[wlen - 1] == 's')
+    {
+        u32 pre = *n;
+        _lex_emit_word(w, wlen - 2, op, os, n, cap);
+        if (*n > pre)
+        {
+            u8 last = op[*n - 1];
+            if (_lex_is_sibilant_ph(last))      { _lex_push(op, os, n, cap, TTS_PH_IH); _lex_push(op, os, n, cap, TTS_PH_Z); }
+            else if (_lex_is_voiceless_ph(last)) { _lex_push(op, os, n, cap, TTS_PH_S); }
+            else                                 { _lex_push(op, os, n, cap, TTS_PH_Z); }
+        }
+        return;
+    }
+
+    /* 3. Morphological suffix decomposition against the 520-word lexicon */
+    if (wlen >= 4 && w[wlen - 1] == 's' && w[wlen - 2] != 's')
+    {
+        u32 pre = *n;
+        if (lexicon_lookup(w, wlen - 1, op, os, n, cap))
+        {
+            u8 last = (*n > pre) ? op[*n - 1] : TTS_PH_AH;
+            if (_lex_is_sibilant_ph(last))      { _lex_push(op, os, n, cap, TTS_PH_IH); _lex_push(op, os, n, cap, TTS_PH_Z); }
+            else if (_lex_is_voiceless_ph(last)) { _lex_push(op, os, n, cap, TTS_PH_S); }
+            else                                 { _lex_push(op, os, n, cap, TTS_PH_Z); }
+            return;
+        }
+        if (wlen >= 5 && w[wlen - 2] == 'e' && lexicon_lookup(w, wlen - 2, op, os, n, cap))
+        {
+            _lex_push(op, os, n, cap, TTS_PH_IH);
+            _lex_push(op, os, n, cap, TTS_PH_Z);
+            return;
+        }
+    }
+
+    if (wlen >= 5 && w[wlen - 2] == 'e' && w[wlen - 1] == 'd')
+    {
+        u32 pre = *n;
+        bool hit = lexicon_lookup(w, wlen - 2, op, os, n, cap);
+        if (!hit)
+        {
+            hit = lexicon_lookup(w, wlen - 1, op, os, n, cap); /* e.g. loved -> love + d */
+        }
+        if (hit && *n > pre)
+        {
+            u8 last = op[*n - 1];
+            if (last == TTS_PH_T || last == TTS_PH_D) { _lex_push(op, os, n, cap, TTS_PH_AH); _lex_push(op, os, n, cap, TTS_PH_D); }
+            else if (_lex_is_voiceless_ph(last))      { _lex_push(op, os, n, cap, TTS_PH_T); }
+            else                                      { _lex_push(op, os, n, cap, TTS_PH_D); }
+            return;
+        }
+    }
+
+    if (wlen >= 6 && w[wlen - 3] == 'i' && w[wlen - 2] == 'n' && w[wlen - 1] == 'g')
+    {
+        if (lexicon_lookup(w, wlen - 3, op, os, n, cap))
+        {
+            _lex_push(op, os, n, cap, TTS_PH_IH);
+            _lex_push(op, os, n, cap, TTS_PH_NG);
+            return;
+        }
+        u8 stem[40];
+        if (wlen - 3 < 38)
+        {
+            c::memcpy(&stem[0], w, (u64)(wlen - 3));
+            stem[wlen - 3] = 'e';
+            stem[wlen - 2] = 0;
+            if (lexicon_lookup(&stem[0], wlen - 2, op, os, n, cap))
+            {
+                _lex_push(op, os, n, cap, TTS_PH_IH);
+                _lex_push(op, os, n, cap, TTS_PH_NG);
+                return;
+            }
+        }
+    }
+
+    if (wlen >= 5 && w[wlen - 2] == 'l' && w[wlen - 1] == 'y')
+    {
+        if (lexicon_lookup(w, wlen - 2, op, os, n, cap))
+        {
+            _lex_push(op, os, n, cap, TTS_PH_L);
+            _lex_push(op, os, n, cap, TTS_PH_IY);
+            return;
+        }
+    }
+
+    /* 4. NRL-style context-sensitive English letter-to-sound rules */
+    _lex_g2p_word(w, wlen, op, os, n, cap);
+}
+
+//# Convert ASCII English text (stripping inline {tags}) into phoneme IDs and optional stress flags.
+u32 text_to_tokens(u8 *text, u8 *out_ph, u8 *out_stress, u32 cap)
+{
+    if (!text || !out_ph || cap == 0)
+    {
+        return 0;
+    }
+
+    u32 n = 0;
+    u32 i = 0;
+    while (text[i] != 0 && n < cap)
+    {
+        u8 ch = text[i];
+
+        /* Inline dialogue markup: {p} -> long pause; strip {s}/{/s}/{r}/{y}/{c}/{/c} */
+        if (ch == '{')
+        {
+            u32 j = i + 1;
+            while (text[j] != 0 && text[j] != '}' && (j - i) < 16)
+            {
+                j++;
+            }
+            if (text[j] == '}')
+            {
+                if (j == i + 2 && _lex_lower(text[i + 1]) == 'p')
+                {
+                    _lex_push(out_ph, out_stress, &n, cap, TTS_PH_PAU_L);
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+
+        /* Ellipsis "..." -> single clean long pause */
+        if (ch == '.' && text[i + 1] == '.' && text[i + 2] == '.')
+        {
+            _lex_push(out_ph, out_stress, &n, cap, TTS_PH_PAU_L);
+            i += 3;
+            continue;
+        }
+
+        /* Whitespace & dashes */
+        if (ch == ' ' || ch == '\t' || ch == '-')
+        {
+            if (n > 0 && out_ph[n - 1] > TTS_PH_PAU_L)
+            {
+                _lex_push(out_ph, out_stress, &n, cap, TTS_PH_PAU_S);
+            }
+            i++;
+            continue;
+        }
+
+        /* Clause pauses */
+        if (ch == ',' || ch == ';' || ch == ':')
+        {
+            if (n > 0 && out_ph[n - 1] != TTS_PH_PAU_M && out_ph[n - 1] != TTS_PH_PAU_L)
+            {
+                _lex_push(out_ph, out_stress, &n, cap, TTS_PH_PAU_M, TTS_STRESS_CLAUSE);
+            }
+            i++;
+            continue;
+        }
+
+        /* Sentence pauses */
+        if (ch == '.' || ch == '!' || ch == '?' || ch == '\n')
+        {
+            if (n > 0 && out_ph[n - 1] != TTS_PH_PAU_L)
+            {
+                _lex_push(out_ph, out_stress, &n, cap, TTS_PH_PAU_L);
+            }
+            i++;
+            continue;
+        }
+
+        /* Numbers, decimals (94.7), and clock times (2:30, 8:30) */
+        if (_lex_is_digit(ch))
+        {
+            u32 val = 0;
+            u32 digs = 0;
+            while (_lex_is_digit(text[i]) && digs < 6)
+            {
+                val = val * 10 + (u32)(text[i] - '0');
+                digs++;
+                i++;
+            }
+            _lex_emit_number(val, digs, out_ph, out_stress, &n, cap);
+
+            /* Clock time HH:MM (e.g. 2:30, 8:30, 3:00) */
+            if (text[i] == ':' && _lex_is_digit(text[i + 1]) && _lex_is_digit(text[i + 2]))
+            {
+                u32 mins = (u32)(text[i + 1] - '0') * 10 + (u32)(text[i + 2] - '0');
+                i += 3;
+                _lex_push(out_ph, out_stress, &n, cap, TTS_PH_PAU_S);
+                if (mins == 0)
+                {
+                    _lex_emit_str("AH K L AA1 K", out_ph, out_stress, &n, cap);
+                }
+                else if (mins < 10)
+                {
+                    _lex_emit_str("OW", out_ph, out_stress, &n, cap);
+                    _lex_push(out_ph, out_stress, &n, cap, TTS_PH_PAU_S);
+                    _lex_emit_small_num(mins, out_ph, out_stress, &n, cap);
+                }
+                else
+                {
+                    _lex_emit_small_num(mins, out_ph, out_stress, &n, cap);
+                }
+                continue;
+            }
+
+            /* Decimal point (e.g. 94.7 -> "ninety four point seven") */
+            if (text[i] == '.' && _lex_is_digit(text[i + 1]))
+            {
+                i++;
+                _lex_push(out_ph, out_stress, &n, cap, TTS_PH_PAU_S);
+                _lex_emit_str("P OY1 N T", out_ph, out_stress, &n, cap);
+                while (_lex_is_digit(text[i]) && n < cap)
+                {
+                    _lex_push(out_ph, out_stress, &n, cap, TTS_PH_PAU_S);
+                    _lex_emit_small_num((u32)(text[i] - '0'), out_ph, out_stress, &n, cap);
+                    i++;
+                }
+            }
+            continue;
+        }
+
+        /* Alphabetic word (allowing internal apostrophes for contractions like don't / it's) */
+        if (_lex_is_alpha(ch))
+        {
+            u8  word[40];
+            u32 wlen = 0;
+            while (text[i] != 0 && wlen < 38)
+            {
+                if (_lex_is_alpha(text[i]))
+                {
+                    word[wlen++] = _lex_lower(text[i++]);
+                }
+                else if (text[i] == '\'' && _lex_is_alpha(text[i + 1]))
+                {
+                    word[wlen++] = '\'';
+                    i++;
+                }
+                else
+                {
+                    break;
+                }
+            }
+            word[wlen] = 0;
+            _lex_emit_word(&word[0], wlen, out_ph, out_stress, &n, cap);
+            continue;
+        }
+
+        i++;
+    }
+
+    return n;
+}
+
+} // namespace tts
+
+#endif

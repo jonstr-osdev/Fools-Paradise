@@ -18,11 +18,16 @@
 
 #include "/lib/c/all.mosl"
 #include "/lib/math.mosl"
+#include "/lib/json.mosl"
 #include "/lib/sea/ui.mosl"
 #include "/lib/sea/tts.mosl"
 
 #define SEA_DLG_MAX_TEXT     384
 #define SEA_DLG_MAX_CHOICES  4
+
+#define SEA_DLG_KIND_DIALOGUE 0
+#define SEA_DLG_KIND_NOTE     1
+#define SEA_DLG_KIND_LORE     2
 
 #define SEA_DLG_SKIN_PAPER   0
 #define SEA_DLG_SKIN_NAVY    1
@@ -310,7 +315,7 @@ void dialogue_show(dialogue_t *d, aot_mixer_t *mixer, u8 *speaker, u8 *tmpl,
             if (tts_stream_begin(&d->tts_stream, &d->rendered[0], &tp))
             {
                 d->tts_pending_play = true;
-                if (tts_stream_step(&d->tts_stream, 1800))
+                if (tts_stream_step(&d->tts_stream, 4096))
                 {
                     d->tts_pending_play = false;
                     if (d->tts_stream.out_idx > 0 &&
@@ -375,12 +380,12 @@ bool dialogue_update(dialogue_t *d, f32 dt, bool accept_pressed, i32 move_dir = 
         return false;
     }
 
-    /* Advance incremental TTS synthesis in bounded ~1.8 ms slices (0 frame spikes!) */
+    /* Advance incremental TTS synthesis in bounded block-aligned slices (4096 samples = 8 FFT blocks) */
     if (d->tts_pending_play)
     {
         if (d->tts_stream.active)
         {
-            tts_stream_step(&d->tts_stream, 1800);
+            tts_stream_step(&d->tts_stream, 4096);
         }
         if (d->tts_stream.done)
         {
@@ -565,10 +570,15 @@ void dialogue_draw(dialogue_t *d, ui_ctx_t *ui, i32 vp_x, i32 vp_y, i32 vp_w, i3
     i32 gw = (ui->gw >= 6) ? ui->gw : 8;
     i32 gh = (ui->gh >= 10) ? ui->gh : 16;
 
-    i32 box_w = vp_w - 48;
-    if (box_w > 780)
+    i32 max_box_w = gw * 96;
+    if (max_box_w < 780)
     {
-        box_w = 780;
+        max_box_w = 780;
+    }
+    i32 box_w = vp_w - 48;
+    if (box_w > max_box_w)
+    {
+        box_w = max_box_w;
     }
     if (box_w < 150)
     {
@@ -588,7 +598,8 @@ void dialogue_draw(dialogue_t *d, ui_ctx_t *ui, i32 vp_x, i32 vp_y, i32 vp_w, i3
     i32 show_rows = (req_lines > 4) ? req_lines : 4;
     i32 line_h    = gh + 4;
     i32 choice_h  = (d->choice_count > 0) ? ((i32)d->choice_count * (gh + 6) + 8) : 0;
-    i32 box_h     = line_h * show_rows + pad_t + 16 + choice_h;
+    i32 footer_h  = (d->choice_count == 0) ? (gh + 8) : 0;
+    i32 box_h     = line_h * show_rows + pad_t + 16 + choice_h + footer_h;
     i32 max_box_h = (vp_h * 68) / 100;
     if (max_box_h < 96)
     {
@@ -710,7 +721,11 @@ void dialogue_draw(dialogue_t *d, ui_ctx_t *ui, i32 vp_x, i32 vp_y, i32 vp_w, i3
     /* Top-right [X] Close tab for non-choice dialogues (unmistakable 1-click dismissal) */
     if (d->choice_count == 0)
     {
-        i32 xw = 84;
+        i32 xw = 9 * gw + 18;
+        if (xw < 84)
+        {
+            xw = 84;
+        }
         i32 xh = gh + 6;
         i32 xx = bx + box_w - xw - 16;
         i32 xy = by - xh + 4;
@@ -755,7 +770,7 @@ void dialogue_draw(dialogue_t *d, ui_ctx_t *ui, i32 vp_x, i32 vp_y, i32 vp_w, i3
     }
 
     /* Word-wrapped typewriter body text (reusing pad_l/pad_r/pad_t/max_cols measured above) */
-    i32 body_bottom = by + box_h - 10 - ((d->shown_chars >= d->total_chars && d->choice_count > 0) ? choice_h : 0);
+    i32 body_bottom = by + box_h - 10 - footer_h - ((d->shown_chars >= d->total_chars && d->choice_count > 0) ? choice_h : 0);
     i32 cur_x = bx + pad_l;
     i32 cur_y = by + pad_t;
     i32 col   = 0;
@@ -985,6 +1000,258 @@ void dialogue_draw(dialogue_t *d, ui_ctx_t *ui, i32 vp_x, i32 vp_y, i32 vp_w, i3
             }
         }
     }
+}
+
+/* ---- Data-Driven Dialogue / Note / Lore Bank (JSON Persisted) ---- */
+
+struct dialogue_entry_t
+{
+    u32 id;
+    u32 kind;          /* SEA_DLG_KIND_DIALOGUE / NOTE / LORE */
+    u32 tts_voice;
+    u32 skin;
+    u32 tag;
+    u32 choice_count;
+    u8  key[32];
+    u8  speaker[32];
+    u8  title[48];
+    u8  text[SEA_DLG_MAX_TEXT];
+    u8  choices[SEA_DLG_MAX_CHOICES][48];
+};
+
+struct dialogue_bank_t
+{
+    dialogue_entry_t *entries;
+    u32               count;
+    u32               cap;
+};
+
+void dialogue_bank_init(dialogue_bank_t *b)
+{
+    if (!b)
+    {
+        return;
+    }
+    c::memset((u8 *)b, 0, sizeof(dialogue_bank_t));
+}
+
+void dialogue_bank_shutdown(dialogue_bank_t *b)
+{
+    if (!b)
+    {
+        return;
+    }
+    if (b->entries)
+    {
+        c::free((u8 *)b->entries);
+    }
+    c::memset((u8 *)b, 0, sizeof(dialogue_bank_t));
+}
+
+//# Add or overwrite a dialogue/note/lore entry by id (or append if id is new).
+bool dialogue_bank_add(dialogue_bank_t *b, dialogue_entry_t *e)
+{
+    if (!b || !e)
+    {
+        return false;
+    }
+    if (e->id != 0)
+    {
+        for (u32 i = 0; i < b->count; i++)
+        {
+            if (b->entries[i].id == e->id)
+            {
+                b->entries[i] = *e;
+                return true;
+            }
+        }
+    }
+    if (b->count >= b->cap)
+    {
+        u32 ncap = (b->cap > 0) ? (b->cap * 2) : 16;
+        dialogue_entry_t *ne = (dialogue_entry_t *)c::realloc((u8 *)b->entries, (u64)ncap * sizeof(dialogue_entry_t));
+        if (!ne)
+        {
+            return false;
+        }
+        b->entries = ne;
+        b->cap     = ncap;
+    }
+    b->entries[b->count] = *e;
+    if (b->entries[b->count].id == 0)
+    {
+        b->entries[b->count].id = b->count + 1;
+    }
+    if (b->entries[b->count].choice_count > SEA_DLG_MAX_CHOICES)
+    {
+        b->entries[b->count].choice_count = SEA_DLG_MAX_CHOICES;
+    }
+    b->count++;
+    return true;
+}
+
+dialogue_entry_t *dialogue_bank_find(dialogue_bank_t *b, u32 id)
+{
+    if (!b || id == 0 || !b->entries)
+    {
+        return (dialogue_entry_t *)(0);
+    }
+    for (u32 i = 0; i < b->count; i++)
+    {
+        if (b->entries[i].id == id)
+        {
+            return &b->entries[i];
+        }
+    }
+    return (dialogue_entry_t *)(0);
+}
+
+dialogue_entry_t *dialogue_bank_find_key(dialogue_bank_t *b, u8 *key)
+{
+    if (!b || !key || key[0] == 0 || !b->entries)
+    {
+        return (dialogue_entry_t *)(0);
+    }
+    for (u32 i = 0; i < b->count; i++)
+    {
+        if (c::strcmp(&b->entries[i].key[0], key) == 0)
+        {
+            return &b->entries[i];
+        }
+    }
+    return (dialogue_entry_t *)(0);
+}
+
+//# Serialize a dialogue_bank_t into json::writer_t.
+bool dialogue_bank_serialize_json(dialogue_bank_t *b, json::writer_t *w)
+{
+    if (!b || !w)
+    {
+        return false;
+    }
+    json::w_obj_begin(w);
+    json::w_kv_u64(w, "version", 1);
+    json::w_key(w, "entries");
+    json::w_arr_begin(w);
+    for (u32 i = 0; i < b->count; i++)
+    {
+        dialogue_entry_t *e = &b->entries[i];
+        json::w_obj_begin(w);
+        json::w_kv_u64(w, "id", (u64)e->id);
+        json::w_kv_u64(w, "kind", (u64)e->kind);
+        json::w_kv_str(w, "key", &e->key[0]);
+        json::w_kv_str(w, "speaker", &e->speaker[0]);
+        json::w_kv_str(w, "title", &e->title[0]);
+        json::w_kv_str(w, "text", &e->text[0]);
+        json::w_kv_u64(w, "tts_voice", (u64)e->tts_voice);
+        json::w_kv_u64(w, "skin", (u64)e->skin);
+        json::w_kv_u64(w, "tag", (u64)e->tag);
+        if (e->choice_count > 0)
+        {
+            json::w_key(w, "choices");
+            json::w_arr_begin(w);
+            for (u32 ci = 0; ci < e->choice_count && ci < SEA_DLG_MAX_CHOICES; ci++)
+            {
+                json::w_str(w, &e->choices[ci][0]);
+            }
+            json::w_arr_end(w);
+        }
+        json::w_obj_end(w);
+    }
+    json::w_arr_end(w);
+    json::w_obj_end(w);
+    return !w->oom;
+}
+
+//# Atomically save a dialogue_bank_t to FPFS as JSON.
+bool dialogue_bank_save_json_fpfs(dialogue_bank_t *b, u8 *fpfs_path)
+{
+    json::writer_t w;
+    if (!json::w_init(&w, 4096, true))
+    {
+        return false;
+    }
+    bool ok = dialogue_bank_serialize_json(b, &w) && json::w_save_fpfs(&w, fpfs_path);
+    json::w_free(&w);
+    return ok;
+}
+
+//# Load a dialogue_bank_t from JSON text.
+bool dialogue_bank_deserialize_json(dialogue_bank_t *b, u8 *text, u32 len)
+{
+    if (!b || !text || len < 2)
+    {
+        return false;
+    }
+    json::doc_t doc;
+    if (!json::parse(&doc, text, len))
+    {
+        return false;
+    }
+    i32 root = doc.root;
+    if (root < 0 || doc.nodes[root].type != JSON_OBJECT)
+    {
+        json::free(&doc);
+        return false;
+    }
+
+    b->count = 0;
+    i32 nent = json::obj_get(&doc, root, "entries");
+    u32 ecnt = json::arr_len(&doc, nent);
+    for (u32 i = 0; i < ecnt; i++)
+    {
+        i32 o = json::arr_get(&doc, nent, i);
+        dialogue_entry_t e;
+        c::memset((u8 *)&e, 0, sizeof(dialogue_entry_t));
+        e.id        = json::as_u32(&doc, json::obj_get(&doc, o, "id"), i + 1);
+        e.kind      = json::as_u32(&doc, json::obj_get(&doc, o, "kind"), SEA_DLG_KIND_DIALOGUE);
+        e.tts_voice = json::as_u32(&doc, json::obj_get(&doc, o, "tts_voice"), SEA_TTS_VOICE_UNCANNY);
+        e.skin      = json::as_u32(&doc, json::obj_get(&doc, o, "skin"), SEA_DLG_SKIN_PAPER);
+        e.tag       = json::as_u32(&doc, json::obj_get(&doc, o, "tag"), 0);
+        json::copy_str(&doc, json::obj_get(&doc, o, "key"), &e.key[0], 32, "");
+        json::copy_str(&doc, json::obj_get(&doc, o, "speaker"), &e.speaker[0], 32, "");
+        json::copy_str(&doc, json::obj_get(&doc, o, "title"), &e.title[0], 48, "");
+        json::copy_str(&doc, json::obj_get(&doc, o, "text"), &e.text[0], SEA_DLG_MAX_TEXT, "");
+        i32 nch = json::obj_get(&doc, o, "choices");
+        u32 chc = json::arr_len(&doc, nch);
+        for (u32 ci = 0; ci < chc && ci < SEA_DLG_MAX_CHOICES; ci++)
+        {
+            json::copy_str(&doc, json::arr_get(&doc, nch, ci), &e.choices[e.choice_count][0], 48, "");
+            e.choice_count++;
+        }
+        dialogue_bank_add(b, &e);
+    }
+    json::free(&doc);
+    return true;
+}
+
+//# Load a dialogue_bank_t from a JSON file on FPFS.
+bool dialogue_bank_load_json_fpfs(dialogue_bank_t *b, u8 *fpfs_path)
+{
+    if (!b || !fpfs_path || fpfs_path[0] == 0)
+    {
+        return false;
+    }
+    fpfs_dirent_t ent;
+    if (c::fpfs_resolve_path(fpfs_path, 0, 0, (u8 *)&ent) < 0 || (ent.flags & FPFS_FLAG_DIR) != 0 || ent.size == 0)
+    {
+        return false;
+    }
+    u8 *buf = (u8 *)c::malloc((u64)ent.size + 1);
+    if (!buf)
+    {
+        return false;
+    }
+    i32 n = c::fpfs_read((u8 *)&ent, buf, ent.size);
+    if (n <= 0)
+    {
+        c::free(buf);
+        return false;
+    }
+    buf[n] = 0;
+    bool ok = dialogue_bank_deserialize_json(b, buf, (u32)n);
+    c::free(buf);
+    return ok;
 }
 
 } // namespace sea

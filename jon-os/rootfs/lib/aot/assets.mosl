@@ -17,6 +17,7 @@
 #include "/lib/aot/mixer.mosl"
 #include "/lib/doc.mosl"
 #include "/lib/gfx/tex.mosl"
+#include "/lib/gfx/tex_ver.mosl"
 #include "/lib/sea/mesh.mosl"
 #include "/lib/sea/model_io.mosl"
 
@@ -27,10 +28,11 @@
 #define ASSET_SOUND        4
 #define ASSET_TEXT         5
 
-#define ASSET_FLAG_PINNED  1
-#define ASSET_NAME_MAX     48
-#define ASSET_SRC_PATH_MAX 128
-#define ASSET_BUCKET_TOMB  0xFFFFFFFF
+#define ASSET_FLAG_PINNED    1
+#define ASSET_FLAG_ALPHA_KEY 2
+#define ASSET_NAME_MAX       48
+#define ASSET_SRC_PATH_MAX   128
+#define ASSET_BUCKET_TOMB    0xFFFFFFFF
 
 #define ASSET_SRC_NONE     0
 #define ASSET_SRC_OBJ      1
@@ -53,7 +55,9 @@ struct asset_t {
     u32 kind;
     u32 flags;
     u32 src_kind;
-    u32 _spad;
+    u32 alpha_key_rgb;
+    u8  alpha_key_tol;
+    u8  _imp_pad[3];
     u8  name[ASSET_NAME_MAX];
     u8  src_path[ASSET_SRC_PATH_MAX];
     union {
@@ -328,6 +332,7 @@ void _assets_free_payload(asset_mgr_t *am, asset_t *a, u64 h)
 
     if (a->kind == ASSET_TEX)
     {
+        gfx::tex_forget_version(&a->tex);
         if (a->tex.pixels)
         {
             c::free((u8 *)a->tex.pixels);
@@ -580,6 +585,7 @@ u64 assets_push_tex(asset_mgr_t *am, u8 *name, gfx::tex_t *tmp)
 
     asset_t *a = (asset_t *)pool_get(&am->pool, h);
     c::memcpy((u8 *)&a->tex, (u8 *)tmp, sizeof(gfx::tex_t));
+    gfx::tex_bump_version(&a->tex);
     c::free((u8 *)tmp);
     return h;
 }
@@ -601,6 +607,7 @@ u64 assets_push_mesh(asset_mgr_t *am, u8 *name, sea::mesh_t *tmp)
 
     asset_t *a = (asset_t *)pool_get(&am->pool, h);
     sea::mesh_move_into(&a->mesh, tmp);
+    sea::mesh_bump_version(&a->mesh);
     sea::mesh_free(tmp);
     return h;
 }
@@ -762,15 +769,44 @@ u8 *_assets_read_fpfs(u8 *path, u32 *out_size, u32 max_bytes = 8388608)
     return buf;
 }
 
-//# Load any supported image format (.bmp, .png, .jpg, .tga) from FPFS via SSOT tex_load_fpfs.
-u64 assets_load_image(asset_mgr_t *am, u8 *name, u8 *fpfs_path)
+//# Load any supported image format (.bmp, .png, .jpg, .tga) from FPFS with optional RGB chroma-key metadata.
+u64 assets_load_image_ex(asset_mgr_t *am, u8 *name, u8 *fpfs_path,
+                         bool alpha_key, u32 key_rgb = 0xFF00FF, u32 tol = 18)
 {
-    u64 id = assets_push_tex(am, name, gfx::tex_load_fpfs(fpfs_path));
+    gfx::tex_t *tex = gfx::tex_load_fpfs(fpfs_path);
+    if (!tex)
+    {
+        return 0;
+    }
+    if (alpha_key)
+    {
+        gfx::tex_apply_alpha_key(tex, key_rgb, tol);
+    }
+    u64 id = assets_push_tex(am, name, tex);
     if (id != 0)
     {
         _assets_set_source(am, id, ASSET_SRC_IMAGE, fpfs_path);
+        asset_t *a = (asset_t *)pool_get(&am->pool, id);
+        if (alpha_key)
+        {
+            a->flags         = a->flags | ASSET_FLAG_ALPHA_KEY;
+            a->alpha_key_rgb = key_rgb & 0x00FFFFFF;
+            a->alpha_key_tol = (u8)((tol > 255) ? 255 : tol);
+        }
+        else
+        {
+            a->flags         = a->flags & (~ASSET_FLAG_ALPHA_KEY);
+            a->alpha_key_rgb = 0;
+            a->alpha_key_tol = 0;
+        }
     }
     return id;
+}
+
+//# Load any supported image format (.bmp, .png, .jpg, .tga) from FPFS via SSOT tex_load_fpfs.
+u64 assets_load_image(asset_mgr_t *am, u8 *name, u8 *fpfs_path)
+{
+    return assets_load_image_ex(am, name, fpfs_path, false, 0, 0);
 }
 
 //# Load any supported audio format (.wav, .mp3, .ogg) from FPFS via SSOT aot_sound_load_fpfs.
@@ -1285,6 +1321,77 @@ u64 assets_load_model(asset_mgr_t *am, u8 *name, u8 *fpfs_path)
         _assets_set_source(am, id, ASSET_SRC_MODEL, fpfs_path);
     }
     return id;
+}
+
+//# Hot-reload every loaded asset whose source path matches fpfs_path, preserving handles & import metadata.
+u32 assets_reload_path(asset_mgr_t *am, u8 *fpfs_path)
+{
+    if (!am || !am->pool.slots || !fpfs_path || fpfs_path[0] == 0)
+    {
+        return 0;
+    }
+
+    u32 reloaded = 0;
+    for (u32 i = 1; i < am->pool.top; i++)
+    {
+        if ((am->pool.gen[i] & 1) == 0)
+        {
+            continue;
+        }
+        asset_t *a = (asset_t *)pool_at(&am->pool, i);
+        if ((a->flags & ASSET_FLAG_PINNED) != 0 || a->src_path[0] == 0)
+        {
+            continue;
+        }
+        if (c::strcmp(&a->src_path[0], fpfs_path) != 0)
+        {
+            continue;
+        }
+
+        u8 nm[ASSET_NAME_MAX];
+        u8 sp[ASSET_SRC_PATH_MAX];
+        _assets_copy_name(&nm[0], &a->name[0]);
+        _assets_copy_path(&sp[0], &a->src_path[0]);
+        u32 sk     = a->src_kind;
+        bool akey  = ((a->flags & ASSET_FLAG_ALPHA_KEY) != 0);
+        u32 krgb   = a->alpha_key_rgb;
+        u32 ktol   = (u32)a->alpha_key_tol;
+
+        u64 h = 0;
+        if (sk == ASSET_SRC_IMAGE || sk == ASSET_SRC_BMP)
+        {
+            h = assets_load_image_ex(am, &nm[0], &sp[0], akey, krgb, ktol);
+            if (h != 0 && sk == ASSET_SRC_BMP)
+            {
+                _assets_set_source(am, h, ASSET_SRC_BMP, &sp[0]);
+            }
+        }
+        else if (sk == ASSET_SRC_MODEL)
+        {
+            h = assets_load_model(am, &nm[0], &sp[0]);
+        }
+        else if (sk == ASSET_SRC_OBJ)
+        {
+            h = assets_load_obj(am, &nm[0], &sp[0]);
+        }
+        else if (sk == ASSET_SRC_AUDIO || sk == ASSET_SRC_WAV)
+        {
+            h = assets_load_audio(am, &nm[0], &sp[0]);
+            if (h != 0 && sk == ASSET_SRC_WAV)
+            {
+                _assets_set_source(am, h, ASSET_SRC_WAV, &sp[0]);
+            }
+        }
+        else if (sk == ASSET_SRC_TEXT)
+        {
+            h = assets_load_text(am, &nm[0], &sp[0]);
+        }
+        if (h != 0)
+        {
+            reloaded++;
+        }
+    }
+    return reloaded;
 }
 
 assets_bind_model_io_hooks();

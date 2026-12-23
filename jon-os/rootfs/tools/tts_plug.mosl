@@ -1,0 +1,660 @@
+/*************************************************************************************//*
+/
+/  Liminal Klatt-80 Speech Synthesizer Plugin (/tools/tts_plug.mosl)
+/   - Registered via /lib/plug.mosl (PLUG_ROLE_SYNTH, AUDIO | HEADLESS | WINDOW)
+/   - Audition all 5 voice profiles (Liminal Boy/Girl, Warm Radio, Uncanny, Alien)
+/   - Live text entry + preset audition sentences + Pitch/Speed/Warmth/Breath sliders
+/   - Real-time oscilloscope + HDA stereo upsampled playback (16 kHz -> 48 kHz)
+/   - Bake synthesized speech straight into aot_sound_t (PLUG_CMD_BAKE) or FPFS .wav
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_TTS_PLUG
+#define MOSL_TTS_PLUG
+
+#include "/lib/plug.mosl"
+#include "/lib/math.mosl"
+#include "/lib/aot/mixer.mosl"
+#include "/lib/tts/klatt_liminal.mosl"
+
+#define TTS_PLUG_TEXT_MAX   384
+#define TTS_PLUG_PARAM_CNT  7
+
+namespace tts_plug
+{
+
+struct inst_t
+{
+    u32          sample_rate;
+    aot_sound_t *target_snd;
+    u32          target_kind;
+    plug_host_t *host;
+    u32          cfg_flags;
+
+    /* Live synthesizer parameters */
+    f32          p_voice;     /* 0..4 (TTS_VOICE_*) */
+    f32          p_pitch;     /* 75..260 Hz */
+    f32          p_speed;     /* 0.70..1.45 */
+    f32          p_warmth;    /* 0.00..1.00 */
+    f32          p_breath;    /* 0.00..0.35 */
+    f32          p_reverb;    /* 0..4 (PSX_IR_*) */
+    f32          p_verb_mix;  /* 0.00..1.00 */
+
+    /* Audition text & synthesized mono 16 kHz playback buffer */
+    u8           text[TTS_PLUG_TEXT_MAX];
+    u32          text_len;
+    u32          preset_idx;
+    aot_sound_t  play_snd;
+    f32          play_pos;
+    bool         playing;
+
+    i32          drag_param;
+    i32          last_w;
+    i16          scope[256];
+    u8           status[72];
+};
+
+u8 *_preset_sentence(u32 idx)
+{
+    u32 k = idx % 5;
+    if (k == 0) { return "Good morning, Alex. Why is the whole house dead quiet on a Saturday?"; }
+    if (k == 1) { return "Last night was crazy. We threw our graduation caps at the gym rafters."; }
+    if (k == 2) { return "FM 94.7 Saturday outlook remains clear. Keep your blinds closed after seven."; }
+    if (k == 3) { return "Three AM on AM 1040. The solitary red door is open in the wheat."; }
+    return "Check the fridge note, grab the flashlight on the nightstand, and step outside.";
+}
+
+tts::klatt_params_t _build_params(inst_t *s)
+{
+    u32 v = (u32)clamp_i((i64)floor_f32(s->p_voice + 0.5f), 0, TTS_VOICE_COUNT - 1);
+    tts::klatt_params_t kp = tts::klatt_params_default(v);
+    kp.base_pitch    = clamp_f32(s->p_pitch, 75.0f, 260.0f);
+    kp.speed         = clamp_f32(s->p_speed, 0.70f, 1.45f);
+    kp.warmth        = clamp_f32(s->p_warmth, 0.0f, 1.0f);
+    kp.breath_mix    = clamp_f32(s->p_breath, 0.0f, 0.35f);
+    kp.reverb_preset = (u32)clamp_i((i64)floor_f32(s->p_reverb + 0.5f), 0, PSX_IR_PRESET_COUNT - 1);
+    kp.reverb_mix    = clamp_f32(s->p_verb_mix, 0.0f, 1.0f);
+    return kp;
+}
+
+void _apply_voice_preset(inst_t *s, u32 v)
+{
+    v = v % TTS_VOICE_COUNT;
+    tts::klatt_params_t kp = tts::klatt_params_default(v);
+    s->p_voice    = (f32)v;
+    s->p_pitch    = kp.base_pitch;
+    s->p_speed    = kp.speed;
+    s->p_warmth   = kp.warmth;
+    s->p_breath   = kp.breath_mix;
+    s->p_reverb   = (f32)kp.reverb_preset;
+    s->p_verb_mix = kp.reverb_mix;
+}
+
+void _set_p(inst_t *s, u32 id, f32 v)
+{
+    if (id == 0)      { _apply_voice_preset(s, (u32)clamp_i((i64)floor_f32(v + 0.5f), 0, TTS_VOICE_COUNT - 1)); }
+    else if (id == 1) { s->p_pitch    = clamp_f32(v, 75.0f, 260.0f); }
+    else if (id == 2) { s->p_speed    = clamp_f32(v, 0.70f, 1.45f); }
+    else if (id == 3) { s->p_warmth   = clamp_f32(v, 0.0f, 1.0f); }
+    else if (id == 4) { s->p_breath   = clamp_f32(v, 0.0f, 0.35f); }
+    else if (id == 5) { s->p_reverb   = (f32)clamp_i((i64)floor_f32(v + 0.5f), 0, PSX_IR_PRESET_COUNT - 1); }
+    else if (id == 6) { s->p_verb_mix = clamp_f32(v, 0.0f, 1.0f); }
+}
+
+bool _speak_now(inst_t *s)
+{
+    if (!s || s->text[0] == 0)
+    {
+        return false;
+    }
+    s->playing  = false;
+    s->play_pos = 0.0f;
+    aot_sound_free(&s->play_snd);
+
+    tts::klatt_params_t kp = _build_params(s);
+    if (!tts::klatt_synth(&s->text[0], &kp, &s->play_snd))
+    {
+        c::strncpy(&s->status[0], "Synthesis failed (empty text)", 71);
+        return false;
+    }
+
+    /* Populate oscilloscope preview immediately even in headless/no-HDA environments */
+    for (u32 i = 0; i < 256; i++)
+    {
+        u32 si = (u32)(((u64)i * (u64)s->play_snd.frames) / 256);
+        if (si >= s->play_snd.frames) { si = s->play_snd.frames - 1; }
+        s->scope[i] = s->play_snd.pcm[si];
+    }
+
+    s->playing = true;
+    u32 ms = (s->play_snd.frames * 1000) / TTS_RATE_HZ;
+    c::snprintf(&s->status[0], 72, "Speaking [%s] (%ums)", tts::klatt_voice_name(kp.voice_mode), (u64)ms);
+    return true;
+}
+
+bool _bake_to_sound(inst_t *s, aot_sound_t *dst)
+{
+    if (!s || !dst || (s->cfg_flags & PLUG_F_READONLY) != 0)
+    {
+        return false;
+    }
+    tts::klatt_params_t kp = _build_params(s);
+    aot_sound_t tmp;
+    c::memset((u8 *)&tmp, 0, sizeof(aot_sound_t));
+    if (!tts::klatt_synth(&s->text[0], &kp, &tmp))
+    {
+        return false;
+    }
+    aot_sound_free(dst);
+    c::memcpy((u8 *)dst, (u8 *)&tmp, sizeof(aot_sound_t));
+    c::snprintf(&s->status[0], 72, "Baked %u frames @ 16kHz", (u64)dst->frames);
+    c::plug_host_change(s->host);
+    return true;
+}
+
+bool _bake_to_wav(inst_t *s, u8 *path)
+{
+    if (!s || !path || path[0] == 0)
+    {
+        return false;
+    }
+    tts::klatt_params_t kp = _build_params(s);
+    aot_sound_t tmp;
+    c::memset((u8 *)&tmp, 0, sizeof(aot_sound_t));
+    if (!tts::klatt_synth(&s->text[0], &kp, &tmp))
+    {
+        return false;
+    }
+    u32 wav_sz = 0;
+    u8 *wav = tts::klatt_encode_wav(tmp.pcm, tmp.frames, tmp.rate, &wav_sz);
+    aot_sound_free(&tmp);
+    if (!wav || wav_sz == 0)
+    {
+        return false;
+    }
+    bool ok = plug::write_fpfs(path, wav, wav_sz);
+    c::free(wav);
+    if (ok)
+    {
+        c::snprintf(&s->status[0], 72, "Saved WAV (%u B) -> %s", (u64)wav_sz, path);
+    }
+    else
+    {
+        c::strncpy(&s->status[0], "WAV save failed", 71);
+    }
+    return ok;
+}
+
+/* ---- Plugin VTable ---- */
+
+u8 *pl_open(u8 *target, u32 kind, plug_host_t *host, plug_cfg_t *cfg)
+{
+    inst_t *s = (inst_t *)c::malloc(sizeof(inst_t));
+    if (!s) { return (u8 *)(0); }
+    c::memset((u8 *)s, 0, sizeof(inst_t));
+
+    s->sample_rate = 48000;
+    s->target_kind = kind;
+    if (kind == PLUG_ASSET_SOUND && target) { s->target_snd = (aot_sound_t *)target; }
+    s->host        = host;
+    s->cfg_flags   = cfg ? cfg->flags : 0;
+    s->drag_param  = -1;
+    s->last_w      = 760;
+
+    _apply_voice_preset(s, TTS_VOICE_LIMINAL_BOY);
+    c::strncpy(&s->text[0], _preset_sentence(0), TTS_PLUG_TEXT_MAX - 1);
+    s->text_len = (u32)c::strlen(&s->text[0]);
+    c::strncpy(&s->status[0], "Type text + Enter to Speak | Click Voice/Sliders", 71);
+
+    if (cfg && cfg->args)
+    {
+        u8 tbuf[TTS_PLUG_TEXT_MAX];
+        if (plug::arg_str(cfg->args, "text", &tbuf[0], TTS_PLUG_TEXT_MAX))
+        {
+            c::strncpy(&s->text[0], &tbuf[0], TTS_PLUG_TEXT_MAX - 1);
+            s->text_len = (u32)c::strlen(&s->text[0]);
+        }
+        if (plug::arg_str(cfg->args, "voice", &tbuf[0], 32))
+        {
+            _set_p(s, 0, plug::arg_f32(cfg->args, "voice", s->p_voice));
+        }
+        s->p_pitch    = clamp_f32(plug::arg_f32(cfg->args, "pitch",      s->p_pitch),    75.0f, 260.0f);
+        s->p_speed    = clamp_f32(plug::arg_f32(cfg->args, "speed",      s->p_speed),    0.70f, 1.45f);
+        s->p_warmth   = clamp_f32(plug::arg_f32(cfg->args, "warmth",     s->p_warmth),   0.0f,  1.0f);
+        s->p_breath   = clamp_f32(plug::arg_f32(cfg->args, "breath",     s->p_breath),   0.0f,  0.35f);
+        s->p_reverb   = clamp_f32(plug::arg_f32(cfg->args, "reverb",     s->p_reverb),   0.0f,  (f32)(PSX_IR_PRESET_COUNT - 1));
+        s->p_verb_mix = clamp_f32(plug::arg_f32(cfg->args, "reverb_mix", s->p_verb_mix), 0.0f,  1.0f);
+    }
+
+    return (u8 *)s;
+}
+
+void pl_close(u8 *inst)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s) { return; }
+    aot_sound_free(&s->play_snd);
+    c::free((u8 *)s);
+}
+
+i32 pl_invoke(u8 *target, u32 kind, plug_host_t *host, plug_cfg_t *cfg, u8 *out)
+{
+    u8 *inst = pl_open(target, kind, host, cfg);
+    if (!inst) { return -1; }
+    inst_t *s = (inst_t *)inst;
+    i32 rc = 0;
+
+    if (kind == PLUG_ASSET_SOUND && target)
+    {
+        rc = _bake_to_sound(s, (aot_sound_t *)target) ? 1 : -1;
+    }
+    else if (kind == PLUG_ASSET_PATH && target)
+    {
+        rc = _bake_to_wav(s, target) ? 1 : -1;
+    }
+    else if (out)
+    {
+        rc = _bake_to_sound(s, (aot_sound_t *)out) ? 1 : -1;
+    }
+    else
+    {
+        rc = _speak_now(s) ? 1 : -1;
+    }
+
+    pl_close(inst);
+    return rc;
+}
+
+u32 pl_audio(u8 *inst, i16 *io_lr, u32 frames, u32 rate)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s || !io_lr || frames == 0) { return 0; }
+    if (rate < 8000 || rate > 96000) { rate = 48000; }
+    s->sample_rate = rate;
+
+    if (!s->playing || !s->play_snd.pcm || s->play_snd.frames == 0)
+    {
+        return 0;
+    }
+
+    f32 step = (f32)s->play_snd.rate / (f32)rate;
+    u32 maxf = s->play_snd.frames;
+    for (u32 i = 0; i < frames; i++)
+    {
+        u32 idx = (u32)s->play_pos;
+        if (idx >= maxf)
+        {
+            s->playing = false;
+            break;
+        }
+        f32 frac = s->play_pos - (f32)idx;
+        i32 s0   = (i32)s->play_snd.pcm[idx];
+        i32 s1   = (idx + 1 < maxf) ? (i32)s->play_snd.pcm[idx + 1] : s0;
+        i32 val  = s0 + (i32)((f32)(s1 - s0) * frac);
+        io_lr[i * 2 + 0] = (i16)val;
+        io_lr[i * 2 + 1] = (i16)val;
+        if (i < 256)
+        {
+            s->scope[i] = (i16)val;
+        }
+        s->play_pos = s->play_pos + step;
+    }
+    return frames;
+}
+
+i32 pl_cmd(u8 *inst, u32 op, u8 *arg)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s) { return -1; }
+
+    if (op == PLUG_CMD_PARAM_COUNT)
+    {
+        return TTS_PLUG_PARAM_CNT;
+    }
+    if (op == PLUG_CMD_PARAM_INFO && arg)
+    {
+        plug_param_t *p = (plug_param_t *)arg;
+        u32 id = p->id;
+        c::memset((u8 *)p, 0, sizeof(plug_param_t));
+        p->id = id;
+        if (id == 0)
+        {
+            c::strncpy(&p->name[0], "Voice", 23);
+            p->min_val = 0.0f; p->max_val = (f32)(TTS_VOICE_COUNT - 1); p->value = s->p_voice; p->step = 1.0f;
+        }
+        else if (id == 1)
+        {
+            c::strncpy(&p->name[0], "PitchHz", 23);
+            p->min_val = 75.0f; p->max_val = 260.0f; p->value = s->p_pitch; p->step = 2.0f;
+        }
+        else if (id == 2)
+        {
+            c::strncpy(&p->name[0], "Speed", 23);
+            p->min_val = 0.70f; p->max_val = 1.45f; p->value = s->p_speed; p->step = 0.02f;
+        }
+        else if (id == 3)
+        {
+            c::strncpy(&p->name[0], "Warmth", 23);
+            p->min_val = 0.0f; p->max_val = 1.0f; p->value = s->p_warmth; p->step = 0.05f;
+        }
+        else if (id == 4)
+        {
+            c::strncpy(&p->name[0], "Breath", 23);
+            p->min_val = 0.0f; p->max_val = 0.35f; p->value = s->p_breath; p->step = 0.01f;
+        }
+        else if (id == 5)
+        {
+            c::strncpy(&p->name[0], "PSXVerb", 23);
+            p->min_val = 0.0f; p->max_val = (f32)(PSX_IR_PRESET_COUNT - 1); p->value = s->p_reverb; p->step = 1.0f;
+        }
+        else if (id == 6)
+        {
+            c::strncpy(&p->name[0], "VerbMix", 23);
+            p->min_val = 0.0f; p->max_val = 1.0f; p->value = s->p_verb_mix; p->step = 0.02f;
+        }
+        else
+        {
+            return -1;
+        }
+        return 0;
+    }
+    if (op == PLUG_CMD_GET_PARAM && arg)
+    {
+        plug_param_t *p = (plug_param_t *)arg;
+        if (p->id == 0)      { p->value = s->p_voice; }
+        else if (p->id == 1) { p->value = s->p_pitch; }
+        else if (p->id == 2) { p->value = s->p_speed; }
+        else if (p->id == 3) { p->value = s->p_warmth; }
+        else if (p->id == 4) { p->value = s->p_breath; }
+        else if (p->id == 5) { p->value = s->p_reverb; }
+        else if (p->id == 6) { p->value = s->p_verb_mix; }
+        else                 { return -1; }
+        return 0;
+    }
+    if (op == PLUG_CMD_SET_PARAM && arg)
+    {
+        plug_param_t *p = (plug_param_t *)arg;
+        if (p->id >= TTS_PLUG_PARAM_CNT) { return -1; }
+        _set_p(s, p->id, p->value);
+        return 0;
+    }
+    if (op == PLUG_CMD_BAKE && arg)
+    {
+        plug_bake_t *bk = (plug_bake_t *)arg;
+        if (bk->dst_kind == PLUG_ASSET_SOUND && bk->dst)
+        {
+            return _bake_to_sound(s, (aot_sound_t *)bk->dst) ? 1 : -1;
+        }
+        if (bk->dst_kind == PLUG_ASSET_PATH && bk->dst)
+        {
+            return _bake_to_wav(s, bk->dst) ? 1 : -1;
+        }
+        return -1;
+    }
+    if (op == PLUG_CMD_NOTE_ON)
+    {
+        return _speak_now(s) ? 1 : -1;
+    }
+    if (op == PLUG_CMD_NOTE_OFF)
+    {
+        s->playing = false;
+        return 0;
+    }
+    return -1;
+}
+
+void _set_param_from_x(inst_t *s, i32 pid, i32 mx)
+{
+    f32 frac = (f32)(mx - 120) / 240.0f;
+    frac = clamp_f32(frac, 0.0f, 1.0f);
+    plug_param_t info;
+    info.id = (u32)pid;
+    if (pl_cmd((u8 *)s, PLUG_CMD_PARAM_INFO, (u8 *)&info) == 0)
+    {
+        f32 val = info.min_val + frac * (info.max_val - info.min_val);
+        _set_p(s, (u32)pid, val);
+    }
+}
+
+u32 pl_event(u8 *inst, event_t *ev)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s || !ev) { return PLUG_EV_NONE; }
+
+    if (ev->type == EV_KEY_PRESS)
+    {
+        u32 sc = (u32)ev->payload.keys.scancode;
+        u8  ch = ev->payload.keys.ascii;
+        if (sc == SC_ENTER)
+        {
+            _speak_now(s);
+            return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+        }
+        if (sc == SC_BACKSPACE)
+        {
+            if (s->text_len > 0)
+            {
+                s->text_len--;
+                s->text[s->text_len] = 0;
+            }
+            return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+        }
+        if (ch >= 32 && ch <= 126 && s->text_len + 1 < TTS_PLUG_TEXT_MAX)
+        {
+            s->text[s->text_len++] = ch;
+            s->text[s->text_len]   = 0;
+            return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+        }
+    }
+    else if (ev->type == EV_MOUSE_BUTTON)
+    {
+        i32 mx = (i32)ev->payload.mouse_buttons.x;
+        i32 my = (i32)ev->payload.mouse_buttons.y;
+        bool down = (ev->payload.mouse_buttons.pressed != 0);
+        if (!down)
+        {
+            s->drag_param = -1;
+            return PLUG_EV_NONE;
+        }
+
+        /* Top action buttons */
+        if (plug::pt_in(mx, my, 16, 40, 110, 26))
+        {
+            _speak_now(s);
+            return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+        }
+        if (plug::pt_in(mx, my, 136, 40, 130, 26))
+        {
+            s->preset_idx = (s->preset_idx + 1) % 5;
+            c::strncpy(&s->text[0], _preset_sentence(s->preset_idx), TTS_PLUG_TEXT_MAX - 1);
+            s->text_len = (u32)c::strlen(&s->text[0]);
+            _speak_now(s);
+            return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+        }
+        if (plug::pt_in(mx, my, 276, 40, 140, 26))
+        {
+            if (s->target_snd)
+            {
+                _bake_to_sound(s, s->target_snd);
+            }
+            else
+            {
+                _bake_to_wav(s, "/audio/tts_bake.wav");
+            }
+            return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+        }
+
+        /* 5 voice profile buttons */
+        for (u32 vi = 0; vi < TTS_VOICE_COUNT; vi++)
+        {
+            i32 vx = 16 + (i32)vi * 144;
+            if (plug::pt_in(mx, my, vx, 118, 138, 26))
+            {
+                _apply_voice_preset(s, vi);
+                _speak_now(s);
+                return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+            }
+        }
+
+        /* 5 PSX Reverb preset buttons */
+        for (u32 ri = 0; ri < PSX_IR_PRESET_COUNT; ri++)
+        {
+            i32 rx = 16 + (i32)ri * 144;
+            if (plug::pt_in(mx, my, rx, 152, 138, 24))
+            {
+                s->p_reverb = (f32)ri;
+                _speak_now(s);
+                return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+            }
+        }
+
+        /* 5 Sliders: Pitch(1), Speed(2), Warmth(3), Breath(4), VerbMix(6) */
+        for (u32 row = 0; row < 5; row++)
+        {
+            u32 pid = (row < 4) ? (row + 1) : 6;
+            i32 sy  = 186 + (i32)row * 32;
+            if (plug::pt_in(mx, my, 120, sy, 240, 22))
+            {
+                s->drag_param = (i32)pid;
+                _set_param_from_x(s, (i32)pid, mx);
+                return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+            }
+        }
+    }
+    else if (ev->type == EV_MOUSE_MOVE && s->drag_param >= 0)
+    {
+        _set_param_from_x(s, s->drag_param, ev->payload.mouse_move.x_abs);
+        return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+    }
+
+    return PLUG_EV_NONE;
+}
+
+u32 pl_tick(u8 *inst, u64 dt_us)
+{
+    inst_t *s = (inst_t *)inst;
+    return (s && s->playing) ? PLUG_EV_DIRTY : PLUG_EV_NONE;
+}
+
+void pl_render(u8 *inst, canvas_t *sub)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s || !sub || !sub->buf) { return; }
+    s->last_w = (i32)sub->w;
+
+    c::canvas_fill_rect((u8 *)sub, 0, 0, sub->w, sub->h, 0xFF141821);
+    c::canvas_text_px((u8 *)sub, 16, 12, "LIMINAL KLATT-80 SPEECH SYNTHESIZER", 0xFFF2D28B, 0xFF141821);
+
+    plug::draw_btn(sub, 16,  40, 110, 26, "Speak [Ent]", s->playing, false);
+    plug::draw_btn(sub, 136, 40, 130, 26, "Next Preset", false, false);
+    plug::draw_btn(sub, 276, 40, 140, 26, s->target_snd ? "Bake -> Sound" : "Bake -> WAV", false, false);
+
+    /* Text input bar */
+    i32 tw = (i32)sub->w - 32;
+    if (tw > 80)
+    {
+        c::canvas_fill_rect((u8 *)sub, 16, 76, (u32)tw, 32, 0xFF0C1018);
+        c::canvas_rect((u8 *)sub, 16, 76, (u32)tw, 32, 0xFF566A88);
+        u32 vis_off = (s->text_len > 84) ? (s->text_len - 84) : 0;
+        u8 show[128];
+        c::snprintf(&show[0], 128, "%s_", &s->text[vis_off]);
+        c::canvas_text_px((u8 *)sub, 24, 85, &show[0], 0xFFF5F0DC, 0xFF0C1018);
+    }
+
+    /* 5 voice profile selector pills */
+    u32 cur_v = (u32)clamp_i((i64)floor_f32(s->p_voice + 0.5f), 0, TTS_VOICE_COUNT - 1);
+    for (u32 vi = 0; vi < TTS_VOICE_COUNT; vi++)
+    {
+        i32 vx = 16 + (i32)vi * 144;
+        if (vx + 138 >= (i32)sub->w) { break; }
+        plug::draw_btn(sub, vx, 118, 138, 26, tts::klatt_voice_name(vi), (cur_v == vi), false);
+    }
+
+    /* 5 PSX Convolution Reverb IR selector pills */
+    u32 cur_r = (u32)clamp_i((i64)floor_f32(s->p_reverb + 0.5f), 0, PSX_IR_PRESET_COUNT - 1);
+    for (u32 ri = 0; ri < PSX_IR_PRESET_COUNT; ri++)
+    {
+        i32 rx = 16 + (i32)ri * 144;
+        if (rx + 138 >= (i32)sub->w) { break; }
+        plug::draw_btn(sub, rx, 152, 138, 24, conv::psx_preset_name(ri), (cur_r == ri), false);
+    }
+
+    /* 5 sliders: Pitch, Speed, Warmth, Breath, PSX VerbMix */
+    for (u32 row = 0; row < 5; row++)
+    {
+        u32 pi = (row < 4) ? (row + 1) : 6;
+        plug_param_t info;
+        info.id = pi;
+        pl_cmd((u8 *)s, PLUG_CMD_PARAM_INFO, (u8 *)&info);
+        i32 sy = 186 + (i32)row * 32;
+        u8 lbl[32];
+        i32 pct = (pi == 1) ? (i32)floor_f32(info.value + 0.5f) : (i32)floor_f32(info.value * 100.0f + 0.5f);
+        c::snprintf(&lbl[0], 32, "%s:%d", &info.name[0], (i64)pct);
+        c::canvas_text_px((u8 *)sub, 16, (u32)(sy + 4), &lbl[0], 0xFFD0DCEB, 0xFF141821);
+        f32 frac = (info.value - info.min_val) / (info.max_val - info.min_val);
+        u32 col  = (pi == 6) ? 0xFF52D1FF : 0xFFE0A854;
+        plug::draw_slider(sub, 120, sy, 240, 22, frac, col);
+    }
+
+    /* Live oscilloscope */
+    i32 ox = 384;
+    i32 oy = 186;
+    i32 ow = (i32)sub->w - 400;
+    i32 oh = 154;
+    if (ow > 60 && oy + oh < (i32)sub->h - 24)
+    {
+        c::canvas_fill_rect((u8 *)sub, (u32)ox, (u32)oy, (u32)ow, (u32)oh, 0xFF0A0E14);
+        c::canvas_rect((u8 *)sub, (u32)ox, (u32)oy, (u32)ow, (u32)oh, 0xFF4C5A70);
+        i32 my = oy + oh / 2;
+        c::canvas_hline((u8 *)sub, (u32)ox, (u32)my, (u32)ow, 0xFF222C3C);
+        i32 prev_py = my;
+        for (i32 x = 0; x < ow; x++)
+        {
+            u32 si = (u32)(((u64)x * 256) / (u64)ow);
+            if (si >= 256) { si = 255; }
+            i32 py = my - ((i32)s->scope[si] * (oh / 2 - 6)) / 32768;
+            if (py < oy + 2)      { py = oy + 2; }
+            if (py > oy + oh - 3) { py = oy + oh - 3; }
+            i32 y0 = (x == 0 || prev_py <= py) ? py : prev_py;
+            i32 y1 = (x == 0 || prev_py >= py) ? py : prev_py;
+            if (y0 > y1) { i32 t = y0; y0 = y1; y1 = t; }
+            for (i32 yy = y0; yy <= y1; yy++)
+            {
+                c::canvas_pixel((u8 *)sub, (u32)(ox + x), (u32)yy, 0xFFF2C874);
+            }
+            prev_py = py;
+        }
+    }
+
+    if (sub->h >= 24)
+    {
+        c::canvas_text_px((u8 *)sub, 16, (u32)(sub->h - 22), &s->status[0], 0xFF99AABB, 0xFF141821);
+    }
+}
+
+plug_desc_t desc;
+
+void _init_desc()
+{
+    plug::desc_init(&desc, "klatt_tts", "Liminal Klatt-80 TTS",
+                    ".wav,.txt", "/tools/tts_plug.mosl",
+                    PLUG_ROLE_SYNTH,
+                    plug::kind_bit(PLUG_ASSET_SOUND) | plug::kind_bit(PLUG_ASSET_PATH),
+                    PLUG_CAP_WINDOW | PLUG_CAP_MODAL | PLUG_CAP_PANEL | PLUG_CAP_HEADLESS | PLUG_CAP_AUDIO | PLUG_CAP_LIVE_EDIT,
+                    760, 410);
+    desc.vt.open          = (u8 *)&pl_open;
+    desc.vt.close         = (u8 *)&pl_close;
+    desc.vt.invoke        = (u8 *)&pl_invoke;
+    desc.vt.event         = (u8 *)&pl_event;
+    desc.vt.tick          = (u8 *)&pl_tick;
+    desc.vt.render        = (u8 *)&pl_render;
+    desc.vt.process_audio = (u8 *)&pl_audio;
+    desc.vt.cmd           = (u8 *)&pl_cmd;
+}
+
+} // namespace tts_plug
+
+tts_plug::_init_desc();
+plug::entry(&tts_plug::desc);
+
+#endif

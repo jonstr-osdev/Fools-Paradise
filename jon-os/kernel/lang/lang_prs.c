@@ -3240,7 +3240,7 @@ void prs_fun(compiler_ctx_t *cc)
                        : task_current();
         retired_code_node_t *rc = (retired_code_node_t *)malloc(
             sizeof(retired_code_node_t));
-        if (!rc || !target)
+        if (!rc || (!cc->target_module && !target))
         {
             free(rc);
             lang_error(cc, "out of memory retiring old function code");
@@ -3261,8 +3261,15 @@ void prs_fun(compiler_ctx_t *cc)
 
         u64 irq_flags = cpu_save_cli();
 
-        rc->next = target->retired_code;
-        target->retired_code = rc;
+        if (cc->target_module)
+        {
+            jit_module_retire_code(cc->target_module, rc);
+        }
+        else
+        {
+            rc->next = target->retired_code;
+            target->retired_code = rc;
+        }
 
         existing_hf->exe_addr        = stage_hf.exe_addr;
         existing_hf->code_size       = stage_hf.code_size;

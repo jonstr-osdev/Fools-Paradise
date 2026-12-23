@@ -15,6 +15,7 @@
 
 #include "/lib/c/all.mosl"
 #include "/lib/math.mosl"
+#include "/lib/json.mosl"
 #include "/lib/gfx/camera_path.mosl"
 #include "/lib/sea/sky.mosl"
 #include "/lib/sea/dialogue.mosl"
@@ -42,7 +43,7 @@ struct cut_shot_t
     i32        dither_spread_override; /* < 0 = keep current */
     u8         title_text[64];
     u8         speaker_name[32];
-    u8         tts_line[160];
+    u8         tts_line[SEA_DLG_MAX_TEXT];
     u32        tts_voice;
     u32        playable_goal_tag;
 };
@@ -126,7 +127,7 @@ bool cutscene_add_static(cutscene_t *cut, f32 duration,
     s.tts_voice              = tts_voice;
     _cut_copy_str(&s.title_text[0], 64, title);
     _cut_copy_str(&s.speaker_name[0], 32, speaker);
-    _cut_copy_str(&s.tts_line[0], 160, tts_line);
+    _cut_copy_str(&s.tts_line[0], SEA_DLG_MAX_TEXT, tts_line);
     return cutscene_add_shot(cut, &s);
 }
 
@@ -159,7 +160,7 @@ bool cutscene_add_glide(cutscene_t *cut, f32 duration,
     s.tts_voice              = tts_voice;
     _cut_copy_str(&s.title_text[0], 64, title);
     _cut_copy_str(&s.speaker_name[0], 32, speaker);
-    _cut_copy_str(&s.tts_line[0], 160, tts_line);
+    _cut_copy_str(&s.tts_line[0], SEA_DLG_MAX_TEXT, tts_line);
     return cutscene_add_shot(cut, &s);
 }
 
@@ -192,7 +193,7 @@ bool cutscene_add_playable(cutscene_t *cut, u32 goal_tag, f32 max_duration,
     s.playable_goal_tag      = goal_tag;
     _cut_copy_str(&s.title_text[0], 64, title);
     _cut_copy_str(&s.speaker_name[0], 32, speaker);
-    _cut_copy_str(&s.tts_line[0], 160, tts_line);
+    _cut_copy_str(&s.tts_line[0], SEA_DLG_MAX_TEXT, tts_line);
     return cutscene_add_shot(cut, &s);
 }
 
@@ -290,6 +291,27 @@ void _cut_apply_pose(gfx_camera_f32_t *cam, vec3_f32_t pos, f32 yaw, f32 pitch)
     gfx_camera_f32_update_vectors(cam);
 }
 
+bool _cut_tts_still_speaking(cut_shot_t *sh, dialogue_t *dlg, aot_mixer_t *mixer, f32 shot_t)
+{
+    if (!sh || sh->tts_line[0] == 0 || !dlg || !dlg->active || !mixer || !mixer->hw_open)
+    {
+        return false;
+    }
+    if (shot_t >= sh->duration + 18.0f)
+    {
+        return false;
+    }
+    if (dlg->tts_pending_play)
+    {
+        return true;
+    }
+    if (dlg->tts_voice_h != 0 && mixer_voice_valid(mixer, dlg->tts_voice_h))
+    {
+        return true;
+    }
+    return false;
+}
+
 //# Advance active cutscene by dt, driving cam (for STATIC/GLIDE), sky overrides, dither spread, and dialogue/TTS.
 //# Returns true while the cutscene remains active, false once complete.
 bool cutscene_update(cutscene_t *cut, f32 dt, gfx_camera_f32_t *cam,
@@ -361,7 +383,7 @@ bool cutscene_update(cutscene_t *cut, f32 dt, gfx_camera_f32_t *cam,
     if (sh->kind == SEA_CUT_STATIC)
     {
         _cut_apply_pose(cam, sh->p0, sh->yaw0, sh->pitch0);
-        if (cut->shot_t >= sh->duration)
+        if (cut->shot_t >= sh->duration && !_cut_tts_still_speaking(sh, dlg, mixer, cut->shot_t))
         {
             cutscene_skip_shot(cut);
         }
@@ -400,7 +422,7 @@ bool cutscene_update(cutscene_t *cut, f32 dt, gfx_camera_f32_t *cam,
         f32 pitch = (f32)_gfx_lerp_angle((f64)sh->pitch0, (f64)sh->pitch1, t);
         _cut_apply_pose(cam, pos, yaw, pitch);
 
-        if (cut->shot_t >= sh->duration)
+        if (cut->shot_t >= sh->duration && !_cut_tts_still_speaking(sh, dlg, mixer, cut->shot_t))
         {
             cutscene_skip_shot(cut);
         }
@@ -469,6 +491,149 @@ void cutscene_draw_overlay(cutscene_t *cut, canvas_t *cv)
             c::canvas_text_px((u8 *)cv, tx, ty, &cut->active_title[0], 0xFFFFF6DC, 0xFF0A0A10);
         }
     }
+}
+
+/* ---- Canonical JSON Cutscene Load / Save ---- */
+
+//# Serialize all shots in a cutscene_t into json::writer_t.
+bool cutscene_serialize_json(cutscene_t *cut, json::writer_t *w, u8 *name = "Cutscene")
+{
+    if (!cut || !w)
+    {
+        return false;
+    }
+    json::w_obj_begin(w);
+    json::w_kv_u64(w, "version", 1);
+    json::w_kv_str(w, "name", (name && name[0] != 0) ? name : "Cutscene");
+    json::w_key(w, "shots");
+    json::w_arr_begin(w);
+    for (u32 i = 0; i < cut->shot_count && i < SEA_CUT_MAX_SHOTS; i++)
+    {
+        cut_shot_t *s = &cut->shots[i];
+        json::w_obj_begin(w);
+        json::w_kv_u64(w, "kind", (u64)s->kind);
+        json::w_kv_f32(w, "duration", s->duration);
+        json::w_kv_vec3(w, "p0", s->p0.x, s->p0.y, s->p0.z);
+        json::w_kv_f32(w, "yaw0", s->yaw0);
+        json::w_kv_f32(w, "pitch0", s->pitch0);
+        json::w_kv_vec3(w, "p1", s->p1.x, s->p1.y, s->p1.z);
+        json::w_kv_f32(w, "yaw1", s->yaw1);
+        json::w_kv_f32(w, "pitch1", s->pitch1);
+        json::w_kv_f32(w, "sun_crack", s->sun_crack);
+        json::w_kv_f32(w, "eclipse_factor", s->eclipse_factor);
+        json::w_kv_i64(w, "dither_spread", (i64)s->dither_spread_override);
+        json::w_kv_str(w, "title", &s->title_text[0]);
+        json::w_kv_str(w, "speaker", &s->speaker_name[0]);
+        json::w_kv_str(w, "tts_line", &s->tts_line[0]);
+        json::w_kv_u64(w, "tts_voice", (u64)s->tts_voice);
+        json::w_kv_u64(w, "playable_goal_tag", (u64)s->playable_goal_tag);
+        json::w_obj_end(w);
+    }
+    json::w_arr_end(w);
+    json::w_obj_end(w);
+    return !w->oom;
+}
+
+//# Atomically save a cutscene_t to FPFS as JSON.
+bool cutscene_save_json_fpfs(cutscene_t *cut, u8 *fpfs_path, u8 *name = "Cutscene")
+{
+    json::writer_t w;
+    if (!json::w_init(&w, 4096, true))
+    {
+        return false;
+    }
+    bool ok = cutscene_serialize_json(cut, &w, name) && json::w_save_fpfs(&w, fpfs_path);
+    json::w_free(&w);
+    return ok;
+}
+
+//# Deserialize a cutscene_t from JSON text.
+bool cutscene_deserialize_json(cutscene_t *cut, u8 *text, u32 len)
+{
+    if (!cut || !text || len < 2)
+    {
+        return false;
+    }
+    json::doc_t doc;
+    if (!json::parse(&doc, text, len))
+    {
+        return false;
+    }
+    i32 root = doc.root;
+    if (root < 0 || doc.nodes[root].type != JSON_OBJECT)
+    {
+        json::free(&doc);
+        return false;
+    }
+
+    cutscene_init(cut);
+    i32 nshots = json::obj_get(&doc, root, "shots");
+    u32 scnt   = json::arr_len(&doc, nshots);
+    for (u32 i = 0; i < scnt && i < SEA_CUT_MAX_SHOTS; i++)
+    {
+        i32 o = json::arr_get(&doc, nshots, i);
+        cut_shot_t s;
+        c::memset((u8 *)&s, 0, sizeof(cut_shot_t));
+        s.kind     = json::as_u32(&doc, json::obj_get(&doc, o, "kind"), SEA_CUT_STATIC);
+        s.duration = json::as_f32(&doc, json::obj_get(&doc, o, "duration"), 1.0f);
+        f32 v0[3];
+        v0[0] = 0.0f; v0[1] = 0.0f; v0[2] = 0.0f;
+        if (json::read_f32_arr(&doc, json::obj_get(&doc, o, "p0"), &v0[0], 3))
+        {
+            s.p0 = vec3_f32(v0[0], v0[1], v0[2]);
+        }
+        s.yaw0   = json::as_f32(&doc, json::obj_get(&doc, o, "yaw0"), 0.0f);
+        s.pitch0 = json::as_f32(&doc, json::obj_get(&doc, o, "pitch0"), 0.0f);
+        f32 v1[3];
+        v1[0] = s.p0.x; v1[1] = s.p0.y; v1[2] = s.p0.z;
+        if (json::read_f32_arr(&doc, json::obj_get(&doc, o, "p1"), &v1[0], 3))
+        {
+            s.p1 = vec3_f32(v1[0], v1[1], v1[2]);
+        }
+        s.yaw1                   = json::as_f32(&doc, json::obj_get(&doc, o, "yaw1"), s.yaw0);
+        s.pitch1                 = json::as_f32(&doc, json::obj_get(&doc, o, "pitch1"), s.pitch0);
+        s.sun_crack              = json::as_f32(&doc, json::obj_get(&doc, o, "sun_crack"), -1.0f);
+        s.eclipse_factor         = json::as_f32(&doc, json::obj_get(&doc, o, "eclipse_factor"), -1.0f);
+        s.dither_spread_override = json::as_i32(&doc, json::obj_get(&doc, o, "dither_spread"), -1);
+        json::copy_str(&doc, json::obj_get(&doc, o, "title"), &s.title_text[0], 64, "");
+        json::copy_str(&doc, json::obj_get(&doc, o, "speaker"), &s.speaker_name[0], 32, "");
+        json::copy_str(&doc, json::obj_get(&doc, o, "tts_line"), &s.tts_line[0], SEA_DLG_MAX_TEXT, "");
+        s.tts_voice         = json::as_u32(&doc, json::obj_get(&doc, o, "tts_voice"), SEA_TTS_VOICE_UNCANNY);
+        s.playable_goal_tag = json::as_u32(&doc, json::obj_get(&doc, o, "playable_goal_tag"), 0);
+        cutscene_add_shot(cut, &s);
+    }
+
+    json::free(&doc);
+    return true;
+}
+
+//# Load a cutscene_t from a JSON file on FPFS.
+bool cutscene_load_json_fpfs(cutscene_t *cut, u8 *fpfs_path)
+{
+    if (!cut || !fpfs_path || fpfs_path[0] == 0)
+    {
+        return false;
+    }
+    fpfs_dirent_t ent;
+    if (c::fpfs_resolve_path(fpfs_path, 0, 0, (u8 *)&ent) < 0 || (ent.flags & FPFS_FLAG_DIR) != 0 || ent.size == 0)
+    {
+        return false;
+    }
+    u8 *buf = (u8 *)c::malloc((u64)ent.size + 1);
+    if (!buf)
+    {
+        return false;
+    }
+    i32 n = c::fpfs_read((u8 *)&ent, buf, ent.size);
+    if (n <= 0)
+    {
+        c::free(buf);
+        return false;
+    }
+    buf[n] = 0;
+    bool ok = cutscene_deserialize_json(cut, buf, (u32)n);
+    c::free(buf);
+    return ok;
 }
 
 } // namespace sea

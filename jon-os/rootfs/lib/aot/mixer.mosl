@@ -17,7 +17,7 @@
 
 #define AOT_MIXER_DEFAULT_RATE    48000
 #define AOT_MIXER_CHUNK_FRAMES    512
-#define AOT_MIXER_TARGET_FRAMES   2048
+#define AOT_MIXER_TARGET_FRAMES   3072
 #define AOT_MIXER_DMA_BUF_FRAMES  4096
 #define AOT_MIXER_MAX_VOICES      32
 
@@ -59,6 +59,7 @@ struct aot_mixer_t {
     u32    play_seq;
     bool   hw_open;
     u8     _pad[3];
+    i32    hda_handle;
     i16    scratch[AOT_MIXER_CHUNK_FRAMES * 2];
 };
 
@@ -824,15 +825,18 @@ bool mixer_init(aot_mixer_t *m, u32 out_rate = AOT_MIXER_DEFAULT_RATE,
         return false;
     }
 
-    m->out_rate  = out_rate;
-    m->master_q8 = 256;
-    m->hw_open   = false;
+    m->out_rate   = out_rate;
+    m->master_q8  = 256;
+    m->hw_open    = false;
+    m->hda_handle = 0;
 
     if (open_hw)
     {
-        if (c::hda_stream_open(out_rate, 16, 2, AOT_MIXER_DMA_BUF_FRAMES) == 0)
+        i32 h = c::hda_client_open(out_rate, 16, 2, AOT_MIXER_DMA_BUF_FRAMES);
+        if (h > 0)
         {
-            m->hw_open = true;
+            m->hda_handle = h;
+            m->hw_open    = true;
         }
     }
 
@@ -846,10 +850,11 @@ void mixer_shutdown(aot_mixer_t *m)
         return;
     }
 
-    if (m->hw_open)
+    if (m->hw_open && m->hda_handle > 0)
     {
-        c::hda_stream_stop();
-        m->hw_open = false;
+        c::hda_client_close(m->hda_handle);
+        m->hda_handle = 0;
+        m->hw_open    = false;
     }
 
     pool_destroy(&m->voices);
@@ -1161,18 +1166,26 @@ void mixer_mix_block(aot_mixer_t *m, i16 *out_stereo, u32 nframes)
                 }
             }
 
-            u32 sidx = (u32)(v->pos_fp >> 16);
-            i32 sl   = 0;
-            i32 sr   = 0;
+            u32 sidx  = (u32)(v->pos_fp >> 16);
+            i64 frac  = (i64)(v->pos_fp & 0xFFFF);
+            u32 snext = (sidx + 1 < snd->frames) ? (sidx + 1) : ((v->loop != 0) ? 0 : sidx);
+            i32 sl    = 0;
+            i32 sr    = 0;
             if (snd->channels == 1)
             {
-                sl = (i32)snd->pcm[sidx];
+                i32 s0 = (i32)snd->pcm[sidx];
+                i32 s1 = (i32)snd->pcm[snext];
+                sl = s0 + (i32)(((i64)(s1 - s0) * frac) >> 16);
                 sr = sl;
             }
             else if (snd->channels == 2)
             {
-                sl = (i32)snd->pcm[sidx * 2];
-                sr = (i32)snd->pcm[sidx * 2 + 1];
+                i32 l0 = (i32)snd->pcm[(u64)sidx * 2];
+                i32 l1 = (i32)snd->pcm[(u64)snext * 2];
+                i32 r0 = (i32)snd->pcm[(u64)sidx * 2 + 1];
+                i32 r1 = (i32)snd->pcm[(u64)snext * 2 + 1];
+                sl = l0 + (i32)(((i64)(l1 - l0) * frac) >> 16);
+                sr = r0 + (i32)(((i64)(r1 - r0) * frac) >> 16);
             }
             else
             {
@@ -1255,16 +1268,16 @@ u32 mixer_pump(aot_mixer_t *m)
     }
 
     u32 written_frames = 0;
-    for (u32 burst = 0; burst < 4; burst++)
+    for (u32 burst = 0; burst < 6; burst++)
     {
-        i32 queued = c::hda_stream_queued_frames();
+        i32 queued = c::hda_client_queued_frames(m->hda_handle);
         if (queued < 0 || queued >= AOT_MIXER_TARGET_FRAMES)
         {
             break;
         }
 
         mixer_mix_block(m, &m->scratch[0], AOT_MIXER_CHUNK_FRAMES);
-        i32 w = c::hda_stream_write((u8 *)&m->scratch[0], AOT_MIXER_CHUNK_FRAMES * 4);
+        i32 w = c::hda_client_write(m->hda_handle, (u8 *)&m->scratch[0], AOT_MIXER_CHUNK_FRAMES * 4);
         if (w <= 0)
         {
             break;

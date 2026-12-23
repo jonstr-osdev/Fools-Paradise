@@ -48,6 +48,11 @@ struct player_t {
     bool       sprinting;
     vec3_f32_t ground_normal;
     u64        ground_ent_h;
+    f32        water_depth;
+    f32        water_surface_y;
+    bool       in_water;
+    bool       head_submerged;
+    bool       swimming;
 };
 
 //# Initialize a grounded FPS player controller at feet_pos with standard human dimensions.
@@ -81,6 +86,11 @@ void player_init(player_t *p, vec3_f32_t feet_pos)
     p->sprinting         = false;
     p->ground_normal     = vec3_f32(0.0f, 1.0f, 0.0f);
     p->ground_ent_h      = 0;
+    p->water_depth       = 0.0f;
+    p->water_surface_y   = 0.0f;
+    p->in_water          = false;
+    p->head_submerged    = false;
+    p->swimming          = false;
 }
 
 //# Populate a player_input_t from live keyboard state (WASD, Space, Shift, Ctrl/C) and camera yaw.
@@ -293,6 +303,18 @@ void player_move(player_t *p, phys_world_t *pw, world_t *w, player_input_t *inp,
         }
     }
 
+    /* 1b. Query fluid volume / water table at player feet (0% change when dry: depth < 0.08m) */
+    water_query_t wq;
+    bool has_w = phys_sample_water(pw, p->feet_pos.x, p->feet_pos.z, &wq);
+    f32  wdep  = has_w ? max_f32(0.0f, wq.out_surface_y - p->feet_pos.y) : 0.0f;
+    bool wading_now = (has_w && wdep >= 0.08f && wdep <= 0.90f);
+    bool swim_now   = (has_w && wdep > 0.90f);
+    p->water_depth     = wdep;
+    p->water_surface_y = has_w ? wq.out_surface_y : 0.0f;
+    p->in_water        = (wading_now || swim_now);
+    p->swimming        = swim_now;
+    p->head_submerged  = (has_w && (p->feet_pos.y + p->eye_height) < wq.out_surface_y);
+
     /* 2. Desired horizontal velocity in camera-yaw XZ basis (-Z forward at yaw=0) */
     f32 sy = sin_f32(inp->yaw);
     f32 cy = cos_f32(inp->yaw);
@@ -308,7 +330,7 @@ void player_move(player_t *p, phys_world_t *pw, world_t *w, player_input_t *inp,
         wz = wz / wlen;
     }
 
-    p->sprinting = (!p->crouching && inp->sprint && inp->move_fwd > 0.1f);
+    p->sprinting = (!p->crouching && !swim_now && inp->sprint && inp->move_fwd > 0.1f);
     f32 target_spd = p->walk_speed;
     if (p->crouching)
     {
@@ -319,25 +341,72 @@ void player_move(player_t *p, phys_world_t *pw, world_t *w, player_input_t *inp,
         target_spd = p->sprint_speed;
     }
 
-    f32 want_vx = wx * target_spd;
-    f32 want_vz = wz * target_spd;
-    f32 accel = p->on_ground ? 16.0f : 4.5f;
+    f32 cur_fx = 0.0f;
+    f32 cur_fz = 0.0f;
+    f32 wade_t = 0.0f;
+    if (wading_now)
+    {
+        wade_t = clamp_f32((wdep - 0.08f) / 0.82f, 0.0f, 1.0f);
+        f32 drag_k = clamp_f32(wq.out_drag, 0.10f, 0.65f);
+        target_spd = target_spd * (1.0f - wade_t * drag_k);
+        cur_fx     = wq.out_flow_x * wade_t;
+        cur_fz     = wq.out_flow_z * wade_t;
+    }
+    else if (swim_now)
+    {
+        f32 drag_k = clamp_f32(wq.out_drag, 0.10f, 0.65f);
+        target_spd = target_spd * (1.0f - drag_k);
+        cur_fx     = wq.out_flow_x;
+        cur_fz     = wq.out_flow_z;
+    }
+
+    f32 want_vx = wx * target_spd + cur_fx;
+    f32 want_vz = wz * target_spd + cur_fz;
+    f32 accel = swim_now ? 7.5f : (p->on_ground ? 16.0f : 4.5f);
     f32 blend = clamp_f32(accel * dt, 0.0f, 1.0f);
     p->vel.x = p->vel.x + (want_vx - p->vel.x) * blend;
     p->vel.z = p->vel.z + (want_vz - p->vel.z) * blend;
 
-    /* 3. Jump & Gravity */
-    bool was_on_ground = p->on_ground;
-    if (p->on_ground && inp->jump && !p->crouching)
+    /* 3. Jump, Gravity & Swimming Buoyancy */
+    bool was_on_ground = p->on_ground && !swim_now;
+    if (swim_now)
     {
-        p->vel.y     = p->jump_speed;
+        f32 float_y   = wq.out_surface_y - 1.15f;
+        f32 buoy_k    = (wq.out_buoyancy > 0.01f) ? wq.out_buoyancy : 1.0f;
+        f32 target_vy = clamp_f32((float_y - p->feet_pos.y) * 3.8f * buoy_k, -2.5f, 3.0f);
+        if (inp->jump)
+        {
+            if (p->feet_pos.y < wq.out_surface_y - 0.55f)
+            {
+                target_vy = 3.2f * buoy_k;
+            }
+            else
+            {
+                target_vy = clamp_f32((wq.out_surface_y - 0.55f - p->feet_pos.y) * 4.0f, -1.0f, 1.5f);
+            }
+        }
+        else if (inp->crouch)
+        {
+            target_vy = -2.8f;
+        }
+        f32 vblend = clamp_f32(6.5f * dt, 0.0f, 1.0f);
+        p->vel.y   = p->vel.y + (target_vy - p->vel.y) * vblend;
         p->on_ground = false;
     }
-
-    p->vel.y = p->vel.y - p->gravity * dt;
-    if (p->vel.y < -40.0f)
+    else
     {
-        p->vel.y = -40.0f;
+        if (p->on_ground && inp->jump && !p->crouching)
+        {
+            f32 jmp_mul  = wading_now ? (1.0f - 0.22f * wade_t) : 1.0f;
+            p->vel.y     = p->jump_speed * jmp_mul;
+            p->on_ground = false;
+        }
+
+        p->vel.y = p->vel.y - p->gravity * dt;
+        if (p->vel.y < -40.0f)
+        {
+            p->vel.y = -40.0f;
+        }
     }
 
     /* 4. Sub-stepped Horizontal Move + Wall Slide + Step-Up */
@@ -520,6 +589,26 @@ void player_move(player_t *p, phys_world_t *pw, world_t *w, player_input_t *inp,
     f32 target_eye = p->crouching ? p->eye_offset_crouch : p->eye_offset_stand;
     f32 eye_blend  = clamp_f32(14.0f * dt, 0.0f, 1.0f);
     p->eye_height  = p->eye_height + (target_eye - p->eye_height) * eye_blend;
+
+    /* 8. Refresh post-step fluid immersion state for camera fog, audio & HUD */
+    water_query_t wq2;
+    if (phys_sample_water(pw, p->feet_pos.x, p->feet_pos.z, &wq2))
+    {
+        f32 d2             = max_f32(0.0f, wq2.out_surface_y - p->feet_pos.y);
+        p->water_depth     = d2;
+        p->water_surface_y = wq2.out_surface_y;
+        p->in_water        = (d2 >= 0.08f);
+        p->swimming        = (d2 > 0.90f);
+        p->head_submerged  = ((p->feet_pos.y + p->eye_height) < wq2.out_surface_y);
+    }
+    else
+    {
+        p->water_depth     = 0.0f;
+        p->water_surface_y = 0.0f;
+        p->in_water        = false;
+        p->swimming        = false;
+        p->head_submerged  = false;
+    }
 }
 
 //# Query trigger volumes overlapping the player's capsule; returns count of overlapping triggers.

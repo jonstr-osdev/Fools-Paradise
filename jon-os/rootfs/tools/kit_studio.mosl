@@ -1,0 +1,1258 @@
+/*************************************************************************************//*
+/
+/  Sea Gameplay Kit & Bestiary Studio Plugin (/tools/kit_studio.mosl)
+/   - Reusable JonOS plug (PLUG_ROLE_STUDIO, PANEL | WINDOW | MODAL | LIVE_EDIT)
+/   - Edits ALL Layer 2 Survival Kit JSON tables + Bestiary / Rig Profiles:
+/       * Items (item_def_t), Recipes (recipe_def_t), Loot Tables + live Test Roll
+/       * Vitals (vital_def_t), Director (weathers, spawns, events) & Shelter Presets
+/       * Bestiary Archetypes (HP, speed, sight/hear, damage, mesh, skeletal rig clips)
+/         with 1-click [Apply Rig -> Sel] to selected entity's RigProfile component!
+/   - Auto-discovers project data paths via sea::project_find_data_path()
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_KIT_STUDIO_PLUG
+#define MOSL_KIT_STUDIO_PLUG
+
+#include "/lib/plug.mosl"
+#include "/lib/json.mosl"
+#include "/lib/sea/sea.mosl"
+#include "/lib/sea/dock.mosl"
+#include "/lib/sea/kit/items.mosl"
+#include "/lib/sea/kit/vitals.mosl"
+#include "/lib/sea/kit/director.mosl"
+#include "/lib/sea/kit/shelter.mosl"
+
+#define KIT_ST_MAX_BESTIARY 32
+
+namespace kit_studio
+{
+
+struct bestiary_entry_t
+{
+    u32 id;
+    u32 tier;
+    u8  name[32];
+    u8  mesh_name[48];
+    u8  rig_profile[32];
+    f32 max_hp;
+    f32 speed;
+    f32 sight_range;
+    f32 hear_range;
+    f32 damage;
+    u8  armored;
+    u8  _pad[3];
+    i32 idle_clip;
+    i32 walk_clip;
+    i32 run_clip;
+    i32 attack_clip;
+    i32 hit_clip;
+    i32 death_clip;
+};
+
+struct bestiary_db_t
+{
+    bestiary_entry_t entries[KIT_ST_MAX_BESTIARY];
+    u32              count;
+};
+
+struct inst_t
+{
+    plug_host_t         *host;
+    sea::sea_plug_ctx_t *sea_ctx;
+
+    sea::item_db_t       item_db;
+    sea::kit_vitals_t    vitals;
+    sea::kit_director_t  director;
+    sea::shelter_preset_t shelter;
+    bestiary_db_t        bestiary;
+    sea::rng_t           roll_rng;
+
+    i32                  tab;          /* 0=Items 1=Recipes 2=Loot 3=Vitals 4=Director 5=Bestiary */
+    i32                  dir_subtab;   /* 0=Weathers 1=Spawns 2=Events 3=Shelter */
+    i32                  sel_idx;
+    i32                  sel_sub_idx;
+
+    bool                 dirty_items;
+    bool                 dirty_vitals;
+    bool                 dirty_director;
+    bool                 dirty_shelter;
+    bool                 dirty_bestiary;
+
+    u8                   path_items[SEA_SCENE_PATH_MAX];
+    u8                   path_vitals[SEA_SCENE_PATH_MAX];
+    u8                   path_director[SEA_SCENE_PATH_MAX];
+    u8                   path_shelter[SEA_SCENE_PATH_MAX];
+    u8                   path_bestiary[SEA_SCENE_PATH_MAX];
+
+    sea::ui_ctx_t        ui;
+    sea::ui_state_t      ui_state;
+    i32                  mx;
+    i32                  my;
+    i32                  click_x;
+    i32                  click_y;
+    i32                  wheel;
+    bool                 lmb_down;
+    bool                 lmb_pressed;
+    bool                 lmb_released;
+    u8                   typed[16];
+    u32                  typed_count;
+    bool                 key_enter;
+    bool                 key_esc;
+    bool                 key_bs;
+    u8                   status[112];
+};
+
+/* ---- Bestiary JSON Serialization (Reusable by Paper Plains & Any SEA Game) ---- */
+
+void bestiary_init(bestiary_db_t *db)
+{
+    if (!db)
+    {
+        return;
+    }
+    c::memset((u8 *)db, 0, sizeof(bestiary_db_t));
+}
+
+bool bestiary_add(bestiary_db_t *db, bestiary_entry_t *e)
+{
+    if (!db || !e || e->id == 0)
+    {
+        return false;
+    }
+    for (u32 i = 0; i < db->count; i++)
+    {
+        if (db->entries[i].id == e->id)
+        {
+            db->entries[i] = *e;
+            return true;
+        }
+    }
+    if (db->count >= KIT_ST_MAX_BESTIARY)
+    {
+        return false;
+    }
+    db->entries[db->count++] = *e;
+    return true;
+}
+
+bestiary_entry_t *bestiary_find(bestiary_db_t *db, u32 id)
+{
+    if (!db || id == 0)
+    {
+        return (bestiary_entry_t *)(0);
+    }
+    for (u32 i = 0; i < db->count; i++)
+    {
+        if (db->entries[i].id == id)
+        {
+            return &db->entries[i];
+        }
+    }
+    return (bestiary_entry_t *)(0);
+}
+
+bool bestiary_serialize_json(bestiary_db_t *db, json::writer_t *w)
+{
+    if (!db || !w)
+    {
+        return false;
+    }
+    json::w_obj_begin(w);
+    json::w_kv_u64(w, "version", 1);
+    json::w_key(w, "creatures");
+    json::w_arr_begin(w);
+    for (u32 i = 0; i < db->count && i < KIT_ST_MAX_BESTIARY; i++)
+    {
+        bestiary_entry_t *e = &db->entries[i];
+        json::w_obj_begin(w);
+        json::w_kv_u64(w, "id", (u64)e->id);
+        json::w_kv_u64(w, "tier", (u64)e->tier);
+        json::w_kv_str(w, "name", &e->name[0]);
+        json::w_kv_str(w, "mesh_name", &e->mesh_name[0]);
+        json::w_kv_str(w, "rig_profile", &e->rig_profile[0]);
+        json::w_kv_f32(w, "max_hp", e->max_hp);
+        json::w_kv_f32(w, "speed", e->speed);
+        json::w_kv_f32(w, "sight_range", e->sight_range);
+        json::w_kv_f32(w, "hear_range", e->hear_range);
+        json::w_kv_f32(w, "damage", e->damage);
+        json::w_kv_bool(w, "armored", e->armored != 0);
+        json::w_kv_i64(w, "idle_clip", (i64)e->idle_clip);
+        json::w_kv_i64(w, "walk_clip", (i64)e->walk_clip);
+        json::w_kv_i64(w, "run_clip", (i64)e->run_clip);
+        json::w_kv_i64(w, "attack_clip", (i64)e->attack_clip);
+        json::w_kv_i64(w, "hit_clip", (i64)e->hit_clip);
+        json::w_kv_i64(w, "death_clip", (i64)e->death_clip);
+        json::w_obj_end(w);
+    }
+    json::w_arr_end(w);
+    json::w_obj_end(w);
+    return !w->oom;
+}
+
+bool bestiary_save_json_fpfs(bestiary_db_t *db, u8 *fpfs_path)
+{
+    json::writer_t w;
+    if (!json::w_init(&w, 4096, true))
+    {
+        return false;
+    }
+    bool ok = bestiary_serialize_json(db, &w) && json::w_save_fpfs(&w, fpfs_path);
+    json::w_free(&w);
+    return ok;
+}
+
+bool bestiary_deserialize_json(bestiary_db_t *db, u8 *text, u32 len)
+{
+    if (!db || !text || len < 2)
+    {
+        return false;
+    }
+    json::doc_t doc;
+    if (!json::parse(&doc, text, len))
+    {
+        return false;
+    }
+    i32 root = doc.root;
+    if (root < 0 || doc.nodes[root].type != JSON_OBJECT)
+    {
+        json::free(&doc);
+        return false;
+    }
+    bestiary_init(db);
+    i32 nc = json::obj_get(&doc, root, "creatures");
+    u32 cnt = json::arr_len(&doc, nc);
+    for (u32 i = 0; i < cnt && i < KIT_ST_MAX_BESTIARY; i++)
+    {
+        i32 o = json::arr_get(&doc, nc, i);
+        bestiary_entry_t e;
+        c::memset((u8 *)&e, 0, sizeof(bestiary_entry_t));
+        e.id          = json::as_u32(&doc, json::obj_get(&doc, o, "id"), i + 1);
+        e.tier        = json::as_u32(&doc, json::obj_get(&doc, o, "tier"), 1);
+        json::copy_str(&doc, json::obj_get(&doc, o, "name"), &e.name[0], 32, "Creature");
+        json::copy_str(&doc, json::obj_get(&doc, o, "mesh_name"), &e.mesh_name[0], 48, "");
+        json::copy_str(&doc, json::obj_get(&doc, o, "rig_profile"), &e.rig_profile[0], 32, "default");
+        e.max_hp      = json::as_f32(&doc, json::obj_get(&doc, o, "max_hp"), 40.0f);
+        e.speed       = json::as_f32(&doc, json::obj_get(&doc, o, "speed"), 4.0f);
+        e.sight_range = json::as_f32(&doc, json::obj_get(&doc, o, "sight_range"), 22.0f);
+        e.hear_range  = json::as_f32(&doc, json::obj_get(&doc, o, "hear_range"), 28.0f);
+        e.damage      = json::as_f32(&doc, json::obj_get(&doc, o, "damage"), 12.0f);
+        e.armored     = json::as_bool(&doc, json::obj_get(&doc, o, "armored"), false) ? 1 : 0;
+        e.idle_clip   = json::as_i32(&doc, json::obj_get(&doc, o, "idle_clip"), 0);
+        e.walk_clip   = json::as_i32(&doc, json::obj_get(&doc, o, "walk_clip"), 1);
+        e.run_clip    = json::as_i32(&doc, json::obj_get(&doc, o, "run_clip"), 1);
+        e.attack_clip = json::as_i32(&doc, json::obj_get(&doc, o, "attack_clip"), 2);
+        e.hit_clip    = json::as_i32(&doc, json::obj_get(&doc, o, "hit_clip"), -1);
+        e.death_clip  = json::as_i32(&doc, json::obj_get(&doc, o, "death_clip"), -1);
+        bestiary_add(db, &e);
+    }
+    json::free(&doc);
+    return true;
+}
+
+bool bestiary_load_json_fpfs(bestiary_db_t *db, u8 *fpfs_path)
+{
+    if (!db || !fpfs_path || fpfs_path[0] == 0)
+    {
+        return false;
+    }
+    fpfs_dirent_t ent;
+    if (c::fpfs_resolve_path(fpfs_path, 0, 0, (u8 *)&ent) < 0 ||
+        (ent.flags & FPFS_FLAG_DIR) != 0 || ent.size == 0)
+    {
+        return false;
+    }
+    u8 *buf = (u8 *)c::malloc((u64)ent.size + 1);
+    if (!buf)
+    {
+        return false;
+    }
+    i32 n = c::fpfs_read((u8 *)&ent, buf, ent.size);
+    if (n <= 0)
+    {
+        c::free(buf);
+        return false;
+    }
+    buf[n] = 0;
+    bool ok = bestiary_deserialize_json(db, buf, (u32)n);
+    c::free(buf);
+    return ok;
+}
+
+/* ---- Internal Studio Helpers ---- */
+
+bool _any_dirty(inst_t *s)
+{
+    return s && (s->dirty_items || s->dirty_vitals || s->dirty_director || s->dirty_shelter || s->dirty_bestiary);
+}
+
+void _mark_dirty(inst_t *s, i32 which)
+{
+    if (!s) { return; }
+    if (which == 0)      { s->dirty_items    = true; }
+    else if (which == 1) { s->dirty_vitals   = true; }
+    else if (which == 2) { s->dirty_director = true; }
+    else if (which == 3) { s->dirty_shelter  = true; }
+    else if (which == 4) { s->dirty_bestiary = true; }
+    if (s->sea_ctx && s->sea_ctx->on_dirty_fn)
+    {
+        u8 *fn = s->sea_ctx->on_dirty_fn;
+        fn(s->sea_ctx->editor_ptr, (u32)4); /* ED_DIRTY_PROJECT */
+    }
+    c::plug_host_change(s->host);
+}
+
+u8 *_cat_name(u32 cat)
+{
+    if (cat == KIT_CAT_TOOL)       { return "Tool"; }
+    if (cat == KIT_CAT_MELEE)      { return "Melee"; }
+    if (cat == KIT_CAT_FIREARM)    { return "Firearm"; }
+    if (cat == KIT_CAT_AMMO)       { return "Ammo"; }
+    if (cat == KIT_CAT_CONSUMABLE) { return "Consumable"; }
+    if (cat == KIT_CAT_WEARABLE)   { return "Wearable"; }
+    if (cat == KIT_CAT_MATERIAL)   { return "Material"; }
+    if (cat == KIT_CAT_KEY)        { return "Key"; }
+    return "None";
+}
+
+u8 *_station_name(u32 st)
+{
+    if (st == KIT_STATION_STOVE) { return "Stove"; }
+    if (st == KIT_STATION_BENCH) { return "Bench"; }
+    return "Pocket";
+}
+
+void _seed_starter_data(inst_t *s)
+{
+    sea::item_db_init(&s->item_db);
+    sea::item_def_t it;
+    c::memset((u8 *)&it, 0, sizeof(sea::item_def_t));
+    it.id = 1; c::strncpy(&it.name[0], "Pocketknife", 31);
+    it.category = KIT_CAT_MELEE; it.flags = KIT_IFLAG_USES_COND;
+    it.max_stack = 1; it.dmg = 14.0f; it.noise_rad = 3.0f; it.wear_per_use = 1.0f;
+    it.equip_slot = KIT_EQUIP_MELEE;
+    sea::item_db_register(&s->item_db, &it);
+
+    c::memset((u8 *)&it, 0, sizeof(sea::item_def_t));
+    it.id = 2; c::strncpy(&it.name[0], "Cloth Scrap", 31);
+    it.category = KIT_CAT_MATERIAL; it.flags = KIT_IFLAG_STACKABLE; it.max_stack = 10;
+    sea::item_db_register(&s->item_db, &it);
+
+    c::memset((u8 *)&it, 0, sizeof(sea::item_def_t));
+    it.id = 3; c::strncpy(&it.name[0], "Bandage", 31);
+    it.category = KIT_CAT_CONSUMABLE; it.flags = KIT_IFLAG_STACKABLE; it.max_stack = 6;
+    it.vital_delta[0] = 16.0f; it.cure_status_mask = KIT_STAT_BLEEDING;
+    sea::item_db_register(&s->item_db, &it);
+
+    sea::recipe_def_t rec;
+    c::memset((u8 *)&rec, 0, sizeof(sea::recipe_def_t));
+    rec.id = 100; c::strncpy(&rec.name[0], "Wrap Bandage", 31);
+    rec.station_tier = KIT_STATION_POCKET;
+    rec.inputs[0].def_id = 2; rec.inputs[0].count = 2; rec.input_count = 1;
+    rec.out_def_id = 3; rec.out_count = 1; rec.out_cond_pct = 100;
+    sea::item_db_register_recipe(&s->item_db, &rec);
+
+    sea::loot_table_t lt;
+    c::memset((u8 *)&lt, 0, sizeof(sea::loot_table_t));
+    lt.id = 1; c::strncpy(&lt.name[0], "drawer_common", 31);
+    lt.min_rolls = 1; lt.max_rolls = 2;
+    lt.entries[0].def_id = 2; lt.entries[0].min_count = 1; lt.entries[0].max_count = 2; lt.entries[0].weight = 3.0f; lt.entries[0].min_cond = 100; lt.entries[0].max_cond = 100;
+    lt.entries[1].def_id = 3; lt.entries[1].min_count = 1; lt.entries[1].max_count = 1; lt.entries[1].weight = 1.5f; lt.entries[1].min_cond = 100; lt.entries[1].max_cond = 100;
+    lt.entry_count = 2;
+    sea::item_db_register_loot_table(&s->item_db, &lt);
+
+    sea::vitals_init(&s->vitals);
+    sea::vital_def_t vd;
+    c::memset((u8 *)&vd, 0, sizeof(sea::vital_def_t));
+    vd.id = 1; c::strncpy(&vd.name[0], "Health", 23);
+    vd.min_val = 0.0f; vd.max_val = 100.0f; vd.default_val = 100.0f;
+    vd.low_thresh = 30.0f; vd.high_thresh = 80.0f; vd.zero_damage_vital = KIT_VITAL_NONE;
+    sea::vitals_register(&s->vitals, &vd);
+
+    sea::director_init(&s->director, 1337);
+    sea::weather_def_t wd;
+    c::memset((u8 *)&wd, 0, sizeof(sea::weather_def_t));
+    wd.id = 1; c::strncpy(&wd.name[0], "Clear", 23);
+    wd.fog_mult = 1.0f; wd.vis_mult = 1.0f; wd.weight = 5.0f; wd.min_day = 1;
+    wd.min_dur_min = 60.0f; wd.max_dur_min = 120.0f;
+    sea::director_add_weather(&s->director, &wd);
+
+    sea::shelter_preset_init(&s->shelter, 1, "Safehouse");
+    s->shelter.slot_count = 1;
+    sea::fort_slot_init(&s->shelter.slots[0], 0, 0, 200, KIT_SLOT_WINDOW);
+
+    bestiary_init(&s->bestiary);
+    bestiary_entry_t be;
+    c::memset((u8 *)&be, 0, sizeof(bestiary_entry_t));
+    be.id = 1; be.tier = 1; c::strncpy(&be.name[0], "Stalker", 31);
+    c::strncpy(&be.mesh_name[0], "ent_pip", 47);
+    c::strncpy(&be.rig_profile[0], "biped_stalker", 31);
+    be.max_hp = 35.0f; be.speed = 4.2f; be.sight_range = 24.0f; be.hear_range = 32.0f; be.damage = 14.0f;
+    be.idle_clip = 0; be.walk_clip = 1; be.run_clip = 1; be.attack_clip = 2; be.hit_clip = -1; be.death_clip = -1;
+    bestiary_add(&s->bestiary, &be);
+}
+
+void _load_from_project(inst_t *s)
+{
+    if (!s || !s->sea_ctx || !s->sea_ctx->project)
+    {
+        return;
+    }
+    sea::project_t *pj = (sea::project_t *)s->sea_ctx->project;
+    u8 *p = (u8 *)(0);
+    u32 loaded = 0;
+
+    p = sea::project_find_data_path(pj, "items");
+    if (p && p[0] != 0)
+    {
+        c::strncpy(&s->path_items[0], p, SEA_SCENE_PATH_MAX - 1);
+        if (sea::item_db_load_json_fpfs(&s->item_db, p)) { loaded++; }
+    }
+    else if (pj->project_dir[0] != 0)
+    {
+        c::snprintf(&s->path_items[0], SEA_SCENE_PATH_MAX, "%s/data/items.json", &pj->project_dir[0]);
+    }
+
+    p = sea::project_find_data_path(pj, "vitals");
+    if (p && p[0] != 0)
+    {
+        c::strncpy(&s->path_vitals[0], p, SEA_SCENE_PATH_MAX - 1);
+        if (sea::vitals_defs_load_json_fpfs(&s->vitals, p)) { loaded++; }
+    }
+    else if (pj->project_dir[0] != 0)
+    {
+        c::snprintf(&s->path_vitals[0], SEA_SCENE_PATH_MAX, "%s/data/vitals.json", &pj->project_dir[0]);
+    }
+
+    p = sea::project_find_data_path(pj, "director");
+    if (p && p[0] != 0)
+    {
+        c::strncpy(&s->path_director[0], p, SEA_SCENE_PATH_MAX - 1);
+        if (sea::director_defs_load_json_fpfs(&s->director, p)) { loaded++; }
+    }
+    else if (pj->project_dir[0] != 0)
+    {
+        c::snprintf(&s->path_director[0], SEA_SCENE_PATH_MAX, "%s/data/director.json", &pj->project_dir[0]);
+    }
+
+    p = sea::project_find_data_path(pj, "shelter");
+    if (p && p[0] != 0)
+    {
+        c::strncpy(&s->path_shelter[0], p, SEA_SCENE_PATH_MAX - 1);
+        if (sea::shelter_defs_load_json_fpfs(&s->shelter, p)) { loaded++; }
+    }
+    else if (pj->project_dir[0] != 0)
+    {
+        c::snprintf(&s->path_shelter[0], SEA_SCENE_PATH_MAX, "%s/data/shelter.json", &pj->project_dir[0]);
+    }
+
+    p = sea::project_find_data_path(pj, "bestiary");
+    if (p && p[0] != 0)
+    {
+        c::strncpy(&s->path_bestiary[0], p, SEA_SCENE_PATH_MAX - 1);
+        if (bestiary_load_json_fpfs(&s->bestiary, p)) { loaded++; }
+    }
+    else if (pj->project_dir[0] != 0)
+    {
+        c::snprintf(&s->path_bestiary[0], SEA_SCENE_PATH_MAX, "%s/data/bestiary.json", &pj->project_dir[0]);
+    }
+
+    if (loaded > 0)
+    {
+        c::snprintf(&s->status[0], 112, "Loaded %u kit data table(s) from project", (u64)loaded);
+    }
+}
+
+bool _open_json_path(inst_t *s, u8 *path)
+{
+    if (!s || !path || path[0] == 0)
+    {
+        return false;
+    }
+    fpfs_dirent_t ent;
+    if (c::fpfs_resolve_path(path, 0, 0, (u8 *)&ent) < 0 ||
+        (ent.flags & FPFS_FLAG_DIR) != 0 || ent.size == 0)
+    {
+        return false;
+    }
+    u8 *buf = (u8 *)c::malloc((u64)ent.size + 1);
+    if (!buf) { return false; }
+    i32 n = c::fpfs_read((u8 *)&ent, buf, ent.size);
+    if (n <= 0) { c::free(buf); return false; }
+    buf[n] = 0;
+
+    json::doc_t doc;
+    bool ok = false;
+    if (json::parse(&doc, buf, (u32)n) && doc.root >= 0 && doc.nodes[doc.root].type == JSON_OBJECT)
+    {
+        i32 r = doc.root;
+        if (json::obj_get(&doc, r, "items") >= 0 || json::obj_get(&doc, r, "recipes") >= 0 || json::obj_get(&doc, r, "loot_tables") >= 0)
+        {
+            ok = sea::item_db_deserialize_json(&s->item_db, buf, (u32)n);
+            if (ok) { c::strncpy(&s->path_items[0], path, SEA_SCENE_PATH_MAX - 1); s->tab = 0; s->dirty_items = false; }
+        }
+        else if (json::obj_get(&doc, r, "vitals") >= 0)
+        {
+            ok = sea::vitals_defs_deserialize_json(&s->vitals, buf, (u32)n);
+            if (ok) { c::strncpy(&s->path_vitals[0], path, SEA_SCENE_PATH_MAX - 1); s->tab = 3; s->dirty_vitals = false; }
+        }
+        else if (json::obj_get(&doc, r, "weathers") >= 0 || json::obj_get(&doc, r, "spawns") >= 0)
+        {
+            ok = sea::director_defs_deserialize_json(&s->director, buf, (u32)n);
+            if (ok) { c::strncpy(&s->path_director[0], path, SEA_SCENE_PATH_MAX - 1); s->tab = 4; s->dirty_director = false; }
+        }
+        else if (json::obj_get(&doc, r, "slots") >= 0)
+        {
+            ok = sea::shelter_defs_deserialize_json(&s->shelter, buf, (u32)n);
+            if (ok) { c::strncpy(&s->path_shelter[0], path, SEA_SCENE_PATH_MAX - 1); s->tab = 4; s->dir_subtab = 3; s->dirty_shelter = false; }
+        }
+        else if (json::obj_get(&doc, r, "creatures") >= 0)
+        {
+            ok = bestiary_deserialize_json(&s->bestiary, buf, (u32)n);
+            if (ok) { c::strncpy(&s->path_bestiary[0], path, SEA_SCENE_PATH_MAX - 1); s->tab = 5; s->dirty_bestiary = false; }
+        }
+        json::free(&doc);
+    }
+    c::free(buf);
+    if (ok)
+    {
+        s->sel_idx = 0;
+        c::snprintf(&s->status[0], 112, "Opened %s", path);
+    }
+    return ok;
+}
+
+bool _save_all(inst_t *s, u8 *path_override = (u8 *)(0))
+{
+    if (!s) { return false; }
+
+    /* Explicit path override saves the active tab's table to that exact path */
+    if (path_override && path_override[0] != 0)
+    {
+        bool ok = false;
+        if (s->tab <= 2)
+        {
+            ok = sea::item_db_save_json_fpfs(&s->item_db, path_override);
+            if (ok) { c::strncpy(&s->path_items[0], path_override, SEA_SCENE_PATH_MAX - 1); s->dirty_items = false; }
+        }
+        else if (s->tab == 3)
+        {
+            ok = sea::vitals_defs_save_json_fpfs(&s->vitals, path_override);
+            if (ok) { c::strncpy(&s->path_vitals[0], path_override, SEA_SCENE_PATH_MAX - 1); s->dirty_vitals = false; }
+        }
+        else if (s->tab == 4 && s->dir_subtab == 3)
+        {
+            ok = sea::shelter_defs_save_json_fpfs(&s->shelter, path_override);
+            if (ok) { c::strncpy(&s->path_shelter[0], path_override, SEA_SCENE_PATH_MAX - 1); s->dirty_shelter = false; }
+        }
+        else if (s->tab == 4)
+        {
+            ok = sea::director_defs_save_json_fpfs(&s->director, path_override);
+            if (ok) { c::strncpy(&s->path_director[0], path_override, SEA_SCENE_PATH_MAX - 1); s->dirty_director = false; }
+        }
+        else
+        {
+            ok = bestiary_save_json_fpfs(&s->bestiary, path_override);
+            if (ok) { c::strncpy(&s->path_bestiary[0], path_override, SEA_SCENE_PATH_MAX - 1); s->dirty_bestiary = false; }
+        }
+        if (ok) { c::snprintf(&s->status[0], 112, "Saved %s", path_override); }
+        return ok;
+    }
+
+    u32 saved = 0;
+    bool all_ok = true;
+    bool force_active = !_any_dirty(s);
+    if (s->dirty_items || (force_active && s->tab <= 2))
+    {
+        u8 *p = (s->path_items[0] != 0) ? &s->path_items[0] : "/tmp/kit_items.json";
+        if (sea::item_db_save_json_fpfs(&s->item_db, p)) { s->dirty_items = false; saved++; } else { all_ok = false; }
+    }
+    if (s->dirty_vitals || (force_active && s->tab == 3))
+    {
+        u8 *p = (s->path_vitals[0] != 0) ? &s->path_vitals[0] : "/tmp/kit_vitals.json";
+        if (sea::vitals_defs_save_json_fpfs(&s->vitals, p)) { s->dirty_vitals = false; saved++; } else { all_ok = false; }
+    }
+    if (s->dirty_director || (force_active && s->tab == 4 && s->dir_subtab != 3))
+    {
+        u8 *p = (s->path_director[0] != 0) ? &s->path_director[0] : "/tmp/kit_director.json";
+        if (sea::director_defs_save_json_fpfs(&s->director, p)) { s->dirty_director = false; saved++; } else { all_ok = false; }
+    }
+    if (s->dirty_shelter || (force_active && s->tab == 4 && s->dir_subtab == 3))
+    {
+        u8 *p = (s->path_shelter[0] != 0) ? &s->path_shelter[0] : "/tmp/kit_shelter.json";
+        if (sea::shelter_defs_save_json_fpfs(&s->shelter, p)) { s->dirty_shelter = false; saved++; } else { all_ok = false; }
+    }
+    if (s->dirty_bestiary || (force_active && s->tab == 5))
+    {
+        u8 *p = (s->path_bestiary[0] != 0) ? &s->path_bestiary[0] : "/tmp/kit_bestiary.json";
+        if (bestiary_save_json_fpfs(&s->bestiary, p)) { s->dirty_bestiary = false; saved++; } else { all_ok = false; }
+    }
+    c::snprintf(&s->status[0], 112, all_ok ? "Saved %u kit table(s)" : "Save error (%u written)", (u64)saved);
+    return all_ok;
+}
+
+bool apply_bestiary_rig_to_selected(inst_t *s)
+{
+    if (!s || !s->sea_ctx || !s->sea_ctx->world || !s->sea_ctx->selected_h)
+    {
+        return false;
+    }
+    if (s->sel_idx < 0 || s->sel_idx >= (i32)s->bestiary.count)
+    {
+        return false;
+    }
+    sea::world_t *w = (sea::world_t *)s->sea_ctx->world;
+    u64 eh = *s->sea_ctx->selected_h;
+    if (!sea::entity_valid(w, eh))
+    {
+        c::strncpy(&s->status[0], "Select an entity in viewport first", 111);
+        return false;
+    }
+    bestiary_entry_t *be = &s->bestiary.entries[s->sel_idx];
+    sea::rig_profile_comp_t *rc = sea::world_attach_rig(w, eh);
+    if (!rc)
+    {
+        return false;
+    }
+    c::strncpy(&rc->profile_name[0], &be->rig_profile[0], 31);
+    rc->idle_clip   = be->idle_clip;
+    rc->walk_clip   = be->walk_clip;
+    rc->run_clip    = be->run_clip;
+    rc->attack_clip = be->attack_clip;
+    rc->hit_clip    = be->hit_clip;
+    rc->death_clip  = be->death_clip;
+    rc->speed_scale = 1.0f;
+    c::snprintf(&s->status[0], 112, "Applied RigProfile '%s' to selected entity", &be->rig_profile[0]);
+    c::plug_host_change(s->host);
+    return true;
+}
+
+/* ---- Plugin VTable ---- */
+
+u8 *pl_open(u8 *target, u32 kind, plug_host_t *host, plug_cfg_t *cfg)
+{
+    inst_t *s = (inst_t *)c::calloc(1, sizeof(inst_t));
+    if (!s)
+    {
+        return (u8 *)(0);
+    }
+    s->host = host;
+    sea::ui_state_init(&s->ui_state);
+    sea::rng_seed(&s->roll_rng, 0x4B175700, 0xC0FFEE11);
+    _seed_starter_data(s);
+
+    if (cfg && cfg->ext_magic == PLUG_EXT_SEA_CTX && cfg->ext != (u8 *)(0))
+    {
+        s->sea_ctx = (sea::sea_plug_ctx_t *)cfg->ext;
+    }
+    else if (kind == PLUG_ASSET_KIT_DB && target != (u8 *)(0))
+    {
+        s->sea_ctx = (sea::sea_plug_ctx_t *)target;
+    }
+    _load_from_project(s);
+
+    if (kind == PLUG_ASSET_PATH && target && target[0] != 0)
+    {
+        _open_json_path(s, target);
+    }
+    if (s->status[0] == 0)
+    {
+        c::strncpy(&s->status[0], "Gameplay Kit & Bestiary Studio ready", 111);
+    }
+    return (u8 *)s;
+}
+
+void pl_close(u8 *inst)
+{
+    if (inst)
+    {
+        c::free(inst);
+    }
+}
+
+u32 pl_event(u8 *inst, event_t *ev)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s || !ev)
+    {
+        return PLUG_EV_NONE;
+    }
+    if (ev->type == EV_MOUSE_MOVE)
+    {
+        s->mx = (i32)ev->payload.mouse_move.x_abs;
+        s->my = (i32)ev->payload.mouse_move.y_abs;
+        return PLUG_EV_DIRTY;
+    }
+    if (ev->type == EV_MOUSE_BUTTON)
+    {
+        s->mx = (i32)ev->payload.mouse_buttons.x;
+        s->my = (i32)ev->payload.mouse_buttons.y;
+        if (ev->payload.mouse_buttons.button == 0)
+        {
+            if (ev->payload.mouse_buttons.pressed != 0)
+            {
+                s->lmb_down    = true;
+                s->lmb_pressed = true;
+                s->click_x     = s->mx;
+                s->click_y     = s->my;
+            }
+            else
+            {
+                s->lmb_down     = false;
+                s->lmb_released = true;
+            }
+            return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+        }
+    }
+    if (ev->type == EV_MOUSE_SCROLL)
+    {
+        s->wheel = s->wheel + (i32)ev->payload.mouse_scroll.delta;
+        return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+    }
+    if (ev->type == EV_KEY_PRESS)
+    {
+        u32 sc = (u32)ev->payload.keys.scancode;
+        u8  ch = ev->payload.keys.ascii;
+        if (sc == SC_ENTER)     { s->key_enter = true; return PLUG_EV_CONSUMED | PLUG_EV_DIRTY; }
+        if (sc == SC_ESCAPE)    { s->key_esc   = true; return PLUG_EV_CONSUMED | PLUG_EV_DIRTY; }
+        if (sc == SC_BACKSPACE) { s->key_bs    = true; return PLUG_EV_CONSUMED | PLUG_EV_DIRTY; }
+        if (ch >= 32 && ch <= 126 && s->typed_count < 16)
+        {
+            s->typed[s->typed_count++] = ch;
+            return PLUG_EV_CONSUMED | PLUG_EV_DIRTY;
+        }
+    }
+    return PLUG_EV_NONE;
+}
+
+void pl_render(u8 *inst, canvas_t *sub)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s || !sub || !sub->buf)
+    {
+        return;
+    }
+    i32 cw = (i32)sub->w;
+    i32 ch = (i32)sub->h;
+
+    sea::ui_begin(&s->ui, sub, s->mx, s->my, s->click_x, s->click_y, s->lmb_down, s->lmb_pressed);
+    sea::ui_begin_ext(&s->ui, &s->ui_state, s->wheel, s->lmb_released, false, false, false,
+                      &s->typed[0], s->typed_count, s->key_enter, s->key_esc, s->key_bs);
+
+    i32 gw  = s->ui.gw;
+    i32 gh  = s->ui.gh;
+    i32 rh  = gh + 6;
+    i32 pad = 6;
+
+    c::canvas_fill_rect((u8 *)sub, 0, 0, (u32)cw, (u32)ch, SEA_UI_COL_PANEL);
+
+    /* Top Tabs + Save */
+    u8 *tlbls[6];
+    tlbls[0] = "Items"; tlbls[1] = "Recip"; tlbls[2] = "Loot";
+    tlbls[3] = "Vital"; tlbls[4] = "Dir";   tlbls[5] = "Best";
+    i32 tw = cw - pad * 3 - 58;
+    if (tw > 420) { tw = 420; }
+    i32 old_tab = s->tab;
+    s->tab = sea::ui_tabs(&s->ui, pad, pad, tw, rh, &tlbls[0], 6, s->tab);
+    if (s->tab != old_tab) { s->sel_idx = 0; s->sel_sub_idx = 0; }
+
+    if (sea::ui_button(&s->ui, cw - pad - 54, pad, 54, rh, _any_dirty(s) ? "Save*" : "Save", _any_dirty(s), SEA_UI_COL_OK))
+    {
+        _save_all(s);
+    }
+
+    i32 top_y = pad + rh + 6;
+    i32 body_h = ch - top_y - gh - 10;
+    if (body_h < 40) { body_h = 40; }
+
+    i32 lw = (cw > 440) ? 185 : (cw / 3);
+    if (lw < 100) { lw = 100; }
+    i32 rx = pad * 2 + lw;
+    i32 rw = cw - rx - pad;
+    if (rw < 120) { rw = 120; }
+
+    /* Left list frame */
+    sea::ui_panel(&s->ui, pad, top_y, lw, body_h, SEA_UI_COL_INPUT, SEA_UI_COL_BORDER);
+    i32 ly = top_y + 4;
+    i32 bw2 = (lw - 12) / 2;
+
+    if (s->tab == 0)
+    {
+        /* ITEMS */
+        if (sea::ui_button(&s->ui, pad + 4, ly, bw2, rh - 2, "+Item", false, SEA_UI_COL_OK) &&
+            s->item_db.def_count < KIT_ITEM_MAX_DEFS)
+        {
+            u32 nid = 1;
+            for (u32 i = 0; i < s->item_db.def_count; i++)
+            {
+                if (s->item_db.defs[i].id >= nid) { nid = s->item_db.defs[i].id + 1; }
+            }
+            sea::item_def_t nd;
+            c::memset((u8 *)&nd, 0, sizeof(sea::item_def_t));
+            nd.id = nid; c::snprintf(&nd.name[0], 32, "Item_%u", (u64)nid);
+            nd.category = KIT_CAT_MATERIAL; nd.max_stack = 4;
+            if (sea::item_db_register(&s->item_db, &nd))
+            {
+                s->sel_idx = (i32)s->item_db.def_count - 1;
+                _mark_dirty(s, 0);
+            }
+        }
+        if (sea::ui_button(&s->ui, pad + 8 + bw2, ly, bw2, rh - 2, "Del", false, SEA_UI_COL_DANGER) &&
+            s->sel_idx >= 0 && s->sel_idx < (i32)s->item_db.def_count)
+        {
+            for (u32 i = (u32)s->sel_idx; i + 1 < s->item_db.def_count; i++)
+            {
+                s->item_db.defs[i] = s->item_db.defs[i + 1];
+            }
+            s->item_db.def_count--;
+            if (s->sel_idx >= (i32)s->item_db.def_count && s->sel_idx > 0) { s->sel_idx--; }
+            _mark_dirty(s, 0);
+        }
+        ly += rh + 2;
+
+        for (u32 i = 0; i < s->item_db.def_count && ly + rh <= top_y + body_h - 4; i++)
+        {
+            u8 rlbl[44];
+            c::snprintf(&rlbl[0], 44, "%u:%s", (u64)s->item_db.defs[i].id, &s->item_db.defs[i].name[0]);
+            if (sea::ui_button(&s->ui, pad + 4, ly, lw - 8, rh - 2, &rlbl[0], (i32)i == s->sel_idx))
+            {
+                s->sel_idx = (i32)i;
+            }
+            ly += rh;
+        }
+
+        if (s->sel_idx >= 0 && s->sel_idx < (i32)s->item_db.def_count)
+        {
+            sea::item_def_t *d = &s->item_db.defs[s->sel_idx];
+            i32 iy = top_y;
+            if (sea::ui_text_input(&s->ui, 0x6101, rx, iy, rw, rh, &d->name[0], 32)) { _mark_dirty(s, 0); }
+            iy += rh + 4;
+
+            u8 clbl[40];
+            c::snprintf(&clbl[0], 40, "Cat: %s", _cat_name(d->category));
+            if (sea::ui_button(&s->ui, rx, iy, rw / 2 - 2, rh, &clbl[0], false))
+            {
+                d->category = (d->category + 1) % 9;
+                _mark_dirty(s, 0);
+            }
+            f32 mstk = (f32)d->max_stack;
+            if (sea::ui_float_drag(&s->ui, 0x6102, rx + rw / 2 + 2, iy, rw / 2 - 2, rh, "Stk", &mstk, 0.25f, 1.0f, 99.0f, 0))
+            {
+                d->max_stack = (u16)(mstk + 0.5f);
+                _mark_dirty(s, 0);
+            }
+            iy += rh + 4;
+
+            if (sea::ui_float_drag(&s->ui, 0x6103, rx, iy, rw / 2 - 2, rh, "Dmg", &d->dmg, 0.5f, 0.0f, 200.0f, 1)) { _mark_dirty(s, 0); }
+            if (sea::ui_float_drag(&s->ui, 0x6104, rx + rw / 2 + 2, iy, rw / 2 - 2, rh, "Arm", &d->armor, 0.5f, 0.0f, 100.0f, 1)) { _mark_dirty(s, 0); }
+            iy += rh + 4;
+
+            if (sea::ui_float_drag(&s->ui, 0x6105, rx, iy, rw / 2 - 2, rh, "Noise", &d->noise_rad, 0.5f, 0.0f, 250.0f, 1)) { _mark_dirty(s, 0); }
+            f32 mcap = (f32)d->mag_cap;
+            if (sea::ui_float_drag(&s->ui, 0x6106, rx + rw / 2 + 2, iy, rw / 2 - 2, rh, "Mag", &mcap, 0.25f, 0.0f, 64.0f, 0))
+            {
+                d->mag_cap = (u16)(mcap + 0.5f);
+                _mark_dirty(s, 0);
+            }
+            iy += rh + 4;
+
+            if (sea::ui_float_drag(&s->ui, 0x6107, rx, iy, rw / 2 - 2, rh, "Wear", &d->wear_per_use, 0.1f, 0.0f, 25.0f, 1)) { _mark_dirty(s, 0); }
+            if (sea::ui_float_drag(&s->ui, 0x6108, rx + rw / 2 + 2, iy, rw / 2 - 2, rh, "HP+", &d->vital_delta[0], 0.5f, -50.0f, 100.0f, 1)) { _mark_dirty(s, 0); }
+        }
+    }
+    else if (s->tab == 1)
+    {
+        /* RECIPES */
+        if (sea::ui_button(&s->ui, pad + 4, ly, bw2, rh - 2, "+Rec", false, SEA_UI_COL_OK) &&
+            s->item_db.recipe_count < KIT_RECIPE_MAX_DEFS)
+        {
+            u32 nid = 100 + s->item_db.recipe_count;
+            sea::recipe_def_t nr;
+            c::memset((u8 *)&nr, 0, sizeof(sea::recipe_def_t));
+            nr.id = nid; c::snprintf(&nr.name[0], 32, "Recipe_%u", (u64)nid);
+            nr.input_count = 1; nr.inputs[0].def_id = 1; nr.inputs[0].count = 1;
+            nr.out_def_id = 1; nr.out_count = 1; nr.out_cond_pct = 100;
+            if (sea::item_db_register_recipe(&s->item_db, &nr))
+            {
+                s->sel_idx = (i32)s->item_db.recipe_count - 1;
+                _mark_dirty(s, 0);
+            }
+        }
+        if (sea::ui_button(&s->ui, pad + 8 + bw2, ly, bw2, rh - 2, "Del", false, SEA_UI_COL_DANGER) &&
+            s->sel_idx >= 0 && s->sel_idx < (i32)s->item_db.recipe_count)
+        {
+            for (u32 i = (u32)s->sel_idx; i + 1 < s->item_db.recipe_count; i++)
+            {
+                s->item_db.recipes[i] = s->item_db.recipes[i + 1];
+            }
+            s->item_db.recipe_count--;
+            if (s->sel_idx >= (i32)s->item_db.recipe_count && s->sel_idx > 0) { s->sel_idx--; }
+            _mark_dirty(s, 0);
+        }
+        ly += rh + 2;
+
+        for (u32 i = 0; i < s->item_db.recipe_count && ly + rh <= top_y + body_h - 4; i++)
+        {
+            if (sea::ui_button(&s->ui, pad + 4, ly, lw - 8, rh - 2, &s->item_db.recipes[i].name[0], (i32)i == s->sel_idx))
+            {
+                s->sel_idx = (i32)i;
+            }
+            ly += rh;
+        }
+
+        if (s->sel_idx >= 0 && s->sel_idx < (i32)s->item_db.recipe_count)
+        {
+            sea::recipe_def_t *r = &s->item_db.recipes[s->sel_idx];
+            i32 iy = top_y;
+            if (sea::ui_text_input(&s->ui, 0x6201, rx, iy, rw, rh, &r->name[0], 32)) { _mark_dirty(s, 0); }
+            iy += rh + 4;
+
+            u8 slbl[32];
+            c::snprintf(&slbl[0], 32, "Station: %s", _station_name(r->station_tier));
+            if (sea::ui_button(&s->ui, rx, iy, rw, rh, &slbl[0], false))
+            {
+                r->station_tier = (r->station_tier + 1) % 3;
+                _mark_dirty(s, 0);
+            }
+            iy += rh + 4;
+
+            f32 oid = (f32)r->out_def_id;
+            f32 oc  = (f32)r->out_count;
+            if (sea::ui_float_drag(&s->ui, 0x6202, rx, iy, rw / 2 - 2, rh, "OutID", &oid, 0.25f, 0.0f, 128.0f, 0)) { r->out_def_id = (u32)(oid + 0.5f); _mark_dirty(s, 0); }
+            if (sea::ui_float_drag(&s->ui, 0x6203, rx + rw / 2 + 2, iy, rw / 2 - 2, rh, "OutN", &oc, 0.25f, 0.0f, 32.0f, 0)) { r->out_count = (u16)(oc + 0.5f); _mark_dirty(s, 0); }
+            iy += rh + 4;
+
+            if (r->input_count == 0) { r->input_count = 1; }
+            f32 in0 = (f32)r->inputs[0].def_id;
+            f32 ic0 = (f32)r->inputs[0].count;
+            if (sea::ui_float_drag(&s->ui, 0x6204, rx, iy, rw / 2 - 2, rh, "In0ID", &in0, 0.25f, 0.0f, 128.0f, 0)) { r->inputs[0].def_id = (u32)(in0 + 0.5f); _mark_dirty(s, 0); }
+            if (sea::ui_float_drag(&s->ui, 0x6205, rx + rw / 2 + 2, iy, rw / 2 - 2, rh, "In0N", &ic0, 0.25f, 1.0f, 32.0f, 0)) { r->inputs[0].count = (u16)(ic0 + 0.5f); _mark_dirty(s, 0); }
+        }
+    }
+    else if (s->tab == 2)
+    {
+        /* LOOT TABLES */
+        if (sea::ui_button(&s->ui, pad + 4, ly, bw2, rh - 2, "+Loot", false, SEA_UI_COL_OK) &&
+            s->item_db.loot_table_count < KIT_LOOT_MAX_TABLES)
+        {
+            u32 nid = s->item_db.loot_table_count + 1;
+            sea::loot_table_t lt;
+            c::memset((u8 *)&lt, 0, sizeof(sea::loot_table_t));
+            lt.id = nid; c::snprintf(&lt.name[0], 32, "loot_%u", (u64)nid);
+            lt.min_rolls = 1; lt.max_rolls = 2;
+            lt.entries[0].def_id = 1; lt.entries[0].min_count = 1; lt.entries[0].max_count = 1; lt.entries[0].weight = 1.0f; lt.entries[0].min_cond = 100; lt.entries[0].max_cond = 100;
+            lt.entry_count = 1;
+            if (sea::item_db_register_loot_table(&s->item_db, &lt))
+            {
+                s->sel_idx = (i32)s->item_db.loot_table_count - 1;
+                _mark_dirty(s, 0);
+            }
+        }
+        if (sea::ui_button(&s->ui, pad + 8 + bw2, ly, bw2, rh - 2, "Roll!", false, SEA_UI_COL_ACT) &&
+            s->sel_idx >= 0 && s->sel_idx < (i32)s->item_db.loot_table_count)
+        {
+            u32 r_id = 0; u32 r_cnt = 0; u8 r_cnd = 0;
+            if (sea::item_db_roll_loot(&s->item_db, s->item_db.loot_tables[s->sel_idx].id, &s->roll_rng, &r_id, &r_cnt, &r_cnd))
+            {
+                sea::item_def_t *id_p = sea::item_db_find(&s->item_db, r_id);
+                c::snprintf(&s->status[0], 112, "Test Roll -> %s (id=%u) x%u [%u%%]",
+                            id_p ? &id_p->name[0] : "Item", (u64)r_id, (u64)r_cnt, (u64)r_cnd);
+            }
+        }
+        ly += rh + 2;
+
+        for (u32 i = 0; i < s->item_db.loot_table_count && ly + rh <= top_y + body_h - 4; i++)
+        {
+            if (sea::ui_button(&s->ui, pad + 4, ly, lw - 8, rh - 2, &s->item_db.loot_tables[i].name[0], (i32)i == s->sel_idx))
+            {
+                s->sel_idx = (i32)i;
+                s->sel_sub_idx = 0;
+            }
+            ly += rh;
+        }
+
+        if (s->sel_idx >= 0 && s->sel_idx < (i32)s->item_db.loot_table_count)
+        {
+            sea::loot_table_t *lt = &s->item_db.loot_tables[s->sel_idx];
+            i32 iy = top_y;
+            if (sea::ui_text_input(&s->ui, 0x6301, rx, iy, rw, rh, &lt->name[0], 32)) { _mark_dirty(s, 0); }
+            iy += rh + 4;
+            f32 mnr = (f32)lt->min_rolls; f32 mxr = (f32)lt->max_rolls;
+            if (sea::ui_float_drag(&s->ui, 0x6302, rx, iy, rw / 2 - 2, rh, "MinR", &mnr, 0.25f, 1.0f, 8.0f, 0)) { lt->min_rolls = (u32)(mnr + 0.5f); _mark_dirty(s, 0); }
+            if (sea::ui_float_drag(&s->ui, 0x6303, rx + rw / 2 + 2, iy, rw / 2 - 2, rh, "MaxR", &mxr, 0.25f, 1.0f, 8.0f, 0)) { lt->max_rolls = (u32)(mxr + 0.5f); _mark_dirty(s, 0); }
+            iy += rh + 4;
+
+            if (sea::ui_button(&s->ui, rx, iy, 84, rh - 2, "+Entry", false, SEA_UI_COL_OK) && lt->entry_count < KIT_LOOT_MAX_ENTRIES)
+            {
+                sea::loot_entry_t *ne = &lt->entries[lt->entry_count++];
+                c::memset((u8 *)ne, 0, sizeof(sea::loot_entry_t));
+                ne->def_id = 1; ne->min_count = 1; ne->max_count = 1; ne->weight = 1.0f; ne->min_cond = 100; ne->max_cond = 100;
+                s->sel_sub_idx = (i32)lt->entry_count - 1;
+                _mark_dirty(s, 0);
+            }
+            iy += rh + 2;
+
+            if (lt->entry_count > 0)
+            {
+                if (s->sel_sub_idx >= (i32)lt->entry_count) { s->sel_sub_idx = 0; }
+                sea::loot_entry_t *e = &lt->entries[s->sel_sub_idx];
+                f32 did = (f32)e->def_id;
+                if (sea::ui_float_drag(&s->ui, 0x6304, rx, iy, rw / 2 - 2, rh, "ItemID", &did, 0.25f, 1.0f, 128.0f, 0)) { e->def_id = (u32)(did + 0.5f); _mark_dirty(s, 0); }
+                if (sea::ui_float_drag(&s->ui, 0x6305, rx + rw / 2 + 2, iy, rw / 2 - 2, rh, "Wt", &e->weight, 0.1f, 0.1f, 50.0f, 1)) { _mark_dirty(s, 0); }
+            }
+        }
+    }
+    else if (s->tab == 3)
+    {
+        /* VITALS */
+        if (sea::ui_button(&s->ui, pad + 4, ly, lw - 8, rh - 2, "+Vital", false, SEA_UI_COL_OK) &&
+            s->vitals.def_count < KIT_VITAL_MAX)
+        {
+            sea::vital_def_t vd;
+            c::memset((u8 *)&vd, 0, sizeof(sea::vital_def_t));
+            vd.id = s->vitals.def_count + 1;
+            c::snprintf(&vd.name[0], 24, "Vital_%u", (u64)vd.id);
+            vd.max_val = 100.0f; vd.default_val = 100.0f; vd.low_thresh = 25.0f; vd.high_thresh = 75.0f;
+            vd.zero_damage_vital = KIT_VITAL_NONE;
+            if (sea::vitals_register(&s->vitals, &vd) >= 0)
+            {
+                s->sel_idx = (i32)s->vitals.def_count - 1;
+                _mark_dirty(s, 1);
+            }
+        }
+        ly += rh + 2;
+
+        for (u32 i = 0; i < s->vitals.def_count && ly + rh <= top_y + body_h - 4; i++)
+        {
+            if (sea::ui_button(&s->ui, pad + 4, ly, lw - 8, rh - 2, &s->vitals.defs[i].name[0], (i32)i == s->sel_idx))
+            {
+                s->sel_idx = (i32)i;
+            }
+            ly += rh;
+        }
+
+        if (s->sel_idx >= 0 && s->sel_idx < (i32)s->vitals.def_count)
+        {
+            sea::vital_def_t *d = &s->vitals.defs[s->sel_idx];
+            i32 iy = top_y;
+            if (sea::ui_text_input(&s->ui, 0x6401, rx, iy, rw, rh, &d->name[0], 24)) { _mark_dirty(s, 1); }
+            iy += rh + 4;
+            if (sea::ui_float_drag(&s->ui, 0x6402, rx, iy, rw / 2 - 2, rh, "Def", &d->default_val, 0.5f, d->min_val, d->max_val, 1)) { _mark_dirty(s, 1); }
+            if (sea::ui_float_drag(&s->ui, 0x6403, rx + rw / 2 + 2, iy, rw / 2 - 2, rh, "Drain", &d->drain_per_sec, 0.01f, -30.0f, 30.0f, 3)) { _mark_dirty(s, 1); }
+            iy += rh + 4;
+            if (sea::ui_float_drag(&s->ui, 0x6404, rx, iy, rw / 2 - 2, rh, "Low", &d->low_thresh, 0.5f, 0.0f, 100.0f, 1)) { _mark_dirty(s, 1); }
+            if (sea::ui_float_drag(&s->ui, 0x6405, rx + rw / 2 + 2, iy, rw / 2 - 2, rh, "High", &d->high_thresh, 0.5f, 0.0f, 100.0f, 1)) { _mark_dirty(s, 1); }
+        }
+    }
+    else if (s->tab == 4)
+    {
+        /* DIRECTOR & SHELTER */
+        u8 *dsl[4];
+        dsl[0] = "Wthr"; dsl[1] = "Spwn"; dsl[2] = "Evnt"; dsl[3] = "Shlt";
+        i32 old_sub = s->dir_subtab;
+        s->dir_subtab = sea::ui_tabs(&s->ui, pad + 4, ly, lw - 8, rh - 2, &dsl[0], 4, s->dir_subtab);
+        if (s->dir_subtab != old_sub) { s->sel_idx = 0; }
+        ly += rh + 2;
+
+        if (s->dir_subtab == 0)
+        {
+            for (u32 i = 0; i < s->director.weather_count && ly + rh <= top_y + body_h - 4; i++)
+            {
+                if (sea::ui_button(&s->ui, pad + 4, ly, lw - 8, rh - 2, &s->director.weathers[i].name[0], (i32)i == s->sel_idx))
+                {
+                    s->sel_idx = (i32)i;
+                }
+                ly += rh;
+            }
+            if (s->sel_idx >= 0 && s->sel_idx < (i32)s->director.weather_count)
+            {
+                sea::weather_def_t *wd = &s->director.weathers[s->sel_idx];
+                i32 iy = top_y;
+                if (sea::ui_text_input(&s->ui, 0x6501, rx, iy, rw, rh, &wd->name[0], 24)) { _mark_dirty(s, 2); }
+                iy += rh + 4;
+                if (sea::ui_float_drag(&s->ui, 0x6502, rx, iy, rw / 2 - 2, rh, "FogX", &wd->fog_mult, 0.05f, 0.2f, 5.0f, 2)) { _mark_dirty(s, 2); }
+                if (sea::ui_float_drag(&s->ui, 0x6503, rx + rw / 2 + 2, iy, rw / 2 - 2, rh, "Wt", &wd->weight, 0.1f, 0.0f, 20.0f, 1)) { _mark_dirty(s, 2); }
+                iy += rh + 4;
+                if (sea::ui_checkbox(&s->ui, rx, iy, rw / 2, rh, "Hazard", wd->is_hazard != 0)) { wd->is_hazard = wd->is_hazard ? 0 : 1; _mark_dirty(s, 2); }
+                if (sea::ui_checkbox(&s->ui, rx + rw / 2, iy, rw / 2, rh, "Midday", wd->midday_only != 0)) { wd->midday_only = wd->midday_only ? 0 : 1; _mark_dirty(s, 2); }
+            }
+        }
+        else if (s->dir_subtab == 1)
+        {
+            for (u32 i = 0; i < s->director.spawn_count && ly + rh <= top_y + body_h - 4; i++)
+            {
+                u8 lbl[32];
+                c::snprintf(&lbl[0], 32, "Spawn #%u (T%u)", (u64)s->director.spawns[i].id, (u64)s->director.spawns[i].tier);
+                if (sea::ui_button(&s->ui, pad + 4, ly, lw - 8, rh - 2, &lbl[0], (i32)i == s->sel_idx))
+                {
+                    s->sel_idx = (i32)i;
+                }
+                ly += rh;
+            }
+            if (s->sel_idx >= 0 && s->sel_idx < (i32)s->director.spawn_count)
+            {
+                sea::spawn_rule_t *sr = &s->director.spawns[s->sel_idx];
+                i32 iy = top_y;
+                if (sea::ui_float_drag(&s->ui, 0x6511, rx, iy, rw / 2 - 2, rh, "MinD", &sr->min_dist, 1.0f, 0.0f, 4000.0f, 0)) { _mark_dirty(s, 2); }
+                if (sea::ui_float_drag(&s->ui, 0x6512, rx + rw / 2 + 2, iy, rw / 2 - 2, rh, "Wt", &sr->weight, 0.1f, 0.0f, 30.0f, 1)) { _mark_dirty(s, 2); }
+                iy += rh + 4;
+                if (sea::ui_float_drag(&s->ui, 0x6513, rx, iy, rw / 2 - 2, rh, "CD(s)", &sr->cooldown_sec, 0.5f, 1.0f, 600.0f, 0)) { _mark_dirty(s, 2); }
+                if (sea::ui_checkbox(&s->ui, rx + rw / 2 + 2, iy, rw / 2 - 2, rh, "NightOnly", sr->night_only != 0)) { sr->night_only = sr->night_only ? 0 : 1; _mark_dirty(s, 2); }
+            }
+        }
+        else if (s->dir_subtab == 2)
+        {
+            for (u32 i = 0; i < s->director.event_count && ly + rh <= top_y + body_h - 4; i++)
+            {
+                u8 lbl[32];
+                c::snprintf(&lbl[0], 32, "Event #%u", (u64)s->director.events[i].id);
+                if (sea::ui_button(&s->ui, pad + 4, ly, lw - 8, rh - 2, &lbl[0], (i32)i == s->sel_idx))
+                {
+                    s->sel_idx = (i32)i;
+                }
+                ly += rh;
+            }
+            if (s->sel_idx >= 0 && s->sel_idx < (i32)s->director.event_count)
+            {
+                sea::event_rule_t *er = &s->director.events[s->sel_idx];
+                i32 iy = top_y;
+                if (sea::ui_float_drag(&s->ui, 0x6521, rx, iy, rw / 2 - 2, rh, "Wt", &er->weight, 0.1f, 0.0f, 30.0f, 1)) { _mark_dirty(s, 2); }
+                if (sea::ui_float_drag(&s->ui, 0x6522, rx + rw / 2 + 2, iy, rw / 2 - 2, rh, "CD(s)", &er->cooldown_sec, 0.5f, 1.0f, 600.0f, 0)) { _mark_dirty(s, 2); }
+            }
+        }
+        else
+        {
+            for (u32 i = 0; i < s->shelter.slot_count && ly + rh <= top_y + body_h - 4; i++)
+            {
+                u8 lbl[32];
+                c::snprintf(&lbl[0], 32, "Slot #%u (k=%u)", (u64)s->shelter.slots[i].local_id, (u64)s->shelter.slots[i].kind);
+                if (sea::ui_button(&s->ui, pad + 4, ly, lw - 8, rh - 2, &lbl[0], (i32)i == s->sel_idx))
+                {
+                    s->sel_idx = (i32)i;
+                }
+                ly += rh;
+            }
+            if (s->sel_idx >= 0 && s->sel_idx < (i32)s->shelter.slot_count)
+            {
+                sea::fort_slot_t *fs = &s->shelter.slots[s->sel_idx];
+                i32 iy = top_y;
+                f32 plk = (f32)fs->planks;
+                if (sea::ui_float_drag(&s->ui, 0x6531, rx, iy, rw / 2 - 2, rh, "Planks", &plk, 0.1f, 0.0f, 3.0f, 0)) { fs->planks = (u8)(plk + 0.5f); _mark_dirty(s, 3); }
+                if (sea::ui_float_drag(&s->ui, 0x6532, rx + rw / 2 + 2, iy, rw / 2 - 2, rh, "HP", &fs->hp, 0.5f, 0.0f, 150.0f, 0)) { _mark_dirty(s, 3); }
+            }
+        }
+    }
+    else
+    {
+        /* BESTIARY & RIG PROFILE MAPPER */
+        if (sea::ui_button(&s->ui, pad + 4, ly, bw2, rh - 2, "+Mob", false, SEA_UI_COL_OK) &&
+            s->bestiary.count < KIT_ST_MAX_BESTIARY)
+        {
+            bestiary_entry_t be;
+            c::memset((u8 *)&be, 0, sizeof(bestiary_entry_t));
+            be.id = s->bestiary.count + 1; be.tier = 1;
+            c::snprintf(&be.name[0], 32, "Creature_%u", (u64)be.id);
+            c::strncpy(&be.rig_profile[0], "biped", 31);
+            be.max_hp = 40.0f; be.speed = 4.0f; be.sight_range = 22.0f; be.hear_range = 28.0f; be.damage = 14.0f;
+            be.idle_clip = 0; be.walk_clip = 1; be.run_clip = 1; be.attack_clip = 2; be.hit_clip = -1; be.death_clip = -1;
+            if (bestiary_add(&s->bestiary, &be))
+            {
+                s->sel_idx = (i32)s->bestiary.count - 1;
+                _mark_dirty(s, 4);
+            }
+        }
+        if (sea::ui_button(&s->ui, pad + 8 + bw2, ly, bw2, rh - 2, "Rig->Sel", false, SEA_UI_COL_ACT))
+        {
+            apply_bestiary_rig_to_selected(s);
+        }
+        ly += rh + 2;
+
+        for (u32 i = 0; i < s->bestiary.count && ly + rh <= top_y + body_h - 4; i++)
+        {
+            if (sea::ui_button(&s->ui, pad + 4, ly, lw - 8, rh - 2, &s->bestiary.entries[i].name[0], (i32)i == s->sel_idx))
+            {
+                s->sel_idx = (i32)i;
+            }
+            ly += rh;
+        }
+
+        if (s->sel_idx >= 0 && s->sel_idx < (i32)s->bestiary.count)
+        {
+            bestiary_entry_t *be = &s->bestiary.entries[s->sel_idx];
+            i32 iy = top_y;
+            if (sea::ui_text_input(&s->ui, 0x6601, rx, iy, rw / 2 - 2, rh, &be->name[0], 32)) { _mark_dirty(s, 4); }
+            if (sea::ui_text_input(&s->ui, 0x6602, rx + rw / 2 + 2, iy, rw / 2 - 2, rh, &be->rig_profile[0], 32)) { _mark_dirty(s, 4); }
+            iy += rh + 4;
+            if (sea::ui_float_drag(&s->ui, 0x6603, rx, iy, rw / 2 - 2, rh, "HP", &be->max_hp, 0.5f, 1.0f, 500.0f, 0)) { _mark_dirty(s, 4); }
+            if (sea::ui_float_drag(&s->ui, 0x6604, rx + rw / 2 + 2, iy, rw / 2 - 2, rh, "Spd", &be->speed, 0.1f, 0.5f, 25.0f, 1)) { _mark_dirty(s, 4); }
+            iy += rh + 4;
+            if (sea::ui_float_drag(&s->ui, 0x6605, rx, iy, rw / 2 - 2, rh, "Sight", &be->sight_range, 0.5f, 1.0f, 150.0f, 0)) { _mark_dirty(s, 4); }
+            if (sea::ui_float_drag(&s->ui, 0x6606, rx + rw / 2 + 2, iy, rw / 2 - 2, rh, "Dmg", &be->damage, 0.5f, 0.0f, 100.0f, 1)) { _mark_dirty(s, 4); }
+            iy += rh + 4;
+            f32 ci = (f32)be->idle_clip; f32 cw_c = (f32)be->walk_clip; f32 ca = (f32)be->attack_clip;
+            i32 bw3 = (rw - 4) / 3;
+            if (sea::ui_float_drag(&s->ui, 0x6607, rx,               iy, bw3, rh, "Idle", &ci,   0.1f, -1.0f, 16.0f, 0)) { be->idle_clip   = (i32)floor_f32(ci + 0.5f);   _mark_dirty(s, 4); }
+            if (sea::ui_float_drag(&s->ui, 0x6608, rx + bw3 + 2,     iy, bw3, rh, "Walk", &cw_c, 0.1f, -1.0f, 16.0f, 0)) { be->walk_clip   = (i32)floor_f32(cw_c + 0.5f); _mark_dirty(s, 4); }
+            if (sea::ui_float_drag(&s->ui, 0x6609, rx + bw3 * 2 + 4, iy, bw3, rh, "Atk",  &ca,   0.1f, -1.0f, 16.0f, 0)) { be->attack_clip = (i32)floor_f32(ca + 0.5f);   _mark_dirty(s, 4); }
+        }
+    }
+
+    if (ch > gh + 8)
+    {
+        sea::ui_text_clip(sub, pad, ch - gh - 4, cw - pad * 2, &s->status[0], SEA_UI_COL_TEXT_DIM, SEA_UI_COL_PANEL, gw);
+    }
+
+    s->lmb_pressed  = false;
+    s->lmb_released = false;
+    s->wheel        = 0;
+    s->typed_count  = 0;
+    s->key_enter    = false;
+    s->key_esc      = false;
+    s->key_bs       = false;
+}
+
+i32 pl_cmd(u8 *inst, u32 op, u8 *arg)
+{
+    inst_t *s = (inst_t *)inst;
+    if (!s)
+    {
+        return -1;
+    }
+    if (op == PLUG_CMD_RESIZE)   { return 0; }
+    if (op == PLUG_CMD_IS_DIRTY) { return _any_dirty(s) ? 1 : 0; }
+    if (op == PLUG_CMD_SAVE)     { return _save_all(s, arg) ? 0 : -1; }
+    if (op == PLUG_CMD_OPEN_PATH && arg && arg[0] != 0)
+    {
+        return _open_json_path(s, arg) ? 0 : -1;
+    }
+    if (op == PLUG_CMD_RELOAD_DATA)
+    {
+        _load_from_project(s);
+        return 0;
+    }
+    return -1;
+}
+
+plug_desc_t desc;
+
+void _init_desc()
+{
+    plug::desc_init(&desc, "kit_studio", "Gameplay Kit & Bestiary Studio",
+                    ".json", "/tools/kit_studio.mosl",
+                    PLUG_ROLE_STUDIO,
+                    plug::kind_bit(PLUG_ASSET_KIT_DB) | plug::kind_bit(PLUG_ASSET_PATH),
+                    PLUG_CAP_WINDOW | PLUG_CAP_MODAL | PLUG_CAP_PANEL | PLUG_CAP_LIVE_EDIT,
+                    1080, 680);
+    desc.vt.open   = (u8 *)&pl_open;
+    desc.vt.close  = (u8 *)&pl_close;
+    desc.vt.event  = (u8 *)&pl_event;
+    desc.vt.render = (u8 *)&pl_render;
+    desc.vt.cmd    = (u8 *)&pl_cmd;
+}
+
+} // namespace kit_studio
+
+kit_studio::_init_desc();
+plug::entry(&kit_studio::desc);
+
+#endif

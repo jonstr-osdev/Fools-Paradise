@@ -35,6 +35,7 @@ struct inst_t {
     bool         dirty;
 
     bool         playing;
+    i32          audio_h;
     u32          play_pos;
     u32          play_end;
 
@@ -99,7 +100,11 @@ void _stop_play(inst_t *s)
 {
     if (s && s->playing)
     {
-        c::hda_stream_stop();
+        if (s->audio_h > 0)
+        {
+            c::hda_client_close(s->audio_h);
+            s->audio_h = 0;
+        }
         s->playing = false;
     }
 }
@@ -111,7 +116,8 @@ void _start_play(inst_t *s)
     u32 a = 0, b = 0;
     _get_range(s, &a, &b);
     if (b <= a) { return; }
-    if (c::hda_stream_open(s->snd.rate, 16, 2, 4096) == 0)
+    s->audio_h = c::hda_client_open(s->snd.rate, 16, 2, 4096);
+    if (s->audio_h > 0)
     {
         s->playing  = true;
         s->play_pos = a;
@@ -333,6 +339,20 @@ bool _op_apply_fx(inst_t *s, u8 *fx_name = (u8 *)(0))
 
     plug_cfg_t cfg;
     plug::cfg_init(&cfg, PLUG_MODE_HEADLESS, 0, (u8 *)(0));
+
+    /* Whole-clip PSX Convolution Reverb uses invoke() to append full stereo reverb tail cleanly */
+    if (!s->has_sel && fx_name && c::strcmp(fx_name, "fx_psx_reverb") == 0)
+    {
+        _save_undo(s);
+        if (c::plug_call_invoke(fx, (u8 *)&s->snd, PLUG_ASSET_SOUND, (plug_host_t *)(0), &cfg, (u8 *)(0)) > 0)
+        {
+            c::snprintf(&s->status[0], 64, "Applied %s (+tail)", &fx->name[0]);
+            _sync_to_target(s);
+            return true;
+        }
+        return false;
+    }
+
     u8 *fx_inst = c::plug_call_open(fx, (u8 *)(0), PLUG_ASSET_SOUND, (plug_host_t *)(0), &cfg);
     if (!fx_inst) { return false; }
 
@@ -459,7 +479,7 @@ u32 pl_tick(u8 *inst, u64 dt_us)
     }
     if (s->play_end > s->snd.frames) { s->play_end = s->snd.frames; }
 
-    i32 q = c::hda_stream_queued_frames();
+    i32 q = (s->audio_h > 0) ? c::hda_client_queued_frames(s->audio_h) : -1;
     if (q < 0)
     {
         _stop_play(s);
@@ -494,7 +514,7 @@ u32 pl_tick(u8 *inst, u64 dt_us)
                 blk[i * 2 + 1] = v;
             }
         }
-        i32 wrote = c::hda_stream_write((u8 *)&blk[0], n * 4);
+        i32 wrote = c::hda_client_write(s->audio_h, (u8 *)&blk[0], n * 4);
         if (wrote < 0)
         {
             _stop_play(s);
@@ -633,6 +653,11 @@ u32 pl_event(u8 *inst, event_t *ev)
                 return _op_apply_fx(s) ? (PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED) : (PLUG_EV_CONSUMED | PLUG_EV_DIRTY);
             }
             bx += 60;
+            if (plug::pt_in(mx, my, bx, 3, 52, bh))
+            {
+                return _op_apply_fx(s, "fx_psx_reverb") ? (PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED) : (PLUG_EV_CONSUMED | PLUG_EV_DIRTY);
+            }
+            bx += 56;
             if (plug::pt_in(mx, my, bx, 3, 48, bh))
             {
                 return _do_undo(s) ? (PLUG_EV_CONSUMED | PLUG_EV_DIRTY | PLUG_EV_MODIFIED) : (PLUG_EV_CONSUMED | PLUG_EV_DIRTY);
@@ -693,7 +718,8 @@ void pl_render(u8 *inst, canvas_t *sub)
     plug::draw_btn(sub, bx, 3, 46, bh, "Rev",  false, false); bx += 50;
     plug::draw_btn(sub, bx, 3, 52, bh, "Mute", false, false); bx += 56;
     plug::draw_btn(sub, bx, 3, 56, bh, "Crush", false, false); bx += 60;
-    plug::draw_btn(sub, bx, 3, 48, bh, "Undo", false, false); bx += 52;
+    plug::draw_btn(sub, bx, 3, 52, bh, "Verb",  false, false); bx += 56;
+    plug::draw_btn(sub, bx, 3, 48, bh, "Undo",  false, false); bx += 52;
     plug::draw_btn(sub, bx, 3, 50, bh, "Done", true,  false);
 
     /* Waveform viewport */
@@ -773,6 +799,7 @@ i32 pl_cmd(u8 *inst, u32 op, u8 *arg)
 {
     inst_t *s = (inst_t *)inst;
     if (!s) { return -1; }
+    if (op == PLUG_CMD_RESIZE)   { return 0; }
     if (op == PLUG_CMD_UNDO)     { return _do_undo(s) ? 1 : 0; }
     if (op == PLUG_CMD_IS_DIRTY) { return s->dirty ? 1 : 0; }
     if (op == PLUG_CMD_SAVE && s->file_path[0] != 0) { return _save_wav(s, &s->file_path[0]) ? 1 : 0; }
@@ -787,7 +814,7 @@ void _init_desc()
                     ".wav,.mp3,.ogg", "/tools/wav_editor.mosl",
                     PLUG_ROLE_EDIT,
                     plug::kind_bit(PLUG_ASSET_SOUND) | plug::kind_bit(PLUG_ASSET_PATH),
-                    PLUG_CAP_WINDOW | PLUG_CAP_MODAL | PLUG_CAP_INLINE | PLUG_CAP_LIVE_EDIT,
+                    PLUG_CAP_WINDOW | PLUG_CAP_MODAL | PLUG_CAP_INLINE | PLUG_CAP_PANEL | PLUG_CAP_LIVE_EDIT,
                     860, 500);
     desc.vt.open   = (u8 *)&pl_open;
     desc.vt.close  = (u8 *)&pl_close;

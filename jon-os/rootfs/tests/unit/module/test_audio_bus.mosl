@@ -1,0 +1,108 @@
+// ================================================================
+// TEST: Stage 1C -- Multi-Client Software Audio Bus & Cleanup
+// ================================================================
+
+#include "/tests/unit/module/harness.mosl"
+#include "/lib/aot/mixer.mosl"
+
+namespace test_audio_bus
+{
+
+void run()
+{
+    _mod_start("audio_bus");
+
+    u32 base_clients = c::hda_bus_active_clients();
+
+    // Open two simultaneous streams at different rates/channels (48kHz stereo + 22050Hz mono)
+    i32 h1 = c::hda_client_open(48000, 16, 2, 2048);
+    if (h1 > 0)
+    {
+        i32 h2 = c::hda_client_open(22050, 16, 1, 2048);
+        _check(h2 > 0 && h2 != h1, "two simultaneous HDA bus clients open without -2 conflict");
+        _check(c::hda_bus_active_clients() == base_clients + 2, "active_clients tracks 2 clients");
+
+        // Also verify two simultaneous aot_mixer_t instances coexist cleanly!
+        aot_mixer_t mx1;
+        aot_mixer_t mx2;
+        bool m1_ok = mixer_init(&mx1, 48000, 8, true);
+        bool m2_ok = mixer_init(&mx2, 22050, 8, true);
+        _check(m1_ok && m2_ok && mx1.hw_open && mx2.hw_open && mx1.hda_handle != mx2.hda_handle,
+               "two simultaneous aot_mixer_t instances open independent HDA bus handles");
+        mixer_shutdown(&mx1);
+        mixer_shutdown(&mx2);
+
+        // Write constant DC levels into h1 (+4000) and h2 (+2000 mono -> stereo)
+        // and verify hda_bus_mix_block sums them accurately!
+        i16 *buf1 = (i16 *)c::malloc(256 * 4);
+        i16 *buf2 = (i16 *)c::malloc(256 * 2);
+        i16 *mix  = (i16 *)c::malloc(64 * 4);
+        if (buf1 && buf2 && mix)
+        {
+            for (u32 i = 0; i < 256; i++)
+            {
+                buf1[i * 2]     = 4000;
+                buf1[i * 2 + 1] = -4000;
+                buf2[i]         = 2000;
+            }
+            // Write enough frames so both clients still have data beyond DMA pump lead
+            for (u32 b = 0; b < 8; b++)
+            {
+                c::hda_client_write(h1, (u8 *)buf1, 256 * 4);
+                c::hda_client_write(h2, (u8 *)buf2, 256 * 2);
+            }
+            _check(c::hda_client_queued_frames(h1) > 0 && c::hda_client_queued_frames(h2) > 0,
+                   "both client rings report queued frames");
+
+            c::memset((u8 *)mix, 0, 64 * 4);
+            u32 got = c::hda_bus_mix_block(mix, 64);
+            // L = +4000 + +2000 = +6000; R = -4000 + +2000 = -2000
+            _check(got == 64 && mix[0] == 6000 && mix[1] == -2000,
+                   "software bus mixes 48kHz stereo + 22050Hz mono accurately (L=6000, R=-2000)");
+        }
+        if (buf1) { c::free((u8 *)buf1); }
+        if (buf2) { c::free((u8 *)buf2); }
+        if (mix)  { c::free((u8 *)mix); }
+
+        c::hda_client_close(h2);
+        c::hda_client_close(h1);
+        _check(c::hda_bus_active_clients() == base_clients,
+               "closing all clients restores active_clients cleanly");
+    }
+    else
+    {
+        // Headless without HDA PCI device: verify clean graceful rejection
+        _check(h1 == -1, "headless without HDA returns -1 cleanly");
+    }
+
+    // Verify mixer_mix_block 64-bit linear interpolation never overflows i32 on full-scale swings
+    // (s0 = -30000, s1 = +30000 => delta = 60000; with frac = 0xC000, i32 mul would wrap negative!)
+    aot_mixer_t mx_ov;
+    if (mixer_init(&mx_ov, 48000, 4, false))
+    {
+        i16 swing_pcm[4];
+        swing_pcm[0] = -30000;
+        swing_pcm[1] =  30000;
+        swing_pcm[2] = -30000;
+        swing_pcm[3] =  30000;
+        aot_sound_t snd_ov;
+        c::memset((u8 *)&snd_ov, 0, sizeof(aot_sound_t));
+        snd_ov.pcm      = &swing_pcm[0];
+        snd_ov.frames   = 4;
+        snd_ov.rate     = 22050;
+        snd_ov.channels = 1;
+        u64 vh = mixer_play(&mx_ov, &snd_ov, 256, 0, true, 0);
+        i16 out_ov[32];
+        mixer_mix_block(&mx_ov, &out_ov[0], 16);
+        // Sample 0 is -30000, sample 1 (pos_fp ~ 0.459) ~ -2448, sample 2 (pos_fp ~ 0.918) ~ +25124 (> 20000, NOT negative wrap!)
+        _check(vh != 0 && out_ov[0] < -25000 && out_ov[4] > 20000,
+               "mixer linear interpolation uses 64-bit math (zero i32 overflow crackle on loud swings)");
+        mixer_shutdown(&mx_ov);
+    }
+
+    _mod_end();
+}
+
+} // namespace test_audio_bus
+
+test_audio_bus::run();

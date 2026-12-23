@@ -40,6 +40,7 @@ typedef struct code_heap {
     uint32_t     total_bytes;   /* sum of all page usable sizes               */
     uint32_t     used_bytes;    /* currently allocated bytes                   */
     uint32_t     alignment;     /* minimum alignment (16)                     */
+    void        *backing_heap;  /* optional heap_t * for growth pages         */
 } code_heap_t;
 
 /* Init heap with internally malloc'd backing page. Returns 0 on success, -1 on OOM. */
@@ -47,6 +48,9 @@ int   code_heap_init(code_heap_t *h, uint32_t size);
 
 /* Init heap with caller-provided backing buffer (for child task creation). */
 int   code_heap_init_buf(code_heap_t *h, void *buf, uint32_t size);
+
+/* Init heap backed by an explicit heap_t arena (for unloadable jit_module_t). */
+int   code_heap_init_in_heap(code_heap_t *h, void *backing_heap, uint32_t size);
 
 /* Three-tier alloc: hash bin → free list → new page.  Returns 16-byte aligned
  * pointer with in-band header.  Panics on OOM. */

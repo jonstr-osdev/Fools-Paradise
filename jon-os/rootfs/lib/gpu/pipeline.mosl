@@ -39,6 +39,7 @@
 #include "/lib/c/all.mosl"
 #include "/lib/simd.mosl"
 #include "/lib/gfx/tex.mosl"
+#include "/lib/gfx/tex_ver.mosl"
 #include "/lib/gfx/palette.mosl"
 #include "/lib/gpu.mosl"
 #include "/lib/gpu/eu.mosl"
@@ -49,7 +50,7 @@
 #define GFX3D_MAX_PIPE_PASSES       12
 #define GFX3D_PIPE_NAME_MAX         32
 #define GFX3D_MAX_DRAWS             256
-#define GFX3D_MAX_TEX_CACHE         128
+#define GFX3D_MAX_TEX_CACHE         256
 #define GFX3D_SCRATCH_DWORDS        131072  // 512 KiB scratch batch buffer for SIM-3D validation
 #define GFX3D_MAX_SLOTS             8
 #define GFX3D_MAX_FRAME_LIGHTS      16
@@ -129,6 +130,8 @@
 #define GFX3D_DRAW_F_DOUBLE_SIDED   0x0040
 #define GFX3D_DRAW_F_UNLIT          0x0080
 #define GFX3D_DRAW_F_PACKED_ORM     0x0100
+#define GFX3D_DRAW_F_NO_FOG         0x0200
+#define GFX3D_DRAW_F_SHADOW_ONLY    0x0400
 
 namespace gfx3d
 {
@@ -230,6 +233,10 @@ struct draw_item_t
     u8          alpha_255;
     u8          shade_mode;     // 0=flat, 1=gouraud, 2=pixel
     u8          mat_flags;      // SEA_MAT_F_* (1=PACKED_ORM, 2=DOUBLE_SIDED, 4=UNLIT)
+    f32         uv_off_u;
+    f32         uv_off_v;
+    f32         uv_scale_u;
+    f32         uv_scale_v;
 
     // Resolved texture pointers ((0) if absent)
     gfx::tex_t *tex_albedo;
@@ -403,6 +410,7 @@ struct _tex_cache_slot_t
 {
     u8          in_use;
     u8          _pad[3];
+    u32         key_version;
     gfx::tex_t *key_tex;
     u32        *key_pixels;
     u32         key_w;
@@ -1567,6 +1575,23 @@ void _fill_vs_ubo(gpu_sh::vs_ubo_t *u, frame_packet_t *frame, draw_item_t *dr,
 {
     c::memset((u8 *)u, 0, sizeof(gpu_sh::vs_ubo_t));
     u->pt0_spot[3] = 1.0f;
+    u->uv_xform[0] = 1.0f;
+    u->uv_xform[1] = 1.0f;
+    u->uv_xform[2] = 0.0f;
+    u->uv_xform[3] = 0.0f;
+    if (dr != (draw_item_t *)(0))
+    {
+        if (dr->uv_scale_u != 0.0f)
+        {
+            u->uv_xform[0] = dr->uv_scale_u;
+        }
+        if (dr->uv_scale_v != 0.0f)
+        {
+            u->uv_xform[1] = dr->uv_scale_v;
+        }
+        u->uv_xform[2] = dr->uv_off_u;
+        u->uv_xform[3] = dr->uv_off_v;
+    }
 
     f32 model_tmp[16];
     f32 vp_tmp[16];
@@ -1701,7 +1726,9 @@ void _fill_vs_ubo(gpu_sh::vs_ubo_t *u, frame_packet_t *frame, draw_item_t *dr,
     // Populate linear distance fog params & strongest nearby point/spot light for Gouraud / PSX-Flat VS
     if (frame != (frame_packet_t *)(0))
     {
-        if (frame->fog_enabled != 0 && frame->fog_end > frame->fog_start)
+        bool no_fog = (dr != (draw_item_t *)(0)) &&
+                      (((dr->flags & GFX3D_DRAW_F_NO_FOG) != 0) || ((dr->mat_flags & 8) != 0));
+        if (!no_fog && frame->fog_enabled != 0 && frame->fog_end > frame->fog_start)
         {
             u->fog_col_start[0] = (f32)((frame->fog_color >> 16) & 0xFF) / 255.0f;
             u->fog_col_start[1] = (f32)((frame->fog_color >> 8)  & 0xFF) / 255.0f;
@@ -1846,7 +1873,9 @@ void _fill_ps_classic_ubo(gpu_sh::ps_classic_ubo_t *u, frame_packet_t *frame, dr
         u->cam_pos_spec[1] = frame->cam_pos[1];
         u->cam_pos_spec[2] = frame->cam_pos[2];
 
-        if (frame->fog_enabled != 0 && frame->fog_end > frame->fog_start)
+        bool no_fog_c = (dr != (draw_item_t *)(0)) &&
+                        (((dr->flags & GFX3D_DRAW_F_NO_FOG) != 0) || ((dr->mat_flags & 8) != 0));
+        if (!no_fog_c && frame->fog_enabled != 0 && frame->fog_end > frame->fog_start)
         {
             u->fog_col_start[0] = (f32)((frame->fog_color >> 16) & 0xFF) / 255.0f;
             u->fog_col_start[1] = (f32)((frame->fog_color >> 8)  & 0xFF) / 255.0f;
@@ -2155,7 +2184,9 @@ void _fill_ps_pbr_ubo(gpu_sh::ps_pbr_ubo_t *u, frame_packet_t *frame, draw_item_
             snad_u = frame->sky_nadir;
         }
 
-        if (frame->fog_enabled != 0 && frame->fog_end > frame->fog_start)
+        bool no_fog_p = (dr != (draw_item_t *)(0)) &&
+                        (((dr->flags & GFX3D_DRAW_F_NO_FOG) != 0) || ((dr->mat_flags & 8) != 0));
+        if (!no_fog_p && frame->fog_enabled != 0 && frame->fog_end > frame->fog_start)
         {
             u->fog_col_start[0] = _srgb8_to_lin_f32((frame->fog_color >> 16) & 0xFF);
             u->fog_col_start[1] = _srgb8_to_lin_f32((frame->fog_color >> 8)  & 0xFF);
@@ -2459,11 +2490,311 @@ bool _diag_rgb_near(u32 argb, i32 er, i32 eg, i32 eb, i32 tol)
     return (dr <= tol && dg <= tol && db <= tol);
 }
 
-//# Run T470 Gate M1 hardware 3D bring-up self-diagnostic on a scratch 64x64 RT (with Tile-Y depth):
+//# Run standalone Gen9 3D perspective + UBO + 5-VE rigid VBO + texture + Tile-Y depth occlusion
+//# self-diagnostic (`DIAG_3D_DEPTH`) on a 64x64 RT. Draws NEAR red triangle (z=-2.5) FIRST, then
+//# wider FAR blue triangle (z=-5.0) SECOND through `build_eu_vs_basic` + `build_eu_ps_tex_lit`:
+//#   - Proves multi-GRF `_eu_const_oword_read` (`vs_ubo_t` mvp[0..15]), Align16 `mad_f32`/`lrp_f32`,
+//#     rigid 5-VE `hw_vtx_t`, 1x1 white sampler fetch, cutout predicate, and Tile-Y D32F occlusion.
+//#   - Logs "GPU:HW3D_DIAG_3D ok" on real T470 silicon, or exact pixel/register failure diagnostics.
+bool hw_run_diag_3d(ctx_t *ctx)
+{
+    if (!ctx)
+    {
+        return false;
+    }
+
+    gpu_sh::shader_t *dsh = gpu_sh::get(GPU_SH_DEPTH_CLEAR);
+    gpu_sh::shader_t *tsh = gpu_sh::get(GPU_SH_3D_TEX_LIT);
+    if (!dsh || !tsh)
+    {
+        return false;
+    }
+    if (dsh->hw_uploaded == 0 && !gpu_sh::compile_and_upload(dsh))
+    {
+        return false;
+    }
+    if (tsh->hw_uploaded == 0 && !gpu_sh::compile_and_upload(tsh))
+    {
+        return false;
+    }
+
+    target_t rt;
+    if (!target_create(&rt, 64, 64, true))
+    {
+        return false;
+    }
+
+    gpu_3d::rcs_state_t *rcs = gpu_3d::get_rcs_state();
+    bool live_hw  = (gpu::is_hw_available() && rcs->hw_ready != 0 && rcs->slab_cpu != (u8 *)(0));
+    u32 prev_mode = gpu::get_mode();
+    if (live_hw && prev_mode != GPU_MODE_3D)
+    {
+        gpu::set_mode(GPU_MODE_3D);
+    }
+
+    u64 slab_ggtt = (rcs->slab_ggtt_base != 0) ? rcs->slab_ggtt_base : 0x02000000;
+    bool ok3d     = false;
+
+    if (rt.gpu_surf_id > 0)
+    {
+        gpu::clear(rt.gpu_surf_id, 0xFF102030);
+        if (gpu::is_enabled())
+        {
+            gpu::sync();
+        }
+    }
+    else if (rt.canvas && rt.canvas->buf)
+    {
+        for (u32 row = 0; row < 64; row++)
+        {
+            simd::fill_u32(rt.canvas->buf + ((u64)row * (u64)rt.stride_px), 0xFF102030, 64);
+        }
+    }
+
+    gpu_3d::batch_t batch;
+    gpu_3d::begin_frame_arenas();
+    _reserve_null_surface_bt();
+    if (live_hw)
+    {
+        u32 *bmem = (u32 *)(rcs->slab_cpu + GEN9_OFF_BATCH_RING);
+        u64  bgg  = rcs->slab_ggtt_base + (u64)GEN9_OFF_BATCH_RING;
+        gpu_3d::batch_init(&batch, bmem, GEN9_BATCH_RING_BYTES >> 2, bgg);
+    }
+    else if (ctx->scratch_batch != (u32 *)(0))
+    {
+        gpu_3d::batch_init(&batch, ctx->scratch_batch, GFX3D_SCRATCH_DWORDS, 0x02045000);
+    }
+    else
+    {
+        if (live_hw && prev_mode != GPU_MODE_3D)
+        {
+            gpu::set_mode(prev_mode);
+        }
+        target_destroy(&rt);
+        return false;
+    }
+
+    // 1. Hardware Tile-Y depth clear to 1.0f
+    bool dc_ok = gpu_3d::batch_emit_depth_clear_pass(&batch, slab_ggtt, rt.depth_ggtt_addr,
+                                                     64, 64, dsh->vs_inst_off, dsh->ps_inst_off, 1.0f);
+
+    // 2. Upload 6 rigid 64B hw_vtx_t vertices: [0..2] NEAR RED (z=-2.5), [3..5] FAR BLUE (z=-5.0)
+    u8 *v_cpu    = (u8 *)(0); u64 v_ggtt    = 0;
+    u8 *vubo_cpu = (u8 *)(0); u64 vubo_ggtt = 0;
+    u8 *fubo_cpu = (u8 *)(0); u64 fubo_ggtt = 0;
+    bool v_ok = gpu_3d::geo_dyn_alloc((u32)sizeof(gpu_3d::hw_vtx_t) * 6, 64, &v_cpu, &v_ggtt);
+    bool u_ok = gpu_3d::geo_dyn_alloc((u32)sizeof(gpu_sh::vs_ubo_t), 64, &vubo_cpu, &vubo_ggtt);
+    bool f_ok = gpu_3d::geo_dyn_alloc((u32)sizeof(gpu_sh::ps_tex_fog_ubo_t), 64, &fubo_cpu, &fubo_ggtt);
+
+    u32 vp_sf = 0; u32 vp_cc = 0; u32 sc = 0; u32 bl = 0; u32 cc = 0;
+    bool st_ok = _alloc_and_write_std_state(64, 64, GEN9_BLEND_OPAQUE, 0,
+                                            &vp_sf, &vp_cc, &sc, &bl, &cc);
+    u8 *smp_cpu = (u8 *)(0);
+    u32 smp_off = gpu_3d::alloc_dynamic(16, 32, &smp_cpu);
+
+    u8 *rt_scpu   = (u8 *)(0); u32 rt_soff   = gpu_3d::alloc_surface_state(64, 64, &rt_scpu);
+    u8 *wh_scpu   = (u8 *)(0); u32 wh_soff   = gpu_3d::alloc_surface_state(64, 64, &wh_scpu);
+    u8 *vubo_scpu = (u8 *)(0); u32 vubo_soff = gpu_3d::alloc_surface_state(64, 64, &vubo_scpu);
+    u8 *fubo_scpu = (u8 *)(0); u32 fubo_soff = gpu_3d::alloc_surface_state(64, 64, &fubo_scpu);
+    u8 *vs_bt_cpu = (u8 *)(0); u32 vs_bt_off = gpu_3d::alloc_surface_state(32, 32, &vs_bt_cpu);
+    u8 *ps_bt_cpu = (u8 *)(0); u32 ps_bt_off = gpu_3d::alloc_surface_state(32, 32, &ps_bt_cpu);
+
+    if (dc_ok && v_ok && u_ok && f_ok && st_ok && smp_off != 0xFFFFFFFF &&
+        rt_soff != 0xFFFFFFFF && wh_soff != 0xFFFFFFFF && vubo_soff != 0xFFFFFFFF &&
+        fubo_soff != 0xFFFFFFFF && vs_bt_off != 0xFFFFFFFF && ps_bt_off != 0xFFFFFFFF)
+    {
+        if (smp_cpu != (u8 *)(0))
+        {
+            gpu_3d::encode_sampler_state((u32 *)smp_cpu, false, true);
+        }
+
+        // Rigid 5-VE geometry: NEAR RED at z=-2.5 (NDC +-0.45), FAR BLUE at z=-5.0 (NDC +-0.85)
+        if (v_cpu != (u8 *)(0))
+        {
+            gpu_3d::hw_vtx_t *vv = (gpu_3d::hw_vtx_t *)v_cpu;
+            c::memset(v_cpu, 0, sizeof(gpu_3d::hw_vtx_t) * 6);
+            // Triangle 0 (NEAR RED, CCW front-facing)
+            vv[0].px =  0.00f; vv[0].py =  0.65f; vv[0].pz = -2.5f;
+            vv[1].px = -0.65f; vv[1].py = -0.65f; vv[1].pz = -2.5f;
+            vv[2].px =  0.65f; vv[2].py = -0.65f; vv[2].pz = -2.5f;
+            for (u32 i = 0; i < 3; i++)
+            {
+                vv[i].nz = 1.0f; vv[i].u = 0.5f; vv[i].v = 0.5f;
+                vv[i].r = 1.0f; vv[i].g = 0.0f; vv[i].b = 0.0f; vv[i].a = 1.0f;
+                vv[i].tx = 1.0f; vv[i].tw = 1.0f;
+            }
+            // Triangle 1 (FAR BLUE, CCW front-facing, drawn SECOND to test Z occlusion!)
+            vv[3].px =  0.00f; vv[3].py =  2.45f; vv[3].pz = -5.0f;
+            vv[4].px = -2.45f; vv[4].py = -2.45f; vv[4].pz = -5.0f;
+            vv[5].px =  2.45f; vv[5].py = -2.45f; vv[5].pz = -5.0f;
+            for (u32 i = 3; i < 6; i++)
+            {
+                vv[i].nz = 1.0f; vv[i].u = 0.5f; vv[i].v = 0.5f;
+                vv[i].r = 0.0f; vv[i].g = 0.0f; vv[i].b = 1.0f; vv[i].a = 1.0f;
+                vv[i].tx = 1.0f; vv[i].tw = 1.0f;
+            }
+        }
+
+        // OpenGL column-major perspective(fov=60 deg, aspect=1.0, near=0.5, far=100.0)
+        if (vubo_cpu != (u8 *)(0))
+        {
+            gpu_sh::vs_ubo_t *vu = (gpu_sh::vs_ubo_t *)vubo_cpu;
+            c::memset(vubo_cpu, 0, sizeof(gpu_sh::vs_ubo_t));
+            f32 f_cot = 1.7320508f;
+            vu->mvp[0]  = f_cot;
+            vu->mvp[5]  = f_cot;
+            vu->mvp[10] = -100.5f / 99.5f;
+            vu->mvp[11] = -1.0f;
+            vu->mvp[14] = -100.0f / 99.5f;
+            _set_identity_mat4(&vu->model[0]);
+            _set_identity_mat4(&vu->normal_mat[0]);
+            vu->tint_rgba[0]   = 1.0f; vu->tint_rgba[1] = 1.0f;
+            vu->tint_rgba[2]   = 1.0f; vu->tint_rgba[3] = 1.0f;
+            vu->sun_dir_str[1] = 1.0f; vu->sun_dir_str[3] = 1.0f;
+            vu->cam_amb[3]     = 1.0f;
+            vu->mat_light[1]   = 16.0f;
+            vu->mat_light[3]   = 1.0f; // unlit_flag = 1.0 (pure vertex color * white tex)
+            vu->pt0_spot[3]    = 1.0f;
+        }
+        if (fubo_cpu != (u8 *)(0))
+        {
+            c::memset(fubo_cpu, 0, sizeof(gpu_sh::ps_tex_fog_ubo_t));
+        }
+
+        _encode_target_rt_surface((u32 *)rt_scpu, &rt);
+        _encode_surf_handle_2d((u32 *)wh_scpu, ctx->white_surf_id, -1);
+        if (vubo_scpu != (u8 *)(0))
+        {
+            gpu_3d::encode_buffer_surface_state((u32 *)vubo_scpu, vubo_ggtt,
+                                                (u32)sizeof(gpu_sh::vs_ubo_t), 1,
+                                                GEN9_FMT_RAW, GEN9_MOCS_IDX_WB);
+        }
+        if (fubo_scpu != (u8 *)(0))
+        {
+            gpu_3d::encode_buffer_surface_state((u32 *)fubo_scpu, fubo_ggtt,
+                                                (u32)sizeof(gpu_sh::ps_tex_fog_ubo_t), 1,
+                                                GEN9_FMT_RAW, GEN9_MOCS_IDX_WB);
+        }
+        if (vs_bt_cpu != (u8 *)(0))
+        {
+            c::memset(vs_bt_cpu, 0, 32);
+            ((u32 *)vs_bt_cpu)[0] = vubo_soff;
+        }
+        if (ps_bt_cpu != (u8 *)(0))
+        {
+            c::memset(ps_bt_cpu, 0, 32);
+            u32 *pbt = (u32 *)ps_bt_cpu;
+            pbt[0] = rt_soff;
+            pbt[1] = wh_soff;
+            pbt[2] = fubo_soff;
+        }
+
+        // 3. Emit 3D preamble (DepthTest=ON, DepthWrite=ON, DepthFunc=LEQUAL, CullBack=ON)
+        gpu_3d::batch_emit_3d_preamble(&batch, slab_ggtt, 64, 64,
+                                       vp_sf, vp_cc, sc, bl, cc,
+                                       true, true, true, true, GEN9_CMP_LEQUAL, true, 2);
+
+        u32 tmp[16];
+        u32 n = gpu_3d::encode_depth_buffer(&tmp[0], rt.depth_ggtt_addr, 64, 64, true);
+        gpu_3d::batch_append(&batch, &tmp[0], n);
+        n = gpu_3d::encode_vertex_buffers(&tmp[0], 0, v_ggtt, (u32)sizeof(gpu_3d::hw_vtx_t) * 6,
+                                          (u32)sizeof(gpu_3d::hw_vtx_t), GEN9_MOCS_IDX_WB);
+        gpu_3d::batch_append(&batch, &tmp[0], n);
+        n = gpu_3d::encode_vertex_elements_rigid(&tmp[0], 0);
+        gpu_3d::batch_append(&batch, &tmp[0], n);
+        gpu_3d::batch_emit_vf_instancing_range(&batch, 5);
+
+        n = gpu_3d::encode_3dstate_vs(&tmp[0], tsh->vs_inst_off, 0,
+                                      tsh->vs_urb_read_len, true, 1, 0, 2, 3);
+        gpu_3d::batch_append(&batch, &tmp[0], n);
+        gpu_3d::batch_dw(&batch, GEN9_3DSTATE_BT_VS);
+        gpu_3d::batch_dw(&batch, vs_bt_off & 0xFFFFFFE0);
+
+        n = gpu_3d::encode_3dstate_sbe(&tmp[0], tsh->sbe_attr_count, 1);
+        gpu_3d::batch_append(&batch, &tmp[0], n);
+        n = gpu_3d::encode_3dstate_sbe_swiz(&tmp[0], tsh->sbe_attr_count);
+        gpu_3d::batch_append(&batch, &tmp[0], n);
+        n = gpu_3d::encode_3dstate_ps(&tmp[0], tsh->ps_inst_off, 0,
+                                      tsh->ps_start_grf, 3, 1, true, false);
+        gpu_3d::batch_append(&batch, &tmp[0], n);
+        gpu_3d::batch_dw(&batch, GEN9_3DSTATE_BT_PS);
+        gpu_3d::batch_dw(&batch, ps_bt_off & 0xFFFFFFE0);
+        gpu_3d::batch_dw(&batch, GEN9_3DSTATE_SAMPLER_PS);
+        gpu_3d::batch_dw(&batch, smp_off & 0xFFFFFFE0);
+
+        // Draw NEAR red triangle first (verts 0..2), then FAR blue triangle second (verts 3..5)
+        n = gpu_3d::encode_3dprimitive(&tmp[0], 3, 0, 1);
+        gpu_3d::batch_append(&batch, &tmp[0], n);
+        batch.draw_calls++;
+        n = gpu_3d::encode_3dprimitive(&tmp[0], 3, 3, 1);
+        gpu_3d::batch_append(&batch, &tmp[0], n);
+        batch.draw_calls++;
+
+        n = gpu_3d::encode_pipe_control(&tmp[0],
+                                        GEN9_PC_CS_STALL | GEN9_PC_RT_FLUSH | GEN9_PC_DEPTH_FLUSH,
+                                        0, 0, 0);
+        gpu_3d::batch_append(&batch, &tmp[0], n);
+
+        bool sub_ok = gpu_3d::submit_batch_and_sync(&batch);
+        if (sub_ok && batch.overflow == 0)
+        {
+            if (live_hw)
+            {
+                u32 bg_px   = rt.canvas->buf[(u64)2  * (u64)rt.stride_px + 2];
+                u32 far_px  = rt.canvas->buf[(u64)54 * (u64)rt.stride_px + 14];
+                u32 near_px = rt.canvas->buf[(u64)34 * (u64)rt.stride_px + 32];
+
+                u32 fr = (far_px  >> 16) & 0xFF; u32 fg = (far_px  >> 8) & 0xFF; u32 fb = far_px  & 0xFF;
+                u32 nr = (near_px >> 16) & 0xFF; u32 ng = (near_px >> 8) & 0xFF; u32 nb = near_px & 0xFF;
+
+                bool bg_ok   = _diag_rgb_near(bg_px, 0x10, 0x20, 0x30, 6);
+                bool far_ok  = (fb > 160 && fr < 50 && fg < 50);
+                bool near_ok = (nr > 160 && ng < 50 && nb < 50);
+                if (bg_ok && far_ok && near_ok)
+                {
+                    ok3d = true;
+                    c::dbg_log("GPU:HW3D_DIAG_3D ok\r\n");
+                }
+                else
+                {
+                    u32 ipehr = 0; u32 rhead = 0; u32 rtail = 0;
+                    if (gpu::fw_rcs_get())
+                    {
+                        ipehr = gpu::mmio_r32(GEN9_RCS_IPEHR);
+                        rhead = gpu::mmio_r32(GPU_RCS_RING_HEAD);
+                        rtail = gpu::mmio_r32(GPU_RCS_RING_TAIL);
+                        gpu::fw_rcs_put();
+                    }
+                    u8 msg[224];
+                    c::snprintf(&msg[0], 224,
+                                "GPU:HW3D_DIAG_3D fail bg=0x%x far=0x%x near=0x%x ipehr=0x%x head=0x%x tail=0x%x\r\n",
+                                (u64)bg_px, (u64)far_px, (u64)near_px,
+                                (u64)ipehr, (u64)rhead, (u64)rtail);
+                    c::dbg_log(&msg[0]);
+                }
+            }
+            else
+            {
+                ok3d = (batch.draw_calls == 3);
+            }
+        }
+    }
+
+    if (live_hw && prev_mode != GPU_MODE_3D)
+    {
+        gpu::set_mode(prev_mode);
+    }
+    target_destroy(&rt);
+    return ok3d;
+}
+
+//# Run T470 Gate M1+M2 hardware 3D bring-up self-diagnostics on a scratch 64x64 RT (with Tile-Y depth):
 //#   1. Clears scratch RT to 0xFF102030, runs hardware Tile-Y depth clear, renders solid emerald quad
 //#      -> verifies readback pixels on real HW and logs "GPU:HW3D_DIAG_QUAD ok".
 //#   2. Clears scratch RT to black, renders CCW clip-space RGB triangle (verifies SBE pln_attr & CCW)
 //#      -> verifies readback corner & centroid RGB on real HW and logs "GPU:HW3D_DIAG_TRI ok".
+//#   3. Runs `hw_run_diag_3d()` (perspective MVP UBO + 5-VE rigid VBO + tex sampler + Tile-Y depth occlusion)
+//#      -> verifies near red occludes wider far blue drawn second and logs "GPU:HW3D_DIAG_3D ok".
 //# Also runnable in QEMU SIM-3D mode to validate command batch assembly with zero leaks.
 bool hw_run_bringup_diag(ctx_t *ctx)
 {
@@ -2607,7 +2938,7 @@ bool hw_run_bringup_diag(ctx_t *ctx)
         gpu_3d::batch_append(&batch, &tmp[0], n);
         n = gpu_3d::encode_3dstate_sbe_swiz(&tmp[0], 1);
         gpu_3d::batch_append(&batch, &tmp[0], n);
-        n = gpu_3d::encode_3dstate_ps(&tmp[0], csh->ps_inst_off, 0, 3, 1, 0, true, false);
+        n = gpu_3d::encode_3dstate_ps(&tmp[0], csh->ps_inst_off, 0, 4, 1, 0, true, false);
         gpu_3d::batch_append(&batch, &tmp[0], n);
         gpu_3d::batch_dw(&batch, GEN9_3DSTATE_BT_PS);
         gpu_3d::batch_dw(&batch, bt_off & 0xFFFFFFE0);
@@ -2735,7 +3066,7 @@ bool hw_run_bringup_diag(ctx_t *ctx)
         gpu_3d::batch_append(&batch, &tmp[0], n);
         n = gpu_3d::encode_3dstate_sbe_swiz(&tmp[0], 1);
         gpu_3d::batch_append(&batch, &tmp[0], n);
-        n = gpu_3d::encode_3dstate_ps(&tmp[0], csh->ps_inst_off, 0, 3, 1, 0, true, false);
+        n = gpu_3d::encode_3dstate_ps(&tmp[0], csh->ps_inst_off, 0, 4, 1, 0, true, false);
         gpu_3d::batch_append(&batch, &tmp[0], n);
         gpu_3d::batch_dw(&batch, GEN9_3DSTATE_BT_PS);
         gpu_3d::batch_dw(&batch, bt_off & 0xFFFFFFE0);
@@ -2806,7 +3137,12 @@ bool hw_run_bringup_diag(ctx_t *ctx)
         gpu::set_mode(prev_mode);
     }
     target_destroy(&rt);
-    return (quad_ok && tri_ok);
+
+    if (!quad_ok || !tri_ok)
+    {
+        return false;
+    }
+    return hw_run_diag_3d(ctx);
 }
 
 // ---- Context Lifecycle & Texture Cache ----
@@ -3012,7 +3348,7 @@ void ctx_shutdown(ctx_t *ctx)
     }
 }
 
-//# Lazily map a gfx::tex_t into GGTT (with automatic 64B-pitch staging if width is not 16-aligned).
+//# Lazily map a gfx::tex_t into GGTT (with automatic 64B-pitch staging and version-aware live invalidation).
 i32 cache_tex(ctx_t *ctx, gfx::tex_t *tex)
 {
     if (!ctx || !tex || !tex->pixels || tex->w == 0 || tex->h == 0)
@@ -3020,7 +3356,9 @@ i32 cache_tex(ctx_t *ctx, gfx::tex_t *tex)
         return -1;
     }
 
+    u32 tver      = gfx::tex_version(tex);
     i32 free_slot = -1;
+    i32 stale_slot = -1;
     i32 lru_slot  = 0;
     u32 lru_frame = 0xFFFFFFFF;
 
@@ -3029,11 +3367,17 @@ i32 cache_tex(ctx_t *ctx, gfx::tex_t *tex)
         _tex_cache_slot_t *sl = &ctx->tex_cache[i];
         if (sl->in_use != 0)
         {
-            if (sl->key_tex == tex && sl->key_pixels == tex->pixels &&
-                sl->key_w == tex->w && sl->key_h == tex->h)
+            if (sl->key_tex == tex)
             {
-                sl->last_used_frame = ctx->frame_seq;
-                return sl->surf_id;
+                if (sl->key_pixels == tex->pixels &&
+                    sl->key_w == tex->w && sl->key_h == tex->h &&
+                    sl->key_version == tver)
+                {
+                    sl->last_used_frame = ctx->frame_seq;
+                    return sl->surf_id;
+                }
+                stale_slot = i;
+                break;
             }
             if (sl->last_used_frame < lru_frame)
             {
@@ -3047,7 +3391,7 @@ i32 cache_tex(ctx_t *ctx, gfx::tex_t *tex)
         }
     }
 
-    i32 use_slot = (free_slot >= 0) ? free_slot : lru_slot;
+    i32 use_slot = (stale_slot >= 0) ? stale_slot : ((free_slot >= 0) ? free_slot : lru_slot);
     _tex_cache_slot_t *sl = &ctx->tex_cache[use_slot];
     if (sl->in_use != 0 && sl->surf_id > 0)
     {
@@ -3102,6 +3446,7 @@ i32 cache_tex(ctx_t *ctx, gfx::tex_t *tex)
         return -1;
     }
     sl->in_use           = 1;
+    sl->key_version      = tver;
     sl->key_tex          = tex;
     sl->key_pixels       = tex->pixels;
     sl->key_w            = tex->w;
@@ -3114,6 +3459,36 @@ i32 cache_tex(ctx_t *ctx, gfx::tex_t *tex)
     sl->cached_bank_gen  = 0;
     sl->cached_ss_off    = 0xFFFFFFFF;
     return sid;
+}
+
+//# Explicitly evict a tex_t from the GGTT texture cache (used on texture hot-reload/destruction).
+void invalidate_tex(ctx_t *ctx, gfx::tex_t *tex)
+{
+    if (!ctx || !tex)
+    {
+        return;
+    }
+    for (i32 i = 0; i < GFX3D_MAX_TEX_CACHE; i++)
+    {
+        _tex_cache_slot_t *sl = &ctx->tex_cache[i];
+        if (sl->in_use != 0 && sl->key_tex == tex)
+        {
+            if (sl->surf_id > 0)
+            {
+                gpu::unmap(sl->surf_id);
+            }
+            if (sl->aligned_copy_raw != (u8 *)(0))
+            {
+                c::free(sl->aligned_copy_raw);
+            }
+            else if (sl->aligned_copy != (u32 *)(0))
+            {
+                c::free((u8 *)sl->aligned_copy);
+            }
+            c::memset((u8 *)sl, 0, sizeof(_tex_cache_slot_t));
+            sl->surf_id = -1;
+        }
+    }
 }
 
 // Find or allocate a deduplicated 64B RENDER_SURFACE_STATE inside the active 64 KiB Surface State bank.
@@ -3648,7 +4023,7 @@ bool chain_execute(ctx_t *ctx, pass_chain_t *ch)
     bool hw_3d_mode = gpu::is_3d_active();
     bool hw_3d_live = (hw_3d_mode && ctx->hw_3d_raster_ready != 0);
     bool sim_3d     = gpu::is_sim_3d();
-    bool build_hw_batch = (hw_3d_mode || sim_3d);
+    bool build_hw_batch = (hw_3d_live || sim_3d);
 
     gpu_3d::batch_t batch;
     if (build_hw_batch)
@@ -4239,7 +4614,8 @@ void _emit_hw_pipe_fullscreen(ctx_t *ctx, gpu_3d::batch_t *b,
     ctx->last_eu_insns += vs_sh->eu_vs_insns + sh->eu_ps_insns;
 }
 
-void _emit_hw_pipe_hdr_clear(ctx_t *ctx, gpu_3d::batch_t *b, target_t *dst_rt, u32 argb_col)
+void _emit_hw_pipe_hdr_clear(ctx_t *ctx, gpu_3d::batch_t *b, target_t *dst_rt, u32 argb_col,
+                             bool srgb_to_lin = true)
 {
     if (!ctx || !b || !dst_rt || dst_rt->w == 0 || dst_rt->h == 0)
     {
@@ -4264,9 +4640,12 @@ void _emit_hw_pipe_hdr_clear(ctx_t *ctx, gpu_3d::batch_t *b, target_t *dst_rt, u
     {
         return;
     }
-    f32 cr = _srgb8_to_lin_f32((argb_col >> 16) & 0xFF);
-    f32 cg = _srgb8_to_lin_f32((argb_col >> 8)  & 0xFF);
-    f32 cb = _srgb8_to_lin_f32(argb_col & 0xFF);
+    f32 cr = srgb_to_lin ? _srgb8_to_lin_f32((argb_col >> 16) & 0xFF)
+                         : ((f32)((argb_col >> 16) & 0xFF) / 255.0f);
+    f32 cg = srgb_to_lin ? _srgb8_to_lin_f32((argb_col >> 8)  & 0xFF)
+                         : ((f32)((argb_col >> 8)  & 0xFF) / 255.0f);
+    f32 cb = srgb_to_lin ? _srgb8_to_lin_f32(argb_col & 0xFF)
+                         : ((f32)(argb_col & 0xFF) / 255.0f);
     _clip_vtx_t *v = (_clip_vtx_t *)vcpu;
     c::memset(vcpu, 0, (u32)sizeof(_clip_vtx_t) * 3);
     v[0].px = -1.0f; v[0].py = -1.0f; v[0].pz = 0.0f; v[0].pw = 1.0f;
@@ -5356,7 +5735,39 @@ void _emit_hw_pipe_geom_list(ctx_t *ctx, gpu_3d::batch_t *b, pass_desc_t *p,
         {
             continue;
         }
-        if (depth_only && (dr->flags & GFX3D_DRAW_F_CAST_SHADOW) == 0)
+        if (depth_only)
+        {
+            if ((dr->flags & GFX3D_DRAW_F_CAST_SHADOW) == 0)
+            {
+                continue;
+            }
+            f32 sh_rad = (frame->shadow_radius >= 4.0f) ? frame->shadow_radius
+                       : ((p->param1 >= 4.0f) ? p->param1 : 28.0f);
+            f32 sh_cx  = (frame->shadow_valid != 0)
+                       ? frame->shadow_center[0]
+                       : (frame->cam_pos[0] + frame->cam_forward[0] * (sh_rad * 0.55f));
+            f32 sh_cy  = (frame->shadow_valid != 0)
+                       ? frame->shadow_center[1]
+                       : (frame->cam_pos[1] + frame->cam_forward[1] * (sh_rad * 0.55f));
+            f32 sh_cz  = (frame->shadow_valid != 0)
+                       ? frame->shadow_center[2]
+                       : (frame->cam_pos[2] + frame->cam_forward[2] * (sh_rad * 0.55f));
+            f32 bcx    = (dr->bounds_min[0] + dr->bounds_max[0]) * 0.5f;
+            f32 bcy    = (dr->bounds_min[1] + dr->bounds_max[1]) * 0.5f;
+            f32 bcz    = (dr->bounds_min[2] + dr->bounds_max[2]) * 0.5f;
+            f32 bex    = (dr->bounds_max[0] - dr->bounds_min[0]) * 0.5f;
+            f32 bey    = (dr->bounds_max[1] - dr->bounds_min[1]) * 0.5f;
+            f32 bez    = (dr->bounds_max[2] - dr->bounds_min[2]) * 0.5f;
+            f32 max_d  = sh_rad + max_f32(max_f32(bex, bey), bez) * 1.75f + 6.0f;
+            f32 ddx    = bcx - sh_cx;
+            f32 ddy    = bcy - sh_cy;
+            f32 ddz    = bcz - sh_cz;
+            if ((ddx * ddx + ddy * ddy + ddz * ddz) > (max_d * max_d))
+            {
+                continue;
+            }
+        }
+        else if ((dr->flags & GFX3D_DRAW_F_SHADOW_ONLY) != 0)
         {
             continue;
         }
@@ -5617,7 +6028,8 @@ void _emit_hw_pipe_geom_list(ctx_t *ctx, gpu_3d::batch_t *b, pass_desc_t *p,
                     {
                         gpu_sh::ps_tex_fog_ubo_t *fu = (gpu_sh::ps_tex_fog_ubo_t *)fubo_cpu;
                         c::memset(fubo_cpu, 0, sizeof(gpu_sh::ps_tex_fog_ubo_t));
-                        if (!depth_only && frame->fog_enabled != 0 && frame->fog_end > frame->fog_start)
+                        bool dr_no_fog = ((dr->flags & GFX3D_DRAW_F_NO_FOG) != 0) || ((dr->mat_flags & 8) != 0);
+                        if (!depth_only && !dr_no_fog && frame->fog_enabled != 0 && frame->fog_end > frame->fog_start)
                         {
                             fu->fog_rgb_en[0] = (f32)((frame->fog_color >> 16) & 0xFF) / 255.0f;
                             fu->fog_rgb_en[1] = (f32)((frame->fog_color >> 8)  & 0xFF) / 255.0f;
@@ -5759,27 +6171,28 @@ void _emit_hw_pipe_pass(ctx_t *ctx, gpu_3d::batch_t *b, pipeline_desc_t *pipe,
         {
             if (ensure_slot(ctx, GFX3D_SLOT_HDR_COLOR, frame->w, frame->h, GFX3D_FMT_RGBA16F))
             {
-                _emit_hw_pipe_hdr_clear(ctx, b, &ctx->rt_slots[GFX3D_SLOT_HDR_COLOR], p->clear_color);
+                _emit_hw_pipe_hdr_clear(ctx, b, &ctx->rt_slots[GFX3D_SLOT_HDR_COLOR], p->clear_color, true);
             }
         }
         else if (live_hw_clear && p->dst_slot < GFX3D_MAX_SLOTS)
         {
-            target_t *dst_rt = &ctx->rt_slots[p->dst_slot];
-            if (dst_rt->allocated != 0 && dst_rt->fmt == GFX3D_FMT_BGRA8)
+            // Clear BGRA8 RT directly inside the RCS0 batch (eliminates mid-frame BCS gpu::sync() stall!).
+            // Skip redundant color fill if GFX3D_PASS_SKY already covers every background pixel of the same slot.
+            bool sky_covers = false;
+            for (u32 si = 0; si < pipe->pass_count && si < GFX3D_MAX_PIPE_PASSES; si++)
             {
-                if (dst_rt->gpu_surf_id > 0)
+                if (pipe->passes[si].enabled != 0 &&
+                    pipe->passes[si].kind == GFX3D_PASS_SKY &&
+                    pipe->passes[si].dst_slot == p->dst_slot)
                 {
-                    gpu::clear(dst_rt->gpu_surf_id, p->clear_color);
-                    gpu::sync();
+                    sky_covers = true;
+                    break;
                 }
-                else if (dst_rt->canvas && dst_rt->canvas->buf)
-                {
-                    for (u32 row = 0; row < dst_rt->h; row++)
-                    {
-                        simd::fill_u32(dst_rt->canvas->buf + ((u64)row * (u64)dst_rt->stride_px),
-                                       p->clear_color, (u64)dst_rt->w);
-                    }
-                }
+            }
+            target_t *dst_rt = &ctx->rt_slots[p->dst_slot];
+            if (!sky_covers && dst_rt->allocated != 0 && dst_rt->fmt == GFX3D_FMT_BGRA8)
+            {
+                _emit_hw_pipe_hdr_clear(ctx, b, dst_rt, p->clear_color, false);
             }
         }
 
@@ -6079,9 +6492,9 @@ bool execute_pipeline(ctx_t *ctx, pipeline_desc_t *pipe, frame_packet_t *frame, 
         return true;
     }
 
-    // 2. SIM-3D or HD520-3D: prepare Gen9 batch buffer (scratch ring in SIM-3D, RCS slab in HW-3D)
-    bool build_hw_batch = (ctx != (ctx_t *)(0));
-    bool live_hw_exec   = (build_hw_batch && hw_3d && ctx->hw_3d_raster_ready != 0 && frame->immediate_mode == 0);
+    // 2. SIM-3D or live HD520-3D: skip HW batch arenas completely if HD520-3D fell back to CPU-SW
+    bool live_hw_exec   = (ctx != (ctx_t *)(0) && hw_3d && ctx->hw_3d_raster_ready != 0 && frame->immediate_mode == 0);
+    bool build_hw_batch = (ctx != (ctx_t *)(0) && (sim_3d || live_hw_exec));
     gpu_3d::batch_t batch;
     c::memset((u8 *)&batch, 0, sizeof(gpu_3d::batch_t));
 

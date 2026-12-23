@@ -16,6 +16,8 @@
 #include "video/cursor.h"
 #include "stdlib/string.h"
 #include "task/task.h"
+#include "drivers/mouse.h"
+#include "drivers/ps2.h"
 #include "drivers/xhci.h"
 
 #define PIT_CHANNEL0    0x40        /* data port for channel 0                  */
@@ -201,6 +203,10 @@ static void pit_handler(registers_t *r)
     {
         _pit_poll_acc %= poll_div;
         xhci_poll();
+        if (mouse_irq_ready() && !mouse_probing())
+        {
+            ps2_drain(false);
+        }
         cursor_update();
     }
 

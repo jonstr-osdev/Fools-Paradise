@@ -1,0 +1,157 @@
+// ================================================================
+// TEST: Stage 2A-2C -- JSON SSOT, Pointer-Stable Paged Pool,
+//       GPU/Asset Hot-Reload Versioning & Caps
+// ================================================================
+
+#include "/lib/sea/sea.mosl"
+
+namespace test_json
+{
+
+struct _rec_t
+{
+    u64 id;
+    u64 tag;
+    f32 x;
+    f32 y;
+};
+
+void run()
+{
+    _mod_start("json_pool_gpu");
+
+    c::fpfs_set_read_only(0);
+
+    // 1. Canonical /lib/json.mosl writer -> parser round-trip + escaping + hex + floats
+    json::writer_t w;
+    _check(json::w_init(&w, 512, true), "json::w_init succeeds");
+    json::w_obj_begin(&w);
+    json::w_kv_str(&w, "title", "Paper \"Plains\"\nLine\\2");
+    json::w_kv_i64(&w, "neg", -42);
+    json::w_kv_u64(&w, "big", 123456);
+    json::w_kv_f32(&w, "pi", 3.1416f);
+    json::w_kv_bool(&w, "ok", true);
+    json::w_kv_bool(&w, "no", false);
+    json::w_kv_hex32(&w, "col", 0xFF112233);
+    json::w_kv_hex64(&w, "guid", 0x5EA0000000ABCDEF);
+    json::w_kv_vec3(&w, "pos", 1.5f, -2.25f, 9.75f);
+    json::w_key(&w, "nested");
+    json::w_obj_begin(&w);
+    json::w_kv_str(&w, "k", "v");
+    json::w_obj_end(&w);
+    json::w_obj_end(&w);
+    _check(!w.oom && w.len > 40, "json writer emitted non-empty JSON without OOM");
+
+    json::doc_t doc;
+    _check(json::parse(&doc, w.buf, w.len), "json::parse parses writer output");
+    _check(json::str_eq(&doc, json::obj_get(&doc, doc.root, "title"), "Paper \"Plains\"\nLine\\2"),
+           "json string escape round-trip exact");
+    _check(json::as_i64(&doc, json::obj_get(&doc, doc.root, "neg"), 0) == -42, "json i64 round-trip");
+    _check(json::as_u64(&doc, json::obj_get(&doc, doc.root, "big"), 0) == 123456, "json u64 round-trip");
+    f32 pif = json::as_f32(&doc, json::obj_get(&doc, doc.root, "pi"), 0.0f);
+    _check(pif > 3.14f && pif < 3.143f, "json f32 round-trip");
+    _check(json::as_bool(&doc, json::obj_get(&doc, doc.root, "ok"), false) == true, "json true round-trip");
+    _check(json::as_bool(&doc, json::obj_get(&doc, doc.root, "no"), true) == false, "json false round-trip");
+    _check(json::as_u32(&doc, json::obj_get(&doc, doc.root, "col"), 0) == 0xFF112233, "json hex32 round-trip");
+    _check(json::as_u64(&doc, json::obj_get(&doc, doc.root, "guid"), 0) == 0x5EA0000000ABCDEF, "json hex64 round-trip");
+    f32 pv[3];
+    pv[0] = 0.0f; pv[1] = 0.0f; pv[2] = 0.0f;
+    _check(json::read_f32_arr(&doc, json::obj_get(&doc, doc.root, "pos"), &pv[0], 3) &&
+           pv[0] > 1.49f && pv[1] < -2.24f && pv[2] > 9.74f,
+           "json vec3 array round-trip");
+    i32 nst = json::obj_get(&doc, doc.root, "nested");
+    _check(json::str_eq(&doc, json::obj_get(&doc, nst, "k"), "v"), "json nested object round-trip");
+    json::free(&doc);
+
+    // FPFS save & load round-trip
+    u8 *sb = c::fpfs_get_super();
+    u32 root_lba  = *(u32 *)(sb + 32);
+    u32 root_secs = *(u32 *)(sb + 36);
+    _check(json::w_save_fpfs(&w, "/_s2_json.json"), "json::w_save_fpfs writes file");
+    json::doc_t doc2;
+    _check(json::load_fpfs(&doc2, "/_s2_json.json") &&
+           json::as_i64(&doc2, json::obj_get(&doc2, doc2.root, "neg"), 0) == -42,
+           "json::load_fpfs reads back saved file");
+    json::free(&doc2);
+    json::w_free(&w);
+    c::fpfs_delete(root_lba, root_secs, "_s2_json.json");
+
+    // 2. Pointer-stable paged pool_t across 600 allocations (3 chunks: 0..255, 256..511, 512..767)
+    pool_t p;
+    _check(pool_init(&p, (u32)sizeof(_rec_t), 32), "paged pool_init succeeds");
+    pool_set_growable(&p, true);
+    u64 h1 = pool_alloc(&p);
+    _rec_t *r1 = (_rec_t *)pool_get(&p, h1);
+    _check(r1 != (_rec_t *)(0), "first pool_alloc valid");
+    r1->id  = 777;
+    r1->tag = 0xCAFE;
+    u64 addr_before = (u64)r1;
+
+    u64 h_last = 0;
+    for (u32 i = 0; i < 600; i++)
+    {
+        u64 h = pool_alloc(&p);
+        _rec_t *r = (_rec_t *)pool_get(&p, h);
+        if (r)
+        {
+            r->id  = (u64)(i + 1000);
+            r->tag = (u64)i;
+        }
+        h_last = h;
+    }
+    _rec_t *r1_after = (_rec_t *)pool_get(&p, h1);
+    _rec_t *rlast    = (_rec_t *)pool_get(&p, h_last);
+    _check((u64)r1_after == addr_before && r1_after->id == 777 && r1_after->tag == 0xCAFE,
+           "paged pool_t keeps slot pointers 100% stable past 600 slots");
+    _check(rlast != (_rec_t *)(0) && rlast->id == 1599 && p.count == 601,
+           "paged pool_t stores and retrieves chunk-3 elements cleanly");
+    pool_destroy(&p);
+
+    // 3. ABI sizes + Texture & Mesh live version side-tables + alpha key
+    _check(sizeof(gfx::tex_t) == 16, "gfx::tex_t ABI remains 16 bytes");
+    _check(sizeof(sea::mesh_t) == 48, "sea::mesh_t ABI remains 48 bytes");
+
+    gfx::tex_t *t = gfx::tex_new(4, 4);
+    _check(t != (gfx::tex_t *)(0), "gfx::tex_new succeeds");
+    t->pixels[0] = 0xFFFF00FF; /* magenta key */
+    t->pixels[1] = 0xFF102030; /* opaque pixel */
+    u32 tv0 = gfx::tex_version(t);
+    gfx::tex_apply_alpha_key(t, 0x00FF00FF, 8);
+    u32 tv1 = gfx::tex_version(t);
+    _check(t->pixels[0] == 0x00000000 && t->pixels[1] == 0xFF102030 && tv1 > tv0,
+           "tex_apply_alpha_key keys magenta and bumps tex_version");
+    gfx::tex_free(t);
+
+    sea::mesh_t *m = sea::mesh_new(2);
+    _check(m != (sea::mesh_t *)(0) && m->ext == (sea::mesh_ext_t *)(0), "mesh_new without ext");
+    u32 mv0 = sea::mesh_version(m);
+    sea::mesh_bump_version(m);
+    u32 mv1 = sea::mesh_version(m);
+    _check(mv1 > mv0, "mesh_version bumps monotonically even without mesh_ext_t");
+    sea::mesh_free(m);
+
+    // 4. GPU caps & shader unregister/recycle + renderer_borrow_gfx_ctx
+    _check(GPU_MAX_SURFACES == 1024, "GPU_MAX_SURFACES raised to 1024");
+    _check(GPU_MAX_SHADERS == 64, "GPU_MAX_SHADERS raised to 64");
+    i32 sid1 = gpu_sh::register_post_shader("_s2_tmp_sh", (u8 *)&gpu_sh::build_eu_ps_post_copy, (u8 *)&gpu_sh::sw_post_copy, 1);
+    _check(sid1 >= GPU_SH_BUILTIN_COUNT, "register_post_shader allocates custom slot");
+    _check(gpu_sh::unregister_shader(sid1), "unregister_shader frees custom slot");
+    i32 sid2 = gpu_sh::register_post_shader("_s2_tmp_sh", (u8 *)&gpu_sh::build_eu_ps_post_copy, (u8 *)&gpu_sh::sw_post_copy, 1);
+    _check(sid2 == sid1, "re-registering recycles freed custom shader slot");
+    gpu_sh::unregister_shader(sid2);
+
+    sea::renderer_t r;
+    c::memset((u8 *)&r, 0, sizeof(sea::renderer_t));
+    gfx3d::ctx_t fake_ctx;
+    c::memset((u8 *)&fake_ctx, 0, sizeof(gfx3d::ctx_t));
+    sea::renderer_borrow_gfx_ctx(&r, &fake_ctx);
+    _check(r.borrows_gfx_ctx && r.gfx_ctx == &fake_ctx, "renderer_borrow_gfx_ctx binds shared ctx");
+    sea::renderer_shutdown(&r);
+    _check(r.gfx_ctx == (gfx3d::ctx_t *)(0), "renderer_shutdown does not free borrowed ctx");
+
+    _mod_end();
+}
+
+} // namespace test_json
+
+test_json::run();

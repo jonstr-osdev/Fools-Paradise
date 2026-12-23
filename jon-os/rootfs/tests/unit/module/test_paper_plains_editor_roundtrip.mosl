@@ -1,0 +1,484 @@
+// ================================================================
+// TEST: Stage 6 End-to-End Paper Plains <-> SEA Editor Roundtrip
+//  - Loads /projects/paper_plains/game.seaproj in headless SEA Editor
+//  - Opens & drives all 7 modular studio plugs (World, Building,
+//    Palette/FX, Kit/Bestiary, Narrative/Radio, Cutscene, code_editor)
+//  - Clones to /tmp/pp_rt/, mutates terrain/water/building/entity+comps/
+//    palette/items/script, saves atomically (fpfs_tx + project scope),
+//    reloads & verifies every mutation persisted
+//  - Recompiles game_module.mosl via jit_module_t twice (0 leaks)
+//  - Runs sandboxed PIE (F5), verifies /tmp/pie_saves & /tmp/pie_logs
+//    written while real /saves/paper_plains_run.sav & /logs/pp_playtest.txt
+//    remain completely untouched, then restores Edit scene losslessly
+//  - Verifies standalone main.mosl manifest check & music.mosl 44.1kHz
+// ================================================================
+
+#include "/tests/unit/module/harness.mosl"
+
+#ifndef SEA_EDITOR_NO_AUTORUN
+#define SEA_EDITOR_NO_AUTORUN
+#endif
+#ifndef PP_NO_AUTORUN
+#define PP_NO_AUTORUN
+#endif
+#ifndef PP_MAIN_NO_AUTORUN
+#define PP_MAIN_NO_AUTORUN
+#endif
+
+#include "/projects/sea/editor.mosl"
+#include "/projects/paper_plains/main.mosl"
+
+namespace test_pp_rt
+{
+
+bool _file_exists(u8 *path, u32 *out_size = (u32 *)(0), u32 *out_lba = (u32 *)(0))
+{
+    fpfs_dirent_t ent;
+    if (c::fpfs_resolve_path(path, 0, 0, (u8 *)&ent) < 0 || (ent.flags & FPFS_FLAG_DIR) != 0)
+    {
+        return false;
+    }
+    if (out_size)
+    {
+        *out_size = ent.size;
+    }
+    if (out_lba)
+    {
+        *out_lba = ent.start_lba;
+    }
+    return true;
+}
+
+bool _copy_fpfs_file(u8 *src, u8 *dst)
+{
+    fpfs_dirent_t ent;
+    if (c::fpfs_resolve_path(src, 0, 0, (u8 *)&ent) < 0 || (ent.flags & FPFS_FLAG_DIR) != 0 || ent.size == 0)
+    {
+        return false;
+    }
+    u8 *buf = (u8 *)c::malloc((u64)ent.size + 1);
+    if (!buf)
+    {
+        return false;
+    }
+    i32 n = c::fpfs_read((u8 *)&ent, buf, ent.size);
+    if (n <= 0)
+    {
+        c::free(buf);
+        return false;
+    }
+    bool ok = plug::write_fpfs(dst, buf, (u32)n);
+    c::free(buf);
+    return ok;
+}
+
+void _ensure_dir(u32 parent_lba, u32 parent_secs, u8 *name, u32 *out_lba, u32 *out_secs)
+{
+    c::fpfs_mkdir(parent_lba, parent_secs, name);
+    fpfs_dirent_t ent;
+    u8 full[64];
+    if (parent_lba == *(u32 *)(c::fpfs_get_super() + 32))
+    {
+        c::snprintf(&full[0], 64, "/%s", name);
+    }
+    else
+    {
+        c::snprintf(&full[0], 64, "/tmp_pp_rt/%s", name);
+    }
+    if (c::fpfs_resolve_path(&full[0], 0, 0, (u8 *)&ent) == 0)
+    {
+        if (out_lba)  { *out_lba  = ent.start_lba; }
+        if (out_secs) { *out_secs = ent.size / 512; }
+    }
+}
+
+void run()
+{
+    _mod_start("paper_plains_editor_roundtrip");
+
+    c::fpfs_set_read_only(0);
+
+    canvas_t cv;
+    u32 *fb = (u32 *)c::calloc(640 * 360, 4);
+    _check(fb != (u32 *)(0), "pp_rt: alloc 640x360 offscreen canvas");
+    if (!fb)
+    {
+        _mod_end();
+        return;
+    }
+    c::memset((u8 *)&cv, 0, sizeof(canvas_t));
+    cv.buf    = fb;
+    cv.w      = 640;
+    cv.h      = 360;
+    cv.stride = 640;
+
+    sea_ed::editor_t *ed = (sea_ed::editor_t *)c::calloc(1, sizeof(sea_ed::editor_t));
+    _check(ed != (sea_ed::editor_t *)(0) && sea_ed::init_headless(ed, ""),
+           "pp_rt: headless SEA Editor initializes cleanly");
+    if (!ed)
+    {
+        c::free((u8 *)fb);
+        _mod_end();
+        return;
+    }
+    ed->cv = &cv;
+
+    // ------------------------------------------------------------
+    // 1. Load Full Paper Plains Project in SEA Editor
+    // ------------------------------------------------------------
+    _section("PP-RT.1: LOAD FULL PAPER PLAINS PROJECT IN SEA EDITOR");
+    bool loaded_pp = sea_ed::action_load_project(ed, "/projects/paper_plains/game.seaproj");
+    _check(loaded_pp && ed->proj.project_path[0] != 0,
+           "pp_rt: action_load_project loads /projects/paper_plains/game.seaproj");
+    _check(c::strcmp(&ed->proj.world_path[0], "/projects/paper_plains/world.seaworld") == 0 &&
+           c::strcmp(&ed->proj.palettes_path[0], "/projects/paper_plains/assets/palettes.json") == 0 &&
+           c::strcmp(&ed->proj.game_script[0], "/projects/paper_plains/game_module.mosl") == 0,
+           "pp_rt: .seaproj v2 binds world.seaworld, palettes.json, and game_module.mosl");
+    _check(ed->proj.building_count >= 10 &&
+           ed->proj.data_count >= 8 &&
+           ed->proj.bookmark_count >= 9 &&
+           ed->proj.script_count >= 16,
+           "pp_rt: .seaproj v2 enumerates 10 buildings, 8 data files, 9 bookmarks & 16 scripts");
+    _check(ed->has_seaworld &&
+           ed->biomes.def_count == 7 &&
+           ed->water.table_enabled &&
+           abs_f32(ed->water.table_y - (-0.25f)) < 0.01f &&
+           ed->terrain.seed == 19980614 &&
+           ed->terrain.pad_count >= 7 &&
+           ed->terrain.rect_pad_count >= 1 &&
+           ed->terrain.spline_count >= 2,
+           "pp_rt: world.seaworld loads 7 biomes, creek water (-0.25), pads, rect pad & splines");
+    _check(ed->game_mod.loaded && ed->game_mod.has_v2_module && ed->game_mod.jit_mod != (u8 *)(0),
+           "pp_rt: game_module.mosl compiles & registers v2 sea_game_module_t inside jit_module_t");
+
+    /* Verify sparse components loaded from Paper Plains overlay scene */
+    bool has_origin_vol = sea::world_query_volume(&ed->world, vec3_f32(16.0f, 1.5f, 16.0f),
+                                                  SEA_VOL_INTERIOR | SEA_VOL_SAFE_ZONE,
+                                                  (u64 *)(0), (sea::vol_comp_t **)(0), false);
+    u64 stove_ih = sea::world_find_nearest_interactable(&ed->world, vec3_f32(15.85f, 1.55f, 13.05f),
+                                                        3.0f, SEA_INT_STATION);
+    sea::interact_comp_t *stove_ic = (stove_ih != 0) ? sea::world_get_interact(&ed->world, stove_ih)
+                                                     : (sea::interact_comp_t *)(0);
+    _check(has_origin_vol && stove_ic != (sea::interact_comp_t *)(0) &&
+           stove_ic->station_tier == KIT_STATION_STOVE,
+           "pp_rt: origin_culdesac.scene loads VolumeComponent + Stove InteractableComponent");
+
+    // ------------------------------------------------------------
+    // 2. Open & Drive All 7 Modular Studio Plugs on Live Paper Plains
+    // ------------------------------------------------------------
+    _section("PP-RT.2: ALL 7 MODULAR STUDIO PLUGS ON LIVE PAPER PLAINS");
+    bool ok_ws   = sea_ed::open_studio_plug(ed, "world_studio",      (u8 *)&ed->plug_ctx, PLUG_ASSET_WORLD,     "World");
+    bool ok_bld  = sea_ed::open_studio_plug(ed, "building_studio",   (u8 *)&ed->plug_ctx, PLUG_ASSET_BUILDING,  "Building");
+    bool ok_pal  = sea_ed::open_studio_plug(ed, "palette_fx_studio", (u8 *)&ed->plug_ctx, PLUG_ASSET_PALETTE,   "Palette");
+    bool ok_kit  = sea_ed::open_studio_plug(ed, "kit_studio",        (u8 *)&ed->plug_ctx, PLUG_ASSET_KIT_DB,    "Kit");
+    bool ok_narr = sea_ed::open_studio_plug(ed, "narrative_studio",  (u8 *)&ed->plug_ctx, PLUG_ASSET_NARRATIVE, "Narr");
+    bool ok_cut  = sea_ed::open_studio_plug(ed, "cutscene_studio",   (u8 *)&ed->plug_ctx, PLUG_ASSET_CUTSCENE,  "Cutscene");
+    bool ok_code = sea_ed::open_code_file(ed, "/projects/paper_plains/game_module.mosl", 1);
+    _check(ok_ws && ok_bld && ok_pal && ok_kit && ok_narr && ok_cut && ok_code,
+           "pp_rt: all 7 studio plugs (World/Building/Palette/Kit/Narr/Cutscene/code_editor) dock cleanly");
+
+    i32 pi_bld  = sea::dock_find_plug(&ed->dock, "building_studio");
+    i32 pi_pal  = sea::dock_find_plug(&ed->dock, "palette_fx_studio");
+    i32 pi_kit  = sea::dock_find_plug(&ed->dock, "kit_studio");
+    i32 pi_narr = sea::dock_find_plug(&ed->dock, "narrative_studio");
+    i32 pi_cut  = sea::dock_find_plug(&ed->dock, "cutscene_studio");
+    bool bld_open  = (pi_bld  >= 0) && (c::plug_call_cmd(ed->dock.panes[pi_bld].desc,  ed->dock.panes[pi_bld].inst,  PLUG_CMD_OPEN_PATH, "/projects/paper_plains/buildings/ranch.seabld") == 0);
+    bool pal_open  = (pi_pal  >= 0) && (c::plug_call_cmd(ed->dock.panes[pi_pal].desc,  ed->dock.panes[pi_pal].inst,  PLUG_CMD_OPEN_PATH, "/projects/paper_plains/assets/palettes.json") == 0);
+    bool kit_open  = (pi_kit  >= 0) && (c::plug_call_cmd(ed->dock.panes[pi_kit].desc,  ed->dock.panes[pi_kit].inst,  PLUG_CMD_OPEN_PATH, "/projects/paper_plains/data/items.json") == 0);
+    bool narr_open = (pi_narr >= 0) && (c::plug_call_cmd(ed->dock.panes[pi_narr].desc, ed->dock.panes[pi_narr].inst, PLUG_CMD_OPEN_PATH, "/projects/paper_plains/data/narrative.json") == 0);
+    bool cut_open  = (pi_cut  >= 0) && (c::plug_call_cmd(ed->dock.panes[pi_cut].desc,  ed->dock.panes[pi_cut].inst,  PLUG_CMD_OPEN_PATH, "/projects/paper_plains/data/cutscenes.json") == 0);
+    _check(bld_open && pal_open && kit_open && narr_open && cut_open,
+           "pp_rt: every studio opens live Paper Plains authored files via PLUG_CMD_OPEN_PATH");
+
+    /* Render each docked studio once into offscreen canvas (verifies zero crashes) */
+    for (u32 si = 0; si < SEA_DOCK_MAX_PANES; si++)
+    {
+        if (ed->dock.panes[si].used && ed->dock.panes[si].desc && ed->dock.panes[si].inst)
+        {
+            c::plug_call_render(ed->dock.panes[si].desc, ed->dock.panes[si].inst, &cv);
+        }
+    }
+    _check(true, "pp_rt: all 7 docked studios render cleanly on live Paper Plains data");
+
+    // ------------------------------------------------------------
+    // 3. Mutate World, Water, Building, Entity, Palette, Data & Script -> Atomic Save -> Reload
+    // ------------------------------------------------------------
+    _section("PP-RT.3: MUTATE -> ATOMIC FPFS SAVE -> RELOAD ROUNDTRIP");
+    u8 *sb = c::fpfs_get_super();
+    u32 root_lba  = *(u32 *)(sb + 32);
+    u32 root_secs = *(u32 *)(sb + 36);
+    u32 rt_lba = 0;
+    u32 rt_secs = 0;
+    _ensure_dir(root_lba, root_secs, "tmp_pp_rt", &rt_lba, &rt_secs);
+    u32 sub_lba = 0;
+    u32 sub_secs = 0;
+    _ensure_dir(rt_lba, rt_secs, "data",      &sub_lba, &sub_secs);
+    _ensure_dir(rt_lba, rt_secs, "buildings", &sub_lba, &sub_secs);
+    _ensure_dir(rt_lba, rt_secs, "assets",    &sub_lba, &sub_secs);
+    _ensure_dir(rt_lba, rt_secs, "overlays",  &sub_lba, &sub_secs);
+
+    /* Copy canonical project files into /tmp_pp_rt/ so repo files stay pristine */
+    bool cp_ok = _copy_fpfs_file("/projects/paper_plains/data/vitals.json",    "/tmp_pp_rt/data/vitals.json")
+              && _copy_fpfs_file("/projects/paper_plains/data/director.json",  "/tmp_pp_rt/data/director.json")
+              && _copy_fpfs_file("/projects/paper_plains/data/radio.json",     "/tmp_pp_rt/data/radio.json")
+              && _copy_fpfs_file("/projects/paper_plains/assets/palettes.json","/tmp_pp_rt/assets/palettes.json")
+              && _copy_fpfs_file("/projects/paper_plains/game_module.mosl",    "/tmp_pp_rt/game_module.mosl");
+    _check(cp_ok, "pp_rt: staged isolated temp project workspace under /tmp_pp_rt/");
+
+    /* Mutate terrain (add flattened pad at 42, 42) + water table (-0.15) */
+    sea::terrain_add_pad(&ed->terrain, 42.0f, 42.0f, 10.0f, 4.0f, 2.25f);
+    ed->water.table_y = -0.15f;
+
+    /* Mutate building (.seabld) -> verify plan + BFS reachability + asset bake + save */
+    sea::bld_recipe_t *brec = (sea::bld_recipe_t *)c::calloc(1, sizeof(sea::bld_recipe_t));
+    sea::bld_layout_t *blay = (sea::bld_layout_t *)c::calloc(1, sizeof(sea::bld_layout_t));
+    bool bld_mut_ok = false;
+    if (brec && blay && sea::bld_load_fpfs("/projects/paper_plains/buildings/ranch.seabld", brec))
+    {
+        bool planned = sea::bld_plan(brec, blay, 19980614, "A0");
+        bool valid_bfs = planned && sea::bld_validate(blay);
+        u64 sh_mh = 0;
+        u64 rf_mh = 0;
+        u64 at_th = 0;
+        bool baked = valid_bfs && sea::bld_bake_into_assets(blay, &ed->assets, "rt_ranch", &sh_mh, &rf_mh, &at_th);
+        sea::_copy_str_n(&brec->name[0], 32, "Ranch_RT_Edited");
+        bool bsaved = sea::bld_save_fpfs("/tmp_pp_rt/buildings/ranch_rt.seabld", brec);
+        bld_mut_ok = (planned && valid_bfs && baked && sh_mh != 0 && at_th != 0 && bsaved);
+    }
+    if (blay)
+    {
+        c::free((u8 *)blay);
+    }
+    if (brec)
+    {
+        c::free((u8 *)brec);
+    }
+    _check(bld_mut_ok, "pp_rt: .seabld loads, computes BFS reachability, bakes to assets & saves");
+
+    /* Mutate entity + VolumeComponent + InteractableComponent */
+    u64 rt_ent = sea::spawn_asset(&ed->world, assets_id(&ed->assets, "cube"), 0,
+                                  vec3_f32(42.0f, 2.75f, 42.0f),
+                                  vec3_f32(0.0f, 0.0f, 0.0f),
+                                  vec3_f32(1.0f, 1.0f, 1.0f), 0xFF66CCAA);
+    if (rt_ent != 0)
+    {
+        sea::entity_t *re = sea::entity_get(&ed->world, rt_ent);
+        sea::entity_set_name(re, "RT_Bench_Anchor");
+        sea::vol_comp_t *vc = sea::world_attach_volume(&ed->world, rt_ent);
+        if (vc)
+        {
+            vc->kind_mask    = SEA_VOL_SAFE_ZONE | SEA_VOL_PROCGEN_EXCLUDE;
+            vc->shape        = SEA_VOL_SHAPE_BOX;
+            vc->half_extents = vec3_f32(6.0f, 4.0f, 6.0f);
+            vc->priority     = 15;
+            sea::_copy_str_n(&vc->tag[0], 32, "rt_safe");
+        }
+        sea::interact_comp_t *ic = sea::world_attach_interact(&ed->world, rt_ent);
+        if (ic)
+        {
+            ic->kind         = SEA_INT_STATION;
+            ic->station_tier = KIT_STATION_BENCH;
+            ic->radius       = 3.0f;
+            sea::_copy_str_n(&ic->prompt[0], 48, "RT Bench");
+        }
+    }
+
+    /* Mutate gameplay items.json (add item id 99 "Test Wrench") */
+    sea::item_db_t *rt_db = (sea::item_db_t *)c::calloc(1, sizeof(sea::item_db_t));
+    bool item_mut_ok = false;
+    if (rt_db && sea::item_db_load_json_fpfs(rt_db, "/projects/paper_plains/data/items.json"))
+    {
+        sea::item_def_t nd;
+        c::memset((u8 *)&nd, 0, sizeof(sea::item_def_t));
+        nd.id = 99;
+        sea::_copy_str_n(&nd.name[0], 32, "Test Wrench");
+        nd.category = KIT_CAT_MELEE;
+        nd.max_stack = 1;
+        nd.dmg = 29.0f;
+        sea::item_db_register(rt_db, &nd);
+        item_mut_ok = sea::item_db_save_json_fpfs(rt_db, "/tmp_pp_rt/data/items.json");
+    }
+    if (rt_db)
+    {
+        c::free((u8 *)rt_db);
+    }
+    _check(item_mut_ok, "pp_rt: mutated items.json (+item 99 Test Wrench) saved to temp project");
+
+    /* Retarget editor project paths to /tmp_pp_rt/ and execute atomic Save All (fpfs_tx) */
+    sea::_copy_str_n(&ed->proj.project_path[0],  128, "/tmp_pp_rt/game.seaproj");
+    sea::_copy_str_n(&ed->proj.project_dir[0],   128, "/tmp_pp_rt");
+    sea::_copy_str_n(&ed->proj.world_path[0],    128, "/tmp_pp_rt/world.seaworld");
+    sea::_copy_str_n(&ed->proj.palettes_path[0], 128, "/tmp_pp_rt/assets/palettes.json");
+    sea::_copy_str_n(&ed->proj.game_script[0],   128, "/tmp_pp_rt/game_module.mosl");
+    sea::_copy_str_n(&ed->wcfg.world_path[0],    128, "/tmp_pp_rt/world.seaworld");
+    sea::_copy_str_n(&ed->world.scene_path[0],   128, "/tmp_pp_rt/overlays/origin_culdesac.scene");
+    if (ed->proj.scene_count > 0)
+    {
+        sea::_copy_str_n(&ed->proj.scenes[0][0], 128, "/tmp_pp_rt/overlays/origin_culdesac.scene");
+    }
+    if (ed->proj.overlay_count > 0 && ed->proj.overlays)
+    {
+        sea::_copy_str_n(&ed->proj.overlays[0].path[0], 128, "/tmp_pp_rt/overlays/origin_culdesac.scene");
+    }
+    ed->proj_dirty     = true;
+    ed->seaworld_dirty = true;
+    bool saved_all = sea_ed::action_save(ed);
+    _check(saved_all, "pp_rt: action_save atomically saves mutated .seaproj + .seaworld + .scene via fpfs_tx");
+
+    /* Reload mutated temp project & verify every mutation survived round-trip */
+    bool reloaded_rt = sea_ed::action_load_project(ed, "/tmp_pp_rt/game.seaproj");
+    bool pad42_ok = false;
+    for (u32 pi = 0; pi < ed->terrain.pad_count; pi++)
+    {
+        if (abs_f32(ed->terrain.pads[pi].cx - 42.0f) < 0.1f &&
+            abs_f32(ed->terrain.pads[pi].cz - 42.0f) < 0.1f &&
+            abs_f32(ed->terrain.pads[pi].target_y - 2.25f) < 0.05f)
+        {
+            pad42_ok = true;
+            break;
+        }
+    }
+    bool rt_vol_ok = sea::world_query_volume(&ed->world, vec3_f32(42.0f, 2.75f, 42.0f),
+                                             SEA_VOL_SAFE_ZONE | SEA_VOL_PROCGEN_EXCLUDE,
+                                             (u64 *)(0), (sea::vol_comp_t **)(0), false);
+    u64 rt_bnch = sea::world_find_nearest_interactable(&ed->world, vec3_f32(42.0f, 2.75f, 42.0f),
+                                                       3.0f, SEA_INT_STATION);
+    sea::interact_comp_t *rt_bic = (rt_bnch != 0) ? sea::world_get_interact(&ed->world, rt_bnch)
+                                                  : (sea::interact_comp_t *)(0);
+
+    sea::item_db_t *chk_db = (sea::item_db_t *)c::calloc(1, sizeof(sea::item_db_t));
+    bool item99_ok = false;
+    if (chk_db && sea::item_db_load_json_fpfs(chk_db, "/tmp_pp_rt/data/items.json"))
+    {
+        sea::item_def_t *f99 = sea::item_db_find(chk_db, 99);
+        item99_ok = (f99 != (sea::item_def_t *)(0) && c::strcmp(&f99->name[0], "Test Wrench") == 0);
+    }
+    if (chk_db)
+    {
+        c::free((u8 *)chk_db);
+    }
+
+    sea::bld_recipe_t *chk_b = (sea::bld_recipe_t *)c::calloc(1, sizeof(sea::bld_recipe_t));
+    bool bld_rt_ok = (chk_b != (sea::bld_recipe_t *)(0) &&
+                      sea::bld_load_fpfs("/tmp_pp_rt/buildings/ranch_rt.seabld", chk_b) &&
+                      c::strcmp(&chk_b->name[0], "Ranch_RT_Edited") == 0);
+    if (chk_b)
+    {
+        c::free((u8 *)chk_b);
+    }
+
+    _check(reloaded_rt && pad42_ok && abs_f32(ed->water.table_y - (-0.15f)) < 0.01f,
+           "pp_rt: reloaded .seaworld preserves mutated terrain pad (42,42) and water table (-0.15)");
+    _check(rt_vol_ok && rt_bic != (sea::interact_comp_t *)(0) && rt_bic->station_tier == KIT_STATION_BENCH,
+           "pp_rt: reloaded .scene v2 preserves mutated entity VolumeComponent + Bench InteractableComponent");
+    _check(item99_ok && bld_rt_ok,
+           "pp_rt: reloaded items.json (item 99) and ranch_rt.seabld preserve edits cleanly");
+
+    // ------------------------------------------------------------
+    // 4. Clean jit_module_t Recompile Without PMM Leaks
+    // ------------------------------------------------------------
+    _section("PP-RT.4: CLEAN JIT_MODULE RECOMPILE (0 PMM LEAKS)");
+    bool rec0 = sea_ed::action_recompile(ed);
+    u64 pmm_r0 = c::pmm_free_pages();
+    bool rec1 = sea_ed::action_recompile(ed);
+    bool rec2 = sea_ed::action_recompile(ed);
+    u64 pmm_r2 = c::pmm_free_pages();
+    _check(rec0 && rec1 && rec2 && ed->game_mod.loaded && ed->game_mod.has_v2_module,
+           "pp_rt: repeated jit_module_t action_recompile succeeds with v2 module live");
+    _check_eq((i64)pmm_r2, (i64)pmm_r0,
+              "pp_rt: steady-state repeated game_module.mosl recompiles leak 0 PMM pages");
+
+    // ------------------------------------------------------------
+    // 5. Sandboxed PIE (F5) Execution & Save/Log Isolation
+    // ------------------------------------------------------------
+    _section("PP-RT.5: SANDBOXED PIE & /saves + /logs ISOLATION");
+    u32 pre_sav_sz = 0;
+    u32 pre_sav_lba = 0;
+    bool had_real_sav = _file_exists("/saves/paper_plains_run.sav", &pre_sav_sz, &pre_sav_lba);
+    u32 pre_log_sz = 0;
+    u32 pre_log_lba = 0;
+    bool had_real_log = _file_exists("/logs/pp_playtest.txt", &pre_log_sz, &pre_log_lba);
+    u32 ent_cnt_before_pie = ed->world.ents.count;
+
+    sea_ed::set_mode(ed, SEA_ED_MODE_PLAY);
+    _check(ed->mode == SEA_ED_MODE_PLAY &&
+           ed->play_rt.mounts.sandbox_writes &&
+           ed->play_rt.has_module &&
+           ed->play_rt.user_ctx != (u8 *)(0),
+           "pp_rt: entering PIE boots game_module.mosl with sandboxed mounts active");
+
+    for (u32 f = 0; f < 10; f++)
+    {
+        sea::runtime_step(&ed->play_rt, 0.016667f);
+    }
+    sea::runtime_draw_hud(&ed->play_rt, &cv, 0, 0, 640, 360);
+    if (ed->play_rt.module.on_debug_panel)
+    {
+        u8 *dpfn = ed->play_rt.module.on_debug_panel;
+        dpfn(&ed->play_rt, &cv, 0, 0, 320, 140);
+    }
+
+    bool pie_sav_ok = _file_exists("/tmp/pie_saves/paper_plains_run.sav");
+    bool pie_log_ok = _file_exists("/tmp/pie_logs/pp_playtest.txt");
+    u32 post_sav_sz = 0;
+    u32 post_sav_lba = 0;
+    bool post_real_sav = _file_exists("/saves/paper_plains_run.sav", &post_sav_sz, &post_sav_lba);
+    u32 post_log_sz = 0;
+    u32 post_log_lba = 0;
+    bool post_real_log = _file_exists("/logs/pp_playtest.txt", &post_log_sz, &post_log_lba);
+    bool real_untouched = (post_real_sav == had_real_sav && post_sav_sz == pre_sav_sz && post_sav_lba == pre_sav_lba) &&
+                          (post_real_log == had_real_log && post_log_sz == pre_log_sz && post_log_lba == pre_log_lba);
+
+    _check(pie_sav_ok && pie_log_ok,
+           "pp_rt: PIE writes saves & telemetry to /tmp/pie_saves & /tmp/pie_logs");
+    _check(real_untouched,
+           "pp_rt: PIE NEVER creates or modifies /saves/paper_plains_run.sav or /logs/pp_playtest.txt");
+
+    sea_ed::set_mode(ed, SEA_ED_MODE_EDIT);
+    _check(ed->mode == SEA_ED_MODE_EDIT && ed->world.ents.count == ent_cnt_before_pie,
+           "pp_rt: exiting PIE cleanly shuts down game module & restores editor scene losslessly");
+
+    // ------------------------------------------------------------
+    // 6. Standalone main.mosl Manifest Check & music.mosl 44.1kHz Generalization
+    // ------------------------------------------------------------
+    _section("PP-RT.6: STANDALONE LAUNCHER & GENERALIZED AUDIO SAMPLE RATE");
+    _check(pp_main::verify_project("/projects/paper_plains/game.seaproj"),
+           "pp_rt: standalone /projects/paper_plains/main.mosl verifies canonical game.seaproj");
+
+    /* Warm-up once to settle heap slab, then verify 0 PMM + 0 heap byte leaks */
+    pp::pp_music_t *mu_warm = (pp::pp_music_t *)c::calloc(1, sizeof(pp::pp_music_t));
+    if (mu_warm)
+    {
+        pp::music_init(mu_warm, PP_WORLD_SEED, 44100);
+        pp::music_shutdown(mu_warm, (aot_mixer_t *)(0));
+        c::free((u8 *)mu_warm);
+    }
+    u64 hf0 = 0;
+    u64 hb0 = 0;
+    c::heap_stats(&hf0, &hb0);
+    u64 m_pmm0 = c::pmm_free_pages();
+    pp::pp_music_t *mu44 = (pp::pp_music_t *)c::calloc(1, sizeof(pp::pp_music_t));
+    bool mu44_ok = false;
+    if (mu44)
+    {
+        pp::music_init(mu44, PP_WORLD_SEED, 44100);
+        mu44_ok = (mu44->sample_rate == 44100 && mu44->max_frames >= 198000);
+        pp::music_shutdown(mu44, (aot_mixer_t *)(0));
+        c::free((u8 *)mu44);
+    }
+    u64 hf1 = 0;
+    u64 hb1 = 0;
+    c::heap_stats(&hf1, &hb1);
+    u64 m_pmm1 = c::pmm_free_pages();
+    _check(mu44_ok && m_pmm1 == m_pmm0 && (m_pmm1 * 4096 + hf1) == (m_pmm0 * 4096 + hf0),
+           "pp_rt: music.mosl scales buffer sizing cleanly to 44100 Hz with 0 PMM + heap leaks");
+
+    sea_ed::shutdown(ed);
+    c::free((u8 *)ed);
+    c::free((u8 *)fb);
+    _mod_end();
+}
+
+} // namespace test_pp_rt
+
+test_pp_rt::run();

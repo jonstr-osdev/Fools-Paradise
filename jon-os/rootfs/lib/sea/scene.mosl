@@ -27,7 +27,7 @@
 #include "/lib/sea/telemetry.mosl"
 #include "/lib/aot/assets.mosl"
 
-#define SEA_MAX_ENTITIES    512
+#define SEA_MAX_ENTITIES    1024
 #define SEA_ENT_NAME_MAX    32
 #define SEA_SCENE_PATH_MAX  128
 #define SEA_ENT_MAX_KV      8
@@ -131,8 +131,13 @@ struct entity_t {
     f32         skel_speed;
     u8          skel_playing;
     u8          skel_loop;
-    u16         _skel_pad;
+    u8          skel_prev_loop;
+    u8          _skel_pad;
     u32         pose_slot;
+    u32         skel_prev_clip;
+    f32         skel_prev_time;
+    f32         skel_blend_t;
+    f32         skel_blend_dur;
 };
 
 struct world_t {
@@ -456,8 +461,13 @@ void _entity_init_defaults(world_t *w, entity_t *e, u8 *default_prefix)
     e->skel_speed        = 1.0f;
     e->skel_playing      = 0;
     e->skel_loop         = 1;
+    e->skel_prev_loop    = 1;
     e->_skel_pad         = 0;
     e->pose_slot         = SEA_POSE_SLOT_NONE;
+    e->skel_prev_clip    = 0;
+    e->skel_prev_time    = 0.0f;
+    e->skel_blend_t      = 0.0f;
+    e->skel_blend_dur    = 0.0f;
 
     u32 ser = w ? (++w->next_serial) : 1;
     c::snprintf(&e->name[0], SEA_ENT_NAME_MAX, "%s_%u",
@@ -611,16 +621,52 @@ pose_t *world_get_entity_pose(world_t *w, entity_t *e)
     return w->pose_slots[e->pose_slot];
 }
 
-//# Configure skeletal playback parameters on a POD entity_t.
+//# Configure skeletal playback parameters on a POD entity_t (immediate switch, clears active blend).
 void entity_set_skel_anim(entity_t *e, u32 clip_idx, f32 speed = 1.0f, bool playing = true, bool loop = true)
 {
     if (!e)
     {
         return;
     }
+    e->skel_clip_idx  = clip_idx;
+    e->skel_speed     = speed;
+    e->skel_playing   = playing ? 1 : 0;
+    e->skel_loop      = loop ? 1 : 0;
+    e->skel_blend_t   = 0.0f;
+    e->skel_blend_dur = 0.0f;
+}
+
+//# Smoothly transition an entity to clip_idx with optional TRS/SLERP crossfade blending over blend_sec.
+void entity_play_skel_clip(entity_t *e, u32 clip_idx, f32 speed = 1.0f,
+                           bool loop = true, f32 blend_sec = 0.12f, bool restart = false)
+{
+    if (!e)
+    {
+        return;
+    }
+    if (e->skel_playing != 0 && e->skel_clip_idx == clip_idx && !restart)
+    {
+        e->skel_speed = speed;
+        e->skel_loop  = loop ? 1 : 0;
+        return;
+    }
+    if (e->skel_playing != 0 && blend_sec > 0.001f)
+    {
+        e->skel_prev_clip = e->skel_clip_idx;
+        e->skel_prev_time = e->skel_time;
+        e->skel_prev_loop = e->skel_loop;
+        e->skel_blend_t   = 0.0f;
+        e->skel_blend_dur = blend_sec;
+    }
+    else
+    {
+        e->skel_blend_t   = 0.0f;
+        e->skel_blend_dur = 0.0f;
+    }
     e->skel_clip_idx = clip_idx;
+    e->skel_time     = 0.0f;
     e->skel_speed    = speed;
-    e->skel_playing  = playing ? 1 : 0;
+    e->skel_playing  = 1;
     e->skel_loop     = loop ? 1 : 0;
 }
 
@@ -658,7 +704,17 @@ pose_t *_world_eval_entity_pose(world_t *w, entity_t *e, mesh_t *mesh)
         return (pose_t *)(0);
     }
     anim_clip_t *clip = mesh_get_clip(mesh, e->skel_clip_idx);
-    skel_eval_clip(sk, clip, e->skel_time, e->skel_loop != 0, pose);
+    if (e->skel_blend_dur > 1.0e-5f)
+    {
+        anim_clip_t *prev = mesh_get_clip(mesh, e->skel_prev_clip);
+        f32 alp = clamp_f32(e->skel_blend_t / e->skel_blend_dur, 0.0f, 1.0f);
+        skel_eval_clip_blend(sk, prev, e->skel_prev_time, e->skel_prev_loop != 0,
+                             clip, e->skel_time, e->skel_loop != 0, alp, pose);
+    }
+    else
+    {
+        skel_eval_clip(sk, clip, e->skel_time, e->skel_loop != 0, pose);
+    }
     return pose;
 }
 
@@ -684,6 +740,16 @@ void skel_tick_world(world_t *w, f32 dt)
         if (e->skel_playing != 0)
         {
             e->skel_time = e->skel_time + dt * e->skel_speed;
+            if (e->skel_blend_dur > 1.0e-5f)
+            {
+                e->skel_prev_time = e->skel_prev_time + dt * e->skel_speed;
+                e->skel_blend_t   = e->skel_blend_t + dt;
+                if (e->skel_blend_t >= e->skel_blend_dur)
+                {
+                    e->skel_blend_t   = 0.0f;
+                    e->skel_blend_dur = 0.0f;
+                }
+            }
         }
         _world_eval_entity_pose(w, e, mesh);
     }

@@ -10,8 +10,9 @@
 
 #include "/lib/c/all.mosl"
 
-// Gen9 EU Opcodes (DW0 bits [6:0])
-#define EU_OP_NOP       0x00
+// Gen9 EU Opcodes (DW0 bits [6:0], Mesa brw_eu_defines.h / Skylake PRM Vol 7)
+#define EU_OP_ILLEGAL   0x00
+#define EU_OP_NOP       0x7E
 #define EU_OP_MOV       0x01
 #define EU_OP_SEL       0x02
 #define EU_OP_NOT       0x04
@@ -99,7 +100,8 @@
 #define EU_MATH_RSQ     5
 #define EU_MATH_SIN     6
 #define EU_MATH_COS     7
-#define EU_MATH_POW     9
+#define EU_MATH_FDIV    9
+#define EU_MATH_POW     10
 
 // Gen9 Shared Function IDs (DW0 bits [27:24] when opcode == SEND/SENDC)
 #define EU_SFID_SAMPLER     2
@@ -345,7 +347,8 @@ void emit_alu2(prog_t *p, u8 opcode, u8 exec_size, reg_t dst, reg_t src0, reg_t 
         }
         else if (opcode != EU_OP_MOV && opcode != EU_OP_NOT &&
                  opcode != EU_OP_FRC && opcode != EU_OP_RNDD &&
-                 opcode != EU_OP_NOP)
+                 opcode != EU_OP_NOP &&
+                 !(opcode == EU_OP_MATH && cond_mod != EU_MATH_POW && cond_mod != EU_MATH_FDIV))
         {
             dw2 = dw2 | (((u32)(src1.file & 0x03)) << 25)
                       | (((u32)(src1.type & 0x0F)) << 27);
@@ -364,10 +367,10 @@ void emit_alu2(prog_t *p, u8 opcode, u8 exec_size, reg_t dst, reg_t src0, reg_t 
 
 // ---- High-Level Instruction Helpers ----
 
-//# Emit NOP (128-bit zero instruction).
+//# Emit NOP (Gen9 BRW_OPCODE_NOP = 0x7E; opcode 0x00 is ILLEGAL on Gen9!).
 void nop(prog_t *p)
 {
-    _emit_raw(p, 0, 0, 0, 0);
+    _emit_raw(p, EU_OP_NOP, 0, 0, 0);
 }
 
 //# Emit MOV dst, src0.
@@ -633,18 +636,28 @@ void emit_send(prog_t *p, bool is_sendc, u8 exec_size, u8 sfid,
 }
 
 //# Emit Gen9 SIMD8 URB Write (VS thread output + optional EOT termination).
+//# Gen9 PRM Vol 7 / Mesa brw_eu_validate.c: SEND with EOT=1 MUST source from r112..r127!
 void send_urb_write(prog_t *p, u8 payload_grf, u8 msg_len, u8 global_offset, bool eot)
 {
+    u8 src_grf = payload_grf;
+    if (eot && src_grf < 112)
+    {
+        for (u8 i = 0; i < msg_len && (u32)(112 + i) < 128; i++)
+        {
+            mov(p, EU_EXEC_8, grf((u8)(112 + i), EU_TYPE_UD), grf((u8)(payload_grf + i), EU_TYPE_UD), true);
+        }
+        src_grf = 112;
+    }
     u32 desc = (u32)EU_URB_MSG_SIMD8_WR
              | (((u32)(global_offset & 0x3F)) << 4)
-             | (1 << 19)                        // Header present (r0 URB handles)
+             | (1 << 19)                        // Header present (r1 URB handles)
              | (((u32)(msg_len & 0x0F)) << 25); // mlen
     if (eot)
     {
         desc = desc | EU_SEND_EOT_BIT;
     }
     emit_send(p, false, EU_EXEC_8, EU_SFID_URB,
-              reg_null(EU_TYPE_UD), grf(payload_grf, EU_TYPE_UD), desc, true);
+              reg_null(EU_TYPE_UD), grf(src_grf, EU_TYPE_UD), desc, true);
 }
 
 //# Emit Gen9 SIMD8 Sampler 2D texture fetch (SFID_SAMPLER = 2, msg_type = 0x00).
@@ -713,8 +726,18 @@ void send_const_oword(prog_t *p, u8 dst_grf, u8 hdr_grf, u8 bti, u8 resp_grfs)
 }
 
 //# Emit Gen9 SIMD8 Single-Source Render Target Write (SFID_DP_RENDER = 5, SENDC + optional EOT).
+//# Gen9 PRM Vol 7 / Mesa brw_eu_validate.c: SEND/SENDC with EOT=1 MUST source from r112..r127!
 void send_rt_write(prog_t *p, u8 payload_grf, u8 msg_len, u8 bti, bool last_rt, bool eot)
 {
+    u8 src_grf = payload_grf;
+    if (eot && src_grf < 112)
+    {
+        for (u8 i = 0; i < msg_len && (u32)(112 + i) < 128; i++)
+        {
+            mov(p, EU_EXEC_8, grf((u8)(112 + i), EU_TYPE_F), grf((u8)(payload_grf + i), EU_TYPE_F), true);
+        }
+        src_grf = 112;
+    }
     u32 desc = ((u32)(bti & 0xFF))
              | (((u32)EU_RT_SUBTYPE_SIMD8) << 8)
              | (((u32)EU_RT_MSG_WRITE)     << 14)
@@ -728,7 +751,7 @@ void send_rt_write(prog_t *p, u8 payload_grf, u8 msg_len, u8 bti, bool last_rt, 
         desc = desc | EU_SEND_EOT_BIT;
     }
     emit_send(p, true, EU_EXEC_8, EU_SFID_DP_RENDER,
-              reg_null(EU_TYPE_UD), grf(payload_grf, EU_TYPE_F), desc, false);
+              reg_null(EU_TYPE_UD), grf(src_grf, EU_TYPE_F), desc, false);
 }
 
 // ---- Program Validator (Catches Bad GRFs / Missing EOT Before Bare Metal!) ----
@@ -757,6 +780,10 @@ bool validate(prog_t *p)
         u32 dw3  = p->dwords[base + 3];
 
         u32 op = dw0 & 0x7F;
+        if (op == EU_OP_ILLEGAL)
+        {
+            return false;
+        }
         if (op == EU_OP_NOP)
         {
             continue;
@@ -825,7 +852,7 @@ bool validate(prog_t *p)
             }
             if ((dw3 & EU_SEND_EOT_BIT) != 0)
             {
-                if (rlen != 0)
+                if (rlen != 0 || src0_reg < 112)
                 {
                     return false;
                 }

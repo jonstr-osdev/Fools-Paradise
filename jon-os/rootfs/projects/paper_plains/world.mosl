@@ -41,13 +41,40 @@
 #define PP_RIFT_X              -2420.0f
 #define PP_RIFT_Z              -2960.0f
 
-#define PP_MAX_LOOT_SPOTS      24
+#define PP_MAX_LOOT_SPOTS      40
 #define PP_MAX_CRATES          6
 #define PP_MAX_FLYERS          6
+#define PP_MAX_DOORS           24
+#define PP_MAX_DEPLOYABLES     16
 #define PP_BMX_DELTA_KEY       0x424D5801
 #define PP_LOOT_DELTA_KEY      0x4C4F4F54
 #define PP_TOWER_DELTA_KEY     0x544F5752
+#define PP_DOOR_DELTA_KEY      0x444F4F52
 #define PP_MAP_GRID_SZ         16
+
+/* Universal door styles & lock states */
+#define PP_DOOR_KIND_ENTRY     0
+#define PP_DOOR_KIND_INTERIOR  1
+#define PP_DOOR_KIND_SCREEN    2
+#define PP_DOOR_KIND_SECURITY  3
+
+#define PP_DOOR_LOCK_NONE      0
+#define PP_DOOR_LOCK_DEADBOLT  1
+#define PP_DOOR_LOCK_PADLOCK   2
+#define PP_DOOR_LOCK_WEDGE     3
+#define PP_DOOR_LOCK_PRY       4
+
+/* Constructible field deployables */
+#define PP_DEP_NONE            0
+#define PP_DEP_SAWHORSE        1
+#define PP_DEP_GLASS_TRAP      2
+#define PP_DEP_SLEEP_BAG       3
+
+/* Suburban house architectural styles */
+#define PP_ARCH_COLONIAL       0
+#define PP_ARCH_RANCH          1
+#define PP_ARCH_BUNGALOW       2
+#define PP_ARCH_RANSACKED      3
 
 namespace pp
 {
@@ -56,14 +83,61 @@ struct pp_loot_spot_t
 {
     u8         active;
     u8         looted;
-    u8         locked;    /* requires PRY_TOOL (crowbar) */
-    u8         kind;      /* 0=kitchen/house, 1=garage, 2=car trunk, 3=overpass cache */
+    u8         locked;    /* requires PRY_TOOL (crowbar / fire axe) */
+    u8         kind;      /* 0..15 DayZ/GAMMA container loot tables */
     u8         loot_mask; /* bitmask of already-collected items for partial-loot safety */
-    u8         _pad[3];
+    u8         mesh_kind; /* visual V2 container mesh selector */
+    u8         _pad[2];
     u32        id;
     u64        ent_h;
     vec3_f32_t world_pos;
+    f32        yaw;
     u8         label[32];
+};
+
+struct pp_door_t
+{
+    u8         active;
+    u8         kind;        /* PP_DOOR_KIND_* */
+    u8         open;
+    u8         lock_kind;   /* PP_DOOR_LOCK_* */
+    u8         planks;      /* 0..3 nailed barricade boards across doorway */
+    u8         is_persistent; /* 1 for Origin House doors (not chunk-despawned) */
+    u8         _pad[2];
+    i32        chunk_cx;
+    i32        chunk_cz;
+    u32        door_id;
+    f32        hp;
+    f32        base_yaw;
+    f32        open_delta;  /* radians added to base_yaw when open */
+    f32        angle;
+    vec3_f32_t hinge_pos;   /* global world pos of X=0, Y=0 hinge pivot */
+    vec3_f32_t interact_pos;/* global world pos of door center for [E]/[B] */
+    u64        ent_h;
+    u64        lock_ent_h;
+    u64        plank_ent_h;
+};
+
+struct pp_deployable_t
+{
+    u8         active;
+    u8         kind;        /* PP_DEP_SAWHORSE / GLASS_TRAP / SLEEP_BAG */
+    u8         triggered;
+    u8         _pad;
+    f32        hp;
+    f32        yaw;
+    vec3_f32_t world_pos;
+    u64        ent_h;
+};
+
+struct pp_world_note_t
+{
+    u8         active;
+    u8         read;
+    u8         note_idx;    /* 0..PP_V2_NOTE_COUNT-1 */
+    u8         _pad;
+    vec3_f32_t world_pos;
+    u64        ent_h;
 };
 
 struct pp_crate_t
@@ -121,13 +195,23 @@ struct pp_world_t
     vec3_f32_t         observatory_pos;
     vec3_f32_t         rift_pos;
 
-    /* Interactive hinged 3D doors */
+    /* Interactive hinged 3D doors (doors[0]=Origin front, doors[1]=Origin bedroom, doors[2..23]=houses/landmarks) */
     u64                front_door_ent_h;
     bool               front_door_open;
     f32                front_door_angle;
     u64                bed_door_ent_h;
     bool               bed_door_open;
     f32                bed_door_angle;
+    pp_door_t          doors[PP_MAX_DOORS];
+    u32                door_count;
+
+    /* Constructible field barriers, broken-glass traps & deployable sleeping bags */
+    pp_deployable_t    deployables[PP_MAX_DEPLOYABLES];
+    u32                deploy_count;
+
+    /* All 12 V2 mature environmental notes placed at narrative locations */
+    pp_world_note_t    notes[PP_V2_NOTE_COUNT];
+    u32                notes_read_mask;
 
     /* Smashable wooden supply crates + live drifting cul-de-sac flyers */
     pp_crate_t         crates[PP_MAX_CRATES];
@@ -150,6 +234,7 @@ struct pp_world_t
     u8                 map_fog[PP_MAP_GRID_SZ * PP_MAP_GRID_SZ];
     u32                chunks_built;
     u32                houses_spawned;
+    u32                house_arch_counts[4];
     u32                prev_chunks;
     u32                prev_ints;
 };
@@ -240,7 +325,8 @@ void _ppw_spawn_streetlight(sea::world_t *w, sea::chunk_slot_t *slot, pp_assets_
     }
 }
 
-void _ppw_register_loot(pp_world_t *pw, u32 id, vec3_f32_t pos, u8 kind, bool locked, u8 *label)
+void _ppw_register_loot(pp_world_t *pw, u32 id, vec3_f32_t pos, u8 kind, bool locked, u8 *label,
+                        u8 mesh_kind = 0, f32 yaw = 0.0f)
 {
     if (!pw || pw->loot_count >= PP_MAX_LOOT_SPOTS)
     {
@@ -251,8 +337,10 @@ void _ppw_register_loot(pp_world_t *pw, u32 id, vec3_f32_t pos, u8 kind, bool lo
     ls->active    = 1;
     ls->locked    = locked ? 1 : 0;
     ls->kind      = kind;
+    ls->mesh_kind = mesh_kind;
     ls->id        = id;
     ls->world_pos = pos;
+    ls->yaw       = yaw;
     sea::_copy_str_n(&ls->label[0], 32, label);
 
     /* Sync persisted looted state (and partial-loot bitmask) from chunk_delta_store_t */
@@ -263,6 +351,387 @@ void _ppw_register_loot(pp_world_t *pw, u32 id, vec3_f32_t pos, u8 kind, bool lo
         ls->loot_mask = (u8)(delta.val_i & 0xFF);
     }
     pw->loot_count++;
+}
+
+u64 _ppw_door_mesh(pp_assets_t *pa, u8 kind)
+{
+    if (!pa)
+    {
+        return 0;
+    }
+    if (kind == PP_DOOR_KIND_INTERIOR)
+    {
+        return (pa->m_door_interior_v2 != 0) ? pa->m_door_interior_v2 : pa->m_door_inner;
+    }
+    if (kind == PP_DOOR_KIND_SCREEN)
+    {
+        return (pa->m_door_screen != 0) ? pa->m_door_screen : pa->m_door_front;
+    }
+    if (kind == PP_DOOR_KIND_SECURITY)
+    {
+        return (pa->m_door_security != 0) ? pa->m_door_security : pa->m_door_front;
+    }
+    return (pa->m_door_entry != 0) ? pa->m_door_entry : pa->m_door_front;
+}
+
+void _ppw_sync_door_attachments(pp_world_t *pw, sea::world_t *w, pp_door_t *d)
+{
+    if (!pw || !w || !pw->assets || !d || d->active == 0)
+    {
+        return;
+    }
+    pp_assets_t *pa = pw->assets;
+    vec3_f32_t lp = sea::chunks_global_to_local(&pw->cm, d->interact_pos);
+
+    /* Visual lock/wedge attachment */
+    if (d->lock_ent_h != 0 && sea::entity_valid(w, d->lock_ent_h))
+    {
+        sea::despawn(w, d->lock_ent_h);
+        d->lock_ent_h = 0;
+    }
+    if (d->open == 0 && (d->lock_kind == PP_DOOR_LOCK_DEADBOLT ||
+                         d->lock_kind == PP_DOOR_LOCK_PADLOCK ||
+                         d->lock_kind == PP_DOOR_LOCK_WEDGE))
+    {
+        u64 lmh = pa->m_lock_deadbolt;
+        vec3_f32_t lpos = vec3_f32(lp.x, lp.y + 0.05f, lp.z - 0.14f);
+        if (d->lock_kind == PP_DOOR_LOCK_PADLOCK)
+        {
+            lmh  = pa->m_lock_padlock;
+            lpos = vec3_f32(lp.x + 0.35f, lp.y, lp.z + 0.12f);
+        }
+        else if (d->lock_kind == PP_DOOR_LOCK_WEDGE)
+        {
+            lmh  = pa->m_barricade_wedge;
+            lpos = vec3_f32(lp.x, d->hinge_pos.y, lp.z - 0.35f);
+        }
+        if (lmh != 0)
+        {
+            d->lock_ent_h = sea::spawn_asset(w, lmh, 0, lpos,
+                                             vec3_f32(0.0f, d->base_yaw, 0.0f),
+                                             vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+        }
+    }
+
+    /* Visual door barricade plank attachment (switches to breached mesh when HP < 50) */
+    if (d->plank_ent_h != 0 && sea::entity_valid(w, d->plank_ent_h))
+    {
+        sea::despawn(w, d->plank_ent_h);
+        d->plank_ent_h = 0;
+    }
+    if (d->open == 0 && d->planks > 0)
+    {
+        u64 pmh = (d->hp < 50.0f && pa->m_barricade_breached != 0)
+                ? pa->m_barricade_breached : pa->m_barricade_plank;
+        if (pmh != 0)
+        {
+            d->plank_ent_h = sea::spawn_asset(w, pmh, 0,
+                                              vec3_f32(lp.x, lp.y + 0.12f, lp.z + 0.04f),
+                                              vec3_f32(0.0f, d->base_yaw, 0.06f),
+                                              vec3_f32(0.84f, 1.0f, 1.85f), 0xFFFFFFFF);
+        }
+    }
+}
+
+void _ppw_save_door_delta(pp_world_t *pw, pp_door_t *d)
+{
+    if (!pw || !d || d->active == 0)
+    {
+        return;
+    }
+    i64 packed = (i64)((u32)d->open | ((u32)d->lock_kind << 4) | ((u32)d->planks << 8));
+    sea::delta_store_set(&pw->cm.deltas, d->chunk_cx, d->chunk_cz, d->door_id,
+                         PP_DOOR_DELTA_KEY, packed, d->hp, 1);
+}
+
+i32 _ppw_register_door(pp_world_t *pw, sea::world_t *w, sea::chunk_slot_t *slot,
+                       i32 forced_idx, i32 cx, i32 cz, u32 door_id, u8 kind,
+                       vec3_f32_t hinge_gpos, vec3_f32_t interact_gpos,
+                       f32 base_yaw, f32 open_delta, vec3_f32_t scale,
+                       u8 default_lock, bool persistent)
+{
+    if (!pw || !w || !pw->assets)
+    {
+        return -1;
+    }
+    i32 idx = forced_idx;
+    if (idx < 0)
+    {
+        /* Recycle an inactive or chunk-unloaded neighbor door slot (slots 2..PP_MAX_DOORS-1) */
+        for (i32 i = 2; i < PP_MAX_DOORS; i++)
+        {
+            if (pw->doors[i].active == 0 ||
+                (pw->doors[i].is_persistent == 0 &&
+                 (pw->doors[i].ent_h == 0 || !sea::entity_valid(w, pw->doors[i].ent_h))))
+            {
+                if (pw->doors[i].lock_ent_h != 0 && sea::entity_valid(w, pw->doors[i].lock_ent_h))
+                {
+                    sea::despawn(w, pw->doors[i].lock_ent_h);
+                    pw->doors[i].lock_ent_h = 0;
+                }
+                if (pw->doors[i].plank_ent_h != 0 && sea::entity_valid(w, pw->doors[i].plank_ent_h))
+                {
+                    sea::despawn(w, pw->doors[i].plank_ent_h);
+                    pw->doors[i].plank_ent_h = 0;
+                }
+                idx = i;
+                break;
+            }
+        }
+    }
+    if (idx < 0 || idx >= PP_MAX_DOORS)
+    {
+        return -1;
+    }
+
+    pp_door_t *d = &pw->doors[idx];
+    c::memset((u8 *)d, 0, sizeof(pp_door_t));
+    d->active        = 1;
+    d->kind          = kind;
+    d->is_persistent = persistent ? 1 : 0;
+    d->chunk_cx      = cx;
+    d->chunk_cz      = cz;
+    d->door_id       = door_id;
+    d->lock_kind     = default_lock;
+    d->hp            = (default_lock == PP_DOOR_LOCK_PRY) ? 55.0f : 0.0f;
+    d->base_yaw      = base_yaw;
+    d->open_delta    = open_delta;
+    d->hinge_pos     = hinge_gpos;
+    d->interact_pos  = interact_gpos;
+
+    sea::chunk_delta_t rec;
+    if (sea::delta_store_get(&pw->cm.deltas, cx, cz, door_id, PP_DOOR_DELTA_KEY, &rec) && rec.flags != 0)
+    {
+        u32 p        = (u32)rec.val_i;
+        d->open      = (u8)(p & 0x0F);
+        d->lock_kind = (u8)((p >> 4) & 0x0F);
+        d->planks    = (u8)((p >> 8) & 0x0F);
+        d->hp        = rec.val_f;
+    }
+    d->angle = d->base_yaw + (d->open != 0 ? d->open_delta : 0.0f);
+
+    u64 mh = _ppw_door_mesh(pw->assets, kind);
+    vec3_f32_t lpos = sea::chunks_global_to_local(&pw->cm, hinge_gpos);
+    d->ent_h = _ppw_solid_prop(w, slot, mh, 0, lpos, vec3_f32(0.0f, d->angle, 0.0f), scale, 0xFFFFFFFF);
+    if (d->ent_h != 0 && sea::entity_valid(w, d->ent_h))
+    {
+        sea::entity_t *de = sea::entity_get(w, d->ent_h);
+        if (de)
+        {
+            de->col_layer = (d->open != 0) ? 0 : SEA_LAYER_WORLD;
+        }
+    }
+    _ppw_sync_door_attachments(pw, w, d);
+    if ((u32)(idx + 1) > pw->door_count)
+    {
+        pw->door_count = (u32)(idx + 1);
+    }
+    return idx;
+}
+
+//# Lock, padlock, wedge, or plank-barricade any hinged door in the world.
+bool world_fortify_door(pp_world_t *pw, sea::world_t *w, i32 idx, u8 lock_kind, bool add_plank,
+                        sea::audio3d_t *a3d = (sea::audio3d_t *)(0))
+{
+    if (!pw || !w || idx < 0 || idx >= PP_MAX_DOORS || pw->doors[idx].active == 0)
+    {
+        return false;
+    }
+    pp_door_t *d = &pw->doors[idx];
+    if (d->open != 0)
+    {
+        d->open = 0;
+        if (d->ent_h != 0 && sea::entity_valid(w, d->ent_h))
+        {
+            sea::entity_t *de = sea::entity_get(w, d->ent_h);
+            if (de)
+            {
+                de->col_layer = SEA_LAYER_WORLD;
+                sea::phys_sync_entity(&pw->pw, w, d->ent_h);
+            }
+        }
+    }
+    if (lock_kind != PP_DOOR_LOCK_NONE)
+    {
+        d->lock_kind = lock_kind;
+        if (lock_kind == PP_DOOR_LOCK_PADLOCK)
+        {
+            d->hp = max_f32(d->hp, 100.0f);
+        }
+        else if (lock_kind == PP_DOOR_LOCK_WEDGE)
+        {
+            d->hp = clamp_f32(d->hp + 60.0f, 60.0f, 100.0f);
+        }
+        else
+        {
+            d->hp = clamp_f32(d->hp + 45.0f, 45.0f, 100.0f);
+        }
+    }
+    if (add_plank && d->planks < 3)
+    {
+        d->planks++;
+        d->hp = clamp_f32(d->hp + 30.0f, 30.0f, 120.0f);
+    }
+    _ppw_sync_door_attachments(pw, w, d);
+    _ppw_save_door_delta(pw, d);
+    if (idx == 0)
+    {
+        pw->front_door_open = false;
+    }
+    if (a3d)
+    {
+        u8 *sn = (lock_kind == PP_DOOR_LOCK_PADLOCK) ? "sfx_padlock_snap"
+               : ((lock_kind == PP_DOOR_LOCK_DEADBOLT) ? "sfx_deadbolt_lock" : "sfx_barricade_place");
+        sea::audio3d_play_at_named(a3d, sn, d->interact_pos, 2.0f, 18.0f, 0.88f);
+    }
+    return true;
+}
+
+//# Deploy a Sawhorse Scrap Barrier, Broken-Glass Trap, or Sleeping Bag at gpos.
+i32 world_place_deployable(pp_world_t *pw, sea::world_t *w, u8 kind, vec3_f32_t gpos, f32 yaw,
+                           sea::audio3d_t *a3d = (sea::audio3d_t *)(0))
+{
+    if (!pw || !w || !pw->assets || kind == PP_DEP_NONE)
+    {
+        return -1;
+    }
+    i32 slot = -1;
+    for (i32 i = 0; i < PP_MAX_DEPLOYABLES; i++)
+    {
+        if (pw->deployables[i].active == 0)
+        {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0)
+    {
+        return -1;
+    }
+    pp_assets_t *pa = pw->assets;
+    u64 mh = pa->m_barrier_sawhorse;
+    f32 hp = 90.0f;
+    bool solid = true;
+    if (kind == PP_DEP_GLASS_TRAP)
+    {
+        mh = pa->m_trap_glass;
+        hp = 1.0f;
+        solid = false;
+    }
+    else if (kind == PP_DEP_SLEEP_BAG)
+    {
+        mh = pa->m_prop_sleeping_bag;
+        hp = 40.0f;
+        solid = false;
+    }
+    if (mh == 0)
+    {
+        return -1;
+    }
+
+    pp_deployable_t *dp = &pw->deployables[slot];
+    c::memset((u8 *)dp, 0, sizeof(pp_deployable_t));
+    dp->active    = 1;
+    dp->kind      = kind;
+    dp->hp        = hp;
+    dp->yaw       = yaw;
+    dp->world_pos = gpos;
+    vec3_f32_t lp = sea::chunks_global_to_local(&pw->cm, gpos);
+    if (solid)
+    {
+        dp->ent_h = _ppw_solid_prop(w, (sea::chunk_slot_t *)(0), mh, 0, lp,
+                                    vec3_f32(0.0f, yaw, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+        if (dp->ent_h != 0)
+        {
+            u32 eslot = (u32)(dp->ent_h & 0xFFFFFFFF);
+            if (eslot >= pw->pw.slot_cap)
+            {
+                sea::phys_sync_world(&pw->pw, w);
+            }
+            else
+            {
+                sea::phys_sync_entity(&pw->pw, w, dp->ent_h);
+            }
+            pw->nav_dirty = true;
+        }
+    }
+    else
+    {
+        dp->ent_h = sea::spawn_asset(w, mh, 0, lp, vec3_f32(0.0f, yaw, 0.0f),
+                                     vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+    }
+    if ((u32)(slot + 1) > pw->deploy_count)
+    {
+        pw->deploy_count = (u32)(slot + 1);
+    }
+    if (a3d)
+    {
+        u8 *sn = (kind == PP_DEP_GLASS_TRAP) ? "sfx_glass_trap_crunch" : "sfx_barricade_place";
+        sea::audio3d_play_at_named(a3d, sn, gpos, 2.0f, 18.0f, 0.85f);
+    }
+    return slot;
+}
+
+//# Score nearby door locks, barricades, and sawhorses around a field Sleeping Bag (0..100).
+i32 world_eval_field_shelter_score(pp_world_t *pw, vec3_f32_t gpos, bool light_on)
+{
+    if (!pw)
+    {
+        return 0;
+    }
+    i32 score = 15;
+    for (u32 i = 0; i < PP_MAX_DOORS; i++)
+    {
+        pp_door_t *d = &pw->doors[i];
+        if (d->active == 0)
+        {
+            continue;
+        }
+        f32 dx = d->interact_pos.x - gpos.x;
+        f32 dz = d->interact_pos.z - gpos.z;
+        if (dx * dx + dz * dz < 81.0f)
+        {
+            if (d->open == 0)
+            {
+                score = score + 18;
+            }
+            if (d->lock_kind == PP_DOOR_LOCK_PADLOCK)
+            {
+                score = score + 38;
+            }
+            else if (d->lock_kind == PP_DOOR_LOCK_WEDGE || d->lock_kind == PP_DOOR_LOCK_DEADBOLT)
+            {
+                score = score + 26;
+            }
+            score = score + (i32)d->planks * 12;
+        }
+    }
+    for (u32 i = 0; i < PP_MAX_DEPLOYABLES; i++)
+    {
+        pp_deployable_t *dp = &pw->deployables[i];
+        if (dp->active == 0)
+        {
+            continue;
+        }
+        f32 dx = dp->world_pos.x - gpos.x;
+        f32 dz = dp->world_pos.z - gpos.z;
+        if (dx * dx + dz * dz < 64.0f)
+        {
+            if (dp->kind == PP_DEP_SAWHORSE)
+            {
+                score = score + 22;
+            }
+            else if (dp->kind == PP_DEP_GLASS_TRAP && dp->triggered == 0)
+            {
+                score = score + 16;
+            }
+        }
+    }
+    if (light_on)
+    {
+        score = score - 18;
+    }
+    return (i32)clamp_i((i64)score, 0, 100);
 }
 
 /* ---- Exact Ground / Slab Elevation Helpers ---- */
@@ -365,21 +834,22 @@ void _ppw_spawn_two_story_house(sea::world_t *w, sea::chunk_slot_t *slot, pp_wor
     _ppw_box(w, slot, mc, ts, vec3_f32(bx,        by + 2.805f, bz + 4.0f), vec3_f32(2.0f, 0.71f, 0.3f), wall_col, true, true);
     if (is_origin_house)
     {
-        /* Framed front door casing + right sidelight filler so the 1.15m hinged red door seals cleanly */
+        /* Framed front door casing + right sidelight filler so the 1.10m V2 hinged entry door seals cleanly */
         _ppw_box(w, slot, mc, ts, vec3_f32(bx + 0.61f, by + 1.375f, bz + 4.0f), vec3_f32(0.78f, 2.15f, 0.28f), wall_col, true);
         _ppw_box(w, slot, mc, 0,  vec3_f32(bx - 0.99f, by + 1.375f, bz + 4.0f), vec3_f32(0.08f, 2.18f, 0.34f), 0xFFF5F0E4, false);
         _ppw_box(w, slot, mc, 0,  vec3_f32(bx + 0.21f, by + 1.375f, bz + 4.0f), vec3_f32(0.08f, 2.18f, 0.34f), 0xFFF5F0E4, false);
         _ppw_box(w, slot, mc, 0,  vec3_f32(bx - 0.39f, by + 2.47f,  bz + 4.0f), vec3_f32(1.28f, 0.08f, 0.34f), 0xFFF5F0E4, false);
 
-        /* Real framed window casings & mullions on front living-room & west kitchen windows */
-        u64 wf0 = sea::spawn_asset(w, pa->m_win_frame, 0, vec3_f32(bx - 2.6f, by + 1.80f, bz + 4.0f),
+        /* V2 framed intact windows on front living-room & west kitchen windows */
+        u64 wfm = (pa->m_win_intact != 0) ? pa->m_win_intact : pa->m_win_frame;
+        u64 wf0 = sea::spawn_asset(w, wfm, 0, vec3_f32(bx - 2.6f, by + 1.80f, bz + 4.0f),
                                    vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
         if (wf0 != 0 && slot)
         {
             sea::chunk_track_entity(slot, wf0);
         }
-        u64 wf1 = sea::spawn_asset(w, pa->m_win_frame, 0, vec3_f32(bx - 4.0f, by + 1.80f, bz),
-                                   vec3_f32(0.0f, HALF_PI_F32, 0.0f), vec3_f32(1.08f, 1.0f, 1.0f), 0xFFFFFFFF);
+        u64 wf1 = sea::spawn_asset(w, wfm, 0, vec3_f32(bx - 4.0f, by + 1.80f, bz),
+                                   vec3_f32(0.0f, HALF_PI_F32, 0.0f), vec3_f32(1.04f, 1.0f, 1.0f), 0xFFFFFFFF);
         if (wf1 != 0 && slot)
         {
             sea::chunk_track_entity(slot, wf1);
@@ -461,23 +931,45 @@ void _ppw_spawn_two_story_house(sea::world_t *w, sea::chunk_slot_t *slot, pp_wor
         _ppw_box(w, slot, mc, ts, vec3_f32(bx,        by + 4.87f, bz + 4.0f), vec3_f32(8.4f, 2.86f, 0.3f), wall_col, true, true);
     }
 
-    /* 2nd floor ceiling slab (Y[by+6.30..by+6.46]) + flush pitched roof pyramid + terracotta brick chimney */
+        /* 2nd floor ceiling slab (Y[by+6.30..by+6.46]) + V2 flush pitched gable roof + colonial porch */
     _ppw_box(w, slot, mc, ts, vec3_f32(bx, by + 6.38f, bz), vec3_f32(8.4f, 0.16f, 8.4f), 0xFFF5EFE0, true, true);
-    _ppw_box(w, slot, pa->m_pyr, pa->t_roof, vec3_f32(bx, by + 6.44f, bz), vec3_f32(9.4f, 2.6f, 9.4f), roof_col, false, true);
-    if (is_origin_house)
+    if (pa->m_roof_gable != 0)
     {
-        _ppw_box(w, slot, mc, 0, vec3_f32(bx - 2.6f, by + 7.75f, bz - 2.1f), vec3_f32(0.85f, 2.2f, 0.85f), 0xFFB86C58, false, true);
-        _ppw_box(w, slot, mc, 0, vec3_f32(bx - 2.6f, by + 8.90f, bz - 2.1f), vec3_f32(1.02f, 0.16f, 1.02f), 0xFFE6DED0, false, true);
+        u64 rfh = sea::spawn_asset(w, pa->m_roof_gable, 0, vec3_f32(bx, by + 6.44f, bz),
+                                   vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+        if (rfh != 0)
+        {
+            sea::entity_t *re = sea::entity_get(w, rfh);
+            re->flags = re->flags | SEA_ENT_CAST_SHADOW;
+            if (slot)
+            {
+                sea::chunk_track_entity(slot, rfh);
+            }
+        }
+    }
+    else
+    {
+        _ppw_box(w, slot, pa->m_pyr, pa->t_roof, vec3_f32(bx, by + 6.44f, bz), vec3_f32(9.4f, 2.6f, 9.4f), roof_col, false, true);
     }
 
-    /* Porch overhang + white columns + warm porch lamp + indoor ceiling lights + grounded mailbox (Y=by) */
-    _ppw_box(w, slot, mc, pa->t_roof, vec3_f32(bx, by + 2.95f, bz + 5.05f), vec3_f32(3.6f, 0.18f, 1.9f), roof_col, false, true);
-    if (is_origin_house)
+    /* V2 Colonial Porch canopy & columns (flush at Y=by, Z=bz+5.10) + warm porch lamp */
+    if (is_origin_house && pa->m_porch_colonial != 0)
     {
-        _ppw_box(w, slot, mc, 0, vec3_f32(bx - 1.56f, by + 1.52f, bz + 5.75f), vec3_f32(0.18f, 2.72f, 0.18f), 0xFFF6F2E8, true, true);
-        _ppw_box(w, slot, mc, 0, vec3_f32(bx + 1.56f, by + 1.52f, bz + 5.75f), vec3_f32(0.18f, 2.72f, 0.18f), 0xFFF6F2E8, true, true);
-        _ppw_box(w, slot, mc, 0, vec3_f32(bx - 1.56f, by + 0.92f, bz + 4.90f), vec3_f32(0.10f, 0.12f, 1.60f), 0xFFF6F2E8, false);
-        _ppw_box(w, slot, mc, 0, vec3_f32(bx + 1.56f, by + 0.92f, bz + 4.90f), vec3_f32(0.10f, 0.12f, 1.60f), 0xFFF6F2E8, false);
+        u64 pch = sea::spawn_asset(w, pa->m_porch_colonial, 0, vec3_f32(bx, by, bz + 5.10f),
+                                   vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+        if (pch != 0)
+        {
+            sea::entity_t *pe = sea::entity_get(w, pch);
+            pe->flags = pe->flags | SEA_ENT_CAST_SHADOW;
+            if (slot)
+            {
+                sea::chunk_track_entity(slot, pch);
+            }
+        }
+    }
+    else
+    {
+        _ppw_box(w, slot, mc, pa->t_roof, vec3_f32(bx, by + 2.95f, bz + 5.05f), vec3_f32(3.6f, 0.18f, 1.9f), roof_col, false, true);
     }
     u64 lmp = sea::spawn_asset(w, pa->m_porch_lamp, 0, vec3_f32(bx + 1.4f, by + 2.40f, bz + 4.55f),
                                vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(0.6f, 0.6f, 0.6f), 0xFFFFE599);
@@ -512,26 +1004,26 @@ void _ppw_spawn_two_story_house(sea::world_t *w, sea::chunk_slot_t *slot, pp_wor
     f32 mby = is_origin_house ? _ppw_culdesac_surface_y(pw, PP_ORIGIN_HOUSE_X - 5.2f, PP_ORIGIN_HOUSE_Z + 6.8f) : by;
     _ppw_solid_prop(w, slot, pa->m_mailbox, 0, vec3_f32(bx - 5.2f, mby, bz + 6.8f),
                     vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(0.95f, 0.95f, 0.95f), 0xFFFFFFFF);
-    if (!is_origin_house)
-    {
-        /* Abandoned neighbor houses feature pre-boarded Astra 3-plank window barricades */
-        u64 np_h = sea::spawn_asset(w, pa->m_planks3, pa->t_wood,
-                                    vec3_f32(bx - 2.2f, by + 1.85f, bz + 4.18f),
-                                    vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
-        if (np_h != 0)
-        {
-            sea::chunk_track_entity(slot, np_h);
-        }
-    }
 
-    /* Attached side garage pad (open carport/workshop on east side x = +6.6) + driveway for Origin House */
+    /* Attached side garage pad (open carport/workshop on east side x = +6.6) + V2 ajar garage door + driveway */
     if (is_origin_house)
     {
         _ppw_box(w, slot, mc, pa->t_asphalt, vec3_f32(bx + 6.6f, by - 0.16f, bz), vec3_f32(4.8f, 0.80f, 7.6f), 0xFF9AA0A8, true);
         _ppw_box(w, slot, mc, pa->t_asphalt, vec3_f32(bx + 6.6f, by - 0.20f, bz + 7.2f), vec3_f32(4.6f, 0.50f, 6.8f), 0xFF8C929C, true);
         _ppw_box(w, slot, mc, ts,            vec3_f32(bx + 8.9f, by + 1.70f, bz), vec3_f32(0.3f, 3.1f, 7.6f), wall_col, true, true);
         _ppw_box(w, slot, mc, ts,            vec3_f32(bx + 6.6f, by + 1.70f, bz - 3.8f), vec3_f32(4.8f, 3.1f, 0.3f), wall_col, true, true);
-        _ppw_box(w, slot, mc, pa->t_roof,    vec3_f32(bx + 6.6f, by + 3.30f, bz), vec3_f32(5.2f, 0.25f, 8.0f), roof_col, false, true);
+        _ppw_box(w, slot, mc, pa->t_roof_cedar != 0 ? pa->t_roof_cedar : pa->t_roof,
+                 vec3_f32(bx + 6.6f, by + 3.30f, bz), vec3_f32(5.2f, 0.25f, 8.0f), 0xFFFFFFFF, false, true);
+        if (pa->m_garage_ajar != 0)
+        {
+            /* Open-roll clearance garage header decor (non-blocking so BMX rides straight out cleanly!) */
+            u64 gdh = sea::spawn_asset(w, pa->m_garage_ajar, 0, vec3_f32(bx + 6.6f, by + 1.75f, bz + 3.72f),
+                                       vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 0.58f, 1.0f), 0xFFFFFFFF);
+            if (gdh != 0 && slot)
+            {
+                sea::chunk_track_entity(slot, gdh);
+            }
+        }
 
         /* Graduation Banner on bedroom wall (subtle Boy/Girl accent tint) */
         u32 ban_col = (pw->gender == 1) ? 0xFFFFE4EC : 0xFFE4F2FF;
@@ -540,6 +1032,202 @@ void _ppw_spawn_two_story_house(sea::world_t *w, sea::chunk_slot_t *slot, pp_wor
     }
 
     pw->houses_spawned++;
+    pw->house_arch_counts[PP_ARCH_COLONIAL]++;
+}
+
+/* ---- 4 Distinct Enterable V2 Neighbor House Archetypes With Real Hinged Doors ---- */
+
+void _ppw_spawn_varied_house(sea::world_t *w, sea::chunk_slot_t *slot, pp_world_t *pw,
+                             vec3_f32_t base_local, u32 arch, i32 cx, i32 cz, vec3_f32_t orig)
+{
+    pp_assets_t *pa = pw->assets;
+    f32 bx = base_local.x;
+    f32 by = base_local.y;
+    f32 bz = base_local.z;
+    u64 mc = pa->m_cube;
+    u32 a = arch & 3;
+    u32 hseed = sea::hash_coord(PP_WORLD_SEED, cx, cz, 0x484F5555);
+
+    /* Choose distinct exterior siding, floor, roof, window & door style per archetype */
+    u64 wall_tex  = pa->t_siding_slate;
+    u64 flr_tex   = pa->t_wood;
+    u32 wall_col  = 0xFFFFFFFF;
+    f32 half_w    = 4.2f;
+    f32 half_d    = 4.0f;
+    bool two_story = false;
+    u8 door_kind  = PP_DOOR_KIND_ENTRY;
+    u8 lock_def   = ((hseed % 3) == 0) ? PP_DOOR_LOCK_PRY : PP_DOOR_LOCK_NONE;
+
+    if (a == PP_ARCH_COLONIAL)
+    {
+        wall_tex  = ((hseed & 1) == 0) ? pa->t_siding_slate : pa->t_siding_yellow;
+        flr_tex   = pa->t_wood;
+        half_w    = 4.2f;
+        half_d    = 4.0f;
+        two_story = true;
+        door_kind = PP_DOOR_KIND_ENTRY;
+    }
+    else if (a == PP_ARCH_RANCH)
+    {
+        wall_tex  = pa->t_brick;
+        flr_tex   = pa->t_floor_carpet;
+        half_w    = 4.8f;
+        half_d    = 3.5f;
+        two_story = false;
+        door_kind = PP_DOOR_KIND_ENTRY;
+    }
+    else if (a == PP_ARCH_BUNGALOW)
+    {
+        wall_tex  = pa->t_stucco;
+        flr_tex   = pa->t_floor_tile;
+        half_w    = 4.2f;
+        half_d    = 3.7f;
+        two_story = false;
+        door_kind = PP_DOOR_KIND_SCREEN;
+    }
+    else
+    {
+        /* PP_ARCH_RANSACKED */
+        wall_tex  = ((hseed & 1) == 0) ? pa->t_siding_mint : pa->t_wall_drywall;
+        flr_tex   = pa->t_wood;
+        wall_col  = 0xFFE6DED0;
+        half_w    = 4.2f;
+        half_d    = 4.0f;
+        two_story = false;
+        door_kind = PP_DOOR_KIND_ENTRY;
+        lock_def  = PP_DOOR_LOCK_NONE; /* ransacked lots stand breached/ajar */
+    }
+
+    f32 fw = half_w * 2.0f;
+    f32 fd = half_d * 2.0f;
+    f32 fz = bz + half_d;
+
+    /* 1. Foundation slab + front entry step (walkable from any terrain slope) */
+    _ppw_box(w, slot, mc, flr_tex, vec3_f32(bx, by - 0.15f, bz), vec3_f32(fw, 0.90f, fd), 0xFFFFFFFF, true);
+    _ppw_box(w, slot, mc, pa->t_concrete, vec3_f32(bx - 0.4f, by - 0.14f, fz + 0.85f), vec3_f32(3.2f, 0.60f, 1.50f), 0xFFD8D0BE, true);
+
+    /* 2. Ground-floor shell with real 1.15m framed doorway at x = [bx-0.96 .. bx+0.19] and front window */
+    f32 lw = half_w - 0.96f;
+    f32 rw = half_w - 0.19f;
+    _ppw_box(w, slot, mc, wall_tex, vec3_f32(bx - half_w + lw * 0.5f, by + 1.73f, fz), vec3_f32(lw, 2.86f, 0.28f), wall_col, true, true);
+    _ppw_box(w, slot, mc, wall_tex, vec3_f32(bx + 0.19f + rw * 0.5f,  by + 1.73f, fz), vec3_f32(rw, 2.86f, 0.28f), wall_col, true, true);
+    _ppw_box(w, slot, mc, wall_tex, vec3_f32(bx - 0.385f,             by + 2.82f, fz), vec3_f32(1.24f, 0.68f, 0.28f), wall_col, true, true);
+    _ppw_box(w, slot, mc, wall_tex, vec3_f32(bx,                      by + 1.73f, bz - half_d), vec3_f32(fw, 2.86f, 0.28f), wall_col, true, true);
+    _ppw_box(w, slot, mc, wall_tex, vec3_f32(bx - half_w,             by + 1.73f, bz), vec3_f32(0.28f, 2.86f, fd - 0.28f), wall_col, true, true);
+    _ppw_box(w, slot, mc, wall_tex, vec3_f32(bx + half_w,             by + 1.73f, bz), vec3_f32(0.28f, 2.86f, fd - 0.28f), wall_col, true, true);
+
+    /* Interior partition accent wall so every house has distinct room layout */
+    u64 int_tex = (a == PP_ARCH_RANCH) ? pa->t_wall_panel : ((a == PP_ARCH_BUNGALOW) ? pa->t_wall_wallpaper : pa->t_wall_drywall);
+    _ppw_box(w, slot, mc, int_tex, vec3_f32(bx + 1.4f, by + 1.73f, bz - 1.2f), vec3_f32(0.18f, 2.86f, fd * 0.52f), 0xFFFFFFFF, true);
+
+    /* 3. Real interactive hinged V2 entry door (pivots cleanly at X=0, Y=0!) */
+    vec3_f32_t hinge_g = vec3_f32(bx + orig.x - 0.96f, by + 0.30f, fz + orig.z);
+    vec3_f32_t ctr_g   = vec3_f32(bx + orig.x - 0.40f, by + 1.35f, fz + orig.z);
+    u32 did = (u32)(sea::hash_coord(PP_WORLD_SEED, cx, cz, 0x444F4F52) & 0xFFFF) + 10;
+    _ppw_register_door(pw, w, slot, -1, cx, cz, did, door_kind, hinge_g, ctr_g,
+                       0.0f, 1.48f, vec3_f32(1.04f, 0.98f, 1.0f), lock_def, false);
+
+    /* 4. Windows, 2nd story (Colonial), V2 Roof & Porch */
+    u64 wfm = (a == PP_ARCH_RANSACKED) ? pa->m_win_broken : pa->m_win_intact;
+    if (wfm != 0)
+    {
+        u64 w0 = sea::spawn_asset(w, wfm, 0, vec3_f32(bx - half_w + 1.55f, by + 1.80f, fz + 0.04f),
+                                  vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(0.95f, 0.95f, 1.0f), 0xFFFFFFFF);
+        if (w0 != 0 && slot) { sea::chunk_track_entity(slot, w0); }
+        u64 w1 = sea::spawn_asset(w, wfm, 0, vec3_f32(bx + half_w - 1.65f, by + 1.80f, fz + 0.04f),
+                                  vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(0.95f, 0.95f, 1.0f), 0xFFFFFFFF);
+        if (w1 != 0 && slot) { sea::chunk_track_entity(slot, w1); }
+    }
+
+    if (two_story)
+    {
+        _ppw_box(w, slot, mc, wall_tex, vec3_f32(bx,          by + 4.59f, fz),         vec3_f32(fw, 2.86f, 0.28f), wall_col, true, true);
+        _ppw_box(w, slot, mc, wall_tex, vec3_f32(bx,          by + 4.59f, bz - half_d), vec3_f32(fw, 2.86f, 0.28f), wall_col, true, true);
+        _ppw_box(w, slot, mc, wall_tex, vec3_f32(bx - half_w, by + 4.59f, bz),         vec3_f32(0.28f, 2.86f, fd - 0.28f), wall_col, true, true);
+        _ppw_box(w, slot, mc, wall_tex, vec3_f32(bx + half_w, by + 4.59f, bz),         vec3_f32(0.28f, 2.86f, fd - 0.28f), wall_col, true, true);
+        _ppw_box(w, slot, mc, wall_tex, vec3_f32(bx,          by + 3.22f, bz),         vec3_f32(fw, 0.22f, fd), 0xFFF2ECE0, true);
+        u64 rfh = sea::spawn_asset(w, pa->m_roof_gable, 0, vec3_f32(bx, by + 6.02f, bz),
+                                   vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+        if (rfh != 0)
+        {
+            sea::entity_t *re = sea::entity_get(w, rfh);
+            re->flags = re->flags | SEA_ENT_CAST_SHADOW;
+            if (slot) { sea::chunk_track_entity(slot, rfh); }
+        }
+        if (pa->m_porch_colonial != 0)
+        {
+            u64 pch = sea::spawn_asset(w, pa->m_porch_colonial, 0, vec3_f32(bx - 0.35f, by, fz + 1.10f),
+                                       vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(0.95f, 1.0f, 0.95f), 0xFFFFFFFF);
+            if (pch != 0 && slot) { sea::chunk_track_entity(slot, pch); }
+        }
+        if (pa->m_garage_closed != 0)
+        {
+            _ppw_solid_prop(w, slot, pa->m_garage_closed, 0, vec3_f32(bx + half_w + 2.2f, by, fz - 0.3f),
+                            vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+        }
+    }
+    else
+    {
+        _ppw_box(w, slot, mc, wall_tex, vec3_f32(bx, by + 3.22f, bz), vec3_f32(fw, 0.20f, fd), 0xFFF2ECE0, true);
+        u64 rmh = (a == PP_ARCH_RANCH && pa->m_roof_ranch != 0) ? pa->m_roof_ranch : pa->m_roof_gable;
+        vec3_f32_t rscl = (a == PP_ARCH_RANCH) ? vec3_f32(1.0f, 1.0f, 1.0f) : vec3_f32(0.96f, 0.85f, 0.92f);
+        u64 rfh = sea::spawn_asset(w, rmh, 0, vec3_f32(bx, by + 3.30f, bz),
+                                   vec3_f32(0.0f, 0.0f, 0.0f), rscl, 0xFFFFFFFF);
+        if (rfh != 0)
+        {
+            sea::entity_t *re = sea::entity_get(w, rfh);
+            re->flags = re->flags | SEA_ENT_CAST_SHADOW;
+            if (slot) { sea::chunk_track_entity(slot, rfh); }
+        }
+        u64 rtex = (a == PP_ARCH_BUNGALOW) ? pa->t_roof_tin : pa->t_roof_cedar;
+        _ppw_box(w, slot, mc, rtex, vec3_f32(bx - 0.4f, by + 2.95f, fz + 0.95f), vec3_f32(3.4f, 0.16f, 1.7f), 0xFFFFFFFF, false, true);
+    }
+
+    /* 5. Archetype-specific yard dressing: fences, horror decals, breached planks, trees */
+    if (a == PP_ARCH_RANSACKED)
+    {
+        _ppw_box(w, slot, mc, pa->t_decal_scratches, vec3_f32(bx + 1.0f, by + 1.4f, fz + 0.16f), vec3_f32(1.1f, 1.1f, 0.04f), 0xFFFFFFFF, false);
+        _ppw_box(w, slot, mc, pa->t_decal_chalk,     vec3_f32(bx - 2.3f, by + 1.3f, fz + 0.16f), vec3_f32(1.2f, 1.0f, 0.04f), 0xFFFFFFFF, false);
+        _ppw_box(w, slot, mc, pa->t_caution_tape,    vec3_f32(bx - 0.4f, by + 1.05f, fz + 1.55f), vec3_f32(2.6f, 0.16f, 0.04f), 0xFFFFFFFF, false);
+        if (pa->m_barricade_breached != 0)
+        {
+            u64 bp = sea::spawn_asset(w, pa->m_barricade_breached, 0, vec3_f32(bx - half_w + 1.55f, by + 1.80f, fz + 0.22f),
+                                      vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+            if (bp != 0 && slot) { sea::chunk_track_entity(slot, bp); }
+        }
+        if (pa->m_dead_tree != 0)
+        {
+            _ppw_solid_prop(w, slot, pa->m_dead_tree, 0, vec3_f32(bx - half_w - 2.8f, by, fz + 3.2f),
+                            vec3_f32(0.0f, (f32)(hseed & 7), 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF,
+                            vec3_f32(0.4f, 2.0f, 0.4f), vec3_f32(0.0f, 2.0f, 0.0f));
+        }
+    }
+    else
+    {
+        u64 fmh = (a == PP_ARCH_RANCH) ? pa->m_fence_chainlink : pa->m_fence_picket;
+        if (fmh != 0)
+        {
+            _ppw_solid_prop(w, slot, fmh, 0, vec3_f32(bx - half_w - 2.0f, by, fz + 1.2f),
+                            vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+            _ppw_solid_prop(w, slot, fmh, 0, vec3_f32(bx + half_w + 2.0f, by, fz + 1.2f),
+                            vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+        }
+    }
+
+    /* Warm porch lamp + mailbox */
+    u64 lmp = sea::spawn_asset(w, pa->m_porch_lamp, 0, vec3_f32(bx + 0.9f, by + 2.38f, fz + 0.50f),
+                               vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(0.6f, 0.6f, 0.6f), 0xFFFFE599);
+    if (lmp != 0)
+    {
+        sea::entity_t *le = sea::entity_get(w, lmp);
+        sea::entity_set_emissive(le, 1.0f, 0.80f, 0.42f, 2.6f);
+        if (slot) { sea::chunk_track_entity(slot, lmp); }
+    }
+    _ppw_solid_prop(w, slot, pa->m_mailbox, 0, vec3_f32(bx - half_w - 0.9f, by, fz + 2.6f),
+                    vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(0.95f, 0.95f, 0.95f), 0xFFFFFFFF);
+
+    pw->houses_spawned++;
+    pw->house_arch_counts[a]++;
 }
 
 /* ---- Biome Chunk & 35m Seamless Interior Callbacks ---- */
@@ -554,7 +1242,7 @@ void _ppw_on_spawn_interior(u8 *ctx_ptr, sea::interior_spawn_arg_t *arg)
     pp_assets_t *pa = pw->assets;
     vec3_f32_t ctr  = arg->local_center;
 
-    /* Downstairs kitchen: 90s cream fridge with Mom's yellow sticky note, linoleum mat, counter + mugs, and stove */
+    /* Downstairs kitchen: V2 cream fridge, linoleum mat, counter + mugs, and stove */
     u64 lin_h = sea::spawn_asset(arg->world, pa->m_cube, pa->t_linol,
                                  vec3_f32(ctr.x - 1.55f, ctr.y + 0.308f, ctr.z - 2.35f),
                                  vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(4.40f, 0.016f, 2.20f), 0xFFFFFFFF);
@@ -562,7 +1250,8 @@ void _ppw_on_spawn_interior(u8 *ctx_ptr, sea::interior_spawn_arg_t *arg)
     {
         sea::interior_track_prop(arg->vol, lin_h);
     }
-    u64 fr_h = _ppw_solid_prop(arg->world, (sea::chunk_slot_t *)(0), pa->m_fridge, 0,
+    u64 fr_m = (pa->m_prop_fridge_v2 != 0) ? pa->m_prop_fridge_v2 : pa->m_fridge;
+    u64 fr_h = _ppw_solid_prop(arg->world, (sea::chunk_slot_t *)(0), fr_m, 0,
                                vec3_f32(ctr.x - 3.35f, ctr.y + 0.30f, ctr.z - 2.95f),
                                vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
     sea::interior_track_prop(arg->vol, fr_h);
@@ -577,7 +1266,7 @@ void _ppw_on_spawn_interior(u8 *ctx_ptr, sea::interior_spawn_arg_t *arg)
                                vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
     sea::interior_track_prop(arg->vol, st_h);
 
-    /* Woven pastel living-room rug + cozy 90s sofa facing the CRT TV + oak bookshelf with grad cap */
+    /* Woven pastel living-room rug + V2 sofa facing the CRT TV + oak bookshelf */
     u64 rug1 = sea::spawn_asset(arg->world, pa->m_cube, 0,
                                 vec3_f32(ctr.x - 1.15f, ctr.y + 0.312f, ctr.z + 1.35f),
                                 vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(2.80f, 0.024f, 2.10f), 0xFFE6C8A8);
@@ -585,7 +1274,8 @@ void _ppw_on_spawn_interior(u8 *ctx_ptr, sea::interior_spawn_arg_t *arg)
     {
         sea::interior_track_prop(arg->vol, rug1);
     }
-    u64 sofa_h = _ppw_solid_prop(arg->world, (sea::chunk_slot_t *)(0), pa->m_sofa, 0,
+    u64 sf_m = (pa->m_prop_sofa_v2 != 0) ? pa->m_prop_sofa_v2 : pa->m_sofa;
+    u64 sofa_h = _ppw_solid_prop(arg->world, (sea::chunk_slot_t *)(0), sf_m, 0,
                                  vec3_f32(ctr.x + 0.55f, ctr.y + 0.30f, ctr.z + 1.35f),
                                  vec3_f32(0.0f, -HALF_PI_F32, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
     sea::interior_track_prop(arg->vol, sofa_h);
@@ -616,29 +1306,54 @@ void _ppw_on_spawn_interior(u8 *ctx_ptr, sea::interior_spawn_arg_t *arg)
         sea::interior_track_prop(arg->vol, tv_h);
     }
 
-    /* Upstairs bedroom: bed, nightstand + bedside lamp, warm rug, and study desk */
-    u64 rug2 = sea::spawn_asset(arg->world, pa->m_cube, 0,
-                                vec3_f32(ctr.x - 1.2f, ctr.y + 3.452f, ctr.z + 0.2f),
-                                vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(2.60f, 0.024f, 2.20f),
-                                (pw->gender == 1) ? 0xFFF2D4DC : 0xFFC6DCE8);
-    if (rug2 != 0)
+    /* Upstairs bedroom props ONLY in 2-story houses (building_kind == 1 Origin or 2 Colonial) */
+    if (arg->vol->building_kind == 1 || arg->vol->building_kind == 2)
     {
-        sea::interior_track_prop(arg->vol, rug2);
+        u64 rug2 = sea::spawn_asset(arg->world, pa->m_cube, 0,
+                                    vec3_f32(ctr.x - 1.2f, ctr.y + 3.452f, ctr.z + 0.2f),
+                                    vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(2.60f, 0.024f, 2.20f),
+                                    (pw->gender == 1) ? 0xFFF2D4DC : 0xFFC6DCE8);
+        if (rug2 != 0)
+        {
+            sea::interior_track_prop(arg->vol, rug2);
+        }
+        u64 bd_h = _ppw_solid_prop(arg->world, (sea::chunk_slot_t *)(0), pa->m_bed, 0,
+                                   vec3_f32(ctr.x - 2.2f, ctr.y + 3.44f, ctr.z - 2.0f),
+                                   vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+        sea::interior_track_prop(arg->vol, bd_h);
+
+        u64 ns_h = _ppw_solid_prop(arg->world, (sea::chunk_slot_t *)(0), pa->m_nightstand, 0,
+                                   vec3_f32(ctr.x - 3.45f, ctr.y + 3.44f, ctr.z - 2.35f),
+                                   vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+        sea::interior_track_prop(arg->vol, ns_h);
+
+        u64 dsk_h = _ppw_solid_prop(arg->world, (sea::chunk_slot_t *)(0), pa->m_cube, pa->t_wood,
+                                    vec3_f32(ctr.x - 2.8f, ctr.y + 3.82f, ctr.z + 1.8f),
+                                    vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.20f, 0.76f, 0.62f), 0xFFA47A52);
+        sea::interior_track_prop(arg->vol, dsk_h);
     }
-    u64 bd_h = _ppw_solid_prop(arg->world, (sea::chunk_slot_t *)(0), pa->m_bed, 0,
-                               vec3_f32(ctr.x - 2.2f, ctr.y + 3.44f, ctr.z - 2.0f),
-                               vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
-    sea::interior_track_prop(arg->vol, bd_h);
-
-    u64 ns_h = _ppw_solid_prop(arg->world, (sea::chunk_slot_t *)(0), pa->m_nightstand, 0,
-                               vec3_f32(ctr.x - 3.45f, ctr.y + 3.44f, ctr.z - 2.35f),
-                               vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
-    sea::interior_track_prop(arg->vol, ns_h);
-
-    u64 dsk_h = _ppw_solid_prop(arg->world, (sea::chunk_slot_t *)(0), pa->m_cube, pa->t_wood,
-                                vec3_f32(ctr.x - 2.8f, ctr.y + 3.82f, ctr.z + 1.8f),
-                                vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.20f, 0.76f, 0.62f), 0xFFA47A52);
-    sea::interior_track_prop(arg->vol, dsk_h);
+    else
+    {
+        /* 1-story Ranch / Bungalow / Ransacked ground-floor bed + V2 dresser + moving boxes */
+        u64 bd1 = _ppw_solid_prop(arg->world, (sea::chunk_slot_t *)(0), pa->m_bed, 0,
+                                  vec3_f32(ctr.x + 2.6f, ctr.y + 0.30f, ctr.z - 2.0f),
+                                  vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+        sea::interior_track_prop(arg->vol, bd1);
+        if (pa->m_loot_dresser != 0)
+        {
+            u64 dr1 = _ppw_solid_prop(arg->world, (sea::chunk_slot_t *)(0), pa->m_loot_dresser, 0,
+                                      vec3_f32(ctr.x + 2.8f, ctr.y + 0.30f, ctr.z + 1.8f),
+                                      vec3_f32(0.0f, -HALF_PI_F32, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+            sea::interior_track_prop(arg->vol, dr1);
+        }
+        if (pa->m_loot_moving_boxes != 0)
+        {
+            u64 mb1 = _ppw_solid_prop(arg->world, (sea::chunk_slot_t *)(0), pa->m_loot_moving_boxes, 0,
+                                      vec3_f32(ctr.x - 2.5f, ctr.y + 0.30f, ctr.z + 2.4f),
+                                      vec3_f32(0.0f, 0.4f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+            sea::interior_track_prop(arg->vol, mb1);
+        }
+    }
 
     /* Origin house garage workbench (full Astra #c colors + solid AABB) */
     if (arg->vol->building_kind == 1)
@@ -673,19 +1388,48 @@ void _ppw_on_spawn_chunk(u8 *ctx_ptr, sea::biome_chunk_arg_t *arg)
                                       vec3_f32(PP_ORIGIN_HOUSE_X, hy, PP_ORIGIN_HOUSE_Z),
                                       vec3_f32(8.0f, 4.0f, 6.0f), 0.0f);
 
-        /* Wooden suburban yard fences framing Origin House */
-        _ppw_box(arg->world, arg->slot, pa->m_cube, pa->t_wood,
-                 vec3_f32(hl.x - 6.8f, hl.y + 0.58f, hl.z - 0.5f), vec3_f32(0.18f, 1.16f, 11.0f), 0xFFD9C7A8, true, true);
-        _ppw_box(arg->world, arg->slot, pa->m_cube, pa->t_wood,
-                 vec3_f32(hl.x + 1.8f, hl.y + 0.58f, hl.z - 6.2f), vec3_f32(17.4f, 1.16f, 0.18f), 0xFFD9C7A8, true, true);
-        _ppw_box(arg->world, arg->slot, pa->m_cube, pa->t_wood,
-                 vec3_f32(hl.x + 10.4f, hl.y + 0.58f, hl.z - 0.5f), vec3_f32(0.18f, 1.16f, 11.0f), 0xFFD9C7A8, true, true);
+        /* V2 picket yard fences + utility poles + tall pines framing Origin House */
+        if (pa->m_fence_picket != 0)
+        {
+            for (i32 fi = 0; fi < 3; fi++)
+            {
+                _ppw_solid_prop(arg->world, arg->slot, pa->m_fence_picket, 0,
+                                vec3_f32(hl.x - 6.8f, hl.y, hl.z - 4.0f + (f32)fi * 3.3f),
+                                vec3_f32(0.0f, HALF_PI_F32, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+                _ppw_solid_prop(arg->world, arg->slot, pa->m_fence_picket, 0,
+                                vec3_f32(hl.x + 10.4f, hl.y, hl.z - 4.0f + (f32)fi * 3.3f),
+                                vec3_f32(0.0f, HALF_PI_F32, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+            }
+            for (i32 bi = 0; bi < 5; bi++)
+            {
+                _ppw_solid_prop(arg->world, arg->slot, pa->m_fence_picket, 0,
+                                vec3_f32(hl.x - 5.2f + (f32)bi * 3.4f, hl.y, hl.z - 6.2f),
+                                vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+            }
+        }
+        else
+        {
+            _ppw_box(arg->world, arg->slot, pa->m_cube, pa->t_wood,
+                     vec3_f32(hl.x - 6.8f, hl.y + 0.58f, hl.z - 0.5f), vec3_f32(0.18f, 1.16f, 11.0f), 0xFFD9C7A8, true, true);
+            _ppw_box(arg->world, arg->slot, pa->m_cube, pa->t_wood,
+                     vec3_f32(hl.x + 1.8f, hl.y + 0.58f, hl.z - 6.2f), vec3_f32(17.4f, 1.16f, 0.18f), 0xFFD9C7A8, true, true);
+            _ppw_box(arg->world, arg->slot, pa->m_cube, pa->t_wood,
+                     vec3_f32(hl.x + 10.4f, hl.y + 0.58f, hl.z - 0.5f), vec3_f32(0.18f, 1.16f, 11.0f), 0xFFD9C7A8, true, true);
+        }
 
-        /* Suburban streetlights lining the south curb outside the asphalt road lane */
+        /* Suburban streetlights + V2 utility pole lining the south curb */
         f32 sl0y = sea::terrain_height_at(&pw->ter, 4.0f, 30.3f);
         _ppw_spawn_streetlight(arg->world, arg->slot, pa, vec3_f32(4.0f - orig.x, sl0y, 30.3f - orig.z), false);
         f32 sl1y = sea::terrain_height_at(&pw->ter, 19.0f, 30.3f);
         _ppw_spawn_streetlight(arg->world, arg->slot, pa, vec3_f32(19.0f - orig.x, sl1y, 30.3f - orig.z), true);
+        if (pa->m_utility_pole != 0)
+        {
+            f32 upy = sea::terrain_height_at(&pw->ter, 29.0f, 30.3f);
+            _ppw_solid_prop(arg->world, arg->slot, pa->m_utility_pole, 0,
+                            vec3_f32(29.0f - orig.x, upy, 30.3f - orig.z),
+                            vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF,
+                            vec3_f32(0.28f, 2.5f, 0.28f), vec3_f32(0.0f, 2.5f, 0.0f));
+        }
 
         /* Grounded parked 90s cars with FULL Astra #c colors + solid AABB colliders + subtle paint sheen */
         f32 cy = sea::terrain_height_at(&pw->ter, -10.0f, 18.0f);
@@ -715,20 +1459,21 @@ void _ppw_on_spawn_chunk(u8 *ctx_ptr, sea::biome_chunk_arg_t *arg)
             sea::entity_set_pbr(sea::entity_get(arg->world, c2h), 0.40f, 0.35f, 1.0f, 1.0f);
         }
 
-        /* 4 grounded yard pine trees with solid trunk colliders */
+        /* 4 grounded yard pine trees (V2 tall pine silhouettes) with solid trunk colliders */
         f32 tx_a[4];
         f32 tz_a[4];
         tx_a[0] = 5.5f;  tz_a[0] = 10.0f;
         tx_a[1] = 28.5f; tz_a[1] = 11.5f;
         tx_a[2] = 6.0f;  tz_a[2] = 22.5f;
         tx_a[3] = 28.0f; tz_a[3] = 21.5f;
+        u64 tmh_yard = (pa->m_pine_tall != 0) ? pa->m_pine_tall : pa->m_tree;
         for (i32 ti = 0; ti < 4; ti++)
         {
             f32 ty = sea::terrain_height_at(&pw->ter, tx_a[ti], tz_a[ti]);
-            _ppw_solid_prop(arg->world, arg->slot, pa->m_tree, 0,
+            _ppw_solid_prop(arg->world, arg->slot, tmh_yard, 0,
                             vec3_f32(tx_a[ti] - orig.x, ty, tz_a[ti] - orig.z),
-                            vec3_f32(0.0f, (f32)ti * 1.1f, 0.0f), vec3_f32(1.05f, 1.05f, 1.05f), 0xFFFFFFFF,
-                            vec3_f32(0.32f, 1.4f, 0.32f), vec3_f32(0.0f, 1.4f, 0.0f));
+                            vec3_f32(0.0f, (f32)ti * 1.1f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF,
+                            vec3_f32(0.32f, 1.8f, 0.32f), vec3_f32(0.0f, 1.8f, 0.0f));
         }
 
         /* Cul-de-Sac Asphalt Road + Concrete Sidewalk Ribbon (3 terrain-hugging segments so grass never pokes through!) */
@@ -855,16 +1600,20 @@ void _ppw_on_spawn_chunk(u8 *ctx_ptr, sea::biome_chunk_arg_t *arg)
     {
         f32 ty = sea::terrain_height_at(&pw->ter, PP_RADIO_TOWER_X, PP_RADIO_TOWER_Z);
         vec3_f32_t tl = vec3_f32(PP_RADIO_TOWER_X - orig.x, ty, PP_RADIO_TOWER_Z - orig.z);
-        /* Tall red/white radio mast + beacon + breaker shack */
-        _ppw_box(arg->world, arg->slot, pa->m_cube, pa->t_concrete,
-                 vec3_f32(tl.x, tl.y + 11.0f, tl.z), vec3_f32(1.4f, 22.0f, 1.4f), 0xFFDE5244, true, true);
-        u64 bcap = _ppw_box(arg->world, arg->slot, pa->m_cube, pa->t_concrete,
-                            vec3_f32(tl.x, tl.y + 22.8f, tl.z), vec3_f32(1.0f, 1.2f, 1.0f), 0xFFFF3828, false, true);
-        if (bcap != 0)
+        /* V2 24m steel lattice radio tower truss + glowing aviation beacon */
+        if (pa->m_lm_radio_tower != 0)
         {
-            sea::entity_set_emissive(sea::entity_get(arg->world, bcap), 1.0f, 0.18f, 0.10f, 6.5f);
+            _ppw_solid_prop(arg->world, arg->slot, pa->m_lm_radio_tower, 0,
+                            vec3_f32(tl.x, tl.y, tl.z),
+                            vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF,
+                            vec3_f32(1.6f, 12.0f, 1.6f), vec3_f32(0.0f, 12.0f, 0.0f));
         }
-        /* Open-front concrete breaker shack sampled at shack footprint with skirt + <=0.30m entry steps */
+        else
+        {
+            _ppw_box(arg->world, arg->slot, pa->m_cube, pa->t_concrete,
+                     vec3_f32(tl.x, tl.y + 11.0f, tl.z), vec3_f32(1.4f, 22.0f, 1.4f), 0xFFDE5244, true, true);
+        }
+        /* Concrete breaker shack sampled at shack footprint with skirt + steps + V2 breaker & tape deck */
         f32 sy = _ppw_shack_y(&pw->ter);
         _ppw_box(arg->world, arg->slot, pa->m_cube, pa->t_concrete,
                  vec3_f32(tl.x + 5.0f, sy - 0.38f, tl.z + 2.0f), vec3_f32(4.6f, 1.24f, 4.2f), 0xFFDAD4C4, true, false);
@@ -878,10 +1627,22 @@ void _ppw_on_spawn_chunk(u8 *ctx_ptr, sea::biome_chunk_arg_t *arg)
                  vec3_f32(tl.x + 2.83f, sy + 1.69f, tl.z + 2.0f), vec3_f32(0.26f, 2.9f, 4.2f), 0xFFE2DCCB, true, true);
         _ppw_box(arg->world, arg->slot, pa->m_cube, pa->t_concrete,
                  vec3_f32(tl.x + 7.17f, sy + 1.69f, tl.z + 2.0f), vec3_f32(0.26f, 2.9f, 4.2f), 0xFFE2DCCB, true, true);
-        _ppw_box(arg->world, arg->slot, pa->m_cube, pa->t_roof,
-                 vec3_f32(tl.x + 5.0f, sy + 3.29f, tl.z + 2.0f), vec3_f32(5.2f, 0.3f, 4.8f), 0xFF6B5C54, false, true);
+        _ppw_box(arg->world, arg->slot, pa->m_cube, pa->t_roof_tin != 0 ? pa->t_roof_tin : pa->t_roof,
+                 vec3_f32(tl.x + 5.0f, sy + 3.29f, tl.z + 2.0f), vec3_f32(5.2f, 0.3f, 4.8f), 0xFFFFFFFF, false, true);
+        if (pa->m_lm_breaker != 0)
+        {
+            _ppw_solid_prop(arg->world, arg->slot, pa->m_lm_breaker, 0,
+                            vec3_f32(tl.x + 3.7f, sy + 0.24f, tl.z + 0.65f),
+                            vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+        }
+        if (pa->m_lm_tape_deck != 0)
+        {
+            _ppw_solid_prop(arg->world, arg->slot, pa->m_lm_tape_deck, 0,
+                            vec3_f32(tl.x + 6.1f, sy + 0.24f, tl.z + 0.70f),
+                            vec3_f32(0.0f, -0.35f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+        }
         u64 bcn = sea::spawn_asset(arg->world, pa->m_porch_lamp, 0,
-                                   vec3_f32(tl.x, tl.y + 23.5f, tl.z),
+                                   vec3_f32(tl.x, tl.y + 24.2f, tl.z),
                                    vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.2f, 1.2f, 1.2f), 0xFFFF4230);
         if (bcn != 0)
         {
@@ -898,23 +1659,42 @@ void _ppw_on_spawn_chunk(u8 *ctx_ptr, sea::biome_chunk_arg_t *arg)
     {
         f32 gy = _ppw_grad_hall_y(&pw->ter);
         vec3_f32_t gl = vec3_f32(PP_GRAD_HALL_X - orig.x, gy, PP_GRAD_HALL_Z - orig.z);
-        /* Elevated foundation floor (top = gy + 0.30) + walkable south entrance step + open hall shell */
-        _ppw_box(arg->world, arg->slot, pa->m_cube, pa->t_wood,
-                 vec3_f32(gl.x, gl.y - 0.40f, gl.z), vec3_f32(16.0f, 1.40f, 14.0f), 0xFFD9C49B, true);
+        u64 gft = (pa->t_floor_gym != 0) ? pa->t_floor_gym : pa->t_wood;
+        /* Elevated gym hardwood floor (top = gy + 0.30) + walkable south entrance step + open hall shell */
+        _ppw_box(arg->world, arg->slot, pa->m_cube, gft,
+                 vec3_f32(gl.x, gl.y - 0.40f, gl.z), vec3_f32(16.0f, 1.40f, 14.0f), 0xFFFFFFFF, true);
         _ppw_box(arg->world, arg->slot, pa->m_cube, pa->t_concrete,
                  vec3_f32(gl.x, gl.y - 0.55f, gl.z + 7.75f), vec3_f32(6.4f, 1.20f, 1.6f), 0xFFD8D0BE, true);
-        _ppw_box(arg->world, arg->slot, pa->m_cube, pa->t_concrete,
-                 vec3_f32(gl.x, gl.y + 3.00f, gl.z - 7.0f), vec3_f32(16.0f, 5.4f, 0.4f), 0xFFF2E8D4, true);
-        _ppw_box(arg->world, arg->slot, pa->m_cube, pa->t_concrete,
-                 vec3_f32(gl.x - 8.0f, gl.y + 3.00f, gl.z), vec3_f32(0.4f, 5.4f, 14.0f), 0xFFF2E8D4, true);
-        _ppw_box(arg->world, arg->slot, pa->m_cube, pa->t_concrete,
-                 vec3_f32(gl.x + 8.0f, gl.y + 3.00f, gl.z), vec3_f32(0.4f, 5.4f, 14.0f), 0xFFF2E8D4, true);
+        _ppw_box(arg->world, arg->slot, pa->m_cube, pa->t_brick != 0 ? pa->t_brick : pa->t_concrete,
+                 vec3_f32(gl.x, gl.y + 3.00f, gl.z - 7.0f), vec3_f32(16.0f, 5.4f, 0.4f), 0xFFFFFFFF, true);
+        _ppw_box(arg->world, arg->slot, pa->m_cube, pa->t_brick != 0 ? pa->t_brick : pa->t_concrete,
+                 vec3_f32(gl.x - 8.0f, gl.y + 3.00f, gl.z), vec3_f32(0.4f, 5.4f, 14.0f), 0xFFFFFFFF, true);
+        _ppw_box(arg->world, arg->slot, pa->m_cube, pa->t_brick != 0 ? pa->t_brick : pa->t_concrete,
+                 vec3_f32(gl.x + 8.0f, gl.y + 3.00f, gl.z), vec3_f32(0.4f, 5.4f, 14.0f), 0xFFFFFFFF, true);
         _ppw_box(arg->world, arg->slot, pa->m_cube, pa->t_roof,
                  vec3_f32(gl.x, gl.y + 5.85f, gl.z), vec3_f32(17.0f, 0.35f, 15.0f), 0xFF56687A, false);
         _ppw_box(arg->world, arg->slot, pa->m_cube, pa->t_grad_banner,
                  vec3_f32(gl.x, gl.y + 4.20f, gl.z - 6.6f), vec3_f32(8.0f, 1.5f, 0.12f), 0xFFFFF6DC, false);
-        _ppw_box(arg->world, arg->slot, pa->m_cube, pa->t_wood,
-                 vec3_f32(gl.x, gl.y + 0.90f, gl.z - 5.4f), vec3_f32(1.4f, 1.2f, 0.9f), 0xFF8A6542, true);
+        if (pa->m_lm_grad_podium != 0)
+        {
+            _ppw_solid_prop(arg->world, arg->slot, pa->m_lm_grad_podium, 0,
+                            vec3_f32(gl.x, gl.y + 0.30f, gl.z - 5.4f),
+                            vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+        }
+        else
+        {
+            _ppw_box(arg->world, arg->slot, pa->m_cube, pa->t_wood,
+                     vec3_f32(gl.x, gl.y + 0.90f, gl.z - 5.4f), vec3_f32(1.4f, 1.2f, 0.9f), 0xFF8A6542, true);
+        }
+        if (pa->m_lm_grad_chairs != 0)
+        {
+            _ppw_solid_prop(arg->world, arg->slot, pa->m_lm_grad_chairs, 0,
+                            vec3_f32(gl.x - 3.6f, gl.y + 0.30f, gl.z + 0.8f),
+                            vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+            _ppw_solid_prop(arg->world, arg->slot, pa->m_lm_grad_chairs, 0,
+                            vec3_f32(gl.x + 3.6f, gl.y + 0.30f, gl.z + 0.8f),
+                            vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+        }
         return;
     }
 
@@ -923,7 +1703,7 @@ void _ppw_on_spawn_chunk(u8 *ctx_ptr, sea::biome_chunk_arg_t *arg)
     {
         f32 qy = sea::terrain_height_at(&pw->ter, PP_OBSERVATORY_X, PP_OBSERVATORY_Z);
         vec3_f32_t ql = vec3_f32(PP_OBSERVATORY_X - orig.x, qy, PP_OBSERVATORY_Z - orig.z);
-        /* Stepped white concrete observatory plinth + walkable 5-step front stairs (<=0.38m risers) + split dome */
+        /* Stepped white concrete observatory plinth + walkable 5-step front stairs (<=0.38m risers) + V2 dome */
         _ppw_box(arg->world, arg->slot, pa->m_cube, pa->t_concrete,
                  vec3_f32(ql.x, ql.y + 1.0f, ql.z), vec3_f32(14.0f, 2.0f, 14.0f), 0xFFE6E0D0, true);
         for (i32 os = 0; os < 5; os++)
@@ -933,12 +1713,18 @@ void _ppw_on_spawn_chunk(u8 *ctx_ptr, sea::biome_chunk_arg_t *arg)
             _ppw_box(arg->world, arg->slot, pa->m_cube, pa->t_concrete,
                      vec3_f32(ql.x, ql.y + sh * 0.5f, sz), vec3_f32(3.6f, sh, 0.62f), 0xFFDCD5C5, true);
         }
-        _ppw_box(arg->world, arg->slot, pa->m_cube, pa->t_concrete,
-                 vec3_f32(ql.x - 3.2f, ql.y + 4.4f, ql.z), vec3_f32(5.2f, 5.0f, 9.0f), 0xFFF4EFE4, true);
-        _ppw_box(arg->world, arg->slot, pa->m_cube, pa->t_concrete,
-                 vec3_f32(ql.x + 3.2f, ql.y + 4.4f, ql.z), vec3_f32(5.2f, 5.0f, 9.0f), 0xFFF4EFE4, true);
-        _ppw_box(arg->world, arg->slot, pa->m_pyr, pa->t_concrete,
-                 vec3_f32(ql.x, ql.y + 6.90f, ql.z), vec3_f32(11.0f, 3.6f, 11.0f), 0xFFFFFFFF, false);
+        if (pa->m_lm_obs_dome != 0)
+        {
+            _ppw_solid_prop(arg->world, arg->slot, pa->m_lm_obs_dome, 0,
+                            vec3_f32(ql.x, ql.y + 2.0f, ql.z - 0.8f),
+                            vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF,
+                            vec3_f32(4.2f, 2.6f, 4.2f), vec3_f32(0.0f, 2.6f, 0.0f));
+        }
+        else
+        {
+            _ppw_box(arg->world, arg->slot, pa->m_pyr, pa->t_concrete,
+                     vec3_f32(ql.x, ql.y + 6.90f, ql.z), vec3_f32(11.0f, 3.6f, 11.0f), 0xFFFFFFFF, false);
+        }
         return;
     }
 
@@ -947,7 +1733,7 @@ void _ppw_on_spawn_chunk(u8 *ctx_ptr, sea::biome_chunk_arg_t *arg)
     {
         f32 ry = sea::terrain_height_at(&pw->ter, PP_RIFT_X, PP_RIFT_Z);
         vec3_f32_t rl = vec3_f32(PP_RIFT_X - orig.x, ry, PP_RIFT_Z - orig.z);
-        /* Ring of towering Lucid-Blocks violet-cream monoliths + central aperture console */
+        /* Ring of towering Lucid-Blocks violet-cream monoliths + V2 central rift altar console */
         for (i32 ri = 0; ri < 6; ri++)
         {
             f32 ang = (f32)ri * (TAU_F32 / 6.0f);
@@ -955,8 +1741,18 @@ void _ppw_on_spawn_chunk(u8 *ctx_ptr, sea::biome_chunk_arg_t *arg)
                      vec3_f32(rl.x + cos_f32(ang) * 11.0f, rl.y + 8.0f, rl.z + sin_f32(ang) * 11.0f),
                      vec3_f32(2.4f, 16.0f, 2.4f), ((ri & 1) == 0) ? 0xFFF2EAF8 : 0xFF563B74, true);
         }
-        u64 rc_h = _ppw_box(arg->world, arg->slot, pa->m_cube, pa->t_crt_static,
+        u64 rc_h = 0;
+        if (pa->m_lm_rift_altar != 0)
+        {
+            rc_h = _ppw_solid_prop(arg->world, arg->slot, pa->m_lm_rift_altar, 0,
+                                   vec3_f32(rl.x, rl.y, rl.z),
+                                   vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+        }
+        else
+        {
+            rc_h = _ppw_box(arg->world, arg->slot, pa->m_cube, pa->t_crt_static,
                             vec3_f32(rl.x, rl.y + 1.2f, rl.z), vec3_f32(1.8f, 2.4f, 1.8f), 0xFFCC4488, true, true);
+        }
         if (rc_h != 0)
         {
             sea::entity_set_emissive(sea::entity_get(arg->world, rc_h), 0.95f, 0.25f, 0.55f, 4.8f);
@@ -972,7 +1768,7 @@ void _ppw_on_spawn_chunk(u8 *ctx_ptr, sea::biome_chunk_arg_t *arg)
         return;
     }
 
-    /* 5. Procedural Biome Landmarks, Houses, Strip Malls, Creek Bridges & Anomaly Monoliths */
+    /* 5. Procedural Biome Landmarks, 4 Varied House Archetypes, Strip Malls, Creek & Anomaly Monoliths */
     sea::rng_t rng;
     sea::rng_seed_chunk(&rng, PP_WORLD_SEED, arg->cx, arg->cz, 0x50500001);
     f32 cx0 = (f32)arg->cx * 32.0f;
@@ -985,12 +1781,23 @@ void _ppw_on_spawn_chunk(u8 *ctx_ptr, sea::biome_chunk_arg_t *arg)
         f32 sx = pinned_mall ? PP_STRIP_MALL_X : (cx0 + 16.0f);
         f32 sz = pinned_mall ? PP_STRIP_MALL_Z : (cz0 + 16.0f);
         f32 sy = sea::terrain_height_at(&pw->ter, sx, sz);
-        _ppw_box(arg->world, arg->slot, pa->m_cube, pa->t_concrete,
+        _ppw_box(arg->world, arg->slot, pa->m_cube, pa->t_stucco != 0 ? pa->t_stucco : pa->t_concrete,
                  vec3_f32(sx - orig.x, sy + 2.0f, sz - orig.z - 4.0f),
-                 vec3_f32(12.0f, 4.0f, 6.0f), 0xFFEFE6D0, true);
+                 vec3_f32(12.0f, 4.0f, 6.0f), 0xFFFFFFFF, true);
         _ppw_box(arg->world, arg->slot, pa->m_cube, pa->t_roof,
                  vec3_f32(sx - orig.x, sy + 3.2f, sz - orig.z + 0.5f),
                  vec3_f32(12.6f, 0.35f, 3.2f), 0xFF6BB2B8, false);
+        if (pa->m_lm_strip_mall_sign != 0)
+        {
+            u64 sgn = sea::spawn_asset(arg->world, pa->m_lm_strip_mall_sign, 0,
+                                       vec3_f32(sx - orig.x, sy + 4.35f, sz - orig.z + 0.8f),
+                                       vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+            if (sgn != 0)
+            {
+                sea::entity_set_emissive(sea::entity_get(arg->world, sgn), 1.0f, 0.65f, 0.42f, 3.0f);
+                sea::chunk_track_entity(arg->slot, sgn);
+            }
+        }
         if (!pinned_mall)
         {
             u64 pp = sea::spawn_asset(arg->world, pa->m_payphone, 0,
@@ -1004,18 +1811,38 @@ void _ppw_on_spawn_chunk(u8 *ctx_ptr, sea::biome_chunk_arg_t *arg)
         return;
     }
 
-    /* Flooded Creek Lowlands: plank walkways & creek sheds */
-    if (arg->biome_id == PP_BIOME_CREEK && sea::rng_chance(&rng, 0.38f))
+    /* Flooded Creek Lowlands: plank walkways, creek water surface, cattail reeds & V2 beached rowboat */
+    if (arg->biome_id == PP_BIOME_CREEK && sea::rng_chance(&rng, 0.42f))
     {
         f32 wx = cx0 + 16.0f;
         f32 wz = cz0 + 16.0f;
         f32 wy = sea::terrain_height_at(&pw->ter, wx, wz);
+        _ppw_box(arg->world, arg->slot, pa->m_cube, pa->t_water_creek != 0 ? pa->t_water_creek : pa->t_concrete,
+                 vec3_f32(wx - orig.x, wy + 0.06f, wz - orig.z),
+                 vec3_f32(16.0f, 0.04f, 16.0f), 0xFF7CAEB6, false);
         _ppw_box(arg->world, arg->slot, pa->m_cube, pa->t_wood,
                  vec3_f32(wx - orig.x, wy + 0.35f, wz - orig.z),
                  vec3_f32(2.6f, 0.2f, 14.0f), 0xFF9C8264, true);
-        _ppw_box(arg->world, arg->slot, pa->m_cube, pa->t_siding_mint,
-                 vec3_f32(wx - orig.x + 5.2f, wy + 1.4f, wz - orig.z),
-                 vec3_f32(4.2f, 2.8f, 4.2f), 0xFFBCD4CC, true);
+        if (pa->m_lm_creek_boat != 0)
+        {
+            _ppw_solid_prop(arg->world, arg->slot, pa->m_lm_creek_boat, 0,
+                            vec3_f32(wx - orig.x + 4.4f, wy + 0.08f, wz - orig.z + 1.5f),
+                            vec3_f32(0.0f, 0.6f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+        }
+        if (pa->t_creek_reeds != 0)
+        {
+            for (i32 ri = 0; ri < 3; ri++)
+            {
+                u64 rh = sea::spawn_asset(arg->world, pa->m_wheat_card, pa->t_creek_reeds,
+                                          vec3_f32(wx - orig.x - 3.0f + (f32)ri * 2.8f, wy + 0.05f, wz - orig.z - 4.0f),
+                                          vec3_f32(0.0f, (f32)ri * 1.1f, 0.0f), vec3_f32(1.5f, 1.6f, 1.5f), 0xFFFFFFFF);
+                if (rh != 0)
+                {
+                    sea::entity_set_blend(sea::entity_get(arg->world, rh), SEA_BLEND_CUTOUT, 255);
+                    sea::chunk_track_entity(arg->slot, rh);
+                }
+            }
+        }
         return;
     }
 
@@ -1038,27 +1865,49 @@ void _ppw_on_spawn_chunk(u8 *ctx_ptr, sea::biome_chunk_arg_t *arg)
         return;
     }
 
-    /* Neighboring open-world houses in Dream Suburbia / Paper Plains */
+    /* Endless Paper Plains Hero Silhouettes: Grain Silos & Water Towers */
+    if (arg->biome_id == PP_BIOME_PLAINS && sea::rng_chance(&rng, 0.10f))
+    {
+        f32 lx = cx0 + 16.0f;
+        f32 lz = cz0 + 16.0f;
+        if (sea::biomes_road_mask(&pw->bw, lx, lz) < 0.05f)
+        {
+            f32 ly = sea::terrain_height_at(&pw->ter, lx, lz);
+            bool is_wt = ((sea::rng_u32(&rng) & 1) != 0);
+            u64 lmh = is_wt ? pa->m_lm_water_tower : pa->m_lm_grain_silo;
+            if (lmh != 0)
+            {
+                _ppw_solid_prop(arg->world, arg->slot, lmh, 0,
+                                vec3_f32(lx - orig.x, ly, lz - orig.z),
+                                vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF,
+                                vec3_f32(2.2f, 6.0f, 2.2f), vec3_f32(0.0f, 6.0f, 0.0f));
+                return;
+            }
+        }
+    }
+
+    /* Neighboring open-world enterable houses across ALL 4 distinct V2 archetypes (with real hinged doors!) */
     if ((arg->biome_id == PP_BIOME_SUBURBIA || arg->biome_id == PP_BIOME_PLAINS) &&
-        sea::rng_chance(&rng, (arg->biome_id == PP_BIOME_SUBURBIA) ? 0.35f : 0.14f))
+        sea::rng_chance(&rng, (arg->biome_id == PP_BIOME_SUBURBIA) ? 0.36f : 0.14f))
     {
         f32 hx = cx0 + 16.0f;
         f32 hz = cz0 + 16.0f;
         if (sea::biomes_road_mask(&pw->bw, hx, hz) < 0.05f)
         {
-            f32 hy = sea::terrain_height_at(&pw->ter, hx, hz);
-            u32 hcol = (sea::rng_u32(&rng) & 1) ? 0xFFF2E8D0 : 0xFFD2EADC;
-            _ppw_spawn_two_story_house(arg->world, arg->slot, pw,
-                                       vec3_f32(hx - orig.x, hy, hz - orig.z),
-                                       false, hcol);
+            f32 hy   = sea::terrain_height_at(&pw->ter, hx, hz);
+            u32 arch = (sea::hash_coord(PP_WORLD_SEED, arg->cx, arg->cz, 0x41524348) + pw->houses_spawned) & 3;
+            _ppw_spawn_varied_house(arg->world, arg->slot, pw,
+                                    vec3_f32(hx - orig.x, hy, hz - orig.z),
+                                    arch, arg->cx, arg->cz, orig);
             u32 lid = (u32)(sea::hash_coord(PP_WORLD_SEED, arg->cx, arg->cz, 0x484F5553) & 0xFFFF);
-            sea::biomes_register_interior(&pw->bw, arg->cx, arg->cz, lid, 0,
+            u32 bkind = (arch == PP_ARCH_COLONIAL) ? 2 : 0;
+            sea::biomes_register_interior(&pw->bw, arg->cx, arg->cz, lid, bkind,
                                           vec3_f32(hx, hy, hz), vec3_f32(5.0f, 4.0f, 5.0f), 0.0f);
             return;
         }
     }
 
-    /* Pine trees in Pine Hills & Suburbia edges; wheat tufts in Paper Plains */
+    /* Pine trees (V2 tall pine & gnarled dead trees) in Pine Hills & Suburbia edges; wheat tufts in Paper Plains */
     i32 nprops = (arg->biome_id == PP_BIOME_PINES) ? 6 : 3;
     for (i32 i = 0; i < nprops; i++)
     {
@@ -1089,23 +1938,35 @@ void _ppw_on_spawn_chunk(u8 *ctx_ptr, sea::biome_chunk_arg_t *arg)
         }
         else
         {
-            f32 sc = sea::rng_range_f32(&rng, 0.85f, 1.35f);
-            _ppw_solid_prop(arg->world, arg->slot, pa->m_tree, 0,
+            f32 sc = sea::rng_range_f32(&rng, 0.85f, 1.25f);
+            bool dead = (pa->m_dead_tree != 0 && (sea::rng_u32(&rng) % 5) == 0);
+            u64 tmh = dead ? pa->m_dead_tree : ((pa->m_pine_tall != 0) ? pa->m_pine_tall : pa->m_tree);
+            _ppw_solid_prop(arg->world, arg->slot, tmh, 0,
                             vec3_f32(px - orig.x, py, pz - orig.z),
                             vec3_f32(0.0f, sea::rng_range_f32(&rng, 0.0f, 6.28f), 0.0f),
                             vec3_f32(sc, sc, sc), 0xFFFFFFFF,
-                            vec3_f32(0.32f, 1.4f, 0.32f),
-                            vec3_f32(0.0f, 1.4f, 0.0f));
+                            vec3_f32(0.32f, 1.8f, 0.32f),
+                            vec3_f32(0.0f, 1.8f, 0.0f));
         }
     }
 
-    /* Occasional roadside streetlight in Suburbia for rhythmic suburban silhouettes */
+    /* Occasional roadside streetlight + V2 utility pole in Suburbia */
     if (arg->biome_id == PP_BIOME_SUBURBIA && ((arg->cx + arg->cz) & 1) == 0)
     {
         f32 lx = cx0 + 4.0f;
         f32 lz = cz0 + 28.0f;
         f32 ly = sea::terrain_height_at(&pw->ter, lx, lz);
-        _ppw_spawn_streetlight(arg->world, arg->slot, pa, vec3_f32(lx - orig.x, ly, lz - orig.z), false);
+        if (pa->m_utility_pole != 0 && ((arg->cx & 1) != 0))
+        {
+            _ppw_solid_prop(arg->world, arg->slot, pa->m_utility_pole, 0,
+                            vec3_f32(lx - orig.x, ly, lz - orig.z),
+                            vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF,
+                            vec3_f32(0.28f, 2.5f, 0.28f), vec3_f32(0.0f, 2.5f, 0.0f));
+        }
+        else
+        {
+            _ppw_spawn_streetlight(arg->world, arg->slot, pa, vec3_f32(lx - orig.x, ly, lz - orig.z), false);
+        }
     }
 }
 
@@ -1190,20 +2051,92 @@ void _ppw_apply_door_nav_cells(pp_world_t *pw)
     {
         return;
     }
-    /* Block/unblock all ground nav cells spanning the 1.15m front doorway (never touch 2nd-floor bed_door!) */
-    vec3_f32_t fd = sea::chunks_global_to_local(&pw->cm, pw->front_door_pos);
-    u8 st = pw->front_door_open ? SEA_NAV_WALKABLE : SEA_NAV_BLOCKED;
+    /* Block/unblock ground nav cells for all ground-floor doors (skip 2nd-floor bedroom door idx==1) */
     f32 ox_arr[3];
     ox_arr[0] = -0.55f;
     ox_arr[1] =  0.00f;
     ox_arr[2] =  0.55f;
-    for (i32 k = 0; k < 3; k++)
+    for (u32 di = 0; di < PP_MAX_DOORS; di++)
     {
-        i32 gx = 0;
-        i32 gz = 0;
-        if (sea::nav_world_to_cell(&pw->nav, fd.x + ox_arr[k], fd.z, &gx, &gz))
+        if (di == 1 || pw->doors[di].active == 0)
         {
-            sea::nav_set_cell(&pw->nav, gx, gz, st);
+            continue;
+        }
+        if (di == 0)
+        {
+            pw->doors[0].open = pw->front_door_open ? 1 : 0;
+        }
+        vec3_f32_t fd = sea::chunks_global_to_local(&pw->cm, pw->doors[di].interact_pos);
+        u8 st = (pw->doors[di].open != 0) ? SEA_NAV_WALKABLE : SEA_NAV_BLOCKED;
+        for (i32 k = 0; k < 3; k++)
+        {
+            i32 gx = 0;
+            i32 gz = 0;
+            if (sea::nav_world_to_cell(&pw->nav, fd.x + ox_arr[k], fd.z, &gx, &gz))
+            {
+                sea::nav_set_cell(&pw->nav, gx, gz, st);
+            }
+        }
+    }
+}
+
+u64 _ppw_resolve_loot_mesh(pp_assets_t *pa, pp_loot_spot_t *ls)
+{
+    if (!pa || !ls)
+    {
+        return 0;
+    }
+    if (ls->mesh_kind == 1) { return (pa->m_loot_kitchen_cab != 0) ? pa->m_loot_kitchen_cab : pa->m_loot_crate; }
+    if (ls->mesh_kind == 2) { return (pa->m_loot_dresser != 0) ? pa->m_loot_dresser : pa->m_loot_crate; }
+    if (ls->mesh_kind == 3) { return (pa->m_loot_med_cab != 0) ? pa->m_loot_med_cab : pa->m_loot_crate; }
+    if (ls->mesh_kind == 4) { return (pa->m_loot_gun_safe != 0) ? pa->m_loot_gun_safe : pa->m_tool_chest; }
+    if (ls->mesh_kind == 5) { return (pa->m_loot_moving_boxes != 0) ? pa->m_loot_moving_boxes : pa->m_loot_crate; }
+    if (ls->mesh_kind == 6) { return (pa->m_loot_school_lockers != 0) ? pa->m_loot_school_lockers : pa->m_tool_chest; }
+    if (ls->mesh_kind == 7) { return (pa->m_loot_store_shelf != 0) ? pa->m_loot_store_shelf : pa->m_loot_crate; }
+    if (ls->mesh_kind == 8) { return (pa->m_loot_cash_reg != 0) ? pa->m_loot_cash_reg : pa->m_loot_crate; }
+    if (ls->mesh_kind == 9) { return (pa->m_loot_filing_cab != 0) ? pa->m_loot_filing_cab : pa->m_tool_chest; }
+    if (ls->mesh_kind == 10) { return (pa->m_loot_cooler != 0) ? pa->m_loot_cooler : pa->m_loot_crate; }
+    if (ls->mesh_kind == 11) { return pa->m_tool_chest; }
+    if (ls->mesh_kind == 12) { return pa->m_duffel; }
+    return 0; /* 0 = car trunk / vehicle container (no separate mesh) */
+}
+
+void _ppw_place_v2_notes(pp_world_t *pw, sea::world_t *w, pp_assets_t *pa)
+{
+    f32 hy  = pw->house_origin.y;
+    f32 rsy = _ppw_shack_y(&pw->ter);
+    f32 ghy = _ppw_grad_hall_y(&pw->ter);
+    f32 smy = pw->strip_mall_pos.y;
+    f32 qby = pw->observatory_pos.y;
+    f32 rfy = pw->rift_pos.y;
+
+    vec3_f32_t npos[PP_V2_NOTE_COUNT];
+    npos[PP_NOTE_CREEK_DOCK]     = vec3_f32(-176.0f, sea::terrain_height_at(&pw->ter, -176.0f, 118.0f) + 0.35f, 118.0f);
+    npos[PP_NOTE_CURATOR_CARD]   = vec3_f32(PP_RIFT_X + 3.2f, rfy + 0.35f, PP_RIFT_Z + 4.5f);
+    npos[PP_NOTE_GARAGE_LOCK]    = vec3_f32(PP_ORIGIN_HOUSE_X + 5.8f, hy + 0.92f, PP_ORIGIN_HOUSE_Z - 2.3f);
+    npos[PP_NOTE_HWY_GLOVEBOX]   = vec3_f32(2.8f, sea::terrain_height_at(&pw->ter, 2.8f, PP_HIGHWAY_OVERPASS_Z + 6.0f) + 0.80f, PP_HIGHWAY_OVERPASS_Z + 6.0f);
+    npos[PP_NOTE_LOCKER_GRAD]    = vec3_f32(PP_GRAD_HALL_X - 2.4f, ghy + 0.55f, PP_GRAD_HALL_Z - 3.6f);
+    npos[PP_NOTE_NEIGHBOR_KITCH] = vec3_f32(PP_ORIGIN_HOUSE_X - 1.2f, hy + 0.85f, PP_ORIGIN_HOUSE_Z + 5.2f);
+    npos[PP_NOTE_OBS_LOG1]       = vec3_f32(PP_OBSERVATORY_X - 2.4f, qby + 2.25f, PP_OBSERVATORY_Z + 4.6f);
+    npos[PP_NOTE_OBS_LOG2]       = vec3_f32(PP_OBSERVATORY_X + 2.4f, qby + 2.25f, PP_OBSERVATORY_Z + 4.6f);
+    npos[PP_NOTE_PINE_CABIN]     = vec3_f32(-92.0f, sea::terrain_height_at(&pw->ter, -92.0f, -64.0f) + 0.45f, -64.0f);
+    npos[PP_NOTE_REAL_WORLD]     = vec3_f32(PP_RADIO_TOWER_X + 5.8f, rsy + 0.50f, PP_RADIO_TOWER_Z + 1.5f);
+    npos[PP_NOTE_RED_CHALK]      = vec3_f32(15.2f, _ppw_culdesac_surface_y(pw, 15.2f, 23.2f) + 0.14f, 23.2f);
+    npos[PP_NOTE_STRIP_MALL]     = vec3_f32(PP_STRIP_MALL_X + 2.2f, smy + 0.50f, PP_STRIP_MALL_Z + 0.8f);
+
+    for (u32 ni = 0; ni < PP_V2_NOTE_COUNT; ni++)
+    {
+        pp_world_note_t *nt = &pw->notes[ni];
+        nt->active    = 1;
+        nt->read      = 0;
+        nt->note_idx  = (u8)ni;
+        nt->world_pos = npos[ni];
+        if (w && pa && pa->m_flyer != 0)
+        {
+            vec3_f32_t lp = sea::chunks_global_to_local(&pw->cm, npos[ni]);
+            nt->ent_h = sea::spawn_asset(w, pa->m_flyer, pa->t_flyer, lp,
+                                         vec3_f32(0.08f, (f32)ni * 0.7f, 0.04f),
+                                         vec3_f32(1.1f, 1.1f, 1.1f), 0xFFFFEAB0);
         }
     }
 }
@@ -1270,17 +2203,21 @@ void world_init(pp_world_t *pw, sea::world_t *w, pp_assets_t *pa, u8 gender = 0,
         pw->radio_tower_active = (td.val_i != 0);
     }
 
-    /* Hinged 3D Front Door (coral-red exterior door) & Bedroom Door (cream interior door) */
-    pw->front_door_open  = false;
-    pw->front_door_angle = 0.0f;
-    pw->front_door_ent_h = _ppw_solid_prop(w, (sea::chunk_slot_t *)(0), pa->m_door_front, 0,
-                                           vec3_f32(PP_ORIGIN_HOUSE_X - 0.96f, hy + 0.30f, PP_ORIGIN_HOUSE_Z + 4.00f),
-                                           vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.05f, 0.91f, 1.0f), 0xFFFFFFFF);
-    pw->bed_door_open    = false;
-    pw->bed_door_angle   = -HALF_PI_F32;
-    pw->bed_door_ent_h   = _ppw_solid_prop(w, (sea::chunk_slot_t *)(0), pa->m_door_inner, 0,
-                                           vec3_f32(PP_ORIGIN_HOUSE_X + 1.55f, hy + 3.44f, PP_ORIGIN_HOUSE_Z - 2.12f),
-                                           vec3_f32(0.0f, -HALF_PI_F32, 0.0f), vec3_f32(1.04f, 0.92f, 1.0f), 0xFFFFFFFF);
+    /* Universal hinged V2 Origin Doors: doors[0] = Front Entry, doors[1] = Upstairs Bedroom */
+    _ppw_register_door(pw, w, (sea::chunk_slot_t *)(0), 0, 0, 0, 1, PP_DOOR_KIND_ENTRY,
+                       vec3_f32(PP_ORIGIN_HOUSE_X - 0.96f, hy + 0.30f, PP_ORIGIN_HOUSE_Z + 4.00f),
+                       pw->front_door_pos, 0.0f, 1.48f, vec3_f32(1.06f, 0.96f, 1.0f),
+                       PP_DOOR_LOCK_NONE, true);
+    _ppw_register_door(pw, w, (sea::chunk_slot_t *)(0), 1, 0, 0, 2, PP_DOOR_KIND_INTERIOR,
+                       vec3_f32(PP_ORIGIN_HOUSE_X + 1.55f, hy + 3.44f, PP_ORIGIN_HOUSE_Z - 2.12f),
+                       pw->bedroom_door_pos, -HALF_PI_F32, -1.45f, vec3_f32(1.04f, 0.96f, 1.0f),
+                       PP_DOOR_LOCK_NONE, true);
+    pw->front_door_ent_h = pw->doors[0].ent_h;
+    pw->front_door_open  = (pw->doors[0].open != 0);
+    pw->front_door_angle = pw->doors[0].angle;
+    pw->bed_door_ent_h   = pw->doors[1].ent_h;
+    pw->bed_door_open    = (pw->doors[1].open != 0);
+    pw->bed_door_angle   = pw->doors[1].angle;
 
     /* Scavengeable BMX parked flush on your garage floor pad */
     pw->bmx.riding    = false;
@@ -1297,42 +2234,44 @@ void world_init(pp_world_t *pw, sea::world_t *w, pp_assets_t *pa, u8 gender = 0,
         sea::entity_set_pbr(bxe, 0.60f, 0.26f, 1.0f, 1.0f);
     }
 
-    /* Register starter + mid-story landmark loot containers WITH real visible 3D container props */
+    /* Classic indices 0..8 preserved for all story/regression tests, upgraded with V2 container meshes */
     f32 l5y = sea::terrain_height_at(&pw->ter, 5.8f, PP_HIGHWAY_OVERPASS_Z);
-    _ppw_register_loot(pw, 1, vec3_f32(PP_ORIGIN_HOUSE_X - 1.35f, hy + 0.30f, PP_ORIGIN_HOUSE_Z - 1.95f), 0, false, "Kitchen Pantry Crate");
-    _ppw_register_loot(pw, 2, vec3_f32(PP_ORIGIN_HOUSE_X + 7.60f, hy + 0.24f, PP_ORIGIN_HOUSE_Z - 0.75f), 1, false, "Garage Red Tool Chest");
-    _ppw_register_loot(pw, 3, vec3_f32(-10.0f, sea::terrain_height_at(&pw->ter, -10.0f, 18.0f) + 0.8f, 18.0f), 2, false, "Neighbor Sedan Trunk");
-    _ppw_register_loot(pw, 4, vec3_f32(-2.6f, sea::terrain_height_at(&pw->ter, -2.6f, -226.0f) + 0.8f, -226.0f), 2, true, "Locked Highway Trunk");
-    _ppw_register_loot(pw, 5, vec3_f32(5.8f, l5y, PP_HIGHWAY_OVERPASS_Z), 3, false, "Overpass Emergency Duffel");
-    _ppw_register_loot(pw, 6, vec3_f32(PP_STRIP_MALL_X, smy, PP_STRIP_MALL_Z), 4, false, "Strip Mall Hardware Shelf");
-    _ppw_register_loot(pw, 7, vec3_f32(PP_RADIO_TOWER_X + 5.0f, rsy + 0.24f, PP_RADIO_TOWER_Z + 2.0f), 5, false, "Radio Tower Equipment Locker");
-    _ppw_register_loot(pw, 8, vec3_f32(PP_GRAD_HALL_X, ghy + 0.30f, PP_GRAD_HALL_Z - 4.0f), 6, true, "Grad Hall Security Locker");
-    _ppw_register_loot(pw, 9, vec3_f32(PP_OBSERVATORY_X, qby + 2.0f, PP_OBSERVATORY_Z + 5.0f), 7, false, "Observatory Resonance Vault");
+    _ppw_register_loot(pw, 1, vec3_f32(PP_ORIGIN_HOUSE_X - 1.35f, hy + 0.30f, PP_ORIGIN_HOUSE_Z - 1.95f), 0, false, "Kitchen Pantry Cabinet", 1, 0.0f);
+    _ppw_register_loot(pw, 2, vec3_f32(PP_ORIGIN_HOUSE_X + 7.60f, hy + 0.24f, PP_ORIGIN_HOUSE_Z - 0.75f), 1, false, "Garage Red Tool Chest", 11, -HALF_PI_F32);
+    _ppw_register_loot(pw, 3, vec3_f32(-10.0f, sea::terrain_height_at(&pw->ter, -10.0f, 18.0f) + 0.8f, 18.0f), 2, false, "Neighbor Sedan Trunk", 0, 0.0f);
+    _ppw_register_loot(pw, 4, vec3_f32(-2.6f, sea::terrain_height_at(&pw->ter, -2.6f, -226.0f) + 0.8f, -226.0f), 2, true, "Locked Highway Trunk", 0, 0.0f);
+    _ppw_register_loot(pw, 5, vec3_f32(5.8f, l5y, PP_HIGHWAY_OVERPASS_Z), 3, false, "Overpass Emergency Duffel", 12, 0.0f);
+    _ppw_register_loot(pw, 6, vec3_f32(PP_STRIP_MALL_X, smy, PP_STRIP_MALL_Z), 4, false, "Strip Mall Hardware Shelf", 7, 0.0f);
+    _ppw_register_loot(pw, 7, vec3_f32(PP_RADIO_TOWER_X + 5.0f, rsy + 0.24f, PP_RADIO_TOWER_Z + 2.0f), 5, false, "Radio Tower Filing Cabinet", 9, 0.0f);
+    _ppw_register_loot(pw, 8, vec3_f32(PP_GRAD_HALL_X, ghy + 0.30f, PP_GRAD_HALL_Z - 4.0f), 6, true, "Grad Hall School Lockers", 6, 0.0f);
+    _ppw_register_loot(pw, 9, vec3_f32(PP_OBSERVATORY_X, qby + 2.0f, PP_OBSERVATORY_Z + 5.0f), 7, false, "Observatory Resonance Safe", 4, 0.0f);
+
+    /* Deep DayZ/GAMMA V2 Interior & Landmark Containers (indices 9..18) */
+    _ppw_register_loot(pw, 10, vec3_f32(PP_ORIGIN_HOUSE_X - 3.55f, hy + 1.45f, PP_ORIGIN_HOUSE_Z + 0.4f),  8, false, "Hallway Medicine Cabinet", 3, HALF_PI_F32);
+    _ppw_register_loot(pw, 11, vec3_f32(PP_ORIGIN_HOUSE_X - 3.30f, hy + 3.44f, PP_ORIGIN_HOUSE_Z + 0.3f),  9, false, "Bedroom Wooden Dresser",   2, HALF_PI_F32);
+    _ppw_register_loot(pw, 12, vec3_f32(PP_ORIGIN_HOUSE_X + 5.20f, hy + 0.24f, PP_ORIGIN_HOUSE_Z - 2.6f), 10, false, "Garage Moving Boxes",      5, 0.2f);
+    _ppw_register_loot(pw, 13, vec3_f32(25.2f, _ppw_culdesac_surface_y(pw, 25.2f, 25.6f), 25.6f),         11, false, "Cul-de-Sac Cooler Chest", 10, 0.4f);
+    _ppw_register_loot(pw, 14, vec3_f32(PP_STRIP_MALL_X - 2.8f, smy, PP_STRIP_MALL_Z + 0.2f),             12, false, "Strip Mall Cash Register", 8, 0.0f);
+    _ppw_register_loot(pw, 15, vec3_f32(PP_STRIP_MALL_X + 3.4f, smy, PP_STRIP_MALL_Z - 0.6f),             13, true,  "Backroom Gun Safe",        4, 0.0f);
+    _ppw_register_loot(pw, 16, vec3_f32(PP_GRAD_HALL_X + 5.5f, ghy + 0.30f, PP_GRAD_HALL_Z - 3.5f),        9, false, "East Gym Lockers",         6, -HALF_PI_F32);
+    _ppw_register_loot(pw, 17, vec3_f32(-178.0f, sea::terrain_height_at(&pw->ter, -178.0f, 120.0f), 120.0f), 11, false, "Creek Boat Cooler",     10, 0.6f);
+    _ppw_register_loot(pw, 18, vec3_f32(7.2f, _ppw_culdesac_surface_y(pw, 7.2f, 26.8f) + 0.8f, 26.8f),    12, true,  "Curb Sedan Trunk",         0, 0.0f);
 
     for (u32 li = 0; li < pw->loot_count; li++)
     {
         pp_loot_spot_t *ls = &pw->loots[li];
-        u64 lmh = 0;
-        if (ls->kind == 0 || ls->kind == 4 || ls->kind == 7)
-        {
-            lmh = pa->m_loot_crate;
-        }
-        else if (ls->kind == 1 || ls->kind == 5 || ls->kind == 6)
-        {
-            lmh = pa->m_tool_chest;
-        }
-        else if (ls->kind == 3)
-        {
-            lmh = pa->m_duffel;
-        }
+        u64 lmh = _ppw_resolve_loot_mesh(pa, ls);
         if (lmh != 0)
         {
             u32 lcol = (ls->looted != 0) ? 0xFF7A7874 : 0xFFFFFFFF;
             ls->ent_h = _ppw_solid_prop(w, (sea::chunk_slot_t *)(0), lmh, 0,
-                                        ls->world_pos, vec3_f32(0.0f, (ls->kind == 1) ? -HALF_PI_F32 : 0.0f, 0.0f),
+                                        ls->world_pos, vec3_f32(0.0f, ls->yaw, 0.0f),
                                         vec3_f32(1.0f, 1.0f, 1.0f), lcol);
         }
     }
+
+    /* Place all 12 mature V2 environmental notes in their exact narrative locations */
+    _ppw_place_v2_notes(pw, w, pa);
 
     /* Spawn 5 smashable wooden supply crates around your yard, driveway & cul-de-sac */
     f32 cr_x[5];
@@ -1357,10 +2296,14 @@ void world_init(pp_world_t *pw, sea::world_t *w, pp_assets_t *pa, u8 gender = 0,
                                                    vec3_f32(1.05f, 1.05f, 1.05f), 0xFFFFFFFF);
     }
 
-    /* Pre-warm full 5x5 chunk ring (25 chunks) so Title & Cold Open have rich neighborhood scenery to the horizon */
+    /* Pre-warm full 5x5 chunk ring (25 chunks) cooperatively so startup never pegs the CPU */
     for (i32 i = 0; i < 25; i++)
     {
         sea::chunks_update(&pw->cm, w, pw->house_origin);
+        if ((i & 3) == 3)
+        {
+            c::task_yield();
+        }
     }
     sea::biomes_update_interiors(&pw->bw, w, pw->house_origin, pw->cm.origin_offset);
     sea::phys_sync_world(&pw->pw, w);
@@ -1455,15 +2398,42 @@ void world_apply_saved_deltas(pp_world_t *pw, sea::world_t *w)
             le->color = (ls->looted != 0) ? 0xFF787670 : 0xFFFFFFFF;
         }
     }
-    if (w && pw->front_door_ent_h != 0 && sea::entity_valid(w, pw->front_door_ent_h))
+    for (u32 di = 0; di < PP_MAX_DOORS; di++)
     {
-        sea::entity_t *de = sea::entity_get(w, pw->front_door_ent_h);
-        de->col_layer = pw->front_door_open ? 0 : SEA_LAYER_WORLD;
+        pp_door_t *d = &pw->doors[di];
+        if (d->active == 0)
+        {
+            continue;
+        }
+        if (sea::delta_store_get(&pw->cm.deltas, d->chunk_cx, d->chunk_cz, d->door_id, PP_DOOR_DELTA_KEY, &rec) &&
+            rec.flags != 0)
+        {
+            u32 p        = (u32)rec.val_i;
+            d->open      = (u8)(p & 0x0F);
+            d->lock_kind = (u8)((p >> 4) & 0x0F);
+            d->planks    = (u8)((p >> 8) & 0x0F);
+            d->hp        = rec.val_f;
+        }
+        if (di == 0)
+        {
+            d->open = pw->front_door_open ? 1 : 0;
+        }
+        else if (di == 1)
+        {
+            d->open = pw->bed_door_open ? 1 : 0;
+        }
+        d->angle = d->base_yaw + (d->open != 0 ? d->open_delta : 0.0f);
+        if (w && d->ent_h != 0 && sea::entity_valid(w, d->ent_h))
+        {
+            sea::entity_t *de = sea::entity_get(w, d->ent_h);
+            de->rot.y     = d->angle;
+            de->col_layer = (d->open != 0) ? 0 : SEA_LAYER_WORLD;
+            _ppw_sync_door_attachments(pw, w, d);
+        }
     }
-    if (w && pw->bed_door_ent_h != 0 && sea::entity_valid(w, pw->bed_door_ent_h))
+    for (u32 ni = 0; ni < PP_V2_NOTE_COUNT; ni++)
     {
-        sea::entity_t *be = sea::entity_get(w, pw->bed_door_ent_h);
-        be->col_layer = pw->bed_door_open ? 0 : SEA_LAYER_WORLD;
+        pw->notes[ni].read = ((pw->notes_read_mask & ((u32)1 << ni)) != 0) ? 1 : 0;
     }
     for (u32 ci = 0; ci < pw->crate_count; ci++)
     {
@@ -1490,6 +2460,92 @@ void world_apply_saved_deltas(pp_world_t *pw, sea::world_t *w)
     pw->nav_dirty = true;
 }
 
+struct pp_dep_save_t
+{
+    u8         kind;
+    u8         triggered;
+    u8         _pad[2];
+    f32        hp;
+    f32        yaw;
+    vec3_f32_t world_pos;
+};
+
+//# Serialize all active field deployables (sawhorses, glass traps, sleeping bags) into doc.
+bool world_save_deployables(pp_world_t *pw, sea::save_doc_t *doc)
+{
+    if (!pw || !doc)
+    {
+        return false;
+    }
+    pp_dep_save_t buf[PP_MAX_DEPLOYABLES];
+    u32 cnt = 0;
+    for (u32 i = 0; i < PP_MAX_DEPLOYABLES; i++)
+    {
+        if (pw->deployables[i].active != 0)
+        {
+            buf[cnt].kind      = pw->deployables[i].kind;
+            buf[cnt].triggered = pw->deployables[i].triggered;
+            buf[cnt]._pad[0]   = 0;
+            buf[cnt]._pad[1]   = 0;
+            buf[cnt].hp        = pw->deployables[i].hp;
+            buf[cnt].yaw       = pw->deployables[i].yaw;
+            buf[cnt].world_pos = pw->deployables[i].world_pos;
+            cnt++;
+        }
+    }
+    sea::save_set_i64(doc, "pp_dep_n", (i64)cnt);
+    if (cnt > 0)
+    {
+        return sea::save_set_blob(doc, "pp_deps", (u8 *)&buf[0], cnt * (u32)sizeof(pp_dep_save_t));
+    }
+    return true;
+}
+
+//# Restore field deployables from doc onto the live world (despawning prior deployables cleanly).
+void world_load_deployables(pp_world_t *pw, sea::world_t *w, sea::save_doc_t *doc)
+{
+    if (!pw || !doc)
+    {
+        return;
+    }
+    for (u32 i = 0; i < PP_MAX_DEPLOYABLES; i++)
+    {
+        if (w && pw->deployables[i].active != 0 && pw->deployables[i].ent_h != 0 &&
+            sea::entity_valid(w, pw->deployables[i].ent_h))
+        {
+            sea::despawn(w, pw->deployables[i].ent_h);
+        }
+        c::memset((u8 *)&pw->deployables[i], 0, sizeof(pp_deployable_t));
+    }
+    pw->deploy_count = 0;
+
+    i64 cnt = sea::save_get_i64(doc, "pp_dep_n", 0);
+    if (cnt <= 0 || cnt > PP_MAX_DEPLOYABLES)
+    {
+        return;
+    }
+    u32 bsz = 0;
+    u8 *raw = sea::save_get_blob(doc, "pp_deps", &bsz);
+    u32 need = (u32)cnt * (u32)sizeof(pp_dep_save_t);
+    if (!raw || bsz < need)
+    {
+        return;
+    }
+    pp_dep_save_t *arr = (pp_dep_save_t *)raw;
+    for (u32 i = 0; i < (u32)cnt; i++)
+    {
+        if (w)
+        {
+            i32 idx = world_place_deployable(pw, w, arr[i].kind, arr[i].world_pos, arr[i].yaw, (sea::audio3d_t *)(0));
+            if (idx >= 0)
+            {
+                pw->deployables[idx].hp        = arr[i].hp;
+                pw->deployables[idx].triggered = arr[i].triggered;
+            }
+        }
+    }
+}
+
 //# Shutdown world chunk manager, nav grid, and physics cleanly (zero PMM leaks).
 void world_shutdown(pp_world_t *pw, sea::world_t *w)
 {
@@ -1499,20 +2555,55 @@ void world_shutdown(pp_world_t *pw, sea::world_t *w)
     }
     if (w)
     {
+        for (u32 di = 0; di < PP_MAX_DOORS; di++)
+        {
+            pp_door_t *d = &pw->doors[di];
+            if (d->active == 0)
+            {
+                continue;
+            }
+            if (d->is_persistent != 0 && d->ent_h != 0)
+            {
+                sea::despawn(w, d->ent_h);
+                d->ent_h = 0;
+            }
+            if (d->lock_ent_h != 0)
+            {
+                sea::despawn(w, d->lock_ent_h);
+                d->lock_ent_h = 0;
+            }
+            if (d->plank_ent_h != 0)
+            {
+                sea::despawn(w, d->plank_ent_h);
+                d->plank_ent_h = 0;
+            }
+            d->active = 0;
+        }
+        pw->front_door_ent_h = 0;
+        pw->bed_door_ent_h   = 0;
+
+        for (u32 dpi = 0; dpi < PP_MAX_DEPLOYABLES; dpi++)
+        {
+            if (pw->deployables[dpi].active != 0 && pw->deployables[dpi].ent_h != 0)
+            {
+                sea::despawn(w, pw->deployables[dpi].ent_h);
+                pw->deployables[dpi].ent_h = 0;
+            }
+            pw->deployables[dpi].active = 0;
+        }
+        for (u32 ni = 0; ni < PP_V2_NOTE_COUNT; ni++)
+        {
+            if (pw->notes[ni].ent_h != 0)
+            {
+                sea::despawn(w, pw->notes[ni].ent_h);
+                pw->notes[ni].ent_h = 0;
+            }
+            pw->notes[ni].active = 0;
+        }
         if (pw->bmx.ent_h != 0)
         {
             sea::despawn(w, pw->bmx.ent_h);
             pw->bmx.ent_h = 0;
-        }
-        if (pw->front_door_ent_h != 0)
-        {
-            sea::despawn(w, pw->front_door_ent_h);
-            pw->front_door_ent_h = 0;
-        }
-        if (pw->bed_door_ent_h != 0)
-        {
-            sea::despawn(w, pw->bed_door_ent_h);
-            pw->bed_door_ent_h = 0;
         }
         for (u32 li = 0; li < pw->loot_count; li++)
         {
@@ -1665,6 +2756,83 @@ bool world_is_under_sky_cover(pp_world_t *pw, vec3_f32_t gpos)
     return false;
 }
 
+//# Toggle any universal hinged door (idx 0..PP_MAX_DOORS-1), supporting Crowbar prying on locked exterior doors.
+//# Returns: 1 = opened, 0 = closed, -1 = blocked (locked, needs Crowbar / Fire Axe).
+i32 world_toggle_door(pp_world_t *pw, sea::world_t *w, i32 idx, sea::audio3d_t *a3d,
+                      bool has_pry_tool = false, sea::event_bus_t *bus = (sea::event_bus_t *)(0),
+                      bool *out_pried = (bool *)(0))
+{
+    if (out_pried)
+    {
+        *out_pried = false;
+    }
+    if (!pw || !w || idx < 0 || idx >= PP_MAX_DOORS || pw->doors[idx].active == 0)
+    {
+        return -1;
+    }
+    pp_door_t *d = &pw->doors[idx];
+    if (d->open == 0 && d->lock_kind == PP_DOOR_LOCK_PRY)
+    {
+        if (!has_pry_tool)
+        {
+            if (a3d)
+            {
+                sea::audio3d_play_at_named(a3d, "sfx_door_locked_rattle", d->interact_pos, 2.0f, 18.0f, 0.90f);
+            }
+            return -1;
+        }
+        d->lock_kind = PP_DOOR_LOCK_NONE;
+        d->hp        = 0.0f;
+        if (out_pried)
+        {
+            *out_pried = true;
+        }
+        if (a3d)
+        {
+            sea::audio3d_play_at_named(a3d, "sfx_crowbar_pry", d->interact_pos, 3.0f, 38.0f, 0.95f);
+        }
+        if (bus)
+        {
+            sea::events_emit_sound(bus, 0, d->interact_pos, 42.0f, 0.85f);
+        }
+    }
+
+    d->open = (d->open == 0) ? 1 : 0;
+    if (idx == 0)
+    {
+        pw->front_door_open = (d->open != 0);
+    }
+    else if (idx == 1)
+    {
+        pw->bed_door_open = (d->open != 0);
+    }
+    if (d->open != 0)
+    {
+        /* Opening a locked/barricaded door clears interior lock/planks cleanly */
+        d->lock_kind = PP_DOOR_LOCK_NONE;
+        d->planks    = 0;
+        d->hp        = 0.0f;
+        _ppw_sync_door_attachments(pw, w, d);
+    }
+    if (d->ent_h != 0 && sea::entity_valid(w, d->ent_h))
+    {
+        sea::entity_t *de = sea::entity_get(w, d->ent_h);
+        if (de)
+        {
+            de->col_layer = (d->open != 0) ? 0 : SEA_LAYER_WORLD;
+            sea::phys_sync_entity(&pw->pw, w, d->ent_h);
+            _ppw_apply_door_nav_cells(pw);
+        }
+    }
+    _ppw_save_door_delta(pw, d);
+    if (a3d && (!out_pried || !(*out_pried)))
+    {
+        u8 *sn = (d->open != 0) ? "sfx_door" : "sfx_door_slam";
+        sea::audio3d_play_at_named(a3d, sn, d->interact_pos, 2.0f, 20.0f, 0.88f);
+    }
+    return (d->open != 0) ? 1 : 0;
+}
+
 //# Toggle the Origin House Front Door open or closed (returns new open state).
 bool world_toggle_front_door(pp_world_t *pw, sea::world_t *w, sea::audio3d_t *a3d)
 {
@@ -1672,22 +2840,8 @@ bool world_toggle_front_door(pp_world_t *pw, sea::world_t *w, sea::audio3d_t *a3
     {
         return false;
     }
-    pw->front_door_open = !pw->front_door_open;
-    if (pw->front_door_ent_h != 0 && sea::entity_valid(w, pw->front_door_ent_h))
-    {
-        sea::entity_t *de = sea::entity_get(w, pw->front_door_ent_h);
-        if (de)
-        {
-            de->col_layer = pw->front_door_open ? 0 : SEA_LAYER_WORLD;
-            sea::phys_sync_entity(&pw->pw, w, pw->front_door_ent_h);
-            _ppw_apply_door_nav_cells(pw);
-        }
-    }
-    if (a3d)
-    {
-        sea::audio3d_play_at_named(a3d, "sfx_door", pw->front_door_pos, 2.0f, 18.0f, 0.88f);
-    }
-    return pw->front_door_open;
+    i32 rc = world_toggle_door(pw, w, 0, a3d, true);
+    return (rc == 1);
 }
 
 //# Open the upstairs bedroom door (used during Beat 3 & free play).
@@ -1697,20 +2851,11 @@ void world_open_bedroom_door(pp_world_t *pw, sea::world_t *w, sea::audio3d_t *a3
     {
         return;
     }
+    if (pw->doors[1].active != 0 && pw->doors[1].open == 0)
+    {
+        world_toggle_door(pw, w, 1, a3d, true);
+    }
     pw->bed_door_open = true;
-    if (pw->bed_door_ent_h != 0 && sea::entity_valid(w, pw->bed_door_ent_h))
-    {
-        sea::entity_t *be = sea::entity_get(w, pw->bed_door_ent_h);
-        if (be)
-        {
-            be->col_layer = 0;
-            sea::phys_sync_entity(&pw->pw, w, pw->bed_door_ent_h);
-        }
-    }
-    if (a3d)
-    {
-        sea::audio3d_play_at_named(a3d, "sfx_door", pw->bedroom_door_pos, 2.0f, 16.0f, 0.88f);
-    }
 }
 
 //# Apply melee or bullet damage to a smashable crate entity; returns crate index (>=0) if hit,
@@ -1839,31 +2984,77 @@ void world_update(pp_world_t *pw, sea::world_t *w, gfx_camera_f32_t *cam,
         }
     }
 
-    /* Toggleable hinged doors smooth animation & collider state */
-    if (pw->front_door_ent_h != 0 && sea::entity_valid(w, pw->front_door_ent_h))
+    /* Toggleable universal hinged doors smooth animation, rebase sync & chunk-unload cleanup */
+    for (u32 di = 0; di < PP_MAX_DOORS; di++)
     {
-        f32 want = pw->front_door_open ? 1.48f : 0.0f;
-        pw->front_door_angle = pw->front_door_angle + (want - pw->front_door_angle) * clamp_f32(dt * 9.0f, 0.0f, 1.0f);
-        sea::entity_t *de = sea::entity_get(w, pw->front_door_ent_h);
+        pp_door_t *d = &pw->doors[di];
+        if (d->active == 0)
+        {
+            continue;
+        }
+        if (d->ent_h == 0 || !sea::entity_valid(w, d->ent_h))
+        {
+            if (d->is_persistent == 0)
+            {
+                if (d->lock_ent_h != 0 && sea::entity_valid(w, d->lock_ent_h))
+                {
+                    sea::despawn(w, d->lock_ent_h);
+                    d->lock_ent_h = 0;
+                }
+                if (d->plank_ent_h != 0 && sea::entity_valid(w, d->plank_ent_h))
+                {
+                    sea::despawn(w, d->plank_ent_h);
+                    d->plank_ent_h = 0;
+                }
+                d->active = 0;
+            }
+            continue;
+        }
+        if (di == 0)
+        {
+            d->open = pw->front_door_open ? 1 : 0;
+        }
+        else if (di == 1)
+        {
+            d->open = pw->bed_door_open ? 1 : 0;
+        }
+        f32 want = d->base_yaw + ((d->open != 0) ? d->open_delta : 0.0f);
+        d->angle = d->angle + (want - d->angle) * clamp_f32(dt * 9.0f, 0.0f, 1.0f);
+        sea::entity_t *de = sea::entity_get(w, d->ent_h);
         if (de)
         {
-            de->pos   = sea::chunks_global_to_local(&pw->cm,
-                                                    vec3_f32(PP_ORIGIN_HOUSE_X - 0.96f, pw->house_origin.y + 0.30f, PP_ORIGIN_HOUSE_Z + 4.00f));
-            de->rot.y = pw->front_door_angle;
-            de->col_layer = pw->front_door_open ? 0 : SEA_LAYER_WORLD;
+            de->pos       = sea::chunks_global_to_local(&pw->cm, d->hinge_pos);
+            de->rot.y     = d->angle;
+            de->col_layer = (d->open != 0) ? 0 : SEA_LAYER_WORLD;
+        }
+        if (di == 0)
+        {
+            pw->front_door_angle = d->angle;
+        }
+        else if (di == 1)
+        {
+            pw->bed_door_angle = d->angle;
         }
     }
-    if (pw->bed_door_ent_h != 0 && sea::entity_valid(w, pw->bed_door_ent_h))
+
+    /* Keep field deployables and V2 environmental notes synced across chunk origin rebases */
+    for (u32 dpi = 0; dpi < PP_MAX_DEPLOYABLES; dpi++)
     {
-        f32 want = pw->bed_door_open ? (-HALF_PI_F32 - 1.45f) : (-HALF_PI_F32);
-        pw->bed_door_angle = pw->bed_door_angle + (want - pw->bed_door_angle) * clamp_f32(dt * 9.0f, 0.0f, 1.0f);
-        sea::entity_t *be = sea::entity_get(w, pw->bed_door_ent_h);
-        if (be)
+        pp_deployable_t *dp = &pw->deployables[dpi];
+        if (dp->active != 0 && dp->ent_h != 0 && sea::entity_valid(w, dp->ent_h))
         {
-            be->pos   = sea::chunks_global_to_local(&pw->cm,
-                                                    vec3_f32(PP_ORIGIN_HOUSE_X + 1.55f, pw->house_origin.y + 3.44f, PP_ORIGIN_HOUSE_Z - 2.12f));
-            be->rot.y = pw->bed_door_angle;
-            be->col_layer = pw->bed_door_open ? 0 : SEA_LAYER_WORLD;
+            sea::entity_t *dpe = sea::entity_get(w, dp->ent_h);
+            dpe->pos = sea::chunks_global_to_local(&pw->cm, dp->world_pos);
+        }
+    }
+    for (u32 ni = 0; ni < PP_V2_NOTE_COUNT; ni++)
+    {
+        pp_world_note_t *nt = &pw->notes[ni];
+        if (nt->active != 0 && nt->ent_h != 0 && sea::entity_valid(w, nt->ent_h))
+        {
+            sea::entity_t *ne = sea::entity_get(w, nt->ent_h);
+            ne->pos   = sea::chunks_global_to_local(&pw->cm, nt->world_pos);
+            ne->color = (nt->read != 0) ? 0xFFA8A296 : 0xFFFFEAB0;
         }
     }
 

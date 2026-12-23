@@ -639,6 +639,42 @@ anim_clip_t *mesh_get_clip(mesh_t *m, u32 clip_idx)
     return &arr[clip_idx];
 }
 
+//# Find an animation clip index on m by exact clip name (returns -1 if absent).
+i32 mesh_find_clip(mesh_t *m, u8 *name)
+{
+    if (!m || !m->ext || !m->ext->clips || !name || name[0] == 0)
+    {
+        return -1;
+    }
+    anim_clip_t *arr = (anim_clip_t *)m->ext->clips;
+    for (u32 i = 0; i < m->ext->clip_count; i++)
+    {
+        if (c::strcmp(&arr[i].name[0], name) == 0)
+        {
+            return (i32)i;
+        }
+    }
+    return -1;
+}
+
+//# Find a joint index on skeleton sk by exact joint name (returns -1 if absent).
+i32 skel_find_joint(skeleton_t *sk, u8 *name)
+{
+    if (!sk || !sk->joints || !name || name[0] == 0)
+    {
+        return -1;
+    }
+    u32 jc = (sk->joint_count <= SEA_MAX_JOINTS) ? sk->joint_count : SEA_MAX_JOINTS;
+    for (u32 i = 0; i < jc; i++)
+    {
+        if (c::strcmp(&sk->joints[i].name[0], name) == 0)
+        {
+            return (i32)i;
+        }
+    }
+    return -1;
+}
+
 //# Ensure m->ext->tri_skin is allocated for m->tri_cap triangles (initialized to joint 0, weight 65535).
 tri_skin_t *mesh_ensure_skin(mesh_t *m)
 {
@@ -818,20 +854,9 @@ void _skel_sample_channel(anim_channel_t *ch, f32 t,
     }
 }
 
-//# Evaluate an animation clip (or bind pose when clip == NULL) into out_pose->local/world/skin_mats.
-void skel_eval_clip(skeleton_t *sk, anim_clip_t *clip, f32 time_sec, bool loop, pose_t *out_pose)
+void _skel_sample_clip_trs(skeleton_t *sk, anim_clip_t *clip, f32 time_sec, bool loop,
+                           u32 jc, vec3_f32_t *jpos, quat_f32_t *jrot, vec3_f32_t *jscl)
 {
-    if (!sk || !sk->joints || !out_pose || sk->joint_count == 0)
-    {
-        return;
-    }
-
-    u32 jc = (sk->joint_count <= SEA_MAX_JOINTS) ? sk->joint_count : SEA_MAX_JOINTS;
-
-    vec3_f32_t jpos[SEA_MAX_JOINTS];
-    quat_f32_t jrot[SEA_MAX_JOINTS];
-    vec3_f32_t jscl[SEA_MAX_JOINTS];
-
     for (u32 j = 0; j < jc; j++)
     {
         jpos[j] = sk->joints[j].bind_pos;
@@ -874,7 +899,12 @@ void skel_eval_clip(skeleton_t *sk, anim_clip_t *clip, f32 time_sec, bool loop, 
             _skel_sample_channel(ch, t, &jpos[ji], &jrot[ji], &jscl[ji]);
         }
     }
+}
 
+void _skel_finalize_pose(skeleton_t *sk, u32 jc,
+                         vec3_f32_t *jpos, quat_f32_t *jrot, vec3_f32_t *jscl,
+                         pose_t *out_pose)
+{
     for (u32 j = 0; j < jc; j++)
     {
         mat4_f32_trs_quat(&out_pose->local_mats[j], jpos[j], jrot[j], jscl[j]);
@@ -926,6 +956,101 @@ void skel_eval_clip(skeleton_t *sk, anim_clip_t *clip, f32 time_sec, bool loop, 
     {
         out_pose->dirty_seq = 1;
     }
+}
+
+//# Evaluate an animation clip (or bind pose when clip == NULL) into out_pose->local/world/skin_mats.
+void skel_eval_clip(skeleton_t *sk, anim_clip_t *clip, f32 time_sec, bool loop, pose_t *out_pose)
+{
+    if (!sk || !sk->joints || !out_pose || sk->joint_count == 0)
+    {
+        return;
+    }
+
+    u32 jc = (sk->joint_count <= SEA_MAX_JOINTS) ? sk->joint_count : SEA_MAX_JOINTS;
+
+    vec3_f32_t jpos[SEA_MAX_JOINTS];
+    quat_f32_t jrot[SEA_MAX_JOINTS];
+    vec3_f32_t jscl[SEA_MAX_JOINTS];
+
+    _skel_sample_clip_trs(sk, clip, time_sec, loop, jc, &jpos[0], &jrot[0], &jscl[0]);
+    _skel_finalize_pose(sk, jc, &jpos[0], &jrot[0], &jscl[0], out_pose);
+}
+
+//# Smoothly crossfade between two clips via per-joint TRS lerp + quaternion SLERP (zero heap allocs).
+void skel_eval_clip_blend(skeleton_t *sk,
+                          anim_clip_t *clip_a, f32 time_a, bool loop_a,
+                          anim_clip_t *clip_b, f32 time_b, bool loop_b,
+                          f32 blend_alpha, pose_t *out_pose)
+{
+    if (!sk || !sk->joints || !out_pose || sk->joint_count == 0)
+    {
+        return;
+    }
+    f32 a = clamp_f32(blend_alpha, 0.0f, 1.0f);
+    if (a <= 1.0e-5f)
+    {
+        skel_eval_clip(sk, clip_a, time_a, loop_a, out_pose);
+        return;
+    }
+    if (a >= 0.99999f)
+    {
+        skel_eval_clip(sk, clip_b, time_b, loop_b, out_pose);
+        return;
+    }
+
+    u32 jc = (sk->joint_count <= SEA_MAX_JOINTS) ? sk->joint_count : SEA_MAX_JOINTS;
+
+    vec3_f32_t pos_a[SEA_MAX_JOINTS];
+    quat_f32_t rot_a[SEA_MAX_JOINTS];
+    vec3_f32_t scl_a[SEA_MAX_JOINTS];
+    vec3_f32_t pos_b[SEA_MAX_JOINTS];
+    quat_f32_t rot_b[SEA_MAX_JOINTS];
+    vec3_f32_t scl_b[SEA_MAX_JOINTS];
+
+    _skel_sample_clip_trs(sk, clip_a, time_a, loop_a, jc, &pos_a[0], &rot_a[0], &scl_a[0]);
+    _skel_sample_clip_trs(sk, clip_b, time_b, loop_b, jc, &pos_b[0], &rot_b[0], &scl_b[0]);
+
+    for (u32 j = 0; j < jc; j++)
+    {
+        pos_a[j] = vec3_f32_lerp(pos_a[j], pos_b[j], a);
+        rot_a[j] = quat_f32_slerp(rot_a[j], rot_b[j], a);
+        scl_a[j] = vec3_f32_lerp(scl_a[j], scl_b[j], a);
+    }
+
+    _skel_finalize_pose(sk, jc, &pos_a[0], &rot_a[0], &scl_a[0], out_pose);
+}
+
+//# Compute world-space 4x4 transform of an animated joint given the entity's world matrix.
+bool skel_joint_world_mat(pose_t *pose, u32 joint_idx, mat4_f32_t *entity_world_mat, mat4_f32_t *out_mat)
+{
+    if (!pose || !out_mat || joint_idx >= pose->joint_count || joint_idx >= SEA_MAX_JOINTS)
+    {
+        return false;
+    }
+    if (entity_world_mat != (mat4_f32_t *)(0))
+    {
+        mat4_f32_mul(out_mat, entity_world_mat, &pose->world_mats[joint_idx]);
+    }
+    else
+    {
+        *out_mat = pose->world_mats[joint_idx];
+    }
+    return true;
+}
+
+//# Compute world-space origin position of an animated joint (e.g. socket_muzzle bone attachment).
+vec3_f32_t skel_joint_world_pos(pose_t *pose, u32 joint_idx, mat4_f32_t *entity_world_mat)
+{
+    mat4_f32_t jm;
+    if (!skel_joint_world_mat(pose, joint_idx, entity_world_mat, &jm))
+    {
+        if (entity_world_mat != (mat4_f32_t *)(0))
+        {
+            return vec3_f32(entity_world_mat->m[12], entity_world_mat->m[13], entity_world_mat->m[14]);
+        }
+        return vec3_f32(0.0f, 0.0f, 0.0f);
+    }
+    return vec3_f32(jm.m[12], jm.m[13], jm.m[14]);
 }
 
 //# Evaluate skeleton bind pose into out_pose (skin_mats == Identity when inv_bind matches bind pose).

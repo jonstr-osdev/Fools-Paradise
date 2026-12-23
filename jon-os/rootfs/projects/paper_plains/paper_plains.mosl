@@ -52,6 +52,10 @@ struct pp_app_t
     pp_music_t       music;
     bool             sun_crack_sfx_fired;
     f32              wind_sfx_accum;
+    f32              heartbeat_accum;
+    f32              whisper_accum;
+    f32              house_dread_accum;
+    u32              house_dread_idx;
     u64              footstep_sfx_h;
     u64              wind_sfx_h;
 
@@ -299,6 +303,9 @@ void _pp_poll_name_keys(u8 *name_buf, u32 max_len)
 #define PP_TGT_LOOT       10
 #define PP_TGT_ANOM       11
 #define PP_TGT_FORT       12
+#define PP_TGT_DOOR       13
+#define PP_TGT_SLEEP_BAG  14
+#define PP_TGT_NOTE       15
 
 bool _pp_score_candidate(vec3_f32_t eye, vec3_f32_t fwd, vec3_f32_t pos, f32 max_dist,
                          f32 *best_score)
@@ -461,6 +468,47 @@ u32 _pp_pick_interact_target(pp_app_t *app, vec3_f32_t gpos, i32 *out_idx, u8 *o
         }
     }
 
+    /* Universal hinged house/landmark doors (doors[2..PP_MAX_DOORS-1]) */
+    for (u32 di = 2; di < PP_MAX_DOORS; di++)
+    {
+        pp_door_t *dr = &app->world.doors[di];
+        if (dr->active != 0 && _pp_score_candidate(eye, fwd, dr->interact_pos, 2.75f, &best_score))
+        {
+            best_kind = PP_TGT_DOOR;
+            best_idx  = (i32)di;
+        }
+    }
+
+    /* Deployed field Sleeping Bags (turn any fortified house into a safe-house) */
+    for (u32 dpi = 0; dpi < PP_MAX_DEPLOYABLES; dpi++)
+    {
+        pp_deployable_t *dp = &app->world.deployables[dpi];
+        if (dp->active != 0 && dp->kind == PP_DEP_SLEEP_BAG)
+        {
+            vec3_f32_t bp = vec3_f32(dp->world_pos.x, dp->world_pos.y + 0.35f, dp->world_pos.z);
+            if (_pp_score_candidate(eye, fwd, bp, 2.8f, &best_score))
+            {
+                best_kind = PP_TGT_SLEEP_BAG;
+                best_idx  = (i32)dpi;
+            }
+        }
+    }
+
+    /* All 12 mature V2 environmental notes */
+    for (u32 ni = 0; ni < PP_V2_NOTE_COUNT; ni++)
+    {
+        pp_world_note_t *nt = &app->world.notes[ni];
+        if (nt->active != 0)
+        {
+            vec3_f32_t np = vec3_f32(nt->world_pos.x, nt->world_pos.y + 0.18f, nt->world_pos.z);
+            if (_pp_score_candidate(eye, fwd, np, 2.75f, &best_score))
+            {
+                best_kind = PP_TGT_NOTE;
+                best_idx  = (i32)ni;
+            }
+        }
+    }
+
     if (out_idx)
     {
         *out_idx = best_idx;
@@ -529,6 +577,32 @@ u32 _pp_pick_interact_target(pp_app_t *app, vec3_f32_t gpos, i32 *out_idx, u8 *o
                 sea::_copy_str_n(out_buf, cap, "[E] Arm Tin-Can Tripwire Alarm");
             }
         }
+        else if (best_kind == PP_TGT_DOOR && best_idx >= 2 && best_idx < PP_MAX_DOORS)
+        {
+            pp_door_t *dr = &app->world.doors[best_idx];
+            if (dr->open == 0 && dr->lock_kind == PP_DOOR_LOCK_PRY)
+            {
+                sea::_copy_str_n(out_buf, cap, "[E] Pry Locked Door (Crowbar / Axe)");
+            }
+            else
+            {
+                c::snprintf(out_buf, cap, "[E] %s Door  |  [B] Lock/Barricade (HP %u)",
+                            dr->open != 0 ? "Close" : "Open", (u64)dr->hp);
+            }
+        }
+        else if (best_kind == PP_TGT_SLEEP_BAG && best_idx >= 0 && best_idx < PP_MAX_DEPLOYABLES)
+        {
+            i32 fsc = world_eval_field_shelter_score(&app->world, app->world.deployables[best_idx].world_pos,
+                                                     app->surv.flashlight_on);
+            u32 ftier = (fsc >= 78) ? KIT_SEC_FORTIFIED
+                      : ((fsc >= 52) ? KIT_SEC_SECURE : ((fsc >= 28) ? KIT_SEC_RISKY : KIT_SEC_UNSAFE));
+            c::snprintf(out_buf, cap, "[E] Sleep in Field Bag (Shelter: %s, Score %d)",
+                        shelter_tier_name(ftier), (i64)fsc);
+        }
+        else if (best_kind == PP_TGT_NOTE && best_idx >= 0 && best_idx < PP_V2_NOTE_COUNT)
+        {
+            c::snprintf(out_buf, cap, "[E] Read Note: %s", &app->assets.note_titles[best_idx][0]);
+        }
     }
     return best_kind;
 }
@@ -568,6 +642,38 @@ void _pp_handle_interact(pp_app_t *app, vec3_f32_t gpos, bool blinds_key)
         {
             shelter_fortify_slot(&app->shelter, &app->world, &app->surv,
                                  &app->eng.world, &app->assets, &app->a3d, PP_SHL_FRONT_DOOR, false);
+            return;
+        }
+        if (kind == PP_TGT_DOOR && tidx >= 2 && tidx < PP_MAX_DOORS)
+        {
+            pp_door_t *dr = &app->world.doors[tidx];
+            if (sea::kit_inv_remove(&app->surv.inv, PP_ITEM_PADLOCK, 1) == 1)
+            {
+                world_fortify_door(&app->world, &app->eng.world, tidx, PP_DOOR_LOCK_PADLOCK, false, &app->a3d);
+                survival_toast(&app->surv, "Snapped Heavy Padlock onto door (100 HP)!");
+            }
+            else if (sea::kit_inv_remove(&app->surv.inv, PP_ITEM_DOOR_WEDGE, 1) == 1)
+            {
+                world_fortify_door(&app->world, &app->eng.world, tidx, PP_DOOR_LOCK_WEDGE, false, &app->a3d);
+                survival_toast(&app->surv, "Jammed Door Wedge under door!");
+            }
+            else if (dr->planks < 3 && sea::kit_inv_remove(&app->surv.inv, PP_ITEM_PLANKS, 1) == 1)
+            {
+                u8 lk = (dr->lock_kind == PP_DOOR_LOCK_NONE) ? PP_DOOR_LOCK_DEADBOLT : dr->lock_kind;
+                world_fortify_door(&app->world, &app->eng.world, tidx, lk, true, &app->a3d);
+                u8 pmsg[64];
+                c::snprintf(&pmsg[0], 64, "Barricaded door with plank (%u/3, HP %u)!", (u64)dr->planks, (u64)dr->hp);
+                survival_toast(&app->surv, &pmsg[0]);
+            }
+            else if (dr->lock_kind == PP_DOOR_LOCK_NONE)
+            {
+                world_fortify_door(&app->world, &app->eng.world, tidx, PP_DOOR_LOCK_DEADBOLT, false, &app->a3d);
+                survival_toast(&app->surv, "Locked door deadbolt (45 HP). Add Padlock/Wedge/Planks to strengthen.");
+            }
+            else
+            {
+                survival_toast(&app->surv, "Door already locked. Need Padlock, Wedge, or Wood Planks to reinforce.");
+            }
             return;
         }
         if (kind == PP_TGT_FORT && tidx >= 0)
@@ -630,7 +736,7 @@ void _pp_handle_interact(pp_app_t *app, vec3_f32_t gpos, bool blinds_key)
                 sea::audio3d_play_at_named(&app->a3d, "sfx_tincan", gpos, 2.0f, 25.0f, 1.0f);
             }
             entities_spawn_breach_wave(&app->ents, &app->eng.world, &app->world,
-                                       &app->assets, &app->cfg, &app->shelter);
+                                       &app->assets, &app->cfg, &app->shelter, &app->a3d);
             app_sync_audio_mode(app, true);
         }
         else if (out == KIT_SLEEP_CAPTURED)
@@ -643,6 +749,7 @@ void _pp_handle_interact(pp_app_t *app, vec3_f32_t gpos, bool blinds_key)
     if (kind == PP_TGT_FRIDGE)
     {
         app->story.fridge_read = true;
+        sea::audio3d_play_at_named(&app->a3d, "sfx_paper", gpos, 1.5f, 12.0f, 0.85f);
         music_trigger_stinger(&app->music, &app->eng.mixer, &app->eng.assets, false);
         sea::tts_params_t tp = story_tts_params(&app->story, SEA_TTS_VOICE_UNCANNY);
         sea::dialogue_show(&app->dlg, &app->eng.mixer, "FRIDGE NOTE",
@@ -692,8 +799,79 @@ void _pp_handle_interact(pp_app_t *app, vec3_f32_t gpos, bool blinds_key)
     {
         if (survival_loot_container(&app->surv, &app->world, (u32)tidx))
         {
-            sea::audio3d_play_at_named(&app->a3d, "sfx_paper", gpos, 1.5f, 12.0f, 0.75f);
+            u8 lkind = app->world.loots[tidx].kind;
+            u8 *lsfx = (lkind == 13) ? "sfx_safe_clunk"
+                     : ((lkind == 2 || lkind == 12) ? "sfx_trunk_pop" : "sfx_drawer_open");
+            sea::audio3d_play_at_named(&app->a3d, lsfx, gpos, 1.8f, 18.0f, 0.85f);
+            sea::audio3d_play_at_named(&app->a3d, "sfx_item_pickup", gpos, 1.5f, 12.0f, 0.78f);
         }
+        return;
+    }
+
+    if (kind == PP_TGT_DOOR && tidx >= 2 && tidx < PP_MAX_DOORS)
+    {
+        bool has_pry = (sea::kit_inv_count_item(&app->surv.inv, PP_ITEM_CROWBAR) > 0 ||
+                        sea::kit_inv_count_item(&app->surv.inv, PP_ITEM_FIRE_AXE) > 0);
+        bool pried = false;
+        i32 rc = world_toggle_door(&app->world, &app->eng.world, tidx, &app->a3d, has_pry, &app->bus, &pried);
+        if (rc < 0)
+        {
+            survival_toast(&app->surv, "Locked exterior door -- pry open with Crowbar or Fire Axe!");
+        }
+        else if (pried)
+        {
+            app->surv.fp_anim.pending_act = 2; /* crowbar pry animation */
+            survival_toast(&app->surv, "Pried door open! (Loud crash -- stay alert!)");
+        }
+        else
+        {
+            survival_toast(&app->surv, rc == 1 ? "Opened door." : "Shut door. ([B] to lock & barricade)");
+        }
+        return;
+    }
+
+    if (kind == PP_TGT_SLEEP_BAG && tidx >= 0 && tidx < PP_MAX_DEPLOYABLES)
+    {
+        sea::sleep_result_t sr;
+        u32 out = shelter_attempt_field_sleep(&app->shelter, &app->world, &app->surv, &app->clk,
+                                              PP_WORLD_SEED, app->ents.dir.threat_level,
+                                              app->world.deployables[tidx].world_pos, &sr);
+        if (out == PP_SLEEP_BLOCKED)
+        {
+            return;
+        }
+        if (out == KIT_SLEEP_PEACEFUL)
+        {
+            if (journal_record_progress(&app->journal, app->clk.day, app->story.max_dist_m,
+                                        app->ents.seen_bestiary_mask, app->anom.poems_found_mask))
+            {
+                survival_toast(&app->surv, "7 DAYS SURVIVED! PAPER-THIN PERMADEATH MODE UNLOCKED!");
+            }
+            journal_save_fpfs(&app->journal);
+            story_save_fpfs(&app->story, &app->world, &app->surv, &app->ents, &app->clk,
+                            gpos, app->eng.cam.yaw, app->eng.cam.pitch, PP_RUN_SAVE_PATH, &app->anom);
+        }
+        else if (out == KIT_SLEEP_BREACH)
+        {
+            entities_spawn_breach_wave(&app->ents, &app->eng.world, &app->world,
+                                       &app->assets, &app->cfg, &app->shelter, &app->a3d);
+            app_sync_audio_mode(app, true);
+        }
+        else if (out == KIT_SLEEP_CAPTURED)
+        {
+            _pp_enter_ending(app, PP_END_ABDUCTION);
+        }
+        return;
+    }
+
+    if (kind == PP_TGT_NOTE && tidx >= 0 && tidx < PP_V2_NOTE_COUNT)
+    {
+        app->world.notes[tidx].read = 1;
+        app->world.notes_read_mask  = app->world.notes_read_mask | ((u32)1 << tidx);
+        sea::audio3d_play_at_named(&app->a3d, "sfx_paper", gpos, 1.5f, 12.0f, 0.85f);
+        sea::tts_params_t tp = story_tts_params(&app->story, SEA_TTS_VOICE_UNCANNY);
+        sea::dialogue_show(&app->dlg, &app->eng.mixer, &app->assets.note_titles[tidx][0],
+                           &app->assets.txt_notes[tidx][0], &app->story.player_name[0], &tp);
         return;
     }
 
@@ -709,15 +887,22 @@ void _pp_handle_interact(pp_app_t *app, vec3_f32_t gpos, bool blinds_key)
     {
         if (world_toggle_bmx(&app->world, &app->eng.world, &app->pl))
         {
-            survival_toast(&app->surv, app->world.bmx.riding ? "Mounted BMX! Press [E] to dismount." : "Parked BMX bike.");
+            if (app->world.bmx.riding && app->dlg.active && app->dlg.choice_count == 0)
+            {
+                sea::dialogue_dismiss(&app->dlg, &app->eng.mixer);
+            }
+            survival_toast(&app->surv, app->world.bmx.riding ? "Mounted BMX! Press [E] anytime to dismount." : "Parked BMX bike.");
         }
         return;
     }
 
     if (kind == PP_TGT_FORT && tidx >= 0)
     {
-        shelter_fortify_slot(&app->shelter, &app->world, &app->surv,
-                             &app->eng.world, &app->assets, &app->a3d, (u32)tidx, false);
+        if (shelter_fortify_slot(&app->shelter, &app->world, &app->surv,
+                                 &app->eng.world, &app->assets, &app->a3d, (u32)tidx, false))
+        {
+            app->surv.fp_anim.pending_act = 2; /* hammer/fortify animation */
+        }
         return;
     }
 
@@ -871,7 +1056,12 @@ void _pp_draw_settings_panel(pp_app_t *app, sea::ui_ctx_t *ui, i32 vp_w, i32 vp_
         app->cfg.render_tier = (app->cfg.render_tier + 1) % 4;
         dirty = true;
     }
-    c::snprintf(&buf[0], 64, "GPU [F6]: %s", gpu::mode_name());
+    u8 *gmode = gpu::mode_name();
+    if (gpu::is_3d_active() && app->eng.r.gfx_ctx && app->eng.r.gfx_ctx->hw_3d_raster_ready == 0)
+    {
+        gmode = "HD520-3D (SW)";
+    }
+    c::snprintf(&buf[0], 64, "GPU [F6]: %s", gmode);
     if (sea::ui_button(ui, px + 286, ry, 256, 30, &buf[0], gpu::is_3d_active() || gpu::is_sim_3d(), SEA_UI_COL_ACT))
     {
         gpu::cycle_mode();
@@ -894,27 +1084,62 @@ void _pp_draw_settings_panel(pp_app_t *app, sea::ui_ctx_t *ui, i32 vp_w, i32 vp_
 
 void _pp_draw_loading_splash(canvas_t *cv, u8 *stage, i32 pct)
 {
-    if (!cv || cv->w < 464 || cv->h < 200)
+    if (!cv || cv->w < 320 || cv->h < 200)
     {
         return;
     }
     i32 vw = (i32)cv->w;
     i32 vh = (i32)cv->h;
+    i32 gw = (i32)c::font_cell_w();
+    i32 gh = (i32)c::font_cell_h();
+    if (gw < 8)
+    {
+        gw = 8;
+    }
+    if (gh < 12)
+    {
+        gh = 16;
+    }
     c::canvas_fill_rect((u8 *)cv, 0, 0, (u32)vw, (u32)vh, 0xFF161B26);
-    i32 pw = 460;
-    i32 ph = 112;
+
+    u8 *title     = "PAPER PLAINS -- SATURDAY MORNING";
+    i32 title_len = (i32)c::strlen(title);
+    i32 stage_len = stage ? (i32)c::strlen(stage) : 0;
+    i32 max_chars = (stage_len > title_len) ? stage_len : title_len;
+    i32 pw        = max_chars * gw + 48;
+    if (pw < 460)
+    {
+        pw = 460;
+    }
+    if (pw > vw - 32)
+    {
+        pw = vw - 32;
+    }
+    i32 ph = gh * 2 + 68;
+    if (ph < 112)
+    {
+        ph = 112;
+    }
+    if (ph > vh - 32)
+    {
+        ph = vh - 32;
+    }
     i32 px = (vw - pw) / 2;
     i32 py = (vh - ph) / 2;
     c::canvas_fill_rect((u8 *)cv, (u32)px, (u32)py, (u32)pw, (u32)ph, 0xFFF4ECDA);
     c::canvas_rect((u8 *)cv, (u32)px, (u32)py, (u32)pw, (u32)ph, 0xFF22283D);
-    c::canvas_text_px((u8 *)cv, (u32)(px + 20), (u32)(py + 18), "PAPER PLAINS -- SATURDAY MORNING", 0xFF22283D, 0xFFF4ECDA);
-    c::canvas_text_px((u8 *)cv, (u32)(px + 20), (u32)(py + 44), stage, 0xFF5A5248, 0xFFF4ECDA);
+    sea::ui_text_clip(cv, px + 20, py + 16, pw - 40, title, 0xFF22283D, 0xFFF4ECDA, gw);
+    if (stage)
+    {
+        sea::ui_text_clip(cv, px + 20, py + 24 + gh, pw - 40, stage, 0xFF5A5248, 0xFFF4ECDA, gw);
+    }
     i32 bw = pw - 40;
-    c::canvas_fill_rect((u8 *)cv, (u32)(px + 20), (u32)(py + 74), (u32)bw, 16, 0xFFD8CEBC);
+    i32 by = py + 34 + gh * 2;
+    c::canvas_fill_rect((u8 *)cv, (u32)(px + 20), (u32)by, (u32)bw, 16, 0xFFD8CEBC);
     i32 fw = (bw * (i32)clamp_i((i64)pct, 0, 100)) / 100;
     if (fw > 0)
     {
-        c::canvas_fill_rect((u8 *)cv, (u32)(px + 20), (u32)(py + 74), (u32)fw, 16, 0xFF3E6890);
+        c::canvas_fill_rect((u8 *)cv, (u32)(px + 20), (u32)by, (u32)fw, 16, 0xFF3E6890);
     }
     c::canvas_present((u8 *)cv);
     c::task_yield();
@@ -1023,6 +1248,7 @@ void _pp_draw_title_ui(pp_app_t *app, sea::ui_ctx_t *ui, i32 vp_w, i32 vp_h)
             anomalies_init(&app->anom, &app->eng.world, &app->world, &app->assets);
         }
         app->world_pristine = false;
+        manifest_apply_fp_sleeves(&app->eng.assets, &app->assets, app->story.gender);
         sea::particles_clear(&app->particles);
         sea::audio3d_stop_all(&app->a3d);
         music_stop_all(&app->music, &app->eng.mixer);
@@ -1044,6 +1270,7 @@ void _pp_draw_title_ui(pp_app_t *app, sea::ui_ctx_t *ui, i32 vp_w, i32 vp_h)
             sea::particles_clear(&app->particles);
             music_stop_all(&app->music, &app->eng.mixer);
             app->world_pristine       = false;
+            manifest_apply_fp_sleeves(&app->eng.assets, &app->assets, app->story.gender);
             app->story.has_sleep_save = true;
             app->surv.toast_timer     = 0.0f;
             app->modal_bg_valid       = false;
@@ -1206,7 +1433,7 @@ void paper_plains_run()
         return;
     }
 
-    if (!sea::init(&app->eng, "PAPER PLAINS -- Saturday Morning", 1280, 720, 2, 60))
+    if (!sea::init(&app->eng, "PAPER PLAINS -- Saturday", 1280, 720, 2, 60))
     {
         c::free((u8 *)app);
         return;
@@ -1232,6 +1459,7 @@ void paper_plains_run()
     journal_load_fpfs(&app->journal);
     story_init(&app->story);
     manifest_load(&app->eng.assets, &app->assets, true, (u8 *)&_pp_load_progress, (u8 *)app->eng.cv);
+    manifest_apply_fp_sleeves(&app->eng.assets, &app->assets, app->story.gender);
     _pp_draw_loading_splash(app->eng.cv, "Building cul-de-sac & neighborhood chunks...", 82);
 
     world_init(&app->world, &app->eng.world, &app->assets, (u8)app->story.gender, false);
@@ -1439,6 +1667,36 @@ void paper_plains_run()
                 }
                 sea::player_input_t pinp;
                 sea::player_input_from_keys(&pinp, app->eng.cam.yaw);
+                if (app->world.bmx.riding)
+                {
+                    pinp.jump = false;
+                    if (input::down(SC_SPACE))
+                    {
+                        app->surv.fp_anim.bmx_ctrl = 4; /* brake */
+                        pinp.move_fwd   = 0.0f;
+                        pinp.move_right = 0.0f;
+                    }
+                    else if (input::down(SC_A))
+                    {
+                        app->surv.fp_anim.bmx_ctrl = 2; /* steer_left */
+                    }
+                    else if (input::down(SC_D))
+                    {
+                        app->surv.fp_anim.bmx_ctrl = 3; /* steer_right */
+                    }
+                    else if (input::down(SC_W) || input::down(SC_S))
+                    {
+                        app->surv.fp_anim.bmx_ctrl = 1; /* pedal */
+                    }
+                    else
+                    {
+                        app->surv.fp_anim.bmx_ctrl = 0; /* idle */
+                    }
+                }
+                else
+                {
+                    app->surv.fp_anim.bmx_ctrl = 0;
+                }
                 if (app->dlg.active)
                 {
                     pinp.jump = false;
@@ -1541,6 +1799,10 @@ void paper_plains_run()
                 {
                     sea::radio_set_power(&app->surv.radio, true);
                 }
+                if (app->anom.radio_ui_open)
+                {
+                    app->surv.fp_anim.pending_act = 1;
+                }
                 sea::set_mouse_look(&app->eng, !app->anom.radio_ui_open);
             }
             if (app->anom.radio_ui_open)
@@ -1621,6 +1883,36 @@ void paper_plains_run()
 
                 sea::player_input_t pinp;
                 sea::player_input_from_keys(&pinp, app->eng.cam.yaw);
+                if (app->world.bmx.riding)
+                {
+                    pinp.jump = false;
+                    if (input::down(SC_SPACE))
+                    {
+                        app->surv.fp_anim.bmx_ctrl = 4; /* brake */
+                        pinp.move_fwd   = 0.0f;
+                        pinp.move_right = 0.0f;
+                    }
+                    else if (input::down(SC_A))
+                    {
+                        app->surv.fp_anim.bmx_ctrl = 2; /* steer_left */
+                    }
+                    else if (input::down(SC_D))
+                    {
+                        app->surv.fp_anim.bmx_ctrl = 3; /* steer_right */
+                    }
+                    else if (input::down(SC_W) || input::down(SC_S))
+                    {
+                        app->surv.fp_anim.bmx_ctrl = 1; /* pedal */
+                    }
+                    else
+                    {
+                        app->surv.fp_anim.bmx_ctrl = 0; /* idle */
+                    }
+                }
+                else
+                {
+                    app->surv.fp_anim.bmx_ctrl = 0;
+                }
                 if (app->dlg.active)
                 {
                     pinp.jump = false;
@@ -1684,8 +1976,9 @@ void paper_plains_run()
                     }
                     else
                     {
-                        app->surv.shove_cd   = 0.7f;
-                        app->surv.shove_anim = 1.0f;
+                        app->surv.shove_cd            = 0.7f;
+                        app->surv.shove_anim          = 1.0f;
+                        app->surv.fp_anim.pending_act = 3;
                         sea::vitals_add(&app->surv.vitals, PP_VIT_STAMINA, -10.0f);
                         entities_apply_player_attack(&app->ents, &app->eng.world, &app->surv,
                                                      sea::chunks_local_to_global(&app->world.cm, app->eng.cam.pos),
@@ -1694,20 +1987,39 @@ void paper_plains_run()
                         survival_toast(&app->surv, "Shoved!");
                     }
                 }
-                if (input::mouse_pressed(0) && app->eng.mouse_locked && !app->dlg.active && !lmb_used_by_dlg)
+                /* RMB: Firearm ADS hold (smooth SLERP blend to ads_idle) or Heavy Melee swing */
+                app->surv.fp_anim.ads_active = (input::mouse_down(1) && app->eng.mouse_locked &&
+                                                !app->world.bmx.riding && !app->dlg.active);
+                bool trig_lmb   = (input::mouse_pressed(0) && app->eng.mouse_locked && !app->dlg.active && !lmb_used_by_dlg);
+                bool trig_heavy = false;
+                if (input::mouse_pressed(1) && app->eng.mouse_locked && !app->dlg.active && !app->world.bmx.riding)
+                {
+                    i32 shb_r = (app->surv.inv.selected_hotbar >= 0 && app->surv.inv.selected_hotbar < KIT_HOTBAR_SLOTS)
+                              ? app->surv.inv.selected_hotbar : 0;
+                    sea::item_inst_t *hit_r = sea::kit_inv_get_hotbar_item(&app->surv.inv, (u32)shb_r);
+                    sea::item_def_t  *hdf_r = hit_r ? sea::item_db_find(&app->surv.db, hit_r->def_id) : (sea::item_def_t *)(0);
+                    if (hdf_r && hdf_r->category == KIT_CAT_MELEE)
+                    {
+                        trig_heavy = true;
+                    }
+                }
+                if (trig_lmb || trig_heavy)
                 {
                     f32 admg = 0.0f;
                     f32 arng = 0.0f;
                     bool is_gun = false;
                     if (survival_use_equipped(&app->surv, &app->eng.world, &app->world.cm,
                                               &app->a3d, &app->bus, gpos, app->eng.cam.forward,
-                                              app->world.bmx.riding, &admg, &arng, &is_gun, &app->world))
+                                              app->world.bmx.riding, &admg, &arng, &is_gun, &app->world,
+                                              trig_heavy))
                     {
                         if (is_gun)
                         {
-                            vec3_f32_t mp = vec3_f32_add(app->eng.cam.pos, vec3_f32_mul_scalar(app->eng.cam.forward, 0.65f));
-                            mp = vec3_f32_add(mp, vec3_f32_mul_scalar(app->eng.cam.right, 0.16f));
-                            mp = vec3_f32_add(mp, vec3_f32_mul_scalar(app->eng.cam.up, -0.10f));
+                            vec3_f32_t mp = app->surv.last_muzzle_valid
+                                          ? app->surv.last_muzzle_pos
+                                          : vec3_f32_add(vec3_f32_add(app->eng.cam.pos, vec3_f32_mul_scalar(app->eng.cam.forward, 0.65f)),
+                                                         vec3_f32_add(vec3_f32_mul_scalar(app->eng.cam.right, 0.16f),
+                                                                      vec3_f32_mul_scalar(app->eng.cam.up, -0.10f)));
                             sea::particles_emit_burst(&app->particles, &app->surv.rng, mp, 6,
                                                       1.5f, 4.2f, vec3_f32(0.0f, 1.5f, 0.0f),
                                                       0.12f, 0.02f, 0.08f, 0.22f,
@@ -1724,18 +2036,61 @@ void paper_plains_run()
                 world_update(&app->world, &app->eng.world, &app->eng.cam, &app->pl, &app->bus, dt, &app->a3d);
                 sea::telemetry_add_chunk(&app->tel, chk_t0);
 
-                /* Subtle outdoor Paper Plains wind bed when outside Origin House and not in Vacuum Silence */
-                if (!world_is_under_sky_cover(&app->world, gpos) && !app->ents.vacuum_silence)
+                /* Subtle outdoor Paper Plains wind bed vs eerie indoor night house & low-Lucidity horror audio */
+                if (!app->ents.vacuum_silence)
                 {
-                    app->wind_sfx_accum = app->wind_sfx_accum + dt;
-                    if (app->wind_sfx_accum >= 6.5f)
+                    if (!world_is_under_sky_cover(&app->world, gpos))
                     {
-                        app->wind_sfx_accum = 0.0f;
-                        if (app->wind_sfx_h != 0)
+                        app->wind_sfx_accum = app->wind_sfx_accum + dt;
+                        if (app->wind_sfx_accum >= 6.5f)
                         {
-                            sea::audio3d_stop(&app->a3d, app->wind_sfx_h);
+                            app->wind_sfx_accum = 0.0f;
+                            if (app->wind_sfx_h != 0)
+                            {
+                                sea::audio3d_stop(&app->a3d, app->wind_sfx_h);
+                            }
+                            app->wind_sfx_h = sea::audio3d_play_at_named(&app->a3d, "sfx_wind_plains", gpos, 4.0f, 40.0f, 0.14f);
                         }
-                        app->wind_sfx_h = sea::audio3d_play_at_named(&app->a3d, "sfx_wind_plains", gpos, 4.0f, 40.0f, 0.14f);
+                    }
+                    else
+                    {
+                        u32 dhr = sea::clock_hour(&app->clk);
+                        if (dhr >= 20 || dhr < 5)
+                        {
+                            app->house_dread_accum = app->house_dread_accum + dt;
+                            if (app->house_dread_accum >= 18.0f)
+                            {
+                                app->house_dread_accum = 0.0f;
+                                u32 di = app->house_dread_idx % 3;
+                                app->house_dread_idx++;
+                                u8 *dsfx = (di == 0) ? "sfx_upstairs_creak"
+                                         : ((di == 1) ? "sfx_window_tap" : "sfx_knock_door_slow");
+                                vec3_f32_t dpos = (di == 0) ? vec3_f32(gpos.x, gpos.y + 3.2f, gpos.z)
+                                                : vec3_f32(gpos.x + 2.5f, gpos.y + 1.4f, gpos.z + 3.5f);
+                                sea::audio3d_play_at_named(&app->a3d, dsfx, dpos, 2.0f, 24.0f, 0.62f);
+                            }
+                        }
+                    }
+
+                    f32 cur_luc = sea::vitals_get(&app->surv.vitals, PP_VIT_LUCIDITY);
+                    f32 cur_hp  = sea::vitals_get(&app->surv.vitals, PP_VIT_HEALTH);
+                    if (cur_luc < 40.0f || cur_hp < 35.0f || app->shelter.breach_active)
+                    {
+                        app->heartbeat_accum = app->heartbeat_accum + dt;
+                        if (app->heartbeat_accum >= 2.4f)
+                        {
+                            app->heartbeat_accum = 0.0f;
+                            sea::audio3d_play_at_named(&app->a3d, "sfx_heartbeat_low_loop", gpos, 2.0f, 18.0f, 0.55f);
+                        }
+                    }
+                    if (cur_luc < 40.0f)
+                    {
+                        app->whisper_accum = app->whisper_accum + dt;
+                        if (app->whisper_accum >= 7.5f)
+                        {
+                            app->whisper_accum = 0.0f;
+                            sea::audio3d_play_at_named(&app->a3d, "sfx_whisper_static", gpos, 2.0f, 20.0f, 0.45f);
+                        }
                     }
                 }
 
@@ -1938,7 +2293,7 @@ void paper_plains_run()
             {
                 survival_draw_hud(&app->surv, &ui, vw, vh, &app->clk,
                                   app->world.bmx.riding, app->shelter.breach_active,
-                                  !modal && !app->dlg.active);
+                                  !modal && !app->dlg.active, &app->eng.assets, &app->assets);
                 if (!modal)
                 {
                     _pp_draw_goal_whisper(app, &ui, vw, vh);
@@ -1979,7 +2334,7 @@ void paper_plains_run()
                 if (app->inv_open)
                 {
                     u32 stier = survival_nearby_station(&app->world, gpos_now);
-                    if (survival_draw_inv_ui(&app->surv, &ui, vw, vh, stier))
+                    if (survival_draw_inv_ui(&app->surv, &ui, vw, vh, stier, &app->eng.assets, &app->assets))
                     {
                         app->inv_open = false;
                         sea::set_mouse_look(&app->eng, true);

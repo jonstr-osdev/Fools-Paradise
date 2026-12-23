@@ -96,6 +96,8 @@ void _test_gen9_3d_packets_and_tiley()
                                                   GEN9_MOCS_IDX_WB);
     _check_eq((i64)n_sba, 19, "gpu3d: STATE_BASE_ADDRESS length == 19 dwords");
     _check_hex((i64)out[0], 0x61010011, "gpu3d: STATE_BASE_ADDRESS DW0 == 0x61010011");
+    _check_hex((i64)out[3], (i64)(gpu_3d::encode_mocs7(GEN9_MOCS_IDX_WB) << 16),
+               "gpu3d: STATE_BASE_ADDRESS DW3[22:16] Stateless MOCS");
     _check_hex((i64)(out[4] & 0xFFFFF001), 0x02035001, "gpu3d: STATE_BASE_ADDRESS Surface Base + Modify");
     _check_hex((i64)(out[10] & 0xFFFFF001), 0x02005001, "gpu3d: STATE_BASE_ADDRESS Inst Base + Modify");
     _check_hex((i64)out[15], (16 << 12) | 1, "gpu3d: STATE_BASE_ADDRESS Inst Size 16 pages");
@@ -126,8 +128,9 @@ void _test_gen9_3d_packets_and_tiley()
     _check_eq((i64)n_dep, 8, "gpu3d: 3DSTATE_DEPTH_BUFFER length == 8 dwords");
     _check_hex((i64)out[0], GEN9_3DSTATE_DEPTH_BUF, "gpu3d: 3DSTATE_DEPTH_BUFFER opcode 0x78050006");
     _check_eq((i64)(out[1] & 0x3FFFF), 511, "gpu3d: Depth Tile-Y pitch-1 == 511");
-    _check_eq((i64)(out[6] & 0x7F), (i64)gpu_3d::encode_mocs7(GEN9_MOCS_IDX_WB),
-              "gpu3d: Depth DW6 MOCS == encode_mocs7(WB)");
+    _check_eq((i64)(out[5] & 0x7F), (i64)gpu_3d::encode_mocs7(GEN9_MOCS_IDX_WB),
+              "gpu3d: Depth DW5[6:0] MOCS == encode_mocs7(WB) (gen9.xml)");
+    _check_eq((i64)out[6], 0, "gpu3d: Depth DW6 TiledResourceMode == 0");
 
     u32 n_vs = gpu_3d::encode_3dstate_vs(&out[0], 0x100, 2, 2, true);
     _check_eq((i64)n_vs, 9, "gpu3d: 3DSTATE_VS length == 9 dwords");
@@ -138,6 +141,7 @@ void _test_gen9_3d_packets_and_tiley()
     _check_eq((i64)((out[6] >> 11) & 0x3F), 2, "gpu3d: 3DSTATE_VS DW6 URBEntryReadLength == 2");
     _check((out[7] & (1 << 2)) != 0, "gpu3d: 3DSTATE_VS DW7 bit 2 SIMD8DispatchEnable set");
     _check((out[7] & 1) != 0, "gpu3d: 3DSTATE_VS DW7 bit 0 FunctionEnable set");
+    _check_eq((i64)((out[8] >> 16) & 0x1F), 2, "gpu3d: 3DSTATE_VS DW8[20:16] VertexURBEntryOutputLength == 2");
 
     u32 n_sbe = gpu_3d::encode_3dstate_sbe(&out[0], 2, 1);
     _check_eq((i64)n_sbe, 6, "gpu3d: 3DSTATE_SBE length == 6 dwords");
@@ -270,7 +274,11 @@ void _test_gen9_p07_packets_and_descriptors()
 
     u32 n_vfi = gpu_3d::encode_vf_instancing(&out[0], 3, false, 0);
     _check_eq((i64)n_vfi, 3, "p07: 3DSTATE_VF_INSTANCING length == 3 dwords");
-    _check_hex((i64)out[0], 0x784A0001, "p07: 3DSTATE_VF_INSTANCING header == 0x784A0001");
+    _check_hex((i64)out[0], 0x78490001, "p07: 3DSTATE_VF_INSTANCING header == 0x78490001 (gen9.xml SubOp 73)");
+    _check_hex((i64)GEN9_3DSTATE_VF_SGVS, 0x784A0000, "p07: 3DSTATE_VF_SGVS header == 0x784A0000 (gen9.xml SubOp 74)");
+    _check_hex((i64)GEN9_3DSTATE_WM_DEPTH, 0x784E0002, "p07: 3DSTATE_WM_DEPTH_STENCIL header == 0x784E0002 (4 DWords)");
+    _check_hex((i64)GEN9_PRIM_RECTLIST, 0x0F, "p07: GEN9_PRIM_RECTLIST == 0x0F (NOT 0x06 TRIFAN)");
+    _check_hex((i64)GEN9_L3CNTLREG_3D_VAL, 0x60000060, "p07: L3CNTLREG == 0x60000060 (SLM=0, URB=48, ALL=48)");
     _check_eq((i64)out[1], 3, "p07: 3DSTATE_VF_INSTANCING VE index == 3, instancing off");
 
     // 7. Dynamic State Descriptor Writers (SF_CLIP_VP, CC_VP, SCISSOR, BLEND, CC_STATE, BORDER)
@@ -331,6 +339,7 @@ void _test_gen9_p07_packets_and_descriptors()
     _check_hex((i64)bbuf[16], GEN9_PIPELINE_SELECT_3D, "p07: preamble PIPELINE_SELECT = 3D follows CS stall");
 
     // Scan preamble stream for key fixed-function packets
+    bool found_draw_rect   = false;
     bool found_raster_back = false;
     bool found_sf_vp       = false;
     bool found_clip_xy     = false;
@@ -345,11 +354,20 @@ void _test_gen9_p07_packets_and_descriptors()
     bool found_push_gs     = false;
     for (u32 i = 0; i + 2 < b.count; i++)
     {
-        if (bbuf[i] == GEN9_3DSTATE_RASTER)
+        if (bbuf[i] == GEN9_3DSTATE_DRAWING_RECT)
+        {
+            found_draw_rect = (bbuf[i + 1] == 0) &&
+                              (bbuf[i + 2] == (((u32)599 << 16) | 799)) &&
+                              (i + 3 < b.count && bbuf[i + 3] == 0);
+        }
+        else if (bbuf[i] == GEN9_3DSTATE_RASTER)
         {
             found_raster_back = (((bbuf[i + 1] >> 16) & 3) == GEN9_CULL_BACK) &&
                                 ((bbuf[i + 1] & (1 << 21)) != 0) &&
-                                ((bbuf[i + 1] & (1 << 11)) != 0);
+                                ((bbuf[i + 1] & (1 << 1)) != 0) &&
+                                ((bbuf[i + 1] & (1 << 26)) != 0) &&
+                                ((bbuf[i + 1] & (1 << 0)) != 0) &&
+                                ((bbuf[i + 1] & (1 << 11)) == 0);
         }
         else if (bbuf[i] == GEN9_3DSTATE_SF)
         {
@@ -357,7 +375,8 @@ void _test_gen9_p07_packets_and_descriptors()
         }
         else if (bbuf[i] == GEN9_3DSTATE_CLIP)
         {
-            found_clip_xy = ((bbuf[i + 2] & ((u32)1 << 28)) != 0);
+            found_clip_xy = ((bbuf[i + 2] & ((u32)1 << 28)) != 0) &&
+                            ((bbuf[i + 2] & ((u32)1 << 20)) == 0);
         }
         else if (bbuf[i] == GEN9_3DSTATE_URB_HS)
         {
@@ -396,19 +415,20 @@ void _test_gen9_p07_packets_and_descriptors()
             found_push_gs = (bbuf[i + 1] == 0);
         }
     }
-    _check(found_raster_back, "p07: 3DSTATE_RASTER sets CULLMODE_BACK + CCW + ScissorRectEnable (bit 11)");
+    _check(found_draw_rect, "p07: preamble emits 3DSTATE_DRAWING_RECTANGLE (0,0)-(799,599)");
+    _check(found_raster_back, "p07: 3DSTATE_RASTER sets CULLMODE_BACK + CCW + ScissorEn(1) + ZClip(26,0)");
     _check(found_sf_vp, "p07: 3DSTATE_SF DW1 sets ViewportTransformEnable bit 1 (NOT bit 12)");
-    _check(found_clip_xy, "p07: 3DSTATE_CLIP DW2 sets ViewportXYClipTestEnable bit 28");
+    _check(found_clip_xy, "p07: 3DSTATE_CLIP DW2 sets ViewportXYClipTestEnable(28) and clears bit 20");
     _check(found_urb_hs2, "p07: 3DSTATE_URB_HS StartAddress == 2 (avoids PushConst [0..2) overlap)");
     _check(found_ps_extra, "p07: 3DSTATE_PS_EXTRA sets PixelShaderValid (31) | AttributeEnable (8)");
     _check(found_ps_blend, "p07: 3DSTATE_PS_BLEND sets HasWriteableRT bit 30 (NOT bit 31)");
     _check(found_vf && found_vf_sgvs && found_vf_topo, "p07: preamble emits 3DSTATE_VF, VF_SGVS, VF_TOPOLOGY(TRILIST=4)");
     _check(found_push_hs && found_push_ds && found_push_gs, "p07: preamble zeroes 3DSTATE_PUSH_ALLOC_HS/DS/GS");
 
-    // Verify 3DSTATE_PS_EXTRA PixelShaderKillsPixel encoding for SEA_BLEND_CUTOUT
+    // Verify 3DSTATE_PS_EXTRA PixelShaderKillsPixel encoding for SEA_BLEND_CUTOUT (gen9.xml bit 28!)
     gpu_3d::encode_3dstate_ps_extra(&out[0], true, true);
-    _check_hex((i64)out[1], (i64)(((u32)1 << 31) | ((u32)1 << 8) | ((u32)1 << 2)),
-               "p07: 3DSTATE_PS_EXTRA sets PixelShaderKillsPixel (bit 2) for cutout");
+    _check_hex((i64)out[1], (i64)(((u32)1 << 31) | ((u32)1 << 28) | ((u32)1 << 8)),
+               "p07: 3DSTATE_PS_EXTRA sets PixelShaderKillsPixel (bit 28) for cutout");
 
     // Verify cull_back=false encodes CULLMODE_NONE (1 << 16)
     gpu_3d::batch_init(&b, &bbuf[0], 512, 0x02045000);
@@ -478,12 +498,12 @@ void _test_gen9_eu_isa_and_shaders()
     gpu_eu::prog_t p;
     gpu_eu::prog_init(&p, &buf[0], 16);
 
-    // Emit MOV, ADD, PLN, SEND_SAMPLER, SEND_RT_WRITE(EOT)
+    // Emit MOV, ADD, PLN, SEND_SAMPLER, SEND_RT_WRITE(EOT from r112)
     gpu_eu::mov(&p, EU_EXEC_8, gpu_eu::grf(8, EU_TYPE_F), gpu_eu::imm_f32(1.0f));
     gpu_eu::add(&p, EU_EXEC_8, gpu_eu::grf(9, EU_TYPE_F), gpu_eu::grf(8, EU_TYPE_F), gpu_eu::grf(4, EU_TYPE_F));
     gpu_eu::pln(&p, EU_EXEC_8, gpu_eu::grf(10, EU_TYPE_F), gpu_eu::grf(4, EU_TYPE_F), gpu_eu::grf(2, EU_TYPE_F));
-    gpu_eu::send_sampler_2d(&p, 16, 10, 2, 4, 1, 0);
-    gpu_eu::send_rt_write(&p, 16, 4, 0, true, true);
+    gpu_eu::send_sampler_2d(&p, 112, 10, 2, 4, 1, 0);
+    gpu_eu::send_rt_write(&p, 112, 4, 0, true, true);
 
     _check_eq((i64)p.insn_count, 5, "eu: emitted 5 128-bit instructions");
     _check_eq((i64)gpu_eu::prog_bytes(&p), 80, "eu: program size == 80 bytes");
@@ -496,8 +516,33 @@ void _test_gen9_eu_isa_and_shaders()
     _check_eq((i64)((buf[12] >> 24) & 0x0F), EU_SFID_SAMPLER, "eu: insn3 SFID == SAMPLER (2)");
     _check_eq((i64)(buf[16] & 0x7F), EU_OP_SENDC, "eu: insn4 opcode == SENDC (0x32)");
     _check_eq((i64)((buf[16] >> 24) & 0x0F), EU_SFID_DP_RENDER, "eu: insn4 SFID == DP_RENDER (5)");
+    _check_eq((i64)((buf[18] >> 5) & 0xFF), 112, "eu: insn4 EOT SENDC src0 in r112..r127");
     _check((buf[19] & EU_SEND_EOT_BIT) != 0, "eu: insn4 EOT bit 127 set");
     _check(gpu_eu::validate(&p), "eu: valid shader passes gpu_eu::validate()");
+
+    // Verify auto-relocation when send_rt_write/send_urb_write EOT receives payload < r112
+    gpu_eu::prog_init(&p, &buf[0], 16);
+    gpu_eu::send_rt_write(&p, 16, 4, 0, true, true);
+    _check_eq((i64)p.insn_count, 5, "eu: EOT RT write from r16 auto-relocates via 4 MOVs -> r112..r115");
+    _check_eq((i64)((buf[4 * 4 + 2] >> 5) & 0xFF), 112, "eu: relocated EOT SENDC uses r112");
+    _check(gpu_eu::validate(&p), "eu: auto-relocated EOT RT write passes validator");
+
+    // Verify NOP encodes BRW_OPCODE_NOP (0x7E) and ILLEGAL (0x00) is rejected
+    gpu_eu::prog_init(&p, &buf[0], 16);
+    gpu_eu::nop(&p);
+    gpu_eu::send_rt_write(&p, 112, 4, 0, true, true);
+    _check_eq((i64)(buf[0] & 0x7F), 0x7E, "eu: nop() encodes BRW_OPCODE_NOP == 0x7E");
+    _check(gpu_eu::validate(&p), "eu: shader with valid 0x7E NOP passes validator");
+    buf[0] = 0;
+    _check(!gpu_eu::validate(&p), "eu: opcode 0x00 (BRW_OPCODE_ILLEGAL) rejected by validator");
+
+    // Raw EOT SEND with src0 < 112 MUST be rejected by validator (Gen9 PRM / Mesa brw_eu_validate.c)
+    gpu_eu::prog_init(&p, &buf[0], 16);
+    gpu_eu::emit_send(&p, true, EU_EXEC_8, EU_SFID_DP_RENDER,
+                      gpu_eu::reg_null(EU_TYPE_UD), gpu_eu::grf(16, EU_TYPE_F),
+                      ((u32)EU_RT_SUBTYPE_SIMD8 << 8) | ((u32)EU_RT_MSG_WRITE << 14) | (4 << 25) | EU_RT_LAST_RT_BIT | EU_SEND_EOT_BIT,
+                      false);
+    _check(!gpu_eu::validate(&p), "eu: raw EOT SENDC with src0 < 112 rejected by validator");
 
     // Negative validator checks: missing EOT must fail
     gpu_eu::prog_t bad;
@@ -525,7 +570,7 @@ void _test_gen9_eu_isa_and_shaders()
     u32 raw_ps[4];
     gpu_eu::prog_t bp;
     gpu_eu::prog_init(&bp, &raw_ps[0], 1);
-    gpu_eu::send_rt_write(&bp, 16, 4, 0, true, true);
+    gpu_eu::send_rt_write(&bp, 112, 4, 0, true, true);
     i32 blob_id = gpu_sh::register_blob_shader("Test-Blob", GPU_STAGE_POST,
                                                (u8 *)(0), 0, (u8 *)&raw_ps[0], 16, (u8 *)(0));
     _check(blob_id >= 0 && gpu_sh::compile_and_upload(gpu_sh::get(blob_id)),
@@ -583,7 +628,7 @@ void _test_gen9_eu_isa_and_shaders()
     _check_eq((i64)(ebuf[7 * 4 + 0] & 0x7F), EU_OP_DP3, "eu p07: dp3 opcode == 0x56");
     _check_eq((i64)(ebuf[8 * 4 + 0] & 0x7F), EU_OP_DP4, "eu p07: dp4 opcode == 0x54");
     _check_eq((i64)(ebuf[9 * 4 + 0] & 0x7F), EU_OP_MATH, "eu p07: math2 opcode == 0x38");
-    _check_eq((i64)((ebuf[9 * 4 + 0] >> 24) & 0x0F), EU_MATH_POW, "eu p07: math2 fc == EU_MATH_POW (9)");
+    _check_eq((i64)((ebuf[9 * 4 + 0] >> 24) & 0x0F), EU_MATH_POW, "eu p07: math2 fc == EU_MATH_POW (10)");
     _check_eq((i64)(ebuf[10 * 4 + 0] & 0x7F), EU_OP_LRP, "eu p07: lrp_f32 opcode == 0x5C");
     _check_eq((i64)((ebuf[10 * 4 + 1] >> 24) & 0xFF), 17, "eu p07: lrp_f32 Align16 dst_reg_nr in DW1[31:24] == 17");
 
@@ -1079,7 +1124,7 @@ void _test_gen9_p08_hw_bringup_sim3d()
     gpu_sh::shader_t *sh_warm    = gpu_sh::get(GPU_SH_POST_BAYER_WARM);
     gpu_sh::shader_t *sh_crt     = gpu_sh::get(GPU_SH_POST_CRT_BAYER);
 
-    _check_eq((i64)sh_dclear->eu_ps_insns, 2, "p08: Depth-Clear PS is exactly 2 EU instructions");
+    _check_eq((i64)sh_dclear->eu_ps_insns, 5, "p08: Depth-Clear PS is exactly 5 EU instructions (r112..r115 EOT)");
     _check(sh_solid->eu_vs_insns >= 60 && sh_solid->eu_vs_insns < GPU_EU_BUILD_CAP_INSNS,
            "p08: Rigid SOA VS instruction count in expected range");
     _check(sh_gouraud->eu_vs_insns >= 100 && sh_gouraud->eu_vs_insns < GPU_EU_BUILD_CAP_INSNS,
@@ -2504,6 +2549,32 @@ void _test_gpu_lifecycle_and_ops()
     gpu::unmap(s2);
     c::free((u8 *)b1);
     c::free((u8 *)b2);
+
+    // Regression guard: chain_execute MUST run CPU post-FX fallback if hw_3d_raster_ready == 0
+    // (prevents solid black 3D viewport on T470 if user toggles HD520-3D when diag hasn't passed)
+    gfx3d::ctx_t fb_ctx;
+    gfx3d::ctx_init(&fb_ctx);
+    fb_ctx.hw_3d_raster_ready = 0;
+    gfx3d::target_t fb_src;
+    gfx3d::target_t fb_dst;
+    gfx3d::target_create(&fb_src, 32, 32, false);
+    gfx3d::target_create(&fb_dst, 32, 32, false);
+    for (u32 pi = 0; pi < 32 * fb_src.stride_px; pi++)
+    {
+        fb_src.canvas->buf[pi] = 0xFF4090D0;
+        fb_dst.canvas->buf[pi] = 0xFF000000;
+    }
+    gfx3d::pass_chain_t fb_ch;
+    gfx3d::chain_begin(&fb_ch);
+    gfx3d::chain_add_post(&fb_ch, &fb_dst, &fb_src, GPU_SH_POST_BAYER_BRYCE);
+    gpu::set_mode(GPU_MODE_SIM_3D);
+    bool fb_ok = gfx3d::chain_execute(&fb_ctx, &fb_ch);
+    _check(fb_ok && (fb_dst.canvas->buf[16 * fb_dst.stride_px + 16] & 0x00FFFFFF) != 0,
+           "gpu: chain_execute preserves non-black CPU post-FX fallback when hw_3d_raster_ready == 0");
+    gpu::set_mode(GPU_MODE_CPU_SW);
+    gfx3d::target_destroy(&fb_dst);
+    gfx3d::target_destroy(&fb_src);
+    gfx3d::ctx_shutdown(&fb_ctx);
 
     // Shutdown must release all BCS + RCS DMA slabs cleanly with zero PMM leaks
     gpu::shutdown();

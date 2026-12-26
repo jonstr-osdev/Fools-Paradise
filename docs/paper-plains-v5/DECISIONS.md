@@ -56,3 +56,24 @@
 
 ### D2.4 — Backward-Compatible Legacy Save Ground Safety
 - **Decision:** `world_clamp_outdoor_gpos` lifts loaded outdoor player, BMX, ground drops, and deployables above live `terrain_height_at` (and steps player/BMX downhill off unclimable slopes `ny < 0.72`) while leaving interior positions (`world_is_inside_house`) untouched.
+
+---
+
+## Session 3 Decisions
+
+### D3.1 — Incremental Double-Buffered Distant Terrain LOD
+- **Decision:** Upgraded `sea::terrain_lod_t` in `lib/sea/biomes.mosl` from synchronous 66–96 ms chunk-crossing rebuilds to a pre-allocated double-buffered incremental builder (`mesh_back` + back color/height/dist arrays, 1 ring or 2 quad bands per frame, deferred whenever `chunks_update` loaded a chunk on the same frame, O(1) atomic pointer swap on completion). Synchronous `terrain_lod_rebuild` runs only at startup, explicit test calls, or `>= 6`-chunk (`192 m`) teleports.
+- **Outcome:** Eliminated synchronous chunk-crossing LOD frame stalls (`max_us` fell from `96.7 ms` pre-Session-3 to `24.2 ms` in dense 21-chunk forest traversal under QEMU TCG, `0` per-frame heap churn).
+
+### D3.2 — Chunk-Batched 7-Layer Forest Architecture & Bounded LRU Record Cache
+- **Decision:** Author all wilderness forests in `projects/paper_plains/forest.mosl` using independent RNG seeds (`PP_WORLD_SEED ^ 0x464F524553543033` / `0x554E444552425255`) so procedural buildings, loot, encounters, and world seeds remain untouched.
+- **Batching & Budgets:** Merge every wooded chunk's multi-tier trunks, buttressed roots, drooping bough skirts (with downward-facing canopy undersides), snags, fallen logs, mossy boulders, shrubs, ferns, and ground tufts into 1 static chunk mesh (`<= 1400` tris, typical dense Pine Hills `~644` tris) + 1 tiny wind-sway shrub accent mesh (`<= 160` tris, typical `~24` tris) owned directly by `sea::chunk_slot_t` (`veg_mesh_h`/`veg_ent_h`/`sway_mesh_h`/`sway_ent_h`) for automatic leak-free unload cleanup. Spawn lightweight invisible `SEA_LAYER_WORLD` trunk/boulder AABBs (`<= 16`/chunk, 0 draw calls) so large trunks provide accurate movement collision, firearm cover, creature LOS obstruction, and `nav_grid_t` obstacles while overhanging foliage stays completely non-blocking.
+- **Single Source of Truth:** A bounded 32-slot LRU chunk tree-record cache (`pp_forest_cache_t`, 0 steady-state allocs) feeds chunk mesh emission, physical canopy queries, and legacy save trunk clearance deterministically.
+
+### D3.3 — Physical Canopy Sky Cover Replacing Blanket Pine Hills Exemption
+- **Decision:** Removed `if (bid == PP_BIOME_PINES) return true;` in `world_is_under_sky_cover` and replaced it with `forest_eval_canopy_cover(pw, gpos) >= 0.55f`, evaluated directly from deterministic generated mature/old-growth/landmark crowns across the player chunk and neighbor crown margin (`11.5 m`).
+- **Gameplay Consequence:** Dense overhanging conifer crowns genuinely break Triangle-Skimmer aerial surveillance/beams while open clearings inside Pine Hills remain exposed; building roofs, Highway Overpass, and `SEA_VOL_SKY_COVER` volumes remain intact; coverage is identical across chunk unload/reload, origin rebasing, and save/reload.
+- **Audio Distinction:** Split `app_update_biome_ambience` and night indoor dread cues (`sfx_upstairs_creak`/`sfx_window_tap`/`sfx_knock_door_slow`) to check `world_is_inside_house` rather than `world_is_under_sky_cover`, preventing outdoor trees from triggering house creaks while keeping `sfx_pine_wind_loop` at full woodland gain outdoors with occasional natural wind lulls and sparse distant 3D timber/branch creaks.
+
+### D3.4 — Pastel PSX Forest Palette & Readable Night Canopy Floor
+- **Decision:** Tuned procedural bark (`rgb(138..176, 102..136, 78..102)`), spruce/pine foliage (`rgb(66..128, 116..178, 90..138)` with `0.80×` underside ceilings), and ferns (`rgb(102..168, 158..170, 106..114)`) specifically for Paper Plains' 24-color PSX Bayer palettes so backlit trunks and overhead boughs preserve warm redwood and deep spruce tones instead of crushing to solid navy. Enforced readable canopy ambient floors (`0.36` day, `0.26` night with `sun_strength >= 0.28` moonlit fill) and subtle depression mist (`fog_end >= 48 m`) so nighttime forests remain eerie yet navigable.

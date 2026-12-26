@@ -296,6 +296,43 @@ struct pp_bmx_t
     u64        sfx_h;
 };
 
+#define PP_FOREST_MAX_TREES      22
+#define PP_FOREST_CACHE_SLOTS    32
+
+struct pp_forest_tree_t
+{
+    f32 x;
+    f32 y;
+    f32 z;
+    f32 height;
+    f32 trunk_r;
+    f32 crown_r;
+    f32 canopy_base_y;
+    f32 yaw;
+    u8  kind;
+    u8  variant;
+    u8  _pad[2];
+};
+
+struct pp_forest_chunk_rec_t
+{
+    i32              cx;
+    i32              cz;
+    u32              last_used;
+    u32              count;
+    u8               valid;
+    u8               biome_id;
+    u8               _pad[2];
+    f32              avg_density;
+    pp_forest_tree_t trees[PP_FOREST_MAX_TREES];
+};
+
+struct pp_forest_cache_t
+{
+    u32                   tick;
+    pp_forest_chunk_rec_t slots[PP_FOREST_CACHE_SLOTS];
+};
+
 struct pp_world_t
 {
     sea::biome_world_t bw;
@@ -392,6 +429,8 @@ struct pp_world_t
     u32                prev_ints;
     sea::world_t      *world_ref;
     sea::terrain_lod_t ter_lod;
+    pp_forest_cache_t *forest_cache;
+    f32                forest_wind_time;
     u64                volume_ents[PP_MAX_VOLUME_ENTS];
     u32                volume_ent_count;
 };
@@ -2949,6 +2988,11 @@ bool _ppw_plan_chunk_building(pp_world_t *pw, sea::world_t *w, i32 cx, i32 cz, u
     return false;
 }
 
+} // namespace pp
+#include "/projects/paper_plains/forest.mosl"
+namespace pp
+{
+
 //# Pre-mesh chunk hook: stamps a watertight per-building flat terrain pad BEFORE biomes_build_chunk_mesh!
 void _ppw_on_prepare_chunk(u8 *ctx_ptr, sea::biome_chunk_arg_t *arg)
 {
@@ -4105,6 +4149,7 @@ void _ppw_on_spawn_chunk(u8 *ctx_ptr, sea::biome_chunk_arg_t *arg)
                             vec3_f32(btx - orig.x, max_f32(sea::terrain_height_at(&pw->ter, btx, btz), PP_CREEK_WATER_Y + 0.05f),
                                      btz - orig.z),
                             vec3_f32(0.0f, (f32)(cq & 3) * HALF_PI_F32 - HALF_PI_F32, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+            forest_spawn_chunk(pw, arg->world, arg->slot, arg->cx, arg->cz, arg->biome_id, &bplan);
             return;
         }
 
@@ -4189,6 +4234,8 @@ void _ppw_on_spawn_chunk(u8 *ctx_ptr, sea::biome_chunk_arg_t *arg)
                 }
             }
         }
+        /* Multi-layer bankside pines, saplings, ferns & mossy boulders along dry creek banks */
+        forest_spawn_chunk(pw, arg->world, arg->slot, arg->cx, arg->cz, arg->biome_id, &bplan);
         return;
     }
 
@@ -4330,11 +4377,12 @@ void _ppw_on_spawn_chunk(u8 *ctx_ptr, sea::biome_chunk_arg_t *arg)
             _ppw_solid_prop(arg->world, arg->slot, pa->m_v4_forest_trail_sign, 0,
                             vec3_f32(tsx - orig.x, sea::terrain_height_at(&pw->ter, tsx, tsz), tsz - orig.z),
                             vec3_f32(0.0f, (f32)(pq & 3) * HALF_PI_F32, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+            forest_spawn_chunk(pw, arg->world, arg->slot, arg->cx, arg->cz, arg->biome_id, &bplan);
             return;
         }
         /* Occasional Ranger Lookout Tower (open stilts!) OR 90s Campsite clearing (flat/foothill ground only!) */
         f32 cy = sea::terrain_height_at(&pw->ter, hx, hz);
-        if (sea::rng_chance(&rng, 0.24f) && sea::biomes_road_mask(&pw->bw, hx, hz) < 0.08f &&
+        if (((pnh >> 4) & 3) == 0 && sea::biomes_road_mask(&pw->bw, hx, hz) < 0.08f &&
             sea::terrain_normal_at(&pw->ter, hx, hz, 1.0f).y >= 0.85f &&
             sea::terrain_mountain_height(&pw->ter, hx, hz) <= 18.0f)
         {
@@ -4367,57 +4415,8 @@ void _ppw_on_spawn_chunk(u8 *ctx_ptr, sea::biome_chunk_arg_t *arg)
                                 vec3_f32(0.0f, 0.1f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
             }
         }
-        /* Dense V4 Pine Hills forest floor: dense clusters, saplings, moss logs, granite boulders & outcrops */
-        for (i32 fi = 0; fi < 6; fi++)
-        {
-            f32 px = cx0 + sea::rng_range_f32(&rng, 4.0f, 28.0f);
-            f32 pz = cz0 + sea::rng_range_f32(&rng, 4.0f, 28.0f);
-            if (sea::biomes_road_mask(&pw->bw, px, pz) > 0.05f ||
-                (abs_f32(px - hx) < 5.0f && abs_f32(pz - hz) < 5.0f))
-            {
-                continue;
-            }
-            if (sea::terrain_normal_at(&pw->ter, px, pz, 0.7f).y < 0.70f ||
-                sea::terrain_mountain_height(&pw->ter, px, pz) > 56.0f)
-            {
-                continue;
-            }
-            f32 py = sea::terrain_height_at(&pw->ter, px, pz);
-            f32 ry = sea::rng_range_f32(&rng, 0.0f, 6.28f);
-            u32 pk = (pnh + (u32)fi * 5) % 6;
-            if (pk == 0 || pk == 1)
-            {
-                _ppw_solid_prop(arg->world, arg->slot, pa->m_v4_pine_cluster_dense, 0,
-                                vec3_f32(px - orig.x, py, pz - orig.z),
-                                vec3_f32(0.0f, ry, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF,
-                                vec3_f32(0.55f, 2.4f, 0.55f), vec3_f32(0.0f, 2.4f, 0.0f));
-            }
-            else if (pk == 2)
-            {
-                _ppw_solid_prop(arg->world, arg->slot, pa->m_v4_pine_sapling, 0,
-                                vec3_f32(px - orig.x, py, pz - orig.z),
-                                vec3_f32(0.0f, ry, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF,
-                                vec3_f32(0.25f, 1.0f, 0.25f), vec3_f32(0.0f, 1.0f, 0.0f));
-            }
-            else if (pk == 3)
-            {
-                _ppw_solid_prop(arg->world, arg->slot, pa->m_v4_fallen_moss_log, 0,
-                                vec3_f32(px - orig.x, py, pz - orig.z),
-                                vec3_f32(0.0f, ry, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
-            }
-            else if (pk == 4)
-            {
-                _ppw_solid_prop(arg->world, arg->slot, pa->m_v4_granite_boulder_a, 0,
-                                vec3_f32(px - orig.x, py, pz - orig.z),
-                                vec3_f32(0.0f, ry, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
-            }
-            else
-            {
-                _ppw_solid_prop(arg->world, arg->slot, pa->m_v4_granite_cliff_outcrop, 0,
-                                vec3_f32(px - orig.x, py, pz - orig.z),
-                                vec3_f32(0.0f, ry, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
-            }
-        }
+        /* Session 3: Chunk-batched multi-layer conifer forest (saplings -> 42m landmark giants, clearings & trails) */
+        forest_spawn_chunk(pw, arg->world, arg->slot, arg->cx, arg->cz, arg->biome_id, &bplan);
         return;
     }
 
@@ -4537,24 +4536,24 @@ void _ppw_on_spawn_chunk(u8 *ctx_ptr, sea::biome_chunk_arg_t *arg)
                                 vec3_f32(0.0f, hyaw + 0.4f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
             }
         }
+        forest_spawn_chunk(pw, arg->world, arg->slot, arg->cx, arg->cz, arg->biome_id, &bplan);
         return;
     }
 
-    /* Pine trees (V2 tall pine & gnarled dead trees) in Pine Hills & Suburbia edges; wheat tufts & destructible hay bales in Plains */
-    i32 nprops = (arg->biome_id == PP_BIOME_PINES) ? 6 : 3;
-    for (i32 i = 0; i < nprops; i++)
+    /* Wheat tufts & destructible hay bales in Plains; Session 3 batched woodland across Suburbia/Plains/Foothills */
+    if (arg->biome_id == PP_BIOME_PLAINS)
     {
-        f32 px = cx0 + sea::rng_range_f32(&rng, 4.0f, 28.0f);
-        f32 pz = cz0 + sea::rng_range_f32(&rng, 4.0f, 28.0f);
-        if (sea::biomes_road_mask(&pw->bw, px, pz) > 0.05f)
+        for (i32 i = 0; i < 3; i++)
         {
-            continue;
-        }
-        f32 pny = sea::terrain_normal_at(&pw->ter, px, pz, 0.7f).y;
-        f32 pmh = sea::terrain_mountain_height(&pw->ter, px, pz);
-        f32 py = sea::terrain_height_at(&pw->ter, px, pz);
-        if (arg->biome_id == PP_BIOME_PLAINS)
-        {
+            f32 px = cx0 + sea::rng_range_f32(&rng, 4.0f, 28.0f);
+            f32 pz = cz0 + sea::rng_range_f32(&rng, 4.0f, 28.0f);
+            if (sea::biomes_road_mask(&pw->bw, px, pz) > 0.05f)
+            {
+                continue;
+            }
+            f32 pny = sea::terrain_normal_at(&pw->ter, px, pz, 0.7f).y;
+            f32 pmh = sea::terrain_mountain_height(&pw->ter, px, pz);
+            f32 py = sea::terrain_height_at(&pw->ter, px, pz);
             if (pny < 0.82f || pmh > 14.0f)
             {
                 continue;
@@ -4581,23 +4580,8 @@ void _ppw_on_spawn_chunk(u8 *ctx_ptr, sea::biome_chunk_arg_t *arg)
                 sea::chunk_track_entity(arg->slot, wh);
             }
         }
-        else
-        {
-            if (pny < 0.70f || pmh > 56.0f)
-            {
-                continue;
-            }
-            f32 sc = sea::rng_range_f32(&rng, 0.85f, 1.25f);
-            bool dead = (pa->m_dead_tree != 0 && (sea::rng_u32(&rng) % 5) == 0);
-            u64 tmh = dead ? pa->m_dead_tree : ((pa->m_pine_tall != 0) ? pa->m_pine_tall : pa->m_tree);
-            _ppw_solid_prop(arg->world, arg->slot, tmh, 0,
-                            vec3_f32(px - orig.x, py, pz - orig.z),
-                            vec3_f32(0.0f, sea::rng_range_f32(&rng, 0.0f, 6.28f), 0.0f),
-                            vec3_f32(sc, sc, sc), 0xFFFFFFFF,
-                            vec3_f32(0.32f, 1.8f, 0.32f),
-                            vec3_f32(0.0f, 1.8f, 0.0f));
-        }
     }
+    forest_spawn_chunk(pw, arg->world, arg->slot, arg->cx, arg->cz, arg->biome_id, &bplan);
 
     /* Occasional roadside streetlight + V2 utility pole in Suburbia (valley/flat curb only, never on mountains!) */
     if (arg->biome_id == PP_BIOME_SUBURBIA && ((arg->cx + arg->cz) & 1) == 0)
@@ -5115,9 +5099,10 @@ void world_init(pp_world_t *pw, sea::world_t *w, pp_assets_t *pa, u8 gender = 0,
         return;
     }
     c::memset((u8 *)pw, 0, sizeof(pp_world_t));
-    pw->assets    = pa;
-    pw->gender    = gender;
-    pw->world_ref = w;
+    pw->assets       = pa;
+    pw->gender       = gender;
+    pw->world_ref    = w;
+    pw->forest_cache = (pp_forest_cache_t *)c::calloc(1, sizeof(pp_forest_cache_t));
 
     /* Load canonical /projects/paper_plains/world.seaworld (terrain, 7 biomes, creek water) */
     u32 creek_mask = (u32)1 << PP_BIOME_CREEK;
@@ -5538,6 +5523,7 @@ vec3_f32_t world_clamp_outdoor_gpos(pp_world_t *pw, vec3_f32_t gpos, f32 clearan
             res.z = res.z + (gn.z / hlen) * 4.5f;
         }
     }
+    res = forest_nudge_clear_of_trunks(pw, res, 0.55f);
     f32 ty = sea::terrain_height_at(&pw->ter, res.x, res.z);
     if (res.y < ty + clearance)
     {
@@ -6050,6 +6036,11 @@ void world_shutdown(pp_world_t *pw, sea::world_t *w)
         pw->drop_seq         = 0;
     }
     pw->world_ref = (sea::world_t *)(0);
+    if (pw->forest_cache)
+    {
+        c::free((u8 *)pw->forest_cache);
+        pw->forest_cache = (pp_forest_cache_t *)(0);
+    }
     sea::terrain_lod_shutdown(&pw->ter_lod, w);
     sea::nav_shutdown(&pw->nav_back);
     sea::nav_shutdown(&pw->nav);
@@ -6198,9 +6189,8 @@ bool world_is_under_sky_cover(pp_world_t *pw, vec3_f32_t gpos)
             return true;
         }
     }
-    /* Dense Pine Hills canopy grants partial overhead cover */
-    u32 bid = sea::biomes_sample_id(&pw->bw, gpos.x, gpos.z);
-    if (bid == PP_BIOME_PINES)
+    /* Session 3: Real physical canopy coverage from deterministic generated tree crowns (NO blanket biome pass!) */
+    if (forest_eval_canopy_cover(pw, gpos) >= 0.55f)
     {
         return true;
     }
@@ -6466,7 +6456,7 @@ void world_update(pp_world_t *pw, sea::world_t *w, gfx_camera_f32_t *cam,
     pw->last_loaded_chunks = loaded_now;
     bool rebased           = sea::chunks_rebase_origin(&pw->cm, w, cam, pl, 256.0f);
     vec3_f32_t gpos        = sea::chunks_local_to_global(&pw->cm, pl->feet_pos);
-    sea::terrain_lod_update(&pw->ter_lod, &pw->bw, &pw->ter, &pw->cm, w, gpos);
+    sea::terrain_lod_update(&pw->ter_lod, &pw->bw, &pw->ter, &pw->cm, w, gpos, loaded_now > 0);
     u32 live_ints          = sea::biomes_update_interiors(&pw->bw, w, gpos, pw->cm.origin_offset);
 
     if (loaded_now > 0 || rebased || pw->cm.active_count != pw->prev_chunks || live_ints != pw->prev_ints)
@@ -6855,8 +6845,10 @@ void world_update(pp_world_t *pw, sea::world_t *w, gfx_camera_f32_t *cam,
         fe->rot.z = cos_f32(ph * 1.4f) * 0.28f;
     }
 
-    /* Advance scrolling creek water UVs & gentle shoreline-damped ripples */
+    /* Advance scrolling creek water UVs & gentle shoreline-damped ripples + subtle forest foliage wind sway */
     sea::water_update_time(&pw->water, w, dt);
+    pw->forest_wind_time = pw->forest_wind_time + dt;
+    forest_update_wind(pw, w, gpos, pw->forest_wind_time);
 
     /* Update BMX world tracking + gravel noise stimulus while pedaling (dismount in deep creek water) */
     if (pw->bmx.riding)

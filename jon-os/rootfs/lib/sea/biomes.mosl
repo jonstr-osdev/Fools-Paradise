@@ -1189,22 +1189,33 @@ void biomes_bind_chunks(biome_world_t *bw, chunk_mgr_t *cm, terrain_t *t, u64 te
 struct terrain_lod_t
 {
     mesh_t     *mesh;
+    mesh_t     *mesh_back;
     u64         ent_h;
     u32        *tri_base_col;
     f32        *tri_avg_h;
     f32        *tri_dist;
+    u32        *back_base_col;
+    f32        *back_avg_h;
+    f32        *back_dist;
     vec3_f32_t *scratch_pts;
     vec3_f32_t  anchor_gpos;
+    vec3_f32_t  pend_anchor_gpos;
     i32         anchor_cx;
     i32         anchor_cz;
+    i32         pend_cx;
+    i32         pend_cz;
     u32         tri_count;
+    u32         back_tri_count;
     u32         rebuild_count;
     u32         last_horizon_col;
     f32         last_fog_mult;
     u8          initialized;
     u8          built;
     u8          atmo_dirty;
-    u8          _pad;
+    u8          rebuilding;
+    u8          rb_phase;   /* 0 = sampling vertex rings, 1 = building quad bands */
+    u8          rb_cursor;  /* next ring or band index */
+    u8          _pad[2];
 };
 
 f32 _ter_lod_ring_radius(i32 ri)
@@ -1307,7 +1318,103 @@ void terrain_lod_apply_atmosphere(terrain_lod_t *lod, u32 horizon_col, f32 fog_m
     }
 }
 
-//# Rebuild concentric distant terrain LOD mesh in-place around snapped chunk (ccx, ccz) with zero heap churn.
+void _ter_lod_sample_ring(terrain_t *t, vec3_f32_t *pts, f32 ax, f32 az, i32 ri)
+{
+    f32 inv_segs = 1.0f / (f32)SEA_TERRAIN_LOD_SEGS;
+    f32 R      = _ter_lod_ring_radius(ri);
+    f32 y_bias = (ri == 0) ? -1.45f : ((ri == 1) ? -0.32f : 0.0f);
+    i32 base   = ri * SEA_TERRAIN_LOD_PERIM;
+
+    for (i32 k = 0; k < SEA_TERRAIN_LOD_PERIM; k++)
+    {
+        i32 side = k / SEA_TERRAIN_LOD_SEGS;
+        i32 j    = k % SEA_TERRAIN_LOD_SEGS;
+        f32 u    = (f32)j * inv_segs;
+        f32 ox   = 0.0f;
+        f32 oz   = 0.0f;
+        if (side == 0)
+        {
+            ox = -R + 2.0f * R * u;
+            oz =  R;
+        }
+        else if (side == 1)
+        {
+            ox =  R;
+            oz =  R - 2.0f * R * u;
+        }
+        else if (side == 2)
+        {
+            ox =  R - 2.0f * R * u;
+            oz = -R;
+        }
+        else
+        {
+            ox = -R;
+            oz = -R + 2.0f * R * u;
+        }
+
+        f32 wy = terrain_height_at(t, ax + ox, az + oz);
+        pts[base + k] = vec3_f32(ox, wy + y_bias, oz);
+    }
+}
+
+u32 _ter_lod_build_band(biome_world_t *bw, vec3_f32_t *pts, mesh_t *m,
+                        u32 *dst_base_col, f32 *dst_avg_h, f32 *dst_dist,
+                        f32 ax, f32 az, i32 ri, u32 ti)
+{
+    i32 b_in   = ri * SEA_TERRAIN_LOD_PERIM;
+    i32 b_out  = (ri + 1) * SEA_TERRAIN_LOD_PERIM;
+    f32 yb_in  = (ri == 0) ? -1.45f : ((ri == 1) ? -0.32f : 0.0f);
+    f32 yb_out = (ri + 1 == 1) ? -0.32f : 0.0f;
+    f32 yb_avg = (yb_in + yb_out) * 0.5f;
+    bool allow_road = (ri <= 4);
+
+    for (i32 k = 0; k < SEA_TERRAIN_LOD_PERIM; k++)
+    {
+        i32 kn = (k + 1 < SEA_TERRAIN_LOD_PERIM) ? (k + 1) : 0;
+        vec3_f32_t p_in0  = pts[b_in  + k];
+        vec3_f32_t p_in1  = pts[b_in  + kn];
+        vec3_f32_t p_out0 = pts[b_out + k];
+        vec3_f32_t p_out1 = pts[b_out + kn];
+
+        vec3_f32_t n0 = vec3_f32_normalize(vec3_f32_cross(vec3_f32_sub(p_out1, p_out0),
+                                                          vec3_f32_sub(p_in1,  p_out0)));
+        vec3_f32_t n1 = vec3_f32_normalize(vec3_f32_cross(vec3_f32_sub(p_in1,  p_out0),
+                                                          vec3_f32_sub(p_in0,  p_out0)));
+        f32 qcx = (p_in0.x + p_in1.x + p_out0.x + p_out1.x) * 0.25f;
+        f32 qcy = (p_in0.y + p_in1.y + p_out0.y + p_out1.y) * 0.25f - yb_avg;
+        f32 qcz = (p_in0.z + p_in1.z + p_out0.z + p_out1.z) * 0.25f;
+        f32 qny = (n0.y < n1.y) ? n0.y : n1.y;
+        f32 qd  = sqrt_f32(qcx * qcx + qcz * qcz);
+        u32 qcol = biomes_eval_terrain_color(bw, ax + qcx, az + qcz, qcy, qny, allow_road);
+        f32 aspect0 = clamp_f32(0.86f + (n0.x * 0.22f - n0.z * 0.12f) * clamp_f32(1.0f - n0.y, 0.0f, 1.0f) * 1.4f, 0.72f, 1.12f);
+        f32 aspect1 = clamp_f32(0.86f + (n1.x * 0.22f - n1.z * 0.12f) * clamp_f32(1.0f - n1.y, 0.0f, 1.0f) * 1.4f, 0.72f, 1.12f);
+        u32 c0 = (qcy > 10.0f) ? _ter_lod_scale_rgb(qcol, aspect0) : qcol;
+        u32 c1 = (qcy > 10.0f) ? _ter_lod_scale_rgb(qcol, aspect1) : qcol;
+
+        if (ti < SEA_TERRAIN_LOD_TRIS)
+        {
+            dst_base_col[ti] = c0;
+            dst_avg_h[ti]    = (p_out0.y + p_out1.y + p_in1.y) * 0.3333333f - yb_avg;
+            dst_dist[ti]     = qd;
+            mesh_push_tri_col(m, p_out0, p_out1, p_in1,
+                              vec2_f32(0.0f, 0.0f), vec2_f32(1.0f, 0.0f), vec2_f32(1.0f, 1.0f), c0);
+            ti++;
+        }
+        if (ti < SEA_TERRAIN_LOD_TRIS)
+        {
+            dst_base_col[ti] = c1;
+            dst_avg_h[ti]    = (p_out0.y + p_in1.y + p_in0.y) * 0.3333333f - yb_avg;
+            dst_dist[ti]     = qd;
+            mesh_push_tri_col(m, p_out0, p_in1, p_in0,
+                              vec2_f32(0.0f, 0.0f), vec2_f32(1.0f, 1.0f), vec2_f32(0.0f, 1.0f), c1);
+            ti++;
+        }
+    }
+    return ti;
+}
+
+//# Synchronously rebuild concentric distant terrain LOD mesh in-place around snapped chunk (ccx, ccz).
 void terrain_lod_rebuild(terrain_lod_t *lod, biome_world_t *bw, terrain_t *t,
                          chunk_mgr_t *cm, world_t *w, i32 ccx, i32 ccz)
 {
@@ -1322,50 +1429,15 @@ void terrain_lod_rebuild(terrain_lod_t *lod, biome_world_t *bw, terrain_t *t,
     lod->anchor_cx   = ccx;
     lod->anchor_cz   = ccz;
     lod->anchor_gpos = vec3_f32(ax, 0.0f, az);
-
-    f32 inv_segs = 1.0f / (f32)SEA_TERRAIN_LOD_SEGS;
-    vec3_f32_t *pts = lod->scratch_pts;
+    lod->rebuilding  = 0;
+    lod->rb_phase    = 0;
+    lod->rb_cursor   = 0;
 
     for (i32 ri = 0; ri < SEA_TERRAIN_LOD_RINGS; ri++)
     {
-        f32 R      = _ter_lod_ring_radius(ri);
-        f32 y_bias = (ri == 0) ? -1.45f : ((ri == 1) ? -0.32f : 0.0f);
-        i32 base   = ri * SEA_TERRAIN_LOD_PERIM;
-
-        for (i32 k = 0; k < SEA_TERRAIN_LOD_PERIM; k++)
-        {
-            i32 side = k / SEA_TERRAIN_LOD_SEGS;
-            i32 j    = k % SEA_TERRAIN_LOD_SEGS;
-            f32 u    = (f32)j * inv_segs;
-            f32 ox   = 0.0f;
-            f32 oz   = 0.0f;
-            if (side == 0)
-            {
-                ox = -R + 2.0f * R * u;
-                oz =  R;
-            }
-            else if (side == 1)
-            {
-                ox =  R;
-                oz =  R - 2.0f * R * u;
-            }
-            else if (side == 2)
-            {
-                ox =  R - 2.0f * R * u;
-                oz = -R;
-            }
-            else
-            {
-                ox = -R;
-                oz = -R + 2.0f * R * u;
-            }
-
-            f32 wy = terrain_height_at(t, ax + ox, az + oz);
-            pts[base + k] = vec3_f32(ox, wy + y_bias, oz);
-        }
+        _ter_lod_sample_ring(t, lod->scratch_pts, ax, az, ri);
     }
 
-    /* Reset mesh triangle cursor & bounds in-place (zero reallocs!) */
     mesh_t *m    = lod->mesh;
     m->tri_count = 0;
     m->bounds.min = vec3_f32( 1.0e9f,  1.0e9f,  1.0e9f);
@@ -1374,60 +1446,9 @@ void terrain_lod_rebuild(terrain_lod_t *lod, biome_world_t *bw, terrain_t *t,
     u32 ti = 0;
     for (i32 ri = 0; ri < SEA_TERRAIN_LOD_RINGS - 1; ri++)
     {
-        i32 b_in  = ri * SEA_TERRAIN_LOD_PERIM;
-        i32 b_out = (ri + 1) * SEA_TERRAIN_LOD_PERIM;
-        f32 yb_in  = (ri == 0) ? -1.45f : ((ri == 1) ? -0.32f : 0.0f);
-        f32 yb_out = (ri + 1 == 1) ? -0.32f : 0.0f;
-        f32 yb_avg = (yb_in + yb_out) * 0.5f;
-        bool allow_road = (ri <= 4);
-
-        for (i32 k = 0; k < SEA_TERRAIN_LOD_PERIM; k++)
-        {
-            i32 kn = (k + 1 < SEA_TERRAIN_LOD_PERIM) ? (k + 1) : 0;
-            vec3_f32_t p_in0  = pts[b_in  + k];
-            vec3_f32_t p_in1  = pts[b_in  + kn];
-            vec3_f32_t p_out0 = pts[b_out + k];
-            vec3_f32_t p_out1 = pts[b_out + kn];
-
-            /* Compute faceted normals per tri, share single biome-color eval per quad (2x faster rebuild!) */
-            vec3_f32_t n0 = vec3_f32_normalize(vec3_f32_cross(vec3_f32_sub(p_out1, p_out0),
-                                                              vec3_f32_sub(p_in1,  p_out0)));
-            vec3_f32_t n1 = vec3_f32_normalize(vec3_f32_cross(vec3_f32_sub(p_in1,  p_out0),
-                                                              vec3_f32_sub(p_in0,  p_out0)));
-            f32 qcx = (p_in0.x + p_in1.x + p_out0.x + p_out1.x) * 0.25f;
-            f32 qcy = (p_in0.y + p_in1.y + p_out0.y + p_out1.y) * 0.25f - yb_avg;
-            f32 qcz = (p_in0.z + p_in1.z + p_out0.z + p_out1.z) * 0.25f;
-            f32 qny = (n0.y < n1.y) ? n0.y : n1.y;
-            f32 qd  = sqrt_f32(qcx * qcx + qcz * qcz);
-            u32 qcol = biomes_eval_terrain_color(bw, ax + qcx, az + qcz, qcy, qny, allow_road);
-            /* Subtle per-facet relief chisel on mountain slopes so adjacent ridge planes separate cleanly in PSX-Flat */
-            f32 aspect0 = clamp_f32(0.86f + (n0.x * 0.22f - n0.z * 0.12f) * clamp_f32(1.0f - n0.y, 0.0f, 1.0f) * 1.4f, 0.72f, 1.12f);
-            f32 aspect1 = clamp_f32(0.86f + (n1.x * 0.22f - n1.z * 0.12f) * clamp_f32(1.0f - n1.y, 0.0f, 1.0f) * 1.4f, 0.72f, 1.12f);
-            u32 c0 = (qcy > 10.0f) ? _ter_lod_scale_rgb(qcol, aspect0) : qcol;
-            u32 c1 = (qcy > 10.0f) ? _ter_lod_scale_rgb(qcol, aspect1) : qcol;
-
-            /* Tri 0: (p_out0, p_out1, p_in1) -> CCW upward +Y normal */
-            if (ti < SEA_TERRAIN_LOD_TRIS)
-            {
-                lod->tri_base_col[ti] = c0;
-                lod->tri_avg_h[ti]    = (p_out0.y + p_out1.y + p_in1.y) * 0.3333333f - yb_avg;
-                lod->tri_dist[ti]     = qd;
-                mesh_push_tri_col(m, p_out0, p_out1, p_in1,
-                                  vec2_f32(0.0f, 0.0f), vec2_f32(1.0f, 0.0f), vec2_f32(1.0f, 1.0f), c0);
-                ti++;
-            }
-
-            /* Tri 1: (p_out0, p_in1, p_in0) -> CCW upward +Y normal */
-            if (ti < SEA_TERRAIN_LOD_TRIS)
-            {
-                lod->tri_base_col[ti] = c1;
-                lod->tri_avg_h[ti]    = (p_out0.y + p_in1.y + p_in0.y) * 0.3333333f - yb_avg;
-                lod->tri_dist[ti]     = qd;
-                mesh_push_tri_col(m, p_out0, p_in1, p_in0,
-                                  vec2_f32(0.0f, 0.0f), vec2_f32(1.0f, 1.0f), vec2_f32(0.0f, 1.0f), c1);
-                ti++;
-            }
-        }
+        ti = _ter_lod_build_band(bw, lod->scratch_pts, m,
+                                 lod->tri_base_col, lod->tri_avg_h, lod->tri_dist,
+                                 ax, az, ri, ti);
     }
 
     lod->tri_count = ti;
@@ -1441,12 +1462,105 @@ void terrain_lod_rebuild(terrain_lod_t *lod, biome_world_t *bw, terrain_t *t,
         entity_t *e = entity_get(w, lod->ent_h);
         if (e)
         {
-            e->pos = cm ? chunks_global_to_local(cm, lod->anchor_gpos) : lod->anchor_gpos;
+            e->mesh = lod->mesh;
+            e->pos  = cm ? chunks_global_to_local(cm, lod->anchor_gpos) : lod->anchor_gpos;
         }
     }
 }
 
-//# Initialize pre-allocated distant terrain LOD buffers and spawn its NO_FOG world entity.
+//# Advance an incremental double-buffered distant terrain LOD rebuild by a tiny per-frame ring/band slice (0 stalls!).
+void _ter_lod_step_incremental(terrain_lod_t *lod, biome_world_t *bw, terrain_t *t,
+                               chunk_mgr_t *cm, world_t *w, i32 rings_per_step = 2, i32 bands_per_step = 2)
+{
+    if (!lod || lod->rebuilding == 0 || !lod->mesh_back || !lod->scratch_pts || !bw || !t)
+    {
+        return;
+    }
+
+    f32 ax = lod->pend_anchor_gpos.x;
+    f32 az = lod->pend_anchor_gpos.z;
+
+    if (lod->rb_phase == 0)
+    {
+        i32 end_r = (i32)lod->rb_cursor + rings_per_step;
+        if (end_r > SEA_TERRAIN_LOD_RINGS)
+        {
+            end_r = SEA_TERRAIN_LOD_RINGS;
+        }
+        for (i32 ri = (i32)lod->rb_cursor; ri < end_r; ri++)
+        {
+            _ter_lod_sample_ring(t, lod->scratch_pts, ax, az, ri);
+        }
+        lod->rb_cursor = (u8)end_r;
+        if (end_r >= SEA_TERRAIN_LOD_RINGS)
+        {
+            lod->rb_phase               = 1;
+            lod->rb_cursor              = 0;
+            lod->back_tri_count         = 0;
+            lod->mesh_back->tri_count   = 0;
+            lod->mesh_back->bounds.min  = vec3_f32( 1.0e9f,  1.0e9f,  1.0e9f);
+            lod->mesh_back->bounds.max  = vec3_f32(-1.0e9f, -1.0e9f, -1.0e9f);
+        }
+        return;
+    }
+
+    i32 max_b = SEA_TERRAIN_LOD_RINGS - 1;
+    i32 end_b = (i32)lod->rb_cursor + bands_per_step;
+    if (end_b > max_b)
+    {
+        end_b = max_b;
+    }
+    u32 ti = lod->back_tri_count;
+    for (i32 ri = (i32)lod->rb_cursor; ri < end_b; ri++)
+    {
+        ti = _ter_lod_build_band(bw, lod->scratch_pts, lod->mesh_back,
+                                 lod->back_base_col, lod->back_avg_h, lod->back_dist,
+                                 ax, az, ri, ti);
+    }
+    lod->back_tri_count = ti;
+    lod->rb_cursor      = (u8)end_b;
+
+    if (end_b >= max_b)
+    {
+        /* Atomic O(1) double-buffer swap so live mesh is never partially built or torn! */
+        mesh_t *tm          = lod->mesh;
+        lod->mesh           = lod->mesh_back;
+        lod->mesh_back      = tm;
+        u32 *tc             = lod->tri_base_col;
+        lod->tri_base_col   = lod->back_base_col;
+        lod->back_base_col  = tc;
+        f32 *th             = lod->tri_avg_h;
+        lod->tri_avg_h      = lod->back_avg_h;
+        lod->back_avg_h     = th;
+        f32 *td             = lod->tri_dist;
+        lod->tri_dist       = lod->back_dist;
+        lod->back_dist      = td;
+
+        lod->tri_count      = lod->back_tri_count;
+        lod->anchor_cx      = lod->pend_cx;
+        lod->anchor_cz      = lod->pend_cz;
+        lod->anchor_gpos    = lod->pend_anchor_gpos;
+        lod->rebuilding     = 0;
+        lod->rb_phase       = 0;
+        lod->rb_cursor      = 0;
+        lod->built          = 1;
+        lod->rebuild_count++;
+        lod->atmo_dirty     = 1;
+        terrain_lod_apply_atmosphere(lod, lod->last_horizon_col, lod->last_fog_mult, w);
+
+        if (w && lod->ent_h != 0 && entity_valid(w, lod->ent_h))
+        {
+            entity_t *e = entity_get(w, lod->ent_h);
+            if (e)
+            {
+                e->mesh = lod->mesh;
+                e->pos  = cm ? chunks_global_to_local(cm, lod->anchor_gpos) : lod->anchor_gpos;
+            }
+        }
+    }
+}
+
+//# Initialize pre-allocated double-buffered distant terrain LOD buffers and spawn its NO_FOG world entity.
 bool terrain_lod_init(terrain_lod_t *lod, biome_world_t *bw, terrain_t *t,
                       chunk_mgr_t *cm, world_t *w, vec3_f32_t start_gpos,
                       u32 init_horizon_col = 0xFFB8D4EC)
@@ -1457,24 +1571,37 @@ bool terrain_lod_init(terrain_lod_t *lod, biome_world_t *bw, terrain_t *t,
     }
     c::memset((u8 *)lod, 0, sizeof(terrain_lod_t));
 
-    lod->mesh = mesh_new(SEA_TERRAIN_LOD_TRIS);
-    if (!lod->mesh)
+    lod->mesh      = mesh_new(SEA_TERRAIN_LOD_TRIS);
+    lod->mesh_back = mesh_new(SEA_TERRAIN_LOD_TRIS);
+    if (!lod->mesh || !lod->mesh_back)
     {
+        if (lod->mesh)      { mesh_free(lod->mesh); }
+        if (lod->mesh_back) { mesh_free(lod->mesh_back); }
+        c::memset((u8 *)lod, 0, sizeof(terrain_lod_t));
         return false;
     }
     mesh_ensure_ext(lod->mesh);
+    mesh_ensure_ext(lod->mesh_back);
 
-    lod->tri_base_col = (u32 *)c::malloc((u64)SEA_TERRAIN_LOD_TRIS * 4);
-    lod->tri_avg_h    = (f32 *)c::malloc((u64)SEA_TERRAIN_LOD_TRIS * 4);
-    lod->tri_dist     = (f32 *)c::malloc((u64)SEA_TERRAIN_LOD_TRIS * 4);
-    lod->scratch_pts  = (vec3_f32_t *)c::malloc((u64)(SEA_TERRAIN_LOD_RINGS * SEA_TERRAIN_LOD_PERIM) * sizeof(vec3_f32_t));
-    if (!lod->tri_base_col || !lod->tri_avg_h || !lod->tri_dist || !lod->scratch_pts)
+    lod->tri_base_col  = (u32 *)c::malloc((u64)SEA_TERRAIN_LOD_TRIS * 4);
+    lod->tri_avg_h     = (f32 *)c::malloc((u64)SEA_TERRAIN_LOD_TRIS * 4);
+    lod->tri_dist      = (f32 *)c::malloc((u64)SEA_TERRAIN_LOD_TRIS * 4);
+    lod->back_base_col = (u32 *)c::malloc((u64)SEA_TERRAIN_LOD_TRIS * 4);
+    lod->back_avg_h    = (f32 *)c::malloc((u64)SEA_TERRAIN_LOD_TRIS * 4);
+    lod->back_dist     = (f32 *)c::malloc((u64)SEA_TERRAIN_LOD_TRIS * 4);
+    lod->scratch_pts   = (vec3_f32_t *)c::malloc((u64)(SEA_TERRAIN_LOD_RINGS * SEA_TERRAIN_LOD_PERIM) * sizeof(vec3_f32_t));
+    if (!lod->tri_base_col || !lod->tri_avg_h || !lod->tri_dist ||
+        !lod->back_base_col || !lod->back_avg_h || !lod->back_dist || !lod->scratch_pts)
     {
-        if (lod->tri_base_col) { c::free((u8 *)lod->tri_base_col); }
-        if (lod->tri_avg_h)    { c::free((u8 *)lod->tri_avg_h); }
-        if (lod->tri_dist)     { c::free((u8 *)lod->tri_dist); }
-        if (lod->scratch_pts)  { c::free((u8 *)lod->scratch_pts); }
+        if (lod->tri_base_col)  { c::free((u8 *)lod->tri_base_col); }
+        if (lod->tri_avg_h)     { c::free((u8 *)lod->tri_avg_h); }
+        if (lod->tri_dist)      { c::free((u8 *)lod->tri_dist); }
+        if (lod->back_base_col) { c::free((u8 *)lod->back_base_col); }
+        if (lod->back_avg_h)    { c::free((u8 *)lod->back_avg_h); }
+        if (lod->back_dist)     { c::free((u8 *)lod->back_dist); }
+        if (lod->scratch_pts)   { c::free((u8 *)lod->scratch_pts); }
         mesh_free(lod->mesh);
+        mesh_free(lod->mesh_back);
         c::memset((u8 *)lod, 0, sizeof(terrain_lod_t));
         return false;
     }
@@ -1507,9 +1634,9 @@ bool terrain_lod_init(terrain_lod_t *lod, biome_world_t *bw, terrain_t *t,
     return true;
 }
 
-//# Keep distant terrain LOD synced across chunk traversal & origin rebases (0 rebuilds within current chunk).
+//# Keep distant terrain LOD synced across chunk traversal & origin rebases using bounded incremental slices.
 void terrain_lod_update(terrain_lod_t *lod, biome_world_t *bw, terrain_t *t,
-                        chunk_mgr_t *cm, world_t *w, vec3_f32_t focus_gpos)
+                        chunk_mgr_t *cm, world_t *w, vec3_f32_t focus_gpos, bool defer_work = false)
 {
     if (!lod || lod->initialized == 0 || !bw || !t)
     {
@@ -1519,11 +1646,35 @@ void terrain_lod_update(terrain_lod_t *lod, biome_world_t *bw, terrain_t *t,
     f32 csz = (cm && cm->chunk_size >= 4.0f) ? cm->chunk_size : t->chunk_size;
     i32 ccx = (i32)floor_f32(focus_gpos.x / csz);
     i32 ccz = (i32)floor_f32(focus_gpos.z / csz);
-    if (lod->built == 0 || ccx != lod->anchor_cx || ccz != lod->anchor_cz)
+    i32 dcx = ccx - lod->anchor_cx;
+    if (dcx < 0) { dcx = -dcx; }
+    i32 dcz = ccz - lod->anchor_cz;
+    if (dcz < 0) { dcz = -dcz; }
+
+    /* Immediate sync rebuild only on initial build or genuine teleports (>= 6 chunks / 192m away); smooth incremental slices while moving! */
+    if (lod->built == 0 || dcx >= 6 || dcz >= 6)
     {
         terrain_lod_rebuild(lod, bw, t, cm, w, ccx, ccz);
+        return;
     }
-    else if (w && lod->ent_h != 0 && entity_valid(w, lod->ent_h))
+
+    if (lod->rebuilding == 0 && (dcx >= 1 || dcz >= 1))
+    {
+        lod->rebuilding       = 1;
+        lod->rb_phase         = 0;
+        lod->rb_cursor        = 0;
+        lod->pend_cx          = ccx;
+        lod->pend_cz          = ccz;
+        lod->pend_anchor_gpos = vec3_f32(((f32)ccx + 0.5f) * csz, 0.0f, ((f32)ccz + 0.5f) * csz);
+    }
+
+    /* Defer incremental ring/band work on frames that already built a streamed terrain chunk (eliminates frame-spike stacking!) */
+    if (lod->rebuilding != 0 && !defer_work)
+    {
+        _ter_lod_step_incremental(lod, bw, t, cm, w, 1, 2);
+    }
+
+    if (w && lod->ent_h != 0 && entity_valid(w, lod->ent_h))
     {
         entity_t *e = entity_get(w, lod->ent_h);
         if (e)
@@ -1548,6 +1699,10 @@ void terrain_lod_shutdown(terrain_lod_t *lod, world_t *w = (world_t *)(0))
     {
         mesh_free(lod->mesh);
     }
+    if (lod->mesh_back)
+    {
+        mesh_free(lod->mesh_back);
+    }
     if (lod->tri_base_col)
     {
         c::free((u8 *)lod->tri_base_col);
@@ -1559,6 +1714,18 @@ void terrain_lod_shutdown(terrain_lod_t *lod, world_t *w = (world_t *)(0))
     if (lod->tri_dist)
     {
         c::free((u8 *)lod->tri_dist);
+    }
+    if (lod->back_base_col)
+    {
+        c::free((u8 *)lod->back_base_col);
+    }
+    if (lod->back_avg_h)
+    {
+        c::free((u8 *)lod->back_avg_h);
+    }
+    if (lod->back_dist)
+    {
+        c::free((u8 *)lod->back_dist);
     }
     if (lod->scratch_pts)
     {

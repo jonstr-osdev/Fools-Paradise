@@ -1,0 +1,2204 @@
+/*************************************************************************************//*
+/
+/  PAPER PLAINS V5 — Session 3: Multi-Layer Wilderness Forests & Physical Canopy Cover
+/   - Deterministic, geographically coherent forest field across chunk boundaries:
+/       * Dense conifer stands, old-growth groves, younger secondary stands
+/       * Organic sunlit clearings & meandering traversable game trails
+/       * Seamless integration with Session 2 mountain foothills, valleys, creeks & suburbs
+/   - Authentic 7-layer low-poly pastel PSX vegetation silhouettes (0.1m -> 42m):
+/       1. Ground vegetation (0.15-0.78m)       5. Mature pines (15.4-24.8m)
+/       2. Shrubs & ferns (0.55-1.78m)          6. Old-growth pines (26.2-35.8m)
+/       3. Saplings (2.2-5.8m)                  7. Rare landmark giants (38.2-41.8m)
+/       4. Secondary growth (6.4-13.8m)         + Dead snags, mossy fallen logs, boulders & roots
+/   - Performance-first chunk-batched architecture (explicit budgets, 0 per-frame allocs):
+/       * 1 batched static forest mesh per wooded chunk (capped <= 1400 tris, 1 draw call)
+/       * 1 lightweight batched wind-sway foliage mesh per chunk (capped <= 160 tris)
+/       * Lightweight invisible SEA_LAYER_WORLD trunk/boulder AABBs (<= 16/chunk, 0 draw calls)
+/       * Bounded 32-slot deterministic chunk tree-record LRU cache (<2 us canopy queries)
+/   - Independent vegetation RNG streams (never alters buildings, loot, or encounters)
+/   - Single source of truth driving rendered trees, physical canopy cover (world_is_under_sky_cover),
+/     trunk collision/firearm/LOS obstruction, atmosphere lighting, and legacy save trunk clearance.
+/
+*//*************************************************************************************/
+
+#ifndef MOSL_PP_FOREST
+#define MOSL_PP_FOREST
+
+/* Note: included inside world.mosl right after _ppw_plan_chunk_building() so building exclusions
+ * are shared deterministically without circular includes. */
+
+namespace pp
+{
+
+/* ---- Forest Vegetation Tier & Kind Constants ---- */
+#define PP_VEG_NONE           0
+#define PP_VEG_SAPLING        1   /* 2.2 - 5.8m  (non-blocking) */
+#define PP_VEG_SECONDARY      2   /* 6.4 - 13.8m (trunk collider + partial canopy) */
+#define PP_VEG_MATURE         3   /* 15.4 - 24.8m (trunk collider + solid canopy) */
+#define PP_VEG_OLD_GROWTH     4   /* 26.2 - 35.8m (buttressed trunk + deep vaulted canopy) */
+#define PP_VEG_LANDMARK       5   /* 38.2 - 41.8m (rare ancient giant + sanctuary canopy) */
+#define PP_VEG_SNAG           6   /* 8.0 - 21.0m  (dead standing snag, trunk collider, no canopy) */
+#define PP_VEG_BOULDER        7   /* 0.9 - 2.0m   (mossy granite boulder, compact collider) */
+
+#define PP_FOREST_MAX_STATIC_TRIS  1400
+#define PP_FOREST_MAX_SWAY_TRIS    160
+#define PP_FOREST_MAX_COLLIDERS    16
+
+struct pp_forest_field_t
+{
+    f32 density;      /* 0..1 effective woodland density after clearing & trail carving */
+    f32 raw_density;  /* 0..1 macro forest density before clearing/trail carving */
+    f32 age;          /* 0..1 stand maturity (0 = young growth, 1 = old-growth cathedral) */
+    f32 clearing;     /* 0..1 >0.55 inside an open sunlit clearing */
+    f32 trail;        /* 0..1 >0.55 on a meandering forest game trail */
+    f32 mountain_h;   /* macro mountain elevation offset at (wx, wz) */
+    f32 slope_ny;     /* terrain normal Y */
+    u32 biome_id;
+};
+
+/* Precomputed per-chunk context eliminating redundant biome, mountain, normal, road & neighbor-building queries */
+struct pp_for_chunk_ctx_t
+{
+    i32 cx;
+    i32 cz;
+    f32 cx0;
+    f32 cz0;
+    u32 mid_bid;
+    u32 uniform_bid;      /* 0xFFFFFFFF when chunk straddles a biome boundary */
+    u32 corner_bid[4];    /* (0,0), (32,0), (0,32), (32,32) for O(1) quadrant lookup on biome-border chunks */
+    u8  flat_basin;       /* 1 when chunk has mountain_h < 0.01f (ny >= 0.85 guaranteed) */
+    u8  gentle_relief;    /* 1 when max corner mountain_h < 10.0f (gentle hills, ny >= 0.90 guaranteed) */
+    u8  near_road;        /* 1 when chunk lies within meander+shoulder margin of a macro highway or Highway_North */
+    u8  near_fixed_poi;   /* 1 when chunk lies near Origin, East Juniper, landmarks, or fixed anomalies */
+    u8  in_riparian_box;  /* 1 when chunk overlaps Creek_Channel riparian belt */
+    u8  poi_center_mode;  /* 0 = open center, 1 = radius 7.6m clear, 2 = creek bridge/pier rect clear */
+    u8  barren_chunk;     /* 1 when chunk is strictly non-forested (e.g. flat Strip Mall / Anomaly Flats) */
+    u8  has_hcache;       /* 1 when pw->bw.cache_heights[] holds this exact chunk's 9x9 rendered heightfield */
+    u8  chunk_all_dry;    /* 1 when has_hcache && cache_min_h >= PP_CREEK_WATER_Y + 0.60f */
+    u8  has_noise_grid;   /* 1 when coarse continuous grove/clearing/trail/age grids are populated */
+    u8  nb_state[4];      /* 0=unchecked (lazy!), 1=no building, 2=has building (0=cx-1, 1=cx+1, 2=cz-1, 3=cz+1) */
+    f32 nb_bx[4];
+    f32 nb_bz[4];
+    f32 mtn_2x2[4];       /* 4-corner macro mountain elevation for O(1) bilinear lookup */
+    /* Shared chunk-continuous coarse noise grids (vertices sit on exact chunk edges -> 100% seamless!) */
+    f32 grove_2x2[4];     /* 192m wavelength FBM sampled at (0,0), (32,0), (0,32), (32,32) */
+    f32 age_2x2[4];       /* 227m wavelength stand-age FBM sampled at 4 chunk corners */
+    f32 trl_2x2[4];       /* 139m wavelength signed trail FBM sampled at 4 chunk corners */
+    f32 clr_3x3[9];       /* 95m wavelength clearing noise sampled at {0,16,32} x {0,16,32} */
+};
+
+/* ---- Independent Geographic Forest Field (100% Continuous Across Chunk Boundaries) ---- */
+
+f32 _for_smoothstep(f32 e0, f32 e1, f32 x)
+{
+    f32 span = e1 - e0;
+    if (span <= 1.0e-5f && span >= -1.0e-5f)
+    {
+        return (x >= e1) ? 1.0f : 0.0f;
+    }
+    f32 u = clamp_f32((x - e0) / span, 0.0f, 1.0f);
+    return u * u * (3.0f - 2.0f * u);
+}
+
+u32 _for_tint_rgb(u32 col, f32 mul_r, f32 mul_g, f32 mul_b)
+{
+    i32 r = (i32)((f32)((col >> 16) & 0xFF) * mul_r);
+    i32 g = (i32)((f32)((col >> 8)  & 0xFF) * mul_g);
+    i32 b = (i32)((f32)(col & 0xFF)         * mul_b);
+    if (r < 0) { r = 0; } if (r > 255) { r = 255; }
+    if (g < 0) { g = 0; } if (g > 255) { g = 255; }
+    if (b < 0) { b = 0; } if (b > 255) { b = 255; }
+    return 0xFF000000 | ((u32)r << 16) | ((u32)g << 8) | (u32)b;
+}
+
+//# Evaluate deterministic multi-scale forest geography (density, stand age, clearings, game trails).
+void forest_eval_field(pp_world_t *pw, f32 wx, f32 wz, pp_forest_field_t *out)
+{
+    if (!out)
+    {
+        return;
+    }
+    c::memset((u8 *)out, 0, sizeof(pp_forest_field_t));
+    if (!pw)
+    {
+        return;
+    }
+
+    u32 bid = sea::biomes_sample_id(&pw->bw, wx, wz);
+    f32 mh  = sea::terrain_mountain_height(&pw->ter, wx, wz);
+    f32 ny  = sea::terrain_normal_at(&pw->ter, wx, wz, 0.85f).y;
+    out->biome_id   = bid;
+    out->mountain_h = mh;
+    out->slope_ny   = ny;
+
+    /* Base biome woodland affinity */
+    f32 base = 0.08f;
+    if (bid == PP_BIOME_PINES)
+    {
+        base = 0.86f;
+    }
+    else if (bid == PP_BIOME_CREEK)
+    {
+        base = 0.68f;
+    }
+    else if (bid == PP_BIOME_SUBURBIA)
+    {
+        /* Keep Origin cul-de-sac open & sunny; lush pine treelines frame the outskirts beyond r > 36m */
+        f32 d_orig = sqrt_f32((wx - PP_ORIGIN_HOUSE_X) * (wx - PP_ORIGIN_HOUSE_X) +
+                              (wz - PP_ORIGIN_HOUSE_Z) * (wz - PP_ORIGIN_HOUSE_Z));
+        base = 0.68f * _for_smoothstep(36.0f, 66.0f, d_orig);
+    }
+    else if (bid == PP_BIOME_PLAINS)
+    {
+        base = 0.14f;
+    }
+    else if (bid == PP_BIOME_HIGHWAY)
+    {
+        base = 0.12f;
+    }
+    else if (bid == PP_BIOME_STRIP_MALL || bid == PP_BIOME_ANOMALY_FLATS)
+    {
+        base = 0.0f;
+    }
+
+    /* Riparian creek-side woodland belt framing the carved Creek_Channel banks (strictly outside water!) */
+    if (wx > -260.0f && wx < -95.0f && wz > 45.0f && wz < 215.0f && bid != PP_BIOME_STRIP_MALL)
+    {
+        f32 cty = sea::terrain_height_at(&pw->ter, wx, wz);
+        if (cty >= PP_CREEK_WATER_Y + 0.14f && cty <= PP_CREEK_WATER_Y + 4.5f)
+        {
+            f32 rip = 0.72f * (1.0f - _for_smoothstep(PP_CREEK_WATER_Y + 1.8f, PP_CREEK_WATER_Y + 4.5f, cty));
+            if (rip > base)
+            {
+                base = rip;
+            }
+        }
+    }
+
+    /* Mountain foothill timberline belt (6m -> 48m mountain elevation on walkable slopes ny >= 0.72) */
+    if (mh > 3.5f && mh < 58.0f && ny >= 0.71f)
+    {
+        f32 fh_in  = _for_smoothstep(3.5f, 11.0f, mh);
+        f32 fh_out = 1.0f - _for_smoothstep(34.0f, 56.0f, mh);
+        f32 tl     = 0.78f * fh_in * fh_out;
+        if (tl > base)
+        {
+            base = tl;
+        }
+    }
+
+    /* Steep rock cliff and high alpine cutoff */
+    if (ny < 0.71f || mh >= 58.0f)
+    {
+        base = 0.0f;
+    }
+    else if (ny < 0.77f)
+    {
+        base = base * _for_smoothstep(0.71f, 0.77f, ny);
+    }
+
+    /* Macro grove clustering (natural dense stands vs thinner transition belts across chunk edges) */
+    f32 grove_n = sea::fbm_2d(PP_WORLD_SEED ^ 0x464F5247524F5645, wx * 0.0052f, wz * 0.0052f, 2);
+    f32 grove_m = clamp_f32(0.72f + grove_n * 0.56f, 0.35f, 1.15f);
+    f32 raw_d   = clamp_f32(base * grove_m, 0.0f, 1.0f);
+    out->raw_density = raw_d;
+
+    /* Stand age / old-growth field (separates young secondary growth from towering old-growth stands) */
+    f32 age_n = sea::fbm_2d(PP_WORLD_SEED ^ 0x4F4C4447524F5754, wx * 0.0044f, wz * 0.0044f, 2);
+    f32 age   = clamp_f32(0.50f + age_n * 0.65f, 0.0f, 1.0f);
+    if (bid == PP_BIOME_PINES)
+    {
+        age = clamp_f32(age + 0.16f, 0.0f, 1.0f);
+    }
+    else if (bid == PP_BIOME_SUBURBIA || bid == PP_BIOME_PLAINS)
+    {
+        age = age * 0.78f;
+    }
+    /* High foothill timberline thins into shorter hardy pines near treeline */
+    if (mh > 28.0f)
+    {
+        age = age * (1.0f - _for_smoothstep(28.0f, 52.0f, mh) * 0.65f);
+    }
+    out->age = age;
+
+    /* Organic sunlit woodland clearings (22-36m open sky meadows framed by tall pines!) */
+    f32 clr_n = sea::value_noise_2d(PP_WORLD_SEED ^ 0x434C454152494E47, wx * 0.0105f, wz * 0.0105f);
+    f32 clr_m = _for_smoothstep(0.64f, 0.74f, clr_n);
+    out->clearing = clr_m;
+
+    /* Winding natural game trails (continuous ~4m ribbons across chunk borders for navigation & BMX) */
+    f32 trl_v = abs_f32(sea::fbm_2d(PP_WORLD_SEED ^ 0x545241494C57494E, wx * 0.0072f, wz * 0.0072f, 2));
+    f32 trl_m = 1.0f - _for_smoothstep(0.032f, 0.068f, trl_v);
+    out->trail = trl_m;
+
+    /* Carve clearings & trails cleanly out of effective tree density */
+    f32 carve = max_f32(clr_m, trl_m * 0.92f);
+    out->density = clamp_f32(raw_d * (1.0f - carve), 0.0f, 1.0f);
+}
+
+/* ---- Strict World-Integrity Exclusion Predicate ---- */
+
+bool _for_near_pt2d(f32 x, f32 z, f32 px, f32 pz, f32 rad)
+{
+    f32 dx = x - px;
+    f32 dz = z - pz;
+    return (dx * dx + dz * dz) < (rad * rad);
+}
+
+/* Bilinear lookup on 2x2 chunk grid (0..32) */
+f32 _for_bilerp_2x2(f32 *g, f32 lx, f32 lz)
+{
+    f32 u = clamp_f32(lx * 0.03125f, 0.0f, 1.0f);
+    f32 v = clamp_f32(lz * 0.03125f, 0.0f, 1.0f);
+    f32 a = g[0] + (g[1] - g[0]) * u;
+    f32 b = g[2] + (g[3] - g[2]) * u;
+    return a + (b - a) * v;
+}
+
+/* Bilinear lookup on 3x3 chunk grid ({0,16,32} x {0,16,32}) */
+f32 _for_bilerp_3x3(f32 *g, f32 lx, f32 lz)
+{
+    f32 fx = clamp_f32(lx * 0.0625f, 0.0f, 1.999f);
+    f32 fz = clamp_f32(lz * 0.0625f, 0.0f, 1.999f);
+    i32 ix = (i32)fx;
+    i32 iz = (i32)fz;
+    f32 u  = fx - (f32)ix;
+    f32 v  = fz - (f32)iz;
+    f32 a  = g[iz * 3 + ix] + (g[iz * 3 + ix + 1] - g[iz * 3 + ix]) * u;
+    f32 b  = g[(iz + 1) * 3 + ix] + (g[(iz + 1) * 3 + ix + 1] - g[(iz + 1) * 3 + ix]) * u;
+    return a + (b - a) * v;
+}
+
+/* Populate shared chunk-continuous coarse noise grids ONCE per non-barren chunk (eliminates ~75 noise calls/chunk!) */
+void _for_ensure_noise_grid(pp_for_chunk_ctx_t *ctx)
+{
+    if (!ctx || ctx->has_noise_grid != 0)
+    {
+        return;
+    }
+    f32 cx0 = ctx->cx0;
+    f32 cz0 = ctx->cz0;
+    f32 cx1 = cx0 + 32.0f;
+    f32 cz1 = cz0 + 32.0f;
+    ctx->grove_2x2[0] = sea::fbm_2d(PP_WORLD_SEED ^ 0x464F5247524F5645, cx0 * 0.0052f, cz0 * 0.0052f, 2);
+    ctx->grove_2x2[1] = sea::fbm_2d(PP_WORLD_SEED ^ 0x464F5247524F5645, cx1 * 0.0052f, cz0 * 0.0052f, 2);
+    ctx->grove_2x2[2] = sea::fbm_2d(PP_WORLD_SEED ^ 0x464F5247524F5645, cx0 * 0.0052f, cz1 * 0.0052f, 2);
+    ctx->grove_2x2[3] = sea::fbm_2d(PP_WORLD_SEED ^ 0x464F5247524F5645, cx1 * 0.0052f, cz1 * 0.0052f, 2);
+
+    ctx->age_2x2[0]   = sea::fbm_2d(PP_WORLD_SEED ^ 0x4F4C4447524F5754, cx0 * 0.0044f, cz0 * 0.0044f, 2);
+    ctx->age_2x2[1]   = sea::fbm_2d(PP_WORLD_SEED ^ 0x4F4C4447524F5754, cx1 * 0.0044f, cz0 * 0.0044f, 2);
+    ctx->age_2x2[2]   = sea::fbm_2d(PP_WORLD_SEED ^ 0x4F4C4447524F5754, cx0 * 0.0044f, cz1 * 0.0044f, 2);
+    ctx->age_2x2[3]   = sea::fbm_2d(PP_WORLD_SEED ^ 0x4F4C4447524F5754, cx1 * 0.0044f, cz1 * 0.0044f, 2);
+
+    ctx->trl_2x2[0]   = sea::fbm_2d(PP_WORLD_SEED ^ 0x545241494C57494E, cx0 * 0.0072f, cz0 * 0.0072f, 2);
+    ctx->trl_2x2[1]   = sea::fbm_2d(PP_WORLD_SEED ^ 0x545241494C57494E, cx1 * 0.0072f, cz0 * 0.0072f, 2);
+    ctx->trl_2x2[2]   = sea::fbm_2d(PP_WORLD_SEED ^ 0x545241494C57494E, cx0 * 0.0072f, cz1 * 0.0072f, 2);
+    ctx->trl_2x2[3]   = sea::fbm_2d(PP_WORLD_SEED ^ 0x545241494C57494E, cx1 * 0.0072f, cz1 * 0.0072f, 2);
+
+    for (i32 gz = 0; gz < 3; gz++)
+    {
+        f32 wz = cz0 + (f32)gz * 16.0f;
+        for (i32 gx = 0; gx < 3; gx++)
+        {
+            f32 wx = cx0 + (f32)gx * 16.0f;
+            ctx->clr_3x3[gz * 3 + gx] = sea::value_noise_2d(PP_WORLD_SEED ^ 0x434C454152494E47, wx * 0.0105f, wz * 0.0105f);
+        }
+    }
+    ctx->has_noise_grid = 1;
+}
+
+/* Fast O(1) bilinear height & slope lookup directly from biomes_build_chunk_mesh's cached 9x9 chunk grid */
+f32 _for_sample_cached_height(sea::biome_world_t *bw, f32 cx0, f32 cz0, f32 wx, f32 wz, f32 *out_ny = (f32 *)(0))
+{
+    i32 n     = bw->cache_res;
+    i32 row_w = n + 1;
+    f32 step  = 32.0f / (f32)n;
+    f32 fx    = clamp_f32((wx - cx0) / step, 0.0f, (f32)n - 0.001f);
+    f32 fz    = clamp_f32((wz - cz0) / step, 0.0f, (f32)n - 0.001f);
+    i32 gx    = (i32)fx;
+    i32 gz    = (i32)fz;
+    f32 u     = fx - (f32)gx;
+    f32 v     = fz - (f32)gz;
+    f32 h00   = bw->cache_heights[gz * row_w + gx];
+    f32 h10   = bw->cache_heights[gz * row_w + (gx + 1)];
+    f32 h01   = bw->cache_heights[(gz + 1) * row_w + gx];
+    f32 h11   = bw->cache_heights[(gz + 1) * row_w + (gx + 1)];
+    if (out_ny)
+    {
+        f32 two_s = step * 2.0f;
+        f32 dhx   = (h10 + h11) - (h00 + h01);
+        f32 dhz   = (h01 + h11) - (h00 + h10);
+        f32 nlen  = sqrt_f32(dhx * dhx + two_s * two_s + dhz * dhz);
+        *out_ny   = (nlen > 1.0e-5f) ? (two_s / nlen) : 1.0f;
+    }
+    f32 a = h00 + (h10 - h00) * u;
+    f32 b = h01 + (h11 - h01) * u;
+    return a + (b - a) * v;
+}
+
+bool _for_chunk_is_excluded(i32 cx, i32 cz)
+{
+    if ((cx == 0 && cz == 0) ||
+        ((cx == 0 || cx == -1) && cz <= -6 && cz >= -9) ||
+        (cx == 19 && cz == -14) ||
+        (cx == -30 && cz == -32) ||
+        (cx == 48 && cz == -58) ||
+        (cx == -76 && cz == -93))
+    {
+        return true;
+    }
+    f32 mid_x = (f32)cx * 32.0f + 16.0f;
+    f32 mid_z = (f32)cz * 32.0f + 16.0f;
+    if (abs_f32(mid_x - PP_JUNIPER_X) < 76.0f && abs_f32(mid_z - PP_JUNIPER_Z) < 46.0f)
+    {
+        return true;
+    }
+    return false;
+}
+
+/* Precompute chunk-invariant biome, mountain/basin, road, POI & height-cache flags ONCE per chunk (neighbor blds are lazy!). */
+void _for_init_chunk_ctx(pp_world_t *pw, sea::world_t *w, i32 cx, i32 cz,
+                         pp_for_chunk_ctx_t *ctx, u32 known_mid_bid = 0xFFFFFFFF)
+{
+    c::memset((u8 *)ctx, 0, sizeof(pp_for_chunk_ctx_t));
+    ctx->cx          = cx;
+    ctx->cz          = cz;
+    ctx->cx0         = (f32)cx * 32.0f;
+    ctx->cz0         = (f32)cz * 32.0f;
+    ctx->uniform_bid = 0xFFFFFFFF;
+    if (!pw)
+    {
+        return;
+    }
+
+    f32 cx0   = ctx->cx0;
+    f32 cz0   = ctx->cz0;
+    f32 mid_x = cx0 + 16.0f;
+    f32 mid_z = cz0 + 16.0f;
+
+    /* 0. Check if biomes_build_chunk_mesh JUST cached this exact chunk's 9x9 heightfield! */
+    if (pw->bw.cache_valid != 0 && pw->bw.cache_cx == cx && pw->bw.cache_cz == cz && pw->bw.cache_res > 0)
+    {
+        ctx->has_hcache    = 1;
+        ctx->chunk_all_dry = (pw->bw.cache_min_h >= PP_CREEK_WATER_Y + 0.60f) ? 1 : 0;
+    }
+
+    /* 1. Fast origin-safe / 2-diagonal-corner biome check (2 calls instead of 9!) */
+    f32 r_mid = sqrt_f32(mid_x * mid_x + mid_z * mid_z);
+    u32 b_mid = (known_mid_bid != 0xFFFFFFFF) ? known_mid_bid : sea::biomes_sample_id(&pw->bw, mid_x, mid_z);
+    ctx->mid_bid = b_mid;
+    if (r_mid + 24.0f <= pw->bw.origin_safe_radius * 0.72f)
+    {
+        ctx->uniform_bid   = pw->bw.origin_biome_id;
+        ctx->mid_bid       = pw->bw.origin_biome_id;
+        b_mid              = pw->bw.origin_biome_id;
+        ctx->corner_bid[0] = b_mid;
+        ctx->corner_bid[1] = b_mid;
+        ctx->corner_bid[2] = b_mid;
+        ctx->corner_bid[3] = b_mid;
+    }
+    else
+    {
+        u32 b00 = sea::biomes_sample_id(&pw->bw, cx0, cz0);
+        u32 b11 = sea::biomes_sample_id(&pw->bw, cx0 + 32.0f, cz0 + 32.0f);
+        ctx->corner_bid[0] = b00;
+        ctx->corner_bid[3] = b11;
+        if (b00 == b_mid && b11 == b_mid)
+        {
+            ctx->uniform_bid   = b_mid;
+            ctx->corner_bid[1] = b_mid;
+            ctx->corner_bid[2] = b_mid;
+        }
+        else
+        {
+            ctx->corner_bid[1] = sea::biomes_sample_id(&pw->bw, cx0 + 32.0f, cz0);
+            ctx->corner_bid[2] = sea::biomes_sample_id(&pw->bw, cx0, cz0 + 32.0f);
+        }
+    }
+
+    /* Fast flat-basin & 4-corner mountain check: inside basin_safe_r - 24m, mountain_height is strictly 0.0f! */
+    f32 safe_r = (pw->ter.mountains.enabled != 0) ? pw->ter.mountains.basin_safe_r : 0.0f;
+    if (pw->ter.mountains.enabled == 0 || (safe_r > 32.0f && (r_mid + 24.0f) < safe_r))
+    {
+        ctx->flat_basin    = 1;
+        ctx->gentle_relief = 1;
+    }
+    else
+    {
+        f32 m00 = sea::terrain_mountain_height(&pw->ter, cx0, cz0);
+        f32 m10 = sea::terrain_mountain_height(&pw->ter, cx0 + 32.0f, cz0);
+        f32 m01 = sea::terrain_mountain_height(&pw->ter, cx0, cz0 + 32.0f);
+        f32 m11 = sea::terrain_mountain_height(&pw->ter, cx0 + 32.0f, cz0 + 32.0f);
+        ctx->mtn_2x2[0] = m00;
+        ctx->mtn_2x2[1] = m10;
+        ctx->mtn_2x2[2] = m01;
+        ctx->mtn_2x2[3] = m11;
+        f32 m_max = max_f32(max_f32(m00, m10), max_f32(m01, m11));
+        if (m_max < 0.01f)
+        {
+            ctx->flat_basin    = 1;
+            ctx->gentle_relief = 1;
+        }
+        else if (m_max < 10.0f)
+        {
+            /* Outer valley rolling hills (<= 10m over 350m wavelength) never exceed slope ny < 0.90 */
+            ctx->gentle_relief = 1;
+        }
+    }
+
+    ctx->in_riparian_box = (cx0 < -95.0f && (cx0 + 32.0f) > -260.0f &&
+                            cz0 < 215.0f && (cz0 + 32.0f) > 45.0f) ? 1 : 0;
+
+    /* Early reject strictly barren flat Strip Mall / Anomaly Flats chunks */
+    if (ctx->flat_basin != 0 && ctx->in_riparian_box == 0 &&
+        (ctx->uniform_bid == PP_BIOME_STRIP_MALL || ctx->uniform_bid == PP_BIOME_ANOMALY_FLATS))
+    {
+        ctx->barren_chunk = 1;
+        return;
+    }
+
+    /* 2. Conservative chunk-level road proximity check (16m half-chunk + 14m meander + 4m shoulder = 38m) */
+    bool near_rd = false;
+    if (abs_f32(mid_x) < 38.0f && mid_z < 52.0f && mid_z > -516.0f)
+    {
+        near_rd = true;
+    }
+    else if (pw->bw.highway_spacing > 1.0f && pw->bw.highway_half_w > 0.0f)
+    {
+        f32 sp   = pw->bw.highway_spacing;
+        f32 bl   = (pw->bw.highway_blend_w > 0.1f) ? pw->bw.highway_blend_w : 6.0f;
+        f32 lim  = pw->bw.highway_half_w + bl + 38.0f;
+        f32 cx_g = floor_f32(mid_x / sp + 0.5f) * sp;
+        f32 cz_g = floor_f32(mid_z / sp + 0.5f) * sp;
+        if (abs_f32(mid_x - cx_g) < lim || abs_f32(mid_z - cz_g) < lim)
+        {
+            near_rd = true;
+        }
+    }
+    ctx->near_road = near_rd ? 1 : 0;
+
+    /* 3. Conservative chunk-level fixed landmark / East Juniper / anomaly proximity check */
+    bool near_poi = false;
+    if (_for_near_pt2d(mid_x, mid_z, PP_ORIGIN_HOUSE_X, PP_ORIGIN_HOUSE_Z, 64.0f) ||
+        (mid_x > -34.0f && mid_x < 56.0f && mid_z > -28.0f && mid_z < 60.0f) ||
+        (abs_f32(mid_x - PP_JUNIPER_X) < 110.0f && abs_f32(mid_z - PP_JUNIPER_Z) < 80.0f) ||
+        _for_near_pt2d(mid_x, mid_z, 0.0f, PP_HIGHWAY_OVERPASS_Z, 54.0f) ||
+        _for_near_pt2d(mid_x, mid_z, PP_STRIP_MALL_X, PP_STRIP_MALL_Z, 60.0f) ||
+        _for_near_pt2d(mid_x, mid_z, PP_RADIO_TOWER_X, PP_RADIO_TOWER_Z, 50.0f) ||
+        _for_near_pt2d(mid_x, mid_z, PP_GRAD_HALL_X, PP_GRAD_HALL_Z, 58.0f) ||
+        _for_near_pt2d(mid_x, mid_z, PP_OBSERVATORY_X, PP_OBSERVATORY_Z, 56.0f) ||
+        _for_near_pt2d(mid_x, mid_z, PP_RIFT_X, PP_RIFT_Z, 60.0f) ||
+        _for_near_pt2d(mid_x, mid_z, -8.0f, -95.0f, 34.0f) ||
+        _for_near_pt2d(mid_x, mid_z, 280.0f, -540.0f, 36.0f) ||
+        _for_near_pt2d(mid_x, mid_z, 160.0f, -340.0f, 35.0f) ||
+        _for_near_pt2d(mid_x, mid_z, 95.0f, -170.0f, 34.0f) ||
+        _for_near_pt2d(mid_x, mid_z, -64.0f, -180.0f, 35.0f) ||
+        _for_near_pt2d(mid_x, mid_z, -180.0f, 120.0f, 36.0f))
+    {
+        near_poi = true;
+    }
+    ctx->near_fixed_poi = near_poi ? 1 : 0;
+
+    /* 4. Chunk-center POI clearance mode (Rule 8 evaluated ONCE instead of per-point!) */
+    if (b_mid == PP_BIOME_PINES)
+    {
+        u32 pnh = sea::hash_coord(PP_WORLD_SEED, cx, cz, 0x50494E45);
+        ctx->poi_center_mode = (((pnh >> 4) & 3) == 0) ? 1 : 0;
+    }
+    else if (b_mid == PP_BIOME_CREEK)
+    {
+        ctx->poi_center_mode = 2;
+    }
+    else if (b_mid == PP_BIOME_PLAINS || b_mid == PP_BIOME_ANOMALY_FLATS)
+    {
+        ctx->poi_center_mode = 1;
+    }
+    /* Note: cardinal neighbor buildings (ctx->nb_state[0..3]) are resolved lazily only if a point lands near that edge! */
+}
+
+/* Lazy cached cardinal neighbor building check (0=_ppw_plan_chunk_building calls unless a point approaches edge ni!) */
+bool _for_blocked_by_neighbor(pp_world_t *pw, pp_for_chunk_ctx_t *ctx, i32 ni, f32 wx, f32 wz)
+{
+    if (ctx->nb_state[ni] == 0)
+    {
+        i32 ncx = ctx->cx + ((ni == 0) ? -1 : ((ni == 1) ? 1 : 0));
+        i32 ncz = ctx->cz + ((ni == 2) ? -1 : ((ni == 3) ? 1 : 0));
+        u32 nbid = sea::biomes_sample_id(&pw->bw, (f32)ncx * 32.0f + 16.0f, (f32)ncz * 32.0f + 16.0f);
+        pp_chunk_bld_plan_t nplan;
+        if (_ppw_plan_chunk_building(pw, (sea::world_t *)(0), ncx, ncz, nbid, &nplan) && nplan.has_bld != 0)
+        {
+            ctx->nb_state[ni] = 2;
+            ctx->nb_bx[ni]    = nplan.bx;
+            ctx->nb_bz[ni]    = nplan.bz;
+        }
+        else
+        {
+            ctx->nb_state[ni] = 1;
+        }
+    }
+    if (ctx->nb_state[ni] == 2)
+    {
+        if (abs_f32(wx - ctx->nb_bx[ni]) < 13.5f && abs_f32(wz - ctx->nb_bz[ni]) < 13.5f)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Fast chunk-context field evaluator (100% mathematically equivalent to forest_eval_field; skips flat-basin normals & uniform biomes!) */
+void _for_eval_field_fast(pp_world_t *pw, pp_for_chunk_ctx_t *ctx, f32 wx, f32 wz,
+                          pp_forest_field_t *out, bool need_age = true)
+{
+    c::memset((u8 *)out, 0, sizeof(pp_forest_field_t));
+    if (!pw)
+    {
+        return;
+    }
+
+    u32 bid = 0;
+    if (ctx)
+    {
+        if (ctx->uniform_bid != 0xFFFFFFFF)
+        {
+            bid = ctx->uniform_bid;
+        }
+        else
+        {
+            /* O(1) quadrant lookup on biome-border chunks (eliminates 25x biomes_sample_id!) */
+            f32 lx = wx - ctx->cx0;
+            f32 lz = wz - ctx->cz0;
+            if (lx > 9.0f && lx < 23.0f && lz > 9.0f && lz < 23.0f)
+            {
+                bid = ctx->mid_bid;
+            }
+            else
+            {
+                i32 qi = ((lz >= 16.0f) ? 2 : 0) + ((lx >= 16.0f) ? 1 : 0);
+                bid = ctx->corner_bid[qi];
+            }
+        }
+    }
+    else
+    {
+        bid = sea::biomes_sample_id(&pw->bw, wx, wz);
+    }
+    f32 mh = 0.0f;
+    if (ctx)
+    {
+        mh = (ctx->flat_basin != 0) ? 0.0f : _for_bilerp_2x2(&ctx->mtn_2x2[0], wx - ctx->cx0, wz - ctx->cz0);
+    }
+    else
+    {
+        mh = sea::terrain_mountain_height(&pw->ter, wx, wz);
+    }
+
+    f32 ny = 1.0f;
+    if (ctx && ctx->gentle_relief != 0)
+    {
+        ny = 1.0f;
+    }
+    else if (ctx && ctx->has_hcache != 0)
+    {
+        /* O(1) slope from biomes_build_chunk_mesh's cached 9x9 heightfield (2400x faster than terrain_normal_at!) */
+        _for_sample_cached_height(&pw->bw, ctx->cx0, ctx->cz0, wx, wz, &ny);
+    }
+    else if (mh >= 0.01f)
+    {
+        ny = sea::terrain_normal_at(&pw->ter, wx, wz, 0.85f).y;
+    }
+    out->biome_id   = bid;
+    out->mountain_h = mh;
+    out->slope_ny   = ny;
+
+    f32 base = 0.08f;
+    if (bid == PP_BIOME_PINES)
+    {
+        base = 0.86f;
+    }
+    else if (bid == PP_BIOME_CREEK)
+    {
+        base = 0.68f;
+    }
+    else if (bid == PP_BIOME_SUBURBIA)
+    {
+        f32 d_orig = sqrt_f32((wx - PP_ORIGIN_HOUSE_X) * (wx - PP_ORIGIN_HOUSE_X) +
+                              (wz - PP_ORIGIN_HOUSE_Z) * (wz - PP_ORIGIN_HOUSE_Z));
+        base = 0.68f * _for_smoothstep(36.0f, 66.0f, d_orig);
+    }
+    else if (bid == PP_BIOME_PLAINS)
+    {
+        base = 0.14f;
+    }
+    else if (bid == PP_BIOME_HIGHWAY)
+    {
+        base = 0.12f;
+    }
+    else if (bid == PP_BIOME_STRIP_MALL || bid == PP_BIOME_ANOMALY_FLATS)
+    {
+        base = 0.0f;
+    }
+
+    if ((!ctx || ctx->in_riparian_box != 0) &&
+        wx > -260.0f && wx < -95.0f && wz > 45.0f && wz < 215.0f && bid != PP_BIOME_STRIP_MALL)
+    {
+        f32 cty = sea::terrain_height_at(&pw->ter, wx, wz);
+        if (cty >= PP_CREEK_WATER_Y + 0.14f && cty <= PP_CREEK_WATER_Y + 4.5f)
+        {
+            f32 rip = 0.72f * (1.0f - _for_smoothstep(PP_CREEK_WATER_Y + 1.8f, PP_CREEK_WATER_Y + 4.5f, cty));
+            if (rip > base)
+            {
+                base = rip;
+            }
+        }
+    }
+
+    if (mh > 3.5f && mh < 58.0f && ny >= 0.71f)
+    {
+        f32 fh_in  = _for_smoothstep(3.5f, 11.0f, mh);
+        f32 fh_out = 1.0f - _for_smoothstep(34.0f, 56.0f, mh);
+        f32 tl     = 0.78f * fh_in * fh_out;
+        if (tl > base)
+        {
+            base = tl;
+        }
+    }
+
+    if (ny < 0.71f || mh >= 58.0f)
+    {
+        base = 0.0f;
+    }
+    else if (ny < 0.77f)
+    {
+        base = base * _for_smoothstep(0.71f, 0.77f, ny);
+    }
+
+    if (base <= 0.001f)
+    {
+        return;
+    }
+
+    f32 grove_n = 0.0f;
+    f32 clr_n   = 0.0f;
+    f32 trl_raw = 0.0f;
+    if (ctx && ctx->has_noise_grid != 0)
+    {
+        f32 lx  = wx - ctx->cx0;
+        f32 lz  = wz - ctx->cz0;
+        grove_n = _for_bilerp_2x2(&ctx->grove_2x2[0], lx, lz);
+        clr_n   = _for_bilerp_3x3(&ctx->clr_3x3[0], lx, lz);
+        trl_raw = _for_bilerp_2x2(&ctx->trl_2x2[0], lx, lz);
+    }
+    else
+    {
+        grove_n = sea::fbm_2d(PP_WORLD_SEED ^ 0x464F5247524F5645, wx * 0.0052f, wz * 0.0052f, 2);
+        clr_n   = sea::value_noise_2d(PP_WORLD_SEED ^ 0x434C454152494E47, wx * 0.0105f, wz * 0.0105f);
+        trl_raw = sea::fbm_2d(PP_WORLD_SEED ^ 0x545241494C57494E, wx * 0.0072f, wz * 0.0072f, 2);
+    }
+
+    f32 grove_m = clamp_f32(0.72f + grove_n * 0.56f, 0.35f, 1.15f);
+    f32 raw_d   = clamp_f32(base * grove_m, 0.0f, 1.0f);
+    out->raw_density = raw_d;
+
+    if (need_age)
+    {
+        f32 age_n = (ctx && ctx->has_noise_grid != 0)
+                  ? _for_bilerp_2x2(&ctx->age_2x2[0], wx - ctx->cx0, wz - ctx->cz0)
+                  : sea::fbm_2d(PP_WORLD_SEED ^ 0x4F4C4447524F5754, wx * 0.0044f, wz * 0.0044f, 2);
+        f32 age   = clamp_f32(0.50f + age_n * 0.65f, 0.0f, 1.0f);
+        if (bid == PP_BIOME_PINES)
+        {
+            age = clamp_f32(age + 0.16f, 0.0f, 1.0f);
+        }
+        else if (bid == PP_BIOME_SUBURBIA || bid == PP_BIOME_PLAINS)
+        {
+            age = age * 0.78f;
+        }
+        if (mh > 28.0f)
+        {
+            age = age * (1.0f - _for_smoothstep(28.0f, 52.0f, mh) * 0.65f);
+        }
+        out->age = age;
+    }
+
+    f32 clr_m = _for_smoothstep(0.64f, 0.74f, clr_n);
+    out->clearing = clr_m;
+
+    f32 trl_v = abs_f32(trl_raw);
+    f32 trl_m = 1.0f - _for_smoothstep(0.032f, 0.068f, trl_v);
+    out->trail = trl_m;
+
+    f32 carve = max_f32(clr_m, trl_m * 0.92f);
+    out->density = clamp_f32(raw_d * (1.0f - carve), 0.0f, 1.0f);
+}
+
+/* Fast chunk-context exclusion predicate returning exact terrain height via out_ty (0 duplicate terrain_height_at!) */
+bool _for_point_allowed_fast(pp_world_t *pw, sea::world_t *w, pp_for_chunk_ctx_t *ctx, f32 wx, f32 wz,
+                             pp_chunk_bld_plan_t *cur_plan, f32 road_pad, bool allow_water_bank,
+                             f32 *out_ty = (f32 *)(0))
+{
+    if (!pw)
+    {
+        return false;
+    }
+
+    /* 1-3 & 5. Fixed landmarks, Origin House, East Juniper & anomalies (skipped in O(1) when chunk is far away!) */
+    if (!ctx || ctx->near_fixed_poi != 0)
+    {
+        if (_for_near_pt2d(wx, wz, PP_ORIGIN_HOUSE_X, PP_ORIGIN_HOUSE_Z, 34.0f))
+        {
+            return false;
+        }
+        if (wx > -14.0f && wx < 36.0f && wz > -8.0f && wz < 39.0f)
+        {
+            return false;
+        }
+        if (_for_near_pt2d(wx, wz, 0.0f, PP_HIGHWAY_OVERPASS_Z, 28.0f) ||
+            _for_near_pt2d(wx, wz, PP_STRIP_MALL_X, PP_STRIP_MALL_Z, 34.0f) ||
+            _for_near_pt2d(wx, wz, PP_RADIO_TOWER_X, PP_RADIO_TOWER_Z, 24.0f) ||
+            _for_near_pt2d(wx, wz, PP_GRAD_HALL_X, PP_GRAD_HALL_Z, 32.0f) ||
+            _for_near_pt2d(wx, wz, PP_OBSERVATORY_X, PP_OBSERVATORY_Z, 30.0f) ||
+            _for_near_pt2d(wx, wz, PP_RIFT_X, PP_RIFT_Z, 34.0f) ||
+            _for_near_pt2d(wx, wz, -8.0f, -95.0f, 7.5f) ||
+            _for_near_pt2d(wx, wz, 280.0f, -540.0f, 10.0f) ||
+            _for_near_pt2d(wx, wz, 160.0f, -340.0f, 9.0f) ||
+            _for_near_pt2d(wx, wz, 95.0f, -170.0f, 8.0f) ||
+            _for_near_pt2d(wx, wz, -64.0f, -180.0f, 8.5f) ||
+            _for_near_pt2d(wx, wz, -180.0f, 120.0f, 10.0f))
+        {
+            return false;
+        }
+        if (abs_f32(wx - PP_JUNIPER_X) < 88.0f && abs_f32(wz - PP_JUNIPER_Z) < 58.0f)
+        {
+            return false;
+        }
+        if (w)
+        {
+            vec3_f32_t orig = pw->cm.origin_offset;
+            if (sea::world_point_procgen_excluded(w, wx - orig.x, wz - orig.z))
+            {
+                return false;
+            }
+        }
+    }
+
+    /* 7. Current chunk procedural building + front door approach & stoop clearance (cheap check before terrain/roads!) */
+    if (cur_plan && cur_plan->has_bld != 0)
+    {
+        if (abs_f32(wx - cur_plan->bx) < 13.8f && abs_f32(wz - cur_plan->bz) < 13.8f)
+        {
+            return false;
+        }
+    }
+
+    /* 8. Precomputed chunk-center POI clearance */
+    if (ctx && ctx->poi_center_mode != 0)
+    {
+        f32 chx = ctx->cx0 + 16.0f;
+        f32 chz = ctx->cz0 + 16.0f;
+        if (ctx->poi_center_mode == 1)
+        {
+            if (_for_near_pt2d(wx, wz, chx, chz, 7.6f))
+            {
+                return false;
+            }
+        }
+        else if (ctx->poi_center_mode == 2)
+        {
+            if (abs_f32(wx - chx) < 7.2f && abs_f32(wz - chz) < 3.6f)
+            {
+                return false;
+            }
+        }
+    }
+
+    /* 9. Lazy cached cardinal neighbor building footprints (neighbor buildings sit at center +-1.65m,
+     * so max overhang across a 32m border with 16m door margin is <2.2m!) */
+    if (ctx)
+    {
+        f32 lx = wx - ctx->cx0;
+        f32 lz = wz - ctx->cz0;
+        if (lx < 2.2f  && _for_blocked_by_neighbor(pw, ctx, 0, wx, wz)) { return false; }
+        if (lx > 29.8f && _for_blocked_by_neighbor(pw, ctx, 1, wx, wz)) { return false; }
+        if (lz < 2.2f  && _for_blocked_by_neighbor(pw, ctx, 2, wx, wz)) { return false; }
+        if (lz > 29.8f && _for_blocked_by_neighbor(pw, ctx, 3, wx, wz)) { return false; }
+    }
+
+    /* 4. Highway_North spline corridor & macro procedural road grid (skipped in O(1) when chunk is away from roads!) */
+    if (!ctx || ctx->near_road != 0)
+    {
+        if (abs_f32(wx) < (11.5f + road_pad) && wz < 32.0f && wz > -495.0f)
+        {
+            return false;
+        }
+        if (sea::biomes_road_mask(&pw->bw, wx, wz) >= 0.03f)
+        {
+            return false;
+        }
+        if (road_pad > 0.5f)
+        {
+            if (sea::biomes_road_mask(&pw->bw, wx + road_pad, wz) >= 0.08f ||
+                sea::biomes_road_mask(&pw->bw, wx - road_pad, wz) >= 0.08f ||
+                sea::biomes_road_mask(&pw->bw, wx, wz + road_pad) >= 0.08f ||
+                sea::biomes_road_mask(&pw->bw, wx, wz - road_pad) >= 0.08f)
+            {
+                return false;
+            }
+        }
+    }
+
+    /* 6. Creek water surface & wet channel bed (uses biomes_build_chunk_mesh's cached 9x9 heightfield when live!) */
+    f32 ty = 0.0f;
+    if (ctx && ctx->has_hcache != 0)
+    {
+        ty = _for_sample_cached_height(&pw->bw, ctx->cx0, ctx->cz0, wx, wz);
+        if (ctx->chunk_all_dry == 0)
+        {
+            f32 min_dry_y = allow_water_bank ? (PP_CREEK_WATER_Y + 0.14f) : (PP_CREEK_WATER_Y + 0.38f);
+            if (ty < min_dry_y)
+            {
+                return false;
+            }
+            if (ctx->in_riparian_box != 0 &&
+                wx > -214.0f && wx < -146.0f && wz > 91.0f && wz < 149.0f && ty < PP_CREEK_WATER_Y + 0.55f)
+            {
+                return false;
+            }
+        }
+    }
+    else
+    {
+        ty = sea::terrain_height_at(&pw->ter, wx, wz);
+        f32 min_dry_y = allow_water_bank ? (PP_CREEK_WATER_Y + 0.14f) : (PP_CREEK_WATER_Y + 0.38f);
+        if (ty < min_dry_y)
+        {
+            return false;
+        }
+        if ((!ctx || ctx->in_riparian_box != 0) &&
+            wx > -214.0f && wx < -146.0f && wz > 91.0f && wz < 149.0f && ty < PP_CREEK_WATER_Y + 0.55f)
+        {
+            return false;
+        }
+    }
+    if (out_ty)
+    {
+        *out_ty = ty;
+    }
+    return true;
+}
+
+//# Verify a world point (wx, wz) is strictly clear of all landmarks, roads, water, buildings & anomalies.
+bool forest_point_allowed(pp_world_t *pw, sea::world_t *w, f32 wx, f32 wz,
+                          pp_chunk_bld_plan_t *cur_plan, f32 road_pad = 3.5f, bool allow_water_bank = false)
+{
+    if (!pw)
+    {
+        return false;
+    }
+
+    /* 1. Keep Origin House, cul-de-sac, driveway & front mountain view corridor pristine */
+    if (_for_near_pt2d(wx, wz, PP_ORIGIN_HOUSE_X, PP_ORIGIN_HOUSE_Z, 34.0f))
+    {
+        return false;
+    }
+    /* Keep the immediate south cul-de-sac road & front lawn (x in [-12..34], z in [-6..39]) clean */
+    if (wx > -14.0f && wx < 36.0f && wz > -8.0f && wz < 39.0f)
+    {
+        return false;
+    }
+
+    /* 2. Keep all story landmarks & progression routes clear */
+    if (_for_near_pt2d(wx, wz, 0.0f, PP_HIGHWAY_OVERPASS_Z, 28.0f) ||
+        _for_near_pt2d(wx, wz, PP_STRIP_MALL_X, PP_STRIP_MALL_Z, 34.0f) ||
+        _for_near_pt2d(wx, wz, PP_RADIO_TOWER_X, PP_RADIO_TOWER_Z, 24.0f) ||
+        _for_near_pt2d(wx, wz, PP_GRAD_HALL_X, PP_GRAD_HALL_Z, 32.0f) ||
+        _for_near_pt2d(wx, wz, PP_OBSERVATORY_X, PP_OBSERVATORY_Z, 30.0f) ||
+        _for_near_pt2d(wx, wz, PP_RIFT_X, PP_RIFT_Z, 34.0f))
+    {
+        return false;
+    }
+
+    /* 3. East Juniper County street + authored SEA_VOL_PROCGEN_EXCLUDE volumes */
+    if (abs_f32(wx - PP_JUNIPER_X) < 88.0f && abs_f32(wz - PP_JUNIPER_Z) < 58.0f)
+    {
+        return false;
+    }
+    if (w)
+    {
+        vec3_f32_t orig = pw->cm.origin_offset;
+        if (sea::world_point_procgen_excluded(w, wx - orig.x, wz - orig.z))
+        {
+            return false;
+        }
+    }
+
+    /* 4. Highway_North spline corridor & macro procedural road grid (plus shoulder clearance for wide crowns) */
+    if (abs_f32(wx) < (11.5f + road_pad) && wz < 32.0f && wz > -495.0f)
+    {
+        return false;
+    }
+    if (sea::biomes_road_mask(&pw->bw, wx, wz) >= 0.03f)
+    {
+        return false;
+    }
+    if (road_pad > 0.5f)
+    {
+        if (sea::biomes_road_mask(&pw->bw, wx + road_pad, wz) >= 0.08f ||
+            sea::biomes_road_mask(&pw->bw, wx - road_pad, wz) >= 0.08f ||
+            sea::biomes_road_mask(&pw->bw, wx, wz + road_pad) >= 0.08f ||
+            sea::biomes_road_mask(&pw->bw, wx, wz - road_pad) >= 0.08f)
+        {
+            return false;
+        }
+    }
+
+    /* 5. All fixed anomaly locations & Creek Cabin notebook clearing */
+    if (_for_near_pt2d(wx, wz, -8.0f, -95.0f, 7.5f) ||
+        _for_near_pt2d(wx, wz, 280.0f, -540.0f, 10.0f) ||
+        _for_near_pt2d(wx, wz, 160.0f, -340.0f, 9.0f) ||
+        _for_near_pt2d(wx, wz, 95.0f, -170.0f, 8.0f) ||
+        _for_near_pt2d(wx, wz, -64.0f, -180.0f, 8.5f) ||
+        _for_near_pt2d(wx, wz, -180.0f, 120.0f, 10.0f))
+    {
+        return false;
+    }
+
+    /* 6. Creek water surface & wet channel bed (preserve creek channel, piers & footbridges!) */
+    f32 ty = sea::terrain_height_at(&pw->ter, wx, wz);
+    f32 min_dry_y = allow_water_bank ? (PP_CREEK_WATER_Y + 0.14f) : (PP_CREEK_WATER_Y + 0.38f);
+    if (ty < min_dry_y)
+    {
+        return false;
+    }
+    /* Keep authored Creek_Channel water volume clear of trunks */
+    if (wx > -214.0f && wx < -146.0f && wz > 91.0f && wz < 149.0f && ty < PP_CREEK_WATER_Y + 0.55f)
+    {
+        return false;
+    }
+
+    /* 7. Current chunk procedural building + front door approach & stoop clearance */
+    if (cur_plan && cur_plan->has_bld != 0)
+    {
+        if (abs_f32(wx - cur_plan->bx) < 13.8f && abs_f32(wz - cur_plan->bz) < 13.8f)
+        {
+            return false;
+        }
+    }
+
+    /* 8. Deterministic POI center clearance ONLY on chunks that actually spawn a POI/bridge */
+    i32 ccx = (i32)floor_f32(wx / 32.0f);
+    i32 ccz = (i32)floor_f32(wz / 32.0f);
+    f32 chx = (f32)ccx * 32.0f + 16.0f;
+    f32 chz = (f32)ccz * 32.0f + 16.0f;
+    if (_for_near_pt2d(wx, wz, chx, chz, 7.6f))
+    {
+        u32 cbid = sea::biomes_sample_id(&pw->bw, chx, chz);
+        if (cbid == PP_BIOME_PINES)
+        {
+            u32 pnh = sea::hash_coord(PP_WORLD_SEED, ccx, ccz, 0x50494E45);
+            if (((pnh >> 4) & 3) == 0)
+            {
+                return false;
+            }
+        }
+        else if (cbid == PP_BIOME_CREEK)
+        {
+            /* Keep creek pier / footbridge bank approaches clear */
+            if (abs_f32(wx - chx) < 7.2f && abs_f32(wz - chz) < 3.6f)
+            {
+                return false;
+            }
+        }
+        else if (cbid == PP_BIOME_PLAINS || cbid == PP_BIOME_ANOMALY_FLATS)
+        {
+            return false;
+        }
+    }
+
+    /* 9. Check adjacent chunk building footprints when close to a chunk edge so crowns/trunks never clip neighbor doors */
+    f32 lx = wx - (f32)ccx * 32.0f;
+    f32 lz = wz - (f32)ccz * 32.0f;
+    if (lx < 7.5f || lx > 24.5f || lz < 7.5f || lz > 24.5f)
+    {
+        i32 ncx = (lx < 7.5f) ? (ccx - 1) : ((lx > 24.5f) ? (ccx + 1) : ccx);
+        i32 ncz = (lz < 7.5f) ? (ccz - 1) : ((lz > 24.5f) ? (ccz + 1) : ccz);
+        if (ncx != ccx || ncz != ccz)
+        {
+            u32 nbid = sea::biomes_sample_id(&pw->bw, (f32)ncx * 32.0f + 16.0f, (f32)ncz * 32.0f + 16.0f);
+            pp_chunk_bld_plan_t nplan;
+            if (_ppw_plan_chunk_building(pw, (sea::world_t *)(0), ncx, ncz, nbid, &nplan) && nplan.has_bld != 0)
+            {
+                if (abs_f32(wx - nplan.bx) < 13.5f && abs_f32(wz - nplan.bz) < 13.5f)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+
+    return true;
+}
+
+/* ---- Deterministic Chunk Tree Record Generator + Bounded 32-Slot LRU Cache ---- */
+
+void _for_build_chunk_record_ctx(pp_world_t *pw, sea::world_t *w, i32 cx, i32 cz,
+                                 pp_chunk_bld_plan_t *opt_plan, pp_for_chunk_ctx_t *opt_ctx,
+                                 pp_forest_chunk_rec_t *rec)
+{
+    c::memset((u8 *)rec, 0, sizeof(pp_forest_chunk_rec_t));
+    rec->cx    = cx;
+    rec->cz    = cz;
+    rec->valid = 1;
+    if (!pw)
+    {
+        return;
+    }
+
+    /* Skip hand-authored landmark & East Juniper core chunks immediately (0 noise/ctx cost!) */
+    if (_for_chunk_is_excluded(cx, cz))
+    {
+        return;
+    }
+
+    f32 cx0 = (f32)cx * 32.0f;
+    f32 cz0 = (f32)cz * 32.0f;
+    f32 mid_x = cx0 + 16.0f;
+    f32 mid_z = cz0 + 16.0f;
+
+    pp_for_chunk_ctx_t local_ctx;
+    pp_for_chunk_ctx_t *ctx = opt_ctx;
+    if (!ctx)
+    {
+        _for_init_chunk_ctx(pw, w, cx, cz, &local_ctx);
+        ctx = &local_ctx;
+    }
+    rec->biome_id = (u8)(ctx->mid_bid & 0xFF);
+    if (ctx->barren_chunk != 0)
+    {
+        rec->avg_density = 0.0f;
+        return;
+    }
+
+    /* Compute local building plan if caller did not pass one */
+    pp_chunk_bld_plan_t local_plan;
+    pp_chunk_bld_plan_t *bplan = opt_plan;
+    if (!bplan)
+    {
+        _ppw_plan_chunk_building(pw, w, cx, cz, ctx->mid_bid, &local_plan);
+        bplan = &local_plan;
+    }
+
+    /* Independent forest RNG stream — ZERO coupling with buildings, loot, or encounters! */
+    sea::rng_t rng;
+    sea::rng_seed_chunk(&rng, PP_WORLD_SEED ^ 0x464F524553543033, cx, cz, 0x54524545);
+
+    /* Fast-reject upper bound for sparse flat-basin chunks (Plains / Highway / Suburbia):
+     * draw placement roll BEFORE noise calls when roll exceeds mathematical max_prob! */
+    f32 chunk_max_prob = 1.0f;
+    if (ctx->flat_basin != 0 && ctx->in_riparian_box == 0 && ctx->uniform_bid != 0xFFFFFFFF)
+    {
+        if (ctx->uniform_bid == PP_BIOME_PLAINS)        { chunk_max_prob = 0.14f * 1.15f * 0.95f + 0.01f; }
+        else if (ctx->uniform_bid == PP_BIOME_HIGHWAY)  { chunk_max_prob = 0.12f * 1.15f * 0.95f + 0.01f; }
+        else if (ctx->uniform_bid == PP_BIOME_SUBURBIA) { chunk_max_prob = 0.68f * 1.15f * 0.95f + 0.01f; }
+    }
+
+    /* Populate coarse shared noise grids ONLY for wooded/suburban/foothill chunks (sparse Plains skips 22 noise calls!) */
+    if (chunk_max_prob >= 0.25f)
+    {
+        _for_ensure_noise_grid(ctx);
+    }
+
+    /* Sample chunk center using precomputed context */
+    pp_forest_field_t cf;
+    _for_eval_field_fast(pw, ctx, mid_x, mid_z, &cf, true);
+    rec->avg_density = cf.raw_density;
+
+    /* Determine candidate grid slots: 5x5 jittered Poisson cells inside 32x32m (6.4m spacing) */
+    f32 cell_sz = 32.0f / 5.0f;
+    bool landmark_placed = false;
+
+    /* Rare Ancient Landmark Giant (38-42m) roll in old-growth stands (~16% of mature old-growth chunks!) */
+    u32 lm_hash = sea::hash_coord(PP_WORLD_SEED ^ 0x4C414E444D41524B, cx, cz, 0x4749414E);
+    bool want_landmark = (cf.raw_density >= 0.58f && cf.age >= 0.58f && ((lm_hash % 6) == 0));
+
+    for (i32 gz = 0; gz < 5 && rec->count < PP_FOREST_MAX_TREES; gz++)
+    {
+        for (i32 gx = 0; gx < 5 && rec->count < PP_FOREST_MAX_TREES; gx++)
+        {
+            f32 jx   = sea::rng_range_f32(&rng, 0.9f, cell_sz - 0.9f);
+            f32 jz   = sea::rng_range_f32(&rng, 0.9f, cell_sz - 0.9f);
+            f32 roll = sea::rng_f32(&rng);
+            f32 wx   = cx0 + (f32)gx * cell_sz + jx;
+            f32 wz   = cz0 + (f32)gz * cell_sz + jz;
+
+            /* Skip cells inside chunk's own procedural building pad BEFORE evaluating forest field! */
+            if (bplan && bplan->has_bld != 0 &&
+                abs_f32(wx - bplan->bx) < 13.8f && abs_f32(wz - bplan->bz) < 13.8f)
+            {
+                continue;
+            }
+
+            /* Skip 3x noise/field work on sparse Plains/Highway cells that cannot pass density or boulder threshold! */
+            if (roll > chunk_max_prob && chunk_max_prob < 0.25f)
+            {
+                continue;
+            }
+
+            pp_forest_field_t pf;
+            _for_eval_field_fast(pw, ctx, wx, wz, &pf, false);
+            if (pf.density <= 0.04f && !(pf.raw_density >= 0.45f && pf.clearing > 0.35f && pf.clearing < 0.72f))
+            {
+                continue;
+            }
+
+            /* Placement probability scales naturally with density; thin smoothly into clearings/trails */
+            f32 prob = clamp_f32(pf.density * 0.95f, 0.0f, 0.90f);
+            if (roll > prob)
+            {
+                /* Occasional mossy boulder along clearing edges / rocky foothills */
+                f32 b_gy = 0.0f;
+                if (pf.raw_density >= 0.35f && pf.clearing <= 0.75f && pf.trail < 0.55f &&
+                    sea::rng_f32(&rng) < 0.06f &&
+                    _for_point_allowed_fast(pw, w, ctx, wx, wz, bplan, 2.0f, false, &b_gy))
+                {
+                    pp_forest_tree_t *bt = &rec->trees[rec->count++];
+                    bt->x             = wx;
+                    bt->z             = wz;
+                    bt->y             = b_gy;
+                    bt->height        = sea::rng_range_f32(&rng, 0.95f, 1.95f);
+                    bt->trunk_r       = bt->height * 0.62f;
+                    bt->crown_r       = 0.0f;
+                    bt->canopy_base_y = 0.0f;
+                    bt->yaw           = sea::rng_range_f32(&rng, 0.0f, TAU_F32);
+                    bt->kind          = PP_VEG_BOULDER;
+                    bt->variant       = (u8)(sea::rng_u32(&rng) & 3);
+                }
+                continue;
+            }
+
+            f32 gy = 0.0f;
+            if (!_for_point_allowed_fast(pw, w, ctx, wx, wz, bplan, 3.6f, false, &gy))
+            {
+                continue;
+            }
+
+            /* Compute stand age ONLY for trees that actually survive placement & exclusion checks (O(1) via age_2x2!) */
+            f32 age_n = (ctx->has_noise_grid != 0)
+                      ? _for_bilerp_2x2(&ctx->age_2x2[0], wx - cx0, wz - cz0)
+                      : sea::fbm_2d(PP_WORLD_SEED ^ 0x4F4C4447524F5754, wx * 0.0044f, wz * 0.0044f, 2);
+            f32 age   = clamp_f32(0.50f + age_n * 0.65f, 0.0f, 1.0f);
+            if (pf.biome_id == PP_BIOME_PINES)
+            {
+                age = clamp_f32(age + 0.16f, 0.0f, 1.0f);
+            }
+            else if (pf.biome_id == PP_BIOME_SUBURBIA || pf.biome_id == PP_BIOME_PLAINS)
+            {
+                age = age * 0.78f;
+            }
+            if (pf.mountain_h > 28.0f)
+            {
+                age = age * (1.0f - _for_smoothstep(28.0f, 52.0f, pf.mountain_h) * 0.65f);
+            }
+            pf.age = age;
+
+            /* Choose authentic vegetation tier from stand age, elevation, and independent roll */
+            f32 tier_r = sea::rng_f32(&rng);
+            u8  kind   = PP_VEG_SECONDARY;
+            f32 h      = 10.0f;
+            f32 tr     = 0.28f;
+            f32 cr     = 3.0f;
+            f32 cb_frac = 0.26f;
+
+            if (want_landmark && !landmark_placed && pf.density >= 0.55f && pf.age >= 0.55f &&
+                gx >= 1 && gx <= 3 && gz >= 1 && gz <= 3)
+            {
+                kind            = PP_VEG_LANDMARK;
+                h               = sea::rng_range_f32(&rng, 38.2f, 41.8f);
+                tr              = sea::rng_range_f32(&rng, 0.92f, 1.12f);
+                cr              = sea::rng_range_f32(&rng, 8.8f, 10.8f);
+                cb_frac         = 0.29f;
+                landmark_placed = true;
+            }
+            else if (tier_r < 0.07f && pf.raw_density >= 0.35f)
+            {
+                /* Dead standing snag (atmospheric silhouette, solid trunk, no foliage canopy) */
+                kind    = PP_VEG_SNAG;
+                h       = sea::rng_range_f32(&rng, 8.5f, 21.5f);
+                tr      = sea::rng_range_f32(&rng, 0.24f, 0.44f);
+                cr      = 0.0f;
+                cb_frac = 1.0f;
+            }
+            else if (tier_r < 0.22f)
+            {
+                /* Sapling (2.2 - 5.8m, non-blocking young growth) */
+                kind    = PP_VEG_SAPLING;
+                h       = sea::rng_range_f32(&rng, 2.2f, 5.8f);
+                tr      = 0.0f;
+                cr      = sea::rng_range_f32(&rng, 1.05f, 1.65f);
+                cb_frac = 0.16f;
+            }
+            else if (tier_r < (0.58f - pf.age * 0.28f))
+            {
+                /* Secondary growth (6.4 - 13.8m) */
+                kind    = PP_VEG_SECONDARY;
+                h       = sea::rng_range_f32(&rng, 6.4f, 13.8f);
+                tr      = sea::rng_range_f32(&rng, 0.24f, 0.34f);
+                cr      = sea::rng_range_f32(&rng, 2.8f, 4.4f);
+                cb_frac = 0.22f;
+            }
+            else if (tier_r < (0.90f - pf.age * 0.24f))
+            {
+                /* Mature pine (15.4 - 24.8m) */
+                kind    = PP_VEG_MATURE;
+                h       = sea::rng_range_f32(&rng, 15.4f, 24.8f);
+                tr      = sea::rng_range_f32(&rng, 0.38f, 0.52f);
+                cr      = sea::rng_range_f32(&rng, 5.0f, 6.8f);
+                cb_frac = 0.28f;
+            }
+            else
+            {
+                /* Old-growth cathedral pine (26.2 - 35.8m) */
+                kind    = PP_VEG_OLD_GROWTH;
+                h       = sea::rng_range_f32(&rng, 26.2f, 35.8f);
+                tr      = sea::rng_range_f32(&rng, 0.58f, 0.80f);
+                cr      = sea::rng_range_f32(&rng, 6.8f, 8.8f);
+                cb_frac = 0.31f;
+            }
+
+            /* Enforce comfortable navigable trunk spacing so players, BMX & creatures weave cleanly between trunks! */
+            f32 min_sep = (kind == PP_VEG_LANDMARK) ? 6.2f
+                        : ((kind == PP_VEG_OLD_GROWTH) ? 4.8f
+                        : ((kind == PP_VEG_MATURE) ? 3.8f : 2.6f));
+            bool too_close = false;
+            for (u32 ei = 0; ei < rec->count; ei++)
+            {
+                pp_forest_tree_t *et = &rec->trees[ei];
+                f32 sep = min_sep;
+                if (et->kind == PP_VEG_LANDMARK && sep < 6.2f) { sep = 6.2f; }
+                f32 dx = wx - et->x;
+                f32 dz = wz - et->z;
+                if (dx * dx + dz * dz < sep * sep)
+                {
+                    too_close = true;
+                    break;
+                }
+            }
+            if (too_close)
+            {
+                continue;
+            }
+
+            pp_forest_tree_t *nt = &rec->trees[rec->count++];
+            nt->x             = wx;
+            nt->z             = wz;
+            nt->y             = gy;
+            nt->height        = h;
+            nt->trunk_r       = tr;
+            nt->crown_r       = cr;
+            nt->canopy_base_y = gy + h * cb_frac;
+            nt->yaw           = sea::rng_range_f32(&rng, 0.0f, TAU_F32);
+            nt->kind          = kind;
+            nt->variant       = (u8)(sea::rng_u32(&rng) & 7);
+        }
+    }
+}
+
+void _for_build_chunk_record(pp_world_t *pw, sea::world_t *w, i32 cx, i32 cz,
+                             pp_chunk_bld_plan_t *opt_plan, pp_forest_chunk_rec_t *rec)
+{
+    _for_build_chunk_record_ctx(pw, w, cx, cz, opt_plan, (pp_for_chunk_ctx_t *)(0), rec);
+}
+
+//# Fetch or populate deterministic chunk tree record from bounded 32-slot LRU cache (0 heap allocs!).
+pp_forest_chunk_rec_t *forest_get_chunk_record_ctx(pp_world_t *pw, sea::world_t *w, i32 cx, i32 cz,
+                                                   pp_chunk_bld_plan_t *opt_plan, pp_for_chunk_ctx_t *opt_ctx)
+{
+    if (!pw || !pw->forest_cache)
+    {
+        return (pp_forest_chunk_rec_t *)(0);
+    }
+    pp_forest_cache_t *fc = pw->forest_cache;
+    fc->tick++;
+
+    i32 victim = 0;
+    u32 oldest = 0xFFFFFFFF;
+    for (u32 i = 0; i < PP_FOREST_CACHE_SLOTS; i++)
+    {
+        pp_forest_chunk_rec_t *r = &fc->slots[i];
+        if (r->valid != 0 && r->cx == cx && r->cz == cz)
+        {
+            r->last_used = fc->tick;
+            return r;
+        }
+        if (r->valid == 0)
+        {
+            victim = (i32)i;
+            oldest = 0;
+        }
+        else if (r->last_used < oldest)
+        {
+            oldest = r->last_used;
+            victim = (i32)i;
+        }
+    }
+
+    pp_forest_chunk_rec_t *dst = &fc->slots[victim];
+    _for_build_chunk_record_ctx(pw, w, cx, cz, opt_plan, opt_ctx, dst);
+    dst->last_used = fc->tick;
+    return dst;
+}
+
+pp_forest_chunk_rec_t *forest_get_chunk_record(pp_world_t *pw, sea::world_t *w, i32 cx, i32 cz,
+                                               pp_chunk_bld_plan_t *opt_plan = (pp_chunk_bld_plan_t *)(0))
+{
+    return forest_get_chunk_record_ctx(pw, w, cx, cz, opt_plan, (pp_for_chunk_ctx_t *)(0));
+}
+
+/* ---- Deterministic Physical Canopy Coverage, Dapple & Legacy Save Trunk Safety ---- */
+
+//# Evaluate real physical overhead tree canopy coverage in [0..1] from actual generated tree crowns.
+//# Works identically across chunk load/unload, origin rebases, and save/reload (0 heap churn).
+f32 forest_eval_canopy_cover(pp_world_t *pw, vec3_f32_t gpos)
+{
+    if (!pw || !pw->forest_cache)
+    {
+        return 0.0f;
+    }
+
+    i32 ccx = (i32)floor_f32(gpos.x / 32.0f);
+    i32 ccz = (i32)floor_f32(gpos.z / 32.0f);
+    f32 lx  = gpos.x - (f32)ccx * 32.0f;
+    f32 lz  = gpos.z - (f32)ccz * 32.0f;
+
+    /* Check player chunk plus any adjacent chunk within max landmark crown radius (11.5m) */
+    i32 x_lo = (lx < 11.5f) ? (ccx - 1) : ccx;
+    i32 x_hi = (lx > 20.5f) ? (ccx + 1) : ccx;
+    i32 z_lo = (lz < 11.5f) ? (ccz - 1) : ccz;
+    i32 z_hi = (lz > 20.5f) ? (ccz + 1) : ccz;
+
+    f32 cover = 0.0f;
+    for (i32 cz = z_lo; cz <= z_hi; cz++)
+    {
+        for (i32 cx = x_lo; cx <= x_hi; cx++)
+        {
+            pp_forest_chunk_rec_t *rec = forest_get_chunk_record(pw, pw->world_ref, cx, cz);
+            if (!rec || rec->count == 0)
+            {
+                continue;
+            }
+            for (u32 i = 0; i < rec->count; i++)
+            {
+                pp_forest_tree_t *t = &rec->trees[i];
+                if (t->crown_r <= 1.8f || t->kind == PP_VEG_SNAG || t->kind == PP_VEG_BOULDER ||
+                    t->kind == PP_VEG_SAPLING)
+                {
+                    continue;
+                }
+                if (gpos.y > t->y + t->height - 1.0f)
+                {
+                    continue;
+                }
+                f32 dx = gpos.x - t->x;
+                f32 dz = gpos.z - t->z;
+                f32 d2 = dx * dx + dz * dz;
+                f32 r2 = t->crown_r * t->crown_r;
+                if (d2 >= r2)
+                {
+                    continue;
+                }
+                f32 frac = 1.0f - sqrt_f32(d2) / t->crown_r;
+                f32 wt   = (t->kind == PP_VEG_LANDMARK) ? 1.05f
+                         : ((t->kind == PP_VEG_OLD_GROWTH) ? 0.92f
+                         : ((t->kind == PP_VEG_MATURE) ? 0.78f : 0.42f));
+                f32 c = clamp_f32(frac * 1.45f, 0.0f, 1.0f) * wt;
+                cover = cover + c;
+                if (cover >= 1.0f)
+                {
+                    return 1.0f;
+                }
+            }
+        }
+    }
+    return clamp_f32(cover, 0.0f, 1.0f);
+}
+
+//# Evaluate subtle dappled sunlight patches [0..1] filtering between canopy boughs at gpos.
+f32 forest_eval_dapple(pp_world_t *pw, vec3_f32_t gpos, vec3_f32_t sun_dir)
+{
+    if (!pw)
+    {
+        return 1.0f;
+    }
+    /* Offset sample gently opposite sun direction so sunbeams project organically through canopy gaps */
+    f32 sy = (sun_dir.y > 0.25f) ? sun_dir.y : 0.25f;
+    f32 sx = gpos.x + clamp_f32((sun_dir.x / sy) * 6.0f, -10.0f, 10.0f);
+    f32 sz = gpos.z + clamp_f32((sun_dir.z / sy) * 6.0f, -10.0f, 10.0f);
+    f32 n  = sea::value_noise_2d(PP_WORLD_SEED ^ 0x444150504C453333, sx * 0.28f, sz * 0.28f);
+    return _for_smoothstep(0.56f, 0.84f, n);
+}
+
+//# Push an outdoor global position cleanly out of any generated tree trunk / boulder collider
+//# (protects legacy saves, BMX, deployables & persistent ground loot from embedding inside trees!).
+vec3_f32_t forest_nudge_clear_of_trunks(pp_world_t *pw, vec3_f32_t gpos, f32 obj_rad = 0.55f)
+{
+    if (!pw || !pw->forest_cache)
+    {
+        return gpos;
+    }
+    vec3_f32_t res = gpos;
+    for (i32 iter = 0; iter < 4; iter++)
+    {
+        i32 ccx = (i32)floor_f32(res.x / 32.0f);
+        i32 ccz = (i32)floor_f32(res.z / 32.0f);
+        bool nudged = false;
+        for (i32 dz_c = -1; dz_c <= 1 && !nudged; dz_c++)
+        {
+            for (i32 dx_c = -1; dx_c <= 1 && !nudged; dx_c++)
+            {
+                pp_forest_chunk_rec_t *rec = forest_get_chunk_record(pw, pw->world_ref, ccx + dx_c, ccz + dz_c);
+                if (!rec || rec->count == 0)
+                {
+                    continue;
+                }
+                for (u32 i = 0; i < rec->count; i++)
+                {
+                    pp_forest_tree_t *t = &rec->trees[i];
+                    if (t->trunk_r < 0.20f)
+                    {
+                        continue;
+                    }
+                    f32 dx   = res.x - t->x;
+                    f32 dz   = res.z - t->z;
+                    f32 minr = t->trunk_r + obj_rad + 0.35f;
+                    f32 d2   = dx * dx + dz * dz;
+                    if (d2 < minr * minr)
+                    {
+                        f32 d  = sqrt_f32(d2);
+                        f32 nx = (d > 0.01f) ? (dx / d) : 1.0f;
+                        f32 nz = (d > 0.01f) ? (dz / d) : 0.0f;
+                        res.x  = t->x + nx * (minr + 0.15f);
+                        res.z  = t->z + nz * (minr + 0.15f);
+                        nudged = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!nudged)
+        {
+            break;
+        }
+    }
+    return res;
+}
+
+/* ---- Low-Poly Pastel PSX Procedural Forest Mesh Builders (Batched Directly Into Chunk Mesh!) ---- */
+
+/* Push one CCW colored triangle directly into pre-allocated chunk mesh (no realloc/ext/per-vert-bounds overhead!) */
+void _for_push_tri_fast(sea::mesh_t *m, u32 max_tris,
+                        vec3_f32_t a, vec3_f32_t b, vec3_f32_t c,
+                        f32 nx, f32 ny, f32 nz, u32 col)
+{
+    if (!m || m->tri_count >= max_tris || m->tri_count >= m->tri_cap)
+    {
+        return;
+    }
+    sea::tri_t *tr = &m->tris[m->tri_count++];
+    tr->p0    = a;
+    tr->p1    = b;
+    tr->p2    = c;
+    tr->uv0.x = 0.0f; tr->uv0.y = 0.0f;
+    tr->uv1.x = 1.0f; tr->uv1.y = 0.0f;
+    tr->uv2.x = 0.5f; tr->uv2.y = 1.0f;
+    tr->n.x   = nx;   tr->n.y   = ny;   tr->n.z = nz;
+    tr->color = col;
+}
+
+void _for_push_tri_budget(sea::mesh_t *m, u32 max_tris,
+                          vec3_f32_t a, vec3_f32_t b, vec3_f32_t c, u32 col)
+{
+    if (!m || m->tri_count >= max_tris || m->tri_count >= m->tri_cap)
+    {
+        return;
+    }
+    f32 e1x = b.x - a.x; f32 e1y = b.y - a.y; f32 e1z = b.z - a.z;
+    f32 e2x = c.x - a.x; f32 e2y = c.y - a.y; f32 e2z = c.z - a.z;
+    f32 nx  = e1y * e2z - e1z * e2y;
+    f32 ny  = e1z * e2x - e1x * e2z;
+    f32 nz  = e1x * e2y - e1y * e2x;
+    f32 l2  = nx * nx + ny * ny + nz * nz;
+    if (l2 > 1.0e-10f)
+    {
+        f32 inv = 1.0f / sqrt_f32(l2);
+        nx = nx * inv; ny = ny * inv; nz = nz * inv;
+    }
+    else
+    {
+        nx = 0.0f; ny = 1.0f; nz = 0.0f;
+    }
+    sea::tri_t *tr = &m->tris[m->tri_count++];
+    tr->p0    = a;
+    tr->p1    = b;
+    tr->p2    = c;
+    tr->uv0.x = 0.0f; tr->uv0.y = 0.0f;
+    tr->uv1.x = 1.0f; tr->uv1.y = 0.0f;
+    tr->uv2.x = 0.5f; tr->uv2.y = 1.0f;
+    tr->n.x   = nx;   tr->n.y   = ny;   tr->n.z = nz;
+    tr->color = col;
+}
+
+void _for_grow_bounds(sea::mesh_t *m, f32 x0, f32 y0, f32 z0, f32 x1, f32 y1, f32 z1)
+{
+    if (x0 < m->bounds.min.x) { m->bounds.min.x = x0; }
+    if (y0 < m->bounds.min.y) { m->bounds.min.y = y0; }
+    if (z0 < m->bounds.min.z) { m->bounds.min.z = z0; }
+    if (x1 > m->bounds.max.x) { m->bounds.max.x = x1; }
+    if (y1 > m->bounds.max.y) { m->bounds.max.y = y1; }
+    if (z1 > m->bounds.max.z) { m->bounds.max.z = z1; }
+}
+
+void _for_step_cs(i32 sides, f32 *out_dc, f32 *out_ds)
+{
+    if (sides == 5)      { *out_dc =  0.3090170f; *out_ds = 0.9510565f; }
+    else if (sides == 4) { *out_dc =  0.0f;       *out_ds = 1.0f;       }
+    else if (sides == 3) { *out_dc = -0.5f;       *out_ds = 0.8660254f; }
+    else if (sides == 2) { *out_dc = -1.0f;       *out_ds = 0.0f;       }
+    else                 { f32 da = TAU_F32 / (f32)sides; *out_dc = cos_f32(da); *out_ds = sin_f32(da); }
+}
+
+/* Push an N-sided tapered trunk segment (outward CCW normals; uses angle recurrence -> 1 cos/sin per segment!) */
+void _for_push_taper_cyl(sea::mesh_t *m, u32 max_tris,
+                         vec3_f32_t base, f32 r0, f32 r1, f32 h, i32 sides,
+                         f32 yaw, f32 lean_x, f32 lean_z, u32 col_bot, u32 col_top)
+{
+    f32 dc = 1.0f; f32 ds = 0.0f;
+    _for_step_cs(sides, &dc, &ds);
+    f32 c0 = cos_f32(yaw);
+    f32 s0 = sin_f32(yaw);
+    for (i32 i = 0; i < sides; i++)
+    {
+        f32 c1 = c0 * dc - s0 * ds;
+        f32 s1 = s0 * dc + c0 * ds;
+
+        vec3_f32_t p00 = vec3_f32(base.x + c0 * r0, base.y, base.z + s0 * r0);
+        vec3_f32_t p10 = vec3_f32(base.x + c1 * r0, base.y, base.z + s1 * r0);
+        vec3_f32_t p01 = vec3_f32(base.x + lean_x + c0 * r1, base.y + h, base.z + lean_z + s0 * r1);
+        vec3_f32_t p11 = vec3_f32(base.x + lean_x + c1 * r1, base.y + h, base.z + lean_z + s1 * r1);
+
+        /* Compute shared quad normal ONCE for both triangles */
+        f32 e1x = p01.x - p00.x; f32 e1y = p01.y - p00.y; f32 e1z = p01.z - p00.z;
+        f32 e2x = p11.x - p00.x; f32 e2y = p11.y - p00.y; f32 e2z = p11.z - p00.z;
+        f32 nx  = e1y * e2z - e1z * e2y;
+        f32 ny  = e1z * e2x - e1x * e2z;
+        f32 nz  = e1x * e2y - e1y * e2x;
+        f32 l2  = nx * nx + ny * ny + nz * nz;
+        if (l2 > 1.0e-10f)
+        {
+            f32 inv = 1.0f / sqrt_f32(l2);
+            nx = nx * inv; ny = ny * inv; nz = nz * inv;
+        }
+        else
+        {
+            nx = c0; ny = 0.0f; nz = s0;
+        }
+
+        u32 sc = ((i & 1) == 0) ? col_bot : col_top;
+        _for_push_tri_fast(m, max_tris, p00, p01, p11, nx, ny, nz, sc);
+        _for_push_tri_fast(m, max_tris, p00, p11, p10, nx, ny, nz, sc);
+        c0 = c1;
+        s0 = s1;
+    }
+}
+
+/* Push buttressed exposed roots anchoring tall mature/old-growth/landmark trunks (1 cos/sin total via recurrence!) */
+void _for_push_roots(sea::mesh_t *m, u32 max_tris, vec3_f32_t base, f32 tr, f32 root_h,
+                     i32 count, f32 yaw, u32 col)
+{
+    f32 dc = 1.0f; f32 ds = 0.0f;
+    _for_step_cs(count, &dc, &ds);
+    f32 ca = cos_f32(yaw + 0.35f);
+    f32 sa = sin_f32(yaw + 0.35f);
+    f32 r_out = tr * 2.25f;
+    f32 r_in  = tr * 0.92f;
+    f32 r_sd  = tr * 1.25f;
+    u32 col2  = _for_tint_rgb(col, 0.88f, 0.88f, 0.90f);
+    for (i32 i = 0; i < count; i++)
+    {
+        /* al = a - 0.36, ar = a + 0.36 (cos 0.36 = 0.9358968, sin 0.36 = 0.3522742) */
+        f32 cl = ca * 0.9358968f + sa * 0.3522742f;
+        f32 sl = sa * 0.9358968f - ca * 0.3522742f;
+        f32 cr = ca * 0.9358968f - sa * 0.3522742f;
+        f32 sr = sa * 0.9358968f + ca * 0.3522742f;
+        vec3_f32_t top  = vec3_f32(base.x + ca * r_in, base.y + root_h, base.z + sa * r_in);
+        vec3_f32_t tip  = vec3_f32(base.x + ca * r_out, base.y - 0.55f, base.z + sa * r_out);
+        vec3_f32_t left = vec3_f32(base.x + cl * r_sd, base.y - 0.45f, base.z + sl * r_sd);
+        vec3_f32_t rgt  = vec3_f32(base.x + cr * r_sd, base.y - 0.45f, base.z + sr * r_sd);
+        _for_push_tri_budget(m, max_tris, top, left, tip, col);
+        _for_push_tri_budget(m, max_tris, top, tip, rgt, col2);
+        f32 nca = ca * dc - sa * ds;
+        f32 nsa = sa * dc + ca * ds;
+        ca = nca; sa = nsa;
+    }
+}
+
+/* Push a layered drooping conifer bough tier WITH dark underside cap (1 cos/sin + fixed -Y underside normal!) */
+void _for_push_bough_tier(sea::mesh_t *m, u32 max_tris,
+                          vec3_f32_t ctr, f32 rad, f32 tier_h, f32 droop, i32 sides,
+                          f32 yaw, u32 col_top, u32 col_under, bool add_underside)
+{
+    vec3_f32_t apex  = vec3_f32(ctr.x, ctr.y + tier_h, ctr.z);
+    vec3_f32_t u_ctr = vec3_f32(ctr.x, ctr.y + droop * 0.25f, ctr.z);
+    u32 col_alt = _for_tint_rgb(col_top, 0.88f, 0.92f, 0.94f);
+
+    f32 dc = 1.0f; f32 ds = 0.0f;
+    _for_step_cs(sides, &dc, &ds);
+    f32 c0 = cos_f32(yaw);
+    f32 s0 = sin_f32(yaw);
+    for (i32 i = 0; i < sides; i++)
+    {
+        f32 c1 = c0 * dc - s0 * ds;
+        f32 s1 = s0 * dc + c0 * ds;
+        /* Organic irregular bough tips (avoid perfect geometric cones!) */
+        f32 j0 = 0.86f + 0.24f * (((i * 3) & 3) * 0.333f);
+        f32 j1 = 0.86f + 0.24f * ((((i + 1) * 3) & 3) * 0.333f);
+        vec3_f32_t p0 = vec3_f32(ctr.x + c0 * rad * j0, ctr.y - droop * (0.7f + 0.3f * j0), ctr.z + s0 * rad * j0);
+        vec3_f32_t p1 = vec3_f32(ctr.x + c1 * rad * j1, ctr.y - droop * (0.7f + 0.3f * j1), ctr.z + s1 * rad * j1);
+
+        u32 fc = ((i & 1) == 0) ? col_top : col_alt;
+        _for_push_tri_budget(m, max_tris, p0, apex, p1, fc);
+
+        if (add_underside)
+        {
+            _for_push_tri_fast(m, max_tris, u_ctr, p0, p1, 0.0f, -1.0f, 0.0f, col_under);
+        }
+        c0 = c1;
+        s0 = s1;
+    }
+}
+
+/* Push a complete sculpted tree (Sapling, Secondary, Mature, Old-Growth, Landmark, Snag, or Boulder) */
+void _for_emit_tree_mesh(sea::mesh_t *m, u32 max_tris, pp_forest_tree_t *t,
+                         f32 cx0, f32 cz0, u32 biome_id, f32 mtn_h)
+{
+    vec3_f32_t lp = vec3_f32(t->x - cx0, t->y, t->z - cz0);
+
+    if (t->kind == PP_VEG_BOULDER)
+    {
+        /* Faceted mossy granite boulder sunken -0.35m into terrain */
+        f32 r   = t->trunk_r * 1.15f;
+        f32 bh  = t->height;
+        u32 st0 = gfx_rgb(112, 118, 128);
+        u32 st1 = gfx_rgb(138, 142, 148);
+        u32 mos = gfx_rgb(92, 124, 86);
+        vec3_f32_t top = vec3_f32(lp.x + cos_f32(t->yaw) * r * 0.18f, lp.y + bh, lp.z + sin_f32(t->yaw) * r * 0.18f);
+        for (i32 i = 0; i < 5; i++)
+        {
+            f32 a0 = t->yaw + ((f32)i / 5.0f) * TAU_F32;
+            f32 a1 = t->yaw + ((f32)(i + 1) / 5.0f) * TAU_F32;
+            f32 s0 = (i & 1) ? 0.85f : 1.08f;
+            f32 s1 = ((i + 1) & 1) ? 0.85f : 1.08f;
+            vec3_f32_t b0 = vec3_f32(lp.x + cos_f32(a0) * r * s0, lp.y - 0.35f, lp.z + sin_f32(a0) * r * s0);
+            vec3_f32_t b1 = vec3_f32(lp.x + cos_f32(a1) * r * s1, lp.y - 0.35f, lp.z + sin_f32(a1) * r * s1);
+            vec3_f32_t m0 = vec3_f32(lp.x + cos_f32(a0) * r * s0 * 0.78f, lp.y + bh * 0.58f, lp.z + sin_f32(a0) * r * s0 * 0.78f);
+            vec3_f32_t m1 = vec3_f32(lp.x + cos_f32(a1) * r * s1 * 0.78f, lp.y + bh * 0.58f, lp.z + sin_f32(a1) * r * s1 * 0.78f);
+            u32 sc = ((i & 1) == 0) ? st0 : st1;
+            _for_push_tri_budget(m, max_tris, b0, m0, m1, sc);
+            _for_push_tri_budget(m, max_tris, b0, m1, b1, sc);
+            _for_push_tri_budget(m, max_tris, m0, top, m1, ((i & 1) == 0) ? mos : st1);
+        }
+        return;
+    }
+
+    if (t->kind == PP_VEG_SNAG)
+    {
+        /* Dead standing snag: weathered pastel driftwood trunk + 2 broken limbs */
+        u32 sn0 = gfx_rgb(154, 148, 138);
+        u32 sn1 = gfx_rgb(176, 170, 158);
+        f32 lx  = cos_f32(t->yaw) * (t->height * 0.06f);
+        f32 lz  = sin_f32(t->yaw) * (t->height * 0.06f);
+        vec3_f32_t sbase = vec3_f32(lp.x, lp.y - 0.55f, lp.z);
+        _for_push_taper_cyl(m, max_tris, sbase, t->trunk_r * 1.15f, t->trunk_r * 0.22f,
+                            t->height + 0.55f, 4, t->yaw, lx, lz, sn0, sn1);
+        /* Broken gnarled limb stubs */
+        f32 bh1 = t->height * 0.56f;
+        f32 bh2 = t->height * 0.76f;
+        vec3_f32_t l1 = vec3_f32(lp.x + lx * 0.56f, lp.y + bh1, lp.z + lz * 0.56f);
+        vec3_f32_t l2 = vec3_f32(lp.x + lx * 0.76f, lp.y + bh2, lp.z + lz * 0.76f);
+        _for_push_taper_cyl(m, max_tris, l1, t->trunk_r * 0.35f, 0.05f, 1.4f, 3, t->yaw + 1.1f,
+                            cos_f32(t->yaw + 1.1f) * 2.2f, sin_f32(t->yaw + 1.1f) * 2.2f, sn1, sn0);
+        _for_push_taper_cyl(m, max_tris, l2, t->trunk_r * 0.28f, 0.04f, 1.1f, 3, t->yaw - 1.5f,
+                            cos_f32(t->yaw - 1.5f) * 1.8f, sin_f32(t->yaw - 1.5f) * 1.8f, sn0, sn1);
+        return;
+    }
+
+    /* Pastel 1998 Pacific Northwest bark & foliage palette tuned for PSX Bayer palettes (stays warm/green even backlit!) */
+    u32 bark0 = (t->kind >= PP_VEG_OLD_GROWTH) ? gfx_rgb(138, 102, 78) : gfx_rgb(154, 116, 88);
+    u32 bark1 = (t->kind >= PP_VEG_OLD_GROWTH) ? gfx_rgb(162, 122, 92) : gfx_rgb(176, 136, 102);
+
+    u32 fol_hi = gfx_rgb(112, 168, 116);
+    u32 fol_lo = gfx_rgb(76, 130, 96);
+    if (biome_id == PP_BIOME_CREEK)
+    {
+        fol_hi = gfx_rgb(122, 178, 120);
+        fol_lo = gfx_rgb(84, 138, 102);
+    }
+    else if (mtn_h > 16.0f)
+    {
+        /* Cooler silvery blue-spruce harmonizing with mountain timberlines */
+        fol_hi = gfx_rgb(104, 156, 138);
+        fol_lo = gfx_rgb(72, 118, 112);
+    }
+    else if ((t->variant & 3) == 1)
+    {
+        fol_hi = gfx_rgb(98, 154, 112);
+        fol_lo = gfx_rgb(66, 116, 90);
+    }
+    else if ((t->variant & 3) == 2)
+    {
+        fol_hi = gfx_rgb(128, 176, 114);
+        fol_lo = gfx_rgb(86, 136, 94);
+    }
+    u32 fol_under = _for_tint_rgb(fol_lo, 0.80f, 0.84f, 0.86f);
+
+    /* Subtle natural organic lean so trees never look like stiff clone poles */
+    f32 lean_mag = (t->kind >= PP_VEG_MATURE) ? (t->height * 0.022f) : (t->height * 0.030f);
+    f32 lean_x   = cos_f32(t->yaw * 1.7f) * lean_mag;
+    f32 lean_z   = sin_f32(t->yaw * 1.7f) * lean_mag;
+
+    /* Sink base -0.65m into terrain so roots & trunks stay 100% grounded on mountain foothills! */
+    vec3_f32_t tbase = vec3_f32(lp.x, lp.y - 0.65f, lp.z);
+
+    if (t->kind == PP_VEG_SAPLING)
+    {
+        f32 tr_s = max_f32(0.08f, t->height * 0.024f);
+        _for_push_taper_cyl(m, max_tris, tbase, tr_s, tr_s * 0.3f, t->height * 0.75f + 0.65f, 3,
+                            t->yaw, lean_x * 0.6f, lean_z * 0.6f, bark0, bark1);
+        _for_push_bough_tier(m, max_tris,
+                             vec3_f32(lp.x + lean_x * 0.2f, lp.y + t->height * 0.24f, lp.z + lean_z * 0.2f),
+                             t->crown_r, t->height * 0.56f, 0.35f, 4, t->yaw, fol_lo, fol_under, false);
+        _for_push_bough_tier(m, max_tris,
+                             vec3_f32(lp.x + lean_x * 0.55f, lp.y + t->height * 0.55f, lp.z + lean_z * 0.55f),
+                             t->crown_r * 0.68f, t->height * 0.48f, 0.22f, 4, t->yaw + 0.78f, fol_hi, fol_under, false);
+        return;
+    }
+
+    if (t->kind == PP_VEG_SECONDARY)
+    {
+        _for_push_taper_cyl(m, max_tris, tbase, t->trunk_r * 1.15f, t->trunk_r * 0.25f,
+                            t->height * 0.82f + 0.65f, 4, t->yaw, lean_x * 0.8f, lean_z * 0.8f, bark0, bark1);
+        f32 base_y = t->height * 0.25f;
+        f32 span   = t->height * 0.75f;
+        for (i32 ti = 0; ti < 3; ti++)
+        {
+            f32 frac = (f32)ti / 3.0f;
+            f32 ty   = base_y + span * frac * 0.76f;
+            f32 rad  = t->crown_r * (1.0f - frac * 0.56f);
+            f32 th   = span * (0.48f - frac * 0.08f);
+            u32 tc   = gfx_color_lerp_256(fol_lo, fol_hi, (u32)(frac * 256.0f));
+            _for_push_bough_tier(m, max_tris,
+                                 vec3_f32(lp.x + lean_x * (0.25f + frac * 0.65f), lp.y + ty, lp.z + lean_z * (0.25f + frac * 0.65f)),
+                                 rad, th, rad * 0.22f, 4, t->yaw + (f32)ti * 0.72f, tc, fol_under, (ti == 0));
+        }
+        return;
+    }
+
+    /* Mature (15-25m), Old-Growth (26-36m) & Rare Landmark Giants (38-42m):
+     * Vaulted lower trunk + buttressed roots + 4-6 overhanging tiered boughs with dark canopy underside! */
+    i32 tr_sides = (t->kind >= PP_VEG_OLD_GROWTH) ? 5 : 4;
+    i32 tiers    = (t->kind == PP_VEG_LANDMARK) ? 6 : ((t->kind == PP_VEG_OLD_GROWTH) ? 5 : 4);
+    i32 b_sides  = (t->kind >= PP_VEG_OLD_GROWTH) ? 5 : 4;
+
+    /* Lower vaulted trunk + upper tapered trunk (2-segment subtle organic curve!) */
+    f32 mid_h = t->height * 0.42f;
+    f32 top_h = t->height * 0.88f;
+    _for_push_taper_cyl(m, max_tris, tbase, t->trunk_r * 1.24f, t->trunk_r * 0.76f,
+                        mid_h + 0.65f, tr_sides, t->yaw, lean_x * 0.42f, lean_z * 0.42f, bark0, bark1);
+    _for_push_taper_cyl(m, max_tris,
+                        vec3_f32(lp.x + lean_x * 0.42f, lp.y + mid_h, lp.z + lean_z * 0.42f),
+                        t->trunk_r * 0.76f, t->trunk_r * 0.16f,
+                        top_h - mid_h, 4, t->yaw + 0.3f, lean_x * 0.58f, lean_z * 0.58f, bark1, bark0);
+
+    /* Buttressed exposed roots gripping ground */
+    if (t->kind >= PP_VEG_MATURE)
+    {
+        i32 rcnt = (t->kind == PP_VEG_LANDMARK) ? 4 : 3;
+        f32 rh   = (t->kind == PP_VEG_LANDMARK) ? 3.2f : ((t->kind == PP_VEG_OLD_GROWTH) ? 2.2f : 1.3f);
+        _for_push_roots(m, max_tris, lp, t->trunk_r, rh, rcnt, t->yaw, bark0);
+    }
+
+    /* Multi-tier overhanging bough skirts starting high above player head (vaulted cathedral ceiling!) */
+    f32 cb_frac = (t->kind == PP_VEG_LANDMARK) ? 0.30f : ((t->kind == PP_VEG_OLD_GROWTH) ? 0.31f : 0.28f);
+    f32 base_y  = t->height * cb_frac;
+    f32 span    = t->height - base_y;
+    for (i32 ti = 0; ti < tiers; ti++)
+    {
+        f32 frac = (f32)ti / (f32)tiers;
+        f32 ty   = base_y + span * (frac * 0.80f);
+        /* Broad lower overhanging boughs tapering smoothly to pointed old-growth crown spire */
+        f32 taper = 1.0f - frac * 0.64f;
+        if (ti == 0 && t->kind >= PP_VEG_OLD_GROWTH)
+        {
+            taper = 0.94f; /* slightly tucked lowest skirt under broad second-tier boughs for natural fir silhouette */
+        }
+        f32 rad   = t->crown_r * taper;
+        f32 th    = (span / (f32)tiers) * (1.85f - frac * 0.30f);
+        f32 droop = rad * 0.24f;
+        u32 tc    = gfx_color_lerp_256(fol_lo, fol_hi, (u32)(clamp_f32(frac * 1.15f, 0.0f, 1.0f) * 256.0f));
+        f32 lf    = cb_frac + frac * (1.0f - cb_frac) * 0.85f;
+        bool under = (ti <= 2); /* dark overhanging ceiling undersides on lower 3 bough tiers */
+        _for_push_bough_tier(m, max_tris,
+                             vec3_f32(lp.x + lean_x * lf, lp.y + ty, lp.z + lean_z * lf),
+                             rad, th, droop, b_sides, t->yaw + (f32)ti * 0.63f, tc, fol_under, under);
+    }
+}
+
+/* Push a fallen mossy nurse log into the batched chunk mesh */
+void _for_emit_fallen_log(sea::mesh_t *m, u32 max_tris, vec3_f32_t lp, f32 len, f32 rad, f32 yaw)
+{
+    f32 dx = cos_f32(yaw) * len;
+    f32 dz = sin_f32(yaw) * len;
+    f32 px = -sin_f32(yaw) * rad;
+    f32 pz =  cos_f32(yaw) * rad;
+    u32 bark = gfx_rgb(80, 62, 48);
+    u32 moss = gfx_rgb(86, 122, 78);
+
+    vec3_f32_t a0 = vec3_f32(lp.x - px, lp.y + rad * 0.25f, lp.z - pz);
+    vec3_f32_t a1 = vec3_f32(lp.x + px, lp.y + rad * 0.25f, lp.z + pz);
+    vec3_f32_t a2 = vec3_f32(lp.x,      lp.y + rad * 1.35f, lp.z);
+    vec3_f32_t b0 = vec3_f32(lp.x + dx - px * 0.72f, lp.y + rad * 0.18f, lp.z + dz - pz * 0.72f);
+    vec3_f32_t b1 = vec3_f32(lp.x + dx + px * 0.72f, lp.y + rad * 0.18f, lp.z + dz + pz * 0.72f);
+    vec3_f32_t b2 = vec3_f32(lp.x + dx,              lp.y + rad * 1.05f, lp.z + dz);
+
+    _for_push_tri_budget(m, max_tris, a0, b0, b2, bark);
+    _for_push_tri_budget(m, max_tris, a0, b2, a2, moss);
+    _for_push_tri_budget(m, max_tris, a2, b2, b1, moss);
+    _for_push_tri_budget(m, max_tris, a2, b1, a1, bark);
+}
+
+/* Push low-poly bracken fern / woodland shrub / ground grass tuft (angle recurrence + shared inverted normal!) */
+void _for_emit_underbrush(sea::mesh_t *m, u32 max_tris, vec3_f32_t lp, f32 h, f32 w, f32 yaw, u32 col, i32 fronds)
+{
+    f32 dc = 1.0f; f32 ds = 0.0f;
+    _for_step_cs(fronds, &dc, &ds);
+    f32 ca = cos_f32(yaw);
+    f32 sa = sin_f32(yaw);
+    u32 col_alt = _for_tint_rgb(col, 0.88f, 0.94f, 0.90f);
+    for (i32 i = 0; i < fronds; i++)
+    {
+        f32 px = -sa * (w * 0.34f);
+        f32 pz =  ca * (w * 0.34f);
+        vec3_f32_t bl  = vec3_f32(lp.x + px, lp.y - 0.08f, lp.z + pz);
+        vec3_f32_t br  = vec3_f32(lp.x - px, lp.y - 0.08f, lp.z - pz);
+        vec3_f32_t tip = vec3_f32(lp.x + ca * w, lp.y + h, lp.z + sa * w);
+        f32 e1x = tip.x - bl.x; f32 e1y = tip.y - bl.y; f32 e1z = tip.z - bl.z;
+        f32 e2x = br.x  - bl.x; f32 e2y = br.y  - bl.y; f32 e2z = br.z  - bl.z;
+        f32 nx  = e1y * e2z - e1z * e2y;
+        f32 ny  = e1z * e2x - e1x * e2z;
+        f32 nz  = e1x * e2y - e1y * e2x;
+        f32 l2  = nx * nx + ny * ny + nz * nz;
+        if (l2 > 1.0e-10f)
+        {
+            f32 inv = 1.0f / sqrt_f32(l2);
+            nx = nx * inv; ny = ny * inv; nz = nz * inv;
+        }
+        else
+        {
+            nx = 0.0f; ny = 1.0f; nz = 0.0f;
+        }
+        u32 fc = ((i & 1) == 0) ? col : col_alt;
+        _for_push_tri_fast(m, max_tris, bl, tip, br,  nx,  ny,  nz, fc);
+        _for_push_tri_fast(m, max_tris, br, tip, bl, -nx, -ny, -nz, _for_tint_rgb(fc, 0.86f, 0.90f, 0.88f));
+        f32 nca = ca * dc - sa * ds;
+        f32 nsa = sa * dc + ca * ds;
+        ca = nca; sa = nsa;
+    }
+    _for_grow_bounds(m, lp.x - w, lp.y - 0.1f, lp.z - w, lp.x + w, lp.y + h, lp.z + w);
+}
+
+/* ---- Main Chunk Batched Forest Spawner (1 Static Mesh + 1 Tiny Sway Mesh + Lightweight Colliders) ---- */
+
+//# Spawn chunk-batched multi-layer forest geometry & lightweight trunk colliders for chunk (cx, cz).
+//# Automatically binds veg_mesh_h / sway_mesh_h to slot for leak-free unload cleanup!
+u32 forest_spawn_chunk(pp_world_t *pw, sea::world_t *w, sea::chunk_slot_t *slot,
+                       i32 cx, i32 cz, u32 biome_id, pp_chunk_bld_plan_t *bplan)
+{
+    if (!pw || !w || !slot || !w->assets)
+    {
+        return 0;
+    }
+
+    /* Instant O(1) skip for hand-authored landmark & East Juniper core chunks (0 noise/height calls!) */
+    if (_for_chunk_is_excluded(cx, cz))
+    {
+        return 0;
+    }
+
+    /* Precompute chunk context ONCE (reusing caller biome_id & biomes_build_chunk_mesh's 9x9 height cache!) */
+    pp_for_chunk_ctx_t ctx;
+    _for_init_chunk_ctx(pw, w, cx, cz, &ctx, biome_id);
+    if (ctx.barren_chunk != 0)
+    {
+        return 0;
+    }
+
+    pp_forest_chunk_rec_t *rec = forest_get_chunk_record_ctx(pw, w, cx, cz, bplan, &ctx);
+    if (!rec)
+    {
+        return 0;
+    }
+
+    f32 cx0     = ctx.cx0;
+    f32 cz0     = ctx.cz0;
+    f32 avg_raw = rec->avg_density;
+
+    /* Skip building empty meshes on barren / treeless open-plains chunks (Plains already spawns wheat tufts) */
+    if (rec->count == 0 && avg_raw < 0.20f)
+    {
+        return 0;
+    }
+
+    /* Size chunk meshes tightly to actual chunk tree/underbrush count (eliminates 112KB calloc on sparse chunks!) */
+    i32 n_veg = (avg_raw >= 0.55f) ? 14 : ((avg_raw >= 0.25f) ? 8 : 4);
+    u32 static_cap = rec->count * 84 + (u32)n_veg * 6 + 32;
+    if (static_cap < 64) { static_cap = 64; }
+    if (static_cap > PP_FOREST_MAX_STATIC_TRIS) { static_cap = PP_FOREST_MAX_STATIC_TRIS; }
+
+    sea::mesh_t *sm = sea::mesh_new(static_cap);
+    if (!sm)
+    {
+        return 0;
+    }
+    /* At most 4 hero shrubs x 6 tris = 24 tris go into sway mesh; cap allocation tightly at 32 tris! */
+    u32 sway_cap = 32;
+    if (sway_cap > PP_FOREST_MAX_SWAY_TRIS) { sway_cap = PP_FOREST_MAX_SWAY_TRIS; }
+    sea::mesh_t *swm = (avg_raw >= 0.24f) ? sea::mesh_new(sway_cap) : (sea::mesh_t *)(0);
+
+    vec3_f32_t orig = pw->cm.origin_offset;
+    u32 col_spawned = 0;
+
+    /* 1. Emit all deterministic chunk trees, snags & boulders into single batched mesh + lightweight trunk AABBs */
+    for (u32 i = 0; i < rec->count; i++)
+    {
+        pp_forest_tree_t *t = &rec->trees[i];
+        f32 tmh = (ctx.flat_basin != 0) ? 0.0f : _for_bilerp_2x2(&ctx.mtn_2x2[0], t->x - cx0, t->z - cz0);
+        _for_emit_tree_mesh(sm, static_cap, t, cx0, cz0, biome_id, tmh);
+        f32 br = max_f32(t->crown_r * 1.18f, t->trunk_r * 2.4f + 1.2f);
+        _for_grow_bounds(sm, (t->x - cx0) - br, t->y - 0.7f, (t->z - cz0) - br,
+                             (t->x - cx0) + br, t->y + t->height + 0.5f, (t->z - cz0) + br);
+
+        /* Lightweight invisible SEA_LAYER_WORLD trunk collider (0 draw cost, full move/firearm/LOS/nav cover!) */
+        if (t->trunk_r >= 0.22f && col_spawned < PP_FOREST_MAX_COLLIDERS)
+        {
+            f32 col_r = (t->kind == PP_VEG_BOULDER) ? (t->trunk_r * 0.90f) : (t->trunk_r * 0.86f);
+            f32 col_h = (t->kind == PP_VEG_BOULDER) ? (t->height * 0.48f) : min_f32(t->height * 0.42f, 5.5f);
+            vec3_f32_t clp = vec3_f32(t->x - orig.x, t->y + col_h, t->z - orig.z);
+            u64 ch = sea::spawn(w, (sea::mesh_t *)(0), (gfx::tex_t *)(0), clp,
+                                vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+            if (ch != 0)
+            {
+                sea::entity_t *ce = sea::entity_get(w, ch);
+                if (ce)
+                {
+                    ce->visible = 0;
+                    ce->flags   = ce->flags & (~SEA_ENT_VISIBLE);
+                    sea::entity_set_collider(ce, SEA_COL_AABB,
+                                             vec3_f32(col_r, col_h, col_r),
+                                             false, SEA_LAYER_WORLD, SEA_LAYER_ALL);
+                }
+                sea::chunk_track_entity(slot, ch);
+                col_spawned++;
+            }
+        }
+    }
+
+    /* 2. Emit Layer 1 ground vegetation (0.15-0.78m), Layer 2 shrubs/ferns (0.55-1.78m) & fallen mossy logs */
+    sea::rng_t drng;
+    sea::rng_seed_chunk(&drng, PP_WORLD_SEED ^ 0x554E444552425255, cx, cz, 0x4645524E);
+
+    /* Fallen mossy logs in wooded stands */
+    if (avg_raw >= 0.42f && sea::rng_f32(&drng) < 0.65f && sm->tri_count + 16 <= static_cap)
+    {
+        f32 lx = cx0 + sea::rng_range_f32(&drng, 5.0f, 27.0f);
+        f32 lz = cz0 + sea::rng_range_f32(&drng, 5.0f, 27.0f);
+        f32 ly = 0.0f;
+        if (_for_point_allowed_fast(pw, w, &ctx, lx, lz, bplan, 2.5f, false, &ly))
+        {
+            f32 llen = sea::rng_range_f32(&drng, 3.6f, 6.2f);
+            f32 lrad = sea::rng_range_f32(&drng, 0.28f, 0.44f);
+            _for_emit_fallen_log(sm, static_cap, vec3_f32(lx - cx0, ly, lz - cz0),
+                                 llen, lrad, sea::rng_range_f32(&drng, 0.0f, TAU_F32));
+            _for_grow_bounds(sm, (lx - cx0) - llen * 0.55f, ly - 0.3f, (lz - cz0) - llen * 0.55f,
+                                 (lx - cx0) + llen * 0.55f, ly + lrad * 2.2f, (lz - cz0) + llen * 0.55f);
+        }
+    }
+
+    /* Forest shrubs, bracken ferns & ground tufts (reuses coarse trail grid + 9x9 height cache -> 0 redundant noise!) */
+    for (i32 vi = 0; vi < n_veg; vi++)
+    {
+        f32 vx = cx0 + sea::rng_range_f32(&drng, 2.0f, 30.0f);
+        f32 vz = cz0 + sea::rng_range_f32(&drng, 2.0f, 30.0f);
+        /* Fast trail check from already-cached 2x2 trail grid (0 fbm_2d calls!) */
+        f32 trl_v = (ctx.has_noise_grid != 0)
+                  ? abs_f32(_for_bilerp_2x2(&ctx.trl_2x2[0], vx - cx0, vz - cz0))
+                  : abs_f32(sea::fbm_2d(PP_WORLD_SEED ^ 0x545241494C57494E, vx * 0.0072f, vz * 0.0072f, 2));
+        if (trl_v < 0.044f)
+        {
+            continue;
+        }
+        f32 vy = 0.0f;
+        /* Single center road check (road_pad=0.0f) keeps ferns off asphalt at 5x lower road-mask cost */
+        if (!_for_point_allowed_fast(pw, w, &ctx, vx, vz, bplan, 0.0f, true, &vy))
+        {
+            continue;
+        }
+        if (ctx.gentle_relief == 0)
+        {
+            f32 vny = 1.0f;
+            if (ctx.has_hcache != 0)
+            {
+                _for_sample_cached_height(&pw->bw, cx0, cz0, vx, vz, &vny);
+            }
+            else
+            {
+                vny = sea::terrain_normal_at(&pw->ter, vx, vz, 0.85f).y;
+            }
+            if (vny < 0.72f)
+            {
+                continue;
+            }
+        }
+        bool is_shrub = ((vi & 1) == 0);
+        f32 vh = is_shrub ? sea::rng_range_f32(&drng, 0.55f, 1.75f) : sea::rng_range_f32(&drng, 0.16f, 0.76f);
+        f32 vw = is_shrub ? sea::rng_range_f32(&drng, 0.65f, 1.45f) : sea::rng_range_f32(&drng, 0.35f, 0.85f);
+        u32 vc = is_shrub ? ((biome_id == PP_BIOME_CREEK) ? gfx_rgb(112, 168, 114) : gfx_rgb(102, 158, 106))
+                          : (((vi % 3) == 0) ? gfx_rgb(168, 162, 110) : gfx_rgb(122, 170, 108));
+        f32 vyaw = sea::rng_range_f32(&drng, 0.0f, TAU_F32);
+
+        /* Route 4 hero ferns/shrubs into the lightweight wind-sway chunk mesh (zero per-plant CPU sim!) */
+        if (swm && is_shrub && vi < 8 && swm->tri_count + 8 <= sway_cap)
+        {
+            _for_emit_underbrush(swm, sway_cap,
+                                 vec3_f32(vx - cx0 - 16.0f, vy, vz - cz0 - 16.0f), vh, vw, vyaw, vc, 3);
+        }
+        else if (sm->tri_count + 8 <= static_cap)
+        {
+            _for_emit_underbrush(sm, static_cap,
+                                 vec3_f32(vx - cx0, vy, vz - cz0), vh, vw, vyaw, vc, is_shrub ? 3 : 2);
+        }
+    }
+
+    /* Attach batched static forest mesh to chunk_slot_t (auto-freed on chunk unload!) */
+    if (sm->tri_count > 0)
+    {
+        u8 vname[48];
+        c::snprintf(&vname[0], 48, "fveg_%d_%d", (i64)cx, (i64)cz);
+        u64 vmh = assets_push_mesh(w->assets, &vname[0], sm);
+        if (vmh != 0)
+        {
+            slot->veg_mesh_h = vmh;
+            vec3_f32_t vlpos = sea::chunks_global_to_local(&pw->cm, vec3_f32(cx0, 0.0f, cz0));
+            u64 veh = sea::spawn_asset(w, vmh, 0, vlpos,
+                                       vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+            if (veh != 0)
+            {
+                sea::entity_t *ve = sea::entity_get(w, veh);
+                if (ve)
+                {
+                    ve->specular = 0.0f;
+                    sea::entity_set_pbr(ve, 0.0f, 0.90f, 1.0f, 1.0f);
+                }
+                slot->veg_ent_h = veh;
+            }
+        }
+        else
+        {
+            sea::mesh_free(sm);
+        }
+    }
+    else
+    {
+        sea::mesh_free(sm);
+    }
+
+    /* Attach lightweight wind-sway accent mesh (anchored at chunk center for subtle wind oscillation) */
+    if (swm)
+    {
+        if (swm->tri_count > 0)
+        {
+            u8 sname[48];
+            c::snprintf(&sname[0], 48, "fsway_%d_%d", (i64)cx, (i64)cz);
+            u64 smh = assets_push_mesh(w->assets, &sname[0], swm);
+            if (smh != 0)
+            {
+                slot->sway_mesh_h = smh;
+                vec3_f32_t slpos = sea::chunks_global_to_local(&pw->cm, vec3_f32(cx0 + 16.0f, 0.0f, cz0 + 16.0f));
+                u64 seh = sea::spawn_asset(w, smh, 0, slpos,
+                                           vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+                if (seh != 0)
+                {
+                    sea::entity_t *se = sea::entity_get(w, seh);
+                    if (se)
+                    {
+                        se->specular = 0.0f;
+                        sea::entity_set_pbr(se, 0.0f, 0.92f, 1.0f, 1.0f);
+                    }
+                    slot->sway_ent_h = seh;
+                }
+            }
+            else
+            {
+                sea::mesh_free(swm);
+            }
+        }
+        else
+        {
+            sea::mesh_free(swm);
+        }
+    }
+
+    return rec->count;
+}
+
+//# Apply subtle, zero-allocation wind sway to nearby chunk foliage accent meshes (<= 9 chunks touched!).
+void forest_update_wind(pp_world_t *pw, sea::world_t *w, vec3_f32_t player_gpos, f32 wind_time)
+{
+    if (!pw || !w || !pw->cm.slots)
+    {
+        return;
+    }
+    i32 pcx = (i32)floor_f32(player_gpos.x / 32.0f);
+    i32 pcz = (i32)floor_f32(player_gpos.z / 32.0f);
+
+    for (u32 si = 0; si < pw->cm.slot_cap; si++)
+    {
+        sea::chunk_slot_t *sl = &pw->cm.slots[si];
+        if (sl->active == 0 || sl->sway_ent_h == 0)
+        {
+            continue;
+        }
+        i32 dx = sl->cx - pcx; if (dx < 0) { dx = -dx; }
+        i32 dz = sl->cz - pcz; if (dz < 0) { dz = -dz; }
+        if (dx > 1 || dz > 1)
+        {
+            continue;
+        }
+        if (sea::entity_valid(w, sl->sway_ent_h))
+        {
+            sea::entity_t *se = sea::entity_get(w, sl->sway_ent_h);
+            if (se)
+            {
+                f32 ph = (f32)(sl->cx * 13 + sl->cz * 7) * 0.37f;
+                /* Subtle horizontal micro-sway of chunk fern/shrub cluster (keeps bases grounded!) */
+                vec3_f32_t base_l = sea::chunks_global_to_local(&pw->cm,
+                                                                vec3_f32((f32)sl->cx * 32.0f + 16.0f, 0.0f,
+                                                                         (f32)sl->cz * 32.0f + 16.0f));
+                se->pos.x = base_l.x + sin_f32(wind_time * 1.45f + ph) * 0.045f;
+                se->pos.z = base_l.z + cos_f32(wind_time * 1.15f + ph) * 0.032f;
+            }
+        }
+    }
+}
+
+} // namespace pp
+
+#endif

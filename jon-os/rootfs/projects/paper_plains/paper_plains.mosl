@@ -65,6 +65,12 @@ struct pp_app_t
     u32              amb_biome_id;
     u32              amb_alt_toggle;
     bool             amb_covered;
+    f32              forest_canopy_blend;
+    f32              forest_lull_timer;
+    f32              forest_lull_dur;
+    bool             forest_in_lull;
+    f32              forest_creak_accum;
+    u32              forest_creak_seq;
     u64              footstep_sfx_h;
     u64              wind_sfx_h;
     u64              heartbeat_sfx_h;
@@ -396,43 +402,84 @@ void app_update_biome_ambience(pp_app_t *app, vec3_f32_t gpos, f32 dt)
         return;
     }
 
-    u32  bid     = sea::biomes_sample_id(&app->world.bw, gpos.x, gpos.z);
-    bool covered = world_is_under_sky_cover(&app->world, gpos);
-    f32  period  = 6.2f;
-    u8  *lname   = biome_ambience_loop_name(bid, (app->amb_alt_toggle & 1) != 0, &period);
+    u32  bid       = sea::biomes_sample_id(&app->world.bw, gpos.x, gpos.z);
+    bool indoors   = world_is_inside_house(&app->world, gpos);
+    f32  canopy    = forest_eval_canopy_cover(&app->world, gpos);
+    bool in_woods  = (!indoors && (canopy >= 0.30f || bid == PP_BIOME_PINES));
+    u32  eff_bid   = (in_woods && bid != PP_BIOME_CREEK && bid != PP_BIOME_ANOMALY_FLATS && bid != PP_BIOME_STRIP_MALL)
+                   ? PP_BIOME_PINES : bid;
+    f32  period    = 6.2f;
+    u8  *lname     = biome_ambience_loop_name(eff_bid, (app->amb_alt_toggle & 1) != 0, &period);
 
-    bool need_restart = (app->amb_biome_id != (bid + 1) || app->amb_covered != covered || app->wind_sfx_h == 0);
-    if (bid == PP_BIOME_ANOMALY_FLATS)
+    /* Occasional natural ambient wind lulls inside deep woodland (eerie stillness before breeze returns) */
+    bool prev_lull = app->forest_in_lull;
+    if (in_woods)
+    {
+        if (app->forest_in_lull)
+        {
+            app->forest_lull_dur = app->forest_lull_dur - dt;
+            if (app->forest_lull_dur <= 0.0f)
+            {
+                app->forest_in_lull   = false;
+                app->forest_lull_timer = 0.0f;
+            }
+        }
+        else
+        {
+            app->forest_lull_timer = app->forest_lull_timer + dt;
+            f32 lull_interval = 52.0f + (f32)((app->forest_creak_seq * 7) % 19);
+            if (app->forest_lull_timer >= lull_interval)
+            {
+                app->forest_in_lull    = true;
+                app->forest_lull_dur   = 7.0f;
+                app->forest_lull_timer = 0.0f;
+            }
+        }
+    }
+    else
+    {
+        app->forest_in_lull    = false;
+        app->forest_lull_timer = 0.0f;
+        app->forest_lull_dur   = 0.0f;
+    }
+
+    bool need_restart = (app->amb_biome_id != (eff_bid + 1) || app->amb_covered != indoors ||
+                         app->forest_in_lull != prev_lull || app->wind_sfx_h == 0);
+    if (eff_bid == PP_BIOME_ANOMALY_FLATS)
     {
         app->wind_sfx_accum = app->wind_sfx_accum + dt;
         if (app->wind_sfx_accum >= 14.0f)
         {
             app->wind_sfx_accum = 0.0f;
             app->amb_alt_toggle++;
-            lname = biome_ambience_loop_name(bid, (app->amb_alt_toggle & 1) != 0, &period);
+            lname = biome_ambience_loop_name(eff_bid, (app->amb_alt_toggle & 1) != 0, &period);
             need_restart = true;
         }
     }
 
     if (need_restart)
     {
-        app->amb_biome_id = bid + 1;
-        app->amb_covered  = covered;
+        app->amb_biome_id = eff_bid + 1;
+        app->amb_covered  = indoors;
         if (app->wind_sfx_h != 0)
         {
             sea::audio3d_stop(&app->a3d, app->wind_sfx_h);
             app->wind_sfx_h = 0;
         }
         f32 gain = 0.16f;
-        if (covered)
+        if (indoors)
         {
-            gain = (bid == PP_BIOME_STRIP_MALL) ? 0.14f : 0.05f;
+            gain = (eff_bid == PP_BIOME_STRIP_MALL) ? 0.14f : 0.05f;
         }
-        else if (bid == PP_BIOME_CREEK)
+        else if (eff_bid == PP_BIOME_PINES)
         {
-            gain = 0.20f;
+            gain = app->forest_in_lull ? 0.06f : (0.16f + canopy * 0.04f);
         }
-        else if (bid == PP_BIOME_ANOMALY_FLATS)
+        else if (eff_bid == PP_BIOME_CREEK)
+        {
+            gain = app->forest_in_lull ? 0.12f : 0.20f;
+        }
+        else if (eff_bid == PP_BIOME_ANOMALY_FLATS)
         {
             gain = 0.18f;
         }
@@ -443,8 +490,38 @@ void app_update_biome_ambience(pp_app_t *app, vec3_f32_t gpos, f32 dt)
         sea::audio3d_set_source_pos(&app->a3d, app->wind_sfx_h, gpos);
     }
 
+    /* Subtle distant woodland branch movement & timber creaks (calm, sparse, never jumpscare spam) */
+    if (in_woods)
+    {
+        app->forest_creak_accum = app->forest_creak_accum + dt;
+        f32 creak_wait = 19.0f + (f32)((app->forest_creak_seq * 5) % 13);
+        if (app->forest_creak_accum >= creak_wait)
+        {
+            app->forest_creak_accum = 0.0f;
+            u32 ck = app->forest_creak_seq % 3;
+            app->forest_creak_seq++;
+            f32 ang  = (f32)(app->forest_creak_seq * 137) * 0.01745f;
+            f32 dist = 15.0f + (f32)((app->forest_creak_seq * 3) % 10);
+            vec3_f32_t cpos = vec3_f32(gpos.x + cos_f32(ang) * dist,
+                                       gpos.y + 4.0f + (f32)(ck) * 2.5f,
+                                       gpos.z + sin_f32(ang) * dist);
+            if (ck == 0)
+            {
+                sea::audio3d_play_at_named(&app->a3d, "sfx_dock_creak", cpos, 4.0f, 38.0f, 0.24f, 0.78f);
+            }
+            else if (ck == 1)
+            {
+                sea::audio3d_play_at_named(&app->a3d, "sfx_wood_crack_hit", cpos, 3.0f, 36.0f, 0.18f, 0.90f);
+            }
+            else
+            {
+                sea::audio3d_play_at_named(&app->a3d, "sfx_windmill_creak", cpos, 4.0f, 40.0f, 0.20f, 0.85f);
+            }
+        }
+    }
+
     /* Periodic atmospheric V4 biome one-shots (dock creak, windmill creak, highway gust) */
-    if (!covered)
+    if (!indoors)
     {
         u8 *oname = biome_oneshot_name(bid);
         if (oname != (u8 *)(0))
@@ -3114,7 +3191,7 @@ void paper_plains_run()
                 app_update_biome_ambience(app, gpos, dt);
                 if (!app->ents.vacuum_silence)
                 {
-                    if (world_is_under_sky_cover(&app->world, gpos))
+                    if (world_is_inside_house(&app->world, gpos))
                     {
                         u32 dhr = sea::clock_hour(&app->clk);
                         if (dhr >= 20 || dhr < 5)
@@ -3251,15 +3328,57 @@ void paper_plains_run()
         app->eng.world.fog_end = clamp_f32((112.0f * app->cfg.fog_scale) / fmult, 18.0f, 130.0f);
         sea::sky_eval_clock(&app->sky, &app->clk);
         world_sync_distant_atmosphere(&app->world, app->sky.horizon_color, fmult);
-        /* Atmospheric interior contrast: subtly dim outdoor sun/ambient indoors so lamps & flashlight pop! */
+        /* Atmospheric interior & deep forest canopy contrast: subtle sun dimming, dappled light & woodland hollow mist */
         if (app->story.phase == PP_PHASE_PLAY ||
             (app->story.phase == PP_PHASE_CUTSCENE && sea::cutscene_is_playable(&app->cut)))
         {
             vec3_f32_t ind_g = sea::chunks_local_to_global(&app->world.cm, app->pl.feet_pos);
-            if (world_is_inside_house(&app->world, ind_g))
+            bool in_house    = world_is_inside_house(&app->world, ind_g);
+            f32  target_can  = in_house ? 0.0f : forest_eval_canopy_cover(&app->world, ind_g);
+            app->forest_canopy_blend = app->forest_canopy_blend +
+                                       (target_can - app->forest_canopy_blend) * clamp_f32(dt * 2.6f, 0.0f, 1.0f);
+            if (in_house)
             {
                 app->sky.ambient      = app->sky.ambient * 0.70f;
                 app->sky.sun_strength = app->sky.sun_strength * 0.72f;
+            }
+            else if (app->forest_canopy_blend > 0.02f)
+            {
+                f32 cb  = clamp_f32(app->forest_canopy_blend, 0.0f, 1.0f);
+                f32 dap = forest_eval_dapple(&app->world, ind_g, app->sky.sun_dir);
+                u32 fhr = sea::clock_hour(&app->clk);
+                bool is_night = (fhr >= 20 || fhr < 6);
+                /* Reduce direct sun beneath dense canopy while preserving dappled sunlit patches */
+                f32 sun_cut = cb * (0.42f - dap * 0.24f);
+                app->sky.sun_strength = app->sky.sun_strength * clamp_f32(1.0f - sun_cut, 0.40f, 1.0f);
+                /* Cooler shaded interior ambient while keeping daytime silhouettes rich & nighttime strictly readable */
+                f32 amb_floor = is_night ? 0.26f : 0.36f;
+                f32 amb_cut   = cb * (is_night ? 0.08f : 0.16f);
+                app->sky.ambient = max_f32(amb_floor, app->sky.ambient * (1.0f - amb_cut));
+                if (is_night)
+                {
+                    app->sky.sun_strength = max_f32(app->sky.sun_strength, 0.28f);
+                }
+
+                /* Localized cooler mist in wooded valleys/depressions without blinding clearings or peaks */
+                f32 ty_cur = sea::terrain_height_at(&app->world.ter, ind_g.x, ind_g.z);
+                f32 ty_avg = 0.25f * (sea::terrain_height_at(&app->world.ter, ind_g.x + 14.0f, ind_g.z) +
+                                      sea::terrain_height_at(&app->world.ter, ind_g.x - 14.0f, ind_g.z) +
+                                      sea::terrain_height_at(&app->world.ter, ind_g.x, ind_g.z + 14.0f) +
+                                      sea::terrain_height_at(&app->world.ter, ind_g.x, ind_g.z - 14.0f));
+                f32 hollow = clamp_f32((ty_avg - ty_cur) * 0.35f, 0.0f, 1.0f);
+                f32 mist_w = clamp_f32(cb * 0.20f + hollow * cb * 0.16f, 0.0f, 0.34f);
+                u32 mist_col = is_night ? gfx_rgb(30, 44, 54) : gfx_rgb(122, 154, 152);
+                u32 hc = app->sky.horizon_color;
+                u32 hr_c = (u32)((f32)((hc >> 16) & 0xFF) * (1.0f - mist_w) + (f32)((mist_col >> 16) & 0xFF) * mist_w);
+                u32 hg_c = (u32)((f32)((hc >> 8)  & 0xFF) * (1.0f - mist_w) + (f32)((mist_col >> 8)  & 0xFF) * mist_w);
+                u32 hb_c = (u32)((f32)(hc & 0xFF)         * (1.0f - mist_w) + (f32)(mist_col & 0xFF)         * mist_w);
+                app->sky.horizon_color = 0xFF000000 | (hr_c << 16) | (hg_c << 8) | hb_c;
+                f32 forest_fog = clamp_f32((106.0f - cb * 26.0f - hollow * 16.0f) * app->cfg.fog_scale / fmult, 48.0f, 128.0f);
+                if (forest_fog < app->eng.world.fog_end)
+                {
+                    app->eng.world.fog_end = forest_fog;
+                }
             }
         }
         u32 mood     = survival_effective_mood(&app->surv, &app->clk, eclipse);

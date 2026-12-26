@@ -3,8 +3,8 @@
 ## Roadmap Status (8 Sessions Total)
 - **Session 1 — Core stability, persistence and baseline:** `COMPLETE` (2026-12-26)
 - **Session 2 — Mountains, terrain and distant rendering:** `COMPLETE` (2026-12-26)
-- **Session 3 — Forests and wilderness atmosphere:** `NEXT`
-- **Session 4 — Water and aquatic environments:** `PENDING`
+- **Session 3 — Forests and wilderness atmosphere:** `COMPLETE` (2026-12-26)
+- **Session 4 — Water and aquatic environments:** `NEXT`
 - **Session 5 — Fishing and survival economy:** `PENDING`
 - **Session 6 — Alien intelligence and atmospheric horror:** `PENDING`
 - **Session 7 — Base building and long-term survival:** `PENDING`
@@ -36,3 +36,16 @@
 - [x] Built lightweight zero-churn concentric-ring distant terrain LOD renderer (`sea::terrain_lod_t` in `lib/sea/biomes.mosl`: 15 rings / 28 segs per side / 3,136 bounded tris out to `4.72 km`, 4m overlap collar at `56m/76m` sealing steep cliff edges, `SEA_MAT_F_NO_FOG` + mood/weather valley mist + layered aerial perspective + horizon-tinted Rayleigh sky airlight, exact origin-rebase alignment, raised Paper Plains `cam.far_z = 5600.0f` without increasing `chunk_radius = 2`)
 - [x] Created `test_paper_plains_v5_s2.mosl` (`25/25 PASS`, wired into `full_test.mosl`) and verified 4 real fullscreen QEMU screenshots (Origin Morning PSX-Flat, West Cul-de-Sac Classic-Lit, Intermediate Dusk PSX-Flat, and Foothill Rock Face Classic-Lit)
 - [x] Verified full `build.ps1 test` (`4893/4893 PASS`, exit 0) and all 6 standalone Paper Plains QEMU suites (`v2`, `v4`, `music_v2`, `overhaul`, `v5_s1`, `v5_s2`) with `0` PMM + heap byte leaks across every suite
+
+---
+
+## Session 3 Completed Checklist
+- [x] Measured complete pre-Session-3 `world_update` streaming path across 96 steps / 4+ chunk crossings before adding vegetation (`avg_us=12695`, `max_us=96706`, `spikes_over_16ms=8`, proving all 8 `>16ms` spikes were synchronous `terrain_lod_rebuild` stalls)
+- [x] Converted `sea::terrain_lod_t` in `lib/sea/biomes.mosl` to double-buffered incremental rebuilding (1 ring / 2 bands per step, deferred on chunk-load frames, O(1) atomic swap, sync fallback only on init / `>= 6`-chunk teleports), slashing peak `world_update` latency `4.0×` (`96.7ms -> 24.2ms` TCG) even with full dense forests active
+- [x] Extended `sea::chunk_slot_t` in `lib/sea/chunks.mosl` with `veg_ent_h`, `veg_mesh_h`, `sway_ent_h`, `sway_mesh_h` and automatic cleanup in `chunk_despawn_entities` for guaranteed zero-leak chunk unloading & origin rebasing
+- [x] Created `projects/paper_plains/forest.mosl` with independent vegetation RNG streams, continuous cross-chunk forest geography (dense stands, old-growth vs young growth, organic 22–36m clearings, winding game trails, foothill timberlines, riparian creek-bank woodland, suburban outskirts), authentic 7-layer low-poly pastel PSX vegetation silhouettes (`0.15m` ground tufts -> `1.75m` shrubs/ferns -> `2.2–5.8m` saplings -> `6.4–13.8m` secondary -> `15.4–24.8m` mature -> `26.2–35.8m` old-growth -> `38.2–41.8m` rare landmark giants + dead snags, mossy fallen logs, exposed buttress roots & mossy granite boulders), bounded 32-slot LRU chunk tree-record cache, single-draw-call batched static/sway chunk meshes (`<= 1400` / `<= 160` tris), and lightweight invisible `SEA_LAYER_WORLD` trunk colliders (`<= 16`/chunk)
+- [x] Removed the blanket `PP_BIOME_PINES` sky-cover exemption in `world_is_under_sky_cover` (`world.mosl`) and replaced it with deterministic physical crown coverage (`forest_eval_canopy_cover >= 0.55f`), keeping open clearings exposed while preserving roofs, Highway Overpass, and `SEA_VOL_SKY_COVER` volumes across chunk loads, origin rebases & save/reload
+- [x] Added legacy outdoor save trunk clearance (`forest_nudge_clear_of_trunks` inside `world_clamp_outdoor_gpos`) protecting saved player, BMX, deployables & persistent ground drops without altering indoor saves
+- [x] Wired subtle forest atmosphere & audio into `paper_plains.mosl` (smooth canopy sun dimming & dappled sunlight, cooler interior shade & valley hollow mist with readable night floor `ambient >= 0.26` / `sun_strength >= 0.28`, outdoor canopy vs indoor house ambience separation, occasional natural woodland wind lulls, sparse distant spatial timber/branch creaks using existing audio assets, and indoor-only night house dread fix)
+- [x] Created `test_paper_plains_v5_s3.mosl` (`21/21 PASS`, integrated into `full_test.mosl`) and visually inspected all 6 required QEMU rendered screenshots (Origin House -> forest & peaks, dense forest interior morning, natural sunlit clearing, forest dusk/night readability, forested mountain foothills, creek-side woodland)
+- [x] Verified full `build.ps1 test` (`4914/4914 PASS`, exit 0) and all 7 standalone Paper Plains QEMU suites (`v2`, `v4`, `music_v2`, `overhaul`, `v5_s1`, `v5_s2`, `v5_s3`) with exact `0` PMM + heap byte leaks across every suite

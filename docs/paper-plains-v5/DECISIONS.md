@@ -36,3 +36,23 @@
   - `SEA_ENT_SKINNED` flag skipping static entities in `skel_tick_world`.
   - Reusable grow-only scratch buffers in `nav_grid_t` (`hband`) and `renderer_t` (`sw_shadow_tris`), eliminating per-frame `malloc/free` churn.
   - `gfx::tex_set_free_hook` wired to `gfx3d::invalidate_tex_global` + O(1) `_cache_tex_slot` lookup in `pipeline.mosl`.
+
+---
+
+## Session 2 Decisions
+
+### D2.1 — Opt-In Macro-Terrain & Corridor-Safe Mountain Geography
+- **Decision:** Embed `sea::terrain_mountain_cfg_t` directly in `sea::terrain_t` with `enabled = 0` by default (zero behavior/perf impact on non-Paper Plains SEA projects) and persist via optional `"mountains"` JSON block in `world_io.mosl`.
+- **Geography Layout:** Paper Plains combines 6 sculpted multi-peak flanking massifs (`Juniper South Ridge (-40, 740)`, `Pinecrest West (-760, -80)`, `NNW Sentinel (-440, -820)`, `East Basin Spine (940, 120)`, `NNE Sawtooth (480, -1180)`, `Deep Valley Divide (-1520, -1680)`) with a continuous 360° outer boundary mountain ring (`outer_inner_r = 4080m`, `240–380m` peaks) and gentle outer valley foothills (`basin_safe_r = 320m`).
+- **Route & Landmark Preservation:** `terrain_mountain_height` executes before pads, rect pads, and splines so all 7 story landmarks, East Juniper, Highway North, Creek channel, and all 11 anomaly locations remain completely flat, accessible, and unobstructed; `biomes_road_mask` smoothly fades procedural highways to `0` across `4m -> 14m` mountain elevation so roads never cut canyons into peaks.
+
+### D2.2 — Shared Elevation/Slope Coloration & Distant Terrain LOD Architecture
+- **Decision:** Keep active streamed chunk radius locked at `radius = 2` (`5×5` 32m chunks = `±80m`). Render distant terrain out to `4.72 km` using a pre-allocated, zero-per-frame-allocation concentric square clipmap (`sea::terrain_lod_t` in `lib/sea/biomes.mosl`: 15 rings × 28 segments/side = `3,136` fixed triangles, rebuilt in-place only on chunk boundary crossing and aligned to `chunks_global_to_local` on origin rebase).
+- **Seam & Fog Integration:** Inner rings at `56m` (`-1.45m`) and `76m` (`-0.32m`) form a 4m overlap collar beneath active outer chunks, eliminating sky slivers even on 60° cliffs while outer rings (`>= 110m`) match `terrain_height_at` within 2mm. Both chunks and distant LOD call the exact same `biomes_eval_terrain_color` (biome -> pine timberline -> scree -> blue-slate granite -> snow/chalk summits). `DistantTerrainLOD` uses `SEA_MAT_F_NO_FOG` (passed explicitly to `entity_set_pbr` so flags are preserved) with mood/weather-aware valley mist, 80–180m handoff veil, layered aerial perspective, and horizon-tinted Rayleigh sky airlight so backlit morning cliffs remain pastel/legible while Night/Eclipse silhouettes stay dark. Paper Plains raises `cam.far_z` to `5600.0f` (safe across inverse-Z CPU-SW and Gen9 depth).
+
+### D2.3 — Opt-In Steep-Slope Resistance, BMX & Creature Navigation
+- **Decision:** Add `bool strict_slope_limit` (`false` by default) to `sea::player_t`. When enabled (Paper Plains foot & BMX), Step 4 horizontal sub-steps project uphill movement & velocity onto the cliff tangent whenever terrain slope exceeds `max_slope_cos` (`0.72` on foot, `0.78` on BMX plus uphill grade resistance) across full jump height (`+1.85m`), while Step 6 denies jump footing (`on_ground = false`) and applies downhill slide. Entity floor colliders (`ground_ent_h != 0`) and indoor `suppress_terrain_snap` bypass slope blocking so stairs/porches/interiors stay identical.
+- **Creatures & Props:** `_ppe_slope_walkable` blocks uphill cliff climbing in `_ppe_move_slide` with lateral tangent sliding and guards roaming spawns (`ny >= 0.74`). `_ppw_footprint_slope_ok` and chunk prop guards keep procedural buildings, streetlights, utility poles, and vehicles off mountain flanks, and keep trees off sheer rock faces (`ny < 0.70`).
+
+### D2.4 — Backward-Compatible Legacy Save Ground Safety
+- **Decision:** `world_clamp_outdoor_gpos` lifts loaded outdoor player, BMX, ground drops, and deployables above live `terrain_height_at` (and steps player/BMX downhill off unclimable slopes `ny < 0.72`) while leaving interior positions (`world_is_inside_house`) untouched.

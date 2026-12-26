@@ -2,8 +2,8 @@
 
 ## Roadmap Status (8 Sessions Total)
 - **Session 1 — Core stability, persistence and baseline:** `COMPLETE` (2026-12-26)
-- **Session 2 — Mountains, terrain and distant rendering:** `NEXT`
-- **Session 3 — Forests and wilderness atmosphere:** `PENDING`
+- **Session 2 — Mountains, terrain and distant rendering:** `COMPLETE` (2026-12-26)
+- **Session 3 — Forests and wilderness atmosphere:** `NEXT`
 - **Session 4 — Water and aquatic environments:** `PENDING`
 - **Session 5 — Fishing and survival economy:** `PENDING`
 - **Session 6 — Alien intelligence and atmospheric horror:** `PENDING`
@@ -24,3 +24,15 @@
 - [x] Fixed critical performance & memory regressions (compact component-pool `world_query_volume`/`world_query_surface`/`world_find_nearest_interactable` & `juniper_in_zone`, O(1) hash-indexed `chunk_delta_store_t`, `SEA_ENT_SKINNED` fast-skip in `skel_tick_world`, zero per-frame `malloc/free` in `_sw_pass_shadow` & `nav_build_from_world_rows`, `tex_free` hook + O(1) tex cache slot in `pipeline.mosl`, `pp4_spawn_pass_ex` precomputed loot bitset + `pp4_find_cached_model` + pass-1 interior dedup, `_ppj_score_lot_loot` distance-first reject)
 - [x] Fixed existing test failures (`test_paper_plains_v2.mosl` now `196/196 PASS`, `test_paper_plains_overhaul.mosl` guard & bool fix, `survival_shutdown` in `anomalies` & `endings` tests) and created `test_paper_plains_v5_s1.mosl` (`27/27 PASS`, wired into `full_test.mosl`)
 - [x] Verified full `build.ps1 test` (`4868/4868 PASS`, exit 0) and all standalone Paper Plains QEMU suites (`0` byte leaks across every suite)
+
+---
+
+## Session 2 Completed Checklist
+- [x] Implemented opt-in deterministic macro-terrain mountain ranges, jagged multi-peak alpine profiles, rolling outer foothills, and a continuous 360° outer boundary mountain ring (`4080m` inner foothill apron -> `240–380m` ridged crest) in `lib/sea/terrain.mosl` (`terrain_set_mountains`, `terrain_add_mountain_range`, `terrain_mountain_height`), leaving default SEA terrains unchanged
+- [x] Extended `lib/sea/world_io.mosl` to serialize/deserialize `"mountains"` and `"mountain_tint"` losslessly for SEA Editor round-tripping; authored Paper Plains' 6 flanking valley massifs + outer ring + pastel-PSX rock/scree/summit tint in `world.seaworld` with 100% fallback parity in `world.mosl`
+- [x] Implemented shared elevation/slope coloration (`biomes_eval_terrain_color` in `lib/sea/biomes.mosl`: biome ground -> sub-alpine pine timberline -> scree -> exposed blue-slate granite cliffs -> sunlit pastel snow/chalk summits) used identically by streamed chunk meshes and distant LOD, plus smooth highway road-mask damping in mountains so roads never carve cliff canyons
+- [x] Implemented opt-in strict steep-slope physics (`player_set_strict_slope` in `lib/sea/player.mosl`) blocking uphill walking, sprinting, jump-spam exploits, and BMX climbing (`max_slope_cos = 0.78` with uphill grade resistance on BMX; `0.72` on foot) while sliding smoothly along cliff bases and keeping indoor floors/stairs unaffected
+- [x] Hardened creature navigation & direct steering (`_ppe_slope_walkable` in `entities.mosl`, `SEA_NAV_STEEP` in `nav.mosl`, roaming spawn slope checks), procedural building & prop slope guards (`_ppw_footprint_slope_ok` and chunk prop/streetlight/pole/tree slope filtering in `world.mosl`), and legacy save outdoor ground-clamping (`world_clamp_outdoor_gpos` in `world.mosl` & `story.mosl`)
+- [x] Built lightweight zero-churn concentric-ring distant terrain LOD renderer (`sea::terrain_lod_t` in `lib/sea/biomes.mosl`: 15 rings / 28 segs per side / 3,136 bounded tris out to `4.72 km`, 4m overlap collar at `56m/76m` sealing steep cliff edges, `SEA_MAT_F_NO_FOG` + mood/weather valley mist + layered aerial perspective + horizon-tinted Rayleigh sky airlight, exact origin-rebase alignment, raised Paper Plains `cam.far_z = 5600.0f` without increasing `chunk_radius = 2`)
+- [x] Created `test_paper_plains_v5_s2.mosl` (`25/25 PASS`, wired into `full_test.mosl`) and verified 4 real fullscreen QEMU screenshots (Origin Morning PSX-Flat, West Cul-de-Sac Classic-Lit, Intermediate Dusk PSX-Flat, and Foothill Rock Face Classic-Lit)
+- [x] Verified full `build.ps1 test` (`4893/4893 PASS`, exit 0) and all 6 standalone Paper Plains QEMU suites (`v2`, `v4`, `music_v2`, `overhaul`, `v5_s1`, `v5_s2`) with `0` PMM + heap byte leaks across every suite

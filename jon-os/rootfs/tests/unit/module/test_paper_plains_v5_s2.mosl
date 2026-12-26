@@ -1,0 +1,739 @@
+/*************************************************************************************//*
+/
+/  PAPER PLAINS V5 — Session 2 Regression & Performance Suite
+/   - Opt-in SEA macro-terrain defaults & .seaworld round-trip parity
+/   - Landmark, road, East Juniper, Highway North, Creek & anomaly elevation preservation
+/   - Intermediate mountain ranges, Origin House sightlines & 360-deg outer boundary ring
+/   - Unclimable steep-slope player physics (walk, sprint, jump-spam, tangent slide, downhill)
+/   - BMX steep-slope resistance, nav_grid SEA_NAV_STEEP & creature slope rejection
+/   - Procedural building slope rejection & shared elevation/slope coloration
+/   - Distant terrain LOD continuity, exact height agreement, origin rebase & perf metrics
+/   - Multi-tier (PSX-Flat, Classic-Lit, Shadowed, Full-PBR) & 5-mood mountain render checks
+/   - Legacy save ground-clamping compatibility (player, BMX, ground drop, deployable)
+/   - Strict 0-byte PMM + heap leak verification
+/
+*//*************************************************************************************/
+
+#include "/tests/unit/module/harness.mosl"
+#define PP_NO_AUTORUN
+#include "/projects/paper_plains/paper_plains.mosl"
+
+_mod_start("PP_V5_S2_MOUNTAINS");
+
+namespace test_pp_v5_s2
+{
+
+u32 _col_diff(u32 a, u32 b)
+{
+    i32 dr = (i32)((a >> 16) & 0xFF) - (i32)((b >> 16) & 0xFF);
+    i32 dg = (i32)((a >> 8)  & 0xFF) - (i32)((b >> 8)  & 0xFF);
+    i32 db = (i32)(a & 0xFF)         - (i32)(b & 0xFF);
+    if (dr < 0) { dr = -dr; }
+    if (dg < 0) { dg = -dg; }
+    if (db < 0) { db = -db; }
+    return (u32)(dr + dg + db);
+}
+
+void run_all()
+{
+    u64 free0   = 0;
+    u64 blocks0 = 0;
+    c::heap_stats(&free0, &blocks0);
+    u64 pmm0 = c::pmm_free_pages();
+    u64 mem0 = pmm0 * 4096 + free0;
+
+    /* ------------------------------------------------------------
+     * 1. Opt-In Default SEA Terrain & .seaworld Round-Trip
+     * ------------------------------------------------------------ */
+    _section("V5-S2.1: OPT-IN DEFAULTS & SEAWORLD MOUNTAIN ROUND-TRIP");
+    {
+        sea::terrain_t t_def;
+        sea::terrain_init(&t_def, 19980614, 32.0f, 8, 0.014f, 4.8f, 0.0f, 3);
+        bool def_off = (t_def.mountains.enabled == 0 &&
+                        abs_f32(sea::terrain_mountain_height(&t_def, -40.0f, 740.0f)) < 0.0001f &&
+                        abs_f32(sea::terrain_mountain_height(&t_def, 4500.0f, 0.0f)) < 0.0001f);
+        sea::terrain_shutdown(&t_def);
+        _check(def_off,
+               "v5_s2: default sea::terrain_t keeps macro mountains disabled (zero impact on other SEA projects)");
+
+        /* Serialize & deserialize world.seaworld mountains + mountain_tint losslessly */
+        sea::world_config_t cfg_a;
+        sea::terrain_t      ter_a;
+        sea::biome_world_t  bw_a;
+        sea::water_sys_t    ws_a;
+        sea::world_config_init(&cfg_a);
+        sea::terrain_init(&ter_a, 1);
+        sea::biomes_init(&bw_a, 1);
+        sea::water_init(&ws_a);
+        bool ld_ok = sea::seaworld_load_fpfs("/projects/paper_plains/world.seaworld",
+                                             &cfg_a, &ter_a, &bw_a, &ws_a, (sea::chunk_mgr_t *)(0));
+        sea::biomes_bind_terrain(&bw_a, &ter_a);
+
+        json::writer_t jw;
+        bool rt_ok = false;
+        if (ld_ok && json::w_init(&jw, 8192, false))
+        {
+            if (sea::seaworld_serialize(&jw, &cfg_a, &ter_a, &bw_a, &ws_a, (sea::chunk_mgr_t *)(0)))
+            {
+                sea::world_config_t cfg_b;
+                sea::terrain_t      ter_b;
+                sea::biome_world_t  bw_b;
+                sea::water_sys_t    ws_b;
+                sea::world_config_init(&cfg_b);
+                sea::terrain_init(&ter_b, 1);
+                sea::biomes_init(&bw_b, 1);
+                sea::water_init(&ws_b);
+                if (sea::seaworld_deserialize(jw.buf, jw.len, &cfg_b, &ter_b, &bw_b, &ws_b, (sea::chunk_mgr_t *)(0)))
+                {
+                    sea::biomes_bind_terrain(&bw_b, &ter_b);
+                    f32 ha0 = sea::terrain_height_at(&ter_a, -40.0f, 740.0f);
+                    f32 hb0 = sea::terrain_height_at(&ter_b, -40.0f, 740.0f);
+                    f32 ha1 = sea::terrain_height_at(&ter_a, 4550.0f, 120.0f);
+                    f32 hb1 = sea::terrain_height_at(&ter_b, 4550.0f, 120.0f);
+                    rt_ok = (ter_a.mountains.enabled == 1 &&
+                             ter_b.mountains.enabled == 1 &&
+                             ter_a.mountains.range_count == 6 &&
+                             ter_b.mountains.range_count == 6 &&
+                             bw_a.mountain_tint_enabled == 1 &&
+                             bw_b.mountain_tint_enabled == 1 &&
+                             abs_f32(ha0 - hb0) < 0.001f &&
+                             abs_f32(ha1 - hb1) < 0.001f);
+                }
+                sea::water_shutdown(&ws_b);
+                sea::biomes_shutdown(&bw_b);
+                sea::terrain_shutdown(&ter_b);
+            }
+            json::w_free(&jw);
+        }
+        sea::water_shutdown(&ws_a);
+        sea::biomes_shutdown(&bw_a);
+        sea::terrain_shutdown(&ter_a);
+        _check(ld_ok && rt_ok,
+               "v5_s2: world.seaworld loads 6 mountain ranges + tint and round-trips bit-consistently");
+    }
+
+    /* Shared live Paper Plains world for sections 2..9 */
+    asset_mgr_t am;
+    assets_init(&am);
+    pp::pp_assets_t pa;
+    pp::manifest_load(&am, &pa, false);
+    sea::world_t w;
+    sea::world_init(&w);
+    sea::world_bind_assets(&w, &am);
+    pp::pp_world_t *pw = (pp::pp_world_t *)c::calloc(1, sizeof(pp::pp_world_t));
+    pp::world_init(pw, &w, &pa, PP_GENDER_BOY, true);
+
+    /* ------------------------------------------------------------
+     * 2. Landmark, Road, Waterway & Anomaly Preservation
+     * ------------------------------------------------------------ */
+    _section("V5-S2.2: LANDMARKS, ROADS, CREEK & ANOMALY PRESERVATION");
+    {
+        f32 h_orig = sea::terrain_height_at(&pw->ter, 16.0f, 16.0f);
+        f32 h_ovp  = sea::terrain_height_at(&pw->ter, 0.0f, -240.0f);
+        f32 h_mall = sea::terrain_height_at(&pw->ter, 360.0f, 180.0f);
+        f32 h_twr  = sea::terrain_height_at(&pw->ter, 620.0f, -420.0f);
+        f32 h_grad = sea::terrain_height_at(&pw->ter, -960.0f, -1020.0f);
+        f32 h_obs  = sea::terrain_height_at(&pw->ter, 1560.0f, -1840.0f);
+        f32 h_rift = sea::terrain_height_at(&pw->ter, -2420.0f, -2960.0f);
+        bool pads_ok = (abs_f32(h_orig - 0.65f) < 0.02f &&
+                        abs_f32(h_ovp  - 0.60f) < 0.02f &&
+                        abs_f32(h_mall - 0.50f) < 0.02f &&
+                        abs_f32(h_twr  - 1.80f) < 0.02f &&
+                        abs_f32(h_grad - 1.20f) < 0.02f &&
+                        abs_f32(h_obs  - 2.40f) < 0.02f &&
+                        abs_f32(h_rift - 1.50f) < 0.02f);
+        _check(pads_ok,
+               "v5_s2: all 7 story landmark pads preserve exact target elevations");
+
+        f32 h_jun  = sea::terrain_height_at(&pw->ter, PP_JUNIPER_X, PP_JUNIPER_Z);
+        f32 h_hwy  = sea::terrain_height_at(&pw->ter, 0.0f, -120.0f);
+        f32 h_crk  = sea::terrain_height_at(&pw->ter, -180.0f, 120.0f);
+        vec3_f32_t gn_wsh = sea::terrain_normal_at(&pw->ter, 280.0f, -540.0f, 0.6f);
+        vec3_f32_t gn_rd  = sea::terrain_normal_at(&pw->ter, 160.0f, -340.0f, 0.6f);
+        vec3_f32_t gn_mir = sea::terrain_normal_at(&pw->ter, 95.0f, -170.0f, 0.6f);
+        vec3_f32_t gn_vtx = sea::terrain_normal_at(&pw->ter, -64.0f, -180.0f, 0.6f);
+        bool routes_ok = (abs_f32(h_jun - 1.09f) < 0.15f &&
+                          abs_f32(h_hwy - 0.60f) < 0.05f &&
+                          h_crk < PP_CREEK_WATER_Y - 0.30f &&
+                          gn_wsh.y >= 0.85f && gn_rd.y >= 0.85f &&
+                          gn_mir.y >= 0.85f && gn_vtx.y >= 0.85f);
+        _check(routes_ok,
+               "v5_s2: East Juniper, Highway North, Creek channel & anomaly sites remain flat/walkable");
+
+        /* Procedural highways damp cleanly to 0 on mountain walls (never cut trenches through peaks) */
+        f32 rm_valley = sea::biomes_road_mask(&pw->bw, 0.0f, 0.0f);
+        f32 rm_mtn    = sea::biomes_road_mask(&pw->bw, 0.0f, 740.0f);
+        _check(rm_valley > 0.90f && rm_mtn < 0.001f,
+               "v5_s2: procedural highway road mask stays intact in valley and damps to 0 on mountain walls");
+    }
+
+    /* ------------------------------------------------------------
+     * 3. Mountain Scale, Origin Sightlines & 360-Deg Boundary Ring
+     * ------------------------------------------------------------ */
+    _section("V5-S2.3: MOUNTAIN SCALE, SIGHTLINES & 360-DEG OUTER BOUNDARY");
+    {
+        /* Check all 6 intermediate massifs reach dramatic alpine elevation */
+        f32 p0 = sea::terrain_height_at(&pw->ter,   -40.0f,   740.0f);
+        f32 p1 = sea::terrain_height_at(&pw->ter,  -760.0f,   -80.0f);
+        f32 p2 = sea::terrain_height_at(&pw->ter,  -440.0f,  -820.0f);
+        f32 p3 = sea::terrain_height_at(&pw->ter,   940.0f,   120.0f);
+        f32 p4 = sea::terrain_height_at(&pw->ter,   480.0f, -1180.0f);
+        f32 p5 = sea::terrain_height_at(&pw->ter, -1520.0f, -1680.0f);
+        bool massifs_tall = (p0 > 130.0f && p1 > 145.0f && p2 > 150.0f &&
+                             p3 > 155.0f && p4 > 175.0f && p5 > 180.0f);
+        f32 origin_elev_rad = atan2_f32(p0 - pw->house_origin.y, 720.0f);
+        _check(massifs_tall && origin_elev_rad > 0.18f,
+               "v5_s2: all 6 flanking massifs exceed 130-180m and Juniper South Ridge towers >10 deg from Origin House");
+
+        /* Check 360-deg outer boundary ring has continuous tall peaks + steep unclimable wall at all 16 azimuths */
+        u32 steep_az = 0;
+        u32 tall_az  = 0;
+        for (i32 ai = 0; ai < 16; ai++)
+        {
+            f32 ang = ((f32)ai / 16.0f) * TAU_F32;
+            f32 ca  = cos_f32(ang);
+            f32 sa  = sin_f32(ang);
+            f32 min_ny = 1.0f;
+            f32 max_h  = 0.0f;
+            for (i32 ri = 0; ri < 45; ri++)
+            {
+                f32 rad = 4050.0f + (f32)ri * 16.0f;
+                f32 wx  = ca * rad;
+                f32 wz  = sa * rad;
+                f32 hy  = sea::terrain_height_at(&pw->ter, wx, wz);
+                vec3_f32_t gn = sea::terrain_normal_at(&pw->ter, wx, wz, 1.0f);
+                if (hy > max_h)   { max_h  = hy; }
+                if (gn.y < min_ny) { min_ny = gn.y; }
+            }
+            if (max_h > 210.0f)  { tall_az++; }
+            if (min_ny < 0.68f)  { steep_az++; }
+        }
+        _check(tall_az == 16 && steep_az == 16,
+               "v5_s2: 360-deg outer perimeter boundary ring is continuous (>210m tall, steep ny<0.68 at all 16 azimuths)");
+    }
+
+    /* ------------------------------------------------------------
+     * 4. Player Steep-Slope Physics (Walk, Sprint, Jump-Spam, Slide)
+     * ------------------------------------------------------------ */
+    _section("V5-S2.4: PLAYER STEEP-SLOPE RESISTANCE & ANTI-JUMP-CLIMB");
+    {
+        /* Locate exact steep wall base along Juniper South Ridge (x = -40, walking +Z toward z = 740) */
+        f32 foothill_z = 480.0f;
+        f32 wall_z     = 540.0f;
+        bool found_wall = false;
+        for (i32 zi = 480; zi <= 700; zi += 2)
+        {
+            vec3_f32_t gn = sea::terrain_normal_at(&pw->ter, -40.0f, (f32)zi, 0.5f);
+            if (gn.y < 0.68f)
+            {
+                wall_z     = (f32)zi - 4.0f;
+                found_wall = true;
+                break;
+            }
+        }
+        _check(found_wall,
+               "v5_s2: Juniper South Ridge has an approachable foothill skirt leading into a steep rock wall");
+
+        /* Stream chunks around foothill & wall base */
+        vec3_f32_t base_g = vec3_f32(-40.0f, sea::terrain_height_at(&pw->ter, -40.0f, wall_z), wall_z);
+        sea::player_t pl;
+        sea::player_init(&pl, sea::chunks_global_to_local(&pw->cm, base_g));
+        sea::player_set_strict_slope(&pl, true);
+        pl.max_slope_cos = 0.72f;
+        gfx_camera_f32_t cam_t;
+        gfx_camera_f32_init(&cam_t, pl.feet_pos, 65.0f, 16.0f / 9.0f, 0.15f, 5600.0f);
+        sea::chunks_rebase_origin(&pw->cm, &w, &cam_t, &pl, 256.0f);
+        for (i32 ci = 0; ci < 25; ci++)
+        {
+            sea::chunks_update(&pw->cm, &w, pl.feet_pos);
+        }
+        sea::phys_sync_world(&pw->pw, &w);
+
+        /* 4a. Gentle foothill walking (+Z from foothill_z = 480) moves freely */
+        vec3_f32_t fh_g = vec3_f32(-40.0f, sea::terrain_height_at(&pw->ter, -40.0f, foothill_z), foothill_z);
+        pl.feet_pos = sea::chunks_global_to_local(&pw->cm, fh_g);
+        pl.vel      = vec3_f32(0.0f, 0.0f, 0.0f);
+        pl.on_ground = true;
+        sea::player_input_t inp;
+        c::memset((u8 *)&inp, 0, sizeof(sea::player_input_t));
+        inp.yaw      = PI_F32; /* forward = +Z toward South ridge */
+        inp.move_fwd = 1.0f;
+        inp.sprint   = false;
+        for (i32 k = 0; k < 60; k++)
+        {
+            pl.skip_phys_sync = true;
+            sea::player_move(&pl, &pw->pw, &w, &inp, 1.0f / 60.0f);
+        }
+        vec3_f32_t fh_after = sea::chunks_local_to_global(&pw->cm, pl.feet_pos);
+        _check(fh_after.z - foothill_z > 3.5f,
+               "v5_s2: player walks smoothly across mountain foothills");
+
+        /* 4b. Sprint straight uphill into steep cliff wall -> blocked from ascending */
+        pl.feet_pos = sea::chunks_global_to_local(&pw->cm, base_g);
+        pl.vel      = vec3_f32(0.0f, 0.0f, 0.0f);
+        pl.on_ground = true;
+        inp.yaw        = PI_F32;
+        inp.move_fwd   = 1.0f;
+        inp.move_right = 0.0f;
+        inp.sprint     = true;
+        inp.jump       = false;
+        f32 max_y_sprint = base_g.y;
+        for (i32 k = 0; k < 120; k++)
+        {
+            pl.skip_phys_sync = true;
+            sea::player_move(&pl, &pw->pw, &w, &inp, 1.0f / 60.0f);
+            vec3_f32_t cur_g = sea::chunks_local_to_global(&pw->cm, pl.feet_pos);
+            if (cur_g.y > max_y_sprint) { max_y_sprint = cur_g.y; }
+        }
+        vec3_f32_t sp_end = sea::chunks_local_to_global(&pw->cm, pl.feet_pos);
+        _check((max_y_sprint - base_g.y) < 3.5f && (sp_end.z - wall_z) < 6.0f,
+               "v5_s2: sprinting straight into steep mountain face cannot scale the cliff");
+
+        /* 4c. Jump-spamming + sprinting straight into steep cliff wall -> blocked from exploit climbing */
+        pl.feet_pos = sea::chunks_global_to_local(&pw->cm, base_g);
+        pl.vel      = vec3_f32(0.0f, 0.0f, 0.0f);
+        pl.on_ground = true;
+        inp.jump   = true;
+        inp.sprint = true;
+        f32 max_y_jump = base_g.y;
+        for (i32 k = 0; k < 150; k++)
+        {
+            pl.skip_phys_sync = true;
+            sea::player_move(&pl, &pw->pw, &w, &inp, 1.0f / 60.0f);
+            vec3_f32_t cur_g = sea::chunks_local_to_global(&pw->cm, pl.feet_pos);
+            if (cur_g.y > max_y_jump) { max_y_jump = cur_g.y; }
+        }
+        vec3_f32_t jp_end = sea::chunks_local_to_global(&pw->cm, pl.feet_pos);
+        _check((max_y_jump - base_g.y) < 4.5f && (jp_end.z - wall_z) < 7.0f,
+               "v5_s2: sprint + jump-spamming exploit cannot climb steep mountain faces");
+
+        /* 4d. Diagonal input slides smoothly laterally along base without ascending */
+        pl.feet_pos = sea::chunks_global_to_local(&pw->cm, base_g);
+        pl.vel      = vec3_f32(0.0f, 0.0f, 0.0f);
+        pl.on_ground = true;
+        inp.jump       = false;
+        inp.sprint     = false;
+        inp.move_fwd   = 0.7f;
+        inp.move_right = 0.7f;
+        for (i32 k = 0; k < 90; k++)
+        {
+            pl.skip_phys_sync = true;
+            sea::player_move(&pl, &pw->pw, &w, &inp, 1.0f / 60.0f);
+        }
+        vec3_f32_t sl_end = sea::chunks_local_to_global(&pw->cm, pl.feet_pos);
+        _check(abs_f32(sl_end.x - base_g.x) > 2.0f && (sl_end.y - base_g.y) < 3.5f,
+               "v5_s2: diagonal input slides cleanly along mountain cliff base without climbing");
+
+        /* ------------------------------------------------------------
+         * 5. BMX Steep-Slope Resistance & Creature Nav / AI
+         * ------------------------------------------------------------ */
+        _section("V5-S2.5: BMX SLOPE RESISTANCE & CREATURE NAV / AI");
+        pw->bmx.world_pos = base_g;
+        pl.feet_pos = sea::chunks_global_to_local(&pw->cm, base_g);
+        pl.vel      = vec3_f32(0.0f, 0.0f, 0.0f);
+        bool bmx_m  = pp::world_toggle_bmx(pw, &w, &pl);
+        bool bmx_sl = (pw->bmx.riding && abs_f32(pl.max_slope_cos - 0.78f) < 0.01f);
+        inp.yaw        = PI_F32;
+        inp.move_fwd   = 1.0f;
+        inp.move_right = 0.0f;
+        inp.sprint     = true;
+        inp.jump       = false;
+        f32 max_y_bmx = base_g.y;
+        for (i32 k = 0; k < 120; k++)
+        {
+            pl.skip_phys_sync = true;
+            sea::player_move(&pl, &pw->pw, &w, &inp, 1.0f / 60.0f);
+            vec3_f32_t cur_g = sea::chunks_local_to_global(&pw->cm, pl.feet_pos);
+            if (cur_g.y > max_y_bmx) { max_y_bmx = cur_g.y; }
+        }
+        vec3_f32_t bmx_end = sea::chunks_local_to_global(&pw->cm, pl.feet_pos);
+        bool bmx_d = pp::world_toggle_bmx(pw, &w, &pl);
+        _check(bmx_m && bmx_sl && bmx_d && !pw->bmx.riding &&
+               (max_y_bmx - base_g.y) < 3.5f && (bmx_end.z - wall_z) < 6.0f,
+               "v5_s2: full-sprint BMX cannot climb steep mountain faces and restores foot slope limit on dismount");
+
+        /* Nav grid marks steep mountain flank cells as SEA_NAV_STEEP while keeping foothills walkable */
+        pp::world_rebuild_nav(pw, &w, base_g);
+        u32 n_steep = 0;
+        u32 n_walk  = 0;
+        u32 n_tot   = pw->nav.width * pw->nav.depth;
+        for (u32 ni = 0; ni < n_tot; ni++)
+        {
+            if (pw->nav.cells[ni] == SEA_NAV_STEEP)    { n_steep++; }
+            if (pw->nav.cells[ni] == SEA_NAV_WALKABLE) { n_walk++; }
+        }
+        _check(n_steep > 40 && n_walk > 40,
+               "v5_s2: nav_grid accurately classifies mountain rock walls as SEA_NAV_STEEP and foothills as WALKABLE");
+
+        /* Creature direct steering / _ppe_move_slide refuses climbing uphill onto steep rock face */
+        vec3_f32_t cr_pos = base_g;
+        for (i32 k = 0; k < 90; k++)
+        {
+            pp::_ppe_move_slide(pw, &w, &cr_pos, 0.0f, 0.14f, 0.34f);
+            cr_pos.y = sea::terrain_height_at(&pw->ter, cr_pos.x, cr_pos.z);
+        }
+        _check((cr_pos.y - base_g.y) < 3.5f && (cr_pos.z - wall_z) < 6.0f,
+               "v5_s2: creatures cannot climb steep mountain walls via direct steering");
+    }
+
+    /* ------------------------------------------------------------
+     * 6. Procedural Building Slope Guard & Elevation Coloration
+     * ------------------------------------------------------------ */
+    _section("V5-S2.6: BUILDING SLOPE GUARD & ELEVATION COLORATION");
+    {
+        u32 mtn_blds = 0;
+        for (i32 cz = 20; cz <= 25; cz++)
+        {
+            for (i32 cx = -4; cx <= 2; cx++)
+            {
+                pp::pp_chunk_bld_plan_t plan;
+                u32 bid = sea::biomes_sample_id(&pw->bw, (f32)cx * 32.0f + 16.0f, (f32)cz * 32.0f + 16.0f);
+                if (pp::_ppw_plan_chunk_building(pw, &w, cx, cz, bid, &plan) && plan.has_bld != 0)
+                {
+                    if (sea::terrain_mountain_height(&pw->ter, plan.bx, plan.bz) > 13.5f ||
+                        sea::terrain_normal_at(&pw->ter, plan.bx, plan.bz, 1.0f).y < 0.86f)
+                    {
+                        mtn_blds++;
+                    }
+                }
+            }
+        }
+        _check(mtn_blds == 0,
+               "v5_s2: procedural building planner rejects all steep mountain flanks and high alpine ridges");
+
+        u32 c_meadow = sea::biomes_eval_terrain_color(&pw->bw, 40.0f, 40.0f, 1.0f, 0.99f, false);
+        u32 c_scree  = sea::biomes_eval_terrain_color(&pw->bw, -40.0f, 560.0f, 28.0f, 0.80f, false);
+        u32 c_rock   = sea::biomes_eval_terrain_color(&pw->bw, -40.0f, 620.0f, 72.0f, 0.45f, false);
+        u32 c_summit = sea::biomes_eval_terrain_color(&pw->bw, -40.0f, 740.0f, 185.0f, 0.88f, false);
+        bool cols_distinct = (_col_diff(c_meadow, c_scree) > 35 &&
+                              _col_diff(c_scree,  c_rock)  > 30 &&
+                              _col_diff(c_rock,   c_summit) > 85);
+        _check(cols_distinct,
+               "v5_s2: shared elevation/slope coloration produces distinct meadow, scree, cliff rock & summit tones");
+    }
+
+    /* ------------------------------------------------------------
+     * 7. Distant Terrain LOD Continuity, Rebase Alignment & Perf
+     * ------------------------------------------------------------ */
+    _section("V5-S2.7: DISTANT LOD CONTINUITY, REBASE & PERF BASELINES");
+    {
+        /* Return cleanly near Origin House */
+        sea::player_t pl_l;
+        sea::player_init(&pl_l, sea::chunks_global_to_local(&pw->cm, pw->house_origin));
+        gfx_camera_f32_t cam_l;
+        gfx_camera_f32_init(&cam_l, pl_l.feet_pos, 65.0f, 16.0f / 9.0f, 0.15f, 5600.0f);
+        sea::chunks_rebase_origin(&pw->cm, &w, &cam_l, &pl_l, 256.0f);
+        for (i32 ci = 0; ci < 25; ci++)
+        {
+            sea::chunks_update(&pw->cm, &w, pl_l.feet_pos);
+        }
+        sea::terrain_lod_update(&pw->ter_lod, &pw->bw, &pw->ter, &pw->cm, &w, pw->house_origin);
+
+        _check(pw->cm.radius == 2 && pw->ter_lod.initialized != 0 &&
+               pw->ter_lod.tri_count == SEA_TERRAIN_LOD_TRIS &&
+               pw->ter_lod.mesh != (sea::mesh_t *)(0),
+               "v5_s2: active chunk radius stays at 2 while distant LOD spans 4.7km in 3136 bounded tris");
+
+        /* Exact height agreement between distant LOD outer ring vertices (ri >= 2) and physical terrain_height_at */
+        f32 max_lod_err = 0.0f;
+        f32 ax = pw->ter_lod.anchor_gpos.x;
+        f32 az = pw->ter_lod.anchor_gpos.z;
+        /* Band 2 starts at tri index 2 * SEA_TERRAIN_LOD_PERIM * 2; verify outer ring vertex agreement */
+        for (u32 ti = SEA_TERRAIN_LOD_PERIM * 4; ti < pw->ter_lod.tri_count; ti += 16)
+        {
+            sea::tri_t *tr = &pw->ter_lod.mesh->tris[ti];
+            f32 e0 = abs_f32(tr->p0.y - sea::terrain_height_at(&pw->ter, ax + tr->p0.x, az + tr->p0.z));
+            f32 e1 = abs_f32(tr->p1.y - sea::terrain_height_at(&pw->ter, ax + tr->p1.x, az + tr->p1.z));
+            f32 e2 = abs_f32(tr->p2.y - sea::terrain_height_at(&pw->ter, ax + tr->p2.x, az + tr->p2.z));
+            if (e0 > max_lod_err) { max_lod_err = e0; }
+            if (e1 > max_lod_err) { max_lod_err = e1; }
+            if (e2 > max_lod_err) { max_lod_err = e2; }
+        }
+        _check(max_lod_err < 0.002f,
+               "v5_s2: distant terrain LOD vertices match physical terrain_height_at within 2mm");
+
+        /* Zero rebuilds when moving within current chunk; zero heap churn on rebuild; exact rebase alignment */
+        u32 rb_before = pw->ter_lod.rebuild_count;
+        sea::terrain_lod_update(&pw->ter_lod, &pw->bw, &pw->ter, &pw->cm, &w,
+                                vec3_f32(pw->house_origin.x + 2.0f, pw->house_origin.y, pw->house_origin.z + 2.0f));
+        bool no_churn_same_chunk = (pw->ter_lod.rebuild_count == rb_before);
+
+        u64 hf_a = 0; u64 hb_a = 0;
+        c::heap_stats(&hf_a, &hb_a);
+        u64 t0_rb = c::pit_timestamp_us();
+        sea::terrain_lod_rebuild(&pw->ter_lod, &pw->bw, &pw->ter, &pw->cm, &w, 1, 1);
+        u64 dt_rb = c::pit_timestamp_us() - t0_rb;
+        u64 hf_b = 0; u64 hb_b = 0;
+        c::heap_stats(&hf_b, &hb_b);
+
+        u64 t0_at = c::pit_timestamp_us();
+        pw->ter_lod.atmo_dirty = 1;
+        sea::terrain_lod_apply_atmosphere(&pw->ter_lod, 0xFFE8A478, 1.0f);
+        u64 dt_at = c::pit_timestamp_us() - t0_at;
+
+        /* Benchmark 1000 mountain heightfield evaluations */
+        u64 t0_mh = c::pit_timestamp_us();
+        f32 mh_acc = 0.0f;
+        for (i32 si = 0; si < 1000; si++)
+        {
+            mh_acc = mh_acc + sea::terrain_height_at(&pw->ter, -40.0f + (f32)(si % 50) * 18.0f, 300.0f + (f32)(si / 50) * 28.0f);
+        }
+        u64 dt_mh = c::pit_timestamp_us() - t0_mh;
+        tprintf("V5_S2_PERF: lod_rebuild_us=%llu atmo_us=%llu mtn_1000_us=%llu acc=%d\n",
+                dt_rb, dt_at, dt_mh, (i64)mh_acc);
+
+        /* Trigger origin rebase (+320m) and verify LOD entity world position stays exact */
+        vec3_f32_t far_g = vec3_f32(pw->house_origin.x + 320.0f, 2.0f, pw->house_origin.z);
+        pl_l.feet_pos = sea::chunks_global_to_local(&pw->cm, far_g);
+        sea::chunks_rebase_origin(&pw->cm, &w, &cam_l, &pl_l, 256.0f);
+        sea::terrain_lod_update(&pw->ter_lod, &pw->bw, &pw->ter, &pw->cm, &w, far_g);
+        sea::entity_t *le = sea::entity_get(&w, pw->ter_lod.ent_h);
+        vec3_f32_t exp_loc = sea::chunks_global_to_local(&pw->cm, pw->ter_lod.anchor_gpos);
+        bool rebase_ok = (le != (sea::entity_t *)(0) &&
+                          abs_f32(le->pos.x - exp_loc.x) < 0.002f &&
+                          abs_f32(le->pos.z - exp_loc.z) < 0.002f);
+        _check(no_churn_same_chunk && hf_a == hf_b && rebase_ok,
+               "v5_s2: distant LOD has 0 same-chunk rebuilds, 0 heap allocs on rebuild & exact origin-rebase alignment");
+    }
+
+    /* ------------------------------------------------------------
+     * 8. Rendered Mountain Visibility Across All 4 Tiers & 5 Moods
+     * ------------------------------------------------------------ */
+    _section("V5-S2.8: MULTI-TIER & 5-MOOD MOUNTAIN HORIZON RENDERING");
+    {
+        /* Re-anchor cleanly at Origin House front street looking South toward Juniper South Ridge */
+        vec3_f32_t view_g = vec3_f32(16.0f, pw->house_origin.y + 3.2f, 34.0f);
+        sea::player_t pl_r;
+        sea::player_init(&pl_r, sea::chunks_global_to_local(&pw->cm, view_g));
+        gfx_camera_f32_t rcam;
+        gfx_camera_f32_init(&rcam, pl_r.feet_pos, 65.0f, 160.0f / 90.0f, 0.15f, 5600.0f);
+        sea::chunks_rebase_origin(&pw->cm, &w, &rcam, &pl_r, 256.0f);
+        for (i32 ci = 0; ci < 25; ci++)
+        {
+            sea::chunks_update(&pw->cm, &w, pl_r.feet_pos);
+        }
+        sea::terrain_lod_update(&pw->ter_lod, &pw->bw, &pw->ter, &pw->cm, &w, view_g);
+        rcam.pos   = sea::chunks_global_to_local(&pw->cm, view_g);
+        rcam.yaw   = PI_F32;   /* South (+Z), straight toward Juniper South Ridge */
+        rcam.pitch = 0.04f;    /* Level slightly upward so horizon & mountain crests fill mid-frame */
+        gfx_camera_f32_update_vectors(&rcam);
+
+        sea::sky_state_t sky;
+        sea::sky_init(&sky);
+        sea::clock_t clk;
+        sea::clock_init(&clk, 9.5f, 0.0f, 1, 5);
+        sea::sky_eval_clock(&sky, &clk);
+        w.fog_enabled = 1;
+        w.fog_start   = 24.0f;
+        w.fog_end     = 92.0f;
+        pp::world_sync_distant_atmosphere(pw, sky.horizon_color, 1.0f);
+
+        sea::renderer_t r;
+        u32 tiers[4];
+        tiers[0] = SEA_PIPE_PSX_FLAT;
+        tiers[1] = SEA_PIPE_CLASSIC_LIT;
+        tiers[2] = SEA_PIPE_SHADOWED;
+        tiers[3] = SEA_PIPE_FULL_PBR;
+        u32 tiers_ok = 0;
+
+        if (sea::renderer_init(&r, 160, 90))
+        {
+            u32 *snap_no_lod = (u32 *)c::malloc(160 * 90 * 4);
+            sea::entity_t *lod_e = sea::entity_get(&w, pw->ter_lod.ent_h);
+            if (snap_no_lod && lod_e)
+            {
+                for (u32 ti = 0; ti < 4; ti++)
+                {
+                    sea::renderer_set_pipeline_preset(&r, tiers[ti]);
+                    lod_e->visible = 0;
+                    sea::render_world_sky(&r, &w, &rcam, &sky, false);
+                    c::memcpy((u8 *)snap_no_lod, (u8 *)r.color_buf, 160 * 90 * 4);
+
+                    lod_e->visible = 1;
+                    sea::render_world_sky(&r, &w, &rcam, &sky, false);
+
+                    /* Count mountain pixels drawn in horizon band (y = 18..58) */
+                    u32 mtn_px = 0;
+                    for (u32 py = 18; py < 58; py++)
+                    {
+                        for (u32 px = 8; px < 152; px++)
+                        {
+                            if (_col_diff(r.color_buf[py * 160 + px], snap_no_lod[py * 160 + px]) > 18)
+                            {
+                                mtn_px++;
+                            }
+                        }
+                    }
+                    if (mtn_px >= 180)
+                    {
+                        tiers_ok++;
+                    }
+                }
+                c::free((u8 *)snap_no_lod);
+            }
+
+            /* Exercise all 5 Paper Plains visual moods (Morning, Dusk, Night, Eclipse, Xerox) cleanly */
+            sea::renderer_set_pipeline_preset(&r, SEA_PIPE_PSX_FLAT);
+            f32 mood_hrs[5];
+            mood_hrs[0] = 9.5f;  /* Morning */
+            mood_hrs[1] = 18.8f; /* Dusk */
+            mood_hrs[2] = 23.0f; /* Night */
+            mood_hrs[3] = 12.5f; /* Eclipse */
+            mood_hrs[4] = 10.5f; /* Xerox */
+            u32 mood_sig[5];
+            u32 moods_ok = 0;
+            for (u32 mi = 0; mi < 5; mi++)
+            {
+                sea::clock_init(&clk, mood_hrs[mi], 0.0f, 1, 5);
+                sky.eclipse_factor = (mi == 3) ? 0.85f : 0.0f;
+                sea::sky_eval_clock(&sky, &clk);
+                pp::world_sync_distant_atmosphere(pw, sky.horizon_color, (mi == 4) ? 1.5f : 1.0f);
+                gfx::palette_t pal;
+                i32 spr = 34; i32 bis = 0;
+                pp::load_palette(&pal, PP_STYLE_A, mi, &spr, &bis);
+                i32 pfx = gfx3d::register_post_palette_fx("V5S2_Mood", &pal, spr, bis, false);
+                r.dither_spread = spr;
+                r.dither_bias   = bis;
+                sea::renderer_set_post_fx(&r, pfx);
+                sea::render_world_sky(&r, &w, &rcam, &sky, true);
+                mood_sig[mi] = r.color_buf[38 * 160 + 80];
+                if (mood_sig[mi] != 0)
+                {
+                    moods_ok++;
+                }
+            }
+            sea::renderer_set_post_fx(&r, -1);
+            bool moods_varied = (mood_sig[0] != mood_sig[2] && mood_sig[0] != mood_sig[1]);
+            _check(tiers_ok == 4,
+                   "v5_s2: mountain horizon renders visibly across all 4 tiers (PSX-Flat, Classic-Lit, Shadowed, Full-PBR)");
+            _check(moods_ok == 5 && moods_varied,
+                   "v5_s2: all 5 visual moods (Morning, Dusk, Night, Eclipse, Xerox) shade distant mountains cleanly");
+            sea::renderer_shutdown(&r);
+        }
+        else
+        {
+            _check(false, "v5_s2: renderer_init succeeded for multi-tier render check");
+        }
+    }
+
+    /* ------------------------------------------------------------
+     * 9. Legacy Save Compatibility (Zero Stranding in Raised Terrain)
+     * ------------------------------------------------------------ */
+    _section("V5-S2.9: LEGACY SAVE GROUND-CLAMPING COMPATIBILITY");
+    {
+        pp::pp_story_t    st;
+        pp::pp_survival_t *sv = (pp::pp_survival_t *)c::calloc(1, sizeof(pp::pp_survival_t));
+        pp::pp_entities_t *pe = (pp::pp_entities_t *)c::calloc(1, sizeof(pp::pp_entities_t));
+        sea::event_bus_t bus;
+        sea::events_init(&bus);
+        pp::story_init(&st);
+        pp::survival_init(sv, &pa, PP_WORLD_SEED);
+        pp::entities_init(pe, &bus, PP_WORLD_SEED);
+
+        sea::clock_t clk;
+        sea::clock_init(&clk, 9.0f, 0.55f, 2, 6);
+
+        /* Simulate legacy save with player, BMX, ground drop & deployable at old flat y=0.5 inside raised foothills/slope */
+        vec3_f32_t leg_slope_p = vec3_f32(-40.0f, 0.50f, 595.0f);
+        vec3_f32_t leg_fh_p    = vec3_f32(-40.0f, 0.50f, 545.0f);
+        pw->bmx.world_pos      = leg_slope_p;
+        pp::world_spawn_ground_drop(pw, &w, PP_ITEM_WATER, 1, 100, leg_fh_p, "Legacy Water");
+        pp::world_place_deployable(pw, &w, PP_DEP_SLEEP_BAG, leg_fh_p, 0.0f, (sea::audio3d_t *)(0));
+
+        /* Force saved coordinates down to legacy y=0.50 before writing save doc */
+        for (u32 pi = 0; pi < pw->pickup_count && pi < PP_MAX_PICKUPS; pi++)
+        {
+            if (pw->pickups[pi].active != 0 && pw->pickups[pi].is_ground_drop != 0)
+            {
+                pw->pickups[pi].world_pos = leg_fh_p;
+            }
+        }
+        for (u32 di = 0; di < PP_MAX_DEPLOYABLES; di++)
+        {
+            if (pw->deployables[di].active != 0)
+            {
+                pw->deployables[di].world_pos = leg_fh_p;
+            }
+        }
+
+        sea::save_doc_t doc;
+        sea::save_init(&doc);
+        bool wr_ok = pp::story_write_run_doc(&st, pw, sv, pe, &clk, leg_slope_p, 0.0f, 0.0f, &doc);
+
+        sea::player_t pl_rd;
+        gfx_camera_f32_t cam_rd;
+        gfx_camera_f32_init(&cam_rd, vec3_f32(0.0f, 2.0f, 0.0f), 65.0f, 16.0f / 9.0f, 0.15f, 5600.0f);
+        bool rd_ok = wr_ok && pp::story_read_run_doc(&st, pw, sv, (pp::pp_shelter_t *)(0), pe, &w, &pa,
+                                                     &clk, &pl_rd, &cam_rd, &doc);
+        vec3_f32_t pl_g  = sea::chunks_local_to_global(&pw->cm, pl_rd.feet_pos);
+        f32 pl_ty        = sea::terrain_height_at(&pw->ter, pl_g.x, pl_g.z);
+        vec3_f32_t pl_gn = sea::terrain_normal_at(&pw->ter, pl_g.x, pl_g.z, 0.75f);
+        f32 bmx_ty       = sea::terrain_height_at(&pw->ter, pw->bmx.world_pos.x, pw->bmx.world_pos.z);
+        vec3_f32_t bmx_gn = sea::terrain_normal_at(&pw->ter, pw->bmx.world_pos.x, pw->bmx.world_pos.z, 0.75f);
+
+        bool drop_above = false;
+        for (u32 pi = 0; pi < pw->pickup_count && pi < PP_MAX_PICKUPS; pi++)
+        {
+            if (pw->pickups[pi].active != 0 && pw->pickups[pi].is_ground_drop != 0)
+            {
+                f32 dty = sea::terrain_height_at(&pw->ter, pw->pickups[pi].world_pos.x, pw->pickups[pi].world_pos.z);
+                if (pw->pickups[pi].world_pos.y >= dty)
+                {
+                    drop_above = true;
+                }
+            }
+        }
+        bool dep_above = false;
+        for (u32 di = 0; di < PP_MAX_DEPLOYABLES; di++)
+        {
+            if (pw->deployables[di].active != 0)
+            {
+                f32 dty = sea::terrain_height_at(&pw->ter, pw->deployables[di].world_pos.x, pw->deployables[di].world_pos.z);
+                if (pw->deployables[di].world_pos.y >= dty)
+                {
+                    dep_above = true;
+                }
+            }
+        }
+
+        _check(rd_ok && pl_g.y >= pl_ty && pl_gn.y >= 0.72f &&
+               pw->bmx.world_pos.y >= bmx_ty && bmx_gn.y >= 0.72f &&
+               drop_above && dep_above,
+               "v5_s2: legacy outdoor save lifts player, BMX, ground drop & deployable above raised terrain onto walkable ground");
+
+        /* Also verify upstairs Origin House bedroom save is NOT altered by outdoor clamping */
+        vec3_f32_t bed_safe = pp::world_clamp_outdoor_gpos(pw, pw->bedroom_pos, 0.02f, true);
+        _check(abs_f32(bed_safe.y - pw->bedroom_pos.y) < 0.001f,
+               "v5_s2: indoor upstairs Origin House save coordinates remain untouched");
+
+        sea::save_shutdown(&doc);
+        pp::entities_shutdown(pe, &w, &bus, (sea::audio3d_t *)(0));
+        pp::survival_shutdown(sv, &w);
+        c::free((u8 *)pe);
+        c::free((u8 *)sv);
+    }
+
+    /* ------------------------------------------------------------
+     * 10. Strict Zero PMM + Heap Memory Leak Verification
+     * ------------------------------------------------------------ */
+    _section("V5-S2.10: ZERO MEMORY LEAK VERIFICATION");
+    pp::world_shutdown(pw, &w);
+    sea::world_shutdown(&w);
+    assets_destroy(&am);
+    c::free((u8 *)pw);
+
+    u64 free1   = 0;
+    u64 blocks1 = 0;
+    c::heap_stats(&free1, &blocks1);
+    u64 pmm1 = c::pmm_free_pages();
+    u64 mem1 = pmm1 * 4096 + free1;
+    i64 delta_bytes = (i64)mem0 - (i64)mem1;
+    tprintf("V5_S2_MEM: delta_bytes=%lld (pmm0=%llu pmm1=%llu)\n", delta_bytes, pmm0, pmm1);
+    _check(delta_bytes == 0,
+           "v5_s2: zero PMM + heap byte leaks across full Session 2 terrain, LOD & render lifecycle");
+}
+
+} // namespace test_pp_v5_s2
+
+test_pp_v5_s2::run_all();
+_mod_end();

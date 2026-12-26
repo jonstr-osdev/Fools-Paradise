@@ -55,6 +55,7 @@ struct player_t {
     bool       swimming;
     bool       suppress_terrain_snap;
     bool       skip_phys_sync;
+    bool       strict_slope_limit;
 };
 
 //# Initialize a grounded FPS player controller at feet_pos with standard human dimensions.
@@ -93,6 +94,17 @@ void player_init(player_t *p, vec3_f32_t feet_pos)
     p->in_water          = false;
     p->head_submerged    = false;
     p->swimming          = false;
+    p->strict_slope_limit = false;
+}
+
+//# Enable or disable strict steep-slope horizontal blocking and anti-jump-climb sliding (opt-in).
+void player_set_strict_slope(player_t *p, bool enabled)
+{
+    if (!p)
+    {
+        return;
+    }
+    p->strict_slope_limit = enabled;
 }
 
 //# Populate a player_input_t from live keyboard state (WASD, Space, Shift, Ctrl/C) and camera yaw.
@@ -435,11 +447,74 @@ void player_move(player_t *p, phys_world_t *pw, world_t *w, player_input_t *inp,
 
     f32 sdx = total_dx / (f32)substeps;
     f32 sdz = total_dz / (f32)substeps;
+    bool on_ent_floor = (was_on_ground && p->ground_ent_h != 0);
 
     for (i32 s = 0; s < substeps; s++)
     {
         vec3_f32_t start_pos = p->feet_pos;
-        vec3_f32_t flat_pos  = vec3_f32(start_pos.x + sdx, start_pos.y, start_pos.z + sdz);
+        f32 step_dx = sdx;
+        f32 step_dz = sdz;
+
+        /* Opt-in strict steep-slope horizontal resistance: blocks walking, sprinting, BMX, and jump-climbing up cliffs */
+        if (p->strict_slope_limit && !p->suppress_terrain_snap && !on_ent_floor &&
+            (abs_f32(step_dx) > 1.0e-5f || abs_f32(step_dz) > 1.0e-5f))
+        {
+            f32 gy_cur = 0.0f;
+            f32 gy_dst = 0.0f;
+            vec3_f32_t gn_cur = vec3_f32(0.0f, 1.0f, 0.0f);
+            vec3_f32_t gn_dst = vec3_f32(0.0f, 1.0f, 0.0f);
+            if (phys_sample_ground(pw, w, start_pos.x, start_pos.z, &gy_cur, &gn_cur) &&
+                phys_sample_ground(pw, w, start_pos.x + step_dx, start_pos.z + step_dz, &gy_dst, &gn_dst))
+            {
+                f32 sdist = sqrt_f32(step_dx * step_dx + step_dz * step_dz);
+                f32 dy    = gy_dst - gy_cur;
+                bool dst_steep   = (gn_dst.y < p->max_slope_cos);
+                bool chord_steep = (sdist > 0.002f && dy > 0.002f && (dy / sdist) > 0.94f);
+                bool near_slope  = (start_pos.y <= gy_dst + 1.85f);
+                bool moving_up   = (dy > 0.002f || (step_dx * gn_dst.x + step_dz * gn_dst.z) < -0.0005f);
+
+                if ((dst_steep || chord_steep) && near_slope && moving_up)
+                {
+                    f32 hnx = gn_dst.x;
+                    f32 hnz = gn_dst.z;
+                    f32 hnl = sqrt_f32(hnx * hnx + hnz * hnz);
+                    if (hnl > 0.001f)
+                    {
+                        hnx = hnx / hnl;
+                        hnz = hnz / hnl;
+                        /* Project step & velocity onto cliff tangent so player slides along base instead of ascending */
+                        f32 d_step = step_dx * hnx + step_dz * hnz;
+                        if (d_step < 0.0f)
+                        {
+                            step_dx = step_dx - hnx * d_step;
+                            step_dz = step_dz - hnz * d_step;
+                        }
+                        f32 d_vel = p->vel.x * hnx + p->vel.z * hnz;
+                        if (d_vel < 0.0f)
+                        {
+                            p->vel.x = p->vel.x - hnx * d_vel;
+                            p->vel.z = p->vel.z - hnz * d_vel;
+                        }
+                        /* Re-verify projected tangent step does not still climb into a concave cliff corner */
+                        f32 gy_t = 0.0f;
+                        vec3_f32_t gn_t = vec3_f32(0.0f, 1.0f, 0.0f);
+                        if (phys_sample_ground(pw, w, start_pos.x + step_dx, start_pos.z + step_dz, &gy_t, &gn_t) &&
+                            gn_t.y < p->max_slope_cos && gy_t > gy_cur + 0.015f)
+                        {
+                            step_dx = 0.0f;
+                            step_dz = 0.0f;
+                        }
+                    }
+                    else
+                    {
+                        step_dx = 0.0f;
+                        step_dz = 0.0f;
+                    }
+                }
+            }
+        }
+
+        vec3_f32_t flat_pos  = vec3_f32(start_pos.x + step_dx, start_pos.y, start_pos.z + step_dz);
         vec3_f32_t wall_n    = vec3_f32(0.0f, 0.0f, 0.0f);
         bool hit_wall = _player_resolve_horizontal(pw, w, p, &flat_pos, &wall_n);
 
@@ -451,7 +526,7 @@ void player_move(player_t *p, phys_world_t *pw, world_t *w, player_input_t *inp,
                                                 vec3_f32(start_pos.x, start_pos.y + p->step_height, start_pos.z),
                                                 p->height))
             {
-                vec3_f32_t up_pos = vec3_f32(start_pos.x + sdx, start_pos.y + p->step_height, start_pos.z + sdz);
+                vec3_f32_t up_pos = vec3_f32(start_pos.x + step_dx, start_pos.y + p->step_height, start_pos.z + step_dz);
                 vec3_f32_t up_wn;
                 _player_resolve_horizontal(pw, w, p, &up_pos, &up_wn);
 
@@ -582,16 +657,42 @@ void player_move(player_t *p, phys_world_t *pw, world_t *w, player_input_t *inp,
                     p->on_ground     = true;
                     p->ground_normal = gn;
                 }
-                else if (p->feet_pos.y < gy)
+                else if (p->feet_pos.y < gy || p->strict_slope_limit)
                 {
-                    /* Too steep to stand on: push out and slide downhill */
-                    p->feet_pos.y = gy;
+                    /* Too steep to stand on: deny jump footing, strip uphill momentum, and slide downhill */
+                    p->on_ground     = false;
+                    p->ground_normal = gn;
+                    if (p->feet_pos.y < gy)
+                    {
+                        p->feet_pos.y = gy;
+                    }
                     if (p->vel.y < 0.0f)
                     {
                         p->vel.y = 0.0f;
                     }
-                    p->vel.x = p->vel.x + gn.x * p->gravity * dt * 0.5f;
-                    p->vel.z = p->vel.z + gn.z * p->gravity * dt * 0.5f;
+                    if (p->strict_slope_limit)
+                    {
+                        f32 hnl = sqrt_f32(gn.x * gn.x + gn.z * gn.z);
+                        if (hnl > 0.001f)
+                        {
+                            f32 hnx = gn.x / hnl;
+                            f32 hnz = gn.z / hnl;
+                            f32 vn  = p->vel.x * hnx + p->vel.z * hnz;
+                            if (vn < 0.0f)
+                            {
+                                p->vel.x = p->vel.x - hnx * vn;
+                                p->vel.z = p->vel.z - hnz * vn;
+                            }
+                            f32 slide = p->gravity * (1.0f - gn.y) * 1.35f * dt;
+                            p->vel.x = p->vel.x + hnx * slide;
+                            p->vel.z = p->vel.z + hnz * slide;
+                        }
+                    }
+                    else
+                    {
+                        p->vel.x = p->vel.x + gn.x * p->gravity * dt * 0.5f;
+                        p->vel.z = p->vel.z + gn.z * p->gravity * dt * 0.5f;
+                    }
                 }
             }
         }

@@ -34,6 +34,8 @@ struct terrain_pad_t {
 #define SEA_TERRAIN_SPLINE_CREEK  1
 #define SEA_TERRAIN_SPLINE_RIDGE  2
 
+#define SEA_TERRAIN_MAX_RANGES    8
+
 struct terrain_rect_pad_t {
     f32 cx;
     f32 cz;
@@ -84,6 +86,39 @@ struct terrain_flatten_query_t {
     f32 out_weight;
 };
 
+struct terrain_range_t {
+    f32 cx;
+    f32 cz;
+    f32 rx;
+    f32 rz;
+    f32 yaw;
+    f32 cos_yaw;
+    f32 sin_yaw;
+    f32 inv_rx;
+    f32 inv_rz;
+    f32 max_r_sq;
+    f32 peak_h;
+    f32 foothill_h;
+    f32 ridge_amp;
+    u32 seed_salt;
+    u8  active;
+    u8  _rpad[3];
+};
+
+struct terrain_mountain_cfg_t {
+    u8              enabled;
+    u8              range_count;
+    u8              _mpad[2];
+    f32             basin_safe_r;
+    f32             foothill_amp;
+    f32             foothill_freq;
+    f32             outer_inner_r;
+    f32             outer_wall_w;
+    f32             outer_peak_h;
+    f32             outer_ridge_amp;
+    terrain_range_t ranges[SEA_TERRAIN_MAX_RANGES];
+};
+
 struct terrain_t {
     u64                    seed;
     f32                    chunk_size;
@@ -108,6 +143,7 @@ struct terrain_t {
     u8                    *flatten_ctx;
     u8                    *base_height_fn;
     u8                    *base_height_ctx;
+    terrain_mountain_cfg_t mountains;
 };
 
 //# Initialize a procedural heightfield terrain configuration.
@@ -521,6 +557,229 @@ bool terrain_brush_paint(terrain_t *t, f32 wx, f32 wz, f32 radius, f32 delta_y)
     return touched;
 }
 
+inline f32 _ter_smoothstep(f32 e0, f32 e1, f32 x)
+{
+    f32 span = e1 - e0;
+    if (span <= 1.0e-6f && span >= -1.0e-6f)
+    {
+        return (x >= e1) ? 1.0f : 0.0f;
+    }
+    f32 u = clamp_f32((x - e0) / span, 0.0f, 1.0f);
+    return u * u * (3.0f - 2.0f * u);
+}
+
+inline f32 _ter_smax(f32 a, f32 b, f32 k)
+{
+    f32 diff = abs_f32(a - b);
+    f32 h    = max_f32(k - diff, 0.0f) / k;
+    return max_f32(a, b) + h * h * k * 0.25f;
+}
+
+//# Enable and configure opt-in deterministic macro-terrain mountain ranges, rolling foothills & outer ring.
+void terrain_set_mountains(terrain_t *t, bool enabled,
+                           f32 basin_safe_r = 320.0f, f32 foothill_amp = 6.5f, f32 foothill_freq = 0.0028f,
+                           f32 outer_inner_r = 4080.0f, f32 outer_wall_w = 560.0f,
+                           f32 outer_peak_h = 240.0f, f32 outer_ridge_amp = 125.0f)
+{
+    if (!t)
+    {
+        return;
+    }
+    t->mountains.enabled         = enabled ? 1 : 0;
+    t->mountains.basin_safe_r    = (basin_safe_r > 0.0f) ? basin_safe_r : 0.0f;
+    t->mountains.foothill_amp    = (foothill_amp > 0.0f) ? foothill_amp : 0.0f;
+    t->mountains.foothill_freq   = (foothill_freq > 0.00005f) ? foothill_freq : 0.0028f;
+    t->mountains.outer_inner_r   = (outer_inner_r > 0.0f) ? outer_inner_r : 0.0f;
+    t->mountains.outer_wall_w    = (outer_wall_w > 40.0f) ? outer_wall_w : 40.0f;
+    t->mountains.outer_peak_h    = (outer_peak_h > 0.0f) ? outer_peak_h : 0.0f;
+    t->mountains.outer_ridge_amp = (outer_ridge_amp > 0.0f) ? outer_ridge_amp : 0.0f;
+}
+
+//# Clear all registered intermediate mountain ranges while preserving ring/foothill settings.
+void terrain_clear_mountain_ranges(terrain_t *t)
+{
+    if (!t)
+    {
+        return;
+    }
+    c::memset((u8 *)&t->mountains.ranges[0], 0, sizeof(terrain_range_t) * SEA_TERRAIN_MAX_RANGES);
+    t->mountains.range_count = 0;
+}
+
+//# Add an authored intermediate mountain range massif (up to SEA_TERRAIN_MAX_RANGES = 8).
+i32 terrain_add_mountain_range(terrain_t *t, f32 cx, f32 cz, f32 rx, f32 rz, f32 yaw,
+                               f32 peak_h, f32 foothill_h = 14.0f, f32 ridge_amp = 0.34f,
+                               u32 seed_salt = 0)
+{
+    if (!t || t->mountains.range_count >= SEA_TERRAIN_MAX_RANGES || rx <= 10.0f || rz <= 10.0f || peak_h <= 1.0f)
+    {
+        return -1;
+    }
+    u32 idx = (u32)t->mountains.range_count;
+    terrain_range_t *rg = &t->mountains.ranges[idx];
+    rg->cx         = cx;
+    rg->cz         = cz;
+    rg->rx         = rx;
+    rg->rz         = rz;
+    rg->yaw        = yaw;
+    rg->cos_yaw    = cos_f32(yaw);
+    rg->sin_yaw    = sin_f32(yaw);
+    rg->inv_rx     = 1.0f / rx;
+    rg->inv_rz     = 1.0f / rz;
+    f32 mr         = ((rx > rz) ? rx : rz) * 1.38f;
+    rg->max_r_sq   = mr * mr;
+    rg->peak_h     = peak_h;
+    rg->foothill_h = (foothill_h >= 0.0f) ? foothill_h : 0.0f;
+    rg->ridge_amp  = clamp_f32(ridge_amp, 0.0f, 0.85f);
+    rg->seed_salt  = (seed_salt != 0) ? seed_salt : (idx * 2654435761 + 1013904223);
+    rg->active     = 1;
+    t->mountains.range_count++;
+    return (i32)idx;
+}
+
+//# Evaluate deterministic opt-in macro-terrain elevation offset (mountains + outer boundary ring + foothills).
+f32 terrain_mountain_height(terrain_t *t, f32 x, f32 z)
+{
+    if (!t || t->mountains.enabled == 0)
+    {
+        return 0.0f;
+    }
+
+    terrain_mountain_cfg_t *cfg = &t->mountains;
+    f32 massif_h = 0.0f;
+
+    /* 1. Intermediate authored flanking mountain massifs (walkable foothill apron + sheer unclimable faces) */
+    for (u32 i = 0; i < (u32)cfg->range_count && i < SEA_TERRAIN_MAX_RANGES; i++)
+    {
+        terrain_range_t *rg = &cfg->ranges[i];
+        if (rg->active == 0)
+        {
+            continue;
+        }
+        f32 dx = x - rg->cx;
+        f32 dz = z - rg->cz;
+        if (dx * dx + dz * dz >= rg->max_r_sq)
+        {
+            continue;
+        }
+
+        f32 lx =  dx * rg->cos_yaw + dz * rg->sin_yaw;
+        f32 lz = -dx * rg->sin_yaw + dz * rg->cos_yaw;
+        f32 nx = lx * rg->inv_rx;
+        f32 nz = lz * rg->inv_rz;
+        f32 u2 = nx * nx + nz * nz;
+        if (u2 >= 1.7956f) /* 1.34^2 */
+        {
+            continue;
+        }
+        f32 u = sqrt_f32(u2);
+
+        u64 rseed = t->seed ^ ((u64)rg->seed_salt * 0x9E3779B185EBCA87);
+        f32 warp  = (value_noise_2d(rseed ^ 0x51A09C3312345678, x * 0.0026f, z * 0.0026f) - 0.5f) * 0.24f;
+        f32 uw    = u + warp;
+        if (uw >= 1.18f)
+        {
+            continue;
+        }
+
+        /* Gentle walkable foothill skirt from uw = 1.18 -> 0.78 */
+        f32 ft = 1.0f - _ter_smoothstep(0.78f, 1.18f, uw);
+        f32 fh = rg->foothill_h * ft;
+
+        f32 mh = fh;
+        if (uw < 0.78f)
+        {
+            f32 s = clamp_f32((0.78f - uw) / 0.78f, 0.0f, 1.0f);
+            /* Steep unclimable lower rock wall + pointed alpine pyramid profile (no rounded marshmallow domes!) */
+            f32 wall  = _ter_smoothstep(0.0f, 0.36f, s);
+            f32 spire = s * (0.42f + 0.58f * s);
+            /* Multi-peak jagged ridge spine with natural V-saddles along the massif major axis */
+            f32 t_sp  = clamp_f32(nx, -1.0f, 1.0f);
+            f32 ph    = (f32)(rg->seed_salt & 15) * 0.73f;
+            f32 peaks = 0.54f
+                      + 0.34f * abs_f32(sin_f32(t_sp * 4.4f + ph))
+                      + 0.24f * abs_f32(cos_f32(t_sp * 8.6f - ph * 0.6f));
+            f32 r_main  = ridged_fbm_2d(rseed ^ 0x7F4A7C152B3C4D5E, x * 0.0046f, z * 0.0046f, 2);
+            f32 r_sharp = r_main * sqrt_f32(max_f32(r_main, 0.0f));
+            f32 r_fine  = ridged_fbm_2d(rseed ^ 0xA2B3C4D5E6F70123, x * 0.0115f, z * 0.0115f, 1);
+            f32 r_mod   = 0.68f + rg->ridge_amp * 1.18f * (r_sharp * 0.78f + r_fine * 0.22f);
+            f32 spine_m = 0.62f + 0.48f * peaks;
+            mh = fh + rg->peak_h * (wall * 0.52f + spire * 0.66f) * spine_m * r_mod;
+        }
+
+        if (massif_h <= 0.001f)
+        {
+            massif_h = mh;
+        }
+        else if (mh > 0.001f)
+        {
+            massif_h = _ter_smax(massif_h, mh, 14.0f);
+        }
+    }
+
+    /* 2. Continuous 360-degree outer perimeter mountain boundary ring & 3. Rolling outer valley foothills */
+    f32 d2       = x * x + z * z;
+    f32 safe_sq  = cfg->basin_safe_r * cfg->basin_safe_r;
+    f32 outer_lo = (cfg->outer_inner_r > 220.0f) ? (cfg->outer_inner_r - 220.0f) : 0.0f;
+    f32 out_sq   = outer_lo * outer_lo;
+    if (d2 <= safe_sq && d2 <= out_sq)
+    {
+        return massif_h;
+    }
+
+    f32 dist = sqrt_f32(d2);
+    if (cfg->outer_inner_r > 100.0f && cfg->outer_peak_h > 1.0f && dist > outer_lo)
+    {
+        f32 ang   = atan2_f32(z, x);
+        f32 r_und = sin_f32(ang * 3.0f + 0.6f) * 95.0f
+                  + cos_f32(ang * 5.0f - 1.1f) * 58.0f
+                  + sin_f32(ang * 9.0f + 2.3f) * 30.0f;
+        f32 r_eff = dist + r_und;
+        if (r_eff > cfg->outer_inner_r)
+        {
+            f32 d_in = r_eff - cfg->outer_inner_r;
+            /* Walkable rocky outer foothill ramp (0..135m), then steep unclimable alpine wall (135..290m) */
+            f32 of_t = _ter_smoothstep(0.0f, 135.0f, d_in);
+            f32 wall_end = 135.0f + min_f32(cfg->outer_wall_w * 0.34f, 185.0f);
+            f32 ow_t = _ter_smoothstep(125.0f, wall_end, d_in);
+            f32 oh   = 18.0f * of_t;
+            if (ow_t > 0.0001f)
+            {
+                f32 r_out = ridged_fbm_2d(t->seed ^ 0x55AA123499887766, x * 0.0028f, z * 0.0028f, 2);
+                f32 r_shp = r_out * sqrt_f32(max_f32(r_out, 0.0f));
+                f32 r_sub = ridged_fbm_2d(t->seed ^ 0x1122334455667788, x * 0.0078f, z * 0.0078f, 1);
+                f32 saw   = 0.72f + 0.24f * abs_f32(sin_f32(ang * 13.0f + 0.4f))
+                                  + 0.16f * abs_f32(cos_f32(ang * 23.0f - 1.2f));
+                f32 crest = cfg->outer_peak_h * (0.74f + 0.28f * r_shp) * saw
+                          + cfg->outer_ridge_amp * (r_shp * 0.75f + r_sub * 0.25f);
+                oh = oh + ow_t * crest;
+            }
+            if (massif_h <= 0.001f)
+            {
+                massif_h = oh;
+            }
+            else
+            {
+                massif_h = _ter_smax(massif_h, oh, 18.0f);
+            }
+        }
+    }
+
+    /* 3. Subtle rolling valley foothills outside inner suburban basin */
+    f32 hills = 0.0f;
+    if (cfg->foothill_amp > 0.01f && dist > cfg->basin_safe_r)
+    {
+        f32 bt = _ter_smoothstep(cfg->basin_safe_r, cfg->basin_safe_r + 240.0f, dist);
+        f32 fn = fbm_2d(t->seed ^ 0xBADC0FFE13572468, x * cfg->foothill_freq, z * cfg->foothill_freq, 2);
+        if (fn > 0.08f)
+        {
+            hills = (fn - 0.08f) * cfg->foothill_amp * bt;
+        }
+    }
+
+    return massif_h + hills;
+}
+
 //# Sample deterministic terrain elevation at world (x, z), including pads & custom flatten callback.
 f32 terrain_height_at(terrain_t *t, f32 x, f32 z)
 {
@@ -554,6 +813,12 @@ f32 terrain_height_at(terrain_t *t, f32 x, f32 z)
     else
     {
         h = t->base_y + fbm_2d(t->seed, x * t->scale, z * t->scale, t->octaves) * t->amplitude;
+    }
+
+    /* Opt-in macro mountain ranges, outer boundary ring & rolling foothills (evaluated BEFORE pads/splines) */
+    if (t->mountains.enabled != 0)
+    {
+        h = h + terrain_mountain_height(t, x, z);
     }
 
     /* Apply registered circular flat pads with smoothstep blend */

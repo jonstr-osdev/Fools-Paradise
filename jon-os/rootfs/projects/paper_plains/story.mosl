@@ -80,6 +80,8 @@ struct pp_story_t
     bool beat6_shown;
     bool has_sleep_save;
     bool rift_dialog_open;
+    bool debug_tainted;
+    bool permadeath_seal_failed;
     u32  last_cut_shot;
 };
 
@@ -324,11 +326,17 @@ void story_build_cold_open(sea::cutscene_t *cut, pp_world_t *pw, pp_story_t *st,
     u8 *csrc = resolve_vfs_path("/projects/paper_plains/data/cutscenes.json", &cpath[0], 160);
     if (sea::cutscene_load_json_fpfs(cut, csrc) && cut->shot_count >= 5)
     {
+        f32 dx = ho.x - 16.0f;
         f32 dy = ho.y - 0.65f;
+        f32 dz = ho.z - 16.0f;
         for (u32 si = 0; si < cut->shot_count; si++)
         {
+            cut->shots[si].p0.x = cut->shots[si].p0.x + dx;
             cut->shots[si].p0.y = cut->shots[si].p0.y + dy;
+            cut->shots[si].p0.z = cut->shots[si].p0.z + dz;
+            cut->shots[si].p1.x = cut->shots[si].p1.x + dx;
             cut->shots[si].p1.y = cut->shots[si].p1.y + dy;
+            cut->shots[si].p1.z = cut->shots[si].p1.z + dz;
         }
         cut->shots[0].yaw0   = sun_yaw;
         cut->shots[0].yaw1   = sun_yaw;
@@ -395,11 +403,13 @@ void story_start_new_run(pp_story_t *st, sea::cutscene_t *cut, pp_world_t *pw,
     st->max_dist_m        = 0.0f;
     st->music_play_sec    = 0.0f;
     st->music_event_scars = 0.0f;
-    st->fridge_read       = false;
-    st->beat6_shown      = false;
-    st->has_sleep_save   = false;
-    st->rift_dialog_open = false;
-    st->last_cut_shot    = 99;
+    st->fridge_read            = false;
+    st->beat6_shown            = false;
+    st->has_sleep_save         = false;
+    st->rift_dialog_open       = false;
+    st->debug_tainted          = false;
+    st->permadeath_seal_failed = false;
+    st->last_cut_shot          = 99;
 
     /* 08:30 AM Dream-Saturday, DayZ slow pacing (0.55 game min / real sec) */
     sea::clock_init(clk, 8.5f, 0.55f, 1, 5);
@@ -455,27 +465,41 @@ void story_trigger_ending(pp_story_t *st, u32 ending_id, sea::clock_t *clk,
     {
         return;
     }
-    st->phase            = PP_PHASE_ENDING;
-    st->ending_id        = ending_id;
-    st->rift_dialog_open = false;
-    st->days_survived    = clk ? clk->day : 1;
+    st->phase                  = PP_PHASE_ENDING;
+    st->ending_id              = ending_id;
+    st->rift_dialog_open       = false;
+    st->permadeath_seal_failed = false;
+    st->days_survived          = clk ? clk->day : 1;
 
     if (j)
     {
-        journal_record_progress(j, st->days_survived, st->max_dist_m, bestiary_mask, poems_mask);
+        /* Never award Day-7 survival credit from Death/Abduction or debug-tainted runs */
+        bool valid_surv_day = (!st->debug_tainted &&
+                               ending_id != PP_END_DEATH &&
+                               ending_id != PP_END_ABDUCTION);
+        journal_record_progress(j, valid_surv_day ? st->days_survived : 0,
+                                st->max_dist_m, bestiary_mask, poems_mask);
         journal_record_ending(j, ending_id);
         journal_save_fpfs(j);
     }
 
-    if (st->game_mode == PP_MODE_PAPER_THIN || st->game_mode == PP_MODE_SURVIVAL)
+    bool should_seal = false;
+    if (st->game_mode == PP_MODE_PAPER_THIN && ending_id != PP_END_NONE)
     {
-        if (ending_id == PP_END_DEATH || ending_id == PP_END_ABDUCTION)
-        {
-            st->has_sleep_save = false;
-            u8 dpath[160];
-            u8 *delp = resolve_vfs_path(PP_RUN_SAVE_PATH, &dpath[0], 160);
-            sea::save_delete_fpfs(delp);
-        }
+        should_seal = true;
+    }
+    else if (st->game_mode == PP_MODE_SURVIVAL &&
+             (ending_id == PP_END_DEATH || ending_id == PP_END_ABDUCTION))
+    {
+        should_seal = true;
+    }
+    if (should_seal)
+    {
+        st->has_sleep_save = false;
+        u8 dpath[160];
+        u8 *delp = resolve_vfs_path(PP_RUN_SAVE_PATH, &dpath[0], 160);
+        bool del_ok = sea::save_delete_fpfs(delp);
+        st->permadeath_seal_failed = !del_ok;
     }
 
     if (dlg)
@@ -566,7 +590,8 @@ u32 story_resolve_rift_choice(pp_story_t *st, pp_survival_t *sv, pp_anomalies_t 
 bool story_write_run_doc(pp_story_t *st, pp_world_t *pw, pp_survival_t *sv,
                          pp_entities_t *pe, sea::clock_t *clk,
                          vec3_f32_t player_gpos, f32 yaw, f32 pitch, sea::save_doc_t *doc,
-                         pp_anomalies_t *an = (pp_anomalies_t *)(0))
+                         pp_anomalies_t *an = (pp_anomalies_t *)(0),
+                         pp_shelter_t *sh = (pp_shelter_t *)(0))
 {
     if (!st || !pw || !sv || !pe || !clk || !doc)
     {
@@ -579,32 +604,34 @@ bool story_write_run_doc(pp_story_t *st, pp_world_t *pw, pp_survival_t *sv,
     doc->player_pitch  = pitch;
     doc->origin_offset = vec3_f32(0.0f, 0.0f, 0.0f);
 
-    sea::save_set_kv(doc,  "pp_name",   &st->player_name[0]);
+    bool ok = true;
+    ok = ok && sea::save_set_kv(doc,  "pp_name",   &st->player_name[0]);
     u32 nlen = (u32)c::strlen(&st->player_name[0]);
     if (nlen > 0)
     {
-        sea::save_set_blob(doc, "pp_name_b", &st->player_name[0], nlen);
+        ok = ok && sea::save_set_blob(doc, "pp_name_b", &st->player_name[0], nlen);
     }
-    sea::save_set_i64(doc, "pp_mode",   (i64)st->game_mode);
-    sea::save_set_i64(doc, "pp_gender", (i64)st->gender);
-    sea::save_set_i64(doc, "pp_fridge", st->fridge_read ? 1 : 0);
-    sea::save_set_i64(doc, "pp_fc",     pe->cigar.first_contact_done ? 1 : 0);
-    sea::save_set_i64(doc, "pp_kills",  (i64)pe->kills);
-    sea::save_set_f32(doc, "pp_maxd",   st->max_dist_m);
-    sea::save_set_f32(doc, "pp_mus_sec",  st->music_play_sec);
-    sea::save_set_f32(doc, "pp_mus_scar", st->music_event_scars);
-    sea::save_set_f32(doc, "pp_fl_bat", sv->flashlight_bat);
-    sea::save_set_i64(doc, "pp_fl_on",  sv->flashlight_on ? 1 : 0);
-    sea::save_set_i64(doc, "pp_d1seed", pe->day1_encounters_seeded ? 1 : 0);
-    sea::save_set_i64(doc, "pp_bestm",  (i64)pe->seen_bestiary_mask);
+    ok = ok && sea::save_set_i64(doc, "pp_mode",   (i64)st->game_mode);
+    ok = ok && sea::save_set_i64(doc, "pp_gender", (i64)st->gender);
+    ok = ok && sea::save_set_i64(doc, "pp_fridge", st->fridge_read ? 1 : 0);
+    ok = ok && sea::save_set_i64(doc, "pp_taint",  st->debug_tainted ? 1 : 0);
+    ok = ok && sea::save_set_i64(doc, "pp_fc",     pe->cigar.first_contact_done ? 1 : 0);
+    ok = ok && sea::save_set_i64(doc, "pp_kills",  (i64)pe->kills);
+    ok = ok && sea::save_set_f32(doc, "pp_maxd",   st->max_dist_m);
+    ok = ok && sea::save_set_f32(doc, "pp_mus_sec",  st->music_play_sec);
+    ok = ok && sea::save_set_f32(doc, "pp_mus_scar", st->music_event_scars);
+    ok = ok && sea::save_set_f32(doc, "pp_fl_bat", sv->flashlight_bat);
+    ok = ok && sea::save_set_i64(doc, "pp_fl_on",  sv->flashlight_on ? 1 : 0);
+    ok = ok && sea::save_set_i64(doc, "pp_d1seed", pe->day1_encounters_seeded ? 1 : 0);
+    ok = ok && sea::save_set_i64(doc, "pp_bestm",  (i64)pe->seen_bestiary_mask);
 
     /* Full world progression, doors, crates, and fog-of-war persistence */
-    sea::save_set_i64(doc, "pp_tower",  pw->radio_tower_active ? 1 : 0);
-    sea::save_set_i64(doc, "pp_grad",   pw->grad_hall_visited ? 1 : 0);
-    sea::save_set_i64(doc, "pp_obs",    pw->observatory_visited ? 1 : 0);
-    sea::save_set_i64(doc, "pp_rift",   pw->rift_reached ? 1 : 0);
-    sea::save_set_i64(doc, "pp_fdoor",  pw->front_door_open ? 1 : 0);
-    sea::save_set_i64(doc, "pp_bdoor",  pw->bed_door_open ? 1 : 0);
+    ok = ok && sea::save_set_i64(doc, "pp_tower",  pw->radio_tower_active ? 1 : 0);
+    ok = ok && sea::save_set_i64(doc, "pp_grad",   pw->grad_hall_visited ? 1 : 0);
+    ok = ok && sea::save_set_i64(doc, "pp_obs",    pw->observatory_visited ? 1 : 0);
+    ok = ok && sea::save_set_i64(doc, "pp_rift",   pw->rift_reached ? 1 : 0);
+    ok = ok && sea::save_set_i64(doc, "pp_fdoor",  pw->front_door_open ? 1 : 0);
+    ok = ok && sea::save_set_i64(doc, "pp_bdoor",  pw->bed_door_open ? 1 : 0);
     u32 cmask = 0;
     for (u32 ci = 0; ci < pw->crate_count && ci < PP_MAX_CRATES; ci++)
     {
@@ -613,10 +640,16 @@ bool story_write_run_doc(pp_story_t *st, pp_world_t *pw, pp_survival_t *sv,
             cmask = cmask | ((u32)1 << ci);
         }
     }
-    sea::save_set_i64(doc, "pp_crates", (i64)cmask);
-    sea::save_set_i64(doc, "pp_notes_m", (i64)pw->notes_read_mask);
-    sea::save_set_blob(doc, "pp_map_fog", &pw->map_fog[0], PP_MAP_GRID_SZ * PP_MAP_GRID_SZ);
-    world_save_deployables(pw, doc);
+    ok = ok && sea::save_set_i64(doc, "pp_crates", (i64)cmask);
+    ok = ok && sea::save_set_i64(doc, "pp_notes_m", (i64)pw->notes_read_mask);
+    ok = ok && sea::save_set_f32(doc, "pp_bmx_cnd", pw->bmx.cond_pct);
+    ok = ok && sea::save_set_f32(doc, "pp_bmx_x",   pw->bmx.world_pos.x);
+    ok = ok && sea::save_set_f32(doc, "pp_bmx_y",   pw->bmx.world_pos.y);
+    ok = ok && sea::save_set_f32(doc, "pp_bmx_z",   pw->bmx.world_pos.z);
+    ok = ok && sea::save_set_f32(doc, "pp_bmx_yaw", pw->bmx.yaw);
+    ok = ok && sea::save_set_blob(doc, "pp_map_fog", &pw->map_fog[0], PP_MAP_GRID_SZ * PP_MAP_GRID_SZ);
+    ok = ok && world_save_deployables(pw, doc);
+    ok = ok && world_save_pickups(pw, doc);
     if (pw->world_ref != (sea::world_t *)(0))
     {
         for (u32 di = 0; di < PP_MAX_DOORS; di++)
@@ -627,8 +660,10 @@ bool story_write_run_doc(pp_story_t *st, pp_world_t *pw, pp_survival_t *sv,
                 sea::entity_t *de = sea::entity_get(pw->world_ref, d->ent_h);
                 if (de && de->guid != 0)
                 {
-                    i64 packed = (i64)((u32)d->open | ((u32)d->lock_kind << 4) | ((u32)d->planks << 8));
-                    sea::save_set_guid_delta(doc, de->guid, PP_DOOR_DELTA_KEY, packed, d->hp, 1);
+                    u8 eff_open = (di == 0) ? (pw->front_door_open ? 1 : 0)
+                                : ((di == 1) ? (pw->bed_door_open ? 1 : 0) : d->open);
+                    i64 packed = (i64)((u32)eff_open | ((u32)d->lock_kind << 4) | ((u32)d->planks << 8));
+                    ok = ok && sea::save_set_guid_delta(doc, de->guid, PP_DOOR_DELTA_KEY, packed, d->hp, 1);
                 }
             }
         }
@@ -640,17 +675,22 @@ bool story_write_run_doc(pp_story_t *st, pp_world_t *pw, pp_survival_t *sv,
                 sea::entity_t *le = sea::entity_get(pw->world_ref, ls->ent_h);
                 if (le && le->guid != 0)
                 {
-                    sea::save_set_guid_delta(doc, le->guid, PP_LOOT_DELTA_KEY, (i64)ls->loot_mask, 0.0f, ls->looted);
+                    ok = ok && sea::save_set_guid_delta(doc, le->guid, PP_LOOT_DELTA_KEY, (i64)ls->loot_mask, 0.0f, ls->looted);
                 }
             }
         }
     }
+    if (sh)
+    {
+        ok = ok && sea::save_set_i64(doc, "pp_breaches", (i64)sh->breaches_survived);
+    }
     if (an)
     {
-        anomalies_save_doc(an, doc);
+        ok = ok && anomalies_save_doc(an, doc);
     }
 
-    return sea::kit_inv_save_blob(&sv->inv, doc)
+    return ok
+        && sea::kit_inv_save_blob(&sv->inv, doc)
         && sea::vitals_save_blob(&sv->vitals, doc)
         && sea::director_save_blob(&pe->dir, doc)
         && sea::radio_save_blob(&sv->radio, doc)
@@ -663,9 +703,20 @@ bool story_read_run_doc(pp_story_t *st, pp_world_t *pw, pp_survival_t *sv,
                         pp_assets_t *pa, sea::clock_t *clk,
                         sea::player_t *pl, gfx_camera_f32_t *cam, sea::save_doc_t *doc,
                         pp_anomalies_t *an = (pp_anomalies_t *)(0),
-                        bool incremental_nav = false)
+                        bool incremental_nav = false,
+                        sea::audio3d_t *a3d = (sea::audio3d_t *)(0))
 {
     if (!st || !pw || !sv || !pe || !clk || !doc)
+    {
+        return false;
+    }
+
+    /* Non-destructively validate all required kit blobs exist BEFORE tearing down or mutating live world! */
+    u32 _sz = 0;
+    if (sea::save_get_blob(doc, "kit_inv", &_sz) == (u8 *)(0) ||
+        sea::save_get_blob(doc, "kit_vitals", &_sz) == (u8 *)(0) ||
+        sea::save_get_blob(doc, "kit_dir", &_sz) == (u8 *)(0) ||
+        sea::save_get_blob(doc, "kit_radio", &_sz) == (u8 *)(0))
     {
         return false;
     }
@@ -678,7 +729,7 @@ bool story_read_run_doc(pp_story_t *st, pp_world_t *pw, pp_survival_t *sv,
         world_init(pw, w, pa, (u8)new_gender);
     }
 
-    /* Validate all required binary blobs BEFORE mutating run phase or live world */
+    /* Validate & decode all required binary blobs BEFORE mutating run phase or live world */
     bool ok = sea::kit_inv_load_blob(&sv->db, &sv->inv, doc)
            && sea::vitals_load_blob(&sv->vitals, doc)
            && sea::director_load_blob(&pe->dir, doc)
@@ -706,6 +757,8 @@ bool story_read_run_doc(pp_story_t *st, pp_world_t *pw, pp_survival_t *sv,
     st->gender                   = new_gender;
     pw->gender                   = (u8)st->gender;
     st->fridge_read              = (sea::save_get_i64(doc, "pp_fridge", 0) != 0);
+    st->debug_tainted            = (sea::save_get_i64(doc, "pp_taint",  0) != 0);
+    st->permadeath_seal_failed   = false;
     pe->cigar.first_contact_done = (sea::save_get_i64(doc, "pp_fc", 0) != 0);
     i64 rk                       = sea::save_get_i64(doc, "pp_kills", 0);
     pe->kills                    = (rk > 0) ? (u32)rk : 0;
@@ -748,6 +801,14 @@ bool story_read_run_doc(pp_story_t *st, pp_world_t *pw, pp_survival_t *sv,
     pw->front_door_open     = (sea::save_get_i64(doc, "pp_fdoor", 0) != 0);
     pw->bed_door_open       = (sea::save_get_i64(doc, "pp_bdoor", 1) != 0);
     pw->notes_read_mask     = (u32)sea::save_get_i64(doc, "pp_notes_m", 0);
+    pw->bmx.cond_pct        = clamp_f32(sea::save_get_f32(doc, "pp_bmx_cnd", pw->bmx.cond_pct), 0.0f, 100.0f);
+    if (sea::save_get_kv(doc, "pp_bmx_x", "")[0] != 0)
+    {
+        pw->bmx.world_pos.x = sea::save_get_f32(doc, "pp_bmx_x", pw->bmx.world_pos.x);
+        pw->bmx.world_pos.y = sea::save_get_f32(doc, "pp_bmx_y", pw->bmx.world_pos.y);
+        pw->bmx.world_pos.z = sea::save_get_f32(doc, "pp_bmx_z", pw->bmx.world_pos.z);
+        pw->bmx.yaw         = sea::save_get_f32(doc, "pp_bmx_yaw", pw->bmx.yaw);
+    }
     u32 cmask = (u32)sea::save_get_i64(doc, "pp_crates", 0);
     for (u32 ci = 0; ci < pw->crate_count && ci < PP_MAX_CRATES; ci++)
     {
@@ -760,7 +821,7 @@ bool story_read_run_doc(pp_story_t *st, pp_world_t *pw, pp_survival_t *sv,
         c::memcpy(&pw->map_fog[0], fog_raw, PP_MAP_GRID_SZ * PP_MAP_GRID_SZ);
     }
 
-    entities_clear_actors(pe, w);
+    entities_clear_actors(pe, w, a3d);
     world_apply_saved_deltas(pw, w);
     if (w)
     {
@@ -778,7 +839,14 @@ bool story_read_run_doc(pp_story_t *st, pp_world_t *pw, pp_survival_t *sv,
                     d->lock_kind = (u8)((p >> 4) & 0x0F);
                     d->planks    = (u8)((p >> 8) & 0x0F);
                     d->hp        = gd.val_f;
+                    d->angle     = (d->open != 0) ? 1.0f : 0.0f;
+                    de->rot.y    = d->base_yaw + d->open_delta * d->angle;
+                    de->col_layer = (d->open != 0) ? 0 : SEA_LAYER_WORLD;
+                    sea::phys_sync_entity(&pw->pw, w, d->ent_h);
+                    _ppw_sync_door_attachments(pw, w, d);
                     _ppw_sync_door_comp(w, d);
+                    if (di == 0) { pw->front_door_open = (d->open != 0); }
+                    if (di == 1) { pw->bed_door_open   = (d->open != 0); }
                 }
             }
         }
@@ -792,11 +860,21 @@ bool story_read_run_doc(pp_story_t *st, pp_world_t *pw, pp_survival_t *sv,
                 {
                     ls->looted    = (gd.flags != 0) ? 1 : 0;
                     ls->loot_mask = (u8)(gd.val_i & 0xFF);
+                    sea::interact_comp_t *ic = sea::world_get_interact(w, ls->ent_h);
+                    if (ic)
+                    {
+                        ic->used = ls->looted;
+                    }
+                    if (ls->looted != 0)
+                    {
+                        sea::entity_set_emissive(le, 0.0f, 0.0f, 0.0f, 0.0f);
+                    }
                 }
             }
         }
     }
     world_load_deployables(pw, w, doc);
+    world_load_pickups(pw, w, doc);
     if (an)
     {
         anomalies_load_doc(an, w, doc, pw, pa);
@@ -805,6 +883,8 @@ bool story_read_run_doc(pp_story_t *st, pp_world_t *pw, pp_survival_t *sv,
     {
         shelter_shutdown(sh, w);
         shelter_init(sh, pw, w, pa);
+        i64 bsrv = sea::save_get_i64(doc, "pp_breaches", 0);
+        sh->breaches_survived = (bsrv > 0) ? (u32)bsrv : 0;
     }
     if (pl)
     {
@@ -844,13 +924,14 @@ bool story_read_run_doc(pp_story_t *st, pp_world_t *pw, pp_survival_t *sv,
 bool story_save_fpfs(pp_story_t *st, pp_world_t *pw, pp_survival_t *sv,
                      pp_entities_t *pe, sea::clock_t *clk,
                      vec3_f32_t player_gpos, f32 yaw, f32 pitch, u8 *path = PP_RUN_SAVE_PATH,
-                     pp_anomalies_t *an = (pp_anomalies_t *)(0))
+                     pp_anomalies_t *an = (pp_anomalies_t *)(0),
+                     pp_shelter_t *sh = (pp_shelter_t *)(0))
 {
     u8 rpath[160];
     u8 *dst = resolve_vfs_path(path ? path : PP_RUN_SAVE_PATH, &rpath[0], 160);
     sea::save_doc_t doc;
     sea::save_init(&doc);
-    bool ok = story_write_run_doc(st, pw, sv, pe, clk, player_gpos, yaw, pitch, &doc, an);
+    bool ok = story_write_run_doc(st, pw, sv, pe, clk, player_gpos, yaw, pitch, &doc, an, sh);
     if (ok)
     {
         ok = sea::save_write_fpfs(&doc, dst);
@@ -869,7 +950,8 @@ bool story_load_fpfs(pp_story_t *st, pp_world_t *pw, pp_survival_t *sv,
                      pp_assets_t *pa, sea::clock_t *clk,
                      sea::player_t *pl, gfx_camera_f32_t *cam, u8 *path = PP_RUN_SAVE_PATH,
                      pp_anomalies_t *an = (pp_anomalies_t *)(0),
-                     bool incremental_nav = false)
+                     bool incremental_nav = false,
+                     sea::audio3d_t *a3d = (sea::audio3d_t *)(0))
 {
     u8 rpath[160];
     u8 *src = resolve_vfs_path(path ? path : PP_RUN_SAVE_PATH, &rpath[0], 160);
@@ -878,7 +960,31 @@ bool story_load_fpfs(pp_story_t *st, pp_world_t *pw, pp_survival_t *sv,
     bool ok = sea::save_read_fpfs(&doc, src);
     if (ok)
     {
-        ok = story_read_run_doc(st, pw, sv, sh, pe, w, pa, clk, pl, cam, &doc, an, incremental_nav);
+        ok = story_read_run_doc(st, pw, sv, sh, pe, w, pa, clk, pl, cam, &doc, an, incremental_nav, a3d);
+    }
+    sea::save_shutdown(&doc);
+    if (ok && st)
+    {
+        st->has_sleep_save = true;
+    }
+    return ok;
+}
+
+//# Non-destructively check whether a readable, structurally valid run save exists on FPFS.
+bool story_has_valid_save_fpfs(u8 *path = PP_RUN_SAVE_PATH)
+{
+    u8 rpath[160];
+    u8 *src = resolve_vfs_path(path ? path : PP_RUN_SAVE_PATH, &rpath[0], 160);
+    sea::save_doc_t doc;
+    sea::save_init(&doc);
+    bool ok = sea::save_read_fpfs(&doc, src);
+    if (ok)
+    {
+        u32 bsz = 0;
+        ok = (sea::save_get_blob(&doc, "kit_inv", &bsz) != (u8 *)(0) &&
+              sea::save_get_blob(&doc, "kit_vitals", &bsz) != (u8 *)(0) &&
+              sea::save_get_blob(&doc, "kit_dir", &bsz) != (u8 *)(0) &&
+              sea::save_get_blob(&doc, "kit_radio", &bsz) != (u8 *)(0));
     }
     sea::save_shutdown(&doc);
     return ok;
@@ -1017,10 +1123,19 @@ i32 story_draw_ending_ui(pp_story_t *st, pp_entities_t *pe, sea::ui_ctx_t *ui, i
     if (st->game_mode == PP_MODE_PAPER_THIN)
     {
         bool died = (eid == PP_END_DEATH || eid == PP_END_ABDUCTION);
-        sea::ui_text_clip(ui->cv, px + 18, cy, pw - 36,
-                          died ? "PAPER-THIN TRUE PERMADEATH: Run slot permanently sealed."
-                               : "PAPER-THIN MODE COMPLETED! Your legend is etched in the Journal.",
-                          died ? 0xFFCC4438 : 0xFF2D8855, bg, ui->gw);
+        u8 *pmsg = st->permadeath_seal_failed
+                 ? "WARNING: Permadeath save seal failed on disk (read-only storage)!"
+                 : (died ? "PAPER-THIN TRUE PERMADEATH: Run slot permanently sealed."
+                         : "PAPER-THIN MODE COMPLETED! Run sealed & legend etched in Journal.");
+        sea::ui_text_clip(ui->cv, px + 18, cy, pw - 36, pmsg,
+                          (died || st->permadeath_seal_failed) ? 0xFFCC4438 : 0xFF2D8855, bg, ui->gw);
+    }
+    else if (st->game_mode == PP_MODE_SURVIVAL && (eid == PP_END_DEATH || eid == PP_END_ABDUCTION))
+    {
+        u8 *smsg = st->permadeath_seal_failed
+                 ? "WARNING: Survival save delete failed on disk (read-only storage)!"
+                 : "SURVIVAL PERMADEATH: Run save deleted on death.";
+        sea::ui_text_clip(ui->cv, px + 18, cy, pw - 36, smsg, 0xFFCC4438, bg, ui->gw);
     }
 
     i32 bh = ui->gh + 18;

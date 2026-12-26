@@ -821,43 +821,59 @@ bool save_deserialize(save_doc_t *doc, u8 *text, u32 len)
         {
             u8 kbuf[32];
             u8 vbuf[64];
-            if (_parse_token(&cur, &kbuf[0], 32) && _parse_token(&cur, &vbuf[0], 64))
+            if (!_parse_token(&cur, &kbuf[0], 32) || !_parse_token(&cur, &vbuf[0], 64) ||
+                !save_set_kv(doc, &kbuf[0], &vbuf[0]))
             {
-                save_set_kv(doc, &kbuf[0], &vbuf[0]);
+                c::free(copy);
+                save_clear(doc);
+                return false;
             }
         }
         else if (c::strcmp(&tag[0], "BLOB") == 0)
         {
             u8 bname[32];
-            if (_parse_token(&cur, &bname[0], 32))
+            if (!_parse_token(&cur, &bname[0], 32))
             {
-                i64 bsz = std::parse_i64(&cur);
-                if (bsz >= 0 && bsz <= (i64)SEA_SAVE_MAX_BLOB_SZ)
+                c::free(copy);
+                save_clear(doc);
+                return false;
+            }
+            i64 bsz = std::parse_i64(&cur);
+            if (bsz < 0 || bsz > (i64)SEA_SAVE_MAX_BLOB_SZ)
+            {
+                c::free(copy);
+                save_clear(doc);
+                return false;
+            }
+            u32 sz = (u32)bsz;
+            u8 *hp = std::skip_hspace(cur);
+            u8 *raw = (sz > 0) ? (u8 *)c::malloc((u64)sz) : (u8 *)(0);
+            bool ok_hex = (sz == 0 || raw != (u8 *)(0));
+            for (u32 bi = 0; bi < sz && ok_hex; bi++)
+            {
+                i32 hi = _hex_nibble(hp[bi * 2]);
+                i32 lo = (hi >= 0) ? _hex_nibble(hp[bi * 2 + 1]) : -1;
+                if (hi < 0 || lo < 0)
                 {
-                    u32 sz = (u32)bsz;
-                    u8 *hp = std::skip_hspace(cur);
-                    u8 *raw = (sz > 0) ? (u8 *)c::malloc((u64)sz) : (u8 *)(0);
-                    bool ok_hex = (sz == 0 || raw != (u8 *)(0));
-                    for (u32 bi = 0; bi < sz && ok_hex; bi++)
-                    {
-                        i32 hi = _hex_nibble(hp[bi * 2]);
-                        i32 lo = _hex_nibble(hp[bi * 2 + 1]);
-                        if (hi < 0 || lo < 0)
-                        {
-                            ok_hex = false;
-                            break;
-                        }
-                        raw[bi] = (u8)((hi << 4) | lo);
-                    }
-                    if (ok_hex)
-                    {
-                        save_set_blob(doc, &bname[0], raw, sz);
-                    }
-                    if (raw)
-                    {
-                        c::free(raw);
-                    }
+                    ok_hex = false;
+                    break;
                 }
+                raw[bi] = (u8)((hi << 4) | lo);
+            }
+            if (ok_hex && sz > 0 && hp[sz * 2] != 0 && hp[sz * 2] != ' ' && hp[sz * 2] != '\t')
+            {
+                ok_hex = false;
+            }
+            bool stored = ok_hex && save_set_blob(doc, &bname[0], raw, sz);
+            if (raw)
+            {
+                c::free(raw);
+            }
+            if (!stored)
+            {
+                c::free(copy);
+                save_clear(doc);
+                return false;
             }
         }
         else if (c::strcmp(&tag[0], "DELTA") == 0)
@@ -869,7 +885,12 @@ bool save_deserialize(save_doc_t *doc, u8 *text, u32 len)
             i64 vi  = std::parse_i64(&cur);
             f32 vf  = std::parse_f32(&cur);
             u32 flg = _parse_hex32(&cur);
-            delta_store_set(&doc->deltas, cx, cz, lid, key, vi, vf, flg);
+            if (!delta_store_set(&doc->deltas, cx, cz, lid, key, vi, vf, flg))
+            {
+                c::free(copy);
+                save_clear(doc);
+                return false;
+            }
         }
         else if (c::strcmp(&tag[0], "GDELTA") == 0)
         {
@@ -878,7 +899,12 @@ bool save_deserialize(save_doc_t *doc, u8 *text, u32 len)
             i64 vi   = std::parse_i64(&cur);
             f32 vf   = std::parse_f32(&cur);
             u32 flg  = _parse_hex32(&cur);
-            save_set_guid_delta(doc, guid, key, vi, vf, flg);
+            if (guid != 0 && !save_set_guid_delta(doc, guid, key, vi, vf, flg))
+            {
+                c::free(copy);
+                save_clear(doc);
+                return false;
+            }
         }
     }
 
@@ -948,7 +974,7 @@ bool save_read_fpfs(save_doc_t *doc, u8 *fpfs_path)
     }
 
     i32 nread = c::fpfs_read((u8 *)&ent, buf, ent.size);
-    if (nread <= 0)
+    if (nread != (i32)ent.size)
     {
         c::free(buf);
         return false;
@@ -961,6 +987,7 @@ bool save_read_fpfs(save_doc_t *doc, u8 *fpfs_path)
 }
 
 //# Delete a save file at fpfs_path (e.g. "/saves/paper_plains_run.sav") from FPFS cleanly.
+//# Returns true if deleted/tombstoned or already absent; false only on genuine I/O failure.
 bool save_delete_fpfs(u8 *fpfs_path)
 {
     if (!fpfs_path || fpfs_path[0] != '/')
@@ -976,6 +1003,16 @@ bool save_delete_fpfs(u8 *fpfs_path)
         }
     }
     if (last_slash < 0 || fpfs_path[last_slash + 1] == 0)
+    {
+        return false;
+    }
+    fpfs_dirent_t target_ent;
+    if (c::fpfs_resolve_path(fpfs_path, 0, 0, (u8 *)&target_ent) < 0)
+    {
+        /* Already absent -- nothing to delete */
+        return true;
+    }
+    if ((target_ent.flags & FPFS_FLAG_DIR) != 0)
     {
         return false;
     }
@@ -1004,21 +1041,25 @@ bool save_delete_fpfs(u8 *fpfs_path)
             dir_secs = 1;
         }
     }
-    if (c::fpfs_delete(dir_lba, dir_secs, fname) == 0)
+    else
+    {
+        u8 *sb = c::fpfs_get_super();
+        if (sb)
+        {
+            dir_lba  = *(u32 *)(sb + 32);
+            dir_secs = *(u32 *)(sb + 36);
+        }
+    }
+    if (dir_secs > 0 && c::fpfs_delete(dir_lba, dir_secs, fname) == 0)
     {
         return true;
     }
     /* When FPFS is mounted read-only, atomically tombstone the existing save via fpfs_save_path_if */
-    fpfs_dirent_t old;
-    if (c::fpfs_resolve_path(fpfs_path, 0, 0, (u8 *)&old) == 0 && (old.flags & FPFS_FLAG_DIR) == 0)
-    {
-        u32 gen = c::fpfs_mount_generation();
-        u8 tomb[8];
-        tomb[0] = 'D'; tomb[1] = 'E'; tomb[2] = 'L'; tomb[3] = 'E';
-        tomb[4] = 'T'; tomb[5] = 'E'; tomb[6] = 'D'; tomb[7] = '\n';
-        return (c::fpfs_save_path_if(fpfs_path, &tomb[0], 8, gen, old.start_lba) == 0);
-    }
-    return false;
+    u32 gen = c::fpfs_mount_generation();
+    u8 tomb[8];
+    tomb[0] = 'D'; tomb[1] = 'E'; tomb[2] = 'L'; tomb[3] = 'E';
+    tomb[4] = 'T'; tomb[5] = 'E'; tomb[6] = 'D'; tomb[7] = '\n';
+    return (c::fpfs_save_path_if(fpfs_path, &tomb[0], 8, gen, target_ent.start_lba) == 0);
 }
 
 } // namespace sea

@@ -18,7 +18,8 @@
 #include "/lib/sea/building.mosl"
 
 #define PP4_TAKEN            0x5034544B
-#define PP4_DYNAMIC_DOOR_CAP 22
+#define PP4_DYNAMIC_DOOR_CAP 56
+#define PP4_SEABLD_COUNT     10
 
 namespace pp
 {
@@ -53,7 +54,22 @@ struct pp4_lot_t
     f32        z_min;
     u32        has_stairs;
     u32        door_count;
+    u32        variant_seed;
+    u32        tint_col;
+    u8         alt_colorway;
+    u8         ransacked;
+    u8         is_seabld;
+    u8         seabld_idx;
     vec3_f32_t origin;
+};
+
+struct pp4_seabld_cache_t
+{
+    u64                layouts[PP4_SEABLD_COUNT];
+    u64                shell_mh[PP4_SEABLD_COUNT];
+    u64                roof_mh[PP4_SEABLD_COUNT];
+    u64                atlas_th[PP4_SEABLD_COUNT];
+    u8                 loaded[PP4_SEABLD_COUNT];
 };
 
 #include "/projects/paper_plains/pp4/index.mosl"
@@ -141,6 +157,111 @@ bool pp4_init(pp4_t *t, vec3_f32_t world_offset = vec3_f32(0.0f, 0.0f, 0.0f))
     return true;
 }
 
+//# Return the FPFS path for runtime .seabld building recipe idx (0..PP4_SEABLD_COUNT-1).
+u8 *pp4_seabld_path(u32 idx)
+{
+    u32 k = idx % PP4_SEABLD_COUNT;
+    if (k == 0) { return "/projects/paper_plains/buildings/bungalow.seabld"; }
+    if (k == 1) { return "/projects/paper_plains/buildings/ranch.seabld"; }
+    if (k == 2) { return "/projects/paper_plains/buildings/colonial.seabld"; }
+    if (k == 3) { return "/projects/paper_plains/buildings/split_level.seabld"; }
+    if (k == 4) { return "/projects/paper_plains/buildings/deli_mart.seabld"; }
+    if (k == 5) { return "/projects/paper_plains/buildings/quick_mart.seabld"; }
+    if (k == 6) { return "/projects/paper_plains/buildings/video_club.seabld"; }
+    if (k == 7) { return "/projects/paper_plains/buildings/clinic.seabld"; }
+    if (k == 8) { return "/projects/paper_plains/buildings/depot.seabld"; }
+    return "/projects/paper_plains/buildings/foundry.seabld";
+}
+
+//# Lazily load, plan, and bake one runtime .seabld recipe into asset_mgr_t (0-leak cached by stable name!).
+bool pp4_seabld_ensure(pp4_seabld_cache_t *sc, asset_mgr_t *am, u32 idx)
+{
+    if (!sc || !am || idx >= PP4_SEABLD_COUNT)
+    {
+        return false;
+    }
+    if (sc->loaded[idx] != 0 && sc->layouts[idx] != 0 && sc->shell_mh[idx] != 0)
+    {
+        return true;
+    }
+    sea::bld_recipe_t *rec = (sea::bld_recipe_t *)c::calloc(1, sizeof(sea::bld_recipe_t));
+    sea::bld_layout_t *lay = (sea::bld_layout_t *)c::calloc(1, sizeof(sea::bld_layout_t));
+    if (!rec || !lay)
+    {
+        if (rec) { c::free((u8 *)rec); }
+        if (lay) { c::free((u8 *)lay); }
+        return false;
+    }
+    u8 pbuf[160];
+    u8 *rpath = resolve_vfs_path(pp4_seabld_path(idx), &pbuf[0], 160);
+    bool ok = sea::bld_load_fpfs(rpath, rec);
+    if (!ok)
+    {
+        sea::bld_preset_make(rec, idx);
+        ok = true;
+    }
+    u8 lot_tag[16];
+    c::snprintf(&lot_tag[0], 16, "SB%u", (u64)idx);
+    if (ok)
+    {
+        ok = sea::bld_plan(rec, lay, PP4_SEED + idx * 131, &lot_tag[0]);
+    }
+    c::free((u8 *)rec);
+    if (!ok)
+    {
+        c::free((u8 *)lay);
+        return false;
+    }
+
+    u8 pref[24];
+    u8 nm_s[48];
+    u8 nm_r[48];
+    u8 nm_t[48];
+    c::snprintf(&pref[0], 24, "sb%u", (u64)idx);
+    c::snprintf(&nm_s[0], 48, "%s_shell", &pref[0]);
+    c::snprintf(&nm_r[0], 48, "%s_roof",  &pref[0]);
+    c::snprintf(&nm_t[0], 48, "%s_atlas", &pref[0]);
+
+    u64 sh_h = assets_id(am, &nm_s[0]);
+    u64 rf_h = assets_id(am, &nm_r[0]);
+    u64 at_h = assets_id(am, &nm_t[0]);
+    if (sh_h == 0 || at_h == 0)
+    {
+        if (!sea::bld_bake_into_assets(lay, am, &pref[0], &sh_h, &rf_h, &at_h))
+        {
+            c::free((u8 *)lay);
+            return false;
+        }
+    }
+    sc->layouts[idx]  = (u64)lay;
+    sc->shell_mh[idx] = sh_h;
+    sc->roof_mh[idx]  = rf_h;
+    sc->atlas_th[idx] = at_h;
+    sc->loaded[idx]   = 1;
+    return true;
+}
+
+//# Free all heap-allocated bld_layout_t descriptors owned by pp4_seabld_cache_t (0 PMM leaks).
+void pp4_seabld_shutdown(pp4_seabld_cache_t *sc)
+{
+    if (!sc)
+    {
+        return;
+    }
+    for (u32 i = 0; i < PP4_SEABLD_COUNT; i++)
+    {
+        if (sc->layouts[i] != 0)
+        {
+            c::free((u8 *)sc->layouts[i]);
+            sc->layouts[i] = 0;
+        }
+        sc->shell_mh[i] = 0;
+        sc->roof_mh[i]  = 0;
+        sc->atlas_th[i] = 0;
+        sc->loaded[i]   = 0;
+    }
+}
+
 //# Bake and spawn a native .seabld recipe directly into sea::world_t (in-memory <2 ms, no external baker!).
 u64 pp4_spawn_seabld_building(sea::world_t *w, asset_mgr_t *am, u8 *seabld_path,
                               vec3_f32_t origin, f32 yaw = 0.0f)
@@ -158,28 +279,49 @@ u64 pp4_spawn_seabld_building(sea::world_t *w, asset_mgr_t *am, u8 *seabld_path,
         return 0;
     }
     u64 root_h = 0;
-    if (sea::bld_load_fpfs(seabld_path, rec) && sea::bld_plan(rec, lay, "SEABLD", 19980614))
+    if (sea::bld_load_fpfs(seabld_path, rec) && sea::bld_plan(rec, lay, PP4_SEED, "SEABLD"))
     {
-        root_h = sea::bld_spawn_into_world(w, am, lay, origin, yaw);
+        root_h = sea::bld_spawn_into_world(lay, w, am, "SEABLD", origin, yaw);
     }
     c::free((u8 *)lay);
     c::free((u8 *)rec);
     return root_h;
 }
 
+//# Transform any lot-local (lx, ly, lz) into global world coordinates for all 4 rotations q = 0..3.
+vec3_f32_t pp4_local_to_global(pp4_lot_t *l, f32 lx, f32 ly, f32 lz)
+{
+    u8  qr = (u8)(l->q & 3);
+    f32 cy = (qr == 0) ? 1.0f : ((qr == 2) ? -1.0f : 0.0f);
+    f32 sy = (qr == 1) ? 1.0f : ((qr == 3) ? -1.0f : 0.0f);
+    return vec3_f32(l->origin.x + cy * lx + sy * lz,
+                    l->origin.y + ly,
+                    l->origin.z - sy * lx + cy * lz);
+}
+
+//# Transform global XZ position gpos into lot-local (lx, lz) for all 4 rotations q = 0..3.
+void pp4_global_to_local(pp4_lot_t *l, vec3_f32_t gpos, f32 *out_lx, f32 *out_lz)
+{
+    u8  qr = (u8)(l->q & 3);
+    f32 cy = (qr == 0) ? 1.0f : ((qr == 2) ? -1.0f : 0.0f);
+    f32 sy = (qr == 1) ? 1.0f : ((qr == 3) ? -1.0f : 0.0f);
+    f32 dx = gpos.x - l->origin.x;
+    f32 dz = gpos.z - l->origin.z;
+    *out_lx = cy * dx - sy * dz;
+    *out_lz = sy * dx + cy * dz;
+}
+
 //# Transform a lot-local record position into global world coordinates.
 vec3_f32_t pp4_global(pp4_lot_t *l, pp4_record_t *r)
 {
-    f32 s = (l->q == 2) ? -1.0f : 1.0f;
-    return vec3_f32(l->origin.x + s * r->x, l->origin.y + r->y, l->origin.z + s * r->z);
+    return pp4_local_to_global(l, r->x, r->y, r->z);
 }
 
 //# Compute the global XZ center of a lot footprint (including deep layouts with z_min < 0).
 vec3_f32_t pp4_lot_center(pp4_lot_t *l)
 {
-    f32 s    = (l->q == 2) ? -1.0f : 1.0f;
     f32 zmid = (l->z_min + 10.0f) * 0.5f;
-    return vec3_f32(l->origin.x + s * 7.0f, l->origin.y, l->origin.z + s * zmid);
+    return pp4_local_to_global(l, 7.0f, 0.0f, zmid);
 }
 
 //# Read the persisted partial-take bitmask for (cx, cz, id) under key PP4_TAKEN (0x5034544B).
@@ -193,14 +335,15 @@ u32 pp4_mask(pp_world_t *pw, pp4_lot_t *l, u32 id)
     return (u32)delta.val_i;
 }
 
-//# Return true if the player has a Crowbar (or Fire Axe) anywhere in Equip slots or Backpack grid.
+//# Return true if the player has a Crowbar OR Fire Axe anywhere in Equip slots or Backpack grid.
 bool pp4_has_crowbar(pp_survival_t *sv)
 {
     if (!sv)
     {
         return false;
     }
-    return (sea::kit_inv_count_all(&sv->inv, PP_ITEM_CROWBAR) > 0);
+    return (sea::kit_inv_count_all(&sv->inv, PP_ITEM_CROWBAR) > 0 ||
+            sea::kit_inv_count_all(&sv->inv, PP_ITEM_FIRE_AXE) > 0);
 }
 
 //# Find the live dynamic door slot matching (active, cx, cz, door_id) strictly in slots 2..PP_MAX_DOORS-1.
@@ -246,9 +389,9 @@ bool pp4_lot_is_occupied_ex(pp4_lot_t *l, vec3_f32_t gpos)
     {
         return false;
     }
-    f32 s  = (l->q == 2) ? -1.0f : 1.0f;
-    f32 lx = (gpos.x - l->origin.x) * s;
-    f32 lz = (gpos.z - l->origin.z) * s;
+    f32 lx = 0.0f;
+    f32 lz = 0.0f;
+    pp4_global_to_local(l, gpos, &lx, &lz);
     return (lx >= -0.75f && lx <= 14.75f && lz >= (l->z_min - 0.75f) && lz <= 10.75f);
 }
 
@@ -269,9 +412,9 @@ bool pp4_player_on_stairs_ex(pp4_lot_t *l, vec3_f32_t gpos)
     {
         return false;
     }
-    f32 s  = (l->q == 2) ? -1.0f : 1.0f;
-    f32 lx = (gpos.x - l->origin.x) * s;
-    f32 lz = (gpos.z - l->origin.z) * s;
+    f32 lx = 0.0f;
+    f32 lz = 0.0f;
+    pp4_global_to_local(l, gpos, &lx, &lz);
     if (lx < -1.0f || lx > 15.0f || lz < (l->z_min - 1.0f) || lz > 11.5f)
     {
         return false;
@@ -374,10 +517,125 @@ void pp4_release_lot(pp4_t *t, pp_world_t *pw, sea::world_t *w, sea::chunk_slot_
     pp4_release_lot_ex(t, pw, w, slot, l, &t->live[l->first], l->count);
 }
 
-//# Transactionally take item `which` (0 or 1) from loot record `index` in explicit lot `l`. Returns item ID or 0.
-u32 pp4_take_ex(pp4_t *t, pp_world_t *pw, sea::world_t *w, pp_survival_t *sv,
-                pp4_lot_t *l, u64 *live_arr, u32 live_cap, u32 index, u32 which)
+//# Return human-readable container name for a pp4 furniture support model ID.
+u8 *pp4_support_container_name(u32 model_id)
 {
+    if (model_id == 3)  { return "Fridge"; }
+    if (model_id == 4)  { return "Kitchen Counter"; }
+    if (model_id == 5)  { return "Stove"; }
+    if (model_id == 6)  { return "Dining Table"; }
+    if (model_id == 8)  { return "Kitchen Island"; }
+    if (model_id == 9)  { return "TV Console"; }
+    if (model_id == 10) { return "Sofa"; }
+    if (model_id == 11) { return "Coffee Table"; }
+    if (model_id == 13) { return "Bookshelf"; }
+    if (model_id == 14) { return "Moving Boxes"; }
+    if (model_id == 17) { return "Bath Vanity"; }
+    if (model_id == 20) { return "Nightstand"; }
+    if (model_id == 21) { return "Desk"; }
+    if (model_id == 22) { return "Bedroom Dresser"; }
+    if (model_id == 47) { return "Cooler Chest"; }
+    if (model_id == 48) { return "Store Shelf"; }
+    if (model_id == 49) { return "Filing Cabinet"; }
+    if (model_id == 50) { return "Storage Lockers"; }
+    if (model_id == 64) { return "Cash Register"; }
+    if (model_id == 66) { return "Map Table"; }
+    if (model_id == 67) { return "Tackle Shelf"; }
+    if (model_id == 68) { return "Diner Booth"; }
+    if (model_id == 69) { return "Laundry Machine"; }
+    return "Container";
+}
+
+//# Resolve the effective item ID for loot record `r` slot `which` (0 or 1).
+//# Curated East Juniper lots (variant_seed == 0) preserve exact records.bin items; procedural plots diversify!
+u32 pp4_effective_item(pp4_lot_t *l, pp4_record_t *r, u32 which)
+{
+    if (!r || which > 1)
+    {
+        return 0;
+    }
+    u32 base = (which == 0) ? r->item0 : r->item1;
+    if (base == 0 || !l || l->variant_seed == 0)
+    {
+        return base;
+    }
+    /* Preserve signature weapons, packs & unique tools; diversify common supplies per procedural lot seed */
+    if (base == PP_ITEM_CROWBAR || base == PP_ITEM_FIRE_AXE || base == PP_ITEM_PISTOL ||
+        base == PP_ITEM_SHOTGUN || base == PP_ITEM_RIFLE || base == PP_ITEM_FLARE_GUN ||
+        base == PP_ITEM_DUFFEL || base == PP_ITEM_HIKING_PACK || base == PP_ITEM_HEADLAMP ||
+        base == PP_ITEM_JACKET || base == PP_ITEM_WORK_VEST || base == PP_ITEM_RES_COIL)
+    {
+        return base;
+    }
+    u32 h = (l->variant_seed ^ (r->id * 2654435761) ^ (which * 1013904223));
+    if ((h & 3) == 0)
+    {
+        return base;
+    }
+    if (base == PP_ITEM_CAN_FOOD || base == PP_ITEM_WATER || base == PP_ITEM_COFFEE)
+    {
+        u32 food_pool[4];
+        food_pool[0] = PP_ITEM_CAN_FOOD;
+        food_pool[1] = PP_ITEM_WATER;
+        food_pool[2] = PP_ITEM_COFFEE;
+        food_pool[3] = PP_ITEM_BANDAGE;
+        return food_pool[(h >> 2) & 3];
+    }
+    if (base == PP_ITEM_CLOTH || base == PP_ITEM_BANDAGE || base == PP_ITEM_NAILS ||
+        base == PP_ITEM_PLANKS || base == PP_ITEM_PARTS || base == PP_ITEM_BATTERY)
+    {
+        u32 sup_pool[8];
+        sup_pool[0] = PP_ITEM_BANDAGE;
+        sup_pool[1] = PP_ITEM_CLOTH;
+        sup_pool[2] = PP_ITEM_BATTERY;
+        sup_pool[3] = PP_ITEM_NAILS;
+        sup_pool[4] = PP_ITEM_PARTS;
+        sup_pool[5] = PP_ITEM_FLARE;
+        sup_pool[6] = PP_ITEM_GUN_OIL;
+        sup_pool[7] = PP_ITEM_HOUSE_KEY;
+        return sup_pool[(h >> 2) & 7];
+    }
+    if (base == PP_ITEM_AMMO_9MM || base == PP_ITEM_AMMO_BUCK || base == PP_ITEM_AMMO_BIRD || base == PP_ITEM_AMMO_SLUG)
+    {
+        u32 am_pool[4];
+        am_pool[0] = PP_ITEM_AMMO_9MM;
+        am_pool[1] = PP_ITEM_AMMO_BUCK;
+        am_pool[2] = PP_ITEM_AMMO_BIRD;
+        am_pool[3] = PP_ITEM_AMMO_SLUG;
+        return am_pool[(h >> 2) & 3];
+    }
+    return base;
+}
+
+//# Count remaining unlooted items hosted inside furniture record `support_idx` of lot `l`.
+u32 pp4_support_unlooted_count(pp4_t *t, pp_world_t *pw, pp4_lot_t *l, u32 support_idx)
+{
+    if (!t || !t->records || !pw || !l)
+    {
+        return 0;
+    }
+    u32 rem = 0;
+    for (u32 j = 0; j < l->count; j++)
+    {
+        pp4_record_t *r = &t->records[l->first + j];
+        if (r->kind != 5 || r->support != support_idx)
+        {
+            continue;
+        }
+        u32 mask = pp4_mask(pw, l, r->id);
+        if (r->item0 != 0 && (mask & 1) == 0) { rem++; }
+        if (r->item1 != 0 && (mask & 2) == 0) { rem++; }
+    }
+    return rem;
+}
+
+//# Transactionally take item `which` (0 or 1) from loot record `index` in explicit lot `l`. Returns item ID or 0.
+//# When drop_overflow is true and pack is full, drops the item physically on the floor instead of losing/blocking it!
+u32 pp4_take_ex(pp4_t *t, pp_world_t *pw, sea::world_t *w, pp_survival_t *sv,
+                pp4_lot_t *l, u64 *live_arr, u32 live_cap, u32 index, u32 which,
+                bool drop_overflow = false, bool *out_dropped = (bool *)(0))
+{
+    if (out_dropped) { *out_dropped = false; }
     if (!t || !t->records || !pw || !sv || !w || !l || index >= l->count || which > 1)
     {
         return 0;
@@ -394,7 +652,7 @@ u32 pp4_take_ex(pp4_t *t, pp_world_t *pw, sea::world_t *w, pp_survival_t *sv,
     }
     u32 mask = pp4_mask(pw, l, r->id);
     u32 bit  = 1 << which;
-    u32 item = (which == 0) ? r->item0 : r->item1;
+    u32 item = pp4_effective_item(l, r, which);
     if (item == 0 || (mask & bit) != 0)
     {
         return 0;
@@ -407,20 +665,39 @@ u32 pp4_take_ex(pp4_t *t, pp_world_t *pw, sea::world_t *w, pp_survival_t *sv,
     {
         added = (sea::kit_inv_add(&sv->db, &next, item, 1, 100, 100) == 1);
     }
+    bool overflow_dropped = false;
     if (!added)
     {
-        sv->stat_pack_full++;
-        return 0;
+        if (!drop_overflow)
+        {
+            sv->stat_pack_full++;
+            return 0;
+        }
+        vec3_f32_t g = pp4_global(l, r);
+        sea::item_def_t *def = sea::item_db_find(&sv->db, item);
+        if (world_spawn_ground_drop(pw, w, item, 1, 100, g, def ? &def->name[0] : (u8 *)(0)) < 0)
+        {
+            sv->stat_pack_full++;
+            return 0;
+        }
+        overflow_dropped = true;
     }
     u32 new_mask = mask | bit;
     if (!sea::delta_store_set(&pw->cm.deltas, l->cx, l->cz, r->id, PP4_TAKEN, (i64)new_mask, 0.0f, 1))
     {
         return 0;
     }
-    c::memcpy((u8 *)&sv->inv, (u8 *)&next, sizeof(sea::kit_inv_t));
-    if (item == PP_ITEM_FLASHLIGHT || item == PP_ITEM_HEADLAMP)
+    if (!overflow_dropped)
     {
-        sv->flashlight_bat = max_f32(sv->flashlight_bat, 100.0f);
+        c::memcpy((u8 *)&sv->inv, (u8 *)&next, sizeof(sea::kit_inv_t));
+        if (item == PP_ITEM_FLASHLIGHT || item == PP_ITEM_HEADLAMP)
+        {
+            sv->flashlight_bat = max_f32(sv->flashlight_bat, 100.0f);
+        }
+    }
+    if (out_dropped)
+    {
+        *out_dropped = overflow_dropped;
     }
     u32 full_mask = (r->item1 != 0) ? 3 : 1;
     if ((new_mask & full_mask) == full_mask && live_arr && index < live_cap)
@@ -430,6 +707,20 @@ u32 pp4_take_ex(pp4_t *t, pp_world_t *pw, sea::world_t *w, pp_survival_t *sv,
             sea::despawn(w, live_arr[index]);
         }
         live_arr[index] = 0;
+    }
+    /* Dim support container's golden glint as soon as all items inside it have been collected */
+    if (live_arr && r->support < l->count && r->support < live_cap &&
+        live_arr[r->support] != 0 && sea::entity_valid(w, live_arr[r->support]))
+    {
+        if (pp4_support_unlooted_count(t, pw, l, r->support) == 0)
+        {
+            sea::entity_t *se = sea::entity_get(w, live_arr[r->support]);
+            if (se)
+            {
+                sea::entity_set_emissive(se, 0.0f, 0.0f, 0.0f, 0.0f);
+                se->color = 0xFF96948E;
+            }
+        }
     }
     return item;
 }
@@ -445,15 +736,70 @@ u32 pp4_take(pp4_t *t, pp_world_t *pw, sea::world_t *w, pp_survival_t *sv, u32 l
     return pp4_take_ex(t, pw, w, sv, l, &t->live[l->first], l->count, index, which);
 }
 
+//# Spawn a centered invisible SEA_VOL_INTERIOR | SEA_VOL_SKY_COVER entity tracked inside `slot`.
+void _pp4_spawn_lot_interior_vol(pp_world_t *pw, sea::world_t *w, sea::chunk_slot_t *slot, pp4_lot_t *l, f32 bh)
+{
+    if (!pw || !w || !slot || !l)
+    {
+        return;
+    }
+    vec3_f32_t ctr = pp4_lot_center(l);
+    ctr.y = l->origin.y + bh * 0.5f;
+    vec3_f32_t lp = sea::chunks_global_to_local(&pw->cm, ctr);
+    u64 vh = sea::spawn_asset(w, 0, 0, lp, vec3_f32(0.0f, 0.0f, 0.0f),
+                              vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+    if (vh == 0)
+    {
+        return;
+    }
+    if (!sea::chunk_track_entity(slot, vh))
+    {
+        sea::despawn(w, vh);
+        return;
+    }
+    sea::entity_t *ve = sea::entity_get(w, vh);
+    if (ve)
+    {
+        ve->visible = 0;
+        ve->flags   = ve->flags | SEA_ENT_TRANSIENT;
+    }
+    bool swp   = ((l->q & 1) != 0);
+    f32  depth = 10.0f - l->z_min;
+    f32  hx    = swp ? (depth * 0.5f) : 7.0f;
+    f32  hz    = swp ? 7.0f : (depth * 0.5f);
+    sea::vol_comp_t *vc = sea::world_attach_volume(w, vh);
+    if (vc)
+    {
+        vc->kind_mask    = SEA_VOL_INTERIOR | SEA_VOL_SKY_COVER;
+        vc->shape        = SEA_VOL_SHAPE_BOX;
+        vc->half_extents = vec3_f32(hx, bh * 0.5f + 0.35f, hz);
+        vc->priority     = 12;
+        sea::_copy_str_n(&vc->tag[0], 32, "pp4_lot");
+    }
+    sea::surface_comp_t *sc = sea::world_attach_surface(w, vh);
+    if (sc)
+    {
+        sc->surface_kind = SEA_SURF_WOOD;
+        sc->half_extents = vec3_f32(hx, bh * 0.5f + 0.35f, hz);
+        sc->priority     = 12;
+        sc->friction     = 1.0f;
+        sea::_copy_str_n(&sc->footstep_group[0], 24, "wood");
+    }
+}
+
 //# Spawn one pass (1=shell/roof, 2=colliders, 3=furniture, 4=doors, 5=drops) for explicit lot `l` into `slot`.
-//# When max_disk_loads > 0, yields cleanly (*out_more = true) after loading that many uncached GLBs from disk.
+//# When max_disk_loads == 0xFFFFFFFF, allows 0 uncached disk loads; >0 yields after that many uncached GLB reads.
 bool pp4_spawn_pass_ex(pp4_t *t, pp_world_t *pw, sea::world_t *w, asset_mgr_t *am,
                        sea::chunk_slot_t *slot, pp4_lot_t *l, u64 *live_arr, u32 live_cap, u32 pass,
-                       u32 max_disk_loads = 0, bool *out_more = (bool *)(0))
+                       u32 max_disk_loads = 0, bool *out_more = (bool *)(0), u32 *out_disk_used = (u32 *)(0))
 {
     if (out_more)
     {
         *out_more = false;
+    }
+    if (out_disk_used)
+    {
+        *out_disk_used = 0;
     }
     if (!t || !t->records || !pw || !w || !am || !slot || !l || !live_arr || pass < 1 || pass > 5)
     {
@@ -465,6 +811,26 @@ bool pp4_spawn_pass_ex(pp4_t *t, pp_world_t *pw, sea::world_t *w, asset_mgr_t *a
     }
     u32 disk_loads = 0;
     u32 count = (l->count < live_cap) ? l->count : live_cap;
+    u32 lot_tint = (l->tint_col != 0) ? l->tint_col : 0xFFFFFFFF;
+    /* Precompute furniture support loot flags in a single O(count) pass (eliminates O(count^2) pass-3 scans!) */
+    u8 sup_has_loot[256];
+    if (pass == 3)
+    {
+        c::memset(&sup_has_loot[0], 0, 256);
+        for (u32 sj = 0; sj < l->count; sj++)
+        {
+            pp4_record_t *sr = &t->records[l->first + sj];
+            if (sr->kind == 5 && sr->model_id == 0 && sr->support < 256)
+            {
+                u32 swant = (sr->item1 != 0) ? 3 : 1;
+                if ((pp4_mask(pw, l, sr->id) & swant) != swant)
+                {
+                    sup_has_loot[sr->support] = 1;
+                }
+            }
+        }
+    }
+
     for (u32 j = 0; j < count; j++)
     {
         u32 i = l->first + j;
@@ -486,26 +852,36 @@ bool pp4_spawn_pass_ex(pp4_t *t, pp_world_t *pw, sea::world_t *w, asset_mgr_t *a
                 continue;
             }
         }
+        /* Seeded furniture skip on ransacked procedural lots (never skip loot-bearing containers!) */
+        if (pass == 3 && l->ransacked != 0 && l->variant_seed != 0 &&
+            (r->model_id == 7 || r->model_id == 12 || r->model_id == 15 || r->model_id == 23))
+        {
+            bool has_l = (j < 256) ? (sup_has_loot[j] != 0) : (pp4_support_unlooted_count(t, pw, l, j) > 0);
+            if (!has_l && (((l->variant_seed ^ j) & 1) != 0))
+            {
+                continue;
+            }
+        }
+
         vec3_f32_t g   = pp4_global(l, r);
         vec3_f32_t p   = sea::chunks_global_to_local(&pw->cm, g);
         f32        yaw = (f32)((l->q + r->q) & 3) * HALF_PI_F32;
         u64        eh  = 0;
         if (pass == 4)
         {
-            vec3_f32_t hinge = g;
-            f32 dir = (l->q == 2) ? -1.0f : 1.0f;
-            if (r->q == 0)
-            {
-                hinge.x = hinge.x - 0.575f * dir;
-            }
-            else
-            {
-                hinge.z = hinge.z + 0.575f * dir;
-            }
+            /* Exact 4-way rotated door hinge (handles q = 0, 1, 2, 3 cleanly!) */
+            f32 hx_off = (r->q == 0) ? -0.575f : 0.0f;
+            f32 hz_off = (r->q == 0) ? 0.0f : 0.575f;
+            vec3_f32_t hinge = pp4_local_to_global(l, r->x + hx_off, r->y, r->z + hz_off);
             g.y = g.y + 1.05f;
             u8   kind      = ((r->flags & 1) != 0) ? PP_DOOR_KIND_ENTRY : PP_DOOR_KIND_INTERIOR;
             u8   lock      = ((r->flags & 2) != 0) ? PP_DOOR_LOCK_PRY   : PP_DOOR_LOCK_NONE;
             bool open_init = ((r->flags & 4) != 0);
+            if (l->ransacked != 0 && ((r->flags & 1) != 0))
+            {
+                lock      = PP_DOOR_LOCK_NONE;
+                open_init = true;
+            }
             i32 di = _ppw_register_door(pw, w, slot, -1, l->cx, l->cz, r->id, kind,
                                         hinge, g, yaw, 1.48f, vec3_f32(1.04f, 0.98f, 1.0f),
                                         lock, false, open_init);
@@ -523,18 +899,30 @@ bool pp4_spawn_pass_ex(pp4_t *t, pp_world_t *pw, sea::world_t *w, asset_mgr_t *a
         else
         {
             u32 m = r->model_id;
+            /* Wire unused pp4 colorways (quick_mart_brick, video_club_cream, depot_slate) when alt_colorway != 0 */
+            if (pass == 1 && l->alt_colorway != 0)
+            {
+                if (m == 52)      { m = 90; }
+                else if (m == 53) { m = 91; }
+                else if (m == 54) { m = 92; }
+                else if (m == 55) { m = 93; }
+                else if (m == 60) { m = 94; }
+                else if (m == 61) { m = 95; }
+            }
             if (!t->models[m])
             {
-                u8 mname[24];
-                c::snprintf(&mname[0], 24, "pp4_%u", (u64)m);
-                t->models[m] = assets_id(am, &mname[0]);
+                t->models[m] = pp4_find_cached_model(am, m);
                 if (!t->models[m])
                 {
-                    if (max_disk_loads > 0 && disk_loads >= max_disk_loads)
+                    if (max_disk_loads == 0xFFFFFFFF || (max_disk_loads > 0 && disk_loads >= max_disk_loads))
                     {
                         if (out_more)
                         {
                             *out_more = true;
+                        }
+                        if (out_disk_used)
+                        {
+                            *out_disk_used = disk_loads;
                         }
                         return true;
                     }
@@ -546,8 +934,15 @@ bool pp4_spawn_pass_ex(pp4_t *t, pp_world_t *pw, sea::world_t *w, asset_mgr_t *a
             {
                 return false;
             }
-            eh = sea::spawn_asset(w, t->models[m], 0, p, vec3_f32(0.0f, yaw, 0.0f),
-                                  vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+            vec3_f32_t scl = (pass == 5) ? vec3_f32(1.55f, 1.55f, 1.55f) : vec3_f32(1.0f, 1.0f, 1.0f);
+            u32 col = (pass == 1) ? lot_tint : 0xFFFFFFFF;
+            f32 use_yaw = yaw;
+            if (pass == 3 && l->variant_seed != 0 && (m == 7 || m == 14 || m == 12))
+            {
+                u32 jh = (l->variant_seed ^ (j * 2654435761));
+                use_yaw = yaw + (((f32)(jh & 31) / 31.0f) * 2.0f - 1.0f) * 0.24f;
+            }
+            eh = sea::spawn_asset(w, t->models[m], 0, p, vec3_f32(0.0f, use_yaw, 0.0f), scl, col);
         }
         if (!eh)
         {
@@ -560,17 +955,315 @@ bool pp4_spawn_pass_ex(pp4_t *t, pp_world_t *pw, sea::world_t *w, asset_mgr_t *a
         }
         live_arr[j] = eh;
         sea::entity_t *e = sea::entity_get(w, eh);
+        if (pass == 5 && e)
+        {
+            /* Visible golden rim glint on all loose pp4 pickups! */
+            sea::entity_set_emissive(e, 1.0f, 0.90f, 0.54f, 0.68f);
+        }
         if (e && (pass == 2 || pass == 3))
         {
-            bool swap = (r->q & 1) != 0;
+            /* Full 4-way AABB extent swap for rotated lots & rotated furniture */
+            bool swap = (((l->q + r->q) & 1) != 0);
             f32  ex   = swap ? r->d : r->w;
             f32  ez   = swap ? r->w : r->d;
             sea::entity_set_collider(e, SEA_COL_AABB, vec3_f32(ex * 0.5f, r->h * 0.5f, ez * 0.5f));
             if (pass == 3)
             {
                 e->col_offset = vec3_f32(0.0f, r->h * 0.5f, 0.0f);
+                bool has_loot = (j < 256) ? (sup_has_loot[j] != 0) : (pp4_support_unlooted_count(t, pw, l, j) > 0);
+                if (has_loot)
+                {
+                    /* Subtle warm golden glint signals unsearched loot inside model_id==0 containers! */
+                    sea::entity_set_emissive(e, 1.0f, 0.88f, 0.45f, 0.30f);
+                }
+                else if (r->model_id == 14 || r->model_id == 7 || r->model_id == 11 ||
+                         r->model_id == 12 || r->model_id == 9)
+                {
+                    /* Register empty cardboard boxes, chairs, coffee tables, lamps & TVs as destructibles! */
+                    u8 dmat = (r->model_id == 14) ? PP_DEST_MAT_CARDBOARD
+                            : ((r->model_id == 12 || r->model_id == 9) ? PP_DEST_MAT_GLASS : PP_DEST_MAT_WOOD);
+                    u8 ddrp = (r->model_id == 14) ? 1 : ((dmat == PP_DEST_MAT_GLASS) ? 3 : 0);
+                    f32 dhp = (r->model_id == 14 || r->model_id == 12) ? 12.0f : 18.0f;
+                    world_register_destructible(pw, w, slot, l->cx, l->cz, r->id ^ 0x44450000, eh,
+                                                dmat, ddrp, dhp, g, yaw, false, false);
+                }
             }
         }
+    }
+    /* Spawn lot interior/sky-cover volume exactly ONCE when pass 1 completes cleanly (zero duplicates!) */
+    if (pass == 1)
+    {
+        _pp4_spawn_lot_interior_vol(pw, w, slot, l, (l->has_stairs != 0) ? 6.4f : 3.4f);
+    }
+    if (out_disk_used)
+    {
+        *out_disk_used = disk_loads;
+    }
+    return true;
+}
+
+//# Flush (and optionally release) interactive doors belonging to a runtime .seabld procedural lot.
+void pp4_flush_seabld_doors(pp4_seabld_cache_t *sc, pp_world_t *pw, sea::world_t *w,
+                            pp4_lot_t *l, bool release_slots)
+{
+    if (!sc || !pw || !l || l->seabld_idx >= PP4_SEABLD_COUNT)
+    {
+        return;
+    }
+    sea::bld_layout_t *L = (sea::bld_layout_t *)sc->layouts[l->seabld_idx];
+    if (!L)
+    {
+        return;
+    }
+    for (u32 di = 0; di < L->door_count; di++)
+    {
+        u32 did = L->doors[di].id;
+        i32 sl  = pp4_find_door_slot(pw, l, did);
+        if (sl < 0)
+        {
+            continue;
+        }
+        pp_door_t *d = &pw->doors[sl];
+        _ppw_save_door_delta(pw, d);
+        if (release_slots)
+        {
+            if (w && d->lock_ent_h != 0 && sea::entity_valid(w, d->lock_ent_h))
+            {
+                sea::despawn(w, d->lock_ent_h);
+            }
+            if (w && d->plank_ent_h != 0 && sea::entity_valid(w, d->plank_ent_h))
+            {
+                sea::despawn(w, d->plank_ent_h);
+            }
+            d->lock_ent_h  = 0;
+            d->plank_ent_h = 0;
+            d->ent_h       = 0;
+            d->active      = 0;
+        }
+    }
+}
+
+//# Stream one detail pass (1..5) for a native runtime .seabld recipe building (collision, doors, furniture & loot!).
+bool pp4_spawn_seabld_pass(pp4_seabld_cache_t *sc, pp_world_t *pw, sea::world_t *w, asset_mgr_t *am,
+                           sea::chunk_slot_t *slot, pp4_lot_t *l, u32 pass)
+{
+    if (!sc || !pw || !w || !am || !slot || !l || l->seabld_idx >= PP4_SEABLD_COUNT)
+    {
+        return false;
+    }
+    if (!pp4_seabld_ensure(sc, am, l->seabld_idx))
+    {
+        return false;
+    }
+    sea::bld_layout_t *L = (sea::bld_layout_t *)sc->layouts[l->seabld_idx];
+    if (!L)
+    {
+        return false;
+    }
+    pp_assets_t *pa = pw->assets;
+    u32 tint  = (l->tint_col != 0) ? l->tint_col : 0xFFFFFFFF;
+    f32 lyaw  = (f32)(l->q & 3) * HALF_PI_F32;
+    bool swp  = ((l->q & 1) != 0);
+
+    if (pass == 1)
+    {
+        vec3_f32_t lp = sea::chunks_global_to_local(&pw->cm, l->origin);
+        u64 sh = sea::spawn_asset(w, sc->shell_mh[l->seabld_idx], sc->atlas_th[l->seabld_idx],
+                                  lp, vec3_f32(0.0f, lyaw, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), tint);
+        if (sh != 0 && !sea::chunk_track_entity(slot, sh)) { sea::despawn(w, sh); }
+        if (sc->roof_mh[l->seabld_idx] != 0)
+        {
+            u64 rh = sea::spawn_asset(w, sc->roof_mh[l->seabld_idx], sc->atlas_th[l->seabld_idx],
+                                      lp, vec3_f32(0.0f, lyaw, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), tint);
+            if (rh != 0 && !sea::chunk_track_entity(slot, rh)) { sea::despawn(w, rh); }
+        }
+        _pp4_spawn_lot_interior_vol(pw, w, slot, l, (f32)L->level_count * 3.1f + 0.4f);
+        return true;
+    }
+
+    if (pass == 2)
+    {
+        for (u32 bi = 0; bi < L->block_count; bi++)
+        {
+            sea::bld_block_t *b = &L->blocks[bi];
+            if (b->solid == 0)
+            {
+                continue;
+            }
+            vec3_f32_t g  = pp4_local_to_global(l, b->x, b->y, b->z);
+            vec3_f32_t lp = sea::chunks_global_to_local(&pw->cm, g);
+            u64 eh = sea::spawn(w, 0, 0, lp, vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+            if (eh == 0)
+            {
+                continue;
+            }
+            if (!sea::chunk_track_entity(slot, eh))
+            {
+                sea::despawn(w, eh);
+                continue;
+            }
+            sea::entity_t *e = sea::entity_get(w, eh);
+            if (e)
+            {
+                f32 ex = swp ? b->d : b->w;
+                f32 ez = swp ? b->w : b->d;
+                sea::entity_set_collider(e, SEA_COL_AABB, vec3_f32(ex * 0.5f, b->h * 0.5f, ez * 0.5f));
+            }
+        }
+        return true;
+    }
+
+    if (pass == 3 && pa)
+    {
+        /* Furnish each planned .seabld room with matching preloaded V3/V2 props & destructibles! */
+        u32 seed = (l->variant_seed != 0) ? l->variant_seed : 0x5B1D0001;
+        for (u32 fi = 0; fi < L->level_count && fi < SEA_BLD_MAX_LEVELS; fi++)
+        {
+            f32 fy = (f32)fi * 3.1f;
+            for (u32 ri = 0; ri < L->room_count[fi] && ri < SEA_BLD_MAX_ROOMS; ri++)
+            {
+                sea::bld_room_t *rm = &L->rooms[fi][ri];
+                if (rm->w < 3 || rm->d < 3)
+                {
+                    continue;
+                }
+                if (c::strcmp(&rm->type[0], "hall") == 0 || c::strcmp(&rm->type[0], "stairs") == 0 ||
+                    c::strcmp(&rm->type[0], "landing") == 0)
+                {
+                    continue;
+                }
+                f32 cx_r = (f32)rm->x + (f32)rm->w * 0.5f;
+                f32 cz_r = (f32)rm->z + (f32)rm->d * 0.5f;
+                u64 pmh  = pa->m_loot_crate;
+                u8  dmat = PP_DEST_MAT_WOOD;
+                bool brk = false;
+                if (c::strcmp(&rm->type[0], "kitchen") == 0)
+                {
+                    pmh = (pa->m_v3_dining_table != 0) ? pa->m_v3_dining_table : pa->m_table;
+                }
+                else if (c::strcmp(&rm->type[0], "lounge") == 0)
+                {
+                    pmh = (pa->m_prop_sofa_v2 != 0) ? pa->m_prop_sofa_v2 : pa->m_sofa;
+                }
+                else if (c::strcmp(&rm->type[0], "bedroom") == 0)
+                {
+                    pmh = (pa->m_v3_bed != 0) ? pa->m_v3_bed : pa->m_bed;
+                }
+                else if (c::strcmp(&rm->type[0], "bath") == 0)
+                {
+                    pmh = (pa->m_v3_toilet != 0) ? pa->m_v3_toilet : pa->m_cube;
+                }
+                else if (c::strcmp(&rm->type[0], "shop") == 0 || c::strcmp(&rm->type[0], "deli") == 0 ||
+                         c::strcmp(&rm->type[0], "video_floor") == 0)
+                {
+                    pmh = (pa->m_loot_store_shelf != 0) ? pa->m_loot_store_shelf : pa->m_loot_crate;
+                }
+                else if (c::strcmp(&rm->type[0], "office") == 0 || c::strcmp(&rm->type[0], "exam") == 0 ||
+                         c::strcmp(&rm->type[0], "clinic_lobby") == 0)
+                {
+                    pmh = (pa->m_v3_grad_desk != 0) ? pa->m_v3_grad_desk : pa->m_table;
+                }
+                else
+                {
+                    pmh  = (pa->m_loot_moving_boxes != 0) ? pa->m_loot_moving_boxes : pa->m_loot_crate;
+                    dmat = PP_DEST_MAT_CARDBOARD;
+                    brk  = true;
+                }
+                if (pmh != 0)
+                {
+                    vec3_f32_t g  = pp4_local_to_global(l, cx_r, fy, cz_r);
+                    vec3_f32_t lp = sea::chunks_global_to_local(&pw->cm, g);
+                    u64 ph = _ppw_solid_prop(w, slot, pmh, 0, lp, vec3_f32(0.0f, lyaw, 0.0f),
+                                             vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+                    if (ph != 0 && brk)
+                    {
+                        world_register_destructible(pw, w, slot, l->cx, l->cz,
+                                                    0x5B000000 | ((seed + ri * 31) & 0xFFFFFF),
+                                                    ph, dmat, 1, 14.0f, g, lyaw, false, false);
+                    }
+                }
+                /* Add a breakable side moving-box or wooden crate in larger rooms */
+                if (rm->w >= 5 && rm->d >= 4 && ((seed + ri) & 1) == 0)
+                {
+                    u64 bm = ((seed ^ ri) & 2) != 0 ? pa->m_loot_crate : pa->m_loot_moving_boxes;
+                    if (bm != 0)
+                    {
+                        vec3_f32_t bg  = pp4_local_to_global(l, (f32)rm->x + 1.15f, fy, (f32)rm->z + 1.15f);
+                        vec3_f32_t blp = sea::chunks_global_to_local(&pw->cm, bg);
+                        u64 bh = _ppw_solid_prop(w, slot, bm, 0, blp, vec3_f32(0.0f, lyaw + 0.25f, 0.0f),
+                                                 vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+                        if (bh != 0)
+                        {
+                            world_register_destructible(pw, w, slot, l->cx, l->cz,
+                                                        0x5B420000 | ((seed + ri * 67) & 0xFFFF),
+                                                        bh, (bm == pa->m_loot_crate) ? PP_DEST_MAT_WOOD : PP_DEST_MAT_CARDBOARD,
+                                                        (u8)((seed + ri) % 3), 16.0f, bg, lyaw + 0.25f, false, false);
+                        }
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    if (pass == 4)
+    {
+        for (u32 di = 0; di < L->door_count; di++)
+        {
+            sea::bld_door_t *dr = &L->doors[di];
+            f32 hx_off = (dr->q == 0) ? -0.575f : 0.0f;
+            f32 hz_off = (dr->q == 0) ? 0.0f : 0.575f;
+            vec3_f32_t g     = pp4_local_to_global(l, dr->x, dr->y + 1.05f, dr->z);
+            vec3_f32_t hinge = pp4_local_to_global(l, dr->x + hx_off, dr->y, dr->z + hz_off);
+            f32 dyaw = (f32)((l->q + dr->q) & 3) * HALF_PI_F32;
+            u8  kind = (dr->outer != 0) ? PP_DOOR_KIND_ENTRY : PP_DOOR_KIND_INTERIOR;
+            u8  lock = (dr->outer != 0 && l->ransacked == 0 && ((l->variant_seed & 3) == 0))
+                     ? PP_DOOR_LOCK_PRY : PP_DOOR_LOCK_NONE;
+            bool open_init = (l->ransacked != 0 && dr->outer != 0);
+            i32 dr_idx = _ppw_register_door(pw, w, slot, -1, l->cx, l->cz, dr->id, kind,
+                                            hinge, g, dyaw, 1.48f, vec3_f32(1.04f, 0.98f, 1.0f),
+                                            lock, false, open_init);
+            if (dr_idx < 0)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    if (pass == 5)
+    {
+        /* Spawn 2-3 glowing physical 3D pickups across rooms (chunk-tracked so unload frees slots cleanly!) */
+        u32 seed = (l->variant_seed != 0) ? l->variant_seed : 0x5B1D0001;
+        u32 loot_items[8];
+        loot_items[0] = PP_ITEM_CAN_FOOD;
+        loot_items[1] = PP_ITEM_WATER;
+        loot_items[2] = PP_ITEM_BANDAGE;
+        loot_items[3] = PP_ITEM_BATTERY;
+        loot_items[4] = PP_ITEM_AMMO_9MM;
+        loot_items[5] = PP_ITEM_AMMO_BUCK;
+        loot_items[6] = PP_ITEM_FLARE;
+        loot_items[7] = PP_ITEM_PARTS;
+        u32 spawned = 0;
+        for (u32 ri = 0; ri < L->room_count[0] && spawned < 3; ri++)
+        {
+            sea::bld_room_t *rm = &L->rooms[0][ri];
+            if (rm->w < 3 || rm->d < 3 || c::strcmp(&rm->type[0], "hall") == 0)
+            {
+                continue;
+            }
+            u32 ih  = seed ^ (ri * 1103515245 + 12345);
+            u32 iid = loot_items[(ih >> 3) & 7];
+            f32 px  = (f32)rm->x + (f32)rm->w - 1.15f;
+            f32 pz  = (f32)rm->z + 1.15f;
+            vec3_f32_t pg = pp4_local_to_global(l, px, 0.08f, pz);
+            u32 did = 0x5B500000 | ((u32)(l->cx & 0xFF) << 12) | ((u32)(l->cz & 0xFF) << 4) | (spawned & 0xF);
+            _ppw_register_pickup(pw, w, (sea::interior_vol_t *)(0), l->cx, l->cz, did,
+                                 iid, 1, 100, pg, (f32)(ih & 7) * 0.5f, _ppw_default_item_label(iid), true,
+                                 slot, false);
+            spawned++;
+        }
+        return true;
     }
     return true;
 }
@@ -578,14 +1271,15 @@ bool pp4_spawn_pass_ex(pp4_t *t, pp_world_t *pw, sea::world_t *w, asset_mgr_t *a
 //# Spawn one pass (1=shell/roof, 2=colliders, 3=furniture, 4=doors, 5=drops) for `lot` into `slot`.
 bool pp4_spawn_pass(pp4_t *t, pp_world_t *pw, sea::world_t *w, asset_mgr_t *am,
                     sea::chunk_slot_t *slot, u32 lot, u32 pass,
-                    u32 max_disk_loads = 0, bool *out_more = (bool *)(0))
+                    u32 max_disk_loads = 0, bool *out_more = (bool *)(0), u32 *out_disk_used = (u32 *)(0))
 {
     if (!t || lot >= PP4_LOTS)
     {
         return false;
     }
     pp4_lot_t *l = &t->lots[lot];
-    return pp4_spawn_pass_ex(t, pw, w, am, slot, l, &t->live[l->first], l->count, pass, max_disk_loads, out_more);
+    return pp4_spawn_pass_ex(t, pw, w, am, slot, l, &t->live[l->first], l->count, pass,
+                             max_disk_loads, out_more, out_disk_used);
 }
 
 //# Build the version-and-seed-namespaced FPFS save path for Juniper County guest sessions.

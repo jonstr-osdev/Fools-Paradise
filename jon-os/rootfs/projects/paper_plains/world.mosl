@@ -52,14 +52,23 @@
 #define PP_MAX_FLYERS          6
 #define PP_MAX_DOORS           64
 #define PP_MAX_DEPLOYABLES     16
-#define PP_MAX_PICKUPS         32
-#define PP_MAX_VOLUME_ENTS     16
+#define PP_MAX_PICKUPS         256
+#define PP_MAX_VOLUME_ENTS     24
+#define PP_MAX_DESTRUCTIBLES   256
 #define PP_BMX_DELTA_KEY       0x424D5801
 #define PP_LOOT_DELTA_KEY      0x4C4F4F54
 #define PP_TOWER_DELTA_KEY     0x544F5752
 #define PP_DOOR_DELTA_KEY      0x444F4F52
 #define PP_PICKUP_DELTA_KEY    0x5050504B
+#define PP_DEST_DELTA_KEY      0x44455354
 #define PP_MAP_GRID_SZ         16
+
+/* Broad destructible material classes (drives hit SFX, shatter particles & ground drops) */
+#define PP_DEST_MAT_WOOD       0
+#define PP_DEST_MAT_GLASS      1
+#define PP_DEST_MAT_CARDBOARD  2
+#define PP_DEST_MAT_METAL      3
+#define PP_DEST_MAT_HAY        4
 
 /* Universal door styles & lock states */
 #define PP_DOOR_KIND_ENTRY     0
@@ -153,7 +162,7 @@ struct pp_world_note_t
 };
 
 #define PP_MAX_HOUSE_SCRAPS      16
-#define PP_MAX_PROC_PLOTS        16
+#define PP_MAX_PROC_PLOTS        32
 #define PP_SCRAP_CREEK_POEM_ID   0xC4EE0001
 
 /* V4 Biome pp4 building template indices (matching pp4/index.mosl lots 24..33) */
@@ -171,13 +180,58 @@ struct pp_world_note_t
 struct pp_proc_plot_t
 {
     u8         active;
-    u8         tpl_lot;   /* 0..23 template lot index in pp4 records.bin */
-    u8         q;         /* 0 (south-facing) or 2 (north-facing) */
+    u8         tpl_lot;      /* 0..33 pp4 template lot index OR 0..9 seabld recipe index */
+    u8         q;            /* 0..3 (0=S, 1=E, 2=N, 3=W) */
     u8         biome_id;
+    u8         alt_colorway; /* 1 = use unused brick/cream/slate pp4 alt shell+roof+facade */
+    u8         ransacked;    /* 1 = boarded/breached interior variation */
+    u8         is_seabld;    /* 1 = stream runtime buildings/*.seabld recipe natively */
+    u8         _pad;
     i32        cx;
     i32        cz;
-    u32        gen;       /* bumped on slot reuse so juniper_update refreshes cleanly */
-    vec3_f32_t origin;    /* global NW floor corner (terrain-leveled) */
+    u32        gen;          /* bumped on slot reuse so juniper_update refreshes cleanly */
+    u32        variant_seed; /* deterministic per-lot seed for interior/prop/loot variation */
+    u32        tint_col;     /* subtle exterior palette tint */
+    f32        z_min;        /* local Z min (0.0 or -4.0 for foundry) */
+    vec3_f32_t origin;       /* global NW floor corner (terrain-leveled) */
+};
+
+struct pp_destructible_t
+{
+    u8         active;
+    u8         broken;
+    u8         mat_kind;     /* PP_DEST_MAT_* */
+    u8         drop_kind;    /* 0=planks+nails, 1=cloth+nails, 2=pebbles+water, 3=glass/parts, 4=metal/parts, 5=food/cloth, 6=none */
+    u8         is_persistent;
+    u8         replace_win;  /* 1 = swap intact window for m_win_broken on shatter */
+    u8         _pad[2];
+    i32        chunk_cx;
+    i32        chunk_cz;
+    u32        delta_id;
+    f32        hp;
+    f32        max_hp;
+    f32        flash_timer;
+    f32        yaw;
+    vec3_f32_t world_pos;
+    u64        ent_h;
+    u64        broken_ent_h;
+};
+
+struct pp_chunk_bld_plan_t
+{
+    u8  has_bld;
+    u8  tpl_lot;
+    u8  q;
+    u8  alt_colorway;
+    u8  ransacked;
+    u8  is_seabld;
+    u8  pinned_mall;
+    u8  _pad;
+    u32 variant_seed;
+    u32 tint_col;
+    f32 bx;
+    f32 bz;
+    f32 z_min;
 };
 
 struct pp_house_scrap_t
@@ -199,12 +253,20 @@ struct pp_pickup_t
     u8         active;
     u8         taken;
     u8         is_dynamic;
+    u8         is_ground_drop;
     u8         cond_pct;
+    u8         loaded_ammo;
+    u8         loaded_grade;
+    u8         jammed;
+    u16        power_pct;
+    u16        _pad;
+    f32        y_lift;
     u32        item_id;
     u32        qty;
     i32        chunk_cx;
     i32        chunk_cz;
     u32        delta_id;
+    u32        drop_order;
     vec3_f32_t world_pos;
     f32        yaw;
     u64        ent_h;
@@ -242,12 +304,15 @@ struct pp_world_t
     sea::phys_world_t  pw;
     sea::water_sys_t   water;
     sea::nav_grid_t    nav;
+    sea::nav_grid_t    nav_back;
     vec3_f32_t         nav_center;
     bool               nav_ready;
     bool               nav_dirty;
     bool               nav_pending_dirty;
     bool               nav_rebuilding;
     u32                nav_rebuild_row;
+    bool               phys_dirty;
+    u32                last_loaded_chunks;
     pp_assets_t       *assets;
     u8                 gender; /* 0=Boy, 1=Girl (subtle bedroom poster/banner flavor) */
 
@@ -296,9 +361,14 @@ struct pp_world_t
     pp_pickup_t        pickups[PP_MAX_PICKUPS];
     u32                pickup_count;
 
-    /* Smashable wooden supply crates + live drifting cul-de-sac flyers */
+    /* Smashable wooden supply crates + broad chunk-persisted destructibles + live drifting flyers */
     pp_crate_t         crates[PP_MAX_CRATES];
     u32                crate_count;
+    pp_destructible_t  destructibles[PP_MAX_DESTRUCTIBLES];
+    u32                destructible_count;
+    u32                crates_smashed_count;
+    u32                drop_seq;
+    f32                glint_time;
     u64                flyer_ents[PP_MAX_FLYERS];
     vec3_f32_t         flyer_base[PP_MAX_FLYERS];
     f32                flyer_phase[PP_MAX_FLYERS];
@@ -559,11 +629,11 @@ u64 _ppw_resolve_pickup_visual(pp_assets_t *pa, u32 item_id, f32 yaw,
     {
         if (pa->m_drop_knife != 0 && pa->m_drop_knife != pa->m_vm_knife)
         {
-            *out_scl = vec3_f32(1.45f, 1.45f, 1.45f);
+            *out_scl = vec3_f32(1.75f, 1.75f, 1.75f);
             return pa->m_drop_knife;
         }
         *out_rot = vec3_f32(HALF_PI_F32, yaw, 0.0f);
-        *out_scl = vec3_f32(1.20f, 1.20f, 1.20f);
+        *out_scl = vec3_f32(1.45f, 1.45f, 1.45f);
         *out_col = 0xFFE6ECF4;
         return pa->m_vm_knife;
     }
@@ -571,11 +641,11 @@ u64 _ppw_resolve_pickup_visual(pp_assets_t *pa, u32 item_id, f32 yaw,
     {
         if (pa->m_drop_flashlight != 0 && pa->m_drop_flashlight != pa->m_vm_flash)
         {
-            *out_scl = vec3_f32(1.30f, 1.30f, 1.30f);
+            *out_scl = vec3_f32(1.60f, 1.60f, 1.60f);
             return pa->m_drop_flashlight;
         }
         *out_rot = vec3_f32(0.0f, yaw, HALF_PI_F32);
-        *out_scl = vec3_f32(1.25f, 1.25f, 1.25f);
+        *out_scl = vec3_f32(1.48f, 1.48f, 1.48f);
         *out_col = 0xFFFFE588;
         return pa->m_vm_flash;
     }
@@ -583,18 +653,18 @@ u64 _ppw_resolve_pickup_visual(pp_assets_t *pa, u32 item_id, f32 yaw,
     {
         if (pa->m_drop_crowbar != 0 && pa->m_drop_crowbar != pa->m_vm_crowbar)
         {
-            *out_scl = vec3_f32(1.15f, 1.15f, 1.15f);
+            *out_scl = vec3_f32(1.38f, 1.38f, 1.38f);
             return pa->m_drop_crowbar;
         }
         *out_rot = vec3_f32(HALF_PI_F32, yaw, 0.15f);
-        *out_scl = vec3_f32(1.15f, 1.15f, 1.15f);
+        *out_scl = vec3_f32(1.35f, 1.35f, 1.35f);
         *out_col = 0xFFD95848;
         return pa->m_vm_crowbar;
     }
     if (item_id == PP_ITEM_FLARE)
     {
         *out_rot = vec3_f32(0.0f, yaw, HALF_PI_F32);
-        *out_scl = vec3_f32(1.20f, 1.20f, 1.20f);
+        *out_scl = vec3_f32(1.50f, 1.50f, 1.50f);
         *out_col = 0xFFFF5242;
         return pa->m_vm_flare;
     }
@@ -602,67 +672,72 @@ u64 _ppw_resolve_pickup_visual(pp_assets_t *pa, u32 item_id, f32 yaw,
     {
         if (pa->m_drop_pistol != 0 && pa->m_drop_pistol != pa->m_vm_pistol)
         {
-            *out_scl = vec3_f32(1.30f, 1.30f, 1.30f);
+            *out_scl = vec3_f32(1.55f, 1.55f, 1.55f);
             return pa->m_drop_pistol;
         }
         *out_rot = vec3_f32(0.0f, yaw, HALF_PI_F32);
-        *out_scl = vec3_f32(1.15f, 1.15f, 1.15f);
+        *out_scl = vec3_f32(1.40f, 1.40f, 1.40f);
         return pa->m_vm_pistol;
     }
     if (item_id == PP_ITEM_SHOTGUN)
     {
         if (pa->m_drop_shotgun != 0 && pa->m_drop_shotgun != pa->m_vm_shotgun)
         {
-            *out_scl = vec3_f32(1.05f, 1.05f, 1.05f);
+            *out_scl = vec3_f32(1.22f, 1.22f, 1.22f);
             return pa->m_drop_shotgun;
         }
         *out_rot = vec3_f32(0.0f, yaw, HALF_PI_F32);
-        *out_scl = vec3_f32(1.10f, 1.10f, 1.10f);
+        *out_scl = vec3_f32(1.25f, 1.25f, 1.25f);
         return pa->m_vm_shotgun;
     }
     if (item_id == PP_ITEM_RIFLE && pa->m_drop_rifle != 0)
     {
-        *out_scl = vec3_f32(1.05f, 1.05f, 1.05f);
+        *out_scl = vec3_f32(1.22f, 1.22f, 1.22f);
         return pa->m_drop_rifle;
     }
     if (item_id == PP_ITEM_DUFFEL && pa->m_drop_duffel != 0)
     {
+        *out_scl = vec3_f32(1.18f, 1.18f, 1.18f);
         return pa->m_drop_duffel;
     }
     if (item_id == PP_ITEM_HIKING_PACK && pa->m_drop_hiking_pack != 0)
     {
+        *out_scl = vec3_f32(1.18f, 1.18f, 1.18f);
         return pa->m_drop_hiking_pack;
     }
     if (item_id == PP_ITEM_BANDAGE && pa->m_drop_medkit != 0 && pa->m_drop_medkit != pa->m_cube)
     {
-        *out_scl = vec3_f32(1.15f, 1.15f, 1.15f);
+        *out_scl = vec3_f32(1.45f, 1.45f, 1.45f);
         return pa->m_drop_medkit;
     }
     if ((item_id == PP_ITEM_BATTERY || item_id == PP_ITEM_AMMO_9MM || item_id == PP_ITEM_AMMO_BUCK ||
-         item_id == PP_ITEM_AMMO_SLUG || item_id == PP_ITEM_AMMO_RIFLE) &&
+         item_id == PP_ITEM_AMMO_SLUG || item_id == PP_ITEM_AMMO_RIFLE || item_id == PP_ITEM_AMMO_BIRD ||
+         item_id == PP_ITEM_AMMO_9MM_HV || item_id == PP_ITEM_AMMO_RIFLE_HV) &&
         pa->m_drop_ammo_box != 0 && pa->m_drop_ammo_box != pa->m_cube)
     {
-        *out_scl = vec3_f32(1.25f, 1.25f, 1.25f);
+        *out_scl = vec3_f32(1.50f, 1.50f, 1.50f);
         return pa->m_drop_ammo_box;
     }
     if (item_id == PP_ITEM_PADLOCK && pa->m_lock_padlock != 0)
     {
-        *out_scl = vec3_f32(1.35f, 1.35f, 1.35f);
+        *out_scl = vec3_f32(1.65f, 1.65f, 1.65f);
         *out_col = 0xFFF2C864;
         return pa->m_lock_padlock;
     }
     if (item_id == PP_ITEM_PLANKS && pa->m_plank_single != 0)
     {
         *out_rot = vec3_f32(0.15f, yaw, 0.35f);
-        *out_scl = vec3_f32(0.95f, 0.95f, 0.95f);
+        *out_scl = vec3_f32(1.12f, 1.12f, 1.12f);
         return pa->m_plank_single;
     }
-    *out_scl = vec3_f32(0.24f, 0.16f, 0.20f);
+    *out_scl = vec3_f32(0.32f, 0.22f, 0.28f);
     if (item_id == PP_ITEM_BANDAGE)      { *out_col = 0xFFF8F4EC; }
     else if (item_id == PP_ITEM_WATER)   { *out_col = 0xFF72C8EE; }
     else if (item_id == PP_ITEM_CAN_FOOD){ *out_col = 0xFFE68A48; }
     else if (item_id == PP_ITEM_BATTERY) { *out_col = 0xFFFFD84E; }
-    else                                 { *out_col = 0xFFD8D0BC; }
+    else if (item_id == PP_ITEM_NAILS || item_id == PP_ITEM_PARTS) { *out_col = 0xFFCBD4DE; }
+    else if (item_id == PP_ITEM_CLOTH)   { *out_col = 0xFFF2ECE0; }
+    else                                 { *out_col = 0xFFE8DCB8; }
     return pa->m_cube;
 }
 
@@ -681,14 +756,17 @@ void _ppw_spawn_pickup_ent(pp_world_t *pw, sea::world_t *w, sea::interior_vol_t 
         return;
     }
     vec3_f32_t lp = sea::chunks_global_to_local(&pw->cm, pk->world_pos);
+    /* Centered unit cube fallback needs +half_h lift so it rests flush on tabletops & floors */
+    pk->y_lift = (mh == pw->assets->m_cube) ? (scl.y * 0.50f) : 0.0f;
+    lp.y       = lp.y + pk->y_lift;
     pk->ent_h = sea::spawn_asset(w, mh, 0, lp, rot, scl, col);
     if (pk->ent_h != 0)
     {
         sea::entity_t *pe = sea::entity_get(w, pk->ent_h);
         if (pe)
         {
-            /* Subtle warm rim glint so physical pickups pop visually on dark tables/counters */
-            sea::entity_set_emissive(pe, 0.95f, 0.88f, 0.62f, 0.38f);
+            /* Warm diegetic rim glint so loose pickups stand out clearly in PSX-Flat & all tiers */
+            sea::entity_set_emissive(pe, 1.0f, 0.90f, 0.56f, 0.62f);
         }
         if (vol)
         {
@@ -697,21 +775,41 @@ void _ppw_spawn_pickup_ent(pp_world_t *pw, sea::world_t *w, sea::interior_vol_t 
     }
 }
 
+//# Return true if chunk (cx, cz) is currently active in pw->cm.
+bool world_chunk_is_loaded(pp_world_t *pw, i32 cx, i32 cz)
+{
+    if (!pw || !pw->cm.slots)
+    {
+        return false;
+    }
+    for (u32 i = 0; i < pw->cm.slot_cap; i++)
+    {
+        if (pw->cm.slots[i].active != 0 && pw->cm.slots[i].cx == cx && pw->cm.slots[i].cz == cz)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 i32 _ppw_register_pickup(pp_world_t *pw, sea::world_t *w, sea::interior_vol_t *vol,
                          i32 cx, i32 cz, u32 delta_id, u32 item_id, u32 qty, u8 cond_pct,
-                         vec3_f32_t world_pos, f32 yaw, u8 *label, bool is_dynamic)
+                         vec3_f32_t world_pos, f32 yaw, u8 *label, bool is_dynamic,
+                         sea::chunk_slot_t *chunk_slot = (sea::chunk_slot_t *)(0),
+                         bool is_ground_drop = false, u8 loaded_ammo = 0,
+                         u8 loaded_grade = 0, u8 jammed = 0, u16 power_pct = 100)
 {
     if (!pw || !w || !pw->assets || item_id == 0 || qty == 0)
     {
         return -1;
     }
     i32 slot = -1;
-    if (is_dynamic)
+    if (is_dynamic && !is_ground_drop)
     {
         for (u32 i = 0; i < PP_MAX_PICKUPS; i++)
         {
             pp_pickup_t *cur = &pw->pickups[i];
-            if (cur->active != 0 && cur->is_dynamic != 0 &&
+            if (cur->active != 0 && cur->is_dynamic != 0 && cur->is_ground_drop == 0 &&
                 cur->chunk_cx == cx && cur->chunk_cz == cz && cur->delta_id == delta_id)
             {
                 slot = (i32)i;
@@ -724,13 +822,41 @@ i32 _ppw_register_pickup(pp_world_t *pw, sea::world_t *w, sea::interior_vol_t *v
         for (u32 i = 0; i < PP_MAX_PICKUPS; i++)
         {
             pp_pickup_t *cur = &pw->pickups[i];
-            if (cur->active == 0 ||
-                (cur->is_dynamic != 0 && (cur->taken != 0 || cur->ent_h == 0 || !sea::entity_valid(w, cur->ent_h))))
+            bool dead_chunk_pk = (cur->is_dynamic != 0 && cur->is_ground_drop == 0 &&
+                                  (cur->taken != 0 || cur->ent_h == 0 || !sea::entity_valid(w, cur->ent_h)));
+            bool dead_gdrop    = (cur->is_ground_drop != 0 && cur->taken != 0);
+            if (cur->active == 0 || dead_chunk_pk || dead_gdrop)
             {
                 slot = (i32)i;
                 break;
             }
         }
+    }
+    /* Graceful eviction under pool pressure: prefer oldest hibernated (unloaded-chunk) ground drop, then oldest ground drop */
+    if (slot < 0)
+    {
+        u32 best_ord_far = 0xFFFFFFFF;
+        i32 far_slot     = -1;
+        u32 best_ord_any = 0xFFFFFFFF;
+        i32 any_slot     = -1;
+        for (u32 i = 0; i < PP_MAX_PICKUPS; i++)
+        {
+            pp_pickup_t *cur = &pw->pickups[i];
+            if (cur->active != 0 && cur->is_ground_drop != 0)
+            {
+                if (cur->ent_h == 0 && cur->drop_order < best_ord_far)
+                {
+                    best_ord_far = cur->drop_order;
+                    far_slot     = (i32)i;
+                }
+                if (cur->drop_order < best_ord_any)
+                {
+                    best_ord_any = cur->drop_order;
+                    any_slot     = (i32)i;
+                }
+            }
+        }
+        slot = (far_slot >= 0) ? far_slot : any_slot;
     }
     if (slot < 0 || slot >= PP_MAX_PICKUPS)
     {
@@ -743,32 +869,307 @@ i32 _ppw_register_pickup(pp_world_t *pw, sea::world_t *w, sea::interior_vol_t *v
         sea::despawn(w, pk->ent_h);
     }
     c::memset((u8 *)pk, 0, sizeof(pp_pickup_t));
-    pk->active     = 1;
-    pk->is_dynamic = is_dynamic ? 1 : 0;
-    pk->cond_pct   = cond_pct;
-    pk->item_id    = item_id;
-    pk->qty        = qty;
-    pk->chunk_cx   = cx;
-    pk->chunk_cz   = cz;
-    pk->delta_id   = delta_id;
-    pk->world_pos  = world_pos;
-    pk->yaw        = yaw;
+    pk->active         = 1;
+    pk->is_dynamic     = is_dynamic ? 1 : 0;
+    pk->is_ground_drop = is_ground_drop ? 1 : 0;
+    pk->cond_pct       = cond_pct;
+    pk->loaded_ammo    = loaded_ammo;
+    pk->loaded_grade   = loaded_grade;
+    pk->jammed         = jammed;
+    pk->power_pct      = (power_pct > 100) ? 100 : power_pct;
+    pk->item_id        = item_id;
+    pk->qty            = qty;
+    pk->chunk_cx       = cx;
+    pk->chunk_cz       = cz;
+    pk->delta_id       = delta_id;
+    pk->drop_order     = is_ground_drop ? pw->drop_seq : 0;
+    pk->world_pos      = world_pos;
+    pk->yaw            = yaw;
     sea::_copy_str_n(&pk->label[0], 32, label);
 
-    sea::chunk_delta_t rec;
-    if (sea::delta_store_get(&pw->cm.deltas, cx, cz, delta_id, PP_PICKUP_DELTA_KEY, &rec) && rec.flags != 0)
+    if (is_ground_drop)
     {
-        pk->taken = 1;
+        /* Ground drops persist via pp_gdrops save blob and hibernate automatically when their chunk unloads */
+        if (world_chunk_is_loaded(pw, cx, cz) || pw->cm.active_count == 0)
+        {
+            _ppw_spawn_pickup_ent(pw, w, (sea::interior_vol_t *)(0), pk);
+        }
     }
     else
     {
-        _ppw_spawn_pickup_ent(pw, w, vol, pk);
+        sea::chunk_delta_t rec;
+        if (sea::delta_store_get(&pw->cm.deltas, cx, cz, delta_id, PP_PICKUP_DELTA_KEY, &rec) && rec.flags != 0)
+        {
+            pk->taken = 1;
+        }
+        else
+        {
+            _ppw_spawn_pickup_ent(pw, w, vol, pk);
+            if (chunk_slot && pk->ent_h != 0)
+            {
+                if (!sea::chunk_track_entity(chunk_slot, pk->ent_h))
+                {
+                    sea::despawn(w, pk->ent_h);
+                    pk->ent_h  = 0;
+                    pk->active = 0;
+                    return -1;
+                }
+            }
+        }
     }
     if ((u32)(slot + 1) > pw->pickup_count)
     {
         pw->pickup_count = (u32)(slot + 1);
     }
     return slot;
+}
+
+u8 *_ppw_default_item_label(u32 item_id)
+{
+    if (item_id == PP_ITEM_PLANKS)      { return "Wood Planks"; }
+    if (item_id == PP_ITEM_NAILS)       { return "Box of Nails"; }
+    if (item_id == PP_ITEM_CLOTH)       { return "Clean Cloth"; }
+    if (item_id == PP_ITEM_PARTS)       { return "Scrap Parts"; }
+    if (item_id == PP_ITEM_PEBBLES)     { return "River Pebbles"; }
+    if (item_id == PP_ITEM_WATER)       { return "Bottled Water"; }
+    if (item_id == PP_ITEM_CAN_FOOD)    { return "Canned Food"; }
+    if (item_id == PP_ITEM_BANDAGE)     { return "Cloth Bandage"; }
+    if (item_id == PP_ITEM_BATTERY)     { return "AA Battery"; }
+    if (item_id == PP_ITEM_FLARE)       { return "Road Flare"; }
+    if (item_id == PP_ITEM_GLASS_TRAP)  { return "Broken Glass"; }
+    if (item_id == PP_ITEM_TINCAN_WIRE) { return "Tin Can & Wire"; }
+    if (item_id == PP_ITEM_AMMO_9MM)    { return "9mm Ammo"; }
+    if (item_id == PP_ITEM_AMMO_BUCK)   { return "12ga Buckshot"; }
+    if (item_id == PP_ITEM_AMMO_BIRD)   { return "12ga Birdshot"; }
+    if (item_id == PP_ITEM_AMMO_SLUG)   { return "12ga Slugs"; }
+    if (item_id == PP_ITEM_PADLOCK)     { return "Heavy Padlock"; }
+    if (item_id == PP_ITEM_CROWBAR)     { return "Heavy Crowbar"; }
+    if (item_id == PP_ITEM_KNIFE)       { return "Pocketknife"; }
+    if (item_id == PP_ITEM_BAT)         { return "Aluminum Bat"; }
+    if (item_id == PP_ITEM_GUN_OIL)     { return "Gun Oil"; }
+    if (item_id == PP_ITEM_COFFEE)      { return "Thermos Coffee"; }
+    return "Supply Drop";
+}
+
+//# Spawn a physical 3D loot drop on the ground preserving full item_inst_t metadata (ammo, grade, jam, power).
+i32 world_spawn_ground_drop_inst(pp_world_t *pw, sea::world_t *w, sea::item_inst_t *inst,
+                                 vec3_f32_t gpos, u8 *label = (u8 *)(0))
+{
+    if (!pw || !w || !inst || inst->def_id == 0 || inst->count == 0)
+    {
+        return -1;
+    }
+    pw->drop_seq++;
+    u32 did = 0x70000000 | (pw->drop_seq & 0x0FFFFFFF);
+    i32 cx  = (i32)floor_f32(gpos.x / 32.0f);
+    i32 cz  = (i32)floor_f32(gpos.z / 32.0f);
+    f32 ang = (f32)(pw->drop_seq % 7) * 0.90f;
+    vec3_f32_t p = gpos;
+    p.x = p.x + cos_f32(ang) * 0.22f;
+    p.z = p.z + sin_f32(ang) * 0.22f;
+    p.y = p.y + 0.04f;
+    u8 *use_lbl = (label && label[0] != 0) ? label : _ppw_default_item_label(inst->def_id);
+    return _ppw_register_pickup(pw, w, (sea::interior_vol_t *)(0), cx, cz, did,
+                                inst->def_id, (u32)inst->count, inst->cond_pct, p, ang, use_lbl, true,
+                                (sea::chunk_slot_t *)(0), true,
+                                inst->loaded_ammo, inst->loaded_grade, inst->jammed, inst->power_pct);
+}
+
+//# Spawn a physical 3D loot drop on the ground (used by destructibles, enemy deaths & full-pack overflow).
+i32 world_spawn_ground_drop(pp_world_t *pw, sea::world_t *w, u32 item_id, u32 qty, u8 cond_pct,
+                            vec3_f32_t gpos, u8 *label = (u8 *)(0), u16 power_pct = 100)
+{
+    if (!pw || !w || item_id == 0 || qty == 0)
+    {
+        return -1;
+    }
+    sea::item_inst_t tmp;
+    c::memset((u8 *)&tmp, 0, sizeof(sea::item_inst_t));
+    tmp.def_id    = item_id;
+    tmp.count     = (u16)qty;
+    tmp.cond_pct  = cond_pct;
+    tmp.power_pct = power_pct;
+    return world_spawn_ground_drop_inst(pw, w, &tmp, gpos, label);
+}
+
+//# Register any world prop (window, crate, box, fence, mailbox, trash can, furniture, hay bale) as destructible.
+//# Persists broken state per (cx, cz, delta_id) via PP_DEST_DELTA_KEY and auto-swaps intact windows on reload.
+i32 world_register_destructible(pp_world_t *pw, sea::world_t *w, sea::chunk_slot_t *slot,
+                                i32 cx, i32 cz, u32 delta_id, u64 ent_h, u8 mat_kind,
+                                u8 drop_kind, f32 max_hp, vec3_f32_t gpos, f32 yaw = 0.0f,
+                                bool persistent = false, bool replace_win = false)
+{
+    if (!pw || !w || ent_h == 0)
+    {
+        return -1;
+    }
+    sea::chunk_delta_t rec;
+    bool already_broken = (delta_id != 0 &&
+                           sea::delta_store_get(&pw->cm.deltas, cx, cz, delta_id, PP_DEST_DELTA_KEY, &rec) &&
+                           rec.flags != 0);
+    if (already_broken)
+    {
+        sea::despawn(w, ent_h);
+        if (replace_win && pw->assets && pw->assets->m_win_broken != 0)
+        {
+            vec3_f32_t lp = sea::chunks_global_to_local(&pw->cm, gpos);
+            u64 bh = sea::spawn_asset(w, pw->assets->m_win_broken, 0, lp,
+                                      vec3_f32(0.0f, yaw, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+            if (bh != 0 && slot)
+            {
+                sea::chunk_track_entity(slot, bh);
+            }
+        }
+        return -1;
+    }
+
+    i32 idx = -1;
+    for (i32 i = 0; i < PP_MAX_DESTRUCTIBLES; i++)
+    {
+        pp_destructible_t *cur = &pw->destructibles[i];
+        if (cur->active == 0 ||
+            (cur->is_persistent == 0 && (cur->broken != 0 || cur->ent_h == 0 || !sea::entity_valid(w, cur->ent_h))))
+        {
+            idx = i;
+            break;
+        }
+    }
+    if (idx < 0)
+    {
+        return -1;
+    }
+    pp_destructible_t *ds = &pw->destructibles[idx];
+    if (ds->broken_ent_h != 0 && sea::entity_valid(w, ds->broken_ent_h))
+    {
+        sea::despawn(w, ds->broken_ent_h);
+    }
+    c::memset((u8 *)ds, 0, sizeof(pp_destructible_t));
+    ds->active        = 1;
+    ds->broken        = 0;
+    ds->mat_kind      = mat_kind;
+    ds->drop_kind     = drop_kind;
+    ds->is_persistent = persistent ? 1 : 0;
+    ds->replace_win   = replace_win ? 1 : 0;
+    ds->chunk_cx      = cx;
+    ds->chunk_cz      = cz;
+    ds->delta_id      = delta_id;
+    ds->hp            = (max_hp > 1.0f) ? max_hp : 16.0f;
+    ds->max_hp        = ds->hp;
+    ds->yaw           = yaw;
+    ds->world_pos     = gpos;
+    ds->ent_h         = ent_h;
+    if ((u32)(idx + 1) > pw->destructible_count)
+    {
+        pw->destructible_count = (u32)(idx + 1);
+    }
+    return idx;
+}
+
+void _ppw_break_destructible_slot(pp_world_t *pw, sea::world_t *w, pp_destructible_t *ds)
+{
+    if (!pw || !w || !ds || ds->broken != 0)
+    {
+        return;
+    }
+    u64 old_h  = ds->ent_h;
+    ds->broken = 1;
+    ds->ent_h  = 0;
+    if (old_h != 0 && sea::entity_valid(w, old_h))
+    {
+        sea::despawn(w, old_h);
+        sea::phys_sync_entity(&pw->pw, w, old_h);
+    }
+    if (ds->delta_id != 0)
+    {
+        sea::delta_store_set(&pw->cm.deltas, ds->chunk_cx, ds->chunk_cz, ds->delta_id,
+                             PP_DEST_DELTA_KEY, 1, 0.0f, 1);
+    }
+    if (ds->replace_win != 0 && pw->assets && pw->assets->m_win_broken != 0)
+    {
+        vec3_f32_t lp = sea::chunks_global_to_local(&pw->cm, ds->world_pos);
+        ds->broken_ent_h = sea::spawn_asset(w, pw->assets->m_win_broken, 0, lp,
+                                            vec3_f32(0.0f, ds->yaw, 0.0f),
+                                            vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+        if (ds->broken_ent_h != 0 && ds->is_persistent == 0)
+        {
+            sea::chunk_slot_t *cslot = sea::chunks_find(&pw->cm, ds->chunk_cx, ds->chunk_cz);
+            if (cslot)
+            {
+                sea::chunk_track_entity(cslot, ds->broken_ent_h);
+            }
+        }
+    }
+    pw->crates_smashed_count++;
+    pw->nav_dirty = true;
+}
+
+//# Apply melee or gunfire damage to any registered destructible entity; returns slot index (>=0) if hit.
+i32 world_hit_destructible(pp_world_t *pw, sea::world_t *w, u64 ent_h, f32 dmg,
+                           bool *out_broken, u8 *out_mat = (u8 *)(0),
+                           vec3_f32_t *out_pos = (vec3_f32_t *)(0), u8 *out_drop = (u8 *)(0))
+{
+    if (out_broken) { *out_broken = false; }
+    if (!pw || !w || ent_h == 0)
+    {
+        return -1;
+    }
+    for (u32 i = 0; i < pw->destructible_count && i < PP_MAX_DESTRUCTIBLES; i++)
+    {
+        pp_destructible_t *ds = &pw->destructibles[i];
+        if (ds->active == 0 || ds->broken != 0 || ds->ent_h != ent_h)
+        {
+            continue;
+        }
+        ds->hp          = ds->hp - dmg;
+        ds->flash_timer = 0.14f;
+        if (out_mat)  { *out_mat  = ds->mat_kind; }
+        if (out_pos)  { *out_pos  = ds->world_pos; }
+        if (out_drop) { *out_drop = ds->drop_kind; }
+        if (ds->hp <= 0.0f)
+        {
+            _ppw_break_destructible_slot(pw, w, ds);
+            if (out_broken) { *out_broken = true; }
+        }
+        return (i32)i;
+    }
+    return -1;
+}
+
+//# Spatial proximity hit check for melee arcs against thin/non-solid destructibles (windows, fences, lamps).
+i32 world_hit_destructible_near(pp_world_t *pw, sea::world_t *w, vec3_f32_t hit_gpos, f32 radius,
+                                f32 dmg, bool *out_broken, u8 *out_mat = (u8 *)(0),
+                                vec3_f32_t *out_pos = (vec3_f32_t *)(0), u8 *out_drop = (u8 *)(0))
+{
+    if (out_broken) { *out_broken = false; }
+    if (!pw || !w)
+    {
+        return -1;
+    }
+    i32 best   = -1;
+    f32 best_d = radius * radius;
+    for (u32 i = 0; i < pw->destructible_count && i < PP_MAX_DESTRUCTIBLES; i++)
+    {
+        pp_destructible_t *ds = &pw->destructibles[i];
+        if (ds->active == 0 || ds->broken != 0 || ds->ent_h == 0 || !sea::entity_valid(w, ds->ent_h))
+        {
+            continue;
+        }
+        f32 dx = ds->world_pos.x - hit_gpos.x;
+        f32 dy = (ds->world_pos.y + 0.55f) - hit_gpos.y;
+        f32 dz = ds->world_pos.z - hit_gpos.z;
+        f32 d2 = dx * dx + dy * dy * 0.45f + dz * dz;
+        if (d2 < best_d)
+        {
+            best_d = d2;
+            best   = (i32)i;
+        }
+    }
+    if (best < 0)
+    {
+        return -1;
+    }
+    return world_hit_destructible(pw, w, pw->destructibles[best].ent_h, dmg,
+                                  out_broken, out_mat, out_pos, out_drop);
 }
 
 u64 _ppw_door_mesh(pp_assets_t *pa, u8 kind)
@@ -800,8 +1201,10 @@ void _ppw_sync_door_attachments(pp_world_t *pw, sea::world_t *w, pp_door_t *d)
     }
     pp_assets_t *pa = pw->assets;
     vec3_f32_t lp = sea::chunks_global_to_local(&pw->cm, d->interact_pos);
+    f32 cy = cos_f32(d->base_yaw);
+    f32 sy = sin_f32(d->base_yaw);
 
-    /* Visual lock/wedge attachment */
+    /* Visual lock/wedge attachment (offsets rotated cleanly by d->base_yaw for E/W & N/S doors!) */
     if (d->lock_ent_h != 0 && sea::entity_valid(w, d->lock_ent_h))
     {
         sea::despawn(w, d->lock_ent_h);
@@ -812,17 +1215,25 @@ void _ppw_sync_door_attachments(pp_world_t *pw, sea::world_t *w, pp_door_t *d)
                          d->lock_kind == PP_DOOR_LOCK_WEDGE))
     {
         u64 lmh = pa->m_lock_deadbolt;
-        vec3_f32_t lpos = vec3_f32(lp.x, lp.y + 0.05f, lp.z - 0.14f);
+        f32 ox  = 0.0f;
+        f32 oy  = 0.05f;
+        f32 oz  = -0.14f;
+        f32 ly  = lp.y + oy;
         if (d->lock_kind == PP_DOOR_LOCK_PADLOCK)
         {
-            lmh  = pa->m_lock_padlock;
-            lpos = vec3_f32(lp.x + 0.35f, lp.y, lp.z + 0.12f);
+            lmh = pa->m_lock_padlock;
+            ox  = 0.35f;
+            oz  = 0.12f;
+            ly  = lp.y;
         }
         else if (d->lock_kind == PP_DOOR_LOCK_WEDGE)
         {
-            lmh  = pa->m_barricade_wedge;
-            lpos = vec3_f32(lp.x, d->hinge_pos.y, lp.z - 0.35f);
+            lmh = pa->m_barricade_wedge;
+            ox  = 0.0f;
+            oz  = -0.35f;
+            ly  = d->hinge_pos.y;
         }
+        vec3_f32_t lpos = vec3_f32(lp.x + cy * ox + sy * oz, ly, lp.z - sy * ox + cy * oz);
         if (lmh != 0)
         {
             d->lock_ent_h = sea::spawn_asset(w, lmh, 0, lpos,
@@ -843,8 +1254,9 @@ void _ppw_sync_door_attachments(pp_world_t *pw, sea::world_t *w, pp_door_t *d)
                 ? pa->m_barricade_breached : pa->m_barricade_plank;
         if (pmh != 0)
         {
+            f32 pz = 0.04f;
             d->plank_ent_h = sea::spawn_asset(w, pmh, 0,
-                                              vec3_f32(lp.x, lp.y + 0.12f, lp.z + 0.04f),
+                                              vec3_f32(lp.x + sy * pz, lp.y + 0.12f, lp.z + cy * pz),
                                               vec3_f32(0.0f, d->base_yaw, 0.06f),
                                               vec3_f32(0.84f, 1.0f, 1.85f), 0xFFFFFFFF);
         }
@@ -898,6 +1310,32 @@ i32 _ppw_register_door(pp_world_t *pw, sea::world_t *w, sea::chunk_slot_t *slot,
         return -1;
     }
     i32 idx = forced_idx;
+    if (idx < 0)
+    {
+        /* Deduplicate an existing active neighbor door matching (cx, cz, door_id) */
+        for (i32 i = 2; i < PP_MAX_DOORS; i++)
+        {
+            if (pw->doors[i].active != 0 && pw->doors[i].is_persistent == 0 &&
+                pw->doors[i].chunk_cx == cx && pw->doors[i].chunk_cz == cz &&
+                pw->doors[i].door_id == door_id)
+            {
+                if (pw->doors[i].ent_h != 0 && sea::entity_valid(w, pw->doors[i].ent_h))
+                {
+                    sea::despawn(w, pw->doors[i].ent_h);
+                }
+                if (pw->doors[i].lock_ent_h != 0 && sea::entity_valid(w, pw->doors[i].lock_ent_h))
+                {
+                    sea::despawn(w, pw->doors[i].lock_ent_h);
+                }
+                if (pw->doors[i].plank_ent_h != 0 && sea::entity_valid(w, pw->doors[i].plank_ent_h))
+                {
+                    sea::despawn(w, pw->doors[i].plank_ent_h);
+                }
+                idx = i;
+                break;
+            }
+        }
+    }
     if (idx < 0)
     {
         /* Recycle an inactive or chunk-unloaded neighbor door slot (slots 2..PP_MAX_DOORS-1) */
@@ -990,6 +1428,11 @@ bool world_fortify_door(pp_world_t *pw, sea::world_t *w, i32 idx, u8 lock_kind, 
         return false;
     }
     pp_door_t *d = &pw->doors[idx];
+    if (d->lock_kind == PP_DOOR_LOCK_PRY)
+    {
+        /* Pry-locked doors must be unlocked with a House Key or pried open before fortifying */
+        return false;
+    }
     if (d->open != 0)
     {
         d->open = 0;
@@ -1205,8 +1648,11 @@ f32 _ppw_shack_y(sea::terrain_t *ter)
     f32 sx = PP_RADIO_TOWER_X + 5.0f;
     f32 sz = PP_RADIO_TOWER_Z + 2.0f;
     f32 y0 = sea::terrain_height_at(ter, sx, sz);
-    f32 y1 = sea::terrain_height_at(ter, sx, sz + 2.1f);
-    return max_f32(y0, y1);
+    f32 y1 = sea::terrain_height_at(ter, sx - 2.3f, sz - 2.1f);
+    f32 y2 = sea::terrain_height_at(ter, sx + 2.3f, sz - 2.1f);
+    f32 y3 = sea::terrain_height_at(ter, sx - 2.3f, sz + 2.1f);
+    f32 y4 = sea::terrain_height_at(ter, sx + 2.3f, sz + 2.1f);
+    return max_f32(y0, max_f32(max_f32(y1, y2), max_f32(y3, y4)));
 }
 
 f32 _ppw_culdesac_surface_y(pp_world_t *pw, f32 wx, f32 wz)
@@ -1293,19 +1739,27 @@ void _ppw_spawn_two_story_house(sea::world_t *w, sea::chunk_slot_t *slot, pp_wor
         _ppw_box(w, slot, mc, 0,  vec3_f32(bx + 0.21f, by + 1.375f, bz + 4.0f), vec3_f32(0.08f, 2.18f, 0.34f), 0xFFF5F0E4, false);
         _ppw_box(w, slot, mc, 0,  vec3_f32(bx - 0.39f, by + 2.47f,  bz + 4.0f), vec3_f32(1.28f, 0.08f, 0.34f), 0xFFF5F0E4, false);
 
-        /* V2 framed intact windows on front living-room & west kitchen windows */
+        /* V2 framed intact windows on front living-room & west kitchen windows (shatter -> m_win_broken!) */
         u64 wfm = (pa->m_win_intact != 0) ? pa->m_win_intact : pa->m_win_frame;
         u64 wf0 = sea::spawn_asset(w, wfm, 0, vec3_f32(bx - 2.6f, by + 1.80f, bz + 4.0f),
                                    vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
-        if (wf0 != 0 && slot)
+        if (wf0 != 0)
         {
-            sea::chunk_track_entity(slot, wf0);
+            if (slot) { sea::chunk_track_entity(slot, wf0); }
+            world_register_destructible(pw, w, slot, 0, 0, 0x57494E01, wf0,
+                                        PP_DEST_MAT_GLASS, 3, 10.0f,
+                                        vec3_f32(PP_ORIGIN_HOUSE_X - 2.6f, by + 1.80f, PP_ORIGIN_HOUSE_Z + 4.0f),
+                                        0.0f, false, true);
         }
         u64 wf1 = sea::spawn_asset(w, wfm, 0, vec3_f32(bx - 4.0f, by + 1.80f, bz),
                                    vec3_f32(0.0f, HALF_PI_F32, 0.0f), vec3_f32(1.04f, 1.0f, 1.0f), 0xFFFFFFFF);
-        if (wf1 != 0 && slot)
+        if (wf1 != 0)
         {
-            sea::chunk_track_entity(slot, wf1);
+            if (slot) { sea::chunk_track_entity(slot, wf1); }
+            world_register_destructible(pw, w, slot, 0, 0, 0x57494E02, wf1,
+                                        PP_DEST_MAT_GLASS, 3, 10.0f,
+                                        vec3_f32(PP_ORIGIN_HOUSE_X - 4.0f, by + 1.80f, PP_ORIGIN_HOUSE_Z),
+                                        HALF_PI_F32, false, true);
         }
     }
 
@@ -1467,8 +1921,15 @@ void _ppw_spawn_two_story_house(sea::world_t *w, sea::chunk_slot_t *slot, pp_wor
         }
     }
     f32 mby = is_origin_house ? _ppw_culdesac_surface_y(pw, PP_ORIGIN_HOUSE_X - 5.2f, PP_ORIGIN_HOUSE_Z + 6.8f) : by;
-    _ppw_solid_prop(w, slot, pa->m_mailbox, 0, vec3_f32(bx - 5.2f, mby, bz + 6.8f),
-                    vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(0.95f, 0.95f, 0.95f), 0xFFFFFFFF);
+    u64 mbh = _ppw_solid_prop(w, slot, pa->m_mailbox, 0, vec3_f32(bx - 5.2f, mby, bz + 6.8f),
+                              vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(0.95f, 0.95f, 0.95f), 0xFFFFFFFF);
+    if (is_origin_house && mbh != 0)
+    {
+        world_register_destructible(pw, w, slot, 0, 0, 0x4D425801, mbh,
+                                    PP_DEST_MAT_METAL, 4, 18.0f,
+                                    vec3_f32(PP_ORIGIN_HOUSE_X - 5.2f, mby, PP_ORIGIN_HOUSE_Z + 6.8f),
+                                    0.0f, false, false);
+    }
 
     /* Attached side garage pad (open carport/workshop on east side x = +6.6) + V2 ajar garage door + driveway */
     if (is_origin_house)
@@ -2055,25 +2516,10 @@ void _ppw_on_spawn_interior(u8 *ctx_ptr, sea::interior_spawn_arg_t *arg)
     }
 }
 
-//# Return true if chunk (cx, cz) is currently active in pw->cm.
-bool world_chunk_is_loaded(pp_world_t *pw, i32 cx, i32 cz)
-{
-    if (!pw || !pw->cm.slots)
-    {
-        return false;
-    }
-    for (u32 i = 0; i < pw->cm.slot_cap; i++)
-    {
-        if (pw->cm.slots[i].active != 0 && pw->cm.slots[i].cx == cx && pw->cm.slots[i].cz == cz)
-        {
-            return true;
-        }
-    }
-    return false;
-}
-
-//# Register a chunk-seeded procedural pp4 building plot (idempotent per (cx, cz), recycles unloaded chunks).
-i32 _ppw_register_proc_plot(pp_world_t *pw, i32 cx, i32 cz, u8 tpl_lot, u8 q, u8 biome_id, vec3_f32_t origin)
+//# Register a chunk-seeded procedural pp4 or .seabld building plot (idempotent per (cx, cz), recycles unloaded chunks).
+i32 _ppw_register_proc_plot(pp_world_t *pw, i32 cx, i32 cz, u8 tpl_lot, u8 q, u8 biome_id, vec3_f32_t origin,
+                            u32 variant_seed = 0, u32 tint_col = 0xFFFFFFFF, u8 alt_colorway = 0,
+                            u8 ransacked = 0, u8 is_seabld = 0, f32 z_min = 0.0f)
 {
     if (!pw)
     {
@@ -2116,88 +2562,619 @@ i32 _ppw_register_proc_plot(pp_world_t *pw, i32 cx, i32 cz, u8 tpl_lot, u8 q, u8
     }
     pw->proc_plot_gen++;
     pp_proc_plot_t *pl = &pw->proc_plots[slot];
-    pl->active   = 1;
-    pl->tpl_lot  = tpl_lot;
-    pl->q        = q;
-    pl->biome_id = biome_id;
-    pl->cx       = cx;
-    pl->cz       = cz;
-    pl->gen      = pw->proc_plot_gen;
-    pl->origin   = origin;
+    pl->active       = 1;
+    pl->tpl_lot      = tpl_lot;
+    pl->q            = q & 3;
+    pl->biome_id     = biome_id;
+    pl->alt_colorway = alt_colorway;
+    pl->ransacked    = ransacked;
+    pl->is_seabld    = is_seabld;
+    pl->cx           = cx;
+    pl->cz           = cz;
+    pl->gen          = pw->proc_plot_gen;
+    pl->variant_seed = variant_seed;
+    pl->tint_col     = (tint_col != 0) ? tint_col : 0xFFFFFFFF;
+    pl->z_min        = z_min;
+    pl->origin       = origin;
     return slot;
 }
 
-//# Stamp foundation plinth, walkable porch entry steps, yard dressing & pp4 plot descriptor for one chunk.
+//# Subtle per-lot architectural palette tinting (keeps 90s pastel identity while breaking clone repetition).
+u32 _ppw_lot_tint(u32 seed, u8 biome_id)
+{
+    if (biome_id == PP_BIOME_ANOMALY_FLATS)
+    {
+        u32 ap[4];
+        ap[0] = 0xFFEDE4F4;
+        ap[1] = 0xFFE2D8EA;
+        ap[2] = 0xFFF2ECE6;
+        ap[3] = 0xFFDCD6E8;
+        return ap[seed & 3];
+    }
+    if (biome_id == PP_BIOME_PINES)
+    {
+        u32 pp_t[4];
+        pp_t[0] = 0xFFF4ECDF;
+        pp_t[1] = 0xFFE4ECE2;
+        pp_t[2] = 0xFFEADFCC;
+        pp_t[3] = 0xFFFFFFFF;
+        return pp_t[seed & 3];
+    }
+    u32 pal[8];
+    pal[0] = 0xFFFFFFFF;
+    pal[1] = 0xFFFFF4E6;
+    pal[2] = 0xFFEFF6EE;
+    pal[3] = 0xFFF4EFF8;
+    pal[4] = 0xFFFFEFE8;
+    pal[5] = 0xFFEBF3F7;
+    pal[6] = 0xFFF7F2E4;
+    pal[7] = 0xFFF0EFE8;
+    return pal[seed & 7];
+}
+
+//# Check all 4 footprint corners + center against highway road mask so buildings never overlap roads.
+bool _ppw_footprint_clear_of_road(pp_world_t *pw, f32 bx, f32 bz, f32 hx, f32 hz)
+{
+    if (!pw)
+    {
+        return false;
+    }
+    if (sea::biomes_road_mask(&pw->bw, bx, bz) >= 0.06f) { return false; }
+    if (sea::biomes_road_mask(&pw->bw, bx - hx, bz - hz) >= 0.08f) { return false; }
+    if (sea::biomes_road_mask(&pw->bw, bx + hx, bz - hz) >= 0.08f) { return false; }
+    if (sea::biomes_road_mask(&pw->bw, bx - hx, bz + hz) >= 0.08f) { return false; }
+    if (sea::biomes_road_mask(&pw->bw, bx + hx, bz + hz) >= 0.08f) { return false; }
+    return true;
+}
+
+//# Deterministic pure planner shared by _ppw_on_prepare_chunk (terrain pad) AND _ppw_on_spawn_chunk (props).
+bool _ppw_plan_chunk_building(pp_world_t *pw, sea::world_t *w, i32 cx, i32 cz, u32 biome_id,
+                              pp_chunk_bld_plan_t *out)
+{
+    if (!pw || !out)
+    {
+        return false;
+    }
+    c::memset((u8 *)out, 0, sizeof(pp_chunk_bld_plan_t));
+
+    /* Skip hand-authored landmark chunks (Origin, Overpass, Radio Tower, Grad Hall, Observatory, Rift) */
+    if ((cx == 0 && cz == 0) ||
+        ((cx == 0 || cx == -1) && cz <= -6 && cz >= -9) ||
+        (cx == 19 && cz == -14) ||
+        (cx == -30 && cz == -32) ||
+        (cx == 48 && cz == -58) ||
+        (cx == -76 && cz == -93))
+    {
+        return false;
+    }
+
+    f32 cx0 = (f32)cx * 32.0f;
+    f32 cz0 = (f32)cz * 32.0f;
+    vec3_f32_t orig = pw->cm.origin_offset;
+    if (w && sea::world_point_procgen_excluded(w, cx0 + 16.0f - orig.x, cz0 + 16.0f - orig.z))
+    {
+        return false;
+    }
+
+    u32 bseed = sea::hash_coord(PP_WORLD_SEED, cx, cz, 0x424C4435);
+    u32 jseed = sea::hash_coord(PP_WORLD_SEED, cx, cz, 0x4A495454);
+    f32 jx    = (((f32)(jseed & 255) / 255.0f) * 2.0f - 1.0f) * 1.65f;
+    f32 jz    = (((f32)((jseed >> 8) & 255) / 255.0f) * 2.0f - 1.0f) * 1.65f;
+
+    /* 1. Pinned Strip Mall landmark chunk (11, 5) OR procedural Strip Mall storefronts */
+    bool pinned_mall = (cx == 11 && cz == 5);
+    if (pinned_mall || (biome_id == PP_BIOME_STRIP_MALL && ((bseed % 100) < 46)))
+    {
+        u32 mh = sea::hash_coord(PP_WORLD_SEED, cx, cz, 0x4D414C4C);
+        out->has_bld      = 1;
+        out->pinned_mall  = pinned_mall ? 1 : 0;
+        out->bx           = pinned_mall ? 368.0f : (cx0 + 16.0f + jx);
+        out->bz           = pinned_mall ? 171.0f : (cz0 + 16.0f + jz);
+        out->q            = pinned_mall ? 0 : (u8)((mh >> 3) & 3);
+        out->variant_seed = bseed | 1;
+        out->tint_col     = pinned_mall ? 0xFFFFFFFF : _ppw_lot_tint(mh >> 6, PP_BIOME_STRIP_MALL);
+        out->ransacked    = (!pinned_mall && ((mh >> 9) % 5) == 0) ? 1 : 0;
+        if (!pinned_mall && ((mh >> 12) % 4) == 0)
+        {
+            u8 sb_mall[5];
+            sb_mall[0] = 4; /* deli_mart.seabld */
+            sb_mall[1] = 5; /* quick_mart.seabld (brick!) */
+            sb_mall[2] = 6; /* video_club.seabld */
+            sb_mall[3] = 7; /* clinic.seabld */
+            sb_mall[4] = 8; /* depot.seabld (slate!) */
+            out->is_seabld = 1;
+            out->tpl_lot   = sb_mall[(mh >> 14) % 5];
+        }
+        else
+        {
+            u8 mall_pool[7];
+            mall_pool[0] = PP_TPL_HARDWARE_STORE;
+            mall_pool[1] = PP_TPL_LAUNDROMAT;
+            mall_pool[2] = 12; /* deli_mart */
+            mall_pool[3] = 13; /* quick_mart */
+            mall_pool[4] = 14; /* video_club */
+            mall_pool[5] = 18; /* clinic */
+            mall_pool[6] = 22; /* depot */
+            out->tpl_lot      = pinned_mall ? 13 : mall_pool[mh % 7];
+            out->alt_colorway = (!pinned_mall && ((mh >> 5) & 1) != 0) ? 1 : 0;
+        }
+        if (!pinned_mall && !_ppw_footprint_clear_of_road(pw, out->bx, out->bz, 7.5f, 7.5f))
+        {
+            out->has_bld = 0;
+            return false;
+        }
+        return true;
+    }
+
+    /* 2. Jammed Highway roadside gas stations, diners & depots */
+    if (biome_id == PP_BIOME_HIGHWAY && ((bseed % 100) < 42))
+    {
+        u32 hwh = sea::hash_coord(PP_WORLD_SEED, cx, cz, 0x48575934);
+        f32 hx  = cx0 + 16.0f + jx;
+        f32 hz  = cz0 + 16.0f + jz;
+        if (!_ppw_footprint_clear_of_road(pw, hx, hz, 7.5f, 7.5f))
+        {
+            return false;
+        }
+        out->has_bld      = 1;
+        out->bx           = hx;
+        out->bz           = hz;
+        out->q            = (u8)((hwh >> 2) & 3);
+        out->variant_seed = bseed | 1;
+        out->tint_col     = _ppw_lot_tint(hwh >> 5, PP_BIOME_HIGHWAY);
+        out->ransacked    = ((hwh >> 8) % 4 == 0) ? 1 : 0;
+        if (((hwh >> 11) % 4) == 0)
+        {
+            out->is_seabld = 1;
+            out->tpl_lot   = ((hwh & 1) == 0) ? 5 : 8; /* quick_mart or depot .seabld */
+        }
+        else
+        {
+            out->tpl_lot = ((hwh & 1) == 0) ? PP_TPL_HIGHWAY_GAS_STATION : PP_TPL_ROADSIDE_DINER;
+        }
+        return true;
+    }
+
+    /* 3. Flooded Creek Lowlands bankside cabins, boat sheds & stilted bungalows */
+    if (biome_id == PP_BIOME_CREEK && ((bseed % 100) < 34))
+    {
+        u32 ckh = sea::hash_coord(PP_WORLD_SEED, cx, cz, 0x4352454B);
+        f32 wx  = cx0 + 16.0f + jx;
+        f32 wz  = cz0 + 16.0f + jz;
+        f32 wy  = sea::terrain_height_at(&pw->ter, wx, wz);
+        if (wy < PP_CREEK_WATER_Y + 0.05f || !_ppw_footprint_clear_of_road(pw, wx, wz, 7.5f, 7.5f))
+        {
+            return false;
+        }
+        u8 ck_pool[3];
+        ck_pool[0] = PP_TPL_CREEK_CABIN;
+        ck_pool[1] = PP_TPL_BOAT_SHED;
+        ck_pool[2] = 1; /* weathered riverside bungalow */
+        out->has_bld      = 1;
+        out->bx           = wx;
+        out->bz           = wz;
+        out->q            = (u8)((ckh >> 2) & 3);
+        out->tpl_lot      = ck_pool[ckh % 3];
+        out->variant_seed = bseed | 1;
+        out->tint_col     = _ppw_lot_tint(ckh >> 5, PP_BIOME_CREEK);
+        out->ransacked    = ((ckh >> 8) % 4 == 0) ? 1 : 0;
+        return true;
+    }
+
+    /* 4. Cracked-Sun Anomaly Flats: Monolith Pavilion, weathered Clinic, Slate Depot, Bleached Farmhouse, Foundry .seabld */
+    if (biome_id == PP_BIOME_ANOMALY_FLATS && ((bseed % 100) < 28))
+    {
+        u32 anh = sea::hash_coord(PP_WORLD_SEED, cx, cz, 0x414E4F4D);
+        f32 hx  = cx0 + 16.0f + jx;
+        f32 hz  = cz0 + 16.0f + jz;
+        if (!_ppw_footprint_clear_of_road(pw, hx, hz, 7.5f, 7.5f))
+        {
+            return false;
+        }
+        out->has_bld      = 1;
+        out->bx           = hx;
+        out->bz           = hz;
+        out->q            = (u8)((anh >> 2) & 3);
+        out->variant_seed = bseed | 1;
+        out->tint_col     = _ppw_lot_tint(anh >> 5, PP_BIOME_ANOMALY_FLATS);
+        out->ransacked    = ((anh >> 7) % 3 == 0) ? 1 : 0;
+        u32 pick          = anh % 6;
+        if (pick == 4)
+        {
+            out->is_seabld = 1;
+            out->tpl_lot   = 9; /* foundry.seabld (zMin=-4) */
+            out->z_min     = -4.0f;
+        }
+        else if (pick == 5)
+        {
+            out->is_seabld = 1;
+            out->tpl_lot   = 7; /* clinic.seabld */
+        }
+        else
+        {
+            u8 an_pool[4];
+            an_pool[0] = PP_TPL_MONOLITH_PAVILION;
+            an_pool[1] = 18;               /* weathered clinic */
+            an_pool[2] = 22;               /* slate depot */
+            an_pool[3] = PP_TPL_FARMHOUSE; /* bleached rural shell */
+            out->tpl_lot      = an_pool[pick];
+            out->alt_colorway = (pick == 2) ? 1 : 0;
+        }
+        return true;
+    }
+
+    /* 5. Overgrown Pine Hills: Hunter Cabin, Ranger Station, Timber Ranch, Bungalow, .seabld Depot/Bungalow */
+    if (biome_id == PP_BIOME_PINES && ((bseed % 100) < 28))
+    {
+        u32 pnh = sea::hash_coord(PP_WORLD_SEED, cx, cz, 0x50494E45);
+        f32 hx  = cx0 + 16.0f + jx;
+        f32 hz  = cz0 + 16.0f + jz;
+        if (!_ppw_footprint_clear_of_road(pw, hx, hz, 7.5f, 7.5f))
+        {
+            return false;
+        }
+        out->has_bld      = 1;
+        out->bx           = hx;
+        out->bz           = hz;
+        out->q            = (u8)((pnh >> 2) & 3);
+        out->variant_seed = bseed | 1;
+        out->tint_col     = _ppw_lot_tint(pnh >> 5, PP_BIOME_PINES);
+        out->ransacked    = ((pnh >> 8) % 4 == 0) ? 1 : 0;
+        u32 pick          = pnh % 6;
+        if (pick == 4 || pick == 5)
+        {
+            out->is_seabld = 1;
+            out->tpl_lot   = (pick == 4) ? 0 : 8; /* bungalow.seabld or depot.seabld */
+        }
+        else
+        {
+            u8 pn_pool[4];
+            pn_pool[0] = PP_TPL_HUNTER_CABIN;
+            pn_pool[1] = PP_TPL_RANGER_STATION;
+            pn_pool[2] = 0; /* sage woodland ranch */
+            pn_pool[3] = 1; /* pine bungalow */
+            out->tpl_lot = pn_pool[pick];
+        }
+        return true;
+    }
+
+    /* 6. Dream Suburbia & Endless Paper Plains (mixes 8+ pp4 templates AND runtime .seabld recipes!) */
+    u32 chance = (biome_id == PP_BIOME_SUBURBIA) ? 38 : ((biome_id == PP_BIOME_PLAINS) ? 24 : 0);
+    if (chance > 0 && ((bseed % 100) < chance))
+    {
+        u32 hh = sea::hash_coord(PP_WORLD_SEED, cx, cz, 0x50503434);
+        f32 hx = cx0 + 16.0f + jx;
+        f32 hz = cz0 + 16.0f + jz;
+        if (!_ppw_footprint_clear_of_road(pw, hx, hz, 7.5f, 7.5f))
+        {
+            return false;
+        }
+        out->has_bld      = 1;
+        out->bx           = hx;
+        out->bz           = hz;
+        out->q            = (u8)((hh >> 3) & 3);
+        out->variant_seed = bseed | 1;
+        out->tint_col     = _ppw_lot_tint(hh >> 6, (u8)biome_id);
+        out->ransacked    = ((hh >> 9) % 5 == 0) ? 1 : 0;
+        if (((hh >> 12) % 4) == 0)
+        {
+            out->is_seabld = 1;
+            if (biome_id == PP_BIOME_SUBURBIA)
+            {
+                out->tpl_lot = (u8)((hh >> 14) & 3); /* 0=bungalow, 1=ranch, 2=colonial, 3=split_level */
+            }
+            else
+            {
+                u8 sb_pln[4];
+                sb_pln[0] = 0; /* bungalow */
+                sb_pln[1] = 1; /* ranch */
+                sb_pln[2] = 8; /* depot */
+                sb_pln[3] = 9; /* foundry */
+                u8 pick   = sb_pln[(hh >> 14) & 3];
+                out->tpl_lot = pick;
+                out->z_min   = (pick == 9) ? -4.0f : 0.0f;
+            }
+        }
+        else if (biome_id == PP_BIOME_SUBURBIA)
+        {
+            u8 sub_pool[8];
+            sub_pool[0] = 0;
+            sub_pool[1] = 1;
+            sub_pool[2] = 2;
+            sub_pool[3] = 3;
+            sub_pool[4] = 5;
+            sub_pool[5] = 7;
+            sub_pool[6] = 8;
+            sub_pool[7] = 10;
+            out->tpl_lot = sub_pool[hh & 7];
+        }
+        else
+        {
+            u8 pln_pool[8];
+            pln_pool[0] = PP_TPL_FARMHOUSE;
+            pln_pool[1] = PP_TPL_FARMHOUSE;
+            pln_pool[2] = 0;
+            pln_pool[3] = 1;
+            pln_pool[4] = 5;
+            pln_pool[5] = 8;
+            pln_pool[6] = 22;
+            pln_pool[7] = PP_TPL_HUNTER_CABIN;
+            out->tpl_lot      = pln_pool[hh & 7];
+            out->alt_colorway = (out->tpl_lot == 22 && ((hh >> 5) & 1) != 0) ? 1 : 0;
+        }
+        return true;
+    }
+
+    return false;
+}
+
+//# Pre-mesh chunk hook: stamps a watertight per-building flat terrain pad BEFORE biomes_build_chunk_mesh!
+void _ppw_on_prepare_chunk(u8 *ctx_ptr, sea::biome_chunk_arg_t *arg)
+{
+    pp_world_t *pw = (pp_world_t *)ctx_ptr;
+    if (!pw || !arg || !arg->terrain)
+    {
+        return;
+    }
+    pp_chunk_bld_plan_t plan;
+    if (!_ppw_plan_chunk_building(pw, arg->world, arg->cx, arg->cz, arg->biome_id, &plan) || plan.has_bld == 0)
+    {
+        return;
+    }
+    bool swap  = ((plan.q & 1) != 0);
+    f32  depth = 10.0f - plan.z_min;
+    f32  hx    = swap ? (depth * 0.5f) : 7.0f;
+    f32  hz    = swap ? 7.0f : (depth * 0.5f);
+    f32  pad_y = sea::terrain_height_at(&pw->ter, plan.bx, plan.bz);
+    f32  c0    = sea::terrain_height_at(&pw->ter, plan.bx - hx, plan.bz - hz);
+    f32  c1    = sea::terrain_height_at(&pw->ter, plan.bx + hx, plan.bz - hz);
+    f32  c2    = sea::terrain_height_at(&pw->ter, plan.bx - hx, plan.bz + hz);
+    f32  c3    = sea::terrain_height_at(&pw->ter, plan.bx + hx, plan.bz + hz);
+    pad_y      = (pad_y * 2.0f + c0 + c1 + c2 + c3) / 6.0f;
+    if (arg->biome_id == PP_BIOME_CREEK && pad_y < PP_CREEK_WATER_Y + 0.24f)
+    {
+        pad_y = PP_CREEK_WATER_Y + 0.24f;
+    }
+    /* Keep flat + blend radius strictly within chunk (0..32) interior so adjacent chunk borders NEVER tear! */
+    f32 cx0  = (f32)arg->cx * 32.0f;
+    f32 cz0  = (f32)arg->cz * 32.0f;
+    f32 lx   = plan.bx - cx0;
+    f32 lz   = plan.bz - cz0;
+    f32 maxx = min_f32(lx, 32.0f - lx) - 0.25f;
+    f32 maxz = min_f32(lz, 32.0f - lz) - 0.25f;
+    f32 blnd = 2.4f;
+    f32 phx  = min_f32(hx + 1.4f, maxx - blnd);
+    f32 phz  = min_f32(hz + 1.4f, maxz - blnd);
+    if (phx < hx + 0.2f || phz < hz + 0.2f)
+    {
+        blnd = 1.2f;
+        phx  = min_f32(hx + 1.4f, maxx - blnd);
+        phz  = min_f32(hz + 1.4f, maxz - blnd);
+    }
+    if (phx < 0.5f)
+    {
+        phx = 0.5f;
+    }
+    if (phz < 0.5f)
+    {
+        phz = 0.5f;
+    }
+    if (phx + blnd > maxx)
+    {
+        blnd = max_f32(0.05f, maxx - phx);
+    }
+    if (phz + blnd > maxz)
+    {
+        blnd = max_f32(0.05f, maxz - phz);
+    }
+    sea::terrain_add_chunk_rect_pad(arg->terrain, arg->cx, arg->cz,
+                                    plan.bx, plan.bz, phx, phz, 0.0f, blnd, pad_y);
+}
+
+//# Stamp foundation plinth, solid porch stoop, adaptive ground-reaching stairs, yard props & plot descriptor.
 void _ppw_stamp_proc_building(sea::biome_chunk_arg_t *arg, pp_world_t *pw, u8 biome_id,
-                              u8 tpl_lot, u8 q, f32 bx, f32 bz, vec3_f32_t orig)
+                              u8 tpl_lot, u8 q, f32 bx, f32 bz, vec3_f32_t orig,
+                              u32 variant_seed = 0, u32 tint_col = 0xFFFFFFFF, u8 alt_colorway = 0,
+                              u8 ransacked = 0, u8 is_seabld = 0, f32 z_min = 0.0f)
 {
     if (!arg || !pw || !pw->assets)
     {
         return;
     }
     pp_assets_t *pa = pw->assets;
+    u8  qr   = q & 3;
+    f32 cy   = (qr == 0) ? 1.0f : ((qr == 2) ? -1.0f : 0.0f);
+    f32 sy   = (qr == 1) ? 1.0f : ((qr == 3) ? -1.0f : 0.0f);
+    bool swp = ((qr & 1) != 0);
+    f32 depth = 10.0f - z_min;
+    f32 zmid  = (z_min + 10.0f) * 0.5f;
+    f32 half_w = swp ? (depth * 0.5f) : 7.0f;
+    f32 half_d = swp ? 7.0f : (depth * 0.5f);
 
-    /* Sample terrain across the full 14 x 10 m footprint so ground never pokes through the house floor */
-    f32 x0 = bx - 7.0f;
-    f32 z0 = bz - 5.0f;
+    /* Sample terrain across full footprint + porch overhang so ground NEVER pokes through the house floor */
     f32 max_y = sea::terrain_height_at(&pw->ter, bx, bz);
-    for (i32 iz = 0; iz <= 2; iz++)
+    for (i32 iz = -2; iz <= 2; iz++)
     {
-        for (i32 ix = 0; ix <= 4; ix++)
+        for (i32 ix = -2; ix <= 2; ix++)
         {
-            f32 h = sea::terrain_height_at(&pw->ter, x0 + (f32)ix * 3.5f, z0 + (f32)iz * 5.0f);
+            f32 sx = bx + (f32)ix * (half_w * 0.52f);
+            f32 sz = bz + (f32)iz * (half_d * 0.52f);
+            f32 h  = sea::terrain_height_at(&pw->ter, sx, sz);
             if (h > max_y)
             {
                 max_y = h;
             }
         }
     }
-    /* Ensure creek & anomaly survey buildings never bury their entry below creek water grade */
     if (biome_id == PP_BIOME_CREEK && max_y < PP_CREEK_WATER_Y + 0.18f)
     {
         max_y = PP_CREEK_WATER_Y + 0.18f;
     }
-    f32 hy = max_y + 0.14f;
+    f32 hy = max_y + 0.12f;
 
-    /* Solid level concrete foundation plinth flush under Y = hy (sinks 2.5 m into sloped yards) */
-    _ppw_box(arg->world, arg->slot, pa->m_cube, pa->t_concrete,
-             vec3_f32(bx - orig.x, hy - 1.26f, bz - orig.z),
-             vec3_f32(14.3f, 2.50f, 10.3f), 0xFFD0C8B8, true, false);
+    /* Compute exact rotated NW floor corner (local (7, zmid) maps cleanly to (bx, bz) for all q=0..3!) */
+    vec3_f32_t origin = vec3_f32(bx - (cy * 7.0f + sy * zmid),
+                                 hy,
+                                 bz - (-sy * 7.0f + cy * zmid));
 
-    /* Two wide walkable concrete front entry steps aligned to the front doorway (risers <= 0.35 m) */
-    f32 fdir = (q == 2) ? -1.0f : 1.0f;
-    f32 fz   = bz + fdir * 5.55f;
-    _ppw_box(arg->world, arg->slot, pa->m_cube, pa->t_concrete,
-             vec3_f32(bx - orig.x, hy - 0.72f, fz - orig.z),
-             vec3_f32(3.4f, 1.00f, 1.15f), 0xFFD8D0C0, true, false);
-    _ppw_box(arg->world, arg->slot, pa->m_cube, pa->t_concrete,
-             vec3_f32(bx - orig.x, hy - 1.02f, fz + fdir * 0.95f - orig.z),
-             vec3_f32(3.6f, 1.00f, 1.05f), 0xFFCFC7B7, true, false);
+    /* Register plot FIRST so we never stamp bare concrete slabs if slots were ever full */
+    if (_ppw_register_proc_plot(pw, arg->cx, arg->cz, tpl_lot, qr, biome_id, origin,
+                                variant_seed, tint_col, alt_colorway, ransacked, is_seabld, z_min) < 0)
+    {
+        return;
+    }
+    pw->houses_spawned++;
+    pw->house_arch_counts[(u32)tpl_lot & 3]++;
 
-    /* Subtle yard/curb dressing (mailbox + lone tree on side yard, keeping doorway completely clear) */
+    /* Solid level concrete foundation plinth flush under Y = hy (rotates for q=0..3, sinks 3.0 m into slopes) */
+    f32 fnd_w = swp ? (depth + 0.36f) : 14.36f;
+    f32 fnd_d = swp ? 14.36f : (depth + 0.36f);
+    _ppw_box(arg->world, arg->slot, pa->m_cube, pa->t_concrete,
+             vec3_f32(bx - orig.x, hy - 1.51f, bz - orig.z),
+             vec3_f32(fnd_w, 3.00f, fnd_d), 0xFFD0C8B8, true, false);
+
+    /* Front outward vector (local +Z -> (sy, cy)) and doorway threshold at local (7.0, 10.0) */
+    f32 fx   = sy;
+    f32 fz   = cy;
+    f32 rx   = cy;
+    f32 rz   = -sy;
+    f32 dwx  = origin.x + cy * 7.0f + sy * 10.0f;
+    f32 dwz  = origin.z - sy * 7.0f + cy * 10.0f;
+
+    /* Solid porch stoop landing directly beneath doorway (eliminates hollow stoop gap!) */
+    f32 stp_w = swp ? 1.50f : 4.20f;
+    f32 stp_d = swp ? 4.20f : 1.50f;
+    _ppw_box(arg->world, arg->slot, pa->m_cube, pa->t_concrete,
+             vec3_f32(dwx + fx * 0.72f - orig.x, hy - 1.27f, dwz + fz * 0.72f - orig.z),
+             vec3_f32(stp_w, 2.50f, stp_d), 0xFFD8D0C0, true, false);
+
+    /* Adaptive ground-reaching front stairs (riser <= 0.18 m, up to 10 solid treads down to real terrain!) */
+    f32 tr_w = swp ? 0.66f : 3.80f;
+    f32 tr_d = swp ? 3.80f : 0.66f;
+    for (i32 si = 0; si < 10; si++)
+    {
+        f32 dist   = 1.68f + (f32)si * 0.56f;
+        f32 tx     = dwx + fx * dist;
+        f32 tz     = dwz + fz * dist;
+        f32 top_y  = hy - 0.18f * (f32)(si + 1);
+        f32 gy     = sea::terrain_height_at(&pw->ter, tx, tz);
+        _ppw_box(arg->world, arg->slot, pa->m_cube, pa->t_concrete,
+                 vec3_f32(tx - orig.x, top_y - 0.90f, tz - orig.z),
+                 vec3_f32(tr_w, 1.80f, tr_d), ((si & 1) == 0) ? 0xFFD2CABA : 0xFFC8C0B0, true, false);
+        if (top_y <= gy + 0.16f)
+        {
+            break;
+        }
+    }
+
+    /* Rich per-lot yard dressing (destructible mailbox, wooden crates, picket fences, trash cans & parked cars!) */
+    f32 lot_yaw = (f32)qr * HALF_PI_F32;
+    u32 ys      = (variant_seed != 0) ? variant_seed : sea::hash_coord(PP_WORLD_SEED, arg->cx, arg->cz, 0x59415244);
     if (biome_id == PP_BIOME_SUBURBIA || biome_id == PP_BIOME_PLAINS)
     {
-        f32 mbx = bx - fdir * 5.8f;
-        f32 mbz = bz + fdir * 7.2f;
+        f32 mbx = dwx - rx * 5.6f + fx * 2.4f;
+        f32 mbz = dwz - rz * 5.6f + fz * 2.4f;
         f32 mby = sea::terrain_height_at(&pw->ter, mbx, mbz);
-        _ppw_solid_prop(arg->world, arg->slot, pa->m_mailbox, 0,
-                        vec3_f32(mbx - orig.x, mby, mbz - orig.z),
-                        vec3_f32(0.0f, (q == 2) ? PI_F32 : 0.0f, 0.0f),
-                        vec3_f32(0.95f, 0.95f, 0.95f), 0xFFFFFFFF);
+        u64 mbh = _ppw_solid_prop(arg->world, arg->slot, pa->m_mailbox, 0,
+                                  vec3_f32(mbx - orig.x, mby, mbz - orig.z),
+                                  vec3_f32(0.0f, lot_yaw, 0.0f),
+                                  vec3_f32(0.95f, 0.95f, 0.95f), 0xFFFFFFFF);
+        if (mbh != 0)
+        {
+            world_register_destructible(pw, arg->world, arg->slot, arg->cx, arg->cz,
+                                        0x4D420000 | (ys & 0xFFFF), mbh, PP_DEST_MAT_METAL, 4, 18.0f,
+                                        vec3_f32(mbx, mby, mbz), lot_yaw, false, false);
+        }
+
+        /* Destructible side-yard supply crate (100% of procedural lots drop planks/cloth/nails!) */
+        f32 crx = dwx + rx * 5.8f + fx * 1.4f;
+        f32 crz = dwz + rz * 5.8f + fz * 1.4f;
+        f32 cry = sea::terrain_height_at(&pw->ter, crx, crz);
+        u64 crh = _ppw_solid_prop(arg->world, arg->slot, pa->m_loot_crate, 0,
+                                  vec3_f32(crx - orig.x, cry, crz - orig.z),
+                                  vec3_f32(0.0f, lot_yaw + 0.35f, 0.0f),
+                                  vec3_f32(1.05f, 1.05f, 1.05f), 0xFFFFFFFF);
+        if (crh != 0)
+        {
+            world_register_destructible(pw, arg->world, arg->slot, arg->cx, arg->cz,
+                                        0x43520000 | (ys & 0xFFFF), crh, PP_DEST_MAT_WOOD, (u8)(ys % 3), 20.0f,
+                                        vec3_f32(crx, cry, crz), lot_yaw + 0.35f, false, false);
+        }
+
+        /* Alternating picket fence section + galvanized trash can (both destructible!) */
+        if ((ys & 1) == 0 && pa->m_fence_picket != 0)
+        {
+            f32 fnx = dwx - rx * 8.4f - fx * 1.0f;
+            f32 fnz = dwz - rz * 8.4f - fz * 1.0f;
+            f32 fny = sea::terrain_height_at(&pw->ter, fnx, fnz);
+            u64 fnh = _ppw_solid_prop(arg->world, arg->slot, pa->m_fence_picket, 0,
+                                      vec3_f32(fnx - orig.x, fny, fnz - orig.z),
+                                      vec3_f32(0.0f, lot_yaw + HALF_PI_F32, 0.0f),
+                                      vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+            if (fnh != 0)
+            {
+                world_register_destructible(pw, arg->world, arg->slot, arg->cx, arg->cz,
+                                            0x464E0000 | (ys & 0xFFFF), fnh, PP_DEST_MAT_WOOD, 0, 22.0f,
+                                            vec3_f32(fnx, fny, fnz), lot_yaw + HALF_PI_F32, false, false);
+            }
+        }
+        if (((ys >> 1) & 1) == 0 && pa->m_trash_can != 0)
+        {
+            f32 tcx = dwx + rx * 6.8f + fx * 2.8f;
+            f32 tcz = dwz + rz * 6.8f + fz * 2.8f;
+            f32 tcy = sea::terrain_height_at(&pw->ter, tcx, tcz);
+            u64 tch = _ppw_solid_prop(arg->world, arg->slot, pa->m_trash_can, 0,
+                                      vec3_f32(tcx - orig.x, tcy, tcz - orig.z),
+                                      vec3_f32(0.0f, lot_yaw + 0.2f, 0.0f),
+                                      vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+            if (tch != 0)
+            {
+                world_register_destructible(pw, arg->world, arg->slot, arg->cx, arg->cz,
+                                            0x54430000 | (ys & 0xFFFF), tch, PP_DEST_MAT_METAL, 4, 18.0f,
+                                            vec3_f32(tcx, tcy, tcz), lot_yaw + 0.2f, false, false);
+            }
+        }
+        /* Occasional parked driveway sedan/pickup on suburban/rural yards */
+        if (((ys >> 2) % 3) == 0)
+        {
+            u64 cmh = ((ys & 8) != 0 && pa->m_v3_pickup != 0) ? pa->m_v3_pickup
+                    : ((pa->m_v3_sedan != 0) ? pa->m_v3_sedan : pa->m_sedan);
+            f32 vx  = dwx + rx * 8.6f + fx * 3.8f;
+            f32 vz  = dwz + rz * 8.6f + fz * 3.8f;
+            if (cmh != 0 && sea::biomes_road_mask(&pw->bw, vx, vz) < 0.06f)
+            {
+                f32 vy = sea::terrain_height_at(&pw->ter, vx, vz);
+                _ppw_solid_prop(arg->world, arg->slot, cmh, 0,
+                                vec3_f32(vx - orig.x, vy, vz - orig.z),
+                                vec3_f32(0.0f, lot_yaw + 0.12f, 0.0f),
+                                vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+            }
+        }
+    }
+    else if (biome_id == PP_BIOME_STRIP_MALL || biome_id == PP_BIOME_HIGHWAY || biome_id == PP_BIOME_PINES)
+    {
+        /* Destructible supply crate near every commercial/cabin rear or side corner */
+        f32 crx = dwx + rx * 6.4f + fx * 1.6f;
+        f32 crz = dwz + rz * 6.4f + fz * 1.6f;
+        f32 cry = sea::terrain_height_at(&pw->ter, crx, crz);
+        u64 crh = _ppw_solid_prop(arg->world, arg->slot, pa->m_loot_crate, 0,
+                                  vec3_f32(crx - orig.x, cry, crz - orig.z),
+                                  vec3_f32(0.0f, lot_yaw + 0.2f, 0.0f),
+                                  vec3_f32(1.05f, 1.05f, 1.05f), 0xFFFFFFFF);
+        if (crh != 0)
+        {
+            world_register_destructible(pw, arg->world, arg->slot, arg->cx, arg->cz,
+                                        0x43520000 | (ys & 0xFFFF), crh, PP_DEST_MAT_WOOD, (u8)(ys % 3), 20.0f,
+                                        vec3_f32(crx, cry, crz), lot_yaw + 0.2f, false, false);
+        }
     }
 
-    vec3_f32_t origin = (q == 2) ? vec3_f32(bx + 7.0f, hy, bz + 5.0f) : vec3_f32(bx - 7.0f, hy, bz - 5.0f);
-    if (_ppw_register_proc_plot(pw, arg->cx, arg->cz, tpl_lot, q, biome_id, origin) >= 0)
+    /* Creek Cabin lore_anchor: spawn readable Creek Cabin Poem inside poem_room desk (rotated for all q=0..3!) */
+    if (is_seabld == 0 && tpl_lot == PP_TPL_CREEK_CABIN)
     {
-        pw->houses_spawned++;
-        pw->house_arch_counts[(u32)tpl_lot & 3]++;
-    }
-
-    /* Creek Cabin lore_anchor: spawn readable Creek Cabin Poem inside poem_room desk */
-    if (tpl_lot == PP_TPL_CREEK_CABIN)
-    {
-        f32 sdir = (q == 2) ? -1.0f : 1.0f;
-        vec3_f32_t pglo = vec3_f32(origin.x + sdir * 10.5f, origin.y + 0.80f, origin.z + sdir * 6.22f);
+        vec3_f32_t pglo = vec3_f32(origin.x + cy * 10.5f + sy * 6.22f,
+                                   origin.y + 0.80f,
+                                   origin.z - sy * 10.5f + cy * 6.22f);
         vec3_f32_t ploc = vec3_f32(pglo.x - orig.x, pglo.y, pglo.z - orig.z);
         i32 sslot = -1;
         for (u32 si = 0; si < PP_MAX_HOUSE_SCRAPS; si++)
@@ -2232,11 +3209,11 @@ void _ppw_stamp_proc_building(sea::biome_chunk_arg_t *arg, pp_world_t *pw, u8 bi
             u64 sh = sea::spawn_asset(arg->world, use_v3_lp ? pa->m_drop_lore_paper : pa->m_flyer,
                                       use_v3_lp ? 0 : pa->t_flyer, ploc,
                                       vec3_f32(0.0f, 0.25f, 0.0f),
-                                      use_v3_lp ? vec3_f32(1.25f, 1.25f, 1.25f) : vec3_f32(1.45f, 1.45f, 1.45f),
+                                      use_v3_lp ? vec3_f32(1.45f, 1.45f, 1.45f) : vec3_f32(1.65f, 1.65f, 1.65f),
                                       use_v3_lp ? 0xFFFFFFFF : 0xFFFFEAB0);
             if (sh != 0)
             {
-                sea::entity_set_emissive(sea::entity_get(arg->world, sh), 1.0f, 0.90f, 0.62f, 1.25f);
+                sea::entity_set_emissive(sea::entity_get(arg->world, sh), 1.0f, 0.90f, 0.56f, 1.35f);
                 sea::chunk_track_entity(arg->slot, sh);
                 sc->active     = 1;
                 sc->read       = 0;
@@ -2440,23 +3417,43 @@ void _ppw_on_spawn_chunk(u8 *ctx_ptr, sea::biome_chunk_arg_t *arg)
                                       vec3_f32(PP_ORIGIN_HOUSE_X, hy, PP_ORIGIN_HOUSE_Z),
                                       vec3_f32(8.0f, 4.0f, 6.0f), 0.0f);
 
-        /* V2 picket yard fences + utility poles + tall pines framing Origin House */
+        /* V2 picket yard fences (destructible!) + utility poles + tall pines framing Origin House */
         if (pa->m_fence_picket != 0)
         {
             for (i32 fi = 0; fi < 3; fi++)
             {
-                _ppw_solid_prop(arg->world, arg->slot, pa->m_fence_picket, 0,
-                                vec3_f32(hl.x - 6.8f, hl.y, hl.z - 4.0f + (f32)fi * 3.3f),
-                                vec3_f32(0.0f, HALF_PI_F32, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
-                _ppw_solid_prop(arg->world, arg->slot, pa->m_fence_picket, 0,
-                                vec3_f32(hl.x + 10.4f, hl.y, hl.z - 4.0f + (f32)fi * 3.3f),
-                                vec3_f32(0.0f, HALF_PI_F32, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+                f32 fx0 = PP_ORIGIN_HOUSE_X - 6.8f;
+                f32 fz0 = PP_ORIGIN_HOUSE_Z - 4.0f + (f32)fi * 3.3f;
+                u64 f0h = _ppw_solid_prop(arg->world, arg->slot, pa->m_fence_picket, 0,
+                                          vec3_f32(hl.x - 6.8f, hl.y, hl.z - 4.0f + (f32)fi * 3.3f),
+                                          vec3_f32(0.0f, HALF_PI_F32, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+                if (f0h != 0)
+                {
+                    world_register_destructible(pw, arg->world, arg->slot, 0, 0, 0x464E0100 + (u32)fi, f0h,
+                                                PP_DEST_MAT_WOOD, 0, 22.0f, vec3_f32(fx0, hy, fz0), HALF_PI_F32, false, false);
+                }
+                f32 fx1 = PP_ORIGIN_HOUSE_X + 10.4f;
+                u64 f1h = _ppw_solid_prop(arg->world, arg->slot, pa->m_fence_picket, 0,
+                                          vec3_f32(hl.x + 10.4f, hl.y, hl.z - 4.0f + (f32)fi * 3.3f),
+                                          vec3_f32(0.0f, HALF_PI_F32, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+                if (f1h != 0)
+                {
+                    world_register_destructible(pw, arg->world, arg->slot, 0, 0, 0x464E0200 + (u32)fi, f1h,
+                                                PP_DEST_MAT_WOOD, 0, 22.0f, vec3_f32(fx1, hy, fz0), HALF_PI_F32, false, false);
+                }
             }
             for (i32 bi = 0; bi < 5; bi++)
             {
-                _ppw_solid_prop(arg->world, arg->slot, pa->m_fence_picket, 0,
-                                vec3_f32(hl.x - 5.2f + (f32)bi * 3.4f, hl.y, hl.z - 6.2f),
-                                vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+                f32 fxb = PP_ORIGIN_HOUSE_X - 5.2f + (f32)bi * 3.4f;
+                f32 fzb = PP_ORIGIN_HOUSE_Z - 6.2f;
+                u64 fbh = _ppw_solid_prop(arg->world, arg->slot, pa->m_fence_picket, 0,
+                                          vec3_f32(hl.x - 5.2f + (f32)bi * 3.4f, hl.y, hl.z - 6.2f),
+                                          vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+                if (fbh != 0)
+                {
+                    world_register_destructible(pw, arg->world, arg->slot, 0, 0, 0x464E0300 + (u32)bi, fbh,
+                                                PP_DEST_MAT_WOOD, 0, 22.0f, vec3_f32(fxb, hy, fzb), 0.0f, false, false);
+                }
             }
         }
         else
@@ -2563,20 +3560,32 @@ void _ppw_on_spawn_chunk(u8 *ctx_ptr, sea::biome_chunk_arg_t *arg)
                         vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
         f32 tc0y = _ppw_culdesac_surface_y(pw, PP_ORIGIN_HOUSE_X + 9.2f, PP_ORIGIN_HOUSE_Z + 6.4f);
         f32 tc1y = _ppw_culdesac_surface_y(pw, PP_ORIGIN_HOUSE_X + 9.8f, PP_ORIGIN_HOUSE_Z + 6.9f);
-        _ppw_solid_prop(arg->world, arg->slot, pa->m_trash_can, 0,
-                        vec3_f32(hl.x + 9.2f, tc0y, hl.z + 6.4f),
-                        vec3_f32(0.0f, 0.2f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
-        _ppw_solid_prop(arg->world, arg->slot, pa->m_trash_can, 0,
-                        vec3_f32(hl.x + 9.8f, tc1y, hl.z + 6.9f),
-                        vec3_f32(0.0f, -0.4f, 0.0f), vec3_f32(0.95f, 0.95f, 0.95f), 0xFFFFFFFF);
+        u64 tc0h = _ppw_solid_prop(arg->world, arg->slot, pa->m_trash_can, 0,
+                                   vec3_f32(hl.x + 9.2f, tc0y, hl.z + 6.4f),
+                                   vec3_f32(0.0f, 0.2f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+        if (tc0h != 0)
+        {
+            world_register_destructible(pw, arg->world, arg->slot, 0, 0, 0x54430001, tc0h,
+                                        PP_DEST_MAT_METAL, 4, 18.0f,
+                                        vec3_f32(PP_ORIGIN_HOUSE_X + 9.2f, tc0y, PP_ORIGIN_HOUSE_Z + 6.4f), 0.2f, false, false);
+        }
+        u64 tc1h = _ppw_solid_prop(arg->world, arg->slot, pa->m_trash_can, 0,
+                                   vec3_f32(hl.x + 9.8f, tc1y, hl.z + 6.9f),
+                                   vec3_f32(0.0f, -0.4f, 0.0f), vec3_f32(0.95f, 0.95f, 0.95f), 0xFFFFFFFF);
+        if (tc1h != 0)
+        {
+            world_register_destructible(pw, arg->world, arg->slot, 0, 0, 0x54430002, tc1h,
+                                        PP_DEST_MAT_METAL, 4, 18.0f,
+                                        vec3_f32(PP_ORIGIN_HOUSE_X + 9.8f, tc1y, PP_ORIGIN_HOUSE_Z + 6.9f), -0.4f, false, false);
+        }
 
-        /* 6 animated drifting graduation flyers along the sunlit front street & curb */
+        /* 6 animated drifting graduation flyers along the sunlit front street & curb (surface-aware Y!) */
         pw->flyer_count = 0;
         for (i32 fi = 0; fi < PP_MAX_FLYERS; fi++)
         {
             f32 fx = 3.0f + (f32)fi * 4.4f;
             f32 fz = 23.4f + (f32)(fi & 1) * 2.8f;
-            f32 fy = sea::terrain_height_at(&pw->ter, fx, fz) + 0.14f + (f32)(fi % 3) * 0.18f;
+            f32 fy = _ppw_culdesac_surface_y(pw, fx, fz) + 0.16f + (f32)(fi % 3) * 0.16f;
             u64 fl = sea::spawn_asset(arg->world, pa->m_flyer, pa->t_flyer,
                                       vec3_f32(fx - orig.x, fy, fz - orig.z),
                                       vec3_f32(0.18f, (f32)fi * 0.9f, 0.12f),
@@ -2769,15 +3778,21 @@ void _ppw_on_spawn_chunk(u8 *ctx_ptr, sea::biome_chunk_arg_t *arg)
     {
         f32 qy = sea::terrain_height_at(&pw->ter, PP_OBSERVATORY_X, PP_OBSERVATORY_Z);
         vec3_f32_t ql = vec3_f32(PP_OBSERVATORY_X - orig.x, qy, PP_OBSERVATORY_Z - orig.z);
-        /* Stepped white concrete observatory plinth + walkable 5-step front stairs (<=0.38m risers) + V2 dome */
+        /* Stepped white concrete observatory plinth (deep 2m skirt prevents floating corners) + stairs + V2 dome + field workbench */
         _ppw_box(arg->world, arg->slot, pa->m_cube, pa->t_concrete,
-                 vec3_f32(ql.x, ql.y + 1.0f, ql.z), vec3_f32(14.0f, 2.0f, 14.0f), 0xFFE6E0D0, true);
-        for (i32 os = 0; os < 5; os++)
+                 vec3_f32(ql.x, ql.y, ql.z), vec3_f32(14.0f, 4.0f, 14.0f), 0xFFE6E0D0, true);
+        for (i32 os = 0; os < 6; os++)
         {
-            f32 sh = 0.38f * (f32)(os + 1);
-            f32 sz = ql.z + 9.40f - (f32)os * 0.56f;
+            f32 top_s = 0.34f * (f32)(os + 1);
+            f32 sz    = ql.z + 9.75f - (f32)os * 0.52f;
             _ppw_box(arg->world, arg->slot, pa->m_cube, pa->t_concrete,
-                     vec3_f32(ql.x, ql.y + sh * 0.5f, sz), vec3_f32(3.6f, sh, 0.62f), 0xFFDCD5C5, true);
+                     vec3_f32(ql.x, ql.y + top_s - 0.95f, sz), vec3_f32(3.8f, 1.90f, 0.62f), 0xFFDCD5C5, true);
+        }
+        if (pa->m_bench != 0)
+        {
+            _ppw_solid_prop(arg->world, arg->slot, pa->m_bench, 0,
+                            vec3_f32(ql.x + 4.4f, ql.y + 2.0f, ql.z + 4.6f),
+                            vec3_f32(0.0f, -HALF_PI_F32, 0.0f), vec3_f32(1.05f, 1.05f, 1.05f), 0xFFFFFFFF);
         }
         if (pa->m_lm_obs_dome != 0)
         {
@@ -2857,73 +3872,94 @@ void _ppw_on_spawn_chunk(u8 *ctx_ptr, sea::biome_chunk_arg_t *arg)
     sea::rng_t rng;
     sea::rng_seed_chunk(&rng, PP_WORLD_SEED, arg->cx, arg->cz, 0x50500001);
 
+    /* Query deterministic building plan (identical to _ppw_on_prepare_chunk so flat pad aligns 100%!) */
+    pp_chunk_bld_plan_t bplan;
+    bool has_bplan = _ppw_plan_chunk_building(pw, arg->world, arg->cx, arg->cz, arg->biome_id, &bplan);
+
     /* Strip Mall storefronts & parking lots (pinned unconditionally at Strip Mall landmark chunk 11, 5!) */
     bool pinned_mall = (arg->cx == 11 && arg->cz == 5);
-    if (pinned_mall || (arg->biome_id == PP_BIOME_STRIP_MALL && sea::rng_chance(&rng, 0.45f)))
+    if (pinned_mall || (arg->biome_id == PP_BIOME_STRIP_MALL && has_bplan))
     {
-        u8 mall_pool[7];
-        mall_pool[0] = PP_TPL_HARDWARE_STORE; /* V4 hardware_store (Crowbar lockup!) */
-        mall_pool[1] = PP_TPL_LAUNDROMAT;     /* V4 laundromat (washer_bank floor) */
-        mall_pool[2] = 12;                    /* deli_mart double storefront */
-        mall_pool[3] = 13;                    /* quick_mart */
-        mall_pool[4] = 14;                    /* video_club */
-        mall_pool[5] = 18;                    /* clinic */
-        mall_pool[6] = 22;                    /* depot */
         u32 mh  = sea::hash_coord(PP_WORLD_SEED, arg->cx, arg->cz, 0x4D414C4C);
-        u8  tpl = pinned_mall ? 13 : mall_pool[mh % 7];
-        f32 sx  = pinned_mall ? 368.0f : (cx0 + 16.0f);
-        f32 sz  = pinned_mall ? 171.0f : (cz0 + 16.0f);
-        u8  mq  = pinned_mall ? 0 : (u8)(((mh >> 3) & 1) ? 2 : 0);
-        _ppw_stamp_proc_building(arg, pw, PP_BIOME_STRIP_MALL, tpl, mq, sx, sz, orig);
+        f32 sx  = has_bplan ? bplan.bx : 368.0f;
+        f32 sz  = has_bplan ? bplan.bz : 171.0f;
+        u8  mq  = has_bplan ? bplan.q : 0;
+        u8  tpl = has_bplan ? bplan.tpl_lot : 13;
+        _ppw_stamp_proc_building(arg, pw, PP_BIOME_STRIP_MALL, tpl, mq, sx, sz, orig,
+                                 bplan.variant_seed, bplan.tint_col, bplan.alt_colorway,
+                                 bplan.ransacked, bplan.is_seabld, bplan.z_min);
 
-        f32 sy = sea::terrain_height_at(&pw->ter, sx, sz);
+        f32 sy   = sea::terrain_height_at(&pw->ter, sx, sz);
+        f32 cy_q = (mq == 0) ? 1.0f : ((mq == 2) ? -1.0f : 0.0f);
+        f32 sy_q = (mq == 1) ? 1.0f : ((mq == 3) ? -1.0f : 0.0f);
+        f32 fx   = sy_q;
+        f32 fz   = cy_q;
+        f32 rx   = cy_q;
+        f32 rz   = -sy_q;
+        f32 myaw = (f32)(mq & 3) * HALF_PI_F32;
+
         if (pa->m_lm_strip_mall_sign != 0)
         {
             u64 sgn = sea::spawn_asset(arg->world, pa->m_lm_strip_mall_sign, 0,
-                                       vec3_f32(sx - orig.x, sy + 4.45f, sz - orig.z + 5.4f),
-                                       vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+                                       vec3_f32(sx + fx * 5.4f - orig.x, sy + 4.45f, sz + fz * 5.4f - orig.z),
+                                       vec3_f32(0.0f, myaw, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
             if (sgn != 0)
             {
                 sea::entity_set_emissive(sea::entity_get(arg->world, sgn), 1.0f, 0.65f, 0.42f, 3.0f);
                 sea::chunk_track_entity(arg->slot, sgn);
             }
         }
-        /* V4 Strip Mall curbside props: open bus stop shelter, open cart corral, newspaper boxes & dumpster */
-        f32 fdir = (mq == 2) ? -1.0f : 1.0f;
-        f32 curby = sea::terrain_height_at(&pw->ter, sx - 6.0f, sz + fdir * 8.2f);
+        /* Pinned Strip Mall field workbench outside hardware alcove */
+        if (pinned_mall && pa->m_bench != 0)
+        {
+            f32 wbx = PP_STRIP_MALL_X - 4.4f;
+            f32 wbz = PP_STRIP_MALL_Z + 2.4f;
+            f32 wby = sea::terrain_height_at(&pw->ter, wbx, wbz);
+            _ppw_solid_prop(arg->world, arg->slot, pa->m_bench, 0,
+                            vec3_f32(wbx - orig.x, wby, wbz - orig.z),
+                            vec3_f32(0.0f, HALF_PI_F32, 0.0f), vec3_f32(1.05f, 1.05f, 1.05f), 0xFFFFFFFF);
+        }
+        /* V4 Strip Mall curbside props rotated cleanly to match storefront facing */
+        f32 nbx = sx - rx * 6.0f + fx * 8.2f;
+        f32 nbz = sz - rz * 6.0f + fz * 8.2f;
         _ppw_solid_prop(arg->world, arg->slot, pa->m_v4_newspaper_boxes, 0,
-                        vec3_f32(sx - 6.0f - orig.x, curby, sz + fdir * 8.2f - orig.z),
-                        vec3_f32(0.0f, (mq == 2) ? PI_F32 : 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
-        f32 dmpy = sea::terrain_height_at(&pw->ter, sx + 9.2f, sz - fdir * 2.5f);
+                        vec3_f32(nbx - orig.x, sea::terrain_height_at(&pw->ter, nbx, nbz), nbz - orig.z),
+                        vec3_f32(0.0f, myaw, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+        f32 dmx = sx + rx * 9.2f - fx * 2.5f;
+        f32 dmz = sz + rz * 9.2f - fz * 2.5f;
         _ppw_solid_prop(arg->world, arg->slot, pa->m_v4_dumpster_green, 0,
-                        vec3_f32(sx + 9.2f - orig.x, dmpy, sz - fdir * 2.5f - orig.z),
-                        vec3_f32(0.0f, HALF_PI_F32, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+                        vec3_f32(dmx - orig.x, sea::terrain_height_at(&pw->ter, dmx, dmz), dmz - orig.z),
+                        vec3_f32(0.0f, myaw + HALF_PI_F32, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+        f32 bsx = sx + rx * 5.6f + fx * 9.8f;
+        f32 bsz = sz + rz * 5.6f + fz * 9.8f;
+        f32 bsy = sea::terrain_height_at(&pw->ter, bsx, bsz);
         if ((mh & 1) == 0)
         {
-            f32 bsy = sea::terrain_height_at(&pw->ter, sx + 5.6f, sz + fdir * 9.8f);
             _ppw_spawn_open_frame(arg->world, arg->slot, pa->m_v4_bus_stop_shelter,
-                                  vec3_f32(sx + 5.6f - orig.x, bsy, sz + fdir * 9.8f - orig.z),
+                                  vec3_f32(bsx - orig.x, bsy, bsz - orig.z),
                                   1.65f, 0.70f, 0.16f, 2.35f, 2.32f, 3.6f, 0.16f, 1.6f, true);
         }
         else
         {
-            f32 ccy = sea::terrain_height_at(&pw->ter, sx + 5.6f, sz + fdir * 9.8f);
             _ppw_spawn_open_frame(arg->world, arg->slot, pa->m_v4_shopping_cart_corral,
-                                  vec3_f32(sx + 5.6f - orig.x, ccy, sz + fdir * 9.8f - orig.z),
+                                  vec3_f32(bsx - orig.x, bsy, bsz - orig.z),
                                   1.95f, 2.10f, 0.16f, 1.15f, 0.0f, 0.0f, 0.0f, 0.0f, false);
         }
-        if (tpl == PP_TPL_LAUNDROMAT && pa->m_v4_washer_bank != 0)
+        if (bplan.is_seabld == 0 && tpl == PP_TPL_LAUNDROMAT && pa->m_v4_washer_bank != 0)
         {
-            f32 wby = sea::terrain_height_at(&pw->ter, sx - 9.0f, sz - fdir * 2.0f);
+            f32 wbx = sx - rx * 9.0f - fx * 2.0f;
+            f32 wbz = sz - rz * 9.0f - fz * 2.0f;
             _ppw_solid_prop(arg->world, arg->slot, pa->m_v4_washer_bank, 0,
-                            vec3_f32(sx - 9.0f - orig.x, wby, sz - fdir * 2.0f - orig.z),
-                            vec3_f32(0.0f, 0.25f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+                            vec3_f32(wbx - orig.x, sea::terrain_height_at(&pw->ter, wbx, wbz), wbz - orig.z),
+                            vec3_f32(0.0f, myaw + 0.25f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
         }
         if (!pinned_mall)
         {
+            f32 ppx = sx - rx * 6.2f + fx * 6.2f;
+            f32 ppz = sz - rz * 6.2f + fz * 6.2f;
             u64 pp = sea::spawn_asset(arg->world, pa->m_payphone, 0,
-                                      vec3_f32(sx - orig.x - 6.2f, sy, sz - orig.z + 6.2f),
-                                      vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+                                      vec3_f32(ppx - orig.x, sea::terrain_height_at(&pw->ter, ppx, ppz), ppz - orig.z),
+                                      vec3_f32(0.0f, myaw, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
             if (pp != 0)
             {
                 sea::chunk_track_entity(arg->slot, pp);
@@ -2932,43 +3968,51 @@ void _ppw_on_spawn_chunk(u8 *ctx_ptr, sea::biome_chunk_arg_t *arg)
         return;
     }
 
-    /* Jammed Highway roadside gas stations, diners, rest pavilions, gantry signs & barriers */
-    if (arg->biome_id == PP_BIOME_HIGHWAY && sea::rng_chance(&rng, 0.44f))
+    /* Jammed Highway roadside gas stations, diners, depots, gantry signs & barriers */
+    if (arg->biome_id == PP_BIOME_HIGHWAY)
     {
-        u32 hwh = sea::hash_coord(PP_WORLD_SEED, arg->cx, arg->cz, 0x48575934);
-        f32 hx  = cx0 + 16.0f;
-        f32 hz  = cz0 + 16.0f;
-        if (sea::biomes_road_mask(&pw->bw, hx, hz) < 0.08f)
+        if (has_bplan)
         {
-            u8 tpl  = ((hwh & 1) == 0) ? PP_TPL_HIGHWAY_GAS_STATION : PP_TPL_ROADSIDE_DINER;
-            u8 hq   = (u8)(((hwh >> 2) & 1) ? 2 : 0);
-            f32 fd  = (hq == 2) ? -1.0f : 1.0f;
-            _ppw_stamp_proc_building(arg, pw, PP_BIOME_HIGHWAY, tpl, hq, hx, hz, orig);
-            if (tpl == PP_TPL_HIGHWAY_GAS_STATION)
+            f32 hx   = bplan.bx;
+            f32 hz   = bplan.bz;
+            u8  hq   = bplan.q;
+            f32 cy_q = (hq == 0) ? 1.0f : ((hq == 2) ? -1.0f : 0.0f);
+            f32 sy_q = (hq == 1) ? 1.0f : ((hq == 3) ? -1.0f : 0.0f);
+            f32 fx   = sy_q;
+            f32 fz   = cy_q;
+            f32 rx   = cy_q;
+            f32 rz   = -sy_q;
+            _ppw_stamp_proc_building(arg, pw, PP_BIOME_HIGHWAY, bplan.tpl_lot, hq, hx, hz, orig,
+                                     bplan.variant_seed, bplan.tint_col, bplan.alt_colorway,
+                                     bplan.ransacked, bplan.is_seabld, bplan.z_min);
+            if (bplan.is_seabld == 0 && bplan.tpl_lot == PP_TPL_HIGHWAY_GAS_STATION)
             {
-                f32 py = sea::terrain_height_at(&pw->ter, hx, hz + fd * 9.5f);
+                f32 px = hx + fx * 9.5f;
+                f32 pz = hz + fz * 9.5f;
+                f32 py = sea::terrain_height_at(&pw->ter, px, pz);
                 _ppw_spawn_open_frame(arg->world, arg->slot, pa->m_v4_gas_pump_island,
-                                      vec3_f32(hx - orig.x, py, hz + fd * 9.5f - orig.z),
+                                      vec3_f32(px - orig.x, py, pz - orig.z),
                                       1.40f, 0.90f, 0.55f, 1.65f, 3.55f, 5.0f, 0.35f, 2.0f, false);
+                f32 jx = hx - rx * 6.5f + fx * 10.5f;
+                f32 jz = hz - rz * 6.5f + fz * 10.5f;
                 _ppw_solid_prop(arg->world, arg->slot, pa->m_v4_hwy_jersey_barrier, 0,
-                                vec3_f32(hx - 6.5f - orig.x, py, hz + fd * 10.5f - orig.z),
-                                vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+                                vec3_f32(jx - orig.x, sea::terrain_height_at(&pw->ter, jx, jz), jz - orig.z),
+                                vec3_f32(0.0f, (f32)(hq & 3) * HALF_PI_F32, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
             }
             else
             {
-                f32 ry = sea::terrain_height_at(&pw->ter, hx + 8.5f, hz + fd * 8.5f);
+                f32 rpx = hx + rx * 8.5f + fx * 8.5f;
+                f32 rpz = hz + rz * 8.5f + fz * 8.5f;
                 _ppw_spawn_open_frame(arg->world, arg->slot, pa->m_v4_rest_stop_pavilion,
-                                      vec3_f32(hx + 8.5f - orig.x, ry, hz + fd * 8.5f - orig.z),
+                                      vec3_f32(rpx - orig.x, sea::terrain_height_at(&pw->ter, rpx, rpz), rpz - orig.z),
                                       2.45f, 1.75f, 0.20f, 2.80f, 2.85f, 5.5f, 0.25f, 4.0f, true);
-                _ppw_solid_prop(arg->world, arg->slot, pa->m_v4_diner_booth, 0,
-                                vec3_f32(hx - 8.8f - orig.x, sea::terrain_height_at(&pw->ter, hx - 8.8f, hz + fd * 7.5f),
-                                         hz + fd * 7.5f - orig.z),
-                                vec3_f32(0.0f, 0.3f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
             }
             return;
         }
-        else
+        else if (sea::rng_chance(&rng, 0.35f) && sea::biomes_road_mask(&pw->bw, cx0 + 16.0f, cz0 + 16.0f) >= 0.08f)
         {
+            f32 hx = cx0 + 16.0f;
+            f32 hz = cz0 + 16.0f;
             f32 gy = sea::terrain_height_at(&pw->ter, hx, hz);
             _ppw_spawn_open_frame(arg->world, arg->slot, pa->m_v4_hwy_gantry_sign,
                                   vec3_f32(hx - orig.x, gy, hz - orig.z),
@@ -2980,7 +4024,7 @@ void _ppw_on_spawn_chunk(u8 *ctx_ptr, sea::biome_chunk_arg_t *arg)
         }
     }
 
-    /* Flooded Creek Lowlands: V4 creek_cabin, boat_shed, modular piers, arched footbridges, willows & lilies */
+    /* Flooded Creek Lowlands: V4 creek_cabin, boat_shed, stilted bungalow, piers, footbridges, willows & lilies */
     if (arg->biome_id == PP_BIOME_CREEK)
     {
         u32 ckh = sea::hash_coord(PP_WORLD_SEED, arg->cx, arg->cz, 0x4352454B);
@@ -2988,21 +4032,38 @@ void _ppw_on_spawn_chunk(u8 *ctx_ptr, sea::biome_chunk_arg_t *arg)
         f32 wz  = cz0 + 16.0f;
         f32 wy  = sea::terrain_height_at(&pw->ter, wx, wz);
 
-        /* Bankside enterable V4 Creek Cabin (with poem_room) or 2F Boat Shed (open slipway!) */
-        if (wy >= PP_CREEK_WATER_Y + 0.05f && sea::rng_chance(&rng, 0.34f))
+        if (has_bplan)
         {
-            u8 tpl = ((ckh & 1) == 0) ? PP_TPL_CREEK_CABIN : PP_TPL_BOAT_SHED;
-            u8 cq  = (u8)(((ckh >> 2) & 1) ? 2 : 0);
-            f32 fd = (cq == 2) ? -1.0f : 1.0f;
-            _ppw_stamp_proc_building(arg, pw, PP_BIOME_CREEK, tpl, cq, wx, wz, orig);
-            f32 py = max_f32(sea::terrain_height_at(&pw->ter, wx - 8.5f, wz + fd * 4.0f), PP_CREEK_WATER_Y + 0.05f);
-            _ppw_solid_prop(arg->world, arg->slot, pa->m_v4_creek_pump_drum, 0,
-                            vec3_f32(wx - 8.5f - orig.x, py, wz + fd * 4.0f - orig.z),
-                            vec3_f32(0.0f, 0.4f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+            f32 bx   = bplan.bx;
+            f32 bz   = bplan.bz;
+            u8  cq   = bplan.q;
+            f32 cy_q = (cq == 0) ? 1.0f : ((cq == 2) ? -1.0f : 0.0f);
+            f32 sy_q = (cq == 1) ? 1.0f : ((cq == 3) ? -1.0f : 0.0f);
+            f32 fx   = sy_q;
+            f32 fz   = cy_q;
+            f32 rx   = cy_q;
+            f32 rz   = -sy_q;
+            _ppw_stamp_proc_building(arg, pw, PP_BIOME_CREEK, bplan.tpl_lot, cq, bx, bz, orig,
+                                     bplan.variant_seed, bplan.tint_col, bplan.alt_colorway,
+                                     bplan.ransacked, bplan.is_seabld, bplan.z_min);
+            f32 drx = bx - rx * 8.5f + fx * 4.0f;
+            f32 drz = bz - rz * 8.5f + fz * 4.0f;
+            f32 py  = max_f32(sea::terrain_height_at(&pw->ter, drx, drz), PP_CREEK_WATER_Y + 0.05f);
+            u64 drh = _ppw_solid_prop(arg->world, arg->slot, pa->m_v4_creek_pump_drum, 0,
+                                      vec3_f32(drx - orig.x, py, drz - orig.z),
+                                      vec3_f32(0.0f, 0.4f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+            if (drh != 0)
+            {
+                world_register_destructible(pw, arg->world, arg->slot, arg->cx, arg->cz,
+                                            0x42520000 | (ckh & 0xFFFF), drh, PP_DEST_MAT_METAL, 4, 22.0f,
+                                            vec3_f32(drx, py, drz), 0.4f, false, false);
+            }
+            f32 btx = bx + rx * 8.5f + fx * 4.0f;
+            f32 btz = bz + rz * 8.5f + fz * 4.0f;
             _ppw_solid_prop(arg->world, arg->slot, pa->m_v4_bait_tackle_shelf, 0,
-                            vec3_f32(wx + 8.5f - orig.x, max_f32(sea::terrain_height_at(&pw->ter, wx + 8.5f, wz + fd * 4.0f), PP_CREEK_WATER_Y + 0.05f),
-                                     wz + fd * 4.0f - orig.z),
-                            vec3_f32(0.0f, -HALF_PI_F32, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+                            vec3_f32(btx - orig.x, max_f32(sea::terrain_height_at(&pw->ter, btx, btz), PP_CREEK_WATER_Y + 0.05f),
+                                     btz - orig.z),
+                            vec3_f32(0.0f, (f32)(cq & 3) * HALF_PI_F32 - HALF_PI_F32, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
             return;
         }
 
@@ -3031,9 +4092,15 @@ void _ppw_on_spawn_chunk(u8 *ctx_ptr, sea::biome_chunk_arg_t *arg)
                                 vec3_f32(0.0f, 0.6f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
             }
             f32 pdy = max_f32(sea::terrain_height_at(&pw->ter, wx - 7.5f, wz + 3.5f), PP_CREEK_WATER_Y);
-            _ppw_solid_prop(arg->world, arg->slot, pa->m_v4_creek_pump_drum, 0,
-                            vec3_f32(wx - 7.5f - orig.x, pdy, wz + 3.5f - orig.z),
-                            vec3_f32(0.0f, 0.2f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+            u64 pdh = _ppw_solid_prop(arg->world, arg->slot, pa->m_v4_creek_pump_drum, 0,
+                                      vec3_f32(wx - 7.5f - orig.x, pdy, wz + 3.5f - orig.z),
+                                      vec3_f32(0.0f, 0.2f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+            if (pdh != 0)
+            {
+                world_register_destructible(pw, arg->world, arg->slot, arg->cx, arg->cz,
+                                            0x42520000 | (ckh & 0xFFFF), pdh, PP_DEST_MAT_METAL, 4, 22.0f,
+                                            vec3_f32(wx - 7.5f, pdy, wz + 3.5f), 0.2f, false, false);
+            }
         }
 
         /* Bankside weeping willows (trunk collider) + floating cutout marsh lilies & cattail reeds */
@@ -3084,23 +4151,24 @@ void _ppw_on_spawn_chunk(u8 *ctx_ptr, sea::biome_chunk_arg_t *arg)
         return;
     }
 
-    /* Cracked-Sun Anomaly Flats: V4 Monolith Pavilion, stepped ziggurats, arches, split pillars, gravel & vortexes */
+    /* Cracked-Sun Anomaly Flats: Monolith Pavilion, weathered Clinic/Depot/Foundry, ziggurats, arches & pillars */
     if (arg->biome_id == PP_BIOME_ANOMALY_FLATS)
     {
         u32 anh = sea::hash_coord(PP_WORLD_SEED, arg->cx, arg->cz, 0x414E4F4D);
         f32 hx  = cx0 + 16.0f;
         f32 hz  = cz0 + 16.0f;
-        if (sea::rng_chance(&rng, 0.25f) && sea::biomes_road_mask(&pw->bw, hx, hz) < 0.08f)
+        if (has_bplan)
         {
-            u8 aq = (u8)(((anh >> 2) & 1) ? 2 : 0);
-            _ppw_stamp_proc_building(arg, pw, PP_BIOME_ANOMALY_FLATS, PP_TPL_MONOLITH_PAVILION, aq, hx, hz, orig);
-            f32 sy = sea::terrain_height_at(&pw->ter, hx - 9.0f, hz + 6.0f);
+            _ppw_stamp_proc_building(arg, pw, PP_BIOME_ANOMALY_FLATS, bplan.tpl_lot, bplan.q,
+                                     bplan.bx, bplan.bz, orig, bplan.variant_seed, bplan.tint_col,
+                                     bplan.alt_colorway, bplan.ransacked, bplan.is_seabld, bplan.z_min);
+            f32 sy = sea::terrain_height_at(&pw->ter, bplan.bx - 9.0f, bplan.bz + 6.0f);
             _ppw_solid_prop(arg->world, arg->slot, pa->m_v4_porcelain_sundial, 0,
-                            vec3_f32(hx - 9.0f - orig.x, sy, hz + 6.0f - orig.z),
+                            vec3_f32(bplan.bx - 9.0f - orig.x, sy, bplan.bz + 6.0f - orig.z),
                             vec3_f32(0.0f, 0.4f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
             _ppw_solid_prop(arg->world, arg->slot, pa->m_v4_anomaly_tilted_sign, 0,
-                            vec3_f32(hx + 9.2f - orig.x, sea::terrain_height_at(&pw->ter, hx + 9.2f, hz + 7.0f),
-                                     hz + 7.0f - orig.z),
+                            vec3_f32(bplan.bx + 9.2f - orig.x, sea::terrain_height_at(&pw->ter, bplan.bx + 9.2f, bplan.bz + 7.0f),
+                                     bplan.bz + 7.0f - orig.z),
                             vec3_f32(0.0f, -0.35f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
             return;
         }
@@ -3191,26 +4259,36 @@ void _ppw_on_spawn_chunk(u8 *ctx_ptr, sea::biome_chunk_arg_t *arg)
         return;
     }
 
-    /* Overgrown Pine Hills: V4 Hunter Cabin, 2F Ranger Station, Lookout Tower, Campsites, Boulders & Logs */
+    /* Overgrown Pine Hills: V4 Hunter Cabin, 2F Ranger Station, Timber Ranch/Bungalow, Lookout Tower & Campsites */
     if (arg->biome_id == PP_BIOME_PINES)
     {
         u32 pnh = sea::hash_coord(PP_WORLD_SEED, arg->cx, arg->cz, 0x50494E45);
         f32 hx  = cx0 + 16.0f;
         f32 hz  = cz0 + 16.0f;
-        if (sea::rng_chance(&rng, 0.26f) && sea::biomes_road_mask(&pw->bw, hx, hz) < 0.08f)
+        if (has_bplan)
         {
-            u8 tpl = ((pnh & 1) == 0) ? PP_TPL_HUNTER_CABIN : PP_TPL_RANGER_STATION;
-            u8 pq  = (u8)(((pnh >> 2) & 1) ? 2 : 0);
-            f32 fd = (pq == 2) ? -1.0f : 1.0f;
-            _ppw_stamp_proc_building(arg, pw, PP_BIOME_PINES, tpl, pq, hx, hz, orig);
+            f32 bx   = bplan.bx;
+            f32 bz   = bplan.bz;
+            u8  pq   = bplan.q;
+            f32 cy_q = (pq == 0) ? 1.0f : ((pq == 2) ? -1.0f : 0.0f);
+            f32 sy_q = (pq == 1) ? 1.0f : ((pq == 3) ? -1.0f : 0.0f);
+            f32 fx   = sy_q;
+            f32 fz   = cy_q;
+            f32 rx   = cy_q;
+            f32 rz   = -sy_q;
+            _ppw_stamp_proc_building(arg, pw, PP_BIOME_PINES, bplan.tpl_lot, pq, bx, bz, orig,
+                                     bplan.variant_seed, bplan.tint_col, bplan.alt_colorway,
+                                     bplan.ransacked, bplan.is_seabld, bplan.z_min);
+            f32 axx = bx - rx * 8.5f + fx * 6.5f;
+            f32 axz = bz - rz * 8.5f + fz * 6.5f;
             _ppw_solid_prop(arg->world, arg->slot, pa->m_v4_axe_stump, 0,
-                            vec3_f32(hx - 8.5f - orig.x, sea::terrain_height_at(&pw->ter, hx - 8.5f, hz + fd * 6.5f),
-                                     hz + fd * 6.5f - orig.z),
+                            vec3_f32(axx - orig.x, sea::terrain_height_at(&pw->ter, axx, axz), axz - orig.z),
                             vec3_f32(0.0f, 0.3f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+            f32 tsx = bx + rx * 8.5f + fx * 7.8f;
+            f32 tsz = bz + rz * 8.5f + fz * 7.8f;
             _ppw_solid_prop(arg->world, arg->slot, pa->m_v4_forest_trail_sign, 0,
-                            vec3_f32(hx + 8.5f - orig.x, sea::terrain_height_at(&pw->ter, hx + 8.5f, hz + fd * 7.8f),
-                                     hz + fd * 7.8f - orig.z),
-                            vec3_f32(0.0f, (pq == 2) ? PI_F32 : 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+                            vec3_f32(tsx - orig.x, sea::terrain_height_at(&pw->ter, tsx, tsz), tsz - orig.z),
+                            vec3_f32(0.0f, (f32)(pq & 3) * HALF_PI_F32, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
             return;
         }
         /* Occasional Ranger Lookout Tower (open stilts!) OR 90s Campsite clearing */
@@ -3347,90 +4425,72 @@ void _ppw_on_spawn_chunk(u8 *ctx_ptr, sea::biome_chunk_arg_t *arg)
         }
     }
 
-    /* Procedural enterable multi-room pp4 buildings across Dream Suburbia & Paper Plains! */
-    if ((arg->biome_id == PP_BIOME_SUBURBIA || arg->biome_id == PP_BIOME_PLAINS) &&
-        sea::rng_chance(&rng, (arg->biome_id == PP_BIOME_SUBURBIA) ? 0.36f : 0.22f))
+    /* Procedural enterable multi-room pp4 & .seabld buildings across Dream Suburbia & Paper Plains! */
+    if ((arg->biome_id == PP_BIOME_SUBURBIA || arg->biome_id == PP_BIOME_PLAINS) && has_bplan)
     {
-        f32 hx = cx0 + 16.0f;
-        f32 hz = cz0 + 16.0f;
-        if (sea::biomes_road_mask(&pw->bw, hx, hz) < 0.05f)
+        u32 hh   = sea::hash_coord(PP_WORLD_SEED, arg->cx, arg->cz, 0x50503434);
+        f32 hx   = bplan.bx;
+        f32 hz   = bplan.bz;
+        u8  hq   = bplan.q;
+        f32 cy_q = (hq == 0) ? 1.0f : ((hq == 2) ? -1.0f : 0.0f);
+        f32 sy_q = (hq == 1) ? 1.0f : ((hq == 3) ? -1.0f : 0.0f);
+        f32 fx   = sy_q;
+        f32 fz   = cy_q;
+        f32 rx   = cy_q;
+        f32 rz   = -sy_q;
+        f32 hyaw = (f32)(hq & 3) * HALF_PI_F32;
+        _ppw_stamp_proc_building(arg, pw, (u8)arg->biome_id, bplan.tpl_lot, hq, hx, hz, orig,
+                                 bplan.variant_seed, bplan.tint_col, bplan.alt_colorway,
+                                 bplan.ransacked, bplan.is_seabld, bplan.z_min);
+
+        /* V4 Dream Suburbia yard life rotated cleanly with lot facing */
+        if (arg->biome_id == PP_BIOME_SUBURBIA)
         {
-            u32 hh = sea::hash_coord(PP_WORLD_SEED, arg->cx, arg->cz, 0x50503434);
-            u8  tpl = 0;
-            if (arg->biome_id == PP_BIOME_SUBURBIA)
+            u32 yp = (hh >> 4) & 3;
+            if (yp == 0)
             {
-                u8 sub_pool[8];
-                sub_pool[0] = 0;  /* Sage Ranch (1F) */
-                sub_pool[1] = 1;  /* Peach Bungalow (1F) */
-                sub_pool[2] = 2;  /* Cream Colonial (2F stairs) */
-                sub_pool[3] = 3;  /* Peach Split-Level (2F stairs) */
-                sub_pool[4] = 5;  /* Mint Bungalow (1F) */
-                sub_pool[5] = 7;  /* Mint Split-Level (2F stairs) */
-                sub_pool[6] = 8;  /* Mint Ranch (1F) */
-                sub_pool[7] = 10; /* Mint Colonial (2F stairs) */
-                tpl = sub_pool[hh & 7];
+                f32 sx = hx - rx * 9.4f - fx * 2.0f;
+                f32 sz = hz - rz * 9.4f - fz * 2.0f;
+                _ppw_spawn_open_frame(arg->world, arg->slot, pa->m_v4_backyard_swingset,
+                                      vec3_f32(sx - orig.x, sea::terrain_height_at(&pw->ter, sx, sz), sz - orig.z),
+                                      1.75f, 1.70f, 0.24f, 2.35f, 2.40f, 3.8f, 0.16f, 0.24f, false);
+            }
+            else if (yp == 1)
+            {
+                f32 gx = hx + rx * 9.2f - fx * 1.5f;
+                f32 gz = hz + rz * 9.2f - fz * 1.5f;
+                _ppw_solid_prop(arg->world, arg->slot, pa->m_v4_bbq_grill_kettle, 0,
+                                vec3_f32(gx - orig.x, sea::terrain_height_at(&pw->ter, gx, gz), gz - orig.z),
+                                vec3_f32(0.0f, hyaw + 0.3f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+                f32 lx = hx + rx * 9.2f + fx * 1.5f;
+                f32 lz = hz + rz * 9.2f + fz * 1.5f;
+                _ppw_solid_prop(arg->world, arg->slot, pa->m_v4_lawn_chair_pair, 0,
+                                vec3_f32(lx - orig.x, sea::terrain_height_at(&pw->ter, lx, lz), lz - orig.z),
+                                vec3_f32(0.0f, hyaw - HALF_PI_F32, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+            }
+            else if (yp == 2)
+            {
+                f32 bx = hx + rx * 8.8f + fx * 7.8f;
+                f32 bz = hz + rz * 8.8f + fz * 7.8f;
+                _ppw_solid_prop(arg->world, arg->slot, pa->m_v4_basketball_hoop, 0,
+                                vec3_f32(bx - orig.x, sea::terrain_height_at(&pw->ter, bx, bz), bz - orig.z),
+                                vec3_f32(0.0f, hyaw + PI_F32, 0.0f),
+                                vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF,
+                                vec3_f32(0.24f, 1.75f, 0.24f), vec3_f32(0.0f, 1.75f, 0.0f));
             }
             else
             {
-                u8 pln_pool[8];
-                pln_pool[0] = PP_TPL_FARMHOUSE; /* V4 2F Barn-Red Farmhouse */
-                pln_pool[1] = PP_TPL_FARMHOUSE;
-                pln_pool[2] = PP_TPL_FARMHOUSE;
-                pln_pool[3] = 0;  /* Sage Ranch */
-                pln_pool[4] = 1;  /* Peach Bungalow */
-                pln_pool[5] = 5;  /* Mint Bungalow */
-                pln_pool[6] = 8;  /* Mint Ranch */
-                pln_pool[7] = 22; /* Rural Depot */
-                tpl = pln_pool[hh & 7];
+                f32 lx = hx - rx * 9.0f + fx * 6.5f;
+                f32 lz = hz - rz * 9.0f + fz * 6.5f;
+                _ppw_solid_prop(arg->world, arg->slot, pa->m_v4_lawn_chair_pair, 0,
+                                vec3_f32(lx - orig.x, sea::terrain_height_at(&pw->ter, lx, lz), lz - orig.z),
+                                vec3_f32(0.0f, hyaw + 0.4f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
             }
-            u8 hq = (u8)(((hh >> 3) & 1) ? 2 : 0);
-            _ppw_stamp_proc_building(arg, pw, (u8)arg->biome_id, tpl, hq, hx, hz, orig);
-
-            /* V4 Dream Suburbia yard life: open swingset, BBQ grill, lawn chairs & driveway hoop */
-            if (arg->biome_id == PP_BIOME_SUBURBIA)
-            {
-                f32 fd = (hq == 2) ? -1.0f : 1.0f;
-                u32 yp = (hh >> 4) & 3;
-                if (yp == 0)
-                {
-                    f32 sy = sea::terrain_height_at(&pw->ter, hx - 9.4f, hz - fd * 2.0f);
-                    _ppw_spawn_open_frame(arg->world, arg->slot, pa->m_v4_backyard_swingset,
-                                          vec3_f32(hx - 9.4f - orig.x, sy, hz - fd * 2.0f - orig.z),
-                                          1.75f, 1.70f, 0.24f, 2.35f, 2.40f, 3.8f, 0.16f, 0.24f, false);
-                }
-                else if (yp == 1)
-                {
-                    f32 gy = sea::terrain_height_at(&pw->ter, hx + 9.2f, hz - fd * 1.5f);
-                    _ppw_solid_prop(arg->world, arg->slot, pa->m_v4_bbq_grill_kettle, 0,
-                                    vec3_f32(hx + 9.2f - orig.x, gy, hz - fd * 1.5f - orig.z),
-                                    vec3_f32(0.0f, 0.3f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
-                    _ppw_solid_prop(arg->world, arg->slot, pa->m_v4_lawn_chair_pair, 0,
-                                    vec3_f32(hx + 9.2f - orig.x, sea::terrain_height_at(&pw->ter, hx + 9.2f, hz + fd * 1.5f),
-                                             hz + fd * 1.5f - orig.z),
-                                    vec3_f32(0.0f, -HALF_PI_F32, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
-                }
-                else if (yp == 2)
-                {
-                    f32 by = sea::terrain_height_at(&pw->ter, hx + 8.8f, hz + fd * 7.8f);
-                    _ppw_solid_prop(arg->world, arg->slot, pa->m_v4_basketball_hoop, 0,
-                                    vec3_f32(hx + 8.8f - orig.x, by, hz + fd * 7.8f - orig.z),
-                                    vec3_f32(0.0f, (hq == 2) ? 0.0f : PI_F32, 0.0f),
-                                    vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF,
-                                    vec3_f32(0.24f, 1.75f, 0.24f), vec3_f32(0.0f, 1.75f, 0.0f));
-                }
-                else
-                {
-                    f32 ly = sea::terrain_height_at(&pw->ter, hx - 9.0f, hz + fd * 6.5f);
-                    _ppw_solid_prop(arg->world, arg->slot, pa->m_v4_lawn_chair_pair, 0,
-                                    vec3_f32(hx - 9.0f - orig.x, ly, hz + fd * 6.5f - orig.z),
-                                    vec3_f32(0.0f, 0.4f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
-                }
-            }
-            return;
         }
+        return;
     }
 
-    /* Pine trees (V2 tall pine & gnarled dead trees) in Pine Hills & Suburbia edges; wheat tufts in Paper Plains */
+    /* Pine trees (V2 tall pine & gnarled dead trees) in Pine Hills & Suburbia edges; wheat tufts & destructible hay bales in Plains */
     i32 nprops = (arg->biome_id == PP_BIOME_PINES) ? 6 : 3;
     for (i32 i = 0; i < nprops; i++)
     {
@@ -3445,9 +4505,15 @@ void _ppw_on_spawn_chunk(u8 *ctx_ptr, sea::biome_chunk_arg_t *arg)
         {
             if (i == 0)
             {
-                _ppw_box(arg->world, arg->slot, pa->m_cube, pa->t_wheat,
-                         vec3_f32(px - orig.x, py + 0.48f, pz - orig.z),
-                         vec3_f32(1.45f, 0.96f, 1.15f), 0xFFEED89C, true, true);
+                u64 hbh = _ppw_box(arg->world, arg->slot, pa->m_cube, pa->t_wheat,
+                                   vec3_f32(px - orig.x, py + 0.48f, pz - orig.z),
+                                   vec3_f32(1.45f, 0.96f, 1.15f), 0xFFEED89C, true, true);
+                if (hbh != 0)
+                {
+                    u32 hdid = 0x48410000 | (sea::hash_coord(PP_WORLD_SEED, arg->cx, arg->cz, 0x48415942) & 0xFFFF);
+                    world_register_destructible(pw, arg->world, arg->slot, arg->cx, arg->cz, hdid, hbh,
+                                                PP_DEST_MAT_HAY, 5, 16.0f, vec3_f32(px, py, pz), 0.0f, false, false);
+                }
             }
             u64 wh = sea::spawn_asset(arg->world, pa->m_wheat_card, pa->t_wheat_tuft,
                                       vec3_f32(px - orig.x, py, pz - orig.z),
@@ -3501,20 +4567,24 @@ void _ppw_register_biomes(sea::biome_world_t *bw)
     b0.height_scale = 1.4f;  b0.height_bias = 0.4f;  b0.roughness = 0.4f;
     b0.temp_min = 0.30f;     b0.temp_max = 0.65f;
     b0.moist_min = 0.35f;    b0.moist_max = 0.72f;
-    b0.weird_min = 0.00f;    b0.weird_max = 0.45f;
+    b0.weird_min = 0.00f;    b0.weird_max = 0.72f;
     b0.ground_col_a = gfx_rgb(138, 186, 134);
     b0.ground_col_b = gfx_rgb(190, 212, 144);
     b0.fog_col      = gfx_rgb(184, 218, 232);
+    b0.fog_start    = 32.0f; b0.fog_end = 115.0f;
+    b0.prop_density = 0.50f; b0.poi_chance = 0.25f;
     sea::biomes_register(bw, &b0);
 
     sea::biome_def_t b1 = sea::biome_def_default(PP_BIOME_HIGHWAY, "Jammed Highway");
     b1.height_scale = 1.1f;  b1.height_bias = 0.3f;  b1.roughness = 0.3f;
     b1.temp_min = 0.45f;     b1.temp_max = 0.80f;
     b1.moist_min = 0.15f;    b1.moist_max = 0.50f;
-    b1.weird_min = 0.00f;    b1.weird_max = 0.60f;
+    b1.weird_min = 0.00f;    b1.weird_max = 0.74f;
     b1.ground_col_a = gfx_rgb(156, 152, 140);
     b1.ground_col_b = gfx_rgb(184, 178, 156);
     b1.fog_col      = gfx_rgb(206, 214, 212);
+    b1.fog_start    = 32.0f; b1.fog_end = 115.0f;
+    b1.prop_density = 0.45f; b1.poi_chance = 0.20f;
     sea::biomes_register(bw, &b1);
 
     sea::biome_def_t b2 = sea::biome_def_default(PP_BIOME_PLAINS, "Endless Paper Plains");
@@ -3525,26 +4595,32 @@ void _ppw_register_biomes(sea::biome_world_t *bw)
     b2.ground_col_a = gfx_rgb(220, 200, 134);
     b2.ground_col_b = gfx_rgb(246, 230, 174);
     b2.fog_col      = gfx_rgb(232, 226, 200);
+    b2.fog_start    = 36.0f; b2.fog_end = 128.0f;
+    b2.prop_density = 0.40f; b2.poi_chance = 0.15f;
     sea::biomes_register(bw, &b2);
 
     sea::biome_def_t b3 = sea::biome_def_default(PP_BIOME_PINES, "Overgrown Pine Hills");
     b3.height_scale = 8.2f;  b3.height_bias = 2.0f;  b3.roughness = 1.5f;
     b3.temp_min = 0.00f;     b3.temp_max = 0.45f;
     b3.moist_min = 0.45f;    b3.moist_max = 0.78f;
-    b3.weird_min = 0.00f;    b3.weird_max = 0.65f;
+    b3.weird_min = 0.00f;    b3.weird_max = 0.76f;
     b3.ground_col_a = gfx_rgb(78, 134, 114);
     b3.ground_col_b = gfx_rgb(112, 158, 126);
     b3.fog_col      = gfx_rgb(154, 186, 194);
+    b3.fog_start    = 26.0f; b3.fog_end = 96.0f;
+    b3.prop_density = 0.65f; b3.poi_chance = 0.18f;
     sea::biomes_register(bw, &b3);
 
     sea::biome_def_t b4 = sea::biome_def_default(PP_BIOME_STRIP_MALL, "Sun-Bleached Strip Mall");
     b4.height_scale = 0.8f;  b4.height_bias = 0.2f;  b4.roughness = 0.2f;
-    b4.temp_min = 0.60f;     b4.temp_max = 1.00f;
-    b4.moist_min = 0.00f;    b4.moist_max = 0.35f;
-    b4.weird_min = 0.10f;    b4.weird_max = 0.62f;
+    b4.temp_min = 0.46f;     b4.temp_max = 1.00f;
+    b4.moist_min = 0.00f;    b4.moist_max = 0.48f;
+    b4.weird_min = 0.18f;    b4.weird_max = 0.74f;
     b4.ground_col_a = gfx_rgb(186, 180, 168);
     b4.ground_col_b = gfx_rgb(214, 206, 190);
     b4.fog_col      = gfx_rgb(220, 214, 198);
+    b4.fog_start    = 32.0f; b4.fog_end = 110.0f;
+    b4.prop_density = 0.45f; b4.poi_chance = 0.30f;
     sea::biomes_register(bw, &b4);
 
     sea::biome_def_t b5 = sea::biome_def_default(PP_BIOME_CREEK, "Flooded Creek Lowlands");
@@ -3555,16 +4631,22 @@ void _ppw_register_biomes(sea::biome_world_t *bw)
     b5.ground_col_a = gfx_rgb(86, 130, 134);
     b5.ground_col_b = gfx_rgb(122, 164, 158);
     b5.fog_col      = gfx_rgb(164, 196, 204);
+    b5.fog_start    = 26.0f; b5.fog_end = 94.0f;
+    b5.prop_density = 0.50f; b5.poi_chance = 0.20f;
     sea::biomes_register(bw, &b5);
 
     sea::biome_def_t b6 = sea::biome_def_default(PP_BIOME_ANOMALY_FLATS, "Cracked-Sun Anomaly Flats");
     b6.height_scale = 4.6f;  b6.height_bias = 1.4f;  b6.roughness = 1.8f;
     b6.temp_min = 0.00f;     b6.temp_max = 1.00f;
     b6.moist_min = 0.00f;    b6.moist_max = 1.00f;
-    b6.weird_min = 0.62f;    b6.weird_max = 1.00f;
-    b6.ground_col_a = gfx_rgb(174, 162, 184);
-    b6.ground_col_b = gfx_rgb(232, 224, 212);
-    b6.fog_col      = gfx_rgb(168, 144, 184);
+    b6.weird_min = 0.68f;    b6.weird_max = 1.00f;
+    b6.min_origin_dist   = 420.0f;
+    b6.ground_col_a      = gfx_rgb(174, 162, 184);
+    b6.ground_col_b      = gfx_rgb(232, 224, 212);
+    b6.fog_col           = gfx_rgb(168, 144, 184);
+    b6.fog_start         = 24.0f; b6.fog_end = 88.0f;
+    b6.prop_density      = 0.35f; b6.poi_chance = 0.28f;
+    b6.palette_preset_id = 2;
     sea::biomes_register(bw, &b6);
 }
 
@@ -3590,12 +4672,14 @@ void _ppw_apply_door_nav_cells(pp_world_t *pw)
             pw->doors[0].open = pw->front_door_open ? 1 : 0;
         }
         vec3_f32_t fd = sea::chunks_global_to_local(&pw->cm, pw->doors[di].interact_pos);
-        u8 st = (pw->doors[di].open != 0) ? SEA_NAV_WALKABLE : SEA_NAV_BLOCKED;
+        u8 st  = (pw->doors[di].open != 0) ? SEA_NAV_WALKABLE : SEA_NAV_BLOCKED;
+        f32 dx = cos_f32(pw->doors[di].base_yaw);
+        f32 dz = -sin_f32(pw->doors[di].base_yaw);
         for (i32 k = 0; k < 3; k++)
         {
             i32 gx = 0;
             i32 gz = 0;
-            if (sea::nav_world_to_cell(&pw->nav, fd.x + ox_arr[k], fd.z, &gx, &gz))
+            if (sea::nav_world_to_cell(&pw->nav, fd.x + dx * ox_arr[k], fd.z + dz * ox_arr[k], &gx, &gz))
             {
                 sea::nav_set_cell(&pw->nav, gx, gz, st);
             }
@@ -3636,10 +4720,10 @@ void _ppw_place_v2_notes(pp_world_t *pw, sea::world_t *w, pp_assets_t *pa)
     vec3_f32_t npos[PP_V2_NOTE_COUNT];
     npos[PP_NOTE_CREEK_DOCK]     = vec3_f32(-176.0f, sea::terrain_height_at(&pw->ter, -176.0f, 118.0f) + 0.35f, 118.0f);
     npos[PP_NOTE_CURATOR_CARD]   = vec3_f32(PP_RIFT_X + 3.2f, rfy + 0.35f, PP_RIFT_Z + 4.5f);
-    npos[PP_NOTE_GARAGE_LOCK]    = vec3_f32(PP_ORIGIN_HOUSE_X + 5.8f, hy + 0.92f, PP_ORIGIN_HOUSE_Z - 2.3f);
+    npos[PP_NOTE_GARAGE_LOCK]    = vec3_f32(PP_ORIGIN_HOUSE_X + 6.95f, hy + 1.25f, PP_ORIGIN_HOUSE_Z - 2.25f);
     npos[PP_NOTE_HWY_GLOVEBOX]   = vec3_f32(2.8f, sea::terrain_height_at(&pw->ter, 2.8f, PP_HIGHWAY_OVERPASS_Z + 6.0f) + 0.80f, PP_HIGHWAY_OVERPASS_Z + 6.0f);
     npos[PP_NOTE_LOCKER_GRAD]    = vec3_f32(PP_GRAD_HALL_X - 2.4f, ghy + 0.55f, PP_GRAD_HALL_Z - 3.6f);
-    npos[PP_NOTE_NEIGHBOR_KITCH] = vec3_f32(PP_ORIGIN_HOUSE_X - 1.2f, hy + 0.85f, PP_ORIGIN_HOUSE_Z + 5.2f);
+    npos[PP_NOTE_NEIGHBOR_KITCH] = vec3_f32(PP_ORIGIN_HOUSE_X + 0.65f, hy + 1.09f, PP_ORIGIN_HOUSE_Z - 1.15f);
     npos[PP_NOTE_OBS_LOG1]       = vec3_f32(PP_OBSERVATORY_X - 2.4f, qby + 2.25f, PP_OBSERVATORY_Z + 4.6f);
     npos[PP_NOTE_OBS_LOG2]       = vec3_f32(PP_OBSERVATORY_X + 2.4f, qby + 2.25f, PP_OBSERVATORY_Z + 4.6f);
     npos[PP_NOTE_PINE_CABIN]     = vec3_f32(-92.0f, sea::terrain_height_at(&pw->ter, -92.0f, -64.0f) + 0.45f, -64.0f);
@@ -3661,22 +4745,27 @@ void _ppw_place_v2_notes(pp_world_t *pw, sea::world_t *w, pp_assets_t *pa)
             nt->ent_h = sea::spawn_asset(w, use_v3_lp ? pa->m_drop_lore_paper : pa->m_flyer,
                                          use_v3_lp ? 0 : pa->t_flyer, lp,
                                          vec3_f32(0.0f, (f32)ni * 0.7f, 0.0f),
-                                         vec3_f32(1.15f, 1.15f, 1.15f), use_v3_lp ? 0xFFFFFFFF : 0xFFFFEAB0);
+                                         vec3_f32(1.42f, 1.42f, 1.42f), use_v3_lp ? 0xFFFFFFFF : 0xFFFFEAB0);
+            if (nt->ent_h != 0)
+            {
+                sea::entity_set_emissive(sea::entity_get(w, nt->ent_h), 1.0f, 0.90f, 0.54f, 1.25f);
+            }
         }
     }
 }
 
-//# Compute the level roadbed elevation for East Juniper County (pp4) above surrounding terrain.
+//# Compute the level roadbed elevation for East Juniper County (pp4) flush with its flattened perimeter plateau.
 f32 world_juniper_surface_y(pp_world_t *pw)
 {
     if (!pw)
     {
         return 0.5f;
     }
-    f32 best = sea::terrain_height_at(&pw->ter, PP_JUNIPER_X, PP_JUNIPER_Z);
-    for (i32 gz = -48; gz <= 48; gz = gz + 16)
+    /* Sample strictly within the flat 152x92 m street footprint (never outer slopes!) so street.glb never floats */
+    f32 best = sea::terrain_height_at(&pw->ter, PP_JUNIPER_X - 76.0f, PP_JUNIPER_Z);
+    for (i32 gz = -46; gz <= 46; gz = gz + 23)
     {
-        for (i32 gx = -72; gx <= 72; gx = gx + 18)
+        for (i32 gx = -76; gx <= 76; gx = gx + 38)
         {
             f32 h = sea::terrain_height_at(&pw->ter, PP_JUNIPER_X + (f32)gx, PP_JUNIPER_Z + (f32)gz);
             if (h > best)
@@ -3685,7 +4774,7 @@ f32 world_juniper_surface_y(pp_world_t *pw)
             }
         }
     }
-    return best + 0.15f;
+    return best + 0.01f;
 }
 
 u64 _ppw_spawn_zone_ent(pp_world_t *pw, sea::world_t *w, vec3_f32_t gpos)
@@ -3921,6 +5010,37 @@ void _ppw_spawn_authored_zones(pp_world_t *pw, sea::world_t *w, f32 hy, f32 oy, 
             sea::_copy_str_n(&ic->action_id[0], 32, "station_bench");
         }
     }
+
+    /* 12. Strip Mall / Hardware Store Field Workbench (mid-world crafting outpost!) */
+    f32 smw_y = sea::terrain_height_at(&pw->ter, PP_STRIP_MALL_X - 4.4f, PP_STRIP_MALL_Z + 2.4f);
+    u64 e_smwb = _ppw_spawn_zone_ent(pw, w, vec3_f32(PP_STRIP_MALL_X - 4.4f, smw_y + 0.90f, PP_STRIP_MALL_Z + 2.4f));
+    if (e_smwb != 0)
+    {
+        sea::interact_comp_t *ic = sea::world_attach_interact(w, e_smwb);
+        if (ic)
+        {
+            ic->kind         = SEA_INT_STATION;
+            ic->station_tier = KIT_STATION_BENCH;
+            ic->radius       = 3.2f;
+            sea::_copy_str_n(&ic->prompt[0], 48, "Craft at Hardware Workbench");
+            sea::_copy_str_n(&ic->action_id[0], 32, "station_bench");
+        }
+    }
+
+    /* 13. Observatory Basin Field Workbench (late-game Resonance Jammer / Ammo bench!) */
+    u64 e_obwb = _ppw_spawn_zone_ent(pw, w, vec3_f32(PP_OBSERVATORY_X + 4.4f, qby + 2.90f, PP_OBSERVATORY_Z + 4.6f));
+    if (e_obwb != 0)
+    {
+        sea::interact_comp_t *ic = sea::world_attach_interact(w, e_obwb);
+        if (ic)
+        {
+            ic->kind         = SEA_INT_STATION;
+            ic->station_tier = KIT_STATION_BENCH;
+            ic->radius       = 3.4f;
+            sea::_copy_str_n(&ic->prompt[0], 48, "Craft at Observatory Workbench");
+            sea::_copy_str_n(&ic->action_id[0], 32, "station_bench");
+        }
+    }
 }
 
 //# Initialize Paper Plains world, terrain, endless chunk ring, Origin House landmarks, & BMX.
@@ -3948,13 +5068,48 @@ void world_init(pp_world_t *pw, sea::world_t *w, pp_assets_t *pa, u8 gender = 0,
     {
         sea::biomes_init(&pw->bw, PP_WORLD_SEED);
         pw->bw.origin_safe_radius = 110.0f;
+        pw->bw.weird_dist_scale   = 1400.0f;
+        pw->bw.climate_freq       = 0.0024f;
         _ppw_register_biomes(&pw->bw);
         sea::terrain_shutdown(&pw->ter);
         sea::terrain_init(&pw->ter, PP_WORLD_SEED, 32.0f, 8, 0.014f, 4.8f, 0.0f, 3);
+        sea::terrain_add_pad(&pw->ter, 16.0f, 16.0f, 16.0f, 12.0f, 0.65f);
+        sea::terrain_add_pad(&pw->ter, 0.0f, -240.0f, 14.0f, 10.0f, 0.60f);
+        sea::terrain_add_pad(&pw->ter, 620.0f, -420.0f, 12.0f, 10.0f, 1.80f);
+        sea::terrain_add_pad(&pw->ter, -960.0f, -1020.0f, 16.0f, 12.0f, 1.20f);
+        sea::terrain_add_pad(&pw->ter, 360.0f, 180.0f, 18.0f, 12.0f, 0.50f);
+        sea::terrain_add_pad(&pw->ter, 1560.0f, -1840.0f, 16.0f, 12.0f, 2.40f);
+        sea::terrain_add_pad(&pw->ter, -2420.0f, -2960.0f, 20.0f, 14.0f, 1.50f);
+        sea::terrain_add_rect_pad(&pw->ter, 256.0f, 0.0f, 78.0f, 48.0f, 0.0f, 16.0f, 1.15f, SEA_TERRAIN_MODE_FLATTEN);
+        sea::terrain_add_rect_pad(&pw->ter, 256.0f, 0.0f, 73.0f, 43.0f, 0.0f, 3.0f, 0.06f, SEA_TERRAIN_MODE_CARVE);
+        i32 hw_s = sea::terrain_add_spline(&pw->ter, "Highway_North", SEA_TERRAIN_SPLINE_ROAD, SEA_TERRAIN_MODE_FLATTEN, 7.0f, 6.0f, 0.6f);
+        if (hw_s >= 0)
+        {
+            sea::terrain_spline_add_pt(&pw->ter, hw_s, 0.0f,   26.8f, 0.6f, 7.0f);
+            sea::terrain_spline_add_pt(&pw->ter, hw_s, 0.0f,  -64.0f, 0.6f, 7.0f);
+            sea::terrain_spline_add_pt(&pw->ter, hw_s, 0.0f, -240.0f, 0.6f, 7.5f);
+            sea::terrain_spline_add_pt(&pw->ter, hw_s, 0.0f, -480.0f, 0.6f, 7.5f);
+        }
+        i32 cr_s = sea::terrain_add_spline(&pw->ter, "Creek_Channel", SEA_TERRAIN_SPLINE_CREEK, SEA_TERRAIN_MODE_CARVE, 10.0f, 8.0f, -1.35f);
+        if (cr_s >= 0)
+        {
+            sea::terrain_spline_add_pt(&pw->ter, cr_s, -220.0f,  80.0f, -1.35f, 10.0f);
+            sea::terrain_spline_add_pt(&pw->ter, cr_s, -180.0f, 120.0f, -1.45f, 12.0f);
+            sea::terrain_spline_add_pt(&pw->ter, cr_s, -140.0f, 170.0f, -1.35f, 10.0f);
+        }
         sea::water_init(&pw->water);
         sea::water_set_table(&pw->water, true, PP_CREEK_WATER_Y, creek_mask, SEA_FLUID_CREEK, creek_tex);
         pw->water.table_roughness = 0.14f;
         pw->water.table_specular  = 0.65f;
+        sea::water_vol_t cv = sea::water_vol_default(SEA_FLUID_CREEK);
+        cv.min_x     = -210.0f;
+        cv.min_z     = 95.0f;
+        cv.max_x     = -150.0f;
+        cv.max_z     = 145.0f;
+        cv.surface_y = PP_CREEK_WATER_Y;
+        cv.bottom_y  = -2.4f;
+        cv.tex_h     = creek_tex;
+        sea::water_add_volume(&pw->water, &cv);
         sea::biomes_set_water_tint(&pw->bw, true, PP_CREEK_WATER_Y,
                                    gfx_rgb(56, 54, 42), gfx_rgb(76, 72, 58), creek_mask, 0.35f);
     }
@@ -3964,9 +5119,11 @@ void world_init(pp_world_t *pw, sea::world_t *w, pp_assets_t *pa, u8 gender = 0,
     }
 
     sea::biomes_set_callbacks(&pw->bw, (u8 *)&_ppw_on_spawn_chunk, (u8 *)&_ppw_on_spawn_interior, (u8 *)pw);
+    sea::biomes_set_prepare_callback(&pw->bw, (u8 *)&_ppw_on_prepare_chunk);
     sea::biomes_bind_terrain(&pw->bw, &pw->ter);
 
     sea::chunks_init(&pw->cm, 32.0f, 2, 1);
+    pw->cm.max_unloads_per_frame = 1;
     sea::biomes_bind_chunks(&pw->bw, &pw->cm, &pw->ter, pa->t_lawn);
 
     sea::phys_init(&pw->pw, 8.0f);
@@ -4082,6 +5239,10 @@ void world_init(pp_world_t *pw, sea::world_t *w, pp_assets_t *pa, u8 gender = 0,
                                         vec3_f32(1.0f, 1.0f, 1.0f), lcol);
             if (ls->ent_h != 0)
             {
+                if (ls->looted == 0)
+                {
+                    sea::entity_set_emissive(sea::entity_get(w, ls->ent_h), 1.0f, 0.88f, 0.45f, 0.34f);
+                }
                 sea::interact_comp_t *ic = sea::world_attach_interact(w, ls->ent_h);
                 if (ic)
                 {
@@ -4092,6 +5253,19 @@ void world_init(pp_world_t *pw, sea::world_t *w, pp_assets_t *pa, u8 gender = 0,
                     sea::_copy_str_n(&ic->prompt[0], 48, &ls->label[0]);
                     c::snprintf(&ic->loot_table[0], 32, "loot_%u", (u64)ls->kind + 1);
                 }
+            }
+        }
+        else if (ls->looted == 0)
+        {
+            /* Visible glowing trunk parcel/duffel marker for car trunks (mesh_kind == 0) so trunks aren't invisible! */
+            u64 tmh = (pa->m_drop_duffel != 0) ? pa->m_drop_duffel : ((pa->m_duffel != 0) ? pa->m_duffel : pa->m_cube);
+            vec3_f32_t tscl = (tmh == pa->m_cube) ? vec3_f32(0.42f, 0.24f, 0.32f) : vec3_f32(0.68f, 0.68f, 0.68f);
+            ls->ent_h = sea::spawn_asset(w, tmh, 0,
+                                         vec3_f32(ls->world_pos.x, ls->world_pos.y + 0.14f, ls->world_pos.z),
+                                         vec3_f32(0.0f, ls->yaw + 0.4f, 0.0f), tscl, 0xFFFFE8A8);
+            if (ls->ent_h != 0)
+            {
+                sea::entity_set_emissive(sea::entity_get(w, ls->ent_h), 1.0f, 0.88f, 0.45f, 0.72f);
             }
         }
     }
@@ -4113,11 +5287,11 @@ void world_init(pp_world_t *pw, sea::world_t *w, pp_assets_t *pa, u8 gender = 0,
                          0.30f, "Pocketknife", false);
     _ppw_register_pickup(pw, w, (sea::interior_vol_t *)(0), 0, 0, 3,
                          PP_ITEM_BAT, 1, 92,
-                         vec3_f32(PP_ORIGIN_HOUSE_X - 1.35f, hy + 0.72f, PP_ORIGIN_HOUSE_Z + 3.68f),
+                         vec3_f32(PP_ORIGIN_HOUSE_X - 1.35f, hy + 0.82f, PP_ORIGIN_HOUSE_Z + 3.68f),
                          0.20f, "Aluminum Bat", false);
     _ppw_register_pickup(pw, w, (sea::interior_vol_t *)(0), 0, 0, 4,
                          PP_ITEM_FLARE, 2, 100,
-                         vec3_f32(PP_ORIGIN_HOUSE_X + 0.45f, hy + 1.07f, PP_ORIGIN_HOUSE_Z - 1.20f),
+                         vec3_f32(PP_ORIGIN_HOUSE_X + 0.45f, hy + 1.09f, PP_ORIGIN_HOUSE_Z - 1.20f),
                          -0.35f, "Road Flares (x2)", false);
     _ppw_register_pickup(pw, w, (sea::interior_vol_t *)(0), 0, 0, 5,
                          PP_ITEM_CROWBAR, 1, 85,
@@ -4169,9 +5343,10 @@ void world_init(pp_world_t *pw, sea::world_t *w, pp_assets_t *pa, u8 gender = 0,
     pw->prev_chunks = pw->cm.active_count;
     pw->prev_ints   = pw->bw.interiors_loaded;
 
-    /* Pre-allocate 48x48 (1m cell) local obstacle navigation grid once (zero per-query heap churn) */
-    if (sea::nav_init(&pw->nav, pw->house_origin.x - 24.0f, pw->house_origin.z - 24.0f, 48, 48, 1.0f))
+    /* Pre-allocate double-buffered 64x64 (1m cell) local obstacle navigation grids once (zero per-query churn!) */
+    if (sea::nav_init(&pw->nav, pw->house_origin.x - 32.0f, pw->house_origin.z - 32.0f, 64, 64, 1.0f))
     {
+        sea::nav_init(&pw->nav_back, pw->house_origin.x - 32.0f, pw->house_origin.z - 32.0f, 64, 64, 1.0f);
         pw->nav_center = pw->house_origin;
         pw->nav_ready  = true;
         pw->nav_dirty  = false;
@@ -4228,6 +5403,7 @@ void world_apply_saved_deltas(pp_world_t *pw, sea::world_t *w)
         if (sea::delta_store_get(&pw->cm.deltas, 0, 0, 2, PP_BMX_DELTA_KEY, &yrec) && yrec.flags != 0)
         {
             by = max_f32(by, yrec.val_f);
+            pw->bmx.yaw = (f32)yrec.val_i * 0.001f;
         }
         pw->bmx.riding    = false;
         pw->bmx.world_pos = vec3_f32(bx, by, bz);
@@ -4235,6 +5411,7 @@ void world_apply_saved_deltas(pp_world_t *pw, sea::world_t *w)
         {
             sea::entity_t *be = sea::entity_get(w, pw->bmx.ent_h);
             be->pos     = sea::chunks_global_to_local(&pw->cm, pw->bmx.world_pos);
+            be->rot.y   = pw->bmx.yaw;
             be->visible = 1;
         }
     }
@@ -4259,6 +5436,19 @@ void world_apply_saved_deltas(pp_world_t *pw, sea::world_t *w)
         {
             sea::entity_t *le = sea::entity_get(w, ls->ent_h);
             le->color = (ls->looted != 0) ? 0xFF787670 : 0xFFFFFFFF;
+            sea::interact_comp_t *ic = sea::world_get_interact(w, ls->ent_h);
+            if (ic)
+            {
+                ic->used = (ls->looted != 0) ? 1 : 0;
+            }
+            if (ls->looted == 0)
+            {
+                sea::entity_set_emissive(le, 1.0f, 0.88f, 0.45f, 0.30f);
+            }
+            else
+            {
+                sea::entity_set_emissive(le, 0.0f, 0.0f, 0.0f, 0.0f);
+            }
         }
     }
     for (u32 di = 0; di < PP_MAX_DOORS; di++)
@@ -4306,6 +5496,16 @@ void world_apply_saved_deltas(pp_world_t *pw, sea::world_t *w)
         {
             continue;
         }
+        /* Clear ephemeral/post-save ground drops before world_load_pickups restores saved drops cleanly */
+        if (pk->is_ground_drop != 0)
+        {
+            if (w && pk->ent_h != 0 && sea::entity_valid(w, pk->ent_h))
+            {
+                sea::despawn(w, pk->ent_h);
+            }
+            c::memset((u8 *)pk, 0, sizeof(pp_pickup_t));
+            continue;
+        }
         bool is_taken = (sea::delta_store_get(&pw->cm.deltas, pk->chunk_cx, pk->chunk_cz,
                                               pk->delta_id, PP_PICKUP_DELTA_KEY, &rec) && rec.flags != 0);
         pk->taken = is_taken ? 1 : 0;
@@ -4318,6 +5518,38 @@ void world_apply_saved_deltas(pp_world_t *pw, sea::world_t *w)
                  (pk->ent_h == 0 || !sea::entity_valid(w, pk->ent_h)))
         {
             _ppw_spawn_pickup_ent(pw, w, (sea::interior_vol_t *)(0), pk);
+        }
+    }
+    for (u32 dsi = 0; dsi < pw->destructible_count && dsi < PP_MAX_DESTRUCTIBLES; dsi++)
+    {
+        pp_destructible_t *ds = &pw->destructibles[dsi];
+        if (ds->active == 0)
+        {
+            continue;
+        }
+        bool saved_broken = (ds->delta_id != 0 &&
+                             sea::delta_store_get(&pw->cm.deltas, ds->chunk_cx, ds->chunk_cz,
+                                                  ds->delta_id, PP_DEST_DELTA_KEY, &rec) && rec.flags != 0);
+        if (saved_broken && ds->broken == 0)
+        {
+            if (w)
+            {
+                _ppw_break_destructible_slot(pw, w, ds);
+            }
+            else
+            {
+                ds->broken = 1;
+            }
+        }
+        else if (!saved_broken && ds->broken != 0)
+        {
+            if (w && ds->broken_ent_h != 0 && sea::entity_valid(w, ds->broken_ent_h))
+            {
+                sea::despawn(w, ds->broken_ent_h);
+            }
+            ds->broken_ent_h = 0;
+            ds->broken       = 0;
+            ds->hp           = ds->max_hp;
         }
     }
     for (u32 ci = 0; ci < pw->crate_count; ci++)
@@ -4378,12 +5610,124 @@ bool world_save_deployables(pp_world_t *pw, sea::save_doc_t *doc)
             cnt++;
         }
     }
-    sea::save_set_i64(doc, "pp_dep_n", (i64)cnt);
-    if (cnt > 0)
+    bool ok = sea::save_set_i64(doc, "pp_dep_n", (i64)cnt);
+    if (ok && cnt > 0)
     {
-        return sea::save_set_blob(doc, "pp_deps", (u8 *)&buf[0], cnt * (u32)sizeof(pp_dep_save_t));
+        ok = sea::save_set_blob(doc, "pp_deps", (u8 *)&buf[0], cnt * (u32)sizeof(pp_dep_save_t));
     }
-    return true;
+    return ok;
+}
+
+struct pp_gdrop_save_t
+{
+    u32        item_id;
+    u32        qty;
+    u8         cond_pct;
+    u8         loaded_ammo;
+    u8         loaded_grade;
+    u8         jammed;
+    u16        power_pct;
+    u16        _pad;
+    f32        yaw;
+    vec3_f32_t world_pos;
+    u8         label[32];
+};
+
+//# Serialize all active uncollected dynamic ground drops and drop_seq into doc (backward-compatible blob).
+bool world_save_pickups(pp_world_t *pw, sea::save_doc_t *doc)
+{
+    if (!pw || !doc)
+    {
+        return false;
+    }
+    bool ok = sea::save_set_i64(doc, "pp_drop_seq", (i64)pw->drop_seq);
+    pp_gdrop_save_t *buf = (pp_gdrop_save_t *)c::calloc(PP_MAX_PICKUPS, sizeof(pp_gdrop_save_t));
+    if (!buf)
+    {
+        return false;
+    }
+    u32 cnt = 0;
+    for (u32 i = 0; i < pw->pickup_count && i < PP_MAX_PICKUPS; i++)
+    {
+        pp_pickup_t *pk = &pw->pickups[i];
+        if (pk->active != 0 && pk->taken == 0 && pk->is_ground_drop != 0 &&
+            pk->item_id != 0 && pk->qty > 0)
+        {
+            buf[cnt].item_id      = pk->item_id;
+            buf[cnt].qty          = pk->qty;
+            buf[cnt].cond_pct     = pk->cond_pct;
+            buf[cnt].loaded_ammo  = pk->loaded_ammo;
+            buf[cnt].loaded_grade = pk->loaded_grade;
+            buf[cnt].jammed       = pk->jammed;
+            buf[cnt].power_pct    = pk->power_pct;
+            buf[cnt]._pad         = 0;
+            buf[cnt].yaw          = pk->yaw;
+            buf[cnt].world_pos    = pk->world_pos;
+            sea::_copy_str_n(&buf[cnt].label[0], 32, &pk->label[0]);
+            cnt++;
+        }
+    }
+    ok = ok && sea::save_set_i64(doc, "pp_gdrop_n", (i64)cnt);
+    if (ok && cnt > 0)
+    {
+        ok = sea::save_set_blob(doc, "pp_gdrops", (u8 *)buf, cnt * (u32)sizeof(pp_gdrop_save_t));
+    }
+    c::free((u8 *)buf);
+    return ok;
+}
+
+//# Restore saved dynamic ground drops from doc onto live world (old saves without pp_gdrops load cleanly).
+void world_load_pickups(pp_world_t *pw, sea::world_t *w, sea::save_doc_t *doc)
+{
+    if (!pw || !doc)
+    {
+        return;
+    }
+    for (u32 i = 0; i < pw->pickup_count && i < PP_MAX_PICKUPS; i++)
+    {
+        pp_pickup_t *pk = &pw->pickups[i];
+        if (pk->active != 0 && pk->is_ground_drop != 0)
+        {
+            if (w && pk->ent_h != 0 && sea::entity_valid(w, pk->ent_h))
+            {
+                sea::despawn(w, pk->ent_h);
+            }
+            c::memset((u8 *)pk, 0, sizeof(pp_pickup_t));
+        }
+    }
+    i64 seq = sea::save_get_i64(doc, "pp_drop_seq", 0);
+    pw->drop_seq = (seq > 0) ? (u32)seq : 0;
+
+    i64 cnt = sea::save_get_i64(doc, "pp_gdrop_n", 0);
+    if (cnt <= 0 || cnt > PP_MAX_PICKUPS)
+    {
+        return;
+    }
+    u32 bsz = 0;
+    u8 *raw = sea::save_get_blob(doc, "pp_gdrops", &bsz);
+    u32 need = (u32)cnt * (u32)sizeof(pp_gdrop_save_t);
+    if (!raw || bsz < need || !w)
+    {
+        return;
+    }
+    pp_gdrop_save_t *arr = (pp_gdrop_save_t *)raw;
+    for (u32 i = 0; i < (u32)cnt; i++)
+    {
+        if (arr[i].item_id == 0 || arr[i].qty == 0)
+        {
+            continue;
+        }
+        pw->drop_seq++;
+        u32 did = 0x70000000 | (pw->drop_seq & 0x0FFFFFFF);
+        i32 cx  = (i32)floor_f32(arr[i].world_pos.x / 32.0f);
+        i32 cz  = (i32)floor_f32(arr[i].world_pos.z / 32.0f);
+        u8 *lbl = (arr[i].label[0] != 0) ? &arr[i].label[0] : _ppw_default_item_label(arr[i].item_id);
+        _ppw_register_pickup(pw, w, (sea::interior_vol_t *)(0), cx, cz, did,
+                             arr[i].item_id, arr[i].qty, arr[i].cond_pct,
+                             arr[i].world_pos, arr[i].yaw, lbl, true,
+                             (sea::chunk_slot_t *)(0), true,
+                             arr[i].loaded_ammo, arr[i].loaded_grade, arr[i].jammed, arr[i].power_pct);
+    }
 }
 
 //# Restore field deployables from doc onto the live world (despawning prior deployables cleanly).
@@ -4508,13 +5852,23 @@ void world_shutdown(pp_world_t *pw, sea::world_t *w)
         }
         for (u32 pi = 0; pi < pw->pickup_count && pi < PP_MAX_PICKUPS; pi++)
         {
-            if (pw->pickups[pi].active != 0 && pw->pickups[pi].is_dynamic == 0 && pw->pickups[pi].ent_h != 0)
+            if (pw->pickups[pi].active != 0 && pw->pickups[pi].ent_h != 0 && sea::entity_valid(w, pw->pickups[pi].ent_h))
             {
                 sea::despawn(w, pw->pickups[pi].ent_h);
                 pw->pickups[pi].ent_h = 0;
             }
             pw->pickups[pi].active = 0;
         }
+        for (u32 di = 0; di < pw->destructible_count && di < PP_MAX_DESTRUCTIBLES; di++)
+        {
+            if (pw->destructibles[di].broken_ent_h != 0 && sea::entity_valid(w, pw->destructibles[di].broken_ent_h))
+            {
+                sea::despawn(w, pw->destructibles[di].broken_ent_h);
+                pw->destructibles[di].broken_ent_h = 0;
+            }
+            pw->destructibles[di].active = 0;
+        }
+        pw->destructible_count = 0;
         for (u32 vi = 0; vi < pw->volume_ent_count && vi < PP_MAX_VOLUME_ENTS; vi++)
         {
             if (pw->volume_ents[vi] != 0)
@@ -4524,9 +5878,13 @@ void world_shutdown(pp_world_t *pw, sea::world_t *w)
             }
         }
         pw->volume_ent_count = 0;
-        pw->pickup_count = 0;
+        pw->pickup_count     = 0;
+        pw->loot_count       = 0;
+        pw->door_count       = 0;
+        pw->drop_seq         = 0;
     }
     pw->world_ref = (sea::world_t *)(0);
+    sea::nav_shutdown(&pw->nav_back);
     sea::nav_shutdown(&pw->nav);
     pw->nav_ready = false;
     sea::water_shutdown(&pw->water);
@@ -4536,8 +5894,8 @@ void world_shutdown(pp_world_t *pw, sea::world_t *w)
     sea::terrain_shutdown(&pw->ter);
 }
 
-//# Mount or dismount the BMX bike; persists parked location in chunk_delta_store_t.
-bool world_toggle_bmx(pp_world_t *pw, sea::world_t *w, sea::player_t *pl)
+//# Mount or dismount the BMX bike; persists parked location & yaw in chunk_delta_store_t.
+bool world_toggle_bmx(pp_world_t *pw, sea::world_t *w, sea::player_t *pl, f32 dismount_yaw = -999.0f)
 {
     if (!pw || !w || !pl)
     {
@@ -4571,6 +5929,14 @@ bool world_toggle_bmx(pp_world_t *pw, sea::world_t *w, sea::player_t *pl)
     pl->walk_speed    = 5.2f;
     pl->sprint_speed  = 8.6f;
     pl->crouch_speed  = 2.6f;
+    if (dismount_yaw > -900.0f)
+    {
+        pw->bmx.yaw = dismount_yaw;
+    }
+    else if (abs_f32(pl->vel.x) + abs_f32(pl->vel.z) > 0.25f)
+    {
+        pw->bmx.yaw = atan2_f32(pl->vel.x, pl->vel.z);
+    }
 
     /* Pick a dismount spot that does not clip into an adjacent wall (fallback to player feet) */
     f32 dox[4];
@@ -4601,13 +5967,14 @@ bool world_toggle_bmx(pp_world_t *pw, sea::world_t *w, sea::player_t *pl)
         if (be)
         {
             be->pos     = sea::chunks_global_to_local(&pw->cm, pw->bmx.world_pos);
+            be->rot.y   = pw->bmx.yaw;
             be->visible = 1;
         }
     }
     sea::delta_store_set(&pw->cm.deltas, 0, 0, 1, PP_BMX_DELTA_KEY,
                          (i64)(pw->bmx.world_pos.x * 100.0f), pw->bmx.world_pos.z, 1);
     sea::delta_store_set(&pw->cm.deltas, 0, 0, 2, PP_BMX_DELTA_KEY,
-                         0, pw->bmx.world_pos.y, 1);
+                         (i64)(pw->bmx.yaw * 1000.0f), pw->bmx.world_pos.y, 1);
     return true;
 }
 
@@ -4657,12 +6024,16 @@ bool world_is_inside_house(pp_world_t *pw, vec3_f32_t gpos)
     for (u32 pi = 0; pi < PP_MAX_PROC_PLOTS; pi++)
     {
         pp_proc_plot_t *pp = &pw->proc_plots[pi];
-        if (pp->active != 0)
+        if (pp->active != 0 && world_chunk_is_loaded(pw, pp->cx, pp->cz))
         {
-            f32 s  = (pp->q == 2) ? -1.0f : 1.0f;
-            f32 lx = (gpos.x - pp->origin.x) * s;
-            f32 lz = (gpos.z - pp->origin.z) * s;
-            if (lx >= 0.0f && lx <= 14.0f && lz >= 0.0f && lz <= 10.0f)
+            u8  qr = pp->q & 3;
+            f32 cy = (qr == 0) ? 1.0f : ((qr == 2) ? -1.0f : 0.0f);
+            f32 sy = (qr == 1) ? 1.0f : ((qr == 3) ? -1.0f : 0.0f);
+            f32 dx = gpos.x - pp->origin.x;
+            f32 dz = gpos.z - pp->origin.z;
+            f32 lx = cy * dx - sy * dz;
+            f32 lz = sy * dx + cy * dz;
+            if (lx >= -0.25f && lx <= 14.25f && lz >= (pp->z_min - 0.25f) && lz <= 10.25f)
             {
                 return true;
             }
@@ -4718,16 +6089,17 @@ bool world_is_under_sky_cover(pp_world_t *pw, vec3_f32_t gpos)
     return false;
 }
 
-//# Toggle any universal hinged door (idx 0..PP_MAX_DOORS-1), supporting Crowbar prying on locked exterior doors.
-//# Returns: 1 = opened, 0 = closed, -1 = blocked (locked, needs Crowbar / Fire Axe).
+//# Toggle any universal hinged door (idx 0..PP_MAX_DOORS-1), supporting Crowbar/Fire Axe prying,
+//# quiet House Key unlocking, and refunding player-placed padlocks/wedges/planks when reopened.
+//# Returns: 1 = opened, 0 = closed, -1 = blocked (locked, needs Crowbar / Fire Axe / House Key).
 i32 world_toggle_door(pp_world_t *pw, sea::world_t *w, i32 idx, sea::audio3d_t *a3d,
                       bool has_pry_tool = false, sea::event_bus_t *bus = (sea::event_bus_t *)(0),
-                      bool *out_pried = (bool *)(0))
+                      bool *out_pried = (bool *)(0), bool has_house_key = false,
+                      u32 *out_refund_item = (u32 *)(0), u32 *out_refund_planks = (u32 *)(0))
 {
-    if (out_pried)
-    {
-        *out_pried = false;
-    }
+    if (out_pried)         { *out_pried = false; }
+    if (out_refund_item)   { *out_refund_item = 0; }
+    if (out_refund_planks) { *out_refund_planks = 0; }
     if (!pw || !w || idx < 0 || idx >= PP_MAX_DOORS || pw->doors[idx].active == 0)
     {
         return -1;
@@ -4735,7 +6107,16 @@ i32 world_toggle_door(pp_world_t *pw, sea::world_t *w, i32 idx, sea::audio3d_t *
     pp_door_t *d = &pw->doors[idx];
     if (d->open == 0 && d->lock_kind == PP_DOOR_LOCK_PRY)
     {
-        if (!has_pry_tool)
+        if (has_house_key && d->kind != PP_DOOR_KIND_SECURITY)
+        {
+            d->lock_kind = PP_DOOR_LOCK_NONE;
+            d->hp        = 0.0f;
+            if (a3d)
+            {
+                sea::audio3d_play_at_named(a3d, "sfx_deadbolt_lock", d->interact_pos, 2.0f, 16.0f, 0.85f);
+            }
+        }
+        else if (!has_pry_tool)
         {
             if (a3d)
             {
@@ -4743,19 +6124,22 @@ i32 world_toggle_door(pp_world_t *pw, sea::world_t *w, i32 idx, sea::audio3d_t *
             }
             return -1;
         }
-        d->lock_kind = PP_DOOR_LOCK_NONE;
-        d->hp        = 0.0f;
-        if (out_pried)
+        else
         {
-            *out_pried = true;
-        }
-        if (a3d)
-        {
-            sea::audio3d_play_at_named(a3d, "sfx_crowbar_pry", d->interact_pos, 3.0f, 38.0f, 0.95f);
-        }
-        if (bus)
-        {
-            sea::events_emit_sound(bus, 0, d->interact_pos, 42.0f, 0.85f);
+            d->lock_kind = PP_DOOR_LOCK_NONE;
+            d->hp        = 0.0f;
+            if (out_pried)
+            {
+                *out_pried = true;
+            }
+            if (a3d)
+            {
+                sea::audio3d_play_at_named(a3d, "sfx_crowbar_pry", d->interact_pos, 3.0f, 38.0f, 0.95f);
+            }
+            if (bus)
+            {
+                sea::events_emit_sound(bus, 0, d->interact_pos, 42.0f, 0.85f);
+            }
         }
     }
 
@@ -4770,7 +6154,16 @@ i32 world_toggle_door(pp_world_t *pw, sea::world_t *w, i32 idx, sea::audio3d_t *
     }
     if (d->open != 0)
     {
-        /* Opening a locked/barricaded door clears interior lock/planks cleanly */
+        /* Refund player-placed padlock, door wedge, and barricade planks when opening your own fortified door! */
+        if (out_refund_item)
+        {
+            if (d->lock_kind == PP_DOOR_LOCK_PADLOCK)    { *out_refund_item = PP_ITEM_PADLOCK; }
+            else if (d->lock_kind == PP_DOOR_LOCK_WEDGE) { *out_refund_item = PP_ITEM_DOOR_WEDGE; }
+        }
+        if (out_refund_planks && d->planks > 0)
+        {
+            *out_refund_planks = (u32)d->planks;
+        }
         d->lock_kind = PP_DOOR_LOCK_NONE;
         d->planks    = 0;
         d->hp        = 0.0f;
@@ -4794,6 +6187,66 @@ i32 world_toggle_door(pp_world_t *pw, sea::world_t *w, i32 idx, sea::audio3d_t *
         sea::audio3d_play_at_named(a3d, sn, d->interact_pos, 2.0f, 20.0f, 0.88f);
     }
     return (d->open != 0) ? 1 : 0;
+}
+
+//# Chop / bash any closed or locked wooden door with melee attacks (Fire Axe, Crowbar, Bat).
+//# Returns door slot index (>=0) if hit, sets *out_broken = true when forced open.
+i32 world_hit_door(pp_world_t *pw, sea::world_t *w, u64 ent_h, f32 dmg,
+                   bool *out_broken, vec3_f32_t *out_pos = (vec3_f32_t *)(0))
+{
+    if (out_broken) { *out_broken = false; }
+    if (!pw || !w || ent_h == 0)
+    {
+        return -1;
+    }
+    for (u32 di = 0; di < PP_MAX_DOORS; di++)
+    {
+        pp_door_t *d = &pw->doors[di];
+        if (d->active == 0 || d->open != 0 || d->ent_h != ent_h)
+        {
+            continue;
+        }
+        if (d->kind == PP_DOOR_KIND_SECURITY)
+        {
+            return (i32)di; /* Heavy steel security doors resist chopping */
+        }
+        if (d->hp <= 0.0f)
+        {
+            d->hp = (d->lock_kind != PP_DOOR_LOCK_NONE) ? 55.0f : 38.0f;
+        }
+        d->hp = d->hp - dmg;
+        if (out_pos) { *out_pos = d->interact_pos; }
+        if (d->hp <= 0.0f)
+        {
+            d->open      = 1;
+            d->lock_kind = PP_DOOR_LOCK_NONE;
+            d->planks    = 0;
+            d->hp        = 0.0f;
+            if (di == 0) { pw->front_door_open = true; }
+            if (di == 1) { pw->bed_door_open   = true; }
+            _ppw_sync_door_attachments(pw, w, d);
+            if (d->ent_h != 0 && sea::entity_valid(w, d->ent_h))
+            {
+                sea::entity_t *de = sea::entity_get(w, d->ent_h);
+                if (de)
+                {
+                    de->col_layer = 0;
+                    sea::phys_sync_entity(&pw->pw, w, d->ent_h);
+                }
+            }
+            _ppw_apply_door_nav_cells(pw);
+            _ppw_sync_door_comp(w, d);
+            _ppw_save_door_delta(pw, d);
+            if (out_broken) { *out_broken = true; }
+        }
+        else
+        {
+            _ppw_sync_door_attachments(pw, w, d);
+            _ppw_save_door_delta(pw, d);
+        }
+        return (i32)di;
+    }
+    return -1;
 }
 
 //# Toggle the Origin House Front Door open or closed (returns new open state).
@@ -4847,6 +6300,7 @@ i32 world_hit_crate(pp_world_t *pw, sea::world_t *w, u64 ent_h, f32 dmg, bool *o
                 sea::despawn(w, old_h);
                 cr->ent_h  = 0;
                 sea::phys_sync_entity(&pw->pw, w, old_h);
+                pw->crates_smashed_count++;
                 pw->nav_dirty = true;
                 if (out_broken)
                 {
@@ -4859,25 +6313,45 @@ i32 world_hit_crate(pp_world_t *pw, sea::world_t *w, u64 ent_h, f32 dmg, bool *o
     return -1;
 }
 
+//# Flush deferred physics spatial grid sync once per frame after both world_update and juniper_update.
+void world_flush_phys(pp_world_t *pw, sea::world_t *w)
+{
+    if (!pw || !w || !pw->phys_dirty)
+    {
+        return;
+    }
+    sea::phys_sync_world(&pw->pw, w);
+    pw->phys_dirty = false;
+}
+
 //# Mark player's current sector discovered on the Folded Paper Map and stream chunks/interiors.
 void world_update(pp_world_t *pw, sea::world_t *w, gfx_camera_f32_t *cam,
                   sea::player_t *pl, sea::event_bus_t *bus, f32 dt,
-                  sea::audio3d_t *a3d = (sea::audio3d_t *)(0))
+                  sea::audio3d_t *a3d = (sea::audio3d_t *)(0), bool defer_phys = false)
 {
     if (!pw || !w || !pl)
     {
         return;
     }
 
-    u32 loaded_now = sea::chunks_update(&pw->cm, w, pl->feet_pos);
-    bool rebased   = sea::chunks_rebase_origin(&pw->cm, w, cam, pl, 256.0f);
-    vec3_f32_t gpos = sea::chunks_local_to_global(&pw->cm, pl->feet_pos);
-    u32 live_ints   = sea::biomes_update_interiors(&pw->bw, w, gpos, pw->cm.origin_offset);
+    u32 loaded_now         = sea::chunks_update(&pw->cm, w, pl->feet_pos);
+    pw->last_loaded_chunks = loaded_now;
+    bool rebased           = sea::chunks_rebase_origin(&pw->cm, w, cam, pl, 256.0f);
+    vec3_f32_t gpos        = sea::chunks_local_to_global(&pw->cm, pl->feet_pos);
+    u32 live_ints          = sea::biomes_update_interiors(&pw->bw, w, gpos, pw->cm.origin_offset);
 
     if (loaded_now > 0 || rebased || pw->cm.active_count != pw->prev_chunks || live_ints != pw->prev_ints)
     {
         bool int_changed = (live_ints != pw->prev_ints);
-        sea::phys_sync_world(&pw->pw, w);
+        if (defer_phys)
+        {
+            pw->phys_dirty = true;
+        }
+        else
+        {
+            sea::phys_sync_world(&pw->pw, w);
+            pw->phys_dirty = false;
+        }
         pw->prev_chunks = pw->cm.active_count;
         pw->prev_ints   = live_ints;
         /* Only invalidate local +-24m nav when an interior loads/unloads (distant r=2 chunks sit 64-96m away) */
@@ -4889,14 +6363,15 @@ void world_update(pp_world_t *pw, sea::world_t *w, gfx_camera_f32_t *cam,
 
     if (pw->nav_ready)
     {
+        sea::nav_grid_t *nb = (pw->nav_back.cells != (u8 *)(0)) ? &pw->nav_back : &pw->nav;
         f32 ndx = gpos.x - pw->nav_center.x;
         f32 ndz = gpos.z - pw->nav_center.z;
         if (rebased)
         {
-            /* Origin rebase shifts local coords: re-anchor and rebuild incrementally (zero multi-second stall) */
+            /* Origin rebase shifts local coords: re-anchor back buffer and rebuild smoothly (live nav stays valid!) */
             vec3_f32_t lc = sea::chunks_global_to_local(&pw->cm, gpos);
-            pw->nav.origin_x      = floor_f32(lc.x) - ((f32)pw->nav.width * pw->nav.cell_size * 0.5f);
-            pw->nav.origin_z      = floor_f32(lc.z) - ((f32)pw->nav.depth * pw->nav.cell_size * 0.5f);
+            nb->origin_x          = floor_f32(lc.x) - ((f32)nb->width * nb->cell_size * 0.5f);
+            nb->origin_z          = floor_f32(lc.z) - ((f32)nb->depth * nb->cell_size * 0.5f);
             pw->nav_center        = gpos;
             pw->nav_dirty         = false;
             pw->nav_pending_dirty = false;
@@ -4915,19 +6390,19 @@ void world_update(pp_world_t *pw, sea::world_t *w, gfx_camera_f32_t *cam,
                 else
                 {
                     vec3_f32_t lc = sea::chunks_global_to_local(&pw->cm, gpos);
-                    pw->nav.origin_x    = floor_f32(lc.x) - ((f32)pw->nav.width * pw->nav.cell_size * 0.5f);
-                    pw->nav.origin_z    = floor_f32(lc.z) - ((f32)pw->nav.depth * pw->nav.cell_size * 0.5f);
+                    nb->origin_x        = floor_f32(lc.x) - ((f32)nb->width * nb->cell_size * 0.5f);
+                    nb->origin_z        = floor_f32(lc.z) - ((f32)nb->depth * nb->cell_size * 0.5f);
                     pw->nav_center      = gpos;
                     pw->nav_dirty       = false;
                     pw->nav_rebuilding  = true;
                     pw->nav_rebuild_row = 0;
                 }
             }
-            else if (!pw->nav_rebuilding && (ndx * ndx + ndz * ndz) > 144.0f)
+            else if (!pw->nav_rebuilding && (ndx * ndx + ndz * ndz) > 256.0f)
             {
                 vec3_f32_t lc = sea::chunks_global_to_local(&pw->cm, gpos);
-                pw->nav.origin_x    = floor_f32(lc.x) - ((f32)pw->nav.width * pw->nav.cell_size * 0.5f);
-                pw->nav.origin_z    = floor_f32(lc.z) - ((f32)pw->nav.depth * pw->nav.cell_size * 0.5f);
+                nb->origin_x        = floor_f32(lc.x) - ((f32)nb->width * nb->cell_size * 0.5f);
+                nb->origin_z        = floor_f32(lc.z) - ((f32)nb->depth * nb->cell_size * 0.5f);
                 pw->nav_center      = gpos;
                 pw->nav_rebuilding  = true;
                 pw->nav_rebuild_row = 0;
@@ -4935,12 +6410,16 @@ void world_update(pp_world_t *pw, sea::world_t *w, gfx_camera_f32_t *cam,
         }
         if (pw->nav_rebuilding)
         {
-            /* Incremental 4-row-per-frame slice (~0.2 ms/frame, zero chunk-walk or rebase spikes) */
-            sea::nav_build_from_world_rows(&pw->nav, &pw->pw, w, pw->nav_rebuild_row, 4, false,
+            /* Double-buffered incremental 6-row-per-frame slice (~0.15 ms/frame, live nav never torn!) */
+            sea::nav_build_from_world_rows(nb, &pw->pw, w, pw->nav_rebuild_row, 6, false,
                                            0.68f, 0.36f, 1.70f, 0.45f, SEA_LAYER_WORLD);
-            pw->nav_rebuild_row = pw->nav_rebuild_row + 4;
-            if (pw->nav_rebuild_row >= pw->nav.depth)
+            pw->nav_rebuild_row = pw->nav_rebuild_row + 6;
+            if (pw->nav_rebuild_row >= nb->depth)
             {
+                if (nb == &pw->nav_back)
+                {
+                    sea::nav_swap_data(&pw->nav, &pw->nav_back);
+                }
                 _ppw_apply_door_nav_cells(pw);
                 pw->nav_rebuilding  = false;
                 pw->nav_rebuild_row = 0;
@@ -4953,7 +6432,7 @@ void world_update(pp_world_t *pw, sea::world_t *w, gfx_camera_f32_t *cam,
         }
     }
 
-    /* Toggleable universal hinged doors smooth animation, rebase sync & chunk-unload cleanup */
+    /* Toggleable universal hinged doors smooth animation, want-snap, rebase sync & chunk-unload cleanup */
     for (u32 di = 0; di < PP_MAX_DOORS; di++)
     {
         pp_door_t *d = &pw->doors[di];
@@ -4988,13 +6467,27 @@ void world_update(pp_world_t *pw, sea::world_t *w, gfx_camera_f32_t *cam,
             d->open = pw->bed_door_open ? 1 : 0;
         }
         f32 want = d->base_yaw + ((d->open != 0) ? d->open_delta : 0.0f);
-        d->angle = d->angle + (want - d->angle) * clamp_f32(dt * 9.0f, 0.0f, 1.0f);
+        if (abs_f32(want - d->angle) < 0.004f)
+        {
+            d->angle = want;
+        }
+        else
+        {
+            d->angle = d->angle + (want - d->angle) * clamp_f32(dt * 9.5f, 0.0f, 1.0f);
+        }
         sea::entity_t *de = sea::entity_get(w, d->ent_h);
         if (de)
         {
-            de->pos       = sea::chunks_global_to_local(&pw->cm, d->hinge_pos);
-            de->rot.y     = d->angle;
-            de->col_layer = (d->open != 0) ? 0 : SEA_LAYER_WORLD;
+            de->pos   = sea::chunks_global_to_local(&pw->cm, d->hinge_pos);
+            de->rot.y = d->angle;
+            /* Only re-enable solid collider once door has swung nearly shut so player isn't snagged mid-swing */
+            bool solid_shut = (d->open == 0 && abs_f32(d->angle - d->base_yaw) < 0.30f);
+            u32 want_layer  = solid_shut ? SEA_LAYER_WORLD : 0;
+            if (de->col_layer != want_layer)
+            {
+                de->col_layer = want_layer;
+                sea::phys_sync_entity(&pw->pw, w, d->ent_h);
+            }
         }
         if (di == 0)
         {
@@ -5043,6 +6536,10 @@ void world_update(pp_world_t *pw, sea::world_t *w, gfx_camera_f32_t *cam,
         se->pos   = sea::chunks_global_to_local(&pw->cm, sc->world_pos);
         se->color = (sc->read != 0) ? 0xFFA8A296 : 0xFFFFEAB0;
     }
+    /* Subtle pulsing golden diegetic glint on nearby unlooted containers, loose pickups & unread notes! */
+    pw->glint_time = pw->glint_time + dt;
+    f32 pulse = 0.50f + 0.50f * sin_f32(pw->glint_time * 3.4f);
+
     for (u32 pi = 0; pi < pw->pickup_count && pi < PP_MAX_PICKUPS; pi++)
     {
         pp_pickup_t *pk = &pw->pickups[pi];
@@ -5050,12 +6547,38 @@ void world_update(pp_world_t *pw, sea::world_t *w, gfx_camera_f32_t *cam,
         {
             continue;
         }
+        if (pk->is_ground_drop != 0)
+        {
+            bool loaded = world_chunk_is_loaded(pw, pk->chunk_cx, pk->chunk_cz);
+            if (!loaded)
+            {
+                /* Hibernate visual entity while preserving drop data until player returns to chunk */
+                if (pk->ent_h != 0 && sea::entity_valid(w, pk->ent_h))
+                {
+                    sea::despawn(w, pk->ent_h);
+                }
+                pk->ent_h = 0;
+                continue;
+            }
+            if (pk->ent_h == 0 || !sea::entity_valid(w, pk->ent_h))
+            {
+                _ppw_spawn_pickup_ent(pw, w, (sea::interior_vol_t *)(0), pk);
+            }
+        }
         if (pk->ent_h != 0 && sea::entity_valid(w, pk->ent_h))
         {
             sea::entity_t *pe = sea::entity_get(w, pk->ent_h);
-            pe->pos = sea::chunks_global_to_local(&pw->cm, pk->world_pos);
+            vec3_f32_t lp = sea::chunks_global_to_local(&pw->cm, pk->world_pos);
+            lp.y = lp.y + pk->y_lift;
+            pe->pos = lp;
+            f32 dx = pk->world_pos.x - gpos.x;
+            f32 dz = pk->world_pos.z - gpos.z;
+            if (dx * dx + dz * dz < 196.0f)
+            {
+                sea::entity_set_emissive(pe, 1.0f, 0.90f, 0.52f, 0.38f + pulse * 0.58f);
+            }
         }
-        else if (pk->is_dynamic != 0)
+        else if (pk->is_dynamic != 0 && pk->is_ground_drop == 0)
         {
             pk->active = 0;
             pk->ent_h  = 0;
@@ -5082,7 +6605,56 @@ void world_update(pp_world_t *pw, sea::world_t *w, gfx_camera_f32_t *cam,
         }
     }
 
-    /* Keep visible loot container entities synced on chunk origin rebase, dim when looted & recycle unloaded neighbor slots */
+    /* Broad destructible hit-flash decay + chunk-unload/rebase sync */
+    for (u32 dsi = 0; dsi < pw->destructible_count && dsi < PP_MAX_DESTRUCTIBLES; dsi++)
+    {
+        pp_destructible_t *ds = &pw->destructibles[dsi];
+        if (ds->active == 0)
+        {
+            continue;
+        }
+        if (ds->broken != 0)
+        {
+            if (ds->is_persistent == 0 && !world_chunk_is_loaded(pw, ds->chunk_cx, ds->chunk_cz))
+            {
+                if (ds->broken_ent_h != 0 && sea::entity_valid(w, ds->broken_ent_h))
+                {
+                    sea::despawn(w, ds->broken_ent_h);
+                }
+                ds->broken_ent_h = 0;
+                ds->active       = 0;
+                continue;
+            }
+            if (ds->broken_ent_h != 0 && sea::entity_valid(w, ds->broken_ent_h))
+            {
+                sea::entity_t *be = sea::entity_get(w, ds->broken_ent_h);
+                be->pos = sea::chunks_global_to_local(&pw->cm, ds->world_pos);
+            }
+            else if (ds->is_persistent == 0)
+            {
+                ds->broken_ent_h = 0;
+                ds->active       = 0;
+            }
+            continue;
+        }
+        if (ds->ent_h == 0 || !sea::entity_valid(w, ds->ent_h))
+        {
+            if (ds->is_persistent == 0)
+            {
+                ds->active = 0;
+                ds->ent_h  = 0;
+            }
+            continue;
+        }
+        if (ds->flash_timer > 0.0f)
+        {
+            ds->flash_timer = max_f32(0.0f, ds->flash_timer - dt);
+            sea::entity_t *de = sea::entity_get(w, ds->ent_h);
+            de->color = (ds->flash_timer > 0.0f) ? 0xFFFFB090 : 0xFFFFFFFF;
+        }
+    }
+
+    /* Keep visible loot container entities synced on chunk origin rebase, glint when unlooted & dim when looted */
     for (u32 li = 0; li < pw->loot_count; li++)
     {
         pp_loot_spot_t *ls = &pw->loots[li];
@@ -5093,8 +6665,36 @@ void world_update(pp_world_t *pw, sea::world_t *w, gfx_camera_f32_t *cam,
         if (ls->ent_h != 0 && sea::entity_valid(w, ls->ent_h))
         {
             sea::entity_t *le = sea::entity_get(w, ls->ent_h);
-            le->pos   = sea::chunks_global_to_local(&pw->cm, ls->world_pos);
-            le->color = (ls->looted != 0) ? 0xFF787670 : 0xFFFFFFFF;
+            if (ls->mesh_kind == 0)
+            {
+                if (ls->looted != 0)
+                {
+                    sea::despawn(w, ls->ent_h);
+                    ls->ent_h = 0;
+                    continue;
+                }
+                vec3_f32_t tp = vec3_f32(ls->world_pos.x, ls->world_pos.y + 0.14f, ls->world_pos.z);
+                le->pos = sea::chunks_global_to_local(&pw->cm, tp);
+                sea::entity_set_emissive(le, 1.0f, 0.88f, 0.45f, 0.50f + pulse * 0.65f);
+            }
+            else
+            {
+                le->pos   = sea::chunks_global_to_local(&pw->cm, ls->world_pos);
+                le->color = (ls->looted != 0) ? 0xFF787670 : 0xFFFFFFFF;
+                if (ls->looted != 0)
+                {
+                    sea::entity_set_emissive(le, 0.0f, 0.0f, 0.0f, 0.0f);
+                }
+                else
+                {
+                    f32 dx = ls->world_pos.x - gpos.x;
+                    f32 dz = ls->world_pos.z - gpos.z;
+                    if (dx * dx + dz * dz < 196.0f)
+                    {
+                        sea::entity_set_emissive(le, 1.0f, 0.88f, 0.45f, 0.18f + pulse * 0.34f);
+                    }
+                }
+            }
         }
         else if (ls->is_dynamic != 0)
         {

@@ -49,7 +49,9 @@ struct aot_voice_t {
     u32          seq;
     u8           loop;
     u8           paused;
-    u16          _pad;
+    u16          fade_rem;
+    u16          fade_total;
+    u16          _pad2;
 };
 
 struct aot_mixer_t {
@@ -929,6 +931,34 @@ bool mixer_stop(aot_mixer_t *m, u64 voice_h)
     return pool_free(&m->voices, voice_h);
 }
 
+//# Click-free fade-out stop over fade_frames samples (~4ms at 48kHz) before freeing the voice slot.
+bool mixer_fade_stop(aot_mixer_t *m, u64 voice_h, u32 fade_frames = 192)
+{
+    if (!m || !pool_valid(&m->voices, voice_h))
+    {
+        return false;
+    }
+    if (!m->hw_open || fade_frames < 8)
+    {
+        return pool_free(&m->voices, voice_h);
+    }
+    aot_voice_t *v = (aot_voice_t *)pool_get(&m->voices, voice_h);
+    if (!v)
+    {
+        return false;
+    }
+    if (fade_frames > 4096)
+    {
+        fade_frames = 4096;
+    }
+    if (v->fade_rem == 0)
+    {
+        v->fade_rem   = (u16)fade_frames;
+        v->fade_total = (u16)fade_frames;
+    }
+    return true;
+}
+
 void mixer_stop_asset(aot_mixer_t *m, u64 asset_h)
 {
     if (!m || !m->voices.slots || asset_h == 0)
@@ -970,12 +1000,16 @@ void mixer_stop_all(aot_mixer_t *m)
 
 bool mixer_voice_valid(aot_mixer_t *m, u64 voice_h)
 {
-    if (!m)
+    if (!m || !pool_valid(&m->voices, voice_h))
     {
         return false;
     }
-
-    return pool_valid(&m->voices, voice_h);
+    aot_voice_t *v = (aot_voice_t *)pool_get(&m->voices, voice_h);
+    if (!v || v->fade_rem > 0)
+    {
+        return false;
+    }
+    return true;
 }
 
 //# Live-update a playing voice's gain (256 = 1.0x).
@@ -1127,7 +1161,16 @@ void mixer_mix_block(aot_mixer_t *m, i16 *out_stereo, u32 nframes)
         }
 
         aot_voice_t *v = (aot_voice_t *)pool_at(&m->voices, i);
-        if (v->paused != 0 || !v->snd || !v->snd->pcm || v->snd->frames == 0)
+        if (!v->snd || !v->snd->pcm || v->snd->frames == 0)
+        {
+            if (v->fade_rem > 0)
+            {
+                u64 dead_vh = ((u64)m->voices.gen[i] << 32) | (u64)i;
+                pool_free(&m->voices, dead_vh);
+            }
+            continue;
+        }
+        if (v->paused != 0)
         {
             continue;
         }
@@ -1193,8 +1236,22 @@ void mixer_mix_block(aot_mixer_t *m, i16 *out_stereo, u32 nframes)
                 break;
             }
 
-            i32 ml = (i32)out_stereo[f * 2]     + ((sl * l_scale) >> 8);
-            i32 mr = (i32)out_stereo[f * 2 + 1] + ((sr * r_scale) >> 8);
+            i32 eff_l = l_scale;
+            i32 eff_r = r_scale;
+            if (v->fade_rem > 0)
+            {
+                u32 ft = (v->fade_total > 0) ? (u32)v->fade_total : 1;
+                eff_l = (eff_l * (i32)v->fade_rem) / (i32)ft;
+                eff_r = (eff_r * (i32)v->fade_rem) / (i32)ft;
+                v->fade_rem--;
+                if (v->fade_rem == 0)
+                {
+                    finished = true;
+                }
+            }
+
+            i32 ml = (i32)out_stereo[f * 2]     + ((sl * eff_l) >> 8);
+            i32 mr = (i32)out_stereo[f * 2 + 1] + ((sr * eff_r) >> 8);
             if (ml > 32767)
             {
                 ml = 32767;
@@ -1215,6 +1272,10 @@ void mixer_mix_block(aot_mixer_t *m, i16 *out_stereo, u32 nframes)
             out_stereo[f * 2]     = (i16)ml;
             out_stereo[f * 2 + 1] = (i16)mr;
             v->pos_fp             = v->pos_fp + v->step_fp;
+            if (finished)
+            {
+                break;
+            }
         }
 
         if (finished)

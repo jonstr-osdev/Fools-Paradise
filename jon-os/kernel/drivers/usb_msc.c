@@ -144,6 +144,7 @@ static void msc_put_be16(u8 *p, u16 value)
 static bool msc_wait_endpoint(u8 dci)
 {
     unsigned long start = pit_get_uptime_ms();
+    uint64_t poll_start_us = pit_timestamp_us();
 
     while (!msc.transfer_done)
     {
@@ -160,7 +161,12 @@ static bool msc_wait_endpoint(u8 dci)
         xhci_poll();
         if (!msc.transfer_done)
         {
-            if (!task_yield())
+            /* Fast-poll SuperSpeed/HighSpeed transfers (~30-250 us) before yielding a full scheduler slice. */
+            if ((pit_timestamp_us() - poll_start_us) < 1200ULL)
+            {
+                __asm__ volatile("pause");
+            }
+            else if (!task_yield())
             {
                 __asm__ volatile("pause");
             }

@@ -1569,6 +1569,72 @@ void _pack_spot_cone(frame_light_t *lt, f32 *out_4)
     out_4[3] = 1.0f;
 }
 
+// Score a dynamic point or spotlight against a draw item using the closest point on its world AABB.
+// Prevents large terrain chunks (32x32m) and buildings from evicting the player's flashlight or nearby lamps.
+f32 _score_light_for_draw(frame_light_t *lt, draw_item_t *dr)
+{
+    if (!lt || lt->enabled == 0 || (lt->type != 1 && lt->type != 3) ||
+        lt->radius <= 0.001f || lt->intensity <= 0.0f)
+    {
+        return -1.0f;
+    }
+
+    f32 px = lt->pos[0];
+    f32 py = lt->pos[1];
+    f32 pz = lt->pos[2];
+    f32 qx = 0.0f;
+    f32 qy = 0.0f;
+    f32 qz = 0.0f;
+    bool has_box = false;
+
+    if (dr != (draw_item_t *)(0) &&
+        (dr->bounds_max[0] > dr->bounds_min[0] ||
+         dr->bounds_max[1] > dr->bounds_min[1] ||
+         dr->bounds_max[2] > dr->bounds_min[2]))
+    {
+        has_box = true;
+        qx = (px < dr->bounds_min[0]) ? dr->bounds_min[0]
+           : ((px > dr->bounds_max[0]) ? dr->bounds_max[0] : px);
+        qy = (py < dr->bounds_min[1]) ? dr->bounds_min[1]
+           : ((py > dr->bounds_max[1]) ? dr->bounds_max[1] : py);
+        qz = (pz < dr->bounds_min[2]) ? dr->bounds_min[2]
+           : ((pz > dr->bounds_max[2]) ? dr->bounds_max[2] : pz);
+    }
+
+    f32 dx = qx - px;
+    f32 dy = qy - py;
+    f32 dz = qz - pz;
+    f32 d2 = dx * dx + dy * dy + dz * dz;
+    f32 r2 = lt->radius * lt->radius;
+    if (has_box && d2 >= r2)
+    {
+        return -1.0f;
+    }
+
+    f32 sc = lt->intensity / (1.0f + (d2 / (r2 + 0.0001f)));
+    if (lt->type == 3)
+    {
+        if (has_box)
+        {
+            f32 dx0 = dr->bounds_min[0] - px;
+            f32 dx1 = dr->bounds_max[0] - px;
+            f32 dy0 = dr->bounds_min[1] - py;
+            f32 dy1 = dr->bounds_max[1] - py;
+            f32 dz0 = dr->bounds_min[2] - pz;
+            f32 dz1 = dr->bounds_max[2] - pz;
+            f32 max_fwd = ((lt->dir[0] >= 0.0f) ? dx1 : dx0) * lt->dir[0]
+                        + ((lt->dir[1] >= 0.0f) ? dy1 : dy0) * lt->dir[1]
+                        + ((lt->dir[2] >= 0.0f) ? dz1 : dz0) * lt->dir[2];
+            if (max_fwd < -0.5f)
+            {
+                return -1.0f;
+            }
+        }
+        sc = sc * 4.5f + 2.0f;
+    }
+    return sc;
+}
+
 void _fill_vs_ubo(gpu_sh::vs_ubo_t *u, frame_packet_t *frame, draw_item_t *dr,
                   bool unlit_override, f32 *override_vp, bool linear_tint = false,
                   bool fog_in_vs = false)
@@ -1739,34 +1805,15 @@ void _fill_vs_ubo(gpu_sh::vs_ubo_t *u, frame_packet_t *frame, draw_item_t *dr,
             u->fog_ctrl[2]      = fog_in_vs ? 1.0f : 0.0f;
         }
 
-        f32 dcx = 0.0f;
-        f32 dcy = 0.0f;
-        f32 dcz = 0.0f;
-        if (dr != (draw_item_t *)(0))
-        {
-            dcx = (dr->bounds_min[0] + dr->bounds_max[0]) * 0.5f;
-            dcy = (dr->bounds_min[1] + dr->bounds_max[1]) * 0.5f;
-            dcz = (dr->bounds_min[2] + dr->bounds_max[2]) * 0.5f;
-        }
         i32 best_li = -1;
         f32 best_sc = -1.0f;
         for (u32 li = 0; li < frame->light_count && li < GFX3D_MAX_FRAME_LIGHTS; li++)
         {
-            frame_light_t *lt = &frame->lights[li];
-            if (lt->enabled != 0 && (lt->type == 1 || lt->type == 3) &&
-                lt->radius > 0.001f && lt->intensity > 0.0f)
+            f32 sc = _score_light_for_draw(&frame->lights[li], dr);
+            if (sc > best_sc)
             {
-                f32 dx = lt->pos[0] - dcx;
-                f32 dy = lt->pos[1] - dcy;
-                f32 dz = lt->pos[2] - dcz;
-                f32 d2 = dx * dx + dy * dy + dz * dz;
-                f32 r2 = lt->radius * lt->radius;
-                f32 sc = lt->intensity / (1.0f + (d2 / (r2 + 0.0001f)));
-                if (sc > best_sc)
-                {
-                    best_sc = sc;
-                    best_li = (i32)li;
-                }
+                best_sc = sc;
+                best_li = (i32)li;
             }
         }
         if (best_li >= 0)
@@ -1840,6 +1887,8 @@ void _fill_ps_classic_ubo(gpu_sh::ps_classic_ubo_t *u, frame_packet_t *frame, dr
     c::memset((u8 *)u, 0, sizeof(gpu_sh::ps_classic_ubo_t));
     u->pt0_spot[3] = 1.0f;
     u->pt1_spot[3] = 1.0f;
+    u->pt2_spot[3] = 1.0f;
+    u->pt3_spot[3] = 1.0f;
 
     f32 sx = 0.457f;
     f32 sy = 0.813f;
@@ -1885,47 +1934,37 @@ void _fill_ps_classic_ubo(gpu_sh::ps_classic_ubo_t *u, frame_packet_t *frame, dr
             u->fog_ctrl[1]      = 1.0f;
         }
 
-        // Select top-2 strongest nearby point or spotlight sources relative to draw world AABB center
-        f32 dcx = 0.0f;
-        f32 dcy = 0.0f;
-        f32 dcz = 0.0f;
-        if (dr != (draw_item_t *)(0))
+        // Select top-4 strongest point/spot lights using closest-point AABB + spotlight priority
+        i32 top_i[4];
+        f32 top_s[4];
+        for (u32 k = 0; k < 4; k++)
         {
-            dcx = (dr->bounds_min[0] + dr->bounds_max[0]) * 0.5f;
-            dcy = (dr->bounds_min[1] + dr->bounds_max[1]) * 0.5f;
-            dcz = (dr->bounds_min[2] + dr->bounds_max[2]) * 0.5f;
+            top_i[k] = -1;
+            top_s[k] = -1.0f;
         }
-        i32 top_i[2];
-        f32 top_s[2];
-        top_i[0] = -1; top_s[0] = -1.0f;
-        top_i[1] = -1; top_s[1] = -1.0f;
         for (u32 li = 0; li < frame->light_count && li < GFX3D_MAX_FRAME_LIGHTS; li++)
         {
-            frame_light_t *lt = &frame->lights[li];
-            if (lt->enabled != 0 && (lt->type == 1 || lt->type == 3) &&
-                lt->radius > 0.001f && lt->intensity > 0.0f)
+            f32 sc = _score_light_for_draw(&frame->lights[li], dr);
+            if (sc <= -0.5f)
             {
-                f32 dx = lt->pos[0] - dcx;
-                f32 dy = lt->pos[1] - dcy;
-                f32 dz = lt->pos[2] - dcz;
-                f32 d2 = dx * dx + dy * dy + dz * dz;
-                f32 r2 = lt->radius * lt->radius;
-                f32 sc = lt->intensity / (1.0f + (d2 / (r2 + 0.0001f)));
-                if (sc > top_s[0])
+                continue;
+            }
+            for (u32 k = 0; k < 4; k++)
+            {
+                if (sc > top_s[k])
                 {
-                    top_s[1] = top_s[0];
-                    top_i[1] = top_i[0];
-                    top_s[0] = sc;
-                    top_i[0] = (i32)li;
-                }
-                else if (sc > top_s[1])
-                {
-                    top_s[1] = sc;
-                    top_i[1] = (i32)li;
+                    for (u32 s = 3; s > k; s--)
+                    {
+                        top_s[s] = top_s[s - 1];
+                        top_i[s] = top_i[s - 1];
+                    }
+                    top_s[k] = sc;
+                    top_i[k] = (i32)li;
+                    break;
                 }
             }
         }
-        for (u32 k = 0; k < 2; k++)
+        for (u32 k = 0; k < 4; k++)
         {
             if (top_i[k] < 0)
             {
@@ -1935,28 +1974,37 @@ void _fill_ps_classic_ubo(gpu_sh::ps_classic_ubo_t *u, frame_packet_t *frame, dr
             f32 lr = ((f32)((lt->color >> 16) & 0xFF) / 255.0f) * lt->intensity;
             f32 lg = ((f32)((lt->color >> 8)  & 0xFF) / 255.0f) * lt->intensity;
             f32 lb = ((f32)(lt->color & 0xFF)         / 255.0f) * lt->intensity;
+            f32 ir = 1.0f / lt->radius;
+
+            f32 *p_dst  = &u->pt3_pos_invrad[0];
+            f32 *c_dst  = &u->pt3_col_int[0];
+            f32 *sp_dst = &u->pt3_spot[0];
             if (k == 0)
             {
-                u->pt0_pos_invrad[0] = lt->pos[0];
-                u->pt0_pos_invrad[1] = lt->pos[1];
-                u->pt0_pos_invrad[2] = lt->pos[2];
-                u->pt0_pos_invrad[3] = 1.0f / lt->radius;
-                u->pt0_col_int[0]    = lr;
-                u->pt0_col_int[1]    = lg;
-                u->pt0_col_int[2]    = lb;
-                _pack_spot_cone(lt, &u->pt0_spot[0]);
+                p_dst  = &u->pt0_pos_invrad[0];
+                c_dst  = &u->pt0_col_int[0];
+                sp_dst = &u->pt0_spot[0];
             }
-            else
+            else if (k == 1)
             {
-                u->pt1_pos_invrad[0] = lt->pos[0];
-                u->pt1_pos_invrad[1] = lt->pos[1];
-                u->pt1_pos_invrad[2] = lt->pos[2];
-                u->pt1_pos_invrad[3] = 1.0f / lt->radius;
-                u->pt1_col_int[0]    = lr;
-                u->pt1_col_int[1]    = lg;
-                u->pt1_col_int[2]    = lb;
-                _pack_spot_cone(lt, &u->pt1_spot[0]);
+                p_dst  = &u->pt1_pos_invrad[0];
+                c_dst  = &u->pt1_col_int[0];
+                sp_dst = &u->pt1_spot[0];
             }
+            else if (k == 2)
+            {
+                p_dst  = &u->pt2_pos_invrad[0];
+                c_dst  = &u->pt2_col_int[0];
+                sp_dst = &u->pt2_spot[0];
+            }
+            p_dst[0] = lt->pos[0];
+            p_dst[1] = lt->pos[1];
+            p_dst[2] = lt->pos[2];
+            p_dst[3] = ir;
+            c_dst[0] = lr;
+            c_dst[1] = lg;
+            c_dst[2] = lb;
+            _pack_spot_cone(lt, sp_dst);
         }
     }
 
@@ -1969,9 +2017,10 @@ void _fill_ps_classic_ubo(gpu_sh::ps_classic_ubo_t *u, frame_packet_t *frame, dr
     u->sun_col_amb[2] = sb;
     u->sun_col_amb[3] = amb;
 
+    bool is_psx_flat = (p != (pass_desc_t *)(0) && p->shade_tier == GFX3D_SHADE_PSX_FLAT);
     if (dr != (draw_item_t *)(0))
     {
-        u->cam_pos_spec[3]  = dr->specular;
+        u->cam_pos_spec[3]  = is_psx_flat ? 0.0f : dr->specular;
         u->mat_params[0]    = (dr->shininess >= 2.0f) ? dr->shininess : 16.0f;
         u->mat_params[1]    = (dr->tex_albedo != (gfx::tex_t *)(0)) ? 1.0f : 0.0f;
         u->mat_params[2]    = ((dr->flags & GFX3D_DRAW_F_UNLIT) != 0) ? 1.0f : 0.0f;
@@ -1993,7 +2042,7 @@ void _fill_ps_classic_ubo(gpu_sh::ps_classic_ubo_t *u, frame_packet_t *frame, dr
     f32 sh_zctr = -0.1155f;
     f32 sh_zrad = 2.2410714f;
     _compute_shadow_ubo_params(frame, dr, p, &sh_en, &sh_bias, &sh_noff, &sh_zctr, &sh_zrad);
-    u->fog_ctrl[2]      = sh_en;
+    u->fog_ctrl[2]      = is_psx_flat ? 0.0f : sh_en;
     u->fog_ctrl[3]      = sh_bias;
     u->shadow_params[0] = sh_noff;
     u->shadow_params[1] = sh_zctr;
@@ -2233,16 +2282,7 @@ void _fill_ps_pbr_ubo(gpu_sh::ps_pbr_ubo_t *u, frame_packet_t *frame, draw_item_
             u->gi_bounds_inv[3] = 1.0f;
         }
 
-        // Score & select top-4 strongest active point lights relative to draw world AABB center
-        f32 dcx = 0.0f;
-        f32 dcy = 0.0f;
-        f32 dcz = 0.0f;
-        if (dr != (draw_item_t *)(0))
-        {
-            dcx = (dr->bounds_min[0] + dr->bounds_max[0]) * 0.5f;
-            dcy = (dr->bounds_min[1] + dr->bounds_max[1]) * 0.5f;
-            dcz = (dr->bounds_min[2] + dr->bounds_max[2]) * 0.5f;
-        }
+        // Score & select top-4 strongest point/spot lights using closest-point AABB + spotlight priority
         i32 top_idx[4];
         f32 top_sc[4];
         for (u32 k = 0; k < 4; k++)
@@ -2252,18 +2292,11 @@ void _fill_ps_pbr_ubo(gpu_sh::ps_pbr_ubo_t *u, frame_packet_t *frame, draw_item_
         }
         for (u32 li = 0; li < frame->light_count && li < GFX3D_MAX_FRAME_LIGHTS; li++)
         {
-            frame_light_t *lt = &frame->lights[li];
-            if (lt->enabled == 0 || (lt->type != 1 && lt->type != 3) ||
-                lt->radius <= 0.001f || lt->intensity <= 0.0f)
+            f32 sc = _score_light_for_draw(&frame->lights[li], dr);
+            if (sc <= -0.5f)
             {
                 continue;
             }
-            f32 dx = lt->pos[0] - dcx;
-            f32 dy = lt->pos[1] - dcy;
-            f32 dz = lt->pos[2] - dcz;
-            f32 d2 = dx * dx + dy * dy + dz * dz;
-            f32 r2 = lt->radius * lt->radius;
-            f32 sc = lt->intensity / (1.0f + (d2 / (r2 + 0.0001f)));
             for (u32 k = 0; k < 4; k++)
             {
                 if (sc > top_sc[k])
@@ -3147,6 +3180,37 @@ bool hw_run_bringup_diag(ctx_t *ctx)
 
 // ---- Context Lifecycle & Texture Cache ----
 
+ctx_t *_g_active_ctxs[8];
+
+void _reg_active_ctx(ctx_t *ctx)
+{
+    if (!ctx) { return; }
+    for (u32 i = 0; i < 8; i++)
+    {
+        if (_g_active_ctxs[i] == ctx) { return; }
+    }
+    for (u32 i = 0; i < 8; i++)
+    {
+        if (_g_active_ctxs[i] == (ctx_t *)(0))
+        {
+            _g_active_ctxs[i] = ctx;
+            return;
+        }
+    }
+}
+
+void _unreg_active_ctx(ctx_t *ctx)
+{
+    if (!ctx) { return; }
+    for (u32 i = 0; i < 8; i++)
+    {
+        if (_g_active_ctxs[i] == ctx)
+        {
+            _g_active_ctxs[i] = (ctx_t *)(0);
+        }
+    }
+}
+
 //# Initialize a gfx3d rendering context (lazy-caches textures, 64B-pitch Bayer/white maps,
 //# uploads built-in EU shaders on Gen9 hardware, and runs T470 Gate M1 bring-up diag once).
 bool ctx_init(ctx_t *ctx)
@@ -3212,6 +3276,7 @@ bool ctx_init(ctx_t *ctx)
     ctx->scratch_batch = (u32 *)c::malloc((u64)GFX3D_SCRATCH_DWORDS * 4);
     ctx->inited        = 1;
     _active_ctx_count++;
+    _reg_active_ctx(ctx);
 
     // On live Intel Gen9 hardware: upload all built-in EU shaders and run Gate M1 diag once
     gpu_3d::rcs_state_t *rcs = gpu_3d::get_rcs_state();
@@ -3262,6 +3327,7 @@ void ctx_shutdown(ctx_t *ctx)
     {
         return;
     }
+    _unreg_active_ctx(ctx);
 
     for (u32 i = 0; i < GFX3D_MAX_TEX_CACHE; i++)
     {
@@ -3348,8 +3414,8 @@ void ctx_shutdown(ctx_t *ctx)
     }
 }
 
-//# Lazily map a gfx::tex_t into GGTT (with automatic 64B-pitch staging and version-aware live invalidation).
-i32 cache_tex(ctx_t *ctx, gfx::tex_t *tex)
+//# Internal: lazily map tex into GGTT and return cache slot index (0..GFX3D_MAX_TEX_CACHE-1) or -1.
+i32 _cache_tex_slot(ctx_t *ctx, gfx::tex_t *tex)
 {
     if (!ctx || !tex || !tex->pixels || tex->w == 0 || tex->h == 0)
     {
@@ -3374,7 +3440,7 @@ i32 cache_tex(ctx_t *ctx, gfx::tex_t *tex)
                     sl->key_version == tver)
                 {
                     sl->last_used_frame = ctx->frame_seq;
-                    return sl->surf_id;
+                    return i;
                 }
                 stale_slot = i;
                 break;
@@ -3458,7 +3524,14 @@ i32 cache_tex(ctx_t *ctx, gfx::tex_t *tex)
     sl->aligned_stride   = map_stride;
     sl->cached_bank_gen  = 0;
     sl->cached_ss_off    = 0xFFFFFFFF;
-    return sid;
+    return use_slot;
+}
+
+//# Lazily map a gfx::tex_t into GGTT (with automatic 64B-pitch staging and version-aware live invalidation).
+i32 cache_tex(ctx_t *ctx, gfx::tex_t *tex)
+{
+    i32 slot = _cache_tex_slot(ctx, tex);
+    return (slot >= 0) ? ctx->tex_cache[slot].surf_id : -1;
 }
 
 //# Explicitly evict a tex_t from the GGTT texture cache (used on texture hot-reload/destruction).
@@ -3491,6 +3564,23 @@ void invalidate_tex(ctx_t *ctx, gfx::tex_t *tex)
     }
 }
 
+//# Global texture-free hook callback: evicts a destroyed gfx::tex_t across all active gfx3d contexts.
+void invalidate_tex_global(u64 tex_ptr)
+{
+    if (tex_ptr == 0)
+    {
+        return;
+    }
+    gfx::tex_t *t = (gfx::tex_t *)tex_ptr;
+    for (u32 i = 0; i < 8; i++)
+    {
+        if (_g_active_ctxs[i] != (ctx_t *)(0) && _g_active_ctxs[i]->inited != 0)
+        {
+            invalidate_tex(_g_active_ctxs[i], t);
+        }
+    }
+}
+
 // Find or allocate a deduplicated 64B RENDER_SURFACE_STATE inside the active 64 KiB Surface State bank.
 u32 _alloc_or_reuse_tex_ss(ctx_t *ctx, gfx::tex_t *tex, i32 fallback_surf_id, u32 fallback_ss_off)
 {
@@ -3498,26 +3588,22 @@ u32 _alloc_or_reuse_tex_ss(ctx_t *ctx, gfx::tex_t *tex, i32 fallback_surf_id, u3
     {
         return fallback_ss_off;
     }
-    i32 sid = cache_tex(ctx, tex);
+    i32 slot = _cache_tex_slot(ctx, tex);
+    if (slot < 0)
+    {
+        return fallback_ss_off;
+    }
+    _tex_cache_slot_t *hit = &ctx->tex_cache[slot];
+    i32 sid = hit->surf_id;
     if (sid <= 0)
     {
         return fallback_ss_off;
     }
 
     u32 bgen = gpu_3d::surf_bank_gen();
-    _tex_cache_slot_t *hit = (_tex_cache_slot_t *)(0);
-    for (u32 i = 0; i < GFX3D_MAX_TEX_CACHE; i++)
+    if (bgen != 0 && hit->cached_bank_gen == bgen && hit->cached_ss_off != 0xFFFFFFFF)
     {
-        _tex_cache_slot_t *sl = &ctx->tex_cache[i];
-        if (sl->in_use != 0 && sl->surf_id == sid)
-        {
-            hit = sl;
-            if (bgen != 0 && sl->cached_bank_gen == bgen && sl->cached_ss_off != 0xFFFFFFFF)
-            {
-                return sl->cached_ss_off;
-            }
-            break;
-        }
+        return hit->cached_ss_off;
     }
 
     u8 *cpu = (u8 *)(0);
@@ -3527,11 +3613,8 @@ u32 _alloc_or_reuse_tex_ss(ctx_t *ctx, gfx::tex_t *tex, i32 fallback_surf_id, u3
         return 0xFFFFFFFF;
     }
     _encode_surf_handle_2d((u32 *)cpu, sid, fallback_surf_id);
-    if (hit != (_tex_cache_slot_t *)(0))
-    {
-        hit->cached_bank_gen = bgen;
-        hit->cached_ss_off   = off;
-    }
+    hit->cached_bank_gen = bgen;
+    hit->cached_ss_off   = off;
     return off;
 }
 
@@ -4216,9 +4299,19 @@ bool chain_execute(ctx_t *ctx, pass_chain_t *ch)
     return ctx->last_batch_valid != 0;
 }
 
+bool _is_fast_sw_dither_shader(gpu_sh::shader_t *sh)
+{
+    if (!sh || sh->stage != GPU_STAGE_POST || sh->is_plug_fx != 0)
+    {
+        return false;
+    }
+    return (sh->sw_post_fn == (u8 *)&gpu_sh::sw_post_dither_bayer ||
+            sh->sw_post_fn == (u8 *)&gpu_sh::sw_post_crt_bayer);
+}
+
 // ---- CPU-Only Post-Process Helper (Used by Unified Pipeline SW Passes) ----
 
-//# Execute a single post-process shader on CPU/SMP into ctx->post_rt and copy back to cv.
+//# Execute a single post-process shader on CPU/SMP into ctx->post_rt (or in-place for Bayer/CRT LUT dither).
 //# Does NOT build a nested HW batch (used by sw_ops.on_post_fx so SIM-3D validates once).
 bool run_sw_post_on_canvas(ctx_t *ctx, canvas_t *cv, i32 cv_gpu_surf_id,
                            i32 shader_id, i32 spread_override, i32 bias_override)
@@ -4232,10 +4325,6 @@ bool run_sw_post_on_canvas(ctx_t *ctx, canvas_t *cv, i32 cv_gpu_surf_id,
     {
         return false;
     }
-    if (!ensure_post_target(ctx, (u32)cv->w, (u32)cv->h))
-    {
-        return false;
-    }
 
     gpu_sh::dither_params_t dp;
     c::memcpy((u8 *)&dp, (u8 *)&sh->dft_dither, sizeof(gpu_sh::dither_params_t));
@@ -4246,6 +4335,29 @@ bool run_sw_post_on_canvas(ctx_t *ctx, canvas_t *cv, i32 cv_gpu_surf_id,
     dp.threshold_bias = bias_override;
 
     u64 pt0 = c::pit_timestamp_us();
+    if (_is_fast_sw_dither_shader(sh))
+    {
+        // Bayer & CRT LUT dithering are 100% pixel-independent: execute in-place across SMP cores
+        // with zero ping-pong allocation, zero 8 MB copy, and zero BCS gpu::sync() stall!
+        gpu_sh::sw_post_args_t swa;
+        swa.dst        = cv->buf;
+        swa.dst_stride = (u32)cv->stride;
+        swa.src        = cv->buf;
+        swa.src_stride = (u32)cv->stride;
+        swa.w          = (u32)cv->w;
+        swa.h          = (u32)cv->h;
+        swa.uniforms   = (u8 *)&dp;
+        u8 *sw_cb      = sh->sw_post_fn;
+        (*sw_cb)(&swa);
+        ctx->last_post_us = c::pit_timestamp_us() - pt0;
+        return true;
+    }
+
+    if (!ensure_post_target(ctx, (u32)cv->w, (u32)cv->h))
+    {
+        return false;
+    }
+
     if (sh->is_plug_fx != 0)
     {
         gfx::tex_t tmp_tex;
@@ -4276,17 +4388,9 @@ bool run_sw_post_on_canvas(ctx_t *ctx, canvas_t *cv, i32 cv_gpu_surf_id,
     }
     ctx->last_post_us = c::pit_timestamp_us() - pt0;
 
-    if (gpu::is_enabled() && cv_gpu_surf_id > 0 && ctx->post_rt.gpu_surf_id > 0)
-    {
-        gpu::blit(cv_gpu_surf_id, 0, 0, ctx->post_rt.gpu_surf_id, 0, 0, (i32)cv->w, (i32)cv->h);
-        gpu::sync();
-    }
-    else
-    {
-        gpu_sh::sw_post_copy_raw(cv->buf, (u32)cv->stride,
-                                 ctx->post_rt.canvas->buf, ctx->post_rt.stride_px,
-                                 (u32)cv->w, (u32)cv->h);
-    }
+    gpu_sh::sw_post_copy_raw(cv->buf, (u32)cv->stride,
+                             ctx->post_rt.canvas->buf, ctx->post_rt.stride_px,
+                             (u32)cv->w, (u32)cv->h);
 
     return true;
 }
@@ -5530,19 +5634,20 @@ void _emit_hw_pipe_geom_list(ctx_t *ctx, gpu_3d::batch_t *b, pass_desc_t *p,
                         (p->shade_tier == GFX3D_SHADE_PBR_METALLIC ||
                          p->shader_id == (u32)GPU_SH_3D_PBR_METALLIC));
     bool is_classic_pass = (!depth_only && !is_pbr_pass && p->shade_tier >= GFX3D_SHADE_CLASSIC_LIT);
+    bool use_classic_px  = (!depth_only && !is_pbr_pass && p->shader_id == 0xFFFFFFFF);
     bool pass_uses_shadow = (!depth_only && (p->flags & GFX3D_PF_SHADOWS) != 0 &&
                              frame->shadow_valid != 0 &&
                              ctx->rt_slots[GFX3D_SLOT_SHADOW].allocated != 0 &&
                              ctx->rt_slots[GFX3D_SLOT_SHADOW].has_depth != 0);
 
-    u32 smp_bytes = is_pbr_pass ? 64 : (is_classic_pass ? 32 : 16);
+    u32 smp_bytes = is_pbr_pass ? 64 : ((is_classic_pass || use_classic_px) ? 32 : 16);
     u8 *smp_cpu   = (u8 *)(0);
     u32 smp_off   = gpu_3d::alloc_dynamic(smp_bytes, 32, &smp_cpu);
     if (smp_off == 0xFFFFFFFF)
     {
         return;
     }
-    if (is_pbr_pass || is_classic_pass)
+    if (is_pbr_pass || is_classic_pass || use_classic_px)
     {
         u8 *bc_cpu = (u8 *)(0);
         u32 bc_off = gpu_3d::alloc_dynamic(64, 64, &bc_cpu);
@@ -5553,8 +5658,9 @@ void _emit_hw_pipe_geom_list(ctx_t *ctx, gpu_3d::batch_t *b, pass_desc_t *p,
         gpu_3d::write_sampler_border_color(bc_cpu, 1.0f, 1.0f, 1.0f, 1.0f);
         if (smp_cpu != (u8 *)(0))
         {
-            // Sampler 0: bilinear wrap (albedo / PBR maps); Sampler 1: hardware 2x2 PCF shadow compare
-            gpu_3d::encode_sampler_state((u32 *)smp_cpu, true, true);
+            // Sampler 0: crisp nearest on PSX-Flat, bilinear on Classic/Shadowed/PBR; Sampler 1: 2x2 PCF shadow
+            bool linear_albedo = (is_pbr_pass || is_classic_pass);
+            gpu_3d::encode_sampler_state((u32 *)smp_cpu, linear_albedo, true);
             gpu_3d::encode_shadow_sampler_state((u32 *)(smp_cpu + 16), bc_off, GEN9_PREFILTER_LESS);
             if (is_pbr_pass)
             {
@@ -5565,7 +5671,6 @@ void _emit_hw_pipe_geom_list(ctx_t *ctx, gpu_3d::batch_t *b, pass_desc_t *p,
     }
     else if (smp_cpu != (u8 *)(0))
     {
-        // PSX-Flat uses crisp nearest filtering
         gpu_3d::encode_sampler_state((u32 *)smp_cpu, false, true);
     }
 
@@ -5810,9 +5915,11 @@ void _emit_hw_pipe_geom_list(ctx_t *ctx, gpu_3d::batch_t *b, pass_desc_t *p,
                     sh_id = (dr->shade_mode == 1 && !draw_skinned) ? GPU_SH_3D_GOURAUD : GPU_SH_3D_CLASSIC_PIXEL;
                 }
             }
-            else if (dr->tex_albedo != (gfx::tex_t *)(0) || draw_cutout)
+            else
             {
-                sh_id = GPU_SH_3D_TEX_LIT;
+                // PSX-Flat uses unified 4-light per-pixel shader (specular=0, nearest albedo, shadows=0)
+                // so flashlights, lamps, emissives, fog, and cutouts match CPU-SW across every mesh!
+                sh_id = GPU_SH_3D_CLASSIC_PIXEL;
             }
         }
 
@@ -6388,6 +6495,12 @@ void _emit_hw_pipe_pass(ctx_t *ctx, gpu_3d::batch_t *b, pipeline_desc_t *pipe,
         {
             return;
         }
+        if (live_hw_clear && _is_fast_sw_dither_shader(sh) && c::smp_online_cpus() > 1 &&
+            frame->dst_canvas != (canvas_t *)(0))
+        {
+            // Run LUT-accelerated Bayer/CRT dither in-place across SMP cores after RCS0 sync (~0.8 ms vs 10.4 ms EU)
+            return;
+        }
         if (!ensure_post_target(ctx, frame->w, frame->h))
         {
             return;
@@ -6608,16 +6721,18 @@ bool execute_pipeline(ctx_t *ctx, pipeline_desc_t *pipe, frame_packet_t *frame, 
                     }
                 }
 
-                // If a CPU plug-filter post-FX was active AND GFX3D_PASS_POST_FX is enabled, apply after sync
+                // If a CPU plug-filter OR fast SMP LUT Bayer/CRT post-FX was deferred, apply in-place after RCS0 sync
                 if (ctx->hw_post_ran == 0 &&
                     pipeline_has_enabled_pass(pipe, GFX3D_PASS_POST_FX) &&
                     frame->post_fx_id >= 0 && frame->dst_canvas != (canvas_t *)(0))
                 {
                     gpu_sh::shader_t *psh = gpu_sh::get(frame->post_fx_id);
-                    if (psh && psh->stage == GPU_STAGE_POST && psh->is_plug_fx != 0)
+                    if (psh && psh->stage == GPU_STAGE_POST &&
+                        (psh->is_plug_fx != 0 || _is_fast_sw_dither_shader(psh)))
                     {
                         run_sw_post_on_canvas(ctx, frame->dst_canvas, frame->dst_gpu_surf_id,
                                               frame->post_fx_id, frame->dither_spread, frame->dither_bias);
+                        ctx->last_post_passes++;
                     }
                 }
             }

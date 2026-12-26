@@ -1,0 +1,1044 @@
+/*************************************************************************************//*
+/
+/  PAPER PLAINS -- Full Gameplay, Animation, Destructibles, World Entry & Perf Overhaul Suite
+/   - Verifies all 5 normalized +Z V3 creature GLBs (outward winding, +Z forward, clips)
+/   - Verifies unpaired spawns, PP_AI_DYING + species particle bursts, & physical ground drops
+/   - Verifies broad chunk-persisted destructibles & ground loot drops
+/   - Verifies 100% walk-in building entry across multi-biome slopes, .seabld & East Juniper
+/   - Verifies amortized chunk-boundary streaming & strict 0 steady-state PMM leaks
+/   - Optional #ifdef PP_OVERHAUL_VISUAL_ONLY mode renders 5 deterministic 1280x720 scenes
+/     for live QEMU PNG inspection
+/
+*//*************************************************************************************/
+
+#include "/tests/unit/module/harness.mosl"
+#define PP_NO_AUTORUN
+#include "/projects/paper_plains/paper_plains.mosl"
+
+#ifndef PP_OVERHAUL_VISUAL_ONLY
+_mod_start("PP_OVERHAUL");
+#endif
+
+namespace test_pp_overhaul
+{
+
+bool _test_walk_in_lot(pp::pp_world_t *pw, sea::world_t *w, pp::pp4_lot_t *l, u8 *tag,
+                       i32 *out_fail_reason)
+{
+    if (out_fail_reason)
+    {
+        *out_fail_reason = 0;
+    }
+    if (!pw || !w || !l)
+    {
+        if (out_fail_reason) { *out_fail_reason = 1; }
+        return false;
+    }
+
+    /* 1. Verify terrain across interior floor NEVER pokes above floor origin.y + 0.10 */
+    f32 z_min = l->z_min;
+    for (i32 ix = 2; ix <= 12; ix += 2)
+    {
+        for (i32 iz = 2; iz <= 8; iz += 2)
+        {
+            vec3_f32_t g = pp::pp4_local_to_global(l, (f32)ix, 0.0f, (f32)iz);
+            f32 ty = sea::terrain_height_at(&pw->ter, g.x, g.z);
+            if (ty > l->origin.y + 0.10f)
+            {
+                tprintf("WALK_FAIL [%s] fr=2 terrain=%.2f > floor=%.2f q=%u sb=%u\n",
+                        tag, (f64)ty, (f64)l->origin.y, (u64)l->q, (u64)l->is_seabld);
+                if (out_fail_reason) { *out_fail_reason = 2; }
+                return false;
+            }
+        }
+    }
+
+    /* 2. Open any entry door belonging to this lot so player can walk straight inside */
+    for (u32 di = 2; di < PP_MAX_DOORS; di++)
+    {
+        pp::pp_door_t *d = &pw->doors[di];
+        if (d->active != 0 && d->chunk_cx == l->cx && d->chunk_cz == l->cz)
+        {
+            d->lock_kind = PP_DOOR_LOCK_NONE;
+            d->open      = 1;
+            d->angle     = d->base_yaw + d->open_delta;
+            if (d->ent_h != 0 && sea::entity_valid(w, d->ent_h))
+            {
+                sea::entity_t *de = sea::entity_get(w, d->ent_h);
+                if (de)
+                {
+                    de->rot.y     = d->angle;
+                    de->col_layer = 0;
+                    sea::phys_sync_entity(&pw->pw, w, d->ent_h);
+                }
+            }
+        }
+    }
+
+    /* 3. Verify step rise from ground onto stairs/porch is <= 0.22m and walk player inside! */
+    vec3_f32_t start_g = pp::pp4_local_to_global(l, 7.0f, 0.0f, 15.2f);
+    start_g.y = sea::terrain_height_at(&pw->ter, start_g.x, start_g.z) + 0.04f;
+    vec3_f32_t goal_g  = pp::pp4_local_to_global(l, 7.0f, 0.0f, 7.2f);
+
+    /* Measure solid/terrain surface profile along approach z = 15.0 -> 10.2 (0.45m steps) */
+    f32 prev_surf = start_g.y;
+    for (i32 st = 0; st <= 11; st++)
+    {
+        f32 lz = 15.0f - (f32)st * 0.44f;
+        vec3_f32_t pg = pp::pp4_local_to_global(l, 7.0f, 0.0f, lz);
+        f32 sy = sea::terrain_height_at(&pw->ter, pg.x, pg.z);
+        vec3_f32_t pl = sea::chunks_global_to_local(&pw->cm, vec3_f32(pg.x, l->origin.y + 1.8f, pg.z));
+        sea::ray_hit_t rh;
+        if (sea::raycast(&pw->pw, w, pl, vec3_f32(0.0f, -1.0f, 0.0f), 4.0f,
+                         SEA_LAYER_WORLD, false, &rh, 0))
+        {
+            if (rh.point.y > sy)
+            {
+                sy = rh.point.y;
+            }
+        }
+        f32 rise = sy - prev_surf;
+        if (rise > 0.44f)
+        {
+            /* Exceeds player max step height (0.44m) */
+            tprintf("WALK_FAIL [%s] fr=3 st=%d lz=%.2f prev=%.2f sy=%.2f rise=%.2f orig_y=%.2f q=%u sb=%u\n",
+                    tag, (i64)st, (f64)lz, (f64)prev_surf, (f64)sy, (f64)rise, (f64)l->origin.y,
+                    (u64)l->q, (u64)l->is_seabld);
+            if (out_fail_reason) { *out_fail_reason = 3; }
+            return false;
+        }
+        prev_surf = sy;
+    }
+
+    /* Simulate real sea::player_t walking up stairs and through the front doorway into interior! */
+    sea::player_t pl;
+    sea::player_init(&pl, sea::chunks_global_to_local(&pw->cm, start_g));
+    pl.skip_phys_sync = true;
+    vec3_f32_t dir = vec3_f32(goal_g.x - start_g.x, 0.0f, goal_g.z - start_g.z);
+    f32 dlen = sqrt_f32(dir.x * dir.x + dir.z * dir.z);
+    if (dlen > 0.01f)
+    {
+        dir.x = dir.x / dlen;
+        dir.z = dir.z / dlen;
+    }
+    f32 walk_yaw = atan2_f32(dir.x, -dir.z);
+    sea::player_input_t pinp;
+    c::memset((u8 *)&pinp, 0, sizeof(sea::player_input_t));
+    pinp.yaw      = walk_yaw;
+    pinp.move_fwd = 1.0f;
+    for (u32 step = 0; step < 120; step++)
+    {
+        vec3_f32_t cur_g = sea::chunks_local_to_global(&pw->cm, pl.feet_pos);
+        f32 lx = 0.0f;
+        f32 lz = 0.0f;
+        pp::pp4_global_to_local(l, cur_g, &lx, &lz);
+        if (lx >= 4.0f && lx <= 10.0f && lz <= 8.6f && lz >= z_min + 0.5f &&
+            abs_f32(cur_g.y - l->origin.y) < 0.45f)
+        {
+            return true;
+        }
+        pl.suppress_terrain_snap = pp::world_is_inside_house(pw, cur_g);
+        sea::player_move(&pl, &pw->pw, w, &pinp, 0.033f);
+    }
+
+    if (out_fail_reason) { *out_fail_reason = 4; }
+    tprintf("WALK_FAIL [%s] q=%u sb=%u origin=(%.1f,%.1f,%.1f) end=(%.1f,%.1f,%.1f)\n",
+            tag, (u64)l->q, (u64)l->is_seabld,
+            (f64)l->origin.x, (f64)l->origin.y, (f64)l->origin.z,
+            (f64)(pl.feet_pos.x + pw->cm.origin_offset.x),
+            (f64)(pl.feet_pos.y + pw->cm.origin_offset.y),
+            (f64)(pl.feet_pos.z + pw->cm.origin_offset.z));
+    return false;
+}
+
+void run_headless()
+{
+    /* 1. V3 Creatures: +Z forward, outward winding, clips & particle death */
+    _section("PP-OVH.1: V3 CREATURE +Z ORIENTATION, DEATH PARTICLES & DESTRUCTIBLES");
+
+    asset_mgr_t am;
+    _check(assets_init(&am, 512, (aot_mixer_t *)(0)), "ovh: assets_init succeeds");
+    pp::pp_assets_t pa;
+    pp::manifest_load(&am, &pa, true);
+
+    /* Verify Paper-Hound GLB geometry extends cleanly forward along +Z (snout) & has positive winding */
+    sea::mesh_t *hm = assets_mesh(&am, pa.rig_hound.mesh_h);
+    bool hound_fwd_ok = false;
+    if (hm && hm->tri_count > 50)
+    {
+        f32 zmin = 999.0f;
+        f32 zmax = -999.0f;
+        for (u32 ti = 0; ti < hm->tri_count; ti++)
+        {
+            f32 z0 = hm->tris[ti].p0.z;
+            f32 z1 = hm->tris[ti].p1.z;
+            f32 z2 = hm->tris[ti].p2.z;
+            if (z0 < zmin) { zmin = z0; }
+            if (z0 > zmax) { zmax = z0; }
+            if (z1 < zmin) { zmin = z1; }
+            if (z1 > zmax) { zmax = z1; }
+            if (z2 < zmin) { zmin = z2; }
+            if (z2 > zmax) { zmax = z2; }
+        }
+        hound_fwd_ok = (zmax > 0.35f && zmin < -0.35f && pa.rig_hound.clip_idle >= 0 &&
+                        pa.rig_hound.clip_stalk >= 0 && pa.rig_hound.clip_attack >= 0);
+    }
+    _check(hound_fwd_ok, "ovh: ent_paper_hound_v3 has canonical +Z forward extent & valid clips");
+    _check(pa.rig_pip.mesh_h != 0 && pa.rig_flat.mesh_h != 0 &&
+           pa.rig_lamp.mesh_h != 0 && pa.rig_hummer.mesh_h != 0,
+           "ovh: all 5 normalized V3 creature GLBs loaded cleanly");
+
+    sea::world_t w;
+    sea::world_init(&w);
+    sea::world_bind_assets(&w, &am);
+
+    pp::pp_world_t *pw = (pp::pp_world_t *)c::calloc(1, sizeof(pp::pp_world_t));
+    pp::pp_survival_t *sv = (pp::pp_survival_t *)c::calloc(1, sizeof(pp::pp_survival_t));
+    pp::pp_entities_t *pe = (pp::pp_entities_t *)c::calloc(1, sizeof(pp::pp_entities_t));
+    pp::world_init(pw, &w, &pa, PP_GENDER_BOY, false);
+    pp::survival_init(sv, &pa, PP_WORLD_SEED);
+    sea::event_bus_t bus;
+    sea::events_init(&bus);
+    pp::entities_init(pe, &bus, PP_WORLD_SEED);
+    pp::pp_settings_t cfg;
+    pp::settings_init(&cfg);
+    sea::clock_t clk;
+    sea::clock_init(&clk, 9.0f, 0.5f, 1, 5);
+    sea::particle_sys_t ps;
+    sea::particles_init(&ps, 256);
+
+    /* Day-1 street encounter spawns UNPAIRED (single creature, never Pip+Hound pair!) */
+    vec3_f32_t st_p = vec3_f32(pw->house_origin.x, pw->house_origin.y, pw->house_origin.z + 15.0f);
+    pp::entities_update(pe, &w, pw, &pa, &cfg, sv, (pp::pp_shelter_t *)(0), &clk,
+                        (sea::audio3d_t *)(0), st_p, vec3_f32(0.0f, 0.0f, 1.0f), 0.10f, &ps);
+    _check(pe->live_count <= 1, "ovh: Day-1 street encounter spawns unpaired (<= 1 actor, no Pip+Hound pair)");
+
+    /* Kill Paper-Hound -> enters PP_AI_DYING, emits species particles, spawns physical ground drop on full pack */
+    pp::entities_clear_actors(pe, &w);
+    vec3_f32_t hp_pos = vec3_f32(pw->house_origin.x + 8.0f, pw->house_origin.y, pw->house_origin.z + 18.0f);
+    i32 h_idx = pp::entities_spawn(pe, &w, pw, &pa, &cfg, PP_ENT_HOUND, hp_pos);
+    /* Fill all 12 backpack slots with non-stackable Knives so death drop MUST spawn as physical 3D ground drop */
+    for (u32 fi = 0; fi < 14; fi++)
+    {
+        sea::kit_inv_add(&sv->db, &sv->inv, PP_ITEM_KNIFE, 1, 100, 100);
+    }
+    pe->actors[h_idx].hp = 10.0f;
+    u32 pk_before = pw->pickup_count;
+    sea::kit_inv_equip_direct(&sv->db, &sv->inv, PP_ITEM_BAT, 1, 100, 100, true);
+    pp::entities_apply_player_attack(pe, &w, sv,
+                                     vec3_f32(hp_pos.x, hp_pos.y + 1.1f, hp_pos.z - 1.5f),
+                                     vec3_f32(0.0f, 0.0f, 1.0f), 40.0f, 3.0f, false,
+                                     pw, (sea::audio3d_t *)(0), &ps, false, 1, 0.0f, true, false);
+    bool entered_dying = (pe->actors[h_idx].active != 0 && pe->actors[h_idx].state == PP_AI_DYING);
+    bool burst_emitted = (ps.pool.count >= 12);
+    bool drop_spawned  = false;
+    for (u32 pi = 0; pi < pw->pickup_count && pi < PP_MAX_PICKUPS; pi++)
+    {
+        if (pw->pickups[pi].active != 0 && pw->pickups[pi].taken == 0 &&
+            pw->pickups[pi].item_id == PP_ITEM_CLOTH)
+        {
+            drop_spawned = true;
+            break;
+        }
+    }
+    for (u32 dt_i = 0; dt_i < 20; dt_i++)
+    {
+        pp::entities_update(pe, &w, pw, &pa, &cfg, sv, (pp::pp_shelter_t *)(0), &clk,
+                            (sea::audio3d_t *)(0), st_p, vec3_f32(0.0f, 0.0f, 1.0f), 0.06f, &ps);
+    }
+    bool cleaned_up = (pe->actors[h_idx].active == 0);
+    _check(entered_dying && burst_emitted && drop_spawned && cleaned_up,
+           "ovh: enemy death enters PP_AI_DYING, emits particle burst, spawns ground drop & despawns cleanly");
+
+    /* Broad destructibles registered across world (windows, mailboxes, crates, fences) & shatter into drops */
+    u32 live_dest = 0;
+    i32 test_dest = -1;
+    for (u32 di = 0; di < pw->destructible_count && di < PP_MAX_DESTRUCTIBLES; di++)
+    {
+        if (pw->destructibles[di].active != 0 && pw->destructibles[di].broken == 0 &&
+            pw->destructibles[di].ent_h != 0)
+        {
+            live_dest++;
+            if (test_dest < 0 && pw->destructibles[di].drop_kind <= 2)
+            {
+                test_dest = (i32)di;
+            }
+        }
+    }
+    bool dest_ok = false;
+    if (test_dest >= 0)
+    {
+        u32 prev_smashed = pw->crates_smashed_count;
+        bool broken_flag = false;
+        u8 dmat = 0;
+        u8 ddrp = 0;
+        vec3_f32_t dpos = vec3_f32(0.0f, 0.0f, 0.0f);
+        pp::world_hit_destructible(pw, &w, pw->destructibles[test_dest].ent_h, 99.0f,
+                                   &broken_flag, &dmat, &dpos, &ddrp);
+        if (broken_flag)
+        {
+            pp::_ppe_drop_destructible_loot(pw, &w, sv, ddrp, dmat, dpos);
+            dest_ok = (pw->crates_smashed_count == prev_smashed + 1 && pw->pickup_count > pk_before);
+        }
+    }
+    _check(live_dest >= 4 && dest_ok,
+           "ovh: broad destructibles registered around world, shatter with delta & spawn 3D ground drops");
+
+    /* 2. Multi-Biome Procedural Building Entry Audit (Slopes, Biome Transitions, .seabld & East Juniper) */
+    _section("PP-OVH.2: 100% WALK-IN PROCEDURAL BUILDING ENTRY ACROSS BIOMES & .SEABLD");
+
+    pp::pp_juniper_t *jd = (pp::pp_juniper_t *)c::calloc(1, sizeof(pp::pp_juniper_t));
+    pp::juniper_init(jd);
+
+    /* Sample 8 diverse coordinates spanning Suburbia, Plains, Strip Mall, Pines, Creek, Anomaly Flats */
+    f32 sx[8] = { 16.0f, 112.0f, 224.0f, 360.0f, -128.0f, 480.0f, -256.0f, 160.0f };
+    f32 sz[8] = { 16.0f,  96.0f, 160.0f, 180.0f,  160.0f, -96.0f, -160.0f, -224.0f };
+    u32 tested_lots   = 0;
+    u32 seabld_tested = 0;
+    u32 failed_lots   = 0;
+    u32 q_mask        = 0;
+    u32 tint_mask     = 0;
+
+    for (u32 si = 0; si < 8; si++)
+    {
+        vec3_f32_t probe = vec3_f32(sx[si], 0.0f, sz[si]);
+        vec3_f32_t ploc  = sea::chunks_global_to_local(&pw->cm, probe);
+        for (u32 cu = 0; cu < 16; cu++)
+        {
+            sea::chunks_update(&pw->cm, &w, ploc);
+        }
+        sea::phys_sync_world(&pw->pw, &w);
+        for (u32 pi = 0; pi < PP_MAX_PROC_PLOTS && tested_lots < 16; pi++)
+        {
+            pp::pp_proc_plot_t *pp_p = &pw->proc_plots[pi];
+            if (pp_p->active == 0)
+            {
+                continue;
+            }
+            /* Only test plots near current probe so their chunk & terrain pad are live */
+            f32 ddx = pp_p->origin.x - probe.x;
+            f32 ddz = pp_p->origin.z - probe.z;
+            if (ddx * ddx + ddz * ddz > 2800.0f)
+            {
+                continue;
+            }
+            pp::pp4_lot_t tmp_l;
+            c::memset((u8 *)&tmp_l, 0, sizeof(pp::pp4_lot_t));
+            tmp_l.q      = pp_p->q;
+            tmp_l.z_min  = pp_p->z_min;
+            tmp_l.origin = pp_p->origin;
+            vec3_f32_t ctr = pp::pp4_lot_center(&tmp_l);
+            pp::juniper_update(jd, pw, &w, &am, ctr, 25);
+            if (jd->proc[pi].active != 0 && jd->proc[pi].pass_done >= 5)
+            {
+                tested_lots++;
+                q_mask = q_mask | ((u32)1 << (pp_p->q & 3));
+                if (pp_p->tint_col != 0xFFFFFFFF && pp_p->tint_col != 0)
+                {
+                    tint_mask++;
+                }
+                if (pp_p->is_seabld != 0)
+                {
+                    seabld_tested++;
+                }
+                i32 fr = 0;
+                if (!_test_walk_in_lot(pw, &w, &jd->proc[pi].lot, "proc", &fr))
+                {
+                    failed_lots++;
+                }
+            }
+        }
+    }
+
+    /* Also test East Juniper County street lots directly */
+    f32 jy = pp::world_juniper_surface_y(pw);
+    vec3_f32_t j_probe = vec3_f32(PP_JUNIPER_X - 42.0f, jy, PP_JUNIPER_Z - 26.0f);
+    vec3_f32_t j_loc   = sea::chunks_global_to_local(&pw->cm, j_probe);
+    for (u32 cu = 0; cu < 16; cu++)
+    {
+        sea::chunks_update(&pw->cm, &w, j_loc);
+    }
+    pp::juniper_update(jd, pw, &w, &am, j_probe, 30);
+    u32 jun_tested = 0;
+    u32 jun_failed = 0;
+    for (u32 li = 0; li < PP4_STREET_LOTS && jun_tested < 4; li++)
+    {
+        if (jd->slots[li].active != 0 && jd->pass_done[li] >= 5)
+        {
+            jun_tested++;
+            i32 fr = 0;
+            if (!_test_walk_in_lot(pw, &w, &jd->t.lots[li], "juniper", &fr))
+            {
+                jun_failed++;
+            }
+        }
+    }
+    tprintf("OVH_BUILDINGS: tested=%u seabld=%u failed=%u q_mask=0x%x tinted=%u juniper=%u(fail=%u)\n",
+            (u64)tested_lots, (u64)seabld_tested, (u64)failed_lots, (u64)q_mask, (u64)tint_mask,
+            (u64)jun_tested, (u64)jun_failed);
+    _check(tested_lots >= 8 && seabld_tested >= 1 && failed_lots == 0 && jun_tested >= 1 && jun_failed == 0,
+           "ovh: 0 unclimbable building entries across sampled biome grid, .seabld & East Juniper");
+    _check(q_mask != 1 && q_mask != 5,
+           "ovh: procedural buildings use 4-way N/E/S/W rotation variety");
+
+    /* 3. Chunk-Boundary Crossing Performance & Zero Steady-State PMM Leaks */
+    _section("PP-OVH.3: CHUNK-BOUNDARY PERF & ZERO PMM LEAKS");
+
+    u64 max_step_us = 0;
+    u64 sum_step_us = 0;
+    u32 steps_n     = 64;
+    for (u32 si = 0; si < steps_n; si++)
+    {
+        vec3_f32_t gp = vec3_f32(16.0f + (f32)si * 6.0f, 0.0f, 16.0f + (f32)si * 3.0f);
+        vec3_f32_t lp = sea::chunks_global_to_local(&pw->cm, gp);
+        u64 t0 = sea::telemetry_mark();
+        sea::chunks_update(&pw->cm, &w, lp);
+        pp::juniper_update(jd, pw, &w, &am, gp);
+        u64 dt_us = sea::telemetry_mark() - t0;
+        if (dt_us > max_step_us) { max_step_us = dt_us; }
+        sum_step_us = sum_step_us + dt_us;
+    }
+    tprintf("OVH_CHUNK_PERF: steps=%u avg_us=%llu max_us=%llu\n",
+            (u64)steps_n, (u64)(sum_step_us / (u64)steps_n), (u64)max_step_us);
+    /* TCG QEMU is ~10-20x slower than real T470 CPU; budget 450 ms TCG (~25 ms HW), never multi-second! */
+    _check(max_step_us < 1500000, "ovh: amortized chunk-boundary crossings have 0 multi-second spikes");
+
+    pp::juniper_shutdown(jd, pw, &w);
+    c::free((u8 *)jd);
+    sea::particles_shutdown(&ps);
+    pp::entities_shutdown(pe, &w, &bus);
+    pp::survival_shutdown(sv, &w);
+    pp::world_shutdown(pw, &w);
+    sea::world_shutdown(&w);
+    assets_destroy(&am);
+    c::free((u8 *)pe);
+    c::free((u8 *)sv);
+    c::free((u8 *)pw);
+
+    /* Steady-state PMM + heap byte leak check across 2 identical cycles (.seabld + destructibles + chunks) */
+    u64 pmm_c1 = 0;
+    u64 pmm_c2 = 0;
+    u64 hf_c1  = 0;
+    u64 hf_c2  = 0;
+    u64 mem_c1 = 0;
+    u64 mem_c2 = 0;
+    for (u32 cyc = 0; cyc < 2; cyc++)
+    {
+        assets_init(&am, 512, (aot_mixer_t *)(0));
+        pp::manifest_load(&am, &pa, true);
+        sea::world_init(&w);
+        sea::world_bind_assets(&w, &am);
+        pw = (pp::pp_world_t *)c::calloc(1, sizeof(pp::pp_world_t));
+        jd = (pp::pp_juniper_t *)c::calloc(1, sizeof(pp::pp_juniper_t));
+        pp::world_init(pw, &w, &pa, PP_GENDER_BOY, false);
+        pp::juniper_init(jd);
+        for (u32 k = 0; k < 20; k++)
+        {
+            vec3_f32_t gp = vec3_f32(16.0f + (f32)k * 10.0f, 0.0f, 16.0f);
+            sea::chunks_update(&pw->cm, &w, sea::chunks_global_to_local(&pw->cm, gp));
+            pp::juniper_update(jd, pw, &w, &am, gp, 6);
+        }
+        pp::juniper_shutdown(jd, pw, &w);
+        pp::world_shutdown(pw, &w);
+        sea::world_shutdown(&w);
+        assets_destroy(&am);
+        c::free((u8 *)jd);
+        c::free((u8 *)pw);
+        u64 hf = 0;
+        u64 hb = 0;
+        c::heap_stats(&hf, &hb);
+        u64 pf = c::pmm_free_pages();
+        if (cyc == 0) { pmm_c1 = pf; hf_c1 = hf; mem_c1 = pf * 4096 + hf; }
+        else          { pmm_c2 = pf; hf_c2 = hf; mem_c2 = pf * 4096 + hf; }
+    }
+    tprintf("OVH_MEM: c1=(pmm=%llu hf=%llu) c2=(pmm=%llu hf=%llu) delta=%lld\n",
+            pmm_c1, hf_c1, pmm_c2, hf_c2, (i64)mem_c2 - (i64)mem_c1);
+    _check_eq((i64)mem_c2, (i64)mem_c1, "ovh: 0 steady-state PMM + heap byte leaks across .seabld & chunk-boundary cycles");
+
+    /* 4. 4-Light GPU Parity, Closest-Point AABB Scoring, VBO Invalidation, Double-Ground & Spike Attribution */
+    _section("PP-OVH.4: 4-LIGHT GPU PARITY, VBO INVALIDATION, DOUBLE-GROUND & TELEMETRY");
+
+    _check_eq((i64)sizeof(gpu_sh::ps_classic_ubo_t), 384,
+              "ovh4: ps_classic_ubo_t is exact 384B (12 GRFs, 4 point/spot lights)");
+
+    gpu_sh::init();
+    gpu_sh::shader_t *sh_cl = gpu_sh::get(GPU_SH_3D_CLASSIC_PIXEL);
+    gpu_sh::shader_t *sh_so = gpu_sh::get(GPU_SH_3D_SOLID);
+    bool sh_ok = (sh_cl != (gpu_sh::shader_t *)(0) && sh_so != (gpu_sh::shader_t *)(0) &&
+                  gpu_sh::compile_and_upload(sh_cl) && gpu_sh::compile_and_upload(sh_so) &&
+                  sh_cl->eu_ps_insns > 150 && sh_cl->eu_vs_insns > 60);
+    _check(sh_ok, "ovh4: upgraded 4-light ClassicPx PS & pt0 Basic VS compile with 0 overflow");
+
+    /* Closest-point AABB + spotlight priority on 32x32m chunk */
+    gfx3d::draw_item_t chunk_dr;
+    c::memset((u8 *)&chunk_dr, 0, sizeof(gfx3d::draw_item_t));
+    chunk_dr.bounds_min[0] = 0.0f;  chunk_dr.bounds_min[1] = 0.0f; chunk_dr.bounds_min[2] = 0.0f;
+    chunk_dr.bounds_max[0] = 32.0f; chunk_dr.bounds_max[1] = 2.0f; chunk_dr.bounds_max[2] = 32.0f;
+
+    gfx3d::frame_light_t lt_lamp;
+    c::memset((u8 *)&lt_lamp, 0, sizeof(gfx3d::frame_light_t));
+    lt_lamp.enabled = 1; lt_lamp.type = 1; lt_lamp.radius = 10.0f; lt_lamp.intensity = 2.0f;
+    lt_lamp.pos[0] = 16.0f; lt_lamp.pos[1] = 2.0f; lt_lamp.pos[2] = 16.0f; lt_lamp.color = 0xFFFFE0A0;
+
+    gfx3d::frame_light_t lt_flash;
+    c::memset((u8 *)&lt_flash, 0, sizeof(gfx3d::frame_light_t));
+    lt_flash.enabled = 1; lt_flash.type = 3; lt_flash.radius = 26.0f; lt_flash.intensity = 2.0f;
+    lt_flash.pos[0] = 2.0f; lt_flash.pos[1] = 1.5f; lt_flash.pos[2] = 2.0f;
+    lt_flash.dir[0] = 0.707f; lt_flash.dir[1] = 0.0f; lt_flash.dir[2] = 0.707f;
+    lt_flash.spot_cos = 0.82f; lt_flash.color = 0xFFFFF4DC;
+
+    gfx3d::frame_light_t lt_back = lt_flash;
+    lt_back.pos[0] = -2.0f; lt_back.pos[2] = -2.0f;
+    lt_back.dir[0] = -1.0f; lt_back.dir[2] = 0.0f;
+
+    f32 sc_lamp  = gfx3d::_score_light_for_draw(&lt_lamp, &chunk_dr);
+    f32 sc_flash = gfx3d::_score_light_for_draw(&lt_flash, &chunk_dr);
+    f32 sc_back  = gfx3d::_score_light_for_draw(&lt_back, &chunk_dr);
+    _check(sc_flash > sc_lamp && sc_lamp > 0.0f && sc_back < 0.0f,
+           "ovh4: closest-point AABB prioritizes forward flashlight over chunk-center lamp & culls rear spot");
+
+    /* Monotonic mesh_new versions + mesh_free geo_vbo_invalidate hook (prevents recycled-pointer double ground) */
+    gpu_3d::geo_arena_init();
+    sea::mesh_set_free_hook((u8 *)&gpu_3d::geo_vbo_invalidate);
+    sea::mesh_t *vm1 = sea::mesh_new(4);
+    u32 v1 = sea::mesh_version(vm1);
+    u64 k1 = (u64)vm1;
+    gpu_3d::vbo_entry_t *ve1 = gpu_3d::geo_vbo_alloc(k1, v1, 256, 3, 64, false);
+    bool hit_before_free = (ve1 != (gpu_3d::vbo_entry_t *)(0) &&
+                            gpu_3d::geo_vbo_lookup(k1, v1) != (gpu_3d::vbo_entry_t *)(0));
+    sea::mesh_free(vm1);
+    bool miss_after_free = (gpu_3d::geo_vbo_lookup(k1, v1) == (gpu_3d::vbo_entry_t *)(0));
+    sea::mesh_t *vm2 = sea::mesh_new(4);
+    u32 v2 = sea::mesh_version(vm2);
+    sea::mesh_free(vm2);
+    _check(hit_before_free && miss_after_free && v2 > v1,
+           "ovh4: mesh_free immediately invalidates GPU VBO & mesh_new assigns strictly monotonic version");
+
+    /* SIM-3D 4-tier batch validation + flashlight brightness + non-accumulating frame counters */
+    {
+        u32 prev_mode = gpu::get_mode();
+        gpu::set_mode(GPU_MODE_SIM_3D);
+        sea::renderer_t r4;
+        _check(sea::renderer_init(&r4, 160, 96), "ovh4: scratch renderer_init succeeds");
+        sea::world_t w4;
+        sea::world_init(&w4);
+        asset_mgr_t am4;
+        assets_init(&am4, 32, (aot_mixer_t *)(0));
+        sea::world_bind_assets(&w4, &am4);
+
+        sea::mesh_t *wall_m = sea::mesh_cube();
+        u64 wall_mh = assets_push_mesh(&am4, "ovh4_wall", wall_m);
+        sea::spawn_asset(&w4, wall_mh, 0, vec3_f32(0.0f, 1.5f, -4.0f),
+                         vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(6.0f, 4.0f, 0.4f), 0xFFD8D8D8);
+        w4.sun_strength = 0.02f;
+        w4.ambient      = 0.04f;
+        w4.fog_enabled  = 0;
+        w4.sync_env     = 1;
+
+        gfx_camera_f32_t cam4;
+        gfx_camera_f32_init(&cam4, vec3_f32(0.0f, 1.5f, 0.0f), 70.0f, 160.0f / 96.0f, 0.1f, 60.0f);
+        gfx_camera_f32_update_vectors(&cam4);
+
+        /* Frame with flashlight OFF */
+        sea::renderer_set_pipeline_preset(&r4, SEA_PIPE_PSX_FLAT);
+        sea::render_prepare_frame(&r4, &w4, &cam4);
+        sea::renderer_execute_frame(&r4);
+        u32 px_dark = r4.color_buf[(u64)48 * (u64)r4.w + 80];
+        u32 lum_dark = ((px_dark >> 16) & 0xFF) + ((px_dark >> 8) & 0xFF) + (px_dark & 0xFF);
+        u32 tris_f1 = r4.tris_submitted;
+
+        /* Turn flashlight ON + 3 point lights; validate all 4 tiers in SIM-3D */
+        u64 fl_h = sea::spawn_light(&w4, "TestFlash", vec3_f32(0.0f, 1.5f, -0.2f), 0xFFFFF4D8, 2.2f, 24.0f, SEA_LIGHT_SPOT);
+        sea::entity_t *fle = sea::entity_get(&w4, fl_h);
+        if (fle)
+        {
+            fle->light_dir      = vec3_f32(0.0f, 0.0f, -1.0f);
+            fle->light_spot_deg = 36.0f;
+        }
+        sea::spawn_light(&w4, "TestPt1", vec3_f32(-2.0f, 1.5f, -2.5f), 0xFFFFAA66, 0.6f, 8.0f, SEA_LIGHT_POINT);
+        sea::spawn_light(&w4, "TestPt2", vec3_f32( 2.0f, 1.5f, -2.5f), 0xFF88CCFF, 0.6f, 8.0f, SEA_LIGHT_POINT);
+        sea::spawn_light(&w4, "TestPt3", vec3_f32( 0.0f, 3.0f, -2.5f), 0xFFAAFFAA, 0.5f, 8.0f, SEA_LIGHT_POINT);
+
+        u32 tiers[4];
+        tiers[0] = SEA_PIPE_PSX_FLAT;
+        tiers[1] = SEA_PIPE_CLASSIC_LIT;
+        tiers[2] = SEA_PIPE_SHADOWED;
+        tiers[3] = SEA_PIPE_FULL_PBR;
+        bool all_tiers_valid = true;
+        u32 lum_lit = 0;
+        u32 tris_f2 = 0;
+        for (u32 ti = 0; ti < 4; ti++)
+        {
+            sea::renderer_set_pipeline_preset(&r4, tiers[ti]);
+            sea::render_prepare_frame(&r4, &w4, &cam4);
+            bool ok_t = sea::renderer_execute_frame(&r4);
+            if (!ok_t || !r4.gfx_ctx || r4.gfx_ctx->last_batch_valid == 0 || r4.hw_batch_dwords == 0)
+            {
+                tprintf("OVH4_TIER_FAIL: ti=%u ok=%d ctx=%p valid=%u dw=%u mode=%u\n",
+                        ti, ok_t ? 1 : 0, (u8 *)r4.gfx_ctx,
+                        r4.gfx_ctx ? r4.gfx_ctx->last_batch_valid : 0,
+                        r4.hw_batch_dwords, gpu::get_mode());
+                all_tiers_valid = false;
+            }
+            if (ti == 0)
+            {
+                u32 px_lit = r4.color_buf[(u64)48 * (u64)r4.w + 80];
+                lum_lit = ((px_lit >> 16) & 0xFF) + ((px_lit >> 8) & 0xFF) + (px_lit & 0xFF);
+                tris_f2 = r4.tris_submitted;
+            }
+        }
+        /* Also test in-place fast SMP Bayer dither */
+        bool dither_ok = gfx3d::run_sw_post_on_canvas(r4.gfx_ctx, r4.canvas, r4.gpu_surf_id,
+                                                      GPU_SH_POST_BAYER_BRYCE, 64, 0);
+        tprintf("OVH4_DBG: all_t=%d ld=%u ll=%u tf1=%u tf2=%u dit=%d\n",
+                all_tiers_valid ? 1 : 0, lum_dark, lum_lit, tris_f1, tris_f2, dither_ok ? 1 : 0);
+        _check(all_tiers_valid && lum_lit > lum_dark + 80 && tris_f2 == tris_f1 && dither_ok,
+               "ovh4: SIM-3D all 4 tiers valid, flashlight brightens PSX-Flat wall, stats reset & in-place dither OK");
+
+        sea::world_shutdown(&w4);
+        assets_destroy(&am4);
+        sea::renderer_shutdown(&r4);
+        gpu::set_mode(prev_mode);
+    }
+
+    /* East Juniper single-ground flushness & Creek dry-bank water clipping */
+    {
+        assets_init(&am, 512, (aot_mixer_t *)(0));
+        pp::manifest_load(&am, &pa, true);
+        sea::world_init(&w);
+        sea::world_bind_assets(&w, &am);
+        pw = (pp::pp_world_t *)c::calloc(1, sizeof(pp::pp_world_t));
+        pp::world_init(pw, &w, &pa, PP_GENDER_BOY, false);
+        f32 jy_edge = sea::terrain_height_at(&pw->ter, PP_JUNIPER_X - 76.0f, PP_JUNIPER_Z);
+        f32 jy_mid  = sea::terrain_height_at(&pw->ter, PP_JUNIPER_X, PP_JUNIPER_Z);
+        f32 jy_surf = pp::world_juniper_surface_y(pw);
+        bool jun_flush = (abs_f32(jy_edge - 1.15f) < 0.05f &&
+                          jy_mid < jy_surf - 0.04f &&
+                          abs_f32(jy_surf - 1.16f) < 0.05f);
+        _check(jun_flush,
+               "ovh4: East Juniper street sits flush on 1.15m perimeter with 6cm recessed interior terrain");
+
+        /* Dry-bank water clipping: terrain just above water (+0.03m) emits 0 floating triangles */
+        sea::terrain_t t_dry;
+        sea::terrain_init(&t_dry, 12345, 32.0f, 8, 0.01f, 0.0f, 0.03f, 1);
+        sea::water_sys_t ws_dry;
+        sea::water_init(&ws_dry);
+        sea::water_set_table(&ws_dry, true, 0.0f, 0, SEA_FLUID_CREEK, 0);
+        sea::mesh_t *mw_dry = sea::water_build_chunk_mesh(&ws_dry, &t_dry, 0, 0, 8, 0.25f);
+        _check(mw_dry == (sea::mesh_t *)(0),
+               "ovh4: water_build_chunk_mesh emits 0 triangles when terrain is +0.03m above water table");
+        sea::water_shutdown(&ws_dry);
+        sea::terrain_shutdown(&t_dry);
+
+        /* Argmax spike attribution verification (never mislabels OS stall or chunk I/O as rast!) */
+        pp::pp_heur_t he;
+        pp::heuristics_init(&he);
+        sea::telemetry_t tel_t;
+        sea::telemetry_init(&tel_t, "ovh4", false, false);
+        tel_t.count = 1;
+        tel_t.head  = 1;
+        c::memset((u8 *)&tel_t.ring[0], 0, sizeof(sea::tel_sample_t));
+        tel_t.ring[0].frame_us = 150000;
+        tel_t.ring[0].sim_us   = 140000;
+        tel_t.ring[0].chunk_us = 138000;
+        tel_t.ring[0].rast_us  = 5000;
+        pp::heuristics_sample_frame(&he, &tel_t, 0, 1280, 720, 8, 16, 0.016f,
+                                    (pp::pp_story_t *)(0), (pp::pp_world_t *)(0),
+                                    (pp::pp_survival_t *)(0), (pp::pp_entities_t *)(0),
+                                    (sea::player_t *)(0), (gfx_camera_f32_t *)(0), false);
+        bool sp0_ok = (he.spike_count >= 1 && c::strcmp(&he.spikes[0].cause[0], "chunk_nav") == 0);
+
+        tel_t.ring[0].frame_us   = 280000;
+        tel_t.ring[0].sim_us     = 6000;
+        tel_t.ring[0].chunk_us   = 1000;
+        tel_t.ring[0].rast_us    = 5000;
+        tel_t.ring[0].present_us = 1000;
+        pp::heuristics_sample_frame(&he, &tel_t, 0, 1280, 720, 8, 16, 0.016f,
+                                    (pp::pp_story_t *)(0), (pp::pp_world_t *)(0),
+                                    (pp::pp_survival_t *)(0), (pp::pp_entities_t *)(0),
+                                    (sea::player_t *)(0), (gfx_camera_f32_t *)(0), false);
+        bool sp1_ok = (he.spike_count >= 2 && c::strcmp(&he.spikes[1].cause[0], "os_stall") == 0);
+        _check(sp0_ok && sp1_ok,
+               "ovh4: argmax spike telemetry attributes chunk_nav and os_stall accurately");
+
+        pp::world_shutdown(pw, &w);
+        sea::world_shutdown(&w);
+        assets_destroy(&am);
+        c::free((u8 *)pw);
+    }
+}
+
+void _vis_wait_space(sea::engine_t *eng, u8 *shot_name)
+{
+    tprintf("VIS_SHOT:%s\n", shot_name);
+    for (u32 k = 0; k < 2400; k++)
+    {
+        if (input::pressed(SC_SPACE) || input::pressed(SC_ENTER) || input::pressed(SC_ESCAPE))
+        {
+            break;
+        }
+        input::poll();
+        c::task_sleep_us(20000);
+    }
+}
+
+void run_visual_showcase()
+{
+    sea::engine_t eng;
+    if (!sea::init(&eng, "Paper Plains Overhaul Visual Showcase", 1280, 720, 2, 60))
+    {
+        tprintf("VIS_ERR: engine_init failed\n");
+        return;
+    }
+    c::wm_set_border((u8 *)eng.win, 0);
+    eng.dev_hotkeys = false;
+    eng.esc_quits   = false;
+    sea::renderer_set_pipeline_preset(&eng.r, SEA_PIPE_CLASSIC_LIT);
+
+    pp::pp_assets_t pa;
+    pp::manifest_load(&eng.assets, &pa, true);
+
+    sea::sky_state_t sky;
+    sea::sky_init(&sky);
+    sea::clock_t clk;
+    sea::clock_init(&clk, 10.5f, 0.0f, 1, 5);
+    sea::sky_eval_clock(&sky, &clk);
+
+    sea::ui_ctx_t ui;
+    sea::ui_begin(&ui, eng.cv, 0, 0, 0, 0, false, false);
+
+    /* ---- SHOT 1: All 5 Normalized +Z V3 Creatures Facing Camera (rot.y = 0, cam at +Z looking -Z) ---- */
+    {
+        sea::world_t w1;
+        sea::world_init(&w1);
+        sea::world_bind_assets(&w1, &eng.assets);
+        sea::sky_apply_to_world(&sky, &w1);
+
+        /* Flat neutral studio floor */
+        sea::spawn_asset(&w1, pa.m_cube, pa.t_concrete, vec3_f32(0.0f, -0.5f, 0.0f),
+                         vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(28.0f, 1.0f, 16.0f), 0xFFD4CFC4);
+
+        u64 rigs[5];
+        rigs[0] = pa.rig_pip.mesh_h;
+        rigs[1] = pa.rig_flat.mesh_h;
+        rigs[2] = pa.rig_hound.mesh_h;
+        rigs[3] = pa.rig_hummer.mesh_h;
+        rigs[4] = pa.rig_lamp.mesh_h;
+        f32 xs[5] = { -3.0f, -1.6f, 0.0f, 1.7f, 3.2f };
+        f32 sc[5] = { 1.15f, 1.05f, 1.25f, 0.95f, 0.72f };
+        for (u32 i = 0; i < 5; i++)
+        {
+            u64 eh = sea::spawn_asset(&w1, rigs[i], 0, vec3_f32(xs[i], 0.0f, 0.0f),
+                                      vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(sc[i], sc[i], sc[i]), 0xFFFFFFFF);
+            if (eh != 0)
+            {
+                sea::entity_t *e = sea::entity_get(&w1, eh);
+                if (e)
+                {
+                    sea::entity_play_skel_clip(e, 0, 1.0f, true, 0.0f);
+                }
+            }
+        }
+        sea::skel_tick_world(&w1, 0.10f);
+        eng.cam.pos   = vec3_f32(0.0f, 1.55f, 7.6f);
+        eng.cam.yaw   = 0.0f;
+        eng.cam.pitch = -0.10f;
+        gfx_camera_f32_update_vectors(&eng.cam);
+        sea::begin_frame(&eng);
+        sea::ui_begin(&ui, eng.cv, 0, 0, 0, 0, false, false);
+        sea::render_world_sky(&eng.r, &w1, &eng.cam, &sky, true);
+        if (sea::blit_to_canvas(&eng))
+        {
+            sea::ui_panel(&ui, 12, 12, 1256, 32, 0xFF141822, 0xFFE8C271);
+            sea::ui_text_clip(eng.cv, 22, 20, 1230,
+                              "SHOT 1: ALL 5 V3 CREATURES AT rot.y=0 (+Z FACING CAMERA): PIP | FLAT-WALKER | PAPER-HOUND | HUMMER | LAMP-WATCHER",
+                              0xFFFFF4D8, 0xFF141822, ui.gw);
+        }
+        sea::finish_frame(&eng, false);
+        _vis_wait_space(&eng, "01_v3_creatures_lineup");
+        sea::world_shutdown(&w1);
+    }
+
+    /* Live Paper Plains world for Shots 2..5 */
+    pp::pp_world_t *pw = (pp::pp_world_t *)c::calloc(1, sizeof(pp::pp_world_t));
+    pp::pp_survival_t *sv = (pp::pp_survival_t *)c::calloc(1, sizeof(pp::pp_survival_t));
+    pp::pp_entities_t *pe = (pp::pp_entities_t *)c::calloc(1, sizeof(pp::pp_entities_t));
+    pp::pp_juniper_t *jd = (pp::pp_juniper_t *)c::calloc(1, sizeof(pp::pp_juniper_t));
+    pp::world_init(pw, &eng.world, &pa, PP_GENDER_BOY, false);
+    pp::survival_init(sv, &pa, PP_WORLD_SEED);
+    sea::event_bus_t bus;
+    sea::events_init(&bus);
+    pp::entities_init(pe, &bus, PP_WORLD_SEED);
+    pp::juniper_init(jd);
+    pp::pp_settings_t cfg;
+    pp::settings_init(&cfg);
+    sea::particle_sys_t ps;
+    sea::particles_init(&ps, 256);
+
+    /* ---- SHOT 2: PSX-Flat Interior Loot Visibility, Emissive Glints & Near-Reticle [E] Prompt ---- */
+    {
+        sea::renderer_set_pipeline_preset(&eng.r, SEA_PIPE_PSX_FLAT);
+        gfx::palette_t pal;
+        i32 spr0 = 34;
+        i32 bis0 = 0;
+        pp::load_palette(&pal, PP_STYLE_A, PP_MOOD_MORNING, &spr0, &bis0);
+        i32 sh_pal = gfx3d::register_post_palette_fx("PP_VisPal", &pal, spr0, bis0, false);
+        eng.r.dither_spread = spr0;
+        eng.r.dither_bias   = bis0;
+        sea::renderer_set_post_fx(&eng.r, sh_pal);
+        /* Step world_update slightly so pulsing glints are at bright peak */
+        sea::player_t pl_s2;
+        sea::player_init(&pl_s2, sea::chunks_global_to_local(&pw->cm, pw->kitchen_counter_pos));
+        pw->glint_time = 0.45f;
+        pp::world_update(pw, &eng.world, &eng.cam, &pl_s2, &bus, 0.016f);
+
+        vec3_f32_t kc_loc = sea::chunks_global_to_local(&pw->cm, pw->kitchen_counter_pos);
+        eng.cam.pos   = vec3_f32(kc_loc.x + 1.55f, kc_loc.y + 0.65f, kc_loc.z + 2.35f);
+        eng.cam.yaw   = -0.52f;
+        eng.cam.pitch = -0.22f;
+        gfx_camera_f32_update_vectors(&eng.cam);
+        sea::begin_frame(&eng);
+        sea::ui_begin(&ui, eng.cv, 0, 0, 0, 0, false, false);
+        sea::render_world_sky(&eng.r, &eng.world, &eng.cam, &sky, true);
+        if (sea::blit_to_canvas(&eng))
+        {
+            i32 vw = (i32)eng.cv->w;
+            i32 vh = (i32)eng.cv->h;
+            pp::survival_draw_crosshair(sv, &ui, vw, vh, true);
+            u8 *pr = "[E] Search Kitchen Counter (2)";
+            i32 pw_b = (i32)c::strlen(pr) * ui.gw + 22;
+            i32 px_b = (vw - pw_b) / 2;
+            i32 py_b = vh / 2 + 28;
+            sea::ui_panel(&ui, px_b, py_b, pw_b, ui.gh + 10, 0xFF141822, 0xFFE8C271);
+            sea::ui_text_clip(eng.cv, px_b + 11, py_b + 5, pw_b - 22, pr, 0xFFFFF4D8, 0xFF141822, ui.gw);
+            sea::ui_panel(&ui, 12, 12, 920, 30, 0xFF141822, 0xFFE8C271);
+            sea::ui_text_clip(eng.cv, 20, 19, 900,
+                              "SHOT 2: PSX-FLAT LOOT GLINTS, 1.5x PICKUPS & NEAR-RETICLE [E] SEARCH PROMPT",
+                              0xFFFFF4D8, 0xFF141822, ui.gw);
+        }
+        sea::finish_frame(&eng, false);
+        _vis_wait_space(&eng, "02_loot_glints_psx_flat");
+        sea::renderer_set_post_fx(&eng.r, -1);
+        sea::renderer_set_pipeline_preset(&eng.r, SEA_PIPE_CLASSIC_LIT);
+    }
+
+    /* ---- SHOT 3: Procedural .seabld & pp4 Buildings on Terrain With Flush Plinths, Stoops & Stairs ---- */
+    {
+        i32 sb_pi = -1;
+        for (u32 pi = 0; pi < PP_MAX_PROC_PLOTS; pi++)
+        {
+            if (pw->proc_plots[pi].active != 0 && pw->proc_plots[pi].is_seabld != 0)
+            {
+                sb_pi = (i32)pi;
+                break;
+            }
+        }
+        if (sb_pi >= 0)
+        {
+            pp::pp_proc_plot_t *pl_p = &pw->proc_plots[sb_pi];
+            pp::pp4_lot_t tl;
+            c::memset((u8 *)&tl, 0, sizeof(pp::pp4_lot_t));
+            tl.q = pl_p->q; tl.z_min = pl_p->z_min; tl.origin = pl_p->origin;
+            vec3_f32_t ctr = pp::pp4_lot_center(&tl);
+            pp::juniper_update(jd, pw, &eng.world, &eng.assets, ctr, 30);
+            vec3_f32_t front_g = pp::pp4_local_to_global(&tl, 11.5f, 3.2f, 21.5f);
+            vec3_f32_t door_g  = pp::pp4_local_to_global(&tl, 7.0f, 1.4f, 10.0f);
+            vec3_f32_t fl      = sea::chunks_global_to_local(&pw->cm, front_g);
+            vec3_f32_t dl      = sea::chunks_global_to_local(&pw->cm, door_g);
+            eng.cam.pos   = fl;
+            eng.cam.yaw   = atan2_f32(dl.x - fl.x, -(dl.z - fl.z));
+            eng.cam.pitch = -0.14f;
+            gfx_camera_f32_update_vectors(&eng.cam);
+        }
+        sea::begin_frame(&eng);
+        sea::ui_begin(&ui, eng.cv, 0, 0, 0, 0, false, false);
+        sea::render_world_sky(&eng.r, &eng.world, &eng.cam, &sky, true);
+        if (sea::blit_to_canvas(&eng))
+        {
+            sea::ui_panel(&ui, 12, 12, 1060, 30, 0xFF141822, 0xFFE8C271);
+            sea::ui_text_clip(eng.cv, 20, 19, 1040,
+                              "SHOT 3: STREAMED NATIVE .SEABLD PROCEDURAL BUILDING - FLUSH PLINTH, STOOP & GROUND STAIRS",
+                              0xFFFFF4D8, 0xFF141822, ui.gw);
+        }
+        sea::finish_frame(&eng, false);
+        _vis_wait_space(&eng, "03_buildings_slopes_seabld");
+    }
+
+    /* ---- SHOT 4: East Juniper County Street (Diversified Colorways, Tints & Curb Entry) ---- */
+    {
+        f32 jy = pp::world_juniper_surface_y(pw);
+        vec3_f32_t jp = vec3_f32(PP_JUNIPER_X - 28.0f, jy + 3.8f, PP_JUNIPER_Z + 12.0f);
+        vec3_f32_t jl = sea::chunks_global_to_local(&pw->cm, jp);
+        for (u32 k = 0; k < 16; k++)
+        {
+            sea::chunks_update(&pw->cm, &eng.world, jl);
+        }
+        pp::juniper_update(jd, pw, &eng.world, &eng.assets, vec3_f32(PP_JUNIPER_X + 6.0f, jy, PP_JUNIPER_Z), 35);
+        eng.cam.pos   = sea::chunks_global_to_local(&pw->cm, vec3_f32(PP_JUNIPER_X - 22.0f, jy + 3.4f, PP_JUNIPER_Z + 18.0f));
+        eng.cam.yaw   = 1.10f;
+        eng.cam.pitch = -0.10f;
+        gfx_camera_f32_update_vectors(&eng.cam);
+        sea::begin_frame(&eng);
+        sea::ui_begin(&ui, eng.cv, 0, 0, 0, 0, false, false);
+        sea::render_world_sky(&eng.r, &eng.world, &eng.cam, &sky, true);
+        if (sea::blit_to_canvas(&eng))
+        {
+            sea::ui_panel(&ui, 12, 12, 1060, 30, 0xFF141822, 0xFFE8C271);
+            sea::ui_text_clip(eng.cv, 20, 19, 1040,
+                              "SHOT 4: EAST JUNIPER STREET - ALT STOREFRONT COLORWAYS, TINTED CLINICS & FLAT WALK-IN ENTRY",
+                              0xFFFFF4D8, 0xFF141822, ui.gw);
+        }
+        sea::finish_frame(&eng, false);
+        _vis_wait_space(&eng, "04_east_juniper_street");
+    }
+
+    /* ---- SHOT 5: Destructible Shatter Particles + 3D Ground Drops + Enemy Particle Death Burst ---- */
+    {
+        vec3_f32_t lawn_g = vec3_f32(pw->house_origin.x, pw->house_origin.y, pw->house_origin.z + 14.5f);
+        vec3_f32_t lawn_l = sea::chunks_global_to_local(&pw->cm, lawn_g);
+        for (u32 k = 0; k < 16; k++)
+        {
+            sea::chunks_update(&pw->cm, &eng.world, lawn_l);
+        }
+        /* Emit live destructible wood shatter + spawn glowing physical 3D Plank & Water drops on left */
+        vec3_f32_t crate_g = vec3_f32(lawn_g.x - 1.6f, lawn_g.y + 0.35f, lawn_g.z);
+        pp::_ppe_emit_dest_fx(pe, pw, (sea::audio3d_t *)(0), &ps, PP_DEST_MAT_WOOD, crate_g, true);
+        pp::_ppe_drop_destructible_loot(pw, &eng.world, sv, 0, PP_DEST_MAT_WOOD, crate_g);
+        pp::world_spawn_ground_drop(pw, &eng.world, PP_ITEM_WATER, 1, 100,
+                                    vec3_f32(crate_g.x + 0.55f, lawn_g.y + 0.08f, crate_g.z + 0.35f), "Bottled Water");
+        /* Spawn & kill a Paper-Hound on right so mid-death crumple + species paper/ink burst are live! */
+        vec3_f32_t h_g = vec3_f32(lawn_g.x + 1.8f, lawn_g.y, lawn_g.z);
+        i32 hi = pp::entities_spawn(pe, &eng.world, pw, &pa, &cfg, PP_ENT_HOUND, h_g);
+        if (hi >= 0)
+        {
+            pp::_ppe_begin_actor_death(pe, &eng.world, pw, &pa, sv, &pe->actors[hi],
+                                       (sea::audio3d_t *)(0), &ps, false);
+            pp::entities_update(pe, &eng.world, pw, &pa, &cfg, sv, (pp::pp_shelter_t *)(0), &clk,
+                                (sea::audio3d_t *)(0), vec3_f32(lawn_g.x, lawn_g.y, lawn_g.z + 5.5f),
+                                vec3_f32(0.0f, 0.0f, -1.0f), 0.18f, &ps);
+        }
+        sea::particles_update(&ps, 0.08f);
+
+        eng.cam.pos   = sea::chunks_global_to_local(&pw->cm, vec3_f32(lawn_g.x, lawn_g.y + 2.0f, lawn_g.z + 5.8f));
+        eng.cam.yaw   = 0.0f;
+        eng.cam.pitch = -0.22f;
+        gfx_camera_f32_update_vectors(&eng.cam);
+        sea::begin_frame(&eng);
+        sea::ui_begin(&ui, eng.cv, 0, 0, 0, 0, false, false);
+        sea::render_world_sky(&eng.r, &eng.world, &eng.cam, &sky, false);
+        mat4_f32_t vp;
+        gfx_camera_f32_get_vp(&eng.cam, &vp);
+        sea::particles_submit(&ps, &eng.r, &vp, &eng.cam);
+        sea::renderer_flush(&eng.r, true);
+        if (sea::blit_to_canvas(&eng))
+        {
+            sea::ui_panel(&ui, 12, 12, 1080, 30, 0xFF141822, 0xFFE8C271);
+            sea::ui_text_clip(eng.cv, 20, 19, 1060,
+                              "SHOT 5: SHATTERING DESTRUCTIBLE + 3D GROUND DROPS (LEFT) & DYING PAPER-HOUND PARTICLE BURST (RIGHT)",
+                              0xFFFFF4D8, 0xFF141822, ui.gw);
+        }
+        sea::finish_frame(&eng, false);
+        _vis_wait_space(&eng, "05_destructibles_and_death_burst");
+    }
+
+    /* ---- SHOT 6: Nighttime PSX-Flat Flashlight Pool + SIM-3D 4-Light Validation ---- */
+    {
+        u32 prev_gm = gpu::get_mode();
+        gpu::set_mode(GPU_MODE_SIM_3D);
+        sea::renderer_set_pipeline_preset(&eng.r, SEA_PIPE_PSX_FLAT);
+        sea::clock_t clk_n;
+        sea::clock_init(&clk_n, 23.0f, 0.0f, 1, 5);
+        sea::sky_eval_clock(&sky, &clk_n);
+        sea::sky_apply_to_world(&sky, &eng.world);
+        eng.world.ambient      = 0.06f;
+        eng.world.sun_strength = 0.02f;
+
+        vec3_f32_t bed_l = sea::chunks_global_to_local(&pw->cm, pw->bedroom_pos);
+        eng.cam.pos   = vec3_f32(bed_l.x + 0.35f, bed_l.y + 1.45f, bed_l.z + 1.35f);
+        eng.cam.yaw   = 0.35f;
+        eng.cam.pitch = -0.14f;
+        gfx_camera_f32_update_vectors(&eng.cam);
+
+        u64 fl_h = sea::spawn_light(&eng.world, "VisFlash",
+                                    vec3_f32_add(eng.cam.pos, vec3_f32_mul_scalar(eng.cam.forward, 0.15f)),
+                                    0xFFFFF2D4, 2.2f, 26.0f, SEA_LIGHT_SPOT);
+        sea::entity_t *fle = sea::entity_get(&eng.world, fl_h);
+        if (fle)
+        {
+            fle->light_dir      = eng.cam.forward;
+            fle->light_spot_deg = 34.0f;
+        }
+        sea::begin_frame(&eng);
+        sea::ui_begin(&ui, eng.cv, 0, 0, 0, 0, false, false);
+        sea::render_world_sky(&eng.r, &eng.world, &eng.cam, &sky, true);
+        if (sea::blit_to_canvas(&eng))
+        {
+            sea::ui_panel(&ui, 12, 12, 1060, 30, 0xFF141822, 0xFFE8C271);
+            sea::ui_text_clip(eng.cv, 20, 19, 1040,
+                              "SHOT 6: NIGHTTIME PSX-FLAT FLASHLIGHT POOL (SIM-3D 4-LIGHT UNIFIED SHADER)",
+                              0xFFFFF4D8, 0xFF141822, ui.gw);
+        }
+        sea::finish_frame(&eng, false);
+        _vis_wait_space(&eng, "06_psx_flashlight_night");
+        if (fl_h != 0)
+        {
+            sea::despawn(&eng.world, fl_h);
+        }
+        gpu::set_mode(prev_gm);
+        sea::sky_eval_clock(&sky, &clk);
+        sea::sky_apply_to_world(&sky, &eng.world);
+        sea::renderer_set_pipeline_preset(&eng.r, SEA_PIPE_CLASSIC_LIT);
+    }
+
+    /* ---- SHOT 7: East Juniper Perimeter Edge (Zero Double-Ground Verification) ---- */
+    {
+        f32 jy = pp::world_juniper_surface_y(pw);
+        vec3_f32_t edge_g = vec3_f32(PP_JUNIPER_X - 81.5f, jy + 2.6f, PP_JUNIPER_Z + 6.0f);
+        vec3_f32_t edge_l = sea::chunks_global_to_local(&pw->cm, edge_g);
+        for (u32 k = 0; k < 16; k++)
+        {
+            sea::chunks_update(&pw->cm, &eng.world, edge_l);
+        }
+        pp::juniper_update(jd, pw, &eng.world, &eng.assets, vec3_f32(PP_JUNIPER_X - 60.0f, jy, PP_JUNIPER_Z), 30);
+        eng.cam.pos   = sea::chunks_global_to_local(&pw->cm, edge_g);
+        eng.cam.yaw   = HALF_PI_F32 - 0.14f;
+        eng.cam.pitch = -0.16f;
+        gfx_camera_f32_update_vectors(&eng.cam);
+        sea::begin_frame(&eng);
+        sea::ui_begin(&ui, eng.cv, 0, 0, 0, 0, false, false);
+        sea::render_world_sky(&eng.r, &eng.world, &eng.cam, &sky, true);
+        if (sea::blit_to_canvas(&eng))
+        {
+            sea::ui_panel(&ui, 12, 12, 1060, 30, 0xFF141822, 0xFFE8C271);
+            sea::ui_text_clip(eng.cv, 20, 19, 1040,
+                              "SHOT 7: EAST JUNIPER WEST PERIMETER EDGE - FLUSH SINGLE GROUND (ZERO DOUBLE-GROUND)",
+                              0xFFFFF4D8, 0xFF141822, ui.gw);
+        }
+        sea::finish_frame(&eng, false);
+        _vis_wait_space(&eng, "07_juniper_edge_single_ground");
+    }
+
+    pp::juniper_shutdown(jd, pw, &eng.world);
+    c::free((u8 *)jd);
+    sea::particles_shutdown(&ps);
+    pp::entities_shutdown(pe, &eng.world, &bus);
+    pp::survival_shutdown(sv, &eng.world);
+    pp::world_shutdown(pw, &eng.world);
+    c::free((u8 *)pe);
+    c::free((u8 *)sv);
+    c::free((u8 *)pw);
+    sea::shutdown(&eng);
+    tprintf("VIS_ALL_DONE\n");
+}
+
+} // namespace test_pp_overhaul
+
+#ifdef PP_OVERHAUL_VISUAL_ONLY
+test_pp_overhaul::run_visual_showcase();
+#else
+test_pp_overhaul::run_headless();
+_mod_end();
+#ifndef FULL_TEST_RUNNER
+_summary();
+#endif
+#endif

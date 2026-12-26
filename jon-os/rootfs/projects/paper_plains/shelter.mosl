@@ -14,6 +14,7 @@
 
 #include "/lib/sea/sea.mosl"
 #include "/lib/sea/kit/shelter.mosl"
+#include "/lib/sea/kit/director.mosl"
 #include "/projects/paper_plains/manifest.mosl"
 #include "/projects/paper_plains/world.mosl"
 #include "/projects/paper_plains/survival.mosl"
@@ -34,14 +35,20 @@ struct pp_shelter_t
     vec3_f32_t          slot_pos[PP_SHELTER_SLOTS];
     u64                 slot_ents[PP_SHELTER_SLOTS];
     u64                 plank_ents[2];
+    u64                 plank_mesh_h[2];
     u64                 plank_ents_hi[2][2];
     u64                 curtain_ents[2];
     u64                 trap_ent;
     sea::shelter_eval_t last_eval;
+    u32                 shelter_id;
+    u32                 sleep_attempt_seq;
+    u32                 last_breach_survived_day;
     bool                breach_active;
     i32                 breach_slot_idx;
     f32                 breach_timer;
     u32                 breaches_survived;
+    bool                field_breach;
+    vec3_f32_t          field_breach_pos;
 };
 
 /* ---- Visual Synchronization ---- */
@@ -62,26 +69,39 @@ void shelter_sync_visuals(pp_shelter_t *sh, pp_world_t *pw, sea::world_t *w, pp_
         f32 psx  = (i == PP_SHL_WIN_KITCHEN) ? 1.08f : 1.0f;
         f32 bw   = (i == PP_SHL_WIN_KITCHEN) ? 2.04f : 1.88f;
 
-        /* Progressive V2 nailed barricade boards (switching to breached mesh when HP < 50) + Metal Shutter */
+        /* Progressive V2 nailed barricade boards (switching to breached mesh when HP < 45) + Metal Shutter */
         u64 pmh = (sh->slots[i].hp > 100.0f && pa->m_barrier_shutter != 0)
                 ? pa->m_barrier_shutter
                 : ((sh->slots[i].hp > 0.0f && sh->slots[i].hp < 45.0f && pa->m_barricade_breached != 0)
                    ? pa->m_barricade_breached
                    : ((pa->m_barricade_plank != 0) ? pa->m_barricade_plank : pa->m_plank_single));
+        bool is_shutter = (pmh == pa->m_barrier_shutter && pa->m_barrier_shutter != 0);
+        if (sh->slots[i].planks >= 1 && sh->plank_ents[i] != 0 && sh->plank_mesh_h[i] != pmh)
+        {
+            u64 old_h = sh->plank_ents[i];
+            sea::despawn(w, old_h);
+            sh->plank_ents[i]   = 0;
+            sh->plank_mesh_h[i] = 0;
+            sea::phys_sync_entity(&pw->pw, w, old_h);
+        }
         if (sh->slots[i].planks >= 1 && sh->plank_ents[i] == 0)
         {
-            f32 py0 = (pmh == pa->m_barrier_shutter) ? lp.y : (lp.y - 0.36f);
+            f32 py0 = is_shutter ? lp.y : (lp.y - 0.36f);
             vec3_f32_t p0 = vec3_f32(lp.x + x_in, py0, lp.z + z_in);
             sh->plank_ents[i] = sea::spawn_asset(w, pmh, (pmh == pa->m_plank_single) ? pa->t_wood : 0, p0,
-                                                 vec3_f32(0.0f, yaw, (pmh == pa->m_barrier_shutter) ? 0.0f : 0.05f),
+                                                 vec3_f32(0.0f, yaw, is_shutter ? 0.0f : 0.05f),
                                                  vec3_f32(psx, 1.0f, 1.0f), 0xFFFFFFFF);
+            sh->plank_mesh_h[i] = (sh->plank_ents[i] != 0) ? pmh : 0;
             if (sh->plank_ents[i] != 0 && sea::entity_valid(w, sh->plank_ents[i]))
             {
-                /* Solid barricade collider sealing the window opening against player & actors */
+                /* Solid barricade collider aligned to Front (Z-normal) vs Kitchen (X-normal) window */
                 sea::entity_t *pe = sea::entity_get(w, sh->plank_ents[i]);
-                sea::entity_set_collider(pe, SEA_COL_AABB, vec3_f32(1.05f, 0.68f, 0.18f),
+                vec3_f32_t col_ext = (i == PP_SHL_WIN_KITCHEN)
+                                   ? vec3_f32(0.18f, 0.68f, 1.05f)
+                                   : vec3_f32(1.05f, 0.68f, 0.18f);
+                sea::entity_set_collider(pe, SEA_COL_AABB, col_ext,
                                          false, SEA_LAYER_WORLD, SEA_LAYER_ALL);
-                pe->col_offset = vec3_f32(0.0f, (pmh == pa->m_barrier_shutter) ? 0.0f : 0.36f, 0.0f);
+                pe->col_offset = vec3_f32(0.0f, is_shutter ? 0.0f : 0.36f, 0.0f);
                 u32 pslot = (u32)(sh->plank_ents[i] & 0xFFFFFFFF);
                 if (pslot >= pw->pw.slot_cap)
                 {
@@ -97,32 +117,33 @@ void shelter_sync_visuals(pp_shelter_t *sh, pp_world_t *pw, sea::world_t *w, pp_
         {
             u64 old_h = sh->plank_ents[i];
             sea::despawn(w, old_h);
-            sh->plank_ents[i] = 0;
+            sh->plank_ents[i]   = 0;
+            sh->plank_mesh_h[i] = 0;
             sea::phys_sync_entity(&pw->pw, w, old_h);
         }
 
         u64 pmh_hi = (pa->m_barricade_plank != 0) ? pa->m_barricade_plank : pa->m_plank_single;
-        if (sh->slots[i].planks >= 2 && sh->plank_ents_hi[i][0] == 0)
+        if (!is_shutter && sh->slots[i].planks >= 2 && sh->plank_ents_hi[i][0] == 0)
         {
             vec3_f32_t p1 = vec3_f32(lp.x + x_in, lp.y + 0.02f, lp.z + z_in);
             sh->plank_ents_hi[i][0] = sea::spawn_asset(w, pmh_hi, (pmh_hi == pa->m_plank_single) ? pa->t_wood : 0, p1,
                                                        vec3_f32(0.0f, yaw, -0.06f),
                                                        vec3_f32(psx, 1.0f, 1.0f), 0xFFFFFFFF);
         }
-        else if (sh->slots[i].planks < 2 && sh->plank_ents_hi[i][0] != 0)
+        else if ((is_shutter || sh->slots[i].planks < 2) && sh->plank_ents_hi[i][0] != 0)
         {
             sea::despawn(w, sh->plank_ents_hi[i][0]);
             sh->plank_ents_hi[i][0] = 0;
         }
 
-        if (sh->slots[i].planks >= 3 && sh->plank_ents_hi[i][1] == 0)
+        if (!is_shutter && sh->slots[i].planks >= 3 && sh->plank_ents_hi[i][1] == 0)
         {
             vec3_f32_t p2 = vec3_f32(lp.x + x_in, lp.y + 0.38f, lp.z + z_in);
             sh->plank_ents_hi[i][1] = sea::spawn_asset(w, pmh_hi, (pmh_hi == pa->m_plank_single) ? pa->t_wood : 0, p2,
                                                        vec3_f32(0.0f, yaw, 0.08f),
                                                        vec3_f32(psx, 1.0f, 1.0f), 0xFFFFFFFF);
         }
-        else if (sh->slots[i].planks < 3 && sh->plank_ents_hi[i][1] != 0)
+        else if ((is_shutter || sh->slots[i].planks < 3) && sh->plank_ents_hi[i][1] != 0)
         {
             sea::despawn(w, sh->plank_ents_hi[i][1]);
             sh->plank_ents_hi[i][1] = 0;
@@ -173,7 +194,7 @@ void _ppsh_sync_fort_comp(pp_shelter_t *sh, sea::world_t *w, u32 idx)
         fc->locked         = sh->slots[idx].locked;
         fc->trap_armed     = sh->slots[idx].trap_armed;
         fc->hp             = sh->slots[idx].hp;
-        fc->shelter_id     = 1;
+        fc->shelter_id     = (sh->shelter_id != 0) ? sh->shelter_id : 1;
     }
 }
 
@@ -186,6 +207,7 @@ void shelter_init(pp_shelter_t *sh, pp_world_t *pw, sea::world_t *w, pp_assets_t
     }
     c::memset((u8 *)sh, 0, sizeof(pp_shelter_t));
     sh->breach_slot_idx = -1;
+    sh->shelter_id      = 1;
 
     vec3_f32_t ho = pw->house_origin;
     sh->slot_pos[PP_SHL_WIN_FRONT]   = vec3_f32(ho.x - 2.6f, ho.y + 1.80f, ho.z + 3.95f);
@@ -198,13 +220,22 @@ void shelter_init(pp_shelter_t *sh, pp_world_t *pw, sea::world_t *w, pp_assets_t
     sea::shelter_preset_t preset;
     sea::shelter_preset_init(&preset, 1, "Origin House");
     bool loaded_json = sea::shelter_defs_load_json_fpfs(&preset, src) && (preset.slot_count >= PP_SHELTER_SLOTS);
+    sh->shelter_id = loaded_json ? preset.id : 1;
 
     if (loaded_json)
     {
         for (u32 i = 0; i < PP_SHELTER_SLOTS; i++)
         {
             sea::fort_slot_t *ps = &preset.slots[i];
-            sea::fort_slot_load(&pw->cm.deltas, ps->cx, ps->cz, ps->local_id, ps->kind, &sh->slots[i]);
+            if (!sea::fort_slot_load(&pw->cm.deltas, ps->cx, ps->cz, ps->local_id, ps->kind, &sh->slots[i]))
+            {
+                sh->slots[i].planks         = ps->planks;
+                sh->slots[i].curtain_closed = ps->curtain_closed;
+                sh->slots[i].trap_kind      = ps->trap_kind;
+                sh->slots[i].locked         = ps->locked;
+                sh->slots[i].trap_armed     = ps->trap_armed;
+                sh->slots[i].hp             = ps->hp;
+            }
         }
     }
     else
@@ -277,7 +308,8 @@ void shelter_shutdown(pp_shelter_t *sh, sea::world_t *w)
             if (sh->plank_ents[i] != 0)
             {
                 sea::despawn(w, sh->plank_ents[i]);
-                sh->plank_ents[i] = 0;
+                sh->plank_ents[i]   = 0;
+                sh->plank_mesh_h[i] = 0;
             }
             for (u32 j = 0; j < 2; j++)
             {
@@ -497,129 +529,343 @@ void shelter_on_door_opened(pp_shelter_t *sh, pp_world_t *pw, bool light_on)
     }
 }
 
-//# Execute Hybrid Sleep at the bed: resolves PEACEFUL Dawn, playable 2:30 AM BREACH, or CAPTURED.
+void _ppsh_apply_sleep_elapsed(pp_survival_t *sv, sea::clock_t *clk, f32 adv_min,
+                               bool peaceful, bool is_field,
+                               sea::kit_director_t *dir = (sea::kit_director_t *)(0),
+                               sea::world_t *w = (sea::world_t *)(0))
+{
+    if (!sv || !clk || adv_min <= 0.0f)
+    {
+        return;
+    }
+    f32 hrs = adv_min / 60.0f;
+    sea::clock_advance_minutes(clk, adv_min);
+
+    /* Proportional resting metabolic drain (~0.65x awake idle rate; no 16h cap!) */
+    sea::vitals_add(&sv->vitals, PP_VIT_HUNGER, -(hrs * 1.15f));
+    sea::vitals_add(&sv->vitals, PP_VIT_THIRST, -(hrs * 1.55f));
+
+    if (peaceful)
+    {
+        f32 rest_scale = clamp_f32(hrs / 8.0f, 0.25f, 1.0f);
+        f32 cur_hung   = sea::vitals_get(&sv->vitals, PP_VIT_HUNGER);
+        f32 cur_thrs   = sea::vitals_get(&sv->vitals, PP_VIT_THIRST);
+        if (cur_hung <= 0.0f || cur_thrs <= 0.0f)
+        {
+            f32 pen = clamp_f32(hrs * 1.8f, 2.0f, 18.0f);
+            bool dehyd = (cur_thrs <= 0.0f);
+            survival_apply_damage(sv, pen,
+                                  dehyd ? PP_DMG_SRC_THIRST : PP_DMG_SRC_HUNGER,
+                                  dehyd ? "Overnight Dehydration" : "Overnight Starvation",
+                                  false, vec3_f32(0.0f, 0.0f, 0.0f),
+                                  (sea::audio3d_t *)(0), vec3_f32(0.0f, 0.0f, 0.0f), clk, true);
+        }
+        else
+        {
+            sea::vitals_add(&sv->vitals, PP_VIT_HEALTH, (is_field ? 28.0f : 32.0f) * rest_scale);
+        }
+        sea::vitals_add(&sv->vitals, PP_VIT_STAMINA, (hrs >= 4.0f) ? 100.0f : (100.0f * rest_scale));
+        sea::vitals_add(&sv->vitals, PP_VIT_LUCIDITY, (is_field ? 18.0f : 22.0f) * rest_scale);
+    }
+
+    /* Expire timed buffs proportional to real-equivalent elapsed seconds */
+    f32 tscale = (clk->time_scale > 0.05f) ? clk->time_scale : 0.55f;
+    f32 eq_sec = adv_min / tscale;
+    for (u32 bi = 0; bi < KIT_BUFF_MAX; bi++)
+    {
+        if (sv->vitals.buffs[bi].active != 0)
+        {
+            sv->vitals.buffs[bi].remaining_sec = sv->vitals.buffs[bi].remaining_sec - eq_sec;
+            if (sv->vitals.buffs[bi].remaining_sec <= 0.0f)
+            {
+                sv->vitals.buffs[bi].active        = 0;
+                sv->vitals.buffs[bi].remaining_sec = 0.0f;
+            }
+        }
+    }
+    sea::_kit_vitals_sync_flags(&sv->vitals);
+
+    /* Drain active flashlight / headlamp and powered radio batteries while sleeping */
+    if (sv->flashlight_on)
+    {
+        sv->flashlight_bat = clamp_f32(sv->flashlight_bat - hrs * 6.0f, 0.0f, 100.0f);
+        u32 hd = sv->inv.worn[KIT_WEAR_HEAD - 1].def_id;
+        if (hd == PP_ITEM_HEADLAMP || hd == PP_ITEM_FLASHLIGHT)
+        {
+            sv->inv.worn[KIT_WEAR_HEAD - 1].power_pct = (u16)(sv->flashlight_bat + 0.5f);
+        }
+        if (sv->flashlight_bat <= 0.0f)
+        {
+            sv->flashlight_on = false;
+        }
+    }
+    if (sv->radio.power_on != 0)
+    {
+        sv->radio.battery_pct = clamp_f32(sv->radio.battery_pct - hrs * 4.5f, 0.0f, 100.0f);
+        if (sv->radio.battery_pct <= 0.0f)
+        {
+            sea::radio_set_power(&sv->radio, false);
+        }
+    }
+
+    /* Extinguish any burning road flare across sleep */
+    if (sv->flare_active)
+    {
+        sv->flare_active = false;
+        sv->flare_timer  = 0.0f;
+        if (w && sv->flare_ent_h != 0)
+        {
+            sea::despawn(w, sv->flare_ent_h);
+            sv->flare_ent_h = 0;
+        }
+    }
+
+    /* Advance Director weather/noise heat honestly across elapsed sleep hours */
+    if (dir)
+    {
+        dir->noise_heat = 0.0f;
+        if (dir->weather_count > 0)
+        {
+            dir->weather_rem_min = dir->weather_rem_min - adv_min;
+            if (dir->weather_rem_min <= 0.0f)
+            {
+                sea::_dir_pick_next_weather(dir, clk);
+                dir->weather_blend_t = 1.0f;
+            }
+        }
+        for (u32 si = 0; si < dir->spawn_count; si++)
+        {
+            dir->spawns[si].cooldown_rem = max_f32(0.0f, dir->spawns[si].cooldown_rem - eq_sec);
+        }
+        for (u32 ei = 0; ei < dir->event_count; ei++)
+        {
+            dir->events[ei].cooldown_rem = max_f32(0.0f, dir->events[ei].cooldown_rem - eq_sec);
+        }
+    }
+}
+
+//# Execute Hybrid Sleep at the bed: resolves PEACEFUL Dawn, playable night BREACH, or CAPTURED.
 u32 shelter_attempt_sleep(pp_shelter_t *sh, pp_survival_t *sv, sea::clock_t *clk,
-                          u64 world_seed, f32 threat_level, sea::sleep_result_t *out_res)
+                          u64 world_seed, f32 threat_level, sea::sleep_result_t *out_res,
+                          sea::kit_director_t *dir = (sea::kit_director_t *)(0),
+                          sea::world_t *w = (sea::world_t *)(0))
 {
     if (!sh || !sv || !clk)
     {
-        return KIT_SLEEP_PEACEFUL;
+        return PP_SLEEP_BLOCKED;
     }
     if (sh->breach_active)
     {
-        survival_toast(sv, "Cannot sleep during an active 2:30 AM breach!");
+        survival_toast(sv, "Cannot sleep during an active breach!");
+        return PP_SLEEP_BLOCKED;
+    }
+    if (sea::vitals_has_flag(&sv->vitals, KIT_STAT_BLEEDING))
+    {
+        survival_toast(sv, "Bandage your bleeding [5] before sleeping!");
         return PP_SLEEP_BLOCKED;
     }
     sea::shelter_eval_security(&sh->slots[0], PP_SHELTER_SLOTS, sv->flashlight_on, &sh->last_eval);
 
+    sh->sleep_attempt_seq++;
     sea::sleep_result_t res;
-    u32 outcome = sea::shelter_resolve_sleep(world_seed, clk->day, 1001, &sh->last_eval,
-                                             &sh->slots[0], PP_SHELTER_SLOTS, threat_level, &res);
-    if (out_res)
+    c::memset((u8 *)&res, 0, sizeof(sea::sleep_result_t));
+    u32 outcome = KIT_SLEEP_PEACEFUL;
+    if (sh->last_breach_survived_day == clk->day && clk->minutes < 360.0f)
     {
-        *out_res = res;
+        /* Already survived a breach tonight: allow peaceful rest to Dawn */
+        res.outcome         = KIT_SLEEP_PEACEFUL;
+        res.wake_hour       = 6.0f;
+        res.breach_slot_idx = -1;
+        outcome             = KIT_SLEEP_PEACEFUL;
+    }
+    else
+    {
+        outcome = sea::shelter_resolve_sleep(world_seed, clk->day, 1001, &sh->last_eval,
+                                             &sh->slots[0], PP_SHELTER_SLOTS, threat_level, &res,
+                                             sh->sleep_attempt_seq);
     }
 
     if (outcome == KIT_SLEEP_PEACEFUL)
     {
-        /* Advance to 06:00 Dawn next day, restore HP/Stamina/Lucidity, and drain overnight Hunger/Thirst */
-        f32 cur_m = clk->minutes;
+        f32 cur_m    = clk->minutes;
         f32 target_m = 360.0f;
-        f32 adv = (cur_m < target_m) ? (target_m - cur_m) : (1440.0f - cur_m + target_m);
-        if (adv < 120.0f)
+        f32 adv      = (cur_m < target_m) ? (target_m - cur_m) : (1440.0f - cur_m + target_m);
+        if (adv < 1.0f)
         {
-            adv = adv + 1440.0f;
+            adv = 1440.0f;
         }
-        f32 hrs = clamp_f32(adv / 60.0f, 2.0f, 16.0f);
-        sea::clock_advance_minutes(clk, adv);
-        sea::vitals_add(&sv->vitals, PP_VIT_HUNGER,   -(hrs * 2.0f));
-        sea::vitals_add(&sv->vitals, PP_VIT_THIRST,   -(hrs * 2.5f));
-        sea::vitals_add(&sv->vitals, PP_VIT_HEALTH,   32.0f);
-        sea::vitals_add(&sv->vitals, PP_VIT_STAMINA, 100.0f);
-        sea::vitals_add(&sv->vitals, PP_VIT_LUCIDITY, 22.0f);
+        _ppsh_apply_sleep_elapsed(sv, clk, adv, true, false, dir, w);
         sh->breach_active = false;
-        survival_toast(sv, "Slept safely until Dawn. Progress saved!");
+        if (sea::vitals_get(&sv->vitals, PP_VIT_HUNGER) <= 0.0f ||
+            sea::vitals_get(&sv->vitals, PP_VIT_THIRST) <= 0.0f)
+        {
+            survival_toast(sv, "Woke at Dawn weak from hunger or thirst!");
+        }
+        else
+        {
+            survival_toast(sv, "Slept safely until Dawn.");
+        }
     }
     else if (outcome == KIT_SLEEP_BREACH)
     {
-        /* Jolt awake around 2:30 AM for a live breach ambush (do not skip a day if already past midnight) */
+        f32 cur_m  = clk->minutes;
         f32 wake_m = res.wake_hour * 60.0f;
-        if (clk->minutes >= wake_m)
+        if (cur_m >= 90.0f && cur_m < 360.0f && wake_m <= cur_m)
         {
-            clk->day         = clk->day + 1;
-            clk->day_of_week = (clk->day_of_week + 1) % 7;
+            wake_m        = min_f32(cur_m + 35.0f, 345.0f);
+            res.wake_hour = wake_m / 60.0f;
         }
-        clk->minutes        = wake_m;
+        f32 adv = (cur_m < wake_m) ? (wake_m - cur_m) : (1440.0f - cur_m + wake_m);
+        _ppsh_apply_sleep_elapsed(sv, clk, adv, false, false, dir, w);
         sh->breach_active   = true;
+        sh->field_breach    = false;
         sh->breach_slot_idx = res.breach_slot_idx;
         sh->breach_timer    = 35.0f;
         sea::vitals_add(&sv->vitals, PP_VIT_LUCIDITY, -14.0f);
-        survival_toast(sv, res.alarm_warned
-                           ? "CLANG! Tin-can alarm! Something is at the house (2:30 AM)!"
-                           : "2:30 AM -- Scraping on the glass! BREACH!");
+        u32 wh = sea::clock_hour(clk);
+        u32 wm = sea::clock_minute(clk);
+        u8 bmsg[88];
+        if (res.alarm_warned)
+        {
+            c::snprintf(&bmsg[0], 88, "CLANG! Tin-can alarm! Something is at the house (%u:%02u AM)!",
+                        (u64)((wh == 0) ? 12 : wh), (u64)wm);
+        }
+        else
+        {
+            c::snprintf(&bmsg[0], 88, "%u:%02u AM -- Scraping on the glass! BREACH!",
+                        (u64)((wh == 0) ? 12 : wh), (u64)wm);
+        }
+        survival_toast(sv, &bmsg[0]);
+    }
+    else if (outcome == KIT_SLEEP_CAPTURED)
+    {
+        f32 cur_m  = clk->minutes;
+        f32 wake_m = res.wake_hour * 60.0f;
+        if (cur_m >= 90.0f && cur_m < 360.0f && wake_m <= cur_m)
+        {
+            wake_m        = min_f32(cur_m + 35.0f, 345.0f);
+            res.wake_hour = wake_m / 60.0f;
+        }
+        f32 adv = (cur_m < wake_m) ? (wake_m - cur_m) : (1440.0f - cur_m + wake_m);
+        sea::clock_advance_minutes(clk, adv);
+    }
+
+    if (out_res)
+    {
+        *out_res = res;
     }
     return outcome;
 }
 
 //# Sleep inside ANY fortified neighbor house / field safe-house using a deployed Sleeping Bag.
 u32 shelter_attempt_field_sleep(pp_shelter_t *sh, pp_world_t *pw, pp_survival_t *sv, sea::clock_t *clk,
-                                u64 world_seed, f32 threat_level, vec3_f32_t bag_gpos, sea::sleep_result_t *out_res)
+                                u64 world_seed, f32 threat_level, vec3_f32_t bag_gpos, sea::sleep_result_t *out_res,
+                                sea::kit_director_t *dir = (sea::kit_director_t *)(0),
+                                sea::world_t *w = (sea::world_t *)(0))
 {
     if (!sh || !pw || !sv || !clk)
     {
-        return KIT_SLEEP_PEACEFUL;
+        return PP_SLEEP_BLOCKED;
     }
     if (sh->breach_active)
     {
-        survival_toast(sv, "Cannot sleep during an active 2:30 AM breach!");
+        survival_toast(sv, "Cannot sleep during an active breach!");
+        return PP_SLEEP_BLOCKED;
+    }
+    if (sea::vitals_has_flag(&sv->vitals, KIT_STAT_BLEEDING))
+    {
+        survival_toast(sv, "Bandage your bleeding [5] before sleeping!");
         return PP_SLEEP_BLOCKED;
     }
     i32 score = world_eval_field_shelter_score(pw, bag_gpos, sv->flashlight_on);
     sea::shelter_eval_t ev;
     c::memset((u8 *)&ev, 0, sizeof(sea::shelter_eval_t));
     ev.score = score;
-    ev.tier  = (score >= 78) ? KIT_SEC_FORTIFIED
-             : ((score >= 52) ? KIT_SEC_SECURE
-             : ((score >= 28) ? KIT_SEC_RISKY : KIT_SEC_UNSAFE));
+    ev.tier  = (score >= 85) ? KIT_SEC_FORTIFIED
+             : ((score >= 55) ? KIT_SEC_SECURE
+             : ((score >= 25) ? KIT_SEC_RISKY : KIT_SEC_UNSAFE));
     sh->last_eval = ev;
 
+    sh->sleep_attempt_seq++;
     sea::sleep_result_t res;
-    u32 outcome = sea::shelter_resolve_sleep(world_seed, clk->day, 2002, &ev,
-                                             &sh->slots[0], PP_SHELTER_SLOTS, threat_level, &res);
-    if (out_res)
+    c::memset((u8 *)&res, 0, sizeof(sea::sleep_result_t));
+    u32 outcome = KIT_SLEEP_PEACEFUL;
+    if (sh->last_breach_survived_day == clk->day && clk->minutes < 360.0f)
     {
-        *out_res = res;
+        res.outcome         = KIT_SLEEP_PEACEFUL;
+        res.wake_hour       = 6.0f;
+        res.breach_slot_idx = -1;
+        outcome             = KIT_SLEEP_PEACEFUL;
     }
+    else
+    {
+        /* Pass NULL slots so Origin House traps/entries do not bleed into remote field hideouts */
+        outcome = sea::shelter_resolve_sleep(world_seed, clk->day, 2002, &ev,
+                                             (sea::fort_slot_t *)(0), 0, threat_level, &res,
+                                             sh->sleep_attempt_seq);
+    }
+
     if (outcome == KIT_SLEEP_PEACEFUL)
     {
-        f32 cur_m = clk->minutes;
+        f32 cur_m    = clk->minutes;
         f32 target_m = 360.0f;
-        f32 adv = (cur_m < target_m) ? (target_m - cur_m) : (1440.0f - cur_m + target_m);
-        if (adv < 120.0f) { adv = adv + 1440.0f; }
-        f32 hrs = clamp_f32(adv / 60.0f, 2.0f, 16.0f);
-        sea::clock_advance_minutes(clk, adv);
-        sea::vitals_add(&sv->vitals, PP_VIT_HUNGER,   -(hrs * 2.0f));
-        sea::vitals_add(&sv->vitals, PP_VIT_THIRST,   -(hrs * 2.5f));
-        sea::vitals_add(&sv->vitals, PP_VIT_HEALTH,   28.0f);
-        sea::vitals_add(&sv->vitals, PP_VIT_STAMINA, 100.0f);
-        sea::vitals_add(&sv->vitals, PP_VIT_LUCIDITY, 18.0f);
+        f32 adv      = (cur_m < target_m) ? (target_m - cur_m) : (1440.0f - cur_m + target_m);
+        if (adv < 1.0f)
+        {
+            adv = 1440.0f;
+        }
+        _ppsh_apply_sleep_elapsed(sv, clk, adv, true, true, dir, w);
         sh->breach_active = false;
-        survival_toast(sv, "Slept safely in field sleeping bag until Dawn. Progress saved!");
+        if (sea::vitals_get(&sv->vitals, PP_VIT_HUNGER) <= 0.0f ||
+            sea::vitals_get(&sv->vitals, PP_VIT_THIRST) <= 0.0f)
+        {
+            survival_toast(sv, "Woke at Dawn in field bag weak from hunger or thirst!");
+        }
+        else
+        {
+            survival_toast(sv, "Slept safely in field sleeping bag until Dawn.");
+        }
     }
     else if (outcome == KIT_SLEEP_BREACH)
     {
+        f32 cur_m  = clk->minutes;
         f32 wake_m = res.wake_hour * 60.0f;
-        if (clk->minutes >= wake_m)
+        if (cur_m >= 90.0f && cur_m < 360.0f && wake_m <= cur_m)
         {
-            clk->day         = clk->day + 1;
-            clk->day_of_week = (clk->day_of_week + 1) % 7;
+            wake_m        = min_f32(cur_m + 35.0f, 345.0f);
+            res.wake_hour = wake_m / 60.0f;
         }
-        clk->minutes        = wake_m;
-        sh->breach_active   = true;
-        sh->breach_slot_idx = 0;
-        sh->breach_timer    = 32.0f;
+        f32 adv = (cur_m < wake_m) ? (wake_m - cur_m) : (1440.0f - cur_m + wake_m);
+        _ppsh_apply_sleep_elapsed(sv, clk, adv, false, true, dir, w);
+        sh->breach_active    = true;
+        sh->field_breach     = true;
+        sh->field_breach_pos = bag_gpos;
+        sh->breach_slot_idx  = 0;
+        sh->breach_timer     = 32.0f;
         sea::vitals_add(&sv->vitals, PP_VIT_LUCIDITY, -14.0f);
-        survival_toast(sv, "2:30 AM -- Something found your field hideout! DEFEND IT!");
+        u32 wh = sea::clock_hour(clk);
+        u32 wm = sea::clock_minute(clk);
+        u8 bmsg[88];
+        c::snprintf(&bmsg[0], 88, "%u:%02u AM -- Something found your field hideout! DEFEND IT!",
+                    (u64)((wh == 0) ? 12 : wh), (u64)wm);
+        survival_toast(sv, &bmsg[0]);
+    }
+    else if (outcome == KIT_SLEEP_CAPTURED)
+    {
+        f32 cur_m  = clk->minutes;
+        f32 wake_m = res.wake_hour * 60.0f;
+        if (cur_m >= 90.0f && cur_m < 360.0f && wake_m <= cur_m)
+        {
+            wake_m        = min_f32(cur_m + 35.0f, 345.0f);
+            res.wake_hour = wake_m / 60.0f;
+        }
+        f32 adv = (cur_m < wake_m) ? (wake_m - cur_m) : (1440.0f - cur_m + wake_m);
+        sea::clock_advance_minutes(clk, adv);
+    }
+
+    if (out_res)
+    {
+        *out_res = res;
     }
     return outcome;
 }

@@ -181,7 +181,8 @@ struct pp_music_t
 
     bool           initialized;
     bool           muted;
-    u8             _pad[1];
+    u8             _pad[2];
+    f32            duck_timer;
 };
 
 /* ---- Public Diagnostics & Labels ---- */
@@ -354,7 +355,7 @@ bool _mus_ensure_reverb(pp_music_t *mu)
 }
 
 //# Initialize the generative musical tape-chop engine (sizes stereo PCM buffers cleanly to sample_rate).
-bool music_init(pp_music_t *mu, u64 seed = 0x19980614, u32 sample_rate = 22050)
+bool music_init(pp_music_t *mu, u64 seed = 0x19980614, u32 sample_rate = 22050, bool preinit_reverb = true)
 {
     if (!mu)
     {
@@ -407,11 +408,29 @@ bool music_init(pp_music_t *mu, u64 seed = 0x19980614, u32 sample_rate = 22050)
     mu->last_pitch_deg   = 0;
     mu->next_bed_slot    = PP_MUS_MAIN_SLOTS;
     mu->initialized      = true;
+    /* Pre-bake PSX SPU reverb IRs at init so first wet chop during gameplay causes zero FFT hitch */
+    if (preinit_reverb)
+    {
+        _mus_ensure_reverb(mu);
+    }
     return true;
 }
 
-//# Stop all active chop voices cleanly without freeing reusable buffers.
-void music_stop_all(pp_music_t *mu, aot_mixer_t *mixer)
+//# Temporarily duck generative music volume cleanly (e.g. during confessional poem cues).
+void music_duck(pp_music_t *mu, f32 sec)
+{
+    if (!mu)
+    {
+        return;
+    }
+    if (sec > mu->duck_timer)
+    {
+        mu->duck_timer = sec;
+    }
+}
+
+//# Stop all active chop voices cleanly (use immediate=true before freeing or mutating slot PCM buffers).
+void music_stop_all(pp_music_t *mu, aot_mixer_t *mixer, bool immediate = false)
 {
     if (!mu)
     {
@@ -422,7 +441,14 @@ void music_stop_all(pp_music_t *mu, aot_mixer_t *mixer)
     {
         if (mixer && mu->slots[i].voice_h != 0)
         {
-            mixer_stop(mixer, mu->slots[i].voice_h);
+            if (immediate)
+            {
+                mixer_stop(mixer, mu->slots[i].voice_h);
+            }
+            else
+            {
+                mixer_fade_stop(mixer, mu->slots[i].voice_h, 192);
+            }
         }
         mu->slots[i].voice_h = 0;
         mu->slots[i].rem_sec = 0.0f;
@@ -455,14 +481,14 @@ void music_reset_run(pp_music_t *mu, aot_mixer_t *mixer)
     mu->last_pitch_deg = 0;
 }
 
-//# Stop all voices and free all fixed PCM chop buffers & PSX reverb state (strict 0 PMM leaks).
+//# Stop all voices immediately and free all fixed PCM chop buffers & PSX reverb state (strict 0 PMM/voice leaks).
 void music_shutdown(pp_music_t *mu, aot_mixer_t *mixer)
 {
     if (!mu)
     {
         return;
     }
-    music_stop_all(mu, mixer);
+    music_stop_all(mu, mixer, true);
     _mus_free_reverb(mu);
     for (u32 i = 0; i < PP_MUS_SLOTS; i++)
     {
@@ -1111,6 +1137,7 @@ bool _mus_fire_chop_ex(pp_music_t *mu, aot_mixer_t *mixer, aot_sound_t *src,
     pp_mus_slot_t *sl = &mu->slots[idx];
     if (sl->voice_h != 0)
     {
+        /* Stop immediately before overwriting sl->snd.pcm/frames/channels so mixer never reads mutated PCM */
         mixer_stop(mixer, sl->voice_h);
         sl->voice_h = 0;
     }
@@ -1643,6 +1670,10 @@ void music_update(pp_music_t *mu, aot_mixer_t *mixer, asset_mgr_t *am,
     }
 
     mu->time_accum = mu->time_accum + dt;
+    if (mu->duck_timer > 0.0f)
+    {
+        mu->duck_timer = max_f32(0.0f, mu->duck_timer - dt);
+    }
 
     /* 1. Update Dream Wear curve & Uncanny Tide */
     _mus_update_wear(mu, mood, breach, dt);
@@ -1718,6 +1749,10 @@ void music_update(pp_music_t *mu, aot_mixer_t *mixer, asset_mgr_t *am,
         sag = -sea::rng_range_f32(&mu->rng, 0.003f, 0.006f + wear * 0.011f);
     }
     f32 base_gain = (audio_mode == PP_AUDIO_DREAMY) ? 0.42f : (breach ? 0.50f : 0.35f);
+    if (mu->duck_timer > 0.0f)
+    {
+        base_gain = base_gain * 0.25f;
+    }
     bool allow_stutter = (wear > 0.42f) && ((sea::rng_u32(&mu->rng) % 100) < (u32)((wear - 0.35f) * 18.0f));
     bool allow_bits    = (wear > 0.58f) && ((sea::rng_u32(&mu->rng) % 100) < (u32)((wear - 0.50f) * 20.0f));
 

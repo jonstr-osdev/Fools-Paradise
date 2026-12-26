@@ -58,12 +58,16 @@ struct chunk_delta_store_t {
     chunk_delta_t *items;
     u32            count;
     u32            cap;
+    u32           *ht_slots; /* 0 = empty, 0xFFFFFFFF = tombstone, else item_index + 1 */
+    u32            ht_cap;
+    u32            ht_used;  /* live + tombstone entries in ht_slots */
 };
 
 struct chunk_mgr_t {
     f32                 chunk_size;
     i32                 radius;
     u32                 max_loads_per_frame;
+    u32                 max_unloads_per_frame; /* 0 = unlimited (default); >0 spreads chunk unloads across frames */
     chunk_slot_t       *slots;
     u32                 slot_cap;
     u32                 active_count;
@@ -88,7 +92,100 @@ struct chunk_event_t {
     i32           cz;
 };
 
-/* ---- Generic Persistent Chunk Delta Store ---- */
+/* ---- Generic Persistent Chunk Delta Store (O(1) Hash-Indexed) ---- */
+
+u64 _delta_hash_key(i32 cx, i32 cz, u32 local_id, u32 key)
+{
+    u64 h = ((u64)(u32)cx * 0x9E3779B97F4A7C15)
+          ^ ((u64)(u32)cz * 0xBF58476D1CE4E5B9)
+          ^ ((u64)local_id * 0x94D049BB133111EB)
+          ^ ((u64)key * 0xD6E8FEB86659FD93);
+    h = h ^ (h >> 30);
+    h = h * 0xBF58476D1CE4E5B9;
+    h = h ^ (h >> 27);
+    return h;
+}
+
+bool _delta_ht_rehash(chunk_delta_store_t *ds, u32 min_cap)
+{
+    if (!ds)
+    {
+        return false;
+    }
+    u32 ncap = 128;
+    while (ncap < min_cap)
+    {
+        ncap = ncap * 2;
+    }
+    u32 *nt = (u32 *)c::calloc((u64)ncap, 4);
+    if (!nt)
+    {
+        return false;
+    }
+    u32 mask = ncap - 1;
+    for (u32 i = 0; i < ds->count; i++)
+    {
+        chunk_delta_t *d = &ds->items[i];
+        u32 slot = (u32)_delta_hash_key(d->cx, d->cz, d->local_id, d->key) & mask;
+        while (nt[slot] != 0)
+        {
+            slot = (slot + 1) & mask;
+        }
+        nt[slot] = i + 1;
+    }
+    if (ds->ht_slots)
+    {
+        c::free((u8 *)ds->ht_slots);
+    }
+    ds->ht_slots = nt;
+    ds->ht_cap   = ncap;
+    ds->ht_used  = ds->count;
+    return true;
+}
+
+i32 _delta_ht_find(chunk_delta_store_t *ds, i32 cx, i32 cz, u32 local_id, u32 key)
+{
+    if (!ds || !ds->items || ds->count == 0)
+    {
+        return -1;
+    }
+    if (ds->ht_slots && ds->ht_cap > 0)
+    {
+        u32 mask = ds->ht_cap - 1;
+        u32 slot = (u32)_delta_hash_key(cx, cz, local_id, key) & mask;
+        for (u32 probe = 0; probe < ds->ht_cap; probe++)
+        {
+            u32 v = ds->ht_slots[slot];
+            if (v == 0)
+            {
+                return -1;
+            }
+            if (v != 0xFFFFFFFF)
+            {
+                u32 idx = v - 1;
+                if (idx < ds->count)
+                {
+                    chunk_delta_t *d = &ds->items[idx];
+                    if (d->cx == cx && d->cz == cz && d->local_id == local_id && d->key == key)
+                    {
+                        return (i32)idx;
+                    }
+                }
+            }
+            slot = (slot + 1) & mask;
+        }
+        return -1;
+    }
+    for (u32 i = 0; i < ds->count; i++)
+    {
+        chunk_delta_t *d = &ds->items[i];
+        if (d->cx == cx && d->cz == cz && d->local_id == local_id && d->key == key)
+        {
+            return (i32)i;
+        }
+    }
+    return -1;
+}
 
 //# Initialize an empty chunk delta store.
 void delta_store_init(chunk_delta_store_t *ds)
@@ -111,6 +208,10 @@ void delta_store_shutdown(chunk_delta_store_t *ds)
     {
         c::free((u8 *)ds->items);
     }
+    if (ds->ht_slots)
+    {
+        c::free((u8 *)ds->ht_slots);
+    }
     c::memset((u8 *)ds, 0, sizeof(chunk_delta_store_t));
 }
 
@@ -119,7 +220,12 @@ void delta_store_clear(chunk_delta_store_t *ds)
 {
     if (ds)
     {
-        ds->count = 0;
+        ds->count   = 0;
+        ds->ht_used = 0;
+        if (ds->ht_slots && ds->ht_cap > 0)
+        {
+            c::memset((u8 *)ds->ht_slots, 0, (u64)ds->ht_cap * 4);
+        }
     }
 }
 
@@ -131,16 +237,14 @@ bool delta_store_set(chunk_delta_store_t *ds, i32 cx, i32 cz, u32 local_id, u32 
     {
         return false;
     }
-    for (u32 i = 0; i < ds->count; i++)
+    i32 existing = _delta_ht_find(ds, cx, cz, local_id, key);
+    if (existing >= 0)
     {
-        chunk_delta_t *d = &ds->items[i];
-        if (d->cx == cx && d->cz == cz && d->local_id == local_id && d->key == key)
-        {
-            d->val_i = val_i;
-            d->val_f = val_f;
-            d->flags = flags;
-            return true;
-        }
+        chunk_delta_t *d = &ds->items[existing];
+        d->val_i = val_i;
+        d->val_f = val_f;
+        d->flags = flags;
+        return true;
     }
 
     if (ds->count >= ds->cap)
@@ -155,7 +259,8 @@ bool delta_store_set(chunk_delta_store_t *ds, i32 cx, i32 cz, u32 local_id, u32 
         ds->cap   = ncap;
     }
 
-    chunk_delta_t *nd = &ds->items[ds->count];
+    u32 new_idx = ds->count;
+    chunk_delta_t *nd = &ds->items[new_idx];
     nd->cx       = cx;
     nd->cz       = cz;
     nd->local_id = local_id;
@@ -164,49 +269,100 @@ bool delta_store_set(chunk_delta_store_t *ds, i32 cx, i32 cz, u32 local_id, u32 
     nd->val_f    = val_f;
     nd->flags    = flags;
     ds->count++;
+
+    if (!ds->ht_slots || (ds->ht_used + 1) * 2 >= ds->ht_cap)
+    {
+        _delta_ht_rehash(ds, (ds->count + 1) * 2);
+    }
+    else
+    {
+        u32 mask = ds->ht_cap - 1;
+        u32 slot = (u32)_delta_hash_key(cx, cz, local_id, key) & mask;
+        i32 first_tomb = -1;
+        while (ds->ht_slots[slot] != 0)
+        {
+            if (ds->ht_slots[slot] == 0xFFFFFFFF && first_tomb < 0)
+            {
+                first_tomb = (i32)slot;
+            }
+            slot = (slot + 1) & mask;
+        }
+        if (first_tomb >= 0)
+        {
+            ds->ht_slots[first_tomb] = new_idx + 1;
+        }
+        else
+        {
+            ds->ht_slots[slot] = new_idx + 1;
+            ds->ht_used++;
+        }
+    }
     return true;
 }
 
 //# Look up a persistent chunk delta for (cx, cz, local_id, key); returns true if found.
 bool delta_store_get(chunk_delta_store_t *ds, i32 cx, i32 cz, u32 local_id, u32 key, chunk_delta_t *out)
 {
-    if (!ds || !ds->items)
+    i32 idx = _delta_ht_find(ds, cx, cz, local_id, key);
+    if (idx < 0)
     {
         return false;
     }
-    for (u32 i = 0; i < ds->count; i++)
+    if (out)
     {
-        chunk_delta_t *d = &ds->items[i];
-        if (d->cx == cx && d->cz == cz && d->local_id == local_id && d->key == key)
-        {
-            if (out)
-            {
-                *out = *d;
-            }
-            return true;
-        }
+        *out = ds->items[idx];
     }
-    return false;
+    return true;
 }
 
 //# Remove a stored delta entry if present.
 bool delta_store_remove(chunk_delta_store_t *ds, i32 cx, i32 cz, u32 local_id, u32 key)
 {
-    if (!ds || !ds->items)
+    i32 idx = _delta_ht_find(ds, cx, cz, local_id, key);
+    if (idx < 0)
     {
         return false;
     }
-    for (u32 i = 0; i < ds->count; i++)
+    u32 rm = (u32)idx;
+    u32 last = ds->count - 1;
+    if (ds->ht_slots && ds->ht_cap > 0)
     {
-        chunk_delta_t *d = &ds->items[i];
-        if (d->cx == cx && d->cz == cz && d->local_id == local_id && d->key == key)
+        u32 mask = ds->ht_cap - 1;
+        u32 slot = (u32)_delta_hash_key(cx, cz, local_id, key) & mask;
+        for (u32 probe = 0; probe < ds->ht_cap; probe++)
         {
-            ds->count--;
-            ds->items[i] = ds->items[ds->count];
-            return true;
+            u32 v = ds->ht_slots[slot];
+            if (v == 0) { break; }
+            if (v == rm + 1)
+            {
+                ds->ht_slots[slot] = 0xFFFFFFFF;
+                break;
+            }
+            slot = (slot + 1) & mask;
+        }
+        if (rm != last)
+        {
+            chunk_delta_t *mv = &ds->items[last];
+            u32 mslot = (u32)_delta_hash_key(mv->cx, mv->cz, mv->local_id, mv->key) & mask;
+            for (u32 probe = 0; probe < ds->ht_cap; probe++)
+            {
+                u32 v = ds->ht_slots[mslot];
+                if (v == 0) { break; }
+                if (v == last + 1)
+                {
+                    ds->ht_slots[mslot] = rm + 1;
+                    break;
+                }
+                mslot = (mslot + 1) & mask;
+            }
         }
     }
-    return false;
+    ds->count--;
+    if (rm != last)
+    {
+        ds->items[rm] = ds->items[last];
+    }
+    return true;
 }
 
 /* ---- Chunk Slot Entity Tracking ---- */
@@ -298,17 +454,18 @@ bool chunks_init(chunk_mgr_t *cm, f32 chunk_size = 32.0f, i32 radius = 2, u32 ma
     }
 
     u32 side = (u32)(radius * 2 + 1);
-    u32 cap  = side * side + 8;
+    u32 cap  = side * side + 16;
     cm->slots = (chunk_slot_t *)c::calloc((u64)cap, sizeof(chunk_slot_t));
     if (!cm->slots)
     {
         return false;
     }
 
-    cm->chunk_size          = chunk_size;
-    cm->radius              = radius;
-    cm->max_loads_per_frame = (max_loads_per_frame > 0) ? max_loads_per_frame : 4;
-    cm->slot_cap            = cap;
+    cm->chunk_size            = chunk_size;
+    cm->radius                = radius;
+    cm->max_loads_per_frame   = (max_loads_per_frame > 0) ? max_loads_per_frame : 4;
+    cm->max_unloads_per_frame = 0;
+    cm->slot_cap              = cap;
     delta_store_init(&cm->deltas);
     return true;
 }
@@ -581,44 +738,57 @@ u32 chunks_update(chunk_mgr_t *cm, world_t *w, vec3_f32_t focus_local_pos)
     cm->focus_cz  = fcz;
     cm->has_focus = true;
 
-    /* 1. Unload chunks outside [fcx-radius..fcx+radius] x [fcz-radius..fcz+radius] */
-    for (u32 i = 0; i < cm->slot_cap; i++)
+    /* 1. Unload chunks outside [fcx-radius..fcx+radius] x [fcz-radius..fcz+radius] (budgeted if max_unloads_per_frame > 0) */
+    u32 unload_limit = (cm->max_unloads_per_frame > 0) ? cm->max_unloads_per_frame : cm->slot_cap;
+    u32 unloaded = 0;
+    while (unloaded < unload_limit)
     {
-        chunk_slot_t *s = &cm->slots[i];
-        if (s->active == 0)
+        i32 best_i    = -1;
+        i32 best_dist = -1;
+        for (u32 i = 0; i < cm->slot_cap; i++)
         {
-            continue;
-        }
-        i32 dx = s->cx - fcx;
-        i32 dz = s->cz - fcz;
-        if (dx < 0)
-        {
-            dx = -dx;
-        }
-        if (dz < 0)
-        {
-            dz = -dz;
-        }
-        if (dx > cm->radius || dz > cm->radius)
-        {
-            if (cm->on_unload_fn)
+            chunk_slot_t *s = &cm->slots[i];
+            if (s->active == 0)
             {
-                chunk_event_t ev;
-                ev.mgr   = cm;
-                ev.slot  = s;
-                ev.world = w;
-                ev.cx    = s->cx;
-                ev.cz    = s->cz;
-                u8 *ufn  = cm->on_unload_fn;
-                ufn(cm->cb_ctx, &ev);
+                continue;
             }
-            chunk_despawn_entities(s, w);
-            s->active = 0;
-            if (cm->active_count > 0)
+            i32 dx = s->cx - fcx;
+            i32 dz = s->cz - fcz;
+            if (dx < 0) { dx = -dx; }
+            if (dz < 0) { dz = -dz; }
+            if (dx > cm->radius || dz > cm->radius)
             {
-                cm->active_count--;
+                i32 d2 = dx * dx + dz * dz;
+                if (d2 > best_dist)
+                {
+                    best_dist = d2;
+                    best_i    = (i32)i;
+                }
             }
         }
+        if (best_i < 0)
+        {
+            break;
+        }
+        chunk_slot_t *s = &cm->slots[best_i];
+        if (cm->on_unload_fn)
+        {
+            chunk_event_t ev;
+            ev.mgr   = cm;
+            ev.slot  = s;
+            ev.world = w;
+            ev.cx    = s->cx;
+            ev.cz    = s->cz;
+            u8 *ufn  = cm->on_unload_fn;
+            ufn(cm->cb_ctx, &ev);
+        }
+        chunk_despawn_entities(s, w);
+        s->active = 0;
+        if (cm->active_count > 0)
+        {
+            cm->active_count--;
+        }
+        unloaded++;
     }
 
     /* 2. Load missing chunks inside ring (nearest-ring-first up to max_loads_per_frame) */

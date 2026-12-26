@@ -402,7 +402,7 @@ bool _water_table_matches_biome(water_sys_t *ws, biome_world_t *bw, f32 wx, f32 
     {
         return true;
     }
-    if (bs.blend_t > 0.12f)
+    if (bs.blend_t > 0.25f)
     {
         u32 sbit = (u32)1 << (bs.secondary_id & 31);
         if ((ws->table_biome_mask & sbit) != 0)
@@ -583,6 +583,7 @@ mesh_t *water_build_chunk_mesh(water_sys_t *ws, terrain_t *ter, i32 cx, i32 cz,
 
     /* Fast skip if table is disabled and no local volume overlaps this chunk AABB */
     bool any_local = false;
+    f32  max_surf  = (ws->table_enabled != 0) ? ws->table_y : -1.0e9f;
     if (ws->volume_count > 0)
     {
         f32 wx1 = wx0 + csz;
@@ -595,7 +596,10 @@ mesh_t *water_build_chunk_mesh(water_sys_t *ws, terrain_t *ter, i32 cx, i32 cz,
                 v->max_z >= wz0 && v->min_z <= wz1)
             {
                 any_local = true;
-                break;
+                if (v->surface_y > max_surf)
+                {
+                    max_surf = v->surface_y;
+                }
             }
         }
     }
@@ -604,25 +608,51 @@ mesh_t *water_build_chunk_mesh(water_sys_t *ws, terrain_t *ter, i32 cx, i32 cz,
         return (mesh_t *)(0);
     }
 
+    /* Fast path: reuse cached chunk heightfield from biomes_build_chunk_mesh + instant dry-chunk skip! */
     i32 row_w = grid_res + 1;
-    f32 *heights = (f32 *)c::malloc((u64)(row_w * row_w) * 4);
-    if (!heights)
+    f32 *heights = (f32 *)(0);
+    bool owns_heights = false;
+    if (use_bw && use_bw->cache_valid != 0 &&
+        use_bw->cache_cx == cx && use_bw->cache_cz == cz && use_bw->cache_res == grid_res)
     {
-        return (mesh_t *)(0);
-    }
-
-    for (i32 gz = 0; gz <= grid_res; gz++)
-    {
-        f32 wz = wz0 + (f32)gz * step;
-        for (i32 gx = 0; gx <= grid_res; gx++)
+        if (use_bw->cache_min_h >= max_surf - 0.01f)
         {
-            f32 wx = wx0 + (f32)gx * step;
-            heights[gz * row_w + gx] = terrain_height_at(ter, wx, wz);
+            return (mesh_t *)(0);
+        }
+        heights = &use_bw->cache_heights[0];
+    }
+    else
+    {
+        heights = (f32 *)c::malloc((u64)(row_w * row_w) * 4);
+        if (!heights)
+        {
+            return (mesh_t *)(0);
+        }
+        owns_heights = true;
+        f32 min_h = 1.0e9f;
+        for (i32 gz = 0; gz <= grid_res; gz++)
+        {
+            f32 wz = wz0 + (f32)gz * step;
+            for (i32 gx = 0; gx <= grid_res; gx++)
+            {
+                f32 wx = wx0 + (f32)gx * step;
+                f32 hv = terrain_height_at(ter, wx, wz);
+                heights[gz * row_w + gx] = hv;
+                if (hv < min_h)
+                {
+                    min_h = hv;
+                }
+            }
+        }
+        if (min_h >= max_surf - 0.01f)
+        {
+            c::free((u8 *)heights);
+            return (mesh_t *)(0);
         }
     }
 
-    /* Pass 1: count submerged cells so completely dry chunks allocate ZERO mesh memory */
-    u32 wet_cells = 0;
+    /* Pass 1: count genuinely submerged triangles so dry banks & biome edges emit ZERO floating water quads */
+    u32 wet_tris = 0;
     for (i32 gz = 0; gz < grid_res; gz++)
     {
         f32 cwz = wz0 + ((f32)gz + 0.5f) * step;
@@ -662,28 +692,41 @@ mesh_t *water_build_chunk_mesh(water_sys_t *ws, terrain_t *ter, i32 cx, i32 cz,
             f32 h10 = heights[gz * row_w + (gx + 1)];
             f32 h01 = heights[(gz + 1) * row_w + gx];
             f32 h11 = heights[(gz + 1) * row_w + (gx + 1)];
-            f32 hmin = min_f32(min_f32(h00, h10), min_f32(h01, h11));
-            if (hmin < surf_y + 0.08f)
+            f32 min_a = min_f32(h01, min_f32(h11, h10));
+            f32 avg_a = (h01 + h11 + h10) * 0.3333333f;
+            if (min_a < surf_y - 0.01f && avg_a < surf_y + 0.35f)
             {
-                wet_cells++;
+                wet_tris++;
+            }
+            f32 min_b = min_f32(h01, min_f32(h10, h00));
+            f32 avg_b = (h01 + h10 + h00) * 0.3333333f;
+            if (min_b < surf_y - 0.01f && avg_b < surf_y + 0.35f)
+            {
+                wet_tris++;
             }
         }
     }
 
-    if (wet_cells == 0)
+    if (wet_tris == 0)
     {
-        c::free((u8 *)heights);
+        if (owns_heights)
+        {
+            c::free((u8 *)heights);
+        }
         return (mesh_t *)(0);
     }
 
-    mesh_t *m = mesh_new(wet_cells * 2);
+    mesh_t *m = mesh_new(wet_tris);
     if (!m)
     {
-        c::free((u8 *)heights);
+        if (owns_heights)
+        {
+            c::free((u8 *)heights);
+        }
         return (mesh_t *)(0);
     }
 
-    /* Pass 2: emit continuous-UV, depth-graded triangles for submerged cells */
+    /* Pass 2: emit continuous-UV, depth-graded triangles for submerged cells (clipped per triangle) */
     for (i32 gz = 0; gz < grid_res; gz++)
     {
         f32 lz0 = (f32)gz * step;
@@ -748,35 +791,101 @@ mesh_t *water_build_chunk_mesh(water_sys_t *ws, terrain_t *ter, i32 cx, i32 cz,
             f32 h10 = heights[gz * row_w + (gx + 1)];
             f32 h01 = heights[(gz + 1) * row_w + gx];
             f32 h11 = heights[(gz + 1) * row_w + (gx + 1)];
-            f32 hmin = min_f32(min_f32(h00, h10), min_f32(h01, h11));
-            if (hmin >= surf_y + 0.08f)
-            {
-                continue;
-            }
 
             vec3_f32_t p00 = vec3_f32(lx0, surf_y, lz0);
             vec3_f32_t p10 = vec3_f32(lx1, surf_y, lz0);
             vec3_f32_t p01 = vec3_f32(lx0, surf_y, lz1);
             vec3_f32_t p11 = vec3_f32(lx1, surf_y, lz1);
 
-            /* Depth-graded per-triangle 0xAARRGGBB color (foam near bank, deep tint in channel) */
-            f32 d_a = max_f32(0.0f, surf_y - (h01 + h11 + h10) * 0.3333333f);
-            f32 d_b = max_f32(0.0f, surf_y - (h01 + h10 + h00) * 0.3333333f);
-            u32 col_a = _water_depth_color(d_a, shallow_col, deep_col, foam_col, op_min, op_max);
-            u32 col_b = _water_depth_color(d_b, shallow_col, deep_col, foam_col, op_min, op_max);
+            f32 min_a = min_f32(h01, min_f32(h11, h10));
+            f32 avg_a = (h01 + h11 + h10) * 0.3333333f;
+            if (min_a < surf_y - 0.01f && avg_a < surf_y + 0.35f)
+            {
+                f32 d_a   = max_f32(0.0f, surf_y - avg_a);
+                u32 col_a = _water_depth_color(d_a, shallow_col, deep_col, foam_col, op_min, op_max);
+                mesh_push_tri_col(m, p01, p11, p10, vec2_f32(u0, v1), vec2_f32(u1, v1), vec2_f32(u1, v0), col_a);
+            }
 
-            mesh_push_tri_col(m, p01, p11, p10, vec2_f32(u0, v1), vec2_f32(u1, v1), vec2_f32(u1, v0), col_a);
-            mesh_push_tri_col(m, p01, p10, p00, vec2_f32(u0, v1), vec2_f32(u1, v0), vec2_f32(u0, v0), col_b);
+            f32 min_b = min_f32(h01, min_f32(h10, h00));
+            f32 avg_b = (h01 + h10 + h00) * 0.3333333f;
+            if (min_b < surf_y - 0.01f && avg_b < surf_y + 0.35f)
+            {
+                f32 d_b   = max_f32(0.0f, surf_y - avg_b);
+                u32 col_b = _water_depth_color(d_b, shallow_col, deep_col, foam_col, op_min, op_max);
+                mesh_push_tri_col(m, p01, p10, p00, vec2_f32(u0, v1), vec2_f32(u1, v0), vec2_f32(u0, v0), col_b);
+            }
         }
     }
 
-    c::free((u8 *)heights);
+    if (owns_heights)
+    {
+        c::free((u8 *)heights);
+    }
     mesh_ensure_ext(m);
     return m;
 }
 
-//# Apply lightweight, zero-alloc shoreline-damped sine ripples in-place to a chunk water mesh.
-//# Triangles with low shoreline alpha (<= shallow_thresh) stay pinned to base_y so edges never tear.
+u32 _water_vkey(f32 x, f32 z)
+{
+    u32 ix = (u32)((i32)floor_f32(x * 16.0f + 0.5f) + 32768) & 0xFFFF;
+    u32 iz = (u32)((i32)floor_f32(z * 16.0f + 0.5f) + 32768) & 0xFFFF;
+    u32 k  = (ix << 16) | iz;
+    return (k == 0) ? 1 : k;
+}
+
+u32 _water_vslot(u32 k)
+{
+    u32 h = k ^ (k >> 16);
+    h = h * 2246822519;
+    h = h ^ (h >> 13);
+    return h & 511;
+}
+
+void _water_vdamp_min(u32 *vkeys, f32 *vdamp, f32 x, f32 z, f32 d)
+{
+    u32 k = _water_vkey(x, z);
+    u32 s = _water_vslot(k);
+    for (u32 step = 0; step < 32; step++)
+    {
+        u32 idx = (s + step) & 511;
+        if (vkeys[idx] == 0)
+        {
+            vkeys[idx] = k;
+            vdamp[idx] = d;
+            return;
+        }
+        if (vkeys[idx] == k)
+        {
+            if (d < vdamp[idx])
+            {
+                vdamp[idx] = d;
+            }
+            return;
+        }
+    }
+}
+
+f32 _water_vdamp_get(u32 *vkeys, f32 *vdamp, f32 x, f32 z, f32 fallback)
+{
+    u32 k = _water_vkey(x, z);
+    u32 s = _water_vslot(k);
+    for (u32 step = 0; step < 32; step++)
+    {
+        u32 idx = (s + step) & 511;
+        if (vkeys[idx] == k)
+        {
+            return vdamp[idx];
+        }
+        if (vkeys[idx] == 0)
+        {
+            break;
+        }
+    }
+    return fallback;
+}
+
+//# Apply lightweight, zero-alloc, crack-free shoreline-damped sine ripples in-place to a chunk water mesh.
+//# Shared vertices across adjacent triangles use the exact minimum damping of incident triangles so edges NEVER tear!
 void water_animate_mesh(mesh_t *m, f32 base_y, f32 wx0, f32 wz0, f32 time_s, f32 amp, f32 freq)
 {
     if (!m || !m->tris || m->tri_count == 0 || amp <= 0.0001f)
@@ -784,18 +893,36 @@ void water_animate_mesh(mesh_t *m, f32 base_y, f32 wx0, f32 wz0, f32 time_s, f32
         return;
     }
 
-    f32 k1 = freq * 0.55f;
-    f32 k2 = freq * 0.38f;
+    f32 k1  = freq * 0.55f;
+    f32 k2  = freq * 0.38f;
     f32 ph1 = time_s * freq * 1.4f;
     f32 ph2 = time_s * freq * 0.95f;
     bool modified = false;
 
+    /* Pass 1: exact open-addressed per-vertex minimum damping (0 collisions, 0 heap allocs) */
+    u32 vkeys[512];
+    f32 vdamp[512];
+    c::memset((u8 *)&vkeys[0], 0, 512 * 4);
     for (u32 i = 0; i < m->tri_count; i++)
     {
         tri_t *tr = &m->tris[i];
         u32 a8 = (tr->color >> 24) & 0xFF;
-        f32 damp = clamp_f32(((f32)a8 - 134.0f) / 64.0f, 0.0f, 1.0f);
-        if (damp <= 0.001f)
+        f32 d  = clamp_f32(((f32)a8 - 134.0f) / 64.0f, 0.0f, 1.0f);
+        _water_vdamp_min(&vkeys[0], &vdamp[0], tr->p0.x, tr->p0.z, d);
+        _water_vdamp_min(&vkeys[0], &vdamp[0], tr->p1.x, tr->p1.z, d);
+        _water_vdamp_min(&vkeys[0], &vdamp[0], tr->p2.x, tr->p2.z, d);
+    }
+
+    /* Pass 2: displace each vertex consistently with its exact shared vertex damping */
+    for (u32 i = 0; i < m->tri_count; i++)
+    {
+        tri_t *tr = &m->tris[i];
+        u32 a8 = (tr->color >> 24) & 0xFF;
+        f32 fb = clamp_f32(((f32)a8 - 134.0f) / 64.0f, 0.0f, 1.0f);
+        f32 d0 = _water_vdamp_get(&vkeys[0], &vdamp[0], tr->p0.x, tr->p0.z, fb);
+        f32 d1 = _water_vdamp_get(&vkeys[0], &vdamp[0], tr->p1.x, tr->p1.z, fb);
+        f32 d2 = _water_vdamp_get(&vkeys[0], &vdamp[0], tr->p2.x, tr->p2.z, fb);
+        if (d0 <= 0.001f && d1 <= 0.001f && d2 <= 0.001f)
         {
             tr->p0.y = base_y;
             tr->p1.y = base_y;
@@ -803,15 +930,13 @@ void water_animate_mesh(mesh_t *m, f32 base_y, f32 wx0, f32 wz0, f32 time_s, f32
             continue;
         }
 
-        f32 aeff = amp * damp;
-
         f32 x0 = wx0 + tr->p0.x; f32 z0 = wz0 + tr->p0.z;
         f32 x1 = wx0 + tr->p1.x; f32 z1 = wz0 + tr->p1.z;
         f32 x2 = wx0 + tr->p2.x; f32 z2 = wz0 + tr->p2.z;
 
-        f32 w0 = (sin_f32(x0 * k1 + ph1) * 0.6f + cos_f32(z0 * k2 - ph2) * 0.4f) * aeff;
-        f32 w1 = (sin_f32(x1 * k1 + ph1) * 0.6f + cos_f32(z1 * k2 - ph2) * 0.4f) * aeff;
-        f32 w2 = (sin_f32(x2 * k1 + ph1) * 0.6f + cos_f32(z2 * k2 - ph2) * 0.4f) * aeff;
+        f32 w0 = (sin_f32(x0 * k1 + ph1) * 0.6f + cos_f32(z0 * k2 - ph2) * 0.4f) * (amp * d0);
+        f32 w1 = (sin_f32(x1 * k1 + ph1) * 0.6f + cos_f32(z1 * k2 - ph2) * 0.4f) * (amp * d1);
+        f32 w2 = (sin_f32(x2 * k1 + ph1) * 0.6f + cos_f32(z2 * k2 - ph2) * 0.4f) * (amp * d2);
 
         tr->p0.y = base_y + w0;
         tr->p1.y = base_y + w1;
@@ -927,7 +1052,7 @@ u64 water_spawn_chunk(water_sys_t *ws, world_t *w, chunk_mgr_t *cm, chunk_slot_t
     f32 use_spec   = ws->table_specular;
     i32 use_vidx   = -1;
 
-    if (ws->table_enabled == 0 && ws->volume_count > 0)
+    if (ws->volume_count > 0)
     {
         for (i32 vi = 0; vi < SEA_WATER_MAX_VOLUMES; vi++)
         {
@@ -935,7 +1060,10 @@ u64 water_spawn_chunk(water_sys_t *ws, world_t *w, chunk_mgr_t *cm, chunk_slot_t
             if (v->active != 0 && v->max_x >= wx0 && v->min_x <= wx1 &&
                 v->max_z >= wz0 && v->min_z <= wz1)
             {
-                use_tex    = v->tex_h;
+                if (v->tex_h != 0)
+                {
+                    use_tex = v->tex_h;
+                }
                 use_base_y = v->surface_y;
                 use_su     = v->uv_scroll_u;
                 use_sv     = v->uv_scroll_v;
@@ -1033,7 +1161,7 @@ void water_update_time(water_sys_t *ws, world_t *w, f32 dt)
     }
     ws->time_s       = ws->time_s + dt;
     ws->wave_accum_s = ws->wave_accum_s + dt;
-    bool tick_waves  = (ws->wave_accum_s >= 0.05f);
+    bool tick_waves  = (ws->wave_accum_s >= 0.10f);
     if (tick_waves)
     {
         ws->wave_accum_s = 0.0f;

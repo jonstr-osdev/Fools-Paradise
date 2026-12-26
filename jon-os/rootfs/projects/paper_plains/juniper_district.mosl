@@ -33,11 +33,14 @@ struct pp_proc_inst_t
     u8                active;
     u8                tpl_lot;
     u8                pass_done;
-    u8                _pad;
+    u8                is_seabld;
+    u8                far_ready;
+    u8                _pad[3];
     u32               gen;
     pp4_lot_t         lot;
     sea::chunk_slot_t slot;
     u64               far_h;
+    u64               far_roof_h;
     f32               dist_sq;
     u64               live[PP_PROC_LIVE_CAP];
 };
@@ -49,6 +52,7 @@ struct pp_juniper_t
     bool              failed;
     f32               base_y;
     pp4_t             t;
+    pp4_seabld_cache_t seabld;
     sea::chunk_slot_t slots[PP4_STREET_LOTS];
     u64               far_h[PP4_STREET_LOTS];
     f32               distances[PP4_STREET_LOTS];
@@ -58,6 +62,8 @@ struct pp_juniper_t
     u64               pad_h;
     u64               apron_w_h;
     u64               apron_e_h;
+    u64               apron_n_h;
+    u64               apron_s_h;
     u32               nearest_lot;
     u32               active_lots;
     u32               proc_active;
@@ -73,24 +79,28 @@ void juniper_shutdown(pp_juniper_t *jd, pp_world_t *pw, sea::world_t *w);
 bool juniper_in_zone(vec3_f32_t gpos, f32 margin = 38.0f, sea::world_t *w_opt = (sea::world_t *)(0),
                      vec3_f32_t origin_off = vec3_f32(0.0f, 0.0f, 0.0f))
 {
-    if (w_opt && w_opt->comp_pool_ready[SEA_COMP_VOLUME] != 0)
+    if (w_opt && w_opt->comp_pool_ready[SEA_COMP_VOLUME] != 0 && w_opt->comp_owner_h[SEA_COMP_VOLUME])
     {
         f32 lx = gpos.x - origin_off.x;
         f32 lz = gpos.z - origin_off.z;
-        for (u32 i = 1; i < w_opt->ents.top; i++)
+        pool_t *vp = &w_opt->comp_pools[SEA_COMP_VOLUME];
+        u64 *owners = w_opt->comp_owner_h[SEA_COMP_VOLUME];
+        u32 ocap = w_opt->comp_owner_cap[SEA_COMP_VOLUME];
+        for (u32 ci = 1; ci < vp->top; ci++)
         {
-            if ((w_opt->ents.gen[i] & 1) == 0)
+            if ((vp->gen[ci] & 1) == 0 || ci >= ocap)
             {
                 continue;
             }
-            sea::entity_t *e = (sea::entity_t *)pool_at(&w_opt->ents, i);
-            if ((e->comp_mask & ((u32)1 << SEA_COMP_VOLUME)) == 0)
+            u64 eh = owners[ci];
+            if (eh == 0 || !pool_valid(&w_opt->ents, eh))
             {
                 continue;
             }
-            sea::vol_comp_t *vc = sea::world_get_volume(w_opt, ((u64)w_opt->ents.gen[i] << 32) | (u64)i);
+            sea::vol_comp_t *vc = (sea::vol_comp_t *)pool_at(vp, ci);
             if (vc && c::strcmp(&vc->tag[0], "east_juniper") == 0)
             {
+                sea::entity_t *e = (sea::entity_t *)pool_get(&w_opt->ents, eh);
                 f32 dx = abs_f32(lx - e->pos.x);
                 f32 dz = abs_f32(lz - e->pos.z);
                 return (dx <= (vc->half_extents.x + margin) && dz <= (vc->half_extents.z + margin));
@@ -135,28 +145,51 @@ bool juniper_ensure_records(pp_juniper_t *jd, pp_world_t *pw)
         jd->failed = true;
         return false;
     }
+    /* Diversify East Juniper Street storefronts & triple-clinic row (keeping variant_seed=0 for exact loot tests!) */
+    jd->t.lots[16].alt_colorway = 1;           /* quick_mart_brick */
+    jd->t.lots[17].alt_colorway = 1;           /* video_club_cream */
+    jd->t.lots[22].alt_colorway = 1;           /* depot_slate */
+    jd->t.lots[18].tint_col     = 0xFFFFFFFF;  /* Clinic A */
+    jd->t.lots[19].tint_col     = 0xFFFFF0E4;  /* Clinic B (warm cream tint) */
+    jd->t.lots[20].tint_col     = 0xFFE8EEF8;  /* Clinic C (cool slate tint) */
+    jd->t.lots[4].tint_col      = 0xFFFFF4E6;
+    jd->t.lots[9].tint_col      = 0xFFF2F6EE;
+    jd->t.lots[11].tint_col     = 0xFFF4EFF8;
     jd->records_loaded = true;
     return true;
 }
 
-//# Load or fetch cached distant street facade proxy GLB for template lot `tpl_lot`.
-u64 _ppj_get_facade(asset_mgr_t *am, u32 tpl_lot)
+//# Load or fetch cached distant street facade proxy GLB for template lot `tpl_lot` (honors alt colorways 34..36).
+u64 _ppj_get_facade(asset_mgr_t *am, u32 tpl_lot, u8 alt_colorway = 0, bool *out_loaded_disk = (bool *)(0))
 {
-    if (!am || tpl_lot >= PP4_LOTS)
+    if (out_loaded_disk) { *out_loaded_disk = false; }
+    if (!am)
+    {
+        return 0;
+    }
+    u32 fid = tpl_lot;
+    if (alt_colorway != 0)
+    {
+        if (tpl_lot == 13 || tpl_lot == 16)      { fid = 34; } /* quick_mart_brick */
+        else if (tpl_lot == 14 || tpl_lot == 17) { fid = 35; } /* video_club_cream */
+        else if (tpl_lot == 22)                  { fid = 36; } /* depot_slate */
+    }
+    if (fid >= 37)
     {
         return 0;
     }
     u8 fname[24];
-    c::snprintf(&fname[0], 24, "far%u", (u64)tpl_lot);
+    c::snprintf(&fname[0], 24, "far%u", (u64)fid);
     u64 fm = assets_id(am, &fname[0]);
     if (!fm)
     {
-        fm = pp4_facade(am, tpl_lot);
+        fm = pp4_facade(am, fid);
+        if (out_loaded_disk) { *out_loaded_disk = true; }
     }
     return fm;
 }
 
-//# Flush all live Juniper County AND procedural pp4 door states into pw->cm.deltas (call before saving).
+//# Flush all live Juniper County AND procedural pp4 / .seabld door states into pw->cm.deltas (call before saving).
 void juniper_flush_doors(pp_juniper_t *jd, pp_world_t *pw, sea::world_t *w)
 {
     if (!jd || !jd->records_loaded || !pw)
@@ -174,7 +207,14 @@ void juniper_flush_doors(pp_juniper_t *jd, pp_world_t *pw, sea::world_t *w)
     {
         if (jd->proc[pi].active != 0 && jd->proc[pi].pass_done >= 4)
         {
-            pp4_flush_lot_doors_ex(&jd->t, pw, w, &jd->proc[pi].lot, false);
+            if (jd->proc[pi].is_seabld != 0)
+            {
+                pp4_flush_seabld_doors(&jd->seabld, pw, w, &jd->proc[pi].lot, false);
+            }
+            else
+            {
+                pp4_flush_lot_doors_ex(&jd->t, pw, w, &jd->proc[pi].lot, false);
+            }
         }
     }
 }
@@ -231,12 +271,20 @@ bool juniper_ensure_mounted(pp_juniper_t *jd, pp_world_t *pw, sea::world_t *w, a
     {
         vec3_f32_t aw_g = vec3_f32(PP_JUNIPER_X - 79.0f, jd->base_y - 0.36f, PP_JUNIPER_Z);
         vec3_f32_t ae_g = vec3_f32(PP_JUNIPER_X + 79.0f, jd->base_y - 0.36f, PP_JUNIPER_Z);
+        vec3_f32_t an_g = vec3_f32(PP_JUNIPER_X, jd->base_y - 0.36f, PP_JUNIPER_Z - 48.0f);
+        vec3_f32_t as_g = vec3_f32(PP_JUNIPER_X, jd->base_y - 0.36f, PP_JUNIPER_Z + 48.0f);
         jd->apron_w_h = _ppw_box(w, (sea::chunk_slot_t *)(0), pw->assets->m_cube, pw->assets->t_asphalt,
                                  sea::chunks_global_to_local(&pw->cm, aw_g),
-                                 vec3_f32(6.5f, 0.44f, 12.0f), 0xFF606670, true, false);
+                                 vec3_f32(6.5f, 0.44f, 16.0f), 0xFF606670, true, false);
         jd->apron_e_h = _ppw_box(w, (sea::chunk_slot_t *)(0), pw->assets->m_cube, pw->assets->t_asphalt,
                                  sea::chunks_global_to_local(&pw->cm, ae_g),
-                                 vec3_f32(6.5f, 0.44f, 12.0f), 0xFF606670, true, false);
+                                 vec3_f32(6.5f, 0.44f, 16.0f), 0xFF606670, true, false);
+        jd->apron_n_h = _ppw_box(w, (sea::chunk_slot_t *)(0), pw->assets->m_cube, pw->assets->t_concrete,
+                                 sea::chunks_global_to_local(&pw->cm, an_g),
+                                 vec3_f32(28.0f, 0.44f, 6.0f), 0xFFB8B4A8, true, false);
+        jd->apron_s_h = _ppw_box(w, (sea::chunk_slot_t *)(0), pw->assets->m_cube, pw->assets->t_concrete,
+                                 sea::chunks_global_to_local(&pw->cm, as_g),
+                                 vec3_f32(28.0f, 0.44f, 6.0f), 0xFFB8B4A8, true, false);
     }
 
     /* Initialize lot slots immediately; street GLBs & distant facades stream incrementally
@@ -255,6 +303,25 @@ bool juniper_ensure_mounted(pp_juniper_t *jd, pp_world_t *pw, sea::world_t *w, a
     return true;
 }
 
+void _ppj_release_proc_detail(pp_juniper_t *jd, pp_world_t *pw, sea::world_t *w, pp_proc_inst_t *inst)
+{
+    if (!jd || !pw || !w || !inst)
+    {
+        return;
+    }
+    if (inst->is_seabld != 0)
+    {
+        pp4_flush_seabld_doors(&jd->seabld, pw, w, &inst->lot, true);
+        sea::chunk_despawn_entities(&inst->slot, w);
+        inst->slot.active = 0;
+    }
+    else if (jd->t.records)
+    {
+        pp4_release_lot_ex(&jd->t, pw, w, &inst->slot, &inst->lot, &inst->live[0], PP_PROC_LIVE_CAP);
+    }
+    inst->pass_done = 0;
+}
+
 void _ppj_despawn_proc_inst(pp_juniper_t *jd, pp_world_t *pw, sea::world_t *w, u32 pi)
 {
     pp_proc_inst_t *inst = &jd->proc[pi];
@@ -262,13 +329,17 @@ void _ppj_despawn_proc_inst(pp_juniper_t *jd, pp_world_t *pw, sea::world_t *w, u
     {
         return;
     }
-    if (pw && w && jd->t.records)
+    if (pw && w)
     {
-        pp4_release_lot_ex(&jd->t, pw, w, &inst->slot, &inst->lot, &inst->live[0], PP_PROC_LIVE_CAP);
+        _ppj_release_proc_detail(jd, pw, w, inst);
     }
     if (w && inst->far_h != 0 && sea::entity_valid(w, inst->far_h))
     {
         sea::despawn(w, inst->far_h);
+    }
+    if (w && inst->far_roof_h != 0 && sea::entity_valid(w, inst->far_roof_h))
+    {
+        sea::despawn(w, inst->far_roof_h);
     }
     if (inst->slot.ents)
     {
@@ -276,10 +347,12 @@ void _ppj_despawn_proc_inst(pp_juniper_t *jd, pp_world_t *pw, sea::world_t *w, u
         inst->slot.ents    = (u64 *)(0);
         inst->slot.ent_cap = 0;
     }
-    inst->far_h     = 0;
-    inst->pass_done = 0;
-    inst->active    = 0;
-    inst->gen       = 0;
+    inst->far_h      = 0;
+    inst->far_roof_h = 0;
+    inst->far_ready  = 0;
+    inst->pass_done  = 0;
+    inst->active     = 0;
+    inst->gen        = 0;
 }
 
 bool _ppj_evict_farthest(pp_juniper_t *jd, pp_world_t *pw, sea::world_t *w, vec3_f32_t gpos,
@@ -342,8 +415,7 @@ bool _ppj_evict_farthest(pp_juniper_t *jd, pp_world_t *pw, sea::world_t *w, vec3
     if (best_is_proc)
     {
         pp_proc_inst_t *ev = &jd->proc[best_idx];
-        pp4_release_lot_ex(&jd->t, pw, w, &ev->slot, &ev->lot, &ev->live[0], PP_PROC_LIVE_CAP);
-        ev->pass_done = 0;
+        _ppj_release_proc_detail(jd, pw, w, ev);
     }
     else
     {
@@ -353,9 +425,33 @@ bool _ppj_evict_farthest(pp_juniper_t *jd, pp_world_t *pw, sea::world_t *w, vec3
     return true;
 }
 
+//# Check whether distant facade proxy for template lot `tpl_lot` is already cached in asset_mgr_t (0 disk I/O).
+bool _ppj_facade_is_cached(asset_mgr_t *am, u32 tpl_lot, u8 alt_colorway = 0)
+{
+    if (!am)
+    {
+        return true;
+    }
+    u32 fid = tpl_lot;
+    if (alt_colorway != 0)
+    {
+        if (tpl_lot == 13 || tpl_lot == 16)      { fid = 34; }
+        else if (tpl_lot == 14 || tpl_lot == 17) { fid = 35; }
+        else if (tpl_lot == 22)                  { fid = 36; }
+    }
+    if (fid >= 37)
+    {
+        return true;
+    }
+    u8 fname[24];
+    c::snprintf(&fname[0], 24, "far%u", (u64)fid);
+    return (assets_id(am, &fname[0]) != 0);
+}
+
 //# Synchronize chunk-seeded procedural pp4 buildings (Suburbia, Strip Mall & Plains) with pw->proc_plots[].
 bool _ppj_sync_proc_plots(pp_juniper_t *jd, pp_world_t *pw, sea::world_t *w, asset_mgr_t *am,
-                          vec3_f32_t gpos, u32 *io_budget, bool *io_phys_dirty, u32 max_disk_loads = 0)
+                          vec3_f32_t gpos, u32 *io_budget, bool *io_phys_dirty,
+                          bool live_budget, u32 *io_disk_rem, u64 frame_t0)
 {
     bool any_plots = false;
     for (u32 pi = 0; pi < PP_MAX_PROC_PLOTS; pi++)
@@ -389,34 +485,113 @@ bool _ppj_sync_proc_plots(pp_juniper_t *jd, pp_world_t *pw, sea::world_t *w, ass
         }
         if (inst->active == 0)
         {
-            if (!juniper_ensure_records(jd, pw))
+            if (src->is_seabld == 0 && !juniper_ensure_records(jd, pw))
             {
                 return false;
             }
-            u32 tpl = (u32)src->tpl_lot;
-            if (tpl >= PP4_LOTS)
-            {
-                tpl = 0;
-            }
             c::memset((u8 *)inst, 0, sizeof(pp_proc_inst_t));
             inst->active    = 1;
-            inst->tpl_lot   = (u8)tpl;
+            inst->is_seabld = src->is_seabld;
             inst->gen       = src->gen;
-            inst->lot       = jd->t.lots[tpl];
-            inst->lot.cx    = src->cx;
-            inst->lot.cz    = src->cz;
-            inst->lot.q     = (u32)src->q;
-            inst->lot.origin = src->origin;
-            inst->slot.cx   = src->cx;
-            inst->slot.cz   = src->cz;
-
-            u64 fm = _ppj_get_facade(am, tpl);
-            if (fm != 0)
+            if (src->is_seabld != 0)
             {
-                vec3_f32_t floc = sea::chunks_global_to_local(&pw->cm, inst->lot.origin);
-                inst->far_h = sea::spawn_asset(w, fm, 0, floc,
-                                               vec3_f32(0.0f, (f32)inst->lot.q * HALF_PI_F32, 0.0f),
-                                               vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+                u32 sidx = (u32)src->tpl_lot % PP4_SEABLD_COUNT;
+                inst->tpl_lot          = (u8)sidx;
+                inst->lot.cx           = src->cx;
+                inst->lot.cz           = src->cz;
+                inst->lot.q            = (u32)(src->q & 3);
+                inst->lot.z_min        = src->z_min;
+                inst->lot.has_stairs   = (sidx == 2 || sidx == 3) ? 1 : 0;
+                inst->lot.door_count   = 6;
+                inst->lot.origin       = src->origin;
+                inst->lot.variant_seed = src->variant_seed;
+                inst->lot.tint_col     = (src->tint_col != 0) ? src->tint_col : 0xFFFFFFFF;
+                inst->lot.alt_colorway = src->alt_colorway;
+                inst->lot.ransacked    = src->ransacked;
+                inst->lot.is_seabld    = 1;
+                inst->lot.seabld_idx   = (u8)sidx;
+            }
+            else
+            {
+                u32 tpl = (u32)src->tpl_lot;
+                if (tpl >= PP4_LOTS)
+                {
+                    tpl = 0;
+                }
+                inst->tpl_lot          = (u8)tpl;
+                inst->lot              = jd->t.lots[tpl];
+                inst->lot.cx           = src->cx;
+                inst->lot.cz           = src->cz;
+                inst->lot.q            = (u32)(src->q & 3);
+                inst->lot.origin       = src->origin;
+                inst->lot.variant_seed = src->variant_seed;
+                inst->lot.tint_col     = (src->tint_col != 0) ? src->tint_col : 0xFFFFFFFF;
+                inst->lot.alt_colorway = src->alt_colorway;
+                inst->lot.ransacked    = src->ransacked;
+                inst->lot.is_seabld    = 0;
+            }
+            inst->slot.cx = src->cx;
+            inst->slot.cz = src->cz;
+        }
+        /* Budgeted distant facade proxy mounting sharing the frame disk-op + 4 ms time budget */
+        if (inst->active != 0 && inst->far_ready == 0)
+        {
+            vec3_f32_t floc = sea::chunks_global_to_local(&pw->cm, inst->lot.origin);
+            f32 fyaw        = (f32)(inst->lot.q & 3) * HALF_PI_F32;
+            u32 ftint       = (inst->lot.tint_col != 0) ? inst->lot.tint_col : 0xFFFFFFFF;
+            if (inst->is_seabld != 0)
+            {
+                u32 si = inst->lot.seabld_idx;
+                bool cached_sb = (si < PP4_SEABLD_COUNT && jd->seabld.loaded[si] != 0);
+                bool can_io    = !live_budget || cached_sb ||
+                                 (*io_disk_rem > 0 && (c::pit_timestamp_us() - frame_t0) < 4000);
+                if (can_io)
+                {
+                    if (pp4_seabld_ensure(&jd->seabld, am, inst->lot.seabld_idx))
+                    {
+                        sea::bld_layout_t *sL = (sea::bld_layout_t *)jd->seabld.layouts[si];
+                        if (sL)
+                        {
+                            inst->lot.door_count = sL->door_count;
+                        }
+                        inst->far_h = sea::spawn_asset(w, jd->seabld.shell_mh[si], jd->seabld.atlas_th[si],
+                                                       floc, vec3_f32(0.0f, fyaw, 0.0f),
+                                                       vec3_f32(1.0f, 1.0f, 1.0f), ftint);
+                        if (jd->seabld.roof_mh[si] != 0)
+                        {
+                            inst->far_roof_h = sea::spawn_asset(w, jd->seabld.roof_mh[si], jd->seabld.atlas_th[si],
+                                                                floc, vec3_f32(0.0f, fyaw, 0.0f),
+                                                                vec3_f32(1.0f, 1.0f, 1.0f), ftint);
+                        }
+                        if (!cached_sb && *io_disk_rem > 0)
+                        {
+                            *io_disk_rem = *io_disk_rem - 1;
+                        }
+                    }
+                    inst->far_ready = 1;
+                }
+            }
+            else
+            {
+                bool cached_far = _ppj_facade_is_cached(am, inst->tpl_lot, inst->lot.alt_colorway);
+                bool can_io     = !live_budget || cached_far ||
+                                  (*io_disk_rem > 0 && (c::pit_timestamp_us() - frame_t0) < 4000);
+                if (can_io)
+                {
+                    bool did_disk = false;
+                    u64 fm = _ppj_get_facade(am, inst->tpl_lot, inst->lot.alt_colorway, &did_disk);
+                    if (fm != 0)
+                    {
+                        inst->far_h = sea::spawn_asset(w, fm, 0, floc,
+                                                       vec3_f32(0.0f, fyaw, 0.0f),
+                                                       vec3_f32(1.0f, 1.0f, 1.0f), ftint);
+                    }
+                    if (did_disk && *io_disk_rem > 0)
+                    {
+                        *io_disk_rem = *io_disk_rem - 1;
+                    }
+                    inst->far_ready = 1;
+                }
             }
         }
     }
@@ -445,13 +620,12 @@ bool _ppj_sync_proc_plots(pp_juniper_t *jd, pp_world_t *pw, sea::world_t *w, ass
             !pp4_lot_is_occupied_ex(&inst->lot, gpos) &&
             !pp4_player_on_stairs_ex(&inst->lot, gpos))
         {
-            pp4_release_lot_ex(&jd->t, pw, w, &inst->slot, &inst->lot, &inst->live[0], PP_PROC_LIVE_CAP);
-            inst->pass_done = 0;
-            *io_phys_dirty  = true;
+            _ppj_release_proc_detail(jd, pw, w, inst);
+            *io_phys_dirty = true;
         }
     }
 
-    /* Bounded nearest-first incremental pass spawning respecting PP4_DYNAMIC_DOOR_CAP (22 slots) */
+    /* Bounded nearest-first incremental pass spawning respecting PP4_DYNAMIC_DOOR_CAP */
     while (*io_budget > 0)
     {
         i32 pick = -1;
@@ -500,8 +674,28 @@ bool _ppj_sync_proc_plots(pp_juniper_t *jd, pp_world_t *pw, sea::world_t *w, ass
             }
         }
         bool more = false;
-        if (!pp4_spawn_pass_ex(&jd->t, pw, w, am, &inst->slot, &inst->lot, &inst->live[0], PP_PROC_LIVE_CAP, next_pass,
-                               max_disk_loads, &more))
+        bool ok_pass = false;
+        if (inst->is_seabld != 0)
+        {
+            ok_pass = pp4_spawn_seabld_pass(&jd->seabld, pw, w, am, &inst->slot, &inst->lot, next_pass);
+        }
+        else
+        {
+            u32 pass_dcap = 0;
+            if (live_budget)
+            {
+                bool over_us = ((c::pit_timestamp_us() - frame_t0) >= 4000);
+                pass_dcap = (*io_disk_rem > 0 && !over_us) ? *io_disk_rem : 0xFFFFFFFF;
+            }
+            u32 used_d = 0;
+            ok_pass = pp4_spawn_pass_ex(&jd->t, pw, w, am, &inst->slot, &inst->lot, &inst->live[0],
+                                        PP_PROC_LIVE_CAP, next_pass, pass_dcap, &more, &used_d);
+            if (live_budget && used_d > 0)
+            {
+                *io_disk_rem = (*io_disk_rem > used_d) ? (*io_disk_rem - used_d) : 0;
+            }
+        }
+        if (!ok_pass)
         {
             return false;
         }
@@ -537,12 +731,22 @@ bool _ppj_sync_proc_plots(pp_juniper_t *jd, pp_world_t *pw, sea::world_t *w, ass
         {
             jd->proc_active++;
         }
+        /* Hide distant proxy immediately once pass 1 shell spawns (zero Z-fighting during passes 1..4!) */
+        bool show_far = (inst->pass_done == 0 && inst->dist_sq < PP_JUNIPER_FAR_SQ);
         if (inst->far_h != 0 && sea::entity_valid(w, inst->far_h))
         {
             sea::entity_t *proxy = sea::entity_get(w, inst->far_h);
             if (proxy)
             {
-                proxy->visible = (!ready_lot && inst->dist_sq < PP_JUNIPER_FAR_SQ) ? 1 : 0;
+                proxy->visible = show_far ? 1 : 0;
+            }
+        }
+        if (inst->far_roof_h != 0 && sea::entity_valid(w, inst->far_roof_h))
+        {
+            sea::entity_t *rproxy = sea::entity_get(w, inst->far_roof_h);
+            if (rproxy)
+            {
+                rproxy->visible = show_far ? 1 : 0;
             }
         }
     }
@@ -557,13 +761,17 @@ bool juniper_update(pp_juniper_t *jd, pp_world_t *pw, sea::world_t *w, asset_mgr
     {
         return false;
     }
-    u32  budget     = (max_passes > 0) ? max_passes
-                    : ((jd->max_passes_per_frame > 0) ? jd->max_passes_per_frame : 2);
-    u32  disk_cap   = (max_passes > 0) ? 0 : 2;
-    bool phys_dirty = false;
+    bool live_budget = (max_passes == 0);
+    u32  budget      = (max_passes > 0) ? max_passes
+                     : ((jd->max_passes_per_frame > 0) ? jd->max_passes_per_frame : 2);
+    /* Share ONE strict disk-op + 4 ms budget across all procedural/Juniper facades & detail passes.
+     * When world_update just built a terrain chunk this frame, defer uncached GLB reads to next frame! */
+    u32  disk_rem    = live_budget ? ((pw->last_loaded_chunks > 0) ? 0 : 1) : 0;
+    u64  frame_t0    = c::pit_timestamp_us();
+    bool phys_dirty  = false;
 
     /* 1. Sync & stream infinite procedural Suburbia / Strip Mall / Plains pp4 buildings */
-    if (!_ppj_sync_proc_plots(jd, pw, w, am, gpos, &budget, &phys_dirty, disk_cap))
+    if (!_ppj_sync_proc_plots(jd, pw, w, am, gpos, &budget, &phys_dirty, live_budget, &disk_rem, frame_t0))
     {
         return false;
     }
@@ -571,35 +779,50 @@ bool juniper_update(pp_juniper_t *jd, pp_world_t *pw, sea::world_t *w, asset_mgr
     /* 2. Lazy-mount & stream East Juniper County 24-lot continuous street when approached */
     if (!jd->mounted)
     {
-        if (juniper_in_zone(gpos, 48.0f, w, pw->cm.origin_offset))
+        if (juniper_in_zone(gpos, 48.0f, w, pw->cm.origin_offset) &&
+            (!live_budget || (disk_rem > 0 && (c::pit_timestamp_us() - frame_t0) < 4000)))
         {
             if (!juniper_ensure_mounted(jd, pw, w, am))
             {
                 return false;
+            }
+            if (live_budget && disk_rem > 0)
+            {
+                disk_rem--;
             }
         }
     }
 
     if (jd->mounted)
     {
-        /* Incrementally mount distant street facades (2/frame during live play; all when max_passes > 0) */
+        /* Incrementally mount distant street facades sharing disk_rem + 4 ms budget */
         if (jd->far_mounted < PP4_STREET_LOTS)
         {
-            u32 fstep = (disk_cap > 0) ? 2 : PP4_STREET_LOTS;
             vec3_f32_t one = vec3_f32(1.0f, 1.0f, 1.0f);
-            while (jd->far_mounted < PP4_STREET_LOTS && fstep > 0)
+            while (jd->far_mounted < PP4_STREET_LOTS)
             {
                 u32 fi = jd->far_mounted;
                 pp4_lot_t *fl = &jd->t.lots[fi];
-                u64 fm = _ppj_get_facade(am, fi);
+                bool cached_far = _ppj_facade_is_cached(am, fi, fl->alt_colorway);
+                if (live_budget && !cached_far &&
+                    (disk_rem == 0 || (c::pit_timestamp_us() - frame_t0) >= 4000))
+                {
+                    break;
+                }
+                bool did_disk = false;
+                u64 fm = _ppj_get_facade(am, fi, fl->alt_colorway, &did_disk);
                 if (fm != 0)
                 {
                     vec3_f32_t floc = sea::chunks_global_to_local(&pw->cm, fl->origin);
+                    u32 ftint = (fl->tint_col != 0) ? fl->tint_col : 0xFFFFFFFF;
                     jd->far_h[fi] = sea::spawn_asset(w, fm, 0, floc,
-                                                     vec3_f32(0.0f, (f32)fl->q * HALF_PI_F32, 0.0f), one, 0xFFFFFFFF);
+                                                     vec3_f32(0.0f, (f32)fl->q * HALF_PI_F32, 0.0f), one, ftint);
+                }
+                if (live_budget && did_disk && disk_rem > 0)
+                {
+                    disk_rem--;
                 }
                 jd->far_mounted++;
-                fstep--;
             }
         }
 
@@ -687,10 +910,21 @@ bool juniper_update(pp_juniper_t *jd, pp_world_t *pw, sea::world_t *w, asset_mgr
                 }
             }
             bool more = false;
+            u32 pass_dcap = 0;
+            if (live_budget)
+            {
+                bool over_us = ((c::pit_timestamp_us() - frame_t0) >= 4000);
+                pass_dcap = (disk_rem > 0 && !over_us) ? disk_rem : 0xFFFFFFFF;
+            }
+            u32 used_d = 0;
             if (!pp4_spawn_pass(&jd->t, pw, w, am, &jd->slots[pick_lot], (u32)pick_lot, next_pass,
-                                disk_cap, &more))
+                                pass_dcap, &more, &used_d))
             {
                 return false;
+            }
+            if (live_budget && used_d > 0)
+            {
+                disk_rem = (disk_rem > used_d) ? (disk_rem - used_d) : 0;
             }
             if (next_pass == 2 || next_pass == 3 || next_pass == 4)
             {
@@ -724,7 +958,8 @@ bool juniper_update(pp_juniper_t *jd, pp_world_t *pw, sea::world_t *w, asset_mgr
                 sea::entity_t *proxy = sea::entity_get(w, jd->far_h[i]);
                 if (proxy)
                 {
-                    proxy->visible = (!ready_lot && jd->distances[i] < PP_JUNIPER_FAR_SQ) ? 1 : 0;
+                    /* Hide facade proxy as soon as pass 1 shell exists (zero Z-fighting during passes 1..4!) */
+                    proxy->visible = (jd->pass_done[i] == 0 && jd->distances[i] < PP_JUNIPER_FAR_SQ) ? 1 : 0;
                 }
             }
         }
@@ -733,9 +968,10 @@ bool juniper_update(pp_juniper_t *jd, pp_world_t *pw, sea::world_t *w, asset_mgr
     jd->live_doors = pp4_count_active_doors(pw);
     if (phys_dirty)
     {
-        sea::phys_sync_world(&pw->pw, w);
-        pw->nav_dirty = true;
+        pw->phys_dirty = true;
+        pw->nav_dirty  = true;
     }
+    world_flush_phys(pw, w);
     return true;
 }
 
@@ -744,10 +980,26 @@ i32 _ppj_score_lot_loot(pp4_t *t, pp_world_t *pw, sea::world_t *w, gfx_camera_f3
                         vec3_f32_t eye, vec3_f32_t fwd, f32 *best_score, i32 cur_best)
 {
     i32 best = cur_best;
+    /* Early-reject entire lot if eye is farther than 28m from lot center */
+    vec3_f32_t lctr = pp4_lot_center(l);
+    f32 ldx = eye.x - lctr.x;
+    f32 ldz = eye.z - lctr.z;
+    if ((ldx * ldx + ldz * ldz) > 784.0f)
+    {
+        return best;
+    }
     for (u32 j = 0; j < l->count; j++)
     {
         pp4_record_t *r = &t->records[l->first + j];
         if (r->kind != 5)
+        {
+            continue;
+        }
+        /* Reject by distance BEFORE querying delta_store via pp4_mask() */
+        vec3_f32_t tp = pp4_global(l, r);
+        vec3_f32_t d  = vec3_f32_sub(tp, eye);
+        f32 dist_sq   = d.x * d.x + d.y * d.y + d.z * d.z;
+        if (dist_sq > 8.1225f)
         {
             continue;
         }
@@ -756,13 +1008,7 @@ i32 _ppj_score_lot_loot(pp4_t *t, pp_world_t *pw, sea::world_t *w, gfx_camera_f3
         {
             continue;
         }
-        vec3_f32_t tp = pp4_global(l, r);
-        vec3_f32_t d  = vec3_f32_sub(tp, eye);
-        f32 dist      = vec3_f32_length(d);
-        if (dist > 2.85f)
-        {
-            continue;
-        }
+        f32 dist      = sqrt_f32(dist_sq);
         f32 dot = (dist > 0.05f) ? vec3_f32_dot(vec3_f32_mul_scalar(d, 1.0f / dist), fwd) : 1.0f;
         if (dist > 1.35f && dot < 0.42f)
         {
@@ -775,11 +1021,14 @@ i32 _ppj_score_lot_loot(pp4_t *t, pp_world_t *pw, sea::world_t *w, gfx_camera_f3
         }
         if (r->support < l->count && r->support < live_cap)
         {
-            vec3_f32_t dir = vec3_f32(tp.x - eye.x, tp.y + 0.04f - cam->pos.y, tp.z - eye.z);
+            vec3_f32_t tp_loc = sea::chunks_global_to_local(&pw->cm, tp);
+            f32 y_lift = (r->model_id == 0) ? 0.16f : 0.04f;
+            vec3_f32_t dir = vec3_f32(tp_loc.x - cam->pos.x, tp_loc.y + y_lift - cam->pos.y, tp_loc.z - cam->pos.z);
+            f32 rlen = vec3_f32_length(dir);
             sea::ray_hit_t ray;
             u64 sup = live_arr[r->support];
-            if (sea::raycast(&pw->pw, w, cam->pos, dir, vec3_f32_length(dir),
-                             SEA_LAYER_WORLD, false, &ray, sup))
+            if (rlen > 0.15f && sea::raycast(&pw->pw, w, cam->pos, dir, rlen - 0.08f,
+                                             SEA_LAYER_WORLD, false, &ray, sup))
             {
                 continue;
             }
@@ -816,7 +1065,8 @@ i32 juniper_pick_loot(pp_juniper_t *jd, pp_world_t *pw, sea::world_t *w,
     for (u32 pi = 0; pi < PP_MAX_PROC_PLOTS; pi++)
     {
         pp_proc_inst_t *inst = &jd->proc[pi];
-        if (inst->active == 0 || inst->slot.active == 0 || inst->pass_done < 5 || inst->dist_sq > PP_JUNIPER_RETAIN_SQ)
+        if (inst->active == 0 || inst->is_seabld != 0 || inst->slot.active == 0 ||
+            inst->pass_done < 5 || inst->dist_sq > PP_JUNIPER_RETAIN_SQ)
         {
             continue;
         }
@@ -876,11 +1126,21 @@ void juniper_format_loot_prompt(pp_juniper_t *jd, pp_world_t *pw, pp_survival_t 
     pp4_record_t *r = &jd->t.records[l->first + ji];
     if (r->flags != 0 && !pp4_has_crowbar(sv))
     {
-        sea::_copy_str_n(out_buf, cap, "Locked storage -- equip or carry a Crowbar");
+        sea::_copy_str_n(out_buf, cap, "Locked storage -- needs Crowbar or Fire Axe");
+        return;
+    }
+    if (r->model_id == 0 && r->support < l->count)
+    {
+        pp4_record_t *sr = &jd->t.records[l->first + r->support];
+        u8 *cname = pp4_support_container_name(sr->model_id);
+        u32 n_rem = pp4_support_unlooted_count(&jd->t, pw, l, r->support);
+        if (n_rem < 1) { n_rem = 1; }
+        c::snprintf(out_buf, cap, "[E] Search %s (%u)", cname, (u64)n_rem);
         return;
     }
     u32 mask = pp4_mask(pw, l, r->id);
-    u32 id   = ((mask & 1) != 0) ? r->item1 : r->item0;
+    u32 wh   = ((mask & 1) != 0) ? 1 : 0;
+    u32 id   = pp4_effective_item(l, r, wh);
     sea::item_def_t *def = sea::item_db_find(&sv->db, id);
     if (def)
     {
@@ -888,11 +1148,12 @@ void juniper_format_loot_prompt(pp_juniper_t *jd, pp_world_t *pw, pp_survival_t 
     }
     else
     {
-        sea::_copy_str_n(out_buf, cap, "[E] Scavenge Container");
+        sea::_copy_str_n(out_buf, cap, "[E] Search Container");
     }
 }
 
-//# Execute transactional [E] take on a packed Juniper County or procedural pp4 loot handle; returns item ID or 0.
+//# Execute one-press [E] loot-all on a packed Juniper County or procedural pp4 loot handle;
+//# overflow drops physically on the floor (never lost!). Returns first granted item ID or 0.
 u32 juniper_take_loot(pp_juniper_t *jd, pp_world_t *pw, sea::world_t *w, pp_survival_t *sv,
                       sea::audio3d_t *a3d, vec3_f32_t gpos, i32 packed)
 {
@@ -907,22 +1168,90 @@ u32 juniper_take_loot(pp_juniper_t *jd, pp_world_t *pw, sea::world_t *w, pp_surv
     pp4_record_t *r = &jd->t.records[l->first + ji];
     if (r->flags != 0 && !pp4_has_crowbar(sv))
     {
-        survival_toast(sv, "Locked storage -- equip or carry a Crowbar!");
+        if (a3d)
+        {
+            sea::audio3d_play_at_named(a3d, "sfx_door_locked_rattle", gpos, 2.0f, 16.0f, 0.88f);
+        }
+        survival_toast(sv, "Locked storage -- needs Crowbar or Fire Axe!");
         return 0;
     }
-    u32 which = pp4_mask(pw, l, r->id) & 1;
-    u32 item  = pp4_take_ex(&jd->t, pw, w, sv, l, live_a, lcap, ji, which);
-    if (item != 0)
+
+    bool pried      = (r->flags != 0);
+    u32  first_item = 0;
+    u32  taken_n    = 0;
+    u32  dropped_n  = 0;
+
+    if (r->model_id == 0 && r->support < l->count)
     {
-        sea::item_def_t *def = sea::item_db_find(&sv->db, item);
-        u8 msg[72];
-        c::snprintf(&msg[0], 72, "Picked up %s!", def ? &def->name[0] : "Supply");
+        /* Container-hosted loot: one-press loot-all across every item inside the same support container! */
+        u32 sup_idx = r->support;
+        for (u32 j = 0; j < l->count; j++)
+        {
+            pp4_record_t *cr = &jd->t.records[l->first + j];
+            if (cr->kind != 5 || cr->support != sup_idx)
+            {
+                continue;
+            }
+            if (cr->flags != 0 && !pp4_has_crowbar(sv))
+            {
+                continue;
+            }
+            for (u32 wh = 0; wh < 2; wh++)
+            {
+                bool drp = false;
+                u32 it = pp4_take_ex(&jd->t, pw, w, sv, l, live_a, lcap, j, wh, true, &drp);
+                if (it != 0)
+                {
+                    if (first_item == 0) { first_item = it; }
+                    taken_n++;
+                    if (drp) { dropped_n++; }
+                }
+            }
+        }
+    }
+    else
+    {
+        /* Loose visible pickup: collect all slots (item0 + item1) with floor overflow */
+        for (u32 wh = 0; wh < 2; wh++)
+        {
+            bool drp = false;
+            u32 it = pp4_take_ex(&jd->t, pw, w, sv, l, live_a, lcap, ji, wh, true, &drp);
+            if (it != 0)
+            {
+                if (first_item == 0) { first_item = it; }
+                taken_n++;
+                if (drp) { dropped_n++; }
+            }
+        }
+    }
+
+    if (first_item != 0)
+    {
+        sea::item_def_t *def = sea::item_db_find(&sv->db, first_item);
+        u8 msg[80];
+        if (taken_n > 1 && dropped_n > 0)
+        {
+            c::snprintf(&msg[0], 80, "Found %s +%u more (%u dropped at feet)",
+                        def ? &def->name[0] : "Supply", (u64)(taken_n - 1), (u64)dropped_n);
+        }
+        else if (taken_n > 1)
+        {
+            c::snprintf(&msg[0], 80, "Found %s +%u more!", def ? &def->name[0] : "Supply", (u64)(taken_n - 1));
+        }
+        else if (dropped_n > 0)
+        {
+            c::snprintf(&msg[0], 80, "Pack full -- dropped %s at feet!", def ? &def->name[0] : "Supply");
+        }
+        else
+        {
+            c::snprintf(&msg[0], 80, "Picked up %s!", def ? &def->name[0] : "Supply");
+        }
         survival_toast(sv, &msg[0]);
         if (a3d)
         {
-            sea::audio3d_play_at_named(a3d, "sfx_item_pickup", gpos, 1.5f, 12.0f, 0.85f);
+            sea::audio3d_play_at_named(a3d, pried ? "sfx_crowbar_pry" : "sfx_item_pickup", gpos, 1.5f, 16.0f, 0.88f);
         }
-        return item;
+        return first_item;
     }
     survival_toast(sv, "Pack & Equip full! Drop or consume an item [I].");
     return 0;
@@ -957,6 +1286,14 @@ void juniper_shutdown(pp_juniper_t *jd, pp_world_t *pw, sea::world_t *w)
         {
             sea::despawn(w, jd->apron_e_h);
         }
+        if (jd->apron_n_h != 0 && sea::entity_valid(w, jd->apron_n_h))
+        {
+            sea::despawn(w, jd->apron_n_h);
+        }
+        if (jd->apron_s_h != 0 && sea::entity_valid(w, jd->apron_s_h))
+        {
+            sea::despawn(w, jd->apron_s_h);
+        }
         for (u32 i = 0; i < PP4_STREET_LOTS; i++)
         {
             if (jd->far_h[i] != 0 && sea::entity_valid(w, jd->far_h[i]))
@@ -980,11 +1317,14 @@ void juniper_shutdown(pp_juniper_t *jd, pp_world_t *pw, sea::world_t *w)
             jd->slots[i].ent_cap = 0;
         }
     }
+    pp4_seabld_shutdown(&jd->seabld);
     pp4_shutdown(&jd->t);
     jd->street_h       = 0;
     jd->pad_h          = 0;
     jd->apron_w_h      = 0;
     jd->apron_e_h      = 0;
+    jd->apron_n_h      = 0;
+    jd->apron_s_h      = 0;
     jd->active_lots    = 0;
     jd->proc_active    = 0;
     jd->live_doors     = 0;

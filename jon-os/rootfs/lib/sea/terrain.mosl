@@ -43,6 +43,10 @@ struct terrain_rect_pad_t {
     f32 blend_w;
     f32 target_y;
     u32 mode;      /* SEA_TERRAIN_MODE_* */
+    i32 owner_cx;
+    i32 owner_cz;
+    u8  owned;
+    u8  _rpad[3];
 };
 
 struct terrain_spline_pt_t {
@@ -102,6 +106,8 @@ struct terrain_t {
     u32                    delta_chunk_cap;
     u8                    *flatten_fn;
     u8                    *flatten_ctx;
+    u8                    *base_height_fn;
+    u8                    *base_height_ctx;
 };
 
 //# Initialize a procedural heightfield terrain configuration.
@@ -174,6 +180,17 @@ void terrain_set_flatten_callback(terrain_t *t, u8 *fn, u8 *ctx)
     t->flatten_ctx = ctx;
 }
 
+//# Bind an optional base heightfield generator callback evaluated BEFORE pads, rect_pads, and splines.
+void terrain_set_base_height_callback(terrain_t *t, u8 *fn, u8 *ctx)
+{
+    if (!t)
+    {
+        return;
+    }
+    t->base_height_fn  = fn;
+    t->base_height_ctx = ctx;
+}
+
 //# Register a circular building/road flat pad at (cx, cz) with smooth outer falloff blend_w.
 bool terrain_add_pad(terrain_t *t, f32 cx, f32 cz, f32 radius, f32 blend_w, f32 target_y)
 {
@@ -240,8 +257,54 @@ bool terrain_add_rect_pad(terrain_t *t, f32 cx, f32 cz, f32 hx, f32 hz,
     rp->blend_w  = (blend_w > 0.01f) ? blend_w : 0.01f;
     rp->target_y = target_y;
     rp->mode     = mode;
+    rp->owner_cx = 0;
+    rp->owner_cz = 0;
+    rp->owned    = 0;
     t->rect_pad_count++;
     return true;
+}
+
+//# Register a transient chunk-owned rectangular flattening pad (auto-removed when chunk unloads).
+bool terrain_add_chunk_rect_pad(terrain_t *t, i32 owner_cx, i32 owner_cz,
+                                f32 cx, f32 cz, f32 hx, f32 hz,
+                                f32 yaw, f32 blend_w, f32 target_y, u32 mode = SEA_TERRAIN_MODE_FLATTEN)
+{
+    if (!terrain_add_rect_pad(t, cx, cz, hx, hz, yaw, blend_w, target_y, mode))
+    {
+        return false;
+    }
+    terrain_rect_pad_t *rp = &t->rect_pads[t->rect_pad_count - 1];
+    rp->owner_cx = owner_cx;
+    rp->owner_cz = owner_cz;
+    rp->owned    = 1;
+    return true;
+}
+
+//# Remove all transient rectangular pads owned by chunk (owner_cx, owner_cz).
+u32 terrain_remove_chunk_rect_pads(terrain_t *t, i32 owner_cx, i32 owner_cz)
+{
+    if (!t || !t->rect_pads || t->rect_pad_count == 0)
+    {
+        return 0;
+    }
+    u32 removed = 0;
+    u32 dst = 0;
+    for (u32 i = 0; i < t->rect_pad_count; i++)
+    {
+        terrain_rect_pad_t *rp = &t->rect_pads[i];
+        if (rp->owned != 0 && rp->owner_cx == owner_cx && rp->owner_cz == owner_cz)
+        {
+            removed++;
+            continue;
+        }
+        if (dst != i)
+        {
+            t->rect_pads[dst] = t->rect_pads[i];
+        }
+        dst++;
+    }
+    t->rect_pad_count = dst;
+    return removed;
 }
 
 //# Add a new piecewise road/creek/ridge spline and return its index (or -1 on OOM).
@@ -466,7 +529,32 @@ f32 terrain_height_at(terrain_t *t, f32 x, f32 z)
         return 0.0f;
     }
 
-    f32 h = t->base_y + fbm_2d(t->seed, x * t->scale, z * t->scale, t->octaves) * t->amplitude;
+    f32 h = t->base_y;
+    if (t->base_height_fn)
+    {
+        terrain_flatten_query_t bq;
+        bq.x          = x;
+        bq.z          = z;
+        bq.base_h     = h;
+        bq.out_h      = h;
+        bq.out_weight = 0.0f;
+        u8 *bfn = t->base_height_fn;
+        bfn(t->base_height_ctx, &bq);
+        f32 bw_w = clamp_f32(bq.out_weight, 0.0f, 1.0f);
+        if (bw_w >= 0.999f)
+        {
+            h = bq.out_h;
+        }
+        else
+        {
+            f32 fbm_h = t->base_y + fbm_2d(t->seed, x * t->scale, z * t->scale, t->octaves) * t->amplitude;
+            h = fbm_h + (bq.out_h - fbm_h) * bw_w;
+        }
+    }
+    else
+    {
+        h = t->base_y + fbm_2d(t->seed, x * t->scale, z * t->scale, t->octaves) * t->amplitude;
+    }
 
     /* Apply registered circular flat pads with smoothstep blend */
     for (u32 i = 0; i < t->pad_count; i++)

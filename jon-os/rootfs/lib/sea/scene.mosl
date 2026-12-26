@@ -43,6 +43,7 @@
 #define SEA_ENT_HAS_MESH    0x40
 #define SEA_ENT_TRANSIENT   0x80
 #define SEA_ENT_PREFAB_ROOT 0x100
+#define SEA_ENT_SKINNED     0x200
 
 /* Sparse pooled component kinds */
 #define SEA_COMP_VOLUME     0
@@ -306,8 +307,10 @@ struct entity_t {
     u32         pose_slot;
     u32         skel_prev_clip;
     f32         skel_prev_time;
+    f32         skel_prev_speed;
     f32         skel_blend_t;
     f32         skel_blend_dur;
+    u32         skel_last_eval_tick;
     f32         uv_off_u;
     f32         uv_off_v;
     f32         uv_scale_u;
@@ -338,8 +341,11 @@ struct world_t {
     pose_t     **pose_slots;
     u32          pose_cap;
     u32          pose_count;
+    u32          skel_eval_tick;
     u64          next_guid;
     pool_t       comp_pools[SEA_COMP_KIND_COUNT];
+    u64         *comp_owner_h[SEA_COMP_KIND_COUNT];
+    u32          comp_owner_cap[SEA_COMP_KIND_COUNT];
     u8           comp_pool_ready[SEA_COMP_KIND_COUNT];
     u8           _cpad[6];
 };
@@ -835,6 +841,7 @@ void entity_set_skel_anim(entity_t *e, u32 clip_idx, f32 speed = 1.0f, bool play
     e->skel_loop      = loop ? 1 : 0;
     e->skel_blend_t   = 0.0f;
     e->skel_blend_dur = 0.0f;
+    e->flags          = e->flags | SEA_ENT_SKINNED;
 }
 
 //# Smoothly transition an entity to clip_idx with optional TRS/SLERP crossfade blending over blend_sec.
@@ -845,6 +852,7 @@ void entity_play_skel_clip(entity_t *e, u32 clip_idx, f32 speed = 1.0f,
     {
         return;
     }
+    e->flags = e->flags | SEA_ENT_SKINNED;
     if (e->skel_playing != 0 && e->skel_clip_idx == clip_idx && !restart)
     {
         e->skel_speed = speed;
@@ -853,11 +861,12 @@ void entity_play_skel_clip(entity_t *e, u32 clip_idx, f32 speed = 1.0f,
     }
     if (e->skel_playing != 0 && blend_sec > 0.001f)
     {
-        e->skel_prev_clip = e->skel_clip_idx;
-        e->skel_prev_time = e->skel_time;
-        e->skel_prev_loop = e->skel_loop;
-        e->skel_blend_t   = 0.0f;
-        e->skel_blend_dur = blend_sec;
+        e->skel_prev_clip  = e->skel_clip_idx;
+        e->skel_prev_time  = e->skel_time;
+        e->skel_prev_speed = e->skel_speed;
+        e->skel_prev_loop  = e->skel_loop;
+        e->skel_blend_t    = 0.0f;
+        e->skel_blend_dur  = blend_sec;
     }
     else
     {
@@ -886,6 +895,26 @@ mesh_t *_world_resolve_entity_mesh(world_t *w, entity_t *e)
         return assets_mesh(w->assets, e->mesh_h);
     }
     return e->mesh;
+}
+
+//# True when a non-looping skeletal clip on entity e has reached or passed its duration.
+bool entity_skel_clip_done(world_t *w, entity_t *e)
+{
+    if (!w || !e || e->skel_loop != 0)
+    {
+        return false;
+    }
+    mesh_t *mesh = _world_resolve_entity_mesh(w, e);
+    if (!mesh)
+    {
+        return true;
+    }
+    anim_clip_t *clip = mesh_get_clip(mesh, e->skel_clip_idx);
+    if (!clip || clip->duration <= 0.001f)
+    {
+        return true;
+    }
+    return (e->skel_time >= clip->duration - 0.002f);
 }
 
 pose_t *_world_eval_entity_pose(world_t *w, entity_t *e, mesh_t *mesh)
@@ -926,13 +955,22 @@ void skel_tick_world(world_t *w, f32 dt)
     {
         return;
     }
+    w->skel_eval_tick++;
+    if (w->skel_eval_tick == 0)
+    {
+        w->skel_eval_tick = 1;
+    }
     for (u32 i = 1; i < w->ents.top; i++)
     {
         if ((w->ents.gen[i] & 1) == 0)
         {
             continue;
         }
-        entity_t *e    = (entity_t *)pool_at(&w->ents, i);
+        entity_t *e = (entity_t *)pool_at(&w->ents, i);
+        if ((e->flags & SEA_ENT_SKINNED) == 0 && e->skel_playing == 0 && e->pose_slot == SEA_POSE_SLOT_NONE)
+        {
+            continue;
+        }
         mesh_t   *mesh = _world_resolve_entity_mesh(w, e);
         if (!mesh || !mesh->ext || !mesh->ext->skeleton)
         {
@@ -941,9 +979,17 @@ void skel_tick_world(world_t *w, f32 dt)
         if (e->skel_playing != 0)
         {
             e->skel_time = e->skel_time + dt * e->skel_speed;
+            if (e->skel_loop == 0)
+            {
+                anim_clip_t *clip = mesh_get_clip(mesh, e->skel_clip_idx);
+                if (clip && clip->duration > 0.0f && e->skel_time > clip->duration)
+                {
+                    e->skel_time = clip->duration;
+                }
+            }
             if (e->skel_blend_dur > 1.0e-5f)
             {
-                e->skel_prev_time = e->skel_prev_time + dt * e->skel_speed;
+                e->skel_prev_time = e->skel_prev_time + dt * e->skel_prev_speed;
                 e->skel_blend_t   = e->skel_blend_t + dt;
                 if (e->skel_blend_t >= e->skel_blend_dur)
                 {
@@ -952,7 +998,11 @@ void skel_tick_world(world_t *w, f32 dt)
                 }
             }
         }
-        _world_eval_entity_pose(w, e, mesh);
+        if (e->visible != 0)
+        {
+            _world_eval_entity_pose(w, e, mesh);
+            e->skel_last_eval_tick = w->skel_eval_tick;
+        }
     }
 }
 
@@ -1051,6 +1101,26 @@ u8 *_world_attach_comp_raw(world_t *w, u64 ent_h, u32 kind)
     {
         return (u8 *)(0);
     }
+    u32 cslot = (u32)(ch & 0xFFFFFFFF);
+    if (cslot >= w->comp_owner_cap[kind])
+    {
+        u32 old_cap = w->comp_owner_cap[kind];
+        u32 new_cap = (old_cap > 0) ? (old_cap * 2) : 32;
+        while (new_cap <= cslot)
+        {
+            new_cap = new_cap * 2;
+        }
+        u64 *no = (u64 *)c::realloc((u8 *)w->comp_owner_h[kind], (u64)new_cap * 8);
+        if (!no)
+        {
+            pool_free(&w->comp_pools[kind], ch);
+            return (u8 *)(0);
+        }
+        c::memset((u8 *)(no + old_cap), 0, (u64)(new_cap - old_cap) * 8);
+        w->comp_owner_h[kind]   = no;
+        w->comp_owner_cap[kind] = new_cap;
+    }
+    w->comp_owner_h[kind][cslot] = ent_h;
     e->comp_h[kind] = ch;
     e->comp_mask    = e->comp_mask | ((u32)1 << kind);
     return pool_get(&w->comp_pools[kind], ch);
@@ -1097,6 +1167,11 @@ void world_detach_component(world_t *w, u64 ent_h, u32 kind)
     u64 ch = e->comp_h[kind];
     if (ch != 0 && w->comp_pool_ready[kind] != 0)
     {
+        u32 cslot = (u32)(ch & 0xFFFFFFFF);
+        if (w->comp_owner_h[kind] && cslot < w->comp_owner_cap[kind])
+        {
+            w->comp_owner_h[kind][cslot] = 0;
+        }
         pool_free(&w->comp_pools[kind], ch);
     }
     e->comp_h[kind] = 0;
@@ -1113,6 +1188,11 @@ void world_release_entity_components(world_t *w, entity_t *e)
     {
         if (e->comp_h[k] != 0 && w->comp_pool_ready[k] != 0)
         {
+            u32 cslot = (u32)(e->comp_h[k] & 0xFFFFFFFF);
+            if (w->comp_owner_h[k] && cslot < w->comp_owner_cap[k])
+            {
+                w->comp_owner_h[k][cslot] = 0;
+            }
             pool_free(&w->comp_pools[k], e->comp_h[k]);
         }
         e->comp_h[k] = 0;
@@ -1132,6 +1212,12 @@ void world_release_all_components(world_t *w)
         {
             pool_destroy(&w->comp_pools[k]);
             w->comp_pool_ready[k] = 0;
+        }
+        if (w->comp_owner_h[k])
+        {
+            c::free((u8 *)w->comp_owner_h[k]);
+            w->comp_owner_h[k]   = (u64 *)(0);
+            w->comp_owner_cap[k] = 0;
         }
     }
 }
@@ -1199,7 +1285,7 @@ bool world_query_volume(world_t *w, vec3_f32_t pos, u32 kind_mask,
 {
     if (out_ent_h) { *out_ent_h = 0; }
     if (out_vol)   { *out_vol   = (vol_comp_t *)(0); }
-    if (!w || !w->ents.slots || w->comp_pool_ready[SEA_COMP_VOLUME] == 0)
+    if (!w || !w->ents.slots || w->comp_pool_ready[SEA_COMP_VOLUME] == 0 || !w->comp_owner_h[SEA_COMP_VOLUME])
     {
         return false;
     }
@@ -1208,22 +1294,26 @@ bool world_query_volume(world_t *w, vec3_f32_t pos, u32 kind_mask,
     u64 best_eh = 0;
     vol_comp_t *best_vc = (vol_comp_t *)(0);
 
-    for (u32 i = 1; i < w->ents.top; i++)
+    pool_t *vp = &w->comp_pools[SEA_COMP_VOLUME];
+    u64 *owners = w->comp_owner_h[SEA_COMP_VOLUME];
+    u32 ocap = w->comp_owner_cap[SEA_COMP_VOLUME];
+    for (u32 ci = 1; ci < vp->top; ci++)
     {
-        if ((w->ents.gen[i] & 1) == 0)
+        if ((vp->gen[ci] & 1) == 0 || ci >= ocap)
         {
             continue;
         }
-        entity_t *e = (entity_t *)pool_at(&w->ents, i);
-        if ((e->comp_mask & ((u32)1 << SEA_COMP_VOLUME)) == 0)
+        u64 eh = owners[ci];
+        if (eh == 0 || !pool_valid(&w->ents, eh))
         {
             continue;
         }
-        vol_comp_t *vc = (vol_comp_t *)_world_get_comp_ent(w, e, SEA_COMP_VOLUME);
+        vol_comp_t *vc = (vol_comp_t *)pool_at(vp, ci);
         if (!vc || (vc->kind_mask & kind_mask) == 0)
         {
             continue;
         }
+        entity_t *e = (entity_t *)pool_get(&w->ents, eh);
         bool inside = false;
         if (vc->shape == SEA_VOL_SHAPE_SPHERE)
         {
@@ -1253,7 +1343,7 @@ bool world_query_volume(world_t *w, vec3_f32_t pos, u32 kind_mask,
         {
             found    = true;
             best_pri = vc->priority;
-            best_eh  = ((u64)w->ents.gen[i] << 32) | (u64)i;
+            best_eh  = eh;
             best_vc  = vc;
         }
     }
@@ -1275,29 +1365,33 @@ bool world_point_procgen_excluded(world_t *w, f32 x, f32 z)
 //# Query highest-priority SurfaceTag containing world pos; returns fallback_kind if none match.
 u32 world_query_surface(world_t *w, vec3_f32_t pos, u32 fallback_kind = SEA_SURF_GRASS)
 {
-    if (!w || !w->ents.slots || w->comp_pool_ready[SEA_COMP_SURFACE] == 0)
+    if (!w || !w->ents.slots || w->comp_pool_ready[SEA_COMP_SURFACE] == 0 || !w->comp_owner_h[SEA_COMP_SURFACE])
     {
         return fallback_kind;
     }
     bool found = false;
     i32 best_pri = -2147483647;
     u32 best_surf = fallback_kind;
-    for (u32 i = 1; i < w->ents.top; i++)
+    pool_t *sp = &w->comp_pools[SEA_COMP_SURFACE];
+    u64 *owners = w->comp_owner_h[SEA_COMP_SURFACE];
+    u32 ocap = w->comp_owner_cap[SEA_COMP_SURFACE];
+    for (u32 ci = 1; ci < sp->top; ci++)
     {
-        if ((w->ents.gen[i] & 1) == 0)
+        if ((sp->gen[ci] & 1) == 0 || ci >= ocap)
         {
             continue;
         }
-        entity_t *e = (entity_t *)pool_at(&w->ents, i);
-        if ((e->comp_mask & ((u32)1 << SEA_COMP_SURFACE)) == 0)
+        u64 eh = owners[ci];
+        if (eh == 0 || !pool_valid(&w->ents, eh))
         {
             continue;
         }
-        surface_comp_t *sc = (surface_comp_t *)_world_get_comp_ent(w, e, SEA_COMP_SURFACE);
+        surface_comp_t *sc = (surface_comp_t *)pool_at(sp, ci);
         if (!sc)
         {
             continue;
         }
+        entity_t *e = (entity_t *)pool_get(&w->ents, eh);
         if (_point_in_ent_box(e, pos, sc->half_extents, true) && (!found || sc->priority >= best_pri))
         {
             found     = true;
@@ -1313,24 +1407,27 @@ u64 world_find_nearest_interactable(world_t *w, vec3_f32_t pos, f32 max_dist,
                                     u32 kind_filter = 0, f32 *out_dist = (f32 *)(0))
 {
     if (out_dist) { *out_dist = max_dist; }
-    if (!w || !w->ents.slots || w->comp_pool_ready[SEA_COMP_INTERACT] == 0)
+    if (!w || !w->ents.slots || w->comp_pool_ready[SEA_COMP_INTERACT] == 0 || !w->comp_owner_h[SEA_COMP_INTERACT])
     {
         return 0;
     }
     u64 best_eh = 0;
     f32 best_d2 = max_dist * max_dist;
-    for (u32 i = 1; i < w->ents.top; i++)
+    pool_t *ip = &w->comp_pools[SEA_COMP_INTERACT];
+    u64 *owners = w->comp_owner_h[SEA_COMP_INTERACT];
+    u32 ocap = w->comp_owner_cap[SEA_COMP_INTERACT];
+    for (u32 ci = 1; ci < ip->top; ci++)
     {
-        if ((w->ents.gen[i] & 1) == 0)
+        if ((ip->gen[ci] & 1) == 0 || ci >= ocap)
         {
             continue;
         }
-        entity_t *e = (entity_t *)pool_at(&w->ents, i);
-        if ((e->comp_mask & ((u32)1 << SEA_COMP_INTERACT)) == 0)
+        u64 eh = owners[ci];
+        if (eh == 0 || !pool_valid(&w->ents, eh))
         {
             continue;
         }
-        interact_comp_t *ic = (interact_comp_t *)_world_get_comp_ent(w, e, SEA_COMP_INTERACT);
+        interact_comp_t *ic = (interact_comp_t *)pool_at(ip, ci);
         if (!ic || ic->kind == SEA_INT_NONE)
         {
             continue;
@@ -1343,6 +1440,7 @@ u64 world_find_nearest_interactable(world_t *w, vec3_f32_t pos, f32 max_dist,
         {
             continue;
         }
+        entity_t *e = (entity_t *)pool_get(&w->ents, eh);
         vec3_f32_t ep = (e->parent_h != 0 && e->world_mat_valid == 2)
                         ? vec3_f32(e->world_mat.m[12], e->world_mat.m[13], e->world_mat.m[14])
                         : e->pos;
@@ -1354,7 +1452,7 @@ u64 world_find_nearest_interactable(world_t *w, vec3_f32_t pos, f32 max_dist,
         if (d2 <= er * er && d2 < best_d2)
         {
             best_d2 = d2;
-            best_eh = ((u64)w->ents.gen[i] << 32) | (u64)i;
+            best_eh = eh;
         }
     }
     if (best_eh != 0 && out_dist)
@@ -2105,6 +2203,10 @@ u64 spawn(world_t *w, mesh_t *mesh, gfx::tex_t *tex,
     {
         e->flags = e->flags & (~SEA_ENT_HAS_MESH);
     }
+    else if (mesh->ext != (mesh_ext_t *)(0) && mesh->ext->skeleton != (u8 *)(0))
+    {
+        e->flags = e->flags | SEA_ENT_SKINNED;
+    }
     return h;
 }
 
@@ -2137,6 +2239,14 @@ u64 spawn_asset(world_t *w, u64 mesh_h, u64 tex_h,
     if (mesh_h == 0)
     {
         e->flags = e->flags & (~SEA_ENT_HAS_MESH);
+    }
+    else if (w->assets != (asset_mgr_t *)(0))
+    {
+        mesh_t *m = assets_mesh(w->assets, mesh_h);
+        if (m && m->ext != (mesh_ext_t *)(0) && m->ext->skeleton != (u8 *)(0))
+        {
+            e->flags = e->flags | SEA_ENT_SKINNED;
+        }
     }
     return h;
 }
@@ -2762,7 +2872,17 @@ bool render_prepare_frame(renderer_t *r, world_t *w, gfx_camera_f32_t *cam)
             }
             if (has_skel_mesh)
             {
-                pose_t *ep = _world_eval_entity_pose(w, e, mesh);
+                pose_t *ep = (pose_t *)(0);
+                if (w->skel_eval_tick != 0 && e->skel_last_eval_tick == w->skel_eval_tick &&
+                    e->pose_slot > 0 && e->pose_slot <= w->pose_cap && w->pose_slots)
+                {
+                    ep = w->pose_slots[e->pose_slot - 1];
+                }
+                if (!ep)
+                {
+                    ep = _world_eval_entity_pose(w, e, mesh);
+                    e->skel_last_eval_tick = w->skel_eval_tick;
+                }
                 if (ep != (pose_t *)(0) && ep->joint_count > 0)
                 {
                     pose_ptr   = (u8 *)ep;

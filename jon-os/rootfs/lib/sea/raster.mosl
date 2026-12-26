@@ -175,6 +175,8 @@ struct renderer_t {
     u32  sw_hdr_h;
     f32 *sw_shadow_buf;
     u32  sw_shadow_res;
+    u8  *sw_shadow_tris;
+    u32  sw_shadow_tri_cap;
     f32  small_cull_dist;  /* optional (>0): distance-cull tiny non-shadow clutter in render_prepare_frame */
     f32 *sw_bloom_a;
     f32 *sw_bloom_b;
@@ -563,6 +565,12 @@ void renderer_release_ext_targets(renderer_t *r)
         r->sw_shadow_buf = (f32 *)(0);
     }
     r->sw_shadow_res = 0;
+    if (r->sw_shadow_tris != (u8 *)(0))
+    {
+        c::free(r->sw_shadow_tris);
+        r->sw_shadow_tris    = (u8 *)(0);
+        r->sw_shadow_tri_cap = 0;
+    }
 
     if (r->sw_bloom_a != (f32 *)(0))
     {
@@ -801,6 +809,12 @@ bool renderer_ensure_sw_shadow(renderer_t *r, u32 res)
         r->sw_shadow_buf = (f32 *)(0);
     }
     r->sw_shadow_res = 0;
+    if (r->sw_shadow_tris != (u8 *)(0))
+    {
+        c::free(r->sw_shadow_tris);
+        r->sw_shadow_tris    = (u8 *)(0);
+        r->sw_shadow_tri_cap = 0;
+    }
 
     f32 *sbuf = (f32 *)c::malloc((u64)res * (u64)res * 4);
     if (!sbuf)
@@ -895,6 +909,12 @@ bool renderer_set_pipeline(renderer_t *r, gfx3d::pipeline_desc_t *pipe)
             r->sw_shadow_buf = (f32 *)(0);
         }
         r->sw_shadow_res = 0;
+        if (r->sw_shadow_tris != (u8 *)(0))
+        {
+            c::free(r->sw_shadow_tris);
+            r->sw_shadow_tris    = (u8 *)(0);
+            r->sw_shadow_tri_cap = 0;
+        }
         if (r->gfx_ctx != (gfx3d::ctx_t *)(0))
         {
             gfx3d::release_slot(r->gfx_ctx, GFX3D_SLOT_SHADOW);
@@ -1940,7 +1960,8 @@ void _renderer_submit_tri_slice_to(renderer_t *r, _tri_emit_dst_t *dst,
                                    u8 blend_mode = SEA_BLEND_OPAQUE, u8 alpha_255 = 255,
                                    bool double_sided = false, bool no_fog = false,
                                    f32 uv_off_u = 0.0f, f32 uv_off_v = 0.0f,
-                                   f32 uv_scale_u = 1.0f, f32 uv_scale_v = 1.0f)
+                                   f32 uv_scale_u = 1.0f, f32 uv_scale_v = 1.0f,
+                                   f32 emissive_r = 1.0f, f32 emissive_g = 1.0f, f32 emissive_b = 1.0f)
 {
     if (!r || !tris || !model || !vp || total_tris == 0 || tri_count == 0 || tri_start >= total_tris)
     {
@@ -1981,7 +2002,10 @@ void _renderer_submit_tri_slice_to(renderer_t *r, _tri_emit_dst_t *dst,
     f32 sun_y   = r->sun_dir.y;
     f32 sun_z   = r->sun_dir.z;
     f32 sun_str = r->sun_strength;
-    f32 amb_em  = r->ambient + emission;
+    f32 amb_base = r->ambient;
+    f32 em_add_r = emission * emissive_r;
+    f32 em_add_g = emission * emissive_g;
+    f32 em_add_b = emission * emissive_b;
     f32 cam_x   = cam_pos.x;
     f32 cam_y   = cam_pos.y;
     f32 cam_z   = cam_pos.z;
@@ -2161,10 +2185,10 @@ void _renderer_submit_tri_slice_to(renderer_t *r, _tri_emit_dst_t *dst,
         {
             ndotl = 0.0f;
         }
-        f32 base_l = amb_em + ndotl * sun_str;
-        f32 lr = base_l;
-        f32 lg = base_l;
-        f32 lb = base_l;
+        f32 base_l = amb_base + ndotl * sun_str;
+        f32 lr = base_l + em_add_r;
+        f32 lg = base_l + em_add_g;
+        f32 lb = base_l + em_add_b;
 
         f32 wcx = 0.0f;
         f32 wcy = 0.0f;
@@ -2681,9 +2705,21 @@ void _renderer_submit_draw_item(renderer_t *r, gfx3d::draw_item_t *dr, mat4_f32_
     c::memcpy((u8 *)&model.m[0], (u8 *)&dr->world_mat[0], 64);
 
     f32 emissive_add = dr->emissive_strength;
+    f32 em_r = dr->emissive_r;
+    f32 em_g = dr->emissive_g;
+    f32 em_b = dr->emissive_b;
     if ((dr->flags & GFX3D_DRAW_F_UNLIT) != 0 && emissive_add < 1.0f)
     {
         emissive_add = 1.0f;
+        em_r = 1.0f;
+        em_g = 1.0f;
+        em_b = 1.0f;
+    }
+    else if (em_r + em_g + em_b <= 0.001f)
+    {
+        em_r = 1.0f;
+        em_g = 1.0f;
+        em_b = 1.0f;
     }
     bool dbl    = ((dr->flags & GFX3D_DRAW_F_DOUBLE_SIDED) != 0);
     bool no_fog = ((dr->flags & GFX3D_DRAW_F_NO_FOG) != 0 || (dr->mat_flags & SEA_MAT_F_NO_FOG) != 0);
@@ -2694,7 +2730,8 @@ void _renderer_submit_draw_item(renderer_t *r, gfx3d::draw_item_t *dr, mat4_f32_
                                   dr->tex_albedo, dr->albedo_col,
                                   dr->specular, dr->shininess, emissive_add,
                                   dr->blend_mode, dr->alpha_255, dbl, no_fog,
-                                  dr->uv_off_u, dr->uv_off_v, dr->uv_scale_u, dr->uv_scale_v);
+                                  dr->uv_off_u, dr->uv_off_v, dr->uv_scale_u, dr->uv_scale_v,
+                                  em_r, em_g, em_b);
 }
 
 //# Transform, light (with material specular/emission + colored Point/Dir/Spot lights), clip, and enqueue opaque triangles.
@@ -4014,8 +4051,25 @@ void sw_exec_shadow(u8 *user, gfx3d::ctx_t *ctx, gfx3d::pipeline_desc_t *pipe,
     _sw_shadow_tri_t *st_buf = (_sw_shadow_tri_t *)(0);
     if (n_cpus > 1)
     {
-        st_buf = (_sw_shadow_tri_t *)c::malloc((u64)cast_tris * sizeof(_sw_shadow_tri_t));
-        if (!st_buf)
+        if (cast_tris > r->sw_shadow_tri_cap)
+        {
+            u32 ncap = (r->sw_shadow_tri_cap > 0) ? r->sw_shadow_tri_cap : 256;
+            while (ncap < cast_tris)
+            {
+                ncap = ncap * 2;
+            }
+            u8 *nb = (u8 *)c::realloc(r->sw_shadow_tris, (u64)ncap * sizeof(_sw_shadow_tri_t));
+            if (nb)
+            {
+                r->sw_shadow_tris    = nb;
+                r->sw_shadow_tri_cap = ncap;
+            }
+        }
+        if (r->sw_shadow_tri_cap >= cast_tris && r->sw_shadow_tris != (u8 *)(0))
+        {
+            st_buf = (_sw_shadow_tri_t *)r->sw_shadow_tris;
+        }
+        else
         {
             n_cpus = 1;
         }
@@ -4122,7 +4176,6 @@ void sw_exec_shadow(u8 *user, gfx3d::ctx_t *ctx, gfx3d::pipeline_desc_t *pipe,
                 }
             }
         }
-        c::free((u8 *)st_buf);
     }
 }
 
@@ -4261,6 +4314,8 @@ bool renderer_init(renderer_t *r, u32 w, u32 h)
     r->sw_shadow_sample_fn = g_sw_shadow_sample_fn;
     r->sw_gi_sample_fn     = g_sw_gi_sample_fn;
     r->sw_env_sample_fn    = g_sw_env_sample_fn;
+    mesh_set_free_hook((u8 *)&gpu_3d::geo_vbo_invalidate);
+    gfx::tex_set_free_hook((u8 *)&gfx3d::invalidate_tex_global);
     return true;
 }
 
@@ -4461,11 +4516,22 @@ bool renderer_execute_frame(renderer_t *r)
         return false;
     }
 
-    r->post_us         = 0;
-    r->hw_batch_dwords = 0;
-    r->hw_draw_calls   = 0;
-    r->hw_eu_insns     = 0;
-    r->sw_ops.user     = (u8 *)r;
+    r->clear_us          = 0;
+    r->geom_us           = 0;
+    r->rast_us           = 0;
+    r->post_us           = 0;
+    r->tris_submitted    = 0;
+    r->tris_culled       = 0;
+    r->tris_dropped      = 0;
+    r->tris_hiz_rejected = 0;
+    r->tris_drawn        = 0;
+    r->tri_count         = 0;
+    r->blend_count       = 0;
+    r->queue_flushed     = true;
+    r->hw_batch_dwords   = 0;
+    r->hw_draw_calls     = 0;
+    r->hw_eu_insns       = 0;
+    r->sw_ops.user       = (u8 *)r;
 
     if (_renderer_pipeline_needs_ctx(r, &r->pipeline) && !r->gfx_ctx)
     {
@@ -4483,13 +4549,21 @@ bool renderer_execute_frame(renderer_t *r)
         renderer_prepare_sw_skinning(r);
     }
 
+    u64 ex_t0 = c::pit_timestamp_us();
     bool ok = gfx3d::execute_pipeline(r->gfx_ctx, &r->pipeline, &r->frame_pkt, &r->sw_ops);
+    u64 ex_us = c::pit_timestamp_us() - ex_t0;
 
     if (r->gfx_ctx && (gpu::is_3d_active() || gpu::is_sim_3d()))
     {
         r->hw_batch_dwords = r->gfx_ctx->last_batch_dwords;
         r->hw_draw_calls   = r->gfx_ctx->last_draw_calls;
         r->hw_eu_insns     = r->gfx_ctx->last_eu_insns;
+        if (r->gfx_ctx->hw_rendered_pixels != 0)
+        {
+            r->tris_submitted = r->frame_pkt.total_tris;
+            r->tris_drawn     = r->frame_pkt.total_tris;
+            r->rast_us        = ex_us;
+        }
     }
     return ok;
 }
@@ -4512,7 +4586,9 @@ void renderer_run_post_fx(renderer_t *r)
     }
     if (r->gfx_ctx)
     {
-        if (gpu::is_3d_active() && gpu::is_hw_available())
+        gpu_sh::shader_t *psh = gpu_sh::get(r->post_fx_id);
+        bool fast_smp_lut = (r->use_smp && c::smp_online_cpus() > 1 && gfx3d::_is_fast_sw_dither_shader(psh));
+        if (gpu::is_3d_active() && gpu::is_hw_available() && !fast_smp_lut)
         {
             gfx3d::apply_post_to_canvas(r->gfx_ctx, r->canvas, r->gpu_surf_id,
                                         r->post_fx_id, r->dither_spread, r->dither_bias);

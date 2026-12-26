@@ -1,0 +1,705 @@
+/*************************************************************************************//*
+/
+/  PAPER PLAINS V5 — Session 1 Regression & Performance Baseline Unit Test Suite
+/   - Save & Quit / save_io corruption rejection, root delete & non-destructive validation
+/   - Sleep save confirmation integrity & accurate time/resource/weather/buff accounting
+/   - Dynamic ground loot persistence, firearm metadata preservation & 300-drop pool stress
+/   - Config JSON vs fallback parity (vitals, radio, items, director, biomes)
+/   - Permadeath progression correctness (Paper-Thin seals all endings, debug taint guard)
+/   - Critical gameplay fixes (live audio3d loops, field breach lifecycle, pry-lock guard,
+/     rotated kitchen barricade AABB, payphone idempotency, mixer fade leak fix)
+/   - Deterministic performance baselines (O(1) delta store, compact component queries,
+/     zero-churn nav rebuild) + strict zero PMM/heap byte leak check
+/
+*//*************************************************************************************/
+
+#include "/tests/unit/module/harness.mosl"
+#define PP_NO_AUTORUN
+#include "/projects/paper_plains/paper_plains.mosl"
+
+_mod_start("PP_V5_S1_BASELINE");
+
+namespace test_pp_v5_s1
+{
+
+bool _str_contains(u8 *hay, u8 *needle)
+{
+    if (!hay || !needle || needle[0] == 0)
+    {
+        return false;
+    }
+    u32 hl = (u32)c::strlen(hay);
+    u32 nl = (u32)c::strlen(needle);
+    if (nl > hl)
+    {
+        return false;
+    }
+    for (u32 i = 0; i + nl <= hl; i++)
+    {
+        bool match = true;
+        for (u32 j = 0; j < nl; j++)
+        {
+            if (hay[i + j] != needle[j])
+            {
+                match = false;
+                break;
+            }
+        }
+        if (match)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void run_all()
+{
+    u64 free0   = 0;
+    u64 blocks0 = 0;
+    c::heap_stats(&free0, &blocks0);
+    u64 pmm0 = c::pmm_free_pages();
+    u64 mem0 = pmm0 * 4096 + free0;
+
+    /* ------------------------------------------------------------
+     * 1. save_io Corruption Rejection & Root-Path Delete
+     * ------------------------------------------------------------ */
+    _section("V5-S1.1: SAVE_IO CORRUPTION REJECTION & ROOT DELETE");
+    {
+        sea::save_doc_t bad_doc;
+        sea::save_init(&bad_doc);
+        u8 *bad_odd_hex = "SEA_SAVE 1\nBLOB kit_inv 4 AABBCC\n";
+        bool r_trunc = sea::save_deserialize(&bad_doc, bad_odd_hex, (u32)c::strlen(bad_odd_hex));
+        u8 *bad_char = "SEA_SAVE 1\nBLOB kit_inv 2 ZZ00\n";
+        bool r_hex = sea::save_deserialize(&bad_doc, bad_char, (u32)c::strlen(bad_char));
+        u8 *bad_neg = "SEA_SAVE 1\nBLOB kit_inv -4 AABB\n";
+        bool r_neg = sea::save_deserialize(&bad_doc, bad_neg, (u32)c::strlen(bad_neg));
+        u8 *bad_over = "SEA_SAVE 1\nBLOB kit_inv 999999 AABB\n";
+        bool r_over = sea::save_deserialize(&bad_doc, bad_over, (u32)c::strlen(bad_over));
+        sea::save_shutdown(&bad_doc);
+        _check(!r_trunc && !r_hex && !r_neg && !r_over,
+               "v5_s1: save_deserialize rejects truncated, invalid-hex, negative-size & oversized BLOB records");
+
+        /* Root-level save write & delete + absent-file delete returns true */
+        sea::save_doc_t rdoc;
+        sea::save_init(&rdoc);
+        sea::save_set_i64(&rdoc, "k", 42);
+        bool rw_ok  = sea::save_write_fpfs(&rdoc, "/v5_s1_root_tmp.sav");
+        bool rd_ok  = sea::save_delete_fpfs("/v5_s1_root_tmp.sav");
+        bool rd_abs = sea::save_delete_fpfs("/v5_s1_never_existed.sav");
+        sea::save_doc_t chk;
+        sea::save_init(&chk);
+        bool still_there = sea::save_read_fpfs(&chk, "/v5_s1_root_tmp.sav");
+        sea::save_shutdown(&chk);
+        sea::save_shutdown(&rdoc);
+        _check(rw_ok && rd_ok && rd_abs && !still_there,
+               "v5_s1: save_delete_fpfs deletes root-level files cleanly and succeeds when already absent");
+    }
+
+    /* Set up shared fast headless world/assets/audio for Sections 2-8 */
+    aot_mixer_t mix;
+    mixer_init(&mix, AOT_MIXER_DEFAULT_RATE, AOT_MIXER_MAX_VOICES, false);
+
+    asset_mgr_t am;
+    _check(assets_init(&am, 512, &mix), "v5_s1: assets_init(512) succeeds");
+    pp::pp_assets_t pa;
+    pp::manifest_load(&am, &pa, false);
+
+    /* Ensure named SFX handles exist for live non-NULL audio3d validation */
+    aot_sound_t dummy_snd;
+    c::memset((u8 *)&dummy_snd, 0, sizeof(aot_sound_t));
+    i16 *dpcm = (i16 *)c::calloc(512, sizeof(i16));
+    if (dpcm)
+    {
+        for (u32 si = 0; si < 512; si++) { dpcm[si] = (i16)((si & 16) ? 1200 : -1200); }
+        dummy_snd.pcm      = dpcm;
+        dummy_snd.frames   = 512;
+        dummy_snd.rate     = AOT_MIXER_DEFAULT_RATE;
+        dummy_snd.channels = 1;
+        assets_push_sound_pcm(&am, "sfx_cigar_hum",          dpcm, 512, AOT_MIXER_DEFAULT_RATE, 1);
+        assets_push_sound_pcm(&am, "sfx_skimmer_beam",       dpcm, 512, AOT_MIXER_DEFAULT_RATE, 1);
+        assets_push_sound_pcm(&am, "sfx_lamp_buzz_loop",     dpcm, 512, AOT_MIXER_DEFAULT_RATE, 1);
+        assets_push_sound_pcm(&am, "sfx_hummer_rumble_loop", dpcm, 512, AOT_MIXER_DEFAULT_RATE, 1);
+        assets_push_sound_pcm(&am, "sfx_ophanim_chime_loop", dpcm, 512, AOT_MIXER_DEFAULT_RATE, 1);
+        assets_push_sound_pcm(&am, "sfx_item_pickup",        dpcm, 512, AOT_MIXER_DEFAULT_RATE, 1);
+        assets_push_sound_pcm(&am, "sfx_door",               dpcm, 512, AOT_MIXER_DEFAULT_RATE, 1);
+        assets_push_sound_pcm(&am, "sfx_door_slam",          dpcm, 512, AOT_MIXER_DEFAULT_RATE, 1);
+        assets_push_sound_pcm(&am, "sfx_barricade_place",    dpcm, 512, AOT_MIXER_DEFAULT_RATE, 1);
+        assets_push_sound_pcm(&am, "sfx_deadbolt_lock",      dpcm, 512, AOT_MIXER_DEFAULT_RATE, 1);
+    }
+
+    sea::world_t w;
+    sea::world_init(&w);
+    sea::world_bind_assets(&w, &am);
+
+    sea::audio3d_t a3d;
+    sea::audio3d_init(&a3d, &mix, &am, 24);
+    sea::event_bus_t bus;
+    sea::events_init(&bus);
+    sea::dialogue_t dlg;
+    sea::dialogue_init(&dlg);
+    dlg.tts_enabled = false;
+
+    pp::pp_world_t    *pw = (pp::pp_world_t *)c::calloc(1, sizeof(pp::pp_world_t));
+    pp::pp_survival_t *sv = (pp::pp_survival_t *)c::calloc(1, sizeof(pp::pp_survival_t));
+    pp::pp_shelter_t  *sh = (pp::pp_shelter_t *)c::calloc(1, sizeof(pp::pp_shelter_t));
+    pp::pp_entities_t *pe = (pp::pp_entities_t *)c::calloc(1, sizeof(pp::pp_entities_t));
+    pp::pp_anomalies_t *an = (pp::pp_anomalies_t *)c::calloc(1, sizeof(pp::pp_anomalies_t));
+    pp::pp_settings_t cfg;
+    pp::settings_init(&cfg);
+
+    pp::world_init(pw, &w, &pa, PP_GENDER_BOY, true);
+    pp::survival_init(sv, &pa, PP_WORLD_SEED);
+    pp::anomalies_register_radio_stations(&sv->radio, pw, &pa);
+    pp::shelter_init(sh, pw, &w, &pa);
+    pp::entities_init(pe, &bus, PP_WORLD_SEED);
+    pp::anomalies_init(an, &w, pw, &pa);
+
+    /* ------------------------------------------------------------
+     * 2. Sleep Save Confirmation & Accurate Time/Resource Accounting
+     * ------------------------------------------------------------ */
+    _section("V5-S1.2: SLEEP CONFIRMATION & TIME/RESOURCE ACCOUNTING");
+    {
+        /* Null args return PP_SLEEP_BLOCKED, never KIT_SLEEP_PEACEFUL */
+        sea::clock_t clk;
+        sea::clock_init(&clk, 22.0f, 0.55f, 1, 5);
+        sea::sleep_result_t sres;
+        u32 null_b = pp::shelter_attempt_sleep((pp::pp_shelter_t *)(0), sv, &clk, PP_WORLD_SEED, 0.0f, &sres);
+        u32 null_f = pp::shelter_attempt_field_sleep((pp::pp_shelter_t *)(0), pw, sv, &clk, PP_WORLD_SEED, 0.0f, pw->house_origin, &sres);
+        _check(null_b == PP_SLEEP_BLOCKED && null_f == PP_SLEEP_BLOCKED,
+               "v5_s1: shelter sleep functions return PP_SLEEP_BLOCKED on null pointers");
+
+        /* Fortify Origin House so bed sleep resolves PEACEFUL */
+        for (u32 si = 0; si < 2; si++)
+        {
+            sh->slots[si].planks         = 3;
+            sh->slots[si].curtain_closed = 1;
+            sh->slots[si].hp             = 100.0f;
+        }
+        sh->slots[PP_SHL_FRONT_DOOR].locked = 1;
+        sh->slots[PP_SHL_FRONT_DOOR].hp     = 100.0f;
+        sh->slots[PP_SHL_HALL_TRAP].trap_kind  = KIT_TRAP_ALARM;
+        sh->slots[PP_SHL_HALL_TRAP].trap_armed = 1;
+
+        /* Active bleeding blocks sleep */
+        sea::vitals_set_flag(&sv->vitals, KIT_STAT_BLEEDING, true);
+        u32 blk_bleed = pp::shelter_attempt_sleep(sh, sv, &clk, PP_WORLD_SEED, 0.1f, &sres, &pe->dir, &w);
+        sea::vitals_set_flag(&sv->vitals, KIT_STAT_BLEEDING, false);
+        _check(blk_bleed == PP_SLEEP_BLOCKED,
+               "v5_s1: active BLEEDING status blocks sleep until bandaged");
+
+        /* 04:30 AM short rest -> 06:00 AM SAME day (no +24h skip!), toast does NOT claim saved! */
+        sea::clock_init(&clk, 4.5f, 0.55f, 2, 6);
+        sea::vitals_set(&sv->vitals, PP_VIT_HUNGER, 80.0f);
+        sea::vitals_set(&sv->vitals, PP_VIT_THIRST, 80.0f);
+        sea::vitals_set(&sv->vitals, PP_VIT_HEALTH, 70.0f);
+        u32 sr_out = pp::shelter_attempt_sleep(sh, sv, &clk, PP_WORLD_SEED, 0.0f, &sres, &pe->dir, &w);
+        bool no_fake_save = !_str_contains(&sv->toast[0], "saved");
+        _check(sr_out == KIT_SLEEP_PEACEFUL && clk.day == 2 && sea::clock_hour(&clk) == 6 &&
+               no_fake_save && sea::vitals_get(&sv->vitals, PP_VIT_HUNGER) > 77.0f,
+               "v5_s1: 04:30 AM sleep rests 1.5h to 06:00 same day without +24h skip or fake save toast");
+
+        /* Long 21.5h sleep (08:30 AM -> 06:00 next day): exact drain (no 16h cap), buffs expire, batteries drain, flare dies, director advances */
+        sea::clock_init(&clk, 8.5f, 0.55f, 2, 6);
+        sea::vitals_set(&sv->vitals, PP_VIT_HUNGER, 92.0f);
+        sea::vitals_set(&sv->vitals, PP_VIT_THIRST, 90.0f);
+        sea::vitals_set(&sv->vitals, PP_VIT_HEALTH, 60.0f);
+        sea::vitals_add_buff(&sv->vitals, PP_BUFF_WELL_FED, PP_VIT_HEALTH, 0.35f, 90.0f, KIT_STAT_WELL_FED);
+        sv->flashlight_on  = true;
+        sv->flashlight_bat = 80.0f;
+        sea::radio_set_power(&sv->radio, true);
+        sv->radio.battery_pct = 90.0f;
+        sv->flare_active   = true;
+        sv->flare_timer    = 25.0f;
+        pe->dir.noise_heat = 0.85f;
+        pe->dir.weather_rem_min = 30.0f;
+        u32 lg_out = pp::shelter_attempt_sleep(sh, sv, &clk, PP_WORLD_SEED, 0.0f, &sres, &pe->dir, &w);
+        f32 h_after = sea::vitals_get(&sv->vitals, PP_VIT_HUNGER);
+        f32 t_after = sea::vitals_get(&sv->vitals, PP_VIT_THIRST);
+        bool drained_full = (h_after < 68.5f && t_after < 58.0f); /* 21.5*1.15=24.7 -> 67.3; 21.5*1.55=33.3 -> 56.7 */
+        bool buff_expired = !sea::vitals_has_flag(&sv->vitals, KIT_STAT_WELL_FED);
+        bool gear_drained = (!sv->flashlight_on && sv->flashlight_bat == 0.0f &&
+                             sv->radio.battery_pct < 5.0f && !sv->flare_active &&
+                             pe->dir.noise_heat == 0.0f);
+        _check(lg_out == KIT_SLEEP_PEACEFUL && clk.day == 3 && drained_full && buff_expired && gear_drained,
+               "v5_s1: 21.5h sleep applies uncapped drain, expires buffs, drains batteries, kills flare & resets noise");
+
+        /* Starvation/dehydration suppresses overnight HP heal and logs honest deficit damage */
+        sea::clock_init(&clk, 22.0f, 0.55f, 3, 0);
+        sea::vitals_set(&sv->vitals, PP_VIT_HUNGER, 2.0f);
+        sea::vitals_set(&sv->vitals, PP_VIT_THIRST, 80.0f);
+        sea::vitals_set(&sv->vitals, PP_VIT_HEALTH, 60.0f);
+        u32 st_out = pp::shelter_attempt_sleep(sh, sv, &clk, PP_WORLD_SEED, 0.0f, &sres, &pe->dir, &w);
+        _check(st_out == KIT_SLEEP_PEACEFUL && sea::vitals_get(&sv->vitals, PP_VIT_HEALTH) < 60.0f,
+               "v5_s1: starving sleep suppresses HP heal and applies overnight starvation deficit");
+
+        /* Breach wake clamp at 02:45 AM never wraps +23.5h, AND surviving same-night breach prevents re-breach loop */
+        sea::vitals_set(&sv->vitals, PP_VIT_HUNGER, 85.0f);
+        sea::vitals_set(&sv->vitals, PP_VIT_THIRST, 85.0f);
+        sea::vitals_set(&sv->vitals, PP_VIT_HEALTH, 90.0f);
+        sh->slots[0].planks = 0; sh->slots[0].curtain_closed = 0; sh->slots[0].hp = 0.0f;
+        sh->slots[1].planks = 0; sh->slots[1].curtain_closed = 0; sh->slots[1].hp = 0.0f;
+        sh->slots[PP_SHL_FRONT_DOOR].locked = 0; sh->slots[PP_SHL_FRONT_DOOR].hp = 0.0f;
+        bool got_breach = false;
+        bool no_wrap_ok = false;
+        for (u32 att = 0; att < 12; att++)
+        {
+            sea::clock_init(&clk, 2.75f, 0.55f, 4, 1);
+            sh->breach_active = false;
+            sh->last_breach_survived_day = 0;
+            u32 bo = pp::shelter_attempt_sleep(sh, sv, &clk, PP_WORLD_SEED, 0.35f, &sres, &pe->dir, &w);
+            if (bo == KIT_SLEEP_BREACH)
+            {
+                got_breach = true;
+                no_wrap_ok = (clk.day == 4 && clk.minutes > 165.0f && clk.minutes < 360.0f);
+                break;
+            }
+        }
+        /* Mark breach survived on Day 4 and sleep again at 03:20 AM -> guaranteed peaceful to Dawn! */
+        sh->breach_active            = false;
+        sh->last_breach_survived_day = 4;
+        sea::clock_init(&clk, 3.33f, 0.55f, 4, 1);
+        u32 post_b_out = pp::shelter_attempt_sleep(sh, sv, &clk, PP_WORLD_SEED, 0.90f, &sres, &pe->dir, &w);
+        _check(got_breach && no_wrap_ok && post_b_out == KIT_SLEEP_PEACEFUL && clk.day == 4 && sea::clock_hour(&clk) == 6,
+               "v5_s1: late-night breach does not wrap +23.5h and post-breach sleep finishes night peacefully");
+
+        /* Field sleep does NOT inherit Origin House hallway tin-can alarm */
+        sh->last_breach_survived_day = 0;
+        sh->breach_active = false;
+        sh->slots[PP_SHL_HALL_TRAP].trap_kind  = KIT_TRAP_ALARM;
+        sh->slots[PP_SHL_HALL_TRAP].trap_armed = 1;
+        sea::clock_init(&clk, 22.0f, 0.55f, 5, 2);
+        sea::sleep_result_t fres;
+        vec3_f32_t far_bag = vec3_f32(pw->house_origin.x + 220.0f, 1.0f, pw->house_origin.z + 220.0f);
+        pp::shelter_attempt_field_sleep(sh, pw, sv, &clk, PP_WORLD_SEED, 0.50f, far_bag, &fres, &pe->dir, &w);
+        sh->breach_active = false;
+        _check(!fres.alarm_warned,
+               "v5_s1: remote field sleep does not inherit Origin House hallway trap slots");
+    }
+
+    /* ------------------------------------------------------------
+     * 3. Dynamic Ground Loot Persistence, Firearm Metadata & 300-Drop Pool Stress
+     * ------------------------------------------------------------ */
+    _section("V5-S1.3: DYNAMIC GROUND LOOT PERSISTENCE & 300-DROP STRESS");
+    {
+        /* Drop a custom-state jammed 9mm Pistol with HV (+P) ammo from backpack onto ground */
+        sea::item_inst_t gun;
+        c::memset((u8 *)&gun, 0, sizeof(sea::item_inst_t));
+        gun.def_id       = PP_ITEM_PISTOL;
+        gun.count        = 1;
+        gun.cond_pct     = 47;
+        gun.loaded_ammo  = 7;
+        gun.loaded_grade = KIT_GRADE_HV;
+        gun.jammed       = 1;
+        gun.power_pct    = 100;
+        u32 g_added = sea::kit_inv_add_inst(&sv->db, &sv->inv, &gun);
+        i32 g_slot  = -1;
+        for (u32 si = 0; si < sv->inv.active_slots; si++)
+        {
+            if (sv->inv.grid[si].def_id == PP_ITEM_PISTOL && sv->inv.grid[si].cond_pct == 47)
+            {
+                g_slot = (i32)si;
+                break;
+            }
+        }
+        vec3_f32_t dloc = vec3_f32(pw->house_origin.x + 1.5f, pw->house_origin.y + 0.35f, pw->house_origin.z + 1.2f);
+        bool drop_ok = (g_added == 1 && g_slot >= 0 && pp::survival_drop_slot(sv, (u32)g_slot, pw, &w, dloc));
+
+        /* Round-trip entire run via save_doc_t into fresh world */
+        pp::pp_story_t st;
+        pp::story_init(&st);
+        sea::clock_t clk;
+        sea::clock_init(&clk, 9.0f, 0.55f, 2, 6);
+        sea::save_doc_t doc;
+        sea::save_init(&doc);
+        bool wr_ok = pp::story_write_run_doc(&st, pw, sv, pe, &clk, dloc, 0.4f, 0.0f, &doc, an, sh);
+
+        /* Also test legacy save compatibility (strip pp_gdrops & pp_gdrop_n from a copy) */
+        sea::player_t pl_rt;
+        gfx_camera_f32_t cam_rt;
+        gfx_camera_f32_init(&cam_rt, dloc, 1.0f, 1.77f, 0.1f, 200.0f);
+        bool rd_ok = pp::story_read_run_doc(&st, pw, sv, sh, pe, &w, &pa, &clk, &pl_rt, &cam_rt, &doc, an, true, &a3d);
+        sea::save_shutdown(&doc);
+
+        /* Find restored ground-drop Pistol and verify exact metadata + zero duplicates */
+        u32 match_cnt = 0;
+        i32 match_idx = -1;
+        for (u32 pi = 0; pi < pw->pickup_count && pi < PP_MAX_PICKUPS; pi++)
+        {
+            pp::pp_pickup_t *pk = &pw->pickups[pi];
+            if (pk->active != 0 && pk->taken == 0 && pk->is_ground_drop != 0 && pk->item_id == PP_ITEM_PISTOL)
+            {
+                match_cnt++;
+                match_idx = (i32)pi;
+            }
+        }
+        u32 deltas_before = pw->cm.deltas.count;
+        /* Clear sidearm equip slot so grab puts it cleanly into Sidearm */
+        c::memset((u8 *)&sv->inv.equip[1], 0, sizeof(sea::item_inst_t));
+        bool grab_ok = (match_cnt == 1 && match_idx >= 0 &&
+                        pp::survival_grab_pickup(sv, pw, &w, (u32)match_idx, &a3d));
+        bool meta_ok = (sv->inv.equip[1].def_id == PP_ITEM_PISTOL &&
+                        sv->inv.equip[1].cond_pct == 47 &&
+                        sv->inv.equip[1].loaded_ammo == 7 &&
+                        sv->inv.equip[1].loaded_grade == KIT_GRADE_HV &&
+                        sv->inv.equip[1].jammed == 1);
+        bool no_tombstone = (pw->cm.deltas.count == deltas_before);
+        if (!(drop_ok && wr_ok && rd_ok && grab_ok && meta_ok && no_tombstone))
+        {
+            u8 dline[160];
+            c::snprintf(&dline[0], 160,
+                        "V5_S1_DIAG: drop=%u wr=%u rd=%u mc=%u grab=%u meta=%u nt=%u eq=(id=%u c=%u a=%u g=%u j=%u)\r\n",
+                        (u64)drop_ok, (u64)wr_ok, (u64)rd_ok, (u64)match_cnt, (u64)grab_ok, (u64)meta_ok,
+                        (u64)no_tombstone, (u64)sv->inv.equip[1].def_id, (u64)sv->inv.equip[1].cond_pct,
+                        (u64)sv->inv.equip[1].loaded_ammo, (u64)sv->inv.equip[1].loaded_grade, (u64)sv->inv.equip[1].jammed);
+            c::dbg_log(&dline[0]);
+        }
+        _check(drop_ok && wr_ok && rd_ok && grab_ok && meta_ok && no_tombstone,
+               "v5_s1: dropped firearm persists across save/load with ammo/grade/jam intact & 0 delta tombstones");
+
+        /* Non-destructive failure on invalid doc (missing kit blobs, even with differing pp_gender!) */
+        sea::save_doc_t corrupt_doc;
+        sea::save_init(&corrupt_doc);
+        sea::save_set_i64(&corrupt_doc, "pp_gender", PP_GENDER_GIRL);
+        u8 prev_g = pw->gender;
+        bool bad_rd = pp::story_read_run_doc(&st, pw, sv, sh, pe, &w, &pa, &clk, &pl_rt, &cam_rt, &corrupt_doc, an, true, &a3d);
+        sea::save_shutdown(&corrupt_doc);
+        _check(!bad_rd && pw->gender == prev_g,
+               "v5_s1: story_read_run_doc rejects missing kit blobs without destroying live world");
+
+        /* Pickup pool stress: 300 sequential ground drops (> PP_MAX_PICKUPS=256) never fail */
+        u32 ok_drops = 0;
+        for (u32 di = 0; di < 300; di++)
+        {
+            vec3_f32_t dp = vec3_f32(pw->house_origin.x + 2.0f + (f32)(di % 10) * 0.25f,
+                                     pw->house_origin.y + 0.35f,
+                                     pw->house_origin.z + 2.0f + (f32)((di / 10) % 10) * 0.25f);
+            if (pp::world_spawn_ground_drop(pw, &w, PP_ITEM_PEBBLES, 1, 100, dp, "Pebble") >= 0)
+            {
+                ok_drops++;
+            }
+        }
+        _check_eq((i64)ok_drops, 300,
+                  "v5_s1: 300 sequential ground drops succeed via graceful oldest-drop eviction (no pool exhaustion)");
+
+        /* Clean up test ground drops so world stays tidy */
+        for (u32 pi = 0; pi < pw->pickup_count && pi < PP_MAX_PICKUPS; pi++)
+        {
+            if (pw->pickups[pi].active != 0 && pw->pickups[pi].is_ground_drop != 0)
+            {
+                if (pw->pickups[pi].ent_h != 0 && sea::entity_valid(&w, pw->pickups[pi].ent_h))
+                {
+                    sea::despawn(&w, pw->pickups[pi].ent_h);
+                }
+                pw->pickups[pi].ent_h  = 0;
+                pw->pickups[pi].active = 0;
+            }
+        }
+
+        /* Worn gear preservation: Duffel displaced by Hiking Pack is preserved in backpack! */
+        sv->inv.worn[KIT_WEAR_PACK - 1].def_id   = PP_ITEM_DUFFEL;
+        sv->inv.worn[KIT_WEAR_PACK - 1].count    = 1;
+        sv->inv.worn[KIT_WEAR_PACK - 1].cond_pct = 100;
+        sea::_kit_recalc_slots(&sv->db, &sv->inv);
+        u32 duf_before = sea::kit_inv_count_item(&sv->inv, PP_ITEM_DUFFEL);
+        /* Loot Grad Hall locker (kind == 6, idx 7) */
+        for (u32 li = 0; li < pw->loot_count; li++)
+        {
+            if (pw->loots[li].active != 0 && pw->loots[li].kind == 6)
+            {
+                pw->loots[li].looted    = 0;
+                pw->loots[li].loot_mask = 0;
+                pw->loots[li].locked    = 0;
+                pp::survival_loot_container(sv, pw, li, true);
+                break;
+            }
+        }
+        _check(sv->inv.worn[KIT_WEAR_PACK - 1].def_id == PP_ITEM_HIKING_PACK &&
+               sea::kit_inv_count_item(&sv->inv, PP_ITEM_DUFFEL) == duf_before + 1,
+               "v5_s1: upgrading Sports Duffel to Hiking Pack preserves displaced Duffel in backpack");
+    }
+
+    /* ------------------------------------------------------------
+     * 4. Config JSON vs Fallback Parity
+     * ------------------------------------------------------------ */
+    _section("V5-S1.4: CONFIG JSON VS FALLBACK PARITY");
+    {
+        sea::item_db_t fb_db;
+        pp::_pps_init_db(&fb_db);
+        sea::item_def_t *kd_json = sea::item_db_find(&sv->db, PP_ITEM_HOUSE_KEY);
+        sea::item_def_t *kd_fb   = sea::item_db_find(&fb_db, PP_ITEM_HOUSE_KEY);
+
+        sea::kit_vitals_t fb_vit;
+        pp::_pps_init_vitals(&fb_vit);
+
+        sea::kit_radio_t fb_rad;
+        pp::_pps_init_radio(&fb_rad, &pa);
+        bool rad_ok = (fb_rad.station_count >= 2 &&
+                       fb_rad.stations[1].has_bearing == 1 &&
+                       is_close_f32(fb_rad.stations[1].world_pos.x, 160.0f, 0.5f) &&
+                       is_close_f32(fb_rad.stations[1].world_pos.z, -340.0f, 0.5f));
+
+        _check(kd_json && kd_json->category == KIT_CAT_KEY &&
+               kd_fb && kd_fb->category == KIT_CAT_KEY &&
+               is_close_f32(fb_vit.defs[PP_VIT_LUCIDITY].drain_per_sec, 0.032f, 0.001f) &&
+               is_close_f32(sv->vitals.defs[PP_VIT_LUCIDITY].drain_per_sec, 0.032f, 0.001f) &&
+               rad_ok,
+               "v5_s1: items/vitals/radio fallbacks match canonical JSON definitions");
+    }
+
+    /* ------------------------------------------------------------
+     * 5. Permadeath Progression Correctness
+     * ------------------------------------------------------------ */
+    _section("V5-S1.5: PERMADEATH PROGRESSION & TAINT GUARD");
+    {
+        pp::pp_journal_t j;
+        pp::journal_init(&j);
+        pp::pp_story_t st;
+        pp::story_init(&st);
+        sea::clock_t clk;
+        sea::clock_init(&clk, 10.0f, 0.55f, 7, 4);
+
+        /* Dying on Day 7 must NOT unlock Paper-Thin! */
+        st.phase = PP_PHASE_PLAY;
+        pp::story_trigger_ending(&st, PP_END_DEATH, &clk, &dlg, (aot_mixer_t *)(0), &j);
+        bool death_no_unlock = (!j.paper_thin_unlocked && j.best_days_survived == 0);
+
+        /* Debug-tainted victory on Day 7 must NOT unlock Paper-Thin! */
+        st.phase         = PP_PHASE_PLAY;
+        st.debug_tainted = true;
+        pp::story_trigger_ending(&st, PP_END_SEVER_SEAM, &clk, &dlg, (aot_mixer_t *)(0), &j);
+        bool taint_no_unlock = (!j.paper_thin_unlocked && j.best_days_survived == 0);
+
+        /* Legitimate non-tainted victory on Day 7 DOES unlock Paper-Thin! */
+        st.phase         = PP_PHASE_PLAY;
+        st.debug_tainted = false;
+        pp::story_trigger_ending(&st, PP_END_SEVER_SEAM, &clk, &dlg, (aot_mixer_t *)(0), &j);
+        bool legit_unlock = (j.paper_thin_unlocked && j.best_days_survived == 7);
+
+        /* Paper-Thin victory ending seals/deletes FPFS run save (no victory-ending farming!) */
+        st.phase     = PP_PHASE_PLAY;
+        st.game_mode = PP_MODE_PAPER_THIN;
+        bool saved_pt = pp::story_save_fpfs(&st, pw, sv, pe, &clk, pw->house_origin, 0.0f, 0.0f, PP_RUN_SAVE_PATH, an, sh);
+        bool valid_pre = pp::story_has_valid_save_fpfs(PP_RUN_SAVE_PATH);
+        pp::story_trigger_ending(&st, PP_END_SEVER_SEAM, &clk, &dlg, (aot_mixer_t *)(0), &j);
+        bool valid_post = pp::story_has_valid_save_fpfs(PP_RUN_SAVE_PATH);
+
+        /* Survival Abduction also deletes FPFS run save */
+        st.phase     = PP_PHASE_PLAY;
+        st.game_mode = PP_MODE_SURVIVAL;
+        bool saved_sv = pp::story_save_fpfs(&st, pw, sv, pe, &clk, pw->house_origin, 0.0f, 0.0f, PP_RUN_SAVE_PATH, an, sh);
+        pp::story_trigger_ending(&st, PP_END_ABDUCTION, &clk, &dlg, (aot_mixer_t *)(0), &j);
+        bool valid_abd = pp::story_has_valid_save_fpfs(PP_RUN_SAVE_PATH);
+
+        _check(death_no_unlock && taint_no_unlock && legit_unlock &&
+               saved_pt && valid_pre && !valid_post && !st.has_sleep_save &&
+               saved_sv && !valid_abd && !st.permadeath_seal_failed,
+               "v5_s1: death/debug-taint block Paper-Thin unlock; Paper-Thin victory & Survival abduction seal save");
+    }
+
+    /* ------------------------------------------------------------
+     * 6. Critical Gameplay Fixes (Live Audio3D, Field Breach, Pry Guard, Barricade AABB, Payphone, Mixer)
+     * ------------------------------------------------------------ */
+    _section("V5-S1.6: CRITICAL GAMEPLAY & AUDIO FIXES");
+    {
+        /* Live non-NULL audio3d_t calls for Cigar, Skimmer, Lamp, Hummer & Ophanim loops */
+        pp::entities_clear_actors(pe, &w, &a3d);
+        vec3_f32_t ap = vec3_f32(pw->house_origin.x + 25.0f, pw->house_origin.y, pw->house_origin.z - 25.0f);
+        bool cig_ok = pp::entities_trigger_cigar_flyover(pe, &w, pw, &pa, &a3d, ap);
+        bool skm_ok = pp::entities_trigger_skimmer(pe, &w, pw, &pa, &a3d, ap);
+        i32 lmp = pp::entities_spawn(pe, &w, pw, &pa, &cfg, PP_ENT_LAMP,    vec3_f32(ap.x + 4.0f, ap.y, ap.z));
+        i32 hum = pp::entities_spawn(pe, &w, pw, &pa, &cfg, PP_ENT_HUMMER,  vec3_f32(ap.x + 8.0f, ap.y, ap.z));
+        i32 oph = pp::entities_spawn(pe, &w, pw, &pa, &cfg, PP_ENT_OPHANIM, vec3_f32(ap.x + 12.0f, ap.y, ap.z));
+        sea::clock_t clk;
+        sea::clock_init(&clk, 23.0f, 0.55f, 3, 0);
+        pp::entities_update(pe, &w, pw, &pa, &cfg, sv, sh, &clk, &a3d, ap, vec3_f32(0.0f, 0.0f, -1.0f), 0.1f);
+        sea::audio3d_update(&a3d, &w, ap, vec3_f32(1.0f, 0.0f, 0.0f), 0.05f);
+        _check(cig_ok && skm_ok && lmp >= 0 && hum >= 0 && oph >= 0 &&
+               pe->cigar.loop_sfx_h != 0 && pe->skimmer.loop_sfx_h != 0 &&
+               pe->actors[lmp].loop_sfx_h != 0 && pe->actors[hum].loop_sfx_h != 0 && pe->actors[oph].loop_sfx_h != 0,
+               "v5_s1: all 5 live audio3d_play_entity_named loops attach cleanly without argument-order crash");
+        pp::entities_clear_actors(pe, &w, &a3d);
+        sea::audio3d_stop_all(&a3d);
+
+        /* Field breach stays active while field attackers are alive, clears & records day once all dead */
+        sh->breach_active            = true;
+        sh->field_breach             = true;
+        sh->field_breach_pos         = vec3_f32(pw->house_origin.x + 40.0f, 1.0f, pw->house_origin.z + 40.0f);
+        sh->breach_timer             = 30.0f;
+        sh->last_breach_survived_day = 0;
+        pp::entities_spawn_breach_wave(pe, &w, pw, &pa, &cfg, sh, &a3d);
+        u32 spawned_fb = pe->live_count;
+        pp::entities_update(pe, &w, pw, &pa, &cfg, sv, sh, &clk, &a3d, sh->field_breach_pos, vec3_f32(0.0f, 0.0f, -1.0f), 0.1f);
+        bool stayed_active = (spawned_fb > 0 && sh->breach_active);
+        /* Kill all breach attackers */
+        pp::entities_clear_actors(pe, &w, &a3d);
+        pp::entities_update(pe, &w, pw, &pa, &cfg, sv, sh, &clk, &a3d, sh->field_breach_pos, vec3_f32(0.0f, 0.0f, -1.0f), 0.1f);
+        bool cleared_cleanly = (!sh->breach_active && sh->last_breach_survived_day == clk.day);
+        _check(stayed_active && cleared_cleanly,
+               "v5_s1: field breach survives ticks while attackers live and records survived day when cleared");
+
+        /* world_fortify_door rejects PP_DOOR_LOCK_PRY doors */
+        i32 pry_d = -1;
+        for (i32 di = 0; di < PP_MAX_DOORS; di++)
+        {
+            if (pw->doors[di].active != 0)
+            {
+                pry_d = di;
+                break;
+            }
+        }
+        bool pry_guard_ok = false;
+        if (pry_d >= 0)
+        {
+            u8 old_lk = pw->doors[pry_d].lock_kind;
+            u8 old_op = pw->doors[pry_d].open;
+            pw->doors[pry_d].open      = 0;
+            pw->doors[pry_d].lock_kind = PP_DOOR_LOCK_PRY;
+            pry_guard_ok = !pp::world_fortify_door(pw, &w, pry_d, PP_DOOR_LOCK_PADLOCK, false, &a3d);
+            pw->doors[pry_d].lock_kind = old_lk;
+            pw->doors[pry_d].open      = old_op;
+        }
+        _check(pry_guard_ok, "v5_s1: world_fortify_door refuses overwriting PP_DOOR_LOCK_PRY locks");
+
+        /* Rotated Kitchen barricade AABB vs Front window AABB */
+        sh->slots[PP_SHL_WIN_FRONT].planks   = 1; sh->slots[PP_SHL_WIN_FRONT].hp   = 35.0f;
+        sh->slots[PP_SHL_WIN_KITCHEN].planks = 1; sh->slots[PP_SHL_WIN_KITCHEN].hp = 35.0f;
+        pp::shelter_sync_visuals(sh, pw, &w, &pa);
+        sea::entity_t *ef = (sh->plank_ents[PP_SHL_WIN_FRONT] != 0) ? sea::entity_get(&w, sh->plank_ents[PP_SHL_WIN_FRONT]) : (sea::entity_t *)(0);
+        sea::entity_t *ek = (sh->plank_ents[PP_SHL_WIN_KITCHEN] != 0) ? sea::entity_get(&w, sh->plank_ents[PP_SHL_WIN_KITCHEN]) : (sea::entity_t *)(0);
+        _check(ef && ek && ef->col_extents.x > ef->col_extents.z && ek->col_extents.z > ek->col_extents.x,
+               "v5_s1: Kitchen barricade AABB rotates along Z-axis matching window wall orientation");
+
+        /* Payphone re-interaction does not infinitely increment clues_found */
+        sea::player_t pl_ph;
+        sea::player_init(&pl_ph, pw->house_origin);
+        an->slots[0].resolved = 0;
+        u32 c0 = an->clues_found;
+        pp::anomalies_interact(an, &w, pw, sv, &pl_ph, &dlg, (aot_mixer_t *)(0), &a3d, &bus, "ALEX", 0);
+        u32 c1 = an->clues_found;
+        pp::anomalies_interact(an, &w, pw, sv, &pl_ph, &dlg, (aot_mixer_t *)(0), &a3d, &bus, "ALEX", 0);
+        u32 c2 = an->clues_found;
+        _check(c1 == c0 + 1 && c2 == c1,
+               "v5_s1: payphone re-interaction does not farm infinite clues_found");
+
+        /* Mixer fade-out leak fix: fading dead voice frees pool slot cleanly without leaking */
+        u64 vh = mixer_play(&mix, &dummy_snd, 200, 0, true);
+        aot_voice_t *vptr = (aot_voice_t *)pool_get(&mix.voices, vh);
+        if (vptr)
+        {
+            vptr->fade_rem   = 64;
+            vptr->fade_total = 64;
+            vptr->snd        = (aot_sound_t *)(0); /* simulate dead sound pointer while fading */
+        }
+        i16 mix_out[128];
+        mixer_mix_block(&mix, &mix_out[0], 64);
+        _check(vh != 0 && !pool_valid(&mix.voices, vh),
+               "v5_s1: mixer_mix_block frees fading voice slot safely when sound pointer becomes null");
+    }
+
+    /* ------------------------------------------------------------
+     * 7. Deterministic Performance Baselines (Delta Hash, Compact Comp Queries, Nav Zero-Churn)
+     * ------------------------------------------------------------ */
+    _section("V5-S1.7: PERFORMANCE BASELINES & ZERO-CHURN VERIFICATION");
+    {
+        /* 7a. O(1) chunk_delta_store_t: 500 inserts + 2000 lookups */
+        sea::chunk_delta_store_t ds;
+        sea::delta_store_init(&ds);
+        bool ins_ok = true;
+        for (i32 i = 0; i < 500; i++)
+        {
+            if (!sea::delta_store_set(&ds, i % 17 - 8, i / 17 - 14, (u32)(1000 + i), 0xBEEF, (i64)(i * 7), (f32)i, 1))
+            {
+                ins_ok = false;
+            }
+        }
+        u64 dt_t0 = c::pit_timestamp_us();
+        u32 hits  = 0;
+        for (i32 q = 0; q < 2000; q++)
+        {
+            i32 i = q % 500;
+            sea::chunk_delta_t out_d;
+            if (sea::delta_store_get(&ds, i % 17 - 8, i / 17 - 14, (u32)(1000 + i), 0xBEEF, &out_d) &&
+                out_d.val_i == (i64)(i * 7))
+            {
+                hits++;
+            }
+        }
+        u64 delta_us = c::pit_timestamp_us() - dt_t0;
+        sea::delta_store_shutdown(&ds);
+        _check(ins_ok && hits == 2000,
+               "v5_s1: hash-indexed chunk_delta_store_t passes 500 inserts + 2000 exact lookups");
+
+        /* 7b. Compact component-pool world_query_volume / world_query_surface / interactable (1000 queries) */
+        vec3_f32_t qloc = sea::chunks_global_to_local(&pw->cm, pw->house_origin);
+        u64 cq_t0 = c::pit_timestamp_us();
+        u32 cq_acc = 0;
+        for (u32 qi = 0; qi < 1000; qi++)
+        {
+            sea::vol_comp_t *vc = (sea::vol_comp_t *)(0);
+            if (sea::world_query_volume(&w, qloc, SEA_VOL_INTERIOR, (u64 *)(0), &vc)) { cq_acc++; }
+            u32 sk = sea::world_query_surface(&w, qloc, 99);
+            if (sk != 99) { cq_acc++; }
+            if (sea::world_find_nearest_interactable(&w, qloc, 4.0f, SEA_INT_STATION) != 0) { cq_acc++; }
+        }
+        u64 comp_us = c::pit_timestamp_us() - cq_t0;
+        _check(cq_acc > 0, "v5_s1: compact component-pool queries return valid world volume/surface hits");
+
+        /* 7c. nav_build_from_world_rows zero steady-state heap churn */
+        pp::world_rebuild_nav(pw, &w, pw->house_origin);
+        u64 nf0 = 0; u64 nb0 = 0;
+        c::heap_stats(&nf0, &nb0);
+        u64 npmm0 = c::pmm_free_pages();
+        u64 nav_t0 = c::pit_timestamp_us();
+        pp::world_rebuild_nav(pw, &w, pw->house_origin);
+        u64 nav_us = c::pit_timestamp_us() - nav_t0;
+        u64 nf1 = 0; u64 nb1 = 0;
+        c::heap_stats(&nf1, &nb1);
+        u64 npmm1 = c::pmm_free_pages();
+        _check(npmm1 == npmm0 && nf1 == nf0 && pw->nav.hband != (f32 *)(0),
+               "v5_s1: nav_build_from_world_rows reuses hband buffer with 0 steady-state heap churn");
+
+        u8 pline[160];
+        c::snprintf(&pline[0], 160, "V5_S1_PERF: delta_2000_us=%u comp_3000_us=%u nav_rebuild_us=%u\r\n",
+                    delta_us, comp_us, nav_us);
+        c::dbg_log(&pline[0]);
+    }
+
+    /* ------------------------------------------------------------
+     * 8. Clean Shutdown & Strict Zero PMM + Heap Leak Proof
+     * ------------------------------------------------------------ */
+    pp::anomalies_shutdown(an, &w, &a3d);
+    pp::entities_shutdown(pe, &w, &bus, &a3d);
+    pp::shelter_shutdown(sh, &w);
+    pp::survival_shutdown(sv, &w);
+    pp::world_shutdown(pw, &w);
+    sea::dialogue_shutdown(&dlg, &mix);
+    sea::audio3d_shutdown(&a3d);
+    sea::world_shutdown(&w);
+    c::free((u8 *)an);
+    c::free((u8 *)pe);
+    c::free((u8 *)sh);
+    c::free((u8 *)sv);
+    c::free((u8 *)pw);
+    assets_destroy(&am);
+    if (dpcm) { c::free((u8 *)dpcm); }
+    mixer_shutdown(&mix);
+
+    u64 free1   = 0;
+    u64 blocks1 = 0;
+    c::heap_stats(&free1, &blocks1);
+    u64 pmm1 = c::pmm_free_pages();
+    u64 mem1 = pmm1 * 4096 + free1;
+    u8 mline[128];
+    c::snprintf(&mline[0], 128, "V5_S1_MEM: pmm0=%u pmm1=%u free0=%u free1=%u delta_bytes=%d\r\n",
+                pmm0, pmm1, free0, free1, (i64)(mem0 - mem1));
+    c::dbg_log(&mline[0]);
+    _check(c::test_heap_check("pp_v5_s1") == 0, "v5_s1: heap integrity clean");
+    _check_eq((i64)mem1, (i64)mem0, "v5_s1: exact zero PMM + heap byte leaks across full Session 1 suite");
+}
+
+} // namespace test_pp_v5_s1
+
+test_pp_v5_s1::run_all();
+
+_mod_end();

@@ -71,6 +71,13 @@ struct pp_app_t
     bool             forest_in_lull;
     f32              forest_creak_accum;
     u32              forest_creak_seq;
+    bool             amb_submerged;
+    u8               amb_water_kind;      /* 0=dry, 1=flowing creek/brook, 2=calm lake/pond */
+    u8               _amb_wpad[2];
+    f32              water_mist_accum;
+    f32              water_disturb_accum;
+    u32              water_disturb_seq;
+    f32              rain_ripple_accum;
     u64              footstep_sfx_h;
     u64              wind_sfx_h;
     u64              heartbeat_sfx_h;
@@ -404,12 +411,28 @@ void app_update_biome_ambience(pp_app_t *app, vec3_f32_t gpos, f32 dt)
 
     u32  bid       = sea::biomes_sample_id(&app->world.bw, gpos.x, gpos.z);
     bool indoors   = world_is_inside_house(&app->world, gpos);
+    bool sub_now   = app->pl.head_submerged;
     f32  canopy    = forest_eval_canopy_cover(&app->world, gpos);
-    bool in_woods  = (!indoors && (canopy >= 0.30f || bid == PP_BIOME_PINES));
-    u32  eff_bid   = (in_woods && bid != PP_BIOME_CREEK && bid != PP_BIOME_ANOMALY_FLATS && bid != PP_BIOME_STRIP_MALL)
-                   ? PP_BIOME_PINES : bid;
+    bool in_woods  = (!indoors && !sub_now && (canopy >= 0.30f || bid == PP_BIOME_PINES));
+
+    /* Detect nearby water body class (creek/brook vs calm lake/pond) for distinct aquatic soundscape */
+    u8 cur_wkind = 0;
+    if (!indoors)
+    {
+        sea::water_info_t nwi;
+        f32 ndist = 99.0f;
+        if (world_water_shore_near(&app->world, gpos, 26.0f, &ndist, (vec3_f32_t *)(0), &nwi))
+        {
+            cur_wkind = (nwi.body_kind == SEA_WATER_BODY_LAKE || nwi.body_kind == SEA_WATER_BODY_POND) ? 2 : 1;
+        }
+    }
+
+    u32  eff_bid   = (cur_wkind != 0) ? PP_BIOME_CREEK
+                   : ((in_woods && bid != PP_BIOME_CREEK && bid != PP_BIOME_ANOMALY_FLATS && bid != PP_BIOME_STRIP_MALL)
+                      ? PP_BIOME_PINES : bid);
     f32  period    = 6.2f;
-    u8  *lname     = biome_ambience_loop_name(eff_bid, (app->amb_alt_toggle & 1) != 0, &period);
+    u8  *lname     = sub_now ? "sfx_creek_water_loop"
+                             : biome_ambience_loop_name(eff_bid, (app->amb_alt_toggle & 1) != 0, &period);
 
     /* Occasional natural ambient wind lulls inside deep woodland (eerie stillness before breeze returns) */
     bool prev_lull = app->forest_in_lull;
@@ -444,8 +467,9 @@ void app_update_biome_ambience(pp_app_t *app, vec3_f32_t gpos, f32 dt)
     }
 
     bool need_restart = (app->amb_biome_id != (eff_bid + 1) || app->amb_covered != indoors ||
+                         app->amb_submerged != sub_now || app->amb_water_kind != cur_wkind ||
                          app->forest_in_lull != prev_lull || app->wind_sfx_h == 0);
-    if (eff_bid == PP_BIOME_ANOMALY_FLATS)
+    if (!sub_now && eff_bid == PP_BIOME_ANOMALY_FLATS)
     {
         app->wind_sfx_accum = app->wind_sfx_accum + dt;
         if (app->wind_sfx_accum >= 14.0f)
@@ -459,17 +483,32 @@ void app_update_biome_ambience(pp_app_t *app, vec3_f32_t gpos, f32 dt)
 
     if (need_restart)
     {
-        app->amb_biome_id = eff_bid + 1;
-        app->amb_covered  = indoors;
+        app->amb_biome_id   = eff_bid + 1;
+        app->amb_covered    = indoors;
+        app->amb_submerged  = sub_now;
+        app->amb_water_kind = cur_wkind;
         if (app->wind_sfx_h != 0)
         {
             sea::audio3d_stop(&app->a3d, app->wind_sfx_h);
             app->wind_sfx_h = 0;
         }
-        f32 gain = 0.16f;
-        if (indoors)
+        f32 gain  = 0.16f;
+        f32 pitch = 1.0f;
+        if (sub_now)
+        {
+            /* Heavily attenuated muffled deep-water ambience while submerged */
+            gain  = 0.09f;
+            pitch = 0.56f;
+        }
+        else if (indoors)
         {
             gain = (eff_bid == PP_BIOME_STRIP_MALL) ? 0.14f : 0.05f;
+        }
+        else if (cur_wkind == 2)
+        {
+            /* Serene calm lakeside/pond water lapping (distinct from rushing creeks!) */
+            gain  = app->forest_in_lull ? 0.07f : 0.11f;
+            pitch = 0.78f;
         }
         else if (eff_bid == PP_BIOME_PINES)
         {
@@ -483,7 +522,7 @@ void app_update_biome_ambience(pp_app_t *app, vec3_f32_t gpos, f32 dt)
         {
             gain = 0.18f;
         }
-        app->wind_sfx_h = sea::audio3d_play_at_named(&app->a3d, lname, gpos, 4.0f, 40.0f, gain, 1.0f, true);
+        app->wind_sfx_h = sea::audio3d_play_at_named(&app->a3d, lname, gpos, 4.0f, 40.0f, gain, pitch, true);
     }
     else if (app->wind_sfx_h != 0)
     {
@@ -491,7 +530,7 @@ void app_update_biome_ambience(pp_app_t *app, vec3_f32_t gpos, f32 dt)
     }
 
     /* Subtle distant woodland branch movement & timber creaks (calm, sparse, never jumpscare spam) */
-    if (in_woods)
+    if (in_woods && !sub_now)
     {
         app->forest_creak_accum = app->forest_creak_accum + dt;
         f32 creak_wait = 19.0f + (f32)((app->forest_creak_seq * 5) % 13);
@@ -521,7 +560,7 @@ void app_update_biome_ambience(pp_app_t *app, vec3_f32_t gpos, f32 dt)
     }
 
     /* Periodic atmospheric V4 biome one-shots (dock creak, windmill creak, highway gust) */
-    if (!indoors)
+    if (!indoors && !sub_now)
     {
         u8 *oname = biome_oneshot_name(bid);
         if (oname != (u8 *)(0))
@@ -792,6 +831,7 @@ void _pp_poll_name_keys(u8 *name_buf, u32 max_len)
 #define PP_TGT_SCRAP      17
 #define PP_TGT_PICKUP     18
 #define PP_TGT_PP4_LOOT   19
+#define PP_TGT_WATER_DRINK 20
 
 bool _pp_has_interact_los(pp_app_t *app, vec3_f32_t eye, vec3_f32_t pos, u64 ignore_ent_h = 0)
 {
@@ -1114,6 +1154,24 @@ u32 _pp_pick_interact_target(pp_app_t *app, vec3_f32_t gpos, i32 *out_idx, u8 *o
         }
     }
 
+    /* Shoreline freshwater drink interaction when aiming down at or wading in freshwater (no fishing in S4!) */
+    sea::water_info_t drink_wi;
+    c::memset((u8 *)&drink_wi, 0, sizeof(sea::water_info_t));
+    if (best_kind == PP_TGT_NONE && !app->pl.head_submerged && !app->world.bmx.riding)
+    {
+        vec3_f32_t whit;
+        if (fwd.y < -0.15f && world_raycast_water(&app->world, eye, fwd, 3.4f, &whit, &drink_wi) &&
+            drink_wi.is_freshwater)
+        {
+            best_kind = PP_TGT_WATER_DRINK;
+        }
+        else if (app->pl.in_water && !app->pl.swimming &&
+                 world_query_water(&app->world, gpos, &drink_wi, false) && drink_wi.is_freshwater)
+        {
+            best_kind = PP_TGT_WATER_DRINK;
+        }
+    }
+
     if (out_idx)
     {
         *out_idx = best_idx;
@@ -1233,6 +1291,11 @@ u32 _pp_pick_interact_target(pp_app_t *app, vec3_f32_t gpos, i32 *out_idx, u8 *o
         else if (best_kind == PP_TGT_LOOT_EMPTY && best_idx >= 0)
         {
             c::snprintf(out_buf, cap, "%s (Already Searched)", &app->world.loots[best_idx].label[0]);
+        }
+        else if (best_kind == PP_TGT_WATER_DRINK)
+        {
+            u8 *wnm = (drink_wi.body_name[0] != 0) ? &drink_wi.body_name[0] : "Freshwater";
+            c::snprintf(out_buf, cap, "[E] Drink Cool Freshwater (%s)", wnm);
         }
     }
     return best_kind;
@@ -1766,6 +1829,39 @@ void _pp_handle_interact(pp_app_t *app, vec3_f32_t gpos, bool blinds_key)
         app->surv.craft_cat   = (kind == PP_TGT_STOVE) ? 2 : 3;
         app->surv.craft_page  = 0;
         sea::set_mouse_look(&app->eng, false);
+        return;
+    }
+
+    if (kind == PP_TGT_WATER_DRINK)
+    {
+        sea::water_info_t wi;
+        vec3_f32_t eye_w = vec3_f32(gpos.x, gpos.y + app->pl.eye_height, gpos.z);
+        vec3_f32_t whit  = gpos;
+        bool ok_w = world_raycast_water(&app->world, eye_w, app->eng.cam.forward, 3.6f, &whit, &wi);
+        if (!ok_w)
+        {
+            ok_w = world_query_water(&app->world, gpos, &wi, false);
+            whit = vec3_f32(gpos.x, wi.surface_y, gpos.z);
+        }
+        if (ok_w && wi.is_freshwater)
+        {
+            f32 cur_thr = sea::vitals_get(&app->surv.vitals, PP_VIT_THIRST);
+            if (cur_thr >= 96.0f)
+            {
+                survival_toast(&app->surv, "You aren't thirsty right now.");
+            }
+            else
+            {
+                sea::vitals_add(&app->surv.vitals, PP_VIT_THIRST, 18.0f);
+                sea::audio3d_play_at_named(&app->a3d, "sfx_step_water_a", whit, 1.5f, 12.0f, 0.45f, 1.15f);
+                sea::water_emit_ripple(&app->particles, sea::chunks_global_to_local(&app->world.cm, whit),
+                                       0.16f, 0.72f, 0.65f);
+                u8 dmsg[96];
+                c::snprintf(&dmsg[0], 96, "Drank cool freshwater from %s (+18 Thirst).",
+                            (wi.body_name[0] != 0) ? &wi.body_name[0] : "the shoreline");
+                survival_toast(&app->surv, &dmsg[0]);
+            }
+        }
         return;
     }
 
@@ -3059,7 +3155,10 @@ void paper_plains_run()
                     app->eng.cam.fov_deg = 65.0f + (zoom_fov - 65.0f) * clamp_f32(app->surv.fp_anim.ads_blend, 0.0f, 1.0f);
                 }
                 sea::player_sync_camera(&app->pl, &app->eng.cam);
-                f32 headbob_y = sin_f32(app->surv.walk_bob_phase * 2.0f) * 0.028f * app->surv.walk_bob_amp - app->surv.land_dip;
+                /* Damp headbob while swimming so camera never oscillates across the waterline! */
+                f32 headbob_y = app->pl.swimming
+                              ? 0.0f
+                              : (sin_f32(app->surv.walk_bob_phase * 2.0f) * 0.028f * app->surv.walk_bob_amp - app->surv.land_dip);
                 app->eng.cam.pos.y = app->eng.cam.pos.y + headbob_y;
                 sea::telemetry_add_phys(&app->tel, phys_t0);
 
@@ -3077,6 +3176,39 @@ void paper_plains_run()
                 }
                 update_player_footsteps(&app->world, &app->surv, &app->pl, &app->a3d,
                                         prev_gpos, gpos, prev_on_ground, dt, &app->footstep_sfx_h, &app->particles);
+                /* Crisp water-entry, plunge-underwater, resurfacing & swimming wake splash disturbances */
+                if (!app->surv.was_in_water && app->pl.in_water)
+                {
+                    vec3_f32_t sl_p = vec3_f32(app->pl.feet_pos.x, app->pl.water_surface_y, app->pl.feet_pos.z);
+                    sea::water_emit_splash(&app->particles, &app->surv.rng, sl_p,
+                                           app->pl.swimming ? 1.35f : 0.78f);
+                    sea::audio3d_play_at_named(&app->a3d, "sfx_step_water_a", gpos, 1.5f, 16.0f, 0.55f, 0.92f);
+                }
+                else if (!app->surv.was_submerged && app->pl.head_submerged)
+                {
+                    vec3_f32_t sl_p = vec3_f32(app->pl.feet_pos.x, app->pl.water_surface_y, app->pl.feet_pos.z);
+                    sea::water_emit_splash(&app->particles, &app->surv.rng, sl_p, 1.15f);
+                    sea::audio3d_play_at_named(&app->a3d, "sfx_step_water_b", gpos, 1.5f, 14.0f, 0.48f, 0.68f);
+                }
+                else if (app->surv.was_submerged && !app->pl.head_submerged)
+                {
+                    vec3_f32_t sl_p = vec3_f32(app->pl.feet_pos.x, app->pl.water_surface_y, app->pl.feet_pos.z);
+                    sea::water_emit_ripple(&app->particles, sl_p, 0.28f, 1.18f, 0.80f);
+                    sea::audio3d_play_at_named(&app->a3d, "sfx_step_water_a", gpos, 1.5f, 14.0f, 0.40f, 1.12f);
+                }
+                if (app->pl.swimming && !app->pl.head_submerged)
+                {
+                    f32 sw_spd = sqrt_f32(app->pl.vel.x * app->pl.vel.x + app->pl.vel.z * app->pl.vel.z);
+                    app->surv.swim_stroke_accum = app->surv.swim_stroke_accum + dt * (0.55f + sw_spd * 0.35f);
+                    if (app->surv.swim_stroke_accum >= 0.85f)
+                    {
+                        app->surv.swim_stroke_accum = 0.0f;
+                        vec3_f32_t sl_p = vec3_f32(app->pl.feet_pos.x, app->pl.water_surface_y, app->pl.feet_pos.z);
+                        sea::water_emit_ripple(&app->particles, sl_p, 0.24f, 1.15f, 0.90f);
+                    }
+                }
+                app->surv.was_in_water  = app->pl.in_water;
+                app->surv.was_submerged = app->pl.head_submerged;
                 f32 dist0 = sqrt_f32(gpos.x * gpos.x + gpos.z * gpos.z);
                 if (dist0 > app->story.max_dist_m)
                 {
@@ -3328,6 +3460,96 @@ void paper_plains_run()
         app->eng.world.fog_end = clamp_f32((112.0f * app->cfg.fog_scale) / fmult, 18.0f, 130.0f);
         sea::sky_eval_clock(&app->sky, &app->clk);
         world_sync_distant_atmosphere(&app->world, app->sky.horizon_color, fmult);
+        sea::weather_def_t *wdef_fx = sea::director_cur_weather(&app->ents.dir);
+        f32 rain_int = 0.0f;
+        if (wdef_fx)
+        {
+            if (wdef_fx->id == PP_WEATHER_SQUALL)       { rain_int = 0.85f; }
+            else if (wdef_fx->id == PP_WEATHER_DRIZZLE) { rain_int = 0.45f; }
+        }
+        vec3_f32_t cam_g_fx = sea::chunks_local_to_global(&app->world.cm, app->eng.cam.pos);
+        world_sync_water_fx(&app->world, &app->eng.world, cam_g_fx, &app->sky, rain_int, dt, false);
+
+        /* Morning mist skimming over lakes/creeks, rain impact ripples & rare subtle deep-water disturbances */
+        if (app->story.phase == PP_PHASE_PLAY && !app->pause_open)
+        {
+            vec3_f32_t pg_fx = sea::chunks_local_to_global(&app->world.cm, app->pl.feet_pos);
+            u32 w_hr = sea::clock_hour(&app->clk);
+            bool mist_time = ((w_hr >= 5 && w_hr <= 9) || (wdef_fx && wdef_fx->id == PP_WEATHER_FOG));
+            if (mist_time)
+            {
+                app->water_mist_accum = app->water_mist_accum + dt;
+                if (app->water_mist_accum >= 0.75f)
+                {
+                    app->water_mist_accum = 0.0f;
+                    f32 wmd = 99.0f;
+                    vec3_f32_t wmp;
+                    if (world_water_shore_near(&app->world, pg_fx, 34.0f, &wmd, &wmp, (sea::water_info_t *)(0)))
+                    {
+                        f32 jx = sea::rng_range_f32(&app->surv.rng, -8.0f, 8.0f);
+                        f32 jz = sea::rng_range_f32(&app->surv.rng, -8.0f, 8.0f);
+                        sea::water_sample_t ms;
+                        if (sea::water_sample_at(&app->world.water, &app->world.ter, wmp.x + jx, wmp.z + jz, &ms, &app->world.bw))
+                        {
+                            vec3_f32_t ml = sea::chunks_global_to_local(&app->world.cm,
+                                                                        vec3_f32(wmp.x + jx, ms.surface_y + 0.25f, wmp.z + jz));
+                            sea::particles_emit(&app->particles, ml, vec3_f32(0.18f, 0.06f, 0.12f),
+                                                vec3_f32(0.0f, 0.0f, 0.0f), 0.9f, 2.2f, 3.6f,
+                                                0xFFD8EAEF, 0xFFB8D4DE, SEA_BLEND_ALPHA, 28, 0);
+                        }
+                    }
+                }
+            }
+            if (rain_int > 0.10f)
+            {
+                app->rain_ripple_accum = app->rain_ripple_accum + dt;
+                if (app->rain_ripple_accum >= 0.16f)
+                {
+                    app->rain_ripple_accum = 0.0f;
+                    for (i32 ri = 0; ri < 2; ri++)
+                    {
+                        f32 rx = pg_fx.x + sea::rng_range_f32(&app->surv.rng, -16.0f, 16.0f);
+                        f32 rz = pg_fx.z + sea::rng_range_f32(&app->surv.rng, -16.0f, 16.0f);
+                        sea::water_sample_t rs;
+                        if (sea::water_sample_at(&app->world.water, &app->world.ter, rx, rz, &rs, &app->world.bw))
+                        {
+                            vec3_f32_t rl = sea::chunks_global_to_local(&app->world.cm, vec3_f32(rx, rs.surface_y, rz));
+                            sea::water_emit_ripple(&app->particles, rl, 0.10f, 0.58f, 0.50f, 0xFFE6F4F8, 0xFF96B8C4, 140);
+                        }
+                    }
+                }
+            }
+            /* Subtle, rare, unexplained distant surface disturbance out in deep lake/pond water (never a jumpscare!) */
+            if (!app->pl.head_submerged)
+            {
+                app->water_disturb_accum = app->water_disturb_accum + dt;
+                f32 wait_d = ((w_hr >= 19 || w_hr < 6) ? 38.0f : 56.0f) + (f32)((app->water_disturb_seq * 7) % 17);
+                if (app->water_disturb_accum >= wait_d)
+                {
+                    app->water_disturb_accum = 0.0f;
+                    app->water_disturb_seq++;
+                    f32 wd_d = 99.0f;
+                    vec3_f32_t wdp;
+                    sea::water_info_t dwi;
+                    if (world_water_shore_near(&app->world, pg_fx, 34.0f, &wd_d, &wdp, &dwi) &&
+                        (dwi.body_kind == SEA_WATER_BODY_LAKE || dwi.body_kind == SEA_WATER_BODY_POND))
+                    {
+                        f32 ang = (f32)(app->water_disturb_seq * 97) * 0.01745f;
+                        f32 px  = wdp.x + cos_f32(ang) * 14.0f;
+                        f32 pz  = wdp.z + sin_f32(ang) * 14.0f;
+                        sea::water_sample_t ds;
+                        if (sea::water_sample_at(&app->world.water, &app->world.ter, px, pz, &ds, &app->world.bw) &&
+                            ds.depth > 1.25f)
+                        {
+                            vec3_f32_t dl = sea::chunks_global_to_local(&app->world.cm, vec3_f32(px, ds.surface_y, pz));
+                            sea::water_emit_ripple(&app->particles, dl, 0.35f, 2.25f, 1.85f, 0xFFD0E8EE, 0xFF5A8A9C, 150);
+                            sea::audio3d_play_at_named(&app->a3d, "sfx_step_water_b",
+                                                       vec3_f32(px, ds.surface_y, pz), 4.0f, 42.0f, 0.22f, 0.62f);
+                        }
+                    }
+                }
+            }
+        }
         /* Atmospheric interior & deep forest canopy contrast: subtle sun dimming, dappled light & woodland hollow mist */
         if (app->story.phase == PP_PHASE_PLAY ||
             (app->story.phase == PP_PHASE_CUTSCENE && sea::cutscene_is_playable(&app->cut)))
@@ -3500,9 +3722,22 @@ void paper_plains_run()
                 survival_sync_lights(&app->surv, &app->eng.world, &app->world.cm,
                                      &app->eng.cam, &app->particles, dt);
             }
-            sea::water_apply_underwater_fog(&app->world.water, &app->world.ter, &app->eng.cam,
-                                            &app->eng.r, &app->world.cm, &app->world.bw, &app->eng.world);
+            bool cam_uw = sea::water_apply_underwater_fog(&app->world.water, &app->world.ter, &app->eng.cam,
+                                                          &app->eng.r, &app->world.cm, &app->world.bw, &app->eng.world);
+            u32 uw_saved_zen = app->sky.zenith_color;
+            u32 uw_saved_hor = app->sky.horizon_color;
+            if (cam_uw)
+            {
+                /* Envelope underwater horizon & zenith cleanly in aquatic teal so no daytime sky seam peeks through */
+                app->sky.horizon_color = app->eng.r.fog_color;
+                app->sky.zenith_color  = gfx_color_lerp_256(app->eng.r.fog_color, gfx_rgb(76, 134, 146), 72);
+            }
             sea::render_world_sky(&app->eng.r, &app->eng.world, &app->eng.cam, &app->sky, !fp_active);
+            if (cam_uw)
+            {
+                app->sky.zenith_color  = uw_saved_zen;
+                app->sky.horizon_color = uw_saved_hor;
+            }
             if (fp_active)
             {
                 /* Grounded lower body (jeans/sneakers/shadow) + 3D impact particles tested against world depth */

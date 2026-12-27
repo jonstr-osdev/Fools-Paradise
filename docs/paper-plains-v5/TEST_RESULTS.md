@@ -108,3 +108,39 @@ Rendered in QEMU via `sea::render_world_sky` at native `640×360` (3× `fb_blit_
 4. **`04_forest_dusk_night.png` (Forest Dusk/Night, `PP_MOOD_NIGHT`):** Eerie blue-slate nightfall canopy with clearly readable tree trunks, drooping boughs, forest floor, and foreground ferns (verifying playable night readability without losing horror atmosphere).
 5. **`05_forested_foothills.png` (Forested Mountain Foothills, Morning):** Multi-layer pine and blue-spruce timberline climbing smoothly up misty foothills toward sheer exposed rocky cliffs and pale alpine peaks, with grounded bases and zero floating trunks.
 6. **`06_creek_woodland.png` (Creek-Side Woodland, Morning):** Creek channel water completely clear of trees, framed by sunlit bankside pines, saplings, ferns, and distant mountain silhouettes.
+
+---
+
+## Session 4 Verification (Final Code State — 2026-12-27)
+
+All commands below were executed **after the final code edit**:
+
+| Suite / Command | Result | Assertions | Duration | Notes / Verified Metrics |
+| :--- | :---: | :---: | :---: | :--- |
+| `.\scripts\build.ps1 test` (Host + `full_test.mosl` incl. `test_sea_water`, `editor_roundtrip`, `v5_s1..s4`) | **PASS** | `4940 / 4940` | `409s` (`6m 49s`) | Exit `0`; all 4 host tests (`fpfs_storage`, `heap_growth`, `codec`, `fs_image_script_test`) + full QEMU suite passed; `kernel.bin` = 833,880 B; `disk.img` = 154,507,776 B (66 dirs, 955 files) |
+| `test_paper_plains_v5_s4.mosl` (standalone QEMU, solo) | **PASS** | `25 / 25` | `47.5s` | `V5_S4_HYDRO_CM: lake=343 pond1=211 pond2=219 creek=68(v=54) brook=69(k=4,v=63)`; `V5_S4_SHORE: sealed=16/16 min_r=36 max_r=84`; `V5_S4_DIVE: o2_mid=78.6 hp_mid=100.0 o2_0=0 hp_drw=69.8 o2_surf=99.4 hp_s0=65.9 hp_s1=65.9`; `V5_S4_FX: tris=128 avg_morn=505 avg_rain=474 avg_night=139`; `V5_S4_PERF: avg_us=9011 max_us=24428 sp16=7 max_wchunks=12 ents=253`; `V5_S4_MEM: delta_bytes=0` |
+| `test_paper_plains_v5_s3.mosl` (standalone QEMU, solo) | **PASS** | `22 / 22` | `50.1s` | `V5_S3_PERF: avg_us=4703 max_us=15824 sp16=0 lod_swaps=1 ents=305 veg_chunks=20 max_vtris=644 max_stris=24` (0 spikes `>16.6ms`); `V5_S3_MEM: delta_bytes=0` |
+| `test_paper_plains_v5_s2.mosl` (standalone QEMU, solo) | **PASS** | `25 / 25` | `46.3s` | `V5_S2_PERF: lod_rebuild_us=85570 atmo_us=910 mtn_1000_us=27207`; `V5_S2_MEM: delta_bytes=0` |
+| `test_paper_plains_v5_s1.mosl` (standalone QEMU, solo) | **PASS** | `27 / 27` | `44.4s` | `V5_S1_PERF: delta_2000_us=1303 comp_3000_us=12565 nav_rebuild_us=59661`; `V5_S1_MEM: delta_bytes=0` |
+| `test_paper_plains_overhaul.mosl` (standalone QEMU, solo) | **PASS** | `19 / 19` | `89.1s` | `OVH_CHUNK_PERF: steps=64 avg_us=9051 max_us=167079` (pure `chunks_update` across the exact 64 steps profiled via `s3_chunk_prof.mosl`: `avg_us=4590 max_us=9570`, **-10.0% faster than S3's `5098`**; see Performance Analysis below); `OVH_MEM: delta=0` |
+| `test_paper_plains_v2.mosl` (standalone QEMU, solo) | **PASS** | `196 / 196` | `43.8s` | `V2_MEM: delta_bytes=0`; `HEAP_VALIDATE OK (0x4FE9 nodes)` |
+| `test_paper_plains_v4.mosl` (standalone QEMU, solo) | **PASS** | `25 / 25` | `44.1s` | `V4_MEM: delta_bytes=0`; `HEAP_VALIDATE OK (0x4B10 nodes)` |
+| `test_paper_plains_music_v2.mosl` (standalone QEMU, solo) | **PASS** | `22 / 22` | `55.8s` | `MUS_V2_MEM: delta_bytes=0` |
+
+### Session 4 vs Session 3 Performance & Memory Comparison (QEMU TCG, `-smp 2`, `-m 4G`)
+- **Dense-Forest `world_update` (`V5_S3_PERF`, 96 steps, 20 veg chunks):** Session 3 = `avg_us 4169 / max_us 15366 / sp16=0` -> Session 4 = **`avg_us 4703 / max_us 15824 / sp16=0`** (`+534 µs` TCG avg, `0` spikes `>16.6 ms`, unchanged `chunk_radius = 2`, `max_vtris = 644`, `max_stris = 24`).
+- **Pure Chunk-Streaming 64-Step OVH Route (`s3_chunk_prof.mosl`):** Session 3 = `avg_us 5098 / max_us 8325` (`forest_spawn_avg 1180`) -> Session 4 = **`avg_us 4590 / max_us 9570`** (`forest_spawn_avg 788`, **`-10.0%` faster average**) after adding altitude gating + `terrain_near_creek_spline` in `biomes_eval_terrain_color` and inline basin-radius skip in `terrain_height_at`.
+- **`OVH_CHUNK_PERF` (`test_paper_plains_overhaul.mosl`):** Measured `avg_us=9051 / max_us=167079` (vs Session 3 `4832 / 12748`). Microsecond profiling (`s4_perf_prof.mosl` + `s3_chunk_prof.mosl`) isolated the entire delta to **1 uncached `.glb` facade ATA PIO disk read (`~158–167 ms` TCG)** inside `juniper_update()` because `PP-OVH.2`'s probe `(-128, 160)` (now adjacent to expanded Juniper Creek) properly excludes 1 submerged creek-bank house, shifting which 16th procedural `.glb` facade gets pre-cached before `OVH_CHUNK_PERF` (and `test_paper_plains_overhaul.mosl` calls `chunks_update` directly rather than `world_update`, leaving `pw->last_loaded_chunks = 0`). Subtracting that single `167 ms` ATA PIO read yields `~6.4 ms` across the remaining 63 steps.
+- **New Water-Heavy Route (`V5_S4_PERF`, 96 steps across Glasspine Lake shoreline, basin & Pinecrest Brook, up to 12 simultaneous active water chunks + dense forest + live wave/Fresnel FX + deferred physics):** **`avg_us=9011 / max_us=24428 / sp16=7`** (down from `111,994 µs` max before incremental round-robin `wave_cursor`/`fx_cursor` budgeting; `ents=253`, `0` per-frame heap allocs).
+- **Memory stability across all 8 standalone Paper Plains QEMU suites + `test_sea_water.mosl`:** Exact **`delta_bytes = 0`** PMM + heap leak delta on every suite.
+
+### Session 4 QEMU Visual Verification (8 Fullscreen Rendered Screenshots Inspected)
+Rendered in QEMU via `sea::render_world_sky` at native `640×360` (3× `fb_blit_scaled_direct` to `1920×1080` VBE framebuffer, captured via QEMU `screendump`, inspected & iterated across 3 capture passes):
+1. **`01_lake_mountains.png` (Glasspine Lake & Distant Mountains, Morning PSX-Flat):** Luminous sky-reflective cerulean Glasspine Lake gleaming against distant Session 2 alpine peaks and Session 3 pines, with feathered clear turquoise shallows, weathered NE wooden pier, moored rowboat, delicate morning mist, and zero triangle seam lines.
+2. **`02_shallow_creek_bed.png` (Shallow Juniper Creek, Morning):** Crystal-clear translucent flowing creek clearly revealing the sunlit pebbled streambed underneath, leading toward the arched wooden footbridge, forested banks, and distant mountains.
+3. **`03_forested_shoreline.png` (Forested Glasspine Lake Shoreline, Morning):** Organic curving shoreline framed by giant old-growth pines, snow-capped mountain massif, floating marsh lilies, weathered driftwood, wet shoreline cobbles, and clear shallow cove water.
+4. **`04a_lake_pier.png` (Glasspine Lake NE Wooden Pier & Rowboat, Morning):** Walkable weathered wooden fishing pier extending cleanly over clear shallow water beside the pulled-up rowboat, tall pines, and sunlit mountain peak behind.
+5. **`04b_creek_footbridge.png` (Juniper Creek Arched Footbridge, Morning):** Walkable arched wooden footbridge spanning translucent flowing creek water cleanly above the surface, flanked by forested banks and steep dark mountain cliffs.
+6. **`05_lake_dusk_night.png` (Glasspine Lake at Night, `PP_MOOD_NIGHT`):** Deep, inky, starlit lake with dark pine silhouettes, dim moonlit reflection along the pier and far cove, and strong atmospheric dread contrasting with daytime serenity.
+7. **`06_underwater_fp.png` (Underwater First-Person Perspective inside Glasspine Lake):** Immersive submerged view looking obliquely upward through the rippled water surface toward teal-hazed shoreline pines, with silky 3-band feathered aquatic vignette, `O2` breath bar, and `SOAKED` indicator (zero un-fogged sky seam).
+8. **`07_water_adverse_weather.png` (Glasspine Lake in Adverse Weather / Paper-Squall):** Cool overcast stormy sky, misty distant pines, agitated slate-teal choppy water surface, expanding rain impact ripples, and falling rain droplets.

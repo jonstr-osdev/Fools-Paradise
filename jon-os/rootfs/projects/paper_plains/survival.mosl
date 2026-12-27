@@ -40,7 +40,8 @@
 #define PP_DMG_SRC_HUNGER     3
 #define PP_DMG_SRC_THIRST     4
 #define PP_DMG_SRC_ANOMALY    5
-#define PP_DMG_SRC_COUNT      6
+#define PP_DMG_SRC_DROWN      6
+#define PP_DMG_SRC_COUNT      7
 #define PP_DMG_LOG_CAP        4
 
 /* Ammo caliber types */
@@ -212,6 +213,14 @@ struct pp_survival_t
     u32               dmg_log_count;
     f32               dmg_by_src[PP_DMG_SRC_COUNT];
     u32               total_dmg_hits;
+
+    /* Aquatic survival state: underwater breath/O2, surface wetness & immersion transitions */
+    f32               oxygen;
+    f32               wetness;
+    f32               swim_stroke_accum;
+    bool              was_in_water;
+    bool              was_submerged;
+    bool              underwater_active;
 
     /* Playtest heuristics counters (read by heuristics.mosl, zero overhead) */
     u32               stat_crafts_done;
@@ -601,6 +610,10 @@ void survival_apply_damage(pp_survival_t *sv, f32 dmg, u8 src_kind, u8 *label,
             {
                 sea::_copy_str_n(&sv->dmg_alert[0], 96, "STARVATION (-HP)! Open [I] and eat Canned Food or Hot Stew!");
             }
+            else if (sk == PP_DMG_SRC_DROWN)
+            {
+                sea::_copy_str_n(&sv->dmg_alert[0], 96, "DROWNING (-HP)! Hold [Space] to resurface immediately!");
+            }
             else
             {
                 c::snprintf(&sv->dmg_alert[0], 96, "HAZARD: %s draining Health!", lbl);
@@ -660,6 +673,8 @@ void survival_init(pp_survival_t *sv, pp_assets_t *pa = (pp_assets_t *)(0), u64 
     sea::kit_inv_init(&sv->inv, PP_INV_BASE_SLOTS);
     sea::rng_seed(&sv->rng, seed, 0x50505356);
     sv->flashlight_bat = 100.0f;
+    sv->oxygen         = 100.0f;
+    sv->wetness        = 0.0f;
 
     /* Unarmed Saturday Morning start: 0 weapons & 0 flashlight in hands! Only light backpack essentials (3/12 used). */
     sea::kit_inv_add(&sv->db, &sv->inv, PP_ITEM_BANDAGE, 1, 100, 100);
@@ -2406,19 +2421,100 @@ void survival_update(pp_survival_t *sv, sea::world_t *w, sea::player_t *pl,
         return;
     }
     f32 act = 0.0f;
+    f32 spd = 0.0f;
     if (pl)
     {
-        f32 spd = sqrt_f32(pl->vel.x * pl->vel.x + pl->vel.z * pl->vel.z);
-        if (pl->sprinting && spd > 1.5f)
+        spd = sqrt_f32(pl->vel.x * pl->vel.x + pl->vel.z * pl->vel.z);
+        if (pl->swimming)
         {
-            act = 1.2f;
+            /* Swimming actively consumes stamina; treading calmly with head above water lets stamina recover slowly */
+            if (spd > 0.65f || pl->head_submerged)
+            {
+                act = (spd > 3.2f) ? 1.48f : 1.12f;
+            }
+            else
+            {
+                act = 0.55f;
+            }
         }
-        else if (spd > 1.0f)
+        else
         {
-            act = 0.25f;
+            if (pl->sprinting && spd > 1.5f)
+            {
+                act = 1.2f;
+            }
+            else if (spd > 1.0f)
+            {
+                act = 0.25f;
+            }
+            if (pl->in_water && spd > 0.5f)
+            {
+                act = act + pl->wade_ratio * 0.62f;
+            }
+        }
+        /* Soaked chill adds light extra exertion when moving */
+        if (sv->wetness >= 60.0f && spd > 0.8f)
+        {
+            act = act + 0.14f;
         }
     }
     sea::vitals_update(&sv->vitals, dt, act);
+
+    /* Underwater breath/oxygen, drowning damage strictly after O2 exhaustion, wetness & swim stamina feedback */
+    if (pl)
+    {
+        sv->underwater_active = pl->head_submerged;
+        if (pl->head_submerged)
+        {
+            f32 o2_drain = (spd > 0.9f) ? 9.5f : 7.5f;
+            sv->oxygen   = max_f32(0.0f, sv->oxygen - o2_drain * dt);
+            if (sv->oxygen <= 0.0f)
+            {
+                survival_apply_damage(sv, 8.5f * dt, PP_DMG_SRC_DROWN, "Drowning",
+                                      false, gpos, a3d, gpos, clk, true);
+            }
+        }
+        else
+        {
+            if (sv->was_submerged && sv->oxygen < 45.0f)
+            {
+                survival_toast(sv, "Resurfaced -- catching your breath!");
+            }
+            sv->oxygen = min_f32(100.0f, sv->oxygen + 28.0f * dt);
+        }
+
+        if (pl->swimming)
+        {
+            sv->wetness = min_f32(100.0f, sv->wetness + 42.0f * dt);
+        }
+        else if (pl->in_water)
+        {
+            f32 wet_cap = clamp_f32(30.0f + pl->wade_ratio * 70.0f, 30.0f, 100.0f);
+            if (sv->wetness < wet_cap)
+            {
+                sv->wetness = min_f32(wet_cap, sv->wetness + (10.0f + pl->wade_ratio * 20.0f) * dt);
+            }
+        }
+        else if (sv->wetness > 0.0f)
+        {
+            f32 dry_rate = indoors_lit ? 8.5f : 2.6f;
+            sv->wetness  = max_f32(0.0f, sv->wetness - dry_rate * dt);
+        }
+
+        f32 stm_now = sea::vitals_get(&sv->vitals, PP_VIT_STAMINA);
+        if (sea::vitals_has_flag(&sv->vitals, KIT_STAT_EXHAUSTED) || stm_now < 5.0f)
+        {
+            pl->swim_stamina_factor = 0.42f;
+        }
+        else if (stm_now < 25.0f)
+        {
+            pl->swim_stamina_factor = 0.55f + 0.45f * ((stm_now - 5.0f) / 20.0f);
+        }
+        else
+        {
+            pl->swim_stamina_factor = 1.0f;
+        }
+    }
 
     /* Modest Lucidity recovery while sheltered in a lit house (keeps low-Lucidity <35 organically reachable) */
     if (indoors_lit)
@@ -3089,6 +3185,34 @@ void survival_draw_hud(pp_survival_t *sv, sea::ui_ctx_t *ui, i32 vp_w, i32 vp_h,
     }
     _pps_draw_damage_vignette(sv, ui->cv, vp_w, vp_h, cam, gpos);
 
+    /* Soft 3-band feathered aquatic vignette when camera is submerged underwater (no boxy border!) */
+    if (sv->underwater_active)
+    {
+        i32 b0 = clamp_i((i64)(vp_w / 26), 14, 34);
+        i32 b1 = b0;
+        i32 b2 = b0;
+        u32 a0 = (sv->oxygen < 25.0f) ? 84 : 58;
+        u32 a1 = a0 / 2;
+        u32 a2 = a0 / 4;
+        /* Outer band */
+        _pps_blend_rect(ui->cv, 0, 0, vp_w, b0, 22, 68, 86, a0);
+        _pps_blend_rect(ui->cv, 0, vp_h - b0, vp_w, b0, 18, 56, 74, a0);
+        _pps_blend_rect(ui->cv, 0, b0, b0, vp_h - b0 * 2, 20, 62, 80, a0);
+        _pps_blend_rect(ui->cv, vp_w - b0, b0, b0, vp_h - b0 * 2, 20, 62, 80, a0);
+        /* Mid feathered band */
+        i32 i1 = b0;
+        _pps_blend_rect(ui->cv, i1, i1, vp_w - i1 * 2, b1, 24, 72, 90, a1);
+        _pps_blend_rect(ui->cv, i1, vp_h - i1 - b1, vp_w - i1 * 2, b1, 20, 62, 80, a1);
+        _pps_blend_rect(ui->cv, i1, i1 + b1, b1, vp_h - (i1 + b1) * 2, 22, 68, 86, a1);
+        _pps_blend_rect(ui->cv, vp_w - i1 - b1, i1 + b1, b1, vp_h - (i1 + b1) * 2, 22, 68, 86, a1);
+        /* Inner soft feather */
+        i32 i2 = b0 + b1;
+        _pps_blend_rect(ui->cv, i2, i2, vp_w - i2 * 2, b2, 26, 76, 94, a2);
+        _pps_blend_rect(ui->cv, i2, vp_h - i2 - b2, vp_w - i2 * 2, b2, 22, 66, 84, a2);
+        _pps_blend_rect(ui->cv, i2, i2 + b2, b2, vp_h - (i2 + b2) * 2, 24, 72, 90, a2);
+        _pps_blend_rect(ui->cv, vp_w - i2 - b2, i2 + b2, b2, vp_h - (i2 + b2) * 2, 24, 72, 90, a2);
+    }
+
     i32 gw    = (ui->gw >= 8) ? ui->gw : 8;
     i32 gh    = (ui->gh >= 12) ? ui->gh : 16;
     i32 bh    = gh + 4;
@@ -3096,6 +3220,13 @@ void survival_draw_hud(pp_survival_t *sv, sea::ui_ctx_t *ui, i32 vp_w, i32 vp_h,
     i32 bw    = (i32)clamp_i((i64)(gw * 18 + 20), 156, 260);
     i32 bx    = 12;
     i32 by    = vp_h - (bstep * 5 + 10);
+
+    /* Conditional O2 breath bar shown cleanly ONLY when submerged or recovering breath */
+    if (sv->underwater_active || sv->oxygen < 99.5f)
+    {
+        u32 o2_col = (sv->oxygen < 25.0f) ? 0xFFEE5848 : 0xFF54C8E8;
+        sea::ui_progress_bar(ui, bx, by - bstep, bw, bh, clamp_f32(sv->oxygen * 0.01f, 0.0f, 1.0f), o2_col, "O2");
+    }
 
     sea::ui_progress_bar(ui, bx, by,             bw, bh, sea::vitals_get(&sv->vitals, PP_VIT_HEALTH)   * 0.01f, 0xFFCC4238, "HP");
     sea::ui_progress_bar(ui, bx, by + bstep,     bw, bh, sea::vitals_get(&sv->vitals, PP_VIT_HUNGER)   * 0.01f, 0xFFD98B38, "HNG");
@@ -3285,6 +3416,15 @@ void survival_draw_hud(pp_survival_t *sv, sea::ui_ctx_t *ui, i32 vp_w, i32 vp_h,
     if (sv->flashlight_on && sv->inv.worn[KIT_WEAR_HEAD - 1].def_id == PP_ITEM_HEADLAMP)
     {
         ptags[pcnt] = "HEADLAMP"; pbgs[pcnt] = 0xFF3E6C7A; pbdrs[pcnt] = 0xFFAAE8FF; pfgs[pcnt] = 0xFFFFFFFF; pcnt++;
+    }
+    if (sv->wetness >= 35.0f && pcnt < 10)
+    {
+        bool soaked = (sv->wetness >= 65.0f);
+        ptags[pcnt] = soaked ? "SOAKED" : "WET";
+        pbgs[pcnt]  = soaked ? 0xFF1E5272 : 0xFF2A627A;
+        pbdrs[pcnt] = 0xFF8ADCF2;
+        pfgs[pcnt]  = 0xFFFFFFFF;
+        pcnt++;
     }
     if (breach_active && pcnt < 10)
     {

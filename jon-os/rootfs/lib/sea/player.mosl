@@ -56,6 +56,8 @@ struct player_t {
     bool       suppress_terrain_snap;
     bool       skip_phys_sync;
     bool       strict_slope_limit;
+    f32        swim_stamina_factor; /* 1.0 = rested, <1.0 = exhausted swim drag/buoyancy penalty (opt-in) */
+    f32        wade_ratio;          /* 0.0 dry -> 1.0 waist-deep/swimming */
 };
 
 //# Initialize a grounded FPS player controller at feet_pos with standard human dimensions.
@@ -92,9 +94,11 @@ void player_init(player_t *p, vec3_f32_t feet_pos)
     p->water_depth       = 0.0f;
     p->water_surface_y   = 0.0f;
     p->in_water          = false;
-    p->head_submerged    = false;
-    p->swimming          = false;
-    p->strict_slope_limit = false;
+    p->head_submerged      = false;
+    p->swimming            = false;
+    p->strict_slope_limit  = false;
+    p->swim_stamina_factor = 1.0f;
+    p->wade_ratio          = 0.0f;
 }
 
 //# Enable or disable strict steep-slope horizontal blocking and anti-jump-climb sliding (opt-in).
@@ -305,8 +309,24 @@ void player_move(player_t *p, phys_world_t *pw, world_t *w, player_input_t *inp,
         phys_sync_world(pw, w);
     }
 
-    /* 1. Crouch / Uncrouch with standing ceiling-clearance verification */
-    if (inp->crouch)
+    /* 1b. Query fluid volume / water table at player feet (0% change when dry or standing safely on a bridge/pier!) */
+    water_query_t wq;
+    bool has_w = phys_sample_water(pw, p->feet_pos.x, p->feet_pos.z, &wq);
+    bool on_bridge_or_pier = (has_w && p->on_ground && p->ground_ent_h != 0 &&
+                              p->feet_pos.y >= wq.out_surface_y - 0.14f);
+    if (on_bridge_or_pier)
+    {
+        has_w = false;
+    }
+    f32  wdep       = has_w ? max_f32(0.0f, wq.out_surface_y - p->feet_pos.y) : 0.0f;
+    f32  col_dep    = has_w ? max_f32(0.0f, wq.out_surface_y - wq.out_bed_y) : 0.0f;
+    /* Stay smoothly in swim state while surfacing in deep water (col_dep > 1.0m) without gravity bounce! */
+    bool swim_now   = has_w && ((wdep > 1.02f) ||
+                                (p->swimming && ((col_dep > 1.00f && wdep > 0.50f) || (wdep > 0.86f))));
+    bool wading_now = (has_w && wdep >= 0.08f && !swim_now);
+
+    /* 1. Crouch / Uncrouch (when swimming, Crouch dives underwater without collapsing capsule/eye height!) */
+    if (inp->crouch && !swim_now)
     {
         p->crouching = true;
         p->height    = p->crouch_height;
@@ -320,16 +340,11 @@ void player_move(player_t *p, phys_world_t *pw, world_t *w, player_input_t *inp,
         }
     }
 
-    /* 1b. Query fluid volume / water table at player feet (0% change when dry: depth < 0.08m) */
-    water_query_t wq;
-    bool has_w = phys_sample_water(pw, p->feet_pos.x, p->feet_pos.z, &wq);
-    f32  wdep  = has_w ? max_f32(0.0f, wq.out_surface_y - p->feet_pos.y) : 0.0f;
-    bool wading_now = (has_w && wdep >= 0.08f && wdep <= 0.90f);
-    bool swim_now   = (has_w && wdep > 0.90f);
     p->water_depth     = wdep;
     p->water_surface_y = has_w ? wq.out_surface_y : 0.0f;
     p->in_water        = (wading_now || swim_now);
     p->swimming        = swim_now;
+    p->wade_ratio      = swim_now ? 1.0f : (wading_now ? clamp_f32((wdep - 0.08f) / 0.94f, 0.0f, 1.0f) : 0.0f);
     p->head_submerged  = (has_w && (p->feet_pos.y + p->eye_height) < wq.out_surface_y);
 
     /* 2. Desired horizontal velocity in camera-yaw XZ basis (-Z forward at yaw=0) */
@@ -347,7 +362,10 @@ void player_move(player_t *p, phys_world_t *pw, world_t *w, player_input_t *inp,
         wz = wz / wlen;
     }
 
-    p->sprinting = (!p->crouching && !swim_now && inp->sprint && inp->move_fwd > 0.1f);
+    f32 stam_fac = clamp_f32((p->swim_stamina_factor > 0.01f) ? p->swim_stamina_factor : 1.0f, 0.35f, 1.0f);
+    /* Disable sprinting once wading deeper than knee/waist (~0.72m) or while exhausted */
+    bool deep_wade = (wading_now && wdep >= 0.72f);
+    p->sprinting = (!p->crouching && !swim_now && !deep_wade && inp->sprint && inp->move_fwd > 0.1f);
     f32 target_spd = p->walk_speed;
     if (p->crouching)
     {
@@ -363,43 +381,49 @@ void player_move(player_t *p, phys_world_t *pw, world_t *w, player_input_t *inp,
     f32 wade_t = 0.0f;
     if (wading_now)
     {
-        wade_t = clamp_f32((wdep - 0.08f) / 0.82f, 0.0f, 1.0f);
+        wade_t = clamp_f32((wdep - 0.08f) / 0.94f, 0.0f, 1.0f);
+        /* Progressive resistance: light drag in shallow ankles, heavy resistance at waist depth */
+        f32 wade_curve = wade_t * (0.65f + 0.35f * wade_t);
         f32 drag_k = clamp_f32(wq.out_drag, 0.10f, 0.65f);
-        target_spd = target_spd * (1.0f - wade_t * drag_k);
+        target_spd = target_spd * (1.0f - wade_curve * drag_k);
         cur_fx     = wq.out_flow_x * wade_t;
         cur_fz     = wq.out_flow_z * wade_t;
     }
     else if (swim_now)
     {
         f32 drag_k = clamp_f32(wq.out_drag, 0.10f, 0.65f);
-        target_spd = target_spd * (1.0f - drag_k);
+        /* Sprint key gives modest faster swim stroke only when rested (costs stamina in game layer!) */
+        f32 swim_boost = (inp->sprint && stam_fac > 0.65f && inp->move_fwd > 0.1f) ? 1.24f : 1.0f;
+        target_spd = target_spd * (1.0f - drag_k) * swim_boost * stam_fac;
         cur_fx     = wq.out_flow_x;
         cur_fz     = wq.out_flow_z;
     }
 
     f32 want_vx = wx * target_spd + cur_fx;
     f32 want_vz = wz * target_spd + cur_fz;
-    f32 accel = swim_now ? 7.5f : (p->on_ground ? 16.0f : 4.5f);
+    f32 accel = swim_now ? 6.8f : (p->on_ground ? 16.0f : 4.5f);
     f32 blend = clamp_f32(accel * dt, 0.0f, 1.0f);
     p->vel.x = p->vel.x + (want_vx - p->vel.x) * blend;
     p->vel.z = p->vel.z + (want_vz - p->vel.z) * blend;
 
-    /* 3. Jump, Gravity & Swimming Buoyancy */
+    /* 3. Jump, Gravity & Swimming Buoyancy (smooth treading, diving & resurfacing without waterline oscillation) */
     bool was_on_ground = p->on_ground && !swim_now;
     if (swim_now)
     {
-        f32 float_y   = wq.out_surface_y - 1.15f;
+        /* Rested tread floats comfortably with eyes ~0.35m above waterline; exhausted swimmers sag slightly lower */
+        f32 exh_sag   = (1.0f - stam_fac) * 0.24f;
+        f32 float_y   = wq.out_surface_y - 1.15f - exh_sag;
         f32 buoy_k    = clamp_f32((wq.out_buoyancy > 0.01f) ? wq.out_buoyancy : 1.0f, 0.25f, 2.5f);
-        f32 target_vy = clamp_f32((float_y - p->feet_pos.y) * 3.8f * buoy_k, -2.5f, 3.0f);
+        f32 target_vy = clamp_f32((float_y - p->feet_pos.y) * 3.8f * buoy_k, -2.4f, 2.8f);
         if (inp->jump)
         {
-            if (p->feet_pos.y < wq.out_surface_y - 0.55f)
+            if (p->feet_pos.y < wq.out_surface_y - 0.62f)
             {
-                target_vy = clamp_f32(3.2f * buoy_k, 1.5f, 3.8f);
+                target_vy = clamp_f32(3.1f * buoy_k * (0.70f + 0.30f * stam_fac), 1.4f, 3.6f);
             }
             else
             {
-                target_vy = clamp_f32((wq.out_surface_y - 0.55f - p->feet_pos.y) * 4.0f, -1.0f, 1.5f);
+                target_vy = clamp_f32((wq.out_surface_y - 0.62f - p->feet_pos.y) * 4.2f, -1.0f, 1.4f);
             }
         }
         else if (inp->crouch)
@@ -414,7 +438,7 @@ void player_move(player_t *p, phys_world_t *pw, world_t *w, player_input_t *inp,
     {
         if (p->on_ground && inp->jump && !p->crouching)
         {
-            f32 jmp_mul  = wading_now ? (1.0f - 0.22f * wade_t) : 1.0f;
+            f32 jmp_mul  = wading_now ? (1.0f - 0.32f * wade_t) : 1.0f;
             p->vel.y     = p->jump_speed * jmp_mul;
             p->on_ground = false;
         }
@@ -519,7 +543,9 @@ void player_move(player_t *p, phys_world_t *pw, world_t *w, player_input_t *inp,
         bool hit_wall = _player_resolve_horizontal(pw, w, p, &flat_pos, &wall_n);
 
         bool stepped_up = false;
-        if (hit_wall && was_on_ground && p->step_height > 0.02f)
+        /* Allow smooth shore/pier step-up when wading or swimming right up against a low bank or dock edge */
+        bool can_step_up = (was_on_ground || (swim_now && (inp->jump || wdep < 1.25f)));
+        if (hit_wall && can_step_up && p->step_height > 0.02f)
         {
             /* Verify clearance above head for lifting by step_height */
             if (!_player_capsule_overlaps_solid(pw, w, p,
@@ -644,74 +670,98 @@ void player_move(player_t *p, phys_world_t *pw, world_t *w, player_input_t *inp,
                                 (p->suppress_terrain_snap && gy > p->feet_pos.y && gy <= p->feet_pos.y + 1.25f);
         if (!solid_floor_hold)
         {
-            f32 snap_tol = (was_on_ground && p->vel.y <= 0.0f) ? 0.06f : 0.005f;
-            if (p->feet_pos.y <= gy + snap_tol)
+            /* Smooth shoreline exit: while swimming onto a rising walkable shallow bank, glide up onto the bank cleanly */
+            if (swim_now && gn.y >= p->max_slope_cos && gy > p->feet_pos.y &&
+                (wq.out_surface_y - gy) < 1.05f && (gy - p->feet_pos.y) <= 0.72f)
             {
-                if (gn.y >= p->max_slope_cos)
+                p->feet_pos.y    = gy;
+                if (p->vel.y < 0.0f)
                 {
-                    p->feet_pos.y    = gy;
-                    if (p->vel.y <= 0.0f)
-                    {
-                        p->vel.y = 0.0f;
-                    }
-                    p->on_ground     = true;
-                    p->ground_normal = gn;
+                    p->vel.y = 0.0f;
                 }
-                else if (p->feet_pos.y < gy || p->strict_slope_limit)
+                p->on_ground     = true;
+                p->ground_normal = gn;
+            }
+            else
+            {
+                /* Never prematurely snap underwater swimmers downward onto deep lakebeds */
+                f32 snap_tol = (was_on_ground && !swim_now && p->vel.y <= 0.0f) ? 0.06f : 0.005f;
+                if (p->feet_pos.y <= gy + snap_tol)
                 {
-                    /* Too steep to stand on: deny jump footing, strip uphill momentum, and slide downhill */
-                    p->on_ground     = false;
-                    p->ground_normal = gn;
-                    if (p->feet_pos.y < gy)
+                    if (gn.y >= p->max_slope_cos)
                     {
-                        p->feet_pos.y = gy;
-                    }
-                    if (p->vel.y < 0.0f)
-                    {
-                        p->vel.y = 0.0f;
-                    }
-                    if (p->strict_slope_limit)
-                    {
-                        f32 hnl = sqrt_f32(gn.x * gn.x + gn.z * gn.z);
-                        if (hnl > 0.001f)
+                        p->feet_pos.y    = gy;
+                        if (p->vel.y <= 0.0f)
                         {
-                            f32 hnx = gn.x / hnl;
-                            f32 hnz = gn.z / hnl;
-                            f32 vn  = p->vel.x * hnx + p->vel.z * hnz;
-                            if (vn < 0.0f)
-                            {
-                                p->vel.x = p->vel.x - hnx * vn;
-                                p->vel.z = p->vel.z - hnz * vn;
-                            }
-                            f32 slide = p->gravity * (1.0f - gn.y) * 1.35f * dt;
-                            p->vel.x = p->vel.x + hnx * slide;
-                            p->vel.z = p->vel.z + hnz * slide;
+                            p->vel.y = 0.0f;
                         }
+                        p->on_ground     = true;
+                        p->ground_normal = gn;
                     }
-                    else
+                    else if (p->feet_pos.y < gy || p->strict_slope_limit)
                     {
-                        p->vel.x = p->vel.x + gn.x * p->gravity * dt * 0.5f;
-                        p->vel.z = p->vel.z + gn.z * p->gravity * dt * 0.5f;
+                        /* Too steep to stand on: deny jump footing, strip uphill momentum, and slide downhill */
+                        p->on_ground     = false;
+                        p->ground_normal = gn;
+                        if (p->feet_pos.y < gy)
+                        {
+                            p->feet_pos.y = gy;
+                        }
+                        if (p->vel.y < 0.0f)
+                        {
+                            p->vel.y = 0.0f;
+                        }
+                        if (p->strict_slope_limit)
+                        {
+                            f32 hnl = sqrt_f32(gn.x * gn.x + gn.z * gn.z);
+                            if (hnl > 0.001f)
+                            {
+                                f32 hnx = gn.x / hnl;
+                                f32 hnz = gn.z / hnl;
+                                f32 vn  = p->vel.x * hnx + p->vel.z * hnz;
+                                if (vn < 0.0f)
+                                {
+                                    p->vel.x = p->vel.x - hnx * vn;
+                                    p->vel.z = p->vel.z - hnz * vn;
+                                }
+                                f32 slide = p->gravity * (1.0f - gn.y) * 1.35f * dt;
+                                p->vel.x = p->vel.x + hnx * slide;
+                                p->vel.z = p->vel.z + hnz * slide;
+                            }
+                        }
+                        else
+                        {
+                            p->vel.x = p->vel.x + gn.x * p->gravity * dt * 0.5f;
+                            p->vel.z = p->vel.z + gn.z * p->gravity * dt * 0.5f;
+                        }
                     }
                 }
             }
         }
     }
 
-    /* 7. Smooth eye-height interpolation for crouch transitions */
+    /* 7. Smooth eye-height interpolation for crouch / swim posture transitions */
     f32 target_eye = p->crouching ? p->eye_offset_crouch : p->eye_offset_stand;
     f32 eye_blend  = clamp_f32(14.0f * dt, 0.0f, 1.0f);
     p->eye_height  = p->eye_height + (target_eye - p->eye_height) * eye_blend;
 
-    /* 8. Refresh post-step fluid immersion state for camera fog, audio & HUD */
+    /* 8. Refresh post-step fluid immersion state (bridges/piers safely stay dry!) */
     water_query_t wq2;
-    if (phys_sample_water(pw, p->feet_pos.x, p->feet_pos.z, &wq2))
+    bool has_w2 = phys_sample_water(pw, p->feet_pos.x, p->feet_pos.z, &wq2);
+    if (has_w2 && p->on_ground && p->ground_ent_h != 0 && p->feet_pos.y >= wq2.out_surface_y - 0.14f)
+    {
+        has_w2 = false;
+    }
+    if (has_w2)
     {
         f32 d2             = max_f32(0.0f, wq2.out_surface_y - p->feet_pos.y);
+        f32 c2             = max_f32(0.0f, wq2.out_surface_y - wq2.out_bed_y);
         p->water_depth     = d2;
         p->water_surface_y = wq2.out_surface_y;
         p->in_water        = (d2 >= 0.08f);
-        p->swimming        = (d2 > 0.90f);
+        p->swimming        = ((d2 > 1.02f) ||
+                              (p->swimming && ((c2 > 1.00f && d2 > 0.50f) || (d2 > 0.86f))));
+        p->wade_ratio      = p->swimming ? 1.0f : (p->in_water ? clamp_f32((d2 - 0.08f) / 0.94f, 0.0f, 1.0f) : 0.0f);
         p->head_submerged  = ((p->feet_pos.y + p->eye_height) < wq2.out_surface_y);
     }
     else
@@ -720,6 +770,7 @@ void player_move(player_t *p, phys_world_t *pw, world_t *w, player_input_t *inp,
         p->water_surface_y = 0.0f;
         p->in_water        = false;
         p->swimming        = false;
+        p->wade_ratio      = 0.0f;
         p->head_submerged  = false;
     }
 }

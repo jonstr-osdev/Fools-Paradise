@@ -563,15 +563,26 @@ f32 biomes_road_mask(biome_world_t *bw, f32 wx, f32 wz, f32 *out_road_y = (f32 *
         }
     }
 
-    /* Smoothly fade procedural roads out as macro mountain relief rises so highways never carve cliff trenches */
-    if (rm > 0.001f && bw->bound_terrain != (terrain_t *)(0) && bw->bound_terrain->mountains.enabled != 0)
+    /* Smoothly fade procedural roads out as macro mountain relief rises or around organic lake/pond basins */
+    if (rm > 0.001f && bw->bound_terrain != (terrain_t *)(0))
     {
-        f32 mh = terrain_mountain_height(bw->bound_terrain, wx, wz);
-        if (mh > 4.0f)
+        if (bw->bound_terrain->mountains.enabled != 0)
         {
-            f32 mt = clamp_f32((mh - 4.0f) / 10.0f, 0.0f, 1.0f);
-            f32 fade = 1.0f - (mt * mt * (3.0f - 2.0f * mt));
-            rm = rm * fade;
+            f32 mh = terrain_mountain_height(bw->bound_terrain, wx, wz);
+            if (mh > 4.0f)
+            {
+                f32 mt = clamp_f32((mh - 4.0f) / 10.0f, 0.0f, 1.0f);
+                f32 fade = 1.0f - (mt * mt * (3.0f - 2.0f * mt));
+                rm = rm * fade;
+            }
+        }
+        if (rm > 0.001f && bw->bound_terrain->basin_count > 0)
+        {
+            f32 bm = terrain_basin_mask(bw->bound_terrain, wx, wz);
+            if (bm > 0.001f)
+            {
+                rm = rm * (1.0f - bm);
+            }
         }
     }
     return rm;
@@ -708,30 +719,74 @@ u32 biomes_eval_terrain_color(biome_world_t *bw, f32 cwx, f32 cwz, f32 cell_h, f
         col = gfx_color_lerp_256(col, road_asph, t256);
     }
 
-    /* Wet creekbed & damp shoreline bank tinting when fluid table is enabled */
+    /* Wet creek/lakebed, visible shallow pebble shoals, and muddy/rocky shoreline transitions */
     if (bw->water_enabled != 0 && rm <= 0.65f)
     {
-        bool biome_ok = (bw->water_biome_mask == 0);
-        if (!biome_ok)
+        f32 wlvl = bw->water_level;
+        f32 band = (bw->wet_shore_band > 0.02f) ? bw->wet_shore_band : 0.35f;
+        /* Instant altitude gate: dry upland/hill/mountain quads skip all water-zone checks immediately! */
+        if (cell_h < wlvl + band + 0.55f)
         {
-            u32 pbit = (u32)1 << (bs.primary_id & 31);
-            u32 sbit = (u32)1 << (bs.secondary_id & 31);
-            biome_ok = (((bw->water_biome_mask & pbit) != 0) ||
-                        (bs.blend_t > 0.10f && ((bw->water_biome_mask & sbit) != 0)));
-        }
-        if (biome_ok)
-        {
-            f32 wlvl = bw->water_level;
-            f32 band = (bw->wet_shore_band > 0.02f) ? bw->wet_shore_band : 0.35f;
-            if (cell_h < wlvl)
+            bool water_zone = (bw->water_biome_mask == 0);
+            if (!water_zone)
             {
-                f32 sub_t = clamp_f32((wlvl - cell_h) / 0.65f, 0.38f, 0.90f);
-                col = gfx_color_lerp_256(col, bw->wet_bed_col, (u32)(sub_t * 256.0f));
+                u32 pbit = (u32)1 << (bs.primary_id & 31);
+                u32 sbit = (u32)1 << (bs.secondary_id & 31);
+                water_zone = (((bw->water_biome_mask & pbit) != 0) ||
+                              (bs.blend_t > 0.10f && ((bw->water_biome_mask & sbit) != 0)));
             }
-            else if (cell_h < wlvl + band)
+            if (!water_zone && bw->bound_terrain != (terrain_t *)(0))
             {
-                f32 st = 1.0f - clamp_f32((cell_h - wlvl) / band, 0.0f, 1.0f);
-                col = gfx_color_lerp_256(col, bw->wet_shore_col, (u32)(st * 168.0f));
+                if (bw->bound_terrain->basin_count > 0)
+                {
+                    i32 bi = terrain_find_basin_at(bw->bound_terrain, cwx, cwz, 10.0f);
+                    if (bi >= 0)
+                    {
+                        water_zone = true;
+                        wlvl       = bw->bound_terrain->basins[bi].surface_y;
+                    }
+                }
+                if (!water_zone && cell_h < wlvl + band &&
+                    terrain_near_creek_spline(bw->bound_terrain, cwx, cwz, 2.5f))
+                {
+                    /* Tint carved creek/brook channels outside PP_BIOME_CREEK without touching dry suburbs! */
+                    water_zone = true;
+                }
+            }
+            if (water_zone)
+            {
+                if (cell_h < wlvl)
+                {
+                    f32 sub_d = wlvl - cell_h;
+                    if (sub_d < 0.72f)
+                    {
+                        /* Bright visible pebbled/sandy shallow creek & lake shoal under clear shallow water */
+                        f32 peb_n   = value_noise_2d(bw->seed ^ 0x504542424C455301, cwx * 0.42f, cwz * 0.42f);
+                        u32 shoal_a = gfx_color_lerp_256(bw->wet_shore_col, gfx_rgb(212, 198, 162), 184);
+                        u32 shoal_b = gfx_color_lerp_256(bw->wet_bed_col,   gfx_rgb(174, 162, 130), 156);
+                        u32 shoal_c = gfx_color_lerp_256(shoal_a, shoal_b, (u32)(peb_n * 256.0f));
+                        f32 dp_t    = clamp_f32(sub_d / 0.72f, 0.0f, 1.0f);
+                        u32 bed_use = gfx_color_lerp_256(shoal_c, bw->wet_bed_col, (u32)(dp_t * 176.0f));
+                        col = gfx_color_lerp_256(col, bed_use, (u32)((0.74f + 0.22f * dp_t) * 256.0f));
+                    }
+                    else
+                    {
+                        f32 sub_t = clamp_f32((sub_d - 0.15f) / 0.85f, 0.65f, 0.94f);
+                        col = gfx_color_lerp_256(col, bw->wet_bed_col, (u32)(sub_t * 256.0f));
+                    }
+                }
+                else if (cell_h < wlvl + band)
+                {
+                    f32 st = 1.0f - clamp_f32((cell_h - wlvl) / band, 0.0f, 1.0f);
+                    /* Rocky shore accent on steeper banks vs damp pebble/mud on gentle beaches */
+                    u32 shore_c = bw->wet_shore_col;
+                    if (normal_y < 0.92f)
+                    {
+                        f32 rk = clamp_f32((0.92f - normal_y) / 0.18f, 0.0f, 1.0f);
+                        shore_c = gfx_color_lerp_256(shore_c, gfx_rgb(122, 128, 134), (u32)(rk * 176.0f));
+                    }
+                    col = gfx_color_lerp_256(col, shore_c, (u32)(st * 196.0f));
+                }
             }
         }
     }
@@ -1190,7 +1245,9 @@ struct terrain_lod_t
 {
     mesh_t     *mesh;
     mesh_t     *mesh_back;
+    mesh_t     *lake_mesh;
     u64         ent_h;
+    u64         lake_ent_h;
     u32        *tri_base_col;
     f32        *tri_avg_h;
     f32        *tri_dist;
@@ -1277,9 +1334,10 @@ void terrain_lod_apply_atmosphere(terrain_lod_t *lod, u32 horizon_col, f32 fog_m
         f32 h = lod->tri_avg_h[i];
         f32 d = lod->tri_dist[i];
 
-        /* 1. Low valley floor dissolves into active-chunk fog (zero ground seam) */
+        /* 1. Low valley floor dissolves into active-chunk fog (distant lakes preserve sky-reflective tint!) */
         f32 valley_fade = 1.0f - clamp_f32((h - 3.0f) / 30.0f, 0.0f, 1.0f);
-        f32 near_mist   = clamp_f32((d - 64.0f) / 48.0f, 0.0f, 1.0f) * valley_fade * 0.80f;
+        f32 mist_cap    = (h < -0.10f) ? 0.56f : 0.80f;
+        f32 near_mist   = clamp_f32((d - 64.0f) / 48.0f, 0.0f, 1.0f) * valley_fade * mist_cap;
         /* 2. Smooth 80..180m chunk-border handoff veil so tall cliff faces never pop sharply behind fogged chunks */
         f32 seam_veil   = (1.0f - clamp_f32((d - 82.0f) / 115.0f, 0.0f, 1.0f)) * 0.54f;
         /* 3. Long-range layered aerial perspective across 300m -> 4700m */
@@ -1306,6 +1364,33 @@ void terrain_lod_apply_atmosphere(terrain_lod_t *lod, u32 horizon_col, f32 fog_m
             f32 lum = hr * 0.299f + hg * 0.587f + hb * 0.114f;
             f32 air_gain = clamp_f32(lum * 0.34f, 0.02f, 0.28f);
             entity_set_emissive(e, hr, hg, hb, air_gain);
+        }
+    }
+
+    /* Tint dedicated organic distant lake water sheets to harmonize with sky mood & atmospheric haze */
+    if (lod->lake_mesh && lod->lake_mesh->tris && lod->lake_mesh->tri_count > 0)
+    {
+        f32 hr = (f32)((horizon_col >> 16) & 0xFF) / 255.0f;
+        f32 hg = (f32)((horizon_col >> 8)  & 0xFF) / 255.0f;
+        f32 hb = (f32)(horizon_col & 0xFF)         / 255.0f;
+        f32 lum = hr * 0.299f + hg * 0.587f + hb * 0.114f;
+        u32 base_lcol = (lum < 0.36f) ? gfx_rgb(24, 42, 62) : gfx_rgb(84, 148, 174);
+        u32 lake_tint = gfx_color_lerp_256(base_lcol, horizon_col, (u32)(clamp_f32(0.32f + weather_add, 0.24f, 0.68f) * 256.0f));
+        for (u32 li = 0; li < lod->lake_mesh->tri_count; li++)
+        {
+            lod->lake_mesh->tris[li].color = lake_tint;
+        }
+        if (lod->lake_mesh->ext != (mesh_ext_t *)(0))
+        {
+            lod->lake_mesh->ext->version++;
+        }
+        if (w && lod->lake_ent_h != 0 && entity_valid(w, lod->lake_ent_h))
+        {
+            entity_t *le = entity_get(w, lod->lake_ent_h);
+            if (le)
+            {
+                le->emission = clamp_f32((lum - 0.18f) * 0.62f, 0.02f, 0.38f);
+            }
         }
     }
 
@@ -1387,15 +1472,28 @@ u32 _ter_lod_build_band(biome_world_t *bw, vec3_f32_t *pts, mesh_t *m,
         f32 qny = (n0.y < n1.y) ? n0.y : n1.y;
         f32 qd  = sqrt_f32(qcx * qcx + qcz * qcz);
         u32 qcol = biomes_eval_terrain_color(bw, ax + qcx, az + qcz, qcy, qny, allow_road);
+        /* Render distant organic lakes/ponds in terrain LOD with serene reflective cerulean water surface */
+        bool is_lod_lake = false;
+        f32  lake_surf_y = qcy;
+        if (ri >= 2 && bw->bound_terrain != (terrain_t *)(0) && bw->bound_terrain->basin_count > 0)
+        {
+            i32 bi = terrain_find_basin_at(bw->bound_terrain, ax + qcx, az + qcz, 0.0f);
+            if (bi >= 0)
+            {
+                is_lod_lake = true;
+                lake_surf_y = bw->bound_terrain->basins[bi].surface_y;
+                qcol        = gfx_rgb(76, 134, 158);
+            }
+        }
         f32 aspect0 = clamp_f32(0.86f + (n0.x * 0.22f - n0.z * 0.12f) * clamp_f32(1.0f - n0.y, 0.0f, 1.0f) * 1.4f, 0.72f, 1.12f);
         f32 aspect1 = clamp_f32(0.86f + (n1.x * 0.22f - n1.z * 0.12f) * clamp_f32(1.0f - n1.y, 0.0f, 1.0f) * 1.4f, 0.72f, 1.12f);
-        u32 c0 = (qcy > 10.0f) ? _ter_lod_scale_rgb(qcol, aspect0) : qcol;
-        u32 c1 = (qcy > 10.0f) ? _ter_lod_scale_rgb(qcol, aspect1) : qcol;
+        u32 c0 = (!is_lod_lake && qcy > 10.0f) ? _ter_lod_scale_rgb(qcol, aspect0) : qcol;
+        u32 c1 = (!is_lod_lake && qcy > 10.0f) ? _ter_lod_scale_rgb(qcol, aspect1) : qcol;
 
         if (ti < SEA_TERRAIN_LOD_TRIS)
         {
             dst_base_col[ti] = c0;
-            dst_avg_h[ti]    = (p_out0.y + p_out1.y + p_in1.y) * 0.3333333f - yb_avg;
+            dst_avg_h[ti]    = is_lod_lake ? lake_surf_y : ((p_out0.y + p_out1.y + p_in1.y) * 0.3333333f - yb_avg);
             dst_dist[ti]     = qd;
             mesh_push_tri_col(m, p_out0, p_out1, p_in1,
                               vec2_f32(0.0f, 0.0f), vec2_f32(1.0f, 0.0f), vec2_f32(1.0f, 1.0f), c0);
@@ -1404,7 +1502,7 @@ u32 _ter_lod_build_band(biome_world_t *bw, vec3_f32_t *pts, mesh_t *m,
         if (ti < SEA_TERRAIN_LOD_TRIS)
         {
             dst_base_col[ti] = c1;
-            dst_avg_h[ti]    = (p_out0.y + p_in1.y + p_in0.y) * 0.3333333f - yb_avg;
+            dst_avg_h[ti]    = is_lod_lake ? lake_surf_y : ((p_out0.y + p_in1.y + p_in0.y) * 0.3333333f - yb_avg);
             dst_dist[ti]     = qd;
             mesh_push_tri_col(m, p_out0, p_in1, p_in0,
                               vec2_f32(0.0f, 0.0f), vec2_f32(1.0f, 1.0f), vec2_f32(0.0f, 1.0f), c1);
@@ -1629,6 +1727,70 @@ bool terrain_lod_init(terrain_lod_t *lod, biome_world_t *bw, terrain_t *t,
             e->mat_flags = e->mat_flags | SEA_MAT_F_NO_FOG;
         }
     }
+    /* Build dedicated organic distant lake water sheets once (0 per-frame allocs, exact cove polygons, 0 z-fighting!) */
+    if (t->basin_count > 0)
+    {
+        u32 segs = 20;
+        u32 lcap = t->basin_count * segs;
+        mesh_t *lm = mesh_new(lcap);
+        if (lm)
+        {
+            mesh_ensure_ext(lm);
+            u32 base_lcol = gfx_rgb(84, 148, 174);
+            for (u32 bi = 0; bi < t->basin_count && bi < SEA_TERRAIN_MAX_BASINS; bi++)
+            {
+                terrain_basin_t *b = &t->basins[bi];
+                if (b->active == 0)
+                {
+                    continue;
+                }
+                /* Place 5cm beneath active surface_y so distant sheet floats over deep bed yet NEVER z-fights streamed chunks */
+                f32 sy = b->surface_y - 0.05f;
+                vec3_f32_t ctr = vec3_f32(b->cx, sy, b->cz);
+                vec3_f32_t rim[20];
+                for (u32 si = 0; si < segs; si++)
+                {
+                    f32 ang = ((f32)si / (f32)segs) * TAU_F32;
+                    f32 ux  = cos_f32(ang);
+                    f32 uz  = sin_f32(ang);
+                    /* Binary-refine exact shoreline contour uw == 1.0 along ray (ux, uz) */
+                    f32 lo_r = 4.0f;
+                    f32 hi_r = ((b->rx > b->rz) ? b->rx : b->rz) * (1.0f + b->cove_amp) + 4.0f;
+                    for (i32 it = 0; it < 6; it++)
+                    {
+                        f32 mid = (lo_r + hi_r) * 0.5f;
+                        f32 uw  = terrain_basin_eval(t, (i32)bi, b->cx + ux * mid, b->cz + uz * mid, (f32 *)(0));
+                        if (uw < 1.0f) { lo_r = mid; } else { hi_r = mid; }
+                    }
+                    f32 er = lo_r * 0.99f;
+                    rim[si] = vec3_f32(b->cx + ux * er, sy, b->cz + uz * er);
+                }
+                for (u32 si = 0; si < segs; si++)
+                {
+                    u32 sn = (si + 1 < segs) ? (si + 1) : 0;
+                    mesh_push_tri_col(lm, ctr, rim[sn], rim[si],
+                                      vec2_f32(0.0f, 0.0f), vec2_f32(1.0f, 0.0f), vec2_f32(0.0f, 1.0f),
+                                      base_lcol);
+                }
+            }
+            lod->lake_mesh = lm;
+            vec3_f32_t lorig = cm ? chunks_global_to_local(cm, vec3_f32(0.0f, 0.0f, 0.0f)) : vec3_f32(0.0f, 0.0f, 0.0f);
+            lod->lake_ent_h = spawn(w, lod->lake_mesh, (gfx::tex_t *)(0), lorig,
+                                    vec3_f32(0.0f, 0.0f, 0.0f), vec3_f32(1.0f, 1.0f, 1.0f), 0xFFFFFFFF);
+            if (lod->lake_ent_h != 0)
+            {
+                entity_t *le = entity_get(w, lod->lake_ent_h);
+                if (le)
+                {
+                    entity_set_name(le, "DistantLakeLOD");
+                    le->specular  = 0.25f;
+                    le->mat_flags = le->mat_flags | SEA_MAT_F_NO_FOG | SEA_MAT_F_DOUBLE_SIDED;
+                    le->flags     = le->flags & (~SEA_ENT_CAST_SHADOW);
+                }
+            }
+        }
+    }
+
     lod->atmo_dirty = 1;
     terrain_lod_apply_atmosphere(lod, lod->last_horizon_col, lod->last_fog_mult, w);
     return true;
@@ -1682,6 +1844,30 @@ void terrain_lod_update(terrain_lod_t *lod, biome_world_t *bw, terrain_t *t,
             e->pos = cm ? chunks_global_to_local(cm, lod->anchor_gpos) : lod->anchor_gpos;
         }
     }
+    if (w && lod->lake_ent_h != 0 && entity_valid(w, lod->lake_ent_h))
+    {
+        entity_t *le = entity_get(w, lod->lake_ent_h);
+        if (le)
+        {
+            le->pos = cm ? chunks_global_to_local(cm, vec3_f32(0.0f, 0.0f, 0.0f)) : vec3_f32(0.0f, 0.0f, 0.0f);
+            /* Hide distant lake sheet once player enters active chunk streaming range so translucent beds show cleanly */
+            bool any_close = false;
+            for (u32 bi = 0; bi < t->basin_count && bi < SEA_TERRAIN_MAX_BASINS; bi++)
+            {
+                terrain_basin_t *b = &t->basins[bi];
+                if (b->active == 0) { continue; }
+                f32 dx = focus_gpos.x - b->cx;
+                f32 dz = focus_gpos.z - b->cz;
+                f32 lim = ((b->rx > b->rz) ? b->rx : b->rz) * (1.0f + b->cove_amp) + 84.0f;
+                if (dx * dx + dz * dz < lim * lim)
+                {
+                    any_close = true;
+                    break;
+                }
+            }
+            le->visible = any_close ? 0 : 1;
+        }
+    }
 }
 
 //# Free all distant terrain LOD buffers and despawn its entity cleanly (0 leaks).
@@ -1695,6 +1881,10 @@ void terrain_lod_shutdown(terrain_lod_t *lod, world_t *w = (world_t *)(0))
     {
         despawn(w, lod->ent_h);
     }
+    if (w && lod->lake_ent_h != 0 && entity_valid(w, lod->lake_ent_h))
+    {
+        despawn(w, lod->lake_ent_h);
+    }
     if (lod->mesh)
     {
         mesh_free(lod->mesh);
@@ -1702,6 +1892,10 @@ void terrain_lod_shutdown(terrain_lod_t *lod, world_t *w = (world_t *)(0))
     if (lod->mesh_back)
     {
         mesh_free(lod->mesh_back);
+    }
+    if (lod->lake_mesh)
+    {
+        mesh_free(lod->lake_mesh);
     }
     if (lod->tri_base_col)
     {

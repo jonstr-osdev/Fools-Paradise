@@ -35,6 +35,34 @@ struct terrain_pad_t {
 #define SEA_TERRAIN_SPLINE_RIDGE  2
 
 #define SEA_TERRAIN_MAX_RANGES    8
+#define SEA_TERRAIN_MAX_BASINS    16
+
+#define SEA_BASIN_LAKE            0
+#define SEA_BASIN_POND            1
+
+struct terrain_basin_t {
+    f32 cx;
+    f32 cz;
+    f32 rx;
+    f32 rz;
+    f32 yaw;
+    f32 cos_yaw;
+    f32 sin_yaw;
+    f32 inv_rx;
+    f32 inv_rz;
+    f32 max_r_sq;
+    f32 surface_y;
+    f32 max_depth;
+    f32 bank_w;
+    f32 cove_amp;
+    f32 cove_freq;
+    u32 seed_salt;
+    u32 body_id;
+    u8  kind;       /* SEA_BASIN_LAKE / SEA_BASIN_POND */
+    u8  active;
+    u8  _bpad[2];
+    u8  name[32];
+};
 
 struct terrain_rect_pad_t {
     f32 cx;
@@ -144,6 +172,8 @@ struct terrain_t {
     u8                    *base_height_fn;
     u8                    *base_height_ctx;
     terrain_mountain_cfg_t mountains;
+    terrain_basin_t        basins[SEA_TERRAIN_MAX_BASINS];
+    u32                    basin_count;
 };
 
 //# Initialize a procedural heightfield terrain configuration.
@@ -780,6 +810,202 @@ f32 terrain_mountain_height(terrain_t *t, f32 x, f32 z)
     return massif_h + hills;
 }
 
+/* ---- Deterministic Opt-In Organic Hydrological Basins (Lakes & Woodland Ponds) ---- */
+
+//# Clear all registered organic hydrological basins cleanly.
+void terrain_clear_basins(terrain_t *t)
+{
+    if (!t)
+    {
+        return;
+    }
+    c::memset((u8 *)&t->basins[0], 0, sizeof(terrain_basin_t) * SEA_TERRAIN_MAX_BASINS);
+    t->basin_count = 0;
+}
+
+//# Register an organic, cove-rimmed hydrological lake or pond basin (up to SEA_TERRAIN_MAX_BASINS = 16).
+i32 terrain_add_basin(terrain_t *t, u8 *name, f32 cx, f32 cz, f32 rx, f32 rz, f32 yaw,
+                      f32 surface_y, f32 max_depth, f32 bank_w = 14.0f,
+                      f32 cove_amp = 0.22f, f32 cove_freq = 0.028f,
+                      u32 body_id = 0, u8 kind = SEA_BASIN_LAKE, u32 seed_salt = 0)
+{
+    if (!t || t->basin_count >= SEA_TERRAIN_MAX_BASINS || rx <= 4.0f || rz <= 4.0f || max_depth <= 0.15f)
+    {
+        return -1;
+    }
+    u32 idx = t->basin_count;
+    terrain_basin_t *b = &t->basins[idx];
+    c::memset((u8 *)b, 0, sizeof(terrain_basin_t));
+    b->cx        = cx;
+    b->cz        = cz;
+    b->rx        = rx;
+    b->rz        = rz;
+    b->yaw       = yaw;
+    b->cos_yaw   = cos_f32(yaw);
+    b->sin_yaw   = sin_f32(yaw);
+    b->inv_rx    = 1.0f / rx;
+    b->inv_rz    = 1.0f / rz;
+    b->surface_y = surface_y;
+    b->max_depth = max_depth;
+    b->bank_w    = (bank_w >= 2.0f) ? bank_w : 2.0f;
+    b->cove_amp  = clamp_f32(cove_amp, 0.0f, 0.42f);
+    b->cove_freq = (cove_freq > 0.001f) ? cove_freq : 0.028f;
+    b->seed_salt = (seed_salt != 0) ? seed_salt : (idx * 2246822519 + 3266489917);
+    b->body_id   = (body_id != 0) ? body_id : (idx + 10);
+    b->kind      = kind;
+    b->active    = 1;
+    f32 mr       = ((rx > rz) ? rx : rz) * (1.0f + b->cove_amp) + b->bank_w + 4.0f;
+    b->max_r_sq  = mr * mr;
+    if (name && name[0] != 0)
+    {
+        c::strncpy(&b->name[0], name, 31);
+    }
+    t->basin_count++;
+    return (i32)idx;
+}
+
+//# Evaluate warped normalized contour distance uw for basin idx (<1.0 = underwater, 1.0 = shoreline).
+f32 terrain_basin_eval(terrain_t *t, i32 idx, f32 x, f32 z, f32 *out_bank_u = (f32 *)(0))
+{
+    if (!t || idx < 0 || (u32)idx >= t->basin_count || (u32)idx >= SEA_TERRAIN_MAX_BASINS)
+    {
+        return 9.0f;
+    }
+    terrain_basin_t *b = &t->basins[idx];
+    if (b->active == 0)
+    {
+        return 9.0f;
+    }
+    f32 dx = x - b->cx;
+    f32 dz = z - b->cz;
+    if (dx * dx + dz * dz >= b->max_r_sq)
+    {
+        return 9.0f;
+    }
+    f32 lx =  dx * b->cos_yaw + dz * b->sin_yaw;
+    f32 lz = -dx * b->sin_yaw + dz * b->cos_yaw;
+    f32 nx = lx * b->inv_rx;
+    f32 nz = lz * b->inv_rz;
+    f32 u  = sqrt_f32(nx * nx + nz * nz);
+    f32 min_r = (b->rx < b->rz) ? b->rx : b->rz;
+    f32 bu = clamp_f32(b->bank_w / max_f32(min_r, 4.0f), 0.12f, 0.85f);
+    if (out_bank_u)
+    {
+        *out_bank_u = bu;
+    }
+    if (u > 1.0f + b->cove_amp + bu + 0.08f)
+    {
+        return 9.0f;
+    }
+    f32 warp = 0.0f;
+    if (b->cove_amp > 0.001f)
+    {
+        f32 ang = atan2_f32(nz, nx);
+        f32 ph  = (f32)(b->seed_salt & 31) * 0.37f;
+        /* Multi-lobe angular coves + headlands combined with 2D contour noise (never rectangular!) */
+        f32 h_ang = sin_f32(ang * 2.0f + ph) * 0.42f
+                  + cos_f32(ang * 3.0f - ph * 0.7f) * 0.36f
+                  + sin_f32(ang * 5.0f + ph * 1.4f) * 0.22f;
+        u64 bseed = t->seed ^ ((u64)b->seed_salt * 0x9E3779B185EBCA87);
+        f32 n2    = (value_noise_2d(bseed, x * b->cove_freq, z * b->cove_freq) - 0.5f) * 2.0f;
+        warp      = clamp_f32((h_ang * 0.62f + n2 * 0.38f) * b->cove_amp, -b->cove_amp, b->cove_amp);
+    }
+    return max_f32(0.0f, u - warp);
+}
+
+//# Return smooth [0..1] hydrological basin mask (1.0 inside shoreline, fading to 0 across bank_w).
+f32 terrain_basin_mask(terrain_t *t, f32 x, f32 z)
+{
+    if (!t || t->basin_count == 0)
+    {
+        return 0.0f;
+    }
+    f32 best = 0.0f;
+    for (u32 i = 0; i < t->basin_count && i < SEA_TERRAIN_MAX_BASINS; i++)
+    {
+        f32 bu = 0.25f;
+        f32 uw = terrain_basin_eval(t, (i32)i, x, z, &bu);
+        if (uw >= 1.0f + bu)
+        {
+            continue;
+        }
+        f32 m = (uw <= 1.0f) ? 1.0f : (1.0f - _ter_smoothstep(1.0f, 1.0f + bu, uw));
+        if (m > best)
+        {
+            best = m;
+        }
+    }
+    return best;
+}
+
+//# Find index of the organic basin containing global (x, z) within optional shoreline margin_m (or -1).
+i32 terrain_find_basin_at(terrain_t *t, f32 x, f32 z, f32 margin_m = 0.0f)
+{
+    if (!t || t->basin_count == 0)
+    {
+        return -1;
+    }
+    for (u32 i = 0; i < t->basin_count && i < SEA_TERRAIN_MAX_BASINS; i++)
+    {
+        terrain_basin_t *b = &t->basins[i];
+        if (b->active == 0)
+        {
+            continue;
+        }
+        f32 uw = terrain_basin_eval(t, (i32)i, x, z, (f32 *)(0));
+        f32 min_r = (b->rx < b->rz) ? b->rx : b->rz;
+        f32 mu = (margin_m > 0.0f) ? (margin_m / max_f32(min_r, 4.0f)) : 0.0f;
+        if (uw <= 1.0f + mu)
+        {
+            return (i32)i;
+        }
+    }
+    return -1;
+}
+
+//# Fast check whether global (x, z) lies near any carved creek spline (bounding-box + segment check).
+bool terrain_near_creek_spline(terrain_t *t, f32 x, f32 z, f32 extra_m = 2.0f)
+{
+    if (!t || t->spline_count == 0)
+    {
+        return false;
+    }
+    for (u32 si = 0; si < t->spline_count; si++)
+    {
+        terrain_spline_t *sp = &t->splines[si];
+        if (sp->kind != SEA_TERRAIN_SPLINE_CREEK || !sp->pts || sp->pt_count < 2)
+        {
+            continue;
+        }
+        f32 pad = sp->width + sp->blend_w + extra_m;
+        f32 pad2 = pad * pad;
+        for (u32 pi = 0; pi + 1 < sp->pt_count; pi++)
+        {
+            f32 ax = sp->pts[pi].x;
+            f32 az = sp->pts[pi].z;
+            f32 bx = sp->pts[pi + 1].x;
+            f32 bz = sp->pts[pi + 1].z;
+            f32 minx = (ax < bx ? ax : bx) - pad;
+            f32 maxx = (ax > bx ? ax : bx) + pad;
+            if (x < minx || x > maxx) { continue; }
+            f32 minz = (az < bz ? az : bz) - pad;
+            f32 maxz = (az > bz ? az : bz) + pad;
+            if (z < minz || z > maxz) { continue; }
+            f32 abx = bx - ax;
+            f32 abz = bz - az;
+            f32 len2 = abx * abx + abz * abz;
+            f32 u = (len2 > 1.0e-5f) ? clamp_f32(((x - ax) * abx + (z - az) * abz) / len2, 0.0f, 1.0f) : 0.0f;
+            f32 dx = x - (ax + abx * u);
+            f32 dz = z - (az + abz * u);
+            if (dx * dx + dz * dz <= pad2)
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 //# Sample deterministic terrain elevation at world (x, z), including pads & custom flatten callback.
 f32 terrain_height_at(terrain_t *t, f32 x, f32 z)
 {
@@ -892,6 +1118,65 @@ f32 terrain_height_at(terrain_t *t, f32 x, f32 z)
         else
         {
             h = h + (rp->target_y - h) * w;
+        }
+    }
+
+    /* Apply opt-in organic hydrological lake/pond basins (walkable shallow shelf -> deep basin -> sealed natural rim) */
+    if (t->basin_count > 0)
+    {
+        for (u32 bi = 0; bi < t->basin_count && bi < SEA_TERRAIN_MAX_BASINS; bi++)
+        {
+            terrain_basin_t *b = &t->basins[bi];
+            if (b->active == 0)
+            {
+                continue;
+            }
+            f32 bdx = x - b->cx;
+            f32 bdz = z - b->cz;
+            if (bdx * bdx + bdz * bdz >= b->max_r_sq)
+            {
+                continue;
+            }
+            f32 bu = 0.25f;
+            f32 uw = terrain_basin_eval(t, (i32)bi, x, z, &bu);
+            if (uw >= 1.0f + bu)
+            {
+                continue;
+            }
+            if (uw < 1.0f)
+            {
+                /* Gentle walkable wading shelf (uw: 1.0 -> 0.72, 0 -> 0.80m), then deeper basin to max_depth */
+                f32 sh_t   = 1.0f - _ter_smoothstep(0.72f, 1.0f, uw);
+                f32 dp_t   = 1.0f - _ter_smoothstep(0.0f, 0.76f, uw);
+                f32 sh_d   = min_f32(0.82f, b->max_depth * 0.45f) * sh_t;
+                f32 dp_d   = max_f32(0.0f, b->max_depth - min_f32(0.82f, b->max_depth * 0.45f)) * dp_t;
+                u64 bseed  = t->seed ^ ((u64)b->seed_salt * 0x517CC1B727220A95);
+                f32 bed_n  = (value_noise_2d(bseed, x * 0.055f, z * 0.055f) - 0.5f) * 0.26f * dp_t;
+                f32 bed_y  = b->surface_y - max_f32(0.02f, sh_d + dp_d + bed_n);
+                /* Blend smoothly across immediate waterline so shore slope is C1-continuous */
+                f32 in_w   = _ter_smoothstep(0.96f, 1.0f, uw);
+                f32 rim_y  = b->surface_y + 0.04f;
+                f32 tgt_y  = bed_y + (rim_y - bed_y) * in_w;
+                if (tgt_y < h || in_w < 0.999f)
+                {
+                    h = tgt_y;
+                }
+            }
+            else
+            {
+                /* Smooth natural shoreline shoulder rising gently from surface_y into surrounding terrain */
+                f32 t_out  = _ter_smoothstep(1.0f, 1.0f + bu, uw);
+                f32 collar = b->surface_y + 0.04f + _ter_smoothstep(1.0f, 1.0f + bu * 0.52f, uw) * 0.62f;
+                f32 dry_h  = (h > collar) ? h : collar;
+                f32 shore_h = (b->surface_y + 0.04f) + (dry_h - (b->surface_y + 0.04f)) * t_out;
+                /* Near inner half of collar, enforce gentle rim height so lake never leaks out of volume AABB */
+                f32 seal_w = 1.0f - _ter_smoothstep(1.0f + bu * 0.35f, 1.0f + bu, uw);
+                if (shore_h < collar && seal_w > 0.001f)
+                {
+                    shore_h = shore_h + (collar - shore_h) * seal_w;
+                }
+                h = shore_h;
+            }
         }
     }
 

@@ -1,0 +1,856 @@
+/*************************************************************************************//*
+/
+/  PAPER PLAINS V5 — Session 4 Regression Suite (Water & Aquatic Environments)
+/   Verifies:
+/   1. Opt-in SEA hydrological basin/water defaults & lossless .seaworld round-trip
+/   2. Deterministic Glasspine Lake, Alder Pond, Cedar Hollow Pond, Juniper Creek &
+/      Pinecrest Brook geography (depths, non-rectangular coves, chunk continuity, LOD)
+/   3. Vegetation, building, landmark & road exclusions (zero submerged trees/houses)
+/   4. Progressive wading resistance, deep swimming buoyancy, diving, O2 drain,
+/      drowning damage strictly after O2 exhaustion, rapid recovery & smooth shore exit
+/   5. Bridge/pier dry safety, BMX deep-water dismount/shoreline recovery, legacy save
+/      relocation, and creature deep-water avoidance
+/   6. Authoritative Session 5 fishing foundation queries (surface, depth, bed, body ID,
+/      flow, shore proximity, raycast surface intersection, freshwater, rebase parity)
+/   7. Water rendering FX (Fresnel sky reflections, day/night/rain shifts, underwater
+/      fog hysteresis & 4-tier / 5-mood rendering compatibility)
+/   8. Water-heavy streaming performance, repeated origin rebasing & strict 0-byte leaks
+/
+*//*************************************************************************************/
+
+#include "/tests/unit/module/harness.mosl"
+#ifndef PP_NO_AUTORUN
+#define PP_NO_AUTORUN
+#endif
+#include "/projects/paper_plains/paper_plains.mosl"
+
+_mod_start("PP_V5_S4_WATER");
+
+namespace test_pp_v5_s4
+{
+
+void _stream_around(pp::pp_world_t *pw, sea::world_t *w, gfx_camera_f32_t *cam,
+                    sea::player_t *pl, sea::event_bus_t *bus, vec3_f32_t gpos, i32 ticks = 32)
+{
+    pl->feet_pos = sea::chunks_global_to_local(&pw->cm, gpos);
+    cam->pos     = vec3_f32(pl->feet_pos.x, pl->feet_pos.y + 1.58f, pl->feet_pos.z);
+    for (i32 i = 0; i < ticks; i++)
+    {
+        pp::world_update(pw, w, cam, pl, bus, 1.0f / 60.0f, (sea::audio3d_t *)(0), false);
+    }
+    sea::phys_sync_world(&pw->pw, w);
+}
+
+void run_all()
+{
+    u64 free0   = 0;
+    u64 blocks0 = 0;
+    c::heap_stats(&free0, &blocks0);
+    u64 pmm0 = c::pmm_free_pages();
+    u64 mem0 = pmm0 * 4096 + free0;
+
+    /* ------------------------------------------------------------
+     * 1. Opt-In Defaults & Lossless .seaworld Hydrological Round-Trip
+     * ------------------------------------------------------------ */
+    _section("V5-S4.1: OPT-IN DEFAULTS & SEAWORLD HYDROLOGY ROUND-TRIP");
+    {
+        sea::terrain_t t_def;
+        sea::terrain_init(&t_def, 1234);
+        sea::water_sys_t ws_def;
+        sea::water_init(&ws_def);
+        _check(t_def.basin_count == 0 && ws_def.table_enabled == 0 && ws_def.volume_count == 0,
+               "v5_s4: default SEA terrain & water remain opt-in (0 basins, 0 water volumes)");
+        sea::water_shutdown(&ws_def);
+        sea::terrain_shutdown(&t_def);
+
+        sea::world_config_t cfg_a;
+        sea::terrain_t      ter_a;
+        sea::biome_world_t  bw_a;
+        sea::water_sys_t    ws_a;
+        sea::world_config_init(&cfg_a);
+        sea::terrain_init(&ter_a, 1);
+        sea::biomes_init(&bw_a, 1);
+        sea::water_init(&ws_a);
+
+        bool ld_ok = sea::seaworld_load_fpfs("/projects/paper_plains/world.seaworld",
+                                             &cfg_a, &ter_a, &bw_a, &ws_a, (sea::chunk_mgr_t *)(0));
+        bool rt_ok = false;
+        if (ld_ok)
+        {
+            json::writer_t jw;
+            if (json::w_init(&jw, 24576, true))
+            {
+                if (sea::seaworld_serialize(&jw, &cfg_a, &ter_a, &bw_a, &ws_a, (sea::chunk_mgr_t *)(0)))
+                {
+                    sea::world_config_t cfg_b;
+                    sea::terrain_t      ter_b;
+                    sea::biome_world_t  bw_b;
+                    sea::water_sys_t    ws_b;
+                    sea::world_config_init(&cfg_b);
+                    sea::terrain_init(&ter_b, 1);
+                    sea::biomes_init(&bw_b, 1);
+                    sea::water_init(&ws_b);
+                    if (sea::seaworld_deserialize(jw.buf, jw.len, &cfg_b, &ter_b, &bw_b, &ws_b, (sea::chunk_mgr_t *)(0)))
+                    {
+                        bool b_match = (ter_a.basin_count == 3 && ter_b.basin_count == 3 &&
+                                        c::strcmp(&ter_b.basins[0].name[0], "Glasspine Lake") == 0 &&
+                                        is_close_f32(ter_b.basins[0].max_depth, 3.45f, 0.01f) &&
+                                        ter_b.basins[1].body_id == 3 && ter_b.basins[2].body_id == 4);
+                        bool v_match = (ws_a.volume_count == 5 && ws_b.volume_count == 5 &&
+                                        ws_b.volumes[1].body_id == 2 &&
+                                        ws_b.volumes[1].body_kind == SEA_WATER_BODY_LAKE &&
+                                        ws_b.volumes[1].is_freshwater == 1 &&
+                                        c::strcmp(&ws_b.volumes[1].name[0], "Glasspine Lake") == 0 &&
+                                        ws_b.volumes[4].body_kind == SEA_WATER_BODY_TRIBUTARY);
+                        f32 ha = sea::terrain_height_at(&ter_a, PP_GLASSPINE_LAKE_X, PP_GLASSPINE_LAKE_Z);
+                        f32 hb = sea::terrain_height_at(&ter_b, PP_GLASSPINE_LAKE_X, PP_GLASSPINE_LAKE_Z);
+                        rt_ok = b_match && v_match && is_close_f32(ha, hb, 0.001f);
+                    }
+                    sea::water_shutdown(&ws_b);
+                    sea::biomes_shutdown(&bw_b);
+                    sea::terrain_shutdown(&ter_b);
+                }
+                json::w_free(&jw);
+            }
+        }
+        sea::water_shutdown(&ws_a);
+        sea::biomes_shutdown(&bw_a);
+        sea::terrain_shutdown(&ter_a);
+        _check(ld_ok && rt_ok,
+               "v5_s4: world.seaworld serializes & reloads all 3 basins + 5 water volumes losslessly");
+    }
+
+    /* Boot Paper Plains world for live physical, query, rendering & streaming verification */
+    asset_mgr_t am;
+    assets_init(&am);
+    pp::pp_assets_t pa;
+    pp::manifest_load(&am, &pa, false);
+
+    sea::world_t w;
+    sea::world_init(&w);
+    sea::world_bind_assets(&w, &am);
+
+    pp::pp_world_t *pw = (pp::pp_world_t *)c::calloc(1, sizeof(pp::pp_world_t));
+    pp::world_init(pw, &w, &pa, PP_GENDER_BOY, true);
+
+    sea::event_bus_t bus;
+    sea::events_init(&bus);
+    sea::player_t pl;
+    sea::player_init(&pl, sea::chunks_global_to_local(&pw->cm, vec3_f32(16.0f, pw->house_origin.y, 24.0f)));
+    sea::player_set_strict_slope(&pl, true);
+    gfx_camera_f32_t cam;
+    gfx_camera_f32_init(&cam, pl.feet_pos, 65.0f, 16.0f / 9.0f, 0.15f, 5600.0f);
+
+    /* ------------------------------------------------------------
+     * 2. Hydrological Geography, Organic Contours, Chunk Continuity & Distant LOD
+     * ------------------------------------------------------------ */
+    _section("V5-S4.2: LAKES, PONDS, CREEKS, ORGANIC CONTOURS & DISTANT LOD");
+    {
+        sea::water_info_t wi_lake;
+        sea::water_info_t wi_pond1;
+        sea::water_info_t wi_pond2;
+        sea::water_info_t wi_creek;
+        sea::water_info_t wi_brook;
+
+        bool ok_lake  = pp::world_query_water(pw, vec3_f32(PP_GLASSPINE_LAKE_X, 0.0f, PP_GLASSPINE_LAKE_Z), &wi_lake, true);
+        bool ok_pond1 = pp::world_query_water(pw, vec3_f32(PP_ALDER_POND_X, 0.0f, PP_ALDER_POND_Z), &wi_pond1, true);
+        bool ok_pond2 = pp::world_query_water(pw, vec3_f32(PP_CEDAR_POND_X, 0.0f, PP_CEDAR_POND_Z), &wi_pond2, true);
+        bool ok_creek = pp::world_query_water(pw, vec3_f32(-180.0f, 0.0f, 120.0f), &wi_creek, true);
+        bool ok_brook = pp::world_query_water(pw, vec3_f32(-338.0f, 0.0f, 322.0f), &wi_brook, true);
+
+        _check(ok_lake && wi_lake.depth >= 2.8f && wi_lake.body_id == 2 &&
+               wi_lake.body_kind == SEA_WATER_BODY_LAKE && wi_lake.is_freshwater &&
+               c::strcmp(&wi_lake.body_name[0], "Glasspine Lake") == 0,
+               "v5_s4: Glasspine Lake is a deep freshwater basin (>=2.8m) with authoritative identity");
+
+        tprintf("V5_S4_HYDRO_CM: lake=%lld pond1=%lld pond2=%lld creek=%lld(v=%lld) brook=%lld(k=%u,v=%lld)\n",
+                (i64)(wi_lake.depth * 100.0f), (i64)(wi_pond1.depth * 100.0f), (i64)(wi_pond2.depth * 100.0f),
+                (i64)(wi_creek.depth * 100.0f), (i64)(wi_creek.flow_speed * 100.0f),
+                (i64)(wi_brook.depth * 100.0f), (u64)wi_brook.body_kind, (i64)(wi_brook.flow_speed * 100.0f));
+        _check(ok_pond1 && wi_pond1.depth >= 1.6f && wi_pond1.body_kind == SEA_WATER_BODY_POND &&
+               ok_pond2 && wi_pond2.depth >= 1.8f && wi_pond2.body_kind == SEA_WATER_BODY_POND &&
+               ok_creek && wi_creek.depth >= 0.35f && wi_creek.flow_speed > 0.45f &&
+               ok_brook && wi_brook.depth >= 0.45f && wi_brook.body_kind == SEA_WATER_BODY_TRIBUTARY &&
+               wi_brook.flow_speed > 0.55f,
+               "v5_s4: woodland ponds, winding Juniper Creek & Pinecrest Brook tributary are coherent & flowing");
+
+        /* Verify organic cove shoreline contour (radial shoreline distances vary naturally across 16 azimuths!) */
+        f32 min_sr =  999.0f;
+        f32 max_sr =    0.0f;
+        u32 sealed =    0;
+        for (i32 ai = 0; ai < 16; ai++)
+        {
+            f32 ang = ((f32)ai / 16.0f) * TAU_F32;
+            f32 ca  = cos_f32(ang);
+            f32 sa  = sin_f32(ang);
+            f32 sr  = 0.0f;
+            for (i32 ri = 10; ri <= 112; ri += 2)
+            {
+                f32 px = PP_GLASSPINE_LAKE_X + ca * (f32)ri;
+                f32 pz = PP_GLASSPINE_LAKE_Z + sa * (f32)ri;
+                if (!sea::water_sample_at(&pw->water, &pw->ter, px, pz, (sea::water_sample_t *)(0), &pw->bw))
+                {
+                    sr = (f32)ri;
+                    if (sea::terrain_height_at(&pw->ter, px, pz) >= PP_CREEK_WATER_Y - 0.02f)
+                    {
+                        sealed++;
+                    }
+                    break;
+                }
+            }
+            if (sr > 1.0f)
+            {
+                if (sr < min_sr) { min_sr = sr; }
+                if (sr > max_sr) { max_sr = sr; }
+            }
+        }
+        tprintf("V5_S4_SHORE: sealed=%u/16 min_r=%lld max_r=%lld\n", (u64)sealed, (i64)min_sr, (i64)max_sr);
+        _check(sealed == 16 && min_sr >= 26.0f && max_sr <= 108.0f && (max_sr - min_sr) >= 12.0f,
+               "v5_s4: Glasspine Lake has organic cove shoreline contour (sealed 16/16, radial delta >= 12m)");
+
+        /* Shoreline continuity across chunk boundary x = -256 (between chunk (-9, 9) and (-8, 9)) */
+        f32 max_edge_gap = 0.0f;
+        for (i32 zi = 264; zi <= 324; zi += 4)
+        {
+            f32 hl = sea::terrain_height_at(&pw->ter, -256.05f, (f32)zi);
+            f32 hr = sea::terrain_height_at(&pw->ter, -255.95f, (f32)zi);
+            f32 d  = abs_f32(hl - hr);
+            if (d > max_edge_gap) { max_edge_gap = d; }
+        }
+        sea::mesh_t *m_dry_chk = sea::water_build_chunk_mesh(&pw->water, &pw->ter, 0, 0, 8, 0.25f, &pw->bw);
+        sea::mesh_t *m_lak_chk = sea::water_build_chunk_mesh(&pw->water, &pw->ter, -9, 9, 8, 0.25f, &pw->bw);
+        _check(max_edge_gap < 0.08f && m_dry_chk == (sea::mesh_t *)(0) &&
+               m_lak_chk != (sea::mesh_t *)(0) && m_lak_chk->tri_count > 16,
+               "v5_s4: lake chunk boundary is seamless (<0.08m), dry chunks emit 0 water tris, lake chunk builds cleanly");
+        if (m_dry_chk) { sea::mesh_free(m_dry_chk); }
+        if (m_lak_chk) { sea::mesh_free(m_lak_chk); }
+
+        /* Distant terrain LOD renders Glasspine Lake cleanly from 260m away with organic lake sheet & cerulean tint */
+        sea::terrain_lod_rebuild(&pw->ter_lod, &pw->bw, &pw->ter, &pw->cm, &w, -9, 1); /* anchor (-272, 48) -> ~246m north of lake */
+        u32 lod_lake_tris = 0;
+        for (u32 ti = 0; ti < pw->ter_lod.tri_count; ti++)
+        {
+            u32 bc = pw->ter_lod.tri_base_col[ti];
+            u32 r8 = (bc >> 16) & 0xFF;
+            u32 g8 = (bc >> 8)  & 0xFF;
+            u32 b8 = bc & 0xFF;
+            if (b8 > r8 + 50 && g8 > r8 + 30 && abs_f32(pw->ter_lod.tri_avg_h[ti] - PP_CREEK_WATER_Y) < 0.25f)
+            {
+                lod_lake_tris++;
+            }
+        }
+        bool lod_sheet_ok = (pw->ter_lod.lake_mesh != (sea::mesh_t *)(0) &&
+                             pw->ter_lod.lake_mesh->tri_count >= 60 &&
+                             pw->ter_lod.lake_ent_h != 0 &&
+                             abs_f32(pw->ter_lod.lake_mesh->tris[0].p0.y - (PP_CREEK_WATER_Y - 0.05f)) < 0.01f);
+        _check(lod_lake_tris >= 2 && lod_sheet_ok,
+               "v5_s4: distant terrain LOD renders Glasspine Lake with organic lake sheet and cerulean lake tint");
+    }
+
+    /* ------------------------------------------------------------
+     * 3. Landmarks, Roads, Procedural Buildings & Forest Water Exclusions
+     * ------------------------------------------------------------ */
+    _section("V5-S4.3: WORLD INTEGRITY, BUILDING & VEGETATION WATER EXCLUSIONS");
+    {
+        /* Landmarks & roads remain strictly dry */
+        bool lm_dry = !sea::water_sample_at(&pw->water, &pw->ter, PP_ORIGIN_HOUSE_X, PP_ORIGIN_HOUSE_Z, (sea::water_sample_t *)(0), &pw->bw) &&
+                      !sea::water_sample_at(&pw->water, &pw->ter, PP_JUNIPER_X, PP_JUNIPER_Z, (sea::water_sample_t *)(0), &pw->bw) &&
+                      !sea::water_sample_at(&pw->water, &pw->ter, 0.0f, PP_HIGHWAY_OVERPASS_Z, (sea::water_sample_t *)(0), &pw->bw) &&
+                      !sea::water_sample_at(&pw->water, &pw->ter, PP_STRIP_MALL_X, PP_STRIP_MALL_Z, (sea::water_sample_t *)(0), &pw->bw) &&
+                      !sea::water_sample_at(&pw->water, &pw->ter, PP_RADIO_TOWER_X, PP_RADIO_TOWER_Z, (sea::water_sample_t *)(0), &pw->bw) &&
+                      !sea::water_sample_at(&pw->water, &pw->ter, PP_GRAD_HALL_X, PP_GRAD_HALL_Z, (sea::water_sample_t *)(0), &pw->bw) &&
+                      !sea::water_sample_at(&pw->water, &pw->ter, PP_OBSERVATORY_X, PP_OBSERVATORY_Z, (sea::water_sample_t *)(0), &pw->bw) &&
+                      !sea::water_sample_at(&pw->water, &pw->ter, PP_RIFT_X, PP_RIFT_Z, (sea::water_sample_t *)(0), &pw->bw);
+        /* Macro highway mask damps cleanly to 0 inside Glasspine Lake */
+        f32 rm_lake = sea::biomes_road_mask(&pw->bw, PP_GLASSPINE_LAKE_X, PP_GLASSPINE_LAKE_Z);
+        _check(lm_dry && rm_lake < 0.001f,
+               "v5_s4: all story landmarks remain dry and procedural highways damp cleanly around lakes");
+
+        /* Scan all chunks covering Glasspine Lake, Alder Pond & Cedar Hollow Pond: 0 submerged buildings or trees! */
+        u32 sub_blds   = 0;
+        u32 sub_trees  = 0;
+        u32 shore_trees = 0;
+        i32 check_chunks[16][2];
+        check_chunks[0][0]  = -10; check_chunks[0][1]  = 8;
+        check_chunks[1][0]  =  -9; check_chunks[1][1]  = 8;
+        check_chunks[2][0]  =  -8; check_chunks[2][1]  = 8;
+        check_chunks[3][0]  = -10; check_chunks[3][1]  = 9;
+        check_chunks[4][0]  =  -9; check_chunks[4][1]  = 9;
+        check_chunks[5][0]  =  -8; check_chunks[5][1]  = 9;
+        check_chunks[6][0]  = -10; check_chunks[6][1]  = 10;
+        check_chunks[7][0]  =  -9; check_chunks[7][1]  = 10;
+        check_chunks[8][0]  =  -8; check_chunks[8][1]  = 10;
+        check_chunks[9][0]  =  -4; check_chunks[9][1]  = -9;
+        check_chunks[10][0] =  -3; check_chunks[10][1] = -9;
+        check_chunks[11][0] =   3; check_chunks[11][1] =  8;
+        check_chunks[12][0] =   3; check_chunks[12][1] =  9;
+        check_chunks[13][0] =  -6; check_chunks[13][1] =  3;
+        check_chunks[14][0] =  -7; check_chunks[14][1] =  2;
+        check_chunks[15][0] = -11; check_chunks[15][1] = 10;
+
+        for (i32 ci = 0; ci < 16; ci++)
+        {
+            i32 cx = check_chunks[ci][0];
+            i32 cz = check_chunks[ci][1];
+            u32 bid = sea::biomes_sample_id(&pw->bw, (f32)cx * 32.0f + 16.0f, (f32)cz * 32.0f + 16.0f);
+            pp::pp_chunk_bld_plan_t bp;
+            if (pp::_ppw_plan_chunk_building(pw, &w, cx, cz, bid, &bp) && bp.has_bld != 0)
+            {
+                if (sea::water_sample_at(&pw->water, &pw->ter, bp.bx, bp.bz, (sea::water_sample_t *)(0), &pw->bw))
+                {
+                    sub_blds++;
+                }
+            }
+            pp::pp_forest_chunk_rec_t *rec = pp::forest_get_chunk_record(pw, &w, cx, cz);
+            if (rec)
+            {
+                for (u32 ti = 0; ti < rec->count; ti++)
+                {
+                    pp::pp_forest_tree_t *t = &rec->trees[ti];
+                    if (sea::water_sample_at(&pw->water, &pw->ter, t->x, t->z, (sea::water_sample_t *)(0), &pw->bw) ||
+                        t->y < PP_CREEK_WATER_Y + 0.14f)
+                    {
+                        sub_trees++;
+                    }
+                    else
+                    {
+                        shore_trees++;
+                    }
+                }
+            }
+        }
+        _check(sub_blds == 0 && sub_trees == 0 && shore_trees >= 12,
+               "v5_s4: 0 submerged buildings or trees across lake/pond/creek chunks, with lush forested shorelines");
+    }
+
+    /* ------------------------------------------------------------
+     * 4. Wading, Swimming, Diving, Breath/O2, Drowning, Recovery & Shore Exit
+     * ------------------------------------------------------------ */
+    _section("V5-S4.4: AQUATIC PHYSICS, BREATH/O2, DROWNING & SHORELINE EXIT");
+    {
+        /* Stream live chunks around Glasspine Lake */
+        vec3_f32_t lake_ctr = vec3_f32(PP_GLASSPINE_LAKE_X, PP_CREEK_WATER_Y - 1.15f, PP_GLASSPINE_LAKE_Z);
+        _stream_around(pw, &w, &cam, &pl, &bus, lake_ctr, 36);
+
+        /* Locate an exact dry shore point, shallow wade (~0.35m), and waist-deep (~0.76m) on Glasspine Lake's east bank */
+        f32 dry_x = -212.0f;
+        f32 sh_x  = -224.0f;
+        f32 wd_x  = -232.0f;
+        f32 tz_p  = 294.0f;
+        bool found_sh = false;
+        bool found_wd = false;
+        for (i32 xi = -205; xi >= -260; xi--)
+        {
+            f32 ty = sea::terrain_height_at(&pw->ter, (f32)xi, tz_p);
+            f32 d  = PP_CREEK_WATER_Y - ty;
+            if (d < -0.5f && dry_x < -211.0f) { dry_x = (f32)xi; }
+            if (!found_sh && d >= 0.28f && d <= 0.44f) { sh_x = (f32)xi; found_sh = true; }
+            if (!found_wd && d >= 0.68f && d <= 0.86f) { wd_x = (f32)xi; found_wd = true; }
+        }
+        _check(found_sh && found_wd,
+               "v5_s4: Glasspine Lake bank provides gentle progressive shallow (~0.35m) & waist (~0.76m) zones");
+
+        /* Measure progressive movement resistance: dry > shallow wading > waist wading (same input & terrain check) */
+        sea::player_input_t inp;
+        c::memset((u8 *)&inp, 0, sizeof(sea::player_input_t));
+        inp.move_fwd = 1.0f;
+        inp.yaw      = 0.0f; /* move -Z parallel to east shoreline */
+
+        sea::player_t p_dry;
+        sea::player_init(&p_dry, sea::chunks_global_to_local(&pw->cm, vec3_f32(dry_x, sea::terrain_height_at(&pw->ter, dry_x, tz_p), tz_p)));
+        p_dry.on_ground = true; p_dry.skip_phys_sync = true;
+        for (i32 k = 0; k < 20; k++) { sea::player_move(&p_dry, &pw->pw, &w, &inp, 0.02f); }
+        f32 v_dry = sqrt_f32(p_dry.vel.x * p_dry.vel.x + p_dry.vel.z * p_dry.vel.z);
+
+        sea::player_t p_sh;
+        sea::player_init(&p_sh, sea::chunks_global_to_local(&pw->cm, vec3_f32(sh_x, sea::terrain_height_at(&pw->ter, sh_x, tz_p), tz_p)));
+        p_sh.on_ground = true; p_sh.skip_phys_sync = true;
+        for (i32 k = 0; k < 20; k++) { sea::player_move(&p_sh, &pw->pw, &w, &inp, 0.02f); }
+        f32 v_sh = sqrt_f32(p_sh.vel.x * p_sh.vel.x + p_sh.vel.z * p_sh.vel.z);
+
+        sea::player_t p_wd;
+        sea::player_init(&p_wd, sea::chunks_global_to_local(&pw->cm, vec3_f32(wd_x, sea::terrain_height_at(&pw->ter, wd_x, tz_p), tz_p)));
+        p_wd.on_ground = true; p_wd.skip_phys_sync = true;
+        for (i32 k = 0; k < 20; k++) { sea::player_move(&p_wd, &pw->pw, &w, &inp, 0.02f); }
+        f32 v_wd = sqrt_f32(p_wd.vel.x * p_wd.vel.x + p_wd.vel.z * p_wd.vel.z);
+
+        _check(!p_dry.in_water && p_sh.in_water && !p_sh.swimming && p_wd.in_water && !p_wd.swimming &&
+               v_dry > v_sh + 0.15f && v_sh > v_wd + 0.15f,
+               "v5_s4: progressive aquatic resistance slows shallow wading then waist-deep wading smoothly");
+
+        /* Deep swimming buoyancy, treading stability, diving, oxygen drain, drowning & rapid recovery */
+        pp::pp_survival_t *sv = (pp::pp_survival_t *)c::calloc(1, sizeof(pp::pp_survival_t));
+        pp::survival_init(sv, &pa, PP_WORLD_SEED);
+        sea::clock_t clk;
+        sea::clock_init(&clk, 9.0f, 0.55f, 1, 5);
+
+        sea::player_t p_sw;
+        sea::player_init(&p_sw, sea::chunks_global_to_local(&pw->cm, vec3_f32(PP_GLASSPINE_LAKE_X, PP_CREEK_WATER_Y - 1.40f, PP_GLASSPINE_LAKE_Z)));
+        p_sw.skip_phys_sync = true;
+        c::memset((u8 *)&inp, 0, sizeof(sea::player_input_t));
+        for (i32 k = 0; k < 45; k++)
+        {
+            sea::player_move(&p_sw, &pw->pw, &w, &inp, 0.02f);
+        }
+        f32 tread_eye_y = p_sw.feet_pos.y + p_sw.eye_height;
+        bool tread_ok   = (p_sw.swimming && !p_sw.head_submerged && tread_eye_y > PP_CREEK_WATER_Y + 0.18f);
+
+        /* Active swimming drains stamina and exhaustion slows swimming (no infinite sprint-swim exploit) */
+        f32 stm0 = sea::vitals_get(&sv->vitals, PP_VIT_STAMINA);
+        inp.move_fwd = 1.0f;
+        inp.sprint   = true;
+        for (i32 k = 0; k < 50; k++)
+        {
+            sea::player_move(&p_sw, &pw->pw, &w, &inp, 0.04f);
+            pp::survival_update(sv, &w, &p_sw, &clk, 0.04f, (sea::audio3d_t *)(0),
+                                sea::chunks_local_to_global(&pw->cm, p_sw.feet_pos), false);
+        }
+        f32 stm1 = sea::vitals_get(&sv->vitals, PP_VIT_STAMINA);
+        f32 spd_rested = sqrt_f32(p_sw.vel.x * p_sw.vel.x + p_sw.vel.z * p_sw.vel.z);
+
+        /* Exhaust swimmer and confirm speed/buoyancy penalty engages */
+        sea::vitals_set(&sv->vitals, PP_VIT_STAMINA, 0.0f);
+        for (i32 k = 0; k < 35; k++)
+        {
+            pp::survival_update(sv, &w, &p_sw, &clk, 0.04f, (sea::audio3d_t *)(0),
+                                sea::chunks_local_to_global(&pw->cm, p_sw.feet_pos), false);
+            sea::player_move(&p_sw, &pw->pw, &w, &inp, 0.04f);
+        }
+        f32 spd_exh = sqrt_f32(p_sw.vel.x * p_sw.vel.x + p_sw.vel.z * p_sw.vel.z);
+        _check(tread_ok && stm1 < stm0 - 8.0f && p_sw.swim_stamina_factor < 0.50f &&
+               spd_exh < spd_rested * 0.72f && sv->wetness > 50.0f,
+               "v5_s4: swimming treads stably above waterline, consumes stamina, builds wetness & penalizes exhaustion");
+
+        /* Dive underwater: verify O2 drains with 0 drowning HP loss while O2 > 0, then drowns when O2 == 0, then recovers */
+        sea::vitals_set(&sv->vitals, PP_VIT_STAMINA, 100.0f);
+        sea::vitals_set(&sv->vitals, PP_VIT_HEALTH,  100.0f);
+        p_sw.swim_stamina_factor = 1.0f;
+        sv->oxygen = 100.0f;
+        c::memset((u8 *)&inp, 0, sizeof(sea::player_input_t));
+        inp.crouch = true;
+        for (i32 k = 0; k < 60; k++)
+        {
+            sea::player_move(&p_sw, &pw->pw, &w, &inp, 0.05f);
+            pp::survival_update(sv, &w, &p_sw, &clk, 0.05f, (sea::audio3d_t *)(0),
+                                sea::chunks_local_to_global(&pw->cm, p_sw.feet_pos), false);
+        }
+        f32 o2_mid = sv->oxygen;
+        f32 hp_mid = sea::vitals_get(&sv->vitals, PP_VIT_HEALTH);
+        bool div_ok = (p_sw.head_submerged && o2_mid < 85.0f && o2_mid > 5.0f && hp_mid >= 99.9f);
+
+        /* Remain submerged past O2 exhaustion -> verify real Drowning damage */
+        for (i32 k = 0; k < 280; k++)
+        {
+            sea::player_move(&p_sw, &pw->pw, &w, &inp, 0.05f);
+            pp::survival_update(sv, &w, &p_sw, &clk, 0.05f, (sea::audio3d_t *)(0),
+                                sea::chunks_local_to_global(&pw->cm, p_sw.feet_pos), false);
+        }
+        f32 o2_zero   = sv->oxygen;
+        f32 hp_drown  = sea::vitals_get(&sv->vitals, PP_VIT_HEALTH);
+        bool drwn_ok  = (o2_zero <= 0.01f && hp_drown < 92.0f &&
+                         sv->last_dmg_kind == PP_DMG_SRC_DROWN &&
+                         c::strcmp(&sv->last_dmg_cause[0], "Drowning") == 0);
+
+        /* Hold Space to resurface -> verify oxygen recovers rapidly & drowning ceases completely once above water */
+        inp.crouch = false;
+        inp.jump   = true;
+        for (i32 k = 0; k < 55; k++)
+        {
+            sea::player_move(&p_sw, &pw->pw, &w, &inp, 0.05f);
+            pp::survival_update(sv, &w, &p_sw, &clk, 0.05f, (sea::audio3d_t *)(0),
+                                sea::chunks_local_to_global(&pw->cm, p_sw.feet_pos), false);
+        }
+        f32 hp_at_surf = sea::vitals_get(&sv->vitals, PP_VIT_HEALTH);
+        for (i32 k = 0; k < 25; k++)
+        {
+            sea::player_move(&p_sw, &pw->pw, &w, &inp, 0.05f);
+            pp::survival_update(sv, &w, &p_sw, &clk, 0.05f, (sea::audio3d_t *)(0),
+                                sea::chunks_local_to_global(&pw->cm, p_sw.feet_pos), false);
+        }
+        f32 hp_post_surf = sea::vitals_get(&sv->vitals, PP_VIT_HEALTH);
+        bool surf_ok     = (!p_sw.head_submerged && sv->oxygen > 45.0f && hp_post_surf >= hp_at_surf - 0.01f);
+        tprintf("V5_S4_DIVE: o2_mid=%lld hp_mid=%lld o2_0=%lld hp_drw=%lld o2_surf=%lld hp_s0=%lld hp_s1=%lld sub=%u\n",
+                (i64)(o2_mid * 10.0f), (i64)(hp_mid * 10.0f), (i64)(o2_zero * 10.0f),
+                (i64)(hp_drown * 10.0f), (i64)(sv->oxygen * 10.0f),
+                (i64)(hp_at_surf * 10.0f), (i64)(hp_post_surf * 10.0f), p_sw.head_submerged ? 1 : 0);
+        _check(div_ok && drwn_ok && surf_ok,
+               "v5_s4: diving drains O2 without early HP loss, drowns strictly at O2==0 & recovers on resurfacing");
+
+        /* Smooth shoreline exit: swim east (+X, yaw = +HALF_PI) from deep water straight onto dry bank */
+        sea::player_t p_exit;
+        sea::player_init(&p_exit, sea::chunks_global_to_local(&pw->cm, vec3_f32(-244.0f, PP_CREEK_WATER_Y - 1.15f, 294.0f)));
+        p_exit.skip_phys_sync = true;
+        p_exit.swimming       = true;
+        c::memset((u8 *)&inp, 0, sizeof(sea::player_input_t));
+        inp.move_fwd = 1.0f;
+        inp.yaw      = HALF_PI_F32; /* +X */
+        bool saw_swim = false;
+        bool saw_wade = false;
+        bool reached_dry = false;
+        for (i32 k = 0; k < 260; k++)
+        {
+            sea::player_move(&p_exit, &pw->pw, &w, &inp, 0.05f);
+            if (p_exit.swimming) { saw_swim = true; }
+            else if (p_exit.in_water) { saw_wade = true; }
+            else if (saw_swim && p_exit.on_ground && !p_exit.in_water)
+            {
+                reached_dry = true;
+                break;
+            }
+        }
+        _check(saw_swim && saw_wade && reached_dry,
+               "v5_s4: player swims smoothly out of Glasspine Lake through wading onto dry shoreline with 0 snags");
+
+        pp::survival_shutdown(sv, &w);
+        c::free((u8 *)sv);
+    }
+
+    /* ------------------------------------------------------------
+     * 5. Bridge/Pier Dry Safety, BMX Water Dismount/Recovery, Legacy Saves & Creatures
+     * ------------------------------------------------------------ */
+    _section("V5-S4.5: BRIDGE/PIER SAFETY, BMX RECOVERY, LEGACY SAVES & CREATURES");
+    {
+        /* A. Standing on Glasspine Lake's NE pier deck (-242, 272) above water stays dry & never triggers swimming */
+        f32 pier_deck_y = PP_CREEK_WATER_Y - 0.65f + 1.009f;
+        sea::player_t p_pier;
+        sea::player_init(&p_pier, sea::chunks_global_to_local(&pw->cm, vec3_f32(-242.0f, pier_deck_y + 0.05f, 272.0f)));
+        p_pier.skip_phys_sync = true;
+        sea::player_input_t idle_inp;
+        c::memset((u8 *)&idle_inp, 0, sizeof(sea::player_input_t));
+        for (i32 k = 0; k < 15; k++)
+        {
+            sea::player_move(&p_pier, &pw->pw, &w, &idle_inp, 0.02f);
+        }
+        bool pier_dry = (p_pier.on_ground && p_pier.ground_ent_h != 0 &&
+                         !p_pier.in_water && !p_pier.swimming && !p_pier.head_submerged &&
+                         abs_f32(p_pier.feet_pos.y - pier_deck_y) < 0.08f);
+
+        /* Also test Juniper Creek arched footbridge at (-176, 114) */
+        _stream_around(pw, &w, &cam, &pl, &bus, vec3_f32(-176.0f, 1.5f, 114.0f), 32);
+        sea::ray_hit_t br_hit;
+        vec3_f32_t br_top_l = sea::chunks_global_to_local(&pw->cm, vec3_f32(-176.0f, 3.0f, 114.0f));
+        bool br_found = sea::raycast(&pw->pw, &w, br_top_l, vec3_f32(0.0f, -1.0f, 0.0f), 5.0f,
+                                     SEA_LAYER_WORLD, false, &br_hit, 0);
+        bool bridge_dry = false;
+        if (br_found)
+        {
+            sea::player_t p_br;
+            sea::player_init(&p_br, vec3_f32(br_hit.point.x, br_hit.point.y + 0.05f, br_hit.point.z));
+            p_br.skip_phys_sync = true;
+            for (i32 k = 0; k < 15; k++)
+            {
+                sea::player_move(&p_br, &pw->pw, &w, &idle_inp, 0.02f);
+            }
+            bridge_dry = (p_br.on_ground && !p_br.in_water && !p_br.swimming && !p_br.head_submerged);
+        }
+        _check(pier_dry && bridge_dry,
+               "v5_s4: standing on lakeside pier & creek footbridge stays dry (0 swimming/drowning over water)");
+
+        /* B. BMX deep-water dismount recovers bike safely onto dry shoreline & blocks mounting while swimming */
+        _stream_around(pw, &w, &cam, &pl, &bus, vec3_f32(PP_GLASSPINE_LAKE_X, PP_CREEK_WATER_Y - 1.15f, PP_GLASSPINE_LAKE_Z), 32);
+        pw->bmx.riding = true;
+        pl.feet_pos    = sea::chunks_global_to_local(&pw->cm, vec3_f32(PP_GLASSPINE_LAKE_X, PP_CREEK_WATER_Y - 1.15f, PP_GLASSPINE_LAKE_Z));
+        pl.water_depth = 1.15f;
+        pl.swimming    = true;
+        pp::world_update(pw, &w, &cam, &pl, &bus, 0.02f, (sea::audio3d_t *)(0), false);
+        bool bmx_dismounted = !pw->bmx.riding;
+        bool bmx_dry_bank   = !sea::water_sample_at(&pw->water, &pw->ter, pw->bmx.world_pos.x, pw->bmx.world_pos.z,
+                                                    (sea::water_sample_t *)(0), &pw->bw);
+        bool mount_blocked  = !pp::world_toggle_bmx(pw, &w, &pl);
+        _check(bmx_dismounted && bmx_dry_bank && mount_blocked,
+               "v5_s4: BMX auto-dismounts in deep water, recovers safely to dry shoreline & blocks swim mounting");
+
+        /* C. Legacy save safety: submerged lake coordinates relocate deterministically to dry shore; valid dry/indoor preserved */
+        vec3_f32_t leg_sub   = vec3_f32(PP_GLASSPINE_LAKE_X, -3.2f, PP_GLASSPINE_LAKE_Z);
+        vec3_f32_t safe_sub1 = pp::world_clamp_outdoor_gpos(pw, leg_sub, 0.04f, true, true);
+        vec3_f32_t safe_sub2 = pp::world_clamp_outdoor_gpos(pw, leg_sub, 0.04f, true, true);
+        bool reloc_dry = !sea::water_sample_at(&pw->water, &pw->ter, safe_sub1.x, safe_sub1.z,
+                                               (sea::water_sample_t *)(0), &pw->bw) &&
+                         sea::terrain_normal_at(&pw->ter, safe_sub1.x, safe_sub1.z, 0.75f).y >= 0.72f &&
+                         is_close_f32(safe_sub1.x, safe_sub2.x, 0.001f) &&
+                         is_close_f32(safe_sub1.z, safe_sub2.z, 0.001f);
+        vec3_f32_t dry_orig  = vec3_f32(16.0f, pw->house_origin.y + 0.05f, 24.0f);
+        vec3_f32_t kept_dry  = pp::world_clamp_outdoor_gpos(pw, dry_orig, 0.04f, true, true);
+        vec3_f32_t kept_bed  = pp::world_clamp_outdoor_gpos(pw, pw->bedroom_pos, 0.04f, true, true);
+        _check(reloc_dry &&
+               is_close_f32(kept_dry.x, dry_orig.x, 0.001f) && is_close_f32(kept_dry.z, dry_orig.z, 0.001f) &&
+               is_close_f32(kept_bed.y, pw->bedroom_pos.y, 0.001f),
+               "v5_s4: legacy submerged saves relocate deterministically to dry shore while valid dry/indoor saves stay exact");
+
+        /* D. Creature deep-water avoidance prevents walking into deep lake basins */
+        bool cr_blocked_deep = !pp::_ppe_slope_walkable(pw,
+                                                        vec3_f32(-224.0f, 0.0f, 294.0f),
+                                                        vec3_f32(PP_GLASSPINE_LAKE_X, -3.2f, PP_GLASSPINE_LAKE_Z));
+        _check(cr_blocked_deep,
+               "v5_s4: ground creatures cannot walk into deep lake basins (>0.85m)");
+    }
+
+    /* ------------------------------------------------------------
+     * 6. Authoritative Session 5 Fishing Foundation Queries & Rebase Parity
+     * ------------------------------------------------------------ */
+    _section("V5-S4.6: FISHING FOUNDATION QUERIES & ORIGIN REBASE PARITY");
+    {
+        /* Cast ray from NE lakeside shoreline eye down into Glasspine Lake open water */
+        vec3_f32_t cast_eye = vec3_f32(-228.0f, sea::terrain_height_at(&pw->ter, -228.0f, 294.0f) + 1.55f, 294.0f);
+        vec3_f32_t cast_dir = vec3_f32_normalize(vec3_f32(-1.0f, -0.22f, 0.0f));
+        vec3_f32_t hit_a;
+        sea::water_info_t wi_a;
+        bool cast_hit = pp::world_raycast_water(pw, cast_eye, cast_dir, 36.0f, &hit_a, &wi_a);
+        bool sky_miss = !pp::world_raycast_water(pw, cast_eye, vec3_f32(0.0f, 0.5f, -0.86f), 40.0f,
+                                                 (vec3_f32_t *)(0), (sea::water_info_t *)(0));
+        /* Ray blocked by an intervening hill bank should not penetrate to water behind it */
+        vec3_f32_t hill_eye = vec3_f32(-200.0f, sea::terrain_height_at(&pw->ter, -200.0f, 294.0f) + 0.15f, 294.0f);
+        bool hill_miss = !pp::world_raycast_water(pw, hill_eye, vec3_f32_normalize(vec3_f32(-1.0f, -0.35f, 0.0f)), 10.0f,
+                                                  (vec3_f32_t *)(0), (sea::water_info_t *)(0));
+
+        /* Shore proximity from dry bank */
+        f32 sdist = 99.0f;
+        vec3_f32_t spt;
+        sea::water_info_t swi;
+        bool prox_ok = pp::world_water_shore_near(pw, vec3_f32(-226.0f, 0.0f, 294.0f), 16.0f, &sdist, &spt, &swi);
+
+        /* Rebase origin >300m away, unload & return, verify bit-identical water query results */
+        _stream_around(pw, &w, &cam, &pl, &bus, vec3_f32(160.0f, 1.0f, -120.0f), 28);
+        _stream_around(pw, &w, &cam, &pl, &bus, vec3_f32(PP_GLASSPINE_LAKE_X, PP_CREEK_WATER_Y - 1.15f, PP_GLASSPINE_LAKE_Z), 28);
+
+        vec3_f32_t hit_b;
+        sea::water_info_t wi_b;
+        bool cast_hit_b = pp::world_raycast_water(pw, cast_eye, cast_dir, 36.0f, &hit_b, &wi_b);
+        bool parity_ok  = (cast_hit && cast_hit_b &&
+                           is_close_f32(hit_a.x, hit_b.x, 0.001f) &&
+                           is_close_f32(hit_a.y, hit_b.y, 0.001f) &&
+                           is_close_f32(hit_a.z, hit_b.z, 0.001f) &&
+                           is_close_f32(wi_a.depth, wi_b.depth, 0.001f) &&
+                           is_close_f32(wi_a.surface_y - wi_a.bed_y, wi_a.depth, 0.002f) &&
+                           wi_a.body_id == wi_b.body_id && wi_a.is_freshwater &&
+                           wi_a.shore_dist_m > 0.5f && wi_a.shore_dist_m < 40.0f);
+
+        _check(parity_ok && sky_miss && hill_miss && prox_ok && sdist < 16.0f && swi.body_id == 2,
+               "v5_s4: fishing foundation queries (surface, depth, bed, flow, shore, raycast) are exact across rebases");
+    }
+
+    /* ------------------------------------------------------------
+     * 7. Water Surface FX, Underwater Fog Hysteresis & 4-Tier / 5-Mood Rendering
+     * ------------------------------------------------------------ */
+    _section("V5-S4.7: REFLECTIONS, MOOD/WEATHER FX, UNDERWATER FOG & 4-TIER RENDER");
+    {
+        /* Locate the largest active Glasspine Lake tracked water mesh */
+        sea::mesh_t *lake_m = (sea::mesh_t *)(0);
+        u32 best_ltris = 0;
+        for (i32 ti = 0; ti < SEA_WATER_MAX_TRACKED; ti++)
+        {
+            if (pw->water.tracked[ti].active != 0 && pw->water.tracked[ti].tri_depth_cnt > 4 &&
+                sea::entity_valid(&w, pw->water.tracked[ti].ent_h))
+            {
+                sea::mesh_t *cand_m = assets_mesh(&am, pw->water.tracked[ti].mesh_h);
+                if (cand_m && cand_m->tri_count > best_ltris)
+                {
+                    best_ltris = cand_m->tri_count;
+                    lake_m     = cand_m;
+                }
+            }
+        }
+        _check(lake_m != (sea::mesh_t *)(0) && best_ltris >= 32,
+               "v5_s4: live tracked lake water chunk mesh populated with quantized depths");
+
+        sea::sky_state_t sky;
+        sea::sky_init(&sky);
+        sea::clock_t clk_r;
+        vec3_f32_t view_g = vec3_f32(-228.0f, 3.0f, 294.0f);
+
+        /* Compare Morning vs Night vs Storm/Rain water triangle coloration */
+        sea::clock_init(&clk_r, 8.5f, 0.55f, 1, 5);
+        sea::sky_eval_clock(&sky, &clk_r);
+        pp::world_sync_water_fx(pw, &w, view_g, &sky, 0.0f, 0.2f, true);
+        u32 sum_morn = 0;
+        if (lake_m)
+        {
+            for (u32 k = 0; k < lake_m->tri_count; k++)
+            {
+                u32 c = lake_m->tris[k].color;
+                sum_morn = sum_morn + ((c >> 16) & 0xFF) + ((c >> 8) & 0xFF) + (c & 0xFF);
+            }
+        }
+
+        pp::world_sync_water_fx(pw, &w, view_g, &sky, 0.85f, 0.2f, true);
+        u32 sum_rain = 0;
+        if (lake_m)
+        {
+            for (u32 k = 0; k < lake_m->tri_count; k++)
+            {
+                u32 c = lake_m->tris[k].color;
+                sum_rain = sum_rain + ((c >> 16) & 0xFF) + ((c >> 8) & 0xFF) + (c & 0xFF);
+            }
+        }
+
+        sea::clock_init(&clk_r, 23.0f, 0.55f, 1, 5);
+        sea::sky_eval_clock(&sky, &clk_r);
+        pp::world_sync_water_fx(pw, &w, view_g, &sky, 0.0f, 0.2f, true);
+        u32 sum_night = 0;
+        if (lake_m)
+        {
+            for (u32 k = 0; k < lake_m->tri_count; k++)
+            {
+                u32 c = lake_m->tris[k].color;
+                sum_night = sum_night + ((c >> 16) & 0xFF) + ((c >> 8) & 0xFF) + (c & 0xFF);
+            }
+        }
+        u32 avg_morn  = (best_ltris > 0) ? (sum_morn  / best_ltris) : 0;
+        u32 avg_rain  = (best_ltris > 0) ? (sum_rain  / best_ltris) : 0;
+        u32 avg_night = (best_ltris > 0) ? (sum_night / best_ltris) : 0;
+        tprintf("V5_S4_FX: tris=%u avg_morn=%u avg_rain=%u avg_night=%u\n",
+                (u64)best_ltris, (u64)avg_morn, (u64)avg_rain, (u64)avg_night);
+        _check(avg_morn > avg_night + 60 && sum_morn != sum_rain,
+               "v5_s4: water surface reflections/shimmer respond dynamically to Morning vs Night vs Rain");
+
+        /* Underwater fog hysteresis & exact restore + 4-tier rendering verification */
+        sea::renderer_t r;
+        sea::renderer_init(&r, 160, 90);
+        r.fog_enabled = true;
+        r.fog_color   = 0xFFAABBCC;
+        r.fog_start   = 26.0f;
+        r.fog_end     = 96.0f;
+
+        sea::clock_init(&clk_r, 9.0f, 0.55f, 1, 5);
+        sea::sky_eval_clock(&sky, &clk_r);
+        pp::world_sync_water_fx(pw, &w, view_g, &sky, 0.0f, 0.2f, true);
+
+        gfx_camera_f32_t rcam;
+        gfx_camera_f32_init(&rcam, sea::chunks_global_to_local(&pw->cm, view_g), 65.0f, 16.0f / 9.0f, 0.15f, 5600.0f);
+        rcam.yaw   = -HALF_PI_F32;
+        rcam.pitch = -0.18f;
+
+        u32 tiers_ok = 0;
+        for (u32 tr = 0; tr < 4; tr++)
+        {
+            sea::renderer_set_pipeline_preset(&r, tr);
+            if (tr == SEA_PIPE_FULL_PBR) { r.pipeline.sw_res_scale_pct = 100; }
+            sea::render_world_sky(&r, &w, &rcam, &sky, false);
+            u32 first = r.color_buf[0];
+            bool varied = false;
+            for (u32 pi = 1; pi < 160 * 90; pi += 13)
+            {
+                if (r.color_buf[pi] != first) { varied = true; break; }
+            }
+            if (varied) { tiers_ok++; }
+        }
+
+        /* Dip camera below Glasspine Lake waterline -> verify hysteresis holds across +-1.5cm jitter -> restore cleanly */
+        r.fog_enabled = true;
+        r.fog_color   = 0xFFAABBCC;
+        r.fog_start   = 26.0f;
+        r.fog_end     = 96.0f;
+        w.fog_enabled = 1;
+        w.fog_color   = 0xFFAABBCC;
+        w.fog_start   = 26.0f;
+        w.fog_end     = 96.0f;
+        rcam.pos = sea::chunks_global_to_local(&pw->cm, vec3_f32(PP_GLASSPINE_LAKE_X, PP_CREEK_WATER_Y - 0.50f, PP_GLASSPINE_LAKE_Z));
+        bool uw1 = sea::water_apply_underwater_fog(&pw->water, &pw->ter, &rcam, &r, &pw->cm, &pw->bw, &w);
+        /* Small +1.0cm waterline oscillation stays latched underwater without flickering! */
+        rcam.pos.y = PP_CREEK_WATER_Y + 0.010f;
+        bool uw_hyst = sea::water_apply_underwater_fog(&pw->water, &pw->ter, &rcam, &r, &pw->cm, &pw->bw, &w);
+        sea::renderer_set_pipeline_preset(&r, SEA_PIPE_PSX_FLAT);
+        sea::render_world_sky(&r, &w, &rcam, &sky, false);
+        u32 uw_px = r.color_buf[45 * 160 + 80];
+        /* Rise cleanly above surface (+0.50m) -> restores original fog */
+        rcam.pos.y = PP_CREEK_WATER_Y + 0.50f;
+        bool uw_off = !sea::water_apply_underwater_fog(&pw->water, &pw->ter, &rcam, &r, &pw->cm, &pw->bw, &w);
+        bool fog_restored = (r.fog_color == 0xFFAABBCC && is_close_f32(r.fog_end, 96.0f, 0.01f) &&
+                             w.fog_color == 0xFFAABBCC && is_close_f32(w.fog_end, 96.0f, 0.01f));
+
+        sea::renderer_shutdown(&r);
+        _check(tiers_ok == 4 && uw1 && uw_hyst && uw_off && fog_restored && uw_px != 0,
+               "v5_s4: all 4 render tiers draw lake cleanly and underwater fog hysteresis/restore is exact");
+    }
+
+    /* ------------------------------------------------------------
+     * 8. Water-Heavy Streaming Performance, Repeated Rebasing & Strict 0-Byte Leaks
+     * ------------------------------------------------------------ */
+    _section("V5-S4.8: WATER-HEAVY STREAMING PERF, REBASING & MEMORY STABILITY");
+    {
+        /* Continuous 96-step BMX-speed water-heavy traversal across Glasspine Lake shoreline, basin & Pinecrest Brook mouth (0.85m/step) */
+        vec3_f32_t start_g = vec3_f32(-224.0f, 1.5f, 236.0f);
+        _stream_around(pw, &w, &cam, &pl, &bus, start_g, 32);
+
+        sea::sky_state_t sky_p;
+        sea::sky_init(&sky_p);
+        sea::clock_t clk_p;
+        sea::clock_init(&clk_p, 8.5f, 0.55f, 1, 5);
+        sea::sky_eval_clock(&sky_p, &clk_p);
+
+        u64 sum_us  = 0;
+        u64 max_us  = 0;
+        u32 sp16    = 0;
+        u32 max_wch = 0;
+        u32 steps   = 96;
+        for (u32 si = 0; si < steps; si++)
+        {
+            pl.feet_pos.x = pl.feet_pos.x - 0.55f;
+            pl.feet_pos.z = pl.feet_pos.z + 0.65f;
+            vec3_f32_t gp = sea::chunks_local_to_global(&pw->cm, pl.feet_pos);
+            f32 gy = max_f32(sea::terrain_height_at(&pw->ter, gp.x, gp.z), PP_CREEK_WATER_Y + 0.25f);
+            pl.feet_pos.y = gy;
+            cam.pos       = vec3_f32(pl.feet_pos.x, pl.feet_pos.y + 1.58f, pl.feet_pos.z);
+
+            u64 t0 = sea::telemetry_mark();
+            pp::world_update(pw, &w, &cam, &pl, &bus, 1.0f / 60.0f, (sea::audio3d_t *)(0), true);
+            pp::world_sync_water_fx(pw, &w, gp, &sky_p, 0.0f, 1.0f / 60.0f, false);
+            pp::world_flush_phys(pw, &w);
+            u64 dt_us = sea::telemetry_mark() - t0;
+
+            sum_us = sum_us + dt_us;
+            if (dt_us > max_us) { max_us = dt_us; }
+            if (dt_us > 16667)  { sp16++; }
+
+            u32 wcnt = 0;
+            for (u32 ci = 0; ci < pw->cm.slot_cap; ci++)
+            {
+                if (pw->cm.slots[ci].active != 0 && pw->cm.slots[ci].water_ent_h != 0)
+                {
+                    wcnt++;
+                }
+            }
+            if (wcnt > max_wch) { max_wch = wcnt; }
+        }
+        u64 avg_us = sum_us / (u64)steps;
+        tprintf("V5_S4_PERF: steps=%u avg_us=%llu max_us=%llu sp16=%u max_wchunks=%u ents=%u\n",
+                (u64)steps, (u64)avg_us, (u64)max_us, (u64)sp16, (u64)max_wch, (u64)w.ents.count);
+        _check(pw->cm.radius == 2 && pw->cm.active_count <= 25 && w.ents.count < 550 &&
+               max_wch >= 6 && avg_us < 22000 && max_us < 65000,
+               "v5_s4: water-heavy Lake+Shore+Brook streaming stays fast and bounded");
+
+        /* Stream far away to dry suburbs -> verify unloaded water chunk meshes/entities release cleanly */
+        _stream_around(pw, &w, &cam, &pl, &bus, vec3_f32(320.0f, 1.0f, -260.0f), 36);
+        u32 leaked_tracked = 0;
+        for (i32 ti = 0; ti < SEA_WATER_MAX_TRACKED; ti++)
+        {
+            if (pw->water.tracked[ti].active != 0 && !sea::entity_valid(&w, pw->water.tracked[ti].ent_h))
+            {
+                leaked_tracked++;
+            }
+        }
+        _check(leaked_tracked == 0,
+               "v5_s4: chunk unloading & origin rebasing cleanly untrack/release departed water chunks");
+    }
+
+    /* Teardown & strict PMM + heap delta == 0 verification */
+    pp::world_shutdown(pw, &w);
+    c::free((u8 *)pw);
+    sea::world_shutdown(&w);
+    assets_destroy(&am);
+
+    u64 free1   = 0;
+    u64 blocks1 = 0;
+    c::heap_stats(&free1, &blocks1);
+    u64 pmm1 = c::pmm_free_pages();
+    u64 mem1 = pmm1 * 4096 + free1;
+    i64 delta_bytes = (i64)mem0 - (i64)mem1;
+    tprintf("V5_S4_MEM: delta_bytes=%lld\n", delta_bytes);
+    _check(delta_bytes == 0,
+           "v5_s4: strict 0-byte PMM + heap leak delta across full water streaming & rendering teardown");
+}
+
+} // namespace test_pp_v5_s4
+
+test_pp_v5_s4::run_all();
+_mod_end();

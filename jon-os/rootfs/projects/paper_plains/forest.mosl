@@ -70,7 +70,8 @@ struct pp_for_chunk_ctx_t
     u8  gentle_relief;    /* 1 when max corner mountain_h < 10.0f (gentle hills, ny >= 0.90 guaranteed) */
     u8  near_road;        /* 1 when chunk lies within meander+shoulder margin of a macro highway or Highway_North */
     u8  near_fixed_poi;   /* 1 when chunk lies near Origin, East Juniper, landmarks, or fixed anomalies */
-    u8  in_riparian_box;  /* 1 when chunk overlaps Creek_Channel riparian belt */
+    u8  in_riparian_box;  /* 1 when chunk overlaps Creek_Channel or lake/pond riparian belt */
+    u8  near_basin;       /* 1 when chunk overlaps an organic lake/pond basin shoreline */
     u8  poi_center_mode;  /* 0 = open center, 1 = radius 7.6m clear, 2 = creek bridge/pier rect clear */
     u8  barren_chunk;     /* 1 when chunk is strictly non-forested (e.g. flat Strip Mall / Anomaly Flats) */
     u8  has_hcache;       /* 1 when pw->bw.cache_heights[] holds this exact chunk's 9x9 rendered heightfield */
@@ -98,6 +99,13 @@ f32 _for_smoothstep(f32 e0, f32 e1, f32 x)
     }
     f32 u = clamp_f32((x - e0) / span, 0.0f, 1.0f);
     return u * u * (3.0f - 2.0f * u);
+}
+
+bool _for_near_pt2d(f32 x, f32 z, f32 px, f32 pz, f32 rad)
+{
+    f32 dx = x - px;
+    f32 dz = z - pz;
+    return (dx * dx + dz * dz) < (rad * rad);
 }
 
 u32 _for_tint_rgb(u32 col, f32 mul_r, f32 mul_g, f32 mul_b)
@@ -161,13 +169,15 @@ void forest_eval_field(pp_world_t *pw, f32 wx, f32 wz, pp_forest_field_t *out)
         base = 0.0f;
     }
 
-    /* Riparian creek-side woodland belt framing the carved Creek_Channel banks (strictly outside water!) */
-    if (wx > -260.0f && wx < -95.0f && wz > 45.0f && wz < 215.0f && bid != PP_BIOME_STRIP_MALL)
+    /* Riparian creek-side & lakeshore woodland belt framing water banks (strictly outside water!) */
+    bool near_water_belt = (wx > -320.0f && wx < -95.0f && wz > 35.0f && wz < 215.0f) ||
+                           (pw->ter.basin_count > 0 && sea::terrain_find_basin_at(&pw->ter, wx, wz, 28.0f) >= 0);
+    if (near_water_belt && bid != PP_BIOME_STRIP_MALL)
     {
         f32 cty = sea::terrain_height_at(&pw->ter, wx, wz);
-        if (cty >= PP_CREEK_WATER_Y + 0.14f && cty <= PP_CREEK_WATER_Y + 4.5f)
+        if (cty >= PP_CREEK_WATER_Y + 0.18f && cty <= PP_CREEK_WATER_Y + 5.5f)
         {
-            f32 rip = 0.72f * (1.0f - _for_smoothstep(PP_CREEK_WATER_Y + 1.8f, PP_CREEK_WATER_Y + 4.5f, cty));
+            f32 rip = 0.78f * (1.0f - _for_smoothstep(PP_CREEK_WATER_Y + 2.2f, PP_CREEK_WATER_Y + 5.5f, cty));
             if (rip > base)
             {
                 base = rip;
@@ -224,6 +234,11 @@ void forest_eval_field(pp_world_t *pw, f32 wx, f32 wz, pp_forest_field_t *out)
     /* Organic sunlit woodland clearings (22-36m open sky meadows framed by tall pines!) */
     f32 clr_n = sea::value_noise_2d(PP_WORLD_SEED ^ 0x434C454152494E47, wx * 0.0105f, wz * 0.0105f);
     f32 clr_m = _for_smoothstep(0.64f, 0.74f, clr_n);
+    /* Keep Glasspine Lake's NE fishing cove gently open for mountain/lake sightlines */
+    if (_for_near_pt2d(wx, wz, -238.0f, 270.0f, 16.0f))
+    {
+        clr_m = max_f32(clr_m, 0.88f);
+    }
     out->clearing = clr_m;
 
     /* Winding natural game trails (continuous ~4m ribbons across chunk borders for navigation & BMX) */
@@ -237,13 +252,6 @@ void forest_eval_field(pp_world_t *pw, f32 wx, f32 wz, pp_forest_field_t *out)
 }
 
 /* ---- Strict World-Integrity Exclusion Predicate ---- */
-
-bool _for_near_pt2d(f32 x, f32 z, f32 px, f32 pz, f32 rad)
-{
-    f32 dx = x - px;
-    f32 dz = z - pz;
-    return (dx * dx + dz * dz) < (rad * rad);
-}
 
 /* Bilinear lookup on 2x2 chunk grid (0..32) */
 f32 _for_bilerp_2x2(f32 *g, f32 lx, f32 lz)
@@ -446,8 +454,11 @@ void _for_init_chunk_ctx(pp_world_t *pw, sea::world_t *w, i32 cx, i32 cz,
         }
     }
 
-    ctx->in_riparian_box = (cx0 < -95.0f && (cx0 + 32.0f) > -260.0f &&
-                            cz0 < 215.0f && (cz0 + 32.0f) > 45.0f) ? 1 : 0;
+    ctx->near_basin      = (pw->ter.basin_count > 0 &&
+                            sea::terrain_find_basin_at(&pw->ter, mid_x, mid_z, 38.0f) >= 0) ? 1 : 0;
+    ctx->in_riparian_box = (ctx->near_basin != 0 ||
+                            (cx0 < -95.0f && (cx0 + 32.0f) > -320.0f &&
+                             cz0 < 215.0f && (cz0 + 32.0f) > 35.0f)) ? 1 : 0;
 
     /* Early reject strictly barren flat Strip Mall / Anomaly Flats chunks */
     if (ctx->flat_basin != 0 && ctx->in_riparian_box == 0 &&
@@ -639,16 +650,22 @@ void _for_eval_field_fast(pp_world_t *pw, pp_for_chunk_ctx_t *ctx, f32 wx, f32 w
         base = 0.0f;
     }
 
-    if ((!ctx || ctx->in_riparian_box != 0) &&
-        wx > -260.0f && wx < -95.0f && wz > 45.0f && wz < 215.0f && bid != PP_BIOME_STRIP_MALL)
+    if ((!ctx || ctx->in_riparian_box != 0) && bid != PP_BIOME_STRIP_MALL)
     {
-        f32 cty = sea::terrain_height_at(&pw->ter, wx, wz);
-        if (cty >= PP_CREEK_WATER_Y + 0.14f && cty <= PP_CREEK_WATER_Y + 4.5f)
+        bool in_wb = (wx > -320.0f && wx < -95.0f && wz > 35.0f && wz < 215.0f) ||
+                     ((ctx && ctx->near_basin != 0) && sea::terrain_find_basin_at(&pw->ter, wx, wz, 28.0f) >= 0);
+        if (in_wb)
         {
-            f32 rip = 0.72f * (1.0f - _for_smoothstep(PP_CREEK_WATER_Y + 1.8f, PP_CREEK_WATER_Y + 4.5f, cty));
-            if (rip > base)
+            f32 cty = (ctx && ctx->has_hcache != 0)
+                    ? _for_sample_cached_height(&pw->bw, ctx->cx0, ctx->cz0, wx, wz)
+                    : sea::terrain_height_at(&pw->ter, wx, wz);
+            if (cty >= PP_CREEK_WATER_Y + 0.18f && cty <= PP_CREEK_WATER_Y + 5.5f)
             {
-                base = rip;
+                f32 rip = 0.78f * (1.0f - _for_smoothstep(PP_CREEK_WATER_Y + 2.2f, PP_CREEK_WATER_Y + 5.5f, cty));
+                if (rip > base)
+                {
+                    base = rip;
+                }
             }
         }
     }
@@ -722,6 +739,10 @@ void _for_eval_field_fast(pp_world_t *pw, pp_for_chunk_ctx_t *ctx, f32 wx, f32 w
     }
 
     f32 clr_m = _for_smoothstep(0.64f, 0.74f, clr_n);
+    if (ctx && ctx->near_basin != 0 && _for_near_pt2d(wx, wz, -238.0f, 270.0f, 16.0f))
+    {
+        clr_m = max_f32(clr_m, 0.88f);
+    }
     out->clearing = clr_m;
 
     f32 trl_v = abs_f32(trl_raw);
@@ -847,20 +868,31 @@ bool _for_point_allowed_fast(pp_world_t *pw, sea::world_t *w, pp_for_chunk_ctx_t
         }
     }
 
-    /* 6. Creek water surface & wet channel bed (uses biomes_build_chunk_mesh's cached 9x9 heightfield when live!) */
+    /* 6. Lakes, woodland ponds, brooks & creek channels: strictly forbid submerged trunks & keep piers clear! */
     f32 ty = 0.0f;
     if (ctx && ctx->has_hcache != 0)
     {
         ty = _for_sample_cached_height(&pw->bw, ctx->cx0, ctx->cz0, wx, wz);
         if (ctx->chunk_all_dry == 0)
         {
-            f32 min_dry_y = allow_water_bank ? (PP_CREEK_WATER_Y + 0.14f) : (PP_CREEK_WATER_Y + 0.38f);
+            f32 min_dry_y = allow_water_bank ? (PP_CREEK_WATER_Y + 0.16f) : (PP_CREEK_WATER_Y + 0.40f);
             if (ty < min_dry_y)
             {
                 return false;
             }
+            if (ctx->near_basin != 0)
+            {
+                if (_for_near_pt2d(wx, wz, -242.0f, 272.0f, 7.5f))
+                {
+                    return false;
+                }
+                if (sea::water_sample_at(&pw->water, &pw->ter, wx, wz, (sea::water_sample_t *)(0), &pw->bw))
+                {
+                    return false;
+                }
+            }
             if (ctx->in_riparian_box != 0 &&
-                wx > -214.0f && wx < -146.0f && wz > 91.0f && wz < 149.0f && ty < PP_CREEK_WATER_Y + 0.55f)
+                wx > -314.0f && wx < -124.0f && wz > 36.0f && wz < 186.0f && ty < PP_CREEK_WATER_Y + 0.55f)
             {
                 return false;
             }
@@ -869,13 +901,21 @@ bool _for_point_allowed_fast(pp_world_t *pw, sea::world_t *w, pp_for_chunk_ctx_t
     else
     {
         ty = sea::terrain_height_at(&pw->ter, wx, wz);
-        f32 min_dry_y = allow_water_bank ? (PP_CREEK_WATER_Y + 0.14f) : (PP_CREEK_WATER_Y + 0.38f);
+        f32 min_dry_y = allow_water_bank ? (PP_CREEK_WATER_Y + 0.16f) : (PP_CREEK_WATER_Y + 0.40f);
         if (ty < min_dry_y)
         {
             return false;
         }
+        if (sea::water_sample_at(&pw->water, &pw->ter, wx, wz, (sea::water_sample_t *)(0), &pw->bw))
+        {
+            return false;
+        }
+        if (_for_near_pt2d(wx, wz, -242.0f, 272.0f, 7.5f))
+        {
+            return false;
+        }
         if ((!ctx || ctx->in_riparian_box != 0) &&
-            wx > -214.0f && wx < -146.0f && wz > 91.0f && wz < 149.0f && ty < PP_CREEK_WATER_Y + 0.55f)
+            wx > -314.0f && wx < -124.0f && wz > 36.0f && wz < 186.0f && ty < PP_CREEK_WATER_Y + 0.55f)
         {
             return false;
         }
@@ -963,15 +1003,22 @@ bool forest_point_allowed(pp_world_t *pw, sea::world_t *w, f32 wx, f32 wz,
         return false;
     }
 
-    /* 6. Creek water surface & wet channel bed (preserve creek channel, piers & footbridges!) */
+    /* 6. Lakes, ponds, brooks & creek channels (preserve shorelines, piers & footbridges!) */
     f32 ty = sea::terrain_height_at(&pw->ter, wx, wz);
-    f32 min_dry_y = allow_water_bank ? (PP_CREEK_WATER_Y + 0.14f) : (PP_CREEK_WATER_Y + 0.38f);
+    f32 min_dry_y = allow_water_bank ? (PP_CREEK_WATER_Y + 0.16f) : (PP_CREEK_WATER_Y + 0.40f);
     if (ty < min_dry_y)
     {
         return false;
     }
-    /* Keep authored Creek_Channel water volume clear of trunks */
-    if (wx > -214.0f && wx < -146.0f && wz > 91.0f && wz < 149.0f && ty < PP_CREEK_WATER_Y + 0.55f)
+    if (sea::water_sample_at(&pw->water, &pw->ter, wx, wz, (sea::water_sample_t *)(0), &pw->bw))
+    {
+        return false;
+    }
+    if (_for_near_pt2d(wx, wz, -242.0f, 272.0f, 7.5f))
+    {
+        return false;
+    }
+    if (wx > -314.0f && wx < -124.0f && wz > 36.0f && wz < 186.0f && ty < PP_CREEK_WATER_Y + 0.55f)
     {
         return false;
     }
@@ -1915,6 +1962,55 @@ void _for_emit_underbrush(sea::mesh_t *m, u32 max_tris, vec3_f32_t lp, f32 h, f3
     _for_grow_bounds(m, lp.x - w, lp.y - 0.1f, lp.z - w, lp.x + w, lp.y + h, lp.z + w);
 }
 
+/* Push a weathered sun-bleached shoreline driftwood log (0 extra draw calls!) */
+void _for_emit_driftwood(sea::mesh_t *m, u32 max_tris, vec3_f32_t lp, f32 len, f32 rad, f32 yaw)
+{
+    f32 dx = cos_f32(yaw) * len;
+    f32 dz = sin_f32(yaw) * len;
+    f32 px = -sin_f32(yaw) * rad;
+    f32 pz =  cos_f32(yaw) * rad;
+    u32 pale = gfx_rgb(166, 158, 144);
+    u32 damp = gfx_rgb(122, 114, 100);
+
+    vec3_f32_t a0 = vec3_f32(lp.x - px, lp.y + rad * 0.15f, lp.z - pz);
+    vec3_f32_t a1 = vec3_f32(lp.x + px, lp.y + rad * 0.15f, lp.z + pz);
+    vec3_f32_t a2 = vec3_f32(lp.x,      lp.y + rad * 1.15f, lp.z);
+    vec3_f32_t b0 = vec3_f32(lp.x + dx - px * 0.60f, lp.y + rad * 0.10f, lp.z + dz - pz * 0.60f);
+    vec3_f32_t b1 = vec3_f32(lp.x + dx + px * 0.60f, lp.y + rad * 0.10f, lp.z + dz + pz * 0.60f);
+    vec3_f32_t b2 = vec3_f32(lp.x + dx,              lp.y + rad * 0.85f, lp.z + dz);
+
+    _for_push_tri_budget(m, max_tris, a0, b0, b2, damp);
+    _for_push_tri_budget(m, max_tris, a0, b2, a2, pale);
+    _for_push_tri_budget(m, max_tris, a2, b2, b1, pale);
+    _for_push_tri_budget(m, max_tris, a2, b1, a1, damp);
+    _for_grow_bounds(m, lp.x - len, lp.y - 0.2f, lp.z - len, lp.x + len, lp.y + rad * 1.6f, lp.z + len);
+}
+
+/* Push a smooth wet shoreline granite cobble/boulder along lake & creek banks */
+void _for_emit_shore_rock(sea::mesh_t *m, u32 max_tris, vec3_f32_t lp, f32 rad, f32 h, f32 yaw)
+{
+    u32 wet_bot = gfx_rgb(92, 98, 102);
+    u32 dry_top = gfx_rgb(142, 146, 144);
+    f32 dc = 1.0f; f32 ds = 0.0f;
+    _for_step_cs(5, &dc, &ds);
+    f32 ca = cos_f32(yaw); f32 sa = sin_f32(yaw);
+    vec3_f32_t top = vec3_f32(lp.x, lp.y + h, lp.z);
+    for (i32 i = 0; i < 5; i++)
+    {
+        f32 nca = ca * dc - sa * ds;
+        f32 nsa = sa * dc + ca * ds;
+        vec3_f32_t b0 = vec3_f32(lp.x + ca * rad, lp.y - 0.12f, lp.z + sa * rad);
+        vec3_f32_t b1 = vec3_f32(lp.x + nca * rad, lp.y - 0.12f, lp.z + nsa * rad);
+        vec3_f32_t m0 = vec3_f32(lp.x + ca * rad * 0.72f, lp.y + h * 0.62f, lp.z + sa * rad * 0.72f);
+        vec3_f32_t m1 = vec3_f32(lp.x + nca * rad * 0.72f, lp.y + h * 0.62f, lp.z + nsa * rad * 0.72f);
+        _for_push_tri_budget(m, max_tris, b0, m0, m1, wet_bot);
+        _for_push_tri_budget(m, max_tris, b0, m1, b1, wet_bot);
+        _for_push_tri_budget(m, max_tris, m0, top, m1, ((i & 1) == 0) ? dry_top : wet_bot);
+        ca = nca; sa = nsa;
+    }
+    _for_grow_bounds(m, lp.x - rad, lp.y - 0.2f, lp.z - rad, lp.x + rad, lp.y + h, lp.z + rad);
+}
+
 /* ---- Main Chunk Batched Forest Spawner (1 Static Mesh + 1 Tiny Sway Mesh + Lightweight Colliders) ---- */
 
 //# Spawn chunk-batched multi-layer forest geometry & lightweight trunk colliders for chunk (cx, cz).
@@ -2084,6 +2180,69 @@ u32 forest_spawn_chunk(pp_world_t *pw, sea::world_t *w, sea::chunk_slot_t *slot,
         {
             _for_emit_underbrush(sm, static_cap,
                                  vec3_f32(vx - cx0, vy, vz - cz0), vh, vw, vyaw, vc, is_shrub ? 3 : 2);
+        }
+    }
+
+    /* 3. Batched shoreline driftwood, wet granite cobbles & swaying lakeside reed clumps (0 extra draw calls!) */
+    if (ctx.chunk_all_dry == 0 && (ctx.near_basin != 0 || ctx.in_riparian_box != 0 || biome_id == PP_BIOME_CREEK))
+    {
+        sea::rng_t srng;
+        sea::rng_seed_chunk(&srng, PP_WORLD_SEED ^ 0x53484F52454C494E, cx, cz, 0x52454544);
+        i32 drift_emitted = 0;
+        i32 rock_emitted  = 0;
+        for (i32 si = 0; si < 10; si++)
+        {
+            f32 sx = cx0 + sea::rng_range_f32(&srng, 2.5f, 29.5f);
+            f32 sz = cz0 + sea::rng_range_f32(&srng, 2.5f, 29.5f);
+            if (_for_near_pt2d(sx, sz, -242.0f, 272.0f, 7.5f))
+            {
+                continue;
+            }
+            f32 sy = (ctx.has_hcache != 0)
+                   ? _for_sample_cached_height(&pw->bw, cx0, cz0, sx, sz)
+                   : sea::terrain_height_at(&pw->ter, sx, sz);
+            f32 dh = sy - PP_CREEK_WATER_Y;
+            if (dh < -0.14f || dh > 0.65f)
+            {
+                continue;
+            }
+            if (ctx.near_road != 0 && sea::biomes_road_mask(&pw->bw, sx, sz) >= 0.05f)
+            {
+                continue;
+            }
+            f32 syaw = sea::rng_range_f32(&srng, 0.0f, TAU_F32);
+            if (dh >= 0.02f && dh <= 0.42f && drift_emitted < 2 && sm->tri_count + 8 <= static_cap &&
+                sea::rng_f32(&srng) < 0.35f)
+            {
+                _for_emit_driftwood(sm, static_cap, vec3_f32(sx - cx0, sy, sz - cz0),
+                                    sea::rng_range_f32(&srng, 2.2f, 4.4f),
+                                    sea::rng_range_f32(&srng, 0.16f, 0.28f), syaw);
+                drift_emitted++;
+            }
+            else if (dh >= -0.06f && dh <= 0.48f && rock_emitted < 3 && sm->tri_count + 18 <= static_cap &&
+                     sea::rng_f32(&srng) < 0.45f)
+            {
+                _for_emit_shore_rock(sm, static_cap, vec3_f32(sx - cx0, sy, sz - cz0),
+                                     sea::rng_range_f32(&srng, 0.42f, 0.95f),
+                                     sea::rng_range_f32(&srng, 0.28f, 0.62f), syaw);
+                rock_emitted++;
+            }
+            else if (dh >= -0.12f && dh <= 0.24f)
+            {
+                f32 rh = sea::rng_range_f32(&srng, 0.85f, 1.55f);
+                f32 rw = sea::rng_range_f32(&srng, 0.38f, 0.68f);
+                u32 rc = ((si & 1) == 0) ? gfx_rgb(108, 150, 96) : gfx_rgb(134, 152, 92);
+                if (swm && swm->tri_count + 6 <= sway_cap)
+                {
+                    _for_emit_underbrush(swm, sway_cap,
+                                         vec3_f32(sx - cx0 - 16.0f, sy, sz - cz0 - 16.0f), rh, rw, syaw, rc, 2);
+                }
+                else if (sm->tri_count + 6 <= static_cap)
+                {
+                    _for_emit_underbrush(sm, static_cap,
+                                         vec3_f32(sx - cx0, sy, sz - cz0), rh, rw, syaw, rc, 2);
+                }
+            }
         }
     }
 

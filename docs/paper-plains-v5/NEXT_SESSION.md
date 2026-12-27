@@ -1,77 +1,77 @@
-# Paper Plains V5 — Session 4 Handoff Instructions
+# Paper Plains V5 — Session 5 Handoff Instructions
 
-## Session 4 Mission
-**Water and Aquatic Environments (Session 4 of 8)**
+## Session 5 Mission
+**Fishing and Survival Economy (Session 5 of 8)**
 
-Transform Paper Plains' creeks, ponds, alpine lakes, and flooded lowlands into genuinely atmospheric, visually inviting, physically responsive aquatic environments — with realistic shoreline transitions, depth-based coloration, lightweight sky/horizon reflections, animated ripples/flow, smooth wading/swimming/buoyancy/stamina & breath mechanics, water collection/wetness/environmental interaction, and zero regressions to Session 1–3 mountains, forests, saves, or streaming performance.
+Implement genuinely playable, atmospheric, tactile first-person wilderness fishing, field/stove cooking, clean water purification, and renewable natural foraging/survival resources — built directly on Session 4's authoritative hydrology and fishing-foundation query APIs, preserving Paper Plains' 1998 pastel low-poly PSX aesthetic and DayZ-meets-Rust survival tension (making quiet mornings by Glasspine Lake peaceful and rewarding, while night/storm fishing carries real environmental and extraterrestrial risk).
 
 ---
 
 ## Mandatory Pre-Read
 1. `docs/paper-plains-v5/DESIGN_PRINCIPLES.md`
-2. `docs/paper-plains-v5/DECISIONS.md` (especially `D1.6`, `D2.1`, `D2.2`, `D3.1`, `D3.2`)
-3. `docs/paper-plains-v5/TEST_RESULTS.md` & `docs/paper-plains-v5/KNOWN_ISSUES.md` (note item #4 on creek water contrast under PSX-Flat!)
-4. Inspect existing water, terrain carving, player swimming, and survival hooks before editing:
-   - `jon-os/rootfs/lib/sea/water.mosl` (`water_sys_t`, `water_vol_t`, `water_sample_at`, `water_spawn_chunk`, `water_update_time`, `water_bind_physics`)
-   - `jon-os/rootfs/lib/sea/player.mosl` (existing `water_depth`, buoyancy, wading/swimming physics, speed drag)
-   - `jon-os/rootfs/lib/sea/biomes.mosl` (`biomes_set_water_tint`, `biomes_eval_terrain_color`, distant LOD water/basin rendering)
-   - `jon-os/rootfs/lib/sea/world_io.mosl` (water volumes & table serialization for SEA Editor round-trip)
-   - `jon-os/rootfs/projects/paper_plains/world.seaworld`, `world.mosl` (`PP_CREEK_WATER_Y`, `Creek_Channel`, `PP_BIOME_CREEK`, piers, footbridges), `forest.mosl` (water exclusion predicate `forest_point_allowed`), `survival.mosl`, `paper_plains.mosl` (footsteps/splashes, BMX water dismount, sky/fog/underwater tint)
+2. `docs/paper-plains-v5/DECISIONS.md` (especially `D1.3`, `D1.4`, `D4.1`, `D4.4`, `D4.5`)
+3. `docs/paper-plains-v5/TEST_RESULTS.md` & `docs/paper-plains-v5/KNOWN_ISSUES.md`
+4. Inspect Session 4's authoritative water query APIs & survival/inventory/crafting/save pipelines before editing:
+   - `jon-os/rootfs/lib/sea/water.mosl`: `water_info_t`, `water_query_info`, `water_shore_proximity`, `water_raycast_surface`, `water_emit_ripple`, `water_emit_splash`
+   - `jon-os/rootfs/projects/paper_plains/world.mosl`: `world_query_water`, `world_raycast_water`, `world_water_shore_near`, Glasspine Lake (`body_id=2`, NE pier `(-242, 272)`), Alder Pond (`body_id=3`), Cedar Hollow Pond (`body_id=4`), Juniper Creek (`body_id=1`, footbridge `(-176, 114)`), Pinecrest Brook (`body_id=5`), `world_save_pickups` / `world_load_pickups`
+   - `jon-os/rootfs/projects/paper_plains/survival.mosl` & `data/items.json`: item DB (`PP_ITEM_*`), recipe DB (`PP_REC_*`, `KIT_STATION_POCKET`, `KIT_STATION_STOVE`, `KIT_STATION_BENCH`), consumables, condition/durability, first-person viewmodel rendering (`survival_render_viewmodel`), HUD & inventory
+   - `jon-os/rootfs/projects/paper_plains/paper_plains.mosl`: `[E]` interaction dispatch, mouse LMB/RMB tool actions, audio3d foley, particle emitters
+   - `jon-os/rootfs/projects/paper_plains/story.mosl`: `SEA_SAVE 1` persistence & backward compatibility
 
 ---
 
-## Exact Session 4 Objectives
+## Exact Session 5 Objectives
 
-### 1. Expanded & Coherent Hydrological Geography (Lakes, Ponds & Flowing Creeks)
-- Extend the carved `Creek_Channel` and add deterministic/authored natural **wilderness lakes / valley ponds** (e.g., an accessible scenic Pine Valley Lake / Creek Basin tarn nestled near the foothills & woods, ready for Session 5 fishing without starting fishing yet!) integrated cleanly into `world.seaworld` + fallback parity in `world.mosl`.
-- Keep all Session 1–3 guarantees intact: zero flooding of Origin House, East Juniper, Highway North, all 7 story landmarks, procedural buildings (check `_ppw_plan_chunk_building` water guard!), anomalies, or dry forest trails; update `forest_point_allowed` if new lakes/ponds sit outside `Creek_Channel` so trees never spawn submerged underwater!
-- Improve shoreline terrain transitions: natural wet sand/pebble/muddy bank tinting (`biomes_eval_terrain_color`), smooth gentle shoreline banks where players can wade in/out comfortably (no sheer vertical bathtub walls), and crisp alignment with existing piers (`creek_pier_module`) and arched footbridges (`creek_footbridge`).
+### 1. First-Person Fishing Mechanics & Tactile Feedback
+- Add a craftable & lootable **Fishing Rod** (`PP_ITEM_FISHING_ROD`, `KIT_EQUIP_UTILITY` or `KIT_EQUIP_MELEE` with condition wear & repairability) plus optional natural **Bait** (e.g., dug grubs/worms or scrap bait improving bite rate & trophy species odds, while unbaited casting still works at a slower cadence).
+- Build a clean first-person fishing state machine (e.g., `projects/paper_plains/fishing.mosl`) driven **strictly** by Session 4's authoritative `world_raycast_water` & `world_query_water` queries (never hardcoded lake coordinates):
+  - **Cast:** Charge cast distance (`LMB` hold/release) -> validate landing point via `world_raycast_surface` / `water_query_info` (`is_freshwater`, `depth >= 0.35 m`, unobstructed line). Reject casts onto dry ground, roads, roofs, or behind terrain with clear feedback; spawn visible 3D bobber + lightweight tensioned fishing line + splash ripple (`water_emit_ripple`).
+  - **Wait & Bite:** Species pool, bite cadence, and size/weight scale deterministically from authoritative `water_info_t` (`body_kind` Creek/Brook vs Pond vs deep Glasspine Lake, `depth`, `flow_speed`, time of day / Dawn-Morning bonus, rain/weather, and bait). Occasional realistic nibble ripples before a full bite (`bobber dip + water splash + distinct audio cue`).
+  - **Hook & Reel:** React to bite (`LMB` / `E`) to set hook; lightweight tension/reel-in minigame where pulling while fish thrashes spikes line tension (risking snap/lost fish + rod wear) and reeling during lulls brings the catch cleanly to hand, adding caught fish to inventory (or spawning a persistent 3D ground drop if backpack is full!).
+  - **Clean Cancellation & Safety:** Moving too far from the bobber, switching weapons, entering deep swimming, taking damage, or opening pause cancels cleanly and despawns bobber/line entities with **0 leaked entities or meshes**.
+  - **First-Person Presentation:** Render a crisp low-poly PSX fishing rod viewmodel in hand (casting swing, steady hold, bent tip under tension) consistent with existing `survival_render_viewmodel` styling.
 
-### 2. Visually Upgraded Pastel-PSX Water Surface & Lightweight Reflections
-- Fix the dark slate-navy water appearance observed in Session 3 (`06_creek_woodland.png`):
-  - Implement **depth-based water coloration & translucency** (clear pale-teal/emerald shallows showing pebbled creek/lake bed -> richer pastel cerulean/slate-teal deep basins) that harmonizes across all **5 visual moods** (`Morning`, `Dusk`, `Night`, `Eclipse`, `Xerox`) and all **4 render tiers** (`PSX-Flat`, `Classic-Lit`, `Shadowed`, `Full-PBR`).
-  - Add lightweight **sky/horizon reflection & sun-glint shimmer** (analytic sky-color Fresnel blend + gentle animated ripple facets / scrolling flow UV along creeks, zero expensive planar reflection render passes!).
-  - Add subtle **shoreline foam / ripple band** along shallow water edges (`depth < 0.25 m`) and ensure distant lakes/ponds read cleanly in `terrain_lod_t` without z-fighting or seam popping.
+### 2. Regional Freshwater Fish Species, Cooking, Campfire & Water Economy
+- Add distinct regional freshwater species fitting 1998 Pacific Northwest / Paper Plains lore (synced in BOTH `survival.mosl` and `data/items.json`!):
+  - e.g., **Creek Trout** (Juniper Creek / Pinecrest Brook), **Pond Sunfish / Perch** (Alder Pond / Cedar Hollow Pond), **Glasspine Bass / Lake Pike** (deep Glasspine Lake), plus rare eerie **Pale / Translucent Anomaly Fish** caught during Dusk/Night/Eclipse or near high-weirdness water (edible for hunger/hydration or Lucidity trade-off, fitting the surreal 1998 sci-fi horror tone!).
+- Implement **Raw vs Cooked Fish** + **Fire / Cooking Progression**:
+  - Eating raw fish provides emergency calories with realistic minor sickness/stamina/lucidity downside; cooking raw fish on **existing house stoves** (`KIT_STATION_STOVE`) OR a new deployable **Campfire / Field Firepit** (built from renewable wood/sticks/cloth/flint or matches, emitting warm light that dries `wetness` fast AND draws nighttime attention/noise risk!) produces nourishing **Grilled / Smoked Fish** with strong hunger + stamina + warmth/well-fed buffs.
+- Implement **Renewable Water & Natural Foraging Loop**:
+  - Support filling/boiling **Dirty/Lake Water** -> **Clean/Boiled Water** (or refilling empty bottles at any authoritative freshwater shoreline via `world_water_shore_near`, preserving quick shoreline drinking with honest raw-water tradeoff vs boiled purity).
+  - Add modest renewable wilderness foraging (e.g., **Kindling / Sticks** from woodland floors, **Wild Berries / Edible Mushrooms** or **Bait Grubs** near damp banks, and **Campfire Fuel**) so long-term wilderness survival away from suburbs is genuinely self-sustaining without trivializing scarcity or cluttering HUD/inventory.
+- Ensure **zero bloat**: reuse existing `sea::kit_inv_t`, `item_db_t`, `recipe_def_t`, `deployables`, and `pp_gdrops` persistence so all new rods, bait, fish, cooked meals, bottles, and campfires drop, stack, save, reload, and migrate cleanly with existing `SEA_SAVE 1` saves!
 
-### 3. Physical Swimming, Wading, Buoyancy, Underwater & Environmental Interaction
-- Polish first-person aquatic movement in `lib/sea/player.mosl` (keep opt-in/backward-compatible for non-Paper Plains SEA projects):
-  - Smooth progressive drag from shallow wading (`0.15–0.65 m`) -> waist-deep wading (`0.65–1.15 m`) -> full swimming (`>= 1.15 m`) with responsive surface treading, diving/surfacing (`Space` / `Ctrl` or pitch), and smooth exit onto dry banks without snagging.
-  - Add **swimming stamina consumption & underwater breath/oxygen meter** (clean HUD indicator only when submerged/swimming, safe drowning damage only if oxygen reaches zero, rapid recovery upon surfacing).
-  - Add crisp **underwater audiovisual transition** when camera dips below `surface_y` (tinted aquatic fog/vignette, muffled ambient audio, water entry/exit splashes & swim stroke foley using existing audio/particle systems).
-- Add practical wilderness water interactions:
-  - **Refill / Drink / Wash** interaction at clean shoreline water (e.g., filling empty bottles/canteens or drinking directly with realistic raw-water risk vs boiling — keeping fishing/cooking out of scope for Session 5!).
-  - **Wetness / chill state** when wading deep or swimming (dries naturally over time, faster indoors/near heat, gently interacts with survival stamina/chill without nagging HUD bloat).
-  - Verify **BMX dismount in deep water**, **creature wading/avoidance**, **dropped loot / deployables** behavior near water, and **legacy save safety** (never load a player trapped underwater beneath a new lake!).
+### 3. Audio, Atmosphere & Risk Integration
+- Use existing audio assets/pitch shifts for casting swish, bobber plop, nibble ripple, reel clicks, splash landing, campfire crackle, and sizzling cooking — keeping daytime fishing serene while night/dusk fishing emits subtle localized noise/light (`noise_heat`) that can draw curious wanderers or overhead skimmers if the player ignores shelter/canopy cover.
 
 ### 4. Performance, Memory & Compatibility Discipline
-- Zero per-frame water mesh allocations; keep chunk water meshes bounded and auto-freed on chunk unload (`chunk_slot_t`).
-- Maintain `chunk_radius = 2`, preserve Session 3's incremental LOD and forest streaming budgets (`avg_us <= 6000`, `max_us <= 26000` TCG), and maintain strict `delta_bytes == 0` PMM + heap cleanup.
-- Preserve `SEA_SAVE 1` backward compatibility and `world.seaworld` SEA Editor round-tripping (`test_paper_plains_editor_roundtrip.mosl`).
+- Maintain `chunk_radius = 2`, `0` per-frame heap allocations during fishing/campfire idle or reeling, bounded campfire/bobber entity counts, and strict `delta_bytes == 0` PMM + heap cleanup across all suites.
+- Preserve Session 1–4 streaming baselines (`V5_S3_PERF: avg_us ~4700, max_us ~15800, sp16=0`; `V5_S4_PERF: avg_us ~9000, max_us ~24400`; pure 64-step chunks `avg_us ~4590`).
+- Keep `data/items.json`, `survival.mosl`, `world.seaworld`, and `SEA_SAVE 1` backward-compatible (older saves without new items/campfires load cleanly).
 
 ---
 
-## Verification Checklist for Session 4
-1. **New Session 4 Regression Suite (`jon-os/rootfs/tests/unit/module/test_paper_plains_v5_s4.mosl`, wired into `full_test.mosl`):**
-   - Water volume / table serialization round-trip in `world_io.mosl` and zero impact on default non-water SEA scenes.
-   - Creek & lake depth continuity, smooth walkable shorelines, zero submerged landmarks/buildings/roads/forest trunks.
-   - Progressive wading drag, full swimming buoyancy, surface exit onto banks, underwater breath/stamina mechanics, BMX deep-water dismount, and wetness/water-refill interaction.
-   - Multi-tier (`PSX-Flat`, `Classic-Lit`, `Shadowed`, `Full-PBR`) and 5-mood water rendering + underwater view rendering checks.
-   - Streaming performance across water-heavy chunks, repeated origin rebasing, and exact `delta_bytes == 0` PMM + heap leak check.
+## Verification Checklist for Session 5
+1. **New Session 5 Regression Suite (`jon-os/rootfs/tests/unit/module/test_paper_plains_v5_s5.mosl`, wired into `full_test.mosl`):**
+   - Item/recipe DB & `data/items.json` parity for rods, bait, raw/cooked fish species, water bottles, kindling & campfire recipes.
+   - Authoritative cast validation across dry ground (rejected), unobstructed Glasspine Lake / NE pier / Juniper Creek / Alder Pond (accepted), and terrain-blocked casts (rejected).
+   - Full cast -> wait -> bite -> hook -> tension/reel -> catch lifecycle (plus line-snap on over-tension, cancellation/cleanup on weapon swap/swim/damage, full-pack ground-drop fallback, and species differentiation by water body kind & depth).
+   - Stove & deployable Campfire cooking (raw -> cooked fish, water boiling, wetness drying acceleration near lit campfire, fuel burnout, and `SEA_SAVE 1` save/reload round-trip + legacy save compatibility).
+   - Renewable wilderness foraging/economy sustainability test (multi-day wilderness survival loop without suburban looting) and exact `delta_bytes == 0` PMM + heap leak check.
 2. **Real QEMU Visual Verification (Capture & Inspect Screenshots):**
-   1. Creek-side woodland in Morning (`PSX-Flat` + Bayer) showing shallow-to-deep water tint, shoreline pebbles/foam, reflections & clear footbridge/piers.
-   2. Scenic Wilderness Lake framed by Session 3 pines and Session 2 mountain peaks (Morning & Dusk).
-   3. Wading / shoreline perspective showing translucent shallows and smooth bank transition.
-   4. Underwater / submerged camera view showing aquatic tint & readability.
+   1. First-person Fishing Rod cast from Glasspine Lake NE pier (`(-242, 272)`) showing rod viewmodel, line, floating bobber & ripples in Morning.
+   2. Active fish bite / reeling tension state on Juniper Creek or Glasspine Lake with clean minimal tension feedback.
+   3. Lit wilderness Campfire by the forested shoreline at Dusk/Night drying wetness & illuminating pines/water.
+   4. Inventory / Crafting screen showing caught fish, rod condition, and stove/campfire cooking recipes cleanly formatted.
 3. **Full Regression & Baseline Comparison:**
    - `.\scripts\build.ps1 test` -> `0` failures (exit 0).
-   - Standalone QEMU suites: `v2`, `v4`, `music_v2`, `overhaul`, `v5_s1`, `v5_s2`, `v5_s3`, `v5_s4` -> ALL PASS with `delta_bytes=0`.
-   - Compare streaming perf against Session 3 (`V5_S3_PERF: avg_us=4169, max_us=15366, sp16=0`; `OVH_CHUNK_PERF: avg_us=4832, max_us=12748`).
+   - Standalone solo QEMU suites: `v5_s5`, `v5_s4`, `v5_s3`, `v5_s2`, `v5_s1`, `overhaul`, `v2`, `v4`, `music_v2` -> ALL PASS with `delta_bytes = 0`.
 
 ---
 
 ## Strict Scope Boundaries
-- Implement **Session 4 ONLY**.
-- Do **NOT** begin Session 5 fishing/cooking, Session 6 alien AI expansion, or Session 7 base building.
-- Single agent only (unless user specifies otherwise). Do **NOT** weaken existing tests or increase `chunk_radius`.
-- Update `PROGRESS.md`, `DECISIONS.md`, `TEST_RESULTS.md`, `KNOWN_ISSUES.md`, and write Session 5 instructions into `NEXT_SESSION.md` upon completion.
+- Implement **Session 5 ONLY**.
+- Do **NOT** begin Session 6 alien AI expansion, Session 7 base-building overhaul, or Session 8 final optimization pass.
+- Single agent only (unless user instructs otherwise). Do **NOT** weaken existing tests or manipulate benchmarks.
+- Update `PROGRESS.md`, `DECISIONS.md`, `TEST_RESULTS.md`, `KNOWN_ISSUES.md`, and write Session 6 instructions into `NEXT_SESSION.md` upon completion.
 - Do **NOT** commit or push unless explicitly instructed by the user.
